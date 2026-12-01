@@ -151,7 +151,8 @@ Environment 的 job（比如 G7 的 `clean-deploy.yml`）读到的是空串。v0
   job 输出交给 `download-page`。所以 `XB_DOWNLOAD_BUCKET` 不需要仓库级的一份，但设备端要上传下载页，这三个变量和
   `XB_DOWNLOAD_ACCESS_KEY_ID`、`XB_DOWNLOAD_SECRET_ACCESS_KEY` 两个 secret 要设在 `device-release` Environment
   （它看不到 `release` Environment 里的值）。设备端仍要求仓库级的只有 `DEVICE_RELEASE_MACOS`、
-  `DEVICE_RELEASE_REQUIRE_SIGNED`（job 级 `if:` 和没有 Environment 的 `assemble` 读它们，见 HUMAN-STEPS）。
+  `DEVICE_RELEASE_REQUIRE_SIGNED`（job 级 `if:` 和没有 Environment 的 `assemble` 读它们，见人工步骤清单：运维仓库
+  `canquedehuiyi-cpu/xiongbao-ops` 的 `human-steps/HUMAN-STEPS.md`）。
 
 **重跑。** 后面的 job 失败后重跑（Re-run all jobs，或对同一标签手动运行），`image` 先查 GHCR 上的
 `sha-<commit>` 和版本标签：已经有了，就用 `gh attestation verify` 核对它的 provenance（本仓库 `release.yml`、

@@ -56,7 +56,7 @@ import {
  *  - a database v0.2.16 left behind has its ledger rewritten to the baseline once, and only once.
  *
  * Databases are created through the owner (`TEST_DATABASE_ADMIN_URL`, a superuser); without it the
- * database half is skipped. The history comes from git (`tests/support/v0216-history`).
+ * database half is skipped. The history comes from a fixture (`tests/support/v0216-history`).
  *
  * THE BASELINE, NOT THE FOLDER. What stands for "the baseline's structure" (the committed expected
  * structure, production's dump, v0.2.16's history) is compared with a database built by the baseline

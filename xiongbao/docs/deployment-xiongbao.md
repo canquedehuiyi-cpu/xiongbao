@@ -589,7 +589,7 @@ env 文件和 `docker inspect` 列出的名字。
 
 ### 6.4 从 v0.2.16 升级到 v0.2.17：结构核对、回滚与清理
 
-京东云交付容器的逐条命令见仓库根目录的 `docs/acceptance/HUMAN-STEPS.md` 第 22 节，这里写原理和别的部署形态要注意的地方。
+京东云交付容器的逐条命令见人工步骤清单第 22 节（清单在运维仓库 `canquedehuiyi-cpu/xiongbao-ops` 的 `human-steps/HUMAN-STEPS.md`），这里写原理和别的部署形态要注意的地方。
 
 **升级前（还在 v0.2.16 上，只读）。** 用迁移 owner 的连接（交付容器里是 `/run/s6/container_environment/MIGRATION_DATABASE_URL`）在只读事务里查：
 

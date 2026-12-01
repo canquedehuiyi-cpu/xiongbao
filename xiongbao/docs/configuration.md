@@ -1092,7 +1092,8 @@ python3 and python3-venv for that reason.
 Files already in `/workspace` before the upgrade stay there, for the default Bot (calls without an
 `x-xiongbao-bot-id` header); real employees start from their own empty directory and do not see
 them. To hand some of them to one employee, move them into `/workspace/bots/<botKey>/` as root and
-`chown` them to `xb-<botKey>:xbcomp` (see `docs/acceptance/HUMAN-STEPS.md`, section 17).
+`chown` them to `xb-<botKey>:xbcomp` (see section 17 of the manual-steps checklist, which lives in
+the operations repository `canquedehuiyi-cpu/xiongbao-ops` as `human-steps/HUMAN-STEPS.md`).
 
 When the switch is on and the helper cannot be used, the computer's `/health` answers HTTP 503 with
 `status: "unready"` and `perBotUsers.reason`, and `/exec` and `/files/*` for non-default Bots answer

@@ -1,5 +1,4 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import postgres from "postgres";
 import { applyRelease, MIGRATIONS_FOLDER } from "../scripts/migrate";
@@ -19,7 +18,7 @@ import {
   LAST_V0215_MIGRATION,
   migrateThroughHistory,
   removeExtractedHistory,
-  V0216_COMMIT,
+  v0216File,
 } from "./support/v0216-history";
 
 /**
@@ -99,37 +98,29 @@ describe("the decision", () => {
   });
 });
 
-test("the old application roles are recognised by the digests of the names v0.2.16's history created", () => {
+test("the old application roles are recognised by the digests of the names v0.2.16's history created", async () => {
   // 0054 created the application role, 0109 the role writer, under their names before v0.2.16.
-  const created = [
-    "xiongbao/server/drizzle/0054_app_role.sql",
-    "xiongbao/server/recovery/recovery-20261018-v1/sql/0109_role_writer_authority.sql",
-  ].map((path) => {
-    const file = spawnSync("git", ["show", `${V0216_COMMIT}:${path}`], {
-      cwd: import.meta.dir,
-      encoding: "utf8",
-    });
-    expect(file.status).toBe(0);
-    const name = /\bCREATE ROLE ([a-z_]+)/.exec(file.stdout)?.[1];
-    if (!name) throw new Error(`${path} creates no role`);
-    return createHash("sha256").update(name).digest("hex");
-  });
+  const created = await Promise.all(
+    [
+      "xiongbao/server/drizzle/0054_app_role.sql",
+      "xiongbao/server/recovery/recovery-20261018-v1/sql/0109_role_writer_authority.sql",
+    ].map(async (path) => {
+      const file = (await v0216File(path)).toString("utf8");
+      const name = /\bCREATE ROLE ([a-z_]+)/.exec(file)?.[1];
+      if (!name) throw new Error(`${path} creates no role`);
+      return createHash("sha256").update(name).digest("hex");
+    }),
+  );
   expect(MIGRATED_ROLES.map(([digest]) => digest)).toEqual(created);
 });
 
-test("v0.2.16's two migrations are recognised by the hashes v0.2.16 recorded for them", () => {
-  // The files as v0.2.16 shipped them, read from the commit it was released from.
+test("v0.2.16's two migrations are recognised by the hashes v0.2.16 recorded for them", async () => {
+  // The files as v0.2.16 shipped them, from the commit it was released from (tests/support/v0216-history).
   for (const [tag, hash] of SCHEMA_MIGRATIONS_V0216) {
-    const file = spawnSync(
-      "git",
-      [
-        "show",
-        `${V0216_COMMIT}:xiongbao/server/recovery/recovery-20261018-v1/sql/${tag}.sql`,
-      ],
-      { cwd: import.meta.dir, maxBuffer: 16 * 1024 * 1024 },
+    const file = await v0216File(
+      `xiongbao/server/recovery/recovery-20261018-v1/sql/${tag}.sql`,
     );
-    expect(file.status).toBe(0);
-    expect(createHash("sha256").update(file.stdout).digest("hex")).toBe(hash);
+    expect(createHash("sha256").update(file).digest("hex")).toBe(hash);
   }
 });
 

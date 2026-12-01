@@ -562,7 +562,9 @@ test("G7 installs and checks the public GHCR image, never our private registry",
 
 const device = load("device-release.yml");
 // Read at job level (macos's `if:`) or in a job without an Environment (assemble), so they must be
-// repository variables; docs/acceptance/HUMAN-STEPS.md says so. XB_DOWNLOAD_BUCKET is not one of them.
+// repository variables; the manual-steps checklist says so (it lives in the operations repository
+// canquedehuiyi-cpu/xiongbao-ops, human-steps/HUMAN-STEPS.md, and is checked against this code there).
+// XB_DOWNLOAD_BUCKET is not one of them.
 const DEVICE_REPO_LEVEL_VARS = [
   "DEVICE_RELEASE_MACOS",
   "DEVICE_RELEASE_REQUIRE_SIGNED",
@@ -573,12 +575,6 @@ test("device-release reads XB_DOWNLOAD_* only inside the device-release Environm
     outsideEnvironment(device, "device-release.yml", DEVICE_REPO_LEVEL_VARS),
   ).toEqual([]);
   expect(DEVICE_REPO_LEVEL_VARS).not.toContain("XB_DOWNLOAD_BUCKET");
-  const steps = readFileSync(
-    join(root, "docs", "acceptance", "HUMAN-STEPS.md"),
-    "utf8",
-  );
-  for (const name of DEVICE_REPO_LEVEL_VARS)
-    expect(steps).toContain(`仓库变量 \`${name}`);
   // download-page follows what publish read inside the Environment.
   const publish = device.jobs.publish;
   expect(publish.environment).toBe("device-release");
