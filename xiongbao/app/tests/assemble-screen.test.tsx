@@ -22,6 +22,7 @@ import { Route as AssembleRoute } from "@/routes/_authed/_app/bots.$agentId.setu
 import { Route as RoutinesRoute } from "@/routes/_authed/_app/bots.$agentId.routines";
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story D7 acceptance: every Waker has its own assembly screen that manages, on one page, its model
@@ -179,19 +180,19 @@ function draw({
     routeTree: root.addChildren([
       // `as never`, as in `assemble-install.test.tsx`: the file routes are registered in the
       // generated tree under their real parents, and this only re-addresses them for one render.
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),
-      BotProfileRoute.update({
+      editRoute(BotProfileRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId",
       } as never),
-      AssembleRoute.update({
+      editRoute(AssembleRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId/setup",
       } as never),
-      RoutinesRoute.update({
+      editRoute(RoutinesRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId/routines",
       } as never),

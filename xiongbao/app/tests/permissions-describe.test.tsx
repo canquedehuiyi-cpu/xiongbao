@@ -36,6 +36,7 @@ import {
 } from "../../server/src/admin/capability-changes";
 import type { AuditEvent, AuditReader } from "../../server/src/audit";
 import recorded from "../../server/tests/fixtures/who-can-recorded.json";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Who can do what, described in English, on 团队管理 › 权限 › 用一句话描述: the model's
@@ -184,14 +185,15 @@ function open() {
     component: () => null,
   });
   // 守卫（只有团队版管理员）由团队管理的测试管；这里挂在自己的根上，只看这一页。
-  const describe = (
-    DescribeRoute as unknown as { update: (options: unknown) => never }
-  ).update({
-    id: "/settings/team/permissions/describe",
-    path: "/settings/team/permissions/describe",
-    getParentRoute: () => root,
-    beforeLoad: undefined,
-  });
+  const describe = editRoute(
+    DescribeRoute as unknown as { update: (options: unknown) => never },
+    {
+      id: "/settings/team/permissions/describe",
+      path: "/settings/team/permissions/describe",
+      getParentRoute: () => root,
+      beforeLoad: undefined,
+    },
+  );
   const router = createRouter({
     routeTree: root.addChildren([team, describe]),
     history: createMemoryHistory({

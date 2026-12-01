@@ -17,6 +17,7 @@ import type { PipelineTemplate } from "@/lib/pipelines/queries";
 import type { WakerGroup } from "@/lib/waker-groups/queries";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Spec I2 from the board: 派给群组 in the board's header hands a crew's flow a task through the same
@@ -141,7 +142,7 @@ type TestFileRouteWiring = Parameters<typeof TasksRoute.update>[0] & {
   getParentRoute: () => typeof app;
 };
 
-const tasksRoute = TasksRoute.update({
+const tasksRoute = editRoute(TasksRoute, {
   id: "/tasks",
   path: "/tasks",
   getParentRoute: () => app,

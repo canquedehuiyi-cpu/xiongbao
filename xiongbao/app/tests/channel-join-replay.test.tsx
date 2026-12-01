@@ -42,6 +42,7 @@ import {
   lookupsReplayStart,
   lookupsStored,
 } from "./parallel-lookups.fixture";
+import { editRoute } from "./route-sandbox";
 
 /*
  * Opening a conversation joins its thread, and the join replays the thread onto the screen. A Bot's
@@ -398,7 +399,7 @@ const homeRoute = createRoute({
   getParentRoute: () => appRoute,
   component: () => <p>Home page</p>,
 });
-const conversationRoute = ChannelRoute.update({
+const conversationRoute = editRoute(ChannelRoute, {
   id: "/channel/$channelId",
   path: "/channel/$channelId",
   getParentRoute: () => appRoute,

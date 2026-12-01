@@ -23,6 +23,7 @@ import {
   Route as TasksRoute,
 } from "@/routes/_authed/_app/tasks";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 任务看板 against the black/white/red design (docs/design/ios-studio/01-任务看板.png, theme.css): the
@@ -125,7 +126,7 @@ type TestFileRouteWiring = Parameters<typeof TasksRoute.update>[0] & {
   getParentRoute: () => typeof app;
 };
 
-const tasksRoute = TasksRoute.update({
+const tasksRoute = editRoute(TasksRoute, {
   id: "/tasks",
   path: "/tasks",
   getParentRoute: () => app,

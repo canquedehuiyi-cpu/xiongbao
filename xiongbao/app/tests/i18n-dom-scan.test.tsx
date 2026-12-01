@@ -98,6 +98,7 @@ import {
 import { addressOf, SCANNED } from "./i18n-route-table";
 import { settleReactWork } from "./settle-react-work";
 import { seedTeamAdmin } from "./team-admin-client";
+import { editRoute } from "./route-sandbox";
 
 /**
  * DoD-7：主路径路由的 DOM 扫描，纯英文文字行 = 0。
@@ -653,12 +654,15 @@ async function linesOf(
        * `routeTree.gen.ts` 里这两件事本来就是分开的（见 `routeIdOf`），这里照抄它的做法，仍然只
        * 换父路由、不建布局链：伪装根 + 绝对 id + 干净 path 足够让页面画出内容。
        */
-      (route as { update: (options: unknown) => never }).update({
-        getParentRoute: () => root,
-        ...(params && file
-          ? { id: routeIdOf(file), path: addressOf(file) }
-          : { id: at, path: at }),
-      } as never),
+      editRoute(
+        route as { update: (options: unknown) => never },
+        {
+          getParentRoute: () => root,
+          ...(params && file
+            ? { id: routeIdOf(file), path: addressOf(file) }
+            : { id: at, path: at }),
+        } as never,
+      ),
     ]),
   });
   /*

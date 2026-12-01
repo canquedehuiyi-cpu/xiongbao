@@ -1,11 +1,4 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -22,6 +15,7 @@ import { consentCopy } from "@/lib/plugins/enablement-notes";
 import type { GrantState } from "@/lib/plugins/grants";
 import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import { Route as ConnectedAccountRoute } from "@/routes/_authed/settings/connections/apps/$key";
+import { editRoute } from "./route-sandbox";
 
 /**
  * THE GRANT LIST on an app's own page, drawn by `GrantState`, grouped by permission, with the consent
@@ -48,29 +42,6 @@ afterAll(async () => {
 });
 
 const APP = "gmail";
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-const pristine = captureRouteState(ConnectedAccountRoute);
-let snapshot: Record<string, unknown>;
-beforeEach(() => {
-  snapshot = captureRouteState(pristine);
-});
-afterEach(() => {
-  restoreRouteState(ConnectedAccountRoute, snapshot);
-});
 
 type Provider = "composio" | "arcade";
 
@@ -211,15 +182,16 @@ function renderScreen(search = "") {
     getParentRoute: () => appRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     ConnectedAccountRoute as unknown as {
       update: (options: unknown) => typeof ConnectedAccountRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => appRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([appRoute.addChildren([indexRoute, wired])]),

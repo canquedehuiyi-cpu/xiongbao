@@ -36,6 +36,7 @@ import { queryClient } from "@/query-client";
 import { Route as ChannelNewRoute } from "@/routes/_authed/_app/channel/new";
 import { Route as HomeRoute } from "@/routes/_authed/_app/index";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /** Real home/new routes hand the selected starter prompt to real ChannelChat and its HTTP run. */
 const NativeResponse = globalThis.Response;
@@ -310,7 +311,7 @@ type TestFileRouteWiring = Parameters<typeof ChannelNewRoute.update>[0] & {
   path: string;
   getParentRoute: () => typeof appRoute;
 };
-const testChannelNewRoute = ChannelNewRoute.update({
+const testChannelNewRoute = editRoute(ChannelNewRoute, {
   id: "/channel/new",
   path: "/channel/new",
   getParentRoute: () => appRoute,

@@ -15,6 +15,7 @@ import { UsagePanel } from "@/components/quota/usage-panel";
 import { authKeys } from "@/lib/auth/queries";
 import { quotaKeys, type TokenUsage, tokenReadout } from "@/lib/quota/queries";
 import { Route as PlansRoute } from "@/routes/_authed/settings/plans";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Ticket 022 acceptance at the two screens that decide it (spec K2/K3): the panel must show the plan
@@ -136,7 +137,7 @@ function draw(role: "admin" | "user", at = "/settings/plans") {
     routeTree: root.addChildren([
       // The file route is already registered in the generated tree against its real parent; here it
       // only needs to answer to a different address for one render.
-      PlansRoute.update({
+      editRoute(PlansRoute, {
         getParentRoute: () => root,
         path: "/settings/plans",
       } as never),
@@ -179,7 +180,7 @@ function drawPanel(client: QueryClient) {
     history: createMemoryHistory({ initialEntries: ["/"] }),
     routeTree: root.addChildren([
       panelRoute,
-      PlansRoute.update({
+      editRoute(PlansRoute, {
         getParentRoute: () => root,
         path: "/settings/plans",
       } as never),

@@ -17,6 +17,7 @@ import { type PipelineTemplate, pipelineKeys } from "@/lib/pipelines/queries";
 import { type WakerGroup, wakerGroupKeys } from "@/lib/waker-groups/queries";
 import { Route as PipelinesRoute } from "@/routes/_authed/_app/pipelines";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Ticket 021 at the screen where a person writes a crew's plan and presses it (spec D10 / I1-I4).
@@ -141,7 +142,7 @@ function draw(queryClient: QueryClient, entry = "/pipelines") {
     context: {},
     history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
-      PipelinesRoute.update({
+      editRoute(PipelinesRoute, {
         getParentRoute: () => root,
         path: "/pipelines",
       } as never),

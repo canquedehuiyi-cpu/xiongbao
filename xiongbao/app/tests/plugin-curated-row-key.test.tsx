@@ -29,6 +29,7 @@ import {
   Route as ConnectedAccountRoute,
 } from "@/routes/_authed/settings/connections/apps/$key";
 import { Route as ConnectedAccountsRoute } from "@/routes/_authed/settings/connections/apps/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A curated connector whose row id is not its catalogue key.
@@ -42,8 +43,8 @@ import { Route as ConnectedAccountsRoute } from "@/routes/_authed/settings/conne
  * it for anybody to connect.
  *
  * THE HARNESS IS THIS REPOSITORY'S, as in `plugin-read-failure.test.tsx`: `GlobalRegistrator`,
- * `cleanup`, a `QueryClient` with `retry: false`, each exported `Route` captured and restored around
- * its `.update()`, and `fetch` replaced so no request leaves the process.
+ * `cleanup`, a `QueryClient` with `retry: false`, each exported `Route` wired with `editRoute`
+ * (`./route-sandbox` restores it after each test), and `fetch` replaced so no request leaves the process.
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -138,36 +139,6 @@ afterEach(() => {
   global.fetch = originalFetch;
 });
 
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-const routes = [AdminAppRoute, ConnectedAccountRoute, ConnectedAccountsRoute];
-const pristine = routes.map(captureRouteState);
-let snapshots: Record<string, unknown>[] = [];
-
-beforeEach(() => {
-  snapshots = pristine.map(captureRouteState);
-});
-
-afterEach(() => {
-  routes.forEach((route, index) => {
-    restoreRouteState(route, snapshots[index] ?? {});
-  });
-});
-
 type Updatable = { update: (options: unknown) => unknown };
 
 function mount(router: unknown) {
@@ -208,7 +179,7 @@ function renderAdmin(at: string) {
     getParentRoute: () => adminRoute,
     component: TeamAppsSection,
   });
-  const app = (AdminAppRoute as unknown as Updatable).update({
+  const app = editRoute(AdminAppRoute as unknown as Updatable, {
     id: "/apps/$key",
     path: "/apps/$key",
     getParentRoute: () => adminRoute,
@@ -239,12 +210,12 @@ function renderSettings(at: string) {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const list = (ConnectedAccountsRoute as unknown as Updatable).update({
+  const list = editRoute(ConnectedAccountsRoute as unknown as Updatable, {
     id: "/connections/apps/",
     path: "/connections/apps/",
     getParentRoute: () => settingsRoute,
   });
-  const account = (ConnectedAccountRoute as unknown as Updatable).update({
+  const account = editRoute(ConnectedAccountRoute as unknown as Updatable, {
     id: "/connections/apps/$key",
     path: "/connections/apps/$key",
     getParentRoute: () => settingsRoute,

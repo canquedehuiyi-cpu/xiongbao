@@ -22,6 +22,7 @@ import { TeamSkillsSection } from "@/components/settings/team/team-skills-sectio
 import { EditSkill } from "@/components/skills/edit-skill";
 import { type PluginsPage, pluginKeys } from "@/lib/plugins/queries";
 import { Route as SkillsTabRoute } from "@/routes/_authed/settings/connections/skills/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * The three places skills are listed or opened, when `GET /api/plugins` fails.
@@ -36,7 +37,7 @@ import { Route as SkillsTabRoute } from "@/routes/_authed/settings/connections/s
  * THE HARNESS IS THIS REPOSITORY'S, as in `agent-roster-error.test.tsx` and
  * `boundaries-read-failure.test.tsx`: `GlobalRegistrator` in `beforeAll`/`afterAll`, `cleanup` in
  * `afterEach`, queries off `render()`'s own return, a `QueryClient` with `retry: false`, and the
- * exported `Route` singleton captured and restored around its `.update()`.
+ * exported `Route` singleton wired with `editRoute` (`./route-sandbox` restores it after each test).
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -101,33 +102,6 @@ async function waitForFailedRead(client: QueryClient) {
   });
 }
 
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-const pristineSkillsRouteState = captureRouteState(SkillsTabRoute);
-let skillsRouteSnapshot: Record<string, unknown>;
-
-beforeEach(() => {
-  skillsRouteSnapshot = captureRouteState(pristineSkillsRouteState);
-});
-
-afterEach(() => {
-  restoreRouteState(SkillsTabRoute, skillsRouteSnapshot);
-});
-
 /**
  * 设置 › 连接与技能 › 技能 (`/settings/connections/skills`, which 能力 › 技能, the standalone `/skills`
  * page and 能力与资源's 技能 tab were archived into), at the id its `Route.useSearch()` reads:
@@ -145,13 +119,14 @@ function renderSkills(client: QueryClient) {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const skills = (
-    SkillsTabRoute as unknown as { update: (options: unknown) => unknown }
-  ).update({
-    id: "/connections/skills/",
-    path: "/connections/skills/",
-    getParentRoute: () => settingsRoute,
-  });
+  const skills = editRoute(
+    SkillsTabRoute as unknown as { update: (options: unknown) => unknown },
+    {
+      id: "/connections/skills/",
+      path: "/connections/skills/",
+      getParentRoute: () => settingsRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([settingsRoute.addChildren([skills as never])]),
   ]);

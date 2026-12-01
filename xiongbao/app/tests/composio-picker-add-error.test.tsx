@@ -21,6 +21,7 @@ import userEvent from "@testing-library/user-event";
 import { authKeys } from "@/lib/auth/queries";
 import { Route as ComposioRoute } from "@/routes/_authed/settings/connections/apps/browse.composio";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * WHAT A FAILED ADD SAYS WHEN A SECOND ADD IS PRESSED BEFORE THE FIRST ONE ANSWERS.
@@ -129,17 +130,6 @@ beforeEach(() => {
   }) as unknown as typeof fetch;
 });
 
-/*
- * Capture and restore of the exported `Route` singleton, verbatim from `agent-roster-error.test.tsx`
- * and `brokered-account-row.test.tsx` and for the reason recorded there: `.update()` merges into the
- * live object, `createRouter()` derives `_id`/`parentRoute` off it, and nothing re-runs `init()` on
- * a replay — so a render here would otherwise leave the real router pointed at a decoy parent.
- */
-const originalOptions = { ...ComposioRoute.options };
-afterEach(() => {
-  Object.assign(ComposioRoute.options, originalOptions);
-});
-
 function renderPicker() {
   const rootRoute = createRootRoute({ component: Outlet });
   const authedRoute = createRoute({
@@ -157,15 +147,16 @@ function renderPicker() {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     ComposioRoute as unknown as {
       update: (options: unknown) => typeof ComposioRoute;
-    }
-  ).update({
-    id: "/apps/browse/composio",
-    path: "/apps/browse/composio",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/browse/composio",
+      path: "/apps/browse/composio",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([adminRoute.addChildren([pluginsRoute, wired])]),
   ]);

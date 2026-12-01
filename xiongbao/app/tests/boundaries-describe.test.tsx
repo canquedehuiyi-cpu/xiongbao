@@ -1,11 +1,4 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -24,6 +17,7 @@ import { Route as BoundariesRoute } from "@/routes/_authed/settings/approvals/bo
 import { Route as RuleRoute } from "@/routes/_authed/settings/approvals/boundaries_.$index";
 import { Route as NewRuleRoute } from "@/routes/_authed/settings/approvals/boundaries_.new";
 import { teamAdminClient } from "./team-admin-client";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A boundary described in English: the model's rule lands in the CEL field beside its independent
@@ -36,27 +30,6 @@ afterEach(cleanup);
 afterAll(async () => {
   await new Promise((resolve) => setTimeout(resolve, 50));
   await GlobalRegistrator.unregister();
-});
-
-type Routed = { options: object };
-const routes = [
-  BoundariesRoute,
-  NewRuleRoute,
-  RuleRoute,
-] as unknown as Routed[];
-const pristine = routes.map((route) => ({
-  ...route,
-  options: { ...route.options },
-}));
-beforeEach(() => {
-  routes.forEach((route, index) => {
-    for (const key of Object.keys(route))
-      if (!(key in pristine[index]!))
-        delete (route as Record<string, unknown>)[key];
-    Object.assign(route, pristine[index], {
-      options: { ...pristine[index]!.options },
-    });
-  });
 });
 
 const originalFetch = global.fetch;
@@ -156,7 +129,7 @@ function open(path: string) {
     component: Outlet,
   });
   const wire = (route: unknown, id: string, at: string) =>
-    (route as { update: (options: unknown) => never }).update({
+    editRoute(route as { update: (options: unknown) => never }, {
       id,
       path: at,
       getParentRoute: () => admin,

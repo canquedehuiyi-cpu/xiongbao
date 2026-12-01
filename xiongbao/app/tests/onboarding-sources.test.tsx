@@ -16,6 +16,7 @@ import { type AuthenticatedUser, authKeys } from "@/lib/auth/queries";
 import { type AvatarSourceState, avatarSourceKeys } from "@/lib/avatar/sources";
 import { Route as OnboardingRoute } from "@/routes/_authed/onboarding";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story F1, stage 1: the onboarding step where a person tells their 分身 where their material lives.
@@ -230,7 +231,7 @@ function drawWizard(step: number) {
     context: { queryClient },
     history: createMemoryHistory({ initialEntries: ["/onboarding"] }),
     routeTree: root.addChildren([
-      OnboardingRoute.update({
+      editRoute(OnboardingRoute, {
         getParentRoute: () => root,
         path: "/onboarding",
       } as never),

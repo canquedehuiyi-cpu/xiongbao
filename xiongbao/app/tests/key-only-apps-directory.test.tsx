@@ -15,6 +15,7 @@ import type { ComposioApp } from "@/lib/plugins/queries";
 import { Route as ComposioRoute } from "@/routes/_authed/settings/connections/apps/browse.composio";
 import { displayName } from "../../server/src/plugins/app-names";
 import captured from "../../server/tests/fixtures/composio-key-apps.json";
+import { editRoute } from "./route-sandbox";
 
 /**
  * THE DIRECTORY SAYS WHICH APPS TAKE A KEY, BEFORE ANYBODY PRESSES ADD OR CONNECT.
@@ -61,11 +62,6 @@ function directory(): ComposioApp[] {
   }));
 }
 
-const originalOptions = { ...ComposioRoute.options };
-afterEach(() => {
-  Object.assign(ComposioRoute.options, originalOptions);
-});
-
 function renderDirectory() {
   const rootRoute = createRootRoute({ component: Outlet });
   const authedRoute = createRoute({
@@ -83,15 +79,16 @@ function renderDirectory() {
     getParentRoute: () => adminRoute,
     component: () => <p>the plugins index</p>,
   });
-  const wired = (
+  const wired = editRoute(
     ComposioRoute as unknown as {
       update: (options: unknown) => typeof ComposioRoute;
-    }
-  ).update({
-    id: "/apps/browse/composio",
-    path: "/apps/browse/composio",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/browse/composio",
+      path: "/apps/browse/composio",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([adminRoute.addChildren([pluginsRoute, wired])]),
   ]);

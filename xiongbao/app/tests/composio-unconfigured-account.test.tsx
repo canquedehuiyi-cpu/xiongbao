@@ -26,6 +26,7 @@ import {
 } from "@/lib/plugins/queries";
 import { Route as ConnectedAccountRoute } from "@/routes/_authed/settings/connections/apps/$key";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A Composio app on a deployment with no Composio key, as the person who would connect it sees it.
@@ -35,8 +36,8 @@ import { settleReactWork } from "./settle-react-work";
  * an instruction for whoever runs the deployment, shown to somebody who cannot act on it. The list
  * now leaves it off, and the page says plainly that it is not available yet.
  *
- * The harness is `plugin-read-failure.test.tsx`'s: the exported `Route` singleton is captured and
- * restored around its `.update()`.
+ * The harness is `plugin-read-failure.test.tsx`'s: the exported `Route` singleton is wired with
+ * `editRoute` (`./route-sandbox`), which restores it after each test.
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -103,20 +104,6 @@ test("lists Composio apps as before once the key is set", () => {
 
 type Updatable = { update: (options: unknown) => unknown };
 
-const pristine = {
-  ...ConnectedAccountRoute,
-  options: { ...ConnectedAccountRoute.options },
-} as Record<string, unknown>;
-
-afterEach(() => {
-  for (const key of Object.keys(ConnectedAccountRoute)) {
-    if (!(key in pristine)) {
-      delete (ConnectedAccountRoute as unknown as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(ConnectedAccountRoute, pristine);
-});
-
 function renderAccount(composioConfigured: boolean) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -157,7 +144,7 @@ function renderAccount(composioConfigured: boolean) {
     getParentRoute: () => connectionsRoute,
     component: () => null,
   });
-  const account = (ConnectedAccountRoute as unknown as Updatable).update({
+  const account = editRoute(ConnectedAccountRoute as unknown as Updatable, {
     id: "/$key",
     path: "/$key",
     getParentRoute: () => connectionsRoute,

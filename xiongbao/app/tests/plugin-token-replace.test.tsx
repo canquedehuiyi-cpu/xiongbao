@@ -25,6 +25,7 @@ import type {
   PluginsPage,
 } from "@/lib/plugins/queries";
 import { Route as AdminAppRoute } from "@/routes/_authed/settings/connections/apps/$key";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Changing an MCP server that is already added: its token, and its instance address.
@@ -43,8 +44,9 @@ import { Route as AdminAppRoute } from "@/routes/_authed/settings/connections/ap
  * id, which keeps the token it holds.
  *
  * THE HARNESS IS THIS REPOSITORY'S, as in `plugin-read-failure.test.tsx`: `GlobalRegistrator`,
- * `cleanup`, a `QueryClient` with `retry: false`, the exported `Route` captured and restored around
- * its `.update()`, and `fetch` replaced so every request is recorded and none leaves the process.
+ * `cleanup`, a `QueryClient` with `retry: false`, the exported `Route` wired with `editRoute`
+ * (`./route-sandbox` restores it after each test), and `fetch` replaced so every request is recorded
+ * and none leaves the process.
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -134,33 +136,6 @@ afterEach(() => {
   global.fetch = originalFetch;
 });
 
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-const pristine = captureRouteState(AdminAppRoute);
-let snapshot: Record<string, unknown> = {};
-
-beforeEach(() => {
-  snapshot = captureRouteState(pristine);
-});
-
-afterEach(() => {
-  restoreRouteState(AdminAppRoute, snapshot);
-});
-
 type Updatable = { update: (options: unknown) => unknown };
 
 function renderAdmin(key: string) {
@@ -191,7 +166,7 @@ function renderAdmin(key: string) {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const app = (AdminAppRoute as unknown as Updatable).update({
+  const app = editRoute(AdminAppRoute as unknown as Updatable, {
     id: "/apps/$key",
     path: "/apps/$key",
     getParentRoute: () => adminRoute,

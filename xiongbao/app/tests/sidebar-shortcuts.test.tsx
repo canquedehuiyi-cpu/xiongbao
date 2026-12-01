@@ -44,6 +44,7 @@ import { teamBotKeys } from "@/lib/team-bots";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
 import { Route as TeamBotsRoute } from "@/routes/_authed/_app/team-bots";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 class OfflineWebSocket extends EventTarget {
   readyState = 0;
@@ -326,11 +327,14 @@ function renderRoute(
       </SidebarProvider>
     ),
   });
-  const page = (route as typeof ApprovalsRoute).update({
-    id: path,
-    path,
-    getParentRoute: () => rootRoute,
-  } as Parameters<typeof ApprovalsRoute.update>[0]);
+  const page = editRoute(
+    route as typeof ApprovalsRoute,
+    {
+      id: path,
+      path,
+      getParentRoute: () => rootRoute,
+    } as Parameters<typeof ApprovalsRoute.update>[0],
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([page]),
     history: createMemoryHistory({ initialEntries: [path] }),

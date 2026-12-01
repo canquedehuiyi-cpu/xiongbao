@@ -38,18 +38,20 @@ const PAGES: readonly string[] = [
   "/settings/team/permissions/describe",
 ];
 
-/** 团队管理和它的子页：成员、本机评估的成员和个人版都送回 /settings。 */
+/** 团队管理和它的子页：成员、本机评估的成员、读不到版本的成员和个人版都送回 /settings。 */
 const TEAM_ADMIN_ONLY: Readonly<Partial<Record<AudienceName, string>>> = {
   "team-member": "/settings",
   "team-member-local": "/settings",
   personal: "/settings",
+  // 读不到版本的成员按团队版成员（§10.2）。
+  "unknown-edition-member": "/settings",
 };
 
 /**
  * 预期会被守卫送走的（页面, 受众）和落到哪里：落地页已经在 PAGES 里，再数一遍键就重复了，所以这一页对这种
  * 受众不计。只有列在这里的组合可以被送走，而且要落到写明的那一页；别的页被送走（或这里列了的没被送走）都判
  * 失败，不让意外的重定向悄悄过去。
- * 密钥两页：团队版只有管理员进得来，成员（含本机评估的成员）送回 /settings/connections。
+ * 密钥两页：团队版只有管理员进得来，成员（含本机评估的、读不到版本的成员）送回 /settings/connections。
  */
 const SENT_AWAY: Readonly<
   Record<string, Readonly<Partial<Record<AudienceName, string>>>>
@@ -57,10 +59,12 @@ const SENT_AWAY: Readonly<
   "/settings/connections/keys": {
     "team-member": "/settings/connections",
     "team-member-local": "/settings/connections",
+    "unknown-edition-member": "/settings/connections",
   },
   "/settings/connections/keys/new": {
     "team-member": "/settings/connections",
     "team-member-local": "/settings/connections",
+    "unknown-edition-member": "/settings/connections",
   },
   "/settings/team": TEAM_ADMIN_ONLY,
   "/settings/team/people": TEAM_ADMIN_ONLY,
@@ -114,6 +118,7 @@ test("keyVisibleFor：企业设置、能力开关、团队审批、网络策略�
     expect(keyVisibleFor(key, "team-member")).toBe(false);
     expect(keyVisibleFor(key, "team-member-local")).toBe(false);
     expect(keyVisibleFor(key, "personal")).toBe(false);
+    expect(keyVisibleFor(key, "unknown-edition-member")).toBe(false);
   }
   expect(keyVisibleFor("account.name", "personal")).toBe(true);
   expect(keyVisibleFor("approvals.autoReview", "team-member")).toBe(true);

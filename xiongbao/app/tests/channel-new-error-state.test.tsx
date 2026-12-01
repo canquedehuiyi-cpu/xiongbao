@@ -39,6 +39,7 @@ import {
   SidebarToggleStub,
 } from "./channel-new-error-state.fixture";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 const NativeResponse = globalThis.Response;
 
@@ -196,7 +197,7 @@ type TestFileRouteWiring = Parameters<typeof ChannelNewRoute.update>[0] & {
   path: string;
   getParentRoute: () => typeof appRoute;
 };
-const testChannelNewRoute = ChannelNewRoute.update({
+const testChannelNewRoute = editRoute(ChannelNewRoute, {
   id: "/channel/new",
   path: "/channel/new",
   getParentRoute: () => appRoute,

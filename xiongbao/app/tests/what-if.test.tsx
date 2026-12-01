@@ -17,6 +17,7 @@ import { Route as WhatIfRoute } from "@/routes/_authed/settings/approvals/what-i
 import { settleReactWork } from "./settle-react-work";
 import { seedTeamAdmin } from "./team-admin-client";
 import answers from "./what-if.fixture.json";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Admin > What would happen, and Audit's "Why?".
@@ -94,13 +95,14 @@ function renderWhatIf() {
     getParentRoute: () => authed,
     component: Outlet,
   });
-  const page = (
-    WhatIfRoute as unknown as { update: (options: unknown) => never }
-  ).update({
-    id: "/approvals/what-if",
-    path: "/approvals/what-if",
-    getParentRoute: () => settings,
-  });
+  const page = editRoute(
+    WhatIfRoute as unknown as { update: (options: unknown) => never },
+    {
+      id: "/approvals/what-if",
+      path: "/approvals/what-if",
+      getParentRoute: () => settings,
+    },
+  );
   // The pages the rows link to, so a link resolves; nothing here opens them.
   const pages = ["plugins", "permissions"].map((name) =>
     createRoute({

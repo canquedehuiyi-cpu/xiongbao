@@ -28,6 +28,7 @@ import {
 import { Route as ConnectionRoute } from "@/routes/_authed/settings/connections/apps/$key";
 import { Route as ConnectionsRoute } from "@/routes/_authed/settings/connections/apps/index";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /*
  * Your connected accounts, under Settings → 已连接的账号.
@@ -173,20 +174,22 @@ function draw(at = "/settings/connections/apps") {
     getParentRoute: () => authed,
     component: Outlet,
   });
-  const list = (
-    ConnectionsRoute as unknown as { update: (o: unknown) => unknown }
-  ).update({
-    id: "/connections/apps/",
-    path: "/connections/apps/",
-    getParentRoute: () => settings,
-  });
-  const one = (
-    ConnectionRoute as unknown as { update: (o: unknown) => unknown }
-  ).update({
-    id: "/connections/apps/$key",
-    path: "/connections/apps/$key",
-    getParentRoute: () => settings,
-  });
+  const list = editRoute(
+    ConnectionsRoute as unknown as { update: (o: unknown) => unknown },
+    {
+      id: "/connections/apps/",
+      path: "/connections/apps/",
+      getParentRoute: () => settings,
+    },
+  );
+  const one = editRoute(
+    ConnectionRoute as unknown as { update: (o: unknown) => unknown },
+    {
+      id: "/connections/apps/$key",
+      path: "/connections/apps/$key",
+      getParentRoute: () => settings,
+    },
+  );
   const history = createMemoryHistory({ initialEntries: [at] });
   const router = createRouter({
     routeTree: root.addChildren([

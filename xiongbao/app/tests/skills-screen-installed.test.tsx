@@ -18,6 +18,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, render } from "@testing-library/react";
 import { Route as SkillsTabRoute } from "@/routes/_authed/settings/connections/skills/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 能力 › 技能: each card says how many of the person's OWN employees (`mine === true`, summoned ones
@@ -145,13 +146,14 @@ function renderSkills(entry = "/settings/connections/skills") {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const skills = (
-    SkillsTabRoute as unknown as { update: (options: unknown) => unknown }
-  ).update({
-    id: "/connections/skills/",
-    path: "/connections/skills/",
-    getParentRoute: () => settingsRoute,
-  });
+  const skills = editRoute(
+    SkillsTabRoute as unknown as { update: (options: unknown) => unknown },
+    {
+      id: "/connections/skills/",
+      path: "/connections/skills/",
+      getParentRoute: () => settingsRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([settingsRoute.addChildren([skills as never])]),
   ]);
@@ -165,18 +167,6 @@ function renderSkills(entry = "/settings/connections/skills") {
     </QueryClientProvider>,
   );
 }
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-const pristine = captureRouteState(SkillsTabRoute);
-afterEach(() => {
-  const route = SkillsTabRoute as unknown as Record<string, unknown>;
-  for (const key of Object.keys(route)) {
-    if (!(key in pristine)) delete route[key];
-  }
-  Object.assign(route, captureRouteState(pristine));
-});
 
 test("a skill granted to two of my employees says 已装到你的 2 个员工", async () => {
   const view = renderSkills();

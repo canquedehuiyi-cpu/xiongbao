@@ -17,6 +17,7 @@ import { type PipelineTemplate, pipelineKeys } from "@/lib/pipelines/queries";
 import { type WakerGroup, wakerGroupKeys } from "@/lib/waker-groups/queries";
 import { Route as PipelinesRoute } from "@/routes/_authed/_app/pipelines";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Spec I1 at the screen: a saved plan can be opened in the editor, changed and saved in place, or
@@ -123,7 +124,7 @@ function draw(queryClient: QueryClient) {
     context: {},
     history: createMemoryHistory({ initialEntries: ["/pipelines"] }),
     routeTree: root.addChildren([
-      PipelinesRoute.update({
+      editRoute(PipelinesRoute, {
         getParentRoute: () => root,
         path: "/pipelines",
       } as never),

@@ -27,6 +27,7 @@ import type {
 } from "@/lib/plugins/queries";
 import { Route as AdminToolRoute } from "@/routes/_authed/settings/connections/apps/$key_.tools.$tool";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story E3 (D08), the administrator's half: 上架 is a switch on the tool page (it lists the whole
@@ -157,27 +158,6 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) delete (route as Record<string, unknown>)[key];
-  }
-  Object.assign(route, snapshot);
-}
-
-const pristine = captureRouteState(AdminToolRoute);
-let snapshot: Record<string, unknown> = {};
-beforeEach(() => {
-  snapshot = captureRouteState(pristine);
-});
-afterEach(() => restoreRouteState(AdminToolRoute, snapshot));
-
 type Updatable = { update: (options: unknown) => unknown };
 
 /** 工具页、员工页只给团队版管理员（Task 22 起守卫读当前用户）：以管理员打开。 */
@@ -205,7 +185,7 @@ function drawTool(serverId = APP_KEY) {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const tool = (AdminToolRoute as unknown as Updatable).update({
+  const tool = editRoute(AdminToolRoute as unknown as Updatable, {
     id: "/apps/$key_/tools/$tool",
     path: "/apps/$key/tools/$tool",
     getParentRoute: () => adminRoute,

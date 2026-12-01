@@ -19,6 +19,7 @@ import userEvent from "@testing-library/user-event";
 import type { AgentProfile } from "@/lib/agents/queries";
 import { Route as KnowledgeTabRoute } from "@/routes/_authed/_app/capabilities.knowledge";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story RES1 (D08) at the screen where it is decided: a person creates a knowledge base, keeps
@@ -301,7 +302,7 @@ function draw(initial: FakeNotebook[] = []) {
     routeTree: root.addChildren([
       // `as never`, as in `assemble-install.test.tsx`: the file route is registered in the generated
       // tree under its real parent, and this only re-addresses it for one render.
-      KnowledgeTabRoute.update({
+      editRoute(KnowledgeTabRoute, {
         getParentRoute: () => root,
         path: "/capabilities/knowledge",
       } as never),

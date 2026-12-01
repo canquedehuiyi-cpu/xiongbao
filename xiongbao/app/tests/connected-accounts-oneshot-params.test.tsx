@@ -12,6 +12,7 @@ import { cleanup, render, waitFor } from "@testing-library/react";
 import { identityKeys } from "@/lib/identity/queries";
 import { pluginKeys } from "@/lib/plugins/queries";
 import { Route } from "@/routes/_authed/settings/connections/apps/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * EVERY ONE-SHOT PARAMETER THIS SCREEN CONSUMES IS DROPPED FROM THE URL, NOT JUST `?linked=`.
@@ -58,7 +59,7 @@ function renderScreen(search: string) {
   });
 
   const root = createRootRoute({ component: () => <Outlet /> });
-  const screen = Route.update({
+  const screen = editRoute(Route, {
     id: PATH,
     path: PATH,
     getParentRoute: () => root,

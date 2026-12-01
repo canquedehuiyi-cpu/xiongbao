@@ -52,6 +52,7 @@ import { Route as BotProfileRoute } from "@/routes/_authed/_app/bots.$agentId.in
 import { Route as MemoryRoute } from "@/routes/_authed/_app/bots.$agentId.memory";
 import { Route as SetupRoute } from "@/routes/_authed/_app/bots.$agentId.setup";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story D5 at the screen a person reaches from a coworker's card: its duties, its running tasks,
@@ -360,7 +361,7 @@ function draw(answers: Answers, path = `/bots/${agentId}`) {
   const mount = (
     route: { update: (options: never) => unknown },
     path: string,
-  ) => route.update({ getParentRoute: () => root, path } as never) as never;
+  ) => editRoute(route, { getParentRoute: () => root, path } as never) as never;
   const router = createRouter({
     // The memory page asks the deployment whether it offers memory before it loads.
     context: { queryClient },

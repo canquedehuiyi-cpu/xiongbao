@@ -21,6 +21,7 @@ import {
 import { Route as WakerFlowsIndexRoute } from "@/routes/_authed/_app/wakerflows.index";
 import { Route as WakerFlowsNewRoute } from "@/routes/_authed/_app/wakerflows.new";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Stories WF1-WF3 at the screens a person uses (spec D10): the list and its empty state, writing a
@@ -156,11 +157,11 @@ function draw(entry: string) {
     context: {},
     history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
-      WakerFlowsIndexRoute.update({
+      editRoute(WakerFlowsIndexRoute, {
         getParentRoute: () => root,
         path: "/wakerflows/",
       } as never),
-      WakerFlowsNewRoute.update({
+      editRoute(WakerFlowsNewRoute, {
         getParentRoute: () => root,
         path: "/wakerflows/new",
       } as never),

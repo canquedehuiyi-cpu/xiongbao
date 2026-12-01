@@ -24,6 +24,7 @@ import {
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { seedQuietNeedsYou } from "./quiet-needs-you";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 let registeredHere = false;
 beforeAll(() => {
@@ -124,7 +125,10 @@ function draw(client: QueryClient) {
     context: {},
     history: createMemoryHistory({ initialEntries: ["/bots?tab=groups"] }),
     routeTree: root.addChildren([
-      BotsRoute.update({ getParentRoute: () => root, path: "/bots" } as never),
+      editRoute(BotsRoute, {
+        getParentRoute: () => root,
+        path: "/bots",
+      } as never),
       stub("/bots/$agentId"),
       stub("/channel/new"),
       stub("/group/$channelId"),

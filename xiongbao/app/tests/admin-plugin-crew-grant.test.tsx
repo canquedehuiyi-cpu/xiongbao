@@ -22,6 +22,7 @@ import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import type { WakerGroup } from "@/lib/waker-groups/queries";
 import { Route as AdminAppRoute } from "@/routes/_authed/settings/connections/apps/$key";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Spec E2 on a connector's page: granting tools to a crew from the grant dialog.
@@ -33,7 +34,7 @@ import { settleReactWork } from "./settle-react-work";
  * refused, instead of one banner about whichever write happened to fail first.
  *
  * THE HARNESS IS `plugin-read-failure.test.tsx`'s: the exported `Route` singleton is wired under a
- * test tree with `.update()` and restored afterwards.
+ * test tree with `editRoute` (`./route-sandbox`), which restores it after each test.
  */
 let registeredHere = false;
 beforeAll(() => {
@@ -163,33 +164,9 @@ beforeEach(() => {
   );
 });
 
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-const pristine = captureRouteState(AdminAppRoute);
-let snapshot: Record<string, unknown> = {};
-
-beforeEach(() => {
-  snapshot = captureRouteState(pristine);
-});
-
 afterEach(() => {
   cleanup();
   globalThis.fetch = originalFetch;
-  restoreRouteState(AdminAppRoute, snapshot);
 });
 
 function draw() {
@@ -209,13 +186,14 @@ function draw() {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const app = (
-    AdminAppRoute as unknown as { update: (options: unknown) => unknown }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => adminRoute,
-  });
+  const app = editRoute(
+    AdminAppRoute as unknown as { update: (options: unknown) => unknown },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([
       adminRoute.addChildren([pluginsRoute, app as never]),

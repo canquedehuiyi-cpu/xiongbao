@@ -1,11 +1,4 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -19,6 +12,7 @@ import {
 import { cleanup, render } from "@testing-library/react";
 import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import { Route as AdminPluginRoute } from "@/routes/_authed/settings/connections/apps/$key";
+import { editRoute } from "./route-sandbox";
 
 /**
  * The app page's brokered row, read by a team admin, on a deployment with no Composio key (spec D11):
@@ -36,29 +30,6 @@ afterAll(async () => {
 });
 
 const APP = "gmail";
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-const pristine = captureRouteState(AdminPluginRoute);
-let snapshot: Record<string, unknown>;
-beforeEach(() => {
-  snapshot = captureRouteState(pristine);
-});
-afterEach(() => {
-  restoreRouteState(AdminPluginRoute, snapshot);
-});
 
 function server(): PluginServer {
   return {
@@ -134,15 +105,16 @@ function renderScreen() {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     AdminPluginRoute as unknown as {
       update: (options: unknown) => typeof AdminPluginRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([adminRoute.addChildren([indexRoute, wired])]),

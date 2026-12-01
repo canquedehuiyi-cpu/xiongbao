@@ -15,6 +15,7 @@ import userEvent from "@testing-library/user-event";
 import { authKeys } from "@/lib/auth/queries";
 import { resumeUrlFor } from "@/lib/auth/resume";
 import { safeReturnPath } from "@/lib/auth/return-to";
+import { editRoute } from "./route-sandbox";
 
 /*
  * The Better Auth client is replaced at the module boundary: its fetch is captured when it is built,
@@ -153,7 +154,7 @@ function renderSignScreen(options: {
 
   queryClient.setQueryData(authKeys.currentUser(), null);
   const root = createRootRoute();
-  const sign = Route.update({
+  const sign = editRoute(Route, {
     id: "/sign",
     path: "/sign",
     getParentRoute: () => root,
@@ -271,7 +272,7 @@ test("a signed-in arrival with a handle lands on the verifier, not back on the h
     path: "/",
     component: () => <p>home</p>,
   });
-  const sign = Route.update({
+  const sign = editRoute(Route, {
     id: "/sign",
     path: "/sign",
     getParentRoute: () => root,

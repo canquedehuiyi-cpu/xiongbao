@@ -22,6 +22,7 @@ import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
 import { Route as PipelinesRoute } from "@/routes/_authed/_app/pipelines";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 const TASKS_EMPTY = "当前时间范围内还没有任务——和员工说句话，工作就会出现在这里。";
 
@@ -70,7 +71,7 @@ function draw(route: (typeof routes)[number], path: string, entry = path) {
     getParentRoute: () => authed,
     component: Outlet,
   });
-  const wired = route.update({ getParentRoute: () => app, path } as never);
+  const wired = editRoute(route, { getParentRoute: () => app, path } as never);
   const router = createRouter({
     routeTree: root.addChildren([
       authed.addChildren([app.addChildren([wired])]),

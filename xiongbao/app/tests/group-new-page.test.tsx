@@ -29,6 +29,7 @@ import { channelKeys } from "@/lib/channels/queries";
 import { portraitKeys } from "@/lib/portraits/queries";
 import { Route as GroupNewRoute } from "@/routes/_authed/_app/group/new";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 type Sent = { url: string; method: string; body: unknown };
 
@@ -109,7 +110,7 @@ function renderPage(agents: AgentProfile[] = AGENTS) {
       </SidebarProvider>
     ),
   });
-  const groupNew = GroupNewRoute.update({
+  const groupNew = editRoute(GroupNewRoute, {
     id: "/group/new",
     path: "/group/new",
     getParentRoute: () => rootRoute,

@@ -1,11 +1,4 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -25,6 +18,7 @@ import type { GrantState } from "@/lib/plugins/grants";
 import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import { Route as ConnectedAccountRoute } from "@/routes/_authed/settings/connections/apps/$key";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * X8 的 `200 { connected: true }`，在三个自己跳去授权页的地方：一个应用自己的页面上的代理连接行
@@ -40,29 +34,6 @@ afterEach(cleanup);
 afterAll(async () => {
   await settleReactWork();
   GlobalRegistrator.unregister();
-});
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-const pristine = captureRouteState(ConnectedAccountRoute);
-let snapshot: Record<string, unknown>;
-beforeEach(() => {
-  snapshot = captureRouteState(pristine);
-});
-afterEach(() => {
-  restoreRouteState(ConnectedAccountRoute, snapshot);
 });
 
 const originalFetch = global.fetch;
@@ -241,15 +212,16 @@ function renderAppPage(serverId: string) {
     getParentRoute: () => appRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     ConnectedAccountRoute as unknown as {
       update: (options: unknown) => typeof ConnectedAccountRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => appRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([appRoute.addChildren([indexRoute, wired])]),
@@ -462,15 +434,16 @@ test("coming back with ?action= names the action that was just authorized", asyn
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const wired = (
+  const wired = editRoute(
     ConnectedAccountRoute as unknown as {
       update: (options: unknown) => typeof ConnectedAccountRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => appRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([appRoute.addChildren([wired])]),

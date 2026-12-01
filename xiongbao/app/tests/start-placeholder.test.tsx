@@ -24,6 +24,7 @@ import { deploymentKeys } from "@/lib/deployment/queries";
 import { Route as HomeRoute } from "@/routes/_authed/_app/index";
 import { Route as StartRoute } from "@/routes/_authed/_app/start.$startId";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * THE PLACEHOLDER A MESSAGE FROM HOME OPENS, BEFORE ITS CONVERSATION EXISTS.
@@ -111,7 +112,7 @@ function renderAt(path: string, { home = false } = {}) {
       path: "/",
       component: home ? HomeRoute.options.component : () => <p>Home</p>,
     }),
-    StartRoute.update({
+    editRoute(StartRoute, {
       id: "/start/$startId",
       path: "/start/$startId",
       getParentRoute: () => rootRoute,

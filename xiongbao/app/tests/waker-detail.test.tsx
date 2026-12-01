@@ -32,6 +32,7 @@ import { Route as BotProfileRoute } from "@/routes/_authed/_app/bots.$agentId.in
 import { Route as ResponsibilitiesRoute } from "@/routes/_authed/_app/bots.$agentId.responsibilities";
 import { Route as RoutinesRoute } from "@/routes/_authed/_app/bots.$agentId.routines";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story D5 at the screens a person reaches from a coworker's card: its duties, its running tasks,
@@ -264,7 +265,7 @@ function draw(answers: Answers, page: Page = "activity") {
   const mount = (
     route: { update: (options: never) => unknown },
     path: string,
-  ) => route.update({ getParentRoute: () => root, path } as never) as never;
+  ) => editRoute(route, { getParentRoute: () => root, path } as never) as never;
   const router = createRouter({
     context: {},
     history: createMemoryHistory({

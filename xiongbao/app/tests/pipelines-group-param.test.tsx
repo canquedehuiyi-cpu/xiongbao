@@ -15,6 +15,7 @@ import { type PipelineTemplate, pipelineKeys } from "@/lib/pipelines/queries";
 import { type WakerGroup, wakerGroupKeys } from "@/lib/waker-groups/queries";
 import { Route as PipelinesRoute } from "@/routes/_authed/_app/pipelines";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /** `/pipelines?group=<id>`: the page opens on that group's section (员工页卡片的「组团流程」). */
 let registeredHere = false;
@@ -65,7 +66,7 @@ function draw(entry: string) {
     context: {},
     history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
-      PipelinesRoute.update({
+      editRoute(PipelinesRoute, {
         getParentRoute: () => root,
         path: "/pipelines",
       } as never),
