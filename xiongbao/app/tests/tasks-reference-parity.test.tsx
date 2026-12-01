@@ -271,10 +271,10 @@ test("the attention area is a pill switch over a rounded panel with a two-line e
   ).toBeTruthy();
   expect(
     within(tabs)
-      .getByRole("tab", { name: "需要操作 0" })
+      .getByRole("tab", { name: "待你处理 0" })
       .getAttribute("aria-selected"),
   ).toBe("true");
-  expect(within(attention).getByText("暂无需要操作的任务")).toBeTruthy();
+  expect(within(attention).getByText("暂无待你处理的任务")).toBeTruthy();
   expect(
     within(attention).getByText(
       "需要你确认、回答或补充信息的任务会显示在这里。",

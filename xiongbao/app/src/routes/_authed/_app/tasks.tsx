@@ -332,8 +332,9 @@ const NOTHING_DECIDING: ReadonlySet<string> = new Set();
 export const LANES: { key: string; label: string; statuses: string[] }[] = [
   { key: "running", label: "进行中", statuses: ["running"] },
   /*
-   * Spec A5 names the middle column 需要操作, the same words the stat bar and the region's first tab
-   * use. What it holds is unchanged: an approval or question, a result to accept, a failure not yet
+   * Spec A5 names the middle column 需要操作, the same words the stat bar uses. The 待关注 region's
+   * first tab says 待你处理 instead: it counts a different set (unfollowed cards that need you, plus
+   * failures not yet filed away), and the same words over two different counts read as a mismatch. What it holds is unchanged: an approval or question, a result to accept, a failure not yet
    * filed away — each of them waits on a person doing something.
    */
   {
@@ -1339,7 +1340,7 @@ export function AttentionRegion({
           tabs={[
             {
               value: "needsYou",
-              label: `需要操作 ${groups.needsYou.length}`,
+              label: `待你处理 ${groups.needsYou.length}`,
             },
             { value: "review", label: `查收结果 ${groups.review.length}` },
           ]}
@@ -1357,7 +1358,7 @@ export function AttentionRegion({
             }
             mood={tab === "needsYou" ? "cool" : "sweet"}
             title={
-              tab === "needsYou" ? "暂无需要操作的任务" : "暂无待查收的结果"
+              tab === "needsYou" ? "暂无待你处理的任务" : "暂无待查收的结果"
             }
           />
         ) : (
