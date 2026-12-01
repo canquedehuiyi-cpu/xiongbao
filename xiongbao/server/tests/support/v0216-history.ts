@@ -11,19 +11,27 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import type postgres from "postgres";
 import { applyMigrations } from "../../src/db/apply-migrations";
 
 /**
- * The migration history v0.2.16 shipped, read back from git, and databases built with it the way
+ * The migration history v0.2.16 shipped, read back from a fixture, and databases built with it the way
  * v0.2.16's migrator built them.
  *
  * v0.2.17 replaced those 222 migrations with one baseline and deleted them. What the baseline is checked
  * against (`tests/migration-baseline.test.ts`), and what the upgrade from v0.2.16 starts from
- * (`tests/upgrade-gate.test.ts`), is a database that history built, so the history is taken from the
+ * (`tests/upgrade-gate.test.ts`), is a database that history built, so the history is the one in the
  * commit v0.2.16 was released from: `drizzle/` (0000–0080) with the recovery overlay appended
- * (0081–0241), merged into one folder exactly as v0.2.16's `scripts/migrate.ts` merged them. The
- * checkout needs that commit (CI checks out with `fetch-depth: 0`).
+ * (0081–0241), merged into one folder exactly as v0.2.16's `scripts/migrate.ts` merged them.
+ *
+ * WHERE IT COMES FROM. This repository's history does not reach that commit, so the three folders are
+ * kept as `tests/fixtures/v0216-migration-history.tar.gz`: `git archive --format=tar` of
+ * {@link V0216_COMMIT} for `xiongbao/server/drizzle` and `xiongbao/server/recovery/recovery-20261018-v1/`
+ * `{sql,meta}`, compressed with `gzip -9n` (so the same tar always compresses to the same bytes). Paths
+ * inside are the commit's own. `git archive` writes the commit into the tar's header, and {@link extract}
+ * refuses a fixture whose header names any other; anyone with that commit can rebuild the fixture and
+ * compare it byte for byte.
  *
  * WHO RUNS IT. Migration 0054 grants default privileges FOR ROLE the superuser every database was
  * migrated by before v0.2.16's data-structure migration, so the history can only be run by a role carrying that name, and
@@ -31,7 +39,7 @@ import { applyMigrations } from "../../src/db/apply-migrations";
  * is read from 0054 itself ({@link historyOwnerRole}); the role is made a superuser here when the cluster
  * lacks it, and the history runs under SET SESSION AUTHORIZATION to it, the way v0.2.16 ran it.
  */
-export const V0216_COMMIT = "e9a669825b589f2ebb5b01f8ef223c9ca66ec8f1";
+const V0216_COMMIT = "e9a669825b589f2ebb5b01f8ef223c9ca66ec8f1";
 
 /** The last migration v0.2.15 shipped: a database migrated through it is one v0.2.15 left behind. */
 export const LAST_V0215_MIGRATION = "0239_aihub_provider_template";
@@ -43,45 +51,42 @@ type Entry = { idx: number; tag: string; when: number };
 
 let extracted: Promise<string> | undefined;
 
+const FIXTURE = join(
+  import.meta.dir,
+  "..",
+  "fixtures",
+  "v0216-migration-history.tar.gz",
+);
+
 /** The commit's two migration folders, extracted once per process into a temporary directory. */
 function extract(): Promise<string> {
   extracted ??= (async () => {
-    const top = spawnSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd: import.meta.dir,
-      encoding: "utf8",
-    });
-    if (top.status !== 0)
-      throw new Error(`git rev-parse failed: ${top.stderr.trim()}`);
-    const root = top.stdout.trim();
-    const into = await mkdtemp(join(tmpdir(), "xiongbao-v0216-history-"));
-    const archive = join(into, "history.tar");
-    const made = spawnSync(
-      "git",
-      [
-        "archive",
-        "--format=tar",
-        `--output=${archive}`,
-        V0216_COMMIT,
-        BASE,
-        `${OVERLAY}/sql`,
-        `${OVERLAY}/meta`,
-      ],
-      { cwd: root, encoding: "utf8" },
-    );
-    if (made.status !== 0) {
+    const tar = gunzipSync(await readFile(FIXTURE));
+    // `git archive` opens the tar with a pax global header whose `comment` is the commit archived.
+    const header = tar.subarray(0, 1024).toString("latin1");
+    if (!header.includes(`comment=${V0216_COMMIT}\n`)) {
       throw new Error(
-        `v0.2.16 的迁移链从 git 历史读取（提交 ${V0216_COMMIT}），这个检出里读不到：${made.stderr.trim()}。CI 要用 fetch-depth: 0 检出完整历史。`,
+        `${FIXTURE} 不是提交 ${V0216_COMMIT} 的 git archive（tar 头里没有这个提交号）`,
       );
     }
-    const unpacked = spawnSync("tar", ["-xf", archive, "-C", into], {
+    const into = await mkdtemp(join(tmpdir(), "xiongbao-v0216-history-"));
+    const unpacked = spawnSync("tar", ["-xf", "-", "-C", into], {
+      input: tar,
       encoding: "utf8",
     });
     if (unpacked.status !== 0)
       throw new Error(`tar failed: ${unpacked.stderr.trim()}`);
-    await rm(archive);
     return into;
   })();
   return extracted;
+}
+
+/**
+ * One file of the history as v0.2.16 shipped it, by its path in the commit (`xiongbao/server/drizzle/…`,
+ * `xiongbao/server/recovery/recovery-20261018-v1/…`). Throws when the fixture holds no such file.
+ */
+export async function v0216File(path: string): Promise<Buffer> {
+  return readFile(join(await extract(), path));
 }
 
 /**

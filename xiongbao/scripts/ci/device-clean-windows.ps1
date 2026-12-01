@@ -1,9 +1,11 @@
 #Requires -Version 7.0
 # The device app's NSIS installer on a fresh Windows machine, from checksum to uninstall (F2 stage 3,
-# HUMAN-STEPS 12.6), as far as one can go without a server there (no pgvector PostgreSQL on
-# windows-latest). The one Windows implementation: device-release.yml's clean-windows job runs it on
-# the installer the release will publish, and ci.yml's device-clean-windows job on every pull
-# request's unsigned installer. Each workflow step runs one -Phase, in this order:
+# HUMAN-STEPS 12.6: the manual-steps checklist in the operations repository
+# canquedehuiyi-cpu/xiongbao-ops, human-steps/HUMAN-STEPS.md), as far as one can go without a server
+# there (no pgvector PostgreSQL on windows-latest). The one Windows implementation:
+# device-release.yml's clean-windows job runs it on the installer the release will publish, and
+# ci.yml's device-clean-windows job on every pull request's unsigned installer. Each workflow step
+# runs one -Phase, in this order:
 #
 #   sums        the installer is the one <Dist>/SHA256SUMS names (Get-FileHash); this also starts
 #               the evidence file with the machine's details;

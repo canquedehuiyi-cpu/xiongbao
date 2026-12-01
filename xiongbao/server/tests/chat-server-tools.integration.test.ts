@@ -682,13 +682,21 @@ describe("a run that goes quiet keeps its stream open", () => {
     const messages = await storedMessages(threadId);
     expect(JSON.stringify(messages)).not.toContain("keep-alive");
     expect(messages.at(-1)?.content).toBe("done");
-    // The stored run and a replay of it hold the events and no beat.
-    const stored = await runAsTenant(person.id, () =>
-      database
-        .select({ id: threadRuns.id })
-        .from(threadRuns)
-        .where(eq(threadRuns.threadId, threadId)),
-    );
+    // The stored run and a replay of it hold the events and no beat. A turn written in one go lands
+    // its snapshot before its run row (two statements, no transaction between them), so the snapshot
+    // storedMessages waited for does not yet mean the run row is there: wait for it the same way.
+    const deadline = Date.now() + 15_000;
+    let stored: { id: string }[] = [];
+    for (;;) {
+      stored = await runAsTenant(person.id, () =>
+        database
+          .select({ id: threadRuns.id })
+          .from(threadRuns)
+          .where(eq(threadRuns.threadId, threadId)),
+      );
+      if (stored.length > 0 || Date.now() > deadline) break;
+      await Bun.sleep(20);
+    }
     expect(stored.length).toBeGreaterThan(0);
     const log = await beating.handler.fetch(
       new Request(`http://127.0.0.1/api/runtime/threads/${threadId}/events`),

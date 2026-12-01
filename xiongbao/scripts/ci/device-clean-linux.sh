@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The device app's deb on a fresh Linux machine, from checksum to uninstall (F2 stage 3, HUMAN-STEPS
-# 12.6). The one Linux implementation: device-release.yml's clean-linux job runs it on the files the
-# release will publish, and ci.yml's device-clean-linux job on every pull request's unsigned deb.
+# 12.6: the manual-steps checklist in the operations repository canquedehuiyi-cpu/xiongbao-ops,
+# human-steps/HUMAN-STEPS.md). The one Linux implementation: device-release.yml's clean-linux job
+# runs it on the files the release will publish, and ci.yml's device-clean-linux job on every pull
+# request's unsigned deb.
 # Each workflow step runs one phase, in this order:
 #
 #   sums         the deb is the one $DIST/SHA256SUMS names (sha256sum -c --ignore-missing); this
