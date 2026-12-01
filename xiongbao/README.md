@@ -82,8 +82,8 @@ For a first evaluation, you need a cluster with **amd64 nodes**, a **default Sto
 1. **Get the source.** Skip this if you already have a checkout.
 
    ```sh
-   git clone https://github.com/canquedehuiyi-cpu/xiongbaowork.git
-   cd xiongbaowork/xiongbao
+   git clone https://github.com/canquedehuiyi-cpu/xiongbao.git
+   cd xiongbao/xiongbao
    ```
 
 2. **Create `xiongbao-secrets.yaml` locally.** Replace the placeholder with your model key. Keep this file out of source control.
@@ -126,8 +126,8 @@ For a team deployment, follow the [Helm guide](charts/xiongbao/README.md) to con
 Use the template to customize the workspace, branding, Bots, and skills.
 
 ```sh
-git clone https://github.com/canquedehuiyi-cpu/xiongbaowork.git
-cd xiongbaowork/xiongbao
+git clone https://github.com/canquedehuiyi-cpu/xiongbao.git
+cd xiongbao/xiongbao
 ```
 
 ### Requirements
@@ -195,7 +195,7 @@ One image carries the app, the API, the browser the Bots drive, and optionally P
 # The published image. Nothing to clone and nothing to build.
 docker run -p 3001:3001 --env-file .env \
   -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql \
-  ghcr.io/canquedehuiyi-cpu/xiongbaowork:latest
+  ghcr.io/canquedehuiyi-cpu/xiongbao:latest
 
 # Or the tree you have in front of you.
 docker build -t xiongbao .

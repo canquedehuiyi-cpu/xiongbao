@@ -1302,7 +1302,7 @@ names a computer; it does not yet gate anything.
 ## Images
 
 A release publishes one image, the single container described in [deployment.md](deployment.md)
-(`linux/amd64`, at `ghcr.io/canquedehuiyi-cpu/xiongbaowork`). The other services
+(`linux/amd64`, at `ghcr.io/canquedehuiyi-cpu/xiongbao`). The other services
 `docker-compose.yml` runs are not published; each one's image is named by a setting:
 
 | Service           | Setting             |

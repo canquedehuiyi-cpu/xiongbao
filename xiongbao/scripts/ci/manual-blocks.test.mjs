@@ -20,7 +20,7 @@ const manual = readFileSync(
   join(product, "docs", "deployment-xiongbao.md"),
   "utf8",
 );
-const IMAGE = "ghcr.io/canquedehuiyi-cpu/xiongbaowork";
+const IMAGE = "ghcr.io/canquedehuiyi-cpu/xiongbao";
 const dirs = [];
 
 afterEach(() => {
@@ -246,7 +246,7 @@ test("README g7:linux pulls the published image instead of building from source"
   );
   expect(body).toContain('docker pull "$XIONGBAO_IMAGE"');
   expect(body).toContain(
-    `https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbaowork/\${XIONGBAO_TAG}/xiongbao/docker/delivery.env.example`,
+    `https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbao/\${XIONGBAO_TAG}/xiongbao/docker/delivery.env.example`,
   );
   expect(body).toContain("openssl rand -base64 32");
   for (const forbidden of [
@@ -430,7 +430,7 @@ test("deployment manual pins digests and explains how to verify them", () => {
     "jq -er '(.ghcr // .images.xiongbao).reference' container-images.json",
   );
   expect(manual).toContain(
-    `gh attestation verify "oci://$XIONGBAO_IMAGE" -R canquedehuiyi-cpu/xiongbaowork`,
+    `gh attestation verify "oci://$XIONGBAO_IMAGE" -R canquedehuiyi-cpu/xiongbao`,
   );
   expect(manual).toContain("clean-deploy.yml");
 });
