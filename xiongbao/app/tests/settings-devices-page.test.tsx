@@ -310,6 +310,7 @@ describe("页面描述说得出这个人在这页能做什么", () => {
     "unknown-edition": ADMIN,
     "team-member": OWN,
     "team-member-local": OWN,
+    "unknown-edition-member": OWN,
     personal: `${OWN}你也可以在这里停止或重置员工的浏览器，并选择员工能读取这台电脑上的哪些文件夹。`,
   };
   for (const audience of AUDIENCES) {

@@ -21,7 +21,8 @@ export type AudienceName =
   | "team-member"
   | "team-member-local"
   | "personal"
-  | "unknown-edition";
+  | "unknown-edition"
+  | "unknown-edition-member";
 
 export const AUDIENCES: readonly AudienceName[] = [
   "team-admin",
@@ -29,15 +30,21 @@ export const AUDIENCES: readonly AudienceName[] = [
   "team-member-local",
   "personal",
   "unknown-edition",
+  "unknown-edition-member",
 ];
 
-/** 受众名 → parity 夹具的受众。`team-member-local` 和 `unknown-edition` 在 `stubFetchFor` 里再改。 */
+/**
+ * 受众名 → parity 夹具的受众。`team-member-local` 和两个 `unknown-edition*` 在 `stubFetchFor` 里再改。
+ *
+ * 读不到版本（能力接口失败）分管理员和成员两种：设计 §10.2 说它「应等同团队版成员或管理员，看角色」，两头都要锁住。
+ */
 const FIXTURE_AUDIENCE: Record<AudienceName, FixtureAudience> = {
   "team-admin": "admin",
   "team-member": "member",
   "team-member-local": "member",
   personal: "personal",
   "unknown-edition": "admin",
+  "unknown-edition-member": "member",
 };
 
 /** parity 夹具没有的两个读取：套餐与用量、部署设置清单（两行待设置）。另见下面的 `EXTRA_READS`。 */
@@ -268,7 +275,8 @@ export class OfflineWebSocket extends EventTarget {
 
 /**
  * 换掉 `globalThis.fetch`：请求交给 parity 的 `resolveFixture`，`/api/me` 的角色、能力接口的版本与
- * `localEvaluation` 按受众改写；`unknown-edition` = 管理员 + 能力接口 500。夹具没有的请求回 404。
+ * `localEvaluation` 按受众改写；`unknown-edition` = 管理员 + 能力接口 500，`unknown-edition-member` = 成员 +
+ * 能力接口 500。夹具没有的请求回 404。
  * 用完由测试自己还原 `fetch`。
  */
 export function stubFetchFor(
@@ -300,7 +308,10 @@ export function stubFetchFor(
         method.toUpperCase() === "GET" &&
         url.pathname === "/api/capabilities"
       ) {
-        if (audience === "unknown-edition") {
+        if (
+          audience === "unknown-edition" ||
+          audience === "unknown-edition-member"
+        ) {
           return Response.json(
             { error: "capabilities unavailable" },
             { status: 500 },

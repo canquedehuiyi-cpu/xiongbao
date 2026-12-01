@@ -154,6 +154,28 @@ describe("受众不满足时不画", () => {
     const view = await readyView("unknown-edition", TEAM_ADMIN);
     expect(view.queryByText("受限内容")).not.toBeNull();
   }, 30000);
+
+  test("读不到版本按团队版：成员看不到 team-admin 的节，团队版的节照画，个人版的节不画", async () => {
+    // §10.2：读不到版本「应等同团队版成员或管理员，看角色」。这里是成员那一半。
+    const gated = await readyView("unknown-edition-member", TEAM_ADMIN);
+    expect(gated.queryByText("受限内容")).toBeNull();
+    expect(gated.queryByText("受限的节")).toBeNull();
+    expect(gated.queryByText("开放内容")).not.toBeNull();
+    cleanup();
+    queryClient.clear();
+    const team = await readyView("unknown-edition-member", {
+      who: "everyone",
+      edition: "team",
+    });
+    expect(team.queryByText("受限内容")).not.toBeNull();
+    cleanup();
+    queryClient.clear();
+    const personal = await readyView("unknown-edition-member", {
+      who: "everyone",
+      edition: "personal",
+    });
+    expect(personal.queryByText("受限内容")).toBeNull();
+  }, 60000);
 });
 
 test("ready 之前受众受限的节不出现，人人可见的节照常画", async () => {
@@ -389,7 +411,8 @@ describe("审批与安全页", () => {
  * 每种受众各三条：入口（设置侧栏、我 菜单、工作台列表、首页磁贴，外加经典皮肤的侧栏和账户菜单）、七个话题页
  * 各有哪些节、每个子页打开或被送回哪里。期望值按设计稿 §5.2、§5.3 的 ★◆▲ 写成表，不从实现里抄。
  * 「不出现」都靠整列比较：先确认页面画完（标题或导航在），再拿整份清单去比，多一项少一项都会失败。
- * 读不到版本按团队版（§3.3），所以 unknown-edition（管理员账号）的期望就是团队版管理员的期望。
+ * 读不到版本按团队版（§3.3），所以 unknown-edition（管理员账号）的期望就是团队版管理员的期望，
+ * unknown-edition-member（成员账号）的期望就是团队版成员的期望（§10.2「看角色」）。
  */
 
 const isTeamAdmin = (audience: AudienceName) =>
@@ -590,7 +613,9 @@ function expectedEntrances(audience: AudienceName): Entrances {
       "设置",
       "主题",
       "语言",
-      ...(audience === "team-member-local" || audience === "unknown-edition"
+      ...(audience === "team-member-local" ||
+      audience === "unknown-edition" ||
+      audience === "unknown-edition-member"
         ? []
         : ["退出登录"]),
     ],
@@ -897,7 +922,8 @@ function expectedSubpage(path: SubpagePath, audience: AudienceName): Subpage {
 }
 
 /**
- * 矩阵各条用例实际量到的结果，按受众存下，「unknown-edition 等同团队版管理员」直接拿来比，不再渲染一遍。
+ * 矩阵各条用例实际量到的结果，按受众存下，「unknown-edition 等同团队版管理员」「unknown-edition-member 等同
+ * 团队版成员」直接拿来比，不再渲染一遍。
  * 单独跑那一条（`-t`）时这里是空的，它就自己量。
  */
 type Measured = {
@@ -998,6 +1024,36 @@ describe("§10.2 门控矩阵", () => {
         (await measureSubpages("unknown-edition")),
     ).toEqual(
       of("team-admin").subpages ?? (await measureSubpages("team-admin")),
+    );
+  }, 600000);
+
+  test("unknown-edition-member 等同团队版成员", async () => {
+    // §10.2：读不到版本「应等同团队版成员或管理员，看角色」。同一个成员账号，能力接口 500 时量到的和团队版成员
+    // 完全一样；比的是矩阵实际量到的结果。
+    const of = (audience: AudienceName) => measured.get(audience) ?? {};
+    const member =
+      of("team-member").entrances ?? (await measureEntrances("team-member"));
+    const unknown =
+      of("unknown-edition-member").entrances ??
+      (await measureEntrances("unknown-edition-member"));
+    const { classicAccount: memberAccount, ...memberRest } = member;
+    const { classicAccount: unknownAccount, ...unknownRest } = unknown;
+    expect(unknownRest).toEqual(memberRest);
+    // 同管理员那一条：唯一的差别是读不到能力接口就不给「退出登录」，不归版本门控管。
+    expect(memberAccount).toContain("退出登录");
+    expect(unknownAccount).toEqual(
+      memberAccount.filter((item) => item !== "退出登录"),
+    );
+    expect(unknown.settingsSidebar).not.toContain("/settings/team");
+    expect(
+      of("unknown-edition-member").topics ??
+        (await measureTopics("unknown-edition-member")),
+    ).toEqual(of("team-member").topics ?? (await measureTopics("team-member")));
+    expect(
+      of("unknown-edition-member").subpages ??
+        (await measureSubpages("unknown-edition-member")),
+    ).toEqual(
+      of("team-member").subpages ?? (await measureSubpages("team-member")),
     );
   }, 600000);
 });

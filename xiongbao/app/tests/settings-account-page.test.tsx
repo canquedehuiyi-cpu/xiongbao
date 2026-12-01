@@ -112,6 +112,8 @@ describe("部署设置一行：个人版和 maySetUp 的成员有，团队版管
     personal: true,
     // 读不到版本按团队版，管理员的入口同样在团队管理。
     "unknown-edition": false,
+    // 读不到版本的成员按团队版成员：团队版成员没有这一行。
+    "unknown-edition-member": false,
   };
   for (const audience of AUDIENCES) {
     test(
