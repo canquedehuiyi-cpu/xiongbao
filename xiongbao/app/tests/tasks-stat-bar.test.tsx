@@ -8,6 +8,7 @@ import {
   ENDED_STATUSES,
   StatBar,
   shownForStatus,
+  statLaneOf,
   statusDistributionOf,
 } from "@/routes/_authed/_app/tasks";
 import { settleReactWork } from "./settle-react-work";
@@ -181,4 +182,102 @@ test("a cancelled card counts as ended and is not counted as running", () => {
   expect(byKey.ended).toBe("1");
   expect(byKey.running).toBe("1");
   expect(shownForStatus(cards, "ended")).toEqual([{ status: "cancelled" }]);
+});
+
+/*
+ * 已提交，待验收：a followed card (`tracked`) at `awaiting_review` was handed in and waits for you to
+ * accept it or send it back, so it is 需要操作, not 已结束. An unfollowed one is 待查收 and has ended.
+ * The bar, the filter a number sets and the strip all read `statLaneOf`, so they agree on it.
+ */
+const mixed = [
+  { status: "awaiting_review", tracked: true },
+  { status: "awaiting_review", tracked: false },
+  { status: "awaiting_review" },
+  { status: "needs_action" },
+  { status: "needs_action", tracked: true },
+  { status: "running" },
+  { status: "running", tracked: true },
+  { status: "done" },
+  { status: "done", tracked: true },
+  { status: "failed" },
+  { status: "cancelled", tracked: true },
+];
+
+test("statLaneOf files a followed card awaiting review under 需要操作 and an unfollowed one under 已结束", () => {
+  expect(statLaneOf({ status: "awaiting_review", tracked: true })).toBe(
+    "needs_action",
+  );
+  expect(statLaneOf({ status: "awaiting_review", tracked: false })).toBe(
+    "ended",
+  );
+  expect(statLaneOf({ status: "awaiting_review" })).toBe("ended");
+  for (const tracked of [true, false, undefined]) {
+    expect(statLaneOf({ status: "needs_action", tracked })).toBe(
+      "needs_action",
+    );
+    expect(statLaneOf({ status: "running", tracked })).toBe("running");
+    expect(statLaneOf({ status: "done", tracked })).toBe("ended");
+    expect(statLaneOf({ status: "failed", tracked })).toBe("ended");
+    expect(statLaneOf({ status: "cancelled", tracked })).toBe("ended");
+    expect(statLaneOf({ status: "brand_new", tracked })).toBeNull();
+  }
+});
+
+test("a followed card awaiting review moves to 需要操作 on the bar, and the three parts still add up to the total", () => {
+  const values = Object.fromEntries(
+    boardStats(mixed).map((stat) => [stat.key, stat.value]),
+  );
+  expect(values).toEqual({
+    "": "11",
+    running: "2",
+    needs_action: "3",
+    ended: "6",
+  });
+  expect(
+    Number(values.running) + Number(values.needs_action) + Number(values.ended),
+  ).toBe(mixed.length);
+});
+
+test("the 需要操作 and 已结束 filters keep exactly the cards their numbers count", () => {
+  const needs = shownForStatus(mixed, "needs_action");
+  const ended = shownForStatus(mixed, "ended");
+  expect(needs).toEqual([
+    { status: "awaiting_review", tracked: true },
+    { status: "needs_action" },
+    { status: "needs_action", tracked: true },
+  ]);
+  expect(ended).toEqual([
+    { status: "awaiting_review", tracked: false },
+    { status: "awaiting_review" },
+    { status: "done" },
+    { status: "done", tracked: true },
+    { status: "failed" },
+    { status: "cancelled", tracked: true },
+  ]);
+  const byKey = Object.fromEntries(
+    boardStats(mixed).map((stat) => [stat.key, Number(stat.value)]),
+  );
+  expect(needs).toHaveLength(byKey.needs_action ?? -1);
+  expect(ended).toHaveLength(byKey.ended ?? -1);
+  // A single server status is still applied by the server, so the list passes through.
+  expect(shownForStatus(mixed, "awaiting_review")).toHaveLength(mixed.length);
+});
+
+test("the status distribution files a followed card awaiting review the way the bar does", () => {
+  const parts = statusDistributionOf([...mixed, { status: "brand_new" }]);
+  expect(parts).toEqual({ running: 2, needsAction: 3, ended: 6, other: 1 });
+  expect(parts.running + parts.needsAction + parts.ended + parts.other).toBe(
+    mixed.length + 1,
+  );
+  const view = render(<StatBar onSelect={() => {}} status="" tasks={mixed} />);
+  expect(
+    view.container
+      .querySelector("[data-slot=status-distribution] [role=img]")
+      ?.getAttribute("aria-label"),
+  ).toBe("任务状态分布：进行中 2，需要操作 3，已结束 6");
+  expect(view.getByRole("button", { name: /需要操作/ }).textContent).toContain(
+    "3",
+  );
+  // The note under the bar says where 已提交，待验收 is counted.
+  expect(view.getByText(/需要操作也包括「已提交，待验收」的活/)).toBeTruthy();
 });

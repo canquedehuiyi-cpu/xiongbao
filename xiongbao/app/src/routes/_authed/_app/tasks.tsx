@@ -172,8 +172,12 @@ export const boardQuery = (
   if (trigger) axes.push(`source=${trigger.sources.join(",")}`);
   const scope = [`period=${search.period}`, ...axes];
   const list = [`period=${search.listPeriod ?? search.period}`, ...axes];
-  // `ended` is four statuses, which the endpoint cannot be asked for at once: see `shownForStatus`.
-  if (search.status && search.status !== "ended")
+  /*
+   * `ended` and `needs_action` are the stat bar's lanes (`statLaneOf`), which the endpoint cannot be
+   * asked for: `ended` is four statuses, and `needs_action` also takes a followed card awaiting review.
+   * Both are applied to what came back, see `shownForStatus`.
+   */
+  if (search.status && !AGGREGATE_FILTERS.has(search.status))
     list.push(`status=${encodeURIComponent(search.status)}`);
   if (search.q) list.push(`q=${encodeURIComponent(search.q)}`);
   return { list: list.join("&"), scope: scope.join("&") };
@@ -530,6 +534,10 @@ export const STATUS_FILTERS = [
  *
  * `ended` is the screen's own filter key, not a server status: the list endpoint takes one status, so
  * this one is applied to what came back rather than asked for.
+ *
+ * Adjusted since: a followed card (`isFollowed`) at `awaiting_review` is 已提交，待验收. It waits for
+ * you to accept it or send it back, so it is not over: the bar counts it under 需要操作, not here (see
+ * `statLaneOf`). An unfollowed card at `awaiting_review` is 待查收 and still counts as ended.
  */
 export const ENDED_STATUSES = [
   "done",
@@ -538,20 +546,43 @@ export const ENDED_STATUSES = [
   "cancelled",
 ];
 
+export type StatLane = "running" | "needs_action" | "ended";
+
 /**
- * The bar's four numbers and the filter each one is. The three parts partition every status the
- * server writes (running / needs_action / the three above), so they always add up to the total --
- * which is the property a person checks first when two numbers on one screen disagree.
+ * Which of the stat bar's three parts a card belongs to: the one rule the four numbers, the filter a
+ * number sets and the 任务状态分布 strip all read, so no two of them can file a card differently.
+ *
+ * 需要操作 is a card parked on a person (`needs_action`) or a followed card that was handed in and waits
+ * for you to accept it (`awaiting_review` while `isFollowed`). 已结束 is every other status in
+ * `ENDED_STATUSES`. A status this release has no word for is in none of them (`null`).
  */
-const STAT_FILTERS: {
-  key: string;
-  label: string;
-  statuses: string[] | null;
-}[] = [
-  { key: "", label: "任务总数", statuses: null },
-  { key: "running", label: "进行中", statuses: ["running"] },
-  { key: "needs_action", label: "需要操作", statuses: ["needs_action"] },
-  { key: "ended", label: "已结束", statuses: ENDED_STATUSES },
+export const statLaneOf = (task: {
+  status: string;
+  tracked?: boolean;
+}): StatLane | null => {
+  if (task.status === "running") return "running";
+  if (task.status === "needs_action") return "needs_action";
+  if (task.status === "awaiting_review" && isFollowed(task))
+    return "needs_action";
+  return ENDED_STATUSES.includes(task.status) ? "ended" : null;
+};
+
+/** The filter keys that are stat lanes rather than one server status: see `boardQuery`. */
+const AGGREGATE_FILTERS: ReadonlySet<string> = new Set([
+  "needs_action",
+  "ended",
+]);
+
+/**
+ * The bar's four numbers and the filter each one is. The three lanes (`statLaneOf`) partition every
+ * status the server writes, so they always add up to the total -- which is the property a person
+ * checks first when two numbers on one screen disagree.
+ */
+const STAT_FILTERS: { key: "" | StatLane; label: string }[] = [
+  { key: "", label: "任务总数" },
+  { key: "running", label: "进行中" },
+  { key: "needs_action", label: "需要操作" },
+  { key: "ended", label: "已结束" },
 ];
 
 /**
@@ -559,27 +590,30 @@ const STAT_FILTERS: {
  * `200+` rather than naming a total: the bar reports what it saw, not more than it saw.
  */
 export function boardStats(
-  tasks: { status: string }[],
+  tasks: { status: string; tracked?: boolean }[],
 ): { key: string; label: string; value: string }[] {
   return STAT_FILTERS.map((stat) => ({
     key: stat.key,
     label: stat.label,
     value:
-      stat.statuses === null
+      stat.key === ""
         ? tasks.length >= 200
           ? "200+"
           : `${tasks.length}`
-        : `${tasks.filter((task) => stat.statuses?.includes(task.status)).length}`,
+        : `${tasks.filter((task) => statLaneOf(task) === stat.key).length}`,
   }));
 }
 
-/** The list as the chosen filter shows it. Real statuses were already applied by the server. */
-export function shownForStatus<T extends { status: string }>(
+/**
+ * The list as the chosen filter shows it. A stat lane (需要操作, 已结束) is applied here by
+ * `statLaneOf`; any other status was already applied by the server.
+ */
+export function shownForStatus<T extends { status: string; tracked?: boolean }>(
   tasks: T[],
   status: string,
 ): T[] {
-  return status === "ended"
-    ? tasks.filter((task) => ENDED_STATUSES.includes(task.status))
+  return AGGREGATE_FILTERS.has(status)
+    ? tasks.filter((task) => statLaneOf(task) === status)
     : tasks;
 }
 
@@ -641,25 +675,24 @@ export const lanesUnmappable = (tasks: { status: string }[]): boolean =>
   tasks.length > 0 && tasks.every((task) => laneOf(task.status).length === 0);
 
 /**
- * The 任务状态分布 strip's counts, over the same read as the four metrics (the stat bar's): what is
- * still open (running, or waiting on a person), what has ended (`ENDED_STATUSES`), and what carries a
- * status this release has no word for. The parts always add up to the read, so the strip, the
+ * The 任务状态分布 strip's counts, over the same read as the four metrics (the stat bar's), by the same
+ * rule (`statLaneOf`): what is still open (running, or waiting on a person), what has ended, and what
+ * carries a status this release has no word for. The parts always add up to the read, so the strip, the
  * percentage and the numbers above it can never disagree; an empty read is all zeros, which the strip
  * draws as a bare track rather than dividing by zero.
  */
-export function statusDistributionOf(tasks: { status: string }[]): {
+export function statusDistributionOf(
+  tasks: { status: string; tracked?: boolean }[],
+): {
   running: number;
   needsAction: number;
   ended: number;
   other: number;
 } {
-  const running = tasks.filter((task) => task.status === "running").length;
-  const needsAction = tasks.filter(
-    (task) => task.status === "needs_action",
-  ).length;
-  const ended = tasks.filter((task) =>
-    ENDED_STATUSES.includes(task.status),
-  ).length;
+  const lanes = tasks.map(statLaneOf);
+  const running = lanes.filter((lane) => lane === "running").length;
+  const needsAction = lanes.filter((lane) => lane === "needs_action").length;
+  const ended = lanes.filter((lane) => lane === "ended").length;
   return {
     running,
     needsAction,
@@ -709,7 +742,7 @@ export function StatBar({
   onSelect,
   footer,
 }: {
-  tasks: { status: string }[];
+  tasks: { status: string; tracked?: boolean }[];
   status: string;
   onSelect: (status: string) => void;
   /** The 工作记录 summary line, drawn right of the distribution under the cells. */
@@ -782,7 +815,7 @@ export function StatBar({
       </div>
       <p className="mt-[6px] text-[11px] text-faint leading-[16px]">
         已结束 = 已完成 + 失败 +
-        待查收。四个数按所选周期统计；点一个数就只看这些任务，再点一次取消。
+        待查收。需要操作也包括「已提交，待验收」的活，等你验收或退回。四个数按所选周期统计；点一个数就只看这些任务，再点一次取消。
       </p>
     </section>
   );
@@ -854,9 +887,7 @@ export function deliverableSummary(ref: unknown): string | null {
     : [];
   const files = Array.isArray(attachments) ? attachments.length : 0;
   const linkCount = Array.isArray(links) ? links.length : 0;
-  const savedCount = Array.isArray(workspaceFiles)
-    ? workspaceFiles.length
-    : 0;
+  const savedCount = Array.isArray(workspaceFiles) ? workspaceFiles.length : 0;
   const changedFiles = Array.isArray(diffs)
     ? diffs.reduce<number>(
         (sum, diff) =>

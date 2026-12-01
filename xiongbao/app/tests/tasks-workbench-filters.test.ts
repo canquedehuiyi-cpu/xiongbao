@@ -205,6 +205,18 @@ describe("boardQuery", () => {
     ).toBe(false);
   });
 
+  test("需要操作 is a stat lane too, so it is never sent as a status", () => {
+    // It also takes a followed card awaiting review, which `status=needs_action` would leave out.
+    expect(
+      new URLSearchParams(wire({ status: "needs_action" }).list).has("status"),
+    ).toBe(false);
+    expect(
+      new URLSearchParams(wire({ status: "awaiting_review" }).list).get(
+        "status",
+      ),
+    ).toBe("awaiting_review");
+  });
+
   test("every trigger choice is spelled in the spec's words", () => {
     expect(TRIGGERS.map((entry) => entry.label)).toEqual([
       "对话触发",
