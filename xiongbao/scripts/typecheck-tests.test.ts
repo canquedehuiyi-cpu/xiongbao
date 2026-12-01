@@ -14,12 +14,12 @@ import { describe, expect, test } from "bun:test";
 import { parseDiagnostics, stripRepoRoot, subtract } from "./typecheck-tests";
 
 const WINDOWS_ROOT =
-  "C:\\Users\\canqu\\WorkBuddy\\熊宝数字员工\\xiongbaowork\\xiongbao";
-const POSIX_ROOT = "/home/runner/work/xiongbaowork/xiongbaowork/xiongbao";
+  "C:\\Users\\canqu\\WorkBuddy\\熊宝数字员工\\xiongbao\\xiongbao";
+const POSIX_ROOT = "/home/runner/work/xiongbao/xiongbao/xiongbao";
 
 const GALLERY_MESSAGE =
   'Module "../../app/src/components/gallery/charts" was resolved to ' +
-  '"C:/Users/canqu/WorkBuddy/熊宝数字员工/xiongbaowork/xiongbao/app/src/components/gallery/charts.tsx", ' +
+  '"C:/Users/canqu/WorkBuddy/熊宝数字员工/xiongbao/xiongbao/app/src/components/gallery/charts.tsx", ' +
   "but '--jsx' is not set.";
 
 describe("stripRepoRoot", () => {

@@ -45,7 +45,7 @@ Ubuntu 26.04.
    sudo usermod -aG docker $USER
    ```
 
-4. Clone into your Ubuntu home directory, for example `~/xiongbaowork`, and follow [Setup](#setup) from
+4. Clone into your Ubuntu home directory, for example `~/xiongbao`, and follow [Setup](#setup) from
    there.
 
 5. Keep an Ubuntu terminal open while you use XiongBao Work. WSL stops Ubuntu shortly after its last

@@ -7,9 +7,9 @@ version: 0.2.0
 # The XiongBao release this chart's default image tag points at. Kept equal to package.json's version
 # (the last version published) by the release workflow, and CI refuses a tree where they have drifted.
 appVersion: "1.0.0"
-home: https://github.com/canquedehuiyi-cpu/xiongbaowork
+home: https://github.com/canquedehuiyi-cpu/xiongbao
 sources:
-  - https://github.com/canquedehuiyi-cpu/xiongbaowork
+  - https://github.com/canquedehuiyi-cpu/xiongbao
 keywords:
   - xiongbao
   - agents

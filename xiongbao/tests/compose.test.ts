@@ -1114,7 +1114,7 @@ function deliveryConfig(lines: string[]) {
 
 /* The delivery file names the image and the port; neither set is the image built from source. */
 test("the delivery file resolves the image and port it names", () => {
-  const image = `ghcr.io/example/xiongbaowork@sha256:${"0".repeat(64)}`;
+  const image = `ghcr.io/example/xiongbao@sha256:${"0".repeat(64)}`;
   const configured = deliveryConfig([
     `XIONGBAO_IMAGE=${image}`,
     "XIONGBAO_PORT=3780",

@@ -1,6 +1,6 @@
 # 熊宝数字员工部署手册
 
-本手册面向交付部署。客户部署拉取发布镜像 `ghcr.io/canquedehuiyi-cpu/xiongbaowork`，
+本手册面向交付部署。客户部署拉取发布镜像 `ghcr.io/canquedehuiyi-cpu/xiongbao`，
 不需要源码、Git 或本机构建；只有[附录：从源码构建](#附录从源码构建)需要进入 `xiongbao/`。
 本机历史端口、迁移研发与测试经验在[开发环境笔记](development-environment-xiongbao.md)。
 
@@ -30,14 +30,14 @@ Release 附件 `container-images.json`，生成密钥，并把 `XIONGBAO_IMAGE` 
 
 ```bash
 XIONGBAO_TAG=v0.2.17
-raw="https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbaowork/${XIONGBAO_TAG}/xiongbao/docker"
+raw="https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbao/${XIONGBAO_TAG}/xiongbao/docker"
 mkdir -p docker
 curl --fail --silent --show-error --location -o docker/compose.delivery.yml "$raw/compose.delivery.yml"
 curl --fail --silent --show-error --location -o .env.delivery "$raw/delivery.env.example"
 chmod 600 .env.delivery
 printf '\nKEY_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> .env.delivery
 curl --fail --silent --show-error --location -o container-images.json \
-  "https://github.com/canquedehuiyi-cpu/xiongbaowork/releases/download/$XIONGBAO_TAG/container-images.json"
+  "https://github.com/canquedehuiyi-cpu/xiongbao/releases/download/$XIONGBAO_TAG/container-images.json"
 XIONGBAO_IMAGE="$(jq -er '(.ghcr // .images.xiongbao).reference' container-images.json)" &&
   printf 'XIONGBAO_IMAGE=%s\n' "$XIONGBAO_IMAGE" >> .env.delivery
 grep -E '^XIONGBAO_IMAGE=ghcr\.io/.+@sha256:[0-9a-f]{64}$' .env.delivery
@@ -439,7 +439,7 @@ PowerShell 通过管道重定向二进制可能改变内容；使用 `docker exe
 原数据可读、原凭据可解密，再切换。外接库使用数据库服务方的一致性备份和恢复流程。
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
-单容器重建时使用原命名卷和原 env-file，镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbaowork@sha256:<新 digest>`。
+单容器重建时使用原命名卷和原 env-file，镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
 Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引用，再 `pull` 和 `up -d`；
 内嵌库每次启动自动迁移；外接库先用新 digest 执行第 4 节的迁移命令，再重建 API 容器。标签可以被移动，digest 不能；回滚就是换回上一个版本的 digest。
 这一版只能从 v0.2.16 升级上来，还在 v0.2.15 或更早版本上的见 6.3；从 v0.2.16 升级的核对、回滚与清理见 6.4（回到 v0.2.16 不只是换回旧 digest）。
@@ -637,14 +637,14 @@ COMMIT;
 
 ```bash
 XIONGBAO_TAG=v0.2.17
-gh release download "$XIONGBAO_TAG" -R canquedehuiyi-cpu/xiongbaowork --pattern container-images.json
+gh release download "$XIONGBAO_TAG" -R canquedehuiyi-cpu/xiongbao --pattern container-images.json
 XIONGBAO_IMAGE="$(jq -er '(.ghcr // .images.xiongbao).reference' container-images.json)"
-gh attestation verify "oci://$XIONGBAO_IMAGE" -R canquedehuiyi-cpu/xiongbaowork
+gh attestation verify "oci://$XIONGBAO_IMAGE" -R canquedehuiyi-cpu/xiongbao
 docker pull "$XIONGBAO_IMAGE"
 docker image inspect "$XIONGBAO_IMAGE" --format '{{json .RepoDigests}}'
 ```
 
-`reference` 形如 `ghcr.io/canquedehuiyi-cpu/xiongbaowork@sha256:<64 位十六进制>`；
+`reference` 形如 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<64 位十六进制>`；
 按标签拉取后 `RepoDigests` 应包含同一个引用。`ghcr` 是发布构建出的 GHCR 镜像；`images.xiongbao` 在配置了自有仓库时是
 同步过去的那份（7.1），否则与 `ghcr` 相同。v0.2.16 之前的版本记录里没有 `ghcr`，上面的命令就取
 `images.xiongbao`：那些版本未配置自有仓库时它就是 GHCR 镜像；配置了自有仓库的旧版本取到的是 JCR 那份，第 2 节的

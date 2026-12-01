@@ -9,7 +9,7 @@
 
 | 交付物 | 当前版本 | 获取方式 |
 | --- | --- | --- |
-| 服务端镜像 | `v0.2.13` | `ghcr.io/canquedehuiyi-cpu/xiongbaowork:v0.2.13`，每个 Release 附 `container-images.json` 记录镜像 digest |
+| 服务端镜像 | `v0.2.13` | `ghcr.io/canquedehuiyi-cpu/xiongbao:v0.2.13`，每个 Release 附 `container-images.json` 记录镜像 digest |
 | 设备端（Windows / Linux） | `device-v0.2.4-rc.1`（未签名内测版） | GitHub Releases 中「熊宝数字员工 设备端」，附 `SHA256SUMS` |
 
 ## 能做什么
@@ -67,13 +67,13 @@ WSL 使用 Docker Desktop 时先启用该发行版的 WSL Integration，并确�
 <!-- g7:linux:begin -->
 ```bash
 XIONGBAO_TAG=${XIONGBAO_TAG:-v0.2.13}
-XIONGBAO_IMAGE=${XIONGBAO_IMAGE:-ghcr.io/canquedehuiyi-cpu/xiongbaowork:$XIONGBAO_TAG}
+XIONGBAO_IMAGE=${XIONGBAO_IMAGE:-ghcr.io/canquedehuiyi-cpu/xiongbao:$XIONGBAO_TAG}
 docker pull "$XIONGBAO_IMAGE"
 if [ -e .env.delivery ]; then
   echo '保留已有 .env.delivery 及其中的 KEY_ENCRYPTION_KEY'
 else
   curl --fail --silent --show-error --location -o .env.delivery \
-    "https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbaowork/${XIONGBAO_TAG}/xiongbao/docker/delivery.env.example"
+    "https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbao/${XIONGBAO_TAG}/xiongbao/docker/delivery.env.example"
   chmod 600 .env.delivery
   printf '\nKEY_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> .env.delivery
 fi
@@ -109,14 +109,14 @@ echo
 <!-- g7:windows:begin -->
 ```powershell
 $XiongbaoTag = if ($env:XIONGBAO_TAG) { $env:XIONGBAO_TAG } else { 'v0.2.13' }
-$XiongbaoImage = if ($env:XIONGBAO_IMAGE) { $env:XIONGBAO_IMAGE } else { "ghcr.io/canquedehuiyi-cpu/xiongbaowork:$XiongbaoTag" }
+$XiongbaoImage = if ($env:XIONGBAO_IMAGE) { $env:XIONGBAO_IMAGE } else { "ghcr.io/canquedehuiyi-cpu/xiongbao:$XiongbaoTag" }
 docker pull $XiongbaoImage
 if ($LASTEXITCODE -ne 0) { throw '拉取镜像失败' }
 if (Test-Path .env.delivery) {
   Write-Output '保留已有 .env.delivery 及其中的 KEY_ENCRYPTION_KEY'
 } else {
   Invoke-WebRequest -UseBasicParsing -OutFile .env.delivery `
-    "https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbaowork/$($XiongbaoTag)/xiongbao/docker/delivery.env.example"
+    "https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbao/$($XiongbaoTag)/xiongbao/docker/delivery.env.example"
   $keyBytes = New-Object byte[] 32
   $keyGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
   $keyGenerator.GetBytes($keyBytes)
@@ -219,8 +219,8 @@ Windows 原生 Bun 在服务端依赖导入链上会挂死。
 需要 Git 与 Docker Buildx；构建会下载工具链、Chromium 与依赖，首次耗时取决于网络和磁盘。
 
 ```bash
-git clone https://github.com/canquedehuiyi-cpu/xiongbaowork.git
-cd xiongbaowork/xiongbao
+git clone https://github.com/canquedehuiyi-cpu/xiongbao.git
+cd xiongbao/xiongbao
 docker build -f Dockerfile -t xiongbao-digital-employee:local .
 ```
 
