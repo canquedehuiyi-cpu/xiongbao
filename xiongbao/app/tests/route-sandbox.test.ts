@@ -33,7 +33,9 @@ describe("一个文件之内", () => {
       getParentRoute: () => fileRoot,
       staticData: { planted: true },
     } as never);
-    expect(ConnectionsRoute.options.path).toBe("/settings/connections");
+    expect((ConnectionsRoute.options as { path?: string }).path).toBe(
+      "/settings/connections",
+    );
     expect(ConnectionsRoute.options.staticData).toEqual({ planted: true });
   });
 
@@ -46,7 +48,7 @@ describe("一个文件之内", () => {
 
   test("模块顶层改的，整个文件里一直在", () => {
     expect(DescribeRoute.options.beforeLoad).toBeUndefined();
-    expect(DescribeRoute.options.getParentRoute?.()).toBe(fileRoot);
+    expect(DescribeRoute.options.getParentRoute?.()).toBe(fileRoot as never);
     expect(typeof pristineDescribeGuard).toBe("function");
   });
 });

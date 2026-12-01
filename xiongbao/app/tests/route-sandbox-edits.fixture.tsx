@@ -35,7 +35,7 @@ test("模块顶层改过的路由在本文件里一直是改过的样子", () =>
     }),
   });
   expect(DescribeRoute.options.beforeLoad).toBeUndefined();
-  expect(DescribeRoute.options.getParentRoute?.()).toBe(root);
+  expect(DescribeRoute.options.getParentRoute?.()).toBe(root as never);
 });
 
 test("测试里改过的路由在这条测试里是改过的样子", () => {
@@ -48,6 +48,6 @@ test("测试里改过的路由在这条测试里是改过的样子", () => {
     routeTree: root.addChildren([connections, describePage]),
     history: createMemoryHistory({ initialEntries: ["/settings/connections"] }),
   });
-  expect(ConnectionsRoute.options.getParentRoute?.()).toBe(root);
+  expect(ConnectionsRoute.options.getParentRoute?.()).toBe(root as never);
   expect(DescribeRoute.options.beforeLoad).toBeUndefined();
 });

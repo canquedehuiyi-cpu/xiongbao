@@ -13,6 +13,7 @@ import { Route as DescribeRoute } from "@/routes/_authed/settings/team/permissio
 test("前一个文件改过的路由，这里拿到的是生成文件接的样子", () => {
   const router = createRouter({
     routeTree,
+    context: {} as never,
     history: createMemoryHistory({ initialEntries: ["/settings/connections"] }),
   });
   expect(router.routesById["/_authed/settings/connections/"]).toBe(
