@@ -56,14 +56,16 @@ test("前一个文件改过的路由，这里拿到的是生成文件接的样�
 });
 
 test("模块顶层建路由器时，前一个文件模块顶层改的路由已经还原", () => {
-  expect(seenAtModuleTop).toEqual({
+  const { unwiredChildren, unwiredStaticData, ...wired } = seenAtModuleTop;
+  expect(wired).toEqual({
     notifications: true,
     notificationsParent: true,
     describe: true,
     describeGuard: "function",
-    unwiredChildren: undefined,
-    unwiredStaticData: undefined,
   });
+  // Asserted one by one: toEqual reads an expected `undefined` the same as a missing key.
+  expect(unwiredChildren).toBeUndefined();
+  expect(unwiredStaticData).toBeUndefined();
 });
 
 test("还没接线的路由：前一个文件测试里挂的子路由不在，测试外的改动也还原了", () => {
