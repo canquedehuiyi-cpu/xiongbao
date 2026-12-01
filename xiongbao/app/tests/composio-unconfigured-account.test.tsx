@@ -26,6 +26,7 @@ import {
 } from "@/lib/plugins/queries";
 import { Route as ConnectedAccountRoute } from "@/routes/_authed/settings/connections/apps/$key";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A Composio app on a deployment with no Composio key, as the person who would connect it sees it.
@@ -157,7 +158,7 @@ function renderAccount(composioConfigured: boolean) {
     getParentRoute: () => connectionsRoute,
     component: () => null,
   });
-  const account = (ConnectedAccountRoute as unknown as Updatable).update({
+  const account = editRoute(ConnectedAccountRoute as unknown as Updatable, {
     id: "/$key",
     path: "/$key",
     getParentRoute: () => connectionsRoute,

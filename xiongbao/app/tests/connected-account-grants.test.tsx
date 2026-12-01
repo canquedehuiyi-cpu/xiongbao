@@ -22,6 +22,7 @@ import { consentCopy } from "@/lib/plugins/enablement-notes";
 import type { GrantState } from "@/lib/plugins/grants";
 import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import { Route as ConnectedAccountRoute } from "@/routes/_authed/settings/connections/apps/$key";
+import { editRoute } from "./route-sandbox";
 
 /**
  * THE GRANT LIST on an app's own page, drawn by `GrantState`, grouped by permission, with the consent
@@ -211,15 +212,16 @@ function renderScreen(search = "") {
     getParentRoute: () => appRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     ConnectedAccountRoute as unknown as {
       update: (options: unknown) => typeof ConnectedAccountRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => appRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([appRoute.addChildren([indexRoute, wired])]),

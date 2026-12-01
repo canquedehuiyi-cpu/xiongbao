@@ -21,6 +21,7 @@ import {
 import { type AgentProfile, agentKeys } from "@/lib/agents/queries";
 import { queryClient as appQueryClient } from "@/query-client";
 import { Route as BotRoute } from "@/routes/_authed/_app/bot";
+import { editRoute } from "./route-sandbox";
 
 let originalRect: typeof HTMLElement.prototype.getBoundingClientRect;
 beforeAll(() => {
@@ -136,7 +137,7 @@ type TestFileRouteWiring = Parameters<typeof BotRoute.update>[0] & {
  * so this cast is confined to the file-route attachment point; the rendered component, router,
  * query data, and assertions stay typed.
  */
-const testBotRoute = BotRoute.update({
+const testBotRoute = editRoute(BotRoute, {
   id: "/bot",
   path: "/bot",
   getParentRoute: () => appRoute,

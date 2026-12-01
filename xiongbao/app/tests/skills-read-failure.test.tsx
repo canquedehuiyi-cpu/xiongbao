@@ -22,6 +22,7 @@ import { TeamSkillsSection } from "@/components/settings/team/team-skills-sectio
 import { EditSkill } from "@/components/skills/edit-skill";
 import { type PluginsPage, pluginKeys } from "@/lib/plugins/queries";
 import { Route as SkillsTabRoute } from "@/routes/_authed/settings/connections/skills/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * The three places skills are listed or opened, when `GET /api/plugins` fails.
@@ -145,13 +146,14 @@ function renderSkills(client: QueryClient) {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const skills = (
-    SkillsTabRoute as unknown as { update: (options: unknown) => unknown }
-  ).update({
-    id: "/connections/skills/",
-    path: "/connections/skills/",
-    getParentRoute: () => settingsRoute,
-  });
+  const skills = editRoute(
+    SkillsTabRoute as unknown as { update: (options: unknown) => unknown },
+    {
+      id: "/connections/skills/",
+      path: "/connections/skills/",
+      getParentRoute: () => settingsRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([settingsRoute.addChildren([skills as never])]),
   ]);

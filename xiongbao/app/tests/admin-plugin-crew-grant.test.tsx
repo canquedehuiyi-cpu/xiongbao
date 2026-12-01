@@ -22,6 +22,7 @@ import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import type { WakerGroup } from "@/lib/waker-groups/queries";
 import { Route as AdminAppRoute } from "@/routes/_authed/settings/connections/apps/$key";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Spec E2 on a connector's page: granting tools to a crew from the grant dialog.
@@ -209,13 +210,14 @@ function draw() {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const app = (
-    AdminAppRoute as unknown as { update: (options: unknown) => unknown }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => adminRoute,
-  });
+  const app = editRoute(
+    AdminAppRoute as unknown as { update: (options: unknown) => unknown },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([
       adminRoute.addChildren([pluginsRoute, app as never]),

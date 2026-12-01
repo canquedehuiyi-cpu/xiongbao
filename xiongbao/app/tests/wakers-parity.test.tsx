@@ -33,6 +33,7 @@ import {
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { seedQuietNeedsYou } from "./quiet-needs-you";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * M5b：员工墙并进了员工页（`/bots`），卡片画在分区里（你的员工、共享给你的……），排序在每个分区
@@ -198,7 +199,7 @@ function draw(entry = "/bots") {
     context: {},
     history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),

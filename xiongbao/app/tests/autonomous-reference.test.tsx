@@ -30,6 +30,7 @@ import { responsibilityKeys } from "@/lib/responsibilities";
 import { type RoutineRecord, routineKeys } from "@/lib/routines/queries";
 import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 自主工作 against the reference screenshot of that page:
@@ -300,7 +301,7 @@ function draw(
       initialEntries: [options.url ?? "/autonomous"],
     }),
     routeTree: root.addChildren([
-      AutonomousRoute.update({
+      editRoute(AutonomousRoute, {
         getParentRoute: () => root,
         path: "/autonomous",
       } as never),

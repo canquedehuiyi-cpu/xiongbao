@@ -28,6 +28,7 @@ import {
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { seedQuietNeedsYou } from "./quiet-needs-you";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 员工管理 against docs/design/ios-studio/04-员工管理.png (numbers from its theme.css): the
@@ -164,7 +165,7 @@ function draw(entry = "/bots") {
     context: {},
     history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),

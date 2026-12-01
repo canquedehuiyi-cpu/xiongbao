@@ -19,6 +19,7 @@ import {
 import { cleanup, render } from "@testing-library/react";
 import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import { Route as AdminPluginRoute } from "@/routes/_authed/settings/connections/apps/$key";
+import { editRoute } from "./route-sandbox";
 
 /**
  * The app page's brokered row, read by a team admin, on a deployment with no Composio key (spec D11):
@@ -134,15 +135,16 @@ function renderScreen() {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     AdminPluginRoute as unknown as {
       update: (options: unknown) => typeof AdminPluginRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([adminRoute.addChildren([indexRoute, wired])]),

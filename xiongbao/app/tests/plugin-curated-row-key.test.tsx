@@ -29,6 +29,7 @@ import {
   Route as ConnectedAccountRoute,
 } from "@/routes/_authed/settings/connections/apps/$key";
 import { Route as ConnectedAccountsRoute } from "@/routes/_authed/settings/connections/apps/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A curated connector whose row id is not its catalogue key.
@@ -208,7 +209,7 @@ function renderAdmin(at: string) {
     getParentRoute: () => adminRoute,
     component: TeamAppsSection,
   });
-  const app = (AdminAppRoute as unknown as Updatable).update({
+  const app = editRoute(AdminAppRoute as unknown as Updatable, {
     id: "/apps/$key",
     path: "/apps/$key",
     getParentRoute: () => adminRoute,
@@ -239,12 +240,12 @@ function renderSettings(at: string) {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const list = (ConnectedAccountsRoute as unknown as Updatable).update({
+  const list = editRoute(ConnectedAccountsRoute as unknown as Updatable, {
     id: "/connections/apps/",
     path: "/connections/apps/",
     getParentRoute: () => settingsRoute,
   });
-  const account = (ConnectedAccountRoute as unknown as Updatable).update({
+  const account = editRoute(ConnectedAccountRoute as unknown as Updatable, {
     id: "/connections/apps/$key",
     path: "/connections/apps/$key",
     getParentRoute: () => settingsRoute,

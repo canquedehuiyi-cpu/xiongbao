@@ -25,6 +25,7 @@ import {
   pluginKeys,
 } from "@/lib/plugins/queries";
 import { Route as BotAppRoute } from "@/routes/_authed/settings/connections/apps/$key_.bots.$agentId";
+import { editRoute } from "./route-sandbox";
 
 /**
  * What the per-Bot grant screen draws: which of its three pages a failed read returns, and the one
@@ -241,15 +242,16 @@ function renderScreen(queryClient: QueryClient) {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     BotAppRoute as unknown as {
       update: (options: unknown) => typeof BotAppRoute;
-    }
-  ).update({
-    id: "/apps/$key_/bots/$agentId",
-    path: "/apps/$key/bots/$agentId",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/$key_/bots/$agentId",
+      path: "/apps/$key/bots/$agentId",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([
       adminRoute.addChildren([pluginsRoute, appRoute, wired]),

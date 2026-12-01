@@ -36,6 +36,7 @@ import {
   stubFetchFor,
 } from "./settings-audience-kit";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /*
  * 门控（spec §10.2）：先是节组件本身，再是按五种受众锁住的整张矩阵（文件末尾）。
@@ -238,22 +239,30 @@ describe("renderAt 夹具", () => {
     expect(finalHref()).toBe("/settings/plans");
   }, 60000);
 
-  test("别的测试文件改过真路由的接线、没还原，renderAt 照样走生成的那棵树", async () => {
-    // 同 `settings-setup.test.tsx`：把真的部署设置路由挂到自己的小根上（`update` 原地改单例），用完不还原。
-    // 同一个 bun 进程里后跑的文件拿到的就是这样一条路由（Task 29 修复轮：分片 5 里子页用例就卡在这一页）。
+  /*
+   * 同 `settings-setup.test.tsx`：把真的部署设置路由挂到自己的小根上（`update` 原地改单例），用完不还原。从前同一个
+   * bun 进程里后跑的文件拿到的就是这样一条路由（Task 29 修复轮：分片 5 里子页用例就卡在这一页）。现在改路由一律经
+   * `editRoute`，测试里改的这条测试结束就还原；跨文件的那一半由 `route-sandbox.test.ts` 另起进程守着。
+   */
+  test("前一条测试改过真路由的接线、没还原……", () => {
     const root = createRootRoute({ component: Outlet });
     const settings = createRoute({
       path: "/settings",
       getParentRoute: () => root,
       component: Outlet,
     });
-    const borrowed = (
-      SetupRoute as unknown as { update: (options: unknown) => unknown }
-    ).update({ id: "/setup", path: "/setup", getParentRoute: () => settings });
+    const borrowed = editRoute(
+      SetupRoute as unknown as { update: (options: unknown) => unknown },
+      { id: "/setup", path: "/setup", getParentRoute: () => settings },
+    );
     createRouter({
       routeTree: root.addChildren([settings.addChildren([borrowed as never])]),
       history: createMemoryHistory({ initialEntries: ["/settings/setup"] }),
     });
+    expect(SetupRoute.options.getParentRoute?.()).toBe(settings as never);
+  });
+
+  test("……renderAt 照样走生成的那棵树", async () => {
     const { container, finalHref } = await renderAt(
       "/settings/setup",
       "team-admin",

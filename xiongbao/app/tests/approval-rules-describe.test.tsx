@@ -30,6 +30,7 @@ import type { ApprovalRuleTranslation } from "@/lib/approval-rules/translate";
 import type { ApprovalRuleInput } from "@/lib/approvals";
 import { Route as DescribeRoute } from "@/routes/_authed/settings/approvals/describe";
 import { teamAdminClient } from "./team-admin-client";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Team approval rules described in English, on Admin → Approvals → Describe it in words: the model's
@@ -162,13 +163,14 @@ function open() {
     getParentRoute: () => root,
     component: () => null,
   });
-  const describe = (
-    DescribeRoute as unknown as { update: (options: unknown) => never }
-  ).update({
-    id: "/settings/approvals/describe",
-    path: "/settings/approvals/describe",
-    getParentRoute: () => root,
-  });
+  const describe = editRoute(
+    DescribeRoute as unknown as { update: (options: unknown) => never },
+    {
+      id: "/settings/approvals/describe",
+      path: "/settings/approvals/describe",
+      getParentRoute: () => root,
+    },
+  );
   const queryClient = teamAdminClient();
   const router = createRouter({
     context: { queryClient },

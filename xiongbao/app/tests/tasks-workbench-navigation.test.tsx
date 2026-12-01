@@ -13,6 +13,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { agentKeys } from "@/lib/agents/queries";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A1 says the address is the filter state, so this file asks the router and the wire rather than the
@@ -136,7 +137,7 @@ type TestFileRouteWiring = Parameters<typeof TasksRoute.update>[0] & {
   getParentRoute: () => typeof app;
 };
 
-const tasksRoute = TasksRoute.update({
+const tasksRoute = editRoute(TasksRoute, {
   id: "/tasks",
   path: "/tasks",
   getParentRoute: () => app,

@@ -13,6 +13,7 @@ import { cleanup, render, waitFor } from "@testing-library/react";
 import { authKeys } from "@/lib/auth/queries";
 import { Route as ArcadeRoute } from "@/routes/_authed/settings/connections/apps/browse.arcade";
 import fixture from "../../server/tests/fixtures/arcade-catalogue.json";
+import { editRoute } from "./route-sandbox";
 
 /**
  * THE MEASURED LINES, ON A SCREEN SOMEBODY CAN REACH.
@@ -99,15 +100,16 @@ function renderDirectory() {
     getParentRoute: () => settingsRoute,
     component: () => <p>the plugins index</p>,
   });
-  const wired = (
+  const wired = editRoute(
     ArcadeRoute as unknown as {
       update: (options: unknown) => typeof ArcadeRoute;
-    }
-  ).update({
-    id: "/connections/apps/browse/arcade",
-    path: "/connections/apps/browse/arcade",
-    getParentRoute: () => settingsRoute,
-  });
+    },
+    {
+      id: "/connections/apps/browse/arcade",
+      path: "/connections/apps/browse/arcade",
+      getParentRoute: () => settingsRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([settingsRoute.addChildren([pluginsRoute, wired])]),
   ]);

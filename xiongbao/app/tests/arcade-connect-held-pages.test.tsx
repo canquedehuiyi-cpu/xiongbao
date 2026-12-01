@@ -25,6 +25,7 @@ import type { GrantState } from "@/lib/plugins/grants";
 import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
 import { Route as ConnectedAccountRoute } from "@/routes/_authed/settings/connections/apps/$key";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * X8 的 `200 { connected: true }`，在三个自己跳去授权页的地方：一个应用自己的页面上的代理连接行
@@ -241,15 +242,16 @@ function renderAppPage(serverId: string) {
     getParentRoute: () => appRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     ConnectedAccountRoute as unknown as {
       update: (options: unknown) => typeof ConnectedAccountRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => appRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([appRoute.addChildren([indexRoute, wired])]),
@@ -462,15 +464,16 @@ test("coming back with ?action= names the action that was just authorized", asyn
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const wired = (
+  const wired = editRoute(
     ConnectedAccountRoute as unknown as {
       update: (options: unknown) => typeof ConnectedAccountRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => appRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authedRoute.addChildren([appRoute.addChildren([wired])]),

@@ -17,6 +17,7 @@ import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
 import { Route as TaskDetailRoute } from "@/routes/_authed/_app/tasks.$taskId";
 import { setSkin } from "@/skins/store";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 交付闭环第三期 Task 8（规格 `docs/specs/2026-11-15-delivery-loop.md` 第 3、7 节，设计稿 1、2）：看板上
@@ -374,12 +375,12 @@ type Wiring<R extends { update: (options: never) => unknown }> = Parameters<
   R["update"]
 >[0] & { id: string; path: string; getParentRoute: () => unknown };
 
-const tasksRoute = TasksRoute.update({
+const tasksRoute = editRoute(TasksRoute, {
   id: "/tasks",
   path: "/tasks",
   getParentRoute: () => app,
 } as Wiring<typeof TasksRoute>);
-const detailRoute = TaskDetailRoute.update({
+const detailRoute = editRoute(TaskDetailRoute, {
   id: "/$taskId",
   path: "$taskId",
   getParentRoute: () => tasksRoute,

@@ -20,6 +20,7 @@ import { Route as LegacyRoleTemplatesRoute } from "@/routes/_authed/_app/role-te
 import { Route as LegacySkillsRoute } from "@/routes/_authed/_app/skills";
 import { Route as SettingsSkillsRoute } from "@/routes/_authed/settings/connections/skills/index";
 import { Route as LegacySettingsMemoryRoute } from "@/routes/_authed/settings/memory";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 能力（`/capabilities/*`）的页签路由，加上转到它们的旧地址（`/resources?tab=`、`/skills`、`/knowledge`、
@@ -41,14 +42,17 @@ export function capabilitiesRouter({
     component: () => <Outlet />,
   });
   const mount = (route: unknown, path: string) =>
-    (route as { update: (options: unknown) => AnyRoute }).update({
-      getParentRoute: () => root,
-      // `id` too: once the generated route tree has been imported in this process it has set each
-      // route's `id` (e.g. both 能力 › 技能 and the old `/skills` became `/skills`), and an `id` left
-      // over from it makes two routes collide here.
-      id: path,
-      path,
-    } as never);
+    editRoute(
+      route as { update: (options: unknown) => AnyRoute },
+      {
+        getParentRoute: () => root,
+        // `id` too: once the generated route tree has been imported in this process it has set each
+        // route's `id` (e.g. both 能力 › 技能 and the old `/skills` became `/skills`), and an `id` left
+        // over from it makes two routes collide here.
+        id: path,
+        path,
+      } as never,
+    );
   const stub = (path: string, name: string): AnyRoute =>
     createRoute({
       getParentRoute: () => root,

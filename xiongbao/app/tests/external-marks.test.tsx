@@ -53,6 +53,7 @@ import { ContactsPage } from "@/skins/xiongbao/contacts";
 import { EmployeeCardContext } from "@/skins/xiongbao/employee-card";
 import { MessageList } from "@/skins/xiongbao/message-list";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 type Sent = { url: string; method: string; body: unknown };
 const sent: Sent[] = [];
@@ -421,7 +422,7 @@ describe("对话顶栏", () => {
       getParentRoute: () => authed,
       component: Outlet,
     });
-    const conversation = ChannelRoute.update({
+    const conversation = editRoute(ChannelRoute, {
       id: "/channel/$channelId",
       path: "/channel/$channelId",
       getParentRoute: () => app,

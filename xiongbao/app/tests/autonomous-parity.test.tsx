@@ -32,6 +32,7 @@ import { responsibilityKeys } from "@/lib/responsibilities";
 import { routineKeys } from "@/lib/routines/queries";
 import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Parity plan, 自主工作 (`/autonomous-work` in the reference): the header's primary action, the one
@@ -311,7 +312,7 @@ function draw(
       initialEntries: [options.url ?? "/autonomous"],
     }),
     routeTree: root.addChildren([
-      AutonomousRoute.update({
+      editRoute(AutonomousRoute, {
         getParentRoute: () => root,
         path: "/autonomous",
       } as never),

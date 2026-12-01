@@ -28,6 +28,7 @@ import {
 import { autonomousKeys } from "@/lib/autonomous/queries";
 import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * D06 AUT1/AUT2/AUT4 and C1 on the 自主工作 page: the automations list with each one's triggers,
@@ -492,7 +493,7 @@ test("C1: on 自主工作, 全部员工 shows the automations beside every cowor
       initialEntries: ["/autonomous?view=agents"],
     }),
     routeTree: root.addChildren([
-      AutonomousRoute.update({
+      editRoute(AutonomousRoute, {
         getParentRoute: () => root,
         path: "/autonomous",
       } as never),

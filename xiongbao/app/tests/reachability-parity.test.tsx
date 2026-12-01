@@ -23,6 +23,7 @@ import { deliveryKey, type Reachability } from "@/lib/delivery";
 import { modelKeys } from "@/lib/models/queries";
 import { Route as ReachabilityRoute } from "@/routes/_authed/_app/reachability";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Parity plan, @Waker row (`/at-waker` → our `/reachability`).
@@ -227,7 +228,7 @@ function draw(path = "/reachability", reach: Reachability = REACH) {
     context: {},
     history: createMemoryHistory({ initialEntries: [path] }),
     routeTree: root.addChildren([
-      ReachabilityRoute.update({
+      editRoute(ReachabilityRoute, {
         getParentRoute: () => root,
         path: "/reachability",
       } as never),

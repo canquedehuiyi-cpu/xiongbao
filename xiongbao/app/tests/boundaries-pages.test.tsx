@@ -24,6 +24,7 @@ import { Route as BoundariesRoute } from "@/routes/_authed/settings/approvals/bo
 import { Route as RuleRoute } from "@/routes/_authed/settings/approvals/boundaries_.$index";
 import { Route as NewRuleRoute } from "@/routes/_authed/settings/approvals/boundaries_.new";
 import { teamAdminClient } from "./team-admin-client";
+import { editRoute } from "./route-sandbox";
 
 /**
  * The Boundaries screens: the list reads rules by name, adding one saves its name beside it, and
@@ -124,7 +125,7 @@ function open(path: string) {
     component: Outlet,
   });
   const wire = (route: unknown, id: string, at: string) =>
-    (route as { update: (options: unknown) => never }).update({
+    editRoute(route as { update: (options: unknown) => never }, {
       id,
       path: at,
       getParentRoute: () => admin,

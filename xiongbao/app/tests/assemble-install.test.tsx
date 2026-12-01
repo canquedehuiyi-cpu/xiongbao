@@ -17,6 +17,7 @@ import { pluginKeys } from "@/lib/plugins/queries";
 import { Route as BotProfileRoute } from "@/routes/_authed/_app/bots.$agentId.index";
 import { Route as AssembleRoute } from "@/routes/_authed/_app/bots.$agentId.setup";
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Ticket 015 acceptance, at the screen where it is decided: installing a skill on one coworker is a
@@ -122,15 +123,15 @@ function draw(grantedSlugs: string[]) {
       // `as never` on the parent: TanStack's own file route is already registered in the generated
       // tree with its real parent, and this only needs it answering to a different address for the
       // duration of one render. `agent-roster-error.test.tsx` casts the same way for the same reason.
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),
-      BotProfileRoute.update({
+      editRoute(BotProfileRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId",
       } as never),
-      AssembleRoute.update({
+      editRoute(AssembleRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId/setup",
       } as never),

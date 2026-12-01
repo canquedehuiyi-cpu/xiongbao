@@ -29,6 +29,7 @@ import { Route as RoutinesRoute } from "@/routes/_authed/_app/routines";
 import { Route as WakersRoute } from "@/routes/_authed/_app/wakers";
 import { seedQuietNeedsYou } from "./quiet-needs-you";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 「所有重复的都归档」: the pages that duplicated a workbench page are archived into it.
@@ -181,7 +182,7 @@ function draw(
       component: () => <p>stub {path}</p>,
     } as never);
   const at = <T,>(route: T, path: string): T =>
-    (route as { update: (options: unknown) => T }).update({
+    editRoute(route as { update: (options: unknown) => T }, {
       getParentRoute: () => root,
       path,
     });

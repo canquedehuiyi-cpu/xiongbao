@@ -13,6 +13,7 @@ import { ApprovalInbox } from "@/components/approvals/inbox";
 import type { ApprovalInboxData } from "@/lib/approvals";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Landing on the one approval a group line is stopped on.
@@ -148,7 +149,7 @@ test("an id naming nothing waiting marks no other row", async () => {
 
 function page(entry: string) {
   const rootRoute = createRootRoute({ component: () => <Outlet /> });
-  const route = ApprovalsRoute.update({
+  const route = editRoute(ApprovalsRoute, {
     id: "/approvals",
     path: "/approvals",
     getParentRoute: () => rootRoute,

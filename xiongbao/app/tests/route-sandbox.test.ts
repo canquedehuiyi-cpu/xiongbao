@@ -1,0 +1,188 @@
+import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import "@/routeTree.gen";
+import { Route as ConnectionsRoute } from "@/routes/_authed/settings/connections/index";
+import { Route as DescribeRoute } from "@/routes/_authed/settings/team/permissions.describe";
+import { editRoute } from "./route-sandbox";
+
+/*
+ * 守着 `./route-sandbox` 的两头：改路由只经 `editRoute`（静态扫描），经它改的路由按时还原（本进程里看一条测试，
+ * 另起进程看两个文件）。为什么要有沙箱，见 `route-sandbox.ts` 开头。
+ */
+
+const APP = join(import.meta.dir, "..");
+
+/* -------------------- 同一进程、同一文件：两种时机 -------------------- */
+
+const pristineConnections = { ...ConnectionsRoute.options };
+const pristineDescribeGuard = DescribeRoute.options.beforeLoad;
+const fileRoot = { isRoot: true };
+
+/* 模块顶层改的：本文件每条测试都看得到，换文件才还原。 */
+editRoute(DescribeRoute, {
+  beforeLoad: undefined,
+  getParentRoute: () => fileRoot,
+} as never);
+
+describe("一个文件之内", () => {
+  test("测试里改的，在这条测试里生效", () => {
+    editRoute(ConnectionsRoute, {
+      id: "/settings/connections",
+      path: "/settings/connections",
+      getParentRoute: () => fileRoot,
+      staticData: { planted: true },
+    } as never);
+    expect(ConnectionsRoute.options.path).toBe("/settings/connections");
+    expect(ConnectionsRoute.options.staticData).toEqual({ planted: true });
+  });
+
+  test("……这条测试结束就还原：多加的键删掉，原来的值放回，options 还是原来那个对象", () => {
+    expect(ConnectionsRoute.options).toEqual(pristineConnections);
+    expect("staticData" in ConnectionsRoute.options).toBe(
+      "staticData" in pristineConnections,
+    );
+  });
+
+  test("模块顶层改的，整个文件里一直在", () => {
+    expect(DescribeRoute.options.beforeLoad).toBeUndefined();
+    expect(DescribeRoute.options.getParentRoute?.()).toBe(fileRoot);
+    expect(typeof pristineDescribeGuard).toBe("function");
+  });
+});
+
+/* -------------------- 同一进程、前后两个文件 -------------------- */
+
+/** 另起一个 bun 进程（在 app/ 下，读同一份 bunfig 的 preload），按给定顺序跑两个夹具文件。 */
+function runFixtures(env: Record<string, string> = {}) {
+  const result = Bun.spawnSync({
+    cmd: [
+      process.execPath,
+      "test",
+      "./tests/route-sandbox-edits.fixture.tsx",
+      "./tests/route-sandbox-reads.fixture.tsx",
+    ],
+    cwd: APP,
+    env: { PATH: process.env.PATH ?? "", ...env },
+  });
+  return {
+    exitCode: result.exitCode,
+    output: `${result.stdout.toString()}${result.stderr.toString()}`,
+  };
+}
+
+describe("一个文件改了路由，同一进程里之后跑的文件", () => {
+  test("拿到的仍是生成文件接的那棵树", () => {
+    const { exitCode, output } = runFixtures();
+    expect(output).toContain(" 3 pass");
+    expect(output).toContain(" 0 fail");
+    expect(exitCode).toBe(0);
+  }, 60000);
+
+  test("不经沙箱还原就拿到坏树：夹具确实把路由改坏了，上一条不是白过", () => {
+    const { exitCode, output } = runFixtures({ XIONGBAO_ROUTE_SANDBOX: "off" });
+    expect(output).toContain(
+      "(fail) 前一个文件改过的路由，这里拿到的是生成文件接的样子",
+    );
+    expect(exitCode).not.toBe(0);
+  }, 60000);
+});
+
+/* -------------------- 静态：没有绕过沙箱的 `.update(` -------------------- */
+
+/**
+ * 一段源码里改路由的 `.update(` 调用：接收者看着像路由（名字里有 route，或是带 `update:` 的类型断言），
+ * 或参数里有 `getParentRoute`。注释里的不算；`createHash(…).update(…)` 这类不是路由的不算。
+ */
+function routeUpdatesIn(source: string): string[] {
+  const code = source
+    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "))
+    .replace(/(^|[^:\\"'`])\/\/.*$/gm, "$1");
+  const found: string[] = [];
+  for (const match of code.matchAll(/\.update\(/g)) {
+    const at = match.index ?? 0;
+    let end = at - 1;
+    while (end >= 0 && /\s/.test(code[end] ?? "")) end -= 1;
+    let start = end;
+    if (code[end] === ")") {
+      let depth = 0;
+      for (; start >= 0; start -= 1) {
+        if (code[start] === ")") depth += 1;
+        else if (code[start] === "(") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+      }
+    } else {
+      while (start > 0 && /[\w.$]/.test(code[start - 1] ?? "")) start -= 1;
+    }
+    const receiver = code.slice(start, end + 1);
+    const args = code.slice(at, at + 400);
+    if (
+      /route/i.test(receiver) ||
+      /update:/.test(receiver) ||
+      /getParentRoute/.test(args.split(/\)\s*[;,\]]/)[0] ?? "")
+    ) {
+      const line = code.slice(0, at).split("\n").length;
+      found.push(`${line}: ${receiver.replace(/\s+/g, " ").trim()}.update(`);
+    }
+  }
+  return found;
+}
+
+/** app 下的测试与测试支撑文件：`tests/` 全部，加上 `src/` 里与源码放在一起的 `*.test.*`。 */
+function testSources(): string[] {
+  const files: string[] = [];
+  const walk = (directory: string, all: boolean) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === "node_modules") continue;
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) walk(path, all);
+      else if (
+        /\.(ts|tsx)$/.test(entry.name) &&
+        (all || /\.test\.(ts|tsx)$/.test(entry.name))
+      ) {
+        files.push(path);
+      }
+    }
+  };
+  walk(join(APP, "tests"), true);
+  walk(join(APP, "src"), false);
+  return files;
+}
+
+describe("改路由只经 editRoute", () => {
+  test("扫描认得出改路由的写法，也放过不是路由的 update", () => {
+    expect(
+      routeUpdatesIn(
+        [
+          "const a = TasksRoute.update({ id: '/tasks', getParentRoute: () => root });",
+          "const b = (",
+          "  ArcadeRoute as unknown as { update: (options: unknown) => never }",
+          ").update({ path: '/x' });",
+          "const c = route.update({ getParentRoute: () => app, path } as never);",
+          "const d = createHash('sha256').update(text).digest('hex');",
+          "// 不少测试用 `Route.update({ id, path, getParentRoute })` 挂到小根上",
+          "/* 或者 `(X as never).update({ getParentRoute })` */",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      "1: TasksRoute.update(",
+      "4: ( ArcadeRoute as unknown as { update: (options: unknown) => never } ).update(",
+      "5: route.update(",
+    ]);
+  });
+
+  test("测试文件里没有直接 .update( 路由的", () => {
+    const offenders: string[] = [];
+    for (const file of testSources()) {
+      if (file.endsWith(join("tests", "route-sandbox.ts"))) continue;
+      if (file === import.meta.path) continue;
+      for (const hit of routeUpdatesIn(readFileSync(file, "utf8"))) {
+        offenders.push(`${relative(APP, file)}:${hit}`);
+      }
+    }
+    // 改用 `editRoute(Route, { … })`（`./route-sandbox`）：它记下改之前的样子，按时还原。
+    expect(offenders).toEqual([]);
+  });
+});

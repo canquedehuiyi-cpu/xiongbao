@@ -38,6 +38,7 @@ import { GoalBody } from "@/skins/xiongbao/conversation-sidebar/goal";
 import { ExtendDialog } from "@/skins/xiongbao/delivery-actions";
 import type { SidebarGoal } from "../../shared/conversation-sidebar";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 交付闭环第三期 Task 10（规格第 10、12 节，设计稿 4、5、6）：「我」→ 通知里的作息能保存、回显，第一次打开时
@@ -360,17 +361,17 @@ type Wiring<R extends { update: (options: never) => unknown }> = Parameters<
   R["update"]
 >[0] & { id: string; path: string; getParentRoute: () => unknown };
 
-const briefingRoute = BriefingRoute.update({
+const briefingRoute = editRoute(BriefingRoute, {
   id: "/briefing",
   path: "/briefing",
   getParentRoute: () => app,
 } as Wiring<typeof BriefingRoute>);
-const tasksRoute = TasksRoute.update({
+const tasksRoute = editRoute(TasksRoute, {
   id: "/tasks",
   path: "/tasks",
   getParentRoute: () => app,
 } as Wiring<typeof TasksRoute>);
-const detailRoute = TaskDetailRoute.update({
+const detailRoute = editRoute(TaskDetailRoute, {
   id: "/$taskId",
   path: "$taskId",
   getParentRoute: () => tasksRoute,

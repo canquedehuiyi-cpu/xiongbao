@@ -37,6 +37,7 @@ import type { PluginSkill, PluginsPage } from "@/lib/plugins/queries";
 import type { ResponsibilityRecord } from "@/lib/responsibilities";
 import { Route as ResponsibilitiesRoute } from "@/routes/_authed/_app/responsibilities";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 let registeredHere = false;
 beforeAll(() => {
@@ -83,7 +84,7 @@ function drawAt(
     // 页面自己的文件路由放进这棵树：它用 `Route.useSearch()` 按自己的路由 id 读查询参数，
     // 别的测试文件先导入 routeTree.gen 时这个 id 已经定成应用里的那个，另建一个路由就对不上了。
     "route" in page
-      ? page.route.update({
+      ? editRoute(page.route, {
           getParentRoute: () => root,
           path: page.path,
         } as never)

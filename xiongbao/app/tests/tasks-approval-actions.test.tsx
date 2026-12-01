@@ -19,6 +19,7 @@ import {
 import { agentKeys } from "@/lib/agents/queries";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Spec A8: approving or rejecting inside the board moves the task without a reload -- 批准 → 进行中,
@@ -269,7 +270,7 @@ type TestFileRouteWiring = Parameters<typeof TasksRoute.update>[0] & {
   getParentRoute: () => typeof app;
 };
 
-const tasksRoute = TasksRoute.update({
+const tasksRoute = editRoute(TasksRoute, {
   id: "/tasks",
   path: "/tasks",
   getParentRoute: () => app,

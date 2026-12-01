@@ -52,6 +52,7 @@ import { queryClient } from "@/query-client";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
 import { speakerOf } from "@/skins/xiongbao/message-list";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 type Sent = { url: string; method: string; body: unknown };
 const sent: Sent[] = [];
@@ -706,7 +707,7 @@ function openApproval(id: string) {
     getParentRoute: () => authed,
     component: Outlet,
   });
-  const approvals = ApprovalsRoute.update({
+  const approvals = editRoute(ApprovalsRoute, {
     id: "/approvals",
     path: "/approvals",
     getParentRoute: () => app,

@@ -26,6 +26,7 @@ import {
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { seedQuietNeedsYou } from "./quiet-needs-you";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Ticket 023 acceptance at the screen where a person names a crew (spec D1-D5).
@@ -177,7 +178,7 @@ function draw() {
     context: {},
     history: createMemoryHistory({ initialEntries: ["/bots"] }),
     routeTree: root.addChildren([
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),

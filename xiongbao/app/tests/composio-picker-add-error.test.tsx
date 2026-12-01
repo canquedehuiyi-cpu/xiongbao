@@ -21,6 +21,7 @@ import userEvent from "@testing-library/user-event";
 import { authKeys } from "@/lib/auth/queries";
 import { Route as ComposioRoute } from "@/routes/_authed/settings/connections/apps/browse.composio";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * WHAT A FAILED ADD SAYS WHEN A SECOND ADD IS PRESSED BEFORE THE FIRST ONE ANSWERS.
@@ -157,15 +158,16 @@ function renderPicker() {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     ComposioRoute as unknown as {
       update: (options: unknown) => typeof ComposioRoute;
-    }
-  ).update({
-    id: "/apps/browse/composio",
-    path: "/apps/browse/composio",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/browse/composio",
+      path: "/apps/browse/composio",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([adminRoute.addChildren([pluginsRoute, wired])]),
   ]);

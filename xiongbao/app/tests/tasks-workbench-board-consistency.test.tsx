@@ -14,6 +14,7 @@ import userEvent from "@testing-library/user-event";
 import { agentKeys } from "@/lib/agents/queries";
 import { laneOf, Route as TasksRoute } from "@/routes/_authed/_app/tasks";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A2 asks one thing of the board: the two shapes must be two shapes of THE SAME READ, not two
@@ -128,7 +129,7 @@ type TestFileRouteWiring = Parameters<typeof TasksRoute.update>[0] & {
   getParentRoute: () => typeof app;
 };
 
-const tasksRoute = TasksRoute.update({
+const tasksRoute = editRoute(TasksRoute, {
   id: "/tasks",
   path: "/tasks",
   getParentRoute: () => app,

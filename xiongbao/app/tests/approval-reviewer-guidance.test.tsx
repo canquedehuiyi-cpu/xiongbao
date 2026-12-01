@@ -28,6 +28,7 @@ import type { GuidanceReading } from "@/lib/reviewer-guidance/check";
 import type { GuidanceBacktest } from "@/lib/reviewer-guidance/queries";
 import { Route as GuidanceRoute } from "@/routes/_authed/settings/approvals/guidance";
 import { teamAdminClient } from "./team-admin-client";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Guidance for auto-review on Admin → Approvals: written, checked by a reading that sees only the
@@ -181,13 +182,14 @@ function open() {
     getParentRoute: () => root,
     component: () => null,
   });
-  const guidance = (
-    GuidanceRoute as unknown as { update: (options: unknown) => never }
-  ).update({
-    id: "/settings/approvals/guidance",
-    path: "/settings/approvals/guidance",
-    getParentRoute: () => root,
-  });
+  const guidance = editRoute(
+    GuidanceRoute as unknown as { update: (options: unknown) => never },
+    {
+      id: "/settings/approvals/guidance",
+      path: "/settings/approvals/guidance",
+      getParentRoute: () => root,
+    },
+  );
   const queryClient = teamAdminClient();
   const router = createRouter({
     context: { queryClient },

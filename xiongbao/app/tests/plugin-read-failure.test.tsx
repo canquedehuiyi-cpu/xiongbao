@@ -24,6 +24,7 @@ import {
   Route as ConnectedAccountRoute,
 } from "@/routes/_authed/settings/connections/apps/$key";
 import { Route as AdminToolRoute } from "@/routes/_authed/settings/connections/apps/$key_.tools.$tool";
+import { editRoute } from "./route-sandbox";
 
 /**
  * A connector's own pages, when `GET /api/plugins` fails.
@@ -152,12 +153,12 @@ function renderAdmin(client: QueryClient, at: string) {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const app = (AdminAppRoute as unknown as Updatable).update({
+  const app = editRoute(AdminAppRoute as unknown as Updatable, {
     id: "/apps/$key",
     path: "/apps/$key",
     getParentRoute: () => adminRoute,
   });
-  const tool = (AdminToolRoute as unknown as Updatable).update({
+  const tool = editRoute(AdminToolRoute as unknown as Updatable, {
     id: "/apps/$key_/tools/$tool",
     path: "/apps/$key/tools/$tool",
     getParentRoute: () => adminRoute,
@@ -197,7 +198,7 @@ function renderAccount(client: QueryClient) {
     getParentRoute: () => settingsRoute,
     component: () => null,
   });
-  const account = (ConnectedAccountRoute as unknown as Updatable).update({
+  const account = editRoute(ConnectedAccountRoute as unknown as Updatable, {
     id: "/apps/$key",
     path: "/apps/$key",
     getParentRoute: () => settingsRoute,

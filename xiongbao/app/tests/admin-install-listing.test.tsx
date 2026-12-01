@@ -27,6 +27,7 @@ import type {
 } from "@/lib/plugins/queries";
 import { Route as AdminToolRoute } from "@/routes/_authed/settings/connections/apps/$key_.tools.$tool";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story E3 (D08), the administrator's half: 上架 is a switch on the tool page (it lists the whole
@@ -205,7 +206,7 @@ function drawTool(serverId = APP_KEY) {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const tool = (AdminToolRoute as unknown as Updatable).update({
+  const tool = editRoute(AdminToolRoute as unknown as Updatable, {
     id: "/apps/$key_/tools/$tool",
     path: "/apps/$key/tools/$tool",
     getParentRoute: () => adminRoute,

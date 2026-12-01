@@ -28,6 +28,7 @@ import { Route as BotDetailRoute } from "@/routes/_authed/_app/bots.$agentId.ind
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { seedQuietNeedsYou } from "./quiet-needs-you";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story F1, stage 1, after onboarding: the 分身 reads 待配置 on the employee list until its first
@@ -143,7 +144,7 @@ function drawWakers(queryClient: QueryClient) {
     // M5b：员工墙并进了员工页（`/bots`）。
     history: createMemoryHistory({ initialEntries: ["/bots"] }),
     routeTree: root.addChildren([
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),
@@ -346,7 +347,7 @@ function drawDetail(profile: AgentProfile) {
       initialEntries: [`/bots/${profile.id}`],
     }),
     routeTree: root.addChildren([
-      BotDetailRoute.update({
+      editRoute(BotDetailRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId",
       } as never),

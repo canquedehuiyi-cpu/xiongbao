@@ -31,6 +31,7 @@ import { WakerFlowDetail } from "@/routes/_authed/_app/wakerflows.$flowId";
 import { Route as WakerFlowsIndexRoute } from "@/routes/_authed/_app/wakerflows.index";
 import { Route as WakerFlowsNewRoute } from "@/routes/_authed/_app/wakerflows.new";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Stories WF4 and WF5 at the screen a person uses (spec D10): a saved Flow read back, run from a form
@@ -234,11 +235,11 @@ function draw(entry: string) {
     context: {},
     history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
-      WakerFlowsIndexRoute.update({
+      editRoute(WakerFlowsIndexRoute, {
         getParentRoute: () => root,
         path: "/wakerflows/",
       } as never),
-      WakerFlowsNewRoute.update({
+      editRoute(WakerFlowsNewRoute, {
         getParentRoute: () => root,
         path: "/wakerflows/new",
       } as never),

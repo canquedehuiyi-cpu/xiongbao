@@ -21,6 +21,7 @@ import { type AgentProfile, agentKeys } from "@/lib/agents/queries";
 import { Route as AgentsRoute } from "@/routes/_authed/_app/agents/index";
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { Route as HomeRoute } from "@/routes/_authed/_app/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Both agent-facing screens read the same `agentListQueryOptions()` query, and both drew their
@@ -269,26 +270,28 @@ function renderAgents(queryClient: QueryClient) {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const wired = (
+  const wired = editRoute(
     AgentsRoute as unknown as {
       update: (options: unknown) => typeof AgentsRoute;
-    }
-  ).update({
-    id: "/agents/",
-    path: "/agents/",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/agents/",
+      path: "/agents/",
+      getParentRoute: () => appRoute,
+    },
+  );
   // The archived roster's redirect target, under the same decoy chain so its own
   // `Route.useSearch()` / `useNavigate()` resolve to `/_authed/_app/bots/`, its real id.
-  const wall = (
+  const wall = editRoute(
     BotsRoute as unknown as {
       update: (options: unknown) => typeof BotsRoute;
-    }
-  ).update({
-    id: "/bots/",
-    path: "/bots/",
-    getParentRoute: () => appRoute,
-  });
+    },
+    {
+      id: "/bots/",
+      path: "/bots/",
+      getParentRoute: () => appRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([appRoute.addChildren([wired, wall])]),
   ]);
@@ -670,7 +673,7 @@ test("restoring after a decoy render leaves no trace on the exported Route singl
     update: (options: unknown) => unknown;
     init: (opts: { originalIndex: number }) => void;
   };
-  route.update({
+  editRoute(route, {
     id: "/agents/",
     path: "/agents/",
     getParentRoute: () => decoyParentRoute,
@@ -728,7 +731,7 @@ test("the pristine snapshot's options is never the live route's, and a restore l
     update: (options: unknown) => unknown;
     init: (opts: { originalIndex: number }) => void;
   };
-  route.update({
+  editRoute(route, {
     id: "/agents/",
     path: "/agents/",
     getParentRoute: decoyGetParentRoute,

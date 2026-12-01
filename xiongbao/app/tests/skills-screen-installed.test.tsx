@@ -18,6 +18,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, render } from "@testing-library/react";
 import { Route as SkillsTabRoute } from "@/routes/_authed/settings/connections/skills/index";
+import { editRoute } from "./route-sandbox";
 
 /**
  * 能力 › 技能: each card says how many of the person's OWN employees (`mine === true`, summoned ones
@@ -145,13 +146,14 @@ function renderSkills(entry = "/settings/connections/skills") {
     getParentRoute: () => authedRoute,
     component: Outlet,
   });
-  const skills = (
-    SkillsTabRoute as unknown as { update: (options: unknown) => unknown }
-  ).update({
-    id: "/connections/skills/",
-    path: "/connections/skills/",
-    getParentRoute: () => settingsRoute,
-  });
+  const skills = editRoute(
+    SkillsTabRoute as unknown as { update: (options: unknown) => unknown },
+    {
+      id: "/connections/skills/",
+      path: "/connections/skills/",
+      getParentRoute: () => settingsRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([settingsRoute.addChildren([skills as never])]),
   ]);

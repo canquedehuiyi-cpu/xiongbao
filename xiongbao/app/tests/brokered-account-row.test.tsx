@@ -32,6 +32,7 @@ import {
 } from "@/routes/_authed/settings/connections/apps/$key";
 import { BROKERED_PROBE_OUTCOMES } from "../../server/src/plugins/store";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * The brokered account row, on both screens that draw it.
@@ -764,15 +765,16 @@ function renderAccountScreen(
     getParentRoute: () => settingsRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     ConnectedAccountRoute as unknown as {
       update: (options: unknown) => typeof ConnectedAccountRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => settingsRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => settingsRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([settingsRoute.addChildren([indexRoute, wired])]),
   ]);
@@ -817,15 +819,16 @@ function renderAdminScreen(client: QueryClient) {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const wired = (
+  const wired = editRoute(
     AdminAppRoute as unknown as {
       update: (options: unknown) => typeof AdminAppRoute;
-    }
-  ).update({
-    id: "/apps/$key",
-    path: "/apps/$key",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/$key",
+      path: "/apps/$key",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const tree = rootRoute.addChildren([
     authedRoute.addChildren([adminRoute.addChildren([pluginsRoute, wired])]),
   ]);

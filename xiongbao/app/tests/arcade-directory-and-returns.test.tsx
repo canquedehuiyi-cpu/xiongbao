@@ -19,6 +19,7 @@ import {
 } from "@/routes/_authed/settings/connections/apps/index";
 import { AUTHORIZATION_REFUSALS } from "../../server/src/plugins/arcade-routes";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * X8 的两处读者：
@@ -86,15 +87,16 @@ function renderDirectory(apps: ComposioApp[]) {
     getParentRoute: () => adminRoute,
     component: () => <p>the plugins index</p>,
   });
-  const wired = (
+  const wired = editRoute(
     ComposioRoute as unknown as {
       update: (options: unknown) => typeof ComposioRoute;
-    }
-  ).update({
-    id: "/apps/browse/composio",
-    path: "/apps/browse/composio",
-    getParentRoute: () => adminRoute,
-  });
+    },
+    {
+      id: "/apps/browse/composio",
+      path: "/apps/browse/composio",
+      getParentRoute: () => adminRoute,
+    },
+  );
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });

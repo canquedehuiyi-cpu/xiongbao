@@ -29,6 +29,7 @@ import { queryClient } from "@/query-client";
 import type { RouterContext } from "@/router-context";
 import { Route as OnboardingRoute } from "@/routes/_authed/onboarding";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Where somebody is in onboarding lives in the address: `?step=<id>`. A reload stays on the step,
@@ -188,15 +189,16 @@ function open(path: string, given?: ReturnType<typeof createMemoryHistory>) {
     getParentRoute: () => authedRoute,
     component: () => <p>Home</p>,
   });
-  const wired = (
+  const wired = editRoute(
     OnboardingRoute as unknown as {
       update: (options: unknown) => typeof OnboardingRoute;
-    }
-  ).update({
-    id: "/onboarding",
-    path: "/onboarding",
-    getParentRoute: () => authedRoute,
-  });
+    },
+    {
+      id: "/onboarding",
+      path: "/onboarding",
+      getParentRoute: () => authedRoute,
+    },
+  );
   const history = given ?? createMemoryHistory({ initialEntries: [path] });
   const router = createRouter({
     routeTree: rootRoute.addChildren([

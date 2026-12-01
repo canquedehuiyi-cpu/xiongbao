@@ -21,6 +21,7 @@ import { Route as BotProfileRoute } from "@/routes/_authed/_app/bots.$agentId.in
 import { Route as AssembleRoute } from "@/routes/_authed/_app/bots.$agentId.setup";
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Story RES1 (D08) on the assembly page: which of the person's knowledge bases this coworker may
@@ -189,15 +190,15 @@ function draw({
     routeTree: root.addChildren([
       // `as never`, as in `assemble-install.test.tsx`: the file routes are registered in the
       // generated tree under their real parents, and this only re-addresses them for one render.
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),
-      BotProfileRoute.update({
+      editRoute(BotProfileRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId",
       } as never),
-      AssembleRoute.update({
+      editRoute(AssembleRoute, {
         getParentRoute: () => root,
         path: "/bots/$agentId/setup",
       } as never),

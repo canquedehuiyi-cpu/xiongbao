@@ -17,6 +17,7 @@ import { type PipelineTemplate, pipelineKeys } from "@/lib/pipelines/queries";
 import { type WakerGroup, wakerGroupKeys } from "@/lib/waker-groups/queries";
 import { Route as PipelinesRoute } from "@/routes/_authed/_app/pipelines";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Spec I6 at the press: 运行 on a template naming coworkers the person may not use is refused whole by
@@ -123,7 +124,7 @@ function draw(queryClient: QueryClient) {
     context: {},
     history: createMemoryHistory({ initialEntries: ["/pipelines"] }),
     routeTree: root.addChildren([
-      PipelinesRoute.update({
+      editRoute(PipelinesRoute, {
         getParentRoute: () => root,
         path: "/pipelines",
       } as never),

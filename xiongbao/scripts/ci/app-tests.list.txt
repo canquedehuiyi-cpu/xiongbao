@@ -461,6 +461,7 @@ tests/role-templates.test.tsx
 tests/root-drop-guard.test.tsx
 tests/route-error.test.tsx
 tests/route-long-message.test.ts
+tests/route-sandbox.test.ts
 tests/router.test.ts
 tests/routine-frequency.test.ts
 tests/routines-conversation-title.test.tsx

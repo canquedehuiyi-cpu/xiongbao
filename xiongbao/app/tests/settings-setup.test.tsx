@@ -23,6 +23,7 @@ import { queryClient } from "@/query-client";
 import type { RouterContext } from "@/router-context";
 import { Route as SetupRoute } from "@/routes/_authed/settings/setup";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Settings → 部署设置: onboarding's setup checklist, kept where an admin can reopen it after a
@@ -131,15 +132,16 @@ function open(path: string) {
     getParentRoute: () => rootRoute,
     component: () => <p>Credentials page</p>,
   });
-  const setupRoute = (
+  const setupRoute = editRoute(
     SetupRoute as unknown as {
       update: (options: unknown) => typeof SetupRoute;
-    }
-  ).update({
-    id: "/setup",
-    path: "/setup",
-    getParentRoute: () => settingsRoute,
-  });
+    },
+    {
+      id: "/setup",
+      path: "/setup",
+      getParentRoute: () => settingsRoute,
+    },
+  );
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       settingsRoute.addChildren([generalRoute, setupRoute as never]),

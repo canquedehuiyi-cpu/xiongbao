@@ -38,6 +38,7 @@ import { authKeys } from "@/lib/auth/queries";
 import { wakerGroupKeys } from "@/lib/waker-groups/queries";
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 type Sent = { url: string; method: string; body: unknown };
 const sent: Sent[] = [];
@@ -202,7 +203,7 @@ function draw(entry: string, agents: unknown[] = []) {
     context: {},
     history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
-      BotsRoute.update({
+      editRoute(BotsRoute, {
         getParentRoute: () => root,
         path: "/bots",
       } as never),

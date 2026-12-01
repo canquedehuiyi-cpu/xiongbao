@@ -25,6 +25,7 @@ import type {
   PluginsPage,
 } from "@/lib/plugins/queries";
 import { Route as AdminAppRoute } from "@/routes/_authed/settings/connections/apps/$key";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Changing an MCP server that is already added: its token, and its instance address.
@@ -191,7 +192,7 @@ function renderAdmin(key: string) {
     getParentRoute: () => adminRoute,
     component: () => null,
   });
-  const app = (AdminAppRoute as unknown as Updatable).update({
+  const app = editRoute(AdminAppRoute as unknown as Updatable, {
     id: "/apps/$key",
     path: "/apps/$key",
     getParentRoute: () => adminRoute,

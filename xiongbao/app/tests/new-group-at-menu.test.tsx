@@ -18,6 +18,7 @@ import {
 } from "@/lib/deployment/queries";
 import { Route as ChannelNewRoute } from "@/routes/_authed/_app/channel/new";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * `@` IN A NEW CONVERSATION OFFERS THE BOTS IN TO:, BEFORE ANYTHING HAS BEEN SENT.
@@ -162,7 +163,7 @@ type TestFileRouteWiring = Parameters<typeof ChannelNewRoute.update>[0] & {
   path: string;
   getParentRoute: () => typeof appRoute;
 };
-const testChannelNewRoute = ChannelNewRoute.update({
+const testChannelNewRoute = editRoute(ChannelNewRoute, {
   id: "/channel/new",
   path: "/channel/new",
   getParentRoute: () => appRoute,
