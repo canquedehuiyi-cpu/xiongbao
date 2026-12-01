@@ -25,6 +25,7 @@ import {
   useSettingsAudience,
 } from "@/lib/settings/audience";
 import { queryClient } from "@/query-client";
+import { Route as SettingsRoute } from "@/routes/_authed/settings/route";
 import { Route as SetupRoute } from "@/routes/_authed/settings/setup";
 import { clearSkin, setSkin } from "@/skins/store";
 import {
@@ -39,7 +40,7 @@ import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
 
 /*
- * 门控（spec §10.2）：先是节组件本身，再是按五种受众锁住的整张矩阵（文件末尾）。
+ * 门控（spec §10.2）：先是节组件本身，再是按六种受众锁住的整张矩阵（文件末尾）。
  */
 
 const originalFetch = globalThis.fetch;
@@ -265,6 +266,9 @@ describe("renderAt 夹具", () => {
    * 同 `settings-setup.test.tsx`：把真的部署设置路由挂到自己的小根上（`update` 原地改单例），用完不还原。从前同一个
    * bun 进程里后跑的文件拿到的就是这样一条路由（Task 29 修复轮：分片 5 里子页用例就卡在这一页）。现在改路由一律经
    * `editRoute`，测试里改的这条测试结束就还原；跨文件的那一半由 `route-sandbox.test.ts` 另起进程守着。
+   *
+   * 这两条有先后依赖：后一条只有排在前一条之后跑才有意义（用 `-t` 单跑后一条会白过），所以后一条开头先断言
+   * 部署设置页又挂回了生成树里的父路由，证明前一条的改动确实还原过，而不是根本没改。
    */
   test("前一条测试改过真路由的接线、没还原……", () => {
     const root = createRootRoute({ component: Outlet });
@@ -285,6 +289,7 @@ describe("renderAt 夹具", () => {
   });
 
   test("……renderAt 照样走生成的那棵树", async () => {
+    expect(SetupRoute.options.getParentRoute?.()).toBe(SettingsRoute);
     const { container, finalHref } = await renderAt(
       "/settings/setup",
       "team-admin",
@@ -405,7 +410,7 @@ describe("审批与安全页", () => {
   }, 60000);
 });
 
-/* -------------------- §10.2 门控矩阵：五种受众全部锁住（Task 29） -------------------- */
+/* -------------------- §10.2 门控矩阵：六种受众全部锁住（Task 29） -------------------- */
 
 /*
  * 每种受众各三条：入口（设置侧栏、我 菜单、工作台列表、首页磁贴，外加经典皮肤的侧栏和账户菜单）、七个话题页
