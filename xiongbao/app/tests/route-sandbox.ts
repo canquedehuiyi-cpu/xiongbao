@@ -18,9 +18,11 @@
  * 这些派生状态（详见 `agent-roster-error.test.tsx` 的说明）。所以记的是路由自己的全部属性，外加 `options`
  * 的浅拷贝和它原来那个对象；还原时删掉后加的键，其余照原样放回，`options` 还是原来那个对象。
  *
- * 记之前先把 `routeTree.gen.ts` 加载进来：它在加载时用 `update` 给每条路由定 id、path、父路由。若某个文件先改了
- * 一条还没接线的路由、生成文件后来才加载，记下的「原样」就缺这份接线，还原反而把路由弄坏。先加载，记下的就总是
- * 接好线的样子。
+ * 生成文件可能晚于改动才加载：它加载时用 `update` 给每条路由定 id、path、父路由，用 `_addFileChildren` 给父路由
+ * 挂子路由。若一条路由改的时候还没接线（`options` 里没有 `getParentRoute`），记下的「原样」就缺这份接线，还原反而
+ * 把路由弄坏。所以给这样的路由换上转手的 `update` / `_addFileChildren`：别人（只会是生成文件，测试文件经本模块改）
+ * 调它们时，那份接线也记进「原样」；测试自己 `addChildren` 挂的子路由不记。还原时连这两个转手函数一起换回原来的。不在这里主动加载生成文件：那会在测试
+ * 里、happy-dom 已注册时求值整棵树，有的模块（如 `lib/auth/client`）在那种环境下求值会抛错。
  *
  * `tests/route-sandbox.test.ts` 守着两件事：测试文件里没有绕过这里直接 `.update(` 的；一个文件改过路由，
  * 同一进程里之后跑的文件拿到的仍是原样的树（另起一个 bun 进程，按这个顺序跑两个夹具文件）。
@@ -53,17 +55,42 @@ let fileOwner: string | undefined;
 /** 这条测试里的改动：改之前的样子（可能已带着本文件测试外的改动）。 */
 const testEdits = new Map<RouteObject, Snapshot>();
 let inTest = false;
-let generatedTreeLoaded = false;
+/** 路由自己的 `update`：换上转手函数之后，测试的改动仍走原来的，不记进「原样」。 */
+const ownUpdate = new WeakMap<RouteObject, (options: never) => unknown>();
 
 /** 夹具专用的开关：守护测试拿它证明「不经沙箱改，后一个文件就拿到坏树」。 */
 const disabled = process.env.XIONGBAO_ROUTE_SANDBOX === "off";
 
 function capture(route: RouteObject): Snapshot {
-  return {
+  const snapshot = {
     own: { ...route },
     options: { ...route.options },
     optionsObject: route.options,
   };
+  if (typeof route.options.getParentRoute !== "function" && !route.isRoot) {
+    followGeneratedWiring(route, snapshot);
+  }
+  return snapshot;
+}
+
+/** 还没接线的路由：生成文件之后加载时给它的接线，也记进「原样」。 */
+function followGeneratedWiring(route: RouteObject, snapshot: Snapshot): void {
+  const update = route.update;
+  const addFileChildren = route._addFileChildren as (
+    children: unknown,
+  ) => unknown;
+  if (!ownUpdate.has(route)) ownUpdate.set(route, update);
+  route.update = (options: never) => {
+    Object.assign(snapshot.options, options);
+    return update(options);
+  };
+  route._addFileChildren = (children: unknown) => {
+    const added = addFileChildren(children);
+    snapshot.own.children = route.children;
+    return added;
+  };
+  // 测试自己挂子路由走 `addChildren`（它原本转调 `_addFileChildren`），那不是接线，不记进「原样」。
+  route.addChildren = (children: unknown) => addFileChildren(children);
 }
 
 function restore(route: RouteObject, snapshot: Snapshot): void {
@@ -90,13 +117,6 @@ function settleForeignEdits(): void {
     restoreAll(fileEdits);
     fileOwner = undefined;
   }
-}
-
-function loadGeneratedTree(): void {
-  if (generatedTreeLoaded) return;
-  // 同步加载，`editRoute` 才能在模块顶层照常返回；与各处 `import "@/routeTree.gen"` 是同一个模块实例。
-  require("../src/routeTree.gen");
-  generatedTreeLoaded = true;
 }
 
 const hooks: RouteSandboxHooks = {
@@ -128,10 +148,10 @@ export function editRoute<R extends object>(
   const live = route as unknown as RouteObject;
   if (!disabled) {
     settleForeignEdits();
-    loadGeneratedTree();
     const journal = inTest ? testEdits : fileEdits;
     if (!inTest) fileOwner = Bun.main;
     if (!journal.has(live)) journal.set(live, capture(live));
   }
-  return live.update(options as never) as Updated<R>;
+  const update = ownUpdate.get(live) ?? live.update;
+  return update(options as never) as Updated<R>;
 }

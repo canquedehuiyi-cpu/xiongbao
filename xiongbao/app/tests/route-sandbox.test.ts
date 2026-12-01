@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import {
+  createFileRoute,
+  createRootRoute,
+  createRoute,
+} from "@tanstack/react-router";
 import "@/routeTree.gen";
 import { Route as ConnectionsRoute } from "@/routes/_authed/settings/connections/index";
 import { Route as DescribeRoute } from "@/routes/_authed/settings/team/permissions.describe";
@@ -50,6 +55,50 @@ describe("一个文件之内", () => {
     expect(DescribeRoute.options.beforeLoad).toBeUndefined();
     expect(DescribeRoute.options.getParentRoute?.()).toBe(fileRoot as never);
     expect(typeof pristineDescribeGuard).toBe("function");
+  });
+});
+
+/*
+ * 还没接线的路由（生成文件还没加载）：之后到的接线记进「原样」，测试自己挂的子路由不记。拿一条从没进过生成树的
+ * 文件路由来演：它和生成文件加载之前的真路由一样，`options` 里没有 `getParentRoute`。
+ */
+const Unwired = createFileRoute("/sandbox-unwired" as never)({
+  component: () => null,
+}) as unknown as {
+  update: (options: unknown) => unknown;
+  addChildren: (children: unknown) => unknown;
+  options: Record<string, unknown>;
+  children?: unknown;
+};
+const wiredParent = createRootRoute();
+
+describe("还没接线的路由", () => {
+  test("测试里改它、挂子路由，期间生成文件给它接了线", () => {
+    const decoy = createRootRoute();
+    editRoute(Unwired, {
+      id: "/decoy",
+      path: "/decoy",
+      getParentRoute: () => decoy,
+    });
+    Unwired.addChildren([
+      createRoute({ path: "/kid", getParentRoute: () => decoy }),
+    ]);
+    // 生成文件的写法：`XImport.update({ id, path, getParentRoute } as any)`。
+    Unwired.update({
+      id: "/wired",
+      path: "/wired",
+      getParentRoute: () => wiredParent,
+    });
+    expect(Unwired.options.id).toBe("/wired");
+  });
+
+  test("……还原成接好线的样子，测试挂的子路由不在", () => {
+    expect(Unwired.options.id).toBe("/wired");
+    expect(Unwired.options.path).toBe("/wired");
+    expect((Unwired.options.getParentRoute as () => unknown)()).toBe(
+      wiredParent,
+    );
+    expect(Unwired.children).toBeUndefined();
   });
 });
 

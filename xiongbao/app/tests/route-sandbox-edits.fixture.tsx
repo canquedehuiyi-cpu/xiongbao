@@ -4,7 +4,6 @@ import {
   createRootRoute,
   createRouter,
 } from "@tanstack/react-router";
-import "@/routeTree.gen";
 import { Route as ConnectionsRoute } from "@/routes/_authed/settings/connections/index";
 import { Route as DescribeRoute } from "@/routes/_authed/settings/team/permissions.describe";
 import { editRoute } from "./route-sandbox";
@@ -14,8 +13,10 @@ import { editRoute } from "./route-sandbox";
  *
  * 本文件照测试里最常见的两种写法改真路由，用完一概不还原：模块顶层把团队规则描述页挂到自己的根上、去掉它的守卫
  * （`permissions-describe.test.tsx` 的写法），测试里把连接与技能话题页挂到自己的根上（`i18n-dom-scan.test.tsx`
- * 的写法），再各建一个路由器，让 `init` 把派生状态也算成小根上的样子。生成的路由树先加载：同一分片里总有更早的
- * 文件加载过它，改动落在接好线的路由上，这才是会坏事的那种顺序。
+ * 的写法），再各建一个路由器，让 `init` 把派生状态也算成小根上的样子。
+ *
+ * 两种先后都走一遍：描述页改的时候生成的路由树还没加载（还没接线，生成文件之后才给它接线），连接页改的时候已经
+ * 加载过（同一分片里总有更早的文件加载过它，改动落在接好线的路由上）。
  */
 
 const root = createRootRoute();
@@ -27,15 +28,11 @@ const describePage = editRoute(DescribeRoute, {
   beforeLoad: undefined,
 } as never);
 
-test("模块顶层改过的路由在本文件里一直是改过的样子", () => {
-  createRouter({
-    routeTree: root.addChildren([describePage]),
-    history: createMemoryHistory({
-      initialEntries: ["/settings/team/permissions/describe"],
-    }),
-  });
+await import("@/routeTree.gen");
+
+test("模块顶层去掉的守卫在本文件里一直去掉着（生成文件晚到，只把 id、path、父路由接回去）", () => {
   expect(DescribeRoute.options.beforeLoad).toBeUndefined();
-  expect(DescribeRoute.options.getParentRoute?.()).toBe(root as never);
+  expect(DescribeRoute.options.getParentRoute?.()).not.toBe(root as never);
 });
 
 test("测试里改过的路由在这条测试里是改过的样子", () => {
