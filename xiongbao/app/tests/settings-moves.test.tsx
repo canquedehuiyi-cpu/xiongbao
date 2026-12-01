@@ -1278,14 +1278,34 @@ describe("密钥子页和添加密钥：团队版管理员和个人版进得去�
 
 /* ---------- U53：管理 › 主动巡检并进主动与通知（Task 26） ---------- */
 
-test("U53 /admin/proactive 去 /settings/notifications#team-check-ins，查询参数不丢", () => {
-  expect(resolveMove("/admin/proactive", {})).toBe(
-    "/settings/notifications#team-check-ins",
-  );
-  expect(movedHref("/admin/proactive")).toBe(
-    "/settings/notifications#team-check-ins",
-  );
-});
+/*
+ * U53 在 §7 表里不是「带参数」的行：新地址不带旧地址的查询参数，锚点固定是 #team-check-ins。这里带上 `?x=1#hash`
+ * 访问旧地址，锁住「查询参数和原锚点都不在」这个现行为。
+ */
+test(
+  "U53 /admin/proactive 去 /settings/notifications#team-check-ins，不带查询参数",
+  async () => {
+    expect(resolveMove("/admin/proactive", {})).toBe(
+      "/settings/notifications#team-check-ins",
+    );
+    expect(resolveMove("/admin/proactive", { x: "1" })).toBe(
+      "/settings/notifications#team-check-ins",
+    );
+    expect(movedHref("/admin/proactive")).toBe(
+      "/settings/notifications#team-check-ins",
+    );
+    expect(movedHref("/admin/proactive?x=1#hash")).toBe(
+      "/settings/notifications#team-check-ins",
+    );
+    const { finalHref } = await renderAt(
+      "/admin/proactive?x=1#hash",
+      "team-admin",
+    );
+    expect(finalHref()).toBe("/settings/notifications#team-check-ins");
+    expect(finalHref()).not.toContain("x=1");
+  },
+  TEST_MS,
+);
 
 test(
   "U53 管理员从 /admin/proactive 落到团队的主动巡检；成员落到主动与通知，没有这一节",
