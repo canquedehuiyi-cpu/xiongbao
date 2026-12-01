@@ -105,7 +105,7 @@ mock.module("../src/lib/marks", () => ({ markFor: () => null }));
  * 测试改过的路由单例由 `./route-sandbox` 记账，这里给它标出「一条测试」的起止：全局钩子在每个文件的每条测试
  * 前后都跑，`beforeEach` 早于文件自己的 `beforeEach`，`afterEach` 晚于文件自己的 `afterEach`。
  *
- * 不 import 沙箱本身：本文件也是服务器测试的 preload，沙箱一加载就要拉进整棵路由树。沙箱被哪个测试文件用到、
+ * 不 import 沙箱本身：本文件也是服务器测试的 preload，服务器测试用不着它，没必要加载。沙箱被哪个测试文件用到、
  * 加载时把这对钩子挂在 `Symbol.for("xiongbao.tests.route-sandbox")` 上；没人用就什么也不做。
  */
 type RouteSandboxHooks = { enterTest(): void; leaveTest(): void };

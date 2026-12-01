@@ -11,8 +11,16 @@
  *
  * - **测试里改的**（`beforeEach`、测试体里，`preload.ts` 的全局 `beforeEach`/`afterEach` 标出这段时间）：
  *   这条测试结束就还原（全局 `afterEach` 在文件自己的 `afterEach` 之后跑，`cleanup()` 时路由仍是改过的样子）。
- * - **测试外改的**（模块顶层、`beforeAll`）：整个文件都要用，留到文件跑完。换到下一个文件的第一时间还原——
- *   下一个文件第一次 `editRoute`，或它的第一条测试开始前（全局 `beforeEach`），以先到者为准。
+ * - **测试外改的**（模块顶层、`beforeAll`）：整个文件都要用，留到文件跑完。
+ *   - 模块顶层改的：本文件跑完就还原。第一次改时给本文件注册一个 `afterAll`（从这里注册、发生在测试文件模块求值期的
+ *     `afterAll` 归那个测试文件，在下一个文件模块求值之前跑），所以下一个文件在模块顶层就拿真树建路由器
+ *     （如 `router.test.ts` 经 `src/router` 建的单例）也看得到原样。
+ *   - `beforeAll` 里改的：bun 1.4.4 会把 `beforeAll` 里注册的 `afterAll` 在那个 `beforeAll` 一结束就跑掉（早于
+ *     本文件第一条测试），不能靠它，只能留到换文件时还原——下一个文件第一次 `editRoute`，或它的第一条测试开始前
+ *     （全局 `beforeEach`），以先到者为准。**剩余窗口**：下一个文件的模块求值期和它的 `beforeAll` 仍看得到上一个
+ *     文件在 `beforeAll` 里的改动；下一个文件一条真正跑的测试都没有（全 `skip`/`todo`）时，还原推迟到再下一个文件。
+ *     在 `describe` 回调里（测试外）改的，`afterAll` 归那个 `describe`，它的测试跑完就还原。
+ *   模块顶层的改动也走换文件时的还原兜底（比如本文件一条真正跑的测试都没有）。
  *
  * 还原是整份替换，不是再 `update` 一遍：`update` 只合并不删键，也碰不到 `init` 算出的 `_id`、`parentRoute`
  * 这些派生状态（详见 `agent-roster-error.test.tsx` 的说明）。所以记的是路由自己的全部属性，外加 `options`
@@ -21,12 +29,18 @@
  * 生成文件可能晚于改动才加载：它加载时用 `update` 给每条路由定 id、path、父路由，用 `_addFileChildren` 给父路由
  * 挂子路由。若一条路由改的时候还没接线（`options` 里没有 `getParentRoute`），记下的「原样」就缺这份接线，还原反而
  * 把路由弄坏。所以给这样的路由换上转手的 `update` / `_addFileChildren`：别人（只会是生成文件，测试文件经本模块改）
- * 调它们时，那份接线也记进「原样」；测试自己 `addChildren` 挂的子路由不记。还原时连这两个转手函数一起换回原来的。不在这里主动加载生成文件：那会在测试
- * 里、happy-dom 已注册时求值整棵树，有的模块（如 `lib/auth/client`）在那种环境下求值会抛错。
+ * 调它们时，那份接线也记进「原样」；测试自己 `addChildren` 挂的子路由不记。还原时连这两个转手函数一起换回原来的。
+ * 同一条路由先在测试外、再在测试里改，会套两层转手函数：两层都记接线，`addChildren` 一律直接调最初的
+ * `_addFileChildren`，绕开每一层的记账。
  *
- * `tests/route-sandbox.test.ts` 守着两件事：测试文件里没有绕过这里直接 `.update(` 的；一个文件改过路由，
- * 同一进程里之后跑的文件拿到的仍是原样的树（另起一个 bun 进程，按这个顺序跑两个夹具文件）。
+ * 不在这里主动加载生成文件：那会在测试里、happy-dom 已注册时求值整棵树，有的模块（如 `lib/auth/client`）在那种
+ * 环境下求值会抛错。
+ *
+ * `tests/route-sandbox.test.ts` 守着两件事：测试文件里没有绕过这里直接改路由的；一个文件改过路由，同一进程里之后跑的
+ * 文件拿到的仍是原样的树，在它的模块顶层就是（另起一个 bun 进程，按这个顺序跑两个夹具文件）。
  */
+
+import { afterAll } from "bun:test";
 
 type RouteObject = Record<string, unknown> & {
   options: Record<string, unknown>;
@@ -57,6 +71,15 @@ const testEdits = new Map<RouteObject, Snapshot>();
 let inTest = false;
 /** 路由自己的 `update`：换上转手函数之后，测试的改动仍走原来的，不记进「原样」。 */
 const ownUpdate = new WeakMap<RouteObject, (options: never) => unknown>();
+/** 路由自己的 `_addFileChildren`：套了几层转手函数，测试 `addChildren` 挂子路由都直接调它，哪一层都不记。 */
+const ownAddFileChildren = new WeakMap<
+  RouteObject,
+  (children: unknown) => unknown
+>();
+/** 已进入过的测试条数（全局 `beforeEach` 计数）：文件级 `afterAll` 拿它分辨自己是不是被 bun 提前跑了。 */
+let testsEntered = 0;
+/** 给哪个文件注册过还原测试外改动的 `afterAll`。 */
+let afterAllFor: string | undefined;
 
 /** 夹具专用的开关：守护测试拿它证明「不经沙箱改，后一个文件就拿到坏树」。 */
 const disabled = process.env.XIONGBAO_ROUTE_SANDBOX === "off";
@@ -80,6 +103,10 @@ function followGeneratedWiring(route: RouteObject, snapshot: Snapshot): void {
     children: unknown,
   ) => unknown;
   if (!ownUpdate.has(route)) ownUpdate.set(route, update);
+  if (!ownAddFileChildren.has(route)) {
+    ownAddFileChildren.set(route, addFileChildren);
+  }
+  const attachChildren = ownAddFileChildren.get(route) ?? addFileChildren;
   route.update = (options: never) => {
     Object.assign(snapshot.options, options);
     return update(options);
@@ -89,8 +116,9 @@ function followGeneratedWiring(route: RouteObject, snapshot: Snapshot): void {
     snapshot.own.children = route.children;
     return added;
   };
-  // 测试自己挂子路由走 `addChildren`（它原本转调 `_addFileChildren`），那不是接线，不记进「原样」。
-  route.addChildren = (children: unknown) => addFileChildren(children);
+  // 测试自己挂子路由走 `addChildren`（它原本转调 `_addFileChildren`），那不是接线，不记进「原样」：直接调最初的
+  // `_addFileChildren`，外面若还套着一层（测试外改时装的），也不能经过它。
+  route.addChildren = (children: unknown) => attachChildren(children);
 }
 
 function restore(route: RouteObject, snapshot: Snapshot): void {
@@ -119,9 +147,29 @@ function settleForeignEdits(): void {
   }
 }
 
+/**
+ * 测试外改的路由，本文件跑完就还原：给当前文件注册一次 `afterAll`。
+ *
+ * 只有模块求值期注册的才在文件末尾跑。`beforeAll`（以及 `afterAll`）里注册的，bun 1.4.4 在那个钩子结束后立刻就跑，
+ * 那时本文件后面的测试还要用这些改动：拿「注册以来有没有进过测试」分辨，没进过就什么也不做，留给换文件时还原。
+ */
+function restoreAtFileEnd(): void {
+  if (afterAllFor === Bun.main) return;
+  afterAllFor = Bun.main;
+  const enteredBefore = testsEntered;
+  afterAll(() => {
+    if (testsEntered === enteredBefore) return;
+    if (fileOwner === Bun.main) {
+      restoreAll(fileEdits);
+      fileOwner = undefined;
+    }
+  });
+}
+
 const hooks: RouteSandboxHooks = {
   enterTest() {
     settleForeignEdits();
+    testsEntered += 1;
     inTest = true;
   },
   leaveTest() {
@@ -149,7 +197,10 @@ export function editRoute<R extends object>(
   if (!disabled) {
     settleForeignEdits();
     const journal = inTest ? testEdits : fileEdits;
-    if (!inTest) fileOwner = Bun.main;
+    if (!inTest) {
+      fileOwner = Bun.main;
+      restoreAtFileEnd();
+    }
     if (!journal.has(live)) journal.set(live, capture(live));
   }
   const update = ownUpdate.get(live) ?? live.update;

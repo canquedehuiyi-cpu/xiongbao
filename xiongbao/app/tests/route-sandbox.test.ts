@@ -20,15 +20,16 @@ const APP = join(import.meta.dir, "..");
 
 /* -------------------- 同一进程、同一文件：两种时机 -------------------- */
 
-const pristineConnections = { ...ConnectionsRoute.options };
-const pristineDescribeGuard = DescribeRoute.options.beforeLoad;
 const fileRoot = { isRoot: true };
 
-/* 模块顶层改的：本文件每条测试都看得到，换文件才还原。 */
-editRoute(DescribeRoute, {
-  beforeLoad: undefined,
-  getParentRoute: () => fileRoot,
-} as never);
+/*
+ * 模块顶层改的：本文件每条测试都看得到，本文件跑完才还原。分两步改：第一次 `editRoute` 会先把前一个文件留下的
+ * 测试外改动还原（它在 `beforeAll` 里改的，要到这时才还原），之后再抓下面比对用的「原样」，最后才去掉守卫。
+ */
+editRoute(DescribeRoute, { getParentRoute: () => fileRoot } as never);
+const pristineConnections = { ...ConnectionsRoute.options };
+const pristineDescribeGuard = DescribeRoute.options.beforeLoad;
+editRoute(DescribeRoute, { beforeLoad: undefined } as never);
 
 describe("一个文件之内", () => {
   test("测试里改的，在这条测试里生效", () => {
@@ -61,6 +62,7 @@ describe("一个文件之内", () => {
 /*
  * 还没接线的路由（生成文件还没加载）：之后到的接线记进「原样」，测试自己挂的子路由不记。拿一条从没进过生成树的
  * 文件路由来演：它和生成文件加载之前的真路由一样，`options` 里没有 `getParentRoute`。
+ * 先在测试外、再在测试里改同一条（两层转手函数）的情形，要到换文件时才看得出，放在下面的跨文件夹具里。
  */
 const Unwired = createFileRoute("/sandbox-unwired" as never)({
   component: () => null,
@@ -125,7 +127,7 @@ function runFixtures(env: Record<string, string> = {}) {
 describe("一个文件改了路由，同一进程里之后跑的文件", () => {
   test("拿到的仍是生成文件接的那棵树", () => {
     const { exitCode, output } = runFixtures();
-    expect(output).toContain(" 3 pass");
+    expect(output).toContain(" 7 pass");
     expect(output).toContain(" 0 fail");
     expect(exitCode).toBe(0);
   }, 60000);
@@ -134,6 +136,9 @@ describe("一个文件改了路由，同一进程里之后跑的文件", () => {
     const { exitCode, output } = runFixtures({ XIONGBAO_ROUTE_SANDBOX: "off" });
     expect(output).toContain(
       "(fail) 前一个文件改过的路由，这里拿到的是生成文件接的样子",
+    );
+    expect(output).toContain(
+      "(fail) 模块顶层建路由器时，前一个文件模块顶层改的路由已经还原",
     );
     expect(exitCode).not.toBe(0);
   }, 60000);
