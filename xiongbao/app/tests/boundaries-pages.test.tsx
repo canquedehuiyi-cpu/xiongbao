@@ -1,11 +1,4 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -36,27 +29,6 @@ afterEach(cleanup);
 afterAll(async () => {
   await new Promise((resolve) => setTimeout(resolve, 50));
   await GlobalRegistrator.unregister();
-});
-
-type Routed = { options: object };
-const routes = [
-  BoundariesRoute,
-  NewRuleRoute,
-  RuleRoute,
-] as unknown as Routed[];
-const pristine = routes.map((route) => ({
-  ...route,
-  options: { ...route.options },
-}));
-beforeEach(() => {
-  routes.forEach((route, index) => {
-    for (const key of Object.keys(route))
-      if (!(key in pristine[index]!))
-        delete (route as Record<string, unknown>)[key];
-    Object.assign(route, pristine[index], {
-      options: { ...pristine[index]!.options },
-    });
-  });
 });
 
 const originalFetch = global.fetch;

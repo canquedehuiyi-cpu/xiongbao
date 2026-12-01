@@ -1,11 +1,4 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -55,9 +48,9 @@ import { editRoute } from "./route-sandbox";
  *
  * THE HARNESS IS THIS REPOSITORY'S, from `agent-roster-error.test.tsx` and
  * `bot-app-grants-screen.test.tsx`: `GlobalRegistrator` in `beforeAll`/`afterAll`, `cleanup` in
- * `afterEach`, queries off `render()`'s own return, a `QueryClient` with `retry: false`, and the
- * capture-and-restore of each exported `Route` singleton those files document at length — bun walks
- * every file into one process, and `.update()` merges into the live object rather than replacing it.
+ * `afterEach`, queries off `render()`'s own return, and a `QueryClient` with `retry: false`. Each
+ * exported `Route` singleton is wired with `editRoute` (`./route-sandbox`), which restores it after
+ * each test — bun walks every file into one process, and `.update()` merges into the live object.
  *
  * What is NOT copied from them is the always-failing `fetch`. What is under test here is a sequence
  * — confirmed live, then disconnected, then read again — so the stub below is a small in-memory
@@ -694,47 +687,6 @@ afterEach(() => {
 function queryClient() {
   return new QueryClient({ defaultOptions: { queries: { retry: false } } });
 }
-
-/*
- * Capture and restore of each exported `Route` singleton, verbatim from
- * `agent-roster-error.test.tsx` and for the reason recorded there: `.update()` merges into the live
- * object, `createRouter()` derives `_id`/`parentRoute` off it, and nothing re-runs `init()` on a
- * replay — so a render here would otherwise leave the real router (`router.test.ts` builds one in
- * this same bun process) pointed at a decoy parent.
- */
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-/** Captured once, at module scope, before any `test()` body here has run — the state this file must
- *  hand back, whatever it happens to be. See `agent-roster-error.test.tsx`. */
-const pristineAccountRouteState = captureRouteState(ConnectedAccountRoute);
-const pristineAdminRouteState = captureRouteState(AdminAppRoute);
-
-let accountRouteSnapshot: Record<string, unknown>;
-let adminRouteSnapshot: Record<string, unknown>;
-
-beforeEach(() => {
-  accountRouteSnapshot = captureRouteState(pristineAccountRouteState);
-  adminRouteSnapshot = captureRouteState(pristineAdminRouteState);
-});
-
-afterEach(() => {
-  restoreRouteState(ConnectedAccountRoute, accountRouteSnapshot);
-  restoreRouteState(AdminAppRoute, adminRouteSnapshot);
-});
 
 /**
  * The personal screen, at its real id.

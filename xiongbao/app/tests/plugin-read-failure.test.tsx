@@ -41,7 +41,7 @@ import { editRoute } from "./route-sandbox";
  * THE HARNESS IS THIS REPOSITORY'S, as in `bot-app-grants-screen.test.tsx` and
  * `brokered-account-row.test.tsx`: `GlobalRegistrator` in `beforeAll`/`afterAll`, `cleanup` in
  * `afterEach`, queries off `render()`'s own return, a `QueryClient` with `retry: false`, and each
- * exported `Route` singleton captured and restored around its `.update()`.
+ * exported `Route` singleton wired with `editRoute` (`./route-sandbox` restores it after each test).
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -92,36 +92,6 @@ function answeredWithout() {
   client.setQueryData(pluginKeys.page(), page);
   return client;
 }
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-const routes = [AdminAppRoute, AdminToolRoute, ConnectedAccountRoute];
-const pristine = routes.map(captureRouteState);
-let snapshots: Record<string, unknown>[] = [];
-
-beforeEach(() => {
-  snapshots = pristine.map(captureRouteState);
-});
-
-afterEach(() => {
-  routes.forEach((route, index) => {
-    restoreRouteState(route, snapshots[index] ?? {});
-  });
-});
 
 type Updatable = { update: (options: unknown) => unknown };
 

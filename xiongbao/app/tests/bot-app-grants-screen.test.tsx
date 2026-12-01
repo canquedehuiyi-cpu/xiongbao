@@ -170,41 +170,7 @@ async function waitForFailedRefetch(queryClient: QueryClient) {
  * `routeTree.gen.ts` fixes both halves: id `/connections/apps/$key_/bots/$agentId` under
  * `/_authed/settings`, path `/settings/connections/apps/$key/bots/$agentId` — the trailing underscore
  * opts the route out of nesting and never appears in a URL.
- *
- * Capture and restore of the exported `Route` singleton is that file's scheme verbatim, and for its
- * reason: `.update()` merges into the live object and `createRouter()` derives `_id`/`parentRoute`
- * off it, so a render here would otherwise leave the real router (`router.test.ts` builds one in
- * this same bun process) pointed at a decoy parent.
  */
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-/** Captured once, at module scope, before any `test()` body in this file has run — the state this
- *  file must hand back, whatever it happens to be. See `agent-roster-error.test.tsx`. */
-const pristineBotAppRouteState = captureRouteState(BotAppRoute);
-
-let botAppRouteSnapshot: Record<string, unknown>;
-
-beforeEach(() => {
-  botAppRouteSnapshot = captureRouteState(pristineBotAppRouteState);
-});
-
-afterEach(() => {
-  restoreRouteState(BotAppRoute, botAppRouteSnapshot);
-});
 
 /** 工具页、员工页只给团队版管理员（Task 22 起守卫读当前用户）：以管理员打开。 */
 function asAdmin(client: QueryClient): QueryClient {

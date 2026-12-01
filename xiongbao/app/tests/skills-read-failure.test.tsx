@@ -37,7 +37,7 @@ import { editRoute } from "./route-sandbox";
  * THE HARNESS IS THIS REPOSITORY'S, as in `agent-roster-error.test.tsx` and
  * `boundaries-read-failure.test.tsx`: `GlobalRegistrator` in `beforeAll`/`afterAll`, `cleanup` in
  * `afterEach`, queries off `render()`'s own return, a `QueryClient` with `retry: false`, and the
- * exported `Route` singleton captured and restored around its `.update()`.
+ * exported `Route` singleton wired with `editRoute` (`./route-sandbox` restores it after each test).
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -101,33 +101,6 @@ async function waitForFailedRead(client: QueryClient) {
     expect(client.getQueryState(pluginKeys.page())?.status).toBe("error");
   });
 }
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-const pristineSkillsRouteState = captureRouteState(SkillsTabRoute);
-let skillsRouteSnapshot: Record<string, unknown>;
-
-beforeEach(() => {
-  skillsRouteSnapshot = captureRouteState(pristineSkillsRouteState);
-});
-
-afterEach(() => {
-  restoreRouteState(SkillsTabRoute, skillsRouteSnapshot);
-});
 
 /**
  * 设置 › 连接与技能 › 技能 (`/settings/connections/skills`, which 能力 › 技能, the standalone `/skills`

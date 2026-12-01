@@ -130,17 +130,6 @@ beforeEach(() => {
   }) as unknown as typeof fetch;
 });
 
-/*
- * Capture and restore of the exported `Route` singleton, verbatim from `agent-roster-error.test.tsx`
- * and `brokered-account-row.test.tsx` and for the reason recorded there: `.update()` merges into the
- * live object, `createRouter()` derives `_id`/`parentRoute` off it, and nothing re-runs `init()` on
- * a replay — so a render here would otherwise leave the real router pointed at a decoy parent.
- */
-const originalOptions = { ...ComposioRoute.options };
-afterEach(() => {
-  Object.assign(ComposioRoute.options, originalOptions);
-});
-
 function renderPicker() {
   const rootRoute = createRootRoute({ component: Outlet });
   const authedRoute = createRoute({

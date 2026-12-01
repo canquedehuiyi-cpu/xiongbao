@@ -72,16 +72,6 @@ function airtableFromFixture() {
   };
 }
 
-/*
- * Capture and restore of the exported `Route` singleton, verbatim from
- * `composio-route-plugins-error.test.tsx` and for the reason recorded there: `.update()` merges into
- * the live object and nothing re-runs `init()` on a replay.
- */
-const originalOptions = { ...ArcadeRoute.options };
-afterEach(() => {
-  Object.assign(ArcadeRoute.options, originalOptions);
-});
-
 function renderDirectory() {
   const rootRoute = createRootRoute({ component: Outlet });
   const authedRoute = createRoute({

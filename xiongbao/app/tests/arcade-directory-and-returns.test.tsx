@@ -43,11 +43,6 @@ afterEach(() => {
   global.fetch = originalFetch;
 });
 
-const originalOptions = { ...ComposioRoute.options };
-afterEach(() => {
-  Object.assign(ComposioRoute.options, originalOptions);
-});
-
 function app(overrides: Partial<ComposioApp> & { slug: string }): ComposioApp {
   return {
     name: overrides.slug,

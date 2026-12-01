@@ -168,18 +168,6 @@ function renderSkills(entry = "/settings/connections/skills") {
   );
 }
 
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-const pristine = captureRouteState(SkillsTabRoute);
-afterEach(() => {
-  const route = SkillsTabRoute as unknown as Record<string, unknown>;
-  for (const key of Object.keys(route)) {
-    if (!(key in pristine)) delete route[key];
-  }
-  Object.assign(route, captureRouteState(pristine));
-});
-
 test("a skill granted to two of my employees says 已装到你的 2 个员工", async () => {
   const view = renderSkills();
   expect(await view.findByText("已装到你的 2 个员工")).toBeTruthy();

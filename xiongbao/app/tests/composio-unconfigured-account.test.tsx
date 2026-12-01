@@ -36,8 +36,8 @@ import { editRoute } from "./route-sandbox";
  * an instruction for whoever runs the deployment, shown to somebody who cannot act on it. The list
  * now leaves it off, and the page says plainly that it is not available yet.
  *
- * The harness is `plugin-read-failure.test.tsx`'s: the exported `Route` singleton is captured and
- * restored around its `.update()`.
+ * The harness is `plugin-read-failure.test.tsx`'s: the exported `Route` singleton is wired with
+ * `editRoute` (`./route-sandbox`), which restores it after each test.
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -103,20 +103,6 @@ test("lists Composio apps as before once the key is set", () => {
 });
 
 type Updatable = { update: (options: unknown) => unknown };
-
-const pristine = {
-  ...ConnectedAccountRoute,
-  options: { ...ConnectedAccountRoute.options },
-} as Record<string, unknown>;
-
-afterEach(() => {
-  for (const key of Object.keys(ConnectedAccountRoute)) {
-    if (!(key in pristine)) {
-      delete (ConnectedAccountRoute as unknown as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(ConnectedAccountRoute, pristine);
-});
 
 function renderAccount(composioConfigured: boolean) {
   const client = new QueryClient({

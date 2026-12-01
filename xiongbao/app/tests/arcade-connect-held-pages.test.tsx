@@ -1,11 +1,4 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -41,29 +34,6 @@ afterEach(cleanup);
 afterAll(async () => {
   await settleReactWork();
   GlobalRegistrator.unregister();
-});
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-const pristine = captureRouteState(ConnectedAccountRoute);
-let snapshot: Record<string, unknown>;
-beforeEach(() => {
-  snapshot = captureRouteState(pristine);
-});
-afterEach(() => {
-  restoreRouteState(ConnectedAccountRoute, snapshot);
 });
 
 const originalFetch = global.fetch;

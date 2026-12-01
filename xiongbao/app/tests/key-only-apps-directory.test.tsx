@@ -62,11 +62,6 @@ function directory(): ComposioApp[] {
   }));
 }
 
-const originalOptions = { ...ComposioRoute.options };
-afterEach(() => {
-  Object.assign(ComposioRoute.options, originalOptions);
-});
-
 function renderDirectory() {
   const rootRoute = createRootRoute({ component: Outlet });
   const authedRoute = createRoute({

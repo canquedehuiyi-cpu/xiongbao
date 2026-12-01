@@ -151,9 +151,7 @@ describe("一个文件改了路由，同一进程里之后跑的文件", () => {
  * 或参数里有 `getParentRoute`。注释里的不算；`createHash(…).update(…)` 这类不是路由的不算。
  */
 function routeUpdatesIn(source: string): string[] {
-  const code = source
-    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "))
-    .replace(/(^|[^:\\"'`])\/\/.*$/gm, "$1");
+  const code = withoutComments(source);
   const found: string[] = [];
   for (const match of code.matchAll(/\.update\(/g)) {
     const at = match.index ?? 0;
@@ -185,6 +183,54 @@ function routeUpdatesIn(source: string): string[] {
   }
   return found;
 }
+
+/** 注释换成等长的空白（行号不变）。 */
+function withoutComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "))
+    .replace(/(^|[^:\\"'`])\/\/.*$/gm, "$1");
+}
+
+/** 名字看着像路由：带 route，但不是 router（`Object.assign(view, { router })` 之类不算）。 */
+const ROUTE_LIKE = /route(?!r)/i;
+
+/**
+ * 一段源码里不经 `update`、直接写路由的地方：`Object.assign(XRoute.options, …)`、`Object.assign(XRoute, …)`、
+ * `XRoute.options.k = …`、`XRoute.options[k] = …`。接收者名字里有 route（不算 router）。注释里的不算。
+ */
+function routeWritesIn(source: string): string[] {
+  const code = withoutComments(source);
+  const found: string[] = [];
+  const record = (at: number, what: string) => {
+    const line = code.slice(0, at).split("\n").length;
+    found.push(`${line}: ${what}`);
+  };
+  for (const match of code.matchAll(
+    /Object\.assign\(\s*([\w$]+(?:\.[\w$]+)*)\s*,/g,
+  )) {
+    const target = match[1] ?? "";
+    if (ROUTE_LIKE.test(target)) {
+      record(match.index ?? 0, `Object.assign(${target}, …)`);
+    }
+  }
+  for (const match of code.matchAll(
+    /([\w$]+(?:\.[\w$]+)*)\.options(\.[\w$]+|\[[^\]\n]*\])\s*=(?![=>])/g,
+  )) {
+    const target = match[1] ?? "";
+    if (ROUTE_LIKE.test(target)) {
+      record(match.index ?? 0, `${target}.options${match[2]} =`);
+    }
+  }
+  return found.sort((a, b) => Number.parseInt(a) - Number.parseInt(b));
+}
+
+/**
+ * 自带「抓快照、`afterEach` 放回」的文件，扫描放过它们直接写路由的那几行。只收删不掉的，每条写明原因。
+ */
+const WRITES_ALLOWED: Record<string, string> = {
+  "tests/agent-roster-error.test.tsx":
+    "文件末尾两条用例专门验证本文件自己的 captureRouteState/restoreRouteState（还原不留痕、快照的 options 不与真路由共用），自带还原删了这两条就没有对象；它们在沙箱之前跑，与沙箱不冲突",
+};
 
 /** app 下的测试与测试支撑文件：`tests/` 全部，加上 `src/` 里与源码放在一起的 `*.test.*`。 */
 function testSources(): string[] {
@@ -240,5 +286,48 @@ describe("改路由只经 editRoute", () => {
     }
     // 改用 `editRoute(Route, { … })`（`./route-sandbox`）：它记下改之前的样子，按时还原。
     expect(offenders).toEqual([]);
+  });
+
+  test("扫描认得出直接写路由的写法，也放过不是路由的", () => {
+    expect(
+      routeWritesIn(
+        [
+          "Object.assign(ComposioRoute.options, originalOptions);",
+          "Object.assign(route, snapshot);",
+          "TasksRoute.options.beforeLoad = undefined;",
+          "route.options['component'] = () => null;",
+          "return Object.assign(view, { router });",
+          "globalThis.fetch = Object.assign(() => null, { preconnect });",
+          "if (TasksRoute.options.path === '/tasks') {}",
+          "const f = (router.options.context = {});",
+          "// Object.assign(ArcadeRoute.options, originalOptions);",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      "1: Object.assign(ComposioRoute.options, …)",
+      "2: Object.assign(route, …)",
+      "3: TasksRoute.options.beforeLoad =",
+      "4: route.options['component'] =",
+    ]);
+  });
+
+  test("测试文件里没有不经 update 直接写路由的（白名单除外）", () => {
+    const offenders: string[] = [];
+    const allowedSeen = new Set<string>();
+    for (const file of testSources()) {
+      if (file.endsWith(join("tests", "route-sandbox.ts"))) continue;
+      if (file === import.meta.path) continue;
+      const name = relative(APP, file).split("\\").join("/");
+      const hits = routeWritesIn(readFileSync(file, "utf8"));
+      if (name in WRITES_ALLOWED) {
+        if (hits.length > 0) allowedSeen.add(name);
+        continue;
+      }
+      for (const hit of hits) offenders.push(`${name}:${hit}`);
+    }
+    // 改用 `editRoute`，还原交给沙箱；文件自带的快照与还原在沙箱下是多余的。
+    expect(offenders).toEqual([]);
+    // 白名单里的文件不再直接写路由了，就把它从白名单里拿掉。
+    expect([...allowedSeen].sort()).toEqual(Object.keys(WRITES_ALLOWED).sort());
   });
 });

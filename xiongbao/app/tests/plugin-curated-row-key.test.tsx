@@ -43,8 +43,8 @@ import { editRoute } from "./route-sandbox";
  * it for anybody to connect.
  *
  * THE HARNESS IS THIS REPOSITORY'S, as in `plugin-read-failure.test.tsx`: `GlobalRegistrator`,
- * `cleanup`, a `QueryClient` with `retry: false`, each exported `Route` captured and restored around
- * its `.update()`, and `fetch` replaced so no request leaves the process.
+ * `cleanup`, a `QueryClient` with `retry: false`, each exported `Route` wired with `editRoute`
+ * (`./route-sandbox` restores it after each test), and `fetch` replaced so no request leaves the process.
  */
 
 beforeAll(() => GlobalRegistrator.register());
@@ -137,36 +137,6 @@ beforeEach(() => {
 
 afterEach(() => {
   global.fetch = originalFetch;
-});
-
-function captureRouteState(route: object): Record<string, unknown> {
-  return { ...route, options: { ...(route as { options: object }).options } };
-}
-
-function restoreRouteState(
-  route: object,
-  snapshot: Record<string, unknown>,
-): void {
-  for (const key of Object.keys(route)) {
-    if (!(key in snapshot)) {
-      delete (route as Record<string, unknown>)[key];
-    }
-  }
-  Object.assign(route, snapshot);
-}
-
-const routes = [AdminAppRoute, ConnectedAccountRoute, ConnectedAccountsRoute];
-const pristine = routes.map(captureRouteState);
-let snapshots: Record<string, unknown>[] = [];
-
-beforeEach(() => {
-  snapshots = pristine.map(captureRouteState);
-});
-
-afterEach(() => {
-  routes.forEach((route, index) => {
-    restoreRouteState(route, snapshots[index] ?? {});
-  });
 });
 
 type Updatable = { update: (options: unknown) => unknown };
