@@ -87,7 +87,7 @@ test("underline tabs mark the selected tab with an underline and keep arrow-key 
         label="关注分类"
         onValueChange={setValue}
         tabs={[
-          { value: "a", label: "需要操作", count: 2 },
+          { value: "a", label: "待你处理", count: 2 },
           { value: "b", label: "查收结果", count: 0 },
         ]}
         value={value}
@@ -98,7 +98,7 @@ test("underline tabs mark the selected tab with an underline and keep arrow-key 
   const view = render(<Harness />);
   const list = view.getByRole("tablist", { name: "关注分类" });
   expect(list.getAttribute("data-variant")).toBe("underline");
-  const first = view.getByRole("tab", { name: /需要操作/ });
+  const first = view.getByRole("tab", { name: /待你处理/ });
   expect(first.getAttribute("aria-selected")).toBe("true");
   const user = userEvent.setup({ document: view.container.ownerDocument });
   first.focus();

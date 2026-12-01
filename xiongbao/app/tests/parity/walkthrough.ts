@@ -181,7 +181,7 @@ async function main() {
     async (page) => {
       await page.getByRole("tab", { name: /查收结果/ }).click();
       const review = pathOf(page);
-      await page.getByRole("tab", { name: /需要操作/ }).click();
+      await page.getByRole("tab", { name: /待你处理/ }).click();
       return `查收结果 ${review}，需要操作 ${pathOf(page)}`;
     },
   );

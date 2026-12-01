@@ -292,7 +292,7 @@ test("the attention switch is a tablist whose choice survives a reload", async (
   const tabs = within(attention).getByRole("tablist", { name: "关注分类" });
   expect(
     within(tabs)
-      .getByRole("tab", { name: "需要操作 1" })
+      .getByRole("tab", { name: "待你处理 1" })
       .getAttribute("aria-selected"),
   ).toBe("true");
   await userEvent.click(within(tabs).getByRole("tab", { name: "查收结果 1" }));
