@@ -1,0 +1,11 @@
+{
+  "encoding": "rot13",
+  "about": "word 与 prefix 按 ROT13 存，词表本身不写保护词：bun scripts/brand/guard/encoded.ts <原文> 得到写法，同一条命令也能把写法解回原文。",
+  "entries": [
+    {
+      "word": "<ohvyq-cngu>",
+      "category": "build-path",
+      "note": "构建机绝对路径（playwright-core 的 __dirname/__filename 被 Bun 写进二进制）"
+    }
+  ]
+}

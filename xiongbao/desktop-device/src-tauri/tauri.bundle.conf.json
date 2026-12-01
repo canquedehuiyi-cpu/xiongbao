@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": ["binaries/xiongbao-runner", "binaries/agent-desktop"],
+    "resources": {
+      "../../LICENSE": "LICENSE",
+      "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../licenses/agent-desktop/LICENSE": "licenses/agent-desktop/LICENSE",
+      "../licenses/agent-desktop/THIRD-PARTY.md": "licenses/agent-desktop/THIRD-PARTY.md",
+      "../licenses/agent-desktop/COPYRIGHT": "licenses/agent-desktop/COPYRIGHT"
+    }
+  }
+}

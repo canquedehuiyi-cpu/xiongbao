@@ -1,0 +1,21 @@
+{
+  "encoding": "rot13",
+  "about": "word 与 prefix 按 ROT13 存，词表本身不写保护词：bun scripts/brand/guard/encoded.ts <原文> 得到写法，同一条命令也能把写法解回原文。",
+  "entries": [
+    {
+      "prefix": "@pbcvybgxvg",
+      "category": "dependency",
+      "note": "第三方包名（依赖目录与 bun 存储目录；版本与哈希已按段规整掉，随依赖升级不变）"
+    },
+    {
+      "prefix": "pbcvybgxvg",
+      "category": "dependency",
+      "note": "第三方包自带的、以库名开头的文件（含带哈希的构建产物名）"
+    },
+    {
+      "prefix": "vagrtengvbaf-ntragvp-hv-pbcvybgxvg",
+      "category": "dependency",
+      "note": "@mastra/core 自带的文档文件名"
+    }
+  ]
+}

@@ -1,0 +1,216 @@
+{
+  "encoding": "rot13",
+  "about": "text 按 ROT13 存，白名单本身不写保护词：bun scripts/brand/guard/encoded.ts <原文> 得到写法，同一条命令也能把写法解回原文。",
+  "entries": [
+    {
+      "file": "shared/licence-paragraph.ts",
+      "text": "Pbclevtug (p) 2026 PbcvybgXvg",
+      "category": "licence",
+      "reason": "MIT 许可证要求随代码一起分发的版权行，THIRD-PARTY-NOTICES.md 以它开头"
+    },
+    {
+      "file": "app/src/components/channels/channel-chat.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/src/components/channels/chat-transcript.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/src/components/channels/tool-activity.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/src/lib/computers/activity.ts",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/src/lib/copilot/approval-tools.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/src/lib/copilot/bot-offer.ts",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/src/lib/copilot/gallery-tools.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/src/routes/_authed/_app/bot.tsx",
+      "text": "pbcvybgXvgVachg",
+      "category": "dependency",
+      "reason": "依赖库组件渲染出的 CSS 类名"
+    },
+    {
+      "file": "app/tests/approval-tools.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/authoring-tool-cards.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/channel-history-refresh.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/channel-join-replay.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/coding-tools.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/decision-registration.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/failed-send-attachments.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/local-tools.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/navigation-without-page.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/off-screen-tool-calls.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/question-parts.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/server-computer-tools.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/sign-in-card.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "app/tests/tool-activity.test.tsx",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "server/src/copilot.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    },
+    {
+      "file": "server/src/copilot.ts",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "server/src/delivery/opentag.ts",
+      "text": "__pbcvybgxvg_vagreehcg_inyhr__",
+      "category": "dependency",
+      "reason": "依赖库中断协议的字段名"
+    },
+    {
+      "file": "server/tests/agent-handoff-answer.integration.test.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    },
+    {
+      "file": "server/tests/bot-answer-attribution.test.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    },
+    {
+      "file": "server/tests/delivery-routes.test.ts",
+      "text": "__pbcvybgxvg_vagreehcg_inyhr__",
+      "category": "dependency",
+      "reason": "依赖库中断协议的字段名"
+    },
+    {
+      "file": "server/tests/goal-run-tools.integration.test.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    },
+    {
+      "file": "server/tests/openai-compatible-endpoint.test.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    },
+    {
+      "file": "server/tests/routine-conversation.integration.test.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    },
+    {
+      "file": "server/tests/run-model-built-in.test.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    },
+    {
+      "file": "server/tests/runtime-own-runs.test.ts",
+      "text": "pbcvybgxvg",
+      "category": "dependency",
+      "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
+    },
+    {
+      "file": "server/tests/tool-search.test.ts",
+      "text": "PBCVYBGXVG_BCRANV_NCV",
+      "category": "dependency",
+      "reason": "依赖库运行时读取的环境变量开关"
+    }
+  ]
+}

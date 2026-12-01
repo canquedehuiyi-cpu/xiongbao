@@ -1,0 +1,140 @@
+import { expect, test } from "bun:test";
+import {
+  passEvidenceIn,
+  refusedPathText,
+  requiredItemMet,
+  requiredItemsOf,
+} from "../src/tasks/evidence-gate";
+
+/**
+ * 「必需：…」 in a card's criteria names what a hand-in must mention (spec 2026-11-15-delivery-loop §5).
+ * An item is cut out by punctuation, and by 「和」「及」 only where they stand apart: inside a word they
+ * are part of it, and a one-character item would be met by almost any hand-in.
+ */
+test("required items are split on punctuation, and on 和 / 及 only when they stand apart", () => {
+  expect(requiredItemsOf("三家都核对完。必需：A家、B家，C家")).toEqual([
+    "A家",
+    "B家",
+    "C家",
+  ]);
+  expect(requiredItemsOf("必需: 发票/收据; 其余随意")).toEqual([
+    "发票",
+    "收据",
+  ]);
+  expect(requiredItemsOf("必需：涉及金额、发票和收据")).toEqual([
+    "涉及金额",
+    "发票和收据",
+  ]);
+  expect(requiredItemsOf("必需：汇总表 和 原始凭证 及 说明")).toEqual([
+    "汇总表",
+    "原始凭证",
+    "说明",
+  ]);
+  expect(requiredItemsOf("必需：三家等")).toEqual(["三家"]);
+  expect(requiredItemsOf("结论写清楚")).toEqual([]);
+  expect(requiredItemsOf(null)).toEqual([]);
+});
+
+/*
+ * 必需项的比对（第二轮压步数）：标点、括号、引号、空格不影响；整项是子串，或拆出的各段（长度 >= 2）都出现。
+ * 完全没提到的仍然算缺。
+ */
+test("a required item is met when its punctuation differs, or when each of its parts is named", () => {
+  expect(requiredItemMet("汇总表", "交付物：汇总表.xlsx")).toBe(true);
+  expect(requiredItemMet("单元测试(unit)", "已跑 单元测试 “unit”")).toBe(true);
+  expect(requiredItemMet("README 更新", "更新了 README 文件")).toBe(true);
+  expect(requiredItemMet("A-B  Report", "a b report 已核对")).toBe(true);
+});
+
+test("a required item nobody mentions is still missing", () => {
+  expect(requiredItemMet("发票", "交付物：汇总表 自查：核对了三家")).toBe(
+    false,
+  );
+  expect(requiredItemMet("README 更新", "更新了文档")).toBe(false);
+  // 单个汉字的段不算：只提到「更」不能让「更新日志」对上。
+  expect(requiredItemMet("更 新", "更改了配置")).toBe(false);
+});
+
+test("a Chinese part with no spaces is met when most of its two-character pairs are named", () => {
+  expect(
+    requiredItemMet(
+      "compare.md 五个项目小节齐全且数据有出处",
+      "compare.md：五个项目小节齐全，数据都有出处",
+    ),
+  ).toBe(true);
+  expect(requiredItemMet("代码改名完成", "改名完成：calcPrice→lineTotal")).toBe(
+    true,
+  );
+  // Too few pairs named: still missing.
+  expect(requiredItemMet("汇总表列齐全", "写了检索日期")).toBe(false);
+  // A part without Han characters still has to be named whole.
+  expect(requiredItemMet("compare.md 小节齐全", "report.md 小节齐全")).toBe(
+    false,
+  );
+});
+
+/* 测试类必需项：自查或交付物标题里有测试/校验通过的证据就算对上（同一条里，不跨条拼）。 */
+const met = (required: string, ...segments: string[]) =>
+  requiredItemMet(required, segments.join(" "), segments);
+
+test("测试类必需项认真实写法的通过证据", () => {
+  expect(met("测试通过", "bun test：exit 0，1 pass / 0 fail")).toBe(true);
+  expect(
+    met("bun test 通过记录", "bun test 通过记录：退出码 0，1 pass / 0 fail"),
+  ).toBe(true);
+  expect(
+    met(
+      "验证记录",
+      "验证记录（干净跑）：rm -rf .cache out && bun run import，exit=0",
+    ),
+  ).toBe(true);
+  expect(met("bun test 通过", "bun test v1.4.4 … 1 pass 0 fail")).toBe(true);
+  expect(met("pytest 通过", "pytest -q：12 passed")).toBe(true);
+});
+
+test("测试类必需项：失败、没提测试、跨条拼都不算", () => {
+  expect(met("测试通过", "bun test：2 fail")).toBe(false);
+  expect(met("测试通过", "bun test：1 pass, 2 fail")).toBe(false);
+  expect(met("测试通过", "bun test 未通过")).toBe(false);
+  expect(met("测试通过", "汇总表已生成，格式正确")).toBe(false);
+  // 测试词在一条、通过字样在另一条：不拼。
+  expect(met("测试通过", "跑了 bun test", "文件已保存，exit 0")).toBe(false);
+  // 点名 bun test 的必需项，证据里是别的命令且没有 test/测试 字样。
+  expect(met("bun test 通过", "校验脚本 exit 0")).toBe(false);
+});
+
+test("非测试类必需项的行为不变", () => {
+  expect(met("README 更新", "bun test：exit 0，1 pass / 0 fail")).toBe(false);
+  expect(met("README 更新", "更新了 README 文件")).toBe(true);
+});
+
+test("passEvidenceIn", () => {
+  expect(passEvidenceIn("go test ./... ok")).toBe(true);
+  expect(passEvidenceIn("vitest 全绿")).toBe(true);
+  expect(passEvidenceIn("npm test：3 failed")).toBe(false);
+  expect(passEvidenceIn("exit 0")).toBe(false);
+});
+
+/*
+ * 挡回原因里写被拒的路径本身，但只写前 200 个字（v0.2.17 修复评审）：ref 最长 4000 字，原样写进原因会
+ * 把一句话撑成一屏。超出的部分用「…」结尾；按字符截，不把一个汉字或表情切成半个。
+ */
+test("a refused path is quoted in full up to 200 characters, and cut with … past that", () => {
+  expect(refusedPathText("/workspace/测试-test.txt")).toBe(
+    "/workspace/测试-test.txt",
+  );
+  expect(refusedPathText(`  /a/b.txt  `)).toBe("/a/b.txt");
+  const exact = `/${"路".repeat(199)}`;
+  expect(refusedPathText(exact)).toBe(exact);
+  const long = `/${"径".repeat(3999)}`;
+  const cut = refusedPathText(long);
+  expect([...cut]).toHaveLength(201);
+  expect(cut.endsWith("…")).toBe(true);
+  expect(cut.startsWith(`/${"径".repeat(199)}`)).toBe(true);
+  // 表情是两个 UTF-16 单位：截在字符边界上，不留半个。
+  const emoji = `/${"😀".repeat(300)}`;
+  expect([...refusedPathText(emoji)]).toHaveLength(201);
+  expect(refusedPathText(emoji)).not.toMatch(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/,
+  );
+});

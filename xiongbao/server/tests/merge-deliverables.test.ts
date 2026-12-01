@@ -1,0 +1,111 @@
+import { describe, expect, test } from "bun:test";
+import { mergeDeliverables } from "../src/tasks/delivery";
+
+describe("mergeDeliverables: unverifiedFiles", () => {
+  test("a later hand-in that checked the path takes it off the unverified list", () => {
+    const merged = mergeDeliverables(
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md", "b.md"],
+        unverifiedFiles: ["a.md", "b.md"],
+      },
+      { kind: "deliverable", workspaceFiles: ["a.md"] },
+    );
+    expect(merged.workspaceFiles).toEqual(["a.md", "b.md"]);
+    expect(merged.unverifiedFiles).toEqual(["b.md"]);
+  });
+
+  test("a path the later hand-in could not check stays unverified", () => {
+    const merged = mergeDeliverables(
+      { kind: "deliverable", workspaceFiles: ["a.md"] },
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md"],
+        unverifiedFiles: ["a.md"],
+      },
+    );
+    expect(merged.unverifiedFiles).toEqual(["a.md"]);
+  });
+
+  test("every unverified path is still one of the workspace files", () => {
+    const merged = mergeDeliverables(
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md"],
+        unverifiedFiles: ["a.md", "ghost.md"],
+      },
+      {
+        kind: "deliverable",
+        workspaceFiles: ["c.md"],
+        unverifiedFiles: ["c.md"],
+      },
+    );
+    expect(merged.workspaceFiles).toEqual(["a.md", "c.md"]);
+    expect(merged.unverifiedFiles).toEqual(["a.md", "c.md"]);
+    for (const path of merged.unverifiedFiles ?? [])
+      expect(merged.workspaceFiles).toContain(path);
+  });
+
+  test("nothing unverified leaves the field off", () => {
+    const merged = mergeDeliverables(undefined, {
+      kind: "deliverable",
+      workspaceFiles: ["a.md"],
+    });
+    expect(merged.unverifiedFiles).toBeUndefined();
+  });
+});
+
+describe("mergeDeliverables: seat", () => {
+  test("the seat a hand-in was taken on is kept, and a later hand-in's replaces it", () => {
+    const first = mergeDeliverables(undefined, {
+      kind: "deliverable",
+      workspaceFiles: ["a.md"],
+      seat: "person:p1",
+    });
+    expect(first.seat).toBe("person:p1");
+    // A later words-only hand-in names no computer: the card keeps the one it had.
+    const words = mergeDeliverables(first, {
+      kind: "deliverable",
+      notes: ["结论"],
+    });
+    expect(words.seat).toBe("person:p1");
+    const moved = mergeDeliverables(words, {
+      kind: "deliverable",
+      workspaceFiles: ["b.md"],
+      seat: "bot:b1",
+    });
+    expect(moved.seat).toBe("bot:b1");
+  });
+
+  test("no seat anywhere leaves the field off", () => {
+    expect(
+      mergeDeliverables(undefined, { kind: "deliverable", notes: ["x"] }).seat,
+    ).toBeUndefined();
+  });
+});
+
+describe("mergeDeliverables: reruns", () => {
+  test("each re-run check is kept once, as the latest hand-in that named it found it", () => {
+    const first = mergeDeliverables(undefined, {
+      kind: "deliverable",
+      notes: ["结论"],
+      reruns: [
+        { command: "bun test", result: "mismatch", why: "退出码从 0 变成了 1" },
+        { command: "wc -l a.csv", result: "passed" },
+      ],
+    });
+    const again = mergeDeliverables(first, {
+      kind: "deliverable",
+      notes: ["补充"],
+      reruns: [{ command: "bun test", result: "passed" }],
+    });
+    expect(again.reruns).toEqual([
+      { command: "bun test", result: "passed" },
+      { command: "wc -l a.csv", result: "passed" },
+    ]);
+    expect(
+      mergeDeliverables(undefined, { kind: "deliverable", notes: ["x"] })
+        .reruns,
+    ).toBeUndefined();
+  });
+});

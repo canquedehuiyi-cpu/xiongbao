@@ -1,0 +1,203 @@
+import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
+import { z } from "zod";
+import type { RunAssertion } from "../agents/callback-token";
+import type { AgentActor } from "../agents/profile-types";
+import type { ChannelStore } from "../channels/routes";
+import type { DeliveryScope } from "../delivery/types";
+import type { ResponsibilityStore } from "../responsibilities/types";
+import type { TaskProjector } from "../tasks/projector";
+import { runAsClaimedTenant } from "../tenant/context";
+import type { WorkQueue } from "../work/queue";
+import { resumePersonQuestion } from "./question-resume";
+import {
+  type PersonQuestion,
+  personQuestionSchema,
+  questionConversationBot,
+} from "./questions";
+import { ApprovalRefusedError } from "./types";
+
+/**
+ * One pass of the person-response loop: claim a person's answer to a Bot's question, check the
+ * question still belongs where it was asked, resume the turn that asked it, and post the reply
+ * back to the channel the question came from.
+ *
+ * Moved out of index.ts verbatim. `notify` is taken as a function because index.ts assigns
+ * delivery after this loop is created: the loop reads it when it runs, never when it is built.
+ *
+ * WHOSE ANSWER THIS IS comes from the row the queue handed out, never from the payload (G01): the
+ * route the person answered through offered it in their own frame, so the database stamped their
+ * tenant on it. A row stamped as nobody's, or naming somebody else, is ended and never run. The
+ * resumed turn is told that tenant, since this loop claims it on a timer and has none of its own.
+ *
+ * With a `board` (this product's task board, spec I3), the card that asked goes on to the review lane
+ * once the answer's turn has replied.
+ */
+export function createPersonResponseTick(deps: {
+  approvalQueue: WorkQueue;
+  personResponseOwner: string;
+  authoriseQuestion: (question: PersonQuestion) => Promise<unknown>;
+  approvalContinuationRunner: TurnRunner;
+  responsibilityStore: ResponsibilityStore;
+  responsibilityAnswerTurn: NonNullable<
+    Parameters<typeof resumePersonQuestion>[0]["responsibilityTurn"]
+  >;
+  sourceForCoordinationRun: (
+    run: RunAssertion,
+  ) => Promise<{ channelId: string } | null | undefined>;
+  channelStore: ChannelStore;
+  actorFor: (ownerUserId: string) => Promise<AgentActor>;
+  notify: (
+    scope: DeliveryScope,
+    input: { id: string; text: string; kind: "reply" },
+  ) => Promise<void>;
+  board?: Pick<TaskProjector, "finished">;
+}): () => Promise<void> {
+  const {
+    approvalQueue,
+    personResponseOwner,
+    authoriseQuestion,
+    approvalContinuationRunner,
+    responsibilityStore,
+    responsibilityAnswerTurn,
+    sourceForCoordinationRun,
+    channelStore,
+    actorFor,
+  } = deps;
+  return async () => {
+    try {
+      const [item] = await approvalQueue.claim({
+        kind: "person.response",
+        owner: personResponseOwner,
+        leaseMs: 10 * 60_000,
+        limit: 1,
+        maxAttempts: 1,
+      });
+      if (!item) return;
+      const claimed = await runAsClaimedTenant(
+        item,
+        item.payload.ownerUserId,
+        async (tenantId) => {
+          try {
+            const payload = z
+              .object({
+                ownerUserId: z.string().min(1),
+                // The saved question, initiator included, so the answer resumes the turn that asked.
+                question: personQuestionSchema,
+                response: z.string().min(1).max(6000),
+              })
+              .parse(item.payload);
+            if (payload.ownerUserId !== payload.question.actorId)
+              throw new ApprovalRefusedError(
+                "The saved question owner does not match.",
+              );
+            await authoriseQuestion(payload.question);
+            const outcome = await resumePersonQuestion({
+              ownerUserId: payload.ownerUserId,
+              question: payload.question,
+              response: payload.response,
+              messageId: `person-response:${item.key}`,
+              runTurn: (turn) =>
+                approvalContinuationRunner({ ...turn, tenantId }),
+              responsibilities: responsibilityStore,
+              responsibilityTurn: (goal) => {
+                const run = responsibilityAnswerTurn(goal);
+                return (turn) => run({ ...turn, tenantId });
+              },
+            });
+            /*
+             * Spec I3: the card that asked was moved back to 进行中 when the person answered; the turn
+             * the answer started has now replied, so the card goes on to the review lane. A
+             * responsibility's own run closes its own card when it finishes, so it is left to do that.
+             */
+            if (!outcome.responsibilityId && deps.board)
+              await deps.board
+                .finished({
+                  tenantId,
+                  runRef: payload.question.runId,
+                  onlyUnsettled: true,
+                })
+                .catch((error) =>
+                  console.error("task projection failed", error),
+                );
+            const source = await sourceForCoordinationRun({
+              ...payload.question,
+              botId: questionConversationBot(payload.question),
+              depth: 0,
+            });
+            if (source && outcome.replyText)
+              await channelStore.recordActivity(
+                await actorFor(payload.ownerUserId),
+                source.channelId,
+                {
+                  text: outcome.replyText,
+                  agentId: questionConversationBot(payload.question),
+                  at: new Date(),
+                },
+                { id: `person-response:${item.key}` },
+              );
+            if (source && outcome.replyText)
+              await deps.notify(
+                {
+                  ownerUserId: payload.ownerUserId,
+                  channelId: source.channelId,
+                  agentId: questionConversationBot(payload.question),
+                  threadId: payload.question.threadId,
+                },
+                {
+                  id: `person-response:${item.key}`,
+                  text: outcome.replyText,
+                  kind: "reply",
+                },
+              );
+            if (
+              !(await approvalQueue.finish({
+                kind: item.kind,
+                key: item.key,
+                owner: personResponseOwner,
+              }))
+            )
+              throw new Error(
+                "The question response lease was lost before completion.",
+              );
+          } catch (error) {
+            await approvalQueue.release({
+              kind: item.kind,
+              key: item.key,
+              owner: personResponseOwner,
+              delayMs: 0,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+            throw error;
+          }
+        },
+      );
+      if (!claimed.ran) {
+        await approvalQueue.finish({
+          kind: item.kind,
+          key: item.key,
+          owner: personResponseOwner,
+        });
+        /*
+         * Ended, not retried: no frame would ever make this row a person's. Every path that answers
+         * runs in the owner's frame, so this is a legacy or misfiled row, reported where an operator
+         * looks rather than run as whoever its payload names.
+         */
+        console.error(
+          JSON.stringify({
+            type: "person-response-untrusted-tenant",
+            key: item.key,
+            reason: claimed.reason,
+          }),
+        );
+      }
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          type: "person-response-error",
+          error: error instanceof Error ? error.message : String(error),
+          timestamp: new Date().toISOString(),
+        }),
+      );
+    }
+  };
+}

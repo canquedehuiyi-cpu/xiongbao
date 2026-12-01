@@ -1,0 +1,89 @@
+import { queryOptions } from "@tanstack/react-query";
+import { client } from "@/lib/client";
+
+/**
+ * One of this tenant's own machines, as the server can currently see it.
+ *
+ * `online` is derived, not stored: it is how recently the runner spoke. That is the whole of presence,
+ * which is why killing a runner needs no cleanup hook anywhere — the machine simply stops being seen.
+ */
+export type RegisteredDevice = {
+  /** The row's own id, which is what removal addresses. */
+  id: string;
+  /** This machine's stable id, chosen by the runner and carried across restarts. */
+  deviceId: string;
+  name: string;
+  platform: string | null;
+  lastSeenAt: string | null;
+  online: boolean;
+  /** Actions parked while this machine was away. Only present when the deployment queues them. */
+  queued?: number;
+  /** Actions that may have run and require checking on the machine. Never automatically replayed. */
+  uncertain?: number;
+  /** The backlog is big enough that it is a decision, not a queue. */
+  needsAttention?: boolean;
+  /**
+   * The read-only folders the machine offers its owner's 分身 (story F1, stage 2): an opaque
+   * reference and the name the owner gave it on the machine. Never a path. Empty, or absent from an
+   * older server, when it offers none.
+   */
+  roots?: { ref: string; name: string }[];
+  /**
+   * The local MCP apps the machine offers (the device MCP bridge): an opaque reference and the name the
+   * owner gave each on the machine. Never a command, url or key. Absent from an older server.
+   */
+  apps?: { ref: string; name: string }[];
+  /**
+   * Who paired this machine (外部员工 spec §1): only a machine the signed-in person paired can take an
+   * external employee. Null for a machine paired before this was recorded (「还没认主人」); absent from
+   * an older server.
+   */
+  pairedByUserId?: string | null;
+};
+
+export const deviceKeys = {
+  all: ["devices"] as const,
+  list: () => ["devices", "list"] as const,
+  actions: (id: string) => ["devices", id, "actions"] as const,
+};
+
+export type DeviceActionReview = {
+  key: string;
+  action: string;
+  payload: unknown;
+  createdAt: string;
+  updatedAt: string;
+  review: { at: string; by: string; resolution: string; note: string } | null;
+};
+
+export function deviceActionsQueryOptions(id: string) {
+  return queryOptions({
+    queryKey: deviceKeys.actions(id),
+    queryFn: () =>
+      client(`/api/devices/${encodeURIComponent(id)}/actions`, "actions", {
+        fallback: "动作核查记录加载失败。",
+      }) as Promise<DeviceActionReview[]>,
+    refetchInterval: 10_000,
+  });
+}
+
+export function devicesQueryOptions() {
+  return queryOptions({
+    queryKey: deviceKeys.list(),
+    queryFn: () =>
+      client("/api/devices", "devices", {
+        fallback: "读不到你的设备。",
+      }) as Promise<RegisteredDevice[]>,
+    // Presence is a fact about a machine that is not here, so the only way to learn it is to ask
+    // again. Ten seconds is well inside the window that decides online or offline.
+    refetchInterval: 10_000,
+  });
+}
+
+/**
+ * 「我」菜单里「已配对 N 台」用的读数：与电脑与设备页同一个缓存项，读一次就够，不跟着设备页每十秒轮询
+ * （菜单一直挂在列表栏，轮询会一直打接口）。设备页自己的观察者照常轮询。
+ */
+export function devicesSummaryQueryOptions() {
+  return queryOptions({ ...devicesQueryOptions(), refetchInterval: false });
+}

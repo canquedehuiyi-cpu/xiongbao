@@ -1,0 +1,21 @@
+# Frozen type errors in `server/tests`, as reported by
+#   bunx tsc --noEmit -p server/tsconfig.tests.json
+# One line per error: <file>: error TS<code>: <message>. NO line or column: an entry names the
+# error, not where it sits, so adding a line above it does not turn it into a "new" error.
+# The indented elaboration lines are dropped too.
+#
+# This file is a RECORD OF DEBT, not a list of things that are fine. Every line is a real defect
+# that the suite could not see because it was never type-checked. Fixing one and deleting its
+# line is always correct. ADDING a line is not: a new error means code written today is wrong,
+# and the gate exists to say so. Regenerate with `bun scripts/typecheck-tests.ts --update` only
+# after a deliberate decision that the new entries are pre-existing debt being surfaced rather
+# than debt being created.
+#
+# Sorted. Duplicates are significant: a line repeated N times allows exactly N identical errors
+# in that file, and an N+1th is new.
+#
+# EMPTY IS THE TARGET STATE, NOT A MISSING FILE. The debt this file recorded (197 entries when the
+# check landed) was paid off in three batches by root cause, and the last entry went on 2026-11-18
+# (197→128, 128→36, 36→0). The file stays so the gate's mechanism does: from here
+# every error in `server/tests` is new, with nothing left to hide behind. Deleting it would only
+# make `readBaseline` return [] and look identical while losing the record of why it is empty.

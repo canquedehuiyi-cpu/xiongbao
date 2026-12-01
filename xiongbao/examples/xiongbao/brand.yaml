@@ -1,0 +1,10 @@
+# 熊宝数字员工的品牌包。`product_name` 会出现在登录页、侧边栏标题与空态文案里，
+# 所以它是"这是谁的产品"这一问题的唯一答案来源——换一个租户包就换一个名字，不必改代码。
+tenant:
+  id: xiongbao
+  product_name: 熊宝数字员工
+  # 句子里提到产品时用的短名（"在熊宝里打开…"）。不写就用 product_name 全称。
+  short_name: 熊宝
+  english_name: XiongBao Work
+  company_name: 熊宝
+  tagline: 给每个人一支会在自己电脑上干活的数字员工队伍

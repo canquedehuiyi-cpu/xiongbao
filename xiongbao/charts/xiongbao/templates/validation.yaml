@@ -1,0 +1,459 @@
+{{/*
+Refused at install time, not discovered in a crash loop.
+
+Every check here is something the API would fail on at boot, or something that is quietly wrong
+rather than loudly broken. A `helm install` that succeeds and leaves pods restarting is worse than
+one that refuses and says why, because the second names the value to change.
+
+This template renders nothing.
+*/}}
+
+{{- if and (not .Values.postgresql.enabled) (not .Values.database.url) (not .Values.database.existingSecret) }}
+{{- fail "No database. Either set postgresql.enabled=true to run the bundled one, or set database.url (or database.existingSecret) to point at your own." }}
+{{- end }}
+
+{{- /*
+  The bundled database, without a password anybody can produce again.
+
+  By default this chart writes the password itself and keeps it (templates/postgresql/secret.yaml).
+  With `postgresql.auth.existingSecret` emptied, as on a release upgraded with `--reuse-values` from
+  before that, the subchart makes its own instead, which a reinstall onto the surviving volume cannot
+  reproduce. So that shape still needs a password somebody can supply again.
+*/}}
+{{- if and .Values.postgresql.enabled (not .Values.postgresql.auth.password) (not .Values.postgresql.auth.existingSecret) }}
+{{- fail "The bundled database needs a password you can supply again on upgrade. Set postgresql.auth.password, or postgresql.auth.existingSecret to name one you made, or leave postgresql.auth.existingSecret at its default ({{ .Release.Name }}-postgresql) for this chart to generate and keep one. Generate one with: openssl rand -hex 24" }}
+{{- end }}
+
+{{- /*
+  The bundled database's superuser, which row-level security does not bind.
+
+  `postgresql.auth.username: postgres` is how the bundled database migrates at all (see values.yaml),
+  and the chart hands the API the same URL as the migrations Job. Under NODE_ENV=production the
+  server refuses to start on a superuser unless XIONGBAO_RLS_ENFORCE says otherwise (audit defect #8),
+  so without this the install succeeds and every API pod crash-loops. Asked for here instead, so the
+  choice to run without tenant isolation in the database is written by the operator, not the chart.
+*/}}
+{{- $rlsModeNamed := false -}}
+{{- range .Values.config.extraEnv }}
+{{- if eq (toString .name) "XIONGBAO_RLS_ENFORCE" }}{{- $rlsModeNamed = true }}{{- end }}
+{{- end }}
+{{- if and .Values.postgresql.enabled (eq .Values.postgresql.auth.username "postgres") (not $rlsModeNamed) }}
+{{- fail "The bundled database connects the API as the superuser postgres, which row-level security does not bind, and the server refuses that in production. To run it anyway, knowing tenant isolation then rests on the application alone, say so: config.extraEnv: [{name: XIONGBAO_RLS_ENFORCE, value: warn}]. For isolation in the database, use your own database (database.existingSecret) with a URL naming xiongbao_app." }}
+{{- end }}
+
+{{- /*
+  An external database given by URL, with no role writer.
+
+  The API refuses to start without ROLE_WRITER_DATABASE_URL, so this install would succeed and every
+  API pod would crash-loop. With `database.existingSecret` the URL is read from that Secret under
+  `database.roleWriterExistingSecretKey`, which a render cannot see; a missing key there stops the
+  pod with an error naming the key, so that path is not refused here.
+*/}}
+{{- if and (not .Values.postgresql.enabled) .Values.database.url (not .Values.database.existingSecret) (not (.Values.database).roleWriterUrl) (not (.Values.database).roleWriterExistingSecret) }}
+{{- fail "An external database needs two URLs. database.url is the API's (xiongbao_app); also set database.roleWriterUrl to xiongbao_role_writer's (migration 0109), with its own password, or database.roleWriterExistingSecret to a Secret holding it. The API refuses to start without ROLE_WRITER_DATABASE_URL. Prefer database.existingSecret with both keys (database-url, role-writer-database-url): a URL in values is readable by anybody who can read the release." }}
+{{- end }}
+
+{{- /*
+  An external database given by URL, with nothing for the migrations Job to migrate as.
+
+  `database.url` is the API's role (xiongbao_app), which cannot migrate: the grants and roles the
+  migrations make are the owner's. Only asked when this chart runs migrations (`migrations.enabled`).
+  With `database.existingSecret` the owner's URL is read from the
+  Secret's `database.migrationExistingSecretKey`, which a render cannot see, so that path is not
+  refused here (the Job says so in its log instead).
+*/}}
+{{- if and (not .Values.postgresql.enabled) (.Values.migrations).enabled .Values.database.url (not .Values.database.existingSecret) (not (.Values.database).migrationUrl) }}
+{{- fail "An external database needs the owner's URL for migrations. database.url is the API's (xiongbao_app), which cannot migrate; set database.migrationUrl to the database owner's URL, or use database.existingSecret with a migration-database-url key." }}
+{{- end }}
+
+{{- /*
+  The role writer's password goes into a SQL literal (ALTER ROLE ... PASSWORD) and a URL, so it is
+  held to letters and digits, as the generated one is. Refused here rather than by the Job's own
+  check, which would fail the release mid-upgrade.
+*/}}
+{{- with (.Values.database).roleWriterPassword }}
+{{- if not (regexMatch "^[A-Za-z0-9]{16,}$" .) }}
+{{- fail "database.roleWriterPassword must be at least 16 letters and digits (it goes into a SQL statement and a URL). Generate one with: openssl rand -hex 24" }}
+{{- end }}
+{{- end }}
+
+{{- if and .Values.postgresql.enabled (or .Values.database.url .Values.database.existingSecret) }}
+{{- fail "Two databases. postgresql.enabled is true and database.url is also set, so it is not clear which one is meant. Pick one." }}
+{{- end }}
+
+{{- /*
+  Nobody can get in, which is two separate mistakes rather than one.
+
+  Naming administrators does not create a way to sign in, and configuring sign-in does not make
+  anybody an administrator: the server refuses to start without a provider, and grants the role to
+  nobody without the addresses. An earlier version of this check accepted admin emails alone, which
+  passed the install and then crash-looped on the first boot, so both are checked and named apart.
+*/}}
+{{- $provider := or .Values.config.auth.google.clientId .Values.config.auth.microsoft.clientId .Values.config.auth.okta.clientId -}}
+{{- if and (not .Values.config.singleUser) (not $provider) }}
+{{- fail "Nobody could sign in. Configure config.auth.google, config.auth.microsoft or config.auth.okta, or set config.singleUser=true for a local trial where every request is one fixed administrator." }}
+{{- end }}
+
+{{- if and $provider (not .Values.config.initialAdminEmails) }}
+{{- fail "Nobody would be an administrator. config.initialAdminEmails is what grants the role; nothing else does." }}
+{{- end }}
+
+{{- if and $provider (not .Values.config.publicUrl) }}
+{{- fail "Sign-in needs somewhere to come back to. Set config.publicUrl to the address people reach this deployment at, which is where the OAuth callback lands." }}
+{{- end }}
+
+{{- if and .Values.config.auth.okta.clientId (not .Values.config.auth.okta.issuer) }}
+{{- fail "config.auth.okta.issuer is required alongside the Okta client, such as https://example.okta.com/oauth2/default. It is what makes it a particular Okta rather than Okta in general." }}
+{{- end }}
+
+{{- /*
+  Every visitor as one administrator, on an address the internet can reach.
+
+  `singleUser` is a local trial mode, and a LoadBalancer with no source ranges is the open internet.
+  Together they are a deployment where anybody who finds the address is an administrator, which is
+  the exact failure the server refuses to start into when nobody has said they meant it.
+*/}}
+{{- if and .Values.config.singleUser (eq .Values.server.service.type "LoadBalancer") (not .Values.server.service.loadBalancerSourceRanges) }}
+{{- fail "config.singleUser treats every visitor as an administrator, so it must not be put behind a LoadBalancer that anybody can reach. Set server.service.loadBalancerSourceRanges, or configure an identity provider." }}
+{{- end }}
+
+{{- if and .Values.config.singleUser .Values.config.publicUrl }}
+{{- fail "config.singleUser serves every visitor as one administrator, so it must not be combined with a public URL. Configure an identity provider and set config.initialAdminEmails instead." }}
+{{- end }}
+
+{{- /*
+  A computer nobody can reach, or one anybody can.
+
+  `agent-computer` refuses every request without `COMPUTER_TOKEN` and permits only `/health`, so a
+  chart that created one without a token would create a process that answers nothing. And a mode of
+  `external` with no address is a deployment whose Bots have no computer at all, which fails at the
+  first browser action rather than at install.
+*/}}
+{{- /* With the bundled database the chart generates one (templates/secret.yaml), so only a database of your own gets here. */}}
+{{- if and (ne .Values.computers.mode "external") (not .Values.secrets.computerToken) (not .Values.computers.existingTokenSecret) (not .Values.secrets.existingSecret) (not .Values.externalSecrets.enabled) (not (include "xiongbao.generatesCredentials" .)) }}
+{{- fail "A computer needs a token, which is the only thing standing between it and anybody who can reach its port. Set secrets.computerToken. Generate one with: openssl rand -hex 32" }}
+{{- end }}
+
+{{- if and (eq .Values.computers.mode "external") (not .Values.computers.url) }}
+{{- fail "computers.mode is external but computers.url is empty, so no Bot would have a computer. Set the address, or use mode: shared to have this chart run one." }}
+{{- end }}
+
+{{- /*
+  Asking for per-Bot computers on a cluster that cannot make them.
+
+  `computers.mode: sandbox` creates `Sandbox` objects, which only exist once the agent-sandbox
+  controller is installed. Without it the install succeeds, every pod is healthy, and the deployment
+  looks finished right up until the first Bot asks for a browser and gets a 404 from the API server.
+  That is the worst time to learn it, so it is a refusal here instead, with the command to run.
+
+  Read from the cluster, so it is a real check rather than a value somebody has to remember to set.
+  `helm template` with no cluster has no way to know, which is what `--api-versions` is for and what
+  the chart's own render tests pass.
+*/}}
+{{- if and (eq .Values.computers.mode "sandbox") .Values.computers.sandbox.requireController }}
+{{- if not (.Capabilities.APIVersions.Has "agents.x-k8s.io/v1beta1/Sandbox") }}
+{{- fail "computers.mode is sandbox, which gives every Bot its own computer, but this cluster has no Sandbox CRD. Install the controller first:\n\n  kubectl apply --server-side -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.6/sandbox-with-extensions.yaml\n\nOr use computers.mode: shared, which needs nothing installed. Rendering without a cluster? Pass --api-versions agents.x-k8s.io/v1beta1/Sandbox, or set computers.sandbox.requireController=false." }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  A pool of warm computers that nothing takes one from.
+
+  `warmPool.enabled` renders a `SandboxWarmPool`, grants the service account `create` and `delete` on
+  `sandboxclaims`, and holds `replicas` browsers ready. A Bot reaches a warm one by claiming it, and
+  the server has no code that creates a `SandboxClaim`: `locate` posts a new `Sandbox` and waits for
+  it, the same as with no pool at all. `warm?()` is declared on the provider interface and called at
+  startup, but no provider implements it, so the call is skipped.
+
+  So the pool runs, reports healthy, and bills for browsers nobody is ever handed, while every first
+  action waits exactly as long as before. That is the same shape as the missing-CRD refusal above —
+  an install that looks finished and is not — and it is worse here because nothing ever fails, so
+  there is no moment at which anybody finds out. A refusal at install is the cheapest place to say so.
+
+  Remove this block when the provider claims from the pool. It is a note that the wiring is
+  unfinished, not a judgement that the feature is unwanted.
+*/}}
+{{- if and (eq .Values.computers.mode "sandbox") .Values.computers.sandbox.warmPool.enabled }}
+{{- fail "computers.sandbox.warmPool.enabled is on, but nothing claims from the pool yet: the server creates a Sandbox per Bot and never a SandboxClaim, so the pool would run and bill without ever shortening a first action. Set computers.sandbox.warmPool.enabled=false until claiming ships." }}
+{{- end }}
+
+{{- if not (has .Values.computers.mode (list "shared" "sandbox" "external")) }}
+{{- fail "computers.mode must be one of: shared, sandbox, external." }}
+{{- end }}
+
+{{- /*
+  A policy that would fence the deployment off from its own database.
+
+  The egress rules name DNS, the computers and, when it is bundled, the database. A managed database
+  is an address this chart cannot know, so on a cluster that enforces policy the API would resolve it
+  and then be unable to reach it, which reads as the database being down rather than as a rule.
+
+  Worth knowing either way: a NetworkPolicy on a cluster whose CNI does not enforce one is a resource
+  that silently does nothing. EKS needs the VPC CNI started with `--enable-network-policy=true`, and
+  it is off by default, so this can look like it is working when it is not doing anything at all.
+*/}}
+{{- if and .Values.networkPolicy.enabled (not .Values.postgresql.enabled) (not .Values.networkPolicy.extraEgress) }}
+{{- fail "networkPolicy.enabled with an external database, but nothing lets the API reach it. Add the database to networkPolicy.extraEgress, for example a `to: [{ipBlock: {cidr: 10.0.0.0/16}}]` with port 5432." }}
+{{- end }}
+
+{{- if and .Values.ingress.enabled .Values.httpRoute.enabled }}
+{{- fail "ingress.enabled and httpRoute.enabled are both set. They are two ways to do the same thing; pick the one your cluster runs." }}
+{{- end }}
+
+{{- /*
+  A key of the wrong shape.
+
+  `KEY_ENCRYPTION_KEY` must decode to exactly 32 bytes, and the server refuses to start otherwise.
+  Checked here only when the chart is the one creating the Secret: a key coming from an existing
+  Secret or an external store is not readable at template time, and guessing about it would mean
+  refusing installs that are fine.
+*/}}
+{{- if and .Values.secrets.keyEncryptionKey (not .Values.secrets.existingSecret) (not .Values.externalSecrets.enabled) }}
+{{- if ne (len (b64dec .Values.secrets.keyEncryptionKey)) 32 }}
+{{- fail "secrets.keyEncryptionKey must be a base64-encoded 32-byte value. Generate one with: openssl rand -base64 32" }}
+{{- end }}
+{{- /*
+  The right length and no secret in it.
+
+  The example key in `.env.example` is thirty-two zero bytes, which passes every shape check and is
+  public. The server refuses to start on it in production and this chart shipped a values file
+  carrying it, so the target rendered and the deployment it described could never run. Checked as a
+  property rather than by copying the value, which would mean writing a key-shaped literal into a
+  template to forbid a key-shaped literal.
+*/}}
+{{- if not (regexMatch "[^\\x00]" (b64dec .Values.secrets.keyEncryptionKey)) }}
+{{- fail "secrets.keyEncryptionKey is the public example key from .env.example. The server refuses to start with it. Generate one with: openssl rand -base64 32" }}
+{{- end }}
+{{- end }}
+
+{{- if and .Values.externalSecrets.enabled .Values.secrets.existingSecret }}
+{{- fail "externalSecrets.enabled and secrets.existingSecret are both set. The first creates the Secret and the second says one already exists; pick one." }}
+{{- end }}
+
+{{- /*
+  A replica count that cannot survive the thing replicas are for.
+
+  One replica is a supported way to run this and not the default, so this is a note rather than a
+  refusal only when somebody has also asked for a disruption budget, where one replica means a node
+  drain blocks rather than being safe.
+*/}}
+{{- if and (not .Values.server.autoscaling.enabled) (lt (int .Values.server.replicaCount) 1) }}
+{{- fail "server.replicaCount must be at least 1." }}
+{{- end }}
+
+{{- if .Values.server.embeddedComputer }}
+{{- if gt (int .Values.server.replicaCount) 1 }}
+{{- fail "server.embeddedComputer runs a browser inside every API pod, which cannot be replicated: each replica would hold a profile directory belonging to one Bot. Either set server.replicaCount=1, or leave embeddedComputer off and give the Bots a computer of their own." }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  A Bot endpoint with nothing on the request that says who is calling.
+
+  The server refuses to start in this state, and it is better to hear it from `helm install` than
+  from a pod's third crash loop. Only checked when the chart holds the token: a value in an existing
+  Secret or an external store is not readable at template time, so an install that gets it from
+  there is left alone rather than refused on a guess.
+*/}}
+{{- if .Values.config.managedAgent.url }}
+{{- if and (not .Values.secrets.managedAgentToken) (not .Values.secrets.existingSecret) (not .Values.externalSecrets.enabled) }}
+{{- fail "config.managedAgent.url is set without secrets.managedAgentToken. Every call to your Bot carries that token, and an endpoint that accepts unauthenticated calls is an open door to whatever the Bot can reach." }}
+{{- end }}
+{{- /*
+  The same requirement, for a deployment whose secrets come from a store.
+
+  The value is not readable at template time, but the LIST of keys is, and a store that never
+  mentions this key cannot be holding one. Without this the refusal simply went dark on every cloud
+  target, which is where a Bot endpoint is most likely to be pointed at something real.
+*/}}
+{{- if .Values.externalSecrets.enabled }}
+{{- $named := list }}
+{{- range .Values.externalSecrets.data }}{{- $named = append $named .secretKey }}{{- end }}
+{{- if not (has "managed-agent-token" $named) }}
+{{- fail "config.managedAgent.url is set but externalSecrets.data does not name managed-agent-token. Every call to your Bot carries that token, and an endpoint that accepts unauthenticated calls is an open door to whatever the Bot can reach." }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  Sign-in configured with nothing to sign sessions with.
+
+  The server throws "Sign-in requires BETTER_AUTH_SECRET" and the pod crash-loops, which is a slow
+  and confusing way to be told about a value that was missing before anything was created. Every
+  shipped `ci/` values file was in exactly this state, which is what happens when nothing renders the
+  chart. Checked only when this chart holds the secret: from an existing Secret or an external store
+  it is not readable at template time, and refusing on a guess would refuse installs that are fine.
+*/}}
+{{- if or .Values.config.auth.google.clientId .Values.config.auth.microsoft.clientId .Values.config.auth.okta.clientId }}
+{{- if and (not .Values.secrets.betterAuthSecret) (not .Values.secrets.existingSecret) (not .Values.externalSecrets.enabled) }}
+{{- fail "An identity provider is configured but secrets.betterAuthSecret is not. Sessions are signed with it and the server refuses to start without it. Generate one with: openssl rand -base64 32" }}
+{{- end }}
+{{- if and .Values.secrets.betterAuthSecret (lt (len .Values.secrets.betterAuthSecret) 32) }}
+{{- fail "secrets.betterAuthSecret must be at least 32 characters. Generate one with: openssl rand -base64 32" }}
+{{- end }}
+{{- if not .Values.config.publicUrl }}
+{{- fail "An identity provider is configured but config.publicUrl is not. Sign-in redirects come back to that address, so the server refuses to start without it." }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  The same requirement, for a deployment whose secrets come from a store.
+
+  The value itself is not readable at template time, but the LIST of keys is, and a store that never
+  mentions `better-auth-secret` cannot be holding one. Every shipped cloud `ci/` file was in this
+  state, so the refusal above passed and the pod still crash-looped.
+*/}}
+{{- if .Values.externalSecrets.enabled }}
+{{- if or .Values.config.auth.google.clientId .Values.config.auth.microsoft.clientId .Values.config.auth.okta.clientId }}
+{{- $named := list }}
+{{- range .Values.externalSecrets.data }}{{- $named = append $named .secretKey }}{{- end }}
+{{- if not (has "better-auth-secret" $named) }}
+{{- fail "An identity provider is configured but externalSecrets.data does not name better-auth-secret. Sessions are signed with it and the server refuses to start without it." }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  A Bot's egress proxy, against the network policy that decides whether it can be reached.
+
+  `EGRESS_PROXY_DEFAULT` and `EGRESS_PROXY_<BOT>` are how a Bot gets a stable outbound address, and
+  on Kubernetes they arrive through `computers.extraEnv`. The computer's own policy allows 80 and
+  443 to public addresses and nothing else, which is most of the internet and almost no proxies:
+  they sit on a private address, or on 3128 or 8080, or both. Setting one without opening a path to
+  it produces a Bot whose every page fails, which reads as a broken browser rather than as a network
+  rule, so it is refused here instead.
+
+  Only what the value provably shows: a port that is not 80 or 443, or a literal private address.
+  A private DNS name on 443 is blocked by the `ipBlock` rules just the same and cannot be told from
+  a public one at template time, so this misses that case rather than guessing at it. A proxy
+  supplied through `extraEnvFrom` is not readable here at all.
+*/}}
+{{- /*
+  The residential proxy is a Secret this template cannot read, so where it is cannot be checked: with
+  network policies on, the computer reaches 80 and 443 on public addresses and nothing else, and
+  residential gateways almost always listen elsewhere. Asked for by name rather than guessed at.
+*/}}
+{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.computerExtraEgress) ((.Values.computers).egressProxy | default dict).enabled }}
+{{- fail "computers.egressProxy.enabled with networkPolicy.enabled needs the proxy named in networkPolicy.computerExtraEgress (its address and port), or every page a Bot opens would fail at the computer's network policy." }}
+{{- end }}
+{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.computerExtraEgress) }}
+{{- range .Values.computers.extraEnv }}
+{{- if hasPrefix "EGRESS_PROXY" (.name | default "") }}
+{{- $value := .value | default "" | trim | trimSuffix "/" }}
+{{- $port := regexFind ":[0-9]+$" $value | trimPrefix ":" }}
+{{- $private := regexMatch "(^|//)(10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)" $value }}
+{{- if or (and $port (not (has $port (list "80" "443")))) $private }}
+{{- fail (printf "%s names a proxy the computer's network policy blocks, so every page a Bot opens would fail. Name it in networkPolicy.computerExtraEgress, or turn networkPolicy.enabled off." .name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  Nothing to refuse for the routines worker's secret. A store that does not name
+  `worker-shared-secret` used to be refused here; the chart now writes one of its own instead
+  (`xiongbao.workerSecretRef`), so the store is read only when it does name the key.
+*/}}
+
+{{- /*
+  Delivery, the directory and OpenTelemetry export: the refusals the server makes at boot.
+
+  Each mirrors a throw in `configuredDeliveryProviders` (server/src/delivery/routes.ts), so the value
+  to change is named by `helm install` rather than by a pod's crash loop. Nothing is refused here that
+  the server would accept: inbound email with one half set is not mounted rather than refused, and
+  is left alone here too.
+*/}}
+{{- $opentag := .Values.config.opentag | default dict }}
+{{- if and (not $opentag.enabled) (or $opentag.url $opentag.botIconUrlTemplate) }}
+{{- fail "config.opentag.url or config.opentag.botIconUrlTemplate is set but config.opentag.enabled is not. The server refuses either without the shared secret; set config.opentag.enabled and secrets.opentagSharedSecret." }}
+{{- end }}
+{{- if $opentag.enabled }}
+{{- if and $opentag.url (not (regexMatch "^https?://" $opentag.url)) }}
+{{- fail "config.opentag.url must be an http(s) URL." }}
+{{- end }}
+{{- if and $opentag.botIconUrlTemplate (not (hasPrefix "https://" $opentag.botIconUrlTemplate)) }}
+{{- fail "config.opentag.botIconUrlTemplate must be an https URL." }}
+{{- end }}
+{{- if and .Values.secrets.opentagSharedSecret (not .Values.secrets.existingSecret) (not .Values.externalSecrets.enabled) }}
+{{- if lt (len .Values.secrets.opentagSharedSecret) 32 }}
+{{- fail "secrets.opentagSharedSecret must be at least 32 characters. Generate one with: openssl rand -hex 32" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $sms := .Values.config.sms | default dict }}
+{{- if $sms.enabled }}
+{{- if or (not $sms.accountSid) (not $sms.verifyServiceSid) (not $sms.fromNumber) }}
+{{- fail "config.sms.enabled needs config.sms.accountSid, config.sms.verifyServiceSid and config.sms.fromNumber. The server takes all four Twilio settings or none." }}
+{{- end }}
+{{- else if or $sms.accountSid $sms.verifyServiceSid $sms.fromNumber }}
+{{- fail "config.sms has Twilio settings but config.sms.enabled is not set. The server takes all four Twilio settings or none; set config.sms.enabled and secrets.twilioAuthToken, or clear them." }}
+{{- end }}
+{{- with (.Values.config.push | default dict).projectId }}
+{{- if not (regexMatch "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" .) }}
+{{- fail "config.push.projectId must be the native app's EAS project UUID." }}
+{{- end }}
+{{- end }}
+{{- with .Values.config.deliveryPublicUrl }}
+{{- if not (regexMatch "^https?://" .) }}
+{{- fail "config.deliveryPublicUrl must be an http(s) URL." }}
+{{- end }}
+{{- end }}
+{{- /*
+  The same secrets, for a deployment whose secrets come from a store: the value is not readable at
+  template time, but the list of keys is, checked the way `better-auth-secret` is above.
+*/}}
+{{- if .Values.externalSecrets.enabled }}
+{{- $named := list }}
+{{- range .Values.externalSecrets.data }}{{- $named = append $named .secretKey }}{{- end }}
+{{- if and $opentag.enabled (not (has "opentag-shared-secret" $named)) }}
+{{- fail "config.opentag.enabled but externalSecrets.data does not name opentag-shared-secret, so the server pod cannot start." }}
+{{- end }}
+{{- if and $sms.enabled (not (has "twilio-auth-token" $named)) }}
+{{- fail "config.sms.enabled but externalSecrets.data does not name twilio-auth-token, so the server pod cannot start." }}
+{{- end }}
+{{- if and (.Values.config.scim | default dict).enabled (not (has "scim-bearer-token" $named)) }}
+{{- fail "config.scim.enabled but externalSecrets.data does not name scim-bearer-token, so the server pod cannot start." }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  A model provider the server does not know.
+
+  The server reads BOT_PROVIDER as openai or anthropic, trimmed and in any case, and anything else
+  quietly falls back to the tenant package's provider. So `claude` on a deployment with only an
+  Anthropic key installs cleanly and then fails every turn asking for OPENAI_API_KEY. Quietly wrong,
+  so refused here with the value named.
+*/}}
+{{- with ((.Values.config.model | default dict).provider | default "" | toString | trim | lower) }}
+{{- if not (has . (list "openai" "anthropic")) }}
+{{- fail (printf "config.model.provider is %q, and the server reads only openai or anthropic: anything else silently falls back to the tenant package's provider. Set openai or anthropic, or leave it empty to keep the tenant package's." .) }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  The bundled database's name, on a release that already has one.
+
+  PostgreSQL creates the database once, when the volume is empty, under `postgresql.auth.database`;
+  changing the value afterwards changes nothing in the database. Before v0.2.17 the default was a
+  different name, and v0.2.17's default is `xiongbao`, so a release installed before it and upgraded with the new
+  default would hand the migrations Job and the API a database that does not exist: the pre-upgrade Job
+  fails and the upgrade stops. Refused here instead, naming the value to keep, read from the database's
+  own StatefulSet (its POSTGRES_DATABASE is the name it was created with, as long as the value is kept).
+
+  `lookup` sees nothing under `helm template` (and so under tools that render with it): there the
+  check cannot run, and the chart README's Upgrades section says how to read the name by hand.
+*/}}
+{{- if and .Values.postgresql.enabled .Release.IsUpgrade }}
+{{- $primary := lookup "apps/v1" "StatefulSet" .Release.Namespace (printf "%s-postgresql" .Release.Name) }}
+{{- if $primary }}
+{{- $created := "" }}
+{{- range ($primary.spec.template.spec.containers | default list) }}
+{{- range (.env | default list) }}
+{{- if and (has .name (list "POSTGRES_DATABASE" "POSTGRES_DB")) .value }}{{- $created = toString .value }}{{- end }}
+{{- end }}
+{{- end }}
+{{- if and $created (ne $created (toString .Values.postgresql.auth.database)) }}
+{{- fail (printf "The bundled database of this release was created as %q, and postgresql.auth.database is %q: PostgreSQL does not rename a database when the value changes, so the migrations Job would connect to one that does not exist. Keep the name it has: set postgresql.auth.database=%s (in your values file, for every upgrade from now on). v0.2.17 changed the default to xiongbao; a release installed before it keeps its own." $created (toString .Values.postgresql.auth.database) $created) }}
+{{- end }}
+{{- end }}
+{{- end }}

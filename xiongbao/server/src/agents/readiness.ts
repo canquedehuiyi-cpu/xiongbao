@@ -1,0 +1,243 @@
+/**
+ * Whether a coworker can be given work right now, and if not, why (settings consolidation §5.5,
+ * server exception 1): `GET /api/agents/:agentId/readiness`.
+ *
+ * Read-only and decided by the run's own judgment, not a copy of it: the model and the allowlist come
+ * from `judgeRunModel` (admin/gate.ts), the switch from the same `capabilityFor("useBots")` the gate
+ * asks, the binding from `bindingRefsFor` (models/runtime-resolver.ts), and an external employee's
+ * computer from the same presence read the workbench shows. Nothing is written: no usage row, no
+ * audit row, and no call to a model provider. A library model's health is the last connection test a
+ * person ran (`model_registry.last_test_*`), never a fresh probe, which would be billed and may be
+ * rate-limited.
+ *
+ * The order is the run's: first whether there is anything to run on, then whether it answers, then
+ * whether it may be used, last where it runs (§5.5).
+ *
+ * `device_offline` is in the vocabulary but never answered. A built-in coworker in device mode
+ * (`TENANT_RUNTIME=device`) talks to its model from this server; only its computer actions go to the
+ * person's paired machine, and an action for a machine that is away is queued and run when it
+ * reconnects (devices/selection.ts). Nothing in the run path refuses a run because a machine is
+ * offline, so saying so here would disagree with the run.
+ *
+ * `plan_locked` is in the vocabulary but never answered either, for the same reason. A plan without
+ * `customModels` stops a person adding a model of their own (`POST /api/models`), but the run does not
+ * read the plan for a library binding (`bindingsFor` in models/runtime-resolver.ts asks only whether
+ * the entry is enabled, keyed and the tenant's): after a downgrade the bound library model still runs,
+ * so calling it blocked here would disagree with the run.
+ */
+import { eq } from "drizzle-orm";
+import { Hono, type MiddlewareHandler } from "hono";
+import { enterpriseControls } from "../admin/controls";
+import { judgeRunModel, type RunModelJudgment } from "../admin/gate";
+import type { AppVariables } from "../auth/guards";
+import type { Database } from "../db/client";
+import { modelRegistry } from "../db/schema";
+import { bindingRefsFor, boundModelName } from "../models/runtime-resolver";
+import type { AgentPresenceReader } from "./presence";
+import type { AgentProfileStore } from "./profile-store";
+import type { AgentActor } from "./profile-types";
+
+export type ReadinessModelSource =
+  | "deployment_default"
+  | "model_library"
+  | "platform_pool"
+  | "conversation"
+  | "remote";
+
+export type ReadinessReason =
+  | "no_model"
+  | "key_rejected"
+  | "provider_unavailable"
+  | "not_allowed"
+  | "plan_locked"
+  | "device_offline"
+  | "capability_off"
+  | "remote_offline";
+
+export type AgentReadiness = {
+  agentId: string;
+  kind: "built_in" | "remote";
+  /** 远程为 null */
+  model: string | null;
+  source: ReadinessModelSource;
+  deploymentDefault: string | null;
+  /** 只对模型库条目 */
+  lastTest: {
+    at: string;
+    ok: boolean;
+    status: number | null;
+    reason: string | null;
+  } | null;
+  verdict: "ready" | "untested" | "blocked" | "remote";
+  /** verdict 为 blocked 时必有 */
+  reason: ReadinessReason | null;
+};
+
+export type ReadinessDeps = {
+  /** `get(actor, id)` is the rule the roster and `canRunAgent` apply: unreadable is 404. */
+  agentProfileStore: Pick<AgentProfileStore, "get">;
+  database: Database;
+  /**
+   * The workbench's presence read (agents/presence.ts), whose "offline" for an external employee is
+   * the same reachability the turn queue uses. Absent, an external employee is never offline here.
+   */
+  presence?: AgentPresenceReader;
+  /** The running enterprise controls; a test may pass its own. Defaults to {@link enterpriseControls}. */
+  controls?: () => ReturnType<typeof enterpriseControls>;
+};
+
+const blocked = (reason: ReadinessReason) =>
+  ({ verdict: "blocked", reason }) as const;
+
+/** `null` when this person may not see the coworker, exactly as the store answers. */
+export async function judgeReadiness(
+  deps: ReadinessDeps,
+  actor: AgentActor,
+  agentId: string,
+): Promise<AgentReadiness | null> {
+  const profile = await deps.agentProfileStore.get(actor, agentId);
+  if (!profile) return null;
+  const controls = (deps.controls ?? enterpriseControls)();
+  const deploymentDefault = controls?.deps.builtInModel ?? null;
+
+  /*
+   * With the controls installed, the gate's own judgment says whether this runs here and on what.
+   * Without them (a unit assembly, a script) the gate lets every run through, so the switch and the
+   * allowlist are not asked, and the deployment's model is not known here.
+   */
+  const judgment: RunModelJudgment | null = controls
+    ? await judgeRunModel(controls, actor.id, agentId, null)
+    : null;
+  const builtIn = judgment ? judgment.builtIn : profile.type === "built_in";
+  const useBots = controls
+    ? await controls.capabilityFor(actor.id, "useBots")
+    : true;
+
+  if (!builtIn) {
+    // 1. the switch; 2. a remote coworker chooses its own model, so only whether it can be reached.
+    // Its computer is asked about only when the switch lets it run at all.
+    const offline =
+      useBots &&
+      profile.type === "device_acp" &&
+      deps.presence !== undefined &&
+      (await deps.presence.read(actor, [agentId])).some(
+        (presence) =>
+          presence.agentId === agentId && presence.status === "offline",
+      );
+    return {
+      agentId,
+      kind: "remote",
+      model: null,
+      source: "remote",
+      deploymentDefault,
+      lastTest: null,
+      ...(!useBots
+        ? blocked("capability_off")
+        : offline
+          ? blocked("remote_offline")
+          : { verdict: "remote", reason: null }),
+    };
+  }
+
+  // 3. What the run will be bound to, by the runtime's own decision.
+  const binding =
+    (await bindingRefsFor(deps.database, [agentId])).get(agentId) ?? null;
+  const source: ReadinessModelSource =
+    binding?.kind === "library"
+      ? "model_library"
+      : binding?.kind === "pool"
+        ? "platform_pool"
+        : profile.modelRef || profile.platformModelRef
+          ? // Bound, but the binding no longer holds: the run falls back to the deployment's model.
+            "deployment_default"
+          : // Unbound: the conversation's pick, else the deployment's, which is what is judged here.
+            "conversation";
+  const model = judgment
+    ? (judgment.model ?? null)
+    : binding
+      ? await boundModelName(deps.database, agentId)
+      : null;
+
+  const library =
+    binding?.kind === "library"
+      ? (
+          await deps.database
+            .select({
+              lastTestAt: modelRegistry.lastTestAt,
+              lastTestOk: modelRegistry.lastTestOk,
+              lastTestStatus: modelRegistry.lastTestStatus,
+              lastTestReason: modelRegistry.lastTestReason,
+            })
+            .from(modelRegistry)
+            .where(eq(modelRegistry.id, binding.modelRef))
+            .limit(1)
+        )[0]
+      : undefined;
+  const lastTest =
+    library?.lastTestAt && library.lastTestOk !== null
+      ? {
+          at: library.lastTestAt.toISOString(),
+          ok: library.lastTestOk,
+          status: library.lastTestStatus,
+          reason: library.lastTestReason,
+        }
+      : null;
+
+  const verdict = (): Pick<AgentReadiness, "verdict" | "reason"> => {
+    if (!useBots) return blocked("capability_off");
+    // Known only with the controls, which hold the deployment's model.
+    if (judgment && !model) return blocked("no_model");
+    if (judgment && !judgment.allowed) return blocked("not_allowed");
+    if (source !== "model_library") return { verdict: "ready", reason: null };
+    if (!lastTest) return { verdict: "untested", reason: null };
+    if (lastTest.ok) return { verdict: "ready", reason: null };
+    if (lastTest.status === 401 || lastTest.status === 403)
+      return blocked("key_rejected");
+    // 503, 429 and no answer at all, as the brief names them. Any other failure (400, 404, 500...) is
+    // put here too, by this file's own judgment beyond the brief: the provider did not serve the model,
+    // and testing again is the next step. The screen shows `lastTest.reason` beside it.
+    return blocked("provider_unavailable");
+  };
+
+  return {
+    agentId,
+    kind: "built_in",
+    model,
+    source,
+    deploymentDefault,
+    lastTest,
+    ...verdict(),
+  };
+}
+
+export function createReadinessRoutes(
+  deps: ReadinessDeps,
+  requireUser: MiddlewareHandler<{ Variables: AppVariables }>,
+) {
+  const routes = new Hono<{ Variables: AppVariables }>();
+  routes.get("/:agentId/readiness", requireUser, async (context) => {
+    const agentId = context.req.param("agentId");
+    if (!agentId.trim())
+      return context.json({ error: "A Bot id is required." }, 400);
+    let readiness: AgentReadiness | null;
+    try {
+      readiness = await judgeReadiness(deps, context.var.actor, agentId);
+    } catch (error) {
+      // As the gate: a switch that cannot be read is not a yes. Never log the value itself.
+      console.error(
+        JSON.stringify({
+          type: "agent-readiness-failed",
+          error: error instanceof Error ? error.name : "unknown",
+        }),
+      );
+      return context.json(
+        { error: "Couldn't check whether this Bot can work right now." },
+        503,
+      );
+    }
+    if (!readiness)
+      return context.json({ error: "Couldn't find that Bot." }, 404);
+    return context.json(readiness);
+  });
+  return routes;
+}

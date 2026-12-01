@@ -1,0 +1,1634 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { BaseEvent, Message } from "@ag-ui/client";
+import { EventType } from "@ag-ui/client";
+import {
+  type AgentRunnerConnectRequest,
+  type AgentRunnerIsRunningRequest,
+  type AgentRunnerRunRequest,
+  type AgentRunnerStopRequest,
+  InMemoryAgentRunner,
+  type InMemoryThread,
+  type LocalThreadEndpointScope,
+  ɵGLOBAL_STORE,
+  ɵSERVER_THREAD_OWNER,
+} from "@copilotkit/runtime/v2";
+import { asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import {
+  EMPTY,
+  filter,
+  finalize,
+  from,
+  Observable,
+  ReplaySubject,
+  type Subscription,
+  switchMap,
+  tap,
+} from "rxjs";
+import {
+  type LocalReceipt,
+  type LocalRunTicket,
+  localDigest,
+  localRunPlan,
+  takeLocalRunTicket,
+} from "../approvals/continuation-target-local";
+import type { Database } from "../db/client";
+import {
+  threadRunEvents,
+  threadRunLiveness,
+  threadRuns,
+  threads,
+} from "../db/schema";
+import { SYSTEM_TENANT } from "../db/schema/tenant";
+import type { QuotaService } from "../quota/limits";
+import {
+  createDelivery,
+  type Delivery,
+  firstSentenceOf,
+  replyTextOf,
+  runErrorOf,
+} from "../tasks/delivery";
+import { turnFailedByStream } from "../tasks/delivery-stream";
+import { withReceiptAsked } from "../tasks/delivery-tools";
+import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
+import { beginTurn, endTurn } from "../tasks/turn-cards";
+import {
+  currentTenant,
+  isPersonTenant,
+  isTenantFramed,
+  runAsTenant,
+} from "../tenant/context";
+import { runErrorCode } from "../wire-codes";
+import {
+  FLUSH_EVERY_EVENTS,
+  FLUSH_EVERY_MS,
+  RunEventWriter,
+} from "./run-event-writer";
+import { watched } from "./thread-viewers";
+import {
+  clearPersonChat,
+  entryHungRound,
+  onlyOnIdleThreadRequested,
+  personChatRequested,
+  runnerCardSuppressed,
+  suppressedCardRef,
+  targetedCard,
+} from "./unattended-card";
+
+/**
+ * Which tenant owns a thread id, as this process has learned it.
+ *
+ * The store behind {@link InMemoryAgentRunner} is a process singleton (`ɵGLOBAL_STORE`), so one
+ * runner's threads are every tenant's threads as far as the runtime's local thread endpoints can
+ * tell. Row-level security guards the database, and this guards the mirror of it in memory: a thread
+ * this process has never written or hydrated for the calling tenant is not listed and not read.
+ * Fail-closed — another tenant's conversation reads as one that does not exist.
+ *
+ * Module-level rather than per-instance because what it indexes is module-level too: two runners
+ * over one store need one ownership table.
+ */
+const threadOwners = new Map<string, string>();
+
+/**
+ * Per tenant, the one load of that tenant's stored threads into the store (G01-E P18).
+ *
+ * After a restart the store and the index above are empty while the rows are not, so every thread
+ * read would answer as if the person had never talked to anybody. Each tenant's rows are loaded the
+ * first time that tenant reaches a thread, in that tenant's own frame, and once: every later access
+ * (and every concurrent first one) awaits the same promise. Module-level for the reason the index is.
+ */
+const tenantLoads = new Map<string, Promise<void>>();
+
+/** How many of one tenant's threads a load brings back: the newest, its own ahead of `system`'s. */
+const LOAD_LIMIT = 500;
+/** Threads read per round trip while loading, so one tenant's history is never one huge result. */
+const LOAD_CHUNK = 50;
+
+function ownedBy(threadId: string, tenant: string): boolean {
+  const owner = threadOwners.get(threadId);
+  return owner === tenant || owner === SYSTEM_TENANT;
+}
+
+/**
+ * The runtime's own owner of a thread the index above has already let this caller reach.
+ *
+ * Since runtime 1.85 the in-memory runner scopes every thread to the identity whose run created it
+ * (`identifyUser`'s id, or the server owner for a run started server-side) and answers nothing to
+ * any other scope. The tenant index is this deployment's rule and it is wider on purpose: a person
+ * reads their own threads whoever started the run (a routine, a wake-up, a hop), and `system`'s
+ * threads too. So once the index has said yes, the parent is asked as the thread's own owner, and
+ * its scope never narrows or widens what the index decided.
+ */
+function storeScope(threadId: string): LocalThreadEndpointScope {
+  return { ownerId: ɵGLOBAL_STORE.ownerOf(threadId) ?? ɵSERVER_THREAD_OWNER };
+}
+
+/**
+ * A run on a thread the runtime already holds goes in as that thread's own owner (see
+ * {@link storeScope}); a new one is owned by the person it runs for, so the runtime's own scope
+ * and the tenant index agree on it. `claim` has already decided whether the caller may run here.
+ */
+function asStoreOwner<T extends { threadId: string; ownerId?: string }>(
+  request: T,
+  tenant: string,
+): T {
+  const owner =
+    ɵGLOBAL_STORE.ownerOf(request.threadId) ??
+    request.ownerId ??
+    (isPersonTenant(tenant) ? tenant : undefined);
+  return owner === undefined ? request : { ...request, ownerId: owner };
+}
+
+/**
+ * Why a run on somebody else's thread id did not happen.
+ *
+ * The same words whether the id is another tenant's or `system`'s, and no owner named: the refusal
+ * says this caller may not continue that id, never whose it is.
+ */
+export class ThreadUnavailableError extends Error {
+  override readonly name = "ThreadUnavailableError";
+  constructor() {
+    super("This conversation is not available.");
+  }
+}
+
+/**
+ * Why a turn that may only start on an idle thread (`onlyOnIdleThread`) did not: a turn is running on
+ * it, or has been accepted and is on its way in. Nothing of the refused turn ran or was written.
+ */
+export class ThreadBusyError extends Error {
+  override readonly name = "ThreadBusyError";
+  constructor() {
+    super("A turn is already running in this conversation.");
+  }
+}
+
+/**
+ * Per thread, the turns accepted here that have not reached the runtime's own `run` yet: they are
+ * still asking the board, the month and the thread's row (`run`'s preface below), and the store does
+ * not count them as running until they get there. Module-level for the reason the indexes above are.
+ *
+ * This is what makes "only if the thread is idle" one step: the question and the entry are taken in
+ * the same synchronous moment a turn is subscribed, so a turn that asks while another is on its way in
+ * sees it, and a turn on its way in cannot be overtaken by one that asked a moment before.
+ */
+const enteringRuns = new Map<string, Set<string>>();
+
+/**
+ * The runs whose last write of events is still on its way, by run id: noted when the turn's stream ends
+ * and dropped once the write has landed or failed. See {@link whenRunPersisted}.
+ */
+const persisting = new Map<string, Promise<void>>();
+
+/** How long {@link whenRunPersisted} waits for a run's last write before it gives up. */
+export const RUN_PERSIST_WAIT_MS = 5_000;
+
+/**
+ * Resolves once every event of the run `runId` is in the database: the turn's stream ends first, and
+ * what the stream last carried is written a moment after (the rows settle through a compactor and a
+ * macrotask), so a reader of a just-ended turn's events must wait for this or it misses the last of
+ * them. Immediately when no write of that run is pending here (it has landed, or the run did not go
+ * through this runner). False when `waitMs` passed first: the caller reads what is there.
+ */
+export async function whenRunPersisted(
+  runId: string,
+  waitMs = RUN_PERSIST_WAIT_MS,
+): Promise<boolean> {
+  const pending = persisting.get(runId);
+  if (!pending) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), waitMs);
+  });
+  try {
+    return await Promise.race([pending.then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function entering(threadId: string): boolean {
+  return (enteringRuns.get(threadId)?.size ?? 0) > 0;
+}
+
+/** Whether a turn other than `runId` is on its way in on the thread. */
+function enteringOthers(threadId: string, runId: string): boolean {
+  const runs = enteringRuns.get(threadId);
+  if (!runs) return false;
+  for (const other of runs) if (other !== runId) return true;
+  return false;
+}
+
+/** The runtime store's view of a thread: whether a turn runs or stops there, and which. */
+function storeOf(threadId: string) {
+  return (
+    ɵGLOBAL_STORE as unknown as {
+      peek?: (threadId: string) =>
+        | {
+            isRunning?: boolean;
+            stopRequested?: boolean;
+            currentRunId?: string;
+          }
+        | undefined;
+    }
+  ).peek?.(threadId);
+}
+
+/** Whether the turn `runId` is running on the thread here, or on its way in. */
+function runIsLive(threadId: string, runId: string): boolean {
+  if (enteringRuns.get(threadId)?.has(runId)) return true;
+  const store = storeOf(threadId);
+  return Boolean(store?.isRunning && store.currentRunId === runId);
+}
+
+/** Whether the runtime's store has a turn running, or stopping, on the thread right now. */
+function storeRunning(threadId: string): boolean {
+  const store = storeOf(threadId);
+  return Boolean(store?.isRunning || store?.stopRequested);
+}
+
+/**
+ * A trusted continuation's run header whose terminal is not written yet (G01-E P20).
+ *
+ * The local continuation reserves its `thread_runs` row (`ap-local-…`, no events) before it enters
+ * the runtime, and its events and count land together with its terminal. Until then the header is a
+ * continuation still running — one running in this process enters the store itself, live, as it
+ * finishes, so loading the empty header too would show it twice — or one whose outcome was never
+ * recorded, which has nothing to replay. Ordinary runs cannot carry that prefix (`run` refuses it).
+ */
+function continuationInFlight(run: {
+  id: string;
+  eventCount: number;
+}): boolean {
+  return run.id.startsWith("ap-local-") && run.eventCount === 0;
+}
+
+/**
+ * Whether the turn failed, as the stream itself said it did.
+ *
+ * `RUN_ERROR` is written by a run that could not carry on — the stall watchdog, an unreachable
+ * coworker, a model that refused — and the stream then closes normally, so the observable reports a
+ * completion. A branch that only asks which way the stream ended calls every one of those a success.
+ *
+ * One error is not a failure: the one that comes AFTER an accepted `deliver_task` and with nothing more
+ * said or called after it (`tasks/delivery-stream.ts`). The delivery had landed; what failed was the
+ * wrap-up that follows it (stopped, or the one model call a reminder asked for). Every other
+ * `RUN_ERROR` — before the delivery, after a bounced one, with no delivery, or followed by more work —
+ * still fails the turn. The error itself stays in the stream and the thread's history.
+ */
+const carriedFailure = turnFailedByStream;
+
+/**
+ * The lane an unattended turn's RUNNER-filed card belongs on, for an entry that owns no card of its own.
+ *
+ * A follow-up a Bot scheduled for itself (`agents/wake-up.ts`) opens no card first, so this runner files
+ * and charges its one card exactly as it does for any entry that is not `suppressRunnerCard`ed — but
+ * nobody typed the turn, and filing it as `chat` put it under 对话触发 and outside the board's 无人值守
+ * filter (story C2). This says which lane and trigger to write instead; the card's lifecycle, its charge
+ * and its run ref stay the runner's. Proactive research is not here because it files its own card.
+ *
+ * Async local storage for the reason `threads/unattended-card.ts` gives: only server code that imports
+ * it can set it, so nothing a browser sends can move a person's conversation off the 对话触发 lane, and
+ * every turn accepted outside the frame — every person's own turn — files `chat` with no trigger.
+ */
+export type RunnerCardLane = { source: "routine"; triggerSource: "wake_up" };
+
+const runnerLane = new AsyncLocalStorage<RunnerCardLane>();
+
+/**
+ * Run `body`, and let the turns it starts file their runner card on `lane` rather than `chat`. Like
+ * `suppressRunnerCard`, wrap the region that subscribes to the run: the card is opened at subscribe time.
+ */
+export function fileRunnerCardAs<T>(lane: RunnerCardLane, body: () => T): T {
+  return runnerLane.run(lane, () => clearPersonChat(body));
+}
+
+const adoptedCard = new AsyncLocalStorage<string>();
+
+/**
+ * Run `body`, and let the turn it starts finish the card already on the board under `runRef` instead
+ * of filing one of its own: an external employee's turn that waited in the queue (agents/acp/agent.ts)
+ * is the same piece of work as the run that queued it, which left its card open (`acp.queued`). No
+ * second card, no second charge. Read at `run()`, like `fileRunnerCardAs`.
+ */
+export function adoptRunnerCard<T>(runRef: string, body: () => T): T {
+  return adoptedCard.run(runRef, () => clearPersonChat(body));
+}
+
+/**
+ * Events of an external employee's run that are kept out of the thread's stored history:
+ * `acp.waiting` says every few seconds that a run is still open, which means nothing once it is over,
+ * and a turn waiting days for a permission answer would otherwise store one row per beat.
+ */
+function transient(event: BaseEvent): boolean {
+  return (
+    event.type === EventType.CUSTOM &&
+    (event as { name?: unknown }).name === "acp.waiting"
+  );
+}
+
+/** A run that answered "queued": its card stays open for the run that does the work. */
+function leftQueued(events: readonly BaseEvent[]): boolean {
+  return events.some(
+    (event) =>
+      event.type === EventType.CUSTOM &&
+      (event as { name?: unknown }).name === "acp.queued",
+  );
+}
+
+/**
+ * A turn that ended on its own, as whoever watches turns end is told (期 2: automatic memory,
+ * the retrospective after a long piece of work).
+ */
+export type FinishedTurn = {
+  /** Whose thread this is: the person the turn ran for. */
+  tenant: string;
+  threadId: string;
+  runId: string;
+  agentId: string;
+  /** What the turn was handed: the thread's messages going in, the person's latest among them. */
+  messages: readonly Message[];
+  /** The turn's own stream, in order: its tool calls and their answers, its text. */
+  events: readonly BaseEvent[];
+  /** The stream said it failed (`RUN_ERROR`), though it closed normally. */
+  failed: boolean;
+  /**
+   * `chat` is a person's own turn, which opened its own card. `task` is a round of a card somebody
+   * else opened or followed (a board task, a routine, a follow-up the employee scheduled).
+   */
+  kind: "chat" | "task";
+};
+
+/**
+ * Told of a turn once it has ended, in the person's frame, after the stream has been handed on. Never
+ * waited for and never allowed to fail the turn: whatever it throws is dropped here (it logs its own).
+ */
+export type TurnObserver = (turn: FinishedTurn) => void | Promise<void>;
+
+/**
+ * Local-mode thread persistence (`INTELLIGENCE_MODE=local`).
+ *
+ * The in-memory runner keeps live run semantics (SSE mode, local thread
+ * endpoints); this subclass writes every finalized run through to PostgreSQL
+ * and replays a tenant's stored threads back into the shared store the first
+ * time that tenant reaches one (see {@link PostgresAgentRunner.hydrate}), so a
+ * restart loses nothing. `ɵGLOBAL_STORE` is the same bounded store the parent
+ * commits finalized runs to, and `appendRun` is how a finished run enters it.
+ */
+export class PostgresAgentRunner extends InMemoryAgentRunner {
+  /** The followed cards a turn may hang on (`tasks/delivery.ts`); asked only when there is a board. */
+  private readonly delivery: Delivery;
+  /** Who is told, one by one, when a turn ends on its own. See {@link TurnObserver}. */
+  private readonly turnObservers: TurnObserver[] = [];
+
+  constructor(
+    private readonly database: Database,
+    private readonly board?: TaskProjector,
+    /** The tenant's monthly ceiling, checked before a turn starts (ticket 022). */
+    private readonly quota?: QuotaService,
+    /**
+     * Which machine this coworker's work will be carried out on, for the board's filter (ticket 017).
+     *
+     * Asked, never insisted on: a turn that cannot name a machine still runs — in cloud mode there is
+     * none — so the answer here is a label for the card rather than a gate. The gate is the dispatch.
+     */
+    private readonly deviceOf?: (
+      agentId: string,
+      taskRef?: string,
+    ) => Promise<string | null>,
+  ) {
+    super({ onConcurrentRun: "supersede" });
+    this.delivery = createDelivery(database);
+  }
+
+  /**
+   * Hear of every turn this runner runs once it ends on its own (not one a person stopped, not one
+   * that threw). The one place every kind of turn passes -- a person's chat, a board card's round, a
+   * routine's -- and the point where its events and the thread are complete.
+   */
+  observeTurns(observer: TurnObserver): void {
+    this.turnObservers.push(observer);
+  }
+
+  private turnEnded(turn: FinishedTurn): void {
+    if (this.turnObservers.length === 0) return;
+    const person = isPersonTenant(turn.tenant);
+    // One line, no content: a turn that ended and reached this point. Without a `retrospect-start` after
+    // it, the observer was not raised (`person: false`) or threw before it logged.
+    console.error(
+      JSON.stringify({
+        type: "turn-ended",
+        kind: turn.kind,
+        runId: turn.runId,
+        failed: turn.failed,
+        person,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    // Only a person's own thread: nothing is learned about, or for, the deployment's own tenants.
+    if (!person) return;
+    for (const observer of this.turnObservers) {
+      try {
+        void Promise.resolve(
+          runAsTenant(turn.tenant, () => observer(turn)),
+        ).catch((error) => {
+          // Still dropped, as before, but not silently: the kind of failure, never its message.
+          try {
+            const code = (error as { code?: unknown } | null)?.code;
+            const kind =
+              typeof code === "string"
+                ? code
+                : error instanceof Error
+                  ? error.name
+                  : typeof error;
+            console.error(
+              JSON.stringify({
+                type: "retro-observer-error",
+                runId: turn.runId,
+                error: kind.slice(0, 60),
+                timestamp: new Date().toISOString(),
+              }),
+            );
+          } catch {
+            // A line that cannot be written changes nothing.
+          }
+        });
+      } catch {
+        // An observer that cannot be raised is not a reason to fail the turn.
+      }
+    }
+  }
+
+  /** Trusted AP entry only: reserve/start CAS happens before the runtime; a
+   * complete stream is not success until the terminal transaction is acknowledged.
+   * The ordinary SSE path below is intentionally unchanged apart from its reserved ID guard. */
+  async runContinuation(
+    ticket: LocalRunTicket,
+    request: AgentRunnerRunRequest,
+    signal?: AbortSignal,
+  ): Promise<LocalReceipt> {
+    // The AP factory supplies the existing trusted lifecycle guard's signal;
+    // neither a request flag nor an omitted signal authorizes this entry.
+    if (!signal) throw new Error("local_target_guard_signal_required");
+    let cancelled = false;
+    const checkCancellation = () => {
+      if (cancelled || signal.aborted)
+        throw new Error("local_target_cancelled");
+    };
+    checkCancellation();
+    const tenant = currentTenant();
+    const agent = request.agent;
+    const verifyAgentInput = () => {
+      if (
+        request.agent !== agent ||
+        agent.threadId !== request.threadId ||
+        localDigest(agent.messages) !== localDigest(request.input.messages) ||
+        localDigest(agent.state) !== localDigest(request.input.state)
+      )
+        throw new Error("local_target_agent_input_mismatch");
+    };
+    verifyAgentInput();
+    /*
+     * The tenant's stored threads go into the store before this run is appended after them (G01-E
+     * P20), as `run` does. The load is once per tenant and never appends to a thread already holding
+     * runs, so a continuation that reached a cold thread first would be all that thread ever showed.
+     * It yields, so it is here, ahead of admission and of the await-free window below, and the
+     * trusted signal is checked again after it. A failed load is logged and retried on the next
+     * access, exactly as for `run`; it does not refuse the continuation.
+     */
+    await this.hydrate();
+    checkCancellation();
+    // Capacity may yield; recheck the trusted signal before the admission CAS.
+    if (this.quota) await this.quota.assertCapacity(tenant, "tasksPerMonth");
+    checkCancellation();
+    const admitted = await takeLocalRunTicket(ticket, request, tenant);
+    checkCancellation();
+    verifyAgentInput();
+    if (tenant !== admitted.plan.tenantId)
+      throw new Error("local_target_tenant_mismatch");
+    const events: BaseEvent[] = [];
+    const prior = new Set(request.input.messages.map((message) => message.id));
+    let failed = false;
+    let captureFailed = false;
+    let runtimeEntered = false;
+    let subscription: Subscription | undefined;
+    let rejectStream: ((error: Error) => void) | undefined;
+    let stopPromise: Promise<boolean | undefined> | undefined;
+    const cancel = () => {
+      if (cancelled) return;
+      // Set first: abortRun/stop can synchronously re-enter through the stream.
+      cancelled = true;
+      if (runtimeEntered) {
+        try {
+          agent.abortRun();
+        } catch {
+          /* Still stop this exact run below. */
+        }
+        try {
+          stopPromise = this.stop({
+            threadId: admitted.plan.threadId,
+            runId: admitted.plan.runId,
+          }).catch(() => undefined);
+        } catch {
+          stopPromise = Promise.resolve(undefined);
+        }
+        try {
+          subscription?.unsubscribe();
+        } catch {
+          // Teardown is not authoritative completion. Always settle cancelled
+          // below, without exposing SDK/driver error details.
+        }
+      }
+      rejectStream?.(new Error("local_target_cancelled"));
+    };
+    signal.addEventListener("abort", cancel);
+    try {
+      checkCancellation();
+      // FINAL full input check after the helper's async return. Promise's
+      // executor and continuationStream execute synchronously below: NO await
+      // separates this digest (including tools/context/forwarded/persisted
+      // input messages) from the runtime entry.
+      localRunPlan(admitted.plan, request);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          rejectStream = reject;
+          checkCancellation();
+          runtimeEntered = true;
+          const stream = this.continuationStream(request);
+          if (cancelled || signal.aborted) {
+            cancel();
+            reject(new Error("local_target_cancelled"));
+            return;
+          }
+          subscription = stream.subscribe({
+            next: (event) => {
+              try {
+                events.push(structuredClone(event));
+              } catch {
+                captureFailed = true;
+              }
+            },
+            error: reject,
+            complete: resolve,
+          });
+          // Covers a synchronous abort during subscribe before assignment.
+          if (cancelled) subscription.unsubscribe();
+        });
+      } catch {
+        // A cancelled/partial stream has no authoritative complete journal.
+        // Leave its durable admission unresolved; never save a success receipt.
+        checkCancellation();
+        failed = true;
+        events.push({
+          type: EventType.RUN_ERROR,
+          message: "Local continuation stream failed.",
+          code: runErrorCode("AP_LOCAL_STREAM_ERROR"),
+        });
+      }
+      checkCancellation();
+      if (captureFailed) throw new Error("local_target_event_capture_unknown");
+      const last = events.at(-1);
+      if (
+        !last ||
+        (last.type !== EventType.RUN_FINISHED &&
+          last.type !== EventType.RUN_ERROR)
+      ) {
+        failed = true;
+        events.push({
+          type: EventType.RUN_ERROR,
+          message: "Local continuation has no terminal event.",
+          code: runErrorCode("AP_LOCAL_TERMINAL_MISSING"),
+        });
+      }
+      const messages = structuredClone(agent.messages);
+      const replyText = messages
+        .filter(
+          (message) => !prior.has(message.id) && message.role === "assistant",
+        )
+        .flatMap((message) =>
+          typeof message.content === "string" && message.content
+            ? [message.content]
+            : [],
+        )
+        .join("\n\n");
+      failed ||=
+        carriedFailure(events) ||
+        agent.pendingInterrupts.length > 0 ||
+        !replyText.trim();
+      const receipt = await admitted.persist({
+        events,
+        messages,
+        replyText,
+        failed,
+      });
+      checkCancellation();
+      threadOwners.set(request.threadId, tenant);
+      /*
+       * A turn carried on after an approval ends here, not in `stream`, so the observers are told here too:
+       * the retrospective counts its steps with the ones before the approval's. Only one that ended well, and
+       * as a `task` round: it is the rest of a turn somebody already asked, not a person's own new one.
+       */
+      if (!failed)
+        this.turnEnded({
+          tenant,
+          threadId: request.threadId,
+          runId: request.input.runId,
+          agentId: request.agent.agentId ?? "unknown",
+          messages,
+          events,
+          failed,
+          kind: "task",
+        });
+      return receipt;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      rejectStream = undefined;
+      try {
+        subscription?.unsubscribe();
+      } catch {
+        // Cleanup errors cannot replace the safe cancellation/unknown outcome.
+      } finally {
+        await stopPromise;
+      }
+    }
+  }
+
+  /** Narrow CPU seam; production always invokes the real local SDK here. */
+  protected continuationStream(
+    request: AgentRunnerRunRequest,
+  ): Observable<BaseEvent> {
+    return super.run(asStoreOwner(request, currentTenant()));
+  }
+
+  override run(request: AgentRunnerRunRequest): Observable<BaseEvent> {
+    if (request.input.runId.startsWith("ap-local-"))
+      return new Observable((subscriber) =>
+        subscriber.error(new Error("local_target_trusted_entry_required")),
+      );
+    const tenant = currentTenant();
+    const quota = this.quota;
+    /*
+     * Asked once, here, and passed down as a value — see `threads/unattended-card.ts`. An entry that
+     * opened its own card has already met the ceiling (`routines/runner.ts` asks before it fires), so
+     * this turn neither re-asks it nor files a second row.
+     */
+    const cardIsTaken = runnerCardSuppressed();
+    // The key of that card, when the entry filed it under something other than the run id.
+    const entryCardRef = suppressedCardRef();
+    // Whether that entry hung the turn on a followed card first (a group turn), read here for the same reason.
+    const hungByEntry = cardIsTaken && entryHungRound();
+    // The followed card a person's decision started this turn for (a 退回), read here for the same reason.
+    const forCard = targetedCard();
+    // Read in the same breath and for the same reason: unset for every turn a person sends.
+    const lane = runnerLane.getStore();
+    // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
+    const personChat = personChatRequested();
+    // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
+    const idleOnly = onlyOnIdleThreadRequested();
+    const adopted = adoptedCard.getStore();
+    /*
+     * A thread id another tenant holds here is refused before anything else is asked: the parent's
+     * `run` would supersede that tenant's live turn, append this run to their history, and the
+     * write-through would then index the thread as this caller's.
+     */
+    const owner = threadOwners.get(request.threadId);
+    if (owner !== undefined && owner !== tenant)
+      return new Observable((subscriber) =>
+        subscriber.error(new ThreadUnavailableError()),
+      );
+    const agentId = request.agent.agentId ?? "unknown";
+    /*
+     * Two questions before the model is called, each deferred rather than awaited because a runner
+     * answers with a stream, and a refusal has to arrive as that stream failing — which is how the
+     * browser already shows a run that could not start.
+     *
+     * Before either, whether this turn is a round of work already on the board (一件活一张卡, spec
+     * 2026-11-15-delivery-loop §2): a thread whose coworker holds an open followed card hangs every
+     * turn on that card. Such a turn is a taken card exactly as a `suppressRunnerCard` entry's is —
+     * the card exists and was charged once when it was opened — so it neither asks the month nor files
+     * a second row. An entry that already owns its card is not asked: its card is its own.
+     *
+     * The month comes first. A turn that runs and is then refused leaves a person charged for work
+     * they got and a task card that never appeared; the ceiling on tasks per month only means
+     * something if the fifty-first conversation does not happen at all. Then the thread: see `claim`.
+     */
+    return new Observable<BaseEvent>((subscriber) => {
+      /*
+       * The admission, in one synchronous step (see `enteringRuns`): a turn that may only start on an
+       * idle thread is refused while one runs there or is on its way in, and every turn is on its way
+       * in from here until the runtime's own `run` takes it (or it fails first).
+       */
+      const threadId = request.threadId;
+      const runId = request.input.runId;
+      if (idleOnly && (storeRunning(threadId) || entering(threadId))) {
+        subscriber.error(new ThreadBusyError());
+        return;
+      }
+      const runs = enteringRuns.get(threadId) ?? new Set<string>();
+      runs.add(runId);
+      enteringRuns.set(threadId, runs);
+      let entered = false;
+      const enter = () => {
+        if (entered) return;
+        entered = true;
+        runs.delete(runId);
+        if (runs.size === 0 && enteringRuns.get(threadId) === runs)
+          enteringRuns.delete(threadId);
+      };
+      let inner: Subscription | undefined;
+      let closed = false;
+      void (async () => {
+        const followed =
+          this.board && !cardIsTaken
+            ? await this.delivery
+                .openTrackedCard(tenant, request.threadId, agentId, forCard)
+                .catch((error) => {
+                  console.error("tracked card lookup failed", error);
+                  return null;
+                })
+            : null;
+        // A card already filed (and charged) is not asked about again: an entry's, a followed card,
+        // or the card a queued external employee's run left open (`adoptRunnerCard`).
+        const ceiling = cardIsTaken || followed || adopted ? undefined : quota;
+        if (ceiling) await ceiling.assertCapacity(tenant, "tasksPerMonth");
+        /*
+         * A round of a card the person asked to follow that its coworker has not taken on yet (派出 ·
+         * 待接下): the card the runner found, or the one an entry (a group turn) hung this run on. The
+         * turn is asked for its 接活回执 in its instructions, not by a message nobody sent.
+         */
+        const receiptAsked = followed
+          ? followed.acceptedAt === null
+          : this.board && hungByEntry
+            ? await this.delivery
+                .awaitsReceipt(tenant, {
+                  threadId: request.threadId,
+                  agentId,
+                  runId: request.input.runId,
+                })
+                .catch((error) => {
+                  console.error("tracked card lookup failed", error);
+                  return false;
+                })
+            : false;
+        // The thread's stored history goes into the store before this run is appended after it.
+        await this.hydrate();
+        await this.claim(request, tenant);
+        return { followed, receiptAsked };
+      })().then(
+        ({ followed, receiptAsked }) => {
+          if (closed) {
+            enter();
+            return;
+          }
+          // A turn that throws on its way in leaves the way in, and says so to its caller.
+          try {
+            inner = this.stream(
+              receiptAsked
+                ? { ...request, input: withReceiptAsked(request.input) }
+                : request,
+              tenant,
+              cardIsTaken || followed !== null,
+              lane,
+              followed ?? undefined,
+              entryCardRef,
+              adopted,
+              enter,
+              idleOnly,
+              personChat,
+            ).subscribe(subscriber);
+          } catch (thrown) {
+            enter();
+            subscriber.error(thrown);
+          }
+        },
+        (thrown: unknown) => {
+          enter();
+          subscriber.error(thrown);
+        },
+      );
+      return () => {
+        closed = true;
+        enter();
+        inner?.unsubscribe();
+      };
+    });
+  }
+
+  /**
+   * Make the thread this tenant's before a turn runs on it, or refuse the turn.
+   *
+   * The row is the record (`threads.tenant_id`, under row-level security), and the ownership index
+   * is this process's mirror of it. A thread id the index already gives this tenant needs no read. One
+   * it knows nothing about is claimed by writing the header row in the caller's own frame: a new id
+   * becomes theirs there and then, and an id that already has a row is theirs only if the row reads
+   * back with their stamp. Another tenant's row is invisible to this frame, and `system`'s is visible
+   * but outside the write scope (0072), so both read as not-the-caller's and the run is refused.
+   *
+   * Indexed before the parent's `run` starts rather than when the write-through lands, so the
+   * owner's own reconnect during a first turn finds the thread, and nobody else's run can take the
+   * id in between.
+   */
+  private async claim(
+    request: AgentRunnerRunRequest,
+    tenant: string,
+  ): Promise<void> {
+    const { threadId } = request;
+    const known = threadOwners.get(threadId);
+    if (known === tenant) return;
+    if (known !== undefined) throw new ThreadUnavailableError();
+    const created = await this.database
+      .insert(threads)
+      .values({
+        id: threadId,
+        tenantId: tenant,
+        agentId: request.agent.agentId ?? "unknown",
+      })
+      .onConflictDoNothing()
+      .returning({ id: threads.id });
+    if (created.length === 0) {
+      const [row] = await this.database
+        .select({ tenantId: threads.tenantId })
+        .from(threads)
+        .where(eq(threads.id, threadId))
+        .limit(1);
+      if (row?.tenantId !== tenant) throw new ThreadUnavailableError();
+    }
+    // Asked again: another of this tenant's requests, or another tenant's, may have landed first.
+    const now = threadOwners.get(threadId);
+    if (now !== undefined && now !== tenant) throw new ThreadUnavailableError();
+    threadOwners.set(threadId, tenant);
+  }
+
+  /** The turn itself, once the plan has admitted it. */
+  private stream(
+    request: AgentRunnerRunRequest,
+    /** The tenant the plan was checked against, carried in rather than re-read. */
+    tenant: string,
+    /** Filed by the caller's own card, so this turn writes the thread and nothing else. */
+    cardIsTaken: boolean,
+    /** An unattended entry's lane for the card filed here; absent is a person's `chat` turn. */
+    lane?: RunnerCardLane,
+    /** The followed card this turn is a round of, when it is one (`cardIsTaken` is then true). */
+    followed?: { id: string },
+    /** The key the entry's own card is filed under, when it is not the run id. */
+    entryCardRef?: string,
+    /** The card this turn finishes instead of filing its own (`adoptRunnerCard`). */
+    adopted?: string,
+    /** Called the moment the runtime's own `run` takes the turn: it is no longer on its way in. */
+    entered: () => void = () => {},
+    /** A turn that may only start on an idle thread (`onlyOnIdleThread`). */
+    idleOnly = false,
+    /** The turn arrived as a person's own chat request (`asPersonChat`). */
+    personChat = false,
+  ): Observable<BaseEvent> {
+    const { threadId } = request;
+    const runId = request.input.runId;
+    const cardRef = adopted ?? runId;
+    /*
+     * An idle-only turn asks again whether the thread is free -- here, before it writes anything, and
+     * once more in the same synchronous step that hands it to the runtime (`stream` below), because the
+     * runtime supersedes whatever runs there. A person's turn that arrived after this one's admission
+     * and got in first is never stopped by it.
+     */
+    const busyHere = () =>
+      storeRunning(threadId) || enteringOthers(threadId, runId);
+    if (idleOnly && busyHere())
+      return new Observable<BaseEvent>((subscriber) =>
+        subscriber.error(new ThreadBusyError()),
+      );
+    // `RunAgentInput` carries no agent id, so the agent instance is the only place it lives; the
+    // fallback is honest about a caller that ran an anonymous agent rather than inventing one.
+    const agentId = request.agent.agentId ?? "unknown";
+    const startedAt = Date.now();
+    const events: BaseEvent[] = [];
+    /*
+     * The turn's events go to the database while it runs (期九·二), a batch every `FLUSH_EVERY_EVENTS`
+     * events or `FLUSH_EVERY_MS`, whichever comes first, and the end writes the rest. Without this a
+     * process that stopped in the middle of a long turn left none of it behind.
+     */
+    const writer = new RunEventWriter(this.database, {
+      tenant,
+      threadId,
+      runId,
+      agentId,
+      startedAt,
+    });
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const stopHeartbeat = () => {
+      if (heartbeat) clearInterval(heartbeat);
+      heartbeat = undefined;
+    };
+    // The board's chat lane: one task per turn, titled by what the person asked -- unless the turn is a
+    // round of a followed card, which spans turns (`followed` above).
+    const lastUser = [...request.input.messages]
+      .reverse()
+      .find((message) => message.role === "user");
+    const title =
+      typeof lastUser?.content === "string" && lastUser.content.trim()
+        ? lastUser.content.trim()
+        : "对话任务";
+    /*
+     * THE CARD IS OPENED FIRST, AND EVERY LATER PROJECTION WAITS ON THAT WRITE.
+     *
+     * Both halves are fire-and-forget on purpose — a board write must never hold up somebody's answer —
+     * but fire-and-forget twice is a race, and the loser is a card stranded at `running` for good. The
+     * fast failure is the common case rather than the rare one: a refused connection lands in
+     * single-digit milliseconds while `opened` is still behind a device lookup and an INSERT, so its
+     * `finished` UPDATE matches no row. Nothing corrects it later, because the turn is already over.
+     */
+    const card =
+      this.board && !cardIsTaken
+        ? Promise.resolve(this.deviceOf?.(agentId, runId))
+            .catch(() => null)
+            .then((deviceId) =>
+              // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
+              this.board!.opened({
+                tenantId: tenant,
+                title,
+                executorAgentId: agentId,
+                source: lane?.source ?? "chat",
+                triggerSource: lane?.triggerSource ?? null,
+                channelRef: threadId,
+                runRef: cardRef,
+                deviceId: deviceId ?? null,
+              }),
+            )
+            .catch((error) => {
+              if (this.quota) throw error;
+              console.error("task projection failed", error);
+              return null;
+            })
+        : undefined;
+    /*
+     * Hung on the card before the turn starts, as a card the turn opens is: an approval the round
+     * raises is filed under this run id, and the board finds the card by it once this write has landed.
+     */
+    const attached = followed
+      ? this.delivery
+          .attachRun(
+            tenant,
+            followed.id,
+            runId,
+            // An idle-only round does not take the card from a round running here (a person's).
+            idleOnly
+              ? { keepIfRunning: (other) => runIsLive(threadId, other) }
+              : undefined,
+          )
+          .catch((error) => {
+            console.error("task projection failed", error);
+            return true;
+          })
+      : undefined;
+    /*
+     * A round of a followed card ends here, for the card this turn hangs on or for the card it opened
+     * and followed while it ran (`accept_task`): its status stays, and the card records the round and
+     * the reply's first sentence. For a card nobody follows `runEnded` matches nothing.
+     */
+    const roundEnded = (
+      taskId: string,
+      failed: boolean,
+      thrown?: unknown,
+      tenantId = tenant,
+    ) =>
+      this.delivery.runEnded(tenantId, taskId, {
+        runId,
+        failed,
+        ...(failed
+          ? {
+              error:
+                runErrorOf(events) ??
+                (thrown instanceof Error ? thrown.message : undefined),
+              // Its own events, for the failure hand-over: the last of them are not stored yet.
+              events,
+            }
+          : { firstSentence: firstSentenceOf(replyTextOf(events)) }),
+      });
+    const finish = (failed: boolean, thrown?: unknown) => {
+      /*
+       * The cards taken on during this turn (`accept_task`, `tasks/turn-cards.ts`): above all the card
+       * an entry opened for itself -- a routine's, a hop's -- which the entry closes with `finished`,
+       * and `finished` leaves a followed card alone. Their round ends here, after this turn's own card,
+       * which is skipped (one end per round; a second `runEnded` would write nothing anyway).
+       */
+      const rounds = endTurn(runId);
+      const otherRounds = async (done?: string | null) => {
+        for (const round of rounds)
+          if (round.taskId !== done)
+            await roundEnded(round.taskId, failed, thrown, round.tenantId);
+      };
+      if (followed) {
+        /*
+         * The board's close first, though it leaves a followed card's status alone: it is where a
+         * question the round left open parks the card (`withQuestionParking`), found by this run id
+         * through `active_run_ref` -- which `runEnded` then clears.
+         */
+        void (async () => {
+          // A close that fails is logged and the round still ends: `runEnded` must always run.
+          try {
+            // biome-ignore lint/style/noNonNullAssertion: a followed card is only looked up with a board
+            await this.board!.finished({
+              tenantId: tenant,
+              runRef: runId,
+              failed,
+            });
+          } catch (error) {
+            console.error("task projection failed", error);
+          }
+          await roundEnded(followed.id, failed, thrown);
+          await otherRounds(followed.id);
+        })().catch((error) => console.error("task projection failed", error));
+        return;
+      }
+      // Only queued: the run that does the work finishes this card (`adoptRunnerCard`).
+      if (!card || (!failed && leftQueued(events))) {
+        void otherRounds().catch((error) =>
+          console.error("task projection failed", error),
+        );
+        return;
+      }
+      /*
+       * What the turn produced rides on the card (spec A9), read from the stream before it is handed
+       * on. A failed turn's half-drawn output is not something to review, so it carries none.
+       */
+      const produced = () => {
+        // Read inside the stream's `complete`: a throw here would skip the transcript's write below.
+        try {
+          return deliverableFromEvents(
+            events,
+            new Set(request.input.messages.map((message) => message.id)),
+          );
+        } catch (error) {
+          console.error("task deliverable unreadable", error);
+          return undefined;
+        }
+      };
+      const deliverableRef = failed ? undefined : produced();
+      void card
+        .then(async () => {
+          // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
+          await this.board!.finished({
+            tenantId: tenant,
+            runRef: cardRef,
+            failed,
+            deliverableRef,
+          });
+          /*
+           * The card this turn opened is nobody's followed card -- unless `accept_task` took it on
+           * during the turn, and then it is among the turn's rounds, written there. A plain turn's
+           * card asks nothing more of the delivery loop.
+           */
+          await otherRounds();
+        })
+        .catch((error) => console.error("task projection failed", error));
+    };
+    const stream = (hung = true) => {
+      /*
+       * The last word for an idle-only turn, in the same synchronous step as the runtime's `run`: a turn
+       * that got in while this one hung itself on the card (or opened one) wins, and this one stands
+       * back -- its hang taken back, its card closed -- instead of superseding it.
+       */
+      if (idleOnly && (!hung || busyHere())) {
+        if (followed && hung)
+          void this.delivery
+            .detachRun(tenant, followed.id, runId)
+            .catch((error) => console.error("task projection failed", error));
+        // A card this turn opened is closed; one it adopted (a queued run's) stays for that run.
+        if (card && !adopted)
+          void card
+            .then(() =>
+              // biome-ignore lint/style/noNonNullAssertion: a card is only opened with a board
+              this.board!.finished({
+                tenantId: tenant,
+                runRef: runId,
+                failed: true,
+              }),
+            )
+            .catch((error) => console.error("task projection failed", error));
+        return new Observable<BaseEvent>((subscriber) =>
+          subscriber.error(new ThreadBusyError()),
+        );
+      }
+      /*
+       * Open for the delivery tools from here to the turn's end (`finish`, or a stop: `finalize`), with
+       * the key of the card it works for when that is not its own run id: an entry's, or the card a
+       * queued external employee's run left open (`adoptRunnerCard`).
+       */
+      beginTurn(runId, entryCardRef ?? adopted);
+      // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
+      let started: Observable<BaseEvent>;
+      try {
+        started = super.run(asStoreOwner(request, tenant));
+      } finally {
+        entered();
+      }
+      heartbeat = setInterval(() => writer.flushSoon(), FLUSH_EVERY_MS);
+      heartbeat.unref?.();
+      return started.pipe(
+        tap({
+          // What the thread keeps; a heartbeat is passed on and not kept (`transient`).
+          next: (event) => {
+            if (transient(event)) return;
+            events.push(event);
+            writer.push(event);
+            if (writer.pending >= FLUSH_EVERY_EVENTS) writer.flushSoon();
+          },
+          complete: () => {
+            /*
+             * Which branch the stream took says nothing about whether the turn answered. A run can fail
+             * INSIDE a stream that then closes cleanly — the stall watchdog and an unreachable coworker
+             * both write a `RUN_ERROR` event and end it (server/src/channels/stall-guard.ts) — so the
+             * event is what has to be read. Reporting that as a success asks the person to review a
+             * deliverable that was never produced.
+             */
+            stopHeartbeat();
+            finish(carriedFailure(events));
+            this.turnEnded({
+              tenant,
+              threadId,
+              runId,
+              agentId,
+              messages: request.input.messages,
+              events,
+              failed: carriedFailure(events),
+              // Explicit, not inferred from the card: a person's chat is a turn that arrived as one, and
+              // an entry's own turn (a group's, a routine's, a hop to another employee) is never one.
+              kind:
+                personChat && !cardIsTaken && !lane && !adopted
+                  ? "chat"
+                  : "task",
+            });
+            // The parent commits the run during teardown; one macrotask later
+            // the snapshot is readable and goes to PostgreSQL.
+            this.persistLater(
+              tenant,
+              threadId,
+              runId,
+              agentId,
+              events,
+              startedAt,
+              writer,
+            );
+          },
+          error: (thrown: unknown) => {
+            stopHeartbeat();
+            finish(true, thrown);
+            // What was already written is closed off; a turn that wrote nothing still writes nothing.
+            if (writer.started)
+              this.persistLater(
+                tenant,
+                threadId,
+                runId,
+                agentId,
+                events,
+                startedAt,
+                writer,
+              );
+          },
+        }),
+        finalize(() => {
+          stopHeartbeat();
+          endTurn(runId);
+        }),
+      );
+    };
+    const before: Promise<unknown> | undefined = card ?? attached;
+    const turn = before
+      ? from(before).pipe(switchMap((value) => stream(value !== false)))
+      : stream();
+    /*
+     * THE SERVER FOLLOWS ITS OWN TURN TO THE END, WHOEVER IS WATCHING.
+     *
+     * The parent runs the agent on its own whatever the caller does, but everything above that
+     * closes the turn — the thread's history written to PostgreSQL, the board card finished, the
+     * delivery rounds ended — hangs on this stream completing. When the browser that started the
+     * turn went away (closed, reloaded, a laptop lid), its subscription went with it, the stream was
+     * torn down mid-turn, and none of that ran: the answer never reached the thread's stored history
+     * (gone after a restart) and the card stayed `running` (the coworker "busy") for good. An external
+     * employee waits on its hirer's permission for hours, so for it that was the ordinary case.
+     *
+     * So the turn is subscribed here, and the caller is handed a replay of it: leaving stops the
+     * caller hearing it, never the turn ending. A turn is stopped through `stop` (`abortRun`), as
+     * before, never by unsubscribing.
+     */
+    const kept = new ReplaySubject<BaseEvent>();
+    turn.subscribe(kept);
+    // Whoever holds the stream is looking at the thread for as long as they hold it (`thread-viewers.ts`).
+    return watched(tenant, threadId, kept.asObservable());
+  }
+
+  /**
+   * {@link persist}, one macrotask from now, and noted for {@link whenRunPersisted} from this moment: a
+   * caller that follows the turn's end asks for the run's events before that macrotask has even begun.
+   */
+  private persistLater(
+    tenant: string,
+    threadId: string,
+    runId: string,
+    agentId: string,
+    events: BaseEvent[],
+    startedAt: number,
+    writer: RunEventWriter,
+  ): void {
+    let settled!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      settled = resolve;
+    });
+    persisting.set(runId, pending);
+    setTimeout(() => {
+      void this.persist(
+        tenant,
+        threadId,
+        runId,
+        agentId,
+        events,
+        startedAt,
+        writer,
+      ).finally(() => {
+        // Written or failed: either way nobody is left waiting for it.
+        settled();
+        if (persisting.get(runId) === pending) persisting.delete(runId);
+      });
+    }, 0);
+  }
+
+  private async persist(
+    tenant: string,
+    threadId: string,
+    runId: string,
+    agentId: string,
+    events: BaseEvent[],
+    startedAt: number,
+    /** The turn's writer, which already holds `events`; without one all of them are written here. */
+    writer?: RunEventWriter,
+  ): Promise<void> {
+    threadOwners.set(threadId, tenant);
+    let snapshot: Message[] | undefined;
+    try {
+      snapshot = this.peekMessages(threadId);
+    } catch (error) {
+      console.error("thread persistence failed", threadId, error);
+    }
+    const out =
+      writer ??
+      new RunEventWriter(this.database, {
+        tenant,
+        threadId,
+        runId,
+        agentId,
+        startedAt,
+      });
+    if (!writer) for (const event of events) out.push(event);
+    await out.finish(snapshot);
+  }
+
+  /**
+   * The thread's messages, unguarded by tenancy.
+   *
+   * `getThreadMessages` below is the guard, and a write-through belongs on the other side of it:
+   * this reads the store the parent just committed to, for the tenant that owns it.
+   */
+  private peekMessages(threadId: string): Message[] {
+    return super.getThreadMessages(threadId, storeScope(threadId));
+  }
+
+  /**
+   * Load the calling tenant's stored threads back into the live store, once per tenant per process.
+   *
+   * Nothing calls this at boot: there is no frame at boot, and no single tenant whose threads they
+   * are. It is awaited wherever a tenant first reaches a thread — every signed-in runtime request
+   * (`mountCopilotRuntime`), a run, a trusted local continuation (`runContinuation`) and the local
+   * platform's history read — in that tenant's frame, and the reads below are re-entered in that
+   * frame explicitly. Row-level security decides what loads, and the query asks for the caller's own
+   * stamp and `system`'s besides, so even a frame that reads across tenants (`platform`) could not
+   * load somebody else's here; a frame that is not a person's loads nothing at all.
+   *
+   * Idempotent per tenant and safe under concurrent first requests: the promise is shared, so a
+   * tenant's rows are read once. A load that fails is forgotten, so the next access tries again, and
+   * a thread already holding runs in the store is never appended to a second time.
+   */
+  hydrate(): Promise<void> {
+    const tenant = currentTenant();
+    if (!isPersonTenant(tenant)) return Promise.resolve();
+    const pending = tenantLoads.get(tenant);
+    if (pending) return pending;
+    const load: Promise<void> = runAsTenant(tenant, () =>
+      this.loadStored(tenant),
+    ).catch((error: unknown) => {
+      if (tenantLoads.get(tenant) === load) tenantLoads.delete(tenant);
+      console.error("thread hydration failed", error);
+    });
+    tenantLoads.set(tenant, load);
+    return load;
+  }
+
+  private async loadStored(tenant: string): Promise<void> {
+    const stored = await this.database
+      .select({
+        id: threads.id,
+        tenantId: threads.tenantId,
+        messages: threads.messagesSnapshot,
+      })
+      .from(threads)
+      .where(
+        or(eq(threads.tenantId, tenant), eq(threads.tenantId, SYSTEM_TENANT)),
+      )
+      .orderBy(
+        desc(sql`${threads.tenantId} = ${tenant}`),
+        desc(threads.updatedAt),
+      )
+      .limit(LOAD_LIMIT);
+    // Oldest first into the store, so its LRU order ends with the conversations used last.
+    const loadable = stored
+      .filter(
+        (row) => row.tenantId === tenant || row.tenantId === SYSTEM_TENANT,
+      )
+      .reverse();
+    for (let at = 0; at < loadable.length; at += LOAD_CHUNK) {
+      const chunk = loadable.slice(at, at + LOAD_CHUNK);
+      const ids = chunk.map((row) => row.id);
+      const runs = await this.database
+        .select({
+          id: threadRuns.id,
+          threadId: threadRuns.threadId,
+          agentId: threadRuns.agentId,
+          eventCount: threadRuns.eventCount,
+          // No row in `thread_run_liveness` is a finished turn.
+          status: threadRunLiveness.status,
+          createdAt: threadRuns.createdAt,
+        })
+        .from(threadRuns)
+        .leftJoin(threadRunLiveness, eq(threadRunLiveness.runId, threadRuns.id))
+        .where(inArray(threadRuns.threadId, ids))
+        .orderBy(asc(threadRuns.createdAt), asc(threadRuns.id));
+      const eventRows = await this.database
+        .select({
+          runId: threadRunEvents.runId,
+          event: threadRunEvents.event,
+        })
+        .from(threadRunEvents)
+        .where(inArray(threadRunEvents.threadId, ids))
+        .orderBy(asc(threadRunEvents.runId), asc(threadRunEvents.seq));
+      const eventsOf = new Map<string, BaseEvent[]>();
+      for (const row of eventRows) {
+        if (transient(row.event as BaseEvent)) continue;
+        const list = eventsOf.get(row.runId) ?? [];
+        list.push(row.event as BaseEvent);
+        eventsOf.set(row.runId, list);
+      }
+      const runsOf = new Map<string, typeof runs>();
+      for (const run of runs) {
+        if (continuationInFlight(run)) continue;
+        /*
+         * A turn still being written is not history yet: it is live in the process running it, or its
+         * process is gone and the restart sweep has not closed it (`recovery/interrupted-runs.ts`),
+         * which hands it to `adoptClosedRun` once it has.
+         */
+        if (run.status === "running") continue;
+        const list = runsOf.get(run.threadId) ?? [];
+        list.push(run);
+        runsOf.set(run.threadId, list);
+      }
+      // No await from here to the end of the chunk: each thread is checked and filled in one go.
+      for (const thread of chunk)
+        this.replay(thread, runsOf.get(thread.id) ?? [], eventsOf);
+    }
+  }
+
+  /**
+   * A turn the restart sweep has just closed, put into the conversation this process holds.
+   *
+   * Loading skips a turn that is still `running`, so one the sweep closes after its tenant was loaded
+   * would not be in memory until the next restart. A tenant this process has not loaded needs
+   * nothing: its first load reads the closed turn from the rows with the rest.
+   */
+  async adoptClosedRun(
+    tenant: string,
+    threadId: string,
+    runId: string,
+  ): Promise<void> {
+    const loading = tenantLoads.get(tenant);
+    if (!loading) return;
+    await loading;
+    await runAsTenant(tenant, async () => {
+      const [thread] = await this.database
+        .select({
+          tenantId: threads.tenantId,
+          messages: threads.messagesSnapshot,
+        })
+        .from(threads)
+        .where(eq(threads.id, threadId))
+        .limit(1);
+      const [run] = await this.database
+        .select({
+          agentId: threadRuns.agentId,
+          createdAt: threadRuns.createdAt,
+          status: threadRunLiveness.status,
+        })
+        .from(threadRuns)
+        .leftJoin(threadRunLiveness, eq(threadRunLiveness.runId, threadRuns.id))
+        .where(eq(threadRuns.id, runId))
+        .limit(1);
+      if (!thread || !run || run.status === "running") return;
+      const owner = threadOwners.get(threadId);
+      if (owner !== undefined && owner !== thread.tenantId) return;
+      threadOwners.set(threadId, thread.tenantId);
+      const rows = await this.database
+        .select({ event: threadRunEvents.event })
+        .from(threadRunEvents)
+        .where(eq(threadRunEvents.runId, runId))
+        .orderBy(asc(threadRunEvents.seq));
+      const writer = ɵGLOBAL_STORE.getOrCreate(
+        threadId,
+        thread.tenantId === SYSTEM_TENANT
+          ? ɵSERVER_THREAD_OWNER
+          : thread.tenantId,
+      );
+      if (writer.historicRuns.some((held) => held.runId === runId)) return;
+      ɵGLOBAL_STORE.appendRun(threadId, writer, {
+        threadId,
+        runId,
+        agentId: run.agentId,
+        parentRunId: writer.historicRuns.at(-1)?.runId ?? null,
+        events: rows
+          .map((row) => row.event as BaseEvent)
+          .filter((event) => !transient(event)),
+        messages: thread.messages as Message[],
+        createdAt: run.createdAt.getTime(),
+      });
+    });
+  }
+
+  /**
+   * One stored thread into the store and the index, unless this process already holds it.
+   *
+   * The entry is created before the runs are appended: the store's `appendRun` drops a run for a
+   * thread it holds no entry for. A thread already holding runs (another tenant's load brought a
+   * `system` thread in, or a turn landed first) is left as it is, so nothing is ever appended twice;
+   * and one the index gives somebody else is not touched.
+   */
+  private replay(
+    thread: { id: string; tenantId: string; messages: unknown[] },
+    runs: readonly { id: string; agentId: string; createdAt: Date }[],
+    eventsOf: ReadonlyMap<string, BaseEvent[]>,
+  ): void {
+    const owner = threadOwners.get(thread.id);
+    if (owner !== undefined && owner !== thread.tenantId) return;
+    threadOwners.set(thread.id, thread.tenantId);
+    if (runs.length === 0) return;
+    if ((ɵGLOBAL_STORE.peek(thread.id)?.historicRuns.length ?? 0) > 0) return;
+    // The entry the runs are appended to: the store drops a run whose writer is no longer the entry.
+    // A person's thread is theirs in the runtime's own scope too; `system`'s stays the server's.
+    const writer = ɵGLOBAL_STORE.getOrCreate(
+      thread.id,
+      thread.tenantId === SYSTEM_TENANT
+        ? ɵSERVER_THREAD_OWNER
+        : thread.tenantId,
+    );
+    const snapshot = thread.messages as Message[];
+    runs.forEach((run, index) => {
+      ɵGLOBAL_STORE.appendRun(thread.id, writer, {
+        threadId: thread.id,
+        runId: run.id,
+        agentId: run.agentId,
+        parentRunId: runs[index - 1]?.id ?? null,
+        events: eventsOf.get(run.id) ?? [],
+        // appendRun hoists the LAST run's messages to the thread level;
+        // earlier runs carry none, matching how a live run commits.
+        messages: index === runs.length - 1 ? snapshot : [],
+        createdAt: run.createdAt.getTime(),
+      });
+    });
+  }
+
+  /**
+   * The thread's stored header, or null when this tenant holds no such thread.
+   *
+   * A database read rather than the in-memory store, because "does this conversation exist" is
+   * asked across a restart: the store is cold until a run or the tenant's first access (`hydrate`)
+   * puts the thread in it, while the row is the record. Row-level security is the scope, so another
+   * tenant's thread answers null.
+   */
+  async storedThread(
+    threadId: string,
+  ): Promise<{ name: string | null; createdAt: Date } | null> {
+    const [row] = await this.database
+      .select({ name: threads.name, createdAt: threads.createdAt })
+      .from(threads)
+      .where(eq(threads.id, threadId))
+      .limit(1);
+    return row ? { name: row.name, createdAt: row.createdAt } : null;
+  }
+
+  /**
+   * The runtime's local thread endpoints read these three synchronously, straight out of the shared
+   * store. Each is filtered through the ownership index above, so what one tenant can list or open
+   * in local mode is what that tenant's own runs and hydrations put there.
+   */
+  override listThreads(): InMemoryThread[] {
+    const tenant = currentTenant();
+    // The parent lists one owner's threads per call (see `storeScope`): asked once per owner of a
+    // thread the index gives this tenant, and filtered by the index again.
+    const owners = new Set<string>();
+    for (const [threadId] of threadOwners)
+      if (ownedBy(threadId, tenant)) owners.add(storeScope(threadId).ownerId);
+    const listed = new Map<string, InMemoryThread>();
+    for (const ownerId of owners)
+      for (const thread of super.listThreads({ ownerId }))
+        if (ownedBy(thread.id, tenant)) listed.set(thread.id, thread);
+    return [...listed.values()].sort(
+      (left, right) =>
+        new Date(right.updatedAt).getTime() -
+        new Date(left.updatedAt).getTime(),
+    );
+  }
+
+  override getThreadMessages(threadId: string): Message[] {
+    if (!ownedBy(threadId, currentTenant())) return [];
+    return super.getThreadMessages(threadId, storeScope(threadId));
+  }
+
+  override getThreadEvents(threadId: string): BaseEvent[] {
+    if (!ownedBy(threadId, currentTenant())) return [];
+    return super.getThreadEvents(threadId, storeScope(threadId));
+  }
+
+  /**
+   * Whether the caller may run on this thread id, asked by the runtime before a run starts. The
+   * tenant index decides where it knows the thread — only its own tenant may write to it, never
+   * `system`'s — and the parent's record where it does not. `claim` asks again against the row.
+   */
+  override isThreadAccessible(
+    threadId: string,
+    scope: LocalThreadEndpointScope,
+  ): boolean {
+    const owner = threadOwners.get(threadId);
+    if (owner !== undefined)
+      return isTenantFramed() && owner === currentTenant();
+    return super.isThreadAccessible(threadId, scope);
+  }
+
+  /**
+   * `/agent/:id/connect` replays a thread straight out of the shared store, by thread id alone — the
+   * Bot in the path is not the thread's. Guarded the way the three reads above are: a thread this
+   * tenant does not hold answers what an id nobody ever ran answers, a stream that completes empty.
+   */
+  override connect(request: AgentRunnerConnectRequest): Observable<BaseEvent> {
+    if (!ownedBy(request.threadId, currentTenant())) return EMPTY;
+    // A reconnect replays what the thread said, not the heartbeats of a run (`transient`).
+    return watched(
+      currentTenant(),
+      request.threadId,
+      super
+        .connect({ ...request, ...storeScope(request.threadId) })
+        .pipe(filter((event) => !transient(event))),
+    );
+  }
+
+  /**
+   * Whether somebody else's thread is mid-turn is not this caller's to learn. A turn accepted here and
+   * still on its way into the runtime (`enteringRuns`) counts as running: it is about to be.
+   */
+  override isRunning(request: AgentRunnerIsRunningRequest): Promise<boolean> {
+    if (!ownedBy(request.threadId, currentTenant()))
+      return Promise.resolve(false);
+    if (entering(request.threadId)) return Promise.resolve(true);
+    return super.isRunning({ ...request, ...storeScope(request.threadId) });
+  }
+
+  /**
+   * Stopping a turn is a write on the thread, so it takes the write scope: a thread the index gives
+   * another tenant (`system` included), or asked outside any frame, answers "no active run", as an
+   * unknown one does. A thread the index does not know yet is left to the parent, which is what a
+   * local continuation's own cancellation stops before its write-through lands.
+   */
+  override stop(request: AgentRunnerStopRequest): Promise<boolean | undefined> {
+    const owner = threadOwners.get(request.threadId);
+    if (owner !== undefined && (!isTenantFramed() || owner !== currentTenant()))
+      return Promise.resolve(false);
+    return super.stop({ ...request, ...storeScope(request.threadId) });
+  }
+  /**
+   * `/threads/clear`: the caller's own conversations out of the in-memory store, and nobody else's.
+   *
+   * The inherited method empties the whole process-wide store — every tenant's live history and
+   * connect replay, for whoever pressed Clear. Like it, this touches memory only (the stored rows
+   * are the record and stay), and takes the write scope: a thread the index gives exactly this
+   * tenant, not `system`'s. The ownership entries stay, so a cleared id is still this tenant's and
+   * nobody else can take it. Outside a frame nothing is cleared.
+   */
+  override clearThreads(): void {
+    if (!isTenantFramed()) return;
+    const tenant = currentTenant();
+    // The store's own removal, so its byte accounting stays right. Private in its typings; a
+    // runtime without it clears nothing rather than everything.
+    const store = ɵGLOBAL_STORE as unknown as {
+      peek(threadId: string): object | undefined;
+      removeThread?: (threadId: string, entry: object) => void;
+    };
+    if (typeof store.removeThread !== "function") return;
+    for (const [threadId, owner] of threadOwners) {
+      if (owner !== tenant) continue;
+      const entry = store.peek(threadId);
+      if (entry) store.removeThread(threadId, entry);
+    }
+  }
+}

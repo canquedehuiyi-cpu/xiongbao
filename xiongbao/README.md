@@ -1,0 +1,507 @@
+熊宝的中文交付说明见 [仓库根 README](../README.md)。下文是英文的开发与部署参考。
+
+<div align="center">
+
+<img src="app/src/assets/brand/xiongbao-logo-256.png" alt="" width="72">
+
+# XiongBao Work
+
+### AI coworkers. Ready for the enterprise.
+
+A modular, self-hostable workspace for AI coworkers.<br>
+Choose your models. Bring your agents. Own your infrastructure.
+
+[Docs](docs/README.md) · [Deploy on Kubernetes](#deploy-on-kubernetes) · [Run from source](#run-from-source)
+
+</div>
+
+## Getting started
+
+Run XiongBao Work [from source](#run-from-source) on your own machine, as [one container](#deploy-it),
+or [on Kubernetes](#deploy-on-kubernetes) for a team. Web, Slack and Teams connect people to the same
+workspace.
+
+## Your workspace. Your stack.
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xiongbao-stack-dark.svg">
+  <img src="docs/assets/xiongbao-stack-light.svg" alt="XiongBao Work's modular stack: an enterprise workspace over built-in or AG-UI agents, your models, MCP tools, configurable infrastructure, and deployment on your laptop or Kubernetes." width="90%">
+</picture>
+</div>
+
+- **Choose your models.** Use OpenAI, Claude, Gemini, or open models through an OpenAI-compatible endpoint, hosted by a provider or on your own infrastructure. Keep your provider relationships and change models as your needs change.
+- **Bring your agents.** Run built-in Bots in the XiongBao Work server, or connect your existing agents through AG-UI from any agent execution platform. Agents built with different stacks can work in the same workspace.
+- **Make it yours.** Use the MIT-licensed template as-is, white-label it, or customize it deeply. AG-UI connects agents, MCP connects tools, and the frontends and backend can evolve independently.
+- **Govern work across your team.** Company sign-in, roles, tool permissions, approvals, and audit apply across the workspace. Your agents use XiongBao Work's tools and computers under the same policies.
+
+[Connect your agent](#bring-your-own-agent) · [Configure models and tools](docs/configuration.md)
+
+## Agent stacks and execution platforms
+
+**Your agent stack.** [AG-UI](https://docs.ag-ui.com/introduction#supported-integrations) has first-class integrations across the major agent frameworks and harnesses, including Anthropic's Claude Agent SDK, Microsoft Agent Framework and Agent Harness, Google ADK, AWS Strands, Oracle Agent Spec, LangChain, Mastra, Pydantic AI, Agno, and CrewAI. Many ship first-party support; [Amazon Bedrock AgentCore supports AG-UI directly](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agui.html).
+
+**Your execution platform.** Keep your agents on Amazon Bedrock AgentCore, Claude Managed Agents, [Google's Agent Platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform), LangChain's Managed Deep Agents, [Microsoft Foundry Agent Service](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agents), or your own infrastructure. Connect them to XiongBao Work through an AG-UI endpoint, using an adapter where needed. Your choice of agent platform stays independent of your workspace.
+
+## Architecture
+
+XiongBao Work has two parts. On your laptop, setup runs the backend for you. For a team, the Helm chart deploys it on Kubernetes in your own infrastructure.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-overview-dark.svg">
+  <img src="docs/assets/architecture-overview-light.svg" alt="Mac, Windows, web, iOS, Android, Slack, and Teams connect to the XiongBao Work backend. Built-in Bots in the server and your agents on any execution platform share an AG-UI lane. Computer execution uses Kubernetes by default or a compatible sandbox provider; tools use MCP and adapters." width="100%">
+</picture>
+
+| Part | What it does |
+| --- | --- |
+| **XiongBao Work frontends** | Mac, Windows, web, iOS, Android, Slack, and Teams connect people to the same workspace. Conversations, interactive results, computer view, and approvals adapt to each surface. [Choose a frontend](#getting-started). |
+| **XiongBao Work backend** | Runs the workspace API and built-in Bots, connects external agents and tools, manages Bot computers, and enforces identity, permissions, action policies, and audit. Deploys on Kubernetes with PostgreSQL and persistent storage. |
+
+XiongBao Work enforces sign-in, tool permissions, action policies, and audit at its API. Built-in Bots run in the XiongBao Work server; your own agents can run alongside XiongBao Work or on any agent execution platform. Both use AG-UI and can share the same workspace.
+
+Computer execution is pluggable: use the default Kubernetes setup or connect a compatible external computer provider.
+
+[Architecture details](docs/architecture.md) · [Services and ports](#services-and-ports) · [Kubernetes deployment](charts/xiongbao/README.md)
+
+## Open source, local operation, and licensing
+
+**The XiongBao Work application template is open source under the [MIT license](LICENSE).** You can modify and white-label it.
+
+**Fully local is an option.** Run XiongBao Work and a compatible model locally. A cloud model or connected online app still sends requests to that service. Initial downloads and account sign-in need internet access.
+
+---
+
+## Deploy on Kubernetes
+
+Deploy XiongBao Work on **AWS EKS, Azure AKS, Google GKE, or your own Kubernetes cluster**.
+
+For a first evaluation, you need a cluster with **amd64 nodes**, a **default StorageClass**, `kubectl`, Helm, and a model key. The commands below use an OpenAI key. For Anthropic, a model router, or cluster sizing, use the [full Helm guide](charts/xiongbao/README.md).
+
+> **Setting up with an AI assistant?** Give it this README and [the Helm guide](charts/xiongbao/README.md). The guide covers cloud-specific values, storage, secrets, sign-in, networking, upgrades, and troubleshooting. Use the evaluation below only through a local port-forward; configure sign-in and TLS before sharing a deployment.
+
+1. **Get the source.** Skip this if you already have a checkout.
+
+   ```sh
+   git clone https://github.com/canquedehuiyi-cpu/xiongbaowork.git
+   cd xiongbaowork/xiongbao
+   ```
+
+2. **Create `xiongbao-secrets.yaml` locally.** Replace the placeholder with your model key. Keep this file out of source control.
+
+   ```yaml
+   secrets:
+     modelApiKey: "<your OpenAI API key>"
+   ```
+
+3. **Install.**
+
+   ```sh
+   helm dependency build charts/xiongbao
+   helm install xiongbao charts/xiongbao \
+     --namespace xiongbao --create-namespace \
+     --values charts/xiongbao/ci/vanilla-values.yaml \
+     --values xiongbao-secrets.yaml \
+     --set config.extraEnv[0].name=XIONGBAO_RLS_ENFORCE \
+     --set config.extraEnv[0].value=warn \
+     --timeout 15m
+   ```
+
+   The two `extraEnv` lines acknowledge that the bundled database connects as its superuser, which row-level security does not bind; the chart refuses to render without them. Use your own database with the `xiongbao_app` role for real tenant isolation ([Helm guide](charts/xiongbao/README.md)).
+
+4. **Open your evaluation.**
+
+   ```sh
+   kubectl -n xiongbao get pods,jobs
+   kubectl -n xiongbao port-forward svc/xiongbao-server 3001:3001
+   ```
+
+   Open <http://127.0.0.1:3001>. This configuration is single-user: anyone who can reach it is an administrator. Keep the port-forward local.
+
+The chart creates the runtime credentials, installs the database, and sets up the scheduled jobs.
+
+For a team deployment, follow the [Helm guide](charts/xiongbao/README.md) to configure authentication, TLS, your database, secrets, persistent storage, and network policies. For a single-container alternative, see [Deploy it](#deploy-it).
+
+## Run from source
+
+Use the template to customize the workspace, branding, Bots, and skills.
+
+```sh
+git clone https://github.com/canquedehuiyi-cpu/xiongbaowork.git
+cd xiongbaowork/xiongbao
+```
+
+### Requirements
+
+To run the open-source template locally, you’ll need the following.
+
+- Docker, for PostgreSQL and the shipped Bots.
+- [Bun](https://bun.sh) 1.4+, for the app, the API server and the tests (some tests fail on 1.3).
+- A model key. The proof-of-concept Bot uses OpenAI; the LangGraph Bot can use OpenAI, Anthropic, or Google.
+
+### Quick start
+
+The example configuration sets `XIONGBAO_SINGLE_USER=true`, so you can try the app as a local administrator. Configure [sign-in](#sign-in) before giving anyone else access.
+
+> **Setting up with an AI assistant?** Paste [`prompt.txt`](prompt.txt) into it first. It carries the
+> same steps as below plus the things that are easy to get wrong: which of the blank keys in
+> `.env.example` are actually yours to fill (a model key), which the start
+> script fills for you, and what each start-up refusal means. Every claim in it is checked against
+> this repository.
+
+1. Create `.env`:
+
+   ```sh
+   cp .env.example .env
+   bun install
+   ```
+
+2. Fill the remaining required values:
+
+   - `OPENAI_API_KEY`
+
+   Nothing else has to be provisioned: conversations, memory and skills live in the PostgreSQL
+   `scripts/start.sh` brings up, so there is no platform key to mint. The example
+   `KEY_ENCRYPTION_KEY` is public and fine locally; generate your own with:
+
+   ```sh
+   openssl rand -base64 32
+   ```
+
+3. Run:
+
+   ```sh
+   bash scripts/start.sh
+   ```
+
+4. Open <http://localhost:3010>.
+
+`scripts/start.sh` starts Docker services, applies migrations, starts the API server on port 3001, starts the routine worker, starts the app on port 3010, and checks that the services answer their own health routes before printing next steps.
+
+`scripts/stop.sh` takes the same things down, including each Bot's computer, which compose does not own; `--keep-computers` leaves the computers running. Nothing is deleted: the database, the Bots' files and their browser profiles are volumes.
+
+### On Windows
+
+Run the clone inside WSL 2 with Ubuntu, and run every step above from an Ubuntu terminal.
+[Windows (WSL 2)](docs/development.md#windows-wsl-2) lists what to install in Ubuntu first. Keep an
+Ubuntu terminal open while you use XiongBao Work, and open the app from your Windows browser at
+<http://127.0.0.1:3010>.
+
+## Deploy it
+
+One image carries the app, the API, the browser the Bots drive, and optionally PostgreSQL. Same
+`.env`, no Kubernetes.
+
+```sh
+# The published image. Nothing to clone and nothing to build.
+docker run -p 3001:3001 --env-file .env \
+  -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql \
+  ghcr.io/canquedehuiyi-cpu/xiongbaowork:latest
+
+# Or the tree you have in front of you.
+docker build -t xiongbao .
+docker run -p 3001:3001 --env-file .env \
+  -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql xiongbao
+```
+
+Everything is on 3001 here, the app included, rather than the 3010 the clone uses. `latest` is the
+most recent release and a version tag such as `:v0.0.9` pins one.
+
+Leave `EMBEDDED_POSTGRES` off and set `DATABASE_URL` to point at a database you already run. Name a
+role that is not a superuser: row-level security does not bind a superuser or a `BYPASSRLS` role, so
+tenant isolation would fall back to the application alone — see `docs/deployment.md` and `server/drizzle/0000_baseline.sql`.
+[docs/deployment.md](docs/deployment.md) has the minimum sizes, the platform notes, and how it behaves behind more than one replica. For the multi-tenant delivery, where every user is a tenant and the two database roles are not interchangeable, [`docs/deployment-xiongbao.md`](docs/deployment-xiongbao.md) is the one to follow: it covers the owner-versus-app-role split and why running as the superuser leaves row-level security unenforced, the migration tail a generated file cannot write for a tenant child table, the runner pairing flow, and how to tell a regression from noise in a suite where one parameterized family's timeout count drifts.
+
+## Try it
+
+Pick a task you know well enough to review. For example, ask a Bot to check a hotel receipt against a travel policy in Drive. Have it show the room rate and tax separately so you can decide whether the claim meets the nightly limit.
+
+- Open `/bot` and ask: `Open news.ycombinator.com and tell me the top story.`
+- Ask the Bot to fill out <https://httpbin.org/forms/post>, then inspect `/settings/approvals/audit`.
+- Open `/settings/approvals/boundaries`, add a deny rule or preset, and retry the same browser action.
+- Create a Bot from `/bots`, give it a standing role, and start a channel with it.
+
+## What it is
+
+In Personal Edition, you start with one assistant on your computer. With the source template, Docker Compose starts the supporting services, PostgreSQL stores the workspace configuration, and you choose the model. XiongBao Work encrypts stored model credentials and keeps them out of logs.
+
+The team template comes with two Bots. **General Assistant** helps with everyday work. **Knowledge** answers questions from the company documents you connect and cites its sources.
+
+To add a Bot, open `/bots` or start from one of the [YAML examples](examples/fintech/catalog/). For example, [Meeting Follow-ups](examples/fintech/catalog/meeting-follow-ups.yaml) reads meeting notes and lists who agreed to do what. Copy its file into `examples/fintech/agents/` and restart XiongBao Work to try it. You grant tool access separately, so you can let a Bot read a document without giving it permission to edit it.
+
+## Built on AG-UI
+
+A Bot is any endpoint speaking [AG-UI](https://github.com/ag-ui-protocol/ag-ui), the open protocol for agent-to-user interaction, so XiongBao Work is not tied to a framework and neither are you. Agents built with LangGraph, Mastra, CrewAI, Pydantic AI, Google ADK or written by hand all arrive the same way, and the governance rides the protocol rather than the framework.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <img src="assets/architecture-light.svg" alt="You talk to the server, which sends the turn to a Bot over AG-UI. Every tool call the Bot makes comes back through the gateway, which resolves the target, decides it against your policy, records an audit row, and only then acts, or refuses and names the rule. Allowed browser and file actions reach that Bot's own computer, one container each with its own Chromium, logins and workspace, built by the supervisor. Decisions, threads and memory all land in PostgreSQL.">
+</picture>
+
+## Main surfaces
+
+| Route                       | Purpose                                                            |
+| --------------------------- | ------------------------------------------------------------------ |
+| `/`                         | Start and browse channels.                                         |
+| `/channel/new`              | Start a conversation; two or more Bots in To: start a group.       |
+| `/channel/:id`              | Converse with one coworker, watch its screen, and see what it ran. |
+| `/bot`                      | Direct chat with a Bot; `?agent=<id>` selects one.                 |
+| `/bots`                     | Every Bot you can reach; create one, and open its page to change it. |
+| `/bots/:id`                 | One Bot: what it waits on you for, what it is doing, and how it is set up. |
+| `/bots/:id/responsibilities` | Give the Bot a lasting goal, follow its progress, and decide when it should work. |
+| `/bots/:id/reach`           | Continue a conversation with the Bot in Slack, Microsoft Teams, or by text message. |
+| `/bots/:id/memory`          | Which connected apps feed the Bot facts, and its background research. |
+| `/bots/:id/approvals`       | What the Bot may do without asking you first.                      |
+| `/settings/connections/apps` | Connect your apps so your Bots can work with them. An admin also configures MCP servers there and grants their tools to Bots. |
+| `/settings/connections/skills` | Create and enable personal skills. An admin also writes the team's skills there and grants them to Bots. |
+| `/capabilities/memory`      | What your Bots remember about you, and facts you tell them.        |
+| `/routines`                 | See the routines that are standing, and stop one.                  |
+| `/settings`                 | User preferences.                                                  |
+| `/settings/connections/logins` | Logins you saved when signing a Bot in to a website.            |
+| `/settings/connections/keys` | Store write-only encrypted credentials.                           |
+| `/settings/notifications`   | Where updates go, your devices, and recent deliveries.             |
+| `/settings/approvals`       | Whether your Bots ask before acting, and rules for every Bot.      |
+| `/settings/approvals/boundaries` | Configure browser/file/MCP action policy.                     |
+| `/settings/approvals/audit` | Review permitted, refused, and failed actions.                     |
+| `/settings/devices`         | View, stop, and reset Bot computers.                               |
+| `/settings/models/components` | Publish components and govern which Bots may use them.           |
+| `/settings/models/playground` | Draft and publish sandboxed components in the browser.           |
+| `/settings/team`            | Who may sign in and how, company SAML or OIDC providers routed by email domain, what members may use, how Bot computers reach the network, and what is recorded about it. |
+| `/settings/team/people`     | List, promote, demote, and remove people who have signed in.       |
+
+## Features
+
+- **A computer per person**: the supervisor gives each person their own container, with a folder and browser profile for each of their Bots. Tick Isolated on a Bot to give it a container of its own. Set `COMPUTER_RUNTIME=runsc` to run them under gVisor where the host supports it.
+- **A shell, not just a browser**: a Bot can run a command in its workspace, install what it needs, and process a file it saved. Through the same gate as everything else, so a rule can refuse a shell outright or refuse particular commands, and the command is on the record either way. The command inherits PATH, locale, terminal and proxy variables, not the rest of the deployment's environment.
+- **The gateway is the only way in**: it resolves the target from a server-held snapshot, evaluates the policy, writes the audit row, and only then calls the computer. There is no path that acts without the record existing first.
+- **CEL policy, fail closed**: rules can inspect `tool.name`, `intent`, `bot.id`, `actor.id`, `page.url`, `page.host`, `element.*`, `key`, `command`, `file.*`, `mcp.*` and `initiator.*` (what started the run, so a rule can refuse a scheduled routine what it would allow a person). Deny is evaluated before allow, a missing policy permits nothing, and a broken rule refuses rather than opens.
+- **Watch what it is doing**: the screen shows what a Bot is looking at, and the Activity list under it shows what it ran, read and saved in this conversation, with the output. A command line in the transcript opens to the same thing. A saved file shows its path and size, never its contents.
+- **Take the wheel**: a Bot that hits a login wall or a 2FA prompt asks for help. Control is handed over in the same panel and recorded as `computer.help_requested`, `computer.control_taken` and `computer.control_released`. While a person is driving, Bot actions are refused rather than queued.
+- **Secrets never enter the transcript**: the trail records that a secret was requested and how long it was, not what it said.
+- **Bring your own agent**: any AG-UI endpoint is a Bot, on a framework or hand-written. Endpoints are validated with the same target checks used for browser navigation, and an auth header is stored write-only.
+- **Components instead of prose**: compiled React components live in `app/src/components/gallery/`, sandboxed ones are authored in `/settings/models/playground` and published with no deployment. Every call asks the server whether the component exists, is published, and is not withheld from that Bot. Data functions are granted per component.
+- **Governed MCP**: Google Drive, Notion and the [public-web research providers](docs/web-research.md) Parallel, Exa and Firecrawl ship in the catalogue, and Composio brokers a few hundred more apps behind one account, each reached as the person asking. The catalogue carries only vendors this deployment stands behind, so adding one is a review of that vendor. Custom servers must pass URL checks; unknown tools and custom-server tools are treated as writes, and a catalogue tool the server advertises but does not name as a write classifies as a read. A Bot is told which connectors exist here and which it holds, so it says it has not been granted one rather than browsing to the vendor's website.
+- **Skills are instructions, not capabilities**: personal skills attach only to Bots their author owns, deployment skills are admin-owned, and both are invoked with `/` in the composer. A Bot granted the shipped `skill-creator` skill can write one with you in the conversation, and saves it only when you press the button on the card.
+- **Sign in with what your company already has**: Google, Microsoft or Okta from the environment, or a company's own SAML or OpenID Connect provider registered while the deployment runs and routed by email domain. Any one turns sign-in on; several may be configured at once.
+- **Decide who gets in**: `/settings/team/people` lists everybody who has signed in, promotes and demotes them, and removes access, which ends the session they are using and stops the next sign-in. Every change is on the audit trail.
+- **An audit trail you can read**: `/settings/approvals/audit` lists what was permitted, what was refused and what failed, and every refusal carries the rule that caused it.
+- **Credentials encrypted at rest**: stored through `/settings/connections/keys`, never returned by an API, and redacted from audit events.
+- **Loopback by default**: computers bind to `127.0.0.1` and require a per-container token, so nothing reaches a logged-in browser by knowing its port. The supervisor binds there too, because it holds the Docker socket and its token is a shared secret rather than a network boundary.
+- **Durable threads and memory**: conversations survive restarts in this deployment's own PostgreSQL, and each deployment stamps the threads it owns.
+- **Routines**: ask a Bot to do something on a schedule and it does, running as you, in the channel you asked in. A 15-minute floor and a cap of 20 enabled routines keep a sentence from scheduling more than a person meant, and ten failures in a row switch a routine off rather than burn model spend forever. Needs a worker process, which `scripts/start.sh` starts locally; see [docs/routines.md](docs/routines.md).
+
+## Bring your own agent
+
+Any AG-UI endpoint can be a Bot.
+
+From `/bots`, create a Bot with:
+
+- name, title, and role description;
+- private or public visibility;
+- optional AG-UI endpoint;
+- optional write-only authorization header.
+
+The server validates agent endpoints with the same target checks used for browser navigation, at registration and again on every redirect the endpoint answers with. If no custom endpoint is set, product-created coworkers use `MANAGED_AGENT_AG_UI_URL` when it is configured, and are refused when it is not.
+
+A private address is refused unless it is listed in `AGENT_ENDPOINT_ALLOWED_HOSTS`:
+
+```sh
+AGENT_ENDPOINT_ALLOWED_HOSTS=agents.internal,10.0.0.42:9000
+```
+
+A host on its own covers any port on that host; a host with a port pins that port. Matching is exact: no wildcards, no suffixes. An entry written as a URL, or containing `*`, stops startup and names that entry.
+
+The list covers agent endpoints only. Browsing is unaffected, the addresses holding a deployment's own cloud credentials are refused whatever is listed, and listing an address permits registering an agent there rather than granting that agent anything.
+
+Tenant package agents are declared in the package's own `agents.yaml`, in the directory `TENANT_PACKAGE_DIR` names (`examples/xiongbao` by default), or each in a file of its own under that package's `agents/` directory, as either:
+
+- `built-in`, with a system prompt; or
+- `remote-ag-ui`, with an endpoint.
+
+See [docs/configuration.md](docs/configuration.md) and [docs/coworkers.md](docs/coworkers.md).
+
+## Configuration
+
+`.env.example` is the source template. The API server refuses to start without:
+
+- `DATABASE_URL`
+- `KEY_ENCRYPTION_KEY`
+
+Sign-in adds `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL`, which are needed as soon as
+`XIONGBAO_SINGLE_USER` is off. Threads, memory and skills live in the PostgreSQL above.
+
+Settings worth knowing:
+
+| Variable                             | Use                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------- |
+| `XIONGBAO_SINGLE_USER`                | Admits every request as one administrator. Required when no identity provider is configured; `.env.example` ships it on. |
+| `OPENAI_BASE_URL`                    | Answers the OpenAI-shaped calls from somewhere else: a gateway, a proxy.  |
+| `XIONGBAO_OPENAI_API`              | `responses` or `chat`: the OpenAI API the built-in Bots call behind that `OPENAI_BASE_URL`. Unset, models that take tools only through the Responses API (`gpt-5.6` and later) get `responses` and the rest get `chat`. |
+| `ANTHROPIC_BASE_URL`, `GOOGLE_GENERATIVE_AI_BASE_URL` | The same, for those two APIs.            |
+| `COMPUTER_TOKEN`                     | Secret every Bot computer request must present. `start.sh` falls back to a fixed dev value. |
+| `SUPERVISOR_TOKEN`                   | Secret the supervisor requires. `start.sh` falls back to a fixed dev value. |
+| `AGENT_TOOL_TOKEN`                   | Secret a Bot presents to call a granted tool back. `start.sh` sets one. Without it no Bot may call tools. |
+| `COMPUTER_SUPERVISOR_URL`            | Gives each person a computer of their own instead of one shared computer. |
+| `COMPUTER_RUNTIME`                   | Set to `runsc` to run computers under gVisor, where the host has it.      |
+| `COMPUTER_SANDBOX`                   | Set to `on` for Chromium's own sandbox, where the host permits it.        |
+| `EMBEDDED_POSTGRES`                  | Set to `on` for a database inside the deployment container.               |
+| `AGENT_COMPUTER_POLICY`              | JSON action policy. Malformed JSON stops server startup.                  |
+| `AGENT_COMPUTER_ALLOW_PRIVATE_HOSTS` | Lets a Bot reach this machine's own services. Local only, and refused under `NODE_ENV=production`. |
+| `AGENT_ENDPOINT_ALLOWED_HOSTS`       | Private addresses an agent may be registered at, comma separated. A host, optionally with a port. |
+| `TENANT_PACKAGE_DIR`                 | Directory containing tenant YAML. Defaults to `../examples/xiongbao`.    |
+| `DEPLOYMENT_ID`                      | Names the deployment that minted a thread, when several share one PostgreSQL. |
+| `XIONGBAO_SELF_HOST_BANNER`           | Set `true` to show the support bar (off by default; it also needs a tenant `supportUrl`). |
+
+Full reference: [docs/configuration.md](docs/configuration.md).
+
+## Services and ports
+
+| Service                  | Port                       | Purpose                                                                                          |
+| ------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------ |
+| `app`                    | 3010                       | React/Vite UI.                                                                                   |
+| `server`                 | 3001                       | Hono API, agent runtime, auth, policy, audit, plugins, components, coworkers, and channels. |
+| `agent-computer`         | 4100                       | Chromium plus `/workspace` and browser profile.                                                  |
+| `agent-bot`              | 4200                       | Proof-of-concept AG-UI Bot.                                                                          |
+| `agent-langgraph`        | 4201                       | LangGraph AG-UI Bot.                                                                             |
+| `supervisor`             | 4500 host / 4300 container | Creates and manages one computer per person, and one per Isolated Bot.                           |
+| `worker`                 | none                       | Fires due routines by handing each run to the server.                                            |
+| PostgreSQL with pgvector | 5432                       | Product data, policy, audit, credentials, grants, channels, and component metadata.              |
+
+The server gateway is the product/API path for Bot browser and file tool calls.
+It resolves the target, evaluates policy, writes an audit row, and then calls
+`agent-computer`. The computer also exposes lower-level token-protected service
+endpoints; keep them private and do not use them to bypass the gateway.
+
+More detail: [docs/architecture.md](docs/architecture.md).
+
+## Sign in
+
+`.env.example` ships `XIONGBAO_SINGLE_USER=true`, which is one administrator and no sign-in: how a
+fresh clone reaches the product without registering an OAuth client first. Delete that line and
+configure **any one** of Google, Microsoft or Okta before anybody else can reach the deployment.
+With neither, it refuses to start rather than admitting everybody as an administrator. Configure
+more than one provider and the sign-in screen offers each of them.
+
+These four are needed whichever you pick:
+
+```sh
+BETTER_AUTH_URL=http://localhost:3001        # where OAuth callbacks come back to
+BETTER_AUTH_SECRET=                          # openssl rand -base64 32
+TRUSTED_ORIGINS=http://localhost:3010        # where the app is served from
+INITIAL_ADMIN_EMAILS=you@example.com         # comma separated
+```
+
+Then the provider. Register the redirect URI shown beside it.
+
+```sh
+# Google — http://localhost:3001/api/auth/callback/google
+GOOGLE_OAUTH_CLIENT_ID=
+GOOGLE_OAUTH_CLIENT_SECRET=
+
+# Microsoft — http://localhost:3001/api/auth/callback/microsoft
+MICROSOFT_OAUTH_CLIENT_ID=
+MICROSOFT_OAUTH_CLIENT_SECRET=
+MICROSOFT_OAUTH_TENANT_ID=common             # your directory GUID for staff only
+
+# Okta — http://localhost:3001/api/auth/callback/okta
+OKTA_OAUTH_CLIENT_ID=
+OKTA_OAUTH_CLIENT_SECRET=
+OKTA_OAUTH_ISSUER=https://example.okta.com/oauth2/default
+```
+
+Restart. Accounts, sessions and roles are stored in the same PostgreSQL database as everything else.
+
+A company's own SAML or OpenID Connect provider is registered while the deployment runs, under
+Settings → Team management → Identity providers (`/settings/team#identity-providers`), and routed by email domain. An OIDC registration needs every host in the
+provider's discovery document listed in `TRUSTED_ORIGINS`, not only the issuer.
+
+- `INITIAL_ADMIN_EMAILS` is required, because it is what grants the first administrator. After that
+  `/settings/team/people` can promote others, but an address named here stays an administrator and cannot be
+  demoted or removed from that screen. It is re-read on every sign-in, so editing it takes effect
+  the next time that person signs in. Only a verified address is promoted (an identity provider's,
+  or one arriving through a registered SSO connection); an account that signed up with a password is
+  never promoted by this list, because nobody verified who registered it. On a password-only
+  deployment, sign up first and then run `bun scripts/grant-admin.ts <email>` in the server.
+- `MICROSOFT_OAUTH_TENANT_ID` defaults to `common`, which admits personal Microsoft accounts as well
+  as work ones. On a multi-tenant app registration Entra may send no `email` claim at all, so
+  XiongBao Work falls back to `upn` and then `preferred_username`. If none of the three arrives the
+  sign-in is refused and the reason is logged: add `email` as an optional claim, or use your
+  directory GUID here.
+- A half-configured provider is refused at start-up rather than at somebody's first attempt to sign
+  in: a client id with no secret, a `BETTER_AUTH_SECRET` shorter than 32 characters, or an Okta issuer with no
+  credentials behind it.
+- **SAML and OIDC** are registered while the deployment runs rather than configured here. Sign in as
+  an administrator and go to Admin → Identity providers with the metadata your identity team gave
+  you. People then sign in by typing their email address, and the domain decides which provider
+  they are sent to.
+- **Put TLS in front of any deployment.** A page served over plain `http://` on anything but
+  localhost is not a secure context, and sign-in cookies want `Secure`.
+
+### Organization sign-in for desktop installations
+
+For an employee desktop, provision a XiongBao Work authority using the Google, Microsoft or Okta
+settings above (your Kubernetes XiongBao Work can serve this role). Set **Organization XiongBao Work URL**
+in the desktop connection screen, or `XIONGBAO_ORGANIZATION_AUTH_URL=https://xiongbao.company.example`
+in its public configuration. Use an HTTPS origin; HTTP is accepted only on loopback for local tests.
+Provider client secrets stay on that authority. Template and white-label deployments can supply
+the same setting without changing their own model credentials.
+
+This optional URL is separate from whatever sign-in providers the authority itself uses, and the
+provider client secrets stay on that authority rather than on the desktop. A Google ID token is not
+a XiongBao Work credential. Leave the organization URL empty for a standalone desktop.
+
+Desktop sign-in uses the system browser and Better Auth's single-use PKCE exchange. The authority
+verifies the employee and current role; organization mode never substitutes `admin@xiongbao.local`.
+Employees do not need project-key administration privileges. Installation happens once: reopening
+or refreshing an expired organization or model connection preserves the installed
+runtime and data and opens the relevant connection screen.
+
+## Keeping it to your machine
+
+- `agent-computer` drives a browser holding real logins. `docker-compose.yml` binds it to loopback; leave it there.
+- Store credentials through `/settings/connections/keys`, which encrypts them. Do not put credential values in tenant YAML or in committed files.
+- `AGENT_COMPUTER_ALLOW_PRIVATE_HOSTS` lets a Bot reach services on this machine. It ships commented out in `.env.example`, is for a laptop only, and a deployment running with `NODE_ENV=production` refuses to start while it is set.
+- To reach an agent on your own network from a deployment, list its address in `AGENT_ENDPOINT_ALLOWED_HOSTS` instead. That permits the one address, where the switch above permits the network.
+
+## Development
+
+```sh
+bun run format:check
+bun run lint
+bun run typecheck
+bun run test
+bun run build
+```
+
+After changing the Drizzle schema:
+
+```sh
+bun run --filter server db:generate
+bun run --filter server db:migrate
+```
+
+Use `bash scripts/start.sh` for the whole stack and `bash scripts/stop.sh` to take it down. Use `bun run dev` only when you want the app and server without the Docker Bots and computers.
+
+## Documentation
+
+- [docs/README.md](docs/README.md)
+- [docs/architecture.md](docs/architecture.md)
+- [docs/configuration.md](docs/configuration.md)
+- [docs/personal-edition.md](docs/personal-edition.md): XiongBao Work for one person, with no sign-in and no Admin
+- [docs/development.md](docs/development.md)
+- [docs/coworkers.md](docs/coworkers.md)
+- [docs/routines.md](docs/routines.md)
+- [docs/deployment.md](docs/deployment.md)
+- [charts/xiongbao/README.md](charts/xiongbao/README.md): the Helm chart
+- [docs/releasing.md](docs/releasing.md)
+- [docs/web-research.md](docs/web-research.md): public-web search and extraction through Parallel, Exa or Firecrawl
+
+## Contributing
+
+- Open an issue or coordinate before starting substantial work.
+- Keep changes focused and update docs when setup, configuration, architecture, or user behavior changes.
+- Keep secrets, service-account JSON, customer data, and local transcripts out of the repository.
+- Run the checks in [Development](#development) before opening a pull request.
+
+## License
+
+XiongBao Work includes open-source code released under the MIT license; its copyright notice and the full licence text are in [LICENSE](./LICENSE).

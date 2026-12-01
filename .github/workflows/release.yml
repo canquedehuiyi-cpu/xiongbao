@@ -1,0 +1,931 @@
+# Tag-triggered release (phase 6, R1). A person pushes a tag; this workflow never creates or moves
+# one. The image is built once, pushed to GHCR by digest only, smoke-tested (Gate 1) on exactly that
+# pulled digest, and only then given human-readable tags and a GitHub Release. Besides the
+# workflow's own GITHUB_TOKEN, the only credentials are those of our own channel (Task U3: the
+# registry mirror pushes to, the download page github-release uploads to), and only once configured.
+name: 熊宝发布
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+      - "v*.*.*-rc.*"
+  # Manual runs are for an existing tag only (a re-run, or a dry run before promoting): pick that tag
+  # under "Use workflow from" and type it again here; tag-check refuses any other ref.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已存在的版本标签（与 Use workflow from 所选标签一致），如 v0.2.0
+        type: string
+        required: true
+      dry_run:
+        description: 只构建镜像，不推送、不打标签、不发布
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Not delivery-<ref> (ci.yml): the called CI workflow takes that group, and sharing it would make
+# the release wait on itself. Never cancelled, so a half-promoted release is not abandoned.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tag-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      base: ${{ steps.tag.outputs.base }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - id: tag
+        name: Tag format, version, CHANGELOG and origin/main ancestry
+        working-directory: xiongbao
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != tag ]; then
+            echo "::error::A release runs only from a tag (got $REF_TYPE $REF_NAME)."
+            exit 1
+          fi
+          # A manual run names its tag explicitly, and it must be the tag the run was started from:
+          # CI, the build and every label use github.sha, which is that ref's commit.
+          if [ "$EVENT" = workflow_dispatch ] && [ "$INPUT_TAG" != "$REF_NAME" ]; then
+            echo "::error::Input tag '$INPUT_TAG' is not the ref this run was started from ($REF_NAME). Choose $INPUT_TAG under 'Use workflow from'."
+            exit 1
+          fi
+          # Every later job builds, labels and tags github.sha: it must be the commit the tag names
+          # now, so a tag moved after the push (or a tag-object SHA) stops the release here.
+          head="$(git rev-parse HEAD)"
+          tagged="$(git rev-parse --verify "refs/tags/$REF_NAME^{commit}")"
+          if [ "$head" != "$GITHUB_SHA" ] || [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$REF_NAME names $tagged, checked out $head, run is for $GITHUB_SHA."
+            exit 1
+          fi
+          bun scripts/ci/release-tag.mjs "$REF_NAME" --check-ancestry \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  # The same CI that gates main, on the tagged tree. Nothing is built unless it passes.
+  # CI's own image job is skipped here: the release image below is the only build, and Gate 1 runs
+  # on it (on the pushed digest, or on the local dry-run image).
+  checks:
+    needs: tag-check
+    uses: ./.github/workflows/ci.yml
+    with:
+      skip_image: true
+    permissions:
+      contents: read
+
+  image:
+    needs: [tag-check, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      repository: ${{ steps.name.outputs.repository }}
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: name
+        name: Lowercase image repository
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "repository=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      # The image says who it is from the brand package, not from this repository's address: the
+      # name and the company are what the package declares, and the same package feeds the product.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - id: brand
+        name: Read the product and company name from the brand package
+        working-directory: xiongbao
+        run: |
+          set -euo pipefail
+          bun -e '
+            const { tenant } = Bun.YAML.parse(await Bun.file("examples/xiongbao/brand.yaml").text());
+            for (const k of ["product_name", "company_name"])
+              if (typeof tenant?.[k] !== "string" || !tenant[k].trim() || /[\r\n]/.test(tenant[k]))
+                throw new Error(`brand.yaml tenant.${k} must be one non-empty line`);
+            const out = `title=${tenant.product_name}\nvendor=${tenant.company_name}\n`;
+            await Bun.write(process.env.GITHUB_OUTPUT, out, { append: true });
+          '
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: ${{ !inputs.dry_run }}
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A re-run of this release (Re-run all jobs after a later job failed, or a manual run for the
+      # same tag) must not build again: the build is not reproducible, and promote never moves the
+      # version or sha- tag to a new digest. When either tag already exists, the release goes on with
+      # the digest it names, and only if its signed provenance says this workflow built it from this
+      # commit; anything else stops here, loudly, rather than build an image promote would refuse.
+      # verify-digest runs Gate 1 on it again either way.
+      - id: existing
+        name: Reuse the digest a previous run built for this commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          REPOSITORY: ${{ steps.name.outputs.repository }}
+          TAG: ${{ needs.tag-check.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          found=""
+          # Only "not found" counts as absent, as in promote.
+          for t in "$REPOSITORY:sha-$GITHUB_SHA" "$REPOSITORY:$TAG"; do
+            if digest="$(docker buildx imagetools inspect "$t" --format '{{.Manifest.Digest}}' 2>"$RUNNER_TEMP/existing.err")"; then
+              if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::$t resolves to '$digest', not a digest"
+                exit 1
+              fi
+              if [ -n "$found" ] && [ "$found" != "$digest" ]; then
+                echo "::error::$REPOSITORY:sha-$GITHUB_SHA names $found but $t names $digest; a person must sort this out"
+                exit 1
+              fi
+              found="$digest"
+            elif ! grep -qi 'not found' "$RUNNER_TEMP/existing.err"; then
+              cat "$RUNNER_TEMP/existing.err" >&2
+              echo "::error::could not tell whether $t exists"
+              exit 1
+            fi
+          done
+          if [ -z "$found" ]; then
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The provenance attest-build-provenance signed below on the first run: built by this
+          # repository's release.yml, on a GitHub-hosted runner, from exactly this commit.
+          if ! gh attestation verify "oci://$REPOSITORY@$found" --repo "$GH_REPO" \
+            --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+            --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+            > "$RUNNER_TEMP/existing-attestation.log" 2>&1; then
+            cat "$RUNNER_TEMP/existing-attestation.log" >&2
+            echo "::error::$REPOSITORY@$found is already tagged for $TAG / sha-$GITHUB_SHA, but its provenance does not say release.yml built it from $GITHUB_SHA. Not building over it; a person must look."
+            exit 1
+          fi
+          {
+            echo "reuse=true"
+            printf 'digest=%s\n' "$found"
+          } >> "$GITHUB_OUTPUT"
+          printf -- '- 复用此提交已构建并验证过的镜像 `%s@%s`（`sha-%s` / `%s`），不重新构建。\n' \
+            "$REPOSITORY" "$found" "$GITHUB_SHA" "$TAG" >> "$GITHUB_STEP_SUMMARY"
+      # Pushed untagged, by digest. Tags are written only by promote, after the digest passed G1.
+      - id: push
+        if: ${{ !inputs.dry_run && steps.existing.outputs.reuse != 'true' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: xiongbao
+          platforms: linux/amd64
+          outputs: type=image,name=${{ steps.name.outputs.repository }},push-by-digest=true,name-canonical=true,push=${{ !inputs.dry_run }}
+          labels: |
+            org.opencontainers.image.title=${{ steps.brand.outputs.title }}
+            org.opencontainers.image.vendor=${{ steps.brand.outputs.vendor }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.tag-check.outputs.version }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha,scope=release
+          cache-to: type=gha,mode=max,scope=release
+      # The digest every later job uses: the one just pushed, or the one reused above, never both.
+      - id: digest
+        name: Assert the pushed or reused digest
+        if: ${{ !inputs.dry_run }}
+        env:
+          PUSHED: ${{ steps.push.outputs.digest }}
+          REUSED: ${{ steps.existing.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PUSHED" ] && [ -n "$REUSED" ]; then
+            echo "::error::both pushed $PUSHED and reused $REUSED"
+            exit 1
+          fi
+          DIGEST="${REUSED:-$PUSHED}"
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::build-push returned no usable digest: '$DIGEST'"
+            exit 1
+          fi
+          printf 'digest=%s\n' "$DIGEST" >> "$GITHUB_OUTPUT"
+          if [ -n "$REUSED" ]; then echo "Reused $DIGEST"; else echo "Pushed $DIGEST"; fi
+      # A reused digest already carries the provenance checked above.
+      - if: ${{ !inputs.dry_run && steps.existing.outputs.reuse != 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.name.outputs.repository }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+      # Dry run: the same build, loaded into the local daemon under a local tag. Nothing leaves the runner.
+      - name: Build only (dry run)
+        if: ${{ inputs.dry_run }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: xiongbao
+          platforms: linux/amd64
+          load: true
+          tags: xiongbao-release:dry-run
+          labels: |
+            org.opencontainers.image.title=${{ steps.brand.outputs.title }}
+            org.opencontainers.image.vendor=${{ steps.brand.outputs.vendor }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.tag-check.outputs.version }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=release
+      - name: G1 smoke on the dry-run image (no provider credentials)
+        if: ${{ inputs.dry_run }}
+        working-directory: xiongbao
+        run: |
+          set -euo pipefail
+          docker image inspect xiongbao-release:dry-run --format '{{.Id}}'
+          EVIDENCE_DIR="$RUNNER_TEMP/release-evidence" bash scripts/ci/image-smoke.sh xiongbao-release:dry-run
+      # Our own channel is read only inside the release Environment (promote), which a dry run never
+      # enters: say so instead of guessing from what this job can see.
+      - name: Dry run summary
+        if: ${{ inputs.dry_run }}
+        run: echo "- 试运行：不推送、不打标签、不发布；自有渠道（XB_REGISTRY、XB_DOWNLOAD_BUCKET 等）只在 promote 进入 release Environment 后读取，试运行不检查。" >> "$GITHUB_STEP_SUMMARY"
+      - name: Print container logs (credentials masked)
+        if: ${{ failure() && inputs.dry_run }}
+        working-directory: xiongbao
+        run: |
+          for f in startup owner auth recreated; do
+            bash scripts/ci/print-diagnostics.sh "$RUNNER_TEMP/release-evidence/$f.log" || true
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() && inputs.dry_run }}
+        with:
+          name: release-evidence-dry-run
+          path: ${{ runner.temp }}/release-evidence/
+          if-no-files-found: ignore
+
+  # Gate 1 on the digest that was pushed, pulled back from GHCR, not on a local build.
+  verify-digest:
+    needs: [tag-check, image]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read
+    defaults:
+      run:
+        working-directory: xiongbao
+    env:
+      REFERENCE: ${{ needs.image.outputs.repository }}@${{ needs.image.outputs.digest }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull by digest
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull "$REFERENCE"
+          docker image inspect "$REFERENCE" --format '{{json .RepoDigests}}' | grep -F "\"$REFERENCE\""
+          # Same final SHA: the pulled digest must carry the tagged commit it was built from.
+          revision="$(docker image inspect "$REFERENCE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
+          if [ "$revision" != "$GITHUB_SHA" ]; then
+            echo "::error::$REFERENCE was built from '$revision', expected $GITHUB_SHA"
+            exit 1
+          fi
+      - name: G1 smoke on the pushed digest (no provider credentials)
+        run: EVIDENCE_DIR="$RUNNER_TEMP/release-evidence" bash scripts/ci/image-smoke.sh "$REFERENCE"
+      - name: Record the verified reference
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-evidence"
+          printf '%s\n' "$REFERENCE" > "$RUNNER_TEMP/release-evidence/reference.txt"
+      - name: Print container logs (credentials masked)
+        if: failure()
+        run: |
+          for f in startup owner auth recreated; do
+            bash scripts/ci/print-diagnostics.sh "$RUNNER_TEMP/release-evidence/$f.log" || true
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: release-evidence
+          path: ${{ runner.temp }}/release-evidence/
+          if-no-files-found: error
+
+  # Also where our own channel is decided. A variable set only on the `release` Environment is
+  # invisible to a job-level `if:` and to every job that does not name the Environment, so nothing
+  # downstream reads `vars.XB_*` there: this step reads them inside the Environment and hands its
+  # decision on as job outputs. A half-configured channel stops the release here, before any tag.
+  promote:
+    needs: [tag-check, image, verify-digest]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      mirror: ${{ steps.channel.outputs.mirror }}
+      download_base_url: ${{ steps.channel.outputs.download_base_url }}
+    steps:
+      - id: channel
+        name: Our own channel, as the release Environment sees it
+        env:
+          TAG: ${{ needs.tag-check.outputs.tag }}
+          XB_REGISTRY: ${{ vars.XB_REGISTRY }}
+          XB_IMAGE_REPOSITORY: ${{ vars.XB_IMAGE_REPOSITORY }}
+          XB_DOWNLOAD_BUCKET: ${{ vars.XB_DOWNLOAD_BUCKET }}
+          XB_DOWNLOAD_BASE_URL: ${{ vars.XB_DOWNLOAD_BASE_URL }}
+        run: |
+          set -euo pipefail
+          # Each pair is all or nothing; the error names the variable that is missing.
+          for pair in XB_REGISTRY:XB_IMAGE_REPOSITORY XB_DOWNLOAD_BUCKET:XB_DOWNLOAD_BASE_URL; do
+            first="${pair%%:*}"
+            second="${pair#*:}"
+            if [ -n "${!first:-}" ] && [ -z "${!second:-}" ]; then
+              echo "::error::$first is set but $second is not (as the release Environment sees them, repository variables included)."
+              exit 1
+            fi
+            if [ -z "${!first:-}" ] && [ -n "${!second:-}" ]; then
+              echo "::error::$second is set but $first is not (as the release Environment sees them, repository variables included)."
+              exit 1
+            fi
+          done
+          if [ -n "$XB_DOWNLOAD_BASE_URL" ] && [[ "$XB_DOWNLOAD_BASE_URL" != https://* ]]; then
+            echo "::error::XB_DOWNLOAD_BASE_URL must start with https://: '$XB_DOWNLOAD_BASE_URL'"
+            exit 1
+          fi
+          {
+            if [ -n "$XB_REGISTRY" ]; then echo "mirror=true"; else echo "mirror=false"; fi
+            printf 'download_base_url=%s\n' "$XB_DOWNLOAD_BASE_URL"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### 自有渠道"
+            if [ -n "$XB_REGISTRY" ]; then
+              printf -- '- 镜像：只拷 linux/amd64 平台清单到 `%s/%s:%s`\n' "$XB_REGISTRY" "$XB_IMAGE_REPOSITORY" "$TAG"
+            else
+              echo "- 未配置自有渠道（release Environment 里看不到 XB_REGISTRY）：mirror 跳过，镜像不拷到自有仓库，container-images.json 的 images.xiongbao 仍指向 GHCR。"
+            fi
+            if [ -n "$XB_DOWNLOAD_BUCKET" ]; then
+              printf -- '- 下载页：container-images.json、delivery.env.example、compose.delivery.yml 上传到 `s3://%s/%s/`，G7 从 `%s` 取回\n' "$XB_DOWNLOAD_BUCKET" "$TAG" "$XB_DOWNLOAD_BASE_URL"
+            else
+              echo "- 未配置自有渠道（release Environment 里看不到 XB_DOWNLOAD_BUCKET）：清单和样例不上传自有下载页，G7 从 GitHub Release 取清单。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$XB_REGISTRY" ]; then
+            echo "::notice::XB_REGISTRY is not set in the release Environment or the repository: the mirror job is skipped on purpose."
+          fi
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the verified digest
+        env:
+          REPOSITORY: ${{ needs.image.outputs.repository }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          TAG: ${{ needs.tag-check.outputs.tag }}
+          PRERELEASE: ${{ needs.tag-check.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          tags=("$REPOSITORY:$TAG" "$REPOSITORY:sha-$GITHUB_SHA")
+          case "$PRERELEASE" in
+            false) tags+=("$REPOSITORY:latest") ;;
+            true) ;;
+            *) echo "::error::prerelease output is '$PRERELEASE'"; exit 1 ;;
+          esac
+          # The version and sha- tags are immutable: a re-run goes on with the digest they already
+          # name (image's `existing` step), and no other digest may take over a tag (or :latest)
+          # that already names one. Only "not found" is absent.
+          for t in "$REPOSITORY:$TAG" "$REPOSITORY:sha-$GITHUB_SHA"; do
+            if existing="$(docker buildx imagetools inspect "$t" --format '{{.Manifest.Digest}}' 2>"$RUNNER_TEMP/inspect.err")"; then
+              if [ "$existing" != "$DIGEST" ]; then
+                echo "::error::$t already names $existing; refusing to move it to $DIGEST"
+                exit 1
+              fi
+            elif ! grep -qi 'not found' "$RUNNER_TEMP/inspect.err"; then
+              cat "$RUNNER_TEMP/inspect.err" >&2
+              echo "::error::could not tell whether $t exists"
+              exit 1
+            fi
+          done
+          args=()
+          for t in "${tags[@]}"; do args+=(--tag "$t"); done
+          docker buildx imagetools create "${args[@]}" "$REPOSITORY@$DIGEST"
+          # Read each tag back from the registry: it must name the digest G1 verified.
+          for t in "${tags[@]}"; do
+            got="$(docker buildx imagetools inspect "$t" --format '{{.Manifest.Digest}}')"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "::error::$t resolves to $got, expected $DIGEST"
+              exit 1
+            fi
+            echo "$t -> $got"
+          done
+
+  # Our own registry (Task U3): the verified image is copied there as its linux/amd64 manifest alone,
+  # under the release tag. The index around it and its provenance and SBOM attestations stay on GHCR:
+  # they name this repository and its GHCR package. Until XB_REGISTRY is set the whole job is
+  # skipped, so its environment asks for no approval (promote says so in the summary), and
+  # github-release accepts that skip. Whether it is set is promote's output, read inside the release
+  # Environment: a job-level `vars.XB_REGISTRY` would not see an Environment variable and would skip.
+  mirror:
+    needs: [tag-check, image, promote]
+    if: ${{ !inputs.dry_run && needs.promote.outputs.mirror == 'true' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      repository: ${{ steps.copy.outputs.repository }}
+      digest: ${{ steps.copy.outputs.digest }}
+    steps:
+      - if: ${{ vars.XB_REGISTRY != '' }}
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+        with:
+          version: v0.22.1
+      # crane reads a Docker config of its own. The credentials go from the environment into that
+      # file through jq (its env for a fixed password, files for a JD Cloud token), never as an
+      # argument to any command, and nothing prints them.
+      - id: login
+        name: Sign in to GHCR and our registry
+        if: ${{ vars.XB_REGISTRY != '' }}
+        env:
+          XB_REGISTRY: ${{ vars.XB_REGISTRY }}
+          XB_IMAGE_REPOSITORY: ${{ vars.XB_IMAGE_REPOSITORY }}
+          XB_REGISTRY_USERNAME: ${{ secrets.XB_REGISTRY_USERNAME }}
+          XB_REGISTRY_PASSWORD: ${{ secrets.XB_REGISTRY_PASSWORD }}
+          XB_JDCLOUD_ACCESS_KEY_ID: ${{ secrets.XB_JDCLOUD_ACCESS_KEY_ID }}
+          XB_JDCLOUD_SECRET_ACCESS_KEY: ${{ secrets.XB_JDCLOUD_SECRET_ACCESS_KEY }}
+          XB_JDCLOUD_REGION: ${{ vars.XB_JDCLOUD_REGION }}
+          XB_JDCLOUD_REGISTRY_NAME: ${{ vars.XB_JDCLOUD_REGISTRY_NAME }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Two ways to sign in to our registry, exactly one of them configured: a fixed user and
+          # password, or an AccessKey that is exchanged below for a short-lived token (JD Cloud's
+          # registry tokens last at most 24 hours, so no fixed password exists to store).
+          fixed=0
+          for name in XB_REGISTRY_USERNAME XB_REGISTRY_PASSWORD; do
+            if [ -n "${!name:-}" ]; then fixed=$((fixed + 1)); fi
+          done
+          jdcloud=0
+          for name in XB_JDCLOUD_ACCESS_KEY_ID XB_JDCLOUD_SECRET_ACCESS_KEY XB_JDCLOUD_REGION XB_JDCLOUD_REGISTRY_NAME; do
+            if [ -n "${!name:-}" ]; then jdcloud=$((jdcloud + 1)); fi
+          done
+          if [ "$fixed" -gt 0 ] && [ "$jdcloud" -gt 0 ]; then
+            echo "::error::Both XB_REGISTRY_USERNAME/XB_REGISTRY_PASSWORD and the XB_JDCLOUD_* settings are set; configure only one."
+            exit 1
+          fi
+          if [ "$jdcloud" -gt 0 ]; then
+            for name in XB_IMAGE_REPOSITORY XB_JDCLOUD_ACCESS_KEY_ID XB_JDCLOUD_SECRET_ACCESS_KEY XB_JDCLOUD_REGION XB_JDCLOUD_REGISTRY_NAME; do
+              if [ -z "${!name:-}" ]; then
+                echo "::error::XB_REGISTRY is set with the XB_JDCLOUD_* settings but $name is not."
+                exit 1
+              fi
+            done
+          else
+            for name in XB_IMAGE_REPOSITORY XB_REGISTRY_USERNAME XB_REGISTRY_PASSWORD; do
+              if [ -z "${!name:-}" ]; then
+                echo "::error::XB_REGISTRY is set but $name is not."
+                exit 1
+              fi
+            done
+          fi
+          if [[ ! "$XB_REGISTRY" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$ ]]; then
+            echo "::error::XB_REGISTRY must be a registry host (no scheme, no path): '$XB_REGISTRY'"
+            exit 1
+          fi
+          if [[ ! "$XB_IMAGE_REPOSITORY" =~ ^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$ ]]; then
+            echo "::error::XB_IMAGE_REPOSITORY is not a lowercase repository path: '$XB_IMAGE_REPOSITORY'"
+            exit 1
+          fi
+          config="$RUNNER_TEMP/own-channel-docker"
+          mkdir -p "$config"
+          chmod 700 "$config"
+          umask 077
+          if [ "$jdcloud" -eq 0 ]; then
+            jq -n --arg registry "$XB_REGISTRY" '{auths: {
+              ($registry): {auth: ("\(env.XB_REGISTRY_USERNAME):\(env.XB_REGISTRY_PASSWORD)" | @base64)},
+              "ghcr.io": {auth: ("\(env.GHCR_USERNAME):\(env.GHCR_TOKEN)" | @base64)}
+            }}' > "$config/config.json"
+          else
+            # A six-hour token from the JD Cloud API (copying a 1 GB image across the border can take over an hour). Its user and password reach jq through files
+            # that only this step can read and that go away with it, never through an argument, and
+            # the password is masked before anything else could print it.
+            work="$RUNNER_TEMP/own-channel-jcr"
+            trap 'rm -rf "$work"' EXIT
+            rm -rf "$work"
+            mkdir -p "$work"
+            chmod 700 "$work"
+            cat > "$work/requirements.txt" <<'REQUIREMENTS'
+          requests==2.34.2 --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+          urllib3==2.8.0 --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
+          idna==3.20 --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+          certifi==2026.10.23 --hash=sha256:e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1
+          charset-normalizer==3.5.2 --hash=sha256:b6b751274acb69d77b3323d6b7dbaa3c7fdfc1eb829b7eb61d262f32e1af9685
+          REQUIREMENTS
+            # Everything downloaded or unpacked is handled by a shell with an empty environment, so
+            # no secret is within reach of an installer or of a file it unpacks. The SDK (pure
+            # Python, version 4.1.0) is a source archive checked against its hash and used from its
+            # directory: it is never built and its setup.py never runs. What it imports comes as
+            # wheels, which need no build either, each with its hash above.
+            env -i PATH="$PATH" HOME="$work" WORK="$work" bash -euo pipefail <<'INSTALL'
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$WORK/sdk.tar.gz" \
+            https://files.pythonhosted.org/packages/09/a0/4612b6fd360b03c1eaeb262919fdeb5fc28d71a7281bbdab288a6b2d1a4a/jdcloud_sdk-4.1.0.tar.gz
+          echo "dcb857a7bcc8bd177f4e400a09b475c83c0b44601e36bc55d6859bf120f8f65a  $WORK/sdk.tar.gz" | sha256sum --check --quiet -
+          mkdir "$WORK/sdk"
+          tar -xzf "$WORK/sdk.tar.gz" -C "$WORK/sdk" --strip-components=1
+          python3 -m venv "$WORK/venv"
+          "$WORK/venv/bin/pip" install --quiet --disable-pip-version-check --no-deps --require-hashes \
+            --only-binary :all: --target "$WORK/deps" -r "$WORK/requirements.txt"
+          INSTALL
+            PYTHONPATH="$work/sdk:$work/deps" "$work/venv/bin/python" -P - "$work" <<'PYTHON'
+          import os
+          import shlex
+          import sys
+
+          from jdcloud_sdk.core.credential import Credential
+          from jdcloud_sdk.core.logger import Logger
+          from jdcloud_sdk.services.containerregistry.apis.GetAuthorizationTokenRequest import (
+              GetAuthorizationTokenParameters,
+              GetAuthorizationTokenRequest,
+          )
+          from jdcloud_sdk.services.containerregistry.client.ContainerregistryClient import (
+              ContainerregistryClient,
+          )
+
+
+          def fail(why):
+              # Never the response, the command line or an exception text: they can hold the token.
+              print("::error::" + why)
+              sys.exit(1)
+
+
+          def find_login(node):
+              if isinstance(node, dict):
+                  if isinstance(node.get("loginCmdLine"), str):
+                      return node["loginCmdLine"]
+                  node = list(node.values())
+              if isinstance(node, list):
+                  for item in node:
+                      found = find_login(item)
+                      if found:
+                          return found
+              return None
+
+
+          def option(words, short, long):
+              for at, word in enumerate(words):
+                  if word in (short, long):
+                      return words[at + 1] if at + 1 < len(words) else None
+                  if word.startswith(long + "="):
+                      return word[len(long) + 1 :]
+              return None
+
+
+          # The SDK's default logger prints the signed headers and the response body, token included;
+          # a level below FATAL prints nothing.
+          client = ContainerregistryClient(
+              Credential(
+                  os.environ["XB_JDCLOUD_ACCESS_KEY_ID"],
+                  os.environ["XB_JDCLOUD_SECRET_ACCESS_KEY"],
+              ),
+              logger=Logger(-1),
+          )
+          parameters = GetAuthorizationTokenParameters(
+              os.environ["XB_JDCLOUD_REGION"], os.environ["XB_JDCLOUD_REGISTRY_NAME"]
+          )
+          parameters.setExpiredAfterHours(6)
+          try:
+              response = client.send(GetAuthorizationTokenRequest(parameters))
+          except Exception as error:
+              fail("GetAuthorizationToken failed (%s)." % type(error).__name__)
+          if response.error is not None:
+              fail(
+                  "GetAuthorizationToken was refused (status %s, code %s)."
+                  % (response.error.status, response.error.code)
+              )
+          # The user and password come from the docker login command the API returns, not from the
+          # base64 authorizationToken, whose content the API reference does not spell out.
+          command = find_login(response.result)
+          if command is None:
+              fail("GetAuthorizationToken returned no loginCmdLine.")
+          try:
+              words = shlex.split(command)
+          except ValueError:
+              fail("The loginCmdLine could not be split into words.")
+          # The command names the registry it is for; a token for another registry would only fail
+          # later, at the copy, with a refused sign-in.
+          hosts = [word.split("://", 1)[-1].rstrip("/") for word in words]
+          if os.environ["XB_REGISTRY"] not in hosts:
+              fail("The loginCmdLine is for another registry than XB_REGISTRY; check XB_JDCLOUD_REGISTRY_NAME and XB_JDCLOUD_REGION.")
+          user = option(words, "-u", "--username")
+          password = option(words, "-p", "--password")
+          if not user or not password or "\n" in user + password:
+              fail("The loginCmdLine holds no usable --username and --password.")
+          for name, value in (("username", user), ("password", password)):
+              descriptor = os.open(
+                  os.path.join(sys.argv[1], name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+              )
+              with os.fdopen(descriptor, "w") as handle:
+                  handle.write(value)
+          PYTHON
+            # Only the password is secret. The user name is usually a fixed word, and masking it
+            # would blank every later output that happens to contain it, the job's outputs too.
+            # The value is escaped the way workflow commands are.
+            password="$(< "$work/password")"
+            password="${password//'%'/%25}"
+            password="${password//$'\r'/%0D}"
+            password="${password//$'\n'/%0A}"
+            echo "::add-mask::$password"
+            jq -n --arg registry "$XB_REGISTRY" \
+              --rawfile username "$work/username" --rawfile password "$work/password" '{auths: {
+              ($registry): {auth: ("\($username):\($password)" | @base64)},
+              "ghcr.io": {auth: ("\(env.GHCR_USERNAME):\(env.GHCR_TOKEN)" | @base64)}
+            }}' > "$config/config.json"
+          fi
+          printf 'DOCKER_CONFIG=%s\n' "$config" >> "$GITHUB_ENV"
+      - id: copy
+        name: Copy the linux/amd64 manifest to our registry
+        if: ${{ vars.XB_REGISTRY != '' }}
+        env:
+          REPOSITORY: ${{ needs.image.outputs.repository }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          TAG: ${{ needs.tag-check.outputs.tag }}
+          XB_REGISTRY: ${{ vars.XB_REGISTRY }}
+          XB_IMAGE_REPOSITORY: ${{ vars.XB_IMAGE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # The pushed digest is an index: the linux/amd64 image, plus attestation manifests whose
+          # platform is unknown/unknown. Exactly one image manifest for linux/amd64 is expected.
+          platforms="$(crane manifest "$REPOSITORY@$DIGEST" | jq -c '[.manifests[]? | select(
+            .platform.os == "linux" and .platform.architecture == "amd64" and
+            (.mediaType == "application/vnd.oci.image.manifest.v1+json" or
+             .mediaType == "application/vnd.docker.distribution.manifest.v2+json")
+          ) | .digest]')"
+          if [ "$(jq length <<< "$platforms")" != 1 ]; then
+            echo "::error::$REPOSITORY@$DIGEST does not hold exactly one linux/amd64 image manifest: $platforms"
+            exit 1
+          fi
+          PLATFORM_DIGEST="$(jq -r '.[0]' <<< "$platforms")"
+          [[ "$PLATFORM_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          target="$XB_REGISTRY/$XB_IMAGE_REPOSITORY"
+          # The version tag is immutable here too (as in promote): a re-run may find its own copy,
+          # never another image. Only "not found" counts as absent.
+          if existing="$(crane digest "$target:$TAG" 2>"$RUNNER_TEMP/crane-digest.err")"; then
+            if [ "$existing" != "$PLATFORM_DIGEST" ]; then
+              echo "::error::$target:$TAG already names $existing; refusing to move it to $PLATFORM_DIGEST"
+              exit 1
+            fi
+          elif ! grep -Eqi 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found' "$RUNNER_TEMP/crane-digest.err"; then
+            cat "$RUNNER_TEMP/crane-digest.err" >&2
+            echo "::error::could not tell whether $target:$TAG exists"
+            exit 1
+          fi
+          crane copy "$REPOSITORY@$PLATFORM_DIGEST" "$target:$TAG"
+          # Read it back: the tag names that one manifest, and it is an image, not an index.
+          got="$(crane digest "$target:$TAG")"
+          if [ "$got" != "$PLATFORM_DIGEST" ]; then
+            echo "::error::$target:$TAG resolves to $got, expected $PLATFORM_DIGEST"
+            exit 1
+          fi
+          crane manifest "$target@$got" | jq -e '.mediaType | test("manifest") and (test("index|list") | not)' >/dev/null
+          {
+            printf 'repository=%s\n' "$target"
+            printf 'digest=%s\n' "$got"
+          } >> "$GITHUB_OUTPUT"
+          printf -- '- 自有仓库：`%s:%s` → `%s`（只有 linux/amd64 平台清单）\n' "$target" "$TAG" "$got" >> "$GITHUB_STEP_SUMMARY"
+      # Also after a failed step: the file holds the push credentials.
+      - id: logout
+        name: Remove the registry sign-in
+        if: ${{ always() && vars.XB_REGISTRY != '' }}
+        run: rm -rf "$RUNNER_TEMP/own-channel-docker"
+
+  # Not the default success(): mirror is skipped while our registry is not configured, and only then
+  # (as promote saw it, inside the Environment) is its skip accepted.
+  github-release:
+    needs: [tag-check, image, verify-digest, promote, mirror]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run && needs.tag-check.result == 'success' &&
+      needs.image.result == 'success' && needs.verify-digest.result == 'success' &&
+      needs.promote.result == 'success' && (needs.mirror.result == 'success' ||
+      (needs.mirror.result == 'skipped' && needs.promote.outputs.mirror == 'false')) }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-notes
+          path: notes
+      # The delivery samples for our download page, from the tagged commit.
+      - if: ${{ vars.XB_DOWNLOAD_BUCKET != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+          sparse-checkout: xiongbao/docker
+      - id: record
+        name: Write container-images.json
+        env:
+          VERSION: ${{ needs.tag-check.outputs.version }}
+          REPOSITORY: ${{ needs.image.outputs.repository }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          XB_REGISTRY: ${{ vars.XB_REGISTRY }}
+          OWN_REPOSITORY: ${{ needs.mirror.outputs.repository }}
+          OWN_DIGEST: ${{ needs.mirror.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # images.xiongbao is our registry's copy once XB_REGISTRY is set (mirror made and read it
+          # back); until then it is the GHCR image. `ghcr` is always the GHCR image the release built,
+          # which mirror-release.yml copies from.
+          if [ -n "$XB_REGISTRY" ]; then
+            if [ -z "$OWN_REPOSITORY" ] || [[ ! "$OWN_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::XB_REGISTRY is set but mirror reported no copy: '$OWN_REPOSITORY' '$OWN_DIGEST'"
+              exit 1
+            fi
+          else
+            OWN_REPOSITORY="$REPOSITORY"
+            OWN_DIGEST="$DIGEST"
+          fi
+          jq -n \
+            --arg version "$VERSION" \
+            --arg commit "$GITHUB_SHA" \
+            --arg repository "$REPOSITORY" \
+            --arg digest "$DIGEST" \
+            --arg own_repository "$OWN_REPOSITORY" \
+            --arg own_digest "$OWN_DIGEST" \
+            'def image($r; $d): { repository: $r, digest: $d, reference: ($r + "@" + $d) };
+            {
+              version: $version,
+              commit: $commit,
+              images: {
+                xiongbao: image($own_repository; $own_digest)
+              },
+              ghcr: image($repository; $digest)
+            }' > container-images.json
+          cat container-images.json
+      # Our download page (Task U3), before the GitHub Release: a failed upload leaves nothing
+      # published, and the job can simply be re-run. clean-deploy reads these back as a customer.
+      - id: upload
+        name: Upload the record and the delivery samples to our download page
+        if: ${{ vars.XB_DOWNLOAD_BUCKET != '' }}
+        env:
+          TAG: ${{ needs.tag-check.outputs.tag }}
+          XB_DOWNLOAD_BUCKET: ${{ vars.XB_DOWNLOAD_BUCKET }}
+          XB_DOWNLOAD_ENDPOINT: ${{ vars.XB_DOWNLOAD_ENDPOINT }}
+          AWS_DEFAULT_REGION: ${{ vars.XB_DOWNLOAD_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.XB_DOWNLOAD_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.XB_DOWNLOAD_SECRET_ACCESS_KEY }}
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          # Each setting by the name it is configured under; the region signs every request, so there
+          # is no default to fall back on.
+          for pair in XB_DOWNLOAD_ENDPOINT:XB_DOWNLOAD_ENDPOINT XB_DOWNLOAD_REGION:AWS_DEFAULT_REGION \
+            XB_DOWNLOAD_ACCESS_KEY_ID:AWS_ACCESS_KEY_ID XB_DOWNLOAD_SECRET_ACCESS_KEY:AWS_SECRET_ACCESS_KEY; do
+            variable="${pair#*:}"
+            if [ -z "${!variable}" ]; then
+              echo "::error::XB_DOWNLOAD_BUCKET is set but ${pair%%:*} is not."
+              exit 1
+            fi
+          done
+          if [[ "$XB_DOWNLOAD_ENDPOINT" != https://* ]]; then
+            echo "::error::XB_DOWNLOAD_ENDPOINT must start with https://: '$XB_DOWNLOAD_ENDPOINT'"
+            exit 1
+          fi
+          aws --version
+          for file in container-images.json source/xiongbao/docker/delivery.env.example source/xiongbao/docker/compose.delivery.yml; do
+            aws s3 cp --endpoint-url "$XB_DOWNLOAD_ENDPOINT" --only-show-errors \
+              "$file" "s3://$XB_DOWNLOAD_BUCKET/$TAG/${file##*/}"
+          done
+      # A re-run (Re-run all jobs) after this job once succeeded finds its own Release. It may replace
+      # that Release's record (--clobber), and only when the tag still names this commit and the
+      # record already there is this commit's and this digest's; anything else stops loudly.
+      - id: publish
+        name: Publish the GitHub Release (existing tag only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.tag-check.outputs.tag }}
+          PRERELEASE: ${{ needs.tag-check.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          test -s notes/release-notes.md
+          if view="$(gh release view "$TAG" --json tagName 2>"$RUNNER_TEMP/release-view.err")"; then
+            named="$(jq -r .tagName <<< "$view")"
+            if [ "$named" != "$TAG" ]; then
+              echo "::error::gh release view $TAG answered for '$named'"
+              exit 1
+            fi
+            # The commit the tag names on GitHub now; an annotated tag is followed to its commit.
+            ref="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG")"
+            commit="$(jq -r .object.sha <<< "$ref")"
+            if [ "$(jq -r .object.type <<< "$ref")" = tag ]; then
+              commit="$(gh api "repos/$GH_REPO/git/tags/$commit" --jq .object.sha)"
+            fi
+            if [ "$commit" != "$GITHUB_SHA" ]; then
+              echo "::error::Release $TAG already exists and its tag names $commit, not $GITHUB_SHA; refusing to touch it."
+              exit 1
+            fi
+            # The record it already carries, if any (an earlier upload may have failed), must be this
+            # commit's and name the same GHCR digest.
+            published="$RUNNER_TEMP/published"
+            rm -rf "$published"
+            mkdir -p "$published"
+            if gh release download "$TAG" --pattern container-images.json --dir "$published" 2>"$RUNNER_TEMP/release-download.err"; then
+              old_commit="$(jq -r .commit "$published/container-images.json")"
+              old_digest="$(jq -r .ghcr.digest "$published/container-images.json")"
+              new_digest="$(jq -r .ghcr.digest container-images.json)"
+              if [ "$old_commit" != "$GITHUB_SHA" ] || [ "$old_digest" != "$new_digest" ]; then
+                echo "::error::Release $TAG already carries container-images.json for commit $old_commit, digest $old_digest; this run is $GITHUB_SHA, $new_digest. Refusing to replace it."
+                exit 1
+              fi
+            elif ! grep -qi 'no assets' "$RUNNER_TEMP/release-download.err"; then
+              cat "$RUNNER_TEMP/release-download.err" >&2
+              echo "::error::could not read container-images.json of the existing Release $TAG"
+              exit 1
+            fi
+            gh release upload "$TAG" container-images.json --clobber
+            echo "- GitHub Release \`$TAG\` 已存在（同一标签、同一提交）：用 --clobber 重新上传 container-images.json，没有新建。" >> "$GITHUB_STEP_SUMMARY"
+          elif grep -qi 'release not found' "$RUNNER_TEMP/release-view.err"; then
+            flags=()
+            if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+            gh release create "$TAG" container-images.json \
+              --verify-tag --title "$TAG" --notes-file notes/release-notes.md "${flags[@]}"
+          else
+            cat "$RUNNER_TEMP/release-view.err" >&2
+            echo "::error::could not tell whether Release $TAG exists"
+            exit 1
+          fi
+
+  # Gate 7, Linux half: a fresh runner installs this release exactly as the README tells a customer
+  # to, without any registry login, and checks it runs the GHCR digest recorded above; once with the
+  # embedded database and once against a separate PostgreSQL migrated by the deployment manual's
+  # section 4 commands. It fails until the GHCR package has been made public, which is a human step.
+  # Always GHCR, never our registry: JCR is private (every pull signs in first, deployment manual
+  # 7.1), and mirror has already read its copy back with credentials. The download page, when
+  # configured, is promote's output, since this job sees no Environment variable.
+  # Not the default success() either: mirror, upstream of github-release, may have been skipped.
+  g7-linux:
+    needs: [tag-check, promote, github-release]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run && needs.tag-check.result == 'success' &&
+      needs.github-release.result == 'success' }}
+    uses: ./.github/workflows/clean-deploy.yml
+    with:
+      tag: ${{ needs.tag-check.outputs.tag }}
+      download_base_url: ${{ needs.promote.outputs.download_base_url }}
+    permissions:
+      contents: read

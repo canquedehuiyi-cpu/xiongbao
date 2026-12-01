@@ -1,0 +1,748 @@
+# Pinned here rather than taken from the directory's name, so containers, volumes and
+# SPIRE_AGENT_SOCKET_VOLUME's default below keep the same names (-p or COMPOSE_PROJECT_NAME still
+# override it). A stack started under the previous project name keeps its volumes under that name.
+name: xiongbao
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    # Off the network the Bots are on, because a Bot's computer is on it and a Bot has a shell.
+    #
+    # With no `networks:` anywhere, Compose puts every service on one network with DNS by service
+    # name, so `agent-computer` could open `postgres:5432` and the credentials three lines below are
+    # in this file. That is the audit trail, the policy store and the agent tables, reachable from
+    # the one container whose whole job is to run what a Bot asks for. `agent-computer/src/shell.ts`
+    # says it plainly: isolation is the container's job, a shell can reach whatever the container
+    # can reach.
+    #
+    # `migrate` reaches this by name, and so do `server` and `worker` when an installed XiongBao runs
+    # them; those are all that belong here. In local development the API server and the worker run
+    # on the host instead and connect through the published port below.
+    environment:
+      POSTGRES_DB: xiongbao
+      POSTGRES_USER: xiongbao
+      POSTGRES_PASSWORD: xiongbao
+    ports:
+      # Loopback, like every other port in this file, and for the reason the network split above
+      # exists. Published on every interface, this is reachable from the Bot's computer at the
+      # container's default gateway, which is the host: taking `postgres` off that network removes
+      # the name and leaves the address. Proven from inside `agent-computer`, where the gateway on
+      # :5432 answered and began authenticating as the superuser on the dev database, with the
+      # password in this file. The server on the host still reaches it, because that is what
+      # loopback is.
+      # Both loopback addresses, because `localhost` is not one address.
+      #
+      # It resolves to ::1 and 127.0.0.1 in an order the platform decides, and a client that gets
+      # ::1 first does not fall back: Bun and Node both fail the connection outright rather than
+      # trying the other. Publishing on one of them makes `localhost` work on some machines and not
+      # others, for a reason nothing in the error mentions. Publishing on both is still loopback,
+      # so nothing here is reachable from another host.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+      - "[::1]:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U xiongbao -d xiongbao"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - data
+
+  migrate:
+    build: &server-build
+      context: .
+      dockerfile: server/Dockerfile
+      args:
+        XIONGBAO_BUILD_VERSION: ${XIONGBAO_BUILD_VERSION:-}
+        XIONGBAO_BUILD_COMMIT: ${XIONGBAO_BUILD_COMMIT:-}
+        XIONGBAO_BUILD_DISTRIBUTION_ID: ${XIONGBAO_BUILD_DISTRIBUTION_ID:-}
+        XIONGBAO_BUILD_REPOSITORY: ${XIONGBAO_BUILD_REPOSITORY:-}
+        XIONGBAO_BUILD_CHANNEL: ${XIONGBAO_BUILD_CHANNEL:-}
+    # Named, and pullable, for the same reason as agent-computer below: a release publishes this
+    # image, and a machine that can name it does not need a toolchain to build it. `pull_policy`
+    # is what decides between the two, because a service carrying a `build` section builds by
+    # default however its image is named. IMAGE_PULL_POLICY=missing makes it pull instead.
+    #
+    # Not a guarantee that nothing is built: a pull that fails falls back to building, silently,
+    # which is right for a developer and wrong for an installed XiongBao, where there is no
+    # toolchain and the honest answer is that the image could not be fetched. Anything shipping
+    # these images to a machine that cannot build them overrides the `build` section away rather
+    # than relying on this variable.
+    image: ${SERVER_IMAGE:-xiongbao-server:latest}
+    pull_policy: ${IMAGE_PULL_POLICY:-build}
+    # The server's own migrator, which is what this image actually ships: `drizzle-kit` is a
+    # development dependency that `bun x` had to fetch at run time, and it is the one migrator that
+    # will skip a migration stamped below what the database has already recorded and still report
+    # success (see server/src/db/migration-reach.ts). The local stack is a developer's database and
+    # therefore one of the places that happens.
+    #
+    # Then the role writer's password, as the chart's migration Job and the embedded image's
+    # `docker/s6/scripts/migrate.sh` set it: by the owner, straight after the migrations, because
+    # 0109 creates `xiongbao_role_writer` as a login with no password and the server refuses to start
+    # without a URL that logs in as it. A script rather than `psql`, which this image does not have.
+    command:
+      - sh
+      - -ec
+      - bun scripts/migrate.ts && bun scripts/role-writer-password.ts
+    environment:
+      # The owner, and only here, which is legitimate and the one place it is. `0054_app_role.sql`
+      # creates the role the server runs as, 0109 the role writer, and the step above sets that one's
+      # password; creating a role or setting a password is not something a data privilege can do.
+      # The server and the worker connect as `xiongbao_app` instead (below, and `.env.example`),
+      # because a superuser is not bound by row-level security and tenant isolation would silently
+      # collapse to the application layer alone.
+      DATABASE_URL: postgres://xiongbao:xiongbao@postgres:5432/xiongbao
+      # Letters and digits only, since it goes into a SQL literal. The default is public, like every
+      # password in this file, and the server refuses it under NODE_ENV=production; set your own and
+      # the server's `ROLE_WRITER_DATABASE_URL` below follows it.
+      ROLE_WRITER_PASSWORD: ${ROLE_WRITER_PASSWORD:-xiongbao}
+      # The server's own key, the same one as below: the v0.2.16 migration rekeys the credentials an
+      # earlier release sealed (kid k1) with it, in the migration's own transaction. Read only when
+      # there is such a credential; a database without one migrates without it.
+      KEY_ENCRYPTION_KEY: ${KEY_ENCRYPTION_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - data
+
+  # XiongBao itself, the API and the app it serves, as an installed XiongBao runs it.
+  #
+  # BEHIND A PROFILE, BECAUSE A DEVELOPER'S SERVER IS ON THE HOST. `scripts/start.sh` runs the server
+  # and the worker as host processes for hot reload, names the services it wants from this file, and
+  # owns port 3001 while it does. Without the profile, a plain `docker compose up -d` would start a
+  # second server beside that one, fighting it for the port and the routines. Naming `server` on the
+  # command line still starts it, profile or not, which is how an installed XiongBao asks for it.
+  #
+  # The image `migrate` runs, because it is one image: the API, the built app at `APP_DIST_DIR`, and
+  # the worker below. A machine with that image needs Docker and nothing else, which is the point.
+  server:
+    profiles: ["xiongbao"]
+    # Same build arguments for every user of this image. No empty runtime override masks its
+    # baked identity when a release image is pulled instead of built locally.
+    build: *server-build
+    # See migrate above for what pull_policy decides, and why an installed XiongBao overrides the
+    # `build` section away rather than trusting it.
+    image: ${SERVER_IMAGE:-xiongbao-server:latest}
+    pull_policy: ${IMAGE_PULL_POLICY:-build}
+    # The settings a host server reads with `--env-file=../.env`, so the two run the same deployment.
+    # Optional, because `docker compose config` and a first start both come before anything wrote it.
+    #
+    # Everything in `environment:` below wins over this file. That is what lets the addresses there
+    # name services on this network: the file says `127.0.0.1`, which inside this container is the
+    # container.
+    env_file:
+      - path: ./.env
+        required: false
+    environment:
+      # Both names, because `.env` carries `SERVER_PORT` for the host port, and the server refuses to
+      # start when the two disagree (`serverPort` in server/src/config.ts). Inside this container it
+      # is always 3001; the host port is the mapping's business, below.
+      PORT: "3001"
+      SERVER_PORT: "3001"
+      # The content origin: the pages an employee builds are served from this second port, never from
+      # the application's, so a page cannot run as the signed-in app. Always 3773 inside the container;
+      # the host port is the mapping's business, below. Remove this line to turn the feature off.
+      XIONGBAO_CONTENT_PORT: "3773"
+      # Not production, as a host server is not. The image says production, and in production the
+      # server refuses `AGENT_COMPUTER_ALLOW_PRIVATE_HOSTS`, which a local XiongBao needs: its
+      # supervisor, computers and Bots are all at private addresses, on purpose. Empty rather than
+      # `development`, because unset is what a host server has, and libraries that look at this
+      # treat the two alike.
+      NODE_ENV: ""
+      # Every address below names a service on this network rather than the loopback port the host
+      # server reaches it on.
+      #
+      # The application role, not the owner: the server refuses a connection row-level security
+      # does not bind (its tenant isolation preflight), and the owner is a superuser. The password
+      # is 0054's public default, as in `.env.example`; with a changed one, override this.
+      DATABASE_URL: postgres://xiongbao_app:xiongbao@postgres:5432/xiongbao
+      # The one login allowed to write identity roles (migration 0109); the server refuses to start
+      # without it. Its password is the one `migrate` installs above.
+      ROLE_WRITER_DATABASE_URL: postgres://xiongbao_role_writer:${ROLE_WRITER_PASSWORD:-xiongbao}@postgres:5432/xiongbao
+      AGENT_COMPUTER_URL: http://agent-computer:4100
+      # Per-Bot computers too, which is not automatic: the supervisor publishes each on a loopback
+      # port unless `COMPUTER_NETWORK` names this project's `default` network, and a loopback port on
+      # the host is not one this container can open. Whoever starts this service sets that as well.
+      #
+      # `-` and not `:-`: unset is the supervisor, as it always was, and set empty is no supervisor,
+      # which is how the desktop app runs the personal edition on its one computer.
+      COMPUTER_SUPERVISOR_URL: ${COMPUTER_SUPERVISOR_CONTAINER_URL-http://supervisor:4300}
+      # The managed Bot by name, when the deployment has one. `:+` keeps an empty setting empty, which
+      # is how a deployment without that Bot says so: the package drops its row while this is blank.
+      MANAGED_AGENT_AG_UI_URL: ${MANAGED_AGENT_AG_UI_URL:+http://agent-langgraph:4201/ag-ui}
+      # These three have a container address only the deployment knows, so they take the shape
+      # `OPENAI_CONTAINER_BASE_URL` already has on the Bots below: the container's own address when
+      # one is given, and otherwise the deployment's, which for anything not on this machine is
+      # already right. The picked harness's path, a model endpoint on the host, and Intelligence.
+      PICKED_HARNESS_URL: ${PICKED_HARNESS_CONTAINER_URL:-${PICKED_HARNESS_URL:-}}
+      OPENAI_BASE_URL: ${OPENAI_CONTAINER_BASE_URL:-${OPENAI_BASE_URL:-}}
+      INTELLIGENCE_API_URL: ${INTELLIGENCE_CONTAINER_API_URL:-${INTELLIGENCE_API_URL:-}}
+      INTELLIGENCE_GATEWAY_WS_URL: ${INTELLIGENCE_CONTAINER_GATEWAY_WS_URL:-${INTELLIGENCE_GATEWAY_WS_URL:-}}
+      # The browser opens the gateway too, at the address the server gives it in `/info`, and the
+      # browser is on the host. So it gets the deployment's own address, the one a host server would
+      # have used, whatever this container uses itself.
+      INTELLIGENCE_BROWSER_GATEWAY_WS_URL: ${INTELLIGENCE_GATEWAY_WS_URL:-}
+      # The name this container reaches the person's machine by, which the desktop app writes. With
+      # it, an agent a person registers on their own loopback (`http://127.0.0.1:8765/ag-ui`) is
+      # dialled there rather than at this container. A container name only, so a host server reading
+      # the same `.env` never translates its own loopback.
+      XIONGBAO_THIS_MACHINE_HOST: ${XIONGBAO_THIS_MACHINE_CONTAINER_HOST:-}
+      # The deployment's secrets, from the environment Compose runs in and then from `.env`, which
+      # Compose reads for these `${...}` and the host server reads for itself. The desktop app keeps
+      # them out of that file and hands them to Compose in its environment, so they reach this
+      # container only by being named here. The defaults are the ones every other service in this
+      # file and `scripts/start.sh` agree on, except the worker secret's, which has none.
+      AGENT_TOOL_TOKEN: ${AGENT_TOOL_TOKEN:-}
+      COMPUTER_TOKEN: ${COMPUTER_TOKEN:-xiongbao-dev-computer-token}
+      KEY_ENCRYPTION_KEY: ${KEY_ENCRYPTION_KEY:-}
+      MANAGED_AGENT_TOKEN: ${MANAGED_AGENT_TOKEN:-}
+      SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:-xiongbao-dev-supervisor-token}
+      # No default: the development value `scripts/start.sh` falls back to is public, and this
+      # endpoint fires routines. See the worker below for why this is empty rather than `:?`.
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET:-}
+      INTELLIGENCE_API_KEY: ${INTELLIGENCE_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      # The desktop's host-access broker proves itself with this. Minted per start and given to the
+      # server alone, so it is named here and nowhere else in this file.
+      XIONGBAO_DESKTOP_HOST_TOKEN: ${XIONGBAO_DESKTOP_HOST_TOKEN:-}
+      # The app broker's settings. A Composio key the desktop provisioned at sign-in lives
+      # in its protected store, never in `.env`, so it reaches this container only by being named
+      # here. A key the person put in `.env` wins and arrives the same way.
+      COMPOSIO_API_KEY: ${COMPOSIO_API_KEY:-}
+      # A Google or xAI sign-in, which the server reads and renews itself. The file is on the host,
+      # at `.xiongbao/model-oauth.json` beside this one, and reaches the container through the mount
+      # below, so a host path here becomes the mount's. Empty stays empty: no sign-in, no file.
+      XIONGBAO_MODEL_OAUTH_FILE: ${XIONGBAO_MODEL_OAUTH_FILE:+/xiongbao/model-oauth.json}
+      # The secret local Intelligence's Learning agent sends when it asks the person's Claude or
+      # ChatGPT plan for a step (server/src/learning/model-endpoint.ts). The desktop app mints it
+      # once per installation and gives it to this service and that agent alone.
+      XIONGBAO_LEARNING_MODEL_TOKEN: ${LEARNING_MODEL_TOKEN:-}
+      # 员工的联网搜索（web_search）：默认用下面自带的 `searxng` 服务。
+      XIONGBAO_SEARCH_PROVIDER: ${XIONGBAO_SEARCH_PROVIDER:-searxng}
+      XIONGBAO_SEARCH_URL: ${XIONGBAO_SEARCH_CONTAINER_URL:-http://searxng:8080}
+      # 渲染 JS 和深度爬取（web_fetch 的 render_js、web_crawl）：默认指向下面的 `crawl4ai` 服务（`crawl`
+      # profile，按需打开）。它没起或没设令牌时，员工退回进程内的抓取，照样能用。
+      XIONGBAO_CRAWL_URL: ${XIONGBAO_CRAWL_CONTAINER_URL:-http://crawl4ai:11235}
+      XIONGBAO_CRAWL_TOKEN: ${XIONGBAO_CRAWL_TOKEN:-}
+    # Who the server runs as. The image's own user by default. On Linux the desktop names the host's,
+    # because the sign-in file below is the host user's and readable by nobody else, and a bind mount
+    # there keeps the host's numbers; Docker Desktop's file sharing on macOS and Windows does not.
+    # Under rootless Podman on Linux it names container root, which that user namespace maps to the
+    # host user; any other uid there is one of their subordinate ids and cannot read the file.
+    user: "${XIONGBAO_SERVER_USER:-1001:1001}"
+    volumes:
+      # The directory, not the file: the server renews the token by writing a sibling and renaming it
+      # over the original, which a single-file mount cannot take. Not created here, because Docker
+      # would create it as root on Linux and the desktop could then not write its sign-in into it;
+      # whoever starts this service makes it first. scripts/start.sh moves an older folder into place once
+      # (scripts/update-local.ts adoptLegacyLocalState).
+      - type: bind
+        source: ./.xiongbao
+        target: /xiongbao
+        bind:
+          create_host_path: false
+    ports:
+      # Two host ports, one process. The app's is the address a window is given: the server serves
+      # the built app itself, so that one port reaches both halves on one origin. The server's is
+      # where everything else on the host already calls it, the desktop app's host-access broker
+      # among them. Loopback, for the reason every other port here is.
+      - "127.0.0.1:${APP_PORT:-3010}:3001"
+      - "[::1]:${APP_PORT:-3010}:3001"
+      - "127.0.0.1:${SERVER_PORT:-3001}:3001"
+      - "[::1]:${SERVER_PORT:-3001}:3001"
+      # The content origin (XIONGBAO_CONTENT_PORT above), on loopback like the rest. A deployment that
+      # people reach over the network must change the binding to an address they can route to
+      # (`0.0.0.0:`, or the host's own) AND open this port, 3773/TCP, in its firewall or security
+      # group: a link to a page is built on the host name the person used plus this port.
+      - "127.0.0.1:${XIONGBAO_CONTENT_HOST_PORT:-3773}:3773"
+      - "[::1]:${XIONGBAO_CONTENT_HOST_PORT:-3773}:3773"
+    # For whatever stays on the host and is addressed as such: a model endpoint on this machine, and
+    # anything else the Bots below already reach the same way. The desktop app sets
+    # `XIONGBAO_HOST_GATEWAY` under rootless Podman on Linux, where `host-gateway` is not this
+    # machine's loopback and the address it gives is.
+    extra_hosts:
+      - "host.docker.internal:${XIONGBAO_HOST_GATEWAY:-host-gateway}"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    # Docker's default is 10 seconds before SIGKILL. The server's own shutdown gives a WeChat turn
+    # already running 7 seconds to finish (`WECHAT_SHUTDOWN_GRACE_MS`), then closes everything else;
+    # 30 seconds covers both. `docker rm -f` skips all of it: see docs/deployment-xiongbao.md §6.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e \"const r = await fetch('http://127.0.0.1:3001/health'); process.exit(r.ok ? 0 : 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # Both: `data` for the database, `default` for the Bots, the computers and the supervisor. This is
+    # the one service the note on `networks:` at the end of this file says may sit on both.
+    networks:
+      - data
+      - default
+
+  # The routines worker, from the same image: the server's own sweep in a loop. See
+  # `worker/src/index.ts` for why a local deployment has this rather than a CronJob.
+  worker:
+    profiles: ["xiongbao"]
+    build: *server-build
+    image: ${SERVER_IMAGE:-xiongbao-server:latest}
+    pull_policy: ${IMAGE_PULL_POLICY:-build}
+    command: ["bun", "../worker/src/index.ts"]
+    # Its three settings and nothing else. It is handed no `.env`: it does not read the deployment's
+    # configuration, and the less this process holds, the less a mistake in it can spend.
+    environment:
+      # The application role, as the server's. The worker writes run rows, the queue and the
+      # routines' clocks through this pool, and runs the server's tenant isolation preflight before
+      # its first tick: the image says NODE_ENV=production, so a superuser here is refused.
+      DATABASE_URL: postgres://xiongbao_app:xiongbao@postgres:5432/xiongbao
+      SERVER_INTERNAL_URL: http://server:3001
+      # REQUIRED, AND NO DEFAULT. The value `scripts/start.sh` falls back to is printed in this
+      # repository, and whoever holds it can hand the server a routine run to fire. Generate one
+      # (`openssl rand -hex 32`) and give it to Compose in the environment or in `.env`; the server
+      # and this worker read the same variable. Unset, this worker refuses to start and says so
+      # (`worker/src/env.ts`), and the server's endpoint refuses every caller.
+      #
+      # Empty rather than `${WORKER_SHARED_SECRET:?...}`, deliberately: Compose interpolates the
+      # whole file before it looks at profiles or at the services named, so a `:?` here would make
+      # every command fail without it, `docker compose up -d postgres` from `scripts/start.sh`,
+      # `ps`, `logs` and `down` (`scripts/stop.sh`) included, and so would every status call the
+      # desktop shell makes with no secrets in hand. Its refusal belongs to the process that needs
+      # the secret.
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      server:
+        condition: service_started
+    restart: unless-stopped
+    # `data` only. It reaches the database there, and the server, which is on it too. Nothing a Bot
+    # can reach can reach this.
+    networks:
+      - data
+
+  # 员工联网搜索（web_search）用的元搜索：SearXNG，自建、免费、不要 key（AGPL-3.0，作为独立服务运行，不链接
+  # 进本仓库的代码）。镜像钉精确版本；设置在 docker/searxng/settings.yml（打开 json 格式、选国内外都可能
+  # 可用的引擎、超时和引擎出错后的退避）。
+  #
+  # 没有 profile：它很轻，`docker compose up -d searxng` 或者起 `server` 时一并点名即可。只发布到本机回环，
+  # 给在宿主机上跑的开发服务器用（XIONGBAO_SEARCH_URL=http://127.0.0.1:8888）；容器里的服务器按服务名找它。
+  #
+  # 密钥：SEARXNG_SECRET 没给就在每次启动时随机生成。它只用来签偏好 cookie，服务器调用 JSON 接口用不到，
+  # 所以每次不同也无妨；settings.yml 里留着 SearXNG 认作「没改过」的占位值，万一生成失败它会拒绝启动。
+  searxng:
+    image: searxng/searxng:2026.11.2-cccbc9e15
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - export SEARXNG_SECRET="$${SEARXNG_SECRET:-$$(head -c 24 /dev/urandom | base64 | tr -dc a-zA-Z0-9)}"; exec /usr/local/searxng/entrypoint.sh
+    environment:
+      SEARXNG_SECRET: ${XIONGBAO_SEARXNG_SECRET:-}
+      # 设置文件是只读挂进去的，不让入口脚本去改它的属主。
+      FORCE_OWNERSHIP: "false"
+    volumes:
+      - ./docker/searxng/settings.yml:/etc/searxng/settings.yml:ro
+    ports:
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
+      - "[::1]:${SEARXNG_PORT:-8888}:8080"
+
+  # 渲染 JS、深度爬取（web_fetch 的 render_js、web_crawl）用的爬虫服务：Crawl4AI（Apache-2.0）。镜像钉精确版本。
+  #
+  # 在 `crawl` profile 后面：镜像有几个 GB，还要一个无头 Chromium，不是每个部署都要。打开：设好
+  # XIONGBAO_CRAWL_TOKEN（`openssl rand -hex 32`），再 `docker compose --profile crawl up -d crawl4ai`。
+  # 没有令牌时 Crawl4AI 只绑容器自己的回环、服务器连不上，员工退回进程内的简易抓取。
+  #
+  # 不让它被用来打内网：服务器只把校验过的公网地址交给它（server/src/web/），它交回的页面再按地址校验一遍；
+  # 爬取中途发现的链接由它自己请求，它自带出站校验（经本容器内的固定解析代理，非公网地址一律拦，含重定向
+  # 的每一跳），这里显式关掉放行内网的开关。它和 searxng 一样在 `default` 网络上，不在数据库所在的 `data` 上。
+  crawl4ai:
+    profiles: ["crawl"]
+    image: unclecode/crawl4ai:0.9.5
+    restart: unless-stopped
+    shm_size: "1g"
+    environment:
+      CRAWL4AI_API_TOKEN: ${XIONGBAO_CRAWL_TOKEN:-}
+      # web_crawl 要用深度爬取；页数、深度、总时长它自己还按 config.yml 的 limits 再夹一次。
+      CRAWL4AI_ALLOW_DEEP_CRAWL: "true"
+      CRAWL4AI_ALLOW_INTERNAL_URLS: "false"
+    ports:
+      - "127.0.0.1:${CRAWL4AI_PORT:-11235}:11235"
+      - "[::1]:${CRAWL4AI_PORT:-11235}:11235"
+
+  # The Bot's computer is long-lived so browser sessions remain signed in across turns.
+  #
+  # This computer, and the supervisor chain below, are the server-side computer: a development and
+  # demo fallback (F6). The API server on the host uses them with TENANT_RUNTIME=cloud, which is its
+  # default under `bun run dev`. Under NODE_ENV=production an unset TENANT_RUNTIME means `device`
+  # (the tenant's paired machine), so a production server meant to act on these sets
+  # TENANT_RUNTIME=cloud explicitly.
+  agent-computer:
+    build:
+      context: .
+      dockerfile: agent-computer/Dockerfile
+    # Tagged explicitly because the supervisor starts one computer per Bot from this image by name,
+    # and a Compose-derived name would change with the project.
+    image: ${COMPUTER_IMAGE:-xiongbao-agent-computer:latest}
+    pull_policy: ${IMAGE_PULL_POLICY:-build}
+    # A Bot's shell runs `ping`, which needs raw ICMP sockets. Docker grants NET_RAW by default and
+    # Podman does not, so without this ping fails with "Operation not permitted" on Podman (the
+    # Desktop's engine on Windows), even as root. Asked for here so both engines give the same.
+    cap_add:
+      - NET_RAW
+    ports:
+      # Loopback only. This process drives a browser holding real logins; COMPUTER_TOKEN is the
+      # request control, and loopback keeps the surface off routed networks.
+      - "127.0.0.1:${COMPUTER_PORT:-4100}:4100"
+      - "[::1]:${COMPUTER_PORT:-4100}:4100"
+    # Per-Bot egress, in a file of its own because the names are not knowable here.
+    #
+    # `EGRESS_PROXY_<BOT>` is derived from the Bot's id, so there is no fixed list to write out the
+    # way COMPUTER_TOKEN is. Not `.env`: that holds the deployment's secrets, and this container
+    # drives a browser and runs a Bot's shell, so it is given what it needs and not the rest.
+    # Optional, because going out directly is the ordinary case and must still start.
+    env_file:
+      - path: ./egress.env
+        required: false
+    environment:
+      # The secret every caller must present. The container refuses to start without it.
+      #
+      # The default matches the one scripts/start.sh applies when .env leaves this blank, which
+      # .env.example does. Without it the two paths disagree: the script exports a value and brings
+      # the stack up working, while a plain `docker compose up -d` -- which this project's own
+      # shutdown notes tell you to use -- hands the container an empty string instead. Reaches only
+      # a loopback-bound port; a deployment sets a real value in .env.
+      COMPUTER_TOKEN: ${COMPUTER_TOKEN:-xiongbao-dev-computer-token}
+      # Headed by default: full Chromium on the container's own X server, behind the same streamed
+      # screen, which bot checks such as Cloudflare's challenge far less than headless. `headless`
+      # still chooses headless, for a smaller footprint where the sites a Bot uses do not mind.
+      COMPUTER_BROWSER_MODE: ${COMPUTER_BROWSER_MODE:-headed}
+      # How many Bots may hold a running browser at once, and how long an untouched one is kept.
+      # A few hundred MB each, so on a deployment with many Bots these are the difference between
+      # a container that holds steady and one that is killed for memory. Defaults are 8 and 30
+      # minutes; closing a browser costs only a relaunch, because the profile is on the volume below.
+      COMPUTER_MAX_BROWSERS: ${COMPUTER_MAX_BROWSERS:-}
+      COMPUTER_BROWSER_IDLE_MS: ${COMPUTER_BROWSER_IDLE_MS:-}
+      # At what share of the container's memory it starts closing browsers nobody is using, least
+      # recently used first, down to ten points under (default 85), and how long a Bot's background
+      # tab may sit untouched (default ten minutes). A container with no --memory is measured against
+      # the machine's memory. 0 switches either off.
+      COMPUTER_MEMORY_HIGH_PERCENT: ${COMPUTER_MEMORY_HIGH_PERCENT:-}
+      COMPUTER_TAB_IDLE_MS: ${COMPUTER_TAB_IDLE_MS:-}
+      # Every Bot without a computer of its own reaches this one, so each gets its own folder of
+      # files and its shell starts there. The supervisor's per-Bot computers do not need it.
+      COMPUTER_SEPARATE_WORKSPACES: "on"
+      # Set by scripts/start.sh in the personal edition, where every Bot on this computer is the one
+      # person's: whose computer this is. Empty everywhere else, where the Bots here may be anybody's.
+      COMPUTER_PERSON_ID: ${COMPUTER_PERSON_ID:-}
+      # The edition, read beside it.
+      XIONGBAO_EDITION: ${XIONGBAO_EDITION:-}
+    volumes:
+      - agent-workspace:/workspace
+      # Chromium's user-data directory is volume-backed so logins survive container restarts.
+      - agent-profiles:/profiles
+    # Gives Chromium time to flush its profile after SIGTERM before Docker sends SIGKILL.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e \"await fetch('http://localhost:4100/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Bot identity is attested by SPIRE when these optional services run.
+  #
+  # SPIRE issues each computer an SVID based on the container labels set by the supervisor. A
+  # computer cannot claim another Bot's identity, and an unregistered container receives no identity.
+  #
+  # Optional. Without these two services the product runs without workload identity and reports that
+  # state explicitly.
+  # Fresh named volumes arrive owned by root, while SPIRE runs as uid 1000. This one-shot service
+  # assigns ownership without running the CA or agent as root.
+  spire-init:
+    image: busybox:1.37
+    command: ["sh", "-c", "chown -R 1000:1000 /server /agent"]
+    user: "0:0"
+    volumes:
+      - spire-server-data:/server
+      - spire-agent-data:/agent
+
+  spire-server:
+    image: ghcr.io/spiffe/spire-server:1.15.1
+    depends_on:
+      spire-init:
+        condition: service_completed_successfully
+    command: ["-config", "/opt/spire/conf/server.conf"]
+    volumes:
+      - ./spire/server.conf:/opt/spire/conf/server.conf:ro
+      # Mounted at the directory the image already owns so SPIRE can create its datastore as uid 1000.
+      - spire-server-data:/opt/spire/data
+      - spire-server-socket:/tmp/spire-server/private
+    healthcheck:
+      test: ["CMD", "/opt/spire/bin/spire-server", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  spire-agent:
+    image: ghcr.io/spiffe/spire-agent:1.15.1
+    command: ["-config", "/opt/spire/conf/agent.conf", "-joinToken", "${SPIRE_JOIN_TOKEN:-xiongbao-dev-token}"]
+    # The agent must see the caller's process to map the Workload API peer to a Docker container. The
+    # host PID namespace is required because the attestor reads the peer cgroup from that pid.
+    pid: host
+    depends_on:
+      spire-server:
+        condition: service_healthy
+      spire-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./spire/agent.conf:/opt/spire/conf/agent.conf:ro
+      - spire-agent-socket:/tmp/spire-agent/public
+      - spire-agent-data:/opt/spire/data
+      # Read-only, and only so the docker workload attestor can see which container is asking.
+      - ${ENGINE_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+
+  # One computer per Bot.
+  #
+  # Each Bot gets a container with its own files, browser session and processes. The Docker socket is
+  # root-equivalent on the host, so only the supervisor holds it and only exposes Bot-level verbs.
+  # The SPIRE agent mounts the socket read-only to attest workloads and creates nothing.
+  supervisor:
+    build:
+      context: .
+      dockerfile: supervisor/Dockerfile
+    # Published by a release; see migrate above for what pull_policy decides.
+    image: ${SUPERVISOR_IMAGE:-xiongbao-supervisor:latest}
+    pull_policy: ${IMAGE_PULL_POLICY:-build}
+    # The same file, because this process does not read these itself: it forwards every EGRESS_PROXY
+    # key out of its own environment into each computer it creates, so it has to be given them first.
+    env_file:
+      - path: ./egress.env
+        required: false
+    environment:
+      PORT: "4300"
+      # Shared with the API server. The Bot-level verb set is the boundary; this token keeps other
+      # services on the network from calling those verbs.
+      # Defaulted for the same reason as agent-computer's above: so `docker compose up -d` by hand
+      # configures the same stack scripts/start.sh does, rather than a silently unauthenticated one.
+      SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:-xiongbao-dev-supervisor-token}
+      # Never handed to a computer as it is. Each computer this creates is given a token of its own,
+      # derived from this and whose computer it is, and the server derives the same one to call it
+      # (shared/computer-token.ts), so a Bot that reads its own computer's token opens no other.
+      COMPUTER_TOKEN: ${COMPUTER_TOKEN:-xiongbao-dev-computer-token}
+      # Forwarded into every per-Bot computer the supervisor creates. Headed, as above.
+      COMPUTER_BROWSER_MODE: ${COMPUTER_BROWSER_MODE:-headed}
+      COMPUTER_IMAGE: ${COMPUTER_IMAGE:-xiongbao-agent-computer:latest}
+      # Which deployment the computers it creates belong to, so two stacks on one Docker host never
+      # derive the same container and volume names for the same Bot. Unset, the supervisor settles it
+      # from the host: the product's name, or on a host upgraded from before v0.2.16 whose computers are
+      # all under the default of then, that one (supervisor/src/names.ts namespaceForHost).
+      COMPUTER_NAMESPACE: ${COMPUTER_NAMESPACE:-}
+      # Empty by default because the API server runs on the host in local development and reaches
+      # computers by published loopback ports. Deployments running the server inside this network set
+      # the network name so computers publish no host ports.
+      COMPUTER_NETWORK: ${COMPUTER_NETWORK:-}
+      # Set to runsc to run every computer under gVisor, when the host has it. Left unset each
+      # computer is an ordinary container and shares the host kernel.
+      COMPUTER_RUNTIME: ${COMPUTER_RUNTIME:-}
+      # Identity, when SPIRE is part of this deployment. The supervisor registers an entry per Bot
+      # and mounts the agent's socket into that Bot's computer so it can fetch its own SVID.
+      SPIRE_SOCKET: /tmp/spire-server/private/api.sock
+      SPIRE_TRUST_DOMAIN: xiongbao.local
+      SPIRE_AGENT_ID: spiffe://xiongbao.local/spire/agent/join_token/${SPIRE_JOIN_TOKEN:-xiongbao-dev-token}
+      SPIRE_AGENT_SOCKET_VOLUME: ${COMPOSE_PROJECT_NAME:-xiongbao}_spire-agent-socket
+    ports:
+      # For the server on the host to ask for a Bot's computer.
+      #
+      # Loopback only, like the computer's own port and for a stronger version of the same reason.
+      # This process holds the Docker socket, so reaching it is root on the host through four verbs,
+      # and SUPERVISOR_TOKEN is a shared secret rather than a network boundary. Published without an
+      # interface in front of it this answered every address the host has.
+      #
+      # A deployment running the server inside this network does not use this mapping at all: it sets
+      # COMPUTER_NETWORK and reaches the supervisor as `supervisor:4300`, which is unaffected because
+      # the process still listens on every interface inside its own container.
+      - "127.0.0.1:${SUPERVISOR_PORT:-4500}:4300"
+      - "[::1]:${SUPERVISOR_PORT:-4500}:4300"
+    volumes:
+      # Read-only because this service only ever needs to ask; it is still root-equivalent, which is
+      # the whole reason nothing else here gets it.
+      #
+      # The source is a setting because the default is wrong on one of the engines this runs on.
+      # Docker puts its socket at this path, and so does Podman on macOS, where `podman machine`
+      # symlinks it to the rootless socket inside the virtual machine. Rootless Podman on Linux does
+      # not: the path is either absent or, with podman-docker installed, a symlink to
+      # /run/podman/podman.sock, which is the *rootful* socket and is not the one running. The
+      # supervisor then holds a dead socket and reports that it cannot reach Docker. Point
+      # ENGINE_SOCKET at $XDG_RUNTIME_DIR/podman/podman.sock there.
+      - ${ENGINE_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      # To register an entry per Bot as each computer is created.
+      - spire-server-socket:/tmp/spire-server/private
+    security_opt:
+      # The engine socket carries an SELinux label this container is not allowed to read.
+      - label=disable
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e \"await fetch('http://localhost:4300/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # The built-in Bot is an AG-UI endpoint registered the same way as a customer-provided Bot.
+  agent-bot:
+    build:
+      context: .
+      dockerfile: agent-bot/Dockerfile
+    # Published by a release; see migrate above for what pull_policy decides.
+    image: ${BOT_IMAGE:-xiongbao-agent-bot:latest}
+    pull_policy: ${IMAGE_PULL_POLICY:-build}
+    ports:
+      # Loopback, not every interface. The token is the boundary; this means an attacker needs to be
+      # on the machine before they can even try it. Nothing legitimate reaches a Bot from another
+      # host: the server calls it over localhost, and other containers use the compose network.
+      - "127.0.0.1:${BOT_PORT:-4200}:4200"
+      - "[::1]:${BOT_PORT:-4200}:4200"
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      # Server sends this on every call to the managed Bot. It refuses to start without it.
+      MANAGED_AGENT_TOKEN: ${MANAGED_AGENT_TOKEN:-}
+      # Unset means OpenAI. Set, it is any endpoint speaking the same API, and BOT_MODEL is sent
+      # to it verbatim.
+      OPENAI_BASE_URL: ${OPENAI_CONTAINER_BASE_URL:-${OPENAI_BASE_URL:-}}
+      # gpt-5.5, not the deployment default: this Bot writes /v1/chat/completions by hand, and
+      # gpt-5.6-* rejects function tools there unless reasoning is turned off. Its own variable, so
+      # a BOT_MODEL set for the framework Bot cannot silently take its tools away.
+      BOT_MODEL: ${AGENT_BOT_MODEL:-gpt-5.5}
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e \"await fetch('http://localhost:4200/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # The harness somebody picked during setup, whichever one it is.
+  #
+  # ONE SERVICE RATHER THAN TWELVE, because a picked harness is a choice and not twelve branches in
+  # this file. The image and the port come from `.env`, which the shell writes from the pick, and
+  # both are facts about the image: each harness fixes its own port in its own Dockerfile.
+  #
+  # Behind a profile so a deployment that has picked nothing does not try to start it. Without that
+  # an unset `PICKED_HARNESS_IMAGE` becomes a request to pull the empty string, which fails the
+  # whole `compose up` rather than the one service nobody asked for.
+  #
+  # No `build:`, so `pull_policy` cannot be `build` here as it is elsewhere: this image is only ever
+  # published, never built from this tree.
+  agent-harness:
+    profiles: ["harness"]
+    image: ${PICKED_HARNESS_IMAGE:-}
+    pull_policy: missing
+    ports:
+      # Loopback, and on the image's own port on both sides. The server is a host process, so it
+      # reaches this the same way it reaches agent-bot: over the published port, not the compose
+      # network.
+      - "127.0.0.1:${PICKED_HARNESS_PORT:-4202}:${PICKED_HARNESS_PORT:-4202}"
+      - "[::1]:${PICKED_HARNESS_PORT:-4202}:${PICKED_HARNESS_PORT:-4202}"
+    environment:
+      # Every harness refuses without this; it is what makes the endpoint the server's alone.
+      MANAGED_AGENT_TOKEN: ${MANAGED_AGENT_TOKEN:-}
+      # Deployment-owned tools use the same signed callback as agent-langgraph.
+      XIONGBAO_TOOL_URL: ${XIONGBAO_TOOL_URL:-http://host.docker.internal:3001/api/agent-tools/call}
+      AGENT_TOOL_TOKEN: ${AGENT_TOOL_TOKEN:-}
+      # Whichever the model screen chose. A harness reads the one its provider needs and ignores the
+      # rest, and the ones the choice did not imply are written empty rather than left stale: see
+      # `ModelCredential`.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_CONTAINER_BASE_URL:-${OPENAI_BASE_URL:-}}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GOOGLE_GENERATIVE_AI_BASE_URL: ${GOOGLE_GENERATIVE_AI_BASE_URL:-}
+      BOT_PROVIDER: ${BOT_PROVIDER:-openai}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      # A path into the mount below, set only when a ChatGPT plan was signed in to. The file is
+      # there either way; this variable is what tells the harness to read it.
+      CHATGPT_AUTH_FILE: ${CHATGPT_AUTH_FILE:-}
+      # Empty when nobody named one, never a stand-in that looks like a choice. The server sends the
+      # model on every run (`forwardedProps.xiongbaoModel`): the one named here when the credential
+      # lists it, otherwise the middle of the provider's line. A stand-in here was how a ChatGPT
+      # plan ran gpt-5.5, which it refuses.
+      BOT_MODEL: ${BOT_MODEL:-}
+    extra_hosts:
+      - "host.docker.internal:${XIONGBAO_HOST_GATEWAY:-host-gateway}"
+    volumes:
+      # A bind mount, not a named volume, and read-write on purpose. The signed-in plan's access
+      # token expires within the hour and the harness renews it, so the renewal has to land back on
+      # this machine or every restart would replay a refresh token that had already been spent.
+      #
+      # The provider writes by atomically replacing the file with a sibling temporary file, so the
+      # mount has to be the containing directory rather than the file mount point.
+      - ./.langchain:/root/.langchain
+
+  # The same Bot behavior on a framework, exposed as another AG-UI endpoint and registry row.
+  agent-langgraph:
+    build:
+      context: .
+      dockerfile: agent-langgraph/Dockerfile
+    # Published by a release; see migrate above for what pull_policy decides.
+    image: ${LANGGRAPH_IMAGE:-xiongbao-agent-langgraph:latest}
+    pull_policy: ${IMAGE_PULL_POLICY:-build}
+    ports:
+      # Loopback, for the same reason as agent-bot above.
+      - "127.0.0.1:${LANGGRAPH_PORT:-4201}:4201"
+      - "[::1]:${LANGGRAPH_PORT:-4201}:4201"
+    environment:
+      # The selected provider reads its own key. Models requiring the Responses API use
+      # BOT_RESPONSES_API instead of changing the streaming loop here.
+      BOT_PROVIDER: ${BOT_PROVIDER:-openai}
+      # Same server-to-Bot request boundary as agent-bot above.
+      MANAGED_AGENT_TOKEN: ${MANAGED_AGENT_TOKEN:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_CONTAINER_BASE_URL:-${OPENAI_BASE_URL:-}}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GOOGLE_GENERATIVE_AI_BASE_URL: ${GOOGLE_GENERATIVE_AI_BASE_URL:-}
+      # Unset, this Bot takes the spec file's row for its model rather than this line
+      # substituting gpt-5.5 whatever BOT_PROVIDER named — a provider other than OpenAI was
+      # handed that substitute and then failed at its own vendor on it. The file's OpenAI row is
+      # the same gpt-5.5 as before, so an OpenAI deployment answers on the model it always did;
+      # BOT_MODEL still wins when it is set, and a 5.6 tier named there switches the Responses
+      # API on by itself below.
+      BOT_MODEL: ${BOT_MODEL:-}
+      BOT_RESPONSES_API: ${BOT_RESPONSES_API:-false}
+      # How hard it thinks, on a model that reasons. Empty leaves the provider's own default.
+      BOT_REASONING_EFFORT: ${BOT_REASONING_EFFORT:-}
+      # Where this Bot runs a tool: back through the deployment that granted it, never at the vendor.
+      # `host.docker.internal` because the API server runs on the host, not in this network.
+      #
+      # Left as the default even though `server` above is now in this file, because the default is
+      # what `scripts/start.sh` relies on and that server is on the host. A deployment that starts
+      # `server` sets this to `http://server:3001/api/agent-tools/call`, for every Bot at once.
+      XIONGBAO_TOOL_URL: ${XIONGBAO_TOOL_URL:-http://host.docker.internal:3001/api/agent-tools/call}
+      AGENT_TOOL_TOKEN: ${AGENT_TOOL_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:${XIONGBAO_HOST_GATEWAY:-host-gateway}"
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e \"await fetch('http://localhost:4201/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  # The database and the services that reach it by name. Nothing a Bot can reach is on it.
+  #
+  # `server` is on both this and `default`, which is the one place the two are meant to meet.
+  data:
+  # Everything else, which is where `default` already put it. Named here only so that adding a
+  # service without a `networks:` key keeps landing beside the Bots rather than beside the database.
+  default:
+
+volumes:
+  postgres-data:
+  agent-workspace:
+  spire-server-data:
+  spire-server-socket:
+  spire-agent-socket:
+  spire-agent-data:
+  agent-profiles:

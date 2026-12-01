@@ -1,0 +1,828 @@
+# XiongBao, on any Kubernetes cluster.
+#
+# THE DEFAULTS ARE WHAT A PLAIN CLUSTER CAN DO. Every place the clouds genuinely differ is a value,
+# and its default is whatever a self-hosted cluster with no cloud features does: the cluster's own
+# default StorageClass, no RuntimeClass, a plain Kubernetes Secret, bundled PostgreSQL, an Ingress.
+# A deployment on EKS, GKE or AKS turns things on; a self-hosted one changes nothing and still works.
+# There is no cloud branching anywhere in the templates, and there should never be: a chart that only
+# installs cleanly on a managed cluster has failed the thing this repository is for.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/canquedehuiyi-cpu/xiongbaowork
+  # Empty means the chart's appVersion prefixed with `v` (the form published tags take), so an
+  # upgrade of the chart moves the image with it. A value set here is used verbatim.
+  tag: ""
+  # The image digest, `sha256:` and 64 hex characters, from the release's `container-images.json`.
+  # Set, the image becomes `repository:tag@digest` and Kubernetes pulls exactly those bytes, which is
+  # how docs/releasing.md says to deploy: a tag can be moved, a digest cannot. The tag stays in the
+  # reference for whoever reads it. Empty pulls by tag alone, as before.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+server:
+  replicaCount: 2
+  # Two by default because horizontal is the point. Everything that has to survive a replica is in
+  # PostgreSQL, and one replica hides every bug that is not.
+
+  # THE BROWSER IS NOT IN THIS POD. The image runs a Bot's computer beside the API for the
+  # one-container case; a replica of the API must not carry one, because a browser is a few hundred
+  # megabytes holding one Bot's logins, and scaling the API would scale those with it.
+  embeddedComputer: false
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+
+  # Off by default. Turn it on and set the metric you actually want to scale on.
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+    maxUnavailable: null
+
+  # Spread replicas so a node or zone going away does not take the deployment with it. Soft by
+  # default: a single-node cluster still schedules, which is what a first `helm install` runs on.
+  topologySpreadConstraints: []
+  podAntiAffinity: soft
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  podLabels: {}
+
+  service:
+    type: ClusterIP
+    port: 3001
+    annotations: {}
+    # WHO MAY REACH IT, when the type is LoadBalancer. Empty means everybody, which is what a cloud
+    # load balancer does by default and almost never what somebody wants for an internal tool. Narrow
+    # it to the addresses your people come from. Not every cloud honours this on every load balancer
+    # type, so treat it as one layer rather than the only one.
+    loadBalancerSourceRanges: []
+
+  # Probes hit the API's own health route.
+  livenessProbe:
+    initialDelaySeconds: 20
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 6
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  startupProbe:
+    periodSeconds: 5
+    failureThreshold: 60
+
+serviceAccount:
+  create: true
+  name: ""
+  # ONE MAP, THREE CLOUDS. IRSA on EKS, Workload Identity on GKE and on AKS are all annotations on a
+  # ServiceAccount, so this covers every one of them and the chart needs no idea which it is on.
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>
+  #   iam.gke.io/gcp-service-account: <name>@<project>.iam.gserviceaccount.com
+  #   azure.workload.identity/client-id: <client-id>
+  annotations: {}
+  automountServiceAccountToken: false
+
+# The database migrations, run as a Job. A pre-install and pre-upgrade hook, so a rollout never puts a
+# new replica in front of a schema it has not seen; on a first install with the bundled database it is
+# an ordinary Job instead, created beside the database it then waits for.
+#
+# NOTHING THAT READS THE DATABASE STARTS BEFORE THEY HAVE RUN. The API server and each scheduled Job
+# carry a `wait-for-database` init container that holds them until the database accepts their own
+# connection and holds every migration in their image, and whose log names the one it is waiting for.
+# Switched off here, the migrations are yours to run (`bun scripts/migrate.ts` from /app/server in this
+# image, with the same DATABASE_URL), and those workloads wait for you to have run them.
+migrations:
+  enabled: true
+  backoffLimit: 3
+  # How long this Job waits for the database to accept connections before giving up. On a first
+  # install with the bundled database it starts before the database does.
+  waitForDatabaseSeconds: 300
+  # A ceiling on the whole Job, so a migration that hangs fails the release rather than holding it.
+  # Also how long the API server waits for the migrations before its `wait-for-database` gives up and
+  # the pod restarts it, so the server never stops waiting on a Job that may still be working.
+  activeDeadlineSeconds: 900
+  # Kept on failure so somebody can read why. Helm deletes it before the next run.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+# What XiongBao needs to run. Anything secret belongs in `secrets` below, never here.
+config:
+  # Where people reach this deployment. Sets the OAuth callback and the trusted origin.
+  publicUrl: ""
+  # Web Bot Auth: every request a Bot's browser makes is signed as coming from this deployment, and
+  # the public key is published at `<publicUrl>/.well-known/http-message-signatures-directory`, so a
+  # site behind Cloudflare that allows signed agents lets the Bot through instead of challenging it.
+  # Off unless "on": signing announces the deployment's URL to every site a Bot visits. "on" needs an
+  # https `publicUrl` (verifiers fetch the key from it) and earns nothing until the deployment is
+  # registered with Cloudflare, a manual step described in the chart README. The key is derived from
+  # `secrets.keyEncryptionKey` unless `secrets.webBotAuthKey` gives one.
+  webBotAuth: ""
+  # Administrators by email address, comma-separated. Required unless singleUser is on.
+  initialAdminEmails: ""
+  # Email domains admitted at sign-in, comma-separated. Empty admits everybody, which is what the
+  # providers below already do on their own: the Entra tenant is `common` unless you set it, which
+  # is any Microsoft account including personal ones, and Okta has no equivalent setting.
+  #
+  # A filter, not a boundary. It is checked against the address the provider returns, and XiongBao
+  # does not require a verified one, so the server REFUSES this combined with an Entra tenant of
+  # `common`: there the address is written by the tenant signing in. Set `auth.microsoft.tenantId`.
+  #
+  # Matched exactly, no wildcards: `example.com` admits neither `sub.example.com` nor
+  # `evil-example.com`. Name every domain your staff use.
+  allowedEmailDomains: ""
+  # Every request is one fixed administrator. Local trials only; the deployment refuses to start
+  # with no identity provider unless this says somebody meant it.
+  singleUser: false
+
+  # How people sign in. One of these, or `singleUser` above, and nothing else will do: the server
+  # refuses to start rather than serve a deployment where every visitor is an administrator.
+  #
+  # Client secrets go under `secrets` below. Only the public halves belong here.
+  auth:
+    google:
+      clientId: ""
+    microsoft:
+      clientId: ""
+      # `common` is Microsoft's own default and admits personal accounts as well as work ones. A
+      # company that means "our staff" puts its directory GUID here.
+      tenantId: ""
+    okta:
+      clientId: ""
+      issuer: ""
+  tenantPackageDir: /app/examples/xiongbao
+
+  # Where a coworker's actions are carried out (TENANT_RUNTIME).
+  #
+  #   device  The tenant's own paired machine, over the runner's outbound websocket. An action waits
+  #           for a paired machine that is away, and is REFUSED, never run in the cluster, when the
+  #           tenant has none. The default, because the server-side computer is a development and
+  #           demo fallback.
+  #   cloud   The computer `computers` below runs. Set this to keep Bots acting on it, as every
+  #           release of this chart before the default changed did.
+  #
+  # Under `device` the computers below still answer lifecycle questions (status, stop, reset), but
+  # no action is sent to them.
+  tenantRuntime: device
+
+  # The provider the Bots run on, the model they answer on, and the endpoint each provider is called
+  # at, for a deployment that brings an Anthropic key or a model router rather than an OpenAI key.
+  # Each empty is unset, which is not the same as blank: the tenant package's own provider
+  # (`model.yaml`) stands, the model list picks the default model, and each provider is called at its
+  # own API.
+  model:
+    # `openai` or `anthropic` (BOT_PROVIDER). Overrides the tenant package's provider.
+    provider: ""
+    # The model the Bots answer on when nobody has picked one (BOT_MODEL), as the provider or router
+    # names it: `claude-sonnet-5-5`, or a router's `openai/gpt-5.5`. While the credential's model list
+    # has it, it is the deployment's default; one the list lacks gives way to the middle of the
+    # provider's current line, which is also what empty gives. People still pick another under the
+    # message box. See docs/configuration.md, "The model list".
+    name: ""
+    # Any endpoint speaking the OpenAI API, such as a router or gateway in front of it
+    # (OPENAI_BASE_URL). The key in `secrets.modelApiKey` is the one sent to it.
+    openaiBaseUrl: ""
+    # The same for the Anthropic API (ANTHROPIC_BASE_URL), with `secrets.anthropicApiKey`.
+    anthropicBaseUrl: ""
+
+  # Memory sources and background research, on by default for each person and Bot (XiongBao turns
+  # them on when a person talks to a Bot, and never back on once the person turns one off or removes
+  # it). false stops new defaults for the whole deployment; existing settings are left as they are.
+  memory:
+    sourceDefaults: true
+    researchDefaults: true
+  # How far one Bot may hand work to another.
+  #
+  # A Bot addressing another is a grant an administrator makes, and these are the ceilings on what
+  # that grant can cost. Both are deliberately mean: a hop is a whole agent turn at the other end,
+  # several Bots asked in one turn cost several full runs rather than a fraction each, and with
+  # `computers.mode: sandbox` a hop to a Bot whose browser is asleep also pays a pod resume. A chatty
+  # Bot fanning out to four others wakes four machines.
+  #
+  # `maxDepth: 0` switches the capability off entirely: no Bot is offered the tool and the delivery
+  # loop does not run.
+  handoff:
+    maxDepth: 1
+    maxPerRun: 3
+  # Your own Bot, over AG-UI.
+  #
+  # XiongBao is a shell for somebody else's agent, so this is the seam that matters: point it at a
+  # service you run and coworkers created here reach it. Left empty, this deployment has only the
+  # Bots its tenant package declares as built-in, and a package entry whose endpoint resolves to
+  # nothing is dropped rather than registered as a coworker nobody can talk to.
+  #
+  # The address must be reachable from the server pod, so a Service in this cluster is named as
+  # `http://my-agent.my-namespace:8000/ag-ui`, not as localhost.
+  managedAgent:
+    url: ""
+    # The token travels in `secrets.managedAgentToken`. Required whenever a url is set: the server
+    # refuses to start with one and not the other, because an unauthenticated Bot endpoint is an
+    # open door to whatever that Bot can reach.
+
+  # Slack and Microsoft Teams, through the OpenTag pairing.
+  #
+  # `enabled` is the switch, rather than the secret's presence, because a secret held in
+  # `secrets.existingSecret` or a store is not readable at template time. The shared secret travels in
+  # `secrets.opentagSharedSecret`; the server refuses one shorter than 32 characters, and refuses a
+  # `url` or icon template with no secret at all.
+  opentag:
+    enabled: false
+    # OpenTag's base URL, for messages sent when no Slack turn is open. Without it those sends fail
+    # visibly in the outbox and Slack triggers are refused. Must be http(s).
+    url: ""
+    # Optional https PNG URL with `{seed}` or `{agentId}`, used as the Bot's Slack icon.
+    botIconUrlTemplate: ""
+
+  # Text messages, through Twilio. The server takes all four Twilio settings or none, so `enabled`
+  # needs the three below and `secrets.twilioAuthToken`.
+  sms:
+    enabled: false
+    accountSid: ""
+    verifyServiceSid: ""
+    fromNumber: ""
+
+  # Push notifications and sign-in from the native app, through Expo.
+  #
+  # Setting `projectId`, the app's EAS project UUID, switches both on; the server refuses anything
+  # that is not a UUID. `secrets.expoAccessToken` is optional and sent to Expo's push service when set.
+  push:
+    projectId: ""
+
+  # The public origin Twilio calls back on, when it is not `publicUrl`. Twilio signs each request over
+  # the URL it was given, so this has to be the address Twilio was configured with. Must be http(s).
+  deliveryPublicUrl: ""
+
+  # SCIM provisioning at `<publicUrl>/api/auth/scim/v2`.
+  #
+  # `enabled` needs `secrets.scimBearerToken`, the token the directory sends. A second token in
+  # `secrets.scimBearerTokenNext` is accepted beside it, so the directory can move to a new one before
+  # the old one is removed.
+  scim:
+    enabled: false
+    # The name of the directory connection. Empty means the server's default, `directory`.
+    connectionId: ""
+
+  # Inbound email triggers: an SES receipt rule delivering through SNS to
+  # `<publicUrl>/api/events/email/sns`. Both are needed; with either missing the route is not mounted.
+  inboundEmail:
+    # The domain the receipt rule covers, such as `in.example.com`.
+    domain: ""
+    # Comma-separated ARNs of the SNS topics allowed to deliver mail.
+    snsTopicArns: ""
+
+  # Every audit row as an OTLP log record over HTTP, for a SIEM or an OpenTelemetry Collector.
+  #
+  # Setting either endpoint switches export on. Headers, which usually carry a collector's API key,
+  # are secrets: `secrets.otelHeaders` and `secrets.otelLogsHeaders`, as `key=value` pairs separated
+  # by commas. With `networkPolicy.enabled`, a collector inside the cluster has to be named in
+  # `networkPolicy.extraEgress`.
+  otel:
+    # Collector base URL; the server appends `/v1/logs`.
+    endpoint: ""
+    # Where log records go, used exactly as written. Takes precedence over `endpoint`.
+    logsEndpoint: ""
+    # The `service.name` on every record. Empty means the server's default, `xiongbao`.
+    serviceName: ""
+    # Stops export while an endpoint is still set.
+    paused: false
+  logLevel: ""
+  # Free-form additions, for anything this chart has no opinion about.
+  extraEnv: []
+  extraEnvFrom: []
+  # Volumes, and where to mount them, on every pod that loads this deployment's configuration: the
+  # server and the routines and computer-culler CronJobs, the same pods `extraEnv` reaches. The usual
+  # reason is a tenant package of your own, from a ConfigMap, with `tenantPackageDir` pointed at its
+  # mount; every one of those pods reads the package, so mounting it on the server alone is not enough.
+  #
+  #   extraVolumes:
+  #     - name: tenant
+  #       configMap: { name: my-tenant-package }
+  #   extraVolumeMounts:
+  #     - name: tenant
+  #       mountPath: /tenant
+  #       readOnly: true
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# How a Bot gets a computer.
+#
+#   shared    One browser for every Bot, run by this chart. Needs nothing installed in the cluster,
+#             and is what a first install should use. Each person's Bots keep their own logins
+#             and files, but a command one Bot runs can read another's files. For that reason a
+#             person's own XiongBao browser does not run here, and nobody records in a Bot's browser:
+#             the Browser page and the Bot's screen say so.
+#   sandbox   A computer for each person, and for each Isolated Bot, as a `Sandbox` from
+#             kubernetes-sigs/agent-sandbox, suspended when idle and resumed with its logins
+#             intact. Needs that controller in the cluster. Each person's own XiongBao browser gets a
+#             computer of its own the same way.
+#   external  Neither. `url` points at a computer somebody else runs, which is shared like the
+#             first, so it runs no person's browser and records in no Bot's browser either.
+computers:
+  mode: shared
+  # Only for `mode: external`. The other modes derive the address from what they created.
+  url: ""
+  # Never a literal. See `secrets` below.
+  existingTokenSecret: ""
+
+  # gVisor or Kata, where the cluster has one. Unset means an ordinary pod, because the three clouds
+  # do not agree: GKE has managed gVisor, AKS offers Kata and gVisor, and on EKS it is bring your own
+  # node configuration. A chart that assumed a RuntimeClass would fail to install without one.
+  runtimeClassName: ""
+
+  # Who the browser and the Bot's shell run as.
+  #
+  # KUBERNETES ONLY, and that is the scope rather than the whole of the non-root work. The chart runs the
+  # all-in-one image, whose `Dockerfile` creates `pwuser`, chowns `/workspace` and `/profiles` to
+  # it, leaves `/app` root's, and drops to it through s6. A computer pod overrides the command to
+  # run the browser process alone, so it never reaches s6 and ran as uid 0. The Compose and
+  # supervisor paths run `agent-computer/Dockerfile`, which builds no such user and is still uid 0;
+  # that is the rest of that work and is not this.
+  #
+  # WHAT IT BUYS, honestly. It is not a containment boundary against a Bot's own shell: the image
+  # grants `pwuser` passwordless sudo for `xiongbao-apt`, which installs packages by name and refuses
+  # the arguments that make apt-get run a command as root, but a package's own scripts still run as
+  # root and root is one CVE away. gVisor and a computer per Bot remain the actual boundary. What
+  # this does buy is real and separate: the org policies and admission rules that reject uid 0
+  # outright, root-owned data stops accumulating in the volumes, and any bug yielding a constrained
+  # primitive lands as 1001 rather than as root.
+  #
+  # It does NOT move the pod between Pod Security Standards. `runAsNonRoot` is a restricted control
+  # rather than a baseline one, and restricted also wants `allowPrivilegeEscalation: false`,
+  # `capabilities.drop: [ALL]` and a seccomp profile, none of which are set here. Baseline was
+  # already met; restricted still is not.
+  #
+  # 1001, not 1000, because the base is `ubuntu:24.04` and its own `ubuntu` user already holds 1000.
+  # Verified by creating the user the way the Dockerfile does:
+  #   docker run --rm ubuntu:24.04 sh -c 'useradd -m pwuser; id pwuser'  ->  uid=1001(pwuser)
+  #
+  # `fsGroup` is what makes an existing volume usable: it is created root-owned and the kubelet
+  # applies the group on mount. `OnRootMismatch` is not a detail. Unset means `Always`, which walks
+  # every file on EVERY mount, and a real Chromium profile is tens of thousands of small ones: in
+  # `mode: sandbox` that pass would run again on every resume from idle, which is the latency
+  # agent-sandbox exists to avoid. `OnRootMismatch` runs it once, when the root still says root.
+  #
+  # A NOTE ON STORAGE. The kubelet applies fsGroup only where the volume plugin says it can.
+  # The EBS, PD and Azure Disk CSI drivers do. `hostPath` does not, and that is what
+  # rancher/local-path-provisioner hands out by default, which is the default StorageClass on k3s.
+  # There the computer now refuses to start with a message saying so, rather than coming up healthy
+  # with an empty profile.
+  #
+  # Set `computers.podSecurityContext: null` to go back to running as root.
+  #
+  # NOTHING ELSE IS SET HERE ON PURPOSE. A capability drop was proposed and declined,
+  # because gVisor is the sandbox boundary this ships and `apt-get` in a Bot's shell needs CHOWN,
+  # DAC_OVERRIDE, FOWNER, SETUID and SETGID. `allowPrivilegeEscalation: false` is the same question
+  # wearing a different hat: it is `no_new_privs`, which turns off the setuid bit `sudo xiongbao-apt`
+  # depends on. The supervisor path already makes that trade (`docker.ts` sets
+  # `no-new-privileges:true`), and can, because the image it runs installs no sudo at all. Add
+  # either here if your deployment wants it and your Bots never install packages.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    fsGroup: 1001
+    fsGroupChangePolicy: OnRootMismatch
+
+  # How many browsers one computer holds at once, and how long an untouched one is kept. Empty means
+  # the process default, which is a handful and thirty minutes.
+  maxBrowsers: ""
+  browserIdleMs: ""
+  # At what share of the pod's memory limit the computer starts closing browsers nobody is using,
+  # least recently used first, down to ten points under it. Measured as the kubelet measures it (the
+  # working set), before each launch and once a minute: it stops idle browsers filling the pod one
+  # launch at a time, and a page that grows between two checks can still run the pod out of memory.
+  # Empty means 85; 0 switches it off.
+  memoryHighPercent: ""
+  # How long a Bot's background tab (one it left behind, such as the page a sign-in popup opened from)
+  # is kept untouched before it is closed. The page the Bot is on is never closed. Empty means ten
+  # minutes; 0 keeps them.
+  tabIdleMs: ""
+
+  # Which Chromium a Bot's computer runs. `headed` is full Chromium drawing to the pod's own X server
+  # (Xvfb, started by the computer), behind the same streamed screen: it is what sites see from a
+  # person's browser, and Cloudflare's bot check challenges it far less than headless Chromium. Costs
+  # a little more memory and CPU than `headless`, which is still available.
+  browserMode: headed
+
+  # A residential or ISP proxy for every Bot's outbound traffic. OFF BY DEFAULT, and an operator's
+  # choice to make knowingly: through one, a Bot's traffic leaves from an address a consumer ISP owns,
+  # so a site sees what looks like a person at home rather than a datacenter. That is the point (a
+  # datacenter address is the other thing bot checks key on) and also the thing to be comfortable
+  # with. The credentialed URL (`http://user:password@gateway.provider.example:8000`) is a secret:
+  # `secrets.egressProxyUrl`, or a key in a Secret of your own. It reaches every computer as
+  # `EGRESS_PROXY_DEFAULT`, behind the egress filter, so the network policy still decides what a Bot
+  # may reach. With `networkPolicy.enabled`, also name the proxy in
+  # `networkPolicy.computerExtraEgress`. One Bot's own proxy is still `EGRESS_PROXY_<BOT>` in
+  # `extraEnv` below.
+  egressProxy:
+    enabled: false
+    # Empty uses the chart's Secret (`secrets.egressProxyUrl`).
+    existingSecret: ""
+    existingSecretKey: egress-proxy-url
+
+  persistence:
+    # EMPTY MEANS THE CLUSTER'S DEFAULT CLASS. Naming `gp3` or `pd-balanced` is how a chart stops
+    # installing on a bare-metal cluster. Note that the ordinary block volume on every cloud is
+    # zonal, so a computer is pinned to the zone its profile was created in.
+    storageClass: ""
+    profilesSize: 10Gi
+    workspaceSize: 10Gi
+    # What happens to a Bot's logins when the release is deleted. `Retain` keeps them, which is the
+    # safe default; `Delete` is for a trial you want to leave no trace of.
+    whenDeleted: Retain
+
+  # SIZED FOR A PERSON, NOT A BOT. A computer is one person's and runs a browser for each of their
+  # Bots in use at once, up to `maxBrowsers` (8 when empty), closing each after `browserIdleMs`
+  # untouched (30 minutes when empty). Chromium is roughly 200-500MB per browser (a little more
+  # headed, plus a few MB for Xvfb) and up to 2GB with real pages open. Running out of memory takes
+  # down every one of that person's browsers at once, so size the limit to `maxBrowsers` times what
+  # one browser takes on your Bots' sites, plus headroom; on a small node, lower `maxBrowsers` (the
+  # least recently used browser closes first) rather than the limit.
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      memory: 8Gi
+
+  nodeSelector: {}
+  tolerations: []
+  # Free-form additions, and where a Bot's outbound address is set. `EGRESS_PROXY_DEFAULT` covers
+  # every Bot and `EGRESS_PROXY_<BOT>` names one, upper-cased with anything unusual replaced, so
+  # `sales-bot` reads `EGRESS_PROXY_SALES_BOT`. Both reach the computer whichever mode it runs in.
+  # With `networkPolicy.enabled` the proxy also has to be named in
+  # `networkPolicy.computerExtraEgress`, or the computer cannot reach it.
+  extraEnv: []
+
+  # `mode: sandbox` only. Where the per-Bot computers are created and what may create them.
+  sandbox:
+    # Refuse to install when the cluster has no Sandbox CRD, rather than succeeding and failing at
+    # the first browser action. Turn it off only where the CRD arrives after this chart does, such as
+    # a GitOps run that applies both together.
+    requireController: true
+    namespace: ""
+    # Pre-warmed sandboxes, so a Bot's first action after lunch does not wait for Chromium to boot.
+    #
+    # Not usable yet, and the chart refuses to render with it on. A Bot reaches a warm sandbox by
+    # claiming it, and nothing in the server creates a SandboxClaim: `locate` posts a new Sandbox and
+    # waits for it, pool or no pool. Left here, with the template and the RBAC beside it, because the
+    # missing half is the claim rather than any of this.
+    warmPool:
+      enabled: false
+      replicas: 2
+    # Suspend a computer nobody has used for this long. The Sandbox CRD has an absolute expiry, which
+    # is not the same question, so the culler below asks this one.
+    idleAfter: 30m
+    culler:
+      # A ceiling on one sweep. `concurrencyPolicy: Forbid` means a sweep that hangs holds the lock
+      # for ever and culling stops silently, which is the failure this feature exists to prevent.
+      # Waiting for the database, when a run fires before it can serve one, takes at most three
+      # quarters of it.
+      activeDeadlineSeconds: 600
+      enabled: true
+      schedule: "*/5 * * * *"
+
+# Standing instructions a Bot runs on a schedule. The sweep offers due routines to the shared work
+# queue and hands each firing to the API server, which runs the turn as the person who scheduled it.
+routines:
+  # ON BY DEFAULT, because every Bot can be asked for a routine, and with no sweep it is stored,
+  # scheduled and shown with a next run time, and never runs. The sweep presents a secret the API
+  # server checks; nobody has to make one. A key you hold wins (`worker-shared-secret` in your store
+  # or in `secrets.existingSecret`), then `secrets.workerSharedSecret`, and otherwise the chart
+  # generates one into `<release>-worker-secret` and keeps it across upgrades.
+  enabled: true
+  # Pause new scheduled runs during an operator-controlled maintenance window. Existing Jobs
+  # retain their lease/timeout behavior; suspension does not cancel work already in flight.
+  suspend: false
+  # Inside the 15-minute floor the tools enforce, so a firing waits at most one tick.
+  schedule: "*/5 * * * *"
+
+# Deleting attachments somebody staged and then never sent. `attachedAt` stays null until an
+# attachment is actually sent, and the upload endpoint counts exactly those null rows against two
+# separate caps: eight per composer session, which is the per-message limit the composer's own screen
+# enforces, and 32 per PERSON across every channel and every session at once, which is the one that
+# makes this sweep load-bearing.
+#
+# The second cap is why never running this is worse than growth. The per-session eight is counted
+# over a bucket the client names in its own request, so a new tab is a new bucket and it bounds a
+# client that plays along and nothing else. The per-person 32 is not: it is every unsent row that
+# person holds anywhere, and the refusal they see on the 33rd file tells them anything still unsent
+# is cleared within a day, which is a promise made on this sweep's behalf. With the sweep off, a
+# changed mind is a permanent dead end naming files that are no longer on anybody's screen, and
+# anybody who reaches 32 can attach nothing, in any channel, for good.
+attachments:
+  culler:
+    # On by default, like `routines` above: this needs nothing but the database, which every
+    # deployment already has, so there is no failure mode where enabling it does more harm than the
+    # rows it was written to remove. Nothing but the database is meant literally: the script reads
+    # `DATABASE_URL` and no other variable, which is why this CronJob carries no secret at all.
+    enabled: true
+    # Hourly, not the five-minute schedule the other two CronJobs use: nothing here is time-sensitive
+    # the way a due routine or an idle browser is.
+    schedule: "0 * * * *"
+    # How long a staged attachment is kept before the sweep deletes it. Matches the script's own
+    # fallback, so leaving this out and never running the CronJob behave alike.
+    #
+    # A fraction is a fraction of an hour: `0.5` is thirty minutes. Be sure that is what you want —
+    # this deletes files a person picked in the composer and has not sent, and a window shorter than
+    # somebody's train of thought deletes one out from under them while the tab is still open.
+    olderThanHours: 24
+    # A ceiling on one sweep, because `concurrencyPolicy: Forbid` turns a hung one into a permanent
+    # stop. A deployment arriving with a large backlog does not need it raised: the sweep deletes in
+    # bounded batches, each its own transaction, so a run stopped at the ceiling keeps what it
+    # committed and the next one carries on from there. Raising it drains that backlog in fewer runs.
+    # Waiting for the database, when a run fires before it can serve one, takes at most three quarters
+    # of it.
+    activeDeadlineSeconds: 300
+
+database:
+  # Used when `postgresql.enabled` is false. A URL, or a secret holding one.
+  #
+  # PUT `?sslmode=require` ON IT. Every managed database refuses an unencrypted connection: RDS has
+  # `rds.force_ssl` on by default, and Cloud SQL and Azure Database do the same. Without it the
+  # migration fails with `no pg_hba.conf entry for host ... no encryption`, which names the host and
+  # the user and not the actual problem.
+  #
+  #   postgres://user:password@host:5432/xiongbao?sslmode=require
+  #
+  # Keep it in a Secret rather than here: `url` is readable by anybody who can read the release.
+  #
+  # NOT A SUPERUSER, AND NOT `BYPASSRLS`. The migrations Job and the API both use this URL, and the
+  # API refuses to start on a role row-level security does not bind (XIONGBAO_RLS_ENFORCE, unset,
+  # means refuse in production; it used to mean warn). A managed database's administrative role is
+  # neither, so RDS, Cloud SQL and Azure are unaffected. A self-hosted server's superuser is: give
+  # the URL a non-superuser owner, or set `config.extraEnv: [{name: XIONGBAO_RLS_ENFORCE, value:
+  # warn}]` and accept that isolation rests on the application. See README, Upgrades.
+  url: ""
+  existingSecret: ""
+  existingSecretKey: "database-url"
+  # THE SECOND URL: the role writer. The API refuses to start without ROLE_WRITER_DATABASE_URL
+  # ("ROLE_WRITER_DATABASE_URL is required"), because `xiongbao_role_writer` (migration 0109) is the
+  # only login allowed to write identity roles, and the API role above may only read them. Two URLs,
+  # two roles, two passwords, as in the delivery manual's external-database section:
+  #
+  #   url:           postgres://xiongbao_app:<password>@host:5432/xiongbao?sslmode=require
+  #   roleWriterUrl: postgres://xiongbao_role_writer:<other password>@host:5432/xiongbao?sslmode=require
+  #
+  # Set both roles' passwords yourself after the first migration (the migration's are public).
+  # Only the API server reads it; the migrations Job and the sweeps do not get it. With the bundled
+  # database the chart makes this role's password itself (see templates/database-roles-secret.yaml).
+  #
+  # With `existingSecret`, the role-writer URL is read from the same Secret under
+  # `roleWriterExistingSecretKey`, so a Secret made for this chart carries both keys. Name another
+  # Secret with `roleWriterExistingSecret`, or put the URL here as `roleWriterUrl` (readable by
+  # anybody who can read the release, like `url`). Not used with the bundled database.
+  roleWriterUrl: ""
+  roleWriterExistingSecret: ""
+  roleWriterExistingSecretKey: "role-writer-database-url"
+  # THE MIGRATION URL: the database OWNER, used by the migrations Job only and never by the API.
+  # The API's role (`url` above, xiongbao_app) cannot run migrations: the grants and roles they make
+  # are the owner's. Inline as `migrationUrl` (required with an inline `url`), or with
+  # `existingSecret` under `migrationExistingSecretKey` in the same Secret. A Secret without that key
+  # still upgrades: the Job logs that it is migrating with `database-url` as it used to, which works
+  # only when that URL is itself the owner's.
+  migrationUrl: ""
+  migrationExistingSecretKey: "migration-database-url"
+  # BUNDLED DATABASE ONLY: the role writer's password. Empty, the chart generates one and reads it
+  # back from the cluster on each upgrade. A tool that renders without cluster access (GitOps,
+  # `helm template`) cannot read it back and generates a new one every render, which also rolls the
+  # API pods each sync: SET ONE HERE (alphanumeric, e.g. `openssl rand -hex 24`), or name a Secret
+  # you manage with `roleWriterPasswordExistingSecret` (key `roleWriterPasswordExistingSecretKey`).
+  roleWriterPassword: ""
+  roleWriterPasswordExistingSecret: ""
+  roleWriterPasswordExistingSecretKey: "role-writer-password"
+
+# The bundled database. Off by default in favour of a managed one.
+# The bundled database.
+#
+# NOT PRODUCTION-GRADE, AND OFF FOR THAT REASON. A database on a pod is a database that goes away
+# when the pod does: a rollout, a node drain or an evicted pod is a restart, and while the volume
+# survives, nothing about this shape gives you backups, failover, point-in-time recovery or a
+# connection that outlives the release. It exists so somebody can try XiongBao in one command.
+#
+# A REAL DEPLOYMENT POINTS `database` ABOVE AT A MANAGED DATABASE: RDS, Cloud SQL, Azure Database, or
+# your own server.
+postgresql:
+  enabled: false
+  auth:
+    # THE SUPERUSER, DELIBERATELY, AND ONLY FOR THIS BUNDLED DATABASE.
+    #
+    # The baseline migration creates the two application roles and grants them their rights, which
+    # takes a role allowed to create roles. An ordinary role fails the install at the first migration
+    # with "permission denied to create role", which reads like a broken chart rather than a privilege.
+    #
+    # This is the shape `docker-compose.yml` already ships, where the app user is the cluster
+    # superuser, and it is safe for the same reason: this database exists for this release alone and
+    # nothing else can reach it.
+    #
+    # IT IS ALSO A ROLE ROW-LEVEL SECURITY DOES NOT BIND, and the API refuses it in production, so
+    # the chart refuses to render until `config.extraEnv` names XIONGBAO_RLS_ENFORCE. See README.
+    #
+    # A MANAGED DATABASE IS NOT THIS. On RDS, Cloud SQL or Azure there is no superuser to hand out,
+    # so migrate as the administrative role the provider gives you (it can create roles).
+    username: postgres
+    # Read once, when the volume is empty: PostgreSQL creates the database under this name and never
+    # changes it. A release installed before v0.2.17 has the database under the former default, and
+    # must keep that name here on every upgrade (the chart refuses an upgrade that changes it; README,
+    # Upgrades). `xiongbao` is for new installs.
+    database: xiongbao
+    # OPTIONAL. Left empty, this chart generates one into the Secret below, once, reads it back on
+    # every upgrade and keeps it on uninstall, because PostgreSQL takes its password at first boot
+    # only and the volume outlives the release. Set it to choose the password yourself.
+    password: ""
+    # The Secret the database reads its password from (key `postgres-password`). By default it is the
+    # one this chart writes, under the name the subchart would have given its own. Name a Secret you
+    # made instead and the chart writes none. Empty hands the password back to the subchart, which
+    # then needs `password` above.
+    existingSecret: "{{ .Release.Name }}-postgresql"
+  image:
+    # Bitnami moved its unsupported images to this frozen mirror. Nothing new lands here, so the tag
+    # is named rather than inherited from the subchart: with it inherited, bumping the subchart
+    # silently asks for an image the mirror does not have, and the chart still renders perfectly.
+    repository: bitnamilegacy/postgresql
+    tag: 17.6.0-debian-12-r4
+  primary:
+    # PINNED, BECAUSE THE SHIPPED DEFAULT ADMITS EVERYTHING.
+    #
+    # The subchart renders its NetworkPolicy whether or not this chart's own is enabled, and with
+    # `allowExternal: true` its ingress rule carries no `from` at all: any pod in any namespace may
+    # open 5432. That includes a Bot's computer, the one pod running a browser on pages a person
+    # named and a shell on commands a model chose. Compose has kept the database off the Bot's
+    # network since the beginning; this is the same boundary in the other deployment's words.
+    #
+    # With this off, the database admits pods labelled `<release>-postgresql-client`, which the API
+    # server carries and nothing else does.
+    networkPolicy:
+      allowExternal: false
+      allowExternalEgress: false
+    persistence:
+      enabled: true
+      # EMPTY MEANS THE CLUSTER'S DEFAULT CLASS, and that is deliberate. Naming `gp3` or
+      # `pd-balanced` here is exactly how a chart stops installing on somebody's bare-metal cluster.
+      storageClass: ""
+      size: 20Gi
+
+# Secrets, without picking a vendor.
+#
+# A plain Kubernetes Secret is the default because that is what a self-hosted cluster has.
+# `externalSecrets` turns the same fields into an ExternalSecret instead, so Secrets Manager, Secret
+# Manager and Key Vault are a values block rather than three code paths.
+secrets:
+  # Point at a Secret you made yourself, and the chart creates none.
+  existingSecret: ""
+  # Created by the chart when `existingSecret` is empty. Pass with --set-string or a values file that
+  # is not in version control; `KEY_ENCRYPTION_KEY` and the model credential are the two that matter
+  # and neither should ever be a literal in a file anybody commits.
+  #
+  # The key the credential vault is encrypted with. With the bundled database (`postgresql.enabled`)
+  # it is optional: the chart generates one, reads it back on every upgrade and keeps it on uninstall,
+  # and it lives and dies with the database it unlocks, both in this namespace.
+  #
+  # REQUIRED WITH A DATABASE OF YOUR OWN. That database outlives this namespace, and a generated key
+  # does not: delete the namespace and reinstall, and every credential stored in the database is
+  # encrypted with a key nobody has any more. So it is a key you hold. Generate one with:
+  # openssl rand -base64 32
+  keyEncryptionKey: ""
+  betterAuthSecret: ""
+  # The model credentials, both optional to the chart and at least one needed by the Bots. The OpenAI
+  # key reaches the server as OPENAI_API_KEY (Secret key `model-api-key`), the Anthropic key as
+  # ANTHROPIC_API_KEY (`anthropic-api-key`). Which one a Bot spends is the tenant package's provider,
+  # or `config.model.provider` above: with an Anthropic key alone, set that to `anthropic`.
+  modelApiKey: ""
+  anthropicApiKey: ""
+  # What the API presents to a Bot's computer (`computers.mode` shared or sandbox). With the bundled
+  # database it is optional, generated and kept like `keyEncryptionKey`; with a database of your own,
+  # set one (`openssl rand -hex 32`), or name a Secret in `computers.existingTokenSecret`.
+  computerToken: ""
+  supervisorToken: ""
+  # Optional. One key for the whole deployment, for Composio, the broker holding people's accounts for
+  # a few hundred apps (docs/plugins/composio.md). Passed to the server alone as COMPOSIO_API_KEY.
+  # From a store, name `composio-api-key` in `externalSecrets.data` instead.
+  composioApiKey: ""
+  # Sent to `config.managedAgent.url` on every call. Required when that url is set.
+  managedAgentToken: ""
+  # Optional. What the routines CronJob presents to the API server to be recognised as the worker
+  # rather than as an unauthenticated caller. Empty, the chart generates one and keeps it (see
+  # `routines` above). Set it when something outside this chart fires routines too, or when the chart
+  # is rendered by a tool that cannot read the cluster (Argo CD's `helm template`), where a generated
+  # value would change on every render.
+  workerSharedSecret: ""
+  # The client secret for whichever provider is configured above.
+  googleClientSecret: ""
+  microsoftClientSecret: ""
+  oktaClientSecret: ""
+  # Required when `config.opentag.enabled`. At least 32 characters. Generate one with:
+  # openssl rand -hex 32
+  opentagSharedSecret: ""
+  # Required when `config.sms.enabled`.
+  twilioAuthToken: ""
+  # Optional, with `config.push.projectId`.
+  expoAccessToken: ""
+  # Required when `config.scim.enabled`; the next one is optional, for rotation.
+  scimBearerToken: ""
+  scimBearerTokenNext: ""
+  # Optional, with `config.otel`. Headers for the logs endpoint, and the general ones used when the
+  # logs ones are unset.
+  otelLogsHeaders: ""
+  otelHeaders: ""
+  # Optional, with `config.webBotAuth`. An Ed25519 private key as a JSON Web Key, to sign with instead
+  # of the one derived from `keyEncryptionKey`. Read from key `web-bot-auth-key` of whichever Secret
+  # this chart uses, when present.
+  webBotAuthKey: ""
+  # Required when `computers.egressProxy.enabled` and no `existingSecret` is named there.
+  egressProxyUrl: ""
+
+externalSecrets:
+  enabled: false
+  # Whatever your cluster's ClusterSecretStore or SecretStore is called. Backend-agnostic on purpose.
+  secretStoreRef:
+    name: ""
+    kind: ClusterSecretStore
+  refreshInterval: 1h
+  # remoteRef keys, one per secret this chart reads.
+  data: []
+
+ingress:
+  enabled: false
+  # The controller differs on every cluster and always will, so this is a value with no default.
+  className: ""
+  annotations: {}
+  hosts:
+    - host: xiongbao.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# Gateway API, as an alternative rather than a replacement. Plenty of self-hosted clusters still run
+# an Ingress controller, so both are here and neither is assumed.
+httpRoute:
+  enabled: false
+  parentRefs: []
+  hostnames: []
+
+networkPolicy:
+  enabled: false
+  # Where the API may reach out to. A deployment with a managed database adds its CIDR here.
+  #
+  # It already reaches HTTP and HTTPS everywhere outside the cluster's private ranges, because that
+  # is where sign-in, the model provider and the Bots are. This is for anything on the private side.
+  extraEgress: []
+  extraIngress: []
+  # `computers.mode: sandbox` only. The service range the Kubernetes API server answers on, so the
+  # rule that lets the API ask for a Bot's computer can name it.
+  #
+  # REQUIRED once `enabled` is true and `computers.mode` is sandbox, and empty here because the range
+  # is the cluster's rather than the release's, so there is nothing this chart could put in its place.
+  # `kubectl get svc kubernetes -o jsonpath='{.spec.clusterIP}'` shows which one yours is on; on EKS
+  # it is usually 172.20.0.0/16, on GKE and kubeadm 10.96.0.0/12.
+  #
+  # Empty USED to mean unscoped, and unscoped was not a looser version of this rule — it was the
+  # absence of one. An egress rule with ports and no `to` matches every destination in Kubernetes, so
+  # the default granted 443 and 6443 to all of `10/8`, `172.16/12`, `192.168/16` and `169.254/16`,
+  # which are the four ranges the rule beside it exists to cut out. It is refused rather than skipped
+  # because skipping it is an outage nobody is told about: on a cluster that enforces policy the API
+  # server can no longer ask for a computer and every Bot action fails. A `helm upgrade` that stops
+  # here has changed nothing in the cluster; set this and run it again.
+  kubernetesApiCidr: ""
+  # Where a Bot's computer may reach beyond the public internet. A deployment whose Bots must reach
+  # an internal site adds it here, one address at a time, rather than reopening the private ranges.
+  computerExtraEgress: []
+  # Extra egress for the culler. Empty falls back to `extraEgress`, where an external database is
+  # already named; set it to give the culler a narrower list.
+  cullerExtraEgress: []
+  # The same, for the routines sweep.
+  routinesExtraEgress: []
+  # The same, for the attachments culler.
+  attachmentsCullerExtraEgress: []
+
+podSecurityContext:
+  runAsNonRoot: false
+  fsGroup: null
+securityContext: {}
+
+# Applied to every pod this chart creates.
+commonLabels: {}
+commonAnnotations: {}

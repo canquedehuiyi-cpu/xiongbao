@@ -1,0 +1,1128 @@
+import { beforeAll, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parse } from "yaml";
+
+function composeFile() {
+  return readFileSync(
+    join(import.meta.dir, "..", "docker-compose.yml"),
+    "utf8",
+  );
+}
+
+/** The file as Compose reads it before interpolation: every `${...}` is still text. */
+function composeServices() {
+  return (
+    parse(composeFile()) as {
+      services: Record<
+        string,
+        {
+          profiles?: string[];
+          image?: string;
+          build?: { context: string; dockerfile: string };
+          command?: string[];
+          env_file?: Array<{ path: string; required: boolean }>;
+          environment?: Record<string, string>;
+          depends_on?: Record<string, { condition: string }>;
+          restart?: string;
+          networks?: string[];
+          user?: string;
+          volumes?: Array<
+            | string
+            | {
+                type: string;
+                source: string;
+                target: string;
+                bind?: { create_host_path?: boolean };
+              }
+          >;
+        }
+      >;
+    }
+  ).services;
+}
+
+function serverDockerfile() {
+  return readFileSync(
+    join(import.meta.dir, "..", "server", "Dockerfile"),
+    "utf8",
+  );
+}
+
+function rootDockerfile() {
+  return readFileSync(join(import.meta.dir, "..", "Dockerfile"), "utf8");
+}
+
+function agentComputerDockerfile() {
+  return readFileSync(
+    join(import.meta.dir, "..", "agent-computer", "Dockerfile"),
+    "utf8",
+  );
+}
+
+function runLangGraphAguiModelProbe(
+  openaiBaseUrl: string | undefined,
+  options: {
+    botProvider?: string;
+    botModel?: string;
+    openaiApiKey?: string;
+  } = {},
+) {
+  const dir = mkdtempSync(join(tmpdir(), "xiongbao-langgraph-agui-"));
+  try {
+    writeFileSync(
+      join(dir, "ag_ui_langgraph.py"),
+      [
+        "class LangGraphAgent:",
+        "    def __init__(self, **kwargs):",
+        "        pass",
+        "",
+        "def add_langgraph_fastapi_endpoint(**kwargs):",
+        "    pass",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "probe.py"),
+      [
+        "import json",
+        "import os",
+        "import sys",
+        "from types import ModuleType",
+        "from ag_ui_langgraph import LangGraphAgent",
+        // This probe tests provider configuration without framework dependencies.
+        // Real tool execution is covered by the Python protocol regressions.
+        "tools = ModuleType('src.tool_runtime')",
+        "tools.ToolAwareAgent = LangGraphAgent",
+        "tools.bind_tools = tools.execute_tools = tools.next_step = lambda *args: None",
+        "tools.billing_refusal = tools.provider_message = tools.provider_refusal = lambda *args, **kwargs: None",
+        "from types import SimpleNamespace",
+        // No run chose a model or effort, so the deployment's own configuration applies.
+        "tools.current_tools = lambda: SimpleNamespace(model='', effort='')",
+        "tools.model_messages = lambda messages: messages",
+        "sys.modules['src.tool_runtime'] = tools",
+        "from src import main",
+        "chosen = main._model()",
+        "print(json.dumps({'base_url': os.environ.get('OPENAI_BASE_URL'), **chosen}))",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(dir, "langchain"), { recursive: true });
+    writeFileSync(
+      join(dir, "langchain", "chat_models.py"),
+      [
+        "def init_chat_model(model, *, model_provider=None):",
+        "    return {'model': model, 'model_provider': model_provider}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(dir, "langchain", "__init__.py"), "");
+    mkdirSync(join(dir, "fastapi"), { recursive: true });
+    writeFileSync(
+      join(dir, "fastapi", "__init__.py"),
+      [
+        "class FastAPI:",
+        "    def middleware(self, *_args, **_kwargs):",
+        "        def decorator(fn):",
+        "            return fn",
+        "        return decorator",
+        "    def get(self, *_args, **_kwargs):",
+        "        def decorator(fn):",
+        "            return fn",
+        "        return decorator",
+        "",
+        "class Request:",
+        "    pass",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "fastapi", "responses.py"),
+      [
+        "class JSONResponse:",
+        "    def __init__(self, *args, **kwargs):",
+        "        self.args = args",
+        "        self.kwargs = kwargs",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(dir, "langgraph", "checkpoint"), { recursive: true });
+    writeFileSync(
+      join(dir, "langgraph", "graph.py"),
+      [
+        "START = 'start'",
+        "END = 'end'",
+        "MessagesState = dict",
+        "class StateGraph:",
+        "    def __init__(self, *_args, **_kwargs):",
+        "        pass",
+        "    def add_node(self, *_args, **_kwargs):",
+        "        pass",
+        "    def add_edge(self, *_args, **_kwargs):",
+        "        pass",
+        "    def add_conditional_edges(self, *_args, **_kwargs):",
+        "        pass",
+        "    def compile(self, **_kwargs):",
+        "        return object()",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(dir, "langgraph", "__init__.py"), "");
+    writeFileSync(join(dir, "langgraph", "checkpoint", "__init__.py"), "");
+    writeFileSync(
+      join(dir, "langgraph", "checkpoint", "memory.py"),
+      ["class MemorySaver:", "    pass", ""].join("\n"),
+    );
+    // The ChatGPT plan's model list (`chatgpt_models`) imports httpx at module level. The probe
+    // only builds a model, so a stand-in is enough, like the packages above.
+    writeFileSync(
+      join(dir, "httpx.py"),
+      [
+        "class AsyncClient:",
+        "    def __init__(self, *_args, **_kwargs):",
+        "        pass",
+        "",
+      ].join("\n"),
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      BOT_MODEL: options.botModel ?? "gpt-test",
+      OPENAI_API_KEY: options.openaiApiKey ?? "sk-test",
+      PYTHONPATH: `${dir}:${join(import.meta.dir, "..", "agent-langgraph-agui")}`,
+    };
+    delete env.CHATGPT_AUTH_FILE;
+    if (options.botProvider !== undefined) {
+      env.BOT_PROVIDER = options.botProvider;
+    } else {
+      delete env.BOT_PROVIDER;
+    }
+    if (openaiBaseUrl === undefined) {
+      delete env.OPENAI_BASE_URL;
+    } else {
+      env.OPENAI_BASE_URL = openaiBaseUrl;
+    }
+    const result: {
+      base_url: string | null;
+      model: string;
+      model_provider: string | null;
+    } = JSON.parse(
+      execFileSync("python3", [join(dir, "probe.py")], {
+        env,
+        encoding: "utf8",
+      }),
+    );
+    return result;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function runComposeConfig(env: Record<string, string>) {
+  const output = execFileSync(
+    "docker",
+    [
+      "compose",
+      "--env-file",
+      "/dev/null",
+      "--profile",
+      "harness",
+      "--profile",
+      "xiongbao",
+      "config",
+      "--format",
+      "json",
+    ],
+    {
+      cwd: join(import.meta.dir, ".."),
+      env: {
+        PATH: process.env.PATH ?? "",
+        PICKED_HARNESS_IMAGE: "xiongbao-agent-langgraph-agui:test",
+        ...env,
+      },
+      encoding: "utf8",
+    },
+  );
+  return JSON.parse(output) as {
+    services: Record<
+      string,
+      {
+        environment: Record<string, string>;
+        extra_hosts?: string[];
+        volumes?: Array<{ type: string; source: string; target: string }>;
+        build?: { args?: Record<string, string> };
+      }
+    >;
+  };
+}
+
+test("ordinary Compose ignores telemetry settings in the host environment", () => {
+  const telemetry = {
+    XIONGBAO_DISTRIBUTION: "desktop",
+    XIONGBAO_VERSION: "1.0.0",
+    XIONGBAO_PLATFORM: "macos",
+    XIONGBAO_ARCH: "aarch64",
+    XIONGBAO_OS_VERSION: "26.0",
+    XIONGBAO_ENGINE: "docker",
+    DO_NOT_TRACK: "1",
+    XIONGBAO_PRODUCT_TELEMETRY: "0",
+  };
+  const services = runComposeConfig(telemetry).services;
+  for (const key of Object.keys(telemetry)) {
+    expect(services.server.environment[key]).toBeUndefined();
+  }
+});
+
+test("leaves optional telemetry settings absent for ordinary Compose startup", () => {
+  const env = runComposeConfig({}).services.server.environment;
+  for (const key of [
+    "XIONGBAO_DISTRIBUTION",
+    "XIONGBAO_PRODUCT_TELEMETRY",
+    "DO_NOT_TRACK",
+  ]) {
+    expect(env[key] ?? undefined).toBeUndefined();
+  }
+});
+
+// `docker compose config` pays a one-off cold start on the first call in a process — the Compose
+// plugin initialising and resolving every image reference — which is several seconds on a loaded CI
+// runner and a fraction of that once warm. A test that happened to be the first to call it was
+// eating that cost inside its own 5s timeout and flaking, while every later test ran in well under a
+// second. Absorb the cold start once here, under a timeout that has room for it, so no individual
+// test carries it.
+beforeAll(() => {
+  runComposeConfig({});
+}, 60_000);
+
+test("provides PostgreSQL with pgvector for local development", () => {
+  const compose = composeFile();
+
+  expect(compose).toContain("postgres:");
+  expect(compose).toContain("pgvector/pgvector:");
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal `${...}` is the fixture — this asserts on unexpanded placeholder text, so a real template would break the test.
+  expect(compose).toContain("${POSTGRES_PORT:-5432}:5432");
+});
+
+/**
+ * Every published port is settable, and defaults to the number the documentation gives.
+ *
+ * `scripts/start.sh` reads these same names to decide where to look for each service.
+ */
+test("publishes every service on a settable port with the documented default", () => {
+  const compose = composeFile();
+
+  const published = [
+    ["POSTGRES_PORT", "5432", "5432"],
+    ["COMPUTER_PORT", "4100", "4100"],
+    ["SUPERVISOR_PORT", "4500", "4300"],
+    ["BOT_PORT", "4200", "4200"],
+    ["LANGGRAPH_PORT", "4201", "4201"],
+    // One process behind both: the server serves the built app on its own port.
+    ["APP_PORT", "3010", "3001"],
+    ["SERVER_PORT", "3001", "3001"],
+  ] as const;
+
+  for (const [name, host, container] of published) {
+    expect(compose).toContain(`\${${name}:-${host}}:${container}`);
+  }
+});
+
+/**
+ * The services that answer to a secret are published to the host's loopback and no further.
+ *
+ * A published port with no interface in front of it binds every address the host has, so the
+ * service answers anything that can route to the machine. That is the wrong default for all of
+ * these and worst for the supervisor, which holds the Docker socket: reaching it is root on the
+ * host by way of four verbs, and `SUPERVISOR_TOKEN` is a shared secret rather than a network
+ * boundary. The computer says the same thing about itself in a comment beside its own port, and
+ * this is that reasoning applied to every service that has one.
+ *
+ * Named ports rather than a blanket rule, so adding a service is a decision about where it should
+ * answer rather than something this test quietly grants.
+ */
+test("publishes every service that holds a secret on loopback only", () => {
+  const compose = composeFile();
+
+  for (const name of [
+    "POSTGRES_PORT",
+    "SUPERVISOR_PORT",
+    "COMPUTER_PORT",
+    "BOT_PORT",
+    "LANGGRAPH_PORT",
+    "PICKED_HARNESS_PORT",
+    "APP_PORT",
+    "SERVER_PORT",
+  ]) {
+    const published = [
+      ...compose.matchAll(
+        new RegExp(`^\\s*- "([^"\\n]*)\\$\\{${name}:-\\d+\\}:[^"\\n]+"`, "gm"),
+      ),
+    ];
+    expect(published.length).toBeGreaterThan(0);
+    for (const mapping of published) {
+      expect(["127.0.0.1:", "[::1]:"]).toContain(mapping[1]);
+    }
+  }
+});
+
+/**
+ * The host reads OPENAI_BASE_URL directly; containers can need a different route to that model.
+ * Exercise Compose's nested interpolation so all shipped Bots and the picked harness receive the
+ * override when present and keep the host fallback when it is absent or explicitly cleared.
+ */
+const compatibleEndpointCases: Array<{
+  name: string;
+  environment: Record<string, string>;
+  expected: string;
+}> = [
+  {
+    name: "uses the container override ahead of the host endpoint",
+    environment: {
+      OPENAI_BASE_URL: "http://127.0.0.1:11434/v1",
+      OPENAI_CONTAINER_BASE_URL: "http://model-service:11434/v1",
+    },
+    expected: "http://model-service:11434/v1",
+  },
+  {
+    name: "uses the host endpoint when the container override is unset",
+    environment: { OPENAI_BASE_URL: "https://models.example/v1" },
+    expected: "https://models.example/v1",
+  },
+  {
+    name: "uses the host endpoint when the container override is cleared",
+    environment: {
+      OPENAI_BASE_URL: "https://models.example/v1",
+      OPENAI_CONTAINER_BASE_URL: "",
+    },
+    expected: "https://models.example/v1",
+  },
+  {
+    name: "leaves the endpoint empty when neither route is configured",
+    environment: {},
+    expected: "",
+  },
+];
+
+for (const { name, environment, expected } of compatibleEndpointCases) {
+  test(`every Bot ${name}`, () => {
+    const config = runComposeConfig({
+      OPENAI_API_KEY: "synthetic-openai-key",
+      ...environment,
+    });
+    for (const service of ["agent-bot", "agent-langgraph", "agent-harness"]) {
+      expect(config.services[service].environment.OPENAI_BASE_URL).toBe(
+        expected,
+      );
+    }
+  });
+}
+
+test("passes every other provider's key and endpoint into the framework Bot and the picked harness", () => {
+  const config = runComposeConfig({
+    ANTHROPIC_API_KEY: "sk-ant-synthetic",
+    ANTHROPIC_BASE_URL: "https://anthropic-gateway.example",
+    GOOGLE_API_KEY: "synthetic-google",
+    GOOGLE_GENERATIVE_AI_BASE_URL: "https://generativelanguage.example/v1beta",
+  });
+
+  // A service either receives the variable or it does not; reading the file's text cannot tell
+  // the difference, because any one service declaring it would satisfy a raw `toContain`.
+  for (const service of ["agent-langgraph", "agent-harness"]) {
+    expect(config.services[service].environment).toMatchObject({
+      ANTHROPIC_API_KEY: "sk-ant-synthetic",
+      ANTHROPIC_BASE_URL: "https://anthropic-gateway.example",
+      GOOGLE_API_KEY: "synthetic-google",
+      GOOGLE_GENERATIVE_AI_BASE_URL:
+        "https://generativelanguage.example/v1beta",
+    });
+  }
+});
+
+test("normalizes the picked LangGraph harness's blank OpenAI endpoint before model construction", () => {
+  expect(runLangGraphAguiModelProbe("").base_url).toBeNull();
+  expect(runLangGraphAguiModelProbe("   ").base_url).toBeNull();
+  expect(runLangGraphAguiModelProbe("http://127.0.0.1:4310/v1").base_url).toBe(
+    "http://127.0.0.1:4310/v1",
+  );
+});
+
+test("passes the selected Anthropic provider and model into the picked harness", () => {
+  const config = runComposeConfig({
+    ANTHROPIC_API_KEY: "sk-ant-synthetic",
+    ANTHROPIC_BASE_URL: "https://anthropic-gateway.example",
+    BOT_PROVIDER: "anthropic",
+    BOT_MODEL: "claude-sonnet-4-5",
+    OPENAI_API_KEY: "",
+  });
+
+  expect(config.services["agent-harness"].environment).toMatchObject({
+    ANTHROPIC_API_KEY: "sk-ant-synthetic",
+    ANTHROPIC_BASE_URL: "https://anthropic-gateway.example",
+    BOT_PROVIDER: "anthropic",
+    BOT_MODEL: "claude-sonnet-4-5",
+    OPENAI_API_KEY: "",
+  });
+
+  expect(
+    runLangGraphAguiModelProbe(undefined, {
+      botProvider: "anthropic",
+      botModel: "claude-sonnet-4-5",
+      openaiApiKey: "",
+    }),
+  ).toMatchObject({
+    model: "claude-sonnet-4-5",
+    model_provider: "anthropic",
+  });
+
+  const openaiConfig = runComposeConfig({
+    OPENAI_API_KEY: "sk-openai-synthetic",
+    OPENAI_BASE_URL: "https://openai-compatible.example/v1",
+  });
+  expect(openaiConfig.services["agent-harness"].environment).toMatchObject({
+    OPENAI_API_KEY: "sk-openai-synthetic",
+    OPENAI_BASE_URL: "https://openai-compatible.example/v1",
+    BOT_PROVIDER: "openai",
+    // Unset arrives as unset: the server, not a stand-in here, decides the model.
+    BOT_MODEL: "",
+    ANTHROPIC_API_KEY: "",
+    ANTHROPIC_BASE_URL: "",
+  });
+});
+
+test("mounts the ChatGPT token store directory into the picked harness", () => {
+  const config = runComposeConfig({
+    CHATGPT_AUTH_FILE: "/root/.langchain/chatgpt-auth.json",
+  });
+
+  expect(config.services["agent-harness"].environment).toMatchObject({
+    CHATGPT_AUTH_FILE: "/root/.langchain/chatgpt-auth.json",
+  });
+  expect(config.services["agent-harness"].volumes).toContainEqual(
+    expect.objectContaining({
+      type: "bind",
+      target: "/root/.langchain",
+    }),
+  );
+  expect(config.services["agent-harness"].volumes).not.toContainEqual(
+    expect.objectContaining({
+      type: "bind",
+      target: "/root/.langchain/chatgpt-auth.json",
+    }),
+  );
+});
+
+test("runs the server migrator after PostgreSQL becomes healthy", () => {
+  const services = composeServices();
+  // The migrator, then the role writer's password, as the chart's Job and migrate.sh order them.
+  expect(services.migrate.command).toEqual([
+    "sh",
+    "-ec",
+    "bun scripts/migrate.ts && bun scripts/role-writer-password.ts",
+  ]);
+  expect(services.migrate.depends_on?.postgres).toEqual({
+    condition: "service_healthy",
+  });
+});
+
+test("builds the deployment image with Playwright's Chromium payload only", () => {
+  for (const dockerfile of [rootDockerfile(), agentComputerDockerfile()]) {
+    expect(dockerfile).toContain(
+      "FROM node:24.18.1-bookworm-slim AS node-toolchain",
+    );
+    expect(dockerfile).toContain("FROM ubuntu:24.04");
+    expect(dockerfile).not.toContain("mcr.microsoft.com/playwright");
+    expect(dockerfile).toContain("ARG PLAYWRIGHT_VERSION=1.62.1");
+    expect(dockerfile).toContain("ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright");
+    expect(dockerfile).toContain(
+      "COPY --from=node-toolchain /usr/local /usr/local",
+    );
+    expect(dockerfile).toContain(
+      'bunx --bun "playwright@' +
+        "$" +
+        "{PLAYWRIGHT_VERSION}" +
+        '" install --with-deps --no-shell chromium',
+    );
+    // Node and npm arrive with the node-toolchain stage; no instruction installs a distribution's
+    // nodejs or npm. Comments may name npm (an employee runs `npm install` in its own workspace).
+    const instructions = dockerfile
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    expect(instructions).not.toMatch(/\bnodejs\b|\bnpm\b/);
+    expect(dockerfile).not.toMatch(
+      /\binstall(?:\s+--with-deps)?\s+(firefox|webkit)\b/,
+    );
+  }
+
+  const compose = composeFile();
+  expect(compose).toContain(
+    [
+      "agent-computer:",
+      "    build:",
+      "      context: .",
+      "      dockerfile: agent-computer/Dockerfile",
+    ].join("\n"),
+  );
+});
+
+test("takes Bun from the same immutable release in both computer images", () => {
+  const { packageManager } = JSON.parse(
+    readFileSync(join(import.meta.dir, "..", "package.json"), "utf8"),
+  );
+  const bunVersion = packageManager.replace("bun@", "");
+  const sources = [];
+  for (const dockerfile of [rootDockerfile(), agentComputerDockerfile()]) {
+    const source = dockerfile.match(
+      /^FROM (oven\/bun:\S+) AS bun-toolchain$/m,
+    )?.[1];
+    expect(source).toMatch(
+      new RegExp(
+        `^oven/bun:${bunVersion.replaceAll(".", "\\.")}@sha256:[a-f0-9]{64}$`,
+      ),
+    );
+    expect(dockerfile).toContain(
+      "COPY --from=bun-toolchain /usr/local/bin/bun /usr/local/bin/bun",
+    );
+    expect(dockerfile).not.toContain("bun.sh/install");
+    expect(dockerfile).not.toMatch(/\b(?:curl|wget)\b[^\n]*\|\s*(?:bash|sh)\b/);
+    sources.push(source);
+  }
+  expect(sources[0]).toBe(sources[1]);
+});
+
+/**
+ * Per-Bot egress reaches the processes that read it.
+ *
+ * `EGRESS_PROXY_<BOT>` and `EGRESS_PROXY_DEFAULT` are resolved from `process.env` by the computer
+ * itself (`agent-computer/src/egress.ts`), and the supervisor forwards every `EGRESS_PROXY` key out
+ * of its own environment into each computer it creates (`supervisor/src/index.ts`). Compose gives a
+ * container only what its `environment:` and `env_file:` blocks name, and for a long time neither
+ * named these, so an operator who configured a proxy per the documentation got a browser that went
+ * out directly and no error saying so.
+ *
+ * A file rather than `environment:` entries because the names are per-Bot and therefore not knowable
+ * here, and a file of its own rather than `.env` because that one holds the deployment's secrets and
+ * the browser container is deliberately not given them.
+ */
+test("carries per-Bot egress into the computer and the supervisor", () => {
+  const compose = composeFile();
+
+  // Both halves: the shared computer reads them itself, and the supervisor passes them on.
+  const services = compose.split(/^ {2}(?=\S)/m);
+  for (const name of ["agent-computer:", "supervisor:"]) {
+    const service = services.find((block) => block.startsWith(name));
+    expect(service).toBeDefined();
+    expect(service).toContain("egress.env");
+  }
+
+  // Optional, because a deployment with no proxy is the ordinary case and must still start.
+  expect(compose).toContain("required: false");
+});
+
+/**
+ * The personal edition's one computer is its one person's (scripts/start.sh sets `COMPUTER_PERSON_ID`). Anywhere else
+ * it is unset, and the shared computer stays nobody's.
+ */
+test("starts the shared computer as one person's only when told whose it is", () => {
+  expect(
+    runComposeConfig({ COMPUTER_PERSON_ID: "personal" }).services[
+      "agent-computer"
+    ]?.environment.COMPUTER_PERSON_ID,
+  ).toBe("personal");
+  expect(
+    runComposeConfig({}).services["agent-computer"]?.environment
+      .COMPUTER_PERSON_ID,
+  ).toBe("");
+});
+
+/** The edition in `.env` reaches the shared computer, as it reaches the server. */
+test("tells the shared computer which edition it runs in", () => {
+  expect(
+    runComposeConfig({ XIONGBAO_EDITION: "personal" }).services[
+      "agent-computer"
+    ]?.environment.XIONGBAO_EDITION,
+  ).toBe("personal");
+  expect(
+    runComposeConfig({}).services["agent-computer"]?.environment
+      .XIONGBAO_EDITION,
+  ).toBe("");
+});
+
+test("gives the selected harness the same governed callback as the framework Bot", () => {
+  const config = runComposeConfig({
+    XIONGBAO_TOOL_URL: "http://callback.example/api/agent-tools/call",
+    AGENT_TOOL_TOKEN: "synthetic-callback-token",
+  });
+  for (const service of ["agent-harness", "agent-langgraph"] as const) {
+    expect(config.services[service].environment).toMatchObject({
+      XIONGBAO_TOOL_URL: "http://callback.example/api/agent-tools/call",
+      AGENT_TOOL_TOKEN: "synthetic-callback-token",
+    });
+    expect(config.services[service].extra_hosts).toContain(
+      "host.docker.internal=host-gateway",
+    );
+  }
+});
+
+/**
+ * Rootless Podman on Linux gives `host-gateway` an address that is not this machine's loopback, where
+ * the person's browser and a local Intelligence listen. The desktop app sets `XIONGBAO_HOST_GATEWAY`
+ * there, to the address its Podman configuration maps to loopback, and every service that calls the
+ * host by name takes it.
+ */
+test("sends host.docker.internal where XIONGBAO_HOST_GATEWAY says", () => {
+  const config = runComposeConfig({ XIONGBAO_HOST_GATEWAY: "10.0.2.2" });
+  for (const service of [
+    "server",
+    "agent-harness",
+    "agent-langgraph",
+  ] as const) {
+    expect(config.services[service].extra_hosts).toContain(
+      "host.docker.internal=10.0.2.2",
+    );
+  }
+});
+
+/**
+ * XiongBao's own server and worker, for an installed XiongBao, and out of a developer's way.
+ *
+ * `scripts/start.sh` runs both on the host, so a plain `docker compose up -d` that also started them
+ * would put a second server on port 3001 and a second worker on the routines. The profile is what
+ * keeps that from happening; naming the service is still enough to start it.
+ */
+test("keeps XiongBao's own server and worker behind a profile", () => {
+  const services = composeServices();
+
+  for (const name of ["server", "worker"]) {
+    expect(services[name].profiles).toEqual(["xiongbao"]);
+  }
+});
+
+test("runs the server and the worker from the image migrations already use", () => {
+  const services = composeServices();
+
+  for (const name of ["server", "worker"]) {
+    expect(services[name].image).toBe(services.migrate.image);
+    expect(services[name].build).toEqual(services.migrate.build);
+    expect(services[name].depends_on?.migrate).toEqual({
+      condition: "service_completed_successfully",
+    });
+    // Restarted by Docker, because nothing on the host is watching them any more.
+    expect(services[name].restart).toBe("unless-stopped");
+  }
+  expect(services.worker.command).toEqual(["bun", "../worker/src/index.ts"]);
+});
+
+test("ships the worker in the server image", () => {
+  const dockerfile = serverDockerfile();
+
+  expect(dockerfile).toContain("COPY worker/src worker/src");
+  // The isolated install's link to `@xiongbao/shared`. Without it the worker's first import fails.
+  expect(dockerfile).toContain(
+    "COPY --from=deps /app/worker/node_modules worker/node_modules",
+  );
+});
+
+/**
+ * Every address the server is given names a service on its network.
+ *
+ * `.env` says `127.0.0.1` and `localhost`, which is right for a server on the host and means the
+ * container itself inside one. The settings in `environment:` win over that file, so these are what
+ * the server actually uses.
+ */
+test("gives the server container addresses, not the host's loopback", () => {
+  const server = composeServices().server;
+  const environment = server.environment ?? {};
+
+  expect(server.env_file).toEqual([{ path: "./.env", required: false }]);
+  expect(environment).toMatchObject({
+    PORT: "3001",
+    SERVER_PORT: "3001",
+    DATABASE_URL: "postgres://xiongbao_app:xiongbao@postgres:5432/xiongbao",
+    AGENT_COMPUTER_URL: "http://agent-computer:4100",
+  });
+  for (const [name, value] of Object.entries(environment)) {
+    expect(`${name}=${value}`).not.toMatch(/localhost|127\.0\.0\.1|\[::1\]/);
+  }
+  // Production refuses `AGENT_COMPUTER_ALLOW_PRIVATE_HOSTS`, which a local XiongBao needs.
+  expect(environment.NODE_ENV).toBe("");
+});
+
+/**
+ * The supervisor by name unless the deployment says there is none.
+ *
+ * Unset is every deployment that predates the setting. Set empty is the desktop app, which runs the
+ * personal edition on one computer, and that edition refuses to start with a supervisor.
+ */
+test("gives the server the supervisor unless the deployment empties it", () => {
+  expect(
+    runComposeConfig({}).services.server?.environment.COMPUTER_SUPERVISOR_URL,
+  ).toBe("http://supervisor:4300");
+  const none = runComposeConfig({ COMPUTER_SUPERVISOR_CONTAINER_URL: "" })
+    .services.server?.environment;
+  expect(none?.COMPUTER_SUPERVISOR_URL ?? "").toBe("");
+  expect(none?.AGENT_COMPUTER_URL).toBe("http://agent-computer:4100");
+});
+
+test("puts the server beside the database and the Bots, and the worker beside the database only", () => {
+  const services = composeServices();
+
+  expect(services.server.networks).toEqual(["data", "default"]);
+  expect(services.worker.networks).toEqual(["data"]);
+  expect(Object.keys(services.worker.environment ?? {}).sort()).toEqual([
+    "DATABASE_URL",
+    "SERVER_INTERNAL_URL",
+    "WORKER_SHARED_SECRET",
+  ]);
+  expect(services.worker.environment?.SERVER_INTERNAL_URL).toBe(
+    "http://server:3001",
+  );
+});
+
+/**
+ * The whole start-up chain, as the server checks it (audit M1), C1).
+ *
+ * Only `migrate` holds the owner: it creates the roles and sets the role writer's password, which a
+ * data privilege cannot. The server and the worker connect as `xiongbao_app`, which row-level security
+ * binds, so the server's tenant isolation preflight (and the worker's, the same gate) passes; the
+ * owner is a superuser and would be refused. The server is also given the role writer, which it
+ * refuses to start without, with the password `migrate` installs, whatever that is set to.
+ */
+test("connects the server and the worker as the application role, and only migrate as the owner", () => {
+  const services = runComposeConfig({}).services;
+  const owner = "postgres://xiongbao:xiongbao@postgres:5432/xiongbao";
+  const application = "postgres://xiongbao_app:xiongbao@postgres:5432/xiongbao";
+
+  expect(services.migrate.environment.DATABASE_URL).toBe(owner);
+  expect(services.server.environment.DATABASE_URL).toBe(application);
+  expect(services.worker.environment.DATABASE_URL).toBe(application);
+  const holders = Object.entries(services)
+    .filter(([, service]) =>
+      Object.values(service.environment ?? {}).some((value) =>
+        String(value).includes("xiongbao:xiongbao@"),
+      ),
+    )
+    .map(([name]) => name);
+  expect(holders).toEqual(["migrate"]);
+});
+
+test("gives the server the role writer, with the password migrate installs", () => {
+  const unset = runComposeConfig({}).services;
+  expect(unset.migrate.environment.ROLE_WRITER_PASSWORD).toBe("xiongbao");
+  expect(unset.server.environment.ROLE_WRITER_DATABASE_URL).toBe(
+    "postgres://xiongbao_role_writer:xiongbao@postgres:5432/xiongbao",
+  );
+  const chosen = runComposeConfig({
+    ROLE_WRITER_PASSWORD: "f00dCafe1234",
+  }).services;
+  expect(chosen.migrate.environment.ROLE_WRITER_PASSWORD).toBe("f00dCafe1234");
+  expect(chosen.server.environment.ROLE_WRITER_DATABASE_URL).toBe(
+    "postgres://xiongbao_role_writer:f00dCafe1234@postgres:5432/xiongbao",
+  );
+  // The worker writes no identity role and is not given the writer.
+  expect(Object.keys(chosen.worker.environment).sort()).toEqual([
+    "DATABASE_URL",
+    "SERVER_INTERNAL_URL",
+    "WORKER_SHARED_SECRET",
+  ]);
+});
+
+/**
+ * What decides the tenant isolation mode, as this file sets it: no `RLS_ENFORCE` for either service,
+ * an empty NODE_ENV for the server (the image's `production` would refuse private hosts) and the
+ * image's `production` for the worker. Both are therefore `refuse`, so the application role above is
+ * what lets them start. (A `.env` beside this file reaches the server through `env_file`, and the
+ * desktop writes `warn` there; that is the deployment's own choice, not this file's default.)
+ */
+test("leaves neither the server nor the worker an RLS opt-out", () => {
+  const services = runComposeConfig({}).services;
+  for (const name of ["server", "worker"]) {
+    const environment = services[name].environment;
+    expect(
+      Object.keys(environment).filter((key) => key.endsWith("RLS_ENFORCE")),
+    ).toEqual([]);
+  }
+  expect(services.server.environment.NODE_ENV).toBe("");
+  expect(Object.keys(services.worker.environment)).not.toContain("NODE_ENV");
+});
+
+/**
+ * The worker secret has no default (audit M2): the development value is public and opens the
+ * endpoint that fires routines. Unset, Compose still reads the file, so every other command keeps
+ * working, and the worker is handed an empty value it refuses to start on (`worker/src/env.ts`).
+ */
+test("gives the worker secret no default, and still reads the file without one", () => {
+  expect(composeFile()).not.toContain("dev-worker-secret");
+  const unset = runComposeConfig({}).services;
+  expect(unset.server.environment.WORKER_SHARED_SECRET).toBe("");
+  expect(unset.worker.environment.WORKER_SHARED_SECRET).toBe("");
+  const given = runComposeConfig({
+    WORKER_SHARED_SECRET: "s3cret-from-env",
+  }).services;
+  expect(given.server.environment.WORKER_SHARED_SECRET).toBe("s3cret-from-env");
+  expect(given.worker.environment.WORKER_SHARED_SECRET).toBe("s3cret-from-env");
+});
+
+test("hands the desktop's host-access token to the server and nothing else", () => {
+  const holders = Object.entries(composeServices())
+    .filter(([, service]) =>
+      Object.keys(service.environment ?? {}).includes(
+        "XIONGBAO_DESKTOP_HOST_TOKEN",
+      ),
+    )
+    .map(([name]) => name);
+
+  expect(holders).toEqual(["server"]);
+});
+
+test("addresses the server's Bots and endpoints from inside the network", () => {
+  const withBots = runComposeConfig({
+    MANAGED_AGENT_AG_UI_URL: "http://127.0.0.1:4201/ag-ui",
+    PICKED_HARNESS_URL: "http://127.0.0.1:4202/run",
+    PICKED_HARNESS_CONTAINER_URL: "http://agent-harness:4202/run",
+    OPENAI_BASE_URL: "http://127.0.0.1:3001/api/model-provider/v1",
+    OPENAI_CONTAINER_BASE_URL:
+      "http://host.docker.internal:3001/api/model-provider/v1",
+    INTELLIGENCE_GATEWAY_WS_URL: "ws://localhost:14401",
+    INTELLIGENCE_CONTAINER_GATEWAY_WS_URL: "ws://host.docker.internal:14401",
+    XIONGBAO_THIS_MACHINE_CONTAINER_HOST: "host.docker.internal",
+  });
+  expect(withBots.services.server.environment).toMatchObject({
+    // How the server reaches an agent the person registered on their own loopback.
+    XIONGBAO_THIS_MACHINE_HOST: "host.docker.internal",
+    MANAGED_AGENT_AG_UI_URL: "http://agent-langgraph:4201/ag-ui",
+    PICKED_HARNESS_URL: "http://agent-harness:4202/run",
+    OPENAI_BASE_URL: "http://host.docker.internal:3001/api/model-provider/v1",
+    // The server's own way to the gateway, and the browser's, which is on the host.
+    INTELLIGENCE_GATEWAY_WS_URL: "ws://host.docker.internal:14401",
+    INTELLIGENCE_BROWSER_GATEWAY_WS_URL: "ws://localhost:14401",
+  });
+
+  // No managed Bot stays no managed Bot, and a remote harness keeps its own address.
+  const without = runComposeConfig({
+    MANAGED_AGENT_AG_UI_URL: "",
+    PICKED_HARNESS_URL: "https://agents.example/run",
+  });
+  expect(without.services.server.environment).toMatchObject({
+    XIONGBAO_THIS_MACHINE_HOST: "",
+    MANAGED_AGENT_AG_UI_URL: "",
+    PICKED_HARNESS_URL: "https://agents.example/run",
+  });
+});
+
+/**
+ * A Google or xAI sign-in is a file the server renews itself, so it reaches the container as the
+ * folder it sits in: the renewal writes a sibling and renames it over the original.
+ */
+test("mounts the model sign-in folder into the server, and only there", () => {
+  const services = composeServices();
+  const server = services.server;
+
+  expect(server.volumes).toContainEqual({
+    type: "bind",
+    source: "./.xiongbao",
+    target: "/xiongbao",
+    bind: { create_host_path: false },
+  });
+  expect(server.environment?.XIONGBAO_MODEL_OAUTH_FILE).toBe(
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the unexpanded placeholder is what is asserted.
+    "${XIONGBAO_MODEL_OAUTH_FILE:+/xiongbao/model-oauth.json}",
+  );
+  expect(server.user).toBe(
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the unexpanded placeholder is what is asserted.
+    "${XIONGBAO_SERVER_USER:-1001:1001}",
+  );
+  for (const [name, service] of Object.entries(services)) {
+    if (name === "server") continue;
+    expect(JSON.stringify(service.volumes ?? [])).not.toContain("./.xiongbao");
+  }
+});
+
+/*
+ * A Bot's shell runs `ping` on its computer. iputils' ping carries the `cap_net_raw` file
+ * capability, and a process cannot exec a file whose capabilities are outside the container's
+ * bounding set. Docker's default set has NET_RAW; Podman's (the Desktop's engine on Windows and the
+ * default everywhere) does not, so on Windows `ping 8.8.8.8` answered "Operation not permitted",
+ * even as root. The computer asks for NET_RAW itself, so both engines give it the same.
+ */
+test("the computer is given NET_RAW, so ping works on Podman as on Docker", () => {
+  const computer = (
+    parse(composeFile()) as {
+      services: Record<string, { cap_add?: string[]; cap_drop?: string[] }>;
+    }
+  ).services["agent-computer"];
+  expect(computer?.cap_add ?? []).toContain("NET_RAW");
+  expect(computer?.cap_drop ?? []).not.toContain("NET_RAW");
+});
+
+/*
+ * 期五 B：员工的联网搜索默认走部署自带的 SearXNG，渲染 JS 和深度爬取走 Crawl4AI（`crawl` profile）。
+ * 两个镜像都钉精确版本；服务器按服务名找它们；服务器不依赖它们启动（桌面端以
+ * `--pull never` 点名起服务器，一个没下载的依赖会让它起不来）。
+ */
+type WebService = {
+  profiles?: string[];
+  image?: string;
+  volumes?: string[];
+  ports?: string[];
+  environment?: Record<string, string>;
+  entrypoint?: string[];
+  shm_size?: string;
+};
+
+function webServices(file: string) {
+  return (
+    parse(readFileSync(join(import.meta.dir, "..", file), "utf8")) as {
+      services: Record<string, WebService & { depends_on?: object }>;
+    }
+  ).services;
+}
+
+test("ships SearXNG for web_search, pinned, its settings read-only, on loopback only", () => {
+  for (const [file, settings] of [
+    ["docker-compose.yml", "./docker/searxng/settings.yml"],
+    ["docker/compose.delivery.yml", "./searxng/settings.yml"],
+  ] as const) {
+    const searxng = webServices(file).searxng;
+    expect(searxng?.image).toMatch(
+      /^searxng\/searxng:\d{4}\.\d{1,2}\.\d{1,2}-[0-9a-f]{7,}$/,
+    );
+    expect(searxng?.volumes).toEqual([
+      `${settings}:/etc/searxng/settings.yml:ro`,
+    ]);
+    // A secret is generated at start when none is given.
+    expect(searxng?.entrypoint?.join(" ")).toContain("SEARXNG_SECRET");
+    for (const port of searxng?.ports ?? [])
+      expect(
+        ["127.0.0.1:", "[::1]:"].some((host) => port.startsWith(host)),
+      ).toBe(true);
+  }
+  const settings = parse(
+    readFileSync(
+      join(import.meta.dir, "..", "docker", "searxng", "settings.yml"),
+      "utf8",
+    ),
+  ) as {
+    search: { formats: string[] };
+    server: { limiter: boolean; secret_key: string };
+    use_default_settings: { engines: { keep_only: string[] } };
+  };
+  expect(settings.search.formats).toContain("json");
+  expect(settings.use_default_settings.engines.keep_only).toEqual(
+    expect.arrayContaining(["bing", "baidu", "duckduckgo", "wikipedia"]),
+  );
+});
+
+test("ships Crawl4AI behind the crawl profile, pinned, with internal addresses refused", () => {
+  for (const file of ["docker-compose.yml", "docker/compose.delivery.yml"]) {
+    const crawl = webServices(file).crawl4ai;
+    expect(crawl?.profiles).toEqual(["crawl"]);
+    expect(crawl?.image).toMatch(/^unclecode\/crawl4ai:\d+\.\d+\.\d+$/);
+    expect(crawl?.environment).toMatchObject({
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: the unexpanded placeholder is what is asserted.
+      CRAWL4AI_API_TOKEN: "${XIONGBAO_CRAWL_TOKEN:-}",
+      CRAWL4AI_ALLOW_DEEP_CRAWL: "true",
+      CRAWL4AI_ALLOW_INTERNAL_URLS: "false",
+    });
+  }
+});
+
+test("points the server at the bundled search and crawl services, without depending on them", () => {
+  const server = runComposeConfig({}).services.server;
+  expect(server?.environment).toMatchObject({
+    XIONGBAO_SEARCH_PROVIDER: "searxng",
+    XIONGBAO_SEARCH_URL: "http://searxng:8080",
+    XIONGBAO_CRAWL_URL: "http://crawl4ai:11235",
+  });
+  const depends = Object.keys(
+    webServices("docker-compose.yml").server?.depends_on ?? {},
+  );
+  expect(depends).not.toContain("searxng");
+  expect(depends).not.toContain("crawl4ai");
+  const app = webServices("docker/compose.delivery.yml").app;
+  expect(app?.environment).toMatchObject({
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the unexpanded placeholder is what is asserted.
+    XIONGBAO_SEARCH_URL: "${XIONGBAO_SEARCH_URL:-http://searxng:8080}",
+  });
+});
+
+/*
+ * The delivery file as Compose resolves it from an env file alone: a copy of compose.delivery.yml beside
+ * an `.env.delivery` holding `lines`, the way docs/deployment-xiongbao.md runs it.
+ */
+function deliveryConfig(lines: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), "compose-delivery-"));
+  try {
+    mkdirSync(join(dir, "docker"));
+    writeFileSync(
+      join(dir, "docker", "compose.delivery.yml"),
+      readFileSync(
+        join(import.meta.dir, "..", "docker", "compose.delivery.yml"),
+        "utf8",
+      ),
+    );
+    writeFileSync(join(dir, ".env.delivery"), `${lines.join("\n")}\n`);
+    const output = execFileSync(
+      "docker",
+      [
+        "compose",
+        "--project-name",
+        "xiongbao-local",
+        "--env-file",
+        join(dir, ".env.delivery"),
+        "-f",
+        join(dir, "docker", "compose.delivery.yml"),
+        "config",
+        "--format",
+        "json",
+      ],
+      { env: { PATH: process.env.PATH ?? "" }, encoding: "utf8" },
+    );
+    const app = (
+      JSON.parse(output) as {
+        services: Record<
+          string,
+          {
+            image: string;
+            ports: Array<{
+              host_ip: string;
+              published: string;
+              target: number;
+            }>;
+          }
+        >;
+      }
+    ).services.app;
+    return {
+      image: app?.image,
+      ports: app?.ports.map(
+        (port) => `${port.host_ip}:${port.published}:${port.target}`,
+      ),
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/* The delivery file names the image and the port; neither set is the image built from source. */
+test("the delivery file resolves the image and port it names", () => {
+  const image = `ghcr.io/example/xiongbaowork@sha256:${"0".repeat(64)}`;
+  const configured = deliveryConfig([
+    `XIONGBAO_IMAGE=${image}`,
+    "XIONGBAO_PORT=3780",
+  ]);
+  expect(configured.image).toBe(image);
+  expect(configured.ports).toContain("127.0.0.1:3780:3001");
+  // Neither: the image built from source, on the usual port.
+  const unset = deliveryConfig([]);
+  expect(unset.image).toBe("xiongbao-digital-employee:local");
+  expect(unset.ports).toContain("127.0.0.1:3772:3001");
+});

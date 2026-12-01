@@ -1,0 +1,201 @@
+{
+  "encoding": "rot13",
+  "about": "word 与 prefix 按 ROT13 存，词表本身不写保护词：bun scripts/brand/guard/encoded.ts <原文> 得到写法，同一条命令也能把写法解回原文。",
+  "entries": [
+    {
+      "word": "--pbcvybgxvg-yvprafr-onaare-bssfrg",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "..._.pbcvybgxvg_npgvba",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": ".__pbcvybgxvgZpcErfbheprErnqBayl",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "prefix": ".pbcvybgXvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "prefix": ".pbcvybgxvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "word": "/PbcvybgXvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "/pbcvybgxvg_xabjyrqtr_onfr_furyy/",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "prefix": "@pbcvybgxvg/",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "prefix": "PbcvybgXvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "word": "K-PbcvybgXvg-Gryrzrgel-Vq",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "_.__PBCVYBGXVG_PBER__",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "_.pbcvybgXvgVachg",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "_.pbcvybgXvgVachg:sbphf-jvguva",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "prefix": "_.pbcvybgxvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "word": "__pbcvybgxvgZpcErfbheprErnqBayl:",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "__pbcvybgxvgErdhrfgVq:_",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "npgvba:_.pbcvybgxvg_npgvba",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "pbagrkgFrag:_.pbcvybgxvg_pbagrkgFrag",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "prefix": "pbcvybgXvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "prefix": "pbcvybgxvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "prefix": "qngn-pbcvybgxvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "word": "sbejneqrqCebcf.pbcvybgxvg.hv",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "prefix": "uggcf://ncv.pybhq.pbcvybgxvg.nv",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "prefix": "uggcf://pqa.pbcvybgxvg.nv",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "word": "uggcf://pbcvybgxvg.nv",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "uggcf://pbcvybgxvg.nv/cevpvat",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "uggcf://qnfuobneq.bcrengvbaf.pbcvybgxvg.nv",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "prefix": "uggcf://qbpf.pbcvybgxvg.nv",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "word": "uggcf://vagryyvtrapr.pbcvybgxvg.nv",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "prefix": "uggcf://gryrzrgel.pbcvybgxvg.nv",
+      "category": "dependency",
+      "note": "第三方库自带的字样（含压缩后的变体）"
+    },
+    {
+      "word": "uggcf://jjj.pbcvybgxvg.nv/gnyx-gb-na-ratvarre",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "vfPbcvybgXvgQrfgvangvba",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "choyvp/vpbaf/pbcvybgxvg-xvgr.fit",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "fhesnprf:_.pbcvybgxvg_fhesnprf",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "gnetrgf:_.pbcvybgxvg_gnetrgf",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "guvf.vfPbcvybgXvgQrfgvangvba",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "genafcbeg:_.pbcvybgxvg_genafcbeg",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "hfrPbcvybgXvg",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    },
+    {
+      "word": "jvaqbj.__PBCVYBGXVG_PBER__",
+      "category": "dependency",
+      "note": "第三方库自带的字样"
+    }
+  ]
+}

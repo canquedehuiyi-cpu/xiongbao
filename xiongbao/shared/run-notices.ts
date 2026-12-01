@@ -1,0 +1,105 @@
+/**
+ * What the run harness says to the model when a run is about to end unfinished.
+ *
+ * Every sentence the harness itself puts in front of the model lives here and nowhere else, so the
+ * wording can be changed in one place without touching the mechanism that decides when to send it
+ * (`toolkit/src/runtime/last-step.ts`). Each one is sent as a one-turn message: it is added to
+ * the prompt of the call it is for and never written to the conversation, so the person never sees
+ * it and the next run never inherits it.
+ */
+
+import { type PlanItem, UPDATE_PLAN_TOOL } from "./plan";
+
+/**
+ * Sent with a run's last step, which goes to the model with its tools switched off.
+ *
+ * Before this the step was silent: the model was handed no tools and no reason, and a routine
+ * twenty lookups deep ended "I'll fetch the rest now" on a step where it could fetch nothing.
+ */
+export const LAST_STEP_NOTICE =
+  "This is the last step of this run, so your tools are now off. Answer now from what you already have: give the result first, then say what you did not get to and why.";
+
+/**
+ * Sent when a run's answer ends on a promise of work it did not do: "I'll fetch the rest now", and
+ * no call after it. `promise` is the model's own sentence, quoted back as it wrote it.
+ */
+export function promiseNudge(promise: string): string {
+  return `You said "${promise}" but made no tool call. Do it now, or finish with the result and what is missing.`;
+}
+
+/**
+ * The plan a Bot writes with `update_plan` (`plan.ts`), passed on from here so the run harness reads
+ * it through the module it already reads its notices from.
+ */
+export {
+  type PlanItem,
+  readPlan,
+  UPDATE_PLAN_TOOL,
+} from "./plan";
+
+/**
+ * What the run harness reads of the verification loop (`verify.ts`), passed on from here for the same
+ * reason as the plan: one module for everything it says to the model and everything it reads to decide.
+ */
+export { COMMAND_TOOL, type MadeCall, unverifiedChanges } from "./verify";
+
+/**
+ * Sent when a run would end with items of its own plan not done: the plan it wrote with
+ * `update_plan` in this run, as its latest call left it. In the person's language, as the plan is.
+ */
+export function planNudge(open: readonly PlanItem[]): string {
+  const listed = open.map((item) => item.text).join("；");
+  return `计划里还有 ${open.length} 项没做完：${listed}，继续做，或者用 ${UPDATE_PLAN_TOOL} 说明为什么不做。`;
+}
+
+/**
+ * Sent when a run would end after changing files it never checked: nothing that looks like a test,
+ * build or lint ran after the last change. Once per run. The model may still end, but has to have
+ * looked first: run the project's own check, or say why there is none.
+ */
+export function verifyNudge(files: readonly string[]): string {
+  const listed = files.slice(0, 5).join("、");
+  const more = files.length > 5 ? ` 等 ${files.length} 个文件` : "";
+  return `你改过 ${listed}${more}，之后没有跑任何测试、构建或校验命令。收尾前先跑一次项目里现成的测试或校验（没有就自己写一条最小检查），读完输出再下结论；确实无法校验，就在回答里说明原因。`;
+}
+
+/** One part of a routine's checklist, by its number, as a nudge lists it. */
+export type OpenPart = { number: number; text: string };
+
+/** Sent when a routine's answer leaves parts of its checklist open, alone or after a promise. */
+export function openPartsNudge(open: readonly OpenPart[]): string {
+  const listed = open.map((part) => `${part.number}. ${part.text}`).join("; ");
+  return `These parts of the routine are still open: ${listed}. Do them now, or close each one by its number as Done, Blocked (with the reason) or Skipped (with the reason).`;
+}
+
+/**
+ * The checklist a multi-part routine's firing carries, added under the instruction for the model.
+ * The parts are the instruction's own list items, numbered as the model is asked to close them.
+ */
+export function checklistNotice(parts: readonly string[]): string {
+  return [
+    `This routine has ${parts.length} parts. Before you finish, close every one by its number: Done, Blocked (with the reason) or Skipped (with the reason).`,
+    ...parts.map((part, index) => `${index + 1}. ${part}`),
+  ].join("\n");
+}
+
+/**
+ * The AG-UI `CUSTOM` event a person's run sends when it used up every step it was allowed, and its
+ * model was made to answer with its tools off.
+ *
+ * A run a person started that is still calling tools on its last step is given one more budget of
+ * steps (`answersOnLastStep` in the toolkit's `last-step.ts`). If it reaches the end of that
+ * too, its last step answers without tools, and this event goes out in the run's own stream, just
+ * before `RUN_FINISHED`, so the chat can offer to carry on (「已用完 N 步 · 继续」). Because it rides in
+ * the run's stream, the runner stores it with the run's other events, and a reload replays it.
+ *
+ * Never sent for a run nobody is watching: a routine or a check-in has its own budget and nobody to
+ * press "carry on".
+ */
+export const STEP_LIMIT_EVENT = "step-limit";
+
+/** What {@link STEP_LIMIT_EVENT} carries. */
+export type StepLimitPayload = {
+  /** How many model steps the run took, its last (the one without tools) included. */
+  steps: number;
+};

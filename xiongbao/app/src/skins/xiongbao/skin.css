@@ -1,0 +1,456 @@
+/*
+ * 默认外观（聊天工作台）的令牌，数值取自设计稿 `docs/specs/assets/2026-11-14-chat-workbench-mock.html`：
+ * 暗色一套来自它的 `:root`，浅色一套来自它的浅色块。
+ *
+ * 默认皮肤不在 `<html>` 上写 `data-skin`（`store.ts` 对默认皮肤调 `setRootSkin(null)`，`index.html` 的
+ * 预绘制脚本也跳过它），所以这里挂在 `:root:not([data-skin])` 上：选了任何别的皮肤（包括「经典」）时一条
+ * 也不生效。暗色跟着 `<html class="dark">` 走，和应用自己的主题开关是同一个开关；暗色块里重写了浅色块
+ * 里的每一个令牌，所以暗色用户永远拿不到浅色值。工作台外壳只通过这些变量取色。
+ */
+:root:not([data-skin]) {
+  --wb-bg: #eef0f4;
+  --wb-frame: #ffffff;
+  --wb-rail: #f4f5f8;
+  --wb-list: #fafbfc;
+  --wb-main: #ffffff;
+  --wb-card: #ffffff;
+  --wb-card2: #f3f4f7;
+  --wb-hover: #f1f2f6;
+  --wb-glass: rgba(0, 0, 0, 0.02);
+  --wb-fg: #1a1b1f;
+  --wb-fg2: #3d3f46;
+  --wb-muted: #7b7e88;
+  --wb-line: rgba(15, 20, 40, 0.08);
+  --wb-line2: rgba(15, 20, 40, 0.12);
+  --wb-accent: #e8402f;
+  --wb-accent2: #f2734a;
+  --wb-accent-soft: rgba(232, 64, 47, 0.09);
+  --wb-gold: #b9821c;
+  --wb-green: #3ccf8e;
+  --wb-amber: #f5a524;
+  --wb-gray: #6b6b74;
+  --wb-me: linear-gradient(135deg, #ff5a4a, #ff8a5c);
+  --wb-me-fg: #fff;
+  --wb-shadow: 0 24px 60px rgba(20, 30, 60, 0.12);
+  --wb-row-shadow:
+    0 1px 0 var(--wb-line2) inset, 0 6px 16px rgba(0, 0, 0, 0.12);
+  --wb-logo-shadow: 0 6px 18px rgba(255, 90, 74, 0.25);
+  --wb-me-avatar: linear-gradient(135deg, #e6e7ec, #d5d7de);
+  --wb-plan: linear-gradient(135deg, #f2c46d, #d9963b);
+  --wb-plan-fg: #2a1a06;
+  /* 通讯录与员工名片（Task 7）：名片封面、封面上的关闭钮、抽屉的投影、人才市场的金色点缀。 */
+  --wb-cover:
+    radial-gradient(
+      120px 80px at 30% 40%,
+      rgba(185, 130, 28, 0.22),
+      transparent 70%
+    ),
+    linear-gradient(135deg, #fbe2db, #f6eee4);
+  --wb-cover-button: rgba(255, 255, 255, 0.72);
+  --wb-cover-button-fg: #1a1b1f;
+  --wb-drawer-shadow: -20px 0 40px rgba(20, 30, 60, 0.12);
+  --wb-tag-ai: linear-gradient(
+    135deg,
+    rgba(232, 64, 47, 0.12),
+    rgba(185, 130, 28, 0.14)
+  );
+  --wb-market-icon: linear-gradient(
+    135deg,
+    rgba(185, 130, 28, 0.22),
+    rgba(232, 64, 47, 0.16)
+  );
+  --wb-market-glow: radial-gradient(
+    160px 100px at 85% 0%,
+    rgba(185, 130, 28, 0.12),
+    transparent 70%
+  );
+  --wb-market-line: rgba(185, 130, 28, 0.28);
+  /* 员工状态点（Task 8）：忙碌橙、空闲绿、已暂停灰，取设计稿的 amber / green / gray。 */
+  --wb-busy: #f5a524;
+  --wb-idle: #3ccf8e;
+  --wb-paused: #6b6b74;
+  /* 对话（Task 9）：气泡与卡片的圆角、气泡贴着说话人那一角的小圆角、进度卡里做完一步的浅绿底。 */
+  --wb-radius-bubble: 14px;
+  --wb-radius-tail: 4px;
+  --wb-done-soft: rgba(60, 207, 142, 0.15);
+  --wb-radius-frame: 18px;
+  --wb-radius: 12px;
+  --wb-radius-sm: 9px;
+  --wb-radius-pill: 99px;
+  /* 工作台首页（Task 10）：应用格子的图标底色，取自设计稿 `.app-t i`；管理区的格子是灰的。 */
+  --wb-app-red: linear-gradient(135deg, #ff5a4a, #ff8a5c);
+  --wb-app-amber: linear-gradient(135deg, #f5a524, #f2c46d);
+  --wb-app-violet: linear-gradient(135deg, #7a5cff, #a98bff);
+  --wb-app-gold: linear-gradient(135deg, #d9963b, #f2c46d);
+  --wb-app-teal: linear-gradient(135deg, #2bb3a3, #3ccf8e);
+  --wb-app-blue: linear-gradient(135deg, #3b82f6, #60a5fa);
+  --wb-app-admin: linear-gradient(135deg, #4b4b55, #2c2c33);
+  --wb-app-fg: #fff;
+  /*
+   * 对话侧栏（对话侧栏 Task 5）：上下文彩条各类的颜色、条的底色和空余图例的描边；「去确认」的浅橙底和字色、
+   * 「在线」的字色。取自侧栏设计稿。
+   */
+  --wb-ctx-messages: #3b72d9;
+  --wb-ctx-system: #e8603a;
+  --wb-ctx-tools: #1f9e8f;
+  --wb-ctx-skills: #d9a441;
+  --wb-ctx-memory: #8a6cf0;
+  --wb-ctx-reserve: #9a9aa3;
+  --wb-ctx-track: #e6e7ec;
+  --wb-ctx-track-line: rgba(15, 20, 40, 0.18);
+  --wb-amber-soft: rgba(245, 165, 36, 0.15);
+  --wb-amber-fg: #9a6400;
+  --wb-green-fg: #1f9d63;
+  /* 看板三步收货（交付闭环 Task 8）：验收按钮和待验收卡的蓝、逾期卡的红框与红字。 */
+  --wb-blue: #3b72d9;
+  --wb-blue-fg: #ffffff;
+  --wb-blue-line: rgba(59, 114, 217, 0.45);
+  --wb-danger-fg: #c43c3c;
+  --wb-danger-soft: rgba(220, 70, 70, 0.1);
+  --wb-danger-line: rgba(220, 70, 70, 0.5);
+  /* 清点页与侧栏目标（交付闭环 Task 10）：「已提交」标签的浅蓝底和蓝字。 */
+  --wb-blue-soft: rgba(59, 114, 217, 0.12);
+  --wb-blue-text: #2f5fb8;
+}
+
+:root:not([data-skin]).dark {
+  --wb-bg: #0b0b0d;
+  --wb-frame: #121215;
+  --wb-rail: #0e0e11;
+  --wb-list: #151519;
+  --wb-main: #101013;
+  --wb-card: #1c1c21;
+  --wb-card2: #23232a;
+  --wb-hover: #1f1f25;
+  --wb-glass: rgba(255, 255, 255, 0.04);
+  --wb-fg: #f4f2ef;
+  --wb-fg2: #c9c5c0;
+  --wb-muted: #8b8680;
+  --wb-line: rgba(255, 255, 255, 0.07);
+  --wb-line2: rgba(255, 255, 255, 0.11);
+  --wb-accent: #ff5a4a;
+  --wb-accent2: #ff8a5c;
+  --wb-accent-soft: rgba(255, 90, 74, 0.13);
+  --wb-gold: #f2c46d;
+  --wb-green: #3ccf8e;
+  --wb-amber: #f5a524;
+  --wb-gray: #6b6b74;
+  --wb-me: linear-gradient(135deg, #ff5a4a, #ff8a5c);
+  --wb-me-fg: #fff;
+  --wb-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.45), 0 2px 0 rgba(255, 255, 255, 0.03) inset;
+  --wb-row-shadow:
+    0 1px 0 var(--wb-line2) inset, 0 6px 16px rgba(0, 0, 0, 0.12);
+  --wb-logo-shadow: 0 6px 18px rgba(255, 90, 74, 0.25);
+  --wb-me-avatar: linear-gradient(135deg, #3a3a44, #24242b);
+  --wb-plan: linear-gradient(135deg, #f2c46d, #d9963b);
+  --wb-plan-fg: #2a1a06;
+  --wb-cover:
+    radial-gradient(
+      120px 80px at 30% 40%,
+      rgba(242, 196, 109, 0.35),
+      transparent 70%
+    ),
+    linear-gradient(135deg, #3a1714, #1a1012);
+  --wb-cover-button: rgba(0, 0, 0, 0.35);
+  --wb-cover-button-fg: #fff;
+  --wb-drawer-shadow: -20px 0 40px rgba(0, 0, 0, 0.25);
+  --wb-tag-ai: linear-gradient(
+    135deg,
+    rgba(255, 90, 74, 0.18),
+    rgba(242, 196, 109, 0.18)
+  );
+  --wb-market-icon: linear-gradient(
+    135deg,
+    rgba(242, 196, 109, 0.3),
+    rgba(255, 90, 74, 0.25)
+  );
+  --wb-market-glow: radial-gradient(
+    160px 100px at 85% 0%,
+    rgba(242, 196, 109, 0.18),
+    transparent 70%
+  );
+  --wb-market-line: rgba(242, 196, 109, 0.25);
+  --wb-busy: #f5a524;
+  --wb-idle: #3ccf8e;
+  --wb-paused: #6b6b74;
+  /* 对话（Task 9）：气泡与卡片的圆角、气泡贴着说话人那一角的小圆角、进度卡里做完一步的浅绿底。 */
+  --wb-radius-bubble: 14px;
+  --wb-radius-tail: 4px;
+  --wb-done-soft: rgba(60, 207, 142, 0.15);
+  --wb-radius-frame: 18px;
+  --wb-radius: 12px;
+  --wb-radius-sm: 9px;
+  --wb-radius-pill: 99px;
+  /* 工作台首页（Task 10）：应用格子的图标底色，取自设计稿 `.app-t i`；管理区的格子是灰的。 */
+  --wb-app-red: linear-gradient(135deg, #ff5a4a, #ff8a5c);
+  --wb-app-amber: linear-gradient(135deg, #f5a524, #f2c46d);
+  --wb-app-violet: linear-gradient(135deg, #7a5cff, #a98bff);
+  --wb-app-gold: linear-gradient(135deg, #d9963b, #f2c46d);
+  --wb-app-teal: linear-gradient(135deg, #2bb3a3, #3ccf8e);
+  --wb-app-blue: linear-gradient(135deg, #3b82f6, #60a5fa);
+  --wb-app-admin: linear-gradient(135deg, #4b4b55, #2c2c33);
+  --wb-app-fg: #fff;
+  /* 对话侧栏（Task 5），同上。 */
+  --wb-ctx-messages: #5b8def;
+  --wb-ctx-system: #f2734a;
+  --wb-ctx-tools: #2bb3a3;
+  --wb-ctx-skills: #f2c46d;
+  --wb-ctx-memory: #a98bff;
+  --wb-ctx-reserve: #6b6b74;
+  --wb-ctx-track: #2b2b33;
+  --wb-ctx-track-line: #4a4a52;
+  --wb-amber-soft: rgba(245, 165, 36, 0.15);
+  --wb-amber-fg: #f5c06a;
+  --wb-green-fg: #8fe3bb;
+  /* 看板三步收货（交付闭环 Task 8），同上，数值取自设计稿 1、2。 */
+  --wb-blue: #5b8def;
+  --wb-blue-fg: #0b0b0d;
+  --wb-blue-line: rgba(91, 141, 239, 0.55);
+  --wb-danger-fg: #f2a3a3;
+  --wb-danger-soft: rgba(239, 107, 107, 0.16);
+  --wb-danger-line: rgba(239, 107, 107, 0.55);
+  /* 清点页与侧栏目标（交付闭环 Task 10），数值取自设计稿 4、6。 */
+  --wb-blue-soft: rgba(91, 141, 239, 0.18);
+  --wb-blue-text: #8fb0f5;
+}
+
+/*
+ * 对话（聊天工作台 Task 9），照设计稿的对话区：只改样子，不改行为。每条规则都挂在默认皮肤的工作台外壳
+ * （`[data-workbench-frame]`）里，选了别的皮肤（包括「经典」）时一条也不生效；在 Tailwind 的层外面，所以
+ * 盖得过组件自己的工具类。颜色、圆角都取上面的令牌，暗色块重写了每一个。
+ */
+
+/* 自己的气泡：熊宝红到暖橙的渐变，靠右那一角收成小圆角。`data-mine` 由对话记录标在自己的气泡上。 */
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-mine]
+  > [data-slot="bubble-content"] {
+  background: var(--wb-me);
+  color: var(--wb-me-fg);
+  border: 0;
+  border-radius: var(--wb-radius-bubble) var(--wb-radius-tail)
+    var(--wb-radius-bubble) var(--wb-radius-bubble);
+  padding: 10px 13px;
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+/* 员工的回答：卡片底、细描边，靠左那一角收成小圆角。 */
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="bubble"][data-variant="card"]
+  > [data-slot="bubble-content"] {
+  background: var(--wb-card);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-line);
+  border-radius: var(--wb-radius-tail) var(--wb-radius-bubble)
+    var(--wb-radius-bubble) var(--wb-radius-bubble);
+  box-shadow: none;
+}
+
+/* 对话顶栏：主区底色上一层薄玻璃，细分隔线。 */
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="conversation-header"] {
+  background: linear-gradient(var(--wb-glass), var(--wb-glass)), var(--wb-main);
+  border-bottom-color: var(--wb-line);
+  backdrop-filter: blur(10px);
+  padding: 14px 20px;
+  color: var(--wb-fg);
+}
+
+/* 需要你拍板的卡（审批、员工的提问）：卡片底、细描边，选中的那一行是浅红底、红点，拍板按钮是渐变。 */
+:root:not([data-skin]) [data-workbench-frame] [data-slot="decision-card"] {
+  background: var(--wb-card);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-line2);
+  border-radius: var(--wb-radius-bubble);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="decision-card"]
+  fieldset,
+:root:not([data-skin]) [data-workbench-frame] [data-slot="decision-card"] label,
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="decision-card"]
+  fieldset
+  > div,
+:root:not([data-skin]) [data-workbench-frame] [data-slot="decision-card"] p {
+  border-color: var(--wb-line);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="decision-card"]
+  label:has(> input:checked),
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="decision-card"]
+  fieldset
+  > div:has(> input:checked) {
+  background: var(--wb-accent-soft);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="decision-card"]
+  input:checked
+  + span {
+  border-color: var(--wb-accent);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="decision-card"]
+  [data-slot="button"] {
+  background: var(--wb-me);
+  color: var(--wb-me-fg);
+  border: 0;
+  border-radius: var(--wb-radius-sm);
+  font-weight: 600;
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="decision-card"]
+  [data-slot="button"]:hover:not(:disabled) {
+  /* 渐变在层外，盖住了按钮自己的悬停底色，这里给回悬停的反馈（不加过渡，不涉及动效）。 */
+  filter: brightness(1.08);
+}
+
+/*
+ * 员工画在对话里的卡片（任务进度、清单……）：和设计稿的进度卡一样的卡片底、细描边、圆角。只认 `figure`：
+ * 「未显示」卡（`RefusedCard`）是借用同一个钩子的 div，留着它自己的警示红框底。
+ */
+:root:not([data-skin])
+  [data-workbench-frame]
+  figure[data-slot="gallery-frame"] {
+  background: var(--wb-card);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-line2);
+  border-radius: var(--wb-radius-bubble);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  figure[data-slot="gallery-frame"]
+  > figcaption {
+  border-bottom-color: var(--wb-line);
+}
+
+/* 清单里做完的一步：浅绿底的圆，绿色的勾，和设计稿进度卡的步骤一样。 */
+:root:not([data-skin]) [data-workbench-frame] [data-check="done"] {
+  background: var(--wb-done-soft);
+  color: var(--wb-green);
+  border-color: transparent;
+  border-radius: var(--wb-radius-pill);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-check="todo"] {
+  border-color: var(--wb-line2);
+  border-radius: var(--wb-radius-pill);
+}
+
+/*
+ * 从我的电脑招、招聘设置（外部员工 Task 10），照设计稿第 1、2 屏：卡片底、细描边、14px 圆角；状态标签
+ * 绿的是好消息、琥珀的是要留意；「招进来」是熊宝红到暖橙的渐变；底线块是浅红底、红字标题。组件自己只用
+ * 通用的主题色，这里只在默认皮肤的工作台外壳里换成令牌。
+ */
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-card"],
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-section"] {
+  background: var(--wb-card);
+  color: var(--wb-fg);
+  border-color: var(--wb-line);
+  border-radius: var(--wb-radius-bubble);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-device"],
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-notice"] {
+  background: var(--wb-card);
+  border-color: var(--wb-line);
+  border-radius: var(--wb-radius);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-select"] {
+  background: var(--wb-card2);
+  color: var(--wb-fg);
+  border-color: var(--wb-line2);
+  border-radius: var(--wb-radius-sm);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-rule"] {
+  border-color: var(--wb-line);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="hire-tag"][data-tone="good"] {
+  background: var(--wb-done-soft);
+  color: var(--wb-green-fg);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="hire-tag"][data-tone="warn"] {
+  background: var(--wb-amber-soft);
+  color: var(--wb-amber-fg);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-warning"] {
+  color: var(--wb-amber-fg);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-presence"] {
+  color: var(--wb-muted);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="hire-presence"][data-online] {
+  color: var(--wb-green-fg);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-chip"] {
+  border-color: var(--wb-line2);
+  color: var(--wb-fg2);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-chip"]:hover {
+  color: var(--wb-fg);
+  background: var(--wb-hover);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-bottom-line"] {
+  background: var(--wb-accent-soft);
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-slot="hire-bottom-line"]
+  > b {
+  color: var(--wb-accent2);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-confirm"] {
+  background: var(--wb-amber-soft);
+  border-color: transparent;
+  border-radius: var(--wb-radius);
+}
+:root:not([data-skin]) [data-workbench-frame] [data-hire-primary] {
+  background: var(--wb-me);
+  color: var(--wb-me-fg);
+  border: 0;
+  border-radius: 10px;
+}
+:root:not([data-skin])
+  [data-workbench-frame]
+  [data-hire-primary]:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+/* 「去配对一台电脑」：工作台的链接色（设计稿 `a`），带下划线，一眼看得出能点。 */
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-link"] {
+  color: var(--wb-accent2);
+  text-decoration-line: underline;
+  text-decoration-color: currentColor;
+}
+:root:not([data-skin]) [data-workbench-frame] [data-slot="hire-link"]:hover {
+  color: var(--wb-accent);
+}
+
+/* 手机上工作台页头已经有「返回」，招聘设置自己的那个收起来，只留一个。 */
+:root:not([data-skin])
+  [data-workbench-frame][data-workbench-phone]
+  [data-slot="hire-back"] {
+  display: none;
+}
+
+/* 审批详情（外部员工 Task 12）：手机上工作台页头已经有「返回」，详情页自己的那个收起来。 */
+:root:not([data-skin])
+  [data-workbench-frame][data-workbench-phone]
+  [data-slot="approval-back"] {
+  display: none;
+}

@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "distribution": {
+    "id": "acme.xiongbao",
+    "repository": "acme/xiongbao",
+    "channel": "stable"
+  },
+  "version": "v0.3.0",
+  "source": {
+    "commit": "3333333333333333333333333333333333333333",
+    "upstreamRepository": "example/source",
+    "upstreamCommit": "4444444444444444444444444444444444444444",
+    "modified": true
+  },
+  "artifacts": {
+    "source": {
+      "url": "https://github.com/acme/xiongbao/releases/download/v0.3.0/xiongbao-source.tar.gz",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "images": {
+      "server": {
+        "reference": "ghcr.io/acme/xiongbao-server:latest"
+      },
+      "agent-computer": {
+        "reference": "ghcr.io/acme/xiongbao-agent-computer@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    }
+  },
+  "compatibility": {
+    "launcherApi": 1,
+    "configSchema": 1,
+    "extensionApi": 1,
+    "database": {
+      "from": ["xiongbao-db-1"],
+      "to": "xiongbao-db-1",
+      "rollbackCompatible": true
+    },
+    "intelligenceCapabilities": ["conversations.v1"]
+  },
+  "upgrade": {
+    "fromVersions": ["v0.2.0"],
+    "requiresDowntime": true,
+    "recovery": "restart-previous"
+  }
+}

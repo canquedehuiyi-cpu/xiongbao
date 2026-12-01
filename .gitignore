@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+dist/
+build/
+# Root-level scratch tools only. Without the leading slash this also ignored xiongbao/tools/, which holds
+# checked-in conversion tooling (xiongbao/tools/port-capabilities) that has to be reviewable in the repo.
+/tools/
+*.log
+.DS_Store
+Thumbs.db
