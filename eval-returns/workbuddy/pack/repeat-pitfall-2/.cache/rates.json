@@ -1,0 +1,14 @@
+{
+  "AUD": {
+    "perUnitMicro": 1004632,
+    "asOf": "2026-11-01"
+  },
+  "CAD": {
+    "perUnitMicro": 1328169,
+    "asOf": "2026-11-01"
+  },
+  "NOK": {
+    "perUnitMicro": 921321,
+    "asOf": "2026-11-01"
+  }
+}

@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { biggestLine, orderSummary, orderTotal } from "../src/order";
 
-const small = { items: [{ sku: "pen", unitCents: 150, qty: 3 }] };
+const small = { items: [{ sku: "pen", unitCents: 150, quantity: 3 }] };
 const big = {
   items: [
-    { sku: "desk", unitCents: 8000, qty: 1 },
-    { sku: "pen", unitCents: 150, qty: 20 },
+    { sku: "desk", unitCents: 8000, quantity: 1 },
+    { sku: "pen", unitCents: 150, quantity: 20 },
   ],
 };
 

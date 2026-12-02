@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { salesReport, skuRevenue, topSku } from "../src/report";
 
 const orders = [
-  { items: [{ sku: "pen", unitCents: 150, qty: 3 }] },
+  { items: [{ sku: "pen", unitCents: 150, quantity: 3 }] },
   {
     items: [
-      { sku: "desk", unitCents: 8000, qty: 1 },
-      { sku: "pen", unitCents: 150, qty: 20 },
+      { sku: "desk", unitCents: 8000, quantity: 1 },
+      { sku: "pen", unitCents: 150, quantity: 20 },
     ],
   },
 ];

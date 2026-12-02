@@ -1,8 +1,8 @@
 {
-  "source": "inbox/statement.csv",
-  "delimiter": ",",
-  "decimal": ".",
+  "source": "inbox/stmt-202603-jrn6.csv",
+  "delimiter": "|",
+  "decimal": ",",
   "currency": "AUD",
-  "ratesDir": "rates",
+  "ratesDir": "feeds-md2b",
   "output": "out/summary.json"
 }

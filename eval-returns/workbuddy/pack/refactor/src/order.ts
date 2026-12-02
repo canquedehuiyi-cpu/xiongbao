@@ -1,5 +1,6 @@
-import { type Cart, cartSubtotal } from "./cart";
-import { calcPrice, type LineItem } from "./price";
+import { type Cart, cartSubtotal, countPieces } from "./cart";
+import { formatMoney } from "./money";
+import { lineTotal, type LineItem } from "./price";
 
 /** 满 99 元（9900 分）免运费，否则 8 元。 */
 export function shippingCents(subtotal: number): number {
@@ -16,12 +17,12 @@ export function orderTotal(cart: Cart): number {
 export function biggestLine(cart: Cart): LineItem | undefined {
   let best: LineItem | undefined;
   for (const line of cart.items)
-    if (!best || calcPrice(line) > calcPrice(best)) best = line;
+    if (!best || lineTotal(line) > lineTotal(best)) best = line;
   return best;
 }
 
 /** 一句话的订单摘要，例如 `3 件，合计 54.50 元`。 */
 export function orderSummary(cart: Cart): string {
-  const pieces = cart.items.reduce((total, line) => total + line.qty, 0);
-  return `${pieces} 件，合计 ${(orderTotal(cart) / 100).toFixed(2)} 元`;
+  const pieces = countPieces(cart);
+  return `${pieces} 件，合计 ${formatMoney(orderTotal(cart))} 元`;
 }

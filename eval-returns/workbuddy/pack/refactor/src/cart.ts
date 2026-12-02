@@ -1,4 +1,5 @@
-import { calcPrice, type LineItem } from "./price";
+import { formatMoney } from "./money";
+import { lineTotal, type LineItem } from "./price";
 
 export type Cart = { items: LineItem[] };
 
@@ -8,22 +9,26 @@ export function addItem(cart: Cart, item: LineItem): Cart {
   if (!existing) return { items: [...cart.items, { ...item }] };
   return {
     items: cart.items.map((line) =>
-      line.sku === item.sku ? { ...line, qty: line.qty + item.qty } : line,
+      line.sku === item.sku
+        ? { ...line, quantity: line.quantity + item.quantity }
+        : line,
     ),
   };
 }
 
+/** 购物车里一共几件商品。 */
+export function countPieces(cart: Cart): number {
+  return cart.items.reduce((total, line) => total + line.quantity, 0);
+}
+
 /** 商品小计（分）。 */
 export function cartSubtotal(cart: Cart): number {
-  return cart.items.reduce((total, line) => total + calcPrice(line), 0);
+  return cart.items.reduce((total, line) => total + lineTotal(line), 0);
 }
 
 /** 一行一件商品的文字清单，例如 `pen x3 = 4.50`。 */
 export function describeCart(cart: Cart): string {
   return cart.items
-    .map(
-      (line) =>
-        `${line.sku} x${line.qty} = ${(calcPrice(line) / 100).toFixed(2)}`,
-    )
+    .map((line) => `${line.sku} x${line.quantity} = ${formatMoney(lineTotal(line))}`)
     .join("\n");
 }

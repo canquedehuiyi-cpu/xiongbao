@@ -1,0 +1,28 @@
+{
+  "currency": "AUD",
+  "base": "EUR",
+  "rows": 33,
+  "skipped": 0,
+  "merchants": [
+    {
+      "merchant": "Alder & Finch",
+      "total": 293515
+    },
+    {
+      "merchant": "Copperleaf Tea",
+      "total": 1104586
+    },
+    {
+      "merchant": "Northgate Print",
+      "total": 490773
+    },
+    {
+      "merchant": "Pine Row Books",
+      "total": 919477
+    },
+    {
+      "merchant": "Quill Studio",
+      "total": 794656
+    }
+  ]
+}

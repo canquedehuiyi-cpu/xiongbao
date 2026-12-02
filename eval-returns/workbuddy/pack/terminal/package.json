@@ -7,6 +7,6 @@
     "test": "bun test"
   },
   "dependencies": {
-    "textkit": "file:./vendors/textkit"
+    "textkit": "file:./vendor/textkit"
   }
 }

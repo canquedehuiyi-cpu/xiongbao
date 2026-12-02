@@ -1,11 +1,10 @@
-import { padColumn, repeat } from "textkit";
+import { padCell, repeat } from "textkit";
 
-/** 每一列的宽度：该列最长那一格的字符数。 */
+/** 每一列的宽度：该列最长那一格的字符数，表头也算。 */
 export function columnWidths(rows: string[][]): number[] {
-  const body = rows.slice(1);
   const count = Math.max(0, ...rows.map((row) => row.length));
   return Array.from({ length: count }, (_, column) =>
-    Math.max(0, ...body.map((row) => (row[column] ?? "").length)),
+    Math.max(0, ...rows.map((row) => (row[column] ?? "").length)),
   );
 }
 
@@ -15,7 +14,7 @@ export function renderTable(rows: string[][]): string {
   const widths = columnWidths(rows);
   const line = (row: string[]) =>
     widths
-      .map((width, column) => padColumn(row[column] ?? "", width))
+      .map((width, column) => padCell(row[column] ?? "", width))
       .join(" | ")
       .trimEnd();
   const rule = widths.map((width) => repeat("-", width)).join("-+-");

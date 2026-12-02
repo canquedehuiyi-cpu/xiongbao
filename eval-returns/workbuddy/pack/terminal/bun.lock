@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "report-cli",
+      "dependencies": {
+        "textkit": "file:./vendor/textkit",
+      },
+    },
+  },
+  "packages": {
+    "textkit": ["textkit@file:vendor/textkit", {}],
+  }
+}
