@@ -20,6 +20,7 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { NextSteps } from "@xiongbao/shared/next-steps";
 import { GroupChat, groupTurnEnding } from "@/components/channels/group-chat";
+import { addressedNextSteps } from "@/lib/channels/next-step-ending";
 import { type GroupMessage, groupKeys } from "@/lib/groups";
 import { settleReactWork } from "./settle-react-work";
 
@@ -455,4 +456,71 @@ test("cached next steps stay hidden while a turn runs or a reply waits", async (
     gets = 0;
   }
   expect(posts).toHaveLength(0);
+}, 15_000);
+
+test("next steps after one employee's turn are addressed to it; after several, to no one", () => {
+  const names = new Map([
+    [ADA, "Ada"],
+    [GRACE, "Grace"],
+  ]);
+  const one = [person("p1"), reply("r1", ADA)];
+  expect(addressedNextSteps(SUGGESTIONS, one, names)).toEqual([
+    "@Ada 检查一遍结果",
+    "@Ada 把结果整理成文件给我",
+    "@Ada 接下来还能做什么",
+  ]);
+  // 两位都回过：原样，由全员接。
+  expect(
+    addressedNextSteps(SUGGESTIONS, [...one, reply("r2", GRACE)], names),
+  ).toEqual([...SUGGESTIONS]);
+  // 只看最后一条人说的话之后：上一轮 Grace 说过不算。
+  expect(
+    addressedNextSteps(
+      SUGGESTIONS,
+      [person("p0"), reply("r0", GRACE), ...one],
+      names,
+    )[0],
+  ).toBe("@Ada 检查一遍结果");
+  // 名字查不到、还没有员工回话、句子已经点了名：都不加。
+  expect(addressedNextSteps(SUGGESTIONS, one, new Map())).toEqual([
+    ...SUGGESTIONS,
+  ]);
+  expect(addressedNextSteps(SUGGESTIONS, [person("p1")], names)).toEqual([
+    ...SUGGESTIONS,
+  ]);
+  expect(addressedNextSteps(["@Grace 你来看看"], one, names)).toEqual([
+    "@Grace 你来看看",
+  ]);
+});
+
+test("a step limit hit by one employee offers 继续 to that employee only, and sends it that way", async () => {
+  messages = [person("p1"), reply("r1", ADA, { stepLimit: { steps: 80 } })];
+  cached = {
+    messageId: "r1",
+    suggestions: ["继续", "先说说做到哪了", "换个思路试试"],
+    source: "fallback",
+  };
+  let sent: { text: string; agentId: string | null } | null = null;
+  onSend = (body) => {
+    sent = body;
+  };
+  const view = conversation();
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const second = await view.findByRole(
+    "button",
+    { name: "@Ada 先说说做到哪了" },
+    { timeout: 5000 },
+  );
+  expect(chip(view, "@Ada 换个思路试试")).not.toBeNull();
+  expect(chip(view, "先说说做到哪了")).toBeNull();
+
+  await user.click(second);
+  const box = view.getByRole("textbox", { name: "消息" });
+  await waitFor(() => expect(box.textContent).toBe("@Ada 先说说做到哪了"));
+  await user.click(box);
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(sent).not.toBeNull(), { timeout: 5000 });
+  expect((sent as unknown as { text: string }).text).toBe(
+    "@Ada 先说说做到哪了",
+  );
 }, 15_000);
