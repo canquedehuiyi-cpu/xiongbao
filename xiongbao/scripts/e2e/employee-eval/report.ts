@@ -5,7 +5,8 @@
  * 用法：bun scripts/e2e/employee-eval/report.ts <结果目录>
  * 目录里有哪几份（xiongbao.json、xiongbao-chat.json、xiongbao-group.json、codex.json、workbuddy.json、smoke.json、smoke-chat.json）就合哪几份，缺的
  * 那一侧在表里显示「—」。有单聊路径的结果（`-chat`）时，五道题的表里看板和单聊并排，另出一张两条路径的验收对比表
- * （通过率、token、步数、墙钟、中途停、计划、子代理），Codex 的对照列照旧。
+ * （通过率、token、步数、墙钟、中途停、计划、子代理），Codex 的对照列照旧。有 workbuddy.json 时标题写「三方」，开头
+ * 另出一张「三方对比」表（交给 WorkBuddy 手跑的题：熊宝单聊、Codex、WorkBuddy 的通过、token、墙钟），没有它时报告不变。
  */
 
 import {
@@ -20,6 +21,7 @@ import {
   DELIVERABLES_SUITE,
   HARD_SUITE,
   isDeliverableTask,
+  MANUAL_TASKS,
   REPEAT_PITFALL_TASK,
   REPEAT_TASKS,
   TASK_TITLES,
@@ -806,6 +808,75 @@ function header(results: EvalResults[]): string[] {
   return lines;
 }
 
+/**
+ * 三方对比（有 workbuddy.json 才出）：交给 WorkBuddy 手跑的那几道题，熊宝走单聊路径、Codex、WorkBuddy 各自的
+ * 通过、token、墙钟。熊宝、Codex 的记录从所有非冒烟的结果文件里找（交付题可能单独一份文件）；没有记录、墙钟没记下都显示「—」。
+ */
+export function threeWaySection(results: EvalResults[]): string[] {
+  const recordsOf = (
+    pick: (side: EvalResults, record: EvalRecord) => boolean,
+  ) =>
+    results
+      .filter((side) => side.suite !== "smoke")
+      .flatMap((side) => side.records.filter((record) => pick(side, record)));
+  const columns = [
+    {
+      label: "熊宝单聊",
+      records: recordsOf(
+        (side, record) =>
+          side.side === "xiongbao" && pathOfRecord(record, side) === "chat",
+      ),
+    },
+    { label: "Codex", records: recordsOf((side) => side.side === "codex") },
+    {
+      label: "WorkBuddy",
+      records: recordsOf((side) => side.side === "workbuddy"),
+    },
+  ];
+  const find = (records: EvalRecord[], task: string) =>
+    records.findLast((record) => record.task === task);
+  const passOf = (records: EvalRecord[]) => {
+    const scored = MANUAL_TASKS.map((task) => find(records, task)).filter(
+      (record): record is EvalRecord =>
+        record !== undefined && !record.error?.startsWith("不适用"),
+    );
+    return scored.length
+      ? `${scored.filter((record) => record.passed).length}/${scored.length}`
+      : DASH;
+  };
+  const wall = (record: EvalRecord | undefined) =>
+    record && !record.wallUnknown ? seconds(record.wallMs) : DASH;
+  return [
+    `## 三方对比（${columns
+      .map((column) => `${column.label} ${passOf(column.records)}`)
+      .join("，")}）`,
+    "",
+    table(
+      [
+        "题",
+        ...columns.flatMap((column) => [
+          `${column.label} 通过`,
+          `${column.label} token`,
+          `${column.label} 墙钟`,
+        ]),
+      ],
+      MANUAL_TASKS.map((task) => [
+        `${TASK_TITLES[task]}（${task}）`,
+        ...columns.flatMap((column) => {
+          const record = find(column.records, task);
+          return [
+            verdict(record) + (record?.timedOut ? " ⏱" : ""),
+            tokens(record),
+            wall(record),
+          ];
+        }),
+      ]),
+    ),
+    "",
+    "只列交给 WorkBuddy 手跑的题。WorkBuddy 的 token 是 DeepSeek 后台累计用量前后之差，墙钟是人工记的开始、结束时间；没有记录或没记下显示「—」。有坑可学（repeat-pitfall）：WorkBuddy 两次都过才算过，token、墙钟取第二次；Codex 这道题只作对照。",
+  ];
+}
+
 export function renderReport(results: EvalResults[]): string {
   const taskSide = (path: EvalPath) =>
     results.find(
@@ -837,25 +908,32 @@ export function renderReport(results: EvalResults[]): string {
         ]
       : [{ label: "熊宝", results: board }];
   const out: string[] = [
-    "# 熊宝员工 vs Codex 对标评测",
+    workbuddy
+      ? "# 熊宝员工 / Codex / WorkBuddy 三方对标评测"
+      : "# 熊宝员工 vs Codex 对标评测",
     "",
     ...header(results),
     "",
   ];
+  if (workbuddy) out.push(...threeWaySection(results), "");
 
   if (board || chat || groupSide || codex) {
     const find = (side: EvalResults | undefined, task: string) =>
       side?.records.find((record) => record.task === task);
     const tasks = TASKS.filter(
       (task) =>
-        mineSides.some((mine) => find(mine.results, task)) || find(codex, task),
+        mineSides.some((mine) => find(mine.results, task)) ||
+        find(codex, task) ||
+        find(workbuddy, task),
     );
     const marked = (record: EvalRecord | undefined) =>
       verdict(record) + (record?.timedOut ? " ⏱" : "");
     out.push(
       `## 五道题（${mineSides
         .map((mine) => `${mine.label} ${passCount(mine.results, TASKS)}`)
-        .join("，")}，Codex ${passCount(codex, TASKS)}）`,
+        .join("，")}，Codex ${passCount(codex, TASKS)}${
+        workbuddy ? `，WorkBuddy ${passCount(workbuddy, TASKS)}` : ""
+      }）`,
       "",
     );
     out.push(

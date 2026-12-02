@@ -124,3 +124,99 @@ test("ratioCell", () => {
   expect(ratioCell(200, null)).toBe("—");
   expect(ratioCell(1, 0)).toBe("—");
 });
+
+const threeWay = (report: string) => {
+  const lines = report.split("\n");
+  const head = lines.findIndex((line) => line.startsWith("| 题 |"));
+  const header = cells(lines[head] ?? "");
+  const rowOf = (task: string) =>
+    cells(
+      lines.slice(head + 2).find((line) => line.includes(`（${task}）`)) ?? "",
+    );
+  return { header, rowOf, heading: lines.find((l) => l.startsWith("## 三方")) };
+};
+
+test("three-way table: 熊宝单聊 / Codex / WorkBuddy, dashes for gaps", () => {
+  const report = renderReport([
+    mine,
+    codex,
+    results("workbuddy", [
+      manualRecord(),
+      record("data", {
+        passed: false,
+        wallMs: 0,
+        wallUnknown: true,
+        tokens: { input: null, output: null, total: null },
+      }),
+    ]),
+  ]);
+  expect(
+    report.startsWith("# 熊宝员工 / Codex / WorkBuddy 三方对标评测\n"),
+  ).toBe(true);
+  const { header, rowOf, heading } = threeWay(report);
+  expect(header).toEqual([
+    "题",
+    "熊宝单聊 通过",
+    "熊宝单聊 token",
+    "熊宝单聊 墙钟",
+    "Codex 通过",
+    "Codex token",
+    "Codex 墙钟",
+    "WorkBuddy 通过",
+    "WorkBuddy token",
+    "WorkBuddy 墙钟",
+  ]);
+  expect(rowOf("office")).toEqual([
+    "多步办公（office）",
+    "✅ 通过",
+    "1,200",
+    "60 s",
+    "✅ 通过",
+    "1,200",
+    "90 s",
+    "✅ 通过",
+    "3,456",
+    "120 s",
+  ]);
+  expect(rowOf("data")).toEqual([
+    "数据处理（data）",
+    "—",
+    "—",
+    "—",
+    "—",
+    "—",
+    "—",
+    "❌ 未过",
+    "—",
+    "—",
+  ]);
+  expect(rowOf("repeat-pitfall")[0]).toContain("repeat-pitfall");
+  expect(heading).toBe("## 三方对比（熊宝单聊 1/1，Codex 1/1，WorkBuddy 1/2）");
+  // 五道题的标题也数 WorkBuddy，且 WorkBuddy 独有的题也出行。
+  expect(report).toContain("Codex 1/1，WorkBuddy 1/2）");
+  expect(mainTable(report).header).toContain("WorkBuddy");
+  expect(report).toContain("| 数据处理（data） |");
+});
+
+test("three-way table shows when workbuddy.json is the only file", () => {
+  const report = renderReport([workbuddy()]);
+  const { rowOf, heading } = threeWay(report);
+  expect(heading).toBe("## 三方对比（熊宝单聊 —，Codex —，WorkBuddy 1/1）");
+  expect(rowOf("office").slice(1)).toEqual([
+    "—",
+    "—",
+    "—",
+    "—",
+    "—",
+    "—",
+    "✅ 通过",
+    "3,456",
+    "120 s",
+  ]);
+});
+
+test("board-path records are not the 熊宝单聊 column", () => {
+  const board = results("xiongbao", [record("office")], { path: "board" });
+  const { rowOf } = threeWay(renderReport([board, workbuddy()]));
+  expect(rowOf("office")[1]).toBe("—");
+});
