@@ -7,7 +7,7 @@ import { type Check, REPEAT_TASK, TASK_TITLES, type TaskName } from "./lib";
 import type { Capabilities, PromptChars } from "./metrics";
 import { addWallSplits, type WallSplit } from "./wall-split";
 
-export type Side = "xiongbao" | "codex";
+export type Side = "xiongbao" | "codex" | "workbuddy";
 export type Suite = "tasks" | "smoke";
 /** 熊宝侧的执行路径：看板派活，或单聊接口（`EVAL_PATH`）。没写这个字段的旧结果文件是看板路径。 */
 export type EvalPath = "board" | "chat" | "group";
@@ -114,6 +114,8 @@ export type EvalRecord = {
   title: string;
   passed: boolean;
   wallMs: number;
+  /** 墙钟没记下来（WorkBuddy 手跑的回收表没填时间），`wallMs` 是 0 而不是真值。 */
+  wallUnknown?: true;
   /** 撞上了墙钟上限。 */
   timedOut: boolean;
   /**
