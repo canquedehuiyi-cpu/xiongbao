@@ -173,6 +173,8 @@
 
 **能力页签**（`components/resources/resource-tabs.tsx`）：去掉「插件」「技能」「模型库」三格和右侧「组件」小链接；剩知识库、WakerFlow、公开项目，小链接记忆与信息源、角色模板、我的。`/capabilities` 默认页签改为知识库。
 
+> 调整（用户 2026-12-02：「SKILL、插件、连接器都属于能力市场范围的」，能力里找不到它们不方便）：资源入口下面加一组「能力市场」三格：技能 → `/settings/connections/skills`、插件 → `/settings/connections/apps`、连接器 → `/settings/connections/apps#connectors`（连接子页「员工可用的连接器」一节）。页面仍只有一份，在 设置 › 连接与技能；这三格只是入口，不是能力的页签，不会是当前页签。第一条原则「子页只从话题页进入」对这三个子页放宽这一处。
+
 **经典皮肤和其他皮肤**：读同一份 `NAVIGATION`，跟着变；经典皮肤账户菜单去掉「管理」；经典皮肤的管理后台外壳（`AdminSidebar`、「返回应用」）随管理后台删除。设置在经典皮肤里照旧用 `AppShell` + 设置侧栏。
 
 **入口栏归属**（`lib/navigation.ts` 的 `railForPath`）：`/settings/*` 归「我」；`/admin` 前缀从表里删掉（地址都重定向走了）。

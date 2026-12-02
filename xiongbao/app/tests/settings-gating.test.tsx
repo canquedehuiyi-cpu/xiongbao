@@ -883,8 +883,12 @@ function expectedSubpage(path: SubpagePath, audience: AudienceName): Subpage {
     case "/settings/connections/apps":
       return {
         ...stays,
-        // ★ 团队的应用、只用已批准的 MCP 服务器；▲ 员工可用的连接器。
-        sections: admin ? ["team-apps", "mcp-servers"] : [],
+        // ▲ 员工可用的连接器（`#connectors`，能力 › 能力市场的「连接器」链到这里）；★ 团队的应用、只用已批准的
+        // MCP 服务器。
+        sections: [
+          ...(personal ? [] : ["connectors"]),
+          ...(admin ? ["team-apps", "mcp-servers"] : []),
+        ],
         connectorsForBots: !personal,
       };
     case "/settings/connections/apps/notion/tools/search":

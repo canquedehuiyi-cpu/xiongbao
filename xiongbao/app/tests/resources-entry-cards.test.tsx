@@ -274,8 +274,54 @@ test("three entry cells in one panel are the first links of the navigation; the 
       ?.getAttribute("data-state"),
   ).toBe("idle");
   expect(flows.getAttribute("data-state")).toBe("idle");
-  // 技能不再是能力的页签（A53）。
+  // 技能不再是能力的页签（A53）：它在下面的「能力市场」里，是去设置的入口，不在页签导航里。
   expect(within(nav).queryByRole("link", { name: "技能" })).toBeNull();
+});
+
+test("能力市场 sits under 资源入口: 技能, 插件 and 连接器 are entries to their pages in 设置 › 连接与技能, never the open tab", async () => {
+  const { view, router, user } = draw();
+  const market = await view.findByRole("navigation", { name: "能力市场" });
+  const section = market.closest("section");
+  expect(
+    document.getElementById(section?.getAttribute("aria-labelledby") ?? "")
+      ?.textContent,
+  ).toBe("能力市场");
+  // Under the 资源入口 panel, not inside the 能力 tab navigation.
+  const tabs = view.getByRole("navigation", { name: "能力" });
+  expect(tabs.contains(market)).toBe(false);
+  expect(
+    tabs.compareDocumentPosition(market) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+
+  const row = market.querySelector("[data-slot='capability-market-cards']");
+  expect(row?.className).toContain("grid-cols-3");
+  const links = within(row as HTMLElement).getAllByRole("link");
+  expect(
+    links.map(
+      (link) =>
+        link.querySelector("[data-slot='entry-label']")?.textContent ?? "",
+    ),
+  ).toEqual(["技能", "插件", "连接器"]);
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "/settings/connections/skills",
+    "/settings/connections/apps",
+    "/settings/connections/apps#connectors",
+  ]);
+  for (const link of links) {
+    // They lead elsewhere, so none is ever the current page, and each says where it goes.
+    expect(link.getAttribute("aria-current")).toBeNull();
+    expect(
+      document.getElementById(link.getAttribute("aria-describedby") ?? "")
+        ?.textContent,
+    ).toContain("设置 › 连接与技能");
+  }
+
+  await user.click(within(market).getByRole("link", { name: "连接器" }));
+  await waitFor(() =>
+    expect(router.state.location.pathname).toBe("/settings/connections/apps"),
+  );
+  expect(router.state.location.hash).toBe("connectors");
+  expect(await view.findByText("连接子页")).toBeTruthy();
 });
 
 test("记忆与信息源, 角色模板 and 我的 are the secondary links of the 资源入口 section, each to its own address", async () => {
