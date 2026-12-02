@@ -3,6 +3,7 @@ import {
   mutationOptions,
   type QueryClient,
 } from "@tanstack/react-query";
+import type { NextStepEnding, NextSteps } from "@xiongbao/shared/next-steps";
 import { botLifecycleKeys } from "@/lib/bot-lifecycle/queries";
 import { client, tryClient } from "@/lib/client";
 import { settingsKeys } from "@/lib/settings/queries";
@@ -196,5 +197,25 @@ export function deleteChannelMutationOptions(
     // navigation happens with nothing to complain about.
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: channelKeys.list() }),
+  });
+}
+
+/** Ask the server to write the next steps for a turn that just ended, and keep what it answers. */
+export function requestNextStepsMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (variables: {
+      channelId: string;
+      ending: NextStepEnding;
+    }): Promise<NextSteps | null> =>
+      client(`/api/channels/${variables.channelId}/next-steps`, "nextSteps", {
+        method: "POST",
+        body: { ending: variables.ending },
+        fallback: "无法生成下一步提示",
+      }),
+    onSuccess: (data, variables) =>
+      queryClient.setQueryData(
+        channelKeys.nextSteps(variables.channelId),
+        data,
+      ),
   });
 }
