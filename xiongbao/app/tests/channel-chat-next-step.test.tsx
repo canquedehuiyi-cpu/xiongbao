@@ -25,6 +25,7 @@ import userEvent from "@testing-library/user-event";
 import type { NextSteps } from "@xiongbao/shared/next-steps";
 import { z } from "zod";
 import { ChannelChat } from "@/components/channels/channel-chat";
+import { NextStepPreference } from "@/components/settings/next-step-preference";
 import {
   type AgentChannel,
   type ChannelPage,
@@ -101,6 +102,9 @@ let stopSecondRun: (() => void) | null = null;
 let questionsAfterRun: unknown[] = [];
 /** Approval requests the inbox lists once a run has started. */
 let requestsAfterRun: unknown[] = [];
+/** Holds a `PATCH /api/settings/preferences` until released, when set. */
+let patchGate: Promise<void> | null = null;
+let patches: unknown[] = [];
 let originalFetch: typeof fetch;
 let originalSocket: typeof WebSocket;
 
@@ -207,6 +211,16 @@ beforeAll(() => {
             onboarding: null,
           },
         });
+      if (
+        url.pathname === "/api/settings/preferences" &&
+        request.method === "PATCH"
+      ) {
+        const patch = (await request.json()) as Record<string, unknown>;
+        patches.push(patch);
+        await patchGate;
+        preferences = { ...preferences, ...patch };
+        return NativeResponse.json({ preferences });
+      }
       if (url.pathname === "/api/settings/preferences")
         return NativeResponse.json({ preferences });
       if (url.pathname === "/api/agents")
@@ -249,6 +263,8 @@ beforeEach(() => {
   preferences = { messageListEmphasis: "thread", nextStepSuggestions: true };
   questionsAfterRun = [];
   requestsAfterRun = [];
+  patchGate = null;
+  patches = [];
   runAnswer = null;
   stopSecondRun = null;
   ending = (run) => [{ type: "RUN_FINISHED", ...run }];
@@ -644,3 +660,51 @@ test("typing and clearing the box while the next steps are on their way keeps th
   expect(view.queryByText(SUGGESTIONS[0])).toBeNull();
   expect(chip(view, SUGGESTIONS[1])).toBeNull();
 }, 15_000);
+
+test("turning the setting off in an open conversation hides the next steps at once and asks no more", async () => {
+  let release = () => {};
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <ChatRuntimeProvider runtimeUrl="http://localhost/api/runtime">
+        <LookAround />
+        <NextStepPreference />
+        <ChannelChat channel={channelA} runtimeAgentId={BOT} />
+      </ChatRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  const user = await ask(view, "把竞品报告写完");
+  await waitFor(() => expect(posts).toHaveLength(1), { timeout: 5000 });
+  expect(
+    await view.findByText(SUGGESTIONS[0], undefined, { timeout: 5000 }),
+  ).toBeTruthy();
+  expect(chip(view, SUGGESTIONS[1])).not.toBeNull();
+
+  // 保存还在路上（PATCH 被拦住）：开关一拨，灰字和按钮当场就收起，不等服务器。
+  patchGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const toggle = view.getByRole("switch", { name: "输入框下一步提示" });
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  await user.click(toggle);
+  await waitFor(() => expect(patches).toHaveLength(1));
+  expect(patches[0]).toEqual({ nextStepSuggestions: false });
+  await waitFor(() => expect(view.queryByText(SUGGESTIONS[0])).toBeNull());
+  expect(chip(view, SUGGESTIONS[1])).toBeNull();
+  expect(chip(view, SUGGESTIONS[2])).toBeNull();
+  await act(async () => {
+    release();
+  });
+  await waitFor(() =>
+    expect(toggle.getAttribute("aria-checked")).toBe("false"),
+  );
+
+  // 再跑一轮：不再要。
+  const box = view.getByRole("textbox", { name: "消息" });
+  await user.type(box, "再导出一份");
+  await user.click(view.getByRole("button", { name: "发送消息" }));
+  await waitFor(() => expect(runs).toHaveLength(2), { timeout: 5000 });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 500)));
+  expect(posts).toHaveLength(1);
+  expect(view.queryByText(SUGGESTIONS[0])).toBeNull();
+  expect(chip(view, SUGGESTIONS[1])).toBeNull();
+}, 20_000);
