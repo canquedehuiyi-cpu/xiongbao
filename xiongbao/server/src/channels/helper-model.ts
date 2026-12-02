@@ -84,7 +84,7 @@ export function createHelperModel(
     );
 
     if (!response.ok) {
-      // Capped: this lands on the work item's row, and an HTML error page would land there whole.
+      // Capped: the message is logged and stored by callers, and an HTML error page would land whole.
       const detail = oneLine(await response.text().catch(() => ""), 200);
       throw new Error(
         `The model refused the ${options.purpose} request: ${response.status} ${detail}`.trim(),

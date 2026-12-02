@@ -3,6 +3,7 @@ import { NEXT_STEP_FALLBACK } from "@xiongbao/shared/next-steps";
 import { Hono } from "hono";
 import type { AgentActor } from "../src/agents/profile-types";
 import type { AppVariables } from "../src/auth/guards";
+import { createHelperModel } from "../src/channels/helper-model";
 import {
   createNextStepRoutes,
   createNextStepService,
@@ -78,7 +79,7 @@ test("timeout, error, no key and junk fall back", async () => {
   const cases: [string, () => Promise<string | null>, number?][] = [
     [
       "timeout",
-      () => new Promise((resolve) => setTimeout(() => resolve(GOOD), 4000)),
+      () => new Promise((resolve) => setTimeout(() => resolve(GOOD), 200)),
       50,
     ],
     [
@@ -164,8 +165,83 @@ test("the turn is read from messages and from group rows", () => {
   expect(
     lastTurnOfGroup([
       { id: "g1", agentId: null, text: "分头查" },
-      { id: "g2", agentId: "a", text: "我查A" },
-      { id: "g3", agentId: "b", text: "我查B" },
+      { id: "g2", agentId: "a", text: "我查A", status: "completed" },
+      { id: "g3", agentId: "b", text: "我查B", status: "completed" },
     ]),
   ).toEqual({ lastMessageId: "g3", request: "分头查", reply: "我查B" });
+});
+
+test("clean keeps leading digits that are part of the sentence", () => {
+  expect(
+    parseNextSteps("10 分钟后提醒我\n3D 打印一份\n2024 年报再核一遍"),
+  ).toEqual(["10 分钟后提醒我", "3D 打印一份", "2024 年报再核一遍"]);
+});
+
+test("a preamble line is dropped", () => {
+  expect(
+    parseNextSteps("Here are three suggestions:\n检查一遍\n导出文件\n发给同事"),
+  ).toEqual(["检查一遍", "导出文件", "发给同事"]);
+});
+
+test("group turns use settled rows only", () => {
+  const rows = [
+    { id: "g1", agentId: null, text: "分头查", status: "completed" },
+    { id: "g2", agentId: "a", text: "我查A", status: "completed" },
+    { id: "g3", agentId: "b", text: "私人草稿", status: "running" },
+  ];
+  expect(lastTurnOfGroup(rows)).toBeNull();
+  expect(
+    lastTurnOfGroup([
+      ...rows.slice(0, 2),
+      { ...rows[2], status: "failed" } as never,
+    ])?.lastMessageId,
+  ).toBe("g3");
+  const mid = [
+    rows[0],
+    rows[2],
+    { id: "g4", agentId: "c", text: "好了", status: "completed" },
+  ];
+  expect(lastTurnOfGroup(mid as never)?.reply).toBe("好了");
+});
+
+test("simultaneous generates share one ask", async () => {
+  const { service, asked } = harness({
+    ask: () => new Promise((resolve) => setTimeout(() => resolve(GOOD), 30)),
+  });
+  const [a, b] = await Promise.all([
+    service.generate(OWNER, "channel-1", "done"),
+    service.generate(OWNER, "channel-1", "done"),
+  ]);
+  expect(asked).toHaveLength(1);
+  expect(a).toEqual(b);
+});
+
+test("the excerpt is delimited and named in the instruction", async () => {
+  const { service, asked } = harness();
+  await service.generate(OWNER, "channel-1", "done");
+  expect(asked[0]).toContain("<conversation>");
+  expect(asked[0]).toContain("<person>\n整理报告\n</person>");
+  expect(NEXT_STEP_INSTRUCTION).toContain("<conversation>");
+});
+
+test("the helper aborts its call when the timeout fires", async () => {
+  let aborted = false;
+  const ask = createHelperModel({
+    model: "m",
+    resolveApiKey: async () => "key",
+    environment: {},
+    instruction: "x",
+    purpose: "next-steps",
+    maxTokens: 16,
+    timeoutMs: 30,
+    fetchImpl: ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        });
+      })) as unknown as typeof fetch,
+  });
+  await expect(ask("hi")).rejects.toThrow();
+  expect(aborted).toBe(true);
 });

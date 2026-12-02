@@ -223,7 +223,16 @@ import {
   groupSourceForRun,
 } from "./channels/group";
 import { createGroupRoster } from "./channels/group-roster";
+import { createHelperModel } from "./channels/helper-model";
 import { createModelChoices } from "./channels/model-choice";
+import {
+  createNextStepRoutes,
+  createNextStepService,
+  lastTurnOfGroup,
+  lastTurnOfMessages,
+  NEXT_STEP_INSTRUCTION,
+  NEXT_STEP_TIMEOUT_MS,
+} from "./channels/next-steps";
 import { type ChannelStore, createChannelStore } from "./channels/routes";
 import { createStallGuard } from "./channels/stall-guard";
 import {
@@ -232,14 +241,6 @@ import {
   summariseClaimedChannels,
 } from "./channels/summary";
 import { createThreadIdentity } from "./channels/thread-identity";
-import { createHelperModel } from "./channels/helper-model";
-import {
-  createNextStepRoutes,
-  createNextStepService,
-  lastTurnOfGroup,
-  lastTurnOfMessages,
-  NEXT_STEP_INSTRUCTION,
-} from "./channels/next-steps";
 import { createChannelTitler } from "./channels/titler";
 import { headlessComponentCatalog } from "./components/headless";
 import { createSandboxedStore } from "./components/sandboxed";
@@ -6260,6 +6261,8 @@ await startupLifecycle.run(async (startup) => {
       instruction: NEXT_STEP_INSTRUCTION,
       purpose: "next-steps",
       maxTokens: 256,
+      // Aborts the call itself, so a fallback shown at 3 s leaves nothing running behind it.
+      timeoutMs: NEXT_STEP_TIMEOUT_MS,
     }),
   });
   app.route(
