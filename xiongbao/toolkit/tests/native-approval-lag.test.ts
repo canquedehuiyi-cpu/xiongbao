@@ -14,7 +14,8 @@ import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
  * 调用已发出就等到中间件处理到为止：服务器工具都包在 `executeNativeApprovalTool` 里，先等审批中间件处理到
  * 这次调用的 `TOOL_CALL_END`，最多 2 秒。中间件逐个事件处理、每个事件都克隆一遍整段历史，所以长历史、
  * 一步里思考很多、参数一小片一小片流出时，模型确实发出的调用会晚于 2 秒才被处理到，以前就被判成
- * 「not emitted through AG-UI」。现在源头流里出现过它就一直等；源头从没出现过才照旧 2 秒报错。
+ * 「not emitted through AG-UI」。现在源头流里出现过它就等（上限 60 秒）；源头从没出现过才照旧 2 秒报错。
+ * 中间件本身也不再逐个事件克隆历史，见 `native-approval-middleware.test.ts`。
  */
 
 const usage = {
@@ -120,8 +121,9 @@ const input = {
 
 /**
  * 源头一口气（同步）发出：开始、一个 CUSTOM「stall」、调用 x 的开始和结束，之后一直开着。
- * 订阅方收到 stall 时忙等 2.1 秒，中间件就卡在 x 前面：x 的 2 秒计时器已经到点，排在中间件下一次
- * `setTimeout(0)` 之前先跑。这样「源头发出了、中间件晚于 2 秒才处理到」是确定的，不靠机器快慢。
+ * 订阅方收到 stall 时忙等 2.1 秒：x 在订阅方卡完之后才发出，那时中间件的归约器（只走微任务）还没处理到它。
+ * 修 PR 之前的中间件每个事件都等一轮 `setTimeout(0)`，x 的 2 秒计时器会先到点；现在不论哪种实现，
+ * 「源头发出了、中间件还没处理到」都是确定的，不靠机器快慢。
  */
 function stalledRun(after?: () => void) {
   const scope = nativeRunScope();
