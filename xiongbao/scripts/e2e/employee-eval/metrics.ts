@@ -532,6 +532,20 @@ export function analyzeXiongbao(
   };
 }
 
+/**
+ * Codex 的一次 `file_change` 只动了文字文件（与熊宝侧 {@link changesWork} 同一条 `isProseFile` 规则）：不算改动。
+ * 没列出路径的改动照旧算改动。
+ */
+function proseOnlyChange(item: Record<string, unknown>): boolean {
+  const paths = Array.isArray(item.changes)
+    ? (item.changes as { path?: unknown }[]).map((change) => change?.path)
+    : [];
+  return (
+    paths.length > 0 &&
+    paths.every((path) => typeof path === "string" && isProseFile(path))
+  );
+}
+
 /** 跑了脚本的命令：可能改了数据，哪怕它的输出只重定向进一个文字文件。 */
 const SCRIPT_RUN = /python|bun\s|node\s/;
 
@@ -540,6 +554,8 @@ const SCRIPT_RUN = /python|bun\s|node\s/;
  *
  * 写文字文件（.md、.txt 等）不算，规则与运行时 `shared/verify.ts` 的 `unverifiedChanges` 同一份
  * （`isProseFile`、`writtenByCommand`）：员工跑完测试再写 REPORT.md，不该记成「改完没验证」。
+ * 注意 `PROSE_FILE` 也包括 docx、pptx、pdf：以后出「改文档」类、又记 `editsData` 的题，改这些文件也不会算改动，
+ * 那时要为这类题另定口径。
  * 不直接用 `unverifiedChanges`：评测还把跑脚本（python、bun、node）算作改动（数据题常靠脚本改数据），运行时不算；
  * 而且它答的是「还没验证的改动」，分不出「没改动」和「改完验证过」。
  */
@@ -633,7 +649,9 @@ export function analyzeCodex(
     ].includes(typeOf(item)),
   );
   const indexed = items.map((item, index) => ({ item, index }));
-  const changes = indexed.filter(({ item }) => typeOf(item) === "file_change");
+  const changes = indexed.filter(
+    ({ item }) => typeOf(item) === "file_change" && !proseOnlyChange(item),
+  );
   const lastChange = changes.length
     ? (changes[changes.length - 1]?.index ?? -1)
     : -1;

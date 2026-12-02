@@ -200,17 +200,27 @@ function headlessComputerTools(options: {
    */
   const readLedger = createReadLedger();
   /**
-   * 这一次调用所在的那一步里，有没有不是只读的调用（写、改、命令、浏览器动作……）。只读的调用比同一步的其他调用
-   * 先开始（`concurrent`），读到的可能是这一步改之前的内容，这时不省。从审批上下文里的对话读，读不到就当没有。
+   * 这一次调用在第几步（从 0 数：对话里带工具调用的 assistant 消息，到含这次调用的那条为止），以及那一步里有没有
+   * 不是只读的调用（写、改、命令、浏览器动作……）。只读的调用比同一步的其他调用先开始（`concurrent`），读到的可能是
+   * 这一步改之前的内容，这时不省。从审批上下文里的对话读，读不到就是不知道第几步、也当没有。
    */
-  const stepWrites = (toolCallId: string): boolean => {
+  const stepOf = (
+    toolCallId: string,
+  ): { step?: number; stepWrites: boolean } => {
+    let step = -1;
     for (const message of currentApprovalContext()?.messages ?? []) {
-      if (message.role !== "assistant") continue;
-      const calls = message.toolCalls ?? [];
+      if (message.role !== "assistant" || !message.toolCalls?.length) continue;
+      step += 1;
+      const calls = message.toolCalls;
       if (!calls.some((call) => call.id === toolCallId)) continue;
-      return calls.some((call) => !READ_ONLY_TOOLS.has(call.function.name));
+      return {
+        step,
+        stepWrites: calls.some(
+          (call) => !READ_ONLY_TOOLS.has(call.function.name),
+        ),
+      };
     }
-    return false;
+    return { stepWrites: false };
   };
   function tool<T extends z.ZodType>(
     name: string,
@@ -458,9 +468,9 @@ function headlessComputerTools(options: {
         const read = readLedger.wholeRead(
           await gateway.readFile(seat, actor, input, signal),
           input,
-          { stepWrites: stepWrites(toolCallId) },
+          stepOf(toolCallId),
         );
-        if (read.text === undefined) return { ok: true, ...read };
+        if (read.unchanged) return { ok: true, ...read };
         // 期七：没指定行段、又很长的读，只给头尾（`tool-output.ts`）。
         return { ok: true, ...(await shrinkFileRead(read, input)) };
       },

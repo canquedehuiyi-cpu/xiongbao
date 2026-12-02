@@ -202,6 +202,42 @@ test("codex JSONL: usage, plan, verification and the last message", () => {
   expect(analyzeCodex([], { editsData: false }).tokens).toBeNull();
 });
 
+test("codex: a report written after the check is not a change either", () => {
+  const change = (path: string) => ({
+    type: "item.completed",
+    item: { type: "file_change", changes: [{ path, kind: "update" }] },
+  });
+  const check = {
+    type: "item.completed",
+    item: { type: "command_execution", command: "bash -lc 'bun test'" },
+  };
+  const read = (lines: object[]) =>
+    analyzeCodex(
+      lines.map((line) => JSON.stringify(line)),
+      { editsData: true },
+    ).capabilities.verified;
+  expect(read([change("src/table.ts"), check, change("REPORT.md")])).toBe(
+    "yes",
+  );
+  expect(read([check, change("src/table.ts")])).toBe("no");
+  // 一次改动里既有代码又有说明文字：仍是改动。
+  expect(
+    read([
+      check,
+      {
+        type: "item.completed",
+        item: {
+          type: "file_change",
+          changes: [
+            { path: "REPORT.md", kind: "add" },
+            { path: "src/a.ts", kind: "update" },
+          ],
+        },
+      },
+    ]),
+  ).toBe("no");
+});
+
 test("the last assistant text and a closing question", () => {
   const events = [
     { type: "TEXT_MESSAGE_START", messageId: "a" },

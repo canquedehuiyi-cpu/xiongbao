@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  FOLD_KEEP_STEPS,
+  FOLD_MIN_CHARS,
+} from "@xiongbao/toolkit/runtime/turn-folding";
+import {
   COMMAND_INLINE_BYTES,
   commandInlineBytes,
   createReadLedger,
@@ -361,23 +365,72 @@ describe("computer_list_files 的大列表", () => {
     truncated: false,
   });
 
-  test("超过上限：留前面一段，说明共多少条、已截断、换更具体的路径或模式", () => {
+  test("超过上限：整份（连同说明）不超过上限，留前面一段，末尾一条标出截断，说明共多少条、换更具体的路径", () => {
     const big = listing(400);
     expect(JSON.stringify(big).length).toBeGreaterThan(LIST_INLINE_CHARS);
     const result = shrinkFileList(big);
-    expect(JSON.stringify({ ...result, outputNote: "" }).length).toBeLessThan(
-      LIST_INLINE_CHARS + 200,
+    expect(JSON.stringify(result).length).toBeLessThanOrEqual(
+      LIST_INLINE_CHARS,
     );
-    expect(result.entries.length).toBeGreaterThan(0);
-    expect(result.entries.length).toBeLessThan(400);
-    expect(result.entries).toEqual(big.entries.slice(0, result.entries.length));
+    const kept = result.entries.slice(0, -1);
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept).toEqual(big.entries.slice(0, kept.length));
+    // 活动面板把字符串条目原样显示：截断在面板里也看得见。
+    const marker = result.entries.at(-1);
+    expect(typeof marker).toBe("string");
+    expect(String(marker)).toContain(`${400 - kept.length} 条未列出`);
     expect(result.truncated).toBe(true);
     expect(result.total).toBe(400);
     const note = String(result.outputNote);
     expect(note).toContain("400");
     expect(note).toContain("截断");
     expect(note).toContain("路径");
-    expect(note).toContain("模式");
+    expect(note).toContain("如有 computer_glob");
+  });
+
+  test("截之前先浅后深，.git 和 node_modules 放最后：顶层的 package.json、src 留下", () => {
+    const objects = Array.from({ length: 300 }, (_, index) => ({
+      path: `.git/objects/${String(index).padStart(2, "0")}/abcdef0123456789`,
+      kind: "file" as const,
+      bytes: 100,
+    }));
+    const modules = Array.from({ length: 100 }, (_, index) => ({
+      path: `node_modules/pkg-${index}/index.js`,
+      kind: "file" as const,
+      bytes: 100,
+    }));
+    const listingWithGit = {
+      path: ".",
+      entries: [
+        { path: ".git", kind: "folder" as const },
+        ...objects,
+        ...modules,
+        { path: "node_modules", kind: "folder" as const },
+        { path: "src/import.ts", kind: "file" as const, bytes: 900 },
+        { path: "src", kind: "folder" as const },
+        { path: "package.json", kind: "file" as const, bytes: 300 },
+      ],
+      truncated: false,
+    };
+    const paths = shrinkFileList(listingWithGit).entries.map((each) =>
+      typeof each === "string" ? each : each.path,
+    );
+    expect(paths.slice(0, 3)).toEqual(["src", "package.json", "src/import.ts"]);
+    expect(paths).not.toContain(".git/objects/00/abcdef0123456789");
+  });
+
+  test("一条就超过上限：至少留一条", () => {
+    const huge = {
+      path: ".",
+      entries: [
+        { path: `${"a".repeat(5_000)}.txt`, kind: "file" as const },
+        { path: "b.txt", kind: "file" as const },
+      ],
+      truncated: false,
+    };
+    const result = shrinkFileList(huge);
+    expect(result.entries[0]).toEqual(huge.entries[0]);
+    expect(String(result.entries[1])).toContain("1 条未列出");
   });
 
   test("没超过上限的列表原样给", () => {
@@ -387,27 +440,66 @@ describe("computer_list_files 的大列表", () => {
 });
 
 describe("同一轮里重复的整份读", () => {
-  const read = (path: string, text: string) => ({
+  const read = (path: string, text: string, truncated = false) => ({
     path,
     text,
     bytes: Buffer.byteLength(text),
-    truncated: false,
+    truncated,
   });
+  /** 一份够长、会被折叠的文件（超过 FOLD_MIN_CHARS）。 */
+  const long = lines(30);
 
-  test("第二次整读同一个没改过的文件：只回一句短提示，带行数和按行段读的说法", () => {
+  test("最近几步里整读过、没改过的文件：短提示放在 text 里（活动面板读它），带行数和按行段读的说法", () => {
+    expect(long.length).toBeGreaterThan(FOLD_MIN_CHARS);
     const ledger = createReadLedger();
-    const first = ledger.wholeRead(read("src/a.ts", lines(30)), {
-      path: "src/a.ts",
-    });
-    expect(first.text).toBe(lines(30));
-    const second = ledger.wholeRead(read("src/a.ts", lines(30)), {
-      path: "./src/a.ts",
-    });
-    expect("text" in second).toBe(false);
-    const note = String(second.outputNote);
+    const first = ledger.wholeRead(
+      read("src/a.ts", long),
+      { path: "src/a.ts" },
+      { step: 3 },
+    );
+    expect(first.text).toBe(long);
+    const second = ledger.wholeRead(
+      read("src/a.ts", long),
+      { path: "./src/a.ts" },
+      { step: 4 },
+    );
+    expect(second.unchanged).toBe(true);
+    const note = String(second.text);
     expect(note).toContain("已经读过");
     expect(note).toContain("30 行");
     expect(note).toContain("offset");
+  });
+
+  test("上次整读已在折叠范围之外（隔了 FOLD_KEEP_STEPS 步以上）：照常整份返回", () => {
+    const ledger = createReadLedger();
+    ledger.wholeRead(read("a.ts", long), { path: "a.ts" }, { step: 2 });
+    const later = ledger.wholeRead(
+      read("a.ts", long),
+      { path: "a.ts" },
+      { step: 2 + FOLD_KEEP_STEPS + 1 },
+    );
+    expect(later.text).toBe(long);
+    // 不知道第几步时，长文件也照常返回。
+    expect(ledger.wholeRead(read("a.ts", long), { path: "a.ts" }).text).toBe(
+      long,
+    );
+  });
+
+  test("短到不会被折叠的文件：隔多少步都只回短提示", () => {
+    const ledger = createReadLedger();
+    ledger.wholeRead(read("a.ts", "short"), { path: "a.ts" }, { step: 0 });
+    expect(
+      ledger.wholeRead(read("a.ts", "short"), { path: "a.ts" }, { step: 50 })
+        .unchanged,
+    ).toBe(true);
+  });
+
+  test("电脑那边就截过的读（truncated）不记账", () => {
+    const ledger = createReadLedger();
+    ledger.wholeRead(read("a.ts", "x", true), { path: "a.ts" });
+    expect(
+      ledger.wholeRead(read("a.ts", "x", true), { path: "a.ts" }).text,
+    ).toBe("x");
   });
 
   test("带行段的读照常返回，也不算整读", () => {
@@ -433,9 +525,9 @@ describe("同一轮里重复的整份读", () => {
     expect(again("src/c.ts").text).toBe("same");
     // 看不出写了它的命令不动它的记录。
     ledger.ran("ls -la");
-    expect("text" in again("d.ts")).toBe(false);
+    expect(again("d.ts").unchanged).toBe(true);
     // 一读之后又照常记下：再读一次就是重复的。
-    expect("text" in again("a.ts")).toBe(false);
+    expect(again("a.ts").unchanged).toBe(true);
   });
 
   test("内容变了（脚本改的，命令里看不出）：照常返回", () => {
