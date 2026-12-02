@@ -381,7 +381,7 @@ export function isTestKind(required: string): boolean {
 export function fixLinesFor(missing: readonly string[]): string[] {
   return missing.map((item) =>
     isTestKind(item)
-      ? `在同一条 checks 里写「${item}」、跑的命令和通过结果，例如「${item}：bun test 5 pass / 0 fail」`
+      ? `在同一条 checks 里写「${item}」、你实际跑的命令和它的通过输出，例如「${item}：<命令> → <通过输出>」（换成真实的命令和结果，不要照抄例子）`
       : `在 checks 里加一条，以「${item}」开头，写你怎么核对的，例如「${item}：已核对……」`,
   );
 }

@@ -152,13 +152,16 @@ test("fixLinesFor writes one copyable line per missing item, quoting it verbatim
   const [plain, testKind] = fixLinesFor(["汇总表", "测试通过"]);
   expect(plain).toContain("「汇总表」开头");
   expect(testKind).toContain("同一条 checks");
-  expect(testKind).toContain("bun test 5 pass / 0 fail");
+  expect(testKind).toContain("<命令> → <通过输出>");
+  expect(testKind).not.toContain("bun test 5 pass");
 });
 
 test("following the fix line makes the item met", () => {
   for (const item of ["汇总表", "测试通过"]) {
     const [line] = fixLinesFor([item]);
-    const example = exampleOf(line);
+    const example = exampleOf(line)
+      .replace("<命令>", "bun test")
+      .replace("<通过输出>", "5 pass / 0 fail");
     expect(example).not.toBe("");
     expect(requiredItemMet(item, example, [example])).toBe(true);
   }
