@@ -1285,13 +1285,20 @@ export function Composer({
    * 有字的那一帧先把灰字画出来。父组件不给建议时清掉记号，下一轮哪怕是同一句话也能再出现。
    */
   const [collapsedFor, setCollapsedFor] = useState<string | undefined>();
-  if (suggestion && !empty && collapsedFor !== suggestion) {
+  /*
+   * 灰字认的「空」和 PromptArea 画占位文字认的一样严：只打了空格也算有字。`empty` 宽一些（空格也算空），
+   * 那样灰字会叠在人打的空格上。
+   */
+  const blank =
+    value.length === 0 ||
+    (value.length === 1 && value[0]?.type === "text" && value[0].text === "");
+  if (suggestion && !blank && collapsedFor !== suggestion) {
     setCollapsedFor(suggestion);
   } else if (!suggestion && collapsedFor !== undefined) {
     setCollapsedFor(undefined);
   }
   const ghost =
-    suggestion && empty && !disabled && collapsedFor !== suggestion
+    suggestion && blank && !disabled && collapsedFor !== suggestion
       ? suggestion
       : undefined;
   const ghostDescriptionId = useId();
@@ -1319,7 +1326,8 @@ export function Composer({
   }, [value]);
 
   /**
-   * 在灰字上按 Tab 或 → 接受建议。只在真接受时才 `preventDefault`，其余情况这个键照常归 PromptArea 和浏览器。
+   * 在灰字上按 Tab 或 → 接受建议，按 Esc 收起它（不填，清空也不再回来，和打过字一样）。只在真接受时才
+   * `preventDefault`，其余情况这个键照常归 PromptArea 和浏览器：Esc 收起灰字之后照样往外走（关弹窗之类）。
    *
    * 三种情况不接受：
    * - 输入法正在拼字（`isComposing`，老一些的浏览器只给 keyCode 229）：这个键是输入法的，拦下来会打断拼字。
@@ -1331,7 +1339,8 @@ export function Composer({
   const acceptSuggestionKey = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
       if (!ghost) return;
-      if (event.key !== "Tab" && event.key !== "ArrowRight") return;
+      const dismiss = event.key === "Escape";
+      if (!dismiss && event.key !== "Tab" && event.key !== "ArrowRight") return;
       if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
         return;
       }
@@ -1342,6 +1351,10 @@ export function Composer({
         .closest("[data-slot='composer-input']")
         ?.querySelector("[role='listbox']");
       if (menuOpen) return;
+      if (dismiss) {
+        setCollapsedFor(ghost);
+        return;
+      }
       event.preventDefault();
       fill(ghost);
     },
@@ -1361,11 +1374,12 @@ export function Composer({
    * 灰字、「Tab」键帽和给读屏的说明，叠在输入框左上角，和 PromptArea 自己的占位文字同一位置、同一字号。
    *
    * 整层不接点击，点下去就是点输入框。只有手机上那行字本身接：没有 Tab 键，点字就是填入；键帽也只在电脑上画。
-   * 字和键帽都藏起来不读，读屏从输入框的 `aria-describedby` 读到整句说明。
+   * 字和键帽都藏起来不读，读屏从输入框的 `aria-describedby` 读到整句说明（说明本身 `hidden`，只经这条路读到）。
    */
   const ghostOverlay = ghost ? (
     <>
-      <span className="sr-only" id={ghostDescriptionId}>
+      {/* `hidden`：只给输入框的 aria-describedby 引用，不在读屏的浏览顺序里再读一遍。 */}
+      <span hidden id={ghostDescriptionId}>
         {`建议：${ghost}，按 Tab 填入`}
       </span>
       <div

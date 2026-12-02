@@ -20,10 +20,23 @@ import { settleReactWork } from "./settle-react-work";
  * 人先打了字、建议后到，不覆盖也不显示。无论哪条路，都只把字填进输入框，从不发送。
  */
 
-beforeAll(() => GlobalRegistrator.register({ url: "http://localhost/" }));
+/*
+ * 打开 @ 菜单时头像那边会读一次部署能力（`/api/capabilities`）。这里没有服务器：一律答 404，不真的连
+ * 127.0.0.1:80，免得输出里冒出 ECONNREFUSED。
+ */
+const realFetch = globalThis.fetch;
+beforeAll(() => {
+  GlobalRegistrator.register({ url: "http://localhost/" });
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ error: "not found" }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    })) as unknown as typeof fetch;
+});
 afterEach(cleanup);
 afterAll(async () => {
   await settleReactWork();
+  globalThis.fetch = realFetch;
   GlobalRegistrator.unregister();
 });
 
@@ -85,9 +98,10 @@ test("shows the suggestion as the placeholder with a Tab hint", () => {
 
   const describedBy = editorOf(container).getAttribute("aria-describedby");
   expect(describedBy).toBeTruthy();
-  expect(document.getElementById(describedBy as string)?.textContent).toBe(
-    `建议：${SUGGESTION}，按 Tab 填入`,
-  );
+  const description = document.getElementById(describedBy as string);
+  expect(description?.textContent).toBe(`建议：${SUGGESTION}，按 Tab 填入`);
+  // 只经 aria-describedby 读到，不在浏览顺序里再读一遍。
+  expect(description?.hidden).toBe(true);
   // 只是提示，输入框里还是空的。
   expect(typedText(container)).toBe("");
 });
@@ -280,4 +294,74 @@ test("tapping the suggestion on a phone fills it without sending", async () => {
 
   expect(typedText(container)).toBe(SUGGESTION);
   expect(onSubmit).not.toHaveBeenCalled();
+});
+
+test("escape puts the suggestion away without filling it", async () => {
+  const onSubmit = mock(() => {});
+  const { container, queryByText, getByText } = render(
+    <Composer compact onSubmit={onSubmit} suggestion={SUGGESTION} />,
+  );
+  const editor = editorOf(container);
+  editor.focus();
+
+  let notPrevented = false;
+  await act(async () => {
+    notPrevented = fireEvent.keyDown(editor, { key: "Escape" });
+  });
+
+  // 收起了，没填，也没拦下这个键：Esc 照常往外走。
+  expect(notPrevented).toBe(true);
+  expect(typedText(container)).toBe("");
+  expect(queryByText(SUGGESTION)).toBeNull();
+  expect(queryByText("Tab")).toBeNull();
+  expect(getByText(DEFAULT_PLACEHOLDER)).toBeTruthy();
+  expect(onSubmit).not.toHaveBeenCalled();
+
+  // 收起之后 Tab 不再填这一句，打字再清空也不回来。
+  await act(async () => {
+    fireEvent.keyDown(editor, { key: "Tab" });
+  });
+  expect(typedText(container)).toBe("");
+  await act(async () => {
+    typeInto(container, "hi");
+  });
+  await act(async () => {
+    clearEditor(container);
+  });
+  expect(queryByText(SUGGESTION)).toBeNull();
+});
+
+test("only spaces count as typing", async () => {
+  const { container, queryByText } = render(
+    <Composer compact onSubmit={() => {}} suggestion={SUGGESTION} />,
+  );
+
+  await act(async () => {
+    typeInto(container, " ");
+  });
+
+  expect(typedText(container)).toBe(" ");
+  // PromptArea 自己的占位文字在只有空格时也不画，灰字一样。
+  expect(queryByText(SUGGESTION)).toBeNull();
+  let notPrevented = false;
+  await act(async () => {
+    notPrevented = fireEvent.keyDown(editorOf(container), { key: "Tab" });
+  });
+  expect(notPrevented).toBe(true);
+  expect(typedText(container)).toBe(" ");
+});
+
+test("tab without a suggestion is left alone", async () => {
+  const { container } = render(<Composer compact onSubmit={() => {}} />);
+  const editor = editorOf(container);
+  editor.focus();
+
+  let notPrevented = false;
+  await act(async () => {
+    notPrevented = fireEvent.keyDown(editor, { key: "Tab" });
+  });
+
+  // 没有灰字时 Tab 归浏览器（挪焦点），不被拦下。
+  expect(notPrevented).toBe(true);
+  expect(typedText(container)).toBe("");
 });
