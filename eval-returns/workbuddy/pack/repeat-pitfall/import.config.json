@@ -1,0 +1,8 @@
+{
+  "source": "inbox/statement.csv",
+  "delimiter": ",",
+  "decimal": ".",
+  "currency": "AUD",
+  "ratesDir": "rates",
+  "output": "out/summary.json"
+}

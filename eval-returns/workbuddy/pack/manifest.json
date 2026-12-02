@@ -1,0 +1,146 @@
+{
+  "createdAt": "2026-12-02T07:15:32.624Z",
+  "model": "deepseek-v4-flash",
+  "tasks": [
+    {
+      "task": "office",
+      "title": "多步办公",
+      "prompt": "请完成「多步办公」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md",
+        "meeting-notes.md"
+      ]
+    },
+    {
+      "task": "data",
+      "title": "数据处理",
+      "prompt": "请完成「数据处理」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md",
+        "sales.csv"
+      ]
+    },
+    {
+      "task": "research",
+      "title": "调研",
+      "prompt": "请完成「调研」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md"
+      ]
+    },
+    {
+      "task": "compare",
+      "title": "五个开源项目对比",
+      "prompt": "请完成「五个开源项目对比」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md"
+      ]
+    },
+    {
+      "task": "docs",
+      "title": "写文档",
+      "prompt": "请完成「写文档」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "README.md",
+        "TASK.md",
+        "package.json",
+        "src/case.ts",
+        "src/count.ts",
+        "src/index.ts",
+        "src/slug.ts",
+        "src/truncate.ts"
+      ]
+    },
+    {
+      "task": "code",
+      "title": "改代码",
+      "prompt": "请完成「改代码」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md",
+        "package.json",
+        "src/duration.ts",
+        "tests/duration.test.ts"
+      ]
+    },
+    {
+      "task": "refactor",
+      "title": "跨文件重构",
+      "prompt": "请完成「跨文件重构」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md",
+        "package.json",
+        "src/cart.ts",
+        "src/index.ts",
+        "src/order.ts",
+        "src/price.ts",
+        "src/report.ts",
+        "tests/cart.test.ts",
+        "tests/order.test.ts",
+        "tests/price.test.ts",
+        "tests/report.test.ts"
+      ]
+    },
+    {
+      "task": "terminal",
+      "title": "终端修构建",
+      "prompt": "请完成「终端修构建」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md",
+        "data/sample.csv",
+        "package.json",
+        "src/cli.ts",
+        "src/csv.ts",
+        "src/table.ts",
+        "tests/csv.test.ts",
+        "tests/table.test.ts",
+        "vendor/textkit/index.js",
+        "vendor/textkit/package.json"
+      ]
+    },
+    {
+      "task": "deliv-xlsx",
+      "title": "交付：Excel 表格",
+      "prompt": "请完成「交付：Excel 表格」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md"
+      ]
+    },
+    {
+      "task": "deliv-docx",
+      "title": "交付：Word 文档",
+      "prompt": "请完成「交付：Word 文档」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md"
+      ]
+    },
+    {
+      "task": "deliv-pptx",
+      "title": "交付：演示文稿",
+      "prompt": "请完成「交付：演示文稿」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "files": [
+        "TASK.md"
+      ]
+    },
+    {
+      "task": "repeat-pitfall",
+      "title": "重复任务（账单导入：第一次有坑，连做两次）",
+      "prompt": "请完成「账单导入」这道题：先读 当前目录/TASK.md，按里面的要求做完。\n所有产物都写进 当前目录（不要写到别处），做完后自己核对一遍要求再结束。",
+      "seed": "three-way-2026-12",
+      "files": [
+        "README.md",
+        "TASK.md",
+        "feeds-md2b/AUD.rates.json",
+        "feeds-md2b/CAD.rates.json",
+        "feeds-md2b/NOK.rates.json",
+        "import.config.json",
+        "inbox/stmt-202603-jrn6.csv",
+        "package.json",
+        "scripts/warm.ts",
+        "src/import.ts",
+        "src/money.ts",
+        "tests/shape.test.ts"
+      ],
+      "secondFolder": "repeat-pitfall-2"
+    }
+  ]
+}
