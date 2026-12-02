@@ -1331,6 +1331,7 @@ const PREFERENCES: UserPreferences = {
   selfHostBannerDismissed: true,
   skin: "xiongbao",
   proactive: "on",
+  nextStepSuggestions: true,
 };
 
 const reachability = (scenario: Scenario): Reachability => ({

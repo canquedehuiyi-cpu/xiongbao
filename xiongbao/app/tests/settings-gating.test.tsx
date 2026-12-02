@@ -442,6 +442,7 @@ const CLASSIC = {
         selfHostBannerDismissed: true,
         skin: "classic",
         proactive: "on",
+        nextStepSuggestions: true,
       },
     },
   },

@@ -1,5 +1,6 @@
 export {
   Composer,
+  type ComposerFill,
   type ComposerProps,
   type DroppedAttachmentCause,
   type DroppedAttachments,

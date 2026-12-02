@@ -11,6 +11,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import React from "react";
 import { PageRows, PageShell } from "@/components/layout/page-shell";
 import { MessageListPreference } from "@/components/settings/message-list-preference";
+import { NextStepPreference } from "@/components/settings/next-step-preference";
 import { NameRow } from "@/components/settings/profile";
 import { SettingsSection } from "@/components/settings/settings-section";
 import { StandingInstructionsRow } from "@/components/settings/standing-instructions";
@@ -90,6 +91,7 @@ function RouteComponent() {
           <SkinPicker />
         </PageRows>
         <MessageListPreference />
+        <NextStepPreference />
       </SettingsSection>
       {/*
        * Drawn from the same registry the listeners match against, so this list is what the keys

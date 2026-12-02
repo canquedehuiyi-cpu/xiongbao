@@ -224,6 +224,13 @@ import {
 } from "./channels/group";
 import { createGroupRoster } from "./channels/group-roster";
 import { createModelChoices } from "./channels/model-choice";
+import {
+  createNextStepAsk,
+  createNextStepRoutes,
+  createNextStepService,
+  lastTurnOfGroup,
+  lastTurnOfMessages,
+} from "./channels/next-steps";
 import { type ChannelStore, createChannelStore } from "./channels/routes";
 import { createStallGuard } from "./channels/stall-guard";
 import {
@@ -6224,6 +6231,38 @@ await startupLifecycle.run(async (startup) => {
     "/api/channels",
     createChannelDispatchRoutes(
       channelDispatch,
+      config.singleUser
+        ? createDevRequireUser(config.singleUserAccess)
+        : createRequireUser(auth as AuthService, roleRepository),
+    ),
+  );
+
+  /*
+   * `GET|POST /api/channels/:channelId/next-steps`: what to say next, written once when a turn ends and
+   * only read afterwards. A group's turn is read from the group's own rows, a 1:1 one from its thread.
+   */
+  const nextSteps = createNextStepService({
+    channel: (actor, channelId) => channelStore.get(actor, channelId),
+    turn: async (channel) => {
+      if (channel.agentIds.length > 1)
+        return lastTurnOfGroup(await groupStore.list(channel.id));
+      await localThreadRunner.hydrate();
+      return lastTurnOfMessages(
+        localThreadRunner.getThreadMessages(channel.threadId),
+      );
+    },
+    // A plan deployment is never asked (`createNextStepAsk`): it gets the fixed lines.
+    ask: createNextStepAsk({
+      provider: runtimeModel.provider,
+      model: runtimeModel.defaultModel,
+      ...(runtimeModel.plan ? { plan: runtimeModel.plan } : {}),
+      resolveApiKey: resolveRuntimeModelApiKey,
+    }),
+  });
+  app.route(
+    "/api/channels",
+    createNextStepRoutes(
+      nextSteps,
       config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),

@@ -54,6 +54,7 @@ const preferencesPatch = z
       .transform(normalizeSkinId)
       .optional(),
     proactive: z.enum(["on", "off"]).optional(),
+    nextStepSuggestions: z.boolean().optional(),
     workHours: workHoursPatch.optional(),
     /*
      * The zone the browser is set to, sent on its saves: kept as the work hours' zone the first time
@@ -207,7 +208,7 @@ export function userPreferencesRoutes(
     if (!parsed.success) {
       return context.json(
         {
-          error: `Choose agent or thread for message list emphasis, true or false for the self-host banner, on or off for check-ins, one of these skins: ${SKIN_IDS.join(", ")}, or work hours as HH:MM with a known time zone.`,
+          error: `Choose agent or thread for message list emphasis, true or false for the self-host banner, on or off for check-ins, true or false for next-step suggestions, one of these skins: ${SKIN_IDS.join(", ")}, or work hours as HH:MM with a known time zone.`,
         },
         400,
       );

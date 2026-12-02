@@ -6,6 +6,7 @@ src/components/channels/composer/triggers.test.ts
 src/components/portraits/preset-animations.test.ts
 src/components/settings/linked-accounts.test.tsx
 src/components/settings/linked-notice.test.ts
+src/lib/channels/next-step-ending.test.ts
 src/lib/identity/mutations.test.ts
 src/lib/identity/queries.test.ts
 src/lib/portraits/resize.test.ts
@@ -173,6 +174,7 @@ tests/business-read-errors.test.tsx
 tests/button-native.test.tsx
 tests/carousel-keyboard.test.ts
 tests/channel-avatar-portrait.test.tsx
+tests/channel-chat-next-step.test.tsx
 tests/channel-chat.test.ts
 tests/channel-dispatch-composer.test.tsx
 tests/channel-event-patch.test.ts
@@ -225,6 +227,7 @@ tests/composer-dropped-attachments.test.tsx
 tests/composer-inflight-removal.test.tsx
 tests/composer-insecure-context.test.tsx
 tests/composer-mention-affordance.test.ts
+tests/composer-next-step.test.tsx
 tests/composer-paste.test.tsx
 tests/composer-queue-attachments.test.tsx
 tests/composer-rejected-files-gap.test.tsx
@@ -323,6 +326,7 @@ tests/github-sources-settings.test.tsx
 tests/glossary-terms.test.ts
 tests/grant-roster.test.ts
 tests/grant-store.test.ts
+tests/group-chat-next-step.test.tsx
 tests/group-chat-scroll.test.ts
 tests/group-flow-started.test.tsx
 tests/group-new-page.test.tsx
@@ -384,6 +388,7 @@ tests/new-conversation-model.test.tsx
 tests/new-conversation-skill.test.tsx
 tests/new-group-at-menu.test.tsx
 tests/new-id.test.ts
+tests/next-step-preference.test.tsx
 tests/notify-prompt.test.tsx
 tests/off-screen-tool-calls.test.tsx
 tests/onboarding-computer-copy.test.tsx

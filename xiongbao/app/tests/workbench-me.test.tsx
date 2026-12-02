@@ -503,6 +503,7 @@ function renderApp(path: string, user: SignedIn, skin: SkinId) {
     selfHostBannerDismissed: true,
     skin,
     proactive: "on",
+    nextStepSuggestions: true,
   });
   setSkin(skin);
   const router = createRouter({

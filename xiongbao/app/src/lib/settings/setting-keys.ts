@@ -15,6 +15,7 @@ export const SETTING_KEYS: readonly string[] = [
   "appearance.theme",
   "appearance.skin",
   "appearance.messageList",
+  "appearance.nextSteps",
   "approvals.enabled",
   "approvals.autoReview",
   "approvals.hostCommands",

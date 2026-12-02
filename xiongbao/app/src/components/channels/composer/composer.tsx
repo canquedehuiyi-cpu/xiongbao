@@ -19,9 +19,13 @@ import {
   type ChangeEvent,
   type DragEvent,
   type FormEvent,
+  type KeyboardEvent,
   type ReactNode,
+  type Ref,
   useCallback,
   useEffect,
+  useId,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -125,6 +129,14 @@ function stagedModality(attachment: Attachment) {
 }
 
 const MAX_HEIGHT_PX = 220;
+/** 输入框空着、也没有下一步提示时的占位文字。 */
+const PLACEHOLDER = "有什么需要，尽管说";
+
+/**
+ * 父组件拿来往输入框里填字的把手（`ComposerProps.fillRef`）。上方的下一步按钮用它，和在灰字上按 Tab 是同一个
+ * 实现：整框换成这句，光标放到末尾，不发送。
+ */
+export type ComposerFill = { fill(text: string): void };
 /**
  * Two `text-sm` lines: the compact composer's message box sits on its own row above the controls,
  * so it opens two lines tall and grows from there.
@@ -291,6 +303,16 @@ export type ComposerProps = {
    * first before an example replaces it.
    */
   onEmptyChange?: (empty: boolean) => void;
+  /**
+   * 下一步提示里的第一句。输入框空着时它代替占位文字，右边叠一个「Tab」键帽；按 Tab 或 → 、或在手机上点这行灰字，
+   * 就把它填进输入框，不发送。
+   *
+   * 输入框一旦有字，这一句就收起，清空也不再出现；换了一句新的才重新显示。按句子本身记，所以两轮之间父组件要先
+   * 传一次空（员工干活时本来就不出提示），同一句话下一轮才能再出现。
+   */
+  suggestion?: string;
+  /** 往输入框里填字的把手，给输入框上方的下一步按钮用。见 `ComposerFill`。 */
+  fillRef?: Ref<ComposerFill>;
 };
 
 /**
@@ -390,6 +412,8 @@ export function Composer({
   queuedAttachmentCount = 0,
   routine,
   onEmptyChange,
+  suggestion,
+  fillRef,
 }: ComposerProps) {
   /*
    * 去连接、去申请授权之前存下的草稿（`draft.ts` 的返回点）：回到这段对话时从这里接着写，字和传好的附件都在。
@@ -1254,6 +1278,132 @@ export function Composer({
   );
 
   /**
+   * 下一步提示：上一轮结束后，输入框空着时显示的一句灰字。
+   *
+   * 收起按句子记：这一句在输入框里有过字（打的、粘的、填进去的都算），就记成已收起，清空也不再回来。建议晚于打字
+   * 才到时同样如此：它到的那一刻输入框不空，当场收起，既不覆盖也不显示。在渲染时调整而不是放进 effect，免得
+   * 有字的那一帧先把灰字画出来。父组件不给建议时清掉记号，下一轮哪怕是同一句话也能再出现。
+   */
+  const [collapsedFor, setCollapsedFor] = useState<string | undefined>();
+  /*
+   * 灰字认的「空」和 PromptArea 画占位文字认的一样严：只打了空格也算有字。`empty` 宽一些（空格也算空），
+   * 那样灰字会叠在人打的空格上。
+   */
+  const blank =
+    value.length === 0 ||
+    (value.length === 1 && value[0]?.type === "text" && value[0].text === "");
+  if (suggestion && !blank && collapsedFor !== suggestion) {
+    setCollapsedFor(suggestion);
+  } else if (!suggestion && collapsedFor !== undefined) {
+    setCollapsedFor(undefined);
+  }
+  const ghost =
+    suggestion && blank && !disabled && collapsedFor !== suggestion
+      ? suggestion
+      : undefined;
+  const ghostDescriptionId = useId();
+
+  /** 填完字之后欠一个光标：等输入框按新内容画好，再放到末尾。 */
+  const caretOwedAtEnd = useRef(false);
+  /**
+   * 把一句话填进输入框：整框换成它，光标放到末尾。只填不发：灰字、上方按钮都走这里，下一步怎么做由人决定。
+   */
+  const fill = useCallback(
+    (sentence: string) => {
+      if (disabled) return;
+      setValue([text(sentence)]);
+      caretOwedAtEnd.current = true;
+    },
+    [disabled],
+  );
+  useImperativeHandle(fillRef, () => ({ fill }), [fill]);
+  // 在 PromptArea 自己按新的 `value` 重画之后跑（子组件的 effect 先于父组件），光标才放得到字的后面。
+  useEffect(() => {
+    if (!caretOwedAtEnd.current || isSegmentsEmpty(value)) return;
+    caretOwedAtEnd.current = false;
+    promptAreaRef.current?.focus();
+    promptAreaRef.current?.setCursorToEnd();
+  }, [value]);
+
+  /**
+   * 在灰字上按 Tab 或 → 接受建议，按 Esc 收起它（不填，清空也不再回来，和打过字一样）。只在真接受时才
+   * `preventDefault`，其余情况这个键照常归 PromptArea 和浏览器：Esc 收起灰字之后照样往外走（关弹窗之类）。
+   *
+   * 三种情况不接受：
+   * - 输入法正在拼字（`isComposing`，老一些的浏览器只给 keyCode 229）：这个键是输入法的，拦下来会打断拼字。
+   * - 补全菜单开着：Tab 是选菜单项的。PromptArea 不对外说菜单开没开，而它先调这里、再自己处理菜单的键，所以
+   *   这里得自己看。眼下 `@` 和 `/` 两个菜单都要先打出字才会打开，输入框一有字灰字就已收起，`ghost` 本身就把
+   *   这种情况挡住了；再看一眼这一格里有没有菜单（`role="listbox"`），是给以后不靠打字就能打开的菜单留的保险。
+   * - 带修饰键：Shift+Tab 是往回挪焦点。
+   */
+  const acceptSuggestionKey = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (!ghost) return;
+      const dismiss = event.key === "Escape";
+      if (!dismiss && event.key !== "Tab" && event.key !== "ArrowRight") return;
+      if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+        return;
+      }
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+        return;
+      }
+      const menuOpen = event.currentTarget
+        .closest("[data-slot='composer-input']")
+        ?.querySelector("[role='listbox']");
+      if (menuOpen) return;
+      if (dismiss) {
+        setCollapsedFor(ghost);
+        return;
+      }
+      event.preventDefault();
+      fill(ghost);
+    },
+    [ghost, fill],
+  );
+
+  /**
+   * 两种布局的输入框共用的这一份，免得一边改了另一边忘了。灰字自己画（见 `ghostOverlay`），不交给 PromptArea
+   * 的占位文字：手机上要点得到这行字，PromptArea 的占位文字不接点击。
+   */
+  const suggestionProps = {
+    "aria-describedby": ghost ? ghostDescriptionId : undefined,
+    onKeyDown: acceptSuggestionKey,
+    placeholder: ghost ? undefined : PLACEHOLDER,
+  };
+  /**
+   * 灰字、「Tab」键帽和给读屏的说明，叠在输入框左上角，和 PromptArea 自己的占位文字同一位置、同一字号。
+   *
+   * 整层不接点击，点下去就是点输入框。只有手机上那行字本身接：没有 Tab 键，点字就是填入；键帽也只在电脑上画。
+   * 字和键帽都藏起来不读，读屏从输入框的 `aria-describedby` 读到整句说明（说明本身 `hidden`，只经这条路读到）。
+   */
+  const ghostOverlay = ghost ? (
+    <>
+      {/* `hidden`：只给输入框的 aria-describedby 引用，不在读屏的浏览顺序里再读一遍。 */}
+      <span hidden id={ghostDescriptionId}>
+        {`建议：${ghost}，按 Tab 填入`}
+      </span>
+      <div
+        aria-hidden="true"
+        className={cn(
+          "pointer-events-none absolute inset-x-0 top-0 flex items-start gap-2 text-muted-foreground text-sm leading-relaxed select-none",
+          editorClassName,
+        )}
+      >
+        {/* biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: 只给手机的点按；键盘在输入框里按 Tab 或 → 接受，同一件事 */}
+        <span
+          className="min-w-0 truncate max-md:pointer-events-auto"
+          onClick={() => fill(ghost)}
+        >
+          {ghost}
+        </span>
+        <kbd className="mt-px ml-auto inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-md border bg-muted px-1 font-sans text-[11px] text-muted-foreground leading-none max-md:hidden">
+          Tab
+        </kbd>
+      </div>
+    </>
+  ) : null;
+
+  /**
    * The single submit path for Enter, the send button, and the form.
    *
    * `submitInFlight` is a ref rather than `isSubmitting` because a second Enter can land before
@@ -1704,8 +1854,9 @@ export function Composer({
              * and the model on the left, the microphone and send on the right, so the controls
              * keep their place however long the message grows.
              */}
-            <div className="min-w-0" data-slot="composer-input">
+            <div className="relative min-w-0" data-slot="composer-input">
               <PromptArea
+                {...suggestionProps}
                 aria-label="消息"
                 className={cn(
                   "w-full border-0 bg-transparent p-0 text-sm shadow-none",
@@ -1717,11 +1868,11 @@ export function Composer({
                 onChange={handleChange}
                 onImagePaste={canAttach ? stagePastedImage : undefined}
                 onSubmit={submitDraft}
-                placeholder="有什么需要，尽管说"
                 ref={promptAreaRef}
                 triggers={triggers}
                 value={value}
               />
+              {ghostOverlay}
             </div>
             <div className="mt-2 flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1">
@@ -1800,8 +1951,9 @@ export function Composer({
               images={images}
               onRemove={discardAttachment}
             />
-            <div data-slot="composer-input">
+            <div className="relative" data-slot="composer-input">
               <PromptArea
+                {...suggestionProps}
                 aria-label="消息"
                 autoGrow
                 className={cn(
@@ -1813,11 +1965,11 @@ export function Composer({
                 onChange={handleChange}
                 onImagePaste={canAttach ? stagePastedImage : undefined}
                 onSubmit={submitDraft}
-                placeholder="有什么需要，尽管说"
                 ref={promptAreaRef}
                 triggers={triggers}
                 value={value}
               />
+              {ghostOverlay}
             </div>
           </div>
 

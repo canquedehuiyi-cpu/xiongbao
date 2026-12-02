@@ -134,7 +134,7 @@ describe("部署设置一行：个人版和 maySetUp 的成员有，团队版管
 });
 
 test(
-  "名字、长期指令、深色主题、皮肤、消息列表突出显示各带一个 data-setting-key",
+  "名字、长期指令、深色主题、皮肤、消息列表突出显示、输入框下一步提示各带一个 data-setting-key",
   async () => {
     for (const audience of AUDIENCES) {
       const { container } = await renderAt("/settings", audience);
@@ -142,6 +142,7 @@ test(
         "account.instructions",
         "account.name",
         "appearance.messageList",
+        "appearance.nextSteps",
         "appearance.skin",
         "appearance.theme",
       ]);

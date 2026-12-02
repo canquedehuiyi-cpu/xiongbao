@@ -65,6 +65,7 @@ function preferences(skin: UserPreferences["skin"]): UserPreferences {
     selfHostBannerDismissed: true,
     skin,
     proactive: "on",
+    nextStepSuggestions: true,
   };
 }
 
