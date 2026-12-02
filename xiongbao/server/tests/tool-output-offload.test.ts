@@ -15,6 +15,7 @@ import {
   WorkspacePathError,
 } from "../../agent-computer/src/workspace";
 import { WEB_FETCH_INLINE_BYTES } from "../../shared/web-tools";
+import { withApprovalContext } from "../../toolkit/src/continuation";
 import { botSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
 import { createHeadlessComputerTools } from "../src/computer/headless-tools";
@@ -22,6 +23,7 @@ import {
   COMMAND_INLINE_BYTES,
   exceedsInline,
   excerpt,
+  LIST_INLINE_CHARS,
   OUTPUT_HEAD_BYTES,
   OUTPUT_INLINE_BYTES,
   OUTPUT_TAIL_BYTES,
@@ -60,6 +62,8 @@ function realComputer(root: string, options: { refuseWrites?: boolean } = {}) {
               ...(body.limit ? { limit: body.limit } : {}),
             }),
           );
+        case "/files/list":
+          return Response.json(await files.list(body.path));
         case "/files/write":
           if (options.refuseWrites)
             return Response.json({ error: "不让写。" }, { status: 403 });
@@ -334,6 +338,107 @@ describe("computer_read_file 的读取结果", () => {
     const result = await invoke("computer_read_file", { path: "small.txt" });
     expect(result.text).toBe(lines(20));
     expect("outputNote" in result).toBe(false);
+  });
+});
+
+/*
+ * 第一次踩坑提速（2026-12-02）：大目录的列表截断并说明；同一轮里没改过的文件再整份读，只回一句短提示。
+ * `toolsOn` 每次建一套工具，就是一轮。
+ */
+describe("computer_list_files 和重复整读", () => {
+  test("很大的目录：列表截到上限，说明共多少条、已截断", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    for (let index = 0; index < 150; index += 1)
+      await gateway.writeFile(botSeat("bot"), actor, {
+        path: `data/part-${String(index).padStart(4, "0")}.csv`,
+        contents: "a,b\n",
+      });
+    const result = await invoke("computer_list_files", {});
+    const entries = result.entries as unknown[];
+    expect(JSON.stringify({ ...result, outputNote: "" }).length).toBeLessThan(
+      LIST_INLINE_CHARS + 200,
+    );
+    expect(result.truncated).toBe(true);
+    expect(Number(result.total)).toBeGreaterThan(entries.length);
+    expect(String(result.outputNote)).toContain("截断");
+  });
+
+  test("小目录原样列出", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    await gateway.writeFile(botSeat("bot"), actor, {
+      path: "a.txt",
+      contents: "x",
+    });
+    const result = await invoke("computer_list_files", {});
+    expect("outputNote" in result).toBe(false);
+    expect("total" in result).toBe(false);
+  });
+
+  test("同一轮第二次整读没改过的文件：短提示；写过之后、被命令写过之后、带行段的读：照常", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    await gateway.writeFile(botSeat("bot"), actor, {
+      path: "src/import.ts",
+      contents: lines(40),
+    });
+    const read = (args: Record<string, unknown> = {}) =>
+      invoke("computer_read_file", { path: "src/import.ts", ...args });
+    expect((await read()).text).toBe(lines(40));
+    const again = await read();
+    expect(again.ok).toBe(true);
+    expect("text" in again).toBe(false);
+    expect(String(again.outputNote)).toContain("40 行");
+    expect(String((await read({ offset: 3, limit: 2 })).text)).toContain(
+      lineAt(3),
+    );
+
+    await invoke("computer_write_file", {
+      path: "src/import.ts",
+      contents: lines(40),
+    });
+    expect((await read()).text).toBe(lines(40));
+    await invoke("computer_run_command", {
+      command: "cd src && printf 'x\\n' >> import.ts",
+    });
+    expect(String((await read()).text)).toContain(lineAt(40));
+    expect("text" in (await read())).toBe(false);
+  });
+
+  test("同一步里还有改东西的调用：照常整份返回", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    await gateway.writeFile(botSeat("bot"), actor, {
+      path: "a.ts",
+      contents: lines(5),
+    });
+    await invoke("computer_read_file", { path: "a.ts" });
+    const call = (id: string, name: string) => ({
+      id,
+      type: "function" as const,
+      function: { name, arguments: "{}" },
+    });
+    const step = {
+      runId: "run",
+      threadId: "thread",
+      toolCallId: "read-2",
+      toolName: "computer_read_file",
+      args: {},
+      messages: [
+        {
+          id: "m1",
+          role: "assistant" as const,
+          toolCalls: [
+            call("edit-1", "computer_edit_file"),
+            call("read-2", "computer_read_file"),
+          ],
+        },
+      ],
+      state: {},
+      context: [],
+      forwardedProps: {},
+    };
+    const result = await withApprovalContext(step, () =>
+      invoke("computer_read_file", { path: "a.ts" }, "read-2"),
+    );
+    expect(result.text).toBe(lines(5));
   });
 });
 

@@ -20,6 +20,9 @@
  * （这一次写没有对话可以问，要问的写入直接放弃）。写不进去（没有电脑、策略不让写、项目只读）就退回截断，
  * 并说明没存成，员工知道这份输出不完整，可以换个更窄的命令。
  */
+import { createHash } from "node:crypto";
+import { posix } from "node:path";
+import { writtenByCommand } from "../../shared/verify";
 import { testsPassedHintOn } from "./agents/step-hints";
 import { outsideApprovalContext } from "./approvals/types";
 import type { ComputerSeat } from "./computer/computer-key";
@@ -457,5 +460,146 @@ export async function shrinkFileRead<
     ...result,
     text: shown.text,
     outputNote: `这个文件有 ${result.bytes} 字节、共 ${linesIn(result.text)} 行，这里只给了开头和结尾。要看中间，用 computer_read_file 读 ${result.path}${where}，offset 和 limit 按行段读；要找什么，用 computer_grep 搜索。`,
+  };
+}
+
+/*
+ * 第一次踩坑提速（spec 2026-12-02-first-run-pitfall-design）：重复踩坑题的第一遍里，一次列整个工作区约 18k 字、
+ * 同一个文件整份读两遍，都进了历史，之后每一步再发一遍。下面两处只改发给模型的结果文字，不动文件。
+ */
+
+/** `computer_list_files` 的结果（按发给模型的 JSON 算）超过这么多字符时，只留前面一段。 */
+export const LIST_INLINE_CHARS = 4_000;
+
+/**
+ * `computer_list_files` 的结果超过 {@link LIST_INLINE_CHARS}：按顺序留下放得进上限的前几条，`truncated` 记上，
+ * 再加一句共多少条、已截断、换更具体的路径或模式再列。没超过的原样给（同一个对象）。
+ */
+export function shrinkFileList<
+  T extends { path: string; entries: unknown[]; truncated: boolean },
+>(result: T): T & { total?: number; outputNote?: string } {
+  if (JSON.stringify(result).length <= LIST_INLINE_CHARS) return result;
+  // 空列表的外壳先算进去，每条再加一个逗号。
+  let used = JSON.stringify({ ...result, entries: [], truncated: true }).length;
+  let kept = 0;
+  for (const entry of result.entries) {
+    const size = JSON.stringify(entry).length + 1;
+    if (used + size > LIST_INLINE_CHARS) break;
+    used += size;
+    kept += 1;
+  }
+  const total = result.entries.length;
+  // 电脑那边已经截过（`truncated`），实际比这还多。
+  const count = result.truncated ? `至少 ${total}` : `${total}`;
+  return {
+    ...result,
+    entries: result.entries.slice(0, kept),
+    truncated: true,
+    total,
+    outputNote: `共 ${count} 条，这里只列出了前 ${kept} 条，后面的已截断。请换一个更具体的路径（path，如其中一个子目录）再列，或按文件名模式查找（computer_glob）。`,
+  };
+}
+
+/** 本轮已经整份读过、内容没变时代替内容回传的那份结果：没有 `text`，只有行数和一句提示。 */
+export type RepeatedRead = {
+  /** 不带内容：认这一条就知道是短提示。 */
+  text?: undefined;
+  path: string;
+  bytes: number;
+  lines: number;
+  outputNote: string;
+};
+
+/**
+ * 一轮（一次 run）里的整份读记账（第一次踩坑提速）。由 `computer/headless-tools.ts` 每建一套工具（每一轮）建一个，
+ * 读文件、写文件、改文件、跑命令都报给它；轮次结束就随工具一起丢掉，不存库。
+ *
+ * 只在三条都满足时才把第二次整读换成短提示：
+ *  - 本轮之前整份（不带 offset/limit）读过同一个 root 下的同一个路径；
+ *  - 之后没有写文件、改文件写过它，也没有命令看得出写过它（`shared/verify.ts` 的 `writtenByCommand`）；
+ *  - 这次读到的内容和上次一模一样（sha256）。脚本、子代理、本地应用改了文件，命令里看不出，靠这一条兜住。
+ * 同一步里还有不是只读的调用（`stepWrites`）也照常返回：只读的调用比同一步的写先开始，读到的可能是改之前的。
+ */
+export type ReadLedger = {
+  wholeRead<T extends { path: string; text: string; bytes: number }>(
+    result: T,
+    asked: {
+      path: string;
+      root?: string | undefined;
+      offset?: number | undefined;
+      limit?: number | undefined;
+    },
+    step?: { stepWrites?: boolean },
+  ): (T & { outputNote?: string }) | RepeatedRead;
+  /** 写文件、改文件工具写了这个路径（工作区里的）。 */
+  wrote(path: string): void;
+  /** 跑了一条命令：看得出它写了哪些文件，就忘掉这些文件的记录。 */
+  ran(command: string): void;
+};
+
+/** 路径的同一种写法：去掉开头的 `./`，合并多余的 `/` 和 `..`。 */
+const samePath = (path: string) =>
+  posix
+    .normalize(path.trim())
+    .replace(/^(\.\/)+/, "")
+    .replace(/\/$/, "");
+
+const digestOf = (text: string) =>
+  createHash("sha256").update(text).digest("hex");
+
+export function createReadLedger(): ReadLedger {
+  /** `root` + 路径 → 上次整读的内容摘要和行数。 */
+  const reads = new Map<
+    string,
+    { root: string; path: string; digest: string; lines: number }
+  >();
+  const keyOf = (root: string | undefined, path: string) =>
+    `${root ?? ""}\u0000${samePath(path)}`;
+  /** 忘掉和 `target` 指同一个文件的记录：一样，或一个是另一个的结尾（命令里常先 `cd` 再写相对路径）。 */
+  const forget = (target: string) => {
+    const written = samePath(target);
+    if (!written) return;
+    for (const [key, read] of reads)
+      if (
+        read.path === written ||
+        read.path.endsWith(`/${written}`) ||
+        written.endsWith(`/${read.path}`)
+      )
+        reads.delete(key);
+  };
+  return {
+    wholeRead(result, asked, step = {}) {
+      if (asked.offset !== undefined || asked.limit !== undefined)
+        return result;
+      const key = keyOf(asked.root, asked.path);
+      const digest = digestOf(result.text);
+      const before = reads.get(key);
+      const lines =
+        "totalLines" in result && typeof result.totalLines === "number"
+          ? result.totalLines
+          : linesIn(result.text);
+      if (before && before.digest === digest && !step.stepWrites) {
+        const where = asked.root ? `（root 同样填 ${asked.root}）` : "";
+        return {
+          path: result.path,
+          bytes: result.bytes,
+          lines,
+          outputNote: `这个文件本轮已经读过（没带行段），之后没有改动，内容和上次一样（共 ${lines} 行），这里不再重发。要看其中一段，用 computer_read_file 读 ${result.path}${where}，带 offset 和 limit 按行段读。`,
+        };
+      }
+      reads.set(key, {
+        root: asked.root ?? "",
+        path: samePath(asked.path),
+        digest,
+        lines,
+      });
+      return result;
+    },
+    wrote(path) {
+      forget(path);
+    },
+    ran(command) {
+      for (const target of writtenByCommand(command)) forget(target);
+    },
   };
 }

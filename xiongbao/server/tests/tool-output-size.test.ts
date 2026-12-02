@@ -2,13 +2,16 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   COMMAND_INLINE_BYTES,
   commandInlineBytes,
+  createReadLedger,
   isQuietCommand,
+  LIST_INLINE_CHARS,
   OUTPUT_INLINE_BYTES,
   type OutputSink,
   offloadCommandResult,
   quietOutputOn,
   READ_INLINE_BYTES,
   readInlineBytes,
+  shrinkFileList,
   shrinkFileRead,
   TESTS_PASSED_HINT,
   testsPassedHint,
@@ -340,5 +343,122 @@ describe("测试全部通过时的收尾提示", () => {
       },
     );
     expect(failed.hint).toBeUndefined();
+  });
+});
+
+/*
+ * 第一次踩坑提速（2026-12-02）：大目录的列表截到 {@link LIST_INLINE_CHARS}，同一轮里没改过的文件不再整份重发。
+ */
+describe("computer_list_files 的大列表", () => {
+  const entry = (n: number) => ({
+    path: `src/module-${String(n).padStart(4, "0")}/index.ts`,
+    kind: "file" as const,
+    bytes: 1200 + n,
+  });
+  const listing = (count: number) => ({
+    path: ".",
+    entries: Array.from({ length: count }, (_, index) => entry(index + 1)),
+    truncated: false,
+  });
+
+  test("超过上限：留前面一段，说明共多少条、已截断、换更具体的路径或模式", () => {
+    const big = listing(400);
+    expect(JSON.stringify(big).length).toBeGreaterThan(LIST_INLINE_CHARS);
+    const result = shrinkFileList(big);
+    expect(JSON.stringify({ ...result, outputNote: "" }).length).toBeLessThan(
+      LIST_INLINE_CHARS + 200,
+    );
+    expect(result.entries.length).toBeGreaterThan(0);
+    expect(result.entries.length).toBeLessThan(400);
+    expect(result.entries).toEqual(big.entries.slice(0, result.entries.length));
+    expect(result.truncated).toBe(true);
+    expect(result.total).toBe(400);
+    const note = String(result.outputNote);
+    expect(note).toContain("400");
+    expect(note).toContain("截断");
+    expect(note).toContain("路径");
+    expect(note).toContain("模式");
+  });
+
+  test("没超过上限的列表原样给", () => {
+    const small = listing(10);
+    expect(shrinkFileList(small)).toBe(small);
+  });
+});
+
+describe("同一轮里重复的整份读", () => {
+  const read = (path: string, text: string) => ({
+    path,
+    text,
+    bytes: Buffer.byteLength(text),
+    truncated: false,
+  });
+
+  test("第二次整读同一个没改过的文件：只回一句短提示，带行数和按行段读的说法", () => {
+    const ledger = createReadLedger();
+    const first = ledger.wholeRead(read("src/a.ts", lines(30)), {
+      path: "src/a.ts",
+    });
+    expect(first.text).toBe(lines(30));
+    const second = ledger.wholeRead(read("src/a.ts", lines(30)), {
+      path: "./src/a.ts",
+    });
+    expect("text" in second).toBe(false);
+    const note = String(second.outputNote);
+    expect(note).toContain("已经读过");
+    expect(note).toContain("30 行");
+    expect(note).toContain("offset");
+  });
+
+  test("带行段的读照常返回，也不算整读", () => {
+    const ledger = createReadLedger();
+    const ranged = { path: "a.ts", offset: 1, limit: 5 };
+    expect(ledger.wholeRead(read("a.ts", "x"), ranged).text).toBe("x");
+    expect(ledger.wholeRead(read("a.ts", "x"), { path: "a.ts" }).text).toBe(
+      "x",
+    );
+    expect(ledger.wholeRead(read("a.ts", "x"), ranged).text).toBe("x");
+  });
+
+  test("写过、改过、被命令写过之后再读：照常返回", () => {
+    const ledger = createReadLedger();
+    const again = (path: string) =>
+      ledger.wholeRead(read(path, "same"), { path });
+    for (const path of ["a.ts", "src/b.ts", "src/c.ts", "d.ts"]) again(path);
+    ledger.wrote("a.ts");
+    ledger.ran("cd src && sed -i 's/x/y/' b.ts");
+    ledger.ran("echo hi > src/c.ts");
+    expect(again("a.ts").text).toBe("same");
+    expect(again("src/b.ts").text).toBe("same");
+    expect(again("src/c.ts").text).toBe("same");
+    // 看不出写了它的命令不动它的记录。
+    ledger.ran("ls -la");
+    expect("text" in again("d.ts")).toBe(false);
+    // 一读之后又照常记下：再读一次就是重复的。
+    expect("text" in again("a.ts")).toBe(false);
+  });
+
+  test("内容变了（脚本改的，命令里看不出）：照常返回", () => {
+    const ledger = createReadLedger();
+    ledger.wholeRead(read("a.ts", "one"), { path: "a.ts" });
+    ledger.ran("python fix.py");
+    expect(ledger.wholeRead(read("a.ts", "two"), { path: "a.ts" }).text).toBe(
+      "two",
+    );
+  });
+
+  test("同一步里还有会改东西的调用、或读的是另一个 root：照常返回", () => {
+    const ledger = createReadLedger();
+    ledger.wholeRead(read("a.ts", "x"), { path: "a.ts" });
+    expect(
+      ledger.wholeRead(
+        read("a.ts", "x"),
+        { path: "a.ts" },
+        { stepWrites: true },
+      ).text,
+    ).toBe("x");
+    expect(
+      ledger.wholeRead(read("a.ts", "x"), { path: "a.ts", root: "fld_1" }).text,
+    ).toBe("x");
   });
 });
