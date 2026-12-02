@@ -2,12 +2,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   AbstractAgent,
   type BaseEvent,
+  defaultApplyEvents,
   EventType,
   type Message,
   Middleware,
   type RunAgentInput,
+  structuredClone_,
 } from "@ag-ui/client";
-import { Observable, type Subscription, tap } from "rxjs";
+import { Observable, Subject, type Subscription, tap } from "rxjs";
 import { withApprovalContext } from "./continuation";
 import {
   HEADLESS_WAITING_EVENT,
@@ -25,7 +27,8 @@ type NativeRun = {
   waiting?: HeadlessToolSuspension;
   pending: Set<Promise<unknown>>;
   abort(): void;
-  waitForCall(id: string): Promise<void>;
+  /** Settles once this middleware has reached the call's TOOL_CALL_END. `name` is for the log only. */
+  waitForCall(id: string, name?: string): Promise<void>;
   suspend(error: HeadlessToolSuspension): Promise<void>;
 };
 const nativeRuns = new AsyncLocalStorage<NativeRun>();
@@ -89,7 +92,7 @@ export async function executeNativeApprovalTool<T>(
   const run = nativeRuns.getStore();
   if (!run || !toolCallId) return execute();
   if (run.waiting) throw run.waiting;
-  await run.waitForCall(toolCallId);
+  await run.waitForCall(toolCallId, name);
   if (run.waiting) throw run.waiting;
   const callMessage = run.messages.find(
     (message) =>
@@ -140,8 +143,40 @@ class NativeStream extends AbstractAgent {
     return this.source();
   }
 }
+/** How long a call the source has not emitted is waited for before it is failed as never emitted. */
+export const NATIVE_CALL_EMIT_GRACE_MS = 2_000;
+/**
+ * How long a call the source HAS emitted is waited for, all told, before it is failed. The middleware
+ * reaches an emitted call in milliseconds now; this only bounds a run that stopped moving without
+ * ending, so a tool cannot hang on it for good.
+ */
+export const NATIVE_CALL_CAPTURE_CEILING_MS = 60_000;
+
+/** The delta events whose pieces join into one string on one message or call. */
+function deltaTarget(event: BaseEvent): string | undefined {
+  // Metadata is merged into its target per event: such an event is applied as it came.
+  if (event.metadata !== undefined) return undefined;
+  const e = event as BaseEvent & {
+    messageId?: unknown;
+    toolCallId?: unknown;
+    delta?: unknown;
+  };
+  if (typeof e.delta !== "string") return undefined;
+  const id =
+    e.type === EventType.TEXT_MESSAGE_CONTENT ||
+    e.type === EventType.REASONING_MESSAGE_CONTENT
+      ? e.messageId
+      : e.type === EventType.TOOL_CALL_ARGS
+        ? e.toolCallId
+        : undefined;
+  return typeof id === "string" ? `${e.type}\u0000${id}` : undefined;
+}
+
 class NativeApprovalMiddleware extends Middleware {
-  /** Calls whose TOOL_CALL_END has left the source, recorded before this middleware processes it. */
+  /**
+   * Calls the source has emitted, recorded as they leave it, before this middleware reaches them: a
+   * TOOL_CALL_END, or the first TOOL_CALL_CHUNK of a call whose END `runNext` synthesizes later.
+   */
   readonly emitted = new Set<string>();
   constructor(private readonly scope?: NativeRunScope) {
     super();
@@ -149,46 +184,90 @@ class NativeApprovalMiddleware extends Middleware {
   run(input: RunAgentInput, next: AbstractAgent) {
     return new Observable<BaseEvent>((subscriber) => {
       let subscription: Subscription | undefined;
+      let reduction: Subscription | undefined;
       const { emitted } = this;
       const captured = new Set<string>();
-      const awaiting = new Map<
-        string,
-        {
-          resolve(): void;
-          reject(error: Error): void;
-          timer: ReturnType<typeof setTimeout>;
+      type Waiter = {
+        name?: string;
+        since: number;
+        timer?: ReturnType<typeof setTimeout>;
+        settle(outcome: string, error?: Error): void;
+      };
+      const awaiting = new Map<string, Waiter>();
+      const report = (id: string, waiter: Waiter, outcome: string) => {
+        const waitedMs = Date.now() - waiter.since;
+        // A call never emitted is failed at the grace itself: its error already says so.
+        if (waitedMs <= NATIVE_CALL_EMIT_GRACE_MS || outcome === "not-emitted")
+          return;
+        try {
+          console.info(
+            JSON.stringify({
+              type: "native-tool-call-wait",
+              runId: input.runId,
+              toolCallId: id,
+              toolName: waiter.name,
+              waitedMs,
+              outcome,
+            }),
+          );
+        } catch {
+          // A log line that cannot be written is not a reason to fail the call.
         }
-      >();
+      };
       const run: NativeRun = {
         input,
         messages: input.messages,
         state: input.state,
         pending: new Set(),
         abort: () => subscriber.complete(),
-        waitForCall(id) {
+        waitForCall(id, name) {
           if (captured.has(id)) return Promise.resolve();
           return new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => {
+            const waiter: Waiter = {
+              name,
+              since: Date.now(),
+              settle(outcome, error) {
+                clearTimeout(waiter.timer);
+                awaiting.delete(id);
+                report(id, waiter, outcome);
+                if (error) reject(error);
+                else resolve();
+              },
+            };
+            waiter.timer = setTimeout(() => {
+              if (!emitted.has(id)) {
+                waiter.settle(
+                  "not-emitted",
+                  new Error(
+                    "The native tool call was not emitted through AG-UI.",
+                  ),
+                );
+                return;
+              }
+              if (subscriber.closed) {
+                waiter.settle(
+                  "stopped",
+                  new Error("The native tool run was stopped."),
+                );
+                return;
+              }
               /*
-               * TWO SECONDS MEASURE THE SOURCE, NOT THIS MIDDLEWARE. `runNextWithState` handles one
-               * event at a time and clones the whole history for each, so on a long conversation a call
-               * the model really made can reach it seconds after the AI SDK already runs the tool: a
-               * step of long thinking and an argument streamed in small pieces queue ahead of its
-               * TOOL_CALL_END. Such a call was failed as never emitted. A call the source has emitted
-               * stays awaited until it is captured below, or the run's teardown rejects it.
+               * TWO SECONDS MEASURE THE SOURCE, NOT THIS MIDDLEWARE. A call the source has emitted is
+               * on its way here and is waited for, but not for good: a run that stopped moving without
+               * ending would hold the tool forever.
                */
-              // Kept, the waiter keeps this spent timer handle; clearing it later does nothing.
-              if (emitted.has(id) && !subscriber.closed) return;
-              awaiting.delete(id);
-              reject(
-                new Error(
-                  emitted.has(id)
-                    ? "The native tool run was stopped."
-                    : "The native tool call was not emitted through AG-UI.",
-                ),
+              waiter.timer = setTimeout(
+                () =>
+                  waiter.settle(
+                    "timed-out",
+                    new Error(
+                      `The native tool call was emitted but its run did not reach it within ${NATIVE_CALL_CAPTURE_CEILING_MS / 1_000} seconds, so it was not run.`,
+                    ),
+                  ),
+                NATIVE_CALL_CAPTURE_CEILING_MS - NATIVE_CALL_EMIT_GRACE_MS,
               );
-            }, 2_000);
-            awaiting.set(id, { resolve, reject, timer });
+            }, NATIVE_CALL_EMIT_GRACE_MS);
+            awaiting.set(id, waiter);
           });
         },
         async suspend(error) {
@@ -240,35 +319,99 @@ class NativeApprovalMiddleware extends Middleware {
         this.scope.run = run;
         this.scope.resume = AsyncLocalStorage.snapshot();
       }
+
+      /*
+       * THE CONVERSATION IS PHOTOGRAPHED AT EACH CALL, NOT AT EACH EVENT. `runNextWithState` handed
+       * every event over with its own copy of the whole conversation, one `setTimeout(0)` and two
+       * `structuredClone`s of messages and state apiece. On a long task (a long history, a step of
+       * thousands of thinking and argument pieces) that put a call the model had made seconds behind
+       * the tool the AI SDK was already running for it, and every server tool waited that long.
+       *
+       * Now events pass straight through, and the same reducer `runNextWithState` used
+       * (`defaultApplyEvents`) keeps the conversation, so a call sees exactly the messages and state
+       * it saw before. Two things make it cheap: delta pieces in a row for one message or call are
+       * joined into one before it applies them (the reducer copies the conversation once per event
+       * that changes it), and the copy a tool reads is taken only where it can be read, once the
+       * reducer has applied a TOOL_CALL_END: a marker queued right behind the END tells when.
+       */
+      let sourceDone = false;
+      const reduced = new Subject<BaseEvent>();
+      const markers = new WeakMap<BaseEvent, string>();
+      reduction = defaultApplyEvents(input, reduced, next, [
+        {
+          onEvent({ event, messages, state }) {
+            const id = markers.get(event);
+            if (id === undefined) return;
+            run.messages = structuredClone_(messages as Message[]);
+            run.state = structuredClone_(state);
+            captured.add(id);
+            awaiting.get(id)?.settle("captured");
+            return { stopPropagation: true };
+          },
+        },
+      ]).subscribe({
+        // As in `runNextWithState`: a private bookkeeping copy whose failure must not end the run.
+        error: () => {
+          reduction = undefined;
+        },
+        complete: () => {
+          reduction = undefined;
+          if (sourceDone) subscriber.complete();
+        },
+      });
+      let held:
+        | { key: string; event: BaseEvent & { delta: string } }
+        | undefined;
+      const reduce = (event: BaseEvent) => {
+        const key = deltaTarget(event);
+        const delta = (event as { delta?: string }).delta ?? "";
+        if (held && key === held.key) {
+          held.event.delta += delta;
+          return;
+        }
+        if (held) reduced.next(held.event);
+        held =
+          key === undefined ? undefined : { key, event: { ...event, delta } };
+        if (held) return;
+        reduced.next(event);
+        if (
+          event.type === EventType.TOOL_CALL_END &&
+          typeof event.toolCallId === "string"
+        ) {
+          const marker: BaseEvent = {
+            type: EventType.CUSTOM,
+            name: "xiongbao.native-call-captured",
+            value: event.toolCallId,
+          } as BaseEvent;
+          markers.set(marker, event.toolCallId);
+          reduced.next(marker);
+        }
+      };
       subscription = nativeRuns.run(run, () =>
-        this.runNextWithState(input, next).subscribe({
-          next({ event, messages, state }) {
-            run.messages = messages;
-            run.state = state;
+        this.runNext(input, next).subscribe({
+          next(event) {
             if (!run.waiting) subscriber.next(event);
-            if (
-              event.type === EventType.TOOL_CALL_END &&
-              typeof event.toolCallId === "string"
-            ) {
-              captured.add(event.toolCallId);
-              const pending = awaiting.get(event.toolCallId);
-              if (pending) {
-                clearTimeout(pending.timer);
-                awaiting.delete(event.toolCallId);
-                pending.resolve();
-              }
-            }
+            reduce(event);
           },
           error: (error) => subscriber.error(error),
-          complete: () => subscriber.complete(),
+          complete: () => {
+            // Ended once the reducer has caught up, so a call it has yet to reach is still captured.
+            sourceDone = true;
+            if (held) reduced.next(held.event);
+            held = undefined;
+            reduced.complete();
+            if (!reduction) subscriber.complete();
+          },
         }),
       );
       return () => {
         subscription?.unsubscribe();
-        for (const pending of awaiting.values()) {
-          clearTimeout(pending.timer);
-          pending.reject(new Error("The native tool run was stopped."));
-        }
+        reduction?.unsubscribe();
+        for (const waiter of awaiting.values())
+          waiter.settle(
+            "stopped",
+            new Error("The native tool run was stopped."),
+          );
         awaiting.clear();
       };
     });
@@ -285,7 +428,8 @@ export function nativeApprovalRun(
     source().pipe(
       tap((event) => {
         if (
-          event.type === EventType.TOOL_CALL_END &&
+          (event.type === EventType.TOOL_CALL_END ||
+            event.type === EventType.TOOL_CALL_CHUNK) &&
           typeof event.toolCallId === "string"
         )
           middleware.emitted.add(event.toolCallId);
