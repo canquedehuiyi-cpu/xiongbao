@@ -97,7 +97,7 @@ export function appPathOf(path: string | undefined): string | undefined {
 
 export type EvidenceVerdict =
   | { ok: true; ref: DeliverableRef }
-  | { ok: false; reason: string; missing?: string[] };
+  | { ok: false; reason: string; missing?: string[]; fix?: string[] };
 
 export type EvidenceGate = {
   checkEvidence(input: {
@@ -375,6 +375,15 @@ export function isTestKind(required: string): boolean {
   if (/测试|校验|验证|核对|自测/.test(required)) return true;
   if (/\b(?:tests?|check|verify|verified)\b/i.test(required)) return true;
   return namedTestCommands(required).length > 0;
+}
+
+/** 每个没对上的必需项一行照抄的改法；原样引用缺项名，照着写就能对上。 */
+export function fixLinesFor(missing: readonly string[]): string[] {
+  return missing.map((item) =>
+    isTestKind(item)
+      ? `在同一条 checks 里写「${item}」、跑的命令和通过结果，例如「${item}：bun test 5 pass / 0 fail」`
+      : `在 checks 里加一条，以「${item}」开头，写你怎么核对的，例如「${item}：已核对……」`,
+  );
 }
 
 function namedTestCommands(text: string): string[] {
@@ -899,6 +908,7 @@ export function createEvidenceGate(
             ok: false,
             reason: `验收标准里的必需项没对上：缺 ${missing.join("、")}。在交付物标题或自查里逐一写到再交。`,
             missing,
+            fix: fixLinesFor(missing),
           };
 
         if (components.length) ref.components = components;
