@@ -8,7 +8,6 @@ import {
   CHECKPOINT_HALF_NOTICE,
   CHECKPOINT_THREE_QUARTERS_NOTICE,
   COMMAND_TOOL,
-  commandOf,
   LAST_STEP_NOTICE,
   type MadeCall,
   openPartsNudge,
@@ -16,7 +15,6 @@ import {
   planNudge,
   promiseNudge,
   readPlan,
-  repeatedCommandNotice,
   STEP_LIMIT_EVENT,
   STEPS_LEFT_3_NOTICE,
   STEPS_LEFT_10_NOTICE,
@@ -179,144 +177,6 @@ export function stepNotice(step: number, lastStep: number): string | undefined {
  * the last step of its first budget.
  */
 const CHECKPOINT_LEAST_STEPS = 15;
-
-/**
- * How many runs of one kind of shell command earn the "same kind of check" notice
- * ({@link repeatedCommandNotice}), on the call after the one that made it this many. Runs that ran
- * away re-ran one render-and-probe command 8 times and more; runs that finished ran theirs two or
- * three times and delivered.
- */
-export const REPEATED_COMMAND_RUNS = 4;
-
-/**
- * A shell command with the code it carries taken out, the marker kept: a heredoc's body (everything
- * from the line after `<<WORD`, `<<'WORD'`, `<<"WORD"` or `<<-WORD` up to its closing `WORD` line, or
- * to the end when it has none) becomes `<<WORD…`, and the quoted script of `python3 -c`, `node -e` or
- * `bun -e` becomes `<code>`. A render-and-probe loop writes a new probe every time
- * (`build && soffice … && python3 - <<EOF <probe> EOF`); it is still one kind of check.
- */
-function withoutCode(command: string): string {
-  const marker = /(?<!<)<<(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?!<)/;
-  return command
-    .replace(
-      new RegExp(
-        `${marker.source}([^\\n]*)\\n[\\s\\S]*?\\n[ \\t]*\\3[ \\t]*(?=\\n|$)`,
-        "g",
-      ),
-      "<<$1$3…$4",
-    )
-    .replace(new RegExp(`${marker.source}([^\\n]*)\\n[\\s\\S]*$`), "<<$1$3…$4")
-    .replace(
-      /\b((?:python3?|node|bun)\s+-[ce])\s+("(?:[^"\\]|\\.)*"|'[^']*')/g,
-      "$1 <code>",
-    );
-}
-
-/** The commands that only read or list files, as the first word of a command. */
-const READING_COMMANDS = new Set([
-  "cat",
-  "head",
-  "tail",
-  "less",
-  "wc",
-  "ls",
-  "grep",
-  "rg",
-  "find",
-]);
-
-/**
- * Whether a shell command only reads or lists files: every command in it (a pipeline's, too) is one
- * of {@link READING_COMMANDS} or `sed -n`, and nothing in it chains (`&&`, `||`, `;`), redirects
- * into a file (`>`), substitutes (`` ` ``, `$(`), edits in place (`sed -i`) or acts on what it finds
- * (`find -exec`, `-delete`). Such a command is reading, not a check, and is not counted toward the
- * "same kind of check" notice: paging through a long file (`sed -n '1,200p' f`, then `'201,400p'`…)
- * is one kind of command, and a fifth page is not a run that has lost its way. Rereading is a
- * different habit, left to other measures.
- */
-export function onlyReads(command: string): boolean {
-  const plain = withoutCode(command).trim();
-  if (!plain || /&&|\|\||;|>|`|\$\(|\n/.test(plain)) return false;
-  return plain.split("|").every((part) => {
-    const words = part.trim().split(/\s+/);
-    const [first = ""] = words;
-    if (first === "sed")
-      return words.includes("-n") && !words.some((w) => /^-[a-z]*i/.test(w));
-    if (first === "find")
-      return !words.some((w) => /^-(exec|execdir|ok|delete)$/.test(w));
-    return READING_COMMANDS.has(first);
-  });
-}
-
-/**
- * What kind of command a shell command is: the command with what changes from one run of the same
- * check to the next taken out. The code it carries goes first (a heredoc's body, an inline script:
- * {@link withoutCode}). Then temporary paths (anything under `/tmp`, `/var/tmp` or macOS's
- * `/var/folders`, and `mktemp`'s `tmp.XXXXXX` names) become `<tmp>`; random-looking names (8 or
- * more letters and digits, with both in them: a hash, an id) become `<id>`; every other run of
- * digits becomes `#`; whitespace is trimmed and collapsed to one space. So `sed -n '320,335p' a.py`
- * and `sed -n '12,40p' a.py` are one kind, and `python3 check.py` and `python3 build.py` are two.
- *
- * Deliberately coarse. The `/tmp` match also takes a `/tmp…` segment in the middle of a path
- * (`/work/tmpdir/x` becomes `/work<tmp>`): a few commands that differ there count as one kind, and
- * the cost is at most one notice sent a little early.
- */
-export function commandFingerprint(command: string): string {
-  return withoutCode(command)
-    .replace(
-      /(?:\/private)?\/(?:tmp|var\/tmp|var\/folders)(?:\/[^\s'"`;&|<>()]*)?/g,
-      "<tmp>",
-    )
-    .replace(/\btmp\.[A-Za-z0-9]+/g, "<tmp>")
-    .replace(
-      /\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}\b/g,
-      "<id>",
-    )
-    .replace(/\d+/g, "#")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/**
- * The "same kind of check" notice the call after a step earns, or none: due when the latest model
- * turn's shell commands brought one kind of command ({@link commandFingerprint}) to
- * {@link REPEATED_COMMAND_RUNS} runs or past, counted over the model turns after the first `before`.
- * Read from the prompt alone, so a retry of the same call carries it again and the call after it
- * does not: each kind crosses the line once, so it is told once per run (per whole turn, for a turn
- * counted whole). Several kinds crossing at once are told once, with the highest count.
- */
-function repeatedCommand(prompt: Prompt, before: number): string | undefined {
-  const turns = prompt.filter((message) => message.role === "assistant");
-  const own = turns.slice(before);
-  const latest = own.at(-1);
-  if (!latest) return undefined;
-  // Read on every call, so a turn of an unexpected shape is skipped rather than failing the call.
-  const kinds = (message: (typeof turns)[number]) =>
-    !Array.isArray(message.content)
-      ? []
-      : message.content.flatMap((part) => {
-          if (part.type !== "tool-call" || part.toolName !== COMMAND_TOOL)
-            return [];
-          const command = commandOf(part.input);
-          return command.trim() && !onlyReads(command)
-            ? [commandFingerprint(command)]
-            : [];
-        });
-  const runs = new Map<string, number>();
-  for (const message of own.slice(0, -1))
-    for (const kind of kinds(message))
-      runs.set(kind, (runs.get(kind) ?? 0) + 1);
-  const earlier = new Map(runs);
-  for (const kind of kinds(latest)) runs.set(kind, (runs.get(kind) ?? 0) + 1);
-  let most = 0;
-  for (const [kind, times] of runs)
-    if (
-      (earlier.get(kind) ?? 0) < REPEATED_COMMAND_RUNS &&
-      times >= REPEATED_COMMAND_RUNS
-    )
-      most = Math.max(most, times);
-  return most > 0 ? repeatedCommandNotice(most) : undefined;
-}
 
 function turnsIn(prompt: Prompt): number {
   return prompt.filter((message) => message.role === "assistant").length;
@@ -519,14 +379,8 @@ export function answersOnLastStep(
       ? Math.floor(run.extension)
       : 0;
 
-  /**
-   * The call with this step's notices told to it, as one message (the repeat first, then the step's
-   * own line), or the call itself when none is due.
-   */
-  const warned = (call: CallOptions, notices: (string | undefined)[]) => {
-    const text = notices.filter(Boolean).join("\n\n");
-    return text ? { ...call, prompt: told(call.prompt, text) } : call;
-  };
+  const warned = (call: CallOptions, notice: string | undefined) =>
+    notice ? { ...call, prompt: told(call.prompt, notice) } : call;
 
   /**
    * The call for this step, and whether it is the run's last. `sent` is the call the model is
@@ -566,10 +420,7 @@ export function answersOnLastStep(
       : {
           last: false,
           call: options,
-          sent: warned(options, [
-            repeatedCommand(options.prompt, steps.before),
-            stepNotice(step, lastStep),
-          ]),
+          sent: warned(options, stepNotice(step, lastStep)),
         };
   };
 

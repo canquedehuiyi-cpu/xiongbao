@@ -7,7 +7,6 @@ import {
 import {
   CHECKPOINT_HALF_NOTICE,
   CHECKPOINT_THREE_QUARTERS_NOTICE,
-  repeatedCommandNotice,
   STEPS_LEFT_3_NOTICE,
   STEPS_LEFT_10_NOTICE,
 } from "@xiongbao/shared/run-notices";
@@ -19,9 +18,7 @@ import { parametersFor } from "../src/granted-tool";
 import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
 import {
   answersOnLastStep,
-  commandFingerprint,
   MOST_NUDGES,
-  onlyReads,
   startRun,
   stepNotice,
 } from "../src/runtime/last-step";
@@ -417,11 +414,6 @@ function recording(
       await wrappedModel.doStream({ prompt });
       return prompts.at(-1) as Message[];
     },
-    /** The model call with exactly this prompt. */
-    callWith: async (prompt: Message[]) => {
-      await wrappedModel.doStream({ prompt });
-      return prompts.at(-1) as Message[];
-    },
   };
 }
 
@@ -664,216 +656,5 @@ describe("checkpoints halfway and three quarters through a run", () => {
     expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
     expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
     expect(warningsIn(await callAt(41), 41)).toEqual([]);
-  });
-});
-
-describe("the same command run again and again", () => {
-  /** A model turn that ran these commands, and the results that answered them. */
-  const ran = (turn: number, ...commands: string[]): Message[] => [
-    {
-      role: "assistant",
-      content: commands.map((command, i) => ({
-        type: "tool-call",
-        toolCallId: `run-${turn}-${i}`,
-        toolName: "computer_run_command",
-        input: { command },
-      })),
-    },
-    {
-      role: "tool",
-      content: commands.map((_, i) => ({
-        type: "tool-result",
-        toolCallId: `run-${turn}-${i}`,
-        toolName: "computer_run_command",
-        output: { type: "text", value: "ok" },
-      })),
-    },
-  ];
-  /** The person's message and these turns, in order. */
-  const history = (turns: string[][]): Message[] => [
-    { role: "user", content: [{ type: "text", text: "Make the deck." }] },
-    ...turns.flatMap((commands, i) => ran(i + 1, ...commands)),
-  ];
-  /** A run that starts at the person's message: its first call has fixed where its steps start. */
-  const started = async (steps: Parameters<typeof recording>[2] = {}) => {
-    const recorded = recording({}, 80, steps);
-    await recorded.callWith(history([]));
-    return recorded;
-  };
-  const check = (n: number) =>
-    `python3  build_deck.py && soffice --convert-to pdf /tmp/tmp.k3J9xQ${n}/deck.pptx --outdir /tmp/out${n} && python3 - <<EOF\npage = ${n}\nEOF`;
-
-  test("commands that differ only by whitespace, numbers or temporary paths have one fingerprint", () => {
-    expect(commandFingerprint(check(1))).toBe(commandFingerprint(check(27)));
-    expect(commandFingerprint("  sed -n '320,335p' build_deck.py ")).toBe(
-      commandFingerprint("sed -n '12,40p'   build_deck.py"),
-    );
-    expect(commandFingerprint("cat /var/folders/x1/a8f3k2q9z/T/out.txt")).toBe(
-      commandFingerprint("cat /var/folders/b7/zz91kq0w4/T/out.txt"),
-    );
-    expect(commandFingerprint("cat build/3f2a9c1e7b/report.json")).toBe(
-      commandFingerprint("cat build/9d0e1aa4c2/report.json"),
-    );
-    expect(commandFingerprint("python3 check.py")).not.toBe(
-      commandFingerprint("python3 build.py"),
-    );
-  });
-
-  test("a heredoc's body and an inline script's code are not part of the kind", () => {
-    const probe = (body: string) =>
-      `python3 build_deck.py && soffice --convert-to pdf deck.pptx && python3 - <<'EOF'\n${body}\nEOF`;
-    expect(commandFingerprint(probe("import fitz\nprint(1)"))).toBe(
-      commandFingerprint(
-        probe("from pptx import Presentation\nfor s in x: pass"),
-      ),
-    );
-    expect(commandFingerprint(probe("print(1)"))).toContain("<<EOF…");
-    expect(
-      commandFingerprint(
-        "cat <<-END > notes.txt\n\tfirst\n\tEND\nwc -l notes.txt",
-      ),
-    ).toBe(
-      commandFingerprint(
-        "cat <<-END > notes.txt\n\tsecond line\n\tEND\nwc -l notes.txt",
-      ),
-    );
-    expect(commandFingerprint(`python3 -c "import sys; print(sys.argv)"`)).toBe(
-      commandFingerprint("python3 -c 'print(42)'"),
-    );
-    expect(commandFingerprint(`node -e "console.log(1)"`)).toBe(
-      "node -e <code>",
-    );
-    expect(commandFingerprint(`bun -e 'await check()' && echo done`)).toBe(
-      "bun -e <code> && echo done",
-    );
-    // A here-string is not a heredoc.
-    expect(commandFingerprint(`grep x <<< "a"`)).toBe(`grep x <<< "a"`);
-  });
-
-  test("three different heredoc probes and one more are one kind, told after the fourth", async () => {
-    const { callWith } = await started();
-    const probe = (body: string) => [
-      `python3 build_deck.py && rm -f deck.pdf && soffice --headless --convert-to pdf deck.pptx && python3 - <<EOF\n${body}\nEOF`,
-    ];
-    const bodies = [
-      "import fitz\nfor page in fitz.open('deck.pdf'): print(page.rect)",
-      "from pptx import Presentation\nfor shape in Presentation('deck.pptx').slides[1].shapes: print(shape.top)",
-      "print('margins ok')",
-      "import json; print(json.dumps({'contrast': 4.5}))",
-    ];
-    const told: string[][] = [];
-    for (let i = 1; i <= bodies.length; i++) {
-      const prompt = history(bodies.slice(0, i).map(probe));
-      told.push(warningsIn(await callWith(prompt), prompt.length));
-    }
-    expect(told).toEqual([[], [], [], [repeatedCommandNotice(4)]]);
-  });
-
-  test("commands that only read or list files are not counted", async () => {
-    expect(onlyReads("sed -n '320,335p' build_deck.py")).toBe(true);
-    expect(onlyReads("grep -n '\"\"' build_deck.py | head -20")).toBe(true);
-    expect(onlyReads("find . -name '*.py'")).toBe(true);
-    expect(onlyReads("sed -i 's/a/b/' build_deck.py")).toBe(false);
-    expect(onlyReads("cat a.txt > b.txt")).toBe(false);
-    expect(onlyReads("ls && python3 check.py")).toBe(false);
-    expect(onlyReads("find . -name '*.pyc' -delete")).toBe(false);
-    expect(onlyReads("python3 check.py")).toBe(false);
-    const { callWith } = await started();
-    const pages = history(
-      [1, 201, 401, 601, 801].map((start) => [
-        `sed -n '${start},${start + 199}p' build_deck.py`,
-      ]),
-    );
-    for (let i = 1; i <= 5; i++) {
-      const prompt = pages.slice(0, 1 + 2 * i);
-      expect(warningsIn(await callWith(prompt), prompt.length)).toEqual([]);
-    }
-  });
-
-  test("the call after the fourth run of one kind of command is told once, with the count", async () => {
-    const { callWith } = await started();
-    const turns: string[][] = [];
-    const told: string[][] = [];
-    for (let i = 1; i <= 6; i++) {
-      turns.push([check(i)]);
-      const prompt = history(turns);
-      told.push(warningsIn(await callWith(prompt), prompt.length));
-    }
-    expect(told).toEqual([[], [], [], [repeatedCommandNotice(4)], [], []]);
-    expect(repeatedCommandNotice(4)).toBe(
-      "You have run the same kind of check 4 times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise change approach instead of repeating it.",
-    );
-  });
-
-  test("a retry of that call carries the notice once, and the next step none", async () => {
-    const { callWith } = await started();
-    const four = history([1, 2, 3, 4].map((i) => [check(i)]));
-    expect(warningsIn(await callWith(four), four.length)).toEqual([
-      repeatedCommandNotice(4),
-    ]);
-    expect(warningsIn(await callWith(four), four.length)).toEqual([
-      repeatedCommandNotice(4),
-    ]);
-    const five = history([1, 2, 3, 4, 5].map((i) => [check(i)]));
-    expect(warningsIn(await callWith(five), five.length)).toEqual([]);
-  });
-
-  test("different commands are counted apart", async () => {
-    const { callWith } = await started();
-    const turns = [1, 2, 3].flatMap((i) => [
-      [check(i)],
-      ["python3 check_readme.py README.md"],
-    ]);
-    const prompt = history(turns);
-    expect(warningsIn(await callWith(prompt), prompt.length)).toEqual([]);
-    // Each is at three; the next of either is its fourth.
-    const more = history([...turns, ["python3 check_readme.py README.md"]]);
-    expect(warningsIn(await callWith(more), more.length)).toEqual([
-      repeatedCommandNotice(4),
-    ]);
-  });
-
-  test("calls made in one turn count one each", async () => {
-    const { callWith } = await started();
-    const two = history([[check(1), check(2)]]);
-    expect(warningsIn(await callWith(two), two.length)).toEqual([]);
-    const five = history([
-      [check(1), check(2)],
-      [check(3), check(4), check(5)],
-    ]);
-    expect(warningsIn(await callWith(five), five.length)).toEqual([
-      repeatedCommandNotice(5),
-    ]);
-  });
-
-  test("a run counts only its own calls, a whole turn all of the turn's", async () => {
-    const earlier = history([1, 2, 3].map((i) => [check(i)]));
-    // A new run of its own starts from the conversation the last left: the earlier three are not its.
-    const own = recording({}, 80);
-    await own.callWith(earlier);
-    const mine = [...earlier, ...ran(4, check(4))];
-    expect(warningsIn(await own.callWith(mine), mine.length)).toEqual([]);
-    // A whole turn the host carries on counts from the person's message, across its runs.
-    const steps = {};
-    startRun(steps, [], new Map(), true);
-    const whole = recording({}, 80, steps);
-    expect(warningsIn(await whole.callWith(mine), mine.length)).toEqual([
-      repeatedCommandNotice(4),
-    ]);
-  });
-
-  test("a repeat and a step line due on the same call are both sent, the repeat first", async () => {
-    // maxSteps 20: step 10 is 10 left; nine turns, the ninth the fourth run of the check.
-    const { callWith } = recording({}, 20);
-    await callWith(history([]));
-    const turns = [
-      ...[1, 2, 3, 4, 5].map((i) => [`ls ${i}-other-${i}.txt && echo x`]),
-      ...[1, 2, 3, 4].map((i) => [check(i)]),
-    ];
-    // The `ls` ones fingerprint alike too: five of them, told at the fourth (step 5), not now.
-    const prompt = history(turns);
-    expect(warningsIn(await callWith(prompt), prompt.length)).toEqual([
-      `${repeatedCommandNotice(4)}\n\n${STEPS_LEFT_10_NOTICE}`,
-    ]);
   });
 });

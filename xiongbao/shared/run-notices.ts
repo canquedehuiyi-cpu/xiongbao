@@ -55,16 +55,6 @@ export const CHECKPOINT_THREE_QUARTERS_NOTICE =
   "Three quarters of this run's steps are used. If the acceptance criteria are met, deliver now and list what is still imperfect; if not, do only what the criteria require.";
 
 /**
- * Sent on that one call only, the call after a run (or a whole turn the host carries on) has run the
- * same kind of shell command for the fourth time: a render-check-fix loop where every new probe
- * finds a new flaw and the check never comes out clean. `times` is how many times it has run. Never
- * written into the conversation.
- */
-export function repeatedCommandNotice(times: number): string {
-  return `You have run the same kind of check ${times} times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise change approach instead of repeating it.`;
-}
-
-/**
  * Sent when a run's answer ends on a promise of work it did not do: "I'll fetch the rest now", and
  * no call after it. `promise` is the model's own sentence, quoted back as it wrote it.
  */
@@ -86,12 +76,7 @@ export {
  * What the run harness reads of the verification loop (`verify.ts`), passed on from here for the same
  * reason as the plan: one module for everything it says to the model and everything it reads to decide.
  */
-export {
-  COMMAND_TOOL,
-  commandOf,
-  type MadeCall,
-  unverifiedChanges,
-} from "./verify";
+export { COMMAND_TOOL, type MadeCall, unverifiedChanges } from "./verify";
 
 /**
  * Sent when a run would end with items of its own plan not done: the plan it wrote with

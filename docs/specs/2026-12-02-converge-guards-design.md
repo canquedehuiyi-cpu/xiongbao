@@ -20,7 +20,7 @@
    - 50%：`Halfway through this run's steps. Check the task's acceptance criteria item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.`
    - 75%：`Three quarters of this run's steps are used. If the acceptance criteria are met, deliver now and list what is still imperfect; if not, do only what the criteria require.`
    - 与剩 10 / 剩 3 撞在同一步时，只发更晚的那一句。`lastStep < 15` 的运行不发检查点。
-2. **重复检测**：同一轮里，同一类命令（`computer_run_command` 的命令去掉空白、数字、临时路径后的指纹）第 4 次执行前，发一次：
+2. **重复检测**（延后：审查发现折叠改写命令导致计数失效、正常修测试会误报；改法见后续任务）：同一轮里，同一类命令（`computer_run_command` 的命令去掉空白、数字、临时路径后的指纹）第 4 次执行前，发一次：
    - `You have run the same kind of check {n} times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise change approach instead of repeating it.`
    - 每个指纹每轮只提醒一次。
 
@@ -32,5 +32,5 @@
 
 ## 怎么算做成
 
-- 单元测试：检查点落在 50% / 75% 的那一步，其余步不发；与剩 10 / 剩 3 不重复；小上限不发；同类命令第 4 次发一次、第 5 次不再发；不同命令不互相计数；重试同一步不叠加。
+- 单元测试：检查点落在 50% / 75% 的那一步，其余步不发；与剩 10 / 剩 3 不重复；小上限不发；重试同一步不叠加。（重复检测的测试随第 2 条延后。）
 - 合并后在 main 上重跑 research,docs 与 deliv-pptx 各 3 次：跑飞（80 步封顶）次数从 3/9 降下来，通过率不降。
