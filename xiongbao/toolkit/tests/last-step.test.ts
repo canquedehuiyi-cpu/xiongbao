@@ -17,6 +17,7 @@ import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
 import {
   answersOnLastStep,
   MOST_NUDGES,
+  startRun,
   stepsLeftNotice,
 } from "../src/runtime/last-step";
 
@@ -489,19 +490,22 @@ describe("warnings before the last step", () => {
 
   test("a whole turn the host carries on counts steps across its runs", async () => {
     // lastStep = 20: the 10-step line belongs to step 10 of the whole turn.
-    // One state for both runs: the second picks up where the first counted from.
-    const shared = { wholeTurn: true };
-    const first = recording({}, 20, shared);
+    const steps = {};
+    startRun(steps, [], new Map(), true);
+    const first = recording({}, 20, steps);
     for (let step = 1; step <= 4; step++)
       expect(warningsIn(await first.callAt(step), step)).toEqual([]);
-    // The host starts the second run from the conversation the first left: 4 turns already.
-    // Its first call is step 5 of the turn, and it must not open with a warning.
-    const second = recording({}, 20, shared);
+    // The host starts the next run, which resets the state (`startRun`), from the conversation the
+    // first left: the person's message and 4 model turns. Its first call is step 5 of the turn,
+    // so it must not open as if it were step 1 (and later warn at its own step 10, i.e. turn step 14).
+    startRun(steps, [], new Map(), true);
+    const second = recording({}, 20, steps);
     const noticed: number[] = [];
-    for (let step = 5; step <= 12; step++) {
+    for (let step = 5; step <= 16; step++) {
       const prompt = await second.callAt(step);
       if (warningsIn(prompt, step).length > 0) noticed.push(step);
     }
+    // 10 steps left at step 10 and 3 left at step 17 (not reached here), never at the run's own count.
     expect(noticed).toEqual([10]);
   });
 
