@@ -489,17 +489,107 @@ describe("warnings before the last step", () => {
 
   test("a whole turn the host carries on counts steps across its runs", async () => {
     // lastStep = 20: the 10-step line belongs to step 10 of the whole turn.
-    const first = recording({}, 20, { wholeTurn: true });
+    // One state for both runs: the second picks up where the first counted from.
+    const shared = { wholeTurn: true };
+    const first = recording({}, 20, shared);
     for (let step = 1; step <= 4; step++)
       expect(warningsIn(await first.callAt(step), step)).toEqual([]);
     // The host starts the second run from the conversation the first left: 4 turns already.
     // Its first call is step 5 of the turn, and it must not open with a warning.
-    const second = recording({}, 20, { wholeTurn: true });
+    const second = recording({}, 20, shared);
     const noticed: number[] = [];
     for (let step = 5; step <= 12; step++) {
       const prompt = await second.callAt(step);
       if (warningsIn(prompt, step).length > 0) noticed.push(step);
     }
     expect(noticed).toEqual([10]);
+  });
+
+  test("a nudge on the warned step does not repeat the warning", async () => {
+    const prompts: Message[][] = [];
+    const text = (delta: string) => [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta },
+      { type: "text-end", id: "text" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
+    ];
+    const tool = [
+      { type: "stream-start", warnings: [] },
+      { type: "tool-call", toolCallId: "c", toolName: "search", input: "{}" },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool_calls" },
+        usage,
+      },
+    ];
+    const model = {
+      specificationVersion: "v3" as const,
+      provider: "fake",
+      modelId: "fake",
+      supportedUrls: {},
+      doGenerate: async () => {
+        throw new Error("Only streamed here.");
+      },
+      doStream: async (options: { prompt: Message[] }) => {
+        prompts.push(options.prompt);
+        // On the warned step: first a promise with no call, then, once nudged, a call.
+        const parts =
+          prompts.length === 1 ? text("I'll fetch the rest now.") : tool;
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              for (const part of parts) controller.enqueue(part);
+              controller.close();
+            },
+          }),
+        };
+      },
+    };
+    const wrapped = answersOnLastStep(
+      {
+        model: model as never,
+        prompt: "Work.",
+        maxSteps: 20,
+        tools: [
+          {
+            name: "search",
+            description: "Search the web.",
+            parameters: parametersFor({
+              type: "object",
+              properties: {},
+            } as never),
+            execute: async () => "A result.",
+          },
+        ],
+      } as BuiltInAgentConfiguration,
+      {},
+      {},
+    );
+    if ("factory" in wrapped) throw new Error("Expected a model.");
+    const driven = wrapped.model as ReturnType<typeof searchingForever>;
+    // Step 1 fixes where the run starts; the warned step is step 10.
+    await driven.doStream({ prompt: [{ role: "user" }] });
+    prompts.length = 0;
+    const result = await driven.doStream({
+      prompt: [
+        { role: "user" },
+        ...Array.from({ length: 9 }, () => ({
+          role: "assistant",
+          content: [],
+        })),
+      ],
+    });
+    const reader = (result.stream as ReadableStream).getReader();
+    while (!(await reader.read()).done);
+    expect(prompts).toHaveLength(2);
+    const count = (prompt: Message[]) =>
+      warningsIn(prompt, 0).filter((t) => t === STEPS_LEFT_10_NOTICE).length;
+    expect(count(prompts[0] as Message[])).toBe(1);
+    // The retried call holds the promise, the nudge, and the warning once.
+    expect(count(prompts[1] as Message[])).toBe(1);
+    expect((prompts[1] as Message[]).length).toBeGreaterThan(
+      (prompts[0] as Message[]).length,
+    );
   });
 });
