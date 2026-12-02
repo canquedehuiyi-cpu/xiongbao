@@ -8,12 +8,22 @@ import {
 } from "bun:test";
 import type { Message, RunAgentInput } from "@ag-ui/core";
 import { RunAgentInputSchema } from "@ag-ui/core/schemas";
-import { CopilotKitProvider as ChatRuntimeProvider } from "@copilotkit/react-core/v2";
+import {
+  CopilotKitProvider as ChatRuntimeProvider,
+  useFrontendTool,
+} from "@copilotkit/react-core/v2";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { type InfiniteData, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { NextSteps } from "@xiongbao/shared/next-steps";
+import { z } from "zod";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import {
   type AgentChannel,
@@ -34,6 +44,8 @@ import { settleReactWork } from "./settle-react-work";
  *  - 开关关着、有待回答的问题：不发请求。
  *  - 别的标签页跑的一轮（回放进来的）：不发请求，只读 `GET` 的缓存。
  *  - 请求还没回来就换了对话：旧对话的结果只进它自己的缓存，不出现在新对话里（Review Focus 4）。
+ *  - 人按了停止（哪怕前一趟已经有了结果）、本对话有待批准的卡：不发请求。
+ *  - 请求在路上时打了字又删掉：回来的提示也不出。
  */
 
 const BOT = "next-bot";
@@ -81,8 +93,14 @@ let preferences: Record<string, unknown> = {};
 let ending: (run: { threadId: string; runId: string }) => unknown[] = (run) => [
   { type: "RUN_FINISHED", ...run },
 ];
+/** Answers a run in place of the usual reply, when set: for a turn that is more than one run. */
+let runAnswer: ((body: RunAgentInput) => Response) | null = null;
+/** Ends a held run the way the runtime does when the person stops it. */
+let stopSecondRun: (() => void) | null = null;
 /** Questions the inbox lists once a run has started. */
 let questionsAfterRun: unknown[] = [];
+/** Approval requests the inbox lists once a run has started. */
+let requestsAfterRun: unknown[] = [];
 let originalFetch: typeof fetch;
 let originalSocket: typeof WebSocket;
 
@@ -150,6 +168,7 @@ beforeAll(() => {
       if (url.pathname.endsWith("/run")) {
         const body = RunAgentInputSchema.parse(await request.json());
         runs.push(body);
+        if (runAnswer) return runAnswer(body);
         return sse([
           { type: "RUN_STARTED", threadId: body.threadId, runId: body.runId },
           ...said(REPLY_ID, "报告写好了。"),
@@ -173,6 +192,10 @@ beforeAll(() => {
         }
         gets.push(channelId);
         return NativeResponse.json({ nextSteps: cached[channelId] ?? null });
+      }
+      if (/\/agent\/[^/]+\/stop\/[^/]+$/.test(url.pathname)) {
+        stopSecondRun?.();
+        return NativeResponse.json({ stopped: true });
       }
       if (url.pathname === "/api/me")
         return NativeResponse.json({
@@ -205,7 +228,7 @@ beforeAll(() => {
       if (url.pathname === "/api/approvals")
         return NativeResponse.json({
           enabled: true,
-          requests: [],
+          requests: runs.length > 0 ? requestsAfterRun : [],
           rules: [],
           teamRules: [],
           questions: runs.length > 0 ? questionsAfterRun : [],
@@ -225,6 +248,9 @@ beforeEach(() => {
   answerPost = async () => steps(REPLY_ID);
   preferences = { messageListEmphasis: "thread", nextStepSuggestions: true };
   questionsAfterRun = [];
+  requestsAfterRun = [];
+  runAnswer = null;
+  stopSecondRun = null;
   ending = (run) => [{ type: "RUN_FINISHED", ...run }];
   queryClient.clear();
   queryClient.setQueryData(deploymentKeys.capabilities(), {
@@ -265,10 +291,22 @@ afterAll(async () => {
   GlobalRegistrator.unregister();
 });
 
+/** A tool the page answers itself, so a turn that calls it is two runs: the call, then the rest. */
+function LookAround() {
+  useFrontendTool({
+    name: "look_around",
+    description: "Look at the page.",
+    parameters: z.object({}),
+    handler: async () => "看过了。",
+  });
+  return null;
+}
+
 function opened(channel: AgentChannel = channelA) {
   return render(
     <QueryClientProvider client={queryClient}>
       <ChatRuntimeProvider runtimeUrl="http://localhost/api/runtime">
+        <LookAround />
         <ChannelChat channel={channel} runtimeAgentId={BOT} />
       </ChatRuntimeProvider>
     </QueryClientProvider>,
@@ -339,10 +377,23 @@ test("a turn that ran out of steps asks for the limit ending", async () => {
 
 test("a turn that failed asks for the error ending", async () => {
   ending = () => [{ type: "RUN_ERROR", message: "模型不可用" }];
-  const view = opened();
-  await ask(view, "把竞品报告写完");
-  await waitFor(() => expect(posts).toHaveLength(1), { timeout: 5000 });
-  expect(posts[0]?.body).toEqual({ ending: "error" });
+  // The SDK reports the failed run on the console; caught here so the run's output stays clean.
+  const originalError = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    const view = opened();
+    await ask(view, "把竞品报告写完");
+    await waitFor(() => expect(posts).toHaveLength(1), { timeout: 5000 });
+    expect(posts[0]?.body).toEqual({ ending: "error" });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+    expect(posts).toHaveLength(1);
+    expect(logged.length).toBeGreaterThan(0);
+  } finally {
+    console.error = originalError;
+  }
 }, 15_000);
 
 test("with the setting off nothing is asked for and nothing is offered", async () => {
@@ -449,4 +500,147 @@ test("a late answer for another conversation is dropped", async () => {
   ).toBe(null);
   expect(second.queryByText(SUGGESTIONS[0])).toBeNull();
   expect(chip(second, SUGGESTIONS[1])).toBeNull();
+}, 15_000);
+
+test("a person who stops a turn after its first run gets no next steps", async () => {
+  let secondRun!: () => void;
+  const secondStarted = new Promise<void>((resolve) => {
+    secondRun = resolve;
+  });
+  runAnswer = (body) => {
+    const run = { threadId: body.threadId, runId: body.runId };
+    if (runs.length === 1) {
+      // The first run calls a tool the page answers, and finishes: the turn goes on in a second run.
+      const parentMessageId = `call-message-${body.runId}`;
+      return sse([
+        { type: "RUN_STARTED", ...run },
+        {
+          type: "TOOL_CALL_START",
+          toolCallId: "look-1",
+          toolCallName: "look_around",
+          parentMessageId,
+        },
+        { type: "TOOL_CALL_ARGS", toolCallId: "look-1", delta: "{}" },
+        { type: "TOOL_CALL_END", toolCallId: "look-1" },
+        { type: "RUN_FINISHED", ...run },
+      ]);
+    }
+    // The second run stays open until it is stopped; the runtime then ends it, cancelled.
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(frame([{ type: "RUN_STARTED", ...run }])),
+        );
+        stopSecondRun = () => {
+          controller.enqueue(
+            encoder.encode(
+              frame([
+                {
+                  type: "RUN_FINISHED",
+                  ...run,
+                  outcome: { type: "cancelled" },
+                },
+              ]),
+            ),
+          );
+          controller.close();
+        };
+        secondRun();
+      },
+    });
+    return new NativeResponse(stream, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+  const view = opened();
+  const user = await ask(view, "把竞品报告写完");
+  await secondStarted;
+  await waitFor(() => expect(runs).toHaveLength(2), { timeout: 5000 });
+  await user.click(
+    await view.findByRole("button", { name: "停止员工" }, { timeout: 5000 }),
+  );
+  await waitFor(
+    () => expect(view.queryByRole("button", { name: "停止员工" })).toBeNull(),
+    { timeout: 5000 },
+  );
+  await act(() => new Promise((resolve) => setTimeout(resolve, 500)));
+  expect(posts).toHaveLength(0);
+}, 15_000);
+
+test("an approval waiting in this conversation holds the next steps back", async () => {
+  requestsAfterRun = [
+    {
+      id: "r1",
+      status: "pending",
+      createdAt: SINCE,
+      action: {
+        botId: BOT,
+        toolRef: "app:send",
+        effect: "write",
+        scope: "once",
+        threadId: channelA.threadId,
+        args: {},
+        target: null,
+      },
+    },
+  ];
+  const view = opened();
+  await ask(view, "把竞品报告写完");
+  await replied(view);
+  expect(posts).toHaveLength(0);
+}, 15_000);
+
+test("an approval waiting in another conversation does not", async () => {
+  requestsAfterRun = [
+    {
+      id: "r2",
+      status: "pending",
+      createdAt: SINCE,
+      action: {
+        botId: BOT,
+        toolRef: "app:send",
+        effect: "write",
+        scope: "once",
+        threadId: channelB.threadId,
+        args: {},
+        target: null,
+      },
+    },
+  ];
+  const view = opened();
+  await ask(view, "把竞品报告写完");
+  await waitFor(() => expect(posts).toHaveLength(1), { timeout: 5000 });
+}, 15_000);
+
+test("typing and clearing the box while the next steps are on their way keeps them away", async () => {
+  let answer!: (steps: NextSteps) => void;
+  answerPost = () =>
+    new Promise<NextSteps | null>((resolve) => {
+      answer = resolve;
+    });
+  const view = opened();
+  const user = await ask(view, "把竞品报告写完");
+  await waitFor(() => expect(posts).toHaveLength(1), { timeout: 5000 });
+
+  const box = view.getByRole("textbox", { name: "消息" });
+  await user.type(box, "等一下");
+  await waitFor(() => expect(box.textContent).toBe("等一下"));
+  box.innerHTML = "";
+  fireEvent.input(box);
+  await waitFor(() => expect(box.textContent).toBe(""));
+
+  await act(async () => {
+    answer(steps(REPLY_ID));
+  });
+  await waitFor(() =>
+    expect(
+      queryClient.getQueryData<NextSteps | null>(
+        channelKeys.nextSteps(channelA.id),
+      ),
+    ).toEqual(steps(REPLY_ID)),
+  );
+  await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  expect(view.queryByText(SUGGESTIONS[0])).toBeNull();
+  expect(chip(view, SUGGESTIONS[1])).toBeNull();
 }, 15_000);

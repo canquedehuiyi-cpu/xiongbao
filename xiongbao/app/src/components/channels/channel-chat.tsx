@@ -1180,10 +1180,12 @@ export function ChannelChat({
    * 或者出错收尾。真正去要是在整轮走完、`say` 收尾的时候（见 `offerNextSteps`）：RUN_FINISHED 到的那一刻
    * 这一趟运行还没收尾（`agent.isRunning` 还是真），一轮里用到浏览器的还会再跑下一趟。
    *
-   * `runErrored` 记这一轮出没出过错，和步数用完一起决定结束方式（`endingOf`）。两个都在这一轮开始时清零。
+   * `runErrored` 记这一轮出没出过错，和步数用完一起决定结束方式（`endingOf`）。`stoppedByPerson` 记人按了
+   * 停止：这一轮不出提示，哪怕停止之后还收到这一趟的收尾事件。三个都在这一轮开始时清零。
    */
   const nextStepsOwed = useRef(false);
   const runErrored = useRef(false);
+  const stoppedByPerson = useRef(false);
   const offerNextStepsRef = useRef<() => void>(() => {});
   const assistantMessagesBeforeRun = useRef<Set<string>>(new Set());
   /** The reply this turn last told the roster about, so a later run of the turn says only what's new. */
@@ -1352,6 +1354,7 @@ export function ChannelChat({
     turnFailure.current = null;
     runErrored.current = false;
     nextStepsOwed.current = false;
+    stoppedByPerson.current = false;
     reportedReply.current = null;
     assistantMessagesBeforeRun.current = new Set(
       target.messages
@@ -1677,6 +1680,7 @@ export function ChannelChat({
   const offerNextSteps = async () => {
     if (!nextStepsOwed.current) return;
     nextStepsOwed.current = false;
+    if (stoppedByPerson.current) return;
     const ending = endingOf({
       errored: runErrored.current,
       stepLimited: stepLimitTracker.steps() !== null,
@@ -1793,6 +1797,9 @@ export function ChannelChat({
   });
   const stopTask = () => {
     awaitingReply.current = false;
+    // 人按了停止：这一轮哪怕前一趟已经有了结果（用到浏览器的一轮是好几趟），也不出下一步提示。
+    nextStepsOwed.current = false;
+    stoppedByPerson.current = true;
     stopEpoch.current++;
     copilotCore.stopAgent({ agent });
   };
@@ -1837,9 +1844,10 @@ export function ChannelChat({
    * 下一步提示显示与否。读的是当前对话的缓存，而且只认为对话现在最后一句写的那份（`nextStepsAreCurrent`）。
    * 员工在干活、问题抽屉开着、有待批准的卡片、新手建议在显示时都不出。
    *
-   * 输入框一有字就收起，清空也不回来，直到下一轮（缓存换成为新的最后一句写的）。按那条消息记，和
-   * `Composer` 按句子记灰字是同一个意思；这里收起后不再给 `suggestion`，`Composer` 那边的记号也跟着清掉，
-   * 下一轮同一句话照样能出。在渲染时调整而不是放进 effect，免得有字的那一帧先画出按钮。
+   * 输入框一有字就收起，清空也不回来，直到下一轮。记法：员工没在干活时输入框里有过字，就记下对话此刻的
+   * 最后一条消息（`typedAfter`）；对话最后一条还是它，提示就不出。所以提示还在路上时打了字又删掉，回来的
+   * 提示也不出；有了新的一轮（最后一条换了）才再出。这里收起后不再给 `suggestion`，`Composer` 那边按句子
+   * 记的记号也跟着清掉，下一轮同一句话照样能出。在渲染时调整而不是放进 effect，免得有字的那一帧先画出按钮。
    */
   const nextStepsCache = useQuery(
     nextStepsQueryOptions(channel.id, nextStepsOn && channel.active),
@@ -1850,15 +1858,17 @@ export function ChannelChat({
       select: (inbox) => waitingOnPerson(inbox, channel.id, channel.threadId),
     }).data === true;
   const [composerEmpty, setComposerEmpty] = useState(true);
-  const [nextStepsCollapsedFor, setNextStepsCollapsedFor] = useState<
-    string | null
-  >(null);
+  const [typedAfter, setTypedAfter] = useState<string | null>(null);
   const composerFill = useRef<ComposerFill>(null);
+  const working = agent.isRunning || turnsInFlight > 0 || carryingOn;
+  const lastMessageId = agent.messages.at(-1)?.id ?? "";
+  if (!working && !composerEmpty && typedAfter !== lastMessageId)
+    setTypedAfter(lastMessageId);
   const nextStepsFor =
     nextStepsOn &&
     channel.active &&
     nextStepsCache &&
-    !(agent.isRunning || turnsInFlight > 0 || carryingOn) &&
+    !working &&
     !readingAnswer &&
     !call.active &&
     !question &&
@@ -1867,16 +1877,8 @@ export function ChannelChat({
     nextStepsAreCurrent(agent.messages, nextStepsCache.messageId)
       ? nextStepsCache
       : null;
-  if (
-    nextStepsFor &&
-    !composerEmpty &&
-    nextStepsCollapsedFor !== nextStepsFor.messageId
-  )
-    setNextStepsCollapsedFor(nextStepsFor.messageId);
   const offeredNextSteps =
-    nextStepsFor &&
-    composerEmpty &&
-    nextStepsCollapsedFor !== nextStepsFor.messageId
+    nextStepsFor && composerEmpty && typedAfter !== lastMessageId
       ? nextStepsFor.suggestions
       : null;
 
