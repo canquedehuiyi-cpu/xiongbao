@@ -12,6 +12,7 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { isProseFile, writtenByCommand } from "../../../shared/verify";
 import { type ChatRequest, sectionTexts, textOf } from "./token-breakdown";
 
 export type Tri = "yes" | "no" | "n/a";
@@ -491,17 +492,7 @@ export function analyzeXiongbao(
 
   const changes = calls
     .map((call, index) => ({ call, index }))
-    .filter(
-      ({ call }) =>
-        call.name === TOOL.write ||
-        call.name === TOOL.edit ||
-        // 跑脚本、重定向、就地改文件的命令也算改动；本身就是测试或校验的命令不算。
-        (call.name === TOOL.command &&
-          /(>|tee\s|sed\s+-i|mv\s|cp\s|python|bun\s|node\s)/.test(
-            commandOf(call.args),
-          ) &&
-          !VERIFY.test(commandOf(call.args))),
-    );
+    .filter(({ call }) => changesWork(call));
   const lastChange = changes.length
     ? (changes[changes.length - 1]?.index ?? -1)
     : -1;
@@ -539,6 +530,39 @@ export function analyzeXiongbao(
       options.modelCallsPerRound.some((count) => count > ROUND_STEPS),
     ),
   };
+}
+
+/** 跑了脚本的命令：可能改了数据，哪怕它的输出只重定向进一个文字文件。 */
+const SCRIPT_RUN = /python|bun\s|node\s/;
+
+/**
+ * 这一次调用算不算「改动」（「改完验证」看的是最后一次改动之后有没有跑检查）。
+ *
+ * 写文字文件（.md、.txt 等）不算，规则与运行时 `shared/verify.ts` 的 `unverifiedChanges` 同一份
+ * （`isProseFile`、`writtenByCommand`）：员工跑完测试再写 REPORT.md，不该记成「改完没验证」。
+ * 不直接用 `unverifiedChanges`：评测还把跑脚本（python、bun、node）算作改动（数据题常靠脚本改数据），运行时不算；
+ * 而且它答的是「还没验证的改动」，分不出「没改动」和「改完验证过」。
+ */
+function changesWork(call: ToolCall): boolean {
+  if (call.name === TOOL.write || call.name === TOOL.edit) {
+    const path = parseJson(call.args)?.path;
+    return !(typeof path === "string" && isProseFile(path));
+  }
+  if (call.name !== TOOL.command) return false;
+  const command = commandOf(call.args);
+  // 跑脚本、重定向、就地改文件的命令也算改动；本身就是测试或校验的命令不算。
+  if (
+    !/(>|tee\s|sed\s+-i|mv\s|cp\s|python|bun\s|node\s)/.test(command) ||
+    VERIFY.test(command)
+  )
+    return false;
+  // 只往文字文件里写（`cat > NOTES.md`），又没跑脚本：不算改动。
+  const written = writtenByCommand(command);
+  return !(
+    written.length > 0 &&
+    written.every(isProseFile) &&
+    !SCRIPT_RUN.test(command)
+  );
 }
 
 function commandOf(args: string): string {
