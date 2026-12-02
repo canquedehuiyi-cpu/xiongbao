@@ -1,0 +1,78 @@
+import { expect, test } from "bun:test";
+import { withinModelRun } from "../src/models/token-metering";
+import { deliveryTools } from "../src/tasks/delivery-tools";
+
+/**
+ * 参数超长：AI SDK 在 execute 之前按工具的参数 schema 校验，超长会抛一长串 "Type validation failed"（还回显整段参数）。
+ * 所以交给 SDK 的 schema 不带 checks、rerun 的单条上限，由 execute 里的严格 schema 报一行能照着改的中文。
+ */
+function deliver() {
+  const [, tool] = deliveryTools({
+    delivery: {
+      cardOfRun: async () => ({
+        id: "t1",
+        tracked: true,
+        acceptedAt: new Date(),
+        status: "in_progress",
+        threadRef: "thread-1",
+        criteria: "写好",
+      }),
+      delivered: async () => ({}),
+    } as never,
+    gate: {
+      checkEvidence: async () => ({
+        ok: true,
+        ref: { kind: "deliverable", workspaceFiles: ["a.md"] },
+      }),
+    } as never,
+    board: {} as never,
+    ownerUserId: "owner",
+    agentId: "bot-1",
+    emit: () => {},
+  });
+  return tool as NonNullable<typeof tool>;
+}
+
+const item = { kind: "workspace_file", ref: "a.md" };
+const call = (args: unknown) =>
+  withinModelRun({ runId: "r1", threadId: "thread-1" }, () =>
+    deliver().execute(args as never),
+  );
+
+test("交给 AI SDK 的参数 schema 放行 600 字的单条 rerun / check，条数上限仍在", () => {
+  const { parameters } = deliver();
+  const long = "x".repeat(600);
+  expect(
+    parameters.safeParse({ items: [item], rerun: [long], checks: [long] })
+      .success,
+  ).toBe(true);
+  expect(
+    parameters.safeParse({
+      items: [item],
+      checks: Array.from({ length: 21 }, () => "a"),
+    }).success,
+  ).toBe(false);
+});
+
+test("600 字的 rerun 被拒，说清第几条、几字、怎么改，不带 Type validation failed", async () => {
+  const text = await call({
+    items: [item],
+    rerun: ["bash ok.sh", "x".repeat(600)],
+  });
+  expect(text).toBe(
+    "Refused. rerun 第 2 条有 600 字，超过 500 字：把命令写进工作区里的脚本文件，rerun 里写「bash 脚本路径」。",
+  );
+  expect(text).not.toContain("Type validation failed");
+});
+
+test("600 字的 check 被拒，说清第几条、几字、怎么改", async () => {
+  const text = await call({ items: [item], checks: ["x".repeat(600)] });
+  expect(text).toBe(
+    "Refused. checks 第 1 条有 600 字，超过 500 字：拆成几条短的，每条一件事。",
+  );
+});
+
+test("499 字的 rerun 照常进入证据门", async () => {
+  const text = await call({ items: [item], rerun: ["x".repeat(499)] });
+  expect(text.startsWith("Refused.")).toBe(false);
+});
