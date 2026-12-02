@@ -101,8 +101,9 @@ test("关掉提示时 nextStepsQueryOptions 不发请求，打开才读", async 
   const stopOn = on.subscribe(() => {});
   await waitFor(() => expect(requests.length).toBe(1));
   stopOn();
-  expect(requests).toEqual([
-    { path: "/api/channels/c1/next-steps", method: "GET", body: undefined },
+  // A GET carries no body; `?? null` makes that a value toEqual actually compares.
+  expect(requests.map((r) => [r.path, r.method, r.body ?? null])).toEqual([
+    ["/api/channels/c1/next-steps", "GET", null],
   ]);
 });
 
