@@ -46,11 +46,39 @@ test("交给 AI SDK 的参数 schema 放行 600 字的单条 rerun / check，条
     parameters.safeParse({ items: [item], rerun: [long], checks: [long] })
       .success,
   ).toBe(true);
+});
+
+test("条数、title 超限：SDK 参数 schema 放行，execute 报一行中文", async () => {
+  const { parameters } = deliver();
+  const many = (n: number) => Array.from({ length: n }, () => "a");
+  const longTitle = "t".repeat(201);
   expect(
     parameters.safeParse({
-      items: [item],
-      checks: Array.from({ length: 21 }, () => "a"),
+      items: [item, { ...item, title: longTitle }],
+      rerun: many(4),
+      checks: many(21),
     }).success,
+  ).toBe(true);
+  const rerun = await call({ items: [item], rerun: many(4) });
+  expect(rerun).toBe(
+    "Refused. rerun 写了 4 条，最多 3 条：只留最能证明结果的几条。",
+  );
+  expect(await call({ items: [item], checks: many(21) })).toBe(
+    "Refused. checks 写了 21 条，最多 20 条：合并相近的几条。",
+  );
+  expect(await call({ items: [item, { ...item, title: longTitle }] })).toBe(
+    "Refused. 第 2 个交付物的 title 有 201 字，超过 200 字：写成一句短名称。",
+  );
+  for (const text of [rerun])
+    expect(text).not.toContain("Type validation failed");
+  expect(
+    (
+      await call({
+        items: [{ ...item, title: "t".repeat(200) }],
+        checks: many(20),
+        rerun: many(3),
+      })
+    ).startsWith("Refused."),
   ).toBe(false);
 });
 
@@ -60,7 +88,7 @@ test("600 字的 rerun 被拒，说清第几条、几字、怎么改，不带 Ty
     rerun: ["bash ok.sh", "x".repeat(600)],
   });
   expect(text).toBe(
-    "Refused. rerun 第 2 条有 600 字，超过 500 字：把命令写进工作区里的脚本文件，rerun 里写「bash 脚本路径」。",
+    "Refused. rerun 第 2 条有 600 字，超过 500 字：rerun 只写直接调用的核对命令（如「bun test 路径」）；长的核对逻辑复跑不了，改在 checks 写「无法复跑：原因」。",
   );
   expect(text).not.toContain("Type validation failed");
 });
@@ -86,7 +114,7 @@ test("正好 500 字的 rerun、check 照常进入证据门，501 字被拒并�
     ),
   ).toBe(false);
   expect(await call({ items: [item], rerun: [over] })).toBe(
-    "Refused. rerun 第 1 条有 501 字，超过 500 字：把命令写进工作区里的脚本文件，rerun 里写「bash 脚本路径」。",
+    "Refused. rerun 第 1 条有 501 字，超过 500 字：rerun 只写直接调用的核对命令（如「bun test 路径」）；长的核对逻辑复跑不了，改在 checks 写「无法复跑：原因」。",
   );
   expect(await call({ items: [item], checks: [over] })).toBe(
     "Refused. checks 第 1 条有 501 字，超过 500 字：拆成几条短的，每条一件事。",
