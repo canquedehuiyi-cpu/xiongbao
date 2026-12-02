@@ -137,6 +137,30 @@ export function parseSheet(csv: string): SheetRow[] {
   });
 }
 
+/** 字节 0x0D 0x0A → 0x0A，其余字节不动（GBK 等非 UTF-8 文本不会被改坏）。 */
+function crlfToLf(bytes: Buffer): Buffer {
+  const out = Buffer.alloc(bytes.length);
+  let length = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] === 0x0d && bytes[i + 1] === 0x0a) continue;
+    out[length] = bytes[i] as number;
+    length += 1;
+  }
+  return out.subarray(0, length);
+}
+
+/** 回收表按字节读：去掉 UTF-8 BOM；不是合法 UTF-8 就按 GB18030（中文 Windows 的 Excel 另存 CSV 是 GBK）解码。 */
+export function decodeSheet(bytes: Uint8Array): string {
+  const start =
+    bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  const body = bytes.subarray(start);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(body);
+  } catch {
+    return new TextDecoder("gb18030").decode(body);
+  }
+}
+
 /** 文本文件 CRLF→LF；整棵树的文件、目录都加上属主写权限（zip 来自 Windows，可能只读）。办公文件字节不动。 */
 export function normalizeTree(root: string): { converted: string[] } {
   const converted: string[] = [];
@@ -148,9 +172,10 @@ export function normalizeTree(root: string): { converted: string[] } {
       chmodSync(path, stat.mode | 0o200);
       if (stat.isDirectory()) walk(path, `${rel}${entry}/`);
       else if (TEXT_EXTENSIONS.includes(extname(entry).toLowerCase())) {
-        const text = readFileSync(path, "utf8");
-        if (text.includes("\r\n")) {
-          writeFileSync(path, text.replaceAll("\r\n", "\n"));
+        const bytes = readFileSync(path);
+        const out = crlfToLf(bytes);
+        if (out.length !== bytes.length) {
+          writeFileSync(path, out);
           converted.push(`${rel}${entry}`);
         }
       }
@@ -269,7 +294,7 @@ if (import.meta.main) {
   const manifest = JSON.parse(
     readFileSync(manifestPath, "utf8"),
   ) as PackManifest;
-  const sheet = parseSheet(readFileSync(sheetPath, "utf8"));
+  const sheet = parseSheet(decodeSheet(readFileSync(sheetPath)));
   const results = await judgeManual(resolve(returned), manifest, sheet);
   const out = join(resolve(outDir), "workbuddy.json");
   writeResults(out, results);

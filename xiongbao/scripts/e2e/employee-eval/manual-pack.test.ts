@@ -63,7 +63,9 @@ describe("手跑题目包", () => {
   });
 
   test("sheet header is exact", () => {
-    const rows = parseCsv(readFileSync(join(out, "回收表.csv"), "utf8"));
+    const bytes = readFileSync(join(out, "回收表.csv"));
+    expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    const rows = parseCsv(bytes.toString("utf8").replace(/^\uFEFF/, ""));
     expect(rows[0]).toEqual([...SHEET_HEADER]);
     expect(rows.length - 1).toBe(MANUAL_TASKS.length);
   });

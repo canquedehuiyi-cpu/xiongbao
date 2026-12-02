@@ -14,8 +14,8 @@ import {
   MANUAL_SEED,
   MANUAL_TASKS,
   materialize,
-  type TaskName,
   TASK_TITLES,
+  type TaskName,
   taskPrompt,
   toCsv,
 } from "./lib";
@@ -82,13 +82,14 @@ export function buildPack(
   );
   writeFileSync(
     join(outDir, "回收表.csv"),
-    toCsv([
+    // 带 UTF-8 BOM：中文 Windows 上的 Excel 靠它才不把中文读成乱码。
+    `\uFEFF${toCsv([
       SHEET_HEADER,
       ...tasks.map((task) => [
         TASK_TITLES[task],
         ...SHEET_HEADER.slice(1).map(() => ""),
       ]),
-    ]),
+    ])}`,
   );
   if (existsSync(MANUAL_GUIDE_PATH))
     copyFileSync(MANUAL_GUIDE_PATH, join(outDir, "手跑说明.md"));

@@ -21,6 +21,7 @@ import {
   toCsv,
 } from "./lib";
 import {
+  decodeSheet,
   findTaskRoot,
   judgeManual,
   normalizeTree,
@@ -248,5 +249,43 @@ describe("judgeManual", () => {
       { ...sheet[0], task: "data" } as SheetRow,
     ]);
     expect(byKey.records[0]?.wallMs).toBe(300_000);
+  });
+});
+
+describe("sheet and text encodings", () => {
+  test("decodeSheet handles GBK and BOM-prefixed UTF-8", () => {
+    const gbk = Uint8Array.from([0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0x61]);
+    expect(decodeSheet(gbk)).toBe("你好,a");
+    const bom = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from("题,备注"),
+    ]);
+    expect(decodeSheet(bom)).toBe("题,备注");
+  });
+
+  test("normalizeTree keeps GBK text byte-identical except CR", () => {
+    const dir = fresh();
+    writeFileSync(
+      join(dir, "g.txt"),
+      Buffer.from([0xc4, 0xe3, 0x0d, 0x0a, 0xba, 0xc3, 0x0d, 0x0a]),
+    );
+    normalizeTree(dir);
+    expect([...readFileSync(join(dir, "g.txt"))]).toEqual([
+      0xc4, 0xe3, 0x0a, 0xba, 0xc3, 0x0a,
+    ]);
+  });
+
+  test("中途停=否 gives silentStop false", async () => {
+    const returned = fresh();
+    mkdirSync(join(returned, "data"));
+    const sheet = parseSheet(
+      csvOf(row({ 题: TASK_TITLES.data, 中途停: "否" })),
+    );
+    const results = await judgeManual(
+      returned,
+      manifestOf([entry("data")]),
+      sheet,
+    );
+    expect(results.records[0]?.silentStop).toBe(false);
   });
 });
