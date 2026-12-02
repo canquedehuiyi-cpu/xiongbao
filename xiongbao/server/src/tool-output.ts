@@ -486,7 +486,8 @@ function listRank(entry: unknown): [number, number] {
     typeof (entry as { path?: unknown }).path === "string"
       ? (entry as { path: string }).path
       : String(entry);
-  const parts = samePath(path).split("/");
+  // 配对的 Windows 电脑答的路径用 `\`。
+  const parts = samePath(path).split(/[\\/]/);
   return [parts.some((part) => BURIED_DIR.test(part)) ? 1 : 0, parts.length];
 }
 
@@ -502,11 +503,11 @@ export function shrinkFileList<
   if (JSON.stringify(result).length <= LIST_INLINE_CHARS) return result;
   const total = result.entries.length;
   // 电脑那边已经截过（`truncated`），实际比这还多。
-  const more = result.truncated ? " 多" : "";
+  const unit = result.truncated ? "多条" : "条";
   const marker = (kept: number) =>
-    `…另有 ${total - kept}${more} 条未列出（已截断）`;
+    `…另有 ${total - kept} ${unit}未列出（已截断）`;
   const note = (kept: number) =>
-    `共 ${result.truncated ? "至少 " : ""}${total} 条，这里先浅后深（.git、node_modules 排在最后）列出了前 ${kept} 条，其余已截断。请换一个更具体的路径（path，如其中一个子目录）再列，或按文件名模式查找（如有 computer_glob）。`;
+    `共${result.truncated ? "至少" : ""} ${total} 条，这里先浅后深（.git、node_modules 排在最后）列出了前 ${kept} 条，其余已截断。请换一个更具体的路径（path，如其中一个子目录）再列，或按文件名模式查找（如有 computer_glob）。`;
   const sorted = result.entries
     .map((entry, index) => ({ entry, index, rank: listRank(entry) }))
     .sort(
@@ -558,7 +559,8 @@ export type RepeatedRead = {
  *  - 本轮之前整份（不带 offset/limit）读过同一个 root 下的同一个路径，而且那次电脑没截（`truncated` 的不记账）；
  *  - 上次的内容还在模型眼前：一轮之内的折叠（`toolkit/src/runtime/turn-folding.ts`）会把最近
  *    `FOLD_KEEP_STEPS` 步以外、不短于 `FOLD_MIN_CHARS` 的工具结果折成摘要。所以要么上次的结果短到不会被折，要么上次在
- *    最近 `FOLD_KEEP_STEPS` 步以内（比折叠保守一步：这里的步数从对话消息数出来，和折叠数的提示可能差一步）。
+ *    最近 `FOLD_KEEP_STEPS` 步以内：再读在第 s 步、上次在第 r 步，要 s − r < FOLD_KEEP_STEPS。这和折叠正好对齐：
+ *    短提示是在下一次模型调用（前缀里有 s + 1 步）才被读到的，那时折叠留下的正是第 s + 1 − FOLD_KEEP_STEPS 步及以后的结果。
  *    不知道第几步时只认「短到不会被折」；
  *  - 之后没有写文件、改文件写过它，也没有命令看得出写过它（`shared/verify.ts` 的 `writtenByCommand`）；
  *  - 这次读到的内容和上次一模一样（sha256）。脚本、子代理、本地应用改了文件，命令里看不出，靠这一条兜住；
