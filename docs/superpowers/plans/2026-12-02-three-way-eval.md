@@ -181,7 +181,7 @@
 ### Task 8: 生成并交付题目包，判 WorkBuddy
 
 - [ ] **Step 1**：`bun scripts/e2e/employee-eval/manual-pack.ts <scratchpad>/pack`（输出目录就叫 `pack`；脚本先清掉旧的 `pack/` 和 `pack.zip`，用 Python zipfile 打包，中文名带 UTF-8 标记），把 `pack.zip` 和 `操作单.md` 发给用户。
-- [ ] **Step 2**：用户交回 zip 后，先 `unzip -l` 看名字；中文名是乱码（Windows 打的 zip 没带 UTF-8 标记）就改用 `unzip -O GB18030` 解压，解完核对 `回收表.csv`、`手跑说明.md` 等名字正常。找到 `manifest.json` 所在的那个目录（Windows「全部解压缩」可能多套一层），把它整个复制到分支 `eval/workbuddy-returns` 的 `eval-returns/workbuddy/` 下，推送该分支。这个分支要在本 PR 合进 main **之后**从 main 切（判分作业跑的是这个分支上的脚本），不开 PR、不合并。
+- [ ] **Step 2**：用户交回 zip 后，先 `unzip -l` 看名字；中文名是乱码（Windows 打的 zip 没带 UTF-8 标记）就改用 `LC_ALL=C.UTF-8 unzip -O GB18030` 解压（Info-ZIP 只给 Windows 打的 zip 转码，且要 UTF-8 的 locale，否则名字照旧是 GBK 字节；判分脚本遇到题目目录里的非 UTF-8 名字会拒判并提示这条命令），解完核对 `回收表.csv`、`手跑说明.md` 等名字正常。找到 `manifest.json` 所在的那个目录（Windows「全部解压缩」可能多套一层），把它整个复制到分支 `eval/workbuddy-returns` 的 `eval-returns/workbuddy/` 下，推送该分支。这个分支要在本 PR 合进 main **之后**从 main 切（判分作业跑的是这个分支上的脚本），不开 PR、不合并。
 - [ ] **Step 3**：手动触发 `workbuddy-judge.yml`（输入 `returns_ref=eval/workbuddy-returns`；它只跑 `manual-judge.ts ../eval-returns/workbuddy <输出目录>`，包根和回收表由脚本自己找），下载 artifact `employee-eval-workbuddy`。
 
 ### Task 9: 报告与短板清单

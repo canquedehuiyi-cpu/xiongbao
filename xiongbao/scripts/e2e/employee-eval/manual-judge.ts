@@ -285,6 +285,11 @@ async function judgeFolder(
         check("找到题目目录", false, `交回目录里没有 ${folder}/，这道题记没过`),
       ],
     };
+  const unreadable = undecodableIn(root);
+  if (unreadable)
+    throw new Error(
+      `${folder}/ 里有 ${unreadable} 个名字不是 UTF-8（多半是 zip 里的 GBK 名字没转码，判分会读不到这些文件）：${REEXTRACT}`,
+    );
   const junk = stripJunk(root);
   if (junk.length)
     notes.push(
@@ -416,6 +421,21 @@ const isPackManifest = (value: unknown): value is PackManifest => {
   );
 };
 
+const REEXTRACT = "用 LC_ALL=C.UTF-8 unzip -O GB18030 重新解压再判";
+
+/** `root` 里（任意深度）名字不是 UTF-8 的文件和目录有几个。 */
+function undecodableIn(root: string): number {
+  let count = 0;
+  const walk = (dir: string) => {
+    for (const { text } of entriesOf(dir)) {
+      if (text === null) count += 1;
+      else if (lstatSync(join(dir, text)).isDirectory()) walk(join(dir, text));
+    }
+  };
+  walk(root);
+  return count;
+}
+
 /** 目录里的名字按字节读：解成 UTF-8 能原样还原的才算「读得懂」（GBK 名字没用 `-O GB18030` 解压时读不懂）。 */
 function entriesOf(dir: string): { name: Buffer; text: string | null }[] {
   return readdirSync(dir, { encoding: "buffer" }).map((name) => {
@@ -468,7 +488,7 @@ export function loadReturns(returnsDir: string): Returns {
     throw new Error(
       `交回目录 ${returnsDir} 里找不到题目包的 manifest.json${
         unreadable
-          ? `（有 ${unreadable} 个目录名不是 UTF-8，可能是 zip 里的 GBK 名字：用 unzip -O GB18030 重新解压）`
+          ? `（有 ${unreadable} 个目录名不是 UTF-8，可能是 zip 里的 GBK 名字：${REEXTRACT}）`
           : ""
       }`,
     );

@@ -414,6 +414,21 @@ describe("cleanup before judging", () => {
   });
 });
 
+test("a task folder with non-UTF-8 names is refused with the re-extract hint", async () => {
+  const returned = fresh();
+  materialize("office", join(returned, "office"));
+  writeFileSync(
+    Buffer.concat([
+      Buffer.from(`${join(returned, "office")}/`),
+      Buffer.from([0xc0, 0xee, 0xc7, 0xbf, 0x2e, 0x6d, 0x64]),
+    ]),
+    "x",
+  );
+  await expect(
+    judgeManual(returned, manifestOf([entry("office")]), []),
+  ).rejects.toThrow("unzip -O GB18030");
+});
+
 describe("repeat-pitfall done twice", () => {
   const pitfall = () => ({
     ...entry("repeat-pitfall", MANUAL_SEED),
