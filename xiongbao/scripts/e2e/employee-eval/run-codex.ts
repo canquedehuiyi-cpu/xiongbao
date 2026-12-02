@@ -296,7 +296,9 @@ if (import.meta.main) {
   const home = mkdtempSync(join(tmpdir(), "codex-home-"));
   const notes: string[] = [];
   if (droppedDeliverables)
-    notes.push(`交付题里 Codex 只做 Excel、Word、PPT 三道，跳过了 ${droppedDeliverables} 道`);
+    notes.push(
+      `交付题里 Codex 只做 Excel、Word、PPT 三道，跳过了 ${droppedDeliverables} 道`,
+    );
   const startedAt = new Date().toISOString();
   const records: EvalRecord[] = [];
   let version = "unknown";
