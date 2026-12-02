@@ -1,13 +1,14 @@
 # 判 WorkBuddy 的交回物（三方评测之一）。只手动触发，不调模型、不进 model-e2e Environment、不引用任何 secret，
 # 所以和带 key 的 model-e2e.yml 分开放。交回物在输入 returns_ref 指定的分支（如 eval/workbuddy-returns，永不合进 main）
-# 的 eval-returns/workbuddy/pack/ 下；用 manual-judge.ts 按同一套判分判，report.ts 出报告，artifact 为 employee-eval-workbuddy。
+# 的 eval-returns/workbuddy/ 下（题目包目录在它下面哪一层都行：manual-judge.ts 找唯一的 manifest.json 定包根）；
+# 用 manual-judge.ts 按同一套判分判，report.ts 出报告，artifact 为 employee-eval-workbuddy。
 name: 判 WorkBuddy 交回物
 
 on:
   workflow_dispatch:
     inputs:
       returns_ref:
-        description: "放 WorkBuddy 交回物的分支（交回物在该分支的 eval-returns/workbuddy/pack/ 下，如 eval/workbuddy-returns）"
+        description: "放 WorkBuddy 交回物的分支（交回物在该分支的 eval-returns/workbuddy/ 下，如 eval/workbuddy-returns）"
         type: string
         required: true
 
@@ -53,9 +54,9 @@ jobs:
           sudo python3 -m pip install --break-system-packages python-pptx python-docx openpyxl pillow
           python3 -I -c "import pptx, docx, openpyxl, PIL"
           soffice --version
-      # 交回物在仓库根的 eval-returns/workbuddy/pack/（工作目录是 xiongbao/，所以前缀 ../）。
+      # 交回物在仓库根的 eval-returns/workbuddy/（工作目录是 xiongbao/，所以前缀 ../）；包根和回收表由脚本自己找。
       - name: Judge the WorkBuddy deliverables
-        run: bun scripts/e2e/employee-eval/manual-judge.ts ../eval-returns/workbuddy/pack ../eval-returns/workbuddy/pack/manifest.json ../eval-returns/workbuddy/pack/回收表.csv "$RUNNER_TEMP/employee-eval"
+        run: bun scripts/e2e/employee-eval/manual-judge.ts ../eval-returns/workbuddy "$RUNNER_TEMP/employee-eval"
       - name: Step summary
         if: always()
         run: bun scripts/e2e/employee-eval/report.ts "$RUNNER_TEMP/employee-eval"

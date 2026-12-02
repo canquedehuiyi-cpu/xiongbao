@@ -75,3 +75,13 @@ test("every step before the checkout sets its own working-directory", () => {
     }
   }
 });
+
+test("the judge step passes only the returns folder and the output folder", () => {
+  // 包根和回收表由 manual-judge.ts 在交回目录下自己找（解压多套一层、文件名乱码都不怕），工作流不写死它们。
+  const judges = steps
+    .map((step) => step.run ?? "")
+    .filter((run) => run.includes("manual-judge.ts"));
+  expect(judges.map((run) => run.trim())).toEqual([
+    'bun scripts/e2e/employee-eval/manual-judge.ts ../eval-returns/workbuddy "$RUNNER_TEMP/employee-eval"',
+  ]);
+});
