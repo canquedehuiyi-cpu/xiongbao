@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { Badge, GalleryFrame } from "@/components/gallery/frame";
 import { Button } from "@/components/ui/button";
+import { shortName } from "@/lib/brand";
 import type { SkillFormValues } from "@/lib/skills/form";
 import {
   checkProposal,
@@ -49,11 +50,19 @@ export type ProposedSkillCardProps = {
  * `ownershipOf` answers in the words the model reads; the card says the same fact to the person.
  * An ownership this map has never heard of is shown as it came, rather than dropped.
  */
-const OWNERSHIP_WORD: Record<string, string> = {
-  yours: "你的",
-  "the deployment's": "熊宝自带的",
-  "someone else's": "别人的",
-};
+function ownershipWord(ownership: string): string {
+  switch (ownership) {
+    case "yours":
+      return "你的";
+    // The product's own name comes from the brand exit, never a literal (app/tests/brand-leak).
+    case "the deployment's":
+      return `${shortName()}自带的`;
+    case "someone else's":
+      return "别人的";
+    default:
+      return ownership;
+  }
+}
 
 export function ProposedSkillCard({
   args,
@@ -125,7 +134,7 @@ export function ProposedSkillCard({
       action={<Badge tone="caution">等你决定</Badge>}
       caption={
         replaces
-          ? `这会替换「${replaces.title}」，它是${OWNERSHIP_WORD[replaces.ownership] ?? replaces.ownership}。`
+          ? `这会替换「${replaces.title}」，它是${ownershipWord(replaces.ownership)}。`
           : "你按下按钮之前，什么都不会保存。"
       }
       title={titleFor(values.slug, replaces)}

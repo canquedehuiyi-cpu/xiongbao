@@ -10,6 +10,7 @@ import {
   type ProposedBot,
   wasCreated,
 } from "@/lib/agents/proposal";
+import { shortName } from "@/lib/brand";
 
 /**
  * The coworker a Bot has written, put in front of the person before it exists.
@@ -60,11 +61,19 @@ export type ProposedBotCardProps = {
  * `ownershipOf` answers in the words the model reads; the card says the same fact to the person.
  * An ownership this map has never heard of is shown as it came, rather than dropped.
  */
-const OWNERSHIP_WORD: Record<string, string> = {
-  yours: "你的",
-  "the deployment's": "熊宝自带的",
-  "somebody else's": "别人的",
-};
+function ownershipWord(ownership: string): string {
+  switch (ownership) {
+    case "yours":
+      return "你的";
+    // The product's own name comes from the brand exit, never a literal (app/tests/brand-leak).
+    case "the deployment's":
+      return `${shortName()}自带的`;
+    case "somebody else's":
+      return "别人的";
+    default:
+      return ownership;
+  }
+}
 
 export function ProposedBotCard({
   args,
@@ -145,7 +154,7 @@ export function ProposedBotCard({
       action={<Badge tone="caution">等你决定</Badge>}
       caption={
         clashes
-          ? `这里已经有一位「${clashes.title}」，是${OWNERSHIP_WORD[clashes.ownership] ?? clashes.ownership}。名字可以重复，但两个同名的员工在频道列表里很难分清。`
+          ? `这里已经有一位「${clashes.title}」，是${ownershipWord(clashes.ownership)}。名字可以重复，但两个同名的员工在频道列表里很难分清。`
           : "你按下按钮之前，什么都不会创建。"
       }
       title={titleFor(values.name, clashes)}
