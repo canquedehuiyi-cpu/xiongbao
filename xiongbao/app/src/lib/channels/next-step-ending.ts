@@ -32,3 +32,34 @@ export function nextStepsAreCurrent(
       (message) => message.role !== "user" && message.role !== "assistant",
     );
 }
+
+/**
+ * 群聊里的下一步提示点名给谁。群里不 @ 谁，每个员工都会回（`server/src/channels/group.ts` 的 `submit`），
+ * 所以「继续」这类提示原样发出去，会把这一轮没干活的员工也叫起来。
+ *
+ * 这一轮（最后一条人说的话之后）只有一位员工回过话、叫得出名字：每句前面加上「@名字 」，只叫它接着做。
+ * 好几位都回过、或一位都没有、或名字查不到：原样不动，和人自己不 @ 时一样由全员接。已经以 @ 开头的句子
+ * （模型自己点了名）也不动。
+ */
+export function addressedNextSteps(
+  suggestions: readonly string[],
+  messages: readonly { agentId: string | null }[],
+  names: ReadonlyMap<string, string>,
+): string[] {
+  const lastPerson = messages.findLastIndex(
+    (message) => message.agentId === null,
+  );
+  const speakers = new Set(
+    messages
+      .slice(lastPerson + 1)
+      .flatMap((message) =>
+        message.agentId === null ? [] : [message.agentId],
+      ),
+  );
+  const [only] = speakers;
+  const name = speakers.size === 1 && only ? names.get(only) : undefined;
+  if (!name) return [...suggestions];
+  return suggestions.map((text) =>
+    text.startsWith("@") ? text : `@${name} ${text}`,
+  );
+}

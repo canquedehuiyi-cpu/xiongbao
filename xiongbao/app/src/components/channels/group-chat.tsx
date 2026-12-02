@@ -29,7 +29,11 @@ import {
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { ConversationWorkingContext } from "@/lib/channels/conversation-working";
 import { requestNextStepsMutationOptions } from "@/lib/channels/mutations";
-import { endingOf, nextStepsAreCurrent } from "@/lib/channels/next-step-ending";
+import {
+  addressedNextSteps,
+  endingOf,
+  nextStepsAreCurrent,
+} from "@/lib/channels/next-step-ending";
 import { nextStepsQueryOptions } from "@/lib/channels/queries";
 import { CONTINUE_TEXT } from "@/lib/channels/step-limit";
 import {
@@ -343,7 +347,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
       })),
       nextStepsCache.messageId,
     )
-      ? nextStepsCache.suggestions
+      ? addressedNextSteps(nextStepsCache.suggestions, messages, names)
       : null;
 
   /*
