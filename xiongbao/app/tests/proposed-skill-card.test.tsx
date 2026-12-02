@@ -104,6 +104,23 @@ test("a slug that already exists is offered as a replacement, not a create", () 
   expect(getByText(/这会替换「Weekly summary」/)).toBeTruthy();
 });
 
+test("replacing a built-in skill says it is XiongBao's, not the deployment's", () => {
+  const { getByText, queryByText } = render(
+    <ProposedSkillCard
+      args={DRAFT}
+      replaces={{ ownership: "the deployment's", title: "Weekly summary" }}
+      respond={async () => {}}
+      save={async () => {}}
+    />,
+  );
+
+  // Members read this card too: the owner is named as the product, never as "the deployment".
+  expect(
+    getByText(/这会替换「Weekly summary」，它是熊宝自带的。/),
+  ).toBeTruthy();
+  expect(queryByText(/部署自带/)).toBeNull();
+});
+
 test("a refusal from the server stays on the card and leaves the run suspended", async () => {
   const answers: unknown[] = [];
   const { getByRole, getByText } = render(
