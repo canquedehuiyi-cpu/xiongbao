@@ -82,6 +82,10 @@ let gets = 0;
 let cached: NextSteps | null = null;
 let preferences: Record<string, unknown> = {};
 let questions: unknown[] = [];
+/** What a message sent from this tab does to the group (`POST /api/groups/:id`). */
+let onSend: ((body: { text: string; agentId: string | null }) => void) | null =
+  null;
+let groupReads = 0;
 let client: QueryClient;
 let originalFetch: typeof fetch;
 
@@ -123,6 +127,11 @@ beforeAll(() => {
       gets++;
       return Response.json({ nextSteps: cached });
     }
+    if (url.pathname === `/api/groups/${CHANNEL}` && init?.method === "POST") {
+      onSend?.(JSON.parse(String(init.body)));
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === `/api/groups/${CHANNEL}`) groupReads++;
     if (url.pathname === `/api/groups/${CHANNEL}`)
       return Response.json({
         bots: [
@@ -154,6 +163,8 @@ beforeEach(() => {
   cached = null;
   preferences = { messageListEmphasis: "thread", nextStepSuggestions: true };
   questions = [];
+  onSend = null;
+  groupReads = 0;
 });
 afterEach(() => {
   cleanup();
@@ -378,5 +389,70 @@ test("next steps written for an earlier line are not offered", async () => {
   await settle();
   expect(view.queryByText(SUGGESTIONS[0])).toBeNull();
   expect(chip(view, SUGGESTIONS[1])).toBeNull();
+  expect(posts).toHaveLength(0);
+}, 15_000);
+
+test("a turn sent from here that fails before any read sees it running still asks once", async () => {
+  // 上一轮跑满了步数；按「继续」发出去，这一轮在第一次重读之前就出错收尾了，员工在跑的样子一次也没读到。
+  messages = [person("p0"), reply("r0", ADA, { stepLimit: { steps: 80 } })];
+  onSend = (body) => {
+    messages = [
+      ...messages,
+      person("p1", body.text),
+      reply("r1", ADA, { text: "", status: "failed" }),
+    ];
+  };
+  const view = conversation();
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const again = await view.findByRole(
+    "button",
+    { name: "继续" },
+    { timeout: 5000 },
+  );
+  await settle();
+  expect(posts).toHaveLength(0);
+
+  await user.click(again);
+  await waitFor(() => expect(posts).toHaveLength(1), { timeout: 5000 });
+  expect(posts[0]).toEqual({ ending: "error" });
+
+  // 之后的轮询读到的还是这个收尾的样子：不再要。
+  const reads = groupReads;
+  await moved(messages);
+  await moved(messages);
+  expect(groupReads).toBeGreaterThan(reads);
+  await settle();
+  expect(posts).toHaveLength(1);
+}, 15_000);
+
+test("a polling read of the same finished turn does not ask again", async () => {
+  await watchedTurn([person("p1"), reply("r1", ADA), reply("r2", GRACE)]);
+  await waitFor(() => expect(posts).toHaveLength(1), { timeout: 5000 });
+  for (let read = 0; read < 3; read++) await moved([...messages]);
+  await settle();
+  expect(posts).toHaveLength(1);
+}, 15_000);
+
+test("cached next steps stay hidden while a turn runs or a reply waits", async () => {
+  // 缓存里有为 r2 写的一份；r2 还在跑，或者停在等主人确认：都不出。
+  for (const status of ["running", "waiting"] as const) {
+    messages = [
+      person("p1"),
+      reply("r1", ADA),
+      reply("r2", GRACE, {
+        text: "",
+        status,
+        ...(status === "waiting" ? { waitKind: "share" as const } : {}),
+      }),
+    ];
+    cached = steps("r2");
+    const view = conversation();
+    await waitFor(() => expect(gets).toBeGreaterThan(0), { timeout: 5000 });
+    await settle();
+    expect(view.queryByText(SUGGESTIONS[0])).toBeNull();
+    expect(chip(view, SUGGESTIONS[1])).toBeNull();
+    cleanup();
+    gets = 0;
+  }
   expect(posts).toHaveLength(0);
 }, 15_000);

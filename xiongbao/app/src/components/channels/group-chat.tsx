@@ -166,17 +166,41 @@ export function GroupChat({ channelId }: { channelId: string }) {
    * 按下就收起（记下是哪一行触的顶），没发出去时放回；新的一轮一开始它本来就不会再出现。
    */
   const stepLimit = groupStepLimit(messages);
+
+  /*
+   * 下一步提示欠不欠这一轮（见下面 `offerNextSteps`）：这一轮是本标签页看着跑的，才在它走完时要一次。两种
+   * 看着：这里发出了一句（发送、按「继续」、回答问题），或者打开后读到了员工在跑。
+   *
+   * 发出那一刻就记，不等发送成功：发送的收尾会把群重读一遍，那一遍里这一轮可能已经出错收尾了，员工在跑的样子
+   * 一次也没读到；等成功了再记，那一遍早已画完，就再没有机会要。所以同时记下发出时群里的最后一行
+   * （`watchedAfter`）：最后一行还是它，读到的就还是上一轮，不算这一轮走完。发送失败就不欠了。
+   */
+  const watchedTurn = useRef(false);
+  const watchedAfter = useRef<string | null>(null);
+  const watchFromHere = () => {
+    watchedTurn.current = true;
+    watchedAfter.current = messages.at(-1)?.id ?? null;
+  };
+  const unwatch = () => {
+    watchedTurn.current = false;
+    watchedAfter.current = null;
+  };
+
   const [continuedFrom, setContinuedFrom] = useState<string | null>(null);
   const continueAfterLimit = (limit: GroupStepLimit) => {
     setContinuedFrom(limit.messageId);
     const name = names.get(limit.agentId) ?? "";
+    watchFromHere();
     void send
       .mutateAsync({
         id: newId(),
         text: name ? `@${name} ${CONTINUE_TEXT}` : CONTINUE_TEXT,
         agentId: limit.agentId,
       })
-      .catch(() => setContinuedFrom(null));
+      .catch(() => {
+        unwatch();
+        setContinuedFrom(null);
+      });
   };
 
   const inbox = useQuery(approvalInboxOptions());
@@ -188,7 +212,13 @@ export function GroupChat({ channelId }: { channelId: string }) {
   );
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   const answerTo = async (text: string, asked: WaitingQuestion) => {
-    await answer.mutateAsync({ id: asked.id, response: text });
+    watchFromHere();
+    await answer
+      .mutateAsync({ id: asked.id, response: text })
+      .catch((error: unknown) => {
+        unwatch();
+        throw error;
+      });
     // The answer is in the transcript now, and the Bot's turn on it is queued.
     await queryClient.invalidateQueries({
       queryKey: groupKeys.detail(channelId),
@@ -199,7 +229,8 @@ export function GroupChat({ channelId }: { channelId: string }) {
    * 下一步提示：一轮走完后，输入框里一句灰字、上方两个按钮，按一下只把字填进输入框，从不发送。
    *
    * 群里一轮走完是「全员停下」：没有回复还在跑或排着（`working` 由真变假）。只有本标签页看着这一轮跑完才去要
-   * （`POST`，服务器调一次模型）：员工在跑的样子是打开后读到的，不是打开时缓存里留的（`isFetchedAfterMount`）。
+   * （`POST`，服务器调一次模型）：这里发出了这一轮，或者员工在跑的样子是打开后读到的，不是打开时缓存里留的
+   * （`watchedTurn`、`updatedAfterMount`）。
    * 打开一个早已跑完的群、刷新都只读服务器的缓存（`GET`）。群里几个人的标签页都看着时各发一次，服务器按这一轮
    * 合并、缓存，模型只调一次。开关关着、没有员工（输入框不能用）、有问题挂着时都不要。
    */
@@ -248,21 +279,34 @@ export function GroupChat({ channelId }: { channelId: string }) {
    * 的这一刻；有回复停在等人（等主人确认能不能发到群里）时，等它有了结果才算走完（`groupTurnEnding`）。
    */
   const wasWorking = useRef(working);
-  const watchedTurn = useRef(false);
-  const fetchedAfterMount = group.isFetchedAfterMount;
+  /*
+   * 群真的在打开后重读过（`dataUpdatedAt` 比打开时新）。`isFetchedAfterMount` 不行：一次失败的重读也算数，
+   * 那时手上的还是打开时缓存里留的样子。
+   */
+  const [dataAtMount] = useState(group.dataUpdatedAt);
+  const updatedAfterMount = group.dataUpdatedAt > dataAtMount;
   const turnEnding = groupTurnEnding(messages);
+  const newestId = messages.at(-1)?.id ?? null;
   useEffect(() => {
-    if (working && fetchedAfterMount) watchedTurn.current = true;
+    if (working && updatedAfterMount) {
+      watchedTurn.current = true;
+      watchedAfter.current = null;
+    }
     if (wasWorking.current && !working)
       void queryClient.invalidateQueries({
         queryKey: approvalInboxOptions().queryKey,
       });
     wasWorking.current = working;
-    if (watchedTurn.current && turnEnding !== null) {
+    if (
+      watchedTurn.current &&
+      turnEnding !== null &&
+      newestId !== watchedAfter.current
+    ) {
       watchedTurn.current = false;
+      watchedAfter.current = null;
       void offerNextStepsRef.current();
     }
-  }, [working, fetchedAfterMount, turnEnding, queryClient]);
+  }, [working, updatedAfterMount, turnEnding, newestId, queryClient]);
 
   /*
    * 下一步提示显示与否。读的是这个群自己的缓存，而且只认为群里现在最后一行写的那份（`nextStepsAreCurrent`）。
@@ -501,11 +545,17 @@ export function GroupChat({ channelId }: { channelId: string }) {
               await answerTo(draft.text, question);
               return;
             }
-            await send.mutateAsync({
-              id: newId(),
-              text: draft.text,
-              agentId: draft.agentId,
-            });
+            watchFromHere();
+            await send
+              .mutateAsync({
+                id: newId(),
+                text: draft.text,
+                agentId: draft.agentId,
+              })
+              .catch((error: unknown) => {
+                unwatch();
+                throw error;
+              });
           }}
         />
       </div>
