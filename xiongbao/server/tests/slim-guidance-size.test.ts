@@ -50,6 +50,18 @@ describe("压短之后要点还在", () => {
     expect(SLIM_SUBAGENTS).toContain("cannot start subagents");
   });
 
+  test("子代理：能拆成几个各要多轮查阅的独立部分时主动派，同一步发出，带例子", () => {
+    // 三方实测（2026-12）39 次运行一次没派：短写法开头只说「小事自己做」，没有主动派的条件和例子。
+    expect(SLIM_SUBAGENTS).toContain("delegate proactively");
+    expect(SLIM_SUBAGENTS).toContain(
+      "independent parts that each need several rounds of reading",
+    );
+    expect(SLIM_SUBAGENTS).toContain("researching several companies");
+    expect(SLIM_SUBAGENTS).toContain("one subagent per part in one step");
+    expect(TOOL_BRIEFS.run_subagent?.description).toContain("主动派");
+    expect(TOOL_BRIEFS.run_subagent?.description).toContain("分别调研几家");
+  });
+
   test("来源：没读过的不当成查过的；要据以行动的数字说没核对", () => {
     expect(SLIM_SOURCES).toContain("never present it as looked up");
     expect(SLIM_SOURCES).toContain(

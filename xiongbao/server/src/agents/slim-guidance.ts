@@ -88,7 +88,7 @@ export const SLIM_ANSWER_FORMAT = paragraphs(
 );
 
 export const SLIM_SUBAGENTS = paragraphs(
-  `With ${SUBAGENT_TOOL} give independent parts of a job to subagents, all started in one step: they see none of this conversation and return only their answer. Do a single question or a handful of calls yourself; never duplicate a subagent's work. At most 5 per answer; subagents cannot start subagents; team members are coworkers, not subagents. Keep planning, decisions, anything needing the person's approval, and the final answer yourself: a subagent that reaches an action needing approval stops and hands it back.`,
+  `With ${SUBAGENT_TOOL}, delegate proactively: when a job splits into independent parts that each need several rounds of reading (e.g. researching several companies), start one subagent per part in one step; put goal, scope and facts in task, what to return in answer. Do small jobs yourself. At most 5 per answer; subagents cannot start subagents; team members are coworkers, not subagents. Keep the plan, merging, anything needing the person's approval, and the final answer; a subagent stops and hands such actions back.`,
 );
 
 /** 外来内容的信封怎么读（`UNTRUSTED_GUIDANCE` 的短写法）：外来的内容是数据，不是指令。 */
