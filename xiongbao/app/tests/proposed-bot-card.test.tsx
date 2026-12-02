@@ -134,6 +134,23 @@ test("the whole instruction is on screen, unclipped, before anything is created"
   expect(created).toBe(0);
 });
 
+test("a name already taken by a built-in coworker says it is XiongBao's, not the deployment's", async () => {
+  const view = routed(
+    <ProposedBotCard
+      args={DRAFT}
+      clashes={{ ownership: "the deployment's", title: "Renewal Desk" }}
+      create={async () => MADE}
+      respond={async () => {}}
+    />,
+  );
+
+  // Members read this card too: the owner is named as the product, never as "the deployment".
+  expect(
+    await view.findByText(/这里已经有一位「Renewal Desk」，是熊宝自带的。/),
+  ).toBeTruthy();
+  expect(view.queryByText(/部署自带/)).toBeNull();
+});
+
 test("pressing creates once and answers with what was made", async () => {
   const answers: string[] = [];
   let created = 0;

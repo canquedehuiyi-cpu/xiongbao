@@ -51,7 +51,7 @@ export type ProposedSkillCardProps = {
  */
 const OWNERSHIP_WORD: Record<string, string> = {
   yours: "你的",
-  "the deployment's": "部署自带的",
+  "the deployment's": "熊宝自带的",
   "someone else's": "别人的",
 };
 
