@@ -107,6 +107,59 @@ function history(count: number, size: number): Message[] {
   );
 }
 
+/** 直接起一次审批运行（不经过 agent）用的输入。 */
+const input = {
+  threadId: "thread",
+  runId: "run",
+  messages: [],
+  state: {},
+  tools: [],
+  context: [],
+  forwardedProps: {},
+};
+
+/**
+ * 源头一口气（同步）发出：开始、一个 CUSTOM「stall」、调用 x 的开始和结束，之后一直开着。
+ * 订阅方收到 stall 时忙等 2.1 秒，中间件就卡在 x 前面：x 的 2 秒计时器已经到点，排在中间件下一次
+ * `setTimeout(0)` 之前先跑。这样「源头发出了、中间件晚于 2 秒才处理到」是确定的，不靠机器快慢。
+ */
+function stalledRun(after?: () => void) {
+  const scope = nativeRunScope();
+  const source = () =>
+    new Observable<BaseEvent>((subscriber) => {
+      subscriber.next({
+        type: EventType.RUN_STARTED,
+        threadId: "thread",
+        runId: "run",
+      } as BaseEvent);
+      subscriber.next({
+        type: EventType.CUSTOM,
+        name: "stall",
+        value: null,
+      } as BaseEvent);
+      subscriber.next({
+        type: EventType.TOOL_CALL_START,
+        toolCallId: "x",
+        toolCallName: "deliver_task",
+      } as BaseEvent);
+      subscriber.next({
+        type: EventType.TOOL_CALL_END,
+        toolCallId: "x",
+      } as BaseEvent);
+    });
+  const subscription = nativeApprovalRun(input, source, scope).subscribe({
+    next(event) {
+      if (event.type !== EventType.CUSTOM) return;
+      const until = Date.now() + 2_100;
+      while (Date.now() < until) {}
+      after?.();
+    },
+  });
+  const run = scope.run;
+  if (!run) throw new Error("the run was not put in its scope");
+  return { run, subscription };
+}
+
 describe("调用已发出：中间件慢于 2 秒也等到处理到为止", () => {
   test("a call the source emitted is waited for even when the middleware lags past 2 seconds", async () => {
     const argument = JSON.stringify({ summary: "交付摘要".repeat(122) });
@@ -169,15 +222,6 @@ describe("调用已发出：中间件慢于 2 秒也等到处理到为止", () =
 
   test("a call the source never emitted still fails after 2 seconds", async () => {
     const scope = nativeRunScope();
-    const input = {
-      threadId: "thread",
-      runId: "run",
-      messages: [],
-      state: {},
-      tools: [],
-      context: [],
-      forwardedProps: {},
-    };
     // 源头只说开始、发出另一次调用，就一直开着：要找的那次调用从没出现过。
     const source = () =>
       new Observable<BaseEvent>((subscriber) => {
@@ -211,4 +255,23 @@ describe("调用已发出：中间件慢于 2 秒也等到处理到为止", () =
       subscription.unsubscribe();
     }
   });
+
+  test("a call the source emitted is captured even after the middleware stalls past 2 seconds", async () => {
+    const { run, subscription } = stalledRun();
+    try {
+      await expect(run.waitForCall("x")).resolves.toBeUndefined();
+    } finally {
+      subscription.unsubscribe();
+    }
+  }, 10_000);
+
+  test("an emitted call whose run is stopped before it is captured never counts as success", async () => {
+    // 卡完之后运行被取消：x 发出过，但中间件再也处理不到它，等待必须以失败收场。
+    const stalled = stalledRun(() =>
+      queueMicrotask(() => stalled.subscription.unsubscribe()),
+    );
+    await expect(stalled.run.waitForCall("x")).rejects.toThrow(
+      "The native tool run was stopped.",
+    );
+  }, 10_000);
 });

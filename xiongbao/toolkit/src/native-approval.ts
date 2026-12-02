@@ -177,11 +177,14 @@ class NativeApprovalMiddleware extends Middleware {
                * TOOL_CALL_END. Such a call was failed as never emitted. A call the source has emitted
                * stays awaited until it is captured below, or the run's teardown rejects it.
                */
+              // Kept, the waiter keeps this spent timer handle; clearing it later does nothing.
               if (emitted.has(id) && !subscriber.closed) return;
               awaiting.delete(id);
               reject(
                 new Error(
-                  "The native tool call was not emitted through AG-UI.",
+                  emitted.has(id)
+                    ? "The native tool run was stopped."
+                    : "The native tool call was not emitted through AG-UI.",
                 ),
               );
             }, 2_000);
