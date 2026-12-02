@@ -1,0 +1,64 @@
+# 判 WorkBuddy 的交回物（三方评测之一）。只手动触发，不调模型、不进 model-e2e Environment、不引用任何 secret，
+# 所以和带 key 的 model-e2e.yml 分开放。交回物在输入 returns_ref 指定的分支（如 eval/workbuddy-returns，永不合进 main）
+# 的 eval-returns/workbuddy/pack/ 下；用 manual-judge.ts 按同一套判分判，report.ts 出报告，artifact 为 employee-eval-workbuddy。
+name: 判 WorkBuddy 交回物
+
+on:
+  workflow_dispatch:
+    inputs:
+      returns_ref:
+        description: "放 WorkBuddy 交回物的分支（交回物在该分支的 eval-returns/workbuddy/pack/ 下，如 eval/workbuddy-returns）"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: xiongbao
+
+jobs:
+  workbuddy-judge:
+    name: 判 WorkBuddy 交回物
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Require returns_ref
+        env:
+          RETURNS_REF: ${{ inputs.returns_ref }}
+        run: |
+          if [ -z "$RETURNS_REF" ]; then
+            echo "returns_ref 不能为空：请填放 WorkBuddy 交回物的分支名"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.returns_ref }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      # 代码题的隐藏测试要用 bun 跑；不跑依赖的生命周期脚本。
+      - run: bun install --frozen-lockfile --ignore-scripts
+      # 同 model-e2e.yml 的 Codex 作业：Excel、Word、PPT 判分读本地文件（python 库），LibreOffice 把办公文件转图片 / PDF；不装 Chromium。
+      - name: Install the deliverables checkers (python office libraries, LibreOffice)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-pip libreoffice-calc libreoffice-writer libreoffice-impress fonts-noto-cjk
+          sudo python3 -m pip install --break-system-packages python-pptx python-docx openpyxl pillow
+          python3 -I -c "import pptx, docx, openpyxl, PIL"
+          soffice --version
+      # 交回物在仓库根的 eval-returns/workbuddy/pack/（工作目录是 xiongbao/，所以前缀 ../）。
+      - name: Judge the WorkBuddy deliverables
+        run: bun scripts/e2e/employee-eval/manual-judge.ts ../eval-returns/workbuddy/pack ../eval-returns/workbuddy/pack/manifest.json ../eval-returns/workbuddy/pack/回收表.csv "$RUNNER_TEMP/employee-eval"
+      - name: Step summary
+        if: always()
+        run: bun scripts/e2e/employee-eval/report.ts "$RUNNER_TEMP/employee-eval"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: employee-eval-workbuddy
+          path: ${{ runner.temp }}/employee-eval

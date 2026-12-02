@@ -14,7 +14,7 @@
 # The model and endpoint are variables (MODEL_E2E_MODEL, MODEL_E2E_BASE_URL) with DeepSeek's
 # own defaults when unset.
 #
-# 期六「熊宝员工对标 Codex」另加五个作业，只有手动触发时选了对应的 suite 才跑（默认 metering-only 只跑上面两个）：
+# 期六「熊宝员工对标 Codex」另加四个作业，只有手动触发时选了对应的 suite 才跑（默认 metering-only 只跑上面两个）：
 #
 #   employee-eval-xiongbao     输入 tasks 选的真实题交给熊宝员工，自动判分并记录每期能力指标。执行路径由输入 paths 选：board（看板派活，
 #                              服务器执行电脑工具）、chat（单聊接口，期九·六，HTTP 读事件流、服务器执行电脑工具）、group（群聊）、
@@ -24,9 +24,6 @@
 #   employee-eval-report       把两边结果合成一张对比表（步骤摘要 + artifact）；有单聊路径的结果时，看板和单聊并排。
 #   employee-capability-smoke  每期能力一个最小场景（计划、子代理、改完跑测试、长任务续跑、思考、编辑/检索工具），日常回归；
 #                              另有后台长跑两个场景 disconnect / reconnect（scenarios 填 background，真模型走单聊路径）。
-#   workbuddy-judge            suite 选 workbuddy-judge 才跑，不调模型、不进 model-e2e Environment、不用任何 secret：检出输入
-#                              returns_ref 指定的分支（交回物放在 eval-returns/workbuddy/pack/，该分支永不合进 main），用
-#                              manual-judge.ts 按同一套判分判 WorkBuddy 的交回物，report.ts 出报告，artifact 为 employee-eval-workbuddy。
 #
 # 模型和提供方都是输入（provider / model / base_url），两边脚本从同一组输入读，不写死 DeepSeek；key 仍是
 # 上面那个 Environment secret；provider 选 aihub（AIHUB 中转，OpenAI 兼容）时改用同一个 Environment 里的 AIHUB_API_KEY，
@@ -39,14 +36,13 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "跑哪一组：metering-only（只跑计量对账和 WakerFlow）、employee-eval（题目对标，题目由 tasks 选）、capability-smoke（能力冒烟）、workbuddy-judge（只判 WorkBuddy 交回物，不调模型，需填 returns_ref）、all"
+        description: "跑哪一组：metering-only（只跑计量对账和 WakerFlow）、employee-eval（题目对标，题目由 tasks 选）、capability-smoke（能力冒烟）、all"
         type: choice
         default: metering-only
         options:
           - metering-only
           - employee-eval
           - capability-smoke
-          - workbuddy-judge
           - all
       tasks:
         description: "对标题目：all（五道对标题）、hard（加难题 compare,refactor,terminal,webform），deliverables（七道交付题 deliv-pptx,deliv-docx,deliv-xlsx,deliv-web,deliv-app,deliv-image,deliv-video，只能点名；看员工交出的演示文稿、文档、表格、网页、本机程序、图片、视频能不能直接用，配合 paths 的 group 或 chat,group），或逗号分隔的 research,docs,code,data,office,compare,refactor,terminal,webform,repeat,repeat-pitfall（repeat、repeat-pitfall 只能点名，同一道题连做两次，记第一次和第二次的指标：repeat 是多步办公（会议纪要），repeat-pitfall 是第一次有坑、学会后能跳过的账单导入题，可以同时点名 repeat,repeat-pitfall）"
@@ -103,10 +99,6 @@ on:
         options:
           - "on"
           - "off"
-      returns_ref:
-        description: "workbuddy-judge 用：放 WorkBuddy 交回物的分支（交回物在该分支的 eval-returns/workbuddy/pack/ 下，如 eval/workbuddy-returns）；其余 suite 不用"
-        type: string
-        default: ""
       base_url:
         description: "OpenAI 兼容接口地址，留空按提供方默认（deepseek 为 https://api.deepseek.com，aihub 为 https://aihubcc.cc/v1）；Codex 侧要求它支持 Responses"
         type: string
@@ -126,7 +118,7 @@ defaults:
 
 jobs:
   model-e2e:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.suite != 'workbuddy-judge'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: model-e2e
     timeout-minutes: 10
@@ -171,7 +163,7 @@ jobs:
 
   wakerflow-real-model:
     name: G4 WakerFlow with a real model
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.suite != 'workbuddy-judge'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: model-e2e
     # The same ceiling as model-e2e (server/tests/model-e2e-workflow.test.ts): a locally mocked run
@@ -534,39 +526,3 @@ jobs:
           path: |
             ${{ runner.temp }}/capability-smoke
             !${{ runner.temp }}/capability-smoke/*.log
-
-  workbuddy-judge:
-    name: 对标评测 · 判 WorkBuddy 交回物
-    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'workbuddy-judge'
-    runs-on: ubuntu-latest
-    # 不进 model-e2e Environment、不引用任何 secret：只读检出的交回物，不调模型。
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.returns_ref }}
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
-        with:
-          bun-version: 1.4.4
-      # 代码题的隐藏测试要用 bun 跑；不跑依赖的生命周期脚本。
-      - run: bun install --frozen-lockfile --ignore-scripts
-      # 同 Codex 作业：Excel、Word、PPT 判分读本地文件（python 库），LibreOffice 把办公文件转图片 / PDF；不装 Chromium。
-      - name: Install the deliverables checkers (python office libraries, LibreOffice)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg python3-pip libreoffice-calc libreoffice-writer libreoffice-impress fonts-noto-cjk
-          sudo python3 -m pip install --break-system-packages python-pptx python-docx openpyxl pillow
-          python3 -I -c "import pptx, docx, openpyxl, PIL"
-          soffice --version
-      # 交回物在仓库根的 eval-returns/workbuddy/pack/（作业的工作目录是 xiongbao/，所以前缀 ../）。
-      - name: Judge the WorkBuddy deliverables
-        run: bun scripts/e2e/employee-eval/manual-judge.ts ../eval-returns/workbuddy/pack ../eval-returns/workbuddy/pack/manifest.json ../eval-returns/workbuddy/pack/回收表.csv "$RUNNER_TEMP/employee-eval"
-      - name: Step summary
-        if: always()
-        run: bun scripts/e2e/employee-eval/report.ts "$RUNNER_TEMP/employee-eval"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with:
-          name: employee-eval-workbuddy
-          path: ${{ runner.temp }}/employee-eval
