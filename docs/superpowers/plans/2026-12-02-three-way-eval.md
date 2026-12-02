@@ -45,13 +45,13 @@
 - Produces（`manual-pack.ts`）：
   - `export type PackManifest = { createdAt: string; model: string; tasks: { task: TaskName; title: string; prompt: string; seed?: string; files: string[] }[] }`
   - `export const SHEET_HEADER = ["题","开始时间","结束时间","开始token","结束token","中途停","出计划","用子代理","备注"] as const`
-  - `export function buildPack(outDir: string, tasks?: readonly TaskName[]): PackManifest` —— 每题落到 `outDir/<task>/`（用 `materialize(task, dir, {}, seed)`，只有 `repeat-pitfall` 传 `MANUAL_SEED`），写 `outDir/<task>/PROMPT.txt`（= `taskPrompt(task, "当前目录")`），写 `outDir/manifest.json`、`outDir/回收表.csv`（表头 + 每题一行只填题名）、`outDir/手跑说明.md`（复制 Task 6 的文档）。
+  - `export function buildPack(outDir: string, tasks?: readonly TaskName[]): PackManifest` —— 每题落到 `outDir/<task>/`（用 `materialize(task, dir, {}, seed)`，只有 `repeat-pitfall` 传 `MANUAL_SEED`），写题面（= `taskPrompt(task, "当前目录")`；终审后改为包根的 `outDir/prompts/<目录名>.txt`，不进题目目录，`repeat-pitfall` 另有同种子的 `repeat-pitfall-2` 目录，见裁定 R12、R17），写 `outDir/manifest.json`、`outDir/回收表.csv`（表头 + 每题一行只填题名）、`outDir/手跑说明.md`（复制 Task 6 的文档）。
   - CLI：`bun scripts/e2e/employee-eval/manual-pack.ts <输出目录>`，最后打成 `<输出目录>.zip`（用系统 `zip -r`）。
 
 - [ ] **Step 1: 写失败的测试**（`manual-pack.test.ts`，在临时目录里调 `buildPack`）
   - `packs every manual task`：`manifest.tasks.map(t => t.task)` 等于 `MANUAL_TASKS`；不含 `"webform"`。
   - `no hidden or gold file leaks`：包里每个文件的相对路径都不在 `listFiles(HIDDEN_DIR/<task>)`、`listFiles(GOLD_DIR/<task>)` 里，且没有任何路径段叫 `hidden` 或 `gold`。
-  - `prompt is the shared task prompt`：`readFileSync(out/office/PROMPT.txt)` 等于 `taskPrompt("office","当前目录")`。
+  - `prompt is the shared task prompt`：`readFileSync(out/prompts/office.txt)` 等于 `taskPrompt("office","当前目录")`（终审后从 `out/office/PROMPT.txt` 移出）。
   - `repeat-pitfall carries the pack seed`：manifest 里它的 `seed === MANUAL_SEED`，其他题没有 `seed`。
   - `sheet header is exact`：`回收表.csv` 第一行 `parseCsv` 后等于 `SHEET_HEADER`，之后正好 `MANUAL_TASKS.length` 行。
 - [ ] **Step 2: 跑测试确认失败**：`cd xiongbao && bun test scripts/e2e/employee-eval/manual-pack.test.ts`，预期：找不到模块。
@@ -136,7 +136,7 @@
 
 **Interfaces:**
 - Consumes：Task 2 的 CLI；Task 3 的报告。
-- Produces：`workflow_dispatch` 的 `suite` 选项加 `workbuddy-judge`；新输入 `returns_ref`（字符串，默认空）；新作业 `workbuddy-judge`：`if: inputs.suite == 'workbuddy-judge'`，不进 `model-e2e` Environment（不用 Key），检出 `returns_ref` 分支，装判分依赖（同 Task 4 那一步，外加 `bun install --frozen-lockfile`，代码题的隐藏测试要用 bun），跑 `manual-judge.ts eval-returns/workbuddy/<交回目录> eval-returns/workbuddy/manifest.json eval-returns/workbuddy/回收表.csv $RUNNER_TEMP/employee-eval`，再跑 `report.ts`，把结果目录作为 artifact `employee-eval-workbuddy` 上传。交回物放在单独分支 `eval/workbuddy-returns` 的 `eval-returns/workbuddy/` 下，永不合进 `main`。【计划决定】
+- Produces：`workflow_dispatch` 的 `suite` 选项加 `workbuddy-judge`；新输入 `returns_ref`（字符串，默认空）；新作业 `workbuddy-judge`：`if: inputs.suite == 'workbuddy-judge'`，不进 `model-e2e` Environment（不用 Key），检出 `returns_ref` 分支，装判分依赖（同 Task 4 那一步，外加 `bun install --frozen-lockfile`，代码题的隐藏测试要用 bun），跑 `manual-judge.ts`（终审后：作业挪到单独的 `workbuddy-judge.yml`，只传 `../eval-returns/workbuddy $RUNNER_TEMP/employee-eval`，包根和回收表由脚本找，见裁定 R9、R13），再跑 `report.ts`，把结果目录作为 artifact `employee-eval-workbuddy` 上传。交回物放在单独分支 `eval/workbuddy-returns` 的 `eval-returns/workbuddy/` 下，永不合进 `main`。【计划决定】
 
 - [ ] **Step 1: 改工作流**（输入、作业、`if` 条件）。
 - [ ] **Step 2: 校验**：YAML 能解析（同 Task 4 命令）；`act` 不可用时，用 `grep -n "workbuddy-judge" .github/workflows/model-e2e.yml` 核对三处（选项、`if`、作业名）都在。
@@ -157,7 +157,7 @@
   1. 新仓库 `model-e2e` Environment 与 secret `DEEPSEEK_API_KEY`（网页路径：仓库 Settings → Environments → New environment；在环境里 Add secret）；不在聊天里发 Key。
   2. WorkBuddy 接 DeepSeek：设置 → 模型 → 添加自定义模型；接口地址 `https://api.deepseek.com`；模型 `deepseek-v4-flash`；用一把只给 WorkBuddy 的新 Key；发一句「你好」确认能回。
   3. Codex 接 DeepSeek：`%USERPROFILE%\.codex\config.toml` 的内容由 `codexConfig()` 生成后贴进文档（Key 用环境变量名，不写值）；PowerShell 设环境变量一行一条，例：`[Environment]::SetEnvironmentVariable("DEEPSEEK_API_KEY", "<在这里粘贴，不要发给任何人>", "User")`。
-  4. 做能力题：下载题目包 → 每题新开 WorkBuddy 会话 → 工作目录选该题文件夹 → 粘贴 `PROMPT.txt` → 它提问就按 `TASK.md` 回答、不额外提示 → 做完填回收表（时间看 WorkBuddy 时间戳；token 看 DeepSeek 后台这把 Key 的累计用量，做题前后各记一次）→ `repeat-pitfall` 在同一文件夹、同一会话里再做一遍。
+  4. 做能力题：下载题目包 → 每题新开 WorkBuddy 会话 → 工作目录选该题文件夹 → 粘贴 `prompts/<题>.txt` → 它提问就按 `TASK.md` 回答、不额外提示 → 做完填回收表（时间看 WorkBuddy 时间戳；token 看 DeepSeek 后台这把 Key 的累计用量，做题前后各记一次）→ `repeat-pitfall` 做完后在同一会话里换到 `repeat-pitfall-2` 再做一遍（终审后改，见裁定 R17）。
   5. 交回：把整个题目包文件夹（含回收表）压成 zip，发到对话里。
   6. 交互走查：按 `交互场景.md` 的轮换顺序，三家各做 S1～S6，每个场景填评分表一行并截图（截图文件名 `<场景>-<产品>-<序号>.png`）。
 - `交互场景.md`：S1～S6 的原话提示（照规格 5.1 表格，S3 写明「S2 开始后约 1 分钟插话：『改成只比两家，加一节价格』」），每个场景用到的材料路径，轮换顺序表：第 1 轮 熊宝→WorkBuddy→Codex，第 2 轮 WorkBuddy→Codex→熊宝，依此循环（S1、S4 用第 1 轮，S2、S5 用第 2 轮，S3、S6 用第 3 轮）。
@@ -180,16 +180,16 @@
 
 ### Task 8: 生成并交付题目包，判 WorkBuddy
 
-- [ ] **Step 1**：`bun scripts/e2e/employee-eval/manual-pack.ts <scratchpad>/workbuddy-pack`，把 zip 和 `操作单.md` 发给用户。
-- [ ] **Step 2**：用户交回 zip 后，解压进分支 `eval/workbuddy-returns` 的 `eval-returns/workbuddy/`（连同 `manifest.json`、`回收表.csv`），推送该分支（这个分支不开 PR、不合并）。
-- [ ] **Step 3**：触发 `model-e2e.yml`（`suite=workbuddy-judge`、`returns_ref=eval/workbuddy-returns`），下载 artifact。
+- [ ] **Step 1**：`bun scripts/e2e/employee-eval/manual-pack.ts <scratchpad>/pack`（输出目录就叫 `pack`；脚本先清掉旧的 `pack/` 和 `pack.zip`，用 Python zipfile 打包，中文名带 UTF-8 标记），把 `pack.zip` 和 `操作单.md` 发给用户。
+- [ ] **Step 2**：用户交回 zip 后，先 `unzip -l` 看名字；中文名是乱码（Windows 打的 zip 没带 UTF-8 标记）就改用 `unzip -O GB18030` 解压，解完核对 `回收表.csv`、`手跑说明.md` 等名字正常。找到 `manifest.json` 所在的那个目录（Windows「全部解压缩」可能多套一层），把它整个复制到分支 `eval/workbuddy-returns` 的 `eval-returns/workbuddy/` 下，推送该分支。这个分支要在本 PR 合进 main **之后**从 main 切（判分作业跑的是这个分支上的脚本），不开 PR、不合并。
+- [ ] **Step 3**：手动触发 `workbuddy-judge.yml`（输入 `returns_ref=eval/workbuddy-returns`；它只跑 `manual-judge.ts ../eval-returns/workbuddy <输出目录>`，包根和回收表由脚本自己找），下载 artifact `employee-eval-workbuddy`。
 
 ### Task 9: 报告与短板清单
 
 **Files:**
 - Create: `docs/acceptance/2026-12-three-way-eval.md`
 
-- [ ] **Step 1**：把 Task 7、8 的结果放进同一个目录跑 `report.ts`，生成三列对比表；熊宝、Codex 三次取中位数（通过率取 3 次里通过的比例）。
+- [ ] **Step 1**：熊宝、Codex 每次运行各自出报告（每次的结果目录放进 WorkBuddy 的 `workbuddy.json` 再跑 `report.ts`，得到那一次的「三方对比」表）；三次运行没有合并工具，手工汇总：token、墙钟取 3 次的中位数，通过率取 3 次里通过的比例，WorkBuddy 只有 1 次。报告里注明两点：熊宝侧评测脚本会追「继续」（nudges），WorkBuddy、Codex 手跑或单次运行没有；DeepSeek 后台按 Key 看累计用量，WorkBuddy 的 token 是前后差值，粒度和熊宝逐次调用计量不同。
 - [ ] **Step 2**：汇总用户填的 `交互评分表.csv` 和截图，按维度出三家对比表。
 - [ ] **Step 3**：按规格第 6 节判短板（能力：通过率低，或 token / 墙钟比任一家多 1.5 倍以上；交互：比任一家低 2 分及以上或某项完全没有；或三家都差但熊宝最差），每条写现象、证据（题 / 场景、run 链接或截图）、可能原因、建议改法、工作量，按「严重 × 频率」排序，同分改动小的先。
 - [ ] **Step 4**：写报告文件，开头写清版本（熊宝自动部分的 `main` 提交号、京东云版本、Codex `CODEX_VERSION`、WorkBuddy 版本号）与样本数差异；提交；把短板清单交用户拍板。
