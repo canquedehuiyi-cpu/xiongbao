@@ -5,7 +5,10 @@ import {
 } from "@copilotkit/runtime/v2";
 import { openParts } from "@xiongbao/shared/routine-checklist";
 import {
+  CHECKPOINT_HALF_NOTICE,
+  CHECKPOINT_THREE_QUARTERS_NOTICE,
   COMMAND_TOOL,
+  commandOf,
   LAST_STEP_NOTICE,
   type MadeCall,
   openPartsNudge,
@@ -13,6 +16,7 @@ import {
   planNudge,
   promiseNudge,
   readPlan,
+  repeatedCommandNotice,
   STEP_LIMIT_EVENT,
   STEPS_LEFT_3_NOTICE,
   STEPS_LEFT_10_NOTICE,
@@ -145,18 +149,100 @@ export function unattendedLastStep(parts: number, maxSteps: number): number {
 }
 
 /**
- * The warning a step earns before the run's last step: with 10 steps left (only for a run whose
- * limit is at least 15), or with 3 left (only for a limit of at least 4). Decided by the step's
- * number alone, so a retry of the same step carries the same one notice and no other step does.
+ * The one warning a step earns before the run's last step, or none.
+ *
+ * Steps left: with 10 left (only for a run whose limit is at least 15), or with 3 left (only for a
+ * limit of at least 4). Checkpoints: at half and at three quarters of the limit, rounded down
+ * (`floor(lastStep / 2)`, `floor(lastStep * 3 / 4)`: 40 and 60 of 80, 7 and 11 of 15), only for a
+ * limit of at least 15; a shorter run has its 3-step line close enough. A checkpoint that falls on
+ * a steps-left step gives way to it, the later-stage line (20 steps: half is step 10, also 10 left).
+ *
+ * Decided by the step's number alone, so a retry of the same step carries the same one notice and no
+ * other step does.
  */
-export function stepsLeftNotice(
-  step: number,
-  lastStep: number,
-): string | undefined {
+export function stepNotice(step: number, lastStep: number): string | undefined {
   const left = lastStep - step;
   if (left === 10 && lastStep >= 15) return STEPS_LEFT_10_NOTICE;
   if (left === 3 && lastStep >= 4) return STEPS_LEFT_3_NOTICE;
+  if (lastStep < CHECKPOINT_LEAST_STEPS) return undefined;
+  if (step === Math.floor(lastStep / 2)) return CHECKPOINT_HALF_NOTICE;
+  if (step === Math.floor((lastStep * 3) / 4))
+    return CHECKPOINT_THREE_QUARTERS_NOTICE;
   return undefined;
+}
+
+/** The least step limit a run gets its halfway and three-quarters checkpoints at. */
+const CHECKPOINT_LEAST_STEPS = 15;
+
+/**
+ * How many runs of one kind of shell command earn the "same kind of check" notice
+ * ({@link repeatedCommandNotice}), on the call after the one that made it this many. Runs that ran
+ * away re-ran one render-and-probe command 8 times and more; runs that finished ran theirs two or
+ * three times and delivered.
+ */
+export const REPEATED_COMMAND_RUNS = 4;
+
+/**
+ * What kind of command a shell command is: the command with what changes from one run of the same
+ * check to the next taken out. Temporary paths (anything under `/tmp`, `/var/tmp` or macOS's
+ * `/var/folders`, and `mktemp`'s `tmp.XXXXXX` names) become `<tmp>`; random-looking names (8 or
+ * more letters and digits, with both in them: a hash, an id) become `<id>`; every other run of
+ * digits becomes `#`; whitespace is trimmed and collapsed to one space. So `sed -n '320,335p' a.py`
+ * and `sed -n '12,40p' a.py` are one kind, and `python3 check.py` and `python3 build.py` are two.
+ */
+export function commandFingerprint(command: string): string {
+  return command
+    .replace(
+      /(?:\/private)?\/(?:tmp|var\/tmp|var\/folders)(?:\/[^\s'"`;&|<>()]*)?/g,
+      "<tmp>",
+    )
+    .replace(/\btmp\.[A-Za-z0-9]+/g, "<tmp>")
+    .replace(
+      /\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}\b/g,
+      "<id>",
+    )
+    .replace(/\d+/g, "#")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * The "same kind of check" notice the call after a step earns, or none: due when the latest model
+ * turn's shell commands brought one kind of command ({@link commandFingerprint}) to
+ * {@link REPEATED_COMMAND_RUNS} runs or past, counted over the model turns after the first `before`.
+ * Read from the prompt alone, so a retry of the same call carries it again and the call after it
+ * does not: each kind crosses the line once, so it is told once per run (per whole turn, for a turn
+ * counted whole). Several kinds crossing at once are told once, with the highest count.
+ */
+function repeatedCommand(prompt: Prompt, before: number): string | undefined {
+  const turns = prompt.filter((message) => message.role === "assistant");
+  const own = turns.slice(before);
+  const latest = own.at(-1);
+  if (!latest) return undefined;
+  // Read on every call, so a turn of an unexpected shape is skipped rather than failing the call.
+  const kinds = (message: (typeof turns)[number]) =>
+    !Array.isArray(message.content)
+      ? []
+      : message.content.flatMap((part) => {
+          if (part.type !== "tool-call" || part.toolName !== COMMAND_TOOL)
+            return [];
+          const command = commandOf(part.input);
+          return command.trim() ? [commandFingerprint(command)] : [];
+        });
+  const runs = new Map<string, number>();
+  for (const message of own.slice(0, -1))
+    for (const kind of kinds(message))
+      runs.set(kind, (runs.get(kind) ?? 0) + 1);
+  const earlier = new Map(runs);
+  for (const kind of kinds(latest)) runs.set(kind, (runs.get(kind) ?? 0) + 1);
+  let most = 0;
+  for (const [kind, times] of runs)
+    if (
+      (earlier.get(kind) ?? 0) < REPEATED_COMMAND_RUNS &&
+      times >= REPEATED_COMMAND_RUNS
+    )
+      most = Math.max(most, times);
+  return most > 0 ? repeatedCommandNotice(most) : undefined;
 }
 
 function turnsIn(prompt: Prompt): number {
@@ -360,8 +446,14 @@ export function answersOnLastStep(
       ? Math.floor(run.extension)
       : 0;
 
-  const warned = (call: CallOptions, notice: string | undefined) =>
-    notice ? { ...call, prompt: told(call.prompt, notice) } : call;
+  /**
+   * The call with this step's notices told to it, as one message (the repeat first, then the step's
+   * own line), or the call itself when none is due.
+   */
+  const warned = (call: CallOptions, notices: (string | undefined)[]) => {
+    const text = notices.filter(Boolean).join("\n\n");
+    return text ? { ...call, prompt: told(call.prompt, text) } : call;
+  };
 
   /**
    * The call for this step, and whether it is the run's last. `sent` is the call the model is
@@ -401,7 +493,10 @@ export function answersOnLastStep(
       : {
           last: false,
           call: options,
-          sent: warned(options, stepsLeftNotice(step, lastStep)),
+          sent: warned(options, [
+            repeatedCommand(options.prompt, steps.before),
+            stepNotice(step, lastStep),
+          ]),
         };
   };
 

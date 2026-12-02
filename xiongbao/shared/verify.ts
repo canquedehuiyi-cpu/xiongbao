@@ -90,7 +90,7 @@ const argumentsOf = (input: unknown): Record<string, unknown> => {
 };
 
 /** The command a shell call ran, or an empty string. */
-function commandOf(input: unknown): string {
+export function commandOf(input: unknown): string {
   const command = argumentsOf(input).command;
   return typeof command === "string" ? command : "";
 }

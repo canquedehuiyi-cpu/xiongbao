@@ -5,6 +5,9 @@ import {
   type BuiltInAgentConfiguration,
 } from "@copilotkit/runtime/v2";
 import {
+  CHECKPOINT_HALF_NOTICE,
+  CHECKPOINT_THREE_QUARTERS_NOTICE,
+  repeatedCommandNotice,
   STEPS_LEFT_3_NOTICE,
   STEPS_LEFT_10_NOTICE,
 } from "@xiongbao/shared/run-notices";
@@ -16,9 +19,10 @@ import { parametersFor } from "../src/granted-tool";
 import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
 import {
   answersOnLastStep,
+  commandFingerprint,
   MOST_NUDGES,
   startRun,
-  stepsLeftNotice,
+  stepNotice,
 } from "../src/runtime/last-step";
 
 /**
@@ -412,6 +416,11 @@ function recording(
       await wrappedModel.doStream({ prompt });
       return prompts.at(-1) as Message[];
     },
+    /** The model call with exactly this prompt. */
+    callWith: async (prompt: Message[]) => {
+      await wrappedModel.doStream({ prompt });
+      return prompts.at(-1) as Message[];
+    },
   };
 }
 
@@ -423,25 +432,30 @@ const warningsIn = (prompt: Message[], own: number) =>
   });
 
 describe("warnings before the last step", () => {
-  test("stepsLeftNotice picks the 10-step and 3-step lines only at those points", () => {
-    expect(stepsLeftNotice(70, 80)).toBe(STEPS_LEFT_10_NOTICE);
-    expect(stepsLeftNotice(77, 80)).toBe(STEPS_LEFT_3_NOTICE);
-    expect([69, 71, 76, 78, 79, 80].map((s) => stepsLeftNotice(s, 80))).toEqual(
-      [undefined, undefined, undefined, undefined, undefined, undefined],
-    );
-  });
-
-  test("a short run gets only the 3-step line, a tiny run none", () => {
-    expect(stepsLeftNotice(2, 12)).toBeUndefined();
-    expect(stepsLeftNotice(9, 12)).toBe(STEPS_LEFT_3_NOTICE);
-    expect(stepsLeftNotice(5, 15)).toBe(STEPS_LEFT_10_NOTICE);
-    expect(stepsLeftNotice(4, 14)).toBeUndefined();
-    expect([1, 2, 3].map((s) => stepsLeftNotice(s, 3))).toEqual([
+  test("stepNotice picks the 10-step and 3-step lines only at those points", () => {
+    expect(stepNotice(70, 80)).toBe(STEPS_LEFT_10_NOTICE);
+    expect(stepNotice(77, 80)).toBe(STEPS_LEFT_3_NOTICE);
+    expect([69, 71, 76, 78, 79, 80].map((s) => stepNotice(s, 80))).toEqual([
+      undefined,
+      undefined,
+      undefined,
       undefined,
       undefined,
       undefined,
     ]);
-    expect(stepsLeftNotice(1, 4)).toBe(STEPS_LEFT_3_NOTICE);
+  });
+
+  test("a short run gets only the 3-step line, a tiny run none", () => {
+    expect(stepNotice(2, 12)).toBeUndefined();
+    expect(stepNotice(9, 12)).toBe(STEPS_LEFT_3_NOTICE);
+    expect(stepNotice(5, 15)).toBe(STEPS_LEFT_10_NOTICE);
+    expect(stepNotice(4, 14)).toBeUndefined();
+    expect([1, 2, 3].map((s) => stepNotice(s, 3))).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(stepNotice(1, 4)).toBe(STEPS_LEFT_3_NOTICE);
   });
 
   test("the warned call carries the notice once, other calls none, and a retry of the same step is not a new step", async () => {
@@ -451,12 +465,15 @@ describe("warnings before the last step", () => {
       carried[step] = warningsIn(await callAt(step), step);
     // Step 1's prompt is [user] with 0 assistants; own messages are 1 + (step - 1).
     for (let step = 1; step <= 19; step++) {
+      // 50% of 20 is step 10, which is also 10 steps left: only the 10-step line.
       const expected =
         step === 10
           ? [STEPS_LEFT_10_NOTICE]
-          : step === 17
-            ? [STEPS_LEFT_3_NOTICE]
-            : [];
+          : step === 15
+            ? [CHECKPOINT_THREE_QUARTERS_NOTICE]
+            : step === 17
+              ? [STEPS_LEFT_3_NOTICE]
+              : [];
       expect(carried[step]).toEqual(expected);
     }
     // The warned step asked again with the same prompt: still one notice, not two.
@@ -474,18 +491,21 @@ describe("warnings before the last step", () => {
     const noticed: number[] = [];
     for (let step = 1; step <= 23; step++)
       if (warningsIn(await callAt(step), step).length > 0) noticed.push(step);
-    expect(noticed).toEqual([14, 21]);
+    // Checkpoints at 12 (half of 24) and 18 (three quarters), the lines at 14 and 21.
+    expect(noticed).toEqual([12, 14, 18, 21]);
+    expect(warningsIn(await callAt(12), 12)).toEqual([CHECKPOINT_HALF_NOTICE]);
     expect(warningsIn(await callAt(14), 14)).toEqual([STEPS_LEFT_10_NOTICE]);
     expect(warningsIn(await callAt(21), 21)).toEqual([STEPS_LEFT_3_NOTICE]);
   });
 
   test("an extended run is warned against its extended limit", async () => {
-    // lastStep = 20 + 5 = 25: the lines come at 15 and 22, not at 10 and 17.
+    // lastStep = 20 + 5 = 25: the lines come at 15 and 22, not at 10 and 17, and the checkpoints at
+    // 12 and 18.
     const { callAt } = recording({ extension: 5 }, 20);
     const noticed: number[] = [];
     for (let step = 1; step <= 24; step++)
       if (warningsIn(await callAt(step), step).length > 0) noticed.push(step);
-    expect(noticed).toEqual([15, 22]);
+    expect(noticed).toEqual([12, 15, 18, 22]);
   });
 
   test("a whole turn the host carries on counts steps across its runs", async () => {
@@ -505,8 +525,9 @@ describe("warnings before the last step", () => {
       const prompt = await second.callAt(step);
       if (warningsIn(prompt, step).length > 0) noticed.push(step);
     }
-    // 10 steps left at step 10 and 3 left at step 17 (not reached here), never at the run's own count.
-    expect(noticed).toEqual([10]);
+    // 10 steps left at step 10, three quarters at step 15, and 3 left at step 17 (not reached here),
+    // never at the run's own count.
+    expect(noticed).toEqual([10, 15]);
   });
 
   test("a nudge on the warned step does not repeat the warning", async () => {
@@ -595,5 +616,192 @@ describe("warnings before the last step", () => {
     expect((prompts[1] as Message[]).length).toBeGreaterThan(
       (prompts[0] as Message[]).length,
     );
+  });
+});
+
+describe("checkpoints halfway and three quarters through a run", () => {
+  test("come on the step at half and at three quarters of the last step, rounded down, and no other", () => {
+    expect(stepNotice(40, 80)).toBe(CHECKPOINT_HALF_NOTICE);
+    expect(stepNotice(60, 80)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    const noticed = Array.from({ length: 79 }, (_, i) => i + 1).filter(
+      (step) => stepNotice(step, 80) !== undefined,
+    );
+    expect(noticed).toEqual([40, 60, 70, 77]);
+    // 15 steps: half is 7.5 and three quarters 11.25, so steps 7 and 11.
+    expect(stepNotice(7, 15)).toBe(CHECKPOINT_HALF_NOTICE);
+    expect(stepNotice(11, 15)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    expect([6, 8, 10].map((step) => stepNotice(step, 15))).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  test("a checkpoint on a step that also has steps left gives only the steps-left line", () => {
+    // 20: half is step 10, which is also 10 left.
+    expect(stepNotice(10, 20)).toBe(STEPS_LEFT_10_NOTICE);
+    expect(stepNotice(15, 20)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    // 40: three quarters is step 30, which is also 10 left.
+    expect(stepNotice(20, 40)).toBe(CHECKPOINT_HALF_NOTICE);
+    expect(stepNotice(30, 40)).toBe(STEPS_LEFT_10_NOTICE);
+  });
+
+  test("a run of fewer than 15 steps gets no checkpoint", () => {
+    const noticed = Array.from({ length: 13 }, (_, i) => i + 1).flatMap(
+      (step) => {
+        const notice = stepNotice(step, 14);
+        return notice ? [[step, notice]] : [];
+      },
+    );
+    expect(noticed).toEqual([[11, STEPS_LEFT_3_NOTICE]]);
+  });
+
+  test("a retry of the checkpoint step carries it once", async () => {
+    const { callAt } = recording({}, 80);
+    // Step 1 fixes where the run starts.
+    await callAt(1);
+    expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
+    expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
+    expect(warningsIn(await callAt(41), 41)).toEqual([]);
+  });
+});
+
+describe("the same command run again and again", () => {
+  /** A model turn that ran these commands, and the results that answered them. */
+  const ran = (turn: number, ...commands: string[]): Message[] => [
+    {
+      role: "assistant",
+      content: commands.map((command, i) => ({
+        type: "tool-call",
+        toolCallId: `run-${turn}-${i}`,
+        toolName: "computer_run_command",
+        input: { command },
+      })),
+    },
+    {
+      role: "tool",
+      content: commands.map((_, i) => ({
+        type: "tool-result",
+        toolCallId: `run-${turn}-${i}`,
+        toolName: "computer_run_command",
+        output: { type: "text", value: "ok" },
+      })),
+    },
+  ];
+  /** The person's message and these turns, in order. */
+  const history = (turns: string[][]): Message[] => [
+    { role: "user", content: [{ type: "text", text: "Make the deck." }] },
+    ...turns.flatMap((commands, i) => ran(i + 1, ...commands)),
+  ];
+  /** A run that starts at the person's message: its first call has fixed where its steps start. */
+  const started = async (steps: Parameters<typeof recording>[2] = {}) => {
+    const recorded = recording({}, 80, steps);
+    await recorded.callWith(history([]));
+    return recorded;
+  };
+  const check = (n: number) =>
+    `python3  build_deck.py && soffice --convert-to pdf /tmp/tmp.k3J9xQ${n}/deck.pptx --outdir /tmp/out${n} && python3 - <<EOF\npage = ${n}\nEOF`;
+
+  test("commands that differ only by whitespace, numbers or temporary paths have one fingerprint", () => {
+    expect(commandFingerprint(check(1))).toBe(commandFingerprint(check(27)));
+    expect(commandFingerprint("  sed -n '320,335p' build_deck.py ")).toBe(
+      commandFingerprint("sed -n '12,40p'   build_deck.py"),
+    );
+    expect(commandFingerprint("cat /var/folders/x1/a8f3k2q9z/T/out.txt")).toBe(
+      commandFingerprint("cat /var/folders/b7/zz91kq0w4/T/out.txt"),
+    );
+    expect(commandFingerprint("cat build/3f2a9c1e7b/report.json")).toBe(
+      commandFingerprint("cat build/9d0e1aa4c2/report.json"),
+    );
+    expect(commandFingerprint("python3 check.py")).not.toBe(
+      commandFingerprint("python3 build.py"),
+    );
+  });
+
+  test("the call after the fourth run of one kind of command is told once, with the count", async () => {
+    const { callWith } = await started();
+    const turns: string[][] = [];
+    const told: string[][] = [];
+    for (let i = 1; i <= 6; i++) {
+      turns.push([check(i)]);
+      const prompt = history(turns);
+      told.push(warningsIn(await callWith(prompt), prompt.length));
+    }
+    expect(told).toEqual([[], [], [], [repeatedCommandNotice(4)], [], []]);
+    expect(repeatedCommandNotice(4)).toBe(
+      "You have run the same kind of check 4 times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise change approach instead of repeating it.",
+    );
+  });
+
+  test("a retry of that call carries the notice once, and the next step none", async () => {
+    const { callWith } = await started();
+    const four = history([1, 2, 3, 4].map((i) => [check(i)]));
+    expect(warningsIn(await callWith(four), four.length)).toEqual([
+      repeatedCommandNotice(4),
+    ]);
+    expect(warningsIn(await callWith(four), four.length)).toEqual([
+      repeatedCommandNotice(4),
+    ]);
+    const five = history([1, 2, 3, 4, 5].map((i) => [check(i)]));
+    expect(warningsIn(await callWith(five), five.length)).toEqual([]);
+  });
+
+  test("different commands are counted apart", async () => {
+    const { callWith } = await started();
+    const turns = [1, 2, 3].flatMap((i) => [
+      [check(i)],
+      ["python3 check_readme.py README.md"],
+    ]);
+    const prompt = history(turns);
+    expect(warningsIn(await callWith(prompt), prompt.length)).toEqual([]);
+    // Each is at three; the next of either is its fourth.
+    const more = history([...turns, ["python3 check_readme.py README.md"]]);
+    expect(warningsIn(await callWith(more), more.length)).toEqual([
+      repeatedCommandNotice(4),
+    ]);
+  });
+
+  test("calls made in one turn count one each", async () => {
+    const { callWith } = await started();
+    const two = history([[check(1), check(2)]]);
+    expect(warningsIn(await callWith(two), two.length)).toEqual([]);
+    const five = history([
+      [check(1), check(2)],
+      [check(3), check(4), check(5)],
+    ]);
+    expect(warningsIn(await callWith(five), five.length)).toEqual([
+      repeatedCommandNotice(5),
+    ]);
+  });
+
+  test("a run counts only its own calls, a whole turn all of the turn's", async () => {
+    const earlier = history([1, 2, 3].map((i) => [check(i)]));
+    // A new run of its own starts from the conversation the last left: the earlier three are not its.
+    const own = recording({}, 80);
+    await own.callWith(earlier);
+    const mine = [...earlier, ...ran(4, check(4))];
+    expect(warningsIn(await own.callWith(mine), mine.length)).toEqual([]);
+    // A whole turn the host carries on counts from the person's message, across its runs.
+    const steps = {};
+    startRun(steps, [], new Map(), true);
+    const whole = recording({}, 80, steps);
+    expect(warningsIn(await whole.callWith(mine), mine.length)).toEqual([
+      repeatedCommandNotice(4),
+    ]);
+  });
+
+  test("a repeat and a step line due on the same call are both sent, the repeat first", async () => {
+    // maxSteps 20: step 10 is 10 left; nine turns, the ninth the fourth run of the check.
+    const { callWith } = recording({}, 20);
+    await callWith(history([]));
+    const turns = [
+      ...[1, 2, 3, 4, 5].map((i) => [`ls ${i}-other-${i}.txt && echo x`]),
+      ...[1, 2, 3, 4].map((i) => [check(i)]),
+    ];
+    // The `ls` ones fingerprint alike too: five of them, told at the fourth (step 5), not now.
+    const prompt = history(turns);
+    expect(warningsIn(await callWith(prompt), prompt.length)).toEqual([
+      `${repeatedCommandNotice(4)}\n\n${STEPS_LEFT_10_NOTICE}`,
+    ]);
   });
 });
