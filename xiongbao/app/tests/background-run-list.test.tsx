@@ -78,6 +78,7 @@ beforeEach(() => {
       selfHostBannerDismissed: true,
       skin: null,
       proactive: "on",
+      nextStepSuggestions: true,
     },
   });
 });

@@ -183,6 +183,7 @@ function renderShell(path: string, options: Options = {}) {
     selfHostBannerDismissed: true,
     skin: "xiongbao",
     proactive: "on",
+    nextStepSuggestions: true,
   });
   queryClient.setQueryData(authKeys.currentUser(), {
     id: "user",

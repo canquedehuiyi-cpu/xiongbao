@@ -34,6 +34,7 @@ beforeEach(() => {
         selfHostBannerDismissed: true,
         skin: "xiongbao",
         proactive: "on",
+        nextStepSuggestions: true,
       },
     });
   globalThis.fetch = Object.assign(
@@ -91,6 +92,7 @@ function setup({
     selfHostBannerDismissed: dismissed,
     skin: "xiongbao",
     proactive: "on",
+    nextStepSuggestions: true,
   };
   client.setQueryData(
     userPreferencesQueryOptions("alice").queryKey,

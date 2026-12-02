@@ -97,6 +97,7 @@ const preferences = (hours: Record<string, unknown>) => ({
   selfHostBannerDismissed: false,
   skin: "xiongbao",
   proactive: "on",
+  nextStepSuggestions: true,
   workHours: hours,
 });
 

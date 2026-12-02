@@ -108,6 +108,7 @@ function serving() {
           selfHostBannerDismissed: true,
           skin: "xiongbao",
           proactive: "on",
+          nextStepSuggestions: true,
         },
       });
     if (path.startsWith("/api/channels"))

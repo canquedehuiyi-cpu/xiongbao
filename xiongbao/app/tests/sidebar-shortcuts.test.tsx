@@ -133,6 +133,7 @@ function client(role: "user" | "admin" = "user") {
     selfHostBannerDismissed: true,
     skin: "xiongbao",
     proactive: "on",
+    nextStepSuggestions: true,
   });
   queryClient.setQueryData(authKeys.currentUser(), {
     id: "user",

@@ -205,6 +205,7 @@ function signIn(emphasis: "agent" | "thread") {
       selfHostBannerDismissed: true,
       skin: null,
       proactive: "on",
+      nextStepSuggestions: true,
     },
   });
 }
