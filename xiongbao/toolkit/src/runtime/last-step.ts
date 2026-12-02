@@ -171,7 +171,13 @@ export function stepNotice(step: number, lastStep: number): string | undefined {
   return undefined;
 }
 
-/** The least step limit a run gets its halfway and three-quarters checkpoints at. */
+/**
+ * The least step limit a run gets its halfway and three-quarters checkpoints at.
+ *
+ * The checkpoints are fractions of the run's whole limit, its extension included, as the
+ * steps-left lines are: a person's run of 40 steps with 40 more has its halfway point on step 40,
+ * the last step of its first budget.
+ */
 const CHECKPOINT_LEAST_STEPS = 15;
 
 /**
@@ -183,15 +189,80 @@ const CHECKPOINT_LEAST_STEPS = 15;
 export const REPEATED_COMMAND_RUNS = 4;
 
 /**
+ * A shell command with the code it carries taken out, the marker kept: a heredoc's body (everything
+ * from the line after `<<WORD`, `<<'WORD'`, `<<"WORD"` or `<<-WORD` up to its closing `WORD` line, or
+ * to the end when it has none) becomes `<<WORD…`, and the quoted script of `python3 -c`, `node -e` or
+ * `bun -e` becomes `<code>`. A render-and-probe loop writes a new probe every time
+ * (`build && soffice … && python3 - <<EOF <probe> EOF`); it is still one kind of check.
+ */
+function withoutCode(command: string): string {
+  const marker = /(?<!<)<<(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?!<)/;
+  return command
+    .replace(
+      new RegExp(
+        `${marker.source}([^\\n]*)\\n[\\s\\S]*?\\n[ \\t]*\\3[ \\t]*(?=\\n|$)`,
+        "g",
+      ),
+      "<<$1$3…$4",
+    )
+    .replace(new RegExp(`${marker.source}([^\\n]*)\\n[\\s\\S]*$`), "<<$1$3…$4")
+    .replace(
+      /\b((?:python3?|node|bun)\s+-[ce])\s+("(?:[^"\\]|\\.)*"|'[^']*')/g,
+      "$1 <code>",
+    );
+}
+
+/** The commands that only read or list files, as the first word of a command. */
+const READING_COMMANDS = new Set([
+  "cat",
+  "head",
+  "tail",
+  "less",
+  "wc",
+  "ls",
+  "grep",
+  "rg",
+  "find",
+]);
+
+/**
+ * Whether a shell command only reads or lists files: every command in it (a pipeline's, too) is one
+ * of {@link READING_COMMANDS} or `sed -n`, and nothing in it chains (`&&`, `||`, `;`), redirects
+ * into a file (`>`), substitutes (`` ` ``, `$(`), edits in place (`sed -i`) or acts on what it finds
+ * (`find -exec`, `-delete`). Such a command is reading, not a check, and is not counted toward the
+ * "same kind of check" notice: paging through a long file (`sed -n '1,200p' f`, then `'201,400p'`…)
+ * is one kind of command, and a fifth page is not a run that has lost its way. Rereading is a
+ * different habit, left to other measures.
+ */
+export function onlyReads(command: string): boolean {
+  const plain = withoutCode(command).trim();
+  if (!plain || /&&|\|\||;|>|`|\$\(|\n/.test(plain)) return false;
+  return plain.split("|").every((part) => {
+    const words = part.trim().split(/\s+/);
+    const [first = ""] = words;
+    if (first === "sed")
+      return words.includes("-n") && !words.some((w) => /^-[a-z]*i/.test(w));
+    if (first === "find")
+      return !words.some((w) => /^-(exec|execdir|ok|delete)$/.test(w));
+    return READING_COMMANDS.has(first);
+  });
+}
+
+/**
  * What kind of command a shell command is: the command with what changes from one run of the same
- * check to the next taken out. Temporary paths (anything under `/tmp`, `/var/tmp` or macOS's
+ * check to the next taken out. The code it carries goes first (a heredoc's body, an inline script:
+ * {@link withoutCode}). Then temporary paths (anything under `/tmp`, `/var/tmp` or macOS's
  * `/var/folders`, and `mktemp`'s `tmp.XXXXXX` names) become `<tmp>`; random-looking names (8 or
  * more letters and digits, with both in them: a hash, an id) become `<id>`; every other run of
  * digits becomes `#`; whitespace is trimmed and collapsed to one space. So `sed -n '320,335p' a.py`
  * and `sed -n '12,40p' a.py` are one kind, and `python3 check.py` and `python3 build.py` are two.
+ *
+ * Deliberately coarse. The `/tmp` match also takes a `/tmp…` segment in the middle of a path
+ * (`/work/tmpdir/x` becomes `/work<tmp>`): a few commands that differ there count as one kind, and
+ * the cost is at most one notice sent a little early.
  */
 export function commandFingerprint(command: string): string {
-  return command
+  return withoutCode(command)
     .replace(
       /(?:\/private)?\/(?:tmp|var\/tmp|var\/folders)(?:\/[^\s'"`;&|<>()]*)?/g,
       "<tmp>",
@@ -227,7 +298,9 @@ function repeatedCommand(prompt: Prompt, before: number): string | undefined {
           if (part.type !== "tool-call" || part.toolName !== COMMAND_TOOL)
             return [];
           const command = commandOf(part.input);
-          return command.trim() ? [commandFingerprint(command)] : [];
+          return command.trim() && !onlyReads(command)
+            ? [commandFingerprint(command)]
+            : [];
         });
   const runs = new Map<string, number>();
   for (const message of own.slice(0, -1))

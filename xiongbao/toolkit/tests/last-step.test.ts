@@ -21,6 +21,7 @@ import {
   answersOnLastStep,
   commandFingerprint,
   MOST_NUDGES,
+  onlyReads,
   startRun,
   stepNotice,
 } from "../src/runtime/last-step";
@@ -716,6 +717,77 @@ describe("the same command run again and again", () => {
     expect(commandFingerprint("python3 check.py")).not.toBe(
       commandFingerprint("python3 build.py"),
     );
+  });
+
+  test("a heredoc's body and an inline script's code are not part of the kind", () => {
+    const probe = (body: string) =>
+      `python3 build_deck.py && soffice --convert-to pdf deck.pptx && python3 - <<'EOF'\n${body}\nEOF`;
+    expect(commandFingerprint(probe("import fitz\nprint(1)"))).toBe(
+      commandFingerprint(
+        probe("from pptx import Presentation\nfor s in x: pass"),
+      ),
+    );
+    expect(commandFingerprint(probe("print(1)"))).toContain("<<EOF…");
+    expect(
+      commandFingerprint(
+        "cat <<-END > notes.txt\n\tfirst\n\tEND\nwc -l notes.txt",
+      ),
+    ).toBe(
+      commandFingerprint(
+        "cat <<-END > notes.txt\n\tsecond line\n\tEND\nwc -l notes.txt",
+      ),
+    );
+    expect(commandFingerprint(`python3 -c "import sys; print(sys.argv)"`)).toBe(
+      commandFingerprint("python3 -c 'print(42)'"),
+    );
+    expect(commandFingerprint(`node -e "console.log(1)"`)).toBe(
+      "node -e <code>",
+    );
+    expect(commandFingerprint(`bun -e 'await check()' && echo done`)).toBe(
+      "bun -e <code> && echo done",
+    );
+    // A here-string is not a heredoc.
+    expect(commandFingerprint(`grep x <<< "a"`)).toBe(`grep x <<< "a"`);
+  });
+
+  test("three different heredoc probes and one more are one kind, told after the fourth", async () => {
+    const { callWith } = await started();
+    const probe = (body: string) => [
+      `python3 build_deck.py && rm -f deck.pdf && soffice --headless --convert-to pdf deck.pptx && python3 - <<EOF\n${body}\nEOF`,
+    ];
+    const bodies = [
+      "import fitz\nfor page in fitz.open('deck.pdf'): print(page.rect)",
+      "from pptx import Presentation\nfor shape in Presentation('deck.pptx').slides[1].shapes: print(shape.top)",
+      "print('margins ok')",
+      "import json; print(json.dumps({'contrast': 4.5}))",
+    ];
+    const told: string[][] = [];
+    for (let i = 1; i <= bodies.length; i++) {
+      const prompt = history(bodies.slice(0, i).map(probe));
+      told.push(warningsIn(await callWith(prompt), prompt.length));
+    }
+    expect(told).toEqual([[], [], [], [repeatedCommandNotice(4)]]);
+  });
+
+  test("commands that only read or list files are not counted", async () => {
+    expect(onlyReads("sed -n '320,335p' build_deck.py")).toBe(true);
+    expect(onlyReads("grep -n '\"\"' build_deck.py | head -20")).toBe(true);
+    expect(onlyReads("find . -name '*.py'")).toBe(true);
+    expect(onlyReads("sed -i 's/a/b/' build_deck.py")).toBe(false);
+    expect(onlyReads("cat a.txt > b.txt")).toBe(false);
+    expect(onlyReads("ls && python3 check.py")).toBe(false);
+    expect(onlyReads("find . -name '*.pyc' -delete")).toBe(false);
+    expect(onlyReads("python3 check.py")).toBe(false);
+    const { callWith } = await started();
+    const pages = history(
+      [1, 201, 401, 601, 801].map((start) => [
+        `sed -n '${start},${start + 199}p' build_deck.py`,
+      ]),
+    );
+    for (let i = 1; i <= 5; i++) {
+      const prompt = pages.slice(0, 1 + 2 * i);
+      expect(warningsIn(await callWith(prompt), prompt.length)).toEqual([]);
+    }
   });
 
   test("the call after the fourth run of one kind of command is told once, with the count", async () => {
