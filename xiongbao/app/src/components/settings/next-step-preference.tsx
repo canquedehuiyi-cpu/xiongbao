@@ -1,6 +1,7 @@
 import { IconBulb } from "@tabler/icons-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { PageRows } from "@/components/layout/page-shell";
+import { Button } from "@/components/ui/button";
 import {
   Item,
   ItemActions,
@@ -11,7 +12,7 @@ import {
 } from "@/components/ui/item";
 import { Switch } from "@/components/ui/switch";
 import {
-  saveUserPreferencesMutationOptions,
+  saveNextStepSuggestionsMutationOptions,
   useUserPreferences,
 } from "@/lib/settings/message-list";
 
@@ -19,11 +20,9 @@ export function NextStepPreference() {
   const preferences = useUserPreferences();
   const queryClient = useQueryClient();
   const save = useMutation(
-    saveUserPreferencesMutationOptions(queryClient, preferences.userId),
+    saveNextStepSuggestionsMutationOptions(queryClient, preferences.userId),
   );
-  const enabled =
-    (save.isPending ? save.variables?.nextStepSuggestions : undefined) ??
-    preferences.data?.nextStepSuggestions;
+  const enabled = preferences.data?.nextStepSuggestions;
 
   return (
     <PageRows>
@@ -38,17 +37,37 @@ export function NextStepPreference() {
           </ItemDescription>
         </ItemContent>
         <ItemActions>
-          <Switch
-            aria-label="输入框下一步提示"
-            data-setting-key="appearance.nextSteps"
-            checked={enabled ?? false}
-            disabled={!preferences.data || save.isPending}
-            onCheckedChange={(checked) =>
-              save.mutate({ nextStepSuggestions: checked })
-            }
-          />
+          {enabled === undefined ? (
+            preferences.isError ? null : (
+              <span role="status" className="text-sm text-muted-foreground">
+                正在加载…
+              </span>
+            )
+          ) : (
+            <Switch
+              aria-label="输入框下一步提示"
+              data-setting-key="appearance.nextSteps"
+              checked={enabled}
+              disabled={save.isPending}
+              onCheckedChange={(checked) => save.mutate(checked)}
+            />
+          )}
         </ItemActions>
       </Item>
+      {preferences.isError ? (
+        <div className="px-3 pb-3">
+          <p role="alert" className="text-sm text-destructive">
+            {preferences.error.message}
+          </p>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void preferences.refetch()}
+          >
+            重试
+          </Button>
+        </div>
+      ) : null}
       {save.isError ? (
         <p role="alert" className="px-3 pb-3 text-sm text-destructive">
           {save.error.message}

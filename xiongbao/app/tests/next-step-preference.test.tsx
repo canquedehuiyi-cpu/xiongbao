@@ -18,6 +18,7 @@ import { NextStepPreference } from "@/components/settings/next-step-preference";
 import { authKeys } from "@/lib/auth/queries";
 import { requestNextStepsMutationOptions } from "@/lib/channels/mutations";
 import { channelKeys, nextStepsQueryOptions } from "@/lib/channels/queries";
+import { userPreferencesQueryOptions } from "@/lib/settings/message-list";
 
 const originalFetch = globalThis.fetch;
 const clients: QueryClient[] = [];
@@ -136,4 +137,85 @@ test("请求下一步的变更 POST ending，并把结果放进缓存", async ()
   expect(
     client.getQueryData<NextSteps | null>(channelKeys.nextSteps("c1")),
   ).toEqual(steps);
+});
+
+function mount(client: QueryClient) {
+  return render(
+    <QueryClientProvider client={client}>
+      <NextStepPreference />
+    </QueryClientProvider>,
+  );
+}
+
+test("加载中不画关着的开关，读不到时给出错误和重试", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const fetchSpy = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({
+        path: String(input),
+        method: init?.method ?? "GET",
+        body: init?.body,
+      });
+      return pending.promise;
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  const view = mount(newClient());
+  expect(view.queryByRole("switch")).toBeNull();
+  expect(view.getByText("正在加载…")).toBeTruthy();
+  pending.resolve(
+    Response.json({ error: "Storage unavailable" }, { status: 503 }),
+  );
+  expect((await view.findByRole("alert")).textContent).toBe(
+    "Storage unavailable",
+  );
+  expect(view.queryByRole("switch")).toBeNull();
+  globalThis.fetch = fetchSpy;
+  fireEvent.click(view.getByRole("button", { name: "重试" }));
+  const toggle = await view.findByRole("switch", { name: "输入框下一步提示" });
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  expect(requests.filter((r) => r.method === "GET").length).toBe(2);
+});
+
+test("点开关时缓存里的偏好立刻改掉，保存失败就放回去并显示错误", async () => {
+  const client = newClient();
+  const key = userPreferencesQueryOptions("alice").queryKey;
+  client.setQueryData(key, {
+    messageListEmphasis: "thread",
+    selfHostBannerDismissed: false,
+    skin: "xiongbao",
+    proactive: "on",
+    nextStepSuggestions: true,
+  });
+  const pending = Promise.withResolvers<Response>();
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({
+        path: String(input),
+        method: init?.method ?? "GET",
+        body: init?.body,
+      });
+      return pending.promise;
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  const view = mount(client);
+  const toggle = await view.findByRole("switch", { name: "输入框下一步提示" });
+  fireEvent.click(toggle);
+  await waitFor(() =>
+    expect(
+      (client.getQueryData(key) as { nextStepSuggestions: boolean })
+        .nextStepSuggestions,
+    ).toBe(false),
+  );
+  pending.resolve(Response.json({ error: "存不了" }, { status: 500 }));
+  expect((await view.findByRole("alert")).textContent).toBe("存不了");
+  expect(
+    (client.getQueryData(key) as { nextStepSuggestions: boolean })
+      .nextStepSuggestions,
+  ).toBe(true);
+  expect((await view.findByRole("switch")).getAttribute("aria-checked")).toBe(
+    "true",
+  );
 });
