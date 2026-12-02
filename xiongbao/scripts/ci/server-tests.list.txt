@@ -968,5 +968,6 @@ tests/who-can-check.test.ts
 tests/who-can.integration.test.ts
 tests/work-loop.test.ts
 tests/work-queue.integration.test.ts
+tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/xiongbao-package.test.ts

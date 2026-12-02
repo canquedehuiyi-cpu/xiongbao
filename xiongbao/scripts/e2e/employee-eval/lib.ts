@@ -88,6 +88,26 @@ export type TaskName =
   | (typeof REPEAT_TASKS)[number]
   | (typeof DELIVERABLES_SUITE)[number];
 
+/**
+ * 三方对标里交给 WorkBuddy 手跑的题（顺序即发题顺序）：不含网页表单题（要现起本地服务，手跑做不了）。
+ */
+export const MANUAL_TASKS: readonly TaskName[] = [
+  "office",
+  "data",
+  "research",
+  "compare",
+  "docs",
+  "code",
+  "refactor",
+  "terminal",
+  "deliv-xlsx",
+  "deliv-docx",
+  "deliv-pptx",
+  "repeat-pitfall",
+];
+/** 手跑题目包里有坑题用的固定种子：包一次生成，三方拿到同一份夹具。 */
+export const MANUAL_SEED = "three-way-2026-12";
+
 /** 改代码类的题：判分时要看「改完有没有验证」（`metrics.ts` 的 `editsData`）。 */
 export const EDITS_CODE_TASKS: readonly TaskName[] = [
   "code",

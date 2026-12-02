@@ -16,11 +16,11 @@
 #
 # 期六「熊宝员工对标 Codex」另加四个作业，只有手动触发时选了对应的 suite 才跑（默认 metering-only 只跑上面两个）：
 #
-#   employee-eval-xiongbao     五道真实题交给熊宝员工，自动判分并记录每期能力指标。执行路径由输入 paths 选：board（看板派活，
+#   employee-eval-xiongbao     输入 tasks 选的真实题交给熊宝员工，自动判分并记录每期能力指标。执行路径由输入 paths 选：board（看板派活，
 #                              服务器执行电脑工具）、chat（单聊接口，期九·六，HTTP 读事件流、服务器执行电脑工具）、group（群聊）、
 #                              board,chat、chat,group（依次几条都跑，同一个结果目录里各写各的文件）。tasks 填 deliverables
 #                              跑七道交付题，输入 rerun_failed 决定没过的题重跑一次。
-#   employee-eval-codex        同样五道题交给 Codex CLI（codex exec），同一个模型、同一套判分。
+#   employee-eval-codex        同样的题（输入 tasks 选的那些，含 Excel、Word、PPT 等办公交付题）交给 Codex CLI（codex exec），同一个模型、同一套判分。
 #   employee-eval-report       把两边结果合成一张对比表（步骤摘要 + artifact）；有单聊路径的结果时，看板和单聊并排。
 #   employee-capability-smoke  每期能力一个最小场景（计划、子代理、改完跑测试、长任务续跑、思考、编辑/检索工具），日常回归；
 #                              另有后台长跑两个场景 disconnect / reconnect（scenarios 填 background，真模型走单聊路径）。
@@ -36,7 +36,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "跑哪一组：metering-only（只跑计量对账和 WakerFlow）、employee-eval（五道题对标）、capability-smoke（能力冒烟）、all"
+        description: "跑哪一组：metering-only（只跑计量对账和 WakerFlow）、employee-eval（题目对标，题目由 tasks 选）、capability-smoke（能力冒烟）、all"
         type: choice
         default: metering-only
         options:
@@ -216,7 +216,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && contains(fromJSON('["employee-eval","all"]'), inputs.suite)
     runs-on: ubuntu-latest
     environment: model-e2e
-    # 五道题、每题墙钟上限 20 分钟；paths 选两条路径时是两遍，再加起服务、装浏览器的时间（GitHub 单个作业上限 6 小时，这里按 6 小时：交付题 7 题 × 两条路径，失败还重跑，要留足）。
+    # 题目由输入 tasks 选，每题墙钟上限 20 分钟；paths 选两条路径时是两遍，再加起服务、装浏览器的时间（GitHub 单个作业上限 6 小时，这里按 6 小时：交付题 7 题 × 两条路径，失败还重跑，要留足）。
     # 重复类的题多对（repeat_pairs）：只点名 repeat-pitfall、六对、一条路径。有坑可学每对三次：第一次约 6 分钟、第二次和
     # 同种子对照各约 3 分钟；第一次之后等复盘出结论，最多 600 秒（用户 2026-11-22 批准），第二次之后最多 270 秒，对照不等。
     # 复盘快时每对约 16 分钟、六对约 96 分钟；复盘慢时第一次之后最多多等 330 秒，每对约 21.5 分钟、六对约 129 分钟，
@@ -355,7 +355,7 @@ jobs:
 
   employee-eval-codex:
     name: 对标评测 · Codex
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && contains(fromJSON('["employee-eval","all"]'), inputs.suite) && !contains(inputs.tasks, 'deliv')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && contains(fromJSON('["employee-eval","all"]'), inputs.suite)
     runs-on: ubuntu-latest
     environment: model-e2e
     timeout-minutes: 120
@@ -373,11 +373,20 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/codex" --no-save --no-audit --no-fund --ignore-scripts @openai/codex@0.166.0
           "$RUNNER_TEMP/codex/node_modules/.bin/codex" --version
+      # Excel、Word、PPT 三道交付题的判分只读本地文件（python 库），Codex 侧也做；只在点了交付题时装（不装网页题的 Chromium）。
+      - name: Install the deliverables checkers (python office libraries, LibreOffice)
+        if: contains(inputs.tasks, 'deliv')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-pip libreoffice-calc libreoffice-writer libreoffice-impress fonts-noto-cjk
+          sudo python3 -m pip install --break-system-packages python-pptx python-docx openpyxl pillow
+          python3 -I -c "import pptx, docx, openpyxl, PIL"
+          soffice --version
       # 同熊宝侧：记下比作业超时（120 分钟）早的截止时间，来不及做完一对的就不做。Codex 每对只做两次（没有同种子对照），
       # 典型每对约 6 到 10 分钟，六对约 36 到 60 分钟，在 105 分钟截止内；跑得慢时靠截止时间跳过剩下的对。
       - name: Record the wall-clock deadline for repeat pairs
         run: echo "EVAL_DEADLINE_EPOCH=$(( $(date +%s) + 105 * 60 ))" >> "$GITHUB_ENV"
-      - name: Five tasks for Codex
+      - name: Tasks for Codex (the tasks input)
         env:
           MODEL_E2E: "1"
           MODEL_E2E_API_KEY: ${{ inputs.provider == 'aihub' && secrets.AIHUB_API_KEY || secrets.DEEPSEEK_API_KEY }}
