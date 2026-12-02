@@ -20,6 +20,23 @@ export const LAST_STEP_NOTICE =
   "This is the last step of this run, so your tools are now off. Answer now from what you already have: give the result first, then say what you did not get to and why.";
 
 /**
+ * Sent to the model, on that one call only, when a run has 10 steps left before its last step
+ * (`lastStep - step === 10`, and only when the run's limit is at least 15 steps). A long task that
+ * keeps looking never notices its budget running out; this tells it to stop collecting and put
+ * what it has into the deliverable while it still has tools. Never written into the conversation.
+ */
+export const STEPS_LEFT_10_NOTICE =
+  "10 steps left in this run. Stop looking for new material: put what you already have into the deliverable, hand it in if you can, and say what you did not get to.";
+
+/**
+ * Sent on that one call only when a run has 3 steps left before its last step (and its limit is at
+ * least 4 steps): the final chance to hand in or answer while tools still work. Never written into
+ * the conversation.
+ */
+export const STEPS_LEFT_3_NOTICE =
+  "3 steps left in this run. Hand in now, or answer with the result and what is missing.";
+
+/**
  * Sent when a run's answer ends on a promise of work it did not do: "I'll fetch the rest now", and
  * no call after it. `promise` is the model's own sentence, quoted back as it wrote it.
  */
