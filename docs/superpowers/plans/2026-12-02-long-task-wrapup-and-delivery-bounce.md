@@ -108,46 +108,53 @@ Expected: 全部 PASS
 
 ---
 
-### 诊断（控制者做，不派子代理）
+### 诊断结果（2026-12-02，运行 46888503694、46894847571；详见 `.superpowers/sdd/…/root-cause.md`）
 
-Task 2 推送后，在 CI 里 dispatch `model-e2e.yml`（ref 为本分支，`suite=employee-eval`，`tasks=research,docs`；再一次 `tasks=deliv-pptx`），各跑 3 次。从「对标评测 · 熊宝员工」任务日志里收集每次 `deliver_task` 的 `→` 原文，写进规格附录「挡回原文」，并在台账记 Ruling：挡回来自哪道检查。
+- 58 字的返回是 `Error: The native tool call was not emitted through AG-UI.`，不是证据门。原因：`toolkit/src/native-approval.ts` 的 `waitForCall` 只等 2 秒，而中间件（`@ag-ui/client` 的 `runNextWithState` 逐个事件 `setTimeout(0)` 加整段克隆）在长历史、长思考时处理 `TOOL_CALL_END` 会晚于 2 秒。所有服务器工具都受影响，长任务后段最明显。
+- 第一次失败是 AI SDK 的参数校验（`rerun`/`checks` 单条超过 500 字）。报错先回显整份参数、再给英文 JSON，模型看不出改哪里；工具自带的中文提示走不到。
+- 证据门「必需项没对上」只出现过一次。
 
-- 如果是证据门「必需项没对上」：Task 3 照下面写。
-- 如果是别的检查：控制者把 Task 3 的 Files 和 Produces 改到那道检查（同样：`reason` 不变，返回 JSON 加 `fix`，并补上 `bounced: true`），再派。
+Ruling R6：原 Task 3 改为下面三个任务（Task 3、4 是主因，Task 5 是原计划的证据门改法，保留但排最后）。
 
----
-
-### Task 3: 挡回时逐项给出照抄的改法
+### Task 3: 调用已发出就等到中间件处理到为止
 
 **Files:**
-- Modify: `xiongbao/server/src/tasks/evidence-gate.ts`（新导出函数；必需项没对上的那一支，约 894–902 行，返回里加 `fix`）
-- Modify: `xiongbao/server/src/tasks/delivery-tools.ts`（证据门挡回的返回 JSON，约 530–535 行，带上 `fix`）
-- Test: `xiongbao/server/tests/evidence-gate-required.test.ts`
+- Modify: `xiongbao/toolkit/src/native-approval.ts`（`nativeApprovalRun` 的 `source()`、`waitForCall`，约 160–245 行）
+- Test: `xiongbao/toolkit/tests/native-approval-lag.test.ts`（新建，写法照 `toolkit/tests/deliver-ends-turn.test.ts`）
 
 **Interfaces:**
-- Produces:
-  - `export function fixLinesFor(missing: readonly string[]): string[]`（`evidence-gate.ts`），每个缺项一行。
-    - 普通项：`在 checks 里加一条，以「${item}」开头，写你怎么核对的，例如「${item}：已核对……」`
-    - `isTestKind(item)` 为真：`在同一条 checks 里写「${item}」、跑的命令和通过结果，例如「${item}：bun test 5 pass / 0 fail」`
-  - 证据门判定结果在 `missing` 非空时多一个字段 `fix: string[]`。`delivery-tools.ts` 的挡回 JSON 为 `{ bounced: true, reason, missing, fix, note }`，`said(...bounced)` 和 `delivery.bounced` 的 `reason` 仍是原来那句短话。
+- Produces：`waitForCall(id)` 的新语义——源头流里已经出现过这次调用的 `TOOL_CALL_END`（在 `source()` 上用 `tap` 记进 `emitted`），就一直等到中间件处理到它再 resolve；中间件收尾时还没处理到就 reject；源头 2 秒内从没出现过才报原来的 `The native tool call was not emitted through AG-UI.`。
 
-- [ ] **Step 1: Write the failing tests**
-  - `test("fixLinesFor writes one copyable line per missing item, quoting it verbatim")`：输入 `["汇总表", "测试通过"]`，断言第一行含 `「汇总表」开头`，第二行含 `同一条 checks` 和 `bun test 5 pass / 0 fail`。
-  - `test("following the fix line makes the item met")`：对每个输入项，把 `fix` 行里「例如」后面引号内的例句取出放进 `segments` 和 `named`，断言 `requiredItemMet(item, named, segments)` 为 true（普通项和测试类各一个）。
-  - `test("the gate's verdict is unchanged: same ok and missing as before, now with fix")`：用一组现有用例跑证据门，断言 `ok`、`missing`、`reason` 和改动前一致，`fix` 长度等于 `missing` 长度。
+- [ ] **Step 1: 写失败的测试**
+  - `test("a call the source emitted is waited for even when the middleware lags past 2 seconds")`：假模型在一步里吐 1500 个思考事件、`deliver_task` 参数按 2 字一片流出（约 500 字），历史 100 条×5000 字；工具 execute 像 `server/src/copilot.ts` 那样包上 `executeNativeApprovalTool`；断言工具结果是交付成功（不是 not emitted）。
+  - `test("a call the source never emitted still fails after 2 seconds")`：直接对一个从未出现的 toolCallId 调 `waitForCall`，断言 reject 原文案。
+- [ ] **Step 2: 跑，确认第一个失败** — `cd xiongbao && bun test toolkit/tests/native-approval-lag.test.ts`
+- [ ] **Step 3: 实现**（约 15 行；不改 2 秒常量，不改中间件的事件处理方式）
+- [ ] **Step 4: 跑新测试和相关测试** — `bun test toolkit/tests/native-approval-lag.test.ts toolkit/tests/deliver-ends-turn.test.ts toolkit/tests/last-step.test.ts` 和 `bun test toolkit/tests` 全量
+- [ ] **Step 5: 提交** — `git commit -m "运行时：工具调用已发出就等到中间件处理到，不再 2 秒误判未发出"`
 
-- [ ] **Step 2: Run to verify they fail** — `cd xiongbao && bun test server/tests/evidence-gate-required.test.ts`，Expected: FAIL
+### Task 4: 交付参数超长时给出能照着改的中文提示
 
-- [ ] **Step 3: Implement** — 按 Produces 加 `fixLinesFor`，在必需项那一支返回 `fix`，`delivery-tools.ts` 把它放进挡回 JSON；交付工具的 `note` 改为 `没交上：卡片没动。照 fix 逐条补进 checks 后再调用 deliver_task。`
+**Files:**
+- Modify: `xiongbao/server/src/tasks/delivery-tools.ts`（`deliverSchema` 约 170–185 行；`tool()` 里的 `safeParse` 约 300–306 行；`deliver_task` 描述约 477 行）
+- Modify: `xiongbao/server/src/agents/prompt-slim.ts`（`TOOL_BRIEFS.deliver_task` 描述里写明单条上限）
+- Test: `xiongbao/server/tests/delivery-tools-limits.test.ts`（新建）
 
-- [ ] **Step 4: Run to verify they pass, plus the delivery suite**
+**Interfaces:**
+- Produces：发给 AI SDK 的 `deliver_task` 参数 schema 里，`checks`、`rerun` 的单条字符串不再带 `max`（条数上限、`items` 的上限不变）；工具执行时仍按原来的严格 schema（单条 ≤500）校验，不合格就返回一行中文拒绝：
+  - `Refused. rerun 第 ${n} 条有 ${len} 字，超过 500 字：把命令写进工作区里的脚本文件，rerun 里写「bash 脚本路径」。`
+  - `Refused. checks 第 ${n} 条有 ${len} 字，超过 500 字：拆成几条短的，每条一件事。`
+  - 其他字段沿用现有中文提示。
 
-Run: `cd xiongbao && bun test server/tests/evidence-gate-required.test.ts server/tests/delivery-tools.integration.test.ts`
-Expected: 全部 PASS（集成测试需要数据库；本地没有就以 CI 为准）
+- [ ] **Step 1: 写失败的测试**：一条 600 字 rerun、一条 600 字 check 各调一次 `deliver_task` 的 execute（或经 AI SDK 的 `parseToolCall`），断言结果以 `Refused.` 开头、含「第 1 条」「600 字」「500 字」，且不含 `Type validation failed`；再断言 499 字的 rerun 照常进入证据门（不被拒）。
+- [ ] **Step 2: 跑，确认失败** — `cd xiongbao && bun test server/tests/delivery-tools-limits.test.ts`
+- [ ] **Step 3: 实现**
+- [ ] **Step 4: 跑新测试与 `server/tests/prompt-budget.test.ts`、`server/tests/evidence-gate-required.test.ts`**
+- [ ] **Step 5: 提交** — `git commit -m "交付：参数超长时说清是第几条、超多少、怎么改"`
 
-- [ ] **Step 5: Commit** — `git commit -m "交付：被挡回时逐项给出照抄的改法"`
+### Task 5: 证据门挡回时逐项给出照抄的改法（原 Task 3）
 
----
+内容同原计划 Task 3 的 Files、Interfaces、Steps（`fixLinesFor`、挡回 JSON 带 `fix`、对话里的 `reason` 不变）。测试文件为 `xiongbao/server/tests/evidence-gate-required.test.ts`。
 
 ### 验收（控制者做）
 

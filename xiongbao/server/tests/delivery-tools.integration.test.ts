@@ -1469,6 +1469,9 @@ describe("deliver_task and the evidence gate", () => {
     expect(answer.bounced).toBe(true);
     expect(answer.missing).toEqual(["C家"]);
     expect(String(answer.reason)).toContain("缺 C家");
+    expect(answer.fix).toHaveLength(1);
+    expect(String((answer.fix as string[])[0])).toContain("C家");
+    expect(String(answer.note)).toContain("照 fix");
   });
 
   test("a bounce leaves the card unchanged and returns the reason to the employee", async () => {

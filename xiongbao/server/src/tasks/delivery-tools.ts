@@ -167,21 +167,67 @@ const acceptSchema = z.object({
   due_at: z.string().trim().max(100).optional(),
   criteria: z.string().trim().min(1, "criteria 不能为空").max(1000),
 });
-const deliverSchema = z.object({
+const DELIVER_ITEM_MAX = 500;
+const deliverBase = z.object({
   items: z
     .array(
       z.object({
         kind: z.enum(DELIVERY_ITEM_KINDS),
         ref: z.string().max(4000).optional(),
-        title: z.string().max(200).optional(),
+        title: z.string().optional(),
         port: z.number().optional(),
         path: z.string().optional(),
       }),
     )
     .max(30)
     .default([]),
-  checks: z.array(z.string().max(500)).max(20).default([]),
-  rerun: z.array(z.string().max(500)).max(RERUN_MAX).default([]),
+  checks: z.array(z.string()).default([]),
+  rerun: z.array(z.string()).default([]),
+});
+/**
+ * checks、rerun 的单条上限和条数上限、title 长度只在 execute 里按这个严格 schema 查：AI SDK 在 execute 之前就按工具的参数 schema 校验，
+ * 超长会抛一长串 "Type validation failed"（还回显整段参数），模型改不了。所以交给 SDK 的是不带单条上限的
+ * `deliverBase`，超长在这里报成一行说清第几条、几字、怎么改的中文。
+ */
+function overLong(
+  list: string[],
+  name: string,
+  fix: string,
+  ctx: z.RefinementCtx,
+) {
+  const at = list.findIndex((entry) => entry.length > DELIVER_ITEM_MAX);
+  if (at >= 0)
+    ctx.addIssue({
+      code: "custom",
+      message: `${name} 第 ${at + 1} 条有 ${list[at]?.length} 字，超过 ${DELIVER_ITEM_MAX} 字：${fix}`,
+    });
+}
+const CHECKS_MAX = 20;
+const TITLE_MAX = 200;
+const deliverSchema = deliverBase.superRefine((value, ctx) => {
+  const refuse = (message: string) => ctx.addIssue({ code: "custom", message });
+  if (value.rerun.length > RERUN_MAX)
+    refuse(
+      `rerun 写了 ${value.rerun.length} 条，最多 ${RERUN_MAX} 条：只留最能证明结果的几条。`,
+    );
+  if (value.checks.length > CHECKS_MAX)
+    refuse(
+      `checks 写了 ${value.checks.length} 条，最多 ${CHECKS_MAX} 条：合并相近的几条。`,
+    );
+  const long = value.items.findIndex(
+    (entry) => (entry.title?.length ?? 0) > TITLE_MAX,
+  );
+  if (long >= 0)
+    refuse(
+      `第 ${long + 1} 个交付物的 title 有 ${value.items[long]?.title?.length} 字，超过 ${TITLE_MAX} 字：写成一句短名称。`,
+    );
+  overLong(
+    value.rerun,
+    "rerun",
+    "rerun 只写直接调用的核对命令（如「bun test 路径」）；长的核对逻辑复跑不了，改在 checks 写「无法复跑：原因」。",
+    ctx,
+  );
+  overLong(value.checks, "checks", "拆成几条短的，每条一件事。", ctx);
 });
 const extensionSchema = z.object({
   due_at: z.string().trim().min(1).max(100),
@@ -287,6 +333,8 @@ export function deliveryTools(options: {
     description: string,
     parameters: z.ZodType<T>,
     execute: (value: T, execution?: ToolExecution) => Promise<string>,
+    /** 交给 AI SDK 的参数 schema（比 `parameters` 宽）：没有就用 `parameters`。 */
+    sdkParameters?: z.ZodType,
   ): GrantedTool {
     return {
       name,
@@ -299,7 +347,7 @@ export function deliveryTools(options: {
       ...(name === ACCEPT_TASK && acceptWithReadsOn()
         ? { concurrent: true as const }
         : {}),
-      parameters,
+      parameters: sdkParameters ?? parameters,
       async execute(args, execution) {
         const value = parameters.safeParse(args ?? {});
         if (!value.success)
@@ -472,9 +520,9 @@ export function deliveryTools(options: {
     ),
     tool(
       DELIVER_TASK,
-      "交付（规约第 2 条）：做完接下的活时调用。items 列出交付物：attachment（这个对话里的附件 id）、component（这件活里画过的组件，ref 写组件名或它那次调用的 id）、link（http(s) 地址）、workspace_file（写在你自己工作区里的文件，ref 写工作区内的相对路径，如 reports/对比.xlsx，任务卡会把它念成一行产物）、app（运行中的程序：port、path 默认 /、title，ref 可省；服务器会请求一次首页）、note（只有文字结论时，ref 写结论）；title 写清是什么。checks 写你怎么查过的，每条一句。验收标准写了「必需：…」时，每个必需项都要在 title 或 checks 里提到。服务器会核对，不过会被挡回并告诉你缺什么；补齐再交。交了以后等对方验收，没被验收前不要说「做完了」。" +
+      "交付（规约第 2 条）：做完接下的活时调用。items 列出交付物：attachment（这个对话里的附件 id）、component（这件活里画过的组件，ref 写组件名或它那次调用的 id）、link（http(s) 地址）、workspace_file（写在你自己工作区里的文件，ref 写工作区内的相对路径，如 reports/对比.xlsx，任务卡会把它念成一行产物）、app（运行中的程序：port、path 默认 /、title，ref 可省；服务器会请求一次首页）、note（只有文字结论时，ref 写结论）；title 写清是什么。checks 写你怎么查过的，每条一句、不超过 500 字。验收标准写了「必需：…」时，每个必需项都要在 title 或 checks 里提到。服务器会核对，不过会被挡回并告诉你缺什么；补齐再交。交了以后等对方验收，没被验收前不要说「做完了」。" +
         FILE_DELIVERY_HINT +
-        "rerun 原样写你这张卡里跑过、能证明结果的核对命令（测试、校验脚本、统计数），服务器会在你的电脑上再跑一次核对；没有能复跑的，在 checks 里写一条『无法复跑：原因』。",
+        `rerun 最多 ${RERUN_MAX} 条、每条不超过 500 字，只写直接调用的核对命令；原样写你这张卡里跑过、能证明结果的核对命令（测试、校验脚本、统计数），服务器会在你的电脑上再跑一次核对；没有能复跑的，在 checks 里写一条『无法复跑：原因』。`,
       deliverSchema,
       async (value, execution) => {
         // An app item has no ref of its own: its port and path say what it is.
@@ -531,7 +579,10 @@ export function deliveryTools(options: {
             bounced: true,
             reason: verdict.reason,
             ...(verdict.missing?.length ? { missing: verdict.missing } : {}),
-            note: "没交上：卡片没动。补齐后再调用 deliver_task。",
+            ...(verdict.fix?.length ? { fix: verdict.fix } : {}),
+            note: verdict.fix?.length
+              ? "没交上：卡片没动。照 fix 逐条补进 checks 后再调用 deliver_task。"
+              : "没交上：卡片没动。补齐后再调用 deliver_task。",
           });
         }
         /*
@@ -683,6 +734,7 @@ export function deliveryTools(options: {
           note: "已交成果，等对方验收。没被验收前，不要说「做完了」。",
         });
       },
+      deliverBase,
     ),
     tool(
       REQUEST_EXTENSION,

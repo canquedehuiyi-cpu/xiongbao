@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
+import type { Database } from "../src/db/client";
 import {
+  createEvidenceGate,
+  fixLinesFor,
+  isTestKind,
   passEvidenceIn,
   refusedPathText,
   requiredItemMet,
@@ -137,4 +141,66 @@ test("a refused path is quoted in full up to 200 characters, and cut with … pa
   expect(refusedPathText(emoji)).not.toMatch(
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/,
   );
+});
+
+/*
+ * 挡回时逐项给出照抄的改法：每个缺项一行，原样引用缺项名；测试类要求同一条里写命令和通过结果。
+ */
+const exampleOf = (line: string) => line.match(/例如「([^」]*)」/)?.[1] ?? "";
+
+test("fixLinesFor writes one copyable line per missing item, quoting it verbatim", () => {
+  const [plain, testKind] = fixLinesFor(["汇总表", "测试通过"]);
+  expect(plain).toContain("「汇总表」开头");
+  expect(testKind).toContain("同一条 checks");
+  expect(testKind).toContain("<命令> → <输出>");
+  expect(testKind).not.toContain("bun test 5 pass");
+});
+
+test("following the fix line makes the item met", () => {
+  for (const item of ["汇总表", "测试通过"]) {
+    const [line] = fixLinesFor([item]);
+    const example = exampleOf(line)
+      .replace("<命令>", "bun test")
+      .replace("<输出>", "5 pass / 0 fail");
+    expect(example).not.toBe("");
+    expect(requiredItemMet(item, example, [example])).toBe(true);
+  }
+  expect(isTestKind("测试通过")).toBe(true);
+});
+
+test("the unfilled test-kind example does not pass; filled with a real command and output it does", () => {
+  for (const item of ["bun test", "单元测试", "pytest"]) {
+    expect(isTestKind(item)).toBe(true);
+    const example = exampleOf(fixLinesFor([item])[0] ?? "");
+    expect(example).not.toBe("");
+    // named 留空：只看「测试证据」这条路（点名一项本身在别处另算）。
+    expect(requiredItemMet(item, "", [example])).toBe(false);
+    expect(passEvidenceIn(example)).toBe(false);
+    const filled = example
+      .replace("<命令>", "bun test")
+      .replace("<输出>", "5 pass / 0 fail");
+    expect(requiredItemMet(item, "", [filled])).toBe(true);
+  }
+});
+
+test("the gate's verdict is unchanged: same ok and missing as before, now with fix", async () => {
+  const gate = createEvidenceGate({} as Database, {
+    appProbe: async () => ({ status: 200 }),
+  });
+  const verdict = await gate.checkEvidence({
+    tenantId: "t1",
+    taskId: "k1",
+    threadRef: null,
+    items: [{ kind: "app", ref: "", title: "待办", port: 8000 }],
+    checks: ["打开首页看过了"],
+    criteria: "必需：汇总表、测试通过",
+    agentId: "a1",
+  });
+  expect(verdict.ok).toBe(false);
+  if (verdict.ok) return;
+  expect(verdict.missing).toEqual(["汇总表", "测试通过"]);
+  expect(verdict.reason).toBe(
+    "验收标准里的必需项没对上：缺 汇总表、测试通过。在交付物标题或自查里逐一写到再交。",
+  );
+  expect(verdict.fix).toHaveLength(verdict.missing?.length ?? -1);
 });
