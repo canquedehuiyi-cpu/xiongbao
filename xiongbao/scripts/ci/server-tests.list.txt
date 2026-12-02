@@ -384,6 +384,7 @@ tests/delivery-routes.integration.test.ts
 tests/delivery-routes.test.ts
 tests/delivery-schema.integration.test.ts
 tests/delivery-store.integration.test.ts
+tests/delivery-tools-limits.test.ts
 tests/delivery-tools.integration.test.ts
 tests/delivery-turn.test.ts
 tests/demoted-admin-enterprise.integration.test.ts
