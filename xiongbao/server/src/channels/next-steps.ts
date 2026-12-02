@@ -17,6 +17,7 @@ import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import type { AgentActor } from "../agents/profile-types";
 import type { AppVariables } from "../auth/guards";
+import { createHelperModel, type TitlerOptions } from "./helper-model";
 
 export const NEXT_STEP_TIMEOUT_MS = 3_000;
 const CACHE_LIMIT = 500;
@@ -37,10 +38,11 @@ export const NEXT_STEP_INSTRUCTION = [
 const TRIM = /^[\s"'“”‘’「」『』《》`*\-•·]+|[\s"'“”‘’「」『』《》`]+$/gu;
 
 function clean(line: string): string {
-  // Numbering and bullets first ("1. ", "2、", "- "), then quotes and end punctuation.
+  // Numbering and bullets first ("1. ", "2、", "3)", "- "), then quotes and end punctuation. A dot
+  // counts as numbering only before a space, so 「1.5倍速播放」 keeps its number.
   let text = line
     .trim()
-    .replace(/^(?:\d+\s*[.、)）:：]|[-*•·])\s*/u, "")
+    .replace(/^(?:\d+\.\s+|\d+[、)）]|[-*•·])\s*/u, "")
     .replace(TRIM, "")
     .replace(/[。.!！;；,，]+$/u, "")
     .trim();
@@ -92,14 +94,16 @@ function textOf(content: unknown): string {
 
 /**
  * The turn that just ended, from whichever store holds it: the last thing the person said and the
- * last thing an employee said after it. Null until an employee has replied. `fromPerson` tells the
- * two apart; `text` is already plain.
+ * last thing an employee said after it. `reply` is empty when no employee has said anything since
+ * (a turn that failed or ran out of steps before a word); `lastMessageId` is then the last message,
+ * whoever said it. Null for an empty conversation. `fromPerson` tells the two apart; `text` is
+ * already plain.
  */
 export function lastTurn(
   messages: { id: string; fromPerson: boolean; text: string }[],
 ): NextStepTurn | null {
   const last = messages.at(-1);
-  if (!last || last.fromPerson) return null;
+  if (!last) return null;
   let request = "";
   let reply = "";
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -111,7 +115,6 @@ export function lastTurn(
     }
     if (reply.length === 0) reply = message.text;
   }
-  if (reply.length === 0) return null;
   return {
     lastMessageId: last.id,
     request: request.slice(0, EXCERPT_LIMIT),
@@ -163,6 +166,11 @@ export function lastTurnOfGroup(
 
 type NextStepChannel = { id: string; threadId: string; agentIds: string[] };
 
+/** Quoted words cannot close the tags they are quoted in. */
+function quote(text: string): string {
+  return text.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 export type NextStepDeps = {
   channel: (
     actor: AgentActor,
@@ -191,22 +199,27 @@ export function createNextStepService(deps: NextStepDeps) {
     }
   };
 
+  const fallbackFor = (
+    turn: NextStepTurn,
+    ending: NextStepEnding,
+  ): NextSteps => ({
+    messageId: turn.lastMessageId,
+    suggestions: [...NEXT_STEP_FALLBACK[ending]] as [string, string, string],
+    source: "fallback",
+  });
+
   async function compose(
     turn: NextStepTurn,
     ending: NextStepEnding,
   ): Promise<NextSteps> {
-    const fallback: NextSteps = {
-      messageId: turn.lastMessageId,
-      suggestions: [...NEXT_STEP_FALLBACK[ending]] as [string, string, string],
-      source: "fallback",
-    };
+    const fallback = fallbackFor(turn, ending);
     const quoted = [
       "<conversation>",
       "<person>",
-      turn.request,
+      quote(turn.request),
       "</person>",
       "<employee>",
-      turn.reply,
+      quote(turn.reply),
       "</employee>",
       "</conversation>",
     ].join("\n");
@@ -255,6 +268,14 @@ export function createNextStepService(deps: NextStepDeps) {
       if (!turn) return null;
       const cached = cache.get(key(channel.id, turn.lastMessageId));
       if (cached) return cached;
+      if (turn.reply.length === 0) {
+        // Stopped before an employee said a word: a finished turn has nothing to follow up, a
+        // stopped one gets its fixed lines without asking the model about a reply that isn't there.
+        if (ending === "done") return null;
+        const steps = fallbackFor(turn, ending);
+        keep(channel.id, steps);
+        return steps;
+      }
       const id = key(channel.id, turn.lastMessageId);
       let pending = inflight.get(id);
       if (!pending) {
@@ -272,6 +293,25 @@ export function createNextStepService(deps: NextStepDeps) {
 }
 
 export type NextStepService = ReturnType<typeof createNextStepService>;
+
+/**
+ * The deployment's model, asked for the three lines. A deployment signed in with a plan gets no
+ * call at all: the plan's harness cannot answer within three seconds, and each turn would start a
+ * run only to abort it, so the fixed lines are used straight away.
+ */
+export function createNextStepAsk(
+  options: TitlerOptions,
+): (text: string) => Promise<string | null> {
+  if (options.plan) return async () => null;
+  return createHelperModel({
+    ...options,
+    instruction: NEXT_STEP_INSTRUCTION,
+    purpose: "next-steps",
+    maxTokens: 256,
+    // Aborts the call itself, so a fallback shown at 3 s leaves nothing running behind it.
+    timeoutMs: options.timeoutMs ?? NEXT_STEP_TIMEOUT_MS,
+  });
+}
 
 const body = z.strictObject({ ending: z.enum(NEXT_STEP_ENDINGS) });
 

@@ -223,15 +223,13 @@ import {
   groupSourceForRun,
 } from "./channels/group";
 import { createGroupRoster } from "./channels/group-roster";
-import { createHelperModel } from "./channels/helper-model";
 import { createModelChoices } from "./channels/model-choice";
 import {
+  createNextStepAsk,
   createNextStepRoutes,
   createNextStepService,
   lastTurnOfGroup,
   lastTurnOfMessages,
-  NEXT_STEP_INSTRUCTION,
-  NEXT_STEP_TIMEOUT_MS,
 } from "./channels/next-steps";
 import { type ChannelStore, createChannelStore } from "./channels/routes";
 import { createStallGuard } from "./channels/stall-guard";
@@ -6253,16 +6251,12 @@ await startupLifecycle.run(async (startup) => {
         localThreadRunner.getThreadMessages(channel.threadId),
       );
     },
-    ask: createHelperModel({
+    // A plan deployment is never asked (`createNextStepAsk`): it gets the fixed lines.
+    ask: createNextStepAsk({
       provider: runtimeModel.provider,
       model: runtimeModel.defaultModel,
       ...(runtimeModel.plan ? { plan: runtimeModel.plan } : {}),
       resolveApiKey: resolveRuntimeModelApiKey,
-      instruction: NEXT_STEP_INSTRUCTION,
-      purpose: "next-steps",
-      maxTokens: 256,
-      // Aborts the call itself, so a fallback shown at 3 s leaves nothing running behind it.
-      timeoutMs: NEXT_STEP_TIMEOUT_MS,
     }),
   });
   app.route(
