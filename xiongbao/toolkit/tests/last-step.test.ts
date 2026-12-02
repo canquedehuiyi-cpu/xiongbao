@@ -5,6 +5,8 @@ import {
   type BuiltInAgentConfiguration,
 } from "@copilotkit/runtime/v2";
 import {
+  CHECKPOINT_HALF_NOTICE,
+  CHECKPOINT_THREE_QUARTERS_NOTICE,
   STEPS_LEFT_3_NOTICE,
   STEPS_LEFT_10_NOTICE,
 } from "@xiongbao/shared/run-notices";
@@ -18,7 +20,7 @@ import {
   answersOnLastStep,
   MOST_NUDGES,
   startRun,
-  stepsLeftNotice,
+  stepNotice,
 } from "../src/runtime/last-step";
 
 /**
@@ -423,25 +425,30 @@ const warningsIn = (prompt: Message[], own: number) =>
   });
 
 describe("warnings before the last step", () => {
-  test("stepsLeftNotice picks the 10-step and 3-step lines only at those points", () => {
-    expect(stepsLeftNotice(70, 80)).toBe(STEPS_LEFT_10_NOTICE);
-    expect(stepsLeftNotice(77, 80)).toBe(STEPS_LEFT_3_NOTICE);
-    expect([69, 71, 76, 78, 79, 80].map((s) => stepsLeftNotice(s, 80))).toEqual(
-      [undefined, undefined, undefined, undefined, undefined, undefined],
-    );
-  });
-
-  test("a short run gets only the 3-step line, a tiny run none", () => {
-    expect(stepsLeftNotice(2, 12)).toBeUndefined();
-    expect(stepsLeftNotice(9, 12)).toBe(STEPS_LEFT_3_NOTICE);
-    expect(stepsLeftNotice(5, 15)).toBe(STEPS_LEFT_10_NOTICE);
-    expect(stepsLeftNotice(4, 14)).toBeUndefined();
-    expect([1, 2, 3].map((s) => stepsLeftNotice(s, 3))).toEqual([
+  test("stepNotice picks the 10-step and 3-step lines only at those points", () => {
+    expect(stepNotice(70, 80)).toBe(STEPS_LEFT_10_NOTICE);
+    expect(stepNotice(77, 80)).toBe(STEPS_LEFT_3_NOTICE);
+    expect([69, 71, 76, 78, 79, 80].map((s) => stepNotice(s, 80))).toEqual([
+      undefined,
+      undefined,
+      undefined,
       undefined,
       undefined,
       undefined,
     ]);
-    expect(stepsLeftNotice(1, 4)).toBe(STEPS_LEFT_3_NOTICE);
+  });
+
+  test("a short run gets only the 3-step line, a tiny run none", () => {
+    expect(stepNotice(2, 12)).toBeUndefined();
+    expect(stepNotice(9, 12)).toBe(STEPS_LEFT_3_NOTICE);
+    expect(stepNotice(5, 15)).toBe(STEPS_LEFT_10_NOTICE);
+    expect(stepNotice(4, 14)).toBeUndefined();
+    expect([1, 2, 3].map((s) => stepNotice(s, 3))).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(stepNotice(1, 4)).toBe(STEPS_LEFT_3_NOTICE);
   });
 
   test("the warned call carries the notice once, other calls none, and a retry of the same step is not a new step", async () => {
@@ -451,12 +458,15 @@ describe("warnings before the last step", () => {
       carried[step] = warningsIn(await callAt(step), step);
     // Step 1's prompt is [user] with 0 assistants; own messages are 1 + (step - 1).
     for (let step = 1; step <= 19; step++) {
+      // 50% of 20 is step 10, which is also 10 steps left: only the 10-step line.
       const expected =
         step === 10
           ? [STEPS_LEFT_10_NOTICE]
-          : step === 17
-            ? [STEPS_LEFT_3_NOTICE]
-            : [];
+          : step === 15
+            ? [CHECKPOINT_THREE_QUARTERS_NOTICE]
+            : step === 17
+              ? [STEPS_LEFT_3_NOTICE]
+              : [];
       expect(carried[step]).toEqual(expected);
     }
     // The warned step asked again with the same prompt: still one notice, not two.
@@ -474,18 +484,21 @@ describe("warnings before the last step", () => {
     const noticed: number[] = [];
     for (let step = 1; step <= 23; step++)
       if (warningsIn(await callAt(step), step).length > 0) noticed.push(step);
-    expect(noticed).toEqual([14, 21]);
+    // Checkpoints at 12 (half of 24) and 18 (three quarters), the lines at 14 and 21.
+    expect(noticed).toEqual([12, 14, 18, 21]);
+    expect(warningsIn(await callAt(12), 12)).toEqual([CHECKPOINT_HALF_NOTICE]);
     expect(warningsIn(await callAt(14), 14)).toEqual([STEPS_LEFT_10_NOTICE]);
     expect(warningsIn(await callAt(21), 21)).toEqual([STEPS_LEFT_3_NOTICE]);
   });
 
   test("an extended run is warned against its extended limit", async () => {
-    // lastStep = 20 + 5 = 25: the lines come at 15 and 22, not at 10 and 17.
+    // lastStep = 20 + 5 = 25: the lines come at 15 and 22, not at 10 and 17, and the checkpoints at
+    // 12 and 18.
     const { callAt } = recording({ extension: 5 }, 20);
     const noticed: number[] = [];
     for (let step = 1; step <= 24; step++)
       if (warningsIn(await callAt(step), step).length > 0) noticed.push(step);
-    expect(noticed).toEqual([15, 22]);
+    expect(noticed).toEqual([12, 15, 18, 22]);
   });
 
   test("a whole turn the host carries on counts steps across its runs", async () => {
@@ -505,8 +518,9 @@ describe("warnings before the last step", () => {
       const prompt = await second.callAt(step);
       if (warningsIn(prompt, step).length > 0) noticed.push(step);
     }
-    // 10 steps left at step 10 and 3 left at step 17 (not reached here), never at the run's own count.
-    expect(noticed).toEqual([10]);
+    // 10 steps left at step 10, three quarters at step 15, and 3 left at step 17 (not reached here),
+    // never at the run's own count.
+    expect(noticed).toEqual([10, 15]);
   });
 
   test("a nudge on the warned step does not repeat the warning", async () => {
@@ -595,5 +609,52 @@ describe("warnings before the last step", () => {
     expect((prompts[1] as Message[]).length).toBeGreaterThan(
       (prompts[0] as Message[]).length,
     );
+  });
+});
+
+describe("checkpoints halfway and three quarters through a run", () => {
+  test("come on the step at half and at three quarters of the last step, rounded down, and no other", () => {
+    expect(stepNotice(40, 80)).toBe(CHECKPOINT_HALF_NOTICE);
+    expect(stepNotice(60, 80)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    const noticed = Array.from({ length: 79 }, (_, i) => i + 1).filter(
+      (step) => stepNotice(step, 80) !== undefined,
+    );
+    expect(noticed).toEqual([40, 60, 70, 77]);
+    // 15 steps: half is 7.5 and three quarters 11.25, so steps 7 and 11.
+    expect(stepNotice(7, 15)).toBe(CHECKPOINT_HALF_NOTICE);
+    expect(stepNotice(11, 15)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    expect([6, 8, 10].map((step) => stepNotice(step, 15))).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  test("a checkpoint on a step that also has steps left gives only the steps-left line", () => {
+    // 20: half is step 10, which is also 10 left.
+    expect(stepNotice(10, 20)).toBe(STEPS_LEFT_10_NOTICE);
+    expect(stepNotice(15, 20)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    // 40: three quarters is step 30, which is also 10 left.
+    expect(stepNotice(20, 40)).toBe(CHECKPOINT_HALF_NOTICE);
+    expect(stepNotice(30, 40)).toBe(STEPS_LEFT_10_NOTICE);
+  });
+
+  test("a run of fewer than 15 steps gets no checkpoint", () => {
+    const noticed = Array.from({ length: 13 }, (_, i) => i + 1).flatMap(
+      (step) => {
+        const notice = stepNotice(step, 14);
+        return notice ? [[step, notice]] : [];
+      },
+    );
+    expect(noticed).toEqual([[11, STEPS_LEFT_3_NOTICE]]);
+  });
+
+  test("a retry of the checkpoint step carries it once", async () => {
+    const { callAt } = recording({}, 80);
+    // Step 1 fixes where the run starts.
+    await callAt(1);
+    expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
+    expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
+    expect(warningsIn(await callAt(41), 41)).toEqual([]);
   });
 });

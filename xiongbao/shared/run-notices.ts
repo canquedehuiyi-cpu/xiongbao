@@ -37,6 +37,24 @@ export const STEPS_LEFT_3_NOTICE =
   "3 steps left in this run. Hand in now, or answer with the result and what is missing.";
 
 /**
+ * Sent on that one call only when a run reaches half of its steps (`step === floor(lastStep / 2)`,
+ * and only when the run's limit is at least 15 steps). Runs that ran away had long since met their
+ * task and kept polishing against a bar they set themselves; the 10-step line came too late to stop
+ * them. This asks for the check against the task's own criteria while there is room to deliver.
+ * Never written into the conversation.
+ */
+export const CHECKPOINT_HALF_NOTICE =
+  "Halfway through this run's steps. Check the task's acceptance criteria item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.";
+
+/**
+ * Sent on that one call only when a run reaches three quarters of its steps
+ * (`step === floor(lastStep * 3 / 4)`, limit at least 15), for the same reason as the halfway one.
+ * Never written into the conversation.
+ */
+export const CHECKPOINT_THREE_QUARTERS_NOTICE =
+  "Three quarters of this run's steps are used. If the acceptance criteria are met, deliver now and list what is still imperfect; if not, do only what the criteria require.";
+
+/**
  * Sent when a run's answer ends on a promise of work it did not do: "I'll fetch the rest now", and
  * no call after it. `promise` is the model's own sentence, quoted back as it wrote it.
  */

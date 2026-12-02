@@ -5,6 +5,8 @@ import {
 } from "@copilotkit/runtime/v2";
 import { openParts } from "@xiongbao/shared/routine-checklist";
 import {
+  CHECKPOINT_HALF_NOTICE,
+  CHECKPOINT_THREE_QUARTERS_NOTICE,
   COMMAND_TOOL,
   LAST_STEP_NOTICE,
   type MadeCall,
@@ -145,19 +147,36 @@ export function unattendedLastStep(parts: number, maxSteps: number): number {
 }
 
 /**
- * The warning a step earns before the run's last step: with 10 steps left (only for a run whose
- * limit is at least 15), or with 3 left (only for a limit of at least 4). Decided by the step's
- * number alone, so a retry of the same step carries the same one notice and no other step does.
+ * The one warning a step earns before the run's last step, or none.
+ *
+ * Steps left: with 10 left (only for a run whose limit is at least 15), or with 3 left (only for a
+ * limit of at least 4). Checkpoints: at half and at three quarters of the limit, rounded down
+ * (`floor(lastStep / 2)`, `floor(lastStep * 3 / 4)`: 40 and 60 of 80, 7 and 11 of 15), only for a
+ * limit of at least 15; a shorter run has its 3-step line close enough. A checkpoint that falls on
+ * a steps-left step gives way to it, the later-stage line (20 steps: half is step 10, also 10 left).
+ *
+ * Decided by the step's number alone, so a retry of the same step carries the same one notice and no
+ * other step does.
  */
-export function stepsLeftNotice(
-  step: number,
-  lastStep: number,
-): string | undefined {
+export function stepNotice(step: number, lastStep: number): string | undefined {
   const left = lastStep - step;
   if (left === 10 && lastStep >= 15) return STEPS_LEFT_10_NOTICE;
   if (left === 3 && lastStep >= 4) return STEPS_LEFT_3_NOTICE;
+  if (lastStep < CHECKPOINT_LEAST_STEPS) return undefined;
+  if (step === Math.floor(lastStep / 2)) return CHECKPOINT_HALF_NOTICE;
+  if (step === Math.floor((lastStep * 3) / 4))
+    return CHECKPOINT_THREE_QUARTERS_NOTICE;
   return undefined;
 }
+
+/**
+ * The least step limit a run gets its halfway and three-quarters checkpoints at.
+ *
+ * The checkpoints are fractions of the run's whole limit, its extension included, as the
+ * steps-left lines are: a person's run of 40 steps with 40 more has its halfway point on step 40,
+ * the last step of its first budget.
+ */
+const CHECKPOINT_LEAST_STEPS = 15;
 
 function turnsIn(prompt: Prompt): number {
   return prompt.filter((message) => message.role === "assistant").length;
@@ -401,7 +420,7 @@ export function answersOnLastStep(
       : {
           last: false,
           call: options,
-          sent: warned(options, stepsLeftNotice(step, lastStep)),
+          sent: warned(options, stepNotice(step, lastStep)),
         };
   };
 
