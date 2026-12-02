@@ -76,3 +76,19 @@ test("499 字的 rerun 照常进入证据门", async () => {
   const text = await call({ items: [item], rerun: ["x".repeat(499)] });
   expect(text.startsWith("Refused.")).toBe(false);
 });
+
+test("正好 500 字的 rerun、check 照常进入证据门，501 字被拒并报 501", async () => {
+  const ok = "x".repeat(500);
+  const over = "x".repeat(501);
+  expect(
+    (await call({ items: [item], rerun: [ok], checks: [ok] })).startsWith(
+      "Refused.",
+    ),
+  ).toBe(false);
+  expect(await call({ items: [item], rerun: [over] })).toBe(
+    "Refused. rerun 第 1 条有 501 字，超过 500 字：把命令写进工作区里的脚本文件，rerun 里写「bash 脚本路径」。",
+  );
+  expect(await call({ items: [item], checks: [over] })).toBe(
+    "Refused. checks 第 1 条有 501 字，超过 500 字：拆成几条短的，每条一件事。",
+  );
+});
