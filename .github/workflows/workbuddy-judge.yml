@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Require returns_ref
+        # 检出之前 xiongbao/ 还不存在，默认工作目录用不了。
+        working-directory: ${{ github.workspace }}
         env:
           RETURNS_REF: ${{ inputs.returns_ref }}
         run: |
