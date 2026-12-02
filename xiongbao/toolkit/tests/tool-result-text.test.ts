@@ -102,7 +102,8 @@ function configuration(
   return {
     model: planner(prompts) as never,
     prompt: "Plan.",
-    maxSteps: 4,
+    // Room enough that no step is warned about the budget: the fake model counts user messages.
+    maxSteps: 6,
     tools: [
       {
         name: "plan",

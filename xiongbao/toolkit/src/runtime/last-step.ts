@@ -14,6 +14,8 @@ import {
   promiseNudge,
   readPlan,
   STEP_LIMIT_EVENT,
+  STEPS_LEFT_3_NOTICE,
+  STEPS_LEFT_10_NOTICE,
   type StepLimitPayload,
   UPDATE_PLAN_TOOL,
   unverifiedChanges,
@@ -140,6 +142,21 @@ export function unattendedLastStep(parts: number, maxSteps: number): number {
     maxSteps,
     UNATTENDED_STEPS.base + UNATTENDED_STEPS.perPart * parts,
   );
+}
+
+/**
+ * The warning a step earns before the run's last step: with 10 steps left (only for a run whose
+ * limit is at least 15), or with 3 left (only for a limit of at least 4). Decided by the step's
+ * number alone, so a retry of the same step carries the same one notice and no other step does.
+ */
+export function stepsLeftNotice(
+  step: number,
+  lastStep: number,
+): string | undefined {
+  const left = lastStep - step;
+  if (left === 10 && lastStep >= 15) return STEPS_LEFT_10_NOTICE;
+  if (left === 3 && lastStep >= 4) return STEPS_LEFT_3_NOTICE;
+  return undefined;
 }
 
 function turnsIn(prompt: Prompt): number {
@@ -343,7 +360,14 @@ export function answersOnLastStep(
       ? Math.floor(run.extension)
       : 0;
 
-  /** The call for this step, and whether it is the run's last. */
+  const warned = (call: CallOptions, notice: string | undefined) =>
+    notice ? { ...call, prompt: told(call.prompt, notice) } : call;
+
+  /**
+   * The call for this step, and whether it is the run's last. `sent` is the call the model is
+   * given when that is not `call`: the same step with its warning told to it. Everything that reads
+   * the prompt for the run's own sake (nudges, plans) reads `call`, which has no warning in it.
+   */
   const forStep = (asked: CallOptions) => {
     // Earlier turns' thinking, put back before anything reads the prompt. See `RunSteps.reasoning`.
     const options = steps.reasoning?.size
@@ -367,13 +391,18 @@ export function answersOnLastStep(
     return step >= lastStep
       ? {
           last: true,
+          sent: undefined,
           call: {
             ...options,
             prompt: told(options.prompt, LAST_STEP_NOTICE),
             toolChoice: { type: "none" as const },
           },
         }
-      : { last: false, call: options };
+      : {
+          last: false,
+          call: options,
+          sent: warned(options, stepsLeftNotice(step, lastStep)),
+        };
   };
 
   /**
@@ -459,14 +488,17 @@ export function answersOnLastStep(
   });
 
   const doStream = async (options: CallOptions): Promise<StreamResult> => {
-    const { last, call } = forStep(options);
+    const { last, call, sent } = forStep(options);
     if (!last && turnEnded(call.prompt, call.tools ?? []))
       return { stream: endedStream(older) };
-    const result = await inner.doStream(call);
+    const result = await inner.doStream(sent ?? call);
     if (last) {
       return { ...result, stream: heard(result.stream) };
     }
-    return { ...result, stream: heldToItsWord(result.stream, call) };
+    return {
+      ...result,
+      stream: heldToItsWord(result.stream, call, sent ?? call),
+    };
   };
 
   /** The last step's stream, as it is, with what it says kept for the run. */
@@ -490,9 +522,10 @@ export function answersOnLastStep(
   const heldToItsWord = (
     stream: ReadableStream<Part>,
     call: CallOptions,
+    sent: CallOptions,
   ): ReadableStream<Part> => {
     let reader = stream.getReader();
-    let current = call;
+    let current = sent;
     let asked = 0;
     let text = "";
     let called = false;
@@ -573,12 +606,12 @@ ${part.delta.trimStart()}`;
   };
 
   const doGenerate = async (options: CallOptions): Promise<GenerateResult> => {
-    const { last, call } = forStep(options);
+    const { last, call, sent } = forStep(options);
     if (!last && turnEnded(call.prompt, call.tools ?? []))
       return endedGeneration(older);
-    let result = await inner.doGenerate(call);
+    let result = await inner.doGenerate(sent ?? call);
     if (last) return result;
-    let current = call;
+    let current = sent ?? call;
     let seen = 0;
     for (;;) {
       const text = result.content
