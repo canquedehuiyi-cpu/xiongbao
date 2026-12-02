@@ -6,7 +6,7 @@
 
 - **目的**：去掉模型差距，三方用同一个模型做同一批题，找出熊宝的短板并排改进顺序。
 - **模型**：统一用 DeepSeek `deepseek-v4-flash`。
-  - WorkBuddy 侧日志里的模型名是 `custom-local:deepseek-flash`（用户自建的自定义模型）。它是否就是 `deepseek-v4-flash` **待用户在 WorkBuddy 设置里确认**；若不是，WorkBuddy 一列只能作参考。
+  - WorkBuddy 侧日志里的模型名是 `custom-local:deepseek-flash`，这是用户自建的自定义模型。用户已确认（2026-12-02）它指向的就是 DeepSeek `deepseek-v4-flash`，三方模型一致。
 - **题目**：12 道能力题，分办公、数据、调研、对比、写文档、改代码、重构、修构建、Excel/Word/演示文稿交付、重复踩坑。熊宝和 Codex 另有一道 webform 题，WorkBuddy 没有这道。判分规则三方相同（`scripts/e2e/employee-eval/` 下的检查器）。
 - **熊宝、Codex**：GitHub Actions `model-e2e.yml`（main b50fe2a，Linux），每题 3 次，取中位数。
   - 非交付题 3 次：46831175950、46835356865、46839792327。
@@ -139,7 +139,6 @@
 ## 6. 局限
 
 - WorkBuddy 每题只有 1 次样本；熊宝和 Codex 各 3 次。
-- WorkBuddy 的模型名待确认（见第 1 节）。
 - WorkBuddy 的墙钟来自另一台机器，只作参考。
 - WorkBuddy 的重复踩坑题第二遍不在同一会话，判分报告第一行写成了「同一个会话」，以回收表的「非同一会话」为准。
 - 题目都能做对，本轮没测出「做不对」的差距；要拉开通过率，需要更难的题。
