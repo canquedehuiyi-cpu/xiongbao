@@ -204,7 +204,9 @@ async function stream(options: {
             event.type === EventType.TOOL_CALL_RESULT &&
             ++results === options.abortAfterResults
           )
-            setTimeout(() => agent.abortRun(), 0);
+            // 收到交付结果当场就停：交付后下一步不再问模型，这一段几乎立刻结束。以前用 setTimeout(0) 停，
+            // 靠的是审批中间件每个事件都等一轮定时器才赶在 RUN_FINISHED 前面；中间件不再拖慢之后就赶不上了。
+            agent.abortRun();
         },
       },
     )
