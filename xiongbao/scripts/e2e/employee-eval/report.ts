@@ -3,7 +3,7 @@
  * 的检查项。写到 `<结果目录>/report.md`，在 GitHub Actions 里同时追加到 `$GITHUB_STEP_SUMMARY`。
  *
  * 用法：bun scripts/e2e/employee-eval/report.ts <结果目录>
- * 目录里有哪几份（xiongbao.json、xiongbao-chat.json、xiongbao-group.json、codex.json、smoke.json、smoke-chat.json）就合哪几份，缺的
+ * 目录里有哪几份（xiongbao.json、xiongbao-chat.json、xiongbao-group.json、codex.json、workbuddy.json、smoke.json、smoke-chat.json）就合哪几份，缺的
  * 那一侧在表里显示「—」。有单聊路径的结果（`-chat`）时，五道题的表里看板和单聊并排，另出一张两条路径的验收对比表
  * （通过率、token、步数、墙钟、中途停、计划、子代理），Codex 的对照列照旧。
  */
@@ -50,6 +50,11 @@ const tokens = (record: EvalRecord | undefined) =>
   record?.tokens?.total == null
     ? DASH
     : record.tokens.total.toLocaleString("en-US");
+/** 倍数格：任一边缺值或对方是 0 显示「—」，否则「N.N×」。 */
+export function ratioCell(ours: number | null, theirs: number | null): string {
+  if (ours == null || theirs == null || theirs === 0) return DASH;
+  return `${(ours / theirs).toFixed(1)}×`;
+}
 const verdict = (record: EvalRecord | undefined) =>
   !record
     ? DASH
@@ -776,14 +781,18 @@ function header(results: EvalResults[]): string[] {
     const name =
       side.side === "codex"
         ? "Codex"
-        : side.suite === "smoke"
-          ? `熊宝（能力冒烟${named ? `，${named}` : ""}）`
-          : `熊宝员工${named ? `（${named}）` : ""}`;
+        : side.side === "workbuddy"
+          ? "WorkBuddy"
+          : side.suite === "smoke"
+            ? `熊宝（能力冒烟${named ? `，${named}` : ""}）`
+            : `熊宝员工${named ? `（${named}）` : ""}`;
     lines.push(
       `- **${name}**：${side.provider} / \`${side.model}\`${side.baseUrl ? `（${side.baseUrl}）` : ""}；${side.runner}${side.mock ? "；⚠️ 本机假模型，结果不代表能力" : ""}`,
     );
     for (const note of side.notes) lines.push(`  - ${note}`);
   }
+  if (results.some((side) => side.side === "workbuddy"))
+    lines.push("- WorkBuddy：人工手跑，每题 1 次");
   // 三方对照：熊宝侧换了模型（workflow 输入 xiongbao_model）时，在这里写明两侧各用什么。
   const codexSide = results.find((side) => side.side === "codex");
   const swapped = results.find(
@@ -814,6 +823,7 @@ export function renderReport(results: EvalResults[]): string {
   const chat = taskSide("chat");
   const groupSide = taskSide("group");
   const codex = results.find((side) => side.side === "codex");
+  const workbuddy = results.find((side) => side.side === "workbuddy");
   const smokes = results.filter((side) => side.suite === "smoke");
   /*
    * 熊宝侧的列：只有看板路径（或什么都没有）时和原来一样叫「熊宝」；有单聊路径的结果就看板、单聊各一列。
@@ -854,24 +864,33 @@ export function renderReport(results: EvalResults[]): string {
           "题目",
           ...mineSides.map((mine) => mine.label),
           "Codex",
+          ...(workbuddy ? ["WorkBuddy"] : []),
           ...mineSides.map((mine) => `${mine.label}墙钟`),
           "Codex 墙钟",
+          ...(workbuddy ? ["WorkBuddy 墙钟"] : []),
           ...mineSides.map((mine) => `${mine.label} token`),
           "Codex token",
+          ...(workbuddy ? ["WorkBuddy token"] : []),
           ...mineSides.map((mine) => `${mine.label}步数`),
           "Codex 步数",
         ],
         tasks.map((task) => {
           const mine = mineSides.map((side) => find(side.results, task));
           const theirs = find(codex, task);
+          const manual = find(workbuddy, task);
           return [
             `${TASK_TITLES[task]}（${task}）`,
             ...mine.map(marked),
             marked(theirs),
+            ...(workbuddy ? [marked(manual)] : []),
             ...mine.map((record) => (record ? seconds(record.wallMs) : DASH)),
             theirs ? seconds(theirs.wallMs) : DASH,
+            ...(workbuddy
+              ? [manual && !manual.wallUnknown ? seconds(manual.wallMs) : DASH]
+              : []),
             ...mine.map(tokens),
             tokens(theirs),
+            ...(workbuddy ? [tokens(manual)] : []),
             ...mine.map((record) => count(record?.steps)),
             count(theirs?.steps),
           ];
@@ -1465,9 +1484,11 @@ export function renderReport(results: EvalResults[]): string {
       const name =
         side.side === "codex"
           ? "Codex"
-          : pathOfRecord(record, side) === "board"
-            ? "熊宝"
-            : `熊宝（${PATH_LABEL[pathOfRecord(record, side)]}）`;
+          : side.side === "workbuddy"
+            ? "WorkBuddy"
+            : pathOfRecord(record, side) === "board"
+              ? "熊宝"
+              : `熊宝（${PATH_LABEL[pathOfRecord(record, side)]}）`;
       out.push(
         `**${name} · ${record.title}**${record.error ? `（${record.error}）` : ""}`,
         "",
@@ -1491,6 +1512,7 @@ if (import.meta.main) {
     "xiongbao-chat.json",
     "xiongbao-group.json",
     "codex.json",
+    "workbuddy.json",
     "smoke.json",
     "smoke-chat.json",
   ]
@@ -1499,7 +1521,7 @@ if (import.meta.main) {
     .map((path) => JSON.parse(readFileSync(path, "utf8")) as EvalResults);
   if (!results.length) {
     console.error(
-      `${dir} 里没有评测结果（xiongbao.json / xiongbao-chat.json / xiongbao-group.json / codex.json / smoke.json / smoke-chat.json）`,
+      `${dir} 里没有评测结果（xiongbao.json / xiongbao-chat.json / xiongbao-group.json / codex.json / workbuddy.json / smoke.json / smoke-chat.json）`,
     );
     process.exit(1);
   }
