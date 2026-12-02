@@ -355,7 +355,7 @@ jobs:
 
   employee-eval-codex:
     name: 对标评测 · Codex
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && contains(fromJSON('["employee-eval","all"]'), inputs.suite) && !contains(inputs.tasks, 'deliv')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && contains(fromJSON('["employee-eval","all"]'), inputs.suite)
     runs-on: ubuntu-latest
     environment: model-e2e
     timeout-minutes: 120
@@ -373,6 +373,15 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/codex" --no-save --no-audit --no-fund --ignore-scripts @openai/codex@0.166.0
           "$RUNNER_TEMP/codex/node_modules/.bin/codex" --version
+      # Excel、Word、PPT 三道交付题的判分只读本地文件（python 库），Codex 侧也做；只在点了交付题时装（不装网页题的 Chromium）。
+      - name: Install the deliverables checkers (python office libraries, LibreOffice)
+        if: contains(inputs.tasks, 'deliv')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-pip libreoffice-calc libreoffice-writer libreoffice-impress fonts-noto-cjk
+          sudo python3 -m pip install --break-system-packages python-pptx python-docx openpyxl pillow
+          python3 -I -c "import pptx, docx, openpyxl, PIL"
+          soffice --version
       # 同熊宝侧：记下比作业超时（120 分钟）早的截止时间，来不及做完一对的就不做。Codex 每对只做两次（没有同种子对照），
       # 典型每对约 6 到 10 分钟，六对约 36 到 60 分钟，在 105 分钟截止内；跑得慢时靠截止时间跳过剩下的对。
       - name: Record the wall-clock deadline for repeat pairs
