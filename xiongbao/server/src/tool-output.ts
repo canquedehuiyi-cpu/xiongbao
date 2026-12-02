@@ -20,6 +20,13 @@
  * （这一次写没有对话可以问，要问的写入直接放弃）。写不进去（没有电脑、策略不让写、项目只读）就退回截断，
  * 并说明没存成，员工知道这份输出不完整，可以换个更窄的命令。
  */
+import { createHash } from "node:crypto";
+import { posix } from "node:path";
+import {
+  FOLD_KEEP_STEPS,
+  FOLD_MIN_CHARS,
+} from "@xiongbao/toolkit/runtime/turn-folding";
+import { writtenByCommand } from "../../shared/verify";
 import { testsPassedHintOn } from "./agents/step-hints";
 import { outsideApprovalContext } from "./approvals/types";
 import type { ComputerSeat } from "./computer/computer-key";
@@ -457,5 +464,225 @@ export async function shrinkFileRead<
     ...result,
     text: shown.text,
     outputNote: `这个文件有 ${result.bytes} 字节、共 ${linesIn(result.text)} 行，这里只给了开头和结尾。要看中间，用 computer_read_file 读 ${result.path}${where}，offset 和 limit 按行段读；要找什么，用 computer_grep 搜索。`,
+  };
+}
+
+/*
+ * 第一次踩坑提速（spec 2026-12-02-first-run-pitfall-design）：重复踩坑题的第一遍里，一次列整个工作区约 18k 字、
+ * 同一个文件整份读两遍，都进了历史，之后每一步再发一遍。下面两处只改发给模型（也是活动面板显示）的结果，不动文件。
+ */
+
+/** `computer_list_files` 的结果（按发给模型的 JSON 算，连同说明）超过这么多字符时，只留前面一段。 */
+export const LIST_INLINE_CHARS = 4_000;
+
+/** 列表里排在最后的目录：版本库和依赖，几乎从来不是要找的东西，却最占地方。 */
+const BURIED_DIR = /^(?:\.git|node_modules)$/;
+
+/** 截之前的排序键：先浅后深，`.git`、`node_modules` 底下（含它们自己）一律放最后；同一档保持原来的顺序。 */
+function listRank(entry: unknown): [number, number] {
+  const path =
+    typeof entry === "object" &&
+    entry !== null &&
+    typeof (entry as { path?: unknown }).path === "string"
+      ? (entry as { path: string }).path
+      : String(entry);
+  // 配对的 Windows 电脑答的路径用 `\`。
+  const parts = samePath(path).split(/[\\/]/);
+  return [parts.some((part) => BURIED_DIR.test(part)) ? 1 : 0, parts.length];
+}
+
+/**
+ * `computer_list_files` 的结果超过 {@link LIST_INLINE_CHARS}：先按 {@link listRank} 排（工作区的列表是深度优先、
+ * 按读目录的顺序，`.git/objects` 常常排在最前），再留下放得进上限的前几条（至少一条），`truncated` 记上。
+ * 末尾加一条字符串「…另有 N 条未列出（已截断）」，活动面板按条目显示，截断在那里也看得见；`outputNote` 说共多少条、
+ * 换更具体的路径再列。没超过的原样给（同一个对象）。
+ */
+export function shrinkFileList<
+  T extends { path: string; entries: unknown[]; truncated: boolean },
+>(result: T): T & { total?: number; outputNote?: string } {
+  if (JSON.stringify(result).length <= LIST_INLINE_CHARS) return result;
+  const total = result.entries.length;
+  // 电脑那边已经截过（`truncated`），实际比这还多。
+  const unit = result.truncated ? "多条" : "条";
+  const marker = (kept: number) =>
+    `…另有 ${total - kept} ${unit}未列出（已截断）`;
+  const note = (kept: number) =>
+    `共${result.truncated ? "至少" : ""} ${total} 条，这里先浅后深（.git、node_modules 排在最后）列出了前 ${kept} 条，其余已截断。请换一个更具体的路径（path，如其中一个子目录）再列，或按文件名模式查找（如有 computer_glob）。`;
+  const sorted = result.entries
+    .map((entry, index) => ({ entry, index, rank: listRank(entry) }))
+    .sort(
+      (a, b) =>
+        a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.index - b.index,
+    )
+    .map(({ entry }) => entry);
+  // 外壳按最长的写法算（说明和末尾那条里的数字取 `total` 的位数）；末尾那条一直在，每留一条就多一条和一个逗号。
+  let used = JSON.stringify({
+    ...result,
+    entries: [marker(0)],
+    truncated: true,
+    total,
+    outputNote: note(total),
+  }).length;
+  let kept = 0;
+  for (const entry of sorted) {
+    const size = JSON.stringify(entry).length + 1;
+    if (kept > 0 && used + size > LIST_INLINE_CHARS) break;
+    used += size;
+    kept += 1;
+  }
+  return {
+    ...result,
+    entries: [...sorted.slice(0, kept), marker(kept)],
+    truncated: true,
+    total,
+    outputNote: note(kept),
+  };
+}
+
+/**
+ * 本轮已经整份读过、内容没变时代替内容回传的那份结果。提示放在 `text` 里：活动面板显示的就是 `text`
+ * （`app/src/lib/computers/activity.ts` 的 `outputOf`），不放会显示成空文件。`unchanged` 标明这不是文件内容。
+ */
+export type RepeatedRead = {
+  unchanged: true;
+  path: string;
+  bytes: number;
+  lines: number;
+  text: string;
+};
+
+/**
+ * 一轮（一次 run）里的整份读记账（第一次踩坑提速）。由 `computer/headless-tools.ts` 每建一套工具（每一轮）建一个，
+ * 读文件、写文件、改文件、跑命令都报给它；轮次结束就随工具一起丢掉，不存库。
+ *
+ * 这些都满足时才把再一次整读换成短提示：
+ *  - 本轮之前整份（不带 offset/limit）读过同一个 root 下的同一个路径，而且那次电脑没截（`truncated` 的不记账）；
+ *  - 上次的内容还在模型眼前：一轮之内的折叠（`toolkit/src/runtime/turn-folding.ts`）会把最近
+ *    `FOLD_KEEP_STEPS` 步以外、不短于 `FOLD_MIN_CHARS` 的工具结果折成摘要。所以要么上次的结果短到不会被折，要么上次在
+ *    最近 `FOLD_KEEP_STEPS` 步以内：再读在第 s 步、上次在第 r 步，要 s − r < FOLD_KEEP_STEPS。这和折叠正好对齐：
+ *    短提示是在下一次模型调用（前缀里有 s + 1 步）才被读到的，那时折叠留下的正是第 s + 1 − FOLD_KEEP_STEPS 步及以后的结果。
+ *    不知道第几步时只认「短到不会被折」；
+ *  - 之后没有写文件、改文件写过它，也没有命令看得出写过它（`shared/verify.ts` 的 `writtenByCommand`）；
+ *  - 这次读到的内容和上次一模一样（sha256）。脚本、子代理、本地应用改了文件，命令里看不出，靠这一条兜住；
+ *  - 同一步里没有不是只读的调用（`stepWrites`）：只读的调用比同一步的写先开始，读到的可能是改之前的。
+ * 回了短提示不更新记录：内容最后一次真正发给模型的还是上次那一步。
+ */
+export type ReadLedger = {
+  wholeRead<
+    T extends {
+      path: string;
+      text: string;
+      bytes: number;
+      truncated?: boolean;
+    },
+  >(
+    result: T,
+    asked: {
+      path: string;
+      root?: string | undefined;
+      offset?: number | undefined;
+      limit?: number | undefined;
+    },
+    context?: {
+      /** 这次调用在第几步（从 0 数，带工具调用的 assistant 消息）；不知道就不给。 */
+      step?: number | undefined;
+      stepWrites?: boolean;
+    },
+  ): (T & { unchanged?: undefined }) | RepeatedRead;
+  /** 写文件、改文件工具写了这个路径（工作区里的）。 */
+  wrote(path: string): void;
+  /** 跑了一条命令：看得出它写了哪些文件，就忘掉这些文件的记录。 */
+  ran(command: string): void;
+};
+
+/** 路径的同一种写法：去掉开头的 `./`，合并多余的 `/` 和 `..`。 */
+function samePath(path: string): string {
+  return posix
+    .normalize(path.trim())
+    .replace(/^(\.\/)+/, "")
+    .replace(/\/$/, "");
+}
+
+const digestOf = (text: string) =>
+  createHash("sha256").update(text).digest("hex");
+
+export function createReadLedger(): ReadLedger {
+  /** `root` + 路径 → 上次整读的内容摘要、行数、在第几步、发给模型时约多少字。 */
+  const reads = new Map<
+    string,
+    {
+      path: string;
+      digest: string;
+      step: number | undefined;
+      chars: number;
+    }
+  >();
+  const keyOf = (root: string | undefined, path: string) =>
+    `${root ?? ""}\u0000${samePath(path)}`;
+  /** 忘掉和 `target` 指同一个文件的记录：一样，或一个是另一个的结尾（命令里常先 `cd` 再写相对路径）。 */
+  const forget = (target: string) => {
+    const written = samePath(target);
+    if (!written) return;
+    for (const [key, read] of reads)
+      if (
+        read.path === written ||
+        read.path.endsWith(`/${written}`) ||
+        written.endsWith(`/${read.path}`)
+      )
+        reads.delete(key);
+  };
+  return {
+    wholeRead<T extends Parameters<ReadLedger["wholeRead"]>[0]>(
+      result: T,
+      asked: Parameters<ReadLedger["wholeRead"]>[1],
+      context: Parameters<ReadLedger["wholeRead"]>[2] = {},
+    ) {
+      // 没有 `unchanged` 的就是原来的读结果。
+      const asIs = result as T & { unchanged?: undefined };
+      if (asked.offset !== undefined || asked.limit !== undefined) return asIs;
+      const key = keyOf(asked.root, asked.path);
+      // 电脑那边就截过：模型没见过全文，不记账，也不认旧账。
+      if (result.truncated) {
+        reads.delete(key);
+        return asIs;
+      }
+      const digest = digestOf(result.text);
+      const before = reads.get(key);
+      const { step } = context;
+      const inView =
+        before !== undefined &&
+        (before.chars < FOLD_MIN_CHARS ||
+          (before.step !== undefined &&
+            step !== undefined &&
+            step - before.step < FOLD_KEEP_STEPS));
+      if (before && inView && before.digest === digest && !context.stepWrites) {
+        const lines =
+          "totalLines" in result && typeof result.totalLines === "number"
+            ? result.totalLines
+            : linesIn(result.text);
+        const where = asked.root ? `（root 同样填 ${asked.root}）` : "";
+        return {
+          unchanged: true,
+          path: result.path,
+          bytes: result.bytes,
+          lines,
+          text: `[这个文件本轮前几步已经读过（没带行段），之后没有改动，内容和上次一样（共 ${lines} 行），这里不再重发。要看其中一段，用 computer_read_file 读 ${result.path}${where}，带 offset 和 limit 按行段读。]`,
+        };
+      }
+      reads.set(key, {
+        path: samePath(asked.path),
+        digest,
+        step,
+        // 上限：回传前还可能被 `shrinkFileRead` 收短，只会更短。
+        chars: JSON.stringify({ ok: true, ...result }).length,
+      });
+      return asIs;
+    },
+    wrote(path) {
+      forget(path);
+    },
+    ran(command) {
+      for (const target of writtenByCommand(command)) forget(target);
+    },
   };
 }

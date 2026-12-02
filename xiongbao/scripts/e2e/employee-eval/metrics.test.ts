@@ -119,6 +119,41 @@ test("an edit with no check after it, and an unfinished plan, read as no", () =>
   ]).toEqual(["no", "no", "no", "no"]);
 });
 
+test("a report written after a passing check is not a change: verified stays yes", () => {
+  // 与运行时 `shared/verify.ts` 的 `unverifiedChanges` 同一条规则：写文字文件（.md 等）不算改动。
+  const verifiedThenReport = [
+    ...call("1", "computer_edit_file", {
+      path: "src/table.ts",
+      old_string: "a",
+      new_string: "b",
+    }),
+    ...call("2", "computer_run_command", {
+      command: "bun install && bun run build && bun test",
+    }),
+    ...call("3", "computer_write_file", {
+      path: "REPORT.md",
+      contents: "# 改了什么",
+    }),
+    ...call("4", "computer_run_command", { command: "cat > NOTES.md <<EOF" }),
+  ];
+  const options = { features: ALL, editsData: true, modelCallsPerRound: [4] };
+  expect(analyzeXiongbao(verifiedThenReport, options).verified).toBe("yes");
+
+  const unchecked = call("1", "computer_edit_file", {
+    path: "src/table.ts",
+    old_string: "a",
+    new_string: "b",
+  });
+  expect(analyzeXiongbao(unchecked, options).verified).toBe("no");
+
+  // 只写了说明文字、没改任何代码或数据：没有改动可验证，仍记 no（与原来「没有改动」一样）。
+  const proseOnly = call("1", "computer_write_file", {
+    path: "REPORT.md",
+    contents: "x",
+  });
+  expect(analyzeXiongbao(proseOnly, options).verified).toBe("no");
+});
+
 test("a capability the product does not have yet reads n/a, never an error", () => {
   const read = analyzeXiongbao([], {
     features: NONE,
@@ -165,6 +200,42 @@ test("codex JSONL: usage, plan, verification and the last message", () => {
     stepLimit: "n/a",
   });
   expect(analyzeCodex([], { editsData: false }).tokens).toBeNull();
+});
+
+test("codex: a report written after the check is not a change either", () => {
+  const change = (path: string) => ({
+    type: "item.completed",
+    item: { type: "file_change", changes: [{ path, kind: "update" }] },
+  });
+  const check = {
+    type: "item.completed",
+    item: { type: "command_execution", command: "bash -lc 'bun test'" },
+  };
+  const read = (lines: object[]) =>
+    analyzeCodex(
+      lines.map((line) => JSON.stringify(line)),
+      { editsData: true },
+    ).capabilities.verified;
+  expect(read([change("src/table.ts"), check, change("REPORT.md")])).toBe(
+    "yes",
+  );
+  expect(read([check, change("src/table.ts")])).toBe("no");
+  // 一次改动里既有代码又有说明文字：仍是改动。
+  expect(
+    read([
+      check,
+      {
+        type: "item.completed",
+        item: {
+          type: "file_change",
+          changes: [
+            { path: "REPORT.md", kind: "add" },
+            { path: "src/a.ts", kind: "update" },
+          ],
+        },
+      },
+    ]),
+  ).toBe("no");
 });
 
 test("the last assistant text and a closing question", () => {

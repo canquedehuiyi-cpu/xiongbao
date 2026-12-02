@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FOLD_KEEP_STEPS } from "@xiongbao/toolkit/runtime/turn-folding";
 import { createShell } from "../../agent-computer/src/shell";
 import {
   createWorkspace,
@@ -15,6 +16,7 @@ import {
   WorkspacePathError,
 } from "../../agent-computer/src/workspace";
 import { WEB_FETCH_INLINE_BYTES } from "../../shared/web-tools";
+import { withApprovalContext } from "../../toolkit/src/continuation";
 import { botSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
 import { createHeadlessComputerTools } from "../src/computer/headless-tools";
@@ -22,6 +24,7 @@ import {
   COMMAND_INLINE_BYTES,
   exceedsInline,
   excerpt,
+  LIST_INLINE_CHARS,
   OUTPUT_HEAD_BYTES,
   OUTPUT_INLINE_BYTES,
   OUTPUT_TAIL_BYTES,
@@ -60,6 +63,8 @@ function realComputer(root: string, options: { refuseWrites?: boolean } = {}) {
               ...(body.limit ? { limit: body.limit } : {}),
             }),
           );
+        case "/files/list":
+          return Response.json(await files.list(body.path));
         case "/files/write":
           if (options.refuseWrites)
             return Response.json({ error: "不让写。" }, { status: 403 });
@@ -334,6 +339,135 @@ describe("computer_read_file 的读取结果", () => {
     const result = await invoke("computer_read_file", { path: "small.txt" });
     expect(result.text).toBe(lines(20));
     expect("outputNote" in result).toBe(false);
+  });
+});
+
+/*
+ * 第一次踩坑提速（2026-12-02）：大目录的列表截断并说明；同一轮里没改过的文件再整份读，只回一句短提示。
+ * `toolsOn` 每次建一套工具，就是一轮。
+ */
+describe("computer_list_files 和重复整读", () => {
+  test("很大的目录：列表截到上限，末尾一条标出截断，说明共多少条", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    for (let index = 0; index < 150; index += 1)
+      await gateway.writeFile(botSeat("bot"), actor, {
+        path: `data/part-${String(index).padStart(4, "0")}.csv`,
+        contents: "a,b\n",
+      });
+    await gateway.writeFile(botSeat("bot"), actor, {
+      path: "package.json",
+      contents: "{}",
+    });
+    const result = await invoke("computer_list_files", {});
+    const entries = result.entries as unknown[];
+    const { ok: _ok, ...shown } = result;
+    expect(JSON.stringify(shown).length).toBeLessThanOrEqual(LIST_INLINE_CHARS);
+    expect(result.truncated).toBe(true);
+    expect(Number(result.total)).toBeGreaterThan(entries.length - 1);
+    expect(String(result.outputNote)).toContain("截断");
+    // 顶层的先留下；活动面板显示的条目里最后一条说明还有多少没列出。
+    const paths = entries.map((each) =>
+      typeof each === "string" ? each : (each as { path: string }).path,
+    );
+    expect(paths.slice(0, 2).sort()).toEqual(["data", "package.json"]);
+    expect(String(entries.at(-1))).toContain("条未列出");
+  });
+
+  test("小目录原样列出", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    await gateway.writeFile(botSeat("bot"), actor, {
+      path: "a.txt",
+      contents: "x",
+    });
+    const result = await invoke("computer_list_files", {});
+    expect("outputNote" in result).toBe(false);
+    expect("total" in result).toBe(false);
+  });
+
+  /** 第 `step` 步（从 0 数，每步一条带工具调用的 assistant 消息）里发出的这一次调用，和同一步里的 `others`。 */
+  const atStep = (step: number, toolCallId: string, others: string[] = []) => {
+    const call = (id: string, name: string) => ({
+      id,
+      type: "function" as const,
+      function: { name, arguments: "{}" },
+    });
+    const assistant = (id: string, calls: ReturnType<typeof call>[]) => ({
+      id,
+      role: "assistant" as const,
+      toolCalls: calls,
+    });
+    return {
+      runId: "run",
+      threadId: "thread",
+      toolCallId,
+      toolName: "computer_read_file",
+      args: {},
+      messages: [
+        ...Array.from({ length: step }, (_, index) =>
+          assistant(`m${index}`, [call(`earlier-${index}`, "computer_grep")]),
+        ),
+        assistant("now", [
+          ...others.map((name, index) => call(`other-${index}`, name)),
+          call(toolCallId, "computer_read_file"),
+        ]),
+      ],
+      state: {},
+      context: [],
+      forwardedProps: {},
+    };
+  };
+
+  test("同一轮最近几步里再整读没改过的文件：短提示在 text 里；写过、被命令写过、带行段的读、隔太多步：照常", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    await gateway.writeFile(botSeat("bot"), actor, {
+      path: "src/import.ts",
+      contents: lines(40),
+    });
+    let calls = 0;
+    const read = (step: number, args: Record<string, unknown> = {}) => {
+      calls += 1;
+      const id = `read-${calls}`;
+      return withApprovalContext(atStep(step, id), () =>
+        invoke("computer_read_file", { path: "src/import.ts", ...args }, id),
+      );
+    };
+    expect((await read(0)).text).toBe(lines(40));
+    const again = await read(1);
+    expect(again.ok).toBe(true);
+    expect(again.unchanged).toBe(true);
+    expect(String(again.text)).toContain("40 行");
+    expect(String((await read(2, { offset: 3, limit: 2 })).text)).toContain(
+      lineAt(3),
+    );
+    // 上次整读在第 0 步，已经可能被折叠掉：照常整份给。
+    expect((await read(FOLD_KEEP_STEPS + 1)).text).toBe(lines(40));
+
+    await invoke("computer_write_file", {
+      path: "src/import.ts",
+      contents: lines(40),
+    });
+    expect((await read(10)).text).toBe(lines(40));
+    await invoke("computer_run_command", {
+      command: "cd src && printf 'x\\n' >> import.ts",
+    });
+    expect(String((await read(11)).text)).toContain(lineAt(40));
+    expect((await read(12)).unchanged).toBe(true);
+  });
+
+  test("同一步里还有改东西的调用：照常整份返回", async () => {
+    const { invoke, gateway } = toolsOn(dir);
+    await gateway.writeFile(botSeat("bot"), actor, {
+      path: "a.ts",
+      contents: lines(5),
+    });
+    await withApprovalContext(atStep(0, "read-1"), () =>
+      invoke("computer_read_file", { path: "a.ts" }, "read-1"),
+    );
+    const result = await withApprovalContext(
+      atStep(1, "read-2", ["computer_edit_file"]),
+      () => invoke("computer_read_file", { path: "a.ts" }, "read-2"),
+    );
+    expect(result.text).toBe(lines(5));
   });
 });
 

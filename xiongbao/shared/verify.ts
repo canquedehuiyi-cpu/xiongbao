@@ -68,6 +68,9 @@ export const WRITE_FILE_TOOL = "computer_write_file";
 /** Files that are prose, not something to run: writing one leaves nothing to test or build. */
 const PROSE_FILE = /\.(md|markdown|txt|rst|log|docx?|pdf|pptx?)$/i;
 
+/** Whether a path is a prose file ({@link PROSE_FILE}); the eval's「改完验证」reads changes by the same rule. */
+export const isProseFile = (path: string): boolean => PROSE_FILE.test(path);
+
 /** A command that is itself a check: what a run does after a change to see that it holds. */
 const VERIFYING_COMMAND =
   /\b(test|tests|check|build|verify|validate|lint|tsc|diff|assert|pytest|jest|vitest|make)\b|\bwc\s+-l\b|\bhead\s/i;
@@ -98,8 +101,9 @@ function commandOf(input: unknown): string {
 /**
  * The files a shell command writes, as far as its text shows it: the targets of `>` and `>>` and of
  * `tee`, and the file `sed -i`, `mv` and `cp` leave behind. `/dev/null` and `2>&1` are not files.
+ * Also read by `server/src/tool-output.ts`, to tell a repeated whole-file read from one after a change.
  */
-function writtenByCommand(command: string): string[] {
+export function writtenByCommand(command: string): string[] {
   const targets = [
     ...command.matchAll(/(?:^|[^=<>&0-9-])>{1,2}\s*([^\s;&|<>()]+)/g),
     ...command.matchAll(/\btee\s+(?:-a\s+)?([^\s;&|<>()]+)/g),
