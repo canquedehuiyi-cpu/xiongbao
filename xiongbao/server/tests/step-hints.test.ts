@@ -218,7 +218,7 @@ describe("几条前后依赖的命令合成一条", () => {
   // 用户 2026-11-21 批准：how_to_work 压短（对标 Codex CLI），「合成一条命令」那一句关着时的写法也跟着换；
   // 同日批准：互不相关的修改可以同一步一起发（和编辑指引一致）。
   const ORIGINAL =
-    "Use what you already have before fetching more.\n\nSend independent reads, searches and commands together in one reply (about five), not one per reply; read every result before the next batch. Independent edits may share a reply; a step needing a result waits. Decide and act in the same reply. If a call fails, retry once or go another way, then carry on without it and say so. Deliver what was asked even when part is missing, and say what you could not confirm.";
+    "Use what you already have before fetching more.\n\nSend independent reads, searches and commands together in one reply (about five), not one per reply; read every result before the next batch. Independent edits may share a reply; a step needing a result waits. Decide and act in the same reply. When something does not work, run its entry command once as is and read the whole error before reading code. If a call fails, retry once or go another way, then carry on without it and say so. Once the acceptance criteria are met, stop polishing: deliver and list what is still imperfect. Deliver what was asked even when part is missing, and say what you could not confirm.";
 
   test("默认的 how_to_work 多一句：依赖的命令用 && 合成一条，一次读完多个文件", () => {
     expect(SLIM_HOW_TO_WORK).toContain("&&");
