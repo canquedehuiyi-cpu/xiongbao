@@ -793,6 +793,90 @@ describe("web_fetch: a thin page tries its .md twin, then the site's llms.txt", 
     expect(answer.url).toBe("https://inside.example/p");
     expect(requested).toEqual(["https://inside.example/p"]);
   });
+
+  test("a twin that is JSON or script is not page text; a version-number path still tries its twin", async () => {
+    const { policy, requested } = site({
+      "https://g.example/pricing": shell,
+      "https://g.example/pricing.md": markdown(
+        JSON.stringify({ error: "x".repeat(600) }),
+        "application/json",
+      ),
+      "https://h.example/docs/v1.2": shell,
+      "https://h.example/docs/v1.2.md": markdown(PRICES),
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const json = parsed(
+      await fetch.execute({ url: "https://g.example/pricing" }),
+    );
+    expect(json.url).toBe("https://g.example/pricing");
+    expect(json.content).toContain("加载中");
+    const version = parsed(
+      await fetch.execute({ url: "https://h.example/docs/v1.2" }),
+    );
+    expect(version.url).toBe("https://h.example/docs/v1.2.md");
+    expect(requested).toContain("https://h.example/docs/v1.2.md");
+  });
+
+  test("a twin that errors or hangs leaves the page as read; a stopped run still stops", async () => {
+    const page = "https://slow.example/pricing";
+    const behave = (twin: "error" | "hang") =>
+      (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === page) return shell();
+        if (twin === "error") throw new TypeError("connection reset");
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          );
+        });
+      }) as unknown as typeof globalThis.fetch;
+    for (const twin of ["error", "hang"] as const) {
+      const answer = parsed(
+        await tools({
+          fetchPolicy: {
+            ...site({}).policy,
+            fetchImpl: behave(twin),
+            timeoutMs: 100,
+          },
+        }).fetch.execute({ url: page }),
+      );
+      expect(answer.url).toBe(page);
+      expect(answer.content).toContain("加载中");
+    }
+    // The run is stopped while the twin is being read: the stop is not swallowed.
+    const controller = new AbortController();
+    const stopping = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === page) return shell();
+      controller.abort(new Error("stopped by the person"));
+      throw controller.signal.reason;
+    }) as unknown as typeof globalThis.fetch;
+    const run = tools({
+      fetchPolicy: { ...site({}).policy, fetchImpl: stopping },
+    }).fetch.execute(
+      { url: page },
+      { toolCallId: "call_stop", signal: controller.signal },
+    );
+    await expect(run).rejects.toThrow("stopped by the person");
+  });
+
+  test("parallel thin pages on one site look things up one after another, not all at once", async () => {
+    const { policy, requested } = site({
+      "https://par.example/p": shell,
+      "https://par.example/q": shell,
+      "https://par.example/r": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    await Promise.all(
+      ["p", "q", "r"].map((path) =>
+        fetch.execute({ url: `https://par.example/${path}` }),
+      ),
+    );
+    expect(requested.filter((url) => url.endsWith(".md"))).toHaveLength(1);
+    expect(requested.filter((url) => url.endsWith("/llms.txt"))).toHaveLength(
+      1,
+    );
+  });
 });
 
 /** 假 Crawl4AI：记下收到的请求，按 `answer` 回。 */

@@ -6,19 +6,25 @@
  * 绕去命令行 curl 反复拆页面，170–200 万 token。
  *
  * 顺序：先试同一页面加 `.md`；不行再看网站有没有 `/llms.txt`（给 AI 读的目录），有就提一句地址，不把目录当正文给。
- * 两样都是每个网站每轮最多试一次失败：同一网站 `.md` 失败过就不再试，`/llms.txt` 有没有记下来。只读公开地址，
- * 走和 web_fetch 一样的出站校验。
+ * 两样都是每个网站每轮最多试一次失败：同一网站 `.md` 失败过就不再试，`/llms.txt` 有没有记下来；同一网站的
+ * 几次并行调用排着队查，免得一起重复请求。只读公开地址，走和 web_fetch 一样的出站校验，每个备用地址最多等
+ * {@link ALTERNATE_TIMEOUT_MS}。
  */
 import {
   decodeBody,
   type FetchedPage,
   fetchPublicPage,
-  pageKind,
   type WebFetchPolicy,
 } from "./fetch-page";
 
 /** 换到的地址也至少要有这么多字，才算比原页面好。与 `THIN_PAGE_CHARS` 同一个数。 */
 export const ALTERNATE_MIN_CHARS = 500;
+
+/** 每个备用地址最多等这么久：原页面已经读到了，不为找替代再耗满 20 秒。 */
+export const ALTERNATE_TIMEOUT_MS = 5_000;
+
+/** 备用地址只收这几种类型（或者没报类型）：JSON、脚本这些「文本」不是页面正文。 */
+const PLAIN_TYPES = new Set(["text/markdown", "text/x-markdown", "text/plain"]);
 
 export type ThinAlternate =
   /** 同一页面的 Markdown 版本，直接当正文给。 */
@@ -28,7 +34,7 @@ export type ThinAlternate =
 
 /**
  * 页面地址对应的 `.md` 地址：去掉查询串和锚点、去掉末尾的 `/`，再加 `.md`。根路径、最后一段已经带扩展名
- * （`.md`、`.html`、`.json` 这一类）的不试，答 undefined。
+ * （`.md`、`.html`、`.json` 这一类，扩展名以字母开头）的不试，答 undefined；`/docs/v1.2` 这种版本号照试。
  */
 export function markdownTwin(pageUrl: string): string | undefined {
   let url: URL;
@@ -41,7 +47,7 @@ export function markdownTwin(pageUrl: string): string | undefined {
   const path = url.pathname.replace(/\/+$/, "");
   if (path === "") return undefined;
   const last = path.slice(path.lastIndexOf("/") + 1);
-  if (/\.[A-Za-z0-9]{1,8}$/.test(last)) return undefined;
+  if (/\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(last)) return undefined;
   return `${url.origin}${path}.md`;
 }
 
@@ -53,7 +59,7 @@ function siteOf(url: string): string | undefined {
   }
 }
 
-/** 读到的是不是一份像样的文本：不是 HTML、不是二进制、去掉空白后够长。 */
+/** 读到的是不是一份像样的文本：类型是 Markdown 或纯文本（或没报），开头不像 HTML，去掉空白后够长。 */
 async function readText(
   url: string,
   policy: WebFetchPolicy,
@@ -62,13 +68,25 @@ async function readText(
 ): Promise<{ page: FetchedPage; text: string } | undefined> {
   let page: FetchedPage;
   try {
-    page = await fetchPublicPage(url, policy, signal);
+    page = await fetchPublicPage(
+      url,
+      {
+        ...policy,
+        timeoutMs: Math.min(
+          policy.timeoutMs ?? ALTERNATE_TIMEOUT_MS,
+          ALTERNATE_TIMEOUT_MS,
+        ),
+      },
+      signal,
+    );
   } catch (error) {
     if (signal?.aborted) throw error;
     return undefined;
   }
   if (page.status >= 400) return undefined;
-  if (pageKind(page.contentType, page.body) !== "text") return undefined;
+  const type = (page.contentType.split(";")[0] ?? "").trim().toLowerCase();
+  if (type !== "" && !PLAIN_TYPES.has(type)) return undefined;
+  if (page.body.subarray(0, 1024).includes(0)) return undefined;
   const text = decodeBody(page.body, page.contentType, false);
   // 有的站对任何地址都回同一个空壳，只是类型写成了 text/plain：开头像 HTML 的不算。
   if (/^\s*<(!doctype|html|head|body)\b/i.test(text)) return undefined;
@@ -83,32 +101,48 @@ async function readText(
 export function createThinFallback(policy: WebFetchPolicy) {
   const noTwin = new Set<string>();
   const index = new Map<string, string | null>();
+  /** 每个网站最后一次查找：下一次排在它后面，读得到前一次记下的结果。 */
+  const queues = new Map<string, Promise<unknown>>();
+  const findNow = async (
+    site: string,
+    pageUrl: string,
+    signal: AbortSignal | undefined,
+  ): Promise<ThinAlternate | undefined> => {
+    const twin = markdownTwin(pageUrl);
+    if (twin && !noTwin.has(site)) {
+      const got = await readText(twin, policy, signal, ALTERNATE_MIN_CHARS);
+      if (got)
+        return {
+          kind: "markdown",
+          url: got.page.url,
+          page: got.page,
+          text: got.text,
+        };
+      noTwin.add(site);
+    }
+    if (!index.has(site)) {
+      const url = `${site}/llms.txt`;
+      const got = await readText(url, policy, signal, 1);
+      index.set(site, got ? url : null);
+    }
+    const known = index.get(site);
+    return known ? { kind: "index", url: known } : undefined;
+  };
   return {
-    async find(
+    find(
       pageUrl: string,
       signal?: AbortSignal,
     ): Promise<ThinAlternate | undefined> {
       const site = siteOf(pageUrl);
-      if (!site) return undefined;
-      const twin = markdownTwin(pageUrl);
-      if (twin && !noTwin.has(site)) {
-        const got = await readText(twin, policy, signal, ALTERNATE_MIN_CHARS);
-        if (got)
-          return {
-            kind: "markdown",
-            url: got.page.url,
-            page: got.page,
-            text: got.text,
-          };
-        noTwin.add(site);
-      }
-      if (!index.has(site)) {
-        const url = `${site}/llms.txt`;
-        const got = await readText(url, policy, signal, 1);
-        index.set(site, got ? url : null);
-      }
-      const known = index.get(site);
-      return known ? { kind: "index", url: known } : undefined;
+      if (!site) return Promise.resolve(undefined);
+      const run = (queues.get(site) ?? Promise.resolve())
+        .catch(() => undefined)
+        .then(() => findNow(site, pageUrl, signal));
+      queues.set(
+        site,
+        run.catch(() => undefined),
+      );
+      return run;
     },
   };
 }
