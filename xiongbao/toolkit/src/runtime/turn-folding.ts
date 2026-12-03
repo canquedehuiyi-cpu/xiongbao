@@ -1,9 +1,11 @@
+import { COMMAND_TOOL } from "@xiongbao/shared/run-notices";
 import {
   BLOB_CHARS_PER_TOKEN,
   BLOB_MIN_CHARS,
   blobChars,
   withoutBlobs,
 } from "../tool-result-blobs";
+import { commandShape } from "./command-shape";
 import type { Prompt } from "./last-step";
 
 /**
@@ -17,7 +19,8 @@ import type { Prompt } from "./last-step";
  *  - 一步里的估算 = 这一步发出去的全部文字估成 token，再加一份固定的工具定义开销；
  *  - 估算超过 `min(窗口 × {@link FOLD_AT}, {@link FOLD_BUDGET_TOKENS})` 时，把「最近 {@link FOLD_KEEP_STEPS} 步」之外、足够长的工具结果换成
  *    「[已折叠：xx 工具输出 N 字，要点：…]」，要点是头尾的几句话；最近几步的结果原样不动；
- *  - 存起来的对话一个字不改，只有这一步发给模型的提示变短。
+ *  - 存起来的对话一个字不改，只有这一步发给模型的提示变短；
+ *  - 折掉的长命令留下它的形状（去掉 heredoc 正文和内联脚本），重复检查提醒照样数得上。
  *
  * 缓存稳定：提供方按前缀命中缓存，一步一步把已经发出去的历史改写，缓存就全废了。所以折叠不是「每步看一眼
  * 再改」，而是**从头重放**：沿着提示里每一次模型调用（每条 assistant 消息）的位置，用当时看到的前缀算估算，
@@ -288,6 +291,25 @@ const FOLDABLE_CALL_FIELDS: Record<string, { fields: string[]; done: string }> =
     computer_run_command: { fields: ["command"], done: "已执行" },
   };
 
+/** 折叠后的命令里，命令形状前面的标记。 */
+const FOLDED_SHAPE_MARK = "；命令：";
+
+/**
+ * 一条折掉的长命令：字数，加上它的形状（`commandShape`：去掉 heredoc 正文和内联脚本，最多 200 字）。留形状是为了
+ * 重复检查提醒（`repeated-checks.ts`）：服务器在两次运行之间跑工具的一轮，每次运行都从提示重新数，折掉的命令
+ * 不留形状就数不上。形状是确定性的，折叠照样逐字节稳定。
+ */
+function foldedCommand(command: string): string {
+  return `${FOLDED_PREFIX}${command.length} 字，已执行，不在上下文里了${FOLDED_SHAPE_MARK}${commandShape(command)}]`;
+}
+
+/** 折掉的命令（{@link foldedCommand}）留下的形状；不是折掉的命令、或者是没留形状的旧写法时答 undefined。 */
+export function shapeOfFoldedCommand(text: string): string | undefined {
+  if (!text.startsWith(FOLDED_PREFIX) || !text.endsWith("]")) return undefined;
+  const at = text.indexOf(FOLDED_SHAPE_MARK);
+  return at < 0 ? undefined : text.slice(at + FOLDED_SHAPE_MARK.length, -1);
+}
+
 /** 一个调用参数折完的样子；没有可折的大段文字时答 undefined。 */
 function foldedCallInput(
   toolName: string,
@@ -310,7 +332,9 @@ function foldedCallInput(
     const value = object[field];
     if (typeof value === "string" && value.length >= FOLD_MIN_CHARS) {
       next[field] =
-        `${FOLDED_PREFIX}${value.length} 字，${rule.done}，不在上下文里了]`;
+        toolName === COMMAND_TOOL && field === "command"
+          ? foldedCommand(value)
+          : `${FOLDED_PREFIX}${value.length} 字，${rule.done}，不在上下文里了]`;
       changed = true;
     }
   }
