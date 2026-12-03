@@ -4,6 +4,8 @@ import {
   omitsAnswerFormat,
   SLIM_ANSWER_FORMAT,
   SLIM_DELIVERY,
+  SLIM_HOW_TO_WORK,
+  SLIM_HOW_TO_WORK_SERIAL,
   SLIM_SOURCES,
   SLIM_SUBAGENTS,
 } from "../src/agents/slim-guidance";
@@ -42,6 +44,18 @@ describe("压短之后要点还在", () => {
     expect(SLIM_DELIVERY).toContain(
       "clickable in a channel that cannot show it",
     );
+  });
+
+  test("做事方法：出问题先原样跑入口命令读完整报错；验收项满足就停手交付", () => {
+    // 三方实测（2026-12）：第一次踩坑在第 20 步才真跑入口命令；跑飞的运行在验收项满足后还在打磨。
+    for (const text of [SLIM_HOW_TO_WORK, SLIM_HOW_TO_WORK_SERIAL]) {
+      expect(text).toContain(
+        "run its entry command once as is and read the whole error before reading code",
+      );
+      expect(text).toContain(
+        "Once the acceptance criteria are met, stop polishing",
+      );
+    }
   });
 
   test("子代理：需要批准的事自己做；最多 5 个；不能再派", () => {
