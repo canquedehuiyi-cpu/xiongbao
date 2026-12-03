@@ -146,6 +146,12 @@ export type BuiltInAgentHooks = {
    */
   endsTurnAfter?: (toolName: string, result: string) => boolean;
   /**
+   * Which tool results are a question that reached the person: the step after one of them is answered
+   * with tools off, and the turn ends there. The server gives it for `ask_person` put to somebody.
+   * Absent, none are. Deployment switch `XIONGBAO_ASK_ENDS_TURN=off`. See `answersOnLastStep`.
+   */
+  answersAfter?: (toolName: string, result: string) => boolean;
+  /**
    * Put back, on every step, what the model thought before each tool call the conversation already
    * holds (期三). The runtime drops `reasoning` messages on the way to the model; a provider that
    * wants them back (DeepSeek's thinking mode) gets them from here. Only for such a provider: another
@@ -347,6 +353,7 @@ export class BuiltInAgentWithSaneHistory extends BuiltInAgent {
           ? { skillChecks: hooks.skillChecks }
           : {}),
         ...(hooks.endsTurnAfter ? { endsTurnAfter: hooks.endsTurnAfter } : {}),
+        ...(hooks.answersAfter ? { answersAfter: hooks.answersAfter } : {}),
       },
     );
     // 绝对预算：这一次运行的设置优先，其次是部署的环境变量，都没有就用默认值。

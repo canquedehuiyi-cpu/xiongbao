@@ -20,6 +20,15 @@ export const LAST_STEP_NOTICE =
   "This is the last step of this run, so your tools are now off. Answer now from what you already have: give the result first, then say what you did not get to and why.";
 
 /**
+ * Sent to the model, on that one call only, in the step right after its `ask_person` reached somebody
+ * (the host's `answersAfter`). Its tools are off for that step: it says the question in its own words
+ * and the turn ends there, and the person's answer starts the next turn. Real runs asked and then went
+ * straight on, filling in the very file the question was about. Never written into the conversation.
+ */
+export const ASKED_PERSON_NOTICE =
+  "You have just put a question to the person, so your tools are now off. Ask it now in your own words, plainly, and stop there: do not answer it yourself and do not go on with the work until they reply.";
+
+/**
  * Sent to the model, on that one call only, when a run has 10 steps left before its last step
  * (`lastStep - step === 10`, and only when the run's limit is at least 15 steps). A long task that
  * keeps looking never notices its budget running out; this tells it to stop collecting and put

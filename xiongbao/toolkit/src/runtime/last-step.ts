@@ -5,6 +5,7 @@ import {
 } from "@copilotkit/runtime/v2";
 import { openParts } from "@xiongbao/shared/routine-checklist";
 import {
+  ASKED_PERSON_NOTICE,
   COMMAND_TOOL,
   checkpointHalfNotice,
   checkpointThreeQuartersNotice,
@@ -484,6 +485,14 @@ export function answersOnLastStep(
      * say. That is ONE step (it may call tools, and they run); the step after it ends the turn.
      */
     endsTurnAfter?: (toolName: string, result: string) => boolean;
+    /**
+     * Whether a tool result is a question that reached the person: the step that follows a step whose
+     * tool result this says yes to is answered with tools off ({@link ASKED_PERSON_NOTICE}), so the
+     * model says the question in its own words and the turn ends; the answer starts the next turn. The
+     * host gives it for `ask_person` put to somebody. A question that reached nobody is no question:
+     * it says no, and the run goes on. Absent, never.
+     */
+    answersAfter?: (toolName: string, result: string) => boolean;
   } = {},
 ): BuiltInAgentConfiguration {
   if ("factory" in configuration) return configuration;
@@ -521,6 +530,17 @@ export function answersOnLastStep(
           prompt: withReplayedReasoning(asked.prompt, steps.reasoning),
         }
       : asked;
+    // A question just reached the person: say it, with tools off, and end the turn there.
+    if (run.answersAfter && endedByResult(options.prompt, run.answersAfter))
+      return {
+        last: true,
+        sent: undefined,
+        call: {
+          ...options,
+          prompt: told(options.prompt, ASKED_PERSON_NOTICE),
+          toolChoice: { type: "none" as const },
+        },
+      };
     const turns = turnsIn(options.prompt);
     steps.before ??= steps.wholeTurn
       ? turnsBeforeLastUser(options.prompt)
