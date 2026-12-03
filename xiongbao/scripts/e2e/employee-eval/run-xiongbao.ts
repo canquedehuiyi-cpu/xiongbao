@@ -147,7 +147,7 @@ import {
 } from "./deliverables-server";
 import { driveScript, type Script } from "./drive-script";
 import { pitfallPairSeeds } from "./gen-pitfall";
-import { type RoundRecord, snapshotDir } from "./interaction";
+import { NOT_FORMED, type RoundRecord, snapshotDir } from "./interaction";
 import {
   canSudoAs,
   computerLaunch,
@@ -2484,6 +2484,12 @@ function smokeWork(scenario: SmokeScenario): Work {
           ],
         };
       const checks = scenario.check({ dir, capabilities, calls, rounds });
+      const unformed = checks.find((item) => item.name === NOT_FORMED);
+      if (unformed)
+        return {
+          ...result(scenario.name, checks),
+          skipped: `${NOT_FORMED}：${unformed.detail ?? ""}`,
+        };
       return result(scenario.name, checks);
     },
   };

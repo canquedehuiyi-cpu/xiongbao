@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { bookkeepingShare } from "./bookkeeping";
+import { NOT_FORMED } from "./interaction";
 import {
   DELIVERABLES_SUITE,
   HARD_SUITE,
@@ -42,10 +43,16 @@ import {
   type RunLearning,
   type RunMetrics,
 } from "./records";
+import { INTERACTION_STAGE } from "./smoke-interaction";
 import { secondsCell } from "./wall-split";
 
 const DASH = "—";
 const TRI: Record<Tri, string> = { yes: "是", no: "否", "n/a": "不适用" };
+
+const isInteraction = (record: EvalRecord) =>
+  record.title.endsWith(`（${INTERACTION_STAGE}）`);
+const notFormed = (record: EvalRecord) =>
+  record.error?.startsWith(NOT_FORMED) === true;
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(0)} s`;
 const tokens = (record: EvalRecord | undefined) =>
@@ -1508,10 +1515,15 @@ export function renderReport(results: EvalResults[]): string {
   }
 
   const smokeRows = smokes.flatMap((side) =>
-    side.records.map((record) => ({
-      record,
-      path: pathOfRecord(record, side),
-    })),
+    side.records
+      .filter((record) => !isInteraction(record))
+      .map((record) => ({
+        record,
+        path: pathOfRecord(record, side),
+      })),
+  );
+  const interactions = smokes.flatMap((side) =>
+    side.records.filter(isInteraction),
   );
   if (smokeRows.length) {
     const all = smokeRows.map((row) => row.record);
@@ -1551,9 +1563,41 @@ export function renderReport(results: EvalResults[]): string {
     );
   }
 
+  if (interactions.length) {
+    const formed = interactions.filter((record) => !notFormed(record));
+    out.push(
+      `## 交互场景（通过 ${formed.filter((record) => record.passed).length} / 构成 ${formed.length}）`,
+      "",
+      table(
+        ["场景", "结果", "墙钟", "token", "每项检查"],
+        interactions.map((record) => [
+          record.title,
+          notFormed(record) ? NOT_FORMED : record.passed ? "通过" : "没过",
+          seconds(record.wallMs),
+          tokens(record),
+          notFormed(record)
+            ? (record.checks.find((item) => item.name === NOT_FORMED)?.detail ??
+              record.error ??
+              "")
+            : record.checks
+                .map((item) => `${item.ok ? "✓" : "✗"}${item.name}`)
+                .join("；"),
+        ]),
+      ),
+      "",
+      "「场景没构成」= 剧本要的前提没出现（例如没打断成），不算通过也不算没过。",
+      "",
+    );
+  }
+
   const failures = results.flatMap((side) =>
     side.records
-      .filter((record) => !record.passed && !record.error?.startsWith("不适用"))
+      .filter(
+        (record) =>
+          !record.passed &&
+          !record.error?.startsWith("不适用") &&
+          !notFormed(record),
+      )
       .map((record) => ({ side, record })),
   );
   if (failures.length) {
