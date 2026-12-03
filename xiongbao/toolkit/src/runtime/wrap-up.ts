@@ -27,9 +27,6 @@ export const WRAP_UP_TOOLS: ReadonlySet<string> = new Set([
 /** 写文件的工具：它们的 `path` 是员工写下的文件。 */
 const WRITING = new Set(["computer_write_file", "computer_edit_file"]);
 
-/** 验收标准里一个文件也没点名时，算交付物的文档类文件。 */
-const DOCUMENT = /\.(?:md|markdown|txt|rst|csv|tsv|html?)$/i;
-
 /** 收口的那份：交付物是哪个文件、它第一次写下到这一步隔了几步。 */
 export type WrapUp = { file: string; since: number };
 
@@ -50,6 +47,12 @@ function pathIn(input: unknown): string | undefined {
 }
 
 const baseName = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
+
+/** 验收标准点名了这个文件：文件名前后不接着字母、数字、点、横线、下划线（`t.md` 不算点名了 `report.md`）。 */
+function named(criteria: string, file: string): boolean {
+  const name = baseName(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w.-])${name}(?![\\w.-])`, "iu").test(criteria);
+}
 
 /**
  * 这一轮（`before` 个模型回合之后）写下的文件，按第一次写下的先后，各带它是这一轮的第几步。
@@ -74,18 +77,16 @@ function writtenFiles(
 }
 
 /**
- * 这一轮的交付物：写下的文件里，文件名出现在验收标准里的；标准一个也没点名时，最早写下的文档类文件。
+ * 这一轮的交付物：写下的文件里，验收标准点名了的那个（最早写下的）。没接验收标准、或标准没点名写下的文件，
+ * 就没有交付物，不收口：顺手写的草稿、大纲、网页不该让一次运行提早收口。
  */
 function deliverable(
   prompt: Prompt,
   before: number,
   criteria: string | undefined,
 ): { file: string; step: number } | undefined {
-  const written = writtenFiles(prompt, before);
-  const named = criteria
-    ? written.find(({ file }) => criteria.includes(baseName(file)))
-    : undefined;
-  return named ?? written.find(({ file }) => DOCUMENT.test(file));
+  if (!criteria) return undefined;
+  return writtenFiles(prompt, before).find(({ file }) => named(criteria, file));
 }
 
 /**

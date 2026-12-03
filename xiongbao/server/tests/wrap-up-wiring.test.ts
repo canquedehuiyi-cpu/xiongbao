@@ -9,7 +9,8 @@ import { WRAP_UP_ENV, wrapUpOn } from "../src/agents/wrap-up";
 import type { RuntimeModel } from "../src/copilot";
 
 /*
- * 收口（服务器接线）：对话里员工第一步就写好了报告，之后一直跑命令核对；用掉四分之三步数时（报告早在 15 步以前写好），
+ * 收口（服务器接线）：对话里员工第一步接活（验收标准点名 research.md），第二步写好报告，之后一直跑命令核对；
+ * 用掉四分之三步数时（第 60 步，报告早在 15 步以前写好），
  * 之后发给模型的工具里没有跑命令的了，带收口那句话，员工改一处就交差。部署开关 `XIONGBAO_WRAP_UP=off` 回到原样。
  * 工具是假的；模型是 LLMock：给它跑命令的工具，它就接着核对；不给，就改报告、再说一句话结束。
  */
@@ -56,13 +57,25 @@ const offered = (request: ChatCompletionRequest): string[] =>
     (tool) => (tool as { function: { name: string } }).function.name,
   );
 
-/** 第一步写报告；之后有跑命令的工具就核对，没有了就改一处报告，再之后说一句话。 */
+const CRITERIA = "research.md 写好三家价格对比";
+
+/** 第一步接活、第二步写报告；之后有跑命令的工具就核对，没有了就改一处报告，再之后说一句话。 */
 function modelKeepsChecking() {
   let edited = false;
   llm.on({ predicate: () => true }, (request) => {
     asked.push(request);
     const n = asked.length;
     if (n === 1)
+      return {
+        toolCalls: [
+          {
+            name: "accept_task",
+            arguments: JSON.stringify({ criteria: CRITERIA }),
+            id: "call_accept",
+          },
+        ],
+      };
+    if (n === 2)
       return {
         toolCalls: [
           {
@@ -119,6 +132,9 @@ function resolver() {
     model,
     resolveModelApiKey: async () => "synthetic-key",
     loadToolsForActor: () => async () => [
+      tool("accept_task", () =>
+        JSON.stringify({ accepted: true, criteria: CRITERIA }),
+      ),
       tool("computer_write_file", () => '{"ok":true}'),
       tool("computer_read_file", () => "# 报告"),
       tool("computer_edit_file", () => {
@@ -149,7 +165,8 @@ describe("对话里交付物早就写好、用掉四分之三步数还在核对"
     const closing = asked.findIndex(
       (request) => !offered(request).includes("computer_run_command"),
     );
-    expect(closing).toBeGreaterThan(15);
+    // Step 60 of 80 (three quarters), the 60th request.
+    expect(closing).toBe(59);
     const narrowed = asked[closing] as ChatCompletionRequest;
     expect(offered(narrowed).sort()).toEqual(
       [
@@ -158,13 +175,13 @@ describe("对话里交付物早就写好、用掉四分之三步数还在核对"
         "computer_write_file",
       ].sort(),
     );
-    const since = closing; // the report was written on step 1; this is step closing + 1
+    // The report was written on step 2; this is step 60.
     expect(JSON.stringify(narrowed.messages.at(-1))).toContain(
-      JSON.stringify(wrapUpNotice("research.md", since)).slice(1, -1),
+      JSON.stringify(wrapUpNotice("research.md", 58)).slice(1, -1),
     );
     expect(narrowed.tool_choice).not.toBe("none");
     // Once closed in on: one edit, then the answer, and no command after.
-    expect(commands).toHaveLength(closing - 1);
+    expect(commands).toHaveLength(closing - 2);
     expect(edits).toBe(1);
     expect(asked).toHaveLength(closing + 2);
   });
