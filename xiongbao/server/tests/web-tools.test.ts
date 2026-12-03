@@ -702,8 +702,11 @@ describe("web_fetch: a thin page tries its .md twin, then the site's llms.txt", 
     }
     expect(answers[0]?.url).toBe("https://spa.example/pricing");
     // Still thin, so the count goes on as before.
-    expect(answers[0]?.notice).toBeUndefined();
-    expect(typeof answers[1]?.notice).toBe("string");
+    // The first has no note yet, the second has one.
+    expect(answers.map((answer) => typeof answer.notice)).toEqual([
+      "undefined",
+      "string",
+    ]);
     expect(requested).toEqual([
       "https://spa.example/pricing",
       "https://spa.example/pricing.md",
