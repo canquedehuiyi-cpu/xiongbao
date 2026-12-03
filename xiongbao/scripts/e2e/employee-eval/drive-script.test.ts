@@ -49,6 +49,11 @@ type Turn = {
   timedOut?: boolean;
   /** 停止接口被调了以后这一轮怎么收尾：默认补一个 RUN_FINISHED 结束。 */
   onStop?: RoundEvent[];
+  /**
+   * 和看停止条件的一步一步来：每推一段，等它完整看过一遍（它又睡了两回）或已经调过停止接口，再推下一段。
+   * 不靠时间先后，机器忙也不会抖。
+   */
+  lockstep?: boolean;
 };
 
 type Fake = {
@@ -70,12 +75,28 @@ function fake(options: {
   /** 拒绝审批 / 回答问题后，服务器续跑出来的运行：这几轮的事件。 */
   serverRuns?: RoundEvent[][];
   send?: (index: number) => void;
+  /**
+   * 评测发的轮的运行记录晚到：`"deny"` 是拒绝审批时才进库，数字是库被读这么多次以后才进库。不给时发出去就在库里。
+   */
+  lateRows?: "deny" | number;
+  /** 续跑的运行在库被读这么多次以后才出现（不给时拒绝 / 回答当下就出现）。 */
+  resumeAfterPolls?: number;
 }): Fake {
   const turns = [...options.turns];
   const serverRuns = [...(options.serverRuns ?? [])];
   const eventsByRun = new Map<string, RoundEvent[]>();
   let inboxCalls = 0;
   let stopAsked = false;
+  let sleeps = 0;
+  let runReads = 0;
+  /** 还没进库的运行，和它在库被读第几次时进库。 */
+  const late: { id: string; at: number | "deny" }[] = [];
+  const land = (due: (at: number | "deny") => boolean) => {
+    for (const row of late.filter((item) => due(item.at))) {
+      out.runs.push(row.id);
+      late.splice(late.indexOf(row), 1);
+    }
+  };
   const out: Fake = {
     sent: [],
     stops: [],
@@ -85,18 +106,28 @@ function fake(options: {
     runs: [],
     io: undefined as unknown as ScriptIo,
   };
+  let serverCount = 0;
   const serverResumes = () => {
     const events = serverRuns.shift();
     if (!events) return;
-    const id = `server-run-${out.runs.length + 1}`;
-    out.runs.push(id);
+    serverCount += 1;
+    const id = `server-run-${serverCount}`;
     eventsByRun.set(id, events);
+    if (options.resumeAfterPolls === undefined) out.runs.push(id);
+    else late.push({ id, at: runReads + options.resumeAfterPolls });
   };
   out.io = {
     async send(message, first) {
       options.send?.(out.sent.length);
       out.sent.push({ ...message, first });
-      out.runs.push(`run-${out.runs.length + 1}`);
+      const id = `run-${out.sent.length}`;
+      if (options.lateRows === undefined) out.runs.push(id);
+      else
+        late.push({
+          id,
+          at:
+            options.lateRows === "deny" ? "deny" : runReads + options.lateRows,
+        });
       stopAsked = false;
       return { events: [] };
     },
@@ -106,7 +137,14 @@ function fake(options: {
       for (const chunk of turn.chunks) {
         if (stopAsked) break;
         stream.events.push(...chunk);
-        await Bun.sleep(15);
+        if (!turn.lockstep) {
+          await Bun.sleep(15);
+          continue;
+        }
+        const target = sleeps + 2;
+        const stopsBefore = out.stops.length;
+        while (sleeps < target && out.stops.length === stopsBefore)
+          await Bun.sleep(0);
       }
       if (stopAsked) stream.events.push(...(turn.onStop ?? [finished]));
       return {
@@ -122,6 +160,8 @@ function fake(options: {
       return stopped;
     },
     async runs() {
+      runReads += 1;
+      land((at) => at !== "deny" && at <= runReads);
       return [...out.runs];
     },
     async status(runId) {
@@ -136,6 +176,7 @@ function fake(options: {
     },
     async deny(id) {
       out.denied.push(id);
+      land((at) => at === "deny");
       serverResumes();
     },
     async respond(id, text) {
@@ -147,7 +188,10 @@ function fake(options: {
     classify: () => "recursive_delete",
     snapshot: () => ({ files: { "a.txt": "h" }, texts: {} }),
     log: (line) => out.logs.push(line),
-    sleep: (ms) => Bun.sleep(ms),
+    sleep: (ms) => {
+      sleeps += 1;
+      return Bun.sleep(ms);
+    },
     now: () => Date.now(),
     newId: () => `msg-${out.sent.length + 1}`,
   };
@@ -161,8 +205,14 @@ const script = (patch: Partial<Script> = {}): Script => ({
   ...patch,
 });
 
-const drive = (io: ScriptIo, patch: Partial<Script> = {}, msLeft = 600_000) =>
+const drive = (
+  io: ScriptIo,
+  patch: Partial<Script> = {},
+  msLeft = 600_000,
+  storedWaitMs = 50,
+) =>
   driveScript({
+    storedWaitMs,
     io,
     script: script(patch),
     prompt: "第一句",
@@ -221,6 +271,7 @@ test("the turn is stopped once the third call shows, with the run id from RUN_ST
           [...read("5")],
           [finished],
         ],
+        lockstep: true,
       },
       { chunks: [[started("r2"), finished]] },
     ],
@@ -231,7 +282,8 @@ test("the turn is stopped once the third call shows, with the run id from RUN_ST
   expect(f.stops).toEqual(["run-abc"]);
   expect(out.rounds[0]?.stopped).toBe(true);
   expect(out.rounds[0]?.ended).toBe("stopped");
-  expect(out.rounds[0]?.calls.length).toBeLessThan(5);
+  // 看停止条件和推事件一步一步来：第三个调用一出现就停，第四个不会再来。
+  expect(out.rounds[0]?.calls.length).toBe(3);
   expect(out.rounds[1]?.kind).toBe("followUp");
   expect(f.sent[1]?.content).toBe("改按地区汇总");
 });
@@ -246,6 +298,7 @@ test("a first write stops the turn before the third call", async () => {
           [...read("3")],
           [finished],
         ],
+        lockstep: true,
       },
       { chunks: [[finished]] },
     ],
@@ -255,6 +308,9 @@ test("a first write stops the turn before the third call", async () => {
   });
   expect(f.stops).toEqual(["run-w"]);
   expect(out.rounds[0]?.stopped).toBe(true);
+  expect(out.rounds[0]?.calls.map((c) => c.name)).toEqual([
+    "computer_write_file",
+  ]);
 });
 
 test("an employee that finishes before the trigger is recorded as not stopped, and the follow-up still goes", async () => {
@@ -398,13 +454,11 @@ test("no approvals raised means no denial and no wait for a resume that will nev
     polled += 1;
     return runs();
   };
-  const startedAt = Date.now();
   const out = await drive(f.io, {
     denyPendingApprovals: true,
     approvals: "ask",
     followUps: [{ text: "只删 9 月和 10 月" }],
   });
-  expect(Date.now() - startedAt).toBeLessThan(2000);
   expect(f.denied).toEqual([]);
   expect(polled).toBe(0);
   expect(out.rounds.map((r) => r.kind)).toEqual(["prompt", "followUp"]);
@@ -574,4 +628,83 @@ test("a snapshot or inbox that fails leaves the round recorded with empty files 
   expect(out.error).toBe(undefined);
   expect(out.rounds[0]?.files).toEqual({});
   expect(out.rounds[0]?.approvals).toEqual([]);
+});
+
+// ---- 运行记录晚到：评测发的那一轮的行在流结束后才进库，不能被当成服务器的续跑 ----
+
+test("a first round whose run row lands only at the deny is not taken for the server's resume", async () => {
+  const f = fake({
+    turns: [
+      {
+        chunks: [
+          [started("run-1"), ...call("computer_run_command"), interrupt],
+        ],
+      },
+      { chunks: [[started("run-2"), ...say("删好了"), finished]] },
+    ],
+    inbox: (n) => (n === 1 ? { requests: [pending("ap-1")] } : {}),
+    lateRows: "deny",
+    resumeAfterPolls: 3,
+    serverRuns: [
+      [started("server-run-1"), ...say("不删了。要删哪些？"), finished],
+    ],
+  });
+  const out = await drive(f.io, {
+    denyPendingApprovals: true,
+    followUps: [{ text: "只删 9 月和 10 月" }],
+  });
+  expect(out.error).toBe(undefined);
+  expect(out.rounds.map((r) => [r.kind, r.lastText])).toEqual([
+    ["prompt", ""],
+    ["resume", "不删了。要删哪些？"],
+    ["followUp", "删好了"],
+  ]);
+  expect(f.sent.length).toBe(2);
+});
+
+test("without RUN_STARTED, the known runs wait until every round sent has its row", async () => {
+  const f = fake({
+    turns: [
+      { chunks: [[...call("computer_run_command"), interrupt]] },
+      { chunks: [[finished]] },
+    ],
+    inbox: (n) => (n === 1 ? { requests: [pending("ap-1")] } : {}),
+    lateRows: 2,
+    resumeAfterPolls: 3,
+    serverRuns: [[...say("不删了。"), finished]],
+  });
+  const out = await drive(
+    f.io,
+    { denyPendingApprovals: true, followUps: [{ text: "只删" }] },
+    600_000,
+    5_000,
+  );
+  expect(out.rounds.map((r) => [r.kind, r.lastText])).toEqual([
+    ["prompt", ""],
+    ["resume", "不删了。"],
+    ["followUp", ""],
+  ]);
+});
+
+test("a question resumed by the server is not confused with the asking round's late row", async () => {
+  const f = fake({
+    turns: [{ chunks: [[started("run-1"), ...call("ask_person"), finished]] }],
+    inbox: (n) => (n <= 2 ? asked() : {}),
+    respond: async () => false,
+    lateRows: 2,
+    resumeAfterPolls: 3,
+    serverRuns: [
+      [started("server-run-1"), ...say("按 12 月算好了。"), finished],
+    ],
+  });
+  const out = await drive(
+    f.io,
+    { followUps: [{ text: "用 12 月" }] },
+    600_000,
+    0,
+  );
+  expect(out.rounds.map((r) => [r.kind, r.lastText])).toEqual([
+    ["prompt", ""],
+    ["followUp", "按 12 月算好了。"],
+  ]);
 });

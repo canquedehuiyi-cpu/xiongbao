@@ -85,8 +85,12 @@ export type ScriptDriven = {
 const STOP_POLL_MS = 300;
 /** 拒绝审批或回答问题之后，等服务器续跑的那一轮结束最多多久。 */
 const RESUME_WAIT_MS = 5 * 60_000;
-/** 第一轮之后最多拒绝几回（续跑的轮又挂出审批时再拒）。 */
+/**
+ * 第一轮之后最多拒绝几回：续跑的轮又挂出审批时不拒的话，这段对话一直等人批，追发会撞上它，所以再拒；有上限免得来回不停。
+ */
 const MAX_DENY_CYCLES = 3;
+/** 记下「已有的运行」前，等评测发出的各轮在库里都有了运行记录，最多等多久（同 runWork 等运行落库）。 */
+const STORED_WAIT_MS = 30_000;
 /** 轮询服务器续跑的轮的间隔。 */
 const RESUME_POLL_MS = 3000;
 
@@ -101,6 +105,7 @@ export async function driveScript(input: {
   deadline: number;
   stopPollMs?: number;
   resumePollMs?: number;
+  storedWaitMs?: number;
 }): Promise<ScriptDriven> {
   const { io, script, threadId, channelId, deadline } = input;
   const out: ScriptDriven = {
@@ -111,6 +116,27 @@ export async function driveScript(input: {
     timedOut: false,
   };
   const msLeft = () => deadline - io.now();
+  /** 已经读到过的运行号：评测发的轮取流里 RUN_STARTED 的，服务器续跑的轮取当时新出现的。 */
+  const seen = new Set<string>();
+  /** 服务器续跑出来的运行数（不是评测发的请求）。 */
+  let serverRuns = 0;
+
+  /**
+   * 服务器续跑之前这段对话已有的运行。一轮的运行记录不一定在流结束时就进了库（短的轮在结束时才写），晚到的
+   * 那一行不能当成续跑：所以先等库里的运行数够上评测发的请求数加已见过的续跑数（有上限），再并上读流时见过的
+   * 运行号。
+   */
+  const knownRuns = async (): Promise<string[]> => {
+    const limitAt =
+      io.now() +
+      Math.min(input.storedWaitMs ?? STORED_WAIT_MS, Math.max(msLeft(), 0));
+    let runs = await io.runs();
+    while (runs.length < out.sent + serverRuns && io.now() < limitAt) {
+      await io.sleep(input.resumePollMs ?? RESUME_POLL_MS);
+      runs = await io.runs();
+    }
+    return [...new Set([...runs, ...seen])];
+  };
 
   const pendingApprovals = async () => {
     try {
@@ -196,6 +222,8 @@ export async function driveScript(input: {
         current = next;
       });
       out.rejoins += read.rejoins;
+      const runId = runIdOf(read.events);
+      if (runId) seen.add(runId);
       reading = false;
       await watcher;
       return record(kind, read.events, {
@@ -228,6 +256,8 @@ export async function driveScript(input: {
       if (io.now() >= limitAt) break;
       await io.sleep(input.resumePollMs ?? RESUME_POLL_MS);
     }
+    for (const id of fresh) seen.add(id);
+    serverRuns += fresh.length;
     const latest = fresh.at(-1);
     return record(kind, latest ? await io.events([latest]) : [], {
       timedOut: !ended,
@@ -252,7 +282,7 @@ export async function driveScript(input: {
       last.approvals.length > 0;
       cycle += 1
     ) {
-      const known = await io.runs();
+      const known = await knownRuns();
       let denied = 0;
       for (const approval of last.approvals) {
         try {
@@ -307,7 +337,7 @@ export async function driveScript(input: {
         question = undefined;
       }
       let continueHere = true;
-      const known = question ? await io.runs() : [];
+      const known = question ? await knownRuns() : [];
       if (question) {
         try {
           continueHere = await io.respond(question.id, followUp.text);

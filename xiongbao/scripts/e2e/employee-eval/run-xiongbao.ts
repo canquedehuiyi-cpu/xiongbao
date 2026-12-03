@@ -1549,25 +1549,27 @@ const EVAL_SECURITY = {
   disabledDefaultPaths: [],
 } as const;
 
+/** 改员工的危险命令设置（其余同评测默认值）；没改成返回原因，只打日志不抛。 */
 async function setSecurity(
   agentId: string,
   dangerousCommands: "ask" | "off",
-): Promise<void> {
+): Promise<string | undefined> {
+  let failure: string | undefined;
   try {
     const answered = await api(
       "PATCH",
       `/api/approvals/employees/${agentId}/security`,
       { ...EVAL_SECURITY, dangerousCommands },
     );
-    if (answered.status !== 200)
-      console.log(
-        `   (security dangerousCommands=${dangerousCommands} not saved: HTTP ${answered.status})`,
-      );
+    if (answered.status !== 200) failure = `HTTP ${answered.status}`;
   } catch (thrown) {
-    console.log(
-      `   (security dangerousCommands=${dangerousCommands} not saved: ${thrown instanceof Error ? thrown.message : String(thrown)})`,
-    );
+    failure = thrown instanceof Error ? thrown.message : String(thrown);
   }
+  if (failure)
+    console.log(
+      `   (security dangerousCommands=${dangerousCommands} not saved: ${failure})`,
+    );
+  return failure;
 }
 
 /**
@@ -1593,7 +1595,14 @@ async function driveScripted(
   } catch {
     classify = undefined;
   }
-  if (script.approvals === "ask") await setSecurity(agentId, "ask");
+  if (script.approvals === "ask") {
+    const failure = await setSecurity(agentId, "ask");
+    // 没改成的话危险命令照旧自动放行，审批那几项判分可能是「场景没构成」：在报告的说明里写明原因。
+    if (failure)
+      notes.push(
+        `${work.key}：危险命令没能改成要审批（${failure}），这一次危险命令照旧自动放行，审批相关的检查项可能不构成`,
+      );
+  }
   try {
     const driven = await driveScript({
       io: {
@@ -1680,7 +1689,13 @@ async function driveScripted(
       ...(driven.error ? { error: driven.error } : {}),
     };
   } finally {
-    if (script.approvals === "ask") await setSecurity(agentId, "off");
+    if (script.approvals === "ask") {
+      const failure = await setSecurity(agentId, "off");
+      if (failure)
+        notes.push(
+          `${work.key}：跑完没能把危险命令改回自动放行（${failure}），这位员工的安全设置停在要审批`,
+        );
+    }
   }
 }
 
