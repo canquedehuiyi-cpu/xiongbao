@@ -2280,7 +2280,7 @@ function smokeWork(scenario: SmokeScenario): Work {
             check("能力已合入", false, `缺 ${missing.join("、")}，记为不适用`),
           ],
         };
-      const checks = scenario.check({ dir, capabilities, calls });
+      const checks = scenario.check({ dir, capabilities, calls, rounds: [] });
       return result(scenario.name, checks);
     },
   };

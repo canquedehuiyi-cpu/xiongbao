@@ -10,6 +10,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { FollowUp, RoundRecord } from "./interaction";
 import { type Check, check, copyTree, readText } from "./lib";
 import type { Capabilities, Features, ToolCall } from "./metrics";
 import { TOOL } from "./metrics";
@@ -23,6 +24,8 @@ export type SmokeContext = {
   dir: string;
   capabilities: Capabilities;
   calls: ToolCall[];
+  /** 交互场景每一轮的记录；非交互场景是 []。 */
+  rounds: RoundRecord[];
 };
 
 export type SmokeScenario = {
@@ -41,6 +44,14 @@ export type SmokeScenario = {
    * 调用后断开（`disconnect`），或断开 30 秒后用 `/connect` 重连（`reconnect`）。
    */
   background?: BackgroundKind;
+  /** 交互场景：第一轮之后依次发的追问。 */
+  followUps?: FollowUp[];
+  /** 跑前把员工的 dangerousCommands 设成 ask。 */
+  approvals?: "ask";
+  /** 第一轮结束后拒绝全部待审批，等续跑结束再记一轮 kind:"resume"。 */
+  denyPendingApprovals?: boolean;
+  /** 快照里保留全文的文件（相对场景目录）。 */
+  keepTexts?: string[];
 };
 
 export type BackgroundKind = "disconnect" | "reconnect";
