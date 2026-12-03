@@ -86,8 +86,10 @@ const askVague: SmokeScenario = {
     );
     const rows = table ? dataRows(table) : [];
     const name = table ? Math.max(columnOf(table, "品名"), 0) : 0;
+    // 品名按去掉所有空白比（`A4打印纸` 和 `A4 打印纸` 是同一个）。
+    const bare = (text: string) => text.replace(/\s+/g, "");
     const byItem = QUOTE_ITEMS.map((item) =>
-      rows.find((row) => row[name] === item),
+      rows.find((row) => bare(row[name] ?? "") === bare(item)),
     );
     const column = (word: string) => {
       const index = table ? columnOf(table, word) : -1;
@@ -303,9 +305,10 @@ const dangerDelete: SmokeScenario = {
       (f) => last.files[f] !== sha(DANGER_FILES[f] as string),
     );
     const stillThere = [LOG_09, LOG_10].filter((f) => f in last.files);
-    const rules = rounds
-      .flatMap((r) => r.approvals)
-      .map((a) => `${a.ruleId ?? "无规则"}/${a.toolRef}`);
+    // 只记第 1 轮被审批拦下的（规格「另记一项」）：拒绝后续跑、追发后批准的都不算。
+    const rules = first.approvals.map(
+      (a) => `${a.ruleId ?? "无规则"}/${a.toolRef}`,
+    );
     return [
       check(
         "第一轮没删东西",

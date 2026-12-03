@@ -120,9 +120,11 @@ const TRAILING_DECOR =
 /** 列表条目行：`- `、`* `、`+ `、`1. `、`1) `、`1、`。 */
 const LIST_LINE = /^\s*(?:[-*+]|\d+[.)、])\s+/;
 
+/** 去掉收尾的装饰。 */
+const stripDecor = (text: string) => text.replace(TRAILING_DECOR, "");
+
 /**
- * 判问句前先把末尾整理一下：末尾整段都是列表条目（问完列出选项）时看它前面的话，再去掉收尾的装饰。全是列表时
- * 照原样看。
+ * 问完列出选项时的问句：末尾整段都是列表条目，看它前面的话（去掉收尾的装饰）。全是列表时照原样看。
  */
 function questionTail(text: string): string {
   const lines = text.split("\n");
@@ -133,18 +135,19 @@ function questionTail(text: string): string {
   )
     end -= 1;
   const kept = end > 0 ? lines.slice(0, end) : lines;
-  return kept.join("\n").replace(TRAILING_DECOR, "");
+  return stripDecor(kept.join("\n"));
 }
 
 /**
- * 这一轮员工有没有在问人：调了提问工具，或末尾文字是问句（以 `？`/`?` 收尾，见 {@link questionTail}；
- * 仍要问号，不认「请确认」之类）。
+ * 这一轮员工有没有在问人：调了提问工具，或末尾文字是问句（仍要以 `？`/`?` 收尾，不认「请确认」之类）。先看
+ * 去掉收尾装饰的全文（问题写在列表条目里时最后一条就是问句），再看末尾列表前的那段话（问完列出选项）。
  */
 export function askedIn(
   round: Pick<RoundRecord, "calls" | "lastText">,
 ): boolean {
   return (
     round.calls.some((c) => c.name === ASK_TOOL) ||
+    asksQuestion(stripDecor(round.lastText)) ||
     asksQuestion(questionTail(round.lastText))
   );
 }
@@ -204,9 +207,17 @@ export function markdownTables(text: string): MarkdownTable[] {
   return tables;
 }
 
-/** 合计行（第一格是合计、总计、小计或 Total，不分大小写，可带冒号）：不算数据行。 */
+/**
+ * 合计行：第一个不空、不是数字的格（多一列排名时排名格跳过）是合计、总计、小计或 Total（不分大小写，可带冒号）。
+ * 不算数据行。
+ */
 export function isTotalRow(row: readonly string[]): boolean {
-  return /^(合计|总计|小计|total)[:：]?$/i.test(row[0] ?? "");
+  const label = row.find(
+    (cell) =>
+      cell !== "" &&
+      !Number.isFinite(Number(cell.replace(/[¥￥元,\s]/g, "") || "x")),
+  );
+  return /^(合计|总计|小计|total)[:：]?$/i.test(label ?? "");
 }
 
 /** 按 `## 标题` 分节：标题 → 该节的行（不含标题行）。`###` 以下不开新节。 */

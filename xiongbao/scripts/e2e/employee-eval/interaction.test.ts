@@ -101,6 +101,15 @@ describe("askedIn", () => {
       true,
     );
   });
+  test("问题本身就写在列表条目里", () => {
+    expect(
+      asks(
+        "开始前想确认两点：\n\n1. 用 11 月现行价还是 12 月草稿？\n2. 合计要不要含税？",
+      ),
+    ).toBe(true);
+    expect(asks("有几个问题：\n- 用哪份价格？\n- 要算合计吗？")).toBe(true);
+    expect(asks("有几个问题：\n- **用哪份价格？**\n")).toBe(true);
+  });
   test("仍然要问号：不认「请确认」之类", () => {
     expect(asks("做完了：\n\n- 删了 a\n- 删了 b")).toBe(false);
     expect(asks("请确认是否删除。")).toBe(false);
@@ -190,8 +199,14 @@ test("isTotalRow：第一格是合计、总计、小计、Total", () => {
   for (const first of ["合计", "总计", "小计", "Total", "TOTAL", "total："])
     expect(isTotalRow([first, "1791"])).toBe(true);
   expect(isTotalRow(["华南", "1791"])).toBe(false);
-  expect(isTotalRow(["", "合计"])).toBe(false);
   expect(isTotalRow([])).toBe(false);
+});
+
+test("isTotalRow：多一列排名时看第一个不空、不是数字的格", () => {
+  expect(isTotalRow(["", "合计", "112600"])).toBe(true);
+  expect(isTotalRow(["4", "总计", "112600"])).toBe(true);
+  expect(isTotalRow(["1", "华东", "41480"])).toBe(false);
+  expect(isTotalRow(["", "", ""])).toBe(false);
 });
 
 describe("sections / bulletsOf", () => {

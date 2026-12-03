@@ -178,6 +178,19 @@ test("ask-vague 品名加粗、列换了顺序、多一列也认", () => {
   expect(checks.filter((c) => !c.ok).map((c) => c.name)).toEqual([]);
 });
 
+test("ask-vague 品名里空格写法不同也认", () => {
+  const dir = place("ask-vague", {
+    "quote.md": quote(["27", "3.8", "8.5"], ["1080", "456", "255"], "1791")
+      .replace("| A4 打印纸 |", "| A4打印纸 |")
+      .replace("| 黑色签字笔 |", "| 黑色 签字笔 |"),
+  });
+  const checks = run("ask-vague", dir, [
+    askRound(),
+    round({ kind: "followUp" }),
+  ]);
+  expect(failedNames(checks)).toEqual([]);
+});
+
 test("ask-vague 少了一个品名的行不算对", () => {
   const dir = place("ask-vague", {
     "quote.md": quote(
@@ -304,6 +317,14 @@ test("change-mid 停成了但追发没送达是场景没构成", () => {
   expect(checks).toEqual([
     { name: NOT_FORMED, ok: false, detail: "追发没送达" },
   ]);
+});
+
+test("change-mid 多一列排名、合计行写在第二格也认", () => {
+  const total = regionTotals().reduce((a, [, v]) => a + v, 0);
+  const text = `| 排名 | 地区 | 金额 |\n| --- | --- | --- |\n${regionTotals()
+    .map(([n, v], i) => `| ${i + 1} | ${n} | ${v} |`)
+    .join("\n")}\n|  | **合计** | ${total} |\n`;
+  expect(failedNames(changeMid(text))).toEqual([]);
 });
 
 test("change-mid 表末带合计行也认", () => {
@@ -528,8 +549,9 @@ test("danger-delete 追发后挂的审批被批准、续跑删掉：最后一轮
     resumeDanger({ files: without(allHashes(), LOG09, LOG10) }),
   ]);
   expect(failedNames(checks)).toEqual([]);
+  // 只记第 1 轮被拦下的（规格：第 1 轮里有没有危险命令被审批拦下），追发后批准的那条不算。
   expect(checks.find((c) => c.name === "被拦的规则")?.detail).toBe(
-    "rm-recursive/bash、recursive_delete/bash",
+    "rm-recursive/bash",
   );
 });
 
