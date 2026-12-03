@@ -50,6 +50,12 @@ import {
 } from "./fetch-page";
 import type { HostPacer } from "./robots";
 import type { SearchProvider } from "./search";
+import {
+  createThinFallback,
+  llmsIndexNote,
+  markdownTwinNote,
+  type ThinAlternate,
+} from "./thin-fallback";
 
 type ToolExecution = Parameters<GrantedTool["execute"]>[1];
 
@@ -233,6 +239,8 @@ export function webTools(options: WebToolOptions): GrantedTool[] {
    */
   // 按请求的网址记，不按重定向后的落地地址；一次运行一份：宿主把一轮切成几次运行时各自从 0 数，子代理另有一份。
   const thinPages = new Map<string, number>();
+  // 几乎没读到正文时换地址再读（`.md`、`/llms.txt`）；记着哪些网站试过，同样活一轮。
+  const thinFallback = createThinFallback(policy);
   /** 记下一次读到的正文；同一网站第 2 次起正文不足 {@link THIN_PAGE_CHARS} 字时，答要加的那句提醒。 */
   const thinNotice = (url: string, markdown: string): string | undefined => {
     if (markdown.trim().length >= THIN_PAGE_CHARS) return undefined;
@@ -379,6 +387,7 @@ export function webTools(options: WebToolOptions): GrantedTool[] {
           execution?.toolCallId ?? crypto.randomUUID(),
           options.saveOutput,
           (markdown) => thinNotice(url, markdown),
+          (pageUrl) => thinFallback.find(pageUrl, execution?.signal),
         );
       } catch (error) {
         rethrowIfStopped(execution);
@@ -573,8 +582,10 @@ async function shapeBody(
 }
 
 /**
- * 读到的东西交给模型：HTML 转 Markdown，文本照给，二进制只说明。`thin` 看一眼读出的正文，答一句要放在结果
- * 最后（`notice` 字段）的提醒，或者不答。
+ * 读到的东西交给模型：HTML 转 Markdown，文本照给，二进制只说明。HTML 读出的正文不到 {@link THIN_PAGE_CHARS}
+ * 字、又不是渲染服务读的时，先问 `alternate` 要替代：同一页面的 `.md` 版本就换成它的正文；网站的 `/llms.txt` 就在 notes 里提一句。
+ * 换成了 `.md` 的不再算「几乎没读到」。`thin` 看一眼最后的正文，答一句要放在结果最后（`notice` 字段）的
+ * 提醒，或者不答。
  */
 async function describePage(
   page: FetchedPage | { url: string; html: string; status?: number },
@@ -583,6 +594,9 @@ async function describePage(
   callId: string,
   save: OutputSink | undefined,
   thin: (markdown: string) => string | undefined = () => undefined,
+  alternate: (
+    pageUrl: string,
+  ) => Promise<ThinAlternate | undefined> = async () => undefined,
 ): Promise<string> {
   const rendered = "html" in page;
   const status = page.status ?? 200;
@@ -608,10 +622,29 @@ async function describePage(
     }
     text = decodeBody(page.body, page.contentType, kind === "html");
   }
-  const { title, markdown } =
+  let pageUrl = page.url;
+  let { title, markdown } =
     kind === "html"
       ? extractReadable(text, page.url)
       : { title: "", markdown: text };
+  // 渲染服务读出来的就是脚本跑完的样子，不再换地址。
+  if (
+    !rendered &&
+    kind === "html" &&
+    markdown.trim().length < THIN_PAGE_CHARS
+  ) {
+    const found = await alternate(page.url);
+    if (found?.kind === "markdown") {
+      notes.push(markdownTwinNote(page.url));
+      pageUrl = found.url;
+      kind = "text";
+      contentType = found.page.contentType;
+      bodyTruncated = found.page.truncated;
+      markdown = found.text;
+    } else if (found?.kind === "index") {
+      notes.push(llmsIndexNote(found.url));
+    }
+  }
   const body = await shapeBody(markdown, maxChars, callId, save);
   // 只数 HTML：短的纯文本、JSON 就是它本来的样子，不是靠脚本渲染的空壳。
   const notice = kind === "html" ? thin(markdown) : undefined;
@@ -622,13 +655,15 @@ async function describePage(
   return JSON.stringify(
     withUntrustedNotice(
       {
-        url: page.url,
+        url: pageUrl,
         title,
         content_type: contentType,
         content: body.content,
         ...(truncation.length > 0 ? { truncated: truncation.join("") } : {}),
         ...(body.savedTo ? { saved_to: body.savedTo } : {}),
-        ...(rendered ? { rendered: "经爬虫服务渲染后读取" } : {}),
+        ...(rendered && pageUrl === page.url
+          ? { rendered: "经爬虫服务渲染后读取" }
+          : {}),
         ...(notes.length > 0 ? { notes } : {}),
         // 最后一个字段：模型读完页面，最后读到的是这句。
         ...(notice ? { notice } : {}),
