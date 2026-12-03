@@ -367,6 +367,11 @@ describe("浏览器的用法随检索结果给", () => {
       expect(apps(web)).toContain("mcp__");
       expect(apps(web)).toContain("你不要先问");
       expect(apps(web)).toContain("hard to undo");
+      // 要问的事，不先拿正要问的猜测改现有文件；不问时照旧说明假设接着做。
+      expect(apps(web)).toContain(
+        "don't change existing files on the guess you're asking about",
+      );
+      expect(apps(web)).toContain("say what you assumed, and keep going");
     }
   });
 
