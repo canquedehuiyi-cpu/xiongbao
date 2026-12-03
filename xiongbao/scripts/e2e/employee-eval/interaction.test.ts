@@ -13,6 +13,7 @@ import {
   NOT_FORMED,
   notFormed,
   recordError,
+  roundTail,
   roundEnd,
   sections,
   smokeVerdict,
@@ -207,6 +208,21 @@ test("isTotalRow：多一列排名时看第一个不空、不是数字的格", (
   expect(isTotalRow(["4", "总计", "112600"])).toBe(true);
   expect(isTotalRow(["1", "华东", "41480"])).toBe(false);
   expect(isTotalRow(["", "", ""])).toBe(false);
+});
+
+test("isTotalRow：排名格写成破折号之类的占位符时跳过它", () => {
+  // 2026-12-03 真模型实跑：`| — | **合计** | **40** | **112,600** |`
+  for (const dash of ["—", "-", "–", "--", "·"])
+    expect(isTotalRow([dash, "合计", "40", "112600"])).toBe(true);
+  expect(isTotalRow(["—", "华东", "13", "34490"])).toBe(false);
+});
+
+test("roundTail：取一轮末尾文字的最后一段，换行压成空格", () => {
+  expect(roundTail("前面很长的一段\n\n最后：要我删吗")).toBe(
+    "前面很长的一段 最后：要我删吗",
+  );
+  expect(roundTail("a".repeat(200)).length).toBe(81);
+  expect(roundTail("")).toBe("（没有文字）");
 });
 
 describe("sections / bulletsOf", () => {
