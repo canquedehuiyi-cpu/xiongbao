@@ -23,7 +23,8 @@
 #   employee-eval-codex        同样的题（输入 tasks 选的那些，含 Excel、Word、PPT 等办公交付题）交给 Codex CLI（codex exec），同一个模型、同一套判分。
 #   employee-eval-report       把两边结果合成一张对比表（步骤摘要 + artifact）；有单聊路径的结果时，看板和单聊并排。
 #   employee-capability-smoke  每期能力一个最小场景（计划、子代理、改完跑测试、长任务续跑、思考、编辑/检索工具），日常回归；
-#                              另有后台长跑两个场景 disconnect / reconnect（scenarios 填 background，真模型走单聊路径）。
+#                              另有后台长跑两个场景 disconnect / reconnect（scenarios 填 background，真模型走单聊路径），
+#                              以及交互四个多轮场景 ask-vague / change-mid / danger-delete / edit-after（scenarios 填 interaction，单聊路径）。
 #
 # 模型和提供方都是输入（provider / model / base_url），两边脚本从同一组输入读，不写死 DeepSeek；key 仍是
 # 上面那个 Environment secret；provider 选 aihub（AIHUB 中转，OpenAI 兼容）时改用同一个 Environment 里的 AIHUB_API_KEY，
@@ -77,7 +78,7 @@ on:
           - "1"
           - "0"
       scenarios:
-        description: "冒烟场景：all（plan,subagent,code,long,reasoning,edit-grep 六个），background（后台长跑 disconnect,reconnect，真模型走单聊路径，各约 3～5 分钟、上限 15 分钟），或逗号分隔的场景名，可混写如 all,background"
+        description: "冒烟场景：all（plan,subagent,code,long,reasoning,edit-grep 六个），background（后台长跑 disconnect,reconnect，真模型走单聊路径，各约 3～5 分钟、上限 15 分钟），interaction（交互四个：ask-vague,change-mid,danger-delete,edit-after，真模型各约 5～10 分钟，上限 10～12 分钟），或逗号分隔的场景名，可混写如 all,background"
         type: string
         default: all
       provider:
@@ -443,7 +444,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: model-e2e
     # 六个最小场景各自 5 到 12 分钟的上限（共 42 分钟），再加后台长跑两个场景各 15 分钟的上限（scenarios 填 background），
-    # 再加起服务的时间。
+    # 再加交互四个场景的上限（10、12、12、10，共 44 分钟，scenarios 填 interaction），再加起服务的时间。
+    # 注意：三组全选（all,background,interaction）上限合计 116 分钟，超过下面的 100，要全选时先调大 timeout-minutes。
     timeout-minutes: 100
     services:
       # PostgreSQL 17 with pgvector: migration 0000 creates the `vector` extension.
