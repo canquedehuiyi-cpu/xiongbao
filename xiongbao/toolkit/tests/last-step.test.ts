@@ -684,17 +684,17 @@ describe("checkpoints halfway and three quarters through a run", () => {
       "Halfway through this run's steps. The acceptance criteria you accepted: «对比表格 + 每行官方出处链接 + 检索日期 + 结论». Check them item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.",
     );
     expect(checkpointHalfNotice()).toBe(
-      "Halfway through this run's steps. Check them item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.",
+      "Halfway through this run's steps. Check the task's acceptance criteria item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.",
     );
     expect(checkpointHalfNotice("   ")).toBe(checkpointHalfNotice());
   });
 
   test("the three-quarters text asks for one of two things next, with or without the criteria", () => {
     expect(checkpointThreeQuartersNotice("表格、链接")).toBe(
-      "Three quarters of this run's steps are used. The acceptance criteria you accepted: «表格、链接». Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or reply with each criterion that is still unmet and exactly what is missing. Do not run more checks or polish further.",
+      "Three quarters of this run's steps are used. The acceptance criteria you accepted: «表格、链接». Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or name each criterion that is still unmet and exactly what is missing, then work only on those. Do not run more checks or polish further.",
     );
     expect(checkpointThreeQuartersNotice()).toBe(
-      "Three quarters of this run's steps are used. Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or reply with each criterion that is still unmet and exactly what is missing. Do not run more checks or polish further.",
+      "Three quarters of this run's steps are used. Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or name each of the task's acceptance criteria that is still unmet and exactly what is missing, then work only on those. Do not run more checks or polish further.",
     );
   });
 
@@ -705,6 +705,15 @@ describe("checkpoints halfway and three quarters through a run", () => {
     expect(notice).not.toContain("乙");
     expect(checkpointHalfNotice("甲".repeat(600))).toContain(
       `«${"甲".repeat(600)}»`,
+    );
+  });
+
+  test("guillemets in the criteria become 「」 and line breaks one space, so the quote stays one line and closes once", () => {
+    expect(checkpointHalfNotice("必需：«表格»\n\n  链接\r\n日期")).toContain(
+      "«必需：「表格」 链接 日期»",
+    );
+    expect(checkpointThreeQuartersNotice(`«${"甲".repeat(600)}»`)).toContain(
+      `«「${"甲".repeat(599)}…»`,
     );
   });
 
@@ -842,7 +851,7 @@ describe("checkpoints halfway and three quarters through a run", () => {
     ]);
   });
 
-  test("a result without criteria of its own, or a refusal, leaves the call's criteria quoted", async () => {
+  test("a result without criteria of its own leaves the call's criteria quoted", async () => {
     const { callWith } = recording({}, 80);
     await callWith(acceptedAt(1, {}));
     const own = acceptedAt(
@@ -857,13 +866,97 @@ describe("checkpoints halfway and three quarters through a run", () => {
     expect(warningsIn(await callWith(own), own.length)).toEqual([
       checkpointHalfNotice("模型自己写的标准"),
     ]);
+  });
+
+  test("a refused accept_task does not replace the criteria the last accepted one took", async () => {
+    const { callWith } = recording({}, 80);
+    await callWith(acceptedAt(1, {}));
     const refused = acceptedAt(
       60,
-      { 2: { criteria: "模型自己写的标准" } },
-      { 2: "Refused. 这件活现在接不了：它已经结束或已经被接下了。" },
+      {
+        2: { criteria: "接下的那件活的标准" },
+        5: { criteria: "没接成的另一件" },
+      },
+      { 5: "Refused. 这件活现在接不了：它已经结束或已经被接下了。" },
     );
     expect(warningsIn(await callWith(refused), refused.length)).toEqual([
-      checkpointThreeQuartersNotice("模型自己写的标准"),
+      checkpointThreeQuartersNotice("接下的那件活的标准"),
+    ]);
+    const onlyRefused = acceptedAt(
+      60,
+      { 2: { criteria: "没接成的另一件" } },
+      { 2: "Refused. 这件活现在接不了：它已经结束或已经被接下了。" },
+    );
+    expect(warningsIn(await callWith(onlyRefused), onlyRefused.length)).toEqual(
+      [checkpointThreeQuartersNotice()],
+    );
+  });
+
+  /** The card handed in (`deliver_task` answered `delivered`), as a step of the prompt. */
+  const handedIn = (delivered: boolean): Message[] => [
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: "deliver-1",
+          toolName: "deliver_task",
+          input: "{}",
+        },
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "deliver-1",
+          toolName: "deliver_task",
+          output: {
+            type: "text",
+            value: delivered
+              ? '{"delivered":true,"taskId":"t1"}'
+              : '{"bounced":true,"missing":["汇总表"]}',
+          },
+        },
+      ],
+    },
+  ];
+
+  test("a card handed in before the person's next message is no longer quoted, one bounced still is", async () => {
+    const prompts = (delivered: boolean): Message[] => [
+      ...acceptedAt(2, { 1: { criteria: "上一件活的标准" } }),
+      ...handedIn(delivered),
+      { role: "user", content: [{ type: "text", text: "再帮我查一件。" }] },
+    ];
+    for (const delivered of [true, false]) {
+      const steps = {};
+      startRun(steps, [], new Map(), true);
+      const { callWith } = recording({}, 80, steps);
+      const earlier = prompts(delivered);
+      await callWith(earlier);
+      const half = [
+        ...earlier,
+        ...Array.from({ length: 39 }, () => ({ role: "assistant" })),
+      ];
+      expect(warningsIn(await callWith(half), half.length)).toEqual([
+        delivered
+          ? checkpointHalfNotice()
+          : checkpointHalfNotice("上一件活的标准"),
+      ]);
+    }
+  });
+
+  test("handed in with the person yet to say more, the card's criteria are still quoted", async () => {
+    const { callWith } = recording({}, 80);
+    await callWith(acceptedAt(1, {}));
+    const half = [
+      ...acceptedAt(2, { 1: { criteria: "这件活的标准" } }),
+      ...handedIn(true),
+      ...Array.from({ length: 37 }, () => ({ role: "assistant" })),
+    ];
+    expect(warningsIn(await callWith(half), half.length)).toEqual([
+      checkpointHalfNotice("这件活的标准"),
     ]);
   });
 });

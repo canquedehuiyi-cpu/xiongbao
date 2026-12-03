@@ -202,7 +202,7 @@ function cut(text: string, max: number): { text: string; truncated: boolean } {
 }
 
 /**
- * 正文不到这么多字的网页算「几乎没读到」：靠脚本渲染的空壳页。验收 B1（2026-12-03）里一个价格页每次只回
+ * 正文不到这么多字的 HTML 网页算「几乎没读到」：靠脚本渲染的空壳页。验收 B1（2026-12-03）里一个价格页每次只回
  * 380–460 字，换着网址、换着抓法又耗了约 30 步。
  */
 export const THIN_PAGE_CHARS = 500;
@@ -613,7 +613,8 @@ async function describePage(
       ? extractReadable(text, page.url)
       : { title: "", markdown: text };
   const body = await shapeBody(markdown, maxChars, callId, save);
-  const notice = thin(markdown);
+  // 只数 HTML：短的纯文本、JSON 就是它本来的样子，不是靠脚本渲染的空壳。
+  const notice = kind === "html" ? thin(markdown) : undefined;
   const truncation = [
     ...(body.truncated ? [body.truncated] : []),
     ...(bodyTruncated ? ["网页太大，只读了开头的一部分。"] : []),

@@ -43,11 +43,17 @@ export const STEPS_LEFT_3_NOTICE =
 export const CHECKPOINT_CRITERIA_CHARS = 600;
 
 /**
- * The sentence that quotes the criteria the run accepted (`accept_task`'s `criteria`), cut to
- * {@link CHECKPOINT_CRITERIA_CHARS}; empty when there are none, so the notice reads on without it.
+ * The sentence that quotes the criteria the run accepted (`accept_task`'s `criteria`), or empty when
+ * there are none, so the notice reads on without it. « and » inside become 「 and 」, so the quote
+ * closes once, and line breaks become one space, so it stays one line; then it is cut to
+ * {@link CHECKPOINT_CRITERIA_CHARS}.
  */
-function acceptedCriteria(criteria: string | undefined): string {
-  const text = criteria?.trim() ?? "";
+function quotedCriteria(criteria: string | undefined): string {
+  const text = (criteria ?? "")
+    .replaceAll("«", "「")
+    .replaceAll("»", "」")
+    .replace(/\s*[\r\n]+\s*/g, " ")
+    .trim();
   if (!text) return "";
   const chars = Array.from(text);
   const quoted =
@@ -63,24 +69,27 @@ function acceptedCriteria(criteria: string | undefined): string {
  * task and kept polishing against a bar they set themselves; the 10-step line came too late to stop
  * them. This asks for the check against the task's own criteria while there is room to deliver.
  *
- * `criteria` is what the run's latest `accept_task` call this turn accepted: quoted back, because a
- * checkpoint that only said "the task's acceptance criteria" was ignored (验收 B1, 2026-12-03: the
- * model had met them on step 45 and polished for 118 steps more). Without it the sentence that quotes
- * them is left out and the rest stands; "deliver now" then means handing in the answer. Never written
- * into the conversation.
+ * `criteria` is what the card the run is working on was accepted with (the latest accepted
+ * `accept_task`, `toolkit/src/runtime/last-step.ts`): quoted back, because a checkpoint that only said
+ * "the task's acceptance criteria" was ignored (验收 B1, 2026-12-03: the model had met them on step 45
+ * and polished for 118 steps more). Without them it asks after the task's acceptance criteria instead;
+ * "deliver now" then means handing in the answer. Never written into the conversation.
  */
 export function checkpointHalfNotice(criteria?: string): string {
-  return `Halfway through this run's steps.${acceptedCriteria(criteria)} Check them item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.`;
+  const quoted = quotedCriteria(criteria);
+  return `Halfway through this run's steps.${quoted} Check ${quoted ? "them" : "the task's acceptance criteria"} item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.`;
 }
 
 /**
  * Sent on that one call only when a run reaches three quarters of its steps
  * (`step === floor(lastStep * 3 / 4)`, limit at least 15). Harder than the halfway one: the next step
- * must either deliver or name each criterion still unmet and what is missing, with no more checks or
- * polish. `criteria` as for {@link checkpointHalfNotice}. Never written into the conversation.
+ * either delivers, or names each criterion still unmet and what is missing and then works only on
+ * those, with no more checks or polish. Not a bare reply: a run nobody watches would end on it with the
+ * work half done. `criteria` as for {@link checkpointHalfNotice}. Never written into the conversation.
  */
 export function checkpointThreeQuartersNotice(criteria?: string): string {
-  return `Three quarters of this run's steps are used.${acceptedCriteria(criteria)} Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or reply with each criterion that is still unmet and exactly what is missing. Do not run more checks or polish further.`;
+  const quoted = quotedCriteria(criteria);
+  return `Three quarters of this run's steps are used.${quoted} Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or name ${quoted ? "each criterion" : "each of the task's acceptance criteria"} that is still unmet and exactly what is missing, then work only on those. Do not run more checks or polish further.`;
 }
 
 /**

@@ -491,10 +491,13 @@ describe("web_fetch: a site that keeps answering almost nothing", () => {
   const shell = html(
     `<!doctype html><html><head><title>价格</title></head><body><div id="root"></div><p>加载中，请开启 JavaScript。</p></body></html>`,
   );
-  const text = (chars: number) => () =>
-    new Response("价".repeat(chars), {
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    });
+  /** An HTML page whose readable body is `chars` characters. */
+  const page = (chars: number) =>
+    html(
+      `<!doctype html><html><body><article><p>${"价".repeat(chars)}</p></article></body></html>`,
+    );
+  const plain = (body: string, type: string) => () =>
+    new Response(body, { headers: { "content-type": type } });
   /** Each answer's note to the model, or null when it has none. */
   const notices = (answers: string[]): (string | null)[] =>
     answers.map((answer) => {
@@ -543,11 +546,19 @@ describe("web_fetch: a site that keeps answering almost nothing", () => {
   });
 
   test("a page of 500 characters or more is not counted", async () => {
+    // The boundary is the readable body as extracted, so check the pages are what they say.
+    for (const chars of [499, 500])
+      expect(
+        extractReadable(
+          `<!doctype html><html><body><article><p>${"价".repeat(chars)}</p></article></body></html>`,
+          "https://c.example/",
+        ).markdown.trim().length,
+      ).toBe(chars);
     const { policy } = site({
-      "https://c.example/full": text(500),
-      "https://c.example/long": text(2000),
-      "https://c.example/thin": text(499),
-      "https://c.example/thin-again": text(10),
+      "https://c.example/full": page(500),
+      "https://c.example/long": page(2000),
+      "https://c.example/thin": page(499),
+      "https://c.example/thin-again": page(10),
     });
     const { fetch } = tools({ fetchPolicy: policy });
     const answers = [];
@@ -560,6 +571,31 @@ describe("web_fetch: a site that keeps answering almost nothing", () => {
     ])
       answers.push(await fetch.execute({ url }));
     expect(notices(answers)).toEqual([null, null, null, null, NOTICE(2)]);
+  });
+
+  test("only HTML pages are counted: short text and JSON are what they are", async () => {
+    const { policy } = site({
+      "https://api.e.example/price.json": plain(
+        '{"price":1}',
+        "application/json",
+      ),
+      "https://api.e.example/price.txt": plain("1 元", "text/plain"),
+      "https://api.e.example/again.json": plain(
+        '{"price":2}',
+        "application/json",
+      ),
+      "https://api.e.example/shell": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const answers = [];
+    for (const url of [
+      "https://api.e.example/price.json",
+      "https://api.e.example/price.txt",
+      "https://api.e.example/again.json",
+      "https://api.e.example/shell",
+    ])
+      answers.push(await fetch.execute({ url }));
+    expect(notices(answers)).toEqual([null, null, null, null]);
   });
 
   test("www. and letter case are the same site", async () => {

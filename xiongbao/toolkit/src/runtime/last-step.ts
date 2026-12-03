@@ -26,7 +26,11 @@ import {
 import { droppedConnection } from "../network-error";
 import { repeatedCheck, type SeenCommand } from "./repeated-checks";
 import { withReplayedReasoning } from "./replayed-reasoning";
-import { DEFAULT_CONTEXT_WINDOW, foldEarlyResults } from "./turn-folding";
+import {
+  DEFAULT_CONTEXT_WINDOW,
+  FOLDED_PREFIX,
+  foldEarlyResults,
+} from "./turn-folding";
 import { unkeptPromise } from "./unkept-promise";
 
 export { STEP_LIMIT_EVENT, type StepLimitPayload };
@@ -191,51 +195,87 @@ export function stepNotice(
 const ACCEPT_TOOL = "accept_task";
 
 /**
- * The criteria the latest `accept_task` call anywhere in the prompt took the card on with, or
- * undefined when there is none, or it has none.
+ * The criteria of the card the run is working on: the latest `accept_task` anywhere in the prompt
+ * that took a card on, or undefined when there is none, it has none, or that card is done with.
  *
- * The whole history, not only this turn: a run that ran away is often carried on after a 「继续」,
- * and the card it is working on is still the one it accepted before that message. The card's own
- * criteria come first: when the person set theirs while the card waited, the call's result says so
- * (`criteria` beside `accepted: true`, `server/src/tasks/delivery-tools.ts`), and those are what
- * stand; otherwise the call's own `criteria`. A call's input, and its result, may be JSON text.
+ *  - The whole history, not only this turn: a run that ran away is often carried on after a 「继续」,
+ *    and the card it works on is still the one it accepted before that message.
+ *  - Only a call whose result says `accepted: true` takes a card on (`server/src/tasks/delivery-tools.ts`).
+ *    A refused one does not replace the card before it. A result folded away (`[已折叠：…]`) is taken
+ *    as accepted: it was long, and a refusal is short.
+ *  - The card's own criteria come first: when the person set theirs while the card waited, the result
+ *    names them (`criteria` beside `accepted: true`), and those stand; otherwise the call's own.
+ *  - A card handed in (`deliver_task` answered `delivered: true`) and followed by a new message from
+ *    the person is done with: what they ask next is not that card.
+ * A call's input, and its result, may be JSON text.
  */
 function acceptedCriteria(prompt: Prompt): string | undefined {
-  let latest: { id: string; criteria: string | undefined } | undefined;
+  let card: { criteria: string | undefined; handedIn: boolean } | undefined;
+  const asked = new Map<string, string | undefined>();
+  const delivering = new Set<string>();
   for (const message of prompt) {
+    if (message.role === "user") {
+      if (card?.handedIn) card = undefined;
+      continue;
+    }
     if (!Array.isArray(message.content)) continue;
     if (message.role === "assistant") {
-      for (const part of message.content)
-        if (part.type === "tool-call" && part.toolName === ACCEPT_TOOL)
-          latest = { id: part.toolCallId, criteria: criteriaOf(part.input) };
-    } else if (message.role === "tool" && latest) {
       for (const part of message.content) {
-        if (part.type !== "tool-result" || part.toolCallId !== latest.id)
-          continue;
-        const theirs = cardCriteriaOf(plainResult(resultText(part.output)));
-        if (theirs !== undefined) latest.criteria = theirs;
+        if (part.type !== "tool-call") continue;
+        if (part.toolName === ACCEPT_TOOL)
+          asked.set(part.toolCallId, criteriaOf(part.input));
+        else if (part.toolName === DELIVER_TOOL)
+          delivering.add(part.toolCallId);
+      }
+    } else if (message.role === "tool") {
+      for (const part of message.content) {
+        if (part.type !== "tool-result") continue;
+        const result = plainResult(resultText(part.output));
+        if (asked.has(part.toolCallId)) {
+          const own = asked.get(part.toolCallId);
+          asked.delete(part.toolCallId);
+          const taken = takenOn(result);
+          if (taken)
+            card = { criteria: taken.criteria ?? own, handedIn: false };
+        } else if (delivering.has(part.toolCallId)) {
+          delivering.delete(part.toolCallId);
+          if (card && handedIn(result)) card.handedIn = true;
+        }
       }
     }
   }
-  return latest?.criteria;
+  return card?.criteria;
 }
 
-/** The card's criteria an accepted `accept_task` result names (the person's own), or undefined. */
-function cardCriteriaOf(result: string): string | undefined {
-  let parsed: unknown;
+/**
+ * What an `accept_task` result says of the card: taken on (`accepted: true`), with the person's own
+ * criteria when it names them; undefined when the call was refused. A folded result is taken on.
+ */
+function takenOn(result: string): { criteria?: string } | undefined {
+  if (result.startsWith(FOLDED_PREFIX)) return {};
+  const parsed = jsonObject(result);
+  if (parsed?.accepted !== true) return undefined;
+  const criteria = criteriaOf(parsed);
+  return criteria === undefined ? {} : { criteria };
+}
+
+/** Whether a `deliver_task` result says the card was handed in: `delivered: true`, not bounced. */
+function handedIn(result: string): boolean {
+  return jsonObject(result)?.delivered === true;
+}
+
+/** A result's JSON object, or undefined when it is not one (a refusal, plain text). */
+function jsonObject(text: string): Record<string, unknown> | undefined {
   try {
-    parsed = JSON.parse(result);
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
   } catch {
-    // A refusal or plain text: no card was taken on.
     return undefined;
   }
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    (parsed as { accepted?: unknown }).accepted !== true
-  )
-    return undefined;
-  return criteriaOf(parsed);
 }
 
 /** A call's `criteria`, trimmed, from its input or its input's JSON text; undefined when not a non-empty string. */
