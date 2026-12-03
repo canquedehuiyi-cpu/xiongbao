@@ -75,6 +75,7 @@ import {
   type ActorAgentResolver,
   CoworkerUnavailableError,
 } from "./agents/agent-resolver";
+import { askEndsTurnOn, askedPerson } from "./agents/ask-end";
 import { attributeBotAnswers } from "./agents/bot-answers";
 import { RUN_ASSERTION_PROP, runAssertionIn } from "./agents/callback-token";
 import { frameworkLabel, frameworkOf } from "./agents/framework";
@@ -2765,6 +2766,11 @@ async function buildAgent(
        * 计划没做完、改完没校验时提醒照旧。部署开关 `XIONGBAO_DELIVER_ENDS_TURN=off` 回到原样。
        */
       ...(deliverEndsTurnOn() ? { endsTurnAfter: acceptedDelivery } : {}),
+      /*
+       * 问到了人之后的那一步工具关掉，只让员工把问题说出来，这一轮随之结束（`agents/ask-end.ts`）。
+       * 部署开关 `XIONGBAO_ASK_ENDS_TURN=off` 回到原样。
+       */
+      ...(askEndsTurnOn() ? { answersAfter: askedPerson } : {}),
       // A chat the server carries on spends its step budget once over all its rounds, not once each.
       wholeTurn: (runInput) =>
         declaresServerComputerTools(runInput.forwardedProps),
