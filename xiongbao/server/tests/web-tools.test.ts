@@ -481,6 +481,147 @@ describe("web_fetch: reading a page", () => {
   });
 });
 
+/*
+ * 验收 B1（2026-12-03）：一个靠脚本渲染的价格页，web_fetch 每次只拿回 380–460 字，换着网址又抓了约 30 步。
+ * 同一轮里同一主机的正文不足 500 字，从第 2 次起在结果末尾提醒一句：不拦调用。
+ */
+describe("web_fetch: a site that keeps answering almost nothing", () => {
+  const NOTICE = (n: number) =>
+    `This site returned almost no readable content ${n} times in this run (it may need JavaScript). Use a different source, or report the figure as 未查到 with the reason, instead of fetching it again.`;
+  const shell = html(
+    `<!doctype html><html><head><title>价格</title></head><body><div id="root"></div><p>加载中，请开启 JavaScript。</p></body></html>`,
+  );
+  /** An HTML page whose readable body is `chars` characters. */
+  const page = (chars: number) =>
+    html(
+      `<!doctype html><html><body><article><p>${"价".repeat(chars)}</p></article></body></html>`,
+    );
+  const plain = (body: string, type: string) => () =>
+    new Response(body, { headers: { "content-type": type } });
+  /** Each answer's note to the model, or null when it has none. */
+  const notices = (answers: string[]): (string | null)[] =>
+    answers.map((answer) => {
+      const notice = parsed(answer).notice;
+      return typeof notice === "string" ? notice : null;
+    });
+
+  test("the second thin page from one site carries the note with its count, the first none", async () => {
+    const { policy, requested } = site({
+      "https://platform.kimi.example/pricing": shell,
+      "https://platform.kimi.example/docs/pricing": shell,
+      "https://platform.kimi.example/pricing.md": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const answers = [
+      await fetch.execute({ url: "https://platform.kimi.example/pricing" }),
+      await fetch.execute({
+        url: "https://platform.kimi.example/docs/pricing",
+      }),
+      await fetch.execute({ url: "https://platform.kimi.example/pricing.md" }),
+    ];
+    expect(notices(answers)).toEqual([null, NOTICE(2), NOTICE(3)]);
+    // Verbatim, at the end of what the model reads; the page itself is still there, and every call was made.
+    expect(answers[1]?.endsWith(`${JSON.stringify(NOTICE(2))}}`)).toBe(true);
+    expect(parsed(answers[1] ?? "").content).toContain("加载中");
+    expect(requested).toHaveLength(3);
+  });
+
+  test("sites are counted apart", async () => {
+    const { policy } = site({
+      "https://a.example/1": shell,
+      "https://b.example/1": shell,
+      "https://a.example/2": shell,
+      "https://b.example/2": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const answers = [];
+    for (const url of [
+      "https://a.example/1",
+      "https://b.example/1",
+      "https://a.example/2",
+      "https://b.example/2",
+    ])
+      answers.push(await fetch.execute({ url }));
+    expect(notices(answers)).toEqual([null, null, NOTICE(2), NOTICE(2)]);
+  });
+
+  test("a page of 500 characters or more is not counted", async () => {
+    // The boundary is the readable body as extracted, so check the pages are what they say.
+    for (const chars of [499, 500])
+      expect(
+        extractReadable(
+          `<!doctype html><html><body><article><p>${"价".repeat(chars)}</p></article></body></html>`,
+          "https://c.example/",
+        ).markdown.trim().length,
+      ).toBe(chars);
+    const { policy } = site({
+      "https://c.example/full": page(500),
+      "https://c.example/long": page(2000),
+      "https://c.example/thin": page(499),
+      "https://c.example/thin-again": page(10),
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const answers = [];
+    for (const url of [
+      "https://c.example/full",
+      "https://c.example/long",
+      "https://c.example/thin",
+      "https://c.example/full",
+      "https://c.example/thin-again",
+    ])
+      answers.push(await fetch.execute({ url }));
+    expect(notices(answers)).toEqual([null, null, null, null, NOTICE(2)]);
+  });
+
+  test("only HTML pages are counted: short text and JSON are what they are", async () => {
+    const { policy } = site({
+      "https://api.e.example/price.json": plain(
+        '{"price":1}',
+        "application/json",
+      ),
+      "https://api.e.example/price.txt": plain("1 元", "text/plain"),
+      "https://api.e.example/again.json": plain(
+        '{"price":2}',
+        "application/json",
+      ),
+      "https://api.e.example/shell": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const answers = [];
+    for (const url of [
+      "https://api.e.example/price.json",
+      "https://api.e.example/price.txt",
+      "https://api.e.example/again.json",
+      "https://api.e.example/shell",
+    ])
+      answers.push(await fetch.execute({ url }));
+    expect(notices(answers)).toEqual([null, null, null, null]);
+  });
+
+  test("www. and letter case are the same site", async () => {
+    const { policy } = site({
+      "https://www.kimi.example/a": shell,
+      "https://KIMI.example/b": shell,
+      "https://kimi.example/b": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const first = await fetch.execute({ url: "https://www.kimi.example/a" });
+    const second = await fetch.execute({ url: "https://KIMI.example/b" });
+    expect(notices([first, second])).toEqual([null, NOTICE(2)]);
+  });
+
+  test("a new run starts counting again", async () => {
+    const { policy } = site({ "https://d.example/": shell });
+    const earlier = tools({ fetchPolicy: policy }).fetch;
+    await earlier.execute({ url: "https://d.example/" });
+    await earlier.execute({ url: "https://d.example/" });
+    const { fetch } = tools({ fetchPolicy: policy });
+    expect(
+      notices([await fetch.execute({ url: "https://d.example/" })]),
+    ).toEqual([null]);
+  });
+});
+
 /** 假 Crawl4AI：记下收到的请求，按 `answer` 回。 */
 function fakeCrawl4ai(
   answer: (body: Record<string, unknown>) => Response | Promise<Response>,

@@ -5,9 +5,9 @@ import {
 } from "@copilotkit/runtime/v2";
 import { openParts } from "@xiongbao/shared/routine-checklist";
 import {
-  CHECKPOINT_HALF_NOTICE,
-  CHECKPOINT_THREE_QUARTERS_NOTICE,
   COMMAND_TOOL,
+  checkpointHalfNotice,
+  checkpointThreeQuartersNotice,
   LAST_STEP_NOTICE,
   type MadeCall,
   openPartsNudge,
@@ -26,7 +26,11 @@ import {
 import { droppedConnection } from "../network-error";
 import { repeatedCheck, type SeenCommand } from "./repeated-checks";
 import { withReplayedReasoning } from "./replayed-reasoning";
-import { DEFAULT_CONTEXT_WINDOW, foldEarlyResults } from "./turn-folding";
+import {
+  DEFAULT_CONTEXT_WINDOW,
+  FOLDED_PREFIX,
+  foldEarlyResults,
+} from "./turn-folding";
 import { unkeptPromise } from "./unkept-promise";
 
 export { STEP_LIMIT_EVENT, type StepLimitPayload };
@@ -165,17 +169,130 @@ export function unattendedLastStep(parts: number, maxSteps: number): number {
  * a steps-left step gives way to it, the later-stage line (20 steps: half is step 10, also 10 left).
  *
  * Decided by the step's number alone, so a retry of the same step carries the same one notice and no
- * other step does.
+ * other step does. A checkpoint quotes `criteria`, what the turn's latest `accept_task` accepted
+ * ({@link acceptedCriteria}), or goes without them when there are none. Given as a function, it is
+ * read only on a checkpoint step, so the other steps do not scan the prompt for it.
  */
-export function stepNotice(step: number, lastStep: number): string | undefined {
+export function stepNotice(
+  step: number,
+  lastStep: number,
+  criteria?: string | (() => string | undefined),
+): string | undefined {
   const left = lastStep - step;
   if (left === 10 && lastStep >= 15) return STEPS_LEFT_10_NOTICE;
   if (left === 3 && lastStep >= 4) return STEPS_LEFT_3_NOTICE;
   if (lastStep < CHECKPOINT_LEAST_STEPS) return undefined;
-  if (step === Math.floor(lastStep / 2)) return CHECKPOINT_HALF_NOTICE;
+  const accepted = () =>
+    typeof criteria === "function" ? criteria() : criteria;
+  if (step === Math.floor(lastStep / 2))
+    return checkpointHalfNotice(accepted());
   if (step === Math.floor((lastStep * 3) / 4))
-    return CHECKPOINT_THREE_QUARTERS_NOTICE;
+    return checkpointThreeQuartersNotice(accepted());
   return undefined;
+}
+
+/** The tool a coworker takes a board card on with; its `criteria` are what the checkpoints quote. */
+const ACCEPT_TOOL = "accept_task";
+
+/**
+ * The criteria of the card the run is working on: the latest `accept_task` anywhere in the prompt
+ * that took a card on, or undefined when there is none, it has none, or that card is done with.
+ *
+ *  - The whole history, not only this turn: a run that ran away is often carried on after a 「继续」,
+ *    and the card it works on is still the one it accepted before that message.
+ *  - Only a call whose result says `accepted: true` takes a card on (`server/src/tasks/delivery-tools.ts`).
+ *    A refused one does not replace the card before it. A result folded away (`[已折叠：…]`) is taken
+ *    as accepted: it was long, and a refusal is short.
+ *  - The card's own criteria come first: when the person set theirs while the card waited, the result
+ *    names them (`criteria` beside `accepted: true`), and those stand; otherwise the call's own.
+ *  - A card handed in (`deliver_task` answered `delivered: true`) and followed by a new message from
+ *    the person is done with: what they ask next is not that card.
+ * A call's input, and its result, may be JSON text.
+ */
+function acceptedCriteria(prompt: Prompt): string | undefined {
+  let card: { criteria: string | undefined; handedIn: boolean } | undefined;
+  const asked = new Map<string, string | undefined>();
+  const delivering = new Set<string>();
+  for (const message of prompt) {
+    if (message.role === "user") {
+      if (card?.handedIn) card = undefined;
+      continue;
+    }
+    if (!Array.isArray(message.content)) continue;
+    if (message.role === "assistant") {
+      for (const part of message.content) {
+        if (part.type !== "tool-call") continue;
+        if (part.toolName === ACCEPT_TOOL)
+          asked.set(part.toolCallId, criteriaOf(part.input));
+        else if (part.toolName === DELIVER_TOOL)
+          delivering.add(part.toolCallId);
+      }
+    } else if (message.role === "tool") {
+      for (const part of message.content) {
+        if (part.type !== "tool-result") continue;
+        const result = plainResult(resultText(part.output));
+        if (asked.has(part.toolCallId)) {
+          const own = asked.get(part.toolCallId);
+          asked.delete(part.toolCallId);
+          const taken = takenOn(result);
+          if (taken)
+            card = { criteria: taken.criteria ?? own, handedIn: false };
+        } else if (delivering.has(part.toolCallId)) {
+          delivering.delete(part.toolCallId);
+          if (card && handedIn(result)) card.handedIn = true;
+        }
+      }
+    }
+  }
+  return card?.criteria;
+}
+
+/**
+ * What an `accept_task` result says of the card: taken on (`accepted: true`), with the person's own
+ * criteria when it names them; undefined when the call was refused. A folded result is taken on.
+ */
+function takenOn(result: string): { criteria?: string } | undefined {
+  if (result.startsWith(FOLDED_PREFIX)) return {};
+  const parsed = jsonObject(result);
+  if (parsed?.accepted !== true) return undefined;
+  const criteria = criteriaOf(parsed);
+  return criteria === undefined ? {} : { criteria };
+}
+
+/** Whether a `deliver_task` result says the card was handed in: `delivered: true`, not bounced. */
+function handedIn(result: string): boolean {
+  return jsonObject(result)?.delivered === true;
+}
+
+/** A result's JSON object, or undefined when it is not one (a refusal, plain text). */
+function jsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A call's `criteria`, trimmed, from its input or its input's JSON text; undefined when not a non-empty string. */
+function criteriaOf(input: unknown): string | undefined {
+  let value: unknown = input;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const criteria = (value as { criteria?: unknown }).criteria;
+  return typeof criteria === "string" && criteria.trim()
+    ? criteria.trim()
+    : undefined;
 }
 
 /**
@@ -435,7 +552,8 @@ export function answersOnLastStep(
 
   /**
    * What a step that is not the last is told, in ONE message: the repeated-check notice first, then the
-   * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due.
+   * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due. A checkpoint
+   * quotes the criteria of the latest `accept_task` in the whole history ({@link acceptedCriteria}).
    */
   const notices = (prompt: Prompt, step: number, lastStep: number) => {
     steps.commands ??= new Map();
@@ -445,7 +563,8 @@ export function answersOnLastStep(
       lastStep,
       seen: steps.commands,
     });
-    const both = [repeat, stepNotice(step, lastStep)].filter(Boolean);
+    const own = stepNotice(step, lastStep, () => acceptedCriteria(prompt));
+    const both = [repeat, own].filter(Boolean);
     return both.length > 0 ? both.join("\n\n") : undefined;
   };
 

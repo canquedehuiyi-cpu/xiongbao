@@ -37,22 +37,60 @@ export const STEPS_LEFT_3_NOTICE =
   "3 steps left in this run. Hand in now, or answer with the result and what is missing.";
 
 /**
+ * How much of the accepted criteria a checkpoint quotes back: the first 600 characters, then "…".
+ * `accept_task` takes up to 1000; a checkpoint is a reminder, not a second copy of the card.
+ */
+export const CHECKPOINT_CRITERIA_CHARS = 600;
+
+/**
+ * The sentence that quotes the criteria the run accepted (`accept_task`'s `criteria`), or empty when
+ * there are none, so the notice reads on without it. « and » inside become 「 and 」, so the quote
+ * closes once, and line breaks become one space, so it stays one line; then it is cut to
+ * {@link CHECKPOINT_CRITERIA_CHARS}.
+ */
+function quotedCriteria(criteria: string | undefined): string {
+  const text = (criteria ?? "")
+    .replaceAll("«", "「")
+    .replaceAll("»", "」")
+    .replace(/\s*[\r\n]+\s*/g, " ")
+    .trim();
+  if (!text) return "";
+  const chars = Array.from(text);
+  const quoted =
+    chars.length > CHECKPOINT_CRITERIA_CHARS
+      ? `${chars.slice(0, CHECKPOINT_CRITERIA_CHARS).join("")}…`
+      : text;
+  return ` The acceptance criteria you accepted: «${quoted}».`;
+}
+
+/**
  * Sent on that one call only when a run reaches half of its steps (`step === floor(lastStep / 2)`,
  * and only when the run's limit is at least 15 steps). Runs that ran away had long since met their
  * task and kept polishing against a bar they set themselves; the 10-step line came too late to stop
  * them. This asks for the check against the task's own criteria while there is room to deliver.
- * Never written into the conversation.
+ *
+ * `criteria` is what the card the run is working on was accepted with (the latest accepted
+ * `accept_task`, `toolkit/src/runtime/last-step.ts`): quoted back, because a checkpoint that only said
+ * "the task's acceptance criteria" was ignored (验收 B1, 2026-12-03: the model had met them on step 45
+ * and polished for 118 steps more). Without them it asks after the task's acceptance criteria instead;
+ * "deliver now" then means handing in the answer. Never written into the conversation.
  */
-export const CHECKPOINT_HALF_NOTICE =
-  "Halfway through this run's steps. Check the task's acceptance criteria item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.";
+export function checkpointHalfNotice(criteria?: string): string {
+  const quoted = quotedCriteria(criteria);
+  return `Halfway through this run's steps.${quoted} Check ${quoted ? "them" : "the task's acceptance criteria"} item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.`;
+}
 
 /**
  * Sent on that one call only when a run reaches three quarters of its steps
- * (`step === floor(lastStep * 3 / 4)`, limit at least 15), for the same reason as the halfway one.
- * Never written into the conversation.
+ * (`step === floor(lastStep * 3 / 4)`, limit at least 15). Harder than the halfway one: the next step
+ * either delivers, or names each criterion still unmet and what is missing and then works only on
+ * those, with no more checks or polish. Not a bare reply: a run nobody watches would end on it with the
+ * work half done. `criteria` as for {@link checkpointHalfNotice}. Never written into the conversation.
  */
-export const CHECKPOINT_THREE_QUARTERS_NOTICE =
-  "Three quarters of this run's steps are used. If the acceptance criteria are met, deliver now and list what is still imperfect; if not, do only what the criteria require.";
+export function checkpointThreeQuartersNotice(criteria?: string): string {
+  const quoted = quotedCriteria(criteria);
+  return `Three quarters of this run's steps are used.${quoted} Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or name ${quoted ? "each criterion" : "each of the task's acceptance criteria"} that is still unmet and exactly what is missing, then work only on those. Do not run more checks or polish further.`;
+}
 
 /**
  * Sent on that one call only when a run keeps running the same kind of successful check: a shell
