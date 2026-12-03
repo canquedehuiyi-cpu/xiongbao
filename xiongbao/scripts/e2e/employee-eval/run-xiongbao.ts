@@ -143,7 +143,9 @@ import {
   runListing,
   serverChecks,
 } from "./deliverables-server";
+import { driveScript, type Script } from "./drive-script";
 import { pitfallPairSeeds } from "./gen-pitfall";
+import { type RoundRecord, snapshotDir } from "./interaction";
 import {
   canSudoAs,
   computerLaunch,
@@ -309,12 +311,13 @@ const tasks: TaskName[] =
   suite === "tasks" ? selectTasks(process.env.EVAL_TASKS, HARD_SUITE) : [];
 const scenarios: SmokeScenario[] =
   suite === "smoke" ? selectSmoke(process.env.EVAL_TASKS) : [];
-/** 这道题实际走的路径：后台长跑冒烟只有单聊路径做得了，不管 `EVAL_PATH`。 */
+/** 这道题实际走的路径：后台长跑冒烟和交互场景（带剧本）只有单聊路径做得了，不管 `EVAL_PATH`。 */
 const pathOf = (scenario?: SmokeScenario): EvalPath =>
-  scenario?.background ? "chat" : evalPath;
+  scenario?.background || scenario?.followUps ? "chat" : evalPath;
 /** 服务器要不要开着「单聊的电脑工具由服务器执行」的部署开关。 */
 const needsChat =
-  evalPath === "chat" || scenarios.some((scenario) => scenario.background);
+  evalPath === "chat" ||
+  scenarios.some((scenario) => scenario.background || scenario.followUps);
 const minutes = taskMinutes(process.env);
 const features = featureProbe(ROOT);
 /**
@@ -1135,6 +1138,8 @@ type Work = {
   via: EvalPath;
   /** 后台长跑冒烟：中途断开 / 重连，见 smoke.ts。 */
   background?: BackgroundKind;
+  /** 交互场景：第一句之后按剧本追发、打断、拒绝审批，每一轮记一条（drive-script.ts）。 */
+  script?: Script;
   /** 产物都在不在（决定要不要追「继续」）。 */
   outputsReady: (dir: string) => boolean;
   judge: (
@@ -1148,6 +1153,8 @@ type Work = {
       /** 交付题：员工交付了什么（服务器事件、`deliver_task` 的 items）和服务器侧判分的结果。 */
       deliveries: DelivItem[];
       serverSide: Check[];
+      /** 交互场景每一轮的记录；别的题是 []。 */
+      rounds: RoundRecord[];
     },
   ) => Promise<{ passed: boolean; checks: Check[]; skipped?: string }>;
   editsData: boolean;
@@ -1195,6 +1202,8 @@ type Driven = {
   rejoins?: number;
   /** 单聊路径：发出去的运行请求数。一轮的运行记录在这一轮结束后才写进库，读之前要等它们到齐。 */
   sent?: number;
+  /** 交互场景：每一轮的记录（超时、出错时是已经记下的那些）。 */
+  rounds?: RoundRecord[];
 };
 
 /** 一轮里的 RUN_ERROR：错误码和原文前 200 个字（单行），给评测日志看。 */
@@ -1326,6 +1335,8 @@ async function readRound(
   agentId: string,
   threadId: string,
   deadline: number,
+  /** 断了重连换了新流时告诉调用方（交互场景边读边看停止条件，要看新流）。 */
+  onStream?: (stream: Stream) => void,
 ): Promise<{ events: Streamed[]; timedOut: boolean; rejoins: number }> {
   let current = stream;
   let rejoins = 0;
@@ -1360,6 +1371,7 @@ async function readRound(
       CONNECT_PATH(agentId),
       connectRequest(threadId),
     );
+    onStream?.(current);
   }
 }
 
@@ -1529,6 +1541,149 @@ async function driveBackground(
   };
 }
 
+/** 评测员工的安全设置（同 {@link newEmployee}）；交互场景改过的，跑完改回这一组。 */
+const EVAL_SECURITY = {
+  dangerousCommands: "off",
+  sensitivePaths: "ask",
+  extraSensitivePaths: [],
+  disabledDefaultPaths: [],
+} as const;
+
+async function setSecurity(
+  agentId: string,
+  dangerousCommands: "ask" | "off",
+): Promise<void> {
+  try {
+    const answered = await api(
+      "PATCH",
+      `/api/approvals/employees/${agentId}/security`,
+      { ...EVAL_SECURITY, dangerousCommands },
+    );
+    if (answered.status !== 200)
+      console.log(
+        `   (security dangerousCommands=${dangerousCommands} not saved: HTTP ${answered.status})`,
+      );
+  } catch (thrown) {
+    console.log(
+      `   (security dangerousCommands=${dangerousCommands} not saved: ${thrown instanceof Error ? thrown.message : String(thrown)})`,
+    );
+  }
+}
+
+/**
+ * 交互场景：在这段单聊里按剧本多轮发话（drive-script.ts），读写服务器的部分在这里接上。`approvals: "ask"` 的
+ * 场景先把危险命令改成要审批，跑完（含出错）改回评测的默认值。
+ */
+async function driveScripted(
+  work: Work,
+  script: Script,
+  agentId: string,
+  conversation: { threadId: string; channelId: string },
+  deadline: number,
+  dir: string,
+): Promise<Driven> {
+  const { threadId, channelId } = conversation;
+  // 危险命令属于哪一条规则：服务器自己的判法，只在交互场景用到时才载入。
+  let classify: ((command: unknown) => string | undefined) | undefined;
+  try {
+    const { dangerousCommand } = await import(
+      "../../../server/src/approvals/policy"
+    );
+    classify = (command) => dangerousCommand(command)?.id;
+  } catch {
+    classify = undefined;
+  }
+  if (script.approvals === "ask") await setSecurity(agentId, "ask");
+  try {
+    const driven = await driveScript({
+      io: {
+        send: async (message, first) =>
+          openChatStream(
+            RUN_PATH(agentId),
+            runRequest({
+              threadId,
+              messages: conversationWith(
+                first ? [] : await storedMessagesOf(agentId, threadId),
+                message.content,
+                message.id,
+              ),
+            }),
+          ),
+        read: (stream, until, onStream) =>
+          readRound(stream as Stream, agentId, threadId, until, onStream),
+        stop: async (runId) => {
+          const answered = await api<{ stopped?: boolean }>(
+            "POST",
+            stopPath(agentId, threadId),
+            { runId },
+          );
+          return answered.status === 200 && answered.body?.stopped === true;
+        },
+        runs: async () => (await runsOfThread(threadId)).map((run) => run.id),
+        status: turnStatus,
+        events: eventsOf,
+        inbox: async () => {
+          const inbox = await api("GET", "/api/approvals");
+          must(inbox, [200], "read approvals");
+          return inbox.body;
+        },
+        deny: async (id) => {
+          must(
+            await api(
+              "POST",
+              `/api/approvals/${encodeURIComponent(id)}/decision`,
+              {
+                decision: "deny",
+              },
+            ),
+            [200],
+            "deny approval",
+          );
+        },
+        respond: async (id, response) => {
+          const answered = await api<{ continueHere?: boolean }>(
+            "POST",
+            `/api/approvals/questions/${encodeURIComponent(id)}/respond`,
+            { response, inConversation: true },
+          );
+          must(answered, [200], "answer question");
+          return answered.body?.continueHere === true;
+        },
+        ...(classify ? { classify } : {}),
+        snapshot: () => {
+          // 隔离开着时员工的文件归另一个用户：先放开读权限再拍。
+          if (isolation) openUp(dir);
+          return snapshotDir(dir, script.keepTexts);
+        },
+        log: (line) => console.log(line),
+        sleep: (ms) => Bun.sleep(ms),
+        now: () => Date.now(),
+        newId: () => randomUUID(),
+      },
+      script,
+      prompt: work.prompt,
+      nudge: NUDGE,
+      maxNudges: MAX_NUDGES,
+      threadId,
+      channelId,
+      deadline,
+    });
+    return {
+      runIds: [],
+      nudges: driven.nudges,
+      timedOut: driven.timedOut,
+      threadId,
+      channelId,
+      rejoins: driven.rejoins,
+      sent: driven.sent,
+      rounds: driven.rounds,
+      ...(driven.error ? { error: driven.error } : {}),
+    };
+  } finally {
+    if (script.approvals === "ask") await setSecurity(agentId, "off");
+  }
+}
+
 /** 单聊路径：开一段单聊 → 发运行请求读到结束 → 没做完就在同一段对话里以本人身份发「继续」。 */
 async function driveChat(
   work: Work,
@@ -1545,6 +1700,15 @@ async function driveChat(
   const threadId = channel.body.channel.threadId;
   if (work.background)
     return driveBackground(work.background, work, agentId, threadId, deadline);
+  if (work.script)
+    return driveScripted(
+      work,
+      work.script,
+      agentId,
+      { threadId, channelId: channel.body.channel.id },
+      deadline,
+      dir,
+    );
 
   let nudges = 0;
   let sent = 0;
@@ -1829,7 +1993,10 @@ async function runWork(work: Work): Promise<EvalRecord> {
   const isControl = work.pair?.round === "control";
   const agentId =
     (work.group ? agentOfGroup.get(work.group) : undefined) ??
-    (await newEmployee(work.label, Boolean(work.group)));
+    (await newEmployee(
+      work.label,
+      Boolean(work.group) || Boolean(work.script),
+    ));
   if (work.group) agentOfGroup.set(work.group, agentId);
   // 重复任务：这次运行开始前这位员工已经有什么，运行后的差就是学到的。对照运行不看这些：它的复盘怎样不重要，也不等。
   const learnedBefore =
@@ -1965,6 +2132,7 @@ async function runWork(work: Work): Promise<EvalRecord> {
     since,
     deliveries,
     serverSide,
+    rounds: driven.rounds ?? [],
   });
   const pathChecks = driven.checks ?? [];
   const checks = [...judged.checks, ...pathChecks];
@@ -2266,9 +2434,19 @@ function smokeWork(scenario: SmokeScenario): Work {
     minutes: scenario.minutes,
     via: pathOf(scenario),
     ...(scenario.background ? { background: scenario.background } : {}),
+    ...(scenario.followUps
+      ? {
+          script: {
+            followUps: scenario.followUps,
+            denyPendingApprovals: scenario.denyPendingApprovals === true,
+            keepTexts: scenario.keepTexts ?? [],
+            ...(scenario.approvals ? { approvals: scenario.approvals } : {}),
+          },
+        }
+      : {}),
     editsData: scenario.name === "code",
     outputsReady: () => true,
-    judge: async (dir, { capabilities, events, calls }) => {
+    judge: async (dir, { capabilities, events, calls, rounds }) => {
       // 运行里实际出现的能力也算在：标志读漏了，事件能补上。
       const known = withObserved(features, observedFeatures(events, calls));
       const missing = scenario.requires.filter((feature) => !known[feature]);
@@ -2280,7 +2458,7 @@ function smokeWork(scenario: SmokeScenario): Work {
             check("能力已合入", false, `缺 ${missing.join("、")}，记为不适用`),
           ],
         };
-      const checks = scenario.check({ dir, capabilities, calls, rounds: [] });
+      const checks = scenario.check({ dir, capabilities, calls, rounds });
       return result(scenario.name, checks);
     },
   };
@@ -2433,6 +2611,11 @@ try {
     } catch (thrown) {
       // 建不出新员工（名额不够）：记一笔，别拖垮整次评测。对照建不出来，这一对没有对照；
       // 第一次建不出来，这一对剩下的运行（第二次、对照）都不做，也不退回到别的员工。
+      // 交互场景要一位新员工（S4 会改安全设置，不能带到别的场景）：建不出来就不做这一个，记一笔。
+      if (work.script && thrown instanceof FreshEmployeeUnavailable) {
+        notes.push(`${work.key} 没做：${thrown.message}`);
+        continue;
+      }
       if (!work.pair || !(thrown instanceof FreshEmployeeUnavailable))
         throw thrown;
       if (work.pair.round === "control")

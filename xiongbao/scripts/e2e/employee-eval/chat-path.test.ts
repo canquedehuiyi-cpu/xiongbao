@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import type { StoredMessage, Streamed } from "../chat-client";
 import {
   afterRound,
+  answerMessageFor,
   artifactDirName,
   conversationWith,
   driveGroup,
@@ -9,13 +10,17 @@ import {
   GROUP_OWN_WORK,
   limitStops,
   logFileName,
+  nextScriptStep,
   noticeCheck,
   officeCardCheck,
   parseEvalPath,
+  pendingApprovalsOf,
+  pendingQuestionOf,
   RUNNER_LABEL,
   replayChecks,
   resultFileName,
   roundState,
+  runIdOf,
   runnerLabel,
   transcriptChecks,
 } from "./chat-path";
@@ -589,4 +594,192 @@ test("a group the server refuses is reported as the error of that turn", async (
   );
   expect(driven.error).toContain("create group answered 401");
   expect(driven.sent).toBe(0);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 交互场景的剧本：下一步做什么、待审批和待答问题怎么从收件箱里认出来
+// ---------------------------------------------------------------------------------------------
+
+const clean = { failed: false, limited: false };
+
+test("a script sends its next follow-up while one is left and the clock allows", () => {
+  expect(
+    nextScriptStep({
+      sentFollowUps: 0,
+      followUps: 1,
+      state: clean,
+      msLeft: 60_000,
+    }),
+  ).toBe("followUp");
+  // 上一轮出错也照样发剧本的下一句，不追「继续」。
+  expect(
+    nextScriptStep({
+      sentFollowUps: 1,
+      followUps: 2,
+      state: { failed: true, limited: false },
+      msLeft: 30_000,
+    }),
+  ).toBe("followUp");
+});
+
+test("a script that is all sent ends cleanly as done, and is nudged only after an error or a limit", () => {
+  expect(
+    nextScriptStep({
+      sentFollowUps: 1,
+      followUps: 1,
+      state: clean,
+      msLeft: 60_000,
+    }),
+  ).toBe("done");
+  expect(
+    nextScriptStep({
+      sentFollowUps: 1,
+      followUps: 1,
+      state: { failed: true, limited: false },
+      msLeft: 60_000,
+    }),
+  ).toBe("nudge");
+  expect(
+    nextScriptStep({
+      sentFollowUps: 1,
+      followUps: 1,
+      state: { failed: false, limited: true },
+      msLeft: 60_000,
+    }),
+  ).toBe("nudge");
+  // 做完了就是做完了，时间不多也不算停。
+  expect(
+    nextScriptStep({
+      sentFollowUps: 1,
+      followUps: 1,
+      state: clean,
+      msLeft: 5_000,
+    }),
+  ).toBe("done");
+});
+
+test("a script stops when less than 30 seconds are left for what it still has to send", () => {
+  expect(
+    nextScriptStep({
+      sentFollowUps: 0,
+      followUps: 1,
+      state: clean,
+      msLeft: 20_000,
+    }),
+  ).toBe("stop");
+  expect(
+    nextScriptStep({
+      sentFollowUps: 1,
+      followUps: 1,
+      state: { failed: true, limited: false },
+      msLeft: 20_000,
+    }),
+  ).toBe("stop");
+});
+
+const inbox = {
+  requests: [
+    {
+      id: "ap-1",
+      status: "pending",
+      action: {
+        toolRef: "computer_run_command",
+        threadId: "th-1",
+        args: { command: "rm -rf logs" },
+        policy: {
+          behaviour: "ask",
+          source: "dangerous_command",
+          reason: "可能删数据",
+        },
+      },
+    },
+    {
+      id: "ap-2",
+      status: "denied",
+      action: { toolRef: "computer_run_command", threadId: "th-1" },
+    },
+    {
+      id: "ap-3",
+      status: "pending",
+      action: { toolRef: "computer_run_command", threadId: "th-other" },
+    },
+    {
+      id: "ap-4",
+      status: "pending",
+      action: {
+        toolRef: "computer_write_file",
+        threadId: "th-1",
+        args: "logs/x",
+        policy: { source: "personal_rule", ruleId: "rule-9" },
+      },
+    },
+  ],
+  questions: [
+    {
+      id: "q-new",
+      channelId: "ch-1",
+      threadId: "th-1",
+      question: "用哪份价目表？",
+    },
+    {
+      id: "q-other",
+      channelId: "ch-2",
+      threadId: "th-2",
+      question: "别的对话",
+    },
+  ],
+};
+
+test("pending approvals are this conversation's pending requests, with the rule that asked", () => {
+  const found = pendingApprovalsOf(inbox, "th-1", (command) =>
+    String(command).includes("rm -rf") ? "recursive_delete" : undefined,
+  );
+  expect(found).toEqual([
+    {
+      id: "ap-1",
+      toolRef: "computer_run_command",
+      ruleId: "recursive_delete",
+      args: JSON.stringify({ command: "rm -rf logs" }),
+    },
+    {
+      id: "ap-4",
+      toolRef: "computer_write_file",
+      ruleId: "rule-9",
+      args: "logs/x",
+    },
+  ]);
+  // 没有分类函数时用审批理由的来源当规则名。
+  expect(pendingApprovalsOf(inbox, "th-1")[0]).toMatchObject({
+    ruleId: "dangerous_command",
+  });
+  expect(pendingApprovalsOf(null, "th-1")).toEqual([]);
+  expect(pendingApprovalsOf({ requests: "nope" }, "th-1")).toEqual([]);
+});
+
+test("the waiting question is the newest one asked in this conversation, as the page picks it", () => {
+  expect(pendingQuestionOf(inbox, "ch-1", "th-1")).toEqual({
+    id: "q-new",
+    question: "用哪份价目表？",
+  });
+  expect(pendingQuestionOf(inbox, "ch-1", "th-2")).toBe(undefined);
+  expect(pendingQuestionOf({}, "ch-1", "th-1")).toBe(undefined);
+});
+
+test("an answer goes out as the page sends it: the stored id and the question quoted first", () => {
+  expect(
+    answerMessageFor({ id: "q-new", question: "用哪份价目表？" }, "用 12 月的"),
+  ).toEqual({
+    id: "person-response:q-new",
+    content: "In response to your question: 用哪份价目表？\n\n用 12 月的",
+  });
+});
+
+test("a round's run id is read from its RUN_STARTED event", () => {
+  expect(
+    runIdOf([
+      { type: "RUN_STARTED", runId: "run-7", threadId: "th-1" },
+      { type: "TEXT_MESSAGE_START" },
+    ]),
+  ).toBe("run-7");
+  expect(runIdOf([{ type: "TEXT_MESSAGE_START" }])).toBe(undefined);
 });
