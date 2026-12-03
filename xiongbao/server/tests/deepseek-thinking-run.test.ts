@@ -81,7 +81,11 @@ type Answer =
       reasoning?: string;
     };
 
-/** Whether DeepSeek would refuse this body: tools, thinking on, and a tool turn without its thinking. */
+/**
+ * Whether DeepSeek would refuse this body: tools, thinking on, and an assistant turn without its
+ * thinking. Its rule (api-docs.deepseek.com/guides/thinking_mode): with `tools`, `reasoning_content`
+ * is passed back for every earlier turn, "even for turns where the model did not perform a tool call".
+ */
 function refused(body: Body): boolean {
   return (
     (body.tools?.length ?? 0) > 0 &&
@@ -89,8 +93,6 @@ function refused(body: Body): boolean {
     body.messages.some(
       (message) =>
         message.role === "assistant" &&
-        Array.isArray(message.tool_calls) &&
-        message.tool_calls.length > 0 &&
         typeof message.reasoning_content !== "string",
     )
   );
@@ -283,7 +285,7 @@ describe("a person's run on DeepSeek, thinking on (the default)", () => {
       expect(ends[index] as number).toBeGreaterThanOrEqual(start as number);
   });
 
-  test("on the next turn, sends back the thinking of the turn that called a tool and drops the rest", async () => {
+  test("on the next turn, sends back the thinking of the turn that called a tool and empties the rest", async () => {
     deepSeekSays([
       lookupCall("ENG-1", "先查 ENG-1 的状态。"),
       { content: "ENG-1 在 Todo。", reasoning: "查到了，可以作答。" },
@@ -301,13 +303,13 @@ describe("a person's run on DeepSeek, thinking on (the default)", () => {
     const earlier = toolTurns(sent[0]);
     expect(earlier).toHaveLength(1);
     expect(earlier[0]?.reasoning_content).toBe("先查 ENG-1 的状态。");
-    // Its answer called no tool: across turns its thinking is not sent.
+    // Its answer called no tool: across turns its thinking is not sent, only the empty field DeepSeek asks for.
     expect(wordTurns(sent[0]).map((message) => message.content)).toEqual([
       "ENG-1 在 Todo。",
     ]);
     expect(
-      wordTurns(sent[0]).some((message) => "reasoning_content" in message),
-    ).toBe(false);
+      wordTurns(sent[0]).map((message) => message.reasoning_content),
+    ).toEqual([""]);
     // This turn's own loop carries its own step's thinking too.
     expect(toolTurns(sent[1]).map((m) => m.reasoning_content)).toEqual([
       "先查 ENG-1 的状态。",
@@ -355,6 +357,26 @@ describe("a person's run on DeepSeek, thinking on (the default)", () => {
     // DeepSeek checks that the field is there; with nothing kept it is empty.
     expect(toolTurns(sent[0]).map((m) => m.reasoning_content)).toEqual([""]);
     expect(thought(events)).toBe("再查 ENG-2。");
+  });
+
+  test("an answer sent back to be finished (it promised work it did not do) is not refused", async () => {
+    deepSeekSays([
+      lookupCall("ENG-1", "先查 ENG-1。"),
+      {
+        content: "ENG-1 在 Todo。I'll fetch ENG-2 now.",
+        reasoning: "还要查 ENG-2。",
+      },
+      lookupCall("ENG-2", "被追问后查 ENG-2。"),
+      { content: "ENG-2 也在 Todo。", reasoning: "都查完了。" },
+    ]);
+
+    const { events } = await chat("ENG-1 和 ENG-2 什么状态？");
+
+    expect(types(events)).not.toContain("RUN_ERROR");
+    expect(lookups).toEqual(["ENG-1", "ENG-2"]);
+    // The ask that held the promise back: the answer it is asked about carries the field, empty.
+    const asked = sent.find((body) => wordTurns(body).length > 0);
+    expect(wordTurns(asked).map((m) => m.reasoning_content)).toEqual([""]);
   });
 
   test("the person's effort still reaches DeepSeek", async () => {
@@ -451,19 +473,28 @@ describe("deepSeekRequestBody", () => {
     ],
   });
 
-  test("thinking on: every tool turn carries its thinking, an earlier answer's is dropped", () => {
+  test("thinking on: every tool turn carries its thinking, an earlier answer's is emptied, not dropped", () => {
     const out = deepSeekRequestBody(body()) as Body;
     expect(out.thinking).toEqual({ type: "enabled" });
     expect(out.messages.map((message) => message.reasoning_content)).toEqual([
       undefined,
       "",
       undefined,
-      undefined,
+      "",
       undefined,
       "想二",
       undefined,
     ]);
-    expect("reasoning_content" in (out.messages[3] as object)).toBe(false);
+    expect(out.messages[3]?.content).toBe("答一");
+  });
+
+  test("thinking on: an answer that carried no thinking at all is sent with the empty field", () => {
+    const input = body();
+    input.messages[3] = { role: "assistant", content: "答一" };
+    input.messages.push({ role: "assistant", content: "答二" });
+    const out = deepSeekRequestBody(input) as Body;
+    expect(out.messages[3]?.reasoning_content).toBe("");
+    expect(out.messages.at(-1)?.reasoning_content).toBe("");
   });
 
   test("an answer after the last thing the person said keeps what it carries", () => {

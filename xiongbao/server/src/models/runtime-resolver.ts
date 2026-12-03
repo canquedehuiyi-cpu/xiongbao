@@ -182,7 +182,7 @@ export function languageModelFor(
     baseURL,
     apiKey,
     includeUsage: true,
-    // 别的地址上的 DeepSeek 模型（代理、转发）：调过工具的那步也带上 reasoning_content，免得思考模式回 400。
+    // 别的地址上的 DeepSeek 模型（代理、转发）：每条 assistant 消息都带上 reasoning_content，免得思考模式回 400。
     ...(isDeepSeekModelName(modelName)
       ? { transformRequestBody: withToolTurnReasoning }
       : {}),

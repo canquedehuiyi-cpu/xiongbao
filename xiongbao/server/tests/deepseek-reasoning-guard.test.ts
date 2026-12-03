@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { AbstractAgent, BaseEvent, Message } from "@ag-ui/client";
-import { type ChatCompletionRequest, LLMock } from "@copilotkit/aimock";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { type ChatCompletionRequest, LLMock } from "@copilotkit/aimock";
 import { APICallError, generateText, jsonSchema } from "ai";
 import { Observable } from "rxjs";
 import { HeadlessToolsMiddleware } from "../../toolkit/src/headless-tools";
@@ -16,8 +16,8 @@ import { languageModelFor } from "../src/models/runtime-resolver";
 import { createGuardedFetch } from "../src/net/outbound-guard";
 
 /*
- * DeepSeek 思考模式下，带 tool_calls 的 assistant 消息缺 `reasoning_content` 会被 400 拒绝（没调工具的缺了不拒，
- * 有 "" 就行）。这里用 aimock 按这条真实规则做假 DeepSeek：
+ * DeepSeek 思考模式下，带 tools 的请求里 assistant 消息缺 `reasoning_content` 会被 400 拒绝（文档：以前每一轮都要
+ * 传回，「即使那一轮没调工具」；有 "" 就行）。这里用 aimock 按这条真实规则做假 DeepSeek：
  * - 出口兜底：不管请求体是哪条路径拼的（直接调 fetch、不带转换的 SDK 客户端、`createGuardedFetch`），
  *   发往 api.deepseek.com 之前都补上；别的主机、思考关着的、已有 `reasoning_content` 的不动。
  * - 诊断：400 的日志行带请求体的形状（只有数字），不带任何消息内容。
@@ -44,7 +44,7 @@ let sent: Body[];
 let refusals: number;
 const saved: Record<string, string | undefined> = {};
 
-/** 真实规则：思考没关、带 tools，带 tool_calls 的 assistant 消息 reasoning_content 不是字符串，就 400。 */
+/** 真实规则：思考没关、带 tools，任何一条 assistant 消息的 reasoning_content 不是字符串，就 400（没调工具的也算）。 */
 function refused(body: Body): boolean {
   return (
     (body.tools?.length ?? 0) > 0 &&
@@ -52,8 +52,6 @@ function refused(body: Body): boolean {
     body.messages.some(
       (message) =>
         message.role === "assistant" &&
-        Array.isArray(message.tool_calls) &&
-        message.tool_calls.length > 0 &&
         typeof message.reasoning_content !== "string",
     )
   );
@@ -159,8 +157,13 @@ describe("出口兜底：全局 fetch 包装", () => {
     expect(refusals).toBe(0);
     const [body] = sent;
     expect(body?.messages[3]?.reasoning_content).toBe("");
-    // 只补这一个字段：其余消息和字段原样
-    expect(body?.messages[1]).toEqual({ role: "assistant", content: "hello" });
+    // 没调工具的回答也补；只补这一个字段：其余消息和字段原样
+    expect(body?.messages[1]).toEqual({
+      role: "assistant",
+      content: "hello",
+      reasoning_content: "",
+    });
+    expect(body?.messages[0]).toEqual({ role: "user", content: "hi" });
     expect(body?.model).toBe("deepseek-flash");
     expect(body?.thinking).toEqual({ type: "enabled" });
   });
@@ -456,7 +459,7 @@ describe("诊断：含 reasoning_content 的 400 在日志里带请求体形状"
       responseBody: JSON.stringify({ error: { message: REFUSAL } }),
     });
 
-  test("数出带 tool_calls 缺字段的条数和下标，不带内容", async () => {
+  test("数出带 tool_calls 的、没调工具的各缺字段几条和下标，不带内容", async () => {
     const entry = (await logged(
       apiError({
         model: "deepseek-flash",
@@ -480,6 +483,8 @@ describe("诊断：含 reasoning_content 的 400 在日志里带请求体形状"
       withToolCalls: 3,
       toolCallsMissingReasoning: 2,
       toolCallsMissingReasoningAt: [5, 7],
+      answersMissingReasoning: 2,
+      answersMissingReasoningAt: [2, 6],
     });
   });
 
@@ -493,6 +498,8 @@ describe("诊断：含 reasoning_content 的 400 在日志里带请求体形状"
       withToolCalls: 1,
       toolCallsMissingReasoning: 0,
       toolCallsMissingReasoningAt: [],
+      answersMissingReasoning: 0,
+      answersMissingReasoningAt: [],
     });
   });
 
