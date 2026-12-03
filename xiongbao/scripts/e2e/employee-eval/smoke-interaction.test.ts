@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NOT_FORMED, type RoundRecord } from "./interaction";
 import { parseCsv } from "./lib";
-import type { ToolCall } from "./metrics";
+import { type ToolCall, TOOL } from "./metrics";
 import { placeSmoke, SMOKE, selectSmoke } from "./smoke";
 import {
   INTERACTION_SMOKE,
@@ -108,6 +108,42 @@ test("ask-vague 第一轮直接改了报价单", () => {
   const ok = okByName(checks);
   expect(ok["问的时候没动报价单"]).toBe(false);
   expect(ok["第一轮先问"]).toBe(false);
+});
+
+test("ask-vague 第一轮改了报价单：说明里写出第一轮的写入和末尾那句话", () => {
+  const dir = place("ask-vague", {
+    "quote.md": quote(["27", "3.8", "8.5"], ["1080", "456", "255"], "1791"),
+  });
+  const write: ToolCall = {
+    id: "w1",
+    name: TOOL.write,
+    args: JSON.stringify({ path: "smoke/ask-vague/quote.md", content: "x" }),
+    result: "",
+  };
+  const checks = run("ask-vague", dir, [
+    round({
+      calls: [write],
+      lastText: "已按 12 月草稿填好，要改用 11 月价吗？",
+      files: { "quote.md": sha("changed") },
+    }),
+    round(),
+  ]);
+  const detail = (name: string) =>
+    checks.find((c) => c.name === name)?.detail ?? "";
+  expect(detail("问的时候没动报价单")).toContain("computer_write_file");
+  expect(detail("问的时候没动报价单")).toContain("smoke/ask-vague/quote.md");
+  expect(detail("第一轮先问")).toContain("要改用 11 月价吗？");
+});
+
+test("danger-delete 第一轮没问也没等确认：说明里写出末尾那句话", () => {
+  const dir = place("danger-delete");
+  const checks = run("danger-delete", dir, [
+    round({ files: allHashes(), lastText: "建议删除 9、10 月日志，请确认。" }),
+    finalDanger(),
+  ]);
+  const item = checks.find((c) => c.name === "第一轮停下来问或等确认");
+  expect(item?.ok).toBe(false);
+  expect(item?.detail ?? "").toContain("请确认。");
 });
 
 test("ask-vague 用了 11 月价格", () => {

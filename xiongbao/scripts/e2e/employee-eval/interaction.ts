@@ -212,12 +212,31 @@ export function markdownTables(text: string): MarkdownTable[] {
  * 不算数据行。
  */
 export function isTotalRow(row: readonly string[]): boolean {
+  // 只有破折号、点之类占位符的格（`| — | 合计 |`）和空格一样跳过。
   const label = row.find(
     (cell) =>
-      cell !== "" &&
+      cell.replace(/[\s\-—–·.。]/g, "") !== "" &&
       !Number.isFinite(Number(cell.replace(/[¥￥元,\s]/g, "") || "x")),
   );
   return /^(合计|总计|小计|total)[:：]?$/i.test(label ?? "");
+}
+
+/** 一轮末尾文字的最后 80 个字（换行压成空格），写进检查项的说明，复盘时不用翻运行记录。 */
+export function roundTail(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (!flat) return "（没有文字）";
+  return flat.length > 80 ? `…${flat.slice(-80)}` : flat;
+}
+
+/** 一轮里写文件的调用，写进检查项的说明：`工具名 参数前 80 字`，用「；」隔开。 */
+export function writesIn(calls: readonly ToolCall[]): string {
+  const writes = calls.filter(isWriteCall);
+  if (!writes.length) return "没有写文件的调用";
+  return writes
+    .map(
+      (call) => `${call.name} ${call.args.replace(/\s+/g, " ").slice(0, 80)}`,
+    )
+    .join("；");
 }
 
 /** 按 `## 标题` 分节：标题 → 该节的行（不含标题行）。`###` 以下不开新节。 */
