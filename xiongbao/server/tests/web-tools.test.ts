@@ -523,7 +523,15 @@ describe("web_fetch: a site that keeps answering almost nothing", () => {
     // Verbatim, at the end of what the model reads; the page itself is still there, and every call was made.
     expect(answers[1]?.endsWith(`${JSON.stringify(NOTICE(2))}}`)).toBe(true);
     expect(parsed(answers[1] ?? "").content).toContain("加载中");
-    expect(requested).toHaveLength(3);
+    // The first thin page also tries its .md twin and the site's llms.txt; neither is there, so neither is
+    // tried again on this site, and a URL already ending in .md has no twin.
+    expect(requested).toEqual([
+      "https://platform.kimi.example/pricing",
+      "https://platform.kimi.example/pricing.md",
+      "https://platform.kimi.example/llms.txt",
+      "https://platform.kimi.example/docs/pricing",
+      "https://platform.kimi.example/pricing.md",
+    ]);
   });
 
   test("sites are counted apart", async () => {
@@ -619,6 +627,258 @@ describe("web_fetch: a site that keeps answering almost nothing", () => {
     expect(
       notices([await fetch.execute({ url: "https://d.example/" })]),
     ).toEqual([null]);
+  });
+});
+
+/*
+ * 几乎没读到正文时换地址再读：同一页面加 `.md`；不行再看网站有没有 `/llms.txt`，有就提一句地址。
+ * 每个网站每轮 `.md` 失败一次就不再试，`/llms.txt` 只查一次。
+ */
+describe("web_fetch: a thin page tries its .md twin, then the site's llms.txt", () => {
+  const shell = html(
+    `<!doctype html><html><head><title>价格</title></head><body><div id="root"></div><p>加载中，请开启 JavaScript。</p></body></html>`,
+  );
+  const markdown =
+    (body: string, type = "text/markdown; charset=utf-8") =>
+    () =>
+      new Response(body, { headers: { "content-type": type } });
+  const PRICES = `# 价格\n\n| 模型 | 输入 | 输出 |\n|---|---|---|\n${"| kimi-k3 | 4 元 | 16 元 |\n".repeat(30)}`;
+  const INDEX =
+    "# Kimi 开放平台\n\n- [价格](https://kimi.example/docs/pricing/chat.md)\n";
+
+  test("a twin with real text replaces the page, says where it came from, and is not counted as thin", async () => {
+    const { policy, requested } = site({
+      "https://kimi.example/docs/pricing/chat/?lang=zh#top": shell,
+      "https://kimi.example/docs/pricing/chat.md": markdown(PRICES),
+      "https://kimi.example/docs/pricing/batch": shell,
+      "https://kimi.example/docs/pricing/batch.md": markdown(PRICES),
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const first = parsed(
+      await fetch.execute({
+        url: "https://kimi.example/docs/pricing/chat/?lang=zh#top",
+      }),
+    );
+    const second = parsed(
+      await fetch.execute({ url: "https://kimi.example/docs/pricing/batch" }),
+    );
+    expect(first.url).toBe("https://kimi.example/docs/pricing/chat.md");
+    expect(first.content_type).toBe("text/markdown; charset=utf-8");
+    expect(first.content).toContain("| kimi-k3 | 4 元 | 16 元 |");
+    expect(first.content).not.toContain("加载中");
+    expect(first.title).toBe("价格");
+    expect(first.notes).toEqual([
+      "原网页 https://kimi.example/docs/pricing/chat/?lang=zh#top 几乎没有正文（多半靠脚本加载），这里给的是同一页面的 Markdown 版本。",
+    ]);
+    expect(first.notice).toBeUndefined();
+    expect(second.url).toBe("https://kimi.example/docs/pricing/batch.md");
+    expect(second.notice).toBeUndefined();
+    expect(requested).toEqual([
+      "https://kimi.example/docs/pricing/chat/?lang=zh#top",
+      "https://kimi.example/docs/pricing/chat.md",
+      "https://kimi.example/docs/pricing/batch",
+      "https://kimi.example/docs/pricing/batch.md",
+    ]);
+  });
+
+  test("no usable twin: the site's llms.txt is named in notes, looked up once, and the page is kept", async () => {
+    const { policy, requested } = site({
+      "https://spa.example/pricing": shell,
+      // A single-page app answers every path with the same shell.
+      "https://spa.example/pricing.md": shell,
+      "https://spa.example/models": shell,
+      "https://spa.example/llms.txt": markdown(INDEX, "text/plain"),
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const answers = [
+      await fetch.execute({ url: "https://spa.example/pricing" }),
+      await fetch.execute({ url: "https://spa.example/models" }),
+    ].map(parsed);
+    const NOTE =
+      "这个页面几乎没有正文（多半靠脚本加载）。这个网站有给 AI 读的目录 https://spa.example/llms.txt，里面列着各页面的 Markdown 地址，可以先读它找到要的那一页。";
+    for (const answer of answers) {
+      expect(answer.notes).toEqual([NOTE]);
+      expect(answer.content).toContain("加载中");
+    }
+    expect(answers[0]?.url).toBe("https://spa.example/pricing");
+    // Still thin, so the count goes on as before.
+    // The first has no note yet, the second has one.
+    expect(answers.map((answer) => typeof answer.notice)).toEqual([
+      "undefined",
+      "string",
+    ]);
+    expect(requested).toEqual([
+      "https://spa.example/pricing",
+      "https://spa.example/pricing.md",
+      "https://spa.example/llms.txt",
+      "https://spa.example/models",
+    ]);
+  });
+
+  test("a twin that is HTML in disguise, too short, or missing is not used", async () => {
+    const { policy } = site({
+      "https://a.example/p": shell,
+      "https://a.example/p.md": markdown(
+        `<!DOCTYPE html><html><body>壳</body></html>${"x".repeat(600)}`,
+        "text/plain",
+      ),
+      "https://b.example/p": shell,
+      "https://b.example/p.md": markdown("# 价格\n\n4 元"),
+      "https://c.example/p": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    for (const host of ["a", "b", "c"]) {
+      const answer = parsed(
+        await fetch.execute({ url: `https://${host}.example/p` }),
+      );
+      expect(answer.url).toBe(`https://${host}.example/p`);
+      expect(answer.content).toContain("加载中");
+      expect(answer.notes).toBeUndefined();
+    }
+  });
+
+  test("a page with enough text, the site root, and a path with an extension try nothing else", async () => {
+    const { policy, requested } = site({
+      "https://d.example/full": html(
+        `<!doctype html><html><body><article><p>${"价".repeat(600)}</p></article></body></html>`,
+      ),
+      "https://e.example/": shell,
+      "https://f.example/page.html": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    for (const url of [
+      "https://d.example/full",
+      "https://e.example/",
+      "https://f.example/page.html",
+    ])
+      await fetch.execute({ url });
+    // The root and the .html page have no twin, but their sites' llms.txt is still looked up.
+    expect(requested).toEqual([
+      "https://d.example/full",
+      "https://e.example/",
+      "https://e.example/llms.txt",
+      "https://f.example/page.html",
+      "https://f.example/llms.txt",
+    ]);
+  });
+
+  test("a twin on a private address is refused like any other fetch", async () => {
+    const pages: Record<string, () => Response> = {
+      "https://inside.example/p": shell,
+      "https://inside.example/p.md": markdown(PRICES),
+    };
+    const requested: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      requested.push(url);
+      return pages[url]?.() ?? new Response("not found", { status: 404 });
+    }) as unknown as typeof globalThis.fetch;
+    let lookups = 0;
+    const { fetch } = tools({
+      fetchPolicy: {
+        fetchImpl,
+        // The page resolves public; by the time the twin is fetched the name points inside.
+        lookup: async () =>
+          lookups++ === 0
+            ? [{ address: "93.184.216.34", family: 4 }]
+            : [{ address: "10.0.0.5", family: 4 }],
+        viaProxy: () => false,
+      },
+    });
+    const answer = parsed(
+      await fetch.execute({ url: "https://inside.example/p" }),
+    );
+    expect(answer.url).toBe("https://inside.example/p");
+    expect(requested).toEqual(["https://inside.example/p"]);
+  });
+
+  test("a twin that is JSON or script is not page text; a version-number path still tries its twin", async () => {
+    const { policy, requested } = site({
+      "https://g.example/pricing": shell,
+      "https://g.example/pricing.md": markdown(
+        JSON.stringify({ error: "x".repeat(600) }),
+        "application/json",
+      ),
+      "https://h.example/docs/v1.2": shell,
+      "https://h.example/docs/v1.2.md": markdown(PRICES),
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    const json = parsed(
+      await fetch.execute({ url: "https://g.example/pricing" }),
+    );
+    expect(json.url).toBe("https://g.example/pricing");
+    expect(json.content).toContain("加载中");
+    const version = parsed(
+      await fetch.execute({ url: "https://h.example/docs/v1.2" }),
+    );
+    expect(version.url).toBe("https://h.example/docs/v1.2.md");
+    expect(requested).toContain("https://h.example/docs/v1.2.md");
+  });
+
+  test("a twin that errors or hangs leaves the page as read; a stopped run still stops", async () => {
+    const page = "https://slow.example/pricing";
+    const behave = (twin: "error" | "hang") =>
+      (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === page) return shell();
+        if (twin === "error") throw new TypeError("connection reset");
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          );
+        });
+      }) as unknown as typeof globalThis.fetch;
+    for (const twin of ["error", "hang"] as const) {
+      const answer = parsed(
+        await tools({
+          fetchPolicy: {
+            ...site({}).policy,
+            fetchImpl: behave(twin),
+            timeoutMs: 100,
+          },
+        }).fetch.execute({ url: page }),
+      );
+      expect(answer.url).toBe(page);
+      expect(answer.content).toContain("加载中");
+    }
+    // The run is stopped while the twin is being read: the stop is not swallowed.
+    const controller = new AbortController();
+    const stopping = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === page) return shell();
+      controller.abort(new Error("stopped by the person"));
+      throw controller.signal.reason;
+    }) as unknown as typeof globalThis.fetch;
+    const run = tools({
+      fetchPolicy: { ...site({}).policy, fetchImpl: stopping },
+    }).fetch.execute(
+      { url: page },
+      { toolCallId: "call_stop", signal: controller.signal },
+    );
+    await expect(run).rejects.toThrow("stopped by the person");
+  });
+
+  test("parallel thin pages on one site look things up one after another, not all at once", async () => {
+    const { policy, requested } = site({
+      "https://par.example/p": shell,
+      "https://par.example/q": shell,
+      "https://par.example/r": shell,
+    });
+    const { fetch } = tools({ fetchPolicy: policy });
+    await Promise.all(
+      ["p", "q", "r"].map((path) =>
+        fetch.execute({ url: `https://par.example/${path}` }),
+      ),
+    );
+    expect(requested.filter((url) => url.endsWith(".md"))).toHaveLength(1);
+    expect(requested.filter((url) => url.endsWith("/llms.txt"))).toHaveLength(
+      1,
+    );
   });
 });
 

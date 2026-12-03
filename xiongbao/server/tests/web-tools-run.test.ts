@@ -320,7 +320,12 @@ describe("a person's question that needs the web", () => {
     expect(JSON.stringify(asked[1]?.messages.at(-1))).toContain(
       "https://stats.example/2026/population",
     );
-    expect(pageFetches).toEqual(["https://stats.example/2026/population"]);
+    // 这一页正文不到 500 字，web_fetch 还顺手试了它的 .md 版本和网站的 llms.txt；都回 HTML，不用。
+    expect(pageFetches).toEqual([
+      "https://stats.example/2026/population",
+      "https://stats.example/2026/population.md",
+      "https://stats.example/llms.txt",
+    ]);
     expect(JSON.stringify(asked[2]?.messages.at(-1))).toContain("2185.8 万人");
     const answer = run.messages.at(-1);
     expect(answer?.role).toBe("assistant");
