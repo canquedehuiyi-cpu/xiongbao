@@ -107,7 +107,7 @@ describe("a DeepSeek model behind a proxy", () => {
 });
 
 describe("withToolTurnReasoning", () => {
-  test("fills only tool turns that carry no thinking; keeps what is there", () => {
+  test("fills every assistant turn that carries no thinking, an answer too; keeps what is there", () => {
     const body = {
       model: "deepseek-v4-flash",
       messages: [
@@ -121,8 +121,14 @@ describe("withToolTurnReasoning", () => {
         },
       ],
     };
-    const next = withToolTurnReasoning(body) as typeof body;
-    expect(next.messages[1]).toEqual({ role: "assistant", content: "answer" });
+    const next = withToolTurnReasoning(body) as {
+      messages: Record<string, unknown>[];
+    };
+    expect(next.messages[1]).toEqual({
+      role: "assistant",
+      content: "answer",
+      reasoning_content: "",
+    });
     expect(next.messages[2]).toEqual({
       role: "assistant",
       tool_calls: [{ id: "a" }],

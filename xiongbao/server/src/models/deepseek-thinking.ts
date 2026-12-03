@@ -8,16 +8,18 @@ import type { LanguageModel } from "ai";
  * 的其它事件存库。部署设 `DEEPSEEK_THINKING=disabled` 全部关掉；每个员工也能单独关（`shared/thinking.ts`）。
  *
  * DeepSeek 的规则（api-docs.deepseek.com/guides/thinking_mode）：思考内容在响应的 `reasoning_content` 里，和
- * `content` 同级。两个用户消息之间，模型调过工具的那些 assistant 消息，它们的 `reasoning_content` 之后每一次
- * 请求都要原样传回；没调工具的，不用传，传了也被忽略。请求带 `tools` 而少传了，返回 400（「The
- * `reasoning_content` in the thinking mode must be passed back to the API」）。这里的做法：
+ * `content` 同级。请求带 `tools` 时，以前每一轮的 `reasoning_content` 都要传回，「即使那一轮没调工具」；少传
+ * 了返回 400（「The `reasoning_content` in the thinking mode must be passed back to the API」）。不带 `tools`
+ * 的请求传了也被忽略。这里的做法：
  *
  * - 同一次运行的工具循环里，AI SDK 把上一步的 reasoning 部分留在 assistant 消息里，`@ai-sdk/openai-compatible`
  *   发成 `reasoning_content`，原样传回。
  * - 跨轮：调过工具的 assistant 消息照规则带上 `reasoning_content`。历史里存着这段思考的（线程历史里的
  *   `reasoning` 消息，toolkit 按工具调用 id 放回，见 `replayed-reasoning.ts`），传原文；没存的（群聊的共享
- *   记录、审批后续跑、期三之前的对话）传空字符串，DeepSeek 只认字段在不在。没调工具的 assistant 消息，跨轮
- *   的思考一律去掉，省得历史越滚越大。
+ *   记录、审批后续跑、期三之前的对话）传空字符串，DeepSeek 只认字段在不在。没调工具的 assistant 消息，最后
+ *   一条用户消息之前的，思考换成空字符串（字段留着，内容不带，省得历史越滚越大）；之后的，有就原样，没有补空。
+ *   被追问的那一问（toolkit 的失诺追问把刚才的回答当一条纯文字的 assistant 消息、后面跟一句提醒再问一次）
+ *   就是这种：那条回答没带思考，不补就 400。
  *
  * 为什么不再用运行时按 `openai/<模型>` 建的模型：那是 `@ai-sdk/openai` 的 chat 模型，不解析
  * `reasoning_content`，也不回传。DeepSeek 改由这里用 `@ai-sdk/openai-compatible` 建（仓库原本就依赖它，员工
@@ -75,6 +77,13 @@ function hasToolCalls(message: ChatMessage): boolean {
   return Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
 }
 
+/** 这条消息带着 `reasoning_content`：有就原样，没有补空字符串（DeepSeek 只认字段在不在）。 */
+function withReasoningField(message: ChatMessage): ChatMessage {
+  return typeof message.reasoning_content === "string"
+    ? message
+    : { ...message, reasoning_content: "" };
+}
+
 function withoutReasoning(message: ChatMessage): ChatMessage {
   if (!("reasoning_content" in message)) return message;
   const { reasoning_content: _dropped, ...rest } = message;
@@ -85,8 +94,9 @@ function withoutReasoning(message: ChatMessage): ChatMessage {
  * 发往 DeepSeek 的请求体，按思考模式的规则整理（`createOpenAICompatible` 的 `transformRequestBody`）。
  *
  * `thinking` 总是写明：请求自己写明 `disabled`（辅助请求）或部署
- * 关掉时这里写 `disabled`，否则写 `enabled`。关着思考时历史里的 `reasoning_content` 全部去掉；开着时，调过
- * 工具的 assistant 消息必有 `reasoning_content`（没有就是空字符串），最后一条用户消息之前、没调工具的去掉。
+ * 关掉时这里写 `disabled`，否则写 `enabled`。关着思考时历史里的 `reasoning_content` 全部去掉；开着时，每条
+ * assistant 消息都有 `reasoning_content`：调过工具的，以及最后一条用户消息之后的，有就原样、没有是空字符串；
+ * 最后一条用户消息之前、没调工具的，一律空字符串。
  */
 export function deepSeekRequestBody(body: Body, deploymentOff = false): Body {
   const declared = body.thinking as { type?: unknown } | undefined;
@@ -106,11 +116,9 @@ export function deepSeekRequestBody(body: Body, deploymentOff = false): Body {
           messages: messages.map((message, index) => {
             if (message?.role !== "assistant") return message;
             if (!on) return withoutReasoning(message);
-            if (hasToolCalls(message))
-              return typeof message.reasoning_content === "string"
-                ? message
-                : { ...message, reasoning_content: "" };
-            return index < lastUser ? withoutReasoning(message) : message;
+            if (!hasToolCalls(message) && index < lastUser)
+              return { ...message, reasoning_content: "" };
+            return withReasoningField(message);
           }),
         }
       : {}),
@@ -129,30 +137,21 @@ export function isDeepSeekModelName(modelName: string): boolean {
 }
 
 /**
- * 只守那一条规则的请求体：调过工具的 assistant 消息必有 `reasoning_content`，没有就补空字符串（DeepSeek 只认
- * 字段在不在）。和 {@link deepSeekRequestBody} 不同，不写 `thinking`、不去掉别的思考：不在 DeepSeek 自己的地址上，
- * 思考开不开、历史怎么留，按那边的默认。
+ * 只守那一条规则的请求体：每条 assistant 消息（调没调工具都算）必有 `reasoning_content`，没有就补空字符串
+ * （DeepSeek 只认字段在不在）。和 {@link deepSeekRequestBody} 不同，不写 `thinking`、不去掉、不清空已有的思考：
+ * 不在 DeepSeek 自己的地址上，思考开不开、历史怎么留，按那边的默认。
  */
 export function withToolTurnReasoning(body: Body): Body {
   if (!Array.isArray(body.messages)) return body;
   const messages = body.messages as ChatMessage[];
-  if (
-    !messages.some(
-      (message) =>
-        message?.role === "assistant" &&
-        hasToolCalls(message) &&
-        typeof message.reasoning_content !== "string",
-    )
-  )
-    return body;
+  const lacks = (message: ChatMessage) =>
+    message?.role === "assistant" &&
+    typeof message.reasoning_content !== "string";
+  if (!messages.some(lacks)) return body;
   return {
     ...body,
     messages: messages.map((message) =>
-      message?.role === "assistant" &&
-      hasToolCalls(message) &&
-      typeof message.reasoning_content !== "string"
-        ? { ...message, reasoning_content: "" }
-        : message,
+      lacks(message) ? withReasoningField(message) : message,
     ),
   };
 }
@@ -388,7 +387,7 @@ export function withThinkingDisabled(
 }
 
 /**
- * 出口兜底：发往 DeepSeek 官方主机 chat/completions、思考没关的请求，带 tool_calls 的 assistant 消息缺
+ * 出口兜底：发往 DeepSeek 官方主机 chat/completions、思考没关的请求，assistant 消息缺
  * `reasoning_content`（不是字符串）就补空字符串，否则 DeepSeek 回 400「The `reasoning_content` in the thinking
  * mode must be passed back to the API」。不管请求体是哪条路径、哪个模型对象拼出来的，都在最后一道发出前守这一条。
  *

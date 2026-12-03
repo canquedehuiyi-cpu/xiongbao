@@ -253,7 +253,8 @@ export class ModelRefusedError extends Error {
 /**
  * What a 400 about `reasoning_content` says about the request that drew it, as numbers only: whether it
  * wrote `thinking` and its type, how many assistant messages it held, how many of them called tools, and
- * which of those had no string `reasoning_content` (their positions in `messages`). Never any content.
+ * which of those, and which of the ones that called none (answers), had no string `reasoning_content`
+ * (their positions in `messages`). DeepSeek wants it on both. Never any content.
  * `bodyUnavailable` when the request body is not on the error (a harness's text, a truncated body).
  */
 export type ReasoningDiagnosis =
@@ -264,6 +265,8 @@ export type ReasoningDiagnosis =
       withToolCalls: number;
       toolCallsMissingReasoning: number;
       toolCallsMissingReasoningAt: number[];
+      answersMissingReasoning: number;
+      answersMissingReasoningAt: number[];
     };
 
 /** The most positions the log line lists. */
@@ -305,14 +308,18 @@ export function reasoningDiagnosis(
   let assistantMessages = 0;
   let withToolCalls = 0;
   const missing: number[] = [];
+  const answersMissing: number[] = [];
   body.messages.forEach((entry: unknown, index: number) => {
     const message = entry as Record<string, unknown> | null;
     if (message?.role !== "assistant") return;
     assistantMessages += 1;
-    if (!Array.isArray(message.tool_calls) || message.tool_calls.length === 0)
+    const lacks = typeof message.reasoning_content !== "string";
+    if (!Array.isArray(message.tool_calls) || message.tool_calls.length === 0) {
+      if (lacks) answersMissing.push(index);
       return;
+    }
     withToolCalls += 1;
-    if (typeof message.reasoning_content !== "string") missing.push(index);
+    if (lacks) missing.push(index);
   });
   return {
     thinking:
@@ -325,6 +332,8 @@ export function reasoningDiagnosis(
     withToolCalls,
     toolCallsMissingReasoning: missing.length,
     toolCallsMissingReasoningAt: missing.slice(0, MISSING_AT_LIMIT),
+    answersMissingReasoning: answersMissing.length,
+    answersMissingReasoningAt: answersMissing.slice(0, MISSING_AT_LIMIT),
   };
 }
 
