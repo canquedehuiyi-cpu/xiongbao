@@ -231,6 +231,7 @@ export function webTools(options: WebToolOptions): GrantedTool[] {
    * 这一轮里每个网站「几乎没读到正文」的次数。这套工具每次运行建一次（`index.ts` 的
    * `loadGrantedToolsForActor`，`copilot.ts` 每次运行都重新取），记数就跟着它活一轮，同 `createReadLedger`。
    */
+  // 按请求的网址记，不按重定向后的落地地址；一次运行一份：宿主把一轮切成几次运行时各自从 0 数，子代理另有一份。
   const thinPages = new Map<string, number>();
   /** 记下一次读到的正文；同一网站第 2 次起正文不足 {@link THIN_PAGE_CHARS} 字时，答要加的那句提醒。 */
   const thinNotice = (url: string, markdown: string): string | undefined => {

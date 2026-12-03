@@ -166,7 +166,7 @@ export function unattendedLastStep(parts: number, maxSteps: number): number {
  *
  * Decided by the step's number alone, so a retry of the same step carries the same one notice and no
  * other step does. A checkpoint quotes `criteria`, what the turn's latest `accept_task` accepted
- * ({@link acceptedCriteriaSince}), or goes without them when there are none. Given as a function, it is
+ * ({@link acceptedCriteria}), or goes without them when there are none. Given as a function, it is
  * read only on a checkpoint step, so the other steps do not scan the prompt for it.
  */
 export function stepNotice(
@@ -191,27 +191,51 @@ export function stepNotice(
 const ACCEPT_TOOL = "accept_task";
 
 /**
- * The `criteria` of the latest `accept_task` call after the first `before` model turns, or undefined
- * when there is none, or it has none. Read from the prompt, as the plan is: a card taken on in an
- * earlier turn is history, not what this turn accepted. A call's input may be its JSON text.
+ * The criteria the latest `accept_task` call anywhere in the prompt took the card on with, or
+ * undefined when there is none, or it has none.
+ *
+ * The whole history, not only this turn: a run that ran away is often carried on after a 「继续」,
+ * and the card it is working on is still the one it accepted before that message. The card's own
+ * criteria come first: when the person set theirs while the card waited, the call's result says so
+ * (`criteria` beside `accepted: true`, `server/src/tasks/delivery-tools.ts`), and those are what
+ * stand; otherwise the call's own `criteria`. A call's input, and its result, may be JSON text.
  */
-function acceptedCriteriaSince(
-  prompt: Prompt,
-  before: number,
-): string | undefined {
-  let turns = 0;
-  let criteria: string | undefined;
+function acceptedCriteria(prompt: Prompt): string | undefined {
+  let latest: { id: string; criteria: string | undefined } | undefined;
   for (const message of prompt) {
-    if (message.role !== "assistant") continue;
-    turns += 1;
-    if (turns <= before || !Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      if (part.type !== "tool-call" || part.toolName !== ACCEPT_TOOL) continue;
-      const found = criteriaOf(part.input);
-      if (found !== undefined) criteria = found;
+    if (!Array.isArray(message.content)) continue;
+    if (message.role === "assistant") {
+      for (const part of message.content)
+        if (part.type === "tool-call" && part.toolName === ACCEPT_TOOL)
+          latest = { id: part.toolCallId, criteria: criteriaOf(part.input) };
+    } else if (message.role === "tool" && latest) {
+      for (const part of message.content) {
+        if (part.type !== "tool-result" || part.toolCallId !== latest.id)
+          continue;
+        const theirs = cardCriteriaOf(plainResult(resultText(part.output)));
+        if (theirs !== undefined) latest.criteria = theirs;
+      }
     }
   }
-  return criteria;
+  return latest?.criteria;
+}
+
+/** The card's criteria an accepted `accept_task` result names (the person's own), or undefined. */
+function cardCriteriaOf(result: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result);
+  } catch {
+    // A refusal or plain text: no card was taken on.
+    return undefined;
+  }
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    (parsed as { accepted?: unknown }).accepted !== true
+  )
+    return undefined;
+  return criteriaOf(parsed);
 }
 
 /** A call's `criteria`, trimmed, from its input or its input's JSON text; undefined when not a non-empty string. */
@@ -487,18 +511,9 @@ export function answersOnLastStep(
   };
 
   /**
-   * Where the turn's own calls start in `prompt`: the run's first step when plans do not carry across
-   * runs, otherwise the person's latest message (a turn the host cut into several runs is read whole).
-   */
-  const turnStartOf = (prompt: Prompt) =>
-    run.planAcrossRuns === false
-      ? (steps.before ?? 0)
-      : turnsBeforeLastUser(prompt);
-
-  /**
    * What a step that is not the last is told, in ONE message: the repeated-check notice first, then the
    * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due. A checkpoint
-   * quotes the criteria of the turn's latest `accept_task`, read over the same turns as the plan.
+   * quotes the criteria of the latest `accept_task` in the whole history ({@link acceptedCriteria}).
    */
   const notices = (prompt: Prompt, step: number, lastStep: number) => {
     steps.commands ??= new Map();
@@ -508,9 +523,7 @@ export function answersOnLastStep(
       lastStep,
       seen: steps.commands,
     });
-    const own = stepNotice(step, lastStep, () =>
-      acceptedCriteriaSince(prompt, turnStartOf(prompt)),
-    );
+    const own = stepNotice(step, lastStep, () => acceptedCriteria(prompt));
     const both = [repeat, own].filter(Boolean);
     return both.length > 0 ? both.join("\n\n") : undefined;
   };
@@ -530,7 +543,10 @@ export function answersOnLastStep(
     if ((steps.nudges ?? 0) >= MOST_NUDGES) return undefined;
     const open = openParts(steps.parts ?? [], steps.said ?? "");
     const promise = unkeptPromise(text);
-    const turnStart = turnStartOf(prompt);
+    const turnStart =
+      run.planAcrossRuns === false
+        ? (steps.before ?? 0)
+        : turnsBeforeLastUser(prompt);
     const planned = openPlanItems(prompt, turnStart);
     // Only a run that holds the shell can check anything; a Bot without one is not told to.
     const unchecked =

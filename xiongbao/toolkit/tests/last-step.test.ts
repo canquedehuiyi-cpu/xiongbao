@@ -718,7 +718,12 @@ describe("checkpoints halfway and three quarters through a run", () => {
   });
 
   /** A prompt of `step - 1` model turns; turn `at` (1-based) is each `accept_task` call given. */
-  const acceptedAt = (step: number, accepts: Record<number, unknown>) => {
+  const acceptedAt = (
+    step: number,
+    accepts: Record<number, unknown>,
+    /** What each call's result says, by turn; `{"accepted":true}` when not given. */
+    results: Record<number, string> = {},
+  ) => {
     const prompt: Message[] = [
       { role: "user", content: [{ type: "text", text: "查三家的价格。" }] },
     ];
@@ -746,7 +751,10 @@ describe("checkpoints halfway and three quarters through a run", () => {
             type: "tool-result",
             toolCallId: `accept-${turn}`,
             toolName: "accept_task",
-            output: { type: "text", value: '{"accepted":true}' },
+            output: {
+              type: "text",
+              value: results[turn] ?? '{"accepted":true}',
+            },
           },
         ],
       });
@@ -792,13 +800,13 @@ describe("checkpoints halfway and three quarters through a run", () => {
     ]);
   });
 
-  test("an accept_task call from before the person's latest message is not this turn's", async () => {
+  test("a run carried on after the person's 「继续」 still quotes the criteria accepted before it", async () => {
     const steps = {};
     startRun(steps, [], new Map(), true);
     const { callWith } = recording({}, 80, steps);
     const earlier: Message[] = [
-      ...acceptedAt(2, { 1: { criteria: "上一件活的标准" } }),
-      { role: "user", content: [{ type: "text", text: "再查一件。" }] },
+      ...acceptedAt(3, { 1: { criteria: "对比表格 + 每行官方出处链接" } }),
+      { role: "user", content: [{ type: "text", text: "继续" }] },
     ];
     await callWith(earlier);
     const half = [
@@ -806,7 +814,56 @@ describe("checkpoints halfway and three quarters through a run", () => {
       ...Array.from({ length: 39 }, () => ({ role: "assistant" })),
     ];
     expect(warningsIn(await callWith(half), half.length)).toEqual([
-      checkpointHalfNotice(),
+      checkpointHalfNotice("对比表格 + 每行官方出处链接"),
+    ]);
+  });
+
+  test("the person's own criteria, named in the accept_task result, are quoted instead of the call's", async () => {
+    const { callWith } = recording({}, 80);
+    await callWith(acceptedAt(1, {}));
+    const theirs = acceptedAt(
+      40,
+      { 2: JSON.stringify({ criteria: "模型自己写的标准" }) },
+      {
+        2: JSON.stringify({
+          accepted: true,
+          taskId: "t1",
+          dueAt: null,
+          dueReported: false,
+          criteria: "对方改过的标准，必需：汇总表、检索日期",
+          criteriaNote:
+            "对方在你接下前改过验收标准，按对方的为准（含其中的必需项）。",
+          note: "已接下，没报预计时间：接下后 2 小时核对。",
+        }),
+      },
+    );
+    expect(warningsIn(await callWith(theirs), theirs.length)).toEqual([
+      checkpointHalfNotice("对方改过的标准，必需：汇总表、检索日期"),
+    ]);
+  });
+
+  test("a result without criteria of its own, or a refusal, leaves the call's criteria quoted", async () => {
+    const { callWith } = recording({}, 80);
+    await callWith(acceptedAt(1, {}));
+    const own = acceptedAt(
+      40,
+      { 2: { criteria: "模型自己写的标准" } },
+      {
+        2: JSON.stringify(
+          JSON.stringify({ accepted: true, taskId: "t1", note: "已接下。" }),
+        ),
+      },
+    );
+    expect(warningsIn(await callWith(own), own.length)).toEqual([
+      checkpointHalfNotice("模型自己写的标准"),
+    ]);
+    const refused = acceptedAt(
+      60,
+      { 2: { criteria: "模型自己写的标准" } },
+      { 2: "Refused. 这件活现在接不了：它已经结束或已经被接下了。" },
+    );
+    expect(warningsIn(await callWith(refused), refused.length)).toEqual([
+      checkpointThreeQuartersNotice("模型自己写的标准"),
     ]);
   });
 });
