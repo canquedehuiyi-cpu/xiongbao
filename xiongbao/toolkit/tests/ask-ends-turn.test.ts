@@ -23,7 +23,7 @@ type Message = { role: string; content: unknown };
 type Asked = { prompt: Message[]; toolChoice?: unknown };
 
 /** 只会说一句话的模型；每次被问到都记下整份请求。 */
-function speakingModel(asked: Asked[]) {
+function speakingModel(asked: Asked[], text = "用哪份价格？") {
   return {
     specificationVersion: "v3",
     provider: "fake",
@@ -32,7 +32,7 @@ function speakingModel(asked: Asked[]) {
     doGenerate: async (options: Asked) => {
       asked.push(options);
       return {
-        content: [{ type: "text", text: "用哪份价格？" }],
+        content: [{ type: "text", text }],
         finishReason: { unified: "stop", raw: "stop" },
         usage,
         warnings: [],
@@ -43,7 +43,7 @@ function speakingModel(asked: Asked[]) {
       const parts = [
         { type: "stream-start", warnings: [] },
         { type: "text-start", id: "text" },
-        { type: "text-delta", id: "text", delta: "用哪份价格？" },
+        { type: "text-delta", id: "text", delta: text },
         { type: "text-end", id: "text" },
         {
           type: "finish",
@@ -98,37 +98,54 @@ const delivered = (name: string, result: string) =>
 
 type Run = Parameters<typeof answersOnLastStep>[2];
 
-async function step(asked: Asked[], prompt: Message[], run: Run) {
-  const configuration = answersOnLastStep(
-    {
-      model: speakingModel(asked) as never,
-      prompt: "Work.",
-      maxSteps: 40,
-      tools: [
-        {
-          name: "computer_run_command",
-          description: "Run.",
-          parameters: parametersFor({
-            type: "object",
-            properties: {},
-          } as never),
-          execute: async () => "ok",
-        },
-      ],
-    } as BuiltInAgentConfiguration,
-    {},
-    run,
-  ) as {
-    model: { doStream: (o: unknown) => Promise<{ stream: ReadableStream }> };
-  };
-  const started = await configuration.model.doStream({
+function wrappedModel(asked: Asked[], run: Run, text?: string) {
+  return (
+    answersOnLastStep(
+      {
+        model: speakingModel(asked, text) as never,
+        prompt: "Work.",
+        maxSteps: 40,
+        tools: [
+          {
+            name: "computer_run_command",
+            description: "Run.",
+            parameters: parametersFor({
+              type: "object",
+              properties: {},
+            } as never),
+            execute: async () => "ok",
+          },
+        ],
+      } as BuiltInAgentConfiguration,
+      {},
+      run,
+    ) as {
+      model: {
+        doStream: (o: unknown) => Promise<{ stream: ReadableStream }>;
+        doGenerate: (o: unknown) => Promise<{ content: unknown[] }>;
+      };
+    }
+  ).model;
+}
+
+const offered = ["computer_run_command", "ask_person", "update_plan"].map(
+  (name) => ({
+    type: "function",
+    name,
+    description: name,
+    inputSchema: { type: "object", properties: {} },
+  }),
+);
+
+async function step(
+  asked: Asked[],
+  prompt: Message[],
+  run: Run,
+  text?: string,
+) {
+  const started = await wrappedModel(asked, run, text).doStream({
     prompt,
-    tools: ["computer_run_command", "ask_person"].map((name) => ({
-      type: "function",
-      name,
-      description: name,
-      inputSchema: { type: "object", properties: {} },
-    })),
+    tools: offered,
   });
   const parts: { type: string }[] = [];
   const reader = started.stream.getReader();
@@ -159,6 +176,48 @@ describe("问到人之后，这一步只许说话", () => {
       "your tools are now off",
     );
     expect(parts.some((part) => part.type === "text-delta")).toBe(true);
+  });
+
+  test("问完说的话像要接着干、计划还没做完：也不追问，说完就结束", async () => {
+    const asked: Asked[] = [];
+    const prompt: Message[] = [
+      user("帮我把报价更新成新价格"),
+      call("p1", "update_plan", {
+        items: [
+          { text: "读两份价格", status: "completed" },
+          { text: "填报价单", status: "pending" },
+        ],
+      }),
+      results(["p1", "update_plan", "ok"]),
+      ...asking().slice(1),
+    ];
+    await step(
+      asked,
+      prompt,
+      { answersAfter: askedPerson },
+      "我现在就去改报价单。",
+    );
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.toolChoice).toEqual({ type: "none" });
+  });
+
+  test("非流式调用同样关掉工具、问一次就结束", async () => {
+    const asked: Asked[] = [];
+    const generated = await wrappedModel(asked, {
+      answersAfter: askedPerson,
+    }).doGenerate({ prompt: asking(), tools: offered });
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.toolChoice).toEqual({ type: "none" });
+    expect(JSON.stringify(generated.content)).toContain("用哪份价格");
+  });
+
+  test("没人看着的运行：问完照旧往下（其他段、交付提醒照常）", async () => {
+    const asked: Asked[] = [];
+    await step(asked, asking(), {
+      answersAfter: askedPerson,
+      unattended: true,
+    });
+    expect(asked[0]?.toolChoice).not.toEqual({ type: "none" });
   });
 
   test("提示说清楚：工具已关、用自己的话问、问完就停", () => {
@@ -214,6 +273,40 @@ describe("问到人之后，这一步只许说话", () => {
       { answersAfter: askedPerson },
     );
     expect(asked[0]?.toolChoice).not.toEqual({ type: "none" });
+  });
+
+  test("同一步里交付被接受又问到了人：先让员工把问题说出来", async () => {
+    const asked: Asked[] = [];
+    await step(
+      asked,
+      [
+        user("把活做完交付"),
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "d1",
+              toolName: "deliver_task",
+              input: {},
+            },
+            {
+              type: "tool-call",
+              toolCallId: "a1",
+              toolName: "ask_person",
+              input: {},
+            },
+          ],
+        },
+        results(
+          ["d1", "deliver_task", JSON.stringify({ delivered: true })],
+          ["a1", "ask_person", PUT],
+        ),
+      ],
+      { answersAfter: askedPerson, endsTurnAfter: delivered },
+    );
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.toolChoice).toEqual({ type: "none" });
   });
 
   test("和交付收尾同时开着：交付被接受仍然直接结束，不问模型", async () => {

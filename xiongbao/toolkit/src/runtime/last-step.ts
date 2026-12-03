@@ -490,7 +490,8 @@ export function answersOnLastStep(
      * tool result this says yes to is answered with tools off ({@link ASKED_PERSON_NOTICE}), so the
      * model says the question in its own words and the turn ends; the answer starts the next turn. The
      * host gives it for `ask_person` put to somebody. A question that reached nobody is no question:
-     * it says no, and the run goes on. Absent, never.
+     * it says no, and the run goes on. Never on an unattended run, whose reminders (open parts, the
+     * hand-in) still apply after a question. Absent, never.
      */
     answersAfter?: (toolName: string, result: string) => boolean;
   } = {},
@@ -530,8 +531,16 @@ export function answersOnLastStep(
           prompt: withReplayedReasoning(asked.prompt, steps.reasoning),
         }
       : asked;
-    // A question just reached the person: say it, with tools off, and end the turn there.
-    if (run.answersAfter && endedByResult(options.prompt, run.answersAfter))
+    /*
+     * A question just reached the person: say it, with tools off, and end the turn there. Only where
+     * somebody is watching: an unattended run's question parks it, and its other parts and its hand-in
+     * reminder still have their say, as before.
+     */
+    if (
+      !run.unattended &&
+      run.answersAfter &&
+      endedByResult(options.prompt, run.answersAfter)
+    )
       return {
         last: true,
         sent: undefined,
