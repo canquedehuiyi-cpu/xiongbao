@@ -76,6 +76,7 @@ import {
   CoworkerUnavailableError,
 } from "./agents/agent-resolver";
 import { askEndsTurnOn, askedPerson } from "./agents/ask-end";
+import { wrapUpOn } from "./agents/wrap-up";
 import { attributeBotAnswers } from "./agents/bot-answers";
 import { RUN_ASSERTION_PROP, runAssertionIn } from "./agents/callback-token";
 import { frameworkLabel, frameworkOf } from "./agents/framework";
@@ -2771,6 +2772,11 @@ async function buildAgent(
        * 部署开关 `XIONGBAO_ASK_ENDS_TURN=off` 回到原样。
        */
       ...(askEndsTurnOn() ? { answersAfter: askedPerson } : {}),
+      /*
+       * 交付物早就写好、用掉四分之三步数还没交时，之后每一步只留读、改、交付的工具（`agents/wrap-up.ts`）。
+       * 部署开关 `XIONGBAO_WRAP_UP=off` 回到原样。
+       */
+      ...(wrapUpOn() ? { wrapUp: true } : {}),
       // A chat the server carries on spends its step budget once over all its rounds, not once each.
       wholeTurn: (runInput) =>
         declaresServerComputerTools(runInput.forwardedProps),
