@@ -152,6 +152,13 @@ export type BuiltInAgentHooks = {
    */
   answersAfter?: (toolName: string, result: string) => boolean;
   /**
+   * Whether a run is closed in on once three quarters of its steps are used and its deliverable was
+   * written well before: from then on each step is offered only the tools that read, change files and
+   * hand in. Ignored for an unattended run. Deployment switch `XIONGBAO_WRAP_UP=off`. See
+   * `answersOnLastStep` and `wrap-up.ts`.
+   */
+  wrapUp?: boolean;
+  /**
    * Put back, on every step, what the model thought before each tool call the conversation already
    * holds (期三). The runtime drops `reasoning` messages on the way to the model; a provider that
    * wants them back (DeepSeek's thinking mode) gets them from here. Only for such a provider: another
@@ -354,6 +361,7 @@ export class BuiltInAgentWithSaneHistory extends BuiltInAgent {
           : {}),
         ...(hooks.endsTurnAfter ? { endsTurnAfter: hooks.endsTurnAfter } : {}),
         ...(hooks.answersAfter ? { answersAfter: hooks.answersAfter } : {}),
+        ...(hooks.wrapUp === true ? { wrapUp: true } : {}),
       },
     );
     // 绝对预算：这一次运行的设置优先，其次是部署的环境变量，都没有就用默认值。

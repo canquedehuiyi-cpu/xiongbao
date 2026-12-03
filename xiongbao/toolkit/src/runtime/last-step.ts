@@ -23,6 +23,7 @@ import {
   UPDATE_PLAN_TOOL,
   unverifiedChanges,
   verifyNudge,
+  wrapUpNotice,
 } from "@xiongbao/shared/run-notices";
 import { droppedConnection } from "../network-error";
 import { repeatedCheck, type SeenCommand } from "./repeated-checks";
@@ -33,6 +34,7 @@ import {
   foldEarlyResults,
 } from "./turn-folding";
 import { unkeptPromise } from "./unkept-promise";
+import { WRAP_UP_TOOLS, wrapUpDue } from "./wrap-up";
 
 export { STEP_LIMIT_EVENT, type StepLimitPayload };
 
@@ -494,6 +496,14 @@ export function answersOnLastStep(
      * hand-in) still apply after a question. Absent, never.
      */
     answersAfter?: (toolName: string, result: string) => boolean;
+    /**
+     * Whether a run is closed in on ({@link wrapUpDue}): three quarters of its steps used, its
+     * deliverable written {@link WRAP_UP_STEPS} steps before and nothing handed in yet, so each step
+     * from then on is offered only {@link WRAP_UP_TOOLS}, told why ({@link wrapUpNotice}). It can fix
+     * what it has found and hand in, and start no new check. Never on an unattended run, whose budget
+     * and part reminders are its own. Absent, never.
+     */
+    wrapUp?: boolean;
   } = {},
 ): BuiltInAgentConfiguration {
   if ("factory" in configuration) return configuration;
@@ -562,21 +572,51 @@ export function answersOnLastStep(
     if (extension > 0 && step > budget) steps.extended = true;
     const lastStep = budget + extension;
     if (step >= lastStep && steps.extended) steps.limited = step;
-    return step >= lastStep
-      ? {
-          last: true,
-          sent: undefined,
-          call: {
-            ...options,
-            prompt: told(options.prompt, LAST_STEP_NOTICE),
-            toolChoice: { type: "none" as const },
-          },
-        }
-      : {
-          last: false,
-          call: options,
-          sent: warned(options, notices(options.prompt, step, lastStep)),
-        };
+    if (step >= lastStep)
+      return {
+        last: true,
+        sent: undefined,
+        call: {
+          ...options,
+          prompt: told(options.prompt, LAST_STEP_NOTICE),
+          toolChoice: { type: "none" as const },
+        },
+      };
+    const closing = closedIn(options, step, lastStep);
+    const call = closing?.call ?? options;
+    return {
+      last: false,
+      call,
+      sent: warned(
+        call,
+        notices(options.prompt, step, lastStep, closing?.notice),
+      ),
+    };
+  };
+
+  /**
+   * The step's call with only the finishing tools, and what it is told, when the run is closed in on
+   * ({@link wrapUpDue}); undefined otherwise, or when narrowing would leave it no tool or take none away.
+   */
+  const closedIn = (options: CallOptions, step: number, lastStep: number) => {
+    if (!run.wrapUp || run.unattended || !options.tools?.length)
+      return undefined;
+    const before = steps.before ?? 0;
+    const due = wrapUpDue(options.prompt, {
+      before,
+      step,
+      lastStep,
+      criteria: acceptedCriteria(options.prompt),
+      delivered: deliveredSince(options.prompt, before),
+    });
+    if (!due) return undefined;
+    const kept = options.tools.filter((tool) => WRAP_UP_TOOLS.has(tool.name));
+    if (kept.length === 0 || kept.length === options.tools.length)
+      return undefined;
+    return {
+      call: { ...options, tools: kept },
+      notice: wrapUpNotice(due.file, due.since),
+    };
   };
 
   /**
@@ -584,7 +624,13 @@ export function answersOnLastStep(
    * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due. A checkpoint
    * quotes the criteria of the latest `accept_task` in the whole history ({@link acceptedCriteria}).
    */
-  const notices = (prompt: Prompt, step: number, lastStep: number) => {
+  const notices = (
+    prompt: Prompt,
+    step: number,
+    lastStep: number,
+    /** The run is closed in on: this goes first, and the repeated-check notice, about checks it can no longer run, is left out. */
+    closing?: string,
+  ) => {
     steps.commands ??= new Map();
     const repeat = repeatedCheck(prompt, {
       before: steps.before ?? 0,
@@ -593,8 +639,8 @@ export function answersOnLastStep(
       seen: steps.commands,
     });
     const own = stepNotice(step, lastStep, () => acceptedCriteria(prompt));
-    const both = [repeat, own].filter(Boolean);
-    return both.length > 0 ? both.join("\n\n") : undefined;
+    const all = (closing ? [closing, own] : [repeat, own]).filter(Boolean);
+    return all.length > 0 ? all.join("\n\n") : undefined;
   };
 
   /**

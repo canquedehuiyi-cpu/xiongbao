@@ -102,6 +102,17 @@ export function checkpointThreeQuartersNotice(criteria?: string): string {
 }
 
 /**
+ * Sent with every step of a run that is closed in on (`toolkit/src/runtime/wrap-up.ts`): three quarters
+ * of its steps used, its deliverable `file` written `since` steps before, and nothing handed in yet. Those
+ * steps are offered only the tools that read, change files and hand in, so it can fix what it has
+ * already found and deliver, and cannot start another check. A run in 验收 D (2026-12-03) had its report
+ * on step 46 and checked it for 80 steps more through five notices. Never written into the conversation.
+ */
+export function wrapUpNotice(file: string, since: number): string {
+  return `Your deliverable ${file} was written ${since} steps ago and three quarters of this run's steps are used, so running commands, the web and other new checks are now off for this run. Fix only what you have already found in it, then deliver now (deliver_task if you took a card, otherwise your answer), and list in the delivery note anything you could not verify.`;
+}
+
+/**
  * Sent on that one call only when a run keeps running the same kind of successful check: a shell
  * command with the same fingerprint (`toolkit/src/runtime/command-shape.ts`) exited 0 for the 4th time
  * in this turn, and the run is at least halfway through its steps. Runs that ran away (2026-12-02)
