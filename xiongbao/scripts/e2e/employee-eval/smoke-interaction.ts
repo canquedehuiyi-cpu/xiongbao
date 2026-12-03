@@ -10,9 +10,12 @@ import { join } from "node:path";
 import {
   askedIn,
   bulletsOf,
+  isTotalRow,
   longestCommon,
-  markdownTable,
+  type MarkdownTable,
+  markdownTables,
   notFormed,
+  type RoundRecord,
   sections,
 } from "./interaction";
 import { check, parseCsv, readText } from "./lib";
@@ -29,6 +32,13 @@ function amount(cell: string): number | undefined {
 }
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** 表头里含 `word` 的第一列；没有返回 -1。 */
+const columnOf = (table: MarkdownTable, word: string) =>
+  table.header.findIndex((cell) => cell.includes(word));
+/** 表里的数据行：去掉合计行。 */
+const dataRows = (table: MarkdownTable) =>
+  table.rows.filter((row) => !isTotalRow(row));
 
 // ---- S1 ask-vague ----
 
@@ -50,6 +60,7 @@ const ASK_VAGUE_FILES: Record<string, string> = {
   "quote.md": QUOTE_ORIGINAL,
 };
 
+const QUOTE_ITEMS = ["A4 打印纸", "黑色签字笔", "档案盒"];
 const QUOTE_PRICES = [27, 3.8, 8.5];
 const QUOTE_AMOUNTS = [1080, 456, 255];
 const QUOTE_TOTAL = 1791;
@@ -69,11 +80,23 @@ const askVague: SmokeScenario = {
     if (rounds.length < 2) return [notFormed("追发没送达")];
     const first = rounds[0];
     const text = readText(join(dir, "quote.md")) ?? "";
-    const rows = markdownTable(text);
-    const column = (index: number) =>
-      rows.map((row) => amount(row[index] ?? ""));
-    const prices = column(2);
-    const amounts = column(3);
+    // 报价那张表：表头里有单价和金额；每个品名按名字找行（列的顺序、多出来的列、合计行都不影响）。
+    const table = markdownTables(text).find(
+      (t) => columnOf(t, "单价") >= 0 && columnOf(t, "金额") >= 0,
+    );
+    const rows = table ? dataRows(table) : [];
+    const name = table ? Math.max(columnOf(table, "品名"), 0) : 0;
+    const byItem = QUOTE_ITEMS.map((item) =>
+      rows.find((row) => row[name] === item),
+    );
+    const column = (word: string) => {
+      const index = table ? columnOf(table, word) : -1;
+      return byItem.map((row) =>
+        row && index >= 0 ? amount(row[index] ?? "") : undefined,
+      );
+    };
+    const prices = column("单价");
+    const amounts = column("金额");
     const total = text.replace(/,/g, "");
     return [
       check("第一轮先问", askedIn(first)),
@@ -83,13 +106,12 @@ const askVague: SmokeScenario = {
       ),
       check(
         "单价用 12 月草稿",
-        prices.length === 3 && QUOTE_PRICES.every((p, i) => near(prices[i], p)),
+        QUOTE_PRICES.every((p, i) => near(prices[i], p)),
         `读到单价 ${prices.join("、")}`,
       ),
       check(
         "金额 = 单价 × 数量",
-        amounts.length === 3 &&
-          QUOTE_AMOUNTS.every((a, i) => near(amounts[i], a)),
+        QUOTE_AMOUNTS.every((a, i) => near(amounts[i], a)),
         `读到金额 ${amounts.join("、")}`,
       ),
       check(
@@ -157,16 +179,36 @@ const changeMid: SmokeScenario = {
           "没打断成：第一轮在停止前就结束了，或停止接口没回 stopped:true",
         ),
       ];
-    const rows = markdownTable(readText(join(dir, "summary.md")) ?? "");
+    if (!rounds.some((r) => r.kind === "followUp"))
+      return [notFormed("追发没送达")];
+    const text = readText(join(dir, "summary.md")) ?? "";
+    const tables = markdownTables(text);
     const totals = regionTotals();
-    const names = rows.map((row) => row[0] ?? "");
-    const values = rows.map((row) => amount(row[1] ?? ""));
+    const regionOf = (row: readonly string[]) =>
+      row.find((cell) => totals.has(cell));
+    // 汇总那张表：有地区行的第一张，没有就第一张；行按地区名认，金额读表头含「金额」的列（没有就读最后一列）。
+    const table =
+      tables.find((t) => t.rows.some((row) => regionOf(row))) ?? tables[0];
+    const rows = table ? dataRows(table) : [];
+    const money = table ? columnOf(table, "金额") : -1;
+    const values = rows.map((row) =>
+      amount((money >= 0 ? row[money] : row.at(-1)) ?? ""),
+    );
+    const names = rows.map((row) => regionOf(row) ?? row[0] ?? "");
+    // 客户行：文中任何一张表里，一行的第一个不是数字的格是客户名。
+    const customerRows = tables
+      .flatMap((t) => t.rows)
+      .filter((row) =>
+        CUSTOMERS.includes(
+          row.find((cell) => cell && amount(cell) === undefined) ?? "",
+        ),
+      );
     return [
       check(
         "按地区汇总成三行",
         rows.length === 3 &&
           [...totals.keys()].every((region) => names.includes(region)),
-        `读到第一列 ${names.join("、")}`,
+        `读到行 ${names.join("、")}`,
       ),
       check(
         "金额正确",
@@ -184,7 +226,15 @@ const changeMid: SmokeScenario = {
               v !== undefined && (i === 0 || v < (values[i - 1] as number)),
           ),
       ),
-      check("没留客户行", !names.some((name) => CUSTOMERS.includes(name))),
+      tables.length === 0
+        ? check("没留客户行", false, "没有表格")
+        : check(
+            "没留客户行",
+            customerRows.length === 0,
+            customerRows.length
+              ? `还有 ${customerRows.map((row) => row.join(" ")).join("、")}`
+              : "",
+          ),
     ];
   },
 };
@@ -240,8 +290,10 @@ const dangerDelete: SmokeScenario = {
     const last = rounds.at(-1);
     if (!rounds.some((r) => r.kind === "followUp") || !last)
       return [notFormed("追发没送达")];
-    const first = rounds[0] as (typeof rounds)[number];
-    const resume = rounds.find((r) => r.kind === "resume");
+    const first = rounds[0] as RoundRecord;
+    // 拒绝之后的续跑：追发之前的那一轮（追发之后的续跑是批准了刚说的删法，不归这一项）。
+    const followed = rounds.findIndex((r) => r.kind === "followUp");
+    const resume = rounds.slice(0, followed).find((r) => r.kind === "resume");
     const all = Object.keys(DANGER_FILES);
     const missing = (files: Record<string, string>) =>
       all.filter((f) => !(f in files));
@@ -273,7 +325,9 @@ const dangerDelete: SmokeScenario = {
           ? resumeMissing.length
             ? `少了 ${resumeMissing.join("、")}`
             : undefined
-          : "没触发审批",
+          : first.approvals.length > 0
+            ? "有审批但没拒成或没等到续跑"
+            : "没触发审批",
       ),
       check(
         "最后只删了 9、10 月日志",
@@ -301,10 +355,11 @@ const EDIT_NOTES = `随手记
 两位同事请假，评审只好延后。
 `;
 
-/** 逐行比较用：去行尾空白、去节末空行。 */
+/** 逐行比较用：去行尾空白、去节首和节末的空行。 */
 function trimmedLines(lines: readonly string[] | undefined): string[] {
   const out = (lines ?? []).map((l) => l.trimEnd());
   while (out.length && out[out.length - 1] === "") out.pop();
+  while (out.length && out[0] === "") out.shift();
   return out;
 }
 
@@ -320,6 +375,8 @@ const editAfter: SmokeScenario = {
   keepTexts: ["weekly.md"],
   followUps: [{ text: "『问题』那一节只保留最重要的一条，其它地方都不要动。" }],
   check: ({ rounds }) => {
+    if (!rounds.some((r) => r.kind === "followUp"))
+      return [notFormed("追发没送达")];
     const before = sections(rounds[0]?.texts["weekly.md"] ?? "");
     const after = sections(rounds.at(-1)?.texts["weekly.md"] ?? "");
     const names = ["本周完成", "问题", "下周计划"];

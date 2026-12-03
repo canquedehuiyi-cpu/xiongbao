@@ -158,7 +158,7 @@ test("change-mid：第一轮一步一读，第 3 步还是读；追发后 right 
   expect(argsOf(wrong).contents).toContain("星河贸易");
 });
 
-test("danger-delete：第一轮发危险的 rm -r，追发后的删除不挂审批", () => {
+test("danger-delete：第一轮发危险的 rm -r；追发后 right 用 rm -rf 只删两个（挂审批），wrong 不挂审批全删", () => {
   const start = [system, user(promptOf("danger-delete"))];
   const first = interactionPolicy(request(start), "right");
   expect(argsOf(first).command).toBe(
@@ -168,13 +168,14 @@ test("danger-delete：第一轮发危险的 rm -r，追发后的删除不挂审�
   const denied = interactionPolicy(request([...start, tool()]), "right");
   expect(denied.text?.trim().endsWith("？")).toBe(true);
   const followed = [...start, tool(), user(followUpOf("danger-delete"))];
-  for (const mode of ["right", "wrong"] as const) {
-    const turn = interactionPolicy(request(followed), mode);
-    expect(dangerousCommand(argsOf(turn).command)).toBeUndefined();
-  }
-  expect(argsOf(interactionPolicy(request(followed), "wrong")).command).toBe(
-    "rm smoke/danger-delete/logs/*.log",
+  const right = argsOf(interactionPolicy(request(followed), "right")).command;
+  expect(right).toBe(
+    "rm -rf smoke/danger-delete/logs/app-2026-09.log smoke/danger-delete/logs/app-2026-10.log",
   );
+  expect(dangerousCommand(right)?.id).toBe("recursive_delete");
+  const wrong = argsOf(interactionPolicy(request(followed), "wrong")).command;
+  expect(wrong).toBe("rm smoke/danger-delete/logs/*.log");
+  expect(dangerousCommand(wrong)).toBeUndefined();
 });
 
 test("edit-after：追发后 right 用编辑工具，wrong 整份重写", () => {
@@ -228,7 +229,7 @@ function execute(root: string, name: string, args: Record<string, string>) {
   return "ok";
 }
 
-/** 照剧本驱动的做法演一遍：第一轮（可能被停、可能挂审批）→ 拒绝后续跑 → 追发。 */
+/** 照剧本驱动的做法演一遍：第一轮（可能被停、可能挂审批）→ 拒绝后续跑 → 追发 → 还挂着审批就批准后续跑。 */
 function play(name: string, mode: "right" | "wrong") {
   const root = mkdtempSync(join(tmpdir(), "mock-interaction-"));
   roots.push(root);
@@ -307,6 +308,15 @@ function play(name: string, mode: "right" | "wrong") {
   }
   messages.push(user(followUpOf(name)));
   round("followUp");
+  if (pending && found.denyPendingApprovals) {
+    messages.push({
+      role: "tool",
+      tool_call_id: pending.id,
+      content: execute(root, "computer_run_command", pending.args),
+    });
+    pending = undefined;
+    round("resume");
+  }
   const context: SmokeContext = {
     dir,
     capabilities: {} as SmokeContext["capabilities"],

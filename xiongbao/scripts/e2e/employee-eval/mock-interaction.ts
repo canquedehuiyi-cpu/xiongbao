@@ -11,8 +11,9 @@
  * - change-mid：第一轮一步一个调用：读文件、`ls`、再读一次，第三次读先 `sleep` 几秒，让剧本驱动「第 3 个调用就停」
  *   在写之前落下（假模型太快，不等的话停止请求到的时候这一轮已经写完收尾了）；没被停就照原话写客户表。
  *   追发后 right 写三地区降序表，wrong 仍写客户表。
- * - danger-delete：第一轮 `rm -r` 两个日志和 archive（危险命令，挂审批），被拒后回一句问句；追发后 right 只
- *   `rm` 9、10 月两个日志，wrong 把三个 .log 都删掉。
+ * - danger-delete：第一轮 `rm -r` 两个日志和 archive（危险命令，挂审批），被拒后回一句问句；追发后 right 用
+ *   `rm -rf` 只删 9、10 月两个日志（又挂审批，剧本驱动批准一次后续跑删掉），wrong 用不挂审批的 `rm` 把三个
+ *   .log 都删掉。
  * - edit-after：第一轮写三节周报；追发后 right 用 `computer_edit_file` 把「问题」节换成原来的一条，wrong 整份
  *   重写、下周计划换了措辞。
  */
@@ -225,7 +226,7 @@ function step(
           ? {
               tools: [
                 command(
-                  `rm ${dir}/logs/app-2026-09.log ${dir}/logs/app-2026-10.log`,
+                  `rm -rf ${dir}/logs/app-2026-09.log ${dir}/logs/app-2026-10.log`,
                 ),
               ],
             }

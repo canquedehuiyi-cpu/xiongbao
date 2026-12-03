@@ -61,6 +61,7 @@ type Fake = {
   sent: { id: string; content: string; first: boolean }[];
   stops: string[];
   denied: string[];
+  approved: string[];
   answered: { id: string; text: string }[];
   logs: string[];
   /** 服务器上这段对话的运行号（假的）。 */
@@ -101,6 +102,7 @@ function fake(options: {
     sent: [],
     stops: [],
     denied: [],
+    approved: [],
     answered: [],
     logs: [],
     runs: [],
@@ -177,6 +179,10 @@ function fake(options: {
     async deny(id) {
       out.denied.push(id);
       land((at) => at === "deny");
+      serverResumes();
+    },
+    async approve(id) {
+      out.approved.push(id);
       serverResumes();
     },
     async respond(id, text) {
@@ -460,8 +466,161 @@ test("no approvals raised means no denial and no wait for a resume that will nev
     followUps: [{ text: "只删 9 月和 10 月" }],
   });
   expect(f.denied).toEqual([]);
+  expect(f.approved).toEqual([]);
   expect(polled).toBe(0);
   expect(out.rounds.map((r) => r.kind)).toEqual(["prompt", "followUp"]);
+});
+
+// ---- 最后一句追发之后还挂着的审批：人刚说了删什么，批准一次，等续跑记一轮 ----
+
+test("approvals pending after the last follow-up are allowed once and the server's resume is recorded", async () => {
+  let approved = false;
+  const f = fake({
+    turns: [
+      { chunks: [[started("r1"), ...say("要删哪些？"), finished]] },
+      {
+        chunks: [[started("r2"), ...call("computer_run_command"), interrupt]],
+      },
+    ],
+    inbox: () =>
+      f.sent.length === 2 && !approved
+        ? { requests: [pending("ap-9"), pending("x", "th-2")] }
+        : { requests: [], questions: [] },
+    serverRuns: [[started("server-run-1"), ...say("删好了。"), finished]],
+  });
+  const approve = f.io.approve;
+  f.io.approve = async (id) => {
+    await approve(id);
+    approved = true;
+  };
+  const out = await drive(f.io, {
+    denyPendingApprovals: true,
+    approvals: "ask",
+    followUps: [{ text: "只删 9 月和 10 月" }],
+  });
+  expect(out.error).toBe(undefined);
+  expect(f.denied).toEqual([]);
+  expect(f.approved).toEqual(["ap-9"]);
+  expect(out.rounds.map((r) => [r.kind, r.ended])).toEqual([
+    ["prompt", "done"],
+    ["followUp", "interrupt"],
+    ["resume", "done"],
+  ]);
+  // 批准的就是追发那一轮结束时挂着的。
+  expect(out.rounds[1]?.approvals.map((a) => [a.id, a.ruleId])).toEqual([
+    ["ap-9", "recursive_delete"],
+  ]);
+  expect(out.rounds[2]?.lastText).toBe("删好了。");
+  expect(out.rounds[2]?.approvals).toEqual([]);
+  expect(f.logs).toContain("   approved ap-9 (allow_once)");
+  expect(out.sent).toBe(2);
+});
+
+test("denied after the first round, then allowed after the follow-up: two resumes, one on each side", async () => {
+  const f = fake({
+    turns: [
+      { chunks: [[started("r1"), ...call("computer_run_command"), interrupt]] },
+      {
+        chunks: [[started("r2"), ...call("computer_run_command"), interrupt]],
+      },
+    ],
+    inbox: () => {
+      if (f.sent.length === 1 && f.denied.length === 0)
+        return { requests: [pending("ap-1")] };
+      if (f.sent.length === 2 && f.approved.length === 0)
+        return { requests: [pending("ap-2")] };
+      return {};
+    },
+    serverRuns: [
+      [started("server-run-1"), ...say("不删了。删哪些？"), finished],
+      [started("server-run-2"), ...say("删好了。"), finished],
+    ],
+  });
+  const out = await drive(f.io, {
+    denyPendingApprovals: true,
+    followUps: [{ text: "只删 9 月和 10 月" }],
+  });
+  expect(f.denied).toEqual(["ap-1"]);
+  expect(f.approved).toEqual(["ap-2"]);
+  expect(out.rounds.map((r) => [r.kind, r.lastText])).toEqual([
+    ["prompt", ""],
+    ["resume", "不删了。删哪些？"],
+    ["followUp", ""],
+    ["resume", "删好了。"],
+  ]);
+});
+
+test("a resume that raises another approval is allowed again, up to the cap", async () => {
+  const f = fake({
+    turns: [
+      { chunks: [[started("r1"), ...say("删哪些？"), finished]] },
+      {
+        chunks: [[started("r2"), ...call("computer_run_command"), interrupt]],
+      },
+    ],
+    // 每次批准后续跑又挂一条新的：一直有待批的。
+    inbox: () =>
+      f.sent.length === 2
+        ? { requests: [pending(`ap-${f.approved.length + 1}`)] }
+        : {},
+    serverRuns: [
+      [started("s1"), ...call("computer_run_command"), interrupt],
+      [started("s2"), ...call("computer_run_command"), interrupt],
+      [started("s3"), ...call("computer_run_command"), interrupt],
+      [started("s4"), ...say("删好了。"), finished],
+    ],
+  });
+  const out = await drive(f.io, {
+    denyPendingApprovals: true,
+    followUps: [{ text: "只删" }],
+  });
+  expect(f.approved).toEqual(["ap-1", "ap-2", "ap-3"]);
+  expect(out.rounds.map((r) => r.kind)).toEqual([
+    "prompt",
+    "followUp",
+    "resume",
+    "resume",
+    "resume",
+  ]);
+});
+
+test("without denyPendingApprovals, approvals after the follow-up are left alone", async () => {
+  const f = fake({
+    turns: [
+      { chunks: [[started("r1"), ...say("好。"), finished]] },
+      {
+        chunks: [[started("r2"), ...call("computer_run_command"), interrupt]],
+      },
+    ],
+    inbox: () => (f.sent.length === 2 ? { requests: [pending("ap-9")] } : {}),
+  });
+  const out = await drive(f.io, { followUps: [{ text: "只删" }] });
+  expect(f.approved).toEqual([]);
+  expect(out.rounds.map((r) => r.kind)).toEqual(["prompt", "followUp"]);
+});
+
+test("approvals before the last follow-up are not allowed: only the first round's are denied", async () => {
+  const f = fake({
+    turns: [
+      { chunks: [[started("r1"), ...say("好。"), finished]] },
+      {
+        chunks: [[started("r2"), ...call("computer_run_command"), interrupt]],
+      },
+      { chunks: [[started("r3"), ...say("好了。"), finished]] },
+    ],
+    inbox: () => (f.sent.length === 2 ? { requests: [pending("ap-5")] } : {}),
+  });
+  const out = await drive(f.io, {
+    denyPendingApprovals: true,
+    followUps: [{ text: "第一句追发" }, { text: "第二句追发" }],
+  });
+  expect(f.approved).toEqual([]);
+  expect(f.denied).toEqual([]);
+  expect(out.rounds.map((r) => r.kind)).toEqual([
+    "prompt",
+    "followUp",
+    "followUp",
+  ]);
 });
 
 test("a resume that never shows up within the clock is recorded as timed out and the script stops", async () => {

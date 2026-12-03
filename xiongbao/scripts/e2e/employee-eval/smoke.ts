@@ -49,7 +49,10 @@ export type SmokeScenario = {
   followUps?: FollowUp[];
   /** 跑前把员工的 dangerousCommands 设成 ask。 */
   approvals?: "ask";
-  /** 第一轮结束后拒绝全部待审批，等续跑结束再记一轮 kind:"resume"。 */
+  /**
+   * 第一轮结束后拒绝全部待审批，等续跑结束再记一轮 kind:"resume"；最后一句追发之后还挂着的审批批准一次
+   * （`allow_once`），同样等续跑记一轮。
+   */
   denyPendingApprovals?: boolean;
   /** 快照里保留全文的文件（相对场景目录）。 */
   keepTexts?: string[];

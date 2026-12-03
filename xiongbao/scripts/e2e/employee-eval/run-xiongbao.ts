@@ -147,7 +147,13 @@ import {
 } from "./deliverables-server";
 import { driveScript, type Script } from "./drive-script";
 import { pitfallPairSeeds } from "./gen-pitfall";
-import { NOT_FORMED, type RoundRecord, snapshotDir } from "./interaction";
+import {
+  type RoundRecord,
+  recordError,
+  smokeVerdict,
+  snapshotDir,
+  unformedRecord,
+} from "./interaction";
 import {
   canSudoAs,
   computerLaunch,
@@ -1659,6 +1665,17 @@ async function driveScripted(
             "deny approval",
           );
         },
+        approve: async (id) => {
+          must(
+            await api(
+              "POST",
+              `/api/approvals/${encodeURIComponent(id)}/decision`,
+              { decision: "allow_once" },
+            ),
+            [200],
+            "approve once",
+          );
+        },
         respond: async (id, response) => {
           const answered = await api<{ continueHere?: boolean }>(
             "POST",
@@ -1907,16 +1924,31 @@ const agentOfGroup = new Map<string, string>();
 async function releasePairEmployees(pairKey: string) {
   for (const { group, agentId } of pairEmployees(pairKey, agentOfGroup)) {
     agentOfGroup.delete(group);
-    try {
-      const deleted = await api("DELETE", `/api/agents/${agentId}`);
-      if (deleted.status !== 204)
-        console.log(`   (员工 ${group} 没删掉：HTTP ${deleted.status})`);
-    } catch (thrown) {
-      console.log(
-        `   (员工 ${group} 没删掉：${thrown instanceof Error ? thrown.message : String(thrown)})`,
-      );
-    }
+    await deleteEmployee(group, agentId);
   }
+}
+
+/** 删掉一位评测员工（软删除，名额还回去）；删不掉只打一行日志。 */
+async function deleteEmployee(label: string, agentId: string) {
+  try {
+    const deleted = await api("DELETE", `/api/agents/${agentId}`);
+    if (deleted.status !== 204)
+      console.log(`   (员工 ${label} 没删掉：HTTP ${deleted.status})`);
+  } catch (thrown) {
+    console.log(
+      `   (员工 ${label} 没删掉：${thrown instanceof Error ? thrown.message : String(thrown)})`,
+    );
+  }
+}
+
+/** 交互场景各自的新员工（场景名 → 员工）：这个场景做完就删，免得 all、background、interaction 一起跑时名额（10 位）用光。 */
+const agentOfScript = new Map<string, string>();
+
+async function releaseScriptEmployee(key: string) {
+  const agentId = agentOfScript.get(key);
+  if (!agentId) return;
+  agentOfScript.delete(key);
+  await deleteEmployee(key, agentId);
 }
 
 /** 交付题：在服务器上请求下载、预览，网页和程序再打开、操作；返回判分项（下载范围是列出这些文件的那一轮）。 */
@@ -2023,6 +2055,7 @@ async function runWork(work: Work): Promise<EvalRecord> {
       Boolean(work.group) || Boolean(work.script),
     ));
   if (work.group) agentOfGroup.set(work.group, agentId);
+  if (work.script) agentOfScript.set(work.key, agentId);
   // 重复任务：这次运行开始前这位员工已经有什么，运行后的差就是学到的。对照运行不看这些：它的复盘怎样不重要，也不等。
   const learnedBefore =
     work.group && !isControl ? await learnedStateOf(agentId) : undefined;
@@ -2273,6 +2306,16 @@ async function runWork(work: Work): Promise<EvalRecord> {
   const backgroundCalls = backgroundOf(
     (await tokenRows(agentId, since)).filter((row) => row.runId === "unscoped"),
   );
+  // 驱动出错和「场景没构成」都有时两个都记，没构成在前（报告认的是开头）。
+  const recordedError = recordError({
+    ...(roundErrors.length
+      ? {
+          runErrors: `运行报错 ${roundErrors.length} 次：${[...new Set(roundErrors)].join("；")}`,
+        }
+      : {}),
+    ...(judged.skipped ? { skipped: judged.skipped } : {}),
+    ...(error ? { error } : {}),
+  });
   const record: EvalRecord = {
     task: work.key,
     title: work.title,
@@ -2316,13 +2359,7 @@ async function runWork(work: Work): Promise<EvalRecord> {
     ...(runErrors.length > 0 ? { runErrors } : {}),
     ...(work.seed ? { seed: work.seed } : {}),
     backgroundCalls,
-    ...(roundErrors.length
-      ? {
-          error: `运行报错 ${roundErrors.length} 次：${[...new Set(roundErrors)].join("；")}`,
-        }
-      : {}),
-    ...(judged.skipped ? { error: judged.skipped } : {}),
-    ...(error ? { error } : {}),
+    ...(recordedError ? { error: recordedError } : {}),
   };
   console.log(
     `   ${judged.skipped ? "N/A " : record.passed ? "PASS" : "FAIL"} ${(wallMs / 1000).toFixed(1)} s, model calls ${record.modelCalls} (per round ${perRound.join("/")}), tokens ${record.tokens?.total ?? "?"} (cached input ${cachedInput ?? "?"}), nudges ${nudges}${timedOut ? ", timed out" : ""}`,
@@ -2483,14 +2520,10 @@ function smokeWork(scenario: SmokeScenario): Work {
             check("能力已合入", false, `缺 ${missing.join("、")}，记为不适用`),
           ],
         };
-      const checks = scenario.check({ dir, capabilities, calls, rounds });
-      const unformed = checks.find((item) => item.name === NOT_FORMED);
-      if (unformed)
-        return {
-          ...result(scenario.name, checks),
-          skipped: `${NOT_FORMED}：${unformed.detail ?? ""}`,
-        };
-      return result(scenario.name, checks);
+      return smokeVerdict(
+        scenario.name,
+        scenario.check({ dir, capabilities, calls, rounds }),
+      );
     },
   };
 }
@@ -2642,9 +2675,16 @@ try {
     } catch (thrown) {
       // 建不出新员工（名额不够）：记一笔，别拖垮整次评测。对照建不出来，这一对没有对照；
       // 第一次建不出来，这一对剩下的运行（第二次、对照）都不做，也不退回到别的员工。
-      // 交互场景要一位新员工（S4 会改安全设置，不能带到别的场景）：建不出来就不做这一个，记一笔。
+      // 交互场景要一位新员工（S4 会改安全设置，不能带到别的场景）：建不出来就不做这一个，记一笔，结果里记成
+      // 「场景没构成」（不算通过也不算没过），「几次里过了几次」才数得对。
       if (work.script && thrown instanceof FreshEmployeeUnavailable) {
         notes.push(`${work.key} 没做：${thrown.message}`);
+        records.push(
+          unformedRecord(
+            { task: work.key, title: work.title, path: work.via },
+            `建不出新员工（${thrown.message}）`,
+          ),
+        );
         continue;
       }
       if (!work.pair || !(thrown instanceof FreshEmployeeUnavailable))
@@ -2664,6 +2704,8 @@ try {
       }
     } finally {
       work.site?.stop();
+      // 交互场景做完（记录已经算好，不会再读这位员工）：删掉它的新员工，名额还回去。
+      if (work.script) await releaseScriptEmployee(work.key);
     }
     // 重复任务：同一对的几次记录合成一条（`firstRun` / `secondRun`，有坑可学还有 `controlRun`，各记一次的指标）；
     // 所有对做完后再合成一条总的。

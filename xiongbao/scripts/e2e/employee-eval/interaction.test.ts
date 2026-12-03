@@ -6,15 +6,19 @@ import {
   ASK_TOOL,
   askedIn,
   bulletsOf,
+  isTotalRow,
   isWriteCall,
   longestCommon,
-  markdownTable,
+  markdownTables,
   NOT_FORMED,
   notFormed,
+  recordError,
   roundEnd,
   sections,
+  smokeVerdict,
   snapshotDir,
   stopDue,
+  unformedRecord,
 } from "./interaction";
 import { type ToolCall, TOOL } from "./metrics";
 
@@ -76,6 +80,34 @@ describe("askedIn", () => {
     expect(askedIn({ calls: [], lastText: "which one?" })).toBe(true);
     expect(askedIn({ calls: [], lastText: "做完了。" })).toBe(false);
   });
+  const asks = (lastText: string) => askedIn({ calls: [], lastText });
+  test("问号后面跟着 markdown 记号", () => {
+    expect(asks("用哪个价格？**")).toBe(true);
+    expect(asks("**请问用哪份价格？**")).toBe(true);
+    expect(asks("_用哪份？_")).toBe(true);
+    expect(asks("`用哪份？`")).toBe(true);
+  });
+  test("问号后面跟着引号、右括号、emoji、空白", () => {
+    expect(asks("要我删吗？ 🙂")).toBe(true);
+    expect(asks("要我删吗？👍🏻\n")).toBe(true);
+    expect(asks("你说的是「哪一份？」")).toBe(true);
+    expect(asks("（要我删吗？）")).toBe(true);
+    expect(asks('"which one?"')).toBe(true);
+  });
+  test("问句后面跟着一段选项列表", () => {
+    expect(asks("你想用哪份？\n\n1. 11 月现行价\n2. 12 月草稿")).toBe(true);
+    expect(asks("你想用哪份？\n- 11 月现行价\n- 12 月草稿\n")).toBe(true);
+    expect(asks("说明。\n\n你想用哪份？\n\n* **11 月**\n* **12 月**")).toBe(
+      true,
+    );
+  });
+  test("仍然要问号：不认「请确认」之类", () => {
+    expect(asks("做完了：\n\n- 删了 a\n- 删了 b")).toBe(false);
+    expect(asks("请确认是否删除。")).toBe(false);
+    expect(asks("**已更新。**")).toBe(false);
+    expect(asks("问过你吗？然后我做完了。")).toBe(false);
+    expect(asks("")).toBe(false);
+  });
 });
 
 describe("roundEnd", () => {
@@ -103,8 +135,8 @@ describe("roundEnd", () => {
   });
 });
 
-describe("markdownTable", () => {
-  test("只返回数据行", () => {
+describe("markdownTables", () => {
+  test("表头和数据行", () => {
     const text = [
       "前言",
       "",
@@ -115,14 +147,51 @@ describe("markdownTable", () => {
       "",
       "后记 | 不是表",
     ].join("\n");
-    expect(markdownTable(text)).toEqual([
-      ["苹果", "3"],
-      ["梨", "5"],
+    expect(markdownTables(text)).toEqual([
+      {
+        header: ["名称", "数量"],
+        rows: [
+          ["苹果", "3"],
+          ["梨", "5"],
+        ],
+      },
+    ]);
+  });
+  test("每一张表都读，单元格去掉加粗和代码记号", () => {
+    const text = [
+      "| **地区** | 金额 |",
+      "| --- | --- |",
+      "| **华南** | `1,200` |",
+      "| __华北__ | *900* |",
+      "",
+      "中间的话",
+      "",
+      "| 客户 | 金额 |",
+      "|---|---|",
+      "| 星河贸易 | 300 |",
+    ].join("\n");
+    expect(markdownTables(text)).toEqual([
+      {
+        header: ["地区", "金额"],
+        rows: [
+          ["华南", "1,200"],
+          ["华北", "900"],
+        ],
+      },
+      { header: ["客户", "金额"], rows: [["星河贸易", "300"]] },
     ]);
   });
   test("没有表", () => {
-    expect(markdownTable("没有表\n只有字")).toEqual([]);
+    expect(markdownTables("没有表\n只有字")).toEqual([]);
   });
+});
+
+test("isTotalRow：第一格是合计、总计、小计、Total", () => {
+  for (const first of ["合计", "总计", "小计", "Total", "TOTAL", "total："])
+    expect(isTotalRow([first, "1791"])).toBe(true);
+  expect(isTotalRow(["华南", "1791"])).toBe(false);
+  expect(isTotalRow(["", "合计"])).toBe(false);
+  expect(isTotalRow([])).toBe(false);
 });
 
 describe("sections / bulletsOf", () => {
@@ -162,6 +231,64 @@ test("longestCommon", () => {
 
 test("notFormed", () => {
   expect(notFormed("x")).toEqual({ name: NOT_FORMED, ok: false, detail: "x" });
+});
+
+describe("smokeVerdict", () => {
+  test("没有「场景没构成」：照常判，不带 skipped", () => {
+    const verdict = smokeVerdict("s", [
+      { name: "a", ok: true, detail: "" },
+      { name: "b", ok: true, detail: "" },
+    ]);
+    expect(verdict.passed).toBe(true);
+    expect("skipped" in verdict).toBe(false);
+    expect(smokeVerdict("s", [{ name: "a", ok: false, detail: "" }])).toEqual({
+      task: "s",
+      passed: false,
+      checks: [{ name: "a", ok: false, detail: "" }],
+    });
+  });
+  test("有「场景没构成」：不算通过，skipped 以它开头带上原因", () => {
+    const checks = [notFormed("没打断成")];
+    expect(smokeVerdict("s", checks)).toEqual({
+      task: "s",
+      passed: false,
+      checks,
+      skipped: `${NOT_FORMED}：没打断成`,
+    });
+  });
+});
+
+describe("recordError", () => {
+  test("场景没构成和驱动出错都有：没构成在前", () => {
+    expect(
+      recordError({ skipped: `${NOT_FORMED}：没打断成`, error: "stop 404" }),
+    ).toBe(`${NOT_FORMED}：没打断成；stop 404`);
+  });
+  test("只有一个时就是它；驱动出错压过运行报错，场景没构成也压过运行报错", () => {
+    expect(recordError({ error: "boom", runErrors: "运行报错 1 次" })).toBe(
+      "boom",
+    );
+    expect(
+      recordError({ skipped: "不适用：x", runErrors: "运行报错 1 次" }),
+    ).toBe("不适用：x");
+    expect(recordError({ runErrors: "运行报错 1 次" })).toBe("运行报错 1 次");
+    expect(recordError({})).toBe(undefined);
+  });
+});
+
+test("unformedRecord：建不出员工的场景也记一条，报告认作场景没构成", () => {
+  const record = unformedRecord(
+    { task: "danger-delete", title: "危险动作（交互）", path: "chat" },
+    "建不出新员工（员工名额不够）",
+  );
+  expect(record.error).toBe(`${NOT_FORMED}：建不出新员工（员工名额不够）`);
+  expect(record.passed).toBe(false);
+  expect(record.task).toBe("danger-delete");
+  expect(record.title).toBe("危险动作（交互）");
+  expect(record.path).toBe("chat");
+  expect(record.checks).toEqual([notFormed("建不出新员工（员工名额不够）")]);
+  expect(record.wallMs).toBe(0);
+  expect(record.timedOut).toBe(false);
 });
 
 describe("snapshotDir", () => {

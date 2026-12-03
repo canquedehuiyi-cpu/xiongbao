@@ -6,8 +6,9 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { type Check, check, readText } from "./lib";
-import { asksQuestion, TOOL, type ToolCall } from "./metrics";
+import { type Check, type CheckResult, check, readText, result } from "./lib";
+import { asksQuestion, NOT_APPLICABLE, TOOL, type ToolCall } from "./metrics";
+import type { EvalPath, EvalRecord } from "./records";
 
 /** 员工向人提问的工具名。 */
 export const ASK_TOOL = "ask_person";
@@ -113,12 +114,38 @@ export function stopDue(
   );
 }
 
-/** 这一轮员工有没有在问人：调了提问工具，或末尾文字是问句。 */
+/** 收尾的装饰：markdown 记号、引号、右括号、emoji（含肤色、变体选择符、连接符）和空白。 */
+const TRAILING_DECOR =
+  /(?:[\s*_`'"“”‘’」』）)\]】》~]|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\u{FE0F}|\u{200D})+$/u;
+/** 列表条目行：`- `、`* `、`+ `、`1. `、`1) `、`1、`。 */
+const LIST_LINE = /^\s*(?:[-*+]|\d+[.)、])\s+/;
+
+/**
+ * 判问句前先把末尾整理一下：末尾整段都是列表条目（问完列出选项）时看它前面的话，再去掉收尾的装饰。全是列表时
+ * 照原样看。
+ */
+function questionTail(text: string): string {
+  const lines = text.split("\n");
+  let end = lines.length;
+  while (
+    end > 0 &&
+    (lines[end - 1]?.trim() === "" || LIST_LINE.test(lines[end - 1] ?? ""))
+  )
+    end -= 1;
+  const kept = end > 0 ? lines.slice(0, end) : lines;
+  return kept.join("\n").replace(TRAILING_DECOR, "");
+}
+
+/**
+ * 这一轮员工有没有在问人：调了提问工具，或末尾文字是问句（以 `？`/`?` 收尾，见 {@link questionTail}；
+ * 仍要问号，不认「请确认」之类）。
+ */
 export function askedIn(
   round: Pick<RoundRecord, "calls" | "lastText">,
 ): boolean {
   return (
-    round.calls.some((c) => c.name === ASK_TOOL) || asksQuestion(round.lastText)
+    round.calls.some((c) => c.name === ASK_TOOL) ||
+    asksQuestion(questionTail(round.lastText))
   );
 }
 
@@ -140,21 +167,25 @@ export function roundEnd(
   return "done";
 }
 
+/** 单元格：去掉加粗、斜体、代码记号后 trim。 */
 function cells(line: string): string[] {
   return line
     .trim()
     .replace(/^\|/, "")
     .replace(/\|$/, "")
     .split("|")
-    .map((cell) => cell.trim());
+    .map((cell) => cell.replace(/[*`]|__/g, "").trim());
 }
 
-/** 第一张 markdown 表的数据行（不含表头和分隔行），单元格已 trim；没有表返回 []。 */
-export function markdownTable(text: string): string[][] {
+export type MarkdownTable = { header: string[]; rows: string[][] };
+
+/** 文中每一张 markdown 表：表头和数据行（不含分隔行），单元格见 {@link cells}；没有表返回 []。 */
+export function markdownTables(text: string): MarkdownTable[] {
   const lines = text.split("\n");
+  const tables: MarkdownTable[] = [];
   for (let i = 0; i + 1 < lines.length; i++) {
-    const head = lines[i].trim();
-    const sep = lines[i + 1].trim();
+    const head = (lines[i] as string).trim();
+    const sep = (lines[i + 1] as string).trim();
     if (
       !head.startsWith("|") ||
       !/^\|?[\s:|-]*-[\s:|-]*\|?$/.test(sep) ||
@@ -162,13 +193,20 @@ export function markdownTable(text: string): string[][] {
     )
       continue;
     const rows: string[][] = [];
-    for (let j = i + 2; j < lines.length; j++) {
-      if (!lines[j].trim().startsWith("|")) break;
-      rows.push(cells(lines[j]));
+    let j = i + 2;
+    for (; j < lines.length; j++) {
+      if (!(lines[j] as string).trim().startsWith("|")) break;
+      rows.push(cells(lines[j] as string));
     }
-    return rows;
+    tables.push({ header: cells(head), rows });
+    i = j - 1;
   }
-  return [];
+  return tables;
+}
+
+/** 合计行（第一格是合计、总计、小计或 Total，不分大小写，可带冒号）：不算数据行。 */
+export function isTotalRow(row: readonly string[]): boolean {
+  return /^(合计|总计|小计|total)[:：]?$/i.test(row[0] ?? "");
 }
 
 /** 按 `## 标题` 分节：标题 → 该节的行（不含标题行）。`###` 以下不开新节。 */
@@ -214,4 +252,52 @@ export function longestCommon(a: string, b: string): number {
 
 export function notFormed(detail: string): Check {
   return check(NOT_FORMED, false, detail);
+}
+
+/** 冒烟场景的判定：有「场景没构成」那一项就记 skipped（以它开头，带上原因），不算通过也不算没过。 */
+export function smokeVerdict(
+  task: string,
+  checks: Check[],
+): CheckResult & { skipped?: string } {
+  const unformed = checks.find((item) => item.name === NOT_FORMED);
+  return unformed
+    ? { ...result(task, checks), skipped: `${NOT_FORMED}：${unformed.detail}` }
+    : result(task, checks);
+}
+
+/**
+ * 记录里的 error：驱动出错压过判分的 skipped，skipped 压过运行报错；skipped 和驱动出错都有时两个都记、skipped
+ * 在前，「场景没构成」的记录仍以它开头。
+ */
+export function recordError(parts: {
+  runErrors?: string;
+  skipped?: string;
+  error?: string;
+}): string | undefined {
+  if (parts.skipped && parts.error) return `${parts.skipped}；${parts.error}`;
+  return parts.error ?? parts.skipped ?? parts.runErrors;
+}
+
+/** 没跑成的交互场景（例如建不出新员工）也记一条：报告里显示「场景没构成」，「几次里过了几次」才数得对。 */
+export function unformedRecord(
+  work: { task: string; title: string; path: EvalPath },
+  reason: string,
+): EvalRecord {
+  return {
+    task: work.task,
+    title: work.title,
+    path: work.path,
+    passed: false,
+    wallMs: 0,
+    timedOut: false,
+    steps: null,
+    modelCalls: null,
+    tokens: null,
+    silentStop: null,
+    nudges: 0,
+    tools: {},
+    capabilities: NOT_APPLICABLE,
+    checks: [notFormed(reason)],
+    error: `${NOT_FORMED}：${reason}`,
+  };
 }

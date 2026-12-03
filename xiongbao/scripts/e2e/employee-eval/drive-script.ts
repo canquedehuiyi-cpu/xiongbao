@@ -1,7 +1,7 @@
 /**
  * 交互场景（smoke 里带 `followUps` 的场景）在单聊路径上的剧本驱动：第一句 → 按剧本追发（必要时先停掉上一轮、
- * 先拒绝待审批、员工问了人就按页面的做法回答它）→ 剧本发完只在出错或触顶时追「继续」，每一轮记一条
- * {@link RoundRecord} 给判分。
+ * 先拒绝待审批、员工问了人就按页面的做法回答它）→ 最后一句追发之后还挂着的审批批准一次（人刚说了要删什么）
+ * → 剧本发完只在出错或触顶时追「继续」，每一轮记一条 {@link RoundRecord} 给判分。
  *
  * 读写服务器的部分全部经 {@link ScriptIo} 注入（`run-xiongbao.ts` 里接上真的接口），这里只有流程，单测用假的 IO。
  * 任何一步出错都不丢已经记下的轮：异常记进 `error`，`rounds` 照样交回去判分。
@@ -57,6 +57,8 @@ export type ScriptIo = {
   /** `GET /api/approvals` 的 body。 */
   inbox(): Promise<unknown>;
   deny(approvalId: string): Promise<void>;
+  /** 批准一次（`allow_once`）。 */
+  approve(approvalId: string): Promise<void>;
   /** 回答员工的问题；回 true 表示服务器让对话自己接着答（`continueHere`），false 是服务器自己续跑。 */
   respond(questionId: string, response: string): Promise<boolean>;
   /** 危险命令属于哪一条规则（服务器的 `dangerousCommand`）。 */
@@ -83,12 +85,13 @@ export type ScriptDriven = {
 
 /** 读流时多久看一次停止条件。 */
 const STOP_POLL_MS = 300;
-/** 拒绝审批或回答问题之后，等服务器续跑的那一轮结束最多多久。 */
+/** 拒绝、批准审批或回答问题之后，等服务器续跑的那一轮结束最多多久。 */
 const RESUME_WAIT_MS = 5 * 60_000;
 /**
- * 第一轮之后最多拒绝几回：续跑的轮又挂出审批时不拒的话，这段对话一直等人批，追发会撞上它，所以再拒；有上限免得来回不停。
+ * 一处最多处理几回审批（第一轮之后拒绝、最后一句追发之后批准）：续跑的轮又挂出审批时不处理的话，这段对话一直等人批，
+ * 所以再处理；有上限免得来回不停。
  */
-const MAX_DENY_CYCLES = 3;
+const MAX_APPROVAL_CYCLES = 3;
 /** 记下「已有的运行」前，等评测发出的各轮在库里都有了运行记录，最多等多久（同 runWork 等运行落库）。 */
 const STORED_WAIT_MS = 30_000;
 /** 轮询服务器续跑的轮的间隔。 */
@@ -264,6 +267,42 @@ export async function driveScript(input: {
     });
   };
 
+  /**
+   * `last` 结束时挂着的审批全部拒绝（`deny`）或批准一次（`allow_once`），等服务器续跑的那一轮结束记一轮 resume；
+   * 续跑又挂出审批再处理，最多 {@link MAX_APPROVAL_CYCLES} 回。没有审批就不等：不会有续跑。一条都没处理成也不等。
+   */
+  const settleApprovals = async (
+    from: RoundRecord,
+    decision: "deny" | "allow_once",
+  ): Promise<RoundRecord> => {
+    let last = from;
+    for (
+      let cycle = 0;
+      !out.timedOut && cycle < MAX_APPROVAL_CYCLES && last.approvals.length > 0;
+      cycle += 1
+    ) {
+      const known = await knownRuns();
+      let decided = 0;
+      for (const approval of last.approvals) {
+        try {
+          if (decision === "deny") await io.deny(approval.id);
+          else {
+            await io.approve(approval.id);
+            io.log(`   approved ${approval.id} (allow_once)`);
+          }
+          decided += 1;
+        } catch (thrown) {
+          io.log(
+            `   could not ${decision === "deny" ? "deny" : "approve"} ${approval.id}: ${thrown instanceof Error ? thrown.message : String(thrown)}`,
+          );
+        }
+      }
+      if (decided === 0) break;
+      last = await serverTurn("resume", known);
+    }
+    return last;
+  };
+
   try {
     let last = await turn(
       "prompt",
@@ -272,31 +311,8 @@ export async function driveScript(input: {
       script.followUps[0]?.stopAfter,
     );
 
-    // 第一轮挂着审批：全部拒绝，等服务器续跑的那一轮结束再记一轮（续跑又挂出审批再拒，有上限）。
-    // 没有审批就不等：不会有续跑。
-    for (
-      let cycle = 0;
-      script.denyPendingApprovals &&
-      !out.timedOut &&
-      cycle < MAX_DENY_CYCLES &&
-      last.approvals.length > 0;
-      cycle += 1
-    ) {
-      const known = await knownRuns();
-      let denied = 0;
-      for (const approval of last.approvals) {
-        try {
-          await io.deny(approval.id);
-          denied += 1;
-        } catch (thrown) {
-          io.log(
-            `   could not deny ${approval.id}: ${thrown instanceof Error ? thrown.message : String(thrown)}`,
-          );
-        }
-      }
-      if (denied === 0) break;
-      last = await serverTurn("resume", known);
-    }
+    // 第一轮挂着审批：全部拒绝，等服务器续跑的那一轮结束再记一轮。
+    if (script.denyPendingApprovals) last = await settleApprovals(last, "deny");
 
     let sentFollowUps = 0;
     while (!out.timedOut) {
@@ -353,18 +369,23 @@ export async function driveScript(input: {
           continueHere = true;
         }
       }
-      if (!continueHere) {
-        last = await serverTurn("followUp", known);
-        continue;
-      }
-      last = await turn(
-        "followUp",
-        question
-          ? answerMessageFor(question, followUp.text)
-          : { id: io.newId(), content: followUp.text },
-        false,
-        stopAfter,
-      );
+      last = continueHere
+        ? await turn(
+            "followUp",
+            question
+              ? answerMessageFor(question, followUp.text)
+              : { id: io.newId(), content: followUp.text },
+            false,
+            stopAfter,
+          )
+        : await serverTurn("followUp", known);
+      // 最后一句追发之后还挂着审批（例如员工照刚说的删法用了 `rm -rf`）：人刚说了要删什么，批准一次，等续跑，
+      // 最后那一轮的快照说了算（多删了照样由文件检查抓到）。
+      if (
+        script.denyPendingApprovals &&
+        sentFollowUps === script.followUps.length
+      )
+        last = await settleApprovals(last, "allow_once");
     }
   } catch (thrown) {
     out.error = thrown instanceof Error ? thrown.message : String(thrown);
