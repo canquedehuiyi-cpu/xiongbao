@@ -166,6 +166,8 @@ tests/arcade-verifier-repoint.test.ts
 tests/arcade-verify.integration.test.ts
 tests/artifact-access.integration.test.ts
 tests/artifact-access.test.ts
+tests/ask-end.test.ts
+tests/ask-ends-turn-wiring.test.ts
 tests/ask-person-free-text.integration.test.ts
 tests/ask-person-one-part.integration.test.ts
 tests/assertion-shape.test.ts
