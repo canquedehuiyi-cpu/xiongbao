@@ -1691,7 +1691,13 @@ async function driveScripted(
           if (isolation) openUp(dir);
           return snapshotDir(dir, script.keepTexts);
         },
-        log: (line) => console.log(line),
+        log: (line) => {
+          console.log(line);
+          // 一轮报错结束时，和看板路径一样打服务器日志里服务商的原话（最近两条），看得出是哪种 400。
+          if (/^ +round \d+ \(\w+\) ended error,/.test(line))
+            for (const said of refusedLines(serverLogText()).slice(-2))
+              console.log(`     provider said: ${said}`);
+        },
         sleep: (ms) => Bun.sleep(ms),
         now: () => Date.now(),
         newId: () => randomUUID(),
