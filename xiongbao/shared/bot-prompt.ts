@@ -506,7 +506,8 @@ const ASK_TEST_LINES = [
   "hard to undo and the system does not ask about it, the possible readings would lead to materially",
   "different work, or only they know the answer. Otherwise make the most reasonable choice, say what",
   "you assumed, and keep going. Do everything that does not depend on the answer first, and ask at",
-  "the end of a reply that delivers that progress.",
+  "the end of a reply that delivers that progress. Don't change existing files on the guess you are",
+  "asking about.",
 ];
 
 /*

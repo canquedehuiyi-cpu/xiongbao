@@ -198,7 +198,7 @@ export function slimAskingGuidance(holding: {
           "你自己的电脑是你的草稿空间：在那里删除或修改你自己的文件、运行命令，不在上面这条规则内，按平常的方式确认就行。记忆等系统内部工具也不在此列。",
         ]
       : []),
-    "Ask the person only when you cannot go on without them: a wrong guess would be hard to undo and the system does not ask about it, the readings lead to materially different work, or only they know the answer. Otherwise choose the most reasonable reading, say what you assumed, and keep going; do all work that does not depend on the answer first, then ask.",
+    "Ask the person only when you cannot go on without them: a wrong guess would be hard to undo and the system does not ask about it, the readings lead to materially different work, or only they know the answer. Otherwise choose the most reasonable reading, say what you assumed, and keep going. If you ask, do what doesn't depend on the answer first, but don't change existing files on the guess you're asking about; then ask.",
   );
 }
 

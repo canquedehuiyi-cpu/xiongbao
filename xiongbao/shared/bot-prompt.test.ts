@@ -174,6 +174,19 @@ describe("how a Bot asks, and how an unattended run ends", () => {
     }
   });
 
+  test("asking: the guess being asked about isn't written into existing files first", () => {
+    // Real runs filled in the person's file on a guess, then asked which reading they meant.
+    for (const guidance of [
+      ASKING_GUIDANCE,
+      BROUGHT_BOT_ASKING_GUIDANCE,
+      builtInAskingGuidance({ apps: false }),
+    ]) {
+      expect(flat(guidance)).toContain(
+        "don't change existing files on the guess you are asking about.",
+      );
+    }
+  });
+
   test("a brought Bot is told the system asks only for what the system gives it", () => {
     const said = flat(BROUGHT_BOT_ASKING_GUIDANCE);
     expect(said).toContain(
