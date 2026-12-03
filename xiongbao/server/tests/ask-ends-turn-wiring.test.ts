@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { AbstractAgent, BaseEvent } from "@ag-ui/client";
+import type { AbstractAgent } from "@ag-ui/client";
 import { type ChatCompletionRequest, LLMock } from "@copilotkit/aimock";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { ASKED_PERSON_NOTICE } from "@xiongbao/shared/run-notices";
@@ -129,11 +129,6 @@ async function chat(text: string) {
   return run.messages;
 }
 
-let fired: BaseEvent[] = [];
-beforeEach(() => {
-  fired = [];
-});
-
 async function fire(
   instruction: string,
   initiator: AuditInitiator = { kind: "routine", id: "routine-cycle" },
@@ -152,10 +147,7 @@ async function fire(
         new Observable((subscriber) => {
           agent
             .runAgent(input, {
-              onEvent: ({ event }) => {
-                fired.push(event);
-                subscriber.next(event);
-              },
+              onEvent: ({ event }) => subscriber.next(event),
             })
             .then(
               () => subscriber.complete(),
