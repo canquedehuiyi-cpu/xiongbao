@@ -5,8 +5,8 @@ import {
   type BuiltInAgentConfiguration,
 } from "@copilotkit/runtime/v2";
 import {
-  CHECKPOINT_HALF_NOTICE,
-  CHECKPOINT_THREE_QUARTERS_NOTICE,
+  checkpointHalfNotice,
+  checkpointThreeQuartersNotice,
   LAST_STEP_NOTICE,
   repeatedCheckNotice,
   STEPS_LEFT_3_NOTICE,
@@ -424,6 +424,11 @@ function recording(
       await wrappedModel.doStream({ prompt });
       return prompts.at(-1) as Message[];
     },
+    /** The model call for a prompt given whole: what it was sent with. */
+    callWith: async (prompt: Message[]) => {
+      await wrappedModel.doStream({ prompt });
+      return prompts.at(-1) as Message[];
+    },
   };
 }
 
@@ -473,7 +478,7 @@ describe("warnings before the last step", () => {
         step === 10
           ? [STEPS_LEFT_10_NOTICE]
           : step === 15
-            ? [CHECKPOINT_THREE_QUARTERS_NOTICE]
+            ? [checkpointThreeQuartersNotice()]
             : step === 17
               ? [STEPS_LEFT_3_NOTICE]
               : [];
@@ -496,7 +501,7 @@ describe("warnings before the last step", () => {
       if (warningsIn(await callAt(step), step).length > 0) noticed.push(step);
     // Checkpoints at 12 (half of 24) and 18 (three quarters), the lines at 14 and 21.
     expect(noticed).toEqual([12, 14, 18, 21]);
-    expect(warningsIn(await callAt(12), 12)).toEqual([CHECKPOINT_HALF_NOTICE]);
+    expect(warningsIn(await callAt(12), 12)).toEqual([checkpointHalfNotice()]);
     expect(warningsIn(await callAt(14), 14)).toEqual([STEPS_LEFT_10_NOTICE]);
     expect(warningsIn(await callAt(21), 21)).toEqual([STEPS_LEFT_3_NOTICE]);
   });
@@ -624,15 +629,15 @@ describe("warnings before the last step", () => {
 
 describe("checkpoints halfway and three quarters through a run", () => {
   test("come on the step at half and at three quarters of the last step, rounded down, and no other", () => {
-    expect(stepNotice(40, 80)).toBe(CHECKPOINT_HALF_NOTICE);
-    expect(stepNotice(60, 80)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    expect(stepNotice(40, 80)).toBe(checkpointHalfNotice());
+    expect(stepNotice(60, 80)).toBe(checkpointThreeQuartersNotice());
     const noticed = Array.from({ length: 79 }, (_, i) => i + 1).filter(
       (step) => stepNotice(step, 80) !== undefined,
     );
     expect(noticed).toEqual([40, 60, 70, 77]);
     // 15 steps: half is 7.5 and three quarters 11.25, so steps 7 and 11.
-    expect(stepNotice(7, 15)).toBe(CHECKPOINT_HALF_NOTICE);
-    expect(stepNotice(11, 15)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    expect(stepNotice(7, 15)).toBe(checkpointHalfNotice());
+    expect(stepNotice(11, 15)).toBe(checkpointThreeQuartersNotice());
     expect([6, 8, 10].map((step) => stepNotice(step, 15))).toEqual([
       undefined,
       undefined,
@@ -643,9 +648,9 @@ describe("checkpoints halfway and three quarters through a run", () => {
   test("a checkpoint on a step that also has steps left gives only the steps-left line", () => {
     // 20: half is step 10, which is also 10 left.
     expect(stepNotice(10, 20)).toBe(STEPS_LEFT_10_NOTICE);
-    expect(stepNotice(15, 20)).toBe(CHECKPOINT_THREE_QUARTERS_NOTICE);
+    expect(stepNotice(15, 20)).toBe(checkpointThreeQuartersNotice());
     // 40: three quarters is step 30, which is also 10 left.
-    expect(stepNotice(20, 40)).toBe(CHECKPOINT_HALF_NOTICE);
+    expect(stepNotice(20, 40)).toBe(checkpointHalfNotice());
     expect(stepNotice(30, 40)).toBe(STEPS_LEFT_10_NOTICE);
   });
 
@@ -663,9 +668,146 @@ describe("checkpoints halfway and three quarters through a run", () => {
     const { callAt } = recording({}, 80);
     // Step 1 fixes where the run starts.
     await callAt(1);
-    expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
-    expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
+    expect(warningsIn(await callAt(40), 40)).toEqual([checkpointHalfNotice()]);
+    expect(warningsIn(await callAt(40), 40)).toEqual([checkpointHalfNotice()]);
     expect(warningsIn(await callAt(41), 41)).toEqual([]);
+  });
+
+  /*
+   * 验收 B1（2026-12-03）：50% / 75% 的检查点都被无视了，提醒是软话，也没有它接下的验收标准。检查点改成带上
+   * `accept_task` 的 criteria，75% 要求下一步二选一。
+   */
+  test("the halfway text is the design's, with the criteria quoted, and without them drops only that sentence", () => {
+    expect(
+      checkpointHalfNotice("对比表格 + 每行官方出处链接 + 检索日期 + 结论"),
+    ).toBe(
+      "Halfway through this run's steps. The acceptance criteria you accepted: «对比表格 + 每行官方出处链接 + 检索日期 + 结论». Check them item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.",
+    );
+    expect(checkpointHalfNotice()).toBe(
+      "Halfway through this run's steps. Check them item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.",
+    );
+    expect(checkpointHalfNotice("   ")).toBe(checkpointHalfNotice());
+  });
+
+  test("the three-quarters text asks for one of two things next, with or without the criteria", () => {
+    expect(checkpointThreeQuartersNotice("表格、链接")).toBe(
+      "Three quarters of this run's steps are used. The acceptance criteria you accepted: «表格、链接». Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or reply with each criterion that is still unmet and exactly what is missing. Do not run more checks or polish further.",
+    );
+    expect(checkpointThreeQuartersNotice()).toBe(
+      "Three quarters of this run's steps are used. Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or reply with each criterion that is still unmet and exactly what is missing. Do not run more checks or polish further.",
+    );
+  });
+
+  test("criteria longer than 600 characters are cut there, with an ellipsis", () => {
+    const long = `${"甲".repeat(600)}乙乙乙`;
+    const notice = checkpointHalfNotice(long);
+    expect(notice).toContain(`«${"甲".repeat(600)}…»`);
+    expect(notice).not.toContain("乙");
+    expect(checkpointHalfNotice("甲".repeat(600))).toContain(
+      `«${"甲".repeat(600)}»`,
+    );
+  });
+
+  test("stepNotice passes the criteria to the checkpoint, never to a steps-left line", () => {
+    expect(stepNotice(40, 80, "表格")).toBe(checkpointHalfNotice("表格"));
+    expect(stepNotice(60, 80, "表格")).toBe(
+      checkpointThreeQuartersNotice("表格"),
+    );
+    expect(stepNotice(10, 20, "表格")).toBe(STEPS_LEFT_10_NOTICE);
+    expect(stepNotice(30, 40, "表格")).toBe(STEPS_LEFT_10_NOTICE);
+  });
+
+  /** A prompt of `step - 1` model turns; turn `at` (1-based) is each `accept_task` call given. */
+  const acceptedAt = (step: number, accepts: Record<number, unknown>) => {
+    const prompt: Message[] = [
+      { role: "user", content: [{ type: "text", text: "查三家的价格。" }] },
+    ];
+    for (let turn = 1; turn < step; turn += 1) {
+      const input = accepts[turn];
+      if (input === undefined) {
+        prompt.push({ role: "assistant" });
+        continue;
+      }
+      prompt.push({
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: `accept-${turn}`,
+            toolName: "accept_task",
+            input,
+          },
+        ],
+      });
+      prompt.push({
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: `accept-${turn}`,
+            toolName: "accept_task",
+            output: { type: "text", value: '{"accepted":true}' },
+          },
+        ],
+      });
+    }
+    return prompt;
+  };
+
+  test("the checkpoint carries the criteria of the run's latest accept_task call", async () => {
+    const { callWith } = recording({}, 80);
+    await callWith(acceptedAt(1, {}));
+    const accepts = {
+      2: JSON.stringify({ criteria: "旧的标准", due_at: "40 分钟" }),
+      5: { criteria: "对比表格 + 每行官方出处链接 + 检索日期 + 结论" },
+    };
+    const half = acceptedAt(40, accepts);
+    expect(warningsIn(await callWith(half), half.length)).toEqual([
+      checkpointHalfNotice("对比表格 + 每行官方出处链接 + 检索日期 + 结论"),
+    ]);
+    // A retry of that step: still the one notice.
+    expect(warningsIn(await callWith(half), half.length)).toEqual([
+      checkpointHalfNotice("对比表格 + 每行官方出处链接 + 检索日期 + 结论"),
+    ]);
+    const threeQuarters = acceptedAt(60, accepts);
+    expect(
+      warningsIn(await callWith(threeQuarters), threeQuarters.length),
+    ).toEqual([
+      checkpointThreeQuartersNotice(
+        "对比表格 + 每行官方出处链接 + 检索日期 + 结论",
+      ),
+    ]);
+  });
+
+  test("with no accept_task call, or none with criteria, the checkpoint goes without them", async () => {
+    const { callWith } = recording({}, 80);
+    await callWith(acceptedAt(1, {}));
+    const none = acceptedAt(40, {});
+    expect(warningsIn(await callWith(none), none.length)).toEqual([
+      checkpointHalfNotice(),
+    ]);
+    const empty = acceptedAt(60, { 3: JSON.stringify({ due_at: "1 小时" }) });
+    expect(warningsIn(await callWith(empty), empty.length)).toEqual([
+      checkpointThreeQuartersNotice(),
+    ]);
+  });
+
+  test("an accept_task call from before the person's latest message is not this turn's", async () => {
+    const steps = {};
+    startRun(steps, [], new Map(), true);
+    const { callWith } = recording({}, 80, steps);
+    const earlier: Message[] = [
+      ...acceptedAt(2, { 1: { criteria: "上一件活的标准" } }),
+      { role: "user", content: [{ type: "text", text: "再查一件。" }] },
+    ];
+    await callWith(earlier);
+    const half = [
+      ...earlier,
+      ...Array.from({ length: 39 }, () => ({ role: "assistant" })),
+    ];
+    expect(warningsIn(await callWith(half), half.length)).toEqual([
+      checkpointHalfNotice(),
+    ]);
   });
 });
 
@@ -677,7 +819,7 @@ describe("checkpoints halfway and three quarters through a run", () => {
 describe("a run repeating the same kind of successful check", () => {
   type Exec = { command: string; exitCode?: number; stdout?: string };
   /** One step of history: a shell call and its result, or a search. */
-  type Turn = Exec | "search";
+  type Turn = Exec | "search" | { accept: string };
 
   const probe = (k: number, pad = 0) =>
     `cd /work && python3 build_deck.py && rm -f deck.pdf && soffice --headless --convert-to pdf --outdir /tmp/tmpq${k}x7k2m deck.pptx && python3 - <<'EOF'\nimport fitz\ndoc = fitz.open("deck.pdf")\n# probe ${k}: check overlap on slide ${k + 1}\nprint(len(doc), ${k * 7})\n${"# filler\n".repeat(pad)}EOF`;
@@ -690,6 +832,31 @@ describe("a run repeating the same kind of successful check", () => {
     turns.forEach((turn, index) => {
       // Some providers number calls per turn, so every turn's first call is `call_0`.
       const id = sameIds ? "call_0" : `t${index + 1}`;
+      if (typeof turn === "object" && "accept" in turn) {
+        history.push({
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: id,
+              toolName: "accept_task",
+              input: JSON.stringify({ criteria: turn.accept }),
+            },
+          ],
+        });
+        history.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: id,
+              toolName: "accept_task",
+              output: { type: "text", value: '{"accepted":true}' },
+            },
+          ],
+        });
+        return;
+      }
       if (turn === "search") {
         history.push({
           role: "assistant",
@@ -1075,8 +1242,24 @@ describe("a run repeating the same kind of successful check", () => {
     for (let step = 1; step < 15; step += 1)
       await drive.noticesAt(turns.slice(0, step - 1));
     expect(await drive.noticesAt(turns)).toEqual([
-      `${repeatedCheckNotice(4)}\n\n${CHECKPOINT_THREE_QUARTERS_NOTICE}`,
+      `${repeatedCheckNotice(4)}\n\n${checkpointThreeQuartersNotice()}`,
     ]);
+  });
+
+  test("with criteria accepted, the merged message still holds both notices once, the checkpoint quoting them", async () => {
+    const turns: Turn[] = [
+      { accept: "对比表格 + 每行官方出处链接" },
+      ...searches(9),
+      ...[1, 2, 3, 4].map((k) => ({ command: probe(k) })),
+    ];
+    const drive = driving(20);
+    for (let step = 1; step < 15; step += 1)
+      await drive.noticesAt(turns.slice(0, step - 1));
+    const told = await drive.noticesAt(turns);
+    expect(told).toEqual([
+      `${repeatedCheckNotice(4)}\n\n${checkpointThreeQuartersNotice("对比表格 + 每行官方出处链接")}`,
+    ]);
+    expect(await drive.noticesAt(turns)).toEqual(told);
   });
 
   test("never on the last step", async () => {

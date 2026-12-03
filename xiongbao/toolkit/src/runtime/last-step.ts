@@ -5,9 +5,9 @@ import {
 } from "@copilotkit/runtime/v2";
 import { openParts } from "@xiongbao/shared/routine-checklist";
 import {
-  CHECKPOINT_HALF_NOTICE,
-  CHECKPOINT_THREE_QUARTERS_NOTICE,
   COMMAND_TOOL,
+  checkpointHalfNotice,
+  checkpointThreeQuartersNotice,
   LAST_STEP_NOTICE,
   type MadeCall,
   openPartsNudge,
@@ -165,17 +165,70 @@ export function unattendedLastStep(parts: number, maxSteps: number): number {
  * a steps-left step gives way to it, the later-stage line (20 steps: half is step 10, also 10 left).
  *
  * Decided by the step's number alone, so a retry of the same step carries the same one notice and no
- * other step does.
+ * other step does. A checkpoint quotes `criteria`, what the turn's latest `accept_task` accepted
+ * ({@link acceptedCriteriaSince}), or goes without them when there are none. Given as a function, it is
+ * read only on a checkpoint step, so the other steps do not scan the prompt for it.
  */
-export function stepNotice(step: number, lastStep: number): string | undefined {
+export function stepNotice(
+  step: number,
+  lastStep: number,
+  criteria?: string | (() => string | undefined),
+): string | undefined {
   const left = lastStep - step;
   if (left === 10 && lastStep >= 15) return STEPS_LEFT_10_NOTICE;
   if (left === 3 && lastStep >= 4) return STEPS_LEFT_3_NOTICE;
   if (lastStep < CHECKPOINT_LEAST_STEPS) return undefined;
-  if (step === Math.floor(lastStep / 2)) return CHECKPOINT_HALF_NOTICE;
+  const accepted = () =>
+    typeof criteria === "function" ? criteria() : criteria;
+  if (step === Math.floor(lastStep / 2))
+    return checkpointHalfNotice(accepted());
   if (step === Math.floor((lastStep * 3) / 4))
-    return CHECKPOINT_THREE_QUARTERS_NOTICE;
+    return checkpointThreeQuartersNotice(accepted());
   return undefined;
+}
+
+/** The tool a coworker takes a board card on with; its `criteria` are what the checkpoints quote. */
+const ACCEPT_TOOL = "accept_task";
+
+/**
+ * The `criteria` of the latest `accept_task` call after the first `before` model turns, or undefined
+ * when there is none, or it has none. Read from the prompt, as the plan is: a card taken on in an
+ * earlier turn is history, not what this turn accepted. A call's input may be its JSON text.
+ */
+function acceptedCriteriaSince(
+  prompt: Prompt,
+  before: number,
+): string | undefined {
+  let turns = 0;
+  let criteria: string | undefined;
+  for (const message of prompt) {
+    if (message.role !== "assistant") continue;
+    turns += 1;
+    if (turns <= before || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part.type !== "tool-call" || part.toolName !== ACCEPT_TOOL) continue;
+      const found = criteriaOf(part.input);
+      if (found !== undefined) criteria = found;
+    }
+  }
+  return criteria;
+}
+
+/** A call's `criteria`, trimmed, from its input or its input's JSON text; undefined when not a non-empty string. */
+function criteriaOf(input: unknown): string | undefined {
+  let value: unknown = input;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const criteria = (value as { criteria?: unknown }).criteria;
+  return typeof criteria === "string" && criteria.trim()
+    ? criteria.trim()
+    : undefined;
 }
 
 /**
@@ -434,8 +487,18 @@ export function answersOnLastStep(
   };
 
   /**
+   * Where the turn's own calls start in `prompt`: the run's first step when plans do not carry across
+   * runs, otherwise the person's latest message (a turn the host cut into several runs is read whole).
+   */
+  const turnStartOf = (prompt: Prompt) =>
+    run.planAcrossRuns === false
+      ? (steps.before ?? 0)
+      : turnsBeforeLastUser(prompt);
+
+  /**
    * What a step that is not the last is told, in ONE message: the repeated-check notice first, then the
-   * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due.
+   * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due. A checkpoint
+   * quotes the criteria of the turn's latest `accept_task`, read over the same turns as the plan.
    */
   const notices = (prompt: Prompt, step: number, lastStep: number) => {
     steps.commands ??= new Map();
@@ -445,7 +508,10 @@ export function answersOnLastStep(
       lastStep,
       seen: steps.commands,
     });
-    const both = [repeat, stepNotice(step, lastStep)].filter(Boolean);
+    const own = stepNotice(step, lastStep, () =>
+      acceptedCriteriaSince(prompt, turnStartOf(prompt)),
+    );
+    const both = [repeat, own].filter(Boolean);
     return both.length > 0 ? both.join("\n\n") : undefined;
   };
 
@@ -464,10 +530,7 @@ export function answersOnLastStep(
     if ((steps.nudges ?? 0) >= MOST_NUDGES) return undefined;
     const open = openParts(steps.parts ?? [], steps.said ?? "");
     const promise = unkeptPromise(text);
-    const turnStart =
-      run.planAcrossRuns === false
-        ? (steps.before ?? 0)
-        : turnsBeforeLastUser(prompt);
+    const turnStart = turnStartOf(prompt);
     const planned = openPlanItems(prompt, turnStart);
     // Only a run that holds the shell can check anything; a Bot without one is not told to.
     const unchecked =
