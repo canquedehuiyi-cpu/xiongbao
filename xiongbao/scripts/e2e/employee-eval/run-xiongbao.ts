@@ -70,6 +70,8 @@
  *                     一份技能，用来在本机看两次之间有没有产生技能、第二次有没有用上；见 mock-learn.ts
  *                     设 pitfall 时假模型演「有坑可学」：第一次一步步排查再按通用做法做完，带着技能一条命令做完；
  *                     EVAL_MOCK_PITFALL=copy 让第二次照抄第一次的具体值（判分应当判不通过）；见 mock-pitfall.ts
+ *                     设 interaction 时假模型给四个交互场景（`EVAL_TASKS=interaction`）各演一位员工：默认演对的（应全部通过），
+ *                     EVAL_MOCK_INTERACTION=wrong 演错的（每个场景在对应的判分项上失败）；见 mock-interaction.ts
  *   COMPUTER_BROWSER_MODE  传给本地电脑；没有虚拟显示的机器上设 headless
  *
  * 本机验证：EVAL_LOCAL_MOCK=1 MODEL_E2E=1 E2E_DATABASE_URL=… E2E_ROLE_WRITER_DATABASE_URL=… \
@@ -211,6 +213,11 @@ import {
 } from "./metrics";
 import { boardMockWanted, boardPolicy } from "./mock-board";
 import { earlyStopPolicy, earlyStopWanted } from "./mock-early-stop";
+import {
+  interactionMode,
+  interactionPolicy,
+  interactionWanted,
+} from "./mock-interaction";
 import { learnPolicy } from "./mock-learn";
 import { type MockRequest, type MockTurn, startMockModel } from "./mock-model";
 import { pitfallPolicy } from "./mock-pitfall";
@@ -388,6 +395,9 @@ const researchScript = researchScriptFrom(process.env);
 function mockPolicy(request: MockRequest): MockTurn {
   // `EVAL_MOCK_SCRIPT=early-stop`：提前收尾的员工，看收尾提醒有没有生效（见 mock-early-stop.ts）。
   if (earlyStopWanted(process.env)) return earlyStopPolicy(request);
+  // `EVAL_MOCK_SCRIPT=interaction`：交互场景一对一错的剧本，`EVAL_MOCK_INTERACTION=wrong` 演错的（见 mock-interaction.ts）。
+  if (interactionWanted(process.env))
+    return interactionPolicy(request, interactionMode(process.env));
   // `EVAL_MOCK_SCRIPT=board`：一张看板卡从接活到交付的固定几步，按提示里有没有并步的话并步（见 mock-board.ts）。
   if (boardMockWanted(process.env)) return boardPolicy(request);
   // `EVAL_MOCK_SCRIPT=research`：一步接一步读大段文字，看一轮里每步的请求有多大。
