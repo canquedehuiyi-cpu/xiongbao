@@ -55,6 +55,19 @@ export const CHECKPOINT_THREE_QUARTERS_NOTICE =
   "Three quarters of this run's steps are used. If the acceptance criteria are met, deliver now and list what is still imperfect; if not, do only what the criteria require.";
 
 /**
+ * Sent on that one call only when a run keeps running the same kind of successful check: a shell
+ * command with the same fingerprint (`toolkit/src/runtime/command-shape.ts`) exited 0 for the 4th time
+ * in this turn, and the run is at least halfway through its steps. Runs that ran away (2026-12-02)
+ * re-ran the same `build && soffice && python3 - <<EOF <new probe> EOF` eight times and more, each
+ * new probe finding a new flaw against a bar the task never set. Once per fingerprint per turn, never
+ * on the last step; on the call that also has a step notice, both go in one message, this one first.
+ * Never written into the conversation.
+ */
+export function repeatedCheckNotice(times: number): string {
+  return `You have run the same kind of successful check ${times} times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise work only on what the criteria still require instead of adding new checks.`;
+}
+
+/**
  * Sent when a run's answer ends on a promise of work it did not do: "I'll fetch the rest now", and
  * no call after it. `promise` is the model's own sentence, quoted back as it wrote it.
  */

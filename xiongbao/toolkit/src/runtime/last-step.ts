@@ -24,6 +24,7 @@ import {
   verifyNudge,
 } from "@xiongbao/shared/run-notices";
 import { droppedConnection } from "../network-error";
+import { repeatedCheck, type SeenCommand } from "./repeated-checks";
 import { withReplayedReasoning } from "./replayed-reasoning";
 import { DEFAULT_CONTEXT_WINDOW, foldEarlyResults } from "./turn-folding";
 import { unkeptPromise } from "./unkept-promise";
@@ -89,6 +90,14 @@ export type RunSteps = {
   deliveryNudged?: boolean;
   /** The run's id, for the line a retried model call logs ({@link retryingDroppedConnection}). Never read for anything else. */
   runId?: string;
+  /**
+   * Each shell call as it was when first seen, by `<turn>:<part>:<tool call id>` (some providers
+   * number calls per turn, so an id alone repeats): the fingerprint the repeated-check
+   * notice counts it under (`repeated-checks.ts`), or none when it does not count. First seen, a call is
+   * the latest step's and never folded; later the folding rewrites a long command into `[已折叠：…]`,
+   * so it is read from here, not from the prompt again. Kept across `startRun`.
+   */
+  commands?: Map<string, SeenCommand>;
 };
 
 /** A new run's state: counted from where it starts, never from where an earlier run stopped. */
@@ -420,8 +429,24 @@ export function answersOnLastStep(
       : {
           last: false,
           call: options,
-          sent: warned(options, stepNotice(step, lastStep)),
+          sent: warned(options, notices(options.prompt, step, lastStep)),
         };
+  };
+
+  /**
+   * What a step that is not the last is told, in ONE message: the repeated-check notice first, then the
+   * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due.
+   */
+  const notices = (prompt: Prompt, step: number, lastStep: number) => {
+    steps.commands ??= new Map();
+    const repeat = repeatedCheck(prompt, {
+      before: steps.before ?? 0,
+      step,
+      lastStep,
+      seen: steps.commands,
+    });
+    const both = [repeat, stepNotice(step, lastStep)].filter(Boolean);
+    return both.length > 0 ? both.join("\n\n") : undefined;
   };
 
   /**

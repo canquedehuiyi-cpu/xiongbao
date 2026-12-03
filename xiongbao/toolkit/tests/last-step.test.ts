@@ -7,6 +7,8 @@ import {
 import {
   CHECKPOINT_HALF_NOTICE,
   CHECKPOINT_THREE_QUARTERS_NOTICE,
+  LAST_STEP_NOTICE,
+  repeatedCheckNotice,
   STEPS_LEFT_3_NOTICE,
   STEPS_LEFT_10_NOTICE,
 } from "@xiongbao/shared/run-notices";
@@ -17,11 +19,19 @@ import {
 import { parametersFor } from "../src/granted-tool";
 import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
 import {
+  commandFingerprint,
+  commandShape,
+  countedCommand,
+} from "../src/runtime/command-shape";
+import {
   answersOnLastStep,
+  foldingEarlyResults,
   MOST_NUDGES,
   startRun,
   stepNotice,
 } from "../src/runtime/last-step";
+import { repeatedCheck } from "../src/runtime/repeated-checks";
+import { FOLDED_PREFIX, foldedSummary } from "../src/runtime/turn-folding";
 
 /**
  * A run stops after `maxSteps` model steps. A Bot that searched once per step spent all of them on
@@ -656,5 +666,561 @@ describe("checkpoints halfway and three quarters through a run", () => {
     expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
     expect(warningsIn(await callAt(40), 40)).toEqual([CHECKPOINT_HALF_NOTICE]);
     expect(warningsIn(await callAt(41), 41)).toEqual([]);
+  });
+});
+
+/*
+ * 跑飞的长任务（2026-12-02 验收）在「渲染/检查 → 修 → 再检查」里打转：同一条
+ * `build && soffice && python3 - <<EOF <新探针> EOF` 跑 8 次以上。同一类成功的检查过半之后跑到第 4 次，
+ * 下一次调用提醒一次。
+ */
+describe("a run repeating the same kind of successful check", () => {
+  type Exec = { command: string; exitCode?: number; stdout?: string };
+  /** One step of history: a shell call and its result, or a search. */
+  type Turn = Exec | "search";
+
+  const probe = (k: number, pad = 0) =>
+    `cd /work && python3 build_deck.py && rm -f deck.pdf && soffice --headless --convert-to pdf --outdir /tmp/tmpq${k}x7k2m deck.pptx && python3 - <<'EOF'\nimport fitz\ndoc = fitz.open("deck.pdf")\n# probe ${k}: check overlap on slide ${k + 1}\nprint(len(doc), ${k * 7})\n${"# filler\n".repeat(pad)}EOF`;
+
+  /** The prompt a step is called with: the person's message, then each turn as a call and its result. */
+  function historyOf(turns: readonly Turn[], sameIds = false): Message[] {
+    const history: Message[] = [
+      { role: "user", content: [{ type: "text", text: "做一份演示文稿。" }] },
+    ];
+    turns.forEach((turn, index) => {
+      // Some providers number calls per turn, so every turn's first call is `call_0`.
+      const id = sameIds ? "call_0" : `t${index + 1}`;
+      if (turn === "search") {
+        history.push({
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: id,
+              toolName: "search",
+              input: "{}",
+            },
+          ],
+        });
+        history.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: id,
+              toolName: "search",
+              output: { type: "text", value: "A result." },
+            },
+          ],
+        });
+        return;
+      }
+      history.push({
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: id,
+            toolName: "computer_run_command",
+            input: JSON.stringify({ command: turn.command }),
+          },
+        ],
+      });
+      history.push({
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: id,
+            toolName: "computer_run_command",
+            output: {
+              type: "text",
+              value: JSON.stringify({
+                command: turn.command,
+                exitCode: turn.exitCode ?? 0,
+                stdout: turn.stdout ?? "ok",
+                stderr: "",
+                truncated: false,
+                timedOut: false,
+                elapsedMs: 12,
+              }),
+            },
+          },
+        ],
+      });
+    });
+    return history;
+  }
+
+  /**
+   * The wrapped model of a run of `maxSteps`, called at each step with the turns before it. `fresh`
+   * starts every call as a new run of a whole turn (a new clone, as the host's rounds are); `fold`
+   * puts the real folding around it, as `agents.ts` does, with a budget it is always over.
+   */
+  function driving(
+    maxSteps: number,
+    options: {
+      fresh?: boolean;
+      fold?: boolean;
+      /** Rewrites the history before it is sent, as a folding that keeps nothing to count by would. */
+      rewrite?: (history: Message[]) => Message[];
+      /** Every call has the same id, as a provider that numbers calls per turn gives them. */
+      sameIds?: boolean;
+    } = {},
+  ) {
+    const prompts: Message[][] = [];
+    const model = {
+      specificationVersion: "v3" as const,
+      provider: "fake",
+      modelId: "fake",
+      supportedUrls: {},
+      doGenerate: async () => {
+        throw new Error("Only streamed here.");
+      },
+      doStream: async (call: { prompt: Message[] }) => {
+        prompts.push(call.prompt);
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: "stream-start", warnings: [] });
+              controller.enqueue({
+                type: "tool-call",
+                toolCallId: `next-${prompts.length}`,
+                toolName: "search",
+                input: "{}",
+              });
+              controller.enqueue({
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage,
+              });
+              controller.close();
+            },
+          }),
+        };
+      },
+    };
+    const configuration = {
+      model: model as never,
+      prompt: "Work.",
+      maxSteps,
+      tools: [
+        {
+          name: "search",
+          description: "Search the web.",
+          parameters: parametersFor({
+            type: "object",
+            properties: {},
+          } as never),
+          execute: async () => "A result.",
+        },
+      ],
+    } as BuiltInAgentConfiguration;
+    let steps: Parameters<typeof answersOnLastStep>[1] = {};
+    let wrapped = answersOnLastStep(configuration, steps, {});
+    const build = () => {
+      steps = {};
+      startRun(steps, [], new Map(), true);
+      const answering = answersOnLastStep(configuration, steps, {});
+      return options.fold
+        ? foldingEarlyResults(answering, { budget: 1 })
+        : answering;
+    };
+    if (options.fold || options.fresh) wrapped = build();
+    return {
+      prompts,
+      /** The notices the call for step `turns.length + 1` was sent with. */
+      noticesAt: async (turns: readonly Turn[]) => {
+        if (options.fresh) wrapped = build();
+        if ("factory" in wrapped) throw new Error("Expected a model.");
+        const history = (options.rewrite ?? ((h) => h))(
+          historyOf(turns, options.sameIds),
+        );
+        const driven = wrapped.model as ReturnType<typeof searchingForever>;
+        await driven.doStream({ prompt: history as never });
+        const sent = prompts.at(-1) as Message[];
+        return warningsIn(sent, history.length);
+      },
+    };
+  }
+
+  const REPEAT = "same kind of successful check";
+  const repeats = (notices: string[]) =>
+    notices.filter((text) => text.includes(REPEAT));
+
+  /** Every step of a run whose turns are `turns`, from step 1 up to (not including) `upTo`: the steps a repeat notice came on. */
+  async function repeatSteps(
+    drive: ReturnType<typeof driving>,
+    turns: readonly Turn[],
+    upTo: number,
+  ) {
+    const noticed: [number, string][] = [];
+    for (let step = 1; step < upTo; step += 1) {
+      const notices = repeats(await drive.noticesAt(turns.slice(0, step - 1)));
+      for (const text of notices) noticed.push([step, text]);
+    }
+    return noticed;
+  }
+
+  const searches = (count: number): Turn[] =>
+    Array.from({ length: count }, () => "search" as const);
+
+  test("the fingerprint drops what changes between probes and keeps what is the same check", () => {
+    const one = commandFingerprint(probe(1));
+    expect(one).toBe(commandFingerprint(probe(2)));
+    expect(one).toBe(commandFingerprint(probe(3, 400)));
+    expect(one).toContain("<<'EOF'");
+    expect(one).toContain("<tmp>");
+    expect(one).not.toContain("fitz");
+    for (const marker of ["<<EOF", '<<"EOF"', "<<-EOF"]) {
+      const a = commandFingerprint(
+        `python3 - ${marker}\nprint(1)\nEOF\necho done`,
+      );
+      const b = commandFingerprint(
+        `python3 - ${marker}\nprint(2)\n\tEOF\necho done`,
+      );
+      expect(a).toBe(b);
+      expect(a).toContain(marker);
+      expect(a).toContain("echo done");
+    }
+    expect(commandFingerprint(`python3 -c 'import a; print(1)'`)).toBe(
+      commandFingerprint(`python3   -c "import b; print(2)"`),
+    );
+    expect(commandFingerprint(`node -e 'x()' && bun -e "y()"`)).toBe(
+      "node -e <code> && bun -e <code>",
+    );
+    expect(commandFingerprint("cat out/run_a8Kd93jfQ2/log.txt  ")).toBe(
+      "cat out/run_<id>/log.txt",
+    );
+    expect(commandFingerprint("ls  /tmp/abc/x.png\n")).toBe("ls <tmp>");
+    expect(commandFingerprint("bun test")).not.toBe(
+      commandFingerprint("bun run build"),
+    );
+  });
+
+  test("what counts: successful runs that check something, not reads, listings or writes", () => {
+    for (const reading of [
+      "sed -n '1,200p' build_deck.py",
+      "cd slides && cat build_deck.py",
+      "grep -nE 'title|body' build_deck.py | head -20",
+      "ls -la out && wc -l build_deck.py",
+      "rg -n 'a|b' src | sort | uniq -c",
+      "find . -name '*.py'",
+      "cat > ch1.md <<'EOF'\n# 第一章\nEOF",
+      "cat >> notes.md <<EOF\nmore\nEOF",
+      "tee out.txt <<EOF\nx\nEOF",
+    ])
+      expect([reading, countedCommand(reading)]).toEqual([reading, false]);
+    for (const checking of [
+      probe(1),
+      "bun test",
+      "cat > probe.py <<'EOF'\nprint(1)\nEOF\npython3 probe.py",
+      "cd x && python3 check.py | tail -5",
+    ])
+      expect([checking, countedCommand(checking)]).toEqual([checking, true]);
+  });
+
+  test("a heredoc probe loop after half the steps is told once, on the call after the 4th run", async () => {
+    // lastStep 20: half is step 10. Probes on turns 10-13, each a new script; more after.
+    const turns: Turn[] = [
+      ...searches(9),
+      ...[1, 2, 3, 4, 5, 6].map((k) => ({ command: probe(k) })),
+    ];
+    const noticed = await repeatSteps(driving(20), turns, 17);
+    expect(noticed).toEqual([[14, repeatedCheckNotice(4)]]);
+    expect(repeatedCheckNotice(4)).toBe(
+      "You have run the same kind of successful check 4 times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise work only on what the criteria still require instead of adding new checks.",
+    );
+  });
+
+  test("still counted when the earlier commands are folded out of the prompt, run after run", async () => {
+    // Long probes (folded once they are older than the steps kept), spaced by searches, each step a
+    // new run of the turn with nothing remembered: only the prompt says what ran.
+    const turns: Turn[] = [
+      ...searches(19),
+      { command: probe(1, 200), stdout: "y".repeat(2_000) },
+      "search",
+      { command: probe(2, 200) },
+      "search",
+      { command: probe(3, 200), stdout: "z".repeat(2_000) },
+      "search",
+      { command: probe(4, 200) },
+    ];
+    for (const options of [{ fresh: true, fold: true }, { fold: true }]) {
+      const drive = driving(40, options);
+      const noticed = await repeatSteps(drive, turns, turns.length + 2);
+      expect(noticed).toEqual([[turns.length + 1, repeatedCheckNotice(4)]]);
+      // The step it came on really had the first probes folded away.
+      const sent = JSON.stringify(drive.prompts.at(-1));
+      expect(sent).toContain(FOLDED_PREFIX);
+      expect(sent).not.toContain("probe 1: check overlap");
+      expect(sent).toContain("probe 4: check overlap");
+    }
+  });
+
+  test("a run that saw its calls before they were folded counts them from what it recorded", async () => {
+    // Every call but the latest folded to a bare `[已折叠…]`, its result to a summary with no exit
+    // code: the prompt alone has nothing to count by, so the count comes from \`RunSteps.commands\`.
+    const bare = (history: Message[]) => {
+      const latest = history.length - 2;
+      return history.map((message, index) => {
+        if (index === 0 || index >= latest) return message;
+        const parts = message.content as Record<string, unknown>[];
+        return {
+          ...message,
+          content: parts.map((part) =>
+            part.type === "tool-call" &&
+            part.toolName === "computer_run_command"
+              ? {
+                  ...part,
+                  input: JSON.stringify({
+                    command: `${FOLDED_PREFIX}1800 字，已执行，不在上下文里了]`,
+                  }),
+                }
+              : part.type === "tool-result" &&
+                  part.toolName === "computer_run_command"
+                ? {
+                    ...part,
+                    output: {
+                      type: "text",
+                      value: `${FOLDED_PREFIX}computer_run_command 工具输出 2000 字，stdout：…]`,
+                    },
+                  }
+                : part,
+          ),
+        };
+      });
+    };
+    const turns: Turn[] = [
+      ...searches(9),
+      ...[1, 2, 3, 4, 5].map((k) => ({ command: probe(k) })),
+    ];
+    expect(
+      await repeatSteps(driving(20, { rewrite: bare }), turns, 16),
+    ).toEqual([[14, repeatedCheckNotice(4)]]);
+  });
+
+  test("failing runs are not counted", async () => {
+    const turns: Turn[] = [
+      ...searches(9),
+      ...Array.from({ length: 5 }, () => ({
+        command: "bun test",
+        exitCode: 1,
+      })),
+      { command: "bun test" },
+    ];
+    expect(await repeatSteps(driving(20), turns, 18)).toEqual([]);
+  });
+
+  test("writing chapters with cat > is not a check", async () => {
+    const turns: Turn[] = [
+      ...searches(9),
+      ...[1, 2, 3, 4, 5].map((n) => ({
+        command: `cat > ch${n}.md <<'EOF'\n# 第${n}章\n正文\nEOF`,
+      })),
+    ];
+    expect(await repeatSteps(driving(20), turns, 17)).toEqual([]);
+  });
+
+  test("four identical checks before half the steps are not told", async () => {
+    const turns: Turn[] = [
+      { command: "python3 check.py" },
+      { command: "python3 check.py" },
+      { command: "python3 check.py" },
+      { command: "python3 check.py" },
+      ...searches(14),
+    ];
+    expect(await repeatSteps(driving(20), turns, 20)).toEqual([]);
+  });
+
+  test("paging through files and listing them is not a check", async () => {
+    const turns: Turn[] = [
+      ...searches(19),
+      ...[1, 201, 401, 601, 801].map((from) => ({
+        command: `sed -n '${from},${from + 199}p' build_deck.py`,
+      })),
+      ...Array.from({ length: 5 }, () => ({
+        command: "cd slides && cat build_deck.py",
+      })),
+      ...Array.from({ length: 5 }, () => ({
+        command: "grep -nE 'title|body' build_deck.py | head -20",
+      })),
+    ];
+    expect(await repeatSteps(driving(40), turns, 36)).toEqual([]);
+  });
+
+  test("a retry of the told step carries it once, and the next step not at all", async () => {
+    const turns: Turn[] = [
+      ...searches(9),
+      ...[1, 2, 3, 4, 5].map((k) => ({ command: probe(k) })),
+    ];
+    const drive = driving(20);
+    for (let step = 1; step < 14; step += 1)
+      await drive.noticesAt(turns.slice(0, step - 1));
+    const told = await drive.noticesAt(turns.slice(0, 13));
+    expect(told).toEqual([repeatedCheckNotice(4)]);
+    expect(await drive.noticesAt(turns.slice(0, 13))).toEqual([
+      repeatedCheckNotice(4),
+    ]);
+    expect(repeats(await drive.noticesAt(turns.slice(0, 14)))).toEqual([]);
+  });
+
+  test("due on the same call as a step notice, both go in one message, the repeat first", async () => {
+    // lastStep 20: three quarters is step 15. Probes on turns 11-14, so the repeat is due on 15 too.
+    const turns: Turn[] = [
+      ...searches(10),
+      ...[1, 2, 3, 4].map((k) => ({ command: probe(k) })),
+    ];
+    const drive = driving(20);
+    for (let step = 1; step < 15; step += 1)
+      await drive.noticesAt(turns.slice(0, step - 1));
+    expect(await drive.noticesAt(turns)).toEqual([
+      `${repeatedCheckNotice(4)}\n\n${CHECKPOINT_THREE_QUARTERS_NOTICE}`,
+    ]);
+  });
+
+  test("never on the last step", async () => {
+    const turns: Turn[] = [
+      ...searches(15),
+      ...[1, 2, 3, 4].map((k) => ({ command: probe(k) })),
+    ];
+    const drive = driving(20);
+    expect(await repeatSteps(drive, turns, 21)).toEqual([]);
+    expect(await drive.noticesAt(turns)).toEqual([LAST_STEP_NOTICE]);
+  });
+
+  test("a very long command is shaped fast, and the same way every time", () => {
+    const separate = Array.from(
+      { length: 20_000 },
+      (_, i) => `python3 step${i}.py --out out${i}.txt`,
+    ).join("\n");
+    const chained = Array.from(
+      { length: 20_000 },
+      (_, i) => `python3 step${i}.py &&`,
+    ).join("\n");
+    for (const command of [separate, chained]) {
+      const started = performance.now();
+      const shape = commandShape(command);
+      expect(performance.now() - started).toBeLessThan(50);
+      expect(shape.length).toBeLessThanOrEqual(200);
+      expect(commandShape(command)).toBe(shape);
+    }
+    expect(commandShape(separate)).toStartWith(
+      "python3 step0.py --out out0.txt; python3 step1.py",
+    );
+    expect(commandShape(chained)).toStartWith(
+      "python3 step0.py && python3 step1.py &&",
+    );
+    expect(commandShape("a \\\n  b\nc |\nd")).toBe("a b; c | d");
+  });
+
+  test("reading data, diffs and git history, and fetching pages, are not checks", () => {
+    for (const reading of [
+      "cat a.json | jq .x",
+      "jq '.items | length' a.json",
+      "awk '{print $1}' data.csv | sort | uniq -c",
+      "diff -u old.txt new.txt",
+      "file deck.pdf && stat deck.pdf && du -sh out",
+      "xxd deck.pdf | head -5",
+      "od -c f.bin | head",
+      "git status",
+      "git diff --stat",
+      "git -C repo log --oneline -5",
+      "cd repo && git show HEAD:README.md | head -40",
+      "curl -sL https://arxiv.org/abs/2401.12345 | head -50",
+      "curl -s https://example.com/a.html | python3 -c 'import sys; print(len(sys.stdin.read()))'",
+      "wget -qO- https://example.com/feed.xml",
+    ])
+      expect([reading, countedCommand(reading)]).toEqual([reading, false]);
+    for (const checking of [
+      "git commit -qm wip && bun test",
+      "awk -f check.awk report.txt && python3 verify.py",
+    ])
+      expect([checking, countedCommand(checking)]).toEqual([checking, true]);
+  });
+
+  test("fetching pages, git status and jq over and over are not told", async () => {
+    for (const command of [
+      (n: number) => `curl -sL https://arxiv.org/abs/2401.1234${n} | head`,
+      () => "git status",
+      () => "cat a.json | jq .x",
+    ]) {
+      const turns: Turn[] = [
+        ...searches(9),
+        ...[1, 2, 3, 4, 5].map((n) => ({ command: command(n) })),
+      ];
+      expect(await repeatSteps(driving(20), turns, 16)).toEqual([]);
+    }
+  });
+
+  test("a folded result is read by its own exit code, not by what its output says", () => {
+    for (const brief of [true, false])
+      for (const [exitCode, told] of [
+        [1, false],
+        [0, true],
+      ] as const) {
+        const prompt: Message[] = [
+          { role: "user", content: [{ type: "text", text: "跑测试。" }] },
+        ];
+        for (let k = 1; k <= 4; k += 1) {
+          prompt.push({
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: `c${k}`,
+                toolName: "computer_run_command",
+                input: JSON.stringify({ command: "python3 check.py" }),
+              },
+            ],
+          });
+          const result = JSON.stringify({
+            command: "python3 check.py",
+            exitCode,
+            stdout: `exitCode=0 expected by the fixture; ${"x".repeat(600)}`,
+            stderr: "",
+            truncated: false,
+            timedOut: false,
+            elapsedMs: 5,
+          });
+          prompt.push({
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: `c${k}`,
+                toolName: "computer_run_command",
+                output: {
+                  type: "text",
+                  value: foldedSummary("computer_run_command", result, brief),
+                },
+              },
+            ],
+          });
+        }
+        const notice = repeatedCheck(prompt as never, {
+          before: 0,
+          step: 5,
+          lastStep: 8,
+          seen: new Map(),
+        });
+        expect([brief, exitCode, notice]).toEqual([
+          brief,
+          exitCode,
+          told ? repeatedCheckNotice(4) : undefined,
+        ]);
+      }
+  });
+
+  test("calls whose ids repeat from turn to turn are each counted for themselves", async () => {
+    // The first call_0 failed; the later call_0s are other calls, and they succeeded.
+    const turns: Turn[] = [
+      { command: "bun test", exitCode: 1 },
+      ...searches(8),
+      ...[1, 2, 3, 4, 5].map((k) => ({ command: probe(k) })),
+    ];
+    expect(
+      await repeatSteps(driving(20, { sameIds: true }), turns, 16),
+    ).toEqual([[14, repeatedCheckNotice(4)]]);
   });
 });
