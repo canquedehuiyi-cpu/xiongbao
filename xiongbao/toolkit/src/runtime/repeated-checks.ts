@@ -14,7 +14,7 @@ import { FOLDED_PREFIX, shapeOfFoldedCommand } from "./turn-folding";
 export const REPEATS_BEFORE_TOLD = 4;
 
 /**
- * 一个 shell 调用第一次被看到时记下的样子，按工具调用 id 存在 `RunSteps.commands` 里。`fingerprint` 为空：
+ * 一个 shell 调用第一次被看到时记下的样子，按「回合:位置:工具调用 id」存在 `RunSteps.commands` 里。`fingerprint` 为空：
  * 不算一次检查（失败了、只读只写、或者看不出是什么命令）。
  *
  * 第一次看到时，它是最近一步的调用，折叠从不折最近几步，所以命令和结果都是原样的。之后折叠会把长命令改写成
@@ -69,8 +69,10 @@ function succeeded(output: unknown): boolean {
         // 不是带引号的字符串，原样读。
       }
     }
-    if (text.startsWith(FOLDED_PREFIX))
-      return /exitCode=0(?!\d)/.test(text) && !/timedOut=true/.test(text);
+    if (text.startsWith(FOLDED_PREFIX)) {
+      const fields = shortFieldsOf(text);
+      return /exitCode=0(?!\d)/.test(fields) && !/timedOut=true/.test(fields);
+    }
     try {
       result = JSON.parse(text);
     } catch {
@@ -80,6 +82,14 @@ function succeeded(output: unknown): boolean {
   if (result === null || typeof result !== "object") return false;
   const { exitCode, timedOut, ok } = result as Record<string, unknown>;
   return exitCode === 0 && timedOut !== true && ok !== false;
+}
+
+/**
+ * 折掉的结果摘要（`foldedSummary`）里的短字段：`exitCode=0，…` 那一段，在第一个「；」之前，也在最长字段的
+ * `stdout：…` 之前（没有短字段时摘要里没有「；」）。输出的头尾里写着 `exitCode=0` 不算数。
+ */
+function shortFieldsOf(summary: string): string {
+  return (summary.split("；")[0] ?? "").split(/[A-Za-z_]\w*：/)[0] ?? "";
 }
 
 /**
@@ -110,24 +120,46 @@ export function repeatedCheck(
 ): string | undefined {
   if (step >= lastStep) return undefined;
   const half = Math.floor(lastStep / 2);
-  const outputs = new Map<string, unknown>();
-  for (const message of prompt)
-    if (message.role === "tool" && Array.isArray(message.content))
+  /*
+   * 每个模型回合的调用的结果：在它之后、下一个模型回合之前的工具消息里。按回合分开找，不按 id 全局找：有的提供方
+   * 每个回合都从 `call_0` 编起。
+   */
+  const outputsOf = new Map<Message, Map<string, unknown>>();
+  let outputs: Map<string, unknown> | undefined;
+  for (const message of prompt) {
+    if (message.role === "assistant") {
+      outputs = new Map();
+      outputsOf.set(message, outputs);
+    } else if (
+      message.role === "tool" &&
+      outputs &&
+      Array.isArray(message.content)
+    )
       for (const part of message.content as Part[])
         if (part.type === "tool-result")
           outputs.set(part.toolCallId, part.output);
+  }
 
-  const fingerprintOf = (id: string, input: unknown) => {
-    const known = seen.get(id);
+  /** 第 `turn` 个模型回合里第 `index` 个部分（一个 shell 调用）的指纹；记下的按回合、位置和 id 认。 */
+  const fingerprintOf = (
+    turn: number,
+    index: number,
+    call: { toolCallId: string; input: unknown },
+    outputs: Map<string, unknown> | undefined,
+  ) => {
+    const key = `${turn}:${index}:${call.toolCallId}`;
+    const known = seen.get(key);
     if (known) return known.fingerprint;
     // 还没有结果（还没跑完）：先不记，等看到结果。
-    if (!outputs.has(id)) return undefined;
-    const shape = shapeOfCall(input);
+    if (!outputs?.has(call.toolCallId)) return undefined;
+    const shape = shapeOfCall(call.input);
     const fingerprint =
-      shape !== undefined && succeeded(outputs.get(id)) && shapeCounted(shape)
+      shape !== undefined &&
+      succeeded(outputs.get(call.toolCallId)) &&
+      shapeCounted(shape)
         ? shapeFingerprint(shape)
         : undefined;
-    seen.set(id, { fingerprint });
+    seen.set(key, { fingerprint });
     return fingerprint;
   };
 
@@ -140,9 +172,14 @@ export function repeatedCheck(
     turns += 1;
     if (turns <= before || !Array.isArray(message.content)) continue;
     const ran = new Set<string>();
-    for (const part of message.content as Part[]) {
+    for (const [index, part] of (message.content as Part[]).entries()) {
       if (part.type !== "tool-call" || part.toolName !== COMMAND_TOOL) continue;
-      const fingerprint = fingerprintOf(part.toolCallId, part.input);
+      const fingerprint = fingerprintOf(
+        turns,
+        index,
+        part,
+        outputsOf.get(message),
+      );
       if (fingerprint === undefined) continue;
       counts.set(fingerprint, (counts.get(fingerprint) ?? 0) + 1);
       ran.add(fingerprint);

@@ -39,19 +39,47 @@ const CONTINUES = /(\\|&&|\|\||\||\(|\{|\bthen|\bdo|\belse)$/;
 /**
  * 命令的形状：去掉 heredoc 正文、把 `-c`/`-e` 的脚本串换成 `<code>`，各行接成一行（另起一行的命令用 `; ` 隔开），
  * 空白压成一个，截到 {@link SHAPE_MAX_CHARS} 字。读得懂，确定性的：同一条命令永远是同一个形状。
+ *
+ * 线性的，接够了就停；同一条命令只算一次（{@link SHAPES_KEPT} 条的缓存）：折叠每一步都为每条长命令要一次形状。
  */
 export function commandShape(command: string): string {
+  const known = shapes.get(command);
+  if (known !== undefined) {
+    // 最近用过的放到最后，最久没用的先被挤掉。
+    shapes.delete(command);
+    shapes.set(command, known);
+    return known;
+  }
+  const shape = shapeOf(command);
+  shapes.set(command, shape);
+  if (shapes.size > SHAPES_KEPT) {
+    const oldest = shapes.keys().next().value;
+    if (oldest !== undefined) shapes.delete(oldest);
+  }
+  return shape;
+}
+
+/** 缓存多少条命令的形状。 */
+const SHAPES_KEPT = 256;
+const shapes = new Map<string, string>();
+
+function shapeOf(command: string): string {
   const lines = withoutHeredocBodies(
     command.replace(INLINE_CODE, "$1$2$3 <code>"),
   );
   let joined = "";
+  let previous = "";
   for (const raw of lines) {
-    const line = raw.trim();
+    const line = raw.replace(/\s+/g, " ").trim();
     if (!line) continue;
     if (!joined) joined = line;
-    else if (CONTINUES.test(joined))
+    // 只看上一行的结尾，不看接起来的整段：整段每行都看一遍是平方级的。
+    else if (CONTINUES.test(previous))
       joined = `${joined.replace(/\\$/, "")} ${line}`;
     else joined = `${joined}; ${line}`;
+    previous = line;
+    // 接够了：压空白只会让它变短，多留一截余量再截。
+    if (joined.length > SHAPE_MAX_CHARS * 2) break;
   }
   return joined.replace(/\s+/g, " ").trim().slice(0, SHAPE_MAX_CHARS);
 }
@@ -79,8 +107,15 @@ export function commandFingerprint(command: string): string {
   return shapeFingerprint(commandShape(command));
 }
 
-/** 只读、只列的命令：翻页、看文件、搜索。不算检查。 */
+/** 只读、只列的命令：翻页、看文件、搜索、看数据和差异。不算检查。 */
 const READING = new Set([
+  "jq",
+  "diff",
+  "file",
+  "stat",
+  "du",
+  "xxd",
+  "od",
   "cat",
   "head",
   "tail",
@@ -99,6 +134,22 @@ const READING = new Set([
   "uniq",
   "cut",
 ]);
+
+/** 只读的 git 子命令。 */
+const GIT_READING = new Set(["status", "diff", "log", "show"]);
+
+/** 取网页、下载：那是查资料，不是检查。带它们的命令整条不算。 */
+const FETCHING = new Set(["curl", "wget"]);
+
+/** git 的子命令，跳过前面的全局选项（`-C dir`、`-c k=v`、`--no-pager`）。 */
+function gitSubcommand(words: readonly string[]): string {
+  for (let index = 1; index < words.length; index += 1) {
+    const word = words[index] ?? "";
+    if (word === "-C" || word === "-c") index += 1;
+    else if (!word.startsWith("-")) return word;
+  }
+  return "";
+}
 
 /** 不做事的：换目录、打印一行、建目录。 */
 const NEUTRAL = new Set([
@@ -153,12 +204,19 @@ function segmentsOf(shape: string): string[] {
 }
 
 /** 一段命令做的是什么：读、写（`cat >`、`cat >>`、`tee`）、不做事，还是别的（可能是检查）。 */
-function segmentKind(segment: string): "read" | "write" | "neutral" | "other" {
+function segmentKind(
+  segment: string,
+): "read" | "write" | "neutral" | "fetch" | "other" {
   const words = segment.replace(/^[({]\s*/, "").split(/\s+/);
   while (words.length > 1 && /^[A-Za-z_]\w*=/.test(words[0] ?? ""))
     words.shift();
   const name = (words[0] ?? "").split("/").at(-1) ?? "";
+  if (FETCHING.has(name)) return "fetch";
   if (name === "tee") return "write";
+  if (name === "awk")
+    return /\s-i\s*inplace\b/.test(segment) ? "write" : "read";
+  if (name === "git")
+    return GIT_READING.has(gitSubcommand(words)) ? "read" : "other";
   if (name === "cat" && /(^|[^0-9&])>/.test(segment)) return "write";
   if (READING.has(name)) return "read";
   if (name === "sed" && words.includes("-n") && !/\s-i\b/.test(segment))
@@ -177,5 +235,6 @@ export function countedCommand(command: string): boolean {
 
 /** {@link countedCommand}，对已经算好的形状。 */
 export function shapeCounted(shape: string): boolean {
-  return segmentsOf(shape).some((segment) => segmentKind(segment) === "other");
+  const kinds = segmentsOf(shape).map(segmentKind);
+  return !kinds.includes("fetch") && kinds.includes("other");
 }

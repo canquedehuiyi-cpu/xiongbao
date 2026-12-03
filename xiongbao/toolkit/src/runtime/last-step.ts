@@ -91,10 +91,11 @@ export type RunSteps = {
   /** The run's id, for the line a retried model call logs ({@link retryingDroppedConnection}). Never read for anything else. */
   runId?: string;
   /**
-   * Each shell call as it was when first seen, by tool call id: the fingerprint the repeated-check
+   * Each shell call as it was when first seen, by `<turn>:<part>:<tool call id>` (some providers
+   * number calls per turn, so an id alone repeats): the fingerprint the repeated-check
    * notice counts it under (`repeated-checks.ts`), or none when it does not count. First seen, a call is
    * the latest step's and never folded; later the folding rewrites a long command into `[已折叠：…]`,
-   * so it is read from here, not from the prompt again. Kept across `startRun`: an id names one call.
+   * so it is read from here, not from the prompt again. Kept across `startRun`.
    */
   commands?: Map<string, SeenCommand>;
 };
