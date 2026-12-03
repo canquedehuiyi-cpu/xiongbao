@@ -45,7 +45,7 @@ export { PARALLEL_TOOLS_ENV, parallelToolsOn };
 
 const HOW_TO_WORK_FIRST = "Use what you already have before fetching more.";
 const HOW_TO_WORK_LAST =
-  "Decide and act in the same reply. If a call fails, retry once or go another way, then carry on without it and say so. Deliver what was asked even when part is missing, and say what you could not confirm.";
+  "Decide and act in the same reply. When something does not work, run its entry command once as is and read the whole error before reading code. If a call fails, retry once or go another way, then carry on without it and say so. Once the acceptance criteria are met, stop polishing: deliver and list what is still imperfect. Deliver what was asked even when part is missing, and say what you could not confirm.";
 
 /** 一步一个调用的原写法（`XIONGBAO_PARALLEL_TOOLS=off` 时用）。 */
 export const SLIM_HOW_TO_WORK_SERIAL = paragraphs(
