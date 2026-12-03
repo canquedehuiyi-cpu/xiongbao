@@ -19,6 +19,7 @@ import {
   WORDFREQ_PROMPT,
   wordfreqFiles,
 } from "./smoke-background";
+import { INTERACTION_SMOKE } from "./smoke-interaction";
 
 export type SmokeContext = {
   dir: string;
@@ -282,20 +283,22 @@ export const BACKGROUND_SMOKE: SmokeScenario[] = [
   backgroundScenario("reconnect", "断开 30 秒后重连续上流"),
 ];
 
-/** 从 `all`（原来的六个）、`background`（断开 / 重连两个）、空串或逗号分隔的场景名里挑，可以混写。 */
+/** 从 `all`（原来的六个）、`background`（断开 / 重连两个）、`interaction`（交互场景）、空串或逗号分隔的场景名里挑，可以混写。 */
 export function selectSmoke(spec: string | undefined): SmokeScenario[] {
   const text = (spec ?? "").trim();
   if (!text || text === "all") return SMOKE;
-  const known = [...SMOKE, ...BACKGROUND_SMOKE];
+  const known = [...SMOKE, ...BACKGROUND_SMOKE, ...INTERACTION_SMOKE];
   const picked = new Set<string>();
   for (const name of text.split(/[,\s]+/).filter(Boolean)) {
     if (name === "all") for (const item of SMOKE) picked.add(item.name);
     else if (name === "background")
       for (const item of BACKGROUND_SMOKE) picked.add(item.name);
+    else if (name === "interaction")
+      for (const item of INTERACTION_SMOKE) picked.add(item.name);
     else if (known.some((item) => item.name === name)) picked.add(name);
     else
       throw new Error(
-        `不认识的冒烟场景「${name}」，可选：all、background、${known.map((item) => item.name).join("、")}`,
+        `不认识的冒烟场景「${name}」，可选：all、background、interaction、${known.map((item) => item.name).join("、")}`,
       );
   }
   return known.filter((item) => picked.has(item.name));
