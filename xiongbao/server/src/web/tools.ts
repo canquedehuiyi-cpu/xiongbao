@@ -201,9 +201,46 @@ function cut(text: string, max: number): { text: string; truncated: boolean } {
     : { text, truncated: false };
 }
 
+/**
+ * 正文不到这么多字的网页算「几乎没读到」：靠脚本渲染的空壳页。验收 B1（2026-12-03）里一个价格页每次只回
+ * 380–460 字，换着网址、换着抓法又耗了约 30 步。
+ */
+export const THIN_PAGE_CHARS = 500;
+
+/**
+ * 同一轮里同一网站第 `times` 次（从 2 起）几乎没读到正文时，加在 web_fetch 结果末尾给模型的一句：别再抓这个站，
+ * 换来源或写「未查到」。只是提醒，不拦调用。
+ */
+export function thinSiteNotice(times: number): string {
+  return `This site returned almost no readable content ${times} times in this run (it may need JavaScript). Use a different source, or report the figure as 未查到 with the reason, instead of fetching it again.`;
+}
+
+/** 按网站记数用的主机名：小写，去掉开头的 `www.`；不是网址时答 undefined。 */
+function siteOf(url: string): string | undefined {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return undefined;
+  }
+}
+
 export function webTools(options: WebToolOptions): GrantedTool[] {
   const archive = options.archive ?? sharedCrawlArchive;
   const policy = options.fetchPolicy ?? {};
+  /*
+   * 这一轮里每个网站「几乎没读到正文」的次数。这套工具每次运行建一次（`index.ts` 的
+   * `loadGrantedToolsForActor`，`copilot.ts` 每次运行都重新取），记数就跟着它活一轮，同 `createReadLedger`。
+   */
+  const thinPages = new Map<string, number>();
+  /** 记下一次读到的正文；同一网站第 2 次起正文不足 {@link THIN_PAGE_CHARS} 字时，答要加的那句提醒。 */
+  const thinNotice = (url: string, markdown: string): string | undefined => {
+    if (markdown.trim().length >= THIN_PAGE_CHARS) return undefined;
+    const site = siteOf(url);
+    if (!site) return undefined;
+    const times = (thinPages.get(site) ?? 0) + 1;
+    thinPages.set(site, times);
+    return times >= 2 ? thinSiteNotice(times) : undefined;
+  };
 
   const webSearch: GrantedTool = {
     name: WEB_SEARCH_TOOL,
@@ -340,6 +377,7 @@ export function webTools(options: WebToolOptions): GrantedTool[] {
           notes,
           execution?.toolCallId ?? crypto.randomUUID(),
           options.saveOutput,
+          (markdown) => thinNotice(url, markdown),
         );
       } catch (error) {
         rethrowIfStopped(execution);
@@ -533,13 +571,17 @@ async function shapeBody(
   };
 }
 
-/** 读到的东西交给模型：HTML 转 Markdown，文本照给，二进制只说明。 */
+/**
+ * 读到的东西交给模型：HTML 转 Markdown，文本照给，二进制只说明。`thin` 看一眼读出的正文，答一句要放在结果
+ * 最后（`notice` 字段）的提醒，或者不答。
+ */
 async function describePage(
   page: FetchedPage | { url: string; html: string; status?: number },
   maxChars: number,
   notes: string[],
   callId: string,
   save: OutputSink | undefined,
+  thin: (markdown: string) => string | undefined = () => undefined,
 ): Promise<string> {
   const rendered = "html" in page;
   const status = page.status ?? 200;
@@ -570,6 +612,7 @@ async function describePage(
       ? extractReadable(text, page.url)
       : { title: "", markdown: text };
   const body = await shapeBody(markdown, maxChars, callId, save);
+  const notice = thin(markdown);
   const truncation = [
     ...(body.truncated ? [body.truncated] : []),
     ...(bodyTruncated ? ["网页太大，只读了开头的一部分。"] : []),
@@ -585,6 +628,8 @@ async function describePage(
         ...(body.savedTo ? { saved_to: body.savedTo } : {}),
         ...(rendered ? { rendered: "经爬虫服务渲染后读取" } : {}),
         ...(notes.length > 0 ? { notes } : {}),
+        // 最后一个字段：模型读完页面，最后读到的是这句。
+        ...(notice ? { notice } : {}),
       },
       "web page",
       ["title", "content"],
