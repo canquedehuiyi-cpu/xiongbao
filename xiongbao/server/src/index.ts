@@ -611,6 +611,7 @@ import { createTaskRoutes } from "./tasks/routes";
 import { createTaskRunner } from "./tasks/runner";
 import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
+import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
 import { isAccessRevoked } from "./tenant/access";
 import {
@@ -1754,6 +1755,18 @@ await startupLifecycle.run(async (startup) => {
         error instanceof Error ? error.message : error,
       );
     });
+    /*
+     * 团队员工只有管理员能发布（规格 §5.2a）：上线时把普通用户发布过的退回主人，只做一次（记号在
+     * `enterprise_settings`）。在这个平台帧里读哪些员工发布了，每一位的退回在它主人自己的帧里做。不 await，
+     * 出错只记日志，启动照常；没做完的下次启动再做。个人版唯一的人是管理员，没有可退回的。
+     */
+    if (currentEdition() !== "personal")
+      void returnMembersTeamBots(database).catch((error: unknown) => {
+        console.warn(
+          "[team-bots] 没能把普通用户发布的员工退回主人，下次启动再试：",
+          error instanceof Error ? error.message : error,
+        );
+      });
     return stored;
   });
   if (!brokerWiring.provider && storedBrokerProvider !== "composio") {

@@ -33,7 +33,12 @@ function appWith(
     // 站点账号那一问（规格 §5.2）：这里的应用都不带站点的凭据。
     grantableApp: async (serverId: string) =>
       servers.includes(serverId)
-        ? { own: false, preset: true, siteAccount: false }
+        ? {
+            own: false,
+            preset: true,
+            siteAccount: false,
+            ownOnPublishedBot: false,
+          }
         : null,
     botMayUseSiteAccount: async () => true,
     grant: async (kind: unknown, ref: unknown, agentId: unknown) => {

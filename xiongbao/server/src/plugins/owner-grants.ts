@@ -32,6 +32,10 @@ export const OWNER_APPS_OFF = "管理员关掉了你自己添加和安装应用�
 export const SHARED_PRESET_ADMIN_ONLY =
   "这个应用用的是站点的共用账号，只给管理员的员工用。";
 
+/** 发布出去的员工（团队员工）上装本人的应用（规格 §5.2a）。 */
+export const PUBLISHED_BOT_PRESETS_ONLY =
+  "发布出去的员工只能用站点预置的应用。";
+
 /** 管理员有没有让这个人把自己的应用给自己的员工。 */
 export async function ownerAppsAllowed(userId: string): Promise<boolean> {
   return (
@@ -116,18 +120,21 @@ export async function ownerStillGives(
 }
 
 /**
- * 一个应用对调用的人是什么，授予只问这三件事；调用的人读不到这个应用时为 null。
+ * 一个应用对调用的人是什么，授予只问这几件事；调用的人读不到这个应用时为 null。
  *
  * - `own`：应答的是他自己的行（本人印记）。
  * - `preset`：应答的是站点预置（`team` 印记的行）。同一个目录键他自己也有一行时，他自己的那行应答，这里就不是
- *   预置（规格 §5.2：授予按目录键记，主人自己的行在他的员工上先于预置）。
+ *   预置（规格 §5.2：授予按目录键记，主人自己的行在他的员工上先于预置）。发布出去的员工例外，见下一条。
  * - `siteAccount`：调用会带站点名下的凭据：共用账号的应用，或团队行存的令牌（store 的 `reachesSiteAccount`，
  *   和调用时同一个判断）。
+ * - `ownOnPublishedBot`：员工是发布出去的团队员工，它只按站点预置解析，而这个地址只有调用人自己的一份
+ *   （规格 §5.2a）。同一个目录键也有预置时，应答的是预置，这里是 false。
  */
 export type GivenApp = {
   own: boolean;
   preset: boolean;
   siteAccount: boolean;
+  ownOnPublishedBot: boolean;
 };
 
 /** 不能装时的答复：状态码和那句话。读不到的应用是 404，其余是 403。 */
@@ -138,8 +145,9 @@ export type OwnerGrantRefusal = { status: 403 | 404; error: string };
  *
  * 1. 员工是他自己的；
  * 2. 管理员没对他关掉 `ownerApps`；
- * 3. 应用是他自己的，或者是站点预置。读不到（不存在，或是别人的）一律 404「找不到这个应用。」；
- * 4. 用站点账号的预置，只有管理员（按 `user_roles`，`./owner-is-admin` 的 `ownerIsAdmin`）能装给自己的员工。
+ * 3. 员工是发布出去的团队员工时，只能装站点预置，装他自己的应用答 403（规格 §5.2a）；
+ * 4. 应用是他自己的，或者是站点预置。读不到（不存在，或是别人的）一律 404「找不到这个应用。」；
+ * 5. 用站点账号的预置，只有管理员（按 `user_roles`，`./owner-is-admin` 的 `ownerIsAdmin`）能装给自己的员工。
  *
  * 员工的主人在这里再读一次，因为拒绝按此刻为真的事判，不按页面一分钟前读到的。
  */
@@ -159,6 +167,8 @@ export async function ownerGrantRefusal(
     return { status: 403, error: "只能把应用给你自己的员工。" };
   if (!(await ownerAppsAllowed(actorId)))
     return { status: 403, error: OWNER_APPS_OFF };
+  if (app?.ownOnPublishedBot)
+    return { status: 403, error: PUBLISHED_BOT_PRESETS_ONLY };
   if (!app || !(app.own || app.preset))
     return { status: 404, error: new ServerNotFoundError().message };
   if (app.preset && app.siteAccount && !(await store.personIsAdmin(actorId)))

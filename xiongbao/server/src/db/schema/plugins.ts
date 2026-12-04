@@ -799,7 +799,7 @@ export const pluginGrants = pgTable(
     grantedBy: text("granted_by"),
     /**
      * 谁做的这条授予（X3，迁移 0197）：管理员（`admin`，NULL 也是），或员工的主人把自己的应用
-     * 给了自己的员工（`owner`）。主人做的授予在 Team Bot 上永远用提问人自己的账号，见
+     * 给了自己的员工（`owner`）。Team Bot 上不管谁做的授予，调用都用提问人自己的账号（规格 §5.2a），见
      * `team-bots/team-bots.ts` 的 `credentialActorFor`。
      */
     grantedAs: text("granted_as").$type<"admin" | "owner">(),

@@ -82,6 +82,7 @@ import {
   OWNER_APPS_OFF,
   ownerAppsAllowed,
   ownerGrantRefusal,
+  PUBLISHED_BOT_PRESETS_ONLY,
   SHARED_PRESET_ADMIN_ONLY,
 } from "./owner-grants";
 import {
@@ -4099,7 +4100,7 @@ export function createPluginRoutes(
       store,
       actorId,
       agentId,
-      serverId ? await store.grantableApp(serverId) : null,
+      serverId ? await store.grantableApp(serverId, agentId) : null,
     );
     if (refusal) return { refusal: refusal.error, status: refusal.status };
     if (tool.join("/") === "")
@@ -4129,7 +4130,10 @@ export function createPluginRoutes(
       return ownerAppDecision(context, ref, agentId, intent);
     if (kind === "mcp" && intent === "grant") {
       const [serverId = ""] = ref.split("/");
-      const app = serverId ? await store.grantableApp(serverId) : null;
+      const app = serverId ? await store.grantableApp(serverId, agentId) : null;
+      // 发布出去的员工只带站点预置（规格 §5.2a），管理员装也一样。
+      if (app?.ownOnPublishedBot)
+        return { refusal: PUBLISHED_BOT_PRESETS_ONLY, status: 403 };
       if (app?.siteAccount && !(await store.botMayUseSiteAccount(agentId)))
         return { refusal: SHARED_PRESET_ADMIN_ONLY };
     }

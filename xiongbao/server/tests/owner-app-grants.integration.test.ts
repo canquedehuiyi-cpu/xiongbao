@@ -459,15 +459,21 @@ describe("a Team Bot whose owner gave it their own Gmail", () => {
     ).toBe(false);
   });
 
-  test("the same Bot given Gmail by an admin uses the owner's account, as before", async () => {
+  test("the same Bot given Gmail by an admin does not use the owner's account either", async () => {
     await runAsTenant(OWNER, () =>
       plugins.grant("mcp", `${GMAIL}/LIST`, TEAM_BOT, ADMIN),
     );
-    expect(
-      await runAsTenant(TEAMMATE, () =>
+    // 规格 §5.2a：发布出去的员工一律用调用人自己的账号。队友连了自己的，先问他；没连的人用他自己的。
+    await expect(
+      runAsTenant(TEAMMATE, () =>
         teamBots.credentialActorFor(TEAMMATE, TEAM_BOT)(`${GMAIL}/LIST`),
       ),
-    ).toBe(OWNER);
+    ).rejects.toBeInstanceOf(PluginRefusedError);
+    expect(
+      await runAsTenant(STRANGER, () =>
+        teamBots.credentialActorFor(STRANGER, TEAM_BOT)(`${GMAIL}/LIST`),
+      ),
+    ).toBe(STRANGER);
   });
 });
 

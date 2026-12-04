@@ -463,7 +463,7 @@ export function mountAppAccessRoutes(options: {
       context.var.actor.id,
       agentId,
       inspected.answeringId
-        ? await store.grantableApp(inspected.answeringId)
+        ? await store.grantableApp(inspected.answeringId, agentId)
         : null,
     );
     if (refusal)

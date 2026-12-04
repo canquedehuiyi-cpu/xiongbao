@@ -225,7 +225,7 @@ const profileStore = () => profiles;
 
 describe("Team Bots in PostgreSQL", () => {
   test("a teammate chats with a Team Bot but cannot watch or drive its owner's computer", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const admin = await person("admin");
     const bot = await privateBot(owner);
@@ -250,7 +250,7 @@ describe("Team Bots in PostgreSQL", () => {
   });
 
   test("the owner's Team Bot runs on the owner's own computer, carrying its old login", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await privateBot(owner);
     await publish(owner, bot, {
@@ -279,7 +279,7 @@ describe("Team Bots in PostgreSQL", () => {
   });
 
   test("publishing reaches the team, named people or groups, and unpublishing takes it away", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const engineer = await person("user", ["eng"]);
     const bot = await privateBot(owner);
@@ -369,7 +369,7 @@ describe("Team Bots in PostgreSQL", () => {
   });
 
   test("a teammate in the audience reads the publication; one outside it cannot select the Bot at all", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const outsider = await person();
     const bot = await privateBot(owner);
@@ -433,7 +433,7 @@ describe("Team Bots in PostgreSQL", () => {
   });
 
   test("a teammate's chat is private from the owner, and the Bot can join the teammate's group", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await privateBot(owner);
     await publish(owner, bot, {
@@ -457,7 +457,7 @@ describe("Team Bots in PostgreSQL", () => {
   });
 
   test("an administrator's assignment reaches a group's sidebars and cannot be hidden", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const admin = await person("admin");
     const member = await person("user", ["support"]);
     const outsider = await person();
@@ -557,7 +557,7 @@ describe("Team Bots in PostgreSQL", () => {
      * nothing at all (ON CONFLICT DO NOTHING). Since 0126 the stranger's rows are refused, so the
      * owner's publish and the administrator's assignment go through.
      */
-    const owner = await person();
+    const owner = await person("admin");
     const stranger = await person();
     const admin = await person("admin");
     const member = await person("user", ["support"]);
@@ -635,7 +635,7 @@ describe("Team Bots in PostgreSQL", () => {
   });
 
   test("an administrator unpublishes another person's Bot in the owner's frame, and the owner keeps it", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const admin = await person("admin");
     const teammate = await person();
     const bot = await privateBot(owner);
@@ -681,8 +681,8 @@ describe("Team Bots in PostgreSQL", () => {
     ).toContain(bot);
   });
 
-  test("the Bot reaches the owner's accounts, and a teammate's own only with consent", async () => {
-    const owner = await person();
+  test("the Bot never reaches the owner's accounts, and a teammate's own only with consent", async () => {
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await privateBot(owner);
     await publish(owner, bot, {
@@ -695,7 +695,8 @@ describe("Team Bots in PostgreSQL", () => {
     const ask = teamBots.credentialActorFor(teammate.id, bot);
     // A teammate's call runs in the teammate's frame.
     const as_ = (ref: string) => as(teammate, () => ask(ref));
-    expect(await as_("github/search")).toBe(owner.id);
+    // 规格 §5.2a：发布出去的员工不借发布者的账号。主人连了 GitHub 也一样，队友用的是自己的，要先同意。
+    await expect(as_("github/search")).rejects.toThrow(TEAM_BOT_CONSENT_MARKER);
     expect(await as_("shared-docs/search")).toBe(teammate.id);
     expect(
       await as(owner, () =>
@@ -723,7 +724,7 @@ describe("Team Bots in PostgreSQL", () => {
     await expect(as_("gmail/send")).rejects.toThrow(PluginRefusedError);
   });
   test("always allow for all Team Bots, and a Bot nobody described stays hidden", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const first = await privateBot(owner);
     const second = await privateBot(owner);
@@ -790,7 +791,7 @@ describe("Team Bots in PostgreSQL", () => {
      * their own frame without the capability. Before, the assignment failed on row security with a
      * 500 that echoed the SQL, and the unassignment matched nothing and answered 204 (I9).
      */
-    const owner = await person();
+    const owner = await person("admin");
     const admin = await person("admin");
     const demoted = { ...(await person("user")), role: "admin" as const };
     const member = await person("user", ["support"]);
@@ -887,7 +888,7 @@ describe("Team Bots in PostgreSQL", () => {
   });
 
   test("unpublishing a Bot that is not published answers not found, for its owner and the admin page", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const admin = await person("admin");
     const bot = await privateBot(owner);
     expect(
@@ -924,7 +925,7 @@ describe("Team Bots in PostgreSQL", () => {
      * so publishing used to fail inside the move with a 500. It is left off the publish list, and
      * publishing it says why and what to do.
      */
-    const owner = await person();
+    const owner = await person("admin");
     const legacy = `${prefix}-legacy-${randomUUID()}`;
     await asPlatform(async () => {
       await database.insert(agents).values({

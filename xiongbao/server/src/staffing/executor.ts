@@ -48,6 +48,7 @@ import { MAX_PENDING_APP_ACCESS_REQUESTS } from "../plugins/app-access-tool";
 import {
   approveOwnersSharedUse,
   ownerGrantRefusal,
+  PUBLISHED_BOT_PRESETS_ONLY,
   withdrawOwnersSharedUse,
 } from "../plugins/owner-grants";
 import { personalRevokeRefusalFor } from "../plugins/personal-defaults";
@@ -638,13 +639,16 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
     // 持有是按应用算的，持有一个动作不等于持有草稿点名的那个：按动作比，只补还没有的。
     const held = await heldActions(agentId);
 
+    const given = inspected.answeringId
+      ? await deps.plugins.grantableApp(inspected.answeringId, agentId)
+      : null;
+    // 发布出去的员工只带站点预置（规格 §5.2a），管理员给也一样。
+    if (given?.ownOnPublishedBot) return failed(PUBLISHED_BOT_PRESETS_ONLY);
     const refusal = await ownerGrantRefusal(
       deps.plugins,
       run.actor.id,
       agentId,
-      inspected.answeringId
-        ? await deps.plugins.grantableApp(inspected.answeringId)
-        : null,
+      given,
     );
     const builtin = inspected.entry?.auth.kind === "builtin";
     /*

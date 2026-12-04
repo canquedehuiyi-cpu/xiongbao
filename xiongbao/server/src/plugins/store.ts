@@ -1985,6 +1985,9 @@ function catalogueRowId(key: string) {
   return `${TEAM_TENANT}:${key}`;
 }
 
+/** 不是任何人的本人行（`own-` 行，规格 §5.1）。 */
+const notOwnRow = sql`${mcpServers.id} not like 'own-%'`;
+
 /**
  * Which of the rows a key names is "the caller's": the frame's own app (an `own-` row), then the
  * team's, then an older row stamped with the frame, then the rest.
@@ -4486,21 +4489,50 @@ export function createPluginStore(options: PluginStoreOptions) {
     );
   }
 
-  async function requireServer(serverId: string) {
-    const row = await serverRowAt(serverId);
+  async function requireServer(serverId: string, presetsOnly = false) {
+    const row = await serverRowAt(serverId, presetsOnly);
     if (!row) throw new CatalogueEntryUnknownError(serverId);
     return resolvedRow(row);
   }
 
-  /** {@link requireServer} 读的那一行，原样，读不到答 undefined。 */
-  async function serverRowAt(address: string) {
+  /**
+   * {@link requireServer} 读的那一行，原样，读不到答 undefined。
+   *
+   * `presetsOnly`：给发布出去的员工解析（{@link carriesPresetsOnly}）。谁的 `own-` 行都不算，同一个目录键调用人
+   * 自己也有一份时，应答的仍是站点预置：本人行优先（{@link ownRowFirst}）只管一个人自己的员工。
+   */
+  async function serverRowAt(address: string, presetsOnly = false) {
     const [row] = await database
       .select()
       .from(mcpServers)
-      .where(atServerAddress(address))
+      .where(
+        presetsOnly
+          ? and(atServerAddress(address), notOwnRow)
+          : atServerAddress(address),
+      )
       .orderBy(ownRowFirst())
       .limit(1);
     return row;
+  }
+
+  /**
+   * 这位员工是不是发布出去的团队员工：发布出去的只带站点预置（规格 §5.2a，协调者裁定）。它的应用只按站点预置
+   * 解析，谁自己的应用都不用，调用它的人、包括管理员本人自己同一个目录键的那一行也不用。
+   *
+   * 读发布那一行，在调用人的帧里：看得到这位员工的人（受众、主人、`platform`）都看得到它的发布。
+   */
+  async function carriesPresetsOnly(botId: string): Promise<boolean> {
+    const [row] = await database
+      .select({ agentId: teamBotPublications.agentId })
+      .from(teamBotPublications)
+      .where(
+        and(
+          eq(teamBotPublications.agentId, botId),
+          eq(teamBotPublications.tenantId, TEAM_TENANT),
+        ),
+      )
+      .limit(1);
+    return row !== undefined;
   }
 
   /**
@@ -4918,14 +4950,32 @@ export function createPluginStore(options: PluginStoreOptions) {
     },
 
     /**
-     * 授予要问的那三件事（`./owner-grants` 的 `ownerGrantRefusal`）：应答这个地址的那一行是不是调用人自己的、
+     * 授予要问的那几件事（`./owner-grants` 的 `ownerGrantRefusal`）：应答这个地址的那一行是不是调用人自己的、
      * 是不是站点预置、调用会不会用站点的账号（{@link reachesSiteAccount}，和 `callTool` 同一个判断）。读不到、
      * 或这一行连不上（目录条目已不在）为 null。和调用同一个读法（`serverRowAt`），所以同一个目录键在主人这里
      * 应答的是他自己的行。
+     *
+     * 给了 `botId`、而它是发布出去的员工（{@link carriesPresetsOnly}）时，和调用一样只按站点预置解析；这个地址
+     * 只有调用人自己的一份时答 `ownOnPublishedBot`，好让授予说清为什么装不上（规格 §5.2a）。
      */
-    async grantableApp(serverId: string): Promise<GivenApp | null> {
-      const found = await serverRowAt(serverId);
-      if (!found) return null;
+    async grantableApp(
+      serverId: string,
+      botId?: string,
+    ): Promise<GivenApp | null> {
+      const presetsOnly = botId ? await carriesPresetsOnly(botId) : false;
+      const found = await serverRowAt(serverId, presetsOnly);
+      if (!found) {
+        // 发布出去的员工：这个地址只有调用人自己的一份，就答「是本人应用，装不上」，不答读不到。
+        const own = presetsOnly ? await serverRowAt(serverId) : undefined;
+        return own && isCallersOwnRow(own)
+          ? {
+              own: true,
+              preset: false,
+              siteAccount: false,
+              ownOnPublishedBot: true,
+            }
+          : null;
+      }
       let resolved: ReturnType<typeof resolvedRow>;
       try {
         resolved = resolvedRow(found);
@@ -4937,6 +4987,7 @@ export function createPluginStore(options: PluginStoreOptions) {
         own: isCallersOwnRow(row),
         preset: row.tenantId === TEAM_TENANT,
         siteAccount: await reachesSiteAccount(row, access),
+        ownOnPublishedBot: false,
       };
     },
 
@@ -8907,6 +8958,9 @@ export function createPluginStore(options: PluginStoreOptions) {
       let skillTenant: string;
       /** The platform's grants on a catalogue Bot, read in a person's frame too. */
       let catalogue = false;
+      /** 发布出去的员工只带站点预置（{@link carriesPresetsOnly}）：动作只从预置那一行读，和调用一样。 */
+      const presetsOnly =
+        bot?.tenantId === TEAM_TENANT && (await carriesPresetsOnly(agentId));
       if (bot?.tenantId === TEAM_TENANT) {
         tenant = TEAM_TENANT;
         skillTenant = isPersonTenant(bot.ownerUserId)
@@ -8975,7 +9029,11 @@ export function createPluginStore(options: PluginStoreOptions) {
               })
               .from(mcpTools)
               .innerJoin(mcpServers, eq(mcpServers.id, mcpTools.serverId))
-              .where(inArray(serverKeyOfToolRow, grantedApps))
+              .where(
+                presetsOnly
+                  ? and(inArray(serverKeyOfToolRow, grantedApps), notOwnRow)
+                  : inArray(serverKeyOfToolRow, grantedApps),
+              )
               .orderBy(asc(mcpTools.name), ownRowFirst());
       // A set, so this is a lookup per row rather than a walk of the grants per row.
       const granted = new Set(toolRefs);
@@ -12514,7 +12572,12 @@ export function createPluginStore(options: PluginStoreOptions) {
         }
       }
 
-      const { row, entry, access } = await requireServer(serverId);
+      /*
+       * 发布出去的员工只带站点预置（规格 §5.2a，协调者裁定）：它的应用只按站点预置解析，调用人自己同一个目录键
+       * 的那一行不应答，账号行也只认站点那一行（`brokeredAppRow` 的 `site`）。
+       */
+      const presetsOnly = await carriesPresetsOnly(input.botId);
+      const { row, entry, access } = await requireServer(serverId, presetsOnly);
 
       const advertised = await database
         .select({
@@ -12660,7 +12723,10 @@ export function createPluginStore(options: PluginStoreOptions) {
           });
           throw new PluginRefusedError(message, null);
         };
-        const app = await brokeredAppRow(brokeredToolkit);
+        const app = await brokeredAppRow(
+          brokeredToolkit,
+          presetsOnly ? "site" : "caller",
+        );
         sharedApp =
           app?.accountMode === "shared" &&
           schemeKind(app.authScheme) !== "none";

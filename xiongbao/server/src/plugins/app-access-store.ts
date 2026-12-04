@@ -60,12 +60,11 @@ import { asAccountMode, brokeredProvenance } from "./shared-accounts";
  * - 共享闸门与调用时的闸门同一个答案（X3）：路由把 `sharedAudience`（`SharedAudience.admitsPerson`，在
  *   员工主人的帧里只读批准）交进来；没交时一律读作没批准（`shared_not_approved`），与没接上闸门的 store
  *   一致。
- * - Team Bot 上谁的账号：与 `teamBots.credentialActorFor` 同一规则的只读版本（主人连了就是主人的；否则是
- *   自己的，没有同意时第一次会先问），不花一次性同意。
+ * - Team Bot 上谁的账号：与 `teamBots.credentialActorFor` 同一规则的只读版本（一律是看的人自己的，不借主人的，
+ *   规格 §5.2a；没有同意时第一次会先问），不花一次性同意。
  * - 主人自己给员工应用（X3）：`ownerGrants` 读应用行的 `owner_grants`（没选时按账号的默认值）；
  *   `mayGiveOwn` 是「按主人视角读（`ownerView`），看的人就是员工的主人，且管理员没关掉 `ownerApps`」；`givenByOwner` 是这位员工在这个
- *   应用上的每一条授予都是主人做的（`plugin_grants.granted_as`），那时 Team Bot 的调用用提问人自己的账号，
- *   不问主人连没连（与 `credentialActorFor` 同一规则）。
+ *   应用上的每一条授予都是主人做的（`plugin_grants.granted_as`）。
  */
 
 /** 只问没有行的应用时才问目录。 */
@@ -834,9 +833,8 @@ export function appAccessMethods(context: {
       );
       return ownerless;
     };
-    const [mine, owners, consented, pending, grants] = await Promise.all([
+    const [mine, consented, pending, grants] = await Promise.all([
       userId ? connectionFacts(apps, userId) : null,
-      owner ? connectionFacts(apps, owner) : null,
       owner && userId ? standingConsents(userId, agentId) : new Set<string>(),
       userId ? pendingFor(userId, agentId) : [],
       grantsByServer(agentId),
@@ -852,15 +850,12 @@ export function appAccessMethods(context: {
           granted &&
           byWhom.length > 0 &&
           byWhom.every((found) => !found.byAdmin);
-        const own = mine?.(app);
         /*
-         * 主人连了就是主人的账号（与 `teamBots.credentialActorFor` 同一规则）。队友的回合与路由都在队友自己
-         * 的帧里跑，`composio_connections` 与 `mcp_user_credentials` 按人分租户、受行安全保护，所以这里在
-         * 现有调用处读不到主人的行，`ownersAccount` 恒为 undefined——与调用时 `credentialActorFor` 在同一帧
-         * 里的答案一致。读得到时（比如在 platform 帧里调用），也只用它的「能不能用」，不把细节交给队友。
+         * 个人账号一律是看的人自己的（与 `teamBots.credentialActorFor` 同一规则，规格 §5.2a）：Team Bot 不借
+         * 主人的账号。
          */
-        const ownersAccount = givenByOwner ? undefined : owners?.(app);
-        const personal = ownersAccount ?? own;
+        const own = mine?.(app);
+        const personal = own;
         const sharedUsable = app.team?.usable === true;
         const known: AppAccessFacts = {
           provider: app.provider,
@@ -898,7 +893,6 @@ export function appAccessMethods(context: {
               }
             : known;
         const state = appAccessState(facts);
-        const holder = ownersAccount !== undefined ? "owner" : "you";
         const requestKind =
           state === "shared_not_approved" && (await botIsOwnerless())
             ? null
@@ -932,11 +926,10 @@ export function appAccessMethods(context: {
             accountMode: app.accountMode,
             state,
             unavailable: unavailableReason(facts),
-            accountHolder: account === "personal" ? holder : null,
+            accountHolder: account === "personal" ? "you" : null,
             asksFirst:
               state === "ready" &&
               account === "personal" &&
-              holder === "you" &&
               owner !== null &&
               ![app.key, ...app.rowIds].some((id) => consented.has(id)),
             granted,
@@ -946,15 +939,10 @@ export function appAccessMethods(context: {
               state === "owner_grantable" &&
               account === "personal" &&
               !facts.personal?.usable,
-            /*
-             * 主人的账号只说是谁的（`accountHolder`），不说它的细节：队友的卡片与响应里不放主人连接的时间
-             * （X1：队友不读主人的账号信息）。在队友的帧里主人的连接行本来就读不到（行安全），
-             * 这里是防御，免得哪天有人在能读到它的帧里调用。
-             */
             connectedAt:
               account === "shared"
                 ? iso(app.team?.connectedAt)
-                : account === "personal" && holder === "you"
+                : account === "personal"
                   ? (own?.connectedAt ?? null)
                   : null,
             requestKind,

@@ -27,6 +27,7 @@ import {
   TEAM_BOT_CONSENT_MARKER,
 } from "../src/team-bots/team-bots";
 import { asPlatform, currentTenant, runAsTenant } from "../src/tenant/context";
+import { seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
 
@@ -66,7 +67,8 @@ const plugins = createPluginStore({
 });
 
 const suite = `pcb-${randomUUID().slice(0, 8)}`;
-const owner: AgentActor = { id: `${suite}-owner`, role: "user" };
+/** 发布员工的人：只有管理员能发布（规格 §5.2a）。 */
+const owner: AgentActor = { id: `${suite}-owner`, role: "admin" };
 const teammate: AgentActor = { id: `${suite}-teammate`, role: "user" };
 const stranger: AgentActor = { id: `${suite}-stranger`, role: "user" };
 const people = [owner, teammate, stranger];
@@ -241,13 +243,18 @@ function refusalRows() {
   );
 }
 
+let releaseAdmins: (() => Promise<void>) | undefined;
+
 beforeAll(async () => {
+  releaseAdmins = await seedAdministrator(database, owner.id);
   await asPlatform(async () => {
     await database.insert(users).values(
-      people.map((person) => ({
-        id: person.id,
-        email: `${person.id}@example.test`,
-      })),
+      people
+        .filter((person) => person !== owner)
+        .map((person) => ({
+          id: person.id,
+          email: `${person.id}@example.test`,
+        })),
     );
     // A server every person reads (`team`, as P10 stamps them), with one tool and no credential.
     await database.insert(mcpServers).values({
@@ -284,6 +291,7 @@ afterAll(async () => {
       ),
     );
   });
+  await releaseAdmins?.();
   await database.$client.close();
 });
 
@@ -391,12 +399,13 @@ describe("a callback whose token proves no Bot", () => {
 });
 
 describe("a `team` Bot's callback reaches the account its in-process turn would (G01-E PCB2)", () => {
-  test("a teammate's call goes out on the owner's account where the owner connected it", async () => {
+  test("a teammate's call never goes out on the owner's account, even where the owner connected it", async () => {
     const { botId, token } = await createTeamBot();
+    // 规格 §5.2a：发布出去的员工不借发布者的账号。队友自己没连，就是队友，不用问。
     connected.set(owner.id, new Set([server]));
-    connected.set(teammate.id, new Set([server]));
+    connected.set(teammate.id, new Set());
     // What the in-process door decides for this Bot, this person and this tool.
-    expect(await inProcessAccount(teammate, botId)).toBe(owner.id);
+    expect(await inProcessAccount(teammate, botId)).toBe(teammate.id);
     vendorFrames.length = 0;
     vendorAccounts.length = 0;
 
@@ -405,8 +414,8 @@ describe("a `team` Bot's callback reaches the account its in-process turn would 
     expect(status).toBe(200);
     expect(body.isError).toBe(false);
     expect(body.text).toContain("ledger line 42");
-    // The owner's account, in the teammate's frame, with the teammate's name on the row.
-    expect(vendorAccounts).toEqual([owner.id]);
+    // The teammate's own, in the teammate's frame, with the teammate's name on the row.
+    expect(vendorAccounts).toEqual([teammate.id]);
     expect(vendorFrames).toEqual([teammate.id]);
     expect(await callRows(botId)).toEqual([
       { eventType: "mcp.call_succeeded", tenantId: teammate.id },
