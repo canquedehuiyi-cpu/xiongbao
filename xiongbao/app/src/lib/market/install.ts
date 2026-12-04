@@ -65,11 +65,19 @@ export async function applyInstall(
                 { method: "DELETE", fallback },
               );
       case "give":
-        return (agentId) =>
-          client(`/api/plugins/for/${enc(agentId)}/apps/${app}/give`, {
-            method: add ? "POST" : "DELETE",
+        return async (agentId) => {
+          const path = `/api/plugins/for/${enc(agentId)}/apps/${app}/give`;
+          if (add) return client(path, { method: "POST", fallback });
+          // 收回只动主人自己给的那些；管理员给的、批准给的留着，服务器照样答 200 `{revoked: []}`。
+          // 什么都没收回就是没拿掉，照实算作没成。
+          const revoked = await client<unknown>(path, "revoked", {
+            method: "DELETE",
             fallback,
           });
+          if (!Array.isArray(revoked) || revoked.length === 0)
+            throw new Error("这个应用不是你装上的，到员工装配页里改。");
+          return revoked;
+        };
       case "listed":
       case "admin":
         return async (agentId) => {
