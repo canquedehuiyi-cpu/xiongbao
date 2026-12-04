@@ -8,6 +8,7 @@ import { createAdminScope } from "../src/auth/admin-scope";
 import { type AppVariables, createRoleRepository } from "../src/auth/guards";
 import { createCredentialStore } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
+import { setEdition } from "../src/edition";
 import {
   agentProfiles,
   agents,
@@ -17,6 +18,7 @@ import {
   mcpTools,
   pluginGrants,
 } from "../src/db/schema";
+import { createAccountModeSwitch } from "../src/plugins/account-mode";
 import { asComposioBroker } from "../src/plugins/arcade-adapter";
 import type {
   ArcadeBroker,
@@ -50,8 +52,10 @@ const hex = randomUUID().slice(0, 8);
 const suite = `oab-${hex}`;
 const personA = `${suite}-a`;
 const personB = `${suite}-b`;
+/** 只用站点预置、自己没有加过的人。 */
+const personC = `${suite}-c`;
 const admin = `${suite}-admin`;
-const people = [personA, personB];
+const people = [personA, personB, personC];
 const botA = `${suite}-bot-a`;
 const botB = `${suite}-bot-b`;
 
@@ -61,9 +65,19 @@ const PRESET = `oab_${hex}_preset`;
 const REMOVED = `oab_${hex}_removed`;
 const LEGACY = `oab_${hex}_legacy`;
 const OFF = `oab_${hex}_off`;
+/** 站点那份配置是 key，目录却答 OAuth。 */
+const KEYED = `oab_${hex}_keyed`;
+/** 成员先加成自己的，管理员后加成预置。 */
+const KEPT = `oab_${hex}_kept`;
+const SWITCHED = `oab_${hex}_switched`;
+const ADMIN_OWN = `oab_${hex}_adminown`;
+const PERSONAL = `oab_${hex}_personal`;
 /** Arcade 目录里的两个应用，同一个认证提供商（Google）。 */
 const ARCADE_GMAIL = `Oab${hex}Gmail`;
 const ARCADE_CALENDAR = `Oab${hex}Calendar`;
+/** 同一个提供商：成员自己加的是 Drive，管理员的预置是 Docs。 */
+const ARCADE_DRIVE = `Oab${hex}Drive`;
+const ARCADE_DOCS = `Oab${hex}Docs`;
 
 const PRESET_EXISTS = "站点已经提供了这个应用，直接装给员工就行。";
 const OWNER_APPS_OFF = "管理员关掉了你自己添加和安装应用。";
@@ -82,10 +96,23 @@ const directoryEntry = (slug: string): BrokerApp => ({
 const vendor: string[] = [];
 /** 站点在厂商那边已有认证配置的工具包。 */
 const configs = new Set<string>();
+/** 已有的那份配置建的时候是哪种认证方式（没记的答 null）。 */
+const schemes = new Map<string, string>();
 const composio = {
   listApps: async () => {
     vendor.push("listApps");
-    return [GMAIL, PRESET, REMOVED, LEGACY, OFF].map(directoryEntry);
+    return [
+      GMAIL,
+      PRESET,
+      REMOVED,
+      LEGACY,
+      OFF,
+      KEYED,
+      KEPT,
+      SWITCHED,
+      ADMIN_OWN,
+      PERSONAL,
+    ].map(directoryEntry);
   },
   ensureAuthConfig: async ({ toolkit }: { toolkit: string }) => {
     if (configs.has(toolkit)) {
@@ -96,6 +123,7 @@ const composio = {
     vendor.push(`ensureAuthConfig:${toolkit}:created`);
     return "created";
   },
+  standingScheme: async (toolkit: string) => schemes.get(toolkit) ?? null,
   deleteAuthConfig: async (toolkit: string) => {
     vendor.push(`deleteAuthConfig:${toolkit}`);
   },
@@ -116,7 +144,10 @@ const arcade: ArcadeBroker = {
   },
   grantsFor: async () => [],
   authProviderOf: async () => "google",
-  listApps: async () => [ARCADE_GMAIL, ARCADE_CALENDAR].map(directoryEntry),
+  listApps: async () =>
+    [ARCADE_GMAIL, ARCADE_CALENDAR, ARCADE_DRIVE, ARCADE_DOCS].map(
+      directoryEntry,
+    ),
   ensureAuthConfig: async () => "not-needed",
   deleteAuthConfig: async (toolkit) => {
     arcadeVendor.push(`deleteAuthConfig:${toolkit}`);
@@ -162,6 +193,12 @@ const arcadeStore = createPluginStore({
 const adminScope = createAdminScope({
   roleRepository: createRoleRepository(database),
 });
+const accountModes = createAccountModeSwitch({
+  store: composioStore,
+  teamRules: undefined,
+  deploymentId: `dep-${suite}`,
+  audit: createAuditStore(database),
+});
 
 /** 以 `actorId` 登录的插件接口，会话自己带着角色。 */
 function routesFor(actorId: string, provider: "composio" | "arcade") {
@@ -186,6 +223,7 @@ function routesFor(actorId: string, provider: "composio" | "arcade") {
           undefined,
           { broker: composio },
           adminScope,
+          accountModes,
         )
       : createPluginRoutes(
           arcadeStore,
@@ -603,5 +641,208 @@ describe("the caller's own platform row answers for their app", () => {
     expect((await rowsAt(`composio://${LEGACY}`)).map((row) => row.id)).toEqual(
       [`composio-${LEGACY}`],
     );
+  });
+});
+
+describe("a member's own row on an app the site already has a config for", () => {
+  test("records the scheme the standing config was made with, not the directory's", async () => {
+    // 站点那份配置早就有了（谁加的、那些行还在不在都不知道），建的时候是 key；目录现在答 OAuth。
+    configs.add(KEYED);
+    schemes.set(KEYED, "API_KEY");
+    const ofB = await add(personB, KEYED);
+    const [row] = await asPlatform(() =>
+      database
+        .select({ authScheme: mcpServers.authScheme })
+        .from(mcpServers)
+        .where(eq(mcpServers.id, ofB)),
+    );
+    expect(row?.authScheme).toBe("API_KEY");
+  });
+});
+
+/** 以 `person` 的员工调他自己平台行上的一个动作，答厂商被问到的那一次。 */
+async function callAs(person: string, bot: string, ref: string) {
+  sent.length = 0;
+  const called = await runAsTenant(person, () =>
+    composioStore.callTool({ ref, args: {}, botId: bot, actorId: person }),
+  );
+  return { isError: called.isError, sent: [...sent] };
+}
+
+/** 管理员把一个工具包加成站点预置，答预置行的编号。 */
+async function addPreset(
+  slug: string,
+  provider: "composio" | "arcade" = "composio",
+) {
+  const added = await answer(
+    await request(
+      admin,
+      "POST",
+      "/composio/apps",
+      { slug, target: "preset" },
+      provider,
+    ),
+  );
+  expect(added.status).toBe(201);
+  return (added.body as { server: { id: string } }).server.id;
+}
+
+describe("a preset added after a member's own row", () => {
+  test("removing the preset keeps the member's connection and the site config", async () => {
+    const ofA = await add(personA, KEPT);
+    const preset = await addPreset(KEPT);
+    expect(preset.startsWith("own-")).toBeFalse();
+    await connect(personA, KEPT);
+    await connect(personC, KEPT);
+    await grantAction(personA, botA, ofA, "KEPT_FETCH");
+
+    vendor.length = 0;
+    const removed = await request(admin, "DELETE", `/servers/${preset}`);
+    expect(removed.status).toBe(200);
+    // 不向管理员说出还有谁在用。
+    expect(JSON.stringify(await removed.json())).not.toContain(personA);
+
+    // 只撤了只用预置的 C；A 的本人行还指着这个应用，站点的认证配置留着。
+    expect(vendor).toEqual([`revoke:${personC}:${KEPT}`]);
+    expect(await connectedTo(KEPT)).toEqual([personA]);
+    expect((await rowsAt(`composio://${KEPT}`)).map((row) => row.id)).toEqual([
+      ofA,
+    ]);
+
+    // A 照常调用，用的是他自己的账号。
+    expect(await callAs(personA, botA, `${ofA}/KEPT_FETCH`)).toEqual({
+      isError: false,
+      sent: [
+        { url: `composio://${KEPT}`, actorId: personA, tool: "KEPT_FETCH" },
+      ],
+    });
+  });
+
+  test("switching the preset to the shared account keeps the member's connection", async () => {
+    const ofA = await add(personA, SWITCHED);
+    const preset = await addPreset(SWITCHED);
+    await connect(personA, SWITCHED);
+    await connect(personC, SWITCHED);
+    await grantAction(personA, botA, ofA, "SWITCHED_FETCH");
+
+    vendor.length = 0;
+    const switched = await answer(
+      await request(admin, "PUT", `/servers/${preset}/account-mode`, {
+        mode: "shared",
+        confirm: true,
+      }),
+    );
+    expect(switched.status).toBe(200);
+    expect(JSON.stringify(switched.body)).not.toContain(personA);
+    expect(vendor).toEqual([`revoke:${personC}:${SWITCHED}`]);
+    expect(await connectedTo(SWITCHED)).toEqual([personA]);
+    expect(vendor).not.toContain(`deleteAuthConfig:${SWITCHED}`);
+
+    expect(await callAs(personA, botA, `${ofA}/SWITCHED_FETCH`)).toEqual({
+      isError: false,
+      sent: [
+        {
+          url: `composio://${SWITCHED}`,
+          actorId: personA,
+          tool: "SWITCHED_FETCH",
+        },
+      ],
+    });
+  });
+
+  test("an own row on another app of the same provider keeps the vendor connection", async () => {
+    // B 自己加了 Drive；管理员的预置是 Docs，同一个 Google 提供商。
+    await add(personB, ARCADE_DRIVE, "arcade");
+    const preset = await addPreset(ARCADE_DOCS, "arcade");
+    await connect(personB, ARCADE_DRIVE, "arcade");
+    await connect(personB, ARCADE_DOCS, "arcade");
+    await connect(personC, ARCADE_DOCS, "arcade");
+
+    arcadeVendor.length = 0;
+    expect(
+      (
+        await request(
+          admin,
+          "DELETE",
+          `/servers/${preset}`,
+          undefined,
+          "arcade",
+        )
+      ).status,
+    ).toBe(200);
+    // 厂商那边只撤了一次（C 的）：撤 B 的会连他 Drive 的 Google 连接一起断。没有人的本人行指着 Docs，
+    // 站点的配置照常删。
+    expect(arcadeVendor).toEqual([
+      `revoke:${ARCADE_DOCS}`,
+      `deleteAuthConfig:${ARCADE_DOCS}`,
+    ]);
+    expect(await connectedTo(ARCADE_DOCS)).toEqual([]);
+    expect(await connectedTo(ARCADE_DRIVE)).toEqual([personB]);
+  });
+});
+
+describe("account mode on an own row", () => {
+  test("another person's own row is not found", async () => {
+    const ofA = await add(personA, GMAIL);
+    const notFound = { error: "找不到这个应用。" };
+    expect(
+      await answer(
+        await request(admin, "PUT", `/servers/${ofA}/account-mode`, {
+          mode: "shared",
+          confirm: true,
+        }),
+      ),
+    ).toEqual({ status: 404, body: notFound });
+    expect(
+      await answer(
+        await request(admin, "GET", `/servers/${ofA}/account-mode?mode=shared`),
+      ),
+    ).toEqual({ status: 404, body: notFound });
+  });
+
+  test("the admin's own row is refused and the preset of the same app is untouched", async () => {
+    const own = await add(admin, ADMIN_OWN);
+    expect(own.startsWith("own-")).toBeTrue();
+    const preset = await addPreset(ADMIN_OWN);
+    const modeOf = async () =>
+      (
+        await asPlatform(() =>
+          database
+            .select({ accountMode: mcpServers.accountMode })
+            .from(mcpServers)
+            .where(eq(mcpServers.id, preset)),
+        )
+      )[0]?.accountMode;
+    const before = await modeOf();
+
+    const refused = await answer(
+      await request(admin, "PUT", `/servers/${own}/account-mode`, {
+        mode: "shared",
+        confirm: true,
+      }),
+    );
+    expect(refused).toEqual({
+      status: 400,
+      body: {
+        error: "这是你自己连接的应用，一直用你自己的账号，没有账号模式可切换。",
+      },
+    });
+    expect(await modeOf()).toBe(before);
+    expect(await modeOf()).not.toBe("shared");
+  });
+});
+
+describe("the personal edition", () => {
+  test("adding without saying where still writes a site row", async () => {
+    setEdition("personal");
+    try {
+      const id = await add(admin, PERSONAL);
+      expect(id.startsWith("own-")).toBeFalse();
+      expect(
+        (await rowsAt(`composio://${PERSONAL}`)).map((row) => row.tenantId),
+      ).toEqual(["team"]);
+    } finally {
+      setEdition("team");
+    }
   });
 });

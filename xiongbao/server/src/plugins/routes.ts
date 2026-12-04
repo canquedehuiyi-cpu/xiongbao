@@ -3506,6 +3506,9 @@ export function createPluginRoutes(
         bots: mode === "shared" ? await sharedBotsOf(context, serverId) : [],
       });
     } catch (error) {
+      // 别人的本人行：和读不到的应用一样答找不到。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
       if (error instanceof AccountModeRefusedError)
         return context.json({ error: error.message }, 400);
       throw error;
@@ -3537,6 +3540,9 @@ export function createPluginRoutes(
         confirm: body?.confirm === true,
       });
     } catch (error) {
+      // 别人的本人行：和读不到的应用一样答找不到。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
       if (error instanceof AccountModeRefusedError)
         return context.json({ error: error.message }, 400);
       const refusal = personRefusal(

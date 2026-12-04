@@ -2981,6 +2981,12 @@ describe("what a vendor failure becomes on its way out of the seam", () => {
         "Creating the config failed with nothing said. An administrator pressed Add; the app is not enabled, and what to check is the key.",
     },
     {
+      method: "standingScheme",
+      kind: "an outage",
+      because:
+        "Reading what the standing config was made as did not answer. A person was adding an app of their own, nothing has been written yet, and the vendor's own bare message is all there is to say; the key and the status page are the whole of the advice.",
+    },
+    {
       method: "authorize",
       kind: "an outage",
       because:
@@ -3069,6 +3075,12 @@ describe("what a vendor failure becomes on its way out of the seam", () => {
         authConfigs: { list: async () => ({ items: [OURS] }), delete: raise },
       }),
       ask: ({ broker }) => broker.deleteAuthConfig("linear"),
+    },
+    {
+      method: "standingScheme",
+      vendor: (raise) => ({ authConfigs: { list: raise } }),
+      ask: ({ broker }) =>
+        broker.standingScheme?.("linear") ?? Promise.resolve(null),
     },
     {
       method: "authorize",
@@ -8196,4 +8208,56 @@ describe("taking back the one account a verification just made", () => {
       expect(deleted).toEqual([["ca_new", { revoke_on_delete: true }]]);
     });
   }
+});
+
+/**
+ * 站点已有的那份配置当初建成了什么认证方式（`standingScheme`）。成员把平台应用加成自己的一行时，
+ * 记着这件事的行多半是别人的、他读不到，所以问配置本身。只认这个部署自己的配置，启用着的优先。
+ */
+describe("the scheme this deployment's standing config was created as", () => {
+  test("is read off this deployment's own config, the enabled one first, and nobody else's", async () => {
+    const { broker } = buildComposioClient(
+      fakeVendor({
+        authConfigs: {
+          list: async () => ({
+            items: [
+              // 运营者在后台手建的，不是这个部署的。
+              {
+                id: "ac_0",
+                name: "Linear",
+                status: "ENABLED",
+                authScheme: "OAUTH2",
+              },
+              {
+                id: "ac_1",
+                name: `Linear (${OLD_PRODUCT})`,
+                status: "DISABLED",
+                authScheme: "BEARER_TOKEN",
+              },
+              {
+                id: "ac_2",
+                name: `Linear (${OLD_PRODUCT})`,
+                status: "ENABLED",
+                authScheme: "API_KEY",
+              },
+            ],
+          }),
+        },
+      }),
+    );
+    expect(await broker.standingScheme?.("linear")).toBe("API_KEY");
+  });
+
+  test("is null where this deployment holds no config, or none says what it was made as", async () => {
+    const answering = (items: unknown[]) =>
+      buildComposioClient(
+        fakeVendor({ authConfigs: { list: async () => ({ items }) } }),
+      ).broker;
+    expect(await answering([]).standingScheme?.("linear")).toBeNull();
+    expect(
+      await answering([
+        { id: "ac_1", name: `Linear (${OLD_PRODUCT})`, status: "ENABLED" },
+      ]).standingScheme?.("linear"),
+    ).toBeNull();
+  });
 });

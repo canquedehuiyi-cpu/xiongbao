@@ -10,6 +10,7 @@ import {
   isNull,
   like,
   ne,
+  notInArray,
   or,
   sql,
 } from "drizzle-orm";
@@ -2365,6 +2366,110 @@ export function createPluginStore(options: PluginStoreOptions) {
         return "provider";
     }
     return null;
+  }
+
+  /**
+   * 删站点预置、或把它切成共用账号时，还有谁的本人行在用这个应用的连接（规格 §5.3a）。
+   *
+   * 本人行可以先于预置存在（成员先加了自己的，管理员后加了预置），两边用的是同一个连接（按「应用 + 人」记）。
+   * 所以清扫预置时：
+   * - `app`：本人行就是这个应用的人。他的本人行还在用这个连接：连接行、账号行和厂商那边的连接都留着。
+   * - `provider`（只有 Arcade）：本人行是另一个应用、但和这个是同一个认证提供商的人。厂商按「人 + 提供商」存
+   *   连接，撤这个会连他本人行的那个一起断，所以厂商那边不撤，只删这个应用在本地的连接行。问不出提供商的当作
+   *   同一个，留着：多留一个连接，好过弄断他在用的应用。
+   *
+   * 读的是每个人的本人行，所以调用方先过 `requireServerWriter`，再在 {@link reachEveryPersonOn} 的帧里调。
+   * 答案只用来决定留谁，不返回给管理员。`people` 是这次清扫要处理的人，只为他们问提供商。
+   */
+  async function ownersStillUsing(
+    toolkit: string,
+    people: string[],
+  ): Promise<{ app: Set<string>; provider: Set<string> }> {
+    const rows = await database
+      .select({ tenantId: mcpServers.tenantId, url: mcpServers.url })
+      .from(mcpServers)
+      .where(like(mcpServers.id, "own-%"));
+    const app = new Set<string>();
+    const elsewhere = new Map<string, Set<string>>();
+    for (const row of rows) {
+      const theirs = appOf(row.url);
+      if (theirs === null) continue;
+      if (theirs === toolkit) app.add(row.tenantId);
+      else
+        elsewhere.set(
+          row.tenantId,
+          (elsewhere.get(row.tenantId) ?? new Set()).add(theirs),
+        );
+    }
+    const provider = new Set<string>();
+    const authProviderOf = broker?.authProviderOf?.bind(broker);
+    const candidates = [...new Set(people)]
+      .filter((person) => !app.has(person) && elsewhere.has(person))
+      .sort();
+    if (!authProviderOf || candidates.length === 0) return { app, provider };
+
+    // `undefined` 是没问出来（超时、厂商出错），`null` 是厂商说没有提供商。每个应用只问一次。
+    const asked = new Map<string, Promise<string | null | undefined>>();
+    const providerOf = (name: string) => {
+      const known = asked.get(name);
+      if (known) return known;
+      const answer = withVendorDeadline(() => authProviderOf(name)).catch(
+        () => undefined,
+      );
+      asked.set(name, answer);
+      return answer;
+    };
+    const ours = await providerOf(toolkit);
+    if (ours === null) return { app, provider };
+    for (const person of candidates) {
+      for (const other of [...(elsewhere.get(person) ?? [])].sort()) {
+        const theirs = await providerOf(other);
+        if (
+          ours === undefined ||
+          theirs === undefined ||
+          (theirs !== null && theirs.toLowerCase() === ours.toLowerCase())
+        ) {
+          provider.add(person);
+          break;
+        }
+      }
+    }
+    return { app, provider };
+  }
+
+  /**
+   * 只在本地结束一个人在一个应用上的连接：连接行、账号行删掉，记一条审计，厂商那边不问。给
+   * {@link ownersStillUsing} 答 `provider` 的人用：厂商那边的连接他本人行的应用还在用。
+   */
+  async function forgetConnectionHere(input: {
+    toolkit: string;
+    userId: string;
+    by: string;
+    reason: "mode_switched";
+  }): Promise<void> {
+    const [deleted] = await database
+      .delete(composioConnections)
+      .where(
+        and(
+          eq(composioConnections.toolkit, input.toolkit),
+          eq(composioConnections.userId, input.userId),
+        ),
+      )
+      .returning({ toolkit: composioConnections.toolkit });
+    await accounts.forget({ toolkit: input.toolkit, userId: input.userId });
+    if (!deleted) return;
+    await recordAuditEvent(auditStore, {
+      eventType: "mcp.account_disconnected",
+      targetType: "mcp_server",
+      targetId: input.toolkit,
+      payload: {
+        actor: input.by,
+        server: input.toolkit,
+        owner: input.userId,
+        reason: input.reason,
+        vendorRevocationRequested: false,
+      },
+    });
   }
 
   /**
@@ -5775,9 +5880,18 @@ export function createPluginStore(options: PluginStoreOptions) {
        * were made against is gone from Composio — that is why one had to be created — so the new
        * scheme is the only true thing to record about the app.
        */
+      /*
+       * 没有记下的、配置又是现成的：问配置本身建成了什么（{@link ComposioBroker.standingScheme}）。加给自己时
+       * 这是常态：站点那份配置多半是别人先加时建的，记着它的那一行只有他读得到；本人删掉自己的行也不删配置，
+       * 配置可以比所有行都活得久。问不出来才退回目录的答案。
+       */
+      const standing =
+        configured === "standing" && recorded === null
+          ? ((await broker.standingScheme?.(input.slug)) ?? null)
+          : null;
       const scheme =
         configured === "standing"
-          ? (recorded ?? schemeFor(input.connection))
+          ? (recorded ?? standing ?? schemeFor(input.connection))
           : schemeFor(input.connection);
 
       /*
@@ -6330,20 +6444,39 @@ export function createPluginStore(options: PluginStoreOptions) {
             .where(and(eq(composioConnections.toolkit, toolkit), mine))
             .orderBy(asc(composioConnections.userId)),
         );
-        const people = withConnection;
-        /*
-         * 连接行已经没了、账号表里还记着账号的人（见 `accountsWithoutConnection`）：只撤他的第二个账号。
-         * 他名字下在这个应用上没有连接，撤他的名字撤的是他在同一认证提供商下别的应用的连接（Arcade 按
-         * 提供商存连接）——那是他正在用的，与这次移除无关。所以不撤名字、不接兄弟级联；只有真撤掉了
-         * 第二个账号才记审计。没有第二个账号的人什么都不做，账号行随下面的 `forgetApp` 一起删掉。
-         */
-        const accountsOnly = askVendor
+        const withoutConnection = askVendor
           ? await reach(() =>
               accountsWithoutConnection(
                 ownRow ? { toolkit, userId: me } : { toolkit },
               ),
             )
           : [];
+        /*
+         * 删的是站点的行时，本人行还在用这个连接的人留下（{@link ownersStillUsing}）：`app` 的人什么都不碰，
+         * `provider` 的人厂商那边不撤、只删本地的连接行。在平台帧里数，只用来决定留谁。删本人自己的行不用数。
+         */
+        const owners = ownRow
+          ? { app: new Set<string>(), provider: new Set<string>() }
+          : await reach(() =>
+              ownersStillUsing(toolkit, [
+                ...withConnection.map((person) => person.userId),
+                ...withoutConnection.map((held) => held.userId),
+              ]),
+            );
+        const stillOwned = [...owners.app].sort();
+        const people = withConnection.filter(
+          (person) => !owners.app.has(person.userId),
+        );
+        /*
+         * 连接行已经没了、账号表里还记着账号的人（见 `accountsWithoutConnection`）：只撤他的第二个账号。
+         * 他名字下在这个应用上没有连接，撤他的名字撤的是他在同一认证提供商下别的应用的连接（Arcade 按
+         * 提供商存连接）——那是他正在用的，与这次移除无关。所以不撤名字、不接兄弟级联；只有真撤掉了
+         * 第二个账号才记审计。没有第二个账号的人什么都不做，账号行随下面的 `forgetApp` 一起删掉。
+         */
+        const accountsOnly = withoutConnection.filter(
+          (held) =>
+            !owners.app.has(held.userId) && !owners.provider.has(held.userId),
+        );
         const furtherEnded = new Set<string>();
         for (const held of accountsOnly) {
           const ids = await reach(() =>
@@ -6377,14 +6510,16 @@ export function createPluginStore(options: PluginStoreOptions) {
          */
         const vendorRevocationRequested = new Map<string, boolean>();
         for (const connection of connected) {
+          const vendorToo =
+            askVendor && !owners.provider.has(connection.userId);
           vendorRevocationRequested.set(
             connection.userId,
-            broker && askVendor
+            broker && vendorToo
               ? await broker.revoke({ userId: connection.userId, toolkit })
               : false,
           );
           // 每个人在这个应用上的另一个账号也一并撤掉；团队身份没有另一个账号。
-          if (askVendor && connection.userId !== teamIdentity) {
+          if (vendorToo && connection.userId !== teamIdentity) {
             await revokeFurtherAccounts(
               toolkit,
               connection.userId,
@@ -6398,12 +6533,20 @@ export function createPluginStore(options: PluginStoreOptions) {
         await reach(() =>
           database
             .delete(composioConnections)
-            .where(and(eq(composioConnections.toolkit, toolkit), mine)),
+            .where(
+              and(
+                eq(composioConnections.toolkit, toolkit),
+                mine,
+                stillOwned.length > 0
+                  ? notInArray(composioConnections.userId, stillOwned)
+                  : undefined,
+              ),
+            ),
         );
         await reach(() =>
           ownRow
             ? accounts.forget({ toolkit, userId: me })
-            : accounts.forgetApp(toolkit),
+            : accounts.forgetApp(toolkit, stillOwned),
         );
 
         /*
@@ -6492,8 +6635,10 @@ export function createPluginStore(options: PluginStoreOptions) {
         }
 
         // Last of all, for the reason above, and skipped entirely on a deployment with no
-        // broker to have made one. 本人的行不删：那份配置是站点的，别人的行也指着它。
-        if (broker && !ownRow) await broker.deleteAuthConfig(toolkit);
+        // broker to have made one. 本人的行不删：那份配置是站点的，别人的行也指着它。还有人的本人行
+        // 指着这个应用时，删站点的行也不删它：那些本人行还要用它连接。
+        if (broker && !ownRow && stillOwned.length === 0)
+          await broker.deleteAuthConfig(toolkit);
       }
 
       // Every Bot's grants and the row together, as one step; for a team server across every person
@@ -11297,20 +11442,40 @@ export function createPluginStore(options: PluginStoreOptions) {
             .where(eq(mcpServers.id, app.id))
         : [];
       return reachEveryPersonOn(row?.tenantId === TEAM_TENANT, async () => {
-        const people = await database
+        const connected = await database
           .select({ userId: composioConnections.userId })
           .from(composioConnections)
           .where(eq(composioConnections.toolkit, input.toolkit))
           .orderBy(asc(composioConnections.userId));
+        const withoutConnection = await accountsWithoutConnection({
+          toolkit: input.toolkit,
+        });
+        /*
+         * 本人行还在用这个连接的人留下，与删预置同一个理由（{@link ownersStillUsing}）：`app` 的人什么都不碰，
+         * `provider` 的人厂商那边不撤、只删本地的连接行。在这道门里数，不返回给管理员。
+         */
+        const owners = await ownersStillUsing(input.toolkit, [
+          ...connected.map((person) => person.userId),
+          ...withoutConnection.map((held) => held.userId),
+        ]);
+        const people = connected.filter(
+          (person) => !owners.app.has(person.userId),
+        );
         const failures: { account: string; error: string }[] = [];
         let revoked = 0;
         /*
          * 连接行已经没了、账号表里还记着账号的人：只撤他的第二个账号，与移除应用同一个理由（见
          * `removeServer`）——撤他的名字会撤掉他在同一认证提供商下别的应用正在用的连接。不接兄弟级联。
          */
-        for (const held of await accountsWithoutConnection({
-          toolkit: input.toolkit,
-        })) {
+        for (const held of withoutConnection) {
+          if (owners.app.has(held.userId)) continue;
+          if (owners.provider.has(held.userId)) {
+            await accounts.forget({
+              toolkit: input.toolkit,
+              userId: held.userId,
+            });
+            continue;
+          }
           try {
             const ids = await accounts.furtherIds({
               toolkit: input.toolkit,
@@ -11352,6 +11517,16 @@ export function createPluginStore(options: PluginStoreOptions) {
         }
         for (const person of people) {
           try {
+            if (owners.provider.has(person.userId)) {
+              await forgetConnectionHere({
+                toolkit: input.toolkit,
+                userId: person.userId,
+                by: input.by,
+                reason: "mode_switched",
+              });
+              revoked += 1;
+              continue;
+            }
             const { vendorRevocationRequested } = await this.disconnectBrokered(
               {
                 toolkit: input.toolkit,
