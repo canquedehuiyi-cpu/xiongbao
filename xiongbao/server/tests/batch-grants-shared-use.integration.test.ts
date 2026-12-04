@@ -22,6 +22,7 @@ import {
   mcpServers,
   mcpTools,
   pluginGrants,
+  responsibilities,
   teamBotPublications,
   users,
 } from "../src/db/schema";
@@ -45,8 +46,9 @@ import { bindTestRoleWriter } from "./support/role-writer";
  * - 管理员保存一个 Shared 应用的动作：没有批准时记下员工此刻的开放范围；送来了批准就记送来的；读不懂的批准
  *   整次拒绝、什么都不写；管理员之前的批准不被这次保存放宽或改写。不是 Shared 的应用不记批准。
  * - 主人自助安装（D08 上架的应用）一个规则让主人决定的 Shared 应用：设下主人的受众，和 `/give` 一样。
- * - 成员自助安装一个已上架、规则只让管理员决定的 Shared 应用：上架就是管理员同意，记为管理员的批准（归在
- *   上架的人名下），范围是员工此刻的开放范围，已有更宽的批准就沿用；未上架时照旧 403，什么都不写。
+ * - 成员自助安装一个已上架、规则只让管理员决定的 Shared 应用：上架就是管理员同意，记为管理员的批准（批准人
+ *   记装的成员，上架的人进轨迹），范围是员工此刻的开放范围但不新放行外部输入，已有更宽的批准就沿用；未上架
+ *   时照旧 403，什么都不写。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);
@@ -452,7 +454,8 @@ describe("saving several of a Shared app's actions at once records who may use t
         remove: [],
       });
       expect(response.status).toBe(200);
-      // 上架就是管理员的决定：记为管理员的批准，归在上架的人名下，范围正是员工此刻的开放范围。
+      // 上架就是管理员的决定：记为管理员的批准，范围正是员工此刻的开放范围；批准人记装的成员（用户 id），
+      // 上架的人只进轨迹。
       expect(
         (await approvalsOf(BOT)).map((row) => ({
           tenantId: row.tenantId,
@@ -467,7 +470,7 @@ describe("saving several of a Shared app's actions at once records who may use t
           audience: "owner",
           outsideInput: false,
           approvedAs: "admin",
-          approvedBy: ADMIN,
+          approvedBy: OWNER,
         },
       ]);
       expect(await stateFor(OWNER, BOT)).toBe("ready");
@@ -521,6 +524,48 @@ describe("saving several of a Shared app's actions at once records who may use t
       expect(await stateFor(OWNER, BOT)).toBe("ready");
     } finally {
       await listed(TEAM_APP, false);
+    }
+  });
+
+  test("a member's listed install never newly allows outside input, even for a Bot an email drives", async () => {
+    await adminKeepsTheDecision();
+    const goal = id("mailgoal");
+    await runAsTenant(OWNER, () =>
+      database.insert(responsibilities).values({
+        id: goal,
+        ownerUserId: OWNER,
+        agentId: BOT,
+        title: "x",
+        instruction: "x",
+        channelId: id("ch"),
+        threadId: id("th"),
+        successCriteria: "x",
+        subscriptions: [{ source: "email", eventType: "*" }] as never,
+      }),
+    );
+    await listed(TEAM_APP, true);
+    try {
+      const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "LIST")],
+        remove: [],
+      });
+      expect(response.status).toBe(200);
+      // 上架是管理员没看过这位员工就做的笼统决定：只放行人，邮件驾驶团队账号仍要管理员批准。
+      expect(
+        (await approvalsOf(BOT)).map((row) => [
+          row.audience,
+          row.outsideInput,
+          row.approvedAs,
+        ]),
+      ).toEqual([["owner", false, "admin"]]);
+      expect(await stateFor(OWNER, BOT)).toBe("ready");
+      expect(await gateFor(OWNER, BOT)).toEqual({ allowed: true });
+      expect(await gateFor(OWNER, BOT, true)).not.toEqual({ allowed: true });
+    } finally {
+      await listed(TEAM_APP, false);
+      await asPlatform(() =>
+        database.delete(responsibilities).where(eq(responsibilities.id, goal)),
+      );
     }
   });
 

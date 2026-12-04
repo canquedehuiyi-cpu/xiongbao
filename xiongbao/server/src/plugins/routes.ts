@@ -4390,8 +4390,8 @@ export function createPluginRoutes(
     agentId: string,
     decided: { appId: string; approval: SharedUseApproval },
     /**
-     * 这份批准来自上架（成员自助安装已上架的应用）时，上架的那位管理员（`listed_by`，照上架行原样）：批准记在
-     * 他名下，轨迹的行动人仍是这次请求的人，行里另写 `listedBy`。
+     * 这份批准来自上架（成员自助安装已上架的应用）时，上架行的 `listed_by`（照原样）：只写进轨迹的行，批准人
+     * 仍是这次请求的人（用户 id，和别处的批准一样）。
      */
     listedBy?: string,
   ) => {
@@ -4399,7 +4399,7 @@ export function createPluginRoutes(
       botId: agentId,
       serverId: decided.appId,
       approval: decided.approval,
-      by: listedBy ?? actorId,
+      by: actorId,
     });
     await shared.audience.record({
       eventType: "shared_use.approved",
@@ -4421,11 +4421,15 @@ export function createPluginRoutes(
    * 已有的批准（管理员或主人定的，`approvalFor` 只认仍有效的）覆盖员工此刻的开放范围（`exposureOf`）就沿用，
    * `write` 为假；否则是旧批准与此刻开放范围的并集（`unionOf`，每一维取更宽的，从不收窄；旧的允许了外部输入
    * 就仍允许），`write` 为真。只读不写，所以调用方可以先问完所有检查再写。在员工主人的帧里。
+   *
+   * `peopleOnly`：决定只放行人、不新放行外部输入（上架是管理员没看过这位员工就做的笼统决定）。此刻的开放范围
+   * 按不含外部输入算；旧批准允许了外部输入时并集照样保留，从不收窄。
    */
   const sharedUseCovering = async (
     shared: NonNullable<typeof sharedUse>,
     botId: string,
     serverId: string,
+    options: { peopleOnly?: boolean } = {},
   ): Promise<{
     appId: string;
     approval: SharedUseApproval;
@@ -4433,7 +4437,10 @@ export function createPluginRoutes(
   }> => {
     const appId = await shared.store.appIdOf(serverId);
     const existing = await shared.store.approvalFor(botId, appId);
-    const needed = exposureOf(await shared.store.botFacts(botId));
+    const exposure = exposureOf(await shared.store.botFacts(botId));
+    const needed = options.peopleOnly
+      ? { ...exposure, outsideInput: false }
+      : exposure;
     const kept = existing !== null && covers(existing, needed);
     const approval = kept
       ? existing
@@ -4475,9 +4482,10 @@ export function createPluginRoutes(
    * before anything is written. An owner's self-service install (a listed app, `enablementDecision`)
    * sets the owner's audience where the admin lets owners decide ({@link approveOwnersSharedUse}),
    * as `/give` does; where the admin keeps the decision, the listing was that decision, so the install
-   * records an admin's approval covering the Bot's exposure now ({@link sharedUseCovering}), in the
-   * name of whoever listed the app. A Bot with no owner has nowhere to record either, and its calls
-   * stay refused.
+   * records an admin's approval covering the people the Bot is open to now ({@link sharedUseCovering}),
+   * never newly admitting outside input, recorded by the installing member with the listing's
+   * `listed_by` on the trail. A Bot with no owner has nowhere to record either, and its calls stay
+   * refused.
    *
    * On the personal edition an action turned off is asked {@link personalRevokeRefusalFor} first, as
    * `DELETE /grants` asks it (X4): a Bot the personal defaults keep whole holds every action of every
@@ -4620,7 +4628,9 @@ export function createPluginRoutes(
         /*
          * 成员自助安装一个已上架、规则只让管理员决定的 Shared 应用（规格 5.6 第 4 条）：上架就是管理员同意成员的
          * 员工用团队账号，所以照批准申请那样（`sharedUseCovering`）记成管理员的批准，范围是员工此刻的开放范围，
-         * 已有更宽的就沿用；归在上架的那位管理员名下（上架行的 `listed_by`），读不到上架行时归这次请求的人。
+         * 已有更宽的就沿用。上架是管理员没看过这位员工就做的笼统决定，所以只放行人、不新放行外部输入（邮件、
+         * Webhook 驾驶团队账号仍要管理员批准；旧批准已允许的照样保留）。批准人记这次请求的成员（用户 id），
+         * 上架行的 `listed_by` 只进轨迹的行。
          * 规则让主人决定（`any`）的仍由下面的 `approveOwnersSharedUse` 设主人的受众。未上架的应用到不了这里：
          * `enablementDecision` 已经拒绝。在授予之前读好，写在授予之后，和管理员的保存一样。
          */
@@ -4630,11 +4640,12 @@ export function createPluginRoutes(
           server?.accountMode === "shared" &&
           server.ownerGrants !== "any"
             ? {
-                decided: await sharedUseCovering(sharedUse, agentId, app),
-                listedBy:
-                  (await store.listInstallListings()).find(
-                    (listing) => listing.kind === "mcp" && listing.ref === app,
-                  )?.listedBy ?? context.var.actor.id,
+                decided: await sharedUseCovering(sharedUse, agentId, app, {
+                  peopleOnly: true,
+                }),
+                listedBy: (await store.listInstallListings()).find(
+                  (listing) => listing.kind === "mcp" && listing.ref === app,
+                )?.listedBy,
               }
             : null;
 
