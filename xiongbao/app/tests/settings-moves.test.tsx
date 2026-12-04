@@ -860,6 +860,42 @@ test("U16 个人版的 /settings/plugins/* 去连接下面的同一页，目录�
   );
 });
 
+/** 编号就是解码一次以后的 key 的两行：应用页按编号找到它们，标题是行的名字。 */
+function rowNamed(id: string, title: string) {
+  return {
+    id,
+    title,
+    logo: null,
+    vendor: title,
+    url: "https://app.example/mcp",
+    summary: "",
+    docsUrl: "",
+    provenance: "first-party",
+    hasCredential: true,
+    toolsRefreshedAt: null,
+    lastError: null,
+    addedBy: "admin@example.com",
+    dynamicClient: false,
+    adminConnectOnly: false,
+    authScheme: null,
+    tools: [],
+    withdrawn: [],
+    accountMode: null,
+    sharedVendorConnected: false,
+    ownerGrants: "any",
+    ownerGrantsChosen: null,
+  };
+}
+const DECODED_KEY_PLUGINS = {
+  catalogue: [],
+  servers: [rowNamed("a/b", "斜杠应用"), rowNamed("日报", "日报应用")],
+  skills: [],
+  botsMayCallBack: true,
+  redirectUri: null,
+  composioConfigured: true,
+  provider: "composio",
+};
+
 test("key 含编码字符（%2F、中文）且带表外参数：key 只解码一次，参数原样带上", async () => {
   const chinese = encodeURIComponent("日报");
   expect(resolveMove(`/connections/a%2Fb`, { zzz: "1", code: "c" })).toBe(
@@ -875,23 +911,30 @@ test("key 含编码字符（%2F、中文）且带表外参数：key 只解码一
   const slash = await renderAt(
     "/connections/a%2Fb?zzz=1&code=c",
     "team-member",
+    { reads: { "/api/plugins": DECODED_KEY_PLUGINS } },
   );
   expect(slash.finalHref()).toBe(
     "/settings/connections/apps/a%2Fb?zzz=1&code=c",
   );
-  // 应用页拿到的 key 是解码一次的「a/b」：找不到这个应用时标题就是 key。
-  expect(slash.container.querySelector("h1")?.textContent).toBe("a/b");
+  // 应用页拿到的 key 是解码一次的「a/b」：按它找到编号「a/b」的那一行，标题是行的名字。
+  expect(slash.container.querySelector("h1")?.textContent).toBe("斜杠应用");
   cleanup();
   queryClient.clear();
 
   const named = await renderAt(
     `/admin/plugins/${chinese}?state=s&extra=%E4%B8%AD`,
     "team-admin",
+    {
+      reads: {
+        "/api/plugins": DECODED_KEY_PLUGINS,
+        "/api/plugins/access-requests": { requests: [] },
+      },
+    },
   ); // 路由把路径里的中文解开来存（`%2F` 这类保留字符不解），所以比的是解开后的样子。
   expect(named.finalHref()).toBe(
     "/settings/connections/apps/日报?state=s&extra=%E4%B8%AD#team-app",
   );
-  expect(named.container.querySelector("h1")?.textContent).toBe("日报");
+  expect(named.container.querySelector("h1")?.textContent).toBe("日报应用");
 }, 90000);
 
 describe("工具页、员工页：团队版管理员画，否则送回应用页（U06、U07）", () => {

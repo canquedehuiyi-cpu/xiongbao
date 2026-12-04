@@ -59,7 +59,7 @@ import {
   personalConnections,
   pluginsPageQueryOptions,
   pluginsProvider,
-  serverFor,
+  serverForViewer,
 } from "@/lib/plugins/queries";
 import { searchTextEntry } from "@/lib/search-text";
 import { shows, useSettingsAudience } from "@/lib/settings/audience";
@@ -348,8 +348,24 @@ function AppConnectionPage({
    * row `team:<catalogue key>`, while the catalogue and old links name the key, and a connection names
    * the row. Either finds the row; the catalogue entry is then looked up by the row's own app key.
    */
-  const server = serverFor(plugins.data?.servers, key);
-  const appKey = server ? appKeyOf(server) : key;
+  /*
+   * 团队版成员打开用站点账号的预置（`siteAccount`）：那一份只给管理员的员工用，他连不上它，也不该在这里
+   * 看到给它的「连接」。他已经加了自己的一份时，上半页读他自己那一行（`server`），连接状态是他自己的；
+   * 还没加时 `besideSitePreset`，下面画一句说明。管理员、普通预置照旧。见 `serverForViewer`。
+   */
+  const audience = useSettingsAudience();
+  const member =
+    audience.ready && audience.edition === "team" && !audience.isAdmin;
+  const { found, server, besideSitePreset } = serverForViewer(
+    plugins.data?.servers,
+    key,
+    member,
+  );
+  const appKey = found ? appKeyOf(found) : key;
+  /*
+   * 对这一行的读和写用的编号：读的是他自己那一份时用它的行 id；别的情况照旧用地址里的键，服务器两种都认。
+   */
+  const rowId = server !== undefined && server !== found ? server.id : key;
   const entry = plugins.data?.catalogue.find((item) => item.key === appKey);
   const enabled = server !== undefined;
   /*
@@ -377,7 +393,7 @@ function AppConnectionPage({
    * from before a disconnect is never drawn beside "Connect".
    */
   const siblings = useQuery({
-    ...connectionSiblingsQueryOptions(key),
+    ...connectionSiblingsQueryOptions(rowId),
     enabled: brokered && connection !== undefined,
   });
   const siblingsNotice =
@@ -413,7 +429,7 @@ function AppConnectionPage({
     recorded: connection !== undefined,
     report: setNotice,
     returnTo: "settings",
-    serverId: key,
+    serverId: rowId,
     /*
      * Off the same row `recorded` is read from, and absent where you have never connected this app:
      * with no row there is nothing that could have been checked, which is what the server's own
@@ -447,7 +463,8 @@ function AppConnectionPage({
    * and this gated on `plugins` alone — so a connections read still in flight drew the row with the
    * whole of its state defaulted to "you have never connected this".
    */
-  if (plugins.isPending || connections.isPending) {
+  /* 受众也要等：没读完时成员会先看到预置的「连接」，再换掉。 */
+  if (plugins.isPending || connections.isPending || !audience.ready) {
     return <PageShell title="账号">{null}</PageShell>;
   }
 
@@ -527,6 +544,31 @@ function AppConnectionPage({
   }
 
   /*
+   * 成员打开用站点账号的预置，还没加自己的一份：不给预置画他个人的「连接」，只说一句那一份是谁用的。
+   * 下面「我的应用」一节让他加自己的一份；加了以后这一页读他自己那一行。
+   */
+  if (besideSitePreset && found) {
+    return (
+      <PageShell backButton={back} title={entry?.title ?? found.title}>
+        <ReturnToConversation />
+        <PageSection>
+          <PageRows className="mt-0">
+            <Item size="sm">
+              <ItemContent>
+                <ItemTitle>站点的这一份</ItemTitle>
+                <ItemDescription>
+                  这个应用用的是站点的共用账号，只给管理员的员工用。
+                </ItemDescription>
+              </ItemContent>
+            </Item>
+          </PageRows>
+        </PageSection>
+        {team}
+      </PageShell>
+    );
+  }
+
+  /*
    * A SHARED APP, BEFORE THE BROKERED BRANCH BELOW GETS A LOOK AT IT.
    *
    * `brokered` above already reads false for one of these — `brokeredFor` is what pulls a Shared
@@ -578,7 +620,7 @@ function AppConnectionPage({
             canAuthorize={server.canConnect !== false}
             landedAction={landedAction}
             returnTo="settings"
-            serverId={key}
+            serverId={rowId}
           />
         ) : null}
         {team}
@@ -682,7 +724,7 @@ function AppConnectionPage({
             canAuthorize
             landedAction={landedAction}
             returnTo="settings"
-            serverId={key}
+            serverId={rowId}
           />
         ) : null}
         {team}
@@ -695,6 +737,20 @@ function AppConnectionPage({
    * administrator has not enabled cannot be consented to — there is no OAuth client behind it. Both
    * say which it is rather than drawing a switch that cannot work.
    */
+  /*
+   * 地址里的应用不存在（删掉了，或者链接写错了）：标题不用地址里的编号，也不说「不需要你自己连接」。
+   */
+  if (server === undefined && entry === undefined) {
+    return (
+      <PageShell backButton={back} title="找不到这个应用">
+        <ReturnToConversation />
+        <PageEmpty icon={IconAppsOff} title="可能已经删掉了">
+          这个应用可能已经删掉，或者链接写错了。回到「连接」重新打开它。
+        </PageEmpty>
+      </PageShell>
+    );
+  }
+
   if (entry?.auth !== "user-oauth") {
     /*
      * 看的人自己的应用（按地址加的没有目录条目）、还没人加的目录条目，说的都是他自己的事：密钥是他在下面
@@ -718,13 +774,8 @@ function AppConnectionPage({
             在下面把它加到「我的应用」，再装给你的员工。
           </PageEmpty>
         ) : (
-          <PageEmpty
-            icon={entry ? IconUsers : IconAppsOff}
-            title={entry ? "团队账号" : "找不到这个应用"}
-          >
-            {entry
-              ? "员工用这个应用的一个团队账号，所有人都一样。"
-              : `${shortName()}没有叫这个名字的应用。`}
+          <PageEmpty icon={IconUsers} title="团队账号">
+            员工用这个应用的一个团队账号，所有人都一样。
           </PageEmpty>
         )}
         {team}

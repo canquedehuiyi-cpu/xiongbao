@@ -93,7 +93,7 @@ import {
   personalConnections,
   pluginsPageQueryOptions,
   pluginsProvider,
-  serverFor,
+  serverForViewer,
 } from "@/lib/plugins/queries";
 import {
   botSharedAppsQueryOptions,
@@ -352,29 +352,20 @@ export function PluginPage({
    * finds the row; the catalogue entry is then looked up by the row's own app key, never by whatever
    * string happened to be in the address.
    */
-  const found = serverFor(plugins.data?.servers, key);
   /*
-   * 用站点账号的预置（`siteAccount`）只给管理员的员工，成员装不上，可以另加自己的一份（用户 2026-12-04 定）：
-   * 他还没有自己那份时，这一节按还没加的目录条目画「我的应用」。加了以后 `serverFor` 先找到他自己的行。
+   * 用站点账号的预置只给管理员的员工，成员可以另加自己的一份（用户 2026-12-04 定）：他还没有自己那份时，
+   * 这一节按还没加的目录条目画「我的应用」（`ownCopy`）；加了以后，从预置的行 id 进来也画他自己那一行，
+   * 不然开关加完又弹回「未添加」，令牌也没处填。见 `serverForViewer`。
    */
-  const sitePreset =
-    team &&
-    audience.ready &&
-    !audience.isAdmin &&
-    found !== undefined &&
-    found.mine !== true &&
-    found.siteAccount === true;
-  /*
-   * 从「站点预置」进来的链接带的是预置的行 id（`team:<键>`），`serverFor` 先按 id 精确找到预置：他已经加了自己的
-   * 一份时，这一页要画的是他自己那一行，不然开关加完又弹回「未添加」，令牌也没处填。
-   */
-  const mineBeside = sitePreset
-    ? plugins.data?.servers.find(
-        (item) => item.mine === true && appKeyOf(item) === appKeyOf(found),
-      )
-    : undefined;
-  const ownCopy = sitePreset && mineBeside === undefined;
-  const server = mineBeside ?? (ownCopy ? undefined : found);
+  const {
+    found,
+    server,
+    besideSitePreset: ownCopy,
+  } = serverForViewer(
+    plugins.data?.servers,
+    key,
+    team && audience.ready && !audience.isAdmin,
+  );
   const appKey = found ? appKeyOf(found) : key;
   /*
    * 「我的应用」（规格 §5.1、§5.6）：团队版里看的人自己加的这一行，或者还没人加、他可以加给自己的目录条目。
@@ -879,7 +870,7 @@ export function PluginPage({
     if (plugins.isPending || connections.isPending || !plugins.data) {
       return null;
     }
-    if (!(entry || server)) return null;
+    if (!(entry || found)) return null;
   }
   if (plugins.isPending || connections.isPending) {
     return <PageShell title="应用">{null}</PageShell>;
@@ -941,11 +932,7 @@ export function PluginPage({
        * `#team-app` 分开，市场的「先添加」链到这里。
        */
       <SettingsSection
-        description={
-          server
-            ? "这是你自己添加的应用，只有你看得到它的设置，也只能装给你自己的员工。"
-            : "加到「我的应用」以后，你可以设置它，再装给你自己的员工。"
-        }
+        description="只有你看得到这里的设置。你加的应用只能装给你自己的员工。"
         id="app-settings"
         title="我的应用"
       >
@@ -1045,7 +1032,7 @@ export function PluginPage({
                   <ItemDescription>
                     {server
                       ? "已添加。关掉会删掉它，以及你的员工对它工具的访问。"
-                      : "添加以后，你可以设置它，再装给你自己的员工。"}
+                      : "打开就加上，加了以后在这里设置它。"}
                   </ItemDescription>
                 </ItemContent>
                 <ItemActions>

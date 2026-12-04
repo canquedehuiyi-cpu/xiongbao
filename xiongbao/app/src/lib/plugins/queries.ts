@@ -478,6 +478,40 @@ export function serverFor(
 }
 
 /**
+ * 应用页上看的人该读哪一行。用站点账号的预置（`siteAccount`）只给管理员的员工用，团队版成员装不上它，
+ * 可以另加自己的一份（用户 2026-12-04 定）。所以成员从预置的行 id（`team:<键>`）进来时：
+ *
+ * - 他已经加了自己的一份：`server` 是他自己那一行，上半页的连接状态、下半页的设置都读它；
+ * - 还没加：`server` 是 undefined，`besideSitePreset` 为 true，页面不给预置画他个人的「连接」，
+ *   说一句站点那一份只给管理员的员工用，「我的应用」一节按还没加的画。
+ *
+ * 管理员、个人版、普通预置都照 {@link serverFor}。`found` 总是按地址找到的那一行。
+ */
+export function serverForViewer(
+  servers: readonly PluginServer[] | undefined,
+  key: string,
+  member: boolean,
+): {
+  found: PluginServer | undefined;
+  server: PluginServer | undefined;
+  besideSitePreset: boolean;
+} {
+  const found = serverFor(servers, key);
+  if (
+    !member ||
+    found === undefined ||
+    found.mine === true ||
+    found.siteAccount !== true
+  ) {
+    return { found, server: found, besideSitePreset: false };
+  }
+  const mine = (servers ?? []).find(
+    (item) => item.mine === true && appKeyOf(item) === appKeyOf(found),
+  );
+  return { found, server: mine, besideSitePreset: mine === undefined };
+}
+
+/**
  * The tools and skills on one Waker that this person installed themselves (spec E3).
  *
  * What they may still take off after an administrator unlists the entry: the server lets the person

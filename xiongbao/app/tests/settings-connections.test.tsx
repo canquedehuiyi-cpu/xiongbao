@@ -936,3 +936,113 @@ test(
   },
   TEST_MS,
 );
+
+/* ----------------------- 修复第 3 轮：不存在的应用、成员看站点账号的预置 ----------------------- */
+
+test(
+  "地址里的应用不存在：标题不是地址里的编号，也不说「不需要你自己连接」",
+  async () => {
+    const { container } = await renderAt(
+      "/settings/connections/apps/own-deadbeef",
+      "team-member",
+      { reads: { "/api/plugins": APP_PAGE_PLUGINS } },
+    );
+    const page = pageOf(container);
+    expect(h1(page)).toBe("找不到这个应用");
+    expect(page.textContent).not.toContain("own-deadbeef");
+    expect(page.textContent).not.toContain("这个应用不需要你自己连接。");
+    expect(page.textContent).toContain("可能已经删掉了");
+    expect(page.querySelector("#app-settings")).toBeNull();
+  },
+  TEST_MS,
+);
+
+/** Notion 的站点预置用站点的账号：成员的员工装不上它。 */
+const SITE_NOTION = {
+  ...TEAM_PLUGINS.servers[0],
+  mine: false,
+  siteAccount: true,
+  catalogueKey: "notion",
+};
+/** 成员自己加的一份 Notion。 */
+const MY_OWN_NOTION = {
+  ...TEAM_PLUGINS.servers[0],
+  id: "own-7d0c9a52-3c1e-4f8e-9a0b-5d1f2e3c4b5a",
+  mine: true,
+  siteAccount: false,
+  catalogueKey: "notion",
+  addedBy: "member@example.com",
+};
+const SITE_ACCOUNT_SENTENCE =
+  "这个应用用的是站点的共用账号，只给管理员的员工用。";
+
+test(
+  "成员打开用站点账号的预置、还没加自己的一份：不给预置画「连接」，说一句那一份只给管理员的员工用",
+  async () => {
+    const { container } = await renderAt(
+      "/settings/connections/apps/team%3Anotion",
+      "team-member",
+      {
+        reads: {
+          "/api/plugins": { ...TEAM_PLUGINS, servers: [SITE_NOTION] },
+          "/api/plugins/connections": { connections: [], redirectUri: null },
+        },
+      },
+    );
+    const page = pageOf(container);
+    const view = within(page);
+    expect(h1(page)).toBe("Notion");
+    expect(page.textContent).toContain(SITE_ACCOUNT_SENTENCE);
+    expect(view.queryAllByRole("button", { name: "连接" })).toHaveLength(0);
+    expect(view.queryByText("你的账号")).toBeNull();
+    expect(page.textContent).not.toContain("没有员工能以你的身份使用它");
+    // 下面「我的应用」一节让他加自己的一份。
+    const own = page.querySelector("section#app-settings") as HTMLElement;
+    expect(
+      within(own).getByRole("switch", { name: "把 Notion 加到我的应用" }),
+    ).toBeTruthy();
+  },
+  TEST_MS,
+);
+
+test("成员已经加了自己的一份：从预置的行 id 进来，上半页读他自己那一行的连接状态；管理员照旧读预置", async () => {
+  const reads = {
+    "/api/plugins": {
+      ...TEAM_PLUGINS,
+      servers: [SITE_NOTION, MY_OWN_NOTION],
+    },
+    "/api/plugins/connections": {
+      connections: [
+        { ...MY_NOTION.connections[0], serverId: MY_OWN_NOTION.id },
+      ],
+      redirectUri: null,
+    },
+    "/api/plugins/access-requests": { requests: [] },
+  };
+  const member = await renderAt(
+    "/settings/connections/apps/team%3Anotion",
+    "team-member",
+    { reads },
+  );
+  const memberPage = pageOf(member.container);
+  const memberView = within(memberPage);
+  expect(memberPage.textContent).not.toContain(SITE_ACCOUNT_SENTENCE);
+  expect(memberView.getByText("你的账号")).toBeTruthy();
+  expect(memberView.getByRole("button", { name: /已连接/ })).toBeTruthy();
+  expect(memberView.getByRole("heading", { name: "访问权限" })).toBeTruthy();
+  cleanup();
+  queryClient.clear();
+
+  // 管理员：预置给他的员工用，上半页照旧是预置这一行，他自己没连预置。
+  const admin = await renderAt(
+    "/settings/connections/apps/team%3Anotion",
+    "team-admin",
+    { reads },
+  );
+  const adminPage = pageOf(admin.container);
+  const adminView = within(adminPage);
+  expect(adminPage.textContent).not.toContain(SITE_ACCOUNT_SENTENCE);
+  expect(adminView.getByText("你的账号")).toBeTruthy();
+  expect(adminView.queryByRole("button", { name: /已连接/ })).toBeNull();
+  expect(adminView.getAllByRole("button", { name: "连接" })).toHaveLength(1);
+}, 120000);
