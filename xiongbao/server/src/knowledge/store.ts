@@ -12,11 +12,14 @@ import { knowledgeBindings } from "../db/schema/knowledge-write-foundations";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import {
   PROJECT_WIKI_DIRECTORY,
+  PROJECT_WIKI_MAX_LESSONS,
   type ProjectWikiBook,
   type ProjectWikiProvenance,
   parseProvenance,
 } from "../../../shared/project-wiki";
 import { isPersonTenant, runAsTenant, tenantFrame } from "../tenant/context";
+
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 /**
  * A person's own knowledge base (D08, story RES1): notebooks, the text they keep in them, and which
@@ -149,6 +152,44 @@ export function inActorTenant<T>(
   if (frame !== undefined && frame !== "" && frame !== actorId)
     return Promise.reject(new KnowledgeScopeError());
   return runAsTenant(actorId, work);
+}
+
+/**
+ * How many sources of a project book carry `role` (`wiki` pages or `lesson`s), counted with the book
+ * row locked for the rest of `tx`: two writes at once cannot both be the one over the cap. The one
+ * count every writer of a project book checks its cap against, the coworker's and the person's alike.
+ */
+export async function lockedProjectWikiCount(
+  tx: Transaction,
+  actorId: string,
+  notebookId: string,
+  role: ProjectWikiProvenance["role"],
+): Promise<number> {
+  const [book] = await tx
+    .select({ id: knowledgeNotebooks.id })
+    .from(knowledgeNotebooks)
+    .where(
+      and(
+        eq(knowledgeNotebooks.id, notebookId),
+        eq(knowledgeNotebooks.tenantId, actorId),
+        eq(knowledgeNotebooks.ownerUserId, actorId),
+        isNull(knowledgeNotebooks.deletedAt),
+      ),
+    )
+    .for("update");
+  if (!book) throw new KnowledgeNotFoundError();
+  const [row] = await tx
+    .select({ count: sql<number>`count(*)`.mapWith(Number) })
+    .from(knowledgeSources)
+    .where(
+      and(
+        eq(knowledgeSources.notebookId, notebookId),
+        eq(knowledgeSources.tenantId, actorId),
+        eq(knowledgeSources.ownerUserId, actorId),
+        sql`${knowledgeSources.provenance} ->> 'role' = ${role}`,
+      ),
+    );
+  return row?.count ?? 0;
 }
 
 function title(value: unknown, what = "知识库"): string {
@@ -709,6 +750,14 @@ export function createKnowledgeStore(database: Database) {
           chars: chars(content),
         }),
         async (tx) => {
+          if (
+            provenance?.role === "lesson" &&
+            (await lockedProjectWikiCount(tx, actorId, notebookId, "lesson")) >=
+              PROJECT_WIKI_MAX_LESSONS
+          )
+            throw new KnowledgeRefusedError(
+              `经验最多 ${PROJECT_WIKI_MAX_LESSONS} 条。删掉几条再记。`,
+            );
           const [row] = await tx
             .insert(knowledgeSources)
             .values({

@@ -502,6 +502,7 @@ import {
   createProjectContext,
   runnerProjectFileReader,
 } from "./projects/context";
+import { createProjectWikiStore } from "./project-wiki/store";
 import { createProjectRoutes } from "./projects/routes";
 import { createProjectStore } from "./projects/store";
 import { createProviderOAuthProxy } from "./provider-oauth";
@@ -2530,6 +2531,8 @@ await startupLifecycle.run(async (startup) => {
   const personalMemoryStore = createMemoryStore(database);
   // A person's knowledge base (D08): read by their bound Wakers through two tools, edited at /api/knowledge.
   const knowledgeStore = createKnowledgeStore(database);
+  // A project's wiki book in its owner's knowledge base, and the coworker's direct write path into it.
+  const projectWikiStore = createProjectWikiStore(database);
   const memoryIngestion = createMemoryIngestion({
     store: personalMemoryStore,
     plugins: pluginStore,
@@ -6517,6 +6520,12 @@ await startupLifecycle.run(async (startup) => {
         isReachable: (target) => deviceChannel.isReachable(target),
         dispatch: (target, action, payload, timeoutMs) =>
           deviceChannel.dispatch(target, action, payload, timeoutMs),
+      },
+      {
+        // The same person adding a repository again gets its wiki book back.
+        onCreated: async (personId, project) => {
+          await projectWikiStore.reattach(personId, project);
+        },
       },
     ),
   );

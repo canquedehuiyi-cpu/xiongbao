@@ -8,6 +8,7 @@ import {
   type ProjectStore,
   parseProjectChange,
   parseProjectInput,
+  type Project,
 } from "./store";
 
 /**
@@ -44,6 +45,12 @@ export type ProjectDevices = {
   ) => Promise<T>;
 };
 
+/** What else happens when a person's project changes. Each hook runs in the person's frame. */
+export type ProjectRouteHooks = {
+  /** After a project is made. A failure is logged and never fails the project's creation. */
+  onCreated?: (personId: string, project: Project) => Promise<void>;
+};
+
 /** The runner actions these routes send. */
 export const PROJECT_SYNC_ACTION = "projects.sync";
 export const PROJECT_BRANCHES_ACTION = "projects.branches";
@@ -56,6 +63,7 @@ export function createProjectRoutes(
   store: ProjectStore,
   requireUser: MiddlewareHandler<{ Variables: AppVariables }>,
   devices?: ProjectDevices,
+  hooks: ProjectRouteHooks = {},
 ) {
   const routes = new Hono<{ Variables: AppVariables }>();
 
@@ -172,11 +180,19 @@ export function createProjectRoutes(
 
   routes.post("/", requireUser, async (context) => {
     const body = await context.req.json().catch(() => undefined);
+    const personId = context.var.actor.id;
     try {
-      const project = await store.create(
-        context.var.actor.id,
-        parseProjectInput(body),
-      );
+      const project = await store.create(personId, parseProjectInput(body));
+      if (hooks.onCreated)
+        await hooks.onCreated(personId, project).catch((error: unknown) => {
+          console.error(
+            JSON.stringify({
+              type: "project-created-hook-failed",
+              projectId: project.id,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        });
       return context.json({ project }, 201);
     } catch (error) {
       const { message, status } = refusal(error);

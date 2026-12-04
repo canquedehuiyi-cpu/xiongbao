@@ -1,10 +1,17 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
+import type { MiddlewareHandler } from "hono";
+import {
+  PROJECT_WIKI_MAX_LESSONS,
+  PROJECT_WIKI_MAX_PAGES,
+} from "../../shared/project-wiki";
+import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
   agentProfiles,
   agents,
+  auditEvents,
   knowledgeDirectories,
   knowledgeNotebooks,
   knowledgeSources,
@@ -13,7 +20,17 @@ import {
   resourceProjects,
   users,
 } from "../src/db/schema";
-import { createKnowledgeStore } from "../src/knowledge/store";
+import {
+  createKnowledgeStore,
+  KnowledgeConflictError,
+  KnowledgeRefusedError,
+} from "../src/knowledge/store";
+import {
+  createProjectWikiStore,
+  type WritePageResult,
+} from "../src/project-wiki/store";
+import { createProjectRoutes } from "../src/projects/routes";
+import { createProjectStore, type Project } from "../src/projects/store";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -23,6 +40,8 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createKnowledgeStore(database);
+const wiki = createProjectWikiStore(database);
+const projects = createProjectStore(database);
 const suite = randomUUID().slice(0, 8);
 const person = `pw-${suite}-a`;
 const other = `pw-${suite}-b`;
@@ -45,38 +64,48 @@ async function refusedBy(work: Promise<unknown>, constraint: string) {
 
 const asPerson = <T>(work: () => Promise<T>) => runAsTenant(person, work);
 
-async function project(): Promise<string> {
-  const id = randomUUID();
-  await asPerson(async () => {
-    const [device] = await database
+/** A machine of `owner`'s; its row id is what a project and the project routes name. */
+async function machine(owner = person): Promise<string> {
+  const [device] = await runAsTenant(owner, () =>
+    database
       .insert(registeredDevices)
       .values({
-        tenantId: person,
+        tenantId: owner,
         deviceId: randomUUID(),
         name: "书房电脑",
         platform: "linux",
         tokenHash: randomUUID(),
         lastSeenAt: new Date(),
       })
-      .returning({ id: registeredDevices.id });
-    if (!device) throw new Error("no device");
-    await database.insert(resourceProjects).values({
+      .returning({ id: registeredDevices.id }),
+  );
+  if (!device) throw new Error("no device");
+  return device.id;
+}
+
+async function project(
+  options: { name?: string; url?: string; deviceId?: string } = {},
+): Promise<string> {
+  const id = randomUUID();
+  const deviceId = options.deviceId ?? (await machine());
+  await asPerson(() =>
+    database.insert(resourceProjects).values({
       id,
       tenantId: person,
-      deviceId: device.id,
+      deviceId,
       scope: "public",
-      name: "后端",
+      name: options.name ?? "后端",
       source: {
         kind: "git",
-        url: "https://git.example.test/a.git",
+        url: options.url ?? "https://git.example.test/a.git",
         branch: "main",
         rootRef: null,
         writable: true,
         syncedAt: null,
         commit: null,
       },
-    });
-  });
+    }),
+  );
   return id;
 }
 
@@ -349,5 +378,634 @@ describe("project wiki foundations", () => {
     );
     expect(row?.projectId).toBeNull();
     await notebook({ projectId, projectWiki: book });
+  });
+});
+
+const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+
+/** The person's project as the project store answers it, which is what the hooks are handed. */
+async function projectOf(owner: string, projectId: string): Promise<Project> {
+  const found = await projects.get(owner, projectId);
+  if (!found) throw new Error("no project");
+  return found;
+}
+
+const page = (
+  notebookId: string,
+  extra: Partial<Parameters<typeof wiki.writePage>[1]> = {},
+): Parameters<typeof wiki.writePage>[1] => ({
+  notebookId,
+  role: "wiki",
+  key: `page-${randomUUID().slice(0, 6)}`,
+  title: "总览",
+  body: "# 总览\n\n这个项目是官网。",
+  summary: "项目做什么、怎么分层",
+  cites: ["src/index.ts"],
+  commit: COMMIT,
+  importance: 1,
+  agentId: bot,
+  ...extra,
+});
+
+async function written(result: Promise<WritePageResult>) {
+  const answer = await result;
+  if (answer.kind !== "written")
+    throw new Error(`expected written, got ${JSON.stringify(answer)}`);
+  return answer;
+}
+
+const actorOf =
+  (id: string): MiddlewareHandler<{ Variables: AppVariables }> =>
+  async (context, next) => {
+    context.set("actor", { id, email: `${id}@example.test`, role: "user" });
+    await runAsTenant(id, () => next());
+  };
+
+/** `POST /api/projects` as `owner`, with the hook index.ts wires: a new project reattaches its book. */
+async function addGitProject(owner: string, deviceId: string, url: string) {
+  const routes = createProjectRoutes(projects, actorOf(owner), undefined, {
+    onCreated: async (personId, created) => {
+      await wiki.reattach(personId, created);
+    },
+  });
+  const response = await routes.request(
+    new Request("http://xiongbao.test/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        deviceId,
+        name: "site",
+        description: "",
+        source: { kind: "git", url, branch: "main" },
+      }),
+    }),
+  );
+  expect(response.status).toBe(201);
+  const body = (await response.json()) as { project: Project };
+  return body.project;
+}
+
+describe("project wiki store", () => {
+  test("ensureNotebook creates one book with two directories in the owner's tenant", async () => {
+    const projectId = await project({ name: "site" });
+    const site = await projectOf(person, projectId);
+    const first = await wiki.ensureNotebook(person, site);
+    expect(first.projectId).toBe(projectId);
+    expect(first.book).toEqual({
+      repoUrl: "https://git.example.test/a.git",
+      projectName: "site",
+      commit: null,
+      state: "incomplete",
+    });
+    const [row] = await asPerson(() =>
+      database
+        .select({
+          title: knowledgeNotebooks.title,
+          tenantId: knowledgeNotebooks.tenantId,
+          ownerUserId: knowledgeNotebooks.ownerUserId,
+        })
+        .from(knowledgeNotebooks)
+        .where(eq(knowledgeNotebooks.id, first.id)),
+    );
+    expect(row).toEqual({
+      title: "site · 项目说明书",
+      tenantId: person,
+      ownerUserId: person,
+    });
+    const directories = await asPerson(() =>
+      database
+        .select({
+          id: knowledgeDirectories.id,
+          title: knowledgeDirectories.title,
+          tenantId: knowledgeDirectories.tenantId,
+          ownerUserId: knowledgeDirectories.ownerUserId,
+          parentId: knowledgeDirectories.parentId,
+        })
+        .from(knowledgeDirectories)
+        .where(eq(knowledgeDirectories.notebookId, first.id)),
+    );
+    expect(directories.map((d) => d.title).sort()).toEqual(
+      ["经验", "说明书"].sort(),
+    );
+    for (const directory of directories)
+      expect(directory).toMatchObject({
+        tenantId: person,
+        ownerUserId: person,
+        parentId: null,
+      });
+    expect(directories.find((d) => d.title === "说明书")?.id).toBe(
+      first.wikiDirId,
+    );
+    expect(directories.find((d) => d.title === "经验")?.id).toBe(
+      first.lessonDirId,
+    );
+    expect(await wiki.ensureNotebook(person, site)).toEqual(first);
+    expect(await wiki.notebookFor(person, projectId)).toEqual(first);
+    // Nobody else reaches it, and nobody else's frame may ask on the person's behalf.
+    expect(await wiki.notebookFor(other, projectId)).toBeNull();
+    await expect(
+      runAsTenant(other, () => wiki.notebookFor(person, projectId)),
+    ).rejects.toThrow();
+  });
+
+  test("writePage stores a cleaned page with provenance in the wiki directory", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const longCode = Array.from({ length: 30 }, (_, at) => `line ${at}`);
+    const result = await written(
+      wiki.writePage(
+        person,
+        page(book.id, {
+          key: "overview",
+          title: "  总览\n第一页 ",
+          body: ["# 总览", "", "```", ...longCode, "```"].join("\n"),
+          summary: "一句\n话",
+          cites: ["src/a.ts:1-9", "/etc/passwd"],
+          commit: "not-a-commit",
+          unread: ["config/big.json", "../x"],
+          importance: 9,
+        }),
+      ),
+    );
+    expect(result.revision).toBe(1);
+    const [pageRow] = await wiki.listPages(person, book.id);
+    expect(pageRow).toMatchObject({
+      sourceId: result.sourceId,
+      title: "总览 第一页",
+      revision: 1,
+      key: "overview",
+      provenance: {
+        role: "wiki",
+        key: "overview",
+        summary: "一句 话",
+        cites: ["src/a.ts:1-9"],
+        commit: null,
+        editedByPerson: false,
+        stale: false,
+        staleFiles: [],
+        importance: 5,
+        unread: ["config/big.json"],
+      },
+    });
+    const source = await asPerson(() =>
+      store.getSource(person, book.id, result.sourceId),
+    );
+    expect(source.directoryId).toBe(book.wikiDirId);
+    expect(source.content).toContain("// …（引用最多 20 行）");
+    expect(source.content).not.toContain("line 25");
+    expect(source.content).toContain("## 这部分没读\n\n- config/big.json");
+    expect(pageRow?.chars).toBe([...source.content].length);
+  });
+
+  test("writePage replaces a page it wrote, against the revision it read", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const first = await written(wiki.writePage(person, page(book.id)));
+    const second = await written(
+      wiki.writePage(
+        person,
+        page(book.id, {
+          body: "第二版",
+          replaceSourceId: first.sourceId,
+          expectRevision: 1,
+        }),
+      ),
+    );
+    expect(second).toEqual({
+      kind: "written",
+      sourceId: first.sourceId,
+      revision: 2,
+    });
+    await expect(
+      wiki.writePage(
+        person,
+        page(book.id, {
+          body: "过期的一版",
+          replaceSourceId: first.sourceId,
+          expectRevision: 1,
+        }),
+      ),
+    ).rejects.toBeInstanceOf(KnowledgeConflictError);
+    const source = await asPerson(() =>
+      store.getSource(person, book.id, first.sourceId),
+    );
+    expect(source.content).toBe("第二版");
+  });
+
+  test("writePage writes a page a person deleted as a new page", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const first = await written(wiki.writePage(person, page(book.id)));
+    await asPerson(() => store.removeSource(person, book.id, first.sourceId));
+    const again = await written(
+      wiki.writePage(
+        person,
+        page(book.id, { replaceSourceId: first.sourceId, expectRevision: 1 }),
+      ),
+    );
+    expect(again.sourceId).not.toBe(first.sourceId);
+    expect(again.revision).toBe(1);
+  });
+
+  test("writePage refuses an empty, oversized, keyless or non-book page", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const refused = async (input: Parameters<typeof wiki.writePage>[1]) =>
+      expect((await wiki.writePage(person, input)).kind).toBe("refused");
+    await refused(page(book.id, { body: "  \n " }));
+    await refused(page(book.id, { body: "字".repeat(65_537) }));
+    await refused(page(book.id, { key: null }));
+    await refused(page(book.id, { title: " \n" }));
+    await refused(page(book.id, { role: "notes" as unknown as "wiki" }));
+    const ordinary = await notebook({ projectId: null, projectWiki: null });
+    await refused(page(ordinary));
+    expect(await wiki.listPages(person, book.id)).toEqual([]);
+  });
+
+  test("writePage refuses the 61st wiki page and the 201st lesson", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const fill = (role: "wiki" | "lesson", directoryId: string, n: number) =>
+      asPerson(() =>
+        database.insert(knowledgeSources).values(
+          Array.from({ length: n }, () => ({
+            id: randomUUID(),
+            tenantId: person,
+            ownerUserId: person,
+            notebookId: book.id,
+            directoryId,
+            title: "页",
+            kind: "markdown",
+            rawContent: "内容",
+            content: "内容",
+            digest: "a".repeat(64),
+            status: "ready",
+            provenance: {
+              ...wikiProvenance,
+              role,
+              key: role === "wiki" ? randomUUID() : null,
+            },
+          })),
+        ),
+      );
+    await fill("wiki", book.wikiDirId, PROJECT_WIKI_MAX_PAGES - 1);
+    await written(wiki.writePage(person, page(book.id)));
+    expect(await wiki.writePage(person, page(book.id))).toMatchObject({
+      kind: "refused",
+    });
+    await fill("lesson", book.lessonDirId, PROJECT_WIKI_MAX_LESSONS - 1);
+    const lesson = page(book.id, { role: "lesson", key: null, title: "坑" });
+    const noted = await written(wiki.writePage(person, lesson));
+    const lessonSource = await asPerson(() =>
+      store.getSource(person, book.id, noted.sourceId),
+    );
+    expect(lessonSource.directoryId).toBe(book.lessonDirId);
+    expect(lessonSource.provenance?.key).toBeNull();
+    expect(await wiki.writePage(person, lesson)).toMatchObject({
+      kind: "refused",
+    });
+    // A rewrite of an existing page is not a new one: the cap does not stop it.
+    await written(
+      wiki.writePage(
+        person,
+        page(book.id, {
+          replaceSourceId: noted.sourceId,
+          role: "lesson",
+          key: null,
+        }),
+      ),
+    );
+    // A person's own lesson in the 经验 directory counts against the same cap.
+    await expect(
+      asPerson(() =>
+        store.addSource(person, book.id, {
+          title: "人记的",
+          content: "x",
+          directoryId: book.lessonDirId,
+        }),
+      ),
+    ).rejects.toBeInstanceOf(KnowledgeRefusedError);
+    // The 说明书 directory is not a lessons directory: a person's note there is not counted.
+    await asPerson(() =>
+      store.addSource(person, book.id, {
+        title: "人记的",
+        content: "x",
+        directoryId: book.wikiDirId,
+      }),
+    );
+  });
+
+  test("writePage keeps a person's edit", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const first = await written(wiki.writePage(person, page(book.id)));
+    await asPerson(() =>
+      store.updateSource(person, book.id, first.sourceId, {
+        revision: 1,
+        content: "人写的版本",
+      }),
+    );
+    const cites = ["src/b.ts:3-4", "src/c.ts"];
+    const answer = await wiki.writePage(
+      person,
+      page(book.id, {
+        body: "员工的新版",
+        cites,
+        replaceSourceId: first.sourceId,
+        expectRevision: 2,
+      }),
+    );
+    expect(answer).toEqual({
+      kind: "kept_person_edit",
+      sourceId: first.sourceId,
+    });
+    const source = await asPerson(() =>
+      store.getSource(person, book.id, first.sourceId),
+    );
+    expect(source.content).toBe("人写的版本");
+    expect(source.revision).toBe(2);
+    expect(source.provenance).toMatchObject({
+      editedByPerson: true,
+      stale: true,
+      staleFiles: cites,
+    });
+  });
+
+  test("a person's save during a rewrite wins", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const first = await written(wiki.writePage(person, page(book.id)));
+    const [read] = await wiki.listPages(person, book.id);
+    expect(read?.revision).toBe(1);
+    await asPerson(() =>
+      store.updateSource(person, book.id, first.sourceId, {
+        revision: 1,
+        content: "人刚存的",
+      }),
+    );
+    const answer = await wiki.writePage(
+      person,
+      page(book.id, {
+        body: "员工按修订 1 改的",
+        replaceSourceId: first.sourceId,
+        expectRevision: 1,
+      }),
+    );
+    expect(answer.kind).toBe("kept_person_edit");
+    const source = await asPerson(() =>
+      store.getSource(person, book.id, first.sourceId),
+    );
+    expect(source.content).toBe("人刚存的");
+  });
+
+  test("writePage appends after a person's lesson when asked to", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const mine = await asPerson(() =>
+      store.addSource(person, book.id, {
+        title: "跑测试",
+        content: "先起本地数据库。",
+        kind: "markdown",
+        directoryId: book.lessonDirId,
+      }),
+    );
+    const lesson = (extra: Partial<Parameters<typeof wiki.writePage>[1]>) =>
+      page(book.id, {
+        role: "lesson",
+        key: null,
+        title: "跑测试",
+        replaceSourceId: mine.id,
+        expectRevision: 1,
+        onPersonEdit: "append",
+        ...extra,
+      });
+    const appended = await written(
+      wiki.writePage(
+        person,
+        lesson({
+          body: "还要先跑迁移。",
+          cites: ["server/scripts/migrate.ts"],
+        }),
+      ),
+    );
+    expect(appended).toEqual({
+      kind: "written",
+      sourceId: mine.id,
+      revision: 2,
+    });
+    const source = await asPerson(() =>
+      store.getSource(person, book.id, mine.id),
+    );
+    expect(source.content).toBe("先起本地数据库。\n\n还要先跑迁移。");
+    expect(source.provenance).toMatchObject({
+      role: "lesson",
+      editedByPerson: true,
+      cites: ["server/scripts/migrate.ts"],
+    });
+    expect(
+      await wiki.writePage(
+        person,
+        lesson({ body: "字".repeat(65_530), expectRevision: 2 }),
+      ),
+    ).toMatchObject({ kind: "refused" });
+    await expect(
+      wiki.writePage(person, lesson({ body: "旧修订", expectRevision: 1 })),
+    ).rejects.toBeInstanceOf(KnowledgeConflictError);
+  });
+
+  test("writes are audited without the body", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const body = `独一无二的正文 ${randomUUID()}`;
+    const result = await written(
+      wiki.writePage(
+        person,
+        page(book.id, { body, runId: "run-1", jobId: "job-1" }),
+      ),
+    );
+    const rows = await asPerson(() =>
+      database
+        .select({
+          payload: auditEvents.payload,
+          actorUserId: auditEvents.actorUserId,
+          targetId: auditEvents.targetId,
+        })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.eventType, "knowledge.project_wiki_page_written"),
+            eq(auditEvents.targetId, result.sourceId),
+          ),
+        ),
+    );
+    expect(rows).toHaveLength(1);
+    const [row] = rows;
+    expect(row?.actorUserId).toBe(person);
+    expect(row?.payload).toMatchObject({
+      notebookId: book.id,
+      sourceId: result.sourceId,
+      role: "wiki",
+      agentId: bot,
+      jobId: "job-1",
+      runId: "run-1",
+    });
+    const payload = (row?.payload ?? {}) as Record<string, unknown>;
+    expect(payload.digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(typeof payload.chars).toBe("number");
+    expect(JSON.stringify(row?.payload)).not.toContain("独一无二");
+  });
+
+  test("markStale and setBook", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const first = await written(wiki.writePage(person, page(book.id)));
+    await wiki.markStale(person, book.id, first.sourceId, ["src/x.ts"]);
+    await wiki.markStale(person, book.id, first.sourceId, [
+      "src/y.ts",
+      "src/x.ts",
+    ]);
+    const [read] = await wiki.listPages(person, book.id);
+    expect(read?.provenance).toMatchObject({
+      stale: true,
+      staleFiles: ["src/x.ts", "src/y.ts"],
+      editedByPerson: false,
+    });
+    expect(read?.revision).toBe(1);
+    await wiki.setBook(person, book.id, { commit: COMMIT, state: "ready" });
+    expect(
+      (await wiki.notebookFor(person, book.projectId ?? ""))?.book,
+    ).toEqual({
+      ...book.book,
+      commit: COMMIT,
+      state: "ready",
+    });
+  });
+
+  test("project removal keeps the book; same person re-adding the repo reattaches", async () => {
+    const url = `https://git.example.test/${suite}/site.git`;
+    const deviceId = await machine();
+    const first = await addGitProject(person, deviceId, url);
+    expect(await wiki.notebookFor(person, first.id)).toBeNull();
+    const book = await wiki.ensureNotebook(person, first);
+    const pageWritten = await written(wiki.writePage(person, page(book.id)));
+    const lesson = await written(
+      wiki.writePage(person, page(book.id, { role: "lesson", key: null })),
+    );
+
+    expect(await projects.remove(person, first.id)).toBe(true);
+    const [kept] = await asPerson(() =>
+      database
+        .select({
+          projectId: knowledgeNotebooks.projectId,
+          projectWiki: knowledgeNotebooks.projectWiki,
+          deletedAt: knowledgeNotebooks.deletedAt,
+        })
+        .from(knowledgeNotebooks)
+        .where(eq(knowledgeNotebooks.id, book.id)),
+    );
+    expect(kept?.projectId).toBeNull();
+    expect(kept?.deletedAt).toBeNull();
+    expect(kept?.projectWiki).toMatchObject({ repoUrl: url });
+
+    // Somebody else adding the same address gets nothing of the person's.
+    const theirs = await addGitProject(other, await machine(other), url);
+    expect(await wiki.notebookFor(other, theirs.id)).toBeNull();
+
+    // The same person adding the same address again gets the book back, pages and lessons in it.
+    const second = await addGitProject(person, deviceId, url);
+    const back = await wiki.notebookFor(person, second.id);
+    expect(back?.id).toBe(book.id);
+    expect(back?.wikiDirId).toBe(book.wikiDirId);
+    const pages = await wiki.listPages(person, book.id);
+    expect(pages.map((p) => p.sourceId).sort()).toEqual(
+      [pageWritten.sourceId, lesson.sourceId].sort(),
+    );
+
+    // Removing the machine removes its projects; the book stays and comes back again.
+    await asPerson(() =>
+      database
+        .delete(registeredDevices)
+        .where(eq(registeredDevices.id, deviceId)),
+    );
+    const [afterDevice] = await asPerson(() =>
+      database
+        .select({
+          projectId: knowledgeNotebooks.projectId,
+          deletedAt: knowledgeNotebooks.deletedAt,
+        })
+        .from(knowledgeNotebooks)
+        .where(eq(knowledgeNotebooks.id, book.id)),
+    );
+    expect(afterDevice).toEqual({ projectId: null, deletedAt: null });
+    const third = await addGitProject(person, await machine(), url);
+    expect((await wiki.notebookFor(person, third.id))?.id).toBe(book.id);
+    expect((await wiki.ensureNotebook(person, third)).id).toBe(book.id);
+  });
+
+  test("a hook failure does not fail creating the project", async () => {
+    const deviceId = await machine();
+    const routes = createProjectRoutes(projects, actorOf(person), undefined, {
+      onCreated: async () => {
+        throw new Error("hook broke");
+      },
+    });
+    const errors: unknown[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => errors.push(args);
+    try {
+      const response = await routes.request(
+        new Request("http://xiongbao.test/", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            deviceId,
+            name: "site",
+            description: "",
+            source: {
+              kind: "git",
+              url: "https://git.example.test/hook.git",
+              branch: "main",
+            },
+          }),
+        }),
+      );
+      expect(response.status).toBe(201);
+    } finally {
+      console.error = original;
+    }
+    expect(errors).toHaveLength(1);
+  });
+
+  test("soft-deleting the book frees the project", async () => {
+    const projectId = await project();
+    const site = await projectOf(person, projectId);
+    const book = await wiki.ensureNotebook(person, site);
+    await asPerson(() => store.deleteNotebook(person, book.id));
+    expect(await wiki.notebookFor(person, projectId)).toBeNull();
+    // A deleted book is not reattached either.
+    expect(await wiki.reattach(person, site)).toBeNull();
+    const fresh = await wiki.ensureNotebook(person, site);
+    expect(fresh.id).not.toBe(book.id);
+    expect(await wiki.listPages(person, fresh.id)).toEqual([]);
   });
 });
