@@ -68,6 +68,11 @@ function app(input: {
   /** The row an address resolves to. No row by default. */
   serverAddress?: (serverId: string) => Promise<unknown>;
   /**
+   * 换令牌那一条请求带的外发策略。默认不带：这里的行都是团队行，直连。本人行过检查由集成测试
+   * `own-apps-outbound` 覆盖。
+   */
+  oauthOutboundFor?: (serverId: string) => Promise<object>;
+  /**
    * 连接写下之后，以本人身份列出应用的工具。默认什么都不列：真实 store 上的行为由集成测试
    * `plugin-connect-lists-tools` 覆盖。
    */
@@ -84,6 +89,7 @@ function app(input: {
       input.oauthClientFor ??
       (async () => ({ clientId: "dyn-1", clientSecret: "" })),
     ensureOAuthClient: async () => ({ clientId: "dyn-1", clientSecret: "" }),
+    oauthOutboundFor: input.oauthOutboundFor ?? (async () => ({})),
     recordConnection:
       input.recordConnection ??
       (async (connection: Recorded) => {
@@ -318,6 +324,10 @@ describe("whose frame the callback writes in (G01)", () => {
         frames.push(`client:${requireTenant()}`);
         return { clientId: "dyn-1", clientSecret: "" };
       },
+      oauthOutboundFor: async () => {
+        frames.push(`outbound:${requireTenant()}`);
+        return {};
+      },
       recordConnection: async (connection) => {
         frames.push(`record:${connection.userId}:${requireTenant()}`);
         recorded.push(connection);
@@ -339,6 +349,7 @@ describe("whose frame the callback writes in (G01)", () => {
     expect(frames).toEqual([
       "access:user-1:user-1",
       "client:user-1",
+      "outbound:user-1",
       "record:user-1:user-1",
     ]);
     expect(recorded.map((connection) => connection.userId)).toEqual(["user-1"]);

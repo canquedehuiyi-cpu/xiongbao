@@ -3767,6 +3767,8 @@ export function createPluginRoutes(
         code,
         redirectUri: redirectUriFor(connect.publicUrl),
         verifier: state.verifier,
+        // 本人的应用换令牌也过外发检查（规格 §5.4）；被挡住和厂商不答一样，回到设置页说没连上。
+        ...(await asPerson(() => store.oauthOutboundFor(state.serverId))),
       });
       if (!grant) return context.redirect(failed);
 

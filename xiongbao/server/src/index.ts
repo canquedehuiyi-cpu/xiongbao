@@ -1918,6 +1918,11 @@ await startupLifecycle.run(async (startup) => {
       ? redirectUriFor(config.publicUrl)
       : undefined,
     /*
+     * 自定义地址和成员自己的应用发出去的请求能不能去私有地址，取服务器配置，和模型接口同一个开关：只有本地开发能
+     * 放开，生产环境配置直接拒绝启动（`config.ts` 的 `privateHostsAllowed`）。
+     */
+    customServerPrivateHosts: config.modelEndpointsAllowPrivateHosts,
+    /*
      * The same client the transport seam above was installed with, never a second one. Enabling an
      * app writes the row here and creates the auth config at the vendor, and a store holding a
      * different client from the one the call goes out through is two deployments' worth of state

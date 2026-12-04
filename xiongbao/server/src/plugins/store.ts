@@ -88,7 +88,11 @@ import { sharedUseApprovals, sharedUseRequests } from "../db/schema/shared-use";
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { appsPage, appsPageZh, currentEdition } from "../edition";
 import { createBrokerQuota } from "./broker-quota";
-import type { OutboundLookup, OutboundPolicy } from "../net/outbound-guard";
+import {
+  createGuardedFetch,
+  type OutboundLookup,
+  type OutboundPolicy,
+} from "../net/outbound-guard";
 import { isProactiveInitiator } from "../proactive/initiator";
 import type { CheckPrivateShare } from "../proactive/private-share";
 import {
@@ -1458,27 +1462,29 @@ const reachedAsFor = (access: ServerAccess, actorId: string): string =>
     : DEPLOYMENT_ACTOR;
 
 /**
- * The outbound guard, for an MCP server whose URL an administrator typed rather than the catalogue.
+ * The outbound guard, for an MCP server whose address somebody other than this build chose.
  *
  * `customUrlRefusal` judged the string when it was stored; this has every request judged by where
- * the name resolves, and refuses redirects so the token is never carried across one. The policy is
- * the strict default: no private-host opt-in exists for custom servers, as the static rule has none.
- * A catalogue-pinned server keeps dialling as before. `lookup` is the resolver seam
- * ({@link PluginStoreOptions.outboundLookup}); absent, the system resolver answers.
+ * the name resolves, and refuses redirects so the token is never carried across one.
+ *
+ * WHICH ROWS. A custom server (no entry) always, as before. And every row of one person's own,
+ * catalogue entry or not (规格 §5.4): members of a team deployment are strangers to each other, so
+ * whatever a member's own row dials — an address they typed, an instance host they filled in, a
+ * pinned host whose name answers somewhere it should not — is a door into this deployment's network
+ * unless it is checked. A team row from the catalogue keeps dialling as before.
+ *
+ * `policy` is the store's one guard policy ({@link PluginStoreOptions.outboundLookup} and
+ * {@link PluginStoreOptions.customServerPrivateHosts}), never a fixed literal.
  */
 function tenantChosenOutbound(
+  row: { tenantId: string },
   entry: CatalogueEntry | null,
   transport: TransportKind,
-  lookup: OutboundLookup | undefined,
-  allowPrivateHosts = false,
+  policy: OutboundPolicy,
 ): { outbound?: OutboundPolicy } {
-  if (entry !== null || transport !== "mcp") return {};
-  return {
-    outbound: {
-      ...(lookup ? { lookup } : {}),
-      ...(allowPrivateHosts ? { allowPrivateHosts: true } : {}),
-    },
-  };
+  if (transport !== "mcp") return {};
+  if (entry !== null && !isPersonTenant(row.tenantId)) return {};
+  return { outbound: policy };
 }
 
 /**
@@ -1529,6 +1535,8 @@ export async function exchangeRefreshTokenOverHttp(input: {
   tokenUrl: string;
   client: OAuthClient;
   refreshToken: string;
+  /** Present for a row of one person's own: the request goes through the outbound guard. */
+  outbound?: OutboundPolicy;
 }): Promise<AccessToken> {
   const params = new URLSearchParams({
     grant_type: "refresh_token",
@@ -1541,7 +1549,8 @@ export async function exchangeRefreshTokenOverHttp(input: {
     params.set("client_secret", input.client.clientSecret);
   }
 
-  const response = await fetch(input.tokenUrl, {
+  const send = input.outbound ? createGuardedFetch(input.outbound) : fetch;
+  const response = await send(input.tokenUrl, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
@@ -1798,26 +1807,36 @@ export type PluginStoreOptions = {
     actionNotAllowed?: true;
   }>;
   /**
-   * The resolver the outbound guard asks where a custom server's name points. Defaults to the
-   * system resolver. Injected by tests whose vendor hosts are reserved names that never resolve, so
-   * the guarded path reaches their stubbed `fetch` instead of stopping at `unresolved`.
+   * The resolver the outbound guard asks where a custom server's or a member's own row's name
+   * points. Defaults to the system resolver. Injected by tests whose vendor hosts are reserved
+   * names that never resolve, so the guarded path reaches their stubbed `fetch` instead of stopping
+   * at `unresolved`.
    */
   outboundLookup?: OutboundLookup;
   /**
-   * Let custom MCP servers live on a private or loopback address and plain http (a local mock in
-   * tests, a developer's own server). Off unless set; production never sets it.
+   * Let custom MCP servers and members' own rows live on a private or loopback address and plain
+   * http (a local mock in tests, a developer's own server). Off unless set. `index.ts` passes the
+   * server's `modelEndpointsAllowPrivateHosts`, which configuration refuses to turn on in production.
    */
   customServerPrivateHosts?: boolean;
-  /** Trading a refresh token for a short-lived access token. Defaults to a real HTTP exchange. */
+  /**
+   * Trading a refresh token for a short-lived access token. Defaults to a real HTTP exchange.
+   * `outbound` is present for a row of one person's own: the exchange then goes through the guard.
+   */
   exchangeRefreshToken?: (input: {
     tokenUrl: string;
     client: OAuthClient;
     refreshToken: string;
+    outbound?: OutboundPolicy;
   }) => Promise<AccessToken>;
-  /** RFC 7591 self-registration, for entries whose clientRegistration is dynamic. */
+  /**
+   * RFC 7591 self-registration, for entries whose clientRegistration is dynamic. `outbound` as for
+   * {@link exchangeRefreshToken}.
+   */
   registerClient?: (input: {
     registrationUrl: string;
     redirectUri: string;
+    outbound?: OutboundPolicy;
   }) => Promise<OAuthClient | null>;
   /**
    * Composio the broker, absent on a deployment that has not configured one.
@@ -2093,8 +2112,25 @@ export function createPluginStore(options: PluginStoreOptions) {
    * to assert what a call was about to go out with.
    */
   const injectedVendor = options.callVendor;
-  const outboundLookup = options.outboundLookup;
-  const customServerPrivateHosts = options.customServerPrivateHosts === true;
+  /*
+   * 外发检查的那一份策略：自定义地址和本人行的每一条外发请求都用它（规格 §5.4），列动作、调用、登录方式的
+   * 自助注册、回调换令牌、刷新令牌都是。私有地址只在服务器配置放开时放开，生产环境放不开（`config.ts` 的
+   * `privateHostsAllowed`）。
+   */
+  const guardPolicy: OutboundPolicy = {
+    ...(options.outboundLookup ? { lookup: options.outboundLookup } : {}),
+    ...(options.customServerPrivateHosts === true
+      ? { allowPrivateHosts: true }
+      : {}),
+  };
+  /**
+   * 一行的登录方式请求（自助注册、换令牌、刷新令牌）带的外发策略：本人行带 {@link guardPolicy}，团队行不带，
+   * 照旧直连目录写死的端点。
+   */
+  const oauthOutbound = (row: {
+    tenantId: string;
+  }): { outbound?: OutboundPolicy } =>
+    isPersonTenant(row.tenantId) ? { outbound: guardPolicy } : {};
   const exchangeRefreshToken =
     options.exchangeRefreshToken ?? exchangeRefreshTokenOverHttp;
   const registerClient = options.registerClient ?? registerDynamicClient;
@@ -3597,6 +3633,7 @@ export function createPluginStore(options: PluginStoreOptions) {
             tokenUrl,
             client: stored.client,
             refreshToken,
+            ...oauthOutbound(row),
           });
 
           /*
@@ -3733,7 +3770,11 @@ export function createPluginStore(options: PluginStoreOptions) {
     )
       throw error;
 
-    const fresh = await registerClient({ registrationUrl, redirectUri });
+    const fresh = await registerClient({
+      registrationUrl,
+      redirectUri,
+      ...oauthOutbound({ tenantId: input.serverTenantId }),
+    });
     // The vendor would not have us either. The first refusal is the one worth reporting: it says
     // what actually stopped the call, where this one says what stopped the recovery.
     if (!fresh) throw error;
@@ -6838,12 +6879,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           token,
           // Beside the token it places, so a placed key never reaches the vendor as a bearer header.
           ...(placement ? { placement } : {}),
-          ...tenantChosenOutbound(
-            entry,
-            access.transport,
-            outboundLookup,
-            customServerPrivateHosts,
-          ),
+          ...tenantChosenOutbound(row, entry, access.transport, guardPolicy),
         });
       } catch (error) {
         /*
@@ -9083,6 +9119,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           const registered = await registerClient({
             registrationUrl,
             redirectUri,
+            ...oauthOutbound(row),
           });
           if (!registered) return null;
 
@@ -9143,6 +9180,19 @@ export function createPluginStore(options: PluginStoreOptions) {
      * held and cannot be read is {@link OAuthClientReadError}, not null.
      */
     oauthClientFor: storedOAuthClient,
+
+    /**
+     * 回调用授权码换令牌那一条请求带的外发策略：本人行过外发检查，团队行不带、照旧直连（规格 §5.4）。
+     *
+     * 按调用人的帧读行，和回调读登录方式的那一读找的是同一行（本人行优先）。读不到答不带：回调随后读不到
+     * 登录方式，本来就不会换令牌。
+     */
+    async oauthOutboundFor(
+      serverId: string,
+    ): Promise<{ outbound?: OutboundPolicy }> {
+      const row = await serverRowAt(serverId);
+      return row ? oauthOutbound(row) : {};
+    },
 
     /**
      * The trail row for a Connect that stopped because the deployment's client could not be read.
@@ -13052,10 +13102,10 @@ export function createPluginStore(options: PluginStoreOptions) {
                   }
                 : {}),
               ...tenantChosenOutbound(
+                row,
                 entry,
                 access.transport,
-                outboundLookup,
-                customServerPrivateHosts,
+                guardPolicy,
               ),
             },
             // 厂商执行用的名字（Arcade 的 `Gmail.ListEmails`）；没有时就是本部署记的名字（X5）。

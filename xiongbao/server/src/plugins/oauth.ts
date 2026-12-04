@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { seal, unseal } from "../auth/signed-value";
 import { englishName } from "../brand";
+import { createGuardedFetch, type OutboundPolicy } from "../net/outbound-guard";
 import type { CatalogueAuth } from "./catalogue";
 
 /**
@@ -318,6 +319,8 @@ export async function redeemAuthorizationCode(input: {
   code: string;
   redirectUri: string;
   verifier: string;
+  /** Present for a row of one person's own: the request goes through the outbound guard. */
+  outbound?: OutboundPolicy;
 }): Promise<RedeemedGrant | null> {
   const params = new URLSearchParams({
     grant_type: "authorization_code",
@@ -367,9 +370,10 @@ export async function redeemAuthorizationCode(input: {
    * on a route that answers an unauthenticated caller, and the person is told the same sentence
    * either way.
    */
+  const send = input.outbound ? createGuardedFetch(input.outbound) : fetch;
   let response: Response;
   try {
-    response = await fetch(input.tokenUrl, {
+    response = await send(input.tokenUrl, {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
@@ -462,6 +466,8 @@ export async function redeemAuthorizationCode(input: {
 export async function registerDynamicClient(input: {
   registrationUrl: string;
   redirectUri: string;
+  /** Present for a row of one person's own: the request goes through the outbound guard. */
+  outbound?: OutboundPolicy;
 }): Promise<{ clientId: string; clientSecret: string } | null> {
   // The same catalogue check the redemption makes, and for the same reason: a registration endpoint
   // that is not an address is this deployment's mistake, not the vendor's outage, and only the log
@@ -481,9 +487,10 @@ export async function registerDynamicClient(input: {
   // gap in full. This one lands on an administrator pressing Connect rather than on somebody
   // mid-consent, and null is what turns it into the 502 that route already writes for a vendor that
   // would not register us.
+  const send = input.outbound ? createGuardedFetch(input.outbound) : fetch;
   let response: Response;
   try {
-    response = await fetch(input.registrationUrl, {
+    response = await send(input.registrationUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
