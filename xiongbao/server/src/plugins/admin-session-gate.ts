@@ -10,9 +10,12 @@
  *
  * - 单个授予和收回：授予写在请求者自己的帧里，行安全不拦他给自己的员工授予。
  * - 上架和下架：上架表由 store 以 platform 写。
- * - 添加应用、换令牌、登记 OAuth 客户端、启用 broker 应用：store 在写之前会拒绝，但那时路由已经读过
- *   broker 的目录；在这里拒绝，就什么都还没有做。
+ * - 启用 broker 应用：store 在写之前会拒绝，但那时路由已经读过 broker 的目录；在这里拒绝，就什么都还没有做。
  * - 浏览 broker 目录：用部署的密钥去问厂商。
+ *
+ * 添加应用（从目录、按地址）、换令牌、登记登录方式不在这里（规格 §5.3）：每个人都能加自己的应用、配自己的行，
+ * 角色已被收回的人这时就是成员。要写的是站点预置（团队行）时，store 在动手之前按这次请求有没有能力拒绝，
+ * 路由答 403；别人的行 store 答「找不到这个应用。」。
  *
  * 判断和路由里的 `decisionRefusal` 是同一个：会话是管理员，而且这次请求持有管理员能力。会话是管理员
  * 却没有能力的请求答 403；成员不归这道门管，原样放过去，由路由照旧回答（成员有自己的自助安装）。没有
@@ -36,12 +39,6 @@ export type AdminPathRule = { methods: readonly string[]; path: RegExp };
 const ADMIN_PATHS: readonly AdminPathRule[] = [
   { methods: ["POST", "DELETE"], path: /^\/api\/plugins\/grants$/ },
   { methods: ["POST", "DELETE"], path: /^\/api\/plugins\/listings$/ },
-  { methods: ["POST"], path: /^\/api\/plugins\/servers$/ },
-  { methods: ["POST"], path: /^\/api\/plugins\/servers\/custom$/ },
-  {
-    methods: ["POST"],
-    path: /^\/api\/plugins\/servers\/[^/]+\/(token|oauth-client)$/,
-  },
   { methods: ["GET", "POST"], path: /^\/api\/plugins\/composio\/apps$/ },
 ];
 

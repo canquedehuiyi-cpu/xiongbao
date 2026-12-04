@@ -3463,6 +3463,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           clientRegisteredAt: stored.registeredAt,
           registrationUrl,
           serverId: row.id,
+          serverTenantId: row.tenantId,
           refusal: clientReplaced,
         });
       }
@@ -3501,6 +3502,8 @@ export function createPluginStore(options: PluginStoreOptions) {
     clientRegisteredAt: Date | null;
     registrationUrl: string | undefined;
     serverId: string;
+    /** The row's stamp: a row of the caller's own is theirs to register again. */
+    serverTenantId: string;
     /** What to tell the person once the deployment has registered itself again. */
     refusal: string;
   }): Promise<never> {
@@ -3524,13 +3527,19 @@ export function createPluginStore(options: PluginStoreOptions) {
     }
 
     /*
-     * Only where the replacement can be stored (G01-E P10). The client is the deployment's, sealed to
-     * `team` beside its `team` server, and only an administrator holding the capability (or
-     * `platform`) writes there. A member's call that meets an evicted client is refused with the
-     * vendor's own answer, as when there is nowhere to register again; registering a client nobody
-     * could then store would leave one at the vendor that this deployment does not hold.
+     * Only where the replacement can be stored (G01-E P10). A `team` server's client is the
+     * deployment's, sealed to `team` beside it, and only an administrator holding the capability (or
+     * `platform`) writes there. A row of the caller's own is theirs, its client sealed to them, so the
+     * owner's own call registers it again (规格 §5.3). Anybody else's call that meets an evicted client
+     * is refused with the vendor's own answer, as when there is nowhere to register again;
+     * registering a client nobody could then store would leave one at the vendor that this
+     * deployment does not hold.
      */
-    if (!writesTeamServers()) throw error;
+    if (
+      !isCallersOwnRow({ tenantId: input.serverTenantId }) &&
+      !writesTeamServers()
+    )
+      throw error;
 
     const fresh = await registerClient({ registrationUrl, redirectUri });
     // The vendor would not have us either. The first refusal is the one worth reporting: it says
@@ -8607,7 +8616,7 @@ export function createPluginStore(options: PluginStoreOptions) {
       const stored = await storedOAuthClient(serverId);
       if (stored) return stored;
 
-      const { entry } = await requireServer(serverId);
+      const { row, entry } = await requireServer(serverId);
       if (
         entry?.auth.kind !== "user-oauth" ||
         entry.auth.clientRegistration !== "dynamic" ||
@@ -8617,12 +8626,14 @@ export function createPluginStore(options: PluginStoreOptions) {
         return null;
       }
       /*
-       * Only where the client can be stored (G01-E P10): it is the deployment's, sealed to `team`
-       * beside its `team` server, which an administrator holding the capability (or `platform`)
-       * writes. Refused before the vendor is asked, so no client is registered there that this
-       * deployment would not hold. A member's first connect waits for an administrator's.
+       * Only where the client can be stored (G01-E P10): a `team` server's is the deployment's, sealed
+       * to `team` beside it, which an administrator holding the capability (or `platform`) writes. A
+       * row of one's own is its owner's to configure (规格 §5.3), and its client is sealed to them
+       * beside it, so the owner registers it on their own first connect. Refused before the vendor is
+       * asked, so no client is registered there that this deployment would not hold. A member's first
+       * connect to a team server waits for an administrator's.
        */
-      if (!writesTeamServers()) {
+      if (!isCallersOwnRow(row) && !writesTeamServers()) {
         throw new PluginRefusedError(
           `${entry.title} has no OAuth client for this deployment yet. An administrator has to connect it once first, and this deployment registers itself with ${entry.title} then.`,
           null,

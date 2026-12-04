@@ -36,8 +36,9 @@ import { bindTestRoleWriter } from "./support/role-writer";
  * 这一份看插件路由自己能判断的那些路径（接了 `adminScope` 的装配，真实的 store 和数据库）：
  *
  * - 一次保存员工在一个应用上的几个动作：授予写在本人自己的帧里，行安全拦不住，所以在入口核对能力。
- * - 改部署的应用（添加、换令牌、登记 OAuth 客户端、刷新、移除、启用 broker 应用）：store 在动手之前已经
- *   拒绝，这里钉的是路由把这次拒绝答成 403 和一句中文，而不是 400 或 500。
+ * - 改部署的应用（加成站点预置、换团队行的令牌、登记 OAuth 客户端、刷新、移除、启用 broker 应用）：store
+ *   在动手之前已经拒绝，这里钉的是路由把这次拒绝答成 403 和一句中文，而不是 400 或 500。不说加到哪里的添加
+ *   是加给自己（规格 §5.3），角色收回之后他就是成员，那一行是他自己的，团队行照旧没有变。
  * - 账号模式的预览和切换、用部署自己的客户端连接：入口核对能力。
  * - 应用列表里的 `canConnect`：按成员来答。
  *
@@ -328,7 +329,10 @@ afterAll(async () => {
       sql`delete from agents where id like ${`dap-${suite}-%`}`,
     );
     await database.execute(
-      sql`delete from mcp_servers where id like ${`dap%${suite}%`} or id like ${`%${slug}%`}`,
+      sql`delete from mcp_servers where id like ${`dap%${suite}%`} or id like ${`%${slug}%`} or tenant_id like ${`dap-${suite}-%`}`,
+    );
+    await database.execute(
+      sql`delete from credentials where tenant_id like ${`dap-${suite}-%`}`,
     );
     await database.execute(
       sql`delete from users where id like ${`dap-${suite}-%`}`,
@@ -393,15 +397,21 @@ describe("changing the deployment's apps, by somebody whose admin role was taken
    * 答成「你不是管理员了」的 403，而不是「你送来的东西不对」的 400：页面按 400 会让人去改表单重试。
    */
   const writes: [string, string, string, unknown][] = [
-    ["adding a catalogue app", "POST", "/servers", { key: "context7" }],
     [
-      "adding a server by address",
+      "adding a catalogue app as a site preset",
+      "POST",
+      "/servers",
+      { key: "context7", target: "preset" },
+    ],
+    [
+      "adding a server by address as a site preset",
       "POST",
       "/servers/custom",
       {
         id: id("mine"),
         title: "Mine",
         url: `https://${id("mine")}.example/mcp`,
+        target: "preset",
       },
     ],
     [
@@ -424,6 +434,42 @@ describe("changing the deployment's apps, by somebody whose admin role was taken
     test(`${what} is answered 403 in Chinese, because the refusal is about who is asking and not about what was sent`, async () => {
       await refusedLeavingNothing(() => request(DEMOTED, method, path, body));
     });
+
+  /*
+   * 原来这两条（不说加到哪里的添加）也是 403。规格 §5.3 之后不说就是加给自己：会话还写着管理员，可角色已经
+   * 收回，他就是一位成员，加的是他自己名下的一行。原意仍在：团队行和厂商那边什么都没有动。
+   */
+  test("adding without saying where adds to themselves, as any member would, and leaves the team's apps alone", async () => {
+    const before = await everything();
+    vendor.length = 0;
+    for (const [path, body] of [
+      ["/servers", { key: "context7" }],
+      [
+        "/servers/custom",
+        {
+          id: id("mine"),
+          title: "Mine",
+          url: `https://${id("mine")}.example/mcp`,
+        },
+      ],
+    ] as const) {
+      const response = await request(DEMOTED, "POST", path, body);
+      expect(response.status).toBe(200);
+      const { server } = (await response.json()) as {
+        server: { id: string };
+      };
+      expect(server.id.startsWith("own-")).toBeTrue();
+      const [row] = await asPlatform(() =>
+        database
+          .select({ tenantId: mcpServers.tenantId })
+          .from(mcpServers)
+          .where(sql`${mcpServers.id} = ${server.id}`),
+      );
+      expect(row?.tenantId).toBe(DEMOTED);
+    }
+    expect((await everything()).servers).toEqual(before.servers);
+    expect(vendor).toEqual([]);
+  });
 
   test("enabling a brokered app is answered the same way, and no auth config is made at the vendor for a row that could not be written", async () => {
     const before = await everything();

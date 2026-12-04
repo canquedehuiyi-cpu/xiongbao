@@ -115,7 +115,10 @@ import {
   type PluginKind,
   PluginRefusedError,
   type PluginStore,
+  PresetExistsError,
   type ServerAddress,
+  ServerNotFoundError,
+  type ServerTarget,
 } from "./store";
 import { withVendorDeadline } from "./vendor-deadline";
 
@@ -592,16 +595,57 @@ export function createPluginRoutes(
     }),
   );
 
+  /**
+   * 添加应用时加到哪里（规格 §5.3）：请求体说 `"preset"` 才是站点预置，只给管理员；不说或说 `"own"` 是加给
+   * 自己。路由总是明说，不用 store 的默认（那个默认是给不经过这里的内部调用的）。
+   *
+   * 个人版不说时照旧是预置：个人版唯一的用户是管理员，一直写团队行，行为不变。
+   *
+   * 这里只看会话角色：会话还写着管理员、能力已经没了的人说 `"preset"`，由 store 在写之前拒绝
+   * （{@link serverWriteRefusal}）。
+   */
+  const addTarget = (
+    context: Context<{ Variables: AppVariables }>,
+    raw: unknown,
+  ): ServerTarget | Response => {
+    if (raw === undefined)
+      return currentEdition() === "personal" ? "preset" : "own";
+    if (raw === "own") return "own";
+    if (raw !== "preset")
+      return context.json(
+        { error: "添加到哪里只能是 own（我的应用）或 preset（站点预置）。" },
+        400,
+      );
+    if (context.var.actor?.role !== "admin")
+      return context.json({ error: PRESET_ADMIN_ONLY }, 403);
+    return "preset";
+  };
+
+  /**
+   * store 说调用人不能写这一行（团队行，或者要加成站点预置）时答的 403。会话里是管理员的，是能力没能确认；
+   * 成员是动了站点预置。
+   */
+  const serverWriteRefusal = (context: Context<{ Variables: AppVariables }>) =>
+    context.json(
+      {
+        error:
+          context.var.actor?.role === "admin"
+            ? CAPABILITY_UNCONFIRMED
+            : PRESET_WRITE_ADMIN_ONLY,
+      },
+      403,
+    );
+
   /** Add a curated server. The URL comes from the catalogue, never from the request. */
   routes.post("/servers", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       key?: unknown;
       instanceHost?: unknown;
       credentialId?: unknown;
+      target?: unknown;
     } | null;
+    const target = addTarget(context, body?.target);
+    if (target instanceof Response) return target;
     const key = typeof body?.key === "string" ? body.key.trim() : "";
     if (!key) {
       return context.json({ error: "A catalogue key is required." }, 400);
@@ -640,12 +684,15 @@ export function createPluginRoutes(
             ? body.credentialId.trim()
             : undefined,
         by: actorEmail(context),
+        target,
       });
       return context.json({ server });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 要写站点预置，调用人却不是带能力的管理员：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
+      // 这个条目已经是站点预置：不是送来的东西写错了，而是已经有了，所以 409 和那句原话。
+      if (error instanceof PresetExistsError)
+        return context.json({ error: error.message }, 409);
       // A refused credential is the administrator's mistake to correct, so it comes back as a
       // refusal with its reason rather than as a 500 the way an unmapped throw would.
       if (
@@ -683,16 +730,16 @@ export function createPluginRoutes(
    * anything that reads either.
    */
   routes.post("/servers/custom", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       id?: unknown;
       title?: unknown;
       url?: unknown;
       credentialId?: unknown;
       entraScope?: unknown;
+      target?: unknown;
     } | null;
+    const target = addTarget(context, body?.target);
+    if (target instanceof Response) return target;
     if (
       typeof body?.id !== "string" ||
       !body.id.trim() ||
@@ -752,12 +799,14 @@ export function createPluginRoutes(
               : undefined,
         by: actorEmail(context),
         actorId: context.var.actor.id,
+        target,
       });
       return context.json({ server });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 同上：要写站点预置，调用人却不是带能力的管理员。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
+      if (error instanceof PresetExistsError)
+        return context.json({ error: error.message }, 409);
       if (
         error instanceof CustomServerRefusedError ||
         error instanceof CatalogueEntryUnknownError
@@ -782,9 +831,6 @@ export function createPluginRoutes(
    * `replaceServerToken`. Nothing else about the server is taken from the request.
    */
   routes.post("/servers/:id/token", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       token?: unknown;
     } | null;
@@ -800,9 +846,11 @@ export function createPluginRoutes(
       });
       return context.json({ server });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (
         error instanceof CatalogueEntryUnknownError ||
         error instanceof CustomServerRefusedError
@@ -822,13 +870,10 @@ export function createPluginRoutes(
    *
    * Its own endpoint rather than a field on `POST /servers`, because it is a separate act with a
    * separate lifetime: a client is rotated without the server being re-added, and re-adding a server
-   * should not require re-typing a client. An administrator's, like everything else that decides what
-   * a Bot can reach.
+   * should not require re-typing a client. A team row's is an administrator's, like everything else
+   * that decides what a Bot can reach; a row of one's own is its owner's (规格 §5.3).
    */
   routes.post("/servers/:id/oauth-client", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       clientId?: unknown;
       clientSecret?: unknown;
@@ -861,9 +906,11 @@ export function createPluginRoutes(
       });
       return context.json({ ok: true });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (
         error instanceof CatalogueEntryUnknownError ||
         error instanceof CustomServerRefusedError
@@ -901,7 +948,9 @@ export function createPluginRoutes(
    * THE SHELF FIRST, THEN THE BROKER, which is the order the enable route below pins and for its
    * reason: a contradiction between two of this deployment's columns is not Composio being down,
    * and answering it through the broker mapping would send an operator to check a key that is
-   * fine. This route is `requireAdmin`, which is what makes showing that sentence here safe.
+   * fine. Showing that sentence here is safe because the store asks who may write the row before
+   * anything else (`requireRowWriter`): a team row's faults reach only an administrator holding the
+   * capability, and a member only ever meets the faults of a row of their own.
    *
    * AND THE GENERIC SENTENCE BLAMES NEITHER SIDE. Half of what this call path does is local — the
    * vault revokes, the trail writes, the deletes — and half of it is the broker, so a failure that
@@ -911,9 +960,6 @@ export function createPluginRoutes(
    * for, so a second press asks only for what is left.
    */
   routes.delete("/servers/:id", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const serverId = context.req.param("id");
     // 个人版的 Routines 一直开着（见 `./personal-defaults`）；团队版里它和别的应用一样可以关。
     if (alwaysOnHere(serverId))
@@ -921,9 +967,11 @@ export function createPluginRoutes(
     try {
       await store.removeServer(serverId, actorEmail(context));
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (isDeploymentFault(error)) {
         return context.json({ error: deploymentFaultSentence(error) }, 409);
       }
@@ -968,9 +1016,6 @@ export function createPluginRoutes(
 
   /** Ask a server what it offers now. Reported rather than thrown, so the page can say what broke. */
   routes.post("/servers/:id/refresh", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     try {
       const result = await store.refreshTools(
         context.req.param("id"),
@@ -982,9 +1027,11 @@ export function createPluginRoutes(
         server: servers.find((server) => server.id === context.req.param("id")),
       });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (error instanceof CatalogueEntryUnknownError) {
         return context.json({ error: error.message }, 404);
       }
@@ -1002,8 +1049,10 @@ export function createPluginRoutes(
        * which the admin page reads as "That did not work", the fallback it uses when a response
        * carries no message. So the one refusal that names exactly which row is wrong and how to
        * correct it was the one an operator could not see, while the same sentence WAS reaching a
-       * model on the tool-call path. This route is `requireAdmin`, which is what makes showing it
-       * here safe and showing it anywhere else not.
+       * model on the tool-call path. The store asks who may write the row before it resolves it
+       * (`requireRowWriter`), which is what makes showing it here safe and showing it anywhere else
+       * not: a team row's sentence reaches only an administrator holding the capability, and a member
+       * only ever sees the sentence about a row of their own.
        *
        * 409 rather than 500: nothing broke, and nothing about the request was malformed. Two rows
        * of ours disagree, and the request cannot be answered until one of them changes — which is
@@ -2654,6 +2703,10 @@ export function createPluginRoutes(
 
   /** 会话里写着管理员、但这次请求没有拿到管理员能力（角色已被收回，或这个部署没有接能力）时答的话。 */
   const CAPABILITY_UNCONFIRMED = "你的管理员身份没能确认，没有改变任何东西。";
+  /** 不是管理员，却要把应用加成站点预置。 */
+  const PRESET_ADMIN_ONLY = "只有管理员能添加站点预置。";
+  /** 不是管理员，却要改站点预置（换令牌、登录方式、刷新、删除）。 */
+  const PRESET_WRITE_ADMIN_ONLY = "站点预置只有管理员能改。";
 
   /** 一行应用所属的那个应用现在的账号模式（读应答行）；不是 broker 应用、或没有这一行为 null。 */
   const accountModeOfServer = async (

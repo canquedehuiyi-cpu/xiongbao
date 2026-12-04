@@ -37,8 +37,11 @@ import { bindTestRoleWriter } from "./support/role-writer";
  * - 浏览 broker 目录（`GET /composio/apps`）：用部署的密钥去问厂商。
  *
  * 这几条在装配层的门（`plugins/admin-session-gate.ts`）上核对管理员能力，在请求到达路由之前拒绝，所以
- * 这里每一条都看：403、那句中文、数据库里什么都没写、厂商没有被问到。添加应用那几条 store 自己会拒绝，
- * 门让它们在动手之前、连目录都还没读的时候就被拒绝。成员不归这道门管，照旧由路由回答。
+ * 这里每一条都看：403、那句中文、数据库里什么都没写、厂商没有被问到。启用 broker 应用 store 自己会拒绝，
+ * 门让它在动手之前、连目录都还没读的时候就被拒绝。成员不归这道门管，照旧由路由回答。
+ *
+ * 添加应用、换令牌、登记登录方式不再归这道门（规格 §5.3：每个人都能加、配自己的应用）。角色收回的人在
+ * 这些路径上就是成员：要写站点预置或团队行，store 在动手之前按这次请求没有能力拒绝，路由答同一句 403。
  *
  * 会话不带角色时（Better Auth 的会话），守卫每次请求都读 `user_roles`，角色收回的下一次请求就已经是成员，
  * 走不到这道门要管的情形；最后一组测试钉的是这一点，说明这道门防的是哪一种会话。
@@ -385,33 +388,48 @@ describe("listing and unlisting, by a session that still says admin after the ro
 });
 
 describe("the deployment's apps, by a session that still says admin after the role was taken away", () => {
-  const writes: [string, string, unknown][] = [
-    ["adding a catalogue app", "/servers", { key: "context7" }],
+  /*
+   * 原来这四条都在门上拒绝。规格 §5.3 把添加、换令牌、登记登录方式放开给行的主人，门不再管它们；原意（角色
+   * 收回的会话写不了团队行和站点预置，什么都不留下）由 store 守：要加成预置、要写团队行，都在动手之前拒绝，
+   * 答同一句 403。
+   */
+  const teamWrites: [string, string, unknown][] = [
     [
-      "adding a server by address",
+      "adding a catalogue app as a site preset",
+      "/servers",
+      { key: "context7", target: "preset" },
+    ],
+    [
+      "adding a server by address as a site preset",
       "/servers/custom",
       {
         id: id("mine"),
         title: "Mine",
         url: `https://${id("mine")}.example/mcp`,
+        target: "preset",
       },
     ],
     [
-      "replacing a server's token",
+      "replacing a team server's token",
       `/servers/${CUSTOM}/token`,
       { token: "tok-0123456789" },
     ],
     [
-      "registering a server's OAuth client",
+      "registering a team server's OAuth client",
       `/servers/${CUSTOM}/oauth-client`,
       { clientId: "client-id", clientSecret: "client-secret" },
     ],
-    ["enabling a brokered app", "/composio/apps", { slug: NEW_APP }],
   ];
-  for (const [what, path, body] of writes)
-    test(`${what} is refused before the store or the vendor is asked anything`, async () => {
+  for (const [what, path, body] of teamWrites)
+    test(`${what} is refused by the store before anything is written or the vendor is asked`, async () => {
       await refusedLeavingNothing(() => request(DEMOTED, "POST", path, body));
     });
+
+  test("enabling a brokered app is refused before the store or the vendor is asked anything", async () => {
+    await refusedLeavingNothing(() =>
+      request(DEMOTED, "POST", "/composio/apps", { slug: NEW_APP }),
+    );
+  });
 
   test("the broker's directory is not read for them either: it is asked for with the deployment's own key", async () => {
     await refusedLeavingNothing(() =>

@@ -16,6 +16,8 @@ import {
   PluginRefusedError,
   type PluginStore,
   type ServerRecord,
+  ServerNotFoundError,
+  ServerWriteRefusedError,
 } from "../src/plugins/store";
 import { testEnvironment } from "./support/environment";
 
@@ -150,7 +152,7 @@ const ADMIN = {
 };
 
 function appWith(
-  addServer: () => Promise<never>,
+  addServer: (input: Parameters<PluginStore["addServer"]>[0]) => Promise<never>,
   role: "admin" | "user" = "admin",
 ) {
   const store = pluginStore({
@@ -242,12 +244,31 @@ describe("adding a curated server", () => {
     expect((await request({ key: "google-drive" })).status).toBe(500);
   });
 
-  test("somebody who is not an administrator cannot add one at all", async () => {
+  /*
+   * 规格 §5.3：成员也能从目录添加，加的是自己的。原来这里钉的是「成员根本加不了」（403）；现在成员的请求到
+   * store，并且明说加给自己。站点预置仍只给管理员，在到 store 之前就拒绝。
+   */
+  test("a member's add reaches the store as one of their own", async () => {
+    const targets: unknown[] = [];
+    const request = appWith(async (input) => {
+      targets.push(input.target);
+      throw new CatalogueEntryUnknownError(input.key);
+    }, "user");
+
+    expect((await request({ key: "google-drive" })).status).toBe(400);
+    expect(targets).toEqual(["own"]);
+  });
+
+  test("a member asking for a site preset is refused before the store is reached", async () => {
     const request = appWith(async () => {
       throw new Error("the store must not be reached");
     }, "user");
 
-    expect((await request({ key: "google-drive" })).status).toBe(403);
+    const response = await request({ key: "google-drive", target: "preset" });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: "只有管理员能添加站点预置。",
+    });
   });
 });
 
@@ -261,8 +282,9 @@ describe("adding a curated server", () => {
  * default path: a 500 whose body is not JSON, which the admin client turns into its fallback
  * sentence — "That did not work" — having found no `error` field to read. The one refusal that
  * names exactly which row is wrong was the one an operator could not see, while the same sentence
- * was reaching a model on the tool-call path. This route is admin-gated, which is what makes
- * showing it here the right answer and showing it anywhere else the wrong one.
+ * was reaching a model on the tool-call path. The store asks who may write the row before it
+ * resolves it — a team row takes an administrator, a row of one's own takes its owner — which is
+ * what makes showing it here the right answer and showing it anywhere else the wrong one.
  */
 function refreshApp(
   refreshTools: () => Promise<never>,
@@ -359,13 +381,30 @@ describe("refreshing a server that cannot be resolved", () => {
     expect((await request()).status).toBe(500);
   });
 
-  test("somebody who is not an administrator cannot press it at all", async () => {
+  /*
+   * 规格 §5.3：刷新放开给行的主人，所以成员的请求现在到 store。store 先问谁能写这一行，团队行（站点预置）
+   * 拒绝，别人的或不存在的答「找不到这个应用。」。上面那句话因此只会给到管理员，或者是成员自己那一行的。
+   */
+  test("a member pressing it on a team row is told the row is an administrator's", async () => {
     const request = refreshApp(async () => {
-      throw new Error("the store must not be reached");
+      throw new ServerWriteRefusedError("refused");
     }, "user");
 
-    // Which is what makes showing the sentence above safe: nobody else reaches this route.
-    expect((await request()).status).toBe(403);
+    const response = await request();
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: "站点预置只有管理员能改。",
+    });
+  });
+
+  test("a member pressing it on a row they cannot read is told it is not there", async () => {
+    const request = refreshApp(async () => {
+      throw new ServerNotFoundError();
+    }, "user");
+
+    const response = await request();
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "找不到这个应用。" });
   });
 });
 
@@ -3191,8 +3230,8 @@ describe("removing a server that could not be fully withdrawn", () => {
     /*
      * `accessFor` is asked which app this row stands for before anything is revoked, and a row
      * claiming to be two servers at once raises there. It is on the `isDeploymentFault` shelf, so
-     * it is answered one branch above the broker mapping — and this route is admin-gated, which is
-     * what makes showing that sentence here the right answer.
+     * it is answered one branch above the broker mapping — and the store asks who may write the row
+     * before it resolves it, which is what makes showing that sentence here the right answer.
      */
     const sentence =
       "composio-slack resolves to a brokered credential with no app in its url, so there is " +
@@ -3252,15 +3291,28 @@ describe("removing a server that could not be fully withdrawn", () => {
     expect(line).not.toContain("ak_a_key_nobody_should_read");
   });
 
-  test("somebody who is not an administrator never reaches the store", async () => {
-    let asked = false;
+  /*
+   * 规格 §5.3：删除放开给行的主人，成员的请求现在到 store。原来这里钉的是「成员到不了 store」；现在 store
+   * 先问谁能写这一行（还没撤任何东西），团队行答 403，别人的或不存在的答 404「找不到这个应用。」。
+   */
+  test("a member removing a team row is refused by the store before anything is withdrawn", async () => {
     const response = await removalApp(async () => {
-      asked = true;
-      throw new Error("unreachable");
+      throw new ServerWriteRefusedError("refused");
     }, "user")();
 
     expect(response.status).toBe(403);
-    expect(asked).toBe(false);
+    expect(await response.json()).toEqual({
+      error: "站点预置只有管理员能改。",
+    });
+  });
+
+  test("a member removing a row they cannot read is told it is not there", async () => {
+    const response = await removalApp(async () => {
+      throw new ServerNotFoundError();
+    }, "user")();
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "找不到这个应用。" });
   });
 });
 
