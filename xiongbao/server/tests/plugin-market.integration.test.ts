@@ -31,7 +31,7 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  *
  * 照 `plugin-self-install.integration.test.ts` 搭：真实的路由、真实的 store、真实的租户帧和应用角色；租户照
  * 生产一人一个，管理员带能力（`adminScope`）。管理员、成员甲、成员乙：甲有私有员工 A、自己是主人的公开员工 P，
- * 还有一位包里带来的系统员工 S（主人写着甲，谁也不能改）；乙有员工 B 和自己写的技能。一个已上架的应用、一个
+ * 还有一位包里带来的系统员工 S（主人写着甲，谁也不能改）；乙有员工 B 和自己写的技能；管理员有自己的员工 M。一个已上架的应用、一个
  * `owner_grants=admin` 的团队账号应用、一个团队技能。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -60,17 +60,19 @@ const bob = `user_mk_bob_${suite}`;
 const adminUser = `user_mk_admin_${suite}`;
 const members = [alice, bob];
 const emailOf = (id: string) => `${id}@example.test`;
-/** 甲的私有员工、甲做主人的公开员工、乙的员工、甲名下的系统员工；名字按字母序是 A、B、P、S。 */
+/** 甲的私有员工、甲做主人的公开员工、乙的员工、甲名下的系统员工、管理员的员工；名字按字母序是 A、B、M、P、S。 */
 const botA = `agent_mk_a_${suite}`;
+const botM = `agent_mk_m_${suite}`;
 const botP = `agent_mk_p_${suite}`;
 const botB = `agent_mk_b_${suite}`;
 const botS = `agent_mk_s_${suite}`;
 /** 甲的分身：只出现在甲自己的列表里。 */
 const botV = `avatar-${alice}`;
-const bots = [botA, botP, botB, botS, botV];
+const bots = [botA, botP, botB, botS, botV, botM];
 const nameOf: Record<string, string> = {
   [botA]: `A ${suite}`,
   [botB]: `B ${suite}`,
+  [botM]: `M ${suite}`,
   [botP]: `P ${suite}`,
   [botS]: `S ${suite}`,
   [botV]: `V ${suite}`,
@@ -170,6 +172,7 @@ beforeAll(async () => {
       [botB, bob, "private", false],
       [botS, alice, "private", true],
       [botV, alice, "private", false],
+      [botM, adminUser, "private", false],
     ] as const) {
       await database.insert(agents).values({
         id,
@@ -310,14 +313,15 @@ describe("GET /market", () => {
     expect(bobs.bots.map((bot) => bot.id)).toEqual([botB]);
   });
 
-  test("admin sees every bot, each in its owner's tenant", async () => {
+  test("admin sees only the bots he owns, like everybody else", async () => {
+    // 每个人完全独立（用户 2026-12-04 选甲）：管理员的市场也只列他自己是主人的员工，别人的员工在设置页里管。
     const page = await marketOf(asAdmin());
     expect(page.isAdmin).toBe(true);
-    const ids = page.bots.map((bot) => bot.id);
-    // 乙的私有员工 B 在乙的租户里，管理员自己的帧看不见它，市场照样列出。
-    expect(ids).toEqual(expect.arrayContaining([botA, botB, botP]));
-    // 按名字排。
-    expect(ids.filter((id) => bots.includes(id))).toEqual([botA, botB, botP]);
+    expect(page.bots).toEqual([
+      { id: botM, name: nameOf[botM] ?? "", avatar: botM },
+    ]);
+    for (const item of page.items)
+      expect(item.bots.map((bot) => bot.agentId)).toEqual([botM]);
   });
 
   test("a member's avatar is listed for that member only, not for the admin", async () => {
@@ -344,18 +348,6 @@ describe("GET /market", () => {
     expect(refs).not.toContain(bobSkill);
     // 乙自己看得见、算「我写的」。
     expect(itemOf(await marketOf(asBob()), bobSkill).category).toBe("my-skill");
-  });
-
-  test("the admin sees what a member's bot in its own tenant holds", async () => {
-    const granted = await send(
-      asBob(),
-      "/grants",
-      post({ kind: "skill", ref: teamSkill, agentId: botB }),
-    );
-    expect(granted.status).toBe(200);
-    expect(
-      onBot(itemOf(await marketOf(asAdmin()), teamSkill), botB)?.installed,
-    ).toBe(true);
   });
 
   test("a listed app installs as listed; a team-account app is a grant request for a member and an install for an admin", async () => {
@@ -448,11 +440,8 @@ describe("GET /market", () => {
     });
     expect(onBot(item, botP)?.pendingRequestId).toBeNull();
 
-    // 申请是甲的：乙和管理员的市场里这一项没有在等的申请。
+    // 申请是甲的：乙的市场里这一项照旧。
     expect(itemOf(await marketOf(asBob()), teamApp).status).toBe("未安装");
-    expect(
-      onBot(itemOf(await marketOf(asAdmin()), teamApp), botA)?.pendingRequestId,
-    ).toBeNull();
   });
 
   test("a catalogue entry nobody added is an enable request for a member and add-first for an admin", async () => {

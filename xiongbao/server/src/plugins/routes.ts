@@ -5606,14 +5606,12 @@ export function createPluginRoutes(
   });
 
   // 能力市场的汇总（`GET /market`）：按当前用户算好每一项对他的分类、状态、动作。
-  // 带能力的入口：管理员列「他能改的所有员工」要以 platform 读（成员原样通过）。
+  // 与写入授予的那几条同一个带能力的入口，管理员读到的事实与他保存时一致（成员原样通过）。
   mountMarketRoutes({
     routes,
     store,
     requireUser: signedInWithCapability,
     canManage: canManageAgent,
-    asBotOwner,
-    ...(adminScope ? { adminScope } : {}),
     composioConfigured,
     directory: appDirectory,
   });

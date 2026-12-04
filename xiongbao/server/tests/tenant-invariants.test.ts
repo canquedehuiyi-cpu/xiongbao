@@ -257,9 +257,6 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/platform/routes.ts": { "adminActAsOwner(": 1, "asAdminPlatform(": 2 },
   "src/platform/store.ts": { 'runAsTenant("platform"': 3 },
   "src/plugins/logos.ts": { 'runAsTenant("platform"': 2 },
-  // 能力市场（设计稿 capability-market §5.6.1）：管理员的市场列他能改的所有员工，与管理页同读法
-  // （team-bots/routes.ts）；只读员工列表，每位员工持有什么仍在主人帧里读（asBotOwner）。
-  "src/plugins/market-routes.ts": { "asAdminPlatform(": 1 },
   // 授予时进入 Bot 主人的帧（asBotOwner），以及申请访问的收件箱（迁移 0153）：持有 capability 的管理员
   // 在 platform 帧里列出所有人的 pending 申请、按 id 读一条，处理结果经 adminActAsOwner 写回申请人的帧。
   // 申请人自己的读、撤回都在本人的帧里，不经过这些入口。
