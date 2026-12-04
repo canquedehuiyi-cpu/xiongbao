@@ -3,7 +3,13 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Bookkeeping } from "./bookkeeping";
-import { type Check, REPEAT_TASK, TASK_TITLES, type TaskName } from "./lib";
+import {
+  type Check,
+  PROJECT_WIKI_TASK,
+  REPEAT_TASK,
+  TASK_TITLES,
+  type TaskName,
+} from "./lib";
 import type { Capabilities, PromptChars } from "./metrics";
 import { addWallSplits, type WallSplit } from "./wall-split";
 
@@ -97,6 +103,8 @@ export type RunMetrics = {
   backgroundCalls?: BackgroundCalls;
   /** 这次运行学到了什么（见 {@link RunLearning}）。 */
   learning?: RunLearning;
+  /** 项目说明书对比题（`project-wiki`）：有无说明书的工具调用次数对比和「少一半」的判定（见 {@link wikiSaving}）。 */
+  wikiSaving?: WikiSaving;
   /** 这次运行用的夹具种子（夹具由种子生成的题才有）。 */
   seed?: string;
 };
@@ -195,6 +203,8 @@ export type EvalRecord = {
    * （和 Codex 的总量同一口径）；一对时记在这里，多对时记在 `pairs` 的每一项里。
    */
   controlRun?: RunMetrics;
+  /** 项目说明书对比题（`project-wiki`）：有无说明书的工具调用次数和「少一半」的判定（见 `wikiSaving`）。 */
+  wikiSaving?: WikiSaving;
   /** 这次运行用的夹具种子（重复任务合成前的单次记录；合成后在 `firstRun` / `secondRun` 里）。 */
   seed?: string;
   /** 这道题期间员工的背景调用；没有这一项的旧结果文件读作没记。 */
@@ -431,30 +441,65 @@ export function pairsOf(record: EvalRecord | undefined): PairMetrics[] {
 /** 说明书省了多少：目标是有说明书那次的工具调用次数不超过没说明书那次的一半（规格 §5.8）。 */
 export const WIKI_SAVING_TARGET = 0.5;
 
-/**
- * 项目说明书对比题（`project-wiki`，{@link combineRepeat} 合成的记录）：第一次没有说明书、第二次有，比两次的工具调用次数。
- * `ratio` 是有说明书 / 没说明书；`passed` 要两次都答对且 `withWiki <= 0.5 * withoutWiki`。任一次的次数没记到、或没说明书那次
- * 是 0 次，比不出来：`ratio` 为 null，不算过。
- */
-export function wikiSaving(record: EvalRecord): {
+export type WikiSaving = {
   withoutWiki: number | null;
   withWiki: number | null;
   ratio: number | null;
   passed: boolean;
-} {
-  const withoutWiki = record.firstRun?.toolCalls ?? null;
-  const withWiki = record.secondRun?.toolCalls ?? null;
+};
+
+function savingOfPair(
+  without: RunMetrics,
+  withWiki: RunMetrics,
+): WikiSaving & { comparable: boolean } {
+  const before = without.toolCalls;
+  const after = withWiki.toolCalls;
   const ratio =
-    withoutWiki !== null && withWiki !== null && withoutWiki > 0
-      ? withWiki / withoutWiki
-      : null;
-  const bothRight = Boolean(
-    record.firstRun?.passed && record.secondRun?.passed,
+    before !== null && after !== null && before > 0 ? after / before : null;
+  return {
+    withoutWiki: before,
+    withWiki: after,
+    ratio,
+    comparable: ratio !== null,
+    passed:
+      without.passed &&
+      withWiki.passed &&
+      ratio !== null &&
+      ratio <= WIKI_SAVING_TARGET,
+  };
+}
+
+/**
+ * 项目说明书对比题（`project-wiki`，{@link combineRepeat} 合成的记录）：第一次没有说明书、第二次有（换了一位新员工），比两次的
+ * 工具调用次数。`ratio` 是有说明书 / 没说明书；`passed` 要两次都答对且 `withWiki <= 0.5 * withoutWiki`。任一次的次数没记到、
+ * 或没说明书那次是 0 次，比不出来：`ratio` 为 null，不算过。连做多对时次数按对相加，`passed` 要每一对都过。
+ */
+export function wikiSaving(record: EvalRecord): WikiSaving {
+  const pairs = pairsOf(record).map((pair) =>
+    savingOfPair(pair.firstRun, pair.secondRun),
   );
+  if (pairs.length === 0)
+    return { withoutWiki: null, withWiki: null, ratio: null, passed: false };
+  const sum = (pick: (pair: WikiSaving) => number | null) =>
+    pairs.some((pair) => pick(pair) === null)
+      ? null
+      : pairs.reduce((total, pair) => total + (pick(pair) ?? 0), 0);
+  const withoutWiki = sum((pair) => pair.withoutWiki);
+  const withWiki = sum((pair) => pair.withWiki);
   return {
     withoutWiki,
     withWiki,
-    ratio,
-    passed: bothRight && ratio !== null && ratio <= WIKI_SAVING_TARGET,
+    ratio:
+      withoutWiki !== null && withWiki !== null && withoutWiki > 0
+        ? withWiki / withoutWiki
+        : null,
+    passed: pairs.every((pair) => pair.passed),
   };
+}
+
+/** 项目说明书对比题的记录带上对比结果（`wikiSaving` 字段）；别的题原样返回。 */
+export function withWikiSaving(record: EvalRecord): EvalRecord {
+  return record.task === PROJECT_WIKI_TASK
+    ? { ...record, wikiSaving: wikiSaving(record) }
+    : record;
 }

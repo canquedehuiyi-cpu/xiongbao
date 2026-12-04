@@ -21,13 +21,15 @@ export function isLastRunOfPair(
   return !works.slice(at + 1).some((work) => work.pairKey === pairKey);
 }
 
-/** 一对用过的员工：同组那位（组名 = 对名）和对照那位（组名 = 对名 + `-control`），只列已经建出来的。 */
+/** 一对用过的员工：同组那位（组名 = 对名）、对照那位（组名 = 对名 + `-control`）和项目说明书题里有说明书那次的新员工（组名 = 对名 + `-with-wiki`），只列已经建出来的。 */
 export function pairEmployees(
   pairKey: string,
   agentOfGroup: ReadonlyMap<string, string>,
 ): { group: string; agentId: string }[] {
-  return [pairKey, `${pairKey}-control`].flatMap((group) => {
-    const agentId = agentOfGroup.get(group);
-    return agentId ? [{ group, agentId }] : [];
-  });
+  return [pairKey, `${pairKey}-control`, `${pairKey}-with-wiki`].flatMap(
+    (group) => {
+      const agentId = agentOfGroup.get(group);
+      return agentId ? [{ group, agentId }] : [];
+    },
+  );
 }

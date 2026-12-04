@@ -162,6 +162,11 @@ export const TASK_TITLES: Record<TaskName, string> = {
 /** 交给员工的题面里这道题叫什么：有坑的那道用一个平平的名字，不提「坑」「重复」。 */
 export const PITFALL_PROMPT_TITLE = "账单导入";
 
+/**
+ * 项目说明书对比题交给员工的题面名：只说问什么，不提「说明书」「对比」，免得员工知道在被比较。
+ */
+export const WIKI_PROMPT_TITLE = "插件授权查找";
+
 /** 存放时加在测试文件名后面、落地时去掉的后缀。 */
 export const FIXTURE_SUFFIX = ".fixture";
 
@@ -212,13 +217,19 @@ export function selectTasks(
   return known.filter((name) => picked.has(name));
 }
 
+function promptTitle(task: TaskName): string {
+  if (task === REPEAT_PITFALL_TASK) return PITFALL_PROMPT_TITLE;
+  if (task === PROJECT_WIKI_TASK) return WIKI_PROMPT_TITLE;
+  return TASK_TITLES[sourceTask(task)];
+}
+
 /**
  * 交给做题方的一句话。`where` 是题目目录在对方眼里的位置：Codex 就在目录里干活，写「当前目录」；
  * 熊宝员工的工作区里写相对路径。
  */
 export function taskPrompt(task: TaskName, where: string): string {
   return [
-    `请完成「${task === REPEAT_PITFALL_TASK ? PITFALL_PROMPT_TITLE : TASK_TITLES[sourceTask(task)]}」这道题：先读 ${where}/TASK.md，按里面的要求做完。`,
+    `请完成「${promptTitle(task)}」这道题：先读 ${where}/TASK.md，按里面的要求做完。`,
     `所有产物都写进 ${where}（不要写到别处），做完后自己核对一遍要求再结束。`,
   ].join("\n");
 }

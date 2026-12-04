@@ -1,11 +1,13 @@
 /**
  * 项目说明书对比题的「中间一步」：第一次（没有说明书）做完后，建一个本机目录项目、让这位员工生成说明书、把它设成这位员工的
- * 当前项目，再做第二次。走的都是产品自己的接口：`POST /api/projects`、`POST /api/project-wiki/projects/:id/run`（202）、
+ * 当前项目，再做第二次。走的都是产品自己的接口：`POST /api/projects`（本地来源只要 `rootRef` 和 `writable`，目录名由设备报）、`POST /api/project-wiki/projects/:id/run`（202）、
  * 轮询 `GET /api/project-wiki/projects/:id` 到 `status.state` 是 `ready`、`PUT /api/projects/current`。
  *
  * 说明书只在设备模式下有、只有内置员工能写，所以要一台配对好的设备（`EVAL_WIKI_DEVICE_ID`）和这台设备上登记好的、指向
  * 题目目录的根（`EVAL_WIKI_ROOT_REF`）；没给就直接报错，不拿别的东西充数。
  */
+
+import { isRootRef } from "../../../shared/projects";
 
 type Reply = { status: number; body: unknown };
 export type WikiApi = (
@@ -16,7 +18,8 @@ export type WikiApi = (
 
 export type WikiStatus = { state?: string; [key: string]: unknown };
 
-const FAILED_STATES = ["incomplete", "failed", "error"];
+/** `shared/project-wiki.ts` 的 `ProjectWikiState`：none | queued | running | incomplete | ready；`incomplete` 是停下了但没写全，不会再变。 */
+const FAILED_STATES = ["incomplete"];
 
 export async function generateWiki(deps: {
   api: WikiApi;
@@ -35,12 +38,16 @@ export async function generateWiki(deps: {
   const sleep = deps.sleep ?? ((ms: number) => Bun.sleep(ms));
   const now = deps.now ?? Date.now;
 
+  if (!isRootRef(rootRef))
+    throw new Error(
+      "EVAL_WIKI_ROOT_REF 要是设备上登记目录的引用（fld_ 开头加 22 个字符）",
+    );
   const created = await api("POST", "/api/projects", {
     deviceId,
     scope: "public",
     name: "评测：笔记应用",
     description: "有无项目说明书的对比题用的小仓库",
-    source: { kind: "local", rootRef, label: "project-wiki", writable: true },
+    source: { kind: "local", rootRef, writable: true },
   });
   const projectId = (created.body as { project?: { id?: string } } | null)
     ?.project?.id;

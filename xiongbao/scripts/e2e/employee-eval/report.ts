@@ -23,6 +23,7 @@ import {
   HARD_SUITE,
   isDeliverableTask,
   MANUAL_TASKS,
+  PROJECT_WIKI_TASK,
   REPEAT_PITFALL_TASK,
   REPEAT_TASKS,
   TASK_TITLES,
@@ -42,6 +43,8 @@ import {
   pairsOf,
   type RunLearning,
   type RunMetrics,
+  WIKI_SAVING_TARGET,
+  wikiSaving,
 } from "./records";
 import { INTERACTION_STAGE } from "./smoke-interaction";
 import { secondsCell } from "./wall-split";
@@ -556,6 +559,24 @@ export function repeatVerdicts(sides: Sides): string[] {
           Math.round(average.steps.change) <= -REPEAT_TARGET_PERCENT &&
           Math.round(average.input.change) <= -REPEAT_TARGET_PERCENT;
         return `- **${tag}**${control}：平均步数 ${percentText(average.steps.change)}、平均输入 token ${percentText(average.input.change)}（${average.valid}/${average.total} 对有效）；目标是两项都降 ≥${REPEAT_TARGET_PERCENT}%：${met ? "✅ 达标" : "❌ 未达标"}`;
+      }),
+  );
+}
+
+/**
+ * 项目说明书对比题：每一侧一句话，说没说明书、有说明书两次的工具调用次数、比值，和是否达到「有说明书不超过一半」。
+ * 两次是两位不同的员工（有说明书那次是新员工），所以只比工具调用次数，不比学习。
+ */
+export function wikiVerdicts(sides: Sides): string[] {
+  return sides.flatMap(([label, results]) =>
+    (results?.records ?? [])
+      .filter((record) => record.task === PROJECT_WIKI_TASK)
+      .map((record) => {
+        const saving = record.wikiSaving ?? wikiSaving(record);
+        const count = (value: number | null) => (value === null ? DASH : value);
+        const ratio =
+          saving.ratio === null ? DASH : `${Math.round(saving.ratio * 100)}%`;
+        return `- **${label} · 项目说明书**：没有说明书 ${count(saving.withoutWiki)} 次工具调用，有说明书 ${count(saving.withWiki)} 次（${ratio}）；两次是两位不同的员工；目标是有说明书不超过没有的 ${Math.round(WIKI_SAVING_TARGET * 100)}% 且两次都答对：${saving.passed ? "✅ 达标" : "❌ 未达标"}`;
       }),
   );
 }
@@ -1315,6 +1336,7 @@ export function renderReport(results: EvalResults[]): string {
     ["Codex", codex] as const,
   ];
   const verdicts = repeatVerdicts(repeatSides);
+  const wikiLines = wikiVerdicts(repeatSides);
   if (repeatTable.length)
     out.push(
       repeatSides.some(([, results]) =>
@@ -1335,7 +1357,7 @@ export function renderReport(results: EvalResults[]): string {
         repeatTable,
       ),
       "",
-      "两次在各自干净的目录里做，各开一段新对话，员工是同一位；变化是第二次相对第一次。Codex 每次都是全新的环境，没有跨次的记忆，只作对照。",
+      "两次在各自干净的目录里做，各开一段新对话，员工是同一位（项目说明书那道除外：有说明书那次是一位新员工，见后面）；变化是第二次相对第一次。Codex 每次都是全新的环境，没有跨次的记忆，只作对照。",
       "",
       ...(verdicts.length
         ? [
@@ -1346,6 +1368,9 @@ export function renderReport(results: EvalResults[]): string {
             ...verdicts,
             "",
           ]
+        : []),
+      ...(wikiLines.length
+        ? ["**项目说明书：有无说明书的工具调用次数**", "", ...wikiLines, ""]
         : []),
     );
 

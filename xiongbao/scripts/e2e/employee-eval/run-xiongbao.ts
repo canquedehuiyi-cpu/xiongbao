@@ -43,7 +43,8 @@
  *                     （repeat、repeat-pitfall 只能点名：同一道题在同一位员工身上连做两次，记 firstRun / secondRun；
  *                     repeat 是多步办公题，repeat-pitfall 是第一次有坑、学会后能跳过的账单导入题）；
  *                     project-wiki 也只能点名：同一道找答案的题，第一次没有项目说明书，第二次先生成说明书，比工具调用次数（要配对设备，设
- *                     EVAL_WIKI_DEVICE_ID 和 EVAL_WIKI_ROOT_REF）；
+ *                     EVAL_WIKI_DEVICE_ID、EVAL_WIKI_ROOT_REF 和 EVAL_WIKI_ROOT_DIR，后者是前者登记的目录，要就是第二次运行的目录）；
+ *                     有说明书那次用一位新员工，不是第一次那位）；
  *                     smoke 套件里是场景名，另有 background
  *   EVAL_REPEAT_PAIRS 重复类的题（repeat、repeat-pitfall、project-wiki）连做几对，1 到 6，默认 1；每一对一位新员工、新种子（有坑可学的题），
  *                     复盘和技能只在同一对内有效；报告给出每一对和平均值
@@ -241,6 +242,7 @@ import {
   type EvalRecord,
   type EvalResults,
   type RunLearning,
+  withWikiSaving,
   writeResults,
 } from "./records";
 import { withRerun } from "./rerun";
@@ -2424,17 +2426,24 @@ function taskWork(
   // 一对（`repeat_pairs` 为 1）时目录和键还是原来的 `repeat-first`；多对加上第几对。
   const pairPart = pair && pair.total > 1 ? `-p${pair.index}` : "";
   const key = pair ? `${task}${pairPart}-${pair.round}` : task;
-  const where = `eval/${key}`;
+  // 项目说明书题：目录名不提题名和「第几次」，员工看到的路径不透露在比较什么。
+  const where =
+    task === PROJECT_WIKI_TASK && pair
+      ? `eval/lookup${pairPart}-${pair.round === "first" ? "a" : "b"}`
+      : `eval/${key}`;
   return {
     key,
     task,
     ...(pair
       ? {
           // 对照运行的员工另算一组（新员工），整对跳过时按 pairKey 认。
+          // 项目说明书题有说明书的那次也是新员工（没有第一次攒下的记忆、技能），所以另算一组。
           group:
             pair.round === "control"
               ? `${task}${pairPart}-control`
-              : `${task}${pairPart}`,
+              : task === PROJECT_WIKI_TASK && pair.round === "second"
+                ? `${task}${pairPart}-with-wiki`
+                : `${task}${pairPart}`,
           pairKey: `${task}${pairPart}`,
           pair,
         }
@@ -2668,8 +2677,22 @@ try {
     let record: EvalRecord | undefined;
     try {
       // 项目说明书对比题：第一次（没说明书）做完后，第二次开始前先让这位员工生成说明书。
-      if (work.task === PROJECT_WIKI_TASK && work.pair?.round === "second")
-        await prepareProjectWiki(work);
+      if (work.task === PROJECT_WIKI_TASK && work.pair?.round === "second") {
+        try {
+          await prepareProjectWiki(work);
+        } catch (thrown) {
+          // 说明书没备好：第一次的记录留下，这一对不再做第二次，整次评测记为中止（配置或设备问题要被看见）。
+          const reason =
+            thrown instanceof Error ? thrown.message : String(thrown);
+          notes.push(`${work.key} 没做：${reason}，只留没有说明书的第一次`);
+          if (firstRound) records.push(firstRound);
+          if (work.pairKey) skipped.add(work.pairKey);
+          firstRound = undefined;
+          failed = true;
+          if (work.pairKey) await releasePairEmployees(work.pairKey);
+          continue;
+        }
+      }
       record = await runWork(work);
       // 交付题没过：新员工、新夹具重跑一次，结果取重跑那次（reruns 记 1）；重跑出错或来不及就保留第一次。
       if (record && work.task && isDeliverableTask(work.task) && !work.pair)
@@ -2758,7 +2781,7 @@ try {
         work.pair &&
         parts.length + (skippedPairs.get(work.task) ?? 0) === work.pair.total
       ) {
-        records.push(combinePairs(work.task, parts));
+        records.push(withWikiSaving(combinePairs(work.task, parts)));
         donePairs.delete(work.task);
       }
     } else if (record && !work.group) records.push(record);
@@ -2787,25 +2810,34 @@ try {
 
 // 有对被跳过或中途出错时，已完成的各对也要留下。
 for (const [task, parts] of donePairs)
-  records.push(combinePairs(task as TaskName, parts));
+  records.push(withWikiSaving(combinePairs(task as TaskName, parts)));
 
 /**
- * 项目说明书对比题的第二次之前：用 `EVAL_WIKI_DEVICE_ID`（配对设备）和 `EVAL_WIKI_ROOT_REF`（设备上登记的题目目录的根）
- * 建项目、生成说明书、设成这位员工的当前项目（见 `project-wiki-run.ts`）。没给这两项就中止，不拿别的东西充数。
+ * 项目说明书对比题的第二次之前：建一位新员工（和第一次同样的配置，但没有第一次攒下的记忆和技能），用 `EVAL_WIKI_DEVICE_ID`
+ * （配对设备）和 `EVAL_WIKI_ROOT_REF`（设备上登记的题目目录的引用）建项目、让这位员工生成说明书、设成它的当前项目
+ * （见 `project-wiki-run.ts`）。`EVAL_WIKI_ROOT_DIR` 要写明这个引用登记的目录，并且就是这一次运行的目录，对不上就中止，
+ * 免得给一个和员工干活的目录无关的目录生成说明书。没给这几项也中止，不拿别的东西充数。
  */
 async function prepareProjectWiki(work: Work) {
   const deviceId = process.env.EVAL_WIKI_DEVICE_ID?.trim();
   const rootRef = process.env.EVAL_WIKI_ROOT_REF?.trim();
-  const agentId = work.group ? agentOfGroup.get(work.group) : undefined;
-  if (!deviceId || !rootRef)
+  const rootDir = process.env.EVAL_WIKI_ROOT_DIR?.trim();
+  if (!deviceId || !rootRef || !rootDir)
     throw new Error(
-      "project-wiki 要一台配对设备：请设 EVAL_WIKI_DEVICE_ID 和 EVAL_WIKI_ROOT_REF",
+      "project-wiki 要一台配对设备：请设 EVAL_WIKI_DEVICE_ID、EVAL_WIKI_ROOT_REF 和 EVAL_WIKI_ROOT_DIR",
     );
-  if (!agentId) throw new Error("project-wiki 第二次开始前没有第一次的员工");
-  console.log(`   ${work.key}：先生成项目说明书`);
+  const runDir = join(WORKSPACE, work.where);
+  if (resolve(rootDir) !== resolve(runDir))
+    throw new Error(
+      `EVAL_WIKI_ROOT_DIR（${resolve(rootDir)}）不是这一次运行的目录（${resolve(runDir)}），说明书会建在别处`,
+    );
+  if (!work.group) throw new Error("project-wiki 的第二次没有员工组");
+  const agentId = await newEmployee(work.label, true);
+  agentOfGroup.set(work.group, agentId);
+  console.log(`   ${work.key}：新员工 ${agentId}，先生成项目说明书`);
   const made = await generateWiki({ api, agentId, deviceId, rootRef });
   notes.push(
-    `${work.key}：项目 ${made.projectId} 的说明书已生成（${made.state}）`,
+    `${work.key}：项目 ${made.projectId} 的说明书已生成（${made.state}）；有说明书这次和没说明书那次是两位不同的员工`,
   );
 }
 

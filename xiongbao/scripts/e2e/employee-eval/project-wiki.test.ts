@@ -1,9 +1,19 @@
 import { afterAll, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { checkProjectWiki, wikiGoldFiles } from "./check-project-wiki";
 import { CHECKERS } from "./checkers";
-import { materialize, selectTasks } from "./lib";
+import { materialize, selectTasks, taskPrompt } from "./lib";
+import { pairEmployees } from "./pair-quota";
 import { generateWiki } from "./project-wiki-run";
-import { combineRepeat, type EvalRecord, wikiSaving } from "./records";
+import {
+  combineRepeat,
+  type EvalRecord,
+  type EvalResults,
+  wikiSaving,
+  withWikiSaving,
+} from "./records";
+import { wikiVerdicts } from "./report";
 import { cleanup, emptyDir, failed, write } from "./test-support";
 
 afterAll(cleanup);
@@ -95,7 +105,7 @@ test("generateWiki creates, runs, polls until ready and picks the project", asyn
   const outcome = await generateWiki({
     agentId: "a1",
     deviceId: "d1",
-    rootRef: "root-1",
+    rootRef: "fld_aaaaaaaaaaaaaaaaaaaaaa",
     pollMs: 0,
     sleep: async () => undefined,
     api: async (method, path) => {
@@ -124,7 +134,7 @@ test("generateWiki reports a wiki that ends incomplete", async () => {
     generateWiki({
       agentId: "a1",
       deviceId: "d1",
-      rootRef: "root-1",
+      rootRef: "fld_aaaaaaaaaaaaaaaaaaaaaa",
       sleep: async () => undefined,
       api: async (method, path) =>
         path === "/api/projects"
@@ -134,4 +144,73 @@ test("generateWiki reports a wiki that ends incomplete", async () => {
             : { status: 200, body: { status: { state: "incomplete" } } },
     }),
   ).rejects.toThrow("incomplete");
+});
+
+test("the prompt gives nothing away about the comparison", () => {
+  for (const where of ["eval/lookup-a", "eval/lookup-b"]) {
+    const prompt = taskPrompt("project-wiki", where);
+    expect(prompt).toContain("插件授权查找");
+    for (const word of ["说明书", "wiki", "对比", "project-wiki"])
+      expect(prompt.toLowerCase()).not.toContain(word);
+  }
+  const task = readFileSync(
+    join(import.meta.dir, "fixtures/project-wiki/TASK.md"),
+    "utf8",
+  );
+  expect(task).not.toContain("说明书");
+});
+
+test("the with-wiki employee is its own group and is released with the pair", () => {
+  const agents = new Map([
+    ["project-wiki", "a1"],
+    ["project-wiki-with-wiki", "a2"],
+  ]);
+  expect(pairEmployees("project-wiki", agents)).toEqual([
+    { group: "project-wiki", agentId: "a1" },
+    { group: "project-wiki-with-wiki", agentId: "a2" },
+  ]);
+});
+
+test("generateWiki refuses a root reference the server would reject", async () => {
+  await expect(
+    generateWiki({
+      agentId: "a1",
+      deviceId: "d1",
+      rootRef: "not-a-ref",
+      api: async () => ({ status: 500, body: {} }),
+    }),
+  ).rejects.toThrow("EVAL_WIKI_ROOT_REF");
+});
+
+test("withWikiSaving puts the verdict on the record and the report prints it", () => {
+  const combined = combineRepeat(
+    record(true, 20),
+    record(true, 9),
+    "project-wiki",
+  );
+  const stored = withWikiSaving(combined);
+  expect(stored.wikiSaving).toEqual({
+    withoutWiki: 20,
+    withWiki: 9,
+    ratio: 0.45,
+    passed: true,
+  });
+  expect(
+    withWikiSaving({ ...combined, task: "code" }).wikiSaving,
+  ).toBeUndefined();
+  const results = { records: [stored] } as unknown as EvalResults;
+  const [line] = wikiVerdicts([["熊宝", results]]);
+  expect(line).toContain("20 次");
+  expect(line).toContain("9 次");
+  expect(line).toContain("45%");
+  expect(line).toContain("两位不同的员工");
+  expect(line).toContain("✅ 达标");
+  const missed = withWikiSaving(
+    combineRepeat(record(true, 20), record(true, 15), "project-wiki"),
+  );
+  expect(
+    wikiVerdicts([
+      ["熊宝", { records: [missed] } as unknown as EvalResults],
+    ])[0],
+  ).toContain("❌ 未达标");
 });
