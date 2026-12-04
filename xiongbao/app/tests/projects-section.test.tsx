@@ -448,6 +448,29 @@ test("a running wiki shows progress and waits for the device", async () => {
   expect(view.queryByRole("button", { name: "更新说明书" })).toBeNull();
 });
 
+test("an unfinished wiki says why it stopped, next to 未完成", async () => {
+  const contracts = project({});
+  const note =
+    "项目所在的设备暂停了：有一项操作的结果不明。请在「设置 › 电脑与设备」里核查并恢复这台设备，再点「更新」接着写。";
+  serve(
+    { [study.id]: [contracts] },
+    {
+      [contracts.id]: wikiStatus({
+        notebookId: "66666666-6666-4666-8666-666666666666",
+        state: "incomplete",
+        pages: 3,
+        written: 3,
+        planned: 12,
+        note,
+      }),
+    },
+  );
+  const { view } = draw();
+  const line = await view.findByText(`说明书：未完成，已写 3 页。${note}`);
+  expect(line.getAttribute("role")).toBe("status");
+  expect(view.getByRole("button", { name: "更新说明书" })).toBeTruthy();
+});
+
 test("a ready wiki links to the knowledge base", async () => {
   const contracts = project({});
   const notebookId = "66666666-6666-4666-8666-666666666666";

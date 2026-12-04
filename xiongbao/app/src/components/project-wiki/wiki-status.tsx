@@ -27,18 +27,22 @@ export function wikiBookSummary(book: {
   ].join(" · ");
 }
 
-/** What the projects page says about one project's wiki, or null when there is none yet. */
+/**
+ * What the projects page says about one project's wiki, or null when there is none yet. When the last
+ * run stopped short, the server's sentence on why (and what to do) follows.
+ */
 export function wikiStatusSentence(status: ProjectWikiStatus): string | null {
   const commit = status.commit
     ? `，对应提交 ${shortCommit(status.commit)}`
     : "";
+  const why = status.note ? `。${status.note}` : "";
   switch (status.state) {
     case "none":
       return null;
     case "ready":
-      return `说明书：已生成，${status.pages} 页${commit}`;
+      return `说明书：已生成，${status.pages} 页${commit}${why}`;
     case "incomplete":
-      return `说明书：未完成，已写 ${status.pages} 页${commit}`;
+      return `说明书：未完成，已写 ${status.pages} 页${commit}${why}`;
     case "queued":
     case "running": {
       const progress =

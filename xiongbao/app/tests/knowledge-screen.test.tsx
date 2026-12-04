@@ -125,7 +125,8 @@ function draw(
   {
     entry = "/capabilities/knowledge",
     lessonRefusal,
-  }: { entry?: string; lessonRefusal?: string } = {},
+    removeRefusal,
+  }: { entry?: string; lessonRefusal?: string; removeRefusal?: string } = {},
 ) {
   const state = { notebooks: initial, nextId: 0 };
   const notebookJson = (notebook: FakeNotebook) => ({
@@ -295,6 +296,8 @@ function draw(
         });
       }
       if (method === "DELETE") {
+        if (removeRefusal)
+          return Response.json({ error: removeRefusal }, { status: 403 });
         // The server's rule: a revision that is not the current one is a 409, and nothing is erased.
         if (body?.revision !== undefined && body.revision !== source.revision)
           return stale();
@@ -937,5 +940,22 @@ test("a lesson past the book's cap is refused with the server's sentence", async
   await user.click(form.getByRole("button", { name: "记下这条经验" }));
   expect((await form.findByRole("alert")).textContent).toBe(
     "经验最多 200 条。删掉几条再记。",
+  );
+});
+
+test("a failed delete in a project wiki book is said once, under the list it was in", async () => {
+  const { view, user } = draw([wikiBook()], {
+    entry: `/capabilities/knowledge?notebook=${WIKI_ID}`,
+    removeRefusal: "删不掉这一页。",
+  });
+  await user.click(
+    await view.findByRole("button", { name: "删除 跑测试前先起本地 Postgres" }),
+  );
+  const said = await view.findAllByText("删不掉这一页。");
+  expect(said).toHaveLength(1);
+  // Under 经验, where the lesson is, not under 说明书 as well.
+  const lessons = view.getByRole("list", { name: "经验" });
+  expect(lessons.parentElement?.contains(said[0] as HTMLElement) ?? false).toBe(
+    true,
   );
 });

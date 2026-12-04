@@ -673,20 +673,27 @@ function SourceRowActions({
   );
 }
 
-/** Under a list of sources: a delete that failed, and the editor for the one being edited. */
+/**
+ * Under a list of sources: a delete that failed, and the editor for the one being edited. A screen with
+ * two lists over the same rows says a failed delete under one of them only (`showsRemoveError`).
+ */
 function SourceRowsFooter({
   feedback,
   rows,
   sources,
+  showsRemoveError = true,
 }: {
   feedback: Feedback;
   rows: SourceRows;
   sources: KnowledgeSourceSummary[];
+  showsRemoveError?: boolean;
 }) {
   const editingSource = sources.find((source) => source.id === rows.editing);
   return (
     <>
-      {rows.remove.error && !isKnowledgeConflict(rows.remove.error) ? (
+      {showsRemoveError &&
+      rows.remove.error &&
+      !isKnowledgeConflict(rows.remove.error) ? (
         <p className="mt-2 text-destructive text-sm" role="alert">
           {rows.remove.error.message}
         </p>
@@ -741,6 +748,10 @@ function WikiPagesSection({
       source.directoryId === lessonDirectory.id);
   const lessons = sources.filter(isLesson);
   const pages = sources.filter((source) => !isLesson(source));
+  // A failed delete is said once: under 经验 when it was a lesson, under 说明书 otherwise.
+  const removedLesson = lessons.some(
+    (source) => source.id === rows.remove.variables?.sourceId,
+  );
 
   const list = (entries: KnowledgeSourceSummary[], label: string) => (
     <ItemGroup aria-label={label} className="mt-3">
@@ -761,7 +772,12 @@ function WikiPagesSection({
         ) : (
           list(pages, "说明书的页")
         )}
-        <SourceRowsFooter feedback={feedback} rows={rows} sources={pages} />
+        <SourceRowsFooter
+          feedback={feedback}
+          rows={rows}
+          showsRemoveError={!removedLesson}
+          sources={pages}
+        />
       </PageSection>
       <PageSection
         action={
@@ -787,7 +803,12 @@ function WikiPagesSection({
         ) : (
           list(lessons, "经验")
         )}
-        <SourceRowsFooter feedback={feedback} rows={rows} sources={lessons} />
+        <SourceRowsFooter
+          feedback={feedback}
+          rows={rows}
+          showsRemoveError={removedLesson}
+          sources={lessons}
+        />
         {noting && lessonDirectory ? (
           <AddSourceForm
             directoryId={lessonDirectory.id}
