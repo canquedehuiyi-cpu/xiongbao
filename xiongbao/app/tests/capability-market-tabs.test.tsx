@@ -96,7 +96,8 @@ test("/capabilities/skills 打开技能页签，技能是当前页签，别的�
       (link) => link.querySelector("[data-slot='entry-label']")?.textContent,
     ),
   ).toEqual(["技能"]);
-  expect(view.getByRole("heading", { name: "技能" })).toBeTruthy();
+  // 市场不再画只写页签名的占位标题（Task 6）；页签内容是以页签名命名的那一块。
+  expect(view.getByRole("region", { name: "技能" })).toBeTruthy();
 });
 
 test("/capabilities/connectors 是连接器页签", async () => {

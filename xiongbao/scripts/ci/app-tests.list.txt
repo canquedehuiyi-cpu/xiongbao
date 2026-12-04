@@ -373,6 +373,7 @@ tests/manage-paths.test.ts
 tests/mark-open-channel-read.test.tsx
 tests/markdown-chips.test.ts
 tests/market-install.test.ts
+tests/market-screen.test.tsx
 tests/memory-card-holders.test.tsx
 tests/memory-settings.test.tsx
 tests/merge-stored-messages.test.ts

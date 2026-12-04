@@ -57,7 +57,11 @@ export function skillsMarketSearch(
       ? { new: true as const }
       : {}),
     ...(edit ? { edit } : {}),
-    ...(view ? { view } : {}),
+    /*
+     * 市场自己的 `view=market|mine` 不算旧参数：路由每次建地址都会跑一遍这里，要是把它也存进 `legacy`，
+     * 团队版切到「我的技能」时地址里就多出一段 `legacy`。
+     */
+    ...(view && view !== "market" && view !== "mine" ? { view } : {}),
   };
   return {
     ...marketSearch(search),

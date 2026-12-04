@@ -223,6 +223,12 @@ const KEPT: readonly Kept[] = [
     text: "人才市场 · 从我的电脑招",
     reason: "引用招人页签「从我的电脑招」的名字，同上",
   },
+  {
+    file: "app/src/components/market/market-screen.tsx",
+    text: "插件市场",
+    reason:
+      "能力市场按用户 2026-12-04 要求恢复「插件市场 / 我的插件」（docs/specs/2026-12-04-capability-market-design.md §5.1）",
+  },
 ];
 
 type UiString = { file: string; number: number; text: string };
