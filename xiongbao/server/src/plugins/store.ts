@@ -161,7 +161,13 @@ import {
 } from "./entra-access";
 import { type ListedTool, McpServerError } from "./mcp";
 import { registerDynamicClient } from "./oauth";
-import { grantedByOwner, ownerStillGives } from "./owner-grants";
+import {
+  type GivenApp,
+  grantedByOwner,
+  ownerStillGives,
+  SHARED_PRESET_ADMIN_ONLY,
+} from "./owner-grants";
+import { ownerIsAdmin } from "./owner-is-admin";
 import { shareTargetOf } from "./share-target";
 import {
   type AccountMode,
@@ -1940,16 +1946,22 @@ function catalogueRowId(key: string) {
 }
 
 /**
- * Which of the rows a key names is "the caller's": the team's, then the frame's own, then the rest.
+ * Which of the rows a key names is "the caller's": the frame's own app (an `own-` row), then the
+ * team's, then an older row stamped with the frame, then the rest.
  *
  * Not a preference about tidiness. The SELECT policy admits `system` rows to every workspace, so the
  * team's `google-drive` and the deployment's own catalogue row carry the same key, and taking
  * whichever came first would hand a person somebody else's credential, tool list and grants. The
  * team's row is the one an administrator configured for everybody (G01-E P10); a row stamped with the
- * frame itself (one written before the team tenant existed) comes after it, and `system` last.
+ * frame itself that is not an `own-` row (one written before the team tenant existed) comes after it,
+ * and `system` last.
+ *
+ * 本人的应用（`own-` 行）排在最前（规格 §5.2）：授予按目录键记，不按行记。管理员可以在一些人已经有了自己那份
+ * 之后，再把同一个目录条目加成站点预置（他看不到别人的行，所以不拒绝）。对已有自己那份的人，他自己的行照旧
+ * 应答他员工的授予和调用，用的是他自己的令牌和账号，不会悄悄换成预置；别人读不到他的行，拿到的是预置。
  */
 function ownRowFirst() {
-  return sql`case when ${mcpServers.tenantId} = ${TEAM_TENANT} then 0 when ${mcpServers.tenantId} = ${currentTenant()} then 1 else 2 end`;
+  return sql`case when ${mcpServers.tenantId} = ${currentTenant()} and ${mcpServers.id} like 'own-%' then 0 when ${mcpServers.tenantId} = ${TEAM_TENANT} then 1 when ${mcpServers.tenantId} = ${currentTenant()} then 2 else 3 end`;
 }
 
 /**
@@ -4549,6 +4561,52 @@ export function createPluginStore(options: PluginStoreOptions) {
     ...(options.sharedAdmits ? { sharedAudience: options.sharedAdmits } : {}),
   });
 
+  /**
+   * 一位员工在这些服务器行（应用键或行 id）上的应用授予，删掉并各写一行轨迹，答删掉了哪些（按引用排序，
+   * 答复不随删除顺序变）。`ownersOnly` 时只删主人做的（`granted_as = owner`）。
+   */
+  async function revokeAppGrantsOn(
+    serverIds: string[],
+    agentId: string,
+    by: string,
+    options: { ownersOnly: boolean },
+  ): Promise<string[]> {
+    if (serverIds.length === 0) return [];
+    const held = and(
+      eq(pluginGrants.kind, "mcp"),
+      eq(pluginGrants.agentId, agentId),
+      ...(options.ownersOnly ? [eq(pluginGrants.grantedAs, "owner")] : []),
+    );
+    const refs = (
+      await database
+        .select({ ref: pluginGrants.ref })
+        .from(pluginGrants)
+        .where(held)
+    )
+      .map((row) => row.ref)
+      .filter((ref) => serverIds.includes(ref.split("/")[0] ?? ""));
+    if (refs.length === 0) return [];
+    const removed = await database
+      .delete(pluginGrants)
+      .where(and(held, inArray(pluginGrants.ref, refs)))
+      .returning({ ref: pluginGrants.ref, grantedAs: pluginGrants.grantedAs });
+    for (const { ref, grantedAs } of removed)
+      await recordAuditEvent(auditStore, {
+        eventType: "configuration.changed",
+        targetType: grantTargetType("mcp"),
+        targetId: ref,
+        payload: {
+          actor: by,
+          change: "plugin_revoked",
+          kind: "mcp",
+          ref,
+          bot: agentId,
+          ...(grantedAs === "owner" ? { grantedAs: "owner" } : {}),
+        },
+      });
+    return removed.map((row) => row.ref).sort();
+  }
+
   return {
     ...arcadeAttempts,
     /**
@@ -4558,6 +4616,34 @@ export function createPluginStore(options: PluginStoreOptions) {
     async ownsServer(serverId: string): Promise<boolean> {
       const row = await serverRowAt(serverId);
       return row !== undefined && isCallersOwnRow(row);
+    },
+
+    /**
+     * 授予要问的那三件事（`./owner-grants` 的 `ownerGrantRefusal`）：应答这个地址的那一行是不是调用人自己的、
+     * 是不是站点预置、调用是不是进站点的共用账号。读不到为 null。和调用同一个读法（`serverRowAt`），所以同一个
+     * 目录键在主人这里应答的是他自己的行。
+     */
+    async grantableApp(serverId: string): Promise<GivenApp | null> {
+      const row = await serverRowAt(serverId);
+      if (!row) return null;
+      let sharedAccount = false;
+      const toolkit = appOf(row.url);
+      if (toolkit) {
+        const app = await brokeredAppRow(toolkit);
+        sharedAccount =
+          app?.accountMode === "shared" &&
+          schemeKind(app.authScheme) !== "none";
+      }
+      return {
+        own: isCallersOwnRow(row),
+        preset: row.tenantId === TEAM_TENANT,
+        sharedAccount,
+      };
+    },
+
+    /** 这个人此刻是不是管理员，按 `user_roles`（`./owner-is-admin`）。 */
+    personIsAdmin(userId: string): Promise<boolean> {
+      return ownerIsAdmin(database, userId);
     },
 
     /**
@@ -7913,46 +7999,26 @@ export function createPluginStore(options: PluginStoreOptions) {
      * 收回员工的主人在一个应用上给的（X3，`revokeOwnerGrants`）：这些服务器行上主人做的每一条授予，
      * 管理员做的一条都不动。答收回了哪些，每一条各写一行轨迹，和 {@link revoke} 一样。
      */
-    async revokeOwnerGrants(
+    revokeOwnerGrants(
       serverIds: string[],
       agentId: string,
       by: string,
     ): Promise<string[]> {
-      if (serverIds.length === 0) return [];
-      const owned = and(
-        eq(pluginGrants.kind, "mcp"),
-        eq(pluginGrants.agentId, agentId),
-        eq(pluginGrants.grantedAs, "owner"),
-      );
-      const refs = (
-        await database
-          .select({ ref: pluginGrants.ref })
-          .from(pluginGrants)
-          .where(owned)
-      )
-        .map((row) => row.ref)
-        .filter((ref) => serverIds.includes(ref.split("/")[0] ?? ""));
-      if (refs.length === 0) return [];
-      const removed = await database
-        .delete(pluginGrants)
-        .where(and(owned, inArray(pluginGrants.ref, refs)))
-        .returning({ ref: pluginGrants.ref });
-      const taken = removed.map((row) => row.ref);
-      for (const ref of taken)
-        await recordAuditEvent(auditStore, {
-          eventType: "configuration.changed",
-          targetType: grantTargetType("mcp"),
-          targetId: ref,
-          payload: {
-            actor: by,
-            change: "plugin_revoked",
-            kind: "mcp",
-            ref,
-            bot: agentId,
-            grantedAs: "owner",
-          },
-        });
-      return taken;
+      return revokeAppGrantsOn(serverIds, agentId, by, { ownersOnly: true });
+    },
+
+    /**
+     * 员工的主人从自己的员工上拿掉一个应用（`DELETE /for/:agentId/apps/:app/give`）：这些服务器行上的每一条授予，
+     * 不管当初是主人装的、自助安装的还是管理员给的。主人装、主人拿，都不需要管理员（规格 §5.2）；只收回主人
+     * 自己的那几条，会让「已从这位员工拿掉」这句话在管理员也给过同一个应用时不是真的。答收回了哪些。
+     * 调用方先确认员工是调用人自己的。
+     */
+    revokeAppGrants(
+      serverIds: string[],
+      agentId: string,
+      by: string,
+    ): Promise<string[]> {
+      return revokeAppGrantsOn(serverIds, agentId, by, { ownersOnly: false });
     },
 
     async revoke(
@@ -8495,11 +8561,21 @@ export function createPluginStore(options: PluginStoreOptions) {
               .from(mcpTools)
               .innerJoin(mcpServers, eq(mcpServers.id, mcpTools.serverId))
               .where(inArray(serverKeyOfToolRow, grantedApps))
-              .orderBy(asc(mcpTools.name));
+              .orderBy(asc(mcpTools.name), ownRowFirst());
       // A set, so this is a lookup per row rather than a walk of the grants per row.
       const granted = new Set(toolRefs);
+      /*
+       * 一个 ref 只给一份：同一个目录键可以有两行（主人自己的一行和后来加的站点预置），两行都列着同名的动作。
+       * 留 `ownRowFirst` 排在前面的那一行，也就是 `callTool` 应答的那一行（规格 §5.2）。
+       */
+      const offered = new Set<string>();
       const grantedTools = toolRows
-        .filter((row) => granted.has(`${row.serverKey}/${row.name}`))
+        .filter((row) => {
+          const ref = `${row.serverKey}/${row.name}`;
+          if (!granted.has(ref) || offered.has(ref)) return false;
+          offered.add(ref);
+          return true;
+        })
         .map((row) => {
           const ref = `${row.serverKey}/${row.name}`;
           return {
@@ -12098,6 +12174,33 @@ export function createPluginStore(options: PluginStoreOptions) {
           app?.accountMode === "shared" &&
           schemeKind(app.authScheme) !== "none";
         if (sharedApp && app) sharedAppId = app.id;
+        /*
+         * 共用账号只给管理员的员工用（规格 §5.2）：调用这一刻，员工的主人在 `user_roles` 里是管理员才往下判。
+         * 不是的（普通成员的员工、没有主人的员工、主人已被降级的员工）直接拒绝，不再走共用批准：在互不认识
+         * 的人之间，批准过的受众也不该驾驶站点运营者的账号。已经装上的授予不删，只是调用时拒绝。
+         */
+        const botOwner = sharedApp
+          ? await ownerTenantOfBot(database, input.botId)
+          : null;
+        if (
+          sharedApp &&
+          !(botOwner && (await ownerIsAdmin(database, botOwner)))
+        ) {
+          await recordAuditEvent(auditStore, {
+            eventType: "mcp.call_rejected",
+            targetType: "mcp_tool",
+            targetId: input.ref,
+            ...(input.initiator ? { initiator: input.initiator } : {}),
+            payload: {
+              actor: auditActor,
+              bot: input.botId,
+              server: serverId,
+              tool: toolName,
+              refusal: "shared_account_not_admins_bot",
+            },
+          });
+          throw new PluginRefusedError(SHARED_PRESET_ADMIN_ONLY, null);
+        }
         if (sharedApp) {
           // Shared 应用只有一个团队账号，没有可选的。
           if (names)

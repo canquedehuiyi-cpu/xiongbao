@@ -158,6 +158,8 @@ type AppCandidate = {
   hasCredential: boolean;
   /** 这个应用只有调用者自己添加的行：是他自己的，不归管理员管。 */
   own: boolean;
+  /** 应答的是站点预置（`team` 印记的行）。调用者自己也有一行同一目录键时，他自己的应答，这里为 false。 */
+  preset: boolean;
   /** 团队账号的连接状态（Shared 应用）。 */
   team: { connectedAt: Date | null; usable: boolean } | null;
   /** 除了调用者的话，还有什么说明这个应用存在：一行、一个目录条目，或 broker 的目录。 */
@@ -175,6 +177,8 @@ export type AppInspection = {
   sharedUsable: boolean;
   vouched: boolean;
   own: boolean;
+  /** 见 `AppCandidate.preset`。 */
+  preset: boolean;
 };
 
 /**
@@ -300,7 +304,11 @@ export function appAccessMethods(context: {
     return true;
   }
 
-  /** 调用者帧里看得见的所有应用行：team 的在前，自己的其次，同一顺序下按 id。 */
+  /**
+   * 调用者帧里看得见的所有应用行，按谁应答排：调用者自己添加的本人行（`own-` 开头）在前，team 的其次，同一帧
+   * 里更早的行（团队印记出现之前写的）再次，同一顺序下按 id。和 store 的 `ownRowFirst` 是同一个顺序：同一个
+   * 目录键，主人自己的行在他这里先于站点预置（规格 §5.2）。
+   */
   async function allRows(): Promise<ServerRow[]> {
     return database
       .select({
@@ -322,7 +330,7 @@ export function appAccessMethods(context: {
       })
       .from(mcpServers)
       .orderBy(
-        sql`case when ${mcpServers.tenantId} = ${TEAM_TENANT} then 0 when ${mcpServers.tenantId} = ${currentTenant()} then 1 else 2 end`,
+        sql`case when ${mcpServers.tenantId} = ${currentTenant()} and ${mcpServers.id} like 'own-%' then 0 when ${mcpServers.tenantId} = ${TEAM_TENANT} then 1 when ${mcpServers.tenantId} = ${currentTenant()} then 2 else 3 end`,
         asc(mcpServers.id),
       );
   }
@@ -371,6 +379,7 @@ export function appAccessMethods(context: {
           hasCredential: head.credentialId !== null,
           own:
             head.tenantId === currentTenant() && head.tenantId !== TEAM_TENANT,
+          preset: head.tenantId === TEAM_TENANT,
           team:
             toolkit && mode === "shared"
               ? {
@@ -435,6 +444,7 @@ export function appAccessMethods(context: {
       ownerGrantsMarked: false,
       hasCredential: false,
       own: false,
+      preset: false,
       team: null,
       vouched: input.vouched ?? true,
     };
@@ -964,6 +974,7 @@ export function appAccessMethods(context: {
           sharedUsable,
           vouched: app.vouched,
           own: app.own,
+          preset: app.preset,
         };
       }),
     );

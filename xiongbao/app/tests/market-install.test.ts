@@ -112,8 +112,9 @@ test("remove deletes", async () => {
   ]);
 });
 
-test("removing a give app that revoked nothing is a refusal, not a removal", async () => {
-  // `DELETE /give` 只收回主人自己的授予；管理员给的、批准给的那些它不动，答 200 `{revoked: []}`。
+test("removing a give app is done once the server answers, even when the Bot held none of it", async () => {
+  // `DELETE /give` 拿掉这个应用在员工身上的全部授予，管理员给的也一样；答 200 `{revoked: []}` 只是本来
+  // 就没有，「已拿掉」照样是真的。
   const sent: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     sent.push(`${init?.method ?? "GET"} ${url}`);
@@ -126,17 +127,7 @@ test("removing a give app that revoked nothing is a refusal, not a removal", asy
     "DELETE /api/plugins/for/A/apps/gmail/give",
     "DELETE /api/plugins/for/B/apps/gmail/give",
   ]);
-  expect(out).toEqual({
-    added: [],
-    removed: ["B"],
-    refused: [
-      {
-        agentId: "A",
-        change: "remove",
-        reason: "这个应用不是你装上的，到员工装配页里改。",
-      },
-    ],
-  });
+  expect(out).toEqual({ added: [], removed: ["A", "B"], refused: [] });
   expect(
     outcomeParts(
       out,
@@ -145,10 +136,7 @@ test("removing a give app that revoked nothing is a refusal, not a removal", asy
         ["B", "贝二"],
       ]),
     ),
-  ).toEqual({
-    done: "已从 贝二 拿掉。",
-    failed: "没能从 阿一 拿掉：这个应用不是你装上的，到员工装配页里改。",
-  });
+  ).toEqual({ done: "已从 阿一、贝二 拿掉。", failed: null });
 });
 
 test("partial refusal is summarised", async () => {

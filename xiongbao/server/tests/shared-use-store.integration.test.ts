@@ -641,7 +641,14 @@ describe("a call through the plugin store", () => {
     return { plugin, reached };
   }
 
+  /*
+   * 共用账号只给管理员的员工用（规格 §5.2）：员工的主人不是管理员时，调用在批准这道闸门之前就被拒绝。这里要看的
+   * 是闸门本身，所以这一组里员工的主人是管理员，结束时还原。
+   */
+  afterAll(() => asPlatform(() => setRole(database, OWNER, "user")));
+
   beforeAll(async () => {
+    await asPlatform(() => setRole(database, OWNER, "admin"));
     await asPlatform(() =>
       database
         .insert(mcpTools)

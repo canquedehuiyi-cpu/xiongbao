@@ -53,6 +53,7 @@ const DEMOTED = `sa-${suite}-demoted`;
 const people = [ADMIN, OWNER, TEAMMATE, DEMOTED];
 /** OWNER 自己的私人员工（自助安装 / 给自己的员工授权的路径）。 */
 const OWN_BOT = `sa-${suite}-own-bot`;
+/** ADMIN 发布的团队员工：共享批准这道闸门在它上面看。 */
 const BOT = `sa-${suite}-bot`;
 const made: string[] = [];
 let releaseRoleWriter: (() => Promise<void>) | undefined;
@@ -262,7 +263,10 @@ beforeAll(async () => {
       .insert(users)
       .values(people.map((id) => ({ id, email: `${id}@example.test` })));
     await setRole(database, ADMIN, "admin");
-    // OWNER 的团队员工：公开，所以队友也看得到、能用。
+    /*
+     * 管理员的团队员工：公开，所以队友也看得到、能用。共用账号只给管理员的员工用（规格 §5.2），所以要看共享
+     * 批准这道闸门本身，员工得是管理员的；成员的员工在那之前就被拒绝（见「a member who grants ...」）。
+     */
     await database.insert(agents).values({
       id: BOT,
       tenantId: "team",
@@ -273,7 +277,7 @@ beforeAll(async () => {
     await database.insert(agentProfiles).values({
       agentId: BOT,
       tenantId: "team",
-      ownerUserId: OWNER,
+      ownerUserId: ADMIN,
       title: "Desk",
       roleDescription: "测试员工",
       avatarSeed: suite,
@@ -894,7 +898,7 @@ describe("who may steer a run on the team account", () => {
     expect(h.reached).toEqual([]);
   });
 
-  test("a member who grants the app to their own Bot still does not reach the team account", async () => {
+  test("a member who grants the app to their own Bot does not reach the team account: it is for administrators' Bots", async () => {
     const h = harness();
     await enable(h.toolkit, "OAUTH2");
     await sharedAndConnected(h);
@@ -911,11 +915,14 @@ describe("who may steer a run on the team account", () => {
       }),
     );
     await expect(refused).rejects.toBeInstanceOf(PluginRefusedError);
-    await expect(refused).rejects.toThrow(/管理员还没有批准/);
+    // 规格 §5.2：员工的主人不是管理员，共用账号的预置在共享批准之前就被拒绝。
+    await expect(refused).rejects.toThrow(
+      "这个应用用的是站点的共用账号，只给管理员的员工用。",
+    );
     expect(h.reached).toEqual([]);
   });
 
-  test("a teammate on the owner's Team Bot does not reach the team account", async () => {
+  test("a teammate on an administrator's Team Bot does not reach the team account", async () => {
     const h = harness();
     await enable(h.toolkit, "OAUTH2");
     await sharedAndConnected(h);

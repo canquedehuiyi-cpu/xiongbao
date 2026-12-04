@@ -47,6 +47,7 @@ import {
 import { MAX_PENDING_APP_ACCESS_REQUESTS } from "../plugins/app-access-tool";
 import {
   approveOwnersSharedUse,
+  givenAppOf,
   ownerGrantRefusal,
   withdrawOwnersSharedUse,
 } from "../plugins/owner-grants";
@@ -137,6 +138,7 @@ export type StaffingExecutorDeps = {
     | "agentOwner"
     | "agentIsRegistered"
     | "agentType"
+    | "personIsAdmin"
     | "inspectApp"
     | "listForAgent"
     | "listServers"
@@ -640,10 +642,19 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
       deps.plugins,
       run.actor.id,
       agentId,
-      inspected,
+      givenAppOf(inspected),
     );
     const builtin = inspected.entry?.auth.kind === "builtin";
-    if (refusal === null) {
+    /*
+     * 此刻持有能力的管理员在自己的员工上照管理员的授予给（点名的动作都给），不走主人那一支：规格 §5.2 之后
+     * 预置人人能装，主人那一支对管理员也答「可以」，先问它会让管理员点名的写动作只剩只读的。
+     */
+    const adminGives =
+      run.agentActor.role === "admin" &&
+      inspected.unavailable === null &&
+      inspected.answeringId !== null &&
+      (await deps.plugins.agentOwner(agentId)) === run.actor.id;
+    if (refusal === null && !adminGives) {
       const refs = await toolsToGive(
         inspected,
         entry.actions,
@@ -696,12 +707,7 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
         : done(`${given}。`);
     }
 
-    if (
-      run.agentActor.role === "admin" &&
-      inspected.unavailable === null &&
-      inspected.answeringId !== null &&
-      (await deps.plugins.agentOwner(agentId)) === run.actor.id
-    ) {
+    if (adminGives) {
       const refs = await toolsToGive(
         inspected,
         entry.actions,
@@ -736,8 +742,13 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
         : failed(`「${name}」的 ${lacking.join("、")} 要由管理员单独授予。`);
     }
 
+    /*
+     * 管理员也帮不上的拒绝（员工不是你的、管理员关掉了你自己装、共用账号的预置只给管理员的员工，规格 §5.2）
+     * 照实说，不替人提申请：批准了也只是一条调用时被拒绝的授予。读不到的应用（还没添加的目录条目）照旧申请。
+     */
+    if (refusal && refusal.status === 403) return failed(refusal.error);
     // 不替人提申请的一项（见 `giveStaffingTools`）：照实说为什么本人给不了。
-    if (options.request === false) return failed(refusal);
+    if (options.request === false) return failed(refusal?.error ?? "");
 
     // 申请只为本人能用的员工提，同浏览器里的申请入口。
     const bot = await deps.profiles.get(run.agentActor, agentId);

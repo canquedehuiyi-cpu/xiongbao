@@ -25,6 +25,7 @@ import {
 import { sharedUseApprovals } from "../src/db/schema/shared-use";
 import type { ComposioBroker } from "../src/plugins/broker";
 import {
+  givenAppOf,
   ownerGrantRefusal,
   ownerStillGives,
 } from "../src/plugins/owner-grants";
@@ -329,7 +330,8 @@ describe("switching the account mode", () => {
     expect(
       await runAsTenant(OWNER, () => plugins.ownerGrantsSetting(MAIL)),
     ).toEqual({ ownerGrants: "admin", chosen: "admin" });
-    // 主人对它「给」被拒，和 `/give` 同一个判断。
+    // 这一列留着，但规格 §5.2 起它不再管谁可以给：个人账号的预置，主人照样装到自己的员工上（和 `/give`
+    // 同一个判断）。
     const inspected = await runAsTenant(OWNER, () =>
       plugins.inspectApp({
         app: MAIL,
@@ -341,9 +343,14 @@ describe("switching the account mode", () => {
     expect(inspected).not.toBeNull();
     expect(
       await runAsTenant(OWNER, () =>
-        ownerGrantRefusal(plugins, OWNER, BOT, inspected as never),
+        ownerGrantRefusal(
+          plugins,
+          OWNER,
+          BOT,
+          inspected ? givenAppOf(inspected) : null,
+        ),
       ),
-    ).toContain("只有管理员");
+    ).toBeNull();
     // 第二次切换时原值是 NULL，也写下回到只有管理员。
     const trail = await asPlatform(() =>
       database

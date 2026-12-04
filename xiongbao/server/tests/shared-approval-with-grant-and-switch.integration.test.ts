@@ -576,7 +576,8 @@ describe("granting a Shared app's action with who may use it", () => {
     expect(await approvalsOf(BOT)).toEqual([]);
   });
 
-  test("an owner's self-service install cannot bring its own approval", async () => {
+  test("an owner who is not an administrator cannot install a Shared app, with an approval or without", async () => {
+    // 规格 §5.2：共用账号的预置只给管理员的员工。上架也不改变这一点（上架不再决定能不能装）。
     await asPlatform(() =>
       database
         .insert(pluginInstallListings)
@@ -589,13 +590,17 @@ describe("granting a Shared app's action with who may use it", () => {
         .onConflictDoNothing(),
     );
     try {
-      const response = await grant(OWNER, TEAM_APP, "LIST", BOT, {
-        audience: "team",
-        outsideInput: true,
-      });
-      expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ ok: true, approved: false });
-      expect(await grantsOf(BOT)).toEqual([ref(TEAM_APP, "LIST")]);
+      for (const approval of [
+        { audience: "team", outsideInput: true },
+        undefined,
+      ]) {
+        const response = await grant(OWNER, TEAM_APP, "LIST", BOT, approval);
+        expect(response.status).toBe(403);
+        expect(await response.json()).toEqual({
+          error: "这个应用用的是站点的共用账号，只给管理员的员工用。",
+        });
+      }
+      expect(await grantsOf(BOT)).toEqual([]);
       expect(await approvalsOf(BOT)).toEqual([]);
       expect((await gateFor(OWNER, BOT, TEAM_APP)).allowed).toBe(false);
     } finally {

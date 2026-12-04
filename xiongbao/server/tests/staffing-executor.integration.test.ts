@@ -537,7 +537,8 @@ describe("applying a staffing proposal as the person", () => {
     ]);
   });
 
-  test("an app the person cannot give becomes an access request, not a grant", async () => {
+  test("a preset the administrator once kept to themselves is given directly, with no access request", async () => {
+    // 规格 §5.2：站点预置人人能装给自己的员工，`owner_grants = admin` 不再拦。
     const owner = await person("asker");
     const proposal = await propose(
       owner,
@@ -548,27 +549,23 @@ describe("applying a staffing proposal as the person", () => {
     await runAsTenant(owner.id, () => executor.apply(owner, proposal.id));
 
     const botId = await createdBot(proposal.id);
-    expect(await grantsOf(botId)).toEqual([]);
+    expect(await grantsOf(botId)).toEqual([
+      { kind: "mcp", ref: `${ADMIN_APP}/lookup`, grantedAs: "owner" },
+    ]);
     const requests = await asPlatform(() =>
       database
-        .select({
-          serverId: appAccessRequests.serverId,
-          kind: appAccessRequests.kind,
-          status: appAccessRequests.status,
-        })
+        .select({ serverId: appAccessRequests.serverId })
         .from(appAccessRequests)
         .where(eq(appAccessRequests.botId, botId)),
     );
-    expect(requests).toEqual([
-      { serverId: ADMIN_APP, kind: "grant", status: "pending" },
-    ]);
+    expect(requests).toEqual([]);
     const row = await stored(proposal.id);
     expect(row?.status).toBe("applied");
     expect(row?.result).toContainEqual(
       expect.objectContaining({
         step: "app",
         target: ADMIN_APP,
-        outcome: "requested",
+        outcome: "done",
       }),
     );
   });
@@ -732,9 +729,10 @@ describe("applying a staffing proposal as the person", () => {
     await asRequest(ADMIN, () => executor.apply(admin, fromAdmin.id));
 
     const demotedBot = await createdBot(fromDemoted.id);
-    // A member may give a deployment skill to their own employee (Ruling 10), as their own install;
-    // the admin-only app is still only requested.
+    // A member may give a deployment skill to their own employee (Ruling 10), and a preset (规格 §5.2),
+    // both as their own install: read-only actions, marked the owner's, never the admin's.
     expect(await grantsOf(demotedBot)).toEqual([
+      { kind: "mcp", ref: `${ADMIN_APP}/lookup`, grantedAs: "owner" },
       { kind: "skill", ref: DEPLOYMENT_SKILL, grantedAs: "owner" },
     ]);
     const requested = await asPlatform(() =>
@@ -743,7 +741,7 @@ describe("applying a staffing proposal as the person", () => {
         .from(appAccessRequests)
         .where(eq(appAccessRequests.botId, demotedBot)),
     );
-    expect(requested).toEqual([{ serverId: ADMIN_APP }]);
+    expect(requested).toEqual([]);
     const demotedItems = (await stored(fromDemoted.id))?.result as unknown as {
       step: string;
       outcome: string;
@@ -751,7 +749,7 @@ describe("applying a staffing proposal as the person", () => {
     expect(demotedItems.map((item) => [item.step, item.outcome])).toEqual([
       ["create", "done"],
       ["skill", "done"],
-      ["app", "requested"],
+      ["app", "done"],
     ]);
     // The same draft from somebody who still holds the role grants both: the gate is the role, not the draft.
     const adminBot = await createdBot(fromAdmin.id);
@@ -1319,7 +1317,8 @@ describe("apps and versions an employee change touches", () => {
     return { bot, base };
   }
 
-  test("a shared app the person may give gets its audience approval with the grant", async () => {
+  test("a preset on the site's shared account is not given to a member's employee, and no audience is set", async () => {
+    // 规格 §5.2：共用账号的预置只给管理员的员工，管理员当初选的 `owner_grants = any` 也不改变这一点。
     const owner = await person("shared");
     const proposal = await propose(
       owner,
@@ -1330,16 +1329,31 @@ describe("apps and versions an employee change touches", () => {
     await runAsTenant(owner.id, () => withShared.apply(owner, proposal.id));
 
     const botId = await createdBot(proposal.id);
-    expect(await grantsOf(botId)).toEqual([
-      { kind: "mcp", ref: `${SHARED_APP}/LIST`, grantedAs: "owner" },
-    ]);
+    expect(await grantsOf(botId)).toEqual([]);
     const approvals = await asPlatform(() =>
       database
         .select({ serverId: sharedUseApprovals.serverId })
         .from(sharedUseApprovals)
         .where(eq(sharedUseApprovals.agentId, botId)),
     );
-    expect(approvals).toEqual([{ serverId: SHARED_APP }]);
+    expect(approvals).toEqual([]);
+    const items = (await stored(proposal.id))?.result as unknown as unknown[];
+    // 管理员批准了也用不上，所以不替人提申请，照实说为什么。
+    expect(items).toContainEqual(
+      expect.objectContaining({
+        step: "app",
+        target: SHARED_APP,
+        outcome: "failed",
+        message: "这个应用用的是站点的共用账号，只给管理员的员工用。",
+      }),
+    );
+    const requests = await asPlatform(() =>
+      database
+        .select({ id: appAccessRequests.id })
+        .from(appAccessRequests)
+        .where(eq(appAccessRequests.botId, botId)),
+    );
+    expect(requests).toEqual([]);
   });
 
   test("two changes drafted on one version cannot both apply", async () => {

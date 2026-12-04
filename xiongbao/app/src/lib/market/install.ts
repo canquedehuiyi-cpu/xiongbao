@@ -70,15 +70,9 @@ export async function applyInstall(
         return async (agentId) => {
           const path = `/api/plugins/for/${enc(agentId)}/apps/${app}/give`;
           if (add) return client(path, { method: "POST", fallback });
-          // 收回只动主人自己给的那些；管理员给的、批准给的留着，服务器照样答 200 `{revoked: []}`。
-          // 什么都没收回就是没拿掉，照实算作没成。
-          const revoked = await client<unknown>(path, "revoked", {
-            method: "DELETE",
-            fallback,
-          });
-          if (!Array.isArray(revoked) || revoked.length === 0)
-            throw new Error("这个应用不是你装上的，到员工装配页里改。");
-          return revoked;
+          // 收回拿掉这个应用在员工身上的全部授予，管理员给的也一样（规格 §5.2）；答 200 时它就不在员工
+          // 身上了，`revoked` 为空只是本来就没有，照样算拿掉。
+          return client(path, { method: "DELETE", fallback });
         };
       case "listed":
       case "admin":

@@ -383,11 +383,9 @@ describe("saving several of an app's actions on a Bot, by somebody whose admin r
       add: [`${APP}/LIST`],
       remove: [],
     });
-    expect(response.status).toBe(403);
-    expect(((await response.json()) as { error: string }).error).toBe(
-      "An administrator decides which Bots may reach a tool.",
-    );
-    expect(await grantsOf(MEMBERS_BOT)).toEqual([]);
+    // 规格 §5.2：成员把站点预置装给自己的员工，不经任何人批准。被降级的人那次被拒绝，只因为会话里的角色过时了。
+    expect(response.status).toBe(200);
+    expect(await grantsOf(MEMBERS_BOT)).toEqual([`${APP}/LIST`]);
   });
 });
 
