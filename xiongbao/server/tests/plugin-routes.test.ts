@@ -128,6 +128,7 @@ function serverRecord(row: { id: string; url: string }): ServerRecord {
     tools: [],
     withdrawn: [],
     adminConnectOnly: false,
+    catalogueKey: null,
   };
 }
 
