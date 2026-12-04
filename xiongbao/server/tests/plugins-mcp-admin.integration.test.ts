@@ -30,6 +30,7 @@ import { createPluginRoutes } from "../src/plugins/routes";
 import {
   CustomServerRefusedError,
   createPluginStore,
+  ServerWriteRefusedError,
 } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createAdminRequest, seedAdministrator } from "./support/admin-request";
@@ -471,7 +472,8 @@ describe("only an administrator holding the capability writes a team server or i
         ),
       ).toContain("row-level security");
     }
-    // And the store says so before it writes anything, rather than meeting row security.
+    // And the store says so before it writes anything, rather than meeting row security. A member
+    // who says nothing adds the server as their own (own-apps); asking for the team's is refused.
     await expect(
       as(member, () =>
         store.addCustomServer({
@@ -479,9 +481,10 @@ describe("only an administrator holding the capability writes a team server or i
           title: "Mine",
           url: "https://mine.vendor.example/mcp",
           by: `${member}@example.test`,
+          target: "preset",
         }),
       ),
-    ).rejects.toBeInstanceOf(CustomServerRefusedError);
+    ).rejects.toBeInstanceOf(ServerWriteRefusedError);
     // A team target for the vault is the capability's, too.
     await expect(
       as(adminA, () =>

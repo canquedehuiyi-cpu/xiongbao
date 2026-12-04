@@ -21,10 +21,11 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * the same collision the other way: the deployment's servers are `team` rows, ONE per entry, which an
  * administrator holding the admin capability writes and every person's Bots may be granted. So a
  * second administrator's add lands on the row the first one opened rather than competing for it, and
- * a person who is not such an administrator writes no server row at all, neither the team's nor one
- * of their own. What ticket 028 also asked of each tenant's row still holds of the one row: its
- * identity is derived, so adding twice is one row; the surfaces a person uses resolve it; and an
- * action granted through it resolves for each workspace's own coworker and nobody else's.
+ * a person who is not such an administrator writes no team row (since own-apps, what they add is
+ * their own row, which `own-apps-store` covers). What ticket 028 also asked of each tenant's row
+ * still holds of the one row: its identity is derived, so adding twice is one row; the surfaces a
+ * person uses resolve it; and an action granted through it resolves for each workspace's own
+ * coworker and nobody else's.
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createPluginStore({
@@ -123,13 +124,18 @@ afterAll(async () => {
   await database.$client.close();
 });
 
-test("a person who is not an administrator with the capability writes no server row at all", async () => {
+test("a person who is not an administrator with the capability writes no team server row", async () => {
   // Before ticket 028 this was a 500 for the second tenant; with per-tenant rows it was a row of
-  // their own. Now it is a refusal before anything is written, for both of them.
+  // their own. Asking for the team's row is now a refusal before anything is written, for both of
+  // them. (Saying nothing adds the entry as their own, own-apps; that is `own-apps-store`'s.)
   for (const tenant of [tenantA, tenantB]) {
     await expect(
       runAsTenant(tenant, () =>
-        store.addServer({ key: entryKey, by: `${tenant}@example.test` }),
+        store.addServer({
+          key: entryKey,
+          by: `${tenant}@example.test`,
+          target: "preset",
+        }),
       ),
     ).rejects.toBeInstanceOf(CustomServerRefusedError);
   }

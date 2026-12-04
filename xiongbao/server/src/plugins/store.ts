@@ -710,6 +710,42 @@ export class ServerWriteRefusedError extends CustomServerRefusedError {
 }
 
 /**
+ * 应用加到哪里：`preset` 是站点预置（团队行，只有带能力的管理员写），`own` 是调用人自己的（本人印记的行）。
+ * 不说时，管理员和个人版是 `preset`，其他人是 `own`。
+ */
+export type ServerTarget = "own" | "preset";
+
+/**
+ * 目录条目已经是站点预置，调用人又要加一份自己的（规格 §5.2）。授予按目录键记，两份并存时，员工的授予会
+ * 悄悄从预置转到本人那份，所以拒绝，让人直接把预置装给员工。
+ */
+export class PresetExistsError extends CustomServerRefusedError {
+  constructor() {
+    super("站点已经提供了这个应用，直接装给员工就行。");
+    this.name = "PresetExistsError";
+  }
+}
+
+/**
+ * 调用人读不到这个应用：不存在，或者是别人的。两种一律这一句（规格 §5.3），不让人借写接口试出别人有哪些应用。
+ */
+export class ServerNotFoundError extends Error {
+  constructor() {
+    super("找不到这个应用。");
+    this.name = "ServerNotFoundError";
+  }
+}
+
+/**
+ * 本人行的编号。`mcp_servers.id` 是全局主键，所以随机，不从目录键或人推出来：编号会出现在错误信息、动作引用里，
+ * 不能带用户编号或邮箱，也不能撞上 `team:<key>`、`composio-<slug>` 这些别的路径的命名空间。
+ * 迁移 0003 的 `connector_stamp_insert` 只放行以 `own-` 开头的本人行。
+ */
+export function ownRowId(): string {
+  return `own-${randomUUID()}`;
+}
+
+/**
  * A state this deployment's own code says cannot exist, found existing.
  *
  * CRITERION. Nothing here is a vendor's doing, a credential's doing or anything a person asking can
@@ -1691,7 +1727,7 @@ export type AccessToken = {
  * `refreshTools` 的内部选项，只有 store 自己传，路由不传。
  *
  * - `exactRow`：`serverId` 就是准确的行 id，不经过「id 或 catalogue_key、team 行优先」的查找
- *   （批量刷新用，见 `requireServerRow`）。
+ *   （批量刷新用，见 `serverRowById`）。
  * - `reRegister: false`：遇到 vendor 逐出 client 也不重新注册（见 `connectionTokenFor`）。
  * - `writeAs`：列完清单之后的读写（工具行、服务器行、审计）放在哪个帧里跑；不给就是调用方的帧。
  *   给了它，写权限检查也在那个帧里做，列清单仍在调用方的帧里。
@@ -2579,6 +2615,67 @@ export function createPluginStore(options: PluginStoreOptions) {
     if (!writesTeamServers()) {
       throw new ServerWriteRefusedError(SERVER_WRITE_REFUSAL);
     }
+  }
+
+  /** 这一行是不是当前这个人自己的：印记等于本人（不是 `team`、`system`、`platform`）。 */
+  function isCallersOwnRow(row: { tenantId: string }): boolean {
+    const frame = currentTenant();
+    return isPersonTenant(frame) && row.tenantId === frame;
+  }
+
+  /**
+   * 写一行服务器（令牌、登录方式、刷新、删除）之前的那道门。
+   *
+   * - 读不到（不存在，或者是别人的本人行）：{@link ServerNotFoundError}，不说是哪一种。
+   * - 本人的行：主人就行，不要管理员能力。
+   * - 其他（团队行、`system` 目录行）：{@link requireServerWriter}，和以前一样。
+   */
+  function requireRowWriter<T extends { tenantId: string }>(
+    row: T | undefined,
+  ): asserts row is T {
+    if (!row) throw new ServerNotFoundError();
+    if (isCallersOwnRow(row)) return;
+    requireServerWriter();
+  }
+
+  /** 本人行的印记：当前这个人。只有在一个人自己的帧里才有「自己的」应用。 */
+  function ownStamp(): string {
+    const frame = currentTenant();
+    if (!isPersonTenant(frame)) {
+      throw new PluginInvariantError(
+        "An app of one's own is added in that person's own frame.",
+      );
+    }
+    return frame;
+  }
+
+  /**
+   * 不说加到哪里时：管理员和个人版加成站点预置，其他人加给自己。
+   *
+   * 管理员按 `user_roles` 认，不按这次请求有没有能力：管理员没带能力的帧（例行任务、员工的一轮）照旧加不了，
+   * 而不是悄悄加成管理员自己的一份。`platform` 照旧写团队行。
+   */
+  async function defaultTarget(): Promise<ServerTarget> {
+    if (writesTeamServers() || currentEdition() === "personal") return "preset";
+    return (await holdsAdminRole(currentTenant())) ? "preset" : "own";
+  }
+
+  /**
+   * 加成本人的行之前：目录条目已经是站点预置就拒绝（{@link PresetExistsError}）。只看团队行；旧的、管理员本人印记的
+   * 行是管理员自己的应用，不是预置。
+   */
+  async function refuseOverPreset(key: string): Promise<void> {
+    const [preset] = await database
+      .select({ id: mcpServers.id })
+      .from(mcpServers)
+      .where(
+        and(
+          eq(mcpServers.tenantId, TEAM_TENANT),
+          or(eq(mcpServers.id, key), eq(mcpServers.catalogueKey, key)),
+        ),
+      )
+      .limit(1);
+    if (preset) throw new PresetExistsError();
   }
 
   /**
@@ -3917,8 +4014,7 @@ export function createPluginStore(options: PluginStoreOptions) {
     client: OAuthClient;
     by: string;
   }): Promise<void> {
-    requireServerWriter();
-    const { entry } = await requireServer(input.serverId);
+    const { entry } = await writableServer(input.serverId);
     if (entry?.auth.kind !== "user-oauth") {
       throw new CustomServerRefusedError(
         `${input.serverId} is not reached with an OAuth client.`,
@@ -4010,6 +4106,8 @@ export function createPluginStore(options: PluginStoreOptions) {
     serverId: string,
     credentialId: string,
     kind: "mcp" | null,
+    /** 凭据必须带的印记：团队行是 `team`，本人的行是本人。 */
+    sealedTo: string = TEAM_TENANT,
   ): Promise<void> {
     /*
      * A server that takes no credential when it is added is refused here rather than at the caller,
@@ -4050,8 +4148,9 @@ export function createPluginStore(options: PluginStoreOptions) {
                * through the broker (G01-E P10). A token sealed to the administrator's own tenant
                * (one stored before P10) would be a server that answers nobody but its administrator;
                * it is refused here, in the same words, and stored again from the credentials screen.
+               * A person's own row takes a token sealed to that person instead (`sealedTo`).
                */
-              eq(credentialRows.tenantId, TEAM_TENANT),
+              eq(credentialRows.tenantId, sealedTo),
             ),
           )
       : [];
@@ -4117,13 +4216,29 @@ export function createPluginStore(options: PluginStoreOptions) {
   }
 
   async function requireServer(serverId: string) {
+    const row = await serverRowAt(serverId);
+    if (!row) throw new CatalogueEntryUnknownError(serverId);
+    return resolvedRow(row);
+  }
+
+  /** {@link requireServer} 读的那一行，原样，读不到答 undefined。 */
+  async function serverRowAt(address: string) {
     const [row] = await database
       .select()
       .from(mcpServers)
-      .where(atServerAddress(serverId))
+      .where(atServerAddress(address))
       .orderBy(ownRowFirst())
       .limit(1);
-    if (!row) throw new CatalogueEntryUnknownError(serverId);
+    return row;
+  }
+
+  /**
+   * {@link requireServer} 的那一行，先过 {@link requireRowWriter}：写操作用它取行。读不到的答
+   * {@link ServerNotFoundError}，而不是「不是这个部署会连的服务器」。
+   */
+  async function writableServer(serverId: string) {
+    const row = await serverRowAt(serverId);
+    requireRowWriter(row);
     return resolvedRow(row);
   }
 
@@ -4134,14 +4249,13 @@ export function createPluginStore(options: PluginStoreOptions) {
    * 哪一行。经 `requireServer` 重新查找时，legacy `system` 行 `routines` 会解析成 catalogue_key 为
    * `routines` 的 `team:routines`，于是 system 行永远停在旧清单，team 行每次启动都被重写。
    */
-  async function requireServerRow(rowId: string) {
+  async function serverRowById(rowId: string) {
     const [row] = await database
       .select()
       .from(mcpServers)
       .where(eq(mcpServers.id, rowId))
       .limit(1);
-    if (!row) throw new CatalogueEntryUnknownError(rowId);
-    return resolvedRow(row);
+    return row;
   }
 
   function resolvedRow(row: typeof mcpServers.$inferSelect) {
@@ -4429,6 +4543,15 @@ export function createPluginStore(options: PluginStoreOptions) {
   return {
     ...arcadeAttempts,
     /**
+     * 调用人是不是这个应用的主人：读得到这一行，而且它印记的是调用人本人（规格 §5.3，在服务器上判断，不信前端）。
+     * 团队行（站点预置）、`system` 目录行、读不到的行都答 false。按地址找行，和写操作同一个读法。
+     */
+    async ownsServer(serverId: string): Promise<boolean> {
+      const row = await serverRowAt(serverId);
+      return row !== undefined && isCallersOwnRow(row);
+    },
+
+    /**
      * Add a server from the catalogue.
      *
      * The URL is resolved from the catalogue rather than accepted from the caller, so the only thing
@@ -4441,10 +4564,16 @@ export function createPluginStore(options: PluginStoreOptions) {
       instanceHost?: string;
       credentialId?: string;
       by: string;
+      /** 加成站点预置还是加给自己；不说见 {@link defaultTarget}。 */
+      target?: ServerTarget;
     }): Promise<ServerRecord> {
-      requireServerWriter();
+      const target = input.target ?? (await defaultTarget());
+      if (target === "preset") requireServerWriter();
+      // 行和它的凭据的印记：预置是 `team`，本人的行是本人。
+      const stamp = target === "own" ? ownStamp() : TEAM_TENANT;
       const resolved = resolveServerUrl(input.key, input.instanceHost);
       if (!resolved) throw new CatalogueEntryUnknownError(input.key);
+      if (target === "own") await refuseOverPreset(resolved.entry.key);
 
       /*
        * The pointer is checked here for the same reason it is on the path below: the refresh that
@@ -4484,6 +4613,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           resolved.entry.key,
           credentialId,
           serverCredentialKind(resolved.entry),
+          stamp,
         );
       }
 
@@ -4525,7 +4655,13 @@ export function createPluginStore(options: PluginStoreOptions) {
         .from(mcpServers)
         .where(
           and(
-            inArray(mcpServers.tenantId, [TEAM_TENANT, currentTenant()]),
+            /*
+             * 加给自己时只看自己的行：同一个人同一个目录条目只有一份（`UNIQUE (tenant_id, catalogue_key)`），
+             * 再加一次是同一行；团队行已经在上面被 {@link refuseOverPreset} 拒绝了。
+             */
+            target === "own"
+              ? eq(mcpServers.tenantId, currentTenant())
+              : inArray(mcpServers.tenantId, [TEAM_TENANT, currentTenant()]),
             or(
               eq(mcpServers.id, resolved.entry.key),
               eq(mcpServers.catalogueKey, resolved.entry.key),
@@ -4536,16 +4672,20 @@ export function createPluginStore(options: PluginStoreOptions) {
         .limit(1);
       // A row that is already here keeps its identity, however it was named when it arrived: the
       // pre-split ones are called exactly what this function used to write, and rewriting an id would
-      // orphan every grant, tool row and consent that points at it.
-      const rowId = existing?.id ?? catalogueRowId(resolved.entry.key);
+      // orphan every grant, tool row and consent that points at it. A person's new row takes a random
+      // id (`ownRowId`), never one derived from the key or the person.
+      const rowId =
+        existing?.id ??
+        (target === "own" ? ownRowId() : catalogueRowId(resolved.entry.key));
       requireNotBrokered(resolved.entry.key, existing);
 
       await database
         .insert(mcpServers)
         .values({
           id: rowId,
-          // The team's: every person's Bots may be granted it, and only an administrator changes it.
-          tenantId: TEAM_TENANT,
+          // A preset is the team's: every person's Bots may be granted it, and only an administrator
+          // changes it. An own row is the caller's, and nobody else can read it.
+          tenantId: stamp,
           title: resolved.entry.title,
           vendor: resolved.entry.vendor,
           url: resolved.url,
@@ -4651,8 +4791,16 @@ export function createPluginStore(options: PluginStoreOptions) {
        * as the admin adding it, since there is no deployment credential to ask with.
        */
       actorId?: string;
+      /**
+       * 加成站点预置还是加给自己；不说见 {@link defaultTarget}。加给自己时 `id` 只是检查过的名字，行的编号是
+       * {@link ownRowId}：别人的行读不到，按名字找不出「这个名字已经在了」。
+       */
+      target?: ServerTarget;
     }): Promise<ServerRecord> {
-      requireServerWriter();
+      const target = input.target ?? (await defaultTarget());
+      if (target === "preset") requireServerWriter();
+      const stamp = target === "own" ? ownStamp() : TEAM_TENANT;
+      const rowId = target === "own" ? ownRowId() : input.id;
       const refusal = customUrlRefusal(input.url);
       if (refusal) throw new CustomServerRefusedError(refusal);
 
@@ -4771,6 +4919,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * address of the caller's choosing, which is the whole of what this refuses.
        */
       const credentialId = input.credentialId?.trim() || undefined;
+      // 本人的新行刚拿到随机编号，库里不会有它。
       const [existing] = await database
         .select({
           url: mcpServers.url,
@@ -4785,7 +4934,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           entraScope: mcpServers.entraScope,
         })
         .from(mcpServers)
-        .where(eq(mcpServers.id, input.id));
+        .where(eq(mcpServers.id, rowId));
 
       /*
        * Before the address rule below, because it is the stronger statement about the same write.
@@ -4795,7 +4944,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * app a set of connections belongs to, and no absence of a credential makes that write
        * survivable. See {@link requireNotBrokered}.
        */
-      requireNotBrokered(input.id, existing);
+      requireNotBrokered(rowId, existing);
 
       // How it is reached once this write lands, or why it may not be.
       const entra = decideEntraScope(
@@ -4825,18 +4974,19 @@ export function createPluginStore(options: PluginStoreOptions) {
         // it, whatever the vendor is, because nothing here knows the vendor.
         await requireCredentialOfKind(
           input.title,
-          input.id,
+          rowId,
           credentialId,
           "mcp",
+          stamp,
         );
       }
 
       const written = await database
         .insert(mcpServers)
         .values({
-          id: input.id,
-          // The team's, like a catalogue server (G01-E P10).
-          tenantId: TEAM_TENANT,
+          id: rowId,
+          // A preset is the team's, like a catalogue server (G01-E P10); an own row is the caller's.
+          tenantId: stamp,
           title: input.title,
           vendor: new URL(input.url).hostname,
           url: input.url,
@@ -4913,11 +5063,11 @@ export function createPluginStore(options: PluginStoreOptions) {
       await recordAuditEvent(auditStore, {
         eventType: "configuration.changed",
         targetType: "mcp_server",
-        targetId: input.id,
+        targetId: rowId,
         payload: {
           actor: input.by,
           change: "mcp_server_added",
-          server: input.id,
+          server: rowId,
           url: input.url,
           // Named in the trail, because "who added a server nobody reviewed" is a question somebody
           // will ask and the answer should not require reading the catalogue of a past build.
@@ -4930,13 +5080,13 @@ export function createPluginStore(options: PluginStoreOptions) {
 
       // A marked server is asked what it offers as the admin adding it, on their own Entra token.
       await this.refreshTools(
-        input.id,
+        rowId,
         entra.scope ? (input.actorId ?? "") : undefined,
       );
       const added = (await this.listServers()).find(
-        (server) => server.id === input.id,
+        (server) => server.id === rowId,
       );
-      if (!added) throw new CatalogueEntryUnknownError(input.id);
+      if (!added) throw new CatalogueEntryUnknownError(rowId);
       return added;
     },
 
@@ -4970,12 +5120,12 @@ export function createPluginStore(options: PluginStoreOptions) {
       token: string;
       by: string;
     }): Promise<ServerRecord> {
-      requireServerWriter();
+      // 本人的行要主人，团队行要带能力的管理员，读不到就是找不到（`requireRowWriter`）。
+      const { row, entry, access } = await writableServer(input.serverId);
       const plaintext = input.token.trim();
       if (!plaintext) {
         throw new CustomServerRefusedError("A token is required.");
       }
-      const { row, entry, access } = await requireServer(input.serverId);
       requireNotBrokered(input.serverId, row);
       if (access.credential !== "deployment-token") {
         throw new CustomServerRefusedError(
@@ -5063,8 +5213,9 @@ export function createPluginStore(options: PluginStoreOptions) {
 
       // As on both add paths: a bad token is reported now rather than the first time a Bot uses it.
       await this.refreshTools(row.id);
+      // By the row, which is the id the list carries: `name` is the catalogue key for a catalogue row.
       const replaced = (await this.listServers()).find(
-        (server) => server.id === name,
+        (server) => server.id === row.id,
       );
       if (!replaced) throw new CatalogueEntryUnknownError(input.serverId);
       return replaced;
@@ -5661,7 +5812,6 @@ export function createPluginStore(options: PluginStoreOptions) {
      * delete-then-revoke leaves live secrets no server references and no operation can reach.
      */
     async removeServer(serverId: string, by: string): Promise<void> {
-      requireServerWriter();
       const [existing] = await database
         .select({
           id: mcpServers.id,
@@ -5684,6 +5834,11 @@ export function createPluginStore(options: PluginStoreOptions) {
         .where(atServerAddress(serverId))
         .orderBy(ownRowFirst())
         .limit(1);
+      /*
+       * 本人的行要主人，团队行要带能力的管理员，读不到就是找不到（`requireRowWriter`）。本人的行不是 `team`，
+       * 所以下面的 `reach` 不开门：撤的只是本人看得到的，即本人的令牌、本人的连接和本人员工的授予。
+       */
+      requireRowWriter(existing);
 
       /*
        * The row this removal is about, resolved once and then named by identity.
@@ -5692,15 +5847,15 @@ export function createPluginStore(options: PluginStoreOptions) {
        * re-read `serverId`, which was safe only while the address and the row were the same string: a
        * second resolution inside one removal is a second chance to land on a different row — the
        * platform's rather than the caller's — and half a connector released from one row and half from
-       * another is a state nobody can explain to an administrator. When no row matched, `serverId` is
-       * kept, so the delete stays a no-op exactly as it was.
+       * another is a state nobody can explain to an administrator. A row the caller cannot read was
+       * refused above as not found.
        */
-      const target = existing?.id ?? serverId;
+      const target = existing.id;
       // The app as the rest of the deployment names it: `credentials.provider` and the prefix of a
       // `plugin_grants.ref` hold the catalogue key, never a row's own identity, so releasing them has
       // to ask with the key. A row that arrived without an entry — a typed URL, a brokered app — is
       // its own name, which is what the address the caller used already is.
-      const entryKey = existing?.catalogueKey ?? serverId;
+      const entryKey = existing.catalogueKey ?? serverId;
 
       /*
        * EVERY PERSON'S ROWS FOR A TEAM SERVER, not only the ones this frame can see (G01-E P21, I5).
@@ -5717,13 +5872,14 @@ export function createPluginStore(options: PluginStoreOptions) {
        * again the moment the same server was added back, with nobody asked.
        *
        * So those reads and writes run as `platform`, and nothing else does. Narrow on three sides:
-       * only after `requireServerWriter` above (an administrator holding the capability, or
-       * `platform` itself), only for a `team` server (a `system` catalogue row keeps its frame-bound
-       * removal, so this door never deletes a catalogue row), and only rows keyed by this server: its
-       * entry key, its toolkit, its row id. The server's own secret and the trail stay in the
-       * caller's frame.
+       * only after `requireRowWriter` above, which for a team server is `requireServerWriter` (an
+       * administrator holding the capability, or `platform` itself), only for a `team` server (a
+       * `system` catalogue row and a person's own row keep their frame-bound removal, so this door
+       * never deletes a catalogue row or reaches past the owner), and only rows keyed by this
+       * server: its entry key, its toolkit, its row id. The server's own secret and the trail stay
+       * in the caller's frame.
        */
-      const team = existing?.tenantId === TEAM_TENANT;
+      const team = existing.tenantId === TEAM_TENANT;
       const reach = <T>(work: () => Promise<T>): Promise<T> =>
         reachEveryPersonOn(team, work);
 
@@ -6119,11 +6275,18 @@ export function createPluginStore(options: PluginStoreOptions) {
       // 列完清单之后的读写在哪个帧里跑；见 {@link RefreshOptions}。
       const write =
         internal.writeAs ?? (<T>(work: () => Promise<T>): Promise<T> => work());
-      // It rewrites the server's tool rows and its status columns: an administrator's (G01-E P10).
-      await write(async () => requireServerWriter());
-      const { row, entry, access } = internal.exactRow
-        ? await requireServerRow(serverId)
-        : await requireServer(serverId);
+      const held = internal.exactRow
+        ? await serverRowById(serverId)
+        : await serverRowAt(serverId);
+      /*
+       * It rewrites the server's tool rows and its status columns: an administrator's for a team row
+       * (G01-E P10), the owner's for their own row, and not found for a row the caller cannot read.
+       * Asked in the frame the writes run in.
+       */
+      const { row, entry, access } = await write(async () => {
+        requireRowWriter(held);
+        return resolvedRow(held);
+      });
 
       /*
        * WHICH OF THE PARAMETER'S TWO MEANINGS each statement below needs.
@@ -6656,7 +6819,7 @@ export function createPluginStore(options: PluginStoreOptions) {
      * 管理员按「刷新工具」一样：授权按名字记，不受影响。
      *
      * 跨所有租户：调用方要在平台帧里调用（启动时由 `index.ts` 打开）。遍历到哪一行就刷新哪一行，
-     * 按准确的行 id（`exactRow`，见 {@link requireServerRow}），不经过「id 或 catalogue_key、team
+     * 按准确的行 id（`exactRow`，见 {@link serverRowById}），不经过「id 或 catalogue_key、team
      * 行优先」的重新查找；工具按这台服务器自己的 tenant 盖戳（`storableTools` 用 `row.tenantId`）。
      * `ids` 只给测试用，限定只看这些行；启动时不给，看整张表。
      * 列清单不出网、不取凭据：这三个 transport 的清单就是常量。某一行失败只记一条警告，不让启动
