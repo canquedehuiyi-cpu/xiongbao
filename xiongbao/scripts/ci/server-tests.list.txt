@@ -694,6 +694,8 @@ tests/project-wiki-sanitize.test.ts
 tests/project-wiki-store.integration.test.ts
 tests/project-wiki-sync.integration.test.ts
 tests/project-wiki-turn.integration.test.ts
+tests/project-wiki-update-plan.test.ts
+tests/project-wiki-update.integration.test.ts
 tests/prompt-budget.test.ts
 tests/prompt-slim.test.ts
 tests/provider-error-run-error.test.ts

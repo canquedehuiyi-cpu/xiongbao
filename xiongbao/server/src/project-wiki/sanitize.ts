@@ -166,9 +166,12 @@ export function normalizeCites(cites: unknown): string[] {
   return kept;
 }
 
+/** 出处里的路径（去掉 `:12-40` 行号）。 */
+export const citePath = (cite: string) => cite.replace(LINE_SUFFIX, "");
+
 /** 一条出处是否碰到一个改动的文件：同一个文件，或出处是它所在的目录。 */
 export function citeHits(cite: string, changed: string): boolean {
-  const path = cite.replace(LINE_SUFFIX, "");
+  const path = citePath(cite);
   if (path === changed) return true;
   if (path.endsWith("/")) return changed.startsWith(path);
   return changed.startsWith(`${path}/`);
