@@ -265,6 +265,8 @@ export type WithdrawnGrant = {
 
 export type ServerRecord = {
   id: string;
+  /** 目录条目的键；不是目录条目的行为 null。授予、上架、市场叫这个应用就用 `catalogueKey ?? id`。 */
+  catalogueKey: string | null;
   title: string;
   logo: string | null;
   vendor: string;
@@ -6909,6 +6911,7 @@ export function createPluginStore(options: PluginStoreOptions) {
         const entry = catalogueEntry(row.catalogueKey ?? row.id);
         return {
           id: row.id,
+          catalogueKey: row.catalogueKey,
           title: row.title,
           logo: row.logo,
           vendor: row.vendor,

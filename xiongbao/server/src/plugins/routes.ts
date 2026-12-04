@@ -4576,10 +4576,16 @@ export function createPluginRoutes(
          * permission checks, so somebody who may not change this Bot learns nothing about the app
          * from the answer. Turning off is not held to it: taking away is always allowed.
          */
+        /*
+         * `app` is the app's KEY, as grants, listings and the market name it: the catalogue key, or the
+         * row's own id when the row is not a catalogue entry (`atServerAddress` accepts either). The key
+         * is tried first, as `serverKeyOfToolRow` does (`coalesce(catalogue_key, id)`): a row that has a
+         * key is called by it, so a row whose id merely equals another's key is not that app.
+         */
+        const rows = add.length > 0 ? await store.listServers() : [];
         const server =
-          add.length > 0
-            ? (await store.listServers()).find((row) => row.id === app)
-            : undefined;
+          rows.find((row) => row.catalogueKey === app) ??
+          rows.find((row) => row.id === app);
         if (add.length > 0) {
           const offered = new Set(server?.tools.map((tool) => tool.ref) ?? []);
           const unknown = add.filter((ref) => !offered.has(ref));
@@ -4614,7 +4620,7 @@ export function createPluginRoutes(
         const decided =
           add.length > 0 && !asOwner && sharedUse
             ? await sharedGrantApproval(sharedUse.store, {
-                serverId: app,
+                serverId: server?.id ?? app,
                 agentId,
                 accountMode: server?.accountMode,
                 sent: parsed.data.approval,
@@ -4640,9 +4646,14 @@ export function createPluginRoutes(
           server?.accountMode === "shared" &&
           server.ownerGrants !== "any"
             ? {
-                decided: await sharedUseCovering(sharedUse, agentId, app, {
-                  peopleOnly: true,
-                }),
+                decided: await sharedUseCovering(
+                  sharedUse,
+                  agentId,
+                  server.id,
+                  {
+                    peopleOnly: true,
+                  },
+                ),
                 listedBy: (await store.listInstallListings()).find(
                   (listing) => listing.kind === "mcp" && listing.ref === app,
                 )?.listedBy,
@@ -4692,7 +4703,7 @@ export function createPluginRoutes(
           else if (asOwner && sharedUse && !listingApproval)
             await approveOwnersSharedUse(sharedUse.audience, sharedUse.store, {
               botId: agentId,
-              serverId: app,
+              serverId: server?.id ?? app,
               ownerId: context.var.actor.id,
             });
         } catch (error) {

@@ -347,6 +347,54 @@ async function listingTrail(botId: string) {
   });
 }
 
+/**
+ * 目录应用的行 id 与目录键不是同一个串（`team:deepwiki` 对 `deepwiki`）：授予、上架、市场都按键叫它，
+ * 批量授予也得按键找到那一行，和 `atServerAddress` 一样。
+ */
+describe("a batch save names the app by its key, not its row id", () => {
+  const KEY = "deepwiki";
+  const ROW = `team:${KEY}`;
+  beforeAll(async () => {
+    await asPlatform(async () => {
+      await database.delete(mcpServers).where(eq(mcpServers.id, ROW));
+      await database.insert(mcpServers).values({
+        id: ROW,
+        tenantId: "team",
+        title: "DeepWiki",
+        vendor: "Cognition",
+        url: "https://mcp.deepwiki.com/mcp",
+        catalogueKey: KEY,
+        addedBy: ADMIN,
+      });
+      await database.insert(mcpTools).values({
+        serverId: ROW,
+        tenantId: "team",
+        name: "ask",
+        description: "Asks.",
+        effect: "read",
+        version: "20260903_00",
+      });
+    });
+  });
+  afterAll(async () => {
+    await asPlatform(async () => {
+      await database.delete(mcpTools).where(eq(mcpTools.serverId, ROW));
+      await database.delete(mcpServers).where(eq(mcpServers.id, ROW));
+    });
+  });
+
+  test("an admin's batch add by key succeeds and the grant is written under the key", async () => {
+    const response = await request(ADMIN, "POST", BATCH(KEY), {
+      add: [ref(KEY, "ask")],
+      remove: [],
+    });
+    expect(response.status).toBe(200);
+    expect((await grantsOf(BOT)).map((grant) => grant.ref)).toEqual([
+      ref(KEY, "ask"),
+    ]);
+  });
+});
+
 describe("saving several of a Shared app's actions at once records who may use the team account", () => {
   test("an admin's save with no approval sent approves the Bot's exposure as it stands now", async () => {
     const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
