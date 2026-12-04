@@ -32,20 +32,55 @@ export async function deploymentIsPersonal(
   return capabilities?.edition === "personal";
 }
 
+/** 技能页签的地址参数：市场的参数，加上个人版旧技能地址的三个参数原样留着。 */
+export type SkillsMarketSearch = MarketSearch & {
+  /** 个人版旧地址 `?new=true`、`?edit=<slug>`、`?view=<slug>`，团队版不用。 */
+  legacy?: { new?: true; edit?: string; view?: string };
+};
+
+/**
+ * 技能页签的 `validateSearch`。市场自己的 `view` 只认 `market`、`mine`，而个人版旧地址 `/capabilities/skills?view=<slug>`
+ * 里的 `view` 是要读的那条技能，所以 `marketSearch` 会把它丢掉。这里先把三个旧参数原样存进 `legacy`，
+ * 个人版转去设置时从那里带走；团队版的 `view` 仍是 `marketSearch` 校验过的 `market`、`mine`，两者不混。
+ */
+export function skillsMarketSearch(
+  search: Record<string, unknown>,
+): SkillsMarketSearch {
+  const text = (value: unknown) =>
+    typeof value === "string" || typeof value === "number"
+      ? String(value)
+      : undefined;
+  const edit = text(search.edit);
+  const view = text(search.view);
+  const legacy = {
+    ...(search.new === true || search.new === "true"
+      ? { new: true as const }
+      : {}),
+    ...(edit ? { edit } : {}),
+    ...(view ? { view } : {}),
+  };
+  return {
+    ...marketSearch(search),
+    ...(Object.keys(legacy).length > 0 ? { legacy } : {}),
+  };
+}
+
 /**
  * 个人版没有市场：这些地址在个人版仍去原来的设置页（插件、连接器在连接，技能在技能），和市场回来之前一样。
- * 只带搜索词：地址参数已经按市场的形状校验过，技能页原来的写技能、改技能参数（`new`、`edit`）到这里已被丢掉，
- * 而市场自己的 `view` 与技能页的 `view`（读哪一条技能）不是一回事。
+ * 搜索词照带；技能页另带旧地址的 `new`、`edit`、`view`（`legacy`，见 `skillsMarketSearch`）。
  */
 export async function leaveMarketIfPersonal(
   queryClient: QueryClient,
   to: "/settings/connections/apps" | "/settings/connections/skills",
-  search: MarketSearch,
+  search: SkillsMarketSearch,
 ): Promise<void> {
   if (!(await deploymentIsPersonal(queryClient))) return;
   throw redirect({
     to,
-    search: search.q ? { q: search.q } : {},
+    search: {
+      ...(to === "/settings/connections/skills" ? search.legacy : {}),
+      ...(search.q ? { q: search.q } : {}),
+    } as never,
     replace: true,
   });
 }

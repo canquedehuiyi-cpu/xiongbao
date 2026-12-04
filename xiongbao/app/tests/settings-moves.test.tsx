@@ -1017,6 +1017,26 @@ test(
 );
 
 test(
+  "U29 个人版 /capabilities/skills 照旧转去 /settings/connections/skills，带 view、new、edit、q",
+  async () => {
+    for (const [from, to] of [
+      ["?view=s1", "?view=s1"],
+      ["?new=true", "?new=true"],
+      ["?edit=x&q=c", "?edit=x&q=c"],
+    ] as const) {
+      const { finalHref } = await renderAt(
+        `/capabilities/skills${from}`,
+        "personal",
+      );
+      expect(finalHref()).toBe(`/settings/connections/skills${to}`);
+      cleanup();
+      queryClient.clear();
+    }
+  },
+  TEST_MS,
+);
+
+test(
   "U30 /skills?new=true&edit=42 去 /settings/connections/skills，带 new 和 edit（对话里提议的技能链过来）",
   async () => {
     const { router, visited } = openAsProduction("/skills?new=true&edit=42");

@@ -288,7 +288,7 @@ export const SETTINGS_MOVES: readonly SettingsMove[] = [
     to: "/settings/connections/apps/$key/bots/$agentId",
   },
   /*
-   * 技能（Task 24）：管理 › 技能、个人版的 设置 › 技能都并进（能力 › 技能是市场的页签，不在这里转） 设置 › 连接与技能 › 技能。列表落在
+   * 技能（Task 24）：管理 › 技能、个人版的 设置 › 技能都并进 设置 › 连接与技能 › 技能（能力 › 技能是市场的页签，不在这里转）。列表落在
    * 团队的技能一节（个人版叫技能管理，同一个锚点）；写技能的 `/new` 排在详情的 `$slug` 前面。
    */
   {
