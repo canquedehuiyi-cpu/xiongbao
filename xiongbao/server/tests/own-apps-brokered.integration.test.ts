@@ -8,16 +8,17 @@ import { createAdminScope } from "../src/auth/admin-scope";
 import { type AppVariables, createRoleRepository } from "../src/auth/guards";
 import { createCredentialStore } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
-import { setEdition } from "../src/edition";
 import {
   agentProfiles,
   agents,
+  auditEvents,
   brokeredAccounts,
   composioConnections,
   mcpServers,
   mcpTools,
   pluginGrants,
 } from "../src/db/schema";
+import { setEdition } from "../src/edition";
 import { createAccountModeSwitch } from "../src/plugins/account-mode";
 import { asComposioBroker } from "../src/plugins/arcade-adapter";
 import type {
@@ -26,7 +27,7 @@ import type {
   ComposioBroker,
 } from "../src/plugins/broker";
 import { createPluginRoutes } from "../src/plugins/routes";
-import { createPluginStore } from "../src/plugins/store";
+import { createPluginStore, refFromToolName } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -58,6 +59,9 @@ const admin = `${suite}-admin`;
 const people = [personA, personB, personC];
 const botA = `${suite}-bot-a`;
 const botB = `${suite}-bot-b`;
+/** 管理员的公开员工：别人用时只认站点预置（规格 §5.2a）。 */
+const botT = `${suite}-bot-t`;
+const allBots = [botA, botB, botT];
 
 /** Composio 目录里的应用。名字都带这一组的标记，清理时按它找。 */
 const GMAIL = `oab_${hex}_gmail`;
@@ -72,6 +76,13 @@ const KEPT = `oab_${hex}_kept`;
 const SWITCHED = `oab_${hex}_switched`;
 const ADMIN_OWN = `oab_${hex}_adminown`;
 const PERSONAL = `oab_${hex}_personal`;
+/** 动作名很长的平台应用：`mcp__own-<编号>__<动作>` 超过 64 个字符。 */
+const SHEETS = `oab_${hex}_sheets`;
+const LONG_ACTION =
+  "GOOGLESHEETS_SPREADSHEETS_VALUES_BATCH_CLEAR_BY_DATA_FILTER";
+/** 站点预置用共用账号；成员自己也加了一份（没连自己的账号）。 */
+const SHARED = `oab_${hex}_shared`;
+const SHARED_ACCOUNT = `xiongbao-deployment:${suite}:shared`;
 /** Arcade 目录里的两个应用，同一个认证提供商（Google）。 */
 const ARCADE_GMAIL = `Oab${hex}Gmail`;
 const ARCADE_CALENDAR = `Oab${hex}Calendar`;
@@ -112,6 +123,7 @@ const composio = {
       SWITCHED,
       ADMIN_OWN,
       PERSONAL,
+      SHEETS,
     ].map(directoryEntry);
   },
   ensureAuthConfig: async ({ toolkit }: { toolkit: string }) => {
@@ -180,6 +192,16 @@ const storeOptions = {
 const composioStore = createPluginStore({
   ...storeOptions,
   broker: composio,
+  callVendor: async (connection, tool) => {
+    sent.push({ url: connection.url, actorId: connection.actorId, tool });
+    return { text: "[]", isError: false, truncated: false };
+  },
+});
+/** 共用账号的批准一律放行：这里问的是调用用了哪一行、哪个账号。 */
+const sharedStore = createPluginStore({
+  ...storeOptions,
+  broker: composio,
+  sharedUse: async () => ({ allowed: true }),
   callVendor: async (connection, tool) => {
     sent.push({ url: connection.url, actorId: connection.actorId, tool });
     return { text: "[]", isError: false, truncated: false };
@@ -387,7 +409,7 @@ afterAll(async () => {
     await asPlatform(async () => {
       await database
         .delete(pluginGrants)
-        .where(inArray(pluginGrants.agentId, [botA, botB]));
+        .where(inArray(pluginGrants.agentId, allBots));
       const marked = or(
         like(mcpServers.url, `%oab_${hex}_%`),
         like(mcpServers.url, `%Oab${hex}%`),
@@ -417,8 +439,8 @@ afterAll(async () => {
         .where(inArray(brokeredAccounts.userId, people));
       await database
         .delete(agentProfiles)
-        .where(inArray(agentProfiles.agentId, [botA, botB]));
-      await database.delete(agents).where(inArray(agents.id, [botA, botB]));
+        .where(inArray(agentProfiles.agentId, allBots));
+      await database.delete(agents).where(inArray(agents.id, allBots));
       await removePeople(database, people);
     });
     await releaseAdmin?.();
@@ -439,10 +461,10 @@ describe("adding a platform app as one's own", () => {
     // 站点那份认证配置是第一次有人用这个工具包时建的。
     expect(vendor).toEqual(["listApps", `ensureAuthConfig:${GMAIL}:created`]);
 
-    // 再加一次是同一行；站点那份配置复用。
+    // 再加一次是同一行，平台那边什么都不再问（认证配置、列动作都不做，规格 §5.5）。
     vendor.length = 0;
     expect(await add(personA, GMAIL)).toBe(ofA);
-    expect(vendor).toEqual(["listApps", `ensureAuthConfig:${GMAIL}:standing`]);
+    expect(vendor).toEqual(["listApps"]);
 
     // B 加同一个工具包，得他自己的一行，同样指向站点那份配置；两人互相看不见。
     vendor.length = 0;
@@ -829,6 +851,142 @@ describe("account mode on an own row", () => {
     });
     expect(await modeOf()).toBe(before);
     expect(await modeOf()).not.toBe("shared");
+  });
+});
+
+describe("an own platform app with a long action name", () => {
+  test("the model is offered a name of at most 64 characters, and calling it by that name runs the real action", async () => {
+    const own = await add(personA, SHEETS);
+    expect(own.startsWith("own-")).toBeTrue();
+    await connect(personA, SHEETS);
+    await grantAction(personA, botA, own, LONG_ACTION);
+
+    const offered = (
+      await runAsTenant(personA, () => composioStore.listForAgent(botA))
+    ).tools.find((tool) => tool.ref === `${own}/${LONG_ACTION}`);
+    expect(offered).toBeDefined();
+    const name = offered?.toolName ?? "";
+    expect(name.length).toBeLessThanOrEqual(64);
+    expect(name).toMatch(/^[a-zA-Z0-9_-]+$/);
+
+    // 外部框架的员工回调时只带名字：按名字换回来的引用照样调得到真正的那个动作。
+    const ref = refFromToolName(name) ?? "";
+    sent.length = 0;
+    const called = await runAsTenant(personA, () =>
+      composioStore.callTool({
+        ref,
+        args: {},
+        botId: botA,
+        actorId: personA,
+      }),
+    );
+    expect(called.isError).toBe(false);
+    expect(sent).toEqual([
+      { url: `composio://${SHEETS}`, actorId: personA, tool: LONG_ACTION },
+    ]);
+  });
+});
+
+describe("a platform preset on another person's public Bot", () => {
+  test("the call reads the site preset's row: the shared account, a truthful trail, and the caller's own copy left alone", async () => {
+    const preset = `composio-${SHARED}`;
+    const own = `own-${randomUUID()}`;
+    await asPlatform(async () => {
+      await database.insert(mcpServers).values([
+        {
+          id: preset,
+          tenantId: "team",
+          title: "Shared",
+          vendor: "Composio",
+          url: `composio://${SHARED}`,
+          provenance: "composio",
+          authScheme: "OAUTH2",
+          accountMode: "shared",
+          sharedVendorUserId: SHARED_ACCOUNT,
+          sharedConnectedAt: new Date(),
+          sharedConnectedBy: admin,
+          sharedVerified: true,
+        },
+        // B 自己也加了一份同一个工具包（按编号排在团队行后面，但调用人自己的行先应答），没连自己的账号。
+        {
+          id: own,
+          tenantId: personB,
+          title: "Shared (mine)",
+          vendor: "Composio",
+          url: `composio://${SHARED}`,
+          provenance: "composio",
+          authScheme: "OAUTH2",
+        },
+      ]);
+      await database.insert(mcpTools).values({
+        serverId: preset,
+        tenantId: "team",
+        name: "SHARED_FETCH",
+        description: "",
+        inputSchema: { type: "object", properties: {} },
+        effect: "read",
+      });
+      // 管理员的公开员工，在 `team` 里，装着站点预置的这个动作。
+      await database.insert(agents).values({
+        id: botT,
+        tenantId: "team",
+        name: "Desk",
+        type: "built_in",
+        configuration: {},
+      });
+      await database.insert(agentProfiles).values({
+        agentId: botT,
+        tenantId: "team",
+        ownerUserId: admin,
+        title: "Desk",
+        roleDescription: "Answers questions.",
+        avatarSeed: "seed",
+        visibility: "public",
+      });
+      await database.insert(pluginGrants).values({
+        tenantId: "team",
+        kind: "mcp",
+        ref: `${preset}/SHARED_FETCH`,
+        agentId: botT,
+        grantedBy: admin,
+      });
+    });
+
+    sent.length = 0;
+    const called = await runAsTenant(personB, () =>
+      sharedStore.callTool({
+        ref: `${preset}/SHARED_FETCH`,
+        args: {},
+        botId: botT,
+        actorId: personB,
+        credentialActorId: personB,
+        initiator: { kind: "person" },
+      }),
+    );
+    expect(called.isError).toBe(false);
+    // 进的是站点的共用账号，不是 B 自己那一份（B 没连，也不该被要求去连）。
+    expect(sent).toEqual([
+      {
+        url: `composio://${SHARED}`,
+        actorId: SHARED_ACCOUNT,
+        tool: "SHARED_FETCH",
+      },
+    ]);
+    // 轨迹说的就是这次真用的：站点的共用账号。
+    const trail = await asPlatform(() =>
+      database
+        .select({
+          eventType: auditEvents.eventType,
+          payload: auditEvents.payload,
+        })
+        .from(auditEvents)
+        .where(eq(auditEvents.targetId, `${preset}/SHARED_FETCH`)),
+    );
+    expect(trail.map((row) => row.eventType)).toEqual(["mcp.call_succeeded"]);
+    expect(trail[0]?.payload).toMatchObject({
+      bot: botT,
+      reachedAccount: "shared",
+    });
   });
 });
 

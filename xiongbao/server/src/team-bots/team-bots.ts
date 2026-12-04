@@ -45,6 +45,7 @@ import {
   OwnerlessBotPrivateError,
 } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
+import { createAuditStore, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { agents, users } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
@@ -93,6 +94,9 @@ const PUBLISH_ADMIN_ONLY = "只有管理员能把员工发布给大家。";
 /**
  * 撤掉一位员工身上指向 `ownerId` 自己的应用（`own-` 行）的每一条授予。在主人的帧里、发布的事务里
  * 调用：主人的帧读得到他自己的行，也删得掉员工身上的授予（员工还在他名下，或已在 `team` 而他是主人）。
+ *
+ * 每撤一条写一行轨迹，和别处撤授予（store 的 `revokeAppGrantsOn`）同一个样子（`plugin_revoked`），多说一句
+ * 是因为发布（`reason: published`）。轨迹在同一个事务里写：发布没成，授予和轨迹一起不算。
  */
 async function revokeOwnAppGrants(
   tx: Parameters<Parameters<Database["transaction"]>[0]>[0],
@@ -111,7 +115,7 @@ async function revokeOwnAppGrants(
     ),
   ];
   if (!keys.length) return;
-  await tx
+  const removed = await tx
     .delete(pluginGrants)
     .where(
       and(
@@ -119,7 +123,26 @@ async function revokeOwnAppGrants(
         eq(pluginGrants.kind, "mcp"),
         inArray(sql`split_part(${pluginGrants.ref}, '/', 1)`, keys),
       ),
-    );
+    )
+    .returning({ ref: pluginGrants.ref, grantedAs: pluginGrants.grantedAs });
+  const trail = createAuditStore(tx as unknown as Database);
+  for (const { ref, grantedAs } of removed.sort((a, b) =>
+    a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0,
+  ))
+    await recordAuditEvent(trail, {
+      eventType: "configuration.changed",
+      targetType: "mcp_tool",
+      targetId: ref,
+      payload: {
+        actor: ownerId,
+        change: "plugin_revoked",
+        kind: "mcp",
+        ref,
+        bot: botId,
+        ...(grantedAs === "owner" ? { grantedAs: "owner" } : {}),
+        reason: "published",
+      },
+    });
 }
 
 export class TeamBotNotFoundError extends Error {

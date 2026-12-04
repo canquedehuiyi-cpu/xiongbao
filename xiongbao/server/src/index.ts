@@ -437,6 +437,7 @@ import {
   brokerWithAccounts,
   createComposioClient,
 } from "./plugins/composio-adapter";
+import { withDirectoryCache } from "./plugins/directory-cache";
 import { xiongBaoResources } from "./plugins/entra-access";
 import { backfillComposioLogos } from "./plugins/logos";
 import { redirectUriFor } from "./plugins/oauth";
@@ -1795,8 +1796,10 @@ await startupLifecycle.run(async (startup) => {
       ? asComposioBroker(arcade.broker)
       : undefined;
   // store 与路由拿到的是同一个换过名的 broker：路由自己发起的授权也以这台安装自己的名字发出。
+  // 平台应用目录在进程里留一分钟（`./plugins/directory-cache`）：浏览、添加、市场读的是同一份，循环按添加
+  // 也不会一直替站点去问平台（规格 §5.5）。
   const composioBroker = builtBroker
-    ? underOwnName(builtBroker, vendorNameOf)
+    ? withDirectoryCache(underOwnName(builtBroker, vendorNameOf))
     : undefined;
   if (arcade) {
     const notice = arcadeVerifierNotice(config.publicUrl, {

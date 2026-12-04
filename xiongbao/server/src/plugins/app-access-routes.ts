@@ -5,6 +5,7 @@ import { appsPageZh } from "../edition";
 import {
   type AppAccess,
   type AppAccessRequestKind,
+  noSuchApp,
   nothingToRequest,
   type Unavailable,
 } from "./app-access";
@@ -211,8 +212,7 @@ export function mountAppAccessRoutes(options: {
     const app = context.req.param("app");
     const inspected =
       app.length > MAX_NAME ? null : await inspect(context, agentId, app);
-    if (!inspected)
-      return context.json({ error: `这个部署没有叫「${app}」的应用。` }, 404);
+    if (!inspected) return context.json({ error: noSuchApp(app) }, 404);
     return context.json({ app: inspected.access });
   });
 
@@ -257,7 +257,7 @@ export function mountAppAccessRoutes(options: {
         app,
         bot: agentId,
         reason: "no_such_app",
-        error: `这个部署没有叫「${app}」的应用。`,
+        error: noSuchApp(app),
         status: 404,
       });
     const { access } = plan;

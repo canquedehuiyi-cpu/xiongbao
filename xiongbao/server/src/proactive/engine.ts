@@ -32,6 +32,7 @@ import { z } from "zod";
 import { recordHeadlessUsage } from "../admin/controls";
 import type { AuditInitiator } from "../audit";
 import type { MemoryStore } from "../memory/store";
+import { toolNameFor } from "../plugins/store";
 import { REFUSAL_MARKER } from "../plugins/tools";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
@@ -361,7 +362,13 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     const spelled = named.startsWith("mcp__")
       ? named.slice(5).replace("__", "/")
       : named;
-    return reads.find((read) => read.ref === named || read.ref === spelled);
+    // 动作名太长时模型拿到的是截短过的名字（`toolNameFor`），按它拼回去也认得。
+    return reads.find(
+      (read) =>
+        read.ref === named ||
+        read.ref === spelled ||
+        toolNameFor(read.ref) === named,
+    );
   }
 
   function toolsForRun(

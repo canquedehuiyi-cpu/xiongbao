@@ -415,6 +415,7 @@ tests/device-takeover.test.ts
 tests/devices.test.ts
 tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
+tests/directory-cache.test.ts
 tests/dockerfile-coding-tools.test.ts
 tests/dockerfile-runtime-tree.test.ts
 tests/drizzle-column-mappers.test.ts
@@ -904,6 +905,7 @@ tests/three-tenant-demo.integration.test.ts
 tests/tool-calls-come-back.integration.test.ts
 tests/tool-chooser-sign-in.test.ts
 tests/tool-images.test.ts
+tests/tool-name-limit.test.ts
 tests/tool-output-offload.test.ts
 tests/tool-output-size.test.ts
 tests/tool-search.test.ts

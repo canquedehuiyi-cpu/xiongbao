@@ -27,6 +27,14 @@ export const BROKER_QUOTA_REFUSAL: Record<BrokerQuotaKind, string> = {
   browse: "你今天浏览第三方应用目录的次数用完了，明天会恢复。",
 };
 
+/** 这个人今天这一类的次数用完了：接口答 429 和 {@link BROKER_QUOTA_REFUSAL} 的原话。 */
+export class BrokerQuotaExhaustedError extends Error {
+  constructor(readonly kind: BrokerQuotaKind) {
+    super(BROKER_QUOTA_REFUSAL[kind]);
+    this.name = "BrokerQuotaExhaustedError";
+  }
+}
+
 /** 额度那一行写不进：调用的人没有管理员能力（行安全拦下，一行都没改）。 */
 export class BrokerQuotaWriteRefusedError extends Error {
   constructor() {

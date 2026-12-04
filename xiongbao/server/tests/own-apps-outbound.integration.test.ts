@@ -347,6 +347,30 @@ describe("own apps: every outbound request goes through the guard", () => {
     expect(callOnPublic.length).toBeGreaterThan(0);
   });
 
+  test("an older catalogue row stamped with a person, not an own row, dials as it always did", async () => {
+    /*
+     * 团队印记出现之前（G01-E P10），管理员加的目录行印的是管理员本人的租户，个人版上也一样。它不是谁的
+     * `own-` 行，所以照旧直连目录写死的主机，不走外发检查（个人版不变）。判断按「是不是本人行」，不按印记。
+     */
+    const id = `${suite}-legacy-docs`;
+    await asPlatform(() =>
+      database.insert(mcpServers).values({
+        id,
+        tenantId: personA,
+        catalogueKey: "cloudflare-docs",
+        title: "Cloudflare docs",
+        vendor: "Cloudflare",
+        url: "https://docs.mcp.cloudflare.com/mcp",
+        provenance: "catalogue",
+      }),
+    );
+    const sent = await resolving(["10.0.0.5"], () =>
+      asA(() => store.refreshTools(id, personA)),
+    );
+    expect(sent.length).toBeGreaterThan(0);
+    expect(await lastErrorOf(id)).not.toBe(APP_ADDRESS_INSIDE);
+  });
+
   describe("OAuth token exchange for an own row goes through the guard", () => {
     const TOKEN_URL = "https://mcp.notion.com/token";
     const REGISTRATION_URL = "https://mcp.notion.com/register";

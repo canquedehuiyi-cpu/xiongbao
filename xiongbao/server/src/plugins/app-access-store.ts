@@ -347,15 +347,24 @@ export function appAccessMethods(context: {
   }
 
   /**
-   * 行归成应用，按应用的键和每一个行 id 都能找到。broker 应用按 url 归一（同一个 url 的几行是一个应用，
-   * 最小的 id 回答，与 store 的 `brokeredAppRowsAt` 同一规则）；目录应用按目录键归一，team 的行回答。
+   * 行归成应用，按应用的键和每一个行 id 都能找到。broker 应用按 url 归一（同一个 url 的几行是一个应用），
+   * 回答的那一行和 store 的 `brokeredAppRowsAt("caller")` 同一规则：调用者帧里自己的 `own-` 行先回答，其余按
+   * 编号。不然 `composio-<slug>` 按编号排在 `own-` 前面，成员在共用账号的预置旁边另加的自己那一份就被归进
+   * 预置（市场一直叫他再加一份、卡片读成连接异常、招聘按预置的行检查）。`presetsOnly` 读时 {@link allRows}
+   * 已经不带任何 `own-` 行，回答的就是站点的行（`brokeredAppRowsAt("site")`）。目录应用按目录键归一，team 的行
+   * 回答。
    */
   function group(rows: ServerRow[]) {
     const byKey = new Map<string, AppCandidate>();
     const byName = new Map<string, AppCandidate>();
     const brokeredHead = new Map<string, ServerRow>();
-    for (const row of [...rows].sort((a, b) =>
-      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    const frame = currentTenant();
+    const callersOwn = (row: ServerRow) =>
+      row.tenantId === frame && row.id.startsWith("own-") ? 0 : 1;
+    for (const row of [...rows].sort(
+      (a, b) =>
+        callersOwn(a) - callersOwn(b) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     )) {
       const toolkit = toolkitOfRow(row);
       if (toolkit && !brokeredHead.has(row.url)) brokeredHead.set(row.url, row);

@@ -577,6 +577,17 @@ describe("asking for access", () => {
       json({ agentId: personBot, app: `no-such-${suite}` }),
     );
     expect(unknown.status).toBe(404);
+    // 成员读得到的话：说应用，不说「部署」。
+    expect(await unknown.json()).toEqual({
+      error: `找不到叫「no-such-${suite}」的应用。`,
+    });
+    const card = await asPerson().request(
+      `/for/${personBot}/apps/no-such-${suite}`,
+    );
+    expect(card.status).toBe(404);
+    expect(await card.json()).toEqual({
+      error: `找不到叫「no-such-${suite}」的应用。`,
+    });
     const unvouched = await asPerson().request(
       "/access-requests",
       json({ agentId: personBot, app: `composio-made-up-${suite}` }),

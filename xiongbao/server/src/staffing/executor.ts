@@ -1,4 +1,3 @@
-import { isDevActorEmail } from "../auth/dev-actor-email";
 import { and, eq, isNull } from "drizzle-orm";
 import { ZodError } from "zod";
 import { STAFFING_TOOL_NAMES } from "../../../shared/staffing-proposal";
@@ -20,6 +19,7 @@ import type {
 } from "../agents/profile-types";
 import { parseAgentInput } from "../agents/routes";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { isDevActorEmail } from "../auth/dev-actor-email";
 import type { AuthenticatedActor } from "../auth/guards";
 import {
   type GroupConversations,
@@ -38,7 +38,7 @@ import {
   channels,
   pluginGrants,
 } from "../db/schema";
-import { nothingToRequest } from "../plugins/app-access";
+import { noSuchApp, nothingToRequest } from "../plugins/app-access";
 import {
   type AppDirectory,
   type AppInspection,
@@ -639,7 +639,7 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
     // 发布出去的员工只带站点预置（规格 §5.2a），管理员给也一样。
     if (given?.ownOnPublishedBot) return failed(PUBLISHED_BOT_PRESETS_ONLY);
     if (!inspected || !(inspected.vouched || inspected.access.granted))
-      return failed(`这个部署没有叫「${entry.app}」的应用。`);
+      return failed(noSuchApp(entry.app));
     const name = inspected.access.displayName;
     const key = inspected.access.key;
     const by = run.actor.email;
@@ -764,8 +764,7 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
     if (!bot || !canRunAgent(run.agentActor, bot))
       return failed("找不到这位员工。");
     const plan = requestPlanFor(inspected);
-    if (plan.refused === "no_such_app")
-      return failed(`这个部署没有叫「${entry.app}」的应用。`);
+    if (plan.refused === "no_such_app") return failed(noSuchApp(entry.app));
     if (plan.refused === "own_app")
       return failed(
         `「${name}」是你自己添加的应用，请在插件页自己把它装到这位员工上。`,
@@ -816,7 +815,7 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
       composioConfigured: deps.composioConfigured,
       ...(deps.directory ? { directory: deps.directory } : {}),
     });
-    if (!inspected) return failed(`这个部署没有叫「${app}」的应用。`);
+    if (!inspected) return failed(noSuchApp(app));
     if (entry.actions.length > 0)
       return takeActions(run, agentId, inspected, entry.actions);
     const ids = [

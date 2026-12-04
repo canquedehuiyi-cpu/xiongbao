@@ -68,7 +68,10 @@ const composio = {
     vendor.push("listApps");
     return [directoryEntry(TOOLKIT)];
   },
-  ensureAuthConfig: async () => "created",
+  ensureAuthConfig: async () => {
+    vendor.push("ensureAuthConfig");
+    return "created";
+  },
   standingScheme: async () => null,
   isConnected: async () => true,
 } as unknown as ComposioBroker;
@@ -81,6 +84,25 @@ const store = createPluginStore({
   encryptionKey: ENCRYPTION_KEY,
   policy: () => ({ mode: "enforce" as const, deny: [], allow: ["true"] }),
   broker: composio,
+  callVendor: async (connection, tool) => {
+    sent.push(`${connection.actorId}:${tool}`);
+    return { text: "[]", isError: false, truncated: false };
+  },
+});
+/** 审批放行的那一份：记下批准之后这次调用怎么了结（`complete` 交回的答复）。 */
+const completed: unknown[] = [];
+const gatedStore = createPluginStore({
+  database,
+  auditStore: createAuditStore(database),
+  credentials: createCredentialStore(database),
+  encryptionKey: ENCRYPTION_KEY,
+  policy: () => ({ mode: "enforce" as const, deny: [], allow: ["true"] }),
+  broker: composio,
+  approvalGate: async () => ({
+    complete: async (result: unknown) => {
+      completed.push(result);
+    },
+  }),
   callVendor: async (connection, tool) => {
     sent.push(`${connection.actorId}:${tool}`);
     return { text: "[]", isError: false, truncated: false };
@@ -437,6 +459,120 @@ describe("the quota where it is spent", () => {
       // 第三次：平台没被问，提问人看到原话。
       await expect(call()).rejects.toThrow(CALLS_REFUSED);
       expect(sent).toEqual([`${personC}:FETCH`, `${personC}:FETCH`]);
+    } finally {
+      await setQuota(2000, 200);
+    }
+  });
+
+  test("a call refused for the quota after it was approved ends that approval as failed", async () => {
+    // 上一条测试给 C 加了自己的平台应用、连好了账号、把 FETCH 装给了员工 C。
+    const [row] = await runAsTenant(personC, () =>
+      database
+        .select({ id: mcpServers.id })
+        .from(mcpServers)
+        .where(
+          and(
+            eq(mcpServers.tenantId, personC),
+            like(mcpServers.url, `%${TOOLKIT}%`),
+          ),
+        ),
+    );
+    const serverId = row?.id ?? "";
+    expect(serverId.startsWith("own-")).toBeTrue();
+    await setQuota(1, 200);
+    try {
+      await used(personC, new Date().toISOString().slice(0, 10), "call", 1);
+      completed.length = 0;
+      sent.length = 0;
+      await expect(
+        runAsTenant(personC, () =>
+          gatedStore.callTool({
+            ref: `${serverId}/FETCH`,
+            args: {},
+            botId: botC,
+            actorId: personC,
+          }),
+        ),
+      ).rejects.toThrow(CALLS_REFUSED);
+      // 平台没被问；批准过的那一条以失败了结，不悬着。
+      expect(sent).toEqual([]);
+      expect(completed).toEqual([{ text: CALLS_REFUSED, isError: true }]);
+    } finally {
+      await setQuota(2000, 200);
+    }
+  });
+
+  test("re-adding a platform app one already has asks the platform for nothing and costs nothing", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const first = await answer(
+      await request(personB, "POST", "/composio/apps", { slug: TOOLKIT }),
+    );
+    expect(first.status).toBe(201);
+    const id = (first.body as { server: { id: string } }).server.id;
+    const browsed = await countOf(personB, today, "browse");
+
+    vendor.length = 0;
+    const again = await answer(
+      await request(personB, "POST", "/composio/apps", { slug: TOOLKIT }),
+    );
+    expect(again.status).toBe(201);
+    expect((again.body as { server: { id: string } }).server.id).toBe(id);
+    // 认证配置不再问，动作也不再列：同一个应用再加一次就是原来那一行。
+    expect(vendor).not.toContain("ensureAuthConfig");
+    expect(await countOf(personB, today, "browse")).toBe(browsed);
+  });
+
+  test("adding a platform app of one's own counts as a browse, and over the limit the platform is not asked", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    await used(personA, today, "browse", 1);
+    await setQuota(2000, 1);
+    try {
+      vendor.length = 0;
+      const refused = await answer(
+        await request(personA, "POST", "/composio/apps", { slug: TOOLKIT }),
+      );
+      expect(refused).toEqual({
+        status: 429,
+        body: { error: BROWSES_REFUSED },
+      });
+      expect(vendor).not.toContain("ensureAuthConfig");
+      const mine = await runAsTenant(personA, () =>
+        database
+          .select({ id: mcpServers.id })
+          .from(mcpServers)
+          .where(
+            and(
+              eq(mcpServers.tenantId, personA),
+              like(mcpServers.url, `%${TOOLKIT}%`),
+            ),
+          ),
+      );
+      expect(mine).toEqual([]);
+    } finally {
+      await setQuota(2000, 200);
+    }
+  });
+
+  test("refreshing one's own platform app counts as a browse and is refused over the limit", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const added = await answer(
+      await request(personB, "POST", "/composio/apps", { slug: TOOLKIT }),
+    );
+    const id = (added.body as { server: { id: string } }).server.id;
+    await used(personB, today, "browse", 0);
+    await setQuota(2000, 1);
+    try {
+      expect(
+        (await request(personB, "POST", `/servers/${id}/refresh`)).status,
+      ).toBe(200);
+      expect(await countOf(personB, today, "browse")).toBe(1);
+      const refused = await answer(
+        await request(personB, "POST", `/servers/${id}/refresh`),
+      );
+      expect(refused).toEqual({
+        status: 429,
+        body: { error: BROWSES_REFUSED },
+      });
     } finally {
       await setQuota(2000, 200);
     }

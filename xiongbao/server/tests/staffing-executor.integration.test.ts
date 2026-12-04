@@ -1137,6 +1137,40 @@ describe("applying a staffing proposal as the person", () => {
     expect(app?.message).toContain("send");
   });
 
+  test("an app nobody added is named in words a member can read", async () => {
+    const owner = await person("unknown-app");
+    const missing = `no-such-${randomUUID().slice(0, 8)}`;
+    const proposal = await propose(
+      owner,
+      "employee",
+      employee("找不到应用的员工", {
+        apps: [
+          { app: missing, actions: [] },
+          { app: `${missing}-acts`, actions: ["search"] },
+        ],
+      }),
+    );
+
+    await runAsTenant(owner.id, () => executor.apply(owner, proposal.id));
+
+    const items = (await stored(proposal.id))?.result as unknown as {
+      step: string;
+      target?: string;
+      outcome: string;
+      message?: string;
+    }[];
+    for (const app of [missing, `${missing}-acts`])
+      expect(items).toContainEqual(
+        expect.objectContaining({
+          step: "app",
+          target: app,
+          outcome: "failed",
+          message: `找不到叫「${app}」的应用。`,
+        }),
+      );
+    for (const item of items) expect(item.message ?? "").not.toContain("部署");
+  });
+
   test("a person without team bots cannot publish an employee through a proposal", async () => {
     const owner = await person("no-team");
     teamBotsOff.add(owner.id);

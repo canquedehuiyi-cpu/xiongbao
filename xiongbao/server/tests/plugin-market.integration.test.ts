@@ -89,7 +89,9 @@ const teamApp = `composio-${teamSlug}`;
 /** 甲自己添加的应用（按地址加的那种）、管理员自己添加的应用。 */
 const aliceOwn = `own-${randomUUID()}`;
 const adminOwn = `own-${randomUUID()}`;
-const apps = [listedApp, teamApp, aliceOwn, adminOwn];
+/** 乙在共用账号的站点预置旁边另加的自己那一份（同一个平台应用，编号 `own-` 排在 `composio-` 后面）。 */
+const bobOwnPlatform = `own-${randomUUID()}`;
+const apps = [listedApp, teamApp, aliceOwn, adminOwn, bobOwnPlatform];
 const toolName = "search";
 const teamSkill = `mk-team-skill-${suite}`;
 /** 乙自己写的技能：别人的市场里没有它。 */
@@ -416,6 +418,39 @@ describe("GET /market", () => {
       kind: "install",
       via: "admin",
     });
+  });
+
+  test("a member's own copy beside a shared-account platform preset is their own item, not folded into the preset", async () => {
+    await asPlatform(() =>
+      database.insert(mcpServers).values({
+        tenantId: bob,
+        id: bobOwnPlatform,
+        title: `乙自己的团队账号应用 ${suite}`,
+        vendor: "composio",
+        url: `composio://${teamSlug}`,
+        provenance: "composio",
+        authScheme: "OAUTH2",
+      }),
+    );
+    try {
+      const bobs = await marketOf(asBob());
+      // 这个应用在乙这里是他自己那一份：不再叫他「先加自己的一份」，按他自己的账号走（还没连，先去连）。
+      expect(itemOf(bobs, bobOwnPlatform)).toMatchObject({
+        source: "我",
+        action: { kind: "connect-first", appKey: bobOwnPlatform },
+      });
+      expect(bobs.items.map((item) => item.ref)).not.toContain(teamApp);
+      // 别人那里照旧是站点预置：甲还是「先加自己的一份」。
+      expect(itemOf(await marketOf(asAlice()), teamApp).action).toEqual({
+        kind: "add-first",
+        appKey: teamApp,
+        besideSitePreset: true,
+      });
+    } finally {
+      await asPlatform(() =>
+        database.delete(mcpServers).where(eq(mcpServers.id, bobOwnPlatform)),
+      );
+    }
   });
 
   test("a member's own app is in their market, from 我, and in nobody else's", async () => {

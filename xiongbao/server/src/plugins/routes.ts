@@ -22,7 +22,6 @@ import {
   runAsTenant,
 } from "../tenant/context";
 import { type BrokerProvider, toolkitOfFor } from "./access";
-import { BrokerQuotaWriteRefusedError } from "./broker-quota";
 import {
   AccountModeRefusedError,
   type AccountModeSwitch,
@@ -52,6 +51,10 @@ import {
   type SchemeKind,
   schemeKind,
 } from "./broker";
+import {
+  BrokerQuotaExhaustedError,
+  BrokerQuotaWriteRefusedError,
+} from "./broker-quota";
 import { CATALOGUE, type CatalogueEntry, catalogueEntry } from "./catalogue";
 import { vendorSentence } from "./composio";
 import {
@@ -1046,6 +1049,8 @@ export function createPluginRoutes(
       const result = await store.refreshTools(
         context.req.param("id"),
         context.var.actor.id,
+        // 本人经平台加的应用，刷新一次扣一次浏览次数（规格 §5.5）。
+        { countsAsBrowse: true },
       );
       const servers = await store.listServers();
       return context.json({
@@ -1056,6 +1061,9 @@ export function createPluginRoutes(
       // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
       if (error instanceof ServerNotFoundError)
         return context.json({ error: error.message }, 404);
+      // 今天的浏览次数用完了：平台没被问（规格 §5.5）。
+      if (error instanceof BrokerQuotaExhaustedError)
+        return context.json({ error: error.message }, 429);
       // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
       if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (error instanceof CatalogueEntryUnknownError) {
@@ -1459,8 +1467,8 @@ export function createPluginRoutes(
       return context.json(
         {
           error: slug
-            ? `${slug} is not an app Composio lists for this deployment.`
-            : "An app is required.",
+            ? `第三方平台的应用目录里没有「${slug}」。`
+            : "请先选一个应用。",
         },
         400,
       );
@@ -1512,6 +1520,9 @@ export function createPluginRoutes(
     } catch (error) {
       // 要加成站点预置，这次请求却没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
       if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
+      // 第一次加自己的平台应用要问平台，今天的浏览次数用完了：平台没被问（规格 §5.5）。
+      if (error instanceof BrokerQuotaExhaustedError)
+        return context.json({ error: error.message }, 429);
       // 这个应用已经是站点预置：不是送来的东西写错了，而是已经有了，所以 409 和那句原话。
       if (error instanceof PresetExistsError)
         return context.json({ error: error.message }, 409);

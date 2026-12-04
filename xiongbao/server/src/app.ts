@@ -2555,24 +2555,25 @@ export function createApp(
            * spent on a call that was never going to go out.
            */
           const teamBots = coworker?.teamBots;
+          // 动作名太长时框架员工带回来的是截短过的名字（`toolNameFor`）：问授予之前先换回真正的动作。
+          // `callTool` 自己进门也会换一次，所以只有要问授予的这一支才需要在这里换。
+          const asksOwnersConsent =
+            teamBots !== undefined && verdict.botTenant !== undefined;
+          const ref = asksOwnersConsent
+            ? await pluginStore.canonicalToolRef(parsedCall.value.ref)
+            : parsedCall.value.ref;
           const credentialActorId =
             teamBots &&
-            verdict.botTenant !== undefined &&
-            (
-              await pluginStore.decide(
-                "mcp",
-                parsedCall.value.ref,
-                verdict.botId,
-              )
-            ).allowed
+            asksOwnersConsent &&
+            (await pluginStore.decide("mcp", ref, verdict.botId)).allowed
               ? await teamBots.credentialActorFor(
                   verdict.actorId,
                   verdict.botId,
-                )(parsedCall.value.ref)
+                )(ref)
               : verdict.actorId;
 
           const result = await pluginStore.callTool({
-            ref: parsedCall.value.ref,
+            ref,
             args: parsedCall.value.args,
             botId: verdict.botId,
             // From the assertion, never the body: this is the name the audit row will carry.

@@ -12,6 +12,7 @@ import {
   pluginGrants,
 } from "../src/db/schema";
 import {
+  CustomServerRefusedError,
   createPluginStore,
   PresetExistsError,
   ServerNotFoundError,
@@ -325,6 +326,27 @@ describe("own apps: a member's rows are their own", () => {
     );
     expect(custom.id).toBe(teamCustom);
     expect((await serverRow(teamCustom))?.tenantId).toBe("team");
+  });
+
+  test("a preset added by address cannot take a name beginning own-", async () => {
+    // `own-` 只留给每个人自己添加的行：外发检查、只认站点预置的读法、删应用时找谁还在用，都按它认本人行。
+    const id = `own-${suite}`;
+    const refused = await thrown(() =>
+      adminRequest(admin, () =>
+        store.addCustomServer({
+          id,
+          title: "Not mine",
+          url: "https://not-mine.vendor.example/mcp",
+          by: `${admin}@example.test`,
+          target: "preset",
+        }),
+      ),
+    );
+    expect(refused).toBeInstanceOf(CustomServerRefusedError);
+    expect((refused as Error).message).toBe(
+      `以 own- 开头的名字留给每个人自己添加的应用，${id} 不能用作站点预置的名字。请换一个。`,
+    );
+    expect(await serverRow(id)).toBeNull();
   });
 
   test("a member cannot add a preset", async () => {

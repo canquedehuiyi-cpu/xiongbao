@@ -11,6 +11,7 @@ import { createDatabase } from "../src/db/client";
 import {
   agentProfiles,
   agents,
+  auditEvents,
   credentials,
   enterpriseSettings,
   mcpServers,
@@ -97,6 +98,8 @@ const wikiRef = `${wikiKey}/read_wiki_structure`;
 /** 普通用户自己的应用（按地址加的那种）。 */
 const ownOfMember = `own-${randomUUID()}`;
 const teamRows = [preset, `team:${sharedKey}`, `team:${docsKey}`];
+/** 这一组存过的站点令牌（凭据编号），清理时删掉。 */
+const teamCredentials: string[] = [];
 
 const ADMIN_ONLY = "只有管理员能把员工发布给大家。";
 const PRESETS_ONLY = "发布出去的员工和别人的公开员工只能用站点预置的应用。";
@@ -418,15 +421,25 @@ afterAll(async () => {
             inArray(mcpTools.tenantId, everyone),
           ),
         );
-      await database
-        .delete(mcpServers)
-        .where(
-          or(
-            inArray(mcpServers.tenantId, everyone),
-            inArray(mcpServers.id, teamRows),
-            like(mcpServers.addedBy, `${suite}-%`),
-          ),
-        );
+      const ours = or(
+        inArray(mcpServers.tenantId, everyone),
+        inArray(mcpServers.id, teamRows),
+        like(mcpServers.addedBy, `${suite}-%`),
+      );
+      /*
+       * 团队行存的令牌按目录键记（`provider` 是 `bailian-websearch`，不是行的编号 `team:bailian-websearch`），
+       * 所以按行指着的凭据和存令牌时记下的编号删，删行之前先读出来。不然每跑一次就在共用的测试库里留一条
+       * 没有主人的团队令牌。
+       */
+      const held = (
+        await database
+          .select({ credentialId: mcpServers.credentialId })
+          .from(mcpServers)
+          .where(ours)
+      )
+        .flatMap((row) => (row.credentialId ? [row.credentialId] : []))
+        .concat(teamCredentials);
+      await database.delete(mcpServers).where(ours);
       await database
         .delete(credentials)
         .where(
@@ -436,6 +449,7 @@ afterAll(async () => {
               eq(credentials.tenantId, "team"),
               inArray(credentials.provider, teamRows),
             ),
+            ...(held.length ? [inArray(credentials.id, held)] : []),
           ),
         );
       await removePeople(database, people);
@@ -497,6 +511,35 @@ describe("only an administrator publishes", () => {
     expect(
       await runAsTenant(admin, () => store.ownsServer(ownOfAdmin)),
     ).toBeTrue();
+    // 撤掉的那条和别处撤授予一样留一行轨迹（`plugin_revoked`），说是谁、哪位员工、哪个动作。
+    const trail = await asPlatform(() =>
+      database
+        .select({
+          payload: auditEvents.payload,
+          tenantId: auditEvents.tenantId,
+        })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.eventType, "configuration.changed"),
+            eq(auditEvents.targetId, `${ownOfAdmin}/LIST`),
+          ),
+        ),
+    );
+    expect(
+      trail
+        .map((row) => row.payload as Record<string, unknown>)
+        .filter((payload) => payload.change === "plugin_revoked"),
+    ).toEqual([
+      {
+        actor: admin,
+        change: "plugin_revoked",
+        kind: "mcp",
+        ref: `${ownOfAdmin}/LIST`,
+        bot: adminBot,
+        reason: "published",
+      },
+    ]);
   });
 
   test("an own app cannot be granted to a published bot", async () => {
@@ -547,6 +590,14 @@ describe("a published bot carries site presets only", () => {
         })
       ).status,
     ).toBe(200);
+    // 记下这条站点令牌：之后的测试可能把它换掉或撤掉，行就不再指着它了，清理时按这里记的删。
+    const [teamToken] = await asPlatform(() =>
+      database
+        .select({ credentialId: mcpServers.credentialId })
+        .from(mcpServers)
+        .where(eq(mcpServers.id, `team:${sharedKey}`)),
+    );
+    if (teamToken?.credentialId) teamCredentials.push(teamToken.credentialId);
     await asPlatform(() =>
       database.insert(mcpTools).values([
         {

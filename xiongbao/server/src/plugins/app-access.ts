@@ -246,6 +246,11 @@ export function appAccessState(facts: AppAccessFacts): AppAccessState {
   return facts.personal.usable ? "ready" : "reconnect";
 }
 
+/** 按名字找不到应用时给人看的那句话（成员也读得到：说应用，不说「部署」）。 */
+export function noSuchApp(app: string): string {
+  return `找不到叫「${app}」的应用。`;
+}
+
 /** 一个状态没有什么可以请管理员做时，答给申请人的话（浏览器入口与 `request_app_access` 共用）。 */
 export function nothingToRequest(access: AppAccess): string {
   const name = access.displayName;
