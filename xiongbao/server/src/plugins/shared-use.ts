@@ -175,6 +175,32 @@ export function covers(
 }
 
 /**
+ * 两份批准的并集：每一维取更宽的那一边，所以结果覆盖两边（{@link covers}），从不收窄任何一边。受众取更宽的；
+ * 都是 `people` 时名单合起来，每个成员一次；`team` 不需要名单，`owner` 没有名单。外部输入任一边允许就允许。
+ */
+export function unionOf(
+  left: SharedUseApproval,
+  right: SharedUseApproval,
+): SharedUseApproval {
+  const outsideInput = left.outsideInput || right.outsideInput;
+  const audience =
+    RANK[left.audience] >= RANK[right.audience]
+      ? left.audience
+      : right.audience;
+  if (audience !== "people") return { audience, outsideInput, members: [] };
+  const named = [left, right]
+    .filter((side) => side.audience === "people")
+    .flatMap((side) => side.members);
+  const members = named.filter(
+    (member, index) =>
+      named.findIndex(
+        (other) => other.kind === member.kind && other.value === member.value,
+      ) === index,
+  );
+  return { audience, outsideInput, members };
+}
+
+/**
  * 浏览器送来的名单最多多少条、每个名字最长多少：一个人的 id 或一个群组的名字远小于这个数，超出的不是
  * 一份真的名单，按读不懂处理，不让一份请求体把名单表写得无界地长。
  */

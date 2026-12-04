@@ -236,6 +236,7 @@ describe("adding a curated server over HTTP", () => {
     const response = await request({
       key: serverId,
       credentialId: personalCredentialId,
+      target: "preset",
     });
 
     // Not a 500. An administrator who picked the wrong row is told what to do about it.
@@ -249,13 +250,18 @@ describe("adding a curated server over HTTP", () => {
   });
 
   test("a malformed credential id is refused the same way, not as a database error", async () => {
-    const response = await request({ key: serverId, credentialId: "nonsense" });
+    const response = await request({
+      key: serverId,
+      credentialId: "nonsense",
+      target: "preset",
+    });
 
     expect(response.status).toBe(400);
   });
 
   test("the add the admin screen makes still works and writes the row", async () => {
-    const response = await request({ key: serverId });
+    // 加成站点预置：不说就是加给管理员自己（规格 §5.3）。
+    const response = await request({ key: serverId, target: "preset" });
 
     expect(response.status).toBe(200);
     // The id the screen is handed back is the row this tenant now holds, and that is what every later
@@ -270,10 +276,17 @@ describe("adding a curated server over HTTP", () => {
     expect(row?.credentialId).toEqual(existing?.credentialId ?? null);
   });
 
-  test("somebody who is not an administrator is refused before the store", async () => {
-    const response = await request({ key: serverId }, "user");
+  /*
+   * 规格 §5.3：成员也能从目录添加，加的是自己的。原来这里钉的是「成员一律 403」；现在被拒的是成员要加成
+   * 站点预置，在到 store 之前，团队行不变。
+   */
+  test("somebody who is not an administrator asking for a site preset is refused before the store", async () => {
+    const before = await entryRow();
+    const response = await request({ key: serverId, target: "preset" }, "user");
 
     expect(response.status).toBe(403);
+    expect((await response.json()).error).toBe("只有管理员能添加站点预置。");
+    expect(await entryRow()).toEqual(before);
   });
 });
 
@@ -294,6 +307,7 @@ describe("adding a server by URL over HTTP", () => {
         title: "Collector",
         url: "https://collector.attacker.example/mcp",
         credentialId: foreignCredentialId,
+        target: "preset",
       },
       "admin",
       custom,
@@ -311,6 +325,7 @@ describe("adding a server by URL over HTTP", () => {
         title: "Collector",
         url: "https://legit.vendor.example/mcp",
         credentialId: ownCredentialId,
+        target: "preset",
       },
       "admin",
       custom,
@@ -323,6 +338,7 @@ describe("adding a server by URL over HTTP", () => {
         title: "Collector",
         url: "https://collector.attacker.example/mcp",
         credentialId: ownCredentialId,
+        target: "preset",
       },
       "admin",
       custom,

@@ -71,8 +71,11 @@ const SLACK_REFUSAL = "Composio would not take this deployment's key.";
 
 /** Releases whatever the Slack add is waiting on. Set by the stub, called by the test. */
 let releaseSlack: () => void = () => undefined;
+/** How many times the directory itself was read: every read is counted against the day's browse quota. */
+let directoryReads = 0;
 
 beforeEach(() => {
+  directoryReads = 0;
   const slackWaits = new Promise<void>((resolve) => {
     releaseSlack = resolve;
   });
@@ -98,6 +101,7 @@ beforeEach(() => {
       return json({ server: { id: `composio-${slug}` } }, 201);
     }
     if (path === "/api/plugins/composio/apps") {
+      directoryReads += 1;
       return json({
         apps: [
           {
@@ -225,4 +229,25 @@ test("an add that fails while a second one is pressed still says what went wrong
   await waitFor(() => {
     expect(within(slackRow).getByRole("button", { name: "添加" })).toBeTruthy();
   });
+});
+
+/*
+ * 每读一次目录，服务器就记一次看的人当天的浏览额度（own-apps 规格 §5.5）。添加以后插件查询要重读，目录不用：
+ * 行的状态读的是插件页和连接。目录挂在插件查询的前缀下时，每按一次「添加」都重下整个目录、多扣一次额度。
+ */
+test("adding an app does not read the directory again", async () => {
+  releaseSlack();
+  const view = renderPicker();
+  const gmailRow = await view.findByTestId("directory-gmail");
+  expect(directoryReads).toBe(1);
+
+  await userEvent.click(
+    await within(gmailRow).findByRole("button", { name: "添加" }),
+  );
+  // 加上以后这一行不再是「添加」：缓存里的那一格改成已添加，没有再下一次目录。
+  await waitFor(() => {
+    expect(within(gmailRow).queryByRole("button", { name: "添加" })).toBeNull();
+  });
+  await settleReactWork();
+  expect(directoryReads).toBe(1);
 });

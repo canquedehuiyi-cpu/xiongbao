@@ -27,6 +27,10 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * Driven through the real routes and the real store, inside a real tenant frame, against the
  * application role: the listing table is written only by the platform frame and read by everybody,
  * and that is a property of the database, so it is asserted against the database.
+ *
+ * 每人自己配自己的应用（规格 §5.2）之后，应用不再要上架：站点预置（这里的 `appKey` 是 `team` 行）人人都能
+ * 直接装给自己的员工，拿掉自己员工上的也不问是谁给的。上架表和它的路由还在，只是不再决定能不能装；这里
+ * 照旧断言上架是管理员的、表只有平台帧能写。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createPluginStore({
@@ -278,17 +282,22 @@ afterAll(async () => {
 });
 
 describe("before anything is listed", () => {
-  test("an owner cannot install an app's tool on their own Waker", async () => {
+  test("an owner installs a preset app's tool on their own Waker without a listing", async () => {
     const app = await send(
       asAlice(),
       "/grants",
       grant("mcp", toolRef, aliceBot),
     );
-    expect(app.status).toBe(403);
-    expect((await app.json()).error).toBe(
-      "An administrator decides which Bots may reach a tool.",
-    );
+    expect(app.status).toBe(200);
+    expect((await held(aliceBot)).tools.map((tool) => tool.ref)).toEqual([
+      toolRef,
+    ]);
 
+    // Taken off again, so the listing below starts from a Waker holding nothing.
+    const off = await send(asAlice(), revoke("mcp", toolRef, aliceBot), {
+      method: "DELETE",
+    });
+    expect(off.status).toBe(200);
     const now = await held(aliceBot);
     expect(now.tools).toEqual([]);
     expect(now.skills).toEqual([]);
@@ -468,9 +477,7 @@ describe("an owner installs and uninstalls a listed entry on their own Waker", (
       );
       expect(response.status).toBe(403);
       // One sentence for all three, so the refusal says nothing about other people's Wakers.
-      expect((await response.json()).error).toBe(
-        "You can only install apps and skills on Bots you own.",
-      );
+      expect((await response.json()).error).toBe("只能把应用给你自己的员工。");
     }
     expect((await held(bobBot)).tools).toEqual([]);
     expect((await held(sharedBot)).tools).toEqual([]);
@@ -498,13 +505,15 @@ describe("an owner installs and uninstalls a listed entry on their own Waker", (
     );
   });
 
-  test("a listing is not a licence for another app, or for an app's name without a tool", async () => {
+  test("an app this deployment has not added, or an app's name without a tool, is refused", async () => {
     const other = await send(
       asAlice(),
       "/grants",
       grant("mcp", "slack/slack_search_public", aliceBot),
     );
-    expect(other.status).toBe(403);
+    // 读不到的应用（规格 §5.3）：不说是不存在还是别人的。
+    expect(other.status).toBe(404);
+    expect((await other.json()).error).toBe("找不到这个应用。");
     const bare = await send(
       asAlice(),
       "/grants",
@@ -596,14 +605,16 @@ describe("after an entry is unlisted (下架)", () => {
     );
   });
 
-  test("an owner can no longer install it", async () => {
+  test("an owner still installs it: a preset needs no listing", async () => {
     const response = await send(
       asAlice(),
       "/grants",
       grant("mcp", toolRef, aliceSecondBot),
     );
-    expect(response.status).toBe(403);
-    expect(await grantRow("mcp", toolRef, aliceSecondBot)).toBeUndefined();
+    expect(response.status).toBe(200);
+    expect((await grantRow("mcp", toolRef, aliceSecondBot))?.grantedBy).toBe(
+      aliceEmail,
+    );
   });
 
   test("an owner is told which grants on their Waker they installed themselves, and only those", async () => {
@@ -628,15 +639,14 @@ describe("after an entry is unlisted (下架)", () => {
     expect(await grantRow("mcp", toolRef, aliceBot)).toBeUndefined();
   });
 
-  test("an owner cannot remove what an administrator granted on an unlisted entry", async () => {
-    // Bob owns this Waker; the grant on it is the administrator's, made above.
+  test("an owner may take off their own Waker what an administrator granted, too", async () => {
+    // Bob owns this Waker; the grant on it is the administrator's, made above. Taking away is always
+    // allowed on one's own Waker (规格 §5.2): it only leaves the Waker able to do less.
     const response = await send(asBob(), revoke("mcp", toolRef, bobBot), {
       method: "DELETE",
     });
-    expect(response.status).toBe(403);
-    expect((await grantRow("mcp", toolRef, bobBot))?.grantedBy).toBe(
-      adminEmail,
-    );
+    expect(response.status).toBe(200);
+    expect(await grantRow("mcp", toolRef, bobBot)).toBeUndefined();
   });
 });
 

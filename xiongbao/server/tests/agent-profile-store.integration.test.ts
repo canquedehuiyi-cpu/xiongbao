@@ -1378,6 +1378,18 @@ describe("agent profile store integration", () => {
       visibility: "private",
       frame: owner.id,
     });
+    /*
+     * 只有管理员能发布（规格 §5.2a）：发布的人在 `user_roles` 里是管理员。这个连接池上的角色写入方已被
+     * 前面一条测试绑过一次（每个池只能绑一次），所以另开一个池来写。
+     */
+    const roleDatabase = createDatabase(testDatabaseUrl(), { max: 1 });
+    const releaseRoleWriter = await bindTestRoleWriter(roleDatabase);
+    try {
+      await asPlatform(() => setRole(roleDatabase, owner.id, "admin"));
+    } finally {
+      await releaseRoleWriter();
+      await roleDatabase.$client.close();
+    }
     await as(owner, () =>
       teamBots.publish(owner, source.agentId, {
         audience: "people",

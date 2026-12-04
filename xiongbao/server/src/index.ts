@@ -437,6 +437,7 @@ import {
   brokerWithAccounts,
   createComposioClient,
 } from "./plugins/composio-adapter";
+import { withDirectoryCache } from "./plugins/directory-cache";
 import { xiongBaoResources } from "./plugins/entra-access";
 import { backfillComposioLogos } from "./plugins/logos";
 import { redirectUriFor } from "./plugins/oauth";
@@ -611,6 +612,7 @@ import { createTaskRoutes } from "./tasks/routes";
 import { createTaskRunner } from "./tasks/runner";
 import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
+import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
 import { isAccessRevoked } from "./tenant/access";
 import {
@@ -1754,6 +1756,18 @@ await startupLifecycle.run(async (startup) => {
         error instanceof Error ? error.message : error,
       );
     });
+    /*
+     * 团队员工只有管理员能发布（规格 §5.2a）：上线时把普通用户发布过的退回主人，只做一次（记号在
+     * `enterprise_settings`）。在这个平台帧里读哪些员工发布了，每一位的退回在它主人自己的帧里做。不 await，
+     * 出错只记日志，启动照常；没做完的下次启动再做。个人版唯一的人是管理员，没有可退回的。
+     */
+    if (currentEdition() !== "personal")
+      void returnMembersTeamBots(database).catch((error: unknown) => {
+        console.warn(
+          "[team-bots] 没能把普通用户发布的员工退回主人，下次启动再试：",
+          error instanceof Error ? error.message : error,
+        );
+      });
     return stored;
   });
   if (!brokerWiring.provider && storedBrokerProvider !== "composio") {
@@ -1782,8 +1796,10 @@ await startupLifecycle.run(async (startup) => {
       ? asComposioBroker(arcade.broker)
       : undefined;
   // store 与路由拿到的是同一个换过名的 broker：路由自己发起的授权也以这台安装自己的名字发出。
+  // 平台应用目录在进程里留一分钟（`./plugins/directory-cache`）：浏览、添加、市场读的是同一份，循环按添加
+  // 也不会一直替站点去问平台（规格 §5.5）。
   const composioBroker = builtBroker
-    ? underOwnName(builtBroker, vendorNameOf)
+    ? withDirectoryCache(underOwnName(builtBroker, vendorNameOf))
     : undefined;
   if (arcade) {
     const notice = arcadeVerifierNotice(config.publicUrl, {
@@ -1917,6 +1933,11 @@ await startupLifecycle.run(async (startup) => {
     redirectUri: config.publicUrl
       ? redirectUriFor(config.publicUrl)
       : undefined,
+    /*
+     * 自定义地址和成员自己的应用发出去的请求能不能去私有地址，取服务器配置，和模型接口同一个开关：只有本地开发能
+     * 放开，生产环境配置直接拒绝启动（`config.ts` 的 `privateHostsAllowed`）。
+     */
+    customServerPrivateHosts: config.modelEndpointsAllowPrivateHosts,
     /*
      * The same client the transport seam above was installed with, never a second one. Enabling an
      * app writes the row here and creates the auth config at the vendor, and a store holding a

@@ -118,8 +118,19 @@ function entryFor(
         canConnect: held.accountHolder !== "owner",
       });
     case "shared_not_connected":
+      // 站点的共用账号：服务器在那一行上答谁能连（管理员）；读不到那一行时照旧按角色。
+      return appLevel({
+        kind: "not_connected",
+        app,
+        canConnect: server?.canConnect ?? ctx.isAdmin,
+      });
     case "disabled":
-      return appLevel({ kind: "not_connected", app, canConnect: ctx.isAdmin });
+      // 还没加的应用人人都能加到「我的应用」，自己的应用自己处理（规格 §5.6）；站点预置的事只有管理员能做。
+      return appLevel({
+        kind: "not_connected",
+        app,
+        canConnect: ctx.isAdmin || server === undefined || server.mine === true,
+      });
     case "not_granted":
     case "owner_grantable":
       // 个人版每位员工都有每个连上的应用，没有「授予」这一步。

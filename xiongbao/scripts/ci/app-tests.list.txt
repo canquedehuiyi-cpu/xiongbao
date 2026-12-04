@@ -162,6 +162,7 @@ tests/brand-leak.test.ts
 tests/brand-legacy-compat-expiry.test.ts
 tests/brand-ratchet.test.ts
 tests/brand-web-copy.test.tsx
+tests/broker-quota-settings.test.tsx
 tests/brokered-account-row.test.tsx
 tests/brokered-provenance-screens.test.ts
 tests/brokered-provenance.test.ts
@@ -172,6 +173,7 @@ tests/built-in-tool-steps.test.tsx
 tests/bunfig-preload.test.ts
 tests/business-read-errors.test.tsx
 tests/button-native.test.tsx
+tests/capability-market-tabs.test.tsx
 tests/carousel-keyboard.test.ts
 tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx
@@ -303,6 +305,7 @@ tests/dictation-draft.test.ts
 tests/dictation-session.test.ts
 tests/dictation-surface.test.tsx
 tests/directory-read-fallback.test.ts
+tests/directory-state.test.ts
 tests/employee-detail-merged.test.tsx
 tests/employee-permissions.test.tsx
 tests/enterprise-mcp-allowlist.test.ts
@@ -371,6 +374,8 @@ tests/m4-wiring.test.tsx
 tests/manage-paths.test.ts
 tests/mark-open-channel-read.test.tsx
 tests/markdown-chips.test.ts
+tests/market-install.test.ts
+tests/market-screen.test.tsx
 tests/memory-card-holders.test.tsx
 tests/memory-settings.test.tsx
 tests/merge-stored-messages.test.ts
@@ -401,6 +406,7 @@ tests/onboarding-sources.test.tsx
 tests/onboarding-window-buttons.test.tsx
 tests/onboarding-window-drag.test.tsx
 tests/orb-palette.test.ts
+tests/own-apps-section.test.tsx
 tests/paced-reveal-clock.test.tsx
 tests/paced-reveal-hidden.test.tsx
 tests/paced-reveal.test.ts
@@ -606,6 +612,7 @@ tests/tool-result.test.ts
 tests/tool-rows.test.ts
 tests/tool-step-outcomes.test.tsx
 tests/tool-words.test.ts
+tests/tools-error.test.ts
 tests/transcript-attachments.test.tsx
 tests/transcript-follow.test.tsx
 tests/transcript-late-voice.test.tsx

@@ -287,15 +287,8 @@ export const SETTINGS_MOVES: readonly SettingsMove[] = [
     from: "/settings/plugins/$key/bots/$agentId",
     to: "/settings/connections/apps/$key/bots/$agentId",
   },
-  // 能力 › 插件归档（A52）：应用目录三份合一，落在连接子页；插件页签的搜索词带上。
-  {
-    id: "U17",
-    from: "/capabilities/plugins",
-    to: "/settings/connections/apps",
-    search: ["q"],
-  },
   /*
-   * 技能（Task 24）：管理 › 技能、个人版的 设置 › 技能、能力 › 技能都并进 设置 › 连接与技能 › 技能。列表落在
+   * 技能（Task 24）：管理 › 技能、个人版的 设置 › 技能都并进 设置 › 连接与技能 › 技能（能力 › 技能是市场的页签，不在这里转）。列表落在
    * 团队的技能一节（个人版叫技能管理，同一个锚点）；写技能的 `/new` 排在详情的 `$slug` 前面。
    */
   {
@@ -329,13 +322,6 @@ export const SETTINGS_MOVES: readonly SettingsMove[] = [
     id: "U28",
     from: "/settings/skills/$slug",
     to: "/settings/connections/skills/$slug",
-  },
-  // 写技能、改技能、读正文、搜索都是地址参数，照带。
-  {
-    id: "U29",
-    from: "/capabilities/skills",
-    to: "/settings/connections/skills",
-    search: ["new", "edit", "view", "q"],
   },
   // 对话里提议的技能链到 `/skills?new=true`、`?edit=<slug>`，那些消息还留在历史里。
   {

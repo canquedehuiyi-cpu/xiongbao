@@ -222,9 +222,8 @@ function draw({
 
 beforeEach(resetResponses);
 
-// 模型库搬去了 设置 › 员工与模型（A54）；插件并进了 设置 › 连接与技能 › 连接（A52），技能并进了
-// 设置 › 连接与技能 › 技能（A53）。
-const ENTRIES = ["知识库", "WakerFlow", "公开项目"];
+// 模型库搬去了 设置 › 员工与模型（A54）；插件、技能、连接器回到能力里，排在最前（能力市场，设计 §5.1）。
+const ENTRIES = ["插件", "技能", "连接器", "知识库", "WakerFlow", "公开项目"];
 
 test("the page is titled 能力 with the reference's subtitle", async () => {
   const { view } = draw();
@@ -234,7 +233,7 @@ test("the page is titled 能力 with the reference's subtitle", async () => {
   expect(view.getByText("释放你的员工潜能，解锁更多可能")).toBeTruthy();
 });
 
-test("three entry cells in one panel are the first links of the navigation; the open one carries its description and is marked", async () => {
+test("six entry cells (three columns, two rows) in one panel are the first links of the navigation; the open one carries its description and is marked", async () => {
   const { view } = draw();
   const nav = await view.findByRole("navigation", { name: "能力" });
   const row = nav.querySelector("[data-slot='resource-entry-cards']");
@@ -274,54 +273,20 @@ test("three entry cells in one panel are the first links of the navigation; the 
       ?.getAttribute("data-state"),
   ).toBe("idle");
   expect(flows.getAttribute("data-state")).toBe("idle");
-  // 技能不再是能力的页签（A53）：它在下面的「能力市场」里，是去设置的入口，不在页签导航里。
-  expect(within(nav).queryByRole("link", { name: "技能" })).toBeNull();
+  // 技能是第二个页签了：它在页签导航里，不是去设置的入口。
+  expect(within(nav).getByRole("link", { name: "技能" })).toBeTruthy();
 });
 
-test("能力市场 sits under 资源入口: 技能, 插件 and 连接器 are entries to their pages in 设置 › 连接与技能, never the open tab", async () => {
-  const { view, router, user } = draw();
-  const market = await view.findByRole("navigation", { name: "能力市场" });
-  const section = market.closest("section");
+test("the 能力市场 strip under 资源入口 is gone: 技能, 插件 and 连接器 are tabs now, not entries to 设置", async () => {
+  const { view } = draw();
+  const tabs = await view.findByRole("navigation", { name: "能力" });
+  expect(view.queryByRole("navigation", { name: "能力市场" })).toBeNull();
+  expect(view.queryByText("能力市场")).toBeNull();
   expect(
-    document.getElementById(section?.getAttribute("aria-labelledby") ?? "")
-      ?.textContent,
-  ).toBe("能力市场");
-  // Under the 资源入口 panel, not inside the 能力 tab navigation.
-  const tabs = view.getByRole("navigation", { name: "能力" });
-  expect(tabs.contains(market)).toBe(false);
-  expect(
-    tabs.compareDocumentPosition(market) & Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-
-  const row = market.querySelector("[data-slot='capability-market-cards']");
-  expect(row?.className).toContain("grid-cols-3");
-  const links = within(row as HTMLElement).getAllByRole("link");
-  expect(
-    links.map(
-      (link) =>
-        link.querySelector("[data-slot='entry-label']")?.textContent ?? "",
-    ),
-  ).toEqual(["技能", "插件", "连接器"]);
-  expect(links.map((link) => link.getAttribute("href"))).toEqual([
-    "/settings/connections/skills",
-    "/settings/connections/apps",
-    "/settings/connections/apps#connectors",
-  ]);
-  for (const link of links) {
-    // They lead elsewhere, so none is ever the current page, and each says where it goes.
-    expect(link.getAttribute("aria-current")).toBeNull();
-    expect(
-      document.getElementById(link.getAttribute("aria-describedby") ?? "")
-        ?.textContent,
-    ).toContain("设置 › 连接与技能");
-  }
-
-  await user.click(within(market).getByRole("link", { name: "连接器" }));
-  await waitFor(() =>
-    expect(router.state.location.pathname).toBe("/settings/connections/apps"),
-  );
-  expect(router.state.location.hash).toBe("connectors");
-  expect(await view.findByText("连接子页")).toBeTruthy();
+    document.querySelector("[data-slot='capability-market-cards']"),
+  ).toBeNull();
+  // Nothing on the page leads into 设置 › 连接与技能 any more.
+  expect(tabs.querySelector("a[href^='/settings/connections']")).toBeNull();
 });
 
 test("记忆与信息源, 角色模板 and 我的 are the secondary links of the 资源入口 section, each to its own address", async () => {

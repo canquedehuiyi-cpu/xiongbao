@@ -34,11 +34,13 @@ import { bindTestRoleWriter } from "./support/role-writer";
  *   应用的动作给自己的员工，包括带着部署令牌的服务器。
  * - 上架和下架（`POST`、`DELETE /listings`）：上架表由 store 以 platform 写，行安全同样不拦；上架之后
  *   每位员工的主人都能自己装。
- * - 浏览 broker 目录（`GET /composio/apps`）：用部署的密钥去问厂商。
  *
  * 这几条在装配层的门（`plugins/admin-session-gate.ts`）上核对管理员能力，在请求到达路由之前拒绝，所以
- * 这里每一条都看：403、那句中文、数据库里什么都没写、厂商没有被问到。添加应用那几条 store 自己会拒绝，
- * 门让它们在动手之前、连目录都还没读的时候就被拒绝。成员不归这道门管，照旧由路由回答。
+ * 这里每一条都看：403、那句中文、数据库里什么都没写、厂商没有被问到。成员不归这道门管，照旧由路由回答。
+ *
+ * 添加应用（包括通过平台启用）、浏览平台应用目录、换令牌、登记登录方式不再归这道门（规格 §5.3：每个人都能
+ * 加、配自己的应用）。角色收回的人在这些路径上就是成员：要写站点预置或团队行，store 在动手之前按这次请求没有
+ * 能力拒绝，路由答同一句 403。
  *
  * 会话不带角色时（Better Auth 的会话），守卫每次请求都读 `user_roles`，角色收回的下一次请求就已经是成员，
  * 走不到这道门要管的情形；最后一组测试钉的是这一点，说明这道门防的是哪一种会话。
@@ -301,7 +303,7 @@ afterAll(async () => {
       sql`delete from agents where id like ${`dag-${suite}-%`}`,
     );
     await database.execute(
-      sql`delete from mcp_servers where id like ${`dag%${suite}%`} or id like ${`%${slug}%`}`,
+      sql`delete from mcp_servers where id like ${`dag%${suite}%`} or id like ${`%${slug}%`} or tenant_id like ${`dag-${suite}-%`}`,
     );
     await database.execute(
       sql`delete from users where id like ${`dag-${suite}-%`}`,
@@ -385,42 +387,68 @@ describe("listing and unlisting, by a session that still says admin after the ro
 });
 
 describe("the deployment's apps, by a session that still says admin after the role was taken away", () => {
-  const writes: [string, string, unknown][] = [
-    ["adding a catalogue app", "/servers", { key: "context7" }],
+  /*
+   * 原来这四条都在门上拒绝。规格 §5.3 把添加、换令牌、登记登录方式放开给行的主人，门不再管它们；原意（角色
+   * 收回的会话写不了团队行和站点预置，什么都不留下）由 store 守：要加成预置、要写团队行，都在动手之前拒绝，
+   * 答同一句 403。
+   */
+  const teamWrites: [string, string, unknown][] = [
     [
-      "adding a server by address",
+      "adding a catalogue app as a site preset",
+      "/servers",
+      { key: "context7", target: "preset" },
+    ],
+    [
+      "adding a server by address as a site preset",
       "/servers/custom",
       {
         id: id("mine"),
         title: "Mine",
         url: `https://${id("mine")}.example/mcp`,
+        target: "preset",
       },
     ],
     [
-      "replacing a server's token",
+      "replacing a team server's token",
       `/servers/${CUSTOM}/token`,
       { token: "tok-0123456789" },
     ],
     [
-      "registering a server's OAuth client",
+      "registering a team server's OAuth client",
       `/servers/${CUSTOM}/oauth-client`,
       { clientId: "client-id", clientSecret: "client-secret" },
     ],
-    ["enabling a brokered app", "/composio/apps", { slug: NEW_APP }],
   ];
-  for (const [what, path, body] of writes)
-    test(`${what} is refused before the store or the vendor is asked anything`, async () => {
+  for (const [what, path, body] of teamWrites)
+    test(`${what} is refused by the store before anything is written or the vendor is asked`, async () => {
       await refusedLeavingNothing(() => request(DEMOTED, "POST", path, body));
     });
 
-  test("the broker's directory is not read for them either: it is asked for with the deployment's own key", async () => {
-    await refusedLeavingNothing(() =>
-      request(DEMOTED, "GET", "/composio/apps"),
-    );
+  /*
+   * 原来启用 broker 应用和浏览 broker 目录都在门上拒绝。规格 §5.3a 把它们放开给每个人（加的是自己的应用），
+   * 门不再管：目录照成员的样子读；要加成站点预置，store 在建认证配置之前拒绝，答同一句 403，什么都不留下。
+   * 不说加到哪里的启用是加给自己，见 `demoted-admin-plugin-routes.integration.test.ts`。
+   */
+  test("enabling a brokered app as a site preset is refused by the store before any auth config is made at the vendor", async () => {
+    const before = await everything();
     vendor.length = 0;
-    const head = await request(DEMOTED, "HEAD", "/composio/apps");
-    expect(head.status).toBe(403);
-    expect(vendor).toEqual([]);
+    const response = await request(DEMOTED, "POST", "/composio/apps", {
+      slug: NEW_APP,
+      target: "preset",
+    });
+    expect({ status: response.status, body: await response.json() }).toEqual({
+      status: 403,
+      body: { error: STALE },
+    });
+    expect(await everything()).toEqual(before);
+    expect(vendor).toEqual(["listApps"]);
+  });
+
+  test("the broker's directory is read for them as for any member", async () => {
+    vendor.length = 0;
+    const response = await request(DEMOTED, "GET", "/composio/apps");
+    expect(response.status).toBe(200);
+    expect(vendor).toEqual(["listApps"]);
   });
 
   test("the administrator who still holds the role reads the directory", async () => {

@@ -1,4 +1,5 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { ownerTenantOfBot } from "../agents/bot-owner";
 import {
   type AuditEventInput,
   type AuditStore,
@@ -15,11 +16,15 @@ import {
   pluginGrants,
   teamBotConsentDefaults,
   teamBotConsents,
-  teamBotPublications,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import {
+  asksConsent,
+  presetsOnlyFor,
+  sharedBot,
+} from "../team-bots/shared-bot";
 import { currentTenant } from "../tenant/context";
-import { type BrokerProvider, BROKERED_PROFILE, toolkitOfFor } from "./access";
+import { BROKERED_PROFILE, type BrokerProvider, toolkitOfFor } from "./access";
 import {
   type AppAccess,
   type AppAccessFacts,
@@ -29,9 +34,9 @@ import {
   type AppConnect,
   type AppProvider,
   accountOf,
-  type OwnerGrants,
   appAccessState,
   connectOf,
+  type OwnerGrants,
   ownerGrantsOf,
   REQUEST_KIND_FOR,
   type Unavailable,
@@ -59,12 +64,11 @@ import { asAccountMode, brokeredProvenance } from "./shared-accounts";
  * - 共享闸门与调用时的闸门同一个答案（X3）：路由把 `sharedAudience`（`SharedAudience.admitsPerson`，在
  *   员工主人的帧里只读批准）交进来；没交时一律读作没批准（`shared_not_approved`），与没接上闸门的 store
  *   一致。
- * - Team Bot 上谁的账号：与 `teamBots.credentialActorFor` 同一规则的只读版本（主人连了就是主人的；否则是
- *   自己的，没有同意时第一次会先问），不花一次性同意。
+ * - Team Bot 上谁的账号：与 `teamBots.credentialActorFor` 同一规则的只读版本（一律是看的人自己的，不借主人的，
+ *   规格 §5.2a；没有同意时第一次会先问），不花一次性同意。
  * - 主人自己给员工应用（X3）：`ownerGrants` 读应用行的 `owner_grants`（没选时按账号的默认值）；
  *   `mayGiveOwn` 是「按主人视角读（`ownerView`），看的人就是员工的主人，且管理员没关掉 `ownerApps`」；`givenByOwner` 是这位员工在这个
- *   应用上的每一条授予都是主人做的（`plugin_grants.granted_as`），那时 Team Bot 的调用用提问人自己的账号，
- *   不问主人连没连（与 `credentialActorFor` 同一规则）。
+ *   应用上的每一条授予都是主人做的（`plugin_grants.granted_as`）。
  */
 
 /** 只问没有行的应用时才问目录。 */
@@ -83,6 +87,18 @@ export type GiveableApp = {
   displayName: string;
   logo: string | null;
   account: AppAccount;
+};
+
+/** 一个应用对一个人、不针对哪一位员工的事实（`appFactsForPerson`）。 */
+export type PersonAppFacts = {
+  key: string;
+  displayName: string;
+  logo: string | null;
+  /** 只有这个人自己添加的应用：是他自己的，不归管理员管。 */
+  own: boolean;
+  /** 站点有这个应用的预置（`team` 印记的行），不管应答的是不是它。 */
+  hasPreset: boolean;
+  facts: AppAccessFacts;
 };
 
 /** 管理员选的「谁可以给员工」，读不懂的按没选。 */
@@ -147,6 +163,10 @@ type AppCandidate = {
   hasCredential: boolean;
   /** 这个应用只有调用者自己添加的行：是他自己的，不归管理员管。 */
   own: boolean;
+  /** 应答的是站点预置（`team` 印记的行）。调用者自己也有一行同一目录键时，他自己的应答，这里为 false。 */
+  preset: boolean;
+  /** 这个应用的行里有站点预置，不管应答的是哪一行。 */
+  hasPreset: boolean;
   /** 团队账号的连接状态（Shared 应用）。 */
   team: { connectedAt: Date | null; usable: boolean } | null;
   /** 除了调用者的话，还有什么说明这个应用存在：一行、一个目录条目，或 broker 的目录。 */
@@ -164,6 +184,8 @@ export type AppInspection = {
   sharedUsable: boolean;
   vouched: boolean;
   own: boolean;
+  /** 见 `AppCandidate.preset`。 */
+  preset: boolean;
 };
 
 /**
@@ -289,8 +311,15 @@ export function appAccessMethods(context: {
     return true;
   }
 
-  /** 调用者帧里看得见的所有应用行：team 的在前，自己的其次，同一顺序下按 id。 */
-  async function allRows(): Promise<ServerRow[]> {
+  /**
+   * 调用者帧里看得见的所有应用行，按谁应答排：调用者自己添加的本人行（`own-` 开头）在前，team 的其次，同一帧
+   * 里更早的行（团队印记出现之前写的）再次，同一顺序下按 id。和 store 的 `ownRowFirst` 是同一个顺序：同一个
+   * 目录键，主人自己的行在他这里先于站点预置（规格 §5.2）。
+   *
+   * `presetsOnly`：给发布出去的员工、或别人的公开员工读（{@link presetsOnlyHere}，和 store 的 `serverRowAt`
+   * 同一条规则）：谁的 `own-` 行都不读，同一个目录键应答的是站点预置，卡片和调用用的是同一行。
+   */
+  async function allRows(presetsOnly = false): Promise<ServerRow[]> {
     return database
       .select({
         id: mcpServers.id,
@@ -310,22 +339,32 @@ export function appAccessMethods(context: {
         sharedProbeAction: mcpServers.sharedProbeAction,
       })
       .from(mcpServers)
+      .where(presetsOnly ? sql`${mcpServers.id} not like 'own-%'` : undefined)
       .orderBy(
-        sql`case when ${mcpServers.tenantId} = ${TEAM_TENANT} then 0 when ${mcpServers.tenantId} = ${currentTenant()} then 1 else 2 end`,
+        sql`case when ${mcpServers.tenantId} = ${currentTenant()} and ${mcpServers.id} like 'own-%' then 0 when ${mcpServers.tenantId} = ${TEAM_TENANT} then 1 when ${mcpServers.tenantId} = ${currentTenant()} then 2 else 3 end`,
         asc(mcpServers.id),
       );
   }
 
   /**
-   * 行归成应用，按应用的键和每一个行 id 都能找到。broker 应用按 url 归一（同一个 url 的几行是一个应用，
-   * 最小的 id 回答，与 store 的 `brokeredAppRowsAt` 同一规则）；目录应用按目录键归一，team 的行回答。
+   * 行归成应用，按应用的键和每一个行 id 都能找到。broker 应用按 url 归一（同一个 url 的几行是一个应用），
+   * 回答的那一行和 store 的 `brokeredAppRowsAt("caller")` 同一规则：调用者帧里自己的 `own-` 行先回答，其余按
+   * 编号。不然 `composio-<slug>` 按编号排在 `own-` 前面，成员在共用账号的预置旁边另加的自己那一份就被归进
+   * 预置（市场一直叫他再加一份、卡片读成连接异常、招聘按预置的行检查）。`presetsOnly` 读时 {@link allRows}
+   * 已经不带任何 `own-` 行，回答的就是站点的行（`brokeredAppRowsAt("site")`）。目录应用按目录键归一，team 的行
+   * 回答。
    */
   function group(rows: ServerRow[]) {
     const byKey = new Map<string, AppCandidate>();
     const byName = new Map<string, AppCandidate>();
     const brokeredHead = new Map<string, ServerRow>();
-    for (const row of [...rows].sort((a, b) =>
-      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    const frame = currentTenant();
+    const callersOwn = (row: ServerRow) =>
+      row.tenantId === frame && row.id.startsWith("own-") ? 0 : 1;
+    for (const row of [...rows].sort(
+      (a, b) =>
+        callersOwn(a) - callersOwn(b) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     )) {
       const toolkit = toolkitOfRow(row);
       if (toolkit && !brokeredHead.has(row.url)) brokeredHead.set(row.url, row);
@@ -360,6 +399,8 @@ export function appAccessMethods(context: {
           hasCredential: head.credentialId !== null,
           own:
             head.tenantId === currentTenant() && head.tenantId !== TEAM_TENANT,
+          preset: head.tenantId === TEAM_TENANT,
+          hasPreset: false,
           team:
             toolkit && mode === "shared"
               ? {
@@ -374,6 +415,7 @@ export function appAccessMethods(context: {
         byKey.set(key, app);
       }
       app.rowIds.push(row.id);
+      if (row.tenantId === TEAM_TENANT) app.hasPreset = true;
       byName.set(row.id, app);
     }
     for (const app of byKey.values()) byName.set(app.key, app);
@@ -424,6 +466,8 @@ export function appAccessMethods(context: {
       ownerGrantsMarked: false,
       hasCredential: false,
       own: false,
+      preset: false,
+      hasPreset: false,
       team: null,
       vouched: input.vouched ?? true,
     };
@@ -480,6 +524,20 @@ export function appAccessMethods(context: {
   }
 
   /**
+   * 这位员工在这一次读里是不是只认站点预置（`../team-bots/shared-bot`，规格 §5.2a）：发布出去的员工谁看都是，
+   * 别人的公开员工在看的人不是主人时是。看的人没给时按帧算。和 store 的 `carriesPresetsOnly` 同一个判断。
+   */
+  async function presetsOnlyHere(
+    agentId: string,
+    userId: string | null,
+  ): Promise<boolean> {
+    return presetsOnlyFor(
+      await sharedBot(database, agentId),
+      userId ?? currentTenant(),
+    );
+  }
+
+  /**
    * 按调用者给的任何叫法找一个应用：键、行 id、broker 的应用名（带不带提供商前缀，不分大小写：Arcade 的
    * `Gmail` 与 `gmail` 是同一个）、应用的显示名。名字先找已打开的应用（同名时先找这位员工持有的），再找
    * 目录条目，最后问 broker 的目录。
@@ -488,11 +546,12 @@ export function appAccessMethods(context: {
     app: string,
     directory: AppDirectory | undefined,
     held: Set<string>,
+    presetsOnly: boolean,
   ): Promise<AppCandidate | null> {
     const asked = app.trim();
     if (!asked) return null;
     const lower = asked.toLowerCase();
-    const { byKey, byName } = group(await allRows());
+    const { byKey, byName } = group(await allRows(presetsOnly));
     const enabled = [...byKey.values()];
 
     const exact = byName.get(asked);
@@ -688,25 +747,12 @@ export function appAccessMethods(context: {
     return servers;
   }
 
-  /** 已发布的 Team Bot 的主人，看的人不是主人时；其余为 null。与 `teamBots.credentialActorFor` 读同一张表。 */
+  /**
+   * 已发布的 Team Bot、或公开员工的主人，看的人不是主人时；其余为 null（`../team-bots/shared-bot`）。与
+   * `teamBots.credentialActorFor` 同一个判断。
+   */
   async function teamBotOwnerFor(agentId: string, userId: string) {
-    const [row] = await database
-      .select({ ownerUserId: agentProfiles.ownerUserId })
-      .from(teamBotPublications)
-      .innerJoin(
-        agentProfiles,
-        eq(agentProfiles.agentId, teamBotPublications.agentId),
-      )
-      .where(
-        and(
-          eq(teamBotPublications.agentId, agentId),
-          eq(teamBotPublications.tenantId, TEAM_TENANT),
-          isNull(agentProfiles.deletedAt),
-        ),
-      )
-      .limit(1);
-    const owner = row?.ownerUserId ?? null;
-    return owner && owner !== userId ? owner : null;
+    return asksConsent(await sharedBot(database, agentId), userId);
   }
 
   /** 这个人允许这位 Team Bot 不问就用自己账号的应用键：对这位员工的同意，或对所有员工的默认。 */
@@ -751,6 +797,47 @@ export function appAccessMethods(context: {
     return rows;
   }
 
+  /**
+   * 这个帧里看得见的每个应用，对这个人、不针对哪一位员工的事实（`granted` 恒为 false）：个人连接是他自己
+   * 的，团队账号连没连好照行上记的。`giveableApps` 与能力市场（`./market-routes`）都从这里读，所以「能不能
+   * 给」和市场卡片上的动作是同一份事实。`own` 是只有这个人自己添加的应用。
+   */
+  async function personFacts(input: {
+    userId: string;
+    composioConfigured: boolean;
+    /** 管理员有没有让这个人把自己的应用给自己的员工（`ownerApps`），调用方读好交进来。 */
+    mayGiveOwn: boolean;
+  }): Promise<PersonAppFacts[]> {
+    const apps = [...group(await allRows()).byKey.values()];
+    const connections = await connectionFacts(apps, input.userId);
+    return apps.map((app) => {
+      const own = connections(app);
+      return {
+        key: app.key,
+        displayName: app.title,
+        logo: app.logo,
+        own: app.own,
+        hasPreset: app.hasPreset,
+        facts: {
+          provider: app.provider,
+          present: app.present,
+          composioConfigured: input.composioConfigured,
+          authScheme: app.authScheme,
+          listedConnect: app.listedConnect,
+          accountMode: app.accountMode,
+          catalogueAuth: app.entry?.auth ?? null,
+          hasCredential: app.hasCredential,
+          granted: false,
+          ownerGrants: app.ownerGrants,
+          mayGiveOwn: input.mayGiveOwn,
+          personal: own ? { usable: own.usable } : null,
+          shared: app.team ? { usable: app.team.usable } : null,
+          sharedAdmitted: null,
+        },
+      };
+    });
+  }
+
   async function describe(
     host: Host,
     apps: AppCandidate[],
@@ -765,9 +852,16 @@ export function appAccessMethods(context: {
       userId !== null &&
       (await botOwnerOf(agentId)) === userId &&
       (input.ownerGrantsAllowed ?? (await ownerAppsAllowed(userId)));
-    const [mine, owners, consented, pending, grants] = await Promise.all([
+    /** 员工有没有主人：团队账号只给有主人的员工用，没有主人时 `shared_not_approved` 没有可申请的。只在要问时读一次。 */
+    let ownerless: Promise<boolean> | undefined;
+    const botIsOwnerless = () => {
+      ownerless ??= ownerTenantOfBot(database, agentId).then(
+        (found) => found === null,
+      );
+      return ownerless;
+    };
+    const [mine, consented, pending, grants] = await Promise.all([
       userId ? connectionFacts(apps, userId) : null,
-      owner ? connectionFacts(apps, owner) : null,
       owner && userId ? standingConsents(userId, agentId) : new Set<string>(),
       userId ? pendingFor(userId, agentId) : [],
       grantsByServer(agentId),
@@ -783,15 +877,12 @@ export function appAccessMethods(context: {
           granted &&
           byWhom.length > 0 &&
           byWhom.every((found) => !found.byAdmin);
-        const own = mine?.(app);
         /*
-         * 主人连了就是主人的账号（与 `teamBots.credentialActorFor` 同一规则）。队友的回合与路由都在队友自己
-         * 的帧里跑，`composio_connections` 与 `mcp_user_credentials` 按人分租户、受行安全保护，所以这里在
-         * 现有调用处读不到主人的行，`ownersAccount` 恒为 undefined——与调用时 `credentialActorFor` 在同一帧
-         * 里的答案一致。读得到时（比如在 platform 帧里调用），也只用它的「能不能用」，不把细节交给队友。
+         * 个人账号一律是看的人自己的（与 `teamBots.credentialActorFor` 同一规则，规格 §5.2a）：Team Bot 不借
+         * 主人的账号。
          */
-        const ownersAccount = givenByOwner ? undefined : owners?.(app);
-        const personal = ownersAccount ?? own;
+        const own = mine?.(app);
+        const personal = own;
         const sharedUsable = app.team?.usable === true;
         const known: AppAccessFacts = {
           provider: app.provider,
@@ -829,8 +920,10 @@ export function appAccessMethods(context: {
               }
             : known;
         const state = appAccessState(facts);
-        const holder = ownersAccount !== undefined ? "owner" : "you";
-        const requestKind = REQUEST_KIND_FOR[state];
+        const requestKind =
+          state === "shared_not_approved" && (await botIsOwnerless())
+            ? null
+            : REQUEST_KIND_FOR[state];
         /*
          * 这个状态那一种申请；本产品的工具对已有行、未上架的应用提的是 enable（请管理员上架），批准后主人自己装，
          * 同样能让员工用上，所以已有行时它也算「已申请」。
@@ -860,11 +953,10 @@ export function appAccessMethods(context: {
             accountMode: app.accountMode,
             state,
             unavailable: unavailableReason(facts),
-            accountHolder: account === "personal" ? holder : null,
+            accountHolder: account === "personal" ? "you" : null,
             asksFirst:
               state === "ready" &&
               account === "personal" &&
-              holder === "you" &&
               owner !== null &&
               ![app.key, ...app.rowIds].some((id) => consented.has(id)),
             granted,
@@ -874,15 +966,10 @@ export function appAccessMethods(context: {
               state === "owner_grantable" &&
               account === "personal" &&
               !facts.personal?.usable,
-            /*
-             * 主人的账号只说是谁的（`accountHolder`），不说它的细节：队友的卡片与响应里不放主人连接的时间
-             * （X1：队友不读主人的账号信息）。在队友的帧里主人的连接行本来就读不到（行安全），
-             * 这里是防御，免得哪天有人在能读到它的帧里调用。
-             */
             connectedAt:
               account === "shared"
                 ? iso(app.team?.connectedAt)
-                : account === "personal" && holder === "you"
+                : account === "personal"
                   ? (own?.connectedAt ?? null)
                   : null,
             requestKind,
@@ -902,6 +989,7 @@ export function appAccessMethods(context: {
           sharedUsable,
           vouched: app.vouched,
           own: app.own,
+          preset: app.preset,
         };
       }),
     );
@@ -926,7 +1014,9 @@ export function appAccessMethods(context: {
     ): Promise<AppAccess[]> {
       const held = await heldKeys(this, input.agentId, input.ownersHeld);
       if (held.size === 0) return [];
-      const { byName } = group(await allRows());
+      const { byName } = group(
+        await allRows(await presetsOnlyHere(input.agentId, input.userId)),
+      );
       const apps = new Map<string, AppCandidate>();
       const missing: string[] = [];
       for (const key of held) {
@@ -973,6 +1063,7 @@ export function appAccessMethods(context: {
         input.app,
         input.directory,
         await heldKeys(this, input.agentId, input.ownersHeld),
+        await presetsOnlyHere(input.agentId, input.userId),
       );
       if (!candidate) return null;
       const [described] = await describe(this, [candidate], input);
@@ -1032,34 +1123,16 @@ export function appAccessMethods(context: {
       userId: string;
       composioConfigured: boolean;
     }): Promise<GiveableApp[]> {
-      const apps = [...group(await allRows()).byKey.values()];
-      const connections = await connectionFacts(apps, input.userId);
       const giveable: GiveableApp[] = [];
-      for (const app of apps) {
-        const own = connections(app);
-        const facts: AppAccessFacts = {
-          provider: app.provider,
-          present: app.present,
-          composioConfigured: input.composioConfigured,
-          authScheme: app.authScheme,
-          listedConnect: app.listedConnect,
-          accountMode: app.accountMode,
-          catalogueAuth: app.entry?.auth ?? null,
-          hasCredential: app.hasCredential,
-          granted: false,
-          ownerGrants: app.ownerGrants,
-          mayGiveOwn: true,
-          personal: own ? { usable: own.usable } : null,
-          shared: null,
-          sharedAdmitted: null,
-        };
+      for (const app of await personFacts({ ...input, mayGiveOwn: true })) {
+        const { facts } = app;
         if (unavailableReason(facts) !== null) continue;
         if (ownerGrantsOf(facts) !== "any") continue;
         const account = accountOf(facts);
-        if (account === "personal" && !own?.usable) continue;
+        if (account === "personal" && !facts.personal?.usable) continue;
         giveable.push({
           key: app.key,
-          displayName: app.title,
+          displayName: app.displayName,
           logo: app.logo,
           account,
         });
@@ -1067,6 +1140,17 @@ export function appAccessMethods(context: {
       return giveable.sort((left, right) =>
         left.displayName.localeCompare(right.displayName),
       );
+    },
+
+    /** 每个应用对这个人、不针对哪一位员工的事实；见 `personFacts`。 */
+    appFactsForPerson: personFacts,
+
+    /**
+     * 这位员工对这个人（没给时按当前帧）是不是只认站点预置（发布出去的员工，或别人的公开员工）。能力市场按它
+     * 给发布出去的员工那一格写装不上的原话；授予读不到应用时按它说是哪一种。
+     */
+    carriesPresetsOnly(agentId: string, userId?: string): Promise<boolean> {
+      return presetsOnlyHere(agentId, userId ?? null);
     },
 
     /**

@@ -266,7 +266,7 @@ describe("POST /api/plugins/servers/:id/token", () => {
     const response = await send(replaced, body);
 
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: "A token is required." });
+    expect(await response.json()).toEqual({ error: "请填写访问令牌。" });
     expect(replaced).toEqual([]);
   });
 

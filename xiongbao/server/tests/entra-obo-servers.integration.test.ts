@@ -653,6 +653,8 @@ describe("a server an admin marked as reached as the signed-in person", () => {
         title: "HR",
         url: `https://${HR_HOST}/mcp`,
         entraScope: HR_SCOPE,
+        // 加成站点预置：不说就是加给管理员自己（规格 §5.3）。
+        target: "preset",
       },
     );
     expect(response.status).toBe(200);
@@ -674,11 +676,17 @@ describe("a server an admin marked as reached as the signed-in person", () => {
   });
 
   test("re-adding it the way the app's add-by-URL request does keeps it reached as the signed-in person", async () => {
-    // What the app's add-by-URL request sends: no `entraScope`, which it knows nothing of.
+    // What the app's add-by-URL request sends for a site preset: no `entraScope`, which it knows
+    // nothing of.
     const response = await api(
       "/plugins/servers/custom",
       await tokenToXiongBao(ada),
-      { id: SERVER, title: "HR", url: `https://${HR_HOST}/mcp` },
+      {
+        id: SERVER,
+        title: "HR",
+        url: `https://${HR_HOST}/mcp`,
+        target: "preset",
+      },
     );
     expect(response.status).toBe(200);
     const { server } = (await response.json()) as {
@@ -698,6 +706,7 @@ describe("a server an admin marked as reached as the signed-in person", () => {
         title: "Shape",
         url: `https://${HR_HOST}/mcp`,
         entraScope: 42,
+        target: "preset",
       },
     );
     expect(response.status).toBe(400);
@@ -1053,7 +1062,7 @@ describe("a scope only reaches a registered system, at its own host (review I-2)
     const response = await api(
       "/plugins/servers/custom",
       await tokenToXiongBao(ada),
-      { title: "Harvest", ...body },
+      { title: "Harvest", target: "preset", ...body },
     );
     expect(response.status).toBe(400);
     const [row] = await database
@@ -1179,13 +1188,14 @@ describe("hardening after re-review", () => {
         title: "Plaintext",
         url: `http://${HR_HOST}/mcp`,
         entraScope: HR_SCOPE,
+        target: "preset",
       },
     );
     expect(response.status).toBe(400);
     // Refused at the address before the scope is even read: a server added by URL is https-only
     // in this product. The scope rule says the same again, and the call is checked again below.
     expect(((await response.json()) as { error: string }).error).toBe(
-      "An MCP server must be reached over https.",
+      "地址要以 https:// 开头。",
     );
     const [row] = await database
       .select({ id: mcpServers.id })

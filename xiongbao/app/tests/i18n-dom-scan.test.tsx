@@ -39,11 +39,14 @@ import { Route as BotSetup } from "@/routes/_authed/_app/bots.$agentId.setup";
 import { Route as BotSharing } from "@/routes/_authed/_app/bots.$agentId.sharing";
 import { Route as Bots } from "@/routes/_authed/_app/bots.index";
 import { Route as Briefing } from "@/routes/_authed/_app/briefing";
+import { Route as CapabilitiesConnectors } from "@/routes/_authed/_app/capabilities.connectors";
 import { Route as CapabilitiesKnowledge } from "@/routes/_authed/_app/capabilities.knowledge";
 import { Route as CapabilitiesMemory } from "@/routes/_authed/_app/capabilities.memory";
 import { Route as CapabilitiesMine } from "@/routes/_authed/_app/capabilities.mine";
 import { Route as CapabilitiesProjects } from "@/routes/_authed/_app/capabilities.projects";
+import { Route as CapabilitiesPlugins } from "@/routes/_authed/_app/capabilities.plugins";
 import { Route as CapabilitiesRoles } from "@/routes/_authed/_app/capabilities.roles";
+import { Route as CapabilitiesSkills } from "@/routes/_authed/_app/capabilities.skills";
 import { Route as CapabilitiesWakerflows } from "@/routes/_authed/_app/capabilities.wakerflows";
 import { Route as ChannelDetail } from "@/routes/_authed/_app/channel/$channelId";
 import { Route as ChannelNew } from "@/routes/_authed/_app/channel/new";
@@ -73,6 +76,7 @@ import { Route as SettingsConnectionsApps } from "@/routes/_authed/settings/conn
 import { Route as SettingsConnections } from "@/routes/_authed/settings/connections/index";
 import { Route as SettingsKeys } from "@/routes/_authed/settings/connections/keys/index";
 import { Route as SettingsKeysNew } from "@/routes/_authed/settings/connections/keys/new";
+import { Route as SettingsAppsNew } from "@/routes/_authed/settings/connections/apps/new";
 import { Route as SettingsLogins } from "@/routes/_authed/settings/connections/logins";
 import { Route as SettingsSkillDetail } from "@/routes/_authed/settings/connections/skills/$slug";
 import { Route as SettingsSkills } from "@/routes/_authed/settings/connections/skills/index";
@@ -108,7 +112,7 @@ import { editRoute } from "./route-sandbox";
  * 1. **每条路由是真的**。挂的是 `routes/` 下的真文件路由，用 `.update()` 重新挂到本文件的根上（和
  *    `capabilities-router.tsx` 一个办法），不是替身组件。所以扫到的是应用真会画出来的那棵树。
  * 2. **地址是应用真的会落到的那一个**。`/capabilities` 的 index 子路由 `redirect` 到
- *    `/capabilities/knowledge`（`capabilities.tsx` 自己只是个 `Outlet` 布局），`/routines` 到 `/autonomous`；
+ *    `/capabilities/plugins`（`capabilities.tsx` 自己只是个 `Outlet` 布局），`/routines` 到 `/autonomous`；
  *    扫的是落地页，不是那个只负责跳转的壳。
  * 3. **三种状态各扫一遍**。「还在读」画的是页头、页签、按钮和骨架；「读完了」在此基础上多出空状态，以及
  *    只有拿到数据才写出来的句子（`/settings/plans` 的「N 位同事 · 每月 N 个任务」就是后者）；「请求
@@ -153,11 +157,14 @@ const ROUTES = new Map<string, unknown>([
   ["/bot", Bot],
   ["/bots", Bots],
   ["/briefing", Briefing],
+  ["/capabilities/connectors", CapabilitiesConnectors],
   ["/capabilities/knowledge", CapabilitiesKnowledge],
   ["/capabilities/memory", CapabilitiesMemory],
   ["/capabilities/mine", CapabilitiesMine],
+  ["/capabilities/plugins", CapabilitiesPlugins],
   ["/capabilities/projects", CapabilitiesProjects],
   ["/capabilities/roles", CapabilitiesRoles],
+  ["/capabilities/skills", CapabilitiesSkills],
   ["/capabilities/wakerflows", CapabilitiesWakerflows],
   ["/channel/new", ChannelNew],
   ["/contacts", Contacts],
@@ -175,6 +182,7 @@ const ROUTES = new Map<string, unknown>([
   ["/settings/connections/apps", SettingsConnectionsApps],
   ["/settings/connections/apps/browse/composio", SettingsAppsBrowseComposio],
   ["/settings/connections/keys", SettingsKeys],
+  ["/settings/connections/apps/new", SettingsAppsNew],
   ["/settings/connections/keys/new", SettingsKeysNew],
   ["/settings/connections/logins", SettingsLogins],
   ["/settings/connections/skills", SettingsSkills],

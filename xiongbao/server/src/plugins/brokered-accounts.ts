@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
@@ -692,14 +692,20 @@ export function createAccountBook(context: {
         );
     },
 
-    /** 应用被移除时，忘掉每个人在它上面的账号行。 */
-    async forgetApp(toolkit: string): Promise<void> {
+    /**
+     * 应用被移除时，忘掉每个人在它上面的账号行。`keep` 里的人除外：他们自己的本人行还在用这个应用的连接
+     * （见 store 的 `ownersStillUsing`）。
+     */
+    async forgetApp(toolkit: string, keep: string[] = []): Promise<void> {
       await database
         .delete(brokeredAccounts)
         .where(
           and(
             eq(brokeredAccounts.provider, PROVIDER),
             eq(brokeredAccounts.app, toolkit),
+            keep.length > 0
+              ? notInArray(brokeredAccounts.userId, keep)
+              : undefined,
           ),
         );
     },

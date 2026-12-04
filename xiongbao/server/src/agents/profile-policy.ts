@@ -13,9 +13,24 @@ export function canAccessAgent(
   );
 }
 
+/**
+ * 员工是不是系统的（包里带来的，没人能改）：属于一个部署包，且不是包里给每个人的个人起步员工（个人起步员工
+ * 是可以改的默认值）。资料读出时（`mapProfile`）与能力市场列员工时（插件 store 的 `botsHere`）共用这一条。
+ */
+export function isSystemOwned(row: {
+  packageId: string | null;
+  configuration: unknown;
+}): boolean {
+  return (
+    row.packageId !== null &&
+    (row.configuration as { personalStarter?: boolean } | null)
+      ?.personalStarter !== true
+  );
+}
+
 export function canManageAgent(
   actor: AgentActor,
-  agent: AgentProfile,
+  agent: Pick<AgentProfile, "systemOwned" | "deletedAt" | "ownerUserId">,
 ): boolean {
   if (agent.systemOwned || agent.deletedAt !== null) return false;
 

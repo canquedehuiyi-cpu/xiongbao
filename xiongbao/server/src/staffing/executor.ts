@@ -1,4 +1,3 @@
-import { isDevActorEmail } from "../auth/dev-actor-email";
 import { and, eq, isNull } from "drizzle-orm";
 import { ZodError } from "zod";
 import { STAFFING_TOOL_NAMES } from "../../../shared/staffing-proposal";
@@ -20,6 +19,7 @@ import type {
 } from "../agents/profile-types";
 import { parseAgentInput } from "../agents/routes";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { isDevActorEmail } from "../auth/dev-actor-email";
 import type { AuthenticatedActor } from "../auth/guards";
 import {
   type GroupConversations,
@@ -38,7 +38,7 @@ import {
   channels,
   pluginGrants,
 } from "../db/schema";
-import { nothingToRequest } from "../plugins/app-access";
+import { noSuchApp, nothingToRequest } from "../plugins/app-access";
 import {
   type AppDirectory,
   type AppInspection,
@@ -48,6 +48,7 @@ import { MAX_PENDING_APP_ACCESS_REQUESTS } from "../plugins/app-access-tool";
 import {
   approveOwnersSharedUse,
   ownerGrantRefusal,
+  PUBLISHED_BOT_PRESETS_ONLY,
   withdrawOwnersSharedUse,
 } from "../plugins/owner-grants";
 import { personalRevokeRefusalFor } from "../plugins/personal-defaults";
@@ -137,6 +138,8 @@ export type StaffingExecutorDeps = {
     | "agentOwner"
     | "agentIsRegistered"
     | "agentType"
+    | "personIsAdmin"
+    | "grantableApp"
     | "inspectApp"
     | "listForAgent"
     | "listServers"
@@ -628,8 +631,15 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
       ...(deps.directory ? { directory: deps.directory } : {}),
       ownerView: true,
     });
+    // 发布出去的员工上读不到他自己的应用（只认预置），没有应答的行时按草稿写的名字再问一次，好说清为什么。
+    const given = await deps.plugins.grantableApp(
+      inspected?.answeringId ?? entry.app,
+      agentId,
+    );
+    // 发布出去的员工只带站点预置（规格 §5.2a），管理员给也一样。
+    if (given?.ownOnPublishedBot) return failed(PUBLISHED_BOT_PRESETS_ONLY);
     if (!inspected || !(inspected.vouched || inspected.access.granted))
-      return failed(`这个部署没有叫「${entry.app}」的应用。`);
+      return failed(noSuchApp(entry.app));
     const name = inspected.access.displayName;
     const key = inspected.access.key;
     const by = run.actor.email;
@@ -640,10 +650,20 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
       deps.plugins,
       run.actor.id,
       agentId,
-      inspected,
+      given,
     );
     const builtin = inspected.entry?.auth.kind === "builtin";
-    if (refusal === null) {
+    /*
+     * 此刻（按 `user_roles`）是管理员的人在自己的员工上照管理员的授予给（点名的动作都给），不走主人那一支：规格 §5.2 之后
+     * 预置人人能装，主人那一支对管理员也答「可以」，先问它会让管理员点名的写动作只剩只读的。
+     */
+    const adminGives =
+      run.agentActor.role === "admin" &&
+      inspected.unavailable === null &&
+      inspected.answeringId !== null &&
+      (await deps.plugins.agentOwner(agentId)) === run.actor.id &&
+      (await deps.plugins.personIsAdmin(run.actor.id));
+    if (refusal === null && !adminGives) {
       const refs = await toolsToGive(
         inspected,
         entry.actions,
@@ -696,12 +716,7 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
         : done(`${given}。`);
     }
 
-    if (
-      run.agentActor.role === "admin" &&
-      inspected.unavailable === null &&
-      inspected.answeringId !== null &&
-      (await deps.plugins.agentOwner(agentId)) === run.actor.id
-    ) {
+    if (adminGives) {
       const refs = await toolsToGive(
         inspected,
         entry.actions,
@@ -736,16 +751,20 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
         : failed(`「${name}」的 ${lacking.join("、")} 要由管理员单独授予。`);
     }
 
+    /*
+     * 管理员也帮不上的拒绝（员工不是你的、管理员关掉了你自己装、共用账号的预置只给管理员的员工，规格 §5.2）
+     * 照实说，不替人提申请：批准了也只是一条调用时被拒绝的授予。读不到的应用（还没添加的目录条目）照旧申请。
+     */
+    if (refusal && refusal.status === 403) return failed(refusal.error);
     // 不替人提申请的一项（见 `giveStaffingTools`）：照实说为什么本人给不了。
-    if (options.request === false) return failed(refusal);
+    if (options.request === false) return failed(refusal?.error ?? "");
 
     // 申请只为本人能用的员工提，同浏览器里的申请入口。
     const bot = await deps.profiles.get(run.agentActor, agentId);
     if (!bot || !canRunAgent(run.agentActor, bot))
       return failed("找不到这位员工。");
     const plan = requestPlanFor(inspected);
-    if (plan.refused === "no_such_app")
-      return failed(`这个部署没有叫「${entry.app}」的应用。`);
+    if (plan.refused === "no_such_app") return failed(noSuchApp(entry.app));
     if (plan.refused === "own_app")
       return failed(
         `「${name}」是你自己添加的应用，请在插件页自己把它装到这位员工上。`,
@@ -796,7 +815,7 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
       composioConfigured: deps.composioConfigured,
       ...(deps.directory ? { directory: deps.directory } : {}),
     });
-    if (!inspected) return failed(`这个部署没有叫「${app}」的应用。`);
+    if (!inspected) return failed(noSuchApp(app));
     if (entry.actions.length > 0)
       return takeActions(run, agentId, inspected, entry.actions);
     const ids = [
