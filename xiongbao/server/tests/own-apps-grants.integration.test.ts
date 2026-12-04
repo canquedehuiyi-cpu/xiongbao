@@ -745,7 +745,7 @@ describe("a member's own copy beside a preset", () => {
       items: { ref: string; action: unknown }[];
     };
     expect(market.items.find((item) => item.ref === sharedKey)?.action).toEqual(
-      { kind: "add-first", appKey: sharedKey },
+      { kind: "add-first", appKey: sharedKey, besideSitePreset: true },
     );
 
     // 列表上这一行标着用站点账号，页面据此让成员加自己的一份。

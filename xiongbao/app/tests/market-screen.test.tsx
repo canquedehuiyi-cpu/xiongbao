@@ -325,6 +325,37 @@ test("a catalogue entry nobody added is add-first for a member", async () => {
       .getAttribute("href"),
   ).toBe("/settings/connections/apps/github#app-settings");
   expect(within(sheet).queryByRole("button", { name: "不可安装" })).toBeNull();
+  // 没人加过的条目不提站点的那一份。
+  expect(within(sheet).queryByText(/站点的这一份/)).toBeNull();
+});
+
+test("a preset on the site's account says why a member adds their own copy", async () => {
+  // 用户 2026-12-04 定：站点那一份只给管理员的员工，成员加自己的一份。
+  const page = fixture({
+    isAdmin: false,
+    items: [
+      item("notion", "Notion", {
+        tab: "connectors",
+        category: "team",
+        action: { kind: "add-first", appKey: "notion", besideSitePreset: true },
+      }),
+    ],
+  });
+  const { view } = draw("/capabilities/connectors", page);
+  const sheet = await openCard(view, "Notion");
+  expect(
+    within(sheet)
+      .getByRole("link", { name: "添加我自己的一份" })
+      .getAttribute("href"),
+  ).toBe("/settings/connections/apps/notion#app-settings");
+  expect(
+    within(sheet).getByText(
+      "站点的这一份用的是站点的账号，只给管理员的员工用。加一份你自己的，就能装给你自己的员工。",
+    ),
+  ).toBeTruthy();
+  expect(
+    within(sheet).queryByRole("link", { name: "先添加这个应用" }),
+  ).toBeNull();
 });
 
 test("a bot the server refuses is greyed out in the picker with the reason", async () => {

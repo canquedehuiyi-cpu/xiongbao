@@ -37,6 +37,7 @@ import {
   pluginsPageQueryOptions,
   pluginsProvider,
 } from "@/lib/plugins/queries";
+import { appErrorInWords } from "@/lib/plugins/tools-error";
 import { useSettingsAudience } from "@/lib/settings/audience";
 import { useZh } from "@/lib/translations/queries";
 
@@ -138,7 +139,9 @@ function OwnAppRows({ addButton }: { addButton: React.ReactNode }) {
                         server.lastError ? "text-destructive" : undefined
                       }
                     >
-                      {server.lastError ?? (zh(server.summary) || server.url)}
+                      {server.lastError
+                        ? appErrorInWords(server.lastError)
+                        : zh(server.summary) || server.url}
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions>
@@ -244,9 +247,18 @@ function PresetRows() {
       {servers.map((server, index) => (
         <React.Fragment key={server.id}>
           {/* 链接本身不带子元素：`useRender` 合并属性，传进来的子元素会替换掉行自己的内容。 */}
+          {/*
+           * 用站点账号的预置（`siteAccount`）只给管理员的员工，成员可以另加自己的一份（用户 2026-12-04 定）：
+           * 这一行说清，并直接落到应用页上加自己那一份的「我的应用」一节。
+           */}
           <Item
             data-testid={`preset-${server.id}`}
-            render={<Link {...paths.plugin(server.id)} />}
+            render={
+              <Link
+                {...paths.plugin(server.id)}
+                hash={server.siteAccount ? "app-settings" : undefined}
+              />
+            }
             size="sm"
           >
             <RowMark>
@@ -254,11 +266,15 @@ function PresetRows() {
             </RowMark>
             <ItemContent>
               <ItemTitle>{zh(server.title)}</ItemTitle>
-              <ItemDescription>{zh(server.summary)}</ItemDescription>
+              <ItemDescription>
+                {server.siteAccount
+                  ? "这一份用站点的账号，只给管理员的员工用。打开它，加一份你自己的。"
+                  : zh(server.summary)}
+              </ItemDescription>
             </ItemContent>
             <ItemActions>
               <span className="text-muted-foreground text-xs">
-                {server.canConnect === false
+                {server.canConnect === false || server.siteAccount
                   ? "只给管理员的员工用"
                   : summaryFor(server)}
               </span>

@@ -105,18 +105,22 @@ const exaServer = {
  */
 const writes: string[] = [];
 let servers: PluginServer[] = [];
+/** 添加以后应用列表答什么；null 时照旧只有 Notion 那一行。 */
+let afterAdd: PluginServer[] | null = null;
 /** Your accounts, as `/api/plugins/connections` answers. A disconnect empties it. */
 let connections: unknown[] = [];
 const originalFetch = global.fetch;
 beforeEach(() => {
   writes.length = 0;
   connections = [];
+  afterAdd = null;
   global.fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const path = String(input).split("?")[0];
       if (init?.method && init.method !== "GET") {
         writes.push(`${init.method} ${path}`);
-        if (path === "/api/plugins/servers") servers = [notionServer];
+        if (path === "/api/plugins/servers")
+          servers = afterAdd ?? [notionServer];
         if (path.endsWith("/connect"))
           return Response.json({ connected: true });
         if (init.method === "DELETE" && path.endsWith("/connection"))
@@ -566,6 +570,46 @@ test("a member is offered their own copy beside a preset on the site's account, 
   expect(
     plain.queryByRole("switch", { name: "把 Notion 加到我的应用" }),
   ).toBeNull();
+});
+
+test("opened from the site's preset row, the page turns to the member's own copy once it is added", async () => {
+  // 「站点预置」一节的链接带预置的行 id。加了自己的一份以后，开关要停在「已添加」，设置写到自己那一行上。
+  const preset = {
+    ...notionServer,
+    id: "team:notion",
+    catalogueKey: "notion",
+    mine: false,
+    siteAccount: true,
+  } as unknown as PluginServer;
+  const mine = {
+    ...notionServer,
+    id: "own-5c1e",
+    catalogueKey: "notion",
+    mine: true,
+    siteAccount: false,
+  } as unknown as PluginServer;
+  afterAdd = [preset, mine];
+  const view = draw("team", [preset], "team:notion", () => (
+    <PluginPage part="team" pluginKey="team:notion" />
+  ));
+  const own = await view.findByRole("switch", {
+    name: "把 Notion 加到我的应用",
+  });
+  expect(own.getAttribute("aria-checked")).toBe("false");
+  await userEvent.click(own);
+  await waitFor(() =>
+    expect(
+      view
+        .getByRole("switch", { name: "把 Notion 加到我的应用" })
+        .getAttribute("aria-checked"),
+    ).toBe("true"),
+  );
+  expect(
+    view.getByText("已添加。关掉会删掉它，以及你的员工对它工具的访问。"),
+  ).toBeTruthy();
+  expect(
+    writes.filter((write) => write === "POST /api/plugins/servers"),
+  ).toHaveLength(1);
 });
 
 test("Routines' tool and per-Bot pages say always on, rather than offer a switch the server refuses", async () => {

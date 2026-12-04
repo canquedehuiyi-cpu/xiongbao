@@ -861,7 +861,7 @@ export function createPluginRoutes(
       token?: unknown;
     } | null;
     if (typeof body?.token !== "string" || !body.token.trim()) {
-      return context.json({ error: "A token is required." }, 400);
+      return context.json({ error: "请填写访问令牌。" }, 400);
     }
 
     try {

@@ -157,7 +157,7 @@ export function marketActionOf(input: MarketInput): MarketAction {
   if (!facts.mayGiveOwn) return { kind: "unavailable", reason: OWNER_APPS_OFF };
   // 用站点账号的预置成员装不上，可以另加自己的一份（用户 2026-12-04 定），用他自己的账号。
   if (reachesSiteAccount(facts, holder))
-    return { kind: "add-first", appKey: input.appKey };
+    return { kind: "add-first", appKey: input.appKey, besideSitePreset: true };
   if (accountOf(facts) === "personal" && !facts.personal?.usable)
     return { kind: "connect-first", appKey: input.appKey };
   return { kind: "install", via: "give" };

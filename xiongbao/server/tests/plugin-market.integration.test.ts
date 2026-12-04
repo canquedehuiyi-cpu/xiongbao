@@ -403,7 +403,7 @@ describe("GET /market", () => {
       tab: "connectors",
       category: "team",
       // 成员装不上站点的共用账号，先加自己的一份（用户 2026-12-04 定）。
-      action: { kind: "add-first", appKey: teamApp },
+      action: { kind: "add-first", appKey: teamApp, besideSitePreset: true },
       status: "未安装",
     });
 

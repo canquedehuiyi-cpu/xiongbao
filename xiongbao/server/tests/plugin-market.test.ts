@@ -205,7 +205,11 @@ describe("marketActionOf", () => {
     // 用户 2026-12-04 定：成员装不上用站点账号的预置，就先加自己的一份。
     expect(
       marketActionOf(app(sharedBroker, { appKey: "composio-desk" })),
-    ).toEqual({ kind: "add-first", appKey: "composio-desk" });
+    ).toEqual({
+      kind: "add-first",
+      appKey: "composio-desk",
+      besideSitePreset: true,
+    });
     // 站点存了令牌的预置也是站点的账号。
     expect(
       marketActionOf(
@@ -218,7 +222,7 @@ describe("marketActionOf", () => {
           { appKey: "notion" },
         ),
       ),
-    ).toEqual({ kind: "add-first", appKey: "notion" });
+    ).toEqual({ kind: "add-first", appKey: "notion", besideSitePreset: true });
     // 管理员装给自己的员工。
     expect(marketActionOf(app(sharedBroker, { isAdmin: true }))).toEqual({
       kind: "install",

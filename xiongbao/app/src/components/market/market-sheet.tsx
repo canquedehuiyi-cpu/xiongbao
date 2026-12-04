@@ -187,17 +187,25 @@ function MainAction({
     case "add-first":
       /*
        * 人人都能用：落在应用页的「我的应用」一节，在那里加给自己（own-apps 规格 §5.6）。管理员要加成站点预置，
-       * 同一节里有那个按钮。
+       * 同一节里有那个按钮。站点已经有这个应用、但那一份用站点的账号时（`besideSitePreset`），说清为什么还要
+       * 加：加的是他自己的一份（用户 2026-12-04 定）。
        */
       return (
-        <Link
-          className={buttonVariants({ size: "sm" })}
-          hash="app-settings"
-          params={{ key: action.appKey }}
-          to="/settings/connections/apps/$key"
-        >
-          先添加这个应用
-        </Link>
+        <>
+          <Link
+            className={buttonVariants({ size: "sm" })}
+            hash="app-settings"
+            params={{ key: action.appKey }}
+            to="/settings/connections/apps/$key"
+          >
+            {action.besideSitePreset ? "添加我自己的一份" : "先添加这个应用"}
+          </Link>
+          {action.besideSitePreset ? (
+            <p className="text-muted-foreground">
+              站点的这一份用的是站点的账号，只给管理员的员工用。加一份你自己的，就能装给你自己的员工。
+            </p>
+          ) : null}
+        </>
       );
     case "unavailable":
       return (

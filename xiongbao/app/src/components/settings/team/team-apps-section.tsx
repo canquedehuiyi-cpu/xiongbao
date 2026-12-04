@@ -35,6 +35,7 @@ import {
   pluginsPageQueryOptions,
   pluginsProvider,
 } from "@/lib/plugins/queries";
+import { appErrorInWords } from "@/lib/plugins/tools-error";
 import { shows, useSettingsAudience } from "@/lib/settings/audience";
 import { useZh } from "@/lib/translations/queries";
 
@@ -191,7 +192,9 @@ function TeamAppsParts() {
                           server.lastError ? "text-destructive" : undefined
                         }
                       >
-                        {server.lastError ?? zh(server.summary)}
+                        {server.lastError
+                          ? appErrorInWords(server.lastError)
+                          : zh(server.summary)}
                       </ItemDescription>
                     </ItemContent>
                     <ItemActions>

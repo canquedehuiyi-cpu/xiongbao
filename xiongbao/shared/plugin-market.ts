@@ -44,13 +44,22 @@ export type MarketStatus =
  *   动作）、管理员的授予（整个应用）。
  * - `connect-first`：个人账号应用，你还没连（或要重连）账号，先去连。
  * - `add-first`：目录里的条目，站点没有预置、你自己也还没加，先去应用页把它加到「我的应用」。人人都有。
+ *   站点的预置用站点账号、你装不上时也是它，带 `besideSitePreset`：加的是你自己的一份。
  * - `unavailable`：现在装不上，`reason` 写为什么（应用没设置好、管理员关掉了你自己装、共用账号的预置只给
  *   管理员的员工）。
  */
 export type MarketAction =
   | { kind: "install"; via: "skill" | "give" | "admin" }
   | { kind: "connect-first"; appKey: string }
-  | { kind: "add-first"; appKey: string }
+  | {
+      kind: "add-first";
+      appKey: string;
+      /**
+       * 站点已经有这个应用，但那一份用站点的账号、只给管理员的员工（用户 2026-12-04 定）：先加的是你自己的
+       * 一份。没人加过的目录条目不带这个字段。
+       */
+      besideSitePreset?: true;
+    }
   | { kind: "unavailable"; reason: string };
 
 /**

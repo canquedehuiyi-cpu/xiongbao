@@ -5623,7 +5623,7 @@ export function createPluginStore(options: PluginStoreOptions) {
       const { row, entry, access } = await writableServer(input.serverId);
       const plaintext = input.token.trim();
       if (!plaintext) {
-        throw new CustomServerRefusedError("A token is required.");
+        throw new CustomServerRefusedError("请填写访问令牌。");
       }
       requireNotBrokered(input.serverId, row);
       if (access.credential !== "deployment-token") {

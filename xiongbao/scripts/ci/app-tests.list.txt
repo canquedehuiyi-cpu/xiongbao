@@ -611,6 +611,7 @@ tests/tool-result.test.ts
 tests/tool-rows.test.ts
 tests/tool-step-outcomes.test.tsx
 tests/tool-words.test.ts
+tests/tools-error.test.ts
 tests/transcript-attachments.test.tsx
 tests/transcript-follow.test.tsx
 tests/transcript-late-voice.test.tsx

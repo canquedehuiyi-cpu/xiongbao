@@ -269,6 +269,43 @@ test("a preset on the site's own account does not keep its entry out of the add 
   expect(within(dialog).getByText("Cloudflare 文档")).toBeTruthy();
 });
 
+test("a vendor's refusal on an own app reads as Chinese", async () => {
+  // 服务器记下的厂商拒绝是英文（模型和日志读原文），行上画中文。
+  page = {
+    ...page,
+    servers: [
+      {
+        ...own,
+        lastError:
+          "The vendor rejected this credential (401). For a connector reached as the person asking, reconnecting the account is the usual fix; if it persists, the scopes it was granted may not cover this server.",
+      },
+      preset,
+    ],
+  };
+  const view = renderAsMember();
+  const mine = await sectionOf(view, "own-apps", "我的应用");
+  expect(within(mine).getByTestId(`own-app-${OWN_ID}`).textContent).toContain(
+    "对方不接受你的账号或访问令牌（401）。",
+  );
+  expect(mine.textContent).not.toContain("The vendor");
+});
+
+test("a preset on the site's account tells a member they can add their own", async () => {
+  page = {
+    ...page,
+    servers: [own, { ...preset, siteAccount: true, canConnect: false }],
+  };
+  const view = renderAsMember();
+  const presets = await sectionOf(view, "site-presets", "站点预置");
+  const row = within(presets).getByTestId("preset-team:cloudflare-docs");
+  expect(row.textContent).toContain("只给管理员的员工用");
+  expect(row.textContent).toContain("加一份你自己的");
+  // 直接落到应用页上加自己那一份的地方。
+  expect(row.getAttribute("href")).toBe(
+    "/settings/connections/apps/team%3Acloudflare-docs#app-settings",
+  );
+});
+
 test("a member adds a catalogue entry to their own apps", async () => {
   const view = renderAsMember();
   const mine = await sectionOf(view, "own-apps", "我的应用");

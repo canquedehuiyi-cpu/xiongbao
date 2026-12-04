@@ -126,6 +126,51 @@ const TEAM_PLUGINS = {
 const h1 = (container: HTMLElement) =>
   container.querySelector("h1")?.textContent ?? null;
 
+/* ----------------------- 员工可用的连接器（Task 9 修复轮 2） ----------------------- */
+
+for (const audience of ["team-member", "team-admin"] as AudienceName[]) {
+  test(
+    `${audience}：员工可用的连接器不再说授予只是管理员的事，指向我的应用和站点预置`,
+    async () => {
+      const { container } = await renderAt(
+        "/settings/connections/apps",
+        audience,
+        { reads: { "/api/plugins": TEAM_PLUGINS } },
+      );
+      const connectors = await waitFor(() => {
+        const found = container.querySelector("section#connectors");
+        if (!found?.textContent?.includes("要装给员工"))
+          throw new Error("没画完");
+        return found;
+      });
+      const text = connectors.textContent ?? "";
+      // 成员也管自己的应用、装给自己的员工（own-apps 规格 §5.2、§5.6）。
+      expect(text).not.toContain("授予是管理员的动作");
+      expect(text).not.toContain("只有管理员看得到");
+      expect(text).toContain(
+        audience === "team-member"
+          ? "这些是你能装给自己员工的应用"
+          : "这些是员工能用的应用",
+      );
+      const links = [...connectors.querySelectorAll("a")].map((a) => [
+        a.textContent,
+        a.getAttribute("href"),
+      ]);
+      expect(links).toContainEqual([
+        "我的应用",
+        "/settings/connections/apps#own-apps",
+      ]);
+      expect(links).toContainEqual([
+        "站点预置",
+        audience === "team-member"
+          ? "/settings/connections/apps#site-presets"
+          : "/settings/connections/apps#team-apps",
+      ]);
+    },
+    TEST_MS,
+  );
+}
+
 /* ------------------------------ U04 ------------------------------ */
 
 test(

@@ -18,6 +18,7 @@ import {
   type PluginsPage,
   pluginsPageQueryOptions,
 } from "@/lib/plugins/queries";
+import { useSettingsAudience } from "@/lib/settings/audience";
 import { useZh } from "@/lib/translations/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -129,6 +130,9 @@ export function connectsPerPerson(
   );
 }
 
+const FOOT_LINK =
+  "text-foreground underline decoration-foreground/30 underline-offset-4 hover:decoration-foreground";
+
 /**
  * Story E1's connectors, with where each one stands.
  *
@@ -146,6 +150,11 @@ export function ConnectorsTab({
   onQuery: (value: string) => void;
 }) {
   const zh = useZh();
+  /*
+   * 成员也管自己的应用、装给自己的员工（own-apps 规格 §5.2、§5.6），所以不再说「授予是管理员的动作」。管理员多一句
+   * 站点预置在哪里管。
+   */
+  const isAdmin = useSettingsAudience().isAdmin;
   const plugins = useQuery(pluginsPageQueryOptions());
   const connections = useQuery(connectionsQueryOptions());
   const servers = plugins.data?.servers ?? [];
@@ -167,7 +176,11 @@ export function ConnectorsTab({
   return (
     <>
       <TabHeader
-        description="员工干活时可以碰到的系统。授予是管理员的动作，所以这里列出有什么、授予了几位员工、你自己的账号连上没有，以及在哪里决定。"
+        description={
+          isAdmin
+            ? "这些是员工能用的应用。每张卡写着装给了几位员工、你自己的账号连上没有。"
+            : "这些是你能装给自己员工的应用：你添加的，和管理员加的站点预置。每张卡写着装给了几位员工、你自己的账号连上没有。"
+        }
         search={
           <TabSearch label="搜索连接器" onChange={onQuery} value={query} />
         }
@@ -175,7 +188,11 @@ export function ConnectorsTab({
       <QueryState label="读不到连接器" query={plugins}>
         {servers.length === 0 ? (
           <TabEmpty
-            description="管理员在插件页里添加连接器之后，它们会出现在这里。"
+            description={
+              isAdmin
+                ? "添加应用或站点预置以后，它们会出现在这里。"
+                : "你添加应用、管理员添加站点预置以后，它们会出现在这里。"
+            }
             title="还没有连接器"
           />
         ) : visible.length === 0 ? (
@@ -206,15 +223,23 @@ export function ConnectorsTab({
         )}
       </QueryState>
       <p className="mt-[14px] text-[12px] text-muted-foreground">
-        授予在
+        要装给员工，打开
         <Link
-          className="text-foreground underline decoration-foreground/30 underline-offset-4 hover:decoration-foreground"
-          hash="team-apps"
+          className={FOOT_LINK}
+          hash="own-apps"
           to="/settings/connections/apps"
         >
-          团队的应用
+          我的应用
         </Link>
-        里管理（只有管理员看得到）；你自己的账号在本页上方的列表里连接。
+        或
+        <Link
+          className={FOOT_LINK}
+          hash={isAdmin ? "team-apps" : "site-presets"}
+          to="/settings/connections/apps"
+        >
+          站点预置
+        </Link>
+        里的一个应用，在它的页面上选员工。你自己的账号在本页上方的列表里连接。
       </p>
     </>
   );
