@@ -167,6 +167,7 @@ import {
 } from "./entra-access";
 import { type ListedTool, McpServerError } from "./mcp";
 import { registerDynamicClient } from "./oauth";
+import { appAddressRefusal } from "./outbound-refusal";
 import {
   type GivenApp,
   grantedByOwner,
@@ -1488,6 +1489,24 @@ function tenantChosenOutbound(
 }
 
 /**
+ * `work`, with a refusal of the outbound guard rethrown as `refusal(说应用的那句话)`. Any other
+ * failure passes through untouched.
+ */
+function inAppWords<Input, Output>(
+  work: (input: Input) => Promise<Output>,
+  refusal: (sentence: string) => Error,
+): (input: Input) => Promise<Output> {
+  return async (input) => {
+    try {
+      return await work(input);
+    } catch (error) {
+      const sentence = appAddressRefusal(error);
+      throw sentence ? refusal(sentence) : error;
+    }
+  };
+}
+
+/**
  * Where this server actually is, when the stored row and the catalogue disagree.
  *
  * `mcp_servers.url` is written once, when a server is added, by copying what the catalogue said at
@@ -2131,9 +2150,19 @@ export function createPluginStore(options: PluginStoreOptions) {
     tenantId: string;
   }): { outbound?: OutboundPolicy } =>
     isPersonTenant(row.tenantId) ? { outbound: guardPolicy } : {};
-  const exchangeRefreshToken =
-    options.exchangeRefreshToken ?? exchangeRefreshTokenOverHttp;
-  const registerClient = options.registerClient ?? registerDynamicClient;
+  /*
+   * 登录方式的两条请求被外发检查挡下时，说应用的话（见 `./outbound-refusal`），不转述检查写给模型接口的原话。
+   * 换令牌按传输失败抛，和列动作、调用被挡时一样；自助注册按拒绝抛，连接接口答 409 和这句话，调用时遇到
+   * 逐出后重新注册被挡，也把这句话交还调用。
+   */
+  const exchangeRefreshToken = inAppWords(
+    options.exchangeRefreshToken ?? exchangeRefreshTokenOverHttp,
+    (sentence) => new McpServerError(sentence),
+  );
+  const registerClient = inAppWords(
+    options.registerClient ?? registerDynamicClient,
+    (sentence) => new PluginRefusedError(sentence, null),
+  );
   // No default, unlike the seams above: there is no real implementation in this tree to fall back
   // to, and a deployment with no Composio key is supposed to have no broker. See `./broker`.
   /*

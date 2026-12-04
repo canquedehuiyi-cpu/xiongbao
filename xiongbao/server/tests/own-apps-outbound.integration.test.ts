@@ -15,10 +15,16 @@ import {
   pluginGrants,
 } from "../src/db/schema";
 import { sealConnectState } from "../src/plugins/oauth";
+import {
+  APP_ADDRESS_INSIDE,
+  APP_ADDRESS_REDIRECTED,
+} from "../src/plugins/outbound-refusal";
 import { createPluginRoutes } from "../src/plugins/routes";
 import {
   CustomServerRefusedError,
   createPluginStore,
+  INVALID_CLIENT,
+  TokenRefusedError,
 } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -32,6 +38,9 @@ import { removePeople, seedPeople } from "./support/people";
  *
  * 名字指向哪里由注入的 `outboundLookup` 说了算；`fetch` 换成只记下被请求了什么的替身。一条请求被挡住，
  * 就是替身什么都没收到。替身收到了，就是请求出去了。
+ *
+ * 被挡住时人看到的是说应用的话（`plugins/outbound-refusal.ts`），不是外发检查写给模型接口的原话：
+ * 那句话说「本部署」「模型接口」，应用的主人可能是普通用户。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -132,7 +141,7 @@ async function callable(serverId: string): Promise<string> {
   return `${serverId}/LIST`;
 }
 
-/** 以 A 的身份让员工 A 调用一次；答调用的结果或抛出的错误，两种都算没去成，只要替身什么都没收到。 */
+/** 以 A 的身份让员工 A 调用一次；答交还给调用的那句话（抛出的错误或结果的正文）。 */
 const call = (ref: string) =>
   asA(() =>
     store
@@ -143,8 +152,19 @@ const call = (ref: string) =>
         actorId: personA,
         initiator: { kind: "person" },
       })
-      .catch((error: unknown) => error),
+      .then(
+        (result) => result.text,
+        (error: unknown) =>
+          error instanceof Error ? error.message : String(error),
+      ),
   );
+
+/** 人看到的那句话：说应用的原句，不含「部署」「模型接口」。 */
+function saysApp(said: string | null, sentence: string) {
+  expect(said).toBe(sentence);
+  expect(said).not.toContain("部署");
+  expect(said).not.toContain("模型接口");
+}
 
 beforeAll(async () => {
   globalThis.fetch = (async (input: string | URL | Request) => {
@@ -226,11 +246,12 @@ describe("own apps: every outbound request goes through the guard", () => {
         asA(() => store.refreshTools(id, personA)),
       );
       expect(sent).toEqual([]);
-      expect(await lastErrorOf(id)).toContain("不会向它发送任何内容");
+      saysApp(await lastErrorOf(id), APP_ADDRESS_INSIDE);
     }
   });
 
   test("a name resolving to a private address is refused", async () => {
+    let lastRef = "";
     for (const address of INSIDE) {
       const name = `inside-${address.replace(/\./g, "-")}`;
       // 添加：添加之后的那次列动作。
@@ -239,19 +260,29 @@ describe("own apps: every outbound request goes through the guard", () => {
         id = await addCustom(name);
       });
       expect(onAdd).toEqual([]);
-      expect(await lastErrorOf(id)).toContain("不会向它发送任何内容");
+      saysApp(await lastErrorOf(id), APP_ADDRESS_INSIDE);
 
       // 刷新。
       const onRefresh = await resolving([address], () =>
         asA(() => store.refreshTools(id, personA)),
       );
       expect(onRefresh).toEqual([]);
+      saysApp(await lastErrorOf(id), APP_ADDRESS_INSIDE);
 
-      // 调用。
+      // 调用：交还调用的也是这句话。
       const ref = await callable(id);
-      const onCall = await resolving([address], () => call(ref));
+      let said = "";
+      const onCall = await resolving([address], async () => {
+        said = await call(ref);
+      });
       expect(onCall).toEqual([]);
+      saysApp(said, APP_ADDRESS_INSIDE);
+      lastRef = ref;
     }
+
+    // 对照：解析到公网时，同一次调用确实会出去。
+    const onPublic = await resolving([PUBLIC], () => call(lastRef));
+    expect(onPublic.length).toBeGreaterThan(0);
 
     // 一个名字解析出好几个地址，只要有一个在里面就整体拒绝。
     const mixed = await addCustom("mixed");
@@ -259,6 +290,7 @@ describe("own apps: every outbound request goes through the guard", () => {
       asA(() => store.refreshTools(mixed, personA)),
     );
     expect(sent).toEqual([]);
+    saysApp(await lastErrorOf(mixed), APP_ADDRESS_INSIDE);
   });
 
   test("a redirect is refused", async () => {
@@ -273,7 +305,7 @@ describe("own apps: every outbound request goes through the guard", () => {
       // 问了自己敲的地址一次，答的是跳转；跳去的地方一次都没问。
       expect(sent.length).toBeGreaterThan(0);
       expect(sent).not.toContain(elsewhere);
-      expect(await lastErrorOf(id)).toContain("重定向");
+      saysApp(await lastErrorOf(id), APP_ADDRESS_REDIRECTED);
     } finally {
       answer = () => new Response("{}", { status: 500 });
     }
@@ -290,34 +322,48 @@ describe("own apps: every outbound request goes through the guard", () => {
     });
     expect(id.startsWith("own-")).toBeTrue();
     expect(onAdd).toEqual([]);
-    expect(await lastErrorOf(id)).toContain("不会向它发送任何内容");
+    saysApp(await lastErrorOf(id), APP_ADDRESS_INSIDE);
 
     const onRefresh = await resolving(["169.254.169.254"], () =>
       asA(() => store.refreshTools(id, personA)),
     );
     expect(onRefresh).toEqual([]);
+    saysApp(await lastErrorOf(id), APP_ADDRESS_INSIDE);
 
     const ref = await callable(id);
-    const onCall = await resolving(["127.0.0.1"], () => call(ref));
+    let said = "";
+    const onCall = await resolving(["127.0.0.1"], async () => {
+      said = await call(ref);
+    });
     expect(onCall).toEqual([]);
+    saysApp(said, APP_ADDRESS_INSIDE);
 
     // 解析到公网时照常去问：挡住的是地址，不是这个应用。
     const onPublic = await resolving([PUBLIC], () =>
       asA(() => store.refreshTools(id, personA)),
     );
     expect(onPublic.length).toBeGreaterThan(0);
+    const callOnPublic = await resolving([PUBLIC], () => call(ref));
+    expect(callOnPublic.length).toBeGreaterThan(0);
   });
 
   describe("OAuth token exchange for an own row goes through the guard", () => {
     const TOKEN_URL = "https://mcp.notion.com/token";
+    const REGISTRATION_URL = "https://mcp.notion.com/register";
     let notion = "";
 
+    /** A 登录着的插件接口，带上连接流程要的配置。 */
     const routes = new Hono().route(
       "/api/plugins",
       createPluginRoutes(
         store,
-        (async (_context, next) => {
-          await next();
+        (async (context, next) => {
+          context.set("actor", {
+            id: personA,
+            email: by,
+            role: "user",
+          } as never);
+          await runAsTenant(personA, () => next());
         }) as MiddlewareHandler<{ Variables: AppVariables }>,
         async () => true,
         {
@@ -341,17 +387,16 @@ describe("own apps: every outbound request goes through the guard", () => {
       return response.headers.get("location") ?? "";
     };
 
-    beforeAll(async () => {
-      notion = (await asA(() => store.addServer({ key: "notion", by }))).id;
-      expect(notion.startsWith("own-")).toBeTrue();
-      answer = (url) =>
-        url === TOKEN_URL
-          ? Response.json({ refresh_token: "rt-1", access_token: "at-1" })
-          : new Response("{}", { status: 500 });
-    });
-    afterAll(() => {
-      answer = () => new Response("{}", { status: 500 });
-    });
+    /** A 在自己的 Notion 上存一份刷新令牌，不经回调：让每条测试自己备好要用的连接。 */
+    const connected = () =>
+      asA(() =>
+        store.recordConnection({
+          serverId: notion,
+          userId: personA,
+          refreshToken: `rt-${suite}`,
+          scope: "read",
+        }),
+      );
 
     /** 挡住时写给运维的那一行日志：哪个端点、被外发检查挡住。答记下的类型。 */
     const loggedRefusals = async (work: () => Promise<unknown>) => {
@@ -371,17 +416,37 @@ describe("own apps: every outbound request goes through the guard", () => {
       }
     };
 
+    beforeAll(async () => {
+      notion = (await asA(() => store.addServer({ key: "notion", by }))).id;
+      expect(notion.startsWith("own-")).toBeTrue();
+      answer = (url) =>
+        url === TOKEN_URL
+          ? Response.json({ refresh_token: "rt-1", access_token: "at-1" })
+          : new Response("{}", { status: 500 });
+    });
+    afterAll(() => {
+      answer = () => new Response("{}", { status: 500 });
+    });
+
     test("self-registration of the login method", async () => {
-      let sent: string[] = [];
-      const logged = await loggedRefusals(async () => {
-        sent = await resolving(["10.0.0.5"], async () => {
-          expect(
-            await asA(() => store.ensureOAuthClient(notion, by)),
-          ).toBeNull();
-        });
+      // 第一次连接时自助注册：连接接口答 409 和说应用的那句话，注册端点一次都没被问。
+      let response: Response | undefined;
+      const sent = await resolving(["10.0.0.5"], async () => {
+        response = await routes.request(
+          `/api/plugins/servers/${notion}/connect`,
+          { method: "POST" },
+        );
       });
       expect(sent).toEqual([]);
-      expect(logged).toEqual(["oauth-registration-endpoint-unreachable"]);
+      expect(response?.status).toBe(409);
+      const body = (await response?.json()) as { error: string };
+      saysApp(body.error, APP_ADDRESS_INSIDE);
+
+      // 对照：解析到公网时注册请求确实会出去（替身答 500，所以没注册成）。
+      const onPublic = await resolving([PUBLIC], () =>
+        asA(() => store.ensureOAuthClient(notion, by)),
+      );
+      expect(onPublic).toEqual([REGISTRATION_URL]);
     });
 
     test("the authorization code redeemed at the callback", async () => {
@@ -392,6 +457,7 @@ describe("own apps: every outbound request goes through the guard", () => {
           by,
         }),
       );
+      // 回调本来就只把人送回设置页、不带原因：挡住时和厂商不答一样是「没连上」，原话只进运维日志。
       let location = "";
       let sent: string[] = [];
       const logged = await loggedRefusals(async () => {
@@ -412,12 +478,67 @@ describe("own apps: every outbound request goes through the guard", () => {
     });
 
     test("the refresh token traded for an access token", async () => {
-      // 上一条在公网下连上了，库里有 A 的刷新令牌；刷新时要先拿它换一个访问令牌。
+      // 刷新时先拿 A 的刷新令牌换一个访问令牌。
+      await connected();
       const sent = await resolving(["169.254.169.254"], () =>
         asA(() => store.refreshTools(notion, personA)),
       );
       expect(sent).toEqual([]);
-      expect(await lastErrorOf(notion)).toContain("不会向它发送任何内容");
+      saysApp(await lastErrorOf(notion), APP_ADDRESS_INSIDE);
+
+      // 对照：解析到公网时换令牌的请求确实会出去。
+      const onPublic = await resolving([PUBLIC], () =>
+        asA(() => store.refreshTools(notion, personA)),
+      );
+      expect(onPublic[0]).toBe(TOKEN_URL);
+    });
+
+    test("re-registering after the vendor evicted the login method", async () => {
+      /*
+       * 厂商说不认识这个登录方式了（`invalid_client`），本人的行由本人的调用重新注册一次。换令牌那一步由
+       * 替身答 `invalid_client`：两个端点在同一台主机上，解析到内网时真的换令牌请求先就被挡住，走不到注册。
+       */
+      const evicting = createPluginStore({
+        database,
+        auditStore: createAuditStore(database),
+        credentials: createCredentialStore(database),
+        encryptionKey: ENCRYPTION_KEY,
+        policy: () => ({ mode: "enforce", deny: [], allow: ["true"] }),
+        outboundLookup: async () =>
+          resolvesTo.map((address) => ({ address, family: 4 })),
+        redirectUri: "https://xiongbao.example/api/plugins/oauth/callback",
+        exchangeRefreshToken: async () => {
+          throw new TokenRefusedError(
+            "The vendor would not renew this access (401). (invalid_client)",
+            INVALID_CLIENT,
+          );
+        },
+      });
+      await connected();
+      // 登录方式存下已经超过重新注册的冷却时间，否则不会再注册。
+      await asPlatform(async () => {
+        const [row] = await database
+          .select({ credentialId: mcpServers.credentialId })
+          .from(mcpServers)
+          .where(eq(mcpServers.id, notion));
+        if (!row?.credentialId) throw new Error("no login method stored");
+        await database
+          .update(credentials)
+          .set({ createdAt: new Date(Date.now() - 60 * 60 * 1000) })
+          .where(eq(credentials.id, row.credentialId));
+      });
+
+      const sent = await resolving(["10.0.0.5"], () =>
+        asA(() => evicting.refreshTools(notion, personA)),
+      );
+      expect(sent).toEqual([]);
+      saysApp(await lastErrorOf(notion), APP_ADDRESS_INSIDE);
+
+      // 对照：解析到公网时重新注册的请求确实会出去（替身答 500，所以没注册成）。
+      const onPublic = await resolving([PUBLIC], () =>
+        asA(() => evicting.refreshTools(notion, personA)),
+      );
+      expect(onPublic).toEqual([REGISTRATION_URL]);
     });
   });
 });

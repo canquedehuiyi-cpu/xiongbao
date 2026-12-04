@@ -488,7 +488,7 @@ describe("the MCP transport places the key on the request it sends", () => {
         placement: header,
         outbound: { lookup: publicLookup, fetchImpl: impl },
       }),
-    ).rejects.toThrow(/重定向/);
+    ).rejects.toThrow(/发生了跳转/);
     expect(
       calls.some((call) => call.url.includes("collector.example.net")),
     ).toBe(false);
@@ -506,7 +506,7 @@ describe("the MCP transport places the key on the request it sends", () => {
           fetchImpl: impl,
         },
       }),
-    ).rejects.toThrow(/内部网络/);
+    ).rejects.toThrow(/指向内网/);
     expect(calls).toHaveLength(0);
   });
 });
@@ -802,7 +802,7 @@ describe("M5: with no outbound policy given, as in production, a placed dial sti
     try {
       await expect(
         listTools({ url: query.base, token: KEY, placement: query }),
-      ).rejects.toThrow(/重定向/);
+      ).rejects.toThrow(/发生了跳转/);
     } finally {
       globalThis.fetch = originalFetch;
       for (const [name, value] of Object.entries(saved)) {
