@@ -286,6 +286,11 @@ export type ServerRecord = {
    * 站点预置（`team` 印记），只有管理员能改。服务器判断，页面照它画「我的应用」和「站点预置」两节。
    */
   mine: boolean;
+  /**
+   * 站点预置调用时会不会用站点的账号（共用账号的应用，或这一行存了令牌，{@link reachesSiteAccount} 的同一个
+   * 判断，按预置本身读）。是的时候成员装不上，可以另加自己的一份（用户 2026-12-04 定）。本人行恒为 false。
+   */
+  siteAccount: boolean;
   title: string;
   logo: string | null;
   vendor: string;
@@ -2927,21 +2932,21 @@ export function createPluginStore(options: PluginStoreOptions) {
   }
 
   /**
-   * 加成本人的行之前：目录条目已经是站点预置就拒绝（{@link PresetExistsError}）。只看团队行；旧的、管理员本人印记的
-   * 行是管理员自己的应用，不是预置。
+   * 加成本人的行之前：目录条目已经是站点预置就拒绝（{@link PresetExistsError}），会用到站点账号的预置除外
+   * （{@link presetBlocksOwnCopy}）。只看团队行；旧的、管理员本人印记的行是管理员自己的应用，不是预置。
    */
   async function refuseOverPreset(key: string): Promise<void> {
-    const [preset] = await database
-      .select({ id: mcpServers.id })
+    const presets = await database
+      .select()
       .from(mcpServers)
       .where(
         and(
           eq(mcpServers.tenantId, TEAM_TENANT),
           or(eq(mcpServers.id, key), eq(mcpServers.catalogueKey, key)),
         ),
-      )
-      .limit(1);
-    if (preset) throw new PresetExistsError();
+      );
+    for (const preset of presets)
+      if (await presetBlocksOwnCopy(preset)) throw new PresetExistsError();
   }
 
   /**
@@ -4595,9 +4600,21 @@ export function createPluginStore(options: PluginStoreOptions) {
     row: { tenantId: string; credentialId: string | null },
     access: ServerAccess,
   ): Promise<boolean> {
+    const app =
+      access.credential === "brokered" && access.toolkit
+        ? await brokeredAppRow(access.toolkit)
+        : undefined;
+    return siteAccountWith(row, access, app ?? undefined);
+  }
+
+  /** {@link reachesSiteAccount} 的判断本身，应用那一行由调用方读好（列表一次读全，不逐行再读）。 */
+  function siteAccountWith(
+    row: { tenantId: string; credentialId: string | null },
+    access: ServerAccess,
+    app: { accountMode: string | null; authScheme: string | null } | undefined,
+  ): boolean {
     if (access.credential === "brokered") {
       if (!access.toolkit) return false;
-      const app = await brokeredAppRow(access.toolkit);
       return (
         app?.accountMode === "shared" && schemeKind(app.authScheme) !== "none"
       );
@@ -4605,6 +4622,29 @@ export function createPluginStore(options: PluginStoreOptions) {
     if (access.credential === "deployment-token")
       return row.credentialId !== null && !isCallersOwnRow(row);
     return false;
+  }
+
+  /**
+   * 同一个应用已有的站点预置挡不挡成员另加自己的一份（用户 2026-12-04 定）：会用到站点账号的预置
+   * （{@link reachesSiteAccount}）成员装不上，所以不挡，他加自己的那份，他的员工按本人行优先用它；其余预置
+   * 人人能装，挡下来，答 {@link PresetExistsError}。读不出怎么连的预置按挡处理。
+   */
+  async function presetBlocksOwnCopy(
+    preset: typeof mcpServers.$inferSelect,
+  ): Promise<boolean> {
+    let resolved: ReturnType<typeof resolvedRow>;
+    try {
+      resolved = resolvedRow(preset);
+    } catch {
+      return true;
+    }
+    const { row, access } = resolved;
+    // 问的是预置本身：调用人自己名下同一个应用的行不能顶替它。
+    const app =
+      access.credential === "brokered" && access.toolkit
+        ? await brokeredAppRow(access.toolkit, "site")
+        : undefined;
+    return !siteAccountWith(row, access, app ?? undefined);
   }
 
   /** What a row that answers for an app is asked for: which row it is, and how the app connects. */
@@ -5278,6 +5318,12 @@ export function createPluginStore(options: PluginStoreOptions) {
           "composio is the name of this deployment's own Composio screen, so a server added there could never be opened. Choose another.",
         );
       }
+      // 同一个道理：`/settings/connections/apps/new` 是「按地址添加」那一页，排在 `apps/$key` 前面。
+      if (input.id === "new") {
+        throw new CustomServerRefusedError(
+          "new 是「按地址添加」那一页的地址，叫这个名字的应用打不开。请换一个。",
+        );
+      }
 
       /*
        * Nor the name XiongBao's own memory tools are spelled under. Their refs are `memory/<tool>`
@@ -5902,7 +5948,8 @@ export function createPluginStore(options: PluginStoreOptions) {
        *
        * 加给自己：在本人名下建一行（{@link ownRowId}，同一个应用再加一次是同一行），指向站点那份认证配置。
        * 站点还没有那份配置时照样由 `ensureAuthConfig` 建，用的是站点的平台身份；本人不能建、改、删它。
-       * 同一个应用已经是站点预置时拒绝（{@link PresetExistsError}）。
+       * 同一个应用已经是站点预置时拒绝（{@link PresetExistsError}），用站点共用账号的预置除外
+       * （{@link presetBlocksOwnCopy}）。
        */
       target?: ServerTarget;
     }): Promise<ServerRecord> {
@@ -5923,19 +5970,19 @@ export function createPluginStore(options: PluginStoreOptions) {
       }
 
       /*
-       * 加给自己：同一个应用已经是站点预置（团队行）就拒绝，在问厂商之前，厂商那边什么都不建。本人名下已经有
+       * 加给自己：同一个应用已经是站点预置（团队行）就拒绝（用站点共用账号的除外），在问厂商之前，厂商那边什么都不建。本人名下已经有
        * 这个应用就是那一行，不再建第二行。站点预置的编号照旧是 `composio-<slug>`。
        */
       let rowId = `${brokered.idPrefix}${input.slug}`;
       if (target === "own") {
-        const [preset] = await database
-          .select({ id: mcpServers.id })
+        const presets = await database
+          .select()
           .from(mcpServers)
           .where(
             and(eq(mcpServers.tenantId, TEAM_TENANT), eq(mcpServers.url, url)),
-          )
-          .limit(1);
-        if (preset) throw new PresetExistsError();
+          );
+        for (const preset of presets)
+          if (await presetBlocksOwnCopy(preset)) throw new PresetExistsError();
         const [mine] = await database
           .select({ id: mcpServers.id })
           .from(mcpServers)
@@ -7630,6 +7677,28 @@ export function createPluginStore(options: PluginStoreOptions) {
       );
       // 每一行的「谁可以给员工」，一次读出；和 `GET /servers/:id/owner-grants` 是同一个答案。
       const ownerGrants = await appAccess.ownerGrantsSettings();
+      // 站点预置本身的账号方式（`siteAccount`）：不让调用人自己那一行顶替。
+      const siteApps = await brokeredAppRowsAt(
+        rows
+          .filter((row) => appOf(row.url) !== null && !isCallersOwnRow(row))
+          .map((row) => row.url),
+        "site",
+      );
+      const siteAccountOf = (
+        row: (typeof rows)[number],
+        entry: CatalogueEntry | null,
+      ): boolean => {
+        if (isCallersOwnRow(row)) return false;
+        try {
+          return siteAccountWith(
+            row,
+            accessFor(row, entry),
+            siteApps.get(row.url),
+          );
+        } catch {
+          return false;
+        }
+      };
 
       return rows.map((row) => {
         // The entry is which app this row instantiates, and since ticket 028 that is a column rather
@@ -7640,6 +7709,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           id: row.id,
           catalogueKey: row.catalogueKey,
           mine: isCallersOwnRow(row),
+          siteAccount: siteAccountOf(row, entry),
           title: row.title,
           logo: row.logo,
           vendor: row.vendor,

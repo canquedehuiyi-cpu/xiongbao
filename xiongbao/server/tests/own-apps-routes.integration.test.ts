@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { MCPMock } from "@copilotkit/aimock/mcp";
 import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { createAuditStore } from "../src/audit";
@@ -569,5 +570,82 @@ describe("own apps: a login method that registers itself", () => {
         .where(eq(credentials.id, credentialId)),
     );
     expect(sealed).toEqual({ tenantId: personA, kind: "mcp_oauth_client" });
+  });
+});
+
+describe("own apps: a custom server that needs a token", () => {
+  /** 要令牌的厂商：没带对令牌一律 401，带对了交给 MCP 替身回答。 */
+  const host = `${suite}-needs-token.vendor.example`;
+  const token = `sk-${suite}-needs-token`;
+  const mock = new MCPMock();
+  mock.addTool({
+    name: "list_entries",
+    description: "list_entries for the test",
+    inputSchema: { type: "object", properties: {} },
+  });
+  let mockUrl = "";
+  let outer: typeof fetch = globalThis.fetch;
+
+  beforeAll(async () => {
+    mockUrl = await mock.start();
+    outer = globalThis.fetch;
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const target = String(input instanceof Request ? input.url : input);
+      if (new URL(target).hostname !== host) return outer(input, init);
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      if (headers.get("authorization") !== `Bearer ${token}`)
+        return new Response(JSON.stringify({ error: "invalid_token" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      return input instanceof Request
+        ? realFetch(new Request(mockUrl, input))
+        : realFetch(mockUrl, init);
+    }) as typeof fetch;
+  });
+
+  afterAll(async () => {
+    globalThis.fetch = outer;
+    await mock.stop?.();
+  });
+
+  type Listed = {
+    server: { id: string; lastError: string | null; tools: { name: string }[] };
+  };
+
+  test("adding answers 200 with the vendor's refusal in lastError; with the token, refresh lists its actions", async () => {
+    // 厂商拒绝（401）不让添加失败：行加上了，原因记在 lastError，没有动作。
+    const added = await answer(
+      await request(personA, "POST", "/servers/custom", {
+        id: `${suite}-needs-token`,
+        title: "Needs token",
+        url: `https://${host}/mcp`,
+      }),
+    );
+    expect(added.status).toBe(200);
+    const server = (added.body as Listed).server;
+    expect(server.id.startsWith("own-")).toBeTrue();
+    expect(server.lastError ?? "").toContain("401");
+    expect(server.tools).toEqual([]);
+
+    // 存上令牌：存令牌时就会再列一次，动作出来、lastError 清掉。
+    const stored = await answer(
+      await request(personA, "POST", `/servers/${server.id}/token`, { token }),
+    );
+    expect(stored.status).toBe(200);
+
+    // 再刷新一次也一样有动作。
+    const refreshed = await answer(
+      await request(personA, "POST", `/servers/${server.id}/refresh`, {}),
+    );
+    expect(refreshed.status).toBe(200);
+    const after = (refreshed.body as Listed).server;
+    expect(after.tools.map((tool) => tool.name)).toEqual(["list_entries"]);
+    expect(after.lastError).toBeNull();
   });
 });

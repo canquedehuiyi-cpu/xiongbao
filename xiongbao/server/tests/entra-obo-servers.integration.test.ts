@@ -1195,7 +1195,7 @@ describe("hardening after re-review", () => {
     // Refused at the address before the scope is even read: a server added by URL is https-only
     // in this product. The scope rule says the same again, and the call is checked again below.
     expect(((await response.json()) as { error: string }).error).toBe(
-      "An MCP server must be reached over https.",
+      "地址要以 https:// 开头。",
     );
     const [row] = await database
       .select({ id: mcpServers.id })

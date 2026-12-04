@@ -69,6 +69,14 @@ export type PluginServer = {
    * The server's verdict for this request; optional for an older server, read as true.
    */
   canConnect?: boolean;
+  /**
+   * A site preset whose calls use the site's own account (a Shared app, or a token the site stored).
+   * Only admins' Bots may use it, so a member may add their own copy beside it（用户 2026-12-04 定）.
+   * The server's verdict; false on a row of one's own, optional for an older server.
+   */
+  siteAccount?: boolean;
+  /** 这一行是哪个目录条目（服务器的 `catalogueKey`）；按地址加的为 null。旧的服务器不答。 */
+  catalogueKey?: string | null;
   title: string;
   logo?: string | null;
   vendor: string;
@@ -368,8 +376,13 @@ export const pluginKeys = {
   page: () => ["plugins", "page"] as const,
   forAgent: (agentId: string) => ["plugins", "for-agent", agentId] as const,
   connections: () => ["plugins", "connections"] as const,
-  composioApps: (query: string) =>
-    ["plugins", "composio", "apps", query] as const,
+  /*
+   * 不在 `["plugins"]` 前缀下：每个插件写操作都失效整个前缀（`invalidatePlugins`），而服务器每读一次目录就
+   * 记一次看的人当天的浏览额度（own-apps 规格 §5.5）。挂在前缀下时，目录页上每按一次「添加」都重下整个目录、
+   * 多扣一次额度。目录行是否已加、是否已连，读的是插件页和连接，不靠重读目录。
+   */
+  directory: () => ["plugin-directory"] as const,
+  composioApps: (query: string) => ["plugin-directory", "apps", query] as const,
   siblings: (serverId: string) => ["plugins", "siblings", serverId] as const,
   accounts: (serverId: string) => ["plugins", "accounts", serverId] as const,
   ownerGrants: (serverId: string) =>
@@ -438,6 +451,8 @@ export function listedRefs(
  * this row, which are the names `plugin_grants` stores, and only without any from the row id itself.
  */
 export function appKeyOf(server: PluginServer): string {
+  // 服务器答的目录键最准：一个人自己加的 `own-…` 行，还没有动作时也认得出是哪个应用。
+  if (server.catalogueKey) return server.catalogueKey;
   // Optional reads: a partial row (a test fixture, a stale cache) must still name itself.
   const ref = server.tools?.[0]?.ref ?? server.withdrawn?.[0]?.ref;
   const slash = ref?.indexOf("/") ?? -1;
@@ -728,8 +743,8 @@ export function composioAppsQueryOptions(
 /**
  * The OAuth clients this deployment holds for server-to-server apps. Administrators only.
  *
- * Under the `plugins` key, so saving or removing one refetches the directory too: an app on such a
- * client appears there only once its client is saved.
+ * Saving or removing one drops the cached directory (`forgetDirectory` in `./mutations`): an app on
+ * such a client appears there only once its client is saved.
  */
 export function deploymentClientsQueryOptions() {
   return queryOptions({

@@ -1,6 +1,7 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { client } from "@/lib/client";
 import {
+  afterServerRemoved,
   type CuratedServerInput,
   type CustomServerInput,
   invalidatePlugins,
@@ -79,6 +80,7 @@ export function removeOwnServerMutationOptions(queryClient: QueryClient) {
         fallback: "这个应用没能删除。",
       });
     },
+    onSuccess: (_data, serverId) => afterServerRemoved(queryClient, serverId),
     onSettled: () => invalidatePlugins(queryClient),
   });
 }

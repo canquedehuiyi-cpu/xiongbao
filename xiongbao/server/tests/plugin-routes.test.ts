@@ -132,6 +132,7 @@ function serverRecord(row: { id: string; url: string }): ServerRecord {
     adminConnectOnly: false,
     catalogueKey: null,
     mine: false,
+    siteAccount: false,
   };
 }
 

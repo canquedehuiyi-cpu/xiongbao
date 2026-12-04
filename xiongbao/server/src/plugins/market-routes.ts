@@ -58,17 +58,17 @@ export function mountMarketRoutes(options: {
     const bots = (await store.botsHere()).filter(
       (bot) => bot.ownerUserId === actor.id && canManage(actor, bot),
     );
+    // 没人加过的目录条目也要用真实值：被关掉自己添加应用的人，市场不能再叫他先添加。
+    const mayGiveOwn = await ownerAppsAllowed(actor.id);
     const [presetsOnly, skills, apps, toolRefs] = await Promise.all([
       Promise.all(bots.map((bot) => store.carriesPresetsOnly(bot.id))),
       // 部署技能与这个人自己的；管理员也只列这两种，别人写的技能不进市场。
       store.listSkills({ id: actor.id, isAdmin: false }),
-      ownerAppsAllowed(actor.id).then((mayGiveOwn) =>
-        store.appFactsForPerson({
-          userId: actor.id,
-          composioConfigured,
-          mayGiveOwn,
-        }),
-      ),
+      store.appFactsForPerson({
+        userId: actor.id,
+        composioConfigured,
+        mayGiveOwn,
+      }),
       store.toolRefsByApp(),
     ]);
 
@@ -223,7 +223,7 @@ export function mountMarketRoutes(options: {
             hasCredential: false,
             granted: false,
             ownerGrants: null,
-            mayGiveOwn: false,
+            mayGiveOwn,
             personal: null,
             shared: null,
             sharedAdmitted: null,

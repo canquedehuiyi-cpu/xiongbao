@@ -76,6 +76,7 @@ import { Route as SettingsConnectionsApps } from "@/routes/_authed/settings/conn
 import { Route as SettingsConnections } from "@/routes/_authed/settings/connections/index";
 import { Route as SettingsKeys } from "@/routes/_authed/settings/connections/keys/index";
 import { Route as SettingsKeysNew } from "@/routes/_authed/settings/connections/keys/new";
+import { Route as SettingsAppsNew } from "@/routes/_authed/settings/connections/apps/new";
 import { Route as SettingsLogins } from "@/routes/_authed/settings/connections/logins";
 import { Route as SettingsSkillDetail } from "@/routes/_authed/settings/connections/skills/$slug";
 import { Route as SettingsSkills } from "@/routes/_authed/settings/connections/skills/index";
@@ -181,6 +182,7 @@ const ROUTES = new Map<string, unknown>([
   ["/settings/connections/apps", SettingsConnectionsApps],
   ["/settings/connections/apps/browse/composio", SettingsAppsBrowseComposio],
   ["/settings/connections/keys", SettingsKeys],
+  ["/settings/connections/apps/new", SettingsAppsNew],
   ["/settings/connections/keys/new", SettingsKeysNew],
   ["/settings/connections/logins", SettingsLogins],
   ["/settings/connections/skills", SettingsSkills],

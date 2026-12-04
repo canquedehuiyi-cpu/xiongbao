@@ -1,9 +1,4 @@
-import {
-  IconApps,
-  IconChevronRight,
-  IconLink,
-  IconPlug,
-} from "@tabler/icons-react";
+import { IconApps, IconChevronRight, IconPlug } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import * as React from "react";
@@ -20,8 +15,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
 import {
   Item,
   ItemActions,
@@ -31,10 +24,7 @@ import {
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { useManagePaths } from "@/lib/manage-paths";
-import { replaceServerTokenMutationOptions } from "@/lib/plugins/mutations";
 import {
-  type AddTarget,
-  addOwnCustomServerMutationOptions,
   addOwnServerMutationOptions,
   ownServers,
   presetServers,
@@ -197,7 +187,7 @@ function OwnAppRows({ addButton }: { addButton: React.ReactNode }) {
               删除 {removing ? zh(removing.title) : ""}？
             </DialogTitle>
             <DialogDescription>
-              你的员工会用不了它的工具。它用的你的账号连接，如果你别的应用没在用，也一起断开。
+              删除以后你的员工用不了它的工具。你为它连的账号，没有别的应用在用的话也会一起断开。
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="mt-4">
@@ -283,7 +273,7 @@ function PresetRows() {
 }
 
 /**
- * 加到「我的应用」：从目录选一个、到平台的应用目录里找，或者按地址加。目录里站点已经预置的条目不再列：那些
+ * 加到「我的应用」：从目录选一个、到平台的应用目录里找，或者去「按地址添加」那一页（`NewCustomAppPage`）。目录里站点已经预置的条目不再列：那些
  * 直接在站点预置里装就行，加自己的一份服务器也会拒绝（409，原话照登）。
  */
 function AddOwnAppDialog({
@@ -298,18 +288,19 @@ function AddOwnAppDialog({
   const queryClient = useQueryClient();
   const plugins = useQuery(pluginsPageQueryOptions());
   const add = useMutation(addOwnServerMutationOptions(queryClient));
-  const [byAddress, setByAddress] = React.useState(false);
 
   const close = (next: boolean) => {
-    if (!next) {
-      setByAddress(false);
-      add.reset();
-    }
+    if (!next) add.reset();
     onOpenChange(next);
   };
 
   const servers = plugins.data?.servers ?? [];
-  const taken = new Set(servers.map(appKeyOf));
+  // 站点用自己账号的预置不算占了：成员装不上它，可以另加自己的一份（用户 2026-12-04 定）。
+  const taken = new Set(
+    servers
+      .filter((server) => server.mine === true || server.siteAccount !== true)
+      .map(appKeyOf),
+  );
   const catalogue = (plugins.data?.catalogue ?? []).filter(
     (entry) => !taken.has(entry.key),
   );
@@ -323,207 +314,87 @@ function AddOwnAppDialog({
     <Dialog onOpenChange={close} open={open}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{byAddress ? "按地址添加" : "添加应用"}</DialogTitle>
+          <DialogTitle>添加应用</DialogTitle>
           <DialogDescription>
             加到「我的应用」里，只有你看得到。添加以后再设置它、装给你的员工。
           </DialogDescription>
         </DialogHeader>
-        {byAddress ? (
-          <CustomAppForm
-            onCancel={() => setByAddress(false)}
-            onDone={() => close(false)}
-            target="own"
-          />
-        ) : (
-          <DialogBody className="mt-4 overflow-y-auto">
-            {add.error ? (
-              <p className="mb-3 text-destructive text-sm" role="alert">
-                {add.error.message}
-              </p>
-            ) : null}
-            <PageRows className="mt-0">
-              {catalogue.map((entry) => {
-                const title = zh(entry.title);
-                return (
-                  <React.Fragment key={entry.key}>
-                    <Item size="sm" variant="muted">
-                      <ItemContent>
-                        <ItemTitle>{title}</ItemTitle>
-                        <ItemDescription>{zh(entry.summary)}</ItemDescription>
-                      </ItemContent>
-                      <ItemActions>
-                        <Button
-                          aria-label={`添加 ${title}`}
-                          disabled={add.isPending}
-                          onClick={() =>
-                            add.mutate(
-                              { key: entry.key, target: "own" },
-                              { onSuccess: () => close(false) },
-                            )
-                          }
-                          size="sm"
-                          type="button"
-                          variant="outline"
-                        >
-                          添加
-                        </Button>
-                      </ItemActions>
-                    </Item>
-                    <Separator />
-                  </React.Fragment>
-                );
-              })}
-              {platform.linked ? (
-                <>
-                  <Item
-                    render={<Link {...paths.brokerDirectory(provider)} />}
-                    size="sm"
-                    variant="muted"
-                  >
+        <DialogBody className="mt-4 overflow-y-auto">
+          {add.error ? (
+            <p className="mb-3 text-destructive text-sm" role="alert">
+              {add.error.message}
+            </p>
+          ) : null}
+          <PageRows className="mt-0">
+            {catalogue.map((entry) => {
+              const title = zh(entry.title);
+              return (
+                <React.Fragment key={entry.key}>
+                  <Item size="sm" variant="muted">
                     <ItemContent>
-                      <ItemTitle>通过平台添加</ItemTitle>
-                      <ItemDescription>
-                        从更多可以连接的应用里找一个，加到你的应用里。
-                      </ItemDescription>
+                      <ItemTitle>{title}</ItemTitle>
+                      <ItemDescription>{zh(entry.summary)}</ItemDescription>
                     </ItemContent>
                     <ItemActions>
-                      <IconChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                      <Button
+                        aria-label={`添加 ${title}`}
+                        disabled={add.isPending}
+                        onClick={() =>
+                          add.mutate(
+                            { key: entry.key, target: "own" },
+                            { onSuccess: () => close(false) },
+                          )
+                        }
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                      >
+                        添加
+                      </Button>
                     </ItemActions>
                   </Item>
                   <Separator />
-                </>
-              ) : null}
-              <Item
-                render={
-                  <button onClick={() => setByAddress(true)} type="button" />
-                }
-                size="sm"
-                variant="muted"
-              >
-                <ItemContent>
-                  <ItemTitle>按地址添加</ItemTitle>
-                  <ItemDescription>
-                    填一个 MCP 服务器的地址。内网和本机的地址加不上。
-                  </ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <IconLink className="size-4 shrink-0 text-muted-foreground" />
-                </ItemActions>
-              </Item>
-            </PageRows>
-          </DialogBody>
-        )}
+                </React.Fragment>
+              );
+            })}
+            {platform.linked ? (
+              <>
+                <Item
+                  render={<Link {...paths.brokerDirectory(provider)} />}
+                  size="sm"
+                  variant="muted"
+                >
+                  <ItemContent>
+                    <ItemTitle>通过平台添加</ItemTitle>
+                    <ItemDescription>
+                      从更多可以连接的应用里找一个，加到你的应用里。
+                    </ItemDescription>
+                  </ItemContent>
+                  <ItemActions>
+                    <IconChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                  </ItemActions>
+                </Item>
+                <Separator />
+              </>
+            ) : null}
+            <Item
+              render={<Link {...paths.newCustomApp("own")} />}
+              size="sm"
+              variant="muted"
+            >
+              <ItemContent>
+                <ItemTitle>按地址添加</ItemTitle>
+                <ItemDescription>
+                  填应用给的连接地址。内网和本机的地址加不上。
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <IconChevronRight className="size-4 shrink-0 text-muted-foreground" />
+              </ItemActions>
+            </Item>
+          </PageRows>
+        </DialogBody>
       </DialogContent>
     </Dialog>
-  );
-}
-
-/**
- * 按地址加一个应用。加给自己时名字只是显示用的，行的编号由服务器起；加成站点预置（只有管理员）时还要一个
- * 英文名字，员工的工具名以它开头。令牌在加好以后写到新的那一行上。
- */
-export function CustomAppForm({
-  target,
-  onCancel,
-  onDone,
-}: {
-  target: AddTarget;
-  onCancel: () => void;
-  onDone: () => void;
-}) {
-  const queryClient = useQueryClient();
-  const add = useMutation(addOwnCustomServerMutationOptions(queryClient));
-  const token = useMutation(replaceServerTokenMutationOptions(queryClient));
-  const [title, setTitle] = React.useState("");
-  const [url, setUrl] = React.useState("");
-  const [name, setName] = React.useState("");
-  const [secret, setSecret] = React.useState("");
-  const error = add.error ?? token.error;
-
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    try {
-      const server = await add.mutateAsync({
-        // 加给自己时服务器只检查这个名字，行的编号它自己起。
-        id: target === "preset" ? name.trim() : "custom",
-        title: title.trim(),
-        url: url.trim(),
-        target,
-      });
-      if (secret.trim()) {
-        await token.mutateAsync({ serverId: server.id, token: secret });
-      }
-      onDone();
-    } catch {
-      // 原话在下面的提示里。
-    }
-  };
-
-  const busy = add.isPending || token.isPending;
-  return (
-    <form className="contents" onSubmit={(event) => void submit(event)}>
-      <DialogBody className="mt-4 overflow-y-auto">
-        {error ? (
-          <p className="mb-3 text-destructive text-sm" role="alert">
-            {error.message}
-          </p>
-        ) : null}
-        <div className="flex flex-col gap-3">
-          <Field>
-            <FieldLabel htmlFor="custom-app-title">名称</FieldLabel>
-            <Input
-              id="custom-app-title"
-              onChange={(event) => setTitle(event.target.value)}
-              required
-              value={title}
-            />
-          </Field>
-          {target === "preset" ? (
-            <Field>
-              <FieldLabel htmlFor="custom-app-name">英文名字</FieldLabel>
-              <Input
-                id="custom-app-name"
-                onChange={(event) => setName(event.target.value)}
-                required
-                value={name}
-              />
-              <FieldDescription>
-                小写字母、数字和连字符。员工的工具名以它开头，加好以后改不了。
-              </FieldDescription>
-            </Field>
-          ) : null}
-          <Field>
-            <FieldLabel htmlFor="custom-app-url">地址</FieldLabel>
-            <Input
-              id="custom-app-url"
-              onChange={(event) => setUrl(event.target.value)}
-              required
-              type="url"
-              value={url}
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="custom-app-token">访问令牌（可选）</FieldLabel>
-            <Input
-              id="custom-app-token"
-              onChange={(event) => setSecret(event.target.value)}
-              type="password"
-              value={secret}
-            />
-            <FieldDescription>
-              服务器要的话才填。保存以后不会再显示。
-            </FieldDescription>
-          </Field>
-        </div>
-      </DialogBody>
-      <DialogFooter className="mt-4">
-        <Button onClick={onCancel} size="sm" type="button" variant="outline">
-          返回
-        </Button>
-        <Button disabled={busy} size="sm" type="submit">
-          添加
-        </Button>
-      </DialogFooter>
-    </form>
   );
 }

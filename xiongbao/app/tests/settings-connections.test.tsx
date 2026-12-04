@@ -533,10 +533,13 @@ test(
     expect(notion.getAttribute("href")).toBe(
       "/settings/connections/apps/team%3Anotion",
     );
-    // 按地址加站点预置的入口在这一节的标题行。
+    // 按地址加站点预置的入口在这一节的标题行，去单独的一页。
     expect(
-      teamView.getByRole("button", { name: "按地址添加站点预置" }),
-    ).toBeTruthy();
+      teamView
+        .getByText("按地址添加站点预置")
+        .closest("a")
+        ?.getAttribute("href"),
+    ).toBe("/settings/connections/apps/new?target=preset");
     expect(teamView.getByTestId("plugin-jira").textContent).toContain("未添加");
     expect(teamView.getByTestId("plugin-directory").textContent).toContain(
       "浏览应用",
@@ -808,11 +811,12 @@ test("应用页：你的账号、团队账号、访问权限；团队版管理�
   expect(
     teamView.getByRole("switch", { name: "为这个部署启用 Notion" }),
   ).toBeTruthy();
+  // 「员工的主人可以把它给自己的员工」不再画：规格 §5.2 起它不拦任何人装预置。
   expect(
-    teamView.getByRole("switch", {
+    teamView.queryByRole("switch", {
       name: "让员工的主人可以把 Notion 给自己的员工",
     }),
-  ).toBeTruthy();
+  ).toBeNull();
   // 团队设置在你的账号、访问权限之后，而且是页面上最后一节：原来管理员页的几节（接入方式、工具、申请…）
   // 都是这一节里的小标题，不在节外另起平级的节（N24）。
   const headings = [...adminPage.querySelectorAll("h2")].map(

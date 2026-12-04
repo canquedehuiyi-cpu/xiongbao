@@ -29,7 +29,7 @@ import {
   SettingsPart,
   SettingsSection,
 } from "@/components/settings/settings-section";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -73,7 +73,6 @@ import {
   registerOAuthClientMutationOptions,
   removePluginServerMutationOptions,
   replaceServerTokenMutationOptions,
-  setOwnerGrantsMutationOptions,
 } from "@/lib/plugins/mutations";
 import {
   type AddTarget,
@@ -89,7 +88,6 @@ import {
   appKeyOf,
   type CatalogueItem,
   connectionsQueryOptions,
-  ownerGrantsQueryOptions,
   type PluginConnection,
   type PluginServer,
   personalConnections,
@@ -354,8 +352,20 @@ export function PluginPage({
    * finds the row; the catalogue entry is then looked up by the row's own app key, never by whatever
    * string happened to be in the address.
    */
-  const server = serverFor(plugins.data?.servers, key);
-  const appKey = server ? appKeyOf(server) : key;
+  const found = serverFor(plugins.data?.servers, key);
+  /*
+   * 用站点账号的预置（`siteAccount`）只给管理员的员工，成员装不上，可以另加自己的一份（用户 2026-12-04 定）：
+   * 他还没有自己那份时，这一节按还没加的目录条目画「我的应用」。加了以后 `serverFor` 先找到他自己的行。
+   */
+  const ownCopy =
+    team &&
+    audience.ready &&
+    !audience.isAdmin &&
+    found !== undefined &&
+    found.mine !== true &&
+    found.siteAccount === true;
+  const server = ownCopy ? undefined : found;
+  const appKey = found ? appKeyOf(found) : key;
   /*
    * 「我的应用」（规格 §5.1、§5.6）：团队版里看的人自己加的这一行，或者还没人加、他可以加给自己的目录条目。
    * 这两种人人都能设置，不只是管理员；站点预置的设置只给管理员。个人版没有这一分。
@@ -369,7 +379,7 @@ export function PluginPage({
   const deploymentName = own ? shortName() : paths.deploymentName;
   const entry = plugins.data?.catalogue.find((item) => item.key === appKey);
   /* The row's own id, for every write against the row once there is one. */
-  const rowId = server?.id ?? key;
+  const rowId = server?.id ?? appKey;
   /*
    * The workspace's crews, for the grant dialog: a crew is a way to say which coworkers, not a holder
    * of anything itself — pressing one ticks its members, and each member gets its own grant.
@@ -494,25 +504,6 @@ export function PluginPage({
     ...refreshPluginServerMutationOptions(queryClient),
     ...report,
   });
-  const ownerGrants = useMutation({
-    ...setOwnerGrantsMutationOptions(queryClient),
-    ...report,
-  });
-  /*
-   * WHO MAY GIVE IT, OFF THE LISTING WHEN IT SAYS AND OFF ITS OWN ROUTE WHEN IT DOES NOT. The listing
-   * carries `ownerGrants` once the plugin session's X7 lands; until then the X3 route answers the
-   * same question, so the switch never draws "off" over an app whose owners can in fact give it.
-   */
-  const ownerGrantsRead = useQuery({
-    ...ownerGrantsQueryOptions(rowId),
-    enabled:
-      server !== undefined &&
-      server.ownerGrants === undefined &&
-      !personal &&
-      !own,
-  });
-  const whoGives: "any" | "admin" =
-    server?.ownerGrants ?? ownerGrantsRead.data?.ownerGrants ?? "admin";
   const navigate = useNavigate();
   const remove = useMutation({
     ...removePluginServerMutationOptions(queryClient),
@@ -1018,6 +1009,24 @@ export function PluginPage({
                 </Button>
               </ItemActions>
             </Item>
+          ) : ownCopy && !entry ? (
+            /* 平台上的应用不按目录键加：去应用目录里加自己的一份。 */
+            <Item size="sm">
+              <ItemContent>
+                <ItemTitle>加到我的应用</ItemTitle>
+                <ItemDescription>
+                  站点的这一份只给管理员的员工用。到应用目录里加你自己的一份，用你自己的账号。
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <Link
+                  className={buttonVariants({ size: "sm", variant: "outline" })}
+                  {...paths.brokerDirectory(provider)}
+                >
+                  去应用目录
+                </Link>
+              </ItemActions>
+            </Item>
           ) : own ? (
             <>
               <Item size="sm">
@@ -1155,48 +1164,9 @@ export function PluginPage({
           ) : null}
 
           {/*
-           * Who may give the app to a Bot. Binary and immediate, so a Switch. Every person's own
-           * account and the built-in Routines start on; a deployment token, a shared account and an
-           * app with no account start off, because a Bot given one of those reaches an account that
-           * is not the asker's. An owner's grant runs on the asker's own account, except on a shared
-           * account, where the grant lets the people who can use the Bot use the team account.
-           * Not in the personal edition, where the owner of every Bot is the one person.
+           * 「员工的主人可以把它给自己的员工」（`owner_grants`）不再画：规格 §5.2 起它不拦任何人装预置，开关只会
+           * 让管理员以为限制住了。服务器的 `GET/PUT /servers/:id/owner-grants` 照规格保留。
            */}
-          {server && !personal && !own && !alwaysOn ? (
-            <>
-              <Separator />
-              <Item size="sm">
-                <ItemContent>
-                  <ItemTitle>员工的主人可以把它给自己的员工</ItemTitle>
-                  <ItemDescription>
-                    {whoGives !== "any"
-                      ? "只有管理员能把它给员工。"
-                      : shared
-                        ? "主人把它给自己的员工后，这些员工就会用团队账号。"
-                        : "每个人可以让自己的员工用它，用的是提问者本人的账号。"}
-                  </ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Switch
-                    aria-label={`让员工的主人可以把 ${title} 给自己的员工`}
-                    checked={whoGives === "any"}
-                    disabled={
-                      ownerGrants.isPending ||
-                      (server.ownerGrants === undefined &&
-                        !ownerGrantsRead.data)
-                    }
-                    onCheckedChange={(next) => {
-                      setError(null);
-                      ownerGrants.mutate({
-                        serverId: rowId,
-                        ownerGrants: next ? "any" : "admin",
-                      });
-                    }}
-                  />
-                </ItemActions>
-              </Item>
-            </>
-          ) : null}
         </PageRows>,
       )}
 

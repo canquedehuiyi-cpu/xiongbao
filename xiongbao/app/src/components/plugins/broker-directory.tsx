@@ -186,6 +186,7 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
       provider,
       servers: plugins.data?.servers,
       connections: connections.data?.connections,
+      mayAddOwnCopy: !personal && !isAdmin,
     });
 
   /*

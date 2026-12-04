@@ -11,16 +11,8 @@ import * as React from "react";
 import { PageEmpty, PageRows } from "@/components/layout/page-shell";
 import { RowMark } from "@/components/layout/row-mark";
 import { DeploymentClientsSection } from "@/components/plugins/deployment-clients";
-import { CustomAppForm } from "@/components/settings/own-apps-section";
 import { SettingsSection } from "@/components/settings/settings-section";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import {
   Item,
   ItemActions,
@@ -54,22 +46,23 @@ const TEAM_ADMIN = { who: "team-admin", edition: "team" } as const;
  * 应用自己的管理页，因为每家要设置的东西不一样（令牌、OAuth 客户端、实例地址、每个工具给哪些员工），一行放不下。
  *
  * 只列站点预置：管理员自己加的应用在「我的应用」里（`OwnAppsSection`）。管理员默认加给自己（规格 §5.3），
- * 加成站点预置要明说：目录条目在它的应用页上按「加成站点预置」，按地址的用这一节标题行的按钮，平台目录里的
+ * 加成站点预置要明说：目录条目在它的应用页上按「加成站点预置」，按地址的用这一节标题行的按钮（去「按地址添加站点预置」那一页），平台目录里的
  * 在目录页上选。
  *
  * 能浏览应用目录时，下面再跟一节部署专属客户端：那些客户端只为目录里的应用而设。
  */
 export function TeamAppsSection() {
   const audience = useSettingsAudience();
-  const [adding, setAdding] = React.useState(false);
+  const paths = useManagePaths();
   return (
     <>
       <SettingsSection
         action={
           <Button
-            onClick={() => setAdding(true)}
+            render={(props) => (
+              <Link {...props} {...paths.newCustomApp("preset")} />
+            )}
             size="sm"
-            type="button"
             variant="outline"
           >
             按地址添加站点预置
@@ -81,21 +74,6 @@ export function TeamAppsSection() {
         title="站点预置"
       >
         <TeamAppsParts />
-        <Dialog onOpenChange={setAdding} open={adding}>
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>按地址添加站点预置</DialogTitle>
-              <DialogDescription>
-                加好以后人人都能装给自己的员工。
-              </DialogDescription>
-            </DialogHeader>
-            <CustomAppForm
-              onCancel={() => setAdding(false)}
-              onDone={() => setAdding(false)}
-              target="preset"
-            />
-          </DialogContent>
-        </Dialog>
       </SettingsSection>
       {shows(TEAM_ADMIN, audience) ? <DeploymentClients /> : null}
     </>

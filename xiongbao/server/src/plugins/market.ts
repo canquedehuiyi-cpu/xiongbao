@@ -11,7 +11,7 @@ import {
   type Unavailable,
   unavailableReason,
 } from "./app-access";
-import { OWNER_APPS_OFF, SHARED_PRESET_ADMIN_ONLY } from "./owner-grants";
+import { OWNER_APPS_OFF } from "./owner-grants";
 import { brokeredProvenance } from "./shared-accounts";
 
 /**
@@ -130,13 +130,15 @@ export function reachesSiteAccount(
  * 这一项对「你」的主按钮（规格 §5.2、§5.6 的规则，与授予的 `ownerGrantRefusal` 同一套），按顺序：
  *
  * 1. 技能：装。
- * 2. 目录里的条目，站点没有预置、你也没加（`absent`）：谁都是先添加（`add-first`），加到「我的应用」。
- * 3. 应用还缺东西（密钥、登录方式、broker 没配好、读不出怎么连）：装上也用不了，写原因。
- * 4. 管理员：一律装（整个应用）。
- * 5. 管理员对你关掉了「自己添加、自己装」（`ownerApps`）：装不了，写原话。
- * 6. 用站点账号的预置（共用账号，或站点存的令牌）：只给管理员的员工，写规定原话。
- * 7. 个人账号还没连（或要重连）的：先去连。
- * 8. 其余：你自己装（`give`，只给只读动作）。
+ * 2. 管理员对你关掉了「自己添加、自己装」（`ownerApps`）、又不是站点预置的：先添加也走不通，写原话。
+ * 3. 目录里的条目，站点没有预置、你也没加（`absent`）：先添加（`add-first`），加到「我的应用」。
+ * 4. 应用还缺东西（密钥、登录方式、broker 没配好、读不出怎么连）：装上也用不了，写原因。
+ * 5. 管理员：一律装（整个应用）。
+ * 6. 管理员对你关掉了 `ownerApps`（站点预置也一样）：装不了，写原话。
+ * 7. 用站点账号的预置（共用账号，或站点存的令牌）：只给管理员的员工，成员先添加自己的一份（`add-first`，
+ *    用户 2026-12-04 定）；加了以后这一项按他自己那份（`own`）读。
+ * 8. 个人账号还没连（或要重连）的：先去连。
+ * 9. 其余：你自己装（`give`，只给只读动作）。
  *
  * 不再有「请管理员先配好」：预置人人能装，自己的应用本来就能装（规格 §5.2）。`owner_grants` 和上架都不再参与。
  */
@@ -144,14 +146,18 @@ export function marketActionOf(input: MarketInput): MarketAction {
   if (input.kind === "skill") return { kind: "install", via: "skill" };
   const { facts, holder } = input;
   const reason = unavailableReason(facts);
+  // 管理员关掉了他自己添加应用：先添加也走不通，直接说原因。
+  if (!input.isAdmin && !facts.mayGiveOwn && holder !== "preset")
+    return { kind: "unavailable", reason: OWNER_APPS_OFF };
   if (reason === "absent" || holder === "absent")
     return { kind: "add-first", appKey: input.appKey };
   if (reason !== null)
     return { kind: "unavailable", reason: unavailableFor(reason, holder) };
   if (input.isAdmin) return { kind: "install", via: "admin" };
   if (!facts.mayGiveOwn) return { kind: "unavailable", reason: OWNER_APPS_OFF };
+  // 用站点账号的预置成员装不上，可以另加自己的一份（用户 2026-12-04 定），用他自己的账号。
   if (reachesSiteAccount(facts, holder))
-    return { kind: "unavailable", reason: SHARED_PRESET_ADMIN_ONLY };
+    return { kind: "add-first", appKey: input.appKey };
   if (accountOf(facts) === "personal" && !facts.personal?.usable)
     return { kind: "connect-first", appKey: input.appKey };
   return { kind: "install", via: "give" };

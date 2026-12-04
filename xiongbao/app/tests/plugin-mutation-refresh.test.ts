@@ -421,6 +421,8 @@ test("asking an app what it wants refetches nothing, because it writes nothing",
 const NOT_A_MUTATION_FACTORY: Record<string, string> = {
   invalidatePlugins:
     "The refetch itself — the thing every case above asserts was asked for, not a press.",
+  afterServerRemoved:
+    "A cache edit the removal factories call from `onSuccess`: it marks the directory row, writes nothing to the server, and the factories that call it still refetch on settle.",
   grantPlugin:
     "The bare write, for a caller granting a batch and refreshing once at the end. It carries no refetch on purpose, and the mutation that wraps it is covered above.",
   accountModePreview:

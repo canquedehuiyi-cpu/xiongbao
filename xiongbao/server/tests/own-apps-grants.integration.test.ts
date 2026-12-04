@@ -168,6 +168,15 @@ const grantsOn = (bot: string) =>
       .sort(),
   );
 
+/** 这些编号里库里有的行。 */
+const serverIds = async (ids: string[]) =>
+  (
+    await database
+      .select({ id: mcpServers.id })
+      .from(mcpServers)
+      .where(inArray(mcpServers.id, ids))
+  ).map((row) => row.id);
+
 /** 这一组的每一条授予和每一行应用，比较请求前后。 */
 async function everything() {
   const rows = async (query: ReturnType<typeof sql>) =>
@@ -328,6 +337,13 @@ afterAll(async () => {
             inArray(mcpTools.tenantId, [...members, admin, former]),
           ),
         );
+      // 团队行的令牌记在目录键名下（不是行编号），按行上的 `credential_id` 一起删，不留在共享库里。
+      const teamSecrets = (
+        await database
+          .select({ id: mcpServers.credentialId })
+          .from(mcpServers)
+          .where(inArray(mcpServers.id, teamRows))
+      ).flatMap((row) => (row.id ? [row.id] : []));
       await database
         .delete(mcpServers)
         .where(
@@ -346,6 +362,9 @@ afterAll(async () => {
               eq(credentials.tenantId, "team"),
               inArray(credentials.provider, teamRows),
             ),
+            ...(teamSecrets.length
+              ? [inArray(credentials.id, teamSecrets)]
+              : []),
           ),
         );
       await removePeople(database, members);
@@ -692,6 +711,123 @@ describe("grants are keyed by catalogue key", () => {
     reached.length = 0;
     expect((await callAs(admin, botAdmin, ref)).isError).toBe(false);
     expect(reached.map((call) => call.token)).toEqual([`sk-${suite}-team`]);
+  });
+});
+
+describe("a member's own copy beside a preset", () => {
+  /** 预置存的是站点令牌：成员装不上，就另加自己的一份（用户 2026-12-04 定）。 */
+  test("over a preset on the site's token, a member adds their own copy and their Bot calls with their own token", async () => {
+    const botB = botOf(personB);
+    const ref = `${sharedKey}/web_search`;
+    // 站点令牌的预置在（上一节加的；单独跑这一条时在这里补上）。
+    if (!(await asPlatform(() => serverIds([`team:${sharedKey}`]))).length) {
+      expect(
+        (
+          await request(admin, "POST", "/servers", {
+            key: sharedKey,
+            target: "preset",
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await request(admin, "POST", `/servers/team:${sharedKey}/token`, {
+            token: `sk-${suite}-team`,
+          })
+        ).status,
+      ).toBe(200);
+    }
+
+    // 市场：B 还没有自己的一份，这一项是「先添加」，不是「只给管理员的员工用」。
+    const market = (await (
+      await request(personB, "GET", "/market")
+    ).json()) as {
+      items: { ref: string; action: unknown }[];
+    };
+    expect(market.items.find((item) => item.ref === sharedKey)?.action).toEqual(
+      { kind: "add-first", appKey: sharedKey },
+    );
+
+    // 列表上这一行标着用站点账号，页面据此让成员加自己的一份。
+    const listed = (await (await request(personB, "GET", "")).json()) as {
+      servers: { id: string; siteAccount: boolean }[];
+    };
+    expect(
+      listed.servers.find((server) => server.id === `team:${sharedKey}`)
+        ?.siteAccount,
+    ).toBeTrue();
+
+    // 加自己的一份：不再 409，写的是 B 名下的 own- 行。
+    const added = await answer(
+      await request(personB, "POST", "/servers", { key: sharedKey }),
+    );
+    expect(added.status).toBe(200);
+    const ownId = (added.body as { server: { id: string } }).server.id;
+    expect(ownId.startsWith("own-")).toBeTrue();
+    expect(
+      (
+        await request(personB, "POST", `/servers/${ownId}/token`, {
+          token: `sk-${suite}-b`,
+        })
+      ).status,
+    ).toBe(200);
+    await asPlatform(() =>
+      database.insert(mcpTools).values({
+        serverId: ownId,
+        tenantId: personB,
+        name: "web_search",
+        description: "B's search.",
+        effect: "read",
+      }),
+    );
+
+    // B 自己装给自己的员工，调用走 B 自己的令牌，站点令牌不出站。
+    await asPlatform(() =>
+      database.delete(pluginGrants).where(eq(pluginGrants.agentId, botB)),
+    );
+    expect(
+      (
+        await request(personB, "POST", "/grants", {
+          kind: "mcp",
+          ref,
+          agentId: botB,
+        })
+      ).status,
+    ).toBe(200);
+    reached.length = 0;
+    expect((await callAs(personB, botB, ref)).isError).toBe(false);
+    expect(reached.map((call) => call.token)).toEqual([`sk-${suite}-b`]);
+
+    // 加了以后市场按他自己那份读：能装。
+    const after = (await (await request(personB, "GET", "/market")).json()) as {
+      items: { ref: string; action: { kind: string } }[];
+    };
+    expect(
+      after.items.find((item) => item.ref === sharedKey)?.action.kind,
+    ).toBe("install");
+  });
+
+  test("over a preset anyone can install, adding one's own copy is still 409 with the sentence", async () => {
+    const key = "deepwiki";
+    const before = await asPlatform(() => serverIds([`team:${key}`]));
+    if (!before.length)
+      expect(
+        (await request(admin, "POST", "/servers", { key, target: "preset" }))
+          .status,
+      ).toBe(200);
+    try {
+      expect(
+        await answer(await request(personB, "POST", "/servers", { key })),
+      ).toEqual({
+        status: 409,
+        body: { error: "站点已经提供了这个应用，直接装给员工就行。" },
+      });
+    } finally {
+      if (!before.length)
+        await asPlatform(() =>
+          database.delete(mcpServers).where(eq(mcpServers.id, `team:${key}`)),
+        );
+    }
   });
 });
 

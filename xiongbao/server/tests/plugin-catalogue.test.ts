@@ -369,9 +369,9 @@ describe("a URL an administrator typed", () => {
     // The cloud metadata endpoint, which is the reason this check exists.
     expect(
       customUrlRefusal("https://169.254.169.254/latest/meta-data/"),
-    ).toContain("hostname");
-    expect(customUrlRefusal("https://127.0.0.1/mcp")).toContain("hostname");
-    expect(customUrlRefusal("https://[::1]/mcp")).toContain("hostname");
+    ).toContain("域名");
+    expect(customUrlRefusal("https://127.0.0.1/mcp")).toContain("域名");
+    expect(customUrlRefusal("https://[::1]/mcp")).toContain("域名");
   });
 
   test("names that only resolve inside the network are refused", () => {
@@ -542,7 +542,7 @@ describe("a URL an administrator typed", () => {
   });
 
   test("nonsense is refused rather than thrown", () => {
-    expect(customUrlRefusal("not a url")).toBe("That is not a URL.");
+    expect(customUrlRefusal("not a url")).toBe("这不是一个网址。");
   });
 });
 

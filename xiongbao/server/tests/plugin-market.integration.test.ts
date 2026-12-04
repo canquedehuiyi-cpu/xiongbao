@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { MarketItem, MarketPage } from "@xiongbao/shared/plugin-market";
 import { eq, inArray } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
+import * as controls from "../src/admin/controls";
 import { createAuditStore } from "../src/audit";
 import { createAdminScope } from "../src/auth/admin-scope";
 import { type AppVariables, createRoleRepository } from "../src/auth/guards";
@@ -145,6 +146,25 @@ function itemOf(page: MarketPage, ref: string): MarketItem {
   const found = page.items.find((item) => item.ref === ref);
   if (!found) throw new Error(`no market item ${ref}`);
   return found;
+}
+
+/**
+ * 还没人加的目录条目（第一个）：站点没有预置、看的人也没加。用站点账号的预置对成员也是「先添加」，所以按
+ * 「库里有没有这个应用」挑，不按动作挑。
+ */
+async function firstAbsent(
+  app: ReturnType<typeof routesAs>,
+  page: MarketPage,
+): Promise<MarketItem | undefined> {
+  const listed = (await (await send(app, "")).json()) as {
+    servers: { id: string; catalogueKey: string | null }[];
+  };
+  const present = new Set(
+    listed.servers.map((server) => server.catalogueKey ?? server.id),
+  );
+  return page.items.find(
+    (item) => item.action.kind === "add-first" && !present.has(item.ref),
+  );
 }
 
 /** 一项在一位员工身上的那一格。 */
@@ -370,7 +390,7 @@ describe("GET /market", () => {
     expect(itemOf(await marketOf(asBob()), bobSkill).category).toBe("my-skill");
   });
 
-  test("a preset installs for a member; a shared-account preset is unavailable for a member and an install for an admin", async () => {
+  test("a preset installs for a member; a shared-account preset is add-first for a member and an install for an admin", async () => {
     const page = await marketOf(asAlice());
     expect(itemOf(page, listedApp)).toMatchObject({
       tab: "plugins",
@@ -382,10 +402,8 @@ describe("GET /market", () => {
     expect(itemOf(page, teamApp)).toMatchObject({
       tab: "connectors",
       category: "team",
-      action: {
-        kind: "unavailable",
-        reason: "这个应用用的是站点的共用账号，只给管理员的员工用。",
-      },
+      // 成员装不上站点的共用账号，先加自己的一份（用户 2026-12-04 定）。
+      action: { kind: "add-first", appKey: teamApp },
       status: "未安装",
     });
 
@@ -420,10 +438,9 @@ describe("GET /market", () => {
       `${listedApp}/${toolName}`,
     ]);
     expect(itemOf(page, teamSkill).toolRefs).toEqual([]);
-    for (const entry of page.items.filter(
-      (one) => one.action.kind === "add-first",
-    ))
-      expect(entry.toolRefs).toEqual([]);
+    const absent = await firstAbsent(asAlice(), page);
+    expect(absent).toBeDefined();
+    expect(absent?.toolRefs).toEqual([]);
   });
 
   test("a skill granted to A reads as installed on A", async () => {
@@ -471,7 +488,7 @@ describe("GET /market", () => {
 
   test("a catalogue entry nobody added is add-first for a member and an admin", async () => {
     const page = await marketOf(asAlice());
-    const absent = page.items.find((item) => item.action.kind === "add-first");
+    const absent = await firstAbsent(asAlice(), page);
     expect(absent).toBeDefined();
     expect(absent?.action).toEqual({
       kind: "add-first",
@@ -485,6 +502,39 @@ describe("GET /market", () => {
     expect(itemOf(admins, absent?.ref ?? "").action).toEqual({
       kind: "add-first",
       appKey: absent?.ref ?? "",
+    });
+  });
+
+  test("with ownerApps closed, a catalogue entry nobody added tells the member why", async () => {
+    // 开着：先添加。
+    const open = await marketOf(asAlice());
+    const absent = await firstAbsent(asAlice(), open);
+    expect(absent).toBeDefined();
+    const ref = absent?.ref ?? "";
+
+    const real = controls.enterpriseControls();
+    const spy = spyOn(controls, "enterpriseControls").mockReturnValue({
+      ...real,
+      capabilityFor: async (userId: string, capability: string) =>
+        !(userId === alice && capability === "ownerApps"),
+    } as never);
+    try {
+      // 关掉：同一项不再叫他先添加，写管理员关掉的原话。
+      expect(itemOf(await marketOf(asAlice()), ref).action).toEqual({
+        kind: "unavailable",
+        reason: "管理员关掉了你自己添加和安装应用。",
+      });
+      // 只关了甲：管理员照旧先添加。
+      expect(itemOf(await marketOf(asAdmin()), ref).action).toEqual({
+        kind: "add-first",
+        appKey: ref,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(itemOf(await marketOf(asAlice()), ref).action).toEqual({
+      kind: "add-first",
+      appKey: ref,
     });
   });
 

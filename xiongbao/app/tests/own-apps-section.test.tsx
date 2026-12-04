@@ -23,6 +23,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { NewCustomAppPage } from "@/components/settings/new-custom-app-page";
 import { OwnAppsSection } from "@/components/settings/own-apps-section";
 import { authKeys } from "@/lib/auth/queries";
 import type { PluginServer, PluginsPage } from "@/lib/plugins/queries";
@@ -83,11 +84,14 @@ let page: PluginsPage;
 let requests: { method: string; path: string; body: unknown }[] = [];
 /** 下一次写请求的答复；null 时照常成功。 */
 let nextWrite: { status: number; error: string } | null = null;
+/** 存令牌还要失败几次。 */
+let tokenFailures = 0;
 const originalFetch = global.fetch;
 
 beforeEach(() => {
   requests = [];
   nextWrite = null;
+  tokenFailures = 0;
   page = {
     catalogue: [
       {
@@ -132,6 +136,10 @@ beforeEach(() => {
         });
         if (nextWrite)
           return json({ error: nextWrite.error }, nextWrite.status);
+        if (path.endsWith("/token") && tokenFailures > 0) {
+          tokenFailures -= 1;
+          return json({ error: "令牌没存上。" }, 500);
+        }
         if (method === "DELETE") {
           page = {
             ...page,
@@ -158,7 +166,10 @@ afterEach(() => {
   global.fetch = originalFetch;
 });
 
-function renderAsMember() {
+function renderAsMember(
+  at = "/settings/connections/apps/",
+  target: "own" | "preset" = "own",
+) {
   const rootRoute = createRootRoute({ component: Outlet });
   const list = createRoute({
     path: "/settings/connections/apps/",
@@ -170,11 +181,14 @@ function renderAsMember() {
     getParentRoute: () => rootRoute,
     component: () => null,
   });
+  const add = createRoute({
+    path: "/settings/connections/apps/new",
+    getParentRoute: () => rootRoute,
+    component: () => <NewCustomAppPage target={target} />,
+  });
   const router = createRouter({
-    routeTree: rootRoute.addChildren([list, app]),
-    history: createMemoryHistory({
-      initialEntries: ["/settings/connections/apps/"],
-    }),
+    routeTree: rootRoute.addChildren([list, app, add]),
+    history: createMemoryHistory({ initialEntries: [at] }),
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -231,9 +245,28 @@ test("a member sees 我的应用 and 站点预置 and can open the add dialog", 
   // 从目录：站点已经提供了的不再列，自己加过的也不列。
   expect(within(dialog).getByText("Linear")).toBeTruthy();
   expect(within(dialog).queryByText("Cloudflare 文档")).toBeNull();
+  // 按地址添加是单独一页，不在对话框里填。
   expect(
-    within(dialog).getByRole("button", { name: /^按地址添加/ }),
-  ).toBeTruthy();
+    within(dialog)
+      .getByRole("link", { name: /^按地址添加/ })
+      .getAttribute("href"),
+  ).toBe("/settings/connections/apps/new");
+});
+
+test("a preset on the site's own account does not keep its entry out of the add dialog", async () => {
+  // 用户 2026-12-04 定：成员装不上用站点账号的预置，可以另加自己的一份。
+  page = {
+    ...page,
+    servers: [
+      own,
+      { ...preset, catalogueKey: "cloudflare-docs", siteAccount: true },
+    ],
+  };
+  const view = renderAsMember();
+  const mine = await sectionOf(view, "own-apps", "我的应用");
+  fireEvent.click(within(mine).getByRole("button", { name: "添加应用" }));
+  const dialog = await view.findByRole("dialog");
+  expect(within(dialog).getByText("Cloudflare 文档")).toBeTruthy();
 });
 
 test("a member adds a catalogue entry to their own apps", async () => {
@@ -251,19 +284,22 @@ test("a member adds a catalogue entry to their own apps", async () => {
   });
 });
 
-test("a member adds an app by its address", async () => {
-  const view = renderAsMember();
-  const mine = await sectionOf(view, "own-apps", "我的应用");
-  fireEvent.click(within(mine).getByRole("button", { name: "添加应用" }));
-  const dialog = await view.findByRole("dialog");
-  fireEvent.click(within(dialog).getByRole("button", { name: /^按地址添加/ }));
-  fireEvent.change(within(dialog).getByLabelText("名称"), {
+test("a member adds an app by its address on its own page, then goes back to the list", async () => {
+  const view = renderAsMember("/settings/connections/apps/new");
+  expect((await view.findByRole("heading", { level: 1 })).textContent).toBe(
+    "按地址添加",
+  );
+  // 取消是回列表的链接（按钮的样子）。
+  expect(view.getByText("取消").closest("a")?.getAttribute("href")).toBe(
+    "/settings/connections/apps#own-apps",
+  );
+  fireEvent.change(view.getByLabelText("名称"), {
     target: { value: "我的服务" },
   });
-  fireEvent.change(within(dialog).getByLabelText("地址"), {
+  fireEvent.change(view.getByLabelText("地址"), {
     target: { value: "https://mcp.example.com/mcp" },
   });
-  fireEvent.click(within(dialog).getByRole("button", { name: "添加" }));
+  fireEvent.click(view.getByRole("button", { name: "添加" }));
 
   await waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0]?.path).toBe("/api/plugins/servers/custom");
@@ -272,6 +308,62 @@ test("a member adds an app by its address", async () => {
     url: "https://mcp.example.com/mcp",
     target: "own",
   });
+  // 加好回到列表。
+  await sectionOf(view, "own-apps", "我的应用");
+});
+
+test("an admin adding a preset by its address names it and goes back to the presets", async () => {
+  const view = renderAsMember("/settings/connections/apps/new", "preset");
+  expect((await view.findByRole("heading", { level: 1 })).textContent).toBe(
+    "按地址添加站点预置",
+  );
+  expect(view.getByText("取消").closest("a")?.getAttribute("href")).toBe(
+    "/settings/connections/apps#team-apps",
+  );
+  fireEvent.change(view.getByLabelText("名称"), {
+    target: { value: "账本" },
+  });
+  fireEvent.change(view.getByLabelText("英文名字"), {
+    target: { value: "ledger" },
+  });
+  fireEvent.change(view.getByLabelText("地址"), {
+    target: { value: "https://ledger.example.com/mcp" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "添加" }));
+
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0]?.body).toEqual({
+    id: "ledger",
+    title: "账本",
+    url: "https://ledger.example.com/mcp",
+    target: "preset",
+  });
+});
+
+test("when the token is not stored, trying again only stores the token", async () => {
+  tokenFailures = 1;
+  const view = renderAsMember("/settings/connections/apps/new");
+  fireEvent.change(await view.findByLabelText("名称"), {
+    target: { value: "我的服务" },
+  });
+  fireEvent.change(view.getByLabelText("地址"), {
+    target: { value: "https://mcp.example.com/mcp" },
+  });
+  fireEvent.change(view.getByLabelText("访问令牌（可选）"), {
+    target: { value: "sk-mine" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "添加" }));
+  expect((await view.findByRole("alert")).textContent).toBe(
+    "应用已经加上了，令牌没存上。再按一次「添加」只补令牌。",
+  );
+
+  fireEvent.click(view.getByRole("button", { name: "添加" }));
+  await sectionOf(view, "own-apps", "我的应用");
+  expect(requests.map(({ path }) => path)).toEqual([
+    "/api/plugins/servers/custom",
+    `/api/plugins/servers/${OWN_ID}/token`,
+    `/api/plugins/servers/${OWN_ID}/token`,
+  ]);
 });
 
 test("a member removes their own app", async () => {

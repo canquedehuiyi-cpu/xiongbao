@@ -164,24 +164,61 @@ describe("marketActionOf", () => {
     ).toEqual({ kind: "add-first", appKey: "parallel" });
   });
 
-  test("a shared-account preset is unavailable for a member with the sentence", () => {
-    expect(marketActionOf(app(sharedBroker))).toEqual({
+  test("with ownerApps closed, a member is told so instead of adding first", () => {
+    // 被关掉自己添加应用的人，先添加也走不通，目录条目直接写原话；管理员照旧先添加。
+    const absent = {
+      provider: "catalogue" as const,
+      present: false,
+      catalogueAuth: { kind: "none" as const },
+      mayGiveOwn: false,
+    };
+    expect(
+      marketActionOf(app(absent, { holder: "absent", appKey: "parallel" })),
+    ).toEqual({
       kind: "unavailable",
-      reason: "这个应用用的是站点的共用账号，只给管理员的员工用。",
+      reason: "管理员关掉了你自己添加和安装应用。",
     });
-    // 站点存了令牌的预置也是站点的账号。
     expect(
       marketActionOf(
-        app({
-          provider: "catalogue",
-          catalogueAuth: { kind: "deployment-bearer" },
-          hasCredential: true,
-        }),
+        app(absent, { holder: "absent", appKey: "parallel", isAdmin: true }),
+      ),
+    ).toEqual({ kind: "add-first", appKey: "parallel" });
+    // 他以前加过、还缺令牌的应用也一样。
+    expect(
+      marketActionOf(
+        app(
+          {
+            provider: "catalogue",
+            catalogueAuth: { kind: "deployment-bearer" },
+            mayGiveOwn: false,
+          },
+          { holder: "own" },
+        ),
       ),
     ).toEqual({
       kind: "unavailable",
-      reason: "这个应用用的是站点的共用账号，只给管理员的员工用。",
+      reason: "管理员关掉了你自己添加和安装应用。",
     });
+  });
+
+  test("a preset on the site's account is add-first for a member: they add their own copy", () => {
+    // 用户 2026-12-04 定：成员装不上用站点账号的预置，就先加自己的一份。
+    expect(
+      marketActionOf(app(sharedBroker, { appKey: "composio-desk" })),
+    ).toEqual({ kind: "add-first", appKey: "composio-desk" });
+    // 站点存了令牌的预置也是站点的账号。
+    expect(
+      marketActionOf(
+        app(
+          {
+            provider: "catalogue",
+            catalogueAuth: { kind: "deployment-bearer" },
+            hasCredential: true,
+          },
+          { appKey: "notion" },
+        ),
+      ),
+    ).toEqual({ kind: "add-first", appKey: "notion" });
     // 管理员装给自己的员工。
     expect(marketActionOf(app(sharedBroker, { isAdmin: true }))).toEqual({
       kind: "install",
@@ -312,7 +349,6 @@ describe("marketActionOf", () => {
         catalogueAuth: { kind: "deployment-bearer" },
         hasCredential: false,
       }),
-      app(sharedBroker),
       app({ mayGiveOwn: false }),
     ].map((input) => {
       const action = marketActionOf(input);
