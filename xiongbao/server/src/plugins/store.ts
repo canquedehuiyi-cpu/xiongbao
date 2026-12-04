@@ -167,7 +167,7 @@ import {
   ownerStillGives,
   SHARED_PRESET_ADMIN_ONLY,
 } from "./owner-grants";
-import { ownerIsAdmin } from "./owner-is-admin";
+import { botMayUseSiteAccount, ownerIsAdmin } from "./owner-is-admin";
 import { shareTargetOf } from "./share-target";
 import {
   type AccountMode,
@@ -4299,6 +4299,32 @@ export function createPluginStore(options: PluginStoreOptions) {
     return { row, entry, access: accessFor(row, entry) };
   }
 
+  /**
+   * 调用这一行会不会带上站点名下的凭据，也就是用站点运营者的账号做事（规格 §5.2，协调者裁定）。授予
+   * （{@link grantableApp}）和调用（`callTool`）问的是这同一个判断：
+   *
+   * - 经 broker 的应用：账号方式是共用一个账号（`account_mode = shared`），而且不是不需要认证的应用。
+   *   和 `connectionTokenFor` 发出团队账号的条件相同。
+   * - 用部署令牌的行（目录里的部署令牌条目、按地址加的服务器）：这一行存了令牌，而且不是调用人自己的
+   *   本人行。本人行的令牌是他自己的。
+   * - 其余（每人自己的登录、自己的 Entra 登录、内置应用和不需要凭据的条目）：不是。
+   */
+  async function reachesSiteAccount(
+    row: { tenantId: string; credentialId: string | null },
+    access: ServerAccess,
+  ): Promise<boolean> {
+    if (access.credential === "brokered") {
+      if (!access.toolkit) return false;
+      const app = await brokeredAppRow(access.toolkit);
+      return (
+        app?.accountMode === "shared" && schemeKind(app.authScheme) !== "none"
+      );
+    }
+    if (access.credential === "deployment-token")
+      return row.credentialId !== null && !isCallersOwnRow(row);
+    return false;
+  }
+
   /** What a row that answers for an app is asked for: which row it is, and how the app connects. */
   type BrokeredAppRow = {
     id: string;
@@ -4620,30 +4646,35 @@ export function createPluginStore(options: PluginStoreOptions) {
 
     /**
      * 授予要问的那三件事（`./owner-grants` 的 `ownerGrantRefusal`）：应答这个地址的那一行是不是调用人自己的、
-     * 是不是站点预置、调用是不是进站点的共用账号。读不到为 null。和调用同一个读法（`serverRowAt`），所以同一个
-     * 目录键在主人这里应答的是他自己的行。
+     * 是不是站点预置、调用会不会用站点的账号（{@link reachesSiteAccount}，和 `callTool` 同一个判断）。读不到、
+     * 或这一行连不上（目录条目已不在）为 null。和调用同一个读法（`serverRowAt`），所以同一个目录键在主人这里
+     * 应答的是他自己的行。
      */
     async grantableApp(serverId: string): Promise<GivenApp | null> {
-      const row = await serverRowAt(serverId);
-      if (!row) return null;
-      let sharedAccount = false;
-      const toolkit = appOf(row.url);
-      if (toolkit) {
-        const app = await brokeredAppRow(toolkit);
-        sharedAccount =
-          app?.accountMode === "shared" &&
-          schemeKind(app.authScheme) !== "none";
+      const found = await serverRowAt(serverId);
+      if (!found) return null;
+      let resolved: ReturnType<typeof resolvedRow>;
+      try {
+        resolved = resolvedRow(found);
+      } catch {
+        return null;
       }
+      const { row, access } = resolved;
       return {
         own: isCallersOwnRow(row),
         preset: row.tenantId === TEAM_TENANT,
-        sharedAccount,
+        siteAccount: await reachesSiteAccount(row, access),
       };
     },
 
     /** 这个人此刻是不是管理员，按 `user_roles`（`./owner-is-admin`）。 */
     personIsAdmin(userId: string): Promise<boolean> {
       return ownerIsAdmin(database, userId);
+    },
+
+    /** 这位员工能不能用站点的账号：主人此刻是管理员，或没有主人（`./owner-is-admin`）。 */
+    botMayUseSiteAccount(botId: string): Promise<boolean> {
+      return botMayUseSiteAccount(database, botId);
     },
 
     /**
@@ -12139,6 +12170,31 @@ export function createPluginStore(options: PluginStoreOptions) {
             Object.entries(input.args).filter(([key]) => key !== accountArg),
           )
         : input.args;
+      /*
+       * 站点的账号只给管理员的员工用（规格 §5.2，协调者裁定）：调用会带站点名下的凭据（共用账号，或团队行
+       * 存的令牌，{@link reachesSiteAccount}）时，调用这一刻员工的主人在 `user_roles` 里是管理员，或者员工
+       * 没有主人（站点自己的），才往下判。不是的（普通成员的员工、主人已被降级的员工）直接拒绝，不再走共用
+       * 批准：在互不认识的人之间，批准过的受众也不该驾驶站点运营者的账号。已经装上的授予不删，只是调用时拒绝。
+       */
+      if (
+        (await reachesSiteAccount(row, access)) &&
+        !(await botMayUseSiteAccount(database, input.botId))
+      ) {
+        await recordAuditEvent(auditStore, {
+          eventType: "mcp.call_rejected",
+          targetType: "mcp_tool",
+          targetId: input.ref,
+          ...(input.initiator ? { initiator: input.initiator } : {}),
+          payload: {
+            actor: auditActor,
+            bot: input.botId,
+            server: serverId,
+            tool: toolName,
+            refusal: "site_account_not_admins_bot",
+          },
+        });
+        throw new PluginRefusedError(SHARED_PRESET_ADMIN_ONLY, null);
+      }
       let pinned: PinnedAccount | null = null;
       let sharedApp = false;
       /** Shared 应用的应答行：批准是关于应用的事实，按它问，不按授予恰好经过的那一行。 */
@@ -12174,33 +12230,6 @@ export function createPluginStore(options: PluginStoreOptions) {
           app?.accountMode === "shared" &&
           schemeKind(app.authScheme) !== "none";
         if (sharedApp && app) sharedAppId = app.id;
-        /*
-         * 共用账号只给管理员的员工用（规格 §5.2）：调用这一刻，员工的主人在 `user_roles` 里是管理员才往下判。
-         * 不是的（普通成员的员工、没有主人的员工、主人已被降级的员工）直接拒绝，不再走共用批准：在互不认识
-         * 的人之间，批准过的受众也不该驾驶站点运营者的账号。已经装上的授予不删，只是调用时拒绝。
-         */
-        const botOwner = sharedApp
-          ? await ownerTenantOfBot(database, input.botId)
-          : null;
-        if (
-          sharedApp &&
-          !(botOwner && (await ownerIsAdmin(database, botOwner)))
-        ) {
-          await recordAuditEvent(auditStore, {
-            eventType: "mcp.call_rejected",
-            targetType: "mcp_tool",
-            targetId: input.ref,
-            ...(input.initiator ? { initiator: input.initiator } : {}),
-            payload: {
-              actor: auditActor,
-              bot: input.botId,
-              server: serverId,
-              tool: toolName,
-              refusal: "shared_account_not_admins_bot",
-            },
-          });
-          throw new PluginRefusedError(SHARED_PRESET_ADMIN_ONLY, null);
-        }
         if (sharedApp) {
           // Shared 应用只有一个团队账号，没有可选的。
           if (names)

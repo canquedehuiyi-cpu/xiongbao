@@ -25,7 +25,6 @@ import {
 import { sharedUseApprovals } from "../src/db/schema/shared-use";
 import type { ComposioBroker } from "../src/plugins/broker";
 import {
-  givenAppOf,
   ownerGrantRefusal,
   ownerStillGives,
 } from "../src/plugins/owner-grants";
@@ -342,12 +341,14 @@ describe("switching the account mode", () => {
     );
     expect(inspected).not.toBeNull();
     expect(
-      await runAsTenant(OWNER, () =>
+      await runAsTenant(OWNER, async () =>
         ownerGrantRefusal(
           plugins,
           OWNER,
           BOT,
-          inspected ? givenAppOf(inspected) : null,
+          inspected?.answeringId
+            ? await plugins.grantableApp(inspected.answeringId)
+            : null,
         ),
       ),
     ).toBeNull();

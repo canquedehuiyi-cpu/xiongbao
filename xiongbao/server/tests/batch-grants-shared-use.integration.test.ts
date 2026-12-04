@@ -365,77 +365,86 @@ describe("a batch save names the app by its key, not its row id", () => {
 });
 
 describe("saving several of a Shared app's actions at once records who may use the team account", () => {
-  test("an admin's save with no approval sent approves the Bot's exposure as it stands now", async () => {
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "LIST"), ref(TEAM_APP, "SEND")],
-      remove: [],
-    });
-    expect(response.status).toBe(200);
-    expect((await grantsOf(BOT)).map((grant) => grant.ref).sort()).toEqual([
-      ref(TEAM_APP, "LIST"),
-      ref(TEAM_APP, "SEND"),
-    ]);
-    expect(
-      (await approvalsOf(BOT)).map((row) => ({
-        audience: row.audience,
-        outsideInput: row.outsideInput,
-        approvedAs: row.approvedAs,
-        approvedBy: row.approvedBy,
-      })),
-    ).toEqual([
-      {
-        audience: "owner",
-        outsideInput: false,
-        approvedAs: "admin",
-        approvedBy: ADMIN,
-      },
-    ]);
-    expect(await gateFor(OWNER, BOT)).toEqual({ allowed: true });
-    expect((await approvedEvents(BOT)).map((row) => row.eventType)).toEqual([
-      "shared_use.approved",
-    ]);
-  });
+  describe("on a Bot an administrator owns", () => {
+    /*
+     * 规格 §5.2（own-apps 任务 4 修复 1）：共用账号的应用只给主人是管理员的员工，授予时就拒绝。这几条讲的是
+     * 管理员随保存记下的批准，所以员工的主人在这里是管理员，结束时还原；成员的员工见下面几条。
+     */
+    beforeAll(() => asPlatform(() => setRole(database, OWNER, "admin")));
+    afterAll(() => asPlatform(() => setRole(database, OWNER, "user")));
 
-  test("an approval sent with the save is the one recorded", async () => {
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "LIST")],
-      remove: [],
-      approval: { audience: "team", outsideInput: true },
+    test("an admin's save with no approval sent approves the Bot's exposure as it stands now", async () => {
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "LIST"), ref(TEAM_APP, "SEND")],
+        remove: [],
+      });
+      expect(response.status).toBe(200);
+      expect((await grantsOf(BOT)).map((grant) => grant.ref).sort()).toEqual([
+        ref(TEAM_APP, "LIST"),
+        ref(TEAM_APP, "SEND"),
+      ]);
+      expect(
+        (await approvalsOf(BOT)).map((row) => ({
+          audience: row.audience,
+          outsideInput: row.outsideInput,
+          approvedAs: row.approvedAs,
+          approvedBy: row.approvedBy,
+        })),
+      ).toEqual([
+        {
+          audience: "owner",
+          outsideInput: false,
+          approvedAs: "admin",
+          approvedBy: ADMIN,
+        },
+      ]);
+      expect(await gateFor(OWNER, BOT)).toEqual({ allowed: true });
+      expect((await approvedEvents(BOT)).map((row) => row.eventType)).toEqual([
+        "shared_use.approved",
+      ]);
     });
-    expect(response.status).toBe(200);
-    expect(
-      (await approvalsOf(BOT)).map((row) => [row.audience, row.outsideInput]),
-    ).toEqual([["team", true]]);
-  });
 
-  test("an approval this deployment cannot read refuses the whole save, and nothing is written", async () => {
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "LIST")],
-      remove: [],
-      approval: { audience: "everyone", outsideInput: "yes" },
+    test("an approval sent with the save is the one recorded", async () => {
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "LIST")],
+        remove: [],
+        approval: { audience: "team", outsideInput: true },
+      });
+      expect(response.status).toBe(200);
+      expect(
+        (await approvalsOf(BOT)).map((row) => [row.audience, row.outsideInput]),
+      ).toEqual([["team", true]]);
     });
-    expect(response.status).toBe(400);
-    expect(await grantsOf(BOT)).toEqual([]);
-    expect(await approvalsOf(BOT)).toEqual([]);
-  });
 
-  test("an admin's earlier approval is not rewritten by a save that sends none", async () => {
-    await runAsTenant(OWNER, () =>
-      sharedStore.setApproval({
-        botId: BOT,
-        serverId: TEAM_APP,
-        approval: { audience: "team", outsideInput: false, members: [] },
-        by: ADMIN,
-      }),
-    );
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "SEND")],
-      remove: [],
+    test("an approval this deployment cannot read refuses the whole save, and nothing is written", async () => {
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "LIST")],
+        remove: [],
+        approval: { audience: "everyone", outsideInput: "yes" },
+      });
+      expect(response.status).toBe(400);
+      expect(await grantsOf(BOT)).toEqual([]);
+      expect(await approvalsOf(BOT)).toEqual([]);
     });
-    expect(response.status).toBe(200);
-    expect(
-      (await approvalsOf(BOT)).map((row) => [row.audience, row.approvedAs]),
-    ).toEqual([["team", "admin"]]);
+
+    test("an admin's earlier approval is not rewritten by a save that sends none", async () => {
+      await runAsTenant(OWNER, () =>
+        sharedStore.setApproval({
+          botId: BOT,
+          serverId: TEAM_APP,
+          approval: { audience: "team", outsideInput: false, members: [] },
+          by: ADMIN,
+        }),
+      );
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "SEND")],
+        remove: [],
+      });
+      expect(response.status).toBe(200);
+      expect(
+        (await approvalsOf(BOT)).map((row) => [row.audience, row.approvedAs]),
+      ).toEqual([["team", "admin"]]);
+    });
   });
 
   test("an app that is not Shared records no approval", async () => {

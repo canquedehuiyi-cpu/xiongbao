@@ -47,7 +47,6 @@ import {
 import { MAX_PENDING_APP_ACCESS_REQUESTS } from "../plugins/app-access-tool";
 import {
   approveOwnersSharedUse,
-  givenAppOf,
   ownerGrantRefusal,
   withdrawOwnersSharedUse,
 } from "../plugins/owner-grants";
@@ -139,6 +138,7 @@ export type StaffingExecutorDeps = {
     | "agentIsRegistered"
     | "agentType"
     | "personIsAdmin"
+    | "grantableApp"
     | "inspectApp"
     | "listForAgent"
     | "listServers"
@@ -642,18 +642,21 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
       deps.plugins,
       run.actor.id,
       agentId,
-      givenAppOf(inspected),
+      inspected.answeringId
+        ? await deps.plugins.grantableApp(inspected.answeringId)
+        : null,
     );
     const builtin = inspected.entry?.auth.kind === "builtin";
     /*
-     * 此刻持有能力的管理员在自己的员工上照管理员的授予给（点名的动作都给），不走主人那一支：规格 §5.2 之后
+     * 此刻（按 `user_roles`）是管理员的人在自己的员工上照管理员的授予给（点名的动作都给），不走主人那一支：规格 §5.2 之后
      * 预置人人能装，主人那一支对管理员也答「可以」，先问它会让管理员点名的写动作只剩只读的。
      */
     const adminGives =
       run.agentActor.role === "admin" &&
       inspected.unavailable === null &&
       inspected.answeringId !== null &&
-      (await deps.plugins.agentOwner(agentId)) === run.actor.id;
+      (await deps.plugins.agentOwner(agentId)) === run.actor.id &&
+      (await deps.plugins.personIsAdmin(run.actor.id));
     if (refusal === null && !adminGives) {
       const refs = await toolsToGive(
         inspected,

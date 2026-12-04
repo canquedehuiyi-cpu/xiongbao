@@ -29,10 +29,12 @@ import { removePeople, seedPeople } from "./support/people";
  *
  * - 自己的应用、预置（不管管理员当初把 `owner_grants` 选成什么）都能装；别人的员工不能装。
  * - 别人的应用和不存在的应用答的一字不差：404「找不到这个应用。」，库里不变。
- * - 用站点共用账号的预置只给管理员的员工：成员装不上；已经装上的在调用时拒绝；管理员被降级之后立刻拒绝。
+ * - 用站点账号的预置（共用账号的应用，或团队行存了令牌的服务器）只给管理员的员工：成员装不上；已经装上的在
+ *   调用时拒绝；管理员被降级之后立刻拒绝，再装也被拒绝。没有主人的员工是站点自己的，照常用；不需要凭据的
+ *   预置成员照常用。
  * - 管理员对一个人关掉 `ownerApps`，他添加和装都被拒绝。
  * - 授予按目录键记：成员已有自己的一份之后管理员再加同一个键的预置，成员员工上的授予照旧由他自己的行应答，
- *   用他自己的令牌。
+ *   用他自己的令牌；没有自己那份的成员装不上这个带站点令牌的预置，管理员的员工照常用。
  * - 主人从自己的员工上拿掉一个应用，管理员给的那几条一起拿掉，「已拿掉」才是真的。
  *
  * 厂商一个都不连：`fetch` 答 500，`callVendor` 只记下这次调用要带什么出去。
@@ -49,7 +51,9 @@ const former = `${suite}-former`;
 const members = [personA, personB];
 
 const botOf = (person: string) => `${person}-bot`;
-const bots = [personA, personB, admin, former].map(botOf);
+/** 没有主人的公开员工：站点自己的，算作管理员的员工。 */
+const siteBot = `${suite}-site-bot`;
+const bots = [...[personA, personB, admin, former].map(botOf), siteBot];
 
 /** A 自己的应用（按地址加的那种，编号是 `own-`）。 */
 const ownOfA = `own-${randomUUID()}`;
@@ -247,6 +251,21 @@ beforeAll(async () => {
         visibility: "private",
       });
     }
+    await database.insert(agents).values({
+      id: siteBot,
+      tenantId: "team",
+      name: siteBot,
+      type: "built_in",
+      configuration: {},
+    });
+    await database.insert(agentProfiles).values({
+      agentId: siteBot,
+      tenantId: "team",
+      title: siteBot,
+      roleDescription: "站点的公开员工",
+      avatarSeed: siteBot,
+      visibility: "public",
+    });
     await database.insert(mcpServers).values([
       {
         id: ownOfA,
@@ -425,6 +444,15 @@ describe("a preset on the site's shared account is for administrators' bots", ()
     ).toEqual({ status: 200, body: { granted: [`${sharedToolkit}/LIST`] } });
   });
 
+  test("an administrator cannot put a shared-account preset on a member's bot either", async () => {
+    const before = await everything();
+    for (const attempt of [grantOne, grantBatch])
+      expect(
+        await refusal(await attempt(admin, sharedToolkit, botOf(personA))),
+      ).toEqual({ status: 403, body: { error: SHARED_ADMIN_ONLY } });
+    expect(await everything()).toEqual(before);
+  });
+
   test("an existing shared-account grant on a member's bot is refused at call time", async () => {
     const bot = botOf(personB);
     const ref = `${sharedToolkit}/LIST`;
@@ -452,6 +480,48 @@ describe("a preset on the site's shared account is for administrators' bots", ()
     const refused = callAs(former, bot, ref);
     await expect(refused).rejects.toThrow(SHARED_ADMIN_ONLY);
     expect(reached).toEqual([]);
+
+    // 再装一次也被拒绝，什么都不写：会话里还写着 admin 也一样，问的是此刻的 `user_roles`。整个应用一次保存
+    // 在入口就被「管理员身份没能确认」拦下，另外两条路答的是共用账号那一句。
+    await asPlatform(() =>
+      database.delete(pluginGrants).where(eq(pluginGrants.agentId, bot)),
+    );
+    const before = await everything();
+    for (const attempt of [grantOne, give])
+      expect(await refusal(await attempt(former, sharedToolkit, bot))).toEqual({
+        status: 403,
+        body: { error: SHARED_ADMIN_ONLY },
+      });
+    expect(await refusal(await grantBatch(former, sharedToolkit, bot))).toEqual(
+      {
+        status: 403,
+        body: { error: "你的管理员身份没能确认，没有改变任何东西。" },
+      },
+    );
+    expect(await everything()).toEqual(before);
+  });
+
+  test("a public Bot nobody owns is the site's own, and uses the shared-account preset", async () => {
+    const ref = `${sharedToolkit}/LIST`;
+    await holdDirectly(siteBot, "team", ref, "admin");
+    reached.length = 0;
+    expect((await callAs(personA, siteBot, ref)).isError).toBe(false);
+    expect(reached).toHaveLength(1);
+  });
+
+  test("a preset that needs no credential goes on a member's bot and is called as usual", async () => {
+    const bot = botOf(personB);
+    await asPlatform(() =>
+      database.delete(pluginGrants).where(eq(pluginGrants.agentId, bot)),
+    );
+    expect((await give(personB, presetAdminOnly, bot)).status).toBe(200);
+    reached.length = 0;
+    expect(
+      (await callAs(personB, bot, `${presetAdminOnly}/LIST`)).isError,
+    ).toBe(false);
+    expect(reached).toEqual([
+      { url: "https://ledger-team.vendor.example/mcp", actorId: personB },
+    ]);
   });
 });
 
@@ -594,18 +664,33 @@ describe("grants are keyed by catalogue key", () => {
     expect((await callAs(personA, botA, ref)).isError).toBe(false);
     expect(reached.map((call) => call.token)).toEqual([`sk-${suite}-a`]);
 
-    // 别人读不到 A 的行，装的、用的是预置。
+    // 别人读不到 A 的行，应答他们的是预置。预置带的是站点的令牌，所以只给管理员的员工（规格 §5.2）：
+    // 成员 B 装不上，已经装上的在调用时拒绝，令牌不出站。
+    const before = await everything();
+    for (const attempt of [grantOne, grantBatch, give])
+      expect(await refusal(await attempt(personB, sharedKey, botB))).toEqual({
+        status: 403,
+        body: { error: SHARED_ADMIN_ONLY },
+      });
+    expect(await everything()).toEqual(before);
+    await holdDirectly(botB, personB, ref, "admin");
+    reached.length = 0;
+    await expect(callAs(personB, botB, ref)).rejects.toThrow(SHARED_ADMIN_ONLY);
+    expect(reached).toEqual([]);
+
+    // 管理员的员工照常用，带站点的令牌。
+    const botAdmin = botOf(admin);
     expect(
       (
-        await request(personB, "POST", "/grants", {
+        await request(admin, "POST", "/grants", {
           kind: "mcp",
           ref,
-          agentId: botB,
+          agentId: botAdmin,
         })
       ).status,
     ).toBe(200);
     reached.length = 0;
-    expect((await callAs(personB, botB, ref)).isError).toBe(false);
+    expect((await callAs(admin, botAdmin, ref)).isError).toBe(false);
     expect(reached.map((call) => call.token)).toEqual([`sk-${suite}-team`]);
   });
 });

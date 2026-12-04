@@ -8,6 +8,7 @@ import { createAuditStore } from "../src/audit";
 import { createAdminScope } from "../src/auth/admin-scope";
 import type { AppVariables } from "../src/auth/guards";
 import { createRoleRepository } from "../src/auth/guards";
+import { setRole } from "../src/auth/roles";
 import {
   CredentialRefusedError,
   createCredentialAdminService,
@@ -54,6 +55,11 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  *
  * No vendor is reached: `callVendor` records what a call would have gone out with, and `fetch` is
  * stubbed for the add path's tool refresh.
+ *
+ * 规格 §5.2（own-apps 任务 4 修复 1）：带团队令牌的服务器只给能用站点账号的员工（主人此刻是管理员，或没有
+ * 主人）。所以这里「member」和「owner」在 `user_roles` 里是管理员：他们的帧仍是自己的、没有管理员能力，
+ * 读不到团队的凭据行，令牌只经 broker 到调用里——这正是这份测试要钉住的。主人不是管理员时，员工连授予都
+ * 拿不到，调用被拒绝，令牌不出站（见第一组最后一条）。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -175,6 +181,9 @@ beforeAll(async () => {
     await database
       .insert(users)
       .values(people.map((id) => ({ id, email: `${id}@example.test` })));
+    // 员工的主人是管理员，团队令牌才给得上他们的员工（见文件头）。角色随用户一起删掉。
+    await setRole(database, member, "admin");
+    await setRole(database, owner, "admin");
     // The owner's public team Bot and private Bot; the member's private Bot.
     await database.insert(agents).values([
       {
@@ -437,6 +446,26 @@ describe("an administrator's server is the team's, and its secret reaches a memb
       }),
     );
     expect(sent).toEqual([tokens[2]?.plaintext]);
+  });
+
+  test("once the member is not an administrator, their Bot is refused the team's token", async () => {
+    await asPlatform(() => setRole(database, member, "user"));
+    try {
+      sent.length = 0;
+      await expect(
+        as(member, () =>
+          store.callTool({
+            ref: toolRef,
+            args: {},
+            botId: memberBot,
+            actorId: member,
+          }),
+        ),
+      ).rejects.toThrow("这个应用用的是站点的共用账号，只给管理员的员工用。");
+      expect(sent).toEqual([]);
+    } finally {
+      await asPlatform(() => setRole(database, member, "admin"));
+    }
   });
 });
 

@@ -510,6 +510,13 @@ afterAll(async () => {
 });
 
 describe("granting a Shared app's action with who may use it", () => {
+  /*
+   * 规格 §5.2（own-apps 任务 4 修复 1）：共用账号的应用只给主人是管理员（或没有主人）的员工，授予时就拒绝。
+   * 这一组讲的是管理员随授予记下的批准，所以员工的主人在这一组里是管理员，结束时还原。
+   */
+  beforeAll(() => asPlatform(() => setRole(database, OWNER, "admin")));
+  afterAll(() => asPlatform(() => setRole(database, OWNER, "user")));
+
   test("an admin's approval sent with the grant is the one recorded, under the Bot's owner", async () => {
     const response = await grant(ADMIN, TEAM_APP, "SEND", TEAM_BOT, {
       audience: "owner",
@@ -578,6 +585,7 @@ describe("granting a Shared app's action with who may use it", () => {
 
   test("an owner who is not an administrator cannot install a Shared app, with an approval or without", async () => {
     // 规格 §5.2：共用账号的预置只给管理员的员工。上架也不改变这一点（上架不再决定能不能装）。
+    await asPlatform(() => setRole(database, OWNER, "user"));
     await asPlatform(() =>
       database
         .insert(pluginInstallListings)
@@ -614,6 +622,7 @@ describe("granting a Shared app's action with who may use it", () => {
             ),
           ),
       );
+      await asPlatform(() => setRole(database, OWNER, "admin"));
     }
   });
 
@@ -721,16 +730,22 @@ describe("somebody whose admin role was taken away cannot approve their own Bot 
   });
 
   test("an administrator who still holds the role is approved by the same save", async () => {
-    const response = await request(
-      ADMIN,
-      "POST",
-      `/for/${BOT}/apps/${TEAM_APP}/grants`,
-      { add: [ref(TEAM_APP, "LIST")], remove: [] },
-    );
-    expect(response.status).toBe(200);
-    expect(await approvalsOf(BOT)).toEqual([
-      [TEAM_APP, "owner", false, "admin", ADMIN],
-    ]);
+    // 共用账号的应用只给主人是管理员的员工（规格 §5.2）：这里员工的主人是管理员。
+    await asPlatform(() => setRole(database, OWNER, "admin"));
+    try {
+      const response = await request(
+        ADMIN,
+        "POST",
+        `/for/${BOT}/apps/${TEAM_APP}/grants`,
+        { add: [ref(TEAM_APP, "LIST")], remove: [] },
+      );
+      expect(response.status).toBe(200);
+      expect(await approvalsOf(BOT)).toEqual([
+        [TEAM_APP, "owner", false, "admin", ADMIN],
+      ]);
+    } finally {
+      await asPlatform(() => setRole(database, OWNER, "user"));
+    }
   });
 });
 

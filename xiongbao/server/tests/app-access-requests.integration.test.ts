@@ -6,6 +6,7 @@ import { readAppAccessRequestAnswer } from "../../shared/app-access-request";
 import { createAuditStore } from "../src/audit";
 import { createAdminScope } from "../src/auth/admin-scope";
 import { type AppVariables, createRoleRepository } from "../src/auth/guards";
+import { setRole } from "../src/auth/roles";
 import type {
   CredentialSecretReader,
   CredentialStore,
@@ -992,29 +993,52 @@ describe("approving a grant on a team-account app (capability market)", () => {
     await releaseAdmin?.();
   });
 
+  /**
+   * 规格 §5.2（own-apps 任务 4 修复 1）：共用账号的应用只给主人是管理员的员工，批准一条申请也不例外。甲是
+   * 普通成员时批准被拒绝、申请保持待处理；甲是管理员时照旧批准。
+   */
+  const aliceIsAdmin = (on: boolean) =>
+    asPlatform(() => setRole(database, alice2, on ? "admin" : "user"));
+
   test("shared app grant approval admits shared use", async () => {
     expect(await stateForAlice(teamApp)).toBe("shared_not_approved");
     const request = await fileForA(teamApp);
     expect(request.kind).toBe("grant");
 
-    const approved = await send(
+    const refused = await send(
       admin2,
       `/access-requests/${request.id}/approve`,
       {},
     );
-    expect(approved.status).toBe(200);
-    expect(((await approved.json()) as { granted: string[] }).granted).toEqual([
-      `${teamApp}/read`,
-    ]);
-
-    // 只读动作授予了 A；共享使用批准落在甲读得到的地方，A 对甲就绪。
-    expect(await grantsOfA()).toEqual(
-      expect.arrayContaining([`${teamApp}/read`, `${teamApp}/send`]),
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { error: string }).error).toBe(
+      "这个应用用的是站点的共用账号，只给管理员的员工用。",
     );
-    expect(await stateForAlice(teamApp)).toBe("ready");
-    expect(await statusOf(request.id)).toBe("approved");
-    // 批准只授予这位员工，不上架。
-    expect(await listedRefs()).not.toContain(teamApp);
+    expect(await statusOf(request.id)).toBe("pending");
+
+    await aliceIsAdmin(true);
+    try {
+      const approved = await send(
+        admin2,
+        `/access-requests/${request.id}/approve`,
+        {},
+      );
+      expect(approved.status).toBe(200);
+      expect(
+        ((await approved.json()) as { granted: string[] }).granted,
+      ).toEqual([`${teamApp}/read`]);
+
+      // 只读动作授予了 A；共享使用批准落在甲读得到的地方，A 对甲就绪。
+      expect(await grantsOfA()).toEqual(
+        expect.arrayContaining([`${teamApp}/read`, `${teamApp}/send`]),
+      );
+      expect(await stateForAlice(teamApp)).toBe("ready");
+      expect(await statusOf(request.id)).toBe("approved");
+      // 批准只授予这位员工，不上架。
+      expect(await listedRefs()).not.toContain(teamApp);
+    } finally {
+      await aliceIsAdmin(false);
+    }
   });
 
   test("approving widens a narrower approval to the Team Bot's audience, keeping what it already allowed, so the teammate who asked can use it", async () => {
@@ -1030,29 +1054,34 @@ describe("approving a grant on a team-account app (capability market)", () => {
     };
     expect(request.kind).toBe("grant");
 
-    const approved = await send(
-      admin2,
-      `/access-requests/${request.id}/approve`,
-      {},
-    );
-    expect(approved.status).toBe(200);
-    expect(await stateFor(bob2, teamBotT, teamApp)).toBe("ready");
-    // 并集：受众放宽到全队，原来允许的外部输入不收回。
-    const [approval] = await asPlatform(() =>
-      database
-        .select({
-          audience: sharedUseApprovals.audience,
-          outsideInput: sharedUseApprovals.outsideInput,
-          tenantId: sharedUseApprovals.tenantId,
-        })
-        .from(sharedUseApprovals)
-        .where(eq(sharedUseApprovals.agentId, teamBotT)),
-    );
-    expect(approval).toEqual({
-      audience: "team",
-      outsideInput: true,
-      tenantId: alice2,
-    });
+    await aliceIsAdmin(true);
+    try {
+      const approved = await send(
+        admin2,
+        `/access-requests/${request.id}/approve`,
+        {},
+      );
+      expect(approved.status).toBe(200);
+      expect(await stateFor(bob2, teamBotT, teamApp)).toBe("ready");
+      // 并集：受众放宽到全队，原来允许的外部输入不收回。
+      const [approval] = await asPlatform(() =>
+        database
+          .select({
+            audience: sharedUseApprovals.audience,
+            outsideInput: sharedUseApprovals.outsideInput,
+            tenantId: sharedUseApprovals.tenantId,
+          })
+          .from(sharedUseApprovals)
+          .where(eq(sharedUseApprovals.agentId, teamBotT)),
+      );
+      expect(approval).toEqual({
+        audience: "team",
+        outsideInput: true,
+        tenantId: alice2,
+      });
+    } finally {
+      await aliceIsAdmin(false);
+    }
   });
 
   test("a Bot with no owner: nothing to request, and an older request is not approved", async () => {

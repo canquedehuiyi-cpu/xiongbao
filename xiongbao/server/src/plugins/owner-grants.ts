@@ -3,7 +3,6 @@ import { enterpriseControls } from "../admin/controls";
 import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { Database } from "../db/client";
 import { revokedAccess, users } from "../db/schema/core";
-import type { AppInspection } from "./app-access-store";
 import type { SharedAudience, SharedUseStore } from "./shared-use-store";
 import { type PluginStore, ServerNotFoundError } from "./store";
 
@@ -18,9 +17,10 @@ import { type PluginStore, ServerNotFoundError } from "./store";
  * - 谁的账号。授予标为 `granted_as = owner`，这样的调用永远用提问人自己的账号，即使在主人发布的 Team Bot
  *   上也一样（`team-bots.ts` 的 `credentialActorFor`）。发布员工不能把主人的邮箱交给队友。
  *
- * 共用账号（`account_mode = shared`）的预置是例外：它不管谁在问都用站点运营者的那一个账号，在互不认识的
- * 人之间等于把这个账号交出去，所以只给管理员的员工用。装的时候拒绝（{@link ownerGrantRefusal}），已经装上的
- * 在调用时拒绝（`store.callTool`，按 `./owner-is-admin` 的 `ownerIsAdmin` 判员工的主人）。
+ * 用站点账号的预置是例外：共用账号（`account_mode = shared`）的应用，和团队行存了令牌的服务器，不管谁在问
+ * 都带站点运营者的那一份凭据，在互不认识的人之间等于把这个账号交出去，所以只给管理员的员工用（没有主人的
+ * 员工是站点自己的，也算）。装的时候拒绝（{@link ownerGrantRefusal}），已经装上的在调用时拒绝
+ * （`store.callTool`）。两处问的是 store 的同一个判断（`reachesSiteAccount`）。
  *
  * 管理员还能经 `ownerApps` 能力对任何人整个关掉「自己添加、自己装」，这里每一处检查都读它。
  */
@@ -28,7 +28,7 @@ import { type PluginStore, ServerNotFoundError } from "./store";
 /** 管理员对这个人关掉了 `ownerApps`：添加和装都拒绝，答这一句。 */
 export const OWNER_APPS_OFF = "管理员关掉了你自己添加和安装应用。";
 
-/** 共用账号的站点预置，员工的主人不是管理员（规格 §5.2 原话）。 */
+/** 用站点账号的预置，员工的主人不是管理员（规格 §5.2 原话）。 */
 export const SHARED_PRESET_ADMIN_ONLY =
   "这个应用用的是站点的共用账号，只给管理员的员工用。";
 
@@ -121,12 +121,13 @@ export async function ownerStillGives(
  * - `own`：应答的是他自己的行（本人印记）。
  * - `preset`：应答的是站点预置（`team` 印记的行）。同一个目录键他自己也有一行时，他自己的那行应答，这里就不是
  *   预置（规格 §5.2：授予按目录键记，主人自己的行在他的员工上先于预置）。
- * - `sharedAccount`：调用进站点的那一个共用账号（`account_mode = shared` 的连接应用）。
+ * - `siteAccount`：调用会带站点名下的凭据：共用账号的应用，或团队行存的令牌（store 的 `reachesSiteAccount`，
+ *   和调用时同一个判断）。
  */
 export type GivenApp = {
   own: boolean;
   preset: boolean;
-  sharedAccount: boolean;
+  siteAccount: boolean;
 };
 
 /** 不能装时的答复：状态码和那句话。读不到的应用是 404，其余是 403。 */
@@ -138,7 +139,7 @@ export type OwnerGrantRefusal = { status: 403 | 404; error: string };
  * 1. 员工是他自己的；
  * 2. 管理员没对他关掉 `ownerApps`；
  * 3. 应用是他自己的，或者是站点预置。读不到（不存在，或是别人的）一律 404「找不到这个应用。」；
- * 4. 用站点共用账号的预置，只有管理员（按 `user_roles`，`./owner-is-admin` 的 `ownerIsAdmin`）能装给自己的员工。
+ * 4. 用站点账号的预置，只有管理员（按 `user_roles`，`./owner-is-admin` 的 `ownerIsAdmin`）能装给自己的员工。
  *
  * 员工的主人在这里再读一次，因为拒绝按此刻为真的事判，不按页面一分钟前读到的。
  */
@@ -160,19 +161,9 @@ export async function ownerGrantRefusal(
     return { status: 403, error: OWNER_APPS_OFF };
   if (!app || !(app.own || app.preset))
     return { status: 404, error: new ServerNotFoundError().message };
-  if (app.preset && app.sharedAccount && !(await store.personIsAdmin(actorId)))
+  if (app.preset && app.siteAccount && !(await store.personIsAdmin(actorId)))
     return { status: 403, error: SHARED_PRESET_ADMIN_ONLY };
   return null;
-}
-
-/** {@link ownerGrantRefusal} 要的那三件事，从一次 `inspectApp` 里读；应用没有行时为 null。 */
-export function givenAppOf(inspected: AppInspection): GivenApp | null {
-  if (!inspected.answeringId) return null;
-  return {
-    own: inspected.own,
-    preset: inspected.preset,
-    sharedAccount: inspected.access.account === "shared",
-  };
 }
 
 /**

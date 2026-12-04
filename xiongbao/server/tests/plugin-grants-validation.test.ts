@@ -30,6 +30,12 @@ function appWith(
       return skills.includes(slug) ? null : undefined;
     },
     agentIsRegistered: async (agentId: string) => bots.includes(agentId),
+    // 站点账号那一问（规格 §5.2）：这里的应用都不带站点的凭据。
+    grantableApp: async (serverId: string) =>
+      servers.includes(serverId)
+        ? { own: false, preset: true, siteAccount: false }
+        : null,
+    botMayUseSiteAccount: async () => true,
     grant: async (kind: unknown, ref: unknown, agentId: unknown) => {
       calls.grants.push({ kind, ref, agentId });
       return { ok: true };

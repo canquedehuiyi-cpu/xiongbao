@@ -81,6 +81,7 @@ import {
   OWNER_APPS_OFF,
   ownerAppsAllowed,
   ownerGrantRefusal,
+  SHARED_PRESET_ADMIN_ONLY,
 } from "./owner-grants";
 import {
   ALWAYS_ON_REFUSAL,
@@ -4048,6 +4049,10 @@ export function createPluginRoutes(
    * For somebody who is not an administrator an app is {@link ownerAppDecision}'s, and a deployment
    * skill is asked {@link selfInstallDecision} first; everything those do not decide is decided by
    * {@link enablementRefusal} exactly as before.
+   *
+   * 管理员那条路上也问一句（规格 §5.2，协调者裁定）：用站点账号的预置只给能用站点账号的员工（主人此刻是管理员，
+   * 或没有主人）。会话里还写着 admin、角色已被收回的人给自己的员工，和管理员给成员发布的员工，都在授予时
+   * 拒绝，和调用时同一句话，不留一条调用时必被拒绝的授予。
    */
   async function enablementDecision(
     context: { var: AppVariables },
@@ -4058,6 +4063,12 @@ export function createPluginRoutes(
   ): Promise<Decision> {
     if (!skillActor(context).isAdmin && kind === "mcp")
       return ownerAppDecision(context, ref, agentId, intent);
+    if (kind === "mcp" && intent === "grant") {
+      const [serverId = ""] = ref.split("/");
+      const app = serverId ? await store.grantableApp(serverId) : null;
+      if (app?.siteAccount && !(await store.botMayUseSiteAccount(agentId)))
+        return { refusal: SHARED_PRESET_ADMIN_ONLY };
+    }
     if (!skillActor(context).isAdmin && kind === "skill") {
       const self = await selfInstallDecision(context, ref, agentId, intent);
       if (self === "allowed") return { refusal: null, selfService: true };
@@ -5446,10 +5457,14 @@ export function createPluginRoutes(
             "grant",
           );
           if (decision.refusal !== null) {
-            // 原文是英文、写给开发者的；收件箱里给管理员看中文，原文只进日志（M-2）。
+            // 原文是英文、写给开发者的；收件箱里给管理员看中文，原文只进日志（M-2）。站点账号那一句本来就是
+            // 中文、写给人看的（规格 §5.2），照原样给。
             logApproval("refused", request, [], decision.refusal);
             return {
-              error: `无法把「${title}」授予这位员工：员工或应用已不存在，或这项授予不由管理员在这里决定。`,
+              error:
+                decision.refusal === SHARED_PRESET_ADMIN_ONLY
+                  ? decision.refusal
+                  : `无法把「${title}」授予这位员工：员工或应用已不存在，或这项授予不由管理员在这里决定。`,
               status: 403 as const,
               granted: [] as string[],
             };

@@ -17,7 +17,6 @@ import { MAX_PENDING_APP_ACCESS_REQUESTS } from "./app-access-tool";
 import type { CatalogueEntry } from "./catalogue";
 import {
   approveOwnersSharedUse,
-  givenAppOf,
   ownerAppsAllowed,
   ownerGrantRefusal,
   withdrawOwnersSharedUse,
@@ -463,7 +462,9 @@ export function mountAppAccessRoutes(options: {
       store,
       context.var.actor.id,
       agentId,
-      givenAppOf(inspected),
+      inspected.answeringId
+        ? await store.grantableApp(inspected.answeringId)
+        : null,
     );
     if (refusal)
       return refused(context, {
