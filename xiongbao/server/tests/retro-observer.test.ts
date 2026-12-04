@@ -1146,6 +1146,87 @@ describe("project lessons after a review", () => {
     expect(logs).toHaveLength(1);
   });
 
+  test("a review held back by the cooldown asks for no lessons either", async () => {
+    let calls = 0;
+    let left = 2;
+    const retrospect = createRetrospector({
+      database: {} as never,
+      selfSkill: () => ({}) as never,
+      modelFor: async () => ({}) as never,
+      call: async () => {
+        calls += 1;
+        return { text: '{"skill":null}' };
+      },
+      limiter: { take: () => left-- > 0 },
+      log: () => {},
+    });
+    const asked: string[] = [];
+    const { observe } = harness({
+      logStart: () => {},
+      retrospect,
+      projectLessons: async (turn) => {
+        asked.push(turn.runId);
+      },
+    });
+    // The first review ran: its lessons are asked for.
+    expect(
+      await observe(turnOf(work(20), { runId: "r1", kind: "chat" })),
+    ).toEqual({
+      outcome: "nothing",
+    });
+    // The same person and Bot again within the cooldown: skipped, and no lessons.
+    expect(
+      await observe(turnOf(work(20), { runId: "r2", kind: "chat" })),
+    ).toEqual({
+      outcome: "skipped",
+    });
+    expect(asked).toEqual(["r1"]);
+    expect(calls).toBe(1);
+  });
+
+  test("a review held back by the daily cap asks for no lessons either", async () => {
+    let calls = 0;
+    const retrospect = createRetrospector({
+      database: {} as never,
+      selfSkill: () => ({}) as never,
+      modelFor: async () => ({}) as never,
+      call: async () => {
+        calls += 1;
+        return { text: '{"skill":null}' };
+      },
+      cooldownMs: 0,
+      limiter: { take: () => false },
+      log: () => {},
+    });
+    let asked = 0;
+    const { observe } = harness({
+      logStart: () => {},
+      retrospect,
+      projectLessons: async () => {
+        asked += 1;
+      },
+    });
+    expect(await observe(turnOf(work(20), { kind: "chat" }))).toEqual({
+      outcome: "skipped",
+    });
+    expect(calls).toBe(0);
+    expect(asked).toBe(0);
+  });
+
+  test("a review given up at the total limit asks for no lessons", async () => {
+    let asked = 0;
+    const { observe } = harness({
+      logStart: () => {},
+      totalTimeoutMs: 20,
+      retrospect: () => new Promise<RetroOutcome>(() => {}),
+      projectLessons: async () => {
+        asked += 1;
+      },
+    });
+    expect(await observe(turnOf(work(20)))).toEqual({ outcome: "skipped" });
+    expect(asked).toBe(0);
+  });
+
   test("lessons that come back say how many were noted", async () => {
     const lines: string[] = [];
     const { observe } = harness({

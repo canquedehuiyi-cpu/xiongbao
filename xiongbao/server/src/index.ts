@@ -513,6 +513,7 @@ import {
 } from "./project-wiki/runner";
 import { createProjectWikiStore } from "./project-wiki/store";
 import {
+  NOTE_PROJECT_LESSON_REF,
   PROJECT_WIKI_TOOL_NAMES,
   projectWikiTools,
 } from "./project-wiki/tools";
@@ -4915,6 +4916,11 @@ await startupLifecycle.run(async (startup) => {
       ? {
           projectLessons: createProjectLessonExtractor({
             modelFor: agentModelFor,
+            // 工具权限里关掉了记经验（团队、员工主人或本人的规则）就不提。
+            enabled: async (ownerUserId, agentId) =>
+              !(await approvalService.disabledTools(ownerUserId, agentId))(
+                NOTE_PROJECT_LESSON_REF,
+              ),
             wiki: projectWikiStore,
             projectOf: (tenant, agentId) => {
               const projectId = projectContext.announcedProject(

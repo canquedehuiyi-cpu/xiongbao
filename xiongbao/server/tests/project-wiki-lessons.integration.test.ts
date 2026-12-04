@@ -130,6 +130,12 @@ const turnOf = (ownerUserId: string): RetroTurn => ({
       args: '{"command":"pg_ctlcluster 16 main start"}',
       result: "",
     },
+    {
+      tool: "computer_read_file",
+      ok: true,
+      args: '{"path":".env"}',
+      result: "DATABASE_PASSWORD: hunter22!x",
+    },
   ],
   failed: false,
   trigger: "steps",
@@ -308,6 +314,7 @@ describe("a coworker noting a project lesson", () => {
     ) =>
       createProjectLessonExtractor({
         modelFor: async () => ({}) as LanguageModel,
+        enabled: async () => true,
         wiki,
         projectOf,
         call: async () => {
@@ -403,6 +410,7 @@ describe("a coworker noting a project lesson", () => {
     const prompts: Array<{ system: string; prompt: string }> = [];
     const extract = createProjectLessonExtractor({
       modelFor: async () => ({}) as LanguageModel,
+      enabled: async () => true,
       wiki,
       projectOf: (tenant, agentId) => {
         const id = context.announcedProject(tenant, agentId);
@@ -426,6 +434,36 @@ describe("a coworker noting a project lesson", () => {
     expect(prompts[0]?.prompt).toContain("把订单导出改成分页");
     expect(prompts[0]?.prompt).toContain("connection refused");
     expect(prompts[0]?.system).toContain("JSON array");
+    // The trace is the skill retrospective's, and a line that looks like a secret is left out.
+    expect(prompts[0]?.prompt).toContain("1. computer_run_command [FAILED]");
+    expect(prompts[0]?.prompt).toContain(".env");
+    expect(prompts[0]?.prompt).not.toContain("hunter22");
+  });
+
+  test("a Bot whose lesson-noting is turned off notes nothing, and no model is asked", async () => {
+    const { book } = await projectWithBook("订单服务八");
+    let asked = 0;
+    const checked: Array<[string, string]> = [];
+    const extract = createProjectLessonExtractor({
+      modelFor: async () => ({}) as LanguageModel,
+      enabled: async (owner, agentId) => {
+        checked.push([owner, agentId]);
+        return false;
+      },
+      wiki,
+      projectOf: () => ({
+        projectId: book.projectId ?? "",
+        ownerTenantId: person,
+      }),
+      call: async () => {
+        asked += 1;
+        return fiveLessons;
+      },
+    });
+    expect(await extract(turnOf(person))).toEqual({ noted: 0 });
+    expect(checked).toEqual([[person, bot]]);
+    expect(asked).toBe(0);
+    expect(await lessonsIn(book.id)).toEqual([]);
   });
 
   test("an answer that is not a JSON array notes nothing", async () => {
@@ -433,6 +471,7 @@ describe("a coworker noting a project lesson", () => {
     const extract = (answer: string) =>
       createProjectLessonExtractor({
         modelFor: async () => ({}) as LanguageModel,
+        enabled: async () => true,
         wiki,
         projectOf: () => ({
           projectId: book.projectId ?? "",

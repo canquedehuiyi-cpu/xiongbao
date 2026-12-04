@@ -873,6 +873,81 @@ describe("project wiki store", () => {
     expect(JSON.stringify(row?.payload)).not.toContain("独一无二");
   });
 
+  test("noteLesson refuses without a book, and a title or body out of bounds", async () => {
+    const bare = await project({
+      url: `https://git.example.test/${randomUUID()}.git`,
+    });
+    const lesson = (
+      projectId: string,
+      extra: { title?: string; body?: string } = {},
+    ) =>
+      wiki.noteLesson(person, {
+        projectId,
+        title: "跑测试前先起数据库",
+        body: "先起数据库。",
+        agentId: bot,
+        ...extra,
+      });
+    expect(await lesson(bare)).toMatchObject({
+      kind: "refused",
+      reason: expect.stringContaining("还没有项目说明书"),
+    });
+    const withBook = await project({
+      url: `https://git.example.test/${randomUUID()}.git`,
+    });
+    const notebook = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, withBook),
+    );
+    for (const extra of [
+      { title: " " },
+      { title: "字".repeat(121) },
+      { body: "\n" },
+      { body: "字".repeat(4001) },
+    ])
+      expect(await lesson(withBook, extra)).toMatchObject({ kind: "refused" });
+    expect(await wiki.listPages(person, notebook.id)).toEqual([]);
+    // At the bounds it is noted.
+    expect(
+      await lesson(withBook, {
+        title: "字".repeat(120),
+        body: "字".repeat(4000),
+      }),
+    ).toMatchObject({ kind: "added" });
+  });
+
+  test("noteLesson notes again after one conflict, and refuses after a second", async () => {
+    const own = createProjectWikiStore(database);
+    const id = await project({
+      url: `https://git.example.test/${randomUUID()}.git`,
+    });
+    await own.ensureNotebook(person, await projectOf(person, id));
+    const writePage = own.writePage;
+    let conflicts = 1;
+    let tries = 0;
+    own.writePage = async (...args) => {
+      tries += 1;
+      if (conflicts-- > 0) throw new KnowledgeConflictError();
+      return writePage(...args);
+    };
+    const note = () =>
+      own.noteLesson(person, {
+        projectId: id,
+        title: "跑测试前先起数据库",
+        body: "先起数据库。",
+        agentId: bot,
+      });
+    expect(await note()).toMatchObject({ kind: "added" });
+    expect(tries).toBe(2);
+    conflicts = 2;
+    tries = 0;
+    expect(await note()).toEqual({
+      kind: "refused",
+      reason: "这条经验刚被改过，没有记下，请稍后再记。",
+    });
+    expect(tries).toBe(2);
+  });
+
   test("markStale and setBook", async () => {
     const book = await wiki.ensureNotebook(
       person,

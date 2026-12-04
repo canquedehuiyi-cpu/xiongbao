@@ -314,11 +314,12 @@ Reply with one JSON object and nothing else:
 {"skill":{"name":"...","when":"when to use it","steps":["..."],"pitfalls":["..."],"verify":"...","fastPath":"...","fastPathNeeds":"...","fastPathCheck":"...","scope":"self"}} or {"skill":null}`;
 
 /** 给模型的那段话：已有的技能名、请求、轨迹、答复。导出给测试看模型到底读到了什么。 */
-export function retroPrompt(
-  turn: RetroTurn,
-  existingSkills: readonly string[],
-): string {
-  const steps = turn.steps.filter((step) => !NOT_WORK.has(step.tool));
+/**
+ * 送给模型的轨迹，一步一行：最多 {@link MAX_STEPS_SHOWN} 步（开头几步加最后几步，中间一行说略了几步），长参数
+ * 总共 {@link LONG_ARGS_BUDGET} 字、从最后一步往前分。步子本身在读成轨迹时已截短、脱敏过（{@link traceStepsOf}）。
+ * 复盘提技能和提项目经验用的是同一份。
+ */
+export function retroTraceLines(steps: readonly TraceStep[]): string[] {
   const shown =
     steps.length > MAX_STEPS_SHOWN
       ? [
@@ -339,13 +340,19 @@ export function retroPrompt(
     } else argsShown.set(step, `${step.args.slice(0, MAX_ARG_CHARS)}…`);
   }
   let number = 0;
-  const trace = shown
-    .map((step) => {
-      if (step === null) return `... (${omitted} steps omitted)`;
-      number += 1;
-      return `${number}. ${step.tool} [${step.ok ? "ok" : "FAILED"}] args: ${argsShown.get(step) ?? (step.args || "-")} -> ${step.result}`;
-    })
-    .join("\n");
+  return shown.map((step) => {
+    if (step === null) return `... (${omitted} steps omitted)`;
+    number += 1;
+    return `${number}. ${step.tool} [${step.ok ? "ok" : "FAILED"}] args: ${argsShown.get(step) ?? (step.args || "-")} -> ${step.result}`;
+  });
+}
+
+export function retroPrompt(
+  turn: RetroTurn,
+  existingSkills: readonly string[],
+): string {
+  const steps = turn.steps.filter((step) => !NOT_WORK.has(step.tool));
+  const trace = retroTraceLines(steps).join("\n");
   const failed = steps.filter((step) => !step.ok).length;
   return [
     `Existing skills of this Bot (do not repeat them):\n${existingSkills.length > 0 ? existingSkills.map((name) => `- ${name}`).join("\n") : "(none yet)"}`,
@@ -1041,7 +1048,8 @@ export type RetroObserverDeps = {
   logStart?: (line: string) => void;
   /**
    * 项目经验（项目说明书，`project-wiki/lessons.ts`）：技能复盘有了结果、日志写完之后，这一轮值得复盘
-   * （{@link shouldRetrospect}）时在后台调用，不等它。有自己的时间上限（到点触发 `abortSignal`），出错、超时只记
+   * （{@link shouldRetrospect}）且技能复盘真的跑了（没超时，结果不是 `skipped`：冷却、每天的次数、关掉了复盘
+   * 的都不算）时在后台调用，不等它；所以它的冷却和次数跟技能复盘一样。有自己的时间上限（到点触发 `abortSignal`），出错、超时只记
    * 一行 `project-lessons`，从不改变复盘的结果和日志。
    */
   projectLessons?: (
@@ -1335,7 +1343,13 @@ export function createRetroObserver(deps: RetroObserverDeps) {
         timestamp: new Date().toISOString(),
       }),
     );
-    if (deps.projectLessons && lessonTurn && shouldRetrospect(lessonTurn))
+    if (
+      deps.projectLessons &&
+      lessonTurn &&
+      !timedOut &&
+      outcome.outcome !== "skipped" &&
+      shouldRetrospect(lessonTurn)
+    )
       void lessonsOf(deps.projectLessons, lessonTurn).catch(() => undefined);
     return outcome;
   };

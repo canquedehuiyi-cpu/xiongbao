@@ -28,6 +28,9 @@ export const PROJECT_WIKI_TOOL_NAMES: ReadonlySet<string> = new Set([
 
 const SOURCE = "project wiki";
 
+/** 记经验这件工具授予时的 ref：工具权限按它关掉，复盘提经验也按它看关没关。 */
+export const NOTE_PROJECT_LESSON_REF = "project-wiki/note_project_lesson";
+
 const readSchema = z
   .object({
     page: z
@@ -185,7 +188,7 @@ export async function projectWikiTools(
     },
     {
       name: "note_project_lesson",
-      ref: "project-wiki/note_project_lesson",
+      ref: NOTE_PROJECT_LESSON_REF,
       description:
         "Note one lesson about your current project in its wiki, for you and your coworkers next time: a pitfall you hit and how you got past it, how to build, run or test it, or a convention the code does not make obvious. Only what holds for the project, not this one task, and never a secret or someone's personal data. A lesson whose title is the same as or close to one already noted updates that one; when a person edited that one, yours is added after their text. Write in the language the person uses.",
       parameters: noteSchema,
