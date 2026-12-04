@@ -58,7 +58,8 @@ export const REQUEST_KIND_FOR: Record<
   not_connected: null,
   reconnect: null,
   shared_not_connected: null,
-  shared_not_approved: null,
+  // 能力市场：管理员批准授予时一并为这位员工记共享使用批准（`carryOutApproval`），所以这里也申请授予。
+  shared_not_approved: "grant",
   disabled: "enable",
   not_granted: "grant",
   owner_grantable: null,
@@ -254,8 +255,6 @@ export function nothingToRequest(access: AppAccess): string {
       return `这是你的员工，你可以自己把「${name}」给它。`;
     case "shared_not_connected":
       return `「${name}」用的是一个共享的团队账号，管理员还没有连接它。连接之后再试。`;
-    case "shared_not_approved":
-      return `「${name}」用的是一个共享的团队账号，管理员还没有批准这位员工使用它（共享使用批准将在后续版本提供）。`;
     default:
       return `「${name}」用的是你自己的账号，不需要管理员。请自己连接它。`;
   }

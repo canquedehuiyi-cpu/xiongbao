@@ -125,7 +125,9 @@ export function mountAppAccessRoutes(options: {
     context: RouteContext,
     request: AppAccessRequestRecord,
     chosen: string[] | undefined,
-    direct?: boolean,
+    direct: boolean,
+    /** 批准时同时对所有成员开放（上架）；一按批准不开放。 */
+    openToMembers: boolean,
   ) => Promise<Response>;
   /** 共享使用批准（X3）：主人的授予在 Shared 应用上设下受众时用；没给时只授予、不设受众。 */
   shared?: { store: SharedUseStore; audience: SharedAudience };
@@ -407,7 +409,13 @@ export function mountAppAccessRoutes(options: {
      */
     let carried: Response | undefined;
     try {
-      carried = await options.carryOut(context, filed.request, undefined, true);
+      carried = await options.carryOut(
+        context,
+        filed.request,
+        undefined,
+        true,
+        false,
+      );
       return carried;
     } finally {
       if (filed.outcome === "created" && carried?.status !== 200)
