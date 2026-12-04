@@ -33,7 +33,7 @@ export type MarketInput =
   | { kind: "skill"; isAdmin: boolean; bots: MarketBotFacts[] }
   | {
       kind: "app";
-      /** 应用键：「先连接账号」带着它去应用页。 */
+      /** 应用键：「先连接账号」「先添加」带着它去应用页。 */
       appKey: string;
       /**
        * 这个人对这个应用的事实，不针对哪一位员工：`granted` 不读；`mayGiveOwn` 是管理员有没有让这个人把
@@ -83,9 +83,6 @@ export function marketTabOf(category: MarketCategory): MarketTab {
   return TAB_OF[category];
 }
 
-/** 管理员还没添加的应用：管理员在设置里添加，市场里不装。 */
-const NOT_ADDED_FOR_ADMIN = "还没有添加，去设置里添加";
-
 /** 部署这一侧缺的那一步，写给成员：他自己做不了，说清是什么、找谁。 */
 function unavailableFor(reason: Unavailable): string {
   switch (reason) {
@@ -106,7 +103,7 @@ function unavailableFor(reason: Unavailable): string {
  * 这一项对「你」的主按钮（规格 5.3 的表），按顺序：
  *
  * 1. 技能：装（成员装团队技能或自己写的，管理员也走技能的授予）。
- * 2. 团队还没添加的应用：成员申请启用；管理员去设置里添加。
+ * 2. 团队还没添加的应用：成员申请启用；管理员先去设置里添加（`add-first`）。
  * 3. 部署这一侧缺东西（密钥、OAuth 客户端、broker 没配好、读不出怎么连）：谁也装不上，写原因。
  * 4. 管理员：一律装（整个应用）。
  * 5. 已上架：成员自己装。
@@ -120,7 +117,7 @@ export function marketActionOf(input: MarketInput): MarketAction {
   const reason = unavailableReason(facts);
   if (reason === "absent")
     return input.isAdmin
-      ? { kind: "unavailable", reason: NOT_ADDED_FOR_ADMIN }
+      ? { kind: "add-first", appKey: input.appKey }
       : { kind: "request", requestKind: "enable" };
   if (reason !== null)
     return { kind: "unavailable", reason: unavailableFor(reason) };

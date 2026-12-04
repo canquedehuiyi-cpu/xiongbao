@@ -45,12 +45,14 @@ export type MarketStatus =
  *   员工（只给只读动作）、管理员的授予。
  * - `connect-first`：个人账号应用，你还没连（或要重连）账号，先去连。
  * - `request`：向管理员申请。`enable` 是团队还没添加，`grant` 是添加了但要管理员给。
+ * - `add-first`：团队还没添加这个目录条目，管理员先去设置里添加（成员这时是 `request/enable`）。
  * - `unavailable`：现在谁也装不上，`reason` 写为什么。
  */
 export type MarketAction =
   | { kind: "install"; via: "skill" | "listed" | "give" | "admin" }
   | { kind: "connect-first"; appKey: string }
   | { kind: "request"; requestKind: "enable" | "grant" }
+  | { kind: "add-first"; appKey: string }
   | { kind: "unavailable"; reason: string };
 
 /** 这一项在你的一位员工身上：装了没有，你有没有一条在等的申请。 */

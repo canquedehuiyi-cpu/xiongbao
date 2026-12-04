@@ -4,12 +4,14 @@ import type { MarketItem, MarketPage } from "@xiongbao/shared/plugin-market";
 import { and, eq, inArray } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import { createAuditStore } from "../src/audit";
-import type { AppVariables } from "../src/auth/guards";
+import { createAdminScope } from "../src/auth/admin-scope";
+import { type AppVariables, createRoleRepository } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
   agentProfiles,
   agents,
   appAccessRequests,
+  deploymentPackages,
   mcpServers,
   mcpTools,
   pluginGrants,
@@ -21,14 +23,16 @@ import type { ComposioBroker } from "../src/plugins/broker";
 import { createPluginRoutes } from "../src/plugins/routes";
 import { createPluginStore } from "../src/plugins/store";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
  * 能力市场的汇总接口 `GET /api/plugins/market`（规格 5.6 第 1 条）。
  *
- * 照 `plugin-self-install.integration.test.ts` 搭：真实的路由、真实的 store、真实的租户帧和应用角色。管理员、
- * 成员甲、成员乙在同一个工作区里；甲有私有员工 A 和自己是主人的公开员工 P，乙有员工 B。一个已上架的应用、
- * 一个 `owner_grants=admin` 的团队账号应用、一个团队技能。
+ * 照 `plugin-self-install.integration.test.ts` 搭：真实的路由、真实的 store、真实的租户帧和应用角色；租户照
+ * 生产一人一个，管理员带能力（`adminScope`）。管理员、成员甲、成员乙：甲有私有员工 A、自己是主人的公开员工 P，
+ * 还有一位包里带来的系统员工 S（主人写着甲，谁也不能改）；乙有员工 B 和自己写的技能。一个已上架的应用、一个
+ * `owner_grants=admin` 的团队账号应用、一个团队技能。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createPluginStore({
@@ -46,23 +50,27 @@ const store = createPluginStore({
   encryptionKey: "x".repeat(44),
   policy: () => ({ mode: "enforce", deny: [], allow: ["true"] }),
 });
+const adminScope = createAdminScope({
+  roleRepository: createRoleRepository(database),
+});
 
 const suite = randomUUID().slice(0, 8);
-const tenant = `w-market-${suite}`;
 const alice = `user_mk_alice_${suite}`;
 const bob = `user_mk_bob_${suite}`;
 const adminUser = `user_mk_admin_${suite}`;
-const people = [alice, bob, adminUser];
+const members = [alice, bob];
 const emailOf = (id: string) => `${id}@example.test`;
-/** 甲的私有员工、甲做主人的公开员工、乙的员工；名字按字母序是 A、B、P。 */
+/** 甲的私有员工、甲做主人的公开员工、乙的员工、甲名下的系统员工；名字按字母序是 A、B、P、S。 */
 const botA = `agent_mk_a_${suite}`;
 const botP = `agent_mk_p_${suite}`;
 const botB = `agent_mk_b_${suite}`;
-const bots = [botA, botP, botB];
+const botS = `agent_mk_s_${suite}`;
+const bots = [botA, botP, botB, botS];
 const nameOf: Record<string, string> = {
   [botA]: `A ${suite}`,
   [botB]: `B ${suite}`,
   [botP]: `P ${suite}`,
+  [botS]: `S ${suite}`,
 };
 /** 已上架的应用：成员自己装。 */
 const listedApp = `mk-listed-${suite}`;
@@ -72,10 +80,15 @@ const teamApp = `composio-${teamSlug}`;
 const apps = [listedApp, teamApp];
 const toolName = "search";
 const teamSkill = `mk-team-skill-${suite}`;
+/** 乙自己写的技能：别人的市场里没有它。 */
+const bobSkill = `mk-bob-skill-${suite}`;
+let packageId = "";
+let releaseAdmin: (() => Promise<void>) | undefined;
 
 /** 一个 broker：只为让部署读作「已配置连接应用」，这里不会问它什么。 */
 const broker = { listApps: async () => [] } as unknown as ComposioBroker;
 
+/** 请求照生产那样放在这个人自己的帧里（一人一个租户）；管理员的能力由 `adminScope` 按角色表给。 */
 function routesAs(actor: { id: string; role: "admin" | "user" } | null) {
   const requireUser: MiddlewareHandler<{ Variables: AppVariables }> = async (
     context,
@@ -83,24 +96,27 @@ function routesAs(actor: { id: string; role: "admin" | "user" } | null) {
   ) => {
     if (!actor) return context.json({ error: "请先登录。" }, 401);
     context.set("actor", { ...actor, email: emailOf(actor.id) } as never);
-    await next();
+    await runAsTenant(actor.id, () => next());
   };
-  return createPluginRoutes(store, requireUser, async () => true, undefined, {
-    broker,
-  });
+  return createPluginRoutes(
+    store,
+    requireUser,
+    async () => true,
+    undefined,
+    { broker },
+    adminScope,
+  );
 }
 
 const asAlice = () => routesAs({ id: alice, role: "user" });
 const asBob = () => routesAs({ id: bob, role: "user" });
 const asAdmin = () => routesAs({ id: adminUser, role: "admin" });
 
-/** 一次请求，放在产品会放它的那个租户帧里。 */
 const send = (
   app: ReturnType<typeof routesAs>,
   path: string,
   init?: RequestInit,
-): Promise<Response> =>
-  runAsTenant(tenant, async () => await app.request(path, init));
+): Promise<Response> => Promise.resolve(app.request(path, init));
 
 const post = (body: unknown): RequestInit => ({
   method: "POST",
@@ -126,16 +142,63 @@ function onBot(item: MarketItem, agentId: string) {
 }
 
 beforeAll(async () => {
+  releaseAdmin = await seedAdministrator(database, adminUser);
   await asPlatform(async () => {
-    for (const id of people)
+    for (const id of members)
       await database
         .insert(users)
         .values({ id, email: emailOf(id), name: id })
         .onConflictDoNothing();
-  });
+    // 甲那一份部署包：S 属于它，所以是系统员工。
+    const [deploymentPackage] = await database
+      .insert(deploymentPackages)
+      .values({
+        tenantId: alice,
+        sourcePath: "test/plugin-market",
+        checksum: randomUUID(),
+      })
+      .returning({ id: deploymentPackages.id });
+    packageId = deploymentPackage?.id ?? "";
 
-  // 团队的应用和工具，管理员添加时就是这样盖章的（G01-E P10）。
-  await runAsTenant("platform", async () => {
+    // 每位员工在它主人的租户里。
+    for (const [id, owner, visibility, fromPackage] of [
+      [botA, alice, "private", false],
+      [botP, alice, "public", false],
+      [botB, bob, "private", false],
+      [botS, alice, "private", true],
+    ] as const) {
+      await database.insert(agents).values({
+        id,
+        tenantId: owner,
+        name: nameOf[id] ?? id,
+        type: "built_in",
+        configuration: {},
+        ...(fromPackage ? { packageId } : {}),
+      });
+      await database.insert(agentProfiles).values({
+        agentId: id,
+        tenantId: owner,
+        ownerUserId: owner,
+        title: "助理",
+        roleDescription: "测试用。",
+        avatarSeed: id,
+        visibility,
+      });
+    }
+
+    // 团队技能是部署的（`system`），谁的帧都看得见。
+    await database.insert(skills).values({
+      tenantId: "system",
+      id: teamSkill,
+      slug: teamSkill,
+      ownerUserId: null,
+      title: `团队技能 ${suite}`,
+      summary: "团队的技能。",
+      instructions: "照做。",
+      origin: "catalogue",
+    });
+
+    // 团队的应用和工具，管理员添加时就是这样盖章的（G01-E P10）。
     await database.insert(mcpServers).values([
       {
         tenantId: "team",
@@ -176,40 +239,20 @@ beforeAll(async () => {
     await store.addInstallListing("mcp", listedApp, emailOf(adminUser));
   });
 
-  await runAsTenant(tenant, async () => {
-    for (const [id, owner, visibility] of [
-      [botA, alice, "private"],
-      [botP, alice, "public"],
-      [botB, bob, "private"],
-    ] as const) {
-      await database.insert(agents).values({
-        id,
-        name: nameOf[id] ?? id,
-        type: "built_in",
-        configuration: {},
-      });
-      await database.insert(agentProfiles).values({
-        agentId: id,
-        ownerUserId: owner,
-        title: "助理",
-        roleDescription: "测试用。",
-        avatarSeed: id,
-        visibility,
-      });
-    }
-    await store.installSkill({
-      slug: teamSkill,
-      title: `团队技能 ${suite}`,
-      summary: "团队的技能。",
-      instructions: "照做。",
-      ownerUserId: null,
-      by: emailOf(adminUser),
-    });
-  });
+  await runAsTenant(bob, () =>
+    store.installSkill({
+      slug: bobSkill,
+      title: `乙的技能 ${suite}`,
+      summary: "乙自己写的。",
+      instructions: "照我的做。",
+      ownerUserId: bob,
+      by: emailOf(bob),
+    }),
+  );
 });
 
 afterAll(async () => {
-  await runAsTenant("platform", async () => {
+  await asPlatform(async () => {
     await database
       .delete(pluginInstallListings)
       .where(
@@ -221,19 +264,22 @@ afterAll(async () => {
     await database
       .delete(appAccessRequests)
       .where(inArray(appAccessRequests.botId, bots));
-    await database.delete(mcpTools).where(inArray(mcpTools.serverId, apps));
-    await database.delete(mcpServers).where(inArray(mcpServers.id, apps));
-  });
-  await runAsTenant(tenant, async () => {
     await database
       .delete(pluginGrants)
       .where(inArray(pluginGrants.agentId, bots));
-    await database.delete(skills).where(eq(skills.slug, teamSkill));
+    await database.delete(mcpTools).where(inArray(mcpTools.serverId, apps));
+    await database.delete(mcpServers).where(inArray(mcpServers.id, apps));
+    await database
+      .delete(skills)
+      .where(inArray(skills.slug, [teamSkill, bobSkill]));
     await database.delete(agents).where(inArray(agents.id, bots));
+    if (packageId)
+      await database
+        .delete(deploymentPackages)
+        .where(eq(deploymentPackages.id, packageId));
+    await database.delete(users).where(inArray(users.id, members));
   });
-  await asPlatform(() =>
-    database.delete(users).where(inArray(users.id, people)),
-  );
+  await releaseAdmin?.();
   await database.$client.close();
 });
 
@@ -258,13 +304,43 @@ describe("GET /market", () => {
     expect(bobs.bots.map((bot) => bot.id)).toEqual([botB]);
   });
 
-  test("admin sees every bot", async () => {
+  test("admin sees every bot, each in its owner's tenant", async () => {
     const page = await marketOf(asAdmin());
     expect(page.isAdmin).toBe(true);
     const ids = page.bots.map((bot) => bot.id);
+    // 乙的私有员工 B 在乙的租户里，管理员自己的帧看不见它，市场照样列出。
     expect(ids).toEqual(expect.arrayContaining([botA, botB, botP]));
     // 按名字排。
     expect(ids.filter((id) => bots.includes(id))).toEqual([botA, botB, botP]);
+  });
+
+  test("a system bot is listed for nobody, not even the member it names as owner", async () => {
+    expect((await marketOf(asAlice())).bots.map((bot) => bot.id)).not.toContain(
+      botS,
+    );
+    expect((await marketOf(asAdmin())).bots.map((bot) => bot.id)).not.toContain(
+      botS,
+    );
+  });
+
+  test("another member's own skill is not in a member's market", async () => {
+    const refs = (await marketOf(asAlice())).items.map((item) => item.ref);
+    expect(refs).toContain(teamSkill);
+    expect(refs).not.toContain(bobSkill);
+    // 乙自己看得见、算「我写的」。
+    expect(itemOf(await marketOf(asBob()), bobSkill).category).toBe("my-skill");
+  });
+
+  test("the admin sees what a member's bot in its own tenant holds", async () => {
+    const granted = await send(
+      asBob(),
+      "/grants",
+      post({ kind: "skill", ref: teamSkill, agentId: botB }),
+    );
+    expect(granted.status).toBe(200);
+    expect(
+      onBot(itemOf(await marketOf(asAdmin()), teamSkill), botB)?.installed,
+    ).toBe(true);
   });
 
   test("a listed app installs as listed; a team-account app is a grant request for a member and an install for an admin", async () => {
@@ -348,7 +424,7 @@ describe("GET /market", () => {
     ).toBeNull();
   });
 
-  test("a catalogue entry nobody added is an enable request for a member and an add-it-first note for an admin", async () => {
+  test("a catalogue entry nobody added is an enable request for a member and add-first for an admin", async () => {
     const page = await marketOf(asAlice());
     const absent = page.items.find(
       (item) =>
@@ -357,8 +433,8 @@ describe("GET /market", () => {
     expect(absent).toBeDefined();
     const admins = await marketOf(asAdmin());
     expect(itemOf(admins, absent?.ref ?? "").action).toEqual({
-      kind: "unavailable",
-      reason: "还没有添加，去设置里添加",
+      kind: "add-first",
+      appKey: absent?.ref ?? "",
     });
   });
 });

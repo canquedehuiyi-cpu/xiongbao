@@ -5413,12 +5413,21 @@ export function createPluginRoutes(
   });
 
   // 能力市场的汇总（`GET /market`）：按当前用户算好每一项对他的分类、状态、动作。
+  // 带能力的入口：管理员列「他能改的所有员工」要以 platform 读（成员原样通过）。
   mountMarketRoutes({
     routes,
     store,
-    requireUser,
+    requireUser: signedInWithCapability,
     canManage: canManageAgent,
     asBotOwner,
+    asAdminPlatform: (context, work) => {
+      const actor = context.var.actor;
+      return actor?.role === "admin" &&
+        adminScope &&
+        capabilityFor(currentTenant()) === "admin"
+        ? adminScope.asAdminPlatform(actor, work)
+        : work();
+    },
     composioConfigured,
     directory: appDirectory,
   });

@@ -235,7 +235,7 @@ describe("marketActionOf", () => {
     expect(failing.kind).toBe("unavailable");
   });
 
-  test("an app the team has not added is an enable request for a member, and not yet installable for an administrator", () => {
+  test("an app the team has not added is an enable request for a member, and add-it-first for an administrator", () => {
     const absent = {
       provider: "catalogue" as const,
       present: false,
@@ -249,10 +249,9 @@ describe("marketActionOf", () => {
       kind: "request",
       requestKind: "enable",
     });
-    expect(marketActionOf(app(absent, { isAdmin: true }))).toEqual({
-      kind: "unavailable",
-      reason: "还没有添加，去设置里添加",
-    });
+    expect(
+      marketActionOf(app(absent, { isAdmin: true, appKey: "parallel" })),
+    ).toEqual({ kind: "add-first", appKey: "parallel" });
   });
 });
 

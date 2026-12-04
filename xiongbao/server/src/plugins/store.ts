@@ -7290,8 +7290,8 @@ export function createPluginStore(options: PluginStoreOptions) {
 
     /**
      * 这一帧看得见、没删除的员工，按名字排序：能力市场的选员工弹窗从中挑出这个人能装的（`./market-routes`）。
-     * 只是读，谁能装哪位由路由按 `agentOwner` 与 `canManageAgent` 同一条规则挑；「是不是系统的」与员工资料
-     * 读出时同一个判断（`isSystemOwned`）。
+     * 只是读，谁能装哪位由路由按 `canManageAgent` 挑（管理员在 platform 帧里调它，列出各人租户里的员工）；
+     * 「是不是系统的」与员工资料读出时同一个判断（`isSystemOwned`）。
      */
     async botsHere(): Promise<
       Array<{
