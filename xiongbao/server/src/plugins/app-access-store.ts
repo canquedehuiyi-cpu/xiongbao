@@ -18,7 +18,11 @@ import {
   teamBotConsents,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
-import { asksConsent, sharedBot } from "../team-bots/shared-bot";
+import {
+  asksConsent,
+  presetsOnlyFor,
+  sharedBot,
+} from "../team-bots/shared-bot";
 import { currentTenant } from "../tenant/context";
 import { BROKERED_PROFILE, type BrokerProvider, toolkitOfFor } from "./access";
 import {
@@ -92,6 +96,8 @@ export type PersonAppFacts = {
   logo: string | null;
   /** 只有这个人自己添加的应用：是他自己的，不归管理员管。 */
   own: boolean;
+  /** 站点有这个应用的预置（`team` 印记的行），不管应答的是不是它。 */
+  hasPreset: boolean;
   facts: AppAccessFacts;
 };
 
@@ -159,6 +165,8 @@ type AppCandidate = {
   own: boolean;
   /** 应答的是站点预置（`team` 印记的行）。调用者自己也有一行同一目录键时，他自己的应答，这里为 false。 */
   preset: boolean;
+  /** 这个应用的行里有站点预置，不管应答的是哪一行。 */
+  hasPreset: boolean;
   /** 团队账号的连接状态（Shared 应用）。 */
   team: { connectedAt: Date | null; usable: boolean } | null;
   /** 除了调用者的话，还有什么说明这个应用存在：一行、一个目录条目，或 broker 的目录。 */
@@ -307,8 +315,11 @@ export function appAccessMethods(context: {
    * 调用者帧里看得见的所有应用行，按谁应答排：调用者自己添加的本人行（`own-` 开头）在前，team 的其次，同一帧
    * 里更早的行（团队印记出现之前写的）再次，同一顺序下按 id。和 store 的 `ownRowFirst` 是同一个顺序：同一个
    * 目录键，主人自己的行在他这里先于站点预置（规格 §5.2）。
+   *
+   * `presetsOnly`：给发布出去的员工、或别人的公开员工读（{@link presetsOnlyHere}，和 store 的 `serverRowAt`
+   * 同一条规则）：谁的 `own-` 行都不读，同一个目录键应答的是站点预置，卡片和调用用的是同一行。
    */
-  async function allRows(): Promise<ServerRow[]> {
+  async function allRows(presetsOnly = false): Promise<ServerRow[]> {
     return database
       .select({
         id: mcpServers.id,
@@ -328,6 +339,7 @@ export function appAccessMethods(context: {
         sharedProbeAction: mcpServers.sharedProbeAction,
       })
       .from(mcpServers)
+      .where(presetsOnly ? sql`${mcpServers.id} not like 'own-%'` : undefined)
       .orderBy(
         sql`case when ${mcpServers.tenantId} = ${currentTenant()} and ${mcpServers.id} like 'own-%' then 0 when ${mcpServers.tenantId} = ${TEAM_TENANT} then 1 when ${mcpServers.tenantId} = ${currentTenant()} then 2 else 3 end`,
         asc(mcpServers.id),
@@ -379,6 +391,7 @@ export function appAccessMethods(context: {
           own:
             head.tenantId === currentTenant() && head.tenantId !== TEAM_TENANT,
           preset: head.tenantId === TEAM_TENANT,
+          hasPreset: false,
           team:
             toolkit && mode === "shared"
               ? {
@@ -393,6 +406,7 @@ export function appAccessMethods(context: {
         byKey.set(key, app);
       }
       app.rowIds.push(row.id);
+      if (row.tenantId === TEAM_TENANT) app.hasPreset = true;
       byName.set(row.id, app);
     }
     for (const app of byKey.values()) byName.set(app.key, app);
@@ -444,6 +458,7 @@ export function appAccessMethods(context: {
       hasCredential: false,
       own: false,
       preset: false,
+      hasPreset: false,
       team: null,
       vouched: input.vouched ?? true,
     };
@@ -500,6 +515,20 @@ export function appAccessMethods(context: {
   }
 
   /**
+   * 这位员工在这一次读里是不是只认站点预置（`../team-bots/shared-bot`，规格 §5.2a）：发布出去的员工谁看都是，
+   * 别人的公开员工在看的人不是主人时是。看的人没给时按帧算。和 store 的 `carriesPresetsOnly` 同一个判断。
+   */
+  async function presetsOnlyHere(
+    agentId: string,
+    userId: string | null,
+  ): Promise<boolean> {
+    return presetsOnlyFor(
+      await sharedBot(database, agentId),
+      userId ?? currentTenant(),
+    );
+  }
+
+  /**
    * 按调用者给的任何叫法找一个应用：键、行 id、broker 的应用名（带不带提供商前缀，不分大小写：Arcade 的
    * `Gmail` 与 `gmail` 是同一个）、应用的显示名。名字先找已打开的应用（同名时先找这位员工持有的），再找
    * 目录条目，最后问 broker 的目录。
@@ -508,11 +537,12 @@ export function appAccessMethods(context: {
     app: string,
     directory: AppDirectory | undefined,
     held: Set<string>,
+    presetsOnly: boolean,
   ): Promise<AppCandidate | null> {
     const asked = app.trim();
     if (!asked) return null;
     const lower = asked.toLowerCase();
-    const { byKey, byName } = group(await allRows());
+    const { byKey, byName } = group(await allRows(presetsOnly));
     const enabled = [...byKey.values()];
 
     const exact = byName.get(asked);
@@ -778,6 +808,7 @@ export function appAccessMethods(context: {
         displayName: app.title,
         logo: app.logo,
         own: app.own,
+        hasPreset: app.hasPreset,
         facts: {
           provider: app.provider,
           present: app.present,
@@ -974,7 +1005,9 @@ export function appAccessMethods(context: {
     ): Promise<AppAccess[]> {
       const held = await heldKeys(this, input.agentId, input.ownersHeld);
       if (held.size === 0) return [];
-      const { byName } = group(await allRows());
+      const { byName } = group(
+        await allRows(await presetsOnlyHere(input.agentId, input.userId)),
+      );
       const apps = new Map<string, AppCandidate>();
       const missing: string[] = [];
       for (const key of held) {
@@ -1021,6 +1054,7 @@ export function appAccessMethods(context: {
         input.app,
         input.directory,
         await heldKeys(this, input.agentId, input.ownersHeld),
+        await presetsOnlyHere(input.agentId, input.userId),
       );
       if (!candidate) return null;
       const [described] = await describe(this, [candidate], input);
@@ -1101,6 +1135,14 @@ export function appAccessMethods(context: {
 
     /** 每个应用对这个人、不针对哪一位员工的事实；见 `personFacts`。 */
     appFactsForPerson: personFacts,
+
+    /**
+     * 这位员工对这个人（没给时按当前帧）是不是只认站点预置（发布出去的员工，或别人的公开员工）。能力市场按它
+     * 给发布出去的员工那一格写装不上的原话；授予读不到应用时按它说是哪一种。
+     */
+    carriesPresetsOnly(agentId: string, userId?: string): Promise<boolean> {
+      return presetsOnlyHere(agentId, userId ?? null);
+    },
 
     /**
      * 审计轨迹里关于申请的一行（`app_access.*` 词汇），经与其他插件事件同一个脱敏写入器写。目标是

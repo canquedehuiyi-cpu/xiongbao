@@ -39,7 +39,6 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
-import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { shortName } from "@/lib/brand";
 import { ALWAYS_ON_APP } from "@/lib/connections/rows";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
@@ -60,6 +59,7 @@ import {
   personalConnections,
   pluginsPageQueryOptions,
   pluginsProvider,
+  serverFor,
 } from "@/lib/plugins/queries";
 import { searchTextEntry } from "@/lib/search-text";
 import { shows, useSettingsAudience } from "@/lib/settings/audience";
@@ -183,7 +183,11 @@ function RouteComponent() {
   const audience = useSettingsAudience();
   const teamAdmin = shows(TEAM_ADMIN, audience);
   useAnchorScroll(audience.ready);
-  const team = teamAdmin ? <PluginPage part="team" pluginKey={key} /> : null;
+  /*
+   * 团队版人人都画这一节，由 `PluginPage` 自己决定画什么：站点预置的设置只给管理员；看的人自己的应用、还
+   * 没人加的目录条目人人都能设置（「我的应用」，规格 §5.6）。
+   */
+  const team = personal ? null : <PluginPage part="team" pluginKey={key} />;
   // Held for this visit, keyed on the app, and dropped from the address below.
   const [arrival] = useState(() => ({
     key,
@@ -344,9 +348,7 @@ function AppConnectionPage({
    * row `team:<catalogue key>`, while the catalogue and old links name the key, and a connection names
    * the row. Either finds the row; the catalogue entry is then looked up by the row's own app key.
    */
-  const server = (plugins.data?.servers ?? []).find(
-    (s) => s.id === key || appKeyOf(s) === key,
-  );
+  const server = serverFor(plugins.data?.servers, key);
   const appKey = server ? appKeyOf(server) : key;
   const entry = plugins.data?.catalogue.find((item) => item.key === appKey);
   const enabled = server !== undefined;
@@ -394,18 +396,10 @@ function AppConnectionPage({
    * one state for the whole toolkit — so every Composio render is unchanged.
    */
   const perActionGrants = plugins.data?.authorizesPerAction ?? false;
-  /* Who is asking only matters to a Shared app's Authorize, so it is not read for anything else. */
-  const sharedHere = server?.accountMode === "shared";
   /*
-   * Also read for an app only an administrator connects（本产品的 `adminConnectOnly`）: a member is
-   * told an administrator has to connect it rather than offered a Connect the server refuses.
+   * 谁能连、谁能授权不再在这里按角色猜：服务器在每一行上答 `canConnect`（共用账号、只有管理员能连的站点
+   * 账号对普通用户是 false；看的人自己的应用总是 true），下面照它画（规格 §5.6）。
    */
-  const me = useQuery({
-    ...currentUserQueryOptions(),
-    enabled:
-      (perActionGrants && sharedHere) || server?.adminConnectOnly === true,
-  }).data;
-  const isAdmin = me?.role === "admin";
   const appNames = [key, server?.title ?? key];
 
   /* Everything the brokered row below reads and does. See `brokered-account-row.tsx`. */
@@ -580,7 +574,8 @@ function AppConnectionPage({
         {perActionGrants ? (
           <GrantList
             appNames={appNames}
-            canAuthorize={isAdmin}
+            /* 服务器的判断：共用账号只有管理员授权；自己的应用自己授权（规格 §5.6）。 */
+            canAuthorize={server.canConnect !== false}
             landedAction={landedAction}
             returnTo="settings"
             serverId={key}
@@ -672,7 +667,8 @@ function AppConnectionPage({
                  types never leaves this page — but which Bots can read this person's mail is the
                  whole point of the screen and holds for both kinds. */
               disconnectedReassurance={reassurance}
-              needsAdmin={server.adminConnectOnly === true && !isAdmin}
+              /* 服务器的判断：只有管理员能连的站点账号；看的人自己的应用从不需要管理员（规格 §5.6）。 */
+              needsAdmin={server.canConnect === false}
               notice={siblingsNotice ?? undefined}
               provider={provider}
               title={server.title}
@@ -700,21 +696,37 @@ function AppConnectionPage({
    * say which it is rather than drawing a switch that cannot work.
    */
   if (entry?.auth !== "user-oauth") {
+    /*
+     * 看的人自己的应用（按地址加的没有目录条目）、还没人加的目录条目，说的都是他自己的事：密钥是他在下面
+     * 填的，或者先把它加到「我的应用」。标题用应用的名字，从不用行的编号（`own-…`）。
+     */
+    const mine = server?.mine === true;
+    const addable = server === undefined && entry !== undefined;
     return (
       <PageShell
         backButton={back}
         description="这个应用不需要你自己连接。"
-        title={entry?.title ?? key}
+        title={entry?.title ?? server?.title ?? key}
       >
         <ReturnToConversation />
-        <PageEmpty
-          icon={entry ? IconUsers : IconAppsOff}
-          title={entry ? "团队账号" : "找不到这个应用"}
-        >
-          {entry
-            ? "员工用这个应用的一个团队账号，所有人都一样。"
-            : `${shortName()}没有叫这个名字的应用。`}
-        </PageEmpty>
+        {mine ? (
+          <PageEmpty icon={IconUsers} title="你自己的应用">
+            员工用你在下面设置的东西访问它，只有你的员工会用。
+          </PageEmpty>
+        ) : addable ? (
+          <PageEmpty icon={IconUsers} title="还没有添加">
+            在下面把它加到「我的应用」，再装给你的员工。
+          </PageEmpty>
+        ) : (
+          <PageEmpty
+            icon={entry ? IconUsers : IconAppsOff}
+            title={entry ? "团队账号" : "找不到这个应用"}
+          >
+            {entry
+              ? "员工用这个应用的一个团队账号，所有人都一样。"
+              : `${shortName()}没有叫这个名字的应用。`}
+          </PageEmpty>
+        )}
         {team}
       </PageShell>
     );
@@ -743,7 +755,7 @@ function AppConnectionPage({
               <ItemTitle>你的账号</ItemTitle>
               <ItemDescription>
                 {!enabled
-                  ? "暂时还不能用。管理员要先打开它。"
+                  ? "还没有添加。在下面把它加到「我的应用」，再连接你的账号。"
                   : connection
                     ? "你允许的员工会以你的身份使用它，只能看到你能看到的东西。"
                     : `没有员工能以你的身份使用它。连接时会带你到 ${entry.vendor} 那边授权。`}

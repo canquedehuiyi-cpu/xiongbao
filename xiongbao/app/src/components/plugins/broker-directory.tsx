@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { useManagePaths } from "@/lib/manage-paths";
 import {
   type DirectoryAppState,
@@ -51,8 +52,10 @@ import {
   type ComposioApp,
   composioAppsQueryOptions,
   connectionsQueryOptions,
+  pluginQuotaQueryOptions,
   pluginsPageQueryOptions,
 } from "@/lib/plugins/queries";
+import { useSettingsAudience } from "@/lib/settings/audience";
 import { useLookupZh } from "@/lib/translations/queries";
 
 /**
@@ -84,9 +87,8 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
   const { directoryLabel } = providerVocabulary(provider);
   const [search, setSearch] = React.useState("");
   /*
-   * Debounced, as on People, and for a stronger reason: every distinct term is a cache key of its
-   * own and a request to the vendor, so typing a name un-debounced is a round trip per keystroke
-   * against somebody else's rate limit.
+   * Debounced, as on People: the list is filtered here, and a directory of several hundred rows is
+   * redrawn once a pause rather than once a keystroke.
    */
   const [query, setQuery] = React.useState("");
   React.useEffect(() => {
@@ -94,7 +96,15 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
     return () => clearTimeout(timer);
   }, [search]);
 
-  const apps = useQuery(composioAppsQueryOptions(query, provider));
+  /*
+   * 整个目录只读一次，搜索在这里筛（own-apps 规格 §5.5）：每次读目录都记进看的人当天的浏览额度（默认每天
+   * 200 次），按搜索词去读等于每停一下打字就花掉一次。筛法照服务器原来的：名字、slug、说明里含这个词。
+   */
+  const apps = useQuery(composioAppsQueryOptions("", provider));
+  const quota = useQuery({
+    ...pluginQuotaQueryOptions(),
+    enabled: paths.edition === "team",
+  });
   /*
    * 熊宝：目录里的说明是厂商的英文，翻好了就画中文，没翻好照原文（原来管理 › 插件 › composio 那一页就这样，
    * 两个目录页合一以后两个版本都这样）。
@@ -142,9 +152,15 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
   const tab = useConnectInNewTab();
   const [signingIn, setSigningIn] = React.useState<string | null>(null);
   const navigate = useNavigate();
+  /*
+   * 团队版管理员默认加给自己，要加成站点预置得明说（规格 §5.3）；别人只能加给自己，服务器也只认这个。
+   */
+  const [asPreset, setAsPreset] = React.useState(false);
+  const isAdmin = useSettingsAudience().isAdmin;
+  const target = !personal && isAdmin && asPreset ? "preset" : undefined;
   const enable = useMutation({
     ...enableComposioAppMutationOptions(queryClient),
-    onMutate: (input: { slug: string }) => {
+    onMutate: (input: { slug: string; target?: "own" | "preset" }) => {
       setEnableError(null);
       setAdding((held) => new Set(held).add(input.slug));
     },
@@ -164,7 +180,7 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
       return invalidatePlugins(queryClient);
     },
   });
-  const listed = matchingApps(apps.data?.apps ?? []);
+  const listed = matchingApps(searchDirectory(apps.data?.apps ?? [], query));
   const stateOf = (entry: ComposioApp) =>
     directoryAppState(entry, {
       provider,
@@ -242,19 +258,22 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
       setSigningIn(entry.slug);
       signingInServer.current = null;
       tab.openAfter(async () => {
-        const serverId = await enable.mutateAsync({ slug: entry.slug });
+        const serverId = await enable.mutateAsync({
+          slug: entry.slug,
+          target,
+        });
         signingInServer.current = serverId;
         return serverId;
       });
       return;
     }
     if (personal && how === "key") {
-      enable.mutateAsync({ slug: entry.slug }).then(openKeyForm, () => {
+      enable.mutateAsync({ slug: entry.slug, target }).then(openKeyForm, () => {
         // Said by the mutation's own `onError`.
       });
       return;
     }
-    enable.mutate({ slug: entry.slug });
+    enable.mutate({ slug: entry.slug, target });
   };
   const tabError = signingIn ? tab.error : null;
 
@@ -271,6 +290,34 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
         {enableError || tabError ? (
           <p className="mt-4 text-destructive text-sm" role="alert">
             {enableError ?? tabError}
+          </p>
+        ) : null}
+
+        {!personal && isAdmin ? (
+          <PageRows>
+            <Item size="sm">
+              <ItemContent>
+                <ItemTitle>加成站点预置</ItemTitle>
+                <ItemDescription>
+                  {asPreset
+                    ? "按「添加」加成站点预置，人人都能装给自己的员工。"
+                    : "按「添加」加到你自己的应用里。打开后加成站点预置。"}
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <Switch
+                  aria-label="加成站点预置"
+                  checked={asPreset}
+                  onCheckedChange={setAsPreset}
+                />
+              </ItemActions>
+            </Item>
+          </PageRows>
+        ) : null}
+
+        {quota.data && quota.data.browsesPerDay > 0 ? (
+          <p className="mt-4 text-muted-foreground text-xs">
+            每人每天能打开这个目录 {quota.data.browsesPerDay} 次。
           </p>
         ) : null}
 
@@ -368,7 +415,9 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
                         {!personal &&
                         entry.connection?.authScheme === "S2S_OAUTH2" ? (
                           <ItemDescription>
-                            用部署专属客户端连接，只能由管理员连接。
+                            {isAdmin
+                              ? "用部署专属客户端连接，只能由管理员连接。"
+                              : "这个应用只能由管理员连接。"}
                           </ItemDescription>
                         ) : null}
                         {entry.enabled ? null : <CoverageNote app={entry} />}
@@ -574,4 +623,20 @@ function SignInNote({ name, tab }: { name: string; tab: ConnectInNewTab }) {
       </p>
     );
   return null;
+}
+
+/**
+ * 在读到的目录里按名字筛，筛法和服务器 `GET /composio/apps?q=` 的一样：slug、名字、说明里含这个词，不分大小写。
+ */
+export function searchDirectory(
+  apps: readonly ComposioApp[],
+  query: string,
+): ComposioApp[] {
+  const term = query.trim().toLowerCase();
+  if (!term) return [...apps];
+  return apps.filter((app) =>
+    [app.slug, app.name, app.description].some((field) =>
+      field.toLowerCase().includes(term),
+    ),
+  );
 }

@@ -19,6 +19,8 @@ function appWith(
   skills: string[] = [],
   /** The Bots that exist, for the grant path's check that the grantee is real. */
   bots: string[] = ["bot-1"],
+  /** The Bots that take site presets only: published, or somebody else's public Bot. */
+  presetsOnly: string[] = [],
 ) {
   const store = {
     serverExists: async (serverId: string) => {
@@ -41,6 +43,8 @@ function appWith(
           }
         : null,
     botMayUseSiteAccount: async () => true,
+    carriesPresetsOnly: async (agentId: string) =>
+      presetsOnly.includes(agentId),
     grant: async (kind: unknown, ref: unknown, agentId: unknown) => {
       calls.grants.push({ kind, ref, agentId });
       return { ok: true };
@@ -134,13 +138,38 @@ describe("POST /api/plugins/grants, for an app this deployment does not have", (
     );
 
     expect(response.status).toBe(403);
+    // 读不到就是找不到：不说是哪一种，也不把编号念回去（规格 §5.3）。
     await expect(response.json()).resolves.toEqual({
-      error:
-        "missing-app is not an app this deployment has added, so there is nothing for a Bot to reach. Add it first, and its tools can be granted then.",
+      error: "找不到这个应用。",
     });
     expect(calls.grants).toEqual([]);
     // The server half, not the whole ref: the tool is not what is being looked up.
     expect(calls.serverLookups).toEqual(["missing-app"]);
+  });
+
+  test("on a Bot that takes presets only, the refusal says that is why", async () => {
+    // 管理员把自己添加的应用装给别人的公开员工：在主人的帧里读不到他的行，原因是那位员工只认站点预置。
+    const calls = { grants: [] as unknown[], toolCalls: [] as unknown[] };
+    const response = await appWith(
+      calls,
+      ["added-app"],
+      [],
+      ["bot-1"],
+      ["bot-1"],
+    ).request("http://xiongbao.test/grants", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "mcp",
+        ref: "own-1234/SEND_MESSAGE",
+        agentId: "bot-1",
+      }),
+    });
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toEqual({
+      error: "发布出去的员工和别人的公开员工只能用站点预置的应用。",
+    });
+    expect(calls.grants).toEqual([]);
   });
 
   test("an app that is here is granted as before", async () => {

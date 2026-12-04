@@ -908,3 +908,47 @@ describe("going live", () => {
     expect((await stateOf(formerSecondBot)).published).toBeFalse();
   });
 });
+
+describe("installing a preset on a published bot when the caller also owns the key", () => {
+  test("the card and /give answer with the preset, not the caller's own copy", async () => {
+    // 反向冲突：管理员自己先有一份（站点预置是后来加的，所以直接写行），站点也有预置（上一组测试加的）。
+    const ownCopy = `own-${randomUUID()}`;
+    await asPlatform(async () => {
+      await database.insert(mcpServers).values({
+        id: ownCopy,
+        tenantId: admin,
+        catalogueKey: docsKey,
+        title: "Admin's own docs",
+        vendor: "Cloudflare",
+        url: `https://docs-${suite}-admin.vendor.example/mcp`,
+        provenance: "first-party",
+      });
+      await database.insert(mcpTools).values({
+        serverId: ownCopy,
+        tenantId: admin,
+        name: docsRef.split("/")[1] ?? "",
+        description: "The admin's own docs.",
+        effect: "read",
+      });
+    });
+    expect((await stateOf(adminBot)).published).toBeTrue();
+
+    // 卡片在发布出去的员工上读的是预置那一行，和调用一样。
+    const inspected = await runAsTenant(admin, () =>
+      store.inspectApp({
+        app: docsKey,
+        agentId: adminBot,
+        userId: admin,
+        composioConfigured: false,
+      }),
+    );
+    expect(inspected?.answeringId).toBe(`team:${docsKey}`);
+    expect(inspected?.preset).toBeTrue();
+    expect(inspected?.own).toBeFalse();
+
+    // 主人自己装：装的是预置，不因为他自己也有一份而被拒。
+    const given = await give(admin, docsKey, adminBot);
+    expect(given.status).toBe(200);
+    expect(await grantsOn(adminBot)).toContainEqual([docsRef, "team"]);
+  });
+});

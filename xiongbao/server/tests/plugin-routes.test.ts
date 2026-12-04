@@ -131,6 +131,7 @@ function serverRecord(row: { id: string; url: string }): ServerRecord {
     withdrawn: [],
     adminConnectOnly: false,
     catalogueKey: null,
+    mine: false,
   };
 }
 

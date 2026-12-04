@@ -340,7 +340,13 @@ export function replaceServerTokenMutationOptions(queryClient: QueryClient) {
  */
 export function enableComposioAppMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (input: { slug: string }): Promise<string> => {
+    /*
+     * `target` 同 `addOwnServerMutationOptions`：团队版不说就是加给自己，`preset` 只有管理员能说；个人版不说。
+     */
+    mutationFn: async (input: {
+      slug: string;
+      target?: "own" | "preset";
+    }): Promise<string> => {
       const server = await client<{ id: string }>(
         "/api/plugins/composio/apps",
         "server",

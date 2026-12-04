@@ -38,27 +38,29 @@ export type MarketStatus =
   | "连接异常";
 
 /**
- * 这一项对「你」的主按钮。
+ * 这一项对「你」的主按钮（规格 §5.2、§5.6：人人添加自己的应用、装站点预置，不经谁批准）。
  *
- * - `install`：装到员工上。`via` 说走哪条路：技能的授予、已上架应用的自助安装、主人把自己的应用给自己的
- *   员工（只给只读动作）、管理员的授予。
+ * - `install`：装到员工上。`via` 说走哪条路：技能的授予、主人把自己的应用或站点预置给自己的员工（只给只读
+ *   动作）、管理员的授予（整个应用）。
  * - `connect-first`：个人账号应用，你还没连（或要重连）账号，先去连。
- * - `request`：要管理员先配好，市场里装不了（前端灰着按钮写原因，不申请）。`enable` 是团队还没添加，`grant`
- *   是添加了但要管理员给。
- * - `add-first`：团队还没添加这个目录条目，管理员先去设置里添加（成员这时是 `request/enable`）。
- * - `unavailable`：现在谁也装不上，`reason` 写为什么。
+ * - `add-first`：目录里的条目，站点没有预置、你自己也还没加，先去应用页把它加到「我的应用」。人人都有。
+ * - `unavailable`：现在装不上，`reason` 写为什么（应用没设置好、管理员关掉了你自己装、共用账号的预置只给
+ *   管理员的员工）。
  */
 export type MarketAction =
-  | { kind: "install"; via: "skill" | "listed" | "give" | "admin" }
+  | { kind: "install"; via: "skill" | "give" | "admin" }
   | { kind: "connect-first"; appKey: string }
-  | { kind: "request"; requestKind: "enable" | "grant" }
   | { kind: "add-first"; appKey: string }
   | { kind: "unavailable"; reason: string };
 
-/** 这一项在你的一位员工身上：装了没有。 */
+/**
+ * 这一项在你的一位员工身上：装了没有；装不上这一位时 `refusal` 写为什么（发布出去的员工只能用站点预置，
+ * 你自己的应用装不上它）。能装时不带这个字段。
+ */
 export type MarketBotState = {
   agentId: string;
   installed: boolean;
+  refusal?: string;
 };
 
 export type MarketItem = {
@@ -75,7 +77,7 @@ export type MarketItem = {
   action: MarketAction;
   /**
    * 这个应用现在公布的全部操作引用（`<应用>/<工具>`，与 `/for/:agentId/apps/:app/grants` 的 body 同写法）；
-   * 技能与团队还没添加的目录条目为 `[]`。「listed」「admin」整个应用一起装，就按它提交。
+   * 技能与还没添加的目录条目为 `[]`。「admin」整个应用一起装，就按它提交。
    */
   toolRefs: string[];
   /** `action.via === "give"` 时为真：只给只读动作。 */

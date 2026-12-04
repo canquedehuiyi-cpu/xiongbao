@@ -19,6 +19,7 @@ import {
   approveOwnersSharedUse,
   ownerAppsAllowed,
   ownerGrantRefusal,
+  PUBLISHED_BOT_PRESETS_ONLY,
   withdrawOwnersSharedUse,
 } from "./owner-grants";
 import { personalRevokeRefusalFor } from "./personal-defaults";
@@ -447,9 +448,13 @@ export function mountAppAccessRoutes(options: {
       return context.json({ error: "没有这位员工。" }, 404);
     const inspected =
       app.length > MAX_NAME ? null : await inspect(context, agentId, app);
-    // 读不到的应用不说是不存在还是别人的，一律这一句（规格 §5.3）。
-    if (!inspected || !(inspected.vouched || inspected.access.granted))
+    if (!inspected || !(inspected.vouched || inspected.access.granted)) {
+      // 发布出去的员工只认预置，他自己的应用在那里读不到：说清是这个原因（规格 §5.2a）。
+      if ((await store.grantableApp(app, agentId))?.ownOnPublishedBot)
+        return context.json({ error: PUBLISHED_BOT_PRESETS_ONLY }, 403);
+      // 读不到的应用不说是不存在还是别人的，一律这一句（规格 §5.3）。
       return context.json({ error: new ServerNotFoundError().message }, 404);
+    }
     return { agentId, inspected };
   };
 
@@ -458,13 +463,18 @@ export function mountAppAccessRoutes(options: {
     if (found instanceof Response) return found;
     const { agentId, inspected } = found;
     const { access } = inspected;
+    /*
+     * 发布出去的员工按只认预置读（`inspectApp`），他自己的应用在那里读不到、没有应答的行；这时按他问的名字再问
+     * 一次，好让拒绝说清是「发布出去的员工只能用站点预置」，而不是「找不到这个应用」（规格 §5.2a）。
+     */
     const refusal = await ownerGrantRefusal(
       store,
       context.var.actor.id,
       agentId,
-      inspected.answeringId
-        ? await store.grantableApp(inspected.answeringId, agentId)
-        : null,
+      await store.grantableApp(
+        inspected.answeringId ?? context.req.param("app") ?? "",
+        agentId,
+      ),
     );
     if (refusal)
       return refused(context, {

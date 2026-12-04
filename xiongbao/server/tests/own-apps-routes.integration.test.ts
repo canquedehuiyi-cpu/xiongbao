@@ -269,6 +269,21 @@ describe("own apps routes: adding", () => {
       ).servers.map((server) => server.id);
     expect(await listed(personA)).toContain(id);
     expect(await listed(personB)).not.toContain(id);
+
+    // 页面按服务器的判断分「我的应用」和「站点预置」：自己的行是 mine，连接也是自己连。
+    const servers = (
+      (await (await request(personA, "GET", "")).json()) as {
+        servers: { id: string; mine: boolean; canConnect: boolean }[];
+      }
+    ).servers;
+    const mine = servers.filter((server) => server.mine);
+    expect(mine.map((server) => server.id)).toContain(id);
+    for (const server of servers.filter((one) => one.id.startsWith("team:")))
+      expect(server.mine).toBeFalse();
+    for (const server of mine) {
+      expect(server.id.startsWith("own-")).toBeTrue();
+      expect(server.canConnect).toBeTrue();
+    }
   });
 
   test("a member adds a custom server", async () => {

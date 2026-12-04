@@ -631,6 +631,13 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
       ...(deps.directory ? { directory: deps.directory } : {}),
       ownerView: true,
     });
+    // 发布出去的员工上读不到他自己的应用（只认预置），没有应答的行时按草稿写的名字再问一次，好说清为什么。
+    const given = await deps.plugins.grantableApp(
+      inspected?.answeringId ?? entry.app,
+      agentId,
+    );
+    // 发布出去的员工只带站点预置（规格 §5.2a），管理员给也一样。
+    if (given?.ownOnPublishedBot) return failed(PUBLISHED_BOT_PRESETS_ONLY);
     if (!inspected || !(inspected.vouched || inspected.access.granted))
       return failed(`这个部署没有叫「${entry.app}」的应用。`);
     const name = inspected.access.displayName;
@@ -639,11 +646,6 @@ export function createStaffingExecutor(deps: StaffingExecutorDeps) {
     // 持有是按应用算的，持有一个动作不等于持有草稿点名的那个：按动作比，只补还没有的。
     const held = await heldActions(agentId);
 
-    const given = inspected.answeringId
-      ? await deps.plugins.grantableApp(inspected.answeringId, agentId)
-      : null;
-    // 发布出去的员工只带站点预置（规格 §5.2a），管理员给也一样。
-    if (given?.ownOnPublishedBot) return failed(PUBLISHED_BOT_PRESETS_ONLY);
     const refusal = await ownerGrantRefusal(
       deps.plugins,
       run.actor.id,

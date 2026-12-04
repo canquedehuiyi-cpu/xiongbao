@@ -281,6 +281,11 @@ export type ServerRecord = {
   id: string;
   /** 目录条目的键；不是目录条目的行为 null。授予、上架、市场叫这个应用就用 `catalogueKey ?? id`。 */
   catalogueKey: string | null;
+  /**
+   * 这一行是不是看的人自己添加的（本人印记，规格 §5.1）：他是主人，令牌、登录方式、刷新、删除都归他。其余是
+   * 站点预置（`team` 印记），只有管理员能改。服务器判断，页面照它画「我的应用」和「站点预置」两节。
+   */
+  mine: boolean;
   title: string;
   logo: string | null;
   vendor: string;
@@ -7634,6 +7639,7 @@ export function createPluginStore(options: PluginStoreOptions) {
         return {
           id: row.id,
           catalogueKey: row.catalogueKey,
+          mine: isCallersOwnRow(row),
           title: row.title,
           logo: row.logo,
           vendor: row.vendor,

@@ -31,7 +31,7 @@ function stub(refuse: Record<string, string> = {}) {
   return sent;
 }
 
-function item(via: "skill" | "listed" | "give" | "admin"): MarketItem {
+function item(via: "skill" | "give" | "admin"): MarketItem {
   return {
     tab: via === "skill" ? "skills" : "plugins",
     category: "builtin",
@@ -81,9 +81,9 @@ test("give uses the give route", async () => {
   ]);
 });
 
-test("listed uses the app grants route", async () => {
+test("an admin's install uses the app grants route", async () => {
   const sent = stub();
-  await applyInstall(item("listed"), { add: ["A"], remove: [] });
+  await applyInstall(item("admin"), { add: ["A"], remove: [] });
   expect(sent).toEqual([
     {
       url: "/api/plugins/for/A/apps/gmail/grants",
@@ -208,7 +208,7 @@ test("added and removed are told apart, each side's refusal worded its own way",
 
 test("non-install actions are programming errors", async () => {
   const bad = {
-    ...item("listed"),
+    ...item("admin"),
     action: { kind: "add-first", appKey: "gmail" },
   } as MarketItem;
   await expect(applyInstall(bad, { add: ["A"], remove: [] })).rejects.toThrow();
@@ -216,7 +216,7 @@ test("non-install actions are programming errors", async () => {
 
 test("an app with no action refs is refused for every bot without posting", async () => {
   const sent = stub();
-  const empty = { ...item("listed"), toolRefs: [] };
+  const empty = { ...item("admin"), toolRefs: [] };
   const out = await applyInstall(empty, { add: ["A", "B"], remove: [] });
   expect(sent).toEqual([]);
   expect(out).toEqual({

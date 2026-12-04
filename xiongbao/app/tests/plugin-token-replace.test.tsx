@@ -302,11 +302,12 @@ test("an added catalogue server is re-added at a new instance host, keeping its 
   await moveInstance(view);
 
   await waitFor(() => expect(sent).toHaveLength(1));
-  // No credential id: the add keeps the token the server holds when it is sent none.
+  // No credential id: the add keeps the token the server holds when it is sent none. 团队版的重加
+  // 明说写站点预置：不说就成了管理员自己的一份（own-apps 规格 §5.3）。
   expect(sent[0]).toEqual({
     method: "POST",
     path: "/api/plugins/servers",
-    body: { key: "instanced", instanceHost: NEW_HOST },
+    body: { key: "instanced", instanceHost: NEW_HOST, target: "preset" },
   });
   await waitFor(() =>
     expect(document.getElementById("instance-host")).toBeNull(),
@@ -348,13 +349,14 @@ test("a placed credential's vendor is added with no credential id and nothing st
   page = pageWith([placedItem], []);
   const view = renderAdmin("placed");
   const user = userEvent.setup({ document });
-  await user.click(await view.findByLabelText("为这个部署启用 Placed"));
+  // 还没人加的目录条目：管理员明说加成站点预置（own-apps 规格 §5.3）。
+  await user.click(await view.findByRole("button", { name: "加成站点预置" }));
 
   await waitFor(() => expect(sent).toHaveLength(1));
   expect(sent[0]).toEqual({
     method: "POST",
     path: "/api/plugins/servers",
-    body: { key: "placed" },
+    body: { key: "placed", target: "preset" },
   });
   expect(sent.map((request) => request.path)).not.toContain(
     "/api/admin/credentials",

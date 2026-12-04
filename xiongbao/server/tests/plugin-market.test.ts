@@ -44,7 +44,7 @@ const app = (
   kind: "app",
   appKey: "",
   facts: facts(over),
-  listed: false,
+  holder: "preset",
   isAdmin: false,
   bots: [],
   ...rest,
@@ -147,75 +147,76 @@ describe("marketActionOf", () => {
     });
   });
 
-  test("an unlisted team-account app for a member is a grant request; an administrator installs it", () => {
-    const shared = { ...sharedBroker, ownerGrants: "admin" as const };
-    expect(marketActionOf(app(shared))).toEqual({
-      kind: "request",
-      requestKind: "grant",
+  test("a catalogue entry nobody added is add-first for a member", () => {
+    // 规格 §5.6：站点没有预置、本人也没加的目录条目，谁都先添加到「我的应用」，不再请管理员。
+    const absent = {
+      provider: "catalogue" as const,
+      present: false,
+      catalogueAuth: { kind: "none" as const },
+    };
+    expect(
+      marketActionOf(app(absent, { holder: "absent", appKey: "parallel" })),
+    ).toEqual({ kind: "add-first", appKey: "parallel" });
+    expect(
+      marketActionOf(
+        app(absent, { holder: "absent", appKey: "parallel", isAdmin: true }),
+      ),
+    ).toEqual({ kind: "add-first", appKey: "parallel" });
+  });
+
+  test("a shared-account preset is unavailable for a member with the sentence", () => {
+    expect(marketActionOf(app(sharedBroker))).toEqual({
+      kind: "unavailable",
+      reason: "这个应用用的是站点的共用账号，只给管理员的员工用。",
     });
-    expect(marketActionOf(app(shared, { isAdmin: true }))).toEqual({
+    // 站点存了令牌的预置也是站点的账号。
+    expect(
+      marketActionOf(
+        app({
+          provider: "catalogue",
+          catalogueAuth: { kind: "deployment-bearer" },
+          hasCredential: true,
+        }),
+      ),
+    ).toEqual({
+      kind: "unavailable",
+      reason: "这个应用用的是站点的共用账号，只给管理员的员工用。",
+    });
+    // 管理员装给自己的员工。
+    expect(marketActionOf(app(sharedBroker, { isAdmin: true }))).toEqual({
       kind: "install",
       via: "admin",
     });
   });
 
-  test("a listed app installs as listed", () => {
-    expect(marketActionOf(app({}, { listed: true }))).toEqual({
-      kind: "install",
-      via: "listed",
-    });
-  });
-
-  test("a listed personal-account app the member has not connected asks them to connect first", () => {
-    // 规格 5.3：「个人账号应用，你还没连账号 → 先连接账号」不分上不上架。
-    const personal = {
-      provider: "composio" as const,
-      authScheme: "OAUTH2",
-      accountMode: "personal" as const,
-    };
+  test("a member's own app holding its own token installs", () => {
+    // 他自己的令牌是他自己的，不是站点的账号。
     expect(
       marketActionOf(
         app(
-          { ...personal, personal: { usable: false } },
-          { listed: true, appKey: "composio-gmail" },
+          {
+            provider: "catalogue",
+            catalogueAuth: { kind: "deployment-bearer" },
+            hasCredential: true,
+          },
+          { holder: "own" },
         ),
       ),
-    ).toEqual({ kind: "connect-first", appKey: "composio-gmail" });
-    expect(
-      marketActionOf(
-        app(
-          { ...personal, personal: null },
-          { listed: true, appKey: "composio-gmail" },
-        ),
-      ),
-    ).toEqual({ kind: "connect-first", appKey: "composio-gmail" });
-    expect(
-      marketActionOf(
-        app({ ...personal, personal: { usable: true } }, { listed: true }),
-      ),
-    ).toEqual({ kind: "install", via: "listed" });
+    ).toEqual({ kind: "install", via: "give" });
   });
 
-  test("an owner-grantable personal app the member has connected is given", () => {
-    const personal = {
-      provider: "composio" as const,
-      authScheme: "OAUTH2",
-      accountMode: "personal" as const,
-      personal: { usable: true },
-    };
-    expect(marketActionOf(app(personal))).toEqual({
+  test("a preset that needs no site account installs for a member, whatever owner_grants says", () => {
+    // `owner_grants` 不再拦装预置（规格 §5.2）。
+    expect(marketActionOf(app({ ownerGrants: "admin" }))).toEqual({
       kind: "install",
       via: "give",
     });
-  });
-
-  test("a builtin app is given", () => {
     expect(marketActionOf(app({ catalogueAuth: { kind: "builtin" } }))).toEqual(
       { kind: "install", via: "give" },
     );
   });
 
-  test("a personal app the member has not connected asks them to connect first", () => {
+  test("a personal-account app the member has not connected asks them to connect first", () => {
     expect(
       marketActionOf(
         app({
@@ -235,18 +236,31 @@ describe("marketActionOf", () => {
             accountMode: "personal",
             personal: { usable: false },
           },
-          { appKey: "composio-gmail" },
+          { appKey: "composio-gmail", holder: "own" },
         ),
       ),
     ).toEqual({ kind: "connect-first", appKey: "composio-gmail" });
+    expect(
+      marketActionOf(
+        app({
+          provider: "composio",
+          authScheme: "OAUTH2",
+          accountMode: "personal",
+          personal: { usable: true },
+        }),
+      ),
+    ).toEqual({ kind: "install", via: "give" });
   });
 
-  test("an owner-grantable app is requested when the administrator closed giving", () => {
+  test("when the admin closed adding and installing, the member is told so", () => {
     expect(
       marketActionOf(
         app({ catalogueAuth: { kind: "builtin" }, mayGiveOwn: false }),
       ),
-    ).toEqual({ kind: "request", requestKind: "grant" });
+    ).toEqual({
+      kind: "unavailable",
+      reason: "管理员关掉了你自己添加和安装应用。",
+    });
   });
 
   test("an app missing its credential or failing is unavailable, with the reason", () => {
@@ -260,6 +274,22 @@ describe("marketActionOf", () => {
     expect(missing).toEqual({
       kind: "unavailable",
       reason: "它还没设置好，请联系管理员。",
+    });
+    // 自己添加的应用缺的那一步归他自己补。
+    expect(
+      marketActionOf(
+        app(
+          {
+            provider: "catalogue",
+            catalogueAuth: { kind: "deployment-bearer" },
+            hasCredential: false,
+          },
+          { holder: "own" },
+        ),
+      ),
+    ).toEqual({
+      kind: "unavailable",
+      reason: "它还没设置好。到这个应用的页面补上要填的东西。",
     });
     const failing = marketActionOf(
       app({ ...sharedBroker, composioConfigured: false }),
@@ -282,6 +312,8 @@ describe("marketActionOf", () => {
         catalogueAuth: { kind: "deployment-bearer" },
         hasCredential: false,
       }),
+      app(sharedBroker),
+      app({ mayGiveOwn: false }),
     ].map((input) => {
       const action = marketActionOf(input);
       expect(action.kind).toBe("unavailable");
@@ -291,23 +323,29 @@ describe("marketActionOf", () => {
       expect(reason).not.toMatch(/部署|OAuth|客户端|密钥|凭据/);
   });
 
-  test("an app the team has not added is an enable request for a member, and add-it-first for an administrator", () => {
-    const absent = {
-      provider: "catalogue" as const,
-      present: false,
-      catalogueAuth: { kind: "none" as const },
-    };
-    expect(marketActionOf(app(absent))).toEqual({
-      kind: "request",
-      requestKind: "enable",
-    });
-    expect(marketActionOf(app(absent, { listed: true }))).toEqual({
-      kind: "request",
-      requestKind: "enable",
-    });
-    expect(
-      marketActionOf(app(absent, { isAdmin: true, appKey: "parallel" })),
-    ).toEqual({ kind: "add-first", appKey: "parallel" });
+  test("nothing asks an admin any more: no input yields a request", () => {
+    const inputs: MarketInput[] = [];
+    for (const holder of ["own", "preset", "absent"] as const)
+      for (const isAdmin of [false, true])
+        for (const over of [
+          {},
+          sharedBroker,
+          { ownerGrants: "admin" as const },
+          { mayGiveOwn: false },
+          { present: false },
+          {
+            provider: "catalogue" as const,
+            catalogueAuth: { kind: "deployment-bearer" as const },
+          },
+        ])
+          inputs.push(app(over, { holder, isAdmin }));
+    for (const input of inputs)
+      expect([
+        "install",
+        "connect-first",
+        "add-first",
+        "unavailable",
+      ]).toContain(marketActionOf(input).kind);
   });
 });
 
@@ -364,7 +402,9 @@ describe("marketStatusOf", () => {
     ).toBe("待授权");
     expect(
       marketStatusOf(
+        // 共用账号的预置只在管理员的员工上能用（规格 §5.2），所以这一格是管理员的。
         app(sharedBroker, {
+          isAdmin: true,
           bots: [bot({ installed: true, state: "shared_not_approved" })],
         }),
       ),
@@ -391,6 +431,16 @@ describe("marketStatusOf", () => {
         }),
       ),
     ).toBe("连接异常");
+  });
+
+  test("a shared-account preset installed on a member's bot is 连接异常; on an admin's it reads as usual", () => {
+    const installed = [bot({ installed: true, state: "ready" })];
+    expect(marketStatusOf(app(sharedBroker, { bots: installed }))).toBe(
+      "连接异常",
+    );
+    expect(
+      marketStatusOf(app(sharedBroker, { bots: installed, isAdmin: true })),
+    ).toBe("已安装");
   });
 
   test("a missing credential is 缺少凭据 and an unreadable broker app is 连接异常, whatever is installed", () => {

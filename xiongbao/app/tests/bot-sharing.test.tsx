@@ -72,7 +72,22 @@ const PUBLISHED: TeamBot = {
 
 const writes: { url: string; method: string; body: unknown }[] = [];
 
-function serving(data: TeamBotsData, role: "admin" | "user") {
+/** 看的人自己的一个应用，一个工具给了 `grantedTo` 这些员工。 */
+function ownApp(id: string, title: string, grantedTo: string[]) {
+  return {
+    id,
+    title,
+    mine: true,
+    tools: [{ name: "read", ref: `${id}/read`, grantedTo }],
+    withdrawn: [],
+  };
+}
+
+function serving(
+  data: TeamBotsData,
+  role: "admin" | "user",
+  plugins: unknown = { catalogue: [], servers: [], skills: [] },
+) {
   writes.length = 0;
   global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -85,6 +100,8 @@ function serving(data: TeamBotsData, role: "admin" | "user") {
       return Response.json({});
     }
     if (url.includes("/api/team-bots")) return Response.json(data);
+    if (url.split("?")[0]?.endsWith("/api/plugins"))
+      return Response.json(plugins);
     if (url.includes("/shared-use/bot/")) return Response.json({ apps: [] });
     if (url.includes("/shared-use")) return Response.json({ requests: [] });
     return Response.json({
@@ -116,7 +133,7 @@ test("an unpublished Bot of yours offers to publish it", async () => {
       teamBots: [],
       publishable: [{ id: "expenses", name: "Expenses", title: "Finance" }],
     },
-    "user",
+    "admin",
   );
   const view = draw(BOT);
   const user = userEvent.setup({ document });
@@ -131,7 +148,7 @@ test("publishing to specific people sends them and their groups", async () => {
       teamBots: [],
       publishable: [{ id: "expenses", name: "Expenses", title: "Finance" }],
     },
-    "user",
+    "admin",
   );
   const view = draw(BOT);
   const user = userEvent.setup({ document });
@@ -161,15 +178,65 @@ test("publishing to specific people sends them and their groups", async () => {
 });
 
 test("a published Bot of yours can be updated, unpublished and its link copied", async () => {
+  serving({ teamBots: [PUBLISHED], publishable: [] }, "admin");
+  const view = draw(BOT);
+  expect(await view.findByRole("button", { name: "取消发布" })).toBeTruthy();
+  expect(view.getByRole("button", { name: "复制链接" })).toBeTruthy();
+  const user = userEvent.setup({ document });
+  await user.click(view.getByRole("button", { name: /发布对象/ }));
+  expect(await view.findByRole("button", { name: "更新" })).toBeTruthy();
+});
+
+test("sharing hides publish for a member", async () => {
+  // 服务器给普通用户的 `publishable` 本来就是空的；就算给了，界面也不画发布（own-apps 规格 §5.2a）。
+  serving(
+    {
+      teamBots: [],
+      publishable: [{ id: "expenses", name: "Expenses", title: "Finance" }],
+    },
+    "user",
+  );
+  const view = draw(BOT);
+  expect(await view.findByText("只有你能用它。")).toBeTruthy();
+  expect(view.queryByRole("button", { name: /发布对象/ })).toBeNull();
+  expect(view.queryByText("发布到团队")).toBeNull();
+});
+
+test("a member's Bot published before keeps its unpublish but offers no republish", async () => {
   serving({ teamBots: [PUBLISHED], publishable: [] }, "user");
   const view = draw(BOT);
   expect(await view.findByRole("button", { name: "取消发布" })).toBeTruthy();
   expect(view.getByRole("button", { name: "复制链接" })).toBeTruthy();
-  // Not an administrator: no group assignment.
+  // Not an administrator: no group assignment, and no publishing again.
   expect(view.queryByRole("button", { name: /分配给一个分组/ })).toBeNull();
+  expect(view.queryByRole("button", { name: /发布对象/ })).toBeNull();
+});
+
+test("before publishing, an admin is told which of their own apps come off the Bot", async () => {
+  serving(
+    {
+      teamBots: [],
+      publishable: [{ id: "expenses", name: "Expenses", title: "Finance" }],
+    },
+    "admin",
+    {
+      catalogue: [],
+      skills: [],
+      servers: [
+        ownApp("own-1", "我的笔记", ["expenses"]),
+        ownApp("own-2", "别的应用", ["someone-else"]),
+        { ...ownApp("team:docs", "站点文档", ["expenses"]), mine: false },
+      ],
+    },
+  );
+  const view = draw(BOT);
   const user = userEvent.setup({ document });
-  await user.click(view.getByRole("button", { name: /发布对象/ }));
-  expect(await view.findByRole("button", { name: "更新" })).toBeTruthy();
+  await user.click(await view.findByRole("button", { name: /发布对象/ }));
+  expect(
+    await view.findByText(
+      "发布出去的员工只能用站点预置的应用。发布时会撤掉它身上你自己的应用：我的笔记。",
+    ),
+  ).toBeTruthy();
 });
 
 test("an administrator can assign a published Bot to groups but not publish someone else's", async () => {

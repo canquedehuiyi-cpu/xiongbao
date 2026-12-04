@@ -74,7 +74,6 @@ export async function applyInstall(
           // 身上了，`revoked` 为空只是本来就没有，照样算拿掉。
           return client(path, { method: "DELETE", fallback });
         };
-      case "listed":
       case "admin":
         return async (agentId) => {
           // 整个应用一起装：按市场条目带来的全部操作引用提交。

@@ -20,8 +20,8 @@ import { statusTone } from "./market-card";
  * 逐个动作调整不放在市场里，每位已装的员工给一个「按动作调整」去装配页。全部取自市场汇总那一次读，
  * 不另发请求。
  *
- * 用户 2026-12-04 改了范围：人人独立，没有谁批准谁，所以市场里没有申请、撤回和申请进度。服务端仍可能
- * 给 `request`（要管理员先配好的应用），这里和 `unavailable` 一样只灰着按钮写原因。
+ * 用户 2026-12-04 改了范围：人人独立，没有谁批准谁，所以市场里没有申请、撤回和申请进度，服务端也不再给
+ * `request`（own-apps 规格 §5.6）。装不了的只有 `unavailable`，灰着按钮写服务端给的原因。
  */
 export function MarketSheet({
   item,
@@ -129,12 +129,9 @@ function Details({ item, bots }: { item: MarketItem; bots: MarketBot[] }) {
   );
 }
 
-/** 要管理员先配好的应用（服务端的 `request`）：市场里没有申请，只说现在装不了。 */
-const NEEDS_ADMIN = "这个应用要管理员先配好，暂时不能装。";
-
 /**
  * 灰着的主按钮，旁边写为什么。已经装在员工身上的，市场里拿不掉（服务端不给 `install`），说装在谁身上、
- * 去装配页改；只是要管理员先配好的那一句这时就不说了，免得和「装在：」自相矛盾。
+ * 去装配页改。
  */
 function NotInstallable({
   reason,
@@ -177,13 +174,6 @@ function MainAction({
           安装到员工…
         </Button>
       );
-    case "request":
-      return (
-        <NotInstallable
-          installedOn={installedOn}
-          reason={installedOn.length > 0 ? null : NEEDS_ADMIN}
-        />
-      );
     case "connect-first":
       return (
         <Link
@@ -195,10 +185,14 @@ function MainAction({
         </Link>
       );
     case "add-first":
+      /*
+       * 人人都能用：落在应用页的「我的应用」一节，在那里加给自己（own-apps 规格 §5.6）。管理员要加成站点预置，
+       * 同一节里有那个按钮。
+       */
       return (
         <Link
           className={buttonVariants({ size: "sm" })}
-          hash="team-app"
+          hash="app-settings"
           params={{ key: action.appKey }}
           to="/settings/connections/apps/$key"
         >

@@ -510,7 +510,7 @@ test(
 );
 
 test(
-  "团队版管理员在连接子页看到团队的应用（已为团队打开、发现应用）和只用已批准的 MCP 服务器",
+  "团队版管理员在连接子页看到站点预置的管理（已添加的站点预置、发现应用）和只用已批准的 MCP 服务器",
   async () => {
     const { container } = await renderAt(
       "/settings/connections/apps",
@@ -521,18 +521,22 @@ test(
     if (!team) throw new Error("没有 #team-apps 一节");
     const teamView = within(team as HTMLElement);
     expect(teamView.getByRole("heading", { level: 2 }).textContent).toBe(
-      "团队的应用",
+      "站点预置",
     );
     expect(team.textContent).toContain(TEAM_ADMIN_NOTE);
     const parts = teamView
       .getAllByRole("heading", { level: 3 })
       .map((heading) => heading.textContent);
-    expect(parts).toEqual(["已为团队打开", "发现应用", "更多应用"]);
-    // 已为团队打开的 Notion 指向它的管理页；还没打开的 Jira 在发现应用里。
+    expect(parts).toEqual(["已添加的站点预置", "发现应用", "更多应用"]);
+    // 已添加的 Notion 按它的行 id 指向它的管理页（管理员自己可能也有一份 Notion）；还没加的 Jira 在发现应用里。
     const notion = teamView.getByTestId("plugin-team:notion");
     expect(notion.getAttribute("href")).toBe(
-      "/settings/connections/apps/notion",
+      "/settings/connections/apps/team%3Anotion",
     );
+    // 按地址加站点预置的入口在这一节的标题行。
+    expect(
+      teamView.getByRole("button", { name: "按地址添加站点预置" }),
+    ).toBeTruthy();
     expect(teamView.getByTestId("plugin-jira").textContent).toContain("未添加");
     expect(teamView.getByTestId("plugin-directory").textContent).toContain(
       "浏览应用",
@@ -552,15 +556,21 @@ test(
       mcpView.getByRole("switch", { name: "只用已批准的 MCP 服务器" }),
     ).toBeTruthy();
     expect(settingKeysIn(mcp)).toEqual(["enterprise.mcpAllowlist"]);
-    // 节的顺序：你的格子、员工可用的连接器、团队的应用、MCP 服务器。
+    // 节的顺序：你的格子、我的应用、员工可用的连接器、站点预置的管理、MCP 服务器。管理员不另画给成员看的
+    // 「站点预置」一节：同一批预置就在管理那一节里。
     const titles = [...container.querySelectorAll("section > div h2, h2")]
       .map((heading) => heading.textContent)
       .filter((text, index, all) => all.indexOf(text) === index);
-    expect(titles.indexOf("团队的应用")).toBeLessThan(
+    expect(container.querySelector("#site-presets")).toBeNull();
+    expect(titles.indexOf("我的应用")).toBeGreaterThan(-1);
+    expect(titles.indexOf("我的应用")).toBeLessThan(
+      titles.indexOf("员工可用的连接器"),
+    );
+    expect(titles.indexOf("站点预置")).toBeLessThan(
       titles.indexOf("MCP 服务器"),
     );
     expect(titles.indexOf("员工可用的连接器")).toBeLessThan(
-      titles.indexOf("团队的应用"),
+      titles.indexOf("站点预置"),
     );
   },
   TEST_MS,
@@ -859,7 +869,7 @@ test(
 );
 
 test(
-  "团队的应用各行指向新的应用页（Task 22）",
+  "站点预置各行按行 id 指向新的应用页（Task 22）",
   async () => {
     const { container } = await renderAt(
       "/settings/connections/apps",
@@ -867,9 +877,10 @@ test(
       { reads: { "/api/plugins": TEAM_PLUGINS } },
     );
     const team = container.querySelector("section#team-apps") as HTMLElement;
+    // 按行 id：管理员自己也可能有同一个目录条目的一份，按目录键打开的是他自己那份。
     expect(
       within(team).getByTestId("plugin-team:notion").getAttribute("href"),
-    ).toBe("/settings/connections/apps/notion");
+    ).toBe("/settings/connections/apps/team%3Anotion");
     expect(
       within(team).getByTestId("plugin-directory").getAttribute("href"),
     ).toBe("/settings/connections/apps/browse/composio");

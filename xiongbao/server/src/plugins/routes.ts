@@ -577,8 +577,10 @@ export function createPluginRoutes(
         ...(server.sharedAccount && decisionRefusal(context) !== null
           ? { sharedAccount: { ...server.sharedAccount, connectedBy: null } }
           : {}),
-        // 和连接路由同一个判断：持有能力的管理员。会话里还写着 admin、角色已被收回的人按成员答。
+        // 和连接路由同一个判断：持有能力的管理员。会话里还写着 admin、角色已被收回的人按成员答。看的人自己
+        // 添加的应用固定用他自己的账号（Task 5 的 `appAccountOf`），他自己连。
         canConnect:
+          server.mine ||
           decisionRefusal(context) === null ||
           (!server.adminConnectOnly && server.accountMode !== "shared"),
       })),
@@ -4209,7 +4211,14 @@ export function createPluginRoutes(
        */
       const [serverId] = ref.split("/");
       if (!(await store.serverExists(serverId ?? ""))) {
-        return `${serverId} is not an app this deployment has added, so there is nothing for a Bot to reach. Add it first, and its tools can be granted then.`;
+        /*
+         * 读不到这个应用。最常见的原因是管理员把自己添加的应用装给别人的公开员工、或发布出去的员工：这一步在
+         * 员工主人的帧里做，管理员自己的行在那里读不到，而那位员工本来就只认站点预置。说那一句；其余答「找不到
+         * 这个应用」，不说是哪一种，也不把行的编号写出来（规格 §5.1）。
+         */
+        return (await store.carriesPresetsOnly(agentId, actor.id))
+          ? PUBLISHED_BOT_PRESETS_ONLY
+          : new ServerNotFoundError().message;
       }
       /*
        * The Bot has to exist as well, which the `bot` branch below already says in the same words.

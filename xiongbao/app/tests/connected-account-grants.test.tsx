@@ -48,6 +48,8 @@ type Provider = "composio" | "arcade";
 function server(
   provider: Provider,
   accountMode: "shared" | null = null,
+  /** 服务器替看的人答的「能不能连」：共用账号对普通用户是 false（own-apps 规格 §5.6）。 */
+  canConnect = true,
 ): PluginServer {
   return {
     authScheme: "OAUTH2",
@@ -64,6 +66,7 @@ function server(
     addedBy: null,
     dynamicClient: false,
     adminConnectOnly: false,
+    canConnect,
     accountMode,
     sharedVendorConnected: false,
     ownerGrants: "any",
@@ -105,7 +108,13 @@ function install(setup: Setup) {
   siblingReads.length = 0;
   const page: PluginsPage = {
     catalogue: [],
-    servers: [server(setup.provider, setup.accountMode ?? null)],
+    servers: [
+      server(
+        setup.provider,
+        setup.accountMode ?? null,
+        !(setup.accountMode === "shared" && setup.role !== "admin"),
+      ),
+    ],
     skills: [],
     botsMayCallBack: true,
     redirectUri: null,
