@@ -1244,13 +1244,9 @@ export function createPluginRoutes(
    */
   routes.get("/composio/apps", capable, async (context) => {
     /*
-     * INSIDE THE HANDLER, and the response returned. `requireAdmin` is a function that answers a
-     * response, not Hono middleware: put in the middleware position it typechecks against Hono's
-     * variadic signature, runs, and gates nothing at all, because nobody reads what it returned.
+     * 每个登录的人都能浏览（规格 §5.3）：从这里加的是他自己的应用。目录是用站点的平台密钥问来的，每人每天
+     * 浏览几次另有额度。
      */
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     if (!composio) {
       return context.json(
         { error: new BrokerUnconfiguredError().message },
@@ -1360,9 +1356,6 @@ export function createPluginRoutes(
    * name for it.
    */
   routes.post("/composio/apps", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     if (!composio) {
       return context.json(
         { error: new BrokerUnconfiguredError().message },
@@ -1372,7 +1365,16 @@ export function createPluginRoutes(
 
     const body = (await context.req.json().catch(() => null)) as {
       slug?: unknown;
+      target?: unknown;
     } | null;
+    /*
+     * 加到哪里、能不能加给自己，和另外两条添加路由同一个判断（规格 §5.3a）：不说就是加给自己，说 `preset` 只给
+     * 管理员；`ownerApps` 关掉的人加不了自己的。在读平台目录之前答，被拒绝的请求连厂商都不问。
+     */
+    const target = addTarget(context, body?.target);
+    if (target instanceof Response) return target;
+    const off = await ownAppsOff(context, target);
+    if (off) return off;
     /*
      * ASKED WITH `typeof` RATHER THAN OFF THE ANNOTATION, which is the same hazard the skill routes
      * below spell out twice (`:2064`, and again at the grant route): the body is JSON, so the type
@@ -1455,12 +1457,15 @@ export function createPluginRoutes(
         // second derivation is a second answer, which is the one thing `BrokerConnection` exists to
         // prevent. It decides what config the store creates at the vendor, and what the row records.
         connection: app.connection,
+        target,
       });
       return context.json({ server }, 201);
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 要加成站点预置，这次请求却没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
+      // 这个应用已经是站点预置：不是送来的东西写错了，而是已经有了，所以 409 和那句原话。
+      if (error instanceof PresetExistsError)
+        return context.json({ error: error.message }, 409);
       // The same mapping the add routes above make, for the same reason: a refusal an
       // administrator can correct comes back as itself rather than as a 500.
       if (
@@ -1802,7 +1807,7 @@ export function createPluginRoutes(
        * 身份，不是谁的会话；一个应用只有一个团队账号，已连接就先断开。和下面一样，路由里没有一处从请求读
        * 账号身份。
        */
-      const app = await appAccountOf(toolkit);
+      const app = await appAccountOf(toolkit, row);
       const shared =
         app?.mode === "shared" && schemeKind(row.authScheme) !== "none";
       if (shared) {
@@ -2717,9 +2722,12 @@ export function createPluginRoutes(
   /*
    * 应用的账号模式与团队账号（X1）。只认识地址的 store（老的测试替身、没有账号模式的装配）没有这个方法，
    * 那就当作 Personal，与 0180 之前一样。
+   *
+   * 问的是哪一行：调用人自己的 `own-` 行固定用他自己的账号（规格 §5.3），不看同一个应用上站点预置的账号
+   * 模式，答 null（Personal）。别的行读站点那一行的账号模式。
    */
-  const appAccountOf = (toolkit: string) =>
-    typeof store.appAccount === "function"
+  const appAccountOf = (toolkit: string, row: { id: string }) =>
+    typeof store.appAccount === "function" && !row.id.startsWith("own-")
       ? store.appAccount(toolkit)
       : Promise.resolve(null);
 
@@ -2736,7 +2744,9 @@ export function createPluginRoutes(
   ): Promise<"personal" | "shared" | null> => {
     const row = await store.serverAddress(serverId);
     const toolkit = row ? toolkitOf(row.url) : null;
-    return toolkit ? ((await appAccountOf(toolkit))?.mode ?? null) : null;
+    return row && toolkit
+      ? ((await appAccountOf(toolkit, row))?.mode ?? null)
+      : null;
   };
 
   const brokeredAppFor = async (
@@ -2760,7 +2770,7 @@ export function createPluginRoutes(
         refusal: { error: PERSON_UNCONFIGURED, status: 503 },
       };
     }
-    const app = await appAccountOf(toolkit);
+    const app = row ? await appAccountOf(toolkit, row) : null;
     return {
       toolkit,
       shared:

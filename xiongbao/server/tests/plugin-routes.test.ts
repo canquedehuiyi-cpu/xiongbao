@@ -858,6 +858,7 @@ function directoryApp(
     logo?: string | null;
     by: string;
     connection: BrokerConnection;
+    target?: string;
   }> = [];
   /**
    * Which of this store's ID-BEARING reads the route made, in order.
@@ -1093,30 +1094,38 @@ describe("the Composio directory", () => {
         logo: "https://example.com/slack.svg",
         by: ADMIN.email,
         connection: { kind: "consent" },
+        // 不说加到哪里就是加给自己（规格 §5.3），管理员也一样；说 `preset` 才是站点预置。
+        target: "own",
       },
     ]);
   });
 
-  test("somebody who is not an administrator sees none of it", async () => {
-    // Enabling an app writes every one of its actions in front of a model, which is the same
-    // decision as adding an MCP server and stays an administrator's.
+  /*
+   * 原来成员两扇门都是 403：启用应用是管理员的事。规格 §5.3a 之后人人都能浏览平台应用目录、把应用加成自己的；
+   * 站点预置仍只给管理员。
+   */
+  test("somebody who is not an administrator browses and adds their own, but not a site preset", async () => {
     const { added, app } = directoryApp(undefined, "user");
 
     expect(
       (await app.request("http://xiongbao.test/api/plugins/composio/apps"))
         .status,
-    ).toBe(403);
+    ).toBe(200);
 
-    const posted = await app.request(
-      "http://xiongbao.test/api/plugins/composio/apps",
-      {
+    const post = (body: unknown) =>
+      app.request("http://xiongbao.test/api/plugins/composio/apps", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ slug: "slack" }),
-      },
-    );
-    expect(posted.status).toBe(403);
+        body: JSON.stringify(body),
+      });
+    const preset = await post({ slug: "slack", target: "preset" });
+    expect(preset.status).toBe(403);
     expect(added).toEqual([]);
+
+    expect((await post({ slug: "slack" })).status).toBe(201);
+    expect(added.map((input) => [input.slug, input.target])).toEqual([
+      ["slack", "own"],
+    ]);
   });
 
   test("a vendor failure is Composio's own sentence on both doors, not a 500", async () => {

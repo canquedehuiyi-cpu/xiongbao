@@ -2296,6 +2296,78 @@ export function createPluginStore(options: PluginStoreOptions) {
   }
 
   /**
+   * 删本人自己的平台应用时，他在平台那边的连接还有没有别的应用在用（规格 §5.3a）。
+   *
+   * - `"app"`：他还读得到同一个应用的另一行（站点预置，或者他名下的另一行）。连接是按「应用 + 人」记的，那一行
+   *   用的就是这个连接，所以整个留着，本地的连接行也不删。
+   * - `"provider"`：Arcade 按「人 + 认证提供商」存连接。他名下另一个平台应用、或者他连着的另一个应用和这个
+   *   是同一个提供商，在厂商那边撤销会连那个一起断（删 Gmail 连日历也断）。所以厂商那边不撤，只删这个应用在
+   *   本地的连接行。问不出提供商的当作同一个，留着：多留一个连接，好过弄断他在用的应用。
+   * - `null`：没有别的应用在用，照常撤本人的。
+   *
+   * 只读调用人自己能读到的行（本人的帧），不碰别人的。
+   */
+  async function ownConnectionStillUsed(input: {
+    rowId: string;
+    url: string;
+    toolkit: string;
+    userId: string;
+  }): Promise<"app" | "provider" | null> {
+    const [sameApp] = await database
+      .select({ id: mcpServers.id })
+      .from(mcpServers)
+      .where(and(eq(mcpServers.url, input.url), ne(mcpServers.id, input.rowId)))
+      .limit(1);
+    if (sameApp) return "app";
+
+    const authProviderOf = broker?.authProviderOf?.bind(broker);
+    if (!broker || !authProviderOf) return null;
+    const ownRows = await database
+      .select({ url: mcpServers.url })
+      .from(mcpServers)
+      .where(
+        and(
+          eq(mcpServers.tenantId, input.userId),
+          like(mcpServers.id, "own-%"),
+          ne(mcpServers.id, input.rowId),
+        ),
+      );
+    const connected = await database
+      .select({ toolkit: composioConnections.toolkit })
+      .from(composioConnections)
+      .where(
+        and(
+          eq(composioConnections.userId, input.userId),
+          eq(composioConnections.provider, brokerProvider),
+        ),
+      );
+    const others = new Set(
+      [
+        ...ownRows.map((row) => appOf(row.url)),
+        ...connected.map((row) => row.toolkit),
+      ].filter(
+        (toolkit): toolkit is string =>
+          toolkit !== null && toolkit !== input.toolkit,
+      ),
+    );
+    if (others.size === 0) return null;
+
+    // `undefined` 是没问出来（超时、厂商出错），`null` 是厂商说没有提供商。
+    const providerOf = (toolkit: string) =>
+      withVendorDeadline(() => authProviderOf(toolkit)).catch(() => undefined);
+    const provider = await providerOf(input.toolkit);
+    if (provider === null) return null;
+    if (provider === undefined) return "provider";
+    for (const other of [...others].sort()) {
+      const theirs = await providerOf(other);
+      if (theirs === undefined) return "provider";
+      if (theirs !== null && theirs.toLowerCase() === provider.toLowerCase())
+        return "provider";
+    }
+    return null;
+  }
+
+  /**
    * 断开、移除、切换之后，结束这个人在同一认证提供商下、厂商也已经结束了的兄弟应用的连接行（
    * 级联放在 store 里给不经过断开路由的路径用）。
    *
@@ -4370,9 +4442,10 @@ export function createPluginStore(options: PluginStoreOptions) {
    */
   async function brokeredAppRow(
     toolkit: string,
+    whose: "caller" | "site" = "caller",
   ): Promise<BrokeredAppRow | null> {
     const url = `${brokered.scheme}${toolkit}`;
-    return (await brokeredAppRowsAt([url])).get(url) ?? null;
+    return (await brokeredAppRowsAt([url], whose)).get(url) ?? null;
   }
 
   /**
@@ -4393,12 +4466,23 @@ export function createPluginStore(options: PluginStoreOptions) {
    *
    * EMPTY IN, EMPTY OUT AND NO QUERY, because `inArray` with no values is a statement no database
    * needs to be asked.
+   *
+   * 调用人自己的那一行先应答（规格 §5.3a，协调者裁定）：调用人名下的 `own-` 行排在最前，其余仍按编号。
+   * 不然一行旧的团队行 `composio-<slug>` 按编号排在 `own-` 前面，成员自己加的平台应用就被当成那一行，
+   * 账号方式、认证方式都读成它的，共用账号的团队行还会让他自己的应用被当成站点共用账号拒绝。
+   * 这和 {@link ownRowFirst} 是同一条规则。
+   *
+   * `whose` 为 `"site"` 时只看站点的行（不看任何人的 `own-` 行），仍按编号：问的是站点预置本身
+   * （管理员加成预置、团队账号、账号模式），管理员自己名下同一个应用的那一行不能顶替它。
    */
   async function brokeredAppRowsAt(
     urls: string[],
+    whose: "caller" | "site" = "caller",
   ): Promise<Map<string, BrokeredAppRow>> {
     const answering = new Map<string, BrokeredAppRow>();
     if (urls.length === 0) return answering;
+    const own = sql`${mcpServers.id} like 'own-%'`;
+    const notOwn = sql`${mcpServers.id} not like 'own-%'`;
     const rows = await database
       .select({
         id: mcpServers.id,
@@ -4411,8 +4495,19 @@ export function createPluginStore(options: PluginStoreOptions) {
         sharedVerified: mcpServers.sharedVerified,
       })
       .from(mcpServers)
-      .where(inArray(mcpServers.url, urls))
-      .orderBy(asc(mcpServers.id));
+      .where(
+        whose === "site"
+          ? and(inArray(mcpServers.url, urls), notOwn)
+          : inArray(mcpServers.url, urls),
+      )
+      .orderBy(
+        ...(whose === "caller"
+          ? [
+              sql`case when ${mcpServers.tenantId} = ${currentTenant()} and ${own} then 0 else 1 end`,
+            ]
+          : []),
+        asc(mcpServers.id),
+      );
     for (const row of rows) {
       if (!answering.has(row.url)) {
         answering.set(row.url, {
@@ -5521,7 +5616,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * row only stops the next enable from using it. So the answer says whether such an app stands.
        */
       const stillInUseByEnabledApp = adminConnectOnly(
-        await brokeredAppScheme(input.toolkit),
+        (await brokeredAppRow(input.toolkit, "site"))?.authScheme ?? null,
       );
       return { removed, stillInUseByEnabledApp };
     },
@@ -5570,13 +5665,23 @@ export function createPluginStore(options: PluginStoreOptions) {
        * prevent. It decides what config is created at the vendor, and it is what this row records.
        */
       connection: BrokerConnection;
+      /**
+       * 加成站点预置还是加给自己（规格 §5.3a）；不说见 {@link defaultTarget}。
+       *
+       * 加给自己：在本人名下建一行（{@link ownRowId}，同一个应用再加一次是同一行），指向站点那份认证配置。
+       * 站点还没有那份配置时照样由 `ensureAuthConfig` 建，用的是站点的平台身份；本人不能建、改、删它。
+       * 同一个应用已经是站点预置时拒绝（{@link PresetExistsError}）。
+       */
+      target?: ServerTarget;
     }): Promise<ServerRecord> {
       // Before anything at all. A deployment with no key has no catalogue for this app to have been
       // chosen from, so there is nothing here to half-do and nothing to say but the setting.
       if (!broker) throw new BrokerUnconfiguredError();
+      const target = input.target ?? (await defaultTarget());
       // Before the broker is asked for anything: a config made at Composio for a row this frame
-      // could not then write would be one nothing here names (G01-E P10).
-      requireServerWriter();
+      // could not then write would be one nothing here names (G01-E P10). 加给自己要在本人的帧里。
+      if (target === "preset") requireServerWriter();
+      const stamp = target === "own" ? ownStamp() : TEAM_TENANT;
 
       const url = `${brokered.scheme}${input.slug}`;
       if (appOf(url) !== input.slug) {
@@ -5586,13 +5691,45 @@ export function createPluginStore(options: PluginStoreOptions) {
       }
 
       /*
+       * 加给自己：同一个应用已经是站点预置（团队行）就拒绝，在问厂商之前，厂商那边什么都不建。本人名下已经有
+       * 这个应用就是那一行，不再建第二行。站点预置的编号照旧是 `composio-<slug>`。
+       */
+      let rowId = `${brokered.idPrefix}${input.slug}`;
+      if (target === "own") {
+        const [preset] = await database
+          .select({ id: mcpServers.id })
+          .from(mcpServers)
+          .where(
+            and(eq(mcpServers.tenantId, TEAM_TENANT), eq(mcpServers.url, url)),
+          )
+          .limit(1);
+        if (preset) throw new PresetExistsError();
+        const [mine] = await database
+          .select({ id: mcpServers.id })
+          .from(mcpServers)
+          .where(
+            and(
+              eq(mcpServers.tenantId, stamp),
+              eq(mcpServers.url, url),
+              like(mcpServers.id, "own-%"),
+            ),
+          )
+          .orderBy(asc(mcpServers.id))
+          .limit(1);
+        rowId = mine?.id ?? ownRowId();
+      }
+      /** 加给自己问调用人自己的那一行，加成预置问站点那一行（见 {@link brokeredAppRowsAt}）。 */
+      const whose = target === "own" ? "caller" : "site";
+
+      /*
        * WHAT THE ROW ALREADY SAYS, READ BEFORE ANYTHING IS WRITTEN, because after the upsert this
        * question cannot be asked any more — the insert below would have answered it.
        *
        * It is the scheme the app's ANSWERING row records, which is what every brokered reader
        * resolves and is not always the row the upsert names. See {@link brokeredAppRow}.
        */
-      const recorded = await brokeredAppScheme(input.slug);
+      const recorded =
+        (await brokeredAppRow(input.slug, whose))?.authScheme ?? null;
 
       /*
        * A server-to-server grant's config carries this deployment's own client, read out of the vault
@@ -5650,13 +5787,16 @@ export function createPluginStore(options: PluginStoreOptions) {
        * server id to reach for — which is how four review rounds each moved one site onto the
        * resolved row and left the next one standing. See {@link _EnableNamesTheRow}: after this
        * statement there is exactly one id in scope, and it is the answering row's.
+       *
+       * `rowId` 是这条插入要写的编号。加成预置时它就是拼出来的 `composio-<slug>`，下面照旧不拿它当应答行，
+       * 应答行重新读；加给自己时本人那一行就是应答行（{@link brokeredAppRowsAt} 让它排在最前），两者是同一个。
        */
       await database
         .insert(mcpServers)
         .values({
-          id: `${brokered.idPrefix}${input.slug}`,
-          // The team's, like every server (G01-E P10).
-          tenantId: TEAM_TENANT,
+          id: rowId,
+          // The team's, like every server (G01-E P10) — or, added as one's own, the caller's.
+          tenantId: stamp,
           title: input.title,
           logo: input.logo ?? null,
           // The broker, whoever publishes the app behind it. `vendor` is what the first-party rule
@@ -5775,8 +5915,10 @@ export function createPluginStore(options: PluginStoreOptions) {
        * in a binding so that nothing below can take it by mistake.
        */
       const answering =
-        (await brokeredAppRow(input.slug))?.id ??
-        `${brokered.idPrefix}${input.slug}`;
+        target === "own"
+          ? rowId
+          : ((await brokeredAppRow(input.slug, "site"))?.id ??
+            `${brokered.idPrefix}${input.slug}`);
 
       /**
        * WHICH ROW EACH ACT OF AN ENABLE NAMES, WRITTEN DOWN BECAUSE NOTHING ELSE CAN SAY IT.
@@ -6154,7 +6296,28 @@ export function createPluginStore(options: PluginStoreOptions) {
        */
       const toolkit = existing ? accessFor(existing, null).toolkit : null;
 
-      if (toolkit) {
+      /*
+       * 本人自己的平台应用（规格 §5.3a）：删的只是本人那一行。站点的认证配置是整个站点每个应用一份，别人的行
+       * 可能正指着它，所以不删；撤的只是本人的连接，而且只在本人没有别的应用还在用它的时候
+       * （{@link ownConnectionStillUsed}）。Arcade 按提供商连带结束兄弟应用的那一段也不走：只断本人、
+       * 且本人没有别的应用在用的那个连接。旧的、管理员本人印记的行是他自己的应用，同样处理。
+       */
+      const ownRow = isCallersOwnRow(existing);
+      const me = currentTenant();
+      const kept =
+        toolkit && ownRow
+          ? await ownConnectionStillUsed({
+              rowId: target,
+              url: existing.url,
+              toolkit,
+              userId: me,
+            })
+          : null;
+      /** 只有本人的、而且同一个连接还有别的应用在用时，厂商那边一个都不撤。 */
+      const askVendor = kept === null;
+      const mine = ownRow ? eq(composioConnections.userId, me) : undefined;
+
+      if (toolkit && kept !== "app") {
         /*
          * Read before anything is deleted, because the revokes below need the people and the rows
          * are where the people are. Sorted, so two removals of the same app revoke in the same
@@ -6164,7 +6327,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           database
             .select({ userId: composioConnections.userId })
             .from(composioConnections)
-            .where(eq(composioConnections.toolkit, toolkit))
+            .where(and(eq(composioConnections.toolkit, toolkit), mine))
             .orderBy(asc(composioConnections.userId)),
         );
         const people = withConnection;
@@ -6174,9 +6337,13 @@ export function createPluginStore(options: PluginStoreOptions) {
          * 提供商存连接）——那是他正在用的，与这次移除无关。所以不撤名字、不接兄弟级联；只有真撤掉了
          * 第二个账号才记审计。没有第二个账号的人什么都不做，账号行随下面的 `forgetApp` 一起删掉。
          */
-        const accountsOnly = await reach(() =>
-          accountsWithoutConnection({ toolkit }),
-        );
+        const accountsOnly = askVendor
+          ? await reach(() =>
+              accountsWithoutConnection(
+                ownRow ? { toolkit, userId: me } : { toolkit },
+              ),
+            )
+          : [];
         const furtherEnded = new Set<string>();
         for (const held of accountsOnly) {
           const ids = await reach(() =>
@@ -6212,12 +6379,12 @@ export function createPluginStore(options: PluginStoreOptions) {
         for (const connection of connected) {
           vendorRevocationRequested.set(
             connection.userId,
-            broker
+            broker && askVendor
               ? await broker.revoke({ userId: connection.userId, toolkit })
               : false,
           );
           // 每个人在这个应用上的另一个账号也一并撤掉；团队身份没有另一个账号。
-          if (connection.userId !== teamIdentity) {
+          if (askVendor && connection.userId !== teamIdentity) {
             await revokeFurtherAccounts(
               toolkit,
               connection.userId,
@@ -6231,9 +6398,13 @@ export function createPluginStore(options: PluginStoreOptions) {
         await reach(() =>
           database
             .delete(composioConnections)
-            .where(eq(composioConnections.toolkit, toolkit)),
+            .where(and(eq(composioConnections.toolkit, toolkit), mine)),
         );
-        await reach(() => accounts.forgetApp(toolkit));
+        await reach(() =>
+          ownRow
+            ? accounts.forget({ toolkit, userId: me })
+            : accounts.forgetApp(toolkit),
+        );
 
         /*
          * 兄弟应用的级联（移除应用时）。Arcade 按「用户 + 认证提供商」存连接：上面撤掉这个
@@ -6243,7 +6414,7 @@ export function createPluginStore(options: PluginStoreOptions) {
          * 的）。只结束「提供商相同、厂商也答没有连接」的；问不到的留着，不猜——那个应用自己的页面下次
          * 打开时会再核对。Composio 的 broker 没有 `authProviderOf`，这一段不做任何事。
          */
-        for (const person of people) {
+        for (const person of ownRow ? [] : people) {
           if (vendorRevocationRequested.get(person.userId) !== true) continue;
           await endSiblingsAfterRevoke({
             toolkit,
@@ -6321,8 +6492,8 @@ export function createPluginStore(options: PluginStoreOptions) {
         }
 
         // Last of all, for the reason above, and skipped entirely on a deployment with no
-        // broker to have made one.
-        if (broker) await broker.deleteAuthConfig(toolkit);
+        // broker to have made one. 本人的行不删：那份配置是站点的，别人的行也指着它。
+        if (broker && !ownRow) await broker.deleteAuthConfig(toolkit);
       }
 
       // Every Bot's grants and the row together, as one step; for a team server across every person
@@ -8925,7 +9096,10 @@ export function createPluginStore(options: PluginStoreOptions) {
           .where(eq(mcpServers.accountMode, "shared"))
           .orderBy(asc(mcpServers.id))
       ).filter((row) => appOf(row.url) !== null);
-      const answering = await brokeredAppRowsAt(marked.map((row) => row.url));
+      const answering = await brokeredAppRowsAt(
+        marked.map((row) => row.url),
+        "site",
+      );
       const shared = marked.filter(
         (row) => answering.get(row.url)?.id === row.id,
       );
@@ -10992,7 +11166,8 @@ export function createPluginStore(options: PluginStoreOptions) {
     },
 
     /**
-     * 一个 broker 应用的账号模式与团队账号（X1），读自应用的应答行。非 broker 应用答 null。
+     * 一个 broker 应用的账号模式与团队账号（X1），读自站点那一行（团队行，不看任何人的 `own-` 行）。
+     * 非 broker 应用答 null。本人的 `own-` 行没有账号模式，固定用本人的账号（规格 §5.3）。
      */
     async appAccount(toolkit: string): Promise<{
       appId: string;
@@ -11007,7 +11182,7 @@ export function createPluginStore(options: PluginStoreOptions) {
         verifiedAt: string | null;
       } | null;
     } | null> {
-      const app = await brokeredAppRow(toolkit);
+      const app = await brokeredAppRow(toolkit, "site");
       if (!app) return null;
       const [row] = await database
         .select({
@@ -11086,7 +11261,7 @@ export function createPluginStore(options: PluginStoreOptions) {
      */
     async countPeopleConnectedTo(toolkit: string): Promise<number> {
       requireServerWriter();
-      const app = await brokeredAppRow(toolkit);
+      const app = await brokeredAppRow(toolkit, "site");
       const [row] = app
         ? await database
             .select({ tenantId: mcpServers.tenantId })
@@ -11114,7 +11289,7 @@ export function createPluginStore(options: PluginStoreOptions) {
       failures: { account: string; error: string }[];
     }> {
       requireServerWriter();
-      const app = await brokeredAppRow(input.toolkit);
+      const app = await brokeredAppRow(input.toolkit, "site");
       const [row] = app
         ? await database
             .select({ tenantId: mcpServers.tenantId })

@@ -469,11 +469,12 @@ describe("changing the deployment's apps, by somebody whose admin role was taken
     expect(vendor).toEqual([]);
   });
 
-  test("enabling a brokered app is answered the same way, and no auth config is made at the vendor for a row that could not be written", async () => {
+  test("enabling a brokered app as a site preset is answered the same way, and no auth config is made at the vendor for a row that could not be written", async () => {
     const before = await everything();
     vendor.length = 0;
     const response = await request(DEMOTED, "POST", "/composio/apps", {
       slug: NEW_APP,
+      target: "preset",
     });
     expect({ status: response.status, body: await response.json() }).toEqual({
       status: 403,
@@ -482,6 +483,28 @@ describe("changing the deployment's apps, by somebody whose admin role was taken
     expect(await everything()).toEqual(before);
     // 目录是读出来的；在厂商那边留下东西的那一步（建 auth config）没有走到。
     expect(vendor).toEqual(["listApps"]);
+  });
+
+  /*
+   * 原来不说加到哪里的启用也是 403。规格 §5.3a 之后不说就是加给自己：角色收回了，他就是一位成员，加的是他自己
+   * 名下的一行，指向站点那份认证配置。团队行照旧没有变。
+   */
+  test("enabling a brokered app without saying where adds it to themselves, and leaves the team's apps alone", async () => {
+    const before = await everything();
+    const response = await request(DEMOTED, "POST", "/composio/apps", {
+      slug: NEW_APP,
+    });
+    expect(response.status).toBe(201);
+    const { server } = (await response.json()) as { server: { id: string } };
+    expect(server.id.startsWith("own-")).toBeTrue();
+    const [row] = await asPlatform(() =>
+      database
+        .select({ tenantId: mcpServers.tenantId })
+        .from(mcpServers)
+        .where(sql`${mcpServers.id} = ${server.id}`),
+    );
+    expect(row?.tenantId).toBe(DEMOTED);
+    expect((await everything()).servers).toEqual(before.servers);
   });
 });
 

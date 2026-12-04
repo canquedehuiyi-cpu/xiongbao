@@ -585,6 +585,7 @@ tests/otel-exporter-compat.test.ts
 tests/otel-sdk-lifecycle.test.ts
 tests/outbound-guard.test.ts
 tests/own-app-tools-refresh.integration.test.ts
+tests/own-apps-brokered.integration.test.ts
 tests/own-apps-grants.integration.test.ts
 tests/own-apps-rls.integration.test.ts
 tests/own-apps-routes.integration.test.ts

@@ -126,8 +126,13 @@ describe("目录带出在等客户端的应用", () => {
     expect(body.awaitingClient).toEqual([]);
   });
 
-  test("成员仍然读不到目录", async () => {
-    expect((await get(appFor("user"), "/composio/apps")).status).toBe(403);
+  // 原来成员读不到目录（403）。规格 §5.3 之后人人都能浏览平台应用目录，从这里加的是自己的应用。
+  test("成员也读得到目录", async () => {
+    const response = await get(appFor("user"), "/composio/apps");
+    expect(response.status).toBe(200);
+    expect(
+      (await response.json()).apps.map((entry: { slug: string }) => entry.slug),
+    ).toEqual(["slack"]);
   });
 });
 
