@@ -503,3 +503,38 @@ test("部分没成：成功的一句是平常的颜色，只有没成的一句�
   expect(done.className).toContain("text-muted-foreground");
   expect(done.className).not.toContain("text-destructive");
 });
+
+test("已装在员工身上、却装不了的项：不说「暂时不能装」，说已装在谁身上、去装配页拿掉", async () => {
+  const page = fixture({
+    items: [
+      item("routines", "例行任务", {
+        category: "open",
+        action: { kind: "request", requestKind: "grant" },
+        bots: states({ a1: { installed: true }, c3: { installed: true } }),
+        status: "已安装",
+      }),
+      item("drive", "网盘", {
+        category: "open",
+        action: { kind: "unavailable", reason: "它还没设置好，请联系管理员。" },
+        bots: states({ b2: { installed: true } }),
+        status: "缺少凭据",
+      }),
+    ],
+  });
+  const { view } = draw("/capabilities/plugins", page);
+  let sheet = await openCard(view, "例行任务");
+  expect(
+    within(sheet).getByText("已装在 阿一、丙三 上；要拿掉，到员工装配页里改。"),
+  ).toBeTruthy();
+  expect(within(sheet).queryByText(/暂时不能装/)).toBeNull();
+  await userEvent.click(within(sheet).getByRole("button", { name: "关闭" }));
+  await waitFor(() =>
+    expect(view.queryByRole("dialog", { name: "例行任务" })).toBeNull(),
+  );
+
+  sheet = await openCard(view, "网盘");
+  expect(within(sheet).getByText("它还没设置好，请联系管理员。")).toBeTruthy();
+  expect(
+    within(sheet).getByText("已装在 贝二 上；要拿掉，到员工装配页里改。"),
+  ).toBeTruthy();
+});

@@ -112,7 +112,11 @@ function Details({ item, bots }: { item: MarketItem; bots: MarketBot[] }) {
         </section>
 
         <div className="flex flex-wrap items-center gap-[7px] border-border border-t pt-[14px]">
-          <MainAction item={item} onPick={() => setPicking(true)} />
+          <MainAction
+            installedOn={installedOn.map((state) => name(state.agentId))}
+            item={item}
+            onPick={() => setPicking(true)}
+          />
         </div>
       </div>
       <BotPicker
@@ -128,14 +132,28 @@ function Details({ item, bots }: { item: MarketItem; bots: MarketBot[] }) {
 /** 要管理员先配好的应用（服务端的 `request`）：市场里没有申请，只说现在装不了。 */
 const NEEDS_ADMIN = "这个应用要管理员先配好，暂时不能装。";
 
-/** 灰着的主按钮，旁边写为什么。 */
-function NotInstallable({ reason }: { reason: string }) {
+/**
+ * 灰着的主按钮，旁边写为什么。已经装在员工身上的，市场里拿不掉（服务端不给 `install`），说装在谁身上、
+ * 去装配页改；只是要管理员先配好的那一句这时就不说了，免得和「装在：」自相矛盾。
+ */
+function NotInstallable({
+  reason,
+  installedOn,
+}: {
+  reason: string | null;
+  installedOn: string[];
+}) {
   return (
     <>
       <Button disabled size="sm" variant="outline">
         不可安装
       </Button>
-      <p className="text-muted-foreground">{reason}</p>
+      {reason ? <p className="text-muted-foreground">{reason}</p> : null}
+      {installedOn.length > 0 ? (
+        <p className="text-muted-foreground">
+          {`已装在 ${installedOn.join("、")} 上；要拿掉，到员工装配页里改。`}
+        </p>
+      ) : null}
     </>
   );
 }
@@ -143,9 +161,12 @@ function NotInstallable({ reason }: { reason: string }) {
 /** 抽屉底部的主按钮，按服务端给的 `action`（设计 §5.3 的表，申请一行按用户 2026-12-04 的改动去掉）。 */
 function MainAction({
   item,
+  installedOn,
   onPick,
 }: {
   item: MarketItem;
+  /** 装着它的员工的名字。 */
+  installedOn: string[];
   onPick: () => void;
 }) {
   const action = item.action;
@@ -157,7 +178,12 @@ function MainAction({
         </Button>
       );
     case "request":
-      return <NotInstallable reason={NEEDS_ADMIN} />;
+      return (
+        <NotInstallable
+          installedOn={installedOn}
+          reason={installedOn.length > 0 ? null : NEEDS_ADMIN}
+        />
+      );
     case "connect-first":
       return (
         <Link
@@ -180,7 +206,9 @@ function MainAction({
         </Link>
       );
     case "unavailable":
-      return <NotInstallable reason={action.reason} />;
+      return (
+        <NotInstallable installedOn={installedOn} reason={action.reason} />
+      );
     default: {
       const unreachable: never = action;
       return unreachable;
