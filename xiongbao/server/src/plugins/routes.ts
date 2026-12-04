@@ -84,7 +84,9 @@ import {
 } from "./personal-defaults";
 import { type AccountRef, anotherArcadeAccount } from "./shared-accounts";
 import {
+  admits,
   asSharedUseApproval,
+  covers,
   exposureOf,
   type SharedUseApproval,
 } from "./shared-use";
@@ -5148,7 +5150,8 @@ export function createPluginRoutes(
    *   启用（它要选认证方式，批准替不了）。上架不授予。
    * - `grant`：走现有的授予（`asBotOwner` + `enablementDecision` + `store.grant`）。不带 `refs` 只授予标为
    *   只读、非破坏性的动作；带 `refs` 时只授予这些，且每一个都必须是这个应用的动作。应用用团队账号时，同时
-   *   为这位员工记下共享使用批准（与管理员在 `/grants` 上保存一样，{@link sharedGrantApproval}），装上就能用。
+   *   为这位员工记下共享使用批准，保证申请人装上就能用；做不到（员工没有主人、申请人不在员工的使用范围里）
+   *   时 409，什么都不写，申请保持待处理。
    *   `openToMembers` 为真时顺带上架（与 `POST /listings` 同一个写法），以后成员装它不用再申请。
    */
   const carryOutApproval = async (
@@ -5274,6 +5277,54 @@ export function createPluginRoutes(
             error: `「${title}」没有标为只读的动作，在这里批准什么也授予不了。请在${appsPageZh()}为这位员工逐个选择可以使用的动作，再处理这条申请。`,
             status: 409 as const,
           };
+        /*
+         * 应用用团队账号：批准就是管理员同意申请人经这位员工用它，所以批准之后申请人必须真的用得上
+         * （规格 5.4「保证装上就能用」）。在授予之前、在员工主人的帧里定好：
+         * - 员工没有主人：团队账号只给有主人的员工用，没有地方记批准，409，什么都不写。
+         * - 已有的批准（管理员或主人定的，`approvalFor` 只认仍有效的）覆盖员工此刻的开放范围就沿用；否则这次
+         *   批准就是管理员的新决定，改写成员工此刻的开放范围（`exposureOf`，记为管理员的批准）。
+         * - 用闸门同一个判断（`admits`）问申请人在不在这份批准里；不在（比如申请之后员工被收回了发布），
+         *   409，什么都不写。
+         * 在逐个动作的检查之前问，所以没有主人的员工答的是这句话。批准在检查之后、授予之前写下：授予中途
+         * 失败时留下的只是一份没有授予就用不上的批准。
+         */
+        let sharedApproval: {
+          appId: string;
+          approval: SharedUseApproval;
+        } | null = null;
+        if (sharedUse && server.accountMode === "shared") {
+          const owner = await sharedUse.audience.ownerOf(request.botId);
+          if (!owner)
+            return {
+              error: `这位员工没有主人，「${title}」的团队账号只给有主人的员工用，所以没法批准。申请保持待处理，可以驳回它。`,
+              status: 409 as const,
+              reason: "shared_no_owner",
+            };
+          const appId = await sharedUse.store.appIdOf(server.id);
+          const existing = await sharedUse.store.approvalFor(
+            request.botId,
+            appId,
+          );
+          const needed = exposureOf(
+            await sharedUse.store.botFacts(request.botId),
+          );
+          const kept = existing !== null && covers(existing, needed);
+          const approval = kept ? existing : needed;
+          if (
+            !admits(
+              approval,
+              owner,
+              await sharedUse.store.actorFacts(request.requesterUserId),
+              { outside: false },
+            )
+          )
+            return {
+              error: `申请人现在不在这位员工的使用范围里，批准了也用不上「${title}」的团队账号。申请保持待处理，可以驳回它。`,
+              status: 409 as const,
+              reason: "shared_requester_not_admitted",
+            };
+          if (!kept) sharedApproval = { appId, approval };
+        }
         for (const ref of refs) {
           const decision = await enablementDecision(
             context,
@@ -5289,6 +5340,28 @@ export function createPluginRoutes(
               error: `无法把「${title}」授予这位员工：员工或应用已不存在，或这项授予不由管理员在这里决定。`,
               status: 403 as const,
               granted: [] as string[],
+            };
+          }
+        }
+        if (sharedUse && sharedApproval) {
+          try {
+            await recordAdminSharedUse(
+              sharedUse,
+              context.var.actor.id,
+              request.botId,
+              sharedApproval,
+            );
+          } catch (error) {
+            // 应用在此期间不再是 Shared，或这次请求不在员工主人的帧里：照实拒绝，不答 200。
+            if (
+              !(error instanceof SharedUseFrameError) &&
+              !(error instanceof SharedUseNotSharedError)
+            )
+              throw error;
+            return {
+              error: `没能为这位员工记下「${title}」的团队账号使用批准，申请保持待处理。请稍后再批准一次。`,
+              status: 409 as const,
+              reason: "shared_use_not_recorded",
             };
           }
         }
@@ -5317,34 +5390,6 @@ export function createPluginRoutes(
               | 500,
             granted: written,
           };
-        }
-        /*
-         * 应用用团队账号：批准就是管理员同意这位员工用它，在主人的帧里记下员工此刻的开放范围；管理员之前定过的
-         * 不放宽也不改写（`sharedGrantApproval`）。没有地方记（员工没有主人、应用在此期间不再是 Shared）时和
-         * `/grants` 一样不记：没有批准是关着的方向，已写入的授予留着。
-         */
-        if (sharedUse && server.accountMode === "shared") {
-          try {
-            const decided = await sharedGrantApproval(sharedUse.store, {
-              serverId: server.id,
-              agentId: request.botId,
-              accountMode: server.accountMode,
-              sent: undefined,
-            });
-            if (decided !== "unreadable" && decided.approval)
-              await recordAdminSharedUse(
-                sharedUse,
-                context.var.actor.id,
-                request.botId,
-                { appId: decided.appId, approval: decided.approval },
-              );
-          } catch (error) {
-            if (
-              !(error instanceof SharedUseFrameError) &&
-              !(error instanceof SharedUseNotSharedError)
-            )
-              throw error;
-          }
         }
         return { refs };
       });

@@ -4,6 +4,7 @@ import {
   type AuditStore,
   recordAuditEvent,
 } from "../audit";
+import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
@@ -815,6 +816,14 @@ export function appAccessMethods(context: {
       userId !== null &&
       (await botOwnerOf(agentId)) === userId &&
       (input.ownerGrantsAllowed ?? (await ownerAppsAllowed(userId)));
+    /** 员工有没有主人：团队账号只给有主人的员工用，没有主人时 `shared_not_approved` 没有可申请的。只在要问时读一次。 */
+    let ownerless: Promise<boolean> | undefined;
+    const botIsOwnerless = () => {
+      ownerless ??= ownerTenantOfBot(database, agentId).then(
+        (found) => found === null,
+      );
+      return ownerless;
+    };
     const [mine, owners, consented, pending, grants] = await Promise.all([
       userId ? connectionFacts(apps, userId) : null,
       owner ? connectionFacts(apps, owner) : null,
@@ -880,7 +889,10 @@ export function appAccessMethods(context: {
             : known;
         const state = appAccessState(facts);
         const holder = ownersAccount !== undefined ? "owner" : "you";
-        const requestKind = REQUEST_KIND_FOR[state];
+        const requestKind =
+          state === "shared_not_approved" && (await botIsOwnerless())
+            ? null
+            : REQUEST_KIND_FOR[state];
         /*
          * 这个状态那一种申请；本产品的工具对已有行、未上架的应用提的是 enable（请管理员上架），批准后主人自己装，
          * 同样能让员工用上，所以已有行时它也算「已申请」。

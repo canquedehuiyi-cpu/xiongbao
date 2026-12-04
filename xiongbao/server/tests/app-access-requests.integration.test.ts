@@ -19,6 +19,7 @@ import {
   mcpServers,
   mcpTools,
   pluginGrants,
+  teamBotPublications,
   users,
 } from "../src/db/schema";
 import { pluginInstallListings } from "../src/db/schema/plugin-install-listings";
@@ -703,7 +704,13 @@ describe("approving a grant on a team-account app (capability market)", () => {
   const members = [alice2, bob2];
   const botA = `aar-${suite}-mk-bot-a`;
   const botB = `aar-${suite}-mk-bot-b`;
-  const marketBots = [botA, botB];
+  /** 甲的 Team Bot：以前私有时管理员批准过「只有主人」，后来发布给全队。 */
+  const teamBotT = `aar-${suite}-mk-team-t`;
+  /** 甲的另一位 Team Bot：乙申请之后又被收回发布。 */
+  const teamBotU = `aar-${suite}-mk-team-u`;
+  /** 没有主人的员工（目录里的系统员工）。 */
+  const orphan = `aar-${suite}-mk-orphan`;
+  const marketBots = [botA, botB, teamBotT, teamBotU, orphan];
   const slug = suite.replace(/-/g, "_");
   /** 已连接团队账号、`owner_grants=admin`、没上架的 Shared 应用；A 持有它的写动作、没有共享使用批准。 */
   const teamApp = `composio-aarteam_${slug}`;
@@ -775,30 +782,33 @@ describe("approving a grant on a team-account app (capability market)", () => {
       .request;
   }
 
-  /** 员工的主人读到的：这个应用在 A 上对甲是什么状态。 */
-  const stateForAlice = async (app: string) =>
+  /** 一个人在自己的帧里读到的：这个应用在一位员工上对他是什么状态。 */
+  const stateFor = async (userId: string, agentId: string, app: string) =>
     (
-      await runAsTenant(alice2, () =>
+      await runAsTenant(userId, () =>
         plugins.inspectApp({
           app,
-          agentId: botA,
-          userId: alice2,
+          agentId,
+          userId,
           composioConfigured: true,
         }),
       )
     )?.access.state;
+  /** 员工的主人读到的：这个应用在 A 上对甲是什么状态。 */
+  const stateForAlice = (app: string) => stateFor(alice2, botA, app);
 
-  const grantsOfA = () =>
+  const grantsOf = (agentId: string) =>
     asPlatform(async () =>
       (
         await database
           .select({ ref: pluginGrants.ref })
           .from(pluginGrants)
-          .where(eq(pluginGrants.agentId, botA))
+          .where(eq(pluginGrants.agentId, agentId))
       )
         .map((grant) => grant.ref)
         .sort(),
     );
+  const grantsOfA = () => grantsOf(botA);
 
   const listedRefs = async () => {
     const response = await send(admin2, "/listings");
@@ -891,7 +901,64 @@ describe("approving a grant on a team-account app (capability market)", () => {
           grantedBy: `${admin2}@example.test`,
         });
       }
+
+      // 甲的两位 Team Bot（在 team 租户、主人是甲，发布给全队），各自已持有 teamApp 的写动作。
+      for (const bot of [teamBotT, teamBotU]) {
+        await database.insert(agents).values({
+          id: bot,
+          tenantId: "team",
+          name: `员工 ${bot}`,
+          type: "built_in",
+          configuration: {},
+        });
+        await database.insert(agentProfiles).values({
+          agentId: bot,
+          tenantId: "team",
+          ownerUserId: alice2,
+          title: "助理",
+          roleDescription: "测试用。",
+          avatarSeed: bot,
+          visibility: "private",
+        });
+        await database.insert(teamBotPublications).values({
+          tenantId: "team",
+          agentId: bot,
+          publishedBy: alice2,
+          audience: "team",
+        });
+        await database.insert(pluginGrants).values({
+          tenantId: "team",
+          kind: "mcp",
+          ref: `${teamApp}/send`,
+          agentId: bot,
+          grantedBy: `${admin2}@example.test`,
+        });
+      }
+      // 没有主人的员工，也持有 teamApp 的写动作。
+      await database.insert(agents).values({
+        id: orphan,
+        tenantId: "system",
+        name: `员工 ${orphan}`,
+        type: "built_in",
+        configuration: {},
+      });
+      await database.insert(pluginGrants).values({
+        tenantId: "system",
+        kind: "mcp",
+        ref: `${teamApp}/send`,
+        agentId: orphan,
+        grantedBy: `${admin2}@example.test`,
+      });
     });
+    // T 私有时管理员批准过「只有主人」：记在主人甲名下。
+    await runAsTenant(alice2, () =>
+      sharedStore.setApproval({
+        botId: teamBotT,
+        serverId: teamApp,
+        approval: { audience: "owner", outsideInput: false, members: [] },
+        by: admin2,
+      }),
+    );
   });
 
   afterAll(async () => {
@@ -919,6 +986,9 @@ describe("approving a grant on a team-account app (capability market)", () => {
       await database
         .delete(mcpServers)
         .where(inArray(mcpServers.id, sharedApps));
+      await database
+        .delete(teamBotPublications)
+        .where(inArray(teamBotPublications.agentId, marketBots));
       await database.delete(agents).where(inArray(agents.id, marketBots));
       await database.delete(users).where(inArray(users.id, members));
     });
@@ -983,6 +1053,107 @@ describe("approving a grant on a team-account app (capability market)", () => {
       (entry) => entry.ref === openApp,
     );
     expect(item?.action).toEqual({ kind: "install", via: "listed" });
+  });
+
+  test("approving widens a narrower approval to the Team Bot's audience, so the teammate who asked can use it", async () => {
+    // 乙是队友、不是主人：旧的「只有主人」不放他进团队账号。
+    expect(await stateFor(bob2, teamBotT, teamApp)).toBe("shared_not_approved");
+    const filed = await send(bob2, "/access-requests", {
+      agentId: teamBotT,
+      app: teamApp,
+    });
+    expect(filed.status).toBe(201);
+    const { request } = (await filed.json()) as {
+      request: { id: string; kind: string };
+    };
+    expect(request.kind).toBe("grant");
+
+    const approved = await send(
+      admin2,
+      `/access-requests/${request.id}/approve`,
+      {},
+    );
+    expect(approved.status).toBe(200);
+    expect(await stateFor(bob2, teamBotT, teamApp)).toBe("ready");
+    const [approval] = await asPlatform(() =>
+      database
+        .select({
+          audience: sharedUseApprovals.audience,
+          tenantId: sharedUseApprovals.tenantId,
+        })
+        .from(sharedUseApprovals)
+        .where(eq(sharedUseApprovals.agentId, teamBotT)),
+    );
+    expect(approval).toEqual({ audience: "team", tenantId: alice2 });
+  });
+
+  test("a Bot with no owner: nothing to request, and an older request is not approved", async () => {
+    const filed = await send(alice2, "/access-requests", {
+      agentId: orphan,
+      app: teamApp,
+    });
+    expect(filed.status).toBe(409);
+    expect(((await filed.json()) as { error: string }).error).toContain(
+      "没有主人",
+    );
+
+    // 这次改动之前提的申请：批准答 409，申请保持待处理，什么授予都不留。
+    const older = await runAsTenant(alice2, () =>
+      plugins.fileAppAccessRequest({
+        serverId: teamApp,
+        botId: orphan,
+        requesterUserId: alice2,
+        kind: "grant",
+        note: null,
+        maxPending: 20,
+      }),
+    );
+    if (older.outcome === "limited") throw new Error("limited");
+    const refused = await send(
+      admin2,
+      `/access-requests/${older.request.id}/approve`,
+      {},
+    );
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: string }).error).toBe(
+      `这位员工没有主人，「团队账号 ${teamApp.slice(-8)}」的团队账号只给有主人的员工用，所以没法批准。申请保持待处理，可以驳回它。`,
+    );
+    expect(await statusOf(older.request.id)).toBe("pending");
+    expect(await grantsOf(orphan)).toEqual([`${teamApp}/send`]);
+  });
+
+  test("a teammate who can no longer use the Bot is not approved, and nothing is granted", async () => {
+    const filed = await send(bob2, "/access-requests", {
+      agentId: teamBotU,
+      app: teamApp,
+    });
+    expect(filed.status).toBe(201);
+    const { request } = (await filed.json()) as { request: { id: string } };
+    // 主人在管理员处理之前收回了发布：员工又只开放给主人。
+    await asPlatform(() =>
+      database
+        .delete(teamBotPublications)
+        .where(eq(teamBotPublications.agentId, teamBotU)),
+    );
+
+    const refused = await send(
+      admin2,
+      `/access-requests/${request.id}/approve`,
+      {},
+    );
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: string }).error).toBe(
+      `申请人现在不在这位员工的使用范围里，批准了也用不上「团队账号 ${teamApp.slice(-8)}」的团队账号。申请保持待处理，可以驳回它。`,
+    );
+    expect(await statusOf(request.id)).toBe("pending");
+    expect(await grantsOf(teamBotU)).toEqual([`${teamApp}/send`]);
+    const approvals = await asPlatform(() =>
+      database
+        .select({ agentId: sharedUseApprovals.agentId })
+        .from(sharedUseApprovals)
+        .where(eq(sharedUseApprovals.agentId, teamBotU)),
+    );
+    expect(approvals).toEqual([]);
   });
 });
 
