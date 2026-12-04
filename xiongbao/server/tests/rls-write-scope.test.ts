@@ -263,7 +263,11 @@ test("every tenant table answers all four commands, and no writer answers the pl
   expect(reachable).toEqual([]);
 });
 
-/** The tables 0122 (and 0127, for server secrets) share through the `team` stamp (G01-E). */
+/**
+ * The tables 0122 (and 0127, for server secrets) share through the `team` stamp (G01-E), and the
+ * site's platform quota (0003, one `team` row members read and an administrator with the capability
+ * writes).
+ */
 const TEAM_TABLES = [
   "agent_profiles",
   "agents",
@@ -277,6 +281,7 @@ const TEAM_TABLES = [
   "group_messages",
   "mcp_servers",
   "mcp_tools",
+  "plugin_broker_quota",
   "plugin_grants",
   "sandboxed_components",
   "team_bot_assignments",
