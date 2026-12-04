@@ -371,6 +371,7 @@ tests/m4-wiring.test.tsx
 tests/manage-paths.test.ts
 tests/mark-open-channel-read.test.tsx
 tests/markdown-chips.test.ts
+tests/market-install.test.ts
 tests/memory-card-holders.test.tsx
 tests/memory-settings.test.tsx
 tests/merge-stored-messages.test.ts
