@@ -1,6 +1,5 @@
 import { client } from "@/lib/client";
 import { grantPlugin } from "@/lib/plugins/mutations";
-import { appKeyOf, type PluginsPage } from "@/lib/plugins/queries";
 import type { MarketItem } from "../../../../shared/plugin-market";
 
 /**
@@ -15,17 +14,6 @@ export type InstallOutcome = {
 };
 
 const enc = encodeURIComponent;
-
-/** 一个应用的全部操作引用（`<应用>/<工具>`），整个应用的授予要逐个点名。 */
-async function toolRefsOf(app: string): Promise<string[]> {
-  const page = (await (
-    await client("/api/plugins", { fallback: "读不到应用列表。" })
-  ).json()) as PluginsPage;
-  const server = page.servers?.find((entry) => appKeyOf(entry) === app);
-  const refs = server?.tools?.map((tool) => tool.ref) ?? [];
-  if (refs.length === 0) throw new Error("读不到这个应用的操作。");
-  return refs;
-}
 
 async function eachBot(
   agentIds: string[],
@@ -56,8 +44,6 @@ export async function applyInstall(
   const via = item.action.via;
   const app = enc(item.ref);
   const fallback = "这位员工的设置没能修改。";
-  // 整个应用的操作引用，一批只读一次。
-  let refsOf: Promise<string[]> | undefined;
   const writeFor = (add: boolean): ((agentId: string) => Promise<unknown>) => {
     switch (via) {
       case "skill":
@@ -77,8 +63,9 @@ export async function applyInstall(
       case "listed":
       case "admin":
         return async (agentId) => {
-          refsOf ??= toolRefsOf(item.ref);
-          const refs = await refsOf;
+          // 整个应用一起装：按市场条目带来的全部操作引用提交。
+          const refs = item.toolRefs;
+          if (refs.length === 0) throw new Error("这个应用还没有可装的动作。");
           return client(`/api/plugins/for/${enc(agentId)}/apps/${app}/grants`, {
             method: "POST",
             body: add ? { add: refs, remove: [] } : { add: [], remove: refs },

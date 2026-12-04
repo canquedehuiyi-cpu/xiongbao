@@ -56,6 +56,7 @@ function item(via: "skill" | "listed" | "give" | "admin"): MarketItem {
     action: { kind: "install", via },
     readOnlyOnly: via === "give",
     bots: [],
+    toolRefs: via === "skill" ? [] : ["gmail/read", "gmail/send"],
   };
 }
 
@@ -174,4 +175,18 @@ test("non-install actions are programming errors", async () => {
   } as MarketItem;
   await expect(applyInstall(bad, { add: ["A"], remove: [] })).rejects.toThrow();
   await expect(requestInstall(item("listed"), ["A"])).rejects.toThrow();
+});
+
+test("an app with no action refs is refused for every bot without posting", async () => {
+  const sent = stub();
+  const empty = { ...item("listed"), toolRefs: [] };
+  const out = await applyInstall(empty, { add: ["A", "B"], remove: [] });
+  expect(sent).toEqual([]);
+  expect(out).toEqual({
+    done: [],
+    refused: [
+      { agentId: "A", reason: "这个应用还没有可装的动作。" },
+      { agentId: "B", reason: "这个应用还没有可装的动作。" },
+    ],
+  });
 });
