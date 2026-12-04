@@ -144,8 +144,8 @@ export type ProjectWikiJobStore = {
 };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** 并进别的任务的那行留的说明（给人看）。 */
-const MERGED_NOTE = "已并入下一次更新。";
+/** 并进下一次更新的那个任务的说明：不是停下的原因，不给人看。 */
+export const MERGED_NOTE = "已并入下一次更新。";
 const ONE_QUEUED = "project_wiki_jobs_one_queued";
 const ONE_RUNNING = "project_wiki_jobs_one_running";
 /** 撞上并发的排队或开始时重试几次。 */

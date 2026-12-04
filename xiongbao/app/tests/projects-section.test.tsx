@@ -112,6 +112,7 @@ const wikiStatus = (
   planned: 0,
   waitingForDevice: false,
   agentId: null,
+  note: null,
   ...fields,
 });
 

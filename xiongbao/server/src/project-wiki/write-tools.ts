@@ -3,7 +3,7 @@ import { z } from "zod";
 import { PROJECT_WIKI_MAX_PAGES } from "../../../shared/project-wiki";
 import { KnowledgeConflictError } from "../knowledge/store";
 import type { PlannedPage, ProjectWikiJob, ProjectWikiPlan } from "./jobs";
-import { normalizeCites } from "./sanitize";
+import { normalizeCites, scrubLine } from "./sanitize";
 import type { WikiPage, WritePageInput, WritePageResult } from "./store";
 
 /**
@@ -89,7 +89,31 @@ const writeSchema = z.strictObject({
 const answer = (text: string, ok = true) =>
   ok ? { ok: true, message: text } : { ok: false, error: text };
 
-/** 员工给的规划，检查过、清理过；不对的答一句话。 */
+/**
+ * 规划按一本最多 60 页截断：页键书里已有的页（重写）不占新位置，新页键按顺序占书里剩下的位置，放不下的
+ * 不进规划（答 `dropped`）。不截的话，放不下的页写时被拒，一直留在规划里没写，书永远「未完成」，以后每次
+ * 同步还会带上它们再白跑。
+ */
+export function fitPlan(
+  pages: PlannedPage[],
+  existing: WikiPage[],
+): { kept: PlannedPage[]; dropped: PlannedPage[] } {
+  const inBook = existing.filter((page) => page.provenance.role === "wiki");
+  const keys = new Set(inBook.map((page) => page.key));
+  let room = Math.max(0, PROJECT_WIKI_MAX_PAGES - inBook.length);
+  const kept: PlannedPage[] = [];
+  const dropped: PlannedPage[] = [];
+  for (const page of pages) {
+    if (keys.has(page.key)) kept.push(page);
+    else if (room > 0) {
+      room -= 1;
+      kept.push(page);
+    } else dropped.push(page);
+  }
+  return { kept, dropped };
+}
+
+/** 员工给的规划，检查过、清理过（没按页数上限截）；不对的答一句话。 */
 function plannedPages(
   input: z.output<typeof planSchema>,
   existing: WikiPage[],
@@ -105,7 +129,8 @@ function plannedPages(
       return `每一页都要有页键（最多 ${KEY_MAX_CHARS} 个字符）。`;
     if (keys.has(key)) return `页键「${key}」重复了，每一页的页键要不一样。`;
     keys.add(key);
-    const title = page.title.replace(/\s+/g, " ").trim();
+    // Kept with the job on the server and shown to the Bot again: scanned for secrets, like the page's.
+    const title = scrubLine(page.title).replace(/\s+/g, " ").trim();
     if (!title) return `页「${key}」没有标题。`;
     const reused = existing.find(
       (each) => each.provenance.role === "wiki" && each.key === key,
@@ -151,10 +176,21 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
         const current = ctx.job().plan;
         if (current?.pages.some((page) => page.written))
           return answer("这次的规划已经定了，请按规划写页。", false);
-        const pages = plannedPages(parsed.data, await ctx.existingPages());
+        const existing = await ctx.existingPages();
+        const pages = plannedPages(parsed.data, existing);
         if (typeof pages === "string") return answer(pages, false);
-        await ctx.savePlan({ pages });
-        return answer(`已记下 ${pages.length} 页的规划`);
+        const { kept, dropped } = fitPlan(pages, existing);
+        if (kept.length === 0)
+          return answer(
+            `这本说明书已经有 ${PROJECT_WIKI_MAX_PAGES} 页，放不下新页了。只能规划书里已有的页。`,
+            false,
+          );
+        await ctx.savePlan({ pages: kept });
+        return answer(
+          dropped.length === 0
+            ? `已记下 ${kept.length} 页的规划`
+            : `已记下 ${kept.length} 页的规划。一本说明书最多 ${PROJECT_WIKI_MAX_PAGES} 页，书里放不下，这几页没有记：${dropped.map((page) => page.key).join("、")}`,
+        );
       },
     },
     {
@@ -233,9 +269,19 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
               }),
             );
             return answer(
-              `「${page.title}」人改过，保留了人的版本，已标为可能过时。这一页不用再写。`,
+              `「${page.title}」人改过，保留了人的版本。这一页不用再写。`,
             );
           case "refused":
+            // The book is full: the page leaves the plan, so it is not written again and again.
+            if (result.full) {
+              await ctx.savePlan({
+                pages: plan.pages.filter((each) => each.key !== key),
+              });
+              return answer(
+                `${result.reason}「${page.title}」从规划里去掉了，不用再写。`,
+                false,
+              );
+            }
             return answer(result.reason, false);
         }
       },

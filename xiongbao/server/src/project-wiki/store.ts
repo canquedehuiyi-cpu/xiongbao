@@ -35,6 +35,7 @@ import {
   normalizeCites,
   oneLine,
   oneLineSummary,
+  scrubLine,
   scrubSecrets,
 } from "./sanitize";
 
@@ -86,10 +87,15 @@ export type WritePageInput = {
   replaceSourceId?: string;
   expectRevision?: number;
   /**
-   * 要改的页人改过时怎么办：`keep`（默认）不写、标可能过时；`append` 把新内容接在人写的后面
-   * （记经验时用）。
+   * 要改的页人改过时怎么办：`keep`（默认）不写，按 `staleFiles` 标可能过时；`append` 把新内容接在人写的
+   * 后面（记经验时用）。
    */
   onPersonEdit?: "keep" | "append";
+  /**
+   * `keep` 时这页出处里按提交差异确实变了的文件：有才标可能过时，只记这些文件。没有（重新规划、本地文件夹
+   * 项目、上一次没写到的页）就只保留人的版本，不标（规格 §5.6）。
+   */
+  staleFiles?: string[];
   agentId: string;
   runId?: string;
   jobId?: string;
@@ -97,10 +103,10 @@ export type WritePageInput = {
 
 export type WritePageResult =
   | { kind: "written"; sourceId: string; revision: number }
-  /** 人改过或刚被人改，不覆盖，已标可能过时。 */
+  /** 人改过或刚被人改，不覆盖；有 `staleFiles` 时已标可能过时。 */
   | { kind: "kept_person_edit"; sourceId: string }
-  /** 超页数、超长、空，或者不是说明书的本子。 */
-  | { kind: "refused"; reason: string };
+  /** 超页数（`full`）、超长、空，或者不是说明书的本子。 */
+  | { kind: "refused"; reason: string; full?: true };
 
 export type NoteLessonInput = {
   projectId: string;
@@ -129,11 +135,11 @@ export type ProjectWikiStore = {
   ) => Promise<WikiNotebook | null>;
   /** 书里的说明书页和经验（不含人另放的普通资料）。 */
   listPages: (personId: string, notebookId: string) => Promise<WikiPage[]>;
-  /** 项目说明书的目录：书里的说明书页（不含经验）；项目没有书为 null。 */
+  /** 项目说明书的目录：书里的说明书页（不含经验）和经验的条数；项目没有书为 null。 */
   index: (
     personId: string,
     projectId: string,
-  ) => Promise<WikiIndexEntry[] | null>;
+  ) => Promise<{ pages: WikiIndexEntry[]; lessons: number } | null>;
   /** 书里的一页说明书或一条经验，按 `sourceId` 或完整标题找；没有为 null。 */
   readPage: (
     personId: string,
@@ -566,11 +572,14 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
     sourceId: string,
     files: unknown,
   ) {
+    // Stale is always about files that changed: no file, no mark.
+    const changed = normalizeCites(files);
+    if (changed.length === 0) return;
     const current = await sourceIn(personId, notebookId, sourceId);
     if (!current?.provenance) return;
     const staleFiles = normalizeCites([
       ...current.provenance.staleFiles,
-      ...normalizeCites(files),
+      ...changed,
     ]);
     // Only the two keys: a person's save racing this keeps its own `editedByPerson`.
     await database
@@ -668,14 +677,19 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
       inActorTenant(personId, async () => {
         const book = await bookOfProject(personId, projectId);
         if (!book) return null;
-        return (await pagesOf(personId, book.id))
-          .filter((page) => page.provenance.role === "wiki")
-          .map((page) => ({
-            title: page.title,
-            summary: page.provenance.summary,
-            importance: page.provenance.importance,
-            stale: page.provenance.stale,
-          }));
+        const all = await pagesOf(personId, book.id);
+        return {
+          pages: all
+            .filter((page) => page.provenance.role === "wiki")
+            .map((page) => ({
+              title: page.title,
+              summary: page.provenance.summary,
+              importance: page.provenance.importance,
+              stale: page.provenance.stale,
+            })),
+          lessons: all.filter((page) => page.provenance.role === "lesson")
+            .length,
+        };
       }),
 
     readPage: (personId, notebookId, page) =>
@@ -739,9 +753,10 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
             : null;
         if (key !== null && (key === "" || chars(key) > KEY_MAX_CHARS))
           return refused("说明书页要有页键（最多 200 个字符）。");
+        // The title and summary go into every index the Bot starts with: scanned for secrets like the body.
         const title =
           typeof input.title === "string"
-            ? oneLine(input.title, TITLE_MAX_CHARS)
+            ? oneLine(scrubLine(input.title), TITLE_MAX_CHARS)
             : "";
         if (!title) return refused("这一页没有标题。");
         if (typeof input.body !== "string") return refused("这一页没有正文。");
@@ -758,7 +773,7 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
           role,
           key,
           summary: oneLineSummary(
-            typeof input.summary === "string" ? input.summary : "",
+            scrubLine(typeof input.summary === "string" ? input.summary : ""),
           ),
           cites: normalizeCites(input.cites),
           commit:
@@ -824,11 +839,14 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
               (await lockedProjectWikiCount(tx, personId, notebookId, role)) >=
               cap
             )
-              return refused(
-                role === "wiki"
-                  ? `一本说明书最多 ${PROJECT_WIKI_MAX_PAGES} 页。`
-                  : `经验最多 ${PROJECT_WIKI_MAX_LESSONS} 条。`,
-              );
+              return {
+                ...refused(
+                  role === "wiki"
+                    ? `一本说明书最多 ${PROJECT_WIKI_MAX_PAGES} 页。`
+                    : `经验最多 ${PROJECT_WIKI_MAX_LESSONS} 条。`,
+                ),
+                full: true,
+              };
             await tx.insert(knowledgeSources).values({
               id,
               tenantId: personId,
@@ -850,17 +868,17 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
           return result;
         };
 
-        /** The page a person edited: kept and marked stale, or the new text added after theirs. */
+        /**
+         * The page a person edited: kept (marked stale only for the files the commit diff says changed),
+         * or the new text added after theirs.
+         */
         const personEdited = async (
           current: Current,
         ): Promise<WritePageResult> => {
           if (input.onPersonEdit !== "append") {
-            await markStaleIn(
-              personId,
-              notebookId,
-              current.id,
-              provenance.cites,
-            );
+            const changed = normalizeCites(input.staleFiles ?? []);
+            if (changed.length > 0)
+              await markStaleIn(personId, notebookId, current.id, changed);
             return { kind: "kept_person_edit", sourceId: current.id };
           }
           const content = `${current.content.trimEnd()}${APPENDED_SEPARATOR}${body}`;

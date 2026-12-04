@@ -571,6 +571,61 @@ describe("project wiki store", () => {
     expect(pageRow?.chars).toBe([...source.content].length);
   });
 
+  test("writePage scrubs a secret out of a page's or lesson's title and summary", async () => {
+    const book = await wiki.ensureNotebook(
+      person,
+      await projectOf(person, await project()),
+    );
+    const token = `ghp_${"A1b2C3d4E5".repeat(3)}abcdef`;
+    const result = await written(
+      wiki.writePage(
+        person,
+        page(book.id, {
+          key: "secret-title",
+          title: `部署令牌 ${token}`,
+          summary: `用 ${token} 登录`,
+        }),
+      ),
+    );
+    const lesson = await written(
+      wiki.writePage(
+        person,
+        page(book.id, {
+          role: "lesson",
+          key: null,
+          title: `别提交 ${token}`,
+          summary: `令牌是 ${token}`,
+        }),
+      ),
+    );
+    const pages = await wiki.listPages(person, book.id);
+    for (const sourceId of [result.sourceId, lesson.sourceId]) {
+      const stored = pages.find((each) => each.sourceId === sourceId);
+      expect(stored?.title).toBe("此处省略疑似密钥");
+      expect(stored?.provenance.summary).toBe("此处省略疑似密钥");
+      expect(JSON.stringify(stored)).not.toContain("ghp_");
+    }
+    // A plain title and summary, with a commit id in them, stay as they are.
+    const plain = await written(
+      wiki.writePage(
+        person,
+        page(book.id, {
+          key: "plain",
+          title: "总览",
+          summary: `对应提交 ${COMMIT}`,
+        }),
+      ),
+    );
+    expect(
+      (await wiki.listPages(person, book.id)).find(
+        (each) => each.sourceId === plain.sourceId,
+      ),
+    ).toMatchObject({
+      title: "总览",
+      provenance: { summary: `对应提交 ${COMMIT}` },
+    });
+  });
+
   test("writePage replaces a page it wrote, against the revision it read", async () => {
     const book = await wiki.ensureNotebook(
       person,
@@ -672,8 +727,10 @@ describe("project wiki store", () => {
       );
     await fill("wiki", book.wikiDirId, PROJECT_WIKI_MAX_PAGES - 1);
     await written(wiki.writePage(person, page(book.id)));
+    // Said as the cap, so a round knows to drop the page from its plan.
     expect(await wiki.writePage(person, page(book.id))).toMatchObject({
       kind: "refused",
+      full: true,
     });
     await fill("lesson", book.lessonDirId, PROJECT_WIKI_MAX_LESSONS - 1);
     const lesson = page(book.id, { role: "lesson", key: null, title: "坑" });
@@ -730,6 +787,7 @@ describe("project wiki store", () => {
       }),
     );
     const cites = ["src/b.ts:3-4", "src/c.ts"];
+    // No diff to go by (planned again, a local folder): kept, and not marked.
     const answer = await wiki.writePage(
       person,
       page(book.id, {
@@ -743,6 +801,29 @@ describe("project wiki store", () => {
       kind: "kept_person_edit",
       sourceId: first.sourceId,
     });
+    const kept = await asPerson(() =>
+      store.getSource(person, book.id, first.sourceId),
+    );
+    expect(kept.content).toBe("人写的版本");
+    expect(kept.revision).toBe(2);
+    expect(kept.provenance).toMatchObject({
+      editedByPerson: true,
+      stale: false,
+      staleFiles: [],
+    });
+    // With the files the commit diff says changed: marked for those, never for every cite.
+    expect(
+      await wiki.writePage(
+        person,
+        page(book.id, {
+          body: "员工的新版",
+          cites,
+          staleFiles: ["src/c.ts"],
+          replaceSourceId: first.sourceId,
+          expectRevision: 2,
+        }),
+      ),
+    ).toEqual({ kind: "kept_person_edit", sourceId: first.sourceId });
     const source = await asPerson(() =>
       store.getSource(person, book.id, first.sourceId),
     );
@@ -751,7 +832,7 @@ describe("project wiki store", () => {
     expect(source.provenance).toMatchObject({
       editedByPerson: true,
       stale: true,
-      staleFiles: cites,
+      staleFiles: ["src/c.ts"],
     });
   });
 

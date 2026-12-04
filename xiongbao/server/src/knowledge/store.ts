@@ -865,11 +865,12 @@ export function createKnowledgeStore(database: Database) {
                     digest: next.digest,
                   }),
               // A person's edit to a wiki page or lesson is theirs from now on, so a regeneration
-              // knows not to overwrite it.
+              // knows not to overwrite it. Saving it is their call on whether it still holds, so a
+              // 「可能过时」mark goes with it.
               ...(current.provenance === null
                 ? {}
                 : {
-                    provenance: sql`jsonb_set(${knowledgeSources.provenance}, '{editedByPerson}', 'true'::jsonb)`,
+                    provenance: sql`${knowledgeSources.provenance} || '{"editedByPerson":true,"stale":false,"staleFiles":[]}'::jsonb`,
                   }),
               revision: sql`${knowledgeSources.revision} + 1`,
               updatedAt: new Date(),

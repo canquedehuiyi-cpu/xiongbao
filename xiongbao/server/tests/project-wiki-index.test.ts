@@ -91,6 +91,30 @@ describe("project wiki index", () => {
     expect(lines[4]?.startsWith("- 模块1：")).toBe(true);
   });
 
+  test("the lessons are one line saying how many and how to find them, inside the budget", () => {
+    const lessons = "另有 7 条经验，用 search_project_wiki 查";
+    const small = wikiIndexSection([entry(1)], 7);
+    expect(small.text.split("\n")).toEqual([
+      HEADER,
+      `- 第01页：${entry(1).summary}`,
+      lessons,
+    ]);
+    // A full book: still at most 2KB with the line, and every page listed or counted.
+    const entries = Array.from({ length: 60 }, (_, i) => entry(i));
+    const full = wikiIndexSection(entries, 7);
+    expect(Buffer.byteLength(full.text, "utf8")).toBeLessThanOrEqual(
+      PROJECT_WIKI_INDEX_BYTES,
+    );
+    const lines = full.text.split("\n");
+    expect(lines.at(-1)).toBe(lessons);
+    expect(lines.at(-2)).toBe(
+      `还有 ${full.omitted} 页，用 search_project_wiki 查`,
+    );
+    expect(lines.length - 3 + full.omitted).toBe(60);
+    // No lessons, no line.
+    expect(wikiIndexSection([entry(1)], 0).text).not.toContain("经验");
+  });
+
   test("stale pages are flagged", () => {
     const { text } = wikiIndexSection([
       entry(1, { title: "总览", importance: 1 }),

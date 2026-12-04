@@ -650,6 +650,222 @@ describe("updating a project wiki after a sync", () => {
     );
   });
 
+  test("a person's save clears the page's stale mark", async () => {
+    const runner = makeRunner();
+    const { project, book } = await generated(runner);
+    const flows = byKey(await pagesOf(book.id), "flows");
+    await asPerson(() =>
+      knowledge.updateSource(person, book.id, flows.sourceId, {
+        revision: flows.revision,
+        content: "人写的流程说明",
+      }),
+    );
+    await sync(runner, project, ["src/a.ts"]);
+    const marked = byKey(await pagesOf(book.id), "flows");
+    expect(marked.provenance.stale).toBe(true);
+    // The person checks the page against the code and saves it: their decision, the mark goes.
+    await asPerson(() =>
+      knowledge.updateSource(person, book.id, flows.sourceId, {
+        revision: marked.revision,
+        content: "人核对过的流程说明",
+      }),
+    );
+    expect(byKey(await pagesOf(book.id), "flows").provenance).toMatchObject({
+      editedByPerson: true,
+      stale: false,
+      staleFiles: [],
+    });
+  });
+
+  test("planning a Git book again marks no page a person edited", async () => {
+    const runner = makeRunner();
+    const { project, book } = await generated(runner);
+    const flows = byKey(await pagesOf(book.id), "flows");
+    await asPerson(() =>
+      knowledge.updateSource(person, book.id, flows.sourceId, {
+        revision: flows.revision,
+        content: "人写的流程说明",
+      }),
+    );
+    // 「更新」on a finished book plans it whole again, with no diff: the plan lists the person's page.
+    await runner.start(person, project.id, bot);
+    await runner.idle();
+    const job = await jobs.latest(person, book.id);
+    expect(job).toMatchObject({ kind: "update", status: "done" });
+    expect(await contentOf(flows.sourceId)).toBe("人写的流程说明");
+    expect(byKey(await pagesOf(book.id), "flows").provenance).toMatchObject({
+      editedByPerson: true,
+      stale: false,
+      staleFiles: [],
+    });
+  });
+
+  test("a local folder's person-edited page is never marked stale", async () => {
+    const runner = makeRunner();
+    const local = await projects.create(person, {
+      deviceId: deviceRowId,
+      scope: "public",
+      agentId: null,
+      name: "合同",
+      description: "",
+      source: { kind: "local", rootRef: docsRef, writable: false },
+    });
+    const { book } = await generated(runner, local);
+    const overview = byKey(await pagesOf(book.id), "overview");
+    await asPerson(() =>
+      knowledge.updateSource(person, book.id, overview.sourceId, {
+        revision: overview.revision,
+        content: "人写的总览",
+      }),
+    );
+    await runner.start(person, local.id, bot);
+    await runner.idle();
+    expect(await jobs.latest(person, book.id)).toMatchObject({
+      status: "done",
+    });
+    for (const page of await pagesOf(book.id))
+      expect(page.provenance).toMatchObject({ stale: false, staleFiles: [] });
+  });
+
+  test("a page the last update left that a person then edited is neither carried nor marked", async () => {
+    const { project, book } = await generated(makeRunner());
+    const first = await sync(
+      makeRunner({ limits: { pagesPerRound: 1, maxRounds: 1 } }),
+      project,
+      ["src/a.ts", "server/a.ts"],
+    );
+    expect(first.status).toBe("incomplete");
+    const key = first.plan?.pages.find((page) => !page.written)?.key ?? "";
+    const left = byKey(await pagesOf(book.id), key);
+    await asPerson(() =>
+      knowledge.updateSource(person, book.id, left.sourceId, {
+        revision: left.revision,
+        content: "人写的这一页",
+      }),
+    );
+    // The next sync changes only README.md: nothing the person's page cites.
+    const second = await sync(makeRunner(), project, ["README.md"]);
+    expect(second.status).toBe("done");
+    expect(second.plan?.pages.map((page) => page.key)).toEqual(["overview"]);
+    expect(byKey(await pagesOf(book.id), key).provenance).toMatchObject({
+      editedByPerson: true,
+      stale: false,
+      staleFiles: [],
+    });
+  });
+
+  test("a plan past the 60-page cap is cut to fit, and the book gets to ready", async () => {
+    const extra = (index: number): PageSpec => ({
+      key: `new-${index}`,
+      title: `新页 ${index}`,
+      cites: [`new/${index}.md`],
+    });
+    const runner = makeRunner({
+      plan: () => [...THREE, ...[1, 2, 3, 4, 5].map(extra)],
+    });
+    const { project, book } = await generated(makeRunner());
+    for (
+      let index = 0;
+      index < PROJECT_WIKI_MAX_PAGES - THREE.length - 2;
+      index += 1
+    )
+      await wiki.writePage(person, {
+        notebookId: book.id,
+        role: "wiki",
+        key: `extra-${index}`,
+        title: `另一页 ${index}`,
+        body: "正文",
+        summary: "摘要",
+        cites: [`extra/${index}.md`],
+        commit: COMMIT,
+        importance: 5,
+        agentId: bot,
+      });
+    expect(await pagesOf(book.id)).toHaveLength(PROJECT_WIKI_MAX_PAGES - 2);
+    // 「更新」plans the book again: its three pages and five new ones, with room for two.
+    await runner.start(person, project.id, bot);
+    await runner.idle();
+    const job = await jobs.latest(person, book.id);
+    expect(job).toMatchObject({ status: "done" });
+    expect(job?.plan?.pages.map((page) => page.key)).toEqual([
+      "overview",
+      "flows",
+      "module-server",
+      "new-1",
+      "new-2",
+    ]);
+    expect(await pagesOf(book.id)).toHaveLength(PROJECT_WIKI_MAX_PAGES);
+    expect((await wiki.notebookFor(person, project.id))?.book.state).toBe(
+      "ready",
+    );
+    // The next sync carries nothing over and asks the Bot for nothing.
+    const roundsBefore = rounds.length;
+    const next = await sync(runner, project, ["new/9.md"]);
+    expect(next).toMatchObject({ status: "done", round: 0 });
+    expect(rounds.length).toBe(roundsBefore);
+  });
+
+  test("a page the cap refuses as it is written leaves the plan", async () => {
+    const project = await gitProject();
+    const book = await wiki.ensureNotebook(person, project);
+    // The planning round runs first; as the writing round starts, the book fills up to one short.
+    let roundsSeen = 0;
+    const runner = makeRunner({
+      beforeRound: async () => {
+        roundsSeen += 1;
+        if (roundsSeen !== 2) return;
+        for (let index = 0; index < PROJECT_WIKI_MAX_PAGES - 1; index += 1)
+          await wiki.writePage(person, {
+            notebookId: book.id,
+            role: "wiki",
+            key: `extra-${index}`,
+            title: `另一页 ${index}`,
+            body: "正文",
+            summary: "摘要",
+            cites: [`extra/${index}.md`],
+            commit: COMMIT,
+            importance: 5,
+            agentId: bot,
+          });
+      },
+    });
+    await runner.start(person, project.id, bot);
+    await runner.idle();
+    const job = await jobs.latest(person, book.id);
+    // The first page fit; the two the book had no room for are out of the plan, not left over.
+    expect(job).toMatchObject({ status: "done" });
+    expect(job?.plan?.pages.map((page) => page.key)).toEqual(["overview"]);
+    expect((await wiki.notebookFor(person, project.id))?.book.state).toBe(
+      "ready",
+    );
+    expect(await pagesOf(book.id)).toHaveLength(PROJECT_WIKI_MAX_PAGES);
+    const roundsBefore = rounds.length;
+    const next = await sync(makeRunner(), project, ["src/a.ts"]);
+    expect(next).toMatchObject({ status: "done", round: 0 });
+    expect(rounds.length).toBe(roundsBefore);
+  });
+
+  test("a secret in a planned page's title is scrubbed from the plan and the page", async () => {
+    const token = `ghp_${"A1b2C3d4E5".repeat(3)}abcdef`;
+    const runner = makeRunner({
+      plan: () => [
+        { key: "overview", title: `令牌 ${token}`, cites: ["README.md"] },
+      ],
+    });
+    const project = await gitProject();
+    await runner.start(person, project.id, bot);
+    await runner.idle();
+    const book = await wiki.notebookFor(person, project.id);
+    if (!book) throw new Error("no book");
+    const job = await jobs.latest(person, book.id);
+    expect(job?.plan?.pages.map((page) => page.title)).toEqual([
+      "此处省略疑似密钥",
+    ]);
+    expect(byKey(await pagesOf(book.id), "overview").title).toBe(
+      "此处省略疑似密钥",
+    );
+  });
+
   test("a wiki tool call that comes after its round ended changes nothing", async () => {
     let held: HeadlessTool[] = [];
     const runner = makeRunner({

@@ -57,6 +57,10 @@ export type ProjectWikiStatus = {
   planned: number;
   waitingForDevice: boolean;
   agentId: string | null;
+  /**
+   * 上一次为什么停下（「未完成」或出了错时），写给人看的一句话，例如设备暂停了要先核查；没有为 null。
+   */
+  note: string | null;
 };
 
 const isStringList = (value: unknown): value is string[] =>

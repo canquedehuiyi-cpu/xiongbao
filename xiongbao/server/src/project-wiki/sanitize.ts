@@ -76,6 +76,14 @@ export function scrubSecrets(body: string): { body: string; removed: number } {
   return { body: kept.join("\n"), removed };
 }
 
+/** 一行字里查出疑似密钥：整行换成「此处省略疑似密钥」（标题、摘要不能空着，也不能留半句）。 */
+export const SECRET_LINE = "此处省略疑似密钥";
+export function scrubLine(text: string): string {
+  return secretKindsIn(text.replace(COMMIT_ID, "commit")).length === 0
+    ? text
+    : SECRET_LINE;
+}
+
 /** 每个围栏代码块最多留 `maxLines` 行，多的删掉并注明。 */
 export function capQuotes(
   body: string,

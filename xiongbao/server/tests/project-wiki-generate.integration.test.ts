@@ -698,6 +698,7 @@ describe("generating a project wiki", () => {
       written: 3,
       planned: 3,
       agentId: botX,
+      note: null,
     });
     // Nobody else's rows: another person sees none of the book's pages.
     const seenByOther = await runAsTenant(other, () =>
@@ -1175,6 +1176,11 @@ describe("generating a project wiki", () => {
       expect(book.book.state).toBe("incomplete");
       expect(await jobs.latest(person, book.id)).toMatchObject({
         status: "incomplete",
+        note: DEVICE_PAUSED_NOTE,
+      });
+      // The person is told why on the project page, not just「未完成」.
+      expect(await runner.status(person, project.id)).toMatchObject({
+        state: "incomplete",
         note: DEVICE_PAUSED_NOTE,
       });
       // And met by the round's reads, when it pauses during one.

@@ -30,11 +30,14 @@ export function currentProjectLoader(deps: {
     if (machine?.tenantId !== actorId) return project;
     try {
       // In the owner's own frame, whatever frame (or none) the caller runs in.
-      const entries = await runAsTenant(actorId, () =>
+      const index = await runAsTenant(actorId, () =>
         deps.wiki.index(actorId, project.projectId),
       );
-      if (entries && entries.length > 0)
-        return { ...project, wiki: wikiIndexSection(entries) };
+      if (index && index.pages.length > 0)
+        return {
+          ...project,
+          wiki: wikiIndexSection(index.pages, index.lessons),
+        };
     } catch (error) {
       console.error({
         error: "project_wiki_index_read_failed",

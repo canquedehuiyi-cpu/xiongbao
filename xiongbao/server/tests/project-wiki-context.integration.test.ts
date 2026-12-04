@@ -317,4 +317,21 @@ describe("a coworker using its project's wiki", () => {
   test("cloud mode has none", async () => {
     expect(await asPerson(() => loader("cloud")(person)(botX))).toBeNull();
   });
+
+  test("the index says how many lessons the book holds and how to find them", async () => {
+    const before = await asPerson(() => loader()(person)(botX));
+    expect(before?.wiki?.text).not.toContain("条经验");
+    const noted = await wiki.noteLesson(person, {
+      projectId: withWiki,
+      title: "跑测试前先起本地 Postgres",
+      body: "测试连本地库，先起 Postgres 再跑。",
+      agentId: botX,
+    });
+    expect(noted.kind).toBe("added");
+    const told = await asPerson(() => loader()(person)(botX));
+    const lines = told?.wiki?.text.split("\n") ?? [];
+    expect(lines.at(-1)).toBe("另有 1 条经验，用 search_project_wiki 查");
+    // The lesson itself is not listed among the pages.
+    expect(told?.wiki?.text).not.toContain("跑测试前先起本地 Postgres");
+  });
 });

@@ -15,12 +15,13 @@ import type { Project, ProjectStore } from "../projects/store";
 import { runAsTenant } from "../tenant/context";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
 import { markUntrusted } from "../untrusted-content";
-import type {
-  EnqueueInput,
-  PlannedPage,
-  ProjectWikiJob,
-  ProjectWikiJobStore,
-  ProjectWikiPlan,
+import {
+  type EnqueueInput,
+  MERGED_NOTE,
+  type PlannedPage,
+  type ProjectWikiJob,
+  type ProjectWikiJobStore,
+  type ProjectWikiPlan,
 } from "./jobs";
 import { PROJECT_WIKI_LIMITS, type ProjectWikiLimits } from "./limits";
 import {
@@ -38,7 +39,12 @@ import {
   projectWikiInitiator,
 } from "./turn-scope";
 import { type UpdatePlan, planUpdate } from "./update-plan";
-import { PLAN_TOOL, projectWikiWriteTools, WRITE_TOOL } from "./write-tools";
+import {
+  fitPlan,
+  PLAN_TOOL,
+  projectWikiWriteTools,
+  WRITE_TOOL,
+} from "./write-tools";
 
 /**
  * 生成和更新项目说明书的任务怎么跑（规格 §5.2、§5.3）：一轮一轮地跑员工自己的无人值守轮次。
@@ -58,9 +64,11 @@ import { PLAN_TOOL, projectWikiWriteTools, WRITE_TOOL } from "./write-tools";
  * 同步之后的更新（`update`，变动文件算得出，规格 §5.3）第一轮先算 `planUpdate`：人改过的页标可能过时；
  * 要重写的页直接当规划（带着页现在的修订号，中间被人改了就不覆盖）；变动里有没有页管的一级目录，先跑
  * 一个只为这些目录补页的规划轮（只算里面有能读的文件的目录，书满 60 页就不补）；那一轮没定下规划，就
- * 只写要重写的页。上一个任务规划了却没写到的页，这次一并写。什么都不用写就直接完成，书记上新提交，不调
- * 模型，也不用等设备。变动算不出（本地文件夹项目点「更新」、或同步说不清变了什么）就整本重新规划，沿用
- * 能沿用的页，不标过时。
+ * 只写要重写的页。上一个任务规划了却没写到的页（人后来改过的除外），这次一并写。什么都不用写就直接完成，
+ * 书记上新提交，不调模型，也不用等设备。变动算不出（本地文件夹项目点「更新」、或同步说不清变了什么）就整本
+ * 重新规划，沿用能沿用的页，不标过时：人改过的页只按提交差异里确实变了的文件标过时，从不按全部出处标。
+ *
+ * 一本最多 60 页：规划按书里剩下的位置截断（`fitPlan`），写时因为书满被拒的页从规划里去掉，不留到下次。
  *
  * 一轮结束（写完、超时、设备离线或暂停而中止）之后才到的说明书工具调用一律拒绝，不改规划、不写页。
  */
@@ -171,9 +179,16 @@ const plannedRewrite = (page: UpdatePlan["rewrite"][number]): PlannedPage => ({
   unread: [],
 });
 
-/** 上一次没写到的页，按书里同一个页键的页现在的样子写（页可能被删了、改过了）。 */
-const leftOver = (page: PlannedPage, existing: WikiPage[]): PlannedPage => {
+/**
+ * 上一次没写到的页，按书里同一个页键的页现在的样子写（页可能被删了）。人后来改过的页不再带上：人保存了
+ * 就是人做了决定，员工不会重写它，带上只会白跑一轮。
+ */
+const leftOver = (
+  page: PlannedPage,
+  existing: WikiPage[],
+): PlannedPage | null => {
   const now = existing.find((each) => each.key === page.key);
+  if (now?.provenance.editedByPerson) return null;
   return {
     ...page,
     written: false,
@@ -421,8 +436,10 @@ export function createProjectWikiRunner(
         const before = await deps.jobs.previous(personId, found.id);
         const left = (before?.plan?.pages ?? [])
           .filter((page) => !page.written && !keys.has(page.key))
-          .map((page) => leftOver(page, pages));
-        const write = [...rewrite, ...left];
+          .map((page) => leftOver(page, pages))
+          .filter((page): page is PlannedPage => page !== null);
+        // New pages left over only as far as the book has room (`fitPlan`).
+        const write = fitPlan([...rewrite, ...left], pages).kept;
         // A directory gets a page only when it has a file a round could read, and the book has room.
         const sensitive = sensitivePathsInForce(security);
         newDirectories =
@@ -528,12 +545,19 @@ export function createProjectWikiRunner(
       savePlan: async (plan) => {
         if (!open()) throw new Error(ROUND_OVER);
         // The new directories' pages go after the pages the update rewrites (a page planned again
-        // under the same key is planned as the Bot said).
+        // under the same key is planned as the Bot said), once: later saves are of that plan.
         const keys = new Set(plan.pages.map((page) => page.key));
-        const pages = [
+        const merged = [
           ...carried.filter((page) => !keys.has(page.key)),
           ...plan.pages,
         ];
+        const pages =
+          carried.length === 0
+            ? merged
+            : fitPlan(
+                merged,
+                await deps.wiki.listPages(personId, found.notebookId),
+              ).kept;
         const saved = await deps.jobs.update(personId, found.id, {
           plan: { pages },
         });
@@ -543,6 +567,7 @@ export function createProjectWikiRunner(
           throw new Error("这次说明书已经并进了另一次更新，这一轮停下。");
         }
         live.job = saved;
+        carried = [];
       },
       writePage: async (input) =>
         open()
@@ -552,6 +577,11 @@ export function createProjectWikiRunner(
               role: "wiki",
               agentId: found.agentId,
               jobId: found.id,
+              // A page a person edited is marked stale only for the files the commit diff says changed
+              // under it; with no diff (planned whole again, a local folder) it is just kept.
+              staleFiles: (found.changedPaths ?? []).filter((path) =>
+                input.cites.some((cite) => citeHits(cite, path)),
+              ),
             })
           : { kind: "refused", reason: ROUND_OVER },
       skippedFor: (cites) =>
@@ -572,6 +602,7 @@ export function createProjectWikiRunner(
 
     const planning = started.plan === null;
     const writtenBefore = writtenIn(started.plan);
+    const plannedBefore = started.plan?.pages.length ?? 0;
     let instruction: string;
     if (!planning)
       instruction = writingInstruction(
@@ -677,7 +708,8 @@ export function createProjectWikiRunner(
       live.job = saved;
       plan = saved.plan;
     }
-    if (plan && plan.pages.length > 0 && plan.pages.every((p) => p.written)) {
+    // Every page written, or left out because the book had no room for it.
+    if (plan?.pages.every((p) => p.written)) {
       await finish(personId, after, "done", {
         book: { state: "ready", commit: found.toCommit ?? commitOf(project) },
       });
@@ -685,7 +717,8 @@ export function createProjectWikiRunner(
     }
     const progressed = planning
       ? plan !== null
-      : writtenIn(plan) > writtenBefore;
+      : writtenIn(plan) > writtenBefore ||
+        (plan?.pages.length ?? 0) < plannedBefore;
     const idle = progressed ? 0 : (idleRounds.get(found.id) ?? 0) + 1;
     idleRounds.set(found.id, idle);
     if (
@@ -764,6 +797,7 @@ export function createProjectWikiRunner(
       planned: 0,
       waitingForDevice: false,
       agentId: null,
+      note: null,
     };
     const book = await deps.wiki.notebookFor(personId, projectId);
     if (!book) return none;
@@ -796,6 +830,13 @@ export function createProjectWikiRunner(
       planned: job?.plan?.pages.length ?? 0,
       waitingForDevice: !gone && (active?.waitingForDevice ?? false),
       agentId: job?.agentId ?? null,
+      // Why the last one stopped short, in the person's words; not a job folded into the next one.
+      note:
+        !active &&
+        (job?.status === "incomplete" || job?.status === "failed") &&
+        job.note !== MERGED_NOTE
+          ? job.note
+          : null,
     };
   }
 
