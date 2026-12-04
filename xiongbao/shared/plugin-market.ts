@@ -43,7 +43,8 @@ export type MarketStatus =
  * - `install`：装到员工上。`via` 说走哪条路：技能的授予、已上架应用的自助安装、主人把自己的应用给自己的
  *   员工（只给只读动作）、管理员的授予。
  * - `connect-first`：个人账号应用，你还没连（或要重连）账号，先去连。
- * - `request`：向管理员申请。`enable` 是团队还没添加，`grant` 是添加了但要管理员给。
+ * - `request`：要管理员先配好，市场里装不了（前端灰着按钮写原因，不申请）。`enable` 是团队还没添加，`grant`
+ *   是添加了但要管理员给。
  * - `add-first`：团队还没添加这个目录条目，管理员先去设置里添加（成员这时是 `request/enable`）。
  * - `unavailable`：现在谁也装不上，`reason` 写为什么。
  */

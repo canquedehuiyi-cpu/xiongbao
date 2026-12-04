@@ -130,7 +130,7 @@ function ManageLink({ tab, label }: { tab: MarketTab; label: string }) {
 /**
  * 能力 › 插件、技能、连接器共用的市场（设计 §5.1，照最初的 `plugins-tab.tsx`）：上面「…市场 / 我的…」
  * 切换，管理员在右边多「管理…」；左栏搜索与本页签的分类（带数量，选中的红边），右边三列卡片，每页 20 张。
- * 点卡片开详情抽屉，装给员工、申请、撤回都在抽屉和它的选员工弹窗里。
+ * 点卡片开详情抽屉，装给员工、从员工身上拿掉都在抽屉和它的选员工弹窗里。
  *
  * 这一页画在 `CapabilitiesShell` 的 `PageShell`（`width="workbench"`）里，用的是工作台的卡片网格和
  * `resource-kit`，不是设置页的 `PageRows` 行：应用、技能靠图标和名字挑，和知识库、WakerFlow 这些页签一样。
@@ -148,7 +148,7 @@ export function MarketScreen({
 }) {
   const market = useQuery(marketQueryOptions());
   const zh = useZh();
-  /** 打开的那一项按引用记，每次从最新的一次读里取，装完、撤回后抽屉跟着刷新。 */
+  /** 打开的那一项按引用记，每次从最新的一次读里取，装上、拿掉后抽屉跟着刷新。 */
   const [openRef, setOpenRef] = useState<string | null>(null);
   const words = WORDS[tab];
   const view = search.view ?? "market";

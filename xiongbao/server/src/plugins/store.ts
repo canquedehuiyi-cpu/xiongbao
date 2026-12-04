@@ -7887,12 +7887,6 @@ export function createPluginStore(options: PluginStoreOptions) {
     },
 
     /**
-     * Spec E3 / D11: the entries an owner may install on their own Waker without an administrator.
-     *
-     * Read in whatever frame the caller is in: the SELECT policy admits the platform's `system` rows to
-     * every workspace, which is the catalogue being visible.
-     */
-    /**
      * 每个应用现在公布的全部操作引用（`<应用>/<工具>`，正是授予与 `/apps/:app/grants` 点名的写法），按应用
      * 键分组。一次读，在调用方的帧里：能力市场用它给每个应用条目带上整个应用的引用，不必按员工再读。
      */
@@ -7911,6 +7905,12 @@ export function createPluginStore(options: PluginStoreOptions) {
       return byApp;
     },
 
+    /**
+     * Spec E3 / D11: the entries an owner may install on their own Waker without an administrator.
+     *
+     * Read in whatever frame the caller is in: the SELECT policy admits the platform's `system` rows to
+     * every workspace, which is the catalogue being visible.
+     */
     async listInstallListings(): Promise<
       Array<{
         kind: InstallListingKind;
