@@ -89,6 +89,7 @@ import {
   covers,
   exposureOf,
   type SharedUseApproval,
+  unionOf,
 } from "./shared-use";
 import {
   mountEmptySharedUseReads,
@@ -5282,7 +5283,8 @@ export function createPluginRoutes(
          * （规格 5.4「保证装上就能用」）。在授予之前、在员工主人的帧里定好：
          * - 员工没有主人：团队账号只给有主人的员工用，没有地方记批准，409，什么都不写。
          * - 已有的批准（管理员或主人定的，`approvalFor` 只认仍有效的）覆盖员工此刻的开放范围就沿用；否则这次
-         *   批准就是管理员的新决定，改写成员工此刻的开放范围（`exposureOf`，记为管理员的批准）。
+         *   批准就是管理员的新决定，改写成旧批准与员工此刻开放范围（`exposureOf`）的并集（`unionOf`，每一维
+         *   取更宽的，从不收窄），记为管理员的批准。
          * - 用闸门同一个判断（`admits`）问申请人在不在这份批准里；不在（比如申请之后员工被收回了发布），
          *   409，什么都不写。
          * 在逐个动作的检查之前问，所以没有主人的员工答的是这句话。批准在检查之后、授予之前写下：授予中途
@@ -5309,7 +5311,12 @@ export function createPluginRoutes(
             await sharedUse.store.botFacts(request.botId),
           );
           const kept = existing !== null && covers(existing, needed);
-          const approval = kept ? existing : needed;
+          // 放宽从不收窄：不覆盖时写旧批准与此刻开放范围的并集（旧的允许了外部输入就仍允许）。
+          const approval = kept
+            ? existing
+            : existing
+              ? unionOf(existing, needed)
+              : needed;
           if (
             !admits(
               approval,

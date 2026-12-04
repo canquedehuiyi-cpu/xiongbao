@@ -950,12 +950,12 @@ describe("approving a grant on a team-account app (capability market)", () => {
         grantedBy: `${admin2}@example.test`,
       });
     });
-    // T 私有时管理员批准过「只有主人」：记在主人甲名下。
+    // T 私有时管理员批准过「只有主人，允许外部输入」：记在主人甲名下。受众比现在窄，外部输入比现在宽。
     await runAsTenant(alice2, () =>
       sharedStore.setApproval({
         botId: teamBotT,
         serverId: teamApp,
-        approval: { audience: "owner", outsideInput: false, members: [] },
+        approval: { audience: "owner", outsideInput: true, members: [] },
         by: admin2,
       }),
     );
@@ -1055,7 +1055,7 @@ describe("approving a grant on a team-account app (capability market)", () => {
     expect(item?.action).toEqual({ kind: "install", via: "listed" });
   });
 
-  test("approving widens a narrower approval to the Team Bot's audience, so the teammate who asked can use it", async () => {
+  test("approving widens a narrower approval to the Team Bot's audience, keeping what it already allowed, so the teammate who asked can use it", async () => {
     // 乙是队友、不是主人：旧的「只有主人」不放他进团队账号。
     expect(await stateFor(bob2, teamBotT, teamApp)).toBe("shared_not_approved");
     const filed = await send(bob2, "/access-requests", {
@@ -1075,16 +1075,22 @@ describe("approving a grant on a team-account app (capability market)", () => {
     );
     expect(approved.status).toBe(200);
     expect(await stateFor(bob2, teamBotT, teamApp)).toBe("ready");
+    // 并集：受众放宽到全队，原来允许的外部输入不收回。
     const [approval] = await asPlatform(() =>
       database
         .select({
           audience: sharedUseApprovals.audience,
+          outsideInput: sharedUseApprovals.outsideInput,
           tenantId: sharedUseApprovals.tenantId,
         })
         .from(sharedUseApprovals)
         .where(eq(sharedUseApprovals.agentId, teamBotT)),
     );
-    expect(approval).toEqual({ audience: "team", tenantId: alice2 });
+    expect(approval).toEqual({
+      audience: "team",
+      outsideInput: true,
+      tenantId: alice2,
+    });
   });
 
   test("a Bot with no owner: nothing to request, and an older request is not approved", async () => {
