@@ -3,6 +3,7 @@ import {
   capQuotes,
   citeHits,
   isRepoRelativePath,
+  reportedChangedPaths,
   normalizeCites,
   oneLineSummary,
   scrubSecrets,
@@ -124,6 +125,44 @@ describe("project wiki sanitize", () => {
       "a\u0000",
     ])
       expect(isRepoRelativePath(bad)).toBe(false);
+  });
+
+  test("isRepoRelativePath refuses Windows paths: a backslash or a drive letter", () => {
+    for (const bad of [
+      "C:/x",
+      "C:\\x",
+      "c:x",
+      "src\\a.ts",
+      "..\\x",
+      "\\\\server\\share",
+    ])
+      expect(isRepoRelativePath(bad)).toBe(false);
+    // A colon later in a name is a name, not a drive.
+    expect(isRepoRelativePath("docs/a:b.md")).toBe(true);
+    expect(isRepoRelativePath("ab:c")).toBe(true);
+  });
+
+  test("reportedChangedPaths keeps a whole list of repository paths, or none at all", () => {
+    expect(reportedChangedPaths(["src/a.ts", "docs/b.md"])).toEqual([
+      "src/a.ts",
+      "docs/b.md",
+    ]);
+    expect(reportedChangedPaths([])).toEqual([]);
+    for (const bad of [
+      null,
+      undefined,
+      "src/a.ts",
+      { 0: "src/a.ts" },
+      ["src/a.ts", 3],
+      ["src/a.ts", "/etc/passwd"],
+      ["src/a.ts", "../x"],
+      ["C:\\x"],
+    ])
+      expect(reportedChangedPaths(bad)).toBeNull();
+    const most = Array.from({ length: 5000 }, (_, at) => `f/${at}.ts`);
+    expect(reportedChangedPaths(most)).toEqual(most);
+    // Never cut short: one more and the list is unknown.
+    expect(reportedChangedPaths([...most, "f/x.ts"])).toBeNull();
   });
 
   test("citeHits", () => {

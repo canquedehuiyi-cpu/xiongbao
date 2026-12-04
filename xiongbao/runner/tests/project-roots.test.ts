@@ -373,6 +373,149 @@ test("acceptance 3: file:// and a bare path are refused, with the test switch on
   expect(GIT_ALLOW_PROTOCOL).toBe("https:ssh");
 });
 
+// --- a resync reports what changed (project wiki, spec §5.3) ----------------------------------
+
+/** Commit `files` on `main` in the work tree and push it; the new tip. */
+function pushMain(files: Record<string, string>, message: string): string {
+  fixtureGit(["checkout", "main"], work);
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(join(work, path, ".."), { recursive: true });
+    writeFileSync(join(work, path), text);
+  }
+  fixtureGit(["add", "."], work);
+  fixtureGit(["commit", "-m", message], work);
+  fixtureGit(["push", "origin", "main"], work);
+  return tip("main");
+}
+
+type Synced = {
+  rootRef: string;
+  commit: string;
+  changedPaths: string[] | null;
+};
+
+async function syncMain(
+  execute: ReturnType<typeof machine>["execute"],
+  rootRef: string | null,
+  fromCommit?: string | null,
+): Promise<Synced> {
+  const outcome = await execute({
+    action: PROJECT_SYNC_ACTION,
+    payload: {
+      rootRef,
+      url: repoUrl,
+      branch: "main",
+      ...(fromCommit !== undefined ? { fromCommit } : {}),
+    },
+  });
+  expect(outcome).toMatchObject({ ok: true });
+  return (outcome as { output: Synced }).output;
+}
+
+test("a resync reports the files changed between the two commits", async () => {
+  const { execute } = machine();
+  const before = pushMain({ "src/a.ts": "export const a = 1;\n" }, "加 a");
+  const first = await syncMain(execute, null, null);
+  expect(first.commit).toBe(before);
+  // A fresh clone has nothing to compare with.
+  expect(first.changedPaths).toBeNull();
+
+  const after = pushMain(
+    {
+      "src/a.ts": "export const a = 2;\n",
+      "docs/b.md": "# b\n",
+    },
+    "改 a，加 b",
+  );
+  const second = await syncMain(execute, first.rootRef, before);
+  expect(second.commit).toBe(after);
+  expect([...(second.changedPaths ?? [])].sort()).toEqual([
+    "docs/b.md",
+    "src/a.ts",
+  ]);
+});
+
+test("an unchanged resync reports none and uncommitted edits are not changes", async () => {
+  const { execute, dataDir } = machine();
+  const first = await syncMain(execute, null);
+  expect(first.changedPaths).toBeNull();
+  const dir = join(dataDir, PROJECTS_DIR, first.rootRef);
+  writeFileSync(join(dir, "README.md"), "# 官网（本机改的，没提交）\n");
+
+  const same = await syncMain(execute, first.rootRef, first.commit);
+  expect(same.commit).toBe(first.commit);
+  expect(same.changedPaths).toEqual([]);
+
+  // Only what the two commits differ in: the hand edit is not one of them.
+  const next = pushMain({ "docs/b.md": "# b，第二版\n" }, "改 b");
+  const moved = await syncMain(execute, first.rootRef, first.commit);
+  expect(moved.commit).toBe(next);
+  expect(moved.changedPaths).toEqual(["docs/b.md"]);
+});
+
+test("an unknown old commit reports null", async () => {
+  const { execute } = machine();
+  const first = await syncMain(execute, null);
+  const again = await syncMain(execute, first.rootRef, "f".repeat(40));
+  expect(again.commit).toBe(first.commit);
+  expect(again.changedPaths).toBeNull();
+  // Not a commit id at all: not passed to git, and unknown.
+  const odd = await syncMain(execute, first.rootRef, "--output=/tmp/x");
+  expect(odd.changedPaths).toBeNull();
+});
+
+test("a resync compares the two trees with an argument array, and more than 5,000 changed files report null", async () => {
+  const from = "1".repeat(40);
+  const to = "2".repeat(40);
+  let listed = ["src/a.ts", "docs/b.md"];
+  const calls: Array<readonly string[]> = [];
+  const fake: GitSpawn = async (args) => {
+    calls.push(args);
+    return {
+      code: 0,
+      stdout: args.includes("rev-parse")
+        ? `${to}\n`
+        : args.includes("diff")
+          ? listed.map((path) => `${path}\0`).join("")
+          : "",
+      stderr: "",
+    };
+  };
+  const dir = join(scratch, "fake-clone");
+  mkdirSync(join(dir, ".git"), { recursive: true });
+  const git = createGit({ spawn: fake });
+  const sync = () =>
+    git.sync({
+      url: "https://git.example.test/a.git",
+      branch: "main",
+      dir,
+      fromCommit: from,
+    });
+  expect(await sync()).toEqual({
+    commit: to,
+    changedPaths: ["src/a.ts", "docs/b.md"],
+  });
+  expect(calls.at(-1)).toEqual([
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "core.hooksPath=",
+    "-c",
+    "submodule.recurse=false",
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    from,
+    to,
+    "--",
+  ]);
+  listed = Array.from({ length: 5001 }, (_, i) => `f/${i}.ts`);
+  expect(await sync()).toEqual({ commit: to, changedPaths: null });
+  listed = Array.from({ length: 5000 }, (_, i) => `f/${i}.ts`);
+  expect((await sync()).changedPaths).toHaveLength(5000);
+});
+
 // --- acceptance 4: arguments never go through a shell -------------------------------------------
 
 test("acceptance 4: a branch carrying a shell command is refused and no process starts; a good one is an argument array with the guards", async () => {

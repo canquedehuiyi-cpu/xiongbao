@@ -5,6 +5,7 @@ import {
   COMMIT_PATTERN,
   gitBranchProblem,
   gitUrlProblem,
+  PROJECT_SYNC_MAX_CHANGED_PATHS,
 } from "../../shared/projects";
 
 /**
@@ -87,11 +88,14 @@ function spawnWith(binary: string): GitSpawn {
         ...(options.signal ? { signal: options.signal } : {}),
         timeout: GIT_TIMEOUT_MS,
       });
-      child.stdout.on("data", (chunk: Buffer) => {
-        if (stdout.length < OUTPUT_LIMIT) stdout += chunk.toString("utf8");
+      // Decoded as a stream, so a character split across two chunks (a Chinese file name) stays whole.
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        if (stdout.length < OUTPUT_LIMIT) stdout += chunk;
       });
-      child.stderr.on("data", (chunk: Buffer) => {
-        if (stderr.length < OUTPUT_LIMIT) stderr += chunk.toString("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        if (stderr.length < OUTPUT_LIMIT) stderr += chunk;
       });
       child.on("error", (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT")
@@ -107,13 +111,18 @@ function spawnWith(binary: string): GitSpawn {
 }
 
 export type Git = {
-  /** Clone `branch` of `url` into `dir`, or bring an existing clone there to it. The commit after. */
+  /**
+   * Clone `branch` of `url` into `dir`, or bring an existing clone there to it. The commit after, and
+   * the files that differ between `fromCommit` and it (see `changedSince`).
+   */
   sync: (input: {
     url: string;
     branch: string;
     dir: string;
+    /** The commit the server last recorded for this clone, if any. */
+    fromCommit?: string | null;
     signal?: AbortSignal;
-  }) => Promise<{ commit: string }>;
+  }) => Promise<{ commit: string; changedPaths: string[] | null }>;
   /** The repository's branch names, as `git ls-remote --heads` lists them. */
   branches: (input: { url: string; signal?: AbortSignal }) => Promise<string[]>;
 };
@@ -192,11 +201,44 @@ export function createGit(options: GitOptions = {}): Git {
     return result.stdout;
   }
 
+  /**
+   * The files that differ between two commits of an existing clone: the two trees only, so an edit
+   * in the working tree that was never committed is not a change. Null when it cannot be told: no
+   * `from`, a `from` that is not a commit id or is not in this clone (a shallow fetch may not have
+   * it), or more than `PROJECT_SYNC_MAX_CHANGED_PATHS` files. Never a cut-short list.
+   */
+  async function changedSince(
+    from: unknown,
+    to: string,
+    dir: string,
+    signal?: AbortSignal,
+  ): Promise<string[] | null> {
+    if (typeof from !== "string" || !COMMIT_PATTERN.test(from)) return null;
+    if (from === to) return [];
+    let out: string;
+    try {
+      // Renames off: a renamed file is listed under its old name and its new one.
+      out = await git(
+        ["diff", "--name-only", "--no-renames", "-z", from, to, "--"],
+        dir,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return null;
+    }
+    // The output was cut at the limit: the list is not whole.
+    if (out.length >= OUTPUT_LIMIT) return null;
+    const paths = out.split("\0").filter((path) => path !== "");
+    return paths.length > PROJECT_SYNC_MAX_CHANGED_PATHS ? null : paths;
+  }
+
   return {
-    async sync({ url, branch, dir, signal }) {
+    async sync({ url, branch, dir, fromCommit, signal }) {
       const address = checkedUrl(url);
       const name = checkedBranch(branch);
-      if (!existsSync(join(dir, ".git"))) {
+      const cloned = existsSync(join(dir, ".git"));
+      if (!cloned) {
         await git(
           [
             "clone",
@@ -242,7 +284,11 @@ export function createGit(options: GitOptions = {}): Git {
       const commit = (await git(["rev-parse", "HEAD"], dir, signal)).trim();
       if (!COMMIT_PATTERN.test(commit))
         throw new GitFailure("没有读到同步后的 commit。");
-      return { commit };
+      // A fresh clone has nothing of its own to compare with.
+      const changedPaths = cloned
+        ? await changedSince(fromCommit, commit, dir, signal)
+        : null;
+      return { commit, changedPaths };
     },
 
     async branches({ url, signal }) {

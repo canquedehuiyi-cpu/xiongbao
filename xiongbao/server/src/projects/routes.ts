@@ -2,6 +2,7 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { gitUrlProblem } from "../../../shared/projects";
 import type { AppVariables } from "../auth/guards";
 import { shortName } from "../brand";
+import { reportedChangedPaths } from "../project-wiki/sanitize";
 import {
   isProjectId,
   ProjectRefusal,
@@ -9,6 +10,7 @@ import {
   parseProjectChange,
   parseProjectInput,
   type Project,
+  type SyncChange,
 } from "./store";
 
 /**
@@ -49,6 +51,15 @@ export type ProjectDevices = {
 export type ProjectRouteHooks = {
   /** After a project is made. A failure is logged and never fails the project's creation. */
   onCreated?: (personId: string, project: Project) => Promise<void>;
+  /**
+   * After a Git project's sync is recorded, with what changed. A failure is logged and never fails
+   * the sync.
+   */
+  onSynced?: (
+    personId: string,
+    project: Project,
+    change: SyncChange,
+  ) => Promise<void>;
 };
 
 /** The runner actions these routes send. */
@@ -233,15 +244,24 @@ export function createProjectRoutes(
       if (project.source.kind !== "git")
         throw new ProjectRefusal("只有 Git 项目可以同步。", 400);
       const target = await reachable(personId, project.deviceId);
-      // The stored project's address and branch, never the request's (spec §3.3).
+      /*
+       * The stored project's address and branch, never the request's (spec §3.3), and the commit it
+       * was at, so the machine can tell which files the sync changed.
+       */
+      const fromCommit = project.source.commit;
       const report = await devices
-        ?.dispatch<{ rootRef?: unknown; commit?: unknown }>(
+        ?.dispatch<{
+          rootRef?: unknown;
+          commit?: unknown;
+          changedPaths?: unknown;
+        }>(
           target,
           PROJECT_SYNC_ACTION,
           {
             rootRef: project.source.rootRef,
             url: project.source.url,
             branch: project.source.branch,
+            fromCommit,
           },
           SYNC_TIMEOUT_MS,
         )
@@ -252,6 +272,33 @@ export function createProjectRoutes(
         rootRef: typeof report?.rootRef === "string" ? report.rootRef : "",
         commit: typeof report?.commit === "string" ? report.commit : "",
       });
+      if (
+        hooks.onSynced &&
+        synced.source.kind === "git" &&
+        synced.source.commit
+      )
+        await hooks
+          .onSynced(personId, synced, {
+            fromCommit,
+            toCommit: synced.source.commit,
+            /*
+             * Only a whole list of repository paths, and only against a commit this server sent;
+             * anything else the machine said is unknown.
+             */
+            changedPaths:
+              fromCommit === null
+                ? null
+                : reportedChangedPaths(report?.changedPaths),
+          })
+          .catch((error: unknown) => {
+            console.error(
+              JSON.stringify({
+                type: "project-synced-hook-failed",
+                projectId: synced.id,
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            );
+          });
       return context.json({ project: synced });
     } catch (error) {
       const { message, status } = refusal(error);

@@ -2,7 +2,10 @@ import {
   PROJECT_WIKI_QUOTE_LINES,
   PROJECT_WIKI_SUMMARY_CHARS,
 } from "../../../shared/project-wiki";
-import { COMMIT_PATTERN } from "../../../shared/projects";
+import {
+  COMMIT_PATTERN,
+  PROJECT_SYNC_MAX_CHANGED_PATHS,
+} from "../../../shared/projects";
 import { secretKindsIn } from "../computer/git-tools";
 
 /**
@@ -121,7 +124,10 @@ export function oneLineSummary(text: string): string {
   return oneLine(text, PROJECT_WIKI_SUMMARY_CHARS);
 }
 
-/** 仓库里的相对路径：非空，不以 `/`、`~`、`..` 开头，没有 `..` 这一级，没有 NUL。 */
+/**
+ * 仓库里的相对路径：非空，不以 `/`、`~`、`..` 开头，没有 `..` 这一级，没有 NUL。设备可能是 Windows，
+ * 反斜杠和盘符开头（`C:/x`、`C:\x`、`c:x`）也不算。
+ */
 export function isRepoRelativePath(p: string): boolean {
   return (
     typeof p === "string" &&
@@ -130,8 +136,22 @@ export function isRepoRelativePath(p: string): boolean {
     !p.startsWith("~") &&
     !p.startsWith("..") &&
     !p.includes("\u0000") &&
+    !p.includes("\\") &&
+    !/^[A-Za-z]:/.test(p) &&
     !p.split("/").includes("..")
   );
+}
+
+/**
+ * 设备同步后报回的变动文件：整张单子都是仓库里的相对路径、不超过 5,000 条才收，否则当「算不出」
+ * （null）。从不截断：截短的单子会被当成「别的都没变」。
+ */
+export function reportedChangedPaths(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > PROJECT_SYNC_MAX_CHANGED_PATHS)
+    return null;
+  for (const path of value)
+    if (typeof path !== "string" || !isRepoRelativePath(path)) return null;
+  return [...value];
 }
 
 /** 出处列表：只留仓库里的相对路径（可带 `:12-40` 行号），去重，最多 50 条。 */

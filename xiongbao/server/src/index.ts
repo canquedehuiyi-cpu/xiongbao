@@ -502,6 +502,10 @@ import {
   createProjectContext,
   runnerProjectFileReader,
 } from "./projects/context";
+import {
+  createProjectWikiJobStore,
+  queueUpdateOnSync,
+} from "./project-wiki/jobs";
 import { createProjectWikiStore } from "./project-wiki/store";
 import { createProjectRoutes } from "./projects/routes";
 import { createProjectStore } from "./projects/store";
@@ -2533,6 +2537,8 @@ await startupLifecycle.run(async (startup) => {
   const knowledgeStore = createKnowledgeStore(database);
   // A project's wiki book in its owner's knowledge base, and the coworker's direct write path into it.
   const projectWikiStore = createProjectWikiStore(database);
+  // Its generate and update jobs: queued here, run by the project wiki runner.
+  const projectWikiJobStore = createProjectWikiJobStore(database);
   const memoryIngestion = createMemoryIngestion({
     store: personalMemoryStore,
     plugins: pluginStore,
@@ -6526,6 +6532,8 @@ await startupLifecycle.run(async (startup) => {
         onCreated: async (personId, project) => {
           await projectWikiStore.reattach(personId, project);
         },
+        // A sync of a project with a wiki book queues one update of the pages it touched.
+        onSynced: queueUpdateOnSync(projectWikiStore, projectWikiJobStore),
       },
     ),
   );

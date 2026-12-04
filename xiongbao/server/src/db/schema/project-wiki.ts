@@ -21,7 +21,7 @@ export const projectWikiJobs = pgTable(
     kind: text("kind").notNull(),
     fromCommit: text("from_commit"),
     toCommit: text("to_commit"),
-    changedPaths: jsonb("changed_paths"),
+    changedPaths: jsonb("changed_paths").$type<string[]>(),
     status: text("status").notNull(),
     round: integer("round").notNull().default(0),
     plan: jsonb("plan"),
