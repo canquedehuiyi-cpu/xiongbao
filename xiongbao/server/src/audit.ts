@@ -803,6 +803,8 @@ export const auditEventTypes = [
   "knowledge.source_added",
   "knowledge.source_updated",
   "knowledge.source_removed",
+  "knowledge.project_wiki_page_written",
+  "knowledge.project_lesson_noted",
   "knowledge.binding_granted",
   "knowledge.binding_revoked",
   /*

@@ -32,6 +32,7 @@ export * from "./pipeline";
 export * from "./plans";
 export * from "./plugins";
 export * from "./portraits";
+export * from "./project-wiki";
 export * from "./portrait-media";
 export * from "./computer-waits";
 export * from "./learned-skills";

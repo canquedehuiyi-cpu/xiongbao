@@ -29,6 +29,13 @@
       "when": 1796371141061,
       "tag": "0003_own_apps",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796408627401,
+      "tag": "0004_project_wiki",
+      "breakpoints": true
     }
   ]
 }
