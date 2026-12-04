@@ -876,6 +876,8 @@ function directoryApp(
   const store = pluginStore({
     // Every read the plugins surface makes on its way to the route under test. The directory asks
     // for urls and is handed urls; `listServers` is here to be left alone. See {@link idReads}.
+    // 浏览目录要先扣额度（规格 §5.5）；这一组不是测额度的，不限。
+    brokerQuota: { take: async () => ({ ok: true as const }) } as never,
     serverUrls: async () =>
       failServerUrls ? failServerUrls() : servers.map((server) => server.url),
     listServers: async () => {

@@ -96,6 +96,8 @@ function appFor(options: {
   const asked: unknown[] = [];
   const store = {
     serverUrls: async () => [],
+    // 浏览目录要先扣额度（规格 §5.5）；这一组不是测额度的，不限。
+    brokerQuota: { take: async () => ({ ok: true as const }) },
     listServers: async () => [],
     listSkills: async () => [],
     deploymentClientToolkits: async () => {

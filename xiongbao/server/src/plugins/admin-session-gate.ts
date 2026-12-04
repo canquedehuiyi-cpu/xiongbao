@@ -37,6 +37,8 @@ export type AdminPathRule = { methods: readonly string[]; path: RegExp };
 const ADMIN_PATHS: readonly AdminPathRule[] = [
   { methods: ["POST", "DELETE"], path: /^\/api\/plugins\/grants$/ },
   { methods: ["POST", "DELETE"], path: /^\/api\/plugins\/listings$/ },
+  // 平台额度：行安全只放带能力的管理员写，门在这里先把「会话说是管理员、能力没拿到」的人挡住。
+  { methods: ["PUT"], path: /^\/api\/plugins\/quota\/?$/ },
 ];
 
 /**

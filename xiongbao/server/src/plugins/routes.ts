@@ -22,6 +22,7 @@ import {
   runAsTenant,
 } from "../tenant/context";
 import { type BrokerProvider, toolkitOfFor } from "./access";
+import { BrokerQuotaWriteRefusedError } from "./broker-quota";
 import {
   AccountModeRefusedError,
   type AccountModeSwitch,
@@ -1113,6 +1114,7 @@ export function createPluginRoutes(
   /** What the client routes answer an administrator whose request holds no capability (M-2). */
   const CLIENTS_NEED_CAPABILITY =
     "保存、查看或删除部署自己的应用客户端，需要以管理员身份在管理页面操作。";
+  const QUOTA_NOT_COUNTS = "每天的次数要填 0 或更大的整数，0 表示不限。";
   const BAD_CLIENT_SLUG = `应用名只能包含字母、数字、下划线和连字符，最长 ${DEPLOYMENT_CLIENT_SLUG_MAX} 个字符。`;
 
   /**
@@ -1220,6 +1222,41 @@ export function createPluginRoutes(
   });
 
   /**
+   * 站点给每人每天的平台额度（规格 §5.5）。所有登录的人都读得到（界面上要写「今天最多……」）；只有带能力的
+   * 管理员改，数要是非负整数，0 表示不限。
+   */
+  routes.get("/quota", capable, async (context) =>
+    context.json(await store.brokerQuota.settings()),
+  );
+  routes.put("/quota", capable, async (context) => {
+    const forbidden = requireAdmin(context) ?? staleAdminRefusal(context);
+    if (forbidden) return forbidden;
+    const body = (await context.req.json().catch(() => null)) as {
+      callsPerDay?: unknown;
+      browsesPerDay?: unknown;
+    } | null;
+    const { callsPerDay, browsesPerDay } = body ?? {};
+    const wholeCount = (value: unknown): value is number =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    if (!wholeCount(callsPerDay) || !wholeCount(browsesPerDay)) {
+      return context.json({ error: QUOTA_NOT_COUNTS }, 400);
+    }
+    try {
+      await store.brokerQuota.update({
+        callsPerDay,
+        browsesPerDay,
+        by: actorEmail(context),
+      });
+    } catch (error) {
+      if (error instanceof BrokerQuotaWriteRefusedError) {
+        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      }
+      throw error;
+    }
+    return context.json({ callsPerDay, browsesPerDay });
+  });
+
+  /**
    * The broker's catalogue, as an administrator chooses an app out of it.
    *
    * THE SEARCH IS OURS, AND HAS TO BE. `@composio/core`'s toolkit listing forwards category,
@@ -1252,6 +1289,15 @@ export function createPluginRoutes(
         { error: new BrokerUnconfiguredError().message },
         503,
       );
+    }
+
+    // 每人每天浏览目录的次数有上限（规格 §5.5）：列目录之前先扣，超了就不问平台。个人版不限。
+    if (currentEdition() !== "personal") {
+      const taken = await store.brokerQuota.take(
+        context.var.actor.id,
+        "browse",
+      );
+      if (!taken.ok) return context.json({ error: taken.message }, 429);
     }
 
     let directory: BrokerApp[];

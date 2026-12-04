@@ -224,6 +224,7 @@ tests/boundaries-replay.integration.test.ts
 tests/brand-server-copy.test.ts
 tests/brand-third-party.test.ts
 tests/brand.test.ts
+tests/broker-quota.integration.test.ts
 tests/brokered-accounts-schema.integration.test.ts
 tests/brokered-multiple-accounts.integration.test.ts
 tests/brokered-relist.integration.test.ts

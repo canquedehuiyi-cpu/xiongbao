@@ -87,6 +87,7 @@ import {
 import { sharedUseApprovals, sharedUseRequests } from "../db/schema/shared-use";
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { appsPage, appsPageZh, currentEdition } from "../edition";
+import { createBrokerQuota } from "./broker-quota";
 import type { OutboundLookup, OutboundPolicy } from "../net/outbound-guard";
 import { isProactiveInitiator } from "../proactive/initiator";
 import type { CheckPrivateShare } from "../proactive/private-share";
@@ -2062,6 +2063,8 @@ export function createPluginStore(options: PluginStoreOptions) {
   const brokered = BROKERED_PROFILE[brokerProvider];
   /** 一个 broker 应用行的 url 说的是哪个应用，按活动提供商的解析器（Arcade 保留大小写）。 */
   const appOf = (url: string) => toolkitOfFor(brokerProvider, url);
+  /** 站点平台额度：每人每天通过平台的调用和浏览目录的次数（规格 §5.5）。路由读写它，`callTool` 扣它。 */
+  const brokerQuota = createBrokerQuota(database);
   /** 进行中的 Arcade 授权（X5）；方法并进 store，Composio 部署从不调用。 */
   const arcadeAttempts = createArcadeAttempts({
     database,
@@ -9560,6 +9563,9 @@ export function createPluginStore(options: PluginStoreOptions) {
      */
     brokerProvider,
 
+    /** 站点平台额度（`./broker-quota`）：路由用它扣浏览目录的次数、读写上限。 */
+    brokerQuota,
+
     /**
      * 记下一个厂商已经持有、而这里还没有行（或要补记一次重新连接）的个人授权——只给「连接」那一按用
      * （`confirmBrokeredConnection({ pressed: "connect" })`，Arcade）。
@@ -13056,6 +13062,20 @@ export function createPluginStore(options: PluginStoreOptions) {
             advertised[0]?.vendorName ?? toolName,
             vendorArgs,
           );
+        /*
+         * 平台的密钥是站点一份，所以通过平台的每一次调用都记在提问人名下，按天限量（规格 §5.5）：站点自己的
+         * 预置和本人的平台应用走的是同一个分支，同样扣。扣在真正问平台之前、审批之后，没批准的不占次数。
+         * 记的是提问的人（`actorId`），不是账号所属的人：Team Bot 借主人的账号时，开销记在提问的队友身上。
+         * 个人版唯一的人用的就是自己的密钥，不限；说不出是谁的运行（`actorId` 为空）没有本人帧可写，也不扣。
+         */
+        if (
+          access.credential === "brokered" &&
+          input.actorId !== "" &&
+          currentEdition() !== "personal"
+        ) {
+          const taken = await brokerQuota.take(input.actorId, "call");
+          if (!taken.ok) throw new PluginRefusedError(taken.message, null);
+        }
         const result =
           effect === "read"
             ? await withReadRetries(callVendor)

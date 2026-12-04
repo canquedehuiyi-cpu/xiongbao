@@ -72,6 +72,8 @@ const SLACK: BrokerApp = {
 function appFor(role: "admin" | "user", held: string[] = []) {
   const store = {
     serverUrls: async () => [],
+    // 浏览目录要先扣额度（规格 §5.5）；这一组不是测额度的，不限。
+    brokerQuota: { take: async () => ({ ok: true as const }) },
     listSkills: async () => [],
     // The page response carries the team block (P4-4b); this suite is about canConnect roles, so
     // the stub owes an empty team list.
