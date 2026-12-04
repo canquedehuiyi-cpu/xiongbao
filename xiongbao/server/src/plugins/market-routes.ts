@@ -7,6 +7,7 @@ import type { Hono, MiddlewareHandler } from "hono";
 import type { AgentActor } from "../agents/profile-types";
 import type { canManageAgent } from "../agents/profile-policy";
 import type { AppVariables } from "../auth/guards";
+import { avatarAgentId } from "../tenant/provisioning";
 import type { AppAccessFacts, AppAccessState } from "./app-access";
 import type { AppDirectory } from "./app-access-store";
 import { CATALOGUE, catalogueEntry } from "./catalogue";
@@ -21,13 +22,16 @@ import {
 import { ownerAppsAllowed } from "./owner-grants";
 import type { PluginStore } from "./store";
 
+/** 分身的 id 前缀（`avatar-<主人>`）。 */
+const AVATAR_PREFIX = avatarAgentId("");
+
 /**
  * 能力市场的汇总（规格 5.6 第 1 条）：`GET /market`，按当前用户一次算好每一项的分类、状态、动作，以及装在
  * 他哪几位员工身上、他在哪几位员工上有在等的申请。只读，都是现有 store 的读；判断在 `./market`。
  *
  * 列哪些员工：都按 `canManageAgent` 挑。成员是他做主人、不是系统的员工（含他发布出去的公开员工），在他
  * 自己的帧里读，别人的员工一位也不列；管理员是他能改的所有员工，以 platform 读（`asAdminPlatform`），每位
- * 员工持有什么再在它主人的帧里读（`asBotOwner`）。
+ * 员工持有什么再在它主人的帧里读（`asBotOwner`）。一个人的分身只列给他自己，管理员的列表里没有别人的分身。
  *
  * 列哪些项：部署技能与这个人自己写的技能；团队已添加的应用（这个人自己添加的不列，它们不归市场管）；
  * 内置目录里还没添加的条目。不列 broker 的整个目录。
@@ -68,7 +72,12 @@ export function mountMarketRoutes(options: {
     const visible = isAdmin
       ? await options.asAdminPlatform(context, () => store.botsHere())
       : await store.botsHere();
-    const bots = visible.filter((bot) => canManage(actor, bot));
+    // 一个人的分身只出现在他自己的列表里：管理员能改它，但不在市场里替别人的分身装东西。
+    const bots = visible.filter(
+      (bot) =>
+        canManage(actor, bot) &&
+        (!bot.id.startsWith(AVATAR_PREFIX) || bot.ownerUserId === actor.id),
+    );
     const [listings, pending, skills, apps] = await Promise.all([
       store.listInstallListings(),
       store.pendingAppAccessRequests({ requesterUserId: actor.id }),

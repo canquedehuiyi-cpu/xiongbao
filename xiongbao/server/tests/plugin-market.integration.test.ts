@@ -65,12 +65,15 @@ const botA = `agent_mk_a_${suite}`;
 const botP = `agent_mk_p_${suite}`;
 const botB = `agent_mk_b_${suite}`;
 const botS = `agent_mk_s_${suite}`;
-const bots = [botA, botP, botB, botS];
+/** 甲的分身：只出现在甲自己的列表里。 */
+const botV = `avatar-${alice}`;
+const bots = [botA, botP, botB, botS, botV];
 const nameOf: Record<string, string> = {
   [botA]: `A ${suite}`,
   [botB]: `B ${suite}`,
   [botP]: `P ${suite}`,
   [botS]: `S ${suite}`,
+  [botV]: `V ${suite}`,
 };
 /** 已上架的应用：成员自己装。 */
 const listedApp = `mk-listed-${suite}`;
@@ -166,6 +169,7 @@ beforeAll(async () => {
       [botP, alice, "public", false],
       [botB, bob, "private", false],
       [botS, alice, "private", true],
+      [botV, alice, "private", false],
     ] as const) {
       await database.insert(agents).values({
         id,
@@ -295,10 +299,12 @@ describe("GET /market", () => {
     expect(page.bots).toEqual([
       { id: botA, name: nameOf[botA] ?? "", avatar: botA },
       { id: botP, name: nameOf[botP] ?? "", avatar: botP },
+      // 自己的分身照样列。
+      { id: botV, name: nameOf[botV] ?? "", avatar: botV },
     ]);
     // 每一项的员工格与 `bots` 同序，也没有别人的员工。
     for (const item of page.items)
-      expect(item.bots.map((bot) => bot.agentId)).toEqual([botA, botP]);
+      expect(item.bots.map((bot) => bot.agentId)).toEqual([botA, botP, botV]);
 
     const bobs = await marketOf(asBob());
     expect(bobs.bots.map((bot) => bot.id)).toEqual([botB]);
@@ -312,6 +318,15 @@ describe("GET /market", () => {
     expect(ids).toEqual(expect.arrayContaining([botA, botB, botP]));
     // 按名字排。
     expect(ids.filter((id) => bots.includes(id))).toEqual([botA, botB, botP]);
+  });
+
+  test("a member's avatar is listed for that member only, not for the admin", async () => {
+    expect((await marketOf(asAlice())).bots.map((bot) => bot.id)).toContain(
+      botV,
+    );
+    expect((await marketOf(asAdmin())).bots.map((bot) => bot.id)).not.toContain(
+      botV,
+    );
   });
 
   test("a system bot is listed for nobody, not even the member it names as owner", async () => {
