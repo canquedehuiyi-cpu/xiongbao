@@ -120,13 +120,14 @@ export async function requestInstall(
 }
 
 /**
- * 一批结束时的一句话，装上的、拿掉的、两边没成的各一段，用「；」连起来：
- * 「已装给 A、B；已从 C 拿掉；D 没装上：原因；没能从 E 拿掉：原因。」每一边的原因取第一条。
+ * 一批结束时说的话，分成成功的和没成的两句，各自用「；」连起各段、以「。」结尾，没有的那句为 `null`：
+ * `done`「已装给 A、B；已从 C 拿掉。」，`failed`「D 没装上：原因；没能从 E 拿掉：原因。」每一边的原因取第一条。
+ * 分开给，是为了界面只把没成的那句标红。
  */
-export function outcomeSentence(
+export function outcomeParts(
   outcome: InstallOutcome,
   names: Map<string, string>,
-): string {
+): { done: string | null; failed: string | null } {
   const list = (agentIds: string[]) =>
     agentIds.map((agentId) => names.get(agentId) ?? agentId).join("、");
   // 服务器的原因自带句号；拼进一句里先去掉，整句最后统一加一个。
@@ -134,19 +135,23 @@ export function outcomeSentence(
     (
       outcome.refused.find((entry) => entry.change === change)?.reason ?? ""
     ).replace(/[。.]+$/, "");
-  const failed = (change: "add" | "remove") =>
+  const refusedOn = (change: "add" | "remove") =>
     outcome.refused
       .filter((entry) => entry.change === change)
       .map((entry) => entry.agentId);
-  const parts: string[] = [];
-  if (outcome.added.length > 0) parts.push(`已装给 ${list(outcome.added)}`);
+  const sentence = (clauses: string[]) =>
+    clauses.length > 0 ? `${clauses.join("；")}。` : null;
+
+  const done: string[] = [];
+  if (outcome.added.length > 0) done.push(`已装给 ${list(outcome.added)}`);
   if (outcome.removed.length > 0)
-    parts.push(`已从 ${list(outcome.removed)} 拿掉`);
-  const notAdded = failed("add");
+    done.push(`已从 ${list(outcome.removed)} 拿掉`);
+  const failed: string[] = [];
+  const notAdded = refusedOn("add");
   if (notAdded.length > 0)
-    parts.push(`${list(notAdded)} 没装上：${reasonOf("add")}`);
-  const notRemoved = failed("remove");
+    failed.push(`${list(notAdded)} 没装上：${reasonOf("add")}`);
+  const notRemoved = refusedOn("remove");
   if (notRemoved.length > 0)
-    parts.push(`没能从 ${list(notRemoved)} 拿掉：${reasonOf("remove")}`);
-  return `${parts.join("；")}。`;
+    failed.push(`没能从 ${list(notRemoved)} 拿掉：${reasonOf("remove")}`);
+  return { done: sentence(done), failed: sentence(failed) };
 }

@@ -17,11 +17,10 @@ import {
 import {
   applyInstall,
   type InstallOutcome,
-  outcomeSentence,
+  outcomeParts,
 } from "@/lib/market/install";
 import { marketKeys } from "@/lib/market/queries";
 import { invalidatePlugins } from "@/lib/plugins/mutations";
-import { cn } from "@/lib/utils";
 import { queryClient } from "@/query-client";
 import type { MarketBot, MarketItem } from "../../../../shared/plugin-market";
 
@@ -96,7 +95,10 @@ function PickerBody({
     onSettled: refresh,
   });
   const outcome = submit.data;
-  const refused = outcome !== undefined && outcome.refused.length > 0;
+  // 成功的一句平常颜色，只有没成的一句标红、读屏立刻读出。
+  const parts = outcome
+    ? outcomeParts(outcome, new Map(bots.map((bot) => [bot.id, bot.name])))
+    : null;
 
   return (
     <>
@@ -158,18 +160,14 @@ function PickerBody({
             ))}
           </ul>
         )}
-        {outcome ? (
-          <p
-            className={cn(
-              "text-[13px]",
-              refused ? "text-destructive" : "text-muted-foreground",
-            )}
-            role={refused ? "alert" : "status"}
-          >
-            {outcomeSentence(
-              outcome,
-              new Map(bots.map((bot) => [bot.id, bot.name])),
-            )}
+        {parts?.done ? (
+          <p className="text-[13px] text-muted-foreground" role="status">
+            {parts.done}
+          </p>
+        ) : null}
+        {parts?.failed ? (
+          <p className="text-[13px] text-destructive" role="alert">
+            {parts.failed}
           </p>
         ) : null}
         {submit.error ? (

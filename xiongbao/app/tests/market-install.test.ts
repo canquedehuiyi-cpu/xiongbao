@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { MarketItem } from "../../shared/plugin-market";
 import {
   applyInstall,
-  outcomeSentence,
+  outcomeParts,
   requestInstall,
 } from "../src/lib/market/install";
 import { marketKeys } from "../src/lib/market/queries";
@@ -133,12 +133,13 @@ test("partial refusal is summarised", async () => {
     ["A", "A"],
     ["B", "B"],
   ]);
-  expect(outcomeSentence(out, names)).toBe(
-    "已装给 A；B 没装上：只能把应用给你自己的员工。",
-  );
+  expect(outcomeParts(out, names)).toEqual({
+    done: "已装给 A。",
+    failed: "B 没装上：只能把应用给你自己的员工。",
+  });
   expect(
-    outcomeSentence({ added: ["A", "B"], removed: [], refused: [] }, names),
-  ).toBe("已装给 A、B。");
+    outcomeParts({ added: ["A", "B"], removed: [], refused: [] }, names),
+  ).toEqual({ done: "已装给 A、B。", failed: null });
 });
 
 test("added and removed are told apart, each side's refusal worded its own way", async () => {
@@ -157,14 +158,15 @@ test("added and removed are told apart, each side's refusal worded its own way",
     ["B", "贝二"],
     ["C", "丙三"],
   ]);
-  expect(outcomeSentence(out, names)).toBe(
-    "已装给 阿一；已从 贝二 拿掉；没能从 丙三 拿掉：这位员工不归你管。",
-  );
+  expect(outcomeParts(out, names)).toEqual({
+    done: "已装给 阿一；已从 贝二 拿掉。",
+    failed: "没能从 丙三 拿掉：这位员工不归你管。",
+  });
   expect(
-    outcomeSentence({ added: [], removed: ["B"], refused: [] }, names),
-  ).toBe("已从 贝二 拿掉。");
+    outcomeParts({ added: [], removed: ["B"], refused: [] }, names),
+  ).toEqual({ done: "已从 贝二 拿掉。", failed: null });
   expect(
-    outcomeSentence(
+    outcomeParts(
       {
         added: [],
         removed: [],
@@ -175,7 +177,10 @@ test("added and removed are told apart, each side's refusal worded its own way",
       },
       names,
     ),
-  ).toBe("阿一 没装上：原因一；没能从 贝二 拿掉：原因二。");
+  ).toEqual({
+    done: null,
+    failed: "阿一 没装上：原因一；没能从 贝二 拿掉：原因二。",
+  });
 });
 
 test("request creates one request per bot", async () => {

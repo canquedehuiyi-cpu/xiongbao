@@ -27,7 +27,7 @@ import { settleReactWork } from "./settle-react-work";
  * 能力市场的页面（设计 §5.1、§5.3）：页签里的卡片、分类、搜索、翻页，「我的…」，详情抽屉的主按钮，
  * 选员工弹窗按动作提交，管理员的「管理…」按钮，没有员工时的说法。用户 2026-12-04 改了范围：人人独立，
  * 市场里没有申请与批准，要管理员先配好的那一项只灰着按钮写原因。
- * `/api/plugins/market` 打桩成固定的 `MarketPage`，写入一律记下来、答 200。
+ * `/api/plugins/market` 打桩成固定的 `MarketPage`，写入一律记下来、答 200（`refuse` 里的员工答 403）。
  */
 let registeredHere = false;
 beforeAll(() => {
@@ -134,7 +134,11 @@ function fixture(over: Partial<MarketPage> = {}): MarketPage {
 
 type Sent = { url: string; method: string; body?: unknown };
 
-function draw(at: string, page: MarketPage = fixture()) {
+function draw(
+  at: string,
+  page: MarketPage = fixture(),
+  refuse: Record<string, string> = {},
+) {
   const sent: Sent[] = [];
   globalThis.fetch = (async (
     input: Parameters<typeof fetch>[0],
@@ -151,6 +155,9 @@ function draw(at: string, page: MarketPage = fixture()) {
     }
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     sent.push({ url, method, ...(body === undefined ? {} : { body }) });
+    const target = /\/for\/([^/]+)\//.exec(url)?.[1];
+    if (target !== undefined && target in refuse)
+      return Response.json({ error: refuse[target] }, { status: 403 });
     return Response.json({ ok: true, request: { id: "x" } });
   }) as typeof fetch;
   queryClient.setQueryData(authKeys.currentUser(), {
@@ -470,4 +477,29 @@ test("装在阿一身上、贝二上留着旧申请：状态照实写「已安�
   const sheet = await openCard(view, "网页搜索");
   expect(within(sheet).getByText("已安装")).toBeTruthy();
   expect(view.queryByText(/已申请/)).toBeNull();
+});
+
+test("部分没成：成功的一句是平常的颜色，只有没成的一句在提醒里、标红", async () => {
+  const { view } = draw("/capabilities/plugins", fixture(), {
+    c3: "这位员工不归你管。",
+  });
+  const sheet = await openCard(view, "网页搜索");
+  await userEvent.click(
+    within(sheet).getByRole("button", { name: "安装到员工…" }),
+  );
+  const picker = await view.findByRole("dialog", { name: "安装到员工" });
+  await userEvent.click(
+    within(picker).getByRole("checkbox", { name: /^贝二/ }),
+  );
+  await userEvent.click(
+    within(picker).getByRole("checkbox", { name: /^丙三/ }),
+  );
+  await userEvent.click(within(picker).getByRole("button", { name: "确定" }));
+  const alert = await within(picker).findByRole("alert");
+  expect(alert.textContent).toBe("丙三 没装上：这位员工不归你管。");
+  expect(alert.className).toContain("text-destructive");
+  const done = within(picker).getByText("已装给 贝二。");
+  expect(alert.contains(done)).toBe(false);
+  expect(done.className).toContain("text-muted-foreground");
+  expect(done.className).not.toContain("text-destructive");
 });
