@@ -404,7 +404,8 @@ describe("the guarded read tools", () => {
         ...tool,
         execute: async (args) => {
           const path = (args as Record<string, unknown>).path;
-          calls.push({ name: tool.definition.name, path });
+          // A listing of the root carries no path; it is recorded as null, which toEqual checks.
+          calls.push({ name: tool.definition.name, path: path ?? null });
           if (tool.definition.name === "computer_list_files")
             // The root is cut off after the first few entries; deeper folders are listed whole.
             return listing(files, path, path ? Number.POSITIVE_INFINITY : 3);
@@ -437,7 +438,7 @@ describe("the guarded read tools", () => {
     // src is not in the cut-off listing: it cannot be settled, and the read goes as asked.
     expect(await read("src/deep/a.ts")).toMatchObject({ ok: true });
     expect(calls).toEqual([
-      { name: "computer_list_files", path: undefined },
+      { name: "computer_list_files", path: null },
       { name: "computer_list_files", path: "aaa" },
       { name: "computer_read_file", path: "aaa/9.ts" },
       { name: "computer_read_file", path: "src/deep/a.ts" },

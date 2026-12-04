@@ -429,7 +429,13 @@ describe("a sync reports what changed", () => {
 });
 
 describe("a project with a wiki book queues one update", () => {
-  const hooks: ProjectRouteHooks = { onSynced: queueUpdateOnSync(wiki, jobs) };
+  // As index.ts wires it: the hook queues the update; what it queued is the runner's business.
+  const queue = queueUpdateOnSync(wiki, jobs);
+  const hooks: ProjectRouteHooks = {
+    onSynced: async (personId, project, change) => {
+      await queue(personId, project, change);
+    },
+  };
 
   test("sync of a project with a book queues one update", async () => {
     const project = await gitProject("queued");
