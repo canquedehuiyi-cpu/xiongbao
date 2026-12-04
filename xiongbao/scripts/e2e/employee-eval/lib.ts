@@ -59,8 +59,18 @@ export const REPEAT_TASK = "repeat" as const;
  * 同样只能点名跑。
  */
 export const REPEAT_PITFALL_TASK = "repeat-pitfall" as const;
+/**
+ * 项目说明书对比题：同一道「在仓库里找答案」的题做两次，第一次没有项目说明书，第二次先生成说明书再做，比工具调用次数
+ * （见 `records.ts` 的 `wikiSaving`）。夹具在 `fixtures/project-wiki/`，金标是 `gold/project-wiki.json`。
+ * 和 `repeat` 一样不在 `all` 里，只能点名跑（`EVAL_TASKS=project-wiki`）；它在设备模式下才有说明书，要配对设备。
+ */
+export const PROJECT_WIKI_TASK = "project-wiki" as const;
 /** 重复类的题：同一位员工连做两次，记第一次和第二次；输入 `repeat_pairs` 决定连做几对。 */
-export const REPEAT_TASKS = [REPEAT_TASK, REPEAT_PITFALL_TASK] as const;
+export const REPEAT_TASKS = [
+  REPEAT_TASK,
+  REPEAT_PITFALL_TASK,
+  PROJECT_WIKI_TASK,
+] as const;
 export const isRepeatTask = (
   task: string,
 ): task is (typeof REPEAT_TASKS)[number] =>
@@ -139,6 +149,7 @@ export const TASK_TITLES: Record<TaskName, string> = {
   webform: "网页表单填写",
   repeat: "重复任务（多步办公连做两次）",
   "repeat-pitfall": "重复任务（账单导入：第一次有坑，连做两次）",
+  "project-wiki": "项目说明书（有无说明书的工具调用次数）",
   "deliv-pptx": "交付：演示文稿",
   "deliv-docx": "交付：Word 文档",
   "deliv-xlsx": "交付：Excel 表格",

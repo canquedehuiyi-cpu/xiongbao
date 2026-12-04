@@ -14,6 +14,7 @@ import {
 } from "./check-deliverables";
 import { checkDocs } from "./check-docs";
 import { checkOffice } from "./check-office";
+import { checkProjectWiki } from "./check-project-wiki";
 import { checkRefactor } from "./check-refactor";
 import { checkRepeat } from "./check-repeat";
 import { checkRepeatPitfall } from "./check-repeat-pitfall";
@@ -39,6 +40,7 @@ export const CHECKERS: Record<
   terminal: async (dir) => checkTerminal(dir),
   webform: async (dir) => checkWebform(dir),
   repeat: async (dir) => checkRepeat(dir),
+  "project-wiki": async (dir) => checkProjectWiki(dir),
   "deliv-pptx": async (dir) => checkDelivPptx(dir),
   "deliv-docx": async (dir) => checkDelivDocx(dir),
   "deliv-xlsx": async (dir) => checkDelivXlsx(dir),

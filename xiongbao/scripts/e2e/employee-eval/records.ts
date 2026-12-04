@@ -427,3 +427,34 @@ export function pairsOf(record: EvalRecord | undefined): PairMetrics[] {
       ]
     : [];
 }
+
+/** 说明书省了多少：目标是有说明书那次的工具调用次数不超过没说明书那次的一半（规格 §5.8）。 */
+export const WIKI_SAVING_TARGET = 0.5;
+
+/**
+ * 项目说明书对比题（`project-wiki`，{@link combineRepeat} 合成的记录）：第一次没有说明书、第二次有，比两次的工具调用次数。
+ * `ratio` 是有说明书 / 没说明书；`passed` 要两次都答对且 `withWiki <= 0.5 * withoutWiki`。任一次的次数没记到、或没说明书那次
+ * 是 0 次，比不出来：`ratio` 为 null，不算过。
+ */
+export function wikiSaving(record: EvalRecord): {
+  withoutWiki: number | null;
+  withWiki: number | null;
+  ratio: number | null;
+  passed: boolean;
+} {
+  const withoutWiki = record.firstRun?.toolCalls ?? null;
+  const withWiki = record.secondRun?.toolCalls ?? null;
+  const ratio =
+    withoutWiki !== null && withWiki !== null && withoutWiki > 0
+      ? withWiki / withoutWiki
+      : null;
+  const bothRight = Boolean(
+    record.firstRun?.passed && record.secondRun?.passed,
+  );
+  return {
+    withoutWiki,
+    withWiki,
+    ratio,
+    passed: bothRight && ratio !== null && ratio <= WIKI_SAVING_TARGET,
+  };
+}

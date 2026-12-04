@@ -42,8 +42,10 @@
  *   EVAL_TASKS        all（五道对标题）、hard（加难题：compare、refactor、terminal、webform）或逗号分隔的题名
  *                     （repeat、repeat-pitfall 只能点名：同一道题在同一位员工身上连做两次，记 firstRun / secondRun；
  *                     repeat 是多步办公题，repeat-pitfall 是第一次有坑、学会后能跳过的账单导入题）；
+ *                     project-wiki 也只能点名：同一道找答案的题，第一次没有项目说明书，第二次先生成说明书，比工具调用次数（要配对设备，设
+ *                     EVAL_WIKI_DEVICE_ID 和 EVAL_WIKI_ROOT_REF）；
  *                     smoke 套件里是场景名，另有 background
- *   EVAL_REPEAT_PAIRS 重复类的题（repeat、repeat-pitfall）连做几对，1 到 6，默认 1；每一对一位新员工、新种子（有坑可学的题），
+ *   EVAL_REPEAT_PAIRS 重复类的题（repeat、repeat-pitfall、project-wiki）连做几对，1 到 6，默认 1；每一对一位新员工、新种子（有坑可学的题），
  *                     复盘和技能只在同一对内有效；报告给出每一对和平均值
  *                     有坑可学每一对还有第三次：同一份第二次夹具、没有技能和记忆的新员工做的对照运行（不等它的复盘），
  *                     记 controlRun，验收看「有技能比没技能」
@@ -191,6 +193,7 @@ import {
   isRepeatTask,
   listFiles,
   materialize,
+  PROJECT_WIKI_TASK,
   REPEAT_PITFALL_TASK,
   result,
   selectTasks,
@@ -229,6 +232,7 @@ import { type MockRequest, type MockTurn, startMockModel } from "./mock-model";
 import { pitfallPolicy } from "./mock-pitfall";
 import { researchPolicy, researchScriptFrom } from "./mock-research";
 import { isLastRunOfPair, pairEmployees } from "./pair-quota";
+import { generateWiki } from "./project-wiki-run";
 import { startPromptRecorder } from "./prompt-recorder";
 import {
   combinePairs,
@@ -1188,6 +1192,7 @@ const OUTPUTS: Record<TaskName, string[]> = {
   webform: ["receipt.txt"],
   repeat: ["actions.csv"],
   "repeat-pitfall": ["out/summary.json"],
+  "project-wiki": ["answer.md"],
   "deliv-pptx": ["deck.pptx"],
   "deliv-docx": ["report.docx"],
   "deliv-xlsx": ["budget.xlsx"],
@@ -2662,6 +2667,9 @@ try {
     materializeWork(work);
     let record: EvalRecord | undefined;
     try {
+      // 项目说明书对比题：第一次（没说明书）做完后，第二次开始前先让这位员工生成说明书。
+      if (work.task === PROJECT_WIKI_TASK && work.pair?.round === "second")
+        await prepareProjectWiki(work);
       record = await runWork(work);
       // 交付题没过：新员工、新夹具重跑一次，结果取重跑那次（reruns 记 1）；重跑出错或来不及就保留第一次。
       if (record && work.task && isDeliverableTask(work.task) && !work.pair)
@@ -2735,7 +2743,14 @@ try {
       if (!second) throw new Error("no second run to combine");
       lastPairMs = Date.now() - pairStartedAt;
       const parts = donePairs.get(work.task) ?? [];
-      parts.push(combineRepeat(firstRound, second, work.task, record));
+      parts.push(
+        combineRepeat(
+          firstRound,
+          second,
+          work.task,
+          work.task === PROJECT_WIKI_TASK ? undefined : record,
+        ),
+      );
       donePairs.set(work.task, parts);
       firstRound = undefined;
       secondRound = undefined;
@@ -2773,6 +2788,26 @@ try {
 // 有对被跳过或中途出错时，已完成的各对也要留下。
 for (const [task, parts] of donePairs)
   records.push(combinePairs(task as TaskName, parts));
+
+/**
+ * 项目说明书对比题的第二次之前：用 `EVAL_WIKI_DEVICE_ID`（配对设备）和 `EVAL_WIKI_ROOT_REF`（设备上登记的题目目录的根）
+ * 建项目、生成说明书、设成这位员工的当前项目（见 `project-wiki-run.ts`）。没给这两项就中止，不拿别的东西充数。
+ */
+async function prepareProjectWiki(work: Work) {
+  const deviceId = process.env.EVAL_WIKI_DEVICE_ID?.trim();
+  const rootRef = process.env.EVAL_WIKI_ROOT_REF?.trim();
+  const agentId = work.group ? agentOfGroup.get(work.group) : undefined;
+  if (!deviceId || !rootRef)
+    throw new Error(
+      "project-wiki 要一台配对设备：请设 EVAL_WIKI_DEVICE_ID 和 EVAL_WIKI_ROOT_REF",
+    );
+  if (!agentId) throw new Error("project-wiki 第二次开始前没有第一次的员工");
+  console.log(`   ${work.key}：先生成项目说明书`);
+  const made = await generateWiki({ api, agentId, deviceId, rootRef });
+  notes.push(
+    `${work.key}：项目 ${made.projectId} 的说明书已生成（${made.state}）`,
+  );
+}
 
 function materializeWork(work: Work) {
   const dir = join(WORKSPACE, work.where);
