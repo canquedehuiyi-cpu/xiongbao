@@ -34,6 +34,7 @@ import {
   setListingMutationOptions,
   setOwnerGrantsMutationOptions,
   setPluginGrantMutationOptions,
+  setPluginQuotaMutationOptions,
 } from "../src/lib/plugins/mutations";
 import { pluginKeys } from "../src/lib/plugins/queries";
 
@@ -379,6 +380,19 @@ const REFUSALS: {
     message: "这个账号没有连接。请刷新页面。",
     factory: disconnectBrokeredAccountMutationOptions,
     variables: { serverId: "gmail", accountId: "account-2" },
+  },
+  {
+    /*
+     * own-apps §5.5. `brokerQuota.update` raises when the admin capability is not confirmed in the
+     * tenant frame, and the route answers 403. Refetched all the same, like every write here, so
+     * the rows on 团队管理 never keep a number the server did not take.
+     */
+    name: "changing the daily app limits",
+    route: "PUT /api/plugins/quota",
+    status: 403,
+    message: "你的管理员身份没能确认，没有改变任何东西。",
+    factory: setPluginQuotaMutationOptions,
+    variables: { callsPerDay: 500, browsesPerDay: 200 },
   },
 ];
 

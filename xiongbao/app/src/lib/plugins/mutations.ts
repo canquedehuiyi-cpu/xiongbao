@@ -2,6 +2,7 @@ import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { client } from "@/lib/client";
 import {
   type ComposioApp,
+  type PluginQuota,
   pluginKeys,
   pluginsPageQueryOptions,
 } from "./queries";
@@ -1006,6 +1007,24 @@ export function recheckBrokeredConnectionMutationOptions(
       );
       return response.json();
     },
+    onSettled: () => invalidatePlugins(queryClient),
+  });
+}
+
+/**
+ * 管理员改每人每天的平台额度（规格 §5.5，`PUT /api/plugins/quota`）。两个数一起发：服务器整份替换，少一个
+ * 就是 400。和这里每一次写一样，成败都重读，页面上不会留着服务器没收下的数。
+ */
+export function setPluginQuotaMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (quota: PluginQuota): Promise<PluginQuota> =>
+      (
+        await client("/api/plugins/quota", {
+          method: "PUT",
+          body: quota,
+          fallback: "每天的额度没能保存。",
+        })
+      ).json(),
     onSettled: () => invalidatePlugins(queryClient),
   });
 }

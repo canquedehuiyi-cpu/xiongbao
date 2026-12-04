@@ -28,6 +28,7 @@ import { queryClient } from "@/query-client";
 import { Route as SettingsRoute } from "@/routes/_authed/settings/route";
 import { Route as SetupRoute } from "@/routes/_authed/settings/setup";
 import { clearSkin, setSkin } from "@/skins/store";
+import { editRoute } from "./route-sandbox";
 import {
   AUDIENCES,
   type AudienceName,
@@ -37,7 +38,6 @@ import {
   stubFetchFor,
 } from "./settings-audience-kit";
 import { settleReactWork } from "./settle-react-work";
-import { editRoute } from "./route-sandbox";
 
 /*
  * 门控（spec §10.2）：先是节组件本身，再是按六种受众锁住的整张矩阵（文件末尾）。
@@ -760,6 +760,7 @@ function expectedTopicPage(
             sections: [
               "people",
               "permissions",
+              "app-quota",
               "sign-in",
               "identity-providers",
               "platform",

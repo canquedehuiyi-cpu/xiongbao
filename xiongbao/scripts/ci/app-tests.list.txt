@@ -162,6 +162,7 @@ tests/brand-leak.test.ts
 tests/brand-legacy-compat-expiry.test.ts
 tests/brand-ratchet.test.ts
 tests/brand-web-copy.test.tsx
+tests/broker-quota-settings.test.tsx
 tests/brokered-account-row.test.tsx
 tests/brokered-provenance-screens.test.ts
 tests/brokered-provenance.test.ts
