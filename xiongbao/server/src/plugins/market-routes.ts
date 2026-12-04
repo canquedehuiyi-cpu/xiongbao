@@ -23,7 +23,7 @@ import type { PluginStore } from "./store";
 
 /**
  * 能力市场的汇总（规格 5.6 第 1 条）：`GET /market`，按当前用户一次算好每一项的分类、状态、动作，以及装在
- * 他哪几位员工身上、他在哪几位员工上有在等的申请。只读，都是现有 store 的读；判断在 `./market`。
+ * 他哪几位员工身上。只读，都是现有 store 的读；判断在 `./market`。
  *
  * 列哪些员工：每个人只列他自己做主人的员工，管理员也一样（用户 2026-12-04 选甲：每个注册用户完全独立，
  * 不共用员工）。再按 `canManageAgent` 挑掉系统员工。都在这个人自己的帧里读，含他发布出去的公开员工和他的
@@ -53,9 +53,8 @@ export function mountMarketRoutes(options: {
     const bots = (await store.botsHere()).filter(
       (bot) => bot.ownerUserId === actor.id && canManage(actor, bot),
     );
-    const [listings, pending, skills, apps, toolRefs] = await Promise.all([
+    const [listings, skills, apps, toolRefs] = await Promise.all([
       store.listInstallListings(),
-      store.pendingAppAccessRequests({ requesterUserId: actor.id }),
       // 部署技能与这个人自己的；管理员也只列这两种，别人写的技能不进市场。
       store.listSkills({ id: actor.id, isAdmin: false }),
       ownerAppsAllowed(actor.id).then((mayGiveOwn) =>
@@ -94,20 +93,12 @@ export function mountMarketRoutes(options: {
         .filter((listing) => listing.kind === "mcp")
         .map((listing) => listing.ref),
     );
-    /** 这个人在一位员工上对一个应用在等的申请（最新的那条）。 */
-    const waiting = new Map<string, string>();
-    for (const request of pending) {
-      const key = `${request.appKey}\n${request.botId}`;
-      if (!waiting.has(key)) waiting.set(key, request.id);
-    }
-
     const item = (
       fields: Omit<
         MarketItem,
         "tab" | "status" | "action" | "readOnlyOnly" | "bots"
       >,
       input: MarketInput,
-      pendingIds: (string | null)[],
     ): MarketItem => {
       const action = marketActionOf(input);
       return {
@@ -119,7 +110,6 @@ export function mountMarketRoutes(options: {
         bots: bots.map((bot, index) => ({
           agentId: bot.id,
           installed: input.bots[index]?.installed ?? false,
-          pendingRequestId: pendingIds[index] ?? null,
         })),
       };
     };
@@ -134,16 +124,9 @@ export function mountMarketRoutes(options: {
       },
       facts: AppAccessFacts,
     ): MarketItem => {
-      const pendingIds = bots.map(
-        (bot) => waiting.get(`${app.key}\n${bot.id}`) ?? null,
-      );
-      const botFacts: MarketBotFacts[] = bots.map((_bot, index) => {
-        const state = held[index]?.apps.get(app.key) ?? null;
-        return {
-          installed: state !== null,
-          pending: pendingIds[index] !== null,
-          state,
-        };
+      const botFacts: MarketBotFacts[] = held.map((bot) => {
+        const state = bot.apps.get(app.key) ?? null;
+        return { installed: state !== null, state };
       });
       return item(
         {
@@ -163,7 +146,6 @@ export function mountMarketRoutes(options: {
           isAdmin,
           bots: botFacts,
         },
-        pendingIds,
       );
     };
 
@@ -185,11 +167,9 @@ export function mountMarketRoutes(options: {
             isAdmin,
             bots: held.map((bot) => ({
               installed: bot.skills.has(skill.slug),
-              pending: false,
               state: null,
             })),
           },
-          [],
         );
       }),
       ...apps

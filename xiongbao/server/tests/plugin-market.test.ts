@@ -315,10 +315,9 @@ describe("marketStatusOf", () => {
   const bot = (
     over: Partial<{
       installed: boolean;
-      pending: boolean;
       state: MarketInput["bots"][number]["state"];
     }> = {},
-  ) => ({ installed: false, pending: false, state: null, ...over });
+  ) => ({ installed: false, state: null, ...over });
 
   test("nothing installed is 未安装", () => {
     expect(marketStatusOf(app({}, { bots: [bot(), bot()] }))).toBe("未安装");
@@ -334,26 +333,6 @@ describe("marketStatusOf", () => {
         isAdmin: false,
         bots: [bot(), bot({ installed: true })],
       }),
-    ).toBe("已安装");
-  });
-
-  // 用户 2026-12-04：人人独立，市场不做申请与审批。旧的待批申请不改状态，状态照装没装、能不能用算。
-  test("a pending request leaves the status as installed or not", () => {
-    expect(
-      marketStatusOf(app({}, { bots: [bot({ pending: true }), bot()] })),
-    ).toBe("未安装");
-    expect(
-      marketStatusOf(
-        app(
-          {},
-          {
-            bots: [
-              bot({ installed: true, state: "ready" }),
-              bot({ pending: true }),
-            ],
-          },
-        ),
-      ),
     ).toBe("已安装");
   });
 

@@ -54,11 +54,10 @@ export type MarketAction =
   | { kind: "add-first"; appKey: string }
   | { kind: "unavailable"; reason: string };
 
-/** 这一项在你的一位员工身上：装了没有，你有没有一条在等的申请。 */
+/** 这一项在你的一位员工身上：装了没有。 */
 export type MarketBotState = {
   agentId: string;
   installed: boolean;
-  pendingRequestId: string | null;
 };
 
 export type MarketItem = {
@@ -88,7 +87,7 @@ export type MarketBot = { id: string; name: string; avatar: string | null };
 
 export type MarketPage = {
   isAdmin: boolean;
-  /** 成员：他是主人的员工；管理员：他能改的所有员工。按名字排序。 */
+  /** 你自己是主人的员工，管理员也一样。按名字排序。 */
   bots: MarketBot[];
   items: MarketItem[];
 };

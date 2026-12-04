@@ -61,7 +61,6 @@ function states(
   return BOTS.map((bot) => ({
     agentId: bot.id,
     installed: false,
-    pendingRequestId: null,
     ...over[bot.id],
   }));
 }
@@ -113,8 +112,6 @@ function fixture(over: Partial<MarketPage> = {}): MarketPage {
       item("routines", "例行任务", {
         category: "open",
         action: { kind: "request", requestKind: "grant" },
-        // 服务端还留着一条旧申请时员工上仍带着它；市场不画申请。
-        bots: states({ a1: { pendingRequestId: "req-1" } }),
       }),
       ...fillers,
       item("weekly", "周报", {
@@ -457,15 +454,12 @@ test("只拿掉：取消阿一后弹窗写「已从 阿一 拿掉。」，不说
   ]);
 });
 
-test("装在阿一身上、贝二上留着旧申请：状态照实写「已安装」", async () => {
+test("装在阿一身上：状态照实写「已安装」，不出现「已申请」", async () => {
   const page = fixture({
     items: [
       item("web-search", "网页搜索", {
         action: { kind: "install", via: "listed" },
-        bots: states({
-          a1: { installed: true },
-          b2: { pendingRequestId: "req-old" },
-        }),
+        bots: states({ a1: { installed: true } }),
         status: "已安装",
       }),
     ],

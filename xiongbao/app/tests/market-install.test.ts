@@ -1,10 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import type { MarketItem } from "../../shared/plugin-market";
-import {
-  applyInstall,
-  outcomeParts,
-  requestInstall,
-} from "../src/lib/market/install";
+import { applyInstall, outcomeParts } from "../src/lib/market/install";
 import { marketKeys } from "../src/lib/market/queries";
 
 /** 「装给员工」按动作分派：每一条走哪个接口、怎么记失败。 */
@@ -222,35 +218,12 @@ test("added and removed are told apart, each side's refusal worded its own way",
   });
 });
 
-test("request creates one request per bot", async () => {
-  const sent = stub();
-  const req = {
-    ...item("listed"),
-    action: { kind: "request", requestKind: "grant" },
-  } as MarketItem;
-  const out = await requestInstall(req, ["A", "B"]);
-  expect(out.done).toEqual(["A", "B"]);
-  expect(sent).toEqual([
-    {
-      url: "/api/plugins/access-requests",
-      method: "POST",
-      body: { agentId: "A", app: "gmail" },
-    },
-    {
-      url: "/api/plugins/access-requests",
-      method: "POST",
-      body: { agentId: "B", app: "gmail" },
-    },
-  ]);
-});
-
 test("non-install actions are programming errors", async () => {
   const bad = {
     ...item("listed"),
     action: { kind: "add-first", appKey: "gmail" },
   } as MarketItem;
   await expect(applyInstall(bad, { add: ["A"], remove: [] })).rejects.toThrow();
-  await expect(requestInstall(item("listed"), ["A"])).rejects.toThrow();
 });
 
 test("an app with no action refs is refused for every bot without posting", async () => {

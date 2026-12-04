@@ -410,15 +410,11 @@ describe("GET /market", () => {
 
     const after = itemOf(await marketOf(asAlice()), teamSkill);
     expect(after.status).toBe("已安装");
-    expect(onBot(after, botA)).toEqual({
-      agentId: botA,
-      installed: true,
-      pendingRequestId: null,
-    });
+    expect(onBot(after, botA)).toEqual({ agentId: botA, installed: true });
     expect(onBot(after, botP)?.installed).toBe(false);
   });
 
-  test("a request for A is carried on A, and the status stays the real one", async () => {
+  test("a pending request for A changes nothing in the market", async () => {
     const asked = await send(
       asAlice(),
       "/access-requests",
@@ -431,14 +427,9 @@ describe("GET /market", () => {
     expect(request.kind).toBe("grant");
 
     const item = itemOf(await marketOf(asAlice()), teamApp);
-    // 市场不做申请与审批（用户 2026-12-04）：在等的申请留在员工上，状态不再写「已申请」。
+    // 市场不做申请与审批（用户 2026-12-04）：员工的 request_app_access 留下的申请不进市场，状态照实写。
     expect(item.status).toBe("未安装");
-    expect(onBot(item, botA)).toEqual({
-      agentId: botA,
-      installed: false,
-      pendingRequestId: request.id,
-    });
-    expect(onBot(item, botP)?.pendingRequestId).toBeNull();
+    expect(onBot(item, botA)).toEqual({ agentId: botA, installed: false });
 
     // 申请是甲的：乙的市场里这一项照旧。
     expect(itemOf(await marketOf(asBob()), teamApp).status).toBe("未安装");

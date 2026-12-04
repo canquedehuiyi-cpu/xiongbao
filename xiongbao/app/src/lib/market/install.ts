@@ -5,10 +5,12 @@ import type { MarketItem } from "../../../../shared/plugin-market";
 /**
  * 「装给员工」：按市场项的动作分派到现有接口，逐位顺序提交。单位被拒不中断，原因取服务器的 `error`。
  *
- * 两个都是普通的异步函数，不带缓存、不失效：成功后由调用方失效 `marketKeys.page()` 和
- * `pluginKeys.all`（见 `./queries`）。
+ * 是普通的异步函数，不带缓存、不失效：成功后由调用方失效 `marketKeys.page()` 和 `pluginKeys.all`
+ * （见 `./queries`）。
  */
-export type BatchOutcome = {
+
+/** 一批里每位员工的结果：做成的，和被拒的连同原因。 */
+type BatchOutcome = {
   done: string[];
   refused: { agentId: string; reason: string }[];
 };
@@ -109,22 +111,6 @@ export async function applyInstall(
       })),
     ],
   };
-}
-
-/** 向管理员申请：每位员工一条。类型（启用还是授予）由服务端定。 */
-export async function requestInstall(
-  item: MarketItem,
-  agentIds: string[],
-): Promise<BatchOutcome> {
-  if (item.action.kind !== "request")
-    throw new Error(`市场项 ${item.ref} 不是申请项（${item.action.kind}）。`);
-  return eachBot(agentIds, (agentId) =>
-    client("/api/plugins/access-requests", {
-      method: "POST",
-      body: { agentId, app: item.ref },
-      fallback: "申请没能提交。",
-    }),
-  );
 }
 
 /**
