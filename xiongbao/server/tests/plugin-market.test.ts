@@ -166,6 +166,36 @@ describe("marketActionOf", () => {
     });
   });
 
+  test("a listed personal-account app the member has not connected asks them to connect first", () => {
+    // 规格 5.3：「个人账号应用，你还没连账号 → 先连接账号」不分上不上架。
+    const personal = {
+      provider: "composio" as const,
+      authScheme: "OAUTH2",
+      accountMode: "personal" as const,
+    };
+    expect(
+      marketActionOf(
+        app(
+          { ...personal, personal: { usable: false } },
+          { listed: true, appKey: "composio-gmail" },
+        ),
+      ),
+    ).toEqual({ kind: "connect-first", appKey: "composio-gmail" });
+    expect(
+      marketActionOf(
+        app(
+          { ...personal, personal: null },
+          { listed: true, appKey: "composio-gmail" },
+        ),
+      ),
+    ).toEqual({ kind: "connect-first", appKey: "composio-gmail" });
+    expect(
+      marketActionOf(
+        app({ ...personal, personal: { usable: true } }, { listed: true }),
+      ),
+    ).toEqual({ kind: "install", via: "listed" });
+  });
+
   test("an owner-grantable personal app the member has connected is given", () => {
     const personal = {
       provider: "composio" as const,
@@ -227,12 +257,38 @@ describe("marketActionOf", () => {
         hasCredential: false,
       }),
     );
-    expect(missing.kind).toBe("unavailable");
-    expect(missing.kind === "unavailable" && missing.reason).toContain("密钥");
+    expect(missing).toEqual({
+      kind: "unavailable",
+      reason: "它还没设置好，请联系管理员。",
+    });
     const failing = marketActionOf(
       app({ ...sharedBroker, composioConfigured: false }),
     );
     expect(failing.kind).toBe("unavailable");
+  });
+
+  test("an unavailable reason never names what only the admin sets up", () => {
+    // 写给成员的原因不说内部词（xiongbao-copy）：部署、OAuth、客户端、密钥、凭据。
+    const reasons = [
+      app({ ...sharedBroker, composioConfigured: false }),
+      app({ provider: "composio", authScheme: null, accountMode: null }),
+      app({
+        provider: "catalogue",
+        catalogueAuth: userOAuth,
+        hasCredential: false,
+      }),
+      app({
+        provider: "catalogue",
+        catalogueAuth: { kind: "deployment-bearer" },
+        hasCredential: false,
+      }),
+    ].map((input) => {
+      const action = marketActionOf(input);
+      expect(action.kind).toBe("unavailable");
+      return action.kind === "unavailable" ? action.reason : "";
+    });
+    for (const reason of reasons)
+      expect(reason).not.toMatch(/部署|OAuth|客户端|密钥|凭据/);
   });
 
   test("an app the team has not added is an enable request for a member, and add-it-first for an administrator", () => {

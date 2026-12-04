@@ -83,19 +83,20 @@ export function marketTabOf(category: MarketCategory): MarketTab {
   return TAB_OF[category];
 }
 
-/** 部署这一侧缺的那一步，写给成员：他自己做不了，说清是什么、找谁。 */
+/**
+ * 部署这一侧缺的那一步，写给成员：他自己做不了，只说它还没设置好、找谁。缺的是什么（密钥、OAuth 客户端、
+ * broker）是管理员的词，不写给成员（xiongbao-copy）；卡片的状态标签已分出「缺少凭据」和「连接异常」。
+ */
 function unavailableFor(reason: Unavailable): string {
   switch (reason) {
     case "absent":
       return "团队还没有添加它。";
     case "composio_unconfigured":
-      return "这个部署还没有设置好连接应用，请联系管理员。";
-    case "scheme_unreadable":
-      return "读不出它怎么连接（或还没有人决定它用个人账号还是团队账号），请联系管理员处理。";
     case "oauth_client_missing":
-      return "它还没有登记 OAuth 客户端，请联系管理员登记。";
     case "token_missing":
-      return "它还没有填写密钥，请联系管理员填写。";
+      return "它还没设置好，请联系管理员。";
+    case "scheme_unreadable":
+      return "它的连接方式还没定好，请联系管理员。";
   }
 }
 
@@ -103,13 +104,13 @@ function unavailableFor(reason: Unavailable): string {
  * 这一项对「你」的主按钮（规格 5.3 的表），按顺序：
  *
  * 1. 技能：装（成员装团队技能或自己写的，管理员也走技能的授予）。
- * 2. 团队还没添加的应用：成员申请启用；管理员先去设置里添加（`add-first`）。
+ * 2. 团队还没添加的应用：成员看到要管理员先添加（`request`）；管理员先去设置里添加（`add-first`）。
  * 3. 部署这一侧缺东西（密钥、OAuth 客户端、broker 没配好、读不出怎么连）：谁也装不上，写原因。
  * 4. 管理员：一律装（整个应用）。
- * 5. 已上架：成员自己装。
- * 6. 主人可给（`owner_grants=any`，且管理员没关掉 `ownerApps`）：个人账号还没连（或要重连）的先去连；
- *    其余主人自己给（只读动作）。
- * 7. 其余向管理员申请给（`grant`）。
+ * 5. 个人账号还没连（或要重连）的：先去连，上架的与主人可给的都一样（规格 5.3 不分上不上架）。
+ * 6. 已上架：成员自己装。
+ * 7. 主人可给（`owner_grants=any`，且管理员没关掉 `ownerApps`）：主人自己给（只读动作）。
+ * 8. 其余要管理员先配好（`request`，前端画成灰按钮写原因；市场里不申请）。
  */
 export function marketActionOf(input: MarketInput): MarketAction {
   if (input.kind === "skill") return { kind: "install", via: "skill" };
@@ -122,12 +123,15 @@ export function marketActionOf(input: MarketInput): MarketAction {
   if (reason !== null)
     return { kind: "unavailable", reason: unavailableFor(reason) };
   if (input.isAdmin) return { kind: "install", via: "admin" };
+  const giveable = facts.mayGiveOwn && ownerGrantsOf(facts) === "any";
+  if (
+    (input.listed || giveable) &&
+    accountOf(facts) === "personal" &&
+    !facts.personal?.usable
+  )
+    return { kind: "connect-first", appKey: input.appKey };
   if (input.listed) return { kind: "install", via: "listed" };
-  if (facts.mayGiveOwn && ownerGrantsOf(facts) === "any") {
-    if (accountOf(facts) === "personal" && !facts.personal?.usable)
-      return { kind: "connect-first", appKey: input.appKey };
-    return { kind: "install", via: "give" };
-  }
+  if (giveable) return { kind: "install", via: "give" };
   return { kind: "request", requestKind: "grant" };
 }
 
