@@ -500,6 +500,7 @@ import {
 import { createProactiveStore } from "./proactive/store";
 import {
   createProjectContext,
+  currentProjectForPrompt,
   runnerProjectFileReader,
 } from "./projects/context";
 import {
@@ -507,6 +508,11 @@ import {
   queueUpdateOnSync,
 } from "./project-wiki/jobs";
 import { createProjectWikiStore } from "./project-wiki/store";
+import {
+  PROJECT_WIKI_ALLOWED_TOOLS,
+  PROJECT_WIKI_READ_TOOLS,
+  projectWikiTurnNow,
+} from "./project-wiki/turn-scope";
 import { createProjectRoutes } from "./projects/routes";
 import { createProjectStore } from "./projects/store";
 import { createProviderOAuthProxy } from "./provider-oauth";
@@ -1501,15 +1507,19 @@ await startupLifecycle.run(async (startup) => {
      */
     readFile: runnerProjectFileReader(deviceChannel),
   });
+  /*
+   * A run's project for its prompt: the coworker's binding on the machine it would use, or, in a run
+   * pinned to a project (a project wiki round, `projects/pin.ts`), that project on its own machine,
+   * read in the Bot's owner's frame like the gateway's `resolvePinned` below.
+   */
+  const currentProjectOf = currentProjectForPrompt(projectContext, {
+    machineOf: (agentId) => deviceForBot(agentId).catch(() => null),
+    tenantOf: (agentId) => ownerTenantOfBot(database, agentId),
+  });
   const loadCurrentProjectForActor =
     (_actorId: string): LoadCurrentProject =>
     async (agentId) =>
-      config.tenantRuntime === "device"
-        ? projectContext.forPrompt(
-            agentId,
-            await deviceForBot(agentId).catch(() => null),
-          )
-        : null;
+      config.tenantRuntime === "device" ? currentProjectOf(agentId) : null;
 
   /**
    * The same answer in the one form the task board takes: a machine id, or nothing.
@@ -1607,7 +1617,16 @@ await startupLifecycle.run(async (startup) => {
               // --- end app discovery ---
               deviceTakeovers,
               // RES2: the frame's root is the coworker's current project, never the model's.
-              projects: { resolve: projectContext.resolve },
+              projects: {
+                resolve: projectContext.resolve,
+                // A pinned run's project, by id, on its own machine, in the Bot's owner's frame.
+                resolvePinned: async (projectId, botId) =>
+                  projectContext.resolvePinned(
+                    projectId,
+                    botId,
+                    await ownerTenantOfBot(database, botId),
+                  ),
+              },
             }
           : {}),
         /*
@@ -3373,6 +3392,7 @@ await startupLifecycle.run(async (startup) => {
     initiator,
     depth,
     subagent,
+    toolAllowList,
   }: {
     ownerUserId: string;
     agentId: string;
@@ -3380,6 +3400,8 @@ await startupLifecycle.run(async (startup) => {
     depth?: number;
     /** A subagent's run: the same Bot with no coordination. See agents/subagent.ts. */
     subagent?: boolean;
+    /** Only these of the Bot's tools, and no coordination (a project wiki round). */
+    toolAllowList?: ReadonlySet<string>;
   }) => {
     const actor = await actorFor(ownerUserId);
     let agent: AbstractAgent | undefined;
@@ -3390,6 +3412,7 @@ await startupLifecycle.run(async (startup) => {
           initiator,
           depth,
           ...(subagent ? { subagent } : {}),
+          ...(toolAllowList ? { toolAllowList } : {}),
         }),
       );
     } catch (error) {
@@ -3520,6 +3543,33 @@ await startupLifecycle.run(async (startup) => {
       approvalService.disabledTools(actorId, agentId),
   });
 
+  /**
+   * The governed computer tools an unattended turn of this Bot holds, for its owner: none without a
+   * gateway or for a Team Bot's teammate, whose turn uses the Bot and not its owner's computer.
+   */
+  const headlessComputerToolsFor = async (
+    ownerUserId: string,
+    agentId: string,
+    initiator: AuditInitiator,
+  ) => {
+    if (!computerGateway) return [];
+    const actor = await actorFor(ownerUserId);
+    const profile = await agentProfileStore.get(actor, agentId);
+    if (!profile) throw new Error("That Bot is not available to this owner.");
+    // A Team Bot's teammate uses the Bot, not its owner's signed-in computer.
+    if (!canUseComputer(profile, actor)) return [];
+    return createHeadlessComputerTools({
+      gateway: computerGateway,
+      seat: await computerGateway.seatFor(agentId, actor.id),
+      actor: { id: actor.id, userId: actor.id, initiator },
+      auditStore: bootAuditStore,
+      ...(signInService ? { signIn: signInService } : {}),
+      machine: computerMachine,
+      apps: await usesDeviceApps(agentId, actor.id),
+      disabled: await approvalService.disabledTools(actor.id, agentId),
+    });
+  };
+
   /*
    * The unattended turn: one coworker, one instruction, no browser.
    *
@@ -3537,24 +3587,43 @@ await startupLifecycle.run(async (startup) => {
     runner: routineAgentRunner,
     components: headlessComponents,
     buildAgentFor,
-    toolsForTurn: async ({ ownerUserId, agentId, initiator }) => {
-      if (!computerGateway) return [];
-      const actor = await actorFor(ownerUserId);
-      const profile = await agentProfileStore.get(actor, agentId);
-      if (!profile) throw new Error("That Bot is not available to this owner.");
-      // A Team Bot's teammate uses the Bot, not its owner's signed-in computer.
-      if (!canUseComputer(profile, actor)) return [];
-      return createHeadlessComputerTools({
-        gateway: computerGateway,
-        seat: await computerGateway.seatFor(agentId, actor.id),
-        actor: { id: actor.id, userId: actor.id, initiator },
-        auditStore: bootAuditStore,
-        ...(signInService ? { signIn: signInService } : {}),
-        machine: computerMachine,
-        apps: await usesDeviceApps(agentId, actor.id),
-        disabled: await approvalService.disabledTools(actor.id, agentId),
-      });
-    },
+    toolsForTurn: ({ ownerUserId, agentId, initiator }) =>
+      headlessComputerToolsFor(ownerUserId, agentId, initiator),
+  });
+
+  /**
+   * The read-only file tools of a project wiki round (list, glob, grep, read): the same governed
+   * computer tools an unattended turn holds, and only those four. Built by the round's caller (Task 5)
+   * and put in its scope (`project-wiki/turn-scope.ts`); the project they read is the pinned one.
+   */
+  // biome-ignore lint/correctness/noUnusedVariables: the wiki job runner (Task 5) takes it.
+  const projectWikiReadTools = async (
+    ownerUserId: string,
+    agentId: string,
+    initiator: AuditInitiator,
+  ) => {
+    const reads: ReadonlySet<string> = new Set(PROJECT_WIKI_READ_TOOLS);
+    return (
+      await headlessComputerToolsFor(ownerUserId, agentId, initiator)
+    ).filter((tool) => reads.has(tool.definition.name));
+  };
+
+  /*
+   * A project wiki round (`project-wiki/turn-scope.ts`): an unattended turn on the same clock, whose
+   * Bot holds only the wiki's tools and no coordination, and whose tools are the ones the round's
+   * caller put in its scope. Its initiator (`project-wiki:<jobId>`) makes it a light turn, and the
+   * scope pins the project and asks nobody.
+   */
+  // biome-ignore lint/correctness/noUnusedVariables: the wiki job runner (Task 5) takes it.
+  const projectWikiTurnRunner = createTurnRunner({
+    turnTimeoutMs: turnTimeoutFor("unattended"),
+    maxToolSegments: toolSegmentsFor("unattended"),
+    intelligence: routineIntelligence,
+    runner: routineAgentRunner,
+    components: headlessComponents,
+    buildAgentFor: (input) =>
+      buildAgentFor({ ...input, toolAllowList: PROJECT_WIKI_ALLOWED_TOOLS }),
+    toolsForTurn: async () => [...(projectWikiTurnNow()?.tools ?? [])],
   });
 
   /*

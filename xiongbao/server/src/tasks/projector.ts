@@ -14,9 +14,10 @@ import { staleUnattendedCards } from "./reclaim";
 /**
  * What fired an unattended card, finer than its `source` lane (story C2), as the board's 自主工作
  * sub-label reads it: `routine` a routine firing (例行), `responsibility` a duty (职责), `proactive` a
- * Bot's background research (巡检), `wake_up` a follow-up a Bot scheduled for itself, and
- * `automation:<id>` an automation's own run. The board keys its sub-labels by exact value, so
- * `wake_up` (and `automation:<id>`, until the board matches the `automation:` prefix) falls back to
+ * Bot's background research (巡检), `wake_up` a follow-up a Bot scheduled for itself, `project_wiki`
+ * a round writing a project's handbook, and `automation:<id>` an automation's own run. The board keys
+ * its sub-labels by exact value, so `wake_up`, `project_wiki` (and `automation:<id>`, until the board
+ * matches the `automation:` prefix) fall back to
  * the lane's own sub-label, 例行 for the `routine` lane. Free text in the column, so a new trigger
  * needs no migration -- only a member here. A person's own turn stores none.
  */
@@ -27,6 +28,7 @@ export type TriggerSource =
   | "wake_up"
   | "heartbeat"
   | "board_claim"
+  | "project_wiki"
   | `automation:${string}`;
 
 /**

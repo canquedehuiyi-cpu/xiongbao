@@ -13,6 +13,8 @@ import type { DeviceChannel } from "../devices/channel";
 import { reportedRoots } from "../devices/store";
 import { runAsTenant } from "../tenant/context";
 import { markUntrusted, withUntrustedNotice } from "../untrusted-content";
+import { pinnedProjectFor } from "./pin";
+import { isProjectId } from "./store";
 
 /**
  * A coworker's current project, as the gateway and the prompt see it (story RES2, spec §3.5).
@@ -83,6 +85,14 @@ export type ProjectFileReader = (
 
 export type MachineTarget = { tenantId: string; deviceId: string };
 
+/**
+ * A project a coworker is pinned to for one run (`projects/pin.ts`), read by its id: the machine the
+ * project is on, and whether the coworker can use it there. No machine when the project is gone.
+ */
+export type PinnedProject =
+  | { machine: MachineTarget; root: ProjectRoot }
+  | { machine: null; root: { ok: false; reason: string } };
+
 export type ProjectContext = {
   /** The project an action of `botId` on `machine` runs in; null for none; a refusal for D9. */
   resolve: (
@@ -93,6 +103,28 @@ export type ProjectContext = {
   forPrompt: (
     botId: string,
     machine: MachineTarget | null,
+  ) => Promise<ProjectForPrompt | null>;
+  /**
+   * The project `botId` is pinned to (project wiki, Task 4), read by id in `tenantId`'s frame (the
+   * Bot's owner; null for none), never through the coworker's bindings: a re-bind during the run does
+   * not move it. Its own machine, as the project row names it, is where the action goes. Gone →
+   * the deleted sentence; an `agent` project of another coworker → not allowed; otherwise the same
+   * root and writability as a binding's.
+   */
+  resolvePinned: (
+    projectId: string,
+    botId: string,
+    tenantId: string | null,
+  ) => Promise<PinnedProject>;
+  /**
+   * What the prompt says about the pinned project, read as {@link resolvePinned} reads it, with its
+   * instructions file from its own machine. Remembers nothing: the coworker's own runs are told about
+   * its bindings exactly as before.
+   */
+  forPinnedPrompt: (
+    projectId: string,
+    botId: string,
+    tenantId: string | null,
   ) => Promise<ProjectForPrompt | null>;
 };
 
@@ -201,6 +233,52 @@ export function createProjectContext(
 
   type Bound = Awaited<ReturnType<typeof bindings>>[number];
 
+  /** One project by id in the owner's frame, with its machine, in the shape a binding has. */
+  async function byId(
+    tenantId: string,
+    projectId: string,
+  ): Promise<Bound | undefined> {
+    if (!isProjectId(projectId)) return undefined;
+    const [row] = await runAsTenant(tenantId, () =>
+      database
+        .select({
+          project: resourceProjects,
+          runnerDeviceId: registeredDevices.deviceId,
+          deviceName: registeredDevices.name,
+          roots: registeredDevices.roots,
+        })
+        .from(resourceProjects)
+        .innerJoin(
+          registeredDevices,
+          eq(registeredDevices.id, resourceProjects.deviceId),
+        )
+        .where(
+          and(
+            eq(resourceProjects.tenantId, tenantId),
+            eq(resourceProjects.id, projectId),
+          ),
+        )
+        .limit(1),
+    );
+    return row;
+  }
+
+  /** The project's own instructions, from its root on `machine`, onto `prompt`. */
+  async function withInstructions(
+    prompt: ProjectForPrompt,
+    root: ProjectRoot,
+    machine: MachineTarget,
+  ): Promise<ProjectForPrompt> {
+    if (!root.ok || !options.readFile) return prompt;
+    const instructions = await readProjectInstructions(
+      options.readFile,
+      machine,
+      root.rootRef,
+    );
+    if (instructions) prompt.instructions = instructions;
+    return prompt;
+  }
+
   /** The bound project on this machine, checked, or the sentence that says why it cannot be used. */
   function usable(
     bound: Bound,
@@ -255,16 +333,10 @@ export function createProjectContext(
       const rows = await bindings(machine.tenantId, botId);
       const here = rows.find((row) => row.runnerDeviceId === machine.deviceId);
       const checked = here ? usable(here, botId) : null;
-      const prompt = checked?.prompt ?? null;
       // The project's own instructions, from its root on this machine: a local folder or a Git clone.
-      if (prompt && checked?.root.ok && options.readFile) {
-        const instructions = await readProjectInstructions(
-          options.readFile,
-          machine,
-          checked.root.rootRef,
-        );
-        if (instructions) prompt.instructions = instructions;
-      }
+      const prompt = checked?.prompt
+        ? await withInstructions(checked.prompt, checked.root, machine)
+        : null;
       // Remembered so a project deleted during this run refuses instead of falling back (D9). A
       // binding that exists but cannot be used is refused by `resolve` on its own.
       if (here) {
@@ -276,6 +348,49 @@ export function createProjectContext(
       } else announced.delete(key);
       return prompt;
     },
+
+    async resolvePinned(projectId, botId, tenantId) {
+      const row = tenantId ? await byId(tenantId, projectId) : undefined;
+      if (!tenantId || !row)
+        return { machine: null, root: { ok: false, reason: DELETED } };
+      return {
+        machine: { tenantId, deviceId: row.runnerDeviceId },
+        root: usable(row, botId).root,
+      };
+    },
+
+    async forPinnedPrompt(projectId, botId, tenantId) {
+      const row = tenantId ? await byId(tenantId, projectId) : undefined;
+      if (!tenantId || !row) return null;
+      const checked = usable(row, botId);
+      return checked.prompt
+        ? withInstructions(checked.prompt, checked.root, {
+            tenantId,
+            deviceId: row.runnerDeviceId,
+          })
+        : null;
+    },
+  };
+}
+
+/**
+ * What a run's prompt says about its coworker's project: the pinned one inside a pinned run
+ * (`projects/pin.ts`), else the coworker's binding on the machine it would use.
+ */
+export function currentProjectForPrompt(
+  context: Pick<ProjectContext, "forPrompt" | "forPinnedPrompt">,
+  deps: {
+    /** The machine the coworker's actions resolve to, or null for none. */
+    machineOf: (botId: string) => Promise<MachineTarget | null>;
+    /** The coworker's owner, whose frame a pinned project is read in; null for none. */
+    tenantOf: (botId: string) => Promise<string | null>;
+  },
+): (botId: string) => Promise<ProjectForPrompt | null> {
+  return async (botId) => {
+    const pinned = pinnedProjectFor(botId);
+    if (pinned)
+      return context.forPinnedPrompt(pinned, botId, await deps.tenantOf(botId));
+    return context.forPrompt(botId, await deps.machineOf(botId));
   };
 }
 
