@@ -3,10 +3,12 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, inArray } from "drizzle-orm";
 import { heartbeatFrame } from "../../runner/src/index";
 import { createRootRegistry } from "../../runner/src/roots";
+import { PROJECT_WIKI_MAX_PAGES } from "../../shared/project-wiki";
 import { DEFAULT_EMPLOYEE_SECURITY } from "../src/approvals/types";
 import { createDatabase } from "../src/db/client";
 import {
@@ -22,9 +24,11 @@ import {
   createProjectWikiJobStore,
   queueUpdateOnSync,
 } from "../src/project-wiki/jobs";
+import type { ProjectWikiLimits } from "../src/project-wiki/limits";
 import {
   createProjectWikiRunner,
   type ProjectWikiRunner,
+  ROUND_OVER,
 } from "../src/project-wiki/runner";
 import { createProjectWikiStore } from "../src/project-wiki/store";
 import { projectWikiTurnNow } from "../src/project-wiki/turn-scope";
@@ -82,13 +86,19 @@ const keysIn = (instruction: string) =>
 
 /**
  * A runner whose rounds call the wiki's tools directly: a planning round plans what `plan` answers
- * for its instruction; a writing round writes each page it is given. `beforeRound` runs as each
- * round starts, before the Bot does anything.
+ * for its instruction (no pages: it does not call the plan tool at all); a writing round writes each
+ * page it is given. `beforeRound` runs as each round starts, in the round, before the Bot does
+ * anything.
  */
-function makeRunner(
-  plan: (instruction: string) => PageSpec[] = () => THREE,
-  beforeRound: () => Promise<void> = async () => undefined,
-): ProjectWikiRunner {
+function makeRunner({
+  plan = () => THREE,
+  beforeRound = async () => undefined,
+  limits = {},
+}: {
+  plan?: (instruction: string) => PageSpec[];
+  beforeRound?: () => Promise<void>;
+  limits?: Partial<ProjectWikiLimits>;
+} = {}): ProjectWikiRunner {
   const runTurn: TurnRunner = async (input) => {
     await beforeRound();
     rounds.push(input.instruction);
@@ -103,6 +113,7 @@ function makeRunner(
     };
     if (input.instruction.includes(PLANNING)) {
       const pages = plan(input.instruction);
+      if (pages.length === 0) return { replyText: "这些目录不用单独写页。" };
       await call(PLAN_TOOL, {
         pages: pages.map((page, index) => ({
           ...page,
@@ -130,6 +141,7 @@ function makeRunner(
     securityOf: async () => structuredClone(DEFAULT_EMPLOYEE_SECURITY),
     tokensOfThread: async () => 0,
     isWriter: async (_owner, _project, agentId) => agentId === bot,
+    limits,
   });
 }
 
@@ -342,10 +354,12 @@ describe("updating a project wiki after a sync", () => {
 
   test("a page a person edits after the update planned it is kept and marked, not overwritten", async () => {
     let race: (() => Promise<void>) | undefined;
-    const runner = makeRunner(undefined, async () => {
-      const edit = race;
-      race = undefined;
-      await edit?.();
+    const runner = makeRunner({
+      beforeRound: async () => {
+        const edit = race;
+        race = undefined;
+        await edit?.();
+      },
     });
     const { project, book } = await generated(runner);
     const flows = byKey(await pagesOf(book.id), "flows");
@@ -372,11 +386,12 @@ describe("updating a project wiki after a sync", () => {
   });
 
   test("a new top-level directory is planned for, and only it", async () => {
-    const runner = makeRunner((instruction) =>
-      instruction.includes('"plugins"')
-        ? [{ key: "module-plugins", title: "插件", cites: ["plugins/"] }]
-        : THREE,
-    );
+    const runner = makeRunner({
+      plan: (instruction) =>
+        instruction.includes('"plugins"')
+          ? [{ key: "module-plugins", title: "插件", cites: ["plugins/"] }]
+          : THREE,
+    });
     const { project, book } = await generated(runner);
     const before = await pagesOf(book.id);
     const roundsBefore = rounds.length;
@@ -477,5 +492,194 @@ describe("updating a project wiki after a sync", () => {
     expect(planning).toContain('"key":"overview"');
     for (const page of await pagesOf(book.id))
       expect(page.provenance).toMatchObject({ stale: false, staleFiles: [] });
+  });
+
+  test("a new-directory round that plans nothing still rewrites the pages it carried", async () => {
+    const runner = makeRunner({
+      plan: (instruction) => (instruction.includes('"plugins"') ? [] : THREE),
+    });
+    const { project, book } = await generated(runner);
+    const before = await pagesOf(book.id);
+    const roundsBefore = rounds.length;
+    const job = await sync(runner, project, ["plugins/x.ts", "src/a.ts"]);
+    expect(job.status).toBe("done");
+    const mine = rounds.slice(roundsBefore);
+    expect(mine).toHaveLength(2);
+    expect(mine[0]).toContain(PLANNING);
+    expect(keysIn(mine[1] ?? "")).toEqual(["flows"]);
+    const after = await pagesOf(book.id);
+    expect(after.map((page) => page.key).sort()).toEqual([
+      "flows",
+      "module-server",
+      "overview",
+    ]);
+    expect(byKey(after, "flows").revision).toBe(
+      byKey(before, "flows").revision + 1,
+    );
+    expect((await wiki.notebookFor(person, project.id))?.book).toMatchObject({
+      state: "ready",
+      commit: NEXT_COMMIT,
+    });
+  });
+
+  test("a new directory that gets no page, with nothing to rewrite, finishes the update", async () => {
+    const runner = makeRunner({
+      plan: (instruction) => (instruction.includes('"plugins"') ? [] : THREE),
+    });
+    const { project, book } = await generated(runner);
+    const before = await pagesOf(book.id);
+    const roundsBefore = rounds.length;
+    const job = await sync(runner, project, ["plugins/x.ts"]);
+    expect(job).toMatchObject({ status: "done", round: 1 });
+    expect(rounds.length - roundsBefore).toBe(1);
+    expect((await pagesOf(book.id)).map((page) => page.revision)).toEqual(
+      before.map((page) => page.revision),
+    );
+    expect((await wiki.notebookFor(person, project.id))?.book).toMatchObject({
+      state: "ready",
+      commit: NEXT_COMMIT,
+    });
+  });
+
+  test("directories no round could read ask for no plan", async () => {
+    const runner = makeRunner();
+    const { project } = await generated(runner);
+    const roundsBefore = rounds.length;
+    const job = await sync(runner, project, [
+      "node_modules/x/index.js",
+      "dist/app.js",
+      "vendor/lib.js",
+      "assets/logo.png",
+    ]);
+    expect(job).toMatchObject({ status: "done", round: 0 });
+    expect(rounds.length).toBe(roundsBefore);
+  });
+
+  test("a full book plans no new directory", async () => {
+    const runner = makeRunner();
+    const { project, book } = await generated(runner);
+    for (
+      let index = 0;
+      index < PROJECT_WIKI_MAX_PAGES - THREE.length;
+      index += 1
+    )
+      await wiki.writePage(person, {
+        notebookId: book.id,
+        role: "wiki",
+        key: `extra-${index}`,
+        title: `另一页 ${index}`,
+        body: "正文",
+        summary: "摘要",
+        cites: [`extra/${index}.md`],
+        commit: COMMIT,
+        importance: 5,
+        agentId: bot,
+      });
+    expect(await pagesOf(book.id)).toHaveLength(PROJECT_WIKI_MAX_PAGES);
+    const roundsBefore = rounds.length;
+    const job = await sync(runner, project, ["plugins/x.ts"]);
+    expect(job).toMatchObject({ status: "done", round: 0 });
+    expect(rounds.length).toBe(roundsBefore);
+  });
+
+  test("a sync update also writes the pages an unfinished book never got to", async () => {
+    const stopped = makeRunner({ limits: { pagesPerRound: 1, maxRounds: 2 } });
+    const project = await gitProject();
+    await stopped.start(person, project.id, bot);
+    await stopped.idle();
+    const book = await wiki.notebookFor(person, project.id);
+    if (!book) throw new Error("no book");
+    expect(book.book.state).toBe("incomplete");
+    expect((await pagesOf(book.id)).map((page) => page.key)).toEqual([
+      "overview",
+    ]);
+    const roundsBefore = rounds.length;
+    const overview = byKey(await pagesOf(book.id), "overview");
+    // Only README.md changed: the update rewrites its page, then writes the two that were left.
+    const job = await sync(makeRunner(), project, ["README.md"]);
+    expect(job.status).toBe("done");
+    expect(job.plan?.pages.map((page) => page.key)).toEqual([
+      "overview",
+      "flows",
+      "module-server",
+    ]);
+    // No planning round: straight to writing.
+    expect(
+      rounds.slice(roundsBefore).some((text) => text.includes(PLANNING)),
+    ).toBe(false);
+    expect(rounds.slice(roundsBefore).flatMap(keysIn)).toEqual([
+      "overview",
+      "flows",
+      "module-server",
+    ]);
+    expect(byKey(await pagesOf(book.id), "overview").revision).toBe(
+      overview.revision + 1,
+    );
+    expect((await pagesOf(book.id)).map((page) => page.key).sort()).toEqual([
+      "flows",
+      "module-server",
+      "overview",
+    ]);
+    expect((await wiki.notebookFor(person, project.id))?.book).toMatchObject({
+      state: "ready",
+      commit: NEXT_COMMIT,
+    });
+  });
+
+  test("a page both changed and left by the last update is written once", async () => {
+    const { project, book } = await generated(makeRunner());
+    // The first update gets to one of its two pages, then stops.
+    const first = await sync(
+      makeRunner({ limits: { pagesPerRound: 1, maxRounds: 1 } }),
+      project,
+      ["src/a.ts", "server/a.ts"],
+    );
+    expect(first.status).toBe("incomplete");
+    const left = first.plan?.pages.filter((page) => !page.written) ?? [];
+    expect(left).toHaveLength(1);
+    const key = left[0]?.key ?? "";
+    const cited = THREE.find((page) => page.key === key)?.cites ?? [];
+    const before = byKey(await pagesOf(book.id), key);
+    const roundsBefore = rounds.length;
+    const second = await sync(makeRunner(), project, cited);
+    expect(second.status).toBe("done");
+    expect(second.plan?.pages.map((page) => page.key)).toEqual([key]);
+    expect(rounds.slice(roundsBefore).flatMap(keysIn)).toEqual([key]);
+    expect(byKey(await pagesOf(book.id), key).revision).toBe(
+      before.revision + 1,
+    );
+  });
+
+  test("a wiki tool call that comes after its round ended changes nothing", async () => {
+    let held: HeadlessTool[] = [];
+    const runner = makeRunner({
+      beforeRound: async () => {
+        held = [...(projectWikiTurnNow()?.tools ?? [])];
+      },
+    });
+    const { project, book } = await generated(runner);
+    const job = await sync(runner, project, ["src/a.ts"]);
+    expect(job.status).toBe("done");
+    const flows = byKey(await pagesOf(book.id), "flows");
+    const late = (name: string, args: Record<string, unknown>) => {
+      const tool = held.find((each) => each.definition.name === name);
+      if (!tool) throw new Error(`no ${name}`);
+      return tool.execute(args, {
+        toolCallId: randomUUID(),
+        signal: new AbortController().signal,
+      });
+    };
+    expect(
+      await late(WRITE_TOOL, { key: "flows", summary: "迟到", body: "迟到的" }),
+    ).toEqual({ ok: false, error: ROUND_OVER });
+    expect(
+      await late(PLAN_TOOL, {
+        pages: [{ key: "late", title: "迟到", cites: [], importance: 1 }],
+      }),
+    ).toEqual({ ok: false, error: ROUND_OVER });
+    expect(byKey(await pagesOf(book.id), "flows").revision).toBe(
+      flows.revision,
+    );
+    expect((await jobs.get(person, job.id))?.plan).toEqual(job.plan);
   });
 });

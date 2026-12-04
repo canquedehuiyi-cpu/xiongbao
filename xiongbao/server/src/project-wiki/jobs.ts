@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull, lt, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, lte, ne } from "drizzle-orm";
 import { COMMIT_PATTERN } from "../../../shared/projects";
 import type { Database } from "../db/client";
 import { knowledgeNotebooks, projectWikiJobs } from "../db/schema";
@@ -107,6 +107,8 @@ export type ProjectWikiJobStore = {
     personId: string,
     notebookId: string,
   ) => Promise<ProjectWikiJob | null>;
+  /** 这本书在这个任务之前建的最近一条任务，不论状态；没有答 null。 */
+  previous: (personId: string, jobId: string) => Promise<ProjectWikiJob | null>;
   /** 开始一个排队的，或收回一个租约过期的在跑任务；领不到答 null。 */
   claim: (
     personId: string,
@@ -469,6 +471,37 @@ export function createProjectWikiJobStore(
         personId,
         async () => (await newest(personId, notebookId))?.[0] ?? null,
       ),
+
+    previous: (personId, jobId) =>
+      inActorTenant(personId, async () => {
+        if (!UUID.test(jobId)) return null;
+        const [job] = await database
+          .select({
+            notebookId: projectWikiJobs.notebookId,
+            createdAt: projectWikiJobs.createdAt,
+          })
+          .from(projectWikiJobs)
+          .where(and(mine(personId), eq(projectWikiJobs.id, jobId)))
+          .limit(1);
+        if (!job) return null;
+        const [row] = await database
+          .select()
+          .from(projectWikiJobs)
+          .where(
+            and(
+              mine(personId),
+              eq(projectWikiJobs.notebookId, job.notebookId),
+              ne(projectWikiJobs.id, jobId),
+              lte(projectWikiJobs.createdAt, job.createdAt),
+            ),
+          )
+          .orderBy(
+            desc(projectWikiJobs.createdAt),
+            desc(projectWikiJobs.updatedAt),
+          )
+          .limit(1);
+        return row ? jobOf(row) : null;
+      }),
 
     claim: (personId, jobId, leaseMs) =>
       inActorTenant(personId, () =>
