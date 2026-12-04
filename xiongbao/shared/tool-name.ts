@@ -917,6 +917,14 @@ const OWN_TOOLS: Record<string, OwnTool> = {
     running: "正在写说明书页",
     done: "写了说明书页",
   },
+  read_project_wiki: {
+    running: "正在读项目说明书",
+    done: "读了项目说明书",
+  },
+  search_project_wiki: {
+    running: "正在搜索项目说明书",
+    done: "搜索了项目说明书",
+  },
 
   // Notebooks the person let the Bot read.
   list_knowledge: { running: "正在查看知识库", done: "查看了知识库" },

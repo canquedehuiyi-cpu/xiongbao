@@ -500,11 +500,7 @@ import {
   createCheckInScope,
 } from "./proactive/scope";
 import { createProactiveStore } from "./proactive/store";
-import {
-  createProjectContext,
-  currentProjectForPrompt,
-  runnerProjectFileReader,
-} from "./projects/context";
+import { currentProjectLoader } from "./project-wiki/current-project";
 import {
   createProjectWikiJobStore,
   queueUpdateOnSync,
@@ -516,11 +512,20 @@ import {
 } from "./project-wiki/runner";
 import { createProjectWikiStore } from "./project-wiki/store";
 import {
+  PROJECT_WIKI_TOOL_NAMES,
+  projectWikiTools,
+} from "./project-wiki/tools";
+import {
   PROJECT_WIKI_ALLOWED_TOOLS,
   PROJECT_WIKI_READ_TOOLS,
   projectWikiTurnNow,
 } from "./project-wiki/turn-scope";
 import { writersFor } from "./project-wiki/writers";
+import {
+  createProjectContext,
+  currentProjectForPrompt,
+  runnerProjectFileReader,
+} from "./projects/context";
 import { createProjectRoutes } from "./projects/routes";
 import { createProjectStore } from "./projects/store";
 import { createProviderOAuthProxy } from "./provider-oauth";
@@ -1532,10 +1537,26 @@ await startupLifecycle.run(async (startup) => {
     machineOf: (agentId) => deviceForBot(agentId).catch(() => null),
     tenantOf: (agentId) => ownerTenantOfBot(database, agentId),
   });
-  const loadCurrentProjectForActor =
-    (_actorId: string): LoadCurrentProject =>
-    async (agentId) =>
-      config.tenantRuntime === "device" ? currentProjectOf(agentId) : null;
+  // A project's wiki book in its owner's knowledge base, and the coworker's direct write path into it.
+  const projectWikiStore = createProjectWikiStore(database);
+  /*
+   * The run's project for its prompt, with the project wiki index when the run is the project's
+   * owner's own (`project-wiki/current-project.ts`): a colleague's run of a Team Bot the owner
+   * published goes to the owner's machine and is told the project, not the owner's wiki.
+   */
+  const loadCurrentProjectForActor: (actorId: string) => LoadCurrentProject =
+    currentProjectLoader({
+      tenantRuntime: config.tenantRuntime,
+      forPrompt: currentProjectOf,
+      machineOf: (agentId) => deviceForBot(agentId).catch(() => null),
+      wiki: projectWikiStore,
+    });
+  /** The coworker's usable current project, asked by the project wiki tools on every call. */
+  async function usableProjectOfBot(botId: string) {
+    if (config.tenantRuntime !== "device") return null;
+    const machine = await deviceForBot(botId).catch(() => null);
+    return machine ? projectContext.currentOf(botId, machine) : null;
+  }
 
   /**
    * The same answer in the one form the task board takes: a machine id, or nothing.
@@ -2570,8 +2591,6 @@ await startupLifecycle.run(async (startup) => {
   const personalMemoryStore = createMemoryStore(database);
   // A person's knowledge base (D08): read by their bound Wakers through two tools, edited at /api/knowledge.
   const knowledgeStore = createKnowledgeStore(database);
-  // A project's wiki book in its owner's knowledge base, and the coworker's direct write path into it.
-  const projectWikiStore = createProjectWikiStore(database);
   // Its generate and update jobs: queued here, run by the project wiki runner.
   const projectWikiJobStore = createProjectWikiJobStore(database);
   const memoryIngestion = createMemoryIngestion({
@@ -3022,6 +3041,14 @@ await startupLifecycle.run(async (startup) => {
       store: knowledgeStore,
       ownerUserId: actorId,
       agentId: botId,
+    })),
+    // 项目说明书（读页、搜索）：只给项目主人本人的运行，当前项目有说明书才挂上，每次调用再查一遍。
+    ...(await projectWikiTools({
+      wiki: projectWikiStore,
+      database,
+      ownerUserId: actorId,
+      agentId: botId,
+      currentProject: () => usableProjectOfBot(botId),
     })),
     ...(await appToolsFor(actorId, initiator, botId)),
     // 申请访问：用不了某个应用时替对方向管理员申请（迁移 0153）。只建一条本租户的申请，不碰应用。
@@ -6118,6 +6145,22 @@ await startupLifecycle.run(async (startup) => {
         const text = knowledge
           ? await knowledge.execute(args)
           : `${REFUSAL_MARKER} No knowledge notebook is shared with this Waker.`;
+        return { text, isError: text.startsWith(REFUSAL_MARKER) };
+      }
+      if (PROJECT_WIKI_TOOL_NAMES.has(name)) {
+        // Offered only in the project's owner's run, when the project has a wiki; else a refusal.
+        const wikiTool = (
+          await projectWikiTools({
+            wiki: projectWikiStore,
+            database,
+            ownerUserId: actorId,
+            agentId: botId,
+            currentProject: () => usableProjectOfBot(botId),
+          })
+        ).find((candidate) => candidate.name === name);
+        const text = wikiTool
+          ? await wikiTool.execute(args)
+          : `${REFUSAL_MARKER} Your current project has no project wiki for this run now.`;
         return { text, isError: text.startsWith(REFUSAL_MARKER) };
       }
       if (!name.startsWith("host_")) return null;

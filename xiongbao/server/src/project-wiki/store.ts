@@ -28,6 +28,7 @@ import {
   lockedProjectWikiCount,
 } from "../knowledge/store";
 import type { Project } from "../projects/store";
+import type { WikiIndexEntry } from "./index-section";
 import {
   capQuotes,
   isRepoRelativePath,
@@ -115,6 +116,17 @@ export type ProjectWikiStore = {
   ) => Promise<WikiNotebook | null>;
   /** 书里的说明书页和经验（不含人另放的普通资料）。 */
   listPages: (personId: string, notebookId: string) => Promise<WikiPage[]>;
+  /** 项目说明书的目录：书里的说明书页（不含经验）；项目没有书为 null。 */
+  index: (
+    personId: string,
+    projectId: string,
+  ) => Promise<WikiIndexEntry[] | null>;
+  /** 书里的一页说明书或一条经验，按 `sourceId` 或完整标题找；没有为 null。 */
+  readPage: (
+    personId: string,
+    notebookId: string,
+    page: string,
+  ) => Promise<(WikiPage & { content: string }) | null>;
   writePage: (
     personId: string,
     input: WritePageInput,
@@ -436,6 +448,39 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
       .set({ updatedAt: new Date() })
       .where(eq(knowledgeNotebooks.id, notebookId));
 
+  /** 书里的说明书页和经验，按标题排。 */
+  async function pagesOf(
+    personId: string,
+    notebookId: string,
+  ): Promise<WikiPage[]> {
+    const rows = await database
+      .select({
+        sourceId: knowledgeSources.id,
+        title: knowledgeSources.title,
+        revision: knowledgeSources.revision,
+        provenance: knowledgeSources.provenance,
+        chars: sql<number>`char_length(${knowledgeSources.content})`.mapWith(
+          Number,
+        ),
+      })
+      .from(knowledgeSources)
+      .where(
+        and(
+          eq(knowledgeSources.notebookId, notebookId),
+          eq(knowledgeSources.tenantId, personId),
+          eq(knowledgeSources.ownerUserId, personId),
+          sql`${knowledgeSources.provenance} ->> 'role' IN ('wiki', 'lesson')`,
+        ),
+      )
+      .orderBy(asc(knowledgeSources.title), asc(knowledgeSources.id));
+    const pages: WikiPage[] = [];
+    for (const row of rows) {
+      const provenance = parseProvenance(row.provenance);
+      if (provenance) pages.push({ ...row, key: provenance.key, provenance });
+    }
+    return pages;
+  }
+
   async function markStaleIn(
     personId: string,
     notebookId: string,
@@ -537,34 +582,63 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
         const notebook = await liveNotebook(personId, notebookId);
         if (!notebook || !parseBook(notebook.projectWiki))
           throw new KnowledgeNotFoundError();
-        const rows = await database
+        return pagesOf(personId, notebookId);
+      }),
+
+    index: (personId, projectId) =>
+      inActorTenant(personId, async () => {
+        const book = await bookOfProject(personId, projectId);
+        if (!book) return null;
+        return (await pagesOf(personId, book.id))
+          .filter((page) => page.provenance.role === "wiki")
+          .map((page) => ({
+            title: page.title,
+            summary: page.provenance.summary,
+            importance: page.provenance.importance,
+            stale: page.provenance.stale,
+          }));
+      }),
+
+    readPage: (personId, notebookId, page) =>
+      inActorTenant(personId, async () => {
+        const notebook = await liveNotebook(personId, notebookId);
+        if (!notebook || !parseBook(notebook.projectWiki)) return null;
+        const wanted = page.trim();
+        if (!wanted) return null;
+        const [row] = await database
           .select({
             sourceId: knowledgeSources.id,
             title: knowledgeSources.title,
             revision: knowledgeSources.revision,
             provenance: knowledgeSources.provenance,
-            chars:
-              sql<number>`char_length(${knowledgeSources.content})`.mapWith(
-                Number,
-              ),
+            content: knowledgeSources.content,
           })
           .from(knowledgeSources)
           .where(
             and(
+              UUID.test(wanted)
+                ? eq(knowledgeSources.id, wanted)
+                : eq(knowledgeSources.title, wanted),
               eq(knowledgeSources.notebookId, notebookId),
               eq(knowledgeSources.tenantId, personId),
               eq(knowledgeSources.ownerUserId, personId),
               sql`${knowledgeSources.provenance} ->> 'role' IN ('wiki', 'lesson')`,
             ),
           )
-          .orderBy(asc(knowledgeSources.title), asc(knowledgeSources.id));
-        const pages: WikiPage[] = [];
-        for (const row of rows) {
-          const provenance = parseProvenance(row.provenance);
-          if (provenance)
-            pages.push({ ...row, key: provenance.key, provenance });
-        }
-        return pages;
+          // Two pages of one title: the wiki page before a lesson, then always the same one.
+          .orderBy(
+            sql`${knowledgeSources.provenance} ->> 'role' DESC`,
+            asc(knowledgeSources.id),
+          )
+          .limit(1);
+        const provenance = row ? parseProvenance(row.provenance) : null;
+        if (!row || !provenance) return null;
+        return {
+          ...row,
+          key: provenance.key,
+          provenance,
+          chars: [...row.content].length,
+        };
       }),
 
     writePage: (personId, input) =>
