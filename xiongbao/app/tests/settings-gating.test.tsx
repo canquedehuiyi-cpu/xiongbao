@@ -884,7 +884,7 @@ function expectedSubpage(path: SubpagePath, audience: AudienceName): Subpage {
     case "/settings/connections/apps":
       return {
         ...stays,
-        // ▲ 员工可用的连接器（`#connectors`，能力 › 能力市场的「连接器」链到这里）；★ 团队的应用、只用已批准的
+        // ▲ 员工可用的连接器（`#connectors`）；★ 团队的应用、只用已批准的
         // MCP 服务器。
         sections: [
           ...(personal ? [] : ["connectors"]),
@@ -926,8 +926,10 @@ function expectedSubpage(path: SubpagePath, audience: AudienceName): Subpage {
       // U63、R08：个人版没有团队 Bot（`teamBots` 固定关）。
       return personal ? { href: "/bots" } : stays;
     case "/capabilities":
-      // U61、P01：默认页签是知识库。
-      return { href: "/capabilities/knowledge" };
+      // P01：团队版默认页签是插件（能力市场，设计 §5.1）；个人版没有市场，仍是知识库（U61）。
+      return {
+        href: personal ? "/capabilities/knowledge" : "/capabilities/plugins",
+      };
   }
 }
 

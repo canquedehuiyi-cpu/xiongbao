@@ -49,7 +49,7 @@ import {
 } from "./callback-token";
 import { frameworkOf } from "./framework";
 import { mayIsolate } from "./isolation";
-import { canManageAgent } from "./profile-policy";
+import { canManageAgent, isSystemOwned } from "./profile-policy";
 import type {
   AgentActor,
   AgentExternalRun,
@@ -498,10 +498,7 @@ function mapProfile(
     visibility: row.visibility,
     ownerUserId: row.ownerUserId,
     // Fresh personal starters are editable defaults, even though the package seeded them.
-    systemOwned:
-      row.packageId !== null &&
-      (row.configuration as { personalStarter?: boolean } | null)
-        ?.personalStarter !== true,
+    systemOwned: isSystemOwned(row),
     hasCallbackToken: row.callbackTokenHash !== null,
     hidden: row.hiddenAt !== null,
     pinned: row.pinnedAt !== null,

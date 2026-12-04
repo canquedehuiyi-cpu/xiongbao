@@ -8,6 +8,7 @@ import {
   exposureOf,
   type SharedUseApproval,
   steeringOf,
+  unionOf,
 } from "../src/plugins/shared-use";
 
 const sources = (map: Record<string, string[]>) => async (id: string) =>
@@ -260,6 +261,40 @@ describe("covers", () => {
     expect(
       covers(approval({ audience: "team" }), approval({ outsideInput: true })),
     ).toBe(false);
+  });
+});
+
+describe("unionOf", () => {
+  test("takes the broader of each side, and never narrows either", () => {
+    const old = approval({ audience: "owner", outsideInput: true });
+    const now = approval({ audience: "team" });
+    const both = unionOf(old, now);
+    expect(both).toEqual(approval({ audience: "team", outsideInput: true }));
+    expect(covers(both, old)).toBe(true);
+    expect(covers(both, now)).toBe(true);
+  });
+  test("two named lists are joined, each member once", () => {
+    const ann = { kind: "user" as const, value: "ann" };
+    const ops = { kind: "group" as const, value: "ops" };
+    const bob = { kind: "user" as const, value: "bob" };
+    expect(
+      unionOf(
+        approval({ audience: "people", members: [ann, ops] }),
+        approval({ audience: "people", members: [ops, bob] }),
+      ),
+    ).toEqual(approval({ audience: "people", members: [ann, ops, bob] }));
+  });
+  test("a named list wider than the owner keeps its names; the whole team needs none", () => {
+    const ann = { kind: "user" as const, value: "ann" };
+    expect(
+      unionOf(approval({}), approval({ audience: "people", members: [ann] })),
+    ).toEqual(approval({ audience: "people", members: [ann] }));
+    expect(
+      unionOf(
+        approval({ audience: "people", members: [ann] }),
+        approval({ audience: "team" }),
+      ),
+    ).toEqual(approval({ audience: "team" }));
   });
 });
 

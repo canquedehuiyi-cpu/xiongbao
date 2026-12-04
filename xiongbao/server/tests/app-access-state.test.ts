@@ -197,8 +197,8 @@ test("only the two states an administrator can fix by request file one", () => {
     not_connected: null,
     reconnect: null,
     shared_not_connected: null,
-    // The refused call files the administrator's request itself.
-    shared_not_approved: null,
+    // 能力市场：团队账号还没批准这位员工共享使用时也申请授予；管理员批准时一并记共享使用批准。
+    shared_not_approved: "grant",
     disabled: "enable",
     not_granted: "grant",
     // The Bot's owner gives it the app themselves; there is nobody to ask.

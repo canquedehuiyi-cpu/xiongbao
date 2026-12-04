@@ -172,6 +172,7 @@ tests/built-in-tool-steps.test.tsx
 tests/bunfig-preload.test.ts
 tests/business-read-errors.test.tsx
 tests/button-native.test.tsx
+tests/capability-market-tabs.test.tsx
 tests/carousel-keyboard.test.ts
 tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx
@@ -371,6 +372,8 @@ tests/m4-wiring.test.tsx
 tests/manage-paths.test.ts
 tests/mark-open-channel-read.test.tsx
 tests/markdown-chips.test.ts
+tests/market-install.test.ts
+tests/market-screen.test.tsx
 tests/memory-card-holders.test.tsx
 tests/memory-settings.test.tsx
 tests/merge-stored-messages.test.ts
