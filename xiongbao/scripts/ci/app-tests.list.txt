@@ -172,6 +172,7 @@ tests/built-in-tool-steps.test.tsx
 tests/bunfig-preload.test.ts
 tests/business-read-errors.test.tsx
 tests/button-native.test.tsx
+tests/capability-market-tabs.test.tsx
 tests/carousel-keyboard.test.ts
 tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx

@@ -10,8 +10,11 @@ import {
 import { Route as CapabilitiesIndexRoute } from "@/routes/_authed/_app/capabilities.index";
 import { Route as CapabilitiesKnowledgeRoute } from "@/routes/_authed/_app/capabilities.knowledge";
 import { Route as CapabilitiesMemoryRoute } from "@/routes/_authed/_app/capabilities.memory";
+import { Route as CapabilitiesConnectorsRoute } from "@/routes/_authed/_app/capabilities.connectors";
 import { Route as CapabilitiesProjectsRoute } from "@/routes/_authed/_app/capabilities.projects";
+import { Route as CapabilitiesPluginsRoute } from "@/routes/_authed/_app/capabilities.plugins";
 import { Route as CapabilitiesRolesRoute } from "@/routes/_authed/_app/capabilities.roles";
+import { Route as CapabilitiesSkillsRoute } from "@/routes/_authed/_app/capabilities.skills";
 import { Route as CapabilitiesWakerFlowsRoute } from "@/routes/_authed/_app/capabilities.wakerflows";
 import { Route as LegacyKnowledgeRoute } from "@/routes/_authed/_app/knowledge";
 import { Route as LegacyMemoryRoute } from "@/routes/_authed/_app/memory";
@@ -65,6 +68,9 @@ export function capabilitiesRouter({
     history: createMemoryHistory({ initialEntries: [at] }),
     routeTree: root.addChildren([
       mount(CapabilitiesIndexRoute, "/capabilities"),
+      mount(CapabilitiesPluginsRoute, "/capabilities/plugins"),
+      mount(CapabilitiesSkillsRoute, "/capabilities/skills"),
+      mount(CapabilitiesConnectorsRoute, "/capabilities/connectors"),
       mount(CapabilitiesKnowledgeRoute, "/capabilities/knowledge"),
       mount(CapabilitiesWakerFlowsRoute, "/capabilities/wakerflows"),
       mount(CapabilitiesProjectsRoute, "/capabilities/projects"),
