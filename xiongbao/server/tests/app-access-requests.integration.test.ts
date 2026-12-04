@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import type { MarketPage } from "@xiongbao/shared/plugin-market";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import { readAppAccessRequestAnswer } from "../../shared/app-access-request";
@@ -692,7 +691,7 @@ describe("guards that stand on their own", () => {
 
 /*
  * 能力市场（规格 5.4、5.6 第 2–3 条）：员工持有一个团队账号应用、但还没批准共享使用时，成员也能申请授予；
- * 管理员批准时授予只读动作、同时为这位员工记共享使用批准（装上就能用），可选地对所有成员开放（上架）。
+ * 管理员批准时授予只读动作、同时为这位员工记共享使用批准（装上就能用）。
  *
  * 经真实的路由、真实的共享使用 store 与闸门；租户照生产一人一个：员工在主人的租户里，请求在这个人自己的帧里，
  * 管理员带能力（`adminScope`）。所以批准写下的东西要落在员工主人能读到的地方，这里用主人的读法断言。
@@ -714,9 +713,7 @@ describe("approving a grant on a team-account app (capability market)", () => {
   const slug = suite.replace(/-/g, "_");
   /** 已连接团队账号、`owner_grants=admin`、没上架的 Shared 应用；A 持有它的写动作、没有共享使用批准。 */
   const teamApp = `composio-aarteam_${slug}`;
-  /** 同样的另一个应用：批准时对所有成员开放。 */
-  const openApp = `composio-aaropen_${slug}`;
-  const sharedApps = [teamApp, openApp];
+  const sharedApps = [teamApp];
   let releaseAdmin: (() => Promise<void>) | undefined;
 
   const audit = createAuditStore(database);
@@ -1016,43 +1013,8 @@ describe("approving a grant on a team-account app (capability market)", () => {
     );
     expect(await stateForAlice(teamApp)).toBe("ready");
     expect(await statusOf(request.id)).toBe("approved");
-    // 不带 openToMembers：不上架。
+    // 批准只授予这位员工，不上架。
     expect(await listedRefs()).not.toContain(teamApp);
-  });
-
-  test("openToMembers that is not true or false is refused, and the request stays pending", async () => {
-    const request = await fileForA(openApp);
-    const refused = await send(
-      admin2,
-      `/access-requests/${request.id}/approve`,
-      { openToMembers: "yes" },
-    );
-    expect(refused.status).toBe(400);
-    expect(((await refused.json()) as { error: string }).error).toBe(
-      "openToMembers 必须是真或假。",
-    );
-    expect(await statusOf(request.id)).toBe("pending");
-    expect(await listedRefs()).not.toContain(openApp);
-  });
-
-  test("openToMembers lists the app", async () => {
-    const request = await fileForA(openApp);
-    const approved = await send(
-      admin2,
-      `/access-requests/${request.id}/approve`,
-      { openToMembers: true },
-    );
-    expect(approved.status).toBe(200);
-    expect(await stateForAlice(openApp)).toBe("ready");
-    expect(await listedRefs()).toContain(openApp);
-
-    // 乙以后装它不用再申请。
-    const market = await send(bob2, "/market");
-    expect(market.status).toBe(200);
-    const item = ((await market.json()) as MarketPage).items.find(
-      (entry) => entry.ref === openApp,
-    );
-    expect(item?.action).toEqual({ kind: "install", via: "listed" });
   });
 
   test("approving widens a narrower approval to the Team Bot's audience, keeping what it already allowed, so the teammate who asked can use it", async () => {

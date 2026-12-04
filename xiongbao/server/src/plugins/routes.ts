@@ -5240,14 +5240,12 @@ export function createPluginRoutes(
    *   只读、非破坏性的动作；带 `refs` 时只授予这些，且每一个都必须是这个应用的动作。应用用团队账号时，同时
    *   为这位员工记下共享使用批准，保证申请人装上就能用；做不到（员工没有主人、申请人不在员工的使用范围里）
    *   时 409，什么都不写，申请保持待处理。
-   *   `openToMembers` 为真时顺带上架（与 `POST /listings` 同一个写法），以后成员装它不用再申请。
    */
   const carryOutApproval = async (
     context: Context<{ Variables: AppVariables }>,
     request: AppAccessRequestRecord,
     chosen: string[] | undefined,
-    direct: boolean,
-    openToMembers: boolean,
+    direct = false,
   ): Promise<Response> => {
     const title = request.appTitle;
     const again = direct ? "再试一次" : "再批准这条申请";
@@ -5490,13 +5488,6 @@ export function createPluginRoutes(
         );
       }
       granted = outcome.refs;
-      // 同时对所有成员开放：上架，和 `enable` 的批准、`POST /listings` 写的是同一行。
-      if (openToMembers)
-        await store.addInstallListing(
-          "mcp",
-          request.appKey,
-          actorEmail(context),
-        );
     }
 
     const decided = await decideAsRequester(context, request, "approved");
@@ -5510,7 +5501,7 @@ export function createPluginRoutes(
       const what =
         request.kind === "enable"
           ? `「${title}」已上架`
-          : `「${title}」已授予（${granted.join("、")}）${openToMembers ? "并已对所有成员开放" : ""}`;
+          : `「${title}」已授予（${granted.join("、")}）`;
       return context.json(
         {
           error: `${what}，但这条申请在此期间已被撤回或驳回，申请状态未改。如不需要，请到插件页${request.kind === "enable" ? "下架" : "撤销"}。`,
@@ -5532,7 +5523,6 @@ export function createPluginRoutes(
         enabled,
         granted: granted.length,
         ...(opened ? { opened: true } : {}),
-        ...(openToMembers && request.kind === "grant" ? { listed: true } : {}),
         ...(direct ? { direct: true } : {}),
       },
     });
@@ -5547,7 +5537,6 @@ export function createPluginRoutes(
       if (refusal) return context.json({ error: refusal }, 403);
       const body = (await context.req.json().catch(() => null)) as {
         refs?: unknown;
-        openToMembers?: unknown;
       } | null;
       if (
         body?.refs !== undefined &&
@@ -5555,11 +5544,6 @@ export function createPluginRoutes(
           body.refs.some((ref) => typeof ref !== "string"))
       )
         return context.json({ error: "动作必须是一组 ref。" }, 400);
-      if (
-        body?.openToMembers !== undefined &&
-        typeof body.openToMembers !== "boolean"
-      )
-        return context.json({ error: "openToMembers 必须是真或假。" }, 400);
       const request = await requestForAdmin(context, context.req.param("id"));
       if (!request) return context.json({ error: NO_SUCH_REQUEST }, 404);
       if (request.status !== "pending")
@@ -5568,8 +5552,6 @@ export function createPluginRoutes(
         context,
         request,
         body?.refs as string[] | undefined,
-        false,
-        body?.openToMembers === true,
       );
     },
   );
