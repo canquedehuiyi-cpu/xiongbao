@@ -13,7 +13,7 @@ import {
 import { useZh } from "@/lib/translations/queries";
 import type { MarketBot, MarketItem } from "../../../../shared/plugin-market";
 import { BotPicker } from "./bot-picker";
-import { statusLabel, statusTone } from "./market-card";
+import { statusTone } from "./market-card";
 
 /**
  * 一项的详情抽屉（设计 §5.3）：说明、来源、装在哪几位员工身上，底部按这一项对你的 `action` 给一个主按钮。
@@ -70,9 +70,7 @@ function Details({ item, bots }: { item: MarketItem; bots: MarketBot[] }) {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-[6px]">
-          <Tag tone={statusTone(statusLabel(item.status))}>
-            {statusLabel(item.status)}
-          </Tag>
+          <Tag tone={statusTone(item.status)}>{item.status}</Tag>
         </div>
       </SheetHeader>
       <div className="flex flex-col gap-[14px] px-4 pb-4 text-[13px] leading-[1.6]">

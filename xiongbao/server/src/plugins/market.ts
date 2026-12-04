@@ -136,7 +136,7 @@ export function marketActionOf(input: MarketInput): MarketAction {
  *
  * - 部署这一侧缺密钥或 OAuth 客户端为「缺少凭据」，broker 没配好或读不出怎么连为「连接异常」——不管装在
  *   谁身上，都用不了。
- * - 你在任一位员工上有在等的申请为「已申请」。
+ * - 在等的申请不改状态：市场不做申请与审批（用户 2026-12-04，人人独立），申请只留在 `bots[].pending`。
  * - 一位也没装为「未安装」；技能装了为「已安装」。
  * - 应用装了，按装着它的员工上的状态：要重连或团队账号没连好为「连接异常」；要连账号或团队账号还没批准你
  *   用为「待授权」；个人账号的应用都能用为「已授权」；其余为「已安装」。
@@ -149,7 +149,6 @@ export function marketStatusOf(input: MarketInput): MarketStatus {
     if (reason === "composio_unconfigured" || reason === "scheme_unreadable")
       return "连接异常";
   }
-  if (input.bots.some((bot) => bot.pending)) return "已申请";
   const installed = input.bots.filter((bot) => bot.installed);
   if (installed.length === 0) return "未安装";
   if (input.kind === "skill") return "已安装";

@@ -113,9 +113,8 @@ function fixture(over: Partial<MarketPage> = {}): MarketPage {
       item("routines", "例行任务", {
         category: "open",
         action: { kind: "request", requestKind: "grant" },
-        // 服务端还留着一条旧申请时仍会这样给；市场不画申请。
+        // 服务端还留着一条旧申请时员工上仍带着它；市场不画申请。
         bots: states({ a1: { pendingRequestId: "req-1" } }),
-        status: "已申请",
       }),
       ...fillers,
       item("weekly", "周报", {
@@ -263,7 +262,9 @@ test("install flow：勾贝二、取消阿一，确定后阿一拿掉、贝二�
   await userEvent.click(a1);
   await userEvent.click(b2);
   await userEvent.click(within(picker).getByRole("button", { name: "确定" }));
-  expect(await within(picker).findByText("已装给 贝二、阿一。")).toBeTruthy();
+  expect(
+    await within(picker).findByText("已装给 贝二；已从 阿一 拿掉。"),
+  ).toBeTruthy();
   expect(sent).toEqual([
     {
       url: "/api/plugins/for/b2/apps/web-search/grants",
@@ -425,4 +426,48 @@ test("主人可给的只给只读动作：抽屉写明，每位已装的员工�
       .getByRole("link", { name: "按动作调整" })
       .getAttribute("href"),
   ).toBe("/bots/a1/setup");
+});
+
+test("只拿掉：取消阿一后弹窗写「已从 阿一 拿掉。」，不说装给", async () => {
+  const { view, sent } = draw("/capabilities/plugins");
+  const sheet = await openCard(view, "网页搜索");
+  await userEvent.click(
+    within(sheet).getByRole("button", { name: "安装到员工…" }),
+  );
+  const picker = await view.findByRole("dialog", { name: "安装到员工" });
+  await userEvent.click(
+    within(picker).getByRole("checkbox", { name: /^阿一/ }),
+  );
+  await userEvent.click(within(picker).getByRole("button", { name: "确定" }));
+  expect(await within(picker).findByText("已从 阿一 拿掉。")).toBeTruthy();
+  expect(within(picker).queryByText(/装给/)).toBeNull();
+  expect(sent).toEqual([
+    {
+      url: "/api/plugins/for/a1/apps/web-search/grants",
+      method: "POST",
+      body: { add: [], remove: ["web-search/run"] },
+    },
+  ]);
+});
+
+test("装在阿一身上、贝二上留着旧申请：状态照实写「已安装」", async () => {
+  const page = fixture({
+    items: [
+      item("web-search", "网页搜索", {
+        action: { kind: "install", via: "listed" },
+        bots: states({
+          a1: { installed: true },
+          b2: { pendingRequestId: "req-old" },
+        }),
+        status: "已安装",
+      }),
+    ],
+  });
+  const { view } = draw("/capabilities/plugins", page);
+  const list = await view.findByRole("list", { name: "插件列表" });
+  expect(within(list).getByText("已安装")).toBeTruthy();
+  expect(within(list).getByText("已装给 1 位员工")).toBeTruthy();
+  const sheet = await openCard(view, "网页搜索");
+  expect(within(sheet).getByText("已安装")).toBeTruthy();
+  expect(view.queryByText(/已申请/)).toBeNull();
 });

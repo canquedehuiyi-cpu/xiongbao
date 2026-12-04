@@ -62,7 +62,7 @@ test("skill install posts grants per bot", async () => {
     add: ["A", "B"],
     remove: [],
   });
-  expect(out).toEqual({ done: ["A", "B"], refused: [] });
+  expect(out).toEqual({ added: ["A", "B"], removed: [], refused: [] });
   expect(sent).toEqual([
     {
       url: "/api/plugins/grants",
@@ -123,8 +123,11 @@ test("partial refusal is summarised", async () => {
     remove: [],
   });
   expect(out).toEqual({
-    done: ["A"],
-    refused: [{ agentId: "B", reason: "只能把应用给你自己的员工。" }],
+    added: ["A"],
+    removed: [],
+    refused: [
+      { agentId: "B", change: "add", reason: "只能把应用给你自己的员工。" },
+    ],
   });
   const names = new Map([
     ["A", "A"],
@@ -133,9 +136,46 @@ test("partial refusal is summarised", async () => {
   expect(outcomeSentence(out, names)).toBe(
     "已装给 A；B 没装上：只能把应用给你自己的员工。",
   );
-  expect(outcomeSentence({ done: ["A", "B"], refused: [] }, names)).toBe(
-    "已装给 A、B。",
+  expect(
+    outcomeSentence({ added: ["A", "B"], removed: [], refused: [] }, names),
+  ).toBe("已装给 A、B。");
+});
+
+test("added and removed are told apart, each side's refusal worded its own way", async () => {
+  stub({ C: "这位员工不归你管。" });
+  const out = await applyInstall(item("skill"), {
+    add: ["A"],
+    remove: ["B", "C"],
+  });
+  expect(out).toEqual({
+    added: ["A"],
+    removed: ["B"],
+    refused: [{ agentId: "C", change: "remove", reason: "这位员工不归你管。" }],
+  });
+  const names = new Map([
+    ["A", "阿一"],
+    ["B", "贝二"],
+    ["C", "丙三"],
+  ]);
+  expect(outcomeSentence(out, names)).toBe(
+    "已装给 阿一；已从 贝二 拿掉；没能从 丙三 拿掉：这位员工不归你管。",
   );
+  expect(
+    outcomeSentence({ added: [], removed: ["B"], refused: [] }, names),
+  ).toBe("已从 贝二 拿掉。");
+  expect(
+    outcomeSentence(
+      {
+        added: [],
+        removed: [],
+        refused: [
+          { agentId: "A", change: "add", reason: "原因一。" },
+          { agentId: "B", change: "remove", reason: "原因二。" },
+        ],
+      },
+      names,
+    ),
+  ).toBe("阿一 没装上：原因一；没能从 贝二 拿掉：原因二。");
 });
 
 test("request creates one request per bot", async () => {
@@ -175,10 +215,11 @@ test("an app with no action refs is refused for every bot without posting", asyn
   const out = await applyInstall(empty, { add: ["A", "B"], remove: [] });
   expect(sent).toEqual([]);
   expect(out).toEqual({
-    done: [],
+    added: [],
+    removed: [],
     refused: [
-      { agentId: "A", reason: "这个应用还没有可装的动作。" },
-      { agentId: "B", reason: "这个应用还没有可装的动作。" },
+      { agentId: "A", change: "add", reason: "这个应用还没有可装的动作。" },
+      { agentId: "B", change: "add", reason: "这个应用还没有可装的动作。" },
     ],
   });
 });

@@ -426,7 +426,7 @@ describe("GET /market", () => {
     expect(onBot(after, botP)?.installed).toBe(false);
   });
 
-  test("a request for A marks the item as requested, with that request on A", async () => {
+  test("a request for A is carried on A, and the status stays the real one", async () => {
     const asked = await send(
       asAlice(),
       "/access-requests",
@@ -439,7 +439,8 @@ describe("GET /market", () => {
     expect(request.kind).toBe("grant");
 
     const item = itemOf(await marketOf(asAlice()), teamApp);
-    expect(item.status).toBe("已申请");
+    // 市场不做申请与审批（用户 2026-12-04）：在等的申请留在员工上，状态不再写「已申请」。
+    expect(item.status).toBe("未安装");
     expect(onBot(item, botA)).toEqual({
       agentId: botA,
       installed: false,

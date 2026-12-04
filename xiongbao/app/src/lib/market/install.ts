@@ -8,9 +8,19 @@ import type { MarketItem } from "../../../../shared/plugin-market";
  * 两个都是普通的异步函数，不带缓存、不失效：成功后由调用方失效 `marketKeys.page()` 和
  * `pluginKeys.all`（见 `./queries`）。
  */
-export type InstallOutcome = {
+export type BatchOutcome = {
   done: string[];
   refused: { agentId: string; reason: string }[];
+};
+
+/**
+ * 一次「安装到员工」的结果：装上的、拿掉的分开记，被拒的记是哪一边，句子才能说清给谁装上了、从谁身上
+ * 拿掉了。
+ */
+export type InstallOutcome = {
+  added: string[];
+  removed: string[];
+  refused: { agentId: string; change: "add" | "remove"; reason: string }[];
 };
 
 const enc = encodeURIComponent;
@@ -18,8 +28,8 @@ const enc = encodeURIComponent;
 async function eachBot(
   agentIds: string[],
   write: (agentId: string) => Promise<unknown>,
-): Promise<InstallOutcome> {
-  const outcome: InstallOutcome = { done: [], refused: [] };
+): Promise<BatchOutcome> {
+  const outcome: BatchOutcome = { done: [], refused: [] };
   for (const agentId of agentIds) {
     try {
       await write(agentId);
@@ -81,8 +91,15 @@ export async function applyInstall(
   const added = await eachBot(change.add, writeFor(true));
   const removed = await eachBot(change.remove, writeFor(false));
   return {
-    done: [...added.done, ...removed.done],
-    refused: [...added.refused, ...removed.refused],
+    added: added.done,
+    removed: removed.done,
+    refused: [
+      ...added.refused.map((entry) => ({ ...entry, change: "add" as const })),
+      ...removed.refused.map((entry) => ({
+        ...entry,
+        change: "remove" as const,
+      })),
+    ],
   };
 }
 
@@ -90,7 +107,7 @@ export async function applyInstall(
 export async function requestInstall(
   item: MarketItem,
   agentIds: string[],
-): Promise<InstallOutcome> {
+): Promise<BatchOutcome> {
   if (item.action.kind !== "request")
     throw new Error(`市场项 ${item.ref} 不是申请项（${item.action.kind}）。`);
   return eachBot(agentIds, (agentId) =>
@@ -102,15 +119,34 @@ export async function requestInstall(
   );
 }
 
-/** 一批结束时的一句话：「已装给 A、B；C 没装上：原因。」全成功时「已装给 A、B。」 */
+/**
+ * 一批结束时的一句话，装上的、拿掉的、两边没成的各一段，用「；」连起来：
+ * 「已装给 A、B；已从 C 拿掉；D 没装上：原因；没能从 E 拿掉：原因。」每一边的原因取第一条。
+ */
 export function outcomeSentence(
   outcome: InstallOutcome,
   names: Map<string, string>,
 ): string {
-  const name = (agentId: string) => names.get(agentId) ?? agentId;
-  const done = outcome.done.map(name).join("、");
-  if (outcome.refused.length === 0) return `已装给 ${done}。`;
-  const first = outcome.refused[0];
-  const failed = `${outcome.refused.map((entry) => name(entry.agentId)).join("、")} 没装上：${first?.reason ?? ""}`;
-  return outcome.done.length === 0 ? `${failed}` : `已装给 ${done}；${failed}`;
+  const list = (agentIds: string[]) =>
+    agentIds.map((agentId) => names.get(agentId) ?? agentId).join("、");
+  // 服务器的原因自带句号；拼进一句里先去掉，整句最后统一加一个。
+  const reasonOf = (change: "add" | "remove") =>
+    (
+      outcome.refused.find((entry) => entry.change === change)?.reason ?? ""
+    ).replace(/[。.]+$/, "");
+  const failed = (change: "add" | "remove") =>
+    outcome.refused
+      .filter((entry) => entry.change === change)
+      .map((entry) => entry.agentId);
+  const parts: string[] = [];
+  if (outcome.added.length > 0) parts.push(`已装给 ${list(outcome.added)}`);
+  if (outcome.removed.length > 0)
+    parts.push(`已从 ${list(outcome.removed)} 拿掉`);
+  const notAdded = failed("add");
+  if (notAdded.length > 0)
+    parts.push(`${list(notAdded)} 没装上：${reasonOf("add")}`);
+  const notRemoved = failed("remove");
+  if (notRemoved.length > 0)
+    parts.push(`没能从 ${list(notRemoved)} 拿掉：${reasonOf("remove")}`);
+  return `${parts.join("；")}。`;
 }

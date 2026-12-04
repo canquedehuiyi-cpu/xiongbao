@@ -13,7 +13,7 @@ import type {
 
 /**
  * 状态标签的底色只呼应字：装好了的亮一点，要人处理的红，其余安静。字本身是服务端给的 `item.status`，
- * 这里只按它挑底色（键是 `MarketStatus` 的七个词，少一个类型检查就报）。
+ * 这里只按它挑底色（键是 `MarketStatus` 的六个词，少一个类型检查就报）。
  */
 const STATUS_TONE: Record<MarketStatus, "muted" | "positive" | "warning"> = {
   未安装: "muted",
@@ -22,21 +22,12 @@ const STATUS_TONE: Record<MarketStatus, "muted" | "positive" | "warning"> = {
   待授权: "warning",
   缺少凭据: "warning",
   连接异常: "warning",
-  已申请: "muted",
 };
 
 export function statusTone(
   status: MarketStatus,
 ): "muted" | "positive" | "warning" {
   return STATUS_TONE[status] ?? "muted";
-}
-
-/**
- * 卡片和抽屉上写的状态。市场里没有申请（用户 2026-12-04：人人独立，没有谁批准谁），服务端在还留着旧
- * 申请时仍可能给「已申请」，这里按没装写「未安装」。
- */
-export function statusLabel(status: MarketStatus): MarketStatus {
-  return status === "已申请" ? "未安装" : status;
 }
 
 /** 这一项装在你几位员工身上。 */
@@ -90,9 +81,7 @@ export function MarketCard({
         <span className="min-w-0 flex-1 truncate">
           {item.source ? `@${item.source}` : null}
         </span>
-        <Tag tone={statusTone(statusLabel(item.status))}>
-          {statusLabel(item.status)}
-        </Tag>
+        <Tag tone={statusTone(item.status)}>{item.status}</Tag>
       </div>
       <button
         className="absolute inset-0 rounded-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring/60"

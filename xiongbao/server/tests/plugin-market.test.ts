@@ -281,10 +281,24 @@ describe("marketStatusOf", () => {
     ).toBe("已安装");
   });
 
-  test("a pending request on any bot is 已申请", () => {
+  // 用户 2026-12-04：人人独立，市场不做申请与审批。旧的待批申请不改状态，状态照装没装、能不能用算。
+  test("a pending request leaves the status as installed or not", () => {
     expect(
       marketStatusOf(app({}, { bots: [bot({ pending: true }), bot()] })),
-    ).toBe("已申请");
+    ).toBe("未安装");
+    expect(
+      marketStatusOf(
+        app(
+          {},
+          {
+            bots: [
+              bot({ installed: true, state: "ready" }),
+              bot({ pending: true }),
+            ],
+          },
+        ),
+      ),
+    ).toBe("已安装");
   });
 
   test("a ready deployment app on a bot is 已安装", () => {
