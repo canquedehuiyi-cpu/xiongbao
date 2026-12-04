@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, ne } from "drizzle-orm";
 import { COMMIT_PATTERN } from "../../../shared/projects";
 import type { Database } from "../db/client";
 import { knowledgeNotebooks, projectWikiJobs } from "../db/schema";
@@ -75,7 +75,10 @@ export type EnqueueInput = Pick<
   | "fromCommit"
   | "toCommit"
   | "changedPaths"
->;
+> & {
+  /** 接着上一次没写完的规划写（只有已写的页标了 `written`）。并进排着的任务时，那一个的规划优先。 */
+  plan?: ProjectWikiPlan | null;
+};
 
 /** 一轮跑完记下的进度。 */
 export type ProjectWikiProgress = Partial<
@@ -92,6 +95,8 @@ export type ProjectWikiJobPatch = ProjectWikiProgress & {
 
 export type ProjectWikiJobStore = {
   enqueue: (personId: string, input: EnqueueInput) => Promise<ProjectWikiJob>;
+  /** 一条任务，不论状态；不是本人的或没有答 null。 */
+  get: (personId: string, jobId: string) => Promise<ProjectWikiJob | null>;
   /** 这本排着或在跑的任务；两个都有时答在跑的。 */
   active: (
     personId: string,
@@ -113,11 +118,21 @@ export type ProjectWikiJobStore = {
     personId: string,
     projectIds: string[],
   ) => Promise<ProjectWikiJob[]>;
+  /** 这些项目在跑、但租约已经过期（跑它的那条链没了）的任务。 */
+  lapsedFor: (
+    personId: string,
+    projectIds: string[],
+    leaseMs: number,
+  ) => Promise<ProjectWikiJob[]>;
+  /**
+   * 记下在跑任务的进度或结束状态，顺带续上租约。任务已经不在跑（被并进别的任务、被收回后结束）就什么
+   * 都不改，答 null：跑它的那条链该停下了。
+   */
   update: (
     personId: string,
     jobId: string,
     patch: ProjectWikiJobPatch,
-  ) => Promise<ProjectWikiJob>;
+  ) => Promise<ProjectWikiJob | null>;
   /** 在跑的放回队里；这本已有排队的就并进去。答现在排着的那个。 */
   park: (
     personId: string,
@@ -210,7 +225,10 @@ function unitedPaths(a: string[] | null, b: string[] | null): string[] | null {
  */
 function merged(
   earlier: ProjectWikiJob,
-  later: Pick<ProjectWikiJob, "agentId" | "kind" | "toCommit" | "changedPaths">,
+  later: Pick<
+    ProjectWikiJob,
+    "agentId" | "kind" | "toCommit" | "changedPaths"
+  > & { plan?: ProjectWikiPlan | null },
 ) {
   return {
     agentId: later.agentId,
@@ -221,7 +239,7 @@ function merged(
     fromCommit: earlier.fromCommit,
     toCommit: later.toCommit ?? earlier.toCommit,
     changedPaths: unitedPaths(earlier.changedPaths, later.changedPaths),
-    plan: earlier.plan,
+    plan: earlier.plan ?? later.plan ?? null,
     round: earlier.round,
     filesRead: earlier.filesRead,
     tokens: earlier.tokens,
@@ -409,6 +427,7 @@ export function createProjectWikiJobStore(
             fromCommit: commitOrNull(input.fromCommit),
             toCommit: commitOrNull(input.toCommit),
             changedPaths: reportedChangedPaths(input.changedPaths),
+            plan: input.plan ? parsePlan(input.plan) : null,
           };
           const queued = await withStatus(
             tx,
@@ -478,6 +497,39 @@ export function createProjectWikiJobStore(
         }),
       ),
 
+    get: (personId, jobId) =>
+      inActorTenant(personId, async () => {
+        if (!UUID.test(jobId)) return null;
+        const [row] = await database
+          .select()
+          .from(projectWikiJobs)
+          .where(and(mine(personId), eq(projectWikiJobs.id, jobId)))
+          .limit(1);
+        return row ? jobOf(row) : null;
+      }),
+
+    lapsedFor: (personId, projectIds, leaseMs) =>
+      inActorTenant(personId, async () => {
+        const ids = projectIds.filter((id) => UUID.test(id));
+        if (ids.length === 0) return [];
+        const rows = await database
+          .select()
+          .from(projectWikiJobs)
+          .where(
+            and(
+              mine(personId),
+              eq(projectWikiJobs.status, "running"),
+              inArray(projectWikiJobs.projectId, ids),
+              lt(
+                projectWikiJobs.updatedAt,
+                new Date(Date.now() - Math.max(0, leaseMs)),
+              ),
+            ),
+          )
+          .orderBy(projectWikiJobs.createdAt);
+        return rows.map(jobOf);
+      }),
+
     queuedFor: (personId, projectIds) =>
       inActorTenant(personId, async () => {
         const ids = projectIds.filter((id) => UUID.test(id));
@@ -509,8 +561,10 @@ export function createProjectWikiJobStore(
               throw new Error(`A job is not moved to ${patch.status} here.`);
             set.status = patch.status;
           }
-          if (!UUID.test(jobId))
-            throw new KnowledgeNotFoundError("找不到这个任务。");
+          const job = await jobIn(tx, personId, jobId);
+          if (!job) throw new KnowledgeNotFoundError("找不到这个任务。");
+          // Folded into another job, or finished: whoever still runs it stops.
+          if (job.status !== "running") return null;
           return write(tx, personId, jobId, set);
         }),
       ),
@@ -547,7 +601,7 @@ export function createProjectWikiJobStore(
 /**
  * 同步之后（`ProjectRouteHooks.onSynced`）：项目有说明书、书有过任务，就给这本排一次 `update`，员工
  * 取这本最近一条任务的。没有说明书，或书还没跑过（人还没点过「生成」），不排；什么都没变也不排。
- * 只排队，不跑。
+ * 只排队，不跑；答排着的那条（没排答 null），由调用处决定要不要开始跑。
  */
 export function queueUpdateOnSync(
   wiki: Pick<ProjectWikiStore, "notebookFor">,
@@ -557,14 +611,14 @@ export function queueUpdateOnSync(
     personId: string,
     project: Project,
     change: SyncChange,
-  ): Promise<void> => {
+  ): Promise<ProjectWikiJob | null> => {
     if (change.changedPaths !== null && change.changedPaths.length === 0)
-      return;
+      return null;
     const book = await wiki.notebookFor(personId, project.id);
-    if (!book) return;
+    if (!book) return null;
     const last = await jobs.latest(personId, book.id);
-    if (!last) return;
-    await jobs.enqueue(personId, {
+    if (!last) return null;
+    return jobs.enqueue(personId, {
       notebookId: book.id,
       projectId: project.id,
       agentId: last.agentId,

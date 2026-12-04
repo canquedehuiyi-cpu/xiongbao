@@ -770,6 +770,42 @@ describe("the job queue", () => {
     });
   });
 
+  test("a stale chain cannot touch a job that was folded into another", async () => {
+    const { input } = await freshBook("folded");
+    const running = await jobs.enqueue(person, {
+      ...input,
+      kind: "generate",
+      fromCommit: null,
+      toCommit: A,
+      changedPaths: null,
+    });
+    await jobs.claim(person, running.id, LEASE);
+    await jobs.enqueue(person, {
+      ...input,
+      kind: "update",
+      fromCommit: A,
+      toCommit: B,
+      changedPaths: ["src/a.ts"],
+    });
+    // Parked by one chain, the running job is folded into the queued one and ends incomplete.
+    const kept = await jobs.park(person, running.id, {
+      waitingForDevice: true,
+    });
+    // A chain still holding the old job can neither finish it nor count progress on it.
+    expect(
+      await jobs.update(person, running.id, { status: "done" }),
+    ).toBeNull();
+    expect(await jobs.update(person, running.id, { round: 9 })).toBeNull();
+    const rows = await jobsOf(input.projectId);
+    expect(rows.find((row) => row.id === running.id)).toMatchObject({
+      status: "incomplete",
+    });
+    expect(rows.find((row) => row.id === kept.id)).toMatchObject({
+      status: "queued",
+      round: 0,
+    });
+  });
+
   test("a job's row is the owner's alone", async () => {
     const { input } = await freshBook("rls");
     const job = await jobs.enqueue(person, {

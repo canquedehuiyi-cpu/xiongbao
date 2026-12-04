@@ -131,6 +131,7 @@ import { createApprovalStore } from "./approvals/store";
 import {
   type ApprovalContinuation,
   ApprovalRefusedError,
+  DEFAULT_EMPLOYEE_SECURITY,
 } from "./approvals/types";
 import { createServerApprovalService } from "./approvals/wiring";
 import {
@@ -306,6 +307,7 @@ import {
   channelMemberships,
   channels,
   intelligenceChannelMappings,
+  modelTokenCalls,
   users,
 } from "./db/schema";
 import { deliveryMessageId } from "./delivery/message-id";
@@ -507,12 +509,18 @@ import {
   createProjectWikiJobStore,
   queueUpdateOnSync,
 } from "./project-wiki/jobs";
+import { createProjectWikiRoutes } from "./project-wiki/routes";
+import {
+  createProjectWikiRunner,
+  type ProjectWikiRunner,
+} from "./project-wiki/runner";
 import { createProjectWikiStore } from "./project-wiki/store";
 import {
   PROJECT_WIKI_ALLOWED_TOOLS,
   PROJECT_WIKI_READ_TOOLS,
   projectWikiTurnNow,
 } from "./project-wiki/turn-scope";
+import { writersFor } from "./project-wiki/writers";
 import { createProjectRoutes } from "./projects/routes";
 import { createProjectStore } from "./projects/store";
 import { createProviderOAuthProxy } from "./provider-oauth";
@@ -830,10 +838,18 @@ await startupLifecycle.run(async (startup) => {
    * conversation that queued it. Assigned once the thread runner exists, further down.
    */
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
+  /*
+   * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
+   * only). Built once the turn runner exists, further down.
+   */
+  let projectWikiRunner: ProjectWikiRunner | undefined;
   const deviceChannel = createDeviceChannel({
     queue: deviceQueue,
     authorize: (target, version) => deviceStore.isRegistered(target, version),
-    afterFlush: async (target) => queuedResults?.announce(target),
+    afterFlush: async (target) => {
+      await queuedResults?.announce(target).catch(() => undefined);
+      await projectWikiRunner?.resume(target);
+    },
   });
   /*
    * The live screen of a coworker on one of those machines (F2 stage 2): frames up the runner's
@@ -3596,7 +3612,6 @@ await startupLifecycle.run(async (startup) => {
    * computer tools an unattended turn holds, and only those four. Built by the round's caller (Task 5)
    * and put in its scope (`project-wiki/turn-scope.ts`); the project they read is the pinned one.
    */
-  // biome-ignore lint/correctness/noUnusedVariables: the wiki job runner (Task 5) takes it.
   const projectWikiReadTools = async (
     ownerUserId: string,
     agentId: string,
@@ -3612,19 +3627,62 @@ await startupLifecycle.run(async (startup) => {
    * A project wiki round (`project-wiki/turn-scope.ts`): an unattended turn on the same clock, whose
    * Bot holds only the wiki's tools and no coordination, and whose tools are the ones the round's
    * caller put in its scope. Its initiator (`project-wiki:<jobId>`) makes it a light turn, and the
-   * scope pins the project and asks nobody.
+   * scope pins the project and asks nobody. No gallery components: a round draws nothing.
    */
-  // biome-ignore lint/correctness/noUnusedVariables: the wiki job runner (Task 5) takes it.
   const projectWikiTurnRunner = createTurnRunner({
     turnTimeoutMs: turnTimeoutFor("unattended"),
     maxToolSegments: toolSegmentsFor("unattended"),
     intelligence: routineIntelligence,
     runner: routineAgentRunner,
-    components: headlessComponents,
     buildAgentFor: (input) =>
       buildAgentFor({ ...input, toolAllowList: PROJECT_WIKI_ALLOWED_TOOLS }),
     toolsForTurn: async () => [...(projectWikiTurnNow()?.tools ?? [])],
   });
+
+  /*
+   * Generating and updating project wiki books (`project-wiki/runner.ts`): rounds of the Bot's own
+   * unattended turn, on the project's own machine. Device mode only: a cloud deployment has no projects.
+   */
+  if (config.tenantRuntime === "device")
+    projectWikiRunner = createProjectWikiRunner({
+      wiki: projectWikiStore,
+      jobs: projectWikiJobStore,
+      projects: projectStore,
+      devices: deviceStore,
+      runTurn: projectWikiTurnRunner,
+      readTools: projectWikiReadTools,
+      isReachable: (target) => deviceChannel.isReachable(target),
+      // The Bot's sensitive paths, the same list as the approval floor's, read in its owner's frame.
+      securityOf: async (ownerUserId, agentId) =>
+        (
+          await runAsTenant(ownerUserId, async () =>
+            storedApprovals.policy.employee?.(agentId),
+          )
+        )?.security ?? structuredClone(DEFAULT_EMPLOYEE_SECURITY),
+      // Every model call of the round's thread, in its owner's frame; none reported is none.
+      tokensOfThread: (ownerUserId, threadId) =>
+        runAsTenant(ownerUserId, async () => {
+          const [row] = await database
+            .select({
+              total:
+                sql<number>`coalesce(sum(coalesce(${modelTokenCalls.totalTokens}, coalesce(${modelTokenCalls.inputTokens}, 0) + coalesce(${modelTokenCalls.outputTokens}, 0))), 0)`.mapWith(
+                  Number,
+                ),
+            })
+            .from(modelTokenCalls)
+            .where(
+              and(
+                eq(modelTokenCalls.tenantId, ownerUserId),
+                eq(modelTokenCalls.threadId, threadId),
+              ),
+            );
+          return row?.total ?? 0;
+        }),
+      isWriter: async (ownerUserId, project, agentId) =>
+        (await writersFor(database, ownerUserId, project)).agents.some(
+          (agent) => agent.id === agentId,
+        ),
+    });
 
   /*
    * 每一轮首尾记员工电脑上的文件（`computer/turn-artifacts.ts`）：座位的取法和 `toolsForTurn` 一样，
@@ -6601,11 +6659,31 @@ await startupLifecycle.run(async (startup) => {
         onCreated: async (personId, project) => {
           await projectWikiStore.reattach(personId, project);
         },
-        // A sync of a project with a wiki book queues one update of the pages it touched.
-        onSynced: queueUpdateOnSync(projectWikiStore, projectWikiJobStore),
+        // A sync of a project with a wiki book queues one update of the pages it touched, and runs it.
+        onSynced: async (personId, project, change) => {
+          const queued = await queueUpdateOnSync(
+            projectWikiStore,
+            projectWikiJobStore,
+          )(personId, project, change);
+          if (queued) projectWikiRunner?.kick(personId, queued.id);
+        },
       },
     ),
   );
+
+  // A project's wiki (项目说明书): its progress, who may write it, and starting it. Device mode only.
+  if (projectWikiRunner)
+    app.route(
+      "/api/project-wiki",
+      createProjectWikiRoutes({
+        runner: projectWikiRunner,
+        projects: projectStore,
+        writers: (personId, project) => writersFor(database, personId, project),
+        requireUser: config.singleUser
+          ? createDevRequireUser(config.singleUserAccess)
+          : createRequireUser(auth as AuthService, roleRepository),
+      }),
+    );
 
   // 开工 / 收工清点 as it stands now (spec §10), for the workbench and the phone's briefing page.
   app.route(

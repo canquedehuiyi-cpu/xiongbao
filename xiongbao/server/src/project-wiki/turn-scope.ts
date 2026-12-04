@@ -55,6 +55,21 @@ export function projectWikiInitiator(jobId: string): AuditInitiator {
   return { kind: "routine", id: `${PROJECT_WIKI_INITIATOR_PREFIX}${jobId}` };
 }
 
+/** 这是不是说明书一轮的发起者（转手的看最初是谁发起的）。 */
+export function isProjectWikiInitiator(
+  initiator: AuditInitiator | undefined | null,
+): boolean {
+  if (!initiator) return false;
+  if (initiator.kind === "handoff")
+    return isProjectWikiInitiator(initiator.origin);
+  return (
+    initiator.kind === "routine" &&
+    "id" in initiator &&
+    typeof initiator.id === "string" &&
+    initiator.id.startsWith(PROJECT_WIKI_INITIATOR_PREFIX)
+  );
+}
+
 /** 这个线程是不是说明书的一轮。 */
 export function isProjectWikiThread(threadId: string): boolean {
   return threadId.startsWith(PROJECT_WIKI_THREAD_PREFIX);

@@ -688,6 +688,8 @@ tests/proactive.test.ts
 tests/production-loader-boundary.test.ts
 tests/profile-routes.test.ts
 tests/project-context.integration.test.ts
+tests/project-wiki-generate.integration.test.ts
+tests/project-wiki-read-guard.test.ts
 tests/project-wiki-sanitize.test.ts
 tests/project-wiki-store.integration.test.ts
 tests/project-wiki-sync.integration.test.ts

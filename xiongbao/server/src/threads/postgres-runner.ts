@@ -306,6 +306,11 @@ export function fileRunnerCardAs<T>(lane: RunnerCardLane, body: () => T): T {
   return runnerLane.run(lane, () => clearPersonChat(body));
 }
 
+/** The lane a turn started here would file its runner card on; undefined is a person's `chat`. */
+export function runnerCardLaneNow(): RunnerCardLane | undefined {
+  return runnerLane.getStore();
+}
+
 const adoptedCard = new AsyncLocalStorage<string>();
 
 /**

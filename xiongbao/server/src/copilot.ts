@@ -207,6 +207,7 @@ import {
   holdsAppTools,
   holdsBrowserSearchTools,
 } from "./plugins/tools";
+import { isProjectWikiInitiator } from "./project-wiki/turn-scope";
 import { type ProjectForPrompt, projectGuidance } from "./projects/context";
 import { withQuotaRunErrors } from "./quota/limits";
 import { corsOrigin } from "./request-trust";
@@ -2633,18 +2634,27 @@ async function buildAgent(
      * this configuration does not list but the provider is sent anyway: the client's tools when the
      * request is known, and the runtime's two.
      */
-    const searchWaiting = planToolSearch(tools, {
-      ...(pinned ? { pinned } : {}),
-      alsoSent: (input?.tools.length ?? 0) + RUNTIME_STATE_TOOLS.length,
-    });
+    /*
+     * 说明书的一轮（`project-wiki/turn-scope.ts`）只带名单上那几件工具，一件都不排到检索后面：模型拿到的
+     * 就是名单，`search_tools` 不在名单上。
+     */
+    const wikiTurn = isProjectWikiInitiator(initiator);
+    const searchWaiting: ReadonlySet<string> = wikiTurn
+      ? new Set<string>()
+      : planToolSearch(tools, {
+          ...(pinned ? { pinned } : {}),
+          alsoSent: (input?.tools.length ?? 0) + RUNTIME_STATE_TOOLS.length,
+        });
     /*
      * 提示词瘦身：熊宝自己那批偶尔才用的工具（`DEFERRED_TOOLS`）也排到检索后面，不管总数超没超过 50。授予的和
      * 随这次运行来的电脑工具都算；后者不是 `GrantedTool`，给 `search_tools` 做一份只用来检索的描述。
      */
-    const slimWaiting = deferredNames([
-      ...tools.map((tool) => tool.name),
-      ...(input?.tools.map((tool) => tool.name) ?? []),
-    ]);
+    const slimWaiting = wikiTurn
+      ? new Set<string>()
+      : deferredNames([
+          ...tools.map((tool) => tool.name),
+          ...(input?.tools.map((tool) => tool.name) ?? []),
+        ]);
     const waiting: ReadonlySet<string> =
       slimWaiting.size > 0
         ? new Set([...searchWaiting, ...slimWaiting])

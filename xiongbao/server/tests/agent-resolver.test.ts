@@ -348,25 +348,27 @@ describe("a tool allow-list", () => {
   });
 
   /** 这位员工一轮里模型收到的工具名。 */
-  async function toolsSent(toolAllowList?: ReadonlySet<string>) {
+  async function toolsSent(
+    toolAllowList?: ReadonlySet<string>,
+    held: string[] = ["computer_read_file", "save_memory", "search_knowledge"],
+  ) {
     const resolver = createActorAgentResolver({
       loadAgents: async () => [
         { id: "bot", name: "员工", type: "built_in", systemPrompt: "做事。" },
       ],
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       resolveModelApiKey: async () => "test-key",
-      loadToolsForActor: () => async () =>
-        ["computer_read_file", "save_memory", "search_knowledge"].map(stub),
+      loadToolsForActor: () => async () => held.map(stub),
       handoffForActor: () => async () =>
         ["find_bot", "find_person", SUBAGENT_TOOL].map(stub),
     });
     const agent = await resolver.resolveAgentForActor(
       { id: "owner", role: "user" },
       "bot",
-      {
-        initiator: projectWikiInitiator("job-1"),
-        ...(toolAllowList ? { toolAllowList } : {}),
-      },
+      // A wiki round carries its initiator and the allow-list together; a plain run neither.
+      toolAllowList
+        ? { initiator: projectWikiInitiator("job-1"), toolAllowList }
+        : {},
     );
     const run = agent.clone();
     run.threadId = `thread-${toolAllowList ? "wiki" : "plain"}`;
@@ -398,5 +400,31 @@ describe("a tool allow-list", () => {
     const narrowed = await toolsSent(PROJECT_WIKI_ALLOWED_TOOLS);
     for (const name of ["find_bot", "find_person", SUBAGENT_TOOL])
       expect(narrowed).not.toContain(name);
+  });
+
+  test("with many tools and the default slimming, a wiki round is sent only the allow-list and the runtime's state tools", async () => {
+    // Slimming as it is by default, with enough tools that a plain run puts some behind search_tools.
+    delete process.env.XIONGBAO_PROMPT_SLIM;
+    const many = [
+      ...PROJECT_WIKI_ALLOWED_TOOLS,
+      "save_memory",
+      "search_knowledge",
+      "web_crawl",
+      ...Array.from({ length: 60 }, (_, index) => `app_tool_${index}`),
+    ];
+    const plain = await toolsSent(undefined, many);
+    expect(plain).toContain("search_tools");
+    const narrowed = await toolsSent(PROJECT_WIKI_ALLOWED_TOOLS, many);
+    const runtime = new Set(["AGUISendStateSnapshot", "AGUISendStateDelta"]);
+    for (const name of narrowed)
+      expect(PROJECT_WIKI_ALLOWED_TOOLS.has(name) || runtime.has(name)).toBe(
+        true,
+      );
+    expect(narrowed).not.toContain("search_tools");
+    for (const name of ["find_bot", "find_person", SUBAGENT_TOOL])
+      expect(narrowed).not.toContain(name);
+    // What the Bot holds of the allow-list all reaches the model, none of it deferred.
+    for (const name of PROJECT_WIKI_ALLOWED_TOOLS)
+      expect(narrowed).toContain(name);
   });
 });
