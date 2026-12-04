@@ -28,6 +28,8 @@ const admin = `${suite}-admin`;
 /** 本人行的编号以 `own-` 开头（迁移 0003 的策略要求，存储层用 `own-<随机 UUID>`）。 */
 const ownServer = `own-${randomUUID()}`;
 const stampedB = `own-${randomUUID()}`;
+/** 一行没有工具的本人服务器，用来试改名。 */
+const renamed = `own-${randomUUID()}`;
 const ownTool = "lookup";
 /** Ids a member must not take: the shapes an administrator's, the catalogue's and a platform app's rows use. */
 const squats = [
@@ -63,7 +65,7 @@ afterAll(async () => {
         .delete(mcpServers)
         .where(
           or(
-            inArray(mcpServers.id, [ownServer, stampedB, ...squats]),
+            inArray(mcpServers.id, [ownServer, stampedB, renamed, ...squats]),
             sql`${mcpServers.id} like ${`${suite}-%`}`,
           ),
         );
@@ -134,6 +136,31 @@ describe("own apps: a person's server rows", () => {
         .where(inArray(mcpServers.id, squats)),
     );
     expect(left).toEqual([]);
+  });
+
+  test("a person's own server row cannot be renamed onto another id", async () => {
+    // 先插一行 own-，再把编号改成别人的：和直接插入一样是占位，编号一经写下就不变。
+    // 一行还没有工具的服务器：有工具时，工具的外键本身就会挡住改名，测不到这一条。
+    await runAsTenant(personA, async () => {
+      await database.insert(mcpServers).values(serverRow(renamed, personA));
+    });
+    for (const id of squats) {
+      await expect(
+        runAsTenant(personA, async () => {
+          await database
+            .update(mcpServers)
+            .set({ id })
+            .where(eq(mcpServers.id, renamed));
+        }),
+      ).rejects.toThrow();
+    }
+    const rows = await asPlatform(async () =>
+      database
+        .select({ id: mcpServers.id })
+        .from(mcpServers)
+        .where(inArray(mcpServers.id, [renamed, ...squats])),
+    );
+    expect(rows).toEqual([{ id: renamed }]);
   });
 
   test("a person frame still cannot stamp team without the admin capability", async () => {

@@ -11,6 +11,10 @@
  *     slug）；`plugins-mcp-admin` 的「a member's squat on a server id is refused」钉着这一点。
  *     `mcp_tools` 没有编号，工具的印记必须等于它的服务器（`xiongbao_mcp_tool_stamp_guard`），
  *     所以本人只能给自己的 `own-` 服务器挂工具。
+ *   - 编号写下就不变：`mcp_servers` 的 `xiongbao_team_row_guard` 换成带 `'id'` 参数的同名触发器。
+ *     否则成员可以先插一行 `own-x`，再用 UPDATE（`tenant_isolation_update` 允许本人改自己的行）把编号
+ *     改成 `team:notion`，绕过上面那一条；引用它的外键都是 ON UPDATE NO ACTION，没有工具的行挡不住。
+ *     现有代码没有一处改 `mcp_servers.id`；`platform` 身份照旧不受这个守卫约束。
  * - `plugin_broker_usage`：每人每天通过平台调用（`call`）、浏览平台应用目录（`browse`）的次数，
  *   存在本人租户，四条 `tenant_isolation*` 策略与 `mcp_user_credentials` 的写法相同，不建跨租户的门。
  * - `plugin_broker_quota`：站点的每人每天上限，只有一行 `team`（CHECK）。成员读（`team_read`），
@@ -20,6 +24,8 @@
  * - 已有数据：不动。旧的、管理员本人印记的应用行照旧是管理员自己的。
  *
  * 回滚：
+ *   DROP TRIGGER xiongbao_team_row_guard ON public.mcp_servers;
+ *   CREATE TRIGGER xiongbao_team_row_guard BEFORE UPDATE ON public.mcp_servers FOR EACH ROW EXECUTE FUNCTION public.xiongbao_team_row_guard();
  *   DROP TABLE "public"."plugin_broker_quota";
  *   DROP TABLE "public"."plugin_broker_usage";
  *   DROP POLICY connector_stamp_insert ON public.mcp_servers;
@@ -34,6 +40,10 @@ CREATE POLICY connector_stamp_insert ON public.mcp_servers AS RESTRICTIVE FOR IN
 DROP POLICY connector_stamp_insert ON public.mcp_tools;
 --> statement-breakpoint
 CREATE POLICY connector_stamp_insert ON public.mcp_tools AS RESTRICTIVE FOR INSERT WITH CHECK (((tenant_id = 'team'::text) OR (((current_setting('app.tenant_id'::text, true) <> ALL (ARRAY['system'::text, 'platform'::text, 'team'::text, ''::text])) IS FALSE) AND (current_setting('app.tenant_id'::text, true) <> ALL (ARRAY['team'::text, ''::text]))) OR ((tenant_id = current_setting('app.tenant_id'::text, true)) AND (current_setting('app.tenant_id'::text, true) <> ALL (ARRAY['team'::text, ''::text])))));
+--> statement-breakpoint
+DROP TRIGGER xiongbao_team_row_guard ON public.mcp_servers;
+--> statement-breakpoint
+CREATE TRIGGER xiongbao_team_row_guard BEFORE UPDATE ON public.mcp_servers FOR EACH ROW EXECUTE FUNCTION public.xiongbao_team_row_guard('id');
 --> statement-breakpoint
 CREATE TABLE public.plugin_broker_usage (
     tenant_id text DEFAULT current_setting('app.tenant_id'::text, true) NOT NULL,
