@@ -2,23 +2,28 @@ import { z } from "zod";
 import type { Database } from "../db/client";
 import { KnowledgeScopeError } from "../knowledge/store";
 import { type GrantedTool, REFUSAL_MARKER } from "../plugins/tools";
+import { runAsTenant } from "../tenant/context";
 import { markUntrusted } from "../untrusted-content";
 import { searchProjectWiki } from "./search";
-import type { ProjectWikiStore } from "./store";
+import { LESSON_BODY_MAX_CHARS, type ProjectWikiStore } from "./store";
 
 /**
- * 员工读项目说明书的两件工具（规格 §5.4）：`read_project_wiki` 读一页，`search_project_wiki` 在这本里搜。
+ * 员工用项目说明书的三件工具（规格 §5.4、§5.5）：`read_project_wiki` 读一页，`search_project_wiki` 在这本里搜，
+ * `note_project_lesson` 往「经验」里记一条（标题相近的更新那条，见 `store.noteLesson`）。
  *
  * 只给项目主人本人的运行：当前项目的主人（它所在设备的主人）就是这一轮的人，项目有说明书，才挂上。同事用
  * 主人发布的员工，动作也去主人的设备，但书是主人的，不给。工具列表在一轮开始时建一次，所以每次调用再查一遍
  * 当前项目和书（与 `knowledge/tools.ts` 同一做法）：中途换了项目或删了书，调用得到拒绝句。
  *
  * 读到的页是员工写的、人可能改过的文字，装进不可信信封：是参考，不是指令。
+ *
+ * 读写都在项目主人自己的帧里跑（`runAsTenant`），不靠调用方的帧：调用方没有帧、或在别的帧里，主人照样拿到。
  */
 
 export const PROJECT_WIKI_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read_project_wiki",
   "search_project_wiki",
+  "note_project_lesson",
 ]);
 
 const SOURCE = "project wiki";
@@ -49,8 +54,36 @@ const searchSchema = z
   })
   .strict();
 
+const noteSchema = z
+  .object({
+    title: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .describe(
+        "A short title naming the lesson, e.g. Start the local Postgres before running the tests. A lesson with the same or nearly the same title is updated instead of added.",
+      ),
+    body: z
+      .string()
+      .trim()
+      .min(1)
+      .max(LESSON_BODY_MAX_CHARS)
+      .describe(
+        "What to do or avoid and why, in a few sentences; the first sentence is its summary. Commands and file paths welcome; never a secret, a password or a token.",
+      ),
+    cites: z
+      .array(z.string().max(500))
+      .max(20)
+      .optional()
+      .describe(
+        "Files in the repository the lesson is about, as repository-relative paths, optionally with :line or :start-end.",
+      ),
+  })
+  .strict();
+
 export type ProjectWikiToolsOptions = {
-  wiki: Pick<ProjectWikiStore, "notebookFor" | "readPage">;
+  wiki: Pick<ProjectWikiStore, "notebookFor" | "readPage" | "noteLesson">;
   database: Database;
   /** The person whose run this is. */
   ownerUserId: string;
@@ -62,15 +95,18 @@ export type ProjectWikiToolsOptions = {
   } | null>;
 };
 
-/** The id of the wiki book of the run's current project, when it is the run's person's own. */
-async function bookNow(options: ProjectWikiToolsOptions) {
+/** The run's current project and its wiki book, when it is the run's person's own. */
+async function bookNow(
+  options: ProjectWikiToolsOptions,
+): Promise<{ projectId: string; notebookId: string } | null> {
   const project = await options.currentProject();
-  if (!project || project.ownerTenantId !== options.ownerUserId) return null;
+  const owner = options.ownerUserId;
+  if (!project || project.ownerTenantId !== owner) return null;
   try {
-    return (
-      (await options.wiki.notebookFor(options.ownerUserId, project.projectId))
-        ?.id ?? null
+    const book = await runAsTenant(owner, () =>
+      options.wiki.notebookFor(owner, project.projectId),
     );
+    return book ? { projectId: project.projectId, notebookId: book.id } : null;
   } catch (error) {
     // A run whose person is not the frame it runs in is offered nothing, rather than failing the run.
     if (error instanceof KnowledgeScopeError) return null;
@@ -82,7 +118,9 @@ export async function projectWikiTools(
   options: ProjectWikiToolsOptions,
 ): Promise<GrantedTool[]> {
   if (!(await bookNow(options))) return [];
-  const { wiki, database, ownerUserId } = options;
+  const { wiki, database, ownerUserId, agentId } = options;
+  /** One store call in the run's person's own frame, whatever frame the caller is in. */
+  const asOwner = <T>(work: () => Promise<T>) => runAsTenant(ownerUserId, work);
   const refuse = (reason: string) => `${REFUSAL_MARKER} ${reason}`;
   const NO_WIKI = refuse(
     "Your current project has no project wiki for this run now. Work from the code.",
@@ -97,12 +135,10 @@ export async function projectWikiTools(
       async execute(args) {
         const parsed = readSchema.safeParse(args);
         if (!parsed.success) return refuse("Invalid project wiki arguments.");
-        const notebookId = await bookNow(options);
-        if (!notebookId) return NO_WIKI;
-        const page = await wiki.readPage(
-          ownerUserId,
-          notebookId,
-          parsed.data.page,
+        const book = await bookNow(options);
+        if (!book) return NO_WIKI;
+        const page = await asOwner(() =>
+          wiki.readPage(ownerUserId, book.notebookId, parsed.data.page),
         );
         if (!page)
           return refuse(
@@ -138,16 +174,40 @@ export async function projectWikiTools(
       async execute(args) {
         const parsed = searchSchema.safeParse(args);
         if (!parsed.success) return refuse("Invalid project wiki arguments.");
-        const notebookId = await bookNow(options);
-        if (!notebookId) return NO_WIKI;
+        const book = await bookNow(options);
+        if (!book) return NO_WIKI;
         const { query } = parsed.data;
-        const results = await searchProjectWiki(
-          database,
-          ownerUserId,
-          notebookId,
-          query,
+        const results = await asOwner(() =>
+          searchProjectWiki(database, ownerUserId, book.notebookId, query),
         );
         return markUntrusted(JSON.stringify({ query, results }), SOURCE);
+      },
+    },
+    {
+      name: "note_project_lesson",
+      ref: "project-wiki/note_project_lesson",
+      description:
+        "Note one lesson about your current project in its wiki, for you and your coworkers next time: a pitfall you hit and how you got past it, how to build, run or test it, or a convention the code does not make obvious. Only what holds for the project, not this one task, and never a secret or someone's personal data. A lesson whose title is the same as or close to one already noted updates that one; when a person edited that one, yours is added after their text. Write in the language the person uses.",
+      parameters: noteSchema,
+      async execute(args) {
+        const parsed = noteSchema.safeParse(args);
+        if (!parsed.success) return refuse("Invalid project lesson arguments.");
+        const book = await bookNow(options);
+        if (!book) return NO_WIKI;
+        const { title, body, cites } = parsed.data;
+        const noted = await asOwner(() =>
+          wiki.noteLesson(ownerUserId, {
+            projectId: book.projectId,
+            title,
+            body,
+            ...(cites ? { cites } : {}),
+            agentId,
+          }),
+        );
+        if (noted.kind === "refused") return refuse(noted.reason);
+        return noted.kind === "added"
+          ? "已记下这条经验"
+          : "已更新已有的同名经验";
       },
     },
   ];

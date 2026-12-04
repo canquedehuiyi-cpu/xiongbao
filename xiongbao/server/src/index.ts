@@ -505,6 +505,7 @@ import {
   createProjectWikiJobStore,
   queueUpdateOnSync,
 } from "./project-wiki/jobs";
+import { createProjectLessonExtractor } from "./project-wiki/lessons";
 import { createProjectWikiRoutes } from "./project-wiki/routes";
 import {
   createProjectWikiRunner,
@@ -3042,7 +3043,7 @@ await startupLifecycle.run(async (startup) => {
       ownerUserId: actorId,
       agentId: botId,
     })),
-    // 项目说明书（读页、搜索）：只给项目主人本人的运行，当前项目有说明书才挂上，每次调用再查一遍。
+    // 项目说明书（读页、搜索、记经验）：只给项目主人本人的运行，当前项目有说明书才挂上，每次调用再查一遍。
     ...(await projectWikiTools({
       wiki: projectWikiStore,
       database,
@@ -4905,6 +4906,26 @@ await startupLifecycle.run(async (startup) => {
       handedInCardOfThread(database, turn.threadId, turn.agentId),
     cardTurn: (taskId, current) =>
       cardRetroTurn(database, taskId, "card_delivered", current),
+    /*
+     * 项目经验（项目说明书）：值得复盘的一轮，按它开工时提示词点名的项目（`announced`，按机器主人/员工记），
+     * 用轻量模型提最多 3 条记进那本说明书的「经验」。只记项目主人本人的那一轮：键里的机器主人就是这一轮的人。
+     * 在后台跑，不影响技能复盘。只在设备模式：云端没有项目。
+     */
+    ...(config.tenantRuntime === "device"
+      ? {
+          projectLessons: createProjectLessonExtractor({
+            modelFor: agentModelFor,
+            wiki: projectWikiStore,
+            projectOf: (tenant, agentId) => {
+              const projectId = projectContext.announcedProject(
+                tenant,
+                agentId,
+              );
+              return projectId ? { projectId, ownerTenantId: tenant } : null;
+            },
+          }),
+        }
+      : {}),
     // 人用 `/命令` 点了员工自己写的技能：记成用过。
     markUsed: async (turn) => {
       const at = new Date();

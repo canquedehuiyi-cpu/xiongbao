@@ -812,7 +812,7 @@ describe("project wiki store", () => {
     const source = await asPerson(() =>
       store.getSource(person, book.id, mine.id),
     );
-    expect(source.content).toBe("先起本地数据库。\n\n还要先跑迁移。");
+    expect(source.content).toBe("先起本地数据库。\n\n---\n还要先跑迁移。");
     expect(source.provenance).toMatchObject({
       role: "lesson",
       editedByPerson: true,

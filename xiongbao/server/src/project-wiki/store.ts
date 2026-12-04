@@ -102,6 +102,19 @@ export type WritePageResult =
   /** 超页数、超长、空，或者不是说明书的本子。 */
   | { kind: "refused"; reason: string };
 
+export type NoteLessonInput = {
+  projectId: string;
+  title: string;
+  body: string;
+  cites?: string[];
+  agentId: string;
+  runId?: string;
+};
+
+export type NoteLessonResult =
+  | { kind: "added" | "updated"; sourceId: string }
+  | { kind: "refused"; reason: string };
+
 export type ProjectWikiStore = {
   notebookFor: (
     personId: string,
@@ -131,6 +144,14 @@ export type ProjectWikiStore = {
     personId: string,
     input: WritePageInput,
   ) => Promise<WritePageResult>;
+  /**
+   * 员工记一条项目经验：标题和已有的一条相近（{@link similarLessonTitle}）就更新那条（人改过的那条把新内容
+   * 接在人写的后面），否则新增一条。项目没有说明书时拒绝。
+   */
+  noteLesson: (
+    personId: string,
+    input: NoteLessonInput,
+  ) => Promise<NoteLessonResult>;
   markStale: (
     personId: string,
     notebookId: string,
@@ -146,6 +167,10 @@ export type ProjectWikiStore = {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TITLE_MAX_CHARS = 120;
+/** 一条经验的正文最多多少字。 */
+export const LESSON_BODY_MAX_CHARS = 4000;
+/** 人改过的页再被记经验时，新内容接在人写的后面，中间隔这一道。 */
+export const APPENDED_SEPARATOR = "\n\n---\n";
 const KEY_MAX_CHARS = 200;
 const MAX_UNREAD = 100;
 const chars = (value: string) => [...value].length;
@@ -193,10 +218,64 @@ function constraintOf(error: unknown): string | undefined {
   return typeof cause?.constraint === "string" ? cause.constraint : undefined;
 }
 
-const refused = (reason: string): WritePageResult => ({
-  kind: "refused",
-  reason,
-});
+const refused = (reason: string) => ({ kind: "refused" as const, reason });
+
+/** 比标题用的样子：统一全角半角、小写，去掉空白、标点和符号。 */
+const titleKey = (title: string) =>
+  title
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]/gu, "");
+
+/** 相邻两字的多重集合。 */
+function bigramsOf(text: string): Map<string, number> {
+  const letters = [...text];
+  const counts = new Map<string, number>();
+  for (let index = 0; index + 1 < letters.length; index += 1) {
+    const pair = `${letters[index]}${letters[index + 1]}`;
+    counts.set(pair, (counts.get(pair) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * 两个经验标题有多像（规格 §7「标题相似度即可」）：规范化后相等为 1，否则是相邻两字的 Dice 系数（0..1）。
+ */
+export function lessonTitleSimilarity(a: string, b: string): number {
+  const left = titleKey(a);
+  const right = titleKey(b);
+  if (!left || !right) return 0;
+  if (left === right) return 1;
+  const x = bigramsOf(left);
+  const y = bigramsOf(right);
+  let total = 0;
+  let shared = 0;
+  for (const count of x.values()) total += count;
+  for (const [pair, count] of y) {
+    total += count;
+    shared += Math.min(count, x.get(pair) ?? 0);
+  }
+  return total === 0 ? 0 : (2 * shared) / total;
+}
+
+/** 算同一条经验的标题相似度门槛。 */
+export const SAME_LESSON_SIMILARITY = 0.8;
+
+export const similarLessonTitle = (a: string, b: string) =>
+  lessonTitleSimilarity(a, b) >= SAME_LESSON_SIMILARITY;
+
+/** 经验的摘要：正文第一句（去掉标题记号），一行，最多 80 字。 */
+export function firstSentence(body: string): string {
+  const line =
+    body
+      .split("\n")
+      .map((text) =>
+        text.replace(/^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|>\s*)/, "").trim(),
+      )
+      .find((text) => text !== "" && !/^(`{3,}|~{3,}|-{3,})/.test(text)) ?? "";
+  const end = /[。！？!?]|\.(?=\s|$)/u.exec(line);
+  return oneLineSummary(end ? line.slice(0, end.index + 1) : line);
+}
 
 export function createProjectWikiStore(database: Database): ProjectWikiStore {
   const audit = (
@@ -502,7 +581,7 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
       .where(sourceWhere(personId, notebookId, sourceId));
   }
 
-  return {
+  const self: ProjectWikiStore = {
     notebookFor: (personId, projectId) =>
       inActorTenant(personId, () => bookOfProject(personId, projectId)),
 
@@ -707,7 +786,9 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
             database,
             audit(
               personId,
-              "knowledge.project_wiki_page_written",
+              role === "lesson"
+                ? "knowledge.project_lesson_noted"
+                : "knowledge.project_wiki_page_written",
               "knowledge_source",
               sourceId,
               {
@@ -782,7 +863,7 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
             );
             return { kind: "kept_person_edit", sourceId: current.id };
           }
-          const content = `${current.content.trimEnd()}\n\n${body}`;
+          const content = `${current.content.trimEnd()}${APPENDED_SEPARATOR}${body}`;
           if (chars(content) > KNOWLEDGE_SOURCE_MAX_CHARS)
             return refused(
               `接上之后超过一页最多的 ${KNOWLEDGE_SOURCE_MAX_CHARS} 个字符。`,
@@ -872,6 +953,74 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
         throw new KnowledgeConflictError();
       }),
 
+    noteLesson: (personId, input) =>
+      inActorTenant(personId, async (): Promise<NoteLessonResult> => {
+        const book = await bookOfProject(personId, input.projectId);
+        if (!book) return refused("这个项目还没有项目说明书，经验没有记下。");
+        const title = typeof input.title === "string" ? input.title.trim() : "";
+        if (!title || chars(title) > TITLE_MAX_CHARS)
+          return refused(`经验的标题要有，最多 ${TITLE_MAX_CHARS} 个字。`);
+        const body = typeof input.body === "string" ? input.body.trim() : "";
+        if (!body || chars(body) > LESSON_BODY_MAX_CHARS)
+          return refused(
+            `经验的正文要有，最多 ${LESSON_BODY_MAX_CHARS} 个字。`,
+          );
+        /** The lesson this one is the same as: the most similar title over the bar. */
+        const sameLesson = async () => {
+          let best: { page: WikiPage; score: number } | null = null;
+          for (const page of await pagesOf(personId, book.id)) {
+            if (page.provenance.role !== "lesson") continue;
+            const score = lessonTitleSimilarity(page.title, title);
+            if (score >= SAME_LESSON_SIMILARITY && score > (best?.score ?? 0))
+              best = { page, score };
+          }
+          return best?.page ?? null;
+        };
+        const note = async () => {
+          const same = await sameLesson();
+          const result = await self.writePage(personId, {
+            notebookId: book.id,
+            role: "lesson",
+            key: null,
+            title,
+            body,
+            summary: firstSentence(body),
+            cites: input.cites ?? [],
+            commit: null,
+            importance: 3,
+            onPersonEdit: "append",
+            agentId: input.agentId,
+            ...(input.runId ? { runId: input.runId } : {}),
+            ...(same
+              ? {
+                  replaceSourceId: same.sourceId,
+                  expectRevision: same.revision,
+                }
+              : {}),
+          });
+          if (result.kind === "refused") return result;
+          // Appending never keeps a person's page untouched; read either way as an update.
+          return {
+            kind:
+              same && result.sourceId === same.sourceId ? "updated" : "added",
+            sourceId: result.sourceId,
+          } as const;
+        };
+        try {
+          return await note();
+        } catch (error) {
+          if (!(error instanceof KnowledgeConflictError)) throw error;
+          // Someone saved that lesson meanwhile: read it again and note once more.
+          try {
+            return await note();
+          } catch (again) {
+            if (again instanceof KnowledgeConflictError)
+              return refused("这条经验刚被改过，没有记下，请稍后再记。");
+            throw again;
+          }
+        }
+      }),
+
     markStale: (personId, notebookId, sourceId, files) =>
       inActorTenant(personId, async () => {
         const notebook = await liveNotebook(personId, notebookId);
@@ -922,4 +1071,5 @@ export function createProjectWikiStore(database: Database): ProjectWikiStore {
         if (changed.length === 0) throw new KnowledgeNotFoundError();
       }),
   };
+  return self;
 }

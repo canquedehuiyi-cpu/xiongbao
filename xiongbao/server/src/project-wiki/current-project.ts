@@ -1,5 +1,6 @@
 import type { MachineTarget, ProjectForPrompt } from "../projects/context";
 import { pinnedProjectFor } from "../projects/pin";
+import { runAsTenant } from "../tenant/context";
 import { wikiIndexSection } from "./index-section";
 import type { ProjectWikiStore } from "./store";
 
@@ -28,13 +29,20 @@ export function currentProjectLoader(deps: {
     const machine = await deps.machineOf(botId);
     if (machine?.tenantId !== actorId) return project;
     try {
-      const entries = await deps.wiki.index(actorId, project.projectId);
+      // In the owner's own frame, whatever frame (or none) the caller runs in.
+      const entries = await runAsTenant(actorId, () =>
+        deps.wiki.index(actorId, project.projectId),
+      );
       if (entries && entries.length > 0)
         return { ...project, wiki: wikiIndexSection(entries) };
-    } catch {
+    } catch (error) {
       console.error({
         error: "project_wiki_index_read_failed",
-        context: { operation: "currentProjectLoader" },
+        context: {
+          operation: "currentProjectLoader",
+          name: error instanceof Error ? error.name : typeof error,
+          message: error instanceof Error ? error.message : String(error),
+        },
         timestamp: new Date().toISOString(),
       });
     }

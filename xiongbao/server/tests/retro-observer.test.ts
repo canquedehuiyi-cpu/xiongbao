@@ -1057,3 +1057,107 @@ describe("the observer says it was called", () => {
     expect(logs).toHaveLength(1);
   });
 });
+
+describe("project lessons after a review", () => {
+  test("project lessons run after the skill review and never fail it", async () => {
+    const order: string[] = [];
+    const lines: string[] = [];
+    const given: RetroTurn[] = [];
+    const { observe, logs } = harness({
+      logStart: (line) => lines.push(line),
+      retrospect: async (): Promise<RetroOutcome> => {
+        order.push("skill");
+        return { outcome: "saved", id: "auto-1", status: "active" };
+      },
+      projectLessons: async (turn) => {
+        order.push("lessons");
+        given.push(turn);
+        throw new Error("模型挂了");
+      },
+    });
+    const outcome = await observe(turnOf(work(20)));
+    expect(outcome).toEqual({
+      outcome: "saved",
+      id: "auto-1",
+      status: "active",
+    });
+    expect(order).toEqual(["skill", "lessons"]);
+    expect(given[0]).toMatchObject({ ownerUserId: "u1", agentId: "bot" });
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0] as string)).toMatchObject({
+      type: "retrospect",
+      outcome: "saved",
+    });
+    // The failure is logged on its own line, by name, without the turn's content.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const failed = lines
+      .map((line) => JSON.parse(line))
+      .find((line) => line.type === "project-lessons");
+    expect(failed).toMatchObject({
+      type: "project-lessons",
+      outcome: "failed",
+      runId: "r1",
+      error: "Error",
+    });
+    expect(lines.join("\n")).not.toContain("汇总表");
+  });
+
+  test("too few steps: not asked", async () => {
+    let asked = 0;
+    const { observe } = harness({
+      logStart: () => {},
+      projectLessons: async () => {
+        asked += 1;
+      },
+    });
+    // A plain chat turn of 13 steps is under the bar of 15.
+    await observe(turnOf(work(13), { kind: "chat" }));
+    expect(asked).toBe(0);
+    // A failed turn is not reviewed, and neither are its lessons.
+    await observe(turnOf(work(20), { failed: true }));
+    expect(asked).toBe(0);
+  });
+
+  test("slow lessons never hold the review back, and are given up at their own limit", async () => {
+    const lines: string[] = [];
+    let signal: AbortSignal | undefined;
+    const { observe, logs } = harness({
+      logStart: (line) => lines.push(line),
+      totalTimeoutMs: 5_000,
+      projectLessonsTimeoutMs: 20,
+      projectLessons: (_turn, abort) => {
+        signal = abort;
+        return new Promise(() => {});
+      },
+    });
+    const outcome = await observe(turnOf(work(20)));
+    expect(outcome.outcome).toBe("saved");
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0] as string).outcome).toBe("saved");
+    expect(signal?.aborted).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(signal?.aborted).toBe(true);
+    expect(lines.map((line) => JSON.parse(line)).at(-1)).toMatchObject({
+      type: "project-lessons",
+      outcome: "timeout",
+      runId: "r1",
+    });
+    // The review's own log line is still the only one, and still says saved.
+    expect(logs).toHaveLength(1);
+  });
+
+  test("lessons that come back say how many were noted", async () => {
+    const lines: string[] = [];
+    const { observe } = harness({
+      logStart: (line) => lines.push(line),
+      projectLessons: async () => ({ noted: 2 }),
+    });
+    await observe(turnOf(work(20)));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(lines.map((line) => JSON.parse(line)).at(-1)).toMatchObject({
+      type: "project-lessons",
+      outcome: "done",
+      noted: 2,
+    });
+  });
+});

@@ -203,10 +203,12 @@ describe("a coworker using its project's wiki", () => {
     expect(tools.map((tool) => tool.name)).toEqual([
       "read_project_wiki",
       "search_project_wiki",
+      "note_project_lesson",
     ]);
     expect([...PROJECT_WIKI_TOOL_NAMES]).toEqual([
       "read_project_wiki",
       "search_project_wiki",
+      "note_project_lesson",
     ]);
     const search = tools.find((tool) => tool.name === "search_project_wiki");
     const found = await asPerson(
@@ -214,6 +216,31 @@ describe("a coworker using its project's wiki", () => {
     );
     expect(isMarkedUntrusted(found, "project wiki")).toBe(true);
     expect(found).toContain("插件与授权");
+  });
+
+  test("the loader and the tools enter the owner's frame themselves", async () => {
+    // No frame at all (a background caller), or another one (a platform caller): the same answer.
+    for (const from of [
+      <T>(work: () => Promise<T>) => work(),
+      <T>(work: () => Promise<T>) => runAsTenant("platform", work),
+    ]) {
+      const told = await from(() => loader()(person)(botX));
+      expect(told?.wiki?.text).toContain("订单服务总览");
+      const tools = await from(() => toolsFor(person, botX));
+      expect(tools.map((tool) => tool.name)).toEqual([
+        ...PROJECT_WIKI_TOOL_NAMES,
+      ]);
+      const search = tools.find((tool) => tool.name === "search_project_wiki");
+      const found = await from(
+        async () => (await search?.execute({ query: "插件授权" })) ?? "",
+      );
+      expect(found).toContain("插件与授权");
+      const read = tools.find((tool) => tool.name === "read_project_wiki");
+      const page = await from(
+        async () => (await read?.execute({ page: "订单服务总览" })) ?? "",
+      );
+      expect(page).toContain("接口层、领域层、存储层。");
+    }
   });
 
   test("a colleague's run gets neither", async () => {

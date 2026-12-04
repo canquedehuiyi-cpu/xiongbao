@@ -691,6 +691,7 @@ tests/project-context.integration.test.ts
 tests/project-wiki-context.integration.test.ts
 tests/project-wiki-generate.integration.test.ts
 tests/project-wiki-index.test.ts
+tests/project-wiki-lessons.integration.test.ts
 tests/project-wiki-read-guard.test.ts
 tests/project-wiki-sanitize.test.ts
 tests/project-wiki-search.integration.test.ts
