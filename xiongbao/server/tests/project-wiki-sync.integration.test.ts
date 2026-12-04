@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +8,10 @@ import type { MiddlewareHandler } from "hono";
 import { createRunnerExecutor } from "../../runner/src/execute";
 import { createGit } from "../../runner/src/git";
 import { createRootRegistry } from "../../runner/src/roots";
+import {
+  fixtureGit,
+  gitHttpBackend,
+} from "../../runner/tests/support/git-http";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
@@ -70,21 +73,6 @@ const work = join(scratch, "work");
 let server: ReturnType<typeof Bun.serve> | undefined;
 let repoUrl = "";
 
-function fixtureGit(args: string[], cwd?: string): string {
-  const result = spawnSync(
-    "git",
-    ["-c", "user.name=测试", "-c", "user.email=t@example.test", ...args],
-    {
-      cwd,
-      encoding: "utf8",
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
-    },
-  );
-  if (result.status !== 0)
-    throw new Error(`fixture git ${args.join(" ")}: ${result.stderr}`);
-  return result.stdout.trim();
-}
-
 /** Commit `files` on `main` and push it; the new tip. */
 function push(files: Record<string, string>, message: string): string {
   for (const [path, text] of Object.entries(files)) {
@@ -95,49 +83,6 @@ function push(files: Record<string, string>, message: string): string {
   fixtureGit(["commit", "-m", message], work);
   fixtureGit(["push", "origin", "main"], work);
   return fixtureGit(["rev-parse", "HEAD"], work);
-}
-
-/** One CGI request to `git http-backend`. */
-async function backend(request: Request): Promise<Response> {
-  const url = new URL(request.url);
-  const body = new Uint8Array(await request.arrayBuffer());
-  const child = Bun.spawn(["git", "http-backend"], {
-    env: {
-      PATH: process.env.PATH ?? "",
-      GIT_PROJECT_ROOT: repos,
-      GIT_HTTP_EXPORT_ALL: "1",
-      PATH_INFO: decodeURIComponent(url.pathname),
-      QUERY_STRING: url.search.slice(1),
-      REQUEST_METHOD: request.method,
-      CONTENT_TYPE: request.headers.get("content-type") ?? "",
-      CONTENT_LENGTH: String(body.byteLength),
-      HTTP_CONTENT_ENCODING: request.headers.get("content-encoding") ?? "",
-      GIT_PROTOCOL: request.headers.get("git-protocol") ?? "",
-      REMOTE_ADDR: "127.0.0.1",
-    },
-    stdin: body,
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  const out = Buffer.from(await new Response(child.stdout).arrayBuffer());
-  await child.exited;
-  let split = out.indexOf("\r\n\r\n");
-  let gap = 4;
-  if (split < 0) {
-    split = out.indexOf("\n\n");
-    gap = 2;
-  }
-  const headers = new Headers();
-  let status = 200;
-  for (const line of out.subarray(0, split).toString("utf8").split(/\r?\n/)) {
-    const colon = line.indexOf(":");
-    if (colon < 0) continue;
-    const name = line.slice(0, colon).trim();
-    const value = line.slice(colon + 1).trim();
-    if (name.toLowerCase() === "status") status = Number.parseInt(value, 10);
-    else headers.append(name, value);
-  }
-  return new Response(out.subarray(split + gap), { status, headers });
 }
 
 // --- the person's machine, connected through the real device channel -------------------------
@@ -274,7 +219,11 @@ beforeAll(async () => {
   fixtureGit(["init", "-b", "main", work]);
   fixtureGit(["remote", "add", "origin", join(repos, "site.git")], work);
   push({ "README.md": "# 官网\n", "src/a.ts": "export const a = 1;\n" }, "一");
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: backend });
+  server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: gitHttpBackend(repos),
+  });
   repoUrl = `http://127.0.0.1:${server.port}/site.git`;
 
   await runAsTenant(person, () =>
@@ -371,8 +320,46 @@ describe("a sync reports what changed", () => {
     });
   });
 
+  /** A machine that answers a sync with `commit` and, if given, `changedPaths`. */
+  const answering = (
+    commit: string,
+    changedPaths?: unknown,
+  ): ProjectDevices => ({
+    isReachable: () => true,
+    dispatch: async <T>() =>
+      ({
+        rootRef: "fld_SSSSSSSSSSSSSSSSSSSSSS",
+        commit,
+        ...(changedPaths !== undefined ? { changedPaths } : {}),
+      }) as T,
+  });
+  /** A distinct commit id for the `n`th answer. */
+  const commitNo = (n: number) => n.toString(16).padStart(40, "0");
+
+  /** Sync once through `devices`; the change the hook was handed. */
+  async function changeOf(projectId: string, devices: ProjectDevices) {
+    const seen: SyncChange[] = [];
+    await sync(
+      projectId,
+      {
+        onSynced: async (_personId, _project, change) => {
+          seen.push(change);
+        },
+      },
+      devices,
+    );
+    expect(seen).toHaveLength(1);
+    return seen[0] as SyncChange;
+  }
+
   test("a device answer with bad paths counts as unknown", async () => {
     const project = await gitProject("bad-paths");
+    // A first sync, so every answer below is compared against a commit the server sent.
+    expect(await changeOf(project.id, answering(commitNo(1)))).toEqual({
+      fromCommit: null,
+      toCommit: commitNo(1),
+      changedPaths: null,
+    });
     const answers: unknown[] = [
       ["/etc/passwd"],
       ["src/a.ts", "../x"],
@@ -381,28 +368,45 @@ describe("a sync reports what changed", () => {
       [3],
       Array.from({ length: 5001 }, (_, at) => `f/${at}.ts`),
     ];
+    let n = 1;
     for (const changedPaths of answers) {
-      const stubbed: ProjectDevices = {
-        isReachable: () => true,
-        dispatch: async <T>() =>
-          ({
-            rootRef: "fld_SSSSSSSSSSSSSSSSSSSSSS",
-            commit: "0123456789abcdef0123456789abcdef01234567",
-            changedPaths,
-          }) as T,
-      };
-      const seen: SyncChange[] = [];
-      await sync(
-        project.id,
-        {
-          onSynced: async (_personId, _project, change) => {
-            seen.push(change);
-          },
-        },
-        stubbed,
-      );
-      expect(seen.map((change) => change.changedPaths)).toEqual([null]);
+      n += 1;
+      expect(
+        await changeOf(project.id, answering(commitNo(n), changedPaths)),
+      ).toEqual({
+        fromCommit: commitNo(n - 1),
+        toCommit: commitNo(n),
+        changedPaths: null,
+      });
     }
+    // The control: a whole list of repository paths passes through as it is.
+    n += 1;
+    expect(
+      await changeOf(
+        project.id,
+        answering(commitNo(n), ["src/a.ts", "docs/b.md"]),
+      ),
+    ).toEqual({
+      fromCommit: commitNo(n - 1),
+      toCommit: commitNo(n),
+      changedPaths: ["src/a.ts", "docs/b.md"],
+    });
+  });
+
+  test("an unchanged commit is no change, whatever the machine said", async () => {
+    const project = await gitProject("unchanged");
+    await changeOf(project.id, answering(commitNo(7)));
+    // An older runner says nothing about changed files; a re-cloned copy says null.
+    for (const device of [
+      answering(commitNo(7)),
+      answering(commitNo(7), null),
+      answering(commitNo(7), ["src/a.ts"]),
+    ])
+      expect(await changeOf(project.id, device)).toEqual({
+        fromCommit: commitNo(7),
+        toCommit: commitNo(7),
+        changedPaths: [],
+      });
   });
 
   test("a hook failure does not fail the sync", async () => {

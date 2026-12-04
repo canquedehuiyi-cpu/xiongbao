@@ -282,13 +282,17 @@ export function createProjectRoutes(
             fromCommit,
             toCommit: synced.source.commit,
             /*
-             * Only a whole list of repository paths, and only against a commit this server sent;
-             * anything else the machine said is unknown.
+             * The same commit as before is no change, whatever the machine said (an older runner
+             * answers without a list, a re-cloned copy with null). Otherwise only a whole list of
+             * repository paths, and only against a commit this server sent; anything else the
+             * machine said is unknown.
              */
             changedPaths:
               fromCommit === null
                 ? null
-                : reportedChangedPaths(report?.changedPaths),
+                : fromCommit === synced.source.commit
+                  ? []
+                  : reportedChangedPaths(report?.changedPaths),
           })
           .catch((error: unknown) => {
             console.error(
