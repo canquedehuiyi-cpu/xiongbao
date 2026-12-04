@@ -4389,12 +4389,17 @@ export function createPluginRoutes(
     actorId: string,
     agentId: string,
     decided: { appId: string; approval: SharedUseApproval },
+    /**
+     * 这份批准来自上架（成员自助安装已上架的应用）时，上架的那位管理员（`listed_by`，照上架行原样）：批准记在
+     * 他名下，轨迹的行动人仍是这次请求的人，行里另写 `listedBy`。
+     */
+    listedBy?: string,
   ) => {
     await shared.store.setApproval({
       botId: agentId,
       serverId: decided.appId,
       approval: decided.approval,
-      by: actorId,
+      by: listedBy ?? actorId,
     });
     await shared.audience.record({
       eventType: "shared_use.approved",
@@ -4405,8 +4410,37 @@ export function createPluginRoutes(
         server: decided.appId,
         audience: decided.approval.audience,
         outsideInput: decided.approval.outsideInput,
+        ...(listedBy === undefined ? {} : { listedBy }),
       },
     });
+  };
+
+  /**
+   * 管理员的决定（批准一条申请、上架一个应用）要让这位员工此刻的开放范围用得上团队账号：该记下的批准。
+   *
+   * 已有的批准（管理员或主人定的，`approvalFor` 只认仍有效的）覆盖员工此刻的开放范围（`exposureOf`）就沿用，
+   * `write` 为假；否则是旧批准与此刻开放范围的并集（`unionOf`，每一维取更宽的，从不收窄；旧的允许了外部输入
+   * 就仍允许），`write` 为真。只读不写，所以调用方可以先问完所有检查再写。在员工主人的帧里。
+   */
+  const sharedUseCovering = async (
+    shared: NonNullable<typeof sharedUse>,
+    botId: string,
+    serverId: string,
+  ): Promise<{
+    appId: string;
+    approval: SharedUseApproval;
+    write: boolean;
+  }> => {
+    const appId = await shared.store.appIdOf(serverId);
+    const existing = await shared.store.approvalFor(botId, appId);
+    const needed = exposureOf(await shared.store.botFacts(botId));
+    const kept = existing !== null && covers(existing, needed);
+    const approval = kept
+      ? existing
+      : existing
+        ? unionOf(existing, needed)
+        : needed;
+    return { appId, approval, write: !kept };
   };
 
   const grantRefList = z.array(z.string().trim().min(1).max(300)).max(2_000);
@@ -4440,7 +4474,10 @@ export function createPluginRoutes(
    * sent and no admin decided one before; an approval this deployment cannot read refuses the save
    * before anything is written. An owner's self-service install (a listed app, `enablementDecision`)
    * sets the owner's audience where the admin lets owners decide ({@link approveOwnersSharedUse}),
-   * as `/give` does. A Bot with no owner has nowhere to record either, and its calls stay refused.
+   * as `/give` does; where the admin keeps the decision, the listing was that decision, so the install
+   * records an admin's approval covering the Bot's exposure now ({@link sharedUseCovering}), in the
+   * name of whoever listed the app. A Bot with no owner has nowhere to record either, and its calls
+   * stay refused.
    *
    * On the personal edition an action turned off is asked {@link personalRevokeRefusalFor} first, as
    * `DELETE /grants` asks it (X4): a Bot the personal defaults keep whole holds every action of every
@@ -4580,6 +4617,26 @@ export function createPluginRoutes(
             { error: "这份共享使用批准这个部署读不懂，所以什么都没有改。" },
             400,
           );
+        /*
+         * 成员自助安装一个已上架、规则只让管理员决定的 Shared 应用（规格 5.6 第 4 条）：上架就是管理员同意成员的
+         * 员工用团队账号，所以照批准申请那样（`sharedUseCovering`）记成管理员的批准，范围是员工此刻的开放范围，
+         * 已有更宽的就沿用；归在上架的那位管理员名下（上架行的 `listed_by`），读不到上架行时归这次请求的人。
+         * 规则让主人决定（`any`）的仍由下面的 `approveOwnersSharedUse` 设主人的受众。未上架的应用到不了这里：
+         * `enablementDecision` 已经拒绝。在授予之前读好，写在授予之后，和管理员的保存一样。
+         */
+        const listingApproval =
+          asOwner &&
+          sharedUse &&
+          server?.accountMode === "shared" &&
+          server.ownerGrants !== "any"
+            ? {
+                decided: await sharedUseCovering(sharedUse, agentId, app),
+                listedBy:
+                  (await store.listInstallListings()).find(
+                    (listing) => listing.kind === "mcp" && listing.ref === app,
+                  )?.listedBy ?? context.var.actor.id,
+              }
+            : null;
 
         const by = actorEmail(context);
         try {
@@ -4613,7 +4670,15 @@ export function createPluginRoutes(
               agentId,
               { appId: decided.appId, approval: decided.approval },
             );
-          if (asOwner && sharedUse)
+          if (listingApproval?.decided.write && sharedUse)
+            await recordAdminSharedUse(
+              sharedUse,
+              context.var.actor.id,
+              agentId,
+              listingApproval.decided,
+              listingApproval.listedBy,
+            );
+          else if (asOwner && sharedUse && !listingApproval)
             await approveOwnersSharedUse(sharedUse.audience, sharedUse.store, {
               botId: agentId,
               serverId: app,
@@ -5302,21 +5367,11 @@ export function createPluginRoutes(
               status: 409 as const,
               reason: "shared_no_owner",
             };
-          const appId = await sharedUse.store.appIdOf(server.id);
-          const existing = await sharedUse.store.approvalFor(
+          const { appId, approval, write } = await sharedUseCovering(
+            sharedUse,
             request.botId,
-            appId,
+            server.id,
           );
-          const needed = exposureOf(
-            await sharedUse.store.botFacts(request.botId),
-          );
-          const kept = existing !== null && covers(existing, needed);
-          // 放宽从不收窄：不覆盖时写旧批准与此刻开放范围的并集（旧的允许了外部输入就仍允许）。
-          const approval = kept
-            ? existing
-            : existing
-              ? unionOf(existing, needed)
-              : needed;
           if (
             !admits(
               approval,
@@ -5330,7 +5385,7 @@ export function createPluginRoutes(
               status: 409 as const,
               reason: "shared_requester_not_admitted",
             };
-          if (!kept) sharedApproval = { appId, approval };
+          if (write) sharedApproval = { appId, approval };
         }
         for (const ref of refs) {
           const decision = await enablementDecision(
