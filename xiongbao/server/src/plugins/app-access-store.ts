@@ -85,6 +85,16 @@ export type GiveableApp = {
   account: AppAccount;
 };
 
+/** 一个应用对一个人、不针对哪一位员工的事实（`appFactsForPerson`）。 */
+export type PersonAppFacts = {
+  key: string;
+  displayName: string;
+  logo: string | null;
+  /** 只有这个人自己添加的应用：是他自己的，不归管理员管。 */
+  own: boolean;
+  facts: AppAccessFacts;
+};
+
 /** 管理员选的「谁可以给员工」，读不懂的按没选。 */
 const asOwnerGrants = (value: string | null): OwnerGrants | null =>
   value === "any" || value === "admin" ? value : null;
@@ -751,6 +761,46 @@ export function appAccessMethods(context: {
     return rows;
   }
 
+  /**
+   * 这个帧里看得见的每个应用，对这个人、不针对哪一位员工的事实（`granted` 恒为 false）：个人连接是他自己
+   * 的，团队账号连没连好照行上记的。`giveableApps` 与能力市场（`./market-routes`）都从这里读，所以「能不能
+   * 给」和市场卡片上的动作是同一份事实。`own` 是只有这个人自己添加的应用。
+   */
+  async function personFacts(input: {
+    userId: string;
+    composioConfigured: boolean;
+    /** 管理员有没有让这个人把自己的应用给自己的员工（`ownerApps`），调用方读好交进来。 */
+    mayGiveOwn: boolean;
+  }): Promise<PersonAppFacts[]> {
+    const apps = [...group(await allRows()).byKey.values()];
+    const connections = await connectionFacts(apps, input.userId);
+    return apps.map((app) => {
+      const own = connections(app);
+      return {
+        key: app.key,
+        displayName: app.title,
+        logo: app.logo,
+        own: app.own,
+        facts: {
+          provider: app.provider,
+          present: app.present,
+          composioConfigured: input.composioConfigured,
+          authScheme: app.authScheme,
+          listedConnect: app.listedConnect,
+          accountMode: app.accountMode,
+          catalogueAuth: app.entry?.auth ?? null,
+          hasCredential: app.hasCredential,
+          granted: false,
+          ownerGrants: app.ownerGrants,
+          mayGiveOwn: input.mayGiveOwn,
+          personal: own ? { usable: own.usable } : null,
+          shared: app.team ? { usable: app.team.usable } : null,
+          sharedAdmitted: null,
+        },
+      };
+    });
+  }
+
   async function describe(
     host: Host,
     apps: AppCandidate[],
@@ -1032,34 +1082,16 @@ export function appAccessMethods(context: {
       userId: string;
       composioConfigured: boolean;
     }): Promise<GiveableApp[]> {
-      const apps = [...group(await allRows()).byKey.values()];
-      const connections = await connectionFacts(apps, input.userId);
       const giveable: GiveableApp[] = [];
-      for (const app of apps) {
-        const own = connections(app);
-        const facts: AppAccessFacts = {
-          provider: app.provider,
-          present: app.present,
-          composioConfigured: input.composioConfigured,
-          authScheme: app.authScheme,
-          listedConnect: app.listedConnect,
-          accountMode: app.accountMode,
-          catalogueAuth: app.entry?.auth ?? null,
-          hasCredential: app.hasCredential,
-          granted: false,
-          ownerGrants: app.ownerGrants,
-          mayGiveOwn: true,
-          personal: own ? { usable: own.usable } : null,
-          shared: null,
-          sharedAdmitted: null,
-        };
+      for (const app of await personFacts({ ...input, mayGiveOwn: true })) {
+        const { facts } = app;
         if (unavailableReason(facts) !== null) continue;
         if (ownerGrantsOf(facts) !== "any") continue;
         const account = accountOf(facts);
-        if (account === "personal" && !own?.usable) continue;
+        if (account === "personal" && !facts.personal?.usable) continue;
         giveable.push({
           key: app.key,
-          displayName: app.title,
+          displayName: app.displayName,
           logo: app.logo,
           account,
         });
@@ -1068,6 +1100,9 @@ export function appAccessMethods(context: {
         left.displayName.localeCompare(right.displayName),
       );
     },
+
+    /** 每个应用对这个人、不针对哪一位员工的事实；见 `personFacts`。 */
+    appFactsForPerson: personFacts,
 
     /**
      * 审计轨迹里关于申请的一行（`app_access.*` 词汇），经与其他插件事件同一个脱敏写入器写。目标是

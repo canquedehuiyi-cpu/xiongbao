@@ -2,7 +2,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
 import { envName } from "../../../shared/env-name";
-import type { BotAccessCheck } from "../agents/profile-policy";
+import { type BotAccessCheck, canManageAgent } from "../agents/profile-policy";
 import type { AdminScope } from "../auth/admin-scope";
 import type { AppVariables } from "../auth/guards";
 import { requireAdmin } from "../auth/guards";
@@ -64,6 +64,7 @@ import {
   withDeploymentClients,
 } from "./deployment-clients";
 import { fieldsForPerson, keyGuideFor } from "./key-guides";
+import { mountMarketRoutes } from "./market-routes";
 import {
   authorizationUrlFor,
   type ConnectOrigin,
@@ -5409,6 +5410,17 @@ export function createPluginRoutes(
     decisionRefusal,
     carryOut: carryOutApproval,
     ...(sharedUse ? { shared: sharedUse } : {}),
+  });
+
+  // 能力市场的汇总（`GET /market`）：按当前用户算好每一项对他的分类、状态、动作。
+  mountMarketRoutes({
+    routes,
+    store,
+    requireUser,
+    canManage: canManageAgent,
+    asBotOwner,
+    composioConfigured,
+    directory: appDirectory,
   });
 
   /** 驳回：只关掉这条申请，别的什么也不改。 */

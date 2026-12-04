@@ -14,6 +14,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { ownerTenantOfBot } from "../agents/bot-owner";
+import { isSystemOwned } from "../agents/profile-policy";
 import { ALREADY_WAITING, DECLINED_BY_PERSON } from "../approvals/service";
 import {
   ApprovalAlreadyAnsweredError,
@@ -63,6 +64,7 @@ import {
   // Aliased: `credentials` is already the injected vault interface in this module, and the table and
   // the interface are two different things to reach for.
   credentials as credentialRows,
+  deploymentPackages,
   mcpServers,
   mcpTools,
   mcpUserCredentials,
@@ -7284,6 +7286,48 @@ export function createPluginStore(options: PluginStoreOptions) {
         .where(eq(agents.id, agentId))
         .limit(1);
       return row?.type;
+    },
+
+    /**
+     * 这一帧看得见、没删除的员工，按名字排序：能力市场的选员工弹窗从中挑出这个人能装的（`./market-routes`）。
+     * 只是读，谁能装哪位由路由按 `agentOwner` 与 `canManageAgent` 同一条规则挑；「是不是系统的」与员工资料
+     * 读出时同一个判断（`isSystemOwned`）。
+     */
+    async botsHere(): Promise<
+      Array<{
+        id: string;
+        name: string;
+        avatarSeed: string;
+        ownerUserId: string | null;
+        systemOwned: boolean;
+        deletedAt: null;
+      }>
+    > {
+      const rows = await database
+        .select({
+          id: agents.id,
+          name: agents.name,
+          avatarSeed: agentProfiles.avatarSeed,
+          ownerUserId: agentProfiles.ownerUserId,
+          packageId: deploymentPackages.id,
+          configuration: agents.configuration,
+        })
+        .from(agents)
+        .innerJoin(agentProfiles, eq(agentProfiles.agentId, agents.id))
+        .leftJoin(
+          deploymentPackages,
+          eq(deploymentPackages.id, agents.packageId),
+        )
+        .where(isNull(agentProfiles.deletedAt))
+        .orderBy(asc(agents.name), asc(agents.id));
+      return rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        avatarSeed: row.avatarSeed,
+        ownerUserId: row.ownerUserId,
+        systemOwned: isSystemOwned(row),
+        deletedAt: null,
+      }));
     },
 
     async agentOwner(agentId: string): Promise<string | null | undefined> {
