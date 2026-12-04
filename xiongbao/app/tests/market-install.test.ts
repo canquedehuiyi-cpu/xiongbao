@@ -16,27 +16,19 @@ afterEach(() => {
 
 type Sent = { url: string; method: string; body?: unknown };
 
-/** `refuse` 里的员工（URL 或 body 里带它的 id）得 403，其余 200。 */
+/** `refuse` 里的员工得 403，其余 200。 */
 function stub(refuse: Record<string, string> = {}) {
   const sent: Sent[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url === "/api/plugins") {
-      return Response.json({
-        servers: [
-          {
-            id: "team:gmail",
-            tools: [{ ref: "gmail/read" }, { ref: "gmail/send" }],
-          },
-          { id: "other", tools: [{ ref: "other/x" }] },
-        ],
-      });
-    }
     sent.push({ url, method, ...(body === undefined ? {} : { body }) });
-    const who = Object.keys(refuse).find(
-      (id) => url.includes(id) || JSON.stringify(body ?? "").includes(id),
-    );
+    // 员工 id 只认路径里的一段（`/for/<id>/`）、DELETE 的 agentId 查询参数、或 body 的 agentId。
+    const target =
+      /\/for\/([^/]+)\//.exec(url)?.[1] ??
+      new URL(url, "http://x").searchParams.get("agentId") ??
+      (body as { agentId?: string } | undefined)?.agentId;
+    const who = target !== undefined && target in refuse ? target : undefined;
     if (who) return Response.json({ error: refuse[who] }, { status: 403 });
     return Response.json({ ok: true });
   }) as unknown as typeof fetch;
