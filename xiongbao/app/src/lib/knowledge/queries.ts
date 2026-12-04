@@ -4,6 +4,10 @@ import {
   queryOptions,
 } from "@tanstack/react-query";
 import { client, RequestError } from "@/lib/client";
+import type {
+  ProjectWikiBook,
+  ProjectWikiProvenance,
+} from "../../../../shared/project-wiki";
 
 /**
  * A person's own knowledge bases (D08 RES1), as `/api/knowledge` answers for them: the reads, and
@@ -25,6 +29,22 @@ export type KnowledgeNotebook = {
   revision: number;
   createdAt: string;
   updatedAt: string;
+  /** A project's wiki book (项目说明书): its project, or null once the project was removed. */
+  projectId?: string | null;
+  /** Set on a project's wiki book only; an ordinary notebook has null. */
+  projectWiki?: ProjectWikiBook | null;
+};
+
+/** A notebook in the list: a project's wiki book also says how many pages and lessons it holds. */
+export type KnowledgeNotebookListing = KnowledgeNotebook & {
+  projectWikiCounts?: { pages: number; lessons: number } | null;
+};
+
+/** A folder inside a notebook. A project's wiki book has two at the top: 说明书 and 经验. */
+export type KnowledgeDirectory = {
+  id: string;
+  title: string;
+  parentId: string | null;
 };
 
 export type KnowledgeSourceSummary = {
@@ -36,6 +56,9 @@ export type KnowledgeSourceSummary = {
   chars: number;
   revision: number;
   updatedAt: string;
+  directoryId?: string | null;
+  /** Where a wiki page or lesson came from and whether it is stale; null on ordinary sources. */
+  provenance?: ProjectWikiProvenance | null;
 };
 
 export type KnowledgeSource = KnowledgeSourceSummary & { content: string };
@@ -51,6 +74,7 @@ export type KnowledgeNotebookDetail = {
   notebook: KnowledgeNotebook;
   sources: KnowledgeSourceSummary[];
   bindings: KnowledgeBinding[];
+  directories: KnowledgeDirectory[];
 };
 
 /** A notebook one Waker may read, as `GET /api/knowledge/for/:agentId` lists it. */
@@ -78,10 +102,10 @@ export function knowledgeChars(value: string): number {
 export function knowledgeNotebooksQueryOptions() {
   return queryOptions({
     queryKey: knowledgeKeys.notebooks(),
-    queryFn: async (): Promise<KnowledgeNotebook[]> =>
+    queryFn: async (): Promise<KnowledgeNotebookListing[]> =>
       // An answer without the list is treated as an empty one rather than as undefined data, which
       // TanStack Query refuses outright.
-      (await client<KnowledgeNotebook[] | undefined>(
+      (await client<KnowledgeNotebookListing[] | undefined>(
         "/api/knowledge/notebooks",
         "notebooks",
         { fallback: "读不到知识库列表。" },
@@ -105,6 +129,7 @@ export function knowledgeNotebookQueryOptions(notebookId: string) {
         notebook: body.notebook,
         sources: body.sources ?? [],
         bindings: body.bindings ?? [],
+        directories: body.directories ?? [],
       };
     },
   });
@@ -220,7 +245,7 @@ export function deleteNotebookMutationOptions(queryClient: QueryClient) {
     // Drop it from the list at once, so the screen moves off it before the refetch: otherwise its
     // open panel re-reads a notebook that is gone and flashes a 404 until the list catches up.
     onSuccess: (_result, input) => {
-      queryClient.setQueryData<KnowledgeNotebook[]>(
+      queryClient.setQueryData<KnowledgeNotebookListing[]>(
         knowledgeKeys.notebooks(),
         (notebooks) =>
           notebooks?.filter((notebook) => notebook.id !== input.notebookId),
@@ -237,6 +262,8 @@ export function addSourceMutationOptions(queryClient: QueryClient) {
       title: string;
       kind: KnowledgeSourceKind;
       content: string;
+      /** A folder of the notebook; a project wiki book's 经验 makes the source a lesson of the person's. */
+      directoryId?: string;
     }) =>
       client<KnowledgeSource>(
         `${notebookPath(input.notebookId)}/sources`,
@@ -247,6 +274,7 @@ export function addSourceMutationOptions(queryClient: QueryClient) {
             title: input.title,
             kind: input.kind,
             content: input.content,
+            ...(input.directoryId ? { directoryId: input.directoryId } : {}),
           },
           fallback: "资料没能添加。",
         },

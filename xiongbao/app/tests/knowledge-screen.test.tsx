@@ -17,6 +17,10 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { AgentProfile } from "@/lib/agents/queries";
+import type {
+  ProjectWikiBook,
+  ProjectWikiProvenance,
+} from "@/lib/project-wiki/queries";
 import { Route as KnowledgeTabRoute } from "@/routes/_authed/_app/capabilities.knowledge";
 import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
@@ -59,6 +63,8 @@ type FakeSource = {
   kind: string;
   content: string;
   revision: number;
+  directoryId?: string | null;
+  provenance?: ProjectWikiProvenance | null;
 };
 type FakeNotebook = {
   id: string;
@@ -66,6 +72,10 @@ type FakeNotebook = {
   revision: number;
   sources: FakeSource[];
   bindings: string[];
+  /** A project's wiki book: its project (null once removed), the book, and its two directories. */
+  projectId?: string | null;
+  projectWiki?: ProjectWikiBook | null;
+  directories?: { id: string; title: string; parentId: string | null }[];
 };
 
 const NOTEBOOK_ID = "11111111-1111-4111-8111-111111111111";
@@ -110,7 +120,13 @@ const HIDDEN_AGENTS = [
 
 const chars = (value: string) => [...value].length;
 
-function draw(initial: FakeNotebook[] = []) {
+function draw(
+  initial: FakeNotebook[] = [],
+  {
+    entry = "/capabilities/knowledge",
+    lessonRefusal,
+  }: { entry?: string; lessonRefusal?: string } = {},
+) {
   const state = { notebooks: initial, nextId: 0 };
   const notebookJson = (notebook: FakeNotebook) => ({
     id: notebook.id,
@@ -118,6 +134,22 @@ function draw(initial: FakeNotebook[] = []) {
     revision: notebook.revision,
     createdAt: STAMP,
     updatedAt: STAMP,
+    projectId: notebook.projectId ?? null,
+    projectWiki: notebook.projectWiki ?? null,
+  });
+  // The list counts a book's pages and lessons from their provenance, as the server does.
+  const listingJson = (notebook: FakeNotebook) => ({
+    ...notebookJson(notebook),
+    projectWikiCounts: notebook.projectWiki
+      ? {
+          pages: notebook.sources.filter(
+            (source) => source.provenance?.role === "wiki",
+          ).length,
+          lessons: notebook.sources.filter(
+            (source) => source.provenance?.role === "lesson",
+          ).length,
+        }
+      : null,
   });
   const sourceJson = (notebook: FakeNotebook, source: FakeSource) => ({
     id: source.id,
@@ -128,6 +160,8 @@ function draw(initial: FakeNotebook[] = []) {
     chars: chars(source.content),
     revision: source.revision,
     updatedAt: STAMP,
+    directoryId: source.directoryId ?? null,
+    provenance: source.provenance ?? null,
   });
   const stale = () =>
     Response.json({ error: "内容已被修改，请刷新后再保存。" }, { status: 409 });
@@ -178,7 +212,7 @@ function draw(initial: FakeNotebook[] = []) {
           { status: 201 },
         );
       }
-      return Response.json({ notebooks: state.notebooks.map(notebookJson) });
+      return Response.json({ notebooks: state.notebooks.map(listingJson) });
     }
 
     const notebook = state.notebooks.find((entry) => entry.id === notebookId);
@@ -209,6 +243,7 @@ function draw(initial: FakeNotebook[] = []) {
           accessMode: "read_only",
           updatedAt: STAMP,
         })),
+        directories: notebook.directories ?? [],
       });
     }
 
@@ -220,6 +255,14 @@ function draw(initial: FakeNotebook[] = []) {
             { error: "单个资料最多 64K 字符。" },
             { status: 413 },
           );
+        const lessons = notebook.directories?.find(
+          (directory) => directory.title === "经验",
+        );
+        const lesson =
+          lessons !== undefined && body?.directoryId === lessons.id;
+        // The server's cap on a book's lessons, in its own words.
+        if (lesson && lessonRefusal)
+          return Response.json({ error: lessonRefusal }, { status: 400 });
         state.nextId += 1;
         const source: FakeSource = {
           id: `44444444-4444-4444-8444-${String(state.nextId).padStart(12, "0")}`,
@@ -227,6 +270,11 @@ function draw(initial: FakeNotebook[] = []) {
           kind: String(body?.kind),
           content,
           revision: 1,
+          directoryId:
+            typeof body?.directoryId === "string" ? body.directoryId : null,
+          provenance: lesson
+            ? provenance({ role: "lesson", editedByPerson: true })
+            : null,
         };
         notebook.sources.push(source);
         return Response.json(
@@ -296,9 +344,7 @@ function draw(initial: FakeNotebook[] = []) {
   const root = createRootRoute({ component: () => <Outlet /> });
   const router = createRouter({
     context: {},
-    history: createMemoryHistory({
-      initialEntries: ["/capabilities/knowledge"],
-    }),
+    history: createMemoryHistory({ initialEntries: [entry] }),
     routeTree: root.addChildren([
       // `as never`, as in `assemble-install.test.tsx`: the file route is registered in the generated
       // tree under its real parent, and this only re-addresses it for one render.
@@ -317,6 +363,93 @@ function draw(initial: FakeNotebook[] = []) {
     view,
     state,
     user: userEvent.setup({ document: view.baseElement.ownerDocument }),
+  };
+}
+
+function provenance(
+  fields: Partial<ProjectWikiProvenance> = {},
+): ProjectWikiProvenance {
+  return {
+    role: "wiki",
+    key: null,
+    summary: "",
+    cites: [],
+    commit: null,
+    editedByPerson: false,
+    stale: false,
+    staleFiles: [],
+    importance: 3,
+    unread: [],
+    ...fields,
+  };
+}
+
+const WIKI_ID = "55555555-5555-4555-8555-555555555555";
+const PAGES_DIR = "66666666-6666-4666-8666-666666666666";
+const LESSONS_DIR = "77777777-7777-4777-8777-777777777777";
+const COMMIT = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+/** xiongbao's wiki book: 12 pages (one stale, one the person edited) and 8 lessons. */
+function wikiBook(overrides: Partial<FakeNotebook> = {}): FakeNotebook {
+  const page = (
+    index: number,
+    fields: Partial<ProjectWikiProvenance> = {},
+  ) => ({
+    id: `88888888-8888-4888-8888-${String(index).padStart(12, "0")}`,
+    title: index === 0 ? "总览" : index === 1 ? "插件与授权" : `第 ${index} 页`,
+    kind: "markdown",
+    content: "# 页",
+    revision: 1,
+    directoryId: PAGES_DIR,
+    provenance: provenance({
+      key: `page-${index}`,
+      commit: COMMIT,
+      cites: ["README.md"],
+      ...fields,
+    }),
+  });
+  const lesson = (
+    index: number,
+    fields: Partial<ProjectWikiProvenance> = {},
+  ) => ({
+    id: `99999999-9999-4999-8999-${String(index).padStart(12, "0")}`,
+    title: index === 0 ? "跑测试前先起本地 Postgres" : `经验 ${index}`,
+    kind: "markdown",
+    content: "记住",
+    revision: 1,
+    directoryId: LESSONS_DIR,
+    provenance: provenance({ role: "lesson", ...fields }),
+  });
+  return {
+    id: WIKI_ID,
+    title: "xiongbao · 项目说明书",
+    revision: 1,
+    bindings: [],
+    projectId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    projectWiki: {
+      repoUrl: "https://git.example.test/xiongbao.git",
+      projectName: "xiongbao",
+      commit: COMMIT,
+      state: "ready",
+    },
+    directories: [
+      { id: PAGES_DIR, title: "说明书", parentId: null },
+      { id: LESSONS_DIR, title: "经验", parentId: null },
+    ],
+    sources: [
+      page(0, {
+        cites: ["README.md", "server/src/index.ts", "app/src/main.tsx"],
+      }),
+      page(1, {
+        stale: true,
+        staleFiles: ["server/src/plugins/routes.ts"],
+        cites: ["server/src/plugins/routes.ts"],
+      }),
+      ...Array.from({ length: 10 }, (_, index) => page(index + 2)),
+      lesson(0, { editedByPerson: true }),
+      ...Array.from({ length: 7 }, (_, index) => lesson(index + 1)),
+    ],
+    ...overrides,
   };
 }
 
@@ -652,4 +785,157 @@ test("deleting a source sends the revision it was shown, and a stale delete eras
       body: { revision: 2 },
     },
   ]);
+});
+
+test("project wiki books are grouped with their badges", async () => {
+  const { view, user } = draw([notebook(), wikiBook()]);
+
+  // Their own group, apart from the person's notebooks, each in one line.
+  const books = await view.findByRole("list", { name: "项目说明书" });
+  expect(
+    within(books).getByText("更新于 a1b2c3d · 12 页 · 8 条经验"),
+  ).toBeTruthy();
+  expect(
+    within(view.getByRole("list", { name: "知识库列表" })).queryByText(
+      "xiongbao · 项目说明书",
+    ),
+  ).toBeNull();
+  expect(
+    within(books).getByRole("button", {
+      name: "更新说明书 xiongbao · 项目说明书",
+    }),
+  ).toBeTruthy();
+
+  await user.click(
+    within(books).getByRole("button", { name: "打开 xiongbao · 项目说明书" }),
+  );
+  await view.findByRole("heading", { level: 2, name: "xiongbao · 项目说明书" });
+  // The same line in the book's head, with 更新说明书 beside it.
+  expect(view.getAllByText("更新于 a1b2c3d · 12 页 · 8 条经验")).toHaveLength(
+    2,
+  );
+  expect(view.getByRole("heading", { level: 2, name: "说明书" })).toBeTruthy();
+  expect(view.getByRole("heading", { level: 2, name: "经验" })).toBeTruthy();
+
+  const pages = view.getByRole("list", { name: "说明书的页" });
+  const lessons = view.getByRole("list", { name: "经验" });
+  expect(
+    within(pages).getAllByText(/^(总览|插件与授权|第 \d+ 页)$/),
+  ).toHaveLength(12);
+  expect(within(lessons).getAllByText(/^(跑测试前|经验 )/)).toHaveLength(8);
+
+  const stale = within(pages)
+    .getByText("插件与授权")
+    .closest("[data-slot=item]") as HTMLElement;
+  expect(within(stale).getByText("可能过时")).toBeTruthy();
+  expect(within(pages).getAllByText("可能过时")).toHaveLength(1);
+  const edited = within(lessons)
+    .getByText("跑测试前先起本地 Postgres")
+    .closest("[data-slot=item]") as HTMLElement;
+  expect(within(edited).getByText("你改过")).toBeTruthy();
+  expect(within(lessons).getAllByText("你改过")).toHaveLength(1);
+
+  // 出处 is the paths as text, shown on asking.
+  const overview = within(pages)
+    .getByText("总览")
+    .closest("[data-slot=item]") as HTMLElement;
+  const cites = within(overview).getByRole("button", { name: "出处 3 个文件" });
+  expect(view.queryByRole("list", { name: "总览 的出处" })).toBeNull();
+  await user.click(cites);
+  const paths = view.getByRole("list", { name: "总览 的出处" });
+  expect(
+    within(paths)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual(["README.md", "server/src/index.ts", "app/src/main.tsx"]);
+  expect(within(paths).queryByRole("link")).toBeNull();
+
+  // Editing stays the source editor every notebook has.
+  await user.click(within(overview).getByRole("button", { name: "编辑 总览" }));
+  expect(await view.findByRole("form", { name: "编辑资料 总览" })).toBeTruthy();
+});
+
+test("removed project books are listed apart", async () => {
+  const { view } = draw([
+    wikiBook(),
+    wikiBook({
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      title: "旧官网 · 项目说明书",
+      projectId: null,
+      projectWiki: {
+        repoUrl: "https://git.example.test/site.git",
+        projectName: "旧官网",
+        commit: COMMIT,
+        state: "incomplete",
+      },
+    }),
+  ]);
+
+  const removed = await view.findByRole("list", { name: "已移除的项目" });
+  expect(within(removed).getByText("旧官网 · 项目说明书")).toBeTruthy();
+  expect(within(removed).getByText("未完成")).toBeTruthy();
+  expect(
+    within(removed).queryByRole("button", { name: /更新说明书/ }),
+  ).toBeNull();
+  const live = view.getByRole("list", { name: "项目说明书" });
+  expect(within(live).queryByText("旧官网 · 项目说明书")).toBeNull();
+  expect(within(live).getByRole("button", { name: /更新说明书/ })).toBeTruthy();
+});
+
+test("a link with ?notebook= opens that book", async () => {
+  const { view } = draw([notebook(), wikiBook()], {
+    entry: `/capabilities/knowledge?notebook=${WIKI_ID}`,
+  });
+  await view.findByRole("heading", { level: 2, name: "xiongbao · 项目说明书" });
+  expect(
+    view.queryByRole("heading", { level: 2, name: "产品手册" }),
+  ).toBeNull();
+});
+
+test("记一条经验 writes into the book's 经验 directory", async () => {
+  const { view, user } = draw([wikiBook({ sources: [] })], {
+    entry: `/capabilities/knowledge?notebook=${WIKI_ID}`,
+  });
+  await view.findByText("还没有经验。");
+  // A wiki book has no general 添加资料 form; a lesson is written from its own button.
+  expect(view.queryByRole("form", { name: "添加资料" })).toBeNull();
+  await user.click(view.getByRole("button", { name: "记一条经验" }));
+  const form = within(view.getByRole("form", { name: "记一条经验" }));
+  await user.type(form.getByLabelText("标题"), "迁移别手改");
+  fireEvent.change(form.getByLabelText("内容"), {
+    target: { value: "改 schema 后跑生成命令。" },
+  });
+  await user.click(form.getByRole("button", { name: "记下这条经验" }));
+
+  const lessons = await view.findByRole("list", { name: "经验" });
+  expect(await within(lessons).findByText("迁移别手改")).toBeTruthy();
+  expect(within(lessons).getByText("你改过")).toBeTruthy();
+  expect(writes()).toEqual([
+    {
+      method: "POST",
+      path: `/api/knowledge/notebooks/${WIKI_ID}/sources`,
+      body: {
+        title: "迁移别手改",
+        kind: "markdown",
+        content: "改 schema 后跑生成命令。",
+        directoryId: LESSONS_DIR,
+      },
+    },
+  ]);
+  expect(view.queryByRole("form", { name: "记一条经验" })).toBeNull();
+});
+
+test("a lesson past the book's cap is refused with the server's sentence", async () => {
+  const { view, user } = draw([wikiBook()], {
+    entry: `/capabilities/knowledge?notebook=${WIKI_ID}`,
+    lessonRefusal: "经验最多 200 条。删掉几条再记。",
+  });
+  await user.click(await view.findByRole("button", { name: "记一条经验" }));
+  const form = within(view.getByRole("form", { name: "记一条经验" }));
+  await user.type(form.getByLabelText("标题"), "又一条");
+  fireEvent.change(form.getByLabelText("内容"), { target: { value: "x" } });
+  await user.click(form.getByRole("button", { name: "记下这条经验" }));
+  expect((await form.findByRole("alert")).textContent).toBe(
+    "经验最多 200 条。删掉几条再记。",
+  );
 });

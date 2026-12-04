@@ -771,22 +771,30 @@ export function createProjectWikiRunner(
     const active = await deps.jobs.active(personId, book.id);
     const job = active ?? (await deps.jobs.latest(personId, book.id));
     const wiki = wikiPages(pages).length;
+    // A running job whose process went away is not running: start() takes it back, so the person
+    // is offered to generate (nothing written yet) or to update (an unfinished book).
+    const gone =
+      active?.status === "running" && !held.has(active.id) && lapsed(active);
     return {
       ...none,
       notebookId: book.id,
-      state: active
-        ? active.status === "running"
-          ? "running"
-          : "queued"
-        : job || wiki > 0
-          ? book.book.state
-          : "none",
+      state: gone
+        ? wiki > 0
+          ? "incomplete"
+          : "none"
+        : active
+          ? active.status === "running"
+            ? "running"
+            : "queued"
+          : job || wiki > 0
+            ? book.book.state
+            : "none",
       commit: book.book.commit,
       pages: wiki,
       lessons: pages.length - wiki,
       written: writtenIn(job?.plan ?? null),
       planned: job?.plan?.pages.length ?? 0,
-      waitingForDevice: active?.waitingForDevice ?? false,
+      waitingForDevice: !gone && (active?.waitingForDevice ?? false),
       agentId: job?.agentId ?? null,
     };
   }

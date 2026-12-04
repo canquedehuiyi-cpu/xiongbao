@@ -947,6 +947,7 @@ function notebookDetail(id: string): KnowledgeNotebookDetail | undefined {
         updatedAt: at(70),
       },
     ],
+    directories: [],
   };
 }
 

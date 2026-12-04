@@ -108,6 +108,11 @@ export type KnowledgeSourceSummary = {
   provenance: ProjectWikiProvenance | null;
 };
 export type KnowledgeSource = KnowledgeSourceSummary & { content: string };
+export type KnowledgeDirectory = {
+  id: string;
+  title: string;
+  parentId: string | null;
+};
 export type KnowledgeBinding = {
   agentId: string;
   notebookId: string;
@@ -558,7 +563,24 @@ export function createKnowledgeStore(database: Database) {
           ),
         )
         .orderBy(asc(knowledgeBindings.agentId));
-      return { notebook, sources, bindings };
+      // A project book's sources sit in its 说明书 and 经验 directories; the screen groups them by
+      // these and writes a person's lesson into the 经验 one.
+      const directories: KnowledgeDirectory[] = await database
+        .select({
+          id: knowledgeDirectories.id,
+          title: knowledgeDirectories.title,
+          parentId: knowledgeDirectories.parentId,
+        })
+        .from(knowledgeDirectories)
+        .where(
+          and(
+            eq(knowledgeDirectories.notebookId, notebookId),
+            eq(knowledgeDirectories.tenantId, actorId),
+            eq(knowledgeDirectories.ownerUserId, actorId),
+          ),
+        )
+        .orderBy(asc(knowledgeDirectories.title));
+      return { notebook, sources, bindings, directories };
     },
 
     /** Rename with optimistic concurrency: a stale `revision` is a 409, never a silent overwrite. */

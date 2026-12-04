@@ -1,10 +1,18 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ProjectsSection } from "@/components/resources/projects-section";
 import type { RegisteredDevice } from "@/lib/devices/queries";
+import type { ProjectWikiStatus } from "@/lib/project-wiki/queries";
 import type { Project } from "@/lib/projects/queries";
 import { settleReactWork } from "./settle-react-work";
 
@@ -90,7 +98,31 @@ const siteRepo = project({
   },
 });
 
-function serve(byDevice: Record<string, Project[]>) {
+/** A project's wiki status as `/api/project-wiki` answers it; nothing written yet unless overridden. */
+const wikiStatus = (
+  fields: Partial<ProjectWikiStatus> = {},
+): ProjectWikiStatus => ({
+  projectId: project({}).id,
+  notebookId: null,
+  state: "none",
+  commit: null,
+  pages: 0,
+  lessons: 0,
+  written: 0,
+  planned: 0,
+  waitingForDevice: false,
+  agentId: null,
+  ...fields,
+});
+
+/**
+ * `byDevice` is what `/api/projects` lists; `wiki` is each project's wiki status, and a project left
+ * out of it answers 404, as a XiongBao Work without the wiki routes does.
+ */
+function serve(
+  byDevice: Record<string, Project[]>,
+  wiki: Record<string, ProjectWikiStatus> = {},
+) {
   const stored = { ...byDevice };
   globalThis.fetch = (async (
     input: string | URL | Request,
@@ -113,6 +145,32 @@ function serve(byDevice: Record<string, Project[]>) {
       const device = new URL(path, "http://x").searchParams.get("device") ?? "";
       return Response.json({ projects: stored[device] ?? [] });
     }
+    const wikiPath = path.match(
+      /^\/api\/project-wiki\/projects\/([^/]+)(\/writers|\/run)?$/,
+    );
+    if (wikiPath) {
+      const [, projectId = "", action] = wikiPath;
+      const status = wiki[projectId];
+      if (!status)
+        return Response.json({ error: "Not found" }, { status: 404 });
+      if (action === "/writers")
+        return Response.json({
+          agents: [
+            { id: "bot-x", name: "后端工程师" },
+            { id: "bot-y", name: "设计师" },
+          ],
+          defaultAgentId: "bot-y",
+        });
+      if (action === "/run" && method === "POST") {
+        wiki[projectId] = {
+          ...status,
+          state: "running",
+          agentId: body.agentId,
+        };
+        return Response.json({ status: wiki[projectId] }, { status: 202 });
+      }
+      return Response.json({ status });
+    }
     if (path === "/api/projects/branches")
       return Response.json({ branches: ["main", "release/1.0"] });
     if (path === "/api/projects" && method === "POST") {
@@ -134,13 +192,26 @@ function draw() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  // A router around it for 在知识库里打开, which links to the knowledge screen with the book chosen.
+  const root = createRootRoute({ component: ProjectsSection });
+  const knowledge = createRoute({
+    getParentRoute: () => root,
+    path: "/capabilities/knowledge",
+    component: () => null,
+  });
+  const router = createRouter({
+    context: {},
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+    routeTree: root.addChildren([knowledge]),
+  });
   const view = render(
     <QueryClientProvider client={queryClient}>
-      <ProjectsSection />
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
   return {
     view,
+    router,
     user: userEvent.setup({ document: view.container.ownerDocument }),
   };
 }
@@ -325,4 +396,101 @@ test("acceptance 5: every label and button on the zone is Chinese", async () => 
     // A product name (Git) or a value the person typed may be Latin; the words around it are not.
     expect(text).toMatch(/[一-鿿]/);
   }
+});
+
+test("a project without a wiki offers to generate", async () => {
+  const contracts = project({});
+  serve({ [study.id]: [contracts] }, { [contracts.id]: wikiStatus() });
+  const { view, user } = draw();
+  await user.click(await view.findByRole("button", { name: "生成说明书" }));
+  const dialog = within(await view.findByRole("dialog"));
+  expect(dialog.getByText("生成说明书")).toBeTruthy();
+  // The Bot that works in this project on the machine is picked already.
+  const designer = (await dialog.findByLabelText("设计师")) as HTMLInputElement;
+  expect(designer.checked).toBeTrue();
+  expect(
+    (dialog.getByLabelText("后端工程师") as HTMLInputElement).checked,
+  ).toBeFalse();
+  await user.click(dialog.getByRole("button", { name: "开始生成" }));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(writes()[0]).toEqual({
+    method: "POST",
+    path: `/api/project-wiki/projects/${contracts.id}/run`,
+    body: { agentId: "bot-y" },
+  });
+  // Closed, and the line under the project says it has started.
+  await waitFor(() => expect(view.queryByRole("dialog")).toBeNull());
+  expect(await view.findByText("生成中……")).toBeTruthy();
+});
+
+test("a running wiki shows progress and waits for the device", async () => {
+  const contracts = project({});
+  serve(
+    { [study.id]: [contracts] },
+    {
+      [contracts.id]: wikiStatus({
+        notebookId: "66666666-6666-4666-8666-666666666666",
+        state: "running",
+        written: 5,
+        planned: 12,
+        pages: 5,
+        waitingForDevice: true,
+      }),
+    },
+  );
+  const { view } = draw();
+  expect(
+    await view.findByText("生成中…… 已写 5/12 页，等设备上线后继续"),
+  ).toBeTruthy();
+  // Nothing to start while it runs.
+  expect(view.queryByRole("button", { name: "生成说明书" })).toBeNull();
+  expect(view.queryByRole("button", { name: "更新说明书" })).toBeNull();
+});
+
+test("a ready wiki links to the knowledge base", async () => {
+  const contracts = project({});
+  const notebookId = "66666666-6666-4666-8666-666666666666";
+  serve(
+    { [study.id]: [contracts] },
+    {
+      [contracts.id]: wikiStatus({
+        notebookId,
+        state: "ready",
+        commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        pages: 12,
+        lessons: 8,
+        written: 12,
+        planned: 12,
+      }),
+    },
+  );
+  const { view, user, router } = draw();
+  expect(
+    await view.findByText("说明书：已生成，12 页，对应提交 a1b2c3d"),
+  ).toBeTruthy();
+  expect(view.getByRole("button", { name: "更新说明书" })).toBeTruthy();
+  // A router link, drawn as a button like the app's other linked buttons.
+  const open = view.getByRole("button", { name: "在知识库里打开" });
+  expect(open.getAttribute("href")).toBe(
+    `/capabilities/knowledge?notebook=${notebookId}`,
+  );
+  await user.click(open);
+  await waitFor(() =>
+    expect(router.state.location.pathname).toBe("/capabilities/knowledge"),
+  );
+  expect(router.state.location.search).toEqual({ notebook: notebookId });
+});
+
+test("without the wiki (a XiongBao Work off device mode) a project shows no wiki line", async () => {
+  serve({ [study.id]: [project({})] });
+  const { view } = draw();
+  await view.findByText("合同审阅");
+  await waitFor(() =>
+    expect(
+      calls.some((call) => call.path.startsWith("/api/project-wiki/")),
+    ).toBeTrue(),
+  );
+  await settleReactWork();
+  expect(view.queryByRole("button", { name: "生成说明书" })).toBeNull();
+  expect(view.queryByRole("alert")).toBeNull();
 });

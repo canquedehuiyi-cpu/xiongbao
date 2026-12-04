@@ -363,6 +363,18 @@ describe("project wiki foundations", () => {
         directoryId: sameName,
       });
       expect(plain.provenance).toBeNull();
+      // The screen finds the lessons directory to write into from the book itself.
+      const { directories } = await store.getNotebook(person, wikiBook);
+      expect(
+        directories
+          .map(({ id, title, parentId }) => ({ id, title, parentId }))
+          .sort((a, b) => a.title.localeCompare(b.title)),
+      ).toEqual(
+        [
+          { id: lessons, title: "经验", parentId: null },
+          { id: pages, title: "说明书", parentId: null },
+        ].sort((a, b) => a.title.localeCompare(b.title)),
+      );
     });
   });
 

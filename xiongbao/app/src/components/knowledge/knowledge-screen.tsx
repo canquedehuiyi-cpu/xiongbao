@@ -1,4 +1,4 @@
-import { IconBook, IconPlus, IconTrash } from "@tabler/icons-react";
+import { IconBook, IconBook2, IconPlus, IconTrash } from "@tabler/icons-react";
 import {
   useMutation,
   useQueries,
@@ -7,6 +7,8 @@ import {
 } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
 import { PageSection } from "@/components/layout/page-shell";
+import { RunWikiDialog } from "@/components/project-wiki/run-wiki-dialog";
+import { wikiBookSummary } from "@/components/project-wiki/wiki-status";
 import {
   ResourceCard,
   textMatch,
@@ -18,6 +20,7 @@ import {
   TabEmpty,
   TabHeader,
   TabSearch,
+  Tag,
 } from "@/components/resources/resource-kit";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -27,6 +30,7 @@ import {
   ItemActions,
   ItemContent,
   ItemDescription,
+  ItemFooter,
   ItemGroup,
   ItemTitle,
 } from "@/components/ui/item";
@@ -40,7 +44,9 @@ import {
   isKnowledgeConflict,
   KNOWLEDGE_CONFLICT_MESSAGE,
   KNOWLEDGE_SOURCE_MAX_CHARS,
+  type KnowledgeNotebook,
   type KnowledgeNotebookDetail,
+  type KnowledgeNotebookListing,
   type KnowledgeSource,
   type KnowledgeSourceKind,
   type KnowledgeSourceSummary,
@@ -53,6 +59,7 @@ import {
   setKnowledgeBindingMutationOptions,
   updateSourceMutationOptions,
 } from "@/lib/knowledge/queries";
+import { PROJECT_WIKI_DIRECTORY } from "@xiongbao/shared/project-wiki";
 
 const KIND_LABELS: Record<string, string> = {
   markdown: "Markdown",
@@ -72,37 +79,63 @@ const KIND_LABELS: Record<string, string> = {
  * the list endpoint carries no bindings. One base's detail failing says so on that card; the list
  * failing is the tab's alert, with a retry.
  *
+ * A project's wiki book (项目说明书) is listed apart, under 项目说明书, or under 已移除的项目 once its
+ * project is gone (it stays, with the person's edits and lessons, but can no longer be updated). Open,
+ * it lists its pages under 说明书 and its lessons under 经验, marked 可能过时 / 你改过, each with the
+ * files it was written from; 记一条经验 adds a lesson of the person's own. `?notebook=` opens a book
+ * directly (the projects page's 在知识库里打开).
+ *
  * Every edit carries the revision it was drawn from. When the server answers 409 somebody else
  * (another tab, another device) wrote first: the screen says so, re-reads, and redraws the editors
  * from the fresh copy — it never retries the stale write over the newer one.
  */
 export function KnowledgeScreen({
+  notebook: asked,
   query,
   onQuery,
 }: {
+  /** The notebook to open first, from `?notebook=` (the projects page's 在知识库里打开). */
+  notebook?: string;
   query: string;
   onQuery: (value: string) => void;
 }) {
   const notebooks = useQuery(knowledgeNotebooksQueryOptions());
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(asked ?? null);
   const [conflict, setConflict] = useState(false);
+  const [wikiProject, setWikiProject] = useState<string | null>(null);
 
   const rows = notebooks.data ?? [];
+  // Each own notebook's detail, for its grant count; a wiki book's card says other things.
   const details = useQueries({
-    queries: rows.map((notebook) => knowledgeNotebookQueryOptions(notebook.id)),
+    queries: rows.map((notebook) => ({
+      ...knowledgeNotebookQueryOptions(notebook.id),
+      enabled: !notebook.projectWiki,
+    })),
   });
-  const visible = rows
-    .map((notebook, index) => ({ notebook, index }))
-    .filter(({ notebook }) => textMatch(query, notebook.title));
+  const indexed = rows.map((notebook, index) => ({ notebook, index }));
+  const visible = indexed.filter(
+    ({ notebook }) => !notebook.projectWiki && textMatch(query, notebook.title),
+  );
+  // A project's wiki book is kept apart from the person's own notebooks, and once its project is
+  // removed it moves under 已移除的项目, where it can no longer be updated.
+  const books = indexed.filter(({ notebook }) => notebook.projectWiki);
+  const liveBooks = books.filter(({ notebook }) => notebook.projectId);
+  const removedBooks = books.filter(({ notebook }) => !notebook.projectId);
+  const ownCount = rows.length - books.length;
   // The chosen notebook while it still exists, otherwise the first one: a deleted notebook must not
   // leave the screen pointing at nothing.
   const current =
-    rows.find((notebook) => notebook.id === selected)?.id ?? rows[0]?.id;
+    rows.find((notebook) => notebook.id === selected)?.id ??
+    (rows.find((notebook) => !notebook.projectWiki) ?? rows[0])?.id;
 
   const feedback = {
     conflict,
     onConflict: () => setConflict(true),
     clearConflict: () => setConflict(false),
+  };
+  const open = (notebookId: string) => {
+    setConflict(false);
+    setSelected(notebookId);
   };
 
   const boundSentence = (index: number): string => {
@@ -113,6 +146,80 @@ export function KnowledgeScreen({
       detail.data.bindings.map((binding) => binding.agentId),
     ).size;
     return count > 0 ? `已授权 ${count} 位员工` : "尚未授权任何员工";
+  };
+
+  const openButton = (notebook: KnowledgeNotebook) => {
+    const isOpen = notebook.id === current;
+    return (
+      <Button
+        aria-label={isOpen ? undefined : `打开 ${notebook.title}`}
+        aria-pressed={isOpen}
+        onClick={() => open(notebook.id)}
+        size="sm"
+        variant={isOpen ? "secondary" : "ghost"}
+      >
+        {isOpen ? "正在查看" : "打开"}
+      </Button>
+    );
+  };
+
+  const bookCards = (
+    entries: { notebook: KnowledgeNotebookListing }[],
+    label: string,
+  ) => (
+    <CardGrid className="mt-3" label={label}>
+      {entries.map(({ notebook }) => (
+        <ResourceCard
+          actions={
+            <span className="flex flex-col items-end gap-1">
+              {openButton(notebook)}
+              {notebook.projectId ? (
+                <Button
+                  aria-label={`更新说明书 ${notebook.title}`}
+                  onClick={() => setWikiProject(notebook.projectId ?? null)}
+                  size="sm"
+                  variant="outline"
+                >
+                  更新说明书
+                </Button>
+              ) : null}
+            </span>
+          }
+          description={wikiBookSummary({
+            commit: notebook.projectWiki?.commit ?? null,
+            pages: notebook.projectWikiCounts?.pages ?? 0,
+            lessons: notebook.projectWikiCounts?.lessons ?? 0,
+          })}
+          key={notebook.id}
+          media={
+            <span className="flex size-[32px] items-center justify-center rounded-md bg-muted">
+              <IconBook2 className="size-4" />
+            </span>
+          }
+          title={
+            <>
+              {notebook.title}
+              {notebook.projectWiki?.state === "incomplete" ? (
+                <Tag tone="warning">未完成</Tag>
+              ) : null}
+            </>
+          }
+        />
+      ))}
+    </CardGrid>
+  );
+  const bookGroup = (
+    entries: { notebook: KnowledgeNotebookListing }[],
+    label: string,
+  ) => {
+    const shown = entries.filter(({ notebook }) =>
+      textMatch(query, notebook.title),
+    );
+    return shown.length === 0 ? (
+      <NoMatch onClear={() => onQuery("")} title="没有匹配的说明书" />
+    ) : (
+      bookCards(shown, label)
+    );
   };
 
   return (
@@ -142,7 +249,7 @@ export function KnowledgeScreen({
           query={notebooks}
           skeleton={<Skeleton className="mt-3 h-14" />}
         >
-          {rows.length === 0 ? (
+          {ownCount === 0 ? (
             <TabEmpty
               description="先在上面起个名字，新建一个知识库，再授权给员工。"
               title="还没有知识库"
@@ -151,42 +258,58 @@ export function KnowledgeScreen({
             <NoMatch onClear={() => onQuery("")} title="没有匹配的知识库" />
           ) : (
             <CardGrid className="mt-3" label="知识库列表">
-              {visible.map(({ notebook, index }) => {
-                const open = notebook.id === current;
-                return (
-                  <ResourceCard
-                    actions={
-                      <Button
-                        aria-label={open ? undefined : `打开 ${notebook.title}`}
-                        aria-pressed={open}
-                        onClick={() => {
-                          setConflict(false);
-                          setSelected(notebook.id);
-                        }}
-                        size="sm"
-                        variant={open ? "secondary" : "ghost"}
-                      >
-                        {open ? "正在查看" : "打开"}
-                      </Button>
-                    }
-                    key={notebook.id}
-                    media={
-                      <span className="flex size-[32px] items-center justify-center rounded-md bg-muted">
-                        <IconBook className="size-4" />
-                      </span>
-                    }
-                    meta={boundSentence(index)}
-                    title={notebook.title}
-                  />
-                );
-              })}
+              {visible.map(({ notebook, index }) => (
+                <ResourceCard
+                  actions={openButton(notebook)}
+                  key={notebook.id}
+                  media={
+                    <span className="flex size-[32px] items-center justify-center rounded-md bg-muted">
+                      <IconBook className="size-4" />
+                    </span>
+                  }
+                  meta={boundSentence(index)}
+                  title={notebook.title}
+                />
+              ))}
             </CardGrid>
           )}
         </QueryState>
       </PageSection>
 
+      {liveBooks.length > 0 ? (
+        <PageSection
+          description="员工读项目代码写下的说明书，和干活时记下的经验。你可以改也可以删，改过的页下次更新不会被覆盖。"
+          title="项目说明书"
+        >
+          {bookGroup(liveBooks, "项目说明书")}
+        </PageSection>
+      ) : null}
+      {removedBooks.length > 0 ? (
+        <PageSection
+          description="项目删掉后，它的说明书和经验还留在这里。再添加同一个仓库，会接着用这一本。"
+          title="已移除的项目"
+        >
+          {bookGroup(removedBooks, "已移除的项目")}
+        </PageSection>
+      ) : null}
+
       {current ? (
-        <NotebookPanel feedback={feedback} notebookId={current} />
+        <NotebookPanel
+          feedback={feedback}
+          notebookId={current}
+          onUpdateWiki={setWikiProject}
+        />
+      ) : null}
+
+      {wikiProject ? (
+        <RunWikiDialog
+          mode="update"
+          onOpenChange={(next) => {
+            if (!next) setWikiProject(null);
+          }}
+          open
+          projectId={wikiProject}
+        />
       ) : null}
     </>
   );
@@ -252,9 +375,12 @@ function CreateNotebookForm({
 function NotebookPanel({
   feedback,
   notebookId,
+  onUpdateWiki,
 }: {
   feedback: Feedback;
   notebookId: string;
+  /** 更新说明书 on an open project wiki book: the book's project. */
+  onUpdateWiki: (projectId: string) => void;
 }) {
   const detail = useQuery(knowledgeNotebookQueryOptions(notebookId));
 
@@ -267,10 +393,41 @@ function NotebookPanel({
     );
   }
   const { notebook } = detail.data;
+  const book = notebook.projectWiki;
+  const projectId = notebook.projectId;
 
   return (
     <>
-      <PageSection title={notebook.title}>
+      <PageSection
+        action={
+          book && projectId ? (
+            <Button
+              onClick={() => onUpdateWiki(projectId)}
+              size="sm"
+              variant="outline"
+            >
+              更新说明书
+            </Button>
+          ) : undefined
+        }
+        description={
+          book ? (
+            <>
+              {wikiBookSummary({
+                commit: book.commit,
+                ...wikiCounts(detail.data),
+              })}
+              {book.state === "incomplete" ? (
+                <>
+                  {" "}
+                  <Tag tone="warning">未完成</Tag>
+                </>
+              ) : null}
+            </>
+          ) : undefined
+        }
+        title={notebook.title}
+      >
         {/* Keyed by revision: after a refresh the form starts again from what the server holds. */}
         <NotebookSettings
           detail={detail.data}
@@ -278,7 +435,11 @@ function NotebookPanel({
           key={`${notebook.id}:${notebook.revision}`}
         />
       </PageSection>
-      <SourcesSection detail={detail.data} feedback={feedback} />
+      {book ? (
+        <WikiPagesSection detail={detail.data} feedback={feedback} />
+      ) : (
+        <SourcesSection detail={detail.data} feedback={feedback} />
+      )}
       <AuthorizeFieldset detail={detail.data} />
     </>
   );
@@ -405,18 +566,8 @@ function SourcesSection({
   detail: KnowledgeNotebookDetail;
   feedback: Feedback;
 }) {
-  const queryClient = useQueryClient();
-  // A stale delete is the same conflict a stale edit is: said once at the top, with the refetch the
-  // write settles with already showing the newer copy.
-  const remove = useMutation({
-    ...removeSourceMutationOptions(queryClient),
-    onError: (error: Error) => {
-      if (isKnowledgeConflict(error)) feedback.onConflict();
-    },
-  });
-  const [editing, setEditing] = useState<string | null>(null);
+  const rows = useSourceRows(detail, feedback);
   const { notebook, sources } = detail;
-  const editingSource = sources.find((source) => source.id === editing);
 
   return (
     <PageSection
@@ -439,60 +590,267 @@ function SourcesSection({
                 </ItemDescription>
               </ItemContent>
               <ItemActions>
-                <Button
-                  aria-label={`编辑 ${source.title}`}
-                  onClick={() => {
-                    feedback.clearConflict();
-                    setEditing(source.id);
-                  }}
-                  size="sm"
-                  variant="outline"
-                >
-                  编辑
-                </Button>
-                <Button
-                  aria-label={`删除 ${source.title}`}
-                  disabled={
-                    remove.isPending && remove.variables?.sourceId === source.id
-                  }
-                  onClick={() => {
-                    feedback.clearConflict();
-                    if (editing === source.id) setEditing(null);
-                    remove.mutate({
-                      notebookId: notebook.id,
-                      sourceId: source.id,
-                      // What this row shows, so a newer copy saved elsewhere is refused (409), not erased.
-                      revision: source.revision,
-                    });
-                  }}
-                  size="sm"
-                  variant="ghost"
-                >
-                  删除
-                </Button>
+                <SourceRowActions rows={rows} source={source} />
               </ItemActions>
             </Item>
           ))}
         </ItemGroup>
       )}
-      {remove.error && !isKnowledgeConflict(remove.error) ? (
+      <SourceRowsFooter feedback={feedback} rows={rows} sources={sources} />
+
+      <AddSourceForm feedback={feedback} notebookId={notebook.id} />
+    </PageSection>
+  );
+}
+
+/**
+ * Editing and deleting the sources a section lists: which one is open in the editor, and the delete
+ * in flight. Shared by 资料 and by a project wiki book's 说明书 and 经验.
+ */
+function useSourceRows(detail: KnowledgeNotebookDetail, feedback: Feedback) {
+  const queryClient = useQueryClient();
+  // A stale delete is the same conflict a stale edit is: said once at the top, with the refetch the
+  // write settles with already showing the newer copy.
+  const remove = useMutation({
+    ...removeSourceMutationOptions(queryClient),
+    onError: (error: Error) => {
+      if (isKnowledgeConflict(error)) feedback.onConflict();
+    },
+  });
+  const [editing, setEditing] = useState<string | null>(null);
+  return {
+    editing,
+    edit: (sourceId: string) => {
+      feedback.clearConflict();
+      setEditing(sourceId);
+    },
+    closeEditor: () => setEditing(null),
+    remove,
+    removeSource: (source: KnowledgeSourceSummary) => {
+      feedback.clearConflict();
+      if (editing === source.id) setEditing(null);
+      remove.mutate({
+        notebookId: detail.notebook.id,
+        sourceId: source.id,
+        // What this row shows, so a newer copy saved elsewhere is refused (409), not erased.
+        revision: source.revision,
+      });
+    },
+  };
+}
+
+type SourceRows = ReturnType<typeof useSourceRows>;
+
+function SourceRowActions({
+  rows,
+  source,
+}: {
+  rows: SourceRows;
+  source: KnowledgeSourceSummary;
+}) {
+  return (
+    <>
+      <Button
+        aria-label={`编辑 ${source.title}`}
+        onClick={() => rows.edit(source.id)}
+        size="sm"
+        variant="outline"
+      >
+        编辑
+      </Button>
+      <Button
+        aria-label={`删除 ${source.title}`}
+        disabled={
+          rows.remove.isPending && rows.remove.variables?.sourceId === source.id
+        }
+        onClick={() => rows.removeSource(source)}
+        size="sm"
+        variant="ghost"
+      >
+        删除
+      </Button>
+    </>
+  );
+}
+
+/** Under a list of sources: a delete that failed, and the editor for the one being edited. */
+function SourceRowsFooter({
+  feedback,
+  rows,
+  sources,
+}: {
+  feedback: Feedback;
+  rows: SourceRows;
+  sources: KnowledgeSourceSummary[];
+}) {
+  const editingSource = sources.find((source) => source.id === rows.editing);
+  return (
+    <>
+      {rows.remove.error && !isKnowledgeConflict(rows.remove.error) ? (
         <p className="mt-2 text-destructive text-sm" role="alert">
-          {remove.error.message}
+          {rows.remove.error.message}
         </p>
       ) : null}
-
       {editingSource ? (
         <SourceEditor
           feedback={feedback}
           // A refreshed revision redraws the editor from the server's copy.
           key={`${editingSource.id}:${editingSource.revision}`}
-          onClose={() => setEditing(null)}
+          onClose={rows.closeEditor}
           source={editingSource}
         />
       ) : null}
+    </>
+  );
+}
 
-      <AddSourceForm feedback={feedback} notebookId={notebook.id} />
-    </PageSection>
+/** How many wiki pages and lessons an open book holds, counted as the list counts them. */
+function wikiCounts(detail: KnowledgeNotebookDetail) {
+  const lessons = detail.sources.filter(
+    (source) => source.provenance?.role === "lesson",
+  ).length;
+  const pages = detail.sources.filter(
+    (source) => source.provenance?.role === "wiki",
+  ).length;
+  return { pages, lessons };
+}
+
+/**
+ * An open project wiki book: its pages under 说明书 and its lessons under 经验, each marked 可能过时
+ * or 你改过, with the files it was written from. Editing and deleting are the same as for any source;
+ * 记一条经验 adds one to the book's 经验 directory, which makes it the person's own lesson.
+ */
+function WikiPagesSection({
+  detail,
+  feedback,
+}: {
+  detail: KnowledgeNotebookDetail;
+  feedback: Feedback;
+}) {
+  const rows = useSourceRows(detail, feedback);
+  const [noting, setNoting] = useState(false);
+  const { notebook, sources, directories } = detail;
+  const lessonDirectory = directories.find(
+    (directory) =>
+      directory.parentId === null &&
+      directory.title === PROJECT_WIKI_DIRECTORY.lesson,
+  );
+  const isLesson = (source: KnowledgeSourceSummary) =>
+    source.provenance?.role === "lesson" ||
+    (lessonDirectory !== undefined &&
+      source.directoryId === lessonDirectory.id);
+  const lessons = sources.filter(isLesson);
+  const pages = sources.filter((source) => !isLesson(source));
+
+  const list = (entries: KnowledgeSourceSummary[], label: string) => (
+    <ItemGroup aria-label={label} className="mt-3">
+      {entries.map((source) => (
+        <WikiSourceRow key={source.id} rows={rows} source={source} />
+      ))}
+    </ItemGroup>
+  );
+
+  return (
+    <>
+      <PageSection
+        description="员工读代码写的页。员工干活前会先看这里，再去读代码核对。"
+        title={PROJECT_WIKI_DIRECTORY.wiki}
+      >
+        {pages.length === 0 ? (
+          <p className="mt-3 text-muted-foreground text-sm">还没有写好的页。</p>
+        ) : (
+          list(pages, "说明书的页")
+        )}
+        <SourceRowsFooter feedback={feedback} rows={rows} sources={pages} />
+      </PageSection>
+      <PageSection
+        action={
+          lessonDirectory && !noting ? (
+            <Button
+              onClick={() => {
+                feedback.clearConflict();
+                setNoting(true);
+              }}
+              size="sm"
+              variant="outline"
+            >
+              <IconPlus />
+              记一条经验
+            </Button>
+          ) : undefined
+        }
+        description="这个项目的坑、你定的规矩、某个决定和原因。员工会记，你也可以自己记。"
+        title={PROJECT_WIKI_DIRECTORY.lesson}
+      >
+        {lessons.length === 0 ? (
+          <p className="mt-3 text-muted-foreground text-sm">还没有经验。</p>
+        ) : (
+          list(lessons, "经验")
+        )}
+        <SourceRowsFooter feedback={feedback} rows={rows} sources={lessons} />
+        {noting && lessonDirectory ? (
+          <AddSourceForm
+            directoryId={lessonDirectory.id}
+            feedback={feedback}
+            notebookId={notebook.id}
+            onClose={() => setNoting(false)}
+          />
+        ) : null}
+      </PageSection>
+    </>
+  );
+}
+
+function WikiSourceRow({
+  rows,
+  source,
+}: {
+  rows: SourceRows;
+  source: KnowledgeSourceSummary;
+}) {
+  const [showCites, setShowCites] = useState(false);
+  const provenance = source.provenance;
+  const cites = provenance?.cites ?? [];
+  return (
+    <Item variant="muted">
+      <ItemContent>
+        <ItemTitle className="flex-wrap">
+          {source.title}
+          {provenance?.stale ? <Tag tone="warning">可能过时</Tag> : null}
+          {provenance?.editedByPerson ? <Tag>你改过</Tag> : null}
+        </ItemTitle>
+        {provenance?.summary ? (
+          <ItemDescription>{provenance.summary}</ItemDescription>
+        ) : null}
+      </ItemContent>
+      <ItemActions>
+        {cites.length > 0 ? (
+          <Button
+            aria-expanded={showCites}
+            onClick={() => setShowCites((shown) => !shown)}
+            size="sm"
+            variant="ghost"
+          >
+            出处 {cites.length} 个文件
+          </Button>
+        ) : null}
+        <SourceRowActions rows={rows} source={source} />
+      </ItemActions>
+      {showCites ? (
+        <ItemFooter>
+          <ul
+            aria-label={`${source.title} 的出处`}
+            className="flex flex-col gap-0.5 text-muted-foreground text-xs"
+          >
+            {cites.map((path) => (
+              <li className="break-all font-mono" key={path}>
+                {path}
+              </li>
+            ))}
+          </ul>
+        </ItemFooter>
+      ) : null}
+    </Item>
   );
 }
 
@@ -521,13 +879,24 @@ function withinLimit(value: string) {
   );
 }
 
+/**
+ * 添加资料, or — given a project wiki book's 经验 directory — 记一条经验, which the server keeps as the
+ * person's own lesson (and refuses past the book's lesson cap, with a sentence shown here).
+ */
 function AddSourceForm({
+  directoryId,
   feedback,
   notebookId,
+  onClose,
 }: {
+  directoryId?: string;
   feedback: Feedback;
   notebookId: string;
+  /** A form opened by a button: closed again on cancel or once saved. */
+  onClose?: () => void;
 }) {
+  const lesson = directoryId !== undefined;
+  const heading = lesson ? "记一条经验" : "添加资料";
   const queryClient = useQueryClient();
   const add = useMutation(addSourceMutationOptions(queryClient));
   const [title, setTitle] = useState("");
@@ -540,11 +909,18 @@ function AddSourceForm({
     if (!title.trim() || !withinLimit(content)) return;
     feedback.clearConflict();
     add.mutate(
-      { notebookId, title: title.trim(), kind, content },
+      {
+        notebookId,
+        title: title.trim(),
+        kind,
+        content,
+        ...(directoryId ? { directoryId } : {}),
+      },
       {
         onSuccess: () => {
           setTitle("");
           setContent("");
+          onClose?.();
         },
       },
     );
@@ -552,13 +928,13 @@ function AddSourceForm({
 
   return (
     <form
-      aria-label="添加资料"
+      aria-label={heading}
       className="mt-6 flex flex-col gap-2 rounded-lg border border-dashed p-3"
       onSubmit={submit}
     >
-      <p className="font-medium text-sm">添加资料</p>
+      <p className="font-medium text-sm">{heading}</p>
       <label className="text-sm" htmlFor={`${prefix}-title`}>
-        资料名称
+        {lesson ? "标题" : "资料名称"}
       </label>
       <Input
         id={`${prefix}-title`}
@@ -591,13 +967,18 @@ function AddSourceForm({
         value={content}
       />
       <CharCounter id={`${prefix}-count`} value={content} />
-      <div>
+      <div className="flex gap-2">
         <Button
           disabled={!title.trim() || !withinLimit(content) || add.isPending}
           type="submit"
         >
-          添加资料
+          {lesson ? "记下这条经验" : "添加资料"}
         </Button>
+        {onClose ? (
+          <Button onClick={onClose} type="button" variant="ghost">
+            取消
+          </Button>
+        ) : null}
       </div>
       {add.error && !isKnowledgeConflict(add.error) ? (
         <p className="text-destructive text-sm" role="alert">

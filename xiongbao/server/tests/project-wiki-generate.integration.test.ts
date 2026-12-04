@@ -1041,6 +1041,46 @@ describe("generating a project wiki", () => {
     expect(await pagesOf(project)).toHaveLength(3);
   });
 
+  test("a running job whose lease ran out is not reported as running", async () => {
+    const lapse = (jobId: string) =>
+      asPerson(() =>
+        database
+          .update(projectWikiJobs)
+          .set({ updatedAt: new Date(Date.now() - 31 * 60_000) })
+          .where(eq(projectWikiJobs.id, jobId)),
+      );
+
+    // A fresh book whose first run went away: nothing written, so it can be generated again.
+    const fresh = await gitProject();
+    const runner = makeRunner(wikiBot(THREE));
+    const first = await queuedJob(fresh);
+    await jobs.claim(person, first.id, 60_000);
+    expect(await runner.status(person, fresh.id)).toMatchObject({
+      state: "running",
+    });
+    await lapse(first.id);
+    expect(await runner.status(person, fresh.id)).toMatchObject({
+      state: "none",
+      waitingForDevice: false,
+    });
+
+    // A book with pages whose update went away: it is unfinished, and can be updated.
+    const written = await gitProject();
+    const stopped = makeRunner(wikiBot(FIVE), {
+      pagesPerRound: 2,
+      maxRounds: 2,
+    });
+    await stopped.start(person, written.id, botX);
+    await stopped.idle();
+    const second = await queuedJob(written);
+    await jobs.claim(person, second.id, 60_000);
+    await lapse(second.id);
+    expect(await stopped.status(person, written.id)).toMatchObject({
+      state: "incomplete",
+      pages: 2,
+    });
+  });
+
   test("a chain that fails unexpectedly ends its job failed and the next one runs", async () => {
     const project = await gitProject();
     let broken = true;
