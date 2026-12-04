@@ -74,6 +74,11 @@ export type MarketItem = {
   source: string;
   status: MarketStatus;
   action: MarketAction;
+  /**
+   * 这个应用现在公布的全部操作引用（`<应用>/<工具>`，与 `/for/:agentId/apps/:app/grants` 的 body 同写法）；
+   * 技能与团队还没添加的目录条目为 `[]`。「listed」「admin」整个应用一起装，就按它提交。
+   */
+  toolRefs: string[];
   /** `action.via === "give"` 时为真：只给只读动作。 */
   readOnlyOnly: boolean;
   /** 与 `MarketPage.bots` 同序。 */

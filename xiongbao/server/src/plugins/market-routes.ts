@@ -85,7 +85,7 @@ export function mountMarketRoutes(options: {
         canManage(actor, bot) &&
         (!bot.id.startsWith(AVATAR_PREFIX) || bot.ownerUserId === actor.id),
     );
-    const [listings, pending, skills, apps] = await Promise.all([
+    const [listings, pending, skills, apps, toolRefs] = await Promise.all([
       store.listInstallListings(),
       store.pendingAppAccessRequests({ requesterUserId: actor.id }),
       // 部署技能与这个人自己的；管理员也只列这两种，别人写的技能不进市场。
@@ -97,6 +97,7 @@ export function mountMarketRoutes(options: {
           mayGiveOwn,
         }),
       ),
+      store.toolRefsByApp(),
     ]);
 
     /** 每位员工持有的技能 slug，和它持有的应用对这个人是什么状态（按应用键）。 */
@@ -190,6 +191,7 @@ export function mountMarketRoutes(options: {
         {
           category: marketCategoryOf(facts),
           ref: app.key,
+          toolRefs: toolRefs.get(app.key) ?? [],
           title: app.title,
           summary: app.summary,
           logo: app.logo,
@@ -214,6 +216,7 @@ export function mountMarketRoutes(options: {
           {
             category: mine ? "my-skill" : "team-skill",
             ref: skill.slug,
+            toolRefs: [],
             title: skill.title,
             summary: skill.summary,
             logo: null,

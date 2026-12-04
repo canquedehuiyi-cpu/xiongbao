@@ -385,6 +385,21 @@ describe("GET /market", () => {
     });
   });
 
+  test("an added app carries all its action refs; a skill and an unadded catalogue entry carry none", async () => {
+    const page = await marketOf(asAlice());
+    expect(itemOf(page, listedApp).toolRefs).toEqual([
+      `${listedApp}/${toolName}`,
+    ]);
+    expect(itemOf(page, teamSkill).toolRefs).toEqual([]);
+    for (const entry of page.items.filter(
+      (one) =>
+        one.status === "未安装" &&
+        one.action.kind === "request" &&
+        one.action.requestKind === "enable",
+    ))
+      expect(entry.toolRefs).toEqual([]);
+  });
+
   test("a skill granted to A reads as installed on A", async () => {
     const before = itemOf(await marketOf(asAlice()), teamSkill);
     expect(before).toMatchObject({

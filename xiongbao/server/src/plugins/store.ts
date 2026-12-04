@@ -7889,6 +7889,25 @@ export function createPluginStore(options: PluginStoreOptions) {
      * Read in whatever frame the caller is in: the SELECT policy admits the platform's `system` rows to
      * every workspace, which is the catalogue being visible.
      */
+    /**
+     * 每个应用现在公布的全部操作引用（`<应用>/<工具>`，正是授予与 `/apps/:app/grants` 点名的写法），按应用
+     * 键分组。一次读，在调用方的帧里：能力市场用它给每个应用条目带上整个应用的引用，不必按员工再读。
+     */
+    async toolRefsByApp(): Promise<Map<string, string[]>> {
+      const rows = await database
+        .select({ serverKey: serverKeyOfToolRow, name: mcpTools.name })
+        .from(mcpTools)
+        .innerJoin(mcpServers, eq(mcpServers.id, mcpTools.serverId))
+        .orderBy(asc(mcpTools.name));
+      const byApp = new Map<string, string[]>();
+      for (const row of rows) {
+        const refs = byApp.get(row.serverKey) ?? [];
+        refs.push(`${row.serverKey}/${row.name}`);
+        byApp.set(row.serverKey, refs);
+      }
+      return byApp;
+    },
+
     async listInstallListings(): Promise<
       Array<{
         kind: InstallListingKind;
