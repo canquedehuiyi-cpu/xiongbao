@@ -32,9 +32,12 @@ export const OWNER_APPS_OFF = "管理员关掉了你自己添加和安装应用�
 export const SHARED_PRESET_ADMIN_ONLY =
   "这个应用用的是站点的共用账号，只给管理员的员工用。";
 
-/** 发布出去的员工（团队员工）上装本人的应用（规格 §5.2a）。 */
+/**
+ * 发布出去的员工（团队员工）、或别人的公开员工上装本人的应用（规格 §5.2a；用户定公开员工按发布员工处理）。
+ * 主人给自己的公开员工装自己的应用不在此列。
+ */
 export const PUBLISHED_BOT_PRESETS_ONLY =
-  "发布出去的员工只能用站点预置的应用。";
+  "发布出去的员工和别人的公开员工只能用站点预置的应用。";
 
 /** 管理员有没有让这个人把自己的应用给自己的员工。 */
 export async function ownerAppsAllowed(userId: string): Promise<boolean> {

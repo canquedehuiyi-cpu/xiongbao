@@ -21,6 +21,11 @@
  * asker's own account is used only with their consent: Allow once, Always allow for this Bot, or
  * Skip. Everything about the call (grant, policy, approvals, audit) is decided as the asker.
  *
+ * PUBLIC BOTS (用户 2026-12-04 定：公开员工按发布员工处理). Another person's public Bot is treated
+ * like a published one whenever somebody other than its owner uses it: site presets only, the
+ * asker's own account, the same consent card. Its owner using it is still "their own Bot". Both
+ * questions are answered in one place, `./shared-bot`, which the plugin store asks too.
+ *
  * WHERE THE ROWS LIVE (G01-E P9). A published Bot lives in the shared `team` tenant, moved there by
  * its owner (`moveToTeam`), and its publication, audience and assignment rows are stamped `team` too:
  * row security shows them to a teammate only where `xiongbao_team_bot_visible` admits the Bot. The
@@ -61,6 +66,7 @@ import {
   PLACEHOLDER_BOT_NAMES,
   teamBotAccess,
 } from "./access";
+import { asksConsent, sharedBot } from "./shared-bot";
 
 export { teamBotAccess } from "./access";
 
@@ -340,15 +346,16 @@ export function createTeamBots(options: {
      * (规格 §5.2a). Never the owner's, whatever the owner connected and whoever made the grant: a
      * published Bot is the site's, used by strangers, and the publisher's own accounts stay theirs.
      *
-     * On a Bot somebody else published, the asker's own account is reached only with their consent:
+     * On a Bot somebody else published, or somebody else's public Bot (`./shared-bot`), the asker's
+     * own account is reached only with their consent:
      * a standing or one-time consent, or the call is refused with the card's marker and nothing is
      * sent. A server nobody connects a personal account on (a site credential reaches the same place
      * whoever asks) needs none.
      */
     credentialActorFor(actorId: string, botId: string) {
       return async (ref: string): Promise<string> => {
-        const owner = (await publication(botId))?.ownerUserId;
-        if (!owner || owner === actorId) return actorId;
+        if (!asksConsent(await sharedBot(database, botId), actorId))
+          return actorId;
         const serverId = ref.split("/")[0] ?? "";
         /*
          * The asker's own sign-in, only with the asker's consent (I-1). Asked here without spending a
@@ -381,8 +388,7 @@ export function createTeamBots(options: {
       botId: string,
       serverId: string,
     ): Promise<void> {
-      const owner = (await publication(botId))?.ownerUserId;
-      if (!owner || owner === actorId) return;
+      if (!asksConsent(await sharedBot(database, botId), actorId)) return;
       await consentOrCard(actorId, botId, serverId, { spend: true });
     },
 
@@ -400,8 +406,7 @@ export function createTeamBots(options: {
       actorId: string,
       botId: string,
     ): Promise<((ref: string) => Promise<boolean>) | null> {
-      const owner = (await publication(botId))?.ownerUserId;
-      if (!owner || owner === actorId) return null;
+      if (!asksConsent(await sharedBot(database, botId), actorId)) return null;
       return async (ref) => {
         const serverId = ref.split("/")[0] ?? "";
         const [consent] = await database
@@ -467,7 +472,7 @@ export function createTeamBots(options: {
         await database.delete(teamBotConsents).where(scope);
         return;
       }
-      if (!(await publication(botId))) throw new TeamBotNotFoundError();
+      if (!(await sharedBot(database, botId))) throw new TeamBotNotFoundError();
       if (decision === "allow_all_team_bots") {
         await database
           .insert(teamBotConsentDefaults)
@@ -698,10 +703,12 @@ export function createTeamBots(options: {
       if (!removed.length) throw new TeamBotNotFoundError();
     },
 
-    /** Whether this is a Team Bot somebody else published, where this person's accounts need their consent. */
+    /**
+     * Whether this is a Team Bot somebody else published, or somebody else's public Bot (`./shared-bot`),
+     * where this person's accounts need their consent.
+     */
     async publishedByAnother(actorId: string, botId: string): Promise<boolean> {
-      const owner = (await publication(botId))?.ownerUserId;
-      return Boolean(owner) && owner !== actorId;
+      return asksConsent(await sharedBot(database, botId), actorId) !== null;
     },
 
     /** Whether this Bot is in this person's sidebar by assignment, which they cannot hide. */

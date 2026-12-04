@@ -87,7 +87,6 @@ import {
 import { sharedUseApprovals, sharedUseRequests } from "../db/schema/shared-use";
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { appsPage, appsPageZh, currentEdition } from "../edition";
-import { createBrokerQuota } from "./broker-quota";
 import {
   createGuardedFetch,
   type OutboundLookup,
@@ -95,6 +94,7 @@ import {
 } from "../net/outbound-guard";
 import { isProactiveInitiator } from "../proactive/initiator";
 import type { CheckPrivateShare } from "../proactive/private-share";
+import { presetsOnlyFor, sharedBot } from "../team-bots/shared-bot";
 import {
   capabilityFor,
   currentTenant,
@@ -123,6 +123,7 @@ import {
   type SchemeKind,
   schemeKind,
 } from "./broker";
+import { createBrokerQuota } from "./broker-quota";
 import {
   type BrokeredAccountRecord,
   createAccountBook,
@@ -4498,8 +4499,8 @@ export function createPluginStore(options: PluginStoreOptions) {
   /**
    * {@link requireServer} 读的那一行，原样，读不到答 undefined。
    *
-   * `presetsOnly`：给发布出去的员工解析（{@link carriesPresetsOnly}）。谁的 `own-` 行都不算，同一个目录键调用人
-   * 自己也有一份时，应答的仍是站点预置：本人行优先（{@link ownRowFirst}）只管一个人自己的员工。
+   * `presetsOnly`：给发布出去的员工、或别人用的公开员工解析（{@link carriesPresetsOnly}）。谁的 `own-` 行都不算，
+   * 同一个目录键调用人自己也有一份时，应答的仍是站点预置：本人行优先（{@link ownRowFirst}）只管一个人自己的员工。
    */
   async function serverRowAt(address: string, presetsOnly = false) {
     const [row] = await database
@@ -4516,23 +4517,17 @@ export function createPluginStore(options: PluginStoreOptions) {
   }
 
   /**
-   * 这位员工是不是发布出去的团队员工：发布出去的只带站点预置（规格 §5.2a，协调者裁定）。它的应用只按站点预置
-   * 解析，谁自己的应用都不用，调用它的人、包括管理员本人自己同一个目录键的那一行也不用。
+   * 这一次 `callerId` 用这位员工，应用是不是只按站点预置解析（`../team-bots/shared-bot`，规格 §5.2a）：发布出去的
+   * 员工谁用都是；公开员工在别人用时是（用户 2026-12-04 定：公开员工按发布员工处理）。是的时候谁自己的应用都
+   * 不用，调用人自己同一个目录键的那一行不用，主人的行本来就读不到。主人用自己的公开员工仍是本人行优先。
    *
-   * 读发布那一行，在调用人的帧里：看得到这位员工的人（受众、主人、`platform`）都看得到它的发布。
+   * 在调用人的帧里读：看得到这位员工的人（受众、主人、`platform`）都看得到它的资料和发布。
    */
-  async function carriesPresetsOnly(botId: string): Promise<boolean> {
-    const [row] = await database
-      .select({ agentId: teamBotPublications.agentId })
-      .from(teamBotPublications)
-      .where(
-        and(
-          eq(teamBotPublications.agentId, botId),
-          eq(teamBotPublications.tenantId, TEAM_TENANT),
-        ),
-      )
-      .limit(1);
-    return row !== undefined;
+  async function carriesPresetsOnly(
+    botId: string,
+    callerId: string,
+  ): Promise<boolean> {
+    return presetsOnlyFor(await sharedBot(database, botId), callerId);
   }
 
   /**
@@ -4955,14 +4950,17 @@ export function createPluginStore(options: PluginStoreOptions) {
      * 或这一行连不上（目录条目已不在）为 null。和调用同一个读法（`serverRowAt`），所以同一个目录键在主人这里
      * 应答的是他自己的行。
      *
-     * 给了 `botId`、而它是发布出去的员工（{@link carriesPresetsOnly}）时，和调用一样只按站点预置解析；这个地址
-     * 只有调用人自己的一份时答 `ownOnPublishedBot`，好让授予说清为什么装不上（规格 §5.2a）。
+     * 给了 `botId`、而它是发布出去的员工或别人的公开员工（{@link carriesPresetsOnly}，调用人按帧算）时，和调用
+     * 一样只按站点预置解析；这个地址只有调用人自己的一份时答 `ownOnPublishedBot`，好让授予说清为什么装不上
+     * （规格 §5.2a）。主人给自己的公开员工装自己的应用照常可以，只对主人自己生效。
      */
     async grantableApp(
       serverId: string,
       botId?: string,
     ): Promise<GivenApp | null> {
-      const presetsOnly = botId ? await carriesPresetsOnly(botId) : false;
+      const presetsOnly = botId
+        ? await carriesPresetsOnly(botId, currentTenant())
+        : false;
       const found = await serverRowAt(serverId, presetsOnly);
       if (!found) {
         // 发布出去的员工：这个地址只有调用人自己的一份，就答「是本人应用，装不上」，不答读不到。
@@ -8958,9 +8956,13 @@ export function createPluginStore(options: PluginStoreOptions) {
       let skillTenant: string;
       /** The platform's grants on a catalogue Bot, read in a person's frame too. */
       let catalogue = false;
-      /** 发布出去的员工只带站点预置（{@link carriesPresetsOnly}）：动作只从预置那一行读，和调用一样。 */
+      /**
+       * 发布出去的员工、别人的公开员工只带站点预置（{@link carriesPresetsOnly}，看的人按帧算）：动作只从预置
+       * 那一行读，和调用一样。
+       */
       const presetsOnly =
-        bot?.tenantId === TEAM_TENANT && (await carriesPresetsOnly(agentId));
+        bot?.tenantId === TEAM_TENANT &&
+        (await carriesPresetsOnly(agentId, frame));
       if (bot?.tenantId === TEAM_TENANT) {
         tenant = TEAM_TENANT;
         skillTenant = isPersonTenant(bot.ownerUserId)
@@ -12573,10 +12575,11 @@ export function createPluginStore(options: PluginStoreOptions) {
       }
 
       /*
-       * 发布出去的员工只带站点预置（规格 §5.2a，协调者裁定）：它的应用只按站点预置解析，调用人自己同一个目录键
-       * 的那一行不应答，账号行也只认站点那一行（`brokeredAppRow` 的 `site`）。
+       * 发布出去的员工、别人的公开员工只带站点预置（规格 §5.2a，协调者裁定；用户定公开员工按发布员工处理）：
+       * 它的应用只按站点预置解析，调用人自己同一个目录键的那一行不应答，账号行也只认站点那一行
+       * （`brokeredAppRow` 的 `site`）。
        */
-      const presetsOnly = await carriesPresetsOnly(input.botId);
+      const presetsOnly = await carriesPresetsOnly(input.botId, input.actorId);
       const { row, entry, access } = await requireServer(serverId, presetsOnly);
 
       const advertised = await database

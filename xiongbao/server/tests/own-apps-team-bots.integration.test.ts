@@ -27,6 +27,7 @@ import {
 import { createTeamBotRoutes } from "../src/team-bots/routes";
 import {
   createTeamBots,
+  TEAM_BOT_CONSENT_MARKER,
   TeamBotForbiddenError,
 } from "../src/team-bots/team-bots";
 import { runAsTenant } from "../src/tenant/context";
@@ -42,8 +43,11 @@ import { removePeople, seedPeople } from "./support/people";
  *   装不上去（三条路一样）。
  * - 队友调用管理员发布的员工：应用只按站点预置解析，不用队友自己同一目录键的那一行；用的是队友自己的账号
  *   （`credentialActorFor` 答调用人），不是发布者的。
- * - 上线时普通用户已经发布的员工退回主人，只做一次：再跑什么都不变。之后被降级的管理员发布过的员工不动，
- *   他只是不能再发布新的。
+ * - 别人的公开员工按发布员工处理（用户 2026-12-04 定）：别人用时只认站点预置、用调用人自己的账号、第一次
+ *   用某个应用先弹同意卡片；调用人只有自己的一份、没有预置就找不到。主人给自己的公开员工装自己的应用照常
+ *   可以，只对主人自己生效；主人用自己的公开员工，本人行优先。
+ * - 上线时普通用户已经发布的员工退回主人，只做一次：再跑什么都不变；第一次有退回失败的也记下「做过」。之后
+ *   被降级的管理员发布过的员工不动，他只是不能再发布新的。
  *
  * 厂商一个都不连：`fetch` 答 500，`callVendor` 只记下这次调用带了什么令牌。
  */
@@ -64,7 +68,19 @@ const formerSecondBot = `${suite}-former-bot-2`;
 const memberBot = `${suite}-member-bot`;
 /** 上线前普通用户已经发布出去的员工。 */
 const memberPublished = `${suite}-member-published`;
-const bots = [adminBot, formerBot, formerSecondBot, memberBot, memberPublished];
+/** 上线前普通用户发布、退回时失败的员工。 */
+const memberStuck = `${suite}-member-stuck`;
+/** 普通用户自己的公开员工（没有发布）。 */
+const memberPublic = `${suite}-member-public`;
+const bots = [
+  adminBot,
+  formerBot,
+  formerSecondBot,
+  memberBot,
+  memberPublished,
+  memberStuck,
+  memberPublic,
+];
 
 /** 管理员自己的应用（按地址加的那种）。 */
 const ownOfAdmin = `own-${randomUUID()}`;
@@ -72,10 +88,18 @@ const ownOfAdmin = `own-${randomUUID()}`;
 const preset = `${suite}-preset`;
 /** 队友自己有一份、站点也有预置的目录条目：要令牌，令牌分得出是谁的。 */
 const sharedKey = "bailian-websearch";
-const teamRows = [preset, `team:${sharedKey}`];
+/** 普通用户的公开员工上用的目录条目：免登录（站点账号的预置只给管理员的员工用）。站点有预置。 */
+const docsKey = "cloudflare-docs";
+const docsRef = `${docsKey}/search_cloudflare_documentation`;
+/** 只有队友自己一份、站点没有预置的目录条目。 */
+const wikiKey = "deepwiki";
+const wikiRef = `${wikiKey}/read_wiki_structure`;
+/** 普通用户自己的应用（按地址加的那种）。 */
+const ownOfMember = `own-${randomUUID()}`;
+const teamRows = [preset, `team:${sharedKey}`, `team:${docsKey}`];
 
 const ADMIN_ONLY = "只有管理员能把员工发布给大家。";
-const PRESETS_ONLY = "发布出去的员工只能用站点预置的应用。";
+const PRESETS_ONLY = "发布出去的员工和别人的公开员工只能用站点预置的应用。";
 
 /** `callVendor` 被问到的每一次：去哪、带什么令牌、以谁的身份。 */
 const reached: { url: string; token?: string; actorId?: string }[] = [];
@@ -103,6 +127,7 @@ const adminScope = createAdminScope({
 /** 每人自己连了账号的应用，给 `credentialActorFor` 读。发布者连了，队友没连。 */
 const connected = new Map<string, Set<string>>([
   [admin, new Set([sharedKey, preset])],
+  [teammate, new Set([docsKey])],
 ]);
 const teamBots = createTeamBots({
   database,
@@ -248,6 +273,64 @@ async function privateBot(id: string, owner: string) {
   });
 }
 
+/** 一位已经在 `team` 里的员工，主人是普通用户：`published` 时带发布行，否则是公开员工。 */
+async function memberTeamBot(id: string, published: boolean) {
+  await database.insert(agents).values({
+    id,
+    tenantId: "team",
+    name: `Researcher ${id}`,
+    type: "built_in",
+    configuration: {},
+  });
+  await database.insert(agentProfiles).values({
+    agentId: id,
+    tenantId: "team",
+    ownerUserId: member,
+    title: id,
+    roleDescription: published ? "普通用户发布过的员工" : "普通用户的公开员工",
+    avatarSeed: id,
+    visibility: published ? "private" : "public",
+  });
+  if (published)
+    await database.insert(teamBotPublications).values({
+      agentId: id,
+      publishedBy: member,
+      audience: "team",
+      tenantId: "team",
+    });
+}
+
+/** 加一份自己的目录应用，并把地址改成分得出是谁的（`own-` 行连自己存的地址）。 */
+async function addOwnCopy(actor: string, key: string, url: string) {
+  const added = await pluginRequest(actor, "POST", "/servers", { key });
+  expect(added.status).toBe(200);
+  const id = ((await added.json()) as { server: { id: string } }).server.id;
+  expect(id.startsWith("own-")).toBeTrue();
+  await asPlatform(() =>
+    database.update(mcpServers).set({ url }).where(eq(mcpServers.id, id)),
+  );
+  return id;
+}
+
+/** 一位员工上的这个动作，`actor` 看得到时的说明。 */
+const offeredTo = async (actor: string, bot: string, ref: string) =>
+  (await runAsTenant(actor, () => store.listForAgent(bot))).tools
+    .filter((tool) => tool.ref === ref)
+    .map((tool) => tool.description);
+
+/** `actor` 在自己的帧里调用这位员工的这个动作，用他自己的账号。 */
+const callAs = (actor: string, bot: string, ref: string) =>
+  runAsTenant(actor, () =>
+    store.callTool({
+      ref,
+      args: {},
+      botId: bot,
+      actorId: actor,
+      credentialActorId: actor,
+      initiator: { kind: "person" },
+    }),
+  );
+
 const forgetMarker = () =>
   asPlatform(() =>
     database
@@ -269,28 +352,8 @@ beforeAll(async () => {
     await privateBot(formerSecondBot, former);
     await privateBot(memberBot, member);
     // 上线前普通用户发布出去的员工：已经在 `team` 里，带一条授予。
-    await database.insert(agents).values({
-      id: memberPublished,
-      tenantId: "team",
-      name: `Researcher ${memberPublished}`,
-      type: "built_in",
-      configuration: {},
-    });
-    await database.insert(agentProfiles).values({
-      agentId: memberPublished,
-      tenantId: "team",
-      ownerUserId: member,
-      title: memberPublished,
-      roleDescription: "普通用户发布过的员工",
-      avatarSeed: memberPublished,
-      visibility: "private",
-    });
-    await database.insert(teamBotPublications).values({
-      agentId: memberPublished,
-      publishedBy: member,
-      audience: "team",
-      tenantId: "team",
-    });
+    await memberTeamBot(memberPublished, true);
+    await memberTeamBot(memberPublic, false);
     await database.insert(pluginGrants).values({
       tenantId: "team",
       kind: "mcp",
@@ -316,10 +379,19 @@ beforeAll(async () => {
         url: "https://ledger-team.vendor.example/mcp",
         provenance: "custom",
       },
+      {
+        id: ownOfMember,
+        tenantId: member,
+        title: "Member's ledger",
+        vendor: "Custom",
+        url: "https://ledger-member.vendor.example/mcp",
+        provenance: "custom",
+      },
     ]);
     for (const [serverId, tenantId] of [
       [ownOfAdmin, admin],
       [preset, "team"],
+      [ownOfMember, member],
     ] as const)
       await database.insert(mcpTools).values({
         serverId,
@@ -536,11 +608,196 @@ describe("a published bot carries site presets only", () => {
   });
 });
 
+describe("another person's public bot is used like a published one", () => {
+  test("a teammate gets the site preset, their own account, and a consent card first", async () => {
+    // 队友自己有一份，站点也有预置（管理员后加的）；队友连过这个应用。主人也有自己的一份（最后一条测试用）。
+    const teammateCopy = await addOwnCopy(
+      teammate,
+      docsKey,
+      `https://docs-${suite}-teammate.vendor.example/mcp`,
+    );
+    const memberCopy = await addOwnCopy(
+      member,
+      docsKey,
+      `https://docs-${suite}-member.vendor.example/mcp`,
+    );
+    expect(
+      (
+        await pluginRequest(admin, "POST", "/servers", {
+          key: docsKey,
+          target: "preset",
+        })
+      ).status,
+    ).toBe(200);
+    const tool = docsRef.split("/")[1] ?? "";
+    await asPlatform(() =>
+      database.insert(mcpTools).values([
+        {
+          serverId: teammateCopy,
+          tenantId: teammate,
+          name: tool,
+          description: "The teammate's own docs.",
+          effect: "read",
+        },
+        {
+          serverId: memberCopy,
+          tenantId: member,
+          name: tool,
+          description: "The member's own docs.",
+          effect: "read",
+        },
+        {
+          serverId: `team:${docsKey}`,
+          tenantId: "team",
+          name: tool,
+          description: "The site's docs.",
+          effect: "read",
+        },
+      ]),
+    );
+    // 主人把预置装给自己的公开员工。
+    const granted = await pluginRequest(member, "POST", "/grants", {
+      kind: "mcp",
+      ref: docsRef,
+      agentId: memberPublic,
+    });
+    expect(granted.status).toBe(200);
+
+    // 队友看到的是预置那一行。
+    expect(await offeredTo(teammate, memberPublic, docsRef)).toEqual([
+      "The site's docs.",
+    ]);
+
+    // 第一次用：先弹同意卡片，什么都不发。同意一次以后，用的是队友自己的账号。
+    const whose = () =>
+      runAsTenant(teammate, () =>
+        teamBots.credentialActorFor(teammate, memberPublic)(docsRef),
+      );
+    await expect(whose()).rejects.toThrow(TEAM_BOT_CONSENT_MARKER);
+    await runAsTenant(teammate, () =>
+      teamBots.consent(
+        { id: teammate, role: "user" },
+        memberPublic,
+        docsKey,
+        "allow_once",
+      ),
+    );
+    expect(await whose()).toBe(teammate);
+
+    // 调用解析到预置：连目录的地址，不是队友自己那一份的地址。
+    reached.length = 0;
+    expect((await callAs(teammate, memberPublic, docsRef)).isError).toBe(false);
+    expect(reached.map((call) => call.url)).toEqual([
+      "https://docs.mcp.cloudflare.com/mcp",
+    ]);
+  });
+
+  test("a caller with only their own copy and no site preset is told it is not found", async () => {
+    const [existing] = await asPlatform(() =>
+      database
+        .select({ id: mcpServers.id })
+        .from(mcpServers)
+        .where(eq(mcpServers.id, `team:${wikiKey}`)),
+    );
+    expect(existing).toBeUndefined();
+    const teammateCopy = await addOwnCopy(
+      teammate,
+      wikiKey,
+      `https://wiki-${suite}-teammate.vendor.example/mcp`,
+    );
+    await asPlatform(async () => {
+      await database.insert(mcpTools).values({
+        serverId: teammateCopy,
+        tenantId: teammate,
+        name: wikiRef.split("/")[1] ?? "",
+        description: "The teammate's own wiki.",
+        effect: "read",
+      });
+      // 授予直接在员工身上：主人的公开员工、管理员发布的员工各一条。
+      await database.insert(pluginGrants).values([
+        {
+          tenantId: "team",
+          kind: "mcp",
+          ref: wikiRef,
+          agentId: memberPublic,
+          grantedBy: member,
+          grantedAs: "owner",
+        },
+        {
+          tenantId: "team",
+          kind: "mcp",
+          ref: wikiRef,
+          agentId: adminBot,
+          grantedBy: admin,
+          grantedAs: "admin",
+        },
+      ]);
+    });
+
+    for (const bot of [memberPublic, adminBot]) {
+      expect(await offeredTo(teammate, bot, wikiRef)).toEqual([]);
+      reached.length = 0;
+      await expect(callAs(teammate, bot, wikiRef)).rejects.toThrow(
+        `${wikiKey} is not a server this deployment will connect to.`,
+      );
+      expect(reached).toEqual([]);
+    }
+  });
+
+  test("the owner's own app on their public bot works for the owner only", async () => {
+    const ref = `${ownOfMember}/LIST`;
+    // 主人给自己的公开员工装自己的应用：不拒绝。
+    expect((await grantOne(member, ownOfMember, memberPublic)).status).toBe(
+      200,
+    );
+
+    reached.length = 0;
+    expect((await callAs(member, memberPublic, ref)).isError).toBe(false);
+    expect(reached.map((call) => call.url)).toEqual([
+      "https://ledger-member.vendor.example/mcp",
+    ]);
+    expect(await offeredTo(member, memberPublic, ref)).toEqual(["Lists."]);
+
+    // 别人用：找不到，什么都不发。
+    expect(await offeredTo(teammate, memberPublic, ref)).toEqual([]);
+    reached.length = 0;
+    await expect(callAs(teammate, memberPublic, ref)).rejects.toThrow(
+      `${ownOfMember} is not a server this deployment will connect to.`,
+    );
+    expect(reached).toEqual([]);
+
+    // 管理员给它装管理员自己的应用：装不上（在主人的帧里做，管理员自己的应用那里读不到）。
+    const before = await grantsOn(memberPublic);
+    expect((await grantOne(admin, ownOfAdmin, memberPublic)).status).toBe(403);
+    expect(await grantsOn(memberPublic)).toEqual(before);
+  });
+
+  test("the owner using their own public bot gets their own row first", async () => {
+    expect(await offeredTo(member, memberPublic, docsRef)).toEqual([
+      "The member's own docs.",
+    ]);
+    expect(
+      await runAsTenant(member, () =>
+        teamBots.credentialActorFor(member, memberPublic)(docsRef),
+      ),
+    ).toBe(member);
+    reached.length = 0;
+    expect((await callAs(member, memberPublic, docsRef)).isError).toBe(false);
+    expect(reached.map((call) => call.url)).toEqual([
+      `https://docs-${suite}-member.vendor.example/mcp`,
+    ]);
+    // 队友仍是预置。
+    expect(await offeredTo(teammate, memberPublic, docsRef)).toEqual([
+      "The site's docs.",
+    ]);
+  });
+});
+
 describe("going live", () => {
   test("members' published bots are returned to their owners, twice is a no-op", async () => {
     await forgetMarker();
     const info = spyOn(console, "info").mockImplementation(() => {});
-    let first: { returned: string[] };
+    let first: { returned: string[]; failed: string[] };
     let logged: unknown[][];
     try {
       first = await asPlatform(() => returnMembersTeamBots(database));
@@ -556,6 +813,7 @@ describe("going live", () => {
         JSON.stringify({
           type: "team-bots-returned-to-owners",
           bots: first.returned,
+          failed: first.failed,
         }),
       ],
     ]);
@@ -574,6 +832,7 @@ describe("going live", () => {
     // 再跑一次：什么都不变。忘掉「已经做过」再跑，也没有可退回的。
     expect(await asPlatform(() => returnMembersTeamBots(database))).toEqual({
       returned: [],
+      failed: [],
     });
     await forgetMarker();
     const third = await asPlatform(() => returnMembersTeamBots(database));
@@ -586,20 +845,63 @@ describe("going live", () => {
     });
   });
 
-  test("a demoted administrator's published bots stay; they cannot publish new ones", async () => {
+  test("a demoted administrator's published bots stay, even after a run where a return failed", async () => {
     await publishAs(former, formerBot);
-    // 上线那一次已经做过（上一条测试留下了记号）。
-    await asPlatform(() => returnMembersTeamBots(database));
-    await asPlatform(() => setRole(database, former, "user"));
+    // 普通用户发布的又一位员工，这次退回会失败。
+    await asPlatform(() => memberTeamBot(memberStuck, true));
+    await forgetMarker();
+    // 每一次退回都在事务里做：这一回事务都开不成。
+    const failing = new Proxy(database, {
+      get: (target, property) =>
+        property === "transaction"
+          ? () => Promise.reject(new Error("boom"))
+          : Reflect.get(target, property),
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    let first: { returned: string[]; failed: string[] };
+    let warned: unknown[][];
+    try {
+      first = await asPlatform(() => returnMembersTeamBots(failing));
+      warned = [...warn.mock.calls];
+    } finally {
+      warn.mockRestore();
+      info.mockRestore();
+    }
+    expect(first.returned).toEqual([]);
+    expect(first.failed).toContain(memberStuck);
+    expect(first.failed).not.toContain(formerBot);
+    expect(warned).toContainEqual([
+      JSON.stringify({
+        type: "team-bots-return-failed",
+        bot: memberStuck,
+        errorType: "Error",
+      }),
+    ]);
+    // 失败的那位还发布着，等人处理；记号照样记下了，失败的编号也在里面。
+    expect((await stateOf(memberStuck)).published).toBeTrue();
+    const [marker] = await asPlatform(() =>
+      database
+        .select({ value: enterpriseSettings.value })
+        .from(enterpriseSettings)
+        .where(eq(enterpriseSettings.key, MEMBERS_RETURNED_SETTING)),
+    );
+    expect(
+      (marker?.value as { failed?: string[] } | undefined)?.failed,
+    ).toContain(memberStuck);
 
+    // 退回之后把一位管理员降级、再跑一次：他发布的员工不动。
+    await asPlatform(() => setRole(database, former, "user"));
     expect(await asPlatform(() => returnMembersTeamBots(database))).toEqual({
       returned: [],
+      failed: [],
     });
     expect(await stateOf(formerBot)).toEqual({
       agent: "team",
       profile: "team",
       published: true,
     });
+    expect((await stateOf(memberStuck)).published).toBeTrue();
     await expect(publishAs(former, formerSecondBot)).rejects.toThrow(
       ADMIN_ONLY,
     );

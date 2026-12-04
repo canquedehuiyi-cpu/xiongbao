@@ -1,10 +1,10 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { ownerTenantOfBot } from "../agents/bot-owner";
 import {
   type AuditEventInput,
   type AuditStore,
   recordAuditEvent,
 } from "../audit";
-import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
@@ -16,11 +16,11 @@ import {
   pluginGrants,
   teamBotConsentDefaults,
   teamBotConsents,
-  teamBotPublications,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import { asksConsent, sharedBot } from "../team-bots/shared-bot";
 import { currentTenant } from "../tenant/context";
-import { type BrokerProvider, BROKERED_PROFILE, toolkitOfFor } from "./access";
+import { BROKERED_PROFILE, type BrokerProvider, toolkitOfFor } from "./access";
 import {
   type AppAccess,
   type AppAccessFacts,
@@ -30,9 +30,9 @@ import {
   type AppConnect,
   type AppProvider,
   accountOf,
-  type OwnerGrants,
   appAccessState,
   connectOf,
+  type OwnerGrants,
   ownerGrantsOf,
   REQUEST_KIND_FOR,
   type Unavailable,
@@ -708,25 +708,12 @@ export function appAccessMethods(context: {
     return servers;
   }
 
-  /** 已发布的 Team Bot 的主人，看的人不是主人时；其余为 null。与 `teamBots.credentialActorFor` 读同一张表。 */
+  /**
+   * 已发布的 Team Bot、或公开员工的主人，看的人不是主人时；其余为 null（`../team-bots/shared-bot`）。与
+   * `teamBots.credentialActorFor` 同一个判断。
+   */
   async function teamBotOwnerFor(agentId: string, userId: string) {
-    const [row] = await database
-      .select({ ownerUserId: agentProfiles.ownerUserId })
-      .from(teamBotPublications)
-      .innerJoin(
-        agentProfiles,
-        eq(agentProfiles.agentId, teamBotPublications.agentId),
-      )
-      .where(
-        and(
-          eq(teamBotPublications.agentId, agentId),
-          eq(teamBotPublications.tenantId, TEAM_TENANT),
-          isNull(agentProfiles.deletedAt),
-        ),
-      )
-      .limit(1);
-    const owner = row?.ownerUserId ?? null;
-    return owner && owner !== userId ? owner : null;
+    return asksConsent(await sharedBot(database, agentId), userId);
   }
 
   /** 这个人允许这位 Team Bot 不问就用自己账号的应用键：对这位员工的同意，或对所有员工的默认。 */
