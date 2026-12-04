@@ -53,8 +53,11 @@ import type { ProjectWikiLimits } from "../src/project-wiki/limits";
 import { READ_LIMIT_REACHED } from "../src/project-wiki/read-guard";
 import { createProjectWikiRoutes } from "../src/project-wiki/routes";
 import {
+  CHAIN_FAILED_NOTE,
   createProjectWikiRunner,
+  DEVICE_PAUSED_NOTE,
   type ProjectWikiRunner,
+  type ProjectWikiRunnerDeps,
 } from "../src/project-wiki/runner";
 import { createProjectWikiStore } from "../src/project-wiki/store";
 import {
@@ -369,6 +372,7 @@ let nextTurn: { steps: Step[]; instruction: string } | undefined;
 function makeRunner(
   bot: (instruction: string) => Step[],
   limits: Partial<ProjectWikiLimits> = {},
+  overrides: Partial<ProjectWikiRunnerDeps> = {},
 ) {
   const real = createTurnRunner({
     admission: async ({ signal }) => signal ?? new AbortController().signal,
@@ -435,6 +439,7 @@ function makeRunner(
       }).filter((tool: HeadlessTool) => names.has(tool.definition.name));
     },
     isReachable: (at) => channel.isReachable(at),
+    devicePaused: async (at) => (await deviceQueue.uncertain(at)) > 0,
     securityOf: async (owner, agentId) =>
       (
         await runAsTenant(owner, async () =>
@@ -447,6 +452,7 @@ function makeRunner(
         (agent) => agent.id === agentId,
       ),
     limits,
+    ...overrides,
   });
   current = runner;
   return runner;
@@ -925,6 +931,7 @@ describe("generating a project wiki", () => {
     );
     const runner = makeRunner(bot, { pagesPerRound: 3 });
     const queued = await queuedJob(project);
+    let turnsBefore = turns.length;
     try {
       expect(await runner.runRound(person, queued.id)).toBe("continue");
       expect(await runner.runRound(person, queued.id)).toBe("parked");
@@ -944,9 +951,10 @@ describe("generating a project wiki", () => {
         planned: 3,
       });
     } finally {
+      // Counted before the reconnect: its flush may start the next round at once.
+      turnsBefore = turns.length;
       if (!channel.isReachable(target)) connect();
     }
-    const turnsBefore = turns.length;
     // The reconnect's flush resumes the job.
     await eventually(async () => (await job(queued.id)).status === "done");
     await runner.idle();
@@ -1031,6 +1039,128 @@ describe("generating a project wiki", () => {
     await runner.idle();
     expect(await job(queued.id)).toMatchObject({ status: "done" });
     expect(await pagesOf(project)).toHaveLength(3);
+  });
+
+  test("a chain that fails unexpectedly ends its job failed and the next one runs", async () => {
+    const project = await gitProject();
+    let broken = true;
+    const runner = makeRunner(
+      wikiBot(THREE),
+      {},
+      {
+        readTools: async () => {
+          if (broken) throw new Error("the computer tools could not be built");
+          return [];
+        },
+      },
+    );
+    const first = await queuedJob(project);
+    runner.kick(person, first.id);
+    await runner.idle();
+    expect(await job(first.id)).toMatchObject({
+      status: "failed",
+      note: CHAIN_FAILED_NOTE,
+    });
+    expect(await runner.status(person, project.id)).not.toMatchObject({
+      state: "running",
+    });
+    // And the person can start it again at once.
+    broken = false;
+    const again = makeRunner(wikiBot(THREE));
+    await again.start(person, project.id, botX);
+    await again.idle();
+    expect(await again.status(person, project.id)).toMatchObject({
+      state: "ready",
+    });
+  });
+
+  test("a wiki round never asks the machine for a folder or a file that is not there", async () => {
+    const project = await gitProject();
+    const page: PageSpec = {
+      key: "architecture",
+      title: "架构",
+      cites: ["src/", "README.md"],
+      importance: 2,
+      // A folder read as a file, a guess that is not there, and two that are.
+      reads: [
+        "src/",
+        "src",
+        "package.json",
+        "lib/main.py",
+        "README.md",
+        "src/a.ts",
+      ],
+    };
+    const sent = reads().length;
+    const runner = makeRunner(wikiBot([page]));
+    await runner.start(person, project.id, botX);
+    await runner.idle();
+    const asked = reads()
+      .slice(sent)
+      .map((payload) => payload.path);
+    for (const path of ["src/", "src", "package.json", "lib/main.py"])
+      expect(asked).not.toContain(path);
+    expect(asked).toContain("README.md");
+    expect(asked).toContain("src/a.ts");
+    expect(await deviceQueue.uncertain(target)).toBe(0);
+    const [written] = await pagesOf(project);
+    // Not there is not "not read".
+    expect(written?.provenance.unread).toEqual([]);
+    expect((await bookOf(project)).book.state).toBe("ready");
+  });
+
+  test("a paused device stops the round, and the book says why", async () => {
+    const project = await gitProject();
+    // An action whose outcome is unknown pauses the machine until its owner has checked it.
+    await deviceQueue
+      .executeOnce(
+        target,
+        { key: `paused-${randomUUID()}`, action: "files.write", payload: {} },
+        async () => {
+          throw new Error("lost on the way");
+        },
+      )
+      .catch(() => undefined);
+    expect(await deviceQueue.uncertain(target)).toBe(1);
+    try {
+      // Checked before a round starts.
+      const sent = reads().length;
+      const before = started.length;
+      const runner = makeRunner(wikiBot(THREE));
+      await runner.start(person, project.id, botX);
+      await runner.idle();
+      expect(started.length).toBe(before);
+      expect(reads().length).toBe(sent);
+      const book = await bookOf(project);
+      expect(book.book.state).toBe("incomplete");
+      expect(await jobs.latest(person, book.id)).toMatchObject({
+        status: "incomplete",
+        note: DEVICE_PAUSED_NOTE,
+      });
+      // And met by the round's reads, when it pauses during one.
+      const blind = makeRunner(
+        wikiBot(THREE),
+        {},
+        {
+          devicePaused: async () => false,
+        },
+      );
+      await blind.start(person, project.id, botX);
+      await blind.idle();
+      expect(started.length).toBe(before + 1);
+      expect(reads().length).toBe(sent);
+      expect(await jobs.latest(person, book.id)).toMatchObject({
+        status: "incomplete",
+        note: DEVICE_PAUSED_NOTE,
+      });
+    } finally {
+      for (const review of await deviceQueue.reviews(target))
+        await deviceQueue.review(target, review.key, {
+          resolution: "checked_not_executed",
+          note: "测试",
+        });
+    }
+    expect(await deviceQueue.uncertain(target)).toBe(0);
   });
 
   test("a stale chain stops when its job was folded away", async () => {
@@ -1249,6 +1379,32 @@ describe("who may write a project's wiki", () => {
         body: JSON.stringify({ agentId }),
       }),
     );
+
+  test("a running job whose process went away can be started again", async () => {
+    const project = await gitProject();
+    const runner = makeRunner(wikiBot(THREE));
+    const routes = routesFor(runner);
+    const stuck = await queuedJob(project);
+    await jobs.claim(person, stuck.id, 60_000);
+    // Still within its lease: another process may be running it.
+    expect((await post(routes, project.id, botX)).status).toBe(409);
+    // The process went away with a deploy, and the lease ran out before anyone reconnected.
+    await asPerson(() =>
+      database
+        .update(projectWikiJobs)
+        .set({ updatedAt: new Date(Date.now() - 31 * 60_000) })
+        .where(eq(projectWikiJobs.id, stuck.id)),
+    );
+    const accepted = await post(routes, project.id, botX);
+    expect(accepted.status).toBe(202);
+    await runner.idle();
+    // The stuck job was folded into the new one, which finished the book.
+    expect(await job(stuck.id)).toMatchObject({ status: "incomplete" });
+    expect(await runner.status(person, project.id)).toMatchObject({
+      state: "ready",
+      pages: 3,
+    });
+  });
 
   test("only the person's own employees may write", async () => {
     const project = await gitProject();

@@ -3652,6 +3652,7 @@ await startupLifecycle.run(async (startup) => {
       runTurn: projectWikiTurnRunner,
       readTools: projectWikiReadTools,
       isReachable: (target) => deviceChannel.isReachable(target),
+      devicePaused: async (target) => (await deviceQueue.uncertain(target)) > 0,
       // The Bot's sensitive paths, the same list as the approval floor's, read in its owner's frame.
       securityOf: async (ownerUserId, agentId) =>
         (

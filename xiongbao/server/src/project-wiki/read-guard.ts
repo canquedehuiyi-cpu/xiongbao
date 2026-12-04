@@ -3,6 +3,7 @@ import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import { sensitivePath } from "../approvals/policy";
 import { NOT_ASKED } from "../approvals/service";
 import { ApprovalRefusedError } from "../approvals/types";
+import { DeviceDeliveryError } from "../devices/queue";
 
 /**
  * 写说明书那一轮的读取守门（规格 §5.2）：员工读项目文件之前先过这里。
@@ -15,6 +16,11 @@ import { ApprovalRefusedError } from "../approvals/types";
  *  - 设备离线就停下这一轮（`abort`），不把读取排进设备队列里等。
  *  - 只读这个项目：带 `root`（别的共享文件夹）的读取一律拒绝。
  *  - 按内容搜索的结果里，落在跳过文件上的行去掉。
+ *  - 不发一定会失败的读取：读目录（末尾带 `/`，或列表里是文件夹）答「这是目录」；读、列、查找、搜索之前
+ *    先按所在目录的列表（每轮每个目录列一次）确认路径在，不在就答「没有」，不发给设备。设备上一次失败的
+ *    操作会让设备暂停，等主人核查（`devices/queue.ts`）。列表被截断、判不准时照常发（这一轮的读取不进
+ *    设备队列，失败不会让设备暂停，见 `computer/runner-transport.ts` 的 `withUnqueuedReads`）。
+ *  - 别的原因读失败的文件记下「读取失败」；设备已暂停（结果不明的操作等着核查）就停下这一轮。
  *
  * 与规格 §5.2 的出入：不判「大仓库」（超过 10,000 个文件只按规划读）。设备一次最多列 500 条，判不准；
  * 读取量由每轮 `filesPerRound`、每本 `filesPerBook` 兜住（`limits.ts`）。
@@ -40,6 +46,14 @@ export const TOO_LARGE = "文件超过 1MB，已跳过。";
 export const NEEDS_ASKING = "需要先问，已跳过";
 const OTHER_FOLDER = "说明书只读这个项目里的文件，不读别的文件夹。";
 const DEVICE_OFFLINE = "项目所在的设备离线了，这一轮先停下。";
+const DEVICE_PAUSED_HERE = "项目所在的设备暂停了，这一轮先停下。";
+export const IS_DIRECTORY =
+  "这是目录，请用 computer_list_files 或 computer_glob 查看。";
+export const NO_SUCH_FILE = "没有这个文件。";
+const NO_SUCH_FOLDER = "没有这个文件夹。";
+const NOT_A_FOLDER = "这是文件，不是文件夹。";
+const NO_SUCH_PATH = "没有这个文件或文件夹。";
+export const READ_FAILED = "读取失败";
 
 export type ReadGuardContext = {
   /** 敏感路径清单：`sensitivePathsInForce(这位员工的安全设置)`。 */
@@ -52,9 +66,20 @@ export type ReadGuardContext = {
   /** 本轮、整本的读取数都还没到上限时记一次并答真。 */
   takeRead: () => boolean;
   deviceOnline: () => boolean;
-  /** 停下这一轮。 */
-  abort: () => void;
+  /** 停下这一轮：设备离线了，或者暂停了（有结果不明的操作等主人核查）。 */
+  abort: (why: "offline" | "paused") => void;
 };
+
+/** 项目里一个路径是什么：文件、文件夹、没有，或者判不准（列表被截断）。 */
+type Located = "file" | "folder" | "missing" | "unknown";
+
+/** 一个目录的列表（设备列的是整棵子树，路径相对项目根目录）。 */
+type Listing = { kinds: Map<string, "file" | "folder">; truncated: boolean };
+
+/** 设备暂停了：上一项操作结果不明，新的操作一概不接。 */
+export function devicePaused(error: unknown): boolean {
+  return error instanceof DeviceDeliveryError;
+}
 
 /** `./a/../b` 这样的写法化成仓库里的相对路径；跑出项目、绝对路径答 null。 */
 export function projectPath(path: string): string | null {
@@ -189,39 +214,144 @@ export function guardReadTools(
   tools: readonly HeadlessTool[],
   ctx: ReadGuardContext,
 ): HeadlessTool[] {
+  const lister = tools.find(
+    (tool) => tool.definition.name === "computer_list_files",
+  );
+  /** 这一轮列过的目录（守门自己列的）。 */
+  const listings = new Map<string, Promise<Listing>>();
+
+  const listingOf = (
+    folder: string,
+    context: Parameters<HeadlessTool["execute"]>[1],
+  ): Promise<Listing> => {
+    let listing = listings.get(folder);
+    if (!listing) {
+      listing = (async () => {
+        const result = await lister?.execute(folder ? { path: folder } : {}, {
+          ...context,
+          toolCallId: `${context.toolCallId}-where-${listings.size}`,
+        });
+        const kinds = new Map<string, "file" | "folder">();
+        const entries = field(result, "entries");
+        for (const entry of Array.isArray(entries) ? entries : []) {
+          const path = field(entry, "path");
+          const normal = typeof path === "string" ? projectPath(path) : null;
+          if (normal)
+            kinds.set(
+              normal,
+              field(entry, "kind") === "folder" ? "folder" : "file",
+            );
+        }
+        return { kinds, truncated: field(result, "truncated") !== false };
+      })();
+      // A listing that failed is not kept: the next question asks again.
+      listing.catch(() => listings.delete(folder));
+      listings.set(folder, listing);
+    }
+    return listing;
+  };
+
+  /**
+   * 路径在不在：从根目录往下，每层用这个目录的列表回答。列表是整棵子树，没截断就说得准；截断了而下一层
+   * 目录在列表里，就列那一层再看；下一层也不在列表里，判不准。只列确认在的目录，列表本身不会因为没有而失败。
+   */
+  const locate = async (
+    normal: string,
+    context: Parameters<HeadlessTool["execute"]>[1],
+  ): Promise<Located> => {
+    if (normal === "") return "folder";
+    if (!lister) return "unknown";
+    let folder = "";
+    for (;;) {
+      const listing = await listingOf(folder, context);
+      const kind = listing.kinds.get(normal);
+      if (kind) return kind;
+      if (!listing.truncated) return "missing";
+      const rest = folder ? normal.slice(folder.length + 1) : normal;
+      const next = rest.split("/")[0] ?? "";
+      const child = folder ? `${folder}/${next}` : next;
+      if (child === normal || listing.kinds.get(child) !== "folder")
+        return "unknown";
+      folder = child;
+    }
+  };
+
+  /** 设备上出了错：离线、暂停就停下这一轮，答一句；别的错答 null，由调用的地方处理。 */
+  const stopped = (error: unknown) => {
+    if (devicePaused(error)) {
+      ctx.abort("paused");
+      return refusal(DEVICE_PAUSED_HERE);
+    }
+    if (!ctx.deviceOnline()) {
+      ctx.abort("offline");
+      return refusal(DEVICE_OFFLINE);
+    }
+    return null;
+  };
+
   return tools.map((tool) => {
     const name = tool.definition.name;
     if (!GUARDED.has(name)) return tool;
+    const reading = name === "computer_read_file";
     const guarded: HeadlessTool = {
       ...tool,
       execute: async (args, context) => {
         if (field(args, "root") !== undefined) return refusal(OTHER_FOLDER);
         if (!ctx.deviceOnline()) {
-          ctx.abort();
+          ctx.abort("offline");
           return refusal(DEVICE_OFFLINE);
         }
         const asked = field(args, "path");
         const path = typeof asked === "string" ? asked : "";
         if (path) {
           // 列表、查找、搜索给的是目录（搜索也可能是文件，按目录看一样命中敏感清单）。
-          const reading = name === "computer_read_file";
           const reason = skipReason(reading ? path : `${path}/`, ctx);
           if (reason) {
             if (reading) ctx.onSkipped(path, reason);
             return { ...refusal(SKIPPED_BY_RULE(reason)), skipped: true };
           }
+          if (reading && /[\\/]$/.test(path.trim()))
+            return refusal(IS_DIRECTORY);
+          const normal = projectPath(path) ?? "";
+          let where: Located;
+          try {
+            where = await locate(normal, context);
+          } catch (error) {
+            const stop = stopped(error);
+            if (stop) return stop;
+            // The listing itself was refused or failed: not known, and the call goes as asked.
+            where = "unknown";
+          }
+          if (where === "missing")
+            return refusal(
+              reading
+                ? NO_SUCH_FILE
+                : name === "computer_grep"
+                  ? NO_SUCH_PATH
+                  : NO_SUCH_FOLDER,
+            );
+          if (reading && where === "folder") return refusal(IS_DIRECTORY);
+          if (!reading && name !== "computer_grep" && where === "file")
+            return refusal(NOT_A_FOLDER);
         }
-        const counted =
-          name === "computer_read_file" || name === "computer_grep";
+        const counted = reading || name === "computer_grep";
         if (counted && !ctx.takeRead()) return refusal(READ_LIMIT_REACHED);
         let result: unknown;
         try {
           result = await tool.execute(args, context);
         } catch (error) {
-          if (!refusedByApproval(error)) throw error;
-          if (name === "computer_read_file" && path)
-            ctx.onSkipped(path, NEEDS_ASKING);
-          return { ...refusal(`这个文件${NEEDS_ASKING}。`), skipped: true };
+          if (refusedByApproval(error)) {
+            if (reading && path) ctx.onSkipped(path, NEEDS_ASKING);
+            return { ...refusal(`这个文件${NEEDS_ASKING}。`), skipped: true };
+          }
+          const stop = stopped(error);
+          if (stop) return stop;
+          if (!reading) throw error;
+          if (path) ctx.onSkipped(path, READ_FAILED);
+          return {
+            ...refusal(`这个文件没读成，已跳过：${errorText(error)}`),
+            skipped: true,
+          };
         }
         return filtered(name, path, result, ctx);
       },
@@ -229,6 +359,9 @@ export function guardReadTools(
     return guarded;
   });
 }
+
+const errorText = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
 
 /** 设备答回来之后：大文件丢正文，列表和搜索结果去掉跳过的路径。 */
 function filtered(
