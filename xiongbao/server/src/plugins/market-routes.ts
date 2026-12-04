@@ -6,7 +6,9 @@ import type {
 import type { Hono, MiddlewareHandler } from "hono";
 import type { AgentActor } from "../agents/profile-types";
 import type { canManageAgent } from "../agents/profile-policy";
+import type { AdminScope } from "../auth/admin-scope";
 import type { AppVariables } from "../auth/guards";
+import { capabilityFor, currentTenant } from "../tenant/context";
 import { avatarAgentId } from "../tenant/provisioning";
 import type { AppAccessFacts, AppAccessState } from "./app-access";
 import type { AppDirectory } from "./app-access-store";
@@ -52,25 +54,30 @@ export function mountMarketRoutes(options: {
     work: () => Promise<T>,
   ) => Promise<T>;
   /**
-   * 管理员（带能力）时以 platform 做一次读，其余在本帧里做：管理员列「他能改的所有员工」，别人的私有员工
-   * 在各自主人的租户里，他自己的帧看不见。
+   * 管理员的门（`createAdminScope(...)`）：管理员（带能力）列「他能改的所有员工」时以 platform 读一次，别人的
+   * 私有员工在各自主人的租户里，他自己的帧看不见。没给时管理员也只在本帧里读。
    */
-  asAdminPlatform: <T>(
-    context: { var: AppVariables },
-    work: () => Promise<T>,
-  ) => Promise<T>;
+  adminScope?: Pick<AdminScope, "asAdminPlatform">;
   composioConfigured: boolean;
   directory: AppDirectory | undefined;
 }) {
   const { routes, store, requireUser, canManage, composioConfigured } = options;
+  /** 管理员的门，只给这次请求里持有能力的管理员（与 `team-bots/routes.ts` 同一道判断）。 */
+  const adminDoors = (actor: AgentActor) =>
+    options.adminScope &&
+    actor.role === "admin" &&
+    capabilityFor(currentTenant()) === "admin"
+      ? options.adminScope
+      : undefined;
 
   routes.get("/market", requireUser, async (context) => {
     const actor: AgentActor = context.var.actor;
     const isAdmin = actor.role === "admin";
     // 管理员的员工散在各人的租户里，以 platform 读；成员在自己的帧里读。两者都按 `canManageAgent` 挑：
     // 成员得到的就是他做主人、又不是系统的员工（系统员工装上去会被拒绝）。
-    const visible = isAdmin
-      ? await options.asAdminPlatform(context, () => store.botsHere())
+    const doors = adminDoors(actor);
+    const visible = doors
+      ? await doors.asAdminPlatform(context.var.actor, () => store.botsHere())
       : await store.botsHere();
     // 一个人的分身只出现在他自己的列表里：管理员能改它，但不在市场里替别人的分身装东西。
     const bots = visible.filter(

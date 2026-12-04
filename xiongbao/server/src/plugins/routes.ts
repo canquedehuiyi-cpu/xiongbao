@@ -5484,14 +5484,7 @@ export function createPluginRoutes(
     requireUser: signedInWithCapability,
     canManage: canManageAgent,
     asBotOwner,
-    asAdminPlatform: (context, work) => {
-      const actor = context.var.actor;
-      return actor?.role === "admin" &&
-        adminScope &&
-        capabilityFor(currentTenant()) === "admin"
-        ? adminScope.asAdminPlatform(actor, work)
-        : work();
-    },
+    ...(adminScope ? { adminScope } : {}),
     composioConfigured,
     directory: appDirectory,
   });
