@@ -518,7 +518,7 @@ describe("describing a Bot's actions in one app", () => {
     expect(readerPrompt).not.toContain(other.text);
   });
 
-  test("the save is held to today's checks: somebody who isn't an admin can't take actions away, and nothing changes", async () => {
+  test("the save is held to today's checks: somebody who neither administers nor owns the Bot can't take actions away, and nothing changes", async () => {
     const before = await held();
 
     const refused = await post(
@@ -528,11 +528,11 @@ describe("describing a Bot's actions in one app", () => {
     );
     expect(refused.status).toBe(403);
     expect(await refused.json()).toEqual({
-      error: "An administrator decides which Bots may reach a tool.",
+      error: "只能改你自己的员工的应用。",
       problems: [
         {
           ref: ref("GMAIL_FETCH_EMAILS"),
-          error: "An administrator decides which Bots may reach a tool.",
+          error: "只能改你自己的员工的应用。",
         },
       ],
     });

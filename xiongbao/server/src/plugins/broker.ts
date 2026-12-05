@@ -438,6 +438,16 @@ export type ComposioBroker = {
    */
   deleteAuthConfig(toolkit: string): Promise<void>;
   /**
+   * 这个部署自己在厂商那边已有的那份认证配置，当初是按什么认证方式建的（例如 `API_KEY`、`OAUTH2`）。
+   *
+   * `ensureAuthConfig` 答 `standing` 时，调用方自己可能一行记录都读不到：成员把平台应用加成自己的那一行时，
+   * 站点那份配置往往是别人先加时建的，记着它的行别人才读得到。这时按当天目录的答案记，就会和配置本身不一致
+   * （配置是 key，行记成 OAuth，人就连不上）。所以问配置本身。
+   *
+   * 没有自己的配置、配置读不出认证方式时答 null；没有这个方法的 broker（Arcade 不建配置）当作 null。
+   */
+  standingScheme?(toolkit: string): Promise<string | null>;
+  /**
    * Begin one person's connection to one app, answering the url they have to visit.
    *
    * THE URL IS A BEARER CAPABILITY. Whoever opens it attaches an account to this person's

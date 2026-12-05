@@ -12,6 +12,7 @@ import { PageEmpty, PageRows } from "@/components/layout/page-shell";
 import { RowMark } from "@/components/layout/row-mark";
 import { DeploymentClientsSection } from "@/components/plugins/deployment-clients";
 import { SettingsSection } from "@/components/settings/settings-section";
+import { Button } from "@/components/ui/button";
 import {
   Item,
   ItemActions,
@@ -21,6 +22,7 @@ import {
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { useManagePaths } from "@/lib/manage-paths";
+import { presetServers } from "@/lib/plugins/own-apps";
 import {
   moreAppsRow,
   moreAppsSectionDescription,
@@ -33,27 +35,44 @@ import {
   pluginsPageQueryOptions,
   pluginsProvider,
 } from "@/lib/plugins/queries";
+import { appErrorInWords } from "@/lib/plugins/tools-error";
 import { shows, useSettingsAudience } from "@/lib/settings/audience";
 import { useZh } from "@/lib/translations/queries";
 
 const TEAM_ADMIN = { who: "team-admin", edition: "team" } as const;
 
 /**
- * 连接子页里团队版管理员的「团队的应用」（spec §5.3.4 `#team-apps`，N21–N23）：原来的 管理 › 插件。三块：
- * 已为团队打开（原「已连接」）、发现应用（原「发现插件」）、更多应用（浏览应用）。每一行进那个应用自己的管理页，
- * 因为每家要设置的东西不一样（令牌、OAuth 客户端、实例地址、每个工具给哪些员工），一行放不下。
+ * 连接子页里团队版管理员的「站点预置」管理（spec §5.3.4 `#team-apps`，N21–N23；own-apps 规格 §5.2、§5.6）：
+ * 原来的 管理 › 插件。三块：已添加的站点预置、发现应用（原「发现插件」）、更多应用（浏览应用）。每一行进那个
+ * 应用自己的管理页，因为每家要设置的东西不一样（令牌、OAuth 客户端、实例地址、每个工具给哪些员工），一行放不下。
+ *
+ * 只列站点预置：管理员自己加的应用在「我的应用」里（`OwnAppsSection`）。管理员默认加给自己（规格 §5.3），
+ * 加成站点预置要明说：目录条目在它的应用页上按「加成站点预置」，按地址的用这一节标题行的按钮（去「按地址添加站点预置」那一页），平台目录里的
+ * 在目录页上选。
  *
  * 能浏览应用目录时，下面再跟一节部署专属客户端：那些客户端只为目录里的应用而设。
  */
 export function TeamAppsSection() {
   const audience = useSettingsAudience();
+  const paths = useManagePaths();
   return (
     <>
       <SettingsSection
+        action={
+          <Button
+            render={(props) => (
+              <Link {...props} {...paths.newCustomApp("preset")} />
+            )}
+            size="sm"
+            variant="outline"
+          >
+            按地址添加站点预置
+          </Button>
+        }
         audience={TEAM_ADMIN}
-        description="添加的应用对整个团队生效；哪些员工拿到它的工具，在应用自己的页面里决定。"
+        description="站点预置人人都能装给自己的员工，用的是各人自己的账号；用站点共用账号的，只给管理员的员工用。"
         id="team-apps"
-        title="团队的应用"
+        title="站点预置"
       >
         <TeamAppsParts />
       </SettingsSection>
@@ -118,7 +137,8 @@ function TeamAppsParts() {
     );
   }
 
-  const servers = plugins.data.servers ?? [];
+  // 只列站点预置：管理员自己加的在「我的应用」里。
+  const servers = presetServers(plugins.data);
   const catalogue = plugins.data.catalogue ?? [];
   const connected = new Set(
     (connections.data?.connections ?? []).map((row) => row.serverId),
@@ -139,12 +159,12 @@ function TeamAppsParts() {
   return (
     <>
       <Part
-        description="已为整个团队添加。打开一个来设置它需要的东西，以及哪些员工拿到它的工具。"
+        description="打开一个来设置它需要的东西，以及哪些员工拿到它的工具。"
         first
-        title="已为团队打开"
+        title="已添加的站点预置"
       >
         {servers.length === 0 ? (
-          <PageEmpty>还没有为团队打开任何应用。可用的都在下面。</PageEmpty>
+          <PageEmpty>还没有站点预置。可用的都在下面。</PageEmpty>
         ) : (
           <PageRows>
             {servers.map((server, index) => {
@@ -153,9 +173,12 @@ function TeamAppsParts() {
               return (
                 <React.Fragment key={server.id}>
                   {/* 链接本身不带子元素：`useRender` 合并属性，传进来的子元素会替换掉行自己的内容。 */}
+                  {/*
+                   * 按行 id 链接：管理员自己也可能有同一个目录条目的一份，按目录键打开的是他自己那份。
+                   */}
                   <Item
                     data-testid={`plugin-${server.id}`}
-                    render={<Link {...paths.plugin(key)} />}
+                    render={<Link {...paths.plugin(server.id)} />}
                     size="sm"
                   >
                     <RowMark>
@@ -169,7 +192,9 @@ function TeamAppsParts() {
                           server.lastError ? "text-destructive" : undefined
                         }
                       >
-                        {server.lastError ?? zh(server.summary)}
+                        {server.lastError
+                          ? appErrorInWords(server.lastError)
+                          : zh(server.summary)}
                       </ItemDescription>
                     </ItemContent>
                     <ItemActions>
@@ -192,11 +217,11 @@ function TeamAppsParts() {
       </Part>
 
       <Part
-        description="经过审核、这个版本会对接的第一方服务器。打开一个即可添加。"
+        description="经过审核、这个版本会对接的第一方服务器。打开一个，可以加成站点预置，也可以加到你自己的应用里。"
         title="发现应用"
       >
         {explore.length === 0 ? (
-          <PageEmpty>目录里的应用都已为团队打开。</PageEmpty>
+          <PageEmpty>目录里的应用都已加成站点预置。</PageEmpty>
         ) : (
           <PageRows>
             {explore.map((entry, index) => {

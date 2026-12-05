@@ -106,6 +106,7 @@ import { Route as AuthedSettingsApprovalsBoundariesIndexRouteImport } from './ro
 import { Route as AuthedSettingsApprovalsBoundariesNewRouteImport } from './routes/_authed/settings/approvals/boundaries_.new'
 import { Route as AuthedSettingsConnectionsAppsIndexRouteImport } from './routes/_authed/settings/connections/apps/index'
 import { Route as AuthedSettingsConnectionsAppsKeyRouteImport } from './routes/_authed/settings/connections/apps/$key'
+import { Route as AuthedSettingsConnectionsAppsNewRouteImport } from './routes/_authed/settings/connections/apps/new'
 import { Route as AuthedSettingsConnectionsKeysIndexRouteImport } from './routes/_authed/settings/connections/keys/index'
 import { Route as AuthedSettingsConnectionsKeysNewRouteImport } from './routes/_authed/settings/connections/keys/new'
 import { Route as AuthedSettingsConnectionsSkillsIndexRouteImport } from './routes/_authed/settings/connections/skills/index'
@@ -650,6 +651,12 @@ const AuthedSettingsConnectionsAppsKeyRoute =
     path: '/connections/apps/$key',
     getParentRoute: () => AuthedSettingsRouteRoute,
   } as any)
+const AuthedSettingsConnectionsAppsNewRoute =
+  AuthedSettingsConnectionsAppsNewRouteImport.update({
+    id: '/connections/apps/new',
+    path: '/connections/apps/new',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
 const AuthedSettingsConnectionsKeysIndexRoute =
   AuthedSettingsConnectionsKeysIndexRouteImport.update({
     id: '/connections/keys/',
@@ -817,6 +824,7 @@ export interface FileRoutesByFullPath {
   '/settings/approvals/boundaries/$index': typeof AuthedSettingsApprovalsBoundariesIndexRoute
   '/settings/approvals/boundaries/new': typeof AuthedSettingsApprovalsBoundariesNewRoute
   '/settings/connections/apps/$key': typeof AuthedSettingsConnectionsAppsKeyRoute
+  '/settings/connections/apps/new': typeof AuthedSettingsConnectionsAppsNewRoute
   '/settings/connections/keys/new': typeof AuthedSettingsConnectionsKeysNewRoute
   '/settings/connections/skills/$slug': typeof AuthedSettingsConnectionsSkillsSlugRoute
   '/settings/connections/skills/new': typeof AuthedSettingsConnectionsSkillsNewRoute
@@ -924,6 +932,7 @@ export interface FileRoutesByTo {
   '/settings/approvals/boundaries/$index': typeof AuthedSettingsApprovalsBoundariesIndexRoute
   '/settings/approvals/boundaries/new': typeof AuthedSettingsApprovalsBoundariesNewRoute
   '/settings/connections/apps/$key': typeof AuthedSettingsConnectionsAppsKeyRoute
+  '/settings/connections/apps/new': typeof AuthedSettingsConnectionsAppsNewRoute
   '/settings/connections/keys/new': typeof AuthedSettingsConnectionsKeysNewRoute
   '/settings/connections/skills/$slug': typeof AuthedSettingsConnectionsSkillsSlugRoute
   '/settings/connections/skills/new': typeof AuthedSettingsConnectionsSkillsNewRoute
@@ -1036,6 +1045,7 @@ export interface FileRoutesById {
   '/_authed/settings/approvals/boundaries_/$index': typeof AuthedSettingsApprovalsBoundariesIndexRoute
   '/_authed/settings/approvals/boundaries_/new': typeof AuthedSettingsApprovalsBoundariesNewRoute
   '/_authed/settings/connections/apps/$key': typeof AuthedSettingsConnectionsAppsKeyRoute
+  '/_authed/settings/connections/apps/new': typeof AuthedSettingsConnectionsAppsNewRoute
   '/_authed/settings/connections/keys/new': typeof AuthedSettingsConnectionsKeysNewRoute
   '/_authed/settings/connections/skills/$slug': typeof AuthedSettingsConnectionsSkillsSlugRoute
   '/_authed/settings/connections/skills/new': typeof AuthedSettingsConnectionsSkillsNewRoute
@@ -1147,6 +1157,7 @@ export interface FileRouteTypes {
     | '/settings/approvals/boundaries/$index'
     | '/settings/approvals/boundaries/new'
     | '/settings/connections/apps/$key'
+    | '/settings/connections/apps/new'
     | '/settings/connections/keys/new'
     | '/settings/connections/skills/$slug'
     | '/settings/connections/skills/new'
@@ -1254,6 +1265,7 @@ export interface FileRouteTypes {
     | '/settings/approvals/boundaries/$index'
     | '/settings/approvals/boundaries/new'
     | '/settings/connections/apps/$key'
+    | '/settings/connections/apps/new'
     | '/settings/connections/keys/new'
     | '/settings/connections/skills/$slug'
     | '/settings/connections/skills/new'
@@ -1365,6 +1377,7 @@ export interface FileRouteTypes {
     | '/_authed/settings/approvals/boundaries_/$index'
     | '/_authed/settings/approvals/boundaries_/new'
     | '/_authed/settings/connections/apps/$key'
+    | '/_authed/settings/connections/apps/new'
     | '/_authed/settings/connections/keys/new'
     | '/_authed/settings/connections/skills/$slug'
     | '/_authed/settings/connections/skills/new'
@@ -2067,6 +2080,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedSettingsConnectionsAppsKeyRouteImport
       parentRoute: typeof AuthedSettingsRouteRoute
     }
+    '/_authed/settings/connections/apps/new': {
+      id: '/_authed/settings/connections/apps/new'
+      path: '/connections/apps/new'
+      fullPath: '/settings/connections/apps/new'
+      preLoaderRoute: typeof AuthedSettingsConnectionsAppsNewRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
     '/_authed/settings/connections/keys/': {
       id: '/_authed/settings/connections/keys/'
       path: '/connections/keys'
@@ -2192,6 +2212,7 @@ interface AuthedSettingsRouteRouteChildren {
   AuthedSettingsApprovalsBoundariesIndexRoute: typeof AuthedSettingsApprovalsBoundariesIndexRoute
   AuthedSettingsApprovalsBoundariesNewRoute: typeof AuthedSettingsApprovalsBoundariesNewRoute
   AuthedSettingsConnectionsAppsKeyRoute: typeof AuthedSettingsConnectionsAppsKeyRoute
+  AuthedSettingsConnectionsAppsNewRoute: typeof AuthedSettingsConnectionsAppsNewRoute
   AuthedSettingsConnectionsKeysNewRoute: typeof AuthedSettingsConnectionsKeysNewRoute
   AuthedSettingsConnectionsSkillsSlugRoute: typeof AuthedSettingsConnectionsSkillsSlugRoute
   AuthedSettingsConnectionsSkillsNewRoute: typeof AuthedSettingsConnectionsSkillsNewRoute
@@ -2239,6 +2260,7 @@ const AuthedSettingsRouteRouteChildren: AuthedSettingsRouteRouteChildren = {
   AuthedSettingsApprovalsBoundariesNewRoute:
     AuthedSettingsApprovalsBoundariesNewRoute,
   AuthedSettingsConnectionsAppsKeyRoute: AuthedSettingsConnectionsAppsKeyRoute,
+  AuthedSettingsConnectionsAppsNewRoute: AuthedSettingsConnectionsAppsNewRoute,
   AuthedSettingsConnectionsKeysNewRoute: AuthedSettingsConnectionsKeysNewRoute,
   AuthedSettingsConnectionsSkillsSlugRoute:
     AuthedSettingsConnectionsSkillsSlugRoute,

@@ -224,6 +224,7 @@ tests/boundaries-replay.integration.test.ts
 tests/brand-server-copy.test.ts
 tests/brand-third-party.test.ts
 tests/brand.test.ts
+tests/broker-quota.integration.test.ts
 tests/brokered-accounts-schema.integration.test.ts
 tests/brokered-multiple-accounts.integration.test.ts
 tests/brokered-relist.integration.test.ts
@@ -414,6 +415,7 @@ tests/device-takeover.test.ts
 tests/devices.test.ts
 tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
+tests/directory-cache.test.ts
 tests/dockerfile-coding-tools.test.ts
 tests/dockerfile-runtime-tree.test.ts
 tests/drizzle-column-mappers.test.ts
@@ -585,6 +587,13 @@ tests/otel-exporter-compat.test.ts
 tests/otel-sdk-lifecycle.test.ts
 tests/outbound-guard.test.ts
 tests/own-app-tools-refresh.integration.test.ts
+tests/own-apps-brokered.integration.test.ts
+tests/own-apps-grants.integration.test.ts
+tests/own-apps-outbound.integration.test.ts
+tests/own-apps-rls.integration.test.ts
+tests/own-apps-routes.integration.test.ts
+tests/own-apps-store.integration.test.ts
+tests/own-apps-team-bots.integration.test.ts
 tests/owner-app-grants.integration.test.ts
 tests/owner-assembly-audit.test.ts
 tests/owner-grants-hardening.integration.test.ts
@@ -896,6 +905,7 @@ tests/three-tenant-demo.integration.test.ts
 tests/tool-calls-come-back.integration.test.ts
 tests/tool-chooser-sign-in.test.ts
 tests/tool-images.test.ts
+tests/tool-name-limit.test.ts
 tests/tool-output-offload.test.ts
 tests/tool-output-size.test.ts
 tests/tool-search.test.ts

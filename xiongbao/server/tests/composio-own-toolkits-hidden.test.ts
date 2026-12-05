@@ -82,6 +82,8 @@ function deployment() {
     createPluginRoutes(
       {
         serverUrls: async () => [],
+        // 浏览目录要先扣额度（规格 §5.5）；这一组不是测额度的，不限。
+        brokerQuota: { take: async () => ({ ok: true as const }) },
       } as unknown as PluginStore,
       signedIn,
       async () => true,
@@ -139,8 +141,8 @@ describe("the app directory leaves out Composio's own toolkits", () => {
       const response = await it.enable(slug);
       expect(response.status).toBe(400);
       expect(((await response.json()) as { error: string }).error).toBe(
-        // 本产品的原句：不在目录里就拒绝。
-        `${slug} is not an app Composio lists for this deployment.`,
+        // 本产品的原句：不在目录里就拒绝，成员也读得到，所以说中文，不提平台的名字。
+        `第三方平台的应用目录里没有「${slug}」。`,
       );
     }
   });

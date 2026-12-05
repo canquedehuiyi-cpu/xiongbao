@@ -28,6 +28,7 @@ import { queryClient } from "@/query-client";
 import { Route as SettingsRoute } from "@/routes/_authed/settings/route";
 import { Route as SetupRoute } from "@/routes/_authed/settings/setup";
 import { clearSkin, setSkin } from "@/skins/store";
+import { editRoute } from "./route-sandbox";
 import {
   AUDIENCES,
   type AudienceName,
@@ -37,7 +38,6 @@ import {
   stubFetchFor,
 } from "./settings-audience-kit";
 import { settleReactWork } from "./settle-react-work";
-import { editRoute } from "./route-sandbox";
 
 /*
  * 门控（spec §10.2）：先是节组件本身，再是按六种受众锁住的整张矩阵（文件末尾）。
@@ -760,6 +760,7 @@ function expectedTopicPage(
             sections: [
               "people",
               "permissions",
+              "app-quota",
               "sign-in",
               "identity-providers",
               "platform",
@@ -884,9 +885,11 @@ function expectedSubpage(path: SubpagePath, audience: AudienceName): Subpage {
     case "/settings/connections/apps":
       return {
         ...stays,
-        // ▲ 员工可用的连接器（`#connectors`）；★ 团队的应用、只用已批准的
-        // MCP 服务器。
+        // ▲ 我的应用（`#own-apps`）、给成员看的站点预置（`#site-presets`，管理员在管理那一节里看）、员工
+        // 可用的连接器（`#connectors`）；★ 站点预置的管理、只用已批准的 MCP 服务器。
         sections: [
+          ...(personal ? [] : ["own-apps"]),
+          ...(personal || admin ? [] : ["site-presets"]),
           ...(personal ? [] : ["connectors"]),
           ...(admin ? ["team-apps", "mcp-servers"] : []),
         ],
@@ -897,13 +900,14 @@ function expectedSubpage(path: SubpagePath, audience: AudienceName): Subpage {
       // U06、U07：团队版管理员画这一页，别人回这个应用自己的页。
       return admin ? stays : { href: "/settings/connections/apps/notion" };
     case "/settings/connections/apps/browse/composio":
-      return adminOrPersonal("/settings/connections/apps");
+      // 人人都能进：添加的应用进看的人自己的「我的应用」（own-apps 规格 §5.6）。
+      return stays;
     case "/settings/connections/apps/browse/arcade":
-      // 夹具里 Arcade 没接入：进得去的人被页面自己送回连接（管理员落在团队的应用那一节）。
+      // 夹具里 Arcade 没接入：进得去的人被页面自己送回连接，团队版落在站点预置那一节的锚点上。
       return {
-        href: admin
-          ? "/settings/connections/apps#team-apps"
-          : "/settings/connections/apps",
+        href: personal
+          ? "/settings/connections/apps"
+          : "/settings/connections/apps#team-apps",
       };
     case "/settings/connections/skills":
       // ★ 团队的技能；个人版这一节叫「技能管理」，给那一个人。

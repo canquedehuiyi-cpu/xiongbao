@@ -248,7 +248,7 @@ describe("团队管理", () => {
   ];
 
   test(
-    "节按 §5.3.7 排：成员、权限、登录、身份提供方、平台、部署设置",
+    "节按 §5.3.7 排：成员、权限、第三方应用额度、登录、身份提供方、平台、部署设置",
     async () => {
       const { container, finalHref } = await renderAt(
         "/settings/team",
@@ -263,6 +263,7 @@ describe("团队管理", () => {
       ).toEqual([
         "people",
         "permissions",
+        "app-quota",
         "sign-in",
         "identity-providers",
         "platform",

@@ -126,6 +126,51 @@ const TEAM_PLUGINS = {
 const h1 = (container: HTMLElement) =>
   container.querySelector("h1")?.textContent ?? null;
 
+/* ----------------------- 员工可用的连接器（Task 9 修复轮 2） ----------------------- */
+
+for (const audience of ["team-member", "team-admin"] as AudienceName[]) {
+  test(
+    `${audience}：员工可用的连接器不再说授予只是管理员的事，指向我的应用和站点预置`,
+    async () => {
+      const { container } = await renderAt(
+        "/settings/connections/apps",
+        audience,
+        { reads: { "/api/plugins": TEAM_PLUGINS } },
+      );
+      const connectors = await waitFor(() => {
+        const found = container.querySelector("section#connectors");
+        if (!found?.textContent?.includes("要装给员工"))
+          throw new Error("没画完");
+        return found;
+      });
+      const text = connectors.textContent ?? "";
+      // 成员也管自己的应用、装给自己的员工（own-apps 规格 §5.2、§5.6）。
+      expect(text).not.toContain("授予是管理员的动作");
+      expect(text).not.toContain("只有管理员看得到");
+      expect(text).toContain(
+        audience === "team-member"
+          ? "这些是你能装给自己员工的应用"
+          : "这些是员工能用的应用",
+      );
+      const links = [...connectors.querySelectorAll("a")].map((a) => [
+        a.textContent,
+        a.getAttribute("href"),
+      ]);
+      expect(links).toContainEqual([
+        "我的应用",
+        "/settings/connections/apps#own-apps",
+      ]);
+      expect(links).toContainEqual([
+        "站点预置",
+        audience === "team-member"
+          ? "/settings/connections/apps#site-presets"
+          : "/settings/connections/apps#team-apps",
+      ]);
+    },
+    TEST_MS,
+  );
+}
+
 /* ------------------------------ U04 ------------------------------ */
 
 test(
@@ -510,7 +555,7 @@ test(
 );
 
 test(
-  "团队版管理员在连接子页看到团队的应用（已为团队打开、发现应用）和只用已批准的 MCP 服务器",
+  "团队版管理员在连接子页看到站点预置的管理（已添加的站点预置、发现应用）和只用已批准的 MCP 服务器",
   async () => {
     const { container } = await renderAt(
       "/settings/connections/apps",
@@ -521,18 +566,25 @@ test(
     if (!team) throw new Error("没有 #team-apps 一节");
     const teamView = within(team as HTMLElement);
     expect(teamView.getByRole("heading", { level: 2 }).textContent).toBe(
-      "团队的应用",
+      "站点预置",
     );
     expect(team.textContent).toContain(TEAM_ADMIN_NOTE);
     const parts = teamView
       .getAllByRole("heading", { level: 3 })
       .map((heading) => heading.textContent);
-    expect(parts).toEqual(["已为团队打开", "发现应用", "更多应用"]);
-    // 已为团队打开的 Notion 指向它的管理页；还没打开的 Jira 在发现应用里。
+    expect(parts).toEqual(["已添加的站点预置", "发现应用", "更多应用"]);
+    // 已添加的 Notion 按它的行 id 指向它的管理页（管理员自己可能也有一份 Notion）；还没加的 Jira 在发现应用里。
     const notion = teamView.getByTestId("plugin-team:notion");
     expect(notion.getAttribute("href")).toBe(
-      "/settings/connections/apps/notion",
+      "/settings/connections/apps/team%3Anotion",
     );
+    // 按地址加站点预置的入口在这一节的标题行，去单独的一页。
+    expect(
+      teamView
+        .getByText("按地址添加站点预置")
+        .closest("a")
+        ?.getAttribute("href"),
+    ).toBe("/settings/connections/apps/new?target=preset");
     expect(teamView.getByTestId("plugin-jira").textContent).toContain("未添加");
     expect(teamView.getByTestId("plugin-directory").textContent).toContain(
       "浏览应用",
@@ -552,15 +604,21 @@ test(
       mcpView.getByRole("switch", { name: "只用已批准的 MCP 服务器" }),
     ).toBeTruthy();
     expect(settingKeysIn(mcp)).toEqual(["enterprise.mcpAllowlist"]);
-    // 节的顺序：你的格子、员工可用的连接器、团队的应用、MCP 服务器。
+    // 节的顺序：你的格子、我的应用、员工可用的连接器、站点预置的管理、MCP 服务器。管理员不另画给成员看的
+    // 「站点预置」一节：同一批预置就在管理那一节里。
     const titles = [...container.querySelectorAll("section > div h2, h2")]
       .map((heading) => heading.textContent)
       .filter((text, index, all) => all.indexOf(text) === index);
-    expect(titles.indexOf("团队的应用")).toBeLessThan(
+    expect(container.querySelector("#site-presets")).toBeNull();
+    expect(titles.indexOf("我的应用")).toBeGreaterThan(-1);
+    expect(titles.indexOf("我的应用")).toBeLessThan(
+      titles.indexOf("员工可用的连接器"),
+    );
+    expect(titles.indexOf("站点预置")).toBeLessThan(
       titles.indexOf("MCP 服务器"),
     );
     expect(titles.indexOf("员工可用的连接器")).toBeLessThan(
-      titles.indexOf("团队的应用"),
+      titles.indexOf("站点预置"),
     );
   },
   TEST_MS,
@@ -798,11 +856,12 @@ test("应用页：你的账号、团队账号、访问权限；团队版管理�
   expect(
     teamView.getByRole("switch", { name: "为这个部署启用 Notion" }),
   ).toBeTruthy();
+  // 「员工的主人可以把它给自己的员工」不再画：规格 §5.2 起它不拦任何人装预置。
   expect(
-    teamView.getByRole("switch", {
+    teamView.queryByRole("switch", {
       name: "让员工的主人可以把 Notion 给自己的员工",
     }),
-  ).toBeTruthy();
+  ).toBeNull();
   // 团队设置在你的账号、访问权限之后，而且是页面上最后一节：原来管理员页的几节（接入方式、工具、申请…）
   // 都是这一节里的小标题，不在节外另起平级的节（N24）。
   const headings = [...adminPage.querySelectorAll("h2")].map(
@@ -859,7 +918,7 @@ test(
 );
 
 test(
-  "团队的应用各行指向新的应用页（Task 22）",
+  "站点预置各行按行 id 指向新的应用页（Task 22）",
   async () => {
     const { container } = await renderAt(
       "/settings/connections/apps",
@@ -867,12 +926,123 @@ test(
       { reads: { "/api/plugins": TEAM_PLUGINS } },
     );
     const team = container.querySelector("section#team-apps") as HTMLElement;
+    // 按行 id：管理员自己也可能有同一个目录条目的一份，按目录键打开的是他自己那份。
     expect(
       within(team).getByTestId("plugin-team:notion").getAttribute("href"),
-    ).toBe("/settings/connections/apps/notion");
+    ).toBe("/settings/connections/apps/team%3Anotion");
     expect(
       within(team).getByTestId("plugin-directory").getAttribute("href"),
     ).toBe("/settings/connections/apps/browse/composio");
   },
   TEST_MS,
 );
+
+/* ----------------------- 修复第 3 轮：不存在的应用、成员看站点账号的预置 ----------------------- */
+
+test(
+  "地址里的应用不存在：标题不是地址里的编号，也不说「不需要你自己连接」",
+  async () => {
+    const { container } = await renderAt(
+      "/settings/connections/apps/own-deadbeef",
+      "team-member",
+      { reads: { "/api/plugins": APP_PAGE_PLUGINS } },
+    );
+    const page = pageOf(container);
+    expect(h1(page)).toBe("找不到这个应用");
+    expect(page.textContent).not.toContain("own-deadbeef");
+    expect(page.textContent).not.toContain("这个应用不需要你自己连接。");
+    expect(page.textContent).toContain("可能已经删掉了");
+    expect(page.querySelector("#app-settings")).toBeNull();
+  },
+  TEST_MS,
+);
+
+/** Notion 的站点预置用站点的账号：成员的员工装不上它。 */
+const SITE_NOTION = {
+  ...TEAM_PLUGINS.servers[0],
+  mine: false,
+  siteAccount: true,
+  catalogueKey: "notion",
+};
+/** 成员自己加的一份 Notion。 */
+const MY_OWN_NOTION = {
+  ...TEAM_PLUGINS.servers[0],
+  id: "own-7d0c9a52-3c1e-4f8e-9a0b-5d1f2e3c4b5a",
+  mine: true,
+  siteAccount: false,
+  catalogueKey: "notion",
+  addedBy: "member@example.com",
+};
+const SITE_ACCOUNT_SENTENCE =
+  "这个应用用的是站点的共用账号，只给管理员的员工用。";
+
+test(
+  "成员打开用站点账号的预置、还没加自己的一份：不给预置画「连接」，说一句那一份只给管理员的员工用",
+  async () => {
+    const { container } = await renderAt(
+      "/settings/connections/apps/team%3Anotion",
+      "team-member",
+      {
+        reads: {
+          "/api/plugins": { ...TEAM_PLUGINS, servers: [SITE_NOTION] },
+          "/api/plugins/connections": { connections: [], redirectUri: null },
+        },
+      },
+    );
+    const page = pageOf(container);
+    const view = within(page);
+    expect(h1(page)).toBe("Notion");
+    expect(page.textContent).toContain(SITE_ACCOUNT_SENTENCE);
+    expect(view.queryAllByRole("button", { name: "连接" })).toHaveLength(0);
+    expect(view.queryByText("你的账号")).toBeNull();
+    expect(page.textContent).not.toContain("没有员工能以你的身份使用它");
+    // 下面「我的应用」一节让他加自己的一份。
+    const own = page.querySelector("section#app-settings") as HTMLElement;
+    expect(
+      within(own).getByRole("switch", { name: "把 Notion 加到我的应用" }),
+    ).toBeTruthy();
+  },
+  TEST_MS,
+);
+
+test("成员已经加了自己的一份：从预置的行 id 进来，上半页读他自己那一行的连接状态；管理员照旧读预置", async () => {
+  const reads = {
+    "/api/plugins": {
+      ...TEAM_PLUGINS,
+      servers: [SITE_NOTION, MY_OWN_NOTION],
+    },
+    "/api/plugins/connections": {
+      connections: [
+        { ...MY_NOTION.connections[0], serverId: MY_OWN_NOTION.id },
+      ],
+      redirectUri: null,
+    },
+    "/api/plugins/access-requests": { requests: [] },
+  };
+  const member = await renderAt(
+    "/settings/connections/apps/team%3Anotion",
+    "team-member",
+    { reads },
+  );
+  const memberPage = pageOf(member.container);
+  const memberView = within(memberPage);
+  expect(memberPage.textContent).not.toContain(SITE_ACCOUNT_SENTENCE);
+  expect(memberView.getByText("你的账号")).toBeTruthy();
+  expect(memberView.getByRole("button", { name: /已连接/ })).toBeTruthy();
+  expect(memberView.getByRole("heading", { name: "访问权限" })).toBeTruthy();
+  cleanup();
+  queryClient.clear();
+
+  // 管理员：预置给他的员工用，上半页照旧是预置这一行，他自己没连预置。
+  const admin = await renderAt(
+    "/settings/connections/apps/team%3Anotion",
+    "team-admin",
+    { reads },
+  );
+  const adminPage = pageOf(admin.container);
+  const adminView = within(adminPage);
+  expect(adminPage.textContent).not.toContain(SITE_ACCOUNT_SENTENCE);
+  expect(adminView.getByText("你的账号")).toBeTruthy();
+  expect(adminView.queryByRole("button", { name: /已连接/ })).toBeNull();
+  expect(adminView.getAllByRole("button", { name: "连接" })).toHaveLength(1);
+}, 120000);

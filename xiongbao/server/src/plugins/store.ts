@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { connectAppRefusal } from "@xiongbao/shared/connect-prompt";
 import { isSystemMarker } from "@xiongbao/shared/xiongbao-actor";
 import {
@@ -10,6 +10,7 @@ import {
   isNull,
   like,
   ne,
+  notInArray,
   or,
   sql,
 } from "drizzle-orm";
@@ -86,9 +87,14 @@ import {
 import { sharedUseApprovals, sharedUseRequests } from "../db/schema/shared-use";
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { appsPage, appsPageZh, currentEdition } from "../edition";
-import type { OutboundLookup, OutboundPolicy } from "../net/outbound-guard";
+import {
+  createGuardedFetch,
+  type OutboundLookup,
+  type OutboundPolicy,
+} from "../net/outbound-guard";
 import { isProactiveInitiator } from "../proactive/initiator";
 import type { CheckPrivateShare } from "../proactive/private-share";
+import { presetsOnlyFor, sharedBot } from "../team-bots/shared-bot";
 import {
   capabilityFor,
   currentTenant,
@@ -117,6 +123,7 @@ import {
   type SchemeKind,
   schemeKind,
 } from "./broker";
+import { BrokerQuotaExhaustedError, createBrokerQuota } from "./broker-quota";
 import {
   type BrokeredAccountRecord,
   createAccountBook,
@@ -161,7 +168,14 @@ import {
 } from "./entra-access";
 import { type ListedTool, McpServerError } from "./mcp";
 import { registerDynamicClient } from "./oauth";
-import { grantedByOwner, ownerStillGives } from "./owner-grants";
+import { appAddressRefusal } from "./outbound-refusal";
+import {
+  type GivenApp,
+  grantedByOwner,
+  ownerStillGives,
+  SHARED_PRESET_ADMIN_ONLY,
+} from "./owner-grants";
+import { botMayUseSiteAccount, ownerIsAdmin } from "./owner-is-admin";
 import { shareTargetOf } from "./share-target";
 import {
   type AccountMode,
@@ -267,6 +281,16 @@ export type ServerRecord = {
   id: string;
   /** 目录条目的键；不是目录条目的行为 null。授予、上架、市场叫这个应用就用 `catalogueKey ?? id`。 */
   catalogueKey: string | null;
+  /**
+   * 这一行是不是看的人自己添加的（本人印记，规格 §5.1）：他是主人，令牌、登录方式、刷新、删除都归他。其余是
+   * 站点预置（`team` 印记），只有管理员能改。服务器判断，页面照它画「我的应用」和「站点预置」两节。
+   */
+  mine: boolean;
+  /**
+   * 站点预置调用时会不会用站点的账号（共用账号的应用，或这一行存了令牌，{@link reachesSiteAccount} 的同一个
+   * 判断，按预置本身读）。是的时候成员装不上，可以另加自己的一份（用户 2026-12-04 定）。本人行恒为 false。
+   */
+  siteAccount: boolean;
   title: string;
   logo: string | null;
   vendor: string;
@@ -710,6 +734,42 @@ export class ServerWriteRefusedError extends CustomServerRefusedError {
 }
 
 /**
+ * 应用加到哪里：`preset` 是站点预置（团队行，只有带能力的管理员写），`own` 是调用人自己的（本人印记的行）。
+ * 不说时，管理员和个人版是 `preset`，其他人是 `own`。
+ */
+export type ServerTarget = "own" | "preset";
+
+/**
+ * 目录条目已经是站点预置，调用人又要加一份自己的（规格 §5.2）。授予按目录键记，两份并存时，员工的授予会
+ * 悄悄从预置转到本人那份，所以拒绝，让人直接把预置装给员工。
+ */
+export class PresetExistsError extends CustomServerRefusedError {
+  constructor() {
+    super("站点已经提供了这个应用，直接装给员工就行。");
+    this.name = "PresetExistsError";
+  }
+}
+
+/**
+ * 调用人读不到这个应用：不存在，或者是别人的。两种一律这一句（规格 §5.3），不让人借写接口试出别人有哪些应用。
+ */
+export class ServerNotFoundError extends Error {
+  constructor() {
+    super("找不到这个应用。");
+    this.name = "ServerNotFoundError";
+  }
+}
+
+/**
+ * 本人行的编号。`mcp_servers.id` 是全局主键，所以随机，不从目录键或人推出来：编号会出现在错误信息、动作引用里，
+ * 不能带用户编号或邮箱，也不能撞上 `team:<key>`、`composio-<slug>` 这些别的路径的命名空间。
+ * 迁移 0003 的 `connector_stamp_insert` 只放行以 `own-` 开头的本人行。
+ */
+export function ownRowId(): string {
+  return `own-${randomUUID()}`;
+}
+
+/**
  * A state this deployment's own code says cannot exist, found existing.
  *
  * CRITERION. Nothing here is a vendor's doing, a credential's doing or anything a person asking can
@@ -1092,7 +1152,28 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
  * appear in either half. Model tool names may not contain one, so the offered name uses `__`.
  * Converting in one place, both ways, keeps the two spellings from drifting.
  */
-export const toolNameFor = (ref: string) => `mcp__${ref.replace("/", "__")}`;
+export function toolNameFor(ref: string): string {
+  const full = `mcp__${ref.replace("/", "__")}`;
+  if (full.length <= MODEL_TOOL_NAME_MAX) return full;
+  /*
+   * 超了上限（多数模型接口是 64 个字符，超了整轮请求被拒）：应用那一半原样留着，动作那一半截短，带上原名的
+   * 短摘要（{@link ALIAS_SUFFIX}）。同一个动作永远是同一个名字，开头相同的两个动作名字不同。应用留着，所以按
+   * 名字认应用的地方（引导里按系统分组、找工具、分身的来源）照旧认得；换回真正动作的只有一处：`callTool`
+   * 一进门（`canonicalToolRef`）。本人行的应用键是 `own-<36 位编号>`，光前缀就 47 个字符，平台的动作名又常常
+   * 很长，所以这一处不能省。不超的名字一个字都不改。
+   */
+  const slash = ref.indexOf("/");
+  const server = ref.slice(0, slash);
+  const tool = ref.slice(slash + 1);
+  const suffix = `_${createHash("sha256").update(tool).digest("hex").slice(0, 8)}`;
+  const room = MODEL_TOOL_NAME_MAX - `mcp__${server}__`.length - suffix.length;
+  return `mcp__${server}__${tool.slice(0, Math.max(0, room))}${suffix}`;
+}
+
+/** 给模型的工具名最多几个字符。 */
+const MODEL_TOOL_NAME_MAX = 64;
+/** {@link toolNameFor} 截短时动作名后面带的那一段：下划线和原名摘要的 8 位十六进制。 */
+const ALIAS_SUFFIX = /_[0-9a-f]{8}$/;
 
 export function refFromToolName(toolName: string): string | null {
   if (!toolName.startsWith("mcp__")) return null;
@@ -1414,26 +1495,55 @@ const reachedAsFor = (access: ServerAccess, actorId: string): string =>
     : DEPLOYMENT_ACTOR;
 
 /**
- * The outbound guard, for an MCP server whose URL an administrator typed rather than the catalogue.
+ * The outbound guard, for an MCP server whose address somebody other than this build chose.
  *
  * `customUrlRefusal` judged the string when it was stored; this has every request judged by where
- * the name resolves, and refuses redirects so the token is never carried across one. The policy is
- * the strict default: no private-host opt-in exists for custom servers, as the static rule has none.
- * A catalogue-pinned server keeps dialling as before. `lookup` is the resolver seam
- * ({@link PluginStoreOptions.outboundLookup}); absent, the system resolver answers.
+ * the name resolves, and refuses redirects so the token is never carried across one.
+ *
+ * WHICH ROWS. A custom server (no entry) always, as before. And every row of one person's own,
+ * catalogue entry or not (规格 §5.4): members of a team deployment are strangers to each other, so
+ * whatever a member's own row dials — an address they typed, an instance host they filled in, a
+ * pinned host whose name answers somewhere it should not — is a door into this deployment's network
+ * unless it is checked. A team row from the catalogue keeps dialling as before.
+ *
+ * `policy` is the store's one guard policy ({@link PluginStoreOptions.outboundLookup} and
+ * {@link PluginStoreOptions.customServerPrivateHosts}), never a fixed literal.
  */
 function tenantChosenOutbound(
+  row: { id: string },
   entry: CatalogueEntry | null,
   transport: TransportKind,
-  lookup: OutboundLookup | undefined,
-  allowPrivateHosts = false,
+  policy: OutboundPolicy,
 ): { outbound?: OutboundPolicy } {
-  if (entry !== null || transport !== "mcp") return {};
-  return {
-    outbound: {
-      ...(lookup ? { lookup } : {}),
-      ...(allowPrivateHosts ? { allowPrivateHosts: true } : {}),
-    },
+  if (transport !== "mcp") return {};
+  if (entry !== null && !isOwnRowId(row.id)) return {};
+  return { outbound: policy };
+}
+
+/**
+ * 是不是某个人自己添加的行（`own-` 开头，规格 §5.1），和 {@link notOwnRow} 同一条规则。外发检查按它判，
+ * 不按印记判：团队印记出现之前管理员加的目录行印的是他本人的租户（个人版上也一样），它们不是谁的本人行，
+ * 照旧直连目录写死的主机（个人版不变）。`own-` 前缀只留给本人行，按地址加站点预置时不许用。
+ */
+function isOwnRowId(id: string): boolean {
+  return id.startsWith("own-");
+}
+
+/**
+ * `work`, with a refusal of the outbound guard rethrown as `refusal(说应用的那句话)`. Any other
+ * failure passes through untouched.
+ */
+function inAppWords<Input, Output>(
+  work: (input: Input) => Promise<Output>,
+  refusal: (sentence: string) => Error,
+): (input: Input) => Promise<Output> {
+  return async (input) => {
+    try {
+      return await work(input);
+    } catch (error) {
+      const sentence = appAddressRefusal(error);
+      throw sentence ? refusal(sentence) : error;
+    }
   };
 }
 
@@ -1485,6 +1595,8 @@ export async function exchangeRefreshTokenOverHttp(input: {
   tokenUrl: string;
   client: OAuthClient;
   refreshToken: string;
+  /** Present for a row of one person's own: the request goes through the outbound guard. */
+  outbound?: OutboundPolicy;
 }): Promise<AccessToken> {
   const params = new URLSearchParams({
     grant_type: "refresh_token",
@@ -1497,7 +1609,8 @@ export async function exchangeRefreshTokenOverHttp(input: {
     params.set("client_secret", input.client.clientSecret);
   }
 
-  const response = await fetch(input.tokenUrl, {
+  const send = input.outbound ? createGuardedFetch(input.outbound) : fetch;
+  const response = await send(input.tokenUrl, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
@@ -1691,7 +1804,7 @@ export type AccessToken = {
  * `refreshTools` 的内部选项，只有 store 自己传，路由不传。
  *
  * - `exactRow`：`serverId` 就是准确的行 id，不经过「id 或 catalogue_key、team 行优先」的查找
- *   （批量刷新用，见 `requireServerRow`）。
+ *   （批量刷新用，见 `serverRowById`）。
  * - `reRegister: false`：遇到 vendor 逐出 client 也不重新注册（见 `connectionTokenFor`）。
  * - `writeAs`：列完清单之后的读写（工具行、服务器行、审计）放在哪个帧里跑；不给就是调用方的帧。
  *   给了它，写权限检查也在那个帧里做，列清单仍在调用方的帧里。
@@ -1700,6 +1813,11 @@ type RefreshOptions = {
   exactRow?: boolean;
   reRegister?: boolean;
   writeAs?: <T>(work: () => Promise<T>) => Promise<T>;
+  /**
+   * 本人经平台加的应用（`own-` 的 broker 行）这次列动作要不要扣本人一次浏览次数（规格 §5.5）。刷新接口说要；
+   * 添加时已经扣过，不再扣；其余内部的刷新（连接回调等）不扣。
+   */
+  countsAsBrowse?: boolean;
 };
 
 export type PluginStoreOptions = {
@@ -1754,26 +1872,36 @@ export type PluginStoreOptions = {
     actionNotAllowed?: true;
   }>;
   /**
-   * The resolver the outbound guard asks where a custom server's name points. Defaults to the
-   * system resolver. Injected by tests whose vendor hosts are reserved names that never resolve, so
-   * the guarded path reaches their stubbed `fetch` instead of stopping at `unresolved`.
+   * The resolver the outbound guard asks where a custom server's or a member's own row's name
+   * points. Defaults to the system resolver. Injected by tests whose vendor hosts are reserved
+   * names that never resolve, so the guarded path reaches their stubbed `fetch` instead of stopping
+   * at `unresolved`.
    */
   outboundLookup?: OutboundLookup;
   /**
-   * Let custom MCP servers live on a private or loopback address and plain http (a local mock in
-   * tests, a developer's own server). Off unless set; production never sets it.
+   * Let custom MCP servers and members' own rows live on a private or loopback address and plain
+   * http (a local mock in tests, a developer's own server). Off unless set. `index.ts` passes the
+   * server's `modelEndpointsAllowPrivateHosts`, which configuration refuses to turn on in production.
    */
   customServerPrivateHosts?: boolean;
-  /** Trading a refresh token for a short-lived access token. Defaults to a real HTTP exchange. */
+  /**
+   * Trading a refresh token for a short-lived access token. Defaults to a real HTTP exchange.
+   * `outbound` is present for a row of one person's own: the exchange then goes through the guard.
+   */
   exchangeRefreshToken?: (input: {
     tokenUrl: string;
     client: OAuthClient;
     refreshToken: string;
+    outbound?: OutboundPolicy;
   }) => Promise<AccessToken>;
-  /** RFC 7591 self-registration, for entries whose clientRegistration is dynamic. */
+  /**
+   * RFC 7591 self-registration, for entries whose clientRegistration is dynamic. `outbound` as for
+   * {@link exchangeRefreshToken}.
+   */
   registerClient?: (input: {
     registrationUrl: string;
     redirectUri: string;
+    outbound?: OutboundPolicy;
   }) => Promise<OAuthClient | null>;
   /**
    * Composio the broker, absent on a deployment that has not configured one.
@@ -1903,17 +2031,26 @@ function catalogueRowId(key: string) {
   return `${TEAM_TENANT}:${key}`;
 }
 
+/** 不是任何人的本人行（`own-` 行，规格 §5.1）。 */
+const notOwnRow = sql`${mcpServers.id} not like 'own-%'`;
+
 /**
- * Which of the rows a key names is "the caller's": the team's, then the frame's own, then the rest.
+ * Which of the rows a key names is "the caller's": the frame's own app (an `own-` row), then the
+ * team's, then an older row stamped with the frame, then the rest.
  *
  * Not a preference about tidiness. The SELECT policy admits `system` rows to every workspace, so the
  * team's `google-drive` and the deployment's own catalogue row carry the same key, and taking
  * whichever came first would hand a person somebody else's credential, tool list and grants. The
  * team's row is the one an administrator configured for everybody (G01-E P10); a row stamped with the
- * frame itself (one written before the team tenant existed) comes after it, and `system` last.
+ * frame itself that is not an `own-` row (one written before the team tenant existed) comes after it,
+ * and `system` last.
+ *
+ * 本人的应用（`own-` 行）排在最前（规格 §5.2）：授予按目录键记，不按行记。管理员可以在一些人已经有了自己那份
+ * 之后，再把同一个目录条目加成站点预置（他看不到别人的行，所以不拒绝）。对已有自己那份的人，他自己的行照旧
+ * 应答他员工的授予和调用，用的是他自己的令牌和账号，不会悄悄换成预置；别人读不到他的行，拿到的是预置。
  */
 function ownRowFirst() {
-  return sql`case when ${mcpServers.tenantId} = ${TEAM_TENANT} then 0 when ${mcpServers.tenantId} = ${currentTenant()} then 1 else 2 end`;
+  return sql`case when ${mcpServers.tenantId} = ${currentTenant()} and ${mcpServers.id} like 'own-%' then 0 when ${mcpServers.tenantId} = ${TEAM_TENANT} then 1 when ${mcpServers.tenantId} = ${currentTenant()} then 2 else 3 end`;
 }
 
 /**
@@ -2013,6 +2150,8 @@ export function createPluginStore(options: PluginStoreOptions) {
   const brokered = BROKERED_PROFILE[brokerProvider];
   /** 一个 broker 应用行的 url 说的是哪个应用，按活动提供商的解析器（Arcade 保留大小写）。 */
   const appOf = (url: string) => toolkitOfFor(brokerProvider, url);
+  /** 站点平台额度：每人每天通过平台的调用和浏览目录的次数（规格 §5.5）。路由读写它，`callTool` 扣它。 */
+  const brokerQuota = createBrokerQuota(database);
   /** 进行中的 Arcade 授权（X5）；方法并进 store，Composio 部署从不调用。 */
   const arcadeAttempts = createArcadeAttempts({
     database,
@@ -2041,11 +2180,36 @@ export function createPluginStore(options: PluginStoreOptions) {
    * to assert what a call was about to go out with.
    */
   const injectedVendor = options.callVendor;
-  const outboundLookup = options.outboundLookup;
-  const customServerPrivateHosts = options.customServerPrivateHosts === true;
-  const exchangeRefreshToken =
-    options.exchangeRefreshToken ?? exchangeRefreshTokenOverHttp;
-  const registerClient = options.registerClient ?? registerDynamicClient;
+  /*
+   * 外发检查的那一份策略：自定义地址和本人行的每一条外发请求都用它（规格 §5.4），列动作、调用、登录方式的
+   * 自助注册、回调换令牌、刷新令牌都是。私有地址只在服务器配置放开时放开，生产环境放不开（`config.ts` 的
+   * `privateHostsAllowed`）。
+   */
+  const guardPolicy: OutboundPolicy = {
+    ...(options.outboundLookup ? { lookup: options.outboundLookup } : {}),
+    ...(options.customServerPrivateHosts === true
+      ? { allowPrivateHosts: true }
+      : {}),
+  };
+  /**
+   * 一行的登录方式请求（自助注册、换令牌、刷新令牌）带的外发策略：本人行（`own-` 行，{@link isOwnRowId}）带
+   * {@link guardPolicy}，其余不带，照旧直连目录写死的端点。
+   */
+  const oauthOutbound = (row: { id: string }): { outbound?: OutboundPolicy } =>
+    isOwnRowId(row.id) ? { outbound: guardPolicy } : {};
+  /*
+   * 登录方式的两条请求被外发检查挡下时，说应用的话（见 `./outbound-refusal`），不转述检查写给模型接口的原话。
+   * 换令牌按传输失败抛，和列动作、调用被挡时一样；自助注册按拒绝抛，连接接口答 409 和这句话，调用时遇到
+   * 逐出后重新注册被挡，也把这句话交还调用。
+   */
+  const exchangeRefreshToken = inAppWords(
+    options.exchangeRefreshToken ?? exchangeRefreshTokenOverHttp,
+    (sentence) => new McpServerError(sentence),
+  );
+  const registerClient = inAppWords(
+    options.registerClient ?? registerDynamicClient,
+    (sentence) => new PluginRefusedError(sentence, null),
+  );
   // No default, unlike the seams above: there is no real implementation in this tree to fall back
   // to, and a deployment with no Composio key is supposed to have no broker. See `./broker`.
   /*
@@ -2245,6 +2409,182 @@ export function createPluginStore(options: PluginStoreOptions) {
       }
     });
     return true;
+  }
+
+  /**
+   * 删本人自己的平台应用时，他在平台那边的连接还有没有别的应用在用（规格 §5.3a）。
+   *
+   * - `"app"`：他还读得到同一个应用的另一行（站点预置，或者他名下的另一行）。连接是按「应用 + 人」记的，那一行
+   *   用的就是这个连接，所以整个留着，本地的连接行也不删。
+   * - `"provider"`：Arcade 按「人 + 认证提供商」存连接。他名下另一个平台应用、或者他连着的另一个应用和这个
+   *   是同一个提供商，在厂商那边撤销会连那个一起断（删 Gmail 连日历也断）。所以厂商那边不撤，只删这个应用在
+   *   本地的连接行。问不出提供商的当作同一个，留着：多留一个连接，好过弄断他在用的应用。
+   * - `null`：没有别的应用在用，照常撤本人的。
+   *
+   * 只读调用人自己能读到的行（本人的帧），不碰别人的。
+   */
+  async function ownConnectionStillUsed(input: {
+    rowId: string;
+    url: string;
+    toolkit: string;
+    userId: string;
+  }): Promise<"app" | "provider" | null> {
+    const [sameApp] = await database
+      .select({ id: mcpServers.id })
+      .from(mcpServers)
+      .where(and(eq(mcpServers.url, input.url), ne(mcpServers.id, input.rowId)))
+      .limit(1);
+    if (sameApp) return "app";
+
+    const authProviderOf = broker?.authProviderOf?.bind(broker);
+    if (!broker || !authProviderOf) return null;
+    const ownRows = await database
+      .select({ url: mcpServers.url })
+      .from(mcpServers)
+      .where(
+        and(
+          eq(mcpServers.tenantId, input.userId),
+          like(mcpServers.id, "own-%"),
+          ne(mcpServers.id, input.rowId),
+        ),
+      );
+    const connected = await database
+      .select({ toolkit: composioConnections.toolkit })
+      .from(composioConnections)
+      .where(
+        and(
+          eq(composioConnections.userId, input.userId),
+          eq(composioConnections.provider, brokerProvider),
+        ),
+      );
+    const others = new Set(
+      [
+        ...ownRows.map((row) => appOf(row.url)),
+        ...connected.map((row) => row.toolkit),
+      ].filter(
+        (toolkit): toolkit is string =>
+          toolkit !== null && toolkit !== input.toolkit,
+      ),
+    );
+    if (others.size === 0) return null;
+
+    // `undefined` 是没问出来（超时、厂商出错），`null` 是厂商说没有提供商。
+    const providerOf = (toolkit: string) =>
+      withVendorDeadline(() => authProviderOf(toolkit)).catch(() => undefined);
+    const provider = await providerOf(input.toolkit);
+    if (provider === null) return null;
+    if (provider === undefined) return "provider";
+    for (const other of [...others].sort()) {
+      const theirs = await providerOf(other);
+      if (theirs === undefined) return "provider";
+      if (theirs !== null && theirs.toLowerCase() === provider.toLowerCase())
+        return "provider";
+    }
+    return null;
+  }
+
+  /**
+   * 删站点预置、或把它切成共用账号时，还有谁的本人行在用这个应用的连接（规格 §5.3a）。
+   *
+   * 本人行可以先于预置存在（成员先加了自己的，管理员后加了预置），两边用的是同一个连接（按「应用 + 人」记）。
+   * 所以清扫预置时：
+   * - `app`：本人行就是这个应用的人。他的本人行还在用这个连接：连接行、账号行和厂商那边的连接都留着。
+   * - `provider`（只有 Arcade）：本人行是另一个应用、但和这个是同一个认证提供商的人。厂商按「人 + 提供商」存
+   *   连接，撤这个会连他本人行的那个一起断，所以厂商那边不撤，只删这个应用在本地的连接行。问不出提供商的当作
+   *   同一个，留着：多留一个连接，好过弄断他在用的应用。
+   *
+   * 读的是每个人的本人行，所以调用方先过 `requireServerWriter`，再在 {@link reachEveryPersonOn} 的帧里调。
+   * 答案只用来决定留谁，不返回给管理员。`people` 是这次清扫要处理的人，只为他们问提供商。
+   */
+  async function ownersStillUsing(
+    toolkit: string,
+    people: string[],
+  ): Promise<{ app: Set<string>; provider: Set<string> }> {
+    const rows = await database
+      .select({ tenantId: mcpServers.tenantId, url: mcpServers.url })
+      .from(mcpServers)
+      .where(like(mcpServers.id, "own-%"));
+    const app = new Set<string>();
+    const elsewhere = new Map<string, Set<string>>();
+    for (const row of rows) {
+      const theirs = appOf(row.url);
+      if (theirs === null) continue;
+      if (theirs === toolkit) app.add(row.tenantId);
+      else
+        elsewhere.set(
+          row.tenantId,
+          (elsewhere.get(row.tenantId) ?? new Set()).add(theirs),
+        );
+    }
+    const provider = new Set<string>();
+    const authProviderOf = broker?.authProviderOf?.bind(broker);
+    const candidates = [...new Set(people)]
+      .filter((person) => !app.has(person) && elsewhere.has(person))
+      .sort();
+    if (!authProviderOf || candidates.length === 0) return { app, provider };
+
+    // `undefined` 是没问出来（超时、厂商出错），`null` 是厂商说没有提供商。每个应用只问一次。
+    const asked = new Map<string, Promise<string | null | undefined>>();
+    const providerOf = (name: string) => {
+      const known = asked.get(name);
+      if (known) return known;
+      const answer = withVendorDeadline(() => authProviderOf(name)).catch(
+        () => undefined,
+      );
+      asked.set(name, answer);
+      return answer;
+    };
+    const ours = await providerOf(toolkit);
+    if (ours === null) return { app, provider };
+    for (const person of candidates) {
+      for (const other of [...(elsewhere.get(person) ?? [])].sort()) {
+        const theirs = await providerOf(other);
+        if (
+          ours === undefined ||
+          theirs === undefined ||
+          (theirs !== null && theirs.toLowerCase() === ours.toLowerCase())
+        ) {
+          provider.add(person);
+          break;
+        }
+      }
+    }
+    return { app, provider };
+  }
+
+  /**
+   * 只在本地结束一个人在一个应用上的连接：连接行、账号行删掉，记一条审计，厂商那边不问。给
+   * {@link ownersStillUsing} 答 `provider` 的人用：厂商那边的连接他本人行的应用还在用。
+   */
+  async function forgetConnectionHere(input: {
+    toolkit: string;
+    userId: string;
+    by: string;
+    reason: "mode_switched";
+  }): Promise<void> {
+    const [deleted] = await database
+      .delete(composioConnections)
+      .where(
+        and(
+          eq(composioConnections.toolkit, input.toolkit),
+          eq(composioConnections.userId, input.userId),
+        ),
+      )
+      .returning({ toolkit: composioConnections.toolkit });
+    await accounts.forget({ toolkit: input.toolkit, userId: input.userId });
+    if (!deleted) return;
+    await recordAuditEvent(auditStore, {
+      eventType: "mcp.account_disconnected",
+      targetType: "mcp_server",
+      targetId: input.toolkit,
+      payload: {
+        actor: input.by,
+        server: input.toolkit,
+        owner: input.userId,
+        reason: input.reason,
+        vendorRevocationRequested: false,
+      },
+    });
   }
 
   /**
@@ -2581,6 +2921,67 @@ export function createPluginStore(options: PluginStoreOptions) {
     }
   }
 
+  /** 这一行是不是当前这个人自己的：印记等于本人（不是 `team`、`system`、`platform`）。 */
+  function isCallersOwnRow(row: { tenantId: string }): boolean {
+    const frame = currentTenant();
+    return isPersonTenant(frame) && row.tenantId === frame;
+  }
+
+  /**
+   * 写一行服务器（令牌、登录方式、刷新、删除）之前的那道门。
+   *
+   * - 读不到（不存在，或者是别人的本人行）：{@link ServerNotFoundError}，不说是哪一种。
+   * - 本人的行：主人就行，不要管理员能力。
+   * - 其他（团队行、`system` 目录行）：{@link requireServerWriter}，和以前一样。
+   */
+  function requireRowWriter<T extends { tenantId: string }>(
+    row: T | undefined,
+  ): asserts row is T {
+    if (!row) throw new ServerNotFoundError();
+    if (isCallersOwnRow(row)) return;
+    requireServerWriter();
+  }
+
+  /** 本人行的印记：当前这个人。只有在一个人自己的帧里才有「自己的」应用。 */
+  function ownStamp(): string {
+    const frame = currentTenant();
+    if (!isPersonTenant(frame)) {
+      throw new PluginInvariantError(
+        "An app of one's own is added in that person's own frame.",
+      );
+    }
+    return frame;
+  }
+
+  /**
+   * 不说加到哪里时：管理员和个人版加成站点预置，其他人加给自己。
+   *
+   * 管理员按 `user_roles` 认，不按这次请求有没有能力：管理员没带能力的帧（例行任务、员工的一轮）照旧加不了，
+   * 而不是悄悄加成管理员自己的一份。`platform` 照旧写团队行。
+   */
+  async function defaultTarget(): Promise<ServerTarget> {
+    if (writesTeamServers() || currentEdition() === "personal") return "preset";
+    return (await holdsAdminRole(currentTenant())) ? "preset" : "own";
+  }
+
+  /**
+   * 加成本人的行之前：目录条目已经是站点预置就拒绝（{@link PresetExistsError}），会用到站点账号的预置除外
+   * （{@link presetBlocksOwnCopy}）。只看团队行；旧的、管理员本人印记的行是管理员自己的应用，不是预置。
+   */
+  async function refuseOverPreset(key: string): Promise<void> {
+    const presets = await database
+      .select()
+      .from(mcpServers)
+      .where(
+        and(
+          eq(mcpServers.tenantId, TEAM_TENANT),
+          or(eq(mcpServers.id, key), eq(mcpServers.catalogueKey, key)),
+        ),
+      );
+    for (const preset of presets)
+      if (await presetBlocksOwnCopy(preset)) throw new PresetExistsError();
+  }
+
   /**
    * Whether a team server's secret is read here through the broker rather than by id (G01-E P10, I8).
    *
@@ -2727,6 +3128,11 @@ export function createPluginStore(options: PluginStoreOptions) {
     actorId: string,
     access: ServerAccess,
     /**
+     * 经 broker 的应用读谁的那一行（{@link BrokeredRowsOf}）：发布出去的员工、别人的公开员工只认站点预置，
+     * 和 `callTool` 的站点账号门、共享闸门读同一行，账号也就是那一行说的账号。
+     */
+    whose: BrokeredRowsOf,
+    /**
      * `reRegister: false`：vendor 逐出 client（`invalid_client`）时只拒绝，不重新注册、不替换。
      * 连接回调列工具的路径（`discoverToolsOnConnect`）一律这样：替换的是全部署共享的 client，
      * 不能由一个成员的连接触发（G01-E P10）。
@@ -2823,7 +3229,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * per connector on any deployment, and the call it guards is a network round trip to the
        * vendor.
        */
-      const app = await brokeredAppRow(access.toolkit);
+      const app = await brokeredAppRow(access.toolkit, whose);
       const appScheme = app?.authScheme ?? null;
       if (schemeKind(appScheme) === "none") return {};
 
@@ -3308,6 +3714,7 @@ export function createPluginStore(options: PluginStoreOptions) {
             tokenUrl,
             client: stored.client,
             refreshToken,
+            ...oauthOutbound(row),
           });
 
           /*
@@ -3366,6 +3773,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           clientRegisteredAt: stored.registeredAt,
           registrationUrl,
           serverId: row.id,
+          serverTenantId: row.tenantId,
           refusal: clientReplaced,
         });
       }
@@ -3404,6 +3812,8 @@ export function createPluginStore(options: PluginStoreOptions) {
     clientRegisteredAt: Date | null;
     registrationUrl: string | undefined;
     serverId: string;
+    /** The row's stamp: a row of the caller's own is theirs to register again. */
+    serverTenantId: string;
     /** What to tell the person once the deployment has registered itself again. */
     refusal: string;
   }): Promise<never> {
@@ -3427,15 +3837,25 @@ export function createPluginStore(options: PluginStoreOptions) {
     }
 
     /*
-     * Only where the replacement can be stored (G01-E P10). The client is the deployment's, sealed to
-     * `team` beside its `team` server, and only an administrator holding the capability (or
-     * `platform`) writes there. A member's call that meets an evicted client is refused with the
-     * vendor's own answer, as when there is nowhere to register again; registering a client nobody
-     * could then store would leave one at the vendor that this deployment does not hold.
+     * Only where the replacement can be stored (G01-E P10). A `team` server's client is the
+     * deployment's, sealed to `team` beside it, and only an administrator holding the capability (or
+     * `platform`) writes there. A row of the caller's own is theirs, its client sealed to them, so the
+     * owner's own call registers it again (规格 §5.3). Anybody else's call that meets an evicted client
+     * is refused with the vendor's own answer, as when there is nowhere to register again;
+     * registering a client nobody could then store would leave one at the vendor that this
+     * deployment does not hold.
      */
-    if (!writesTeamServers()) throw error;
+    if (
+      !isCallersOwnRow({ tenantId: input.serverTenantId }) &&
+      !writesTeamServers()
+    )
+      throw error;
 
-    const fresh = await registerClient({ registrationUrl, redirectUri });
+    const fresh = await registerClient({
+      registrationUrl,
+      redirectUri,
+      ...oauthOutbound({ id: serverId }),
+    });
     // The vendor would not have us either. The first refusal is the one worth reporting: it says
     // what actually stopped the call, where this one says what stopped the recovery.
     if (!fresh) throw error;
@@ -3917,8 +4337,7 @@ export function createPluginStore(options: PluginStoreOptions) {
     client: OAuthClient;
     by: string;
   }): Promise<void> {
-    requireServerWriter();
-    const { entry } = await requireServer(input.serverId);
+    const { entry } = await writableServer(input.serverId);
     if (entry?.auth.kind !== "user-oauth") {
       throw new CustomServerRefusedError(
         `${input.serverId} is not reached with an OAuth client.`,
@@ -4010,6 +4429,8 @@ export function createPluginStore(options: PluginStoreOptions) {
     serverId: string,
     credentialId: string,
     kind: "mcp" | null,
+    /** 凭据必须带的印记：团队行是 `team`，本人的行是本人。 */
+    sealedTo: string = TEAM_TENANT,
   ): Promise<void> {
     /*
      * A server that takes no credential when it is added is refused here rather than at the caller,
@@ -4050,8 +4471,9 @@ export function createPluginStore(options: PluginStoreOptions) {
                * through the broker (G01-E P10). A token sealed to the administrator's own tenant
                * (one stored before P10) would be a server that answers nobody but its administrator;
                * it is refused here, in the same words, and stored again from the credentials screen.
+               * A person's own row takes a token sealed to that person instead (`sealedTo`).
                */
-              eq(credentialRows.tenantId, TEAM_TENANT),
+              eq(credentialRows.tenantId, sealedTo),
             ),
           )
       : [];
@@ -4116,14 +4538,53 @@ export function createPluginStore(options: PluginStoreOptions) {
     );
   }
 
-  async function requireServer(serverId: string) {
+  async function requireServer(serverId: string, presetsOnly = false) {
+    const row = await serverRowAt(serverId, presetsOnly);
+    if (!row) throw new CatalogueEntryUnknownError(serverId);
+    return resolvedRow(row);
+  }
+
+  /**
+   * {@link requireServer} 读的那一行，原样，读不到答 undefined。
+   *
+   * `presetsOnly`：给发布出去的员工、或别人用的公开员工解析（{@link carriesPresetsOnly}）。谁的 `own-` 行都不算，
+   * 同一个目录键调用人自己也有一份时，应答的仍是站点预置：本人行优先（{@link ownRowFirst}）只管一个人自己的员工。
+   */
+  async function serverRowAt(address: string, presetsOnly = false) {
     const [row] = await database
       .select()
       .from(mcpServers)
-      .where(atServerAddress(serverId))
+      .where(
+        presetsOnly
+          ? and(atServerAddress(address), notOwnRow)
+          : atServerAddress(address),
+      )
       .orderBy(ownRowFirst())
       .limit(1);
-    if (!row) throw new CatalogueEntryUnknownError(serverId);
+    return row;
+  }
+
+  /**
+   * 这一次 `callerId` 用这位员工，应用是不是只按站点预置解析（`../team-bots/shared-bot`，规格 §5.2a）：发布出去的
+   * 员工谁用都是；公开员工在别人用时是（用户 2026-12-04 定：公开员工按发布员工处理）。是的时候谁自己的应用都
+   * 不用，调用人自己同一个目录键的那一行不用，主人的行本来就读不到。主人用自己的公开员工仍是本人行优先。
+   *
+   * 在调用人的帧里读：看得到这位员工的人（受众、主人、`platform`）都看得到它的资料和发布。
+   */
+  async function carriesPresetsOnly(
+    botId: string,
+    callerId: string,
+  ): Promise<boolean> {
+    return presetsOnlyFor(await sharedBot(database, botId), callerId);
+  }
+
+  /**
+   * {@link requireServer} 的那一行，先过 {@link requireRowWriter}：写操作用它取行。读不到的答
+   * {@link ServerNotFoundError}，而不是「不是这个部署会连的服务器」。
+   */
+  async function writableServer(serverId: string) {
+    const row = await serverRowAt(serverId);
+    requireRowWriter(row);
     return resolvedRow(row);
   }
 
@@ -4134,14 +4595,13 @@ export function createPluginStore(options: PluginStoreOptions) {
    * 哪一行。经 `requireServer` 重新查找时，legacy `system` 行 `routines` 会解析成 catalogue_key 为
    * `routines` 的 `team:routines`，于是 system 行永远停在旧清单，team 行每次启动都被重写。
    */
-  async function requireServerRow(rowId: string) {
+  async function serverRowById(rowId: string) {
     const [row] = await database
       .select()
       .from(mcpServers)
       .where(eq(mcpServers.id, rowId))
       .limit(1);
-    if (!row) throw new CatalogueEntryUnknownError(rowId);
-    return resolvedRow(row);
+    return row;
   }
 
   function resolvedRow(row: typeof mcpServers.$inferSelect) {
@@ -4163,6 +4623,105 @@ export function createPluginStore(options: PluginStoreOptions) {
      */
     return { row, entry, access: accessFor(row, entry) };
   }
+
+  /**
+   * 截短过的工具名换回来的引用（{@link toolNameFor}）是哪个真正的动作。只有名字正好在上限、动作带着那段摘要时
+   * 才去问：在调用人的帧里，这个应用键下有哪些动作的名字以截剩的那段开头，截短以后和问的这个一样的那个就是。
+   * 找不到（或不是截短的名字）原样交回，后面的门照常说它不是一个工具。
+   */
+  async function canonicalToolRef(ref: string): Promise<string> {
+    const slash = ref.indexOf("/");
+    if (slash <= 0) return ref;
+    const server = ref.slice(0, slash);
+    const tool = ref.slice(slash + 1);
+    const name = `mcp__${server}__${tool}`;
+    if (name.length !== MODEL_TOOL_NAME_MAX || !ALIAS_SUFFIX.test(tool))
+      return ref;
+    const kept = tool.slice(0, -9);
+    const candidates = await database
+      .selectDistinct({ name: mcpTools.name })
+      .from(mcpTools)
+      .innerJoin(mcpServers, eq(mcpServers.id, mcpTools.serverId))
+      .where(
+        and(
+          eq(serverKeyOfToolRow, server),
+          sql`starts_with(${mcpTools.name}, ${kept})`,
+        ),
+      );
+    const real = candidates.find(
+      (candidate) => toolNameFor(`${server}/${candidate.name}`) === name,
+    );
+    return real ? `${server}/${real.name}` : ref;
+  }
+
+  /**
+   * 调用这一行会不会带上站点名下的凭据，也就是用站点运营者的账号做事（规格 §5.2，协调者裁定）。授予
+   * （{@link grantableApp}）和调用（`callTool`）问的是这同一个判断：
+   *
+   * - 经 broker 的应用：账号方式是共用一个账号（`account_mode = shared`），而且不是不需要认证的应用。
+   *   和 `connectionTokenFor` 发出团队账号的条件相同。
+   * - 用部署令牌的行（目录里的部署令牌条目、按地址加的服务器）：这一行存了令牌，而且不是调用人自己的
+   *   本人行。本人行的令牌是他自己的。
+   * - 其余（每人自己的登录、自己的 Entra 登录、内置应用和不需要凭据的条目）：不是。
+   */
+  async function reachesSiteAccount(
+    row: { tenantId: string; credentialId: string | null },
+    access: ServerAccess,
+    whose: BrokeredRowsOf,
+  ): Promise<boolean> {
+    const app =
+      access.credential === "brokered" && access.toolkit
+        ? await brokeredAppRow(access.toolkit, whose)
+        : undefined;
+    return siteAccountWith(row, access, app ?? undefined);
+  }
+
+  /** {@link reachesSiteAccount} 的判断本身，应用那一行由调用方读好（列表一次读全，不逐行再读）。 */
+  function siteAccountWith(
+    row: { tenantId: string; credentialId: string | null },
+    access: ServerAccess,
+    app: { accountMode: string | null; authScheme: string | null } | undefined,
+  ): boolean {
+    if (access.credential === "brokered") {
+      if (!access.toolkit) return false;
+      return (
+        app?.accountMode === "shared" && schemeKind(app.authScheme) !== "none"
+      );
+    }
+    if (access.credential === "deployment-token")
+      return row.credentialId !== null && !isCallersOwnRow(row);
+    return false;
+  }
+
+  /**
+   * 同一个应用已有的站点预置挡不挡成员另加自己的一份（用户 2026-12-04 定）：会用到站点账号的预置
+   * （{@link reachesSiteAccount}）成员装不上，所以不挡，他加自己的那份，他的员工按本人行优先用它；其余预置
+   * 人人能装，挡下来，答 {@link PresetExistsError}。读不出怎么连的预置按挡处理。
+   */
+  async function presetBlocksOwnCopy(
+    preset: typeof mcpServers.$inferSelect,
+  ): Promise<boolean> {
+    let resolved: ReturnType<typeof resolvedRow>;
+    try {
+      resolved = resolvedRow(preset);
+    } catch {
+      return true;
+    }
+    const { row, access } = resolved;
+    // 问的是预置本身：调用人自己名下同一个应用的行不能顶替它。
+    const app =
+      access.credential === "brokered" && access.toolkit
+        ? await brokeredAppRow(access.toolkit, "site")
+        : undefined;
+    return !siteAccountWith(row, access, app ?? undefined);
+  }
+
+  /**
+   * 问的是谁的那一行（规格 §5.2a）：`caller` 是调用人自己的 `own-` 行先应答，`site` 只看站点的行。没有默认值：
+   * 发布出去的员工和别人的公开员工只认站点预置，读同一个应用的几处（站点账号的门、取账号、共享闸门、轨迹）
+   * 必须读同一行，所以每个读的地方都得说清是谁的。
+   */
+  type BrokeredRowsOf = "caller" | "site";
 
   /** What a row that answers for an app is asked for: which row it is, and how the app connects. */
   type BrokeredAppRow = {
@@ -4209,9 +4768,10 @@ export function createPluginStore(options: PluginStoreOptions) {
    */
   async function brokeredAppRow(
     toolkit: string,
+    whose: BrokeredRowsOf,
   ): Promise<BrokeredAppRow | null> {
     const url = `${brokered.scheme}${toolkit}`;
-    return (await brokeredAppRowsAt([url])).get(url) ?? null;
+    return (await brokeredAppRowsAt([url], whose)).get(url) ?? null;
   }
 
   /**
@@ -4232,12 +4792,23 @@ export function createPluginStore(options: PluginStoreOptions) {
    *
    * EMPTY IN, EMPTY OUT AND NO QUERY, because `inArray` with no values is a statement no database
    * needs to be asked.
+   *
+   * 调用人自己的那一行先应答（规格 §5.3a，协调者裁定）：调用人名下的 `own-` 行排在最前，其余仍按编号。
+   * 不然一行旧的团队行 `composio-<slug>` 按编号排在 `own-` 前面，成员自己加的平台应用就被当成那一行，
+   * 账号方式、认证方式都读成它的，共用账号的团队行还会让他自己的应用被当成站点共用账号拒绝。
+   * 这和 {@link ownRowFirst} 是同一条规则。
+   *
+   * `whose` 为 `"site"` 时只看站点的行（不看任何人的 `own-` 行），仍按编号：问的是站点预置本身
+   * （管理员加成预置、团队账号、账号模式），管理员自己名下同一个应用的那一行不能顶替它。
    */
   async function brokeredAppRowsAt(
     urls: string[],
+    whose: BrokeredRowsOf,
   ): Promise<Map<string, BrokeredAppRow>> {
     const answering = new Map<string, BrokeredAppRow>();
     if (urls.length === 0) return answering;
+    const own = sql`${mcpServers.id} like 'own-%'`;
+    const notOwn = sql`${mcpServers.id} not like 'own-%'`;
     const rows = await database
       .select({
         id: mcpServers.id,
@@ -4250,8 +4821,19 @@ export function createPluginStore(options: PluginStoreOptions) {
         sharedVerified: mcpServers.sharedVerified,
       })
       .from(mcpServers)
-      .where(inArray(mcpServers.url, urls))
-      .orderBy(asc(mcpServers.id));
+      .where(
+        whose === "site"
+          ? and(inArray(mcpServers.url, urls), notOwn)
+          : inArray(mcpServers.url, urls),
+      )
+      .orderBy(
+        ...(whose === "caller"
+          ? [
+              sql`case when ${mcpServers.tenantId} = ${currentTenant()} and ${own} then 0 else 1 end`,
+            ]
+          : []),
+        asc(mcpServers.id),
+      );
     for (const row of rows) {
       if (!answering.has(row.url)) {
         answering.set(row.url, {
@@ -4270,7 +4852,7 @@ export function createPluginStore(options: PluginStoreOptions) {
 
   /** {@link brokeredAppRow}'s scheme, for the callers that ask only what the app is connected with. */
   async function brokeredAppScheme(toolkit: string): Promise<string | null> {
-    return (await brokeredAppRow(toolkit))?.authScheme ?? null;
+    return (await brokeredAppRow(toolkit, "caller"))?.authScheme ?? null;
   }
 
   /**
@@ -4426,8 +5008,127 @@ export function createPluginStore(options: PluginStoreOptions) {
     ...(options.sharedAdmits ? { sharedAudience: options.sharedAdmits } : {}),
   });
 
+  /**
+   * 一位员工在这些服务器行（应用键或行 id）上的应用授予，删掉并各写一行轨迹，答删掉了哪些（按引用排序，
+   * 答复不随删除顺序变）。`ownersOnly` 时只删主人做的（`granted_as = owner`）。
+   */
+  async function revokeAppGrantsOn(
+    serverIds: string[],
+    agentId: string,
+    by: string,
+    options: { ownersOnly: boolean },
+  ): Promise<string[]> {
+    if (serverIds.length === 0) return [];
+    const held = and(
+      eq(pluginGrants.kind, "mcp"),
+      eq(pluginGrants.agentId, agentId),
+      ...(options.ownersOnly ? [eq(pluginGrants.grantedAs, "owner")] : []),
+    );
+    const refs = (
+      await database
+        .select({ ref: pluginGrants.ref })
+        .from(pluginGrants)
+        .where(held)
+    )
+      .map((row) => row.ref)
+      .filter((ref) => serverIds.includes(ref.split("/")[0] ?? ""));
+    if (refs.length === 0) return [];
+    const removed = await database
+      .delete(pluginGrants)
+      .where(and(held, inArray(pluginGrants.ref, refs)))
+      .returning({ ref: pluginGrants.ref, grantedAs: pluginGrants.grantedAs });
+    for (const { ref, grantedAs } of removed)
+      await recordAuditEvent(auditStore, {
+        eventType: "configuration.changed",
+        targetType: grantTargetType("mcp"),
+        targetId: ref,
+        payload: {
+          actor: by,
+          change: "plugin_revoked",
+          kind: "mcp",
+          ref,
+          bot: agentId,
+          ...(grantedAs === "owner" ? { grantedAs: "owner" } : {}),
+        },
+      });
+    return removed.map((row) => row.ref).sort();
+  }
+
   return {
     ...arcadeAttempts,
+    /**
+     * 调用人是不是这个应用的主人：读得到这一行，而且它印记的是调用人本人（规格 §5.3，在服务器上判断，不信前端）。
+     * 团队行（站点预置）、`system` 目录行、读不到的行都答 false。按地址找行，和写操作同一个读法。
+     */
+    async ownsServer(serverId: string): Promise<boolean> {
+      const row = await serverRowAt(serverId);
+      return row !== undefined && isCallersOwnRow(row);
+    },
+
+    /**
+     * 授予要问的那几件事（`./owner-grants` 的 `ownerGrantRefusal`）：应答这个地址的那一行是不是调用人自己的、
+     * 是不是站点预置、调用会不会用站点的账号（{@link reachesSiteAccount}，和 `callTool` 同一个判断）。读不到、
+     * 或这一行连不上（目录条目已不在）为 null。和调用同一个读法（`serverRowAt`），所以同一个目录键在主人这里
+     * 应答的是他自己的行。
+     *
+     * 给了 `botId`、而它是发布出去的员工或别人的公开员工（{@link carriesPresetsOnly}，调用人按帧算）时，和调用
+     * 一样只按站点预置解析；这个地址只有调用人自己的一份时答 `ownOnPublishedBot`，好让授予说清为什么装不上
+     * （规格 §5.2a）。主人给自己的公开员工装自己的应用照常可以，只对主人自己生效。
+     */
+    async grantableApp(
+      serverId: string,
+      botId?: string,
+    ): Promise<GivenApp | null> {
+      const presetsOnly = botId
+        ? await carriesPresetsOnly(botId, currentTenant())
+        : false;
+      const found = await serverRowAt(serverId, presetsOnly);
+      if (!found) {
+        // 发布出去的员工：这个地址只有调用人自己的一份，就答「是本人应用，装不上」，不答读不到。
+        const own = presetsOnly ? await serverRowAt(serverId) : undefined;
+        return own && isCallersOwnRow(own)
+          ? {
+              own: true,
+              preset: false,
+              siteAccount: false,
+              ownOnPublishedBot: true,
+            }
+          : null;
+      }
+      let resolved: ReturnType<typeof resolvedRow>;
+      try {
+        resolved = resolvedRow(found);
+      } catch {
+        return null;
+      }
+      const { row, access } = resolved;
+      return {
+        own: isCallersOwnRow(row),
+        preset: row.tenantId === TEAM_TENANT,
+        siteAccount: await reachesSiteAccount(
+          row,
+          access,
+          presetsOnly ? "site" : "caller",
+        ),
+        ownOnPublishedBot: false,
+      };
+    },
+
+    /** 截短过的工具名换回来的引用是哪个真正的动作（{@link toolNameFor}）；不是截短的原样交回。 */
+    canonicalToolRef(ref: string): Promise<string> {
+      return canonicalToolRef(ref);
+    },
+
+    /** 这个人此刻是不是管理员，按 `user_roles`（`./owner-is-admin`）。 */
+    personIsAdmin(userId: string): Promise<boolean> {
+      return ownerIsAdmin(database, userId);
+    },
+
+    /** 这位员工能不能用站点的账号：主人此刻是管理员，或没有主人（`./owner-is-admin`）。 */
+    botMayUseSiteAccount(botId: string): Promise<boolean> {
+      return botMayUseSiteAccount(database, botId);
+    },
+
     /**
      * Add a server from the catalogue.
      *
@@ -4441,10 +5142,16 @@ export function createPluginStore(options: PluginStoreOptions) {
       instanceHost?: string;
       credentialId?: string;
       by: string;
+      /** 加成站点预置还是加给自己；不说见 {@link defaultTarget}。 */
+      target?: ServerTarget;
     }): Promise<ServerRecord> {
-      requireServerWriter();
+      const target = input.target ?? (await defaultTarget());
+      if (target === "preset") requireServerWriter();
+      // 行和它的凭据的印记：预置是 `team`，本人的行是本人。
+      const stamp = target === "own" ? ownStamp() : TEAM_TENANT;
       const resolved = resolveServerUrl(input.key, input.instanceHost);
       if (!resolved) throw new CatalogueEntryUnknownError(input.key);
+      if (target === "own") await refuseOverPreset(resolved.entry.key);
 
       /*
        * The pointer is checked here for the same reason it is on the path below: the refresh that
@@ -4484,6 +5191,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           resolved.entry.key,
           credentialId,
           serverCredentialKind(resolved.entry),
+          stamp,
         );
       }
 
@@ -4525,7 +5233,13 @@ export function createPluginStore(options: PluginStoreOptions) {
         .from(mcpServers)
         .where(
           and(
-            inArray(mcpServers.tenantId, [TEAM_TENANT, currentTenant()]),
+            /*
+             * 加给自己时只看自己的行：同一个人同一个目录条目只有一份（`UNIQUE (tenant_id, catalogue_key)`），
+             * 再加一次是同一行；团队行已经在上面被 {@link refuseOverPreset} 拒绝了。
+             */
+            target === "own"
+              ? eq(mcpServers.tenantId, currentTenant())
+              : inArray(mcpServers.tenantId, [TEAM_TENANT, currentTenant()]),
             or(
               eq(mcpServers.id, resolved.entry.key),
               eq(mcpServers.catalogueKey, resolved.entry.key),
@@ -4536,16 +5250,20 @@ export function createPluginStore(options: PluginStoreOptions) {
         .limit(1);
       // A row that is already here keeps its identity, however it was named when it arrived: the
       // pre-split ones are called exactly what this function used to write, and rewriting an id would
-      // orphan every grant, tool row and consent that points at it.
-      const rowId = existing?.id ?? catalogueRowId(resolved.entry.key);
+      // orphan every grant, tool row and consent that points at it. A person's new row takes a random
+      // id (`ownRowId`), never one derived from the key or the person.
+      const rowId =
+        existing?.id ??
+        (target === "own" ? ownRowId() : catalogueRowId(resolved.entry.key));
       requireNotBrokered(resolved.entry.key, existing);
 
       await database
         .insert(mcpServers)
         .values({
           id: rowId,
-          // The team's: every person's Bots may be granted it, and only an administrator changes it.
-          tenantId: TEAM_TENANT,
+          // A preset is the team's: every person's Bots may be granted it, and only an administrator
+          // changes it. An own row is the caller's, and nobody else can read it.
+          tenantId: stamp,
           title: resolved.entry.title,
           vendor: resolved.entry.vendor,
           url: resolved.url,
@@ -4651,8 +5369,16 @@ export function createPluginStore(options: PluginStoreOptions) {
        * as the admin adding it, since there is no deployment credential to ask with.
        */
       actorId?: string;
+      /**
+       * 加成站点预置还是加给自己；不说见 {@link defaultTarget}。加给自己时 `id` 只是检查过的名字，行的编号是
+       * {@link ownRowId}：别人的行读不到，按名字找不出「这个名字已经在了」。
+       */
+      target?: ServerTarget;
     }): Promise<ServerRecord> {
-      requireServerWriter();
+      const target = input.target ?? (await defaultTarget());
+      if (target === "preset") requireServerWriter();
+      const stamp = target === "own" ? ownStamp() : TEAM_TENANT;
+      const rowId = target === "own" ? ownRowId() : input.id;
       const refusal = customUrlRefusal(input.url);
       if (refusal) throw new CustomServerRefusedError(refusal);
 
@@ -4675,6 +5401,12 @@ export function createPluginStore(options: PluginStoreOptions) {
       if (input.id === "composio") {
         throw new CustomServerRefusedError(
           "composio is the name of this deployment's own Composio screen, so a server added there could never be opened. Choose another.",
+        );
+      }
+      // 同一个道理：`/settings/connections/apps/new` 是「按地址添加」那一页，排在 `apps/$key` 前面。
+      if (input.id === "new") {
+        throw new CustomServerRefusedError(
+          "new 是「按地址添加」那一页的地址，叫这个名字的应用打不开。请换一个。",
         );
       }
 
@@ -4725,6 +5457,16 @@ export function createPluginStore(options: PluginStoreOptions) {
           `以 arcade- 开头的名字属于这个部署启用的 Arcade 应用，${input.id} 不能用作按地址添加的服务器名。请换一个。`,
         );
       }
+      /*
+       * `own-` 只留给每个人自己添加的行（规格 §5.1）。外发检查（{@link isOwnRowId}）、只认站点预置的读法
+       * （{@link notOwnRow}、`brokeredAppRowsAt("site")`）、删应用时找谁还在用，都按这个前缀认本人行；站点预置要是
+       * 也能叫这个名字，就会被当成某个人自己的行。加给自己时编号本来就是 {@link ownRowId}，名字不进编号，所以只拦预置。
+       */
+      if (target === "preset" && isOwnRowId(input.id)) {
+        throw new CustomServerRefusedError(
+          `以 own- 开头的名字留给每个人自己添加的应用，${input.id} 不能用作站点预置的名字。请换一个。`,
+        );
+      }
       if (!/^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$/.test(input.id)) {
         throw new CustomServerRefusedError(
           "A server name is lower-case letters, numbers and hyphens.",
@@ -4771,6 +5513,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * address of the caller's choosing, which is the whole of what this refuses.
        */
       const credentialId = input.credentialId?.trim() || undefined;
+      // 本人的新行刚拿到随机编号，库里不会有它。
       const [existing] = await database
         .select({
           url: mcpServers.url,
@@ -4785,7 +5528,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           entraScope: mcpServers.entraScope,
         })
         .from(mcpServers)
-        .where(eq(mcpServers.id, input.id));
+        .where(eq(mcpServers.id, rowId));
 
       /*
        * Before the address rule below, because it is the stronger statement about the same write.
@@ -4795,7 +5538,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * app a set of connections belongs to, and no absence of a credential makes that write
        * survivable. See {@link requireNotBrokered}.
        */
-      requireNotBrokered(input.id, existing);
+      requireNotBrokered(rowId, existing);
 
       // How it is reached once this write lands, or why it may not be.
       const entra = decideEntraScope(
@@ -4825,18 +5568,19 @@ export function createPluginStore(options: PluginStoreOptions) {
         // it, whatever the vendor is, because nothing here knows the vendor.
         await requireCredentialOfKind(
           input.title,
-          input.id,
+          rowId,
           credentialId,
           "mcp",
+          stamp,
         );
       }
 
       const written = await database
         .insert(mcpServers)
         .values({
-          id: input.id,
-          // The team's, like a catalogue server (G01-E P10).
-          tenantId: TEAM_TENANT,
+          id: rowId,
+          // A preset is the team's, like a catalogue server (G01-E P10); an own row is the caller's.
+          tenantId: stamp,
           title: input.title,
           vendor: new URL(input.url).hostname,
           url: input.url,
@@ -4913,11 +5657,11 @@ export function createPluginStore(options: PluginStoreOptions) {
       await recordAuditEvent(auditStore, {
         eventType: "configuration.changed",
         targetType: "mcp_server",
-        targetId: input.id,
+        targetId: rowId,
         payload: {
           actor: input.by,
           change: "mcp_server_added",
-          server: input.id,
+          server: rowId,
           url: input.url,
           // Named in the trail, because "who added a server nobody reviewed" is a question somebody
           // will ask and the answer should not require reading the catalogue of a past build.
@@ -4930,13 +5674,13 @@ export function createPluginStore(options: PluginStoreOptions) {
 
       // A marked server is asked what it offers as the admin adding it, on their own Entra token.
       await this.refreshTools(
-        input.id,
+        rowId,
         entra.scope ? (input.actorId ?? "") : undefined,
       );
       const added = (await this.listServers()).find(
-        (server) => server.id === input.id,
+        (server) => server.id === rowId,
       );
-      if (!added) throw new CatalogueEntryUnknownError(input.id);
+      if (!added) throw new CatalogueEntryUnknownError(rowId);
       return added;
     },
 
@@ -4970,12 +5714,12 @@ export function createPluginStore(options: PluginStoreOptions) {
       token: string;
       by: string;
     }): Promise<ServerRecord> {
-      requireServerWriter();
+      // 本人的行要主人，团队行要带能力的管理员，读不到就是找不到（`requireRowWriter`）。
+      const { row, entry, access } = await writableServer(input.serverId);
       const plaintext = input.token.trim();
       if (!plaintext) {
-        throw new CustomServerRefusedError("A token is required.");
+        throw new CustomServerRefusedError("请填写访问令牌。");
       }
-      const { row, entry, access } = await requireServer(input.serverId);
       requireNotBrokered(input.serverId, row);
       if (access.credential !== "deployment-token") {
         throw new CustomServerRefusedError(
@@ -5063,8 +5807,9 @@ export function createPluginStore(options: PluginStoreOptions) {
 
       // As on both add paths: a bad token is reported now rather than the first time a Bot uses it.
       await this.refreshTools(row.id);
+      // By the row, which is the id the list carries: `name` is the catalogue key for a catalogue row.
       const replaced = (await this.listServers()).find(
-        (server) => server.id === name,
+        (server) => server.id === row.id,
       );
       if (!replaced) throw new CatalogueEntryUnknownError(input.serverId);
       return replaced;
@@ -5244,7 +5989,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * row only stops the next enable from using it. So the answer says whether such an app stands.
        */
       const stillInUseByEnabledApp = adminConnectOnly(
-        await brokeredAppScheme(input.toolkit),
+        (await brokeredAppRow(input.toolkit, "site"))?.authScheme ?? null,
       );
       return { removed, stillInUseByEnabledApp };
     },
@@ -5293,13 +6038,24 @@ export function createPluginStore(options: PluginStoreOptions) {
        * prevent. It decides what config is created at the vendor, and it is what this row records.
        */
       connection: BrokerConnection;
+      /**
+       * 加成站点预置还是加给自己（规格 §5.3a）；不说见 {@link defaultTarget}。
+       *
+       * 加给自己：在本人名下建一行（{@link ownRowId}，同一个应用再加一次是同一行），指向站点那份认证配置。
+       * 站点还没有那份配置时照样由 `ensureAuthConfig` 建，用的是站点的平台身份；本人不能建、改、删它。
+       * 同一个应用已经是站点预置时拒绝（{@link PresetExistsError}），用站点共用账号的预置除外
+       * （{@link presetBlocksOwnCopy}）。
+       */
+      target?: ServerTarget;
     }): Promise<ServerRecord> {
       // Before anything at all. A deployment with no key has no catalogue for this app to have been
       // chosen from, so there is nothing here to half-do and nothing to say but the setting.
       if (!broker) throw new BrokerUnconfiguredError();
+      const target = input.target ?? (await defaultTarget());
       // Before the broker is asked for anything: a config made at Composio for a row this frame
-      // could not then write would be one nothing here names (G01-E P10).
-      requireServerWriter();
+      // could not then write would be one nothing here names (G01-E P10). 加给自己要在本人的帧里。
+      if (target === "preset") requireServerWriter();
+      const stamp = target === "own" ? ownStamp() : TEAM_TENANT;
 
       const url = `${brokered.scheme}${input.slug}`;
       if (appOf(url) !== input.slug) {
@@ -5309,13 +6065,63 @@ export function createPluginStore(options: PluginStoreOptions) {
       }
 
       /*
+       * 加给自己：同一个应用已经是站点预置（团队行）就拒绝（用站点共用账号的除外），在问厂商之前，厂商那边什么都不建。本人名下已经有
+       * 这个应用就是那一行，不再建第二行。站点预置的编号照旧是 `composio-<slug>`。
+       */
+      let rowId = `${brokered.idPrefix}${input.slug}`;
+      if (target === "own") {
+        const presets = await database
+          .select()
+          .from(mcpServers)
+          .where(
+            and(eq(mcpServers.tenantId, TEAM_TENANT), eq(mcpServers.url, url)),
+          );
+        for (const preset of presets)
+          if (await presetBlocksOwnCopy(preset)) throw new PresetExistsError();
+        const [mine] = await database
+          .select({ id: mcpServers.id })
+          .from(mcpServers)
+          .where(
+            and(
+              eq(mcpServers.tenantId, stamp),
+              eq(mcpServers.url, url),
+              like(mcpServers.id, "own-%"),
+            ),
+          )
+          .orderBy(asc(mcpServers.id))
+          .limit(1);
+        /*
+         * 本人已经加过这个应用：就是那一行，不再问平台（认证配置、列动作都不做），也不扣次数。要重新列动作
+         * 用应用页上的刷新，那一次扣浏览次数（规格 §5.5）。不然反复按添加就能不花额度、一直替站点去问平台。
+         */
+        if (mine) {
+          const existing = (await this.listServers()).find(
+            (server) => server.id === mine.id,
+          );
+          if (existing) return existing;
+        }
+        /*
+         * 第一次加：建认证配置、列动作，都用站点的平台密钥问平台，所以扣本人一次浏览次数，超了在问平台之前
+         * 拒绝。删了再加也一样扣。个人版不限。
+         */
+        if (!mine && currentEdition() !== "personal") {
+          const taken = await brokerQuota.take(stamp, "browse");
+          if (!taken.ok) throw new BrokerQuotaExhaustedError("browse");
+        }
+        rowId = mine?.id ?? ownRowId();
+      }
+      /** 加给自己问调用人自己的那一行，加成预置问站点那一行（见 {@link brokeredAppRowsAt}）。 */
+      const whose = target === "own" ? "caller" : "site";
+
+      /*
        * WHAT THE ROW ALREADY SAYS, READ BEFORE ANYTHING IS WRITTEN, because after the upsert this
        * question cannot be asked any more — the insert below would have answered it.
        *
        * It is the scheme the app's ANSWERING row records, which is what every brokered reader
        * resolves and is not always the row the upsert names. See {@link brokeredAppRow}.
        */
-      const recorded = await brokeredAppScheme(input.slug);
+      const recorded =
+        (await brokeredAppRow(input.slug, whose))?.authScheme ?? null;
 
       /*
        * A server-to-server grant's config carries this deployment's own client, read out of the vault
@@ -5361,9 +6167,18 @@ export function createPluginStore(options: PluginStoreOptions) {
        * were made against is gone from Composio — that is why one had to be created — so the new
        * scheme is the only true thing to record about the app.
        */
+      /*
+       * 没有记下的、配置又是现成的：问配置本身建成了什么（{@link ComposioBroker.standingScheme}）。加给自己时
+       * 这是常态：站点那份配置多半是别人先加时建的，记着它的那一行只有他读得到；本人删掉自己的行也不删配置，
+       * 配置可以比所有行都活得久。问不出来才退回目录的答案。
+       */
+      const standing =
+        configured === "standing" && recorded === null
+          ? ((await broker.standingScheme?.(input.slug)) ?? null)
+          : null;
       const scheme =
         configured === "standing"
-          ? (recorded ?? schemeFor(input.connection))
+          ? (recorded ?? standing ?? schemeFor(input.connection))
           : schemeFor(input.connection);
 
       /*
@@ -5373,13 +6188,16 @@ export function createPluginStore(options: PluginStoreOptions) {
        * server id to reach for — which is how four review rounds each moved one site onto the
        * resolved row and left the next one standing. See {@link _EnableNamesTheRow}: after this
        * statement there is exactly one id in scope, and it is the answering row's.
+       *
+       * `rowId` 是这条插入要写的编号。加成预置时它就是拼出来的 `composio-<slug>`，下面照旧不拿它当应答行，
+       * 应答行重新读；加给自己时本人那一行就是应答行（{@link brokeredAppRowsAt} 让它排在最前），两者是同一个。
        */
       await database
         .insert(mcpServers)
         .values({
-          id: `${brokered.idPrefix}${input.slug}`,
-          // The team's, like every server (G01-E P10).
-          tenantId: TEAM_TENANT,
+          id: rowId,
+          // The team's, like every server (G01-E P10) — or, added as one's own, the caller's.
+          tenantId: stamp,
           title: input.title,
           logo: input.logo ?? null,
           // The broker, whoever publishes the app behind it. `vendor` is what the first-party rule
@@ -5498,8 +6316,10 @@ export function createPluginStore(options: PluginStoreOptions) {
        * in a binding so that nothing below can take it by mistake.
        */
       const answering =
-        (await brokeredAppRow(input.slug))?.id ??
-        `${brokered.idPrefix}${input.slug}`;
+        target === "own"
+          ? rowId
+          : ((await brokeredAppRow(input.slug, "site"))?.id ??
+            `${brokered.idPrefix}${input.slug}`);
 
       /**
        * WHICH ROW EACH ACT OF AN ENABLE NAMES, WRITTEN DOWN BECAUSE NOTHING ELSE CAN SAY IT.
@@ -5661,7 +6481,6 @@ export function createPluginStore(options: PluginStoreOptions) {
      * delete-then-revoke leaves live secrets no server references and no operation can reach.
      */
     async removeServer(serverId: string, by: string): Promise<void> {
-      requireServerWriter();
       const [existing] = await database
         .select({
           id: mcpServers.id,
@@ -5684,6 +6503,11 @@ export function createPluginStore(options: PluginStoreOptions) {
         .where(atServerAddress(serverId))
         .orderBy(ownRowFirst())
         .limit(1);
+      /*
+       * 本人的行要主人，团队行要带能力的管理员，读不到就是找不到（`requireRowWriter`）。本人的行不是 `team`，
+       * 所以下面的 `reach` 不开门：撤的只是本人看得到的，即本人的令牌、本人的连接和本人员工的授予。
+       */
+      requireRowWriter(existing);
 
       /*
        * The row this removal is about, resolved once and then named by identity.
@@ -5692,15 +6516,15 @@ export function createPluginStore(options: PluginStoreOptions) {
        * re-read `serverId`, which was safe only while the address and the row were the same string: a
        * second resolution inside one removal is a second chance to land on a different row — the
        * platform's rather than the caller's — and half a connector released from one row and half from
-       * another is a state nobody can explain to an administrator. When no row matched, `serverId` is
-       * kept, so the delete stays a no-op exactly as it was.
+       * another is a state nobody can explain to an administrator. A row the caller cannot read was
+       * refused above as not found.
        */
-      const target = existing?.id ?? serverId;
+      const target = existing.id;
       // The app as the rest of the deployment names it: `credentials.provider` and the prefix of a
       // `plugin_grants.ref` hold the catalogue key, never a row's own identity, so releasing them has
       // to ask with the key. A row that arrived without an entry — a typed URL, a brokered app — is
       // its own name, which is what the address the caller used already is.
-      const entryKey = existing?.catalogueKey ?? serverId;
+      const entryKey = existing.catalogueKey ?? serverId;
 
       /*
        * EVERY PERSON'S ROWS FOR A TEAM SERVER, not only the ones this frame can see (G01-E P21, I5).
@@ -5717,13 +6541,14 @@ export function createPluginStore(options: PluginStoreOptions) {
        * again the moment the same server was added back, with nobody asked.
        *
        * So those reads and writes run as `platform`, and nothing else does. Narrow on three sides:
-       * only after `requireServerWriter` above (an administrator holding the capability, or
-       * `platform` itself), only for a `team` server (a `system` catalogue row keeps its frame-bound
-       * removal, so this door never deletes a catalogue row), and only rows keyed by this server: its
-       * entry key, its toolkit, its row id. The server's own secret and the trail stay in the
-       * caller's frame.
+       * only after `requireRowWriter` above, which for a team server is `requireServerWriter` (an
+       * administrator holding the capability, or `platform` itself), only for a `team` server (a
+       * `system` catalogue row and a person's own row keep their frame-bound removal, so this door
+       * never deletes a catalogue row or reaches past the owner), and only rows keyed by this
+       * server: its entry key, its toolkit, its row id. The server's own secret and the trail stay
+       * in the caller's frame.
        */
-      const team = existing?.tenantId === TEAM_TENANT;
+      const team = existing.tenantId === TEAM_TENANT;
       const reach = <T>(work: () => Promise<T>): Promise<T> =>
         reachEveryPersonOn(team, work);
 
@@ -5872,7 +6697,28 @@ export function createPluginStore(options: PluginStoreOptions) {
        */
       const toolkit = existing ? accessFor(existing, null).toolkit : null;
 
-      if (toolkit) {
+      /*
+       * 本人自己的平台应用（规格 §5.3a）：删的只是本人那一行。站点的认证配置是整个站点每个应用一份，别人的行
+       * 可能正指着它，所以不删；撤的只是本人的连接，而且只在本人没有别的应用还在用它的时候
+       * （{@link ownConnectionStillUsed}）。Arcade 按提供商连带结束兄弟应用的那一段也不走：只断本人、
+       * 且本人没有别的应用在用的那个连接。旧的、管理员本人印记的行是他自己的应用，同样处理。
+       */
+      const ownRow = isCallersOwnRow(existing);
+      const me = currentTenant();
+      const kept =
+        toolkit && ownRow
+          ? await ownConnectionStillUsed({
+              rowId: target,
+              url: existing.url,
+              toolkit,
+              userId: me,
+            })
+          : null;
+      /** 只有本人的、而且同一个连接还有别的应用在用时，厂商那边一个都不撤。 */
+      const askVendor = kept === null;
+      const mine = ownRow ? eq(composioConnections.userId, me) : undefined;
+
+      if (toolkit && kept !== "app") {
         /*
          * Read before anything is deleted, because the revokes below need the people and the rows
          * are where the people are. Sorted, so two removals of the same app revoke in the same
@@ -5882,18 +6728,41 @@ export function createPluginStore(options: PluginStoreOptions) {
           database
             .select({ userId: composioConnections.userId })
             .from(composioConnections)
-            .where(eq(composioConnections.toolkit, toolkit))
+            .where(and(eq(composioConnections.toolkit, toolkit), mine))
             .orderBy(asc(composioConnections.userId)),
         );
-        const people = withConnection;
+        const withoutConnection = askVendor
+          ? await reach(() =>
+              accountsWithoutConnection(
+                ownRow ? { toolkit, userId: me } : { toolkit },
+              ),
+            )
+          : [];
+        /*
+         * 删的是站点的行时，本人行还在用这个连接的人留下（{@link ownersStillUsing}）：`app` 的人什么都不碰，
+         * `provider` 的人厂商那边不撤、只删本地的连接行。在平台帧里数，只用来决定留谁。删本人自己的行不用数。
+         */
+        const owners = ownRow
+          ? { app: new Set<string>(), provider: new Set<string>() }
+          : await reach(() =>
+              ownersStillUsing(toolkit, [
+                ...withConnection.map((person) => person.userId),
+                ...withoutConnection.map((held) => held.userId),
+              ]),
+            );
+        const stillOwned = [...owners.app].sort();
+        const people = withConnection.filter(
+          (person) => !owners.app.has(person.userId),
+        );
         /*
          * 连接行已经没了、账号表里还记着账号的人（见 `accountsWithoutConnection`）：只撤他的第二个账号。
          * 他名字下在这个应用上没有连接，撤他的名字撤的是他在同一认证提供商下别的应用的连接（Arcade 按
          * 提供商存连接）——那是他正在用的，与这次移除无关。所以不撤名字、不接兄弟级联；只有真撤掉了
          * 第二个账号才记审计。没有第二个账号的人什么都不做，账号行随下面的 `forgetApp` 一起删掉。
          */
-        const accountsOnly = await reach(() =>
-          accountsWithoutConnection({ toolkit }),
+        const accountsOnly = withoutConnection.filter(
+          (held) =>
+            !owners.app.has(held.userId) && !owners.provider.has(held.userId),
         );
         const furtherEnded = new Set<string>();
         for (const held of accountsOnly) {
@@ -5928,14 +6797,16 @@ export function createPluginStore(options: PluginStoreOptions) {
          */
         const vendorRevocationRequested = new Map<string, boolean>();
         for (const connection of connected) {
+          const vendorToo =
+            askVendor && !owners.provider.has(connection.userId);
           vendorRevocationRequested.set(
             connection.userId,
-            broker
+            broker && vendorToo
               ? await broker.revoke({ userId: connection.userId, toolkit })
               : false,
           );
           // 每个人在这个应用上的另一个账号也一并撤掉；团队身份没有另一个账号。
-          if (connection.userId !== teamIdentity) {
+          if (vendorToo && connection.userId !== teamIdentity) {
             await revokeFurtherAccounts(
               toolkit,
               connection.userId,
@@ -5949,9 +6820,21 @@ export function createPluginStore(options: PluginStoreOptions) {
         await reach(() =>
           database
             .delete(composioConnections)
-            .where(eq(composioConnections.toolkit, toolkit)),
+            .where(
+              and(
+                eq(composioConnections.toolkit, toolkit),
+                mine,
+                stillOwned.length > 0
+                  ? notInArray(composioConnections.userId, stillOwned)
+                  : undefined,
+              ),
+            ),
         );
-        await reach(() => accounts.forgetApp(toolkit));
+        await reach(() =>
+          ownRow
+            ? accounts.forget({ toolkit, userId: me })
+            : accounts.forgetApp(toolkit, stillOwned),
+        );
 
         /*
          * 兄弟应用的级联（移除应用时）。Arcade 按「用户 + 认证提供商」存连接：上面撤掉这个
@@ -5961,7 +6844,7 @@ export function createPluginStore(options: PluginStoreOptions) {
          * 的）。只结束「提供商相同、厂商也答没有连接」的；问不到的留着，不猜——那个应用自己的页面下次
          * 打开时会再核对。Composio 的 broker 没有 `authProviderOf`，这一段不做任何事。
          */
-        for (const person of people) {
+        for (const person of ownRow ? [] : people) {
           if (vendorRevocationRequested.get(person.userId) !== true) continue;
           await endSiblingsAfterRevoke({
             toolkit,
@@ -6039,8 +6922,10 @@ export function createPluginStore(options: PluginStoreOptions) {
         }
 
         // Last of all, for the reason above, and skipped entirely on a deployment with no
-        // broker to have made one.
-        if (broker) await broker.deleteAuthConfig(toolkit);
+        // broker to have made one. 本人的行不删：那份配置是站点的，别人的行也指着它。还有人的本人行
+        // 指着这个应用时，删站点的行也不删它：那些本人行还要用它连接。
+        if (broker && !ownRow && stillOwned.length === 0)
+          await broker.deleteAuthConfig(toolkit);
       }
 
       // Every Bot's grants and the row together, as one step; for a team server across every person
@@ -6119,11 +7004,33 @@ export function createPluginStore(options: PluginStoreOptions) {
       // 列完清单之后的读写在哪个帧里跑；见 {@link RefreshOptions}。
       const write =
         internal.writeAs ?? (<T>(work: () => Promise<T>): Promise<T> => work());
-      // It rewrites the server's tool rows and its status columns: an administrator's (G01-E P10).
-      await write(async () => requireServerWriter());
-      const { row, entry, access } = internal.exactRow
-        ? await requireServerRow(serverId)
-        : await requireServer(serverId);
+      const held = internal.exactRow
+        ? await serverRowById(serverId)
+        : await serverRowAt(serverId);
+      /*
+       * It rewrites the server's tool rows and its status columns: an administrator's for a team row
+       * (G01-E P10), the owner's for their own row, and not found for a row the caller cannot read.
+       * Asked in the frame the writes run in.
+       */
+      const { row, entry, access } = await write(async () => {
+        requireRowWriter(held);
+        return resolvedRow(held);
+      });
+
+      /*
+       * 本人经平台加的应用，列一次动作就是用站点的平台密钥问一次平台：刷新接口按下一次，扣本人一次浏览次数
+       * （规格 §5.5），超了不问平台。个人版不限。
+       */
+      if (
+        internal.countsAsBrowse &&
+        access.credential === "brokered" &&
+        isCallersOwnRow(row) &&
+        row.id.startsWith("own-") &&
+        currentEdition() !== "personal"
+      ) {
+        const taken = await brokerQuota.take(row.tenantId, "browse");
+        if (!taken.ok) throw new BrokerQuotaExhaustedError("browse");
+      }
 
       /*
        * WHICH OF THE PARAMETER'S TWO MEANINGS each statement below needs.
@@ -6220,7 +7127,7 @@ export function createPluginStore(options: PluginStoreOptions) {
          * a function that discards it. The gate outlived the reason for it.
          */
         const { token, placement } = transport.listNeedsCredential
-          ? await connectionTokenFor(row, entry, actorId, access, {
+          ? await connectionTokenFor(row, entry, actorId, access, "caller", {
               reRegister: internal.reRegister,
             })
           : {};
@@ -6230,12 +7137,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           token,
           // Beside the token it places, so a placed key never reaches the vendor as a bearer header.
           ...(placement ? { placement } : {}),
-          ...tenantChosenOutbound(
-            entry,
-            access.transport,
-            outboundLookup,
-            customServerPrivateHosts,
-          ),
+          ...tenantChosenOutbound(row, entry, access.transport, guardPolicy),
         });
       } catch (error) {
         /*
@@ -6656,7 +7558,7 @@ export function createPluginStore(options: PluginStoreOptions) {
      * 管理员按「刷新工具」一样：授权按名字记，不受影响。
      *
      * 跨所有租户：调用方要在平台帧里调用（启动时由 `index.ts` 打开）。遍历到哪一行就刷新哪一行，
-     * 按准确的行 id（`exactRow`，见 {@link requireServerRow}），不经过「id 或 catalogue_key、team
+     * 按准确的行 id（`exactRow`，见 {@link serverRowById}），不经过「id 或 catalogue_key、team
      * 行优先」的重新查找；工具按这台服务器自己的 tenant 盖戳（`storableTools` 用 `row.tenantId`）。
      * `ids` 只给测试用，限定只看这些行；启动时不给，看整张表。
      * 列清单不出网、不取凭据：这三个 transport 的清单就是常量。某一行失败只记一条警告，不让启动
@@ -6900,9 +7802,32 @@ export function createPluginStore(options: PluginStoreOptions) {
        */
       const brokeredApps = await brokeredAppRowsAt(
         rows.filter((row) => appOf(row.url) !== null).map((row) => row.url),
+        "caller",
       );
       // 每一行的「谁可以给员工」，一次读出；和 `GET /servers/:id/owner-grants` 是同一个答案。
       const ownerGrants = await appAccess.ownerGrantsSettings();
+      // 站点预置本身的账号方式（`siteAccount`）：不让调用人自己那一行顶替。
+      const siteApps = await brokeredAppRowsAt(
+        rows
+          .filter((row) => appOf(row.url) !== null && !isCallersOwnRow(row))
+          .map((row) => row.url),
+        "site",
+      );
+      const siteAccountOf = (
+        row: (typeof rows)[number],
+        entry: CatalogueEntry | null,
+      ): boolean => {
+        if (isCallersOwnRow(row)) return false;
+        try {
+          return siteAccountWith(
+            row,
+            accessFor(row, entry),
+            siteApps.get(row.url),
+          );
+        } catch {
+          return false;
+        }
+      };
 
       return rows.map((row) => {
         // The entry is which app this row instantiates, and since ticket 028 that is a column rather
@@ -6912,6 +7837,8 @@ export function createPluginStore(options: PluginStoreOptions) {
         return {
           id: row.id,
           catalogueKey: row.catalogueKey,
+          mine: isCallersOwnRow(row),
+          siteAccount: siteAccountOf(row, entry),
           title: row.title,
           logo: row.logo,
           vendor: row.vendor,
@@ -7741,46 +8668,26 @@ export function createPluginStore(options: PluginStoreOptions) {
      * 收回员工的主人在一个应用上给的（X3，`revokeOwnerGrants`）：这些服务器行上主人做的每一条授予，
      * 管理员做的一条都不动。答收回了哪些，每一条各写一行轨迹，和 {@link revoke} 一样。
      */
-    async revokeOwnerGrants(
+    revokeOwnerGrants(
       serverIds: string[],
       agentId: string,
       by: string,
     ): Promise<string[]> {
-      if (serverIds.length === 0) return [];
-      const owned = and(
-        eq(pluginGrants.kind, "mcp"),
-        eq(pluginGrants.agentId, agentId),
-        eq(pluginGrants.grantedAs, "owner"),
-      );
-      const refs = (
-        await database
-          .select({ ref: pluginGrants.ref })
-          .from(pluginGrants)
-          .where(owned)
-      )
-        .map((row) => row.ref)
-        .filter((ref) => serverIds.includes(ref.split("/")[0] ?? ""));
-      if (refs.length === 0) return [];
-      const removed = await database
-        .delete(pluginGrants)
-        .where(and(owned, inArray(pluginGrants.ref, refs)))
-        .returning({ ref: pluginGrants.ref });
-      const taken = removed.map((row) => row.ref);
-      for (const ref of taken)
-        await recordAuditEvent(auditStore, {
-          eventType: "configuration.changed",
-          targetType: grantTargetType("mcp"),
-          targetId: ref,
-          payload: {
-            actor: by,
-            change: "plugin_revoked",
-            kind: "mcp",
-            ref,
-            bot: agentId,
-            grantedAs: "owner",
-          },
-        });
-      return taken;
+      return revokeAppGrantsOn(serverIds, agentId, by, { ownersOnly: true });
+    },
+
+    /**
+     * 员工的主人从自己的员工上拿掉一个应用（`DELETE /for/:agentId/apps/:app/give`）：这些服务器行上的每一条授予，
+     * 不管当初是主人装的、自助安装的还是管理员给的。主人装、主人拿，都不需要管理员（规格 §5.2）；只收回主人
+     * 自己的那几条，会让「已从这位员工拿掉」这句话在管理员也给过同一个应用时不是真的。答收回了哪些。
+     * 调用方先确认员工是调用人自己的。
+     */
+    revokeAppGrants(
+      serverIds: string[],
+      agentId: string,
+      by: string,
+    ): Promise<string[]> {
+      return revokeAppGrantsOn(serverIds, agentId, by, { ownersOnly: false });
     },
 
     async revoke(
@@ -8254,6 +9161,13 @@ export function createPluginStore(options: PluginStoreOptions) {
       let skillTenant: string;
       /** The platform's grants on a catalogue Bot, read in a person's frame too. */
       let catalogue = false;
+      /**
+       * 发布出去的员工、别人的公开员工只带站点预置（{@link carriesPresetsOnly}，看的人按帧算）：动作只从预置
+       * 那一行读，和调用一样。
+       */
+      const presetsOnly =
+        bot?.tenantId === TEAM_TENANT &&
+        (await carriesPresetsOnly(agentId, frame));
       if (bot?.tenantId === TEAM_TENANT) {
         tenant = TEAM_TENANT;
         skillTenant = isPersonTenant(bot.ownerUserId)
@@ -8322,12 +9236,26 @@ export function createPluginStore(options: PluginStoreOptions) {
               })
               .from(mcpTools)
               .innerJoin(mcpServers, eq(mcpServers.id, mcpTools.serverId))
-              .where(inArray(serverKeyOfToolRow, grantedApps))
-              .orderBy(asc(mcpTools.name));
+              .where(
+                presetsOnly
+                  ? and(inArray(serverKeyOfToolRow, grantedApps), notOwnRow)
+                  : inArray(serverKeyOfToolRow, grantedApps),
+              )
+              .orderBy(asc(mcpTools.name), ownRowFirst());
       // A set, so this is a lookup per row rather than a walk of the grants per row.
       const granted = new Set(toolRefs);
+      /*
+       * 一个 ref 只给一份：同一个目录键可以有两行（主人自己的一行和后来加的站点预置），两行都列着同名的动作。
+       * 留 `ownRowFirst` 排在前面的那一行，也就是 `callTool` 应答的那一行（规格 §5.2）。
+       */
+      const offered = new Set<string>();
       const grantedTools = toolRows
-        .filter((row) => granted.has(`${row.serverKey}/${row.name}`))
+        .filter((row) => {
+          const ref = `${row.serverKey}/${row.name}`;
+          if (!granted.has(ref) || offered.has(ref)) return false;
+          offered.add(ref);
+          return true;
+        })
         .map((row) => {
           const ref = `${row.serverKey}/${row.name}`;
           return {
@@ -8444,7 +9372,7 @@ export function createPluginStore(options: PluginStoreOptions) {
       const stored = await storedOAuthClient(serverId);
       if (stored) return stored;
 
-      const { entry } = await requireServer(serverId);
+      const { row, entry } = await requireServer(serverId);
       if (
         entry?.auth.kind !== "user-oauth" ||
         entry.auth.clientRegistration !== "dynamic" ||
@@ -8454,12 +9382,14 @@ export function createPluginStore(options: PluginStoreOptions) {
         return null;
       }
       /*
-       * Only where the client can be stored (G01-E P10): it is the deployment's, sealed to `team`
-       * beside its `team` server, which an administrator holding the capability (or `platform`)
-       * writes. Refused before the vendor is asked, so no client is registered there that this
-       * deployment would not hold. A member's first connect waits for an administrator's.
+       * Only where the client can be stored (G01-E P10): a `team` server's is the deployment's, sealed
+       * to `team` beside it, which an administrator holding the capability (or `platform`) writes. A
+       * row of one's own is its owner's to configure (规格 §5.3), and its client is sealed to them
+       * beside it, so the owner registers it on their own first connect. Refused before the vendor is
+       * asked, so no client is registered there that this deployment would not hold. A member's first
+       * connect to a team server waits for an administrator's.
        */
-      if (!writesTeamServers()) {
+      if (!isCallersOwnRow(row) && !writesTeamServers()) {
         throw new PluginRefusedError(
           `${entry.title} has no OAuth client for this deployment yet. An administrator has to connect it once first, and this deployment registers itself with ${entry.title} then.`,
           null,
@@ -8483,6 +9413,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           const registered = await registerClient({
             registrationUrl,
             redirectUri,
+            ...oauthOutbound(row),
           });
           if (!registered) return null;
 
@@ -8543,6 +9474,19 @@ export function createPluginStore(options: PluginStoreOptions) {
      * held and cannot be read is {@link OAuthClientReadError}, not null.
      */
     oauthClientFor: storedOAuthClient,
+
+    /**
+     * 回调用授权码换令牌那一条请求带的外发策略：本人行过外发检查，团队行不带、照旧直连（规格 §5.4）。
+     *
+     * 按调用人的帧读行，和回调读登录方式的那一读找的是同一行（本人行优先）。读不到答不带：回调随后读不到
+     * 登录方式，本来就不会换令牌。
+     */
+    async oauthOutboundFor(
+      serverId: string,
+    ): Promise<{ outbound?: OutboundPolicy }> {
+      const row = await serverRowAt(serverId);
+      return row ? oauthOutbound(row) : {};
+    },
 
     /**
      * The trail row for a Connect that stopped because the deployment's client could not be read.
@@ -8644,7 +9588,10 @@ export function createPluginStore(options: PluginStoreOptions) {
           .where(eq(mcpServers.accountMode, "shared"))
           .orderBy(asc(mcpServers.id))
       ).filter((row) => appOf(row.url) !== null);
-      const answering = await brokeredAppRowsAt(marked.map((row) => row.url));
+      const answering = await brokeredAppRowsAt(
+        marked.map((row) => row.url),
+        "site",
+      );
       const shared = marked.filter(
         (row) => answering.get(row.url)?.id === row.id,
       );
@@ -8915,6 +9862,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        */
       const named = await brokeredAppRowsAt(
         connections.map((row) => `${brokered.scheme}${row.toolkit}`),
+        "caller",
       );
 
       const rows = connections
@@ -8959,6 +9907,9 @@ export function createPluginStore(options: PluginStoreOptions) {
      * 应用地址，所以 store 与路由对「这些行属于谁」只有一个答案。
      */
     brokerProvider,
+
+    /** 站点平台额度（`./broker-quota`）：路由用它扣浏览目录的次数、读写上限。 */
+    brokerQuota,
 
     /**
      * 记下一个厂商已经持有、而这里还没有行（或要补记一次重新连接）的个人授权——只给「连接」那一按用
@@ -9503,7 +10454,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * reporting there was nothing to try. One function decides which row answers for an app, so
        * nothing here can name one row while something else names another.
        */
-      const app = await brokeredAppRow(input.toolkit);
+      const app = await brokeredAppRow(input.toolkit, "caller");
 
       const candidate = app ? await this.probeActionFor(app.id) : null;
       if (candidate === null) {
@@ -10711,7 +11662,8 @@ export function createPluginStore(options: PluginStoreOptions) {
     },
 
     /**
-     * 一个 broker 应用的账号模式与团队账号（X1），读自应用的应答行。非 broker 应用答 null。
+     * 一个 broker 应用的账号模式与团队账号（X1），读自站点那一行（团队行，不看任何人的 `own-` 行）。
+     * 非 broker 应用答 null。本人的 `own-` 行没有账号模式，固定用本人的账号（规格 §5.3）。
      */
     async appAccount(toolkit: string): Promise<{
       appId: string;
@@ -10726,7 +11678,7 @@ export function createPluginStore(options: PluginStoreOptions) {
         verifiedAt: string | null;
       } | null;
     } | null> {
-      const app = await brokeredAppRow(toolkit);
+      const app = await brokeredAppRow(toolkit, "site");
       if (!app) return null;
       const [row] = await database
         .select({
@@ -10805,7 +11757,7 @@ export function createPluginStore(options: PluginStoreOptions) {
      */
     async countPeopleConnectedTo(toolkit: string): Promise<number> {
       requireServerWriter();
-      const app = await brokeredAppRow(toolkit);
+      const app = await brokeredAppRow(toolkit, "site");
       const [row] = app
         ? await database
             .select({ tenantId: mcpServers.tenantId })
@@ -10833,7 +11785,7 @@ export function createPluginStore(options: PluginStoreOptions) {
       failures: { account: string; error: string }[];
     }> {
       requireServerWriter();
-      const app = await brokeredAppRow(input.toolkit);
+      const app = await brokeredAppRow(input.toolkit, "site");
       const [row] = app
         ? await database
             .select({ tenantId: mcpServers.tenantId })
@@ -10841,20 +11793,40 @@ export function createPluginStore(options: PluginStoreOptions) {
             .where(eq(mcpServers.id, app.id))
         : [];
       return reachEveryPersonOn(row?.tenantId === TEAM_TENANT, async () => {
-        const people = await database
+        const connected = await database
           .select({ userId: composioConnections.userId })
           .from(composioConnections)
           .where(eq(composioConnections.toolkit, input.toolkit))
           .orderBy(asc(composioConnections.userId));
+        const withoutConnection = await accountsWithoutConnection({
+          toolkit: input.toolkit,
+        });
+        /*
+         * 本人行还在用这个连接的人留下，与删预置同一个理由（{@link ownersStillUsing}）：`app` 的人什么都不碰，
+         * `provider` 的人厂商那边不撤、只删本地的连接行。在这道门里数，不返回给管理员。
+         */
+        const owners = await ownersStillUsing(input.toolkit, [
+          ...connected.map((person) => person.userId),
+          ...withoutConnection.map((held) => held.userId),
+        ]);
+        const people = connected.filter(
+          (person) => !owners.app.has(person.userId),
+        );
         const failures: { account: string; error: string }[] = [];
         let revoked = 0;
         /*
          * 连接行已经没了、账号表里还记着账号的人：只撤他的第二个账号，与移除应用同一个理由（见
          * `removeServer`）——撤他的名字会撤掉他在同一认证提供商下别的应用正在用的连接。不接兄弟级联。
          */
-        for (const held of await accountsWithoutConnection({
-          toolkit: input.toolkit,
-        })) {
+        for (const held of withoutConnection) {
+          if (owners.app.has(held.userId)) continue;
+          if (owners.provider.has(held.userId)) {
+            await accounts.forget({
+              toolkit: input.toolkit,
+              userId: held.userId,
+            });
+            continue;
+          }
           try {
             const ids = await accounts.furtherIds({
               toolkit: input.toolkit,
@@ -10896,6 +11868,16 @@ export function createPluginStore(options: PluginStoreOptions) {
         }
         for (const person of people) {
           try {
+            if (owners.provider.has(person.userId)) {
+              await forgetConnectionHere({
+                toolkit: input.toolkit,
+                userId: person.userId,
+                by: input.by,
+                reason: "mode_switched",
+              });
+              revoked += 1;
+              continue;
+            }
             const { vendorRevocationRequested } = await this.disconnectBrokered(
               {
                 toolkit: input.toolkit,
@@ -11702,7 +12684,7 @@ export function createPluginStore(options: PluginStoreOptions) {
      * see, and a trail written only on success cannot show it. The grant is checked first because a
      * tool this Bot was never given should not reach the policy engine, the vault or the network.
      */
-    async callTool(input: {
+    async callTool(asked: {
       ref: string;
       args: Record<string, unknown>;
       botId: string;
@@ -11720,6 +12702,8 @@ export function createPluginStore(options: PluginStoreOptions) {
        */
       threadId?: string;
     }): Promise<{ text: string; isError: boolean }> {
+      // 模型拿到的是截短过的名字时（{@link toolNameFor}），先换回真正的动作，之后每一道门问的都是它。
+      const input = { ...asked, ref: await canonicalToolRef(asked.ref) };
       const [serverId, ...rest] = input.ref.split("/");
       const toolName = rest.join("/");
       if (!serverId || !toolName) {
@@ -11798,7 +12782,13 @@ export function createPluginStore(options: PluginStoreOptions) {
         }
       }
 
-      const { row, entry, access } = await requireServer(serverId);
+      /*
+       * 发布出去的员工、别人的公开员工只带站点预置（规格 §5.2a，协调者裁定；用户定公开员工按发布员工处理）：
+       * 它的应用只按站点预置解析，调用人自己同一个目录键的那一行不应答，账号行也只认站点那一行
+       * （`brokeredAppRow` 的 `site`）。
+       */
+      const presetsOnly = await carriesPresetsOnly(input.botId, input.actorId);
+      const { row, entry, access } = await requireServer(serverId, presetsOnly);
 
       const advertised = await database
         .select({
@@ -11889,6 +12879,33 @@ export function createPluginStore(options: PluginStoreOptions) {
             Object.entries(input.args).filter(([key]) => key !== accountArg),
           )
         : input.args;
+      /*
+       * 站点的账号只给管理员的员工用（规格 §5.2，协调者裁定）：调用会带站点名下的凭据（共用账号，或团队行
+       * 存的令牌，{@link reachesSiteAccount}）时，调用这一刻员工的主人在 `user_roles` 里是管理员，或者员工
+       * 没有主人（站点自己的），才往下判。不是的（普通成员的员工、主人已被降级的员工）直接拒绝，不再走共用
+       * 批准：在互不认识的人之间，批准过的受众也不该驾驶站点运营者的账号。已经装上的授予不删，只是调用时拒绝。
+       */
+      /** 发布出去的员工、别人的公开员工只认站点预置：下面每一处读应用那一行都读站点的（规格 §5.2a）。 */
+      const whose: BrokeredRowsOf = presetsOnly ? "site" : "caller";
+      if (
+        (await reachesSiteAccount(row, access, whose)) &&
+        !(await botMayUseSiteAccount(database, input.botId))
+      ) {
+        await recordAuditEvent(auditStore, {
+          eventType: "mcp.call_rejected",
+          targetType: "mcp_tool",
+          targetId: input.ref,
+          ...(input.initiator ? { initiator: input.initiator } : {}),
+          payload: {
+            actor: auditActor,
+            bot: input.botId,
+            server: serverId,
+            tool: toolName,
+            refusal: "site_account_not_admins_bot",
+          },
+        });
+        throw new PluginRefusedError(SHARED_PRESET_ADMIN_ONLY, null);
+      }
       let pinned: PinnedAccount | null = null;
       let sharedApp = false;
       /** Shared 应用的应答行：批准是关于应用的事实，按它问，不按授予恰好经过的那一行。 */
@@ -11919,7 +12936,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           });
           throw new PluginRefusedError(message, null);
         };
-        const app = await brokeredAppRow(brokeredToolkit);
+        const app = await brokeredAppRow(brokeredToolkit, whose);
         sharedApp =
           app?.accountMode === "shared" &&
           schemeKind(app.authScheme) !== "none";
@@ -12337,6 +13354,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           entry,
           input.credentialActorId ?? input.actorId,
           access,
+          whose,
         );
         /*
          * 这次调用以厂商那边的哪个 id 执行。钉了账号时是那个账号所在的 id：Composio 把一个人的账号都记在
@@ -12390,16 +13408,36 @@ export function createPluginStore(options: PluginStoreOptions) {
                   }
                 : {}),
               ...tenantChosenOutbound(
+                row,
                 entry,
                 access.transport,
-                outboundLookup,
-                customServerPrivateHosts,
+                guardPolicy,
               ),
             },
             // 厂商执行用的名字（Arcade 的 `Gmail.ListEmails`）；没有时就是本部署记的名字（X5）。
             advertised[0]?.vendorName ?? toolName,
             vendorArgs,
           );
+        /*
+         * 平台的密钥是站点一份，所以通过平台的每一次调用都记在提问人名下，按天限量（规格 §5.5）：站点自己的
+         * 预置和本人的平台应用走的是同一个分支，同样扣。扣在真正问平台之前、审批之后，没批准的不占次数。
+         * 记的是提问的人（`actorId`），不是账号所属的人：Team Bot 借主人的账号时，开销记在提问的队友身上。
+         * 个人版唯一的人用的就是自己的密钥，不限；说不出是谁的运行（`actorId` 为空）没有本人帧可写，也不扣。
+         *
+         * 这时审批已经放行（批准被这次调用占用了）：超额拒绝也要把它了结成失败，交回同一句话，不然这条批准既没
+         * 做成也没失败，一直悬着，下次再问只会说「已经用过」。
+         */
+        if (
+          access.credential === "brokered" &&
+          input.actorId !== "" &&
+          currentEdition() !== "personal"
+        ) {
+          const taken = await brokerQuota.take(input.actorId, "call");
+          if (!taken.ok) {
+            await approval?.complete({ text: taken.message, isError: true });
+            throw new PluginRefusedError(taken.message, null);
+          }
+        }
         const result =
           effect === "read"
             ? await withReadRetries(callVendor)

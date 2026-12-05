@@ -3,27 +3,41 @@ import { enterpriseControls } from "../admin/controls";
 import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { Database } from "../db/client";
 import { revokedAccess, users } from "../db/schema/core";
-import type { AppInspection } from "./app-access-store";
 import type { SharedAudience, SharedUseStore } from "./shared-use-store";
-import type { PluginStore } from "./store";
+import { type PluginStore, ServerNotFoundError } from "./store";
 
 /**
- * 员工的主人把自己的应用给自己的员工，不需要管理员（`owner-grants.ts`）。
+ * 员工的主人把应用装给自己的员工，不需要任何人批准（`owner-grants.ts`，规格 §5.2）。
  *
- * 为什么这不是「管理员的授予去掉检查」。三处不同，每一处都是另外两处安全的理由：
+ * 三处限定，每一处都是另外两处安全的理由：
  *
- * - 哪些应用。只有管理员添加、打开并对主人开放的（`mcp_servers.owner_grants`，经 `ownerGrantsOf` 读）。
- *   默认是每个人用自己账号连接的应用和内置的例行任务。主人从不添加、打开应用，那仍是管理员的事。
+ * - 哪些应用。他自己添加的（本人印记的行），和站点预置（`team` 印记的行）。别人的应用他读不到，答的和不存在
+ *   一样（「找不到这个应用。」）。每个应用的 `owner_grants`（`any`／`admin`）不再参与：没有批准这一步了。
  * - 哪些员工。只有这个人自己拥有的。没有主人的员工（目录里的公开员工）代表的是没有人，仍由管理员配置。
  * - 谁的账号。授予标为 `granted_as = owner`，这样的调用永远用提问人自己的账号，即使在主人发布的 Team Bot
  *   上也一样（`team-bots.ts` 的 `credentialActorFor`）。发布员工不能把主人的邮箱交给队友。
  *
- * Shared 应用是「谁的账号」唯一的例外，两条规则不相交：Shared 应用不管凭据归谁都用部署的一个团队账号，
- * 所以主人标记送不到个人账号；它需要的是受众。管理员让主人决定时（`owner_grants = any`，Shared 应用从不
- * 默认如此），主人的授予设下受众：见 {@link approveOwnersSharedUse}。
+ * 用站点账号的预置是例外：共用账号（`account_mode = shared`）的应用，和团队行存了令牌的服务器，不管谁在问
+ * 都带站点运营者的那一份凭据，在互不认识的人之间等于把这个账号交出去，所以只给管理员的员工用（没有主人的
+ * 员工是站点自己的，也算）。装的时候拒绝（{@link ownerGrantRefusal}），已经装上的在调用时拒绝
+ * （`store.callTool`）。两处问的是 store 的同一个判断（`reachesSiteAccount`）。
  *
- * 管理员还能经 `ownerApps` 能力对任何人整个关掉它，这里每一处检查都读它。
+ * 管理员还能经 `ownerApps` 能力对任何人整个关掉「自己添加、自己装」，这里每一处检查都读它。
  */
+
+/** 管理员对这个人关掉了 `ownerApps`：添加和装都拒绝，答这一句。 */
+export const OWNER_APPS_OFF = "管理员关掉了你自己添加和安装应用。";
+
+/** 用站点账号的预置，员工的主人不是管理员（规格 §5.2 原话）。 */
+export const SHARED_PRESET_ADMIN_ONLY =
+  "这个应用用的是站点的共用账号，只给管理员的员工用。";
+
+/**
+ * 发布出去的员工（团队员工）、或别人的公开员工上装本人的应用（规格 §5.2a；用户定公开员工按发布员工处理）。
+ * 主人给自己的公开员工装自己的应用不在此列。
+ */
+export const PUBLISHED_BOT_PRESETS_ONLY =
+  "发布出去的员工和别人的公开员工只能用站点预置的应用。";
 
 /** 管理员有没有让这个人把自己的应用给自己的员工。 */
 export async function ownerAppsAllowed(userId: string): Promise<boolean> {
@@ -109,29 +123,59 @@ export async function ownerStillGives(
 }
 
 /**
- * 这个人为什么不能自己把这个应用给这位员工；可以时为 null。句子就是他读到的那句。
+ * 一个应用对调用的人是什么，授予只问这几件事；调用的人读不到这个应用时为 null。
  *
- * 问检查结果，不另推一遍：应用打开没有、对谁开放，和卡片与员工页画的是同一个答案。员工的主人在这里
- * 再读一次，因为 403 按此刻为真的事判，不按页面一分钟前读到的。
+ * - `own`：应答的是他自己的行（本人印记）。
+ * - `preset`：应答的是站点预置（`team` 印记的行）。同一个目录键他自己也有一行时，他自己的那行应答，这里就不是
+ *   预置（规格 §5.2：授予按目录键记，主人自己的行在他的员工上先于预置）。发布出去的员工例外，见下一条。
+ * - `siteAccount`：调用会带站点名下的凭据：共用账号的应用，或团队行存的令牌（store 的 `reachesSiteAccount`，
+ *   和调用时同一个判断）。
+ * - `ownOnPublishedBot`：员工是发布出去的团队员工，它只按站点预置解析，而这个地址只有调用人自己的一份
+ *   （规格 §5.2a）。同一个目录键也有预置时，应答的是预置，这里是 false。
+ */
+export type GivenApp = {
+  own: boolean;
+  preset: boolean;
+  siteAccount: boolean;
+  ownOnPublishedBot: boolean;
+};
+
+/** 不能装时的答复：状态码和那句话。读不到的应用是 404，其余是 403。 */
+export type OwnerGrantRefusal = { status: 403 | 404; error: string };
+
+/**
+ * 这个人为什么不能把这个应用装给这位员工；可以时为 null。按顺序问（规格 §5.2）：
+ *
+ * 1. 员工是他自己的；
+ * 2. 管理员没对他关掉 `ownerApps`；
+ * 3. 员工是发布出去的团队员工时，只能装站点预置，装他自己的应用答 403（规格 §5.2a）；
+ * 4. 应用是他自己的，或者是站点预置。读不到（不存在，或是别人的）一律 404「找不到这个应用。」；
+ * 5. 用站点账号的预置，只有管理员（按 `user_roles`，`./owner-is-admin` 的 `ownerIsAdmin`）能装给自己的员工。
+ *
+ * 员工的主人在这里再读一次，因为拒绝按此刻为真的事判，不按页面一分钟前读到的。
  */
 export async function ownerGrantRefusal(
-  store: Pick<PluginStore, "agentOwner" | "agentIsRegistered">,
+  store: Pick<
+    PluginStore,
+    "agentOwner" | "agentIsRegistered" | "personIsAdmin"
+  >,
   actorId: string,
   agentId: string,
-  inspected: AppInspection,
-): Promise<string | null> {
-  const name = inspected.access.displayName;
+  app: GivenApp | null,
+): Promise<OwnerGrantRefusal | null> {
   if (
     !(await store.agentIsRegistered(agentId)) ||
     (await store.agentOwner(agentId)) !== actorId
   )
-    return "只能把应用给你自己的员工。";
+    return { status: 403, error: "只能把应用给你自己的员工。" };
   if (!(await ownerAppsAllowed(actorId)))
-    return "管理员关闭了「把自己的应用给自己的员工」，所以没有做。";
-  if (inspected.unavailable !== null || !inspected.answeringId)
-    return `${name} 还没有打开。只有管理员可以打开它。`;
-  if (inspected.access.ownerGrants !== "any")
-    return `只有管理员可以把 ${name} 给员工。`;
+    return { status: 403, error: OWNER_APPS_OFF };
+  if (app?.ownOnPublishedBot)
+    return { status: 403, error: PUBLISHED_BOT_PRESETS_ONLY };
+  if (!app || !(app.own || app.preset))
+    return { status: 404, error: new ServerNotFoundError().message };
+  if (app.preset && app.siteAccount && !(await store.personIsAdmin(actorId)))
+    return { status: 403, error: SHARED_PRESET_ADMIN_ONLY };
   return null;
 }
 

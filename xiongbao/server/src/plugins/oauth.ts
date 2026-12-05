@@ -1,6 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { seal, unseal } from "../auth/signed-value";
 import { englishName } from "../brand";
+import {
+  createGuardedFetch,
+  OutboundRefusedError,
+  type OutboundPolicy,
+} from "../net/outbound-guard";
 import type { CatalogueAuth } from "./catalogue";
 
 /**
@@ -318,6 +323,8 @@ export async function redeemAuthorizationCode(input: {
   code: string;
   redirectUri: string;
   verifier: string;
+  /** Present for a row of one person's own: the request goes through the outbound guard. */
+  outbound?: OutboundPolicy;
 }): Promise<RedeemedGrant | null> {
   const params = new URLSearchParams({
     grant_type: "authorization_code",
@@ -367,9 +374,10 @@ export async function redeemAuthorizationCode(input: {
    * on a route that answers an unauthenticated caller, and the person is told the same sentence
    * either way.
    */
+  const send = input.outbound ? createGuardedFetch(input.outbound) : fetch;
   let response: Response;
   try {
-    response = await fetch(input.tokenUrl, {
+    response = await send(input.tokenUrl, {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
@@ -458,10 +466,15 @@ export async function redeemAuthorizationCode(input: {
  * "none"`) whose proof is PKCE rather than a secret. Null on refusal rather than a throw, for the
  * same reason `redeemAuthorizationCode` refuses quietly: the vendor's error body is written for a
  * developer console and can be surfaced by the caller that knows who is listening.
+ *
+ * 外发检查挡下的请求例外：抛出 `OutboundRefusedError`，不答 null。那不是厂商不肯注册，是地址不能去，调用方
+ * （store 的 `registerClient`）把它换成说应用的话交给人；答 null 就只剩「厂商没有回应」那一句，说错了原因。
  */
 export async function registerDynamicClient(input: {
   registrationUrl: string;
   redirectUri: string;
+  /** Present for a row of one person's own: the request goes through the outbound guard. */
+  outbound?: OutboundPolicy;
 }): Promise<{ clientId: string; clientSecret: string } | null> {
   // The same catalogue check the redemption makes, and for the same reason: a registration endpoint
   // that is not an address is this deployment's mistake, not the vendor's outage, and only the log
@@ -481,9 +494,10 @@ export async function registerDynamicClient(input: {
   // gap in full. This one lands on an administrator pressing Connect rather than on somebody
   // mid-consent, and null is what turns it into the 502 that route already writes for a vendor that
   // would not register us.
+  const send = input.outbound ? createGuardedFetch(input.outbound) : fetch;
   let response: Response;
   try {
-    response = await fetch(input.registrationUrl, {
+    response = await send(input.registrationUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -499,6 +513,7 @@ export async function registerDynamicClient(input: {
       signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {
+    if (error instanceof OutboundRefusedError) throw error;
     // Logged for the same reason the redemption above is: the caller's 502 tells an administrator
     // to check the vendor's status, and this is the line that says the vendor could not be reached
     // at all rather than that it turned us down.

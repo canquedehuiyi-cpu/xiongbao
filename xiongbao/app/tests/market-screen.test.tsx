@@ -49,6 +49,11 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+/** 服务端给共用账号预置的原话（own-apps 规格 §5.2）。 */
+const SHARED_PRESET = "这个应用用的是站点的共用账号，只给管理员的员工用。";
+/** 服务端给发布出去的员工的原话（own-apps 规格 §5.2a）。 */
+const PRESETS_ONLY = "发布出去的员工和别人的公开员工只能用站点预置的应用。";
+
 const BOTS = [
   { id: "a1", name: "阿一", avatar: "seed-a" },
   { id: "b2", name: "贝二", avatar: null },
@@ -105,13 +110,13 @@ function fixture(over: Partial<MarketPage> = {}): MarketPage {
     bots: BOTS,
     items: [
       item("web-search", "网页搜索", {
-        action: { kind: "install", via: "listed" },
+        action: { kind: "install", via: "admin" },
         bots: states({ a1: { installed: true } }),
         status: "已安装",
       }),
       item("routines", "例行任务", {
         category: "open",
-        action: { kind: "request", requestKind: "grant" },
+        action: { kind: "unavailable", reason: SHARED_PRESET },
       }),
       ...fillers,
       item("weekly", "周报", {
@@ -283,7 +288,7 @@ test("install flow：勾贝二、取消阿一，确定后阿一拿掉、贝二�
   ]);
 });
 
-test("request-only item is not installable：要管理员先配好的灰着按钮写原因，点了不开弹窗、不发申请", async () => {
+test("a shared-account preset is unavailable for a member with the sentence", async () => {
   const { view, sent } = draw("/capabilities/plugins");
   const sheet = await openCard(view, "例行任务");
   expect(within(sheet).queryByRole("button", { name: /申请/ })).toBeNull();
@@ -292,12 +297,87 @@ test("request-only item is not installable：要管理员先配好的灰着按�
   expect(within(sheet).getByText("未安装")).toBeTruthy();
   const grey = within(sheet).getByRole("button", { name: "不可安装" });
   expect(grey.hasAttribute("disabled")).toBe(true);
-  expect(
-    within(sheet).getByText("这个应用要管理员先配好，暂时不能装。"),
-  ).toBeTruthy();
+  expect(within(sheet).getByText(SHARED_PRESET)).toBeTruthy();
+  // 原来那句「要管理员先配好」已经没有了：服务端不再给 `request`。
+  expect(within(sheet).queryByText(/要管理员先配好/)).toBeNull();
   await userEvent.click(grey);
   expect(view.queryByRole("dialog", { name: /安装到员工|申请/ })).toBeNull();
   expect(sent).toEqual([]);
+});
+
+test("a catalogue entry nobody added is add-first for a member", async () => {
+  const page = fixture({
+    isAdmin: false,
+    items: [
+      item("github", "GitHub", {
+        tab: "connectors",
+        category: "team",
+        action: { kind: "add-first", appKey: "github" },
+      }),
+    ],
+  });
+  const { view } = draw("/capabilities/connectors", page);
+  const sheet = await openCard(view, "GitHub");
+  // 落在应用页的「我的应用」一节，成员在那里加给自己。
+  expect(
+    within(sheet)
+      .getByRole("link", { name: "先添加这个应用" })
+      .getAttribute("href"),
+  ).toBe("/settings/connections/apps/github#app-settings");
+  expect(within(sheet).queryByRole("button", { name: "不可安装" })).toBeNull();
+  // 没人加过的条目不提站点的那一份。
+  expect(within(sheet).queryByText(/站点的这一份/)).toBeNull();
+});
+
+test("a preset on the site's account says why a member adds their own copy", async () => {
+  // 用户 2026-12-04 定：站点那一份只给管理员的员工，成员加自己的一份。
+  const page = fixture({
+    isAdmin: false,
+    items: [
+      item("notion", "Notion", {
+        tab: "connectors",
+        category: "team",
+        action: { kind: "add-first", appKey: "notion", besideSitePreset: true },
+      }),
+    ],
+  });
+  const { view } = draw("/capabilities/connectors", page);
+  const sheet = await openCard(view, "Notion");
+  expect(
+    within(sheet)
+      .getByRole("link", { name: "添加我自己的一份" })
+      .getAttribute("href"),
+  ).toBe("/settings/connections/apps/notion#app-settings");
+  expect(
+    within(sheet).getByText(
+      "站点的这一份用的是站点的账号，只给管理员的员工用。加一份你自己的，就能装给你自己的员工。",
+    ),
+  ).toBeTruthy();
+  expect(
+    within(sheet).queryByRole("link", { name: "先添加这个应用" }),
+  ).toBeNull();
+});
+
+test("a bot the server refuses is greyed out in the picker with the reason", async () => {
+  const page = fixture({
+    items: [
+      item("my-notes", "我的笔记", {
+        action: { kind: "install", via: "give" },
+        bots: states({ b2: { refusal: PRESETS_ONLY } }),
+      }),
+    ],
+  });
+  const { view } = draw("/capabilities/plugins", page);
+  const sheet = await openCard(view, "我的笔记");
+  await userEvent.click(
+    within(sheet).getByRole("button", { name: "安装到员工…" }),
+  );
+  const picker = await view.findByRole("dialog", { name: "安装到员工" });
+  const published = within(picker).getByRole("checkbox", { name: /^贝二/ });
+  expect(published.getAttribute("aria-disabled")).toBe("true");
+  expect(within(picker).getByText(PRESETS_ONLY)).toBeTruthy();
+  const own = within(picker).getByRole("checkbox", { name: /^阿一/ });
+  expect(own.getAttribute("aria-disabled")).not.toBe("true");
 });
 
 test("admin manage button：管理员有「管理插件」，成员没有；技能页签有「撰写技能」", async () => {
@@ -384,7 +464,7 @@ test("other actions：先连接账号、先添加这个应用、不可安装各�
     within(sheet)
       .getByRole("link", { name: "先添加这个应用" })
       .getAttribute("href"),
-  ).toBe("/settings/connections/apps/github#team-app");
+  ).toBe("/settings/connections/apps/github#app-settings");
   await userEvent.click(within(sheet).getByRole("button", { name: "关闭" }));
   await waitFor(() =>
     expect(view.queryByRole("dialog", { name: "GitHub" })).toBeNull(),
@@ -458,7 +538,7 @@ test("装在阿一身上：状态照实写「已安装」，不出现「已申�
   const page = fixture({
     items: [
       item("web-search", "网页搜索", {
-        action: { kind: "install", via: "listed" },
+        action: { kind: "install", via: "admin" },
         bots: states({ a1: { installed: true } }),
         status: "已安装",
       }),
@@ -503,7 +583,7 @@ test("已装在员工身上、却装不了的项：不说「暂时不能装」�
     items: [
       item("routines", "例行任务", {
         category: "open",
-        action: { kind: "request", requestKind: "grant" },
+        action: { kind: "unavailable", reason: SHARED_PRESET },
         bots: states({ a1: { installed: true }, c3: { installed: true } }),
         status: "已安装",
       }),

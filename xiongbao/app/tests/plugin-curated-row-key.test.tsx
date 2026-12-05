@@ -232,15 +232,18 @@ function renderSettings(at: string) {
   return mount(router);
 }
 
-test("an added curated connector is listed once, as connected, and links by its catalogue key", async () => {
+test("an added curated connector is listed once, as connected, and links by its row id", async () => {
   const view = renderAdmin("/settings/connections/apps/");
 
   const rows = await view.findAllByText("百度网盘");
   expect(rows).toHaveLength(1);
   // Nothing left to discover: the one catalogue entry is the one already added.
-  expect(view.getByText("目录里的应用都已为团队打开。")).toBeTruthy();
+  expect(view.getByText("目录里的应用都已加成站点预置。")).toBeTruthy();
+  // 按行 id 链接：管理员自己也可能有同一个目录条目的一份（own-apps 规格 §5.2），应用页两种名字都认。
   const link = rows[0]?.closest("a");
-  expect(link?.getAttribute("href")).toBe(`/settings/connections/apps/${KEY}`);
+  expect(link?.getAttribute("href")).toBe(
+    `/settings/connections/apps/${encodeURIComponent(ROW_ID)}`,
+  );
 });
 
 test("the admin page opened by catalogue key shows the connector enabled and its OAuth client", async () => {

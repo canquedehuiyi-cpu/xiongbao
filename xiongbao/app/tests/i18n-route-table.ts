@@ -351,6 +351,14 @@ export const SCANNED: readonly Scanned[] = [
     audience: "team-admin",
     minLines: { pending: 14, loaded: 31, failed: 22 },
   },
+  // 按地址添加（own-apps Task 9 修复轮 1：原来是「我的应用」上的对话框）。团队版人人进得来，以管理员量。
+  {
+    at: "/settings/connections/apps/new",
+    file: "_authed/settings/connections/apps/new.tsx",
+    audience: "team-admin",
+    // 2026-12-04 实测 10 / 10 / 10：表单不读数据，三态一样。
+    minLines: { pending: 10, loaded: 10, failed: 10 },
+  },
   // 技能子页（Task 24）：你的技能那一屏，团队版管理员多团队的技能一节。
   {
     at: "/settings/connections/skills",

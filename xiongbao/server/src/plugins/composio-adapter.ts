@@ -238,6 +238,8 @@ type VendorAuthConfig = {
   id?: unknown;
   name?: unknown;
   status?: unknown;
+  /** 这份配置建成的认证方式（`AuthConfigListResponseSchema` 里可选）；见 `standingScheme`。 */
+  authScheme?: unknown;
 };
 
 /**
@@ -1142,6 +1144,8 @@ type CheckedAuthConfig = {
   id: string;
   name: string;
   status: unknown;
+  /** 读得出就是那个词，读不出是 null。只有 `standingScheme` 读它。 */
+  authScheme: string | null;
 };
 
 /**
@@ -1285,7 +1289,12 @@ function readableConfigs(
       return;
     }
 
-    const config: CheckedAuthConfig = { id, name, status: row.status };
+    const config: CheckedAuthConfig = {
+      id,
+      name,
+      status: row.status,
+      authScheme: textOf(row.authScheme),
+    };
     if (slot === undefined) {
       slotOf.set(id, settled.length);
       settled.push(config);
@@ -3395,6 +3404,18 @@ export function buildComposioClient(
 
       // Made here, as `connection`'s scheme, which is what lets the caller record that scheme.
       return "created";
+    },
+
+    /*
+     * 这个部署自己的配置建成了什么认证方式（见 {@link ComposioBroker.standingScheme}）。启用着的优先，
+     * 其余按编号；一份都读不出认证方式时答 null，调用方退回去用目录的答案，和以前一样。
+     */
+    async standingScheme(toolkit): Promise<string | null> {
+      const { ours } = await configsFor(toolkit);
+      const enabled = ours.filter((config) => statusOf(config) === "ENABLED");
+      for (const config of [...enabled, ...ours])
+        if (config.authScheme) return config.authScheme;
+      return null;
     },
 
     async deleteAuthConfig(toolkit): Promise<void> {

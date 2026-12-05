@@ -5,6 +5,7 @@ import { appsPageZh } from "../edition";
 import {
   type AppAccess,
   type AppAccessRequestKind,
+  noSuchApp,
   nothingToRequest,
   type Unavailable,
 } from "./app-access";
@@ -19,6 +20,7 @@ import {
   approveOwnersSharedUse,
   ownerAppsAllowed,
   ownerGrantRefusal,
+  PUBLISHED_BOT_PRESETS_ONLY,
   withdrawOwnersSharedUse,
 } from "./owner-grants";
 import { personalRevokeRefusalFor } from "./personal-defaults";
@@ -31,6 +33,7 @@ import {
   type AppAccessRequestRecord,
   isServerWriteRefusal,
   type PluginStore,
+  ServerNotFoundError,
 } from "./store";
 
 type RouteContext = Context<{ Variables: AppVariables }>;
@@ -209,8 +212,7 @@ export function mountAppAccessRoutes(options: {
     const app = context.req.param("app");
     const inspected =
       app.length > MAX_NAME ? null : await inspect(context, agentId, app);
-    if (!inspected)
-      return context.json({ error: `这个部署没有叫「${app}」的应用。` }, 404);
+    if (!inspected) return context.json({ error: noSuchApp(app) }, 404);
     return context.json({ app: inspected.access });
   });
 
@@ -255,7 +257,7 @@ export function mountAppAccessRoutes(options: {
         app,
         bot: agentId,
         reason: "no_such_app",
-        error: `这个部署没有叫「${app}」的应用。`,
+        error: noSuchApp(app),
         status: 404,
       });
     const { access } = plan;
@@ -425,10 +427,12 @@ export function mountAppAccessRoutes(options: {
   });
 
   /**
-   * 员工的主人把自己的应用给自己的员工（X3，`/give` 等）。
+   * 员工的主人把应用给自己的员工（X3，`/give` 等）。
    *
-   * 能给什么是 {@link ownerGrantRefusal} 的答案：自己的员工、管理员打开并对主人开放的应用、`ownerApps` 能力。
-   * 否则 403 并写进轨迹。给的是和管理员一按批准一样的东西：应用的只读、非破坏性动作（内置的例行任务例外，
+   * 能给什么是 {@link ownerGrantRefusal} 的答案：自己的员工、`ownerApps` 能力、他自己的应用或站点预置、共用账号的
+   * 预置只给管理员。读不到的应用 404「找不到这个应用。」，其余 403，都写进轨迹。
+   *
+   * 给的是和管理员一按批准一样的东西：应用的只读、非破坏性动作（内置的例行任务例外，
    * 它的每个动作只管提问人自己的例行任务）。会写、会发的动作仍逐个由管理员授予。每一条都标为
    * `granted_as = owner`，在 Team Bot 上永远用提问人自己的账号。员工已经持有这个应用的任何动作时什么都不给。
    */
@@ -444,8 +448,13 @@ export function mountAppAccessRoutes(options: {
       return context.json({ error: "没有这位员工。" }, 404);
     const inspected =
       app.length > MAX_NAME ? null : await inspect(context, agentId, app);
-    if (!inspected || !(inspected.vouched || inspected.access.granted))
-      return context.json({ error: `这个部署没有叫「${app}」的应用。` }, 404);
+    if (!inspected || !(inspected.vouched || inspected.access.granted)) {
+      // 发布出去的员工只认预置，他自己的应用在那里读不到：说清是这个原因（规格 §5.2a）。
+      if ((await store.grantableApp(app, agentId))?.ownOnPublishedBot)
+        return context.json({ error: PUBLISHED_BOT_PRESETS_ONLY }, 403);
+      // 读不到的应用不说是不存在还是别人的，一律这一句（规格 §5.3）。
+      return context.json({ error: new ServerNotFoundError().message }, 404);
+    }
     return { agentId, inspected };
   };
 
@@ -454,19 +463,26 @@ export function mountAppAccessRoutes(options: {
     if (found instanceof Response) return found;
     const { agentId, inspected } = found;
     const { access } = inspected;
+    /*
+     * 发布出去的员工按只认预置读（`inspectApp`），他自己的应用在那里读不到、没有应答的行；这时按他问的名字再问
+     * 一次，好让拒绝说清是「发布出去的员工只能用站点预置」，而不是「找不到这个应用」（规格 §5.2a）。
+     */
     const refusal = await ownerGrantRefusal(
       store,
       context.var.actor.id,
       agentId,
-      inspected,
+      await store.grantableApp(
+        inspected.answeringId ?? context.req.param("app") ?? "",
+        agentId,
+      ),
     );
     if (refusal)
       return refused(context, {
         app: access.key,
         bot: agentId,
         reason: "owner_grant_refused",
-        error: refusal,
-        status: 403,
+        error: refusal.error,
+        status: refusal.status,
       });
     const serverId = inspected.answeringId ?? "";
     /*
@@ -532,8 +548,9 @@ export function mountAppAccessRoutes(options: {
   });
 
   /**
-   * 员工的主人收回自己在一个应用上给的。只收回主人自己的授予：管理员做的那条不是主人能给的，留着。仍要
-   * 求员工是他的；不问应用是否还对主人开放，收回总是可以的。
+   * 员工的主人从自己的员工上拿掉一个应用：这个应用在这位员工上的每一条授予，不管当初是谁给的
+   * （`store.revokeAppGrants`）。主人装、主人拿，都不需要管理员（规格 §5.2）；只收回主人自己的那几条，会让市场
+   * 在管理员也给过时说「已从这位员工拿掉」而其实还在。仍要求员工是他的；不问应用此刻能不能装，拿掉总是可以的。
    */
   routes.delete(
     "/for/:agentId/apps/:app/give",
@@ -569,7 +586,7 @@ export function mountAppAccessRoutes(options: {
           ...(inspected.answeringId ? [inspected.answeringId] : []),
         ]),
       ];
-      const refs = await store.revokeOwnerGrants(
+      const refs = await store.revokeAppGrants(
         ids,
         agentId,
         actorEmail(context),
@@ -581,7 +598,7 @@ export function mountAppAccessRoutes(options: {
           actorUserId: context.var.actor.id,
           payload: { app: inspected.access.key, bot: agentId, refs },
         });
-      // 主人的授予设下的团队账号受众一起撤回；管理员批准的留着，和他的授予一样。
+      // 主人的授予设下的团队账号受众一起撤回。管理员的批准留着：授予都拿掉了，它不再放行任何调用。
       if (options.shared && inspected.answeringId)
         await withdrawOwnersSharedUse(
           options.shared.audience,

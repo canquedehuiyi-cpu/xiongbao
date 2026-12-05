@@ -20,6 +20,7 @@ import {
   HANDOFF_REF,
 } from "../src/approvals/delegation-freed";
 import type { AuditEventInput } from "../src/audit";
+import { setRole } from "../src/auth/roles";
 import type { ChannelActivityEvent } from "../src/channels/events";
 import {
   createGroupConversations,
@@ -60,6 +61,7 @@ import {
 } from "../src/threads/run-side-events";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { bindTestRoleWriter } from "./support/role-writer";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const profileStore = createAgentProfileStore(
@@ -2420,6 +2422,13 @@ describe("group conversations in PostgreSQL", () => {
   test("a Team Bot's consent card in a group turn is a line in the shared transcript", async () => {
     const owner = await person();
     const teammate = await person();
+    // 只有管理员能发布（规格 §5.2a）：发布的人在 `user_roles` 里是管理员。
+    const releaseRoleWriter = await bindTestRoleWriter(database);
+    try {
+      await runAsTenant("platform", () => setRole(database, owner.id, "admin"));
+    } finally {
+      await releaseRoleWriter();
+    }
     // The owner makes and publishes the Bot in their own frame; it moves to `team` (G01-E P9).
     const teamBot = await as(owner, () => bot(owner, "Mailer"));
     const own = await as(teammate, () => bot(teammate, "Helper"));

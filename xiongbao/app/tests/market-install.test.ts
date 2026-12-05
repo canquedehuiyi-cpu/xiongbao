@@ -31,7 +31,7 @@ function stub(refuse: Record<string, string> = {}) {
   return sent;
 }
 
-function item(via: "skill" | "listed" | "give" | "admin"): MarketItem {
+function item(via: "skill" | "give" | "admin"): MarketItem {
   return {
     tab: via === "skill" ? "skills" : "plugins",
     category: "builtin",
@@ -81,9 +81,9 @@ test("give uses the give route", async () => {
   ]);
 });
 
-test("listed uses the app grants route", async () => {
+test("an admin's install uses the app grants route", async () => {
   const sent = stub();
-  await applyInstall(item("listed"), { add: ["A"], remove: [] });
+  await applyInstall(item("admin"), { add: ["A"], remove: [] });
   expect(sent).toEqual([
     {
       url: "/api/plugins/for/A/apps/gmail/grants",
@@ -112,8 +112,9 @@ test("remove deletes", async () => {
   ]);
 });
 
-test("removing a give app that revoked nothing is a refusal, not a removal", async () => {
-  // `DELETE /give` 只收回主人自己的授予；管理员给的、批准给的那些它不动，答 200 `{revoked: []}`。
+test("removing a give app is done once the server answers, even when the Bot held none of it", async () => {
+  // `DELETE /give` 拿掉这个应用在员工身上的全部授予，管理员给的也一样；答 200 `{revoked: []}` 只是本来
+  // 就没有，「已拿掉」照样是真的。
   const sent: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     sent.push(`${init?.method ?? "GET"} ${url}`);
@@ -126,17 +127,7 @@ test("removing a give app that revoked nothing is a refusal, not a removal", asy
     "DELETE /api/plugins/for/A/apps/gmail/give",
     "DELETE /api/plugins/for/B/apps/gmail/give",
   ]);
-  expect(out).toEqual({
-    added: [],
-    removed: ["B"],
-    refused: [
-      {
-        agentId: "A",
-        change: "remove",
-        reason: "这个应用不是你装上的，到员工装配页里改。",
-      },
-    ],
-  });
+  expect(out).toEqual({ added: [], removed: ["A", "B"], refused: [] });
   expect(
     outcomeParts(
       out,
@@ -145,10 +136,7 @@ test("removing a give app that revoked nothing is a refusal, not a removal", asy
         ["B", "贝二"],
       ]),
     ),
-  ).toEqual({
-    done: "已从 贝二 拿掉。",
-    failed: "没能从 阿一 拿掉：这个应用不是你装上的，到员工装配页里改。",
-  });
+  ).toEqual({ done: "已从 阿一、贝二 拿掉。", failed: null });
 });
 
 test("partial refusal is summarised", async () => {
@@ -220,7 +208,7 @@ test("added and removed are told apart, each side's refusal worded its own way",
 
 test("non-install actions are programming errors", async () => {
   const bad = {
-    ...item("listed"),
+    ...item("admin"),
     action: { kind: "add-first", appKey: "gmail" },
   } as MarketItem;
   await expect(applyInstall(bad, { add: ["A"], remove: [] })).rejects.toThrow();
@@ -228,7 +216,7 @@ test("non-install actions are programming errors", async () => {
 
 test("an app with no action refs is refused for every bot without posting", async () => {
   const sent = stub();
-  const empty = { ...item("listed"), toolRefs: [] };
+  const empty = { ...item("admin"), toolRefs: [] };
   const out = await applyInstall(empty, { add: ["A", "B"], remove: [] });
   expect(sent).toEqual([]);
   expect(out).toEqual({

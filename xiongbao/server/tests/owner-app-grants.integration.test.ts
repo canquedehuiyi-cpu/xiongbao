@@ -42,10 +42,14 @@ import { bindTestRoleWriter } from "./support/role-writer";
  * 员工的主人把自己的应用给自己的员工（`owner-app-grants.integration.test.ts`，按本产品的路由、租户和
  * Team Bot 改写）。
  *
- * 断言的安全规则：只能给自己的员工、只能给管理员打开并对主人开放的应用；给的只是只读动作，标为主人的；
- * 收回只收回主人自己的；主人发布的 Team Bot 上，主人给的应用用提问人自己的账号，从不用主人的；Shared 应用
- * 只有在管理员让主人决定时，主人的授予才设下受众，它只覆盖此刻能用员工的人，不含外部输入，随主人收回或
- * 管理员改规则而撤回，规则不是 `any` 时留下的也不被读。
+ * 断言的安全规则：只能给自己的员工；给的只是只读动作，标为主人的；主人发布的 Team Bot 上，主人给的应用用
+ * 提问人自己的账号，从不用主人的。
+ *
+ * 规格 §5.2（own-apps 任务 4）改了三处，这里的期望随之改：`owner_grants` 不再管谁可以给，管理员「留给
+ * 自己」的个人账号预置主人照样装；收回拿掉这个应用在员工上的全部授予，管理员给的也一样，不再只收回主人
+ * 自己的（原先说「已拿掉」而管理员的那条还在，说法不实）；用站点共用账号的 Shared 预置只给管理员的员工，
+ * 成员的员工一律拒绝。主人是管理员时，Shared 应用只有在规则让主人决定时，主人的授予才设下受众，它只覆盖
+ * 此刻能用员工的人，不含外部输入，随主人收回或管理员改规则而撤回，规则不是 `any` 时留下的也不被读。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);
@@ -301,7 +305,8 @@ describe("an owner giving their own app to their own Bot", () => {
         ).json()) as { app: { state: string; requestKind: string } }
       ).app,
     ).toMatchObject({ state: "not_granted", requestKind: "grant" });
-    // 管理员留给自己的应用：主人给不了，按管理员授予处理。
+    // 管理员留给自己的应用：卡片仍按 `owner_grants` 读（卡片和市场的状态归后面的任务改），给的那一关
+    // 已经不看它，见下面「an app the admin kept for admins goes on the owner's own Bot all the same」。
     expect(await card(OWNER, BOT, KEPT)).toMatchObject({
       state: "not_granted",
       ownerGrants: "admin",
@@ -347,17 +352,34 @@ describe("an owner giving their own app to their own Bot", () => {
     });
   });
 
-  test("somebody else's Bot, an app kept for admins, and an app nobody turned on are refused", async () => {
+  test("somebody else's Bot and an app nobody turned on are refused", async () => {
     expect((await give(OWNER, OTHERS_BOT, GMAIL)).status).toBe(404);
     expect((await give(TEAMMATE, BOT, GMAIL)).status).toBe(403);
-    expect((await give(OWNER, BOT, KEPT)).status).toBe(403);
     expect((await give(OWNER, BOT, `composio-${slug}nothing`)).status).toBe(
       404,
     );
     expect(await grantsOf(BOT)).toEqual([]);
   });
 
-  test("an owner's grant never overwrites an administrator's, and taking back leaves the administrator's", async () => {
+  test("an app the admin kept for admins goes on the owner's own Bot all the same", async () => {
+    // `owner_grants` 不再参与（§5.2）：个人账号的预置，主人用自己的账号。
+    expect((await give(OWNER, BOT, KEPT)).status).toBe(200);
+    expect(await grantsOf(BOT)).toEqual([
+      { ref: `${KEPT}/LIST`, grantedAs: "owner" },
+    ]);
+  });
+
+  test("a Shared preset never goes on a member's own Bot, whatever the rule says", async () => {
+    const refused = await give(OWNER, BOT, TEAM_APP);
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({
+      error: "这个应用用的是站点的共用账号，只给管理员的员工用。",
+    });
+    expect(await grantsOf(BOT)).toEqual([]);
+    expect(await approvalsOf(BOT)).toEqual([]);
+  });
+
+  test("an owner's grant never overwrites an administrator's, and taking back takes the administrator's too", async () => {
     await runAsTenant(OWNER, () =>
       plugins.grant("mcp", `${GMAIL}/SEND`, BOT, ADMIN),
     );
@@ -382,11 +404,12 @@ describe("an owner giving their own app to their own Bot", () => {
     expect((await card(OWNER, BOT, GMAIL)).givenByOwner).toBe(false);
     // 不是员工主人的人收不回。
     expect((await takeBack(STRANGER, BOT, GMAIL)).status).toBe(403);
+    // 收回就是这个应用不在员工身上了：管理员给的那条也拿掉，「已拿掉」才是真的。
     const taken = await takeBack(OWNER, BOT, GMAIL);
-    expect(await taken.json()).toEqual({ revoked: [`${GMAIL}/LIST`] });
-    expect(await grantsOf(BOT)).toEqual([
-      { ref: `${GMAIL}/SEND`, grantedAs: "admin" },
-    ]);
+    expect(await taken.json()).toEqual({
+      revoked: [`${GMAIL}/LIST`, `${GMAIL}/SEND`],
+    });
+    expect(await grantsOf(BOT)).toEqual([]);
   });
 
   test("the apps a person could give are the ones they connected, and open to owners", async () => {
@@ -436,19 +459,29 @@ describe("a Team Bot whose owner gave it their own Gmail", () => {
     ).toBe(false);
   });
 
-  test("the same Bot given Gmail by an admin uses the owner's account, as before", async () => {
+  test("the same Bot given Gmail by an admin does not use the owner's account either", async () => {
     await runAsTenant(OWNER, () =>
       plugins.grant("mcp", `${GMAIL}/LIST`, TEAM_BOT, ADMIN),
     );
-    expect(
-      await runAsTenant(TEAMMATE, () =>
+    // 规格 §5.2a：发布出去的员工一律用调用人自己的账号。队友连了自己的，先问他；没连的人用他自己的。
+    await expect(
+      runAsTenant(TEAMMATE, () =>
         teamBots.credentialActorFor(TEAMMATE, TEAM_BOT)(`${GMAIL}/LIST`),
       ),
-    ).toBe(OWNER);
+    ).rejects.toBeInstanceOf(PluginRefusedError);
+    expect(
+      await runAsTenant(STRANGER, () =>
+        teamBots.credentialActorFor(STRANGER, TEAM_BOT)(`${GMAIL}/LIST`),
+      ),
+    ).toBe(STRANGER);
   });
 });
 
-describe("a Shared app whose rule lets Bot owners decide", () => {
+describe("a Shared app whose rule lets Bot owners decide, on an administrator's Bot", () => {
+  /** 共用账号的预置只给管理员的员工（§5.2）：这一组里员工的主人是管理员，结束时还原。 */
+  beforeAll(() => asPlatform(() => setRole(database, OWNER, "admin")));
+  afterAll(() => asPlatform(() => setRole(database, OWNER, "user")));
+
   test("the owner's grant on a private Bot is usable at once, by the owner only, with no admin approval", async () => {
     expect((await gateFor(OWNER, BOT)).allowed).toBe(false);
     expect((await give(OWNER, BOT, TEAM_APP)).status).toBe(200);
@@ -528,8 +561,10 @@ describe("a Shared app whose rule lets Bot owners decide", () => {
         await request(OWNER, "GET", `/servers/${TEAM_APP}/owner-grants`)
       ).json(),
     ).toEqual({ ownerGrants: "admin", chosen: "admin" });
-    // 主人再也给不了。
-    expect((await give(OWNER, TEAM_BOT, TEAM_APP)).status).toBe(403);
+    // 规则不再管谁可以给（§5.2）：管理员主人照样装得上，只是不再设下主人的受众，调用等管理员批准。
+    expect((await give(OWNER, TEAM_BOT, TEAM_APP)).status).toBe(200);
+    expect(await approvalsOf(TEAM_BOT)).toEqual([]);
+    expect((await gateFor(TEAMMATE, TEAM_BOT)).allowed).toBe(false);
   });
 
   test("an owner's audience left behind is not read while the rule is not any", async () => {

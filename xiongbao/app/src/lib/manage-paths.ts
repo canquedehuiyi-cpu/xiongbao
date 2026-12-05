@@ -72,6 +72,14 @@ export function managePaths(edition: "team" | "personal") {
             params: { key, agentId },
           })
         : appPage(key),
+    // 按地址添加（own-apps 规格 §5.6）：团队版加到「我的应用」，管理员带 `preset` 加成站点预置。
+    newCustomApp: (target: "own" | "preset") =>
+      target === "preset"
+        ? linkOptions({
+            to: "/settings/connections/apps/new",
+            search: { target: "preset" },
+          })
+        : linkOptions({ to: "/settings/connections/apps/new" }),
     brokerDirectory: (directory: BrokerDirectory) =>
       directory === "composio"
         ? linkOptions({ to: "/settings/connections/apps/browse/composio" })

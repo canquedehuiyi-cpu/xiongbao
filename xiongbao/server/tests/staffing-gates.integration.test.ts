@@ -368,7 +368,8 @@ describe("the 「也给它招聘与组群能力」 step gives like any other app
     );
   });
 
-  test("an app the administrator keeps to themselves is refused with the reason, and nothing is requested", async () => {
+  test("an app the administrator once kept to themselves is given all the same, and nothing is requested", async () => {
+    // 规格 §5.2：站点预置人人能装给自己的员工，`owner_grants = admin` 不再拦。
     await ownerGrantsOfStaffing("admin");
     const owner = await person("admin-only");
     const proposal = await propose(
@@ -380,11 +381,10 @@ describe("the 「也给它招聘与组群能力」 step gives like any other app
       executor.apply(owner, proposal.id),
     );
 
-    expect(applied.status).toBe("partially_applied");
-    const step = applied.result?.find((item) => item.step === "staffing_tools");
-    expect(step?.outcome).toBe("failed");
-    expect(step?.message).toBe("只有管理员可以把 招聘与组群 给员工。");
-    expect(await staffingRefsOf(createdBotOf(applied.result))).toEqual([]);
+    expect(applied.status).toBe("applied");
+    expect(await staffingRefsOf(createdBotOf(applied.result))).toEqual(
+      [...STAFFING_REFS].sort(),
+    );
     const requests = await asPlatform(() =>
       database
         .select({ id: appAccessRequests.id })

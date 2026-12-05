@@ -17,6 +17,8 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { cleanup, render } from "@testing-library/react";
+import { authKeys } from "@/lib/auth/queries";
+import { deploymentKeys } from "@/lib/deployment/queries";
 import { serversListedFor } from "@/lib/plugins/listed";
 import {
   type PluginConnections,
@@ -121,6 +123,15 @@ function renderAccount(composioConfigured: boolean) {
   const connections: PluginConnections = { connections: [], redirectUri: null };
   client.setQueryData(pluginKeys.page(), page);
   client.setQueryData(pluginKeys.connections(), connections);
+  // 看的人是谁：应用页等受众读完才画（成员看用站点账号的预置时画的不一样）。团队版的普通成员。
+  client.setQueryData(authKeys.currentUser(), {
+    id: "member",
+    email: "member@example.com",
+    role: "member",
+  } as never);
+  client.setQueryData(deploymentKeys.capabilities(), {
+    edition: "team",
+  } as never);
 
   const rootRoute = createRootRoute({ component: Outlet });
   const authedRoute = createRoute({

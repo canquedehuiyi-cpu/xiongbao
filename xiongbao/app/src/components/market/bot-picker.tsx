@@ -78,6 +78,15 @@ function PickerBody({
   const installedOn = new Set(
     item.bots.filter((state) => state.installed).map((state) => state.agentId),
   );
+  /*
+   * 服务端说这一项装不上某位员工的原因（发布出去的员工只能用站点预置，own-apps 规格 §5.2a）：那位员工勾不上，
+   * 旁边写原话。已经装着的照旧能取消勾选，拿掉总是可以的。
+   */
+  const refusalOf = new Map(
+    item.bots.flatMap((state) =>
+      state.refusal ? [[state.agentId, state.refusal] as const] : [],
+    ),
+  );
   const [checked, setChecked] = useState(
     () =>
       new Set(bots.filter((bot) => installedOn.has(bot.id)).map((b) => b.id)),
@@ -132,7 +141,10 @@ function PickerBody({
                 >
                   <Checkbox
                     checked={checked.has(bot.id)}
-                    disabled={outcome !== undefined}
+                    disabled={
+                      outcome !== undefined ||
+                      (refusalOf.has(bot.id) && !installedOn.has(bot.id))
+                    }
                     id={`market-picker-${bot.id}`}
                     onCheckedChange={(next) =>
                       setChecked((current) => {
@@ -151,7 +163,14 @@ function PickerBody({
                       size={22}
                     />
                   </span>
-                  <span className="min-w-0 flex-1 truncate">{bot.name}</span>
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate">{bot.name}</span>
+                    {refusalOf.has(bot.id) && !installedOn.has(bot.id) ? (
+                      <span className="text-[13px] text-muted-foreground">
+                        {refusalOf.get(bot.id)}
+                      </span>
+                    ) : null}
+                  </span>
                   {installedOn.has(bot.id) ? (
                     <Tag tone="positive">已安装</Tag>
                   ) : null}

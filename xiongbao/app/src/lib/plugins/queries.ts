@@ -57,6 +57,26 @@ export type WithdrawnGrant = {
 
 export type PluginServer = {
   id: string;
+  /**
+   * Whether the person reading added this app themselves（「我的应用」，规格 §5.1）: they own its token,
+   * login method, refresh and removal. Everything else on the list is a site preset an admin looks
+   * after. The server's verdict; optional so an older server's answer reads as a preset.
+   */
+  mine?: boolean;
+  /**
+   * Whether the person reading may connect their own account to this app: false only where the one
+   * account is the site's (a Shared app, or one only an admin connects) and they are not an admin.
+   * The server's verdict for this request; optional for an older server, read as true.
+   */
+  canConnect?: boolean;
+  /**
+   * A site preset whose calls use the site's own account (a Shared app, or a token the site stored).
+   * Only admins' Bots may use it, so a member may add their own copy beside it（用户 2026-12-04 定）.
+   * The server's verdict; false on a row of one's own, optional for an older server.
+   */
+  siteAccount?: boolean;
+  /** 这一行是哪个目录条目（服务器的 `catalogueKey`）；按地址加的为 null。旧的服务器不答。 */
+  catalogueKey?: string | null;
   title: string;
   logo?: string | null;
   vendor: string;
@@ -356,13 +376,19 @@ export const pluginKeys = {
   page: () => ["plugins", "page"] as const,
   forAgent: (agentId: string) => ["plugins", "for-agent", agentId] as const,
   connections: () => ["plugins", "connections"] as const,
-  composioApps: (query: string) =>
-    ["plugins", "composio", "apps", query] as const,
+  /*
+   * 不在 `["plugins"]` 前缀下：每个插件写操作都失效整个前缀（`invalidatePlugins`），而服务器每读一次目录就
+   * 记一次看的人当天的浏览额度（own-apps 规格 §5.5）。挂在前缀下时，目录页上每按一次「添加」都重下整个目录、
+   * 多扣一次额度。目录行是否已加、是否已连，读的是插件页和连接，不靠重读目录。
+   */
+  directory: () => ["plugin-directory"] as const,
+  composioApps: (query: string) => ["plugin-directory", "apps", query] as const,
   siblings: (serverId: string) => ["plugins", "siblings", serverId] as const,
   accounts: (serverId: string) => ["plugins", "accounts", serverId] as const,
   ownerGrants: (serverId: string) =>
     ["plugins", "owner-grants", serverId] as const,
   deploymentClients: () => ["plugins", "composio", "clients"] as const,
+  quota: () => ["plugins", "quota"] as const,
   listings: () => ["plugins", "listings"] as const,
   installedByMe: (agentId: string) =>
     ["plugins", "installed-by-me", agentId] as const,
@@ -425,11 +451,64 @@ export function listedRefs(
  * this row, which are the names `plugin_grants` stores, and only without any from the row id itself.
  */
 export function appKeyOf(server: PluginServer): string {
+  // 服务器答的目录键最准：一个人自己加的 `own-…` 行，还没有动作时也认得出是哪个应用。
+  if (server.catalogueKey) return server.catalogueKey;
   // Optional reads: a partial row (a test fixture, a stale cache) must still name itself.
   const ref = server.tools?.[0]?.ref ?? server.withdrawn?.[0]?.ref;
   const slash = ref?.indexOf("/") ?? -1;
   if (ref && slash > 0) return ref.slice(0, slash);
   return server.id.startsWith("team:") ? server.id.slice(5) : server.id;
+}
+
+/**
+ * 应用页地址里的名字对应哪一行：先按行 id 精确找，再按目录键找；同一个目录键看的人自己有一份、站点也有
+ * 预置时，按目录键找到的是他自己的那一份，和服务器给他自己员工应答的是同一行（规格 §5.2）。从「我的应用」和
+ * 「站点预置」进来的链接都带行 id，不靠这条规则。
+ */
+export function serverFor(
+  servers: readonly PluginServer[] | undefined,
+  key: string,
+): PluginServer | undefined {
+  const all = servers ?? [];
+  return (
+    all.find((server) => server.id === key) ??
+    all.find((server) => server.mine === true && appKeyOf(server) === key) ??
+    all.find((server) => appKeyOf(server) === key)
+  );
+}
+
+/**
+ * 应用页上看的人该读哪一行。用站点账号的预置（`siteAccount`）只给管理员的员工用，团队版成员装不上它，
+ * 可以另加自己的一份（用户 2026-12-04 定）。所以成员从预置的行 id（`team:<键>`）进来时：
+ *
+ * - 他已经加了自己的一份：`server` 是他自己那一行，上半页的连接状态、下半页的设置都读它；
+ * - 还没加：`server` 是 undefined，`besideSitePreset` 为 true，页面不给预置画他个人的「连接」，
+ *   说一句站点那一份只给管理员的员工用，「我的应用」一节按还没加的画。
+ *
+ * 管理员、个人版、普通预置都照 {@link serverFor}。`found` 总是按地址找到的那一行。
+ */
+export function serverForViewer(
+  servers: readonly PluginServer[] | undefined,
+  key: string,
+  member: boolean,
+): {
+  found: PluginServer | undefined;
+  server: PluginServer | undefined;
+  besideSitePreset: boolean;
+} {
+  const found = serverFor(servers, key);
+  if (
+    !member ||
+    found === undefined ||
+    found.mine === true ||
+    found.siteAccount !== true
+  ) {
+    return { found, server: found, besideSitePreset: false };
+  }
+  const mine = (servers ?? []).find(
+    (item) => item.mine === true && appKeyOf(item) === appKeyOf(found),
+  );
+  return { found, server: mine, besideSitePreset: mine === undefined };
 }
 
 /**
@@ -613,6 +692,22 @@ export function pluginsPageQueryOptions() {
 }
 
 /**
+ * 每人每天的平台额度（规格 §5.5，`GET /api/plugins/quota`）：通过第三方平台调用应用的次数、浏览第三方应用
+ * 目录的次数。`0` 是不限。人人读得到；只有管理员能改。
+ */
+export type PluginQuota = { callsPerDay: number; browsesPerDay: number };
+
+export function pluginQuotaQueryOptions() {
+  return queryOptions({
+    queryKey: pluginKeys.quota(),
+    queryFn: async (): Promise<PluginQuota> =>
+      (
+        await client("/api/plugins/quota", { fallback: "读不到每天的额度。" })
+      ).json(),
+  });
+}
+
+/**
  * What disconnecting this app would also end, as the server computed it.
  *
  * `siblings` are other apps' toolkit names (never this one) and `unanswered` is a COUNT of apps that
@@ -663,6 +758,12 @@ export function composioAppsQueryOptions(
 ) {
   return queryOptions({
     queryKey: pluginKeys.composioApps(query),
+    /*
+     * 每读一次都记进看的人当天的浏览额度（own-apps 规格 §5.5），所以一页里读一次就留着用，失败也不自动重试：
+     * 额度用完的 429 重试只会再被拒，别的失败由人刷新。
+     */
+    staleTime: 10 * 60_000,
+    retry: false,
     queryFn: async (): Promise<{ apps: ComposioApp[] }> => {
       const response = await client(
         `/api/plugins/composio/apps?q=${encodeURIComponent(query)}`,
@@ -676,8 +777,8 @@ export function composioAppsQueryOptions(
 /**
  * The OAuth clients this deployment holds for server-to-server apps. Administrators only.
  *
- * Under the `plugins` key, so saving or removing one refetches the directory too: an app on such a
- * client appears there only once its client is saved.
+ * Saving or removing one drops the cached directory (`forgetDirectory` in `./mutations`): an app on
+ * such a client appears there only once its client is saved.
  */
 export function deploymentClientsQueryOptions() {
   return queryOptions({

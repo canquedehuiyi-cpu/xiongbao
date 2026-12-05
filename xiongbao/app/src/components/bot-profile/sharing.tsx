@@ -45,6 +45,8 @@ import { Separator } from "@/components/ui/separator";
 import type { AgentProfile } from "@/lib/agents/queries";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { shortName } from "@/lib/brand";
+import { ownServers } from "@/lib/plugins/own-apps";
+import { pluginsPageQueryOptions } from "@/lib/plugins/queries";
 import {
   assignTeamBotMutationOptions,
   publishTeamBotMutationOptions,
@@ -53,6 +55,7 @@ import {
   teamBotsQueryOptions,
   unpublishTeamBotMutationOptions,
 } from "@/lib/team-bots";
+import { useZh } from "@/lib/translations/queries";
 import { queryClient } from "@/query-client";
 
 const list = (value: string) =>
@@ -161,7 +164,11 @@ export function SharingSections({ agent }: { agent: AgentProfile }) {
           </PageEmpty>
         )}
       </PageSection>
-      {agent.mine && (published || publishable) ? (
+      {/*
+       * 只有管理员能把员工发布给大家（own-apps 规格 §5.2a）；服务器也拒绝普通用户。普通用户以前发布过的员工上线
+       * 时已经退回主人，取消发布在上面一节照旧给主人。
+       */}
+      {agent.mine && me?.role === "admin" && (published || publishable) ? (
         <PageSection
           description="发布不会改变它的可见性。你随时可以取消发布。"
           title={published ? "发布给了谁" : "发布到团队"}
@@ -324,6 +331,7 @@ function PublishDialog({
                 </>
               ) : null}
               <SharedAppNotice botId={botId} reason="publish" />
+              <OwnAppsDropped botId={botId} />
             </FieldGroup>
           </form>
           {publish.error ? (
@@ -347,6 +355,29 @@ function PublishDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * 发布之前说清楚：发布出去的员工只能用站点预置的应用（own-apps 规格 §5.2a），它身上看的人自己的应用的授予
+ * 在发布时撤掉。从插件页这一份读算：本人的应用都在里面（`mine`），每个工具带着拿到它的员工，撤下来的工具也算，
+ * 不另开接口。读不到时不说，服务器照样会撤。
+ */
+function OwnAppsDropped({ botId }: { botId: string }) {
+  const plugins = useQuery(pluginsPageQueryOptions());
+  const zh = useZh();
+  const dropped = ownServers(plugins.data)
+    .filter((server) =>
+      [...server.tools, ...server.withdrawn].some((tool) =>
+        tool.grantedTo.includes(botId),
+      ),
+    )
+    .map((server) => zh(server.title));
+  if (dropped.length === 0) return null;
+  return (
+    <p className="text-muted-foreground text-sm" role="note">
+      {`发布出去的员工只能用站点预置的应用。发布时会撤掉它身上你自己的应用：${dropped.join("、")}。`}
+    </p>
   );
 }
 

@@ -22,8 +22,6 @@ import {
   mcpServers,
   mcpTools,
   pluginGrants,
-  responsibilities,
-  teamBotAudience,
   teamBotPublications,
   users,
 } from "../src/db/schema";
@@ -46,10 +44,10 @@ import { bindTestRoleWriter } from "./support/role-writer";
  *
  * - 管理员保存一个 Shared 应用的动作：没有批准时记下员工此刻的开放范围；送来了批准就记送来的；读不懂的批准
  *   整次拒绝、什么都不写；管理员之前的批准不被这次保存放宽或改写。不是 Shared 的应用不记批准。
- * - 主人自助安装（D08 上架的应用）一个规则让主人决定的 Shared 应用：设下主人的受众，和 `/give` 一样。
- * - 成员自助安装一个已上架、规则只让管理员决定的 Shared 应用：上架就是管理员同意，记为管理员的批准（批准人
- *   记装的成员，上架的人进轨迹），范围是员工此刻的开放范围但不新放行外部输入，已有更宽的批准就沿用；未上架
- *   时照旧 403，什么都不写。
+ * - 成员在自己的员工上（规格 §5.2）：个人账号的预置直接装上，不记批准；用站点共用账号的预置只给管理员的
+ *   员工，整次 403「这个应用用的是站点的共用账号，只给管理员的员工用。」，什么都不写，不管 `owner_grants`
+ *   怎么设、上没上架（上架这个项目里退役了，§5.3）。原先“成员经上架自助安装 Shared 应用、记为管理员批准”
+ *   的几条用例随之改成拒绝。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);
@@ -318,35 +316,6 @@ async function approvedEvents(botId: string) {
   );
 }
 
-/** 轨迹上带上架人（`listedBy`）的批准行：上架安装写的那些。 */
-async function listingTrail(botId: string) {
-  const rows = await asPlatform(() =>
-    database
-      .select({
-        id: auditEvents.id,
-        eventType: auditEvents.eventType,
-        payload: auditEvents.payload,
-      })
-      .from(auditEvents)
-      .where(
-        and(
-          eq(auditEvents.eventType, "shared_use.approved"),
-          sql`${auditEvents.payload} ->> 'bot' = ${botId}`,
-          sql`${auditEvents.payload} ? 'listedBy'`,
-        ),
-      ),
-  );
-  return rows.map((row) => {
-    const payload = row.payload as { listedBy?: string; audience?: string };
-    return {
-      id: row.id,
-      eventType: row.eventType,
-      listedBy: payload.listedBy,
-      audience: payload.audience,
-    };
-  });
-}
-
 /**
  * 目录应用的行 id 与目录键不是同一个串（`team:deepwiki` 对 `deepwiki`）：授予、上架、市场都按键叫它，
  * 批量授予也得按键找到那一行，和 `atServerAddress` 一样。
@@ -396,77 +365,86 @@ describe("a batch save names the app by its key, not its row id", () => {
 });
 
 describe("saving several of a Shared app's actions at once records who may use the team account", () => {
-  test("an admin's save with no approval sent approves the Bot's exposure as it stands now", async () => {
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "LIST"), ref(TEAM_APP, "SEND")],
-      remove: [],
-    });
-    expect(response.status).toBe(200);
-    expect((await grantsOf(BOT)).map((grant) => grant.ref).sort()).toEqual([
-      ref(TEAM_APP, "LIST"),
-      ref(TEAM_APP, "SEND"),
-    ]);
-    expect(
-      (await approvalsOf(BOT)).map((row) => ({
-        audience: row.audience,
-        outsideInput: row.outsideInput,
-        approvedAs: row.approvedAs,
-        approvedBy: row.approvedBy,
-      })),
-    ).toEqual([
-      {
-        audience: "owner",
-        outsideInput: false,
-        approvedAs: "admin",
-        approvedBy: ADMIN,
-      },
-    ]);
-    expect(await gateFor(OWNER, BOT)).toEqual({ allowed: true });
-    expect((await approvedEvents(BOT)).map((row) => row.eventType)).toEqual([
-      "shared_use.approved",
-    ]);
-  });
+  describe("on a Bot an administrator owns", () => {
+    /*
+     * 规格 §5.2（own-apps 任务 4 修复 1）：共用账号的应用只给主人是管理员的员工，授予时就拒绝。这几条讲的是
+     * 管理员随保存记下的批准，所以员工的主人在这里是管理员，结束时还原；成员的员工见下面几条。
+     */
+    beforeAll(() => asPlatform(() => setRole(database, OWNER, "admin")));
+    afterAll(() => asPlatform(() => setRole(database, OWNER, "user")));
 
-  test("an approval sent with the save is the one recorded", async () => {
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "LIST")],
-      remove: [],
-      approval: { audience: "team", outsideInput: true },
+    test("an admin's save with no approval sent approves the Bot's exposure as it stands now", async () => {
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "LIST"), ref(TEAM_APP, "SEND")],
+        remove: [],
+      });
+      expect(response.status).toBe(200);
+      expect((await grantsOf(BOT)).map((grant) => grant.ref).sort()).toEqual([
+        ref(TEAM_APP, "LIST"),
+        ref(TEAM_APP, "SEND"),
+      ]);
+      expect(
+        (await approvalsOf(BOT)).map((row) => ({
+          audience: row.audience,
+          outsideInput: row.outsideInput,
+          approvedAs: row.approvedAs,
+          approvedBy: row.approvedBy,
+        })),
+      ).toEqual([
+        {
+          audience: "owner",
+          outsideInput: false,
+          approvedAs: "admin",
+          approvedBy: ADMIN,
+        },
+      ]);
+      expect(await gateFor(OWNER, BOT)).toEqual({ allowed: true });
+      expect((await approvedEvents(BOT)).map((row) => row.eventType)).toEqual([
+        "shared_use.approved",
+      ]);
     });
-    expect(response.status).toBe(200);
-    expect(
-      (await approvalsOf(BOT)).map((row) => [row.audience, row.outsideInput]),
-    ).toEqual([["team", true]]);
-  });
 
-  test("an approval this deployment cannot read refuses the whole save, and nothing is written", async () => {
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "LIST")],
-      remove: [],
-      approval: { audience: "everyone", outsideInput: "yes" },
+    test("an approval sent with the save is the one recorded", async () => {
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "LIST")],
+        remove: [],
+        approval: { audience: "team", outsideInput: true },
+      });
+      expect(response.status).toBe(200);
+      expect(
+        (await approvalsOf(BOT)).map((row) => [row.audience, row.outsideInput]),
+      ).toEqual([["team", true]]);
     });
-    expect(response.status).toBe(400);
-    expect(await grantsOf(BOT)).toEqual([]);
-    expect(await approvalsOf(BOT)).toEqual([]);
-  });
 
-  test("an admin's earlier approval is not rewritten by a save that sends none", async () => {
-    await runAsTenant(OWNER, () =>
-      sharedStore.setApproval({
-        botId: BOT,
-        serverId: TEAM_APP,
-        approval: { audience: "team", outsideInput: false, members: [] },
-        by: ADMIN,
-      }),
-    );
-    const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
-      add: [ref(TEAM_APP, "SEND")],
-      remove: [],
+    test("an approval this deployment cannot read refuses the whole save, and nothing is written", async () => {
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "LIST")],
+        remove: [],
+        approval: { audience: "everyone", outsideInput: "yes" },
+      });
+      expect(response.status).toBe(400);
+      expect(await grantsOf(BOT)).toEqual([]);
+      expect(await approvalsOf(BOT)).toEqual([]);
     });
-    expect(response.status).toBe(200);
-    expect(
-      (await approvalsOf(BOT)).map((row) => [row.audience, row.approvedAs]),
-    ).toEqual([["team", "admin"]]);
+
+    test("an admin's earlier approval is not rewritten by a save that sends none", async () => {
+      await runAsTenant(OWNER, () =>
+        sharedStore.setApproval({
+          botId: BOT,
+          serverId: TEAM_APP,
+          approval: { audience: "team", outsideInput: false, members: [] },
+          by: ADMIN,
+        }),
+      );
+      const response = await request(ADMIN, "POST", BATCH(TEAM_APP), {
+        add: [ref(TEAM_APP, "SEND")],
+        remove: [],
+      });
+      expect(response.status).toBe(200);
+      expect(
+        (await approvalsOf(BOT)).map((row) => [row.audience, row.approvedAs]),
+      ).toEqual([["team", "admin"]]);
+    });
   });
 
   test("an app that is not Shared records no approval", async () => {
@@ -478,30 +456,30 @@ describe("saving several of a Shared app's actions at once records who may use t
     expect(await approvalsOf(BOT)).toEqual([]);
   });
 
-  test("an owner installing a listed Shared app the admin lets owners decide sets the owner's audience", async () => {
-    await listed(TEAM_APP, true);
-    try {
-      const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
-        add: [ref(TEAM_APP, "LIST")],
-        remove: [],
-      });
-      expect(response.status).toBe(200);
-      expect(
-        (await approvalsOf(BOT)).map((row) => [
-          row.audience,
-          row.outsideInput,
-          row.approvedAs,
-        ]),
-      ).toEqual([["owner", false, "owner"]]);
-      expect((await approvedEvents(BOT)).map((row) => row.eventType)).toContain(
-        "shared_use.owner_approved",
-      );
-    } finally {
-      await listed(TEAM_APP, false);
-    }
+  /*
+   * 规格 §5.2：用站点共用账号的预置只给管理员的员工。成员在自己的员工上一次保存几个动作，和单个授予一样
+   * 拒在这一句上，不管管理员让不让主人决定、上没上架（上架这个项目里不再有意思，§5.3），什么都不写。
+   */
+  const SHARED_ADMIN_ONLY =
+    "这个应用用的是站点的共用账号，只给管理员的员工用。";
+
+  test("a member cannot put a Shared preset on their own Bot, though the admin lets owners decide", async () => {
+    // 轨迹行不在用例之间清理，所以比这次请求前后。
+    const eventsBefore = (await approvedEvents(BOT)).length;
+    const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
+      add: [ref(TEAM_APP, "LIST")],
+      remove: [],
+    });
+    expect(response.status).toBe(403);
+    expect(((await response.json()) as { error: string }).error).toBe(
+      SHARED_ADMIN_ONLY,
+    );
+    expect(await grantsOf(BOT)).toEqual([]);
+    expect(await approvalsOf(BOT)).toEqual([]);
+    expect(await approvedEvents(BOT)).toHaveLength(eventsBefore);
   });
 
-  /** 管理员把谁可以给员工留给自己（`owner_grants=admin`）：成员只能经上架自助安装。 */
+  /** 管理员把谁可以给员工留给自己（`owner_grants=admin`）：这个项目里它不再参与（§5.2）。 */
   const adminKeepsTheDecision = () =>
     asPlatform(() =>
       database
@@ -522,219 +500,51 @@ describe("saving several of a Shared app's actions at once records who may use t
       )
     )?.access.state;
 
-  test("member's listed shared install is usable", async () => {
+  test("a listing no longer lets a member put a Shared preset on their own Bot", async () => {
     await adminKeepsTheDecision();
     await listed(TEAM_APP, true);
     try {
-      expect(await stateFor(OWNER, BOT)).toBe("not_granted");
-      const listingRowsBefore = (await listingTrail(BOT)).map((row) => row.id);
       const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
         add: [ref(TEAM_APP, "LIST"), ref(TEAM_APP, "SEND")],
         remove: [],
       });
-      expect(response.status).toBe(200);
-      // 上架就是管理员的决定：记为管理员的批准，范围正是员工此刻的开放范围；批准人记装的成员（用户 id），
-      // 上架的人只进轨迹。
-      expect(
-        (await approvalsOf(BOT)).map((row) => ({
-          tenantId: row.tenantId,
-          audience: row.audience,
-          outsideInput: row.outsideInput,
-          approvedAs: row.approvedAs,
-          approvedBy: row.approvedBy,
-        })),
-      ).toEqual([
-        {
-          tenantId: OWNER,
-          audience: "owner",
-          outsideInput: false,
-          approvedAs: "admin",
-          approvedBy: OWNER,
-        },
-      ]);
-      expect(await stateFor(OWNER, BOT)).toBe("ready");
-      expect(await gateFor(OWNER, BOT)).toEqual({ allowed: true });
-      // 不放宽到员工开放范围之外：别人、外部输入都用不上团队账号。
-      expect(await gateFor(TEAMMATE, BOT)).not.toEqual({ allowed: true });
-      expect(await gateFor(OWNER, BOT, true)).not.toEqual({ allowed: true });
-      // 轨迹上的行动人是装的人，上架的人另记一笔。这个文件的轨迹行不在用例之间清理，所以比这次请求前后：
-      // 正好多了一行带上架人的批准。
-      const added = (await listingTrail(BOT)).filter(
-        (row) => !listingRowsBefore.includes(row.id),
-      );
-      expect(
-        added.map((row) => [row.eventType, row.listedBy, row.audience]),
-      ).toEqual([["shared_use.approved", ADMIN, "owner"]]);
-    } finally {
-      await listed(TEAM_APP, false);
-    }
-  });
-
-  test("a member's listed install keeps a wider approval the Bot already has", async () => {
-    await adminKeepsTheDecision();
-    await runAsTenant(OWNER, () =>
-      sharedStore.setApproval({
-        botId: BOT,
-        serverId: TEAM_APP,
-        approval: { audience: "team", outsideInput: true, members: [] },
-        by: ADMIN,
-      }),
-    );
-    await listed(TEAM_APP, true);
-    try {
-      const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
-        add: [ref(TEAM_APP, "LIST")],
-        remove: [],
-      });
-      expect(response.status).toBe(200);
-      expect(
-        (await approvalsOf(BOT)).map((row) => [
-          row.audience,
-          row.outsideInput,
-          row.approvedBy,
-        ]),
-      ).toEqual([["team", true, ADMIN]]);
-      expect(await stateFor(OWNER, BOT)).toBe("ready");
-    } finally {
-      await listed(TEAM_APP, false);
-    }
-  });
-
-  test("a member's listed install never newly allows outside input, even for a Bot an email drives", async () => {
-    await adminKeepsTheDecision();
-    const goal = id("mailgoal");
-    await runAsTenant(OWNER, () =>
-      database.insert(responsibilities).values({
-        id: goal,
-        ownerUserId: OWNER,
-        agentId: BOT,
-        title: "x",
-        instruction: "x",
-        channelId: id("ch"),
-        threadId: id("th"),
-        successCriteria: "x",
-        subscriptions: [{ source: "email", eventType: "*" }] as never,
-      }),
-    );
-    await listed(TEAM_APP, true);
-    try {
-      const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
-        add: [ref(TEAM_APP, "LIST")],
-        remove: [],
-      });
-      expect(response.status).toBe(200);
-      // 上架是管理员没看过这位员工就做的笼统决定：只放行人，邮件驾驶团队账号仍要管理员批准。
-      expect(
-        (await approvalsOf(BOT)).map((row) => [
-          row.audience,
-          row.outsideInput,
-          row.approvedAs,
-        ]),
-      ).toEqual([["owner", false, "admin"]]);
-      expect(await stateFor(OWNER, BOT)).toBe("ready");
-      expect(await gateFor(OWNER, BOT)).toEqual({ allowed: true });
-      expect(await gateFor(OWNER, BOT, true)).not.toEqual({ allowed: true });
-    } finally {
-      await listed(TEAM_APP, false);
-      await asPlatform(() =>
-        database.delete(responsibilities).where(eq(responsibilities.id, goal)),
-      );
-    }
-  });
-
-  test("a member's listed install widens a narrower approval to the union, keeping outside input it already allowed", async () => {
-    await adminKeepsTheDecision();
-    await runAsTenant(OWNER, () =>
-      sharedStore.setApproval({
-        botId: BOT,
-        serverId: TEAM_APP,
-        approval: { audience: "owner", outsideInput: true, members: [] },
-        by: ADMIN,
-      }),
-    );
-    // 员工此后发布给了一位队友：旧批准（只有主人）不再覆盖它此刻的开放范围。
-    await asPlatform(async () => {
-      await database.insert(teamBotPublications).values({
-        agentId: BOT,
-        tenantId: OWNER,
-        publishedBy: OWNER,
-        audience: "people",
-      });
-      await database.insert(teamBotAudience).values({
-        agentId: BOT,
-        tenantId: OWNER,
-        kind: "user",
-        value: TEAMMATE,
-      });
-    });
-    await listed(TEAM_APP, true);
-    try {
-      expect(await gateFor(TEAMMATE, BOT)).not.toEqual({ allowed: true });
-      const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
-        add: [ref(TEAM_APP, "LIST")],
-        remove: [],
-      });
-      expect(response.status).toBe(200);
-      expect(
-        await runAsTenant(OWNER, () => sharedStore.approvalFor(BOT, TEAM_APP)),
-      ).toEqual({
-        audience: "people",
-        outsideInput: true,
-        members: [{ kind: "user", value: TEAMMATE }],
-      });
-      expect(
-        (await approvalsOf(BOT)).map((row) => [row.approvedAs, row.approvedBy]),
-      ).toEqual([["admin", OWNER]]);
-      expect(await gateFor(TEAMMATE, BOT)).toEqual({ allowed: true });
-      expect(await gateFor(STRANGER, BOT)).not.toEqual({ allowed: true });
-    } finally {
-      await listed(TEAM_APP, false);
-      await asPlatform(async () => {
-        await database
-          .delete(teamBotAudience)
-          .where(eq(teamBotAudience.agentId, BOT));
-        await database
-          .delete(teamBotPublications)
-          .where(eq(teamBotPublications.agentId, BOT));
-      });
-    }
-  });
-
-  test("a member cannot install a listed Shared app on somebody else's Bot", async () => {
-    await adminKeepsTheDecision();
-    await listed(TEAM_APP, true);
-    try {
-      const response = await request(
-        OWNER,
-        "POST",
-        BATCH(TEAM_APP, OTHERS_BOT),
-        {
-          add: [ref(TEAM_APP, "LIST")],
-          remove: [],
-        },
-      );
       expect(response.status).toBe(403);
-      // 拒在自助安装那一关（员工不是他的），不是别处。
       expect(((await response.json()) as { error: string }).error).toBe(
-        "You can only install apps and skills on Bots you own.",
+        SHARED_ADMIN_ONLY,
       );
-      expect(await grantsOf(OTHERS_BOT)).toEqual([]);
-      expect(await approvalsOf(OTHERS_BOT)).toEqual([]);
+      expect(await grantsOf(BOT)).toEqual([]);
+      expect(await approvalsOf(BOT)).toEqual([]);
+      expect(await stateFor(OWNER, BOT)).not.toBe("ready");
+      expect(await gateFor(OWNER, BOT)).not.toEqual({ allowed: true });
     } finally {
       await listed(TEAM_APP, false);
     }
   });
 
-  test("unlisted stays refused", async () => {
+  test("a member cannot install a Shared app on somebody else's Bot", async () => {
     await adminKeepsTheDecision();
-    await listed(TEAM_APP, false);
-    const response = await request(OWNER, "POST", BATCH(TEAM_APP), {
+    const response = await request(OWNER, "POST", BATCH(TEAM_APP, OTHERS_BOT), {
       add: [ref(TEAM_APP, "LIST")],
       remove: [],
     });
     expect(response.status).toBe(403);
-    expect(await grantsOf(BOT)).toEqual([]);
+    // 拒在员工不是他的那一关，先于应用本身的规则。
+    expect(((await response.json()) as { error: string }).error).toBe(
+      "只能把应用给你自己的员工。",
+    );
+    expect(await grantsOf(OTHERS_BOT)).toEqual([]);
+    expect(await approvalsOf(OTHERS_BOT)).toEqual([]);
+  });
+
+  test("a member's personal-account preset goes straight on their own Bot, with no approval", async () => {
+    const response = await request(OWNER, "POST", BATCH(GMAIL), {
+      add: [ref(GMAIL, "LIST")],
+      remove: [],
+    });
+    expect(response.status).toBe(200);
+    expect(await grantsOf(BOT)).toEqual([
+      { ref: ref(GMAIL, "LIST"), grantedAs: "owner" },
+    ]);
     expect(await approvalsOf(BOT)).toEqual([]);
-    expect(await stateFor(OWNER, BOT)).not.toBe("ready");
   });
 });
