@@ -225,7 +225,10 @@ beforeEach(resetResponses);
 type View = ReturnType<typeof draw>["view"];
 
 const ORDER = [
-  // 技能并进了 设置 › 连接与技能 › 技能（A53）。
+  // 插件、技能、连接器是市场的三个页签，排在最前（能力市场，设计 §5.1）。
+  "插件",
+  "技能",
+  "连接器",
   "知识库",
   "WakerFlow",
   "公开项目",
@@ -244,11 +247,11 @@ function tabLink(view: View, name: string) {
   );
 }
 
-test("the three entry cards come first in order, then the three secondary links; /capabilities opens 知识库", async () => {
+test("the six entry cards come first in order, then the three secondary links; /capabilities opens 插件", async () => {
   const { view, router } = draw();
   const nav = await view.findByRole("navigation", { name: "能力" });
   await waitFor(() =>
-    expect(router.state.location.pathname).toBe("/capabilities/knowledge"),
+    expect(router.state.location.pathname).toBe("/capabilities/plugins"),
   );
   const links = within(nav).getAllByRole("link");
   expect(
@@ -259,22 +262,24 @@ test("the three entry cards come first in order, then the three secondary links;
     ),
   ).toEqual(ORDER);
   await waitFor(() =>
-    expect(tabLink(view, "知识库").getAttribute("aria-current")).toBe("page"),
+    expect(tabLink(view, "插件").getAttribute("aria-current")).toBe("page"),
   );
 
-  // Three entry cards, then the section's own secondary links on its title line.
+  // Six entry cards, then the section's own secondary links on its title line.
   const cards = nav.querySelector("[data-slot='resource-entry-cards']");
   const more = nav.querySelector("[data-slot='resource-more-tabs']");
-  expect(within(cards as HTMLElement).getAllByRole("link")).toHaveLength(3);
+  expect(within(cards as HTMLElement).getAllByRole("link")).toHaveLength(6);
   expect(
     within(more as HTMLElement)
       .getAllByRole("link")
       .map((link) => link.textContent),
   ).toEqual(["记忆与信息源", "角色模板", "我的"]);
 
-  // Each tab is a real address, and the open tab's content is a region named for it. 插件页签归档
-  // 进 设置 › 连接与技能 › 连接（A52），技能页签进了 设置 › 连接与技能 › 技能（A53），都不再在这里。
+  // Each tab is a real address, and the open tab's content is a region named for it.
   expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "/capabilities/plugins",
+    "/capabilities/skills",
+    "/capabilities/connectors",
     "/capabilities/knowledge",
     "/capabilities/wakerflows",
     "/capabilities/projects",
@@ -283,11 +288,11 @@ test("the three entry cards come first in order, then the three secondary links;
     // P4：员工级「被给了什么」一览（`/capabilities/mine`）。
     "/capabilities/mine",
   ]);
-  expect(view.getByRole("region", { name: "知识库" })).toBeTruthy();
+  expect(view.getByRole("region", { name: "插件" })).toBeTruthy();
 });
 
 test("the open tab is the address: a click, Back and a deep link all land on it", async () => {
-  const { view, router, user } = draw();
+  const { view, router, user } = draw({ entry: "/capabilities/knowledge" });
   await within(
     await view.findByRole("list", { name: "知识库列表" }),
   ).findByText("产品手册");
@@ -323,7 +328,7 @@ test("the open tab is the address: a click, Back and a deep link all land on it"
 });
 
 test("a tab that is not selected makes none of its reads", async () => {
-  const { view, requested } = draw();
+  const { view, requested } = draw({ entry: "/capabilities/knowledge" });
   await within(
     await view.findByRole("list", { name: "知识库列表" }),
   ).findByText("产品手册");

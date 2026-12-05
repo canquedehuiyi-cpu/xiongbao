@@ -68,7 +68,7 @@ export type Scanned = {
 };
 
 /**
- * 已被扫过的路由。地址取的是**落地页**：`/capabilities` 自己会 `redirect` 到 `/capabilities/knowledge`，
+ * 已被扫过的路由。地址取的是**落地页**：`/capabilities` 自己会 `redirect` 到 `/capabilities/plugins`，
  * `/routines` 到 `/autonomous`，扫的是跳过去之后那一页。
  *
  * 这一轮的判据是「外壳能带你到的页面」：侧栏与账户菜单的九个目的地、入口栏的入口页、以及「能力」这个
@@ -163,6 +163,12 @@ export const SCANNED: readonly Scanned[] = [
   },
   { at: "/autonomous", file: "_authed/_app/autonomous.tsx" },
   { at: "/bots", file: "_authed/_app/bots.index.tsx" },
+  // 进页前先读版本（个人版没有市场），请求没回来时整页空白，只扫「读完了」那一遍。
+  {
+    at: "/capabilities/connectors",
+    file: "_authed/_app/capabilities.connectors.tsx",
+    states: ["loaded"],
+  },
   {
     at: "/capabilities/knowledge",
     file: "_authed/_app/capabilities.knowledge.tsx",
@@ -175,10 +181,20 @@ export const SCANNED: readonly Scanned[] = [
   },
   { at: "/capabilities/mine", file: "_authed/_app/capabilities.mine.tsx" },
   {
+    at: "/capabilities/plugins",
+    file: "_authed/_app/capabilities.plugins.tsx",
+    states: ["loaded"],
+  },
+  {
     at: "/capabilities/projects",
     file: "_authed/_app/capabilities.projects.tsx",
   },
   { at: "/capabilities/roles", file: "_authed/_app/capabilities.roles.tsx" },
+  {
+    at: "/capabilities/skills",
+    file: "_authed/_app/capabilities.skills.tsx",
+    states: ["loaded"],
+  },
   {
     at: "/capabilities/wakerflows",
     file: "_authed/_app/capabilities.wakerflows.tsx",

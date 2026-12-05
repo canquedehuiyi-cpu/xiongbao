@@ -106,10 +106,12 @@ export function appAccessTools(options: {
         /*
          * 类型按状态定；0153 起的一条细化（测试钉住）：应用有行、只是没给这位员工，而它还没上架时，
          * 申请上架（D08，批准后员工的主人自己装），已上架才申请授予。卡片把这条上架申请算作这个状态的申请，
-         * 浏览器入口再按时答的就是它。
+         * 浏览器入口再按时答的就是它。员工已持有、只是团队账号还没批准它用（`shared_not_approved`）时不细化：
+         * 上架让它用不上团队账号，授予的批准会一并记共享使用批准。
          */
         const kind: AppAccessRequestKind =
           plan.kind === "grant" &&
+          plan.access.state === "not_granted" &&
           plan.serverId !== null &&
           !(await options.store.isInstallListed("mcp", plan.access.key))
             ? "enable"

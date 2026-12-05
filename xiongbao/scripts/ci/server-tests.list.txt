@@ -639,6 +639,8 @@ tests/plugin-credential-rotation.integration.test.ts
 tests/plugin-curated-credential.integration.test.ts
 tests/plugin-grants-validation.test.ts
 tests/plugin-logos.integration.test.ts
+tests/plugin-market.integration.test.ts
+tests/plugin-market.test.ts
 tests/plugin-mcp-authorization.test.ts
 tests/plugin-oauth-callback.test.ts
 tests/plugin-oauth.test.ts

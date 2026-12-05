@@ -723,8 +723,9 @@ test("服务器与厂商发来的应用旧地址换成新地址，参数一个�
   expect(movedHref("/admin/plugins/notion/bots/b1")).toBe(
     "/settings/connections/apps/notion/bots/b1",
   );
+  // 能力 › 插件回到能力里成了市场的页签（设计 §5.1），不再转去设置。
   expect(movedHref("/capabilities/plugins?q=日报&view=market")).toBe(
-    `/settings/connections/apps?q=${encodeURIComponent("日报")}`,
+    "/capabilities/plugins?q=日报&view=market",
   );
 });
 
@@ -956,11 +957,11 @@ describe("工具页、员工页：团队版管理员画，否则送回应用页�
 });
 
 test(
-  "U17 /capabilities/plugins?q=x 去 /settings/connections/apps，带 q",
+  "U17 /capabilities/plugins?q=x 不再转走，留在能力 › 插件页签，带 q 和 view",
   async () => {
     const { finalHref } = openAt("/capabilities/plugins?q=x&view=market");
     await waitFor(
-      () => expect(finalHref()).toBe("/settings/connections/apps?q=x"),
+      () => expect(finalHref()).toBe("/capabilities/plugins?q=x&view=market"),
       LOAD,
     );
   },
@@ -988,6 +989,7 @@ test("服务器与旧链接里的技能地址换成技能子页（U23–U30）",
   expect(resolveMove("/settings/skills/weekly", {})).toBe(
     "/settings/connections/skills/weekly",
   );
+  // 能力 › 技能回到能力里成了市场的页签，不再转去设置。
   expect(
     resolveMove("/capabilities/skills", {
       new: true,
@@ -996,19 +998,18 @@ test("服务器与旧链接里的技能地址换成技能子页（U23–U30）",
       q: "c",
       zzz: "d",
     }),
-  ).toBe("/settings/connections/skills?new=true&edit=a&view=b&q=c");
+  ).toBeNull();
   expect(resolveMove("/skills", { new: true, edit: "a", q: "c" })).toBe(
     "/settings/connections/skills?new=true&edit=a",
   );
 });
 
 test(
-  "U29 /capabilities/skills?edit=s1&q=x 去 /settings/connections/skills，带 edit 和 q",
+  "U29 /capabilities/skills?q=x 不再转走，留在能力 › 技能页签",
   async () => {
-    const { finalHref } = openAt("/capabilities/skills?edit=s1&q=x");
+    const { finalHref } = openAt("/capabilities/skills?q=x");
     await waitFor(
-      () =>
-        expect(finalHref()).toBe("/settings/connections/skills?edit=s1&q=x"),
+      () => expect(finalHref()).toBe("/capabilities/skills?q=x"),
       LOAD,
     );
   },
@@ -1016,23 +1017,21 @@ test(
 );
 
 test(
-  "U29 /capabilities/skills?view=s1 带 view，?new=true 带 new",
+  "U29 个人版 /capabilities/skills 照旧转去 /settings/connections/skills，带 view、new、edit、q",
   async () => {
-    const view = openAt("/capabilities/skills?view=s1");
-    await waitFor(
-      () =>
-        expect(view.finalHref()).toBe("/settings/connections/skills?view=s1"),
-      LOAD,
-    );
-    cleanup();
-    const compose = openAt("/capabilities/skills?new=true");
-    await waitFor(
-      () =>
-        expect(compose.finalHref()).toBe(
-          "/settings/connections/skills?new=true",
-        ),
-      LOAD,
-    );
+    for (const [from, to] of [
+      ["?view=s1", "?view=s1"],
+      ["?new=true", "?new=true"],
+      ["?edit=x&q=c", "?edit=x&q=c"],
+    ] as const) {
+      const { finalHref } = await renderAt(
+        `/capabilities/skills${from}`,
+        "personal",
+      );
+      expect(finalHref()).toBe(`/settings/connections/skills${to}`);
+      cleanup();
+      queryClient.clear();
+    }
   },
   TEST_MS,
 );
