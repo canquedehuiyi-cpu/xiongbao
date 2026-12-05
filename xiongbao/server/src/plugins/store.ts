@@ -3863,26 +3863,48 @@ export function createPluginStore(options: PluginStoreOptions) {
     code?: string;
   }): Promise<boolean> {
     const ended = await database.transaction(async (transaction) => {
+      /*
+       * 要结束的是哪一份凭据：续期被拒时是那次花掉的那一份；本人断开时是连接现在指着的那一份。这里
+       * 只读、不锁，锁在下一步按顺序拿。
+       */
+      let target = input.credentialId;
+      if (target === undefined) {
+        const [current] = await transaction
+          .select({ credentialId: mcpUserCredentials.credentialId })
+          .from(mcpUserCredentials)
+          .where(
+            and(
+              eq(mcpUserCredentials.serverId, input.serverId),
+              eq(mcpUserCredentials.userId, input.userId),
+            ),
+          )
+          .limit(1);
+        if (!current) return false;
+        target = current.credentialId;
+      }
+      /*
+       * 先锁凭据、再动连接行，和重新连接（`swapUserCredential`：`rotate` 先锁旧凭据，再写连接行）
+       * 同一个顺序。反过来的话，本人恰好在这时重新连接，两个事务各拿一把锁等对方：新连上的那份存
+       * 不下，或者这次断开、清理一直卡住。
+       */
+      try {
+        await credentials.revoke(target, transaction);
+      } catch (error) {
+        // 已经作废（或已经不在）的，正是要的结果。
+        if (!(error instanceof CredentialRefusedError)) throw error;
+      }
+      // 只删还指着这份凭据的那一行：这期间重新连上的连接指着新凭据，不会被结束。
       const [gone] = await transaction
         .delete(mcpUserCredentials)
         .where(
           and(
             eq(mcpUserCredentials.serverId, input.serverId),
             eq(mcpUserCredentials.userId, input.userId),
-            input.credentialId === undefined
-              ? undefined
-              : eq(mcpUserCredentials.credentialId, input.credentialId),
+            eq(mcpUserCredentials.credentialId, target),
           ),
         )
         .returning({ credentialId: mcpUserCredentials.credentialId });
-      if (!gone) return false;
-      try {
-        await credentials.revoke(gone.credentialId, transaction);
-      } catch (error) {
-        // 已经作废（或已经不在）的，正是要的结果。
-        if (!(error instanceof CredentialRefusedError)) throw error;
-      }
-      return true;
+      return gone !== undefined;
     });
     if (!ended) return false;
     await recordAuditEvent(auditStore, {

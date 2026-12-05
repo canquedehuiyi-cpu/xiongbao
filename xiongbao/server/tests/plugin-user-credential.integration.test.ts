@@ -891,6 +891,80 @@ describe("disconnecting their own account", () => {
     );
   }
 
+  test("is not deadlocked against the same person reconnecting at that moment", async () => {
+    /*
+     * Reconnecting (`swapUserCredential`) locks the old credential first (`credentials.rotate`) and
+     * writes the connection row after. A disconnect that took the connection row first and the
+     * credential after would hold what the reconnect needs while waiting for what it holds: Postgres
+     * aborts one of them, and either the new consent or the disconnect is lost. A second pool stands
+     * in for the reconnect here, holding the credential while 断开 is pressed.
+     */
+    await registerClient();
+    const credentialId = await connect(askerId, askerRefreshToken);
+    const racer = createDatabase(testDatabaseUrl(), { max: 1 });
+    let locked = () => {};
+    const holding = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      const reconnect = asPlatform(() =>
+        racer.transaction(async (transaction) => {
+          await transaction
+            .select({ id: credentials.id })
+            .from(credentials)
+            .where(eq(credentials.id, credentialId))
+            .for("update");
+          locked();
+          await released;
+          await transaction
+            .update(mcpUserCredentials)
+            .set({ updatedAt: new Date() })
+            .where(
+              and(
+                eq(mcpUserCredentials.serverId, serverId),
+                eq(mcpUserCredentials.userId, askerId),
+              ),
+            );
+        }),
+      );
+      await holding;
+      const disconnect = asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: askerId }),
+      );
+      // Long enough for the disconnect to take whatever it takes before it has to wait.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      release();
+
+      // Waiting on each other is a hang, not an error either side gets back: bound it here so the
+      // test says so instead of timing out.
+      const stuck = new Promise<never>((_, reject) =>
+        setTimeout(
+          () =>
+            reject(
+              new Error(
+                "the disconnect and the reconnect waited on each other",
+              ),
+            ),
+          3000,
+        ),
+      );
+      await Promise.race([reconnect, stuck]);
+      expect(await Promise.race([disconnect, stuck])).toEqual({
+        disconnected: true,
+        vendorRevocationRequested: false,
+      });
+      expect(await connectionOf(askerId)).toBeNull();
+      expect(await revokedAt(credentialId)).not.toBeNull();
+    } finally {
+      release();
+      await racer.$client.end({ timeout: 1 });
+    }
+  });
+
   test("ends the connection here and retires the token, and the next call is refused", async () => {
     await registerClient();
     const credentialId = await connect(askerId, askerRefreshToken);
