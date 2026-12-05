@@ -15,6 +15,25 @@ export function runnerQueueKind(target: DispatchTarget): string {
 export const QUEUE_ATTENTION_THRESHOLD = 20;
 const LEASE_MS = 120_000;
 const UNKNOWN = "outcome_unknown";
+/** A concluded action the device answered as failed, or that never reached it: nothing to check. */
+const FAILED = "failed";
+
+/**
+ * Whether a failure says what happened, so nobody has to check the machine.
+ *
+ * Only an error that says so itself counts: a device's own answer without `outcomeUnknown`
+ * (`DeviceActionError`), a refusal before anything was sent, or a device that was gone before the
+ * frame was written (`DeviceOfflineError`) — each carries `outcomeUnknown === false`. Read by field,
+ * not by class, because those classes live in `./channel`, which imports this file. Anything else —
+ * a timeout, a connection lost mid-action, an error nobody classified — may have left the action
+ * half-done, and pauses the device as before.
+ */
+function outcomeKnown(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { outcomeUnknown?: unknown }).outcomeUnknown === false
+  );
+}
 
 /**
  * Who was told "queued" and where, so the outcome can reach that conversation once it is known.
@@ -437,16 +456,34 @@ export function createDeviceQueue(database: Database): DeviceQueue {
           return !!row;
         });
         if (claimed) {
+          let output: T;
           try {
-            const output = await execute();
+            output = await execute();
+          } catch (error) {
+            /*
+             * A failure the device reported, or one before anything was sent, is concluded as failed:
+             * the caller hears why and the device takes the next action. Only an outcome nobody knows
+             * pauses it. The backlog `drain` below is stricter on purpose: queued actions may depend
+             * on one another, so any failure there stops it for a person to look at.
+             */
+            await conclude(
+              target,
+              item.key,
+              owner,
+              null,
+              outcomeKnown(error) ? FAILED : UNKNOWN,
+            ).catch(() => undefined);
+            throw error;
+          }
+          try {
             await conclude(target, item.key, owner, output);
-            return output;
           } catch (error) {
             await conclude(target, item.key, owner, null, UNKNOWN).catch(
               () => undefined,
             );
             throw error;
           }
+          return output;
         }
         if (Date.now() >= deadline)
           throw new DeviceDeliveryError(
