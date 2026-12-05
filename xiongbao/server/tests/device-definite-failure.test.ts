@@ -60,6 +60,7 @@ afterAll(async () => {
       .delete(workItems)
       .where(like(workItems.kind, `runner.action/${tenant}/%`)),
   );
+  await database.$client.end({ timeout: 5 });
 });
 
 test("a failure the device reported is a failure: the device is not paused and takes the next action", async () => {
