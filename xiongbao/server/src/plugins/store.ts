@@ -3858,6 +3858,18 @@ export function createPluginStore(options: PluginStoreOptions) {
     code: string;
   }): Promise<void> {
     const ended = await database.transaction(async (transaction) => {
+      /*
+       * 先锁凭据、再动连接行，和重新连接（`swapUserCredential`：`rotate` 先锁旧凭据，再写连接行）
+       * 同一个顺序。反过来的话，本人恰好在清理时重新连接，两个事务各拿一把锁等对方，Postgres
+       * 只能中止其中一个：新连上的那份存不下，或者这次清理失败、卡片也给不出。
+       */
+      try {
+        await credentials.revoke(input.credentialId, transaction);
+      } catch (error) {
+        // 已经作废（或已经不在）的，正是要的结果。
+        if (!(error instanceof CredentialRefusedError)) throw error;
+      }
+      // 只删还指着这份凭据的那一行：排队期间重新连上的连接指着新凭据，不会被一次旧的拒绝结束。
       const [gone] = await transaction
         .delete(mcpUserCredentials)
         .where(
@@ -3868,14 +3880,7 @@ export function createPluginStore(options: PluginStoreOptions) {
           ),
         )
         .returning({ credentialId: mcpUserCredentials.credentialId });
-      if (!gone) return false;
-      try {
-        await credentials.revoke(input.credentialId, transaction);
-      } catch (error) {
-        // 已经作废（或已经不在）的，正是要的结果。
-        if (!(error instanceof CredentialRefusedError)) throw error;
-      }
-      return true;
+      return gone !== undefined;
     });
     if (!ended) return;
     await recordAuditEvent(auditStore, {
