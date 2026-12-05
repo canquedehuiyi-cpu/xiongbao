@@ -75,6 +75,25 @@ const THREE: PageSpec[] = [
   { key: "module-server", title: "服务端", cites: ["server/a.ts"] },
 ];
 
+const PLUGINS: PageSpec = {
+  key: "module-plugins",
+  title: "插件",
+  cites: ["plugins/"],
+};
+const PLUGINS_API: PageSpec = {
+  key: "module-plugins-api",
+  title: "插件接口",
+  cites: ["plugins/api/"],
+};
+
+/** The plan tool's arguments for these pages. */
+const planArgs = (pages: PageSpec[]) => ({
+  pages: pages.map((page, index) => ({
+    ...page,
+    importance: Math.min(5, index + 1),
+  })),
+});
+
 /** Each round that ran: its instruction. A round is one model call. */
 const rounds: string[] = [];
 
@@ -84,19 +103,26 @@ const keysIn = (instruction: string) =>
     (match) => match[1] as string,
   );
 
+type ToolCall = (
+  name: string,
+  args: Record<string, unknown>,
+) => Promise<unknown>;
+
 /**
  * A runner whose rounds call the wiki's tools directly: a planning round plans what `plan` answers
  * for its instruction (no pages: it does not call the plan tool at all); a writing round writes each
  * page it is given. `beforeRound` runs as each round starts, in the round, before the Bot does
- * anything.
+ * anything. `planning`, when given, is the whole of a planning round instead.
  */
 function makeRunner({
   plan = () => THREE,
   beforeRound = async () => undefined,
+  planning,
   limits = {},
 }: {
   plan?: (instruction: string) => PageSpec[];
   beforeRound?: () => Promise<void>;
+  planning?: (call: ToolCall, instruction: string) => Promise<void>;
   limits?: Partial<ProjectWikiLimits>;
 } = {}): ProjectWikiRunner {
   const runTurn: TurnRunner = async (input) => {
@@ -111,6 +137,10 @@ function makeRunner({
         signal: input.signal ?? new AbortController().signal,
       });
     };
+    if (input.instruction.includes(PLANNING) && planning) {
+      await planning(call, input.instruction);
+      return { replyText: "规划好了。" };
+    }
     if (input.instruction.includes(PLANNING)) {
       const pages = plan(input.instruction);
       if (pages.length === 0) return { replyText: "这些目录不用单独写页。" };
@@ -541,6 +571,110 @@ describe("updating a project wiki after a sync", () => {
     });
   });
 
+  test("a new-directory round that plans twice keeps the pages the update carried", async () => {
+    const answers: unknown[] = [];
+    const runner = makeRunner({
+      planning: async (call, instruction) => {
+        expect(instruction).toContain('"plugins"');
+        answers.push(await call(PLAN_TOOL, planArgs([PLUGINS])));
+        // The Bot thinks again before it writes anything: the update's own rewrite stays planned.
+        answers.push(await call(PLAN_TOOL, planArgs([PLUGINS, PLUGINS_API])));
+      },
+    });
+    const { project, book } = await generated(makeRunner());
+    const before = await pagesOf(book.id);
+    const roundsBefore = rounds.length;
+    const job = await sync(runner, project, ["plugins/x.ts", "src/a.ts"]);
+    expect(job.status).toBe("done");
+    expect(job.plan?.pages.map((page) => page.key)).toEqual([
+      "flows",
+      "module-plugins",
+      "module-plugins-api",
+    ]);
+    // Each answer counts the plan as it was saved, the carried page too.
+    expect(answers).toEqual([
+      {
+        ok: true,
+        message: "已记下 2 页的规划（含这次更新本来就要写的 1 页）",
+      },
+      {
+        ok: true,
+        message: "已记下 3 页的规划（含这次更新本来就要写的 1 页）",
+      },
+    ]);
+    expect(keysIn(rounds.slice(roundsBefore)[1] ?? "")).toEqual([
+      "flows",
+      "module-plugins",
+      "module-plugins-api",
+    ]);
+    expect(byKey(await pagesOf(book.id), "flows").revision).toBe(
+      byKey(before, "flows").revision + 1,
+    );
+  });
+
+  test("a carried page the full book refused is not planned again by a second plan", async () => {
+    // The first generation gets to overview only: flows and module-server are left for the update.
+    const project = await gitProject();
+    const stopped = makeRunner({ limits: { pagesPerRound: 1, maxRounds: 2 } });
+    await stopped.start(person, project.id, bot);
+    await stopped.idle();
+    const book = await wiki.notebookFor(person, project.id);
+    if (!book) throw new Error("no book");
+    expect((await pagesOf(book.id)).map((page) => page.key)).toEqual([
+      "overview",
+    ]);
+    const extras: string[] = [];
+    const answers: unknown[] = [];
+    const runner = makeRunner({
+      planning: async (call) => {
+        answers.push(await call(PLAN_TOOL, planArgs([PLUGINS])));
+        // The book fills up, so the carried module-server is refused as it is written and leaves.
+        const room = PROJECT_WIKI_MAX_PAGES - (await pagesOf(book.id)).length;
+        for (let index = 0; index < room; index += 1) {
+          const written = await wiki.writePage(person, {
+            notebookId: book.id,
+            role: "wiki",
+            key: `extra-${index}`,
+            title: `另一页 ${index}`,
+            body: "正文",
+            summary: "摘要",
+            cites: [`extra/${index}.md`],
+            commit: COMMIT,
+            importance: 5,
+            agentId: bot,
+          });
+          if (written.kind === "written") extras.push(written.sourceId);
+        }
+        answers.push(
+          await call(WRITE_TOOL, {
+            key: "module-server",
+            summary: "摘要",
+            body: "正文",
+          }),
+        );
+        // A person makes room for two again; the Bot plans once more, before any page is written.
+        for (const sourceId of extras.slice(0, 2))
+          await knowledge.removeSource(person, book.id, sourceId);
+        answers.push(await call(PLAN_TOOL, planArgs([PLUGINS])));
+      },
+    });
+    const job = await sync(runner, project, ["plugins/x.ts"]);
+    expect(answers[1]).toMatchObject({ ok: false });
+    expect(answers[2]).toEqual({
+      ok: true,
+      message: "已记下 2 页的规划（含这次更新本来就要写的 1 页）",
+    });
+    expect(job.status).toBe("done");
+    expect(job.plan?.pages.map((page) => page.key)).toEqual([
+      "flows",
+      "module-plugins",
+    ]);
+    const keys = (await pagesOf(book.id)).map((page) => page.key);
+    expect(keys).toContain("module-plugins");
+    expect(keys).not.toContain("module-server");
+    expect(keys).toHaveLength(PROJECT_WIKI_MAX_PAGES);
+  });
+
   test("directories no round could read ask for no plan", async () => {
     const runner = makeRunner();
     const { project } = await generated(runner);
@@ -687,7 +821,7 @@ describe("updating a project wiki after a sync", () => {
         content: "人写的流程说明",
       }),
     );
-    // 「更新」on a finished book plans it whole again, with no diff: the plan lists the person's page.
+    // 「更新说明书」on a finished book plans it whole again, with no diff: the plan lists the person's page.
     await runner.start(person, project.id, bot);
     await runner.idle();
     const job = await jobs.latest(person, book.id);
@@ -782,7 +916,7 @@ describe("updating a project wiki after a sync", () => {
         agentId: bot,
       });
     expect(await pagesOf(book.id)).toHaveLength(PROJECT_WIKI_MAX_PAGES - 2);
-    // 「更新」plans the book again: its three pages and five new ones, with room for two.
+    // 「更新说明书」plans the book again: its three pages and five new ones, with room for two.
     await runner.start(person, project.id, bot);
     await runner.idle();
     const job = await jobs.latest(person, book.id);

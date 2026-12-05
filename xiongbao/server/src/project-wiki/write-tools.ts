@@ -38,8 +38,13 @@ export type WriteToolsContext = {
   job: () => ProjectWikiJob;
   /** 书里现有的页（沿用页键相同的那页）。 */
   existingPages: () => Promise<WikiPage[]>;
-  /** 存下规划（写页之后也存，记下哪页写好了）。 */
-  savePlan: (plan: ProjectWikiPlan) => Promise<void>;
+  /**
+   * 存下员工定的规划，答实际存下的规划：同步后的更新还会并进它本来就要写的页，书里放不下的再截掉，
+   * 所以可能和员工给的不一样。
+   */
+  savePlan: (plan: ProjectWikiPlan) => Promise<ProjectWikiPlan>;
+  /** 写页之后存下规划的进展：哪页写好了，或者哪页因为书满了去掉了。 */
+  saveProgress: (plan: ProjectWikiPlan) => Promise<void>;
   writePage: (input: WikiPageWrite) => Promise<WritePageResult>;
   /** 这页的出处里，本次没读的路径。 */
   skippedFor: (cites: string[]) => string[];
@@ -185,11 +190,23 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
             `这本说明书已经有 ${PROJECT_WIKI_MAX_PAGES} 页，放不下新页了。只能规划书里已有的页。`,
             false,
           );
-        await ctx.savePlan({ pages: kept });
+        const saved = await ctx.savePlan({ pages: kept });
+        // Said of the plan as it was saved: the pages the update writes anyway are in it, and the
+        // book's room may have cut some of the Bot's.
+        const savedKeys = new Set(saved.pages.map((page) => page.key));
+        const ownKeys = new Set(pages.map((page) => page.key));
+        const carried = saved.pages.filter(
+          (page) => !ownKeys.has(page.key),
+        ).length;
+        const left = [
+          ...dropped,
+          ...kept.filter((page) => !savedKeys.has(page.key)),
+        ];
+        const saidSaved = `已记下 ${saved.pages.length} 页的规划${carried > 0 ? `（含这次更新本来就要写的 ${carried} 页）` : ""}`;
         return answer(
-          dropped.length === 0
-            ? `已记下 ${kept.length} 页的规划`
-            : `已记下 ${kept.length} 页的规划。一本说明书最多 ${PROJECT_WIKI_MAX_PAGES} 页，书里放不下，这几页没有记：${dropped.map((page) => page.key).join("、")}`,
+          left.length === 0
+            ? saidSaved
+            : `${saidSaved}。一本说明书最多 ${PROJECT_WIKI_MAX_PAGES} 页，书里放不下，这几页没有记：${left.map((page) => page.key).join("、")}`,
         );
       },
     },
@@ -241,7 +258,7 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
           const now = (await ctx.existingPages()).find(
             (each) => each.provenance.role === "wiki" && each.key === key,
           );
-          await ctx.savePlan(
+          await ctx.saveProgress(
             withPage(plan, key, {
               sourceId: now?.sourceId ?? null,
               revision: now?.revision ?? null,
@@ -251,7 +268,7 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
         }
         switch (result.kind) {
           case "written":
-            await ctx.savePlan(
+            await ctx.saveProgress(
               withPage(plan, key, {
                 written: true,
                 sourceId: result.sourceId,
@@ -261,7 +278,7 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
             );
             return answer(`已写好「${page.title}」。`);
           case "kept_person_edit":
-            await ctx.savePlan(
+            await ctx.saveProgress(
               withPage(plan, key, {
                 written: true,
                 sourceId: result.sourceId,
@@ -274,7 +291,7 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
           case "refused":
             // The book is full: the page leaves the plan, so it is not written again and again.
             if (result.full) {
-              await ctx.savePlan({
+              await ctx.saveProgress({
                 pages: plan.pages.filter((each) => each.key !== key),
               });
               return answer(

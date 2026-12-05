@@ -55,7 +55,7 @@ import {
  *
  * 一条链：`kick` 领取一个排着的任务（或收回一个租约过期的），然后一轮接一轮地跑，轮与轮之间任务一直
  * 是 `running`，不再领取。全部写完 → `done`、书标「已完成」；轮数、读取数、token 到了上限，或者连着两轮
- * 一页都没写 → `incomplete`、书标「未完成」，下次「更新」接着写没写完的页。结束之后（完成、未完成、
+ * 一页都没写 → `incomplete`、书标「未完成」，下次「更新说明书」接着写没写完的页。结束之后（完成、未完成、
  * 失败）接着跑这本书排着的那个任务。设备离线 → 放回队里，设备再连上时（`resume`）接着跑。
  *
  * 每一轮先核对：任务的主人就是项目的主人（项目按主人自己的帧读出来），写说明书的员工是他自己的内置
@@ -65,7 +65,7 @@ import {
  * 要重写的页直接当规划（带着页现在的修订号，中间被人改了就不覆盖）；变动里有没有页管的一级目录，先跑
  * 一个只为这些目录补页的规划轮（只算里面有能读的文件的目录，书满 60 页就不补）；那一轮没定下规划，就
  * 只写要重写的页。上一个任务规划了却没写到的页（人后来改过的除外），这次一并写。什么都不用写就直接完成，
- * 书记上新提交，不调模型，也不用等设备。变动算不出（本地文件夹项目点「更新」、或同步说不清变了什么）就整本
+ * 书记上新提交，不调模型，也不用等设备。变动算不出（本地文件夹项目点「更新说明书」、或同步说不清变了什么）就整本
  * 重新规划，沿用能沿用的页，不标过时：人改过的页只按提交差异里确实变了的文件标过时，从不按全部出处标。
  *
  * 一本最多 60 页：规划按书里剩下的位置截断（`fitPlan`），写时因为书满被拒的页从规划里去掉，不留到下次。
@@ -146,11 +146,11 @@ export const NOT_A_WRITER = "只能选你自己的员工来写说明书。";
 export const ALREADY_RUNNING = "说明书正在生成，等这次结束再更新。";
 export const NOT_SYNCED = "请先同步这个项目，再生成说明书。";
 export const DEVICE_PAUSED_NOTE =
-  "项目所在的设备暂停了：有一项操作的结果不明。请在「设置 › 电脑与设备」里核查并恢复这台设备，再点「更新」接着写。";
+  "项目所在的设备暂停了：有一项操作的结果不明。请在「设置 › 电脑与设备」里核查并恢复这台设备，再点「更新说明书」接着写。";
 /** 一轮已经结束（中止、超时、写完）之后才到的说明书工具调用，不存。 */
 export const ROUND_OVER = "这一轮已经结束，没有存。";
 export const CHAIN_FAILED_NOTE =
-  "生成说明书时出了错，没有写完。请再点「更新」试一次。";
+  "生成说明书时出了错，没有写完。请再点「更新说明书」试一次。";
 
 const LANE = { source: "routine", triggerSource: "project_wiki" } as const;
 /** 连着这么多轮一页都没写（规划轮没定下规划），就不再跑。 */
@@ -539,35 +539,51 @@ export function createProjectWikiRunner(
         controller.abort();
       },
     });
+    /** Pages taken out of this round's plan because the book was full: never carried back in. */
+    const leftFull = new Set<string>();
+    const save = async (pages: PlannedPage[]) => {
+      if (!open()) throw new Error(ROUND_OVER);
+      const saved = await deps.jobs.update(personId, found.id, {
+        plan: { pages },
+      });
+      if (!saved) {
+        folded = true;
+        controller.abort();
+        throw new Error("这次说明书已经并进了另一次更新，这一轮停下。");
+      }
+      live.job = saved;
+      return saved;
+    };
     const writeTools = projectWikiWriteTools({
       job: () => live.job,
       existingPages: () => deps.wiki.listPages(personId, found.notebookId),
+      // The Bot's plan. In a new-directories round its pages go after those the update writes anyway
+      // (a page planned again under the same key is planned as the Bot said), every time it plans: a
+      // second plan before any page is written replaces the first, not what the update carried.
       savePlan: async (plan) => {
         if (!open()) throw new Error(ROUND_OVER);
-        // The new directories' pages go after the pages the update rewrites (a page planned again
-        // under the same key is planned as the Bot said), once: later saves are of that plan.
         const keys = new Set(plan.pages.map((page) => page.key));
-        const merged = [
-          ...carried.filter((page) => !keys.has(page.key)),
-          ...plan.pages,
-        ];
         const pages =
           carried.length === 0
-            ? merged
+            ? plan.pages
             : fitPlan(
-                merged,
+                [
+                  ...carried.filter(
+                    (page) => !keys.has(page.key) && !leftFull.has(page.key),
+                  ),
+                  ...plan.pages,
+                ],
                 await deps.wiki.listPages(personId, found.notebookId),
               ).kept;
-        const saved = await deps.jobs.update(personId, found.id, {
-          plan: { pages },
-        });
-        if (!saved) {
-          folded = true;
-          controller.abort();
-          throw new Error("这次说明书已经并进了另一次更新，这一轮停下。");
-        }
-        live.job = saved;
-        carried = [];
+        return (await save(pages)).plan ?? { pages };
+      },
+      // Progress as pages are written. The only page a write takes out of the plan is one the full
+      // book refused: remembered, so a later plan does not carry it back.
+      saveProgress: async (plan) => {
+        const keys = new Set(plan.pages.map((page) => page.key));
+        for (const page of live.job.plan?.pages ?? [])
+          if (!keys.has(page.key)) leftFull.add(page.key);
+        await save(plan.pages);
       },
       writePage: async (input) =>
         open()

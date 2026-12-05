@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -1207,6 +1208,27 @@ describe("generating a project wiki", () => {
         });
     }
     expect(await deviceQueue.uncertain(target)).toBe(0);
+  });
+
+  test("a note that sends the person back to the button names it 「更新说明书」", () => {
+    expect(DEVICE_PAUSED_NOTE).toContain("再点「更新说明书」接着写");
+    expect(CHAIN_FAILED_NOTE).toContain("再点「更新说明书」试一次");
+    // The button is 「更新说明书」 on the projects page and in the knowledge list: no text calls it 「更新」.
+    const root = join(import.meta.dir, "..", "..");
+    const files = [
+      ...readdirSync(join(root, "server/src/project-wiki")).map(
+        (name) => `server/src/project-wiki/${name}`,
+      ),
+      ...readdirSync(join(root, "app/src/components/project-wiki")).map(
+        (name) => `app/src/components/project-wiki/${name}`,
+      ),
+      "app/src/components/knowledge/knowledge-screen.tsx",
+      "shared/project-wiki.ts",
+    ];
+    const naming = files.filter((file) =>
+      readFileSync(join(root, file), "utf8").includes("「更新」"),
+    );
+    expect(naming).toEqual([]);
   });
 
   test("a stale chain stops when its job was folded away", async () => {
