@@ -3063,7 +3063,45 @@ export function createPluginRoutes(
    * ending their own account, not an administrator ending anybody's.
    */
   routes.delete("/servers/:id/connection", capable, async (context) => {
-    const resolved = await brokeredAppFor(context.req.param("id"));
+    const serverId = context.req.param("id");
+    const resolved = await brokeredAppFor(serverId);
+    /*
+     * 不经 broker 的应用（本人在厂商那边授权的，如百度网盘、Google 云端硬盘）：断开的是这个人自己存在
+     * 这里的授权，在这里结束（连接行删掉、令牌作废），厂商那边不撤，页面告诉他到厂商的账号设置里移除。
+     * 是谁的连接照样只从会话里读。
+     */
+    if (resolved.refusal?.status === 400) {
+      try {
+        const ended = await store.disconnectOwnGrant({
+          serverId,
+          userId: context.var.actor.id,
+        });
+        if (!ended.disconnected) {
+          return context.json({ error: "你没有连接这个应用。" }, 404);
+        }
+        return context.json(ended);
+      } catch (error) {
+        /*
+         * 这里没有厂商可怪：失败的是这个部署自己的读写，所以答 500，不经 `personRefusal`（那是 broker
+         * 的说法）。原因只进日志，且经 {@link reasonWithoutStatement}：查询错误的原话带着语句和绑定值。
+         * 删行和作废在一个事务里，失败就是什么都没变，再按一次是安全的。
+         */
+        console.error(
+          JSON.stringify({
+            type: "mcp-own-grant-not-disconnected",
+            server: serverId,
+            error: reasonWithoutStatement(error),
+          }),
+        );
+        return context.json(
+          {
+            error:
+              "没能断开这个账号。请再按一次「断开」，重复按是安全的；一直这样的话请联系管理员。",
+          },
+          500,
+        );
+      }
+    }
     if (resolved.refusal) {
       return context.json(
         { error: resolved.refusal.error },

@@ -68,6 +68,7 @@ import {
 import {
   addCuratedServerMutationOptions,
   connectAccountMutationOptions,
+  disconnectOwnGrantMutationOptions,
   invalidatePlugins,
   refreshPluginServerMutationOptions,
   registerOAuthClientMutationOptions,
@@ -437,6 +438,8 @@ export function PluginPage({
   const connectionsUnreadable = connections.error !== null;
 
   const [error, setError] = useState<string | null>(null);
+  /** 断开本人授权之后的那句说明：不是错误，所以和 `error` 分开画。 */
+  const [ended, setEnded] = useState<string | null>(null);
   const [dialog, setDialog] = useState<OpenDialog>(null);
   /** Which way the mode-switch confirmation is asking, or null while it is closed. */
   const [modeTarget, setModeTarget] = useState<"personal" | "shared" | null>(
@@ -528,6 +531,10 @@ export function PluginPage({
         );
       if (!listed) await navigate(paths.plugins());
     },
+  });
+  const disconnectSelf = useMutation({
+    ...disconnectOwnGrantMutationOptions(queryClient),
+    onError: (thrown: Error) => setError(thrown.message),
   });
   const connectSelf = useMutation({
     // Back to this page afterwards, not to the personal settings screen.
@@ -962,6 +969,11 @@ export function PluginPage({
       {error ? (
         <p className="break-words text-destructive text-sm" role="alert">
           {error}
+        </p>
+      ) : null}
+      {ended ? (
+        <p className="break-words text-muted-foreground text-sm" role="status">
+          {ended}
         </p>
       ) : null}
 
@@ -1499,17 +1511,59 @@ export function PluginPage({
                             : `连接你自己的账号来试用这个连接器。${reassurance}`}
                       </ItemDescription>
                     </ItemContent>
-                    <ItemActions>
+                    {/* 窄屏上「已连接」和两个按钮放不下一行时换行，不挤出卡片。 */}
+                    <ItemActions className="flex-wrap">
                       {youConnected ? (
                         <>
                           {/* Decorative: the word beside it already says which. */}
                           <span
                             aria-hidden="true"
-                            className="size-1.5 rounded-full bg-emerald-500"
+                            className="size-1.5 shrink-0 rounded-full bg-emerald-500"
                           />
-                          <span className="text-muted-foreground text-xs">
+                          <span className="whitespace-nowrap text-muted-foreground text-xs">
                             已连接
                           </span>
+                          {/*
+                           * 再授权一次，回来替换现在这一份（授权快过期、换账号、少给了权限）。走的就是
+                           * 「连接」那一条，服务端换上新的令牌、作废旧的。
+                           */}
+                          <Button
+                            disabled={
+                              connectSelf.isPending || disconnectSelf.isPending
+                            }
+                            onClick={() => {
+                              setError(null);
+                              setEnded(null);
+                              connectSelf.mutate(appKey);
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                          >
+                            重新连接
+                            <IconArrowUpRight />
+                          </Button>
+                          {/* 只在熊宝这边断开；厂商那边的授权记录不动，断开后的说明告诉他去哪里移除。 */}
+                          <Button
+                            disabled={
+                              connectSelf.isPending || disconnectSelf.isPending
+                            }
+                            onClick={() => {
+                              setError(null);
+                              setEnded(null);
+                              disconnectSelf.mutate(connection.serverId, {
+                                onSuccess: () =>
+                                  setEnded(
+                                    `已断开。员工不会再以你的 ${title} 账号做任何事。${entry?.vendor ?? title} 那边的授权记录还在，想彻底撤销，请到你的 ${entry?.vendor ?? title} 账号的第三方授权设置里移除${shortName()}。`,
+                                  ),
+                              });
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                          >
+                            断开
+                          </Button>
                         </>
                       ) : (
                         <>
