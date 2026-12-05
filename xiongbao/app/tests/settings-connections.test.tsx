@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { TEAM_ADMIN_NOTE } from "@/components/settings/settings-section";
 import { queryClient } from "@/query-client";
 import {
@@ -793,6 +794,61 @@ function pageOf(container: HTMLElement): HTMLElement {
   page.querySelector('nav[aria-label="设置导航"]')?.remove();
   return page;
 }
+
+test(
+  "应用页：本人授权的应用连上了，菜单里能重新连接，也能断开；断开只在熊宝这边，并说清厂商那边还留着什么",
+  async () => {
+    let mine: unknown = MY_NOTION;
+    const seen: string[] = [];
+    const page = await renderAt(
+      "/settings/connections/apps/notion",
+      "team-member",
+      {
+        reads: {
+          "/api/plugins": APP_PAGE_PLUGINS,
+          "/api/plugins/connections": () => Response.json(mine),
+        },
+        writes: {
+          "POST /api/plugins/servers/notion/connect": () =>
+            Response.json({ connected: true }),
+          "DELETE /api/plugins/servers/team%3Anotion/connection": () => {
+            mine = { connections: [], redirectUri: null };
+            return Response.json({
+              disconnected: true,
+              vendorRevocationRequested: false,
+            });
+          },
+        },
+        seen,
+      },
+    );
+    const view = within(page.container);
+    const user = userEvent.setup({ document });
+    const menu = within(document.body);
+
+    await user.click(await view.findByRole("button", { name: /已连接/ }));
+    await user.click(await menu.findByRole("menuitem", { name: /重新连接/ }));
+    await waitFor(() =>
+      expect(seen).toContain("POST /api/plugins/servers/notion/connect"),
+    );
+
+    await user.click(view.getByRole("button", { name: /已连接/ }));
+    await user.click(
+      await menu.findByRole("menuitem", { name: "断开你的 Notion 账号" }),
+    );
+    await waitFor(() =>
+      expect(seen).toContain(
+        "DELETE /api/plugins/servers/team%3Anotion/connection",
+      ),
+    );
+    const said = await view.findByRole("status");
+    expect(said.textContent).toContain("已断开");
+    expect(said.textContent).toContain("授权记录还在");
+    expect(page.container.textContent).not.toContain("断开功能还没有做好");
+    expect(await view.findByRole("button", { name: "连接" })).toBeTruthy();
+  },
+  TEST_MS,
+);
 
 test("应用页：你的账号、团队账号、访问权限；团队版管理员多一节「团队设置」", async () => {
   // 成员：Notion 是你的账号，连上了，所以有访问权限；没有团队设置。

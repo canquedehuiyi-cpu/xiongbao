@@ -846,6 +846,135 @@ describe("a renewal the vendor refuses", () => {
 });
 
 /*
+ * A PERSON DISCONNECTING THEIR OWN ACCOUNT, from the app's settings page. Only here: the grant at the
+ * vendor is left where it is (the page says so and where to remove it), because what matters to
+ * this deployment is that it stops holding, and stops spending, a secret the person withdrew.
+ */
+describe("disconnecting their own account", () => {
+  async function connectionOf(userId: string) {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ credentialId: mcpUserCredentials.credentialId })
+        .from(mcpUserCredentials)
+        .where(
+          and(
+            eq(mcpUserCredentials.serverId, serverId),
+            eq(mcpUserCredentials.userId, userId),
+          ),
+        ),
+    );
+    return row ?? null;
+  }
+  async function revokedAt(credentialId: string) {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ revokedAt: credentials.revokedAt })
+        .from(credentials)
+        .where(eq(credentials.id, credentialId)),
+    );
+    return row?.revokedAt ?? null;
+  }
+  async function endingIds(userId: string) {
+    const rows = await asPlatform(() =>
+      database
+        .select({ id: auditEvents.id, payload: auditEvents.payload })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.eventType, "mcp.account_disconnected"),
+            eq(auditEvents.targetId, serverId),
+          ),
+        ),
+    );
+    return rows.filter(
+      (row) => (row.payload as { owner?: unknown }).owner === userId,
+    );
+  }
+
+  test("ends the connection here and retires the token, and the next call is refused", async () => {
+    await registerClient();
+    const credentialId = await connect(askerId, askerRefreshToken);
+    const before = new Set((await endingIds(askerId)).map((row) => row.id));
+    exchanged.length = 0;
+
+    expect(
+      await asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: askerId }),
+      ),
+    ).toEqual({ disconnected: true, vendorRevocationRequested: false });
+
+    expect(await connectionOf(askerId)).toBeNull();
+    expect(await revokedAt(credentialId)).not.toBeNull();
+    expect(
+      (await endingIds(askerId))
+        .filter((row) => !before.has(row.id))
+        .map((row) => row.payload),
+    ).toEqual([
+      {
+        actor: askerId,
+        server: serverId,
+        owner: askerId,
+        reason: "self",
+        vendorRevocationRequested: false,
+      },
+    ]);
+
+    await expect(
+      asPerson(askerId, () =>
+        store.callTool({ ref, args: {}, botId, actorId: askerId }),
+      ),
+    ).rejects.toThrow(PluginRefusedError);
+    expect(exchanged).toEqual([]);
+  });
+
+  test("leaves everybody else's connection standing", async () => {
+    await registerClient();
+    await connect(askerId, askerRefreshToken);
+    const othersCredential = await connect(otherId, otherRefreshToken);
+
+    await asPerson(askerId, () =>
+      store.disconnectOwnGrant({ serverId, userId: askerId }),
+    );
+
+    expect(await connectionOf(otherId)).toEqual({
+      credentialId: othersCredential,
+    });
+    expect(await revokedAt(othersCredential)).toBeNull();
+  });
+
+  test("with nothing connected says so and writes nothing", async () => {
+    await connect(askerId, askerRefreshToken);
+    await asPerson(askerId, () =>
+      store.disconnectOwnGrant({ serverId, userId: askerId }),
+    );
+    const before = (await endingIds(askerId)).length;
+
+    expect(
+      await asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: askerId }),
+      ),
+    ).toEqual({ disconnected: false, vendorRevocationRequested: false });
+    expect((await endingIds(askerId)).length).toBe(before);
+  });
+
+  test("from somebody else's frame ends nothing of theirs", async () => {
+    // A person's frame reads only their own connection, so naming another person finds nothing.
+    await registerClient();
+    const othersCredential = await connect(otherId, otherRefreshToken);
+
+    expect(
+      await asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: otherId }),
+      ),
+    ).toEqual({ disconnected: false, vendorRevocationRequested: false });
+    expect(await connectionOf(otherId)).toEqual({
+      credentialId: othersCredential,
+    });
+    expect(await revokedAt(othersCredential)).toBeNull();
+  });
+});
+
+/*
  * The same selection asked from the asker's OWN frame, which is how a person's chat turn calls a tool
  * (G01-E P10). The team's OAuth client is sealed to `team` and no person's frame may read it by id:
  * it reaches the call through the `xiongbao_team_server_secret` broker. A person's frame reads only

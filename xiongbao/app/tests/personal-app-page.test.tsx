@@ -531,6 +531,43 @@ describe("turning an app off from its own page", () => {
   });
 });
 
+describe("your own sign-in on an app's page", () => {
+  const notionConnected = () => [
+    {
+      serverId: "notion",
+      holder: "person",
+      scope: "read",
+      connectedAt: "2026-11-07T00:00:00.000Z",
+    },
+  ];
+
+  test("can be signed in again from the page", async () => {
+    connections = notionConnected();
+    const { view } = drawAtConnections([notionServer], "notion");
+    const user = userEvent.setup({ document });
+    await user.click(await view.findByRole("button", { name: /重新连接/ }));
+    await waitFor(() =>
+      expect(writes).toContain("POST /api/plugins/servers/notion/connect"),
+    );
+  });
+
+  test("is ended here, says what is left at the vendor, and offers Connect", async () => {
+    connections = notionConnected();
+    const { view } = drawAtConnections([notionServer], "notion");
+    const user = userEvent.setup({ document });
+    await user.click(await view.findByRole("button", { name: "断开" }));
+    await waitFor(() =>
+      expect(writes.filter((write) => write.startsWith("DELETE"))).toEqual([
+        "DELETE /api/plugins/servers/notion/connection",
+      ]),
+    );
+    const said = await view.findByRole("status");
+    expect(said.textContent).toContain("已断开");
+    expect(said.textContent).toContain("授权记录还在");
+    expect(await view.findByRole("button", { name: /^连接/ })).toBeTruthy();
+  });
+});
+
 test("the team edition's page is unchanged", async () => {
   const view = draw("team", [notionServer]);
   expect(await view.findByText("为这个部署启用")).toBeTruthy();
