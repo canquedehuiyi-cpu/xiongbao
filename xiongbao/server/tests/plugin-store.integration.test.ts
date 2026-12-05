@@ -65,6 +65,7 @@ import {
   CustomServerRefusedError,
   createPluginStore,
   exchangeRefreshTokenOverHttp,
+  GrantEndedError,
   INVALID_CLIENT,
   isDeploymentFault,
   type OAuthClient,
@@ -2895,7 +2896,9 @@ describe("a dynamic client the vendor has evicted", () => {
           "invalid_grant",
         );
 
-      await expect(call()).rejects.toThrow("invalid_grant");
+      // The grant is gone, so the person is offered the card that connects it again (see
+      // plugin-user-credential's "a renewal the vendor refuses").
+      await expect(call()).rejects.toBeInstanceOf(GrantEndedError);
 
       // A withdrawn grant is the person's to fix by connecting again. Minting a client for it would
       // leave a spare client behind and still refuse.
