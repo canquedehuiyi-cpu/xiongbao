@@ -86,7 +86,7 @@ test("a failure the device reported is a failure: the device is not paused and t
   expect(await queue.receipt(target, "r-1")).toMatchObject({ state: "failed" });
 
   expect(
-    await channel.dispatch(
+    await channel.dispatch<{ entries: unknown[] }>(
       target,
       "files.list",
       { path: "." },
