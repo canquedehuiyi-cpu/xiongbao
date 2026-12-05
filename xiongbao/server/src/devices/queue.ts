@@ -115,6 +115,12 @@ export type DeviceQueue = {
   enqueue: (
     target: DispatchTarget,
     item: QueuedAction,
+    /**
+     * A caller that will claim and send this action itself right now. The row is held for it until
+     * `untilMs` from now, so the backlog drain does not take it in the meantime; if the caller goes
+     * away, the hold lapses and the drain may run it like any other waiting action.
+     */
+    heldFor?: { owner: string; untilMs: number },
   ) => Promise<"queued" | "already" | "refused">;
   pending: (target: DispatchTarget) => Promise<number>;
   uncertain: (target: DispatchTarget) => Promise<number>;
@@ -298,7 +304,7 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         );
     });
   const self: DeviceQueue = {
-    async enqueue(target, item) {
+    async enqueue(target, item, heldFor) {
       const fingerprint = actionFingerprint(item.action, item.payload);
       return withDevice(target, async (tx) => {
         const [row] = await tx
@@ -333,6 +339,12 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             fingerprint,
             ...(origin ? { origin } : {}),
           },
+          ...(heldFor
+            ? {
+                claimedBy: heldFor.owner,
+                leaseUntil: sql`now() + make_interval(secs => ${heldFor.untilMs / 1000})`,
+              }
+            : {}),
         });
         return "queued";
       });
@@ -412,9 +424,15 @@ export function createDeviceQueue(database: Database): DeviceQueue {
       execute: () => Promise<T>,
       timeoutMs = 60_000,
     ) {
-      await self.enqueue(target, item);
       const owner = randomUUID();
       const deadline = Date.now() + timeoutMs;
+      /*
+       * Held for this call while it waits to claim it. A connect starts a drain of the backlog
+       * (`attach` → `flush` → `drain`), and without the hold that drain could take the action between
+       * this write and the claim below, run it as backlog, and conclude a plain failure as "outcome
+       * unknown" — pausing the device over, say, a missing file.
+       */
+      await self.enqueue(target, item, { owner, untilMs: timeoutMs });
       for (;;) {
         const receipt = await self.receipt(target, item.key);
         if (
@@ -450,6 +468,8 @@ export function createDeviceQueue(database: Database): DeviceQueue {
                 match(target, item.key),
                 isNull(workItems.finishedAt),
                 eq(workItems.attempts, 0),
+                // Ours, nobody's, or held by a caller whose hold has lapsed.
+                sql`(${workItems.claimedBy} is null or ${workItems.claimedBy} = ${owner} or ${workItems.leaseUntil} <= now())`,
               ),
             )
             .returning({ key: workItems.key });
@@ -513,6 +533,8 @@ export function createDeviceQueue(database: Database): DeviceQueue {
                 isNull(workItems.finishedAt),
                 eq(workItems.attempts, 0),
                 sql`${workItems.runAt} <= now()`,
+                // Not one a live call is about to send itself (see `executeOnce`).
+                sql`(${workItems.claimedBy} is null or ${workItems.leaseUntil} <= now())`,
               ),
             )
             .orderBy(workItems.createdAt, workItems.key)
