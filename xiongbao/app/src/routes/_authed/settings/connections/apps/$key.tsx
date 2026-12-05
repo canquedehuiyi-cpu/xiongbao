@@ -45,6 +45,7 @@ import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { APPS_BACK, useManagePaths } from "@/lib/manage-paths";
 import {
   connectAccountMutationOptions,
+  disconnectOwnGrantMutationOptions,
   invalidatePlugins,
 } from "@/lib/plugins/mutations";
 import {
@@ -306,7 +307,13 @@ function AppConnectionPage({
   const plugins = useQuery(pluginsPageQueryOptions());
   const connections = useQuery(connectionsQueryOptions());
   const [notice, setNotice] = useState<string | null>(null);
+  /** 断开成功之后的那句说明：不是错误，所以和 `notice` 分开画。 */
+  const [ended, setEnded] = useState<string | null>(null);
   const queryClient = useQueryClient();
+  const disconnect = useMutation({
+    ...disconnectOwnGrantMutationOptions(queryClient),
+    onError: (thrown: Error) => setNotice(thrown.message),
+  });
 
   const connect = useMutation({
     ...connectAccountMutationOptions(),
@@ -795,6 +802,11 @@ function AppConnectionPage({
           {notice}
         </p>
       ) : null}
+      {ended ? (
+        <p className="break-words text-muted-foreground text-sm" role="status">
+          {ended}
+        </p>
+      ) : null}
 
       {/* One decision, so no heading: it would only repeat the row's own title. */}
       <PageSection>
@@ -840,21 +852,39 @@ function AppConnectionPage({
                    * most needs to be legible.
                    */}
                   <DropdownMenuContent align="end" className="w-auto">
+                    {/*
+                     * 再授权一次，回来替换现在这一份：授权快过期了、换一个账号、或者厂商那边少给了
+                     * 权限，都是这一步。走的就是「连接」那一条，服务端把新的令牌换上、旧的作废。
+                     */}
                     <DropdownMenuItem
-                      onClick={() =>
-                        /*
-                         * NOT BUILT YET, and it says so rather than appearing to work.
-                         *
-                         * Withdrawing is three acts — revoke at the vendor, revoke the vault
-                         * credential, delete the row — and none exist. An item that closed the menu
-                         * and changed nothing would report that access had been withdrawn when it
-                         * had not, which is the one outcome worse than not offering it.
-                         */
-                        setNotice(
-                          `断开功能还没有做好。在那之前，请到你的 ${entry.vendor} 账号的第三方访问设置里撤销${shortName()}的授权——这样会立刻停止访问。`,
-                        )
-                      }
                       className="whitespace-nowrap"
+                      disabled={connect.isPending || disconnect.isPending}
+                      onClick={() => {
+                        setNotice(null);
+                        setEnded(null);
+                        connect.mutate(appKey);
+                      }}
+                    >
+                      重新连接
+                      <IconArrowUpRight />
+                    </DropdownMenuItem>
+                    {/*
+                     * 只在熊宝这边断开：连接删掉、存着的令牌作废，之后员工都不能再以这个账号调用。
+                     * 厂商那边的授权记录不动，断开之后的那句说明告诉他去哪里移除。
+                     */}
+                    <DropdownMenuItem
+                      className="whitespace-nowrap"
+                      disabled={connect.isPending || disconnect.isPending}
+                      onClick={() => {
+                        setNotice(null);
+                        setEnded(null);
+                        disconnect.mutate(connection.serverId, {
+                          onSuccess: () =>
+                            setEnded(
+                              `已断开。员工不会再以你的 ${entry.title} 账号做任何事。${entry.vendor} 那边的授权记录还在，想彻底撤销，请到你的 ${entry.vendor} 账号的第三方授权设置里移除${shortName()}。`,
+                            ),
+                        });
+                      }}
                       variant="destructive"
                     >
                       断开你的 {entry.title} 账号

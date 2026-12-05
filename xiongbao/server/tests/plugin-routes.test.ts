@@ -15,8 +15,8 @@ import {
   PluginInvariantError,
   PluginRefusedError,
   type PluginStore,
-  type ServerRecord,
   ServerNotFoundError,
+  type ServerRecord,
   ServerWriteRefusedError,
 } from "../src/plugins/store";
 import { testEnvironment } from "./support/environment";
@@ -1632,6 +1632,8 @@ function brokeredApp(
     by: string;
     reason: string;
   }> = [];
+  /** Every own-grant disconnect that reached the store (an app the person signed in to themselves). */
+  const ownDisconnected: Array<{ serverId: string; userId: string }> = [];
   /** Every time the route went and asked Composio what an app wants typed in. */
   const asked: Array<{ toolkit: string; authScheme: string }> = [];
   /**
@@ -1829,6 +1831,15 @@ function brokeredApp(
       if (deployment.storeThrows) throw deployment.storeThrows;
       return { vendorRevocationRequested: true };
     },
+    disconnectOwnGrant: async (input: { serverId: string; userId: string }) => {
+      ownDisconnected.push(input);
+      if (deployment.storeThrows) throw deployment.storeThrows;
+      // `notion` is the row this suite's session holds a connection to; nothing else is.
+      return {
+        disconnected: input.serverId === "notion",
+        vendorRevocationRequested: false as const,
+      };
+    },
   });
 
   const app = createApp(
@@ -1878,6 +1889,7 @@ function brokeredApp(
     confirmed,
     rechecked,
     disconnected,
+    ownDisconnected,
     asked,
     submitted,
     /**
@@ -1991,6 +2003,53 @@ function brokeredApp(
       ),
   };
 }
+
+describe("disconnecting an app the person signed in to", () => {
+  test("ends the session's own connection here, whatever the body names", async () => {
+    // The person is read from the session and from nowhere else: a user id a caller could name
+    // would be a DELETE that ends somebody else's access.
+    const { ownDisconnected, disconnected, disconnect } = brokeredApp();
+
+    const response = await disconnect({
+      serverId: "notion",
+      body: { userId: "user_somebody_else" },
+      query: "?userId=user_somebody_else",
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      disconnected: true,
+      vendorRevocationRequested: false,
+    });
+    expect(ownDisconnected).toEqual([{ serverId: "notion", userId: ADMIN.id }]);
+    expect(disconnected).toEqual([]);
+  });
+
+  test("with nothing connected is told so", async () => {
+    const { ownDisconnected, disconnect } = brokeredApp();
+
+    const response = await disconnect({ serverId: "nothing-here" });
+
+    expect(response.status).toBe(404);
+    expect((await response.json()).error).toBe("你没有连接这个应用。");
+    expect(ownDisconnected).toEqual([
+      { serverId: "nothing-here", userId: ADMIN.id },
+    ]);
+  });
+
+  test("a failure says the press is safe to repeat", async () => {
+    const { disconnect } = brokeredApp(null, AUTHORIZATION_URL, {
+      storeThrows: new Error("database went away"),
+    });
+
+    const response = await disconnect({ serverId: "notion" });
+
+    expect(response.status).toBe(500);
+    const { error } = await response.json();
+    expect(error).toContain("再按一次");
+    expect(error).not.toContain("database went away");
+  });
+});
 
 /** Everything a caller of those two routes gets to choose. */
 type Caller = {
@@ -2956,16 +3015,13 @@ describe("confirming and ending a brokered connection", () => {
     const disconnectResponse = await disconnect({ serverId: "notion" });
 
     expect(confirmResponse.status).toBe(400);
-    expect(disconnectResponse.status).toBe(400);
     expect((await confirmResponse.json()).error).toBe(
       "That app is not reached through a broker.",
     );
-    expect((await disconnectResponse.json()).error).toBe(
-      "That app is not reached through a broker.",
-    );
-    // And the store was left alone: a confirm here would write a row for an app whose connection
-    // is not Composio's to answer about, and a disconnect would ask the broker to revoke a grant
-    // it never issued.
+    // A disconnect there is the person's own sign-in instead (see "disconnecting an app the person
+    // signed in to"), and it never reaches the broker: a revoke at Composio of a grant it never
+    // issued.
+    expect(disconnectResponse.status).toBe(200);
     expect(confirmed).toEqual([]);
     expect(disconnected).toEqual([]);
   });

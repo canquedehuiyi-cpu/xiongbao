@@ -3789,10 +3789,11 @@ export function createPluginStore(options: PluginStoreOptions) {
           error.code !== null &&
           GRANT_GONE.has(error.code)
         ) {
-          await endRefusedGrant({
+          await endPersonGrant({
             serverId: row.id,
             userId: actorId,
             credentialId: spent,
+            reason: "vendor_refused_renewal",
             code: error.code,
           });
           throw new GrantEndedError(
@@ -3843,46 +3844,69 @@ export function createPluginStore(options: PluginStoreOptions) {
   }
 
   /**
-   * 厂商不再续期一个人的授权时，在这里结束那条连接：连接行删掉、那份续期令牌作废，记一条审计。
+   * 在这里结束一个人在一个本人授权应用上的连接：连接行删掉、那份续期令牌作废，记一条审计。答有没有
+   * 结束什么。
    *
-   * 厂商那边不去撤：它刚说过这份授权已经没了，没有可撤的东西（`vendorRevocationRequested: false`）。
+   * 两个地方用：厂商不再续期（`vendor_refused_renewal`，它刚说过授权已经没了），和这个人自己在应用页
+   * 按「断开」（`self`）。两种都不去厂商那边撤（`vendorRevocationRequested: false`）：前一种没有可撤的，
+   * 后一种由页面告诉他到厂商的账号设置里移除。
    *
-   * 只删指向 `credentialId` 的那一行。这次调用排队、换令牌的这段时间里，这个人可能已经重新连上了，
+   * 给了 `credentialId` 时只删指向它的那一行。调用排队、换令牌的这段时间里，这个人可能已经重新连上了，
    * 那一行指向的是新的凭据，不能被一次旧的拒绝结束。删和作废在一个事务里：只删了行，库里就留着一份
    * 没人指向、也没人会作废的令牌；只作废不删，页面又会把它读成已连接。
    */
-  async function endRefusedGrant(input: {
+  async function endPersonGrant(input: {
     serverId: string;
     userId: string;
-    credentialId: string;
-    code: string;
-  }): Promise<void> {
+    credentialId?: string;
+    reason: "vendor_refused_renewal" | "self";
+    code?: string;
+  }): Promise<boolean> {
     const ended = await database.transaction(async (transaction) => {
       /*
+       * 要结束的是哪一份凭据：续期被拒时是那次花掉的那一份；本人断开时是连接现在指着的那一份。这里
+       * 只读、不锁，锁在下一步按顺序拿。
+       */
+      let target = input.credentialId;
+      if (target === undefined) {
+        const [current] = await transaction
+          .select({ credentialId: mcpUserCredentials.credentialId })
+          .from(mcpUserCredentials)
+          .where(
+            and(
+              eq(mcpUserCredentials.serverId, input.serverId),
+              eq(mcpUserCredentials.userId, input.userId),
+            ),
+          )
+          .limit(1);
+        if (!current) return false;
+        target = current.credentialId;
+      }
+      /*
        * 先锁凭据、再动连接行，和重新连接（`swapUserCredential`：`rotate` 先锁旧凭据，再写连接行）
-       * 同一个顺序。反过来的话，本人恰好在清理时重新连接，两个事务各拿一把锁等对方，Postgres
-       * 只能中止其中一个：新连上的那份存不下，或者这次清理失败、卡片也给不出。
+       * 同一个顺序。反过来的话，本人恰好在这时重新连接，两个事务各拿一把锁等对方：新连上的那份存
+       * 不下，或者这次断开、清理一直卡住。
        */
       try {
-        await credentials.revoke(input.credentialId, transaction);
+        await credentials.revoke(target, transaction);
       } catch (error) {
         // 已经作废（或已经不在）的，正是要的结果。
         if (!(error instanceof CredentialRefusedError)) throw error;
       }
-      // 只删还指着这份凭据的那一行：排队期间重新连上的连接指着新凭据，不会被一次旧的拒绝结束。
+      // 只删还指着这份凭据的那一行：这期间重新连上的连接指着新凭据，不会被结束。
       const [gone] = await transaction
         .delete(mcpUserCredentials)
         .where(
           and(
             eq(mcpUserCredentials.serverId, input.serverId),
             eq(mcpUserCredentials.userId, input.userId),
-            eq(mcpUserCredentials.credentialId, input.credentialId),
+            eq(mcpUserCredentials.credentialId, target),
           ),
         )
         .returning({ credentialId: mcpUserCredentials.credentialId });
       return gone !== undefined;
     });
-    if (!ended) return;
+    if (!ended) return false;
     await recordAuditEvent(auditStore, {
       eventType: "mcp.account_disconnected",
       targetType: "mcp_server",
@@ -3891,11 +3915,12 @@ export function createPluginStore(options: PluginStoreOptions) {
         actor: input.userId,
         server: input.serverId,
         owner: input.userId,
-        reason: "vendor_refused_renewal",
-        code: input.code,
+        reason: input.reason,
+        ...(input.code === undefined ? {} : { code: input.code }),
         vendorRevocationRequested: false,
       },
     });
+    return true;
   }
 
   /**
@@ -9629,6 +9654,26 @@ export function createPluginStore(options: PluginStoreOptions) {
           reason: "credential_read_failed",
         },
       });
+    },
+
+    /**
+     * 这个人断开自己在一个本人授权应用上的连接（应用页的「断开」）：在这里结束，厂商那边不撤。
+     *
+     * 谁的连接只看 `userId`，路由从会话里读，请求里没有任何东西能指到别人；在这个人自己的帧里也只读得到
+     * 他自己的连接行。没有可断开的答 `disconnected: false`，什么都不写。
+     */
+    async disconnectOwnGrant(input: {
+      serverId: string;
+      userId: string;
+    }): Promise<{ disconnected: boolean; vendorRevocationRequested: false }> {
+      const disconnected = input.userId
+        ? await endPersonGrant({
+            serverId: input.serverId,
+            userId: input.userId,
+            reason: "self",
+          })
+        : false;
+      return { disconnected, vendorRevocationRequested: false };
     },
 
     /** Which `user-oauth` servers this person has connected, for their own settings page. */

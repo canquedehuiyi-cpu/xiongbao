@@ -771,6 +771,27 @@ export function disconnectBrokeredMutationOptions(queryClient: QueryClient) {
   });
 }
 
+/**
+ * 断开这个人在一个本人授权应用（百度网盘、Google 云端硬盘这类，不经 broker）上的连接。
+ *
+ * 和上面的同一个路由，答的是另一半：熊宝这边删掉连接、作废存着的令牌，厂商那边的授权记录不动，页面要
+ * 告诉他到厂商的账号设置里移除。所以单独一个名字，免得读的人以为它和 broker 那半一样在厂商那边撤销。
+ */
+export function disconnectOwnGrantMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (serverId: string) => {
+      await client(
+        `/api/plugins/servers/${encodeURIComponent(serverId)}/connection`,
+        {
+          method: "DELETE",
+          fallback: "这个账号没能断开。请再按一次「断开」，重复按是安全的。",
+        },
+      );
+    },
+    onSettled: () => invalidatePlugins(queryClient),
+  });
+}
+
 const ACCOUNT_FALLBACK = "这个账号没能修改。";
 
 /** Make one of the person's accounts at an app the one their Bots use when they name none. */

@@ -19,6 +19,7 @@ import {
   connectBrokeredWithFieldsMutationOptions,
   disconnectBrokeredAccountMutationOptions,
   disconnectBrokeredMutationOptions,
+  disconnectOwnGrantMutationOptions,
   enableComposioAppMutationOptions,
   recheckBrokeredConnectionMutationOptions,
   refreshPluginServerMutationOptions,
@@ -383,6 +384,18 @@ const REFUSALS: {
   },
   {
     /*
+     * Disconnecting one's own sign-in to an app: nothing to end answers 404, and the page has to
+     * redraw from what the server now holds rather than keep saying 已连接.
+     */
+    name: "disconnecting your own sign-in to an app",
+    route: "DELETE /api/plugins/servers/:id/connection",
+    status: 404,
+    message: "你没有连接这个应用。",
+    factory: disconnectOwnGrantMutationOptions,
+    variables: "team:notion",
+  },
+  {
+    /*
      * own-apps §5.5. `brokerQuota.update` raises when the admin capability is not confirmed in the
      * tenant frame, and the route answers 403. Refetched all the same, like every write here, so
      * the rows on 团队管理 never keep a number the server did not take.
@@ -733,6 +746,12 @@ const ENCODED_REQUESTS: {
     url: `/api/plugins/servers/${ENCODED_ID}/accounts/${ENCODED_ID}`,
     build: disconnectBrokeredAccountMutationOptions,
     variables: { serverId: HOSTILE_ID, accountId: HOSTILE_ID },
+  },
+  {
+    name: "disconnecting your own sign-in to an app",
+    url: `/api/plugins/servers/${ENCODED_ID}/connection`,
+    build: disconnectOwnGrantMutationOptions,
+    variables: HOSTILE_ID,
   },
 ];
 
