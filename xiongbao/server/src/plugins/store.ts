@@ -39,6 +39,7 @@ import {
 import {
   type CredentialBinding,
   type CredentialExecutor,
+  CredentialRefusedError,
   type CredentialSecretReader,
   type CredentialStore,
   CredentialUnusableError,
@@ -1134,6 +1135,34 @@ export class TokenRefusedError extends McpServerError {
  * on its own: a client it issued to itself, it can issue again.
  */
 export const INVALID_CLIENT = "invalid_client";
+
+/**
+ * 厂商说「授权本身没了」的那几个码：过期或被撤销，再试多少次都一样，只有这个人重新同意一次能补。
+ *
+ * `invalid_grant` 是 RFC 6749 §5.2 的说法；百度网盘答的是 `expired_token`。其余的码不在里面：
+ * `invalid_client` 是客户端的事（见上），`temporarily_unavailable`、5xx 是厂商一时答不上来，都没有说授权
+ * 怎么了，为一次故障让人重新授权是错的。
+ */
+const GRANT_GONE: ReadonlySet<string> = new Set([
+  "invalid_grant",
+  "expired_token",
+]);
+
+/**
+ * 续期被厂商以 {@link GRANT_GONE} 拒绝、连接已经在这里结束之后，给提问人的那句带「重新连接」卡片的话。
+ *
+ * 单独一个类，是因为 `callTool` 要认出它：队友经 Team Bot 用的是主人的账号时，卡片上的「重新连接」会把
+ * 队友带去连他自己的账号，那里要换成请主人重新连接的话。别的调用方照普通的拒绝处理。
+ */
+export class GrantEndedError extends PluginRefusedError {
+  constructor(
+    message: string,
+    readonly title: string,
+  ) {
+    super(message, null);
+    this.name = "GrantEndedError";
+  }
+}
 
 /**
  * A transaction, as the writes in this module hand one to each other.
@@ -3641,6 +3670,8 @@ export function createPluginStore(options: PluginStoreOptions) {
        * the client after whatever ran before it replaced it.
        */
       const stored = await currentClient();
+      /** 这一次拿去换令牌的是哪一份凭据：厂商说授权没了时，结束的就是它，不是在这期间重新连上的那一份。 */
+      let spent: string | null = null;
 
       /*
        * The vault row, locked for as long as the token it holds is being spent.
@@ -3684,6 +3715,7 @@ export function createPluginStore(options: PluginStoreOptions) {
               null,
             );
           }
+          spent = current.credentialId;
 
           const [locked] = await transaction
             .select({
@@ -3745,6 +3777,36 @@ export function createPluginStore(options: PluginStoreOptions) {
         });
       } catch (error) {
         /*
+         * 厂商说授权本身没了（{@link GRANT_GONE}）：在这里结束这条连接，回一张「重新连接」的卡片。
+         *
+         * 不结束的话，连接在每个页面上都还读作「已连接」，每一次调用却都失败，提问人拿到的是厂商的一句
+         * 英文，得靠模型去猜该做什么。结束之后，账号页、应用页读到的都是没有连接，卡片上的按钮就是
+         * 那一步。在事务之外做，行锁已经放开；只结束这次花掉的那一份（`spent`），排队期间重新连上的不动。
+         */
+        if (
+          spent !== null &&
+          error instanceof TokenRefusedError &&
+          error.code !== null &&
+          GRANT_GONE.has(error.code)
+        ) {
+          await endRefusedGrant({
+            serverId: row.id,
+            userId: actorId,
+            credentialId: spent,
+            code: error.code,
+          });
+          throw new GrantEndedError(
+            connectAppRefusal({
+              serverId: row.id,
+              title,
+              message: `你的 ${title} 授权已经过期或被撤销，${title} 不再给它续期，所以没有调用。重新连接 ${title} 之后再问一次。`,
+              reason: "reconnect",
+              at: new Date().toISOString(),
+            }),
+            title,
+          );
+        }
+        /*
          * Outside the transaction, so the row lock is already released and the vault read this does
          * is not a second connection held behind this one's.
          *
@@ -3777,6 +3839,57 @@ export function createPluginStore(options: PluginStoreOptions) {
           refusal: clientReplaced,
         });
       }
+    });
+  }
+
+  /**
+   * 厂商不再续期一个人的授权时，在这里结束那条连接：连接行删掉、那份续期令牌作废，记一条审计。
+   *
+   * 厂商那边不去撤：它刚说过这份授权已经没了，没有可撤的东西（`vendorRevocationRequested: false`）。
+   *
+   * 只删指向 `credentialId` 的那一行。这次调用排队、换令牌的这段时间里，这个人可能已经重新连上了，
+   * 那一行指向的是新的凭据，不能被一次旧的拒绝结束。删和作废在一个事务里：只删了行，库里就留着一份
+   * 没人指向、也没人会作废的令牌；只作废不删，页面又会把它读成已连接。
+   */
+  async function endRefusedGrant(input: {
+    serverId: string;
+    userId: string;
+    credentialId: string;
+    code: string;
+  }): Promise<void> {
+    const ended = await database.transaction(async (transaction) => {
+      const [gone] = await transaction
+        .delete(mcpUserCredentials)
+        .where(
+          and(
+            eq(mcpUserCredentials.serverId, input.serverId),
+            eq(mcpUserCredentials.userId, input.userId),
+            eq(mcpUserCredentials.credentialId, input.credentialId),
+          ),
+        )
+        .returning({ credentialId: mcpUserCredentials.credentialId });
+      if (!gone) return false;
+      try {
+        await credentials.revoke(input.credentialId, transaction);
+      } catch (error) {
+        // 已经作废（或已经不在）的，正是要的结果。
+        if (!(error instanceof CredentialRefusedError)) throw error;
+      }
+      return true;
+    });
+    if (!ended) return;
+    await recordAuditEvent(auditStore, {
+      eventType: "mcp.account_disconnected",
+      targetType: "mcp_server",
+      targetId: input.serverId,
+      payload: {
+        actor: input.userId,
+        server: input.serverId,
+        owner: input.userId,
+        reason: "vendor_refused_renewal",
+        code: input.code,
+        vendorRevocationRequested: false,
+      },
     });
   }
 
@@ -13355,7 +13468,23 @@ export function createPluginStore(options: PluginStoreOptions) {
           input.credentialActorId ?? input.actorId,
           access,
           whose,
-        );
+        ).catch((error: unknown) => {
+          /*
+           * 队友经 Team Bot 用的是主人的账号：授权没了的是主人的，卡片上的「重新连接」会把队友带去连他
+           * 自己的账号，员工并不用那个账号。所以只说做不了、请主人处理，和上面账号不允许动作时同一个说法。
+           */
+          if (
+            error instanceof GrantEndedError &&
+            input.credentialActorId !== undefined &&
+            input.credentialActorId !== input.actorId
+          ) {
+            throw new PluginRefusedError(
+              `这位员工用的是它主人的 ${error.title} 账号，那个账号的授权已经过期或被撤销，所以没有做。请员工的主人重新连接 ${error.title}。`,
+              null,
+            );
+          }
+          throw error;
+        });
         /*
          * 这次调用以厂商那边的哪个 id 执行。钉了账号时是那个账号所在的 id：Composio 把一个人的账号都记在
          * 同一个 id 下（就是他的名字），Arcade 的另一个账号记在他自己的另一个 id 下（`<名字>~<后缀>`）。
