@@ -98,6 +98,36 @@ test("a failure the device reported is a failure: the device is not paused and t
   expect(sent).toEqual(["files.read", "files.list"]);
 });
 
+test("an action being sent now is not taken by the backlog drain that a connect starts", async () => {
+  /*
+   * Connecting starts a drain of what waited (`attach` → `flush` → `drain`), and a live call writes
+   * its action into the same queue before it claims it. The drain used to take it in between, run it
+   * as backlog, and conclude any failure as "outcome unknown" — pausing the device over a missing
+   * file, the very thing the tests above say does not happen. Raced here on purpose, ten times: the
+   * live call and a drain started at the same moment.
+   */
+  for (let round = 0; round < 10; round += 1) {
+    const { target, channel, sent } = machine(() => ({
+      ok: false,
+      error: "ENOENT: no such file or directory",
+    }));
+    const live = channel.dispatch(
+      target,
+      "files.read",
+      { path: "gone.md" },
+      undefined,
+      `race-${round}`,
+    );
+    const [answer] = await Promise.allSettled([live, channel.flush(target)]);
+    expect(answer.status).toBe("rejected");
+    expect(await queue.uncertain(target)).toBe(0);
+    expect(await queue.receipt(target, `race-${round}`)).toMatchObject({
+      state: "failed",
+    });
+    expect(sent).toEqual(["files.read"]);
+  }
+});
+
 test("the same failed action asked again is not sent again and says it failed", async () => {
   const { target, channel, sent } = machine(() => ({
     ok: false,
