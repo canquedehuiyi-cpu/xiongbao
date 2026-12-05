@@ -1,20 +1,20 @@
 {
   "$schema": "./shared/release-policy.schema.json",
-  "version": "v0.2.20",
+  "version": "v0.2.21",
   "compatibility": {
     "launcherApi": 1,
     "configSchema": 1,
     "extensionApi": 1,
     "database": {
-      "from": ["0002_model_last_test"],
+      "from": ["0004_project_wiki"],
       "to": "0004_project_wiki",
-      "rollbackCompatible": false
+      "rollbackCompatible": true
     },
     "intelligenceCapabilities": []
   },
   "upgrade": {
-    "fromVersions": ["v0.2.19"],
+    "fromVersions": ["v0.2.20"],
     "requiresDowntime": true,
-    "recovery": "restore-backup"
+    "recovery": "restart-previous"
   }
 }
