@@ -58,7 +58,7 @@ export function wikiStatusSentence(status: ProjectWikiStatus): string | null {
 }
 
 /**
- * One project's wiki on the projects page: how far it is, and 生成 / 更新 / 在知识库里打开.
+ * One project's wiki on the projects page: how far it is, and 生成说明书 / 更新说明书 / 在知识库里打开.
  *
  * Nothing at all where the wiki does not exist as a feature: off device mode the status read answers
  * 404 and comes back as `null`. A run under way is read again every few seconds until it ends.
@@ -78,6 +78,31 @@ export function WikiStatus({ projectId }: { projectId: string }) {
   const sentence = wikiStatusSentence(wiki);
   const busy = wiki.state === "queued" || wiki.state === "running";
 
+  const update = busy ? null : (
+    <Button
+      onClick={() => setDialog(wiki.state === "none" ? "generate" : "update")}
+      size="sm"
+      variant="outline"
+    >
+      {wiki.state === "none" ? "生成说明书" : "更新说明书"}
+    </Button>
+  );
+  const open =
+    wiki.notebookId && wiki.state !== "none" ? (
+      <Button
+        render={
+          <Link
+            search={{ notebook: wiki.notebookId }}
+            to="/capabilities/knowledge"
+          />
+        }
+        size="sm"
+        variant="ghost"
+      >
+        在知识库里打开
+      </Button>
+    ) : null;
+
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs">
       {sentence ? (
@@ -85,35 +110,17 @@ export function WikiStatus({ projectId }: { projectId: string }) {
           {sentence}
         </span>
       ) : null}
-      {busy ? null : (
-        <Button
-          onClick={() =>
-            setDialog(wiki.state === "none" ? "generate" : "update")
-          }
-          size="sm"
-          variant="outline"
-        >
-          {wiki.state === "none" ? "生成说明书" : "更新说明书"}
-        </Button>
-      )}
-      {wiki.notebookId && wiki.state !== "none" ? (
-        <Button
-          render={
-            <Link
-              search={{ notebook: wiki.notebookId }}
-              to="/capabilities/knowledge"
-            />
-          }
-          size="sm"
-          variant="ghost"
-        >
-          在知识库里打开
-        </Button>
+      {/* The buttons are one row that wraps as a whole, so 在知识库里打开 stays beside 更新说明书. */}
+      {update || open ? (
+        <div className="flex shrink-0 items-center gap-2">
+          {update}
+          {open}
+        </div>
       ) : null}
       <RunWikiDialog
         mode={dialog ?? "generate"}
-        onOpenChange={(open) => {
-          if (!open) setDialog(null);
+        onOpenChange={(next) => {
+          if (!next) setDialog(null);
         }}
         open={dialog !== null}
         projectId={projectId}

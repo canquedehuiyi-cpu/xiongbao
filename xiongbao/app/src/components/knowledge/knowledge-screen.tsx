@@ -59,6 +59,10 @@ import {
   setKnowledgeBindingMutationOptions,
   updateSourceMutationOptions,
 } from "@/lib/knowledge/queries";
+import {
+  projectWikiBusy,
+  projectWikiStatusQueryOptions,
+} from "@/lib/project-wiki/queries";
 import { PROJECT_WIKI_DIRECTORY } from "@xiongbao/shared/project-wiki";
 
 const KIND_LABELS: Record<string, string> = {
@@ -174,14 +178,11 @@ export function KnowledgeScreen({
             <span className="flex flex-col items-end gap-1">
               {openButton(notebook)}
               {notebook.projectId ? (
-                <Button
-                  aria-label={`更新说明书 ${notebook.title}`}
-                  onClick={() => setWikiProject(notebook.projectId ?? null)}
-                  size="sm"
-                  variant="outline"
-                >
-                  更新说明书
-                </Button>
+                <UpdateWikiButton
+                  onUpdate={setWikiProject}
+                  projectId={notebook.projectId}
+                  title={notebook.title}
+                />
               ) : null}
             </span>
           }
@@ -312,6 +313,34 @@ export function KnowledgeScreen({
         />
       ) : null}
     </>
+  );
+}
+
+/**
+ * 更新说明书 on a wiki book in the list. Not there while the book's wiki is being written (queued or
+ * running): another run cannot start until this one ends. The status is read, and read again while a
+ * run goes on, as on the projects page; until it is in, there is no button either.
+ */
+function UpdateWikiButton({
+  projectId,
+  title,
+  onUpdate,
+}: {
+  projectId: string;
+  title: string;
+  onUpdate: (projectId: string) => void;
+}) {
+  const status = useQuery(projectWikiStatusQueryOptions(projectId));
+  if (status.isPending || projectWikiBusy(status.data)) return null;
+  return (
+    <Button
+      aria-label={`更新说明书 ${title}`}
+      onClick={() => onUpdate(projectId)}
+      size="sm"
+      variant="outline"
+    >
+      更新说明书
+    </Button>
   );
 }
 

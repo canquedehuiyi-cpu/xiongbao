@@ -451,7 +451,7 @@ test("a running wiki shows progress and waits for the device", async () => {
 test("an unfinished wiki says why it stopped, next to 未完成", async () => {
   const contracts = project({});
   const note =
-    "项目所在的设备暂停了：有一项操作的结果不明。请在「设置 › 电脑与设备」里核查并恢复这台设备，再点「更新」接着写。";
+    "项目所在的设备暂停了：有一项操作的结果不明。请在「设置 › 电脑与设备」里核查并恢复这台设备，再点「更新说明书」接着写。";
   serve(
     { [study.id]: [contracts] },
     {
@@ -503,6 +503,42 @@ test("a ready wiki links to the knowledge base", async () => {
     expect(router.state.location.pathname).toBe("/capabilities/knowledge"),
   );
   expect(router.state.location.search).toEqual({ notebook: notebookId });
+});
+
+test("在知识库里打开 sits on the same row as 更新说明书, apart from the status line", async () => {
+  const contracts = project({});
+  const note =
+    "项目所在的设备暂停了：有一项操作的结果不明。请在「设置 › 电脑与设备」里核查并恢复这台设备，再点「更新说明书」接着写。";
+  for (const state of ["ready", "incomplete"] as const) {
+    serve(
+      { [study.id]: [contracts] },
+      {
+        [contracts.id]: wikiStatus({
+          notebookId: "66666666-6666-4666-8666-666666666666",
+          state,
+          pages: 3,
+          written: 3,
+          planned: 12,
+          note: state === "incomplete" ? note : null,
+        }),
+      },
+    );
+    const { view } = draw();
+    const line = await view.findByText(
+      state === "ready"
+        ? "说明书：已生成，3 页"
+        : `说明书：未完成，已写 3 页。${note}`,
+    );
+    const update = view.getByRole("button", { name: "更新说明书" });
+    const open = view.getByRole("button", { name: "在知识库里打开" });
+    // One row of the two buttons, which wraps as a whole: never the long sentence's line.
+    const row = update.parentElement as HTMLElement;
+    expect(open.parentElement).toBe(row);
+    expect(row.contains(line)).toBeFalse();
+    expect(row.className).toContain("shrink-0");
+    expect(row.className).not.toContain("flex-wrap");
+    cleanup();
+  }
 });
 
 test("without the wiki (a XiongBao Work off device mode) a project shows no wiki line", async () => {

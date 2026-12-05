@@ -20,6 +20,7 @@ import type { AgentProfile } from "@/lib/agents/queries";
 import type {
   ProjectWikiBook,
   ProjectWikiProvenance,
+  ProjectWikiStatus,
 } from "@/lib/project-wiki/queries";
 import { Route as KnowledgeTabRoute } from "@/routes/_authed/_app/capabilities.knowledge";
 import { settleReactWork } from "./settle-react-work";
@@ -126,7 +127,14 @@ function draw(
     entry = "/capabilities/knowledge",
     lessonRefusal,
     removeRefusal,
-  }: { entry?: string; lessonRefusal?: string; removeRefusal?: string } = {},
+    wiki = {},
+  }: {
+    entry?: string;
+    lessonRefusal?: string;
+    removeRefusal?: string;
+    /** Each project's wiki status by project id; a project left out answers 404. */
+    wiki?: Record<string, ProjectWikiStatus>;
+  } = {},
 ) {
   const state = { notebooks: initial, nextId: 0 };
   const notebookJson = (notebook: FakeNotebook) => ({
@@ -184,6 +192,17 @@ function draw(
     });
     const parts = url.pathname.split("/").filter(Boolean);
 
+    if (
+      parts[1] === "project-wiki" &&
+      parts[2] === "projects" &&
+      parts[3] &&
+      !parts[4]
+    ) {
+      const status = wiki[parts[3]];
+      return status
+        ? Response.json({ status })
+        : Response.json({ error: "Not found" }, { status: 404 });
+    }
     if (url.pathname === "/api/agents")
       return Response.json({
         agents:
@@ -804,7 +823,7 @@ test("project wiki books are grouped with their badges", async () => {
     ),
   ).toBeNull();
   expect(
-    within(books).getByRole("button", {
+    await within(books).findByRole("button", {
       name: "更新说明书 xiongbao · 项目说明书",
     }),
   ).toBeTruthy();
@@ -882,7 +901,88 @@ test("removed project books are listed apart", async () => {
   ).toBeNull();
   const live = view.getByRole("list", { name: "项目说明书" });
   expect(within(live).queryByText("旧官网 · 项目说明书")).toBeNull();
-  expect(within(live).getByRole("button", { name: /更新说明书/ })).toBeTruthy();
+  expect(
+    await within(live).findByRole("button", { name: /更新说明书/ }),
+  ).toBeTruthy();
+  // 已移除的项目 is its own section beside 项目说明书, not a part of it.
+  const liveSection = view
+    .getByRole("heading", { level: 2, name: "项目说明书" })
+    .closest("section");
+  const removedSection = view
+    .getByRole("heading", { level: 2, name: "已移除的项目" })
+    .closest("section");
+  expect(removedSection?.contains(removed)).toBeTrue();
+  expect(liveSection?.contains(removed)).toBeFalse();
+  expect(removedSection?.parentElement).toBe(
+    liveSection?.parentElement ?? null,
+  );
+});
+
+test("a book whose wiki is being written can be opened but not updated from the list", async () => {
+  const running = wikiBook({
+    projectWiki: {
+      repoUrl: "https://git.example.test/xiongbao.git",
+      projectName: "xiongbao",
+      commit: COMMIT,
+      state: "incomplete",
+    },
+  });
+  const idle = wikiBook({
+    id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    title: "官网 · 项目说明书",
+    projectId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+  });
+  const status = (
+    projectId: string,
+    state: ProjectWikiStatus["state"],
+  ): ProjectWikiStatus => ({
+    projectId,
+    notebookId: null,
+    state,
+    commit: COMMIT,
+    pages: 12,
+    lessons: 8,
+    written: 5,
+    planned: 12,
+    waitingForDevice: false,
+    agentId: null,
+    note: null,
+  });
+  // The idle book is listed first, so it is the one opened and the running one shows 打开.
+  const { view } = draw([idle, running], {
+    wiki: {
+      [running.projectId as string]: status(
+        running.projectId as string,
+        "running",
+      ),
+      [idle.projectId as string]: status(idle.projectId as string, "ready"),
+    },
+  });
+  const books = await view.findByRole("list", { name: "项目说明书" });
+  // The idle book offers 更新说明书 once its status is read.
+  expect(
+    await within(books).findByRole("button", {
+      name: "更新说明书 官网 · 项目说明书",
+    }),
+  ).toBeTruthy();
+  // The book being written keeps its 未完成 row and 打开, without 更新说明书, once its status is in.
+  await waitFor(() =>
+    expect(
+      calls.some(
+        (call) =>
+          call.path === `/api/project-wiki/projects/${running.projectId}`,
+      ),
+    ).toBeTrue(),
+  );
+  await settleReactWork();
+  const row = within(books)
+    .getByText("xiongbao · 项目说明书")
+    .closest("li") as HTMLElement;
+  expect(within(row).getByText("未完成")).toBeTruthy();
+  expect(
+    within(row).getByRole("button", { name: "打开 xiongbao · 项目说明书" }),
+  ).toBeTruthy();
+  expect(within(row).queryByRole("button", { name: /更新说明书/ })).toBeNull();
 });
 
 test("a link with ?notebook= opens that book", async () => {
