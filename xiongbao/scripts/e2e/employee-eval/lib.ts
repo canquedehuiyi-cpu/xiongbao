@@ -62,7 +62,7 @@ export const REPEAT_PITFALL_TASK = "repeat-pitfall" as const;
 /**
  * 项目说明书对比题：同一道「在仓库里找答案」的题做两次，第一次没有项目说明书，第二次先生成说明书再做，比工具调用次数
  * （见 `records.ts` 的 `wikiSaving`）。夹具在 `fixtures/project-wiki/`，金标是 `gold/project-wiki.json`。
- * 和 `repeat` 一样不在 `all` 里，只能点名跑（`EVAL_TASKS=project-wiki`）；它在设备模式下才有说明书，要配对设备。
+ * 和 `repeat` 一样不在 `all` 里，只能点名跑（`EVAL_TASKS=project-wiki`）；它在设备模式下才有说明书：评测自己起一台 runner 配对上来，要设 `EVAL_WIKI_ROOT_DIR`（见 `run-xiongbao.ts` 文件头）。
  */
 export const PROJECT_WIKI_TASK = "project-wiki" as const;
 /** 重复类的题：同一位员工连做两次，记第一次和第二次；输入 `repeat_pairs` 决定连做几对。 */
@@ -231,6 +231,17 @@ export function taskPrompt(task: TaskName, where: string): string {
   return [
     `请完成「${promptTitle(task)}」这道题：先读 ${where}/TASK.md，按里面的要求做完。`,
     `所有产物都写进 ${where}（不要写到别处），做完后自己核对一遍要求再结束。`,
+  ].join("\n");
+}
+
+/**
+ * 题目目录就是员工的当前项目时（项目说明书题，两次都是）交给员工的一句话：员工的文件工具和命令以项目根为根，
+ * 所以按项目根说，不写目录名。
+ */
+export function projectTaskPrompt(task: TaskName): string {
+  return [
+    `请完成「${promptTitle(task)}」这道题：题目在你当前项目的根目录里，先读 TASK.md，按里面的要求做完。`,
+    "所有产物都写进当前项目的根目录（不要写到别处），做完后自己核对一遍要求再结束。",
   ].join("\n");
 }
 

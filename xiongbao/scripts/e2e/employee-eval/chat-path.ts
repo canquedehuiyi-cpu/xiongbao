@@ -54,8 +54,11 @@ export function artifactDirName(suite: Suite, path: EvalPath): string {
   return path === "board" ? base : `${base}-${path}`;
 }
 
-/** 服务器和电脑的日志文件名，两条路径各一份。 */
-export function logFileName(kind: "server" | "computer", path: EvalPath) {
+/** 服务器、电脑和（项目说明书题的）runner 的日志文件名，每条路径各一份。 */
+export function logFileName(
+  kind: "server" | "computer" | "runner",
+  path: EvalPath,
+) {
   return path === "board" ? `${kind}.log` : `${kind}-${path}.log`;
 }
 

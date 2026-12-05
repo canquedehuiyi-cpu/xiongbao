@@ -325,6 +325,8 @@ jobs:
           XIONGBAO_CONTENT_PORT: "3773"
           EVAL_SERVER_ENV: XIONGBAO_CONTENT_PORT=3773
           EVAL_OUT: ${{ runner.temp }}/employee-eval
+          # 只给 project-wiki（tasks 填 project-wiki，单独跑）：题目目录和评测起的 runner 放在这里，服务器起在设备模式（见 run-xiongbao.ts 文件头）。
+          EVAL_WIKI_ROOT_DIR: ${{ runner.temp }}/employee-eval-wiki
           # 员工的电脑以专用用户运行、读不到评测仓库（上面的隔离步骤；评测脚本 isolation.ts）。
           EVAL_EMPLOYEE_USER: xbeval
           EVAL_COMPUTER_DIR: /opt/xbeval/agent-computer
