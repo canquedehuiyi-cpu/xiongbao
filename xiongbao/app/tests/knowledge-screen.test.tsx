@@ -985,6 +985,55 @@ test("a book whose wiki is being written can be opened but not updated from the 
   expect(within(row).queryByRole("button", { name: /更新说明书/ })).toBeNull();
 });
 
+test("an open book whose wiki is being written has no 更新说明书 in its head", async () => {
+  const book = wikiBook();
+  const projectId = book.projectId as string;
+  const status = (state: "running" | "ready"): ProjectWikiStatus => ({
+    projectId,
+    notebookId: WIKI_ID,
+    state,
+    commit: COMMIT,
+    pages: 12,
+    lessons: 8,
+    written: 5,
+    planned: 12,
+    waitingForDevice: false,
+    agentId: null,
+    note: null,
+  });
+  const statusPath = `/api/project-wiki/projects/${projectId}`;
+  const entry = `/capabilities/knowledge?notebook=${WIKI_ID}`;
+
+  // Idle: the head offers 更新说明书 once the status is in.
+  const idle = draw([book], { entry, wiki: { [projectId]: status("ready") } });
+  await idle.view.findByRole("heading", {
+    level: 2,
+    name: "xiongbao · 项目说明书",
+  });
+  expect(
+    await idle.view.findByRole("button", { name: "更新说明书" }),
+  ).toBeTruthy();
+  cleanup();
+
+  // Running: the head keeps its summary line, without the button.
+  const running = draw([wikiBook()], {
+    entry,
+    wiki: { [projectId]: status("running") },
+  });
+  await running.view.findByRole("heading", {
+    level: 2,
+    name: "xiongbao · 项目说明书",
+  });
+  await waitFor(() =>
+    expect(calls.some((call) => call.path === statusPath)).toBeTrue(),
+  );
+  await settleReactWork();
+  expect(running.view.queryByRole("button", { name: "更新说明书" })).toBeNull();
+  expect(
+    running.view.queryAllByRole("button", { name: /更新说明书/ }),
+  ).toHaveLength(0);
+});
+
 test("a link with ?notebook= opens that book", async () => {
   const { view } = draw([notebook(), wikiBook()], {
     entry: `/capabilities/knowledge?notebook=${WIKI_ID}`,

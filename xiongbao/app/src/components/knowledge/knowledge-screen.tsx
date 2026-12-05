@@ -317,9 +317,10 @@ export function KnowledgeScreen({
 }
 
 /**
- * 更新说明书 on a wiki book in the list. Not there while the book's wiki is being written (queued or
- * running): another run cannot start until this one ends. The status is read, and read again while a
- * run goes on, as on the projects page; until it is in, there is no button either.
+ * 更新说明书 on a wiki book, in the list (named with the book's `title`) and in an open book's head.
+ * Not there while the book's wiki is being written (queued or running): another run cannot start until
+ * this one ends. The status is read, and read again while a run goes on, as on the projects page;
+ * until it is in, there is no button either.
  */
 function UpdateWikiButton({
   projectId,
@@ -327,14 +328,14 @@ function UpdateWikiButton({
   onUpdate,
 }: {
   projectId: string;
-  title: string;
+  title?: string;
   onUpdate: (projectId: string) => void;
 }) {
   const status = useQuery(projectWikiStatusQueryOptions(projectId));
   if (status.isPending || projectWikiBusy(status.data)) return null;
   return (
     <Button
-      aria-label={`更新说明书 ${title}`}
+      aria-label={title ? `更新说明书 ${title}` : undefined}
       onClick={() => onUpdate(projectId)}
       size="sm"
       variant="outline"
@@ -430,13 +431,7 @@ function NotebookPanel({
       <PageSection
         action={
           book && projectId ? (
-            <Button
-              onClick={() => onUpdateWiki(projectId)}
-              size="sm"
-              variant="outline"
-            >
-              更新说明书
-            </Button>
+            <UpdateWikiButton onUpdate={onUpdateWiki} projectId={projectId} />
           ) : undefined
         }
         description={
