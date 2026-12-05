@@ -257,6 +257,38 @@ test("EVAL_WIKI_ROOT_DIR is required, absolute, and the task runs alone", () => 
   ).toMatchObject({ ok: false });
 });
 
+test("EVAL_WIKI_ROOT_DIR stays out of the job's home and the checkout", () => {
+  const outside = ["/home/runner", "/home/runner/work/xiongbao/xiongbao"];
+  expect(
+    wikiRootDirFrom(
+      { EVAL_WIKI_ROOT_DIR: "/opt/xbeval/wiki" },
+      ["project-wiki"],
+      outside,
+    ),
+  ).toEqual({ ok: true, dir: "/opt/xbeval/wiki" });
+  for (const dir of [
+    "/home/runner/work/_temp/employee-eval-wiki",
+    "/home/runner",
+    "/home/runner/",
+  ]) {
+    const chosen = wikiRootDirFrom(
+      { EVAL_WIKI_ROOT_DIR: dir },
+      ["project-wiki"],
+      outside,
+    );
+    expect(chosen).toMatchObject({ ok: false });
+    expect(chosen.ok ? "" : chosen.reason).toContain("/home/runner");
+  }
+  // A sibling whose name only starts the same is outside.
+  expect(
+    wikiRootDirFrom(
+      { EVAL_WIKI_ROOT_DIR: "/home/runner-wiki" },
+      ["project-wiki"],
+      outside,
+    ),
+  ).toMatchObject({ ok: true });
+});
+
 test("the first run gets its project too, with no wiki", async () => {
   const calls: Array<{ method: string; path: string; data?: unknown }> = [];
   const outcome = await useProject({

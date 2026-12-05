@@ -271,6 +271,9 @@ jobs:
       # runner 的 home（检出目录、临时目录都在里面）对它关闭；电脑的运行副本放 /opt/xbeval（它 import ../../shared，
       # 依赖 zod 从 agent-computer/node_modules 找）；bun 等工具须在该用户也读得到的位置。评测开始时脚本还会以员工身份自检，
       # 日志里「员工的命令读不到评测仓库（自检通过）」就是隔离生效，「未隔离」就是没生效（不让评测失败）。
+      # project-wiki 没有这台电脑：评测起的设备 runner 用 /opt/xbeval/runner 这份副本、同样以 xbeval 运行，题目目录在
+      # /opt/xbeval/wiki；它的自检（读不到仓库和金标准、读不到评测进程的环境变量）不过就不跑，日志里通过的那一行是
+      # 「runner 以 xbeval 运行：……（自检通过）」。
       - name: Isolate the employee's computer from the checkout
         run: |
           set -euo pipefail
@@ -282,6 +285,8 @@ jobs:
           sudo install -D -m 0644 server/src/computer/target.ts /opt/xbeval/server/src/computer/target.ts
           sudo ln -s agent-computer/node_modules /opt/xbeval/node_modules
           sudo chmod -R a+rX /opt/xbeval
+          # project-wiki 的题目目录根：员工用户（runner 以它运行）和评测进程都要读写，不在 runner 的 home 下。
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0777 /opt/xbeval/wiki
           if [ -d /opt/ms-playwright ]; then sudo chmod -R a+rX /opt/ms-playwright; fi
           bun_path="$(command -v bun)"
           case "$bun_path" in "$HOME"/*) sudo install -m 0755 "$bun_path" /usr/local/bin/bun ;; esac
@@ -326,7 +331,8 @@ jobs:
           EVAL_SERVER_ENV: XIONGBAO_CONTENT_PORT=3773
           EVAL_OUT: ${{ runner.temp }}/employee-eval
           # 只给 project-wiki（tasks 填 project-wiki，单独跑）：题目目录和评测起的 runner 放在这里，服务器起在设备模式（见 run-xiongbao.ts 文件头）。
-          EVAL_WIKI_ROOT_DIR: ${{ runner.temp }}/employee-eval-wiki
+          # runner 以 xbeval 运行，所以放在上面隔离步骤建的 /opt/xbeval/wiki，不在 runner 的 home 下。
+          EVAL_WIKI_ROOT_DIR: /opt/xbeval/wiki
           # 员工的电脑以专用用户运行、读不到评测仓库（上面的隔离步骤；评测脚本 isolation.ts）。
           EVAL_EMPLOYEE_USER: xbeval
           EVAL_COMPUTER_DIR: /opt/xbeval/agent-computer

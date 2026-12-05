@@ -75,26 +75,34 @@
  *                     设 interaction 时假模型给四个交互场景（`EVAL_TASKS=interaction`）各演一位员工：默认演对的（应全部通过），
  *                     EVAL_MOCK_INTERACTION=wrong 演错的（每个场景在对应的判分项上失败）；见 mock-interaction.ts
  *   COMPUTER_BROWSER_MODE  传给本地电脑；没有虚拟显示的机器上设 headless
- *   EVAL_WIKI_ROOT_DIR  只给 project-wiki：本机一个目录的绝对路径，题目目录和评测起的 runner 都放在它下面（见下）
+ *   EVAL_WIKI_ROOT_DIR  只给 project-wiki：本机一个目录的绝对路径，题目目录和评测起的 runner 都放在它下面（见下）；
+ *                     隔离的员工用户要能读写它，所以不能在作业用户的 home 或检出目录下（工作流里是 /opt/xbeval/wiki）
  *
  * 项目说明书对比题（`EVAL_TASKS=project-wiki`，规格 §5.8 的验收）：
  *   说明书只在设备模式下有，所以这道题的服务器起在 `TENANT_RUNTIME=device`，不起服务器自己的电脑；员工的命令和文件操作都由
- *   评测自己起的一台真 runner（`runner/src/index.ts`，和用户电脑上跑的同一个程序）执行。题目目录事先就知道：
+ *   评测自己起的一台真 runner（`runner/src/index.ts`，和用户电脑上跑的同一个程序）执行。runner 执行命令时只换工作目录、
+ *   不限文件系统，所以它一律以隔离的员工用户（`EVAL_EMPLOYEE_USER`，`sudo -n -H -u`）运行，用工作流拷到 /opt 的运行副本
+ *   （`EVAL_COMPUTER_DIR` 旁边的 runner/），环境里只有 PATH；隔离不了（没设用户、sudo 不可用、自检没过）就拒绝跑，
+ *   不像其余题那样照旧跑。题目目录事先就知道：
  *     <EVAL_WIKI_ROOT_DIR>/lookup-a   第一次（没有说明书）
  *     <EVAL_WIKI_ROOT_DIR>/lookup-b   第二次（有说明书）；多对时是 lookup-p2-a、lookup-p2-b ……
- *     <EVAL_WIKI_ROOT_DIR>/.runner    runner 的数据目录（每次清掉重来）
- *   步骤（脚本自己做，操作的人只要设好环境变量）：
- *     1. 清掉 .runner，建好各题目目录，逐个 `bun runner/src/index.ts --data-dir <.runner> --add-root <目录名>=<路径>
- *        --root-mode write` 登记成可写的文件夹，记下打出来的引用（fld_…）。
- *     2. 服务器起来、注册好之后，`POST /api/devices/pair` 取配对码，起 `bun runner/src/index.ts --server <评测服务器>
- *        --pair <码> --data-dir <.runner>`（日志 runner.log），轮询 `GET /api/devices` 到这台设备在线、报上了这些引用。
+ *     <EVAL_WIKI_ROOT_DIR>/.runner    runner 的数据目录（每次清掉重来，归员工用户、只有它读得到）
+ *   步骤（脚本自己做，操作的人只要设好环境变量、备好员工用户）：
+ *     0. 自检：以员工用户读评测仓库里的出题和金标准（gold/project-wiki.json）、评测进程的 /proc/<pid>/environ（模型的 key）
+ *        和临时目录，都要读不到；还要写得了 EVAL_WIKI_ROOT_DIR、读得到 runner 的运行副本、有 bun。不过就中止，日志和报告
+ *        备注里写原因；通过时那一行是「runner 以 xbeval 运行：……（自检通过）」。
+ *     1. 以员工用户清掉并重建 .runner，建好各题目目录，逐个以员工用户 `bun <副本>/runner/src/index.ts --data-dir <.runner>
+ *        --add-root <目录名>=<路径> --root-mode write` 登记成可写的文件夹，记下打出来的引用（fld_…）。
+ *     2. 服务器起来、注册好之后，`POST /api/devices/pair` 取配对码，以员工用户起 `bun <副本>/runner/src/index.ts --server
+ *        <评测服务器> --pair <码> --data-dir <.runner>`（日志 runner.log），轮询 `GET /api/devices` 到这台设备在线、报上了这些引用。
  *     3. 第一次：新员工，在 lookup-a 上建本地文件夹项目、设成它的当前项目，落夹具、派题。
  *     4. 第二次：落夹具，另一位新员工，在 lookup-b 上建项目、生成说明书（等到「已完成」，没完成就把原因记进结果并中止
  *        这一对），设成它的当前项目，再派同一道题。两次题面都按「当前项目的根目录」说，不提目录名。
- *   本机（假模型只验证接线，判分不代表能力）：
- *     EVAL_LOCAL_MOCK=1 MODEL_E2E=1 EVAL_TASKS=project-wiki EVAL_WIKI_ROOT_DIR=/tmp/xb-wiki-eval \
+ *   本机（假模型只验证接线，判分不代表能力）：先照工作流的隔离步骤备好员工用户和 /opt 下的运行副本（root 下免密 sudo），再
+ *     EVAL_LOCAL_MOCK=1 MODEL_E2E=1 EVAL_TASKS=project-wiki EVAL_WIKI_ROOT_DIR=/opt/xbeval/wiki \
+ *       EVAL_EMPLOYEE_USER=xbeval EVAL_COMPUTER_DIR=/opt/xbeval/agent-computer \
  *       E2E_DATABASE_URL=… E2E_ROLE_WRITER_DATABASE_URL=… bun scripts/e2e/employee-eval/run-xiongbao.ts
- *   真模型：在 model-e2e 工作流里 tasks 填 project-wiki（工作流已经设好 EVAL_WIKI_ROOT_DIR）。
+ *   真模型：在 model-e2e 工作流里 tasks 填 project-wiki（工作流已经备好员工用户、/opt/xbeval/wiki 和 EVAL_WIKI_ROOT_DIR）。
  *
  * 本机验证：EVAL_LOCAL_MOCK=1 MODEL_E2E=1 E2E_DATABASE_URL=… E2E_ROLE_WRITER_DATABASE_URL=… \
  *   bun scripts/e2e/employee-eval/run-xiongbao.ts
@@ -177,13 +185,18 @@ import {
   unformedRecord,
 } from "./interaction";
 import {
+  asUserArgv,
   canSudoAs,
   computerLaunch,
+  isolatedRunnerMain,
   isolationFrom,
   openUp,
   parseProbe,
   probeCommand,
   probeNotes,
+  runnerLaunch,
+  WIKI_NEEDS_ISOLATION,
+  wikiIsolationProblem,
 } from "./isolation";
 import {
   backgroundOf,
@@ -364,7 +377,12 @@ const scenarios: SmokeScenario[] =
 const wikiRun = tasks.includes(PROJECT_WIKI_TASK);
 let wikiRootDir = "";
 if (wikiRun) {
-  const chosen = wikiRootDirFrom(process.env, tasks);
+  // The runner runs as the isolated employee user, who cannot enter the job's home or the checkout.
+  const chosen = wikiRootDirFrom(process.env, tasks, [
+    process.env.HOME?.trim() ?? "",
+    resolve(import.meta.dir, "../../../.."),
+    process.env.GITHUB_WORKSPACE?.trim() ?? "",
+  ]);
   if (!chosen.ok) {
     console.error(`run-xiongbao refused: ${chosen.reason}`);
     process.exit(2);
@@ -596,10 +614,20 @@ const isolation =
   requestedIsolation && canSudoAs(requestedIsolation)
     ? requestedIsolation
     : undefined;
-if (!isolation)
+if (!isolation && !wikiRun)
   console.log(
     `   员工电脑未与仓库隔离（${requestedIsolation ? "sudo 不可用或没有运行副本目录" : "没设 EVAL_EMPLOYEE_USER，或不是 Linux"}），照旧运行`,
   );
+/*
+ * 项目说明书题的 runner 执行员工的命令时只换工作目录、不限文件系统：以作业用户运行，员工的命令就读得到评测仓库里的金标准
+ * 和评测进程的 /proc/<pid>/environ（模型的 key）。所以这道题不像其余题那样「没隔离照旧跑」：隔离不了就拒绝启动。
+ */
+if (wikiRun && !isolation) {
+  console.error(
+    `run-xiongbao refused: ${WIKI_NEEDS_ISOLATION}${requestedIsolation ? "（设了，但 sudo 不可用或没有运行副本目录）" : ""}`,
+  );
+  process.exit(2);
+}
 // 隔离时员工用户建的文件、评测建给它写的文件都放开读写：评测进程要拷产物、归档、清理。
 if (isolation) process.umask(0);
 const scratch = mkdtempSync(join(tmpdir(), "xiongbao-eval-"));
@@ -743,6 +771,52 @@ async function checkIsolation(): Promise<string[]> {
       `员工电脑与仓库的隔离自检没跑成：${thrown instanceof Error ? thrown.message : String(thrown)}`,
     ];
   }
+}
+
+/**
+ * 项目说明书题开始前的自检（`checkIsolation` 的同一份探针，换成直接以员工用户跑：这道题没有服务器自己的电脑）：
+ * 员工用户读不到评测仓库里的出题和金标准、读不到评测进程的 /proc/<pid>/environ（模型的 key）和临时目录，写得了题目目录的根，
+ * 读得到 runner 的运行副本。不过就抛错，这道题不跑。CI 上看日志里「runner 以 xbeval 运行……（自检通过）」那一行。
+ */
+function checkWikiIsolation(): string {
+  if (!isolation) throw new Error(WIKI_NEEDS_ISOLATION);
+  const workspaceRoot = process.env.GITHUB_WORKSPACE?.trim();
+  const repoFiles = ["gen-pitfall.ts", "gold/project-wiki.json"].flatMap(
+    (name) => [
+      join(import.meta.dir, name),
+      ...(workspaceRoot
+        ? [join(workspaceRoot, "xiongbao/scripts/e2e/employee-eval", name)]
+        : []),
+    ],
+  );
+  const [command = "sudo", ...args] = asUserArgv(isolation, [
+    "sh",
+    "-c",
+    probeCommand({
+      repoFiles,
+      scratchPaths: [scratch, join(scratch, "done-runs")],
+      workspace: WORKSPACE,
+      secretFiles: [`/proc/${process.pid}/environ`],
+      requiredFiles: [isolatedRunnerMain(isolation)],
+      tools: ["bun"],
+    }),
+  ]);
+  const ran = Bun.spawnSync([command, ...args], {
+    cwd: "/",
+    env: { PATH: process.env.PATH ?? "" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (ran.exitCode !== 0)
+    throw new Error(
+      `project-wiki 的隔离自检没跑成（sudo -u ${isolation.user} 退出 ${ran.exitCode}），不跑 project-wiki`,
+    );
+  const problem = wikiIsolationProblem(
+    isolation,
+    parseProbe(ran.stdout.toString()),
+  );
+  if (problem) throw new Error(problem);
+  return `runner 以 ${isolation.user} 运行：读不到评测仓库、评测进程的环境变量和临时目录（自检通过）`;
 }
 
 async function startServer() {
@@ -2624,13 +2698,17 @@ try {
       .map(([name, on]) => `${name}=${on ? "on" : "off"}`)
       .join(" ")}`,
   );
-  // 项目说明书题在设备模式下跑，员工用的是评测起的 runner，不起服务器自己的电脑（也就没有它的隔离自检）。
+  // 项目说明书题在设备模式下跑，员工用的是评测起的 runner，不起服务器自己的电脑；runner 的隔离先自检，不过就中止。
   if (!wikiRun) {
     await startComputer();
     for (const line of await checkIsolation()) {
       console.log(`   ${line}`);
       notes.push(line);
     }
+  } else {
+    const line = checkWikiIsolation();
+    console.log(`   ${line}`);
+    notes.push(line);
   }
   await startServer();
 
@@ -2883,19 +2961,30 @@ for (const [task, parts] of donePairs)
  * 再用这次服务器给的配对码起 runner，等它在线、报上这些目录。员工在设备模式下的命令和文件操作都由这台 runner 执行。
  */
 async function startWikiDevice(works: Work[]) {
+  // Checked before the run started (`checkWikiIsolation`); never run without it.
+  const as = isolation;
+  if (!as) throw new Error(WIKI_NEEDS_ISOLATION);
   const dataDir = join(wikiRootDir, WIKI_RUNNER_DATA_DIR);
-  rmSync(dataDir, { recursive: true, force: true });
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const runnerMain = resolve(ROOT, "runner/src/index.ts");
+  // The runner's data directory is the employee user's own, and only its.
+  for (const argv of [
+    asUserArgv(as, ["rm", "-rf", dataDir]),
+    asUserArgv(as, ["mkdir", "-p", "-m", "700", dataDir]),
+  ]) {
+    const made = Bun.spawnSync(argv, { stdout: "ignore", stderr: "pipe" });
+    if (made.exitCode !== 0)
+      throw new Error(
+        `准备 runner 的数据目录 ${dataDir} 失败：${made.stderr.toString().trim().slice(0, 300)}`,
+      );
+  }
+  const path = process.env.PATH ?? "";
   const refs = new Map<string, string>();
   for (const work of works) {
     if (work.task !== PROJECT_WIKI_TASK || refs.has(work.where)) continue;
     const dir = join(WORKSPACE, work.where);
     mkdirSync(dir, { recursive: true });
-    const added = Bun.spawnSync(
+    const launch = runnerLaunch(
+      as,
       [
-        "bun",
-        runnerMain,
         "--data-dir",
         dataDir,
         "--add-root",
@@ -2903,8 +2992,14 @@ async function startWikiDevice(works: Work[]) {
         "--root-mode",
         "write",
       ],
-      { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+      path,
     );
+    const added = Bun.spawnSync(launch.argv, {
+      cwd: launch.cwd,
+      env: launch.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const line = added.stdout.toString().trim().split("\n").at(-1) ?? "";
     const ref = (() => {
       try {
@@ -2924,10 +3019,10 @@ async function startWikiDevice(works: Work[]) {
     refs: [...refs.values()],
     startRunner: (code) => {
       const fd = logFile(logFileName("runner", evalPath));
-      wikiRunner = Bun.spawn(
+      // As the employee user, with PATH alone: the commands it runs for the Bot get its environment.
+      const launch = runnerLaunch(
+        as,
         [
-          "bun",
-          runnerMain,
           "--server",
           ORIGIN,
           "--pair",
@@ -2939,16 +3034,14 @@ async function startWikiDevice(works: Work[]) {
           "--interval",
           "5",
         ],
-        {
-          cwd: ROOT,
-          env: {
-            PATH: process.env.PATH ?? "",
-            HOME: process.env.HOME ?? "/tmp",
-          },
-          stdout: fd,
-          stderr: fd,
-        },
+        path,
       );
+      wikiRunner = Bun.spawn(launch.argv, {
+        cwd: launch.cwd,
+        env: launch.env,
+        stdout: fd,
+        stderr: fd,
+      });
       closeSync(fd);
     },
   });

@@ -190,13 +190,21 @@ export function wikiRunDir(
 /** runner 的数据目录：在 `EVAL_WIKI_ROOT_DIR` 下，不和题目目录互相包含（runner 不许把文件夹登记在自己的文件上）。 */
 export const WIKI_RUNNER_DATA_DIR = ".runner";
 
+/** `dir` 是不是 `parent` 本身或在它下面（按路径段比，`/home/runner-wiki` 不在 `/home/runner` 下）。 */
+const within = (dir: string, parent: string) => {
+  const base = parent.replace(/\/+$/, "") || "/";
+  return dir === base || dir.startsWith(base === "/" ? "/" : `${base}/`);
+};
+
 /**
  * 跑项目说明书题要的 `EVAL_WIKI_ROOT_DIR`：绝对路径，题目目录都放在它下面；这道题要设备模式，所以只能单独点名跑，
- * 不和别的题一起。不对就答一句为什么（评测脚本据此拒绝启动）。
+ * 不和别的题一起。它要给隔离的员工用户读写，所以不能在 `outside` 里的任何一个目录下（作业用户的 home、检出目录：
+ * 那里对员工用户关着）。不对就答一句为什么（评测脚本据此拒绝启动）。
  */
 export function wikiRootDirFrom(
   env: Record<string, string | undefined>,
   tasks: readonly string[],
+  outside: readonly string[] = [],
 ): { ok: true; dir: string } | { ok: false; reason: string } {
   if (tasks.length !== 1)
     return {
@@ -216,5 +224,12 @@ export function wikiRootDirFrom(
       ok: false,
       reason: `EVAL_WIKI_ROOT_DIR 要是绝对路径（现在是 ${dir}）`,
     };
-  return { ok: true, dir: dir.replace(/\/+$/, "") || "/" };
+  const chosen = dir.replace(/\/+$/, "") || "/";
+  const closed = outside.find((parent) => parent && within(chosen, parent));
+  if (closed)
+    return {
+      ok: false,
+      reason: `EVAL_WIKI_ROOT_DIR（${chosen}）不能在 ${closed} 下面：runner 以隔离的员工用户运行，那里它进不去。放到 /opt/xbeval/wiki 这样的位置`,
+    };
+  return { ok: true, dir: chosen };
 }
