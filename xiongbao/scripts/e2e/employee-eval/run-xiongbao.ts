@@ -42,8 +42,10 @@
  *   EVAL_TASKS        all（五道对标题）、hard（加难题：compare、refactor、terminal、webform）或逗号分隔的题名
  *                     （repeat、repeat-pitfall 只能点名：同一道题在同一位员工身上连做两次，记 firstRun / secondRun；
  *                     repeat 是多步办公题，repeat-pitfall 是第一次有坑、学会后能跳过的账单导入题）；
+ *                     project-wiki 也只能点名、而且只能单独跑：同一道找答案的题，第一次没有项目说明书，第二次先生成说明书，
+ *                     比工具调用次数；有说明书那次用一位新员工，不是第一次那位（步骤见下面「项目说明书对比题」）；
  *                     smoke 套件里是场景名，另有 background
- *   EVAL_REPEAT_PAIRS 重复类的题（repeat、repeat-pitfall）连做几对，1 到 6，默认 1；每一对一位新员工、新种子（有坑可学的题），
+ *   EVAL_REPEAT_PAIRS 重复类的题（repeat、repeat-pitfall、project-wiki）连做几对，1 到 6，默认 1；每一对一位新员工、新种子（有坑可学的题），
  *                     复盘和技能只在同一对内有效；报告给出每一对和平均值
  *                     有坑可学每一对还有第三次：同一份第二次夹具、没有技能和记忆的新员工做的对照运行（不等它的复盘），
  *                     记 controlRun，验收看「有技能比没技能」
@@ -73,6 +75,34 @@
  *                     设 interaction 时假模型给四个交互场景（`EVAL_TASKS=interaction`）各演一位员工：默认演对的（应全部通过），
  *                     EVAL_MOCK_INTERACTION=wrong 演错的（每个场景在对应的判分项上失败）；见 mock-interaction.ts
  *   COMPUTER_BROWSER_MODE  传给本地电脑；没有虚拟显示的机器上设 headless
+ *   EVAL_WIKI_ROOT_DIR  只给 project-wiki：本机一个目录的绝对路径，题目目录和评测起的 runner 都放在它下面（见下）；
+ *                     隔离的员工用户要能读写它，所以不能在作业用户的 home 或检出目录下（工作流里是 /opt/xbeval/wiki）
+ *
+ * 项目说明书对比题（`EVAL_TASKS=project-wiki`，规格 §5.8 的验收）：
+ *   说明书只在设备模式下有，所以这道题的服务器起在 `TENANT_RUNTIME=device`，不起服务器自己的电脑；员工的命令和文件操作都由
+ *   评测自己起的一台真 runner（`runner/src/index.ts`，和用户电脑上跑的同一个程序）执行。runner 执行命令时只换工作目录、
+ *   不限文件系统，所以它一律以隔离的员工用户（`EVAL_EMPLOYEE_USER`，`sudo -n -H -u`）运行，用工作流拷到 /opt 的运行副本
+ *   （`EVAL_COMPUTER_DIR` 旁边的 runner/），环境里只有 PATH；隔离不了（没设用户、sudo 不可用、自检没过）就拒绝跑，
+ *   不像其余题那样照旧跑。题目目录事先就知道：
+ *     <EVAL_WIKI_ROOT_DIR>/lookup-a   第一次（没有说明书）
+ *     <EVAL_WIKI_ROOT_DIR>/lookup-b   第二次（有说明书）；多对时是 lookup-p2-a、lookup-p2-b ……
+ *     <EVAL_WIKI_ROOT_DIR>/.runner    runner 的数据目录（每次清掉重来，归员工用户、只有它读得到）
+ *   步骤（脚本自己做，操作的人只要设好环境变量、备好员工用户）：
+ *     0. 自检：以员工用户读评测仓库里的出题和金标准（gold/project-wiki.json）、评测进程的 /proc/<pid>/environ（模型的 key）
+ *        和临时目录，都要读不到；还要写得了 EVAL_WIKI_ROOT_DIR、读得到 runner 的运行副本、有 bun。不过就中止，日志和报告
+ *        备注里写原因；通过时那一行是「runner 以 xbeval 运行：……（自检通过）」。
+ *     1. 以员工用户清掉并重建 .runner，建好各题目目录，逐个以员工用户 `bun <副本>/runner/src/index.ts --data-dir <.runner>
+ *        --add-root <目录名>=<路径> --root-mode write` 登记成可写的文件夹，记下打出来的引用（fld_…）。
+ *     2. 服务器起来、注册好之后，`POST /api/devices/pair` 取配对码，以员工用户起 `bun <副本>/runner/src/index.ts --server
+ *        <评测服务器> --pair <码> --data-dir <.runner>`（日志 runner.log），轮询 `GET /api/devices` 到这台设备在线、报上了这些引用。
+ *     3. 第一次：新员工，在 lookup-a 上建本地文件夹项目、设成它的当前项目，落夹具、派题。
+ *     4. 第二次：落夹具，另一位新员工，在 lookup-b 上建项目、生成说明书（等到「已完成」，没完成就把原因记进结果并中止
+ *        这一对），设成它的当前项目，再派同一道题。两次题面都按「当前项目的根目录」说，不提目录名。
+ *   本机（假模型只验证接线，判分不代表能力）：先照工作流的隔离步骤备好员工用户和 /opt 下的运行副本（root 下免密 sudo），再
+ *     EVAL_LOCAL_MOCK=1 MODEL_E2E=1 EVAL_TASKS=project-wiki EVAL_WIKI_ROOT_DIR=/opt/xbeval/wiki \
+ *       EVAL_EMPLOYEE_USER=xbeval EVAL_COMPUTER_DIR=/opt/xbeval/agent-computer \
+ *       E2E_DATABASE_URL=… E2E_ROLE_WRITER_DATABASE_URL=… bun scripts/e2e/employee-eval/run-xiongbao.ts
+ *   真模型：在 model-e2e 工作流里 tasks 填 project-wiki（工作流已经备好员工用户、/opt/xbeval/wiki 和 EVAL_WIKI_ROOT_DIR）。
  *
  * 本机验证：EVAL_LOCAL_MOCK=1 MODEL_E2E=1 E2E_DATABASE_URL=… E2E_ROLE_WRITER_DATABASE_URL=… \
  *   bun scripts/e2e/employee-eval/run-xiongbao.ts
@@ -155,13 +185,18 @@ import {
   unformedRecord,
 } from "./interaction";
 import {
+  asUserArgv,
   canSudoAs,
   computerLaunch,
+  isolatedRunnerMain,
   isolationFrom,
   openUp,
   parseProbe,
   probeCommand,
   probeNotes,
+  runnerLaunch,
+  WIKI_NEEDS_ISOLATION,
+  wikiIsolationProblem,
 } from "./isolation";
 import {
   backgroundOf,
@@ -191,8 +226,10 @@ import {
   isRepeatTask,
   listFiles,
   materialize,
+  PROJECT_WIKI_TASK,
   REPEAT_PITFALL_TASK,
   result,
+  projectTaskPrompt,
   selectTasks,
   TASK_TITLES,
   type TaskName,
@@ -229,6 +266,14 @@ import { type MockRequest, type MockTurn, startMockModel } from "./mock-model";
 import { pitfallPolicy } from "./mock-pitfall";
 import { researchPolicy, researchScriptFrom } from "./mock-research";
 import { isLastRunOfPair, pairEmployees } from "./pair-quota";
+import {
+  generateWiki,
+  pairWikiDevice,
+  useProject,
+  WIKI_RUNNER_DATA_DIR,
+  wikiRootDirFrom,
+  wikiRunDir,
+} from "./project-wiki-run";
 import { startPromptRecorder } from "./prompt-recorder";
 import {
   combinePairs,
@@ -237,6 +282,7 @@ import {
   type EvalRecord,
   type EvalResults,
   type RunLearning,
+  withWikiSaving,
   writeResults,
 } from "./records";
 import { withRerun } from "./rerun";
@@ -324,6 +370,25 @@ const tasks: TaskName[] =
   suite === "tasks" ? selectTasks(process.env.EVAL_TASKS, HARD_SUITE) : [];
 const scenarios: SmokeScenario[] =
   suite === "smoke" ? selectSmoke(process.env.EVAL_TASKS) : [];
+/**
+ * 项目说明书对比题（`EVAL_TASKS=project-wiki`）：服务器起在设备模式，评测自己起一台真 runner 配对上来，题目目录
+ * 放在 `EVAL_WIKI_ROOT_DIR` 下事先知道的位置（见文件头的步骤）。
+ */
+const wikiRun = tasks.includes(PROJECT_WIKI_TASK);
+let wikiRootDir = "";
+if (wikiRun) {
+  // The runner runs as the isolated employee user, who cannot enter the job's home or the checkout.
+  const chosen = wikiRootDirFrom(process.env, tasks, [
+    process.env.HOME?.trim() ?? "",
+    resolve(import.meta.dir, "../../../.."),
+    process.env.GITHUB_WORKSPACE?.trim() ?? "",
+  ]);
+  if (!chosen.ok) {
+    console.error(`run-xiongbao refused: ${chosen.reason}`);
+    process.exit(2);
+  }
+  wikiRootDir = chosen.dir;
+}
 /** 这道题实际走的路径：后台长跑冒烟和交互场景（带剧本）只有单聊路径做得了，不管 `EVAL_PATH`。 */
 const pathOf = (scenario?: SmokeScenario): EvalPath =>
   scenario?.background || scenario?.followUps ? "chat" : evalPath;
@@ -549,14 +614,28 @@ const isolation =
   requestedIsolation && canSudoAs(requestedIsolation)
     ? requestedIsolation
     : undefined;
-if (!isolation)
+if (!isolation && !wikiRun)
   console.log(
     `   员工电脑未与仓库隔离（${requestedIsolation ? "sudo 不可用或没有运行副本目录" : "没设 EVAL_EMPLOYEE_USER，或不是 Linux"}），照旧运行`,
   );
+/*
+ * 项目说明书题的 runner 执行员工的命令时只换工作目录、不限文件系统：以作业用户运行，员工的命令就读得到评测仓库里的金标准
+ * 和评测进程的 /proc/<pid>/environ（模型的 key）。所以这道题不像其余题那样「没隔离照旧跑」：隔离不了就拒绝启动。
+ */
+if (wikiRun && !isolation) {
+  console.error(
+    `run-xiongbao refused: ${WIKI_NEEDS_ISOLATION}${requestedIsolation ? "（设了，但 sudo 不可用或没有运行副本目录）" : ""}`,
+  );
+  process.exit(2);
+}
 // 隔离时员工用户建的文件、评测建给它写的文件都放开读写：评测进程要拷产物、归档、清理。
 if (isolation) process.umask(0);
 const scratch = mkdtempSync(join(tmpdir(), "xiongbao-eval-"));
-const WORKSPACE = join(scratch, "workspace");
+/**
+ * 题目目录的根。项目说明书题放在 `EVAL_WIKI_ROOT_DIR`（事先知道，题目目录要登记成设备上的文件夹、当员工的项目根），
+ * 其余题放在这次运行的临时目录里。
+ */
+const WORKSPACE = wikiRun ? wikiRootDir : join(scratch, "workspace");
 mkdirSync(WORKSPACE, { recursive: true });
 mkdirSync(join(scratch, "profiles"), { recursive: true });
 mkdirSync(join(scratch, "done-runs"), { recursive: true });
@@ -575,6 +654,9 @@ const ADMIN_EMAIL = `eval-${randomUUID().slice(0, 8)}@example.test`;
 
 let computer: Subprocess | undefined;
 let server: Subprocess | undefined;
+/** 项目说明书题配对上来的 runner（真的设备端），和它在服务器上的设备 id、各题目目录登记后的引用。 */
+let wikiRunner: Subprocess | undefined;
+let wikiDevice: { deviceId: string; refs: Map<string, string> } | undefined;
 
 /** 日志文件的最后几行（单行化），电脑起不来时打进作业日志：日志文件只在评测产物里，不下载看不到。 */
 function logTail(path: string, lines = 15): string {
@@ -691,6 +773,52 @@ async function checkIsolation(): Promise<string[]> {
   }
 }
 
+/**
+ * 项目说明书题开始前的自检（`checkIsolation` 的同一份探针，换成直接以员工用户跑：这道题没有服务器自己的电脑）：
+ * 员工用户读不到评测仓库里的出题和金标准、读不到评测进程的 /proc/<pid>/environ（模型的 key）和临时目录，写得了题目目录的根，
+ * 读得到 runner 的运行副本。不过就抛错，这道题不跑。CI 上看日志里「runner 以 xbeval 运行……（自检通过）」那一行。
+ */
+function checkWikiIsolation(): string {
+  if (!isolation) throw new Error(WIKI_NEEDS_ISOLATION);
+  const workspaceRoot = process.env.GITHUB_WORKSPACE?.trim();
+  const repoFiles = ["gen-pitfall.ts", "gold/project-wiki.json"].flatMap(
+    (name) => [
+      join(import.meta.dir, name),
+      ...(workspaceRoot
+        ? [join(workspaceRoot, "xiongbao/scripts/e2e/employee-eval", name)]
+        : []),
+    ],
+  );
+  const [command = "sudo", ...args] = asUserArgv(isolation, [
+    "sh",
+    "-c",
+    probeCommand({
+      repoFiles,
+      scratchPaths: [scratch, join(scratch, "done-runs")],
+      workspace: WORKSPACE,
+      secretFiles: [`/proc/${process.pid}/environ`],
+      requiredFiles: [isolatedRunnerMain(isolation)],
+      tools: ["bun"],
+    }),
+  ]);
+  const ran = Bun.spawnSync([command, ...args], {
+    cwd: "/",
+    env: { PATH: process.env.PATH ?? "" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (ran.exitCode !== 0)
+    throw new Error(
+      `project-wiki 的隔离自检没跑成（sudo -u ${isolation.user} 退出 ${ran.exitCode}），不跑 project-wiki`,
+    );
+  const problem = wikiIsolationProblem(
+    isolation,
+    parseProbe(ran.stdout.toString()),
+  );
+  if (problem) throw new Error(problem);
+  return `runner 以 ${isolation.user} 运行：读不到评测仓库、评测进程的环境变量和临时目录（自检通过）`;
+}
+
 async function startServer() {
   const fd = logFile(logFileName("server", evalPath));
   server = Bun.spawn(["bun", "src/index.ts"], {
@@ -709,12 +837,18 @@ async function startServer() {
       INITIAL_ADMIN_EMAILS: ADMIN_EMAIL,
       INTELLIGENCE_MODE: "local",
       TENANT_PACKAGE_DIR: "../examples/xiongbao",
-      TENANT_RUNTIME: "cloud",
-      EMBEDDED_COMPUTER: "on",
+      // 项目说明书只在设备模式下有：那道题的员工在评测起的 runner 上干活（见 startWikiDevice）。
+      TENANT_RUNTIME: wikiRun ? "device" : "cloud",
+      // 设备模式下员工的命令和文件都去配对的设备，不起、不连服务器自己的电脑，和正式部署一样。
+      ...(wikiRun
+        ? {}
+        : {
+            EMBEDDED_COMPUTER: "on",
+            AGENT_COMPUTER_URL: `http://127.0.0.1:${COMPUTER_PORT}`,
+            COMPUTER_TOKEN,
+          }),
       // 单聊路径：带了 computerTools=server 的运行才由服务器执行电脑工具，部署开关要开着（默认关）。
       ...(needsChat ? { XIONGBAO_CHAT_SERVER_COMPUTER_TOOLS: "on" } : {}),
-      AGENT_COMPUTER_URL: `http://127.0.0.1:${COMPUTER_PORT}`,
-      COMPUTER_TOKEN,
       // 部署自己的模型是个只回 503 的桩：所有模型调用都必须走员工绑定的模型库条目（结束时断言）。
       OPENAI_BASE_URL: `http://127.0.0.1:${deploymentStub.port}/v1`,
       OPENAI_API_KEY: "eval-deployment-stub-not-a-secret",
@@ -1188,6 +1322,7 @@ const OUTPUTS: Record<TaskName, string[]> = {
   webform: ["receipt.txt"],
   repeat: ["actions.csv"],
   "repeat-pitfall": ["out/summary.json"],
+  "project-wiki": ["answer.md"],
   "deliv-pptx": ["deck.pptx"],
   "deliv-docx": ["report.docx"],
   "deliv-xlsx": ["budget.xlsx"],
@@ -2419,17 +2554,26 @@ function taskWork(
   // 一对（`repeat_pairs` 为 1）时目录和键还是原来的 `repeat-first`；多对加上第几对。
   const pairPart = pair && pair.total > 1 ? `-p${pair.index}` : "";
   const key = pair ? `${task}${pairPart}-${pair.round}` : task;
-  const where = `eval/${key}`;
+  // 项目说明书题：目录名不提题名和「第几次」，员工看到的路径不透露在比较什么。
+  // 项目说明书题：题目目录在 EVAL_WIKI_ROOT_DIR 下（事先知道），名字不提题名和「第几次」。
+  const wikiDir =
+    task === PROJECT_WIKI_TASK && pair && pair.round !== "control"
+      ? wikiRunDir(pair, pair.round)
+      : null;
+  const where = wikiDir ?? `eval/${key}`;
   return {
     key,
     task,
     ...(pair
       ? {
           // 对照运行的员工另算一组（新员工），整对跳过时按 pairKey 认。
+          // 项目说明书题有说明书的那次也是新员工（没有第一次攒下的记忆、技能），所以另算一组。
           group:
             pair.round === "control"
               ? `${task}${pairPart}-control`
-              : `${task}${pairPart}`,
+              : task === PROJECT_WIKI_TASK && pair.round === "second"
+                ? `${task}${pairPart}-with-wiki`
+                : `${task}${pairPart}`,
           pairKey: `${task}${pairPart}`,
           pair,
         }
@@ -2440,7 +2584,8 @@ function taskWork(
       : TASK_TITLES[task],
     label: key,
     where,
-    prompt: taskPrompt(task, where),
+    // 项目说明书题两次的题目目录都是员工的当前项目，题面按项目根说。
+    prompt: wikiDir ? projectTaskPrompt(task) : taskPrompt(task, where),
     minutes,
     via: pathOf(),
     editsData: EDITS_CODE_TASKS.includes(task),
@@ -2553,8 +2698,15 @@ try {
       .map(([name, on]) => `${name}=${on ? "on" : "off"}`)
       .join(" ")}`,
   );
-  await startComputer();
-  for (const line of await checkIsolation()) {
+  // 项目说明书题在设备模式下跑，员工用的是评测起的 runner，不起服务器自己的电脑；runner 的隔离先自检，不过就中止。
+  if (!wikiRun) {
+    await startComputer();
+    for (const line of await checkIsolation()) {
+      console.log(`   ${line}`);
+      notes.push(line);
+    }
+  } else {
+    const line = checkWikiIsolation();
     console.log(`   ${line}`);
     notes.push(line);
   }
@@ -2621,6 +2773,7 @@ try {
 
   const works =
     suite === "tasks" ? tasks.flatMap(taskWorks) : scenarios.map(smokeWork);
+  if (wikiRun) await startWikiDevice(works);
   // 有坑可学的题夹具由种子生成：基础种子和每一对的种子记在结果里，要复现就用同一个 EVAL_SEED。
   if (works.some((work) => work.seed))
     notes.push(
@@ -2662,6 +2815,26 @@ try {
     materializeWork(work);
     let record: EvalRecord | undefined;
     try {
+      // 项目说明书对比题：第一次也给员工设当前项目（题目目录），只是没有说明书，两次只差这一点。
+      if (work.task === PROJECT_WIKI_TASK && work.pair?.round === "first")
+        await useWikiProject(work);
+      // 项目说明书对比题：第一次（没说明书）做完后，第二次开始前先让这位员工生成说明书。
+      if (work.task === PROJECT_WIKI_TASK && work.pair?.round === "second") {
+        try {
+          await prepareProjectWiki(work);
+        } catch (thrown) {
+          // 说明书没备好：第一次的记录留下，这一对不再做第二次，整次评测记为中止（配置或设备问题要被看见）。
+          const reason =
+            thrown instanceof Error ? thrown.message : String(thrown);
+          notes.push(`${work.key} 没做：${reason}，只留没有说明书的第一次`);
+          if (firstRound) records.push(firstRound);
+          if (work.pairKey) skipped.add(work.pairKey);
+          firstRound = undefined;
+          failed = true;
+          if (work.pairKey) await releasePairEmployees(work.pairKey);
+          continue;
+        }
+      }
       record = await runWork(work);
       // 交付题没过：新员工、新夹具重跑一次，结果取重跑那次（reruns 记 1）；重跑出错或来不及就保留第一次。
       if (record && work.task && isDeliverableTask(work.task) && !work.pair)
@@ -2735,7 +2908,14 @@ try {
       if (!second) throw new Error("no second run to combine");
       lastPairMs = Date.now() - pairStartedAt;
       const parts = donePairs.get(work.task) ?? [];
-      parts.push(combineRepeat(firstRound, second, work.task, record));
+      parts.push(
+        combineRepeat(
+          firstRound,
+          second,
+          work.task,
+          work.task === PROJECT_WIKI_TASK ? undefined : record,
+        ),
+      );
       donePairs.set(work.task, parts);
       firstRound = undefined;
       secondRound = undefined;
@@ -2743,7 +2923,7 @@ try {
         work.pair &&
         parts.length + (skippedPairs.get(work.task) ?? 0) === work.pair.total
       ) {
-        records.push(combinePairs(work.task, parts));
+        records.push(withWikiSaving(combinePairs(work.task, parts)));
         donePairs.delete(work.task);
       }
     } else if (record && !work.group) records.push(record);
@@ -2763,6 +2943,7 @@ try {
   console.error(`\nFAIL: ${notes[notes.length - 1]}`);
 } finally {
   await releaseGroupPeer();
+  await stop(wikiRunner);
   await stop(server);
   await stop(computer);
   await database.$client.end({ timeout: 5 }).catch(() => undefined);
@@ -2772,7 +2953,144 @@ try {
 
 // 有对被跳过或中途出错时，已完成的各对也要留下。
 for (const [task, parts] of donePairs)
-  records.push(combinePairs(task as TaskName, parts));
+  records.push(withWikiSaving(combinePairs(task as TaskName, parts)));
+
+/**
+ * 项目说明书题的设备：评测起一台真 runner（`runner/src/index.ts`），数据目录在 `<EVAL_WIKI_ROOT_DIR>/.runner`（每次清掉
+ * 重来：上一次配对的是另一台评测服务器）。先把每个题目目录用 `--add-root 名字=路径 --root-mode write` 登记成可写的文件夹，
+ * 再用这次服务器给的配对码起 runner，等它在线、报上这些目录。员工在设备模式下的命令和文件操作都由这台 runner 执行。
+ */
+async function startWikiDevice(works: Work[]) {
+  // Checked before the run started (`checkWikiIsolation`); never run without it.
+  const as = isolation;
+  if (!as) throw new Error(WIKI_NEEDS_ISOLATION);
+  const dataDir = join(wikiRootDir, WIKI_RUNNER_DATA_DIR);
+  // The runner's data directory is the employee user's own, and only its.
+  for (const argv of [
+    asUserArgv(as, ["rm", "-rf", dataDir]),
+    asUserArgv(as, ["mkdir", "-p", "-m", "700", dataDir]),
+  ]) {
+    const made = Bun.spawnSync(argv, { stdout: "ignore", stderr: "pipe" });
+    if (made.exitCode !== 0)
+      throw new Error(
+        `准备 runner 的数据目录 ${dataDir} 失败：${made.stderr.toString().trim().slice(0, 300)}`,
+      );
+  }
+  const path = process.env.PATH ?? "";
+  const refs = new Map<string, string>();
+  for (const work of works) {
+    if (work.task !== PROJECT_WIKI_TASK || refs.has(work.where)) continue;
+    const dir = join(WORKSPACE, work.where);
+    mkdirSync(dir, { recursive: true });
+    const launch = runnerLaunch(
+      as,
+      [
+        "--data-dir",
+        dataDir,
+        "--add-root",
+        `${work.where}=${dir}`,
+        "--root-mode",
+        "write",
+      ],
+      path,
+    );
+    const added = Bun.spawnSync(launch.argv, {
+      cwd: launch.cwd,
+      env: launch.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const line = added.stdout.toString().trim().split("\n").at(-1) ?? "";
+    const ref = (() => {
+      try {
+        return (JSON.parse(line) as { root?: { ref?: string } }).root?.ref;
+      } catch {
+        return undefined;
+      }
+    })();
+    if (added.exitCode !== 0 || !ref)
+      throw new Error(
+        `登记题目目录 ${dir} 失败：${line || added.stderr.toString().trim().slice(0, 300)}`,
+      );
+    refs.set(work.where, ref);
+  }
+  const { deviceId } = await pairWikiDevice({
+    api,
+    refs: [...refs.values()],
+    startRunner: (code) => {
+      const fd = logFile(logFileName("runner", evalPath));
+      // As the employee user, with PATH alone: the commands it runs for the Bot get its environment.
+      const launch = runnerLaunch(
+        as,
+        [
+          "--server",
+          ORIGIN,
+          "--pair",
+          code,
+          "--data-dir",
+          dataDir,
+          "--name",
+          "评测设备",
+          "--interval",
+          "5",
+        ],
+        path,
+      );
+      wikiRunner = Bun.spawn(launch.argv, {
+        cwd: launch.cwd,
+        env: launch.env,
+        stdout: fd,
+        stderr: fd,
+      });
+      closeSync(fd);
+    },
+  });
+  wikiDevice = { deviceId, refs };
+  console.log(
+    `   runner 已配对（设备 ${deviceId}），题目目录：${[...refs.keys()].map((where) => join(WORKSPACE, where)).join("、")}`,
+  );
+}
+
+/** 项目说明书题一对里某一次的设备和题目目录的引用；设备没备好就是评测出了错。 */
+function wikiTarget(work: Work) {
+  const rootRef = wikiDevice?.refs.get(work.where);
+  if (!wikiDevice || !rootRef)
+    throw new Error(`${work.key} 的题目目录没有登记到评测设备上`);
+  return { deviceId: wikiDevice.deviceId, rootRef };
+}
+
+/**
+ * 项目说明书对比题的第一次：建这一对的员工，在题目目录上建项目、设成它的当前项目，不生成说明书。两次的条件只差
+ * 有没有说明书。
+ */
+async function useWikiProject(work: Work) {
+  if (!work.group) throw new Error("project-wiki 的第一次没有员工组");
+  const agentId = await newEmployee(work.label, true);
+  agentOfGroup.set(work.group, agentId);
+  const { projectId } = await useProject({
+    api,
+    agentId,
+    ...wikiTarget(work),
+  });
+  console.log(
+    `   ${work.key}：员工 ${agentId}，当前项目 ${projectId}（没有说明书）`,
+  );
+}
+
+/**
+ * 项目说明书对比题的第二次之前：建一位新员工（和第一次同样的配置，但没有第一次攒下的记忆和技能），在这一次的题目目录
+ * 上建项目、让这位员工生成说明书、设成它的当前项目（见 `project-wiki-run.ts`）。生成不成就中止这一对，不拿别的东西充数。
+ */
+async function prepareProjectWiki(work: Work) {
+  if (!work.group) throw new Error("project-wiki 的第二次没有员工组");
+  const agentId = await newEmployee(work.label, true);
+  agentOfGroup.set(work.group, agentId);
+  console.log(`   ${work.key}：新员工 ${agentId}，先生成项目说明书`);
+  const made = await generateWiki({ api, agentId, ...wikiTarget(work) });
+  notes.push(
+    `${work.key}：项目 ${made.projectId} 的说明书已生成（${made.state}）；有说明书这次和没说明书那次是两位不同的员工`,
+  );
+}
 
 function materializeWork(work: Work) {
   const dir = join(WORKSPACE, work.where);

@@ -274,6 +274,18 @@ const visible = (rows: Row[]) =>
 /** What a machine's runner reported after a sync of a Git project. */
 export type SyncReport = { rootRef: string; commit: string };
 
+/**
+ * What a sync changed, for whoever follows a project's commits (the project wiki): the commit the
+ * project was at before, the one after, and the files that differ between them. `changedPaths` is
+ * null when that cannot be told (the first clone, an old commit the clone no longer has, a list the
+ * machine answered that was not a whole list of repository paths).
+ */
+export type SyncChange = {
+  fromCommit: string | null;
+  toCommit: string;
+  changedPaths: string[] | null;
+};
+
 /** The machine a project is on, as the device channel addresses it. */
 export type ProjectMachine = {
   /** `registered_devices.device_id`: the runner's own id, which the device channel is keyed by. */

@@ -43,7 +43,11 @@ test("repeat-pitfall is picked by name, alone or with the meeting-notes repeat",
   expect(selectTasks("all")).not.toContain(REPEAT_PITFALL_TASK);
   expect(selectTasks("all,hard")).not.toContain(REPEAT_PITFALL_TASK);
   expect(selectTasks("repeat", [])).toEqual(["repeat"]);
-  expect([...REPEAT_TASKS]).toEqual(["repeat", "repeat-pitfall"]);
+  expect([...REPEAT_TASKS]).toEqual([
+    "repeat",
+    "repeat-pitfall",
+    "project-wiki",
+  ]);
   expect([...TASKS]).not.toContain("repeat-pitfall");
   expect(EDITS_CODE_TASKS).toContain("repeat-pitfall");
 });

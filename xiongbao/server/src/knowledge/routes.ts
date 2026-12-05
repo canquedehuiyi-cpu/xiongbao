@@ -18,7 +18,7 @@ import {
  *
  *   GET    /notebooks                                  list live notebooks
  *   POST   /notebooks                                  { title }
- *   GET    /notebooks/:id                              notebook, source summaries, bindings
+ *   GET    /notebooks/:id                              notebook, source summaries, bindings, directories
  *   PATCH  /notebooks/:id                              { title, revision }        409 when stale
  *   DELETE /notebooks/:id                              { revision? }              soft delete, drops bindings
  *   POST   /notebooks/:id/sources                      { title, kind, content }   text|markdown, 64K chars

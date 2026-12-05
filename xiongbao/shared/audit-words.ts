@@ -218,6 +218,8 @@ export const AUDIT_EVENT_WORDS: Readonly<Record<string, string>> = {
   "knowledge.source_added": "向知识库添加来源",
   "knowledge.source_updated": "修改知识库的来源",
   "knowledge.source_removed": "从知识库删除来源",
+  "knowledge.project_wiki_page_written": "写入项目说明书的一页",
+  "knowledge.project_lesson_noted": "记下一条项目经验",
   "knowledge.binding_granted": "允许员工读取知识库",
   "knowledge.binding_revoked": "不再允许员工读取知识库",
   "recorder.bearer_refused": "使用录制器",

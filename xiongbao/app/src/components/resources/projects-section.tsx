@@ -2,6 +2,7 @@ import { IconPlus } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 import { LabeledSelect } from "@/components/layout/labeled-select";
+import { WikiStatus } from "@/components/project-wiki/wiki-status";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -10,6 +11,7 @@ import {
   ItemActions,
   ItemContent,
   ItemDescription,
+  ItemFooter,
   ItemGroup,
   ItemTitle,
 } from "@/components/ui/item";
@@ -50,6 +52,9 @@ import { CARD_FACE, TabEmpty, TabHeader, Tag } from "./resource-kit";
  * picked, and picking one is required.
  *
  * 同步 and 列出分支 are asked of the machine, so both wait for it to be online and say so.
+ *
+ * Each project also says how far its wiki (项目说明书) is, with 生成 / 更新 and a link to the book in
+ * the knowledge screen; on a XiongBao Work without the wiki that line is not drawn.
  */
 
 /** A folder as the device list reports it, with the mode the machine registered it in (D3). */
@@ -194,6 +199,10 @@ function DeviceProjects({ device }: { device: RegisteredDevice }) {
                   删除
                 </Button>
               </ItemActions>
+              {/* The project's wiki (项目说明书): its own line, drawn only where the wiki exists. */}
+              <ItemFooter className="justify-start empty:hidden">
+                <WikiStatus projectId={project.id} />
+              </ItemFooter>
             </Item>
           ))}
         </ItemGroup>

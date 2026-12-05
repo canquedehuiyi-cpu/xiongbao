@@ -43,6 +43,11 @@ export type AgentResolutionContext = {
    * runtime's own map, which it also runs for itself (`isAskedRun` in copilot.ts).
    */
   holdsTools?: HoldsTools;
+  /**
+   * Only these of the Bot's tools, by name (a project wiki round, `project-wiki/turn-scope.ts`). Like a
+   * subagent, it has no coordination either: no other Bot, no person, no subagent of its own.
+   */
+  toolAllowList?: ReadonlySet<string>;
 };
 
 export class CoworkerUnavailableError extends Error {}
@@ -158,6 +163,9 @@ export function createActorAgentResolver(
     const checkIn = isProactiveInitiator(context?.initiator);
     const runnable = checkIn ? registered.map(onXiongBaoRunner) : registered;
     const granted = deps.loadToolsForActor?.(actor.id, context?.initiator);
+    const allowed = context?.toolAllowList;
+    /** No coordination: a subagent's run, and a run held to an allow-list. */
+    const alone = context?.subagent || allowed !== undefined;
     return resolveRuntimeAgents(
       () => Promise.resolve(runnable),
       deps.model,
@@ -166,10 +174,17 @@ export function createActorAgentResolver(
       /*
        * A subagent is the same Bot for one part of an answer, so it is offered what it works with and not
        * what belongs to the conversation (`SUBAGENT_WITHOUT_TOOLS`): every step it takes resends the
-       * definitions, and the prompt's delivery rules go with the tools they are about.
+       * definitions, and the prompt's delivery rules go with the tools they are about. A run held to an
+       * allow-list is offered only the Bot's tools named on it.
        */
-      context?.subagent && granted
-        ? async (botId) => toolsForSubagent(await granted(botId))
+      granted && alone
+        ? async (botId) => {
+            const held = await granted(botId);
+            const kept = context?.subagent ? toolsForSubagent(held) : held;
+            return allowed
+              ? kept.filter((tool) => allowed.has(tool.name))
+              : kept;
+          }
         : granted,
       deps.signRunForActor?.(actor.id, context?.initiator, context?.depth),
       // A check-in has no computer, so it is not told it has one, nor how to search with its browser.
@@ -177,7 +192,7 @@ export function createActorAgentResolver(
       deps.loadVendors,
       checkIn ? undefined : deps.selectionForActor?.(actor.id),
       deps.agentFetch,
-      context?.subagent
+      alone
         ? undefined
         : deps.handoffForActor?.(actor.id, context?.initiator, context?.depth),
       onlyAgentId,
