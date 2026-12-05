@@ -27,6 +27,8 @@ export type RunnerSocketLike = {
 export type DispatchTarget = { tenantId: string; deviceId: string };
 
 export class DeviceOfflineError extends Error {
+  /** Thrown before any frame is written: the device did nothing, so there is nothing to check. */
+  readonly outcomeUnknown = false;
   constructor(readonly deviceId: string) {
     super(
       `设备 ${deviceId} 现在没有连到服务器。设备端会自己重连，电脑开机并打开设备端后就会恢复。`,
