@@ -7,8 +7,8 @@
     "start": "bun --env-file=../../.env src/index.ts"
   },
   "dependencies": {
-    "@ag-ui/core": "0.0.57",
-    "@ag-ui/encoder": "0.0.57",
+    "@ag-ui/core": "1.0.5",
+    "@ag-ui/encoder": "1.0.5",
     "@langchain/core": "^0.3.66",
     "@langchain/langgraph": "^0.4.9",
     "@langchain/openai": "^0.6.3"
