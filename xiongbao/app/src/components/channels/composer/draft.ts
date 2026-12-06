@@ -75,11 +75,19 @@ export type ComposerDraft = {
   commandIds: string[];
   isEmpty: boolean;
   attachments: Attachment[];
+  /**
+   * 还没上传的文件：新对话（`/channel/new`）上选的、粘贴的、拖进来的附件。那时对话还不存在，上传接口无处可
+   * 传，所以输入框只在本地放着（`Composer` 的 `deferUploads`），由开始对话的流程在建好对话之后上传，再随第一
+   * 条消息发出。和 `attachments` 分开放，因为两者不是一回事：`attachments` 都已经在服务器上，带着行 id；这里
+   * 只有字节。没有这类文件时不带这个字段。
+   */
+  files?: File[];
 };
 
 export function toDraft(
   segments: Segment[],
   attachments: Attachment[] = [],
+  files: readonly File[] = [],
 ): ComposerDraft {
   const agentChips = getChipsByTrigger(segments, AGENT_TRIGGER);
   const crewChips = agentChips.filter((chip) =>
@@ -105,6 +113,7 @@ export function toDraft(
     commandIds: commandChips.map((chip) => chip.value),
     isEmpty: isSegmentsEmpty(segments),
     attachments,
+    ...(files.length > 0 ? { files: [...files] } : {}),
   };
 }
 
@@ -121,7 +130,11 @@ export function canSendDraft(draft: ComposerDraft): boolean {
     return false;
   }
 
-  return draft.attachments.length > 0 || !draft.isEmpty;
+  return (
+    draft.attachments.length > 0 ||
+    (draft.files?.length ?? 0) > 0 ||
+    !draft.isEmpty
+  );
 }
 
 /**

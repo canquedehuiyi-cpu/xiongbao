@@ -1,9 +1,11 @@
+import type { Attachment } from "@copilotkit/react-core/v2";
 import {
   MutationObserver,
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
+import { uploadForFirstMessage } from "@/components/channels/composer/attachments";
 import { stashFirstMessage } from "@/components/channels/transcript-messages";
 import {
   createGroupMutationOptions,
@@ -81,23 +83,36 @@ export async function startGroupWith(input: {
 }
 
 /**
- * Create a conversation, save the model and thinking effort picked for it, then open it with its
- * first message.
+ * Create a conversation, save the model and thinking effort picked for it, upload the files picked
+ * for its first message, then open it with that message.
  *
  * The pick is saved before the conversation opens, because opening it is what sends the first
  * message, and that message must not run on a model or effort other than the one picked. A pick
  * that cannot be saved discards the conversation, which exists only to hold that message, and the
  * save's own error is what the caller sees, so the composer keeps the draft. Pure so the order can
  * be tested.
+ *
+ * 附件同理：上传接口要求对话已经存在，所以排在建对话之后；打开就是发出第一条消息，所以排在打开之前。
+ * 有一个传不上去，就把刚建的对话删掉（服务器上已经传好的那几个随对话一起删），什么都不打开，抛出的错说
+ * 对话没有开始。新对话页照旧把字和附件留在输入框里，可以直接重试。
  */
-export async function startWithModel(input: {
+export async function startWithModel<A = Attachment>(input: {
   /** Null, or both halves null, when everything is the default and nothing needs saving. */
   pick: ConversationModel | null;
   create: () => Promise<{ id: string }>;
   save: (channelId: string, pick: ConversationModel) => Promise<unknown>;
   discard: (channelId: string) => Promise<void>;
-  open: (channelId: string) => Promise<void>;
+  /** 第一条消息要带的文件，还没上传。没有就不上传。 */
+  files?: readonly File[];
+  /** 把这些文件传进刚建好的对话，按原顺序交回传好的附件。有 `files` 时才调。 */
+  upload?: (channelId: string, files: readonly File[]) => Promise<A[]>;
+  open: (channelId: string, attachments: A[]) => Promise<void>;
 }): Promise<void> {
+  const files = input.files ?? [];
+  const { upload } = input;
+  // 先查再建：建好之后才发现没法上传，就已经留下一个空对话了。
+  if (files.length > 0 && !upload)
+    throw new Error("Files were given with nowhere to upload them.");
   const channel = await input.create();
   const { pick } = input;
   if (pick && (pick.model !== null || pick.effort !== null)) {
@@ -108,7 +123,23 @@ export async function startWithModel(input: {
       throw error;
     }
   }
-  await input.open(channel.id);
+  let attachments: A[] = [];
+  if (files.length > 0 && upload) {
+    try {
+      attachments = await upload(channel.id, files);
+    } catch (error) {
+      await input.discard(channel.id).catch(() => undefined);
+      throw new Error(uploadFailed(error));
+    }
+  }
+  await input.open(channel.id, attachments);
+}
+
+/** 附件没传上去时给人看的那句话：先说对话没有开始，再说是哪个文件、为什么。 */
+function uploadFailed(error: unknown): string {
+  const reason =
+    error instanceof Error && error.message.trim() ? error.message : "请重试。";
+  return `附件没能上传，对话没有开始。${reason}`;
 }
 
 /**
@@ -142,9 +173,13 @@ export function useStartChannel() {
     pick?: ConversationModel | null,
     /** The placeholder this was started behind, if any; see the hook's own comment. */
     pendingId?: string,
+    /** 第一条消息带的文件，还没上传（新对话页上先放在本地的附件）。 */
+    files: readonly File[] = [],
   ) =>
     startWithModel({
       pick: pick ?? null,
+      files,
+      upload: uploadForFirstMessage,
       create: async () => {
         const channel = await createChannel.mutateAsync([agentId]);
         queryClient.setQueryData(channelKeys.detail(channel.id), channel);
@@ -154,8 +189,8 @@ export function useStartChannel() {
       discard: async (channelId) => {
         await discardFailedStart.mutateAsync(channelId);
       },
-      open: async (channelId) => {
-        stashFirstMessage(channelId, text);
+      open: async (channelId, attachments) => {
+        stashFirstMessage(channelId, text, attachments);
         if (pendingId !== undefined) {
           // Remembered whether or not they are looking, so coming back to the placeholder opens it.
           settlePendingStart(pendingId, channelId);
@@ -215,12 +250,13 @@ export function useStartChannel() {
       text: string,
       pick?: ConversationModel | null,
       pendingId?: string,
+      files?: readonly File[],
     ) =>
       startWithChosen({
         agentId,
         text,
         record: routeMessage,
-        start: (id, message) => start(id, message, pick, pendingId),
+        start: (id, message) => start(id, message, pick, pendingId, files),
       }),
   };
 }

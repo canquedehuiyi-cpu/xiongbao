@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { Attachment } from "@copilotkit/react-core/v2";
-import { toMessageContent } from "@/components/channels/channel-chat";
+import {
+  firstTurn,
+  toMessageContent,
+} from "@/components/channels/channel-chat";
 import { attachmentUrl } from "@/lib/channels/attachments";
 
 /**
@@ -192,5 +195,39 @@ describe("toMessageContent", () => {
     const [ref] = content as { source: { value: string } }[];
     expect(ref?.source.value).toBe(attachmentUrl("att_url_check"));
     expect(ref?.source.value).toBe("/api/attachments/att_url_check");
+  });
+});
+
+/**
+ * 新对话交过来的第一条消息（`takeFirstMessage`）：对话一打开就显示、就发出。带附件时，显示的那一条和发出去的
+ * 那一条是同一个样子（`toMessageContent`），附件也随它发出，和以后带附件的消息一样。
+ */
+describe("firstTurn", () => {
+  test("a first message with only words is shown and sent as before", () => {
+    const turn = firstTurn({ text: "hello" }, "seed-1");
+    expect(turn.seed).toEqual({ id: "seed-1", role: "user", content: "hello" });
+    expect(turn.text).toBe("hello");
+    expect(turn.attachments).toEqual([]);
+  });
+
+  test("a first message with a screenshot is shown with it and sends it", () => {
+    const image = attachment({
+      id: "local-1",
+      type: "image",
+      metadata: { attachmentId: "att_1", filename: "shot.png" },
+    });
+
+    const turn = firstTurn(
+      { text: "看看这个", attachments: [image] },
+      "seed-2",
+    );
+
+    expect(turn.seed).toEqual({
+      id: "seed-2",
+      role: "user",
+      content: toMessageContent("看看这个", [image]),
+    });
+    expect(turn.text).toBe("看看这个");
+    expect(turn.attachments).toEqual([image]);
   });
 });

@@ -49,6 +49,7 @@ export function ConversationView({
   crews = [],
   commands,
   channelId,
+  deferUploads = false,
   disabled = false,
   onSendHeld,
   pending = false,
@@ -109,6 +110,11 @@ export function ConversationView({
    * first send — which leaves the composer exactly as it behaved before attachments existed.
    */
   channelId?: string;
+  /**
+   * 还没有对话时附件先放在本地，发送时随草稿交出去（`ComposerDraft.files`），等对话建好再上传。原样交给输入框，
+   * 见 `Composer` 的同名属性。只有新对话页的一对一对话用它。
+   */
+  deferUploads?: boolean;
   disabled?: boolean;
   /** Writing is open and sending waits on the caller; forwarded to the composer. */
   onSendHeld?: () => void;
@@ -599,6 +605,7 @@ export function ConversationView({
           crews={crews}
           autoFocus={autoFocus}
           {...(channelId ? { channelId } : {})}
+          {...(deferUploads ? { deferUploads } : {})}
           {...(commands ? { commands } : {})}
           className="relative w-full mt-auto"
           compact
