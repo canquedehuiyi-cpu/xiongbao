@@ -19,6 +19,7 @@ import { classifyAttachment } from "@xiongbao/shared/attachments";
 import { z } from "zod";
 import { currentApprovalContext } from "../approvals/types";
 import { type GrantedTool, REFUSAL_MARKER } from "../plugins/tools";
+import { withUntrustedNotice } from "../untrusted-content";
 import type { StoredAttachment } from "./attachment-parts";
 
 export const READ_ATTACHMENT_TOOL = "read_attachment";
@@ -62,6 +63,9 @@ const parameters = z.object({
     .optional()
     .describe(`这次读多少字，默认 ${DEFAULT_WINDOW}，最多 ${MAX_WINDOW}。`),
 });
+
+/** How the trust notice names where the words came from. */
+const ATTACHMENT_SOURCE = "conversation attachment";
 
 const refused = (why: string) => `${REFUSAL_MARKER} ${why}`;
 
@@ -113,26 +117,39 @@ export function readAttachmentTools(options: {
           );
         const kind = classifyAttachment(attachment.mimeType);
         if (kind !== "text")
-          return JSON.stringify({
-            name: attachment.name,
-            mimeType: attachment.mimeType,
-            note:
-              kind === "image"
-                ? "这是一张图片，这个工具只读文字，从这里看不到图片内容。需要看图时，请本人重新发送这张图片。"
-                : "这个文件不是文字类的，这个工具读不了它的内容。",
-          });
+          return JSON.stringify(
+            withUntrustedNotice(
+              {
+                name: attachment.name,
+                mimeType: attachment.mimeType,
+                note:
+                  kind === "image"
+                    ? "这是一张图片，这个工具只读文字，从这里看不到图片内容。需要看图时，请本人重新发送这张图片。"
+                    : "这个文件不是文字类的，这个工具读不了它的内容。",
+              },
+              ATTACHMENT_SOURCE,
+              ["name"],
+            ),
+          );
         const full = attachment.bytes.toString("utf8");
         const offset = Math.min(parsed.data.offset ?? 0, full.length);
         const limit = Math.min(parsed.data.limit ?? DEFAULT_WINDOW, MAX_WINDOW);
         const { start, end } = windowOf(full, offset, limit);
-        return JSON.stringify({
-          name: attachment.name,
-          mimeType: attachment.mimeType,
-          totalCharacters: full.length,
-          offset: start,
-          text: full.slice(start, end),
-          ...(end < full.length ? { nextOffset: end } : {}),
-        });
+        // Whoever wrote the file is not the person this Bot works for: its words are data.
+        return JSON.stringify(
+          withUntrustedNotice(
+            {
+              name: attachment.name,
+              mimeType: attachment.mimeType,
+              totalCharacters: full.length,
+              offset: start,
+              text: full.slice(start, end),
+              ...(end < full.length ? { nextOffset: end } : {}),
+            },
+            ATTACHMENT_SOURCE,
+            ["name", "text"],
+          ),
+        );
       },
     },
   ];

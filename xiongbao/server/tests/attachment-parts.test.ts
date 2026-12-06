@@ -12,6 +12,10 @@ function loadFrom(
   return async (id: string) => store[id] ?? null;
 }
 
+/** The line a cut text ends with: where it was cut, and how to read the rest. */
+const truncatedNote = (kept: number, id: string) =>
+  `[attachment truncated at ${kept} characters; read the rest with read_attachment, ref "/api/attachments/${id}", offset ${kept}]`;
+
 describe("resolving stored attachment references into model-readable content", () => {
   test("a url-source image part gets inline data, metadata preserved", async () => {
     const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
@@ -102,7 +106,7 @@ describe("resolving stored attachment references into model-readable content", (
         "",
         "a".repeat(MAX_EXTRACTED_CHARACTERS),
         "",
-        `[attachment truncated at ${MAX_EXTRACTED_CHARACTERS} characters]`,
+        truncatedNote(MAX_EXTRACTED_CHARACTERS, "doc2"),
       ].join("\n"),
     );
   });
@@ -175,7 +179,7 @@ describe("resolving stored attachment references into model-readable content", (
         "",
         "a".repeat(MAX_EXTRACTED_CHARACTERS - 1),
         "",
-        `[attachment truncated at ${MAX_EXTRACTED_CHARACTERS - 1} characters]`,
+        truncatedNote(MAX_EXTRACTED_CHARACTERS - 1, "pair1"),
       ].join("\n"),
     );
     // Said directly as well, because it is the property and the line above is one instance of it:
@@ -213,7 +217,7 @@ describe("resolving stored attachment references into model-readable content", (
         "",
         `${"a".repeat(MAX_EXTRACTED_CHARACTERS - 2)}😀`,
         "",
-        `[attachment truncated at ${MAX_EXTRACTED_CHARACTERS} characters]`,
+        truncatedNote(MAX_EXTRACTED_CHARACTERS, "pair2"),
       ].join("\n"),
     );
   });
@@ -466,7 +470,7 @@ describe("what a stored attachment becomes is decided by its bytes, not by the p
         "",
         "c".repeat(MAX_EXTRACTED_CHARACTERS),
         "",
-        `[attachment truncated at ${MAX_EXTRACTED_CHARACTERS} characters]`,
+        truncatedNote(MAX_EXTRACTED_CHARACTERS, "sneak1"),
       ].join("\n"),
     );
   });
