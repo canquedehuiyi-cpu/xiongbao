@@ -29,7 +29,10 @@ import {
   sameFilters,
   withFilters,
 } from "@/components/audit/audit-filters";
-import { AuditTable } from "@/components/audit/audit-table";
+import {
+  type AuditNarrowing,
+  AuditTable,
+} from "@/components/audit/audit-table";
 import { PageEmpty, PageShell } from "@/components/layout/page-shell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -245,18 +248,32 @@ export function AuditPage({
    * server then gave back the whole view: a search showing 2 rows exported 878 (acceptance
    * report v0.2.21, case 16).
    */
-  async function exportCsv(narrowedTo: AuditEvent[] | null) {
+  async function exportCsv(narrowed: AuditNarrowing | null) {
     if (exporting) return;
     setExporting(true);
     setExportError(null);
     setExportCapped(null);
     try {
       let blob: Blob;
-      if (narrowedTo) {
+      if (narrowed) {
+        /*
+         * Taking rows out is on the trail whichever side writes the file: recorded first, and no file
+         * unless the record is kept (the server's own export records itself the same way).
+         */
+        await client("/api/admin/audit-events/exports", {
+          method: "POST",
+          body: {
+            view: search,
+            rows: narrowed.rows.length,
+            search: narrowed.search,
+            facets: narrowed.facets,
+          },
+          fallback: "导出审计记录失败",
+        });
         // As the trail sent them, not as drawn: a skill's title is the page's, not the record's.
         const sent = new Map(loaded.map((event) => [event.id, event]));
         const csv = auditEventsToCsv(
-          narrowedTo.map((event) => sent.get(event.id) ?? event),
+          narrowed.rows.map((event) => sent.get(event.id) ?? event),
         );
         blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
       } else {
@@ -362,7 +379,7 @@ export function AuditPage({
               query={query}
               storedNames={edition !== "personal"}
               {...(ask ? { rowAction: whyFor } : {})}
-              toolbar={({ count, filters, narrowedTo }) => (
+              toolbar={({ count, filters, narrowed }) => (
                 <div className="flex shrink-0 flex-col gap-3 border-border border-b px-4 pb-3">
                   {/*
                    * The saved views are one control with one answer, so they are drawn as a segmented
@@ -455,15 +472,15 @@ export function AuditPage({
                       </Button>
                       <Button
                         disabled={exporting}
-                        onClick={() => exportCsv(narrowedTo)}
+                        onClick={() => exportCsv(narrowed)}
                         size="sm"
                         variant="outline"
                       >
                         <IconDownload />
                         {exporting
                           ? "正在导出…"
-                          : narrowedTo
-                            ? `导出显示的 ${narrowedTo.length} 条`
+                          : narrowed
+                            ? `导出显示的 ${narrowed.rows.length} 条`
                             : "导出 CSV"}
                       </Button>
                     </div>
@@ -472,7 +489,7 @@ export function AuditPage({
                    * The search and the filter buttons look only at the rows loaded so far. Said where
                    * older rows remain, or a search that found nothing among them reads as nothing anywhere.
                    */}
-                  {narrowedTo && events.hasNextPage ? (
+                  {narrowed && events.hasNextPage ? (
                     <p className="text-muted-foreground text-xs">
                       只在已加载的 {rows.length}{" "}
                       条里搜索和筛选，更早的记录不在其中。点表格底部的「更早的记录」可以加载更多。

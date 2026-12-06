@@ -127,11 +127,12 @@ export function AuditTable({
     count: string;
     filters: React.ReactNode;
     /**
-     * The rows the table draws, in its order, when the search or a filter button has narrowed
-     * `events` to fewer of them; `null` while every loaded row is drawn. The export writes these,
-     * so the file holds what the table shows and nothing the search left out.
+     * While the search box or a filter button is on: the rows the table draws, in its order, and
+     * what narrowed them. `null` while neither is. The export writes these rows, so the file holds
+     * what the table shows and nothing the search left out — also when the search happens to match
+     * every loaded row, since older rows it would not match are still to load.
      */
-    narrowedTo: AuditEvent[] | null;
+    narrowed: AuditNarrowing | null;
   }) => React.ReactNode;
 }) {
   const [sorting, setSorting] = useState<SortingState>(INITIAL_SORT);
@@ -161,8 +162,11 @@ export function AuditTable({
     <>
       {toolbar({
         count: countLabel(rows.length, events.length, moreToLoad),
-        narrowedTo:
-          rows.length < events.length ? rows.map((row) => row.original) : null,
+        narrowed: narrowingOf(
+          query,
+          columnFilters,
+          rows.map((row) => row.original),
+        ),
         filters: FACETS.map((facet) => {
           const column = table.getColumn(facet.id);
           const selected = (column?.getFilterValue() as string[]) ?? [];
@@ -351,6 +355,32 @@ function Facet({
  * How many rows the table is showing, for the toolbar. While the server has older events than those
  * loaded, the count names them the newest, so it never reads as the size of the whole trail.
  */
+/** The rows the search box and the filter buttons left in the table, and what they were. */
+export type AuditNarrowing = {
+  rows: AuditEvent[];
+  /** The search box, trimmed; empty when only filter buttons narrow. */
+  search: string;
+  /** Each filter button that is on, by column, with the values ticked. */
+  facets: Record<string, string[]>;
+};
+
+function narrowingOf(
+  query: string,
+  columnFilters: ColumnFiltersState,
+  rows: AuditEvent[],
+): AuditNarrowing | null {
+  const search = query.trim();
+  const facets = Object.fromEntries(
+    columnFilters
+      .filter(
+        (filter) => Array.isArray(filter.value) && filter.value.length > 0,
+      )
+      .map((filter) => [filter.id, (filter.value as unknown[]).map(String)]),
+  );
+  if (!search && Object.keys(facets).length === 0) return null;
+  return { rows, search, facets };
+}
+
 function countLabel(
   shown: number,
   loaded: number,

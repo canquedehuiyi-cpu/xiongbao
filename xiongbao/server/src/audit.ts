@@ -16,6 +16,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
+import { z } from "zod";
 import {
   actorCondition,
   appCondition,
@@ -1758,6 +1759,20 @@ export function auditQueryFromUrl(url: URL): AuditEventQuery {
  */
 export const AUDIT_EXPORT_MAX_ROWS = 5_000;
 export const AUDIT_EXPORT_PAGE_SIZE = 500;
+
+/**
+ * What the Audit page sends when it writes a narrowed export itself (`POST
+ * /api/admin/audit-events/exports`): the view's query string as the table asked it, how many rows the
+ * file holds, and what narrowed them on the page — the search box and the filter buttons.
+ */
+export const NARROWED_EXPORT = z.object({
+  view: z.string().max(4_000),
+  rows: z.number().int().min(0).max(AUDIT_EXPORT_MAX_ROWS),
+  search: z.string().max(500).optional(),
+  facets: z
+    .record(z.string().max(40), z.array(z.string().max(500)).max(500))
+    .optional(),
+});
 
 export {
   AUDIT_EXPORT_COLUMNS,
