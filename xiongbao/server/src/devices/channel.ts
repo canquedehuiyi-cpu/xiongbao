@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
 import {
   actionFingerprint,
@@ -45,6 +46,27 @@ export class DeviceActionError extends Error {
     super(message);
     this.name = "DeviceActionError";
   }
+}
+
+/**
+ * A lost read, as its caller hears it.
+ *
+ * The queue concludes a read whose answer never came as failed, because it changed nothing on the
+ * machine: the device is not paused and the read is in no list to check. Passed on unchanged, the
+ * device's own "outcome unknown" would still tell the caller to have it reviewed. Said instead as a
+ * failure the caller can simply try again.
+ */
+function settledRead(action: string, error: unknown): unknown {
+  if (
+    !changesNothing(action) ||
+    !(error instanceof DeviceActionError) ||
+    !error.outcomeUnknown
+  )
+    return error;
+  return new DeviceActionError(
+    `${error.message} 这是只读操作，设备上没有改动，可以重新读取。`,
+    false,
+  );
 }
 
 export type DeviceChannel = {
@@ -471,13 +493,24 @@ export function createDeviceChannel(options?: {
           return previous.result as Promise<T>;
         }
         const result = queue
-          ? queue.executeOnce<T>(
-              target,
-              { key, action, payload },
-              () =>
-                sendDirect<T>(target, action, payload, timeoutMs, key, caller),
-              timeoutMs,
-            )
+          ? queue
+              .executeOnce<T>(
+                target,
+                { key, action, payload },
+                () =>
+                  sendDirect<T>(
+                    target,
+                    action,
+                    payload,
+                    timeoutMs,
+                    key,
+                    caller,
+                  ),
+                timeoutMs,
+              )
+              .catch((error: unknown) => {
+                throw settledRead(action, error);
+              })
           : sendDirect<T>(target, action, payload, timeoutMs, key, caller);
         if (!queue) actions.set(identity, { fingerprint, result });
         return result;
