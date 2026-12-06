@@ -67,6 +67,49 @@ test("a browser screenshot lost mid-action is a failed read, and the device is n
   });
 });
 
+test("the caller of a lost read hears a retryable failure, not a review it cannot do", async () => {
+  const { target, channel, connectionId } = silentMachine();
+  const pending = channel.dispatch(
+    target,
+    "files.read",
+    { path: "a.txt" },
+    undefined,
+    "r-c",
+  );
+  await poll(
+    async () => (await queue.receipt(target, "r-c"))?.state === "running",
+  );
+  channel.detach(connectionId);
+  const error = await pending.then(
+    () => null,
+    (reason: unknown) =>
+      reason as { outcomeUnknown?: boolean; message?: string },
+  );
+  // Read by the computer routes: `outcomeUnknown` would answer `needsReview` for a row no list shows.
+  expect(error?.outcomeUnknown).toBe(false);
+  expect(error?.message).toContain("只读");
+});
+
+test("the caller of a lost write still hears that its outcome is unknown", async () => {
+  const { target, channel, connectionId } = silentMachine();
+  const pending = channel.dispatch(
+    target,
+    "files.write",
+    { path: "a.txt", content: "x" },
+    undefined,
+    "w-c",
+  );
+  await poll(
+    async () => (await queue.receipt(target, "w-c"))?.state === "running",
+  );
+  channel.detach(connectionId);
+  const error = await pending.then(
+    () => null,
+    (reason: unknown) => reason as { outcomeUnknown?: boolean },
+  );
+  expect(error?.outcomeUnknown).toBe(true);
+});
+
 test("a file read that failed in a way nobody classified does not pause the device", async () => {
   const target = freshTarget();
   await expect(
