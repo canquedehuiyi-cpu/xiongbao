@@ -20,6 +20,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { GONE_BOT } from "@/lib/agents/bot-names";
 import { type AuditOutcome, outcomeOf } from "@/lib/audit/outcome";
 import { silenceOf } from "@/lib/audit/silence";
 import { productName, shortName } from "@/lib/brand";
@@ -459,7 +460,15 @@ export function botIdOf(event: AuditEvent): string | null {
 
 export function botText(event: AuditEvent, nameFor: NameFor): string {
   const bot = botIdOf(event);
-  return bot ? nameFor(bot) : "";
+  if (!bot) return "";
+  const named = nameFor(bot);
+  // A Team Bot unpublished goes back to its owner, private, out of an administrator's roster; its
+  // publication rows carry the name it had.
+  return named === GONE_BOT &&
+    event.eventType.startsWith("team_bot.") &&
+    typeof event.payload?.name === "string"
+    ? event.payload.name
+    : named;
 }
 
 /**
@@ -999,7 +1008,7 @@ export function BotCell({
   const bot = botIdOf(event);
   // The name and nothing else, a tooltip included: a person never reads a Bot's id. The CSV keeps it.
   return bot ? (
-    <span className="text-muted-foreground">{nameFor(bot)}</span>
+    <span className="text-muted-foreground">{botText(event, nameFor)}</span>
   ) : (
     <span className="text-muted-foreground">-</span>
   );

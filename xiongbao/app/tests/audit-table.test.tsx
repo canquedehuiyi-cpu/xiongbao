@@ -12,12 +12,14 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import {
   type AuditEvent,
+  BotCell,
   botText,
   decisionText,
   subjectText,
   whatText,
 } from "@/components/audit/audit-cells";
 import { AuditPage } from "@/components/manage/audit-page";
+import { GONE_BOT } from "@/lib/agents/bot-names";
 import { agentKeys } from "@/lib/agents/queries";
 import { seedAuditPage } from "./seed-audit-page";
 
@@ -194,6 +196,14 @@ test("a Team Bot publication says who it reaches, and a change of audience says 
   expect(whatText(unpublished)).toBe("取消发布团队 Bot");
   expect(subjectText(unpublished)).toBe("");
   expect(decisionText(unpublished)).toBe("已取消发布，队友不能再用");
+  // Unpublished, a private Bot goes back to its owner, out of the administrator's roster: the row
+  // still names it, by the name it had.
+  expect(botText(unpublished, () => GONE_BOT)).toBe("Release Helper");
+  expect(botText(unpublished, () => "发布助手")).toBe("发布助手");
+  expect(
+    render(<BotCell event={unpublished} nameFor={() => GONE_BOT} />).container
+      .textContent,
+  ).toBe("Release Helper");
 });
 
 test("the Outcome button narrows the rows to the outcomes ticked", async () => {
