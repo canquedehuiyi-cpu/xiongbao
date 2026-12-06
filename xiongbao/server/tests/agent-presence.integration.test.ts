@@ -273,6 +273,35 @@ describe("GET /api/agents/presence", () => {
     );
   });
 
+  test("在跟的活两轮之间不算忙碌，有一轮在跑时才算", async () => {
+    const owner = await person();
+    const following = await coworker(owner, "熊宝小跟班");
+    // 在跟的卡（当作一件活来跟）在看板上一直是 running，上一轮已经结束，此刻没有一轮挂在它上面。
+    await runAsTenant(owner.id, () =>
+      database.insert(tasks).values({
+        title: "核对百度网盘里的文件",
+        executorAgentId: following,
+        source: "chat",
+        status: "running",
+        tracked: true,
+      }),
+    );
+    expect(await presenceOf(owner, [following])).toEqual([
+      { agentId: following, status: "resting", doing: null },
+    ]);
+
+    // 下一轮开始，挂在这张卡上：这时才是在忙，写的是这件活。
+    await runAsTenant(owner.id, () =>
+      database
+        .update(tasks)
+        .set({ activeRunRef: `${suite}-round-2` })
+        .where(eq(tasks.executorAgentId, following)),
+    );
+    expect(await presenceOf(owner, [following])).toEqual([
+      { agentId: following, status: "working", doing: "核对百度网盘里的文件" },
+    ]);
+  });
+
   test("看不到的员工、不存在的 id 不返回；别的租户里的任务不算", async () => {
     const owner = await person();
     const stranger = await person();
