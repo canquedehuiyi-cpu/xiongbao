@@ -25,6 +25,7 @@ import { type DueRefusal, readDueTime } from "./due-time";
 import { appendTaskEvent, type TaskEventActor } from "./events";
 import { failureHandoffOf, renderFailureHandoff } from "./failure-handoff";
 import { type DeliverableRef, isDeliverableRef } from "./projector";
+import { roundOnCard, turnInFlight } from "./turn-cards";
 
 /**
  * The delivery loop's followed cards (spec 2026-11-15-delivery-loop §1-§3): the one module that
@@ -1118,6 +1119,7 @@ export function createDelivery(database: Database): Delivery {
               status: tasks.status,
               channelRef: tasks.channelRef,
               executorAgentId: tasks.executorAgentId,
+              runRef: tasks.runRef,
             })
             .from(tasks)
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)))
@@ -1128,11 +1130,26 @@ export function createDelivery(database: Database): Delivery {
           if (!card.executorAgentId)
             return { ok: false, why: "no_coworker" } as const;
           const threadRef = await threadOfCard(transaction, tenantId, card);
+          /*
+           * Followed while the turn that opened it is still answering: that round is the card's now,
+           * as it is when the coworker calls `accept_task` mid-turn. The card names it, so the coworker
+           * reads busy until it ends (`presence.ts` counts a followed card only while a round is on
+           * it), and the runner writes its end here and clears it (`roundOnCard`). Registered under the
+           * row lock: a turn ending meanwhile waits on it in `runEnded` and then finds the card followed.
+           * A turn running in another process cannot be told, so it is not named, rather than named for
+           * ever.
+           */
+          const live =
+            card.runRef !== null && turnInFlight(card.runRef)
+              ? card.runRef
+              : null;
+          if (live) roundOnCard(live, tenantId, taskId);
           await transaction
             .update(tasks)
             .set({
               tracked: true,
               threadRef,
+              ...(live ? { activeRunRef: live } : {}),
               /*
                * 派出 · 待接下: nothing has been handed in under the three steps yet, so a card an earlier
                * turn left in 查收结果 is work waiting to be taken on. One waiting on the person stays so.
