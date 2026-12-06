@@ -592,6 +592,7 @@ tests/tasks-workbench-inflight.test.tsx
 tests/tasks-workbench-mutations.test.tsx
 tests/tasks-workbench-navigation.test.tsx
 tests/team-account-description.test.ts
+tests/team-bots-publish-enter.test.tsx
 tests/team-settings.test.tsx
 tests/terminal-block.test.tsx
 tests/test-printing.test.tsx
