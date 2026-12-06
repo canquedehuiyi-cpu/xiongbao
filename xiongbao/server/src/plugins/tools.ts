@@ -387,7 +387,7 @@ export async function grantedTools(options: {
 /**
  * What a Bot is told about a call that did not come back with an answer: a refusal, or a failure.
  */
-function failedCall(error: unknown): string {
+export function failedCall(error: unknown): string {
   if (
     error instanceof PluginRefusedError ||
     error instanceof ApprovalRefusedError

@@ -1,7 +1,10 @@
+import { type ApprovalGate, currentApprovalContext } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
+import { HeadlessToolSuspension } from "../computer/headless-tools";
 import type { Database } from "../db/client";
 import { toolNameFor } from "../plugins/store";
 import {
+  failedCall,
   type GrantedTool,
   parametersFor,
   vendorAnswer,
@@ -25,6 +28,10 @@ import { callTool, holdsSkillWithAssets, listTools } from "./read-tool";
  * 读」对得上，工具权限里关掉 `skills/<工具名>` 的规则照旧生效（`index.ts` 的 `loadToolsForActor` 按 ref 滤）。已经被
  * 明确授予的那一个（在 `already` 里）不再给第二份：明确授予的走插件商店，带它的审批与审计。
  *
+ * 审批闸门也和明确授予时同一道（Codex 审 #53）：插件商店的 `callTool` 在调用前问 `approvalGate`，本人或团队给
+ * `skills/read_skill_asset` 设的「先问」规则在那里生效；这里用同样的 toolRef、effect（读）与 scope（ref 的第一段
+ * `skills`）问它，被拒就不读，已经决定过的照旧重放，读完把结果交回闸门。
+ *
  * 不排在 `search_tools` 后面（没有 `searchable`）：正文点名叫它用，排在检索后面它就得先搜一次；两个定义很小，而且只有
  * 持有带附件技能的员工才带着。
  */
@@ -38,6 +45,8 @@ export async function skillAssetToolsFor(deps: {
   initiator?: AuditInitiator;
   /** 这一轮已经有的工具（明确授予的应用工具）：其中已有的那个不再给。 */
   already: readonly { ref: string }[];
+  /** 插件商店调用前问的那道审批闸门；没有（测试、没开审批的部署）就不问。 */
+  approvalGate?: ApprovalGate;
 }): Promise<GrantedTool[]> {
   const have = new Set(deps.already.map((tool) => tool.ref));
   const missing = SKILL_ASSET_TOOL_NAMES.filter(
@@ -69,18 +78,48 @@ export async function skillAssetToolsFor(deps: {
         parameters: parametersFor(
           (tool.inputSchema ?? {}) as Record<string, unknown>,
         ),
-        execute: async (args: unknown) =>
-          vendorAnswer(
-            await callTool(
+        execute: async (args: unknown) => {
+          // 和插件商店的调用一样：不是对象的就不是一组参数，交给工具自己说。
+          const callArgs =
+            args && typeof args === "object" && !Array.isArray(args)
+              ? (args as Record<string, unknown>)
+              : {};
+          try {
+            const approval = await deps.approvalGate?.({
+              actorId: deps.actorId,
+              botId: deps.botId,
+              toolRef: ref,
+              effect: "read",
+              scope: SERVER,
+              args: callArgs,
+              target: {
+                serverId: SERVER,
+                toolName: tool.name,
+                url: `builtin://${SERVER}`,
+                effect: "read",
+              },
+              continuation: currentApprovalContext(),
+            });
+            if (approval && "replay" in approval)
+              return vendorAnswer(
+                approval.replay as { text: string; isError: boolean },
+              );
+            const result = await callTool(
               {
                 url: `builtin://${SERVER}`,
                 botId: deps.botId,
                 actorId: deps.actorId,
               },
               tool.name,
-              args,
-            ),
-          ),
+              callArgs,
+            );
+            await approval?.complete(result);
+            return vendorAnswer(result);
+          } catch (error) {
+            if (error instanceof HeadlessToolSuspension) throw error;
+            return failedCall(error);
+          }
+        },
       };
     });
 }

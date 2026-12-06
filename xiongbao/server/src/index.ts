@@ -2820,7 +2820,7 @@ await startupLifecycle.run(async (startup) => {
   /**
    * 授予这位员工的应用工具，加上读技能附件的两个工具：持有带附件的技能就自动给，不必管理员单独授予，也不写进授予表
    * （`skills/asset-offer.ts`，v0.2.21 验收第 07 条）。已经明确授予的那个不再给第二份；每次调用照旧复查这位员工持有它
-   * 点名的那条技能（`skills/read-tool.ts`）。
+   * 点名的那条技能（`skills/read-tool.ts`），调用前和明确授予时一样先过审批闸门。
    */
   const withSkillAssetTools = async (
     apps: GrantedTool[],
@@ -2835,6 +2835,8 @@ await startupLifecycle.run(async (startup) => {
       actorId,
       initiator,
       already: apps,
+      // 和明确授予时插件商店问的同一道闸门：给这两个工具设的「先问」规则照样生效。
+      approvalGate: approvalService.gate,
     })),
   ];
   /**

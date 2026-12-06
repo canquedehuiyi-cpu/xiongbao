@@ -1,6 +1,11 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import {
+  type ApprovalCandidate,
+  type ApprovalGate,
+  ApprovalRefusedError,
+} from "../src/approvals/types";
 import { createDatabase } from "../src/db/client";
 import {
   agents as agentTable,
@@ -89,9 +94,19 @@ const holdSkill = (agentId: string, ref: string) =>
   );
 
 /** What a run of this employee is given on top of the tools it was granted (`already`). */
-const offered = (botId: string, already: readonly { ref: string }[] = []) =>
+const offered = (
+  botId: string,
+  already: readonly { ref: string }[] = [],
+  approvalGate?: ApprovalGate,
+) =>
   inCatalogue(() =>
-    skillAssetToolsFor({ database, botId, actorId: "someone", already }),
+    skillAssetToolsFor({
+      database,
+      botId,
+      actorId: "someone",
+      already,
+      ...(approvalGate ? { approvalGate } : {}),
+    }),
   );
 
 afterEach(async () => {
@@ -193,5 +208,63 @@ describe("an employee holding no skill with attachments is given neither", () =>
 
   test("holding no skill at all", async () => {
     expect(await offered(plainHolder)).toHaveLength(0);
+  });
+});
+
+/**
+ * Codex 审 #53：明确授予的这两个工具走插件商店的 `callTool`，那里先过审批闸门，本人或团队给 `skills/read_skill_asset`
+ * 设的「先问」规则会生效；自动给的那份原来直接调用，绕过了它。现在同一道闸门，同样的 toolRef、effect 与 scope。
+ */
+describe("the given tools ask the approval gate first, as an explicit grant does", () => {
+  const readTemplate = async (gate: ApprovalGate) => {
+    await holdSkill(holder, withAssets);
+    const tools = await offered(holder, [], gate);
+    const read = tools.find((tool) => tool.ref === "skills/read_skill_asset");
+    return inCatalogue(async () =>
+      String(
+        await read?.execute({
+          skillId: withAssets,
+          path: "assets/template.html",
+        }),
+      ),
+    );
+  };
+
+  test("the gate is asked with the ref, effect and scope an explicit grant is asked with", async () => {
+    const asked: ApprovalCandidate[] = [];
+    const completed: unknown[] = [];
+    const answer = await readTemplate(async (candidate) => {
+      asked.push(candidate);
+      return { complete: async (result) => void completed.push(result) };
+    });
+    expect(answer).toContain("TEMPLATE-7731");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject({
+      actorId: "someone",
+      botId: holder,
+      toolRef: "skills/read_skill_asset",
+      effect: "read",
+      scope: "skills",
+      args: { skillId: withAssets, path: "assets/template.html" },
+    });
+    expect(completed).toHaveLength(1);
+    expect(String(JSON.stringify(completed[0]))).toContain("TEMPLATE-7731");
+  });
+
+  test("a refusal at the gate reads nothing and says why", async () => {
+    const answer = await readTemplate(async () => {
+      throw new ApprovalRefusedError("本人设了先问，这次没有批准。");
+    });
+    expect(answer).not.toContain("TEMPLATE-7731");
+    expect(answer).toContain("本人设了先问，这次没有批准。");
+  });
+
+  test("an answer already decided is replayed without reading again", async () => {
+    const answer = await readTemplate(async () => ({
+      replay: { text: "REPLAYED-4410", isError: false },
+      complete: async () => {},
+    }));
+    expect(answer).toContain("REPLAYED-4410");
+    expect(answer).not.toContain("TEMPLATE-7731");
   });
 });
