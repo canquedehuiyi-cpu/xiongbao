@@ -229,8 +229,21 @@ export type ComposerProps = {
    * offer. That is the right answer rather than a degraded one for a screen with nowhere to put an
    * upload: the compose screen creates its channel on send, so a file staged there would belong to
    * a channel that does not exist yet.
+   *
+   * `deferUploads` below is the one exception, and it has to be asked for.
    */
   channelId?: string;
+  /**
+   * 还没有对话、但这一屏会在发送时建好对话：附件先放在本地，等对话建好再上传。
+   *
+   * 只对没有 `channelId` 的输入框起作用，也只给明确要它的页面用：新对话页（`/channel/new`）的一对一对话。
+   * 打开时，`+`、粘贴、拖放三个入口都能用，照样过 `screenPickedFiles` 的筛选（类型、大小、条数），附件条上
+   * 用本地预览（object URL）画出来、能移除，但什么都不上传。发送时这些 `File` 随草稿交出去
+   * （`ComposerDraft.files`），由开始对话的流程在建好对话之后上传（`lib/channels/start.ts`）。
+   *
+   * 不给（或者已经有 `channelId`）时一切照旧：没有对话就没有附件入口。
+   */
+  deferUploads?: boolean;
   /**
    * There is a run on the wire for Stop to reach.
    *
@@ -323,7 +336,12 @@ export type ComposerProps = {
  * looks at the button. See `tooManyStaged` for how a strip gets over the cap at all.
  */
 function overCap(draft: ComposerDraft): boolean {
-  return draft.attachments.length > MAX_ATTACHMENTS_PER_MESSAGE;
+  return stagedTotal(draft) > MAX_ATTACHMENTS_PER_MESSAGE;
+}
+
+/** 一条草稿带的附件数：传好的，加上本地放着、等对话建好再传的（`deferUploads`）。 */
+function stagedTotal(draft: ComposerDraft): number {
+  return draft.attachments.length + (draft.files?.length ?? 0);
 }
 
 /** What the person is told when Send is held shut by the cap, and what to do about it. */
@@ -405,6 +423,7 @@ export function Composer({
   pending = false,
   autoFocus = false,
   channelId,
+  deferUploads = false,
   stoppable,
   initialValue,
   droppedAttachments,
@@ -662,6 +681,61 @@ export function Composer({
   }, [channelId, restored]);
 
   /**
+   * 附件先放在本地、等对话建好再上传（见 `deferUploads`）。只在还没有对话时成立：有了 `channelId` 就照常
+   * 当场上传。
+   */
+  const deferring = deferUploads && !channelId;
+
+  /**
+   * 本地放着、还没上传的文件，按放进来的顺序。图片带一个本地预览地址（object URL），用完要收回：移除时、
+   * 发出去时、离开这一屏时。
+   */
+  const [deferred, setDeferred] = useState<readonly DeferredFile[]>([]);
+  /**
+   * 同一份，作为准数：放进来、取下都先改它，再照它写 state。同一拍里的第二次改动读到的是第一次改过的，
+   * 卸载时的清理（只看得到挂载那一刻的闭包）也从这里读到最后的样子。
+   */
+  const deferredRef = useRef<readonly DeferredFile[]>([]);
+  useEffect(
+    () => () => {
+      for (const entry of deferredRef.current) releasePreview(entry);
+      deferredRef.current = [];
+    },
+    [],
+  );
+
+  const addDeferred = useCallback((files: readonly File[]) => {
+    deferredRef.current = [
+      ...deferredRef.current,
+      ...files.map((file) => ({
+        id: newId(),
+        file,
+        // 只有图片要预览；别的文件画成文件卡，用不着地址。
+        previewUrl:
+          classifyAttachment(file.type) === "image"
+            ? URL.createObjectURL(file)
+            : undefined,
+      })),
+    ];
+    setDeferred(deferredRef.current);
+  }, []);
+
+  /** 取下本地放着的一个文件，收回它的预览。不是本地放着的 id 就什么都不做，返回 false。 */
+  const removeDeferred = useCallback((id: string) => {
+    const entry = deferredRef.current.find((candidate) => candidate.id === id);
+    if (!entry) return false;
+    releasePreview(entry);
+    deferredRef.current = deferredRef.current.filter(
+      (candidate) => candidate.id !== id,
+    );
+    setDeferred(deferredRef.current);
+    return true;
+  }, []);
+
+  /** 附件入口开着：有对话可传，或者这一屏要先放在本地。 */
+  const attachmentsOn = attachmentsEnabled || deferring;
+
+  /**
    * THERE IS A CHANNEL TO UPLOAD TO **AND** THIS CONVERSATION CAN STILL TAKE A MESSAGE.
    *
    * `disabled` used to gate sending and nothing else, so every one of the three doors — the drop,
@@ -673,7 +747,7 @@ export function Composer({
    * Every door reads this rather than `attachmentsEnabled`, and `stageFiles` re-asks it besides:
    * `onImagePaste` is PromptArea's call and not ours, so the choke point has to answer for itself.
    */
-  const canAttach = attachmentsEnabled && !disabled;
+  const canAttach = attachmentsOn && !disabled;
 
   /**
    * THE ATTACHMENTS A SEND IN FLIGHT IS ALREADY CARRYING, HIDDEN FOR THE LENGTH OF THE RUN.
@@ -708,6 +782,15 @@ export function Composer({
   const staged = useMemo(
     () => attachments.filter((attachment) => !sending.includes(attachment.id)),
     [attachments, sending],
+  );
+  /** 本地放着的文件，同样减去正随一次发送出去的那些（见 `sending`）。 */
+  const stagedDeferred = useMemo(
+    () => deferred.filter((entry) => !sending.includes(entry.id)),
+    [deferred, sending],
+  );
+  const stagedFiles = useMemo(
+    () => stagedDeferred.map((entry) => entry.file),
+    [stagedDeferred],
   );
 
   /*
@@ -748,8 +831,10 @@ export function Composer({
   const discardAttachment = useCallback(
     // Unconditional: the person asked for the chip to be gone, and nothing here is allowed to make
     // that wait on a round trip.
-    (id: string) => removeAttachment(id),
-    [removeAttachment],
+    (id: string) => {
+      if (!removeDeferred(id)) removeAttachment(id);
+    },
+    [removeAttachment, removeDeferred],
   );
 
   /**
@@ -836,7 +921,7 @@ export function Composer({
    */
   useEffect(() => {
     if (staging.current === 0) {
-      stagedCount.current = staged.length;
+      stagedCount.current = staged.length + stagedDeferred.length;
     }
   });
 
@@ -877,6 +962,12 @@ export function Composer({
       if (screened.accepted.length === 0) {
         return;
       }
+      if (deferring) {
+        // 还没有对话：放在本地，等对话建好再上传（`deferUploads`）。筛选和计数和当场上传的一样。
+        stagedCount.current += screened.accepted.length;
+        addDeferred(screened.accepted);
+        return;
+      }
       // Both bumps happen BEFORE the await, so a second gesture in this same tick screens against
       // a number that already includes these.
       stagedCount.current += screened.accepted.length;
@@ -887,7 +978,7 @@ export function Composer({
         staging.current -= screened.accepted.length;
       }
     },
-    [disabled, processFiles, queuedAttachmentCount],
+    [addDeferred, deferring, disabled, processFiles, queuedAttachmentCount],
   );
 
   /**
@@ -1076,6 +1167,11 @@ export function Composer({
     }
   }, []);
 
+  /** 先放在本地时的 `dragover`：认领这次拖放，`drop` 才会落到这里而不是浏览器手里。 */
+  const acceptDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+  }, []);
+
   const refuseDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
       // FIRST, AND UNCONDITIONALLY. Everything below this line is the explanation; this line is
@@ -1178,8 +1274,22 @@ export function Composer({
           url: attachment.source.value,
           alt: attachment.filename,
           loading: attachment.status === "uploading",
-        })),
-    [staged],
+        }))
+        .concat(
+          stagedDeferred.flatMap((entry) =>
+            entry.previewUrl === undefined
+              ? []
+              : [
+                  {
+                    id: entry.id,
+                    url: entry.previewUrl,
+                    alt: entry.file.name,
+                    loading: false,
+                  },
+                ],
+          ),
+        ),
+    [staged, stagedDeferred],
   );
 
   /**
@@ -1226,8 +1336,20 @@ export function Composer({
             attachment.status !== "uploading" &&
             attachment.size !== undefined &&
             mayBeTruncatedForModel(attachment.size),
-        })),
-    [staged],
+        }))
+        .concat(
+          // 本地放着、不是图片的文件。还没经过服务器，类型只有浏览器的说法，和上传中的附件一样按它画。
+          stagedDeferred
+            .filter((entry) => entry.previewUrl === undefined)
+            .map((entry) => ({
+              id: entry.id,
+              name: entry.file.name,
+              size: entry.file.size,
+              loading: false,
+              mayTruncate: mayBeTruncatedForModel(entry.file.size),
+            })),
+        ),
+    [staged, stagedDeferred],
   );
 
   const isBusy = pending || isSubmitting;
@@ -1235,7 +1357,10 @@ export function Composer({
     () => buildTriggers({ agents, commands, crews }),
     [agents, commands, crews],
   );
-  const draft = useMemo(() => toDraft(value, staged), [staged, value]);
+  const draft = useMemo(
+    () => toDraft(value, staged, stagedFiles),
+    [stagedFiles, staged, value],
+  );
 
   /**
    * MORE FILES ON THIS STRIP THAN ONE MESSAGE MAY CARRY — a state the screening is supposed to make
@@ -1417,7 +1542,7 @@ export function Composer({
       // `overCap` is asked here as well as at the button, and not only there: Enter reaches this
       // function through prompt-area's own `onSubmit`, which has never looked at `canSend`. A gate
       // drawn on the button alone would refuse the press and accept the keystroke.
-      const submitted = toDraft(segments, staged);
+      const submitted = toDraft(segments, staged, stagedFiles);
       if (
         !canSendDraft(submitted) ||
         overCap(submitted) ||
@@ -1446,7 +1571,9 @@ export function Composer({
        * typed while it worked — the exact thing this exists to allow.
        */
       if (isBusy) {
-        if (!onQueue) {
+        // 本地放着的文件进不了队列：排队的消息只认已经上传的附件。这样的输入框（新对话页）本来也不给
+        // `onQueue`，这一句只是不让文件在别处被悄悄丢掉。
+        if (!onQueue || submitted.files) {
           return;
         }
         setValue([]);
@@ -1486,7 +1613,10 @@ export function Composer({
       // The strip is cleared optimistically too, but by hiding rather than by consuming: these
       // ids leave the composer now, so nothing on screen can send them a second time, and the
       // `finally` below is what decides whether they come back.
-      const riding = submitted.attachments.map((attachment) => attachment.id);
+      const riding = [
+        ...submitted.attachments.map((attachment) => attachment.id),
+        ...stagedDeferred.map((entry) => entry.id),
+      ];
       setSending(riding);
       try {
         await onSubmit(submitted);
@@ -1499,7 +1629,8 @@ export function Composer({
         // attachments that have just been sent.
         releaseStagedRows(submitted.attachments);
         for (const id of riding) {
-          removeAttachment(id);
+          // 本地放着的交给自己那份（顺带收回预览），其余的交给钩子。
+          if (!removeDeferred(id)) removeAttachment(id);
         }
       } catch {
         /*
@@ -1565,7 +1696,10 @@ export function Composer({
       onSubmit,
       releaseStagedRows,
       removeAttachment,
+      removeDeferred,
       staged,
+      stagedDeferred,
+      stagedFiles,
     ],
   );
 
@@ -1673,7 +1807,9 @@ export function Composer({
     </span>
   ) : null;
   const callAction =
-    draft.isEmpty && draft.attachments.length === 0 ? voiceCall : undefined;
+    draft.isEmpty && draft.attachments.length === 0 && !draft.files
+      ? voiceCall
+      : undefined;
   const actionClassName = cn(
     "rounded-full p-0",
     compact ? "size-8 self-end" : "size-7",
@@ -1746,7 +1882,9 @@ export function Composer({
   const dropZone = canAttach
     ? {
         onDragLeave: handleDragLeave,
-        onDragOver: handleDragOver,
+        // 先放在本地时钩子没有配置，它的 `handleDragOver` 一见没开就直接返回、不认领这次拖放，浏览器就会
+        // 拿走文件。所以这里自己认领。
+        onDragOver: deferring ? acceptDragOver : handleDragOver,
         onDrop: handleDrop,
       }
     : {
@@ -1756,7 +1894,8 @@ export function Composer({
 
   /**
    * Rendered only with a channel behind it: without one there is nothing to upload to, and a file
-   * dialog that leads nowhere is worse than no button.
+   * dialog that leads nowhere is worse than no button. （`deferUploads` 的输入框例外：选的文件先放在本地，
+   * 对话建好再传，所以这个对话框有地方可去。）
    *
    * `FILE_PICKER_ACCEPT` RATHER THAN `attachmentsConfig?.accept`, WHICH THESE TWO NO LONGER SHARE.
    * The config's `accept` is a GATE the SDK enforces on every file we hand it, and it is a wildcard
@@ -1766,7 +1905,7 @@ export function Composer({
    * string on both meant the honest widening of the gate would have widened the hint to "any file",
    * which helps nobody. Two names, two jobs.
    */
-  const filePicker = attachmentsEnabled ? (
+  const filePicker = attachmentsOn ? (
     <input
       accept={FILE_PICKER_ACCEPT}
       className="sr-only"
@@ -1795,7 +1934,7 @@ export function Composer({
    */
   const tooManyStagedNotice = tooManyStaged ? (
     <p className="pb-2 text-sm text-muted-foreground" role="status">
-      {tooManyStagedReason(draft.attachments.length)}
+      {tooManyStagedReason(stagedTotal(draft))}
     </p>
   ) : null;
 
@@ -1876,7 +2015,7 @@ export function Composer({
             </div>
             <div className="mt-2 flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1">
-                {attachmentsEnabled ? (
+                {attachmentsOn ? (
                   <Button
                     aria-label="添加附件"
                     data-slot="composer-attach"
@@ -1974,7 +2113,7 @@ export function Composer({
           </div>
 
           <div className="flex items-center justify-between">
-            {attachmentsEnabled ? (
+            {attachmentsOn ? (
               <Button
                 aria-label="添加附件"
                 className="size-7 rounded-full p-0"
@@ -2054,4 +2193,17 @@ function withMediaTypeOnly(file: File): File {
     lastModified: file.lastModified,
     type: mediaType,
   });
+}
+
+/** 本地放着、等对话建好再上传的一个文件（`deferUploads`）。 */
+type DeferredFile = {
+  id: string;
+  file: File;
+  /** 图片的本地预览地址（object URL）；别的文件没有。 */
+  previewUrl: string | undefined;
+};
+
+/** 收回一个本地文件的预览地址。不收回，那份字节就一直占着内存，直到整页关掉。 */
+function releasePreview(entry: DeferredFile): void {
+  if (entry.previewUrl !== undefined) URL.revokeObjectURL(entry.previewUrl);
 }
