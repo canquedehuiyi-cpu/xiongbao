@@ -1,9 +1,22 @@
-import { actionFingerprint } from "../../../shared/runner-actions";
+import {
+  actionFingerprint,
+  changesNothing,
+  READ_ONLY_RUNNER_ACTIONS,
+} from "../../../shared/runner-actions";
 
 export { actionFingerprint } from "../../../shared/runner-actions";
 
 import { randomUUID } from "node:crypto";
-import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
@@ -17,6 +30,18 @@ const LEASE_MS = 120_000;
 const UNKNOWN = "outcome_unknown";
 /** A concluded action the device answered as failed, or that never reached it: nothing to check. */
 const FAILED = "failed";
+
+/**
+ * What an action whose answer was lost is concluded as.
+ *
+ * Unknown, which pauses the device for its owner to check, unless the action changes nothing on the
+ * machine (`READ_ONLY_RUNNER_ACTIONS`): a screenshot or a file read that never answered left nothing
+ * half-done, so it is a failure the Bot may ask again (v0.2.21 验收用例 37、47、52).
+ */
+const lostOutcome = (action: string) =>
+  changesNothing(action) ? FAILED : UNKNOWN;
+/** The action a queue row asks for, in SQL; a row without one reads as the empty string. */
+const rowAction = sql<string>`coalesce(${workItems.payload}->>'action', '')`;
 
 /**
  * Whether a failure says what happened, so nobody has to check the machine.
@@ -189,11 +214,17 @@ export function createDeviceQueue(database: Database): DeviceQueue {
       eq(workItems.tenantId, target.tenantId),
       eq(workItems.kind, runnerQueueKind(target)),
     );
+  /*
+   * What pauses the device: an unknown outcome nobody has reviewed. A read recorded as unknown by an
+   * older server is not counted, since it changed nothing there is to check; this is what lets a
+   * device paused over a lost screenshot take work again after an upgrade.
+   */
   const unresolved = (target: DispatchTarget) =>
     and(
       deviceMatch(target),
       eq(workItems.lastError, UNKNOWN),
       sql`${workItems.payload}->'review' is null`,
+      notInArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS]),
     );
   const withDevice = <T>(
     target: DispatchTarget,
@@ -211,7 +242,7 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             claimedBy: null,
             leaseUntil: null,
             updatedAt: sql`now()`,
-            lastError: UNKNOWN,
+            lastError: sql`case when ${inArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS])} then ${FAILED} else ${UNKNOWN} end`,
           })
           .where(
             and(
@@ -380,7 +411,13 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         tx
           .select()
           .from(workItems)
-          .where(and(deviceMatch(target), eq(workItems.lastError, UNKNOWN)))
+          .where(
+            and(
+              deviceMatch(target),
+              eq(workItems.lastError, UNKNOWN),
+              notInArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS]),
+            ),
+          )
           .orderBy(
             sql`(${workItems.payload}->'review' is null) desc`,
             sql`${workItems.updatedAt} desc`,
@@ -491,16 +528,20 @@ export function createDeviceQueue(database: Database): DeviceQueue {
               item.key,
               owner,
               null,
-              outcomeKnown(error) ? FAILED : UNKNOWN,
+              outcomeKnown(error) ? FAILED : lostOutcome(item.action),
             ).catch(() => undefined);
             throw error;
           }
           try {
             await conclude(target, item.key, owner, output);
           } catch (error) {
-            await conclude(target, item.key, owner, null, UNKNOWN).catch(
-              () => undefined,
-            );
+            await conclude(
+              target,
+              item.key,
+              owner,
+              null,
+              lostOutcome(item.action),
+            ).catch(() => undefined);
             throw error;
           }
           return output;
@@ -559,11 +600,12 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         });
         if (!item) return done;
         const key = item.key.slice(`${runnerQueueKind(target)}:`.length);
+        const body = item.payload as { action?: string; payload?: unknown };
+        const lost = lostOutcome(String(body.action ?? ""));
         if (item.attempts !== 1) {
-          await conclude(target, key, owner, null, UNKNOWN);
+          await conclude(target, key, owner, null, lost);
           return done;
         }
-        const body = item.payload as { action?: string; payload?: unknown };
         try {
           const output = await execute({
             key,
@@ -572,9 +614,8 @@ export function createDeviceQueue(database: Database): DeviceQueue {
           });
           await conclude(target, key, owner, output);
         } catch {
-          await conclude(target, key, owner, null, UNKNOWN).catch(
-            () => undefined,
-          );
+          // Stops the drain either way: what waited after it may depend on it.
+          await conclude(target, key, owner, null, lost).catch(() => undefined);
           return done;
         }
         done += 1;

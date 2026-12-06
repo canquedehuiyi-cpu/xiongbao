@@ -410,6 +410,7 @@ tests/device-apps.integration.test.ts
 tests/device-definite-failure.test.ts
 tests/device-queue.test.ts
 tests/device-queued-results.integration.test.ts
+tests/device-read-lost.test.ts
 tests/device-safety.integration.test.ts
 tests/device-screen.test.ts
 tests/device-selection.test.ts
