@@ -986,7 +986,11 @@ describe("what the server runs today", () => {
       ).toContain("steps.0.tool");
   });
 
-  test("the planning model is held to coworker steps without jumps (D9)", async () => {
+  /*
+   * D9 as revised on 2026-12-06 (v0.2.21 验收第 12 条): planning may write conditions and forward
+   * jumps, which stay inside the run; a nested Flow or a tool call is still a person's to add.
+   */
+  test("the planning model may write decisions and forward jumps, never a nested Flow or a tool call (D9)", async () => {
     const answer = (plan: WakerFlowPlan) =>
       createFlowGenerator({
         generate: async () => ({ text: JSON.stringify(plan) }),
@@ -998,17 +1002,46 @@ describe("what the server runs today", () => {
           { agentId: "reviewer", name: "小审", role: "审核" },
         ],
       });
-    await expect(answer(branching())).rejects.toBeInstanceOf(
-      FlowPlanFormatError,
-    );
+    await expect(answer(branching())).resolves.toEqual(branching());
     const linear = base([worker("a", ["topic"], "x"), worker("b", ["x"], "y")]);
     await expect(answer(linear)).resolves.toEqual(linear);
+    // `branching()` jumps forward (a1 → join). A jump that leaves a step unreachable is refused, as
+    // Save refuses it: the model gets Save's rules, not looser ones.
     await expect(
       answer(
         base([
           worker("a", ["topic"], "x", { next: "c" }),
           worker("b", [], "y"),
           worker("c", [], "z"),
+        ]),
+      ),
+    ).rejects.toBeInstanceOf(FlowPlanFormatError);
+    await expect(
+      answer(
+        base([
+          {
+            id: "child",
+            kind: "flow",
+            targetFlowId: FLOW_ID,
+            targetRevision: 2,
+            inputMap: { notes: "topic" },
+            outputKey: "child_out",
+          },
+        ]),
+      ),
+    ).rejects.toBeInstanceOf(FlowPlanFormatError);
+    await expect(
+      answer(
+        base([
+          {
+            id: "post",
+            kind: "action",
+            agentId: "writer",
+            tool: "slack/post_message",
+            args: { text: "{{topic}}" },
+            inputKeys: ["topic"],
+            outputKey: "posted",
+          },
         ]),
       ),
     ).rejects.toBeInstanceOf(FlowPlanFormatError);
@@ -1204,7 +1237,7 @@ describe("confirmation steps (WF8 §3.3's 确认节点)", () => {
     ).toContain("步骤输出不能覆盖已有输入或输出。");
   });
 
-  test("the planning model still makes coworker steps only (D9)", async () => {
+  test("the planning model may write a confirmation (D9, revised 2026-12-06)", async () => {
     const generated = createFlowGenerator({
       generate: async () => ({ text: JSON.stringify(three(ask())) }),
     }).plan({
@@ -1215,6 +1248,6 @@ describe("confirmation steps (WF8 §3.3's 确认节点)", () => {
         { agentId: "reviewer", name: "小审", role: "审核" },
       ],
     });
-    await expect(generated).rejects.toBeInstanceOf(FlowPlanFormatError);
+    await expect(generated).resolves.toEqual(three(ask()));
   });
 });
