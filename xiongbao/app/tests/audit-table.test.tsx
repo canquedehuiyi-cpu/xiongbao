@@ -190,9 +190,22 @@ test("a Team Bot publication says who it reaches, and a change of audience says 
     subjectText(published({ audience: "people", people: [], groups: ["eng"] })),
   ).toBe("组：eng");
   const unpublished = {
-    ...published({ name: "Release Helper", audience: "team", owner: "u1" }),
+    ...published({
+      name: "Release Helper",
+      audience: "team",
+      owner: "u1",
+      visibility: "private",
+    }),
     eventType: "team_bot.unpublished",
   } as AuditEvent;
+  // A public Bot is everyone's whether published or not: unpublished, teammates still use it.
+  const publicUnpublished = {
+    ...unpublished,
+    payload: { ...unpublished.payload, visibility: "public" },
+  } as AuditEvent;
+  expect(decisionText(publicUnpublished)).toBe(
+    "已取消发布，公开的员工大家仍能用",
+  );
   expect(whatText(unpublished)).toBe("取消发布团队 Bot");
   expect(subjectText(unpublished)).toBe("");
   expect(decisionText(unpublished)).toBe("已取消发布，队友不能再用");

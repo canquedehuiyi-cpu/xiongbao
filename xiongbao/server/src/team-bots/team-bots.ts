@@ -719,6 +719,8 @@ export function createTeamBots(options: {
             name: bot.name,
             audience: removed[0]?.audience,
             owner: ownerUserId,
+            // A public Bot stays reachable unpublished; a private one goes back to its owner.
+            visibility: bot.visibility,
           },
         });
       });

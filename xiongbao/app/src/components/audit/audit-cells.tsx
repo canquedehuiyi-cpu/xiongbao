@@ -593,6 +593,11 @@ export function decisionText(event: AuditEvent, storedNames = true): string {
     approvalText(event) ??
     (legacy?.outcome === "requested" ? "已请求" : undefined) ??
     notConnectedText(event) ??
+    // Unpublished, a public Bot is still everyone's; only a private one leaves teammates.
+    (event.eventType === "team_bot.unpublished" &&
+    payload.visibility === "public"
+      ? "已取消发布，公开的员工大家仍能用"
+      : undefined) ??
     (legacy ? undefined : DECISIONS[event.eventType]) ??
     (outcome === "refused"
       ? "已拦截"

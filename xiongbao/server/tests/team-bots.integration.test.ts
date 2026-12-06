@@ -1099,7 +1099,13 @@ describe("Team Bot publications in the audit trail", () => {
         eventType: "team_bot.unpublished",
         actorUserId: owner.id,
         tenantId: owner.id,
-        payload: { name: "Release Helper", audience: "team", owner: owner.id },
+        payload: {
+          name: "Release Helper",
+          audience: "team",
+          owner: owner.id,
+          // A public Bot stays reachable unpublished; a private one goes back to its owner.
+          visibility: "private",
+        },
       },
     ]);
   });
@@ -1131,6 +1137,7 @@ describe("Team Bot publications in the audit trail", () => {
           name: "Release Helper",
           audience: "people",
           owner: owner.id,
+          visibility: "private",
         },
       },
     ]);
