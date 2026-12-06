@@ -96,7 +96,7 @@ describe("the first-message stash", () => {
 
   test("a first message with no attachments carries none", () => {
     stashFirstMessage("channel_f", "hello", []);
-    expect(takeFirstMessage("channel_f")?.attachments).toBeUndefined();
+    expect(takeFirstMessage("channel_f")).toStrictEqual({ text: "hello" });
   });
 
   test("keeps two channels' messages apart", () => {
