@@ -992,6 +992,78 @@ describe("one tracked piece of work, one card", () => {
     }
   });
 
+  /*
+   * 「当作一件活来跟」 pressed while the turn that opened the card is still answering. The round is the
+   * card's from then on, as it is when the coworker calls `accept_task` mid-turn: the card names it
+   * (so the coworker reads busy, not resting, until it ends) and its end is written there.
+   */
+  test("a card followed by the person mid-turn names that round until it ends, and logs its end", async () => {
+    const tenantId = await tenant("track-mid");
+    const agentId = `agent-${suite}-track-mid`;
+    const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+    let during: { cardId: string; activeRunRef: string | null } | undefined;
+    const runId = await turn({
+      tenantId,
+      agentId,
+      threadId,
+      ask: "帮我核对这份报价",
+      events: reply("核对好了。"),
+      during: async (run) => {
+        const card = await until(
+          () => cardOfRun(tenantId, run),
+          (row) => row !== undefined,
+        );
+        if (!card) throw new Error("the turn opened no card");
+        const followed = await delivery.track(
+          tenantId,
+          card.id,
+          `user:${tenantId}`,
+        );
+        expect(followed.ok).toBe(true);
+        during = {
+          cardId: card.id,
+          activeRunRef:
+            (await cardRow(tenantId, card.id))?.activeRunRef ?? null,
+        };
+      },
+    });
+    if (!during) throw new Error("the turn never ran");
+    expect(during.activeRunRef).toBe(runId);
+    const events = await roundLogged(tenantId, during.cardId, runId);
+    expect(
+      events.filter(
+        (row) => row.kind === "run_ended" && row.detail.runId === runId,
+      ),
+    ).toHaveLength(1);
+    const after = await cardRow(tenantId, during.cardId);
+    expect(after?.tracked).toBe(true);
+    expect(after?.activeRunRef).toBeNull();
+  });
+
+  test("a card followed once its turn is over names no round", async () => {
+    const tenantId = await tenant("track-after");
+    const agentId = `agent-${suite}-track-after`;
+    const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+    const runId = await turn({
+      tenantId,
+      agentId,
+      threadId,
+      ask: "一加一等于几？",
+      events: reply("等于二。"),
+    });
+    const card = await until(
+      () => cardOfRun(tenantId, runId),
+      (row) => row?.status === "awaiting_review",
+    );
+    if (!card) throw new Error("no card");
+    expect(
+      (await delivery.track(tenantId, card.id, `user:${tenantId}`)).ok,
+    ).toBe(true);
+    const after = await cardRow(tenantId, card.id);
+    expect(after?.tracked).toBe(true);
+    expect(after?.activeRunRef).toBeNull();
+  });
+
   test("untracked cards keep one card per turn", async () => {
     const tenantId = await tenant("untracked");
     const agentId = `agent-${suite}-e`;

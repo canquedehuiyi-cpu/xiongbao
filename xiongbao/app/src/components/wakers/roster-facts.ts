@@ -13,6 +13,7 @@ import {
   presenceWord,
 } from "@/lib/devices/presence";
 import { devicesQueryOptions } from "@/lib/devices/queries";
+import { roundUnderway } from "@/lib/tasks/delivery";
 import {
   monthTaskStatsQueryOptions,
   runningTasksQueryOptions,
@@ -31,7 +32,8 @@ import type { WakerSort, WakerStatus, WakersSearch } from "./wakers-search";
 /**
  * Three states, each read from a fact that already exists — never a stored status column.
  *
- * `working` is a task card running right now. `paused` is the bot_lifecycle pause (spec D4): the
+ * `working` is a task card with a round running on it right now (`roundUnderway`: a followed card
+ * between rounds stays on the board but its coworker rests). `paused` is the bot_lifecycle pause (spec D4): the
  * signed-in person switched this coworker off from `/api/bots/:id/pause`, which the attention read
  * (`GET /api/bots/attention`) reports per coworker. Everything else rests.
  *
@@ -132,7 +134,12 @@ export function useRosterFacts() {
   const roster = useMemo(() => everyone.filter(isOnRoster), [everyone]);
   const pending = useMemo(() => everyone.filter(isPendingSummon), [everyone]);
   const workingIds = useMemo(
-    () => new Set((running.data ?? []).map((task) => task.executorAgentId)),
+    () =>
+      new Set(
+        (running.data ?? [])
+          .filter(roundUnderway)
+          .map((task) => task.executorAgentId),
+      ),
     [running.data],
   );
   /** Each employee's attention row, for the 需要你 line on its card and the count on its row. */

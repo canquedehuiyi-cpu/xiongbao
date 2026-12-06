@@ -1,8 +1,12 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { FINAL_ACP_TURN_STATUSES } from "../agents/acp/turns";
 import {
+  acpTurns,
   responsibilityRuns,
   routineRuns,
   tasks,
+  threadRunLiveness,
+  threadRuns,
   workItems,
 } from "../db/schema";
 
@@ -42,13 +46,19 @@ export const DISPATCH_LEDGER_KIND = "channel.dispatch";
  *   row and its steps and closes the parent and the parked step together. A generic pass cannot see
  *   that a step's `runRef` is the step's own turn rather than the crew's run, so it would either miss
  *   the parent or close a step the crew is about to resume.
- * - `source = 'chat'`, with ONE exception. A card that outlives a closed browser tab is the board
- *   remembering a conversation, not a job somebody abandoned. The exception is a chat card filed by an
- *   `@` dispatch (spec B2): that turn runs on the server with nobody's browser behind it, exactly like a
- *   routine firing, and it keeps a ledger of its own — its `channel.dispatch` work item, keyed by the
- *   card's `run_ref`. A dispatch card is closed when that row says the turn is no longer in flight:
- *   finished, or handed out (the queue hands a dispatch out once) and no longer leased. A row still
- *   waiting to be claimed is a backlog, not a wreck. A chat card with no such row is never touched.
+ * - A chat card on age alone. A card that outlives a closed browser tab is the board remembering a
+ *   conversation, not a job somebody abandoned. A chat card is closed only when a ledger says its
+ *   turn is over (`strandedChatTurn`, below), and two ledgers can:
+ *   - An `@` dispatch (spec B2): that turn runs on the server with nobody's browser behind it, exactly
+ *     like a routine firing, and it keeps a ledger of its own — its `channel.dispatch` work item, keyed
+ *     by the card's `run_ref`. A dispatch card is closed when that row says the turn is no longer in
+ *     flight: finished, or handed out (the queue hands a dispatch out once) and no longer leased. A
+ *     row still waiting to be claimed is a backlog, not a wreck.
+ *   - The turn's own book: `thread_runs` has the turn under the card's `run_ref`, and
+ *     `thread_run_liveness` does not say it is still running. Such a card was meant to be closed by its
+ *     turn's end, which did not happen (an earlier version's race between opening and closing it, a
+ *     process that stopped before it wrote the close), and nothing else ever will: the employee would
+ *     read as busy with it for good.
  * - `tracked = true`. A followed card (the delivery loop) outlives every turn it spans; a round that
  *   stopped is the delivery checker's to chase, not a reason to close the work.
  * - `status = 'needs_action'`. Those cards are held against an approval row, which is a person's claim
@@ -68,6 +78,7 @@ export function staleUnattendedCards(olderThanMs: number) {
             and ${workItems.key} = ${tasks.runRef}
         )`,
       ),
+      and(eq(tasks.source, "chat"), strandedChatTurn()),
     ),
     eq(tasks.status, "running"),
     // A followed card is never a wreck: a round of it failing or stopping leaves it with its coworker,
@@ -105,6 +116,55 @@ export function staleUnattendedCards(olderThanMs: number) {
           and ${workItems.key} = ${tasks.runRef}
           and ${workItems.finishedAt} is null
           and (${workItems.attempts} = 0 or ${workItems.leaseUntil} > now())
+      )
+    )`,
+  );
+}
+
+/**
+ * How long a chat card's turn may go without writing a single row before its absence is proof it is
+ * over. A turn writes its first rows within seconds (`FLUSH_EVERY_MS`) and no turn runs longer than
+ * `workTurnTimeoutMs` (25 minutes), so a day is far past anything a live turn could explain.
+ */
+export const UNWRITTEN_CHAT_TURN_MS = 24 * 60 * 60_000;
+
+/**
+ * A chat card whose turn is over by its own book, and whose work waits on nothing: the second ledger a
+ * chat card may be closed by (see `staleUnattendedCards`).
+ *
+ * Over: `thread_runs` has the turn (`run_ref` is the turn's run id) and `thread_run_liveness` does not
+ * call it running -- `finished`, `interrupted`, or no row, which is every turn from before that table.
+ * A turn that never wrote a row is over only after {@link UNWRITTEN_CHAT_TURN_MS}.
+ *
+ * Waits on nothing: a turn that queued its work for an employee's computer ends with the card still
+ * open, for the run that does that work to close (`adoptRunnerCard`), so a card with an ACP turn still
+ * on its way -- named by the card (`prompt.runRef`), or on the card's thread for a turn stored before
+ * it carried one -- is left alone. A card with no `run_ref` has no turn to ask, and is never touched.
+ */
+function strandedChatTurn() {
+  return and(
+    isNotNull(tasks.runRef),
+    sql`not exists (
+      select 1 from ${acpTurns}
+      where ${acpTurns.status} not in (${sql.join(
+        FINAL_ACP_TURN_STATUSES.map((status) => sql`${status}`),
+        sql`, `,
+      )})
+        and (${acpTurns.prompt}->>'runRef' = ${tasks.runRef} or ${acpTurns.threadId} = ${tasks.channelRef})
+    )`,
+    sql`(
+      exists (
+        select 1 from ${threadRuns}
+        where ${threadRuns.id} = ${tasks.runRef}
+          and not exists (
+            select 1 from ${threadRunLiveness}
+            where ${threadRunLiveness.runId} = ${threadRuns.id}
+              and ${threadRunLiveness.status} = 'running'
+          )
+      )
+      or (
+        not exists (select 1 from ${threadRuns} where ${threadRuns.id} = ${tasks.runRef})
+        and ${tasks.updatedAt} < now() - (${UNWRITTEN_CHAT_TURN_MS} * interval '1 millisecond')
       )
     )`,
   );
