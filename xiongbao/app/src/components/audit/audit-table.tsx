@@ -126,6 +126,12 @@ export function AuditTable({
   toolbar: (parts: {
     count: string;
     filters: React.ReactNode;
+    /**
+     * The rows the table draws, in its order, when the search or a filter button has narrowed
+     * `events` to fewer of them; `null` while every loaded row is drawn. The export writes these,
+     * so the file holds what the table shows and nothing the search left out.
+     */
+    narrowedTo: AuditEvent[] | null;
   }) => React.ReactNode;
 }) {
   const [sorting, setSorting] = useState<SortingState>(INITIAL_SORT);
@@ -155,6 +161,8 @@ export function AuditTable({
     <>
       {toolbar({
         count: countLabel(rows.length, events.length, moreToLoad),
+        narrowedTo:
+          rows.length < events.length ? rows.map((row) => row.original) : null,
         filters: FACETS.map((facet) => {
           const column = table.getColumn(facet.id);
           const selected = (column?.getFilterValue() as string[]) ?? [];
