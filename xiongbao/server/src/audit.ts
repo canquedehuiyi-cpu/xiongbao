@@ -16,6 +16,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
+import { z } from "zod";
 import {
   actorCondition,
   appCondition,
@@ -1759,71 +1760,24 @@ export function auditQueryFromUrl(url: URL): AuditEventQuery {
 export const AUDIT_EXPORT_MAX_ROWS = 5_000;
 export const AUDIT_EXPORT_PAGE_SIZE = 500;
 
-export const AUDIT_EXPORT_COLUMNS = [
-  "id",
-  "createdAt",
-  "eventType",
-  "actorUserId",
-  "initiatorKind",
-  "initiatorId",
-  "targetType",
-  "targetId",
-  "decisionAllowed",
-  "decisionRule",
-  "bot",
-  "payload",
-] as const;
-
 /**
- * One CSV cell.
- *
- * A spreadsheet runs a cell that starts with `=`, `+`, `-` or `@` (or a tab or carriage return
- * ahead of one) as a formula, and audit rows carry text people and Bots control: names, URLs,
- * target IDs. Such a cell is prefixed with `'` so it opens as the text it is (OWASP's CSV injection
- * guidance). JSON payloads start with `{` and timestamps and IDs with a digit or letter, so nothing
- * the trail itself writes is changed.
+ * What the Audit page sends when it writes a narrowed export itself (`POST
+ * /api/admin/audit-events/exports`): the view's query string as the table asked it, how many rows the
+ * file holds, and what narrowed them on the page — the search box and the filter buttons.
  */
-function toCsvCell(value: string): string {
-  const text = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
-  if (
-    text.includes('"') ||
-    text.includes(",") ||
-    text.includes("\n") ||
-    text.includes("\r")
-  ) {
-    return `"${text.replaceAll('"', '""')}"`;
-  }
-  return text;
-}
+export const NARROWED_EXPORT = z.object({
+  view: z.string().max(4_000),
+  rows: z.number().int().min(0).max(AUDIT_EXPORT_MAX_ROWS),
+  search: z.string().max(500).optional(),
+  facets: z
+    .record(z.string().max(40), z.array(z.string().max(500)).max(500))
+    .optional(),
+});
 
-function auditEventToCsvRow(event: AuditEvent): string {
-  const payload = event.payload ?? {};
-  const decision = (payload.decision ?? {}) as {
-    allowed?: unknown;
-    rule?: unknown;
-  };
-  const cells = [
-    event.id,
-    event.createdAt,
-    event.eventType,
-    event.actorUserId ?? "",
-    event.initiatorKind ?? "",
-    event.initiatorId ?? "",
-    event.targetType ?? "",
-    event.targetId ?? "",
-    typeof decision.allowed === "boolean" ? String(decision.allowed) : "",
-    typeof decision.rule === "string" ? decision.rule : "",
-    typeof payload.bot === "string" ? payload.bot : "",
-    JSON.stringify(payload),
-  ];
-  return cells.map(toCsvCell).join(",");
-}
-
-export function auditEventsToCsv(events: AuditEvent[]): string {
-  const header = AUDIT_EXPORT_COLUMNS.join(",");
-  if (events.length === 0) return `${header}\n`;
-  return `${header}\n${events.map(auditEventToCsvRow).join("\n")}\n`;
-}
+export {
+  AUDIT_EXPORT_COLUMNS,
+  auditEventsToCsv,
+} from "@xiongbao/shared/audit-csv";
 
 /**
  * The rows behind an export, walked page by page through the same reader the JSON list
