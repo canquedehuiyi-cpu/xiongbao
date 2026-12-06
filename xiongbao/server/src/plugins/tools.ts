@@ -387,7 +387,7 @@ export async function grantedTools(options: {
 /**
  * What a Bot is told about a call that did not come back with an answer: a refusal, or a failure.
  */
-function failedCall(error: unknown): string {
+export function failedCall(error: unknown): string {
   if (
     error instanceof PluginRefusedError ||
     error instanceof ApprovalRefusedError
@@ -426,7 +426,7 @@ function failedCall(error: unknown): string {
  * read fresh for the same reason: a grant added a minute ago has to count on the next run.
  */
 export async function grantedSkills(options: {
-  store: PluginStore;
+  store: Pick<PluginStore, "listForAgent">;
   botId: string;
 }): Promise<SelectableSkill[]> {
   const granted = await options.store.listForAgent(options.botId);

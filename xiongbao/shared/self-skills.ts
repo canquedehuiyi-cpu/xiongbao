@@ -11,8 +11,8 @@
 export const SAVE_SKILL_TOOL = "save_learned_skill";
 export const REFINE_SKILL_TOOL = "refine_skill";
 /**
- * 按 id 读出自己写的一条技能全文，只读、不排在检索后面：员工手上有自己写的技能时，每一步的工具定义里都有它
- * （参数只有一个 id，定义很小）。读出的全文连同快路径的做法提示留在对话历史里。
+ * 按 id 读出员工持有的一条技能全文（授予它的技能包技能、它自己写的），只读、不排在检索后面：员工手上有带正文的技能时，
+ * 每一步的工具定义里都有它（参数只有一个 id，定义很小）。读出的全文（自己写的连同快路径的做法提示）留在对话历史里。
  */
 export const READ_SKILL_TOOL = "read_skill";
 

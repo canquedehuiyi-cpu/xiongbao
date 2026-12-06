@@ -208,12 +208,20 @@ describe("on XiongBao's own harness, the model is sent it", () => {
   const readSkill = {
     name: "read_skill",
     ref: "bot/read_skill",
-    description: "Read one of your own skills in full, by id.",
+    description: "Read one of the skills you hold in full, by id.",
     parameters: z.object({ id: z.string() }),
     execute: async () => "",
   };
 
-  async function sent(text: string, chosen: ToolSelection = selection) {
+  async function sent(
+    text: string,
+    chosen: ToolSelection = selection,
+    clientTools: {
+      name: string;
+      description: string;
+      parameters: unknown;
+    }[] = [],
+  ) {
     const agents = await buildAgents(
       [bot],
       model,
@@ -228,7 +236,9 @@ describe("on XiongBao's own harness, the model is sent it", () => {
     const agent = agents[bot.id]?.clone();
     if (!agent) throw new Error("Bot missing");
     agent.setMessages([{ id: "q", role: "user", content: text }]);
-    await agent.runAgent();
+    await agent.runAgent(
+      clientTools.length > 0 ? { tools: clientTools as never } : undefined,
+    );
     return wire.join("\n");
   }
 
@@ -249,7 +259,12 @@ describe("on XiongBao's own harness, the model is sent it", () => {
     expect(unrelated).not.toContain("[MATCH]");
   });
 
-  test("an employee with no skill of its own is not sent read_skill, and has no list", async () => {
+  /*
+   * 用户 2026-12-06 批准（v0.2.21 验收第 07 条，用例 28）：read_skill 读员工持有的任何技能，不只是自己写的。原来这条钉的是
+   * 「没有自己写的技能就不给 read_skill」，人用自然语言点名一条装上的技能时员工没有工具读它的正文。现在只要持有
+   * 一条有正文的技能就给；一条都没有才不给。
+   */
+  test("an employee holding an installed skill but none of its own is sent read_skill, with no MATCH list", async () => {
     const human: Held = {
       tools: [],
       slug: "pirate-haiku",
@@ -257,11 +272,59 @@ describe("on XiongBao's own harness, the model is sent it", () => {
       summary: "Write a haiku like a pirate.",
       instructions: "Write a haiku like a pirate.",
     };
-    const none = await sent(SECOND_RUN, {
+    const installed = await sent(SECOND_RUN, {
       loadSkills: async () => [human],
       choose: async () => null,
     });
+    expect(installed).toContain('"name":"read_skill"');
+    expect(installed).not.toContain("[MATCH]");
+  });
+
+  test("an employee holding no skill with instructions is not sent read_skill", async () => {
+    const none = await sent(SECOND_RUN, {
+      loadSkills: async () => [
+        { tools: [], slug: "empty", title: "Empty", summary: "Nothing." },
+      ],
+      choose: async () => null,
+    });
     expect(none).not.toContain("read_skill");
-    expect(none).not.toContain("[MATCH]");
+    wire.length = 0;
+    const nothing = await sent(SECOND_RUN, {
+      loadSkills: async () => [],
+      choose: async () => null,
+    });
+    expect(nothing).not.toContain("read_skill");
+  });
+
+  /*
+   * 浏览器给持有 skill-creator 的员工注册了同名的 read_skill（写技能前读本人看得见的任何一条）。服务器的这个不把它盖掉：
+   * 这一轮带来了自己的 read_skill，就只有它一个。
+   */
+  test("a run whose browser brings its own read_skill keeps that one and is not sent the server's", async () => {
+    const human: Held = {
+      tools: [],
+      slug: "skill-creator",
+      title: "Skill creator",
+      summary: "Write a skill with the person.",
+      instructions: "Interview the person.",
+    };
+    const body = await sent(
+      SECOND_RUN,
+      { loadSkills: async () => [human], choose: async () => null },
+      [
+        {
+          name: "read_skill",
+          description: "CLIENT-READ-SKILL-3301",
+          parameters: {
+            type: "object",
+            properties: { slug: { type: "string" } },
+            required: ["slug"],
+          },
+        },
+      ],
+    );
+    expect(body.split('"name":"read_skill"')).toHaveLength(2);
+    expect(body).toContain("CLIENT-READ-SKILL-3301");
+    expect(body).not.toContain("Read one of the skills you hold");
   });
 });

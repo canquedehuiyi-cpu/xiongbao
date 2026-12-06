@@ -475,6 +475,7 @@ import {
 } from "./plugins/single-user-identity";
 import { createPluginStore, type PluginStore } from "./plugins/store";
 import {
+  type GrantedTool,
   grantedSkills,
   grantedTools,
   REFUSAL_MARKER,
@@ -590,6 +591,7 @@ import {
 import { createSelfHostBanner } from "./self-host-banner";
 import { createSetupSources, modelKeyOf } from "./setup/checklist";
 import { createComputerCheck } from "./setup/computer-check";
+import { skillAssetToolsFor } from "./skills/asset-offer";
 import { useSkillAssetTools } from "./skills/read-tool";
 import { SAVE_SKILL_REF, selfSkillTools } from "./skills/save-tool";
 import {
@@ -2816,6 +2818,28 @@ await startupLifecycle.run(async (startup) => {
           : null,
     });
   /**
+   * 授予这位员工的应用工具，加上读技能附件的两个工具：持有带附件的技能就自动给，不必管理员单独授予，也不写进授予表
+   * （`skills/asset-offer.ts`，v0.2.21 验收第 07 条）。已经明确授予的那个不再给第二份；每次调用照旧复查这位员工持有它
+   * 点名的那条技能（`skills/read-tool.ts`），调用前和明确授予时一样先过审批闸门。
+   */
+  const withSkillAssetTools = async (
+    apps: GrantedTool[],
+    actorId: string,
+    initiator: AuditInitiator,
+    botId: string,
+  ): Promise<GrantedTool[]> => [
+    ...apps,
+    ...(await skillAssetToolsFor({
+      database,
+      botId,
+      actorId,
+      initiator,
+      already: apps,
+      // 和明确授予时插件商店问的同一道闸门：给这两个工具设的「先问」规则照样生效。
+      approvalGate: approvalService.gate,
+    })),
+  ];
+  /**
    * 员工的 Git 工作流工具（`computer/git-tools.ts`，期 4）：在这位员工自己的工作区里跑 git，命令走电脑网关的
    * `runCommand`，审批和审计与 `computer_run_command` 同一套。到调用时才查这位员工有没有电脑可用；开 PR 从
    * 授予这位员工的应用工具里找 GitHub 连接器的「创建 PR」。命令是写给 bash 的，接了本人电脑的部署不提供。
@@ -3064,7 +3088,12 @@ await startupLifecycle.run(async (startup) => {
       agentId: botId,
       currentProject: () => usableProjectOfBot(botId),
     })),
-    ...(await appToolsFor(actorId, initiator, botId)),
+    ...(await withSkillAssetTools(
+      await appToolsFor(actorId, initiator, botId),
+      actorId,
+      initiator,
+      botId,
+    )),
     // 申请访问：用不了某个应用时替对方向管理员申请（迁移 0153）。只建一条本租户的申请，不碰应用。
     // 类型与浏览器入口同一个判定，broker 应用的状态要知道 Composio 配没配，否则 broker 应用会被读成没打开。
     ...appAccessTools({

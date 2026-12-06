@@ -147,7 +147,11 @@ export function pickedSkillGuidance(
  *
  * So the index goes in and the bodies stay out. Sorted by command, so the same set of grants is the
  * same bytes every run and a provider can cache the prefix. A skill's grade is one short note here;
- * the reason it cannot run waits for the skill that is actually picked (`gradeNote`).
+ * the reason it cannot run waits for the skill that is actually picked (`gradeNote`) or read.
+ *
+ * A body the person did not pick with the command is read on demand: the Bot holding any skill with
+ * instructions is given `read_skill` (`copilot.ts`), which answers any skill it holds
+ * ({@link heldSkillText}), so a skill named in plain words is read rather than guessed from its title.
  */
 export function heldSkillsGuidance(
   held: readonly PickableSkill[],
@@ -173,12 +177,19 @@ export function heldSkillsGuidance(
   if (lines.length === 0) return undefined;
   return [
     /*
-     * 「什么时候给正文」这一句必须说清正文去哪儿了。只说「消息以命令开头才给」，模型会在真的以
-     * 命令开头、正文就排在后面的时候仍旧答「我读不到正文」——本地 deepseek 真跑过一次，它列完
-     * 清单、把被选那条的正文读进了上下文，却回人一句「我手里只有名字和用途」。所以这句既说条件，
-     * 也指出满足条件之后正文在哪一段。
+     * 「正文在哪儿」这一句必须说清。只说「消息以命令开头才给」，模型会在真的以命令开头、正文就排在后面的时候仍旧答
+     * 「我读不到正文」——本地 deepseek 真跑过一次。所以这里既说以命令开头时正文在 picked_skill 段里，也说没以命令
+     * 开头时怎么拿到正文：用 read_skill 带 id 读（v0.2.21 验收第 07 条：原来叫员工请人用命令重发，人用自然语言点名
+     * 一条技能时员工读不到正文，只好照用途自己编）。id 就是每行的 slug，不另起一个名字。
      */
-    "These are the skills you hold. Each line is one command you can be given the instructions for. A skill's instructions reach you only when the person's message starts with its command (`/slug`); when that happens they arrive in a section after this one, named picked_skill, and you follow them. Until then you have its name and what it is for, not what it says. When the person asks which skills you have, answer from this list. When what they want is one of them and their message did not start with its command, ask them to send it that way so its instructions reach you.",
+    `These are the skills you hold. Each line shows only a skill's name and what it is for; a skill's id is its slug (the word after /). ${
+      /*
+       * `read_skill` 只给持有带正文技能的员工（`copilot.ts`）：一条带正文的都没有时不提它，免得叫模型去调一个没给它的工具。
+       */
+      held.some((skill) => skill.instructions?.trim())
+        ? `When what the person wants matches one of them, first read it in full with ${READ_SKILL_TOOL} (its id), then follow it. `
+        : ""
+    }When their message starts with /slug, that skill's instructions are already in the picked_skill section after this one: follow them, no need to read it again. When asked which skills you have, answer from this list.`,
     ...lines,
   ].join("\n");
 }
@@ -573,6 +584,22 @@ export function readSkillText(skill: {
     ...(body.includes(`${FAST_PATH_HEADING}（`) ? [FAST_PATH_ADVICE] : []),
     body,
   ].join("\n\n");
+}
+
+/**
+ * 员工用 `read_skill` 读一条它持有的技能（装上的技能包技能、别人共享给它的）时得到的：和人用 `/slug` 点名时
+ * {@link pickedSkillGuidance} 给的正文同等——存下的正文（包同步时附在末尾的附件清单也在里面）和档位那一句
+ * （{@link gradeNote}），前面一行标题和 id。
+ */
+export function heldSkillText(skill: PickableSkill): string {
+  return [
+    `### ${skill.title || skill.slug} (id: ${skill.slug})`,
+    "This is a skill you hold. Follow its instructions where they fit this request:",
+    (skill.instructions ?? "").trim(),
+    gradeNote(skill),
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join("\n\n");
 }
 
 /**
