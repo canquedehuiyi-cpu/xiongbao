@@ -108,14 +108,16 @@ export function attachmentIdsIn(content: unknown): string[] {
  * that named the constant either way would be describing a cut that did not
  * happen — which is the class of failure this whole function exists to avoid.
  */
-function extractDocumentText(bytes: Buffer): string {
+function extractDocumentText(bytes: Buffer, id: string): string {
   const full = bytes.toString("utf8");
   if (full.length <= MAX_EXTRACTED_CHARACTERS) return full;
   const sliced = full.slice(0, MAX_EXTRACTED_CHARACTERS);
   const last = sliced.charCodeAt(sliced.length - 1);
   const splitAPair = last >= 0xd800 && last <= 0xdbff;
   const cut = splitAPair ? sliced.slice(0, -1) : sliced;
-  return `${cut}\n\n[attachment truncated at ${cut.length} characters]`;
+  // The part's own reference goes with the cut, or nothing in front of the model names the file
+  // `read_attachment` could read the rest of: the part, url and all, is replaced by this text.
+  return `${cut}\n\n[attachment truncated at ${cut.length} characters; read the rest with read_attachment, ref "${attachmentUrl(id)}", offset ${cut.length}]`;
 }
 
 /**
@@ -472,7 +474,7 @@ async function resolvePart(
   const kind = classifyAttachment(attachment.mimeType);
 
   if (kind === "text") {
-    const text = extractDocumentText(attachment.bytes);
+    const text = extractDocumentText(attachment.bytes, id);
     return {
       type: "text",
       text: `Attached file "${attachment.name}":\n\n${text}`,
