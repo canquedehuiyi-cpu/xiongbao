@@ -117,15 +117,16 @@ export const TRIGGER_KIND_LABEL: Record<
 };
 
 /**
- * A firing's outcome in words. Its own map, not the routines' `statusWord`: an automation's
- * `waiting` is a wait for a device, and the breaker's two marks exist only here. A code not met yet
+ * A firing's outcome in words. Its own map, not the routines' `statusWord`: the breaker's two
+ * marks exist only here. `waiting` is any suspension the turn stopped on (a device, a person's
+ * approval), so its word stays neutral and the firing's reason says which. A code not met yet
  * is shown as it came.
  */
 export const FIRING_STATUS_LABEL: Record<AutomationFiringStatus, string> = {
   succeeded: "成功",
   failed: "失败",
   skipped: "跳过",
-  waiting: "等待设备",
+  waiting: "等待中",
   queued: "排队中",
   running: "运行中",
   circuit_breaker: "熔断停用",

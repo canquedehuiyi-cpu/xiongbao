@@ -86,7 +86,17 @@ function FiringRow({ firing }: { firing: AutomationFiring }) {
  * (relative, the instant on hover), what started it, how it ended and, for a failure or a skip, why;
  * then the way to the task board, where every firing has its card to review (查收).
  */
-export function AutomationRuns({ automation }: { automation: Automation }) {
+export function AutomationRuns({
+  automation,
+  boardQuery = automation.name,
+}: {
+  automation: Automation;
+  /**
+   * What the board is searched by to find these runs' cards: a Waker firing's card carries the
+   * automation's name, a WakerFlow run's card the Flow's own (the run-start path names it).
+   */
+  boardQuery?: string;
+}) {
   const firings = useQuery(automationFiringsQueryOptions(automation.id));
 
   return (
@@ -109,7 +119,7 @@ export function AutomationRuns({ automation }: { automation: Automation }) {
       )}
       <Link
         className="self-start text-[12px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
-        search={{ q: automation.name, period: "all" }}
+        search={{ q: boardQuery, period: "all" }}
         to="/tasks"
       >
         到任务看板查收

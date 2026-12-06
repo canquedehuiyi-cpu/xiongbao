@@ -95,6 +95,9 @@ type Raw =
   | { kind: "proactive"; row: Setting };
 
 /** A row's action, at the reference's control height: 32 CSS px, 13px text. */
+/** What a WakerFlow executor is called when its Flow's name is not known. */
+const UNNAMED_FLOW = "WakerFlow";
+
 const ROW_ACTION = "h-[32px] px-3 text-[13px]";
 
 /** A status pill (docs/design/ios-studio `.badge`). */
@@ -145,7 +148,7 @@ export function UnifiedAutomations({
       enabled: !listCarriesTriggers,
     })),
   });
-  useRefreshChangedDetails(listCarriesTriggers ? [] : list);
+  useRefreshChangedDetails(list, !listCarriesTriggers);
   const routines = useQuery(routinesQueryOptions());
   // The /responsibilities page polls every 10s for live progress; a row's status here can wait.
   const responsibilities = useQuery({
@@ -193,7 +196,7 @@ export function UnifiedAutomations({
     routines: routineRecords,
     responsibilities: goalRecords,
     agentName: (id) => names.get(id) ?? id.slice(0, 8),
-    flowName: (id) => flowNames.get(id) ?? "WakerFlow",
+    flowName: (id) => flowNames.get(id) ?? UNNAMED_FLOW,
   });
   const raw = new Map<string, Raw>();
   for (const summary of summaries) {
@@ -717,7 +720,20 @@ function EntryRow({
       {open ? (
         <div className="mt-3" id={detailId}>
           {entry.source === "automation" && automation ? (
-            <AutomationRow agentName={agentName} automation={automation} runs />
+            <AutomationRow
+              agentName={agentName}
+              automation={automation}
+              // A WakerFlow run's card is named after the Flow, not the automation. A Flow whose
+              // name is not known (its row reads the bare `UNNAMED_FLOW`) is searched by the
+              // automation's name rather than by a word every Flow card could match.
+              boardQuery={
+                automation.target.kind === "wakerflow" &&
+                entry.executor.name !== UNNAMED_FLOW
+                  ? entry.executor.name
+                  : automation.name
+              }
+              runs
+            />
           ) : raw ? (
             <RawDetail raw={raw} />
           ) : null}
@@ -727,7 +743,7 @@ function EntryRow({
   );
 }
 
-/** An automation's firing has its own words (等待设备, 熔断停用); every other kind, the shared ones. */
+/** An automation's firing has its own words (熔断停用, 已恢复); every other kind, the shared ones. */
 function lastStatusWord(entry: UnifiedEntry): string {
   const status = entry.lastStatus ?? "";
   return entry.source === "automation"
@@ -1117,7 +1133,14 @@ function RoutineDetail({ routine }: { routine: Routine }) {
  * count moved, or it was switched on or off. Unchanged automations keep their cached detail. Its run
  * history is read again when its newest firing changed.
  */
-function useRefreshChangedDetails(list: readonly Automation[]) {
+/**
+ * `details`: whether each automation's detail is read on its own (an older server's list carries no
+ * triggers). The run history follows the newest firing either way.
+ */
+function useRefreshChangedDetails(
+  list: readonly Automation[],
+  details: boolean,
+) {
   const queryClient = useQueryClient();
   const seen = useRef(new Map<string, string>());
   const seenRuns = useRef(new Map<string, string>());
@@ -1126,7 +1149,7 @@ function useRefreshChangedDetails(list: readonly Automation[]) {
       const stamp = `${automation.runCount}:${automation.enabled}:${automation.breakerTripped ?? false}`;
       const before = seen.current.get(automation.id);
       seen.current.set(automation.id, stamp);
-      if (before !== undefined && before !== stamp) {
+      if (details && before !== undefined && before !== stamp) {
         void queryClient.invalidateQueries({
           queryKey: automationKeys.detail(automation.id),
         });
@@ -1142,7 +1165,7 @@ function useRefreshChangedDetails(list: readonly Automation[]) {
         });
       }
     }
-  }, [list, queryClient]);
+  }, [list, details, queryClient]);
 }
 
 /**

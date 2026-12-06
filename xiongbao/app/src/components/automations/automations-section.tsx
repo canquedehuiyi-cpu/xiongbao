@@ -131,9 +131,12 @@ export function AutomationRow({
   automation,
   agentName,
   runs = false,
+  boardQuery,
 }: {
   automation: Automation;
   agentName: (id: string) => string;
+  /** Passed to its run history's board link; see `AutomationRuns`. */
+  boardQuery?: string;
   /** Also list its run history (验收 08): for one opened detail, not for every row of a list. */
   runs?: boolean;
 }) {
@@ -235,7 +238,12 @@ export function AutomationRow({
             </p>
           ),
         )}
-        {runs ? <AutomationRuns automation={automation} /> : null}
+        {runs ? (
+          <AutomationRuns
+            automation={automation}
+            {...(boardQuery ? { boardQuery } : {})}
+          />
+        ) : null}
         {problem ? (
           <p className="text-destructive text-sm" role="alert">
             {problem}

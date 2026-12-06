@@ -882,7 +882,7 @@ const FIRINGS: AutomationFiring[] = [
     id: "firing-1",
     triggerKind: "schedule",
     status: "waiting",
-    error: null,
+    error: "这一步在等你批准。",
     at: at(-3 * 24 * HOUR),
     finishedAt: null,
   },
@@ -939,7 +939,9 @@ test("an automation's detail lists its runs newest first, with how each started 
   expect(skipped.textContent).toContain("一次性");
   expect(within(skipped).getByText("跳过")).toBeTruthy();
   expect(skipped.textContent).toContain("上一次还没跑完，这次跳过。");
-  expect(within(waiting).getByText("等待设备")).toBeTruthy();
+  // A firing waits for a device or for a person's approval alike; the reason says which.
+  expect(within(waiting).getByText("等待中")).toBeTruthy();
+  expect(waiting.textContent).toContain("原因：这一步在等你批准。");
   // A failure's reason reads as an alarm; a skip's does not, since nothing went wrong.
   expect(
     within(failed)
@@ -973,6 +975,64 @@ test("the run history links to the task board, narrowed to this automation", asy
   expect(href.pathname).toBe("/tasks");
   expect(href.searchParams.get("q")).toBe("Weekly report");
   expect(href.searchParams.get("period")).toBe("all");
+});
+
+test("a WakerFlow automation's board link looks for the Flow's own card, which is named after the Flow", async () => {
+  serve((path) =>
+    path.startsWith("/api/automations/auto-2/firings")
+      ? Response.json({ firings: [] })
+      : readFixtures(path),
+  );
+  const { view, user } = draw();
+  const row = (await view.findByRole("listitem", {
+    name: "Deploy hook",
+  })) as HTMLElement;
+  await user.click(within(row).getByRole("button", { name: /^详情/ }));
+  const runs = within(row).getByRole("region", { name: "运行记录" });
+  const board = within(runs).getByRole("link", { name: "到任务看板查收" });
+  const href = new URL(
+    board.getAttribute("href") ?? "",
+    "http://xiongbao.test",
+  );
+  expect(href.searchParams.get("q")).toBe("Release flow");
+});
+
+test("an open run history is read again when the list shows a new run, even when the list carries triggers", async () => {
+  let answered = 0;
+  serve((path) => {
+    if (path.startsWith("/api/automations/auto-1/firings")) {
+      answered += 1;
+      return Response.json({ firings: answered === 1 ? [] : FIRINGS });
+    }
+    return readFixtures(path);
+  });
+  const withTriggers = AUTOMATIONS.map((entry) => ({
+    ...entry,
+    triggers: TRIGGERS[entry.id] ?? [],
+  }));
+  const { view, user, queryClient } = draw({
+    automations: withTriggers,
+    seedDetails: false,
+  });
+  const row = (await view.findByRole("listitem", {
+    name: "Weekly report",
+  })) as HTMLElement;
+  await user.click(within(row).getByRole("button", { name: /^详情/ }));
+  const runs = within(row).getByRole("region", { name: "运行记录" });
+  await within(runs).findByText("还没有运行过");
+  act(() => {
+    queryClient.setQueryData(
+      automationKeys.list(),
+      withTriggers.map((entry) =>
+        entry.id === "auto-1"
+          ? { ...entry, lastRun: { at: FIRINGS[0]!.at, status: "running" } }
+          : entry,
+      ),
+    );
+  });
+  await waitFor(() =>
+    expect(within(runs).getAllByRole("listitem")).toHaveLength(4),
+  );
 });
 
 test("an automation that never ran says so in its run history", async () => {
