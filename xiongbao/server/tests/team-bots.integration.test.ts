@@ -7,7 +7,7 @@ import {
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, like } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { computerAccessCheck } from "../src/agents/computer-access";
 import { runsIsolated } from "../src/agents/isolation";
@@ -29,6 +29,7 @@ import { createDatabase } from "../src/db/client";
 import {
   agentProfiles,
   agents,
+  auditEvents,
   channels,
   intelligenceChannelMappings,
   users,
@@ -987,5 +988,158 @@ describe("Team Bots in PostgreSQL", () => {
       groups: [],
     });
     expect((await stampsOf(copy.id)).publications).toEqual([TEAM_TENANT]);
+  });
+});
+
+describe("Team Bot publications in the audit trail", () => {
+  /** What the trail says about publishing this Bot, oldest first, as `platform` reads it. */
+  const trailOf = (botId: string) =>
+    asPlatform(() =>
+      database
+        .select({
+          eventType: auditEvents.eventType,
+          actorUserId: auditEvents.actorUserId,
+          tenantId: auditEvents.tenantId,
+          payload: auditEvents.payload,
+        })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.targetType, "agent"),
+            eq(auditEvents.targetId, botId),
+            like(auditEvents.eventType, "team_bot.%"),
+          ),
+        )
+        .orderBy(asc(auditEvents.createdAt), asc(auditEvents.id)),
+    );
+
+  test("each publish leaves a row saying who it reaches, filed with the owner", async () => {
+    const owner = await person("admin");
+    const teammate = await person();
+    const bot = await privateBot(owner);
+    await publish(owner, bot, { audience: "team", emails: [], groups: [] });
+    expect(
+      (
+        await teamBotRequest(owner, "PUT", `/${bot}/publication`, {
+          audience: "people",
+          emails: [teammate.email.toUpperCase()],
+          groups: ["eng", "eng "],
+        })
+      ).status,
+    ).toBe(204);
+
+    expect(await trailOf(bot)).toEqual([
+      {
+        eventType: "team_bot.published",
+        actorUserId: owner.id,
+        tenantId: owner.id,
+        payload: {
+          change: "published",
+          name: "Release Helper",
+          audience: "team",
+          people: [],
+          groups: [],
+        },
+      },
+      {
+        eventType: "team_bot.published",
+        actorUserId: owner.id,
+        tenantId: owner.id,
+        payload: {
+          change: "audience_changed",
+          name: "Release Helper",
+          audience: "people",
+          // Who, by account rather than by the address typed: an address can change hands.
+          people: [teammate.id],
+          groups: ["eng"],
+        },
+      },
+    ]);
+  });
+
+  test("a refused publish leaves no row", async () => {
+    const owner = await person("admin");
+    const member = await person();
+    const undescribed = await privateBot(owner, "  ");
+    await expect(
+      publish(owner, undescribed, { audience: "team", emails: [], groups: [] }),
+    ).rejects.toThrow(TeamBotRefusedError);
+    const bot = await privateBot(owner);
+    await expect(
+      publish(owner, bot, {
+        audience: "people",
+        emails: ["nobody-signed-in@example.test"],
+        groups: [],
+      }),
+    ).rejects.toThrow(TeamBotRefusedError);
+    // Not an administrator: only an administrator publishes.
+    const theirs = await privateBot(member);
+    await expect(
+      publish(member, theirs, { audience: "team", emails: [], groups: [] }),
+    ).rejects.toThrow(TeamBotForbiddenError);
+    expect(await trailOf(undescribed)).toEqual([]);
+    expect(await trailOf(bot)).toEqual([]);
+    expect(await trailOf(theirs)).toEqual([]);
+  });
+
+  test("the owner's unpublish is a row of their own", async () => {
+    const owner = await person("admin");
+    const bot = await privateBot(owner);
+    await publish(owner, bot, { audience: "team", emails: [], groups: [] });
+    expect(
+      (await teamBotRequest(owner, "DELETE", `/${bot}/publication`)).status,
+    ).toBe(204);
+    // Nothing left to take back: no second row.
+    expect(
+      (await teamBotRequest(owner, "DELETE", `/${bot}/publication`)).status,
+    ).toBe(404);
+
+    expect((await trailOf(bot)).slice(1)).toEqual([
+      {
+        eventType: "team_bot.unpublished",
+        actorUserId: owner.id,
+        tenantId: owner.id,
+        payload: {
+          name: "Release Helper",
+          audience: "team",
+          owner: owner.id,
+          // A public Bot stays reachable unpublished; a private one goes back to its owner.
+          visibility: "private",
+        },
+      },
+    ]);
+  });
+
+  test("an administrator's unpublish of another person's Bot names the administrator, filed with the owner", async () => {
+    const owner = await person("admin");
+    const admin = await person("admin");
+    const teammate = await person();
+    const bot = await privateBot(owner);
+    await publish(owner, bot, {
+      audience: "people",
+      emails: [teammate.email],
+      groups: [],
+    });
+    // Refused from a frame that is not theirs: no row.
+    expect(
+      (await teamBotRequest(teammate, "DELETE", `/${bot}/publication`)).status,
+    ).toBe(404);
+    expect(
+      (await teamBotRequest(admin, "DELETE", `/${bot}/publication`)).status,
+    ).toBe(204);
+
+    expect((await trailOf(bot)).slice(1)).toEqual([
+      {
+        eventType: "team_bot.unpublished",
+        actorUserId: admin.id,
+        tenantId: owner.id,
+        payload: {
+          name: "Release Helper",
+          audience: "people",
+          owner: owner.id,
+          visibility: "private",
+        },
+      },
+    ]);
   });
 });
