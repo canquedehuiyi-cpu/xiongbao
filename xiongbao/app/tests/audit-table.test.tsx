@@ -13,7 +13,9 @@ import type { ReactNode } from "react";
 import {
   type AuditEvent,
   botText,
+  decisionText,
   subjectText,
+  whatText,
 } from "@/components/audit/audit-cells";
 import { AuditPage } from "@/components/manage/audit-page";
 import { agentKeys } from "@/lib/agents/queries";
@@ -152,6 +154,46 @@ test("a row about a Bot names it under Bot, not under On", () => {
     id === "general-assistant" ? "General Assistant" : id;
   expect(botText(routed, nameFor)).toBe("General Assistant");
   expect(subjectText(routed)).toBe("");
+});
+
+test("a Team Bot publication says who it reaches, and a change of audience says so", () => {
+  const published = (payload: Record<string, unknown>) =>
+    ({
+      ...event("e5", "team_bot.published", "2026-10-27T12:00:00Z"),
+      targetType: "agent",
+      targetId: "release-helper",
+      payload,
+    }) as unknown as AuditEvent;
+  const toTeam = published({
+    change: "published",
+    name: "Release Helper",
+    audience: "team",
+    people: [],
+    groups: [],
+  });
+  expect(whatText(toTeam)).toBe("发布团队 Bot");
+  expect(subjectText(toTeam)).toBe("全体成员");
+  // Not "allowed": nothing asked for anything; the Bot was published.
+  expect(decisionText(toTeam)).toBe("已发布，范围内的人能用");
+  const toPeople = published({
+    change: "audience_changed",
+    name: "Release Helper",
+    audience: "people",
+    people: ["u1", "u2"],
+    groups: ["eng", "sales"],
+  });
+  expect(whatText(toPeople)).toBe("更改团队 Bot 的使用范围");
+  expect(subjectText(toPeople)).toBe("2 人，组：eng、sales");
+  expect(
+    subjectText(published({ audience: "people", people: [], groups: ["eng"] })),
+  ).toBe("组：eng");
+  const unpublished = {
+    ...published({ name: "Release Helper", audience: "team", owner: "u1" }),
+    eventType: "team_bot.unpublished",
+  } as AuditEvent;
+  expect(whatText(unpublished)).toBe("取消发布团队 Bot");
+  expect(subjectText(unpublished)).toBe("");
+  expect(decisionText(unpublished)).toBe("已取消发布，队友不能再用");
 });
 
 test("the Outcome button narrows the rows to the outcomes ticked", async () => {

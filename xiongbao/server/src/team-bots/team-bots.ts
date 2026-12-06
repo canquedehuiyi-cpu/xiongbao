@@ -613,7 +613,11 @@ export function createTeamBots(options: {
             // `published_by` is a fixed link (0122 row guard); only the owner publishes anyway.
             set: { audience: input.audience },
           })
-          .returning({ agentId: teamBotPublications.agentId });
+          .returning({
+            agentId: teamBotPublications.agentId,
+            // A row the upsert inserted has no deleting transaction yet; one it updated does.
+            inserted: sql<boolean>`(xmax = 0)`,
+          });
         if (published.length !== 1) throw new TeamBotNotFoundError();
         await tx
           .delete(teamBotAudience)
@@ -634,6 +638,24 @@ export function createTeamBots(options: {
         ];
         if (input.audience === "people" && rows.length)
           await tx.insert(teamBotAudience).values(rows);
+        // In the same transaction: a publish that did not happen leaves no row.
+        await recordAuditEvent(createAuditStore(tx as unknown as Database), {
+          eventType: "team_bot.published",
+          targetType: "agent",
+          targetId: botId,
+          actorUserId: actor.id,
+          payload: {
+            change: published[0]?.inserted ? "published" : "audience_changed",
+            name: bot.name,
+            audience: input.audience,
+            // By account rather than by the address typed: an address can change hands.
+            people:
+              input.audience === "people"
+                ? people.map((person) => person.id).sort()
+                : [],
+            groups: input.audience === "people" ? groups : [],
+          },
+        });
       });
     },
 
@@ -670,7 +692,10 @@ export function createTeamBots(options: {
         const removed = await tx
           .delete(teamBotPublications)
           .where(eq(teamBotPublications.agentId, botId))
-          .returning({ agentId: teamBotPublications.agentId });
+          .returning({
+            agentId: teamBotPublications.agentId,
+            audience: teamBotPublications.audience,
+          });
         if (!removed.length) throw new TeamBotNotFoundError();
         // Thrown inside the transaction, so the delete above is rolled back.
         if (!ownerUserId && bot.visibility !== "public")
@@ -684,6 +709,18 @@ export function createTeamBots(options: {
           bot.visibility !== "public"
         )
           await moveToOwner(tx, botId, ownerUserId);
+        // In this frame (the owner's, or `platform` for a Bot nobody owns), naming who did it.
+        await recordAuditEvent(createAuditStore(tx as unknown as Database), {
+          eventType: "team_bot.unpublished",
+          targetType: "agent",
+          targetId: botId,
+          actorUserId: actor.id,
+          payload: {
+            name: bot.name,
+            audience: removed[0]?.audience,
+            owner: ownerUserId,
+          },
+        });
       });
     },
 
