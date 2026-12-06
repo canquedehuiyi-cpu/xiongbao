@@ -198,8 +198,18 @@ export function findBash(): string {
  *
  * The marks' variables are read-only, so neither the Bot nor a person can switch them off by accident
  * and leave every later command waiting for an end that never comes. PS1 stays theirs.
+ *
+ * THE TURN FILE. Each prompt mark carries the id of the command it ends, read from `turnFile`, which
+ * this process writes before it sends a command (`run`). Its `2>/dev/null` comes BEFORE the `<`: bash
+ * opens redirections left to right, and with it after, a file that could not be opened was reported on
+ * the terminal before every prompt (v0.2.21 验收第 09 条).
+ *
+ * `null` for a shell started through `command`: the employee's own user's terminal, which only a person
+ * types into (the employee's commands go through the helper's `run`) and so carries no turns. The file
+ * lives in this process's private directory, which that user cannot open, and naming it there printed
+ * "Permission denied" at every prompt; the mark still arrives, with no turn in it.
  */
-function startupFile(turnFile: string): string {
+export function startupFile(turnFile: string | null): string {
   return `# The Bot's live shell. Written by the computer; see agent-computer/src/live-shell.ts.
 set +o histexpand
 unset HISTFILE MAILCHECK MAILPATH
@@ -209,8 +219,12 @@ stty -ixon 2>/dev/null
 __xiongbao_prompt() {
   local status=$?
   local turn=
-  IFS= read -r turn < '${turnFile}' 2>/dev/null
-  printf '\\033]${MARK_OSC};D;%s;%s\\007' "$turn" "$status"
+${
+  turnFile === null
+    ? ""
+    : `  IFS= read -r turn 2>/dev/null < '${turnFile}'
+`
+}  printf '\\033]${MARK_OSC};D;%s;%s\\007' "$turn" "$status"
 }
 PROMPT_COMMAND=__xiongbao_prompt
 PS0='${STARTED.replace("\x1b", "\\033").replace("\x07", "\\007")}'
@@ -447,7 +461,7 @@ export function createLiveShell(options: LiveShellOptions) {
     const child = Bun.spawn(
       options.command
         ? options.command({
-            rc: startupFile(turnFile),
+            rc: startupFile(null),
             env: Object.fromEntries(
               Object.entries(env).filter(
                 ([, value]) => !value.includes("\n") && !value.includes("\0"),
