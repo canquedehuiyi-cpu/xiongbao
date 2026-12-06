@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useState } from "react";
 import {
   PANEL_FACE,
   PROFILE_TAG,
@@ -41,6 +41,16 @@ export const Route = createFileRoute("/_authed/_app/team-bots")({
   beforeLoad: teamOnly("/bots"),
   component: TeamBotsPage,
 });
+
+/*
+ * Chromium and Edge submit a form when Enter is pressed on one of its radio buttons, and 「整个团队」 is
+ * the one checked when the form opens: moving through the choices with the keyboard published the Bot
+ * to everybody before anyone pressed 发布到团队 (acceptance report v0.2.21, problem 14). On a choice,
+ * Enter does nothing; publishing is the button.
+ */
+const enterDoesNotPublish = (event: KeyboardEvent<HTMLInputElement>) => {
+  if (event.key === "Enter") event.preventDefault();
+};
 
 const list = (value: string) =>
   value
@@ -378,6 +388,7 @@ function PublishForm({ botId, current }: { botId: string; current?: TeamBot }) {
             checked={audience === "team"}
             name={`audience-${botId}`}
             onChange={() => setAudience("team")}
+            onKeyDown={enterDoesNotPublish}
             type="radio"
           />
           整个团队
@@ -388,6 +399,7 @@ function PublishForm({ botId, current }: { botId: string; current?: TeamBot }) {
             checked={audience === "people"}
             name={`audience-${botId}`}
             onChange={() => setAudience("people")}
+            onKeyDown={enterDoesNotPublish}
             type="radio"
           />
           指定的人或分组
