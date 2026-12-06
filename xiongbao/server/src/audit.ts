@@ -488,6 +488,16 @@ export const auditEventTypes = [
   "component.refused",
 
   /*
+   * A Team Bot published to the team, or the people it reaches changed (`change: published |
+   * audience_changed`), and taken back. Written in the same transaction as the publication, in the
+   * owner's frame, so a publish that did not happen leaves no row and an administrator's unpublish of
+   * another person's Bot is filed with that owner, naming the administrator as actor. `people` are
+   * account ids, not the addresses typed; `owner` on an unpublish is whose Bot it was.
+   */
+  "team_bot.published",
+  "team_bot.unpublished",
+
+  /*
    * A component reading real data, rather than being handed figures by a model.
    *
    * Recorded like any other tool call because that is what it is: something acting on this

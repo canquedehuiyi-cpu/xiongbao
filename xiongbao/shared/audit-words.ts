@@ -159,6 +159,8 @@ export const AUDIT_EVENT_WORDS: Readonly<Record<string, string>> = {
   "component.revoked": "从员工收回组件",
   "component.published": "发布组件",
   "component.unpublished": "取消发布组件",
+  "team_bot.published": "发布团队 Bot",
+  "team_bot.unpublished": "取消发布团队 Bot",
   "component.draft_saved": "保存组件草稿",
   "component.description_updated": "更新组件说明",
   "component.refused": "展示组件",
