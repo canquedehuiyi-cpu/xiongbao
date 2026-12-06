@@ -90,6 +90,7 @@ tests/audit-ask.test.tsx
 tests/audit-connect-app-rows.test.tsx
 tests/audit-dry-run-label.test.tsx
 tests/audit-event-words.test.tsx
+tests/audit-export-narrowed.test.tsx
 tests/audit-export-truncated.test.tsx
 tests/audit-export-url.test.ts
 tests/audit-folder-actions.test.tsx

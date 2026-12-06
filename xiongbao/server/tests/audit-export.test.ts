@@ -309,3 +309,62 @@ describe("GET /api/admin/audit-events?format=csv", () => {
     expect(body.events).toHaveLength(1);
   });
 });
+
+/*
+ * The Audit page writes the file itself when its search box or a filter button narrowed the table to
+ * rows already on the page (v0.2.21 acceptance case 16). Taking those rows out is still an export, and
+ * the page records it here before it hands over the file.
+ */
+describe("POST /api/admin/audit-events/exports", () => {
+  const post = (store: AuditStore | undefined, body: unknown) =>
+    appWith(readerOf([{ events: [] }]).reader, store).request(
+      "http://xiongbao.local/api/admin/audit-events/exports",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+
+  test("records the narrowed export with who, how much, the view and what narrowed it", async () => {
+    const { store, recorded } = storeOf();
+    const response = await post(store, {
+      view: "?eventType=computer.action_allowed&cursor=abc&limit=50",
+      rows: 2,
+      search: "xbqa1206",
+      facets: { bot: ["bot-1"] },
+    });
+    expect(response.status).toBe(204);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({
+      eventType: "audit.exported",
+      targetType: "audit_trail",
+      actorUserId: "admin",
+      payload: {
+        format: "csv",
+        rows: 2,
+        truncated: false,
+        filters: { eventType: "computer.action_allowed" },
+        narrowed: { search: "xbqa1206", facets: { bot: ["bot-1"] } },
+      },
+    });
+    const filters = (recorded[0]?.payload as { filters?: object } | undefined)
+      ?.filters;
+    expect(filters).not.toHaveProperty("cursor");
+    expect(filters).not.toHaveProperty("limit");
+  });
+
+  test("a malformed record is a 400 and nothing is recorded", async () => {
+    const { store, recorded } = storeOf();
+    for (const body of [
+      { view: "", rows: -1 },
+      { view: "", rows: 1.5 },
+      { view: "", rows: AUDIT_EXPORT_MAX_ROWS + 1 },
+      { view: "?from=not-a-date", rows: 1 },
+      { view: "", rows: 1, facets: { bot: "bot-1" } },
+    ]) {
+      expect((await post(store, body)).status).toBe(400);
+    }
+    expect(recorded).toHaveLength(0);
+  });
+});
