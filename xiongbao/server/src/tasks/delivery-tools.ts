@@ -31,6 +31,7 @@ import {
 import {
   FILE_DELIVERY_HINT,
   PHYSICAL_BOUNCE_KEY,
+  physicalBounceNote,
   physicalBounceReason,
   physicalGateOn,
   uncheckedPhysical,
@@ -633,7 +634,7 @@ export function deliveryTools(options: {
             bounced: true,
             [PHYSICAL_BOUNCE_KEY]: true,
             reason: physicalBounceReason(),
-            note: "没交上：卡片没动。把产物存成文件后用 workspace_file 交付。",
+            note: physicalBounceNote(),
           });
         }
         /*
