@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { createDatabase } from "../src/db/client";
 import {
+  acpTurns,
   agents,
   responsibilities,
   responsibilityEvents,
@@ -10,6 +11,9 @@ import {
   routineRuns,
   routines,
   tasks,
+  threadRunLiveness,
+  threadRuns,
+  threads,
   users,
 } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -319,9 +323,137 @@ test("a card whose run is still open in its own ledger is left alone", async () 
   expect(await statusOf(ids.crew)).toBe("running");
 });
 
+/*
+ * A person's chat card stranded at `running` after its turn is over. The turn's own book says so:
+ * `thread_runs` has the turn, and `thread_run_liveness` says it finished, was interrupted, or (a turn
+ * from before that table) has no row at all. Nothing else will ever close such a card -- the turn that
+ * should have is gone -- and while it stays the employee reads as busy with it for good. A card whose
+ * turn is still running, whose work waits for a computer (an ACP turn the turn queued), or that a
+ * person follows is not a wreck.
+ */
+test("a chat card whose turn is over is closed; one whose turn is running or waiting is not", async () => {
+  const chat = {
+    over: randomUUID(),
+    interrupted: randomUUID(),
+    legacy: randomUUID(),
+    live: randomUUID(),
+    queuedForComputer: randomUUID(),
+    sentToComputer: randomUUID(),
+    followed: randomUUID(),
+    fresh: randomUUID(),
+    unwrittenToday: randomUUID(),
+    unwrittenForDays: randomUUID(),
+  };
+  const stale = 60 * 60_000;
+  const threadOf = (key: string) => `${suite}-thread-${key}`;
+  const runOf = (key: string) => `${suite}-run-${key}`;
+
+  async function chatCard(
+    key: keyof typeof chat,
+    input: {
+      ageMs: number;
+      /** What the turn's own book says; omitted, the turn never wrote a row. */
+      turn?: "finished" | "interrupted" | "running" | "no-liveness";
+      tracked?: boolean;
+    },
+  ) {
+    await runAsTenant(tenant, async () => {
+      if (input.turn) {
+        await database.insert(threads).values({
+          id: threadOf(key),
+          tenantId: tenant,
+          agentId: "agent-1",
+        });
+        await database.insert(threadRuns).values({
+          id: runOf(key),
+          tenantId: tenant,
+          threadId: threadOf(key),
+          agentId: "agent-1",
+          eventCount: 3,
+        });
+        if (input.turn !== "no-liveness")
+          await database.insert(threadRunLiveness).values({
+            runId: runOf(key),
+            tenantId: tenant,
+            status: input.turn,
+          });
+      }
+      await database.insert(tasks).values({
+        id: chat[key],
+        tenantId: tenant,
+        title: `chat card ${key} ${suite}`,
+        executorAgentId: "agent-1",
+        source: "chat",
+        status: "running",
+        tracked: input.tracked ?? false,
+        channelRef: threadOf(key),
+        runRef: runOf(key),
+        updatedAt: new Date(Date.now() - input.ageMs),
+      });
+    });
+  }
+
+  async function computerTurn(
+    key: keyof typeof chat,
+    status: "queued" | "sent",
+    withRunRef: boolean,
+  ) {
+    await runAsTenant(tenant, () =>
+      database.insert(acpTurns).values({
+        tenantId: tenant,
+        agentId: "agent-1",
+        threadId: threadOf(key),
+        deviceId: "laptop",
+        turnId: `${suite}-acp-${key}`,
+        status,
+        prompt: withRunRef
+          ? { content: [], runRef: runOf(key) }
+          : [{ type: "text", text: "活" }],
+      }),
+    );
+  }
+
+  await chatCard("over", { ageMs: stale, turn: "finished" });
+  await chatCard("interrupted", { ageMs: stale, turn: "interrupted" });
+  await chatCard("legacy", { ageMs: stale, turn: "no-liveness" });
+  await chatCard("live", { ageMs: stale, turn: "running" });
+  // The turn ended by queueing its work for an employee's computer: the run that does it closes it.
+  await chatCard("queuedForComputer", { ageMs: stale, turn: "finished" });
+  await computerTurn("queuedForComputer", "queued", true);
+  // A turn queued before the turn row named its card: the thread still has work on its way.
+  await chatCard("sentToComputer", { ageMs: stale, turn: "finished" });
+  await computerTurn("sentToComputer", "sent", false);
+  await chatCard("followed", { ageMs: stale, turn: "finished", tracked: true });
+  await chatCard("fresh", { ageMs: 60_000, turn: "finished" });
+  // No word of the turn written yet: within a day that is not proof it is over...
+  await chatCard("unwrittenToday", { ageMs: stale });
+  // ...but no turn runs for days without writing one.
+  await chatCard("unwrittenForDays", { ageMs: 3 * 24 * 60 * 60_000 });
+
+  await projector.reclaimAbandoned({ olderThanMs: 10 * 60_000 });
+
+  expect(await statusOf(chat.over)).toBe("failed");
+  expect(await statusOf(chat.interrupted)).toBe("failed");
+  expect(await statusOf(chat.legacy)).toBe("failed");
+  expect(await statusOf(chat.unwrittenForDays)).toBe("failed");
+  expect(await statusOf(chat.live)).toBe("running");
+  expect(await statusOf(chat.queuedForComputer)).toBe("running");
+  expect(await statusOf(chat.sentToComputer)).toBe("running");
+  expect(await statusOf(chat.followed)).toBe("running");
+  expect(await statusOf(chat.fresh)).toBe("running");
+  expect(await statusOf(chat.unwrittenToday)).toBe("running");
+});
+
 afterAll(async () => {
   await runAsTenant(tenant, () =>
     database.delete(tasks).where(eq(tasks.tenantId, tenant)),
+  );
+  // A thread takes its runs and their liveness rows with it.
+  await runAsTenant(tenant, () =>
+    database.delete(threads).where(eq(threads.tenantId, tenant)),
+  );
+  await runAsTenant(tenant, () =>
+    database.delete(acpTurns).where(eq(acpTurns.tenantId, tenant)),
   );
   /*
    * The ledgers go too, and the parents do the work: `routine_runs` and `responsibility_runs` both

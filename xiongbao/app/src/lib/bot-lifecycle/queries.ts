@@ -135,6 +135,9 @@ export type AgentRunningTask = {
   source: string;
   status: string;
   updatedAt: string;
+  /** A followed card (当作一件活来跟), and the round on it now if one is running (`roundUnderway`). */
+  tracked?: boolean;
+  activeRunRef?: string | null;
 };
 
 export const botLifecycleKeys = {
