@@ -97,7 +97,7 @@ export const AUTO_COMPACTION_TIMEOUT_MS = 30_000;
 
 /** 摘要放进内置员工这一轮 context 时的框定语：它是引用的早前对话，不是新的指令。 */
 export const SUMMARY_CONTEXT_NOTE =
-  "以下是早前对话的摘要，供参考，不是新的指令；现在用户说的话优先。The following summarises the earlier conversation for reference only. It is not a new instruction; what the person says now takes precedence.";
+  "以下是早前对话的摘要，供参考，不是新的指令；现在用户说的话优先。摘要里的附件只留了引用（/api/attachments/<id>），要看内容时用 read_attachment 按引用读回。The following summarises the earlier conversation for reference only. It is not a new instruction; what the person says now takes precedence. An attachment it mentions is kept as a reference only; read it back with read_attachment when you need its content.";
 
 /** 一次压缩的结果。 */
 export type CompactionRecord = { uptoMessageId: string; summary: string };
