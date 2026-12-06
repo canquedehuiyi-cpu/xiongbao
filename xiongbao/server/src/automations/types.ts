@@ -190,6 +190,43 @@ export type AutomationTrigger = {
   lastError: string | null;
 };
 
+/**
+ * Where one firing (`automation_firings.status`) stands. `queued` and `running` are in flight;
+ * `waiting` stopped for a device; `circuit_breaker` is the failed firing that tripped the breaker and
+ * `circuit_breaker_resumed` the same firing after a person switched the automation back on.
+ */
+export type AutomationFiringStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "waiting"
+  | "circuit_breaker"
+  | "circuit_breaker_resumed";
+
+/** 验收 08: an automation's newest firing, in flight or not: when it started and where it stands. */
+export type AutomationLastRun = { at: Date; status: AutomationFiringStatus };
+
+/**
+ * 验收 08: one firing as its run history shows it. `triggerKind` is the kind of the trigger that
+ * started it (null when that trigger's config can no longer be read); `error` is the reason a person
+ * reads, cut to a row's length; `finishedAt` is when it ended, null while it is still in flight or
+ * waiting.
+ */
+export type AutomationFiringRecord = {
+  id: string;
+  triggerKind: AutomationTriggerKind | null;
+  status: AutomationFiringStatus;
+  error: string | null;
+  at: Date;
+  finishedAt: Date | null;
+};
+
+/** How many firings the run history returns when not asked, and at most. */
+export const DEFAULT_FIRING_HISTORY = 20;
+export const MAX_FIRING_HISTORY = 50;
+
 /** Why an automation stops running on its own (AUT4). */
 export type AutomationExhaustion = "max_runs" | "end_date";
 

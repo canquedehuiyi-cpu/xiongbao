@@ -18,7 +18,11 @@ import type {
   EmployeePermissions,
 } from "@/lib/approvals";
 import type { AuthenticatedUser } from "@/lib/auth/queries";
-import type { Automation, AutomationTrigger } from "@/lib/automations/queries";
+import type {
+  Automation,
+  AutomationFiring,
+  AutomationTrigger,
+} from "@/lib/automations/queries";
 import type { AutonomousSummary } from "@/lib/autonomous/queries";
 import type { AvatarSourceState } from "@/lib/avatar/sources";
 import type {
@@ -1138,6 +1142,7 @@ const AUTOMATIONS: Automation[] = [
     runCount: 37,
     createdAt: at(1),
     breakerTripped: false,
+    lastRun: { at: at(111.5), status: "succeeded" },
   },
   {
     id: "automation-02",
@@ -1149,6 +1154,7 @@ const AUTOMATIONS: Automation[] = [
     runCount: 12,
     createdAt: at(4),
     breakerTripped: true,
+    lastRun: { at: at(100), status: "circuit_breaker" },
   },
   {
     id: "automation-03",
@@ -1160,8 +1166,62 @@ const AUTOMATIONS: Automation[] = [
     runCount: 9,
     createdAt: at(6),
     breakerTripped: false,
+    lastRun: { at: at(120), status: "succeeded" },
   },
 ];
+
+const firing = (
+  id: string,
+  triggerKind: AutomationFiring["triggerKind"],
+  status: AutomationFiring["status"],
+  hours: number,
+  error: string | null = null,
+): AutomationFiring => ({
+  id,
+  triggerKind,
+  status,
+  error,
+  at: at(hours),
+  finishedAt:
+    status === "running" || status === "queued" || status === "waiting"
+      ? null
+      : at(hours + 0.05),
+});
+
+/** Each automation's firings, newest first, as `GET /api/automations/:id/firings` answers them. */
+const AUTOMATION_FIRINGS: Record<string, AutomationFiring[]> = {
+  "automation-01": [
+    firing("firing-01-5", "schedule", "succeeded", 111.5),
+    firing(
+      "firing-01-4",
+      "schedule",
+      "failed",
+      87.5,
+      "Notion 授权已过期，请重新连接后再试。",
+    ),
+    firing("firing-01-3", "schedule", "succeeded", 63.5),
+    firing(
+      "firing-01-2",
+      "schedule",
+      "skipped",
+      39.5,
+      "上一次还没跑完，这次跳过。",
+    ),
+    firing("firing-01-1", "schedule", "succeeded", 15.5),
+  ],
+  "automation-02": [
+    firing(
+      "firing-02-3",
+      "webhook",
+      "circuit_breaker",
+      100,
+      "价格接口返回 503，连续 3 次失败，已熔断停用。",
+    ),
+    firing("firing-02-2", "webhook", "failed", 99, "价格接口返回 503。"),
+    firing("firing-02-1", "webhook", "failed", 98, "价格接口返回 503。"),
+  ],
+  "automation-03": [firing("firing-03-1", "schedule", "succeeded", 120)],
+};
 
 /** Each automation's triggers, as `GET /api/automations/:id` answers them. */
 const AUTOMATION_TRIGGERS: Record<string, AutomationTrigger[]> = {
@@ -2270,6 +2330,17 @@ const routes: [method: string, pattern: RegExp, handler: Handler][] = [
       return found
         ? ok({ automation: found, triggers: AUTOMATION_TRIGGERS[id] ?? [] })
         : { status: 404, body: { error: "没有这条自动任务" } };
+    },
+  ],
+  [
+    "GET",
+    /^\/api\/automations\/([^/]+)\/firings$/,
+    (c) => {
+      const id = decodeURIComponent(c.match[1]!);
+      const found = list(c, AUTOMATIONS).find((entry) => entry.id === id);
+      return found
+        ? ok({ firings: AUTOMATION_FIRINGS[id] ?? [] })
+        : { status: 404, body: { error: "找不到这个自动任务。" } };
     },
   ],
   ["GET", /^\/api\/wakerflows$/, (c) => ok({ flows: list(c, FLOWS) })],
