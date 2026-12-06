@@ -426,7 +426,7 @@ function failedCall(error: unknown): string {
  * read fresh for the same reason: a grant added a minute ago has to count on the next run.
  */
 export async function grantedSkills(options: {
-  store: PluginStore;
+  store: Pick<PluginStore, "listForAgent">;
   botId: string;
 }): Promise<SelectableSkill[]> {
   const granted = await options.store.listForAgent(options.botId);

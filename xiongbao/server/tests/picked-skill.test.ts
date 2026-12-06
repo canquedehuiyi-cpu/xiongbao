@@ -20,6 +20,7 @@ import {
 } from "../src/copilot";
 import {
   heldSkillsGuidance,
+  heldSkillText,
   leadingSkillCommand,
   PICKED_SKILL_PROP,
   type PickableSkill,
@@ -519,9 +520,25 @@ describe("员工知道自己手上握着哪些技能", () => {
     expect(heldSkillsGuidance([])).toBeUndefined();
   });
 
-  test("告诉它：要用哪一条，得让人把消息以那条命令开头", () => {
+  /*
+   * 用户 2026-12-06 批准（v0.2.21 验收第 07 条，用例 28）：原来这条钉的是「要用哪一条，得让人把消息以那条命令开头」，
+   * 人用自然语言点名技能时员工只能请人用命令重发，正文读不到。现在请求和清单里某条对得上时，员工先用 read_skill
+   * 带 id（就是 slug）读全文再照着做；以命令开头时正文已在 picked_skill 段里，不必再读。
+   */
+  test("对得上清单里的某条时先用 read_skill 带 id 读全文，不再请人用命令重发", () => {
     const text = heldSkillsGuidance([skill({})]) ?? "";
-    expect(text).toContain("starts with its command");
+    expect(text).toContain("read_skill");
+    // 模型要知道 id 是什么：清单每行的 `/slug` 去掉斜杠。
+    expect(text).toContain("id is its slug");
+    expect(text).toContain("/deploy");
+    expect(text).not.toContain("send it that way");
+    expect(text).not.toContain("ask them to send");
+  });
+
+  test("以命令开头时正文已在 picked_skill 段里，不必再读", () => {
+    const text = heldSkillsGuidance([skill({})]) ?? "";
+    expect(text).toContain("starts with /slug");
+    expect(text).toContain("no need to read it again");
   });
 
   /*
@@ -532,6 +549,52 @@ describe("员工知道自己手上握着哪些技能", () => {
   test("并且说明条件满足后正文在哪一段", () => {
     const text = heldSkillsGuidance([skill({})]) ?? "";
     expect(text).toContain("picked_skill");
+  });
+});
+
+/*
+ * read_skill 读一条员工持有的技能（v0.2.21 验收第 07 条）：读出的和人用 `/slug` 点名时给的正文同等——技能存的正文
+ * （包同步时附在末尾的附件清单也在里面）、档位的那一句。
+ */
+describe("read_skill 读出的持有技能", () => {
+  const MANIFEST =
+    "---\n本技能的附件（用 skills/list_skill_assets 与 skills/read_skill_asset 按步读取）：\n- assets/template.html（1.2KB，text/html）";
+  const held: PickableSkill = {
+    slug: "report-page",
+    title: "Report page",
+    instructions: `Fill the template and save it.\n\n${MANIFEST}`,
+    runnable: "degraded",
+    blockedReasonRef: "文件 references/extra.md 未入包。",
+  };
+
+  test("带着标题、id、全文（含附件清单）和档位提示", () => {
+    const text = heldSkillText(held);
+    expect(text).toContain("(id: report-page)");
+    expect(text).toContain("Report page");
+    expect(text).toContain("Fill the template and save it.");
+    expect(text).toContain("assets/template.html");
+    expect(text).toContain("skills/read_skill_asset");
+    expect(text).toContain("only partly run this skill as written");
+    expect(text).toContain("references/extra.md");
+  });
+
+  test("和点名时给的正文同等：点名那段里的正文与档位都在读出的结果里", () => {
+    const picked =
+      pickedSkillGuidance(
+        { messages: [{ id: "q", role: "user", content: "/report-page" }] },
+        [held],
+      ) ?? "";
+    const text = heldSkillText(held);
+    // 点名那段去掉开头那句引导，剩下的（正文、档位）一字不差地在读出的结果里。
+    const body = picked.split("\n\n").slice(1).join("\n\n");
+    expect(body.length).toBeGreaterThan(0);
+    expect(text).toContain(body);
+  });
+
+  test("full 的技能不加档位那一句", () => {
+    const text = heldSkillText({ ...held, runnable: "full" });
+    expect(text).not.toContain("partly");
+    expect(text).not.toContain("cannot run");
   });
 });
 

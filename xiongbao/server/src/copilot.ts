@@ -76,7 +76,6 @@ import {
   CoworkerUnavailableError,
 } from "./agents/agent-resolver";
 import { askEndsTurnOn, askedPerson } from "./agents/ask-end";
-import { wrapUpOn } from "./agents/wrap-up";
 import { attributeBotAnswers } from "./agents/bot-answers";
 import { RUN_ASSERTION_PROP, runAssertionIn } from "./agents/callback-token";
 import { frameworkLabel, frameworkOf } from "./agents/framework";
@@ -137,6 +136,7 @@ import {
   withToolSearch,
 } from "./agents/tool-search";
 import { sayingWhenUnreachable } from "./agents/unreachable";
+import { wrapUpOn } from "./agents/wrap-up";
 import {
   type DecisionWaits,
   watchDecisionWaits,
@@ -180,7 +180,6 @@ import {
   builtInSkillGuidanceFor,
   fastPathChecksIn,
   heldSkillsGuidance,
-  isSelfWrittenSkill,
   matchedSkillChecks,
   skillGuidanceFor,
 } from "./plugins/picked-skill";
@@ -2283,17 +2282,27 @@ async function buildAgent(
   const heldSkillsFor = heldSkillsGuidance(skills);
   const holdsInstructions = skills.some((skill) => skill.instructions);
   /*
-   * 手上有自己写的技能、瘦身开着时，每一步都带着只读技能的 `read_skill`（参数只有一个 id，定义很小）；没有自己写的技能
-   * 就不给它，没有技能的员工不为它付每一步的定义。技能清单放在 `picked_skill` 段（`ownSkillsGuidance`），正文不放。
+   * 手上有任何一条带正文的技能，每一步都带着只读技能的 `read_skill`（参数只有一个 id，定义很小）：它读这位员工持有的
+   * 任何一条（授予它的、它自己写的，`skills/save-tool.ts` 的 `readHeldSkill`）。装上的技能，正文不管瘦身开没开都只在
+   * 人用 `/slug` 点名时进提示，人用自然语言点名时就靠它读（v0.2.21 验收第 07 条）；所以不再只看自己写的、也不再看
+   * 瘦身开关。一条带正文的技能都没有的员工不给，不为它付每一步的定义。
    */
-  const readsOwnSkills =
-    promptSlimOn() &&
-    skills.some(
-      (skill) => isSelfWrittenSkill(skill) && skill.instructions?.trim(),
-    );
+  const readsSkills = skills.some((skill) => skill.instructions?.trim());
   const granted = loaded.filter(
-    (tool) => tool.name !== READ_SKILL_TOOL || readsOwnSkills,
+    (tool) => tool.name !== READ_SKILL_TOOL || readsSkills,
   );
+  /*
+   * 浏览器给持有 `skill-creator` 的员工也注册了一个同名的 `read_skill`（`app/src/lib/copilot/skill-tools.tsx`，写技能前读
+   * 本人看得见的任何一条）。同名时服务器这一个会把它盖掉（运行时按名字合并，服务器的在后），写技能的员工就读不到它没持有的
+   * 技能了。所以这一轮浏览器带来了自己的 `read_skill`，就让给它：它读得到的（本人看得见的技能）包括这位员工持有的。
+   */
+  const yieldingReadSkill = <T extends { name: string }>(
+    tools: T[],
+    input: Pick<RunAgentInput, "tools">,
+  ): T[] =>
+    (input.tools ?? []).some((tool) => tool.name === READ_SKILL_TOOL)
+      ? tools.filter((tool) => tool.name !== READ_SKILL_TOOL)
+      : tools;
   const narrowing =
     selection &&
     skills.some((skill) => skill.tools.length > 0) &&
@@ -2407,7 +2416,10 @@ async function buildAgent(
       connectedVendors,
       // Every remote run, narrowed or not: its tools all reach its model in one request.
       async (input, limit) =>
-        (await selectionFor(input, undefined, limit)).offered,
+        yieldingReadSkill(
+          (await selectionFor(input, undefined, limit)).offered,
+          input,
+        ),
       loadAttachment,
       markAttachmentsSent,
       handoff,
@@ -2955,9 +2967,11 @@ async function buildAgent(
       const pickedSkill = pickedSkillForBuiltIn(input);
       // 重活分流（期 4）：先按规则看消息，有命中才查难任务模型和固定的 Codex、Claude Code 员工。
       const heavyFacts = await loadHeavyTaskFacts(agent.id, input.messages);
-      const { offered, pinned } = narrowing
+      const selected = narrowing
         ? await selectionFor(input, signal)
         : { offered: granted, pinned: new Set<string>() };
+      const offered = yieldingReadSkill(selected.offered, input);
+      const { pinned } = selected;
       signal.throwIfAborted();
       /*
        * The tool for handing work to another Bot is made per run, not per request.
