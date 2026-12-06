@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   attachmentsConfigFor,
   FILE_PICKER_ACCEPT,
+  uploadForFirstMessage,
   uploadToChannel,
 } from "@/components/channels/composer/attachments";
 import { MAX_IMAGE_BYTES } from "@/lib/channels/attachments";
@@ -221,5 +222,82 @@ describe("attachmentsConfigFor", () => {
     // the files `screenPickedFiles` goes to some trouble to accept.
     expect(offered).toContain(".txt");
     expect(offered).toContain(".md");
+  });
+});
+
+/**
+ * 新对话第一条消息的附件：对话建好之后由开始对话的流程一次传完（`lib/channels/start.ts`）。传好的附件要和
+ * 输入框当场上传得到的一模一样，第一条消息才能和以后带附件的消息走同一条路发出去。
+ */
+describe("uploadForFirstMessage", () => {
+  test("uploads each file in order under one upload group, as the composer's own uploads look", async () => {
+    const sent: { path: string; name: string; group: string }[] = [];
+    global.fetch = (async (path: string, init: RequestInit) => {
+      const body = init.body as FormData;
+      const picked = body.get("file") as File;
+      sent.push({
+        path,
+        name: picked.name,
+        group: String(body.get("uploadGroup")),
+      });
+      return jsonResponse(
+        {
+          id: `att_${sent.length}`,
+          name: picked.name,
+          // 服务器读过字节之后的说法，不是浏览器的。
+          mimeType: picked.name.endsWith(".png") ? "image/png" : "text/plain",
+        },
+        201,
+      );
+    }) as typeof fetch;
+
+    const attachments = await uploadForFirstMessage("chan_1", [
+      file("shot.png", "application/octet-stream"),
+      file("notes.txt", "text/plain"),
+    ]);
+
+    expect(sent.map(({ path, name }) => ({ path, name }))).toEqual([
+      { path: "/api/channels/chan_1/attachments", name: "shot.png" },
+      { path: "/api/channels/chan_1/attachments", name: "notes.txt" },
+    ]);
+    expect(sent[0]?.group).toBe(sent[1]?.group as string);
+    expect(sent[0]?.group.length).toBeGreaterThan(0);
+
+    expect(attachments).toHaveLength(2);
+    expect(attachments[0]).toMatchObject({
+      type: "image",
+      status: "ready",
+      filename: "shot.png",
+      source: {
+        type: "url",
+        value: "/api/attachments/att_1",
+        mimeType: "image/png",
+      },
+      metadata: { attachmentId: "att_1", filename: "shot.png" },
+    });
+    expect(attachments[1]).toMatchObject({
+      type: "document",
+      status: "ready",
+      filename: "notes.txt",
+      source: { type: "url", value: "/api/attachments/att_2" },
+      metadata: { attachmentId: "att_2", filename: "notes.txt" },
+    });
+    expect(attachments[0]?.id).not.toBe(attachments[1]?.id as string);
+  });
+
+  test("stops at the first file that cannot be uploaded, and says which", async () => {
+    let calls = 0;
+    global.fetch = (async () => {
+      calls += 1;
+      return jsonResponse({}, 500);
+    }) as unknown as typeof fetch;
+
+    await expect(
+      uploadForFirstMessage("chan_1", [
+        file("shot.png", "image/png"),
+        file("notes.txt", "text/plain"),
+      ]),
+    ).rejects.toThrow("「shot.png」没能上传");
+    expect(calls).toBe(1);
   });
 });

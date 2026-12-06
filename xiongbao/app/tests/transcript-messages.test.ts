@@ -73,6 +73,32 @@ describe("the first-message stash", () => {
     expect(takeFirstMessage("channel_never_stashed")).toBeNull();
   });
 
+  // 新对话页上一起发的附件：对话建好、附件传好之后随第一条消息交给对话，由那一屏和字一起发出去。
+  test("hands over the attachments uploaded with the first message", () => {
+    const attachment = {
+      id: "local-1",
+      type: "image" as const,
+      source: {
+        type: "url" as const,
+        value: "/api/attachments/att_1",
+        mimeType: "image/png",
+      },
+      filename: "shot.png",
+      status: "ready" as const,
+      metadata: { attachmentId: "att_1", filename: "shot.png" },
+    };
+    stashFirstMessage("channel_e", "", [attachment]);
+    expect(takeFirstMessage("channel_e")).toEqual({
+      text: "",
+      attachments: [attachment],
+    });
+  });
+
+  test("a first message with no attachments carries none", () => {
+    stashFirstMessage("channel_f", "hello", []);
+    expect(takeFirstMessage("channel_f")?.attachments).toBeUndefined();
+  });
+
   test("keeps two channels' messages apart", () => {
     stashFirstMessage("channel_c", "for c");
     stashFirstMessage("channel_d", "for d");

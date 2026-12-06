@@ -50,6 +50,7 @@ import { ProgressRow } from "@/components/channels/progress-row";
 import { stepLimitNotes } from "@/components/channels/step-limit-note";
 import { reasoningTimesSubscriber } from "@/components/channels/thinking-block";
 import {
+  type FirstMessage,
   seedMessage,
   takeFirstMessage,
   transcriptMessages,
@@ -469,6 +470,36 @@ export function toMessageContent(
   return trimmed ? [{ type: "text" as const, text: trimmed }, ...refs] : refs;
 }
 
+/**
+ * 新对话交过来的第一条消息（`takeFirstMessage`），拆成这一屏要的三样：先画出来的那一条（`seed`），和发出去时
+ * 交给 `say` 的字与附件。带附件时 `seed` 的内容用 `toMessageContent` 拼，和 `say` 发出去的那一条同一个样子，
+ * 所以对话接上之后换成服务器那一条时，画面不会变形。
+ *
+ * 导出只为测试，理由同 `toMessageContent`。
+ */
+export function firstTurn(
+  pending: FirstMessage,
+  id: string,
+): { seed: Message; text: string; attachments: Attachment[] } {
+  const attachments = pending.attachments ?? [];
+  if (attachments.length === 0) {
+    return {
+      seed: seedMessage(pending.text, id),
+      text: pending.text,
+      attachments,
+    };
+  }
+  return {
+    seed: {
+      id,
+      role: "user",
+      content: toMessageContent(pending.text.trim(), attachments),
+    },
+    text: pending.text,
+    attachments,
+  };
+}
+
 /** What the roster's "last thing said" reads when a message carried no caption. */
 function describeAttachments(attachments: readonly Attachment[]): string {
   if (attachments.length === 1) {
@@ -572,7 +603,7 @@ export function ChannelChat({
    */
   const [first] = useState(() => {
     const pending = takeFirstMessage(channel.id);
-    return pending ? { seed: seedMessage(pending.text, newId()) } : null;
+    return pending ? firstTurn(pending, newId()) : null;
   });
   const seed = first?.seed ?? null;
 
@@ -1831,10 +1862,9 @@ export function ChannelChat({
     // the seed has no box to go back into — it was typed on a screen that has already navigated
     // away. The transcript keeps the seeded message and the notice under it says what happened.
     // A `/` skill is still at the start of its words, where the server finds it.
+    // 新对话页上一起发的附件也在这里，已经传进这个对话，和以后带附件的消息走同一条路发出去。
     void sayRef
-      .current(
-        typeof pending.seed.content === "string" ? pending.seed.content : "",
-      )
+      .current(pending.text, pending.attachments)
       .catch(() => undefined);
 
     // Keep `seed` in state; transcriptMessages gives it up once the agent holds a user turn.

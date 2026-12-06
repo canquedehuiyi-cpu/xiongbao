@@ -223,6 +223,7 @@ tests/composer-attachment-strip.test.tsx
 tests/composer-attachments-ui.test.tsx
 tests/composer-attachments.test.ts
 tests/composer-collapse.test.tsx
+tests/composer-deferred-attachments.test.tsx
 tests/composer-dictation.test.tsx
 tests/composer-drawer-starter-tasks.test.tsx
 tests/composer-drop-guard.test.tsx
@@ -390,6 +391,7 @@ tests/navigation-rail.test.ts
 tests/navigation-without-page.test.tsx
 tests/needs-you.test.tsx
 tests/new-bot-sheet.test.tsx
+tests/new-conversation-attachments.test.tsx
 tests/new-conversation-model.test.tsx
 tests/new-conversation-skill.test.tsx
 tests/new-group-at-menu.test.tsx

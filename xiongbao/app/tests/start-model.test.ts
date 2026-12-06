@@ -51,3 +51,67 @@ test("a pick that cannot be saved discards the conversation, opens nothing, and 
   ).rejects.toThrow("That model isn't available. Pick another one.");
   expect(run.calls).toEqual(["create", "save c-1 gpt-4o null", "discard c-1"]);
 });
+
+/**
+ * 新对话第一条消息带的附件：对话建好（模型也存好）之后、打开之前上传，上传好的附件随第一条消息交给对话。
+ * 上传要求对话已经存在，所以只能排在建对话之后；又必须排在打开之前，因为打开就是发出第一条消息。
+ */
+function withFiles(uploadFails = false) {
+  const run = steps();
+  const opened: { channelId: string; attachments: unknown[] }[] = [];
+  return {
+    ...run,
+    upload: async (channelId: string, files: readonly File[]) => {
+      run.calls.push(
+        `upload ${channelId} ${files.map((file) => file.name).join(",")}`,
+      );
+      if (uploadFails) throw new Error("「shot.png」没能上传，请重试。");
+      return files.map((file) => ({ filename: file.name }));
+    },
+    open: async (channelId: string, attachments: unknown[] = []) => {
+      run.calls.push(`open ${channelId}`);
+      opened.push({ channelId, attachments });
+    },
+    opened,
+  };
+}
+
+const shot = new File(["png"], "shot.png", { type: "image/png" });
+const notes = new File(["hi"], "notes.txt", { type: "text/plain" });
+
+test("files picked before the conversation existed are uploaded after it is made and before it opens", async () => {
+  const run = withFiles();
+  await startWithModel({
+    pick: { model: "gpt-4o", effort: null },
+    files: [shot, notes],
+    ...run,
+  });
+  expect(run.calls).toEqual([
+    "create",
+    "save c-1 gpt-4o null",
+    "upload c-1 shot.png,notes.txt",
+    "open c-1",
+  ]);
+  expect(run.opened).toEqual([
+    {
+      channelId: "c-1",
+      attachments: [{ filename: "shot.png" }, { filename: "notes.txt" }],
+    },
+  ]);
+});
+
+test("with no files, nothing is uploaded", async () => {
+  const run = withFiles();
+  await startWithModel({ pick: null, files: [], ...run });
+  expect(run.calls).toEqual(["create", "open c-1"]);
+  expect(run.opened).toEqual([{ channelId: "c-1", attachments: [] }]);
+});
+
+test("a file that cannot be uploaded discards the conversation, opens nothing, and says so", async () => {
+  const run = withFiles(true);
+  const started = startWithModel({ pick: null, files: [shot], ...run });
+  await expect(started).rejects.toThrow("对话没有开始");
+  await expect(started).rejects.toThrow("「shot.png」没能上传");
+  expect(run.calls).toEqual(["create", "upload c-1 shot.png", "discard c-1"]);
+  expect(run.opened).toEqual([]);
+});

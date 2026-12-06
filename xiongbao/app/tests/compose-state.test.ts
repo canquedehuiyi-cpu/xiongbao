@@ -60,6 +60,13 @@ describe("canSend", () => {
     expect(canSend([KNOWLEDGE], "   ")).toBe(false);
   });
 
+  // 新对话的第一条消息可以只有附件：截图本身就是一条消息。
+  test("takes attachments in place of text", () => {
+    expect(canSend([KNOWLEDGE], "", 1)).toBe(true);
+    expect(canSend([KNOWLEDGE], "  ", 0)).toBe(false);
+    expect(canSend([], "", 1)).toBe(false);
+  });
+
   test("the cap is the server's limit for a group", () => {
     expect(MAX_RECIPIENTS).toBe(20);
   });
