@@ -940,6 +940,17 @@ test("an automation's detail lists its runs newest first, with how each started 
   expect(within(skipped).getByText("跳过")).toBeTruthy();
   expect(skipped.textContent).toContain("上一次还没跑完，这次跳过。");
   expect(within(waiting).getByText("等待设备")).toBeTruthy();
+  // A failure's reason reads as an alarm; a skip's does not, since nothing went wrong.
+  expect(
+    within(failed)
+      .getByText(/^原因：/)
+      .classList.contains("text-signal-ink"),
+  ).toBe(true);
+  expect(
+    within(skipped)
+      .getByText(/^原因：/)
+      .classList.contains("text-signal-ink"),
+  ).toBe(false);
 
   expect(
     calls.filter((call) => call.path.startsWith("/api/automations/auto-1/")),

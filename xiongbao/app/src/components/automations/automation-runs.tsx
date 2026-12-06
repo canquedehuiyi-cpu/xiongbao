@@ -63,9 +63,17 @@ function FiringRow({ firing }: { firing: AutomationFiring }) {
         ) : null}
         {firingStatusWord(firing.status)}
       </span>
-      {/* Why it failed or was skipped, in the words the server recorded. */}
+      {/* Why it failed or was skipped, in the words the server recorded. Red only for a failure: a
+          skip (paused, a full month, the last run still going) is not something that went wrong. */}
       {firing.error ? (
-        <span className="min-w-0 basis-full break-words text-signal-ink">
+        <span
+          className={cn(
+            "min-w-0 basis-full break-words",
+            firingFailed(firing.status)
+              ? "text-signal-ink"
+              : "text-muted-foreground",
+          )}
+        >
           原因：{firing.error}
         </span>
       ) : null}
