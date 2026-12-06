@@ -232,6 +232,7 @@ import {
   lastTurnOfGroup,
   lastTurnOfMessages,
 } from "./channels/next-steps";
+import { readAttachmentTools } from "./channels/read-attachment-tool";
 import { type ChannelStore, createChannelStore } from "./channels/routes";
 import { createStallGuard } from "./channels/stall-guard";
 import {
@@ -2943,6 +2944,17 @@ await startupLifecycle.run(async (startup) => {
       ownerUserId: actorId,
       agentId: botId,
       initiator,
+    }),
+    /*
+     * 按引用再读这段对话里早先附带的文件（`read_attachment`）：对话压缩后摘要里只留了附件的引用，长文本每轮也只
+     * 放得进开头一段。每位员工默认都有，工具权限里关掉 `bot/read_attachment` 即不给。以这一轮的人、在这一轮的
+     * 对话里读，和这一轮自己的附件同一个加载器。
+     */
+    ...readAttachmentTools({
+      load: (id, threadId) =>
+        runAsTenant(actorId, () =>
+          loadAttachmentForTurn(database, { actorId, threadId }, id),
+        ),
     }),
     // 心跳清单（`update_heartbeat_checklist`）：每位员工默认都有，工具权限里关掉 `bot/update_heartbeat_checklist` 即不给。
     ...heartbeatTools({

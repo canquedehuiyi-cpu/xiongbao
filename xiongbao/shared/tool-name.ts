@@ -758,6 +758,10 @@ const OWN_TOOLS: Record<string, OwnTool> = {
     running: "正在更新心跳清单",
     done: "更新了心跳清单",
   },
+  read_attachment: {
+    running: "正在读取早先的附件",
+    done: "读取了早先的附件",
+  },
   [OFFER_CHECK_IN_TOOL]: {
     running: "正在提议主动巡检",
     done: "提议了主动巡检",

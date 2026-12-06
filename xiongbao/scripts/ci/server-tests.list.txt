@@ -719,6 +719,7 @@ tests/quota-concurrency.integration.test.ts
 tests/quota-error-contract.test.ts
 tests/quota-token-usage.integration.test.ts
 tests/quota.test.ts
+tests/read-attachment-tool.test.ts
 tests/recorder-schema.integration.test.ts
 tests/release-status.test.ts
 tests/remote-approval-context.test.ts

@@ -152,6 +152,8 @@ function grantedForBoardTurn(): GrantedTool[] {
     // token 第五轮（用户 2026-11-20 批准）：这两个也排在检索后面，夹具里补上同名的桩。
     "report_refusal",
     "update_heartbeat_checklist",
+    // 按引用读回早先的附件，也排在检索后面。
+    "read_attachment",
   ].filter((name) => !have.has(name));
   return [...real, ...others.map(stub)];
 }

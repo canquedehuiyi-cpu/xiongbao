@@ -362,6 +362,8 @@ describe("outside content in the summary stays data", () => {
     );
     expect(value.startsWith(SUMMARY_CONTEXT_NOTE)).toBe(true);
     expect(value).toContain("早前对话摘要：摘要。");
+    // The summary keeps an attachment's ref and no more; the note says how to read it back.
+    expect(SUMMARY_CONTEXT_NOTE).toContain("read_attachment");
   });
 });
 
