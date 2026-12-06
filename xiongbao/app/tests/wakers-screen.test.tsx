@@ -9,8 +9,16 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor, within } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  renderHook,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
+import { useProfileStatus } from "@/components/bot-profile/waker-detail-sections";
 import type { AgentProfile } from "@/lib/agents/queries";
 import { agentKeys } from "@/lib/agents/queries";
 import {
@@ -25,8 +33,8 @@ import {
 } from "@/lib/waker-groups/queries";
 import { Route as BotsRoute } from "@/routes/_authed/_app/bots.index";
 import { seedQuietNeedsYou } from "./quiet-needs-you";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * Ticket 023 acceptance at the screen where a person names a crew (spec D1-D5).
@@ -320,6 +328,80 @@ test("the status line says what the board says, and 暂停 is the bot lifecycle,
     "暂停 (1)",
     "状态未知 (0)",
   ]);
+});
+
+/*
+ * 在跟的活（当作一件活来跟）从接下到验收一直是看板上的 running，两轮之间没有一轮在跑：员工那时是空闲的，
+ * 只有一轮挂在卡上（`activeRunRef`）时才是在线。员工墙和员工详情页的状态徽章说同一句话。
+ */
+test("a followed card between rounds leaves its coworker resting; a round on it is working", async () => {
+  const queryClient = seed([base, reviewer], [], []);
+  queryClient.setQueryData(runningTasksQueryOptions().queryKey, [
+    {
+      id: "followed-idle",
+      executorAgentId: "agent-1",
+      status: "running",
+      tracked: true,
+      activeRunRef: null,
+    },
+    {
+      id: "followed-round",
+      executorAgentId: "agent-2",
+      status: "running",
+      tracked: true,
+      activeRunRef: "run-2",
+    },
+  ]);
+  queryClientForDraw = queryClient;
+  const screen = draw();
+  await waitFor(() =>
+    expect(screen.getByText("Backend Engineer")).toBeTruthy(),
+  );
+  expect(badgeOf(screen, "Backend Engineer")).toBe("resting");
+  expect(badgeOf(screen, "Code Reviewer")).toBe("working");
+
+  // 员工详情页（和经典皮肤的对话顶栏）用的那条状态读取，同一个规则。
+  const profileClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  for (const id of ["agent-1", "agent-2"])
+    profileClient.setQueryData(botLifecycleKeys.lifecycle(id), {
+      agentId: id,
+      paused: false,
+      pausedAt: null,
+      notify: "all",
+    });
+  profileClient.setQueryData(botLifecycleKeys.runningTasks("agent-1"), [
+    {
+      id: "followed-idle",
+      title: "核对百度网盘里的文件",
+      executorAgentId: "agent-1",
+      source: "chat",
+      status: "running",
+      updatedAt: new Date().toISOString(),
+      tracked: true,
+      activeRunRef: null,
+    },
+  ]);
+  profileClient.setQueryData(botLifecycleKeys.runningTasks("agent-2"), [
+    {
+      id: "followed-round",
+      title: "改登录页",
+      executorAgentId: "agent-2",
+      source: "chat",
+      status: "running",
+      updatedAt: new Date().toISOString(),
+      tracked: true,
+      activeRunRef: "run-2",
+    },
+  ]);
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={profileClient}>{children}</QueryClientProvider>
+  );
+  const idle = renderHook(() => useProfileStatus("agent-1"), { wrapper });
+  const busy = renderHook(() => useProfileStatus("agent-2"), { wrapper });
+  expect(idle.result.current).toBe("resting");
+  expect(busy.result.current).toBe("working");
 });
 
 test("each card shows its avatar, its role, and links to its assembly and detail screens; the header creates one", async () => {

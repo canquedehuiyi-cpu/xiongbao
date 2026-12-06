@@ -110,6 +110,9 @@ export type RunningTask = {
   status: string;
   /** The machine device mode picked for this task; null in cloud mode or with none paired. */
   deviceId?: string | null;
+  /** A followed card (当作一件活来跟), and the round on it now if one is running (`roundUnderway`). */
+  tracked?: boolean;
+  activeRunRef?: string | null;
 };
 
 export function runningTasksQueryOptions() {

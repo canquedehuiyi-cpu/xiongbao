@@ -41,6 +41,11 @@ export function endTurn(runId: string): { tenantId: string; taskId: string }[] {
   }));
 }
 
+/** Whether the turn named by `runId` is running in this process right now. */
+export function turnInFlight(runId: string): boolean {
+  return turns.has(runId);
+}
+
 /** The key of the card the turn's entry filed for it, when it named one. */
 export function entryCardRefOf(runId: string): string | undefined {
   return turns.get(runId)?.entryCardRef;

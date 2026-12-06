@@ -66,6 +66,16 @@ export const isFollowed = (card: { tracked?: boolean }): boolean =>
   card.tracked === true;
 
 /**
+ * 看板上一张运行中的卡，此刻是不是真有一轮在做：不在跟的卡就是它那一轮；在跟的卡从接下到验收一直是
+ * running，只有一轮挂在上面（`activeRunRef`）时才是。员工的在线 / 忙碌按它算（服务端
+ * `agents/presence.ts` 的 `underway` 是同一个规则），两轮之间员工是空闲的，卡照旧在「进行中」。
+ */
+export const roundUnderway = (card: {
+  tracked?: boolean;
+  activeRunRef?: string | null;
+}): boolean => !isFollowed(card) || Boolean(card.activeRunRef);
+
+/**
  * 一张在跟卡在四列里的位置；不在跟的卡是 null，照原来的列走。取消的卡也算在「已验收」这一列，但折叠在
  * 列的下方（`folded`）。失败只用于不在跟的卡；万一在跟的卡读到它，按员工还在做放。
  */
