@@ -198,8 +198,10 @@ if [ "$healthy" = true ]; then
     token=$(cat /run/s6/container_environment/COMPUTER_TOKEN)
     cd /tmp && XIONGBAO_SMOKE_TOKEN=$token timeout 20 bun -e "
       const ws = new WebSocket(\"ws://127.0.0.1:4100/terminal?bot=$1&token=\" + process.env.XIONGBAO_SMOKE_TOKEN);
+      ws.binaryType = \"arraybuffer\";
       const said = [];
-      ws.addEventListener(\"message\", (e) => { if (typeof e.data === \"string\") said.push(e.data); });
+      const screen = new TextDecoder();
+      ws.addEventListener(\"message\", (e) => { if (typeof e.data === \"string\") said.push(e.data); else said.push(\"screen: \" + screen.decode(e.data, { stream: true })); });
       ws.addEventListener(\"error\", () => { console.log(\"socket error\"); process.exit(1); });
       setTimeout(() => { console.log(said.join(\"\\n\")); ws.close(); process.exit(0); }, 5000);
     "
@@ -208,6 +210,13 @@ if [ "$healthy" = true ]; then
     pass "$A's live terminal opened"
   else
     fail "$A's live terminal opened (socket said: $(tr '\n' ' ' < "$T_TERM" | head -c 300))"
+  fi
+  # Its prompt hook reads no file this user cannot open: nothing complains before the first prompt
+  # (v0.2.21 验收第 09 条, where every prompt printed "Permission denied").
+  if grep -q '"type":"ready"' "$T_TERM" && ! grep -qiE 'permission denied|no such file' "$T_TERM"; then
+    pass "$A's live terminal starts without a startup error"
+  else
+    fail "$A's live terminal starts without a startup error (socket said: $(tr '\n' ' ' < "$T_TERM" | head -c 300))"
   fi
   # The terminal's own bash (started with its startup file on a pipe), as the employee, under runuser.
   term_pid=$(docker exec "$name" pgrep -u "$userA" -f -- '--rcfile /dev/fd/' 2>/dev/null | head -n 1 || true)
