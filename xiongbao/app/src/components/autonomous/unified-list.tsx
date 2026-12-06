@@ -45,6 +45,7 @@ import {
   automationDetailQueryOptions,
   automationKeys,
   automationListQueryOptions,
+  firingStatusWord,
   setAutomationEnabledMutationOptions,
   updateAutomationMutationOptions,
   wakerflowChoicesQueryOptions,
@@ -679,19 +680,11 @@ function EntryRow({
           <span title={entry.nextRunAt ?? undefined}>
             下次 {entry.nextRunAt ? relativeTime(entry.nextRunAt) : "—"}
           </span>
-          <span
-            title={
-              entry.source === "automation"
-                ? "自动任务的运行记录暂未开放查询"
-                : (entry.lastRunAt ?? undefined)
-            }
-          >
+          <span title={entry.lastRunAt ?? undefined}>
             最近{" "}
             {entry.lastRunAt
-              ? `${relativeTime(entry.lastRunAt)}${entry.lastStatus ? `（${statusWord(entry.lastStatus)}）` : ""}`
-              : entry.source === "automation"
-                ? "—"
-                : "从未运行"}
+              ? `${relativeTime(entry.lastRunAt)}${entry.lastStatus ? `（${lastStatusWord(entry)}）` : ""}`
+              : "从未运行"}
           </span>
         </div>
         <div className="flex items-center justify-end gap-2">
@@ -724,7 +717,7 @@ function EntryRow({
       {open ? (
         <div className="mt-3" id={detailId}>
           {entry.source === "automation" && automation ? (
-            <AutomationRow agentName={agentName} automation={automation} />
+            <AutomationRow agentName={agentName} automation={automation} runs />
           ) : raw ? (
             <RawDetail raw={raw} />
           ) : null}
@@ -732,6 +725,14 @@ function EntryRow({
       ) : null}
     </li>
   );
+}
+
+/** An automation's firing has its own words (等待设备, 熔断停用); every other kind, the shared ones. */
+function lastStatusWord(entry: UnifiedEntry): string {
+  const status = entry.lastStatus ?? "";
+  return entry.source === "automation"
+    ? firingStatusWord(status)
+    : statusWord(status);
 }
 
 function EntrySwitch({
@@ -1113,11 +1114,13 @@ function RoutineDetail({ routine }: { routine: Routine }) {
 
 /**
  * Re-read an automation's detail (its triggers and next run) when the list shows it changed: its run
- * count moved, or it was switched on or off. Unchanged automations keep their cached detail.
+ * count moved, or it was switched on or off. Unchanged automations keep their cached detail. Its run
+ * history is read again when its newest firing changed.
  */
 function useRefreshChangedDetails(list: readonly Automation[]) {
   const queryClient = useQueryClient();
   const seen = useRef(new Map<string, string>());
+  const seenRuns = useRef(new Map<string, string>());
   useEffect(() => {
     for (const automation of list) {
       const stamp = `${automation.runCount}:${automation.enabled}:${automation.breakerTripped ?? false}`;
@@ -1126,6 +1129,16 @@ function useRefreshChangedDetails(list: readonly Automation[]) {
       if (before !== undefined && before !== stamp) {
         void queryClient.invalidateQueries({
           queryKey: automationKeys.detail(automation.id),
+        });
+      }
+      // Its run history, read only while its 详情 is open, follows its newest firing: one that
+      // started, or one in flight that ended, which moves no run count.
+      const run = `${automation.lastRun?.at ?? ""}:${automation.lastRun?.status ?? ""}`;
+      const ran = seenRuns.current.get(automation.id);
+      seenRuns.current.set(automation.id, run);
+      if (ran !== undefined && ran !== run) {
+        void queryClient.invalidateQueries({
+          queryKey: automationKeys.firings(automation.id),
         });
       }
     }

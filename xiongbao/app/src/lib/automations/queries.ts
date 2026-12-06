@@ -48,6 +48,38 @@ export type Automation = {
    * reads them. Absent from older servers, where each detail is read on its own.
    */
   triggers?: AutomationTrigger[];
+  /**
+   * 验收 08: its newest firing, in flight or finished — when it started and where it stands — or
+   * null when it never fired. Absent from older servers and from a write's answer.
+   */
+  lastRun?: AutomationLastRun | null;
+};
+
+/** Where one firing stands, as `automation_firings.status` says (see `FIRING_STATUS_LABEL`). */
+export type AutomationFiringStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "waiting"
+  | "circuit_breaker"
+  | "circuit_breaker_resumed";
+
+export type AutomationLastRun = { at: string; status: AutomationFiringStatus };
+
+/**
+ * 验收 08: one firing in an automation's run history (`GET /api/automations/:id/firings`). The
+ * trigger kind is null when the trigger that started it can no longer be read; `error` is the reason
+ * a person reads; `finishedAt` is null while it is in flight or waiting.
+ */
+export type AutomationFiring = {
+  id: string;
+  triggerKind: AutomationTriggerConfig["kind"] | null;
+  status: AutomationFiringStatus;
+  error: string | null;
+  at: string;
+  finishedAt: string | null;
 };
 
 export type AutomationTrigger = {
@@ -83,6 +115,36 @@ export const TRIGGER_KIND_LABEL: Record<
   once: "一次性",
   webhook: "Hook / API",
 };
+
+/**
+ * A firing's outcome in words. Its own map, not the routines' `statusWord`: an automation's
+ * `waiting` is a wait for a device, and the breaker's two marks exist only here. A code not met yet
+ * is shown as it came.
+ */
+export const FIRING_STATUS_LABEL: Record<AutomationFiringStatus, string> = {
+  succeeded: "成功",
+  failed: "失败",
+  skipped: "跳过",
+  waiting: "等待设备",
+  queued: "排队中",
+  running: "运行中",
+  circuit_breaker: "熔断停用",
+  circuit_breaker_resumed: "已恢复",
+};
+
+export function firingStatusWord(status: string): string {
+  return FIRING_STATUS_LABEL[status as AutomationFiringStatus] ?? status;
+}
+
+/** A firing still under way: started (or about to) and not yet ended. */
+export function firingInFlight(status: string | null | undefined): boolean {
+  return status === "running" || status === "queued";
+}
+
+/** A firing that asks for attention: it failed, or it is the one that tripped the breaker. */
+export function firingFailed(status: string | null | undefined): boolean {
+  return status === "failed" || status === "circuit_breaker";
+}
 
 /**
  * Where it stands, in the order a person needs it: the breaker first (it is the one that asks for
@@ -122,11 +184,13 @@ export const automationKeys = {
   all: ["automations"] as const,
   list: () => ["automations", "list"] as const,
   detail: (id: string) => ["automations", "detail", id] as const,
+  firings: (id: string) => ["automations", "firings", id] as const,
   capabilities: () => ["automations", "capabilities"] as const,
   flows: () => ["automations", "wakerflows"] as const,
 };
 
 const LIST_FALLBACK = "自动任务加载失败，请稍后再试。";
+const FIRINGS_FALLBACK = "请稍后再试。";
 
 function automationPath(id: string): string {
   return `/api/automations/${encodeURIComponent(id)}`;
@@ -169,6 +233,26 @@ export function automationDetailQueryOptions(id: string) {
         automation: body.automation,
         triggers: body.triggers as AutomationTrigger[],
       };
+    },
+    refetchInterval: 300_000,
+  });
+}
+
+/**
+ * 验收 08: one automation's firings, newest first (the server's default page of 20). A body without
+ * the list is a failed read, not "never ran"; its message follows 运行记录加载失败：.
+ */
+export function automationFiringsQueryOptions(id: string) {
+  return queryOptions({
+    queryKey: automationKeys.firings(id),
+    queryFn: async (): Promise<AutomationFiring[]> => {
+      const firings = await client<unknown>(
+        `${automationPath(id)}/firings`,
+        "firings",
+        { fallback: FIRINGS_FALLBACK },
+      );
+      if (!Array.isArray(firings)) throw new Error(FIRINGS_FALLBACK);
+      return firings as AutomationFiring[];
     },
     refetchInterval: 300_000,
   });

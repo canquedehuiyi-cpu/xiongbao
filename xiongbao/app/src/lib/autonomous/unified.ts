@@ -4,6 +4,8 @@ import {
   type AutomationTrigger,
   automationHookPath,
   automationState,
+  firingFailed,
+  firingInFlight,
 } from "@/lib/automations/queries";
 import type { AutonomousSummary } from "@/lib/autonomous/queries";
 import type { ResponsibilityRecord } from "@/lib/responsibilities";
@@ -18,8 +20,8 @@ import type { RoutineRecord } from "@/lib/routines/queries";
  *  - a responsibility (长期职责): an employee started by events;
  *  - a proactive check-in (主动巡检): an employee on an interval.
  *
- * Nothing here is invented: a value no contract carries (an automation's last run) stays null and is
- * drawn as unknown, never filled in.
+ * Nothing here is invented: a value no contract carries (an automation's last run, from a server
+ * older than its `lastRun`) stays null and is drawn as never run, never filled in.
  */
 
 export type ExecutorKind = "employee" | "flow";
@@ -235,6 +237,8 @@ export function buildEntries(input: {
           .sort((a, b) => Date.parse(a) - Date.parse(b))[0]
       : undefined;
     const target = automation.target;
+    // Its newest firing (验收 08): absent from an older server, null when it never fired.
+    const lastRun = automation.lastRun ?? null;
     entries.push({
       key: `automation:${automation.id}`,
       source: "automation",
@@ -256,15 +260,17 @@ export function buildEntries(input: {
       triggers: (triggers ?? []).map(automationTrigger),
       triggersKnown: triggers !== undefined,
       enabled: live,
-      running: false,
+      running: firingInFlight(lastRun?.status),
+      // As for the other kinds: the newest firing failed (or tripped the breaker) asks for attention.
       failed:
         state === "breaker" ||
+        firingFailed(lastRun?.status) ||
         (triggers ?? []).some((trigger) => trigger.lastError !== null),
       stateLabel:
         state === "running" ? "已启用" : AUTOMATION_STATE_LABEL[state],
       nextRunAt: next ?? null,
-      lastRunAt: null,
-      lastStatus: null,
+      lastRunAt: lastRun?.at || null,
+      lastStatus: lastRun?.status ?? null,
       createdAt: automation.createdAt || null,
       createdRank: null,
     });

@@ -195,6 +195,7 @@ tests/auto-delivery-files.integration.test.ts
 tests/automation-ingress.integration.test.ts
 tests/automation-ingress.test.ts
 tests/automation-routes.test.ts
+tests/automation-run-history.integration.test.ts
 tests/automation-sweep.integration.test.ts
 tests/automation-waker-executor.test.ts
 tests/automations-model.test.ts
