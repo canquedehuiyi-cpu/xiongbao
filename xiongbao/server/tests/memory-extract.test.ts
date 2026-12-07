@@ -11,6 +11,7 @@ import {
   memoryCorrectionsEnabled,
   memoryExtractEnabled,
   parseExtraction,
+  saysOnlyThisTurn,
   similarity,
   turnTranscriptOf,
 } from "../src/memory/extract";
@@ -284,6 +285,59 @@ describe("轮次结束处的抽取函数", () => {
     expect(formed).toEqual([]);
   });
 
+  /*
+   * v0.2.21 验收第 15 条（用例 48）：验收员写明只用于这一轮的两条测试指令，被抽成了待复核的偏好。
+   */
+  test("人写明只适用于这一轮：不调用模型，不存", async () => {
+    const { extract, formed, modelCalls } = harness();
+    expect(
+      await extract({
+        ...turn,
+        messages: [
+          {
+            role: "user",
+            content:
+              "本轮测试：如果你不知道原试验名，只回复 UNKNOWN，这条只适用于本轮",
+          },
+        ],
+        reply: "UNKNOWN",
+      }),
+    ).toEqual({ saved: 0 });
+    expect(modelCalls).toEqual([]);
+    expect(formed).toEqual([]);
+  });
+
+  test("只看这一轮人说的话：更早一轮写过「本轮测试」不挡这一轮", async () => {
+    const { extract, modelCalls } = harness();
+    expect(
+      await extract({
+        ...turn,
+        messages: [
+          { role: "user", content: "本轮测试，只回复 OK" },
+          { role: "assistant", content: "OK" },
+          { role: "user", content: "我每周五都要发周报给团队，用要点的格式" },
+        ],
+      }),
+    ).toEqual({ saved: 1 });
+    expect(modelCalls).toEqual(["light"]);
+  });
+
+  test("限定说法旁边又说了以后：照常抽", async () => {
+    const { extract, modelCalls } = harness();
+    expect(
+      await extract({
+        ...turn,
+        messages: [
+          {
+            role: "user",
+            content: "这次测试先这样，以后周报每周五用要点格式发给团队",
+          },
+        ],
+      }),
+    ).toEqual({ saved: 1 });
+    expect(modelCalls).toEqual(["light"]);
+  });
+
   test("失败的一轮、没有模型、被关掉：都不抽", async () => {
     const failedTurn = harness();
     expect(await failedTurn.extract({ ...turn, failed: true })).toEqual({
@@ -326,6 +380,42 @@ describe("轮次结束处的抽取函数", () => {
     });
     expect(await extract(turn)).toEqual({ saved: 0 });
     expect(logs).toHaveLength(1);
+  });
+});
+
+describe("只管这一轮的说法", () => {
+  test("写明只适用于这一轮、这次测试或验收的，认得出", () => {
+    for (const words of [
+      "这条只适用于本轮",
+      "仅本轮有效：回答只写校验码",
+      "本轮测试，请只回复 UNKNOWN",
+      "这次测试里回答用英文",
+      "本次验收要求：只回 OK",
+      "仅此一次，用表格",
+      "只这一次不用写总结",
+    ])
+      expect(saysOnlyThisTurn(words)).toBe(true);
+  });
+  test("没有限定、或者同时说了以后的，不算", () => {
+    for (const words of [
+      "我每周五都要发周报给团队，用要点的格式",
+      "这次测试先这样，以后都用要点格式",
+      "本轮测试之后，今后每次都先给结论",
+      "从现在起，本次验收的格式就是默认格式",
+      "每次都只回复要点，本轮测试也一样",
+    ])
+      expect(saysOnlyThisTurn(words)).toBe(false);
+  });
+  test("提示词说清：只管这一轮的指令、只规定这一次回答怎么写的，都不记", () => {
+    expect(EXTRACTION_SYSTEM).toContain(
+      "instructions the person says apply only to this turn, this task, a test or an acceptance check",
+    );
+    expect(EXTRACTION_SYSTEM).toContain(
+      "instructions that only shape this one reply",
+    );
+    expect(EXTRACTION_SYSTEM).toContain(
+      "the person changes what they want only for a test",
+    );
   });
 });
 
