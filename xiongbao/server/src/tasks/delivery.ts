@@ -354,7 +354,14 @@ export type Delivery = {
     tenantId: string,
     taskId: string,
   ): Promise<
-    | { ok: true; threadRef: string; agentId: string; claimedAt: Date }
+    | {
+        ok: true;
+        threadRef: string;
+        agentId: string;
+        claimedAt: Date;
+        /** The card's 验收标准 as it stands: its required items are said again with the reason. */
+        criteria: string | null;
+      }
     | { ok: false; why: "pending" | "not_returnable" }
   >;
   /** The reason could not be said: the claim `claimedAt` is let go, and the card is as it was. */
@@ -1247,6 +1254,7 @@ export function createDelivery(database: Database): Delivery {
           .returning({
             threadRef: tasks.threadRef,
             agentId: tasks.executorAgentId,
+            criteria: tasks.criteria,
           });
         if (card?.threadRef && card.agentId)
           return {
@@ -1254,6 +1262,7 @@ export function createDelivery(database: Database): Delivery {
             threadRef: card.threadRef,
             agentId: card.agentId,
             claimedAt,
+            criteria: card.criteria ?? null,
           } as const;
         const [held] = await database
           .select({ id: tasks.id })

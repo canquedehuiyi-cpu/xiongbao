@@ -15,10 +15,23 @@
  * return the card.
  *
  * The caller checks that the card is the person's and that the reason is short enough.
+ *
+ * A card whose 验收标准 lists required items (「必需：A、B」) has them said again after the reason: the
+ * coworker heard them when it took the card on, rounds ago, and a redone hand-in is held to them all
+ * the same (v0.2.21 验收第 16 条). The same items the evidence gate reads ({@link requiredItemsOf}).
  */
 import { CardTurnRefused, type CardTurns } from "./card-turns";
 import type { Delivery } from "./delivery";
 import type { TaskEventActor } from "./events";
+import { requiredItemsOf } from "./evidence-gate";
+
+/** What the coworker is told on a 退回: the reason, then the card's required items when it has any. */
+export function returnMessage(reason: string, criteria: string | null): string {
+  const required = requiredItemsOf(criteria);
+  return required.length > 0
+    ? `退回：${reason}\n\n重交时，交付物标题或自查里仍要逐条写到这些必需项：${required.join("、")}。`
+    : `退回：${reason}`;
+}
 
 export type ReturnTaskDeps = {
   delivery: Pick<Delivery, "claimReturn" | "releaseReturn" | "returnTask">;
@@ -71,7 +84,7 @@ export async function returnTaskWithReason(
     said = await turns.sendAsUser(
       tenantId,
       { threadId: card.threadRef, agentId: card.agentId },
-      `退回：${input.reason}`,
+      returnMessage(input.reason, claim.criteria ?? null),
       { source: `task-return:${taskId}`, taskId },
     );
   } catch (error) {
