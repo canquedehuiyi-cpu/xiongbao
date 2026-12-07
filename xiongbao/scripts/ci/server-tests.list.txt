@@ -748,6 +748,7 @@ tests/retro-observer.test.ts
 tests/retro-repeat-learning.integration.test.ts
 tests/retro-replace-self.integration.test.ts
 tests/retro-skill-held.integration.test.ts
+tests/return-required-items.test.ts
 tests/reviewer-guidance.integration.test.ts
 tests/rls-role.test.ts
 tests/rls-write-scope.test.ts

@@ -467,7 +467,10 @@ test("return moves awaiting_review to running, returns+1, posts the reason as th
   const lastUser = coworker.seen[0]?.messages
     .filter((m) => m.role === "user")
     .at(-1);
-  expect(lastUser?.content).toBe("退回：缺 C 家的发票");
+  // The card names required items, so the coworker hears them again after the reason.
+  expect(lastUser?.content).toBe(
+    "退回：缺 C 家的发票\n\n重交时，交付物标题或自查里仍要逐条写到这些必需项：A家、B家。",
+  );
   const returned = events.find((event) => event.kind === "returned");
   expect(returned?.actor).toBe(`user:${tenantId}`);
   expect(returned?.detail).toMatchObject({
