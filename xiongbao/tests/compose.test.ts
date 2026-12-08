@@ -725,10 +725,11 @@ test("ships the worker in the server image", () => {
   const dockerfile = serverDockerfile();
 
   expect(dockerfile).toContain("COPY worker/src worker/src");
-  // The isolated install's link to `@xiongbao/shared`. Without it the worker's first import fails.
-  expect(dockerfile).toContain(
-    "COPY --from=deps /app/worker/node_modules worker/node_modules",
-  );
+  // The worker's first import is `@xiongbao/shared`. The install is hoisted, so that link sits in the
+  // root `node_modules` the image takes, and only if the install read bunfig.toml.
+  expect(dockerfile).toContain("COPY bunfig.toml bunfig.toml");
+  expect(dockerfile).toContain("COPY --from=deps /app/node_modules node_modules");
+  expect(dockerfile).not.toContain("worker/node_modules");
 });
 
 /**
