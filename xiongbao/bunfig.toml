@@ -9,3 +9,9 @@
 # `bun test` run from inside server/ or app/. Keep the three preload lists in agreement;
 # server/tests/bunfig-preload.test.ts fails if they drift.
 preload = ["./server/scripts/test-preload.ts", "./app/tests/preload.ts"]
+
+[install]
+# Hoisted, not isolated: @ag-ui/client takes zod as a peer, and isolated installs gave it one copy per
+# zod major (the chat UI library pulls zod 3, the app zod 4), so two @ag-ui/client copies whose classes and
+# event schemas did not recognise each other. Hoisting gives the whole tree one copy.
+linker = "hoisted"
