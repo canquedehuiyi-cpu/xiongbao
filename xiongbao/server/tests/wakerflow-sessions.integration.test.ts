@@ -2,7 +2,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
-import type { WakerFlowPlan } from "../../shared/wakerflows";
+import {
+  WAKERFLOW_PLAN_FORMAT_MESSAGE,
+  type WakerFlowPlan,
+} from "../../shared/wakerflows";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
@@ -578,6 +581,93 @@ describe("a session's turns", () => {
     });
     [turn] = await store.sessions.turns(personA, saved.id, session.id);
     expect(turn?.applied).toBe(true);
+  });
+
+  test("a turn on a plan with a nested Flow carries it through, and a later step may read its output", async () => {
+    // v0.2.21 report: a change request used to drop the steps a person keeps in the editor.
+    const store = boot(personA, createFlowGenerator());
+    const childDraft = await store.create(personA, { idea: "子流程" });
+    const child = await store.save(personA, personA, childDraft.id, {
+      revision: childDraft.revision,
+      plan: planOf(personA, "子流程"),
+    });
+    const nest = {
+      id: "nest",
+      kind: "flow" as const,
+      targetFlowId: child.id,
+      targetRevision: child.revision,
+      inputMap: { notes: "notes" },
+      outputKey: "child_result",
+    };
+    const base = planOf(personA, "带子流程");
+    const current: WakerFlowPlan = {
+      ...base,
+      steps: [
+        nest,
+        { ...base.steps[0], inputKeys: ["notes", "child_result"] },
+        base.steps[1],
+      ],
+    };
+    const candidate: WakerFlowPlan = {
+      ...current,
+      steps: [
+        ...current.steps,
+        {
+          id: "recheck",
+          agentId: reviewerOf(personA),
+          instruction: "对照子流程结果再复核一次",
+          inputKeys: ["result", "child_result"],
+          outputKey: "rechecked",
+        },
+      ],
+    };
+    const model = planner([candidate]);
+    const parentStore = boot(
+      personA,
+      createFlowGenerator({ generate: model.generate }),
+    );
+    const draft = await parentStore.create(personA, { idea: "整理会议" });
+    const saved = await parentStore.save(personA, personA, draft.id, {
+      revision: draft.revision,
+      plan: current,
+    });
+    const session = await parentStore.sessions.create(personA, saved.id, {
+      requestId: randomUUID(),
+      title: "加复核",
+    });
+    const request = await parentStore.sessions.say(
+      personA,
+      personA,
+      saved.id,
+      session.id,
+      { requestId: randomUUID(), modelRef, prompt: "最后再加一步复核" },
+    );
+    expect(request.status).toBe("completed");
+    expect(request.result?.plan.steps).toEqual(candidate.steps);
+    expect(model.calls[0]?.prompt).toContain("逐字照抄");
+
+    // The same answer with the nested Flow pointed at another revision is refused, not applied.
+    const changed = planner([
+      {
+        ...candidate,
+        steps: candidate.steps.map((step) =>
+          step.id === "nest" ? { ...nest, targetRevision: 99 } : step,
+        ),
+      },
+    ]);
+    const changedStore = boot(
+      personA,
+      createFlowGenerator({ generate: changed.generate }),
+    );
+    const refused = await changedStore.sessions.say(
+      personA,
+      personA,
+      saved.id,
+      session.id,
+      { requestId: randomUUID(), modelRef, prompt: "最后再加一步复核" },
+    );
+    expect(refused.status).toBe("failed");
+    expect(refused.error).toBe(WAKERFLOW_PLAN_FORMAT_MESSAGE);
   });
 
   test("the same request id calls the model once; the same id with another request is a 409", async () => {

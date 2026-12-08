@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  stepOutputKey,
   WAKERFLOW_CONFLICT_MESSAGE,
   WAKERFLOW_PLAN_FORMAT_MESSAGE,
   WAKERFLOW_SUGGESTIONS,
@@ -11,7 +12,7 @@ import {
   type WakerFlowPlan,
   type WakerFlowRequestStatus,
   type WakerFlowSaveInput,
-  stepOutputKey,
+  type WakerFlowStep,
 } from "../../../shared/wakerflows";
 import type { Database } from "../db/client";
 import {
@@ -27,6 +28,7 @@ import {
   wakerGroupMembers,
   wakerGroups,
 } from "../db/schema";
+import { stepBudget } from "../pipeline/decision";
 import {
   NestedFlowRefusal,
   type NestedFlowRunner,
@@ -38,7 +40,6 @@ import {
   PipelineValidationError,
   type StepRecord,
 } from "../pipeline/store";
-import { stepBudget } from "../pipeline/decision";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
@@ -166,8 +167,11 @@ export type WakerFlowTransaction = Parameters<
  */
 export type WakerFlowCustomizeTurn = {
   sessionId: string;
-  /** Asked only for a new request: checks the session and builds the context the model is given. */
-  prepare: () => Promise<string>;
+  /**
+   * Asked only for a new request: checks the session and builds the context the model is given, with
+   * the current plan's nested Flows and tool calls the model may carry through (`generator.ts`).
+   */
+  prepare: () => Promise<{ context: string; kept: WakerFlowStep[] }>;
   /** Writes the turn's row in the same transaction that claims the request. */
   record: (tx: WakerFlowTransaction, context: string) => Promise<void>;
 };
@@ -1620,7 +1624,8 @@ export function createWakerFlowStore(options: {
       // The request row references the Flow, and a foreign key does not look through row-level
       // security: without this read another tenant's Flow id would be accepted as a reference.
       if (!flow) throw new WakerFlowNotFoundError();
-      const context = turn ? await turn.prepare() : undefined;
+      const prepared = turn ? await turn.prepare() : undefined;
+      const context = prepared?.context;
       const resolved = await models.resolve(tenantId, input.modelRef);
       for (const member of members) {
         const allowed = await canUse(actor, member.agentId).catch(() => false);
@@ -1672,7 +1677,9 @@ export function createWakerFlowStore(options: {
           idea,
           members,
           scenario,
-          ...(context === undefined ? {} : { context }),
+          ...(prepared === undefined
+            ? {}
+            : { context: prepared.context, kept: prepared.kept }),
           signal: controller.signal,
         });
       } catch (error) {

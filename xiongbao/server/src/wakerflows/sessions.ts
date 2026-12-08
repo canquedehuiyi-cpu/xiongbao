@@ -19,6 +19,7 @@ import {
   CUSTOMIZATION_TURNS,
   type FlowCustomizationTurnSummary,
   flowCustomizationContext,
+  personMaintainedSteps,
 } from "./generator";
 import type {
   WakerFlowCustomizeTurn,
@@ -601,7 +602,10 @@ export function createFlowSessionStore(options: {
             });
           // Read again: the plan the model is shown is the one saved now, not when the page loaded.
           const latest = await flowOf(tenantId, flowId);
-          return flowCustomizationContext({ plan: latest.plan, previous });
+          return {
+            context: flowCustomizationContext({ plan: latest.plan, previous }),
+            kept: personMaintainedSteps(latest.plan),
+          };
         },
         record: async (tx, context) => {
           await tx.insert(flowCustomizationTurns).values({

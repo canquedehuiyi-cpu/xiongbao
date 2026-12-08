@@ -412,3 +412,143 @@ test("a change request keeps decisions and confirmations, and names only the ste
   expect(withChild).toContain("子流程和工具调用步骤由人在编辑器中维护");
   expect(withChild).not.toContain("判断、子流程和工具调用步骤由人");
 });
+
+/*
+ * A change request to a plan that holds a person's nested Flow or tool call (v0.2.21 report: a
+ * customization dropped them). The model may carry those steps through as they are — moved, or
+ * with another `next` — but cannot write a new one or change one.
+ */
+const keptChild = {
+  kind: "flow" as const,
+  id: "child",
+  targetFlowId: "00000000-0000-4000-8000-000000000001",
+  targetRevision: 3,
+  inputMap: { change: "change" },
+  outputKey: "child_out",
+};
+const keptPost = {
+  kind: "action" as const,
+  id: "post",
+  agentId: "writer-1",
+  tool: "slack/send_message",
+  args: { text: "{{child_out}}" },
+  inputKeys: ["child_out"],
+  outputKey: "posted",
+};
+const withPersonSteps: WakerFlowPlan = {
+  ...plan,
+  inputs: [{ key: "change", label: "改动说明", required: true }],
+  steps: [
+    keptChild,
+    keptPost,
+    {
+      id: "draft",
+      agentId: "writer-1",
+      instruction: "根据子流程结果写说明",
+      inputKeys: ["child_out"],
+      outputKey: "summary",
+    },
+  ],
+};
+
+async function customizing(answer: WakerFlowPlan) {
+  const generator = createFlowGenerator({
+    generate: answering(JSON.stringify(answer)).generate,
+  });
+  return generator
+    .plan({
+      model,
+      idea: "最后加一步复核",
+      members,
+      context: flowCustomizationContext({
+        plan: withPersonSteps,
+        previous: [],
+      }),
+      kept: [keptChild, keptPost],
+    })
+    .then(
+      (result) => result,
+      (error: unknown) => error,
+    );
+}
+
+test("a change request carries a person's nested Flow and tool call through, and later steps may read them", async () => {
+  const answer: WakerFlowPlan = {
+    ...withPersonSteps,
+    steps: [
+      ...withPersonSteps.steps,
+      {
+        id: "recheck",
+        agentId: "reviewer-1",
+        instruction: "复核说明",
+        inputKeys: ["summary", "posted"],
+        outputKey: "result",
+      },
+    ],
+  };
+  expect(await customizing(answer)).toEqual(answer);
+});
+
+test("a kept step may move, or jump elsewhere, as long as what it does is unchanged", async () => {
+  const answer: WakerFlowPlan = {
+    ...withPersonSteps,
+    steps: [
+      keptChild,
+      {
+        id: "draft",
+        agentId: "writer-1",
+        instruction: "根据子流程结果写说明",
+        inputKeys: ["child_out"],
+        outputKey: "summary",
+      },
+      { ...keptPost, next: WAKERFLOW_END },
+    ],
+  };
+  expect(await customizing(answer)).toEqual(answer);
+});
+
+test("a kept step the model changed, or a nested Flow or tool call it wrote itself, is a format error", async () => {
+  const answers: WakerFlowPlan[] = [
+    // The tool call now posts something else.
+    {
+      ...withPersonSteps,
+      steps: withPersonSteps.steps.map((step) =>
+        step.id === "post" ? { ...keptPost, args: { text: "已完成" } } : step,
+      ),
+    },
+    // The nested Flow now runs another revision.
+    {
+      ...withPersonSteps,
+      steps: withPersonSteps.steps.map((step) =>
+        step.id === "child" ? { ...keptChild, targetRevision: 4 } : step,
+      ),
+    },
+    // A tool call nobody added in the editor.
+    {
+      ...withPersonSteps,
+      steps: [
+        ...withPersonSteps.steps,
+        { ...keptPost, id: "post_again", outputKey: "posted_again" },
+      ],
+    },
+  ];
+  for (const answer of answers)
+    expect(await customizing(answer)).toBeInstanceOf(FlowPlanFormatError);
+});
+
+test("dropping a kept step is the model's to do when asked, and leaves a plan that still checks", async () => {
+  const answer: WakerFlowPlan = {
+    ...withPersonSteps,
+    steps: withPersonSteps.steps.filter((step) => step.id !== "post"),
+  };
+  expect(await customizing(answer)).toEqual(answer);
+});
+
+test("the change request tells the model to copy a person's steps as they are", () => {
+  const text = flowCustomizationContext({
+    plan: withPersonSteps,
+    previous: [],
+  });
+  expect(text).toContain("逐字照抄");
+  expect(text).toContain("不能修改");
+});
