@@ -137,18 +137,18 @@ describe("中间件不再每个事件都克隆整段历史", () => {
     });
     const { run, subscription } = start(inputWith(history(200, 5_000)), source);
     try {
-      await run.waitForCall("x", "deliver_task");
+      const { messages } = await run.waitForCall("x", "deliver_task");
       const waited = performance.now() - ended;
       console.info(
         `captured ${waited.toFixed(0)} ms after the source emitted it`,
       );
       // 以前要几秒到几十秒（3500 多个事件，每个都等一轮定时器、克隆 1M 字两遍）。
       expect(waited).toBeLessThan(500);
-      const call = run.messages
+      const call = messages
         .flatMap((m) => (m.role === "assistant" ? (m.toolCalls ?? []) : []))
         .find((c) => c.id === "x");
       expect(call?.function.arguments).toBe(`{"s":"${"交付".repeat(500)}"}`);
-      const thought = run.messages.find((m) => m.id === "r-x");
+      const thought = messages.find((m) => m.id === "r-x");
       expect(thought?.content).toBe("想。".repeat(3_000));
     } finally {
       subscription.unsubscribe();
@@ -321,20 +321,54 @@ describe("工具拿到的对话与以前一字不差", () => {
     // 被测的一边：一段一段发，每段发完等它的调用被处理到，再看工具拿到的是什么。
     const { source, subscriber } = openSource(() => {});
     const { run, subscription } = start(input, source);
+    const seen: Awaited<ReturnType<Run["waitForCall"]>>[] = [];
     try {
       for (const { call, events } of segments) {
         const emit = subscriber();
         if (!emit) throw new Error("the source was not subscribed");
         for (const e of events) emit.next(e);
-        await run.waitForCall(call);
-        expect({ messages: run.messages, state: run.state }).toEqual(
+        seen.push(await run.waitForCall(call));
+        expect(seen.at(-1) as never).toEqual(
           reference.atEnd.get(call) as never,
         );
       }
-      const c1 = run.messages
+      const c1 = seen[0]?.messages
         .flatMap((m) => (m.role === "assistant" ? (m.toolCalls ?? []) : []))
         .find((c) => c.id === "c1");
       expect(c1?.function.arguments).toBe('{"q":"熊宝"}');
+    } finally {
+      subscription.unsubscribe();
+    }
+  });
+
+  test("calls emitted together each get the conversation as of their own END", async () => {
+    const input = inputWith(history(4, 20), { phase: "start" });
+    const started = event({
+      type: EventType.RUN_STARTED,
+      threadId: "thread",
+      runId: "run",
+    });
+    const all = [started, ...segments.flatMap((s) => s.events)];
+    const reference = new Reference();
+    await new Promise<void>((resolve, reject) =>
+      reference
+        .run(input, new Replay(all, input))
+        .subscribe({ complete: resolve, error: reject }),
+    );
+
+    // 一步里的几个调用一口气发出：c2 的执行在发出前就在等；c1 的执行等到整步都处理完才来（AI SDK 在一步结束时才执行工具）。
+    const { source, subscriber } = openSource(() => {});
+    const { run, subscription } = start(input, source);
+    try {
+      const early = run.waitForCall("c2");
+      const emit = subscriber();
+      if (!emit) throw new Error("the source was not subscribed");
+      for (const e of segments.flatMap((s) => s.events)) emit.next(e);
+      const last = await run.waitForCall("c3");
+      const seen = [await run.waitForCall("c1"), await early, last];
+      ["c1", "c2", "c3"].forEach((call, i) => {
+        expect(seen[i] as never).toEqual(reference.atEnd.get(call) as never);
+      });
     } finally {
       subscription.unsubscribe();
     }

@@ -20,15 +20,19 @@ import type { AuditInitiator } from "./initiator";
 
 export { XIONGBAO_WAITING_METADATA };
 
+/** The conversation and state as the reducer left them right after one call's TOOL_CALL_END. */
+type CallSnapshot = { messages: Message[]; state: unknown };
+
 type NativeRun = {
   input: RunAgentInput;
-  messages: Message[];
-  state: unknown;
   waiting?: HeadlessToolSuspension;
   pending: Set<Promise<unknown>>;
   abort(): void;
-  /** Settles once this middleware has reached the call's TOOL_CALL_END. `name` is for the log only. */
-  waitForCall(id: string, name?: string): Promise<void>;
+  /**
+   * Settles once this middleware has reached the call's TOOL_CALL_END, with the conversation as of
+   * that END: the call's own, never a later call's. `name` is for the log only.
+   */
+  waitForCall(id: string, name?: string): Promise<CallSnapshot>;
   suspend(error: HeadlessToolSuspension): Promise<void>;
 };
 const nativeRuns = new AsyncLocalStorage<NativeRun>();
@@ -92,9 +96,9 @@ export async function executeNativeApprovalTool<T>(
   const run = nativeRuns.getStore();
   if (!run || !toolCallId) return execute();
   if (run.waiting) throw run.waiting;
-  await run.waitForCall(toolCallId, name);
+  const { messages, state } = await run.waitForCall(toolCallId, name);
   if (run.waiting) throw run.waiting;
-  const callMessage = run.messages.find(
+  const callMessage = messages.find(
     (message) =>
       message.role === "assistant" &&
       message.toolCalls?.some((call) => call.id === toolCallId),
@@ -109,8 +113,8 @@ export async function executeNativeApprovalTool<T>(
     toolCallId,
     toolName: name,
     args,
-    messages: run.messages,
-    state: run.state,
+    messages,
+    state,
     context: run.input.context,
     forwardedProps: run.input.forwardedProps,
     initiator,
@@ -186,7 +190,24 @@ class NativeApprovalMiddleware extends Middleware {
       let subscription: Subscription | undefined;
       let reduction: Subscription | undefined;
       const { emitted } = this;
+      /*
+       * EACH CALL KEEPS ITS OWN PHOTOGRAPH. Calls of one step can be reached in one go, before any of
+       * their tools resumes: a single shared copy would be overwritten by the last of them, and an
+       * earlier call would build its approval continuation from a later call's conversation. A copy
+       * is handed over once and then dropped, so a run does not hold one per call it ever made; a call
+       * asked for again after that gets the latest.
+       */
       const captured = new Set<string>();
+      const snapshots = new Map<string, CallSnapshot>();
+      let latest: CallSnapshot = {
+        messages: input.messages,
+        state: input.state,
+      };
+      const take = (id: string): CallSnapshot => {
+        const snapshot = snapshots.get(id) ?? latest;
+        snapshots.delete(id);
+        return snapshot;
+      };
       type Waiter = {
         name?: string;
         since: number;
@@ -216,13 +237,11 @@ class NativeApprovalMiddleware extends Middleware {
       };
       const run: NativeRun = {
         input,
-        messages: input.messages,
-        state: input.state,
         pending: new Set(),
         abort: () => subscriber.complete(),
         waitForCall(id, name) {
-          if (captured.has(id)) return Promise.resolve();
-          return new Promise<void>((resolve, reject) => {
+          if (captured.has(id)) return Promise.resolve(take(id));
+          return new Promise<CallSnapshot>((resolve, reject) => {
             const waiter: Waiter = {
               name,
               since: Date.now(),
@@ -231,7 +250,7 @@ class NativeApprovalMiddleware extends Middleware {
                 awaiting.delete(id);
                 report(id, waiter, outcome);
                 if (error) reject(error);
-                else resolve();
+                else resolve(take(id));
               },
             };
             waiter.timer = setTimeout(() => {
@@ -342,8 +361,11 @@ class NativeApprovalMiddleware extends Middleware {
           onEvent({ event, messages, state }) {
             const id = markers.get(event);
             if (id === undefined) return;
-            run.messages = structuredClone_(messages as Message[]);
-            run.state = structuredClone_(state);
+            latest = {
+              messages: structuredClone_(messages as Message[]),
+              state: structuredClone_(state),
+            };
+            snapshots.set(id, latest);
             captured.add(id);
             awaiting.get(id)?.settle("captured");
             return { stopPropagation: true };
@@ -413,6 +435,7 @@ class NativeApprovalMiddleware extends Middleware {
             new Error("The native tool run was stopped."),
           );
         awaiting.clear();
+        snapshots.clear();
       };
     });
   }

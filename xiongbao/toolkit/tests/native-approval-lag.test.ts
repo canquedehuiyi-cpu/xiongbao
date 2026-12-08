@@ -252,7 +252,9 @@ describe("调用已发出：中间件慢于 2 秒也等到处理到为止", () =
       );
       expect(Date.now() - started).toBeGreaterThanOrEqual(1_900);
       // 发出过的那一次照常等到。
-      await expect(run.waitForCall("other")).resolves.toBeUndefined();
+      expect(
+        (await run.waitForCall("other")).messages.some((m) => m.id === "other"),
+      ).toBeTrue();
     } finally {
       subscription.unsubscribe();
     }
@@ -261,7 +263,9 @@ describe("调用已发出：中间件慢于 2 秒也等到处理到为止", () =
   test("a call the source emitted is captured even after the middleware stalls past 2 seconds", async () => {
     const { run, subscription } = stalledRun();
     try {
-      await expect(run.waitForCall("x")).resolves.toBeUndefined();
+      expect(
+        (await run.waitForCall("x")).messages.some((m) => m.id === "x"),
+      ).toBeTrue();
     } finally {
       subscription.unsubscribe();
     }
