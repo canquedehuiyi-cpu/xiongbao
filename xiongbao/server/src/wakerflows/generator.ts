@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { generateText, type LanguageModel } from "ai";
 import {
   stepKind,
@@ -5,6 +6,7 @@ import {
   WAKERFLOW_PLAN_FORMAT_MESSAGE,
   type WakerFlowCandidate,
   type WakerFlowPlan,
+  type WakerFlowStep,
 } from "../../../shared/wakerflows";
 import { shortName } from "../brand";
 import { withUntrustedNotice } from "../untrusted-content";
@@ -16,12 +18,42 @@ import { createWakerFlowPlanSchema } from "./plan";
  * no tool is called and nothing outside this plan is named. Nested Flows and tool calls are still
  * added by a person in the editor, never by the model, whatever the Save schema accepts; a plan that
  * has one is a format error. Every other check is Save's own, CEL parsing and reachability included.
+ *
+ * A change request to a plan that already holds such steps hands them over as `kept`: the model may
+ * carry each one through as it is (moved, or with another `next`) or leave it out, but never change one
+ * or write one of its own (v0.2.21 report: a customization used to drop them, and a later step that
+ * read their output could not be planned at all).
  */
 const GENERATED_KINDS = ["worker", "decision", "confirm"] as const;
 const generatedPlanSchema = createWakerFlowPlanSchema({
   kinds: GENERATED_KINDS,
   jumps: true,
 });
+/** A change request with kept steps: every kind Save accepts, then {@link keptUnchanged}. */
+const customizedPlanSchema = createWakerFlowPlanSchema({ jumps: true });
+
+/** The steps of a plan that a person maintains in the editor, which planning never writes. */
+export function personMaintainedSteps(
+  plan: WakerFlowPlan | null,
+): WakerFlowStep[] {
+  return (plan?.steps ?? []).filter(
+    (step) => !(GENERATED_KINDS as readonly string[]).includes(stepKind(step)),
+  );
+}
+
+/** Whether every step of a kind planning never writes is one of `kept`, as it was but for `next`. */
+function keptUnchanged(plan: WakerFlowPlan, kept: WakerFlowStep[]): boolean {
+  const what = (step: WakerFlowStep) => {
+    const { next: _next, ...rest } = step;
+    return rest;
+  };
+  return personMaintainedSteps(plan).every((step) => {
+    const original = kept.find((candidate) => candidate.id === step.id);
+    return (
+      original !== undefined && isDeepStrictEqual(what(step), what(original))
+    );
+  });
+}
 
 /**
  * Natural-language planning for a WakerFlow (spec D10, story WF3).
@@ -86,6 +118,11 @@ export type FlowGenerationInput = {
    * is the person's change request and the model is asked to adjust the current plan.
    */
   context?: string;
+  /**
+   * The current plan's nested Flows and tool calls ({@link personMaintainedSteps}), which a change
+   * request may carry through unchanged. Absent or empty, the model may write neither.
+   */
+  kept?: WakerFlowStep[];
   signal?: AbortSignal;
 };
 
@@ -108,7 +145,7 @@ const system = () =>
     '判断的 when 是 CEL 表达式，只读这一步 inputKeys 里的名称：流程输入写 inputs.名称，步骤产出写 outputs.名称，值都是文字，例如 outputs.verdict.contains("GO")；按顺序取第一个为真的分支；',
     "确认的 question 里可以用 {{名称}} 引用这一步 inputKeys 里的名称；",
     `员工和确认步骤可以加 "next": 目标步骤 id，做完后跳过去；next、branches 的 next 和 otherwise 只能指向排在后面的步骤，或写 "${WAKERFLOW_END}" 表示结束；不写 next 就接着下一步。`,
-    "不要输出子流程或工具调用步骤，这两种由人在编辑器里添加。",
+    "不要新写子流程或工具调用步骤，这两种由人在编辑器里添加；当前计划里已有的，按修改说明原样保留。",
   ].join("\n");
 
 /** WF9 (D3): how many earlier turns of a session the context carries. */
@@ -138,12 +175,9 @@ export function flowCustomizationContext(input: {
     ? [
         "当前计划（JSON）：",
         JSON.stringify(input.plan),
-        ...(input.plan.steps.some(
-          (step) =>
-            !(GENERATED_KINDS as readonly string[]).includes(stepKind(step)),
-        )
+        ...(personMaintainedSteps(input.plan).length > 0
           ? [
-              "当前计划中的子流程和工具调用步骤由人在编辑器中维护；你只输出员工、判断和确认步骤。",
+              "当前计划中的子流程和工具调用步骤由人在编辑器中维护：输出时逐字照抄（可以调整位置和 next），不能修改其他字段，也不能新增；只有修改要求明确要删掉时才去掉。你新写的只能是员工、判断和确认步骤。",
             ]
           : []),
       ].join("\n")
@@ -287,8 +321,13 @@ export function createFlowGenerator(
         throw new FlowGenerationUncertainError();
       }
       if (caller.aborted) throw new FlowGenerationCancelledError();
-      const parsed = generatedPlanSchema.safeParse(firstJsonObject(text));
+      const kept = input.kept ?? [];
+      const parsed = (
+        kept.length > 0 ? customizedPlanSchema : generatedPlanSchema
+      ).safeParse(firstJsonObject(text));
       if (!parsed.success) throw new FlowPlanFormatError();
+      if (kept.length > 0 && !keptUnchanged(parsed.data, kept))
+        throw new FlowPlanFormatError();
       const offered = new Set(input.members.map((member) => member.agentId));
       if (parsed.data.members.some((member) => !offered.has(member.agentId)))
         throw new FlowPlanFormatError();
