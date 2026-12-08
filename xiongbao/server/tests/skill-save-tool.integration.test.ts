@@ -18,6 +18,7 @@ import {
 } from "../src/db/schema";
 import { agents, users } from "../src/db/schema/core";
 import { agentProfiles } from "../src/db/schema/coworker";
+import { SYSTEM_TENANT } from "../src/db/schema/tenant";
 import { cardRetroTurn, createRetrospector } from "../src/learning/retrospect";
 import { createPluginStore } from "../src/plugins/store";
 import { grantedSkills } from "../src/plugins/tools";
@@ -30,6 +31,11 @@ import {
 } from "../src/skills/save-tool";
 import { learnedUsageOf } from "../src/skills/usage";
 import { runAsTenant } from "../src/tenant/context";
+import {
+  type SkillAssetFile,
+  skillInstructions,
+  writeSkillAssets,
+} from "../src/tenant-package-capabilities";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
@@ -506,6 +512,146 @@ describe("refine_skill", () => {
       expect(
         (await skillRows()).find((r) => r.slug === slug)?.instructions,
       ).toBe(before);
+    });
+  });
+});
+
+/*
+ * v0.2.21 验收第 07 条（用例 28、32）：人用自然语言点名一条装上的技能，员工找不到读它正文的工具。read_skill 现在读员工
+ * 持有的任何技能（授予它的、它自己写的），授权和人用 `/slug` 点名时同一份「持有的技能」（`grantedSkills`）；别的一律答
+ * 找不到，不说是没授予、是别人的还是根本没有。
+ */
+describe("read_skill reads any skill this employee holds", () => {
+  const heldSlug = `held-report-${suite}`;
+  const notHeldSlug = `not-held-${suite}`;
+  const TEMPLATE: SkillAssetFile = {
+    path: "assets/template.html",
+    mediaType: "text/html",
+    content: "<html><body>{{title}}</body></html>",
+    bytes: Buffer.byteLength("<html><body>{{title}}</body></html>", "utf8"),
+    checksum: "checksum-template",
+  };
+  const readTool = (agentId: string) => {
+    const tool = selfSkillTools(depsFor(agentId)).find(
+      (candidate) => candidate.name === "read_skill",
+    );
+    if (!tool) throw new Error("read_skill missing");
+    return tool;
+  };
+
+  beforeAll(async () => {
+    await runAsTenant(SYSTEM_TENANT, async () => {
+      await database.insert(skills).values([
+        {
+          id: heldSlug,
+          tenantId: SYSTEM_TENANT,
+          ownerUserId: null,
+          slug: heldSlug,
+          title: "报告页",
+          summary: "按模板做一页报告。",
+          instructions: skillInstructions(
+            "HELD-BODY-4411 先读模板，再填数据。",
+            [TEMPLATE],
+          ),
+          origin: "catalogue",
+          runnable: "degraded",
+          blockedReasonRef: "文件 references/extra.md 未入包。",
+        },
+        {
+          id: notHeldSlug,
+          tenantId: SYSTEM_TENANT,
+          ownerUserId: null,
+          slug: notHeldSlug,
+          title: "没授予的",
+          summary: "这位员工没有。",
+          instructions: "NOT-HELD-BODY-9912",
+          origin: "catalogue",
+        },
+      ]);
+      await writeSkillAssets(database, heldSlug, [TEMPLATE]);
+    });
+    await asOwner(() =>
+      database
+        .insert(pluginGrants)
+        .values({ kind: "skill", ref: heldSlug, agentId: bot }),
+    );
+  });
+  afterAll(async () => {
+    // 这一组为别的员工写下的技能也删掉（账随外键一并清掉），后面的用例数的是一张干净的表。
+    await runAsTenant("platform", async () => {
+      await database
+        .delete(skills)
+        .where(inArray(skills.id, [heldSlug, notHeldSlug]));
+      await database
+        .delete(skills)
+        .where(
+          inArray(skills.slug, [
+            slugFor(otherBot, "别人的技能"),
+            slugFor(secondBot, "同事的技能"),
+          ]),
+        );
+    });
+  });
+
+  test("an installed skill granted to it: the whole body, the attachment manifest and the grade note", async () => {
+    await asOwner(async () => {
+      const text = String(await readTool(bot).execute({ id: heldSlug }));
+      expect(text).not.toStartWith("Refused.");
+      expect(text).toContain(`(id: ${heldSlug})`);
+      expect(text).toContain("HELD-BODY-4411");
+      expect(text).toContain("assets/template.html");
+      expect(text).toContain("skills/read_skill_asset");
+      expect(text).toContain("only partly run this skill as written");
+      // 带着斜杠的 id 也认（清单里每行写的是 `/slug`）。
+      const slashed = String(
+        await readTool(bot).execute({ id: `/${heldSlug}` }),
+      );
+      expect(slashed).toContain("HELD-BODY-4411");
+    });
+  });
+
+  test("a skill it does not hold, another employee's own skill, or none at all: the same not-found answer", async () => {
+    await asOther(async () => {
+      expect(
+        (await saveSkill(depsFor(otherBot), draft("别人的技能"), "tool")).ok,
+      ).toBe(true);
+    });
+    await asOwner(async () => {
+      expect(
+        (await saveSkill(depsFor(secondBot), draft("同事的技能"), "tool")).ok,
+      ).toBe(true);
+      const answers = [
+        notHeldSlug,
+        slugFor(otherBot, "别人的技能"),
+        slugFor(secondBot, "同事的技能"),
+        `no-such-skill-${suite}`,
+      ].map(async (id) => String(await readTool(bot).execute({ id })));
+      const [notHeld, others, colleagues, missing] = await Promise.all(answers);
+      expect(notHeld).toStartWith("Refused.");
+      expect(notHeld).not.toContain("NOT-HELD-BODY-9912");
+      expect(others).not.toContain("按地区汇总");
+      expect(colleagues).not.toContain("按地区汇总");
+      // 不区分原因：四种答的是同一句（只差 id）。
+      const shape = (text: string, id: string) => text.replaceAll(id, "<id>");
+      expect(shape(notHeld, notHeldSlug)).toBe(
+        shape(missing, `no-such-skill-${suite}`),
+      );
+      expect(shape(others, slugFor(otherBot, "别人的技能"))).toBe(
+        shape(missing, `no-such-skill-${suite}`),
+      );
+      expect(shape(colleagues, slugFor(secondBot, "同事的技能"))).toBe(
+        shape(missing, `no-such-skill-${suite}`),
+      );
+    });
+  });
+
+  test("its own skill still reads as its own, with the fast-path advice path unchanged", async () => {
+    await asOwner(async () => {
+      const text = String(
+        await readTool(bot).execute({ id: slugFor(bot, "周报整理") }),
+      );
+      expect(text).toContain("This is your own skill");
+      expect(text).toContain("按地区汇总");
     });
   });
 });

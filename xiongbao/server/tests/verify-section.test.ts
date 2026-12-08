@@ -220,6 +220,8 @@ describe("the project's own instructions", () => {
   });
 
   const project: ProjectForPrompt = {
+    projectId: "00000000-0000-4000-8000-000000000001",
+    ownerTenantId: "person-a",
     name: "订单服务",
     description: "后端",
     source: {

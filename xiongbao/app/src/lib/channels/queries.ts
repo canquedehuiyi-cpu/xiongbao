@@ -1,4 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
+import type { NextSteps } from "@xiongbao/shared/next-steps";
 import { client } from "@/lib/client";
 import { hasServerTurn, serverTurnSince, TURN_POLL_MS } from "./server-turn";
 
@@ -128,6 +129,9 @@ export const channelKeys = {
   /** Every channel read by id, to refetch them together. */
   details: () => ["channels", "detail"] as const,
   detail: (channelId: string) => ["channels", "detail", channelId] as const,
+  /** Deliberately not under `detail`: a turn's end invalidates every detail key, and this must survive it. */
+  nextSteps: (channelId: string) =>
+    ["channels", "next-steps", channelId] as const,
 };
 
 /** One page of channels, and where the next one starts. */
@@ -187,5 +191,21 @@ export function channelQueryOptions(channelId: string) {
     // The same reason as the roster's: a turn the server says is running has to be asked about again.
     refetchInterval: (query) =>
       serverTurnSince(query.state.data?.work) !== null ? TURN_POLL_MS : false,
+  });
+}
+
+/**
+ * What the input box offers to say next, if the server has written it. Read only while the person
+ * has the suggestions on; they are written once per turn, so a read never goes stale on its own.
+ */
+export function nextStepsQueryOptions(channelId: string, enabled: boolean) {
+  return queryOptions({
+    queryKey: channelKeys.nextSteps(channelId),
+    queryFn: async (): Promise<NextSteps | null> =>
+      client(`/api/channels/${channelId}/next-steps`, "nextSteps", {
+        fallback: "无法加载下一步提示",
+      }),
+    enabled,
+    staleTime: Infinity,
   });
 }

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { readConnectPrompt } from "@xiongbao/shared/connect-prompt";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { createAuditStore } from "../src/audit";
 import type { ActionPolicy } from "../src/computer/policy";
@@ -8,6 +9,7 @@ import { createDatabase } from "../src/db/client";
 import {
   agentProfiles,
   agents,
+  auditEvents,
   credentials,
   mcpServers,
   mcpTools,
@@ -15,7 +17,11 @@ import {
   pluginGrants,
   users,
 } from "../src/db/schema";
-import { createPluginStore, PluginRefusedError } from "../src/plugins/store";
+import {
+  createPluginStore,
+  PluginRefusedError,
+  TokenRefusedError,
+} from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createAdminRequest, seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -67,6 +73,12 @@ const decrypted: string[] = [];
 
 /** Every refresh token handed to the vendor's token endpoint, in order. */
 const exchanged: string[] = [];
+
+/**
+ * What the token endpoint answers instead of a token, when a test sets it: the vendor refusing to
+ * renew. Null is the ordinary endpoint that mints one.
+ */
+let renewalRefusal: Error | null = null;
 
 /** The deployment's OAuth client, as the connect flow will eventually write it. */
 const CLIENT = { clientId: "client-id", clientSecret: "client-secret" };
@@ -196,6 +208,7 @@ const store = createPluginStore({
   exchangeRefreshToken: async ({ client, refreshToken }) => {
     expect(client).toEqual(CLIENT);
     exchanged.push(refreshToken);
+    if (renewalRefusal) throw renewalRefusal;
     return { accessToken: accessTokenFrom(refreshToken) };
   },
 });
@@ -640,6 +653,398 @@ describe("a person who has connected", () => {
       ),
     ).rejects.toThrow(PluginRefusedError);
     expect(decrypted).toEqual([]);
+  });
+});
+
+/*
+ * THE VENDOR WILL NOT RENEW. A grant the vendor has let expire or withdrawn (`invalid_grant`, or Baidu's
+ * `expired_token`) is gone for good: no retry brings it back, and only a new consent does. Left
+ * standing, the connection read as connected on every page while every call failed, and the person
+ * was handed a vendor sentence in English to work out for themselves. So the call that finds out ends
+ * the connection here and answers with the card that connects it again.
+ */
+describe("a renewal the vendor refuses", () => {
+  async function connectionOf(userId: string) {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ credentialId: mcpUserCredentials.credentialId })
+        .from(mcpUserCredentials)
+        .where(
+          and(
+            eq(mcpUserCredentials.serverId, serverId),
+            eq(mcpUserCredentials.userId, userId),
+          ),
+        ),
+    );
+    return row ?? null;
+  }
+  async function revokedAt(credentialId: string) {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ revokedAt: credentials.revokedAt })
+        .from(credentials)
+        .where(eq(credentials.id, credentialId)),
+    );
+    return row?.revokedAt ?? null;
+  }
+  /** This person's connection endings on the trail, by id, so a test can tell which are its own. */
+  async function endings(userId: string) {
+    const rows = await asPlatform(() =>
+      database
+        .select({ id: auditEvents.id, payload: auditEvents.payload })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.eventType, "mcp.account_disconnected"),
+            eq(auditEvents.targetId, serverId),
+          ),
+        ),
+    );
+    return rows.filter(
+      (row) => (row.payload as { owner?: unknown }).owner === userId,
+    );
+  }
+  async function refusalOf(call: Promise<unknown>): Promise<Error> {
+    const error = await call.then(
+      () => null,
+      (thrown: unknown) => thrown,
+    );
+    if (!(error instanceof Error)) throw new Error("the call was not refused");
+    return error;
+  }
+
+  for (const code of ["invalid_grant", "expired_token"]) {
+    test(`for good (${code}) ends the connection and offers to connect it again`, async () => {
+      await registerClient();
+      const credentialId = await connect(askerId, askerRefreshToken);
+      const before = new Set((await endings(askerId)).map((row) => row.id));
+      decrypted.length = 0;
+      renewalRefusal = new TokenRefusedError(
+        `The vendor would not renew this access (400). (${code})`,
+        code,
+      );
+      try {
+        const error = await refusalOf(
+          asPerson(askerId, () =>
+            store.callTool({ ref, args: {}, botId, actorId: askerId }),
+          ),
+        );
+
+        expect(error).toBeInstanceOf(PluginRefusedError);
+        const prompt = readConnectPrompt(error.message);
+        expect(prompt).toMatchObject({
+          serverId,
+          title: "Google Drive",
+          reason: "reconnect",
+        });
+        expect(error.message).toContain("重新连接");
+        expect(error.message).not.toContain("would not renew");
+        // Nothing went out with a token nobody could mint.
+        expect(decrypted).toEqual([]);
+
+        // Every page now reads it as not connected, and the dead grant is no longer held.
+        expect(await connectionOf(askerId)).toBeNull();
+        expect(await revokedAt(credentialId)).not.toBeNull();
+        expect(
+          (await endings(askerId))
+            .filter((row) => !before.has(row.id))
+            .map((row) => row.payload),
+        ).toEqual([
+          expect.objectContaining({
+            server: serverId,
+            owner: askerId,
+            reason: "vendor_refused_renewal",
+            code,
+            vendorRevocationRequested: false,
+          }),
+        ]);
+      } finally {
+        renewalRefusal = null;
+      }
+    });
+  }
+
+  test("leaves everybody else's connection standing", async () => {
+    await registerClient();
+    await connect(askerId, askerRefreshToken);
+    const othersCredential = await connect(otherId, otherRefreshToken);
+    renewalRefusal = new TokenRefusedError(
+      "The vendor would not renew this access (400). (invalid_grant)",
+      "invalid_grant",
+    );
+    try {
+      await refusalOf(
+        asPerson(askerId, () =>
+          store.callTool({ ref, args: {}, botId, actorId: askerId }),
+        ),
+      );
+    } finally {
+      renewalRefusal = null;
+    }
+    expect(await connectionOf(otherId)).toEqual({
+      credentialId: othersCredential,
+    });
+    expect(await revokedAt(othersCredential)).toBeNull();
+  });
+
+  test("for a reason that is not the grant leaves the connection as it was", async () => {
+    // A vendor that is down, or one refusing the request for a reason a retry can cure, has said
+    // nothing about the grant. Ending the connection there would make the person consent again for
+    // an outage.
+    await registerClient();
+    const credentialId = await connect(askerId, askerRefreshToken);
+    renewalRefusal = new TokenRefusedError(
+      "The vendor would not renew this access (503). (temporarily_unavailable)",
+      "temporarily_unavailable",
+    );
+    try {
+      const error = await refusalOf(
+        asPerson(askerId, () =>
+          store.callTool({ ref, args: {}, botId, actorId: askerId }),
+        ),
+      );
+      expect(error).toBeInstanceOf(TokenRefusedError);
+      expect(readConnectPrompt(error.message)).toBeNull();
+    } finally {
+      renewalRefusal = null;
+    }
+    expect(await connectionOf(askerId)).toEqual({ credentialId });
+    expect(await revokedAt(credentialId)).toBeNull();
+  });
+
+  test("on the owner's account through a Team Bot asks the owner, and offers the teammate nothing to press", async () => {
+    // The teammate's Reconnect would connect THEIR account, which the Bot does not run on.
+    await registerClient();
+    const ownersCredential = await connect(otherId, otherRefreshToken);
+    renewalRefusal = new TokenRefusedError(
+      "The vendor would not renew this access (400). (invalid_grant)",
+      "invalid_grant",
+    );
+    try {
+      const error = await refusalOf(
+        asPlatform(() =>
+          store.callTool({
+            ref,
+            args: {},
+            botId,
+            actorId: askerId,
+            credentialActorId: otherId,
+          }),
+        ),
+      );
+      expect(error).toBeInstanceOf(PluginRefusedError);
+      expect(readConnectPrompt(error.message)).toBeNull();
+      expect(error.message).toContain("主人");
+      expect(error.message).toContain("重新连接");
+    } finally {
+      renewalRefusal = null;
+    }
+    // The grant is dead whoever asked: the owner's pages read it as not connected too.
+    expect(await connectionOf(otherId)).toBeNull();
+    expect(await revokedAt(ownersCredential)).not.toBeNull();
+  });
+});
+
+/*
+ * A PERSON DISCONNECTING THEIR OWN ACCOUNT, from the app's settings page. Only here: the grant at the
+ * vendor is left where it is (the page says so and where to remove it), because what matters to
+ * this deployment is that it stops holding, and stops spending, a secret the person withdrew.
+ */
+describe("disconnecting their own account", () => {
+  async function connectionOf(userId: string) {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ credentialId: mcpUserCredentials.credentialId })
+        .from(mcpUserCredentials)
+        .where(
+          and(
+            eq(mcpUserCredentials.serverId, serverId),
+            eq(mcpUserCredentials.userId, userId),
+          ),
+        ),
+    );
+    return row ?? null;
+  }
+  async function revokedAt(credentialId: string) {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ revokedAt: credentials.revokedAt })
+        .from(credentials)
+        .where(eq(credentials.id, credentialId)),
+    );
+    return row?.revokedAt ?? null;
+  }
+  async function endingIds(userId: string) {
+    const rows = await asPlatform(() =>
+      database
+        .select({ id: auditEvents.id, payload: auditEvents.payload })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.eventType, "mcp.account_disconnected"),
+            eq(auditEvents.targetId, serverId),
+          ),
+        ),
+    );
+    return rows.filter(
+      (row) => (row.payload as { owner?: unknown }).owner === userId,
+    );
+  }
+
+  test("is not deadlocked against the same person reconnecting at that moment", async () => {
+    /*
+     * Reconnecting (`swapUserCredential`) locks the old credential first (`credentials.rotate`) and
+     * writes the connection row after. A disconnect that took the connection row first and the
+     * credential after would hold what the reconnect needs while waiting for what it holds: Postgres
+     * aborts one of them, and either the new consent or the disconnect is lost. A second pool stands
+     * in for the reconnect here, holding the credential while 断开 is pressed.
+     */
+    await registerClient();
+    const credentialId = await connect(askerId, askerRefreshToken);
+    const racer = createDatabase(testDatabaseUrl(), { max: 1 });
+    let locked = () => {};
+    const holding = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      const reconnect = asPlatform(() =>
+        racer.transaction(async (transaction) => {
+          await transaction
+            .select({ id: credentials.id })
+            .from(credentials)
+            .where(eq(credentials.id, credentialId))
+            .for("update");
+          locked();
+          await released;
+          await transaction
+            .update(mcpUserCredentials)
+            .set({ updatedAt: new Date() })
+            .where(
+              and(
+                eq(mcpUserCredentials.serverId, serverId),
+                eq(mcpUserCredentials.userId, askerId),
+              ),
+            );
+        }),
+      );
+      await holding;
+      const disconnect = asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: askerId }),
+      );
+      // Long enough for the disconnect to take whatever it takes before it has to wait.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      release();
+
+      // Waiting on each other is a hang, not an error either side gets back: bound it here so the
+      // test says so instead of timing out.
+      const stuck = new Promise<never>((_, reject) =>
+        setTimeout(
+          () =>
+            reject(
+              new Error(
+                "the disconnect and the reconnect waited on each other",
+              ),
+            ),
+          3000,
+        ),
+      );
+      await Promise.race([reconnect, stuck]);
+      expect(await Promise.race([disconnect, stuck])).toEqual({
+        disconnected: true,
+        vendorRevocationRequested: false,
+      });
+      expect(await connectionOf(askerId)).toBeNull();
+      expect(await revokedAt(credentialId)).not.toBeNull();
+    } finally {
+      release();
+      await racer.$client.end({ timeout: 1 });
+    }
+  });
+
+  test("ends the connection here and retires the token, and the next call is refused", async () => {
+    await registerClient();
+    const credentialId = await connect(askerId, askerRefreshToken);
+    const before = new Set((await endingIds(askerId)).map((row) => row.id));
+    exchanged.length = 0;
+
+    expect(
+      await asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: askerId }),
+      ),
+    ).toEqual({ disconnected: true, vendorRevocationRequested: false });
+
+    expect(await connectionOf(askerId)).toBeNull();
+    expect(await revokedAt(credentialId)).not.toBeNull();
+    expect(
+      (await endingIds(askerId))
+        .filter((row) => !before.has(row.id))
+        .map((row) => row.payload),
+    ).toEqual([
+      {
+        actor: askerId,
+        server: serverId,
+        owner: askerId,
+        reason: "self",
+        vendorRevocationRequested: false,
+      },
+    ]);
+
+    await expect(
+      asPerson(askerId, () =>
+        store.callTool({ ref, args: {}, botId, actorId: askerId }),
+      ),
+    ).rejects.toThrow(PluginRefusedError);
+    expect(exchanged).toEqual([]);
+  });
+
+  test("leaves everybody else's connection standing", async () => {
+    await registerClient();
+    await connect(askerId, askerRefreshToken);
+    const othersCredential = await connect(otherId, otherRefreshToken);
+
+    await asPerson(askerId, () =>
+      store.disconnectOwnGrant({ serverId, userId: askerId }),
+    );
+
+    expect(await connectionOf(otherId)).toEqual({
+      credentialId: othersCredential,
+    });
+    expect(await revokedAt(othersCredential)).toBeNull();
+  });
+
+  test("with nothing connected says so and writes nothing", async () => {
+    await connect(askerId, askerRefreshToken);
+    await asPerson(askerId, () =>
+      store.disconnectOwnGrant({ serverId, userId: askerId }),
+    );
+    const before = (await endingIds(askerId)).length;
+
+    expect(
+      await asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: askerId }),
+      ),
+    ).toEqual({ disconnected: false, vendorRevocationRequested: false });
+    expect((await endingIds(askerId)).length).toBe(before);
+  });
+
+  test("from somebody else's frame ends nothing of theirs", async () => {
+    // A person's frame reads only their own connection, so naming another person finds nothing.
+    await registerClient();
+    const othersCredential = await connect(otherId, otherRefreshToken);
+
+    expect(
+      await asPerson(askerId, () =>
+        store.disconnectOwnGrant({ serverId, userId: otherId }),
+      ),
+    ).toEqual({ disconnected: false, vendorRevocationRequested: false });
+    expect(await connectionOf(otherId)).toEqual({
+      credentialId: othersCredential,
+    });
+    expect(await revokedAt(othersCredential)).toBeNull();
   });
 });
 

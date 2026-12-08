@@ -14,6 +14,7 @@ import {
   useInfiniteQuery,
   useQuery,
 } from "@tanstack/react-query";
+import { auditEventsToCsv } from "@xiongbao/shared/audit-csv";
 import {
   type ComponentProps,
   type ReactNode,
@@ -28,7 +29,10 @@ import {
   sameFilters,
   withFilters,
 } from "@/components/audit/audit-filters";
-import { AuditTable } from "@/components/audit/audit-table";
+import {
+  type AuditNarrowing,
+  AuditTable,
+} from "@/components/audit/audit-table";
 import { PageEmpty, PageShell } from "@/components/layout/page-shell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -227,33 +231,60 @@ export function AuditPage({
     ...pluginsPageQueryOptions(),
     enabled: edition === "personal",
   }).data?.skills;
-  const rows = withSkillTitles(
-    oneRowPerAction(events.data?.pages.flatMap((page) => page.events) ?? []),
-    skills,
-  );
+  const loaded = events.data?.pages.flatMap((page) => page.events) ?? [];
+  const rows = withSkillTitles(oneRowPerAction(loaded), skills);
   const nameFor = useBotNames();
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportCapped, setExportCapped] = useState<number | null>(null);
 
   /*
-   * The same filtered query as the table, downloaded as a file. The server walks every
-   * matching page up to its cap, so this stays a single request no matter how many pages
-   * the filter matches; the filename carries the day it was pulled.
+   * The table's rows, downloaded as a file; the filename carries the day it was pulled.
+   *
+   * With nothing narrowing the table, that is the view's whole query: the server walks every
+   * matching page up to its cap, so this stays a single request however many pages match.
+   * The search box and the filter buttons narrow only the rows already loaded, which the server
+   * is never told about, so a narrowed table is written here from the rows it draws. Asking the
+   * server then gave back the whole view: a search showing 2 rows exported 878 (acceptance
+   * report v0.2.21, case 16).
    */
-  async function exportCsv() {
+  async function exportCsv(narrowed: AuditNarrowing | null) {
     if (exporting) return;
     setExporting(true);
     setExportError(null);
     setExportCapped(null);
     try {
-      const response = await client(auditExportUrl(search), {
-        fallback: "导出审计记录失败",
-      });
-      // A file that stopped early must say so, or it reads as the whole trail.
-      const capped = Number(response.headers.get("x-audit-export-truncated"));
-      if (Number.isInteger(capped) && capped > 0) setExportCapped(capped);
-      const blob = await response.blob();
+      let blob: Blob;
+      if (narrowed) {
+        /*
+         * Taking rows out is on the trail whichever side writes the file: recorded first, and no file
+         * unless the record is kept (the server's own export records itself the same way).
+         */
+        await client("/api/admin/audit-events/exports", {
+          method: "POST",
+          body: {
+            view: search,
+            rows: narrowed.rows.length,
+            search: narrowed.search,
+            facets: narrowed.facets,
+          },
+          fallback: "导出审计记录失败",
+        });
+        // As the trail sent them, not as drawn: a skill's title is the page's, not the record's.
+        const sent = new Map(loaded.map((event) => [event.id, event]));
+        const csv = auditEventsToCsv(
+          narrowed.rows.map((event) => sent.get(event.id) ?? event),
+        );
+        blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      } else {
+        const response = await client(auditExportUrl(search), {
+          fallback: "导出审计记录失败",
+        });
+        // A file that stopped early must say so, or it reads as the whole trail.
+        const capped = Number(response.headers.get("x-audit-export-truncated"));
+        if (Number.isInteger(capped) && capped > 0) setExportCapped(capped);
+        blob = await response.blob();
+      }
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -348,7 +379,7 @@ export function AuditPage({
               query={query}
               storedNames={edition !== "personal"}
               {...(ask ? { rowAction: whyFor } : {})}
-              toolbar={({ count, filters }) => (
+              toolbar={({ count, filters, narrowed }) => (
                 <div className="flex shrink-0 flex-col gap-3 border-border border-b px-4 pb-3">
                   {/*
                    * The saved views are one control with one answer, so they are drawn as a segmented
@@ -441,15 +472,29 @@ export function AuditPage({
                       </Button>
                       <Button
                         disabled={exporting}
-                        onClick={exportCsv}
+                        onClick={() => exportCsv(narrowed)}
                         size="sm"
                         variant="outline"
                       >
                         <IconDownload />
-                        {exporting ? "正在导出…" : "导出 CSV"}
+                        {exporting
+                          ? "正在导出…"
+                          : narrowed
+                            ? `导出显示的 ${narrowed.rows.length} 条`
+                            : "导出 CSV"}
                       </Button>
                     </div>
                   </div>
+                  {/*
+                   * The search and the filter buttons look only at the rows loaded so far. Said where
+                   * older rows remain, or a search that found nothing among them reads as nothing anywhere.
+                   */}
+                  {narrowed && events.hasNextPage ? (
+                    <p className="text-muted-foreground text-xs">
+                      只在已加载的 {rows.length}{" "}
+                      条里搜索和筛选，更早的记录不在其中。点表格底部的「更早的记录」可以加载更多。
+                    </p>
+                  ) : null}
                   {exportError ? (
                     <p className="text-destructive text-sm" role="alert">
                       {exportError}

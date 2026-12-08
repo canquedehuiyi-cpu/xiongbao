@@ -192,12 +192,12 @@ describe("at run time, a grant with no mark whose granter is the Bot's owner is 
         teamBots.credentialActorFor(TEAMMATE, TEAM_BOT)(REF),
       ),
     ).toBe(TEAMMATE);
-    // 管理员的授予照旧用主人的账号。
+    // 管理员的授予也不再借主人的账号（规格 §5.2a）：调用人自己的。
     expect(
       await runAsTenant(TEAMMATE, () =>
         teamBots.credentialActorFor(TEAMMATE, TEAM_BOT)(OTHER_REF),
       ),
-    ).toBe(OWNER);
+    ).toBe(TEAMMATE);
   });
 
   test("the app card says it was given by the owner", async () => {

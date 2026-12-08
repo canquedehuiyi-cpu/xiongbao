@@ -72,6 +72,8 @@ const SLACK: BrokerApp = {
 function appFor(role: "admin" | "user", held: string[] = []) {
   const store = {
     serverUrls: async () => [],
+    // 浏览目录要先扣额度（规格 §5.5）；这一组不是测额度的，不限。
+    brokerQuota: { take: async () => ({ ok: true as const }) },
     listSkills: async () => [],
     // The page response carries the team block (P4-4b); this suite is about canConnect roles, so
     // the stub owes an empty team list.
@@ -126,8 +128,13 @@ describe("目录带出在等客户端的应用", () => {
     expect(body.awaitingClient).toEqual([]);
   });
 
-  test("成员仍然读不到目录", async () => {
-    expect((await get(appFor("user"), "/composio/apps")).status).toBe(403);
+  // 原来成员读不到目录（403）。规格 §5.3 之后人人都能浏览平台应用目录，从这里加的是自己的应用。
+  test("成员也读得到目录", async () => {
+    const response = await get(appFor("user"), "/composio/apps");
+    expect(response.status).toBe(200);
+    expect(
+      (await response.json()).apps.map((entry: { slug: string }) => entry.slug),
+    ).toEqual(["slack"]);
   });
 });
 

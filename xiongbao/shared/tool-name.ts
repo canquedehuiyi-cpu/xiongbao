@@ -758,6 +758,10 @@ const OWN_TOOLS: Record<string, OwnTool> = {
     running: "正在更新心跳清单",
     done: "更新了心跳清单",
   },
+  read_attachment: {
+    running: "正在读取早先的附件",
+    done: "读取了早先的附件",
+  },
   [OFFER_CHECK_IN_TOOL]: {
     running: "正在提议主动巡检",
     done: "提议了主动巡检",
@@ -906,6 +910,28 @@ const OWN_TOOLS: Record<string, OwnTool> = {
   request_app_access: {
     running: "正在申请使用应用",
     done: "申请了使用应用",
+  },
+
+  // Writing a project's wiki (项目说明书), in the unattended rounds that generate it.
+  plan_project_wiki: {
+    running: "正在规划项目说明书",
+    done: "规划了项目说明书",
+  },
+  write_project_wiki_page: {
+    running: "正在写说明书页",
+    done: "写了说明书页",
+  },
+  read_project_wiki: {
+    running: "正在读项目说明书",
+    done: "读了项目说明书",
+  },
+  search_project_wiki: {
+    running: "正在搜索项目说明书",
+    done: "搜索了项目说明书",
+  },
+  note_project_lesson: {
+    running: "正在记项目经验",
+    done: "记了一条项目经验",
   },
 
   // Notebooks the person let the Bot read.

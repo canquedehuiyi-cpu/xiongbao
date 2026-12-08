@@ -59,8 +59,18 @@ export const REPEAT_TASK = "repeat" as const;
  * 同样只能点名跑。
  */
 export const REPEAT_PITFALL_TASK = "repeat-pitfall" as const;
+/**
+ * 项目说明书对比题：同一道「在仓库里找答案」的题做两次，第一次没有项目说明书，第二次先生成说明书再做，比工具调用次数
+ * （见 `records.ts` 的 `wikiSaving`）。夹具在 `fixtures/project-wiki/`，金标是 `gold/project-wiki.json`。
+ * 和 `repeat` 一样不在 `all` 里，只能点名跑（`EVAL_TASKS=project-wiki`）；它在设备模式下才有说明书：评测自己起一台 runner 配对上来，要设 `EVAL_WIKI_ROOT_DIR`（见 `run-xiongbao.ts` 文件头）。
+ */
+export const PROJECT_WIKI_TASK = "project-wiki" as const;
 /** 重复类的题：同一位员工连做两次，记第一次和第二次；输入 `repeat_pairs` 决定连做几对。 */
-export const REPEAT_TASKS = [REPEAT_TASK, REPEAT_PITFALL_TASK] as const;
+export const REPEAT_TASKS = [
+  REPEAT_TASK,
+  REPEAT_PITFALL_TASK,
+  PROJECT_WIKI_TASK,
+] as const;
 export const isRepeatTask = (
   task: string,
 ): task is (typeof REPEAT_TASKS)[number] =>
@@ -87,6 +97,26 @@ export type TaskName =
   | (typeof HARD_SUITE)[number]
   | (typeof REPEAT_TASKS)[number]
   | (typeof DELIVERABLES_SUITE)[number];
+
+/**
+ * 三方对标里交给 WorkBuddy 手跑的题（顺序即发题顺序）：不含网页表单题（要现起本地服务，手跑做不了）。
+ */
+export const MANUAL_TASKS: readonly TaskName[] = [
+  "office",
+  "data",
+  "research",
+  "compare",
+  "docs",
+  "code",
+  "refactor",
+  "terminal",
+  "deliv-xlsx",
+  "deliv-docx",
+  "deliv-pptx",
+  "repeat-pitfall",
+];
+/** 手跑题目包里有坑题用的固定种子：包一次生成，三方拿到同一份夹具。 */
+export const MANUAL_SEED = "three-way-2026-12";
 
 /** 改代码类的题：判分时要看「改完有没有验证」（`metrics.ts` 的 `editsData`）。 */
 export const EDITS_CODE_TASKS: readonly TaskName[] = [
@@ -119,6 +149,7 @@ export const TASK_TITLES: Record<TaskName, string> = {
   webform: "网页表单填写",
   repeat: "重复任务（多步办公连做两次）",
   "repeat-pitfall": "重复任务（账单导入：第一次有坑，连做两次）",
+  "project-wiki": "项目说明书（有无说明书的工具调用次数）",
   "deliv-pptx": "交付：演示文稿",
   "deliv-docx": "交付：Word 文档",
   "deliv-xlsx": "交付：Excel 表格",
@@ -130,6 +161,11 @@ export const TASK_TITLES: Record<TaskName, string> = {
 
 /** 交给员工的题面里这道题叫什么：有坑的那道用一个平平的名字，不提「坑」「重复」。 */
 export const PITFALL_PROMPT_TITLE = "账单导入";
+
+/**
+ * 项目说明书对比题交给员工的题面名：只说问什么，不提「说明书」「对比」，免得员工知道在被比较。
+ */
+export const WIKI_PROMPT_TITLE = "插件授权查找";
 
 /** 存放时加在测试文件名后面、落地时去掉的后缀。 */
 export const FIXTURE_SUFFIX = ".fixture";
@@ -181,14 +217,31 @@ export function selectTasks(
   return known.filter((name) => picked.has(name));
 }
 
+function promptTitle(task: TaskName): string {
+  if (task === REPEAT_PITFALL_TASK) return PITFALL_PROMPT_TITLE;
+  if (task === PROJECT_WIKI_TASK) return WIKI_PROMPT_TITLE;
+  return TASK_TITLES[sourceTask(task)];
+}
+
 /**
  * 交给做题方的一句话。`where` 是题目目录在对方眼里的位置：Codex 就在目录里干活，写「当前目录」；
  * 熊宝员工的工作区里写相对路径。
  */
 export function taskPrompt(task: TaskName, where: string): string {
   return [
-    `请完成「${task === REPEAT_PITFALL_TASK ? PITFALL_PROMPT_TITLE : TASK_TITLES[sourceTask(task)]}」这道题：先读 ${where}/TASK.md，按里面的要求做完。`,
+    `请完成「${promptTitle(task)}」这道题：先读 ${where}/TASK.md，按里面的要求做完。`,
     `所有产物都写进 ${where}（不要写到别处），做完后自己核对一遍要求再结束。`,
+  ].join("\n");
+}
+
+/**
+ * 题目目录就是员工的当前项目时（项目说明书题，两次都是）交给员工的一句话：员工的文件工具和命令以项目根为根，
+ * 所以按项目根说，不写目录名。
+ */
+export function projectTaskPrompt(task: TaskName): string {
+  return [
+    `请完成「${promptTitle(task)}」这道题：题目在你当前项目的根目录里，先读 TASK.md，按里面的要求做完。`,
+    "所有产物都写进当前项目的根目录（不要写到别处），做完后自己核对一遍要求再结束。",
   ].join("\n");
 }
 

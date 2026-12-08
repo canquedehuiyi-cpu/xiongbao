@@ -1,9 +1,22 @@
-import { actionFingerprint } from "../../../shared/runner-actions";
+import {
+  actionFingerprint,
+  changesNothing,
+  READ_ONLY_RUNNER_ACTIONS,
+} from "../../../shared/runner-actions";
 
 export { actionFingerprint } from "../../../shared/runner-actions";
 
 import { randomUUID } from "node:crypto";
-import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
@@ -15,6 +28,37 @@ export function runnerQueueKind(target: DispatchTarget): string {
 export const QUEUE_ATTENTION_THRESHOLD = 20;
 const LEASE_MS = 120_000;
 const UNKNOWN = "outcome_unknown";
+/** A concluded action the device answered as failed, or that never reached it: nothing to check. */
+const FAILED = "failed";
+
+/**
+ * What an action whose answer was lost is concluded as.
+ *
+ * Unknown, which pauses the device for its owner to check, unless the action changes nothing on the
+ * machine (`READ_ONLY_RUNNER_ACTIONS`): a screenshot or a file read that never answered left nothing
+ * half-done, so it is a failure the Bot may ask again (v0.2.21 验收用例 37、47、52).
+ */
+const lostOutcome = (action: string) =>
+  changesNothing(action) ? FAILED : UNKNOWN;
+/** The action a queue row asks for, in SQL; a row without one reads as the empty string. */
+const rowAction = sql<string>`coalesce(${workItems.payload}->>'action', '')`;
+
+/**
+ * Whether a failure says what happened, so nobody has to check the machine.
+ *
+ * Only an error that says so itself counts: a device's own answer without `outcomeUnknown`
+ * (`DeviceActionError`), a refusal before anything was sent, or a device that was gone before the
+ * frame was written (`DeviceOfflineError`) — each carries `outcomeUnknown === false`. Read by field,
+ * not by class, because those classes live in `./channel`, which imports this file. Anything else —
+ * a timeout, a connection lost mid-action, an error nobody classified — may have left the action
+ * half-done, and pauses the device as before.
+ */
+function outcomeKnown(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { outcomeUnknown?: unknown }).outcomeUnknown === false
+  );
+}
 
 /**
  * Who was told "queued" and where, so the outcome can reach that conversation once it is known.
@@ -96,6 +140,12 @@ export type DeviceQueue = {
   enqueue: (
     target: DispatchTarget,
     item: QueuedAction,
+    /**
+     * A caller that will claim and send this action itself right now. The row is held for it until
+     * `untilMs` from now, so the backlog drain does not take it in the meantime; if the caller goes
+     * away, the hold lapses and the drain may run it like any other waiting action.
+     */
+    heldFor?: { owner: string; untilMs: number },
   ) => Promise<"queued" | "already" | "refused">;
   pending: (target: DispatchTarget) => Promise<number>;
   uncertain: (target: DispatchTarget) => Promise<number>;
@@ -164,11 +214,17 @@ export function createDeviceQueue(database: Database): DeviceQueue {
       eq(workItems.tenantId, target.tenantId),
       eq(workItems.kind, runnerQueueKind(target)),
     );
+  /*
+   * What pauses the device: an unknown outcome nobody has reviewed. A read recorded as unknown by an
+   * older server is not counted, since it changed nothing there is to check; this is what lets a
+   * device paused over a lost screenshot take work again after an upgrade.
+   */
   const unresolved = (target: DispatchTarget) =>
     and(
       deviceMatch(target),
       eq(workItems.lastError, UNKNOWN),
       sql`${workItems.payload}->'review' is null`,
+      notInArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS]),
     );
   const withDevice = <T>(
     target: DispatchTarget,
@@ -186,7 +242,7 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             claimedBy: null,
             leaseUntil: null,
             updatedAt: sql`now()`,
-            lastError: UNKNOWN,
+            lastError: sql`case when ${inArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS])} then ${FAILED} else ${UNKNOWN} end`,
           })
           .where(
             and(
@@ -279,7 +335,7 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         );
     });
   const self: DeviceQueue = {
-    async enqueue(target, item) {
+    async enqueue(target, item, heldFor) {
       const fingerprint = actionFingerprint(item.action, item.payload);
       return withDevice(target, async (tx) => {
         const [row] = await tx
@@ -314,6 +370,12 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             fingerprint,
             ...(origin ? { origin } : {}),
           },
+          ...(heldFor
+            ? {
+                claimedBy: heldFor.owner,
+                leaseUntil: sql`now() + make_interval(secs => ${heldFor.untilMs / 1000})`,
+              }
+            : {}),
         });
         return "queued";
       });
@@ -349,7 +411,13 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         tx
           .select()
           .from(workItems)
-          .where(and(deviceMatch(target), eq(workItems.lastError, UNKNOWN)))
+          .where(
+            and(
+              deviceMatch(target),
+              eq(workItems.lastError, UNKNOWN),
+              notInArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS]),
+            ),
+          )
           .orderBy(
             sql`(${workItems.payload}->'review' is null) desc`,
             sql`${workItems.updatedAt} desc`,
@@ -393,9 +461,15 @@ export function createDeviceQueue(database: Database): DeviceQueue {
       execute: () => Promise<T>,
       timeoutMs = 60_000,
     ) {
-      await self.enqueue(target, item);
       const owner = randomUUID();
       const deadline = Date.now() + timeoutMs;
+      /*
+       * Held for this call while it waits to claim it. A connect starts a drain of the backlog
+       * (`attach` → `flush` → `drain`), and without the hold that drain could take the action between
+       * this write and the claim below, run it as backlog, and conclude a plain failure as "outcome
+       * unknown" — pausing the device over, say, a missing file.
+       */
+      await self.enqueue(target, item, { owner, untilMs: timeoutMs });
       for (;;) {
         const receipt = await self.receipt(target, item.key);
         if (
@@ -431,22 +505,46 @@ export function createDeviceQueue(database: Database): DeviceQueue {
                 match(target, item.key),
                 isNull(workItems.finishedAt),
                 eq(workItems.attempts, 0),
+                // Ours, nobody's, or held by a caller whose hold has lapsed.
+                sql`(${workItems.claimedBy} is null or ${workItems.claimedBy} = ${owner} or ${workItems.leaseUntil} <= now())`,
               ),
             )
             .returning({ key: workItems.key });
           return !!row;
         });
         if (claimed) {
+          let output: T;
           try {
-            const output = await execute();
-            await conclude(target, item.key, owner, output);
-            return output;
+            output = await execute();
           } catch (error) {
-            await conclude(target, item.key, owner, null, UNKNOWN).catch(
-              () => undefined,
-            );
+            /*
+             * A failure the device reported, or one before anything was sent, is concluded as failed:
+             * the caller hears why and the device takes the next action. Only an outcome nobody knows
+             * pauses it. The backlog `drain` below is stricter on purpose: queued actions may depend
+             * on one another, so any failure there stops it for a person to look at.
+             */
+            await conclude(
+              target,
+              item.key,
+              owner,
+              null,
+              outcomeKnown(error) ? FAILED : lostOutcome(item.action),
+            ).catch(() => undefined);
             throw error;
           }
+          try {
+            await conclude(target, item.key, owner, output);
+          } catch (error) {
+            await conclude(
+              target,
+              item.key,
+              owner,
+              null,
+              lostOutcome(item.action),
+            ).catch(() => undefined);
+            throw error;
+          }
+          return output;
         }
         if (Date.now() >= deadline)
           throw new DeviceDeliveryError(
@@ -476,6 +574,8 @@ export function createDeviceQueue(database: Database): DeviceQueue {
                 isNull(workItems.finishedAt),
                 eq(workItems.attempts, 0),
                 sql`${workItems.runAt} <= now()`,
+                // Not one a live call is about to send itself (see `executeOnce`).
+                sql`(${workItems.claimedBy} is null or ${workItems.leaseUntil} <= now())`,
               ),
             )
             .orderBy(workItems.createdAt, workItems.key)
@@ -500,11 +600,12 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         });
         if (!item) return done;
         const key = item.key.slice(`${runnerQueueKind(target)}:`.length);
+        const body = item.payload as { action?: string; payload?: unknown };
+        const lost = lostOutcome(String(body.action ?? ""));
         if (item.attempts !== 1) {
-          await conclude(target, key, owner, null, UNKNOWN);
+          await conclude(target, key, owner, null, lost);
           return done;
         }
-        const body = item.payload as { action?: string; payload?: unknown };
         try {
           const output = await execute({
             key,
@@ -513,9 +614,8 @@ export function createDeviceQueue(database: Database): DeviceQueue {
           });
           await conclude(target, key, owner, output);
         } catch {
-          await conclude(target, key, owner, null, UNKNOWN).catch(
-            () => undefined,
-          );
+          // Stops the drain either way: what waited after it may depend on it.
+          await conclude(target, key, owner, null, lost).catch(() => undefined);
           return done;
         }
         done += 1;

@@ -1,0 +1,12 @@
+{
+  "name": "s5-broken-project",
+  "version": "1.0.0",
+  "private": true,
+  "description": "一个小项目：运行后应在屏幕上打印 ok",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "picocolors": "^1.1.1"
+  }
+}

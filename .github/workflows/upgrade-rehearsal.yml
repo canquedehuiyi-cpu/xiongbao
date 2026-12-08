@@ -60,6 +60,7 @@ jobs:
       - name: The image of the release upgraded from (its recorded GHCR digest)
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIOUS_REPOSITORY: canquedehuiyi-cpu/xiongbaowork
         run: |
           set -euo pipefail
           if [[ ! "$FROM_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -67,7 +68,13 @@ jobs:
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/from" "$RUNNER_TEMP/rehearsal"
-          gh release download "$FROM_TAG" -R "$GITHUB_REPOSITORY" --pattern container-images.json --dir "$RUNNER_TEMP/from"
+          # Releases up to v0.2.17 were published from the repository this one moved from, so a tag this
+          # repository has no release for is looked up there.
+          release_repo="$GITHUB_REPOSITORY"
+          if ! gh api "repos/$release_repo/releases/tags/$FROM_TAG" --silent 2>/dev/null; then
+            release_repo="$PREVIOUS_REPOSITORY"
+          fi
+          gh release download "$FROM_TAG" -R "$release_repo" --pattern container-images.json --dir "$RUNNER_TEMP/from"
           reference="$(jq -er '.ghcr.reference' "$RUNNER_TEMP/from/container-images.json")"
           if [[ ! "$reference" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::$FROM_TAG's container-images.json has no GHCR digest: '$reference'"
@@ -76,7 +83,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/docker-config"
           printf '{}\n' > "$RUNNER_TEMP/docker-config/config.json"
           DOCKER_CONFIG="$RUNNER_TEMP/docker-config" docker pull "$reference"
-          printf 'from_tag=%s\nfrom_image=%s\n' "$FROM_TAG" "$reference" | tee "$RUNNER_TEMP/rehearsal/from.txt"
+          printf 'from_tag=%s\nfrom_repo=%s\nfrom_image=%s\n' "$FROM_TAG" "$release_repo" "$reference" | tee "$RUNNER_TEMP/rehearsal/from.txt"
           echo "OLD_IMAGE=$reference" >> "$GITHUB_ENV"
       - name: Build this tree's image
         run: docker build -f Dockerfile -t xiongbao:rehearsal .

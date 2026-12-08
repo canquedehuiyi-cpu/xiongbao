@@ -8,7 +8,7 @@ import {
   type Holder,
   mintDeploymentVendorUserId,
 } from "./shared-accounts";
-import type { PluginStore } from "./store";
+import { type PluginStore, ServerNotFoundError } from "./store";
 
 export type AccountModePreview = {
   mode: AccountMode;
@@ -62,6 +62,16 @@ export function createAccountModeSwitch(deps: {
 
   async function resolve(serverId: string) {
     const address = await store.serverAddress(serverId);
+    /*
+     * 本人行（`own-`）：读不到（别人的）答找不到，和别处一样不说是哪一种；读得到的是调用人自己的，固定用他
+     * 自己的账号，不能切。不往下按工具包找：那会改到同一个工具包的站点预置。
+     */
+    if (serverId.startsWith("own-")) {
+      if (address?.id !== serverId) throw new ServerNotFoundError();
+      throw new AccountModeRefusedError(
+        "这是你自己连接的应用，一直用你自己的账号，没有账号模式可切换。",
+      );
+    }
     const toolkit = address
       ? toolkitOfFor(deps.provider ?? "composio", address.url)
       : null;

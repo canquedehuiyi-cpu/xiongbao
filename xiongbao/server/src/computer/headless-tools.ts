@@ -24,7 +24,9 @@ import { type AuditStore, recordAuditEvent } from "../audit";
 import { isFinalSignIn, signInToolResult } from "../passwords/service";
 import type { SignInRequestRecord } from "../passwords/types";
 import {
+  createReadLedger,
   offloadCommandResult,
+  shrinkFileList,
   shrinkFileRead,
   workspaceOutputSink,
 } from "../tool-output";
@@ -192,6 +194,34 @@ function headlessComputerTools(options: {
   /** A line of a file, from 1: where a line range starts, and how many lines it has (期五). */
   const lineNumber = z.number().int().min(1);
   const noArgs = z.strictObject({});
+  /*
+   * 本轮的整份读记账（第一次踩坑提速，`tool-output.ts` 的 `createReadLedger`）：这套工具每一轮建一次，
+   * 记账就跟着它活一轮。同一轮里没改过的文件再整份读，只回一句短提示。
+   */
+  const readLedger = createReadLedger();
+  /**
+   * 这一次调用在第几步（从 0 数：对话里带工具调用的 assistant 消息，到含这次调用的那条为止），以及那一步里有没有
+   * 不是只读的调用（写、改、命令、浏览器动作……）。只读的调用比同一步的其他调用先开始（`concurrent`），读到的可能是
+   * 这一步改之前的内容，这时不省。从审批上下文里的对话读，读不到就是不知道第几步、也当没有。
+   */
+  const stepOf = (
+    toolCallId: string,
+  ): { step?: number; stepWrites: boolean } => {
+    let step = -1;
+    for (const message of currentApprovalContext()?.messages ?? []) {
+      if (message.role !== "assistant" || !message.toolCalls?.length) continue;
+      step += 1;
+      const calls = message.toolCalls;
+      if (!calls.some((call) => call.id === toolCallId)) continue;
+      return {
+        step,
+        stepWrites: calls.some(
+          (call) => !READ_ONLY_TOOLS.has(call.function.name),
+        ),
+      };
+    }
+    return { stepWrites: false };
+  };
   function tool<T extends z.ZodType>(
     name: string,
     description: string,
@@ -420,7 +450,8 @@ function headlessComputerTools(options: {
       z.strictObject({ path: z.string().optional(), root: folderRoot }),
       async (input, { signal }) => ({
         ok: true,
-        ...(await gateway.listFiles(seat, actor, input, signal)),
+        // 第一次踩坑提速：很大的列表只留前面一段，说明共多少条（`tool-output.ts`）。
+        ...shrinkFileList(await gateway.listFiles(seat, actor, input, signal)),
       }),
     ),
     tool(
@@ -432,14 +463,17 @@ function headlessComputerTools(options: {
         offset: lineNumber.optional(),
         limit: lineNumber.optional(),
       }),
-      async (input, { signal }) => ({
-        ok: true,
-        // 期七：没指定行段、又很长的读，只给头尾（`tool-output.ts`）。
-        ...(await shrinkFileRead(
+      async (input, { toolCallId, signal }) => {
+        // 第一次踩坑提速：本轮整份读过、没改过的文件，只回一句短提示（`tool-output.ts`）。
+        const read = readLedger.wholeRead(
           await gateway.readFile(seat, actor, input, signal),
           input,
-        )),
-      }),
+          stepOf(toolCallId),
+        );
+        if (read.unchanged) return { ok: true, ...read };
+        // 期七：没指定行段、又很长的读，只给头尾（`tool-output.ts`）。
+        return { ok: true, ...(await shrinkFileRead(read, input)) };
+      },
     ),
     tool(
       "computer_edit_file",
@@ -451,6 +485,7 @@ function headlessComputerTools(options: {
         replace_all: z.boolean().optional(),
       }),
       async (input, { signal }) => {
+        readLedger.wrote(input.path);
         const result = await gateway.editFile(seat, actor, input, signal);
         // Not found or ambiguous: answered in words for the model to retry, never thrown.
         return result.edited
@@ -493,10 +528,13 @@ function headlessComputerTools(options: {
         contents: z.string(),
         append: z.boolean().optional(),
       }),
-      async (input, { signal }) => ({
-        ok: true,
-        ...(await gateway.writeFile(seat, actor, input, signal)),
-      }),
+      async (input, { signal }) => {
+        readLedger.wrote(input.path);
+        return {
+          ok: true,
+          ...(await gateway.writeFile(seat, actor, input, signal)),
+        };
+      },
     ),
     tool(
       "computer_run_command",
@@ -512,22 +550,25 @@ function headlessComputerTools(options: {
           .describe(COMMAND_TIMEOUT_DESCRIPTION),
       }),
       // Always sent with a time: the default when none was asked, cut to ten minutes when more was.
-      async ({ command, timeoutMs }, { toolCallId, signal }) => ({
-        ok: true,
-        // 期七：输出很长时，完整内容存进工作区，回传头尾加路径（`tool-output.ts`）。
-        ...(await offloadCommandResult(
-          await gateway.runCommand(
-            seat,
-            actor,
-            { command, timeoutMs: commandTimeoutMs(timeoutMs) },
-            signal,
-          ),
-          {
-            id: toolCallId,
-            sink: workspaceOutputSink({ gateway, seat, actor, signal }),
-          },
-        )),
-      }),
+      async ({ command, timeoutMs }, { toolCallId, signal }) => {
+        readLedger.ran(command);
+        return {
+          ok: true,
+          // 期七：输出很长时，完整内容存进工作区，回传头尾加路径（`tool-output.ts`）。
+          ...(await offloadCommandResult(
+            await gateway.runCommand(
+              seat,
+              actor,
+              { command, timeoutMs: commandTimeoutMs(timeoutMs) },
+              signal,
+            ),
+            {
+              id: toolCallId,
+              sink: workspaceOutputSink({ gateway, seat, actor, signal }),
+            },
+          )),
+        };
+      },
     ),
     tool(
       "computer_request_help",

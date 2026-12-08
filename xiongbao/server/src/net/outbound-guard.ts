@@ -410,7 +410,7 @@ export async function guardedFetch(
         : AbortSignal.any(signals);
   await untilAborted(assertResolvesPublic(verdict.url, policy), signal);
 
-  // DeepSeek 官方主机的请求在发出前守住「带工具调用的消息必带 reasoning_content」，见 `withReasoningGuarded`。
+  // DeepSeek 官方主机的请求在发出前守住「assistant 消息必带 reasoning_content」，见 `withReasoningGuarded`。
   const response = await (policy.fetchImpl ?? fetch)(input, {
     ...withReasoningGuarded(input, init),
     redirect: "manual",

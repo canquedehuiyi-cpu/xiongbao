@@ -296,11 +296,12 @@ afterAll(async () => {
  * `google-drive` row, and the later tenants were competing for it rather than provisioning it. Ticket
  * 028 gave each workspace its own row. Since P10 (decision "team-tenant", Q3) the deployment's
  * connectors are the team's: an administrator opens the entry once, into one `team` row, and no
- * workspace writes a server row of its own at all. What each workspace still keeps to itself is its
+ * workspace writes the team's row. What each workspace still keeps to itself is its
  * coworkers' grants and its people's own connections (the next test, and the user-oauth suites).
  */
 test("all three workspaces reach the one catalogue entry an administrator opened", async () => {
-  // A workspace that is not an administrator with the capability writes nothing, not even its own.
+  // A workspace that is not an administrator with the capability writes no team row. (Saying nothing
+  // adds the entry as the workspace's own since own-apps; `own-apps-store` covers that.)
   for (const tenant of tenants) {
     await expect(
       runAsTenant(
@@ -309,6 +310,7 @@ test("all three workspaces reach the one catalogue entry an administrator opened
           await store.addServer({
             key: entryKey,
             by: `${tenant}@example.test`,
+            target: "preset",
           }),
       ),
     ).rejects.toBeInstanceOf(CustomServerRefusedError);

@@ -137,6 +137,18 @@ describe("canSendDraft", () => {
     const draft = toDraft([]);
     expect(canSendDraft(draft)).toBe(false);
   });
+
+  // 新对话上先放着、等对话建好再上传的文件（`deferUploads`），和传好的附件一样算一条消息。
+  test("allows files staged for later alone, with no text typed", () => {
+    const file = new File(["x"], "shot.png", { type: "image/png" });
+    const draft = toDraft([], [], [file]);
+    expect(draft.files).toEqual([file]);
+    expect(canSendDraft(draft)).toBe(true);
+  });
+
+  test("leaves `files` off a draft that has none", () => {
+    expect("files" in toDraft([text("hi")])).toBe(false);
+  });
 });
 
 describe("enforceSingleAgent", () => {

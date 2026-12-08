@@ -203,6 +203,7 @@ function renderApp(
     selfHostBannerDismissed: true,
     skin: "xiongbao",
     proactive: "on",
+    nextStepSuggestions: true,
   });
   queryClient.setQueryData(authKeys.currentUser(), {
     id: "user",

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { LanguageModel } from "ai";
 import {
   PLATFORM_FLOW_MODEL_ID,
+  WAKERFLOW_END,
   WAKERFLOW_PLAN_FORMAT_MESSAGE,
   WAKERFLOW_SUGGESTIONS,
   type WakerFlowPlan,
@@ -15,6 +16,7 @@ import {
   FlowGenerationUncertainError,
   FlowPlanFormatError,
   firstJsonObject,
+  flowCustomizationContext,
 } from "../src/wakerflows/generator";
 import {
   createFlowModelResolver,
@@ -259,4 +261,154 @@ test("the platform model is off by default: neither accepted nor substituted, an
       allowPlatformModel: true,
     }).resolve("tenant-a", PLATFORM_FLOW_MODEL_ID),
   ).rejects.toThrow("未配置");
+});
+
+/**
+ * v0.2.21 验收第 12 条（用例 60）：规划把条件分支和确认写成了员工的文字步骤。WF7 的 D9 修订后，规划可以产出这两种
+ * 原生节点和向后的跳转；子流程（`flow`）和工具调用（`action`）仍由人在编辑器里加，模型给出来就是格式错误。
+ */
+const branching: WakerFlowPlan = {
+  name: "发布检查",
+  description: "检查后由人确认再发布",
+  members: [
+    { agentId: "writer-1", role: "检查员" },
+    { agentId: "reviewer-1", role: "发布员" },
+  ],
+  inputs: [{ key: "change", label: "改动说明", required: true }],
+  steps: [
+    {
+      id: "check",
+      agentId: "writer-1",
+      instruction: "检查改动，结论只写 GO 或 NO",
+      inputKeys: ["change"],
+      outputKey: "verdict",
+    },
+    {
+      kind: "decision",
+      id: "gate",
+      inputKeys: ["verdict"],
+      branches: [
+        {
+          label: "可以发布",
+          when: 'outputs.verdict.contains("GO")',
+          next: "ask",
+        },
+      ],
+      otherwise: "fallback",
+    },
+    {
+      kind: "confirm",
+      id: "ask",
+      question: "检查结论是 {{verdict}}，确认发布吗？",
+      inputKeys: ["verdict"],
+      outputKey: "answer",
+      next: WAKERFLOW_END,
+    },
+    {
+      id: "fallback",
+      agentId: "reviewer-1",
+      instruction: "写明不能发布的原因",
+      inputKeys: ["verdict"],
+      outputKey: "reason",
+    },
+  ],
+};
+
+test("a plan with a decision, a confirmation and forward jumps is accepted as generated", async () => {
+  const fake = answering(JSON.stringify(branching));
+  const generator = createFlowGenerator({ generate: fake.generate });
+  const result = await generator.plan({ model, idea: "检查后发布", members });
+  expect(result).toEqual(branching);
+  // The model is told the two native kinds exist and how to write them.
+  const [call] = fake.calls;
+  expect(call?.system).toContain('"kind": "decision"');
+  expect(call?.system).toContain('"kind": "confirm"');
+  expect(call?.system).toContain(WAKERFLOW_END);
+});
+
+test("a nested Flow, a tool call or an unparsable condition is still a format error", async () => {
+  const worker = branching.steps[0];
+  const answers: WakerFlowPlan[] = [
+    {
+      ...branching,
+      steps: [
+        worker!,
+        {
+          kind: "flow",
+          id: "child",
+          targetFlowId: "00000000-0000-4000-8000-000000000001",
+          targetRevision: 1,
+          inputMap: { change: "change" },
+          outputKey: "child_out",
+        },
+      ],
+    },
+    {
+      ...branching,
+      steps: [
+        worker!,
+        {
+          kind: "action",
+          id: "post",
+          agentId: "writer-1",
+          tool: "slack/send_message",
+          args: { text: "{{verdict}}" },
+          inputKeys: ["verdict"],
+          outputKey: "posted",
+        },
+      ],
+    },
+    {
+      ...branching,
+      steps: branching.steps.map((step) =>
+        step.kind === "decision"
+          ? {
+              ...step,
+              branches: [
+                { label: "可以发布", when: "outputs.verdict ==", next: "ask" },
+              ],
+            }
+          : step,
+      ),
+    },
+  ];
+  for (const answer of answers) {
+    const generator = createFlowGenerator({
+      generate: answering(JSON.stringify(answer)).generate,
+    });
+    const failure = await generator
+      .plan({ model, idea: "检查后发布", members })
+      .then(
+        () => null,
+        (error: unknown) => error,
+      );
+    expect(failure).toBeInstanceOf(FlowPlanFormatError);
+  }
+});
+
+test("a change request keeps decisions and confirmations, and names only the steps a person maintains", () => {
+  const withNative = flowCustomizationContext({
+    plan: branching,
+    previous: [],
+  });
+  expect(withNative).not.toContain("由人在编辑器中维护");
+  const withChild = flowCustomizationContext({
+    plan: {
+      ...branching,
+      steps: [
+        ...branching.steps.slice(0, 1),
+        {
+          kind: "flow",
+          id: "child",
+          targetFlowId: "00000000-0000-4000-8000-000000000001",
+          targetRevision: 1,
+          inputMap: { change: "change" },
+          outputKey: "child_out",
+        },
+      ],
+    },
+    previous: [],
+  });
+  expect(withChild).toContain("子流程和工具调用步骤由人在编辑器中维护");
+  expect(withChild).not.toContain("判断、子流程和工具调用步骤由人");
 });

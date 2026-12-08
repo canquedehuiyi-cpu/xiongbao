@@ -241,6 +241,26 @@ async function runOne(
   };
 }
 
+// Codex 只做这三道交付题：判分只读本地文件（python 库），不需要单聊 / 群聊路径和服务器侧判分。
+export const CODEX_DELIVERABLES = [
+  "deliv-xlsx",
+  "deliv-docx",
+  "deliv-pptx",
+] as const;
+
+export function codexTasks(selected: readonly TaskName[]): {
+  tasks: TaskName[];
+  dropped: TaskName[];
+} {
+  const keep = (task: TaskName) =>
+    !isDeliverableTask(task) ||
+    (CODEX_DELIVERABLES as readonly string[]).includes(task);
+  return {
+    tasks: selected.filter(keep),
+    dropped: selected.filter((task) => !keep(task)),
+  };
+}
+
 if (import.meta.main) {
   const verdict = evalGate(process.env);
   if (!verdict.ok) {
@@ -250,9 +270,9 @@ if (import.meta.main) {
   const config = verdict.config;
   delete process.env.MODEL_E2E_API_KEY;
   const selected = selectTasks(process.env.EVAL_TASKS, HARD_SUITE);
-  // 交付题只在熊宝侧跑（Codex 没有单聊 / 群聊路径和服务器侧判分）；作业条件已跳过，这里再滤一遍。
-  const tasks = selected.filter((task) => !isDeliverableTask(task));
-  const droppedDeliverables = selected.length - tasks.length;
+  // 交付题里 Codex 只做 Excel、Word、PPT 三道（见 CODEX_DELIVERABLES），其余留给熊宝侧。
+  const { tasks, dropped } = codexTasks(selected);
+  const droppedDeliverables = dropped.length;
   // 重复类的题连做几对、夹具的基础种子：和熊宝侧同一组输入，两边的每一对夹具一样。
   const pairChoice = repeatPairs(process.env);
   if (!pairChoice.ok) {
@@ -276,7 +296,9 @@ if (import.meta.main) {
   const home = mkdtempSync(join(tmpdir(), "codex-home-"));
   const notes: string[] = [];
   if (droppedDeliverables)
-    notes.push(`交付题只在熊宝侧跑，Codex 侧跳过了 ${droppedDeliverables} 道`);
+    notes.push(
+      `交付题里 Codex 只做 Excel、Word、PPT 三道，跳过了 ${droppedDeliverables} 道`,
+    );
   const startedAt = new Date().toISOString();
   const records: EvalRecord[] = [];
   let version = "unknown";

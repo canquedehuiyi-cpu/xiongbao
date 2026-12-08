@@ -387,12 +387,13 @@ describe("what each app a Bot holds is, for the person asking", () => {
     });
     expect(byKey.get(GMAIL)?.connectedAt).not.toBeNull();
     expect(byKey.get(STALE)?.state).toBe("reconnect");
-    // 团队账号已连接，但 X3 之前没有共享使用批准：调用会被 X1 的闸门拒绝，状态照实说，也没有可申请的。
+    // 团队账号已连接，但还没有共享使用批准：调用会被 X1 的闸门拒绝，状态照实说；能力市场起可以申请授予，
+    // 管理员批准时一并记共享使用批准。
     expect(byKey.get(SLACK)).toMatchObject({
       account: "shared",
       accountMode: "shared",
       state: "shared_not_approved",
-      requestKind: null,
+      requestKind: "grant",
     });
     expect(byKey.get(LINEAR)).toMatchObject({
       account: "shared",
@@ -576,6 +577,17 @@ describe("asking for access", () => {
       json({ agentId: personBot, app: `no-such-${suite}` }),
     );
     expect(unknown.status).toBe(404);
+    // 成员读得到的话：说应用，不说「部署」。
+    expect(await unknown.json()).toEqual({
+      error: `找不到叫「no-such-${suite}」的应用。`,
+    });
+    const card = await asPerson().request(
+      `/for/${personBot}/apps/no-such-${suite}`,
+    );
+    expect(card.status).toBe(404);
+    expect(await card.json()).toEqual({
+      error: `找不到叫「no-such-${suite}」的应用。`,
+    });
     const unvouched = await asPerson().request(
       "/access-requests",
       json({ agentId: personBot, app: `composio-made-up-${suite}` }),
@@ -866,18 +878,28 @@ describe("an administrator's one press on a card", () => {
 });
 
 describe("a teammate on somebody else's Team Bot, and team accounts (X1 底线)", () => {
-  test("a Shared app is not theirs to drive: shared_not_approved, and nothing to request", async () => {
+  test("a Shared app is not theirs to drive until an administrator approves it: shared_not_approved, asked for as a grant", async () => {
     const app = await access(asPerson(), teamBot, SLACK);
     expect(app).toMatchObject({
       account: "shared",
       state: "shared_not_approved",
-      requestKind: null,
+      requestKind: "grant",
     });
     const filed = await asPerson().request(
       "/access-requests",
       json({ agentId: teamBot, app: SLACK }),
     );
-    expect(filed.status).toBe(409);
+    expect(filed.status).toBe(201);
+    const { request } = (await filed.json()) as {
+      request: AppAccessRequestRecord;
+    };
+    expect(request.kind).toBe("grant");
+    // 撤回，不改后面用例的前提。
+    const withdrawn = await asPerson().request(
+      `/access-requests/${request.id}`,
+      { method: "DELETE" },
+    );
+    expect(withdrawn.status).toBe(200);
   });
 
   test("until shared use is approved (X3), nobody drives a team account: not the owner, not an administrator", async () => {
@@ -1133,7 +1155,8 @@ describe("one request per app, nothing left behind, nothing of the owner's, a bo
         expect(listed.connectedAt).not.toBe(makersConnectedAt.toISOString());
     });
 
-    test("even read from a frame that can see it, the owner's account is only a holder, never its details", async () => {
+    test("even read from a frame that can see it, the owner's account is not the one used", async () => {
+      // 规格 §5.2a：发布出去的员工不借主人的账号，读得到主人的连接也一样。
       const inspected = await asPlatform(() =>
         store.inspectApp({
           app: GMAIL,
@@ -1142,11 +1165,10 @@ describe("one request per app, nothing left behind, nothing of the owner's, a bo
           composioConfigured: true,
         }),
       );
-      expect(inspected?.access).toMatchObject({
-        state: "ready",
-        accountHolder: "owner",
-        connectedAt: null,
-      });
+      expect(inspected?.access.accountHolder).toBe("you");
+      expect(inspected?.access.connectedAt).not.toBe(
+        makersConnectedAt.toISOString(),
+      );
     });
   });
 
@@ -1163,7 +1185,7 @@ describe("one request per app, nothing left behind, nothing of the owner's, a bo
 
     test("a state the person fixes themselves files nothing and says so", async () => {
       const ask = toolAs(person, personBot);
-      for (const app of [STALE, SLACK, LINEAR]) {
+      for (const app of [STALE, LINEAR]) {
         const answer = await ask(app);
         expect(readAppAccessRequestAnswer(answer)).toBeNull();
         expect(answer).not.toContain("已经可以使用");
@@ -1172,10 +1194,24 @@ describe("one request per app, nothing left behind, nothing of the owner's, a bo
         store.pendingAppAccessRequests({ requesterUserId: person }),
       );
       expect(
-        pending.filter((request) =>
-          [STALE, SLACK, LINEAR].includes(request.appKey),
-        ),
+        pending.filter((request) => [STALE, LINEAR].includes(request.appKey)),
       ).toEqual([]);
+    });
+
+    test("a team-account app the Bot holds but may not drive yet is asked to be granted, not listed", async () => {
+      // 上架不会让这位员工用上团队账号；授予的批准会一并记共享使用批准。
+      const read = readAppAccessRequestAnswer(
+        await toolAs(person, personBot)(SLACK),
+      );
+      expect(read?.card).toMatchObject({ appKey: SLACK, kind: "grant" });
+      const shown = await access(asPerson(), personBot, SLACK);
+      expect(shown.request?.id).toBe(read?.card.requestId);
+      await runAsTenant(person, () =>
+        store.cancelAppAccessRequest({
+          id: read?.card.requestId ?? "",
+          requesterUserId: person,
+        }),
+      );
     });
 
     test("the tool's request and the browser's are one: whichever came first is answered", async () => {

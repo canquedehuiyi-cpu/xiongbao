@@ -42,8 +42,10 @@
  *   EVAL_TASKS        all（五道对标题）、hard（加难题：compare、refactor、terminal、webform）或逗号分隔的题名
  *                     （repeat、repeat-pitfall 只能点名：同一道题在同一位员工身上连做两次，记 firstRun / secondRun；
  *                     repeat 是多步办公题，repeat-pitfall 是第一次有坑、学会后能跳过的账单导入题）；
+ *                     project-wiki 也只能点名、而且只能单独跑：同一道找答案的题，第一次没有项目说明书，第二次先生成说明书，
+ *                     比工具调用次数；有说明书那次用一位新员工，不是第一次那位（步骤见下面「项目说明书对比题」）；
  *                     smoke 套件里是场景名，另有 background
- *   EVAL_REPEAT_PAIRS 重复类的题（repeat、repeat-pitfall）连做几对，1 到 6，默认 1；每一对一位新员工、新种子（有坑可学的题），
+ *   EVAL_REPEAT_PAIRS 重复类的题（repeat、repeat-pitfall、project-wiki）连做几对，1 到 6，默认 1；每一对一位新员工、新种子（有坑可学的题），
  *                     复盘和技能只在同一对内有效；报告给出每一对和平均值
  *                     有坑可学每一对还有第三次：同一份第二次夹具、没有技能和记忆的新员工做的对照运行（不等它的复盘），
  *                     记 controlRun，验收看「有技能比没技能」
@@ -70,7 +72,37 @@
  *                     一份技能，用来在本机看两次之间有没有产生技能、第二次有没有用上；见 mock-learn.ts
  *                     设 pitfall 时假模型演「有坑可学」：第一次一步步排查再按通用做法做完，带着技能一条命令做完；
  *                     EVAL_MOCK_PITFALL=copy 让第二次照抄第一次的具体值（判分应当判不通过）；见 mock-pitfall.ts
+ *                     设 interaction 时假模型给四个交互场景（`EVAL_TASKS=interaction`）各演一位员工：默认演对的（应全部通过），
+ *                     EVAL_MOCK_INTERACTION=wrong 演错的（每个场景在对应的判分项上失败）；见 mock-interaction.ts
  *   COMPUTER_BROWSER_MODE  传给本地电脑；没有虚拟显示的机器上设 headless
+ *   EVAL_WIKI_ROOT_DIR  只给 project-wiki：本机一个目录的绝对路径，题目目录和评测起的 runner 都放在它下面（见下）；
+ *                     隔离的员工用户要能读写它，所以不能在作业用户的 home 或检出目录下（工作流里是 /opt/xbeval/wiki）
+ *
+ * 项目说明书对比题（`EVAL_TASKS=project-wiki`，规格 §5.8 的验收）：
+ *   说明书只在设备模式下有，所以这道题的服务器起在 `TENANT_RUNTIME=device`，不起服务器自己的电脑；员工的命令和文件操作都由
+ *   评测自己起的一台真 runner（`runner/src/index.ts`，和用户电脑上跑的同一个程序）执行。runner 执行命令时只换工作目录、
+ *   不限文件系统，所以它一律以隔离的员工用户（`EVAL_EMPLOYEE_USER`，`sudo -n -H -u`）运行，用工作流拷到 /opt 的运行副本
+ *   （`EVAL_COMPUTER_DIR` 旁边的 runner/），环境里只有 PATH；隔离不了（没设用户、sudo 不可用、自检没过）就拒绝跑，
+ *   不像其余题那样照旧跑。题目目录事先就知道：
+ *     <EVAL_WIKI_ROOT_DIR>/lookup-a   第一次（没有说明书）
+ *     <EVAL_WIKI_ROOT_DIR>/lookup-b   第二次（有说明书）；多对时是 lookup-p2-a、lookup-p2-b ……
+ *     <EVAL_WIKI_ROOT_DIR>/.runner    runner 的数据目录（每次清掉重来，归员工用户、只有它读得到）
+ *   步骤（脚本自己做，操作的人只要设好环境变量、备好员工用户）：
+ *     0. 自检：以员工用户读评测仓库里的出题和金标准（gold/project-wiki.json）、评测进程的 /proc/<pid>/environ（模型的 key）
+ *        和临时目录，都要读不到；还要写得了 EVAL_WIKI_ROOT_DIR、读得到 runner 的运行副本、有 bun。不过就中止，日志和报告
+ *        备注里写原因；通过时那一行是「runner 以 xbeval 运行：……（自检通过）」。
+ *     1. 以员工用户清掉并重建 .runner，建好各题目目录，逐个以员工用户 `bun <副本>/runner/src/index.ts --data-dir <.runner>
+ *        --add-root <目录名>=<路径> --root-mode write` 登记成可写的文件夹，记下打出来的引用（fld_…）。
+ *     2. 服务器起来、注册好之后，`POST /api/devices/pair` 取配对码，以员工用户起 `bun <副本>/runner/src/index.ts --server
+ *        <评测服务器> --pair <码> --data-dir <.runner>`（日志 runner.log），轮询 `GET /api/devices` 到这台设备在线、报上了这些引用。
+ *     3. 第一次：新员工，在 lookup-a 上建本地文件夹项目、设成它的当前项目，落夹具、派题。
+ *     4. 第二次：落夹具，另一位新员工，在 lookup-b 上建项目、生成说明书（等到「已完成」，没完成就把原因记进结果并中止
+ *        这一对），设成它的当前项目，再派同一道题。两次题面都按「当前项目的根目录」说，不提目录名。
+ *   本机（假模型只验证接线，判分不代表能力）：先照工作流的隔离步骤备好员工用户和 /opt 下的运行副本（root 下免密 sudo），再
+ *     EVAL_LOCAL_MOCK=1 MODEL_E2E=1 EVAL_TASKS=project-wiki EVAL_WIKI_ROOT_DIR=/opt/xbeval/wiki \
+ *       EVAL_EMPLOYEE_USER=xbeval EVAL_COMPUTER_DIR=/opt/xbeval/agent-computer \
+ *       E2E_DATABASE_URL=… E2E_ROLE_WRITER_DATABASE_URL=… bun scripts/e2e/employee-eval/run-xiongbao.ts
+ *   真模型：在 model-e2e 工作流里 tasks 填 project-wiki（工作流已经备好员工用户、/opt/xbeval/wiki 和 EVAL_WIKI_ROOT_DIR）。
  *
  * 本机验证：EVAL_LOCAL_MOCK=1 MODEL_E2E=1 E2E_DATABASE_URL=… E2E_ROLE_WRITER_DATABASE_URL=… \
  *   bun scripts/e2e/employee-eval/run-xiongbao.ts
@@ -143,15 +175,28 @@ import {
   runListing,
   serverChecks,
 } from "./deliverables-server";
+import { driveScript, type Script } from "./drive-script";
 import { pitfallPairSeeds } from "./gen-pitfall";
 import {
+  type RoundRecord,
+  recordError,
+  smokeVerdict,
+  snapshotDir,
+  unformedRecord,
+} from "./interaction";
+import {
+  asUserArgv,
   canSudoAs,
   computerLaunch,
+  isolatedRunnerMain,
   isolationFrom,
   openUp,
   parseProbe,
   probeCommand,
   probeNotes,
+  runnerLaunch,
+  WIKI_NEEDS_ISOLATION,
+  wikiIsolationProblem,
 } from "./isolation";
 import {
   backgroundOf,
@@ -181,8 +226,10 @@ import {
   isRepeatTask,
   listFiles,
   materialize,
+  PROJECT_WIKI_TASK,
   REPEAT_PITFALL_TASK,
   result,
+  projectTaskPrompt,
   selectTasks,
   TASK_TITLES,
   type TaskName,
@@ -209,11 +256,24 @@ import {
 } from "./metrics";
 import { boardMockWanted, boardPolicy } from "./mock-board";
 import { earlyStopPolicy, earlyStopWanted } from "./mock-early-stop";
+import {
+  interactionMode,
+  interactionPolicy,
+  interactionWanted,
+} from "./mock-interaction";
 import { learnPolicy } from "./mock-learn";
 import { type MockRequest, type MockTurn, startMockModel } from "./mock-model";
 import { pitfallPolicy } from "./mock-pitfall";
 import { researchPolicy, researchScriptFrom } from "./mock-research";
 import { isLastRunOfPair, pairEmployees } from "./pair-quota";
+import {
+  generateWiki,
+  pairWikiDevice,
+  useProject,
+  WIKI_RUNNER_DATA_DIR,
+  wikiRootDirFrom,
+  wikiRunDir,
+} from "./project-wiki-run";
 import { startPromptRecorder } from "./prompt-recorder";
 import {
   combinePairs,
@@ -222,6 +282,7 @@ import {
   type EvalRecord,
   type EvalResults,
   type RunLearning,
+  withWikiSaving,
   writeResults,
 } from "./records";
 import { withRerun } from "./rerun";
@@ -309,12 +370,32 @@ const tasks: TaskName[] =
   suite === "tasks" ? selectTasks(process.env.EVAL_TASKS, HARD_SUITE) : [];
 const scenarios: SmokeScenario[] =
   suite === "smoke" ? selectSmoke(process.env.EVAL_TASKS) : [];
-/** 这道题实际走的路径：后台长跑冒烟只有单聊路径做得了，不管 `EVAL_PATH`。 */
+/**
+ * 项目说明书对比题（`EVAL_TASKS=project-wiki`）：服务器起在设备模式，评测自己起一台真 runner 配对上来，题目目录
+ * 放在 `EVAL_WIKI_ROOT_DIR` 下事先知道的位置（见文件头的步骤）。
+ */
+const wikiRun = tasks.includes(PROJECT_WIKI_TASK);
+let wikiRootDir = "";
+if (wikiRun) {
+  // The runner runs as the isolated employee user, who cannot enter the job's home or the checkout.
+  const chosen = wikiRootDirFrom(process.env, tasks, [
+    process.env.HOME?.trim() ?? "",
+    resolve(import.meta.dir, "../../../.."),
+    process.env.GITHUB_WORKSPACE?.trim() ?? "",
+  ]);
+  if (!chosen.ok) {
+    console.error(`run-xiongbao refused: ${chosen.reason}`);
+    process.exit(2);
+  }
+  wikiRootDir = chosen.dir;
+}
+/** 这道题实际走的路径：后台长跑冒烟和交互场景（带剧本）只有单聊路径做得了，不管 `EVAL_PATH`。 */
 const pathOf = (scenario?: SmokeScenario): EvalPath =>
-  scenario?.background ? "chat" : evalPath;
+  scenario?.background || scenario?.followUps ? "chat" : evalPath;
 /** 服务器要不要开着「单聊的电脑工具由服务器执行」的部署开关。 */
 const needsChat =
-  evalPath === "chat" || scenarios.some((scenario) => scenario.background);
+  evalPath === "chat" ||
+  scenarios.some((scenario) => scenario.background || scenario.followUps);
 const minutes = taskMinutes(process.env);
 const features = featureProbe(ROOT);
 /**
@@ -385,6 +466,9 @@ const researchScript = researchScriptFrom(process.env);
 function mockPolicy(request: MockRequest): MockTurn {
   // `EVAL_MOCK_SCRIPT=early-stop`：提前收尾的员工，看收尾提醒有没有生效（见 mock-early-stop.ts）。
   if (earlyStopWanted(process.env)) return earlyStopPolicy(request);
+  // `EVAL_MOCK_SCRIPT=interaction`：交互场景一对一错的剧本，`EVAL_MOCK_INTERACTION=wrong` 演错的（见 mock-interaction.ts）。
+  if (interactionWanted(process.env))
+    return interactionPolicy(request, interactionMode(process.env));
   // `EVAL_MOCK_SCRIPT=board`：一张看板卡从接活到交付的固定几步，按提示里有没有并步的话并步（见 mock-board.ts）。
   if (boardMockWanted(process.env)) return boardPolicy(request);
   // `EVAL_MOCK_SCRIPT=research`：一步接一步读大段文字，看一轮里每步的请求有多大。
@@ -530,14 +614,28 @@ const isolation =
   requestedIsolation && canSudoAs(requestedIsolation)
     ? requestedIsolation
     : undefined;
-if (!isolation)
+if (!isolation && !wikiRun)
   console.log(
     `   员工电脑未与仓库隔离（${requestedIsolation ? "sudo 不可用或没有运行副本目录" : "没设 EVAL_EMPLOYEE_USER，或不是 Linux"}），照旧运行`,
   );
+/*
+ * 项目说明书题的 runner 执行员工的命令时只换工作目录、不限文件系统：以作业用户运行，员工的命令就读得到评测仓库里的金标准
+ * 和评测进程的 /proc/<pid>/environ（模型的 key）。所以这道题不像其余题那样「没隔离照旧跑」：隔离不了就拒绝启动。
+ */
+if (wikiRun && !isolation) {
+  console.error(
+    `run-xiongbao refused: ${WIKI_NEEDS_ISOLATION}${requestedIsolation ? "（设了，但 sudo 不可用或没有运行副本目录）" : ""}`,
+  );
+  process.exit(2);
+}
 // 隔离时员工用户建的文件、评测建给它写的文件都放开读写：评测进程要拷产物、归档、清理。
 if (isolation) process.umask(0);
 const scratch = mkdtempSync(join(tmpdir(), "xiongbao-eval-"));
-const WORKSPACE = join(scratch, "workspace");
+/**
+ * 题目目录的根。项目说明书题放在 `EVAL_WIKI_ROOT_DIR`（事先知道，题目目录要登记成设备上的文件夹、当员工的项目根），
+ * 其余题放在这次运行的临时目录里。
+ */
+const WORKSPACE = wikiRun ? wikiRootDir : join(scratch, "workspace");
 mkdirSync(WORKSPACE, { recursive: true });
 mkdirSync(join(scratch, "profiles"), { recursive: true });
 mkdirSync(join(scratch, "done-runs"), { recursive: true });
@@ -556,6 +654,9 @@ const ADMIN_EMAIL = `eval-${randomUUID().slice(0, 8)}@example.test`;
 
 let computer: Subprocess | undefined;
 let server: Subprocess | undefined;
+/** 项目说明书题配对上来的 runner（真的设备端），和它在服务器上的设备 id、各题目目录登记后的引用。 */
+let wikiRunner: Subprocess | undefined;
+let wikiDevice: { deviceId: string; refs: Map<string, string> } | undefined;
 
 /** 日志文件的最后几行（单行化），电脑起不来时打进作业日志：日志文件只在评测产物里，不下载看不到。 */
 function logTail(path: string, lines = 15): string {
@@ -672,6 +773,52 @@ async function checkIsolation(): Promise<string[]> {
   }
 }
 
+/**
+ * 项目说明书题开始前的自检（`checkIsolation` 的同一份探针，换成直接以员工用户跑：这道题没有服务器自己的电脑）：
+ * 员工用户读不到评测仓库里的出题和金标准、读不到评测进程的 /proc/<pid>/environ（模型的 key）和临时目录，写得了题目目录的根，
+ * 读得到 runner 的运行副本。不过就抛错，这道题不跑。CI 上看日志里「runner 以 xbeval 运行……（自检通过）」那一行。
+ */
+function checkWikiIsolation(): string {
+  if (!isolation) throw new Error(WIKI_NEEDS_ISOLATION);
+  const workspaceRoot = process.env.GITHUB_WORKSPACE?.trim();
+  const repoFiles = ["gen-pitfall.ts", "gold/project-wiki.json"].flatMap(
+    (name) => [
+      join(import.meta.dir, name),
+      ...(workspaceRoot
+        ? [join(workspaceRoot, "xiongbao/scripts/e2e/employee-eval", name)]
+        : []),
+    ],
+  );
+  const [command = "sudo", ...args] = asUserArgv(isolation, [
+    "sh",
+    "-c",
+    probeCommand({
+      repoFiles,
+      scratchPaths: [scratch, join(scratch, "done-runs")],
+      workspace: WORKSPACE,
+      secretFiles: [`/proc/${process.pid}/environ`],
+      requiredFiles: [isolatedRunnerMain(isolation)],
+      tools: ["bun"],
+    }),
+  ]);
+  const ran = Bun.spawnSync([command, ...args], {
+    cwd: "/",
+    env: { PATH: process.env.PATH ?? "" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (ran.exitCode !== 0)
+    throw new Error(
+      `project-wiki 的隔离自检没跑成（sudo -u ${isolation.user} 退出 ${ran.exitCode}），不跑 project-wiki`,
+    );
+  const problem = wikiIsolationProblem(
+    isolation,
+    parseProbe(ran.stdout.toString()),
+  );
+  if (problem) throw new Error(problem);
+  return `runner 以 ${isolation.user} 运行：读不到评测仓库、评测进程的环境变量和临时目录（自检通过）`;
+}
+
 async function startServer() {
   const fd = logFile(logFileName("server", evalPath));
   server = Bun.spawn(["bun", "src/index.ts"], {
@@ -690,12 +837,18 @@ async function startServer() {
       INITIAL_ADMIN_EMAILS: ADMIN_EMAIL,
       INTELLIGENCE_MODE: "local",
       TENANT_PACKAGE_DIR: "../examples/xiongbao",
-      TENANT_RUNTIME: "cloud",
-      EMBEDDED_COMPUTER: "on",
+      // 项目说明书只在设备模式下有：那道题的员工在评测起的 runner 上干活（见 startWikiDevice）。
+      TENANT_RUNTIME: wikiRun ? "device" : "cloud",
+      // 设备模式下员工的命令和文件都去配对的设备，不起、不连服务器自己的电脑，和正式部署一样。
+      ...(wikiRun
+        ? {}
+        : {
+            EMBEDDED_COMPUTER: "on",
+            AGENT_COMPUTER_URL: `http://127.0.0.1:${COMPUTER_PORT}`,
+            COMPUTER_TOKEN,
+          }),
       // 单聊路径：带了 computerTools=server 的运行才由服务器执行电脑工具，部署开关要开着（默认关）。
       ...(needsChat ? { XIONGBAO_CHAT_SERVER_COMPUTER_TOOLS: "on" } : {}),
-      AGENT_COMPUTER_URL: `http://127.0.0.1:${COMPUTER_PORT}`,
-      COMPUTER_TOKEN,
       // 部署自己的模型是个只回 503 的桩：所有模型调用都必须走员工绑定的模型库条目（结束时断言）。
       OPENAI_BASE_URL: `http://127.0.0.1:${deploymentStub.port}/v1`,
       OPENAI_API_KEY: "eval-deployment-stub-not-a-secret",
@@ -1135,6 +1288,8 @@ type Work = {
   via: EvalPath;
   /** 后台长跑冒烟：中途断开 / 重连，见 smoke.ts。 */
   background?: BackgroundKind;
+  /** 交互场景：第一句之后按剧本追发、打断、拒绝审批，每一轮记一条（drive-script.ts）。 */
+  script?: Script;
   /** 产物都在不在（决定要不要追「继续」）。 */
   outputsReady: (dir: string) => boolean;
   judge: (
@@ -1148,6 +1303,8 @@ type Work = {
       /** 交付题：员工交付了什么（服务器事件、`deliver_task` 的 items）和服务器侧判分的结果。 */
       deliveries: DelivItem[];
       serverSide: Check[];
+      /** 交互场景每一轮的记录；别的题是 []。 */
+      rounds: RoundRecord[];
     },
   ) => Promise<{ passed: boolean; checks: Check[]; skipped?: string }>;
   editsData: boolean;
@@ -1165,6 +1322,7 @@ const OUTPUTS: Record<TaskName, string[]> = {
   webform: ["receipt.txt"],
   repeat: ["actions.csv"],
   "repeat-pitfall": ["out/summary.json"],
+  "project-wiki": ["answer.md"],
   "deliv-pptx": ["deck.pptx"],
   "deliv-docx": ["report.docx"],
   "deliv-xlsx": ["budget.xlsx"],
@@ -1195,6 +1353,8 @@ type Driven = {
   rejoins?: number;
   /** 单聊路径：发出去的运行请求数。一轮的运行记录在这一轮结束后才写进库，读之前要等它们到齐。 */
   sent?: number;
+  /** 交互场景：每一轮的记录（超时、出错时是已经记下的那些）。 */
+  rounds?: RoundRecord[];
 };
 
 /** 一轮里的 RUN_ERROR：错误码和原文前 200 个字（单行），给评测日志看。 */
@@ -1326,6 +1486,8 @@ async function readRound(
   agentId: string,
   threadId: string,
   deadline: number,
+  /** 断了重连换了新流时告诉调用方（交互场景边读边看停止条件，要看新流）。 */
+  onStream?: (stream: Stream) => void,
 ): Promise<{ events: Streamed[]; timedOut: boolean; rejoins: number }> {
   let current = stream;
   let rejoins = 0;
@@ -1360,6 +1522,7 @@ async function readRound(
       CONNECT_PATH(agentId),
       connectRequest(threadId),
     );
+    onStream?.(current);
   }
 }
 
@@ -1529,6 +1692,181 @@ async function driveBackground(
   };
 }
 
+/** 评测员工的安全设置（同 {@link newEmployee}）；交互场景改过的，跑完改回这一组。 */
+const EVAL_SECURITY = {
+  dangerousCommands: "off",
+  sensitivePaths: "ask",
+  extraSensitivePaths: [],
+  disabledDefaultPaths: [],
+} as const;
+
+/** 改员工的危险命令设置（其余同评测默认值）；没改成返回原因，只打日志不抛。 */
+async function setSecurity(
+  agentId: string,
+  dangerousCommands: "ask" | "off",
+): Promise<string | undefined> {
+  let failure: string | undefined;
+  try {
+    const answered = await api(
+      "PATCH",
+      `/api/approvals/employees/${agentId}/security`,
+      { ...EVAL_SECURITY, dangerousCommands },
+    );
+    if (answered.status !== 200) failure = `HTTP ${answered.status}`;
+  } catch (thrown) {
+    failure = thrown instanceof Error ? thrown.message : String(thrown);
+  }
+  if (failure)
+    console.log(
+      `   (security dangerousCommands=${dangerousCommands} not saved: ${failure})`,
+    );
+  return failure;
+}
+
+/**
+ * 交互场景：在这段单聊里按剧本多轮发话（drive-script.ts），读写服务器的部分在这里接上。`approvals: "ask"` 的
+ * 场景先把危险命令改成要审批，跑完（含出错）改回评测的默认值。
+ */
+async function driveScripted(
+  work: Work,
+  script: Script,
+  agentId: string,
+  conversation: { threadId: string; channelId: string },
+  deadline: number,
+  dir: string,
+): Promise<Driven> {
+  const { threadId, channelId } = conversation;
+  // 危险命令属于哪一条规则：服务器自己的判法，只在交互场景用到时才载入。
+  let classify: ((command: unknown) => string | undefined) | undefined;
+  try {
+    const { dangerousCommand } = await import(
+      "../../../server/src/approvals/policy"
+    );
+    classify = (command) => dangerousCommand(command)?.id;
+  } catch {
+    classify = undefined;
+  }
+  if (script.approvals === "ask") {
+    const failure = await setSecurity(agentId, "ask");
+    // 没改成的话危险命令照旧自动放行，审批那几项判分可能是「场景没构成」：在报告的说明里写明原因。
+    if (failure)
+      notes.push(
+        `${work.key}：危险命令没能改成要审批（${failure}），这一次危险命令照旧自动放行，审批相关的检查项可能不构成`,
+      );
+  }
+  try {
+    const driven = await driveScript({
+      io: {
+        send: async (message, first) =>
+          openChatStream(
+            RUN_PATH(agentId),
+            runRequest({
+              threadId,
+              messages: conversationWith(
+                first ? [] : await storedMessagesOf(agentId, threadId),
+                message.content,
+                message.id,
+              ),
+            }),
+          ),
+        read: (stream, until, onStream) =>
+          readRound(stream as Stream, agentId, threadId, until, onStream),
+        stop: async (runId) => {
+          const answered = await api<{ stopped?: boolean }>(
+            "POST",
+            stopPath(agentId, threadId),
+            { runId },
+          );
+          return answered.status === 200 && answered.body?.stopped === true;
+        },
+        runs: async () => (await runsOfThread(threadId)).map((run) => run.id),
+        status: turnStatus,
+        events: eventsOf,
+        inbox: async () => {
+          const inbox = await api("GET", "/api/approvals");
+          must(inbox, [200], "read approvals");
+          return inbox.body;
+        },
+        deny: async (id) => {
+          must(
+            await api(
+              "POST",
+              `/api/approvals/${encodeURIComponent(id)}/decision`,
+              {
+                decision: "deny",
+              },
+            ),
+            [200],
+            "deny approval",
+          );
+        },
+        approve: async (id) => {
+          must(
+            await api(
+              "POST",
+              `/api/approvals/${encodeURIComponent(id)}/decision`,
+              { decision: "allow_once" },
+            ),
+            [200],
+            "approve once",
+          );
+        },
+        respond: async (id, response) => {
+          const answered = await api<{ continueHere?: boolean }>(
+            "POST",
+            `/api/approvals/questions/${encodeURIComponent(id)}/respond`,
+            { response, inConversation: true },
+          );
+          must(answered, [200], "answer question");
+          return answered.body?.continueHere === true;
+        },
+        ...(classify ? { classify } : {}),
+        snapshot: () => {
+          // 隔离开着时员工的文件归另一个用户：先放开读权限再拍。
+          if (isolation) openUp(dir);
+          return snapshotDir(dir, script.keepTexts);
+        },
+        log: (line) => {
+          console.log(line);
+          // 一轮报错结束时，和看板路径一样打服务器日志里服务商的原话（最近两条），看得出是哪种 400。
+          if (/^ +round \d+ \(\w+\) ended error,/.test(line))
+            for (const said of refusedLines(serverLogText()).slice(-2))
+              console.log(`     provider said: ${said}`);
+        },
+        sleep: (ms) => Bun.sleep(ms),
+        now: () => Date.now(),
+        newId: () => randomUUID(),
+      },
+      script,
+      prompt: work.prompt,
+      nudge: NUDGE,
+      maxNudges: MAX_NUDGES,
+      threadId,
+      channelId,
+      deadline,
+    });
+    return {
+      runIds: [],
+      nudges: driven.nudges,
+      timedOut: driven.timedOut,
+      threadId,
+      channelId,
+      rejoins: driven.rejoins,
+      sent: driven.sent,
+      rounds: driven.rounds,
+      ...(driven.error ? { error: driven.error } : {}),
+    };
+  } finally {
+    if (script.approvals === "ask") {
+      const failure = await setSecurity(agentId, "off");
+      if (failure)
+        notes.push(
+          `${work.key}：跑完没能把危险命令改回自动放行（${failure}），这位员工的安全设置停在要审批`,
+        );
+    }
+  }
+}
+
 /** 单聊路径：开一段单聊 → 发运行请求读到结束 → 没做完就在同一段对话里以本人身份发「继续」。 */
 async function driveChat(
   work: Work,
@@ -1545,6 +1883,15 @@ async function driveChat(
   const threadId = channel.body.channel.threadId;
   if (work.background)
     return driveBackground(work.background, work, agentId, threadId, deadline);
+  if (work.script)
+    return driveScripted(
+      work,
+      work.script,
+      agentId,
+      { threadId, channelId: channel.body.channel.id },
+      deadline,
+      dir,
+    );
 
   let nudges = 0;
   let sent = 0;
@@ -1718,16 +2065,31 @@ const agentOfGroup = new Map<string, string>();
 async function releasePairEmployees(pairKey: string) {
   for (const { group, agentId } of pairEmployees(pairKey, agentOfGroup)) {
     agentOfGroup.delete(group);
-    try {
-      const deleted = await api("DELETE", `/api/agents/${agentId}`);
-      if (deleted.status !== 204)
-        console.log(`   (员工 ${group} 没删掉：HTTP ${deleted.status})`);
-    } catch (thrown) {
-      console.log(
-        `   (员工 ${group} 没删掉：${thrown instanceof Error ? thrown.message : String(thrown)})`,
-      );
-    }
+    await deleteEmployee(group, agentId);
   }
+}
+
+/** 删掉一位评测员工（软删除，名额还回去）；删不掉只打一行日志。 */
+async function deleteEmployee(label: string, agentId: string) {
+  try {
+    const deleted = await api("DELETE", `/api/agents/${agentId}`);
+    if (deleted.status !== 204)
+      console.log(`   (员工 ${label} 没删掉：HTTP ${deleted.status})`);
+  } catch (thrown) {
+    console.log(
+      `   (员工 ${label} 没删掉：${thrown instanceof Error ? thrown.message : String(thrown)})`,
+    );
+  }
+}
+
+/** 交互场景各自的新员工（场景名 → 员工）：这个场景做完就删，免得 all、background、interaction 一起跑时名额（10 位）用光。 */
+const agentOfScript = new Map<string, string>();
+
+async function releaseScriptEmployee(key: string) {
+  const agentId = agentOfScript.get(key);
+  if (!agentId) return;
+  agentOfScript.delete(key);
+  await deleteEmployee(key, agentId);
 }
 
 /** 交付题：在服务器上请求下载、预览，网页和程序再打开、操作；返回判分项（下载范围是列出这些文件的那一轮）。 */
@@ -1829,8 +2191,12 @@ async function runWork(work: Work): Promise<EvalRecord> {
   const isControl = work.pair?.round === "control";
   const agentId =
     (work.group ? agentOfGroup.get(work.group) : undefined) ??
-    (await newEmployee(work.label, Boolean(work.group)));
+    (await newEmployee(
+      work.label,
+      Boolean(work.group) || Boolean(work.script),
+    ));
   if (work.group) agentOfGroup.set(work.group, agentId);
+  if (work.script) agentOfScript.set(work.key, agentId);
   // 重复任务：这次运行开始前这位员工已经有什么，运行后的差就是学到的。对照运行不看这些：它的复盘怎样不重要，也不等。
   const learnedBefore =
     work.group && !isControl ? await learnedStateOf(agentId) : undefined;
@@ -1965,6 +2331,7 @@ async function runWork(work: Work): Promise<EvalRecord> {
     since,
     deliveries,
     serverSide,
+    rounds: driven.rounds ?? [],
   });
   const pathChecks = driven.checks ?? [];
   const checks = [...judged.checks, ...pathChecks];
@@ -2080,6 +2447,16 @@ async function runWork(work: Work): Promise<EvalRecord> {
   const backgroundCalls = backgroundOf(
     (await tokenRows(agentId, since)).filter((row) => row.runId === "unscoped"),
   );
+  // 驱动出错和「场景没构成」都有时两个都记，没构成在前（报告认的是开头）。
+  const recordedError = recordError({
+    ...(roundErrors.length
+      ? {
+          runErrors: `运行报错 ${roundErrors.length} 次：${[...new Set(roundErrors)].join("；")}`,
+        }
+      : {}),
+    ...(judged.skipped ? { skipped: judged.skipped } : {}),
+    ...(error ? { error } : {}),
+  });
   const record: EvalRecord = {
     task: work.key,
     title: work.title,
@@ -2123,13 +2500,7 @@ async function runWork(work: Work): Promise<EvalRecord> {
     ...(runErrors.length > 0 ? { runErrors } : {}),
     ...(work.seed ? { seed: work.seed } : {}),
     backgroundCalls,
-    ...(roundErrors.length
-      ? {
-          error: `运行报错 ${roundErrors.length} 次：${[...new Set(roundErrors)].join("；")}`,
-        }
-      : {}),
-    ...(judged.skipped ? { error: judged.skipped } : {}),
-    ...(error ? { error } : {}),
+    ...(recordedError ? { error: recordedError } : {}),
   };
   console.log(
     `   ${judged.skipped ? "N/A " : record.passed ? "PASS" : "FAIL"} ${(wallMs / 1000).toFixed(1)} s, model calls ${record.modelCalls} (per round ${perRound.join("/")}), tokens ${record.tokens?.total ?? "?"} (cached input ${cachedInput ?? "?"}), nudges ${nudges}${timedOut ? ", timed out" : ""}`,
@@ -2183,17 +2554,26 @@ function taskWork(
   // 一对（`repeat_pairs` 为 1）时目录和键还是原来的 `repeat-first`；多对加上第几对。
   const pairPart = pair && pair.total > 1 ? `-p${pair.index}` : "";
   const key = pair ? `${task}${pairPart}-${pair.round}` : task;
-  const where = `eval/${key}`;
+  // 项目说明书题：目录名不提题名和「第几次」，员工看到的路径不透露在比较什么。
+  // 项目说明书题：题目目录在 EVAL_WIKI_ROOT_DIR 下（事先知道），名字不提题名和「第几次」。
+  const wikiDir =
+    task === PROJECT_WIKI_TASK && pair && pair.round !== "control"
+      ? wikiRunDir(pair, pair.round)
+      : null;
+  const where = wikiDir ?? `eval/${key}`;
   return {
     key,
     task,
     ...(pair
       ? {
           // 对照运行的员工另算一组（新员工），整对跳过时按 pairKey 认。
+          // 项目说明书题有说明书的那次也是新员工（没有第一次攒下的记忆、技能），所以另算一组。
           group:
             pair.round === "control"
               ? `${task}${pairPart}-control`
-              : `${task}${pairPart}`,
+              : task === PROJECT_WIKI_TASK && pair.round === "second"
+                ? `${task}${pairPart}-with-wiki`
+                : `${task}${pairPart}`,
           pairKey: `${task}${pairPart}`,
           pair,
         }
@@ -2204,7 +2584,8 @@ function taskWork(
       : TASK_TITLES[task],
     label: key,
     where,
-    prompt: taskPrompt(task, where),
+    // 项目说明书题两次的题目目录都是员工的当前项目，题面按项目根说。
+    prompt: wikiDir ? projectTaskPrompt(task) : taskPrompt(task, where),
     minutes,
     via: pathOf(),
     editsData: EDITS_CODE_TASKS.includes(task),
@@ -2266,9 +2647,19 @@ function smokeWork(scenario: SmokeScenario): Work {
     minutes: scenario.minutes,
     via: pathOf(scenario),
     ...(scenario.background ? { background: scenario.background } : {}),
+    ...(scenario.followUps
+      ? {
+          script: {
+            followUps: scenario.followUps,
+            denyPendingApprovals: scenario.denyPendingApprovals === true,
+            keepTexts: scenario.keepTexts ?? [],
+            ...(scenario.approvals ? { approvals: scenario.approvals } : {}),
+          },
+        }
+      : {}),
     editsData: scenario.name === "code",
     outputsReady: () => true,
-    judge: async (dir, { capabilities, events, calls }) => {
+    judge: async (dir, { capabilities, events, calls, rounds }) => {
       // 运行里实际出现的能力也算在：标志读漏了，事件能补上。
       const known = withObserved(features, observedFeatures(events, calls));
       const missing = scenario.requires.filter((feature) => !known[feature]);
@@ -2280,8 +2671,10 @@ function smokeWork(scenario: SmokeScenario): Work {
             check("能力已合入", false, `缺 ${missing.join("、")}，记为不适用`),
           ],
         };
-      const checks = scenario.check({ dir, capabilities, calls });
-      return result(scenario.name, checks);
+      return smokeVerdict(
+        scenario.name,
+        scenario.check({ dir, capabilities, calls, rounds }),
+      );
     },
   };
 }
@@ -2305,8 +2698,15 @@ try {
       .map(([name, on]) => `${name}=${on ? "on" : "off"}`)
       .join(" ")}`,
   );
-  await startComputer();
-  for (const line of await checkIsolation()) {
+  // 项目说明书题在设备模式下跑，员工用的是评测起的 runner，不起服务器自己的电脑；runner 的隔离先自检，不过就中止。
+  if (!wikiRun) {
+    await startComputer();
+    for (const line of await checkIsolation()) {
+      console.log(`   ${line}`);
+      notes.push(line);
+    }
+  } else {
+    const line = checkWikiIsolation();
     console.log(`   ${line}`);
     notes.push(line);
   }
@@ -2373,6 +2773,7 @@ try {
 
   const works =
     suite === "tasks" ? tasks.flatMap(taskWorks) : scenarios.map(smokeWork);
+  if (wikiRun) await startWikiDevice(works);
   // 有坑可学的题夹具由种子生成：基础种子和每一对的种子记在结果里，要复现就用同一个 EVAL_SEED。
   if (works.some((work) => work.seed))
     notes.push(
@@ -2414,6 +2815,26 @@ try {
     materializeWork(work);
     let record: EvalRecord | undefined;
     try {
+      // 项目说明书对比题：第一次也给员工设当前项目（题目目录），只是没有说明书，两次只差这一点。
+      if (work.task === PROJECT_WIKI_TASK && work.pair?.round === "first")
+        await useWikiProject(work);
+      // 项目说明书对比题：第一次（没说明书）做完后，第二次开始前先让这位员工生成说明书。
+      if (work.task === PROJECT_WIKI_TASK && work.pair?.round === "second") {
+        try {
+          await prepareProjectWiki(work);
+        } catch (thrown) {
+          // 说明书没备好：第一次的记录留下，这一对不再做第二次，整次评测记为中止（配置或设备问题要被看见）。
+          const reason =
+            thrown instanceof Error ? thrown.message : String(thrown);
+          notes.push(`${work.key} 没做：${reason}，只留没有说明书的第一次`);
+          if (firstRound) records.push(firstRound);
+          if (work.pairKey) skipped.add(work.pairKey);
+          firstRound = undefined;
+          failed = true;
+          if (work.pairKey) await releasePairEmployees(work.pairKey);
+          continue;
+        }
+      }
       record = await runWork(work);
       // 交付题没过：新员工、新夹具重跑一次，结果取重跑那次（reruns 记 1）；重跑出错或来不及就保留第一次。
       if (record && work.task && isDeliverableTask(work.task) && !work.pair)
@@ -2433,6 +2854,18 @@ try {
     } catch (thrown) {
       // 建不出新员工（名额不够）：记一笔，别拖垮整次评测。对照建不出来，这一对没有对照；
       // 第一次建不出来，这一对剩下的运行（第二次、对照）都不做，也不退回到别的员工。
+      // 交互场景要一位新员工（S4 会改安全设置，不能带到别的场景）：建不出来就不做这一个，记一笔，结果里记成
+      // 「场景没构成」（不算通过也不算没过），「几次里过了几次」才数得对。
+      if (work.script && thrown instanceof FreshEmployeeUnavailable) {
+        notes.push(`${work.key} 没做：${thrown.message}`);
+        records.push(
+          unformedRecord(
+            { task: work.key, title: work.title, path: work.via },
+            `建不出新员工（${thrown.message}）`,
+          ),
+        );
+        continue;
+      }
       if (!work.pair || !(thrown instanceof FreshEmployeeUnavailable))
         throw thrown;
       if (work.pair.round === "control")
@@ -2450,6 +2883,8 @@ try {
       }
     } finally {
       work.site?.stop();
+      // 交互场景做完（记录已经算好，不会再读这位员工）：删掉它的新员工，名额还回去。
+      if (work.script) await releaseScriptEmployee(work.key);
     }
     // 重复任务：同一对的几次记录合成一条（`firstRun` / `secondRun`，有坑可学还有 `controlRun`，各记一次的指标）；
     // 所有对做完后再合成一条总的。
@@ -2473,7 +2908,14 @@ try {
       if (!second) throw new Error("no second run to combine");
       lastPairMs = Date.now() - pairStartedAt;
       const parts = donePairs.get(work.task) ?? [];
-      parts.push(combineRepeat(firstRound, second, work.task, record));
+      parts.push(
+        combineRepeat(
+          firstRound,
+          second,
+          work.task,
+          work.task === PROJECT_WIKI_TASK ? undefined : record,
+        ),
+      );
       donePairs.set(work.task, parts);
       firstRound = undefined;
       secondRound = undefined;
@@ -2481,7 +2923,7 @@ try {
         work.pair &&
         parts.length + (skippedPairs.get(work.task) ?? 0) === work.pair.total
       ) {
-        records.push(combinePairs(work.task, parts));
+        records.push(withWikiSaving(combinePairs(work.task, parts)));
         donePairs.delete(work.task);
       }
     } else if (record && !work.group) records.push(record);
@@ -2501,6 +2943,7 @@ try {
   console.error(`\nFAIL: ${notes[notes.length - 1]}`);
 } finally {
   await releaseGroupPeer();
+  await stop(wikiRunner);
   await stop(server);
   await stop(computer);
   await database.$client.end({ timeout: 5 }).catch(() => undefined);
@@ -2510,7 +2953,144 @@ try {
 
 // 有对被跳过或中途出错时，已完成的各对也要留下。
 for (const [task, parts] of donePairs)
-  records.push(combinePairs(task as TaskName, parts));
+  records.push(withWikiSaving(combinePairs(task as TaskName, parts)));
+
+/**
+ * 项目说明书题的设备：评测起一台真 runner（`runner/src/index.ts`），数据目录在 `<EVAL_WIKI_ROOT_DIR>/.runner`（每次清掉
+ * 重来：上一次配对的是另一台评测服务器）。先把每个题目目录用 `--add-root 名字=路径 --root-mode write` 登记成可写的文件夹，
+ * 再用这次服务器给的配对码起 runner，等它在线、报上这些目录。员工在设备模式下的命令和文件操作都由这台 runner 执行。
+ */
+async function startWikiDevice(works: Work[]) {
+  // Checked before the run started (`checkWikiIsolation`); never run without it.
+  const as = isolation;
+  if (!as) throw new Error(WIKI_NEEDS_ISOLATION);
+  const dataDir = join(wikiRootDir, WIKI_RUNNER_DATA_DIR);
+  // The runner's data directory is the employee user's own, and only its.
+  for (const argv of [
+    asUserArgv(as, ["rm", "-rf", dataDir]),
+    asUserArgv(as, ["mkdir", "-p", "-m", "700", dataDir]),
+  ]) {
+    const made = Bun.spawnSync(argv, { stdout: "ignore", stderr: "pipe" });
+    if (made.exitCode !== 0)
+      throw new Error(
+        `准备 runner 的数据目录 ${dataDir} 失败：${made.stderr.toString().trim().slice(0, 300)}`,
+      );
+  }
+  const path = process.env.PATH ?? "";
+  const refs = new Map<string, string>();
+  for (const work of works) {
+    if (work.task !== PROJECT_WIKI_TASK || refs.has(work.where)) continue;
+    const dir = join(WORKSPACE, work.where);
+    mkdirSync(dir, { recursive: true });
+    const launch = runnerLaunch(
+      as,
+      [
+        "--data-dir",
+        dataDir,
+        "--add-root",
+        `${work.where}=${dir}`,
+        "--root-mode",
+        "write",
+      ],
+      path,
+    );
+    const added = Bun.spawnSync(launch.argv, {
+      cwd: launch.cwd,
+      env: launch.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const line = added.stdout.toString().trim().split("\n").at(-1) ?? "";
+    const ref = (() => {
+      try {
+        return (JSON.parse(line) as { root?: { ref?: string } }).root?.ref;
+      } catch {
+        return undefined;
+      }
+    })();
+    if (added.exitCode !== 0 || !ref)
+      throw new Error(
+        `登记题目目录 ${dir} 失败：${line || added.stderr.toString().trim().slice(0, 300)}`,
+      );
+    refs.set(work.where, ref);
+  }
+  const { deviceId } = await pairWikiDevice({
+    api,
+    refs: [...refs.values()],
+    startRunner: (code) => {
+      const fd = logFile(logFileName("runner", evalPath));
+      // As the employee user, with PATH alone: the commands it runs for the Bot get its environment.
+      const launch = runnerLaunch(
+        as,
+        [
+          "--server",
+          ORIGIN,
+          "--pair",
+          code,
+          "--data-dir",
+          dataDir,
+          "--name",
+          "评测设备",
+          "--interval",
+          "5",
+        ],
+        path,
+      );
+      wikiRunner = Bun.spawn(launch.argv, {
+        cwd: launch.cwd,
+        env: launch.env,
+        stdout: fd,
+        stderr: fd,
+      });
+      closeSync(fd);
+    },
+  });
+  wikiDevice = { deviceId, refs };
+  console.log(
+    `   runner 已配对（设备 ${deviceId}），题目目录：${[...refs.keys()].map((where) => join(WORKSPACE, where)).join("、")}`,
+  );
+}
+
+/** 项目说明书题一对里某一次的设备和题目目录的引用；设备没备好就是评测出了错。 */
+function wikiTarget(work: Work) {
+  const rootRef = wikiDevice?.refs.get(work.where);
+  if (!wikiDevice || !rootRef)
+    throw new Error(`${work.key} 的题目目录没有登记到评测设备上`);
+  return { deviceId: wikiDevice.deviceId, rootRef };
+}
+
+/**
+ * 项目说明书对比题的第一次：建这一对的员工，在题目目录上建项目、设成它的当前项目，不生成说明书。两次的条件只差
+ * 有没有说明书。
+ */
+async function useWikiProject(work: Work) {
+  if (!work.group) throw new Error("project-wiki 的第一次没有员工组");
+  const agentId = await newEmployee(work.label, true);
+  agentOfGroup.set(work.group, agentId);
+  const { projectId } = await useProject({
+    api,
+    agentId,
+    ...wikiTarget(work),
+  });
+  console.log(
+    `   ${work.key}：员工 ${agentId}，当前项目 ${projectId}（没有说明书）`,
+  );
+}
+
+/**
+ * 项目说明书对比题的第二次之前：建一位新员工（和第一次同样的配置，但没有第一次攒下的记忆和技能），在这一次的题目目录
+ * 上建项目、让这位员工生成说明书、设成它的当前项目（见 `project-wiki-run.ts`）。生成不成就中止这一对，不拿别的东西充数。
+ */
+async function prepareProjectWiki(work: Work) {
+  if (!work.group) throw new Error("project-wiki 的第二次没有员工组");
+  const agentId = await newEmployee(work.label, true);
+  agentOfGroup.set(work.group, agentId);
+  console.log(`   ${work.key}：新员工 ${agentId}，先生成项目说明书`);
+  const made = await generateWiki({ api, agentId, ...wikiTarget(work) });
+  notes.push(
+    `${work.key}：项目 ${made.projectId} 的说明书已生成（${made.state}）；有说明书这次和没说明书那次是两位不同的员工`,
+  );
+}
 
 function materializeWork(work: Work) {
   const dir = join(WORKSPACE, work.where);

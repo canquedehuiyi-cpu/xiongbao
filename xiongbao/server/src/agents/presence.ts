@@ -1,10 +1,10 @@
 /**
  * 员工此刻（聊天工作台 Task 8）：一次读出多位员工各自在忙、空闲还是被暂停，以及正在做的那件事。
  *
- * 和员工详情页的 `useProfileStatus` 读的是同一组事实，所以两处永远说法一致：
+ * 员工详情页的状态徽章（`useProfileStatus`）也读这里，所以两处永远说法一致：
  * - 暂停：`bot_lifecycle` 里这个人对这位员工的那一行（`GET /api/bots/:agentId/lifecycle` 读的那一行）；
- * - 在忙：看板上执行者是它、状态是 `running` 的任务（`GET /api/tasks?executor=…&status=running` 读的那些），
- *   「此刻」写其中最近动过的那一件的标题；
+ * - 在忙：看板上执行者是它、此刻有一轮在做的任务（`underway`：状态是 `running`，在跟的卡还要有一轮挂在
+ *   上面），「此刻」写其中最近动过的那一件的标题；
  * - 暂停优先于在忙，都没有就是空闲。
  *
  * 看得到谁和员工列表同一套规则（`agentAccessFilter`，在请求人的租户里读），看不到的、不存在的、已删除的
@@ -21,7 +21,16 @@
  * 这个群，或者是这个群里它的群线程）；它在招聘人私聊里做的活是招聘人的私事，状态照样是「在忙」，
  * 「此刻」为 null。
  */
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  or,
+  sql,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Database } from "../db/client";
 import {
@@ -40,6 +49,18 @@ import { externalEmployeesAmong } from "./acp/external";
 import { WAITING_ACP_TURN_STATUSES } from "./acp/turns";
 import { agentAccessFilter } from "./profile-store";
 import type { AgentActor } from "./profile-types";
+
+/**
+ * 看板上「此刻在做」的那件活：运行中的卡，在跟的卡（`tracked`）还要有一轮正挂在它上面（`active_run_ref`）。
+ * 在跟的卡从接下到验收一直是 running，两轮之间没有任何一轮在跑，那时员工是空闲的，这件活照旧在看板的
+ * 「进行中」里、照旧是它的。
+ */
+function underway() {
+  return and(
+    eq(tasks.status, "running"),
+    or(eq(tasks.tracked, false), isNotNull(tasks.activeRunRef)),
+  );
+}
 
 /** 一次最多问这么多位：列表一屏的员工，远用不到。 */
 export const PRESENCE_MAX_IDS = 100;
@@ -116,12 +137,7 @@ async function readVisiblePresence(
   const running = database
     .select({ title: tasks.title })
     .from(tasks)
-    .where(
-      and(
-        eq(tasks.executorAgentId, agentProfiles.agentId),
-        eq(tasks.status, "running"),
-      ),
-    )
+    .where(and(eq(tasks.executorAgentId, agentProfiles.agentId), underway()))
     .orderBy(desc(tasks.updatedAt))
     .limit(1);
   const rows = await database
@@ -346,7 +362,7 @@ async function groupDoing(
     .where(
       and(
         eq(tasks.executorAgentId, agentId),
-        eq(tasks.status, "running"),
+        underway(),
         or(
           inArray(tasks.channelRef, [...channelIds]),
           inArray(tasks.channelRef, groupThreads),

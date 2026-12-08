@@ -20,6 +20,112 @@ export const LAST_STEP_NOTICE =
   "This is the last step of this run, so your tools are now off. Answer now from what you already have: give the result first, then say what you did not get to and why.";
 
 /**
+ * Sent to the model, on that one call only, in the step right after its `ask_person` reached somebody
+ * (the host's `answersAfter`). Its tools are off for that step: it says the question in its own words
+ * and the turn ends there, and the person's answer starts the next turn. Real runs asked and then went
+ * straight on, filling in the very file the question was about. Never written into the conversation.
+ */
+export const ASKED_PERSON_NOTICE =
+  "You have just put a question to the person, so your tools are now off. Ask it now in your own words, plainly, and stop there: do not answer it yourself and do not go on with the work until they reply.";
+
+/**
+ * Sent to the model, on that one call only, when a run has 10 steps left before its last step
+ * (`lastStep - step === 10`, and only when the run's limit is at least 15 steps). A long task that
+ * keeps looking never notices its budget running out; this tells it to stop collecting and put
+ * what it has into the deliverable while it still has tools. Never written into the conversation.
+ */
+export const STEPS_LEFT_10_NOTICE =
+  "10 steps left in this run. Stop looking for new material: put what you already have into the deliverable, hand it in if you can, and say what you did not get to.";
+
+/**
+ * Sent on that one call only when a run has 3 steps left before its last step (and its limit is at
+ * least 4 steps): the final chance to hand in or answer while tools still work. Never written into
+ * the conversation.
+ */
+export const STEPS_LEFT_3_NOTICE =
+  "3 steps left in this run. Hand in now, or answer with the result and what is missing.";
+
+/**
+ * How much of the accepted criteria a checkpoint quotes back: the first 600 characters, then "…".
+ * `accept_task` takes up to 1000; a checkpoint is a reminder, not a second copy of the card.
+ */
+export const CHECKPOINT_CRITERIA_CHARS = 600;
+
+/**
+ * The sentence that quotes the criteria the run accepted (`accept_task`'s `criteria`), or empty when
+ * there are none, so the notice reads on without it. « and » inside become 「 and 」, so the quote
+ * closes once, and line breaks become one space, so it stays one line; then it is cut to
+ * {@link CHECKPOINT_CRITERIA_CHARS}.
+ */
+function quotedCriteria(criteria: string | undefined): string {
+  const text = (criteria ?? "")
+    .replaceAll("«", "「")
+    .replaceAll("»", "」")
+    .replace(/\s*[\r\n]+\s*/g, " ")
+    .trim();
+  if (!text) return "";
+  const chars = Array.from(text);
+  const quoted =
+    chars.length > CHECKPOINT_CRITERIA_CHARS
+      ? `${chars.slice(0, CHECKPOINT_CRITERIA_CHARS).join("")}…`
+      : text;
+  return ` The acceptance criteria you accepted: «${quoted}».`;
+}
+
+/**
+ * Sent on that one call only when a run reaches half of its steps (`step === floor(lastStep / 2)`,
+ * and only when the run's limit is at least 15 steps). Runs that ran away had long since met their
+ * task and kept polishing against a bar they set themselves; the 10-step line came too late to stop
+ * them. This asks for the check against the task's own criteria while there is room to deliver.
+ *
+ * `criteria` is what the card the run is working on was accepted with (the latest accepted
+ * `accept_task`, `toolkit/src/runtime/last-step.ts`): quoted back, because a checkpoint that only said
+ * "the task's acceptance criteria" was ignored (验收 B1, 2026-12-03: the model had met them on step 45
+ * and polished for 118 steps more). Without them it asks after the task's acceptance criteria instead;
+ * "deliver now" then means handing in the answer. Never written into the conversation.
+ */
+export function checkpointHalfNotice(criteria?: string): string {
+  const quoted = quotedCriteria(criteria);
+  return `Halfway through this run's steps.${quoted} Check ${quoted ? "them" : "the task's acceptance criteria"} item by item: if they are met, deliver now and put any remaining polish in the delivery note instead of refining further.`;
+}
+
+/**
+ * Sent on that one call only when a run reaches three quarters of its steps
+ * (`step === floor(lastStep * 3 / 4)`, limit at least 15). Harder than the halfway one: the next step
+ * either delivers, or names each criterion still unmet and what is missing and then works only on
+ * those, with no more checks or polish. Not a bare reply: a run nobody watches would end on it with the
+ * work half done. `criteria` as for {@link checkpointHalfNotice}. Never written into the conversation.
+ */
+export function checkpointThreeQuartersNotice(criteria?: string): string {
+  const quoted = quotedCriteria(criteria);
+  return `Three quarters of this run's steps are used.${quoted} Your next step must be one of two: deliver now (list what is still imperfect in the delivery note), or name ${quoted ? "each criterion" : "each of the task's acceptance criteria"} that is still unmet and exactly what is missing, then work only on those. Do not run more checks or polish further.`;
+}
+
+/**
+ * Sent with every step of a run that is closed in on (`toolkit/src/runtime/wrap-up.ts`): three quarters
+ * of its steps used, its deliverable `file` written `since` steps before, and nothing handed in yet. Those
+ * steps are offered only the tools that read, change files and hand in, so it can fix what it has
+ * already found and deliver, and cannot start another check. A run in 验收 D (2026-12-03) had its report
+ * on step 46 and checked it for 80 steps more through five notices. Never written into the conversation.
+ */
+export function wrapUpNotice(file: string, since: number): string {
+  return `Your deliverable ${file} was written ${since} steps ago and three quarters of this run's steps are used, so running commands, the web and other new checks are now off for this run. Fix only what you have already found in it, then deliver now (deliver_task if you took a card, otherwise your answer), and list in the delivery note anything you could not verify.`;
+}
+
+/**
+ * Sent on that one call only when a run keeps running the same kind of successful check: a shell
+ * command with the same fingerprint (`toolkit/src/runtime/command-shape.ts`) exited 0 for the 4th time
+ * in this turn, and the run is at least halfway through its steps. Runs that ran away (2026-12-02)
+ * re-ran the same `build && soffice && python3 - <<EOF <new probe> EOF` eight times and more, each
+ * new probe finding a new flaw against a bar the task never set. Once per fingerprint per turn, never
+ * on the last step; on the call that also has a step notice, both go in one message, this one first.
+ * Never written into the conversation.
+ */
+export function repeatedCheckNotice(times: number): string {
+  return `You have run the same kind of successful check ${times} times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise work only on what the criteria still require instead of adding new checks.`;
+}
+
+/**
  * Sent when a run's answer ends on a promise of work it did not do: "I'll fetch the rest now", and
  * no call after it. `promise` is the model's own sentence, quoted back as it wrote it.
  */

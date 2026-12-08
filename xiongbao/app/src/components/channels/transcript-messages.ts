@@ -1,4 +1,5 @@
 import type { Message } from "@ag-ui/core";
+import type { Attachment } from "@copilotkit/react-core/v2";
 
 /**
  * What a transcript shows while a brand-new channel is still joining.
@@ -42,12 +43,25 @@ export type FirstMessage = {
    * there and gives the Bot its instructions, for the first message as for every later one.
    */
   text: string;
+  /**
+   * 随第一条消息发的附件，已经传进这个对话（新对话页上先放在本地、对话建好后才上传的那些，见
+   * `lib/channels/start.ts`）。和以后的消息带的附件同一个样子，发的时候也走同一条路。没有附件时不带这个
+   * 字段，从前存下的那种只有字的第一条消息照旧能读。
+   */
+  attachments?: Attachment[];
 };
 
 const firstMessages = new Map<string, FirstMessage>();
 
-export function stashFirstMessage(channelId: string, text: string): void {
-  firstMessages.set(channelId, { text });
+export function stashFirstMessage(
+  channelId: string,
+  text: string,
+  attachments: readonly Attachment[] = [],
+): void {
+  firstMessages.set(
+    channelId,
+    attachments.length > 0 ? { text, attachments: [...attachments] } : { text },
+  );
 }
 
 /** Read the pending first message and forget it. Null for a channel opened any other way. */

@@ -33,15 +33,19 @@ export function removeRecipient(
   return current.filter((recipient) => recipient.id !== id);
 }
 
-/** Whether this draft can start a conversation. */
+/**
+ * Whether this draft can start a conversation. 附件（还没上传、等对话建好再传的那些）和字一样算数：只有
+ * 一张截图也是一条消息。
+ */
 export function canSend(
   recipients: readonly Recipient[],
   text: string,
+  attachmentCount = 0,
 ): boolean {
   return (
     recipients.length >= 1 &&
     recipients.length <= MAX_RECIPIENTS &&
-    text.trim().length > 0
+    (text.trim().length > 0 || attachmentCount > 0)
   );
 }
 

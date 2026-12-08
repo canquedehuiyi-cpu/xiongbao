@@ -39,6 +39,7 @@ import {
   threads,
 } from "../db/schema";
 import { SYSTEM_TENANT } from "../db/schema/tenant";
+import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import {
   createDelivery,
@@ -290,7 +291,10 @@ const carriedFailure = turnFailedByStream;
  * it can set it, so nothing a browser sends can move a person's conversation off the 对话触发 lane, and
  * every turn accepted outside the frame — every person's own turn — files `chat` with no trigger.
  */
-export type RunnerCardLane = { source: "routine"; triggerSource: "wake_up" };
+export type RunnerCardLane = {
+  source: "routine";
+  triggerSource: "wake_up" | "project_wiki";
+};
 
 const runnerLane = new AsyncLocalStorage<RunnerCardLane>();
 
@@ -300,6 +304,11 @@ const runnerLane = new AsyncLocalStorage<RunnerCardLane>();
  */
 export function fileRunnerCardAs<T>(lane: RunnerCardLane, body: () => T): T {
   return runnerLane.run(lane, () => clearPersonChat(body));
+}
+
+/** The lane a turn started here would file its runner card on; undefined is a person's `chat`. */
+export function runnerCardLaneNow(): RunnerCardLane | undefined {
+  return runnerLane.getStore();
 }
 
 const adoptedCard = new AsyncLocalStorage<string>();
@@ -426,6 +435,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     );
     // Only a person's own thread: nothing is learned about, or for, the deployment's own tenants.
     if (!person) return;
+    // A project wiki round reads a project's code for its handbook: nothing in it is about the person.
+    if (isProjectWikiThread(turn.threadId)) return;
     for (const observer of this.turnObservers) {
       try {
         void Promise.resolve(

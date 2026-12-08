@@ -111,6 +111,7 @@ function renderPhone() {
     selfHostBannerDismissed: true,
     skin: "xiongbao",
     proactive: "on",
+    nextStepSuggestions: true,
   });
   queryClient.setQueryData(agentKeys.list(false), [
     {

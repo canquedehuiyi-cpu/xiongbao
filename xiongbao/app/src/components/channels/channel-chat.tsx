@@ -7,6 +7,8 @@ import {
   useCopilotKit as useChatRuntime,
 } from "@copilotkit/react-core/v2";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isStarterTourAgent } from "@xiongbao/shared/starter-tour";
+import type { UserPreferences } from "@xiongbao/shared/user-preferences";
 import {
   type ReactNode,
   useCallback,
@@ -30,10 +32,12 @@ import { backgroundHintNotes } from "@/components/channels/background-hint";
 import { ChannelWorkRows } from "@/components/channels/channel-work";
 import { attachmentModality } from "@/components/channels/chat-messages";
 import {
+  type ComposerFill,
   toGroupOptions,
   withGroupMembers,
 } from "@/components/channels/composer";
 import { ComposerModel } from "@/components/channels/composer/model-picker";
+import { NextStepChips } from "@/components/channels/composer/next-step-chips";
 import { ComposerStatusLine } from "@/components/channels/composer/status-line";
 import {
   ConversationIntro,
@@ -46,6 +50,7 @@ import { ProgressRow } from "@/components/channels/progress-row";
 import { stepLimitNotes } from "@/components/channels/step-limit-note";
 import { reasoningTimesSubscriber } from "@/components/channels/thinking-block";
 import {
+  type FirstMessage,
   seedMessage,
   takeFirstMessage,
   transcriptMessages,
@@ -56,9 +61,11 @@ import { VoiceCallWidget } from "@/components/channels/voice-call-widget";
 import { HandoffResumeNotice } from "@/components/computer/handoff-resume-notice";
 import { ProjectPicker } from "@/components/projects/project-picker";
 import { StarterSuggestions } from "@/components/starter-tour/starter-suggestions";
+import { showStarterTour } from "@/components/starter-tour/suggestions";
 import { takesUnattendedWork } from "@/lib/agents/external";
 import { type AgentProfile, agentListQueryOptions } from "@/lib/agents/queries";
 import {
+  type ApprovalInboxData,
   answerPersonQuestionMutationOptions,
   approvalInboxOptions,
   carryingOnAfterApproval,
@@ -83,13 +90,16 @@ import {
 } from "@/lib/channels/dispatch";
 import {
   recordChannelActivityMutationOptions,
+  requestNextStepsMutationOptions,
   setChannelBusy,
 } from "@/lib/channels/mutations";
+import { endingOf, nextStepsAreCurrent } from "@/lib/channels/next-step-ending";
 import { latestPlan } from "@/lib/channels/plan";
 import {
   type AgentChannel,
   type ChannelSummary,
   channelKeys,
+  nextStepsQueryOptions,
 } from "@/lib/channels/queries";
 import { runReply } from "@/lib/channels/run-reply";
 import {
@@ -147,6 +157,7 @@ import { useConversationModel } from "@/lib/models/run-model";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
 import { reportIfQuotaError } from "@/lib/quota/guidance";
 import { publishedSandboxedQueryOptions } from "@/lib/sandboxed/queries";
+import { useUserPreferences } from "@/lib/settings/message-list";
 import { useDeliveryChatEvents } from "@/lib/tasks/use-delivery-chat-events";
 import {
   compactionOutcomeOf,
@@ -459,6 +470,36 @@ export function toMessageContent(
   return trimmed ? [{ type: "text" as const, text: trimmed }, ...refs] : refs;
 }
 
+/**
+ * 新对话交过来的第一条消息（`takeFirstMessage`），拆成这一屏要的三样：先画出来的那一条（`seed`），和发出去时
+ * 交给 `say` 的字与附件。带附件时 `seed` 的内容用 `toMessageContent` 拼，和 `say` 发出去的那一条同一个样子，
+ * 所以对话接上之后换成服务器那一条时，画面不会变形。
+ *
+ * 导出只为测试，理由同 `toMessageContent`。
+ */
+export function firstTurn(
+  pending: FirstMessage,
+  id: string,
+): { seed: Message; text: string; attachments: Attachment[] } {
+  const attachments = pending.attachments ?? [];
+  if (attachments.length === 0) {
+    return {
+      seed: seedMessage(pending.text, id),
+      text: pending.text,
+      attachments,
+    };
+  }
+  return {
+    seed: {
+      id,
+      role: "user",
+      content: toMessageContent(pending.text.trim(), attachments),
+    },
+    text: pending.text,
+    attachments,
+  };
+}
+
 /** What the roster's "last thing said" reads when a message carried no caption. */
 function describeAttachments(attachments: readonly Attachment[]): string {
   if (attachments.length === 1) {
@@ -479,6 +520,23 @@ function authoredComponents(): ReadonlySet<string> {
 
 /** 侧栏数据里的最近一次压缩。 */
 type LastCompaction = NonNullable<SidebarContext["lastCompaction"]>;
+
+/**
+ * 这段对话里有没有在等人的：一个没答的问题，或者一张待批准的卡（这段对话里的那一步要人点头，外部员工的
+ * 请求许可也在这里）。有就不出下一步提示：人该先处理的是它。
+ */
+function waitingOnPerson(
+  inbox: ApprovalInboxData | undefined,
+  channelId: string,
+  threadId: string,
+): boolean {
+  if (!inbox) return false;
+  if (conversationQuestion(inbox, channelId, threadId)) return true;
+  return inbox.requests.some(
+    (request) =>
+      request.status === "pending" && request.action.threadId === threadId,
+  );
+}
 
 /**
  * One channel's conversation with one coworker.
@@ -545,7 +603,7 @@ export function ChannelChat({
    */
   const [first] = useState(() => {
     const pending = takeFirstMessage(channel.id);
-    return pending ? { seed: seedMessage(pending.text, newId()) } : null;
+    return pending ? firstTurn(pending, newId()) : null;
   });
   const seed = first?.seed ?? null;
 
@@ -1148,6 +1206,18 @@ export function ChannelChat({
    * handle that `copilotCore.runAgent` does not hand back.
    */
   const turnFailure = useRef<string | null>(null);
+  /**
+   * 下一步提示（输入框里的灰字和上方的按钮）欠这一轮一次：本标签页的一轮有了结果（它自己的 RUN_FINISHED），
+   * 或者出错收尾。真正去要是在整轮走完、`say` 收尾的时候（见 `offerNextSteps`）：RUN_FINISHED 到的那一刻
+   * 这一趟运行还没收尾（`agent.isRunning` 还是真），一轮里用到浏览器的还会再跑下一趟。
+   *
+   * `runErrored` 记这一轮出没出过错，和步数用完一起决定结束方式（`endingOf`）。`stoppedByPerson` 记人按了
+   * 停止：这一轮不出提示，哪怕停止之后还收到这一趟的收尾事件。三个都在这一轮开始时清零。
+   */
+  const nextStepsOwed = useRef(false);
+  const runErrored = useRef(false);
+  const stoppedByPerson = useRef(false);
+  const offerNextStepsRef = useRef<() => void>(() => {});
   const assistantMessagesBeforeRun = useRef<Set<string>>(new Set());
   /** The reply this turn last told the roster about, so a later run of the turn says only what's new. */
   const reportedReply = useRef<string | null>(null);
@@ -1313,6 +1383,9 @@ export function ChannelChat({
 
     setRunError(null);
     turnFailure.current = null;
+    runErrored.current = false;
+    nextStepsOwed.current = false;
+    stoppedByPerson.current = false;
     reportedReply.current = null;
     assistantMessagesBeforeRun.current = new Set(
       target.messages
@@ -1481,6 +1554,8 @@ export function ChannelChat({
         endTurn(channel.id);
         // 最后一轮落地：秒表停在这儿而不是最后一个 RUN_FINISHED——那时这轮还没走完（WP-3.2 S1a）。
         stageTrackerRef.current?.tracker.turnClosed();
+        // 同一个道理，下一步提示也等到这儿才要。
+        offerNextStepsRef.current();
       }
       // And the conversation open now, if the person came back, reads what this turn stored.
       if (!onScreen.current) turnFinishedAway(channel.id);
@@ -1498,6 +1573,9 @@ export function ChannelChat({
     const fail = (message: string, laterRun = false) => {
       if (!awaitingReply.current && !(laterRun && turnsRef.current > 0)) return;
       awaitingReply.current = false;
+      // 这一轮出错收尾：下一步提示照样出，按「出错」挑。人自己按的停止走不到这里（见上）。
+      runErrored.current = true;
+      nextStepsOwed.current = true;
       // Both halves of one fact: the sentence the transcript shows, and the reason `deliver` throws
       // so the draft behind the turn is restored rather than counted as sent. See `turnFailure`.
       turnFailure.current = message;
@@ -1560,6 +1638,8 @@ export function ChannelChat({
          * a task's list read their own words as its outcome.
          */
         if (!wasOurs && turnsRef.current === 0) return;
+        // 本标签页的一轮：整轮走完时要一次下一步提示。别处跑的一轮到不了这里，只读缓存。
+        nextStepsOwed.current = true;
 
         // Its words, or what it drew when it said nothing: a drawn answer is a reply too.
         const reply = runReply(
@@ -1606,6 +1686,61 @@ export function ChannelChat({
       .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
       .catch(() => undefined);
     return conversationQuestion(inbox, channel.id, channel.threadId);
+  };
+
+  /*
+   * 下一步提示：一轮走完后，输入框里一句灰字、上方两个按钮，按一下只把字填进输入框，从不发送。
+   *
+   * 只有本标签页的一轮走完才去要（`POST`，服务器调一次模型）；打开、刷新、别的标签页都只读服务器的缓存
+   * （`GET`）。开关关着、新手建议在显示、有问题或待批准的卡片挂着时都不要。
+   */
+  const preferences = useUserPreferences().data;
+  const preferencesRef = useRef(preferences);
+  preferencesRef.current = preferences;
+  const nextStepsOn = preferences?.nextStepSuggestions === true;
+  // 新手建议显示的条件，和 `StarterSuggestions` 自己判断的一样（它只画在单人对话里）。
+  const starterTour = (settings: UserPreferences | undefined) =>
+    settings !== undefined &&
+    channel.agentIds.length === 1 &&
+    isStarterTourAgent(runtimeAgentId) &&
+    showStarterTour(settings, channel.id);
+  const starterTourHere = starterTour(preferences);
+  const requestNextSteps = useMutation(
+    requestNextStepsMutationOptions(queryClient),
+  );
+  const offerNextSteps = async () => {
+    if (!nextStepsOwed.current) return;
+    nextStepsOwed.current = false;
+    if (stoppedByPerson.current) return;
+    const ending = endingOf({
+      errored: runErrored.current,
+      stepLimited: stepLimitTracker.steps() !== null,
+    });
+    const settings = preferencesRef.current;
+    if (settings?.nextStepSuggestions !== true || !channel.active) return;
+    if (starterTour(settings)) return;
+    /*
+     * 收件箱是轮询的，这一轮刚问出的问题、刚挂上的审批卡可能还没读到，所以现读一次，和 `waitingQuestion`
+     * 同一个办法；读不到就用手上的。
+     */
+    const inbox = await queryClient
+      .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
+      .catch(() =>
+        queryClient.getQueryData<ApprovalInboxData>(
+          approvalInboxOptions().queryKey,
+        ),
+      );
+    if (waitingOnPerson(inbox, channel.id, channel.threadId)) return;
+    // 读收件箱的这一会儿又开了一轮：这一轮的提示不要了，等那一轮走完。
+    if (turnsRef.current > 0 || agentRef.current.isRunning) return;
+    /*
+     * 回来的结果写进这段对话自己的缓存（`requestNextStepsMutationOptions`），显示只读当前对话的缓存：
+     * 请求还在路上就换了对话的，结果不会出现在别的对话里（计划 Review Focus 4）。
+     */
+    requestNextSteps.mutate({ channelId: channel.id, ending });
+  };
+  offerNextStepsRef.current = () => {
+    void offerNextSteps();
   };
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   const [answeredId, setAnsweredId] = useState<string | null>(null);
@@ -1693,6 +1828,9 @@ export function ChannelChat({
   });
   const stopTask = () => {
     awaitingReply.current = false;
+    // 人按了停止：这一轮哪怕前一趟已经有了结果（用到浏览器的一轮是好几趟），也不出下一步提示。
+    nextStepsOwed.current = false;
+    stoppedByPerson.current = true;
     stopEpoch.current++;
     copilotCore.stopAgent({ agent });
   };
@@ -1724,14 +1862,55 @@ export function ChannelChat({
     // the seed has no box to go back into — it was typed on a screen that has already navigated
     // away. The transcript keeps the seeded message and the notice under it says what happened.
     // A `/` skill is still at the start of its words, where the server finds it.
+    // 新对话页上一起发的附件也在这里，已经传进这个对话，和以后带附件的消息走同一条路发出去。
     void sayRef
-      .current(
-        typeof pending.seed.content === "string" ? pending.seed.content : "",
-      )
+      .current(pending.text, pending.attachments)
       .catch(() => undefined);
 
     // Keep `seed` in state; transcriptMessages gives it up once the agent holds a user turn.
   }, []);
+
+  /*
+   * 下一步提示显示与否。读的是当前对话的缓存，而且只认为对话现在最后一句写的那份（`nextStepsAreCurrent`）。
+   * 员工在干活、问题抽屉开着、有待批准的卡片、新手建议在显示时都不出。
+   *
+   * 输入框一有字就收起，清空也不回来，直到下一轮。记法：员工没在干活时输入框里有过字，就记下对话此刻的
+   * 最后一条消息（`typedAfter`）；对话最后一条还是它，提示就不出。所以提示还在路上时打了字又删掉，回来的
+   * 提示也不出；有了新的一轮（最后一条换了）才再出。这里收起后不再给 `suggestion`，`Composer` 那边按句子
+   * 记的记号也跟着清掉，下一轮同一句话照样能出。在渲染时调整而不是放进 effect，免得有字的那一帧先画出按钮。
+   */
+  const nextStepsCache = useQuery(
+    nextStepsQueryOptions(channel.id, nextStepsOn && channel.active),
+  ).data;
+  const approvalWaitingHere =
+    useQuery({
+      ...approvalInboxOptions(),
+      select: (inbox) => waitingOnPerson(inbox, channel.id, channel.threadId),
+    }).data === true;
+  const [composerEmpty, setComposerEmpty] = useState(true);
+  const [typedAfter, setTypedAfter] = useState<string | null>(null);
+  const composerFill = useRef<ComposerFill>(null);
+  const working = agent.isRunning || turnsInFlight > 0 || carryingOn;
+  const lastMessageId = agent.messages.at(-1)?.id ?? "";
+  if (!working && !composerEmpty && typedAfter !== lastMessageId)
+    setTypedAfter(lastMessageId);
+  const nextStepsFor =
+    nextStepsOn &&
+    channel.active &&
+    nextStepsCache &&
+    !working &&
+    !readingAnswer &&
+    !call.active &&
+    !question &&
+    !approvalWaitingHere &&
+    !starterTourHere &&
+    nextStepsAreCurrent(agent.messages, nextStepsCache.messageId)
+      ? nextStepsCache
+      : null;
+  const offeredNextSteps =
+    nextStepsFor && composerEmpty && typedAfter !== lastMessageId
+      ? nextStepsFor.suggestions
+      : null;
 
   return (
     // Activity renderers resolve their agent through this SDK context. It must match useAgent's
@@ -1880,8 +2059,12 @@ export function ChannelChat({
               toGroupOptions(wakerGroups, roster),
             )}
             channelId={channel.id}
+            /*
+             * 下一步提示出来时不给新手建议。两者本来不会同时该显示（新手建议在显示时下一步提示不出，见
+             * `starterTourHere`），不给是为了让 `ConversationView` 按「新手建议、下一步提示」的次序挑得出后者。
+             */
             starterSuggestions={
-              channel.agentIds.length === 1 ? (
+              channel.agentIds.length === 1 && !offeredNextSteps ? (
                 <StarterSuggestions
                   agentId={runtimeAgentId}
                   channelId={channel.id}
@@ -1903,6 +2086,17 @@ export function ChannelChat({
                 />
               ) : undefined
             }
+            nextSteps={
+              offeredNextSteps ? (
+                <NextStepChips
+                  onPick={(text) => composerFill.current?.fill(text)}
+                  suggestions={offeredNextSteps.slice(1)}
+                />
+              ) : undefined
+            }
+            {...(offeredNextSteps ? { suggestion: offeredNextSteps[0] } : {})}
+            fillRef={composerFill}
+            onEmptyChange={setComposerEmpty}
             /*
              * 默认皮肤：顶栏已经有员工的头像、名字、可见范围和状态（电脑、接管、名片也在那里），对话开头不再
              * 放一张介绍卡，滚动后也不再折成一条窄条，只在空对话里留一行淡淡的提示。完整资料从「名片」打开。

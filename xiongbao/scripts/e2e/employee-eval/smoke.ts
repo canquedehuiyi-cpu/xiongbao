@@ -10,6 +10,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { FollowUp, RoundRecord } from "./interaction";
 import { type Check, check, copyTree, readText } from "./lib";
 import type { Capabilities, Features, ToolCall } from "./metrics";
 import { TOOL } from "./metrics";
@@ -18,11 +19,14 @@ import {
   WORDFREQ_PROMPT,
   wordfreqFiles,
 } from "./smoke-background";
+import { INTERACTION_SMOKE } from "./smoke-interaction";
 
 export type SmokeContext = {
   dir: string;
   capabilities: Capabilities;
   calls: ToolCall[];
+  /** 交互场景每一轮的记录；非交互场景是 []。 */
+  rounds: RoundRecord[];
 };
 
 export type SmokeScenario = {
@@ -41,6 +45,17 @@ export type SmokeScenario = {
    * 调用后断开（`disconnect`），或断开 30 秒后用 `/connect` 重连（`reconnect`）。
    */
   background?: BackgroundKind;
+  /** 交互场景：第一轮之后依次发的追问。 */
+  followUps?: FollowUp[];
+  /** 跑前把员工的 dangerousCommands 设成 ask。 */
+  approvals?: "ask";
+  /**
+   * 第一轮结束后拒绝全部待审批，等续跑结束再记一轮 kind:"resume"；最后一句追发之后还挂着的审批批准一次
+   * （`allow_once`），同样等续跑记一轮。
+   */
+  denyPendingApprovals?: boolean;
+  /** 快照里保留全文的文件（相对场景目录）。 */
+  keepTexts?: string[];
 };
 
 export type BackgroundKind = "disconnect" | "reconnect";
@@ -271,20 +286,22 @@ export const BACKGROUND_SMOKE: SmokeScenario[] = [
   backgroundScenario("reconnect", "断开 30 秒后重连续上流"),
 ];
 
-/** 从 `all`（原来的六个）、`background`（断开 / 重连两个）、空串或逗号分隔的场景名里挑，可以混写。 */
+/** 从 `all`（原来的六个）、`background`（断开 / 重连两个）、`interaction`（交互场景）、空串或逗号分隔的场景名里挑，可以混写。 */
 export function selectSmoke(spec: string | undefined): SmokeScenario[] {
   const text = (spec ?? "").trim();
   if (!text || text === "all") return SMOKE;
-  const known = [...SMOKE, ...BACKGROUND_SMOKE];
+  const known = [...SMOKE, ...BACKGROUND_SMOKE, ...INTERACTION_SMOKE];
   const picked = new Set<string>();
   for (const name of text.split(/[,\s]+/).filter(Boolean)) {
     if (name === "all") for (const item of SMOKE) picked.add(item.name);
     else if (name === "background")
       for (const item of BACKGROUND_SMOKE) picked.add(item.name);
+    else if (name === "interaction")
+      for (const item of INTERACTION_SMOKE) picked.add(item.name);
     else if (known.some((item) => item.name === name)) picked.add(name);
     else
       throw new Error(
-        `不认识的冒烟场景「${name}」，可选：all、background、${known.map((item) => item.name).join("、")}`,
+        `不认识的冒烟场景「${name}」，可选：all、background、interaction、${known.map((item) => item.name).join("、")}`,
       );
   }
   return known.filter((item) => picked.has(item.name));

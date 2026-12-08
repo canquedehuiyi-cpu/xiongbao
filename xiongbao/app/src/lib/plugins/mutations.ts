@@ -1,6 +1,11 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { client } from "@/lib/client";
-import { pluginKeys } from "./queries";
+import {
+  type ComposioApp,
+  type PluginQuota,
+  pluginKeys,
+  pluginsPageQueryOptions,
+} from "./queries";
 import type { SharedUseApproval } from "./shared-use";
 
 /**
@@ -340,7 +345,13 @@ export function replaceServerTokenMutationOptions(queryClient: QueryClient) {
  */
 export function enableComposioAppMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (input: { slug: string }): Promise<string> => {
+    /*
+     * `target` 同 `addOwnServerMutationOptions`：团队版不说就是加给自己，`preset` 只有管理员能说；个人版不说。
+     */
+    mutationFn: async (input: {
+      slug: string;
+      target?: "own" | "preset";
+    }): Promise<string> => {
       const server = await client<{ id: string }>(
         "/api/plugins/composio/apps",
         "server",
@@ -352,6 +363,7 @@ export function enableComposioAppMutationOptions(queryClient: QueryClient) {
       );
       return server.id;
     },
+    onSuccess: (_id, input) => markDirectoryApp(queryClient, input.slug, true),
     onSettled: () => invalidatePlugins(queryClient),
   });
 }
@@ -402,7 +414,10 @@ export function saveDeploymentClientMutationOptions(queryClient: QueryClient) {
         variables.clientSecret = "";
       }
     },
-    onSettled: () => invalidatePlugins(queryClient),
+    onSettled: () => {
+      forgetDirectory(queryClient);
+      return invalidatePlugins(queryClient);
+    },
   });
 }
 
@@ -418,8 +433,56 @@ export function removeDeploymentClientMutationOptions(
       );
       return response.json();
     },
-    onSettled: () => invalidatePlugins(queryClient),
+    onSettled: () => {
+      forgetDirectory(queryClient);
+      return invalidatePlugins(queryClient);
+    },
   });
+}
+
+/**
+ * 部署专属客户端改了，目录里能连的应用就变了：丢掉缓存的目录，下次打开目录页再读。不是失效重读：目录不在
+ * `["plugins"]` 前缀下（见 `pluginKeys.composioApps`），而且这一节不在目录页上，重读只会白扣一次浏览额度。
+ */
+function forgetDirectory(queryClient: QueryClient) {
+  queryClient.removeQueries({ queryKey: pluginKeys.directory() });
+}
+
+/**
+ * 目录里一个平台应用加上了、或拿掉了：只改缓存里那一格的「已添加」，不重新下目录（每下一次都记看的人当天的
+ * 浏览额度，own-apps 规格 §5.5）。行的连接状态照旧由 `invalidatePlugins` 重读的应用列表给出。
+ */
+function markDirectoryApp(
+  queryClient: QueryClient,
+  slug: string,
+  enabled: boolean,
+) {
+  queryClient.setQueriesData<{ apps: ComposioApp[] }>(
+    { queryKey: pluginKeys.directory() },
+    (old) =>
+      old && {
+        ...old,
+        apps: old.apps.map((app) =>
+          app.slug === slug ? { ...app, enabled } : app,
+        ),
+      },
+  );
+}
+
+/**
+ * 删掉一行之前记下：它要是平台应用，删掉以后目录里那一格还算不算已添加（同一个地址还有别的行，比如站点
+ * 预置，就还算）。在 `onSuccess` 里调，缓存里的应用列表还是删之前的。
+ */
+export function afterServerRemoved(queryClient: QueryClient, serverId: string) {
+  const page = queryClient.getQueryData(pluginsPageQueryOptions().queryKey);
+  const server = page?.servers.find((one) => one.id === serverId);
+  const slug = server?.url.match(/^(?:composio|arcade):\/\/(.+)$/)?.[1];
+  if (!page || !server || !slug) return;
+  markDirectoryApp(
+    queryClient,
+    slug,
+    page.servers.some((one) => one.id !== serverId && one.url === server.url),
+  );
 }
 
 /**
@@ -454,6 +517,7 @@ export function removePluginServerMutationOptions(queryClient: QueryClient) {
         fallback: FALLBACK,
       });
     },
+    onSuccess: (_data, serverId) => afterServerRemoved(queryClient, serverId),
     onSettled: () => invalidatePlugins(queryClient),
   });
 }
@@ -707,6 +771,27 @@ export function disconnectBrokeredMutationOptions(queryClient: QueryClient) {
   });
 }
 
+/**
+ * 断开这个人在一个本人授权应用（百度网盘、Google 云端硬盘这类，不经 broker）上的连接。
+ *
+ * 和上面的同一个路由，答的是另一半：熊宝这边删掉连接、作废存着的令牌，厂商那边的授权记录不动，页面要
+ * 告诉他到厂商的账号设置里移除。所以单独一个名字，免得读的人以为它和 broker 那半一样在厂商那边撤销。
+ */
+export function disconnectOwnGrantMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (serverId: string) => {
+      await client(
+        `/api/plugins/servers/${encodeURIComponent(serverId)}/connection`,
+        {
+          method: "DELETE",
+          fallback: "这个账号没能断开。请再按一次「断开」，重复按是安全的。",
+        },
+      );
+    },
+    onSettled: () => invalidatePlugins(queryClient),
+  });
+}
+
 const ACCOUNT_FALLBACK = "这个账号没能修改。";
 
 /** Make one of the person's accounts at an app the one their Bots use when they name none. */
@@ -943,6 +1028,24 @@ export function recheckBrokeredConnectionMutationOptions(
       );
       return response.json();
     },
+    onSettled: () => invalidatePlugins(queryClient),
+  });
+}
+
+/**
+ * 管理员改每人每天的平台额度（规格 §5.5，`PUT /api/plugins/quota`）。两个数一起发：服务器整份替换，少一个
+ * 就是 400。和这里每一次写一样，成败都重读，页面上不会留着服务器没收下的数。
+ */
+export function setPluginQuotaMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (quota: PluginQuota): Promise<PluginQuota> =>
+      (
+        await client("/api/plugins/quota", {
+          method: "PUT",
+          body: quota,
+          fallback: "每天的额度没能保存。",
+        })
+      ).json(),
     onSettled: () => invalidatePlugins(queryClient),
   });
 }

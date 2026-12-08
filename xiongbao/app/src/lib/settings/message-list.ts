@@ -78,6 +78,45 @@ export function dismissSelfHostBannerMutationOptions(
   });
 }
 
+/**
+ * Turn the input box's next-step suggestions on or off for this person.
+ *
+ * Patched in onMutate because the composer reads the switch from the cache and must follow it at
+ * once; a failed save puts the old value back. The reply seeds the cache with what the server stored.
+ */
+export function saveNextStepSuggestionsMutationOptions(
+  queryClient: QueryClient,
+  userId: string | undefined,
+) {
+  const queryKey = userPreferencesQueryOptions(userId).queryKey;
+  return mutationOptions({
+    mutationFn: (enabled: boolean): Promise<UserPreferences> => {
+      if (!userId) throw new Error("登录后才能保存偏好。");
+      return client("/api/settings/preferences", "preferences", {
+        method: "PATCH",
+        body: { nextStepSuggestions: enabled },
+        fallback: "偏好没能保存",
+      });
+    },
+    onMutate: async (enabled) => {
+      await queryClient.cancelQueries({ queryKey });
+      const previous = queryClient.getQueryData(queryKey);
+      if (previous) {
+        queryClient.setQueryData(queryKey, {
+          ...previous,
+          nextStepSuggestions: enabled,
+        });
+      }
+      return { previous };
+    },
+    onError: (_error, _enabled, context) => {
+      if (context?.previous)
+        queryClient.setQueryData(queryKey, context.previous);
+    },
+    onSuccess: (preferences) => queryClient.setQueryData(queryKey, preferences),
+  });
+}
+
 export function saveUserPreferencesMutationOptions(
   queryClient: QueryClient,
   userId: string | undefined,

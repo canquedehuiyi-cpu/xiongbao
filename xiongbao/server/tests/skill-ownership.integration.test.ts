@@ -320,7 +320,8 @@ describe("what a person may do over HTTP", () => {
       expect((await store.listForAgent(sharedBot)).skills).toEqual([]);
     }));
 
-  test("cannot enable an MCP tool on anything", () =>
+  // 规格 §5.2 起成员可以把自己的应用和预置装到自己的员工上；这里的 slack 谁也没加过，答得和读不到一样。
+  test("cannot enable an MCP tool of an app nobody added", () =>
     inWorkspace(async () => {
       const response = await asAlice().request("/grants", {
         method: "POST",
@@ -332,7 +333,8 @@ describe("what a person may do over HTTP", () => {
         }),
       });
 
-      expect(response.status).toBe(403);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ error: "找不到这个应用。" });
       expect((await store.listForAgent(aliceBot)).tools).toEqual([]);
     }));
 

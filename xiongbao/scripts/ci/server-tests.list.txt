@@ -166,6 +166,8 @@ tests/arcade-verifier-repoint.test.ts
 tests/arcade-verify.integration.test.ts
 tests/artifact-access.integration.test.ts
 tests/artifact-access.test.ts
+tests/ask-end.test.ts
+tests/ask-ends-turn-wiring.test.ts
 tests/ask-person-free-text.integration.test.ts
 tests/ask-person-one-part.integration.test.ts
 tests/assertion-shape.test.ts
@@ -193,6 +195,7 @@ tests/auto-delivery-files.integration.test.ts
 tests/automation-ingress.integration.test.ts
 tests/automation-ingress.test.ts
 tests/automation-routes.test.ts
+tests/automation-run-history.integration.test.ts
 tests/automation-sweep.integration.test.ts
 tests/automation-waker-executor.test.ts
 tests/automations-model.test.ts
@@ -222,6 +225,7 @@ tests/boundaries-replay.integration.test.ts
 tests/brand-server-copy.test.ts
 tests/brand-third-party.test.ts
 tests/brand.test.ts
+tests/broker-quota.integration.test.ts
 tests/brokered-accounts-schema.integration.test.ts
 tests/brokered-multiple-accounts.integration.test.ts
 tests/brokered-relist.integration.test.ts
@@ -384,6 +388,7 @@ tests/delivery-routes.integration.test.ts
 tests/delivery-routes.test.ts
 tests/delivery-schema.integration.test.ts
 tests/delivery-store.integration.test.ts
+tests/delivery-tools-limits.test.ts
 tests/delivery-tools.integration.test.ts
 tests/delivery-turn.test.ts
 tests/demoted-admin-enterprise.integration.test.ts
@@ -402,8 +407,10 @@ tests/desktop-write.test.ts
 tests/dev-actor-email.test.ts
 tests/dev-actor.integration.test.ts
 tests/device-apps.integration.test.ts
+tests/device-definite-failure.test.ts
 tests/device-queue.test.ts
 tests/device-queued-results.integration.test.ts
+tests/device-read-lost.test.ts
 tests/device-safety.integration.test.ts
 tests/device-screen.test.ts
 tests/device-selection.test.ts
@@ -411,6 +418,7 @@ tests/device-takeover.test.ts
 tests/devices.test.ts
 tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
+tests/directory-cache.test.ts
 tests/dockerfile-coding-tools.test.ts
 tests/dockerfile-runtime-tree.test.ts
 tests/drizzle-column-mappers.test.ts
@@ -569,6 +577,8 @@ tests/network-allowlist-replay.integration.test.ts
 tests/network-allowlist-translate.test.ts
 tests/new-bot-without-managed-bot.integration.test.ts
 tests/new-tables-grants.integration.test.ts
+tests/next-step-preference.test.ts
+tests/next-steps.test.ts
 tests/oauth-refresh-redirect.test.ts
 tests/offboarding-retirement.integration.test.ts
 tests/onboarding-routes.test.ts
@@ -580,6 +590,13 @@ tests/otel-exporter-compat.test.ts
 tests/otel-sdk-lifecycle.test.ts
 tests/outbound-guard.test.ts
 tests/own-app-tools-refresh.integration.test.ts
+tests/own-apps-brokered.integration.test.ts
+tests/own-apps-grants.integration.test.ts
+tests/own-apps-outbound.integration.test.ts
+tests/own-apps-rls.integration.test.ts
+tests/own-apps-routes.integration.test.ts
+tests/own-apps-store.integration.test.ts
+tests/own-apps-team-bots.integration.test.ts
 tests/owner-app-grants.integration.test.ts
 tests/owner-assembly-audit.test.ts
 tests/owner-grants-hardening.integration.test.ts
@@ -634,6 +651,8 @@ tests/plugin-credential-rotation.integration.test.ts
 tests/plugin-curated-credential.integration.test.ts
 tests/plugin-grants-validation.test.ts
 tests/plugin-logos.integration.test.ts
+tests/plugin-market.integration.test.ts
+tests/plugin-market.test.ts
 tests/plugin-mcp-authorization.test.ts
 tests/plugin-oauth-callback.test.ts
 tests/plugin-oauth.test.ts
@@ -672,6 +691,18 @@ tests/proactive.test.ts
 tests/production-loader-boundary.test.ts
 tests/profile-routes.test.ts
 tests/project-context.integration.test.ts
+tests/project-wiki-context.integration.test.ts
+tests/project-wiki-generate.integration.test.ts
+tests/project-wiki-index.test.ts
+tests/project-wiki-lessons.integration.test.ts
+tests/project-wiki-read-guard.test.ts
+tests/project-wiki-sanitize.test.ts
+tests/project-wiki-search.integration.test.ts
+tests/project-wiki-store.integration.test.ts
+tests/project-wiki-sync.integration.test.ts
+tests/project-wiki-turn.integration.test.ts
+tests/project-wiki-update-plan.test.ts
+tests/project-wiki-update.integration.test.ts
 tests/prompt-budget.test.ts
 tests/prompt-slim.test.ts
 tests/provider-error-run-error.test.ts
@@ -690,6 +721,7 @@ tests/quota-concurrency.integration.test.ts
 tests/quota-error-contract.test.ts
 tests/quota-token-usage.integration.test.ts
 tests/quota.test.ts
+tests/read-attachment-tool.test.ts
 tests/recorder-schema.integration.test.ts
 tests/release-status.test.ts
 tests/remote-approval-context.test.ts
@@ -716,6 +748,7 @@ tests/retro-observer.test.ts
 tests/retro-repeat-learning.integration.test.ts
 tests/retro-replace-self.integration.test.ts
 tests/retro-skill-held.integration.test.ts
+tests/return-required-items.test.ts
 tests/reviewer-guidance.integration.test.ts
 tests/rls-role.test.ts
 tests/rls-write-scope.test.ts
@@ -797,6 +830,7 @@ tests/shipped-bot-instructions.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts
 tests/single-user.test.ts
+tests/skill-asset-offer.test.ts
 tests/skill-asset-read-helpers.test.ts
 tests/skill-assets-tool.test.ts
 tests/skill-chooser-cache.test.ts
@@ -889,6 +923,7 @@ tests/three-tenant-demo.integration.test.ts
 tests/tool-calls-come-back.integration.test.ts
 tests/tool-chooser-sign-in.test.ts
 tests/tool-images.test.ts
+tests/tool-name-limit.test.ts
 tests/tool-output-offload.test.ts
 tests/tool-output-size.test.ts
 tests/tool-search.test.ts
@@ -968,5 +1003,7 @@ tests/who-can-check.test.ts
 tests/who-can.integration.test.ts
 tests/work-loop.test.ts
 tests/work-queue.integration.test.ts
+tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
+tests/wrap-up-wiring.test.ts
 tests/xiongbao-package.test.ts

@@ -1,10 +1,12 @@
-import type { AttachmentsConfig } from "@copilotkit/react-core/v2";
+import type { Attachment, AttachmentsConfig } from "@copilotkit/react-core/v2";
+import { attachmentModality } from "@/components/channels/chat-messages";
 import {
   ACCEPTED_IMAGE_MIME,
   ACCEPTED_TEXT_MIME,
   attachmentUrl,
   MAX_IMAGE_BYTES,
 } from "@/lib/channels/attachments";
+import { newId } from "@/lib/new-id";
 
 /**
  * Uploads a picked file to this deployment and hands the composer a link to it, never the bytes.
@@ -100,6 +102,41 @@ export function uploadToChannel(
       metadata: { attachmentId: body.id, filename: body.name },
     };
   };
+}
+
+/**
+ * 新对话第一条消息的附件：对话刚建好，把在新对话页上先放在本地的文件传上去（`lib/channels/start.ts`）。
+ *
+ * 走的是输入框当场上传用的同一个 `uploadToChannel`，同一个接口、同一种答复：`url` 来源指向
+ * `/api/attachments/<id>`，`metadata` 里是行 id 和文件名，类型用服务器读过字节之后的说法。外面再包成 SDK
+ * 的 `Attachment`，和输入框里传好的附件一样，所以第一条消息和以后带附件的消息走同一条路发出去。
+ *
+ * 这几个文件共用一个 `uploadGroup`，就是一条消息的附件该有的样子：服务器按组数每条消息的上限。一个一个
+ * 传，遇到传不上去的就停下、把它的错抛出去（谁传不上去、为什么）；已经传好的那几个随调用方删掉的对话一起
+ * 删掉，不用在这里收拾。
+ */
+export async function uploadForFirstMessage(
+  channelId: string,
+  files: readonly File[],
+): Promise<Attachment[]> {
+  const upload = uploadToChannel(channelId, newId());
+  const attachments: Attachment[] = [];
+  for (const file of files) {
+    const { metadata, ...source } = await upload(file);
+    attachments.push({
+      id: newId(),
+      type: attachmentModality(
+        "document",
+        source.type === "url" ? source.mimeType : undefined,
+      ),
+      source,
+      filename: file.name,
+      size: file.size,
+      status: "ready",
+      ...(metadata ? { metadata } : {}),
+    });
+  }
+  return attachments;
 }
 
 /**

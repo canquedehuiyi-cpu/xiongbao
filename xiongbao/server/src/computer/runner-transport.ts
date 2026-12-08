@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type DeviceChannel,
   DeviceOfflineError,
@@ -12,6 +13,29 @@ import {
   type SeatAddress,
 } from "./client";
 import type { NavigateResult } from "./schema";
+
+/** The file actions that only read: they change nothing on the machine. */
+const READ_ONLY_FILE_ACTIONS = new Set([
+  "files.read",
+  "files.list",
+  "files.glob",
+  "files.grep",
+]);
+
+const unqueuedReads = new AsyncLocalStorage<true>();
+
+/**
+ * Run `work` with its file reads sent straight to the connected machine (`durable: false`): never
+ * queued, never given a receipt, refused at once when the machine is not connected here. A read that
+ * fails (a file that is not there) then cannot leave an unknown receipt that pauses the device.
+ *
+ * For an unattended run that only reads, such as a project wiki round (`project-wiki/runner.ts`): it
+ * reads many files nobody picked, and a wrong guess must not stop the owner's machine until they check
+ * it. A paused device still refuses these reads (`DeviceChannel.dispatch`).
+ */
+export function withUnqueuedReads<T>(work: () => T): T {
+  return unqueuedReads.run(true, work);
+}
 
 /**
  * The same `ComputerTransport` the gateway already speaks, answered by a frame over the tenant's own
@@ -172,6 +196,17 @@ export function createRunnerTransport(
       action === "apps.enable"
       // --- end app discovery ---
     ) {
+      return channel.dispatch<T>(
+        target,
+        action,
+        payload,
+        timeoutMs,
+        idempotencyKey,
+        caller,
+        { durable: false },
+      );
+    }
+    if (READ_ONLY_FILE_ACTIONS.has(action) && unqueuedReads.getStore()) {
       return channel.dispatch<T>(
         target,
         action,

@@ -6,6 +6,7 @@ src/components/channels/composer/triggers.test.ts
 src/components/portraits/preset-animations.test.ts
 src/components/settings/linked-accounts.test.tsx
 src/components/settings/linked-notice.test.ts
+src/lib/channels/next-step-ending.test.ts
 src/lib/identity/mutations.test.ts
 src/lib/identity/queries.test.ts
 src/lib/portraits/resize.test.ts
@@ -89,6 +90,7 @@ tests/audit-ask.test.tsx
 tests/audit-connect-app-rows.test.tsx
 tests/audit-dry-run-label.test.tsx
 tests/audit-event-words.test.tsx
+tests/audit-export-narrowed.test.tsx
 tests/audit-export-truncated.test.tsx
 tests/audit-export-url.test.ts
 tests/audit-folder-actions.test.tsx
@@ -161,6 +163,7 @@ tests/brand-leak.test.ts
 tests/brand-legacy-compat-expiry.test.ts
 tests/brand-ratchet.test.ts
 tests/brand-web-copy.test.tsx
+tests/broker-quota-settings.test.tsx
 tests/brokered-account-row.test.tsx
 tests/brokered-provenance-screens.test.ts
 tests/brokered-provenance.test.ts
@@ -171,8 +174,10 @@ tests/built-in-tool-steps.test.tsx
 tests/bunfig-preload.test.ts
 tests/business-read-errors.test.tsx
 tests/button-native.test.tsx
+tests/capability-market-tabs.test.tsx
 tests/carousel-keyboard.test.ts
 tests/channel-avatar-portrait.test.tsx
+tests/channel-chat-next-step.test.tsx
 tests/channel-chat.test.ts
 tests/channel-dispatch-composer.test.tsx
 tests/channel-event-patch.test.ts
@@ -218,6 +223,7 @@ tests/composer-attachment-strip.test.tsx
 tests/composer-attachments-ui.test.tsx
 tests/composer-attachments.test.ts
 tests/composer-collapse.test.tsx
+tests/composer-deferred-attachments.test.tsx
 tests/composer-dictation.test.tsx
 tests/composer-drawer-starter-tasks.test.tsx
 tests/composer-drop-guard.test.tsx
@@ -225,6 +231,7 @@ tests/composer-dropped-attachments.test.tsx
 tests/composer-inflight-removal.test.tsx
 tests/composer-insecure-context.test.tsx
 tests/composer-mention-affordance.test.ts
+tests/composer-next-step.test.tsx
 tests/composer-paste.test.tsx
 tests/composer-queue-attachments.test.tsx
 tests/composer-rejected-files-gap.test.tsx
@@ -300,6 +307,7 @@ tests/dictation-draft.test.ts
 tests/dictation-session.test.ts
 tests/dictation-surface.test.tsx
 tests/directory-read-fallback.test.ts
+tests/directory-state.test.ts
 tests/employee-detail-merged.test.tsx
 tests/employee-permissions.test.tsx
 tests/enterprise-mcp-allowlist.test.ts
@@ -323,6 +331,7 @@ tests/github-sources-settings.test.tsx
 tests/glossary-terms.test.ts
 tests/grant-roster.test.ts
 tests/grant-store.test.ts
+tests/group-chat-next-step.test.tsx
 tests/group-chat-scroll.test.ts
 tests/group-flow-started.test.tsx
 tests/group-new-page.test.tsx
@@ -367,6 +376,8 @@ tests/m4-wiring.test.tsx
 tests/manage-paths.test.ts
 tests/mark-open-channel-read.test.tsx
 tests/markdown-chips.test.ts
+tests/market-install.test.ts
+tests/market-screen.test.tsx
 tests/memory-card-holders.test.tsx
 tests/memory-settings.test.tsx
 tests/merge-stored-messages.test.ts
@@ -380,10 +391,12 @@ tests/navigation-rail.test.ts
 tests/navigation-without-page.test.tsx
 tests/needs-you.test.tsx
 tests/new-bot-sheet.test.tsx
+tests/new-conversation-attachments.test.tsx
 tests/new-conversation-model.test.tsx
 tests/new-conversation-skill.test.tsx
 tests/new-group-at-menu.test.tsx
 tests/new-id.test.ts
+tests/next-step-preference.test.tsx
 tests/notify-prompt.test.tsx
 tests/off-screen-tool-calls.test.tsx
 tests/onboarding-computer-copy.test.tsx
@@ -396,6 +409,7 @@ tests/onboarding-sources.test.tsx
 tests/onboarding-window-buttons.test.tsx
 tests/onboarding-window-drag.test.tsx
 tests/orb-palette.test.ts
+tests/own-apps-section.test.tsx
 tests/paced-reveal-clock.test.tsx
 tests/paced-reveal-hidden.test.tsx
 tests/paced-reveal.test.ts
@@ -581,6 +595,7 @@ tests/tasks-workbench-inflight.test.tsx
 tests/tasks-workbench-mutations.test.tsx
 tests/tasks-workbench-navigation.test.tsx
 tests/team-account-description.test.ts
+tests/team-bots-publish-enter.test.tsx
 tests/team-settings.test.tsx
 tests/terminal-block.test.tsx
 tests/test-printing.test.tsx
@@ -601,6 +616,7 @@ tests/tool-result.test.ts
 tests/tool-rows.test.ts
 tests/tool-step-outcomes.test.tsx
 tests/tool-words.test.ts
+tests/tools-error.test.ts
 tests/transcript-attachments.test.tsx
 tests/transcript-follow.test.tsx
 tests/transcript-late-voice.test.tsx

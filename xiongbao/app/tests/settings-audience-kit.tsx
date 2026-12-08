@@ -256,6 +256,8 @@ const EXTRA_READS: Record<string, unknown> = {
  */
 export type StubOptions = {
   reads?: Record<string, unknown>;
+  /** 写请求的回答，按「方法 路径」查，例如 `DELETE /api/plugins/servers/x/connection`。 */
+  writes?: Record<string, () => Response>;
   seen?: string[];
 };
 
@@ -293,6 +295,8 @@ export function stubFetchFor(
       const method =
         init?.method ?? (input instanceof Request ? input.method : "GET");
       options.seen?.push(`${method.toUpperCase()} ${url.pathname}`);
+      const write = options.writes?.[`${method.toUpperCase()} ${url.pathname}`];
+      if (write) return write();
       if (
         method.toUpperCase() === "GET" &&
         options.reads &&

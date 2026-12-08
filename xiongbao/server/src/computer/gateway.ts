@@ -68,7 +68,8 @@ import {
   DEVICE_HUMAN_HAS_CONTROL,
   type DeviceTakeovers,
 } from "../devices/takeover";
-import type { ProjectRoot } from "../projects/context";
+import type { PinnedProject, ProjectRoot } from "../projects/context";
+import { pinnedProjectFor } from "../projects/pin";
 import { withUntrustedNotice } from "../untrusted-content";
 // --- end app discovery ---
 import {
@@ -354,6 +355,16 @@ export type ComputerGatewayOptions = {
       botId: string,
       machine: { tenantId: string; deviceId: string },
     ) => Promise<ProjectRoot | null>;
+    /**
+     * The project a coworker is pinned to for this run (`projects/pin.ts`, project wiki), by id, and
+     * the machine it is on. Asked instead of `resolve` while the coworker is pinned, so the action goes
+     * to the project's own machine, not the one `resolveDevice` would pick, and a re-bind during the
+     * run does not move it. Absent, a pin is not honoured here and `resolve` answers as always.
+     */
+    resolvePinned?: (
+      projectId: string,
+      botId: string,
+    ) => Promise<PinnedProject>;
   };
   /**
    * Who holds the wheel of a Bot's browser on a tenant's own machine (F2 stage 2).
@@ -2220,8 +2231,12 @@ export function createComputerGateway(
    * Only once the machine is known; a resolver that fails is left to the ordinary path, which fails
    * the same way for every other call.
    */
-  async function projectOf(seat: ComputerSeat) {
+  async function projectOf(seat: ComputerSeat): Promise<PinnedProject | null> {
     if (!options.projects || !options.resolveDevice) return null;
+    // A pinned run: the pinned project on its own machine, whatever the coworker is bound to now.
+    const pinned = pinnedProjectFor(seat.botId);
+    if (pinned && options.projects.resolvePinned)
+      return options.projects.resolvePinned(pinned, seat.botId);
     const machine = await options.resolveDevice(seat.botId).catch(() => null);
     if (!machine) return null;
     const root = await options.projects.resolve(seat.botId, machine);
@@ -2276,10 +2291,16 @@ export function createComputerGateway(
         ...(filePath !== undefined ? { filePath } : {}),
         ...(subject.command !== undefined ? { command: subject.command } : {}),
         ...(subject.signal ? { signal: subject.signal } : {}),
-        device: machine,
+        // A pinned project that is gone has no machine: refused below, and nothing is sent.
+        ...(machine ? { device: machine } : {}),
         ...(refusal ? { refusal } : {}),
       },
       () => {
+        if (!project.machine)
+          throw new ActionRefusedError(
+            project.root.reason,
+            PROJECT_UNAVAILABLE_RULE,
+          );
         if (!root.ok)
           throw new ActionRefusedError(root.reason, PROJECT_UNAVAILABLE_RULE);
         const {
@@ -2289,7 +2310,7 @@ export function createComputerGateway(
           ...rest
         } = payload as Record<string, unknown>;
         return transport.post<T>(
-          runnerAddress(machine),
+          runnerAddress(project.machine),
           seat.botId,
           route,
           {

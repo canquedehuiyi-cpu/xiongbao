@@ -583,10 +583,16 @@ export function callTrace(
     const sizes = ` [参数 ${call.args.length} 字${call.result === undefined ? "" : ` / 结果 ${call.result.length} 字`}]`;
     const line = `${String(index + 1).padStart(2, " ")}. ${call.name}${sizes} ${cut}`;
     // 被拒或被挡回的调用，行末带上结果的前 120 个字，看得出原因。
+    // 交付（deliver_task）的其余返回也总是带上前 200 个字：有的返回既没标被拒也没标挡回，要靠原文认出是哪道检查给的。
     const result = call.result ?? "";
-    return /^(Refused\.|\[refused\])/.test(result) ||
+    const flat = result.replace(/\s+/g, " ").trim();
+    if (
+      /^(Refused\.|\[refused\])/.test(result) ||
       /bounced\\?"\s*:\s*true/.test(result)
-      ? `${line} → ${result.replace(/\s+/g, " ").trim().slice(0, 120)}`
+    )
+      return `${line} → ${flat.slice(0, 120)}`;
+    return call.name === "deliver_task" && call.result !== undefined
+      ? `${line} → ${flat.slice(0, 200)}`
       : line;
   });
 }

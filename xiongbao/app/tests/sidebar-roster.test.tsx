@@ -187,6 +187,7 @@ function renderSidebar(
     selfHostBannerDismissed: true,
     skin: "xiongbao",
     proactive: "on",
+    nextStepSuggestions: true,
   });
   queryClient.setQueryData(deploymentKeys.capabilities(), {
     selfHostBanner: false,

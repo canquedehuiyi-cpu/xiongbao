@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   boolean,
   check,
+  date,
   index,
   integer,
   pgTable,
@@ -798,7 +799,7 @@ export const pluginGrants = pgTable(
     grantedBy: text("granted_by"),
     /**
      * 谁做的这条授予（X3，迁移 0197）：管理员（`admin`，NULL 也是），或员工的主人把自己的应用
-     * 给了自己的员工（`owner`）。主人做的授予在 Team Bot 上永远用提问人自己的账号，见
+     * 给了自己的员工（`owner`）。Team Bot 上不管谁做的授予，调用都用提问人自己的账号（规格 §5.2a），见
      * `team-bots/team-bots.ts` 的 `credentialActorFor`。
      */
     grantedAs: text("granted_as").$type<"admin" | "owner">(),
@@ -958,6 +959,55 @@ export const brokeredIdentities = pgTable(
     check(
       "brokered_identities_tenant_is_user_check",
       sql`${table.tenantId} = ${table.userId}`,
+    ),
+  ],
+);
+
+/**
+ * 一个人某一天通过第三方平台用了几次（迁移 0003）：`call` 是平台调用，`browse` 是浏览平台应用目录。
+ *
+ * 平台的密钥是站点一份，所以按人限量。计数存在本人租户（`tenant_id` 就是这个人），
+ * 四条 `tenant_isolation*` 策略与 {@link mcpUserCredentials} 相同，别人读不到、改不了。
+ */
+export const pluginBrokerUsage = pgTable(
+  "plugin_broker_usage",
+  {
+    tenantId: tenantId(),
+    day: date("day").notNull(),
+    kind: text("kind").$type<"call" | "browse">().notNull(),
+    count: integer("count").notNull().default(0),
+  },
+  (table) => [
+    primaryKey({
+      name: "plugin_broker_usage_pkey",
+      columns: [table.tenantId, table.day, table.kind],
+    }),
+    check(
+      "plugin_broker_usage_kind_check",
+      sql`${table.kind} IN ('call', 'browse')`,
+    ),
+  ],
+);
+
+/**
+ * 站点给每人每天的平台上限（迁移 0003）：只有一行，印记 `team`，迁移写下默认的 2000 次调用、200 次浏览。
+ * 0 表示不限。成员都能读（`team_read`），只有带能力的管理员能改（`team_write_*`），与 {@link mcpServers}
+ * 的团队行同一组策略。
+ */
+export const pluginBrokerQuota = pgTable(
+  "plugin_broker_quota",
+  {
+    tenantId: text("tenant_id").primaryKey(),
+    callsPerDay: integer("calls_per_day").notNull().default(2000),
+    browsesPerDay: integer("browses_per_day").notNull().default(200),
+    updatedBy: text("updated_by"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }),
+  },
+  (table) => [
+    check("plugin_broker_quota_team_check", sql`${table.tenantId} = 'team'`),
+    check(
+      "plugin_broker_quota_limits_check",
+      sql`${table.callsPerDay} >= 0 AND ${table.browsesPerDay} >= 0`,
     ),
   ],
 );

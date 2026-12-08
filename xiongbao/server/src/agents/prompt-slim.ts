@@ -81,6 +81,7 @@ export const DEFERRED_TOOLS: Readonly<Record<string, string>> = {
   open_pull_request: GIT,
   report_refusal: "refuse refusal decline declined record",
   update_heartbeat_checklist: "heartbeat checklist wake periodic check",
+  read_attachment: "attachment file earlier message summary ref read again",
   save_learned_skill: "skill learn save lesson reuse",
   refine_skill: "skill learn refine improve lesson",
 };
@@ -231,7 +232,7 @@ export const TOOL_BRIEFS: Readonly<
     description:
       "交付，kind：attachment（附件）、component（组件）、link（网址）、workspace_file（路径）、app（port、path 默认 /、title）、note（ref 写结论）。checks：查法。「必需：…」每项写进 title 或 checks。" +
       FILE_DELIVERY_HINT +
-      "rerun：原样写这张卡里跑过、能证明结果的核对命令，服务器会复跑；没有就在 checks 写「无法复跑：原因」。",
+      "checks、rerun 每条≤500字；rerun：原样写这张卡里跑过、证明结果的核对命令，服务器会复跑；没有则 checks 写「无法复跑：原因」。",
   },
   accept_task: {
     description:
@@ -246,7 +247,7 @@ export const TOOL_BRIEFS: Readonly<
   },
   run_subagent: {
     description:
-      "把一个独立的部分交给子代理：它看不到这段对话，只交回答案。独立的几部分在同一步里多次调用并行去做。task 写目标、范围和它需要知道的一切，answer 写要交回什么。需要批准的操作子代理会停下，交还给你。",
+      "主动派：能拆成几个独立、各要多轮查阅的部分（如分别调研几家）时，同一步各派一个。它看不到这段对话；task 写目标和要知道的一切，answer 写交回什么。需要批准的操作子代理会停下，交还给你。",
   },
   web_search: {
     description:

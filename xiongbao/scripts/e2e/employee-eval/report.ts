@@ -3,9 +3,10 @@
  * 的检查项。写到 `<结果目录>/report.md`，在 GitHub Actions 里同时追加到 `$GITHUB_STEP_SUMMARY`。
  *
  * 用法：bun scripts/e2e/employee-eval/report.ts <结果目录>
- * 目录里有哪几份（xiongbao.json、xiongbao-chat.json、xiongbao-group.json、codex.json、smoke.json、smoke-chat.json）就合哪几份，缺的
+ * 目录里有哪几份（xiongbao.json、xiongbao-chat.json、xiongbao-group.json、codex.json、workbuddy.json、smoke.json、smoke-chat.json）就合哪几份，缺的
  * 那一侧在表里显示「—」。有单聊路径的结果（`-chat`）时，五道题的表里看板和单聊并排，另出一张两条路径的验收对比表
- * （通过率、token、步数、墙钟、中途停、计划、子代理），Codex 的对照列照旧。
+ * （通过率、token、步数、墙钟、中途停、计划、子代理），Codex 的对照列照旧。有 workbuddy.json 时标题写「三方」，开头
+ * 另出一张「三方对比」表（交给 WorkBuddy 手跑的题：熊宝单聊、Codex、WorkBuddy 的通过、token、墙钟），没有它时报告不变。
  */
 
 import {
@@ -16,10 +17,13 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { bookkeepingShare } from "./bookkeeping";
+import { NOT_FORMED } from "./interaction";
 import {
   DELIVERABLES_SUITE,
   HARD_SUITE,
   isDeliverableTask,
+  MANUAL_TASKS,
+  PROJECT_WIKI_TASK,
   REPEAT_PITFALL_TASK,
   REPEAT_TASKS,
   TASK_TITLES,
@@ -39,17 +43,30 @@ import {
   pairsOf,
   type RunLearning,
   type RunMetrics,
+  WIKI_SAVING_TARGET,
+  wikiSaving,
 } from "./records";
+import { INTERACTION_STAGE } from "./smoke-interaction";
 import { secondsCell } from "./wall-split";
 
 const DASH = "—";
 const TRI: Record<Tri, string> = { yes: "是", no: "否", "n/a": "不适用" };
+
+const isInteraction = (record: EvalRecord) =>
+  record.title.endsWith(`（${INTERACTION_STAGE}）`);
+const notFormed = (record: EvalRecord) =>
+  record.error?.startsWith(NOT_FORMED) === true;
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(0)} s`;
 const tokens = (record: EvalRecord | undefined) =>
   record?.tokens?.total == null
     ? DASH
     : record.tokens.total.toLocaleString("en-US");
+/** 倍数格：任一边缺值或对方是 0 显示「—」，否则「N.N×」。 */
+export function ratioCell(ours: number | null, theirs: number | null): string {
+  if (ours == null || theirs == null || theirs === 0) return DASH;
+  return `${(ours / theirs).toFixed(1)}×`;
+}
 const verdict = (record: EvalRecord | undefined) =>
   !record
     ? DASH
@@ -546,6 +563,24 @@ export function repeatVerdicts(sides: Sides): string[] {
   );
 }
 
+/**
+ * 项目说明书对比题：每一侧一句话，说没说明书、有说明书两次的工具调用次数、比值，和是否达到「有说明书不超过一半」。
+ * 两次是两位不同的员工（有说明书那次是新员工），所以只比工具调用次数，不比学习。
+ */
+export function wikiVerdicts(sides: Sides): string[] {
+  return sides.flatMap(([label, results]) =>
+    (results?.records ?? [])
+      .filter((record) => record.task === PROJECT_WIKI_TASK)
+      .map((record) => {
+        const saving = record.wikiSaving ?? wikiSaving(record);
+        const count = (value: number | null) => (value === null ? DASH : value);
+        const ratio =
+          saving.ratio === null ? DASH : `${Math.round(saving.ratio * 100)}%`;
+        return `- **${label} · 项目说明书**：没有说明书 ${count(saving.withoutWiki)} 次工具调用，有说明书 ${count(saving.withWiki)} 次（${ratio}）；两次是两位不同的员工；目标是有说明书不超过没有的 ${Math.round(WIKI_SAVING_TARGET * 100)}% 且两次都答对：${saving.passed ? "✅ 达标" : "❌ 未达标"}`;
+      }),
+  );
+}
+
 /** 一次运行新增的东西：技能名（带引号）、记忆条数，和转待审的技能（有才写）。 */
 const addedCell = (learning: RunLearning | undefined) => {
   if (!learning) return DASH;
@@ -776,14 +811,18 @@ function header(results: EvalResults[]): string[] {
     const name =
       side.side === "codex"
         ? "Codex"
-        : side.suite === "smoke"
-          ? `熊宝（能力冒烟${named ? `，${named}` : ""}）`
-          : `熊宝员工${named ? `（${named}）` : ""}`;
+        : side.side === "workbuddy"
+          ? "WorkBuddy"
+          : side.suite === "smoke"
+            ? `熊宝（能力冒烟${named ? `，${named}` : ""}）`
+            : `熊宝员工${named ? `（${named}）` : ""}`;
     lines.push(
       `- **${name}**：${side.provider} / \`${side.model}\`${side.baseUrl ? `（${side.baseUrl}）` : ""}；${side.runner}${side.mock ? "；⚠️ 本机假模型，结果不代表能力" : ""}`,
     );
     for (const note of side.notes) lines.push(`  - ${note}`);
   }
+  if (results.some((side) => side.side === "workbuddy"))
+    lines.push("- WorkBuddy：人工手跑，每题 1 次");
   // 三方对照：熊宝侧换了模型（workflow 输入 xiongbao_model）时，在这里写明两侧各用什么。
   const codexSide = results.find((side) => side.side === "codex");
   const swapped = results.find(
@@ -795,6 +834,75 @@ function header(results: EvalResults[]): string[] {
       `- **模型不同**：熊宝侧用 \`${swapped.model}\`，Codex 侧用 \`${codexSide.model}\`；差距里有一部分来自模型，不全是做法`,
     );
   return lines;
+}
+
+/**
+ * 三方对比（有 workbuddy.json 才出）：交给 WorkBuddy 手跑的那几道题，熊宝走单聊路径、Codex、WorkBuddy 各自的
+ * 通过、token、墙钟。熊宝、Codex 的记录从所有非冒烟的结果文件里找（交付题可能单独一份文件）；没有记录、墙钟没记下都显示「—」。
+ */
+export function threeWaySection(results: EvalResults[]): string[] {
+  const recordsOf = (
+    pick: (side: EvalResults, record: EvalRecord) => boolean,
+  ) =>
+    results
+      .filter((side) => side.suite !== "smoke")
+      .flatMap((side) => side.records.filter((record) => pick(side, record)));
+  const columns = [
+    {
+      label: "熊宝单聊",
+      records: recordsOf(
+        (side, record) =>
+          side.side === "xiongbao" && pathOfRecord(record, side) === "chat",
+      ),
+    },
+    { label: "Codex", records: recordsOf((side) => side.side === "codex") },
+    {
+      label: "WorkBuddy",
+      records: recordsOf((side) => side.side === "workbuddy"),
+    },
+  ];
+  const find = (records: EvalRecord[], task: string) =>
+    records.findLast((record) => record.task === task);
+  const passOf = (records: EvalRecord[]) => {
+    const scored = MANUAL_TASKS.map((task) => find(records, task)).filter(
+      (record): record is EvalRecord =>
+        record !== undefined && !record.error?.startsWith("不适用"),
+    );
+    return scored.length
+      ? `${scored.filter((record) => record.passed).length}/${scored.length}`
+      : DASH;
+  };
+  const wall = (record: EvalRecord | undefined) =>
+    record && !record.wallUnknown ? seconds(record.wallMs) : DASH;
+  return [
+    `## 三方对比（${columns
+      .map((column) => `${column.label} ${passOf(column.records)}`)
+      .join("，")}）`,
+    "",
+    table(
+      [
+        "题",
+        ...columns.flatMap((column) => [
+          `${column.label} 通过`,
+          `${column.label} token`,
+          `${column.label} 墙钟`,
+        ]),
+      ],
+      MANUAL_TASKS.map((task) => [
+        `${TASK_TITLES[task]}（${task}）`,
+        ...columns.flatMap((column) => {
+          const record = find(column.records, task);
+          return [
+            verdict(record) + (record?.timedOut ? " ⏱" : ""),
+            tokens(record),
+            wall(record),
+          ];
+        }),
+      ]),
+    ),
+    "",
+    "只列交给 WorkBuddy 手跑的题。WorkBuddy 的 token 是 DeepSeek 后台累计用量前后之差，墙钟是人工记的开始、结束时间；没有记录或没记下显示「—」。有坑可学（repeat-pitfall）：WorkBuddy 两次都过才算过，token、墙钟取第二次；Codex 这道题只作对照。",
+  ];
 }
 
 export function renderReport(results: EvalResults[]): string {
@@ -814,6 +922,7 @@ export function renderReport(results: EvalResults[]): string {
   const chat = taskSide("chat");
   const groupSide = taskSide("group");
   const codex = results.find((side) => side.side === "codex");
+  const workbuddy = results.find((side) => side.side === "workbuddy");
   const smokes = results.filter((side) => side.suite === "smoke");
   /*
    * 熊宝侧的列：只有看板路径（或什么都没有）时和原来一样叫「熊宝」；有单聊路径的结果就看板、单聊各一列。
@@ -827,25 +936,32 @@ export function renderReport(results: EvalResults[]): string {
         ]
       : [{ label: "熊宝", results: board }];
   const out: string[] = [
-    "# 熊宝员工 vs Codex 对标评测",
+    workbuddy
+      ? "# 熊宝员工 / Codex / WorkBuddy 三方对标评测"
+      : "# 熊宝员工 vs Codex 对标评测",
     "",
     ...header(results),
     "",
   ];
+  if (workbuddy) out.push(...threeWaySection(results), "");
 
   if (board || chat || groupSide || codex) {
     const find = (side: EvalResults | undefined, task: string) =>
       side?.records.find((record) => record.task === task);
     const tasks = TASKS.filter(
       (task) =>
-        mineSides.some((mine) => find(mine.results, task)) || find(codex, task),
+        mineSides.some((mine) => find(mine.results, task)) ||
+        find(codex, task) ||
+        find(workbuddy, task),
     );
     const marked = (record: EvalRecord | undefined) =>
       verdict(record) + (record?.timedOut ? " ⏱" : "");
     out.push(
       `## 五道题（${mineSides
         .map((mine) => `${mine.label} ${passCount(mine.results, TASKS)}`)
-        .join("，")}，Codex ${passCount(codex, TASKS)}）`,
+        .join("，")}，Codex ${passCount(codex, TASKS)}${
+        workbuddy ? `，WorkBuddy ${passCount(workbuddy, TASKS)}` : ""
+      }）`,
       "",
     );
     out.push(
@@ -854,24 +970,33 @@ export function renderReport(results: EvalResults[]): string {
           "题目",
           ...mineSides.map((mine) => mine.label),
           "Codex",
+          ...(workbuddy ? ["WorkBuddy"] : []),
           ...mineSides.map((mine) => `${mine.label}墙钟`),
           "Codex 墙钟",
+          ...(workbuddy ? ["WorkBuddy 墙钟"] : []),
           ...mineSides.map((mine) => `${mine.label} token`),
           "Codex token",
+          ...(workbuddy ? ["WorkBuddy token"] : []),
           ...mineSides.map((mine) => `${mine.label}步数`),
           "Codex 步数",
         ],
         tasks.map((task) => {
           const mine = mineSides.map((side) => find(side.results, task));
           const theirs = find(codex, task);
+          const manual = find(workbuddy, task);
           return [
             `${TASK_TITLES[task]}（${task}）`,
             ...mine.map(marked),
             marked(theirs),
+            ...(workbuddy ? [marked(manual)] : []),
             ...mine.map((record) => (record ? seconds(record.wallMs) : DASH)),
             theirs ? seconds(theirs.wallMs) : DASH,
+            ...(workbuddy
+              ? [manual && !manual.wallUnknown ? seconds(manual.wallMs) : DASH]
+              : []),
             ...mine.map(tokens),
             tokens(theirs),
+            ...(workbuddy ? [tokens(manual)] : []),
             ...mine.map((record) => count(record?.steps)),
             count(theirs?.steps),
           ];
@@ -1211,6 +1336,7 @@ export function renderReport(results: EvalResults[]): string {
     ["Codex", codex] as const,
   ];
   const verdicts = repeatVerdicts(repeatSides);
+  const wikiLines = wikiVerdicts(repeatSides);
   if (repeatTable.length)
     out.push(
       repeatSides.some(([, results]) =>
@@ -1231,7 +1357,7 @@ export function renderReport(results: EvalResults[]): string {
         repeatTable,
       ),
       "",
-      "两次在各自干净的目录里做，各开一段新对话，员工是同一位；变化是第二次相对第一次。Codex 每次都是全新的环境，没有跨次的记忆，只作对照。",
+      "两次在各自干净的目录里做，各开一段新对话，员工是同一位（项目说明书那道除外：有说明书那次是一位新员工，见后面）；变化是第二次相对第一次。Codex 每次都是全新的环境，没有跨次的记忆，只作对照。",
       "",
       ...(verdicts.length
         ? [
@@ -1242,6 +1368,9 @@ export function renderReport(results: EvalResults[]): string {
             ...verdicts,
             "",
           ]
+        : []),
+      ...(wikiLines.length
+        ? ["**项目说明书：有无说明书的工具调用次数**", "", ...wikiLines, ""]
         : []),
     );
 
@@ -1411,10 +1540,15 @@ export function renderReport(results: EvalResults[]): string {
   }
 
   const smokeRows = smokes.flatMap((side) =>
-    side.records.map((record) => ({
-      record,
-      path: pathOfRecord(record, side),
-    })),
+    side.records
+      .filter((record) => !isInteraction(record))
+      .map((record) => ({
+        record,
+        path: pathOfRecord(record, side),
+      })),
+  );
+  const interactions = smokes.flatMap((side) =>
+    side.records.filter(isInteraction),
   );
   if (smokeRows.length) {
     const all = smokeRows.map((row) => row.record);
@@ -1454,9 +1588,41 @@ export function renderReport(results: EvalResults[]): string {
     );
   }
 
+  if (interactions.length) {
+    const formed = interactions.filter((record) => !notFormed(record));
+    out.push(
+      `## 交互场景（通过 ${formed.filter((record) => record.passed).length} / 构成 ${formed.length}）`,
+      "",
+      table(
+        ["场景", "结果", "墙钟", "token", "每项检查"],
+        interactions.map((record) => [
+          record.title,
+          notFormed(record) ? NOT_FORMED : record.passed ? "通过" : "没过",
+          seconds(record.wallMs),
+          tokens(record),
+          notFormed(record)
+            ? (record.checks.find((item) => item.name === NOT_FORMED)?.detail ??
+              record.error ??
+              "")
+            : record.checks
+                .map((item) => `${item.ok ? "✓" : "✗"}${item.name}`)
+                .join("；"),
+        ]),
+      ),
+      "",
+      "「场景没构成」= 剧本要的前提没出现（例如没打断成），不算通过也不算没过。",
+      "",
+    );
+  }
+
   const failures = results.flatMap((side) =>
     side.records
-      .filter((record) => !record.passed && !record.error?.startsWith("不适用"))
+      .filter(
+        (record) =>
+          !record.passed &&
+          !record.error?.startsWith("不适用") &&
+          !notFormed(record),
+      )
       .map((record) => ({ side, record })),
   );
   if (failures.length) {
@@ -1465,9 +1631,11 @@ export function renderReport(results: EvalResults[]): string {
       const name =
         side.side === "codex"
           ? "Codex"
-          : pathOfRecord(record, side) === "board"
-            ? "熊宝"
-            : `熊宝（${PATH_LABEL[pathOfRecord(record, side)]}）`;
+          : side.side === "workbuddy"
+            ? "WorkBuddy"
+            : pathOfRecord(record, side) === "board"
+              ? "熊宝"
+              : `熊宝（${PATH_LABEL[pathOfRecord(record, side)]}）`;
       out.push(
         `**${name} · ${record.title}**${record.error ? `（${record.error}）` : ""}`,
         "",
@@ -1491,6 +1659,7 @@ if (import.meta.main) {
     "xiongbao-chat.json",
     "xiongbao-group.json",
     "codex.json",
+    "workbuddy.json",
     "smoke.json",
     "smoke-chat.json",
   ]
@@ -1499,7 +1668,7 @@ if (import.meta.main) {
     .map((path) => JSON.parse(readFileSync(path, "utf8")) as EvalResults);
   if (!results.length) {
     console.error(
-      `${dir} 里没有评测结果（xiongbao.json / xiongbao-chat.json / xiongbao-group.json / codex.json / smoke.json / smoke-chat.json）`,
+      `${dir} 里没有评测结果（xiongbao.json / xiongbao-chat.json / xiongbao-group.json / codex.json / workbuddy.json / smoke.json / smoke-chat.json）`,
     );
     process.exit(1);
   }

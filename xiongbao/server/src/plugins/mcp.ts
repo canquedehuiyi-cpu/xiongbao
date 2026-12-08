@@ -11,6 +11,7 @@ import {
   withoutSecrets,
   withoutSecretsDeep,
 } from "./catalogue";
+import { appAddressRefusal } from "./outbound-refusal";
 import { transientFailure } from "./transient";
 
 /**
@@ -532,6 +533,10 @@ async function withClient<T>(
     // sentence rather than a stack. Every spelling of the credential is taken out first: this
     // message is written into `last_error`, an audit row and a model's context, and a transport
     // error that quotes the URL it dialled would otherwise quote a key placed in it.
+    // 外发检查挡下的请求说应用的话，不转述检查写给模型接口的原话（见 `./outbound-refusal`）。不重试：
+    // 地址不会过一会儿就不在内网了。
+    const refused = appAddressRefusal(error);
+    if (refused) throw new McpServerError(refused, false);
     throw new McpServerError(
       withoutSecrets(vendorFailure(error, dial.secrets), dial.secrets),
       transientFailure(error),

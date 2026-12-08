@@ -9,6 +9,7 @@ import { loadConfig } from "../src/config";
 import { mountCopilotRuntime, type RegisteredAgent } from "../src/copilot";
 import { createDatabase } from "../src/db/client";
 import { threadRunEvents, threadRuns, threads } from "../src/db/schema";
+import { PROJECT_WIKI_THREAD_PREFIX } from "../src/project-wiki/turn-scope";
 import { serverTurnScope } from "../src/routines/run-turn";
 import { replyTextOf } from "../src/tasks/delivery";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
@@ -275,8 +276,11 @@ class QuickAgent extends AbstractAgent {
   }
 }
 
-async function runDirect(wrap: <T>(body: () => T) => T) {
-  const threadId = `thread-${randomUUID()}`;
+/** Start one turn of `QuickAgent` on a new thread, inside `wrap`, and wait for it to finish. */
+async function startDirect(
+  wrap: <T>(body: () => T) => T,
+  threadId = `thread-${randomUUID()}`,
+) {
   started.push(threadId);
   const agent = new QuickAgent({ agentId: BOT });
   const input: RunAgentInput = {
@@ -303,6 +307,11 @@ async function runDirect(wrap: <T>(body: () => T) => T) {
         }),
     ),
   );
+  return input.runId;
+}
+
+async function runDirect(wrap: <T>(body: () => T) => T) {
+  await startDirect(wrap);
   await until(() => seen.length === 1);
   return seen[0]?.turn.kind;
 }
@@ -343,4 +352,23 @@ test("a nested turn started from inside a person's chat request is a task: the h
   }
   // And the chat's own run, inside the same kind of request, is still a chat.
   expect(await runDirect((body) => asPersonChat(body))).toBe("chat");
+});
+
+// 项目说明书的一轮（线程 `project-wiki-<jobId>`）读的是项目的代码，不是这个人的事：复盘、记忆都不看它。
+test("a project wiki round's turn is not told to the observers", async () => {
+  let runId = "";
+  const lines = await logged(async () => {
+    runId = await startDirect(
+      (body) => body(),
+      `${PROJECT_WIKI_THREAD_PREFIX}${randomUUID()}`,
+    );
+    await Bun.sleep(100);
+  });
+  // The turn did end on its own, as any other turn would have been told.
+  expect(
+    lines.some((line) => line.type === "turn-ended" && line.runId === runId),
+  ).toBe(true);
+  expect(seen).toHaveLength(0);
+  // The same turn on an ordinary thread is told.
+  expect(await runDirect((body) => body())).toBe("task");
 });

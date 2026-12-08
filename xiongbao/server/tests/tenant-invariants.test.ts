@@ -242,7 +242,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // Recorder connection.
   // The three `runAsTenant("platform")` are that translator and, from main, the boot refresh of
   // XiongBao's own apps' saved tools (`refreshOwnListings`) and the broker relist rounds
-  // (`relistOutdatedBrokeredApps`), described above.
+  // (`relistOutdatedBrokeredApps`), described above. The boot refresh's frame also starts, once, the
+  // return of members' published Team Bots (`returnMembersTeamBots`, 规格 §5.2a): it reads there
+  // which Bots are published and by whom, and returns each in its owner's own frame. No new door.
   // M5: one `asPlatform` is `adminRead`, the reads behind admin drafting
   // routes (audit questions, what-if, grant decisions), taken only while the capability is held.
   "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 10 },

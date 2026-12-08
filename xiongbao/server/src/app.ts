@@ -41,6 +41,7 @@ import { createApprovalRuleDraftRoutes } from "./approvals/rule-translate";
 import type { RuleVocabulary } from "./approvals/rule-vocabulary";
 import type { ApprovalService } from "./approvals/service";
 import {
+  AUDIT_EXPORT_MAX_ROWS,
   type AuditEvent,
   type AuditEventType,
   type AuditInitiator,
@@ -50,6 +51,7 @@ import {
   auditEventsToCsv,
   auditQueryFromUrl,
   DEPLOYMENT_INITIATOR,
+  NARROWED_EXPORT,
   readAuditExportRows,
   recordAuditEvent,
   recordPersonAuditEvent,
@@ -1307,6 +1309,78 @@ export function createApp(
       }
     },
   );
+  /*
+   * An export the Audit page wrote itself, recorded before it hands over the file. Its search box and
+   * filter buttons narrow only the rows already loaded, so a narrowed table is written in the browser
+   * from the rows it draws (v0.2.21 acceptance case 16); taking those rows out is still taking the
+   * trail out, and lands on the trail as `audit.exported` like the server's own file does, with the
+   * view's filters and what narrowed it. The page downloads nothing unless this answers.
+   */
+  app.post(
+    "/api/admin/audit-events/exports",
+    requireUser,
+    adminCapability,
+    async (context) => {
+      const denied = requireAdmin(context);
+      if (denied) return denied;
+      if (!adminScope) {
+        return context.json(
+          { error: "Administrator access is not configured." },
+          503,
+        );
+      }
+      const withoutCapability = capabilityMissing(context);
+      if (withoutCapability) return withoutCapability;
+      const parsed = NARROWED_EXPORT.safeParse(
+        await context.req.json().catch(() => null),
+      );
+      if (!parsed.success) {
+        return context.json(
+          {
+            error: `Send { view, rows } with rows a whole number from 0 to ${AUDIT_EXPORT_MAX_ROWS}.`,
+          },
+          400,
+        );
+      }
+      const { view, rows, search, facets } = parsed.data;
+      try {
+        // The table's paging is not part of what was taken out, as on the server's own export.
+        const params = new URLSearchParams(
+          view.startsWith("?") ? view.slice(1) : view,
+        );
+        for (const paging of ["cursor", "limit", "format"])
+          params.delete(paging);
+        const {
+          cursor: _cursor,
+          limit: _limit,
+          ...filters
+        } = auditQueryFromUrl(new URL(`http://audit.local/?${params}`));
+        if (auditStore) {
+          await recordAuditEvent(auditStore, {
+            eventType: "audit.exported",
+            targetType: "audit_trail",
+            actorUserId: context.var.actor.id,
+            payload: {
+              format: "csv",
+              rows,
+              truncated: false,
+              filters,
+              narrowed: {
+                ...(search?.trim() ? { search: search.trim() } : {}),
+                ...(facets && Object.keys(facets).length ? { facets } : {}),
+              },
+            },
+          });
+        }
+        return context.body(null, 204);
+      } catch (error) {
+        if (error instanceof AuditQueryError) {
+          return context.json({ error: error.message }, 400);
+        }
+        throw error;
+      }
+    },
+  );
   if (coworker?.auditQuestions)
     app.route(
       "/api/admin/audit-events",
@@ -2555,24 +2629,25 @@ export function createApp(
            * spent on a call that was never going to go out.
            */
           const teamBots = coworker?.teamBots;
+          // 动作名太长时框架员工带回来的是截短过的名字（`toolNameFor`）：问授予之前先换回真正的动作。
+          // `callTool` 自己进门也会换一次，所以只有要问授予的这一支才需要在这里换。
+          const asksOwnersConsent =
+            teamBots !== undefined && verdict.botTenant !== undefined;
+          const ref = asksOwnersConsent
+            ? await pluginStore.canonicalToolRef(parsedCall.value.ref)
+            : parsedCall.value.ref;
           const credentialActorId =
             teamBots &&
-            verdict.botTenant !== undefined &&
-            (
-              await pluginStore.decide(
-                "mcp",
-                parsedCall.value.ref,
-                verdict.botId,
-              )
-            ).allowed
+            asksOwnersConsent &&
+            (await pluginStore.decide("mcp", ref, verdict.botId)).allowed
               ? await teamBots.credentialActorFor(
                   verdict.actorId,
                   verdict.botId,
-                )(parsedCall.value.ref)
+                )(ref)
               : verdict.actorId;
 
           const result = await pluginStore.callTool({
-            ref: parsedCall.value.ref,
+            ref,
             args: parsedCall.value.args,
             botId: verdict.botId,
             // From the assertion, never the body: this is the name the audit row will carry.

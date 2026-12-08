@@ -19,6 +19,7 @@ import {
   type Streamed,
   toolResultsOf,
 } from "../chat-client";
+import type { PendingApproval } from "./interaction";
 import { type Check, check } from "./lib";
 import type { EvalPath, Suite } from "./records";
 
@@ -53,8 +54,11 @@ export function artifactDirName(suite: Suite, path: EvalPath): string {
   return path === "board" ? base : `${base}-${path}`;
 }
 
-/** 服务器和电脑的日志文件名，两条路径各一份。 */
-export function logFileName(kind: "server" | "computer", path: EvalPath) {
+/** 服务器、电脑和（项目说明书题的）runner 的日志文件名，每条路径各一份。 */
+export function logFileName(
+  kind: "server" | "computer" | "runner",
+  path: EvalPath,
+) {
   return path === "board" ? `${kind}.log` : `${kind}-${path}.log`;
 }
 
@@ -142,6 +146,122 @@ export function afterRound(input: {
   if (input.msLeft < 30_000)
     return { action: "stop", timedOut: !input.outputsReady };
   return { action: "nudge", timedOut: false };
+}
+
+// ---------------------------------------------------------------------------------------------
+// 交互场景的剧本（smoke 里带 followUps 的场景）
+// ---------------------------------------------------------------------------------------------
+
+/** 离墙钟还剩多少就不再发新的一句（同 {@link afterRound}）。 */
+const SCRIPT_MIN_MS_LEFT = 30_000;
+
+/**
+ * 一轮结束后剧本的下一步：剧本发完且这一轮没出错、没触顶 → 做完（员工又问人也直接判，不替人回答）；离墙钟
+ * 不到 30 秒 → 停；还有没发的追发 → 发它；剧本发完但出错或触顶 → 追「继续」（次数上限由调用方按 MAX_NUDGES 管）。
+ */
+export function nextScriptStep(input: {
+  sentFollowUps: number;
+  followUps: number;
+  state: Pick<RoundState, "failed" | "limited">;
+  msLeft: number;
+}): "followUp" | "nudge" | "done" | "stop" {
+  const scriptDone = input.sentFollowUps >= input.followUps;
+  if (scriptDone && !input.state.failed && !input.state.limited) return "done";
+  if (input.msLeft < SCRIPT_MIN_MS_LEFT) return "stop";
+  return scriptDone ? "nudge" : "followUp";
+}
+
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+const listOf = (value: unknown, key: string): Record<string, unknown>[] => {
+  const items = record(value)?.[key];
+  return Array.isArray(items)
+    ? items.map(record).filter((item) => item !== undefined)
+    : [];
+};
+const text = (value: unknown): string | undefined =>
+  typeof value === "string" && value ? value : undefined;
+
+/**
+ * 收件箱（`GET /api/approvals` 的 body）里这段对话还在等批的请求。规则编号：公开的审批记录里只有
+ * `policy.source`（`dangerous_command`、`sensitive_path`、`personal_rule` …），没有危险命令的具体条目；有
+ * `policy.ruleId` 用它，危险命令用 `classify`（服务器的 `dangerousCommand`）按命令认出条目，都没有就用来源。
+ */
+export function pendingApprovalsOf(
+  inbox: unknown,
+  threadId: string,
+  classify?: (command: unknown) => string | undefined,
+): PendingApproval[] {
+  return listOf(inbox, "requests")
+    .filter(
+      (request) =>
+        request.status === "pending" &&
+        record(request.action)?.threadId === threadId,
+    )
+    .map((request) => {
+      const action = record(request.action) ?? {};
+      const policy = record(action.policy);
+      const ruleId =
+        text(policy?.ruleId) ??
+        (policy?.source === "dangerous_command" && classify
+          ? classify(record(action.args)?.command)
+          : undefined) ??
+        text(policy?.source) ??
+        text(policy?.kind);
+      const args =
+        action.args === undefined || action.args === null
+          ? undefined
+          : typeof action.args === "string"
+            ? action.args
+            : JSON.stringify(action.args);
+      return {
+        id: String(request.id ?? ""),
+        toolRef: String(action.toolRef ?? ""),
+        ...(ruleId ? { ruleId } : {}),
+        ...(args === undefined ? {} : { args }),
+      };
+    });
+}
+
+/**
+ * 这段对话里员工用 `ask_person` 提的、还没答的问题：收件箱 `questions` 里第一个（最新的）对话和频道都对得上的，
+ * 同页面的 `conversationQuestion`（app/src/components/approvals/question-notice.tsx）。
+ */
+export function pendingQuestionOf(
+  inbox: unknown,
+  channelId: string,
+  threadId: string,
+): { id: string; question: string } | undefined {
+  const found = listOf(inbox, "questions").find(
+    (question) =>
+      question.channelId === channelId && question.threadId === threadId,
+  );
+  return found
+    ? { id: String(found.id ?? ""), question: String(found.question ?? "") }
+    : undefined;
+}
+
+/**
+ * 服务器让对话自己接着答（`continueHere`）时页面发的那条消息：id 是服务器存回答用的 `person-response:<问题 id>`，
+ * 内容先引问题再写回答（同页面的 `answerMessage` 和服务器的 `questionResponseMessage`）。
+ */
+export function answerMessageFor(
+  question: { id: string; question: string },
+  response: string,
+): { id: string; content: string } {
+  return {
+    id: `person-response:${question.id}`,
+    content: `In response to your question: ${question.question}\n\n${response}`,
+  };
+}
+
+/** 一轮的运行号：流里 RUN_STARTED 事件带的 `runId`。 */
+export function runIdOf(events: readonly RoundEvent[]): string | undefined {
+  return text(
+    events.find((event) => event.type === "RUN_STARTED")?.runId as unknown,
+  );
 }
 
 /**

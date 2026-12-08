@@ -2,7 +2,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
 import { envName } from "../../../shared/env-name";
-import type { BotAccessCheck } from "../agents/profile-policy";
+import { type BotAccessCheck, canManageAgent } from "../agents/profile-policy";
 import type { AdminScope } from "../auth/admin-scope";
 import type { AppVariables } from "../auth/guards";
 import { requireAdmin } from "../auth/guards";
@@ -51,6 +51,10 @@ import {
   type SchemeKind,
   schemeKind,
 } from "./broker";
+import {
+  BrokerQuotaExhaustedError,
+  BrokerQuotaWriteRefusedError,
+} from "./broker-quota";
 import { CATALOGUE, type CatalogueEntry, catalogueEntry } from "./catalogue";
 import { vendorSentence } from "./composio";
 import {
@@ -64,6 +68,7 @@ import {
   withDeploymentClients,
 } from "./deployment-clients";
 import { fieldsForPerson, keyGuideFor } from "./key-guides";
+import { mountMarketRoutes } from "./market-routes";
 import {
   authorizationUrlFor,
   type ConnectOrigin,
@@ -75,7 +80,14 @@ import {
   redirectUriFor,
   sealConnectState,
 } from "./oauth";
-import { approveOwnersSharedUse } from "./owner-grants";
+import {
+  approveOwnersSharedUse,
+  OWNER_APPS_OFF,
+  ownerAppsAllowed,
+  ownerGrantRefusal,
+  PUBLISHED_BOT_PRESETS_ONLY,
+  SHARED_PRESET_ADMIN_ONLY,
+} from "./owner-grants";
 import {
   ALWAYS_ON_REFUSAL,
   alwaysOnHere,
@@ -83,9 +95,12 @@ import {
 } from "./personal-defaults";
 import { type AccountRef, anotherArcadeAccount } from "./shared-accounts";
 import {
+  admits,
   asSharedUseApproval,
+  covers,
   exposureOf,
   type SharedUseApproval,
+  unionOf,
 } from "./shared-use";
 import {
   mountEmptySharedUseReads,
@@ -111,7 +126,10 @@ import {
   type PluginKind,
   PluginRefusedError,
   type PluginStore,
+  PresetExistsError,
   type ServerAddress,
+  ServerNotFoundError,
+  type ServerTarget,
 } from "./store";
 import { withVendorDeadline } from "./vendor-deadline";
 
@@ -562,8 +580,10 @@ export function createPluginRoutes(
         ...(server.sharedAccount && decisionRefusal(context) !== null
           ? { sharedAccount: { ...server.sharedAccount, connectedBy: null } }
           : {}),
-        // 和连接路由同一个判断：持有能力的管理员。会话里还写着 admin、角色已被收回的人按成员答。
+        // 和连接路由同一个判断：持有能力的管理员。会话里还写着 admin、角色已被收回的人按成员答。看的人自己
+        // 添加的应用固定用他自己的账号（Task 5 的 `appAccountOf`），他自己连。
         canConnect:
+          server.mine ||
           decisionRefusal(context) === null ||
           (!server.adminConnectOnly && server.accountMode !== "shared"),
       })),
@@ -588,16 +608,71 @@ export function createPluginRoutes(
     }),
   );
 
+  /**
+   * 添加应用时加到哪里（规格 §5.3）：请求体说 `"preset"` 才是站点预置，只给管理员；不说或说 `"own"` 是加给
+   * 自己。路由总是明说，不用 store 的默认（那个默认是给不经过这里的内部调用的）。
+   *
+   * 个人版不说时照旧是预置：个人版唯一的用户是管理员，一直写团队行，行为不变。
+   *
+   * 这里只看会话角色：会话还写着管理员、能力已经没了的人说 `"preset"`，由 store 在写之前拒绝
+   * （{@link serverWriteRefusal}）。
+   */
+  const addTarget = (
+    context: Context<{ Variables: AppVariables }>,
+    raw: unknown,
+  ): ServerTarget | Response => {
+    if (raw === undefined)
+      return currentEdition() === "personal" ? "preset" : "own";
+    if (raw === "own") return "own";
+    if (raw !== "preset")
+      return context.json(
+        { error: "添加到哪里只能是 own（我的应用）或 preset（站点预置）。" },
+        400,
+      );
+    if (context.var.actor?.role !== "admin")
+      return context.json({ error: PRESET_ADMIN_ONLY }, 403);
+    return "preset";
+  };
+
+  /**
+   * 加给自己之前：管理员对这个人关掉了 `ownerApps`（「自己添加、自己装」的总开关，规格 §5.2）就 403。站点预置
+   * 是管理员的事，不归这个开关管。
+   */
+  const ownAppsOff = async (
+    context: Context<{ Variables: AppVariables }>,
+    target: ServerTarget,
+  ): Promise<Response | undefined> =>
+    target === "own" && !(await ownerAppsAllowed(context.var.actor.id))
+      ? context.json({ error: OWNER_APPS_OFF }, 403)
+      : undefined;
+
+  /**
+   * store 说调用人不能写这一行（团队行，或者要加成站点预置）时答的 403。会话里是管理员的，是能力没能确认；
+   * 成员是动了站点预置。
+   */
+  const serverWriteRefusal = (context: Context<{ Variables: AppVariables }>) =>
+    context.json(
+      {
+        error:
+          context.var.actor?.role === "admin"
+            ? CAPABILITY_UNCONFIRMED
+            : PRESET_WRITE_ADMIN_ONLY,
+      },
+      403,
+    );
+
   /** Add a curated server. The URL comes from the catalogue, never from the request. */
   routes.post("/servers", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       key?: unknown;
       instanceHost?: unknown;
       credentialId?: unknown;
+      target?: unknown;
     } | null;
+    const target = addTarget(context, body?.target);
+    if (target instanceof Response) return target;
+    const off = await ownAppsOff(context, target);
+    if (off) return off;
     const key = typeof body?.key === "string" ? body.key.trim() : "";
     if (!key) {
       return context.json({ error: "A catalogue key is required." }, 400);
@@ -636,12 +711,15 @@ export function createPluginRoutes(
             ? body.credentialId.trim()
             : undefined,
         by: actorEmail(context),
+        target,
       });
       return context.json({ server });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 要写站点预置，调用人却不是带能力的管理员：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
+      // 这个条目已经是站点预置：不是送来的东西写错了，而是已经有了，所以 409 和那句原话。
+      if (error instanceof PresetExistsError)
+        return context.json({ error: error.message }, 409);
       // A refused credential is the administrator's mistake to correct, so it comes back as a
       // refusal with its reason rather than as a 500 the way an unmapped throw would.
       if (
@@ -679,16 +757,18 @@ export function createPluginRoutes(
    * anything that reads either.
    */
   routes.post("/servers/custom", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       id?: unknown;
       title?: unknown;
       url?: unknown;
       credentialId?: unknown;
       entraScope?: unknown;
+      target?: unknown;
     } | null;
+    const target = addTarget(context, body?.target);
+    if (target instanceof Response) return target;
+    const off = await ownAppsOff(context, target);
+    if (off) return off;
     if (
       typeof body?.id !== "string" ||
       !body.id.trim() ||
@@ -748,12 +828,14 @@ export function createPluginRoutes(
               : undefined,
         by: actorEmail(context),
         actorId: context.var.actor.id,
+        target,
       });
       return context.json({ server });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 同上：要写站点预置，调用人却不是带能力的管理员。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
+      if (error instanceof PresetExistsError)
+        return context.json({ error: error.message }, 409);
       if (
         error instanceof CustomServerRefusedError ||
         error instanceof CatalogueEntryUnknownError
@@ -778,14 +860,11 @@ export function createPluginRoutes(
    * `replaceServerToken`. Nothing else about the server is taken from the request.
    */
   routes.post("/servers/:id/token", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       token?: unknown;
     } | null;
     if (typeof body?.token !== "string" || !body.token.trim()) {
-      return context.json({ error: "A token is required." }, 400);
+      return context.json({ error: "请填写访问令牌。" }, 400);
     }
 
     try {
@@ -796,9 +875,11 @@ export function createPluginRoutes(
       });
       return context.json({ server });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (
         error instanceof CatalogueEntryUnknownError ||
         error instanceof CustomServerRefusedError
@@ -818,13 +899,10 @@ export function createPluginRoutes(
    *
    * Its own endpoint rather than a field on `POST /servers`, because it is a separate act with a
    * separate lifetime: a client is rotated without the server being re-added, and re-adding a server
-   * should not require re-typing a client. An administrator's, like everything else that decides what
-   * a Bot can reach.
+   * should not require re-typing a client. A team row's is an administrator's, like everything else
+   * that decides what a Bot can reach; a row of one's own is its owner's (规格 §5.3).
    */
   routes.post("/servers/:id/oauth-client", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const body = (await context.req.json().catch(() => null)) as {
       clientId?: unknown;
       clientSecret?: unknown;
@@ -857,9 +935,11 @@ export function createPluginRoutes(
       });
       return context.json({ ok: true });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (
         error instanceof CatalogueEntryUnknownError ||
         error instanceof CustomServerRefusedError
@@ -897,7 +977,9 @@ export function createPluginRoutes(
    * THE SHELF FIRST, THEN THE BROKER, which is the order the enable route below pins and for its
    * reason: a contradiction between two of this deployment's columns is not Composio being down,
    * and answering it through the broker mapping would send an operator to check a key that is
-   * fine. This route is `requireAdmin`, which is what makes showing that sentence here safe.
+   * fine. Showing that sentence here is safe because the store asks who may write the row before
+   * anything else (`requireRowWriter`): a team row's faults reach only an administrator holding the
+   * capability, and a member only ever meets the faults of a row of their own.
    *
    * AND THE GENERIC SENTENCE BLAMES NEITHER SIDE. Half of what this call path does is local — the
    * vault revokes, the trail writes, the deletes — and half of it is the broker, so a failure that
@@ -907,9 +989,6 @@ export function createPluginRoutes(
    * for, so a second press asks only for what is left.
    */
   routes.delete("/servers/:id", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     const serverId = context.req.param("id");
     // 个人版的 Routines 一直开着（见 `./personal-defaults`）；团队版里它和别的应用一样可以关。
     if (alwaysOnHere(serverId))
@@ -917,9 +996,11 @@ export function createPluginRoutes(
     try {
       await store.removeServer(serverId, actorEmail(context));
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (isDeploymentFault(error)) {
         return context.json({ error: deploymentFaultSentence(error) }, 409);
       }
@@ -964,13 +1045,12 @@ export function createPluginRoutes(
 
   /** Ask a server what it offers now. Reported rather than thrown, so the page can say what broke. */
   routes.post("/servers/:id/refresh", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     try {
       const result = await store.refreshTools(
         context.req.param("id"),
         context.var.actor.id,
+        // 本人经平台加的应用，刷新一次扣一次浏览次数（规格 §5.5）。
+        { countsAsBrowse: true },
       );
       const servers = await store.listServers();
       return context.json({
@@ -978,9 +1058,14 @@ export function createPluginRoutes(
         server: servers.find((server) => server.id === context.req.param("id")),
       });
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 读不到：不存在，或者是别人的。两种一样答（规格 §5.3）。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
+      // 今天的浏览次数用完了：平台没被问（规格 §5.5）。
+      if (error instanceof BrokerQuotaExhaustedError)
+        return context.json({ error: error.message }, 429);
+      // 团队行只有带能力的管理员能写：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
       if (error instanceof CatalogueEntryUnknownError) {
         return context.json({ error: error.message }, 404);
       }
@@ -998,8 +1083,10 @@ export function createPluginRoutes(
        * which the admin page reads as "That did not work", the fallback it uses when a response
        * carries no message. So the one refusal that names exactly which row is wrong and how to
        * correct it was the one an operator could not see, while the same sentence WAS reaching a
-       * model on the tool-call path. This route is `requireAdmin`, which is what makes showing it
-       * here safe and showing it anywhere else not.
+       * model on the tool-call path. The store asks who may write the row before it resolves it
+       * (`requireRowWriter`), which is what makes showing it here safe and showing it anywhere else
+       * not: a team row's sentence reaches only an administrator holding the capability, and a member
+       * only ever sees the sentence about a row of their own.
        *
        * 409 rather than 500: nothing broke, and nothing about the request was malformed. Two rows
        * of ours disagree, and the request cannot be answered until one of them changes — which is
@@ -1038,6 +1125,7 @@ export function createPluginRoutes(
   /** What the client routes answer an administrator whose request holds no capability (M-2). */
   const CLIENTS_NEED_CAPABILITY =
     "保存、查看或删除部署自己的应用客户端，需要以管理员身份在管理页面操作。";
+  const QUOTA_NOT_COUNTS = "每天的次数要填 0 或更大的整数，0 表示不限。";
   const BAD_CLIENT_SLUG = `应用名只能包含字母、数字、下划线和连字符，最长 ${DEPLOYMENT_CLIENT_SLUG_MAX} 个字符。`;
 
   /**
@@ -1145,6 +1233,41 @@ export function createPluginRoutes(
   });
 
   /**
+   * 站点给每人每天的平台额度（规格 §5.5）。所有登录的人都读得到（界面上要写「今天最多……」）；只有带能力的
+   * 管理员改，数要是非负整数，0 表示不限。
+   */
+  routes.get("/quota", capable, async (context) =>
+    context.json(await store.brokerQuota.settings()),
+  );
+  routes.put("/quota", capable, async (context) => {
+    const forbidden = requireAdmin(context) ?? staleAdminRefusal(context);
+    if (forbidden) return forbidden;
+    const body = (await context.req.json().catch(() => null)) as {
+      callsPerDay?: unknown;
+      browsesPerDay?: unknown;
+    } | null;
+    const { callsPerDay, browsesPerDay } = body ?? {};
+    const wholeCount = (value: unknown): value is number =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    if (!wholeCount(callsPerDay) || !wholeCount(browsesPerDay)) {
+      return context.json({ error: QUOTA_NOT_COUNTS }, 400);
+    }
+    try {
+      await store.brokerQuota.update({
+        callsPerDay,
+        browsesPerDay,
+        by: actorEmail(context),
+      });
+    } catch (error) {
+      if (error instanceof BrokerQuotaWriteRefusedError) {
+        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      }
+      throw error;
+    }
+    return context.json({ callsPerDay, browsesPerDay });
+  });
+
+  /**
    * The broker's catalogue, as an administrator chooses an app out of it.
    *
    * THE SEARCH IS OURS, AND HAS TO BE. `@composio/core`'s toolkit listing forwards category,
@@ -1169,18 +1292,23 @@ export function createPluginRoutes(
    */
   routes.get("/composio/apps", capable, async (context) => {
     /*
-     * INSIDE THE HANDLER, and the response returned. `requireAdmin` is a function that answers a
-     * response, not Hono middleware: put in the middleware position it typechecks against Hono's
-     * variadic signature, runs, and gates nothing at all, because nobody reads what it returned.
+     * 每个登录的人都能浏览（规格 §5.3）：从这里加的是他自己的应用。目录是用站点的平台密钥问来的，每人每天
+     * 浏览几次另有额度。
      */
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     if (!composio) {
       return context.json(
         { error: new BrokerUnconfiguredError().message },
         503,
       );
+    }
+
+    // 每人每天浏览目录的次数有上限（规格 §5.5）：列目录之前先扣，超了就不问平台。个人版不限。
+    if (currentEdition() !== "personal") {
+      const taken = await store.brokerQuota.take(
+        context.var.actor.id,
+        "browse",
+      );
+      if (!taken.ok) return context.json({ error: taken.message }, 429);
     }
 
     let directory: BrokerApp[];
@@ -1285,9 +1413,6 @@ export function createPluginRoutes(
    * name for it.
    */
   routes.post("/composio/apps", capable, async (context) => {
-    const forbidden = requireAdmin(context);
-    if (forbidden) return forbidden;
-
     if (!composio) {
       return context.json(
         { error: new BrokerUnconfiguredError().message },
@@ -1297,7 +1422,16 @@ export function createPluginRoutes(
 
     const body = (await context.req.json().catch(() => null)) as {
       slug?: unknown;
+      target?: unknown;
     } | null;
+    /*
+     * 加到哪里、能不能加给自己，和另外两条添加路由同一个判断（规格 §5.3a）：不说就是加给自己，说 `preset` 只给
+     * 管理员；`ownerApps` 关掉的人加不了自己的。在读平台目录之前答，被拒绝的请求连厂商都不问。
+     */
+    const target = addTarget(context, body?.target);
+    if (target instanceof Response) return target;
+    const off = await ownAppsOff(context, target);
+    if (off) return off;
     /*
      * ASKED WITH `typeof` RATHER THAN OFF THE ANNOTATION, which is the same hazard the skill routes
      * below spell out twice (`:2064`, and again at the grant route): the body is JSON, so the type
@@ -1333,8 +1467,8 @@ export function createPluginRoutes(
       return context.json(
         {
           error: slug
-            ? `${slug} is not an app Composio lists for this deployment.`
-            : "An app is required.",
+            ? `第三方平台的应用目录里没有「${slug}」。`
+            : "请先选一个应用。",
         },
         400,
       );
@@ -1380,12 +1514,18 @@ export function createPluginRoutes(
         // second derivation is a second answer, which is the one thing `BrokerConnection` exists to
         // prevent. It decides what config the store creates at the vendor, and what the row records.
         connection: app.connection,
+        target,
       });
       return context.json({ server }, 201);
     } catch (error) {
-      // 这次请求没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
-      if (isServerWriteRefusal(error))
-        return context.json({ error: CAPABILITY_UNCONFIRMED }, 403);
+      // 要加成站点预置，这次请求却没有管理员能力：store 在动手之前就拒绝了。是「谁在问」的拒绝，所以答 403。
+      if (isServerWriteRefusal(error)) return serverWriteRefusal(context);
+      // 第一次加自己的平台应用要问平台，今天的浏览次数用完了：平台没被问（规格 §5.5）。
+      if (error instanceof BrokerQuotaExhaustedError)
+        return context.json({ error: error.message }, 429);
+      // 这个应用已经是站点预置：不是送来的东西写错了，而是已经有了，所以 409 和那句原话。
+      if (error instanceof PresetExistsError)
+        return context.json({ error: error.message }, 409);
       // The same mapping the add routes above make, for the same reason: a refusal an
       // administrator can correct comes back as itself rather than as a 500.
       if (
@@ -1727,7 +1867,7 @@ export function createPluginRoutes(
        * 身份，不是谁的会话；一个应用只有一个团队账号，已连接就先断开。和下面一样，路由里没有一处从请求读
        * 账号身份。
        */
-      const app = await appAccountOf(toolkit);
+      const app = await appAccountOf(toolkit, row);
       const shared =
         app?.mode === "shared" && schemeKind(row.authScheme) !== "none";
       if (shared) {
@@ -2642,14 +2782,21 @@ export function createPluginRoutes(
   /*
    * 应用的账号模式与团队账号（X1）。只认识地址的 store（老的测试替身、没有账号模式的装配）没有这个方法，
    * 那就当作 Personal，与 0180 之前一样。
+   *
+   * 问的是哪一行：调用人自己的 `own-` 行固定用他自己的账号（规格 §5.3），不看同一个应用上站点预置的账号
+   * 模式，答 null（Personal）。别的行读站点那一行的账号模式。
    */
-  const appAccountOf = (toolkit: string) =>
-    typeof store.appAccount === "function"
+  const appAccountOf = (toolkit: string, row: { id: string }) =>
+    typeof store.appAccount === "function" && !row.id.startsWith("own-")
       ? store.appAccount(toolkit)
       : Promise.resolve(null);
 
   /** 会话里写着管理员、但这次请求没有拿到管理员能力（角色已被收回，或这个部署没有接能力）时答的话。 */
   const CAPABILITY_UNCONFIRMED = "你的管理员身份没能确认，没有改变任何东西。";
+  /** 不是管理员，却要把应用加成站点预置。 */
+  const PRESET_ADMIN_ONLY = "只有管理员能添加站点预置。";
+  /** 不是管理员，却要改站点预置（换令牌、登录方式、刷新、删除）。 */
+  const PRESET_WRITE_ADMIN_ONLY = "站点预置只有管理员能改。";
 
   /** 一行应用所属的那个应用现在的账号模式（读应答行）；不是 broker 应用、或没有这一行为 null。 */
   const accountModeOfServer = async (
@@ -2657,7 +2804,9 @@ export function createPluginRoutes(
   ): Promise<"personal" | "shared" | null> => {
     const row = await store.serverAddress(serverId);
     const toolkit = row ? toolkitOf(row.url) : null;
-    return toolkit ? ((await appAccountOf(toolkit))?.mode ?? null) : null;
+    return row && toolkit
+      ? ((await appAccountOf(toolkit, row))?.mode ?? null)
+      : null;
   };
 
   const brokeredAppFor = async (
@@ -2681,7 +2830,7 @@ export function createPluginRoutes(
         refusal: { error: PERSON_UNCONFIGURED, status: 503 },
       };
     }
-    const app = await appAccountOf(toolkit);
+    const app = row ? await appAccountOf(toolkit, row) : null;
     return {
       toolkit,
       shared:
@@ -2914,7 +3063,45 @@ export function createPluginRoutes(
    * ending their own account, not an administrator ending anybody's.
    */
   routes.delete("/servers/:id/connection", capable, async (context) => {
-    const resolved = await brokeredAppFor(context.req.param("id"));
+    const serverId = context.req.param("id");
+    const resolved = await brokeredAppFor(serverId);
+    /*
+     * 不经 broker 的应用（本人在厂商那边授权的，如百度网盘、Google 云端硬盘）：断开的是这个人自己存在
+     * 这里的授权，在这里结束（连接行删掉、令牌作废），厂商那边不撤，页面告诉他到厂商的账号设置里移除。
+     * 是谁的连接照样只从会话里读。
+     */
+    if (resolved.refusal?.status === 400) {
+      try {
+        const ended = await store.disconnectOwnGrant({
+          serverId,
+          userId: context.var.actor.id,
+        });
+        if (!ended.disconnected) {
+          return context.json({ error: "你没有连接这个应用。" }, 404);
+        }
+        return context.json(ended);
+      } catch (error) {
+        /*
+         * 这里没有厂商可怪：失败的是这个部署自己的读写，所以答 500，不经 `personRefusal`（那是 broker
+         * 的说法）。原因只进日志，且经 {@link reasonWithoutStatement}：查询错误的原话带着语句和绑定值。
+         * 删行和作废在一个事务里，失败就是什么都没变，再按一次是安全的。
+         */
+        console.error(
+          JSON.stringify({
+            type: "mcp-own-grant-not-disconnected",
+            server: serverId,
+            error: reasonWithoutStatement(error),
+          }),
+        );
+        return context.json(
+          {
+            error:
+              "没能断开这个账号。请再按一次「断开」，重复按是安全的；一直这样的话请联系管理员。",
+          },
+          500,
+        );
+      }
+    }
     if (resolved.refusal) {
       return context.json(
         { error: resolved.refusal.error },
@@ -3417,6 +3604,9 @@ export function createPluginRoutes(
         bots: mode === "shared" ? await sharedBotsOf(context, serverId) : [],
       });
     } catch (error) {
+      // 别人的本人行：和读不到的应用一样答找不到。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
       if (error instanceof AccountModeRefusedError)
         return context.json({ error: error.message }, 400);
       throw error;
@@ -3448,6 +3638,9 @@ export function createPluginRoutes(
         confirm: body?.confirm === true,
       });
     } catch (error) {
+      // 别人的本人行：和读不到的应用一样答找不到。
+      if (error instanceof ServerNotFoundError)
+        return context.json({ error: error.message }, 404);
       if (error instanceof AccountModeRefusedError)
         return context.json({ error: error.message }, 400);
       const refusal = personRefusal(
@@ -3626,6 +3819,8 @@ export function createPluginRoutes(
         code,
         redirectUri: redirectUriFor(connect.publicUrl),
         verifier: state.verifier,
+        // 本人的应用换令牌也过外发检查（规格 §5.4）；被挡住和厂商不答一样，回到设置页说没连上。
+        ...(await asPerson(() => store.oauthOutboundFor(state.serverId))),
       });
       if (!grant) return context.redirect(failed);
 
@@ -3883,52 +4078,34 @@ export function createPluginRoutes(
       ? (value as PluginKind)
       : null;
 
+  /** A grant or revoke's answer: refused (403 unless `status` says 404), or allowed and by whom. */
+  type Decision =
+    | { refusal: string; status?: 403 | 404 }
+    | { refusal: null; selfService: boolean };
+
   /**
-   * Spec E3 / D11: may the owner of this Waker install (or uninstall) this entry themselves?
+   * Spec E3 / D11, Ruling 10 (召唤员工): may the owner of this Waker install (or uninstall) this deployment
+   * skill themselves?
    *
-   * THE ONE NON-ADMINISTRATOR DOOR ONTO A DEPLOYMENT'S CATALOGUE. For an app the governance boundary
-   * is the listing (上架): once an administrator lists it, the person who owns a Waker may put its
-   * tools on that Waker and take them off again without an administrator approving each one. A
-   * deployment skill needs no listing (Ruling 10, 召唤员工): a skill is instructions and reaches
-   * nothing, so the owner may put any of them on their own Waker, and take any off. Every install and
-   * uninstall still writes a trail row that says it was self-service.
+   * A skill is instructions and reaches nothing, so the owner may put any deployment skill on their own
+   * Waker, and take any off, with no administrator and no listing. Every install and uninstall still
+   * writes a trail row that says it was self-service. Apps are {@link ownerAppDecision}'s.
    *
-   * Answers `not-applicable` whenever this door does not open, so the caller falls through to the
-   * rules that applied before:
-   *  - an app nobody listed is still an administrator's, and a person's own skill (or a skill that
-   *    does not exist) is still decided by the owner rule;
-   *  - an app's uninstall is allowed while it is listed, and after it is unlisted only for a grant
-   *    this same person made: what an administrator granted stays the administrator's to remove.
-   *
-   * Somebody else's Waker (or one nobody owns, or none at all) gets one sentence, so the refusal says
-   * nothing about other people's private Wakers; it says installing or removing, whichever was asked.
+   * Answers `not-applicable` for a person's own skill (or a skill that does not exist): the owner rule
+   * decides those. Somebody else's Waker (or one nobody owns, or none at all) gets one sentence, so the
+   * refusal says nothing about other people's private Wakers; it says installing or removing, whichever
+   * was asked.
    */
   async function selfInstallDecision(
     context: { var: AppVariables },
-    kind: "mcp" | "skill",
     ref: string,
     agentId: string,
     intent: "grant" | "revoke",
   ): Promise<"allowed" | "not-applicable" | { refusal: string }> {
     const actor = skillActor(context);
-    let listingRef = ref;
-    if (kind === "mcp") {
-      // A grant names `<app>/<tool>`; the listing names the app.
-      listingRef = ref.split("/")[0] ?? "";
-    } else if ((await store.skillOwner(ref)) !== null) {
-      // Somebody's own skill (or no skill at all) is not a catalogue entry: the owner rule decides.
-      return "not-applicable";
-    }
-    if (!listingRef) return "not-applicable";
-
-    /*
-     * A deployment skill counts as listed without a row (Ruling 10, 召唤员工): a skill is instructions
-     * and reaches nothing, so the owner of a Waker may put one on it, or take one off, without an
-     * administrator listing it first. An app still needs its listing.
-     */
-    const listed =
-      kind === "skill" || (await store.isInstallListed(kind, listingRef));
-    if (!listed && intent === "grant") return "not-applicable";
+    // Somebody's own skill (or no skill at all) is not a catalogue entry: the owner rule decides.
+    if ((await store.skillOwner(ref)) !== null) return "not-applicable";
+    if (!ref) return "not-applicable";
 
     /*
      * The Waker has to be the caller's own. One sentence for "not yours" and "no such Waker", so a
@@ -3936,7 +4113,6 @@ export function createPluginRoutes(
      */
     const botOwner = await store.agentOwner(agentId);
     if (botOwner !== actor.id) {
-      if (!listed) return "not-applicable";
       return {
         refusal:
           intent === "grant"
@@ -3944,39 +4120,55 @@ export function createPluginRoutes(
             : "You can only remove apps and skills from Bots you own.",
       };
     }
-
-    if (intent === "revoke") {
-      if (listed) return "allowed";
-      const email = context.var.actor?.email;
-      if (!email) return "not-applicable";
-      return (await store.grantedBy(kind, ref, agentId)) === email
-        ? "allowed"
-        : "not-applicable";
-    }
-
+    if (intent === "revoke") return "allowed";
     // A grant that could never do anything is refused rather than stored, as for an administrator.
     if (!(await store.agentIsRegistered(agentId))) {
       return { refusal: "There is no such Bot." };
-    }
-    if (kind === "mcp") {
-      const tool = ref.slice(listingRef.length + 1);
-      if (!ref.startsWith(`${listingRef}/`) || !tool) {
-        return { refusal: "A tool is named as app/tool." };
-      }
-      if (!(await store.serverExists(listingRef))) {
-        return {
-          refusal: `${listingRef} is not an app this deployment has added, so there is nothing for a Bot to reach. Add it first, and its tools can be granted then.`,
-        };
-      }
     }
     return "allowed";
   }
 
   /**
+   * 不是管理员的人在自己的员工上装、拿一个应用的动作（规格 §5.2）：他自己的应用和站点预置，直接装，不经任何人
+   * 批准；共用账号的预置只给管理员的员工。装的规则是 {@link ownerGrantRefusal}，和 `/give`、召唤员工同一个答案；
+   * 读不到的应用（不存在，或是别人的）答 404「找不到这个应用。」，不说是哪一种。
+   *
+   * 拿掉总是可以的，只要员工是他自己的：装上的是谁给的都一样，拿掉只会让员工少做事。
+   */
+  async function ownerAppDecision(
+    context: { var: AppVariables },
+    ref: string,
+    agentId: string,
+    intent: "grant" | "revoke",
+  ): Promise<Decision> {
+    const actorId = skillActor(context).id;
+    if (intent === "revoke")
+      return (await store.agentOwner(agentId)) === actorId
+        ? { refusal: null, selfService: true }
+        : { refusal: "只能改你自己的员工的应用。" };
+    const [serverId = "", ...tool] = ref.split("/");
+    const refusal = await ownerGrantRefusal(
+      store,
+      actorId,
+      agentId,
+      serverId ? await store.grantableApp(serverId, agentId) : null,
+    );
+    if (refusal) return { refusal: refusal.error, status: refusal.status };
+    if (tool.join("/") === "")
+      return { refusal: "A tool is named as app/tool." };
+    return { refusal: null, selfService: true };
+  }
+
+  /**
    * Whether this grant or revoke may go ahead, and whether it is an owner's self-service install.
    *
-   * Self-service is asked first and only for somebody who is not an administrator; everything it
-   * does not decide is decided by {@link enablementRefusal} exactly as before.
+   * For somebody who is not an administrator an app is {@link ownerAppDecision}'s, and a deployment
+   * skill is asked {@link selfInstallDecision} first; everything those do not decide is decided by
+   * {@link enablementRefusal} exactly as before.
+   *
+   * 管理员那条路上也问一句（规格 §5.2，协调者裁定）：用站点账号的预置只给能用站点账号的员工（主人此刻是管理员，
+   * 或没有主人）。会话里还写着 admin、角色已被收回的人给自己的员工，和管理员给成员发布的员工，都在授予时
+   * 拒绝，和调用时同一句话，不留一条调用时必被拒绝的授予。
    */
   async function enablementDecision(
     context: { var: AppVariables },
@@ -3984,15 +4176,20 @@ export function createPluginRoutes(
     ref: string,
     agentId: string,
     intent: "grant" | "revoke",
-  ): Promise<{ refusal: string } | { refusal: null; selfService: boolean }> {
-    if (!skillActor(context).isAdmin && (kind === "mcp" || kind === "skill")) {
-      const self = await selfInstallDecision(
-        context,
-        kind,
-        ref,
-        agentId,
-        intent,
-      );
+  ): Promise<Decision> {
+    if (!skillActor(context).isAdmin && kind === "mcp")
+      return ownerAppDecision(context, ref, agentId, intent);
+    if (kind === "mcp" && intent === "grant") {
+      const [serverId = ""] = ref.split("/");
+      const app = serverId ? await store.grantableApp(serverId, agentId) : null;
+      // 发布出去的员工只带站点预置（规格 §5.2a），管理员装也一样。
+      if (app?.ownOnPublishedBot)
+        return { refusal: PUBLISHED_BOT_PRESETS_ONLY, status: 403 };
+      if (app?.siteAccount && !(await store.botMayUseSiteAccount(agentId)))
+        return { refusal: SHARED_PRESET_ADMIN_ONLY };
+    }
+    if (!skillActor(context).isAdmin && kind === "skill") {
+      const self = await selfInstallDecision(context, ref, agentId, intent);
       if (self === "allowed") return { refusal: null, selfService: true };
       if (self !== "not-applicable") return self;
     }
@@ -4063,7 +4260,14 @@ export function createPluginRoutes(
        */
       const [serverId] = ref.split("/");
       if (!(await store.serverExists(serverId ?? ""))) {
-        return `${serverId} is not an app this deployment has added, so there is nothing for a Bot to reach. Add it first, and its tools can be granted then.`;
+        /*
+         * 读不到这个应用。最常见的原因是管理员把自己添加的应用装给别人的公开员工、或发布出去的员工：这一步在
+         * 员工主人的帧里做，管理员自己的行在那里读不到，而那位员工本来就只认站点预置。说那一句；其余答「找不到
+         * 这个应用」，不说是哪一种，也不把行的编号写出来（规格 §5.1）。
+         */
+        return (await store.carriesPresetsOnly(agentId, actor.id))
+          ? PUBLISHED_BOT_PRESETS_ONLY
+          : new ServerNotFoundError().message;
       }
       /*
        * The Bot has to exist as well, which the `bot` branch below already says in the same words.
@@ -4251,7 +4455,10 @@ export function createPluginRoutes(
         "grant",
       );
       if (decision.refusal !== null) {
-        return context.json({ error: decision.refusal }, 403);
+        return context.json(
+          { error: decision.refusal },
+          decision.status ?? 403,
+        );
       }
 
       // 应用不是 Shared 时没什么要记的；读不懂的批准整次拒绝，什么都不写（`sharedGrantApproval`）。
@@ -4347,7 +4554,10 @@ export function createPluginRoutes(
         "revoke",
       );
       if (decision.refusal !== null) {
-        return context.json({ error: decision.refusal }, 403);
+        return context.json(
+          { error: decision.refusal },
+          decision.status ?? 403,
+        );
       }
 
       try {
@@ -4375,6 +4585,63 @@ export function createPluginRoutes(
       return context.json({ ok: true });
     });
   });
+
+  /**
+   * 管理员为一位员工记下的共享使用批准（{@link sharedGrantApproval} 定的那份），与轨迹上的一行。在员工主人的帧里。
+   * 批量授予的保存与申请的批准共用。
+   */
+  const recordAdminSharedUse = async (
+    shared: NonNullable<typeof sharedUse>,
+    actorId: string,
+    agentId: string,
+    decided: { appId: string; approval: SharedUseApproval },
+  ) => {
+    await shared.store.setApproval({
+      botId: agentId,
+      serverId: decided.appId,
+      approval: decided.approval,
+      by: actorId,
+    });
+    await shared.audience.record({
+      eventType: "shared_use.approved",
+      targetId: decided.appId,
+      actorUserId: actorId,
+      payload: {
+        bot: agentId,
+        server: decided.appId,
+        audience: decided.approval.audience,
+        outsideInput: decided.approval.outsideInput,
+      },
+    });
+  };
+
+  /**
+   * 管理员的决定（批准一条申请）要让这位员工此刻的开放范围用得上团队账号：该记下的批准。
+   *
+   * 已有的批准（管理员或主人定的，`approvalFor` 只认仍有效的）覆盖员工此刻的开放范围（`exposureOf`）就沿用，
+   * `write` 为假；否则是旧批准与此刻开放范围的并集（`unionOf`，每一维取更宽的，从不收窄；旧的允许了外部输入
+   * 就仍允许），`write` 为真。只读不写，所以调用方可以先问完所有检查再写。在员工主人的帧里。
+   */
+  const sharedUseCovering = async (
+    shared: NonNullable<typeof sharedUse>,
+    botId: string,
+    serverId: string,
+  ): Promise<{
+    appId: string;
+    approval: SharedUseApproval;
+    write: boolean;
+  }> => {
+    const appId = await shared.store.appIdOf(serverId);
+    const existing = await shared.store.approvalFor(botId, appId);
+    const exposure = exposureOf(await shared.store.botFacts(botId));
+    const kept = existing !== null && covers(existing, exposure);
+    const approval = kept
+      ? existing
+      : existing
+        ? unionOf(existing, exposure)
+        : exposure;
+    return { appId, approval, write: !kept };
+  };
 
   const grantRefList = z.array(z.string().trim().min(1).max(300)).max(2_000);
   const grantChangeInput = z.strictObject({
@@ -4405,9 +4672,11 @@ export function createPluginRoutes(
    * every action here is the same app's, and {@link sharedGrantApproval} depends on the app and the
    * Bot alone. An admin's save records the approval it sent, or the Bot's exposure now when none was
    * sent and no admin decided one before; an approval this deployment cannot read refuses the save
-   * before anything is written. An owner's self-service install (a listed app, `enablementDecision`)
-   * sets the owner's audience where the admin lets owners decide ({@link approveOwnersSharedUse}),
-   * as `/give` does. A Bot with no owner has nowhere to record either, and its calls stay refused.
+   * before anything is written. An owner installing on their own Bot ({@link ownerAppDecision}: their
+   * own app or a preset, and a preset on the site's shared account only for an administrator) sets the
+   * owner's audience where the admin lets owners decide ({@link approveOwnersSharedUse}), as `/give`
+   * does, and records nothing otherwise. A Bot with no owner has nowhere to record either, and its
+   * calls stay refused.
    *
    * On the personal edition an action turned off is asked {@link personalRevokeRefusalFor} first, as
    * `DELETE /grants` asks it (X4): a Bot the personal defaults keep whole holds every action of every
@@ -4451,6 +4720,8 @@ export function createPluginRoutes(
       const holdsCapability = decisionRefusal(context) === null;
       return asBotOwner(context, agentId, async () => {
         const problems: { ref: string; error: string }[] = [];
+        /** 有一条是读不到的应用：整次答 404，和单条授予一样（每条都是同一个应用的动作）。 */
+        let notFound = false;
         const selfService = new Map<string, boolean>();
         for (const ref of add) {
           const decision = await enablementDecision(
@@ -4460,9 +4731,10 @@ export function createPluginRoutes(
             agentId,
             "grant",
           );
-          if (decision.refusal !== null)
+          if (decision.refusal !== null) {
             problems.push({ ref, error: decision.refusal });
-          else selfService.set(ref, decision.selfService);
+            if (decision.status === 404) notFound = true;
+          } else selfService.set(ref, decision.selfService);
         }
         for (const ref of remove) {
           // 个人版里个人默认管着的员工每个动作都持有，关掉一个会被拒绝，和 `DELETE /grants` 一样（X4）。
@@ -4490,7 +4762,7 @@ export function createPluginRoutes(
         if (problems.length > 0)
           return context.json(
             { error: problems[0]?.error ?? "", problems },
-            403,
+            notFound ? 404 : 403,
           );
         /*
          * And the check a set chosen from a description was held to, asked again at the save, as a
@@ -4498,10 +4770,22 @@ export function createPluginRoutes(
          * permission checks, so somebody who may not change this Bot learns nothing about the app
          * from the answer. Turning off is not held to it: taking away is always allowed.
          */
+        /*
+         * `app` is the app's KEY, as grants, listings and the market name it: the catalogue key, or the
+         * row's own id when the row is not a catalogue entry (`atServerAddress` accepts either). The key
+         * is tried first, as `serverKeyOfToolRow` does (`coalesce(catalogue_key, id)`): a row that has a
+         * key is called by it, so a row whose id merely equals another's key is not that app.
+         */
+        /*
+         * 同一个键可以有两行：这个人自己的（`own-`）和后来加的站点预置。他自己的那行应答（规格 §5.2，和
+         * `callTool` 同一个顺序）；帧里看得见的 `own-` 行只会是他自己的。
+         */
+        const rows = add.length > 0 ? await store.listServers() : [];
+        const keyed = rows.filter((row) => row.catalogueKey === app);
         const server =
-          add.length > 0
-            ? (await store.listServers()).find((row) => row.id === app)
-            : undefined;
+          keyed.find((row) => row.id.startsWith("own-")) ??
+          keyed[0] ??
+          rows.find((row) => row.id === app);
         if (add.length > 0) {
           const offered = new Set(server?.tools.map((tool) => tool.ref) ?? []);
           const unknown = add.filter((ref) => !offered.has(ref));
@@ -4536,7 +4820,7 @@ export function createPluginRoutes(
         const decided =
           add.length > 0 && !asOwner && sharedUse
             ? await sharedGrantApproval(sharedUse.store, {
-                serverId: app,
+                serverId: server?.id ?? app,
                 agentId,
                 accountMode: server?.accountMode,
                 sent: parsed.data.approval,
@@ -4547,7 +4831,6 @@ export function createPluginRoutes(
             { error: "这份共享使用批准这个部署读不懂，所以什么都没有改。" },
             400,
           );
-
         const by = actorEmail(context);
         try {
           for (const ref of add)
@@ -4573,29 +4856,21 @@ export function createPluginRoutes(
           throw error;
         }
         try {
-          if (decided?.approval && sharedUse) {
-            await sharedUse.store.setApproval({
-              botId: agentId,
-              serverId: decided.appId,
-              approval: decided.approval,
-              by: context.var.actor.id,
-            });
-            await sharedUse.audience.record({
-              eventType: "shared_use.approved",
-              targetId: decided.appId,
-              actorUserId: context.var.actor.id,
-              payload: {
-                bot: agentId,
-                server: decided.appId,
-                audience: decided.approval.audience,
-                outsideInput: decided.approval.outsideInput,
-              },
-            });
-          }
+          if (decided?.approval && sharedUse)
+            await recordAdminSharedUse(
+              sharedUse,
+              context.var.actor.id,
+              agentId,
+              { appId: decided.appId, approval: decided.approval },
+            );
+          /*
+           * 主人自己装的：共用账号的预置只有管理员能装到这里（{@link ownerAppDecision}），管理员让主人决定
+           * （`owner_grants = any`）时由这次装设下主人的受众，否则什么都不记，调用等管理员批准。
+           */
           if (asOwner && sharedUse)
             await approveOwnersSharedUse(sharedUse.audience, sharedUse.store, {
               botId: agentId,
-              serverId: app,
+              serverId: server?.id ?? app,
               ownerId: context.var.actor.id,
             });
         } catch (error) {
@@ -5129,7 +5404,9 @@ export function createPluginRoutes(
    *   先添加它（`addServer`，与 POST /servers 同一个），再上架；还没打开的 Composio 应用请管理员先在插件页
    *   启用（它要选认证方式，批准替不了）。上架不授予。
    * - `grant`：走现有的授予（`asBotOwner` + `enablementDecision` + `store.grant`）。不带 `refs` 只授予标为
-   *   只读、非破坏性的动作；带 `refs` 时只授予这些，且每一个都必须是这个应用的动作。
+   *   只读、非破坏性的动作；带 `refs` 时只授予这些，且每一个都必须是这个应用的动作。应用用团队账号时，同时
+   *   为这位员工记下共享使用批准，保证申请人装上就能用；做不到（员工没有主人、申请人不在员工的使用范围里）
+   *   时 409，什么都不写，申请保持待处理。
    */
   const carryOutApproval = async (
     context: Context<{ Variables: AppVariables }>,
@@ -5253,6 +5530,50 @@ export function createPluginRoutes(
             error: `「${title}」没有标为只读的动作，在这里批准什么也授予不了。请在${appsPageZh()}为这位员工逐个选择可以使用的动作，再处理这条申请。`,
             status: 409 as const,
           };
+        /*
+         * 应用用团队账号：批准就是管理员同意申请人经这位员工用它，所以批准之后申请人必须真的用得上
+         * （规格 5.4「保证装上就能用」）。在授予之前、在员工主人的帧里定好：
+         * - 员工没有主人：团队账号只给有主人的员工用，没有地方记批准，409，什么都不写。
+         * - 已有的批准（管理员或主人定的，`approvalFor` 只认仍有效的）覆盖员工此刻的开放范围就沿用；否则这次
+         *   批准就是管理员的新决定，改写成旧批准与员工此刻开放范围（`exposureOf`）的并集（`unionOf`，每一维
+         *   取更宽的，从不收窄），记为管理员的批准。
+         * - 用闸门同一个判断（`admits`）问申请人在不在这份批准里；不在（比如申请之后员工被收回了发布），
+         *   409，什么都不写。
+         * 在逐个动作的检查之前问，所以没有主人的员工答的是这句话。批准在检查之后、授予之前写下：授予中途
+         * 失败时留下的只是一份没有授予就用不上的批准。
+         */
+        let sharedApproval: {
+          appId: string;
+          approval: SharedUseApproval;
+        } | null = null;
+        if (sharedUse && server.accountMode === "shared") {
+          const owner = await sharedUse.audience.ownerOf(request.botId);
+          if (!owner)
+            return {
+              error: `这位员工没有主人，「${title}」的团队账号只给有主人的员工用，所以没法批准。申请保持待处理，可以驳回它。`,
+              status: 409 as const,
+              reason: "shared_no_owner",
+            };
+          const { appId, approval, write } = await sharedUseCovering(
+            sharedUse,
+            request.botId,
+            server.id,
+          );
+          if (
+            !admits(
+              approval,
+              owner,
+              await sharedUse.store.actorFacts(request.requesterUserId),
+              { outside: false },
+            )
+          )
+            return {
+              error: `申请人现在不在这位员工的使用范围里，批准了也用不上「${title}」的团队账号。申请保持待处理，可以驳回它。`,
+              status: 409 as const,
+              reason: "shared_requester_not_admitted",
+            };
+          if (write) sharedApproval = { appId, approval };
+        }
         for (const ref of refs) {
           const decision = await enablementDecision(
             context,
@@ -5262,12 +5583,38 @@ export function createPluginRoutes(
             "grant",
           );
           if (decision.refusal !== null) {
-            // 原文是英文、写给开发者的；收件箱里给管理员看中文，原文只进日志（M-2）。
+            // 原文是英文、写给开发者的；收件箱里给管理员看中文，原文只进日志（M-2）。站点账号那一句本来就是
+            // 中文、写给人看的（规格 §5.2），照原样给。
             logApproval("refused", request, [], decision.refusal);
             return {
-              error: `无法把「${title}」授予这位员工：员工或应用已不存在，或这项授予不由管理员在这里决定。`,
+              error:
+                decision.refusal === SHARED_PRESET_ADMIN_ONLY
+                  ? decision.refusal
+                  : `无法把「${title}」授予这位员工：员工或应用已不存在，或这项授予不由管理员在这里决定。`,
               status: 403 as const,
               granted: [] as string[],
+            };
+          }
+        }
+        if (sharedUse && sharedApproval) {
+          try {
+            await recordAdminSharedUse(
+              sharedUse,
+              context.var.actor.id,
+              request.botId,
+              sharedApproval,
+            );
+          } catch (error) {
+            // 应用在此期间不再是 Shared，或这次请求不在员工主人的帧里：照实拒绝，不答 200。
+            if (
+              !(error instanceof SharedUseFrameError) &&
+              !(error instanceof SharedUseNotSharedError)
+            )
+              throw error;
+            return {
+              error: `没能为这位员工记下「${title}」的团队账号使用批准，申请保持待处理。请稍后再批准一次。`,
+              status: 409 as const,
+              reason: "shared_use_not_recorded",
             };
           }
         }
@@ -5409,6 +5756,17 @@ export function createPluginRoutes(
     decisionRefusal,
     carryOut: carryOutApproval,
     ...(sharedUse ? { shared: sharedUse } : {}),
+  });
+
+  // 能力市场的汇总（`GET /market`）：按当前用户算好每一项对他的分类、状态、动作。
+  // 与写入授予的那几条同一个带能力的入口，管理员读到的事实与他保存时一致（成员原样通过）。
+  mountMarketRoutes({
+    routes,
+    store,
+    requireUser: signedInWithCapability,
+    canManage: canManageAgent,
+    composioConfigured,
+    directory: appDirectory,
   });
 
   /** 驳回：只关掉这条申请，别的什么也不改。 */

@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -26,6 +25,7 @@ import {
 } from "../src/git";
 import { heartbeatFrame, parseRootCommand, runRootCommand } from "../src/index";
 import { createRootRegistry, PROJECTS_DIR } from "../src/roots";
+import { fixtureGit, gitHttpBackend } from "./support/git-http";
 
 /*
  * Story RES2, phase 2 (spec §5 RES2-2): a project's folder on this machine. A folder its owner
@@ -40,22 +40,6 @@ import { createRootRegistry, PROJECTS_DIR } from "../src/roots";
 
 const scratch = mkdtempSync(join(tmpdir(), "xiongbao-project-roots-"));
 let made = 0;
-
-/** Run the test's own `git` (fixture setup only), failing loudly. */
-function fixtureGit(args: string[], cwd?: string): string {
-  const result = spawnSync(
-    "git",
-    ["-c", "user.name=测试", "-c", "user.email=t@example.test", ...args],
-    {
-      cwd,
-      encoding: "utf8",
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
-    },
-  );
-  if (result.status !== 0)
-    throw new Error(`fixture git ${args.join(" ")}: ${result.stderr}`);
-  return result.stdout.trim();
-}
 
 /** A data directory with a workspace, an owner's folder of each mode, and an executor over them. */
 function machine(git = createGit({ testOnlyLoopbackHttp: true })) {
@@ -114,49 +98,6 @@ const work = join(scratch, "work");
 let server: ReturnType<typeof Bun.serve> | undefined;
 let repoUrl = "";
 
-/** One CGI request to `git http-backend`, which speaks the smart protocol a shallow clone needs. */
-async function backend(request: Request): Promise<Response> {
-  const url = new URL(request.url);
-  const body = new Uint8Array(await request.arrayBuffer());
-  const child = Bun.spawn(["git", "http-backend"], {
-    env: {
-      PATH: process.env.PATH ?? "",
-      GIT_PROJECT_ROOT: repos,
-      GIT_HTTP_EXPORT_ALL: "1",
-      PATH_INFO: decodeURIComponent(url.pathname),
-      QUERY_STRING: url.search.slice(1),
-      REQUEST_METHOD: request.method,
-      CONTENT_TYPE: request.headers.get("content-type") ?? "",
-      CONTENT_LENGTH: String(body.byteLength),
-      HTTP_CONTENT_ENCODING: request.headers.get("content-encoding") ?? "",
-      GIT_PROTOCOL: request.headers.get("git-protocol") ?? "",
-      REMOTE_ADDR: "127.0.0.1",
-    },
-    stdin: body,
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  const out = Buffer.from(await new Response(child.stdout).arrayBuffer());
-  await child.exited;
-  let split = out.indexOf("\r\n\r\n");
-  let gap = 4;
-  if (split < 0) {
-    split = out.indexOf("\n\n");
-    gap = 2;
-  }
-  const headers = new Headers();
-  let status = 200;
-  for (const line of out.subarray(0, split).toString("utf8").split(/\r?\n/)) {
-    const colon = line.indexOf(":");
-    if (colon < 0) continue;
-    const name = line.slice(0, colon).trim();
-    const value = line.slice(colon + 1).trim();
-    if (name.toLowerCase() === "status") status = Number.parseInt(value, 10);
-    else headers.append(name, value);
-  }
-  return new Response(out.subarray(split + gap), { status, headers });
-}
-
 beforeAll(() => {
   mkdirSync(repos, { recursive: true });
   fixtureGit(["init", "--bare", "-b", "main", join(repos, "site.git")]);
@@ -171,7 +112,11 @@ beforeAll(() => {
   fixtureGit(["checkout", "main"], work);
   fixtureGit(["remote", "add", "origin", join(repos, "site.git")], work);
   fixtureGit(["push", "origin", "main", "release/1.0"], work);
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: backend });
+  server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: gitHttpBackend(repos),
+  });
   repoUrl = `http://127.0.0.1:${server.port}/site.git`;
 });
 
@@ -371,6 +316,149 @@ test("acceptance 3: file:// and a bare path are refused, with the test switch on
     }),
   ).toMatchObject({ ok: false });
   expect(GIT_ALLOW_PROTOCOL).toBe("https:ssh");
+});
+
+// --- a resync reports what changed (project wiki, spec §5.3) ----------------------------------
+
+/** Commit `files` on `main` in the work tree and push it; the new tip. */
+function pushMain(files: Record<string, string>, message: string): string {
+  fixtureGit(["checkout", "main"], work);
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(join(work, path, ".."), { recursive: true });
+    writeFileSync(join(work, path), text);
+  }
+  fixtureGit(["add", "."], work);
+  fixtureGit(["commit", "-m", message], work);
+  fixtureGit(["push", "origin", "main"], work);
+  return tip("main");
+}
+
+type Synced = {
+  rootRef: string;
+  commit: string;
+  changedPaths: string[] | null;
+};
+
+async function syncMain(
+  execute: ReturnType<typeof machine>["execute"],
+  rootRef: string | null,
+  fromCommit?: string | null,
+): Promise<Synced> {
+  const outcome = await execute({
+    action: PROJECT_SYNC_ACTION,
+    payload: {
+      rootRef,
+      url: repoUrl,
+      branch: "main",
+      ...(fromCommit !== undefined ? { fromCommit } : {}),
+    },
+  });
+  expect(outcome).toMatchObject({ ok: true });
+  return (outcome as { output: Synced }).output;
+}
+
+test("a resync reports the files changed between the two commits", async () => {
+  const { execute } = machine();
+  const before = pushMain({ "src/a.ts": "export const a = 1;\n" }, "加 a");
+  const first = await syncMain(execute, null, null);
+  expect(first.commit).toBe(before);
+  // A fresh clone has nothing to compare with.
+  expect(first.changedPaths).toBeNull();
+
+  const after = pushMain(
+    {
+      "src/a.ts": "export const a = 2;\n",
+      "docs/b.md": "# b\n",
+    },
+    "改 a，加 b",
+  );
+  const second = await syncMain(execute, first.rootRef, before);
+  expect(second.commit).toBe(after);
+  expect([...(second.changedPaths ?? [])].sort()).toEqual([
+    "docs/b.md",
+    "src/a.ts",
+  ]);
+});
+
+test("an unchanged resync reports none and uncommitted edits are not changes", async () => {
+  const { execute, dataDir } = machine();
+  const first = await syncMain(execute, null);
+  expect(first.changedPaths).toBeNull();
+  const dir = join(dataDir, PROJECTS_DIR, first.rootRef);
+  writeFileSync(join(dir, "README.md"), "# 官网（本机改的，没提交）\n");
+
+  const same = await syncMain(execute, first.rootRef, first.commit);
+  expect(same.commit).toBe(first.commit);
+  expect(same.changedPaths).toEqual([]);
+
+  // Only what the two commits differ in: the hand edit is not one of them.
+  const next = pushMain({ "docs/b.md": "# b，第二版\n" }, "改 b");
+  const moved = await syncMain(execute, first.rootRef, first.commit);
+  expect(moved.commit).toBe(next);
+  expect(moved.changedPaths).toEqual(["docs/b.md"]);
+});
+
+test("an unknown old commit reports null", async () => {
+  const { execute } = machine();
+  const first = await syncMain(execute, null);
+  const again = await syncMain(execute, first.rootRef, "f".repeat(40));
+  expect(again.commit).toBe(first.commit);
+  expect(again.changedPaths).toBeNull();
+  // Not a commit id at all: not passed to git, and unknown.
+  const odd = await syncMain(execute, first.rootRef, "--output=/tmp/x");
+  expect(odd.changedPaths).toBeNull();
+});
+
+test("a resync compares the two trees with an argument array, and more than 5,000 changed files report null", async () => {
+  const from = "1".repeat(40);
+  const to = "2".repeat(40);
+  let listed = ["src/a.ts", "docs/b.md"];
+  const calls: Array<readonly string[]> = [];
+  const fake: GitSpawn = async (args) => {
+    calls.push(args);
+    return {
+      code: 0,
+      stdout: args.includes("rev-parse")
+        ? `${to}\n`
+        : args.includes("diff")
+          ? listed.map((path) => `${path}\0`).join("")
+          : "",
+      stderr: "",
+    };
+  };
+  const dir = join(scratch, "fake-clone");
+  mkdirSync(join(dir, ".git"), { recursive: true });
+  const git = createGit({ spawn: fake });
+  const sync = () =>
+    git.sync({
+      url: "https://git.example.test/a.git",
+      branch: "main",
+      dir,
+      fromCommit: from,
+    });
+  expect(await sync()).toEqual({
+    commit: to,
+    changedPaths: ["src/a.ts", "docs/b.md"],
+  });
+  expect(calls.at(-1)).toEqual([
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "core.hooksPath=",
+    "-c",
+    "submodule.recurse=false",
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    from,
+    to,
+    "--",
+  ]);
+  listed = Array.from({ length: 5001 }, (_, i) => `f/${i}.ts`);
+  expect(await sync()).toEqual({ commit: to, changedPaths: null });
+  listed = Array.from({ length: 5000 }, (_, i) => `f/${i}.ts`);
+  expect((await sync()).changedPaths).toHaveLength(5000);
 });
 
 // --- acceptance 4: arguments never go through a shell -------------------------------------------

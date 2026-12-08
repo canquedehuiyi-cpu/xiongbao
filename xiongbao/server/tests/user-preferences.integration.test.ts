@@ -54,6 +54,7 @@ test("database defaults and writes survive a new store and remain scoped to the 
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: DEFAULT_HOURS,
     });
     expect(await store.patch(alice, { messageListEmphasis: "agent" })).toEqual({
@@ -61,6 +62,7 @@ test("database defaults and writes survive a new store and remain scoped to the 
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: DEFAULT_HOURS,
     });
     expect(await createUserPreferencesStore(database).read(alice)).toEqual({
@@ -68,6 +70,7 @@ test("database defaults and writes survive a new store and remain scoped to the 
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: DEFAULT_HOURS,
     });
   });
@@ -77,6 +80,7 @@ test("database defaults and writes survive a new store and remain scoped to the 
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: DEFAULT_HOURS,
     });
   });
@@ -132,6 +136,7 @@ test("a row saved with the retired narration choice reads as it did, its other p
       selfHostBannerDismissed: false,
       skin: "openduet",
       proactive: "off",
+      nextStepSuggestions: true,
       workHours: DEFAULT_HOURS,
     });
     // A save of another preference keeps the row readable, and leaves the old key where it was.
@@ -156,6 +161,7 @@ test("the skin is saved on the account and survives a new store", async () => {
       selfHostBannerDismissed: false,
       skin: "openmuse",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: DEFAULT_HOURS,
     });
     expect((await createUserPreferencesStore(database).read(id)).skin).toBe(
@@ -192,6 +198,7 @@ test("check-ins are on for a person who never chose, and their off is kept in th
       selfHostBannerDismissed: false,
       skin: "openduet",
       proactive: "off",
+      nextStepSuggestions: true,
       workHours: DEFAULT_HOURS,
     });
     // The jsonb key the check-in claim filters on, as Postgres holds it.

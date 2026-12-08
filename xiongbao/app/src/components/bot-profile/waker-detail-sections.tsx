@@ -43,6 +43,7 @@ import {
   poolChoiceName,
 } from "@/lib/models/queries";
 import { relativeTime } from "@/lib/relative-time";
+import { roundUnderway } from "@/lib/tasks/delivery";
 import { cn } from "@/lib/utils";
 
 /*
@@ -94,14 +95,15 @@ const STATUS_SENTENCE: Record<WakerStatus, string> = {
 
 /**
  * Where this employee stands, from the two reads the page already makes: its pause (对你) and the
- * board's running rows. Nothing while either is still loading; 状态未知 when either failed, because
- * a read that failed is not rest.
+ * board's running rows -- of which a followed card counts only while a round is on it
+ * (`roundUnderway`), the rule the presence read (`agents/presence.ts`) uses too. Nothing while either
+ * is still loading; 状态未知 when either failed, because a read that failed is not rest.
  */
 export function useProfileStatus(agentId: string): WakerStatus | null {
   const lifecycle = useQuery(botLifecycleQueryOptions(agentId));
   const running = useQuery(agentRunningTasksQueryOptions(agentId));
   if (lifecycle.data?.paused) return "paused";
-  if (running.data && running.data.length > 0) return "working";
+  if (running.data?.some(roundUnderway)) return "working";
   if (lifecycle.isError || running.isError) return "unknown";
   if (lifecycle.data && running.data) return "resting";
   return null;

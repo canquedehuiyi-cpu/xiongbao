@@ -105,18 +105,22 @@ const exaServer = {
  */
 const writes: string[] = [];
 let servers: PluginServer[] = [];
+/** 添加以后应用列表答什么；null 时照旧只有 Notion 那一行。 */
+let afterAdd: PluginServer[] | null = null;
 /** Your accounts, as `/api/plugins/connections` answers. A disconnect empties it. */
 let connections: unknown[] = [];
 const originalFetch = global.fetch;
 beforeEach(() => {
   writes.length = 0;
   connections = [];
+  afterAdd = null;
   global.fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const path = String(input).split("?")[0];
       if (init?.method && init.method !== "GET") {
         writes.push(`${init.method} ${path}`);
-        if (path === "/api/plugins/servers") servers = [notionServer];
+        if (path === "/api/plugins/servers")
+          servers = afterAdd ?? [notionServer];
         if (path.endsWith("/connect"))
           return Response.json({ connected: true });
         if (init.method === "DELETE" && path.endsWith("/connection"))
@@ -527,10 +531,122 @@ describe("turning an app off from its own page", () => {
   });
 });
 
+describe("your own sign-in on an app's page", () => {
+  const notionConnected = () => [
+    {
+      serverId: "notion",
+      holder: "person",
+      scope: "read",
+      connectedAt: "2026-11-07T00:00:00.000Z",
+    },
+  ];
+
+  test("can be signed in again from the page", async () => {
+    connections = notionConnected();
+    const { view } = drawAtConnections([notionServer], "notion");
+    const user = userEvent.setup({ document });
+    await user.click(await view.findByRole("button", { name: /重新连接/ }));
+    await waitFor(() =>
+      expect(writes).toContain("POST /api/plugins/servers/notion/connect"),
+    );
+  });
+
+  test("is ended here, says what is left at the vendor, and offers Connect", async () => {
+    connections = notionConnected();
+    const { view } = drawAtConnections([notionServer], "notion");
+    const user = userEvent.setup({ document });
+    await user.click(await view.findByRole("button", { name: "断开" }));
+    await waitFor(() =>
+      expect(writes.filter((write) => write.startsWith("DELETE"))).toEqual([
+        "DELETE /api/plugins/servers/notion/connection",
+      ]),
+    );
+    const said = await view.findByRole("status");
+    expect(said.textContent).toContain("已断开");
+    expect(said.textContent).toContain("授权记录还在");
+    expect(await view.findByRole("button", { name: /^连接/ })).toBeTruthy();
+  });
+});
+
 test("the team edition's page is unchanged", async () => {
   const view = draw("team", [notionServer]);
   expect(await view.findByText("为这个部署启用")).toBeTruthy();
-  expect(view.getByText("员工的主人可以把它给自己的员工")).toBeTruthy();
+  // 团队版的站点预置不再画「员工的主人可以把它给自己的员工」：规格 §5.2 起它不拦任何人装预置，开关会让管理员
+  // 以为限制住了。
+  expect(view.queryByText("员工的主人可以把它给自己的员工")).toBeNull();
+  expect(view.queryByText("只有管理员能把它给员工。")).toBeNull();
+});
+
+test("a member is offered their own copy beside a preset on the site's account, and only there", async () => {
+  // 用户 2026-12-04 定：用站点账号的预置成员装不上，可以另加自己的一份。
+  const preset = {
+    ...notionServer,
+    id: "team:notion",
+    catalogueKey: "notion",
+    mine: false,
+    siteAccount: true,
+  } as unknown as PluginServer;
+  const teamPart = () => <PluginPage part="team" pluginKey="notion" />;
+  const view = draw("team", [preset], "notion", teamPart);
+  const own = await view.findByRole("switch", {
+    name: "把 Notion 加到我的应用",
+  });
+  expect(own.getAttribute("aria-checked")).toBe("false");
+  await userEvent.click(own);
+  await waitFor(() => expect(writes).toContain("POST /api/plugins/servers"));
+  cleanup();
+
+  // 人人能装的预置：成员直接装它，这里没有加自己一份的开关。
+  const plain = draw(
+    "team",
+    [{ ...preset, siteAccount: false } as PluginServer],
+    "notion",
+    teamPart,
+  );
+  await settleReactWork();
+  expect(
+    plain.queryByRole("switch", { name: "把 Notion 加到我的应用" }),
+  ).toBeNull();
+});
+
+test("opened from the site's preset row, the page turns to the member's own copy once it is added", async () => {
+  // 「站点预置」一节的链接带预置的行 id。加了自己的一份以后，开关要停在「已添加」，设置写到自己那一行上。
+  const preset = {
+    ...notionServer,
+    id: "team:notion",
+    catalogueKey: "notion",
+    mine: false,
+    siteAccount: true,
+  } as unknown as PluginServer;
+  const mine = {
+    ...notionServer,
+    id: "own-5c1e",
+    catalogueKey: "notion",
+    mine: true,
+    siteAccount: false,
+  } as unknown as PluginServer;
+  afterAdd = [preset, mine];
+  const view = draw("team", [preset], "team:notion", () => (
+    <PluginPage part="team" pluginKey="team:notion" />
+  ));
+  const own = await view.findByRole("switch", {
+    name: "把 Notion 加到我的应用",
+  });
+  expect(own.getAttribute("aria-checked")).toBe("false");
+  await userEvent.click(own);
+  await waitFor(() =>
+    expect(
+      view
+        .getByRole("switch", { name: "把 Notion 加到我的应用" })
+        .getAttribute("aria-checked"),
+    ).toBe("true"),
+  );
+  expect(
+    view.getByText("已添加。关掉会删掉它，以及你的员工对它工具的访问。"),
+  ).toBeTruthy();
+  expect(
+    writes.filter((write) => write === "POST /api/plugins/servers"),
+  ).toHaveLength(1);
 });
 
 test("Routines' tool and per-Bot pages say always on, rather than offer a switch the server refuses", async () => {

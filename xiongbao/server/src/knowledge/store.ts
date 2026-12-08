@@ -1,15 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { type AuditEventInput, commitOwnerAssembly } from "../audit";
 import type { Database } from "../db/client";
 import { agentProfiles, agents } from "../db/schema";
 import {
+  knowledgeDirectories,
   knowledgeNotebooks,
   knowledgeSources,
 } from "../db/schema/knowledge-foundations";
 import { knowledgeBindings } from "../db/schema/knowledge-write-foundations";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import {
+  PROJECT_WIKI_DIRECTORY,
+  PROJECT_WIKI_MAX_LESSONS,
+  type ProjectWikiBook,
+  type ProjectWikiProvenance,
+  parseProvenance,
+} from "../../../shared/project-wiki";
 import { isPersonTenant, runAsTenant, tenantFrame } from "../tenant/context";
+
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 /**
  * A person's own knowledge base (D08, story RES1): notebooks, the text they keep in them, and which
@@ -78,6 +88,12 @@ export type KnowledgeNotebook = {
   revision: number;
   createdAt: Date;
   updatedAt: Date;
+  projectId: string | null;
+  projectWiki: ProjectWikiBook | null;
+};
+/** A notebook in the list: a project's wiki book also says how many pages and lessons it holds. */
+export type KnowledgeNotebookListing = KnowledgeNotebook & {
+  projectWikiCounts: { pages: number; lessons: number } | null;
 };
 export type KnowledgeSourceSummary = {
   id: string;
@@ -88,8 +104,15 @@ export type KnowledgeSourceSummary = {
   chars: number;
   revision: number;
   updatedAt: Date;
+  directoryId: string | null;
+  provenance: ProjectWikiProvenance | null;
 };
 export type KnowledgeSource = KnowledgeSourceSummary & { content: string };
+export type KnowledgeDirectory = {
+  id: string;
+  title: string;
+  parentId: string | null;
+};
 export type KnowledgeBinding = {
   agentId: string;
   notebookId: string;
@@ -134,6 +157,44 @@ export function inActorTenant<T>(
   if (frame !== undefined && frame !== "" && frame !== actorId)
     return Promise.reject(new KnowledgeScopeError());
   return runAsTenant(actorId, work);
+}
+
+/**
+ * How many sources of a project book carry `role` (`wiki` pages or `lesson`s), counted with the book
+ * row locked for the rest of `tx`: two writes at once cannot both be the one over the cap. The one
+ * count every writer of a project book checks its cap against, the coworker's and the person's alike.
+ */
+export async function lockedProjectWikiCount(
+  tx: Transaction,
+  actorId: string,
+  notebookId: string,
+  role: ProjectWikiProvenance["role"],
+): Promise<number> {
+  const [book] = await tx
+    .select({ id: knowledgeNotebooks.id })
+    .from(knowledgeNotebooks)
+    .where(
+      and(
+        eq(knowledgeNotebooks.id, notebookId),
+        eq(knowledgeNotebooks.tenantId, actorId),
+        eq(knowledgeNotebooks.ownerUserId, actorId),
+        isNull(knowledgeNotebooks.deletedAt),
+      ),
+    )
+    .for("update");
+  if (!book) throw new KnowledgeNotFoundError();
+  const [row] = await tx
+    .select({ count: sql<number>`count(*)`.mapWith(Number) })
+    .from(knowledgeSources)
+    .where(
+      and(
+        eq(knowledgeSources.notebookId, notebookId),
+        eq(knowledgeSources.tenantId, actorId),
+        eq(knowledgeSources.ownerUserId, actorId),
+        sql`${knowledgeSources.provenance} ->> 'role' = ${role}`,
+      ),
+    );
+  return row?.count ?? 0;
 }
 
 function title(value: unknown, what = "知识库"): string {
@@ -185,6 +246,28 @@ const notebookColumns = {
   revision: knowledgeNotebooks.revision,
   createdAt: knowledgeNotebooks.createdAt,
   updatedAt: knowledgeNotebooks.updatedAt,
+  projectId: knowledgeNotebooks.projectId,
+  projectWiki: knowledgeNotebooks.projectWiki,
+};
+type NotebookRow = {
+  id: string;
+  title: string;
+  revision: number;
+  createdAt: Date;
+  updatedAt: Date;
+  projectId: string | null;
+  projectWiki: unknown;
+};
+/** The book-level jsonb, read as the shape the wiki writes it in; anything else is no wiki. */
+const toNotebook = (row: NotebookRow): KnowledgeNotebook => {
+  const wiki = row.projectWiki;
+  return {
+    ...row,
+    projectWiki:
+      wiki && typeof wiki === "object" && !Array.isArray(wiki)
+        ? (wiki as ProjectWikiBook)
+        : null,
+  };
 };
 const sourceSummaryColumns = {
   id: knowledgeSources.id,
@@ -195,7 +278,18 @@ const sourceSummaryColumns = {
   chars: sql<number>`char_length(${knowledgeSources.content})`.mapWith(Number),
   revision: knowledgeSources.revision,
   updatedAt: knowledgeSources.updatedAt,
+  directoryId: knowledgeSources.directoryId,
+  provenance: knowledgeSources.provenance,
 };
+type SourceSummaryRow = Omit<KnowledgeSourceSummary, "provenance"> & {
+  provenance: unknown;
+};
+const toSummary = <T extends SourceSummaryRow>(
+  row: T,
+): Omit<T, "provenance"> & { provenance: ProjectWikiProvenance | null } => ({
+  ...row,
+  provenance: parseProvenance(row.provenance),
+});
 
 /** Moves a slice boundary off the second half of a surrogate pair, so an excerpt never splits one. */
 function boundary(content: string, at: number): number {
@@ -210,7 +304,11 @@ function boundary(content: string, at: number): number {
  * lowering can change a string's length (`İ` becomes two code units), and offsets found in the copy
  * would then cut the wrong window out of the original.
  */
-function excerptsOf(content: string, query: string, limit: number): string[] {
+export function excerptsOf(
+  content: string,
+  query: string,
+  limit: number,
+): string[] {
   const pattern = new RegExp(
     query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
     "giu",
@@ -263,7 +361,7 @@ export function createKnowledgeStore(database: Database) {
       )
       .limit(1);
     if (!row) throw new KnowledgeNotFoundError();
-    return row;
+    return toNotebook(row);
   };
 
   const sourceOf = async (
@@ -287,7 +385,7 @@ export function createKnowledgeStore(database: Database) {
       )
       .limit(1);
     if (!row) throw new KnowledgeNotFoundError("找不到这份资料。");
-    return row;
+    return toSummary(row);
   };
 
   /**
@@ -352,9 +450,9 @@ export function createKnowledgeStore(database: Database) {
       .orderBy(asc(knowledgeNotebooks.title));
 
   return {
-    async listNotebooks(actorId: string): Promise<KnowledgeNotebook[]> {
+    async listNotebooks(actorId: string): Promise<KnowledgeNotebookListing[]> {
       assertFrame(actorId);
-      return database
+      const rows = await database
         .select(notebookColumns)
         .from(knowledgeNotebooks)
         .where(
@@ -366,6 +464,42 @@ export function createKnowledgeStore(database: Database) {
         )
         .orderBy(desc(knowledgeNotebooks.updatedAt))
         .limit(500);
+      const notebooks = rows.map(toNotebook);
+      const wikiBooks = notebooks
+        .filter((notebook) => notebook.projectWiki !== null)
+        .map((notebook) => notebook.id);
+      const counts = new Map<string, { pages: number; lessons: number }>();
+      if (wikiBooks.length > 0) {
+        const role = sql<string>`${knowledgeSources.provenance} ->> 'role'`;
+        const grouped = await database
+          .select({
+            notebookId: knowledgeSources.notebookId,
+            role,
+            count: sql<number>`count(*)`.mapWith(Number),
+          })
+          .from(knowledgeSources)
+          .where(
+            and(
+              inArray(knowledgeSources.notebookId, wikiBooks),
+              eq(knowledgeSources.tenantId, actorId),
+              eq(knowledgeSources.ownerUserId, actorId),
+            ),
+          )
+          .groupBy(knowledgeSources.notebookId, role);
+        for (const row of grouped) {
+          const entry = counts.get(row.notebookId) ?? { pages: 0, lessons: 0 };
+          if (row.role === "wiki") entry.pages = row.count;
+          if (row.role === "lesson") entry.lessons = row.count;
+          counts.set(row.notebookId, entry);
+        }
+      }
+      return notebooks.map((notebook) => ({
+        ...notebook,
+        projectWikiCounts:
+          notebook.projectWiki === null
+            ? null
+            : (counts.get(notebook.id) ?? { pages: 0, lessons: 0 }),
+      }));
     },
 
     async createNotebook(
@@ -393,7 +527,7 @@ export function createKnowledgeStore(database: Database) {
             })
             .returning(notebookColumns);
           if (!row) throw new Error("Notebook insert returned no row.");
-          return { value: row, changed: true };
+          return { value: toNotebook(row), changed: true };
         },
       );
     },
@@ -401,7 +535,7 @@ export function createKnowledgeStore(database: Database) {
     async getNotebook(actorId: string, notebookId: string) {
       assertFrame(actorId);
       const notebook = await liveNotebook(actorId, notebookId);
-      const sources: KnowledgeSourceSummary[] = await database
+      const sourceRows = await database
         .select(sourceSummaryColumns)
         .from(knowledgeSources)
         .where(
@@ -412,6 +546,7 @@ export function createKnowledgeStore(database: Database) {
           ),
         )
         .orderBy(asc(knowledgeSources.title));
+      const sources: KnowledgeSourceSummary[] = sourceRows.map(toSummary);
       const bindings: KnowledgeBinding[] = await database
         .select({
           agentId: knowledgeBindings.agentId,
@@ -428,7 +563,24 @@ export function createKnowledgeStore(database: Database) {
           ),
         )
         .orderBy(asc(knowledgeBindings.agentId));
-      return { notebook, sources, bindings };
+      // A project book's sources sit in its 说明书 and 经验 directories; the screen groups them by
+      // these and writes a person's lesson into the 经验 one.
+      const directories: KnowledgeDirectory[] = await database
+        .select({
+          id: knowledgeDirectories.id,
+          title: knowledgeDirectories.title,
+          parentId: knowledgeDirectories.parentId,
+        })
+        .from(knowledgeDirectories)
+        .where(
+          and(
+            eq(knowledgeDirectories.notebookId, notebookId),
+            eq(knowledgeDirectories.tenantId, actorId),
+            eq(knowledgeDirectories.ownerUserId, actorId),
+          ),
+        )
+        .orderBy(asc(knowledgeDirectories.title));
+      return { notebook, sources, bindings, directories };
     },
 
     /** Rename with optimistic concurrency: a stale `revision` is a 409, never a silent overwrite. */
@@ -470,7 +622,7 @@ export function createKnowledgeStore(database: Database) {
             )
             .returning(notebookColumns);
           if (!row) throw new KnowledgeConflictError();
-          return { value: row, changed: true };
+          return { value: toNotebook(row), changed: true };
         },
       );
     },
@@ -520,6 +672,8 @@ export function createKnowledgeStore(database: Database) {
             .update(knowledgeNotebooks)
             .set({
               deletedAt: new Date(),
+              // A deleted wiki book gives its project back: one project, one live book.
+              projectId: null,
               updatedAt: new Date(),
               revision: sql`${knowledgeNotebooks.revision} + 1`,
             })
@@ -562,7 +716,50 @@ export function createKnowledgeStore(database: Database) {
       const name = title(body.title, "资料");
       const kind = kindOf(body.kind);
       const { content, digest } = contentOf(body.content);
-      await liveNotebook(actorId, notebookId);
+      const notebook = await liveNotebook(actorId, notebookId);
+      let directoryId: string | null = null;
+      let provenance: ProjectWikiProvenance | null = null;
+      if (body.directoryId !== undefined && body.directoryId !== null) {
+        if (
+          typeof body.directoryId !== "string" ||
+          !UUID.test(body.directoryId)
+        )
+          throw new KnowledgeNotFoundError("找不到这个目录。");
+        const [directory] = await database
+          .select({
+            id: knowledgeDirectories.id,
+            title: knowledgeDirectories.title,
+          })
+          .from(knowledgeDirectories)
+          .where(
+            and(
+              eq(knowledgeDirectories.id, body.directoryId),
+              eq(knowledgeDirectories.notebookId, notebookId),
+              eq(knowledgeDirectories.tenantId, actorId),
+              eq(knowledgeDirectories.ownerUserId, actorId),
+            ),
+          )
+          .limit(1);
+        if (!directory) throw new KnowledgeNotFoundError("找不到这个目录。");
+        directoryId = directory.id;
+        // A person adding to a project book's lessons directory is writing a lesson of their own.
+        if (
+          notebook.projectWiki !== null &&
+          directory.title === PROJECT_WIKI_DIRECTORY.lesson
+        )
+          provenance = {
+            role: "lesson",
+            key: null,
+            summary: "",
+            cites: [],
+            commit: null,
+            editedByPerson: true,
+            stale: false,
+            staleFiles: [],
+            importance: 3,
+            unread: [],
+          };
+      }
       const id = randomUUID();
       return commitOwnerAssembly(
         database,
@@ -575,6 +772,14 @@ export function createKnowledgeStore(database: Database) {
           chars: chars(content),
         }),
         async (tx) => {
+          if (
+            provenance?.role === "lesson" &&
+            (await lockedProjectWikiCount(tx, actorId, notebookId, "lesson")) >=
+              PROJECT_WIKI_MAX_LESSONS
+          )
+            throw new KnowledgeRefusedError(
+              `经验最多 ${PROJECT_WIKI_MAX_LESSONS} 条。删掉几条再记。`,
+            );
           const [row] = await tx
             .insert(knowledgeSources)
             .values({
@@ -588,6 +793,8 @@ export function createKnowledgeStore(database: Database) {
               content,
               digest,
               status: "ready",
+              ...(directoryId === null ? {} : { directoryId }),
+              ...(provenance === null ? {} : { provenance }),
             })
             .returning({
               ...sourceSummaryColumns,
@@ -598,7 +805,7 @@ export function createKnowledgeStore(database: Database) {
             .update(knowledgeNotebooks)
             .set({ updatedAt: new Date() })
             .where(eq(knowledgeNotebooks.id, notebookId));
-          return { value: row, changed: true };
+          return { value: toSummary(row), changed: true };
         },
       );
     },
@@ -657,6 +864,14 @@ export function createKnowledgeStore(database: Database) {
                     content: next.content,
                     digest: next.digest,
                   }),
+              // A person's edit to a wiki page or lesson is theirs from now on, so a regeneration
+              // knows not to overwrite it. Saving it is their call on whether it still holds, so a
+              // 「可能过时」mark goes with it.
+              ...(current.provenance === null
+                ? {}
+                : {
+                    provenance: sql`${knowledgeSources.provenance} || '{"editedByPerson":true,"stale":false,"staleFiles":[]}'::jsonb`,
+                  }),
               revision: sql`${knowledgeSources.revision} + 1`,
               updatedAt: new Date(),
             })
@@ -678,7 +893,7 @@ export function createKnowledgeStore(database: Database) {
             .update(knowledgeNotebooks)
             .set({ updatedAt: new Date() })
             .where(eq(knowledgeNotebooks.id, notebookId));
-          return { value: row, changed: true };
+          return { value: toSummary(row), changed: true };
         },
       );
     },

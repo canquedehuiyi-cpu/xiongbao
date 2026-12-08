@@ -84,7 +84,8 @@ test("the team edition keeps the 能力 page and its tabs", async () => {
       .getByRole("link", { name: "知识库" })
       .getAttribute("aria-current"),
   ).toBe("page");
-  expect(within(tabs).queryByRole("link", { name: "技能" })).toBeNull();
+  // 技能回到能力里成了市场的页签（设计 §5.1）。
+  expect(within(tabs).getByRole("link", { name: "技能" })).toBeTruthy();
 });
 
 test("个人版 /team-bots 去 /bots；/capabilities 去知识库", async () => {

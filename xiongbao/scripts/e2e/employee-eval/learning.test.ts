@@ -308,7 +308,26 @@ test("a refused or bounced call also prints the first 120 characters of its resu
     " 1. deliver_task [参数 2 字 / 结果 18 字] {} → [refused] 这件活 还没接下",
   );
   expect(lines[1]?.endsWith(` → ${bounced.slice(0, 120)}`)).toBe(true);
-  expect(lines[2]).toBe(" 3. deliver_task [参数 2 字 / 结果 18 字] {}");
+  expect(lines[2]).toBe(
+    ' 3. deliver_task [参数 2 字 / 结果 18 字] {} → {"delivered":true}',
+  );
+});
+
+test("a deliver_task line always ends with what it answered, cut to 200 characters", () => {
+  const plain = "这是一段五十八个字左右的普通返回文本".repeat(3).slice(0, 58);
+  const long = "长".repeat(300);
+  const lines = callTrace(
+    [
+      { name: "deliver_task", args: "{}", result: plain },
+      { name: "deliver_task", args: "{}", result: long },
+      { name: "computer_read_file", args: "{}", result: "普通结果" },
+    ],
+    8,
+  );
+  expect(lines[0]?.endsWith(` → ${plain}`)).toBe(true);
+  expect(lines[1]?.endsWith(` → ${"长".repeat(200)}`)).toBe(true);
+  expect(lines[1]?.endsWith("长".repeat(201))).toBe(false);
+  expect(lines[2]).not.toContain("→");
 });
 
 test("the server's own refusal marker and an escaped bounced answer are printed too", () => {

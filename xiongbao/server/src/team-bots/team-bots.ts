@@ -9,10 +9,22 @@
  * PRIVATE CHATS. A teammate's conversation is an ordinary channel of their own, and channels are
  * membership-scoped, so the owner cannot read it and it cannot read theirs. Nothing here changes that.
  *
- * WHOSE ACCOUNTS. A Team Bot reaches a connected app as its OWNER when the owner has connected it,
- * the same for everyone. A teammate's OWN account on a server the owner has not connected is used
- * only with their consent: Allow once, Always allow for this Bot, or Skip. Everything else about the
- * call (grant, policy, approvals, audit) is still decided as the teammate who is asking.
+ * WHO PUBLISHES (规格 §5.2a，用户选甲). Only an administrator: a published Bot is the site's own Bot
+ * for everybody, like a site preset. Publishing takes off every grant of the owner's own apps (`own-`
+ * rows), and a published Bot carries site presets only (the plugin store resolves its apps that way).
+ * Members' Bots published before this rule are returned to their owners once, at start
+ * (`./return-members-bots`). An administrator who is later demoted keeps what they published; they
+ * just cannot publish again.
+ *
+ * WHOSE ACCOUNTS. A Team Bot reaches a connected app as the person ASKING, never as its owner
+ * (规格 §5.2a): among strangers, publishing must not hand the publisher's mailbox to everybody. The
+ * asker's own account is used only with their consent: Allow once, Always allow for this Bot, or
+ * Skip. Everything about the call (grant, policy, approvals, audit) is decided as the asker.
+ *
+ * PUBLIC BOTS (用户 2026-12-04 定：公开员工按发布员工处理). Another person's public Bot is treated
+ * like a published one whenever somebody other than its owner uses it: site presets only, the
+ * asker's own account, the same consent card. Its owner using it is still "their own Bot". Both
+ * questions are answered in one place, `./shared-bot`, which the plugin store asks too.
  *
  * WHERE THE ROWS LIVE (G01-E P9). A published Bot lives in the shared `team` tenant, moved there by
  * its owner (`moveToTeam`), and its publication, audience and assignment rows are stamped `team` too:
@@ -33,6 +45,7 @@ import {
   OwnerlessBotPrivateError,
 } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
+import { createAuditStore, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { agents, users } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
@@ -45,7 +58,7 @@ import {
   teamBotPublications,
 } from "../db/schema/team-bots";
 import { PLATFORM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
-import { grantedByOwner } from "../plugins/owner-grants";
+import { ownerIsAdmin } from "../plugins/owner-is-admin";
 import { PluginRefusedError } from "../plugins/store";
 import { capabilityFor, currentTenant } from "../tenant/context";
 import {
@@ -54,6 +67,7 @@ import {
   PLACEHOLDER_BOT_NAMES,
   teamBotAccess,
 } from "./access";
+import { asksConsent, sharedBot } from "./shared-bot";
 
 export { teamBotAccess } from "./access";
 
@@ -66,12 +80,69 @@ export class TeamBotRefusedError extends Error {
     this.name = "TeamBotRefusedError";
   }
 }
-/** The person may not publish Team Bots at all: an administrator turned the switch off. */
+/** The person may not publish Team Bots at all: not an administrator, or an administrator turned the switch off. */
 export class TeamBotForbiddenError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "TeamBotForbiddenError";
   }
+}
+
+/** 普通用户发布时的那句话（规格 §5.2a）。 */
+const PUBLISH_ADMIN_ONLY = "只有管理员能把员工发布给大家。";
+
+/**
+ * 撤掉一位员工身上指向 `ownerId` 自己的应用（`own-` 行）的每一条授予。在主人的帧里、发布的事务里
+ * 调用：主人的帧读得到他自己的行，也删得掉员工身上的授予（员工还在他名下，或已在 `team` 而他是主人）。
+ *
+ * 每撤一条写一行轨迹，和别处撤授予（store 的 `revokeAppGrantsOn`）同一个样子（`plugin_revoked`），多说一句
+ * 是因为发布（`reason: published`）。轨迹在同一个事务里写：发布没成，授予和轨迹一起不算。
+ */
+async function revokeOwnAppGrants(
+  tx: Parameters<Parameters<Database["transaction"]>[0]>[0],
+  botId: string,
+  ownerId: string,
+): Promise<void> {
+  const ownApps = await tx
+    .select({ id: mcpServers.id, key: mcpServers.catalogueKey })
+    .from(mcpServers)
+    .where(
+      and(eq(mcpServers.tenantId, ownerId), sql`${mcpServers.id} like 'own-%'`),
+    );
+  const keys = [
+    ...new Set(
+      ownApps.flatMap((row) => (row.key ? [row.key, row.id] : [row.id])),
+    ),
+  ];
+  if (!keys.length) return;
+  const removed = await tx
+    .delete(pluginGrants)
+    .where(
+      and(
+        eq(pluginGrants.agentId, botId),
+        eq(pluginGrants.kind, "mcp"),
+        inArray(sql`split_part(${pluginGrants.ref}, '/', 1)`, keys),
+      ),
+    )
+    .returning({ ref: pluginGrants.ref, grantedAs: pluginGrants.grantedAs });
+  const trail = createAuditStore(tx as unknown as Database);
+  for (const { ref, grantedAs } of removed.sort((a, b) =>
+    a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0,
+  ))
+    await recordAuditEvent(trail, {
+      eventType: "configuration.changed",
+      targetType: "mcp_tool",
+      targetId: ref,
+      payload: {
+        actor: ownerId,
+        change: "plugin_revoked",
+        kind: "mcp",
+        ref,
+        bot: botId,
+        ...(grantedAs === "owner" ? { grantedAs: "owner" } : {}),
+        reason: "published",
+      },
+    });
 }
 
 export class TeamBotNotFoundError extends Error {
@@ -231,30 +302,6 @@ export function createTeamBots(options: {
   }
 
   /**
-   * Whether this action is on the Bot only because its owner gave it one of their own apps
-   * (`plugin_grants.granted_as = owner`, X3), or a grant from before the column whose granter is the
-   * Bot's owner (`grantedByOwner`, failing closed). A grant an administrator made is not. Read in the
-   * asker's frame, which sees a Team Bot's `team` grants.
-   */
-  async function givenByOwner(botId: string, ref: string): Promise<boolean> {
-    const [grant] = await database
-      .select({
-        grantedAs: pluginGrants.grantedAs,
-        grantedBy: pluginGrants.grantedBy,
-      })
-      .from(pluginGrants)
-      .where(
-        and(
-          eq(pluginGrants.kind, "mcp"),
-          eq(pluginGrants.ref, ref),
-          eq(pluginGrants.agentId, botId),
-        ),
-      )
-      .limit(1);
-    return grant ? grantedByOwner(database, botId, grant) : false;
-  }
-
-  /**
    * The Bot as its owner, for owner-only acts; administrators may unpublish and assign.
    *
    * Read in the frame the caller runs in: the owner's own, or, for an administrator, the one the
@@ -318,42 +365,31 @@ export function createTeamBots(options: {
     },
 
     /**
-     * Whose account a Team Bot's call to `ref` goes out on, for the person asking.
+     * Whose account a Team Bot's call to `ref` goes out on, for the person asking: always the asker
+     * (规格 §5.2a). Never the owner's, whatever the owner connected and whoever made the grant: a
+     * published Bot is the site's, used by strangers, and the publisher's own accounts stay theirs.
      *
-     * The asker, for anything that is not a Team Bot or is theirs, and for a server nobody has a
-     * personal account on (a shared credential reaches the same place whoever asks). The owner, where
-     * the owner connected it. The asker's own account only with a standing or one-time consent;
-     * without one the call is refused with the card's marker, and nothing is sent.
-     *
-     * NEVER THE OWNER'S FOR A GRANT THE OWNER MADE (X3, owner app grants). Where the owner
-     * gave the Bot this action of one of their own apps (`plugin_grants.granted_as = owner`), the
-     * owner's connection is not asked about: the call goes on as though the owner had none, which is
-     * the asker's own account — with their consent, or refused to connect. An owner giving their Bot
-     * their Gmail decided about their own mailbox for their own use; publishing the Bot afterwards
-     * must not turn that into every teammate's access to it. Only an administrator's grant can put a
-     * Team Bot on its owner's account.
+     * On a Bot somebody else published, or somebody else's public Bot (`./shared-bot`), the asker's
+     * own account is reached only with their consent:
+     * a standing or one-time consent, or the call is refused with the card's marker and nothing is
+     * sent. A server nobody connects a personal account on (a site credential reaches the same place
+     * whoever asks) needs none.
      */
     credentialActorFor(actorId: string, botId: string) {
       return async (ref: string): Promise<string> => {
-        const published = await publication(botId);
-        const owner = published?.ownerUserId;
-        if (!owner || owner === actorId) return actorId;
+        if (!asksConsent(await sharedBot(database, botId), actorId))
+          return actorId;
         const serverId = ref.split("/")[0] ?? "";
         /*
-         * The asker's own sign-in: never the owner's, and only with the asker's consent (I-1).
-         * Asked here without spending a one-time consent: that is spent by {@link ownSignInConsent},
-         * which the plugin store asks against the very row it sends the token for, so a server
-         * marked between this read and that one is still asked about (re-review N-1).
+         * The asker's own sign-in, only with the asker's consent (I-1). Asked here without spending a
+         * one-time consent: that is spent by {@link ownSignInConsent}, which the plugin store asks
+         * against the very row it sends the token for, so a server marked between this read and that
+         * one is still asked about (re-review N-1).
          */
         if (await reachedOnOwnSignIn(serverId)) {
           await consentOrCard(actorId, botId, serverId, { spend: false });
           return actorId;
         }
-        if (
-          !(await givenByOwner(botId, ref)) &&
-          (await connectedServers(owner)).has(serverId)
-        )
-          return owner;
         if (!(await connectedServers(actorId)).has(serverId)) return actorId;
         await consentOrCard(actorId, botId, serverId, { spend: true });
         return actorId;
@@ -375,8 +411,7 @@ export function createTeamBots(options: {
       botId: string,
       serverId: string,
     ): Promise<void> {
-      const owner = (await publication(botId))?.ownerUserId;
-      if (!owner || owner === actorId) return;
+      if (!asksConsent(await sharedBot(database, botId), actorId)) return;
       await consentOrCard(actorId, botId, serverId, { spend: true });
     },
 
@@ -386,24 +421,17 @@ export function createTeamBots(options: {
      * every call already does.
      *
      * {@link credentialActorFor}'s answer, read without acting on it. That one spends a one-time
-     * consent and raises a card, and both need a person present. So here the owner's account is no
-     * (it is not what the asker connected), a one-time consent is no (it was for one call they made),
-     * no consent is no, and a standing consent, for this Bot or every Bot, is yes.
+     * consent and raises a card, and both need a person present. So here a one-time consent is no (it
+     * was for one call they made), no consent is no, and a standing consent, for this Bot or every
+     * Bot, is yes.
      */
     async unaskedOwnAccount(
       actorId: string,
       botId: string,
     ): Promise<((ref: string) => Promise<boolean>) | null> {
-      const owner = (await publication(botId))?.ownerUserId;
-      if (!owner || owner === actorId) return null;
+      if (!asksConsent(await sharedBot(database, botId), actorId)) return null;
       return async (ref) => {
         const serverId = ref.split("/")[0] ?? "";
-        if (
-          !(await reachedOnOwnSignIn(serverId)) &&
-          !(await givenByOwner(botId, ref)) &&
-          (await connectedServers(owner)).has(serverId)
-        )
-          return false;
         const [consent] = await database
           .select({ decision: teamBotConsents.decision })
           .from(teamBotConsents)
@@ -467,7 +495,7 @@ export function createTeamBots(options: {
         await database.delete(teamBotConsents).where(scope);
         return;
       }
-      if (!(await publication(botId))) throw new TeamBotNotFoundError();
+      if (!(await sharedBot(database, botId))) throw new TeamBotNotFoundError();
       if (decision === "allow_all_team_bots") {
         await database
           .insert(teamBotConsentDefaults)
@@ -518,6 +546,9 @@ export function createTeamBots(options: {
         if (!allowed)
           throw new TeamBotForbiddenError(capabilityRefusal("teamBots"));
       }
+      // 只有管理员能发布（规格 §5.2a）：按 `user_roles` 此刻的角色，不按会话里写的。
+      if (!(await ownerIsAdmin(database, actor.id)))
+        throw new TeamBotForbiddenError(PUBLISH_ADMIN_ONLY);
       const bot = await owned(actor, botId, false);
       // Only a Bot kept under the owner's own account (or already in `team`) moves to `team`. One
       // still stamped `system` from before G01-E is the deployment's row, which the owner's frame
@@ -560,6 +591,12 @@ export function createTeamBots(options: {
           "Name at least one person or group, or publish to the whole team.",
         );
       await database.transaction(async (tx) => {
+        /*
+         * 发布出去的员工只带站点预置（规格 §5.2a）：先撤掉它身上指向主人自己的应用（`own-` 行）的授予，
+         * 再搬进 `team`。授予按应用的键记（目录键，或没有目录键时行自己的编号），所以按这两样认。
+         * 同一个目录键也有站点预置的，这一条一样撤掉：它原来用的是主人自己的那一行。
+         */
+        await revokeOwnAppGrants(tx, botId, actor.id);
         // The Bot itself first: its audience reads it through `team`, and the publication's own
         // write policy asks that the profile be the caller's `team` profile.
         if (bot.stamp !== TEAM_TENANT) await moveToTeam(tx, botId);
@@ -576,7 +613,11 @@ export function createTeamBots(options: {
             // `published_by` is a fixed link (0122 row guard); only the owner publishes anyway.
             set: { audience: input.audience },
           })
-          .returning({ agentId: teamBotPublications.agentId });
+          .returning({
+            agentId: teamBotPublications.agentId,
+            // A row the upsert inserted has no deleting transaction yet; one it updated does.
+            inserted: sql<boolean>`(xmax = 0)`,
+          });
         if (published.length !== 1) throw new TeamBotNotFoundError();
         await tx
           .delete(teamBotAudience)
@@ -597,6 +638,24 @@ export function createTeamBots(options: {
         ];
         if (input.audience === "people" && rows.length)
           await tx.insert(teamBotAudience).values(rows);
+        // In the same transaction: a publish that did not happen leaves no row.
+        await recordAuditEvent(createAuditStore(tx as unknown as Database), {
+          eventType: "team_bot.published",
+          targetType: "agent",
+          targetId: botId,
+          actorUserId: actor.id,
+          payload: {
+            change: published[0]?.inserted ? "published" : "audience_changed",
+            name: bot.name,
+            audience: input.audience,
+            // By account rather than by the address typed: an address can change hands.
+            people:
+              input.audience === "people"
+                ? people.map((person) => person.id).sort()
+                : [],
+            groups: input.audience === "people" ? groups : [],
+          },
+        });
       });
     },
 
@@ -633,7 +692,10 @@ export function createTeamBots(options: {
         const removed = await tx
           .delete(teamBotPublications)
           .where(eq(teamBotPublications.agentId, botId))
-          .returning({ agentId: teamBotPublications.agentId });
+          .returning({
+            agentId: teamBotPublications.agentId,
+            audience: teamBotPublications.audience,
+          });
         if (!removed.length) throw new TeamBotNotFoundError();
         // Thrown inside the transaction, so the delete above is rolled back.
         if (!ownerUserId && bot.visibility !== "public")
@@ -647,6 +709,20 @@ export function createTeamBots(options: {
           bot.visibility !== "public"
         )
           await moveToOwner(tx, botId, ownerUserId);
+        // In this frame (the owner's, or `platform` for a Bot nobody owns), naming who did it.
+        await recordAuditEvent(createAuditStore(tx as unknown as Database), {
+          eventType: "team_bot.unpublished",
+          targetType: "agent",
+          targetId: botId,
+          actorUserId: actor.id,
+          payload: {
+            name: bot.name,
+            audience: removed[0]?.audience,
+            owner: ownerUserId,
+            // A public Bot stays reachable unpublished; a private one goes back to its owner.
+            visibility: bot.visibility,
+          },
+        });
       });
     },
 
@@ -689,10 +765,12 @@ export function createTeamBots(options: {
       if (!removed.length) throw new TeamBotNotFoundError();
     },
 
-    /** Whether this is a Team Bot somebody else published, where this person's accounts need their consent. */
+    /**
+     * Whether this is a Team Bot somebody else published, or somebody else's public Bot (`./shared-bot`),
+     * where this person's accounts need their consent.
+     */
     async publishedByAnother(actorId: string, botId: string): Promise<boolean> {
-      const owner = (await publication(botId))?.ownerUserId;
-      return Boolean(owner) && owner !== actorId;
+      return asksConsent(await sharedBot(database, botId), actorId) !== null;
     },
 
     /** Whether this Bot is in this person's sidebar by assignment, which they cannot hide. */
@@ -802,6 +880,8 @@ export function createTeamBots(options: {
      * `system` from before G01-E is left off; `publish` refuses it.
      */
     async publishable(actor: AgentActor) {
+      // 只有管理员能发布（规格 §5.2a）：别人的发布列表是空的，页面上就没有发布的入口。
+      if (!(await ownerIsAdmin(database, actor.id))) return [];
       return database
         .select({
           id: agents.id,

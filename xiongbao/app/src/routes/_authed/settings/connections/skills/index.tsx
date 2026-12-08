@@ -14,7 +14,7 @@ import { useAnchorScroll } from "@/lib/settings/use-anchor-scroll";
  * 设置 › 技能）。两者都落在 `#team-skills`，旧的 `/admin/skills`、`/settings/skills` 带着它来（U23、U26）。
  *
  * 写技能、改技能、读正文都是地址参数而不是路由（`?new=true`、`?edit=<slug>`、`?view=<slug>`），所以面板打开
- * 时列表仍在后面，也能分享、刷新，按后退就关上。`/capabilities/skills`、`/skills` 与 `/resources?tab=skills`
+ * 时列表仍在后面，也能分享、刷新，按后退就关上。`/skills` 与 `/resources?tab=skills`
  * 的重定向把参数照带过来（U29、U30、U62）。
  */
 const skillsSearchSchema = z.object({

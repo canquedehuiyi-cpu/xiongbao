@@ -39,13 +39,13 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
-import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { shortName } from "@/lib/brand";
 import { ALWAYS_ON_APP } from "@/lib/connections/rows";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { APPS_BACK, useManagePaths } from "@/lib/manage-paths";
 import {
   connectAccountMutationOptions,
+  disconnectOwnGrantMutationOptions,
   invalidatePlugins,
 } from "@/lib/plugins/mutations";
 import {
@@ -60,6 +60,7 @@ import {
   personalConnections,
   pluginsPageQueryOptions,
   pluginsProvider,
+  serverForViewer,
 } from "@/lib/plugins/queries";
 import { searchTextEntry } from "@/lib/search-text";
 import { shows, useSettingsAudience } from "@/lib/settings/audience";
@@ -183,7 +184,11 @@ function RouteComponent() {
   const audience = useSettingsAudience();
   const teamAdmin = shows(TEAM_ADMIN, audience);
   useAnchorScroll(audience.ready);
-  const team = teamAdmin ? <PluginPage part="team" pluginKey={key} /> : null;
+  /*
+   * 团队版人人都画这一节，由 `PluginPage` 自己决定画什么：站点预置的设置只给管理员；看的人自己的应用、还
+   * 没人加的目录条目人人都能设置（「我的应用」，规格 §5.6）。
+   */
+  const team = personal ? null : <PluginPage part="team" pluginKey={key} />;
   // Held for this visit, keyed on the app, and dropped from the address below.
   const [arrival] = useState(() => ({
     key,
@@ -302,7 +307,13 @@ function AppConnectionPage({
   const plugins = useQuery(pluginsPageQueryOptions());
   const connections = useQuery(connectionsQueryOptions());
   const [notice, setNotice] = useState<string | null>(null);
+  /** 断开成功之后的那句说明：不是错误，所以和 `notice` 分开画。 */
+  const [ended, setEnded] = useState<string | null>(null);
   const queryClient = useQueryClient();
+  const disconnect = useMutation({
+    ...disconnectOwnGrantMutationOptions(queryClient),
+    onError: (thrown: Error) => setNotice(thrown.message),
+  });
 
   const connect = useMutation({
     ...connectAccountMutationOptions(),
@@ -344,10 +355,24 @@ function AppConnectionPage({
    * row `team:<catalogue key>`, while the catalogue and old links name the key, and a connection names
    * the row. Either finds the row; the catalogue entry is then looked up by the row's own app key.
    */
-  const server = (plugins.data?.servers ?? []).find(
-    (s) => s.id === key || appKeyOf(s) === key,
+  /*
+   * 团队版成员打开用站点账号的预置（`siteAccount`）：那一份只给管理员的员工用，他连不上它，也不该在这里
+   * 看到给它的「连接」。他已经加了自己的一份时，上半页读他自己那一行（`server`），连接状态是他自己的；
+   * 还没加时 `besideSitePreset`，下面画一句说明。管理员、普通预置照旧。见 `serverForViewer`。
+   */
+  const audience = useSettingsAudience();
+  const member =
+    audience.ready && audience.edition === "team" && !audience.isAdmin;
+  const { found, server, besideSitePreset } = serverForViewer(
+    plugins.data?.servers,
+    key,
+    member,
   );
-  const appKey = server ? appKeyOf(server) : key;
+  const appKey = found ? appKeyOf(found) : key;
+  /*
+   * 对这一行的读和写用的编号：读的是他自己那一份时用它的行 id；别的情况照旧用地址里的键，服务器两种都认。
+   */
+  const rowId = server !== undefined && server !== found ? server.id : key;
   const entry = plugins.data?.catalogue.find((item) => item.key === appKey);
   const enabled = server !== undefined;
   /*
@@ -375,7 +400,7 @@ function AppConnectionPage({
    * from before a disconnect is never drawn beside "Connect".
    */
   const siblings = useQuery({
-    ...connectionSiblingsQueryOptions(key),
+    ...connectionSiblingsQueryOptions(rowId),
     enabled: brokered && connection !== undefined,
   });
   const siblingsNotice =
@@ -394,18 +419,10 @@ function AppConnectionPage({
    * one state for the whole toolkit — so every Composio render is unchanged.
    */
   const perActionGrants = plugins.data?.authorizesPerAction ?? false;
-  /* Who is asking only matters to a Shared app's Authorize, so it is not read for anything else. */
-  const sharedHere = server?.accountMode === "shared";
   /*
-   * Also read for an app only an administrator connects（本产品的 `adminConnectOnly`）: a member is
-   * told an administrator has to connect it rather than offered a Connect the server refuses.
+   * 谁能连、谁能授权不再在这里按角色猜：服务器在每一行上答 `canConnect`（共用账号、只有管理员能连的站点
+   * 账号对普通用户是 false；看的人自己的应用总是 true），下面照它画（规格 §5.6）。
    */
-  const me = useQuery({
-    ...currentUserQueryOptions(),
-    enabled:
-      (perActionGrants && sharedHere) || server?.adminConnectOnly === true,
-  }).data;
-  const isAdmin = me?.role === "admin";
   const appNames = [key, server?.title ?? key];
 
   /* Everything the brokered row below reads and does. See `brokered-account-row.tsx`. */
@@ -419,7 +436,7 @@ function AppConnectionPage({
     recorded: connection !== undefined,
     report: setNotice,
     returnTo: "settings",
-    serverId: key,
+    serverId: rowId,
     /*
      * Off the same row `recorded` is read from, and absent where you have never connected this app:
      * with no row there is nothing that could have been checked, which is what the server's own
@@ -453,7 +470,8 @@ function AppConnectionPage({
    * and this gated on `plugins` alone — so a connections read still in flight drew the row with the
    * whole of its state defaulted to "you have never connected this".
    */
-  if (plugins.isPending || connections.isPending) {
+  /* 受众也要等：没读完时成员会先看到预置的「连接」，再换掉。 */
+  if (plugins.isPending || connections.isPending || !audience.ready) {
     return <PageShell title="账号">{null}</PageShell>;
   }
 
@@ -533,6 +551,31 @@ function AppConnectionPage({
   }
 
   /*
+   * 成员打开用站点账号的预置，还没加自己的一份：不给预置画他个人的「连接」，只说一句那一份是谁用的。
+   * 下面「我的应用」一节让他加自己的一份；加了以后这一页读他自己那一行。
+   */
+  if (besideSitePreset && found) {
+    return (
+      <PageShell backButton={back} title={entry?.title ?? found.title}>
+        <ReturnToConversation />
+        <PageSection>
+          <PageRows className="mt-0">
+            <Item size="sm">
+              <ItemContent>
+                <ItemTitle>站点的这一份</ItemTitle>
+                <ItemDescription>
+                  这个应用用的是站点的共用账号，只给管理员的员工用。
+                </ItemDescription>
+              </ItemContent>
+            </Item>
+          </PageRows>
+        </PageSection>
+        {team}
+      </PageShell>
+    );
+  }
+
+  /*
    * A SHARED APP, BEFORE THE BROKERED BRANCH BELOW GETS A LOOK AT IT.
    *
    * `brokered` above already reads false for one of these — `brokeredFor` is what pulls a Shared
@@ -580,10 +623,11 @@ function AppConnectionPage({
         {perActionGrants ? (
           <GrantList
             appNames={appNames}
-            canAuthorize={isAdmin}
+            /* 服务器的判断：共用账号只有管理员授权；自己的应用自己授权（规格 §5.6）。 */
+            canAuthorize={server.canConnect !== false}
             landedAction={landedAction}
             returnTo="settings"
-            serverId={key}
+            serverId={rowId}
           />
         ) : null}
         {team}
@@ -672,7 +716,8 @@ function AppConnectionPage({
                  types never leaves this page — but which Bots can read this person's mail is the
                  whole point of the screen and holds for both kinds. */
               disconnectedReassurance={reassurance}
-              needsAdmin={server.adminConnectOnly === true && !isAdmin}
+              /* 服务器的判断：只有管理员能连的站点账号；看的人自己的应用从不需要管理员（规格 §5.6）。 */
+              needsAdmin={server.canConnect === false}
               notice={siblingsNotice ?? undefined}
               provider={provider}
               title={server.title}
@@ -686,7 +731,7 @@ function AppConnectionPage({
             canAuthorize
             landedAction={landedAction}
             returnTo="settings"
-            serverId={key}
+            serverId={rowId}
           />
         ) : null}
         {team}
@@ -699,22 +744,47 @@ function AppConnectionPage({
    * administrator has not enabled cannot be consented to — there is no OAuth client behind it. Both
    * say which it is rather than drawing a switch that cannot work.
    */
+  /*
+   * 地址里的应用不存在（删掉了，或者链接写错了）：标题不用地址里的编号，也不说「不需要你自己连接」。
+   */
+  if (server === undefined && entry === undefined) {
+    return (
+      <PageShell backButton={back} title="找不到这个应用">
+        <ReturnToConversation />
+        <PageEmpty icon={IconAppsOff} title="可能已经删掉了">
+          这个应用可能已经删掉，或者链接写错了。回到「连接」重新打开它。
+        </PageEmpty>
+      </PageShell>
+    );
+  }
+
   if (entry?.auth !== "user-oauth") {
+    /*
+     * 看的人自己的应用（按地址加的没有目录条目）、还没人加的目录条目，说的都是他自己的事：密钥是他在下面
+     * 填的，或者先把它加到「我的应用」。标题用应用的名字，从不用行的编号（`own-…`）。
+     */
+    const mine = server?.mine === true;
+    const addable = server === undefined && entry !== undefined;
     return (
       <PageShell
         backButton={back}
         description="这个应用不需要你自己连接。"
-        title={entry?.title ?? key}
+        title={entry?.title ?? server?.title ?? key}
       >
         <ReturnToConversation />
-        <PageEmpty
-          icon={entry ? IconUsers : IconAppsOff}
-          title={entry ? "团队账号" : "找不到这个应用"}
-        >
-          {entry
-            ? "员工用这个应用的一个团队账号，所有人都一样。"
-            : `${shortName()}没有叫这个名字的应用。`}
-        </PageEmpty>
+        {mine ? (
+          <PageEmpty icon={IconUsers} title="你自己的应用">
+            员工用你在下面设置的东西访问它，只有你的员工会用。
+          </PageEmpty>
+        ) : addable ? (
+          <PageEmpty icon={IconUsers} title="还没有添加">
+            在下面把它加到「我的应用」，再装给你的员工。
+          </PageEmpty>
+        ) : (
+          <PageEmpty icon={IconUsers} title="团队账号">
+            员工用这个应用的一个团队账号，所有人都一样。
+          </PageEmpty>
+        )}
         {team}
       </PageShell>
     );
@@ -732,6 +802,11 @@ function AppConnectionPage({
           {notice}
         </p>
       ) : null}
+      {ended ? (
+        <p className="break-words text-muted-foreground text-sm" role="status">
+          {ended}
+        </p>
+      ) : null}
 
       {/* One decision, so no heading: it would only repeat the row's own title. */}
       <PageSection>
@@ -743,7 +818,7 @@ function AppConnectionPage({
               <ItemTitle>你的账号</ItemTitle>
               <ItemDescription>
                 {!enabled
-                  ? "暂时还不能用。管理员要先打开它。"
+                  ? "还没有添加。在下面把它加到「我的应用」，再连接你的账号。"
                   : connection
                     ? "你允许的员工会以你的身份使用它，只能看到你能看到的东西。"
                     : `没有员工能以你的身份使用它。连接时会带你到 ${entry.vendor} 那边授权。`}
@@ -777,21 +852,39 @@ function AppConnectionPage({
                    * most needs to be legible.
                    */}
                   <DropdownMenuContent align="end" className="w-auto">
+                    {/*
+                     * 再授权一次，回来替换现在这一份：授权快过期了、换一个账号、或者厂商那边少给了
+                     * 权限，都是这一步。走的就是「连接」那一条，服务端把新的令牌换上、旧的作废。
+                     */}
                     <DropdownMenuItem
-                      onClick={() =>
-                        /*
-                         * NOT BUILT YET, and it says so rather than appearing to work.
-                         *
-                         * Withdrawing is three acts — revoke at the vendor, revoke the vault
-                         * credential, delete the row — and none exist. An item that closed the menu
-                         * and changed nothing would report that access had been withdrawn when it
-                         * had not, which is the one outcome worse than not offering it.
-                         */
-                        setNotice(
-                          `断开功能还没有做好。在那之前，请到你的 ${entry.vendor} 账号的第三方访问设置里撤销${shortName()}的授权——这样会立刻停止访问。`,
-                        )
-                      }
                       className="whitespace-nowrap"
+                      disabled={connect.isPending || disconnect.isPending}
+                      onClick={() => {
+                        setNotice(null);
+                        setEnded(null);
+                        connect.mutate(appKey);
+                      }}
+                    >
+                      重新连接
+                      <IconArrowUpRight />
+                    </DropdownMenuItem>
+                    {/*
+                     * 只在熊宝这边断开：连接删掉、存着的令牌作废，之后员工都不能再以这个账号调用。
+                     * 厂商那边的授权记录不动，断开之后的那句说明告诉他去哪里移除。
+                     */}
+                    <DropdownMenuItem
+                      className="whitespace-nowrap"
+                      disabled={connect.isPending || disconnect.isPending}
+                      onClick={() => {
+                        setNotice(null);
+                        setEnded(null);
+                        disconnect.mutate(connection.serverId, {
+                          onSuccess: () =>
+                            setEnded(
+                              `已断开。员工不会再以你的 ${entry.title} 账号做任何事。${entry.vendor} 那边的授权记录还在，想彻底撤销，请到你的 ${entry.vendor} 账号的第三方授权设置里移除${shortName()}。`,
+                            ),
+                        });
+                      }}
                       variant="destructive"
                     >
                       断开你的 {entry.title} 账号

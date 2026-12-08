@@ -2,6 +2,7 @@ import type { Message } from "@ag-ui/core";
 import type { Attachment } from "@copilotkit/react-core/v2";
 import {
   type ReactNode,
+  type Ref,
   useCallback,
   useEffect,
   useRef,
@@ -20,6 +21,7 @@ import {
   type CommandOption,
   Composer,
   type ComposerDraft,
+  type ComposerFill,
   type CrewOption,
   type DroppedAttachments,
   type QueueAction,
@@ -47,6 +49,7 @@ export function ConversationView({
   crews = [],
   commands,
   channelId,
+  deferUploads = false,
   disabled = false,
   onSendHeld,
   pending = false,
@@ -60,6 +63,10 @@ export function ConversationView({
   intro,
   introBar,
   starterSuggestions,
+  nextSteps,
+  suggestion,
+  fillRef,
+  onEmptyChange,
   onSubmit,
   onStop,
   voiceCall,
@@ -103,6 +110,11 @@ export function ConversationView({
    * first send — which leaves the composer exactly as it behaved before attachments existed.
    */
   channelId?: string;
+  /**
+   * 还没有对话时附件先放在本地，发送时随草稿交出去（`ComposerDraft.files`），等对话建好再上传。原样交给输入框，
+   * 见 `Composer` 的同名属性。只有新对话页的一对一对话用它。
+   */
+  deferUploads?: boolean;
   disabled?: boolean;
   /** Writing is open and sending waits on the caller; forwarded to the composer. */
   onSendHeld?: () => void;
@@ -159,6 +171,17 @@ export function ConversationView({
    * the composer, and not drawn while `attached` is out.
    */
   starterSuggestions?: ReactNode;
+  /**
+   * 下一步提示里输入框上方的那排按钮（`NextStepChips`）。和新手建议同一个位置，让位的次序是：问题抽屉
+   * （`attached`）、新手建议、它。
+   */
+  nextSteps?: ReactNode;
+  /** 下一步提示的第一句，输入框里的灰字。See `Composer`. */
+  suggestion?: string;
+  /** 往输入框里填字的把手，给上面的按钮用。See `Composer`. */
+  fillRef?: Ref<ComposerFill>;
+  /** 输入框空不空。See `Composer`. */
+  onEmptyChange?: (empty: boolean) => void;
   onSubmit: (draft: ComposerDraft) => void | Promise<void>;
   /** Stop the Bot mid-answer; forwarded to turn the send button into a stop button. */
   onStop?: () => void;
@@ -558,6 +581,8 @@ export function ConversationView({
          * answer they cannot start anything (`channel-chat.tsx` disables them), they look the same
          * disabled, and in the Desktop's default window the room belongs to the question. They come
          * back when it is answered or dismissed.
+         *
+         * 下一步提示的按钮也在这个位置，排在最后：有新手建议时不画（调用方在新手建议显示时本来就不给）。
          */}
         {attached ? (
           <div
@@ -567,16 +592,20 @@ export function ConversationView({
             {attached}
           </div>
         ) : (
-          starterSuggestions
+          (starterSuggestions ?? nextSteps)
         )}
         <Composer
           modelPicker={modelPicker}
+          {...(suggestion !== undefined ? { suggestion } : {})}
+          {...(fillRef ? { fillRef } : {})}
+          {...(onEmptyChange ? { onEmptyChange } : {})}
           statusLine={statusLine}
           {...(routine ? { routine } : {})}
           agents={agents}
           crews={crews}
           autoFocus={autoFocus}
           {...(channelId ? { channelId } : {})}
+          {...(deferUploads ? { deferUploads } : {})}
           {...(commands ? { commands } : {})}
           className="relative w-full mt-auto"
           compact

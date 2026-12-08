@@ -1,0 +1,7 @@
+{
+  "files": [
+    "src/plugins/auth/grant.ts",
+    "src/plugins/auth/policy.ts",
+    "src/server/middleware/plugin-guard.ts"
+  ]
+}

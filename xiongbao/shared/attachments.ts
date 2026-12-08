@@ -76,7 +76,8 @@ export const MAX_FILE_BYTES = 1024 * 1024;
  * THE PART SAYS SO TO THE MODEL. NOBODY SAYS SO TO THE PERSON WHO ATTACHED THE FILE.
  *
  * `extractDocumentText` (`server/src/channels/attachment-parts.ts`) appends
- * `[attachment truncated at 120000 characters]` to what it sends, so the model is never left
+ * `[attachment truncated at 120000 characters; read the rest with read_attachment, …]` to what it
+ * sends, naming the file's reference so the rest can be read, and the model is never left
  * answering questions about a file it read only part of without knowing. That is half the promise.
  * The other half is not kept: this ceiling is 120,000 while `MAX_FILE_BYTES` above is 1,048,576, so
  * a 1 MB CSV is accepted at pick time, uploaded whole, shown as a `1.0MB` tile — and then read by

@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { check, customType, foreignKey, index, integer, pgPolicy, pgTable, text, timestamp, unique, uuid, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { users } from "./core";
 import { jsonb } from "./json";
+import { resourceProjects } from "./resource-project-foundations";
 
 // Historical 0121 structure only: old owner==tenant policy semantics are preserved.
 // No FORCE, GRANT, role, writer or activation is introduced by this foundation.
@@ -19,8 +20,13 @@ export const knowledgeNotebooks = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql.raw("now()")),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(sql.raw("now()")),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    projectId: uuid("project_id"),
+    projectWiki: jsonb("project_wiki"),
   },
   (table): PgTableExtraConfigValue[] => [
+    unique("knowledge_notebooks_project_id_key").on(table.projectId),
+    foreignKey({ name: "knowledge_notebooks_project_id_resource_projects_id_fk", columns: [table.projectId], foreignColumns: [resourceProjects.id] }).onDelete("set null").onUpdate("no action"),
+    check("knowledge_notebook_project_check", sql.raw("\"knowledge_notebooks\".\"project_id\" IS NULL OR \"knowledge_notebooks\".\"project_wiki\" IS NOT NULL")),
     foreignKey({ name: "knowledge_notebooks_owner_user_id_users_id_fk", columns: [table.ownerUserId], foreignColumns: [users.id] }).onDelete("cascade").onUpdate("no action"),
     check("knowledge_notebook_title_check", sql.raw("char_length(\"knowledge_notebooks\".\"title\") BETWEEN 1 AND 120")),
     check("knowledge_notebook_revision_check", sql.raw("\"knowledge_notebooks\".\"revision\" > 0")),

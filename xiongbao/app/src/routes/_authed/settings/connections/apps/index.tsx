@@ -23,6 +23,7 @@ import {
   linkedNotice,
   visibleLinkedNotice,
 } from "@/components/settings/linked-notice";
+import { OwnAppsSection } from "@/components/settings/own-apps-section";
 import { McpServersSection } from "@/components/settings/team/mcp-servers-section";
 import { TeamAppsSection } from "@/components/settings/team/team-apps-section";
 import { Button } from "@/components/ui/button";
@@ -488,7 +489,9 @@ function RouteComponent() {
           </p>
         ) : rows.length === 0 ? (
           <PageEmpty icon={IconPlug} title="还没有应用">
-            管理员打开应用之后，它们会出现在这里。
+            {personal
+              ? "管理员打开应用之后，它们会出现在这里。"
+              : "在下面添加你自己的应用，或者打开一个站点预置，它们会出现在这里。"}
           </PageEmpty>
         ) : (
           <>
@@ -580,12 +583,16 @@ function RouteComponent() {
         ) : null}
       </PageSection>
       {/*
+       * 团队版人人都有的「我的应用」和「站点预置」（规格 §5.6）；管理员的预置管理在下面的 `TeamAppsSection`。
+       */}
+      <OwnAppsSection />
+      {/*
        * 员工可用的连接器（熊宝）：原来是「能力与资源」的一个页签，用户定了放在「连接」。上面是你自己的账号，这里是
        * 部署里有哪些连接器、授予了几位员工——授予是管理员的事。个人版只有一个人、所有应用都在上面的列表里添加和连接，
-       * 所以只在团队版画这一区。搜索词只在本页里记着，不进地址：`?connected=` 这些回程参数读一次就清掉，混进去容易互相覆盖。
+       * 所以只在团队版画这一区。这一节是管理员和员工装配用的入口；能力 › 连接器页签是成员的市场。搜索词只在本页里记着，不进地址：`?connected=` 这些回程参数读一次就清掉，混进去容易互相覆盖。
        */}
       {personal ? null : (
-        <PageSection title="员工可用的连接器">
+        <PageSection id="connectors" title="员工可用的连接器">
           <ConnectorsTab onQuery={setConnectorQuery} query={connectorQuery} />
         </PageSection>
       )}

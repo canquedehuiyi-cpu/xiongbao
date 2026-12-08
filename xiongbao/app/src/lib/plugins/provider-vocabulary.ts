@@ -129,8 +129,8 @@ export function directoryDescriptions(edition: Edition = "team"): {
         search: `按名字搜索。${shortName()}没有审核过这些应用。`,
       }
     : {
-        page: "添加一个应用后就能把它的工具授予员工；每个人仍要先连接自己的账号，员工才能读到任何东西。",
-        search: "按名字搜索。这里的应用都没有经过本部署审核。",
+        page: "添加的应用进你的「我的应用」。连接你自己的账号以后，就能装给你的员工。",
+        search: "按名字搜索。这里的应用都没有经过审核。",
       };
 }
 

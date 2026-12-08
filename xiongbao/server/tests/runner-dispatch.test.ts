@@ -8,10 +8,15 @@ import {
 } from "../src/computer/gateway";
 import type { ActionPolicy } from "../src/computer/policy";
 import type { ComputerProvider } from "../src/computer/provider";
-import { createRunnerTransport } from "../src/computer/runner-transport";
+import {
+  createRunnerTransport,
+  withUnqueuedReads,
+} from "../src/computer/runner-transport";
 import {
   createDeviceChannel,
+  type DeviceChannel,
   DeviceOfflineError,
+  runnerAddress,
 } from "../src/devices/channel";
 
 /**
@@ -160,5 +165,80 @@ describe("a coworker's action on the tenant's own machine", () => {
     const payload = rows[0]?.payload as { decision?: { allowed?: boolean } };
     expect(payload.decision?.allowed).toBeFalse();
     expect(frames).toEqual([]);
+  });
+});
+
+/**
+ * A project wiki round reads many files nobody picked (`project-wiki/runner.ts` runs it inside
+ * `withUnqueuedReads`): its reads go straight to the connected machine, never into the device queue, so
+ * a wrong guess at a path cannot leave an unknown receipt that pauses the owner's device. Everything
+ * else, and every read outside such a round, is queued as before.
+ */
+describe("reads in an unqueued scope", () => {
+  const target = { tenantId: "owner-1", deviceId: "studio-1" };
+  function recording() {
+    const sent: Array<{ action: string; mode: unknown }> = [];
+    const channel = {
+      dispatch: async (
+        _target: unknown,
+        action: string,
+        _payload: unknown,
+        _timeoutMs?: number,
+        _key?: string,
+        _caller?: AbortSignal,
+        mode?: { durable?: boolean },
+      ) => {
+        sent.push({ action, mode });
+        return {};
+      },
+      isReachable: () => true,
+    } as unknown as DeviceChannel;
+    return { transport: createRunnerTransport(channel), sent };
+  }
+  const address = runnerAddress(target);
+  const PATHS = {
+    "files.read": "/files/read",
+    "files.list": "/files/list",
+    "files.glob": "/files/glob",
+    "files.grep": "/files/grep",
+    "files.write": "/files/write",
+    "files.edit": "/files/edit",
+    exec: "/exec",
+  } as const;
+  const send = (transport: ReturnType<typeof createRunnerTransport>) =>
+    Promise.all(
+      Object.values(PATHS).map((path) =>
+        transport.post(address, "bot-1", path, { path: "a.txt" }),
+      ),
+    );
+
+  test("a wiki round's read-only file actions bypass the device queue", async () => {
+    const { transport, sent } = recording();
+    await withUnqueuedReads(() => send(transport));
+    const modeOf = (action: string) =>
+      sent.find((each) => each.action === action)?.mode;
+    for (const action of [
+      "files.read",
+      "files.list",
+      "files.glob",
+      "files.grep",
+    ])
+      expect(modeOf(action)).toEqual({ durable: false });
+    // A write, an edit or a command is still queued with a receipt, even in that scope.
+    for (const action of ["files.write", "files.edit", "exec"])
+      expect(modeOf(action)).toBeUndefined();
+    expect(sent).toHaveLength(Object.keys(PATHS).length);
+  });
+
+  test("outside such a round, reads are queued like everything else", async () => {
+    const { transport, sent } = recording();
+    await send(transport);
+    expect(sent).toHaveLength(Object.keys(PATHS).length);
+    for (const each of sent) expect(each.mode).toBeUndefined();
+    // The scope ends with its work: a read after it is queued again.
+    await withUnqueuedReads(async () => undefined);
+    await transport.post(address, "bot-1", "/files/read", { path: "a.txt" });
+    expect(sent.at(-1)).toMatchObject({ action: "files.read" });
+    expect(sent.filter((each) => each.mode !== undefined)).toEqual([]);
   });
 });

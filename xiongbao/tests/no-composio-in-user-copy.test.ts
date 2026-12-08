@@ -52,11 +52,6 @@ const ADMIN_ONLY: { file: string; text: string; why: string }[] = [
   },
   {
     file: "server/src/plugins/routes.ts",
-    text: "is not an app Composio lists for this deployment",
-    why: "POST /composio/apps (requireAdmin)",
-  },
-  {
-    file: "server/src/plugins/routes.ts",
     text: "could not be enabled, and Composio said nothing about why",
     why: "POST /composio/apps (requireAdmin)",
   },

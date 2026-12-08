@@ -300,6 +300,13 @@ describe("release policy", () => {
       "promises a restart onto a database the previous release cannot read",
       {
         ...forVersion("v0.4.0"),
+        compatibility: {
+          ...forVersion("v0.4.0").compatibility,
+          database: {
+            ...forVersion("v0.4.0").compatibility.database,
+            rollbackCompatible: false,
+          },
+        },
         upgrade: {
           ...forVersion("v0.4.0").upgrade,
           recovery: "restart-previous",

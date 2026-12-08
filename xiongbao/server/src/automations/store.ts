@@ -49,6 +49,9 @@ import {
   type Automation,
   type AutomationCreateInput,
   type AutomationExhaustion,
+  type AutomationFiringRecord,
+  type AutomationFiringStatus,
+  type AutomationLastRun,
   AutomationNotFoundError,
   AutomationRefusedError,
   type AutomationTarget,
@@ -62,7 +65,9 @@ import {
   automationTriggerConfigSchema,
   automationUpdateSchema,
   createAutomationTargetRegistry,
+  DEFAULT_FIRING_HISTORY,
   MAX_ACTIVE_TRIGGERS,
+  MAX_FIRING_HISTORY,
   parseOrRefuse,
 } from "./types";
 
@@ -119,12 +124,20 @@ export type AutomationFiringOutcome =
   | "waiting";
 
 /**
+ * 验收 08: an automation with its newest firing (`null` when it never fired), in flight or finished,
+ * as the list and one automation's detail show it.
+ */
+export type AutomationWithLastRun = Automation & {
+  lastRun: AutomationLastRun | null;
+};
+
+/**
  * One automation as the management list shows it (D06 C1/C3): `breakerTripped` says that the
  * circuit breaker is what switched it off: it is off now, and its newest finished firing is the one
  * that tripped the breaker. It is only ever reported for a switched-off automation, so switching it
  * back on clears it, and so does any firing that finishes after that.
  */
-export type AutomationListing = Automation & {
+export type AutomationListing = AutomationWithLastRun & {
   breakerTripped: boolean;
   /**
    * Its triggers, the same rows in the same order `listTriggers` reads, so a screen that shows what
@@ -137,7 +150,16 @@ export type AutomationStore = {
   create(input: AutomationCreateInput): Promise<Automation>;
   /** The caller's automations, newest first. Deleted ones are gone from here. */
   list(): Promise<AutomationListing[]>;
-  get(id: string): Promise<Automation | null>;
+  get(id: string): Promise<AutomationWithLastRun | null>;
+  /**
+   * 验收 08: one automation's firings, newest first, at most `limit` (20 when not given, never more
+   * than 50). Switched off or spent, it still has them; one that is deleted or not the caller's is
+   * not found.
+   */
+  listFirings(
+    automationId: string,
+    limit?: number,
+  ): Promise<AutomationFiringRecord[]>;
   update(id: string, input: AutomationUpdateInput): Promise<Automation>;
   setEnabled(id: string, enabled: boolean, now?: Date): Promise<Automation>;
   /** Marks it deleted and switches off its triggers. False when there was nothing to delete. */
@@ -265,6 +287,29 @@ const FINISHED_FIRING_STATUSES = [
 
 /** A firing's error is a sentence for a person, not a stack: kept to a length a row can show. */
 const MAX_FIRING_ERROR = 2000;
+/** What the run history shows of a firing's error: one row's worth, cut with an ellipsis. */
+const MAX_FIRING_ERROR_SHOWN = 500;
+/** A firing that has not ended: no finish time to show yet. */
+const UNFINISHED_FIRING_STATUSES: ReadonlySet<string> = new Set([
+  "queued",
+  "running",
+  "waiting",
+]);
+
+function shownFiringError(error: string | null): string | null {
+  if (error === null) return null;
+  const characters = Array.from(error);
+  if (characters.length <= MAX_FIRING_ERROR_SHOWN) return error;
+  return `${characters.slice(0, MAX_FIRING_ERROR_SHOWN - 1).join("")}…`;
+}
+
+/** The history's page size: a positive whole number up to the cap; anything else the default. */
+function firingHistoryLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isInteger(limit) || limit < 1) {
+    return DEFAULT_FIRING_HISTORY;
+  }
+  return Math.min(limit, MAX_FIRING_HISTORY);
+}
 
 /**
  * AUT4: whether an automation has run out, and why.
@@ -549,6 +594,43 @@ export function createAutomationStore(
     return Number(row?.count ?? 0);
   }
 
+  /**
+   * 验收 08: each automation's newest firing, in flight or finished, in one read however many are
+   * asked about (newest by start, the id breaking a tie, as the breaker's own read orders them).
+   */
+  async function lastRuns(
+    tenant: string,
+    automationIds: string[],
+  ): Promise<Map<string, AutomationLastRun>> {
+    const runs = new Map<string, AutomationLastRun>();
+    if (automationIds.length === 0) return runs;
+    const rows = await database
+      .selectDistinctOn([automationFirings.automationId], {
+        automationId: automationFirings.automationId,
+        status: automationFirings.status,
+        createdAt: automationFirings.createdAt,
+      })
+      .from(automationFirings)
+      .where(
+        and(
+          eq(automationFirings.tenantId, tenant),
+          inArray(automationFirings.automationId, automationIds),
+        ),
+      )
+      .orderBy(
+        automationFirings.automationId,
+        desc(automationFirings.createdAt),
+        desc(automationFirings.id),
+      );
+    for (const row of rows) {
+      runs.set(row.automationId, {
+        at: row.createdAt,
+        status: row.status as AutomationFiringStatus,
+      });
+    }
+    return runs;
+  }
+
   return {
     async create(input) {
       const tenant = callerTenant();
@@ -640,8 +722,13 @@ export function createAutomationStore(
           triggers.set(trigger.automationId, list);
         }
       }
+      const runs = await lastRuns(
+        tenant,
+        rows.map((row) => row.id),
+      );
       return rows.map((row) => ({
         ...toAutomation(row),
+        lastRun: runs.get(row.id) ?? null,
         breakerTripped: tripped.has(row.id),
         triggers: triggers.get(row.id) ?? [],
       }));
@@ -661,7 +748,69 @@ export function createAutomationStore(
           ),
         )
         .limit(1);
-      return row ? toAutomation(row) : null;
+      if (!row) return null;
+      const runs = await lastRuns(tenant, [row.id]);
+      return { ...toAutomation(row), lastRun: runs.get(row.id) ?? null };
+    },
+
+    async listFirings(automationId, limit) {
+      const tenant = callerTenant();
+      if (!isUuid(automationId)) throw new AutomationNotFoundError();
+      // Deleted or another tenant's is not found; switched off or spent is still this person's.
+      const [owner] = await database
+        .select({ id: automations.id })
+        .from(automations)
+        .where(
+          and(
+            eq(automations.id, automationId),
+            eq(automations.tenantId, tenant),
+            isNull(automations.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (!owner) throw new AutomationNotFoundError();
+      const rows = await database
+        .select({
+          id: automationFirings.id,
+          status: automationFirings.status,
+          error: automationFirings.error,
+          createdAt: automationFirings.createdAt,
+          updatedAt: automationFirings.updatedAt,
+          triggerConfig: automationTriggers.config,
+        })
+        .from(automationFirings)
+        // A trigger that already fired is only ever switched off, never deleted; joined loosely all
+        // the same, so a firing whose trigger is gone is still listed, without a kind.
+        .leftJoin(
+          automationTriggers,
+          and(
+            eq(automationTriggers.id, automationFirings.triggerId),
+            eq(automationTriggers.tenantId, automationFirings.tenantId),
+          ),
+        )
+        .where(
+          and(
+            eq(automationFirings.tenantId, tenant),
+            eq(automationFirings.automationId, owner.id),
+          ),
+        )
+        .orderBy(desc(automationFirings.createdAt), desc(automationFirings.id))
+        .limit(firingHistoryLimit(limit));
+      return rows.map((row): AutomationFiringRecord => {
+        const config = automationTriggerConfigSchema.safeParse(
+          row.triggerConfig,
+        );
+        return {
+          id: row.id,
+          triggerKind: config.success ? config.data.kind : null,
+          status: row.status as AutomationFiringStatus,
+          error: shownFiringError(row.error),
+          at: row.createdAt,
+          finishedAt: UNFINISHED_FIRING_STATUSES.has(row.status)
+            ? null
+            : row.updatedAt,
+        };
+      });
     },
 
     async update(id, input) {

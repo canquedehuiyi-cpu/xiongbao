@@ -1771,10 +1771,12 @@ export const CATALOGUE: readonly CatalogueEntry[] = Object.freeze([
     summary:
       "读取技能随附的参考文件：先列清单，再按步读取当前这一步需要的文件，不把整份材料塞进每轮对话。",
     /*
-     * 和 Routines、招聘与组群一样是本部署自己的代码，没有要拨的主机、没有凭据。仍然放进目录，因为哪位
-     * 员工能读技能附件，是管理员要像授予应用一样明确授予的能力（授予写成 `skills/<工具名>`）。
+     * 和 Routines、招聘与组群一样是本部署自己的代码，没有要拨的主机、没有凭据。持有至少一条带附件技能的员工
+     * 每一轮都自动拿到这两个工具，不必管理员授予，也不写进授予表（`skills/asset-offer.ts`，v0.2.21 验收第 07 条：
+     * 技能正文的附件清单叫员工用它们读，没被授予的员工手上却没有）。仍然放进目录：管理员照旧可以像授予应用一样
+     * 明确授予（写成 `skills/<工具名>`），明确授予的那一个不会再自动给第二份。
      *
-     * 授予这个能力给的是「读附件」这个工具，不是任何一份文件：read-tool 在每次调用时还要复查这位员工
+     * 不管怎么拿到的，给的都只是「读附件」这个工具，不是任何一份文件：read-tool 在每次调用时还要复查这位员工
      * 是否真的持有它点名的那个技能（见 `skills/read-tool.ts` 顶部的两层闸门）。所以这里只列读，
      * 越权由那一层拒绝。
      */
@@ -2454,11 +2456,11 @@ export function customUrlRefusal(raw: string): string | null {
   try {
     url = new URL(raw);
   } catch {
-    return "That is not a URL.";
+    return "这不是一个网址。";
   }
 
   if (url.protocol !== "https:") {
-    return "An MCP server must be reached over https.";
+    return "地址要以 https:// 开头。";
   }
 
   // Userinfo is not part of the host, so none of the host rules below would look at it, and what is
@@ -2467,7 +2469,7 @@ export function customUrlRefusal(raw: string): string | null {
   // value. A secret written this way would sit in the trail in clear text. The refusal deliberately
   // does not echo the URL back.
   if (url.username || url.password) {
-    return "Put the credential in the token field rather than in the address.";
+    return "地址里不能带密码或令牌。把它填到「访问令牌」那一栏。";
   }
 
   /*
@@ -2493,7 +2495,7 @@ export function customUrlRefusal(raw: string): string | null {
     ...fragment.flatMap((part) => [...new URLSearchParams(part).keys()]),
   ];
   if (named.some(readsAsCredential)) {
-    return "Put the credential in the token field rather than in the address.";
+    return "地址里不能带密码或令牌。把它填到「访问令牌」那一栏。";
   }
 
   // A trailing dot is the root-anchored spelling of the same name and resolves to the same place, so
@@ -2505,7 +2507,7 @@ export function customUrlRefusal(raw: string): string | null {
 
   // Bracketed IPv6 arrives with the brackets already stripped by URL, so the colon test catches it.
   if (host.includes(":") || /^[0-9.]+$/.test(host)) {
-    return "Give a hostname rather than an IP address.";
+    return "地址要用域名，不能用 IP 地址。";
   }
   /*
    * The cloud metadata endpoint, by name rather than by luck.
@@ -2519,10 +2521,10 @@ export function customUrlRefusal(raw: string): string | null {
    * and a new alias added there should not have to be remembered here as well.
    */
   if (isNeverAllowedHostname(host)) {
-    return "That address holds this deployment's own cloud credentials.";
+    return "这个地址不能添加。换一个应用自己的地址。";
   }
   if (host === "localhost" || host.endsWith(".localhost")) {
-    return "That address is local to the deployment.";
+    return "这个地址是本机地址，不能添加。";
   }
   if (
     host.endsWith(".internal") ||
@@ -2533,7 +2535,7 @@ export function customUrlRefusal(raw: string): string | null {
     host.endsWith(".svc") ||
     !host.includes(".")
   ) {
-    return "That address is not reachable from outside this network.";
+    return "这个地址是内网地址，不能添加。";
   }
 
   return null;

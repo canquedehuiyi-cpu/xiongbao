@@ -165,10 +165,13 @@ function asDay(iso: string): string {
 function brokeredServer(
   authScheme: string,
   adminConnectOnly = false,
+  /** 服务器替看的人答的「能不能连」：只有管理员能连的应用对普通用户是 false（own-apps 规格 §5.6）。 */
+  canConnect = true,
 ): PluginServer {
   return {
     authScheme,
     adminConnectOnly,
+    canConnect,
     id: APP_KEY,
     title: "Gmail",
     vendor: "Google",
@@ -190,10 +193,11 @@ function pluginsPage(
   composioConfigured: boolean,
   authScheme: string,
   adminConnectOnly = false,
+  canConnect = true,
 ): PluginsPage {
   return {
     catalogue: [],
-    servers: [brokeredServer(authScheme, adminConnectOnly)],
+    servers: [brokeredServer(authScheme, adminConnectOnly, canConnect)],
     skills: [],
     botsMayCallBack: true,
     redirectUri: null,
@@ -668,6 +672,7 @@ function installDeployment(deployment: Deployment): Server {
           state.composioConfigured,
           state.authScheme,
           state.adminConnectOnly ?? false,
+          !(state.adminConnectOnly === true && state.role !== "admin"),
         ),
       );
     }

@@ -7,7 +7,7 @@ import {
   Middleware,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { Observable, type Subscription } from "rxjs";
+import { Observable, type Subscription, tap } from "rxjs";
 import { withApprovalContext } from "./continuation";
 import {
   HEADLESS_WAITING_EVENT,
@@ -141,12 +141,15 @@ class NativeStream extends AbstractAgent {
   }
 }
 class NativeApprovalMiddleware extends Middleware {
+  /** Calls whose TOOL_CALL_END has left the source, recorded before this middleware processes it. */
+  readonly emitted = new Set<string>();
   constructor(private readonly scope?: NativeRunScope) {
     super();
   }
   run(input: RunAgentInput, next: AbstractAgent) {
     return new Observable<BaseEvent>((subscriber) => {
       let subscription: Subscription | undefined;
+      const { emitted } = this;
       const captured = new Set<string>();
       const awaiting = new Map<
         string,
@@ -166,10 +169,22 @@ class NativeApprovalMiddleware extends Middleware {
           if (captured.has(id)) return Promise.resolve();
           return new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => {
+              /*
+               * TWO SECONDS MEASURE THE SOURCE, NOT THIS MIDDLEWARE. `runNextWithState` handles one
+               * event at a time and clones the whole history for each, so on a long conversation a call
+               * the model really made can reach it seconds after the AI SDK already runs the tool: a
+               * step of long thinking and an argument streamed in small pieces queue ahead of its
+               * TOOL_CALL_END. Such a call was failed as never emitted. A call the source has emitted
+               * stays awaited until it is captured below, or the run's teardown rejects it.
+               */
+              // Kept, the waiter keeps this spent timer handle; clearing it later does nothing.
+              if (emitted.has(id) && !subscriber.closed) return;
               awaiting.delete(id);
               reject(
                 new Error(
-                  "The native tool call was not emitted through AG-UI.",
+                  emitted.has(id)
+                    ? "The native tool run was stopped."
+                    : "The native tool call was not emitted through AG-UI.",
                 ),
               );
             }, 2_000);
@@ -265,8 +280,16 @@ export function nativeApprovalRun(
   /** Where this run is put for the agent's tools to find. See {@link NativeRunScope}. */
   scope?: NativeRunScope,
 ) {
-  return new NativeApprovalMiddleware(scope).run(
-    input,
-    new NativeStream(source, input),
-  );
+  const middleware = new NativeApprovalMiddleware(scope);
+  const emitting = () =>
+    source().pipe(
+      tap((event) => {
+        if (
+          event.type === EventType.TOOL_CALL_END &&
+          typeof event.toolCallId === "string"
+        )
+          middleware.emitted.add(event.toolCallId);
+      }),
+    );
+  return middleware.run(input, new NativeStream(emitting, input));
 }

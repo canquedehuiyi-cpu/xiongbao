@@ -20,6 +20,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { GONE_BOT } from "@/lib/agents/bot-names";
 import { type AuditOutcome, outcomeOf } from "@/lib/audit/outcome";
 import { silenceOf } from "@/lib/audit/silence";
 import { productName, shortName } from "@/lib/brand";
@@ -218,6 +219,12 @@ export function whatName(event: AuditEvent): string {
  */
 export function whatText(event: AuditEvent, storedNames = true): string {
   if (!storedNames && givenWithoutAsking(event)) return "允许员工使用应用";
+  // A Team Bot published again is a change of who may use it, not a second publication.
+  if (
+    event.eventType === "team_bot.published" &&
+    event.payload?.change === "audience_changed"
+  )
+    return "更改团队 Bot 的使用范围";
   const action = actionOf(event);
   if (action) return auditActionWords(action);
   const change =
@@ -301,6 +308,23 @@ function subjectWords(event: AuditEvent): string | undefined {
   return undefined;
 }
 
+/** Who a Team Bot reaches: the whole team, or so many people and the groups by name. */
+function audienceWords(payload: Record<string, unknown>): string {
+  if (payload.audience === "team") return "全体成员";
+  const people = Array.isArray(payload.people) ? payload.people.length : 0;
+  const groups = Array.isArray(payload.groups)
+    ? payload.groups.filter(
+        (group): group is string => typeof group === "string",
+      )
+    : [];
+  return [
+    people ? `${people} 人` : "",
+    groups.length ? `组：${groups.join("、")}` : "",
+  ]
+    .filter(Boolean)
+    .join("，");
+}
+
 /**
  * The data functions a component row names: one it read or was refused (`function`), or every one
  * XiongBao Personal gave it in one row (`functions`).
@@ -340,6 +364,8 @@ export function subjectText(event: AuditEvent, storedNames = true): string {
   // Which permission, for whom: one sentence can save several switches, each a row of its own.
   if (event.eventType === "capability.changed")
     return permissionSubject(payload);
+  // Who a Team Bot was published to; the Bot itself is under Bot.
+  if (event.eventType === "team_bot.published") return audienceWords(payload);
   if (!storedNames) {
     const words = subjectWords(event);
     if (words !== undefined) return words;
@@ -434,7 +460,15 @@ export function botIdOf(event: AuditEvent): string | null {
 
 export function botText(event: AuditEvent, nameFor: NameFor): string {
   const bot = botIdOf(event);
-  return bot ? nameFor(bot) : "";
+  if (!bot) return "";
+  const named = nameFor(bot);
+  // A Team Bot unpublished goes back to its owner, private, out of an administrator's roster; its
+  // publication rows carry the name it had.
+  return named === GONE_BOT &&
+    event.eventType.startsWith("team_bot.") &&
+    typeof event.payload?.name === "string"
+    ? event.payload.name
+    : named;
 }
 
 /**
@@ -559,6 +593,11 @@ export function decisionText(event: AuditEvent, storedNames = true): string {
     approvalText(event) ??
     (legacy?.outcome === "requested" ? "已请求" : undefined) ??
     notConnectedText(event) ??
+    // Unpublished, a public Bot is still everyone's; only a private one leaves teammates.
+    (event.eventType === "team_bot.unpublished" &&
+    payload.visibility === "public"
+      ? "已取消发布，公开的员工大家仍能用"
+      : undefined) ??
     (legacy ? undefined : DECISIONS[event.eventType]) ??
     (outcome === "refused"
       ? "已拦截"
@@ -974,7 +1013,7 @@ export function BotCell({
   const bot = botIdOf(event);
   // The name and nothing else, a tooltip included: a person never reads a Bot's id. The CSV keeps it.
   return bot ? (
-    <span className="text-muted-foreground">{nameFor(bot)}</span>
+    <span className="text-muted-foreground">{botText(event, nameFor)}</span>
   ) : (
     <span className="text-muted-foreground">-</span>
   );
@@ -1194,6 +1233,8 @@ const DECISIONS: Record<string, string> = {
   "component.revoked": "已从这位员工收回",
   "component.published": "已发布，所有员工都能用",
   "component.unpublished": "已取消发布，没有员工能用",
+  "team_bot.published": "已发布，范围内的人能用",
+  "team_bot.unpublished": "已取消发布，队友不能再用",
   "component.draft_saved": "草稿已保存，尚未发布",
   "component.description_updated": "说明已更新为这个版本的",
   "component.refused": "已拒绝",

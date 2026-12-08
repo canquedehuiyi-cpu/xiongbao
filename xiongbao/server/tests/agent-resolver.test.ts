@@ -1,7 +1,10 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { AbstractAgent, HttpAgent, type RunAgentInput } from "@ag-ui/client";
+import { type ChatCompletionRequest, LLMock } from "@copilotkit/aimock";
 import { BuiltInAgent } from "@copilotkit/runtime/v2";
 import { EMPTY } from "rxjs";
+import { z } from "zod";
+import { SUBAGENT_TOOL } from "../../shared/subagent";
 import { createActorAgentResolver } from "../src/agents/agent-resolver";
 import type { AuditInitiator } from "../src/audit";
 import { standingRoleMessage } from "../src/copilot";
@@ -9,6 +12,11 @@ import {
   NameContextMiddleware,
   PROFILE_CONTEXT,
 } from "../src/people/name-context";
+import type { GrantedTool } from "../src/plugins/tools";
+import {
+  PROJECT_WIKI_ALLOWED_TOOLS,
+  projectWikiInitiator,
+} from "../src/project-wiki/turn-scope";
 
 describe("actor-scoped agent resolver", () => {
   test("builds only the addressed coworker and carries the headless initiator and depth", async () => {
@@ -293,4 +301,130 @@ test("runs carry the name only to built-in agents, including cloned agents", asy
     builtIn.mockRestore();
     remote.mockRestore();
   }
+});
+
+/*
+ * 项目说明书的一轮（Task 4）：员工只带名单里的工具，也不带协作工具（找别的员工、找人、子代理），
+ * 模型收到的工具就是名单和员工持有的交集。模型是本地的 aimock。
+ */
+describe("a tool allow-list", () => {
+  let llm: LLMock;
+  let requests: string[][];
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(async () => {
+    llm = new LLMock({ host: "127.0.0.1", port: 0 });
+    requests = [];
+    llm.on({ predicate: () => true }, (request: ChatCompletionRequest) => {
+      const body = request as unknown as {
+        tools?: { function?: { name?: string } }[];
+      };
+      requests.push(
+        (body.tools ?? []).map((tool) => tool.function?.name ?? ""),
+      );
+      return { content: "好了。" };
+    });
+    saved.OPENAI_BASE_URL = process.env.OPENAI_BASE_URL;
+    saved.XIONGBAO_PROMPT_SLIM = process.env.XIONGBAO_PROMPT_SLIM;
+    process.env.OPENAI_BASE_URL = `${await llm.start()}/v1`;
+    // 瘦身关着：员工持有的工具全部发给模型，看得见名单留下了哪些。
+    process.env.XIONGBAO_PROMPT_SLIM = "off";
+  });
+
+  afterEach(async () => {
+    await llm.stop();
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  const stub = (name: string): GrantedTool => ({
+    name,
+    ref: `bot/${name}`,
+    description: `The ${name} tool.`,
+    parameters: z.object({}),
+    execute: async () => "ok",
+  });
+
+  /** 这位员工一轮里模型收到的工具名。 */
+  async function toolsSent(
+    toolAllowList?: ReadonlySet<string>,
+    held: string[] = ["computer_read_file", "save_memory", "search_knowledge"],
+  ) {
+    const resolver = createActorAgentResolver({
+      loadAgents: async () => [
+        { id: "bot", name: "员工", type: "built_in", systemPrompt: "做事。" },
+      ],
+      model: { provider: "openai", defaultModel: "gpt-5.5" },
+      resolveModelApiKey: async () => "test-key",
+      loadToolsForActor: () => async () => held.map(stub),
+      handoffForActor: () => async () =>
+        ["find_bot", "find_person", SUBAGENT_TOOL].map(stub),
+    });
+    const agent = await resolver.resolveAgentForActor(
+      { id: "owner", role: "user" },
+      "bot",
+      // A wiki round carries its initiator and the allow-list together; a plain run neither.
+      toolAllowList
+        ? { initiator: projectWikiInitiator("job-1"), toolAllowList }
+        : {},
+    );
+    const run = agent.clone();
+    run.threadId = `thread-${toolAllowList ? "wiki" : "plain"}`;
+    run.setMessages([{ id: "ask", role: "user", content: "写说明书。" }]);
+    await run.runAgent({}, { onEvent: () => undefined });
+    const seen = requests.at(-1);
+    if (!seen) throw new Error("the model was never asked");
+    return seen;
+  }
+
+  test("a tool allow-list narrows what the Bot holds", async () => {
+    const plain = await toolsSent();
+    for (const name of [
+      "computer_read_file",
+      "save_memory",
+      "search_knowledge",
+    ])
+      expect(plain).toContain(name);
+    const narrowed = await toolsSent(PROJECT_WIKI_ALLOWED_TOOLS);
+    expect(narrowed).toContain("computer_read_file");
+    expect(narrowed).not.toContain("save_memory");
+    expect(narrowed).not.toContain("search_knowledge");
+  });
+
+  test("a project wiki round has no coordination or subagent tools", async () => {
+    const plain = await toolsSent();
+    for (const name of ["find_bot", "find_person", SUBAGENT_TOOL])
+      expect(plain).toContain(name);
+    const narrowed = await toolsSent(PROJECT_WIKI_ALLOWED_TOOLS);
+    for (const name of ["find_bot", "find_person", SUBAGENT_TOOL])
+      expect(narrowed).not.toContain(name);
+  });
+
+  test("with many tools and the default slimming, a wiki round is sent only the allow-list and the runtime's state tools", async () => {
+    // Slimming as it is by default, with enough tools that a plain run puts some behind search_tools.
+    delete process.env.XIONGBAO_PROMPT_SLIM;
+    const many = [
+      ...PROJECT_WIKI_ALLOWED_TOOLS,
+      "save_memory",
+      "search_knowledge",
+      "web_crawl",
+      ...Array.from({ length: 60 }, (_, index) => `app_tool_${index}`),
+    ];
+    const plain = await toolsSent(undefined, many);
+    expect(plain).toContain("search_tools");
+    const narrowed = await toolsSent(PROJECT_WIKI_ALLOWED_TOOLS, many);
+    const runtime = new Set(["AGUISendStateSnapshot", "AGUISendStateDelta"]);
+    for (const name of narrowed)
+      expect(PROJECT_WIKI_ALLOWED_TOOLS.has(name) || runtime.has(name)).toBe(
+        true,
+      );
+    expect(narrowed).not.toContain("search_tools");
+    for (const name of ["find_bot", "find_person", SUBAGENT_TOOL])
+      expect(narrowed).not.toContain(name);
+    // What the Bot holds of the allow-list all reaches the model, none of it deferred.
+    for (const name of PROJECT_WIKI_ALLOWED_TOOLS)
+      expect(narrowed).toContain(name);
+  });
 });

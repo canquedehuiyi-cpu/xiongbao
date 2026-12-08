@@ -53,6 +53,8 @@ test("a shell started through a command is given its startup file and environmen
     while (!given && Date.now() < deadline) await Bun.sleep(50);
     // The prompt marks, as this process's own shell gets them.
     expect(given?.rc).toContain("__xiongbao_prompt");
+    // No turn file: the employee's user could not open the computer's, and every prompt said so.
+    expect(given?.rc).not.toContain("read -r turn");
     expect(given?.env.XB_SEEN).toBe("yes");
     expect(given?.env.TERM).toBe("xterm-256color");
     // A value that would split into two NAME=VALUE arguments is not handed over at all.
@@ -62,6 +64,8 @@ test("a shell started through a command is given its startup file and environmen
     while (!text.includes("seen-yes") && Date.now() < deadline)
       await Bun.sleep(50);
     expect(text).toContain("seen-yes");
+    expect(text).not.toContain("Permission denied");
+    expect(text).not.toContain("No such file");
   } finally {
     viewer.detach();
     shell.dispose();

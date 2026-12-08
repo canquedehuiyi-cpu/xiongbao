@@ -354,7 +354,9 @@ export function createRunnerExecutor(
        * A Git project's sync: clone the branch, or bring this machine's clone to its tip (story RES2,
        * §3.3). The server sends the stored address and branch; `git.ts` checks both again before
        * anything runs. The clone lives in `<dataDir>/runner-projects/<ref>/` and is registered as a
-       * `write` root only once `git` succeeded, so a failed clone leaves no root behind.
+       * `write` root only once `git` succeeded, so a failed clone leaves no root behind. With the
+       * commit the server last recorded (`fromCommit`), the answer also lists the files that changed
+       * since, or null when that cannot be told; the project wiki updates the pages they touch.
        */
       if (action === PROJECT_SYNC_ACTION) {
         if (!roots) {
@@ -376,14 +378,17 @@ export function createRunnerExecutor(
         const url = typeof body.url === "string" ? body.url : "";
         mkdirSync(join(dir, ".."), { recursive: true });
         try {
-          const { commit } = await git.sync({
+          const { commit, changedPaths } = await git.sync({
             url,
             branch: String(body.branch ?? ""),
             dir,
+            // What the server last recorded; `git.ts` compares only a well-formed commit id.
+            fromCommit:
+              typeof body.fromCommit === "string" ? body.fromCommit : null,
             ...(signal ? { signal } : {}),
           });
           if (!known) roots.registerClone(ref, repositoryName(url));
-          return { ok: true, output: { rootRef: ref, commit } };
+          return { ok: true, output: { rootRef: ref, commit, changedPaths } };
         } catch (error) {
           // A clone that never became a root is not left on disk for nothing to point at.
           if (!known && dir.includes(PROJECTS_DIR))

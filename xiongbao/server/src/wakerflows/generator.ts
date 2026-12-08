@@ -1,6 +1,7 @@
 import { generateText, type LanguageModel } from "ai";
 import {
-  isWorkerStep,
+  stepKind,
+  WAKERFLOW_END,
   WAKERFLOW_PLAN_FORMAT_MESSAGE,
   type WakerFlowCandidate,
   type WakerFlowPlan,
@@ -10,12 +11,16 @@ import { withUntrustedNotice } from "../untrusted-content";
 import { createWakerFlowPlanSchema } from "./plan";
 
 /**
- * WF7 D9: planning makes coworker steps in order. Decisions, nested Flows, tool calls and jumps are
- * added by a person in the editor, never by the model, whatever the Save schema accepts.
+ * WF7 D9 (revised 2026-12-06, v0.2.21 验收第 12 条): planning makes coworker steps, conditions
+ * (`decision`), questions to a person (`confirm`) and forward jumps. All three stay inside the run:
+ * no tool is called and nothing outside this plan is named. Nested Flows and tool calls are still
+ * added by a person in the editor, never by the model, whatever the Save schema accepts; a plan that
+ * has one is a format error. Every other check is Save's own, CEL parsing and reachability included.
  */
+const GENERATED_KINDS = ["worker", "decision", "confirm"] as const;
 const generatedPlanSchema = createWakerFlowPlanSchema({
-  kinds: ["worker"],
-  jumps: false,
+  kinds: GENERATED_KINDS,
+  jumps: true,
 });
 
 /**
@@ -87,14 +92,23 @@ export type FlowGenerationInput = {
 // A function, not a constant: the brand is set after this module loads.
 const system = () =>
   [
-    `你是${shortName()}的 WakerFlow 规划助手。根据用户的想法，把工作拆成交给候选员工依次执行的步骤。`,
+    `你是${shortName()}的 WakerFlow 规划助手。根据用户的想法，把工作拆成交给候选员工执行的步骤；`,
+    "想法里有「如果……就……否则……」这样的判断，用判断步骤；有「等人确认 / 审批后再继续」，用确认步骤，不要写成员工步骤。",
     "只输出一个 JSON 对象，不要输出任何其他文字。对象字段：",
     '{"name": 流程名称, "description": 流程简介, "members": [{"agentId": 候选员工 id, "role": 在本流程中的职责}],',
     ' "inputs": [{"key": 输入名, "label": 输入说明, "required": 是否必填}],',
-    ' "steps": [{"id": 步骤名, "agentId": 执行员工 id, "instruction": 要做的事, "inputKeys": [读取的输入名], "outputKey": 产出名}]}',
-    "规则：agentId 只能使用候选员工列表里的 id；members 不重复，最多 10 位；steps 1 到 10 步；",
-    "key、id、outputKey 以小写字母开头，只含小写字母、数字和下划线；",
-    "每一步的 inputKeys 只能引用 inputs 中的 key 或前面步骤的 outputKey；outputKey 不能与已有名称重复。",
+    ' "steps": [步骤, ...]}',
+    "步骤有三种：",
+    '员工步骤 {"id": 步骤名, "agentId": 执行员工 id, "instruction": 要做的事, "inputKeys": [读取的名称], "outputKey": 产出名}',
+    '判断步骤 {"id": 步骤名, "kind": "decision", "inputKeys": [读取的名称], "branches": [{"label": 分支名, "when": CEL 条件, "next": 目标步骤 id}], "otherwise": 都不满足时的目标步骤 id}',
+    '确认步骤 {"id": 步骤名, "kind": "confirm", "question": 问人的问题, "inputKeys": [读取的名称], "outputKey": 人的回答存为的名称}',
+    "规则：agentId 只能使用候选员工列表里的 id；members 不重复，最多 10 位；steps 1 到 20 步；",
+    "key、id、outputKey 以小写字母开头，只含小写字母、数字和下划线；outputKey 不能与已有名称重复；",
+    "每一步的 inputKeys 只能引用 inputs 中的 key 或前面步骤的 outputKey，并且走到这一步的每条路径上都已产生；",
+    '判断的 when 是 CEL 表达式，只读这一步 inputKeys 里的名称：流程输入写 inputs.名称，步骤产出写 outputs.名称，值都是文字，例如 outputs.verdict.contains("GO")；按顺序取第一个为真的分支；',
+    "确认的 question 里可以用 {{名称}} 引用这一步 inputKeys 里的名称；",
+    `员工和确认步骤可以加 "next": 目标步骤 id，做完后跳过去；next、branches 的 next 和 otherwise 只能指向排在后面的步骤，或写 "${WAKERFLOW_END}" 表示结束；不写 next 就接着下一步。`,
+    "不要输出子流程或工具调用步骤，这两种由人在编辑器里添加。",
   ].join("\n");
 
 /** WF9 (D3): how many earlier turns of a session the context carries. */
@@ -124,9 +138,12 @@ export function flowCustomizationContext(input: {
     ? [
         "当前计划（JSON）：",
         JSON.stringify(input.plan),
-        ...(input.plan.steps.some((step) => !isWorkerStep(step))
+        ...(input.plan.steps.some(
+          (step) =>
+            !(GENERATED_KINDS as readonly string[]).includes(stepKind(step)),
+        )
           ? [
-              "当前计划中的判断、子流程和工具调用步骤由人在编辑器中维护；你只输出员工步骤。",
+              "当前计划中的子流程和工具调用步骤由人在编辑器中维护；你只输出员工、判断和确认步骤。",
             ]
           : []),
       ].join("\n")

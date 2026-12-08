@@ -131,6 +131,7 @@ import { createApprovalStore } from "./approvals/store";
 import {
   type ApprovalContinuation,
   ApprovalRefusedError,
+  DEFAULT_EMPLOYEE_SECURITY,
 } from "./approvals/types";
 import { createServerApprovalService } from "./approvals/wiring";
 import {
@@ -224,6 +225,14 @@ import {
 } from "./channels/group";
 import { createGroupRoster } from "./channels/group-roster";
 import { createModelChoices } from "./channels/model-choice";
+import {
+  createNextStepAsk,
+  createNextStepRoutes,
+  createNextStepService,
+  lastTurnOfGroup,
+  lastTurnOfMessages,
+} from "./channels/next-steps";
+import { readAttachmentTools } from "./channels/read-attachment-tool";
 import { type ChannelStore, createChannelStore } from "./channels/routes";
 import { createStallGuard } from "./channels/stall-guard";
 import {
@@ -299,6 +308,7 @@ import {
   channelMemberships,
   channels,
   intelligenceChannelMappings,
+  modelTokenCalls,
   users,
 } from "./db/schema";
 import { deliveryMessageId } from "./delivery/message-id";
@@ -430,6 +440,7 @@ import {
   brokerWithAccounts,
   createComposioClient,
 } from "./plugins/composio-adapter";
+import { withDirectoryCache } from "./plugins/directory-cache";
 import { xiongBaoResources } from "./plugins/entra-access";
 import { backfillComposioLogos } from "./plugins/logos";
 import { redirectUriFor } from "./plugins/oauth";
@@ -464,6 +475,7 @@ import {
 } from "./plugins/single-user-identity";
 import { createPluginStore, type PluginStore } from "./plugins/store";
 import {
+  type GrantedTool,
   grantedSkills,
   grantedTools,
   REFUSAL_MARKER,
@@ -490,8 +502,32 @@ import {
   createCheckInScope,
 } from "./proactive/scope";
 import { createProactiveStore } from "./proactive/store";
+import { currentProjectLoader } from "./project-wiki/current-project";
+import {
+  createProjectWikiJobStore,
+  queueUpdateOnSync,
+} from "./project-wiki/jobs";
+import { createProjectLessonExtractor } from "./project-wiki/lessons";
+import { createProjectWikiRoutes } from "./project-wiki/routes";
+import {
+  createProjectWikiRunner,
+  type ProjectWikiRunner,
+} from "./project-wiki/runner";
+import { createProjectWikiStore } from "./project-wiki/store";
+import {
+  NOTE_PROJECT_LESSON_REF,
+  PROJECT_WIKI_TOOL_NAMES,
+  projectWikiTools,
+} from "./project-wiki/tools";
+import {
+  PROJECT_WIKI_ALLOWED_TOOLS,
+  PROJECT_WIKI_READ_TOOLS,
+  projectWikiTurnNow,
+} from "./project-wiki/turn-scope";
+import { writersFor } from "./project-wiki/writers";
 import {
   createProjectContext,
+  currentProjectForPrompt,
   runnerProjectFileReader,
 } from "./projects/context";
 import { createProjectRoutes } from "./projects/routes";
@@ -555,6 +591,7 @@ import {
 import { createSelfHostBanner } from "./self-host-banner";
 import { createSetupSources, modelKeyOf } from "./setup/checklist";
 import { createComputerCheck } from "./setup/computer-check";
+import { skillAssetToolsFor } from "./skills/asset-offer";
 import { useSkillAssetTools } from "./skills/read-tool";
 import { SAVE_SKILL_REF, selfSkillTools } from "./skills/save-tool";
 import {
@@ -604,6 +641,7 @@ import { createTaskRoutes } from "./tasks/routes";
 import { createTaskRunner } from "./tasks/runner";
 import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
+import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
 import { isAccessRevoked } from "./tenant/access";
 import {
@@ -810,10 +848,18 @@ await startupLifecycle.run(async (startup) => {
    * conversation that queued it. Assigned once the thread runner exists, further down.
    */
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
+  /*
+   * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
+   * only). Built once the turn runner exists, further down.
+   */
+  let projectWikiRunner: ProjectWikiRunner | undefined;
   const deviceChannel = createDeviceChannel({
     queue: deviceQueue,
     authorize: (target, version) => deviceStore.isRegistered(target, version),
-    afterFlush: async (target) => queuedResults?.announce(target),
+    afterFlush: async (target) => {
+      await queuedResults?.announce(target).catch(() => undefined);
+      await projectWikiRunner?.resume(target);
+    },
   });
   /*
    * The live screen of a coworker on one of those machines (F2 stage 2): frames up the runner's
@@ -1487,15 +1533,35 @@ await startupLifecycle.run(async (startup) => {
      */
     readFile: runnerProjectFileReader(deviceChannel),
   });
-  const loadCurrentProjectForActor =
-    (_actorId: string): LoadCurrentProject =>
-    async (agentId) =>
-      config.tenantRuntime === "device"
-        ? projectContext.forPrompt(
-            agentId,
-            await deviceForBot(agentId).catch(() => null),
-          )
-        : null;
+  /*
+   * A run's project for its prompt: the coworker's binding on the machine it would use, or, in a run
+   * pinned to a project (a project wiki round, `projects/pin.ts`), that project on its own machine,
+   * read in the Bot's owner's frame like the gateway's `resolvePinned` below.
+   */
+  const currentProjectOf = currentProjectForPrompt(projectContext, {
+    machineOf: (agentId) => deviceForBot(agentId).catch(() => null),
+    tenantOf: (agentId) => ownerTenantOfBot(database, agentId),
+  });
+  // A project's wiki book in its owner's knowledge base, and the coworker's direct write path into it.
+  const projectWikiStore = createProjectWikiStore(database);
+  /*
+   * The run's project for its prompt, with the project wiki index when the run is the project's
+   * owner's own (`project-wiki/current-project.ts`): a colleague's run of a Team Bot the owner
+   * published goes to the owner's machine and is told the project, not the owner's wiki.
+   */
+  const loadCurrentProjectForActor: (actorId: string) => LoadCurrentProject =
+    currentProjectLoader({
+      tenantRuntime: config.tenantRuntime,
+      forPrompt: currentProjectOf,
+      machineOf: (agentId) => deviceForBot(agentId).catch(() => null),
+      wiki: projectWikiStore,
+    });
+  /** The coworker's usable current project, asked by the project wiki tools on every call. */
+  async function usableProjectOfBot(botId: string) {
+    if (config.tenantRuntime !== "device") return null;
+    const machine = await deviceForBot(botId).catch(() => null);
+    return machine ? projectContext.currentOf(botId, machine) : null;
+  }
 
   /**
    * The same answer in the one form the task board takes: a machine id, or nothing.
@@ -1593,7 +1659,16 @@ await startupLifecycle.run(async (startup) => {
               // --- end app discovery ---
               deviceTakeovers,
               // RES2: the frame's root is the coworker's current project, never the model's.
-              projects: { resolve: projectContext.resolve },
+              projects: {
+                resolve: projectContext.resolve,
+                // A pinned run's project, by id, on its own machine, in the Bot's owner's frame.
+                resolvePinned: async (projectId, botId) =>
+                  projectContext.resolvePinned(
+                    projectId,
+                    botId,
+                    await ownerTenantOfBot(database, botId),
+                  ),
+              },
             }
           : {}),
         /*
@@ -1747,6 +1822,18 @@ await startupLifecycle.run(async (startup) => {
         error instanceof Error ? error.message : error,
       );
     });
+    /*
+     * 团队员工只有管理员能发布（规格 §5.2a）：上线时把普通用户发布过的退回主人，只做一次（记号在
+     * `enterprise_settings`）。在这个平台帧里读哪些员工发布了，每一位的退回在它主人自己的帧里做。不 await，
+     * 出错只记日志，启动照常；没做完的下次启动再做。个人版唯一的人是管理员，没有可退回的。
+     */
+    if (currentEdition() !== "personal")
+      void returnMembersTeamBots(database).catch((error: unknown) => {
+        console.warn(
+          "[team-bots] 没能把普通用户发布的员工退回主人，下次启动再试：",
+          error instanceof Error ? error.message : error,
+        );
+      });
     return stored;
   });
   if (!brokerWiring.provider && storedBrokerProvider !== "composio") {
@@ -1775,8 +1862,10 @@ await startupLifecycle.run(async (startup) => {
       ? asComposioBroker(arcade.broker)
       : undefined;
   // store 与路由拿到的是同一个换过名的 broker：路由自己发起的授权也以这台安装自己的名字发出。
+  // 平台应用目录在进程里留一分钟（`./plugins/directory-cache`）：浏览、添加、市场读的是同一份，循环按添加
+  // 也不会一直替站点去问平台（规格 §5.5）。
   const composioBroker = builtBroker
-    ? underOwnName(builtBroker, vendorNameOf)
+    ? withDirectoryCache(underOwnName(builtBroker, vendorNameOf))
     : undefined;
   if (arcade) {
     const notice = arcadeVerifierNotice(config.publicUrl, {
@@ -1910,6 +1999,11 @@ await startupLifecycle.run(async (startup) => {
     redirectUri: config.publicUrl
       ? redirectUriFor(config.publicUrl)
       : undefined,
+    /*
+     * 自定义地址和成员自己的应用发出去的请求能不能去私有地址，取服务器配置，和模型接口同一个开关：只有本地开发能
+     * 放开，生产环境配置直接拒绝启动（`config.ts` 的 `privateHostsAllowed`）。
+     */
+    customServerPrivateHosts: config.modelEndpointsAllowPrivateHosts,
     /*
      * The same client the transport seam above was installed with, never a second one. Enabling an
      * app writes the row here and creates the auth config at the vendor, and a store holding a
@@ -2502,6 +2596,8 @@ await startupLifecycle.run(async (startup) => {
   const personalMemoryStore = createMemoryStore(database);
   // A person's knowledge base (D08): read by their bound Wakers through two tools, edited at /api/knowledge.
   const knowledgeStore = createKnowledgeStore(database);
+  // Its generate and update jobs: queued here, run by the project wiki runner.
+  const projectWikiJobStore = createProjectWikiJobStore(database);
   const memoryIngestion = createMemoryIngestion({
     store: personalMemoryStore,
     plugins: pluginStore,
@@ -2722,6 +2818,28 @@ await startupLifecycle.run(async (startup) => {
           : null,
     });
   /**
+   * 授予这位员工的应用工具，加上读技能附件的两个工具：持有带附件的技能就自动给，不必管理员单独授予，也不写进授予表
+   * （`skills/asset-offer.ts`，v0.2.21 验收第 07 条）。已经明确授予的那个不再给第二份；每次调用照旧复查这位员工持有它
+   * 点名的那条技能（`skills/read-tool.ts`），调用前和明确授予时一样先过审批闸门。
+   */
+  const withSkillAssetTools = async (
+    apps: GrantedTool[],
+    actorId: string,
+    initiator: AuditInitiator,
+    botId: string,
+  ): Promise<GrantedTool[]> => [
+    ...apps,
+    ...(await skillAssetToolsFor({
+      database,
+      botId,
+      actorId,
+      initiator,
+      already: apps,
+      // 和明确授予时插件商店问的同一道闸门：给这两个工具设的「先问」规则照样生效。
+      approvalGate: approvalService.gate,
+    })),
+  ];
+  /**
    * 员工的 Git 工作流工具（`computer/git-tools.ts`，期 4）：在这位员工自己的工作区里跑 git，命令走电脑网关的
    * `runCommand`，审批和审计与 `computer_run_command` 同一套。到调用时才查这位员工有没有电脑可用；开 PR 从
    * 授予这位员工的应用工具里找 GitHub 连接器的「创建 PR」。命令是写给 bash 的，接了本人电脑的部署不提供。
@@ -2851,6 +2969,17 @@ await startupLifecycle.run(async (startup) => {
       agentId: botId,
       initiator,
     }),
+    /*
+     * 按引用再读这段对话里早先附带的文件（`read_attachment`）：对话压缩后摘要里只留了附件的引用，长文本每轮也只
+     * 放得进开头一段。每位员工默认都有，工具权限里关掉 `bot/read_attachment` 即不给。以这一轮的人、在这一轮的
+     * 对话里读，和这一轮自己的附件同一个加载器。
+     */
+    ...readAttachmentTools({
+      load: (id, threadId) =>
+        runAsTenant(actorId, () =>
+          loadAttachmentForTurn(database, { actorId, threadId }, id),
+        ),
+    }),
     // 心跳清单（`update_heartbeat_checklist`）：每位员工默认都有，工具权限里关掉 `bot/update_heartbeat_checklist` 即不给。
     ...heartbeatTools({
       store: heartbeatStore,
@@ -2951,7 +3080,20 @@ await startupLifecycle.run(async (startup) => {
       ownerUserId: actorId,
       agentId: botId,
     })),
-    ...(await appToolsFor(actorId, initiator, botId)),
+    // 项目说明书（读页、搜索、记经验）：只给项目主人本人的运行，当前项目有说明书才挂上，每次调用再查一遍。
+    ...(await projectWikiTools({
+      wiki: projectWikiStore,
+      database,
+      ownerUserId: actorId,
+      agentId: botId,
+      currentProject: () => usableProjectOfBot(botId),
+    })),
+    ...(await withSkillAssetTools(
+      await appToolsFor(actorId, initiator, botId),
+      actorId,
+      initiator,
+      botId,
+    )),
     // 申请访问：用不了某个应用时替对方向管理员申请（迁移 0153）。只建一条本租户的申请，不碰应用。
     // 类型与浏览器入口同一个判定，broker 应用的状态要知道 Composio 配没配，否则 broker 应用会被读成没打开。
     ...appAccessTools({
@@ -3336,6 +3478,7 @@ await startupLifecycle.run(async (startup) => {
     initiator,
     depth,
     subagent,
+    toolAllowList,
   }: {
     ownerUserId: string;
     agentId: string;
@@ -3343,6 +3486,8 @@ await startupLifecycle.run(async (startup) => {
     depth?: number;
     /** A subagent's run: the same Bot with no coordination. See agents/subagent.ts. */
     subagent?: boolean;
+    /** Only these of the Bot's tools, and no coordination (a project wiki round). */
+    toolAllowList?: ReadonlySet<string>;
   }) => {
     const actor = await actorFor(ownerUserId);
     let agent: AbstractAgent | undefined;
@@ -3353,6 +3498,7 @@ await startupLifecycle.run(async (startup) => {
           initiator,
           depth,
           ...(subagent ? { subagent } : {}),
+          ...(toolAllowList ? { toolAllowList } : {}),
         }),
       );
     } catch (error) {
@@ -3483,6 +3629,33 @@ await startupLifecycle.run(async (startup) => {
       approvalService.disabledTools(actorId, agentId),
   });
 
+  /**
+   * The governed computer tools an unattended turn of this Bot holds, for its owner: none without a
+   * gateway or for a Team Bot's teammate, whose turn uses the Bot and not its owner's computer.
+   */
+  const headlessComputerToolsFor = async (
+    ownerUserId: string,
+    agentId: string,
+    initiator: AuditInitiator,
+  ) => {
+    if (!computerGateway) return [];
+    const actor = await actorFor(ownerUserId);
+    const profile = await agentProfileStore.get(actor, agentId);
+    if (!profile) throw new Error("That Bot is not available to this owner.");
+    // A Team Bot's teammate uses the Bot, not its owner's signed-in computer.
+    if (!canUseComputer(profile, actor)) return [];
+    return createHeadlessComputerTools({
+      gateway: computerGateway,
+      seat: await computerGateway.seatFor(agentId, actor.id),
+      actor: { id: actor.id, userId: actor.id, initiator },
+      auditStore: bootAuditStore,
+      ...(signInService ? { signIn: signInService } : {}),
+      machine: computerMachine,
+      apps: await usesDeviceApps(agentId, actor.id),
+      disabled: await approvalService.disabledTools(actor.id, agentId),
+    });
+  };
+
   /*
    * The unattended turn: one coworker, one instruction, no browser.
    *
@@ -3500,25 +3673,87 @@ await startupLifecycle.run(async (startup) => {
     runner: routineAgentRunner,
     components: headlessComponents,
     buildAgentFor,
-    toolsForTurn: async ({ ownerUserId, agentId, initiator }) => {
-      if (!computerGateway) return [];
-      const actor = await actorFor(ownerUserId);
-      const profile = await agentProfileStore.get(actor, agentId);
-      if (!profile) throw new Error("That Bot is not available to this owner.");
-      // A Team Bot's teammate uses the Bot, not its owner's signed-in computer.
-      if (!canUseComputer(profile, actor)) return [];
-      return createHeadlessComputerTools({
-        gateway: computerGateway,
-        seat: await computerGateway.seatFor(agentId, actor.id),
-        actor: { id: actor.id, userId: actor.id, initiator },
-        auditStore: bootAuditStore,
-        ...(signInService ? { signIn: signInService } : {}),
-        machine: computerMachine,
-        apps: await usesDeviceApps(agentId, actor.id),
-        disabled: await approvalService.disabledTools(actor.id, agentId),
-      });
-    },
+    toolsForTurn: ({ ownerUserId, agentId, initiator }) =>
+      headlessComputerToolsFor(ownerUserId, agentId, initiator),
   });
+
+  /**
+   * The read-only file tools of a project wiki round (list, glob, grep, read): the same governed
+   * computer tools an unattended turn holds, and only those four. Built by the round's caller (Task 5)
+   * and put in its scope (`project-wiki/turn-scope.ts`); the project they read is the pinned one.
+   */
+  const projectWikiReadTools = async (
+    ownerUserId: string,
+    agentId: string,
+    initiator: AuditInitiator,
+  ) => {
+    const reads: ReadonlySet<string> = new Set(PROJECT_WIKI_READ_TOOLS);
+    return (
+      await headlessComputerToolsFor(ownerUserId, agentId, initiator)
+    ).filter((tool) => reads.has(tool.definition.name));
+  };
+
+  /*
+   * A project wiki round (`project-wiki/turn-scope.ts`): an unattended turn on the same clock, whose
+   * Bot holds only the wiki's tools and no coordination, and whose tools are the ones the round's
+   * caller put in its scope. Its initiator (`project-wiki:<jobId>`) makes it a light turn, and the
+   * scope pins the project and asks nobody. No gallery components: a round draws nothing.
+   */
+  const projectWikiTurnRunner = createTurnRunner({
+    turnTimeoutMs: turnTimeoutFor("unattended"),
+    maxToolSegments: toolSegmentsFor("unattended"),
+    intelligence: routineIntelligence,
+    runner: routineAgentRunner,
+    buildAgentFor: (input) =>
+      buildAgentFor({ ...input, toolAllowList: PROJECT_WIKI_ALLOWED_TOOLS }),
+    toolsForTurn: async () => [...(projectWikiTurnNow()?.tools ?? [])],
+  });
+
+  /*
+   * Generating and updating project wiki books (`project-wiki/runner.ts`): rounds of the Bot's own
+   * unattended turn, on the project's own machine. Device mode only: a cloud deployment has no projects.
+   */
+  if (config.tenantRuntime === "device")
+    projectWikiRunner = createProjectWikiRunner({
+      wiki: projectWikiStore,
+      jobs: projectWikiJobStore,
+      projects: projectStore,
+      devices: deviceStore,
+      runTurn: projectWikiTurnRunner,
+      readTools: projectWikiReadTools,
+      isReachable: (target) => deviceChannel.isReachable(target),
+      devicePaused: async (target) => (await deviceQueue.uncertain(target)) > 0,
+      // The Bot's sensitive paths, the same list as the approval floor's, read in its owner's frame.
+      securityOf: async (ownerUserId, agentId) =>
+        (
+          await runAsTenant(ownerUserId, async () =>
+            storedApprovals.policy.employee?.(agentId),
+          )
+        )?.security ?? structuredClone(DEFAULT_EMPLOYEE_SECURITY),
+      // Every model call of the round's thread, in its owner's frame; none reported is none.
+      tokensOfThread: (ownerUserId, threadId) =>
+        runAsTenant(ownerUserId, async () => {
+          const [row] = await database
+            .select({
+              total:
+                sql<number>`coalesce(sum(coalesce(${modelTokenCalls.totalTokens}, coalesce(${modelTokenCalls.inputTokens}, 0) + coalesce(${modelTokenCalls.outputTokens}, 0))), 0)`.mapWith(
+                  Number,
+                ),
+            })
+            .from(modelTokenCalls)
+            .where(
+              and(
+                eq(modelTokenCalls.tenantId, ownerUserId),
+                eq(modelTokenCalls.threadId, threadId),
+              ),
+            );
+          return row?.total ?? 0;
+        }),
+      isWriter: async (ownerUserId, project, agentId) =>
+        (await writersFor(database, ownerUserId, project)).agents.some(
+          (agent) => agent.id === agentId,
+        ),
+    });
 
   /*
    * 每一轮首尾记员工电脑上的文件（`computer/turn-artifacts.ts`）：座位的取法和 `toolsForTurn` 一样，
@@ -4713,6 +4948,31 @@ await startupLifecycle.run(async (startup) => {
       handedInCardOfThread(database, turn.threadId, turn.agentId),
     cardTurn: (taskId, current) =>
       cardRetroTurn(database, taskId, "card_delivered", current),
+    /*
+     * 项目经验（项目说明书）：值得复盘的一轮，按它开工时提示词点名的项目（`announced`，按机器主人/员工记），
+     * 用轻量模型提最多 3 条记进那本说明书的「经验」。只记项目主人本人的那一轮：键里的机器主人就是这一轮的人。
+     * 在后台跑，不影响技能复盘。只在设备模式：云端没有项目。
+     */
+    ...(config.tenantRuntime === "device"
+      ? {
+          projectLessons: createProjectLessonExtractor({
+            modelFor: agentModelFor,
+            // 工具权限里关掉了记经验（团队、员工主人或本人的规则）就不提。
+            enabled: async (ownerUserId, agentId) =>
+              !(await approvalService.disabledTools(ownerUserId, agentId))(
+                NOTE_PROJECT_LESSON_REF,
+              ),
+            wiki: projectWikiStore,
+            projectOf: (tenant, agentId) => {
+              const projectId = projectContext.announcedProject(
+                tenant,
+                agentId,
+              );
+              return projectId ? { projectId, ownerTenantId: tenant } : null;
+            },
+          }),
+        }
+      : {}),
     // 人用 `/命令` 点了员工自己写的技能：记成用过。
     markUsed: async (turn) => {
       const at = new Date();
@@ -5955,6 +6215,22 @@ await startupLifecycle.run(async (startup) => {
           : `${REFUSAL_MARKER} No knowledge notebook is shared with this Waker.`;
         return { text, isError: text.startsWith(REFUSAL_MARKER) };
       }
+      if (PROJECT_WIKI_TOOL_NAMES.has(name)) {
+        // Offered only in the project's owner's run, when the project has a wiki; else a refusal.
+        const wikiTool = (
+          await projectWikiTools({
+            wiki: projectWikiStore,
+            database,
+            ownerUserId: actorId,
+            agentId: botId,
+            currentProject: () => usableProjectOfBot(botId),
+          })
+        ).find((candidate) => candidate.name === name);
+        const text = wikiTool
+          ? await wikiTool.execute(args)
+          : `${REFUSAL_MARKER} Your current project has no project wiki for this run now.`;
+        return { text, isError: text.startsWith(REFUSAL_MARKER) };
+      }
       if (!name.startsWith("host_")) return null;
       const tool = hostAccessTools({
         broker: hostAccessBroker,
@@ -6231,6 +6507,38 @@ await startupLifecycle.run(async (startup) => {
   );
 
   /*
+   * `GET|POST /api/channels/:channelId/next-steps`: what to say next, written once when a turn ends and
+   * only read afterwards. A group's turn is read from the group's own rows, a 1:1 one from its thread.
+   */
+  const nextSteps = createNextStepService({
+    channel: (actor, channelId) => channelStore.get(actor, channelId),
+    turn: async (channel) => {
+      if (channel.agentIds.length > 1)
+        return lastTurnOfGroup(await groupStore.list(channel.id));
+      await localThreadRunner.hydrate();
+      return lastTurnOfMessages(
+        localThreadRunner.getThreadMessages(channel.threadId),
+      );
+    },
+    // A plan deployment is never asked (`createNextStepAsk`): it gets the fixed lines.
+    ask: createNextStepAsk({
+      provider: runtimeModel.provider,
+      model: runtimeModel.defaultModel,
+      ...(runtimeModel.plan ? { plan: runtimeModel.plan } : {}),
+      resolveApiKey: resolveRuntimeModelApiKey,
+    }),
+  });
+  app.route(
+    "/api/channels",
+    createNextStepRoutes(
+      nextSteps,
+      config.singleUser
+        ? createDevRequireUser(config.singleUserAccess)
+        : createRequireUser(auth as AuthService, roleRepository),
+    ),
+  );
+
+  /*
    * The conversation sidebar (环境 · 目标 · 上下文 · 输出内容): `GET /api/threads/:threadId/sidebar` and
    * `GET /api/channels/:channelId/sidebar`, read in the caller's own frame; a coworker's usage is read
    * where its calls were metered (`meteringTenantFor`), once the caller is known to see the conversation.
@@ -6458,8 +6766,36 @@ await startupLifecycle.run(async (startup) => {
         dispatch: (target, action, payload, timeoutMs) =>
           deviceChannel.dispatch(target, action, payload, timeoutMs),
       },
+      {
+        // The same person adding a repository again gets its wiki book back.
+        onCreated: async (personId, project) => {
+          await projectWikiStore.reattach(personId, project);
+        },
+        // A sync of a project with a wiki book queues one update of the pages it touched, and runs it.
+        onSynced: async (personId, project, change) => {
+          const queued = await queueUpdateOnSync(
+            projectWikiStore,
+            projectWikiJobStore,
+          )(personId, project, change);
+          if (queued) projectWikiRunner?.kick(personId, queued.id);
+        },
+      },
     ),
   );
+
+  // A project's wiki (项目说明书): its progress, who may write it, and starting it. Device mode only.
+  if (projectWikiRunner)
+    app.route(
+      "/api/project-wiki",
+      createProjectWikiRoutes({
+        runner: projectWikiRunner,
+        projects: projectStore,
+        writers: (personId, project) => writersFor(database, personId, project),
+        requireUser: config.singleUser
+          ? createDevRequireUser(config.singleUserAccess)
+          : createRequireUser(auth as AuthService, roleRepository),
+      }),
+    );
 
   // 开工 / 收工清点 as it stands now (spec §10), for the workbench and the phone's briefing page.
   app.route(

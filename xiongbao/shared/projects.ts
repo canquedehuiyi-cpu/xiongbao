@@ -57,6 +57,12 @@ export type ProjectSource = LocalProjectSource | GitProjectSource;
 /** A commit id, SHA-1 or SHA-256, lower-case hex as `git rev-parse` prints it. */
 export const COMMIT_PATTERN = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
+/**
+ * At most this many changed files are reported for one sync. A longer list is reported as unknown
+ * (null), never cut short: a partial list would read as "nothing else changed".
+ */
+export const PROJECT_SYNC_MAX_CHANGED_PATHS = 5_000;
+
 /** Whitespace, or a control character (below U+0020, or DEL). */
 const hasSpaceOrControl = (value: string) =>
   /\s/.test(value) ||

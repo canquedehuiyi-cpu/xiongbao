@@ -1,7 +1,7 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import { cutAtCodeUnits } from "../channels/text";
 import type { Database } from "../db/client";
-import { pluginGrants, skills as skillTable } from "../db/schema";
+import { pluginGrants, skillAssets, skills as skillTable } from "../db/schema";
 import {
   MAX_RESULT_CHARS,
   type McpCallResult,
@@ -21,13 +21,17 @@ import {
  * tool list, a one-time dependency hand-over (`useSkillAssetTools`), and a `callTool` that turns
  * every refusal into an `isError` result rather than a throw. The transport seam
  * (`plugins/transport.ts`) resolves `"builtin-skills"` here, and the catalogue entry (`key: "skills"`)
- * is what an administrator grants like any other connector.
+ * is what an administrator may still grant like any other connector (see the offer gate below).
  *
  * TWO GATES, ON PURPOSE (progressive disclosure must not become a side door).
  *
- * The offer gate is the deployment's ordinary one: the tools appear in `mcp_tools` under the
- * `skills` server, and a Bot sees them only once it holds the matching `mcp` grants — exactly how
- * 「招聘与组群」is offered. Being granted the TOOL, though, is not being granted the FILES: the tool
+ * The offer gate: a Bot holding at least one skill that ships attachments is given both tools on
+ * every run, with no `mcp` grant needed (`asset-offer.ts`, {@link holdsSkillWithAssets}; v0.2.21
+ * acceptance item 07 — a skill's own manifest told the Bot to use these tools, and a Bot nobody had
+ * granted them to had neither). Nothing is written to `plugin_grants` for that. An administrator can
+ * still grant them explicitly on the `skills` connector, which offers them through `mcp_tools` like
+ * any connector's; a tool granted that way is not offered a second time. Being given the TOOL, though,
+ * is not being granted the FILES: the tool
  * takes a skill id, and a Bot that holds the tool for one skill could name another. So `callTool`
  * re-checks, per call, that the Bot holds a `plugin_grants` row of kind `skill` naming the skill it
  * asked about (by row id — for a package skill that is the slug — or by slug, the shape a tenant
@@ -93,7 +97,8 @@ const TOOLS: readonly McpTool[] = Object.freeze([
         },
         offset: {
           type: "integer",
-          description: "从全文第几个字符开始读（UTF-16 码元计）。缺省为 0；续读用上次结果提示的值。",
+          description:
+            "从全文第几个字符开始读（UTF-16 码元计）。缺省为 0；续读用上次结果提示的值。",
         },
         limit: {
           type: "integer",
@@ -142,7 +147,11 @@ export type PaginatedAsset = {
  * 分页是「能力保留优先」的选择：附件超长时加载与写入照旧，读取端分页取用，后半段不再
  * 永久丢失。默认 offset=0、limit=MAX_RESULT_CHARS，行为与不分页时逐字符相同（向后兼容）。
  */
-export function paginateAssetContent(content: string, offset: number, limit: number): PaginatedAsset {
+export function paginateAssetContent(
+  content: string,
+  offset: number,
+  limit: number,
+): PaginatedAsset {
   const totalChars = content.length;
   if (offset < 0 || offset >= totalChars) {
     return { text: "", totalChars, nextOffset: null };
@@ -228,6 +237,34 @@ async function skillGranted(
 }
 
 /**
+ * Whether this Bot holds at least one skill that ships attachments: the question that decides whether
+ * a run is given the two read tools without an `mcp` grant (`asset-offer.ts`).
+ *
+ * The same reading of "holds" as {@link skillGranted}, the per-call gate: a `skill` grant naming the
+ * skill's row id or its slug. Asked in the caller's frame, under the same row security the gate reads
+ * under, so a run is offered the tools exactly when the gate could let one of its calls through.
+ */
+export async function holdsSkillWithAssets(
+  database: Database,
+  botId: string,
+): Promise<boolean> {
+  const rows = await database
+    .select({ skillId: skillAssets.skillId })
+    .from(pluginGrants)
+    .innerJoin(
+      skillTable,
+      or(
+        eq(skillTable.id, pluginGrants.ref),
+        eq(skillTable.slug, pluginGrants.ref),
+      ),
+    )
+    .innerJoin(skillAssets, eq(skillAssets.skillId, skillTable.id))
+    .where(and(eq(pluginGrants.kind, "skill"), eq(pluginGrants.agentId, botId)))
+    .limit(1);
+  return rows.length > 0;
+}
+
+/**
  * 解析 read_skill_asset 的 offset/limit 参数。缺省 offset=0、limit=MAX_RESULT_CHARS，
  * 与分页前的行为逐字符相同。返回值是参数二元组或一条拒绝理由。
  */
@@ -245,7 +282,12 @@ function readPaginationArgs(
   let limit = MAX_RESULT_CHARS;
   if (args.limit !== undefined) {
     const value = args.limit;
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_RESULT_CHARS) {
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < 1 ||
+      value > MAX_RESULT_CHARS
+    ) {
       return `limit 必须是 1 到 ${MAX_RESULT_CHARS} 之间的整数。`;
     }
     limit = value;
@@ -257,10 +299,17 @@ function readPaginationArgs(
 const CONTINUATION_HINT_RESERVE = 120;
 
 /** 组装 read_skill_asset 的结果：分页窗口 + 续读提示，文本总量不超过 MAX_RESULT_CHARS。 */
-function assetReadResult(asset: { content: string }, path: string, offset: number, limit: number): McpCallResult {
+function assetReadResult(
+  asset: { content: string },
+  path: string,
+  offset: number,
+  limit: number,
+): McpCallResult {
   const page = paginateAssetContent(asset.content, offset, limit);
   if (page.text === "" && asset.content.length > 0) {
-    return failure(`文件 ${path} 共 ${page.totalChars} 个字符，offset ${offset} 超出范围。`);
+    return failure(
+      `文件 ${path} 共 ${page.totalChars} 个字符，offset ${offset} 超出范围。`,
+    );
   }
   let text = page.text;
   let nextOffset = page.nextOffset;
@@ -334,8 +383,7 @@ export async function callTool(
         `技能 ${skillId} 没有名为 ${path} 的文件。用 list_skill_assets 看有哪些文件。`,
       );
     const pagination = readPaginationArgs(given);
-    if (typeof pagination === "string")
-      return failure(pagination);
+    if (typeof pagination === "string") return failure(pagination);
     return assetReadResult(asset, path, pagination.offset, pagination.limit);
   } catch (error) {
     console.error(

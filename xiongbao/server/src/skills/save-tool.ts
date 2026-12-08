@@ -29,10 +29,10 @@ import {
   maskEmails,
 } from "../learning/sensitive";
 import { similarity } from "../memory/extract";
-import { readSkillText } from "../plugins/picked-skill";
+import { heldSkillText, readSkillText } from "../plugins/picked-skill";
 import type { PluginStore } from "../plugins/store";
 import type { GrantedTool } from "../plugins/tools";
-import { REFUSAL_MARKER } from "../plugins/tools";
+import { grantedSkills, REFUSAL_MARKER } from "../plugins/tools";
 import { currentTenant } from "../tenant/context";
 import { encodeFingerprint, fingerprintOf } from "./source-fingerprint";
 
@@ -325,7 +325,14 @@ export function heldOnlyForDestructive(draft: SkillDraft): boolean {
 
 export type SelfSkillDeps = {
   database: Database;
-  plugins: Pick<PluginStore, "installSkill" | "grant" | "uninstallSkill">;
+  /**
+   * `listForAgent`：`read_skill` 认的「这位员工持有的技能」，和人用 `/slug` 点名时（`copilot.ts` 的 `skills`）读的是同一份
+   * （{@link grantedSkills}）。
+   */
+  plugins: Pick<
+    PluginStore,
+    "installSkill" | "grant" | "uninstallSkill" | "listForAgent"
+  >;
   ownerUserId: string;
   agentId: string;
   /** The cap on skills one employee keeps; read from the environment when absent. */
@@ -733,6 +740,47 @@ export async function removeOwnToolSkill(
   return true;
 }
 
+/**
+ * `read_skill`：读这位员工持有的一条技能的全文（v0.2.21 验收第 07 条：人用自然语言点名一条装上的技能时，员工原来
+ * 只读得到自己写的，装上的那条正文读不到）。
+ *
+ * 读得到的只有两种：它自己写的（`refineSkill` 里的 `ownSkill`，读出照旧带快路径的做法提示、记一次使用），和授予它的
+ * ——与人用 `/slug` 点名时同一份「持有的技能」（{@link grantedSkills}，`copilot.ts` 的 `skills` 就是它），读出的和点名时
+ * 给的正文同等（{@link heldSkillText}：包同步附在正文末尾的附件清单、档位那一句都在）。别的一律答同一句「找不到」，
+ * 不说是没授予、是别人的还是根本没有：多说一句就是在替模型探别人有什么技能。
+ */
+export async function readHeldSkill(
+  deps: SelfSkillDeps,
+  asked: string,
+): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+  // 清单每行写的是 `/slug`，模型照抄过来也认。
+  const id = asked.trim().replace(/^\/+/, "");
+  const notFound = {
+    ok: false as const,
+    reason: `找不到技能 ${id}。只能读你持有的技能，id 取技能清单里那一行的 slug（不带 /）。`,
+  };
+  if (!id) return notFound;
+  const own = await refineSkill(deps, { id });
+  if (own.ok)
+    return { ok: true, text: readSkillText({ ...own, slug: own.id }) };
+  let held: Awaited<ReturnType<typeof grantedSkills>>;
+  try {
+    held = await grantedSkills({ store: deps.plugins, botId: deps.agentId });
+  } catch {
+    // Never log the thrown value: database errors can contain connection details or row contents.
+    console.error({
+      error: "read_skill_held_skills_failed",
+      context: { agentId: deps.agentId },
+      timestamp: new Date().toISOString(),
+    });
+    return notFound;
+  }
+  const skill = held.find(
+    (candidate) => candidate.slug === id && candidate.instructions?.trim(),
+  );
+  return skill ? { ok: true, text: heldSkillText(skill) } : notFound;
+}
+
 const answer = (value: unknown) => JSON.stringify(value);
 const refused = (reason: string) => `${REFUSAL_MARKER} ${reason}`;
 
@@ -772,20 +820,18 @@ export function selfSkillTools(deps: SelfSkillDeps): GrantedTool[] {
     },
     {
       /*
-       * 只读一条自己的技能：参数只有 id、描述一句话，定义很小，所以手上有自己写的技能时每一步都带着它
-       * （`copilot.ts` 按持有情况决定给不给），不排在 `search_tools` 后面。授权和 `refine_skill` 只带 id 时
-       * 一样：只读得到这位员工自己写的（`refineSkill` 里的 `ownSkill`）。读出的全文连同快路径的做法提示留在历史里。
+       * 读一条这位员工持有的技能：参数只有 id、描述一句话，定义很小，所以手上有带正文的技能时每一步都带着它
+       * （`copilot.ts` 按持有情况决定给不给），不排在 `search_tools` 后面。见 {@link readHeldSkill}。
        */
       name: READ_SKILL_TOOL,
       ref: READ_SKILL_REF,
-      description: "Read one of your own skills in full, by id.",
+      description: "Read one of the skills you hold in full, by id.",
       parameters: readParameters,
       async execute(args) {
         const parsed = readParameters.safeParse(args);
         if (!parsed.success) return refused("需要技能的 id。");
-        const result = await refineSkill(deps, { id: parsed.data.id });
-        if (!result.ok) return refused(result.reason);
-        return readSkillText({ ...result, slug: result.id });
+        const result = await readHeldSkill(deps, parsed.data.id);
+        return result.ok ? result.text : refused(result.reason);
       },
     },
     {

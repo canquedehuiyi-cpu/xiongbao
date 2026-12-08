@@ -57,6 +57,8 @@ export type UserPreferences = {
    * on, off and interval stay as they were, so turning this back on restores them.
    */
   proactive: ProactivePreference;
+  /** Whether the chat input offers a next-step suggestion after a turn. On until turned off. */
+  nextStepSuggestions: boolean;
 };
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
@@ -64,6 +66,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   selfHostBannerDismissed: false,
   skin: DEFAULT_SKIN,
   proactive: "on",
+  nextStepSuggestions: true,
 };
 
 /**

@@ -15,7 +15,8 @@ import {
  * Bot telling them the app wasn't connected. So the row says "Not connected" until it is, which is
  * what the Bot says about the same app.
  *
- * - `addable` — nobody has added it yet.
+ * - `addable` — nobody has added it yet, or (a team member) the site's copy runs on the site's own
+ *   account and they may add their own beside it.
  * - `added` — added, and there is no account of this person's to make: an app that needs none, or
  *   one whose account is the team's.
  * - `connected` — added, and this person's own account is connected.
@@ -53,10 +54,12 @@ export function directoryServer(
   provider: PluginsProvider,
   slug: string,
 ): PluginServer | undefined {
-  return servers.find(
+  const at = servers.filter(
     (server) =>
       server.provenance === provider && server.url === `${provider}://${slug}`,
   );
+  // 看的人自己的那一份先应答，和服务器的「本人行优先」一样。
+  return at.find((server) => server.mine === true) ?? at[0];
 }
 
 export function directoryAppState(
@@ -65,6 +68,11 @@ export function directoryAppState(
     provider: PluginsProvider;
     servers: PluginServer[] | undefined;
     connections: PluginConnection[] | undefined;
+    /**
+     * 团队版的成员：站点用自己账号的预置（`siteAccount`）他装不上，可以另加自己的一份（用户 2026-12-04 定），
+     * 那一行对他还是「添加」。
+     */
+    mayAddOwnCopy?: boolean;
   },
 ): DirectoryAppState {
   if (!app.enabled) return { kind: "addable" };
@@ -73,6 +81,12 @@ export function directoryAppState(
   const server = directoryServer(input.servers, input.provider, app.slug);
   // Listed as added by the directory and not yet in the app list: the refetch is on its way.
   if (!server) return { kind: "loading" };
+  if (
+    input.mayAddOwnCopy &&
+    server.mine !== true &&
+    server.siteAccount === true
+  )
+    return { kind: "addable" };
   if (server.accountMode === "shared") return { kind: "added" };
   const connected = personalConnections(input.connections).some(
     (row) => row.serverId === server.id && row.revoked !== true,

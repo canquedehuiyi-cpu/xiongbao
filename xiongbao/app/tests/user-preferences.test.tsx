@@ -104,6 +104,7 @@ test("successful writes update only the current account cache; failures preserve
     selfHostBannerDismissed: false,
     skin: "opendots",
     proactive: "on",
+    nextStepSuggestions: true,
   });
   const mutation = client
     .getMutationCache()
@@ -115,6 +116,7 @@ test("successful writes update only the current account cache; failures preserve
         selfHostBannerDismissed: false,
         skin: "xiongbao",
         proactive: "on",
+        nextStepSuggestions: true,
       },
     });
   await mutation.execute({ messageListEmphasis: "thread" });
@@ -131,6 +133,7 @@ test("successful writes update only the current account cache; failures preserve
     selfHostBannerDismissed: false,
     skin: "opendots",
     proactive: "on",
+    nextStepSuggestions: true,
   });
   response = async () =>
     Response.json({ error: "Could not save" }, { status: 500 });
@@ -146,5 +149,6 @@ test("successful writes update only the current account cache; failures preserve
     selfHostBannerDismissed: false,
     skin: "xiongbao",
     proactive: "on",
+    nextStepSuggestions: true,
   });
 });

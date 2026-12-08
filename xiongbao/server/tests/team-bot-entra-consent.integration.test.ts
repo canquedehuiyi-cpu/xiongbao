@@ -47,7 +47,7 @@ let releaseRoleWriter: (() => Promise<void>) | undefined;
 const as = <T>(actor: AgentActor, work: () => T): T =>
   runAsTenant(actor.id, work);
 
-async function person(): Promise<AgentActor> {
+async function person(role: AgentActor["role"] = "user"): Promise<AgentActor> {
   const id = `${prefix}-user-${randomUUID()}`;
   await runAsTenant(id, () =>
     database
@@ -55,8 +55,8 @@ async function person(): Promise<AgentActor> {
       .values({ id, email: `${id}@example.test`, name: "Team Bot Entra" }),
   );
   createdUsers.push(id);
-  await asPlatform(() => setRole(database, id, "user"));
-  return { id, role: "user" };
+  await asPlatform(() => setRole(database, id, role));
+  return { id, role };
 }
 
 async function teamBot(owner: AgentActor) {
@@ -125,7 +125,7 @@ afterAll(async () => {
 
 describe("a Team Bot reaching a server marked as reached as the signed-in person", () => {
   test("a teammate is asked first, and their own Entra identity is used only once they allow it", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await teamBot(owner);
     const ask = (ref: string) =>
@@ -157,7 +157,7 @@ describe("a Team Bot reaching a server marked as reached as the signed-in person
   });
 
   test("allow for every Team Bot covers it too", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await teamBot(owner);
     const ask = () =>
@@ -174,16 +174,16 @@ describe("a Team Bot reaching a server marked as reached as the signed-in person
   });
 
   test("it is never reached as the Bot's owner, even where the owner's connections name it", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await teamBot(owner);
     connected.set(owner.id, new Set([HR, PLAIN]));
-    // The unmarked server goes on as before: the owner's connected account.
+    // 规格 §5.2a：没标记的也不借主人的账号，是队友自己的（他没连，就不用问）。
     expect(
       await as(teammate, () =>
         teamBots.credentialActorFor(teammate.id, bot)(`${PLAIN}/read`),
       ),
-    ).toBe(owner.id);
+    ).toBe(teammate.id);
     // The marked one asks the teammate instead of reaching as the owner.
     await expect(
       as(teammate, () =>
@@ -193,7 +193,7 @@ describe("a Team Bot reaching a server marked as reached as the signed-in person
   });
 
   test("the owner on their own Team Bot, and a server nobody connects, are unchanged", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await teamBot(owner);
     expect(
@@ -209,7 +209,7 @@ describe("a Team Bot reaching a server marked as reached as the signed-in person
   });
 
   test("a check-in reads it as the teammate's own only with a standing consent", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await teamBot(owner);
     connected.set(owner.id, new Set([HR]));
@@ -225,7 +225,7 @@ describe("a Team Bot reaching a server marked as reached as the signed-in person
   });
 
   test("a server marked after the Bot picked whose account is still asked about at the send (re-review N-1)", async () => {
-    const owner = await person();
+    const owner = await person("admin");
     const teammate = await person();
     const bot = await teamBot(owner);
     const late = `${prefix}-late`;

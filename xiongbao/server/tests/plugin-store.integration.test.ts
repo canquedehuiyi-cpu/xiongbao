@@ -65,6 +65,7 @@ import {
   CustomServerRefusedError,
   createPluginStore,
   exchangeRefreshTokenOverHttp,
+  GrantEndedError,
   INVALID_CLIENT,
   isDeploymentFault,
   type OAuthClient,
@@ -2895,7 +2896,9 @@ describe("a dynamic client the vendor has evicted", () => {
           "invalid_grant",
         );
 
-      await expect(call()).rejects.toThrow("invalid_grant");
+      // The grant is gone, so the person is offered the card that connects it again (see
+      // plugin-user-credential's "a renewal the vendor refuses").
+      await expect(call()).rejects.toBeInstanceOf(GrantEndedError);
 
       // A withdrawn grant is the person's to fix by connecting again. Minting a client for it would
       // leave a spare client behind and still refuse.
@@ -4105,6 +4108,24 @@ describe("a custom server may not be named after one of the app's own screens", 
         .select({ id: mcpServers.id })
         .from(mcpServers)
         .where(eq(mcpServers.id, "composio"));
+      expect(rows).toHaveLength(0);
+    }));
+
+  test("the id new is refused: it is the add-by-address page", () =>
+    asPlatform(async () => {
+      await expect(
+        store.addCustomServer({
+          id: "new",
+          title: "New",
+          url: "https://new.invalid/mcp",
+          by: "admin@example.com",
+          target: "preset",
+        }),
+      ).rejects.toThrow("new 是「按地址添加」那一页的地址");
+      const rows = await database
+        .select({ id: mcpServers.id })
+        .from(mcpServers)
+        .where(eq(mcpServers.id, "new"));
       expect(rows).toHaveLength(0);
     }));
 });

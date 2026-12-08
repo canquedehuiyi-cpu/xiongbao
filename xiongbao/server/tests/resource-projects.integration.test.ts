@@ -865,6 +865,7 @@ describe("Git projects", () => {
           rootRef: null,
           url: "https://git.example.test/web/site.git",
           branch: "main",
+          fromCommit: null,
         },
       },
     ]);

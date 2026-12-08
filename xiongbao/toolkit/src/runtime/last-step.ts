@@ -5,7 +5,10 @@ import {
 } from "@copilotkit/runtime/v2";
 import { openParts } from "@xiongbao/shared/routine-checklist";
 import {
+  ASKED_PERSON_NOTICE,
   COMMAND_TOOL,
+  checkpointHalfNotice,
+  checkpointThreeQuartersNotice,
   LAST_STEP_NOTICE,
   type MadeCall,
   openPartsNudge,
@@ -14,15 +17,24 @@ import {
   promiseNudge,
   readPlan,
   STEP_LIMIT_EVENT,
+  STEPS_LEFT_3_NOTICE,
+  STEPS_LEFT_10_NOTICE,
   type StepLimitPayload,
   UPDATE_PLAN_TOOL,
   unverifiedChanges,
   verifyNudge,
+  wrapUpNotice,
 } from "@xiongbao/shared/run-notices";
 import { droppedConnection } from "../network-error";
+import { repeatedCheck, type SeenCommand } from "./repeated-checks";
 import { withReplayedReasoning } from "./replayed-reasoning";
-import { DEFAULT_CONTEXT_WINDOW, foldEarlyResults } from "./turn-folding";
+import {
+  DEFAULT_CONTEXT_WINDOW,
+  FOLDED_PREFIX,
+  foldEarlyResults,
+} from "./turn-folding";
 import { unkeptPromise } from "./unkept-promise";
+import { WRAP_UP_TOOLS, wrapUpDue } from "./wrap-up";
 
 export { STEP_LIMIT_EVENT, type StepLimitPayload };
 
@@ -85,6 +97,14 @@ export type RunSteps = {
   deliveryNudged?: boolean;
   /** The run's id, for the line a retried model call logs ({@link retryingDroppedConnection}). Never read for anything else. */
   runId?: string;
+  /**
+   * Each shell call as it was when first seen, by `<turn>:<part>:<tool call id>` (some providers
+   * number calls per turn, so an id alone repeats): the fingerprint the repeated-check
+   * notice counts it under (`repeated-checks.ts`), or none when it does not count. First seen, a call is
+   * the latest step's and never folded; later the folding rewrites a long command into `[已折叠：…]`,
+   * so it is read from here, not from the prompt again. Kept across `startRun`.
+   */
+  commands?: Map<string, SeenCommand>;
 };
 
 /** A new run's state: counted from where it starts, never from where an earlier run stopped. */
@@ -141,6 +161,151 @@ export function unattendedLastStep(parts: number, maxSteps: number): number {
     UNATTENDED_STEPS.base + UNATTENDED_STEPS.perPart * parts,
   );
 }
+
+/**
+ * The one warning a step earns before the run's last step, or none.
+ *
+ * Steps left: with 10 left (only for a run whose limit is at least 15), or with 3 left (only for a
+ * limit of at least 4). Checkpoints: at half and at three quarters of the limit, rounded down
+ * (`floor(lastStep / 2)`, `floor(lastStep * 3 / 4)`: 40 and 60 of 80, 7 and 11 of 15), only for a
+ * limit of at least 15; a shorter run has its 3-step line close enough. A checkpoint that falls on
+ * a steps-left step gives way to it, the later-stage line (20 steps: half is step 10, also 10 left).
+ *
+ * Decided by the step's number alone, so a retry of the same step carries the same one notice and no
+ * other step does. A checkpoint quotes `criteria`, what the turn's latest `accept_task` accepted
+ * ({@link acceptedCriteria}), or goes without them when there are none. Given as a function, it is
+ * read only on a checkpoint step, so the other steps do not scan the prompt for it.
+ */
+export function stepNotice(
+  step: number,
+  lastStep: number,
+  criteria?: string | (() => string | undefined),
+): string | undefined {
+  const left = lastStep - step;
+  if (left === 10 && lastStep >= 15) return STEPS_LEFT_10_NOTICE;
+  if (left === 3 && lastStep >= 4) return STEPS_LEFT_3_NOTICE;
+  if (lastStep < CHECKPOINT_LEAST_STEPS) return undefined;
+  const accepted = () =>
+    typeof criteria === "function" ? criteria() : criteria;
+  if (step === Math.floor(lastStep / 2))
+    return checkpointHalfNotice(accepted());
+  if (step === Math.floor((lastStep * 3) / 4))
+    return checkpointThreeQuartersNotice(accepted());
+  return undefined;
+}
+
+/** The tool a coworker takes a board card on with; its `criteria` are what the checkpoints quote. */
+const ACCEPT_TOOL = "accept_task";
+
+/**
+ * The criteria of the card the run is working on: the latest `accept_task` anywhere in the prompt
+ * that took a card on, or undefined when there is none, it has none, or that card is done with.
+ *
+ *  - The whole history, not only this turn: a run that ran away is often carried on after a 「继续」,
+ *    and the card it works on is still the one it accepted before that message.
+ *  - Only a call whose result says `accepted: true` takes a card on (`server/src/tasks/delivery-tools.ts`).
+ *    A refused one does not replace the card before it. A result folded away (`[已折叠：…]`) is taken
+ *    as accepted: it was long, and a refusal is short.
+ *  - The card's own criteria come first: when the person set theirs while the card waited, the result
+ *    names them (`criteria` beside `accepted: true`), and those stand; otherwise the call's own.
+ *  - A card handed in (`deliver_task` answered `delivered: true`) and followed by a new message from
+ *    the person is done with: what they ask next is not that card.
+ * A call's input, and its result, may be JSON text.
+ */
+function acceptedCriteria(prompt: Prompt): string | undefined {
+  let card: { criteria: string | undefined; handedIn: boolean } | undefined;
+  const asked = new Map<string, string | undefined>();
+  const delivering = new Set<string>();
+  for (const message of prompt) {
+    if (message.role === "user") {
+      if (card?.handedIn) card = undefined;
+      continue;
+    }
+    if (!Array.isArray(message.content)) continue;
+    if (message.role === "assistant") {
+      for (const part of message.content) {
+        if (part.type !== "tool-call") continue;
+        if (part.toolName === ACCEPT_TOOL)
+          asked.set(part.toolCallId, criteriaOf(part.input));
+        else if (part.toolName === DELIVER_TOOL)
+          delivering.add(part.toolCallId);
+      }
+    } else if (message.role === "tool") {
+      for (const part of message.content) {
+        if (part.type !== "tool-result") continue;
+        const result = plainResult(resultText(part.output));
+        if (asked.has(part.toolCallId)) {
+          const own = asked.get(part.toolCallId);
+          asked.delete(part.toolCallId);
+          const taken = takenOn(result);
+          if (taken)
+            card = { criteria: taken.criteria ?? own, handedIn: false };
+        } else if (delivering.has(part.toolCallId)) {
+          delivering.delete(part.toolCallId);
+          if (card && handedIn(result)) card.handedIn = true;
+        }
+      }
+    }
+  }
+  return card?.criteria;
+}
+
+/**
+ * What an `accept_task` result says of the card: taken on (`accepted: true`), with the person's own
+ * criteria when it names them; undefined when the call was refused. A folded result is taken on.
+ */
+function takenOn(result: string): { criteria?: string } | undefined {
+  if (result.startsWith(FOLDED_PREFIX)) return {};
+  const parsed = jsonObject(result);
+  if (parsed?.accepted !== true) return undefined;
+  const criteria = criteriaOf(parsed);
+  return criteria === undefined ? {} : { criteria };
+}
+
+/** Whether a `deliver_task` result says the card was handed in: `delivered: true`, not bounced. */
+function handedIn(result: string): boolean {
+  return jsonObject(result)?.delivered === true;
+}
+
+/** A result's JSON object, or undefined when it is not one (a refusal, plain text). */
+function jsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A call's `criteria`, trimmed, from its input or its input's JSON text; undefined when not a non-empty string. */
+function criteriaOf(input: unknown): string | undefined {
+  let value: unknown = input;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const criteria = (value as { criteria?: unknown }).criteria;
+  return typeof criteria === "string" && criteria.trim()
+    ? criteria.trim()
+    : undefined;
+}
+
+/**
+ * The least step limit a run gets its halfway and three-quarters checkpoints at.
+ *
+ * The checkpoints are fractions of the run's whole limit, its extension included, as the
+ * steps-left lines are: a person's run of 40 steps with 40 more has its halfway point on step 40,
+ * the last step of its first budget.
+ */
+const CHECKPOINT_LEAST_STEPS = 15;
 
 function turnsIn(prompt: Prompt): number {
   return prompt.filter((message) => message.role === "assistant").length;
@@ -322,6 +487,23 @@ export function answersOnLastStep(
      * say. That is ONE step (it may call tools, and they run); the step after it ends the turn.
      */
     endsTurnAfter?: (toolName: string, result: string) => boolean;
+    /**
+     * Whether a tool result is a question that reached the person: the step that follows a step whose
+     * tool result this says yes to is answered with tools off ({@link ASKED_PERSON_NOTICE}), so the
+     * model says the question in its own words and the turn ends; the answer starts the next turn. The
+     * host gives it for `ask_person` put to somebody. A question that reached nobody is no question:
+     * it says no, and the run goes on. Never on an unattended run, whose reminders (open parts, the
+     * hand-in) still apply after a question. Absent, never.
+     */
+    answersAfter?: (toolName: string, result: string) => boolean;
+    /**
+     * Whether a run is closed in on ({@link wrapUpDue}): three quarters of its steps used, its
+     * deliverable written {@link WRAP_UP_STEPS} steps before and nothing handed in yet, so each step
+     * from then on is offered only {@link WRAP_UP_TOOLS}, told why ({@link wrapUpNotice}). It can fix
+     * what it has found and hand in, and start no new check. Never on an unattended run, whose budget
+     * and part reminders are its own. Absent, never.
+     */
+    wrapUp?: boolean;
   } = {},
 ): BuiltInAgentConfiguration {
   if ("factory" in configuration) return configuration;
@@ -343,7 +525,14 @@ export function answersOnLastStep(
       ? Math.floor(run.extension)
       : 0;
 
-  /** The call for this step, and whether it is the run's last. */
+  const warned = (call: CallOptions, notice: string | undefined) =>
+    notice ? { ...call, prompt: told(call.prompt, notice) } : call;
+
+  /**
+   * The call for this step, and whether it is the run's last. `sent` is the call the model is
+   * given when that is not `call`: the same step with its warning told to it. Everything that reads
+   * the prompt for the run's own sake (nudges, plans) reads `call`, which has no warning in it.
+   */
   const forStep = (asked: CallOptions) => {
     // Earlier turns' thinking, put back before anything reads the prompt. See `RunSteps.reasoning`.
     const options = steps.reasoning?.size
@@ -352,6 +541,25 @@ export function answersOnLastStep(
           prompt: withReplayedReasoning(asked.prompt, steps.reasoning),
         }
       : asked;
+    /*
+     * A question just reached the person: say it, with tools off, and end the turn there. Only where
+     * somebody is watching: an unattended run's question parks it, and its other parts and its hand-in
+     * reminder still have their say, as before.
+     */
+    if (
+      !run.unattended &&
+      run.answersAfter &&
+      endedByResult(options.prompt, run.answersAfter)
+    )
+      return {
+        last: true,
+        sent: undefined,
+        call: {
+          ...options,
+          prompt: told(options.prompt, ASKED_PERSON_NOTICE),
+          toolChoice: { type: "none" as const },
+        },
+      };
     const turns = turnsIn(options.prompt);
     steps.before ??= steps.wholeTurn
       ? turnsBeforeLastUser(options.prompt)
@@ -364,16 +572,75 @@ export function answersOnLastStep(
     if (extension > 0 && step > budget) steps.extended = true;
     const lastStep = budget + extension;
     if (step >= lastStep && steps.extended) steps.limited = step;
-    return step >= lastStep
-      ? {
-          last: true,
-          call: {
-            ...options,
-            prompt: told(options.prompt, LAST_STEP_NOTICE),
-            toolChoice: { type: "none" as const },
-          },
-        }
-      : { last: false, call: options };
+    if (step >= lastStep)
+      return {
+        last: true,
+        sent: undefined,
+        call: {
+          ...options,
+          prompt: told(options.prompt, LAST_STEP_NOTICE),
+          toolChoice: { type: "none" as const },
+        },
+      };
+    const closing = closedIn(options, step, lastStep);
+    const call = closing?.call ?? options;
+    return {
+      last: false,
+      call,
+      sent: warned(
+        call,
+        notices(options.prompt, step, lastStep, closing?.notice),
+      ),
+    };
+  };
+
+  /**
+   * The step's call with only the finishing tools, and what it is told, when the run is closed in on
+   * ({@link wrapUpDue}); undefined otherwise, or when narrowing would leave it no tool or take none away.
+   */
+  const closedIn = (options: CallOptions, step: number, lastStep: number) => {
+    if (!run.wrapUp || run.unattended || !options.tools?.length)
+      return undefined;
+    const before = steps.before ?? 0;
+    const due = wrapUpDue(options.prompt, {
+      before,
+      step,
+      lastStep,
+      criteria: acceptedCriteria(options.prompt),
+      delivered: deliveredSince(options.prompt, before),
+    });
+    if (!due) return undefined;
+    const kept = options.tools.filter((tool) => WRAP_UP_TOOLS.has(tool.name));
+    if (kept.length === 0 || kept.length === options.tools.length)
+      return undefined;
+    return {
+      call: { ...options, tools: kept },
+      notice: wrapUpNotice(due.file, due.since),
+    };
+  };
+
+  /**
+   * What a step that is not the last is told, in ONE message: the repeated-check notice first, then the
+   * step's own ({@link stepNotice}), a blank line between. Undefined when neither is due. A checkpoint
+   * quotes the criteria of the latest `accept_task` in the whole history ({@link acceptedCriteria}).
+   */
+  const notices = (
+    prompt: Prompt,
+    step: number,
+    lastStep: number,
+    /** The run is closed in on: this goes first, and the repeated-check notice, about checks it can no longer run, is left out. */
+    closing?: string,
+  ) => {
+    steps.commands ??= new Map();
+    const repeat = repeatedCheck(prompt, {
+      before: steps.before ?? 0,
+      step,
+      lastStep,
+      seen: steps.commands,
+    });
+    const own = stepNotice(step, lastStep, () => acceptedCriteria(prompt));
+    const all = (closing ? [closing, own] : [repeat, own]).filter(Boolean);
+    return all.length > 0 ? all.join("\n\n") : undefined;
   };
 
   /**
@@ -459,14 +726,17 @@ export function answersOnLastStep(
   });
 
   const doStream = async (options: CallOptions): Promise<StreamResult> => {
-    const { last, call } = forStep(options);
+    const { last, call, sent } = forStep(options);
     if (!last && turnEnded(call.prompt, call.tools ?? []))
       return { stream: endedStream(older) };
-    const result = await inner.doStream(call);
+    const result = await inner.doStream(sent ?? call);
     if (last) {
       return { ...result, stream: heard(result.stream) };
     }
-    return { ...result, stream: heldToItsWord(result.stream, call) };
+    return {
+      ...result,
+      stream: heldToItsWord(result.stream, call, sent ?? call),
+    };
   };
 
   /** The last step's stream, as it is, with what it says kept for the run. */
@@ -490,9 +760,10 @@ export function answersOnLastStep(
   const heldToItsWord = (
     stream: ReadableStream<Part>,
     call: CallOptions,
+    sent: CallOptions,
   ): ReadableStream<Part> => {
     let reader = stream.getReader();
-    let current = call;
+    let current = sent;
     let asked = 0;
     let text = "";
     let called = false;
@@ -573,12 +844,12 @@ ${part.delta.trimStart()}`;
   };
 
   const doGenerate = async (options: CallOptions): Promise<GenerateResult> => {
-    const { last, call } = forStep(options);
+    const { last, call, sent } = forStep(options);
     if (!last && turnEnded(call.prompt, call.tools ?? []))
       return endedGeneration(older);
-    let result = await inner.doGenerate(call);
+    let result = await inner.doGenerate(sent ?? call);
     if (last) return result;
-    let current = call;
+    let current = sent ?? call;
     let seen = 0;
     for (;;) {
       const text = result.content

@@ -4,6 +4,8 @@ import {
   omitsAnswerFormat,
   SLIM_ANSWER_FORMAT,
   SLIM_DELIVERY,
+  SLIM_HOW_TO_WORK,
+  SLIM_HOW_TO_WORK_SERIAL,
   SLIM_SOURCES,
   SLIM_SUBAGENTS,
 } from "../src/agents/slim-guidance";
@@ -44,10 +46,34 @@ describe("压短之后要点还在", () => {
     );
   });
 
+  test("做事方法：出问题先原样跑入口命令读完整报错；验收项满足就停手交付", () => {
+    // 三方实测（2026-12）：第一次踩坑在第 20 步才真跑入口命令；跑飞的运行在验收项满足后还在打磨。
+    for (const text of [SLIM_HOW_TO_WORK, SLIM_HOW_TO_WORK_SERIAL]) {
+      expect(text).toContain(
+        "run its entry command once as is and read the whole error before reading code",
+      );
+      expect(text).toContain(
+        "Once the acceptance criteria are met, stop polishing",
+      );
+    }
+  });
+
   test("子代理：需要批准的事自己做；最多 5 个；不能再派", () => {
     expect(SLIM_SUBAGENTS).toContain("needing the person's approval");
     expect(SLIM_SUBAGENTS).toContain("At most 5");
     expect(SLIM_SUBAGENTS).toContain("cannot start subagents");
+  });
+
+  test("子代理：能拆成几个各要多轮查阅的独立部分时主动派，同一步发出，带例子", () => {
+    // 三方实测（2026-12）39 次运行一次没派：短写法开头只说「小事自己做」，没有主动派的条件和例子。
+    expect(SLIM_SUBAGENTS).toContain("delegate proactively");
+    expect(SLIM_SUBAGENTS).toContain(
+      "independent parts that each need several rounds of reading",
+    );
+    expect(SLIM_SUBAGENTS).toContain("researching several companies");
+    expect(SLIM_SUBAGENTS).toContain("one subagent per part in one step");
+    expect(TOOL_BRIEFS.run_subagent?.description).toContain("主动派");
+    expect(TOOL_BRIEFS.run_subagent?.description).toContain("分别调研几家");
   });
 
   test("来源：没读过的不当成查过的；要据以行动的数字说没核对", () => {

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { AutomationForm } from "@/components/automations/automation-form";
+import { AutomationRuns } from "@/components/automations/automation-runs";
 import {
   PANEL,
   WorkNote,
@@ -129,9 +130,15 @@ function TriggerChip({
 export function AutomationRow({
   automation,
   agentName,
+  runs = false,
+  boardQuery,
 }: {
   automation: Automation;
   agentName: (id: string) => string;
+  /** Passed to its run history's board link; see `AutomationRuns`. */
+  boardQuery?: string;
+  /** Also list its run history (验收 08): for one opened detail, not for every row of a list. */
+  runs?: boolean;
 }) {
   const queryClient = useQueryClient();
   /*
@@ -231,6 +238,12 @@ export function AutomationRow({
             </p>
           ),
         )}
+        {runs ? (
+          <AutomationRuns
+            automation={automation}
+            {...(boardQuery ? { boardQuery } : {})}
+          />
+        ) : null}
         {problem ? (
           <p className="text-destructive text-sm" role="alert">
             {problem}

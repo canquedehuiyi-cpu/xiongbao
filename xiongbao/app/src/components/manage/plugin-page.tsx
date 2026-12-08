@@ -29,7 +29,7 @@ import {
   SettingsPart,
   SettingsSection,
 } from "@/components/settings/settings-section";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -68,13 +68,17 @@ import {
 import {
   addCuratedServerMutationOptions,
   connectAccountMutationOptions,
+  disconnectOwnGrantMutationOptions,
   invalidatePlugins,
   refreshPluginServerMutationOptions,
   registerOAuthClientMutationOptions,
   removePluginServerMutationOptions,
   replaceServerTokenMutationOptions,
-  setOwnerGrantsMutationOptions,
 } from "@/lib/plugins/mutations";
+import {
+  type AddTarget,
+  addOwnServerMutationOptions,
+} from "@/lib/plugins/own-apps";
 import {
   brokeredConnectionDescription,
   brokeredDisconnectNote,
@@ -85,12 +89,12 @@ import {
   appKeyOf,
   type CatalogueItem,
   connectionsQueryOptions,
-  ownerGrantsQueryOptions,
   type PluginConnection,
   type PluginServer,
   personalConnections,
   pluginsPageQueryOptions,
   pluginsProvider,
+  serverForViewer,
 } from "@/lib/plugins/queries";
 import {
   botSharedAppsQueryOptions,
@@ -349,13 +353,35 @@ export function PluginPage({
    * finds the row; the catalogue entry is then looked up by the row's own app key, never by whatever
    * string happened to be in the address.
    */
-  const server = plugins.data?.servers.find(
-    (item) => item.id === key || appKeyOf(item) === key,
+  /*
+   * 用站点账号的预置只给管理员的员工，成员可以另加自己的一份（用户 2026-12-04 定）：他还没有自己那份时，
+   * 这一节按还没加的目录条目画「我的应用」（`ownCopy`）；加了以后，从预置的行 id 进来也画他自己那一行，
+   * 不然开关加完又弹回「未添加」，令牌也没处填。见 `serverForViewer`。
+   */
+  const {
+    found,
+    server,
+    besideSitePreset: ownCopy,
+  } = serverForViewer(
+    plugins.data?.servers,
+    key,
+    team && audience.ready && !audience.isAdmin,
   );
-  const appKey = server ? appKeyOf(server) : key;
+  const appKey = found ? appKeyOf(found) : key;
+  /*
+   * 「我的应用」（规格 §5.1、§5.6）：团队版里看的人自己加的这一行，或者还没人加、他可以加给自己的目录条目。
+   * 这两种人人都能设置，不只是管理员；站点预置的设置只给管理员。个人版没有这一分。
+   */
+  const own = !personal && (server ? server.mine === true : true);
+  /* 同一个目录键站点已经有预置：管理员可以在自己那份之外再加成站点预置，这时就没有这个按钮。 */
+  const presetHere = (plugins.data?.servers ?? []).some(
+    (item) => item.mine !== true && appKeyOf(item) === appKey,
+  );
+  /* 本人行的设置说的是熊宝，不是「本部署」：普通用户看的话里不出现部署（xiongbao-copy）。 */
+  const deploymentName = own ? shortName() : paths.deploymentName;
   const entry = plugins.data?.catalogue.find((item) => item.key === appKey);
   /* The row's own id, for every write against the row once there is one. */
-  const rowId = server?.id ?? key;
+  const rowId = server?.id ?? appKey;
   /*
    * The workspace's crews, for the grant dialog: a crew is a way to say which coworkers, not a holder
    * of anything itself — pressing one ticks its members, and each member gets its own grant.
@@ -412,6 +438,8 @@ export function PluginPage({
   const connectionsUnreadable = connections.error !== null;
 
   const [error, setError] = useState<string | null>(null);
+  /** 断开本人授权之后的那句说明：不是错误，所以和 `error` 分开画。 */
+  const [ended, setEnded] = useState<string | null>(null);
   const [dialog, setDialog] = useState<OpenDialog>(null);
   /** Which way the mode-switch confirmation is asking, or null while it is closed. */
   const [modeTarget, setModeTarget] = useState<"personal" | "shared" | null>(
@@ -463,6 +491,11 @@ export function PluginPage({
     ...addCuratedServerMutationOptions(queryClient),
     ...report,
   });
+  /* 团队版的添加总是明说加到哪里：默认加给自己，管理员按「加成站点预置」才写预置（规格 §5.3）。 */
+  const addTo = useMutation({
+    ...addOwnServerMutationOptions(queryClient),
+    ...report,
+  });
   const registerClient = useMutation({
     ...registerOAuthClientMutationOptions(queryClient),
     ...report,
@@ -475,22 +508,6 @@ export function PluginPage({
     ...refreshPluginServerMutationOptions(queryClient),
     ...report,
   });
-  const ownerGrants = useMutation({
-    ...setOwnerGrantsMutationOptions(queryClient),
-    ...report,
-  });
-  /*
-   * WHO MAY GIVE IT, OFF THE LISTING WHEN IT SAYS AND OFF ITS OWN ROUTE WHEN IT DOES NOT. The listing
-   * carries `ownerGrants` once the plugin session's X7 lands; until then the X3 route answers the
-   * same question, so the switch never draws "off" over an app whose owners can in fact give it.
-   */
-  const ownerGrantsRead = useQuery({
-    ...ownerGrantsQueryOptions(rowId),
-    enabled:
-      server !== undefined && server.ownerGrants === undefined && !personal,
-  });
-  const whoGives: "any" | "admin" =
-    server?.ownerGrants ?? ownerGrantsRead.data?.ownerGrants ?? "admin";
   const navigate = useNavigate();
   const remove = useMutation({
     ...removePluginServerMutationOptions(queryClient),
@@ -514,6 +531,10 @@ export function PluginPage({
         );
       if (!listed) await navigate(paths.plugins());
     },
+  });
+  const disconnectSelf = useMutation({
+    ...disconnectOwnGrantMutationOptions(queryClient),
+    onError: (thrown: Error) => setError(thrown.message),
   });
   const connectSelf = useMutation({
     // Back to this page afterwards, not to the personal settings screen.
@@ -663,8 +684,9 @@ export function PluginPage({
   const placedCredential = entry?.credentialLabel !== undefined;
 
   /** Adding is two writes when a token was typed: the credential, then the record pointing at it. */
-  const add = async () => {
+  const add = async (target: AddTarget = "own") => {
     setError(null);
+    if (!personal) return addInTeam(target);
     try {
       /*
        * A PLACED CREDENTIAL never goes through `POST /api/admin/credentials`: it reaches the vault
@@ -685,6 +707,32 @@ export function PluginPage({
       }
       if (auth === "user-oauth" && client.clientId && client.clientSecret) {
         await registerClient.mutateAsync({ serverId: key, ...client });
+      }
+      setToken("");
+      setClient({ clientId: "", clientSecret: "" });
+      setDialog(null);
+      return true;
+    } catch (thrown) {
+      setError((thrown as Error).message);
+      return false;
+    }
+  };
+
+  /*
+   * 团队版：加到哪里由 `target` 说；令牌和 OAuth 客户端写到服务器答的那一行上（本人行的编号是服务器起的）。
+   */
+  const addInTeam = async (target: AddTarget) => {
+    try {
+      const added = await addTo.mutateAsync({
+        key: appKey,
+        instanceHost: instanceHost || undefined,
+        target,
+      });
+      if (token.trim()) {
+        await replaceServerToken.mutateAsync({ serverId: added.id, token });
+      }
+      if (auth === "user-oauth" && client.clientId && client.clientSecret) {
+        await registerClient.mutateAsync({ serverId: added.id, ...client });
       }
       setToken("");
       setClient({ clientId: "", clientSecret: "" });
@@ -744,10 +792,21 @@ export function PluginPage({
       return;
     }
     try {
-      await addCurated.mutateAsync({
-        key: appKey,
-        instanceHost: instanceHost.trim(),
-      });
+      /*
+       * 团队版的重加要说加到哪里：不说就是加给自己，管理员改站点预置的实例地址会凭空多出他自己的一份。
+       */
+      if (personal) {
+        await addCurated.mutateAsync({
+          key: appKey,
+          instanceHost: instanceHost.trim(),
+        });
+      } else {
+        await addTo.mutateAsync({
+          key: appKey,
+          instanceHost: instanceHost.trim(),
+          target: own ? "own" : "preset",
+        });
+      }
       setInstanceHost("");
       setDialog(null);
     } catch (thrown) {
@@ -809,11 +868,16 @@ export function PluginPage({
    * 已经说了是哪一种。
    */
   if (team) {
-    if (!shows(TEAM_ADMIN, audience)) return null;
+    /*
+     * 站点预置的设置只给团队版管理员；「我的应用」那一行、还没人加的目录条目人人都能设置（规格 §5.6）。
+     * 受众读完之前不画（不闪）。
+     */
+    const mayOwn = audience.ready && audience.edition === "team" && own;
+    if (!shows(TEAM_ADMIN, audience) && !mayOwn) return null;
     if (plugins.isPending || connections.isPending || !plugins.data) {
       return null;
     }
-    if (!(entry || server)) return null;
+    if (!(entry || found)) return null;
   }
   if (plugins.isPending || connections.isPending) {
     return <PageShell title="应用">{null}</PageShell>;
@@ -869,7 +933,19 @@ export function PluginPage({
    * 返回按钮都是应用页的。
    */
   const frame = (children: React.ReactNode) =>
-    team ? (
+    team && own ? (
+      /*
+       * 「我的应用」的设置：只有看的人自己看得到、改得了，所以不带管理员节的首句。锚点和管理员的
+       * `#team-app` 分开，市场的「先添加」链到这里。
+       */
+      <SettingsSection
+        description="只有你看得到这里的设置。你加的应用只能装给你自己的员工。"
+        id="app-settings"
+        title="我的应用"
+      >
+        {children}
+      </SettingsSection>
+    ) : team ? (
       <SettingsSection audience={TEAM_ADMIN} id="team-app" title="团队设置">
         {children}
       </SettingsSection>
@@ -893,6 +969,11 @@ export function PluginPage({
       {error ? (
         <p className="break-words text-destructive text-sm" role="alert">
           {error}
+        </p>
+      ) : null}
+      {ended ? (
+        <p className="break-words text-muted-foreground text-sm" role="status">
+          {ended}
         </p>
       ) : null}
 
@@ -937,6 +1018,77 @@ export function PluginPage({
                 </Button>
               </ItemActions>
             </Item>
+          ) : ownCopy && !entry ? (
+            /* 平台上的应用不按目录键加：去应用目录里加自己的一份。 */
+            <Item size="sm">
+              <ItemContent>
+                <ItemTitle>加到我的应用</ItemTitle>
+                <ItemDescription>
+                  站点的这一份只给管理员的员工用。到应用目录里加你自己的一份，用你自己的账号。
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <Link
+                  className={buttonVariants({ size: "sm", variant: "outline" })}
+                  {...paths.brokerDirectory(provider)}
+                >
+                  去应用目录
+                </Link>
+              </ItemActions>
+            </Item>
+          ) : own ? (
+            <>
+              <Item size="sm">
+                <ItemContent>
+                  <ItemTitle>加到我的应用</ItemTitle>
+                  <ItemDescription>
+                    {server
+                      ? "已添加。关掉会删掉它，以及你的员工对它工具的访问。"
+                      : "打开就加上，加了以后在这里设置它。"}
+                  </ItemDescription>
+                </ItemContent>
+                <ItemActions>
+                  <Switch
+                    aria-label={`把 ${title} 加到我的应用`}
+                    checked={server !== undefined}
+                    disabled={addTo.isPending || remove.isPending}
+                    onCheckedChange={(next) => {
+                      setError(null);
+                      if (next) void add("own");
+                      else remove.mutate(rowId);
+                    }}
+                  />
+                </ItemActions>
+              </Item>
+              {/*
+               * 管理员加站点预置要明说（规格 §5.3）：同一个目录条目他自己可以有一份，再另加一份给大家。站点
+               * 已经有预置时不画。
+               */}
+              {audience.isAdmin && !presetHere && entry ? (
+                <>
+                  <Separator />
+                  <Item size="sm">
+                    <ItemContent>
+                      <ItemTitle>加成站点预置</ItemTitle>
+                      <ItemDescription>
+                        加好以后人人都能把它装给自己的员工，用的是各人自己的账号。
+                      </ItemDescription>
+                    </ItemContent>
+                    <ItemActions>
+                      <Button
+                        disabled={addTo.isPending}
+                        onClick={() => void add("preset")}
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                      >
+                        加成站点预置
+                      </Button>
+                    </ItemActions>
+                  </Item>
+                </>
+              ) : null}
+            </>
           ) : (
             <Item size="sm">
               <ItemContent>
@@ -957,7 +1109,7 @@ export function PluginPage({
                   checked={server !== undefined}
                   onCheckedChange={(next) => {
                     setError(null);
-                    if (next) void add();
+                    if (next) void add("preset");
                     else remove.mutate(rowId);
                   }}
                 />
@@ -972,6 +1124,7 @@ export function PluginPage({
            */}
           {/* The personal edition has one person, so whose account it is has one answer: yours. */}
           {!personal &&
+          !own &&
           server &&
           brokeredProvenance(server.provenance) &&
           server.authScheme !== "NO_AUTH" ? (
@@ -1020,48 +1173,9 @@ export function PluginPage({
           ) : null}
 
           {/*
-           * Who may give the app to a Bot. Binary and immediate, so a Switch. Every person's own
-           * account and the built-in Routines start on; a deployment token, a shared account and an
-           * app with no account start off, because a Bot given one of those reaches an account that
-           * is not the asker's. An owner's grant runs on the asker's own account, except on a shared
-           * account, where the grant lets the people who can use the Bot use the team account.
-           * Not in the personal edition, where the owner of every Bot is the one person.
+           * 「员工的主人可以把它给自己的员工」（`owner_grants`）不再画：规格 §5.2 起它不拦任何人装预置，开关只会
+           * 让管理员以为限制住了。服务器的 `GET/PUT /servers/:id/owner-grants` 照规格保留。
            */}
-          {server && !personal && !alwaysOn ? (
-            <>
-              <Separator />
-              <Item size="sm">
-                <ItemContent>
-                  <ItemTitle>员工的主人可以把它给自己的员工</ItemTitle>
-                  <ItemDescription>
-                    {whoGives !== "any"
-                      ? "只有管理员能把它给员工。"
-                      : shared
-                        ? "主人把它给自己的员工后，这些员工就会用团队账号。"
-                        : "每个人可以让自己的员工用它，用的是提问者本人的账号。"}
-                  </ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Switch
-                    aria-label={`让员工的主人可以把 ${title} 给自己的员工`}
-                    checked={whoGives === "any"}
-                    disabled={
-                      ownerGrants.isPending ||
-                      (server.ownerGrants === undefined &&
-                        !ownerGrantsRead.data)
-                    }
-                    onCheckedChange={(next) => {
-                      setError(null);
-                      ownerGrants.mutate({
-                        serverId: rowId,
-                        ownerGrants: next ? "any" : "admin",
-                      });
-                    }}
-                  />
-                </ItemActions>
-              </Item>
-            </>
-          ) : null}
         </PageRows>,
       )}
 
@@ -1070,7 +1184,7 @@ export function PluginPage({
        * account. Only when somebody is; the section draws nothing otherwise. Requests name who
        * asked — connections still name nobody.
        */}
-      <AccessRequestsSection app={key} part={team} />
+      {own ? null : <AccessRequestsSection app={key} part={team} />}
 
       <AccountModeDialog
         names={botNames}
@@ -1089,9 +1203,11 @@ export function PluginPage({
             auth === "user-oauth"
               ? personal
                 ? `通过${shortName()}连接你的 ${title} 账号。${shortName()}登记一个 OAuth 客户端，你的员工只看得到你能看到的东西。`
-                : "这个服务商按提问者的身份回应。部署登记一个 OAuth 客户端，每个人连接自己的账号，所以员工只能看到那个人能看到的东西。"
+                : own
+                  ? "这个服务商按提问者的身份回应。设置好登录方式，再连接你自己的账号。"
+                  : "这个服务商按提问者的身份回应。部署登记一个 OAuth 客户端，每个人连接自己的账号，所以员工只能看到那个人能看到的东西。"
               : auth === "builtin"
-                ? `内置在${paths.deploymentName}里。没有要连的服务商，也没有要保管的密钥——${personal ? "调用以你的身份运行。" : "调用以提问者的身份运行。"}`
+                ? `内置在${deploymentName}里。没有要连的服务商，也没有要保管的密钥——${personal ? "调用以你的身份运行。" : "调用以提问者的身份运行。"}`
                 : auth === "brokered"
                   ? /* The row below says how, at length. This says whose account it is, which is the part that decides what an admin has to do here — which is nothing. */
                     brokeredConnectionDescription(provider, brokeredApp)
@@ -1099,7 +1215,9 @@ export function PluginPage({
                     ? "这个服务器按提问者的身份回应。每次调用都用这个人自己的 Microsoft 登录，所以员工只能看到这个人能看到的东西。"
                     : personal
                       ? `${shortName()}向 ${title} 出示的密钥。你的员工都用它。`
-                      : `${paths.deploymentName}向服务商出示的密钥。一份密钥，所有人共用。`
+                      : own
+                        ? `${shortName()}向服务商出示的密钥。只有你的员工会用它。`
+                        : `${deploymentName}向服务商出示的密钥。一份密钥，所有人共用。`
           }
           /*
            * 作为团队设置时不叫「连接」：那是连接列表页的名字，也是应用页返回按钮上的字。这一块说的是部署
@@ -1140,7 +1258,7 @@ export function PluginPage({
                 <ItemContent>
                   <ItemTitle>连接</ItemTitle>
                   <ItemDescription>
-                    没有可配置的。这些工具在{paths.deploymentName}
+                    没有可配置的。这些工具在{deploymentName}
                     内部运行，使用它已有的数据。
                   </ItemDescription>
                 </ItemContent>
@@ -1214,7 +1332,7 @@ export function PluginPage({
                   <ItemTitle>{credentialLabel}</ItemTitle>
                   <ItemDescription>
                     {entry?.credentialHint
-                      ? `${entry.credentialHint}管理员录入一次，所有人共用；${shortName()}按服务商要求放进请求，不会显示或记录。`
+                      ? `${entry.credentialHint}${own ? "只有你的员工会用它" : "管理员录入一次，所有人共用"}；${shortName()}按服务商要求放进请求，不会显示或记录。`
                       : "每次调用这个服务商时都会带上它。"}
                   </ItemDescription>
                 </ItemContent>
@@ -1235,9 +1353,9 @@ export function PluginPage({
                */
               <Item size="sm">
                 <ItemContent>
-                  <ItemTitle>OAuth 客户端</ItemTitle>
+                  <ItemTitle>{own ? "登录方式" : "OAuth 客户端"}</ItemTitle>
                   <ItemDescription>
-                    首次连接时{atStart(paths.deploymentName)}
+                    首次连接时{atStart(deploymentName)}
                     会自动向服务商登记，不需要粘贴任何东西。
                   </ItemDescription>
                 </ItemContent>
@@ -1257,9 +1375,9 @@ export function PluginPage({
                 size="sm"
               >
                 <ItemContent>
-                  <ItemTitle>OAuth 客户端</ItemTitle>
+                  <ItemTitle>{own ? "登录方式" : "OAuth 客户端"}</ItemTitle>
                   <ItemDescription>
-                    向服务商标识{paths.deploymentName}
+                    向服务商标识{deploymentName}
                     。它本身碰不到任何人的文档。
                   </ItemDescription>
                 </ItemContent>
@@ -1393,17 +1511,59 @@ export function PluginPage({
                             : `连接你自己的账号来试用这个连接器。${reassurance}`}
                       </ItemDescription>
                     </ItemContent>
-                    <ItemActions>
+                    {/* 窄屏上「已连接」和两个按钮放不下一行时换行，不挤出卡片。 */}
+                    <ItemActions className="flex-wrap">
                       {youConnected ? (
                         <>
                           {/* Decorative: the word beside it already says which. */}
                           <span
                             aria-hidden="true"
-                            className="size-1.5 rounded-full bg-emerald-500"
+                            className="size-1.5 shrink-0 rounded-full bg-emerald-500"
                           />
-                          <span className="text-muted-foreground text-xs">
+                          <span className="whitespace-nowrap text-muted-foreground text-xs">
                             已连接
                           </span>
+                          {/*
+                           * 再授权一次，回来替换现在这一份（授权快过期、换账号、少给了权限）。走的就是
+                           * 「连接」那一条，服务端换上新的令牌、作废旧的。
+                           */}
+                          <Button
+                            disabled={
+                              connectSelf.isPending || disconnectSelf.isPending
+                            }
+                            onClick={() => {
+                              setError(null);
+                              setEnded(null);
+                              connectSelf.mutate(appKey);
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                          >
+                            重新连接
+                            <IconArrowUpRight />
+                          </Button>
+                          {/* 只在熊宝这边断开；厂商那边的授权记录不动，断开后的说明告诉他去哪里移除。 */}
+                          <Button
+                            disabled={
+                              connectSelf.isPending || disconnectSelf.isPending
+                            }
+                            onClick={() => {
+                              setError(null);
+                              setEnded(null);
+                              disconnectSelf.mutate(connection.serverId, {
+                                onSuccess: () =>
+                                  setEnded(
+                                    `已断开。员工不会再以你的 ${title} 账号做任何事。${entry?.vendor ?? title} 那边的授权记录还在，想彻底撤销，请到你的 ${entry?.vendor ?? title} 账号的第三方授权设置里移除${shortName()}。`,
+                                  ),
+                              });
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                          >
+                            断开
+                          </Button>
                         </>
                       ) : (
                         <>
@@ -1501,9 +1661,9 @@ export function PluginPage({
               )}
               {!plugins.data?.redirectUri ? (
                 <p className="mt-3 text-destructive text-sm" role="alert">
-                  {atStart(paths.deploymentName)}没有公网地址，所以
-                  {personal ? "你" : "谁都"}完成不了连接。请设置
-                  XIONGBAO_PUBLIC_URL。
+                  {own && !audience.isAdmin
+                    ? `${shortName()}还没有公网地址，所以完成不了连接。请联系管理员。`
+                    : `${atStart(deploymentName)}没有公网地址，所以${personal ? "你" : "谁都"}完成不了连接。请设置 XIONGBAO_PUBLIC_URL。`}
                 </p>
               ) : server?.dynamicClient ? null : (
                 /* Selectable and monospaced: it is copied by hand into somebody else's console. */
@@ -1745,17 +1905,17 @@ export function PluginPage({
           <DialogHeader>
             <DialogTitle>
               {dialog === "client"
-                ? `${title} 的 OAuth 客户端`
+                ? `${title} 的${own ? "登录方式" : " OAuth 客户端"}`
                 : dialog === "instance"
                   ? `${title} 的实例地址`
                   : `${title} 的${credentialLabel}`}
             </DialogTitle>
             <DialogDescription>
               {dialog === "client"
-                ? `来自服务商的控制台。密钥保存在${paths.deploymentName}的保险库里，永远不会再显示。`
+                ? `来自服务商的控制台。密钥保存在${deploymentName}的保险库里，永远不会再显示。`
                 : dialog === "instance"
                   ? "你在这个服务商那里的主机名。保存前会按他们的格式校验。"
-                  : `${entry?.credentialHint ?? ""}保存在${paths.deploymentName}的保险库里，永远不会再显示。`}
+                  : `${entry?.credentialHint ?? ""}保存在${deploymentName}的保险库里，永远不会再显示。`}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="mt-4">

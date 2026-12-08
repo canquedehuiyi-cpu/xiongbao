@@ -1,3 +1,4 @@
+import type { NextSteps } from "@xiongbao/shared/next-steps";
 import type { GroupConversation } from "@/lib/groups";
 import type { SignInRequest } from "@/lib/passwords/queries";
 import type { VoiceSessionPage } from "../../../../shared/voice-session";
@@ -307,6 +308,25 @@ export const EXTRA: FixtureRoute[] = [
       } satisfies VoiceSessionPage),
   ],
   ["PUT", /^\/api\/channels\/([^/]+)\/read$/, () => ok({ ok: true })],
+  [
+    // 下一步提示：经营周报最后一句（analyst-06）之后，输入框里的灰字建议和上方两张小卡片。
+    "GET",
+    /^\/api\/channels\/([^/]+)\/next-steps$/,
+    (c) =>
+      c.data && decodeURIComponent(c.match[1]!) === "channel-analyst"
+        ? ok({
+            nextSteps: {
+              messageId: "analyst-06",
+              suggestions: [
+                "把报告导出成 Word 发给我",
+                "核对一遍数据来源",
+                "写一封邮件说明结果",
+              ],
+              source: "model",
+            } satisfies NextSteps,
+          })
+        : ok({ nextSteps: null }),
+  ],
   [
     "GET",
     /^\/api\/attachments\/att-chart$/,

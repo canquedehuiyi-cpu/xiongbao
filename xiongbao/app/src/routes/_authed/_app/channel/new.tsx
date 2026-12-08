@@ -72,6 +72,23 @@ const RESTORE_LIMIT_MS = 8_000;
  */
 type UnreadableRecipient = AgentProfile & { readonly unreadable: true };
 
+/** 群组的第一条消息带着附件时说的话：现在还不行，以及怎么办。 */
+const GROUP_ATTACHMENTS_REFUSED =
+  "群组的第一条消息还不能带附件。请先移除附件，或者只留一位员工。";
+
+/**
+ * 对话建好之前先画出来的那一条。带附件时附件还在上传，没有地方可指，所以只用一句话说明；对话打开后换成
+ * 真正的那一条，附件在里面。
+ */
+function firstMessagePreview(text: string, files: readonly File[]): string {
+  if (files.length === 0) return text;
+  const uploading =
+    files.length === 1
+      ? `正在上传附件：${files[0]?.name ?? ""}`
+      : `正在上传 ${files.length} 个附件`;
+  return text ? `${text}\n\n${uploading}` : uploading;
+}
+
 function unreadableRecipient(id: string): AgentProfile {
   const placeholder = {
     id,
@@ -375,8 +392,19 @@ function NewConversation({
 
   const submit = async (draft: ComposerDraft) => {
     const recipient = recipients[0];
-    if (!recipient || holdsUnreadable || !canSend(recipients, draft.text))
-      return;
+    const files = draft.files ?? [];
+    if (!recipient || holdsUnreadable) return;
+    /*
+     * 群组的第一条消息还带不了附件：它由群组自己的发送接口发出，那里只收字。先选一位员工时放进来的附件，
+     * 在加了第二位之后还在输入框里；悄悄丢掉不行，所以说清楚，抛出去让输入框把草稿原样留着。
+     */
+    if (group && files.length > 0) {
+      const refused = new Error(GROUP_ATTACHMENTS_REFUSED);
+      setError(refused.message);
+      throw refused;
+    }
+    // 只有附件、没有字，也是一条消息：附件在对话建好后上传，见 `deferUploads`。
+    if (!canSend(recipients, draft.text, files.length)) return;
     if (group) {
       setError(null);
       try {
@@ -394,14 +422,20 @@ function NewConversation({
     }
 
     setError(null);
-    setSent(seedMessage(draft.text, newId()));
+    setSent(seedMessage(firstMessagePreview(draft.text, files), newId()));
 
     try {
       // Recorded, then started: a coworker picked here is as much a choice as an `@` on the
       // home screen, and the trail has to say so for both.
       // A `/` skill stays at the start of the words, where the server finds it, as it does for
       // every later message.
-      await startChosen(recipient.id, draft.text, draftModel.requested);
+      await startChosen(
+        recipient.id,
+        draft.text,
+        draftModel.requested,
+        undefined,
+        files,
+      );
     } catch (caught) {
       // Preserve the unsent draft when channel creation fails.
       setSent(null);
@@ -567,6 +601,9 @@ function NewConversation({
         autoFocus={recipients.length > 0}
         // Commands must be loaded before the first channel message is sent.
         commands={skillCommands}
+        // 一对一的对话：附件先放在输入框里，对话建好之后、第一条消息发出之前上传。群组的第一条消息走群组
+        // 自己的发送接口，带不了附件，所以群组照旧没有附件入口。
+        deferUploads={!group}
         modelPicker={
           // 只有一位收件员工、它绑定了模型时只读显示绑定的那个；群组照旧让人选。
           <ComposerModel

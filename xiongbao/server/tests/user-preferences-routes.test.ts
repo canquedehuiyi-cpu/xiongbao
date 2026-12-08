@@ -88,6 +88,7 @@ test("preferences default to thread and persist separately for each authenticate
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });
@@ -102,6 +103,7 @@ test("preferences default to thread and persist separately for each authenticate
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });
@@ -111,6 +113,7 @@ test("preferences default to thread and persist separately for each authenticate
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });
@@ -170,6 +173,7 @@ test("saves the self-host banner dismissal without touching message list emphasi
       selfHostBannerDismissed: true,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });
@@ -179,6 +183,7 @@ test("saves the self-host banner dismissal without touching message list emphasi
       selfHostBannerDismissed: false,
       skin: "xiongbao",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });
@@ -196,6 +201,7 @@ test("saves the skin on the account without touching the other preferences", asy
       selfHostBannerDismissed: false,
       skin: "opendots",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });
@@ -206,6 +212,7 @@ test("saves the skin on the account without touching the other preferences", asy
       selfHostBannerDismissed: false,
       skin: "opendots",
       proactive: "on",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });
@@ -246,6 +253,7 @@ test("check-ins start on, and a person's off is kept without touching the others
       selfHostBannerDismissed: false,
       skin: "openduet",
       proactive: "off",
+      nextStepSuggestions: true,
       workHours: WORK_HOURS,
     },
   });

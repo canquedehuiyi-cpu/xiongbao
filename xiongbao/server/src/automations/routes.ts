@@ -45,6 +45,9 @@ const RUN_UNAVAILABLE = "自动任务暂时无法通过 API 运行。";
  * and answers like the public hook: 202 accepted, 400 an over-long Idempotency-Key, 404 not this
  * caller's, 409 paused or spent with nothing queued, 413 too large, 422 no event entry to start it
  * through.
+ *
+ * 验收 08: the list and `GET /:id` carry each automation's newest firing as `lastRun`, and
+ * `GET /:id/firings` is its run history, newest first.
  */
 export function createAutomationRoutes(
   store: AutomationStore,
@@ -99,6 +102,21 @@ export function createAutomationRoutes(
       if (!automation) return context.json({ error: NOT_FOUND }, 404);
       const triggers = await store.listTriggers(automation.id);
       return context.json({ automation, triggers });
+    } catch (error) {
+      return refuse(context, error);
+    }
+  });
+
+  /*
+   * 验收 08: its firings, newest first. `?limit=` up to 50, 20 when absent or not a positive whole
+   * number. A switched-off or spent automation still answers; another tenant's is the same 404.
+   */
+  routes.get("/:id/firings", requireUser, async (context) => {
+    try {
+      const raw = context.req.query("limit");
+      const limit = raw && /^\d+$/.test(raw) ? Number(raw) : undefined;
+      const firings = await store.listFirings(context.req.param("id"), limit);
+      return context.json({ firings });
     } catch (error) {
       return refuse(context, error);
     }
