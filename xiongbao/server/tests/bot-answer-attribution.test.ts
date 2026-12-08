@@ -244,9 +244,15 @@ describe("another Bot's answer, as the asking Bot's model reads it", () => {
     );
     expect(call).toBeGreaterThan(-1);
     expect(result).toBe(call + 1);
-    // Moved back to before the call it landed inside, still after the hop that asked for it.
+    /*
+     * Never between the call and its result, and still after the hop that asked for it. Since
+     * @ag-ui/client 1.0.5 the run's input is repaired before it reaches the agent: a result that drifted
+     * from its call is moved back to sit right after it, so the answer arrives already past the pair
+     * and stays there. `attributeBotAnswers` moves it back before the call for a history that reaches
+     * it unrepaired; either place keeps every call with its result.
+     */
     expect(answer).toBeGreaterThan(-1);
-    expect(answer).toBeLessThan(call);
+    expect(answer < call || answer > result).toBeTrue();
     expect(answer).toBeGreaterThan(
       at(
         (item) =>

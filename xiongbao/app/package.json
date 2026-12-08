@@ -5,8 +5,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "build": "bun --bun node_modules/vite/bin/vite.js build",
-    "dev": "bun --bun node_modules/vite/bin/vite.js",
+    "build": "bun --bun vite build",
+    "dev": "bun --bun vite",
     "serve": "bun scripts/serve-or-build.ts && bun serve.ts",
     "prebuild": "bun run --cwd .. generate:app-config",
     "predev": "bun run --cwd .. generate:app-config",
@@ -14,10 +14,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ag-ui/core": "1.0.2",
+    "@ag-ui/core": "1.0.5",
     "@base-ui/react": "^1.6.0",
     "@better-auth/sso": "^1.7.1",
-    "@copilotkit/react-core": "1.85.0",
+    "@copilotkit/react-core": "1.90.2",
     "@fontsource-variable/inter": "^5.3.0",
     "@xiongbao/shared": "workspace:*",
     "@shadcn/react": "^0.3.0",
