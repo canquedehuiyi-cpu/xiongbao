@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import postgres from "postgres";
+import { reservePort } from "../../tests/support/reserved-port";
 import { runsIsolated } from "../src/agents/isolation";
 import { createRoleRepository } from "../src/auth/guards";
 import { createRoleOf } from "../src/auth/role-of";
@@ -91,15 +92,9 @@ const content = createContentServer({
   stillAllowed: (given) => access.stillAllowed(given),
 });
 
-const freePort = () => {
-  const probe = Bun.serve({ port: 0, fetch: () => new Response("") });
-  const port = probe.port ?? 0;
-  probe.stop(true);
-  return port;
-};
-const contentPort = freePort();
+const contentPort = await reservePort();
 const front = startHttpServer({
-  port: freePort(),
+  port: await reservePort(),
   config: { content: { port: contentPort } } as unknown as DeploymentConfig,
   resolveRequestActor: async () => ({ id: "u", name: "u", role: "user" }),
   agentProfileStore: {} as never,
@@ -261,9 +256,9 @@ describe.skipIf(!bypass)("a conversation's page opened by a member", () => {
       },
       stillAllowed: (given) => groupAccess.stillAllowed(given),
     });
-    const port = freePort();
+    const port = await reservePort();
     groupFront = startHttpServer({
-      port: freePort(),
+      port: await reservePort(),
       config: { content: { port } } as unknown as DeploymentConfig,
       resolveRequestActor: async () => ({ id: "u", name: "u", role: "user" }),
       agentProfileStore: {} as never,

@@ -7,10 +7,11 @@ import {
   test,
 } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
-import { connect, createServer } from "node:net";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OLD_PRODUCT_LOWER } from "../../scripts/brand/guard/words";
+import { reservePort } from "../../tests/support/reserved-port";
 import { matchesToken, offeredToken } from "../src/authorisation";
 import { startEgressFilter, stopEgressFilter } from "../src/egress";
 import { HEADER, readWireHeader } from "../src/wire-headers";
@@ -164,24 +165,9 @@ describe("a computer reading the headers", () => {
   let root = "";
   let child: ReturnType<typeof Bun.spawn> | undefined;
 
-  async function freePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const probe = createServer();
-      probe.on("error", reject);
-      probe.listen(0, "127.0.0.1", () => {
-        const address = probe.address();
-        if (!address || typeof address === "string") {
-          reject(new Error("The port probe did not return a TCP address."));
-          return;
-        }
-        probe.close(() => resolve(address.port));
-      });
-    });
-  }
-
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), "wire-headers-"));
-    const port = await freePort();
+    const port = await reservePort();
     base = `http://127.0.0.1:${port}`;
     child = Bun.spawn([process.execPath, "src/index.ts"], {
       cwd: join(import.meta.dir, ".."),

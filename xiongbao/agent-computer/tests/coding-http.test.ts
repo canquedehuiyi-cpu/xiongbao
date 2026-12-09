@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HEADER } from "../../shared/wire-headers";
+import { reservePort } from "../../tests/support/reserved-port";
 
 /**
  * 期五 D, as the server's transport reaches it: `/files/read` with a line range, `/files/edit`,
@@ -13,21 +13,6 @@ import { HEADER } from "../../shared/wire-headers";
 const TOKEN = "coding-http-test-token";
 const BOT = "coding-bot";
 
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = createServer();
-    probe.on("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const address = probe.address();
-      if (!address || typeof address === "string") {
-        reject(new Error("The port probe did not return a TCP address."));
-        return;
-      }
-      probe.close(() => resolve(address.port));
-    });
-  });
-}
-
 let root = "";
 let base = "";
 let child: ReturnType<typeof Bun.spawn> | undefined;
@@ -36,7 +21,7 @@ beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), "coding-http-"));
   for (const name of ["profiles", "workspace"])
     await mkdir(join(root, name), { recursive: true });
-  const port = await freePort();
+  const port = await reservePort();
   base = `http://127.0.0.1:${port}`;
   child = Bun.spawn([process.execPath, "--no-env-file", "src/index.ts"], {
     cwd: join(import.meta.dir, ".."),
