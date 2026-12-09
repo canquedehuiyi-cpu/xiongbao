@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { reservePort } from "../../tests/support/reserved-port";
 
 /**
  * How the live screen keeps up with a person, against the real process and a real Chromium.
@@ -25,17 +26,6 @@ import { join } from "node:path";
 
 const asked = process.env.XIONGBAO_LIVE_SCREEN === "1";
 const TOKEN = "test-computer-token";
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = createServer();
-    probe.on("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const found = (probe.address() as { port: number }).port;
-      probe.close(() => resolve(found));
-    });
-  });
-}
 
 let port = 0;
 let root = "";
@@ -104,7 +94,7 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 beforeAll(async () => {
   if (!asked) return;
   root = await mkdtemp(join(tmpdir(), "agent-computer-pacing-"));
-  port = await freePort();
+  port = await reservePort();
   site = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -235,7 +225,7 @@ describe.skipIf(!asked)("the live screen under a moving hand", () => {
         a.on("error", () => b.destroy());
       }
     });
-    const hopPort = await freePort();
+    const hopPort = await reservePort();
     await new Promise<void>((resolve) =>
       hop.listen(hopPort, "127.0.0.1", () => resolve()),
     );

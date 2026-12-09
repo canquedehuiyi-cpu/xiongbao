@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { reservePort } from "../../tests/support/reserved-port";
 import type { AgentProfileStore } from "../src/agents/profile-store";
 import type { DeploymentConfig } from "../src/config";
 import {
@@ -841,12 +842,6 @@ describe("domain mode", () => {
 });
 
 describe("front door", () => {
-  const freePort = () => {
-    const probe = Bun.serve({ port: 0, fetch: () => new Response("") });
-    const port = probe.port ?? 0;
-    probe.stop(true);
-    return port;
-  };
   const reached = (label: string) => ({
     fetch: async () => new Response(label),
   });
@@ -868,8 +863,8 @@ describe("front door", () => {
     });
 
   test("port mode: a second listener answers only the content server; the main one only the app", async () => {
-    const main = freePort();
-    const content = freePort();
+    const main = await reservePort();
+    const content = await reservePort();
     const server = door({ port: content }, main);
     try {
       expect(await (await fetch(`http://127.0.0.1:${content}/x`)).text()).toBe(
@@ -886,7 +881,7 @@ describe("front door", () => {
   });
 
   test("no content port, no second listener", async () => {
-    const main = freePort();
+    const main = await reservePort();
     const server = door({}, main);
     try {
       expect(await (await fetch(`http://127.0.0.1:${main}/x`)).text()).toBe(
@@ -898,8 +893,8 @@ describe("front door", () => {
   });
 
   test("domain mode: a host under the content domain is the content server's, any other is the app's, and no second listener is started", async () => {
-    const main = freePort();
-    const spare = freePort();
+    const main = await reservePort();
+    const spare = await reservePort();
     const server = door({ domain: "apps.example.com", port: spare }, main);
     try {
       const to = async (host: string) =>

@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { reservePort } from "../../tests/support/reserved-port";
 import {
   type EnterpriseControls,
   installEnterpriseControls,
@@ -81,16 +81,7 @@ const onWakeLines = (from: number) =>
     String(line.entry.type).startsWith("egress-policy-push-on-wake"),
   );
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  if (!address || typeof address === "string") throw new Error("No port.");
-  return address.port;
-}
-
-const COMPUTER_PORT = await freePort();
+const COMPUTER_PORT = await reservePort();
 const BASE = `http://127.0.0.1:${COMPUTER_PORT}`;
 
 /** The real agent-computer, started the way the chart's shared mode starts it: for nobody in particular. */
@@ -120,9 +111,16 @@ async function startComputer(options: { seats?: string[] } = {}) {
     },
   );
   const deadline = Date.now() + 20_000;
+  // Ready only when the computer itself answers: a 200 from whatever else holds the port is not it.
   while (
     !(await fetch(`${BASE}/health`).then(
-      (response) => response.ok,
+      async (response) =>
+        response.ok &&
+        typeof (
+          (await response.json().catch(() => null)) as {
+            status?: unknown;
+          } | null
+        )?.status === "string",
       () => false,
     ))
   ) {
@@ -364,7 +362,7 @@ describe("logging a push that does not land", () => {
     expect(deliver).toBeDefined();
     if (!deliver) return;
 
-    const nobody = await freePort();
+    const nobody = await reservePort();
     const unanswered = createSharedComputerProvider({
       baseUrl: `http://127.0.0.1:${nobody}`,
       token: TOKEN,
@@ -427,7 +425,7 @@ describe("logging a push that does not land", () => {
   });
 
   test("the push on the way to an action is quiet while the computer is not answering, and warns when it refuses", async () => {
-    const nobody = await freePort();
+    const nobody = await reservePort();
     const seat = personSeat(PERSON, "quiet");
     const before = lines.length;
     const unanswered = network.withPolicyPushOnWake(
