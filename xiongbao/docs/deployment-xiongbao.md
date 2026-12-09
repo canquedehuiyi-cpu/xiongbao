@@ -413,6 +413,11 @@ docker compose --project-name xiongbao-local --env-file .env.delivery \
 `docker/searxng/settings.yml`，`search.formats` 必须含 `json`），在 `.env.delivery` 写 `XIONGBAO_SEARCH_URL=http://<它的地址>:8080`，
 重启应用容器。Crawl4AI 同理：写 `XIONGBAO_CRAWL_URL` 和 `XIONGBAO_CRAWL_TOKEN`。
 
+服务器连不上 Docker Hub 时（国内常见），先在 GitHub 上手动跑一次「同步联网服务镜像到自有仓库」
+（`.github/workflows/mirror-web-services.yml`，只能从 main 触发，用 `release` 环境里的自有仓库凭据）：它把和 Compose
+同版本的两个镜像（只取 linux/amd64 清单，按摘要钉死）拷进自有仓库的应用镜像仓库，标签是 `searxng-<版本>` 和
+`crawl4ai-<版本>`，运行摘要里列出两个摘要，服务器按摘要拉取。
+
 **安全边界**：`web_fetch`、`web_crawl` 的地址由模型给，每一跳都过出站校验（只许 http/https；回环、私网、链路本地、云元数据地址
 一律拒；DNS 解析结果逐个判；重定向每一跳重判）。交给 Crawl4AI 的只有校验过的公网地址，它交回的页面再按地址判一遍；爬取中途发现
 的链接由 Crawl4AI 自己请求，靠它自带的出站校验（`CRAWL4AI_ALLOW_INTERNAL_URLS=false`）拦内网。爬取默认遵守 robots.txt、同一网站
