@@ -267,6 +267,36 @@ jobs:
           sudo python3 -m pip install --break-system-packages python-pptx python-docx openpyxl pillow
           python3 -I -c "import pptx, docx, openpyxl, PIL"
           soffice --version
+      # 联网题照 Compose 部署的样子测：起 SearXNG（web_search）和 Crawl4AI（web_fetch 的 render_js、web_crawl），版本、设置
+      # 和 docker-compose.yml 一样，镜像钉 mirror-web-services.yml 同步的那两个 linux/amd64 清单（测试核对三处一致），只发布到
+      # 本机回环。服务器经 EVAL_SERVER_ENV 拿到地址和令牌（EVAL_WEB_ENV）。没有它们时 web_search 只回一句「没有配置搜索」、
+      # 靠脚本加载的网页读不出来，员工改去下载原始网页再写脚本硬抠，测出来的是另一种部署（2026-12-08 回归）。
+      # 起不来就在花模型的钱之前失败。
+      - name: Start the web search and page rendering services
+        run: |
+          set -euo pipefail
+          docker run -d --name searxng -p 127.0.0.1:8888:8080 \
+            -e FORCE_OWNERSHIP=false \
+            -v "$PWD/docker/searxng/settings.yml:/etc/searxng/settings.yml:ro" \
+            --entrypoint /bin/sh \
+            docker.io/searxng/searxng:2026.11.2-cccbc9e15@sha256:a7987fc9eb39317e1f9c04fba0722cc7be932d90f473c623f5e19a4d5c53c313 \
+            -c 'export SEARXNG_SECRET="$(head -c 24 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"; exec /usr/local/searxng/entrypoint.sh'
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$token"
+          docker run -d --name crawl4ai -p 127.0.0.1:11235:11235 --shm-size 1g \
+            -e CRAWL4AI_API_TOKEN="$token" -e CRAWL4AI_ALLOW_DEEP_CRAWL=true -e CRAWL4AI_ALLOW_INTERNAL_URLS=false \
+            docker.io/unclecode/crawl4ai:0.9.5@sha256:636a6f9e5127f54771f14f709bf1b95693aacc30512426b26d09768b0269f1f4
+          for service in "searxng http://127.0.0.1:8888/healthz" "crawl4ai http://127.0.0.1:11235/health"; do
+            read -r name url <<< "$service"
+            for _ in $(seq 1 90); do
+              if curl -fsS -o /dev/null "$url"; then echo "$name is up"; continue 2; fi
+              sleep 2
+            done
+            docker logs --tail 50 "$name" || true
+            echo "::error::$name did not come up at $url"
+            exit 1
+          done
+          echo "EVAL_WEB_ENV=XIONGBAO_SEARCH_URL=http://127.0.0.1:8888,XIONGBAO_CRAWL_URL=http://127.0.0.1:11235,XIONGBAO_CRAWL_TOKEN=$token" >> "$GITHUB_ENV"
       # 员工的电脑读不到评测仓库：员工的命令以专用系统用户 xbeval 运行（评测脚本 isolation.ts 以 EVAL_EMPLOYEE_USER 起电脑），
       # runner 的 home（检出目录、临时目录都在里面）对它关闭；电脑的运行副本放 /opt/xbeval（它 import ../../shared，
       # 依赖 zod 从 agent-computer/node_modules 找）；bun 等工具须在该用户也读得到的位置。评测开始时脚本还会以员工身份自检，
@@ -328,7 +358,8 @@ jobs:
           # 网页、程序题经内容端口打开：评测的服务器进程只收白名单里的变量，所以同一个值也走 EVAL_SERVER_ENV 带过去。
           # 3773 是固定端口，评测服务器自己的端口是随机取的空闲端口，理论上可能撞上；撞上时服务器启动报错（评测整体失败，重跑即可）。
           XIONGBAO_CONTENT_PORT: "3773"
-          EVAL_SERVER_ENV: XIONGBAO_CONTENT_PORT=3773
+          # 联网服务的地址和令牌（EVAL_WEB_ENV）是上面起服务那一步写下的。
+          EVAL_SERVER_ENV: XIONGBAO_CONTENT_PORT=3773,${{ env.EVAL_WEB_ENV }}
           EVAL_OUT: ${{ runner.temp }}/employee-eval
           # 只给 project-wiki（tasks 填 project-wiki，单独跑）：题目目录和评测起的 runner 放在这里，服务器起在设备模式（见 run-xiongbao.ts 文件头）。
           # runner 以 xbeval 运行，所以放在上面隔离步骤建的 /opt/xbeval/wiki，不在 runner 的 home 下。
