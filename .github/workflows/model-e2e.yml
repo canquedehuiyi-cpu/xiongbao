@@ -358,8 +358,8 @@ jobs:
           # 网页、程序题经内容端口打开：评测的服务器进程只收白名单里的变量，所以同一个值也走 EVAL_SERVER_ENV 带过去。
           # 3773 是固定端口，评测服务器自己的端口是随机取的空闲端口，理论上可能撞上；撞上时服务器启动报错（评测整体失败，重跑即可）。
           XIONGBAO_CONTENT_PORT: "3773"
-          # 联网服务的地址和令牌（EVAL_WEB_ENV）是上面起服务那一步写下的。
-          EVAL_SERVER_ENV: XIONGBAO_CONTENT_PORT=3773,${{ env.EVAL_WEB_ENV }}
+          # 联网服务的地址和令牌（EVAL_WEB_ENV）是上面起服务那一步写进 GITHUB_ENV 的，下面在 shell 里接上。
+          EVAL_SERVER_ENV: XIONGBAO_CONTENT_PORT=3773
           EVAL_OUT: ${{ runner.temp }}/employee-eval
           # 只给 project-wiki（tasks 填 project-wiki，单独跑）：题目目录和评测起的 runner 放在这里，服务器起在设备模式（见 run-xiongbao.ts 文件头）。
           # runner 以 xbeval 运行，所以放在上面隔离步骤建的 /opt/xbeval/wiki，不在 runner 的 home 下。
@@ -371,6 +371,10 @@ jobs:
           E2E_DATABASE_URL: postgres://xiongbao_app:e2e-app@127.0.0.1:5432/xiongbao_employee_eval
           E2E_ROLE_WRITER_DATABASE_URL: postgres://xiongbao_role_writer:e2e-role-writer@127.0.0.1:5432/xiongbao_employee_eval
         run: |
+          if [ -z "${EVAL_WEB_ENV:-}" ]; then
+            echo "::error::EVAL_WEB_ENV is empty: the web search and page rendering services were not started"; exit 1
+          fi
+          export EVAL_SERVER_ENV="$EVAL_SERVER_ENV,$EVAL_WEB_ENV"
           status=0
           for path in ${EVAL_PATHS//,/ }; do
             case "$path" in

@@ -68,8 +68,10 @@ test("the only trigger is a manual dispatch, from main, and nothing runs on a pu
   expect(condition).not.toContain("||");
 });
 
-test("the job runs in the release Environment with the least permissions", () => {
+test("the job runs in the release Environment with the least permissions, and time for a slow copy", () => {
   expect(job.environment).toBe("release");
+  // Crawl4AI is several GB, and the copy crosses into a registry in China.
+  expect(job["timeout-minutes"]).toBe(120);
   expect(job.permissions).toEqual({ contents: "read", packages: "read" });
   expect(doc.permissions).toEqual({ contents: "read" });
 });
@@ -135,9 +137,20 @@ test("the evaluation starts the very manifests this workflow copies", () => {
     const version = tag.slice(tag.indexOf("-") + 1);
     expect(evalText).toContain(`${source}:${version}@${digest}`);
   }
-  // And hands their addresses to the server under test, not just starts them.
-  expect(evalText).toContain(
-    `EVAL_SERVER_ENV: XIONGBAO_CONTENT_PORT=3773,${expression("env.EVAL_WEB_ENV")}`,
+  // And hands their addresses to the server under test, not just starts them: in the shell, from the
+  // runner's environment, where a variable written to GITHUB_ENV is sure to be (the env context of
+  // an expression is not the place to look for it), and refusing to run without them.
+  const evalDoc = Bun.YAML.parse(evalText);
+  const tasks = evalDoc.jobs["employee-eval-xiongbao"].steps.find(
+    (s) => s.name === "Tasks for a Xiongbao employee, over each chosen path",
+  );
+  expect(tasks.env.EVAL_SERVER_ENV).toBe("XIONGBAO_CONTENT_PORT=3773");
+  expect(JSON.stringify(tasks.env)).not.toContain("EVAL_WEB_ENV");
+  expect(tasks.run).toContain(
+    'export EVAL_SERVER_ENV="$EVAL_SERVER_ENV,$EVAL_WEB_ENV"',
+  );
+  expect(tasks.run).toMatch(
+    /if \[ -z "\$\{EVAL_WEB_ENV:-\}" \]; then[^\n]*\n[^\n]*::error::/,
   );
   expect(evalText).toMatch(
     /EVAL_WEB_ENV=XIONGBAO_SEARCH_URL=http:\/\/127\.0\.0\.1:8888,XIONGBAO_CRAWL_URL=http:\/\/127\.0\.0\.1:11235,XIONGBAO_CRAWL_TOKEN=\$token/,
