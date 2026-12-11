@@ -1,10 +1,92 @@
 import { describe, expect, test } from "bun:test";
+import { crc32, deflateRawSync } from "node:zlib";
+import { formatWorkspaceFileFailures } from "../src/tasks/evidence-gate";
 import {
+  createGatewayFileReader,
+  type FileContentReader,
   type FileProbe,
+  readBoundedStream,
   verifyWorkspaceFiles,
 } from "../src/tasks/file-evidence";
+import {
+  isWellFormedXml,
+  MAX_STRUCTURED_FILE_BYTES,
+  structuredFileFormatOf,
+  validateStructuredFile,
+} from "../src/tasks/file-integrity";
 
 const base = { tenantId: "t", agentId: "a" };
+const utf8 = (text: string) => new TextEncoder().encode(text);
+
+/** Builds a real standards-compliant ZIP archive (stored or deflated) for OOXML tests. */
+function buildZip(
+  entries: Record<string, string | Uint8Array>,
+  options: { deflate?: boolean; corruptCrcFor?: string } = {},
+): Uint8Array {
+  const deflate = options.deflate ?? true;
+  const localParts: Uint8Array[] = [];
+  const cdParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(entries)) {
+    const nameBytes = utf8(name);
+    const raw = typeof content === "string" ? utf8(content) : content;
+    const compressed = deflate ? deflateRawSync(raw) : raw;
+    const method = deflate ? 8 : 0;
+    const checksum =
+      (crc32(raw) >>> 0) ^ (options.corruptCrcFor === name ? 0xffffffff : 0);
+
+    const local = new Uint8Array(30 + nameBytes.length + compressed.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, method, true);
+    lv.setUint32(14, checksum, true);
+    lv.setUint32(18, compressed.length, true);
+    lv.setUint32(22, raw.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    local.set(compressed, 30 + nameBytes.length);
+    localParts.push(local);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, method, true);
+    cv.setUint32(16, checksum, true);
+    cv.setUint32(20, compressed.length, true);
+    cv.setUint32(24, raw.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    cdParts.push(cd);
+
+    offset += local.length;
+  }
+
+  const cdSize = cdParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, Object.keys(entries).length, true);
+  ev.setUint16(10, Object.keys(entries).length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  const total = offset + cdSize + eocd.length;
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  for (const part of [...localParts, ...cdParts, eocd]) {
+    out.set(part, cursor);
+    cursor += part.length;
+  }
+  return out;
+}
+
+const CONTENT_TYPES =
+  '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>';
 
 describe("verifyWorkspaceFiles", () => {
   test("missing vs empty; device seat unverified", async () => {
@@ -65,5 +147,350 @@ describe("verifyWorkspaceFiles", () => {
     const paths = Array.from({ length: 12 }, (_, index) => `f${index}`);
     await verifyWorkspaceFiles({ ...base, paths, probe });
     expect(peak).toBe(4);
+  });
+
+  test("validates structured files with reader and skips non-structured or oversized files", async () => {
+    const readPaths: string[] = [];
+    const probe: FileProbe = async ({ path }) =>
+      path === "huge.csv"
+        ? { kind: "file", bytes: MAX_STRUCTURED_FILE_BYTES + 1 }
+        : { kind: "file", bytes: 64 };
+    const reader: FileContentReader = async ({ path }) => {
+      readPaths.push(path);
+      if (path === "good.csv") return utf8("地区,笔数,金额\n广东,2,130.00\n");
+      if (path === "bad.json") return utf8('{"broken":');
+      return null;
+    };
+
+    const result = await verifyWorkspaceFiles({
+      ...base,
+      paths: ["notes.md", "huge.csv", "good.csv", "bad.json"],
+      probe,
+      reader,
+    });
+    expect(readPaths.sort()).toEqual(["bad.json", "good.csv"]);
+    expect(result.unverified).toEqual([]);
+    expect(result.failures).toEqual([
+      {
+        path: "bad.json",
+        reason: "invalid",
+        detail: "JSON 语法无效，无法解析",
+      },
+    ]);
+  });
+
+  test("reader failure leaves structured path unverified instead of falsely bouncing", async () => {
+    const result = await verifyWorkspaceFiles({
+      ...base,
+      paths: ["summary.csv"],
+      probe: async () => ({ kind: "file", bytes: 32 }),
+      reader: async () => {
+        throw new Error("transient disconnect");
+      },
+    });
+    expect(result).toEqual({ failures: [], unverified: ["summary.csv"] });
+  });
+});
+
+describe("validateStructuredFile", () => {
+  test("recognizes supported extensions case-insensitively and ignores others", () => {
+    expect(structuredFileFormatOf("reports/ORDER.CSV")).toBe("csv");
+    expect(structuredFileFormatOf("data/out.Json")).toBe("json");
+    expect(structuredFileFormatOf("dir\\sheet.XLSX")).toBe("xlsx");
+    expect(structuredFileFormatOf("doc.docx")).toBe("docx");
+    expect(structuredFileFormatOf("deck.pptx")).toBe("pptx");
+    expect(structuredFileFormatOf("README.md")).toBeNull();
+    expect(structuredFileFormatOf(".csv")).toBeNull();
+  });
+
+  test("JSON: accepts valid UTF-8 / BOM JSON and rejects corrupt, blank, or non-UTF8 JSON", () => {
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, ...utf8('{"地区":"广东"}')]);
+    expect(validateStructuredFile("a.json", bom)).toEqual({ ok: true });
+    expect(validateStructuredFile("a.json", utf8("[]"))).toEqual({ ok: true });
+
+    expect(validateStructuredFile("a.json", utf8("   \n\t ")).ok).toBe(false);
+    expect(validateStructuredFile("a.json", utf8('{"a": 1')).ok).toBe(false);
+    expect(
+      validateStructuredFile("a.json", new Uint8Array([0xff, 0xfe, 0x7b])).ok,
+    ).toBe(false);
+    expect(validateStructuredFile("a.json", utf8('{"a":"\u0000"}')).ok).toBe(
+      false,
+    );
+  });
+
+  test("CSV: accepts UTF-8 BOM, quotes, escaped quotes, CRLF, and embedded newlines", () => {
+    const good =
+      '\uFEFF地区,笔数,金额,备注\r\n广东,2,130.00,"包含,逗号与""引号"""\r\n江苏,1,80.00,"两行\r\n备注"\r\n';
+    expect(
+      validateStructuredFile("audit-orders-summary.csv", utf8(good)),
+    ).toEqual({ ok: true });
+  });
+
+  test("CSV: rejects header-only empty table, blank data rows, column mismatch, bad quotes, and mojibake", () => {
+    const headerOnly = validateStructuredFile(
+      "out.csv",
+      utf8("地区,笔数,金额\n"),
+    );
+    expect(headerOnly.ok).toBe(false);
+    if (!headerOnly.ok) expect(headerOnly.detail).toContain("空表");
+
+    const blankRows = validateStructuredFile("out.csv", utf8("a,b\n,\n , \n"));
+    expect(blankRows.ok).toBe(false);
+
+    const mismatch = validateStructuredFile(
+      "out.csv",
+      utf8("地区,笔数,金额\n广东,2,130.00\n江苏,1\n"),
+    );
+    expect(mismatch.ok).toBe(false);
+    if (!mismatch.ok) expect(mismatch.detail).toContain("第 3 行");
+
+    const unclosedQuote = validateStructuredFile(
+      "out.csv",
+      utf8('a,b\n"unclosed,1\n'),
+    );
+    expect(unclosedQuote.ok).toBe(false);
+    if (!unclosedQuote.ok) expect(unclosedQuote.detail).toContain("引号未闭合");
+
+    const badQuoteAfterClose = validateStructuredFile(
+      "out.csv",
+      utf8('a,b\n"ok"oops,1\n'),
+    );
+    expect(badQuoteAfterClose.ok).toBe(false);
+
+    const invalidUtf8 = validateStructuredFile(
+      "out.csv",
+      new Uint8Array([0xb9, 0xe3, 0xb6, 0xab, 0x2c, 0x31]), // GBK bytes
+    );
+    expect(invalidUtf8.ok).toBe(false);
+
+    const replacement = validateStructuredFile(
+      "out.csv",
+      utf8("地区,金额\n\uFFFD东,130.00\n"),
+    );
+    expect(replacement.ok).toBe(false);
+    if (!replacement.ok) expect(replacement.detail).toContain("U+FFFD");
+  });
+
+  test("XLSX: accepts valid workbooks (numeric, inline string, shared strings) and rejects empty or corrupt archives", () => {
+    const validShared = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="汇总" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      "xl/sharedStrings.xml":
+        '<?xml version="1.0"?><sst><si><t>广东</t></si></sst>',
+      "xl/worksheets/sheet1.xml":
+        '<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>130.00</v></c></row></sheetData></worksheet>',
+    });
+    expect(validateStructuredFile("summary.xlsx", validShared)).toEqual({
+      ok: true,
+    });
+
+    const validPrefixed = buildZip(
+      {
+        "[Content_Types].xml": CONTENT_TYPES,
+        "xl/workbook.xml":
+          '<?xml version="1.0"?><x:workbook><x:sheets><x:sheet name="S1" sheetId="1"/></x:sheets></x:workbook>',
+        "xl/worksheets/Sheet1.xml":
+          '<?xml version="1.0"?><x:worksheet><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>ok</x:t></x:is></x:c></x:row></x:sheetData></x:worksheet>',
+      },
+      { deflate: false },
+    );
+    expect(validateStructuredFile("summary.xlsx", validPrefixed)).toEqual({
+      ok: true,
+    });
+
+    const emptySheet = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+      "xl/worksheets/sheet1.xml":
+        '<?xml version="1.0"?><worksheet><sheetData/></worksheet>',
+    });
+    const emptyRes = validateStructuredFile("empty.xlsx", emptySheet);
+    expect(emptyRes.ok).toBe(false);
+    if (!emptyRes.ok) expect(emptyRes.detail).toContain("空表");
+
+    const badCrc = buildZip(
+      {
+        "[Content_Types].xml": CONTENT_TYPES,
+        "xl/workbook.xml":
+          '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+        "xl/worksheets/sheet1.xml":
+          '<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>',
+      },
+      { corruptCrcFor: "xl/worksheets/sheet1.xml" },
+    );
+    const crcRes = validateStructuredFile("corrupt.xlsx", badCrc);
+    expect(crcRes.ok).toBe(false);
+    if (!crcRes.ok) expect(crcRes.detail).toContain("CRC");
+
+    const fakeXlsx = validateStructuredFile("fake.xlsx", utf8("not a zip"));
+    expect(fakeXlsx.ok).toBe(false);
+
+    const truncatedXml = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+      "xl/worksheets/sheet1.xml": '<?xml version="1.0"?><worksheet><sheetData>',
+    });
+    expect(validateStructuredFile("broken.xlsx", truncatedXml).ok).toBe(false);
+  });
+
+  test("DOCX: accepts text or media documents and rejects blank body or mojibake", () => {
+    const validDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>审计报告正文</w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("report.docx", validDocx)).toEqual({
+      ok: true,
+    });
+
+    const mediaDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:drawing/></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("chart.docx", mediaDocx)).toEqual({
+      ok: true,
+    });
+
+    const emptyDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>   </w:t></w:r></w:p></w:body></w:document>',
+    });
+    const emptyRes = validateStructuredFile("blank.docx", emptyDocx);
+    expect(emptyRes.ok).toBe(false);
+    if (!emptyRes.ok) expect(emptyRes.detail).toContain("正文为空");
+
+    const mojibakeDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>乱码\uFFFD</w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("bad.docx", mojibakeDocx).ok).toBe(false);
+  });
+
+  test("PPTX: accepts decks with slide text or visuals and rejects empty decks or blank slides", () => {
+    const validPptx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "ppt/presentation.xml":
+        '<?xml version="1.0"?><p:presentation><p:sldIdLst/></p:presentation>',
+      "ppt/slides/slide1.xml":
+        '<?xml version="1.0"?><p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>季度汇报</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+    });
+    expect(validateStructuredFile("deck.pptx", validPptx)).toEqual({
+      ok: true,
+    });
+
+    const noSlides = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "ppt/presentation.xml":
+        '<?xml version="1.0"?><p:presentation><p:sldIdLst/></p:presentation>',
+    });
+    const noSlidesRes = validateStructuredFile("empty.pptx", noSlides);
+    expect(noSlidesRes.ok).toBe(false);
+    if (!noSlidesRes.ok) expect(noSlidesRes.detail).toContain("幻灯片");
+
+    const blankSlide = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "ppt/presentation.xml":
+        '<?xml version="1.0"?><p:presentation><p:sldIdLst/></p:presentation>',
+      "ppt/slides/slide1.xml":
+        '<?xml version="1.0"?><p:sld><p:cSld><p:spTree/></p:cSld></p:sld>',
+    });
+    expect(validateStructuredFile("blank.pptx", blankSlide).ok).toBe(false);
+  });
+
+  test("isWellFormedXml handles attributes containing > and rejects mismatched or truncated tags", () => {
+    expect(isWellFormedXml('<root attr="a > b"><child/></root>')).toBe(true);
+    expect(isWellFormedXml("<root><a></b></root>")).toBe(false);
+    expect(isWellFormedXml("<root><child>")).toBe(false);
+    expect(isWellFormedXml("<a/><b/>")).toBe(false);
+  });
+});
+
+describe("readBoundedStream & createGatewayFileReader", () => {
+  test("cancels stream immediately when payload exceeds maxBytes", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    expect(await readBoundedStream(stream, 100)).toBeNull();
+    expect(cancelled).toBe(true);
+  });
+
+  test("createGatewayFileReader cancels oversized download without draining and returns bytes when within limit", async () => {
+    let cancelled = false;
+    const reader = createGatewayFileReader({
+      seatFor: async () => ({}) as never,
+      serveFile: async (_seat, { path }) => {
+        if (path === "missing.csv") return null;
+        if (path === "huge.csv") {
+          return {
+            bytes: 1000,
+            body: new ReadableStream({
+              cancel() {
+                cancelled = true;
+              },
+            }),
+          };
+        }
+        return {
+          bytes: 5,
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(utf8("a,b\n1"));
+              controller.close();
+            },
+          }),
+        };
+      },
+    });
+
+    expect(
+      await reader({ ...base, path: "missing.csv", maxBytes: 100 }),
+    ).toBeNull();
+    expect(
+      await reader({ ...base, path: "huge.csv", maxBytes: 100 }),
+    ).toBeNull();
+    expect(cancelled).toBe(true);
+
+    const bytes = await reader({ ...base, path: "ok.csv", maxBytes: 100 });
+    expect(bytes ? new TextDecoder().decode(bytes) : null).toBe("a,b\n1");
+  });
+});
+
+describe("formatWorkspaceFileFailures", () => {
+  test("preserves legacy wording for missing/empty-only failures", () => {
+    const res = formatWorkspaceFileFailures([
+      { path: "reports/对比.xlsx", reason: "missing" },
+    ]);
+    expect(res.reason).toContain("不存在或是空的");
+    expect(res.missing).toEqual(["reports/对比.xlsx"]);
+    expect(res.fix).toBeUndefined();
+  });
+
+  test("produces actionable Chinese reason and fix steps for invalid structured files", () => {
+    const res = formatWorkspaceFileFailures([
+      { path: "missing.md", reason: "missing" },
+      {
+        path: "audit-orders-summary.csv",
+        reason: "invalid",
+        detail: "CSV 只有表头没有数据行（空表）",
+      },
+    ]);
+    expect(res.reason).toContain("不存在或是空的");
+    expect(res.reason).toContain("audit-orders-summary.csv");
+    expect(res.reason).toContain("CSV 只有表头没有数据行（空表）");
+    expect(res.missing).toEqual(["missing.md", "audit-orders-summary.csv"]);
+    expect(res.fix).toHaveLength(2);
+    expect(res.fix?.[1]).toContain("deliver_task");
   });
 });
