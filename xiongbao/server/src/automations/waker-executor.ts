@@ -17,6 +17,8 @@
  *
  * THE TENANT comes from the claimed automation row (D12: tenant = owner), never from a default.
  */
+
+import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AuditInitiator } from "../audit";
@@ -28,7 +30,6 @@ import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
-import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import type { WakerFlowStore } from "../wakerflows/store";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
@@ -88,7 +89,7 @@ export type WakerAutomationExecutorDeps = {
     AutomationStore,
     "finishFiring" | "consecutiveFailures" | "tripBreaker" | "startFiring"
   >;
-  channels: Pick<ChannelStore, "direct" | "recordActivity">;
+  channels: Pick<ChannelStore, "forAutomation" | "recordActivity">;
   /** Who the owner is as an actor: their grants and connections resolve to them. */
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
   runTurn: TurnRunner;
@@ -417,11 +418,13 @@ export function createWakerAutomationExecutor(
       await fail(reason ?? AUTOMATION_FLOW_NOT_STARTED);
     }
 
-    // 1. The conversation the reply lands in: the owner's own with this Waker. An owner who can no
-    // longer be resolved as an actor is a failure like any other, so the breaker can see it.
+    // 1. The conversation the reply lands in: this automation's own, never the owner's direct one
+    // with this Waker, where a scheduled result would land in the middle of work handed over by hand.
+    // An owner who can no longer be resolved as an actor is a failure like any other, so the breaker
+    // can see it.
     try {
       actor = await deps.actorFor(ownerUserId);
-      channel = await channels.direct(actor, agentId);
+      channel = await channels.forAutomation(actor, automation, agentId);
     } catch (error) {
       await fail(reasonOf(error));
       return;
@@ -521,8 +524,8 @@ export function createWakerAutomationExecutor(
   }
 
   /*
-   * ONE FIRING AT A TIME PER THREAD. Every firing for one owner and one Waker lands in the same
-   * conversation (`channels.direct`), and a turn holds that thread's lock for its whole length: two
+   * ONE FIRING AT A TIME PER THREAD. Every firing of one automation lands in the same conversation
+   * (`channels.forAutomation`), and a turn holds that thread's lock for its whole length: two
    * at once collide on the lock and the loser fails, which the breaker would count. So firings that
    * share a thread queue behind each other here, in arrival order. Within this process; firings
    * claimed by two replicas at the same moment can still meet, and the loser is then a failure.
@@ -545,10 +548,11 @@ export function createWakerAutomationExecutor(
       try {
         const ownerUserId = assertPersonTenant(firing.automation.tenantId);
         const { target } = firing.automation;
-        // A Waker's thread, or one WakerFlow: firings that would start the same thing go one at a time.
+        // One automation's thread, or one WakerFlow: firings that would start the same thing go one
+        // at a time. Two automations of the same Waker each have their own thread and never wait.
         const lane =
           target.kind === "waker"
-            ? JSON.stringify([ownerUserId, target.agentId])
+            ? JSON.stringify([ownerUserId, "automation", firing.automation.id])
             : JSON.stringify([ownerUserId, "wakerflow", target.flowId]);
         const work = () =>
           runAsTenant(ownerUserId, async () => {

@@ -28,6 +28,7 @@ import type { Database } from "../db/client";
 import {
   agentProfiles,
   agents,
+  automations,
   botTasks,
   channelAgents,
   channelMemberships,
@@ -237,6 +238,20 @@ export type ChannelStore = {
    * and is often the newest, so ordering alone would pick it.
    */
   direct(actor: AgentActor, agentId: string): Promise<AgentChannel>;
+  /**
+   * The conversation one automation's Waker firings land in, made on its first firing.
+   *
+   * NEVER THE PERSON'S DIRECT ONE. Firings used to land in `direct`, the conversation the person
+   * hands work to by hand: a scheduled result arrived in the middle of a manual turn, and that turn
+   * never delivered. Each automation keeps its own (`automations.channel_id`), named after it, and
+   * `direct` never picks one. A conversation that was deleted, lost this person or gained another
+   * Bot is replaced rather than reused, so the next firing still has somewhere to land.
+   */
+  forAutomation(
+    actor: AgentActor,
+    automation: { id: string; name: string },
+    agentId: string,
+  ): Promise<AgentChannel>;
   get(actor: AgentActor, channelId: string): Promise<AgentChannel | null>;
   list(actor: AgentActor, query?: ChannelQuery): Promise<ChannelPage>;
   /** Pin or unpin the caller's own membership. Throws ChannelNotFoundError for a non-member. */
@@ -698,6 +713,9 @@ export function createChannelStore(
                 // A task's conversation is made with its task row in one transaction, so a
                 // conversation without one is never a task's caught halfway.
                 sql`not exists (select 1 from ${botTasks} where ${botTasks.channelId} = ${channels.id})`,
+                // Nor an automation's own conversation: its firings land there, never in the
+                // conversation this person hands work to by hand.
+                sql`not exists (select 1 from ${automations} where ${automations.channelId} = ${channels.id})`,
               ),
             )
             .orderBy(...ROSTER_ORDER)
@@ -715,6 +733,64 @@ export function createChannelStore(
       // Null only if it was deleted between the two reads, which is a reason to make a new one
       // rather than to fail: the caller asked for a conversation, not for that row.
       return channel ?? store.create(actor, [agentId]);
+    },
+
+    async forAutomation(actor, automation, agentId) {
+      const id = await database.transaction(
+        async (transaction) => {
+          // One at a time per automation, across replicas: two first firings make one conversation.
+          await transaction.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${`channel:automation:${automation.id}`}))`,
+          );
+          const [row] = await transaction
+            .select({ channelId: automations.channelId })
+            .from(automations)
+            .where(eq(automations.id, automation.id));
+          if (!row) throw new Error("这个自动任务已不存在。");
+          if (row.channelId) {
+            const [usable] = await transaction
+              .select({ id: channels.id })
+              .from(channels)
+              .innerJoin(
+                channelMemberships,
+                and(
+                  eq(channelMemberships.channelId, channels.id),
+                  eq(channelMemberships.userId, actor.id),
+                ),
+              )
+              .innerJoin(
+                channelAgents,
+                and(
+                  eq(channelAgents.channelId, channels.id),
+                  eq(channelAgents.agentId, agentId),
+                ),
+              )
+              .where(
+                and(
+                  eq(channels.id, row.channelId),
+                  isNull(channels.deletedAt),
+                  sql`(select count(*) from ${channelAgents} where ${channelAgents.channelId} = ${channels.id}) = 1`,
+                ),
+              )
+              .limit(1);
+            if (usable) return usable.id;
+          }
+          const made = await makeChannel(transaction, actor, [agentId]);
+          await transaction
+            .update(channels)
+            .set({ title: `自动任务：${automation.name}` })
+            .where(eq(channels.id, made.id));
+          await transaction
+            .update(automations)
+            .set({ channelId: made.id })
+            .where(eq(automations.id, automation.id));
+          return made.id;
+        },
+        { isolationLevel: "read committed" },
+      );
+      const channel = await store.get(actor, id);
+      if (!channel) throw new ChannelNotFoundError(id);
+      return channel;
     },
 
     async get(actor, channelId) {

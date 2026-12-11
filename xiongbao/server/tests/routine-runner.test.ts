@@ -175,6 +175,7 @@ function harness(options: {
     rename: () => unreachable("channels.rename"),
     softDelete: () => unreachable("channels.softDelete"),
     direct: () => unreachable("channels.direct"),
+    forAutomation: () => unreachable("channels.forAutomation"),
     signalChannelBusy: () => unreachable("channels.signalChannelBusy"),
     signalWork: () => unreachable("channels.signalWork"),
     workIn: () => unreachable("channels.workIn"),

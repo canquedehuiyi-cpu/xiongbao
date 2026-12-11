@@ -76,6 +76,7 @@ function fakeStore(
   };
   const base: ChannelStore = {
     direct: unexpected,
+    forAutomation: unexpected,
     list: unexpected,
     recordActivity: unexpected,
     signalBusy: unexpected,
