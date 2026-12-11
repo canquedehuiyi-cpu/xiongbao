@@ -668,6 +668,7 @@ tests/web-visible-names.test.ts
 tests/wechat-binding.test.tsx
 tests/what-if.test.tsx
 tests/workbench-chat-style.test.tsx
+tests/workbench-command-palette.test.tsx
 tests/workbench-contacts.test.tsx
 tests/workbench-controls.test.tsx
 tests/workbench-frame-routes.test.tsx

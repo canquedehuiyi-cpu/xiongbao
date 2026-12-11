@@ -16,6 +16,7 @@ import {
 import { StatusDot } from "@/components/agents/status-dot";
 import { latestDirectChannel } from "@/components/app-sidebar/roster";
 import { ChannelAvatar } from "@/components/channels/avatar";
+import { CloudFiligree } from "@/components/layout/ip-motifs";
 import { employeeNumber } from "@/components/summon/summon-card-flip";
 import {
   externalMark,
@@ -462,11 +463,12 @@ export function EmployeeCard({
       ref={drawerRef}
       role="dialog"
     >
-      <div className="relative h-24 bg-muted bg-[image:var(--wb-cover,none)]">
+      <div className="relative h-24 overflow-hidden bg-muted bg-[image:var(--wb-cover,none)]">
+        <CloudFiligree className="pointer-events-none absolute right-0 top-0 w-[250px]" />
         <button
           aria-label="关闭"
           className={cn(
-            "absolute top-2.5 right-2.5 grid size-7 cursor-pointer place-items-center rounded-[8px] border-0 bg-[color:var(--wb-cover-button,var(--background))] text-[color:var(--wb-cover-button-fg,var(--foreground))] [&>svg]:size-4",
+            "relative z-[1] absolute top-2.5 right-2.5 grid size-7 cursor-pointer place-items-center rounded-[8px] border border-[color:var(--wb-line2,var(--border))] bg-[color:var(--wb-cover-button,var(--background))] text-[color:var(--wb-cover-button-fg,var(--foreground))] [&>svg]:size-4",
             TONE.focus,
           )}
           onClick={onClose}

@@ -25,6 +25,7 @@ import {
   listedEmployees,
 } from "@/components/app-sidebar/roster";
 import { ChannelAvatar } from "@/components/channels/avatar";
+import { CloudFiligree, IP_HERO_IMAGES } from "@/components/layout/ip-motifs";
 import {
   SidebarToggleBar,
   useSidebarToggleVisible,
@@ -226,9 +227,7 @@ function taskLink(task: TodayTask, card: boolean): LinkProps {
  * 「正在运行」里一件活怎么念（名字之后的部分）：上一轮没出事是「正在做」；上一轮被停下（`shared/run-stop`）
  * 说停下和原因；其余失败说「上一轮出错了」。
  */
-function runningWords(
-  task: Pick<TodayTask, "title" | "lastError">,
-): string {
+function runningWords(task: Pick<TodayTask, "title" | "lastError">): string {
   const error = task.lastError?.trim();
   if (!error) return `正在做「${task.title}」`;
   const stop = runStopReasonOf(error);
@@ -517,6 +516,10 @@ const ADMIN_TILES: readonly Tile[] = [
   },
 ];
 
+function tileTintVar(tone: string): string {
+  return tone.replace("--wb-app-", "--wb-app-tint-");
+}
+
 function TileLink({ tile }: { tile: Tile }) {
   const detailId = useId();
   const Glyph = tile.icon;
@@ -526,7 +529,7 @@ function TileLink({ tile }: { tile: Tile }) {
         {...tile.link}
         aria-describedby={detailId}
         className={cn(
-          "grid w-full min-w-0 content-start justify-items-start gap-2 rounded-[14px] border px-3 py-3.5 font-medium text-[13px] transition-[transform,border-color] duration-150 motion-safe:hover:-translate-y-0.5 hover:border-[color:var(--wb-line2,var(--border))]",
+          "grid w-full min-w-0 grid-cols-[32px_minmax(0,1fr)] items-center gap-x-3 gap-y-0.5 rounded-[12px] border px-3.5 py-3 font-medium text-[13.5px] shadow-[var(--wb-inset,none)] transition-[transform,border-color,background-color] duration-150 motion-safe:hover:-translate-y-0.5 hover:border-[color:var(--wb-line2,var(--border))] hover:bg-[color:var(--wb-hover,var(--accent))]",
           TONE.card,
           TONE.line,
           TONE.fg,
@@ -535,15 +538,21 @@ function TileLink({ tile }: { tile: Tile }) {
       >
         <span
           aria-hidden="true"
-          className="grid size-9 place-items-center rounded-[11px] bg-secondary text-[color:var(--wb-app-fg,var(--secondary-foreground))] [&>svg]:size-[18px]"
-          style={{ backgroundImage: `var(${tile.tone}, none)` }}
+          className={cn(
+            "row-span-2 grid size-8 shrink-0 place-items-center rounded-[9px] border [&>svg]:size-[17px]",
+            TONE.line,
+          )}
+          style={{
+            backgroundImage: `var(${tile.tone}, none)`,
+            color: `var(${tileTintVar(tile.tone)}, var(--wb-app-fg, var(--foreground)))`,
+          }}
         >
           <Glyph />
         </span>
-        <span>{tile.label}</span>
+        <span className="truncate font-medium">{tile.label}</span>
         <span
           aria-hidden="true"
-          className={cn("font-normal text-[11px]", TONE.muted)}
+          className={cn("truncate font-normal text-[11.5px]", TONE.muted)}
           id={detailId}
         >
           {tile.detail}
@@ -554,11 +563,10 @@ function TileLink({ tile }: { tile: Tile }) {
 }
 
 /**
- * 应用格子：手机上（不足 768px，和 `useIsMobile` 同一个分界）固定三列，均分整屏宽度；够宽时每格至少
- * 120px，能放几列放几列。
+ * 快捷应用坞：手机上双列、桌面宽屏自适应多列，摒弃旧版花哨彩色渐变块。
  */
 const tileGridClassName =
-  "m-0 grid list-none grid-cols-3 gap-2.5 p-0 md:grid-cols-[repeat(auto-fill,minmax(120px,1fr))]";
+  "m-0 grid list-none grid-cols-2 gap-2.5 p-0 md:grid-cols-[repeat(auto-fill,minmax(176px,1fr))]";
 
 /**
  * 页面的一列：`minmax(0,1fr)` 而不是默认的 `auto`，这一列就不会被里面不换行的长内容（今日动态里截断的
@@ -719,9 +727,37 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
       {showToggle ? <SidebarToggleBar /> : null}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className={pageClassName}>
-          <h1 className="m-0 font-bold text-[22px] tracking-[-.01em] [overflow-wrap:anywhere]">
-            {name ? `${hello}，${name}` : hello}
-          </h1>
+          <header
+            className={cn(
+              "relative flex items-center justify-between gap-4 overflow-hidden rounded-[16px] border border-[color:var(--wb-gold-line,var(--border))] px-5 py-4 shadow-[var(--wb-inset,none)]",
+              TONE.card,
+            )}
+          >
+            <CloudFiligree className="pointer-events-none absolute right-0 bottom-0 w-[340px]" />
+            <div className="relative z-[1] min-w-0 space-y-1">
+              <p className="m-0 inline-flex items-center rounded-full bg-[color:var(--wb-gold-soft,var(--muted))] px-2 py-0.5 font-medium text-[11px] text-[color:var(--wb-gold,var(--muted-foreground))]">
+                工作台 · 今日概览
+              </p>
+              <h1 className="m-0 font-semibold text-[22px] tracking-[-0.02em] [overflow-wrap:anywhere]">
+                {name ? `${hello}，${name}` : hello}
+              </h1>
+              <p className={cn("m-0 text-[12.5px]", TONE.muted)}>
+                查看员工在岗动态、待处理审批与可验收交付物。
+              </p>
+            </div>
+            <div
+              aria-hidden="true"
+              className="relative z-[1] hidden h-[96px] w-[76px] shrink-0 overflow-hidden rounded-[12px] border border-[color:var(--wb-gold-line,var(--border))] bg-[#f7efe4] shadow-[0_6px_18px_var(--wb-gold-glow,transparent)] sm:block"
+            >
+              <img
+                alt=""
+                className="size-full object-cover object-top select-none"
+                decoding="async"
+                draggable={false}
+                src={IP_HERO_IMAGES.street}
+              />
+            </div>
+          </header>
 
           <section aria-label="今日数据">
             <dl className="m-0 grid grid-cols-3 gap-2.5 md:gap-3">

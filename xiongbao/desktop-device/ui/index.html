@@ -7,147 +7,352 @@
     <style>
       :root {
         color-scheme: light dark;
-        --fg: #1f2328;
-        --muted: #656d76;
-        --bg: #ffffff;
-        --line: #d0d7de;
-        --accent: #0969da;
-        --ok: #1a7f37;
-        --wait: #9a6700;
-        --bad: #cf222e;
+        --bg: #fbf9f4;
+        --card: #ffffff;
+        --card2: #f3efe7;
+        --hover: #ece6db;
+        --fg: #161519;
+        --fg2: #3d3a36;
+        --muted: #74706a;
+        --line: rgba(22, 21, 25, 0.09);
+        --line2: rgba(22, 21, 25, 0.16);
+        --gold: #a67218;
+        --gold-soft: rgba(166, 114, 24, 0.11);
+        --gold-line: rgba(166, 114, 24, 0.28);
+        --accent: #d63329;
+        --accent-hover: #be2920;
+        --blue: #2563eb;
+        --ok: #15803d;
+        --ok-soft: rgba(21, 128, 61, 0.1);
+        --wait: #b45309;
+        --wait-soft: rgba(180, 83, 9, 0.1);
+        --bad: #dc2626;
+        --bad-soft: rgba(220, 38, 38, 0.1);
+        --shadow: 0 1px 2px rgba(22, 21, 25, 0.04), 0 6px 18px -12px rgba(22, 21, 25, 0.12);
+        --inset: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+        --radius: 14px;
+        --radius-sm: 9px;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --fg: #e6edf3;
-          --muted: #8d96a0;
-          --bg: #0d1117;
-          --line: #30363d;
-          --accent: #4493f8;
-          --ok: #3fb950;
-          --wait: #d29922;
-          --bad: #f85149;
+          --bg: #0e0d11;
+          --card: #17161c;
+          --card2: #1f1e26;
+          --hover: #26242f;
+          --fg: #f5f2eb;
+          --fg2: #d3cec4;
+          --muted: #9c968b;
+          --line: rgba(255, 255, 255, 0.08);
+          --line2: rgba(255, 255, 255, 0.15);
+          --gold: #e2b456;
+          --gold-soft: rgba(226, 180, 86, 0.13);
+          --gold-line: rgba(226, 180, 86, 0.3);
+          --accent: #f0473d;
+          --accent-hover: #dc3c32;
+          --blue: #4d8df7;
+          --ok: #2dd488;
+          --ok-soft: rgba(45, 212, 136, 0.12);
+          --wait: #f5a524;
+          --wait-soft: rgba(245, 165, 36, 0.12);
+          --bad: #f87171;
+          --bad-soft: rgba(248, 113, 113, 0.12);
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px -16px rgba(0, 0, 0, 0.65);
+          --inset: inset 0 1px 0 rgba(255, 255, 255, 0.05);
         }
       }
       * { box-sizing: border-box; }
       body {
         margin: 0;
-        padding: 24px;
-        font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+        padding: 18px 18px 28px;
+        font: 13.5px/1.6 Inter, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
         color: var(--fg);
         background: var(--bg);
+        -webkit-font-smoothing: antialiased;
       }
-      h1 { font-size: 18px; margin: 0 0 4px; }
-      p { margin: 0 0 16px; color: var(--muted); }
-      label { display: block; margin: 12px 0 4px; font-weight: 600; }
-      input, select {
-        width: 100%;
-        padding: 8px 10px;
-        font: inherit;
-        color: inherit;
-        background: transparent;
+      .shell {
+        max-width: 560px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .brand-head {
+        position: relative;
+        overflow: hidden;
+        display: flex;
+        align-items: flex-start;
+        gap: 12px;
+        padding: 16px;
+        border-radius: 16px;
+        border: 1px solid var(--gold-line);
+        background:
+          radial-gradient(ellipse at 10% 0%, var(--gold-soft), transparent 62%),
+          var(--card);
+        box-shadow: var(--inset), var(--shadow);
+      }
+      .brand-cloud {
+        position: absolute;
+        top: -4px;
+        right: -8px;
+        width: 118px;
+        height: 48px;
+        color: var(--gold);
+        opacity: 0.24;
+        pointer-events: none;
+      }
+      .brand-logo {
+        width: 42px;
+        height: 42px;
+        border-radius: 11px;
+        border: 1px solid var(--gold-line);
+        box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.35);
+        flex-shrink: 0;
+        object-fit: cover;
+      }
+      .brand-copy {
+        position: relative;
+        min-width: 0;
+        flex: 1;
+      }
+      h1 {
+        font-size: 16.5px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.3;
+        margin: 0 0 4px;
+      }
+      .brand-copy p {
+        margin: 0;
+        font-size: 12.5px;
+        line-height: 1.55;
+        color: var(--muted);
+      }
+      p { margin: 0 0 12px; color: var(--muted); }
+      section, #form, #waiting {
+        border-radius: var(--radius);
         border: 1px solid var(--line);
-        border-radius: 6px;
+        background: var(--card);
+        padding: 15px 16px;
+        box-shadow: var(--inset), var(--shadow);
+      }
+      h2 {
+        font-size: 14.5px;
+        font-weight: 700;
+        letter-spacing: -0.015em;
+        margin: 0 0 6px;
+        color: var(--fg);
+      }
+      h3 {
+        font-size: 13px;
+        font-weight: 600;
+        margin: 14px 0 4px;
+        color: var(--fg2);
+      }
+      label {
+        display: block;
+        margin: 11px 0 5px;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--fg2);
+      }
+      input, select, textarea {
+        width: 100%;
+        padding: 8px 11px;
+        font: inherit;
+        color: var(--fg);
+        background: var(--card2);
+        border: 1px solid var(--line2);
+        border-radius: var(--radius-sm);
+        outline: none;
+        transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+      }
+      input:focus, select:focus, textarea:focus {
+        border-color: var(--gold);
+        box-shadow: 0 0 0 3px var(--gold-soft);
+        background: var(--card);
       }
       button {
-        margin-top: 20px;
-        padding: 8px 16px;
-        font: inherit;
-        color: #fff;
+        margin-top: 14px;
+        padding: 8px 15px;
+        font: 600 13px/1.2 inherit;
+        color: #ffffff;
         background: var(--accent);
-        border: 0;
-        border-radius: 6px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
         cursor: pointer;
+        transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease, transform 120ms ease;
       }
-      .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
-      .error { color: var(--bad); margin-top: 12px; min-height: 1.6em; }
+      button:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+      button:active:not(:disabled) {
+        transform: scale(0.99);
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .hint { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.5; }
+      .error {
+        color: var(--bad);
+        font-size: 12.5px;
+        margin-top: 10px;
+        min-height: 1.4em;
+      }
+      .error:empty {
+        margin-top: 0;
+        min-height: 0;
+      }
       .notice {
         border: 1px solid var(--wait);
+        border-left: 3px solid var(--wait);
+        background: var(--wait-soft);
         color: var(--wait);
-        border-radius: 6px;
-        padding: 8px 10px;
-        margin-bottom: 16px;
+        border-radius: 12px;
+        padding: 10px 12px;
+        font-size: 12.5px;
+        line-height: 1.55;
       }
-      dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; }
-      dt { color: var(--muted); }
-      dd { margin: 0; word-break: break-all; }
-      h2 { font-size: 15px; margin: 28px 0 4px; }
-      #folder-list { list-style: none; margin: 0 0 8px; padding: 0; }
+      dl {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: 8px 16px;
+        margin: 0;
+        font-size: 13px;
+      }
+      dt { color: var(--muted); font-weight: 500; }
+      dd { margin: 0; word-break: break-all; color: var(--fg); font-variant-numeric: tabular-nums; }
+      #restart {
+        background: var(--card2);
+        color: var(--fg);
+        border: 1px solid var(--line2);
+      }
+      #restart:hover:not(:disabled) {
+        background: var(--hover);
+        border-color: var(--gold-line);
+      }
+      #folder-list { list-style: none; margin: 0 0 10px; padding: 0; }
       #folder-list li {
         display: flex;
         justify-content: space-between;
         align-items: center;
         gap: 12px;
         border: 1px solid var(--line);
-        border-radius: 6px;
-        padding: 6px 10px;
+        background: var(--card2);
+        border-radius: 10px;
+        padding: 8px 11px;
         margin-bottom: 6px;
       }
-      #folder-list .path { display: block; font-size: 12px; color: var(--muted); word-break: break-all; }
+      #folder-list .path { display: block; font-size: 11.5px; color: var(--muted); word-break: break-all; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
       #folder-list .mode {
-        margin-left: 8px;
-        padding: 0 6px;
-        font-size: 12px;
-        font-weight: 400;
+        margin-left: 6px;
+        padding: 1px 7px;
+        font-size: 11px;
+        font-weight: 500;
         color: var(--muted);
-        border: 1px solid var(--line);
-        border-radius: 4px;
+        background: var(--card);
+        border: 1px solid var(--line2);
+        border-radius: 99px;
       }
-      #folder-list .mode[data-writable="true"] { color: var(--wait); border-color: var(--wait); }
-      label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; margin-top: 12px; }
-      label.check input { width: auto; margin: 0; }
+      #folder-list .mode[data-writable="true"] {
+        color: var(--wait);
+        background: var(--wait-soft);
+        border-color: var(--wait);
+      }
+      label.check {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 500;
+        margin-top: 12px;
+        cursor: pointer;
+      }
+      label.check input { width: auto; margin: 0; accent-color: var(--accent); }
       #folder-list button {
         margin: 0;
-        padding: 4px 10px;
+        padding: 5px 10px;
+        font-size: 12px;
         color: var(--bad);
         background: transparent;
-        border: 1px solid var(--line);
+        border: 1px solid var(--line2);
       }
-      #app-list { list-style: none; margin: 0 0 8px; padding: 0; }
+      #folder-list button:hover:not(:disabled) {
+        background: var(--bad-soft);
+        border-color: var(--bad);
+      }
+      #app-list { list-style: none; margin: 0 0 10px; padding: 0; }
       #app-list li {
         border: 1px solid var(--line);
-        border-radius: 6px;
-        padding: 6px 10px;
+        background: var(--card2);
+        border-radius: 10px;
+        padding: 8px 11px;
         margin-bottom: 6px;
       }
-      #app-list .detail, #app-list .env { display: block; font-size: 12px; color: var(--muted); word-break: break-all; }
-      #app-list .actions { display: flex; gap: 8px; margin-top: 6px; }
+      #app-list .detail, #app-list .env {
+        display: block;
+        font-size: 11.5px;
+        color: var(--muted);
+        word-break: break-all;
+        font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      }
+      #app-list .actions { display: flex; gap: 8px; margin-top: 8px; }
       #app-list button {
         margin: 0;
-        padding: 4px 10px;
+        padding: 5px 10px;
+        font-size: 12px;
         color: var(--fg);
-        background: transparent;
-        border: 1px solid var(--line);
+        background: var(--card);
+        border: 1px solid var(--line2);
+      }
+      #app-list button:hover:not(:disabled) {
+        background: var(--hover);
       }
       #app-list button.danger { color: var(--bad); }
+      #app-list button.danger:hover:not(:disabled) {
+        background: var(--bad-soft);
+        border-color: var(--bad);
+      }
       /* app discovery (sub-project 3) */
-      #discover-list { list-style: none; margin: 0 0 8px; padding: 0; }
+      #discover-list { list-style: none; margin: 0 0 10px; padding: 0; }
       #discover-list li {
         display: flex;
         align-items: center;
         gap: 10px;
         border: 1px solid var(--line);
-        border-radius: 6px;
-        padding: 6px 10px;
+        background: var(--card2);
+        border-radius: 10px;
+        padding: 8px 11px;
         margin-bottom: 6px;
       }
-      #discover-list .text { flex: 1; }
-      #discover-list .source, #discover-list .note { display: block; font-size: 12px; color: var(--muted); }
-      #discover-list li[data-disabled="true"] { opacity: 0.6; }
-      #discover-list input { width: auto; margin: 0; }
-      #discover-refresh { margin: 0 0 12px; }
-      #app-advanced { margin-top: 8px; }
-      #app-advanced summary { cursor: pointer; margin-bottom: 8px; }
+      #discover-list .text { flex: 1; min-width: 0; }
+      #discover-list .source, #discover-list .note { display: block; font-size: 11.5px; color: var(--muted); }
+      #discover-list li[data-disabled="true"] { opacity: 0.58; }
+      #discover-list input { width: auto; margin: 0; accent-color: var(--accent); }
+      #discover-refresh {
+        margin: 4px 0 12px;
+        background: var(--card2);
+        color: var(--fg);
+        border: 1px solid var(--line2);
+      }
+      #discover-refresh:hover:not(:disabled) {
+        background: var(--hover);
+        border-color: var(--gold-line);
+      }
+      #app-advanced {
+        margin-top: 8px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 8px 11px;
+        background: var(--card2);
+      }
+      #app-advanced summary {
+        cursor: pointer;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--fg2);
+      }
       /* end app discovery */
       #app-env { -webkit-text-security: disc; }
-      #app-form textarea {
-        width: 100%;
-        padding: 8px 10px;
-        font: inherit;
-        color: inherit;
-        background: transparent;
-        border: 1px solid var(--line);
-        border-radius: 6px;
-      }
       #desktop-rows { list-style: none; margin: 0 0 8px; padding: 0; }
       #desktop-rows li {
         display: flex;
@@ -155,20 +360,55 @@
         align-items: center;
         gap: 12px;
         border: 1px solid var(--line);
-        border-radius: 6px;
-        padding: 6px 10px;
+        background: var(--card2);
+        border-radius: 10px;
+        padding: 8px 11px;
         margin-bottom: 6px;
       }
       #desktop-rows .state { margin-left: 8px; font-size: 12px; }
-      #desktop button { margin: 0 0 0 4px; padding: 4px 10px; }
-      #desktop-guide img { display: block; max-width: 100%; height: auto; margin: 8px 0 4px; }
-      #about details { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin-bottom: 6px; }
-      #about summary { cursor: pointer; }
+      #desktop button {
+        margin: 0 0 0 4px;
+        padding: 5px 11px;
+        font-size: 12px;
+        background: var(--card);
+        color: var(--fg);
+        border: 1px solid var(--line2);
+      }
+      #desktop button:hover:not(:disabled) {
+        background: var(--hover);
+        border-color: var(--gold-line);
+      }
+      #desktop-guide img {
+        display: block;
+        max-width: 100%;
+        height: auto;
+        margin: 10px 0 6px;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+      }
+      #about details {
+        border: 1px solid var(--line);
+        background: var(--card2);
+        border-radius: 10px;
+        padding: 8px 11px;
+        margin-bottom: 6px;
+      }
+      #about details:last-child { margin-bottom: 0; }
+      #about summary {
+        cursor: pointer;
+        font-size: 12.5px;
+        font-weight: 500;
+        color: var(--fg2);
+      }
       #about pre {
         max-height: 240px;
         overflow: auto;
         margin: 8px 0 0;
-        font-size: 12px;
+        padding: 10px;
+        border-radius: 8px;
+        background: var(--card);
+        border: 1px solid var(--line);
+        font: 11.5px/1.55 ui-monospace, "SF Mono", Menlo, monospace;
         white-space: pre-wrap;
         word-break: break-word;
       }
@@ -178,150 +418,161 @@
     </style>
   </head>
   <body>
-    <h1>熊宝数字员工 设备端</h1>
-    <p>这台电脑主动连接你的熊宝服务器，供数字员工使用本机的文件、命令行和浏览器。本机不开放任何端口。</p>
-
-    <div id="browser" class="notice" hidden>
-      未检测到 Chrome 或 Edge。设备可以配对并执行文件和命令行任务，但浏览器相关任务无法执行，安装 Chrome 或 Edge 后重新启动本应用即可。
-    </div>
-
-    <form id="form" hidden>
-      <label for="server-input">服务器地址</label>
-      <input id="server-input" type="url" placeholder="https://bot.example.com" autocomplete="url" required />
-      <label for="code-input">配对码</label>
-      <input id="code-input" autocomplete="off" spellcheck="false" required />
-      <div class="hint">在熊宝的「我的设备」页面生成，十分钟内有效，只能使用一次。</div>
-      <label for="name-input">设备名称（可选）</label>
-      <input id="name-input" maxlength="120" placeholder="留空则使用本机名称" />
-      <button type="submit">配对</button>
-      <div id="form-error" class="error" role="alert"></div>
-    </form>
-
-    <div id="waiting" hidden>
-      <p>正在配对，请稍候…</p>
-    </div>
-
-    <section id="status" hidden>
-      <dl>
-        <dt>状态</dt>
-        <dd id="state"></dd>
-        <dt>服务器</dt>
-        <dd id="server"></dd>
-        <dt>设备名称</dt>
-        <dd id="name"></dd>
-        <dt>开机自动启动</dt>
-        <dd id="autostart"></dd>
-        <dt>日志</dt>
-        <dd id="log"></dd>
-      </dl>
-      <button id="restart" type="button" hidden>重新启动设备端服务</button>
-      <p class="hint">关闭此窗口后，设备端会继续在托盘中运行。要停止，请在托盘菜单中选择「退出」。</p>
-    </section>
-
-    <section id="folders" hidden>
-      <h2>本地文件夹</h2>
-      <p>添加到这里的文件夹，你的分身可以只读查看：能列出和读取其中的文件，不能修改、删除，也不能在里面运行命令。文件夹默认只读；只有在这里勾选「允许员工修改此文件夹中的文件」，并且项目在熊宝里也设为可写时，项目里的员工才能修改它。服务器只知道你起的名称，不知道文件夹在这台电脑上的位置。添加后，在熊宝的分身「信息来源」或项目里选择它。</p>
-      <ul id="folder-list"></ul>
-      <p id="folder-empty" class="hint"></p>
-      <form id="folder-form">
-        <label for="folder-name">名称</label>
-        <input id="folder-name" maxlength="60" placeholder="例如：工作资料" autocomplete="off" />
-        <label for="folder-path">文件夹路径</label>
-        <input id="folder-path" placeholder="例如：/Users/me/Documents/工作资料 或 D:\工作资料" autocomplete="off" spellcheck="false" />
-        <div class="hint">填写完整路径。不能添加设备端自己的数据目录，也不能添加包含它的文件夹。</div>
-        <label class="check" for="folder-write">
-          <input id="folder-write" type="checkbox" />
-          允许员工修改此文件夹中的文件
-        </label>
-        <div id="folder-write-warning" class="hint" data-tone="wait" hidden></div>
-        <div class="hint">添加后不能直接更改权限：要更改，请移除后重新添加，并在熊宝的项目里重新选择这个文件夹。</div>
-        <button type="submit">添加文件夹</button>
-        <div id="folder-error" class="error" role="alert"></div>
-      </form>
-    </section>
-
-    <section id="apps" hidden>
-      <h2>本机应用（MCP）</h2>
-      <p>这里填的命令和密钥只保存在这台电脑上；服务器只知道名称。</p>
-      <p class="hint" data-tone="wait">添加 MCP 等于把它能访问的内容交给你的员工：请只添加你信任、并且愿意让员工使用的程序。</p>
-      <!-- app discovery (sub-project 3) -->
-      <h3>发现的应用</h3>
-      <p class="hint">这些是在这台电脑上找到的应用。打开开关，你的员工就可以使用它；关掉即停用。</p>
-      <ul id="discover-list"></ul>
-      <p id="discover-empty" class="hint"></p>
-      <div id="discover-status" class="hint" role="status"></div>
-      <button type="button" id="discover-refresh">重新查看</button>
-      <details id="app-advanced">
-      <summary>高级：手动添加</summary>
-      <!-- end app discovery -->
-      <ul id="app-list"></ul>
-      <p id="app-empty" class="hint"></p>
-      <div id="app-status" class="hint" role="status"></div>
-      <form id="app-form">
-        <label for="app-kind">添加方式</label>
-        <select id="app-kind">
-          <option value="stdio">启动命令</option>
-          <option value="http">本机地址</option>
-        </select>
-        <label for="app-name">名称</label>
-        <input id="app-name" maxlength="60" placeholder="例如：Excel" autocomplete="off" />
-        <div id="app-stdio-fields">
-          <label for="app-command">命令</label>
-          <input id="app-command" placeholder="例如：npx" autocomplete="off" spellcheck="false" />
-          <label for="app-args">参数（一行一个）</label>
-          <textarea id="app-args" rows="3" spellcheck="false" placeholder="-y&#10;some-mcp"></textarea>
-          <label for="app-env">环境变量（一行一个 KEY=VALUE）</label>
-          <textarea id="app-env" rows="2" spellcheck="false" autocomplete="off" placeholder="API_KEY=..."></textarea>
-          <div class="hint">添加后环境变量的值只显示为 ••••，不会再显示出来。</div>
-          <label for="app-cwd">工作目录（可选）</label>
-          <input id="app-cwd" autocomplete="off" spellcheck="false" />
+    <main class="shell">
+      <header class="brand-head">
+        <svg class="brand-cloud" viewBox="0 0 180 60" fill="none" aria-hidden="true">
+          <path d="M12 42c12 0 18-10 30-10s16 8 28 8 18-12 32-12 18 10 30 10 18-8 30-8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <path d="M28 24c8 0 12-7 20-7s11 6 19 6 12-8 22-8 12 7 20 7" stroke="currentColor" stroke-width="1" stroke-linecap="round" opacity="0.65"/>
+        </svg>
+        <img class="brand-logo" src="logo-gold.webp" alt="" width="42" height="42" />
+        <div class="brand-copy">
+          <h1>熊宝数字员工 设备端</h1>
+          <p>这台电脑主动连接你的熊宝服务器，供数字员工使用本机的文件、命令行和浏览器。本机不开放任何端口。</p>
         </div>
-        <div id="app-http-fields" hidden>
-          <label for="app-url">本机地址</label>
-          <input id="app-url" placeholder="http://127.0.0.1:3845/mcp" autocomplete="off" spellcheck="false" />
-          <div class="hint">只能是这台电脑上已经在运行的程序（127.0.0.1、localhost 或 [::1]）。</div>
-        </div>
-        <button type="submit">添加应用</button>
-      </form>
-      <!-- app discovery (sub-project 3) -->
-      </details>
-      <div id="app-error" class="error" role="alert"></div>
-      <!-- end app discovery -->
-    </section>
+      </header>
 
-    <section id="desktop" hidden>
-      <h2 id="desktop-title">桌面操作</h2>
-      <ul id="desktop-rows"></ul>
-      <p id="desktop-note" class="hint" hidden></p>
-      <div id="desktop-guide" hidden>
-        <img id="desktop-guide-image" alt="系统设置「隐私与安全性 → 辅助功能」列表里，熊宝数字员工 设备端的开关已打开" />
-        <p id="desktop-guide-text" class="hint"></p>
+      <div id="browser" class="notice" hidden>
+        未检测到 Chrome 或 Edge。设备可以配对并执行文件和命令行任务，但浏览器相关任务无法执行，安装 Chrome 或 Edge 后重新启动本应用即可。
       </div>
-      <p id="desktop-restart" class="hint" hidden>
-        <span id="desktop-restart-text"></span><button id="desktop-restart-button" type="button"></button>
-      </p>
-      <div id="desktop-error" class="error" role="alert"></div>
-    </section>
 
-    <section id="about">
-      <h2>关于</h2>
-      <details data-notice="LICENSE">
-        <summary>本软件许可</summary>
-        <pre></pre>
-      </details>
-      <details data-notice="THIRD-PARTY-NOTICES.md">
-        <summary>第三方许可</summary>
-        <pre></pre>
-      </details>
-      <details data-notice="licenses/agent-desktop/LICENSE licenses/agent-desktop/COPYRIGHT">
-        <summary>agent-desktop 许可</summary>
-        <pre></pre>
-      </details>
-      <details data-notice="licenses/agent-desktop/THIRD-PARTY.md">
-        <summary>agent-desktop 的第三方许可</summary>
-        <pre></pre>
-      </details>
-    </section>
+      <form id="form" hidden>
+        <label for="server-input">服务器地址</label>
+        <input id="server-input" type="url" placeholder="https://bot.example.com" autocomplete="url" required />
+        <label for="code-input">配对码</label>
+        <input id="code-input" autocomplete="off" spellcheck="false" required />
+        <div class="hint">在熊宝的「我的设备」页面生成，十分钟内有效，只能使用一次。</div>
+        <label for="name-input">设备名称（可选）</label>
+        <input id="name-input" maxlength="120" placeholder="留空则使用本机名称" />
+        <button type="submit">配对</button>
+        <div id="form-error" class="error" role="alert"></div>
+      </form>
+
+      <div id="waiting" hidden>
+        <p style="margin: 0">正在配对，请稍候…</p>
+      </div>
+
+      <section id="status" hidden>
+        <dl>
+          <dt>状态</dt>
+          <dd id="state"></dd>
+          <dt>服务器</dt>
+          <dd id="server"></dd>
+          <dt>设备名称</dt>
+          <dd id="name"></dd>
+          <dt>开机自动启动</dt>
+          <dd id="autostart"></dd>
+          <dt>日志</dt>
+          <dd id="log"></dd>
+        </dl>
+        <button id="restart" type="button" hidden>重新启动设备端服务</button>
+        <p class="hint">关闭此窗口后，设备端会继续在托盘中运行。要停止，请在托盘菜单中选择「退出」。</p>
+      </section>
+
+      <section id="folders" hidden>
+        <h2>本地文件夹</h2>
+        <p>添加到这里的文件夹，你的分身可以只读查看：能列出和读取其中的文件，不能修改、删除，也不能在里面运行命令。文件夹默认只读；只有在这里勾选「允许员工修改此文件夹中的文件」，并且项目在熊宝里也设为可写时，项目里的员工才能修改它。服务器只知道你起的名称，不知道文件夹在这台电脑上的位置。添加后，在熊宝的分身「信息来源」或项目里选择它。</p>
+        <ul id="folder-list"></ul>
+        <p id="folder-empty" class="hint"></p>
+        <form id="folder-form">
+          <label for="folder-name">名称</label>
+          <input id="folder-name" maxlength="60" placeholder="例如：工作资料" autocomplete="off" />
+          <label for="folder-path">文件夹路径</label>
+          <input id="folder-path" placeholder="例如：/Users/me/Documents/工作资料 或 D:\工作资料" autocomplete="off" spellcheck="false" />
+          <div class="hint">填写完整路径。不能添加设备端自己的数据目录，也不能添加包含它的文件夹。</div>
+          <label class="check" for="folder-write">
+            <input id="folder-write" type="checkbox" />
+            允许员工修改此文件夹中的文件
+          </label>
+          <div id="folder-write-warning" class="hint" data-tone="wait" hidden></div>
+          <div class="hint">添加后不能直接更改权限：要更改，请移除后重新添加，并在熊宝的项目里重新选择这个文件夹。</div>
+          <button type="submit">添加文件夹</button>
+          <div id="folder-error" class="error" role="alert"></div>
+        </form>
+      </section>
+
+      <section id="apps" hidden>
+        <h2>本机应用（MCP）</h2>
+        <p>这里填的命令和密钥只保存在这台电脑上；服务器只知道名称。</p>
+        <p class="hint" data-tone="wait">添加 MCP 等于把它能访问的内容交给你的员工：请只添加你信任、并且愿意让员工使用的程序。</p>
+        <!-- app discovery (sub-project 3) -->
+        <h3>发现的应用</h3>
+        <p class="hint">这些是在这台电脑上找到的应用。打开开关，你的员工就可以使用它；关掉即停用。</p>
+        <ul id="discover-list"></ul>
+        <p id="discover-empty" class="hint"></p>
+        <div id="discover-status" class="hint" role="status"></div>
+        <button type="button" id="discover-refresh">重新查看</button>
+        <details id="app-advanced">
+        <summary>高级：手动添加</summary>
+        <!-- end app discovery -->
+        <ul id="app-list"></ul>
+        <p id="app-empty" class="hint"></p>
+        <div id="app-status" class="hint" role="status"></div>
+        <form id="app-form">
+          <label for="app-kind">添加方式</label>
+          <select id="app-kind">
+            <option value="stdio">启动命令</option>
+            <option value="http">本机地址</option>
+          </select>
+          <label for="app-name">名称</label>
+          <input id="app-name" maxlength="60" placeholder="例如：Excel" autocomplete="off" />
+          <div id="app-stdio-fields">
+            <label for="app-command">命令</label>
+            <input id="app-command" placeholder="例如：npx" autocomplete="off" spellcheck="false" />
+            <label for="app-args">参数（一行一个）</label>
+            <textarea id="app-args" rows="3" spellcheck="false" placeholder="-y&#10;some-mcp"></textarea>
+            <label for="app-env">环境变量（一行一个 KEY=VALUE）</label>
+            <textarea id="app-env" rows="2" spellcheck="false" autocomplete="off" placeholder="API_KEY=..."></textarea>
+            <div class="hint">添加后环境变量的值只显示为 ••••，不会再显示出来。</div>
+            <label for="app-cwd">工作目录（可选）</label>
+            <input id="app-cwd" autocomplete="off" spellcheck="false" />
+          </div>
+          <div id="app-http-fields" hidden>
+            <label for="app-url">本机地址</label>
+            <input id="app-url" placeholder="http://127.0.0.1:3845/mcp" autocomplete="off" spellcheck="false" />
+            <div class="hint">只能是这台电脑上已经在运行的程序（127.0.0.1、localhost 或 [::1]）。</div>
+          </div>
+          <button type="submit">添加应用</button>
+        </form>
+        <!-- app discovery (sub-project 3) -->
+        </details>
+        <div id="app-error" class="error" role="alert"></div>
+        <!-- end app discovery -->
+      </section>
+
+      <section id="desktop" hidden>
+        <h2 id="desktop-title">桌面操作</h2>
+        <ul id="desktop-rows"></ul>
+        <p id="desktop-note" class="hint" hidden></p>
+        <div id="desktop-guide" hidden>
+          <img id="desktop-guide-image" alt="系统设置「隐私与安全性 → 辅助功能」列表里，熊宝数字员工 设备端的开关已打开" />
+          <p id="desktop-guide-text" class="hint"></p>
+        </div>
+        <p id="desktop-restart" class="hint" hidden>
+          <span id="desktop-restart-text"></span><button id="desktop-restart-button" type="button"></button>
+        </p>
+        <div id="desktop-error" class="error" role="alert"></div>
+      </section>
+
+      <section id="about">
+        <h2>关于</h2>
+        <details data-notice="LICENSE">
+          <summary>本软件许可</summary>
+          <pre></pre>
+        </details>
+        <details data-notice="THIRD-PARTY-NOTICES.md">
+          <summary>第三方许可</summary>
+          <pre></pre>
+        </details>
+        <details data-notice="licenses/agent-desktop/LICENSE licenses/agent-desktop/COPYRIGHT">
+          <summary>agent-desktop 许可</summary>
+          <pre></pre>
+        </details>
+        <details data-notice="licenses/agent-desktop/THIRD-PARTY.md">
+          <summary>agent-desktop 的第三方许可</summary>
+          <pre></pre>
+        </details>
+      </section>
+    </main>
 
     <script type="module" src="main.js"></script>
   </body>

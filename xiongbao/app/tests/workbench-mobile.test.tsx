@@ -509,7 +509,7 @@ describe("桌面宽度", () => {
     expect(view.queryByRole("link", { name: "返回" })).toBeNull();
     expect(
       document.querySelector("[data-workbench-frame]")?.className,
-    ).toContain("grid-cols-[68px_300px_minmax(0,1fr)]");
+    ).toContain("grid-cols-[60px_276px_minmax(0,1fr)]");
   });
 
   test("名片还是右侧 320px 的抽屉", async () => {

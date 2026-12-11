@@ -50,10 +50,13 @@ function AdminAccessRequests() {
   return (
     <section aria-labelledby="access-requests-heading" className="space-y-3">
       <div>
-        <h2 id="access-requests-heading" className="font-medium">
+        <h2
+          id="access-requests-heading"
+          className="font-bold text-[17px] leading-[26px] tracking-[-0.02em]"
+        >
           访问申请
         </h2>
-        <p className="text-sm text-muted-foreground">
+        <p className="text-[13px] text-muted-foreground">
           员工在对话里替正在使用它的人申请还没开放给它的应用。批准会上架这个应用，或把它的只读动作授予这位员工。
         </p>
       </div>
@@ -74,29 +77,35 @@ function AdminAccessRequests() {
           </p>
         ))}
       {inbox.isSuccess && requests.length === 0 ? (
-        <p className="text-sm text-muted-foreground">没有待处理的访问申请。</p>
+        <p className="rounded-[13px] border border-border border-dashed px-4 py-5 text-center text-[13px] text-muted-foreground">
+          没有待处理的访问申请。
+        </p>
       ) : null}
       {requests.map((request) => (
         <div
           key={request.id}
-          className="space-y-2 rounded-lg border p-4"
+          className="space-y-2.5 rounded-[14px] border border-border border-l-[3px] border-l-(--wb-blue,var(--primary)) bg-card p-4 shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]"
           data-access-request={request.id}
         >
-          <p className="font-medium">{request.appTitle}</p>
-          <p className="text-sm text-muted-foreground">{describe(request)}</p>
+          <p className="font-semibold text-[14px] leading-[20px]">
+            {request.appTitle}
+          </p>
+          <p className="text-[13px] text-muted-foreground">
+            {describe(request)}
+          </p>
           {/* X 系列（X2 评审 M3）加的字段，服务端没给（旧版本）时什么都不多画。 */}
           {request.scopeNote ? (
             // 只在 Team Bot 上有：批准会写在员工身上，每个能用它的人都会拿到，不只是申请人。
-            <p className="text-sm" data-scope-note>
+            <p className="text-[13px]" data-scope-note>
               {request.scopeNote}
             </p>
           ) : null}
           {request.note ? (
             // 理由由员工（模型）写下，不是申请人的原话。
-            <p className="text-sm">员工给出的理由：{request.note}</p>
+            <p className="text-[13px]">员工给出的理由：{request.note}</p>
           ) : null}
           {errors[request.id] ? (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="text-[13px] text-destructive">
               {errors[request.id]}
             </p>
           ) : null}

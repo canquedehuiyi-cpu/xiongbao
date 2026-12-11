@@ -261,7 +261,7 @@ function WorkbenchBar({
   return (
     <div
       className={cn(
-        "flex h-[45px] shrink-0 items-center justify-between gap-[10px] border-border border-b md:h-[61px]",
+        "flex h-[44px] shrink-0 items-center justify-between gap-[10px] border-border border-b md:h-[52px]",
         GUTTER,
       )}
       data-slot="workbench-bar"
@@ -356,26 +356,23 @@ function WorkbenchShell({
       {/* The scroller: see the note in PageShell on why it lives in the frame, not the shell. */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div
-          className={cn("flex flex-col pb-[56px]", WIDTHS.workbench, className)}
+          className={cn("flex flex-col pb-[48px]", WIDTHS.workbench, className)}
         >
           <header
             className={cn(
               /*
-               * The open heading: no box, the title large and tight, the line under it quiet, and
-               * the page's verbs at the bottom right. 164px tall on a desktop, the eyebrow 25px
-               * under the bar, as the reference measures it.
+               * 紧凑工作台页头（v2 玄墨鎏金重构）：收紧旧版 55px 超大标题与 164px 空白高度，
+               * 对标 Linear / Raycast 精密工作台密度，释放首屏数据与看板展示空间。
                */
-              "relative isolate flex flex-wrap items-end justify-between gap-x-[18px] gap-y-3 pt-[20px] pb-[16px] md:pt-[25px] md:pb-[23px]",
-              // The 164px open heading is the core pages'; a compact one only takes the room it needs.
-              eyebrow ? "md:min-h-[164px]" : null,
-              art ? "md:min-h-[206px] md:items-center" : null,
+              "relative isolate flex flex-wrap items-end justify-between gap-x-[18px] gap-y-2.5 pt-[16px] pb-[14px] md:pt-[20px] md:pb-[18px]",
+              art ? "md:min-h-[144px] md:items-center" : null,
             )}
             data-slot="page-header"
           >
             {art ? (
               <div
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 right-0 -z-10 hidden w-[53%] md:block"
+                className="pointer-events-none absolute inset-y-0 right-0 -z-10 hidden w-[48%] md:block"
                 data-slot="page-art"
               >
                 {art}
@@ -383,29 +380,25 @@ function WorkbenchShell({
             ) : null}
             <div className="relative z-[1] min-w-0 max-w-full">
               {eyebrow ? <Eyebrow text={eyebrow} /> : null}
-              {/*
-               * The large open title is the five workbench pages' (they carry an eyebrow). Settings
-               * and other pages in this frame keep a compact one: reading and density come first there.
-               */}
               <h1
                 className={cn(
-                  "max-w-full font-bold",
+                  "max-w-full font-semibold",
                   eyebrow
-                    ? "mt-[11px] mb-[10px] text-[clamp(35px,4.5vw,55px)] leading-[1.06] tracking-[-0.05em]"
-                    : "mb-[6px] text-[28px] leading-[1.2] tracking-[-0.03em]",
+                    ? "mt-[6px] mb-[4px] text-[clamp(22px,2.4vw,28px)] leading-[1.18] tracking-[-0.025em]"
+                    : "mb-[4px] text-[22px] leading-[1.22] tracking-[-0.02em]",
                 )}
                 data-slot="page-title"
               >
                 {title}
               </h1>
               {description ? (
-                <p className="max-w-[60ch] text-pretty text-[13px] text-muted-foreground leading-[1.6] tracking-[0.02em]">
+                <p className="max-w-[64ch] text-pretty text-[13px] text-muted-foreground leading-[1.55]">
                   {description}
                 </p>
               ) : null}
             </div>
             {action ? (
-              <div className="relative z-[1] flex flex-wrap items-center gap-[7px]">
+              <div className="relative z-[1] flex flex-wrap items-center gap-[8px]">
                 {action}
               </div>
             ) : null}
