@@ -656,7 +656,7 @@ export function deliveryTools(options: {
             ...(verdict.missing?.length ? { missing: verdict.missing } : {}),
             ...(verdict.fix?.length ? { fix: verdict.fix } : {}),
             note: verdict.fix?.length
-              ? "没交上：卡片没动。照 fix 逐条补进 checks 后再调用 deliver_task。"
+              ? "没交上：卡片没动。照 fix 逐条处理后再调用 deliver_task。"
               : "没交上：卡片没动。补齐后再调用 deliver_task。",
           });
         }

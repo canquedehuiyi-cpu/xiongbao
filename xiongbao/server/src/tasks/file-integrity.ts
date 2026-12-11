@@ -792,13 +792,14 @@ function readXmlEntry(
   if (!entry) {
     return { ok: false, detail: `OOXML 缺少必要部件「${name}」` };
   }
-  if (entry.uncompressedSize > MAX_XML_ENTRY_BYTES) {
-    return {
-      ok: false,
-      detail: `OOXML 内部 XML「${entry.name}」解压体积异常过大`,
-    };
-  }
-  if (entry.uncompressedSize > budget.remaining) {
+  /*
+   * 目录里写明解压后超过单个部件的检查上限：一张十几万行的工作表就是这么大，不是压缩炸弹。
+   * 读不了就不查，和总预算用完一样算「没查完」；头信息写小、实际解压更大的，下面解压时照样挡回。
+   */
+  if (
+    entry.uncompressedSize > MAX_XML_ENTRY_BYTES ||
+    entry.uncompressedSize > budget.remaining
+  ) {
     return { ok: "budget_exceeded" };
   }
   const raw = readZipEntryBytes(
