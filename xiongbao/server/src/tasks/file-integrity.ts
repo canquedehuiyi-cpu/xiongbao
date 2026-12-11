@@ -18,13 +18,13 @@ const MAX_OOXML_PARTS_CHECKED = 100;
 
 const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
 
-const EXTENSION_MAP: Record<string, StructuredFileFormat> = {
-  csv: "csv",
-  json: "json",
-  xlsx: "xlsx",
-  docx: "docx",
-  pptx: "pptx",
-};
+const EXTENSION_MAP = new Map<string, StructuredFileFormat>([
+  ["csv", "csv"],
+  ["json", "json"],
+  ["xlsx", "xlsx"],
+  ["docx", "docx"],
+  ["pptx", "pptx"],
+]);
 
 const PREDEFINED_XML_ENTITIES = new Set(["amp", "lt", "gt", "quot", "apos"]);
 
@@ -37,7 +37,7 @@ export function structuredFileFormatOf(
   const dot = base.lastIndexOf(".");
   if (dot <= 0 || dot === base.length - 1) return null;
   const ext = base.slice(dot + 1).toLowerCase();
-  return EXTENSION_MAP[ext] ?? null;
+  return EXTENSION_MAP.get(ext) ?? null;
 }
 
 function stripUtf8Bom(bytes: Uint8Array): Uint8Array {
@@ -659,45 +659,81 @@ export function isWellFormedXml(xml: string): boolean {
 
     // Closing tag `</name>`
     if (xml[lt + 1] === "/") {
-      const gt = xml.indexOf(">", lt + 2);
-      if (gt === -1) return false;
-      const name = xml.slice(lt + 2, gt).trim();
+      let j = lt + 2;
+      while (j < n && !isAsciiWhitespace(xml.charCodeAt(j)) && xml[j] !== ">") {
+        j += 1;
+      }
+      const name = xml.slice(lt + 2, j);
       if (!name || stack.length === 0 || stack.pop() !== name) return false;
-      i = gt + 1;
+      while (j < n && isAsciiWhitespace(xml.charCodeAt(j))) j += 1;
+      if (j >= n || xml[j] !== ">") return false;
+      i = j + 1;
       continue;
     }
 
-    // Opening or self-closing tag `<name ...>`
+    // Opening or self-closing tag `<name attr="val" ...>`
     if (sawRoot && stack.length === 0) return false;
     let j = lt + 1;
     while (j < n && !/[\s/>]/.test(xml.charAt(j))) j += 1;
     const name = xml.slice(lt + 1, j);
     if (!name || !/^[A-Za-z_][\w:.-]*$/.test(name)) return false;
 
-    let quote: string | null = null;
-    let attrValueStart = -1;
+    let selfClosing = false;
+    let seenAttrs: Set<string> | null = null;
     while (j < n) {
+      const wsStart = j;
+      while (j < n && isAsciiWhitespace(xml.charCodeAt(j))) j += 1;
+      const hadSpace = j > wsStart;
+      if (j >= n) return false;
+
       const ch = xml.charAt(j);
-      if (quote) {
-        if (ch === "<") return false;
-        if (ch === quote) {
-          if (!hasValidXmlEntities(xml, attrValueStart, j)) return false;
-          quote = null;
-          attrValueStart = -1;
-        }
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-        attrValueStart = j + 1;
-      } else if (ch === "<") {
-        return false;
-      } else if (ch === ">") {
+      if (ch === ">") {
         break;
       }
+      if (ch === "/") {
+        if (xml.charAt(j + 1) !== ">") return false;
+        selfClosing = true;
+        j += 1;
+        break;
+      }
+      // Every attribute after the tag name or previous attribute must be whitespace-separated.
+      if (!hadSpace) return false;
+
+      const attrStart = j;
+      while (
+        j < n &&
+        !isAsciiWhitespace(xml.charCodeAt(j)) &&
+        xml[j] !== "=" &&
+        xml[j] !== ">" &&
+        xml[j] !== "/"
+      ) {
+        j += 1;
+      }
+      const attrName = xml.slice(attrStart, j);
+      if (!attrName || !/^[A-Za-z_:][\w:.-]*$/.test(attrName)) return false;
+      seenAttrs ??= new Set();
+      if (seenAttrs.has(attrName)) return false;
+      seenAttrs.add(attrName);
+
+      while (j < n && isAsciiWhitespace(xml.charCodeAt(j))) j += 1;
+      if (j >= n || xml[j] !== "=") return false;
+      j += 1;
+      while (j < n && isAsciiWhitespace(xml.charCodeAt(j))) j += 1;
+
+      const quote = xml.charAt(j);
+      if (quote !== '"' && quote !== "'") return false;
+      const valStart = j + 1;
+      j = valStart;
+      while (j < n && xml.charAt(j) !== quote) {
+        if (xml.charAt(j) === "<") return false;
+        j += 1;
+      }
+      if (j >= n) return false;
+      if (!hasValidXmlEntities(xml, valStart, j)) return false;
       j += 1;
     }
-    if (j >= n || quote !== null) return false;
+    if (j >= n || xml[j] !== ">") return false;
 
-    const selfClosing = xml[j - 1] === "/";
     sawRoot = true;
     if (!selfClosing) stack.push(name);
     i = j + 1;
@@ -740,13 +776,39 @@ function readXmlEntry(
   return { ok: true, xml };
 }
 
+const NAMED_XML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
+/**
+ * Single-pass XML entity decoder covering both predefined named entities and decimal/hexadecimal
+ * character references (`&#32;`, `&#xFFFD;`), avoiding double-unescaping.
+ */
 function decodeXmlEntities(text: string): string {
-  return text
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&apos;", "'");
+  if (!text.includes("&")) return text;
+  return text.replace(
+    /&(?:#[xX]([0-9A-Fa-f]{1,7})|#([0-9]{1,8})|(amp|lt|gt|quot|apos));/g,
+    (
+      full,
+      hex: string | undefined,
+      dec: string | undefined,
+      named: string | undefined,
+    ) => {
+      if (named !== undefined) return NAMED_XML_ENTITIES[named] ?? full;
+      const cp =
+        hex !== undefined
+          ? Number.parseInt(hex, 16)
+          : dec !== undefined
+            ? Number.parseInt(dec, 10)
+            : -1;
+      if (!isValidXmlCodePoint(cp)) return full;
+      return String.fromCodePoint(cp);
+    },
+  );
 }
 
 function extractTagTexts(xml: string, localTagPattern: string): string[] {
@@ -1006,14 +1068,17 @@ function validateOoxml(
     if (findEntry(entries, "xl/sharedStrings.xml")) {
       const ss = readXmlEntry(bytes, entries, "xl/sharedStrings.xml");
       if (!ss.ok) return ss;
-      if (ss.xml.includes("\uFFFD")) {
+      sharedStrings = parseSharedStrings(ss.xml);
+      if (
+        ss.xml.includes("\uFFFD") ||
+        sharedStrings.some((item) => item.includes("\uFFFD"))
+      ) {
         return {
           ok: false,
           detail:
             "XLSX 共享字符串表包含乱码替换字符（U+FFFD），请按 UTF-8 重新生成",
         };
       }
-      sharedStrings = parseSharedStrings(ss.xml);
     }
 
     const truncated = sheetNames.length > MAX_OOXML_PARTS_CHECKED;
@@ -1021,7 +1086,10 @@ function validateOoxml(
     for (const sheetName of sheetNames.slice(0, MAX_OOXML_PARTS_CHECKED)) {
       const sheet = readXmlEntry(bytes, entries, sheetName);
       if (!sheet.ok) return sheet;
-      if (sheet.xml.includes("\uFFFD")) {
+      if (
+        sheet.xml.includes("\uFFFD") ||
+        /&#(?:0*65533|[xX]0*[fF]{3}[dD]);/.test(sheet.xml)
+      ) {
         return {
           ok: false,
           detail: `XLSX 工作表「${sheetName}」包含乱码替换字符（U+FFFD），请按 UTF-8 重新生成`,

@@ -193,7 +193,7 @@ describe("verifyWorkspaceFiles", () => {
 });
 
 describe("validateStructuredFile", () => {
-  test("recognizes supported extensions case-insensitively and ignores others", () => {
+  test("recognizes supported extensions case-insensitively and ignores others including prototype keys", () => {
     expect(structuredFileFormatOf("reports/ORDER.CSV")).toBe("csv");
     expect(structuredFileFormatOf("data/out.Json")).toBe("json");
     expect(structuredFileFormatOf("dir\\sheet.XLSX")).toBe("xlsx");
@@ -201,6 +201,12 @@ describe("validateStructuredFile", () => {
     expect(structuredFileFormatOf("deck.pptx")).toBe("pptx");
     expect(structuredFileFormatOf("README.md")).toBeNull();
     expect(structuredFileFormatOf(".csv")).toBeNull();
+    expect(structuredFileFormatOf("report.constructor")).toBeNull();
+    expect(structuredFileFormatOf("report.__proto__")).toBeNull();
+    expect(structuredFileFormatOf("report.toString")).toBeNull();
+    expect(validateStructuredFile("report.constructor", utf8("plain"))).toEqual(
+      { ok: true },
+    );
   });
 
   test("JSON: accepts valid UTF-8 / BOM JSON and rejects corrupt, blank, or non-UTF8 JSON", () => {
@@ -419,7 +425,7 @@ describe("validateStructuredFile", () => {
     expect(isWellFormedXml("<a/><b/>")).toBe(false);
   });
 
-  test("DOCX rejects unescaped ampersands in text nodes", () => {
+  test("DOCX rejects unescaped ampersands, unquoted attributes, and numeric-entity blank or U+FFFD text", () => {
     const malformedDocx = buildZip({
       "[Content_Types].xml": CONTENT_TYPES,
       "word/document.xml":
@@ -428,6 +434,50 @@ describe("validateStructuredFile", () => {
     expect(validateStructuredFile("bad-entity.docx", malformedDocx).ok).toBe(
       false,
     );
+
+    const unquotedAttrDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t bad=oops>Hello</w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("bad-attr.docx", unquotedAttrDocx).ok).toBe(
+      false,
+    );
+
+    expect(isWellFormedXml('<root a="1"b="2"/>')).toBe(false);
+    expect(isWellFormedXml('<root a="1" a="2"/>')).toBe(false);
+    expect(isWellFormedXml("<root></root extra>")).toBe(false);
+
+    const entitySpacesDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>&#32;&#x20;</w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(
+      validateStructuredFile("entity-spaces.docx", entitySpacesDocx).ok,
+    ).toBe(false);
+
+    const entityReplacementDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>&#xFFFD;</w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(
+      validateStructuredFile("entity-fffd.docx", entityReplacementDocx).ok,
+    ).toBe(false);
+
+    const entityReplacementXlsx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+      "xl/sharedStrings.xml":
+        '<?xml version="1.0"?><sst><si><t>&#xFFFD;</t></si></sst>',
+      "xl/worksheets/sheet1.xml":
+        '<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>',
+    });
+    expect(
+      validateStructuredFile("entity-fffd.xlsx", entityReplacementXlsx).ok,
+    ).toBe(false);
   });
 
   test("XLSX scans 30,000 self-closing formatted empty cells in linear time", () => {
