@@ -980,6 +980,30 @@ test("an escaped backtick or $( is text, not a substitution: the password is sti
   );
 });
 
+test("apostrophes inside double quotes are text: a $( or backtick between them still runs and stays in sight", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const preview = (command: string) =>
+    (approvalPreview({ command }) as { command: string }).command;
+  // In "...", a ' is a plain character, so the shell runs the substitution before mysql starts.
+  expect(preview(`mysql --password "'$(rm -rf ./reports)'" shop`)).toBe(
+    `mysql --password "'$(rm -rf ./reports)'" shop`,
+  );
+  expect(preview("mysql --password \"'`rm -rf x`'\" shop")).toBe(
+    "mysql --password \"'`rm -rf x`'\" shop",
+  );
+  // The same inside an outer double-quoted command: the inner '...' does not stop it running.
+  expect(preview(`sh -c "mysql --password '$(rm -rf ./reports)' shop"`)).toBe(
+    `sh -c "mysql --password '$(rm -rf ./reports)' shop"`,
+  );
+  // Real single quotes still make it literal text, and a plain apostrophe is still a password.
+  expect(preview("mysql --password '$(not run)' shop")).toBe(
+    "mysql --password '[private value]' shop",
+  );
+  expect(preview(`mysql --password "a'b" shop`)).toBe(
+    `mysql --password "[private value]" shop`,
+  );
+});
+
 test("a quoted user:password is masked to its end", async () => {
   const { approvalPreview } = await import("../src/approvals/types");
   const preview = (command: string) =>

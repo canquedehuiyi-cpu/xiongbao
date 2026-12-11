@@ -927,8 +927,13 @@ const ONE_QUOTED = new RegExp(`^(?:${DOUBLE_QUOTED}|${SINGLE_QUOTED})$`);
  * The secret's replacement. A value that is one quoted run keeps its quotes, so the command still reads
  * as it was written; any other is replaced whole, so no piece of it is left behind.
  */
-function masked(match: string, before: string, value: string): string {
-  if (runsCode(value)) return match;
+function masked(
+  match: string,
+  before: string,
+  value: string,
+  outer = "",
+): string {
+  if (runsCode(value, outer)) return match;
   if (ONE_QUOTED.test(value))
     return `${before}${value[0]}[private value]${value[0]}`;
   const open = value[0] === '"' || value[0] === "'" ? value[0] : "";
@@ -939,11 +944,27 @@ function masked(match: string, before: string, value: string): string {
 /**
  * Whether a value holds a command substitution the shell runs before the command (`$(...)` or a
  * backtick) outside single quotes. Such a value is code, not a secret: it is left as written, so the
- * person approving sees what will run.
+ * person approving sees what will run. The value is read as the shell reads it, starting inside
+ * `open` when it sits in an outer quote: an apostrophe inside double quotes is a plain character, so
+ * `"'$(rm -rf x)'"` still runs; an escaped `\$` or `` \` `` is text.
  */
-function runsCode(value: string): boolean {
-  // Single-quoted text is literal; outside it an escaped character (`\``, `\$`) is text too.
-  return /\$\(|`/.test(value.replace(/'[^']*'/g, "").replace(/\\./g, ""));
+function runsCode(value: string, open = ""): boolean {
+  let quote = open;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (quote === "'") {
+      if (char === "'") quote = "";
+      continue;
+    }
+    if (char === "\\") {
+      index++;
+      continue;
+    }
+    if (char === "`" || (char === "$" && value[index + 1] === "(")) return true;
+    if (char === '"') quote = quote ? "" : '"';
+    else if (char === "'" && !quote) quote = "'";
+  }
+  return false;
 }
 
 /** The quote that is open at `at` in `text` (`"`, `'`), or "" outside quotes; escapes count as the shell reads them. */
@@ -969,7 +990,13 @@ function closingQuote(value: string, quote: string): number {
   return -1;
 }
 
-type Mask = (match: string, before: string, value: string) => string;
+/** `open` is the outer quote the value sits in, so a substitution inside it is read as the shell reads it. */
+type Mask = (
+  match: string,
+  before: string,
+  value: string,
+  open: string,
+) => string;
 
 /**
  * A masker that knows the quotes around it. A password inside an outer quoted command, such as
@@ -987,9 +1014,9 @@ function inQuotes(mask: Mask) {
   ): string => {
     const quote = openQuoteAt(whole, offset + before.length);
     const end = quote ? closingQuote(value, quote) : -1;
-    if (end < 0) return mask(match, before, value);
+    if (end < 0) return mask(match, before, value, quote);
     const inner = value.slice(0, end);
-    return mask(before + inner, before, inner) + value.slice(end);
+    return mask(before + inner, before, inner, quote) + value.slice(end);
   };
 }
 
@@ -997,8 +1024,13 @@ function inQuotes(mask: Mask) {
  * `curl -u user:password` as one shell word: the user and the colon stay, the password up to the
  * end of the word is masked. A word with no colon names only a user and is left alone.
  */
-function maskedUser(match: string, before: string, value: string): string {
-  if (runsCode(value)) return match;
+function maskedUser(
+  match: string,
+  before: string,
+  value: string,
+  open = "",
+): string {
+  if (runsCode(value, open)) return match;
   const quoted = ONE_QUOTED.test(value) ? value[0] : "";
   const inner = quoted ? value.slice(1, -1) : value;
   const colon = inner.indexOf(":");
