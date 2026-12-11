@@ -554,7 +554,7 @@ const INLINE_CODE = /\b(?:python3?|bun|node)\s+(?:-c|-e|--eval|-)(?=\s|$)/;
 
 /** 内联代码里写文件的迹象：Python 的 `open(…, "w")`、`to_csv`、`json.dump`，JS 的 `Bun.write`、`writeFileSync` 等。 */
 const CODE_WRITES =
-  /open\([^)]*,\s*['"][wax]|(?<!stdout)\.write(?:Text|Bytes)?\(|Bun\.write|write(?:File|FileSync)\(|appendFile|\.to_(?:csv|excel|json|parquet|sql)\(|\.save\(|json\.dump\(|shutil\.|os\.(?:remove|rename|replace|unlink|makedirs|mkdir)\(|(?:unlink|rm|rename|mkdir)Sync\(/;
+  /open\([^)]*,\s*['"][wax]|(?<!stdout)\.write(?:Text|Bytes|_text|_bytes)?\(|Bun\.write|write(?:File|FileSync)\(|appendFile|\.to_(?:csv|excel|json|parquet|sql)\(|\.save\(|json\.dump\(|shutil\.|os\.(?:remove|rename|replace|unlink|makedirs|mkdir)\(|(?:unlink|rm|rename|mkdir)Sync\(/;
 
 /**
  * 只读的内联代码：命令里跑的脚本都是内联的（没有 `python3 fix.py`、`bun run x.ts` 这种脚本文件），代码里看不出写文件，

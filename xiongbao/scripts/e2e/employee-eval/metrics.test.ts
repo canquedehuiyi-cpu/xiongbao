@@ -180,6 +180,8 @@ test("inline code that only reads is not a change; inline code that writes and a
     `python3 -c "open('summary.csv','w').write('a,b')"`,
     "bun -e \"await Bun.write('out.json', '{}')\"",
     "node -e \"require('fs').writeFileSync('out.json','{}')\"",
+    `python3 -c "from pathlib import Path; Path('out.json').write_text('{}')"`,
+    `python3 -c "import pathlib; pathlib.Path('a.bin').write_bytes(b'x')"`,
     "python3 - <<'EOF'\nimport pandas as pd\npd.read_csv('a.csv').to_csv('b.csv')\nEOF",
     "python3 fix_data.py",
     "bun run scripts/migrate.ts",
