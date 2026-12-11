@@ -7,6 +7,10 @@ import {
 } from "@/components/layout/page-shell";
 import { CheckInsSection } from "@/components/settings/check-ins";
 import { NativeDevices, RecentDeliveries } from "@/components/settings/devices";
+import {
+  FeishuAdminSection,
+  FeishuBindingSection,
+} from "@/components/settings/feishu-binding";
 import { QuietHoursSection } from "@/components/settings/quiet-hours";
 import { RunNoticeSection } from "@/components/settings/run-notice";
 import { TeamCheckInsSection } from "@/components/settings/team/team-check-ins-section";
@@ -46,6 +50,7 @@ function NotificationsPage() {
       <RunNoticeSection />
       <UpdateRoutingSection />
       <WechatBindingSection />
+      <FeishuBindingSection />
       <NativeDevices />
       <RecentDeliveries />
       <PageSection title="@Waker 触达">
@@ -67,6 +72,7 @@ function NotificationsPage() {
           </Item>
         </PageRows>
       </PageSection>
+      <FeishuAdminSection />
       <TeamCheckInsSection />
     </PageShell>
   );

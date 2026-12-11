@@ -316,6 +316,7 @@ tests/enterprise-mcp-allowlist.test.ts
 tests/external-hire.test.tsx
 tests/external-marks.test.tsx
 tests/failed-send-attachments.test.tsx
+tests/feishu-binding.test.tsx
 tests/first-conversation-greeting.test.ts
 tests/fitted-window.test.ts
 tests/fixed-employees.test.tsx

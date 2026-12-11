@@ -61,3 +61,17 @@ test("助手的回复不显示，只有微信来的那条用户消息显示", ()
   );
   expect(getAllByText("来自微信")).toHaveLength(1);
 });
+
+test("飞书来的用户消息下方有「来自飞书」，助手回复不显示", () => {
+  const { getByText, getAllByText, queryByText } = render(
+    <ChatTranscript
+      messages={[
+        user("delivery:feishu:run-9", "@代码熊 查构建"),
+        { id: "delivery:feishu:reply", role: "assistant", content: "这就去查" },
+      ]}
+    />,
+  );
+  expect(getByText("@代码熊 查构建")).toBeTruthy();
+  expect(getAllByText("来自飞书")).toHaveLength(1);
+  expect(queryByText("来自微信")).toBeNull();
+});

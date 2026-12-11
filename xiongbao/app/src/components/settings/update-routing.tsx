@@ -25,7 +25,7 @@ import {
   updateRoutingQueryOptions,
 } from "@/lib/bot-lifecycle/queries";
 import { shortName } from "@/lib/brand";
-import { deliveryQueryOptions } from "@/lib/delivery";
+import { deliveryQueryOptions, feishuMeQueryOptions } from "@/lib/delivery";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { appConfig } from "@/lib/generated/application-config";
 import { mayOpenSetup } from "@/lib/setup/queries";
@@ -64,7 +64,8 @@ const KIND_LABEL: Record<UpdateKind, { title: string; description: string }> = {
 
 /**
  * 要本人亲手打开才发的渠道：路由是 "all"（没设过）时它的开关是关的，其余照旧开着。
- * 和服务器 `agents/lifecycle.ts` 的 `OPT_IN_TRANSPORTS` 同一条规则（用户 2026-11-16 决定：绑定微信不自动发通知）。
+ * 和服务器 `agents/lifecycle.ts` 的 `OPT_IN_TRANSPORTS` 同一条规则（用户 2026-11-16 决定：绑定微信不自动发通知；
+ * 飞书按规格 §5b 绑定后默认承接审批与交付闭环）。
  */
 const OPT_IN_TRANSPORTS: UpdateTransport[] = ["wechat"];
 
@@ -74,6 +75,7 @@ const TRANSPORTS: { id: UpdateTransport; label: string }[] = [
   { id: "teams", label: "Microsoft Teams" },
   { id: "sms", label: "短信" },
   { id: "wechat", label: "微信" },
+  { id: "feishu", label: "飞书" },
 ];
 
 /**
@@ -83,6 +85,11 @@ const TRANSPORTS: { id: UpdateTransport; label: string }[] = [
 export function UpdateRoutingSection() {
   const routing = useQuery(updateRoutingQueryOptions());
   const reach = useQuery(deliveryQueryOptions());
+  const feishuEnabled = Boolean(reach.data?.available?.feishu);
+  const feishuMe = useQuery({
+    ...feishuMeQueryOptions(),
+    enabled: feishuEnabled,
+  });
   const save = useMutation(setUpdateRoutingMutationOptions(queryClient));
   /*
    * Who can turn a channel on: an admin, or the one person running XiongBao themselves (the same rule as Settings,
@@ -107,7 +114,14 @@ export function UpdateRoutingSection() {
           reach.data.wechat &&
           reach.data.wechat.status !== "disconnected",
       );
-    return reach.data.available[transport];
+    // 飞书是一人一个绑定：部署开启、管理员已接入应用且本人完成绑定后才显示开关。
+    if (transport === "feishu")
+      return Boolean(
+        reach.data.available.feishu &&
+          feishuMe.data?.available &&
+          feishuMe.data?.bound,
+      );
+    return Boolean(reach.data.available[transport]);
   };
   /*
    * Only the channels that can carry something get a switch. A channel that is not set up has nothing to choose, and
