@@ -44,6 +44,11 @@ jobs:
           persist-credentials: false
       - name: Test the receiver and verdict rules on GitHub
         run: node --test .github/codex-audit/*.test.mjs
+      - name: Bundle the Cloudflare receiver on GitHub
+        working-directory: ops/codex-audit-webhook
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: npx --yes wrangler@4.173.1 deploy --dry-run --outdir "$RUNNER_TEMP/xiongbao-audit-worker"
 
   review:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/audit-control'
