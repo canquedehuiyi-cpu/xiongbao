@@ -131,6 +131,22 @@ export function createDingTalkInbound(deps: DingTalkInboundDeps) {
         return { toast: { type: "error", content: "无效的卡片操作。" } };
       }
       const outcome = await engine.handleCardAction(parsed);
+      if (!outcome.resolvedCard && outcome.toast.content) {
+        const connection = await deps.store.getConnection("dingtalk");
+        const creds =
+          connection && connection.status !== "disabled"
+            ? await deps.resolveSecret(connection)
+            : null;
+        if (creds) {
+          await deps.client
+            .sendText({
+              ...creds,
+              userId: parsed.platformUserId,
+              text: outcome.toast.content,
+            })
+            .catch(() => {});
+        }
+      }
       return {
         toast: outcome.toast,
         ...(outcome.resolvedCard

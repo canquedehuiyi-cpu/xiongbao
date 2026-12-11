@@ -715,6 +715,76 @@ describe("钉钉 Stream 客户端、卡片渲染与 WebSocket 长连接", () => 
 
     await runner.stop();
   });
+
+  test("钉钉 Stream Runner：滞后的 resolveConfig 完成时绝不关闭已被 reconnectNow 建立的新连接", async () => {
+    let firstCfgResolve:
+      | ((
+          val: {
+            connectionId: string;
+            appId: string;
+            appSecret: string;
+          } | null,
+        ) => void)
+      | undefined;
+    let resolveCount = 0;
+    let newSocketClosed = false;
+    const openedUrls: string[] = [];
+
+    const runner = createDingTalkWsRunner({
+      client: {
+        openStreamConnection: async ({ appId }) => ({
+          url: `wss://wss-open-connection.dingtalk.com/connect?app=${appId}`,
+        }),
+      },
+      resolveConfig: async () => {
+        resolveCount += 1;
+        if (resolveCount === 1) {
+          return new Promise((resolve) => {
+            firstCfgResolve = resolve;
+          });
+        }
+        return {
+          connectionId: "conn_new",
+          appId: "app_new",
+          appSecret: "sec_new",
+        };
+      },
+      onMessage: async () => {},
+      onCardAction: async () => ({ toast: { type: "info", content: "ok" } }),
+      createWebSocket: (url) => {
+        openedUrls.push(url);
+        return {
+          send() {},
+          close() {
+            newSocketClosed = true;
+          },
+          addEventListener() {},
+        } as DingTalkStreamSocket;
+      },
+      log: () => {},
+    });
+
+    runner.start();
+    // 第一次 resolveConfig 尚未返回时触发 reconnectNow，新尝试立即建连成功
+    runner.reconnectNow();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(openedUrls).toEqual([
+      "wss://wss-open-connection.dingtalk.com/connect?app=app_new",
+    ]);
+    expect(newSocketClosed).toBe(false);
+
+    // 滞后的第一次 resolveConfig 返回（无论有值或 null），都不得误关新连接
+    firstCfgResolve?.({
+      connectionId: "conn_old",
+      appId: "app_old",
+      appSecret: "sec_old",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(newSocketClosed).toBe(false);
+    expect(openedUrls).toHaveLength(1);
+
+    await runner.stop();
+  });
 });
 
 describe("钉钉与企业微信端到端入站闭环、传输层与审批底线守卫", () => {
@@ -886,6 +956,24 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
     expect(decided).toEqual([
       { id: "apr_dt_1", decision: "allow_once", via: "dingtalk" },
     ]);
+
+    // 5b. 无效/过期卡片令牌（无 cardData 更新）必须直接向用户发送文字反馈，避免回调静默丢失
+    const textCountBeforeBadCard = sentTexts.length;
+    const badRes = await inbound.handleCardAction({
+      userId: "staff_alice",
+      content: JSON.stringify({
+        cardPrivateData: {
+          params: {
+            xb_action: "xbca1.tampered_invalid_token_value_1234567890",
+          },
+        },
+      }),
+    });
+    expect(badRes.toast.type).toBe("error");
+    expect(badRes.cardData).toBeUndefined();
+    expect(sentTexts.length).toBe(textCountBeforeBadCard + 1);
+    expect(sentTexts.at(-1)?.userId).toBe("staff_alice");
+    expect(sentTexts.at(-1)?.text).toContain("令牌无效");
 
     // 6. 传输层核验目标身份归属（拒绝跨用户投递）
     const transport = createDingTalkTransport({

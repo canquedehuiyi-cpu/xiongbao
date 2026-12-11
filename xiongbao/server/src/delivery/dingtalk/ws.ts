@@ -251,7 +251,8 @@ export function createDingTalkWsRunner(
     let connectionId: string | null = null;
     try {
       const cfg = await deps.resolveConfig();
-      if (!cfg || !running || attemptGen !== generation) {
+      if (!running || attemptGen !== generation) return;
+      if (!cfg) {
         closeSocket();
         return;
       }
