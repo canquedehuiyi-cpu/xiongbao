@@ -75,7 +75,7 @@ import {
  * card while its coworker's turn runs on another replica sees the thread idle: it opens a nudge round
  * there too, takes the card's `active_run_ref`, and the other round's `deliver_task` is then refused as
  * no longer the card's round. Until a cross-replica "running" signal exists, the delivery loop is only
- * reliable on a single server replica (the chart's default `server.replicaCount` is 2), as the
+ * reliable on a single server replica (the chart's default `server.replicaCount` is 1 for this), as the
  * runner's own thread store and stop button already are.
  *
  * WHOSE FRAME. The pass asks as `platform` which cards are followed and open, across every tenant, and

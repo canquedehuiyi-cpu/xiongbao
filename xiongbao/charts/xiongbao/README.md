@@ -339,8 +339,12 @@ a plain Kubernetes Secret, an Ingress. There is no cloud branching anywhere in t
 there should never be. A deployment on a managed cluster turns things on; a self-hosted one changes
 nothing and still works.
 
-Two replicas by default, because horizontal is the point. Everything that has to survive a replica is
-in PostgreSQL, and one replica hides every bug that is not.
+One replica by default, for now. Horizontal is the point, and the claims and dedupe behind a task
+card already hold across replicas, but whether a turn is running on a thread is still one process's
+word: the runner's thread store, the Stop button and the delivery checker's idle check each see only
+their own replica. With two, a nudge can take a card's round from a turn running on the other one,
+and Stop reaches only the replica holding the turn. `server.replicaCount` above 1 still installs;
+it waits on a cross-replica "running" signal to be safe.
 
 **No browser in the API pod.** The image runs a Bot's computer beside the API so that one container
 works on its own. A replica must not carry one: a browser is a few hundred megabytes holding one
