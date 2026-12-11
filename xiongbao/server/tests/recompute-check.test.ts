@@ -221,6 +221,14 @@ describe("recompute", () => {
     });
   });
 
+  test("group values containing the separator stay separate groups", () => {
+    const two: RecomputeSpec = { ...byProvince, group_by: ["甲", "乙"] };
+    const source = "甲,乙,金额\nx / y,z,10\nx,y / z,20\n";
+    expect(whyOf(check(source, "甲,乙,金额,笔数\nx / y,z,30,2\n", two))).toBe(
+      "x / y / z：金额 交的是 30，按来源算是 10（1 笔）；x / y / z：笔数 交的是 2，按来源算是 1；缺少分组「x / y / z」",
+    );
+  });
+
   test("a total rounded to the cent matches a source with more decimals", () => {
     const source = "省份,金额\n广东,1.234\n广东,1.234\n";
     // 2.468 rounds half-up to 2.47.

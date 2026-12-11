@@ -104,6 +104,19 @@ const emptyTally = (columns: number): Tally => ({
   count: 0,
 });
 
+/**
+ * 一组分组值的键：按 JSON 编码，值里本身带「 / 」的两组（「x / y」「z」和「x」「y / z」）不会并成一组。
+ * 给人看的写法另由 {@link groupLabel} 拼。
+ */
+function groupKey(values: readonly string[]): string {
+  return JSON.stringify(values);
+}
+
+/** 一组分组值给人看的写法：「广东 / 深圳」。 */
+function groupLabel(values: readonly string[]): string {
+  return values.join(" / ");
+}
+
 /** 按口径从来源重算，和交上来的结果表对比。 */
 export function recompute(input: {
   spec: RecomputeSpec;
@@ -171,9 +184,9 @@ export function recompute(input: {
       }
       amounts.push(amount);
     }
-    const key = spec.group_by
-      .map((column) => cell(row, at(source.header, column)))
-      .join(" / ");
+    const key = groupKey(
+      spec.group_by.map((column) => cell(row, at(source.header, column))),
+    );
     const tally = groups.get(key) ?? emptyTally(spec.sum.length);
     add(tally, amounts);
     groups.set(key, tally);
@@ -244,11 +257,13 @@ export function recompute(input: {
         compare(cell(row, first), row, overall);
         continue;
       }
-      const key = spec.group_by
-        .map((column) => cell(row, at(result.header, column)))
-        .join(" / ");
+      const values = spec.group_by.map((column) =>
+        cell(row, at(result.header, column)),
+      );
+      const key = groupKey(values);
+      const label = groupLabel(values);
       if (seen.has(key)) {
-        differences.push(`分组「${key}」出现了不止一次`);
+        differences.push(`分组「${label}」出现了不止一次`);
         continue;
       }
       seen.add(key);
@@ -256,14 +271,15 @@ export function recompute(input: {
       if (!tally) {
         // A group the source has no rows for is fine when the table says so: 0 and 0 笔.
         const claims: string[] = [];
-        compare(key, row, emptyTally(spec.sum.length), claims);
-        if (claims.length > 0) differences.push(`多出分组「${key}」`);
+        compare(label, row, emptyTally(spec.sum.length), claims);
+        if (claims.length > 0) differences.push(`多出分组「${label}」`);
         continue;
       }
-      compare(key, row, tally);
+      compare(label, row, tally);
     }
     for (const key of groups.keys())
-      if (!seen.has(key)) differences.push(`缺少分组「${key}」`);
+      if (!seen.has(key))
+        differences.push(`缺少分组「${groupLabel(JSON.parse(key))}」`);
   }
 
   if (differences.length === 0) return { result: "passed" };

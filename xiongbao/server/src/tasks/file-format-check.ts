@@ -61,6 +61,14 @@ export function parseDelimited(
   text: string,
   delimiter: "," | "\t",
 ): string[][] {
+  return scanDelimited(text, delimiter).rows;
+}
+
+/** {@link parseDelimited}，另外说出文件结尾时是不是还停在一个没收尾的引号里。 */
+function scanDelimited(
+  text: string,
+  delimiter: "," | "\t",
+): { rows: string[][]; unclosed: boolean } {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
@@ -91,7 +99,7 @@ export function parseDelimited(
   }
   while (rows.length > 0 && rows.at(-1)?.every((value) => value === ""))
     rows.pop();
-  return rows;
+  return { rows, unclosed: quoted };
 }
 
 /**
@@ -107,10 +115,14 @@ export function readTable(
     return {
       problem: `${path} 是乱码：既不是 UTF-8 也不是 GBK，用 UTF-8 重新保存再交`,
     };
-  const rows = parseDelimited(
+  const { rows, unclosed } = scanDelimited(
     decoded.text,
     extensionOf(path) === "tsv" ? "\t" : ",",
   );
+  if (unclosed)
+    return {
+      problem: `${path} 的引号没有配对：有一格以引号开头却没有收尾的引号`,
+    };
   const [first, ...data] = rows;
   if (!first) return { problem: `${path} 是空的` };
   const header = first.map((name) => name.trim());

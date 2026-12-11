@@ -83,6 +83,12 @@ describe("CSV and TSV", () => {
     expect(reason.endsWith("等 8 行")).toBe(true);
   });
 
+  test("a quote left open at the end is refused", () => {
+    expect(reasonOf("x.csv", 'name,amount\na,"130.50\n')).toBe(
+      "x.csv 的引号没有配对：有一格以引号开头却没有收尾的引号",
+    );
+  });
+
   test("header only is refused", () => {
     expect(reasonOf("x.csv", "省份,金额\n")).toContain("只有表头");
   });

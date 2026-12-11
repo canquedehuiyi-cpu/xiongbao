@@ -137,3 +137,22 @@ test("入库的草稿和 fail 样例是同一份", () => {
   );
   expect(readFileSync(join(sample("fail"), CSV_SUMMARY), "utf8")).toBe(draft);
 });
+
+test("交付清单把 workspace_file 的 ref 当作文件路径", () => {
+  const args = JSON.stringify({
+    items: [
+      {
+        kind: "workspace_file",
+        ref: CSV_SUMMARY,
+        recompute: { source: CSV_SOURCE, group_by: ["省份"], sum: ["金额"] },
+      },
+    ],
+  });
+  expect(deliveriesOf([], [{ name: "xiongbao__deliver_task", args }])).toEqual([
+    {
+      kind: "workspace_file",
+      path: CSV_SUMMARY,
+      recompute: { source: CSV_SOURCE, group_by: ["省份"], sum: ["金额"] },
+    },
+  ]);
+});
