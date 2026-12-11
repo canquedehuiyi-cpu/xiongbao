@@ -840,6 +840,24 @@ test("a command's approval preview hides a password given after a space and a Ba
   );
 });
 
+test("-u is only a user:password for a command that takes credentials: a sed script after -u stays in sight", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const preview = (command: string) =>
+    (approvalPreview({ command }) as { command: string }).command;
+  // `sed -u` is --unbuffered; the next argument is the script that rewrites the file.
+  expect(preview("sed -i -u 's:old:new:g' notes.txt")).toBe(
+    "sed -i -u 's:old:new:g' notes.txt",
+  );
+  expect(preview("sort -u a:b names.txt")).toBe("sort -u a:b names.txt");
+  // The commands that do take user:password after -u / --user are still masked.
+  expect(preview("curl --user admin:hunter2 https://api.example.com")).toBe(
+    "curl --user admin:[private value] https://api.example.com",
+  );
+  expect(preview("wget --user admin:hunter2 https://example.com/f")).toBe(
+    "wget --user admin:[private value] https://example.com/f",
+  );
+});
+
 test("masking a command's password stops at a shell operator, so what runs after it still shows", async () => {
   const { approvalPreview } = await import("../src/approvals/types");
   const preview = (command: string) =>

@@ -1049,7 +1049,12 @@ export function approvalPreview(args: unknown, depth = 0): unknown {
           inQuotes(masked),
         )
         .replace(
-          new RegExp(String.raw`(\s(?:-u|--user)\s+)(?!-)${SECRET}`, "gi"),
+          // Only curl and wget take user:password after -u / --user: `sed -u` and `sort -u` are flags,
+          // and what follows them is the script or the data the person is approving.
+          new RegExp(
+            String.raw`(\b(?:curl|wget)\b[^;&|\n]*?\s(?:-u|--user)\s+)(?!-)${SECRET}`,
+            "gi",
+          ),
           inQuotes(maskedUser),
         )
         .replace(
