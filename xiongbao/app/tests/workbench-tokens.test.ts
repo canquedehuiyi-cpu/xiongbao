@@ -26,8 +26,9 @@ function block(selector: RegExp): Record<string, string> {
   return tokens;
 }
 
-const light = block(/:root\s*\{([\s\S]*?)\n\}/);
-const dark = block(/\.dark\s*\{([\s\S]*?)\n\}/);
+// 工作台是默认皮肤：它的色板在 `:root:not([data-skin])` 里，共用的 `:root` / `.dark` 是经典的原外观。
+const light = block(/:root:not\(\[data-skin\]\)\s*\{([\s\S]*?)\n\}/);
+const dark = block(/:root:not\(\[data-skin\]\)\.dark\s*\{([\s\S]*?)\n\}/);
 
 type Oklch = { l: number; c: number; h: number; alpha: number };
 

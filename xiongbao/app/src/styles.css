@@ -32,6 +32,129 @@ html {
 :root {
   color-scheme: light;
   /*
+   * 熊宝's 京剧脸谱 in three colours: black, white and red (docs/design/ios-studio). Neutral greys
+   * carry structure, white (dark theme) or black (light theme) is the primary action and the main
+   * text, and red is a signal — the selected place, what needs attention, the brand, a few lines of
+   * light — never a fill behind white words (white on #fb5257 is 3.3:1).
+   *
+   * Light is the same system on paper: black primary, white cards, a deeper red that reads on white.
+   */
+  --background: oklch(0.97 0.001 286.4);
+  --foreground: oklch(0.179 0.004 286);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.179 0.004 286);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.179 0.004 286);
+  --primary: oklch(0.179 0.004 286);
+  --primary-foreground: oklch(1 0 0);
+  --secondary: oklch(0.935 0.003 286.3);
+  --secondary-foreground: oklch(0.179 0.004 286);
+  --muted: oklch(0.955 0.002 286.3);
+  --muted-foreground: oklch(0.487 0.006 286.2);
+  --faint: oklch(0.52 0.005 286.2);
+  --accent: oklch(0.935 0.003 286.3);
+  --accent-foreground: oklch(0.179 0.004 286);
+  --destructive: oklch(0.538 0.189 24.6);
+  --success: oklch(0.6 0.118 184.704);
+  --border: oklch(0.179 0.004 286 / 11%);
+  --input: oklch(0.179 0.004 286 / 15%);
+  --ring: oklch(0.538 0.189 24.6);
+  /* The signal red: selection marks, attention, the brand. As text it must still clear AA. */
+  --signal: oklch(0.538 0.189 24.6);
+  --signal-foreground: oklch(1 0 0);
+  --signal-ink: oklch(0.538 0.189 24.6);
+  --signal-soft: oklch(0.538 0.189 24.6 / 10%);
+  /* The system approval card's frame and tag: a blue the brand red never is, so it cannot be mistaken for an employee's card. */
+  --approval-accent: oklch(0.45 0.15 255);
+  --chart-1: oklch(0.538 0.189 24.6);
+  --chart-2: oklch(0.179 0.004 286);
+  --chart-3: oklch(0.487 0.006 286.2);
+  --chart-4: oklch(0.7 0.004 286);
+  --chart-5: oklch(0.85 0.003 286);
+  --radius: 0.75rem;
+  --sidebar: oklch(0.955 0.002 286.3);
+  --sidebar-foreground: oklch(0.179 0.004 286);
+  --sidebar-primary: oklch(0.179 0.004 286);
+  --sidebar-primary-foreground: oklch(1 0 0);
+  --sidebar-accent: oklch(1 0 0);
+  --sidebar-accent-foreground: oklch(0.179 0.004 286);
+  --sidebar-border: oklch(0.179 0.004 286 / 11%);
+  --sidebar-ring: oklch(0.538 0.189 24.6);
+  /* Matte, not glass: one soft light from the top right, and a faint sheen across each card. */
+  --app-backdrop:
+    radial-gradient(ellipse at 70% 0, oklch(1 0 0) 0, transparent 53%),
+    var(--background);
+  --card-sheen: linear-gradient(
+    155deg,
+    oklch(1 0 0 / 0%),
+    oklch(0.179 0.004 286 / 1.5%) 78%
+  );
+}
+
+.dark {
+  color-scheme: dark;
+  /* Measured from the reference (docs/design/ios-studio/theme.css): #0d0d0e canvas, #111112
+   * sidebar, #171718 graphite cards, #f6f6f6 text, #b3b3b5 secondary, #fb5257 red. */
+  --background: oklch(0.16 0.002 286.2);
+  --foreground: oklch(0.973 0 0);
+  --card: oklch(0.205 0.002 286.2);
+  --card-foreground: oklch(0.973 0 0);
+  --popover: oklch(0.24 0.002 286.3);
+  --popover-foreground: oklch(0.973 0 0);
+  --primary: oklch(0.967 0 0);
+  --primary-foreground: oklch(0.173 0 0);
+  --secondary: oklch(0.24 0.002 286.3);
+  --secondary-foreground: oklch(0.973 0 0);
+  --muted: oklch(0.218 0.002 286.2);
+  --muted-foreground: oklch(0.767 0.003 286.3);
+  --faint: oklch(0.674 0.003 286.3);
+  --accent: oklch(0.286 0.004 286.2);
+  --accent-foreground: oklch(0.973 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --success: oklch(0.704 0.14 182.503);
+  --border: oklch(1 0 0 / 9.5%);
+  --input: oklch(1 0 0 / 11%);
+  --ring: oklch(0.673 0.205 23);
+  --signal: oklch(0.673 0.205 23);
+  --signal-foreground: oklch(0.16 0.002 286.2);
+  --signal-ink: oklch(0.804 0.112 17.8);
+  --signal-soft: oklch(0.673 0.205 23 / 11%);
+  --approval-accent: oklch(0.78 0.11 255);
+  --chart-1: oklch(0.673 0.205 23);
+  --chart-2: oklch(0.967 0 0);
+  --chart-3: oklch(0.767 0.003 286.3);
+  --chart-4: oklch(0.55 0.003 286);
+  --chart-5: oklch(0.36 0.003 286);
+  --sidebar: oklch(0.178 0.002 286.2);
+  --sidebar-foreground: oklch(0.973 0 0);
+  --sidebar-primary: oklch(0.967 0 0);
+  --sidebar-primary-foreground: oklch(0.173 0 0);
+  --sidebar-accent: oklch(0.215 0.002 286.2);
+  --sidebar-accent-foreground: oklch(1 0 0);
+  --sidebar-border: oklch(1 0 0 / 9.5%);
+  --sidebar-ring: oklch(0.673 0.205 23);
+  --app-backdrop:
+    radial-gradient(
+      ellipse at 70% 0,
+      oklch(0.215 0.002 286.2) 0,
+      transparent 53%
+    ),
+    var(--background);
+  --card-sheen: linear-gradient(
+    155deg,
+    oklch(1 0 0 / 2%),
+    oklch(1 0 0 / 0%) 78%
+  );
+}
+
+/*
+ * 上面两块是共用色板，也就是「经典」皮肤的原外观（经典不覆盖任何样式）。默认皮肤（熊宝，没有
+ * `data-skin`）的「宣纸描金 / 玄墨鎏金」写在下面两块里，覆盖共用块的每个颜色令牌；鎏金令牌只有默认
+ * 皮肤有，别的皮肤上组件里的 `var(--gold, 原色)` 才会落到原色。tests/skin-palette-scope.test.ts 守着。
+ */
+:root:not([data-skin]) {
+  color-scheme: light;
+  /*
    * 熊宝「宣纸描金」浅色体系：取色自勇小熊 IP 设定稿的温润宣纸米白、沉墨正文、朱砂印泥红与细腻鎏金，
    * 对标国际一线生产力应用的克制层次。所有读字配对均满足 WCAG AA/AAA，且中性底色保持极低彩度（c < 0.01）。
    */
@@ -92,7 +215,7 @@ html {
   );
 }
 
-.dark {
+:root:not([data-skin]).dark {
   color-scheme: dark;
   /*
    * 熊宝「玄墨鎏金」深色体系：暖调玄墨黑底色 + 精密 1px 发丝边 + 细腻鎏金高光 + 朱砂信号红。
@@ -218,9 +341,9 @@ body {
   --color-signal-ink: var(--signal-ink);
   --color-signal-soft: var(--signal-soft);
   --color-approval-accent: var(--approval-accent);
-  --color-gold: var(--gold);
-  --color-gold-soft: var(--gold-soft);
-  --color-gold-line: var(--gold-line);
+  --color-gold: var(--gold, var(--muted-foreground));
+  --color-gold-soft: var(--gold-soft, transparent);
+  --color-gold-line: var(--gold-line, var(--border));
   --color-faint: var(--faint);
   --font-mono:
     ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
