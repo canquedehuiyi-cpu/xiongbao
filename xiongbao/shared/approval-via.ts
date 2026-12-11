@@ -13,7 +13,13 @@
  *
  * 一处声明，两边读：服务器（存库、微信回话）和浏览器（审批页）用同一份中文名。
  */
-export const APPROVAL_VIAS = ["web", "wechat", "slack", "teams"] as const;
+export const APPROVAL_VIAS = [
+  "web",
+  "wechat",
+  "slack",
+  "teams",
+  "feishu",
+] as const;
 export type ApprovalVia = (typeof APPROVAL_VIAS)[number];
 
 /** 每个渠道的中文叫法。 */
@@ -22,6 +28,7 @@ export const APPROVAL_VIA_NAMES: Record<ApprovalVia, string> = {
   wechat: "微信",
   slack: "Slack",
   teams: "Teams",
+  feishu: "飞书",
 };
 
 /** 说出来的渠道名：没记渠道（旧数据）或不认识的值退回「网页」。 */

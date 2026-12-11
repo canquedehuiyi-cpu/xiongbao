@@ -50,6 +50,13 @@
       "when": 1797003823353,
       "tag": "0006_token_budgets",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797017460770,
+      "tag": "0007_chat_apps_feishu",
+      "breakpoints": true
     }
   ]
 }

@@ -6,8 +6,8 @@ export type DeliveryScope = {
 };
 /** Chat platforms reached through the OpenTag pairing (Channels SDK front for Slack and Teams). */
 export type ChatTransport = "slack" | "teams";
-/** `wechat` 是微信 ClawBot：每个人自己扫码绑定，入站由长轮询器交给 `delivery/wechat/inbound.ts`。 */
-export type BindingTransport = ChatTransport | "sms" | "wechat";
+/** `wechat` 是微信 ClawBot；`feishu` 是飞书企业自建应用（路线图 T-11）。 */
+export type BindingTransport = ChatTransport | "sms" | "wechat" | "feishu";
 export type DeliveryBinding = DeliveryScope & {
   id: string;
   transport: BindingTransport;
@@ -102,13 +102,13 @@ export type TextTransport = {
     text: string;
     transport?: BindingTransport;
     sender?: DeliverySender;
-    /** 只有微信的发件箱出口要：这一行是谁的、什么种类、关于哪件事（审批或卡片），好开编号提示。 */
+    /** 人级 IM 发件箱出口（微信、飞书等）用来识别这一行是谁的、什么种类、关于哪件事（审批或卡片）。 */
     context?: {
       ownerUserId: string;
       kind: DeliveryKind;
       requestId: string | null;
     };
-  }): Promise<{ id: string; status: "queued" | "sent" }>;
+  }): Promise<{ id: string; status: "queued" | "sent"; note?: string }>;
 };
 export class DeliveryRefusedError extends Error {
   override name = "DeliveryRefusedError";

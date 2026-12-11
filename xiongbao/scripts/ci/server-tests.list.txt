@@ -451,6 +451,8 @@ tests/evidence-gate-required.test.ts
 tests/external-agents-schema.integration.test.ts
 tests/failure-handoff.test.ts
 tests/fastpath-gate.test.ts
+tests/feishu-channel.test.ts
+tests/feishu-store.integration.test.ts
 tests/file-evidence.test.ts
 tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts

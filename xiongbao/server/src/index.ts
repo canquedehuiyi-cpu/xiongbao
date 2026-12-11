@@ -311,6 +311,16 @@ import {
   modelTokenCalls,
   users,
 } from "./db/schema";
+import { createCardActionSigner } from "./delivery/cards";
+import { createFeishuClient } from "./delivery/feishu/client";
+import { feishuEnabled } from "./delivery/feishu/config";
+import {
+  createFeishuInbound,
+  type FeishuCardBuilder,
+} from "./delivery/feishu/inbound";
+import { createChatAppStore } from "./delivery/feishu/store";
+import { createFeishuTransport } from "./delivery/feishu/transport";
+import { createFeishuWsRunner } from "./delivery/feishu/ws";
 import { deliveryMessageId } from "./delivery/message-id";
 import { createDeliveryRouter, DELIVERY_WORK_KINDS } from "./delivery/router";
 import { configuredDeliveryProviders } from "./delivery/routes";
@@ -4677,6 +4687,11 @@ await startupLifecycle.run(async (startup) => {
     credentials: credentialStore,
     keyEncryptionKey: config.keyEncryptionKey,
   });
+  const feishuOn = feishuEnabled(process.env.FEISHU_ENABLED);
+  const feishuStore = createChatAppStore(database);
+  const feishuClient = createFeishuClient();
+  const feishuCardSigner = createCardActionSigner(config.keyEncryptionKey);
+  let feishuCardBuilder: FeishuCardBuilder | undefined;
   const deliveryProviders = {
     ...configuredDeliveryProviders(
       config.publicUrl ??
@@ -4689,6 +4704,26 @@ await startupLifecycle.run(async (startup) => {
             wechat: wechatStore,
             send: wechatSend,
             prompts: () => wechatPromptOpeners,
+          }),
+        }
+      : {}),
+    ...(feishuOn
+      ? {
+          feishu: createFeishuTransport({
+            store: feishuStore,
+            resolveSecret: async (connection) => {
+              const secret = await feishuStore.readConnectionSecret(
+                connection,
+                credentialStore,
+                config.keyEncryptionKey,
+              );
+              return secret
+                ? { appId: connection.appId, appSecret: secret.appSecret }
+                : null;
+            },
+            client: feishuClient,
+            cards: () => feishuCardBuilder,
+            appUrl: config.appUrl ?? config.publicUrl ?? null,
           }),
         }
       : {}),
@@ -5639,6 +5674,102 @@ await startupLifecycle.run(async (startup) => {
       },
     );
   }
+  let feishuInbound: ReturnType<typeof createFeishuInbound> | undefined;
+  let feishuWsRunner: ReturnType<typeof createFeishuWsRunner> | undefined;
+  if (feishuOn) {
+    feishuInbound = createFeishuInbound({
+      database,
+      store: feishuStore,
+      resolveSecret: async (connection) => {
+        const secret = await feishuStore.readConnectionSecret(
+          connection,
+          credentialStore,
+          config.keyEncryptionKey,
+        );
+        return secret
+          ? { appId: connection.appId, appSecret: secret.appSecret }
+          : null;
+      },
+      client: feishuClient,
+      signer: feishuCardSigner,
+      deliveries: deliveryStore,
+      router: deliveryRouter,
+      channels: channelStore,
+      bots: agentProfileStore,
+      actorFor,
+      scopeFor: deliveryScopeFor,
+      approvals: approvalService,
+      delivery: deliveryLoop,
+      turns: cardTurns,
+      rounds: nudgeRuns,
+      timeZone: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).timeZone,
+      endOfDay: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).end,
+      appUrl: config.appUrl ?? config.publicUrl ?? null,
+    });
+    feishuCardBuilder = feishuInbound.cards;
+    const activeInbound = feishuInbound;
+    feishuWsRunner = createFeishuWsRunner({
+      client: feishuClient,
+      resolveCredentials: async () => {
+        const conn = await feishuStore.getConnection("feishu");
+        if (!conn || conn.status === "disabled" || conn.receiveMode !== "ws") {
+          return null;
+        }
+        const secret = await feishuStore.readConnectionSecret(
+          conn,
+          credentialStore,
+          config.keyEncryptionKey,
+        );
+        return secret
+          ? { appId: conn.appId, appSecret: secret.appSecret }
+          : null;
+      },
+      onEvent: async ({ payload }) => {
+        const header =
+          payload.header &&
+          typeof payload.header === "object" &&
+          !Array.isArray(payload.header)
+            ? (payload.header as Record<string, unknown>)
+            : undefined;
+        const eventType =
+          typeof header?.event_type === "string" ? header.event_type : "";
+        if (
+          eventType === "card.action.trigger" ||
+          (payload.action && typeof payload.action === "object")
+        ) {
+          const responseData = await activeInbound.handleCardAction(payload);
+          return { code: 200, responseData };
+        }
+        if (eventType === "im.message.receive_v1") {
+          await activeInbound.handleMessageEvent(payload);
+        }
+        return { code: 200 };
+      },
+    });
+    const activeWs = feishuWsRunner;
+    startup.acquireSync(
+      () => {
+        void feishuStore
+          .getConnection("feishu")
+          .then((conn) => {
+            if (
+              conn &&
+              conn.status !== "disabled" &&
+              conn.receiveMode === "ws"
+            ) {
+              activeWs.start();
+            }
+          })
+          .catch(() => {});
+        return activeWs;
+      },
+      async (runner) => {
+        await runner.stop();
+      },
+    );
+  }
   const coworkerName = async (tenantId: string, agentId: string) =>
     (await agentProfileStore.get(await actorFor(tenantId), agentId))?.name ??
     null;
@@ -6368,6 +6499,43 @@ await startupLifecycle.run(async (startup) => {
           twilio: deliveryProviders.sms,
           pushProjectId: deliveryProviders.pushProjectId,
           ...(wechatBind ? { wechat: wechatBind } : {}),
+          feishu: feishuOn,
+        },
+        feishu: {
+          authenticated: {
+            enabled: feishuOn,
+            store: feishuStore,
+            credentials: credentialStore,
+            encryptionKey: config.keyEncryptionKey,
+            client: feishuClient,
+            deliveries: deliveryStore,
+            onConnectionChanged: (mode) => {
+              if (!feishuWsRunner) return;
+              if (mode === "ws") feishuWsRunner.reconnectNow();
+              else void feishuWsRunner.stop();
+            },
+          },
+          webhooks: {
+            enabled: feishuOn,
+            store: feishuStore,
+            resolveSecret: async () => {
+              const conn = await feishuStore.getConnection("feishu");
+              if (!conn) return null;
+              return feishuStore.readConnectionSecret(
+                conn,
+                credentialStore,
+                config.keyEncryptionKey,
+              );
+            },
+            onMessage: async (payload) => {
+              if (feishuInbound)
+                await feishuInbound.handleMessageEvent(payload);
+            },
+            onCardAction: async (payload) =>
+              feishuInbound
+                ? feishuInbound.handleCardAction(payload)
+                : { toast: { type: "error", content: "飞书通道未启用。" } },
+          },
         },
         webhooks: {
           store: deliveryStore,

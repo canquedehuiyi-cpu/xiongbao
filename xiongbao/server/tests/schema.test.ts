@@ -74,6 +74,7 @@ describe("XiongBao database schema", () => {
       "mcp_oauth_client",
       "mcp_user_token",
       "chat",
+      "chat_app",
     ]);
   });
 
