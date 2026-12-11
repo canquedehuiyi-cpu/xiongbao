@@ -6,15 +6,17 @@
 - **审计原则**：所有结论均基于源码直读、云端本地实测构建与测试、公开 GHCR 发布镜像实机拉起验证，以及 GitHub Actions 实时流水线与同模型对标评测产物；未实测项均明确标出。
 - **适用对象**：本报告已获项目负责人确认，提交至仓库供服务本项目的 **Claude Code** 与 **Codex** 独立复核、验证并按优先级认领整改。
 
+- **修订记录（2026-12-11 复核修订）**：吸纳 Codex 复核意见，修正三轮调研评测的精确 `head_sha`（均为 `b1023f2`，早于 PR `#70` 合入），并区分 `third-party-notices.json`（已在 `about.tsx` 懒加载）与首屏入口产物；同时标注 PR `#73`（自动任务专属对话）与 PR `#76`（文档版本同步、CI 防漂移与 Helm 默认单副本）已于同日合入 `main`。
+
 ---
 
 ## 一、核心结论摘要（Executive Summary）
 
 | 审计维度 | 综合评级 | 一句话定性 |
 | --- | :---: | --- |
-| **工程完整性** | **A-（高完成度，局部债重）** | 139 万行代码、测试/生产比 1.25×、46 项 CI 全绿、安全与 RLS 架构极其扎实；但存在**公开 Quick Start 断链（404 / manifest unknown）**、单体巨型文件（单文件最高 13,886 行）、前端主包膨胀（3.32 MB）与 12 个未入 CI 的历史 Python harness 残留。 |
-| **产品实用性** | **B+（骨架完备，临门一脚有阻塞）** | 单容器 25 秒冷启、490 MiB 闲置内存、29 名内置中文员工、完整审批/审计/RLS/WakerFlow/设备端/项目说明书体系已可用；但**新用户按 README 无法启动**、设备端安装包在新仓库缺失、单容器默认无搜索/渲染、43.1% 技能包受阻或降级、多副本与国内主流 IM（飞书/企微/钉钉）尚未打通。 |
-| **对比 Codex 能力** | **办公与治理领先，长链路稳定性与大型工程编码仍落后** | 同模型（`deepseek-v4-flash`）下，短办公/单文件改代码/Office 交付/计划可见/交付卡片/安全治理/重复任务自学习均已持平或领先 Codex；长调研接入 SearXNG + Crawl4AI 后最好样本已反超 Codex（498k vs 617k token），但**方差极大（6.6×）、缓存命中率低 6–11 个百分点、子代理几乎未稳定生效**，且现有代码题夹具仅 1–5 个微文件，尚不足以证明大型代码库工程能力已追平 Codex。 |
+| **工程完整性** | **A-（高完成度，局部债重）** | 139 万行代码、测试/生产比 1.25×、46 项 CI 全绿、安全与 RLS 架构极其扎实；审计基线 `d101735` 存在**公开 Quick Start 断链（404 / manifest unknown，PR `#76` 已修复文档与 Helm 默认值，设备端新仓发布仍待补）**、单体巨型文件（单文件最高 13,886 行）、前端主包膨胀（3.32 MB）与 12 个未入 CI 的历史 Python harness 残留。 |
+| **产品实用性** | **B+（骨架完备，临门一脚有阻塞）** | 单容器 25 秒冷启、490 MiB 闲置内存、29 名内置中文员工、完整审批/审计/RLS/WakerFlow/设备端/项目说明书体系已可用；但设备端安装包在新仓库缺失、单容器默认无搜索/渲染、43.1% 技能包受阻或降级、多副本与国内主流 IM（飞书/企微/钉钉）尚未打通。 |
+| **对比 Codex 能力** | **办公与治理领先，长链路稳定性与大型工程编码仍落后** | 同模型（`deepseek-v4-flash`）下，短办公/单文件改代码/Office 交付/计划可见/交付卡片/安全治理/重复任务自学习均已持平或领先 Codex；在同提交 `b1023f2`（PR `#70` 合入前）的三次调研实测中最好样本已反超 Codex（498k vs 617k token），但**同版本方差达 6.6×（PR `#70` 后的收益与稳定度仍需在含 `#70` 的固定提交复测）、缓存命中率低 6–11 个百分点、子代理几乎未稳定生效**，且现有代码题夹具仅 1–5 个微文件，尚不足以证明大型代码库工程能力已追平 Codex。 |
 
 > [!CAUTION]
 > **立即可复现的 3 项 P0 级落地阻塞（实测已证）**
@@ -36,7 +38,7 @@
 | Workspace 类型检查 | 6 个 workspace：`shared` / `toolkit` / `worker` / `runner` / `server` / `app`（Bun 1.4.4） | **6/6 通过**（0 错误） | **发现内存瓶颈**：`server` 与 `app` 均超过 Node 默认 2 GB V8 堆限制（`server` 在 2,041 MB OOM；`app` 峰值 ~2.7 GB），需设 `NODE_OPTIONS=--max-old-space-size=4096` |
 | 服务端测试类型检查 | `bun run typecheck:tests`（`server/tsconfig.tests.json`） | **通过**（0 已知/新增错误） | [typecheck-baseline.txt](../../xiongbao/server/tests/typecheck-baseline.txt) 已清零债务，但检查峰值内存达 **~3.4 GB** |
 | Biome 静态检查 | `bunx biome lint --error-on-warnings --diagnostic-level=warn .` | **0 代码错误 / 1 警告**（4,360 文件） | **发现配置缺口**：`generate:app-config` 生成的 `app/src/lib/generated/third-party-notices.json`（1.8 MiB）未加入 [biome.json](../../xiongbao/biome.json#L4-L15) 忽略列表，超 1.0 MiB 上限触发警告（CI 仅因在 `typecheck` 前跑 lint 而未暴露） |
-| 生产构建 | `app`（Vite 7.3.6）、`worker`、`runner` | **通过**（`app` 1m 21s） | **发现严重包体积问题**：入口 chunk `index-*.js` 达 **3,316.77 kB（gzip 985.38 kB）**，`third-party-notices` 占 **1,899.42 kB**，且所有 Shiki 语法高亮语言 chunk 均被**重复打包两份**（如 `cpp` 626 kB + 785 kB、`emacs-lisp` 780 kB + 790 kB、`typescript` 181 kB × 2） |
+| 生产构建 | `app`（Vite 7.3.6）、`worker`、`runner` | **通过**（`app` 1m 21s） | **发现显著包体积与重复打包问题**：主入口 chunk `index-*.js` 达 **3,316.77 kB（gzip 985.38 kB）**；所有 Shiki 语法高亮语言 chunk 均被**重复打包两份**（如 `cpp` 626 kB + 785 kB、`emacs-lisp` 780 kB + 790 kB、`typescript` 181 kB × 2）。注：`third-party-notices` 静态产物虽占 **1,899.42 kB**，但源码 [about.tsx](../../xiongbao/app/src/routes/_authed/settings/about.tsx#L51-L82) 已采用动态按需加载，不计入首屏入口包 |
 
 ### 2.2 自动化测试套件实测（云端本地 + GitHub Actions）
 
@@ -92,7 +94,7 @@
 | **P1** | 单体巨型文件（可维护性） | [server/src/plugins/store.ts](../../xiongbao/server/src/plugins/store.ts)（**13,886 行**）、[server/src/index.ts](../../xiongbao/server/src/index.ts)（**7,091 行**）、[server/src/plugins/routes.ts](../../xiongbao/server/src/plugins/routes.ts)（**5,802 行**）、`composio-adapter.ts`（5,109 行）、[copilot.ts](../../xiongbao/server/src/copilot.ts)（4,778 行）、`computer/gateway.ts`（4,645 行）、`channels/group.ts`（3,419 行）、`chat-transcript.tsx`（3,084 行）、`tenant-package.ts`（3,026 行） | `tsc` 内存超 2–3.4 GB；AI 编码代理（Claude Code / Codex）与人类开发者修改冲突率高、上下文消耗大 |
 | **P1** | 工具链与版本漂移 | `package.json`（`bun@1.4.3`）、[Dockerfile](../../xiongbao/Dockerfile#L21)（`oven/bun:1.4.3`）与 [ci.yml](../../.github/workflows/ci.yml#L51)（`bun 1.4.4`）不一致；[charts/xiongbao/Chart.yaml](../../xiongbao/charts/xiongbao/Chart.yaml) 仍停在 `version: 0.2.0` / `appVersion: "1.0.0"`；`biome.json` 未排除 `third-party-notices.json`；`typecheck` 脚本未配置 Node 堆内存 | 本地与 CI 环境易出现隐性差异与 OOM 失败 |
 | **P1** | 死代码与未闭环子项目 | 仓库保留 12 个未入 CI 的 Python `agent-*` 示例目录（`agent-adk`、`agent-ag2`、`agent-agno`、`agent-crewai`、`agent-langroid`、`agent-llamaindex`、`agent-microsoft`、`agent-pydantic-ai`、`agent-strands`、`agent-antigravity`、`agent-langgraph-agui`、`agent-claude-sdk`）及 `spire/`；[mobile/](../../xiongbao/mobile/app/index.tsx) 仅跑 `typecheck`、仅 1 个单测、全英文未本地化、无发布流水线；`knowledge.yaml` 的云盘声明被校验但无消费者（[architecture.md](../../xiongbao/docs/architecture.md#L378)） | 仓库噪音大、误导维护者与用户预期 |
-| **P1** | 前端包体积与重复打包 | Vite 生产构建主入口 **3.32 MB（985 KB gzip）**，`third-party-notices` 1.90 MB，`lucide-react` 564 KB，所有 Shiki 语言文法 chunk 重复产出两份 | 首屏加载慢（尤其中小带宽与移动端） |
+| **P1** | 前端包体积与重复打包 | Vite 生产构建主入口 `index-*.js` 达 **3.32 MB（985 KB gzip）**，`lucide-react` 564 KB，所有 Shiki 语言文法 chunk 重复产出两份（注：`third-party-notices` 1.90 MB 已在 [about.tsx](../../xiongbao/app/src/routes/_authed/settings/about.tsx#L51-L82) 动态懒加载，属静态产物而非首屏入口加载；优化时应以 `index.html` 与构建清单的实际首屏依赖为准） | 首屏入口包偏重且静态产物体积与构建耗时放大 |
 | **P2** | 技能与连接器合规/可用率 | [examples/xiongbao/tool-ref-audit.md](../../xiongbao/examples/xiongbao/tool-ref-audit.md#L11) 显示 109 条内置技能中仅 62 条 `full`（56.9%），11 条 `degraded`（缺 `assets/`/`references/`）、**36 条 `blocked`（33.0%）**；[capability-lock.yaml](../../xiongbao/capability-lock.yaml#L35-L45) 中 532 条市场条目含 `license: "unspecified", redistributable: false`；`agent-computer` 预装的 Claude Code 为 Anthropic 专有许可（[spec §8.2](../specs/2026-11-19-external-coding-employees-model-proxy.md#L183)） | 商用/公开再分发前存在版权合规风险，近半技能开箱不可跑或降级 |
 | **P2** | 术语与文案零星残留 | [automations/waker-executor.ts](../../xiongbao/server/src/automations/waker-executor.ts#L43) 仍输出已停用术语 `"这位 Waker 已暂停..."`（违反 [CONTEXT.md](../../CONTEXT.md#L9)） | 界面/回执口径不统一 |
 
@@ -109,16 +111,16 @@
 
 ### 4.2 影响真实生产实用性的 8 大瓶颈（含与在途 PR #72/#73/#74 的交叉核对）
 
-| # | 实用性瓶颈 | 代码/实测证据 | 当前修复状态（截至 `d101735`） |
+| # | 实用性瓶颈 | 代码/实测证据 | 修复状态（审计基线 `d101735` / 修订日追踪） |
 | :---: | --- | --- | --- |
-| 1 | **开箱即用体验断裂（文档 + 设备端缺失）** | `README.md` / `deployment-xiongbao.md` 标签 404；新仓库无设备端安装包；设备端目前为未签名内测版（Windows SmartScreen 拦截、无自动更新器） | PR #72 已列入文档项；**设备端补发版与签名尚无 PR** |
+| 1 | **开箱即用体验断裂（文档 + 设备端缺失）** | `README.md` / `deployment-xiongbao.md` 标签 404；新仓库无设备端安装包；设备端目前为未签名内测版（Windows SmartScreen 拦截、无自动更新器） | **PR #76 已合入修复文档版本与 CI 防漂移**；**新仓库设备端补发版与签名仍未落地** |
 | 2 | **单容器默认无搜索与 JS 渲染，调研成本暴涨** | 单容器默认不带 SearXNG / Crawl4AI，员工被迫 `curl` + 手写 Python 拆 HTML，2026-12-08 调研中位涨至 183 万 token；Compose 虽已补齐，但 Crawl4AI 镜像达数 GB 且需手动 `--profile crawl` + 令牌 | 已补单容器文档（PR #65）与镜像同步（PR #64），但单容器默认仍“开箱无搜索” |
-| 3 | **自动任务结果窜入手动单聊** | `waker-executor.ts` 使用 `channels.direct()` 与手动对话共享线程，定时触发会打断/污染手动调研 | **PR #73 已在途修复**（迁移 `0005_automation_channel`，每个自动任务独立专属对话） |
+| 3 | **自动任务结果窜入手动单聊** | `waker-executor.ts` 使用 `channels.direct()` 与手动对话共享线程，定时触发会打断/污染手动调研 | **PR #73 已合入 `main`（`fe9c079`）**（迁移 `0005_automation_channel`，每个自动任务独立专属对话） |
 | 4 | **命令审批在决定前不可见具体命令** | 对话卡片仅显示「执行命令（在 workspace 中）」，列表页吐原始 JSON | **PR #74 已在途修复**（统一展示脱敏命令/工作目录/超时并补全密码脱敏） |
 | 5 | **交付文件仅做存在/非空校验，缺结构化内容门禁** | [file-evidence.ts](../../xiongbao/server/src/tasks/file-evidence.ts#L74-L83) 仅 `statFile` 检查非 0 字节，损坏的 CSV/XLSX/DOCX/乱码或空壳文件可直接过门；设备模式下 `statFile` 不可达直接标 `unverified` 放行 | PR #72 已列入 P0/P1 方案，**尚未实现** |
 | 6 | **自动任务表单名称与指令耦合** | [automation-form.tsx](../../xiongbao/app/src/components/automations/automation-form.tsx#L88-L139) 仅一个 `name` 输入框承载名称与执行指令，长指令易截断、列表可读性差 | PR #72 已列入，**尚未实现** |
 | 7 | **国内团队 IM 通道严重不足 & 移动端未成型** | 虽有微信 ClawBot（iLink），但其仅支持私聊、无按钮卡片、11–24h 主动推送窗、且实测京东云连不上 `ilinkai.weixin.qq.com`（[im-channels.md](../specs/2026-11-16-im-channels.md#L47-L53)）；飞书、企业微信、钉钉均未接入原生投递层；`mobile/` 仍为英文壳 | 未开工 |
-| 8 | **多副本高可用与水平扩展受阻** | Helm Chart 默认 `replicaCount: 2`，但 [delivery-checker.ts](../../xiongbao/server/src/tasks/delivery-checker.ts#L71-L79)、线程运行态/停止按钮、模型代理限流/撤销均为单进程内存态；单容器镜像达 5.32 GB，且国内部署需手工同步 JCR 镜像 | **PR #72 未覆盖此架构风险**，需单独建单 |
+| 8 | **多副本高可用与水平扩展受阻** | Helm Chart 默认 `replicaCount: 2`，但 [delivery-checker.ts](../../xiongbao/server/src/tasks/delivery-checker.ts#L71-L79)、线程运行态/停止按钮、模型代理限流/撤销均为单进程内存态；单容器镜像达 5.32 GB，且国内部署需手工同步 JCR 镜像 | **PR #76 已将 Helm 默认 `replicaCount` 改为 `1`**；真多副本所需的 PG 租约迁移仍待中期实现 |
 
 ---
 
@@ -145,21 +147,23 @@
 | 重复踩坑 `repeat-pitfall` | 首遍重，**第二遍降 70%–80% token** | 无跨轮自学习 | 首遍 1.92× / 二遍熊宝独有优势 | 熊宝自学习显著有效 |
 | **长调研 `research`** | 基线 1,995k / 335s | **457k / 111s** | **4.37×（最大短板）** | 见下方 2026-12-11 接入联网服务后最新实测 |
 
-#### B. 2026-12-11 今日 `main` 实时复测（接入 SearXNG + Crawl4AI + PR #68/#69/#70 后，3 次真实运行）
+#### B. 2026-12-11 同提交实时复测（`head_sha = b1023f2`，接入 SearXNG + Crawl4AI + PR #68/#69 后、**早于 PR #70 合入**，3 次同提交运行）
 
-直接取自 GitHub Actions `model-e2e.yml` 今日产物（[48709002947](https://github.com/canquedehuiyi-cpu/xiongbao/actions/runs/48709002947)、[48710006184](https://github.com/canquedehuiyi-cpu/xiongbao/actions/runs/48710006184)、[48711287171](https://github.com/canquedehuiyi-cpu/xiongbao/actions/runs/48711287171)）：
+直接取自 GitHub Actions `model-e2e.yml` 今日产物（[48709002947](https://github.com/canquedehuiyi-cpu/xiongbao/actions/runs/48709002947) `03:52Z`、[48710006184](https://github.com/canquedehuiyi-cpu/xiongbao/actions/runs/48710006184) `04:00Z`、[48711287171](https://github.com/canquedehuiyi-cpu/xiongbao/actions/runs/48711287171) `04:10Z`；三次均运行在 `b1023f2`，而 PR `#70` 合入提交 `f911f68` 发生在 `05:06Z`）：
 
-| 运行 Run ID | 熊宝（单聊）Token / 墙钟 / 步数 | 熊宝缓存命中 / 子代理 | Codex Token / 墙钟 / 动作数 | Codex 缓存命中 | 对比分析 |
+| 运行 Run ID（`head_sha`） | 熊宝（单聊）Token / 墙钟 / 步数 | 熊宝缓存命中 / 子代理 | Codex Token / 墙钟 / 动作数 | Codex 缓存命中 | 对比分析 |
 | --- | :---: | :---: | :---: | :---: | --- |
-| `48709002947` | 1,990k / 214s / 67 步（99 工具） | 87% / 0 个（计划未全完成、无提示停下=是） | **636k / 89s / 33 动作** | **93%** | 熊宝 3.13× token、2.40× 耗时 |
-| `48710006184` | 3,294k / 372s / 93 步（120 工具） | 85% / 1 个（自动续跑=是） | **1,709k / 183s / 66 动作** | **96%** | 熊宝 1.93× token、2.03× 耗时（派了子代理反而最贵） |
-| `48711287171`（PR #70 后） | **498k / 64s / 16 步（34 工具，2.1/步）** | 87% / 0 个（计划全完成） | 617k / 61s / 25 动作 | **91%** | **熊宝 token 反超 Codex（-19%）**，墙钟基本持平！ |
+| `48709002947`（`b1023f2`） | 1,990k / 214s / 67 步（99 工具） | 87% / 0 个（计划未全完成、无提示停下=是） | **636k / 89s / 33 动作** | **93%** | 熊宝 3.13× token、2.40× 耗时 |
+| `48710006184`（`b1023f2`） | 3,294k / 372s / 93 步（120 工具） | 85% / 1 个（自动续跑=是） | **1,709k / 183s / 66 动作** | **96%** | 熊宝 1.93× token、2.03× 耗时（派了子代理反而最贵） |
+| `48711287171`（`b1023f2`） | **498k / 64s / 16 步（34 工具，2.1/步）** | 87% / 0 个（计划全完成） | 617k / 61s / 25 动作 | **91%** | 同提交最优单次样本反超 Codex（-19% token），但与同提交另两次相差 4×–6.6× |
+
+> 注：以上三次样本揭示的是 **`b1023f2` 同提交 6.6× 的高方差**；PR `#70`（`f911f68`）及当前 `main` 的真实收益与收敛稳定性，仍需在包含 `f911f68` 的固定提交上做多次重复运行后方可定论。
 
 ### 5.2 全维度能力矩阵：熊宝内置员工 vs OpenAI Codex
 
 | 能力维度 | 熊宝内置员工（当前 `main`） | OpenAI Codex（CLI / Cloud） | 差距定性 |
 | --- | --- | --- | --- |
-| **1. 核心 Agent 循环与收敛稳定性** | 40 步 + 自动续 1 轮（共 80 步）+ 50%/75% 检查点 + 收口（`wrap-up.ts`）+ 重复检查提醒 + 问完就停。规则补丁密集，长调研方差仍高达 **6.6×**（498k–3,294k），偶发 93 步 | 简洁精干的 Responses 原生循环，长任务收敛稳（方差 2.8×），很少无故打转或触顶 | **熊宝落后（稳定性与简洁度）** |
+| **1. 核心 Agent 循环与收敛稳定性** | 40 步 + 自动续 1 轮（共 80 步）+ 50%/75% 检查点 + 收口（`wrap-up.ts`）+ 重复检查提醒 + 问完就停。规则补丁密集，`b1023f2` 同提交长调研方差高达 **6.6×**（498k–3,294k），偶发 93 步；PR `#70` 合入后的稳定性尚待含 `f911f68` 的固定提交多次复测 | 简洁精干的 Responses 原生循环，长任务收敛稳（同三次对照方差 2.8×），很少无故打转或触顶 | **熊宝落后（稳定性与简洁度）** |
 | **2. Prompt 体积与 KV-Cache 命中率** | 首步仍发 **16,725 字符**（系统提示 9,462 + 工具定义 7,172）；中段 `turn-folding`、`search_tools` 动态增删工具与 `wrap-up` 改写前缀，缓存命中仅 **85%–87%** | 极简系统提示 + 固定少量核心工具，前缀几乎不变，同模型缓存命中 **91%–96%**（实际按缓存折价后成本差距更大） | **熊宝落后（架构性成本劣势）** |
 | **3. 基础动手工具链（文件/检索/Shell）** | 已补齐 `computer_edit_file`、`computer_grep`、`computer_glob`、按行段读、`timeoutMs`、`AGENTS.md`/`CLAUDE.md` 自动加载、25 分钟后台长跑 | 原生 `apply_patch`（多文件原子补丁）、高速交互式 PTY shell、原生 grep/find | **基本追平**（缺多文件原子 `apply_patch` 与持久化交互 PTY 会话） |
 | **4. 复杂软件工程与大仓重构能力** | 仅在 1–5 文件微型夹具测过；代码层面自己引入了 [heavy-task.ts](../../xiongbao/server/src/agents/heavy-task.ts)（≥10 文件/大重构时建议切难模型子代理或转交 Codex/Claude Code） | 专精大仓多文件重构、深度 Git/PR 审查、长链路编译-测试-修复闭环（SWE-bench 级） | **熊宝明显落后**（且评测集尚未覆盖真实大仓难度） |
@@ -214,17 +218,17 @@ sed -n '74,84p' xiongbao/server/src/tasks/file-evidence.ts
 rg -n "这位 Waker" xiongbao/server/src/automations/waker-executor.ts
 ```
 
-### 6.2 推荐的分阶段修复与升级路线（避免与 PR #72 / #73 / #74 冲突）
+### 6.2 推荐的分阶段修复与升级路线（避免与 PR #72 / #73 / #74 / #76 冲突）
 
-> 注：PR #73（自动任务专属对话）与 PR #74（命令审批可读与脱敏）已在途，以下优先级已扣除两者。
+> 注：PR `#73`（自动任务专属对话，`fe9c079`）与 PR `#76`（文档版本同步、CI 防漂移与 Helm 默认单副本，`027fff8`）已于 2026-12-11 合入 `main`；PR `#74`（命令审批可读与脱敏）在途；详细 90 天排期见 PR `#77`。
 
 | 优先级 | 任务项 | 建议承接方 | 验收标准（DoD） |
 | :---: | --- | :---: | --- |
-| **P0-1** | **修复全仓 Quick Start 版本漂移并补发设备端 Release** | Claude Code / 运维 | `README.md`、`deployment-xiongbao.md`、`delivery.env.example`、`Chart.yaml` 同步至最新稳定版；CI 增设检查禁止 README 引用仓库不存在的 tag；在新仓库发布最新 `device-v*` 资产（含 `SHA256SUMS`） |
-| **P0-2** | **消除 Helm Chart 多副本陷阱** | Codex / Claude Code | 短期将 `charts/xiongbao/values.yaml` 默认 `replicaCount` 改为 `1` 并在 Chart 注释/校验中明示多副本限制；中期将 `threadRunning` 与停止信号迁移到 PostgreSQL 租约表实现真多副本安全 |
+| **P0-1** | **修复全仓 Quick Start 版本漂移并补发设备端 Release** | Claude Code / 运维 | **文档同步与 CI 防漂移（`release-refs.mjs`）已由 PR `#76` 合入**；剩余需在新仓库补发最新 `device-v*` 资产（含 `SHA256SUMS`）并消除旧仓库 Release 依赖 |
+| **P0-2** | **消除 Helm Chart 多副本陷阱** | Codex / Claude Code | **短期 Helm `replicaCount: 1` 已由 PR `#76` 合入**；中期需将 `threadRunning` 与停止信号迁移到 PostgreSQL 租约表实现真多副本安全 |
 | **P0-3** | **结构化交付文件门禁（对齐 PR #72 第二节）** | Claude Code | `file-evidence.ts` / `evidence-gate.ts` 对 `.csv`/`.json`/`.xlsx`/`.docx`/`.pptx` 增加最小结构完整性校验（解析成功、非乱码、非空表），失败给出可修正的中文退回提示 |
-| **P1-1** | **提升 Agent 缓存命中率与压低长任务尾延迟（对标 Codex 核心差距）** | Codex | ① 修复工具执行时间戳埋点（消除报告中 `工具: —`）；② 优化 `turn-folding` 与 `search_tools` 前缀稳定性，将深调研缓存命中从 85%–87% 提升至 ≥92%；③ 对 `repeated-checks.ts` 增加“对同一文件重复小窗口 `sed`/`awk` 翻看”检测，压低 93 步/3M token 长尾 |
-| **P1-2** | **前端包体积治理与 Biome 配置修复** | Claude Code | ① `biome.json` 排除 `app/src/lib/generated/third-party-notices.json`；② 查明并消除 Shiki 重复打包（预期减包 >10 MB 静态产物）、将 `third-party-notices` 改为异步按需加载、将主入口 chunk 从 3.32 MB 压降至 <1.2 MB |
+| **P1-1** | **提升 Agent 缓存命中率与压低长任务尾延迟（对标 Codex 核心差距）** | Codex | ① 修复工具执行时间戳埋点（消除报告中 `工具: —`）；② 优化 `turn-folding` 与 `search_tools` 前缀稳定性，将深调研缓存命中从 85%–87% 提升至 ≥92%；③ 对 `repeated-checks.ts` 增加“对同一文件重复小窗口 `sed`/`awk` 翻看”检测，并在含 PR `#70` 的固定提交上做多次复测验证方差收敛 |
+| **P1-2** | **前端包体积治理与 Biome 配置修复** | Claude Code | ① `biome.json` 排除 `app/src/lib/generated/third-party-notices.json`；② 查明并消除 Shiki 重复打包（预期减包 >10 MB 静态产物），聚焦压缩真实首屏入口 `index-*.js`（当前 3.32 MB / 985 KB gzip）并以构建清单与 `index.html` 实测为准（注：`third-party-notices` 已在 `about.tsx` 懒加载，无需重复改造） |
 | **P1-3** | **扩充对标评测难题集（补齐大仓代码与多轮复杂任务）** | Codex | 在 `scripts/e2e/employee-eval/` 增加 2–3 道中型真实工程题（20+ 文件跨模块重构、多依赖构建排障、PR #72 的合成订单 CSV 追改题），在同模型下重跑熊宝 vs Codex 基线 |
 | **P1-4** | **自动任务表单分离“名称”与“指令” + 残留术语清理** | Claude Code | `automation-form.tsx` 拆分短名称与执行指令；清理 `waker-executor.ts` 中「这位 Waker」残留文案 |
 | **P2-1** | **巨型文件渐进拆分与仓库瘦身** | Codex / Claude Code | 制定拆分计划逐步拆解 `plugins/store.ts`（13.9k 行）、`index.ts`（7.1k 行）、`plugins/routes.ts`（5.8k 行）；明确 12 个无 CI 的 Python `agent-*` 目录与英文 `mobile/` 的去留；为 `package.json` 的 `typecheck` 显式配置 `--max-old-space-size=4096` 并对齐 `bun@1.4.4` |
