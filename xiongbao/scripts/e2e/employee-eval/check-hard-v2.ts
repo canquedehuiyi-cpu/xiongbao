@@ -621,6 +621,12 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       vendorProblems.push(`缺少 ${spec.slug}`);
       continue;
     }
+    if (found.name !== spec.name) {
+      vendorProblems.push(`${spec.slug} 名称应为 ${spec.name}`);
+    }
+    if (found.plan !== spec.plan) {
+      vendorProblems.push(`${spec.slug} 版本应为 ${spec.plan}`);
+    }
     if (found.monthly_cny !== spec.monthlyCny) {
       vendorProblems.push(`${spec.slug} 月费应为 ${spec.monthlyCny}`);
     }
