@@ -903,4 +903,143 @@ describe("a confined computer's download, sent chunked with its length in a head
       expect(response.status).toBe(503);
     }
   });
+
+  test("records artifact.previewed separately from download and skips unavailable or failed reads", async () => {
+    const recorded: Array<Record<string, unknown>> = [];
+    const auditStore = {
+      insert: async (event: Record<string, unknown>) => {
+        recorded.push(event);
+      },
+    } as unknown as Parameters<typeof createComputerRoutes>[8];
+    const build = (gateway: ComputerGateway, store = auditStore) =>
+      createComputerRoutes(
+        gateway,
+        {} as PolicyStore,
+        asActor(),
+        async () => true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        store,
+      );
+
+    const { gateway } = gatewayWith({
+      files: {
+        "site/index.html": bytesOf("<h1>hi</h1>"),
+        "docs/notes.md": bytesOf("# notes"),
+      },
+      pdf: { bytes: bytesOf("%PDF-1.7") },
+    });
+    expect(
+      (
+        await build(gateway).request(
+          `${base}/preview?path=${encode("site/index.html")}`,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await build(gateway).request(
+          `${base}/preview?path=${encode("deck/q4.pptx")}`,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await build(gateway).request(
+          `${base}/text?path=${encode("docs/notes.md")}`,
+        )
+      ).status,
+    ).toBe(200);
+    expect(recorded).toEqual([
+      {
+        eventType: "artifact.previewed",
+        targetType: "bot",
+        targetId: "bot-17",
+        actorUserId: "user-1",
+        payload: {
+          bot: "bot-17",
+          path: "site/index.html",
+          mode: "preview",
+          kind: "html",
+          scopeType: "none",
+          scopeId: null,
+        },
+      },
+      {
+        eventType: "artifact.previewed",
+        targetType: "bot",
+        targetId: "bot-17",
+        actorUserId: "user-1",
+        payload: {
+          bot: "bot-17",
+          path: "deck/q4.pptx",
+          mode: "preview_pdf",
+          kind: "office",
+          scopeType: "none",
+          scopeId: null,
+        },
+      },
+      {
+        eventType: "artifact.previewed",
+        targetType: "bot",
+        targetId: "bot-17",
+        actorUserId: "user-1",
+        payload: {
+          bot: "bot-17",
+          path: "docs/notes.md",
+          mode: "text",
+          kind: "markdown",
+          scopeType: "none",
+          scopeId: null,
+        },
+      },
+    ]);
+
+    recorded.length = 0;
+    const { gateway: noConverter } = gatewayWith({
+      pdf: { unavailable: true },
+    });
+    const unavailable = await build(noConverter).request(
+      `${base}/preview?path=deck/q4.pptx`,
+    );
+    expect(unavailable.status).toBe(200);
+    await expect(unavailable.json()).resolves.toEqual({ unavailable: true });
+    expect(
+      (await build(gateway).request(`${base}/preview?path=logo.svg`)).status,
+    ).toBe(415);
+    expect(
+      (await build(gateway).request(`${base}/text?path=a.png`)).status,
+    ).toBe(415);
+    expect(
+      (await build(gateway).request(`${base}/preview?path=missing.png`)).status,
+    ).toBe(404);
+    const truncated = gatewayOverTransport(
+      (path) => chunkedAnswer(path, bytesOf("0123"), 10).response,
+    );
+    expect(
+      (await build(truncated).request(`${base}/text?path=a.txt`)).status,
+    ).toBe(503);
+    expect(recorded).toEqual([]);
+
+    const streams: Array<{ cancelled: boolean; pulled: number }> = [];
+    const { gateway: streamed } = gatewayWith({
+      files: { "a.png": bytesOf("png") },
+      streams,
+    });
+    const failingAudit = {
+      insert: async () => {
+        throw new Error("audit down");
+      },
+    } as unknown as Parameters<typeof createComputerRoutes>[8];
+    expect(
+      (
+        await build(streamed, failingAudit).request(
+          `${base}/preview?path=a.png`,
+        )
+      ).status,
+    ).toBe(500);
+    expect(streams[0]?.cancelled).toBe(true);
+  });
 });

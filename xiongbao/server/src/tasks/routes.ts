@@ -355,6 +355,10 @@ async function modelsForRuns(
 const RETURN_REASON_CHARS = 500;
 const CRITERIA_CHARS = 1000;
 
+const reviewBody = z.object({
+  /** 验收的是流水里哪一行交付（那一行的 id）；和最新那次交付不一致时 409。 */
+  deliveryEventId: z.string().trim().min(1).max(100).optional(),
+});
 const returnBody = z.object({
   reason: z.string().trim().min(1).max(RETURN_REASON_CHARS),
 });
@@ -641,14 +645,54 @@ export function createTaskRoutes(
     if (!(await cardIsHere(tenantId, taskId))) {
       return context.json({ error: "No such task here." }, 404);
     }
+    let deliveryEventId: string | undefined;
+    const rawBody = await context.req.text();
+    if (rawBody.trim().length > 0) {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return context.json({ error: "请求内容格式不正确。" }, 400);
+      }
+      const parsed = reviewBody.safeParse(parsedJson);
+      if (!parsed.success) {
+        return context.json(
+          { error: "没认出要验收哪一次交付，刷新后再试。" },
+          400,
+        );
+      }
+      deliveryEventId = parsed.data.deliveryEventId;
+    }
     // A followed card's 验收 is written by `tasks/delivery.ts`, with its 「验收」 line.
+    const outcome = await delivery.reviewDelivered(
+      tenantId,
+      taskId,
+      `user:${context.var.actor.id}`,
+      "review",
+      deliveryEventId ? { deliveryEventId } : undefined,
+    );
+    if (outcome === "stale_delivery") {
+      return context.json(
+        {
+          error: "这份交付已有新版本，刷新后再验收。",
+          code: "stale_delivery",
+        },
+        409,
+      );
+    }
+    if (outcome === "untracked" && deliveryEventId !== undefined) {
+      return context.json(
+        {
+          error: "这份交付已有新版本，刷新后再验收。",
+          code: "stale_delivery",
+        },
+        409,
+      );
+    }
     const ok =
-      (await delivery.review(
-        tenantId,
-        taskId,
-        `user:${context.var.actor.id}`,
-        "review",
-      )) ?? (await projector.reviewed({ tenantId, taskId }));
+      outcome === "untracked"
+        ? await projector.reviewed({ tenantId, taskId })
+        : outcome === "ok";
     if (ok) options.onReviewed?.(tenantId, taskId);
     return ok
       ? context.json({ ok: true })

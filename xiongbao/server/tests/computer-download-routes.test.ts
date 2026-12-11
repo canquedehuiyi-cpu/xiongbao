@@ -476,4 +476,191 @@ describe("a download that names where its file was announced", () => {
     );
     expect(response.status).toBe(404);
   });
+
+  test("records artifact.downloaded with scope metadata and omits it on refusal or abort", async () => {
+    const recorded: Array<Record<string, unknown>> = [];
+    const auditStore = {
+      insert: async (event: Record<string, unknown>) => {
+        recorded.push(event);
+      },
+    } as unknown as Parameters<typeof createComputerRoutes>[8];
+    const withTaskScope: ArtifactAccessDeps = {
+      ...allowed,
+      cardFor: async (_actor, taskId) =>
+        taskId === "task-9"
+          ? {
+              ownerId: "owner-1",
+              botId: "bot-17",
+              seat: "person:owner-1",
+              workspaceFiles: ["reports/summary.csv"],
+            }
+          : null,
+    };
+    const build = (
+      gateway: ComputerGateway,
+      canUseBot: (
+        actor: AgentActor,
+        botId: string,
+      ) => Promise<boolean> = async () => true,
+      store = auditStore,
+    ) =>
+      createComputerRoutes(
+        gateway,
+        {} as PolicyStore,
+        asActor(),
+        canUseBot,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        store,
+        withTaskScope,
+      );
+
+    const { gateway } = gatewayThatReturns("summary.csv", Uint8Array.from([1]));
+    expect(
+      (
+        await build(gateway).request(
+          "http://xiongbao.test/bot-17/files/download?path=%20reports%2Fsummary.csv%20",
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await build(gateway, async () => false).request(
+          url(`channel=channel-1&run=run-1&path=${named}`),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await build(gateway, async () => false).request(
+          url("task=task-9&path=reports%2Fsummary.csv"),
+        )
+      ).status,
+    ).toBe(200);
+    expect(recorded).toEqual([
+      {
+        eventType: "artifact.downloaded",
+        targetType: "bot",
+        targetId: "bot-17",
+        actorUserId: "user-1",
+        payload: {
+          bot: "bot-17",
+          path: "reports/summary.csv",
+          mode: "download",
+          scopeType: "none",
+          scopeId: null,
+        },
+      },
+      {
+        eventType: "artifact.downloaded",
+        targetType: "bot",
+        targetId: "bot-17",
+        actorUserId: "user-1",
+        payload: {
+          bot: "bot-17",
+          path: "报告 #1?.pptx",
+          mode: "download",
+          scopeType: "channel",
+          scopeId: "channel-1",
+          run: "run-1",
+        },
+      },
+      {
+        eventType: "artifact.downloaded",
+        targetType: "bot",
+        targetId: "bot-17",
+        actorUserId: "user-1",
+        payload: {
+          bot: "bot-17",
+          path: "reports/summary.csv",
+          mode: "download",
+          scopeType: "task",
+          scopeId: "task-9",
+        },
+      },
+    ]);
+
+    recorded.length = 0;
+    const refusingGateway = {
+      seatFor: async (botId: string, personId: string) =>
+        personSeat(personId, botId),
+      downloadFile: async () => {
+        throw new ActionRefusedError("Blocked.", "file.extension == 'env'");
+      },
+    } as unknown as ComputerGateway;
+    expect(
+      (
+        await build(refusingGateway).request(
+          "http://xiongbao.test/bot-17/files/download?path=.env",
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await build(gateway).request(
+          "http://xiongbao.test/bot-17/files/download",
+        )
+      ).status,
+    ).toBe(400);
+    expect(recorded).toEqual([]);
+
+    const controller = new AbortController();
+    let cancelledOnAbort = false;
+    const abortGateway = {
+      seatFor: async (botId: string, personId: string) =>
+        personSeat(personId, botId),
+      downloadFile: async () => {
+        controller.abort(new Error("client gone"));
+        return {
+          body: new ReadableStream({
+            cancel() {
+              cancelledOnAbort = true;
+            },
+          }),
+          bytes: 1,
+          name: "a.bin",
+        };
+      },
+    } as unknown as ComputerGateway;
+    expect(
+      (
+        await build(abortGateway).request(
+          "http://xiongbao.test/bot-17/files/download?path=a.bin",
+          { signal: controller.signal },
+        )
+      ).status,
+    ).toBe(500);
+    expect(cancelledOnAbort).toBe(true);
+    expect(recorded).toEqual([]);
+
+    let cancelledOnAuditFailure = false;
+    const streamGateway = {
+      seatFor: async (botId: string, personId: string) =>
+        personSeat(personId, botId),
+      downloadFile: async () => ({
+        body: new ReadableStream({
+          cancel() {
+            cancelledOnAuditFailure = true;
+          },
+        }),
+        bytes: 1,
+        name: "a.bin",
+      }),
+    } as unknown as ComputerGateway;
+    const failingAudit = {
+      insert: async () => {
+        throw new Error("audit offline");
+      },
+    } as unknown as Parameters<typeof createComputerRoutes>[8];
+    expect(
+      (
+        await build(streamGateway, async () => true, failingAudit).request(
+          "http://xiongbao.test/bot-17/files/download?path=a.bin",
+        )
+      ).status,
+    ).toBe(500);
+    expect(cancelledOnAuditFailure).toBe(true);
+  });
 });
