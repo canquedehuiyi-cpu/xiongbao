@@ -63,6 +63,10 @@ test("the app and the server say 员工, never 唤醒者, 数字员工 or Waker 
       (line) =>
         line.includes("唤醒者") ||
         line.includes("Waker 管理") ||
+        line.includes("这位 Waker") ||
+        line.includes("一位 Waker") ||
+        line.includes("Waker：") ||
+        line.replaceAll("WakerFlow", "").includes("选择 Waker") ||
         line.replaceAll("熊宝数字员工", "").includes("数字员工"),
     ).filter((where) => !where.includes(MODEL_PROMPT)),
   ).toEqual([]);

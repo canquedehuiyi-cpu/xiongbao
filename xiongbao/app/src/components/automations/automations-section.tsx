@@ -162,7 +162,7 @@ export function AutomationRow({
   );
   const target =
     automation.target.kind === "waker"
-      ? `Waker：${agentName(automation.target.agentId)}`
+      ? `员工：${agentName(automation.target.agentId)}`
       : "WakerFlow";
   const busy = toggle.isPending || remove.isPending;
   const fail = (thrown: Error) =>
@@ -188,6 +188,14 @@ export function AutomationRow({
             ? ` · 截止 ${formatInstant(automation.endDate)}`
             : ""}
         </ItemDescription>
+        {automation.target.kind === "waker" && automation.target.instruction ? (
+          <p
+            className="line-clamp-2 whitespace-pre-wrap text-muted-foreground text-xs"
+            title={automation.target.instruction}
+          >
+            {automation.target.instruction}
+          </p>
+        ) : null}
         {detail.isError ? (
           <p className="text-destructive text-xs">
             触发条件加载失败：{detail.error.message}
@@ -311,7 +319,7 @@ export function AutomationsSection() {
           {creating ? "收起" : "新建自动任务"}
         </Button>
       }
-      description="由定期、一次性或 Hook / API 触发，交给一位 Waker 或一个 WakerFlow 去做；可设最大运行次数与截止日期。"
+      description="由定期、一次性或 Hook / API 触发，交给一位员工或一个 WakerFlow 去做；可设最大运行次数与截止日期。"
       title="自动任务"
     >
       {creating ? (

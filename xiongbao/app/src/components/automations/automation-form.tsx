@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { FlowInputFields } from "@/components/wakerflow/flow-input-fields";
 import { takesUnattendedWork } from "@/lib/agents/external";
 import { agentListQueryOptions } from "@/lib/agents/queries";
@@ -12,6 +13,7 @@ import {
   type CreatedAutomation,
   createAutomationMutationOptions,
   MAX_ACTIVE_TRIGGERS,
+  MAX_AUTOMATION_INSTRUCTION,
   MAX_AUTOMATION_NAME,
   TRIGGER_KIND_LABEL,
   wakerflowChoicesQueryOptions,
@@ -62,7 +64,7 @@ function toConfig(draft: TriggerDraft): AutomationTriggerConfig {
 /**
  * New automation (AUT1-AUT4): what to do, who does it, when, and until when.
  *
- * Target is a Waker, or a WakerFlow that already exists when this deployment can run one (AUT3).
+ * Target is an employee, or a WakerFlow that already exists when this deployment can run one (AUT3).
  * Up to five triggers of the kinds the server knows: 定期 (cron in a time zone), 一次性 (one instant)
  * and Hook / API (an entry started from outside with a secret). A run cap and an end date are both
  * optional (AUT4). Whatever the server refuses is shown in its own words and the form stays filled.
@@ -86,6 +88,7 @@ export function AutomationForm({
   const field = useId();
 
   const [name, setName] = useState("");
+  const [instruction, setInstruction] = useState("");
   const [targetKind, setTargetKind] =
     useState<AutomationTarget["kind"]>("waker");
   const [agentId, setAgentId] = useState("");
@@ -122,6 +125,7 @@ export function AutomationForm({
     ? runInputProblems({ inputs: flowInputs }, inputValues, { defaults: false })
     : {};
   const inputsMissing = Object.keys(inputProblems).length > 0;
+  const trimmedInstruction = instruction.trim();
   const target: AutomationTarget | null = flowMode
     ? chosenFlow
       ? {
@@ -133,7 +137,11 @@ export function AutomationForm({
         }
       : null
     : chosenAgent
-      ? { kind: "waker", agentId: chosenAgent }
+      ? {
+          kind: "waker",
+          agentId: chosenAgent,
+          ...(trimmedInstruction ? { instruction: trimmedInstruction } : {}),
+        }
       : null;
   // A missing Flow input does not disable the button: pressing it says which one is missing.
   const ready = Boolean(name.trim() && target && triggers.length > 0);
@@ -180,13 +188,13 @@ export function AutomationForm({
       }}
     >
       <label htmlFor={`${field}-name`} className="flex flex-col gap-1 text-sm">
-        要做的事
+        任务名称
         <Input
-          aria-label="要做的事"
+          aria-label="任务名称"
           id={`${field}-name`}
           maxLength={MAX_AUTOMATION_NAME}
           onChange={(event) => setName(event.target.value)}
-          placeholder="例如：整理本周客户反馈并汇总要点"
+          placeholder="例如：每周客户反馈汇总"
           value={name}
         />
       </label>
@@ -202,7 +210,7 @@ export function AutomationForm({
             }
             value={flowMode ? "wakerflow" : "waker"}
           >
-            <option value="waker">Waker</option>
+            <option value="waker">员工</option>
             <option disabled={!canFlow} value="wakerflow">
               {canFlow ? "WakerFlow" : "WakerFlow（暂未开放）"}
             </option>
@@ -226,9 +234,9 @@ export function AutomationForm({
           </label>
         ) : (
           <label className="flex flex-col gap-1">
-            选择 Waker
+            选择员工
             <select
-              aria-label="选择 Waker"
+              aria-label="选择员工"
               className={SELECT}
               onChange={(event) => setAgentId(event.target.value)}
               value={chosenAgent}
@@ -242,6 +250,23 @@ export function AutomationForm({
           </label>
         )}
       </div>
+      {!flowMode ? (
+        <label
+          htmlFor={`${field}-instruction`}
+          className="flex flex-col gap-1 text-sm"
+        >
+          执行指令（可不填）
+          <Textarea
+            aria-label="执行指令"
+            id={`${field}-instruction`}
+            maxLength={MAX_AUTOMATION_INSTRUCTION}
+            onChange={(event) => setInstruction(event.target.value)}
+            placeholder="写明每次触发时的具体步骤、数据来源或产出要求；不填时将按任务名称执行"
+            rows={3}
+            value={instruction}
+          />
+        </label>
+      ) : null}
       {flowMode && flowInputs.length > 0 ? (
         <fieldset
           aria-label="WakerFlow 输入"
@@ -271,7 +296,7 @@ export function AutomationForm({
       ) : null}
       {!canFlow ? (
         <p className="text-muted-foreground text-xs">
-          WakerFlow 自动执行尚未开放，暂时只能选择 Waker。
+          WakerFlow 自动执行尚未开放，暂时只能选择员工。
         </p>
       ) : null}
 

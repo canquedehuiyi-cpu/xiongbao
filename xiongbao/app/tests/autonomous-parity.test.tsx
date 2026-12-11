@@ -610,6 +610,91 @@ test("editing an automation patches its name, cap and end date through the manag
   expect(edit.getAttribute("title")).toContain("对话");
 });
 
+test("editing an employee automation's execution instruction patches target and clears when blank", async () => {
+  serve();
+  const { view, user } = draw();
+  const row = (await view.findByRole("listitem", {
+    name: "Weekly report",
+  })) as HTMLElement;
+
+  await user.click(within(row).getByRole("button", { name: "编辑" }));
+  const form = view.getByRole("form", { name: "编辑自动任务：Weekly report" });
+  await user.type(
+    within(form).getByLabelText("执行指令"),
+    "汇总本周核心指标并列出 3 条风险",
+  );
+  await user.click(within(form).getByRole("button", { name: "保存" }));
+
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(writes()[0]).toEqual({
+    method: "PATCH",
+    path: "/api/automations/auto-1",
+    body: {
+      name: "Weekly report",
+      target: {
+        kind: "waker",
+        agentId: "agent-day",
+        instruction: "汇总本周核心指标并列出 3 条风险",
+      },
+      maxRuns: null,
+    },
+  });
+
+  cleanup();
+  calls.length = 0;
+  serve();
+  const withInstruction = draw({
+    automations: [
+      {
+        id: "auto-1",
+        name: "Weekly report",
+        target: {
+          kind: "waker",
+          agentId: "agent-day",
+          instruction: "旧指令内容",
+        },
+        enabled: true,
+        maxRuns: null,
+        endDate: null,
+        runCount: 0,
+        createdAt: new Date().toISOString(),
+        triggers: [],
+      },
+    ],
+  });
+  const secondRow = (await withInstruction.view.findByRole("listitem", {
+    name: "Weekly report",
+  })) as HTMLElement;
+  await withInstruction.user.click(
+    within(secondRow).getByRole("button", { name: "编辑" }),
+  );
+  const secondForm = withInstruction.view.getByRole("form", {
+    name: "编辑自动任务：Weekly report",
+  });
+  const field = within(secondForm).getByLabelText(
+    "执行指令",
+  ) as HTMLTextAreaElement;
+  expect(field.value).toBe("旧指令内容");
+  await withInstruction.user.clear(field);
+  await withInstruction.user.click(
+    within(secondForm).getByRole("button", { name: "保存" }),
+  );
+
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(writes()[0]).toEqual({
+    method: "PATCH",
+    path: "/api/automations/auto-1",
+    body: {
+      name: "Weekly report",
+      target: {
+        kind: "waker",
+        agentId: "agent-day",
+      },
+      maxRuns: null,
+    },
+  });
+});
+
 test("details open under the row and keep the existing run-now action reachable", async () => {
   serve();
   const { view, user, router } = draw();

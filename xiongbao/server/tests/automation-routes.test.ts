@@ -185,11 +185,11 @@ describe("creating and reading (AUT1, AUT3, AUT4)", () => {
       ],
       [
         { name: "越权", target: { kind: "waker", agentId: wakerB } },
-        "找不到这位 Waker，或你无权使用它。",
+        "找不到这位员工，或你无权使用它。",
       ],
       [
         { name: "流程", target: { kind: "wakerflow", flowId: randomUUID() } },
-        "WakerFlow 自动执行尚未开放，暂时只能选择 Waker。",
+        "WakerFlow 自动执行尚未开放，暂时只能选择员工。",
       ],
       [
         {

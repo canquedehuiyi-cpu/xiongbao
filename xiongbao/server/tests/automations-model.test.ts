@@ -7,8 +7,10 @@ import {
   automationTargetSchema,
   automationTriggerConfigSchema,
   createAutomationTargetRegistry,
+  MAX_AUTOMATION_INSTRUCTION,
   parseOrRefuse,
 } from "../src/automations/types";
+import { AUTOMATION_SKIPPED_BOT_PAUSED } from "../src/automations/waker-executor";
 
 /**
  * D06 AUT1/AUT3/AUT4 without a database: what an automation may target, what may start it, and when
@@ -20,6 +22,17 @@ describe("AUT3: what an automation may run", () => {
     expect(
       automationTargetSchema.parse({ kind: "waker", agentId: " bot-1 " }),
     ).toEqual({ kind: "waker", agentId: "bot-1" });
+    expect(
+      automationTargetSchema.parse({
+        kind: "waker",
+        agentId: "bot-1",
+        instruction: "  第一步：导出订单\n第二步：生成周报  ",
+      }),
+    ).toEqual({
+      kind: "waker",
+      agentId: "bot-1",
+      instruction: "第一步：导出订单\n第二步：生成周报",
+    });
     const flowId = "7f3c2a10-5b7e-4c1d-9a2b-3c4d5e6f7a8b";
     expect(automationTargetSchema.parse({ kind: "wakerflow", flowId })).toEqual(
       { kind: "wakerflow", flowId },
@@ -27,12 +40,40 @@ describe("AUT3: what an automation may run", () => {
     for (const target of [
       { kind: "channel", channelId: "c1" },
       { kind: "waker", agentId: "" },
+      { kind: "waker", agentId: "a", instruction: "   " },
+      {
+        kind: "waker",
+        agentId: "a",
+        instruction: "字".repeat(MAX_AUTOMATION_INSTRUCTION + 1),
+      },
+      { kind: "waker", agentId: "a", instruction: 123 },
       { kind: "wakerflow", flowId: "not-a-flow" },
       { kind: "waker", agentId: "a", tenantId: "someone-else" },
       "waker",
     ]) {
       expect(automationTargetSchema.safeParse(target).success).toBe(false);
     }
+    expect(() =>
+      parseOrRefuse(
+        automationTargetSchema,
+        { kind: "waker", agentId: "a", instruction: "   " },
+        "无法保存。",
+      ),
+    ).toThrow("执行指令不能为空白。");
+    expect(() =>
+      parseOrRefuse(
+        automationTargetSchema,
+        {
+          kind: "waker",
+          agentId: "a",
+          instruction: "字".repeat(MAX_AUTOMATION_INSTRUCTION + 1),
+        },
+        "无法保存。",
+      ),
+    ).toThrow(`执行指令最多 ${MAX_AUTOMATION_INSTRUCTION} 个字。`);
+    expect(AUTOMATION_SKIPPED_BOT_PAUSED).toBe(
+      "这位员工已暂停，本次自动任务没有执行。",
+    );
   });
 
   test("a refusal reads in Chinese, whatever Zod would have said", () => {

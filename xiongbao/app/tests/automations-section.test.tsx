@@ -27,8 +27,8 @@ import {
 } from "@/lib/automations/queries";
 import { autonomousKeys } from "@/lib/autonomous/queries";
 import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * D06 AUT1/AUT2/AUT4 and C1 on the 自主工作 page: the automations list with each one's triggers,
@@ -248,7 +248,7 @@ test("C1/AUT4: every automation shows its state, its runs against the cap and it
 
   const live = await rowOf(view, "每日简报");
   expect(within(live).getByText("运行中")).toBeTruthy();
-  expect(within(live).getByText(/Waker：熊宝 · 已运行 3\/10/)).toBeTruthy();
+  expect(within(live).getByText(/员工：熊宝 · 已运行 3\/10/)).toBeTruthy();
   expect(within(live).getByText(/截止/)).toBeTruthy();
   const chips = await within(live).findAllByRole("listitem");
   expect(chips.map((chip) => chip.textContent)).toEqual([
@@ -405,7 +405,7 @@ test("AUT2: a new Hook / API trigger's secret is shown once with its URL, then g
 
   expect(await view.findByText(/还没有自动任务/)).toBeTruthy();
   await user.click(view.getByRole("button", { name: "新建自动任务" }));
-  await user.type(view.getByLabelText("要做的事"), "接收工单");
+  await user.type(view.getByLabelText("任务名称"), "接收工单");
   fireEvent.change(view.getByLabelText("触发方式 1"), {
     target: { value: "webhook" },
   });
@@ -537,4 +537,24 @@ test("when the list carries triggers, the rows draw their chips without reading 
   expect(
     calls.filter((call) => /^\/api\/automations\/[^/]+$/.test(call.path)),
   ).toEqual([]);
+});
+
+test("an employee automation with an execution instruction shows its preview in the row", async () => {
+  const instructed = automation({
+    id: "a-instructed",
+    name: "每周巡检",
+    target: {
+      kind: "waker",
+      agentId: "agent-bear",
+      instruction: "检查所有高优工单并输出 Markdown 汇总",
+    },
+    triggers: [],
+  });
+  serve([instructed]);
+  const { view } = draw();
+  const row = await rowOf(view, "每周巡检");
+  const preview = within(row).getByText("检查所有高优工单并输出 Markdown 汇总");
+  expect(preview.getAttribute("title")).toBe(
+    "检查所有高优工单并输出 Markdown 汇总",
+  );
 });

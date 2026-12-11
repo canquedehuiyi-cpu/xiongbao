@@ -39,6 +39,7 @@ import { WorkbenchEmpty } from "@/components/layout/workbench-empty";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
 import { agentListQueryOptions } from "@/lib/agents/queries";
 import {
   type Automation,
@@ -46,6 +47,8 @@ import {
   automationKeys,
   automationListQueryOptions,
   firingStatusWord,
+  MAX_AUTOMATION_INSTRUCTION,
+  MAX_AUTOMATION_NAME,
   setAutomationEnabledMutationOptions,
   updateAutomationMutationOptions,
   wakerflowChoicesQueryOptions,
@@ -927,9 +930,10 @@ function toLocalInput(iso: string | null): string {
 }
 
 /**
- * 编辑自动任务: name, run cap and end date through `PATCH /api/automations/:id`. The end date is sent
- * only when it changed, so renaming one that already ran past its date is not refused for a date
- * nobody touched. Triggers are managed in its 详情.
+ * 编辑自动任务: name, execution instruction (for employee targets), run cap and end date through
+ * `PATCH /api/automations/:id`. The end date and target are sent only when changed, so renaming
+ * one that already ran past its date is not refused for a field nobody touched. Triggers are
+ * managed in its 详情.
  */
 function EditAutomationForm({
   automation,
@@ -942,7 +946,12 @@ function EditAutomationForm({
   const update = useMutation(updateAutomationMutationOptions(queryClient));
   const field = useId();
   const initialEnd = toLocalInput(automation.endDate);
+  const initialInstruction =
+    automation.target.kind === "waker"
+      ? (automation.target.instruction ?? "")
+      : "";
   const [name, setName] = useState(automation.name);
+  const [instruction, setInstruction] = useState(initialInstruction);
   const [maxRuns, setMaxRuns] = useState(
     automation.maxRuns === null ? "" : String(automation.maxRuns),
   );
@@ -960,11 +969,26 @@ function EditAutomationForm({
         setProblem(null);
         const runs = maxRuns.trim();
         const end = endDate ? new Date(endDate) : null;
+        const trimmedInstruction = instruction.trim();
+        const instructionChanged =
+          automation.target.kind === "waker" &&
+          trimmedInstruction !== initialInstruction.trim();
         update.mutate(
           {
             id: automation.id,
             changes: {
               name: name.trim(),
+              ...(instructionChanged && automation.target.kind === "waker"
+                ? {
+                    target: {
+                      kind: "waker",
+                      agentId: automation.target.agentId,
+                      ...(trimmedInstruction
+                        ? { instruction: trimmedInstruction }
+                        : {}),
+                    },
+                  }
+                : {}),
               maxRuns: runs ? Number(runs) : null,
               ...(endDate !== initialEnd
                 ? {
@@ -989,7 +1013,7 @@ function EditAutomationForm({
         <Input
           className="h-[32px]"
           id={`${field}-name`}
-          maxLength={80}
+          maxLength={MAX_AUTOMATION_NAME}
           onChange={(event) => setName(event.target.value)}
           value={name}
         />
@@ -1016,6 +1040,23 @@ function EditAutomationForm({
           value={endDate}
         />
       </label>
+      {automation.target.kind === "waker" ? (
+        <label
+          className="flex basis-full flex-col gap-1"
+          htmlFor={`${field}-instruction`}
+        >
+          执行指令（可不填）
+          <Textarea
+            aria-label="执行指令"
+            id={`${field}-instruction`}
+            maxLength={MAX_AUTOMATION_INSTRUCTION}
+            onChange={(event) => setInstruction(event.target.value)}
+            placeholder="写明每次触发时的具体步骤、数据来源或产出要求；留空则按任务名称执行"
+            rows={3}
+            value={instruction}
+          />
+        </label>
+      ) : null}
       <Button
         disabled={update.isPending || !name.trim()}
         size="sm"
