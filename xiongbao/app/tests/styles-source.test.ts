@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 /**
  * Tailwind only ships the classes it can see, and Streamdown's markup (code colours, tables, block
  * spacing) lives in a dependency the stylesheet points Tailwind at with `@source`. Where the
- * dependency is installed moves with the lockfile: since CopilotKit nests its own Streamdown 1.x, the
+ * dependency is installed moves with the lockfile: since the chat runtime nests its own Streamdown 1.x, the
  * app's 2.x is hoisted to the repository's `node_modules`, and a path to `app/node_modules` found
  * nothing, so the build shipped none of Streamdown's classes. Each package must be reached by a path
  * that finds the copy the app actually imports.
