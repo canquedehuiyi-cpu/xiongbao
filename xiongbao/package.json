@@ -3,7 +3,7 @@
   "version": "0.2.21",
   "license": "MIT",
   "private": true,
-  "packageManager": "bun@1.4.3",
+  "packageManager": "bun@1.4.4",
   "workspaces": [
     "app",
     "server",

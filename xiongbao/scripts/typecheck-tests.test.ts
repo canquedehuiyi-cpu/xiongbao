@@ -11,6 +11,7 @@
 // These tests pin the strip, not the tsc run: the run needs the whole project and a few minutes.
 
 import { describe, expect, test } from "bun:test";
+import { withTypecheckHeap } from "./tsc";
 import { parseDiagnostics, stripRepoRoot, subtract } from "./typecheck-tests";
 
 const WINDOWS_ROOT =
@@ -95,5 +96,30 @@ describe("subtract", () => {
     const same = "server/tests/a.test.ts: error TS2322: boom";
     expect(subtract([same, same], [same])).toEqual([same]);
     expect(subtract([same], [same, same])).toEqual([]);
+  });
+});
+
+describe("withTypecheckHeap", () => {
+  test("sets a 4 GB heap floor when NODE_OPTIONS is unset", () => {
+    expect(withTypecheckHeap({}).NODE_OPTIONS).toBe(
+      "--max-old-space-size=4096",
+    );
+  });
+
+  test("appends the heap floor to existing NODE_OPTIONS", () => {
+    expect(
+      withTypecheckHeap({ NODE_OPTIONS: "--enable-source-maps" }).NODE_OPTIONS,
+    ).toBe("--enable-source-maps --max-old-space-size=4096");
+  });
+
+  test("preserves an explicit --max-old-space-size set by the caller", () => {
+    expect(
+      withTypecheckHeap({ NODE_OPTIONS: "--max-old-space-size=8192" })
+        .NODE_OPTIONS,
+    ).toBe("--max-old-space-size=8192");
+    expect(
+      withTypecheckHeap({ NODE_OPTIONS: "--max-old-space-size 6144" })
+        .NODE_OPTIONS,
+    ).toBe("--max-old-space-size 6144");
   });
 });

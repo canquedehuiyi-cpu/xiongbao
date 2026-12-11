@@ -11,7 +11,7 @@
     "prebuild": "bun run --cwd .. generate:app-config",
     "predev": "bun run --cwd .. generate:app-config",
     "pretypecheck": "bun run --cwd .. generate:app-config",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun ../scripts/tsc.ts --noEmit"
   },
   "dependencies": {
     "@ag-ui/core": "1.0.5",

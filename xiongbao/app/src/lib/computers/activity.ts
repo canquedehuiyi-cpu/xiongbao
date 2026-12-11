@@ -1,5 +1,8 @@
 import type { Message } from "@ag-ui/core";
-import { useCopilotKit as useChatRuntime } from "@copilotkit/react-core/v2";
+// Subpath import rather than the full `/v2` barrel: `tasks.$taskId.tsx` keeps `artifact.ts` →
+// `activity.ts` reachable from the router entry, and the full barrel pulls the entire agent UI,
+// A2UI web components and Streamdown into the initial bundle before sign-in.
+import { useCopilotKit as useChatRuntime } from "@copilotkit/react-core/v2/context";
 import {
   DECLINED_BY_PERSON,
   declinedByPerson,

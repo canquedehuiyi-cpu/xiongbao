@@ -43,6 +43,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { withTypecheckHeap } from "./tsc";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const project = join("server", "tsconfig.tests.json");
@@ -142,6 +143,7 @@ function runTsc(): string {
   const result = Bun.spawnSync({
     cmd: ["bunx", "tsc", "--noEmit", "--pretty", "false", "-p", project],
     cwd: REPO_ROOT,
+    env: withTypecheckHeap(),
     stdout: "pipe",
     stderr: "pipe",
   });
