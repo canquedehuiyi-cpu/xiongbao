@@ -12,6 +12,7 @@ import { hasFailedStart, onFailedStart } from "@/lib/channels/pending-start";
 import { useChannelEvents } from "@/lib/channels/use-channel-events";
 import { type Rail, railForPath } from "@/lib/navigation";
 import { cn } from "@/lib/utils";
+import { CommandPalette } from "./command-palette";
 import {
   EmployeeCard,
   EmployeeCardContext,
@@ -185,12 +186,23 @@ export function WorkbenchFrame({ children }: { children: ReactNode }) {
     router.history.replace(href, rest);
   };
 
+  /*
+   * 设置中心（`/settings/*`）自带 `SettingsNav` 导航栏；在桌面端且未临时切到别的入口栏时，
+   * 隐藏冗余的 `MeList` 列表栏，避免「入口栏 + 我列表 + 设置导航」三重侧栏挤压正文。
+   */
+  const settingsOwnsList =
+    !phone && chosen === null && pathname.startsWith("/settings");
+
   return (
     <EmployeeCardContext.Provider value={cards}>
       <div
         className={cn(
           "relative h-svh overflow-hidden bg-(--wb-frame) text-foreground",
-          phone ? "flex flex-col" : "grid grid-cols-[68px_300px_minmax(0,1fr)]",
+          phone
+            ? "flex flex-col"
+            : settingsOwnsList
+              ? "grid grid-cols-[60px_minmax(0,1fr)]"
+              : "grid grid-cols-[60px_276px_minmax(0,1fr)]",
         )}
         data-workbench-frame
         data-workbench-phone={phone ? "" : undefined}
@@ -239,14 +251,15 @@ export function WorkbenchFrame({ children }: { children: ReactNode }) {
             phone ? "flex-1" : "border-(--wb-line) border-r",
           )}
           data-workbench-list={rail}
-          hidden={phone && !phoneList}
+          hidden={(phone && !phoneList) || settingsOwnsList}
           inert={covered}
         >
           {/*
            * 手机上进了对话，会话列表只藏起来不卸掉：返回时搜索词、筛选和滚到的位置都还在（藏起来的元素
            * 浏览器会记住滚动位置）。别的入口的列表栏手机上用不到，不挂。
            */}
-          {phone && !phoneList && rail !== "msg" ? null : (
+          {(phone && !phoneList && rail !== "msg") ||
+          settingsOwnsList ? null : (
             <ListColumn rail={rail} />
           )}
         </aside>
@@ -273,6 +286,7 @@ export function WorkbenchFrame({ children }: { children: ReactNode }) {
             onLeave={() => setCard(null)}
           />
         ) : null}
+        <CommandPalette />
       </div>
     </EmployeeCardContext.Provider>
   );

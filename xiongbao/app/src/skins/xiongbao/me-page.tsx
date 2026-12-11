@@ -15,6 +15,7 @@ import {
   listedEmployees,
 } from "@/components/app-sidebar/roster";
 import { useSignOut } from "@/components/app-sidebar/use-sign-out";
+import { CloudFiligree } from "@/components/layout/ip-motifs";
 import {
   SidebarToggleBar,
   useSidebarToggleVisible,
@@ -293,18 +294,18 @@ export function MePage() {
           <section
             aria-label="个人卡"
             className={cn(
-              "flex items-center gap-3.5 rounded-[16px] border bg-[image:radial-gradient(200px_120px_at_90%_0%,var(--wb-accent-soft,transparent),transparent_70%)] p-4",
+              "relative flex items-center gap-3.5 overflow-hidden rounded-[16px] border border-[color:var(--wb-gold-line,var(--border))] bg-[image:radial-gradient(200px_120px_at_90%_0%,var(--wb-gold-soft,transparent),transparent_70%)] p-4 shadow-[var(--wb-inset,none)]",
               TONE.card,
-              TONE.line2,
             )}
           >
+            <CloudFiligree className="pointer-events-none absolute right-0 bottom-0 w-[240px]" />
             <span
               aria-hidden="true"
-              className="grid size-[58px] shrink-0 place-items-center rounded-full bg-[color:var(--wb-card2,var(--muted))] bg-[image:var(--wb-me-avatar,none)] font-semibold text-[22px]"
+              className="relative z-[1] grid size-[56px] shrink-0 place-items-center rounded-full border border-[color:var(--wb-gold-line,var(--border))] bg-[color:var(--wb-card2,var(--muted))] bg-[image:var(--wb-me-avatar,none)] font-semibold text-[21px]"
             >
               {menu.initial}
             </span>
-            <div className="min-w-0">
+            <div className="relative z-[1] min-w-0">
               <p className="m-0 flex min-w-0 items-center gap-1.5">
                 <span className="truncate font-semibold text-[17px]">
                   {menu.name}

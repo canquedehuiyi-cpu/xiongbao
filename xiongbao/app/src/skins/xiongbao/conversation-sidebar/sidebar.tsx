@@ -227,25 +227,25 @@ export function ConversationSidebar({
         <h3 className="m-0">
           <button
             aria-expanded={open}
-            className="flex w-full cursor-pointer items-center gap-1.5 rounded-(--wb-radius-sm) border-0 bg-transparent py-1 text-left font-semibold text-(--wb-fg) text-[13px] outline-none focus-visible:outline-2 focus-visible:outline-(--wb-accent)"
+            className="flex w-full cursor-pointer items-center gap-1.5 rounded-[8px] border-0 bg-transparent px-1 py-1 text-left font-semibold text-(--wb-fg) text-[12.5px] tracking-[0.01em] outline-none transition-colors hover:bg-(--wb-hover) focus-visible:outline-2 focus-visible:outline-(--wb-accent)"
             onClick={toggle}
             type="button"
           >
             {open ? (
               <IconChevronDown
                 aria-hidden="true"
-                className="size-3 shrink-0 stroke-[2.5] text-(--wb-muted)"
+                className="size-3.5 shrink-0 stroke-[2.2] text-(--wb-muted)"
               />
             ) : (
               <IconChevronRight
                 aria-hidden="true"
-                className="size-3 shrink-0 stroke-[2.5] text-(--wb-muted)"
+                className="size-3.5 shrink-0 stroke-[2.2] text-(--wb-muted)"
               />
             )}
             {heading ?? SECTION_NAMES[name]}
             {!open && summary ? (
               <small
-                className="ml-auto min-w-0 truncate pl-2 font-normal text-(--wb-muted) text-[12px]"
+                className="ml-auto min-w-0 truncate pl-2 font-normal text-(--wb-muted) text-[12px] tabular-nums"
                 data-summary=""
               >
                 {summary}
@@ -260,8 +260,8 @@ export function ConversationSidebar({
               name === "context"
                 ? "gap-2"
                 : name === "outputs"
-                  ? "gap-1"
-                  : "gap-1.5",
+                  ? "gap-1.5"
+                  : "gap-2",
             )}
             data-section-body=""
           >
@@ -276,7 +276,7 @@ export function ConversationSidebar({
     <aside
       aria-label="对话侧栏"
       className={cn(
-        "flex shrink-0 flex-col gap-[22px] overflow-y-auto bg-(--wb-list) px-[18px] py-5 text-(--wb-fg)",
+        "flex shrink-0 flex-col gap-5 overflow-y-auto bg-(--wb-list) px-4 py-4 text-(--wb-fg)",
         variant === "panel" ? "h-full border-(--wb-line) border-l" : "w-full",
       )}
       data-collapsed="false"

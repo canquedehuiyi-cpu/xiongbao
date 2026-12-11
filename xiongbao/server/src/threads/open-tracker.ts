@@ -63,15 +63,20 @@ export function openTracker() {
     },
     /** The events that close what is open, then answer every call nobody answered. */
     closing(unansweredText: string): BaseEvent[] {
+      const timestamp = Date.now();
       const events: unknown[] = [];
       for (const messageId of texts)
         events.push({ type: EventType.TEXT_MESSAGE_END, messageId });
       for (const messageId of reasoningMessages)
-        events.push({ type: EventType.REASONING_MESSAGE_END, messageId });
+        events.push({
+          type: EventType.REASONING_MESSAGE_END,
+          messageId,
+          timestamp,
+        });
       for (const messageId of reasoning)
-        events.push({ type: EventType.REASONING_END, messageId });
+        events.push({ type: EventType.REASONING_END, messageId, timestamp });
       for (const toolCallId of calls)
-        events.push({ type: EventType.TOOL_CALL_END, toolCallId });
+        events.push({ type: EventType.TOOL_CALL_END, toolCallId, timestamp });
       for (const stepName of steps)
         events.push({ type: EventType.STEP_FINISHED, stepName });
       for (const toolCallId of unanswered)
@@ -81,6 +86,7 @@ export function openTracker() {
           toolCallId,
           role: "tool",
           content: JSON.stringify({ ok: false, error: unansweredText }),
+          timestamp,
         });
       texts.clear();
       reasoning.clear();

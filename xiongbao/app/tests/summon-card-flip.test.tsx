@@ -359,5 +359,5 @@ test("a click on the overlay does not reach whatever summoned it", async () => {
 test("the card back carries the 熊宝 logo", () => {
   const { view } = summon(new Promise(() => {}));
   const back = view.baseElement.querySelector("[data-face='back'] img");
-  expect(back?.getAttribute("src")).toContain("xiongbao-logo-256");
+  expect(back?.getAttribute("src")).toContain("logo-gold");
 });

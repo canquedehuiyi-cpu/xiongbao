@@ -136,15 +136,13 @@ export function activeTopic(
   return best?.id ?? null;
 }
 
-/** The app sidebar's row, at the settings column's 13px. */
+/** 设置侧栏行：13px 清晰字阶，选中态呈精密卡片与细朱砂指示点。 */
 const rowClassName =
-  "flex h-[37px] items-center gap-[10px] rounded-[9px] border border-transparent px-[11px] text-[13px] text-muted-foreground outline-none hover:bg-foreground/[0.03] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 data-[status=active]:border-foreground/[0.06] data-[status=active]:bg-sidebar-accent data-[status=active]:font-medium data-[status=active]:text-sidebar-accent-foreground after:ml-auto after:hidden after:h-[12px] after:w-[4px] after:shrink-0 after:rounded-[3px] after:bg-signal after:content-[''] data-[status=active]:after:block [&>svg]:size-[16px] [&>svg]:shrink-0";
+  "flex h-[36px] items-center gap-[10px] rounded-[9px] border border-transparent px-[11px] text-[13px] text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.04] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 data-[status=active]:border-border data-[status=active]:bg-card data-[status=active]:font-medium data-[status=active]:text-foreground data-[status=active]:shadow-[inset_0_1px_0_rgb(255_255_255/0.05)] after:ml-auto after:hidden after:h-[12px] after:w-[3px] after:shrink-0 after:rounded-full after:bg-signal after:content-[''] data-[status=active]:after:block [&>svg]:size-[16px] [&>svg]:shrink-0";
 
 /**
- * Settings' own column (description (7) of the parity brief): ~245px on the card surface, between
- * the app sidebar — which stays — and the settings page. 「← 返回」 on top, then the seven topics.
- * The group of old entries that had not moved yet is gone: the last of them (学习、密码、密钥) moved
- * into 连接与技能 in Task 25.
+ * Settings' own column (description (7) of the parity brief): ~240px on the list surface, between
+ * the rail/sidebar and the settings page. 「← 返回」 on top, then the seven topics.
  */
 export function SettingsNav() {
   const audience = useSettingsAudience();
@@ -155,7 +153,7 @@ export function SettingsNav() {
   return (
     <nav
       aria-label="设置导航"
-      className="flex w-[148px] shrink-0 flex-col gap-[3px] overflow-y-auto border-border border-r bg-sidebar px-[8px] py-[12px] md:w-[226px] md:px-[15px]"
+      className="flex w-[156px] shrink-0 flex-col gap-[3px] overflow-y-auto border-border border-r bg-[color:var(--wb-list,var(--sidebar))] px-[10px] py-[14px] md:w-[244px] md:px-[14px]"
     >
       <Link
         activeOptions={{ exact: true }}

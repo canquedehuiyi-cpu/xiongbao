@@ -53,6 +53,7 @@ tests/approval-card-description.test.ts
 tests/approval-card-distinction.test.tsx
 tests/approval-card-internals.test.tsx
 tests/approval-carry-on-running.test.tsx
+tests/approval-command-content.test.tsx
 tests/approval-decided-via.test.tsx
 tests/approval-media-legacy-ref.test.ts
 tests/approval-member-settings.test.tsx
@@ -541,6 +542,7 @@ tests/skills-read-failure.test.tsx
 tests/skills-screen-installed.test.tsx
 tests/skills-view.test.tsx
 tests/skin-compat.test.ts
+tests/skin-palette-scope.test.ts
 tests/skin-slots.test.tsx
 tests/skins-account.test.tsx
 tests/skins-classic.test.tsx
@@ -668,6 +670,7 @@ tests/web-visible-names.test.ts
 tests/wechat-binding.test.tsx
 tests/what-if.test.tsx
 tests/workbench-chat-style.test.tsx
+tests/workbench-command-palette.test.tsx
 tests/workbench-contacts.test.tsx
 tests/workbench-controls.test.tsx
 tests/workbench-frame-routes.test.tsx

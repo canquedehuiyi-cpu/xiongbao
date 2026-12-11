@@ -1,9 +1,8 @@
-import logo256 from "@/assets/brand/xiongbao-logo-256.png";
+import { IP_GOLD_LOGO } from "@/components/layout/ip-motifs";
 import { cn } from "@/lib/utils";
 
 /**
- * The product's logo: 熊宝, the 京剧脸谱 red panda in a black hoodie, framed in glowing gold. The
- * file is the logo cut to its rounded square, so it sits on any ground in either theme.
+ * 熊宝数字员工官方鎏金圆角徽标（勇小熊京剧脸谱形象配拉丝金圈），深浅双色背景均可自然融洽呈现。
  *
  * `alt` is empty by default because the logo usually stands beside the product's written name; pass
  * one where the picture is the only thing naming what it stands for.
@@ -20,11 +19,11 @@ export function BrandLogo({
   return (
     <img
       alt={alt}
-      className={cn("shrink-0 select-none", className)}
+      className={cn("shrink-0 select-none object-cover", className)}
       decoding="async"
       draggable={false}
       height={size}
-      src={logo256}
+      src={IP_GOLD_LOGO}
       width={size}
     />
   );

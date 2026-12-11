@@ -355,5 +355,37 @@ describe("the payload reaches the Waker as untrusted data", () => {
     expect(automationInstruction("每日巡检")).toBe(
       "自动任务「每日巡检」已触发，请完成这项任务。",
     );
+    expect(automationInstruction("每日巡检", undefined, "   ")).toBe(
+      "自动任务「每日巡检」已触发，请完成这项任务。",
+    );
+  });
+
+  test("with a detailed instruction, the prompt includes it before any untrusted payload", () => {
+    expect(
+      automationInstruction(
+        "每日巡检",
+        undefined,
+        "1. 检查工单队列\n2. 汇总异常到日报",
+      ),
+    ).toBe(
+      "自动任务「每日巡检」已触发，请按以下要求执行：\n\n1. 检查工单队列\n2. 汇总异常到日报",
+    );
+
+    const withEvent = automationInstruction(
+      "每日巡检",
+      {
+        source: "api",
+        receivedAt: new Date().toISOString(),
+        payload: { env: "prod" },
+      },
+      "检查告警并列出前 3 项",
+    );
+    expect(
+      withEvent.startsWith(
+        "自动任务「每日巡检」已触发，请按以下要求执行：\n\n检查告警并列出前 3 项\n\n这次由API 调用触发",
+      ),
+    ).toBe(true);
+    expect(withEvent).toContain(`<${UNTRUSTED_TAG} source="`);
+    expect(withEvent.endsWith(`</${UNTRUSTED_TAG}>`)).toBe(true);
   });
 });

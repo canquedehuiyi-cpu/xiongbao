@@ -52,6 +52,7 @@ import {
   useMessageListEmphasis,
 } from "@/lib/settings/message-list";
 import { wakerGroupsQueryOptions } from "@/lib/waker-groups/queries";
+import { openCommandPalette } from "./command-palette";
 import { iconButtonClassName, ListHead } from "./list-head";
 import { OfflineBanner, offlineComputers } from "./offline-banner";
 
@@ -209,8 +210,8 @@ export function MessageList() {
       {offline.map((computer) => (
         <OfflineBanner computer={computer} key={computer.deviceId} />
       ))}
-      <label className="mx-4 mb-2 flex items-center gap-1.5 rounded-(--wb-radius-sm) bg-(--wb-card2) px-[11px] py-2 text-(--wb-muted) text-[13px]">
-        <IconSearch aria-hidden="true" className="size-4 shrink-0" />
+      <div className="mx-3.5 mb-2 flex items-center gap-2 rounded-[9px] border border-(--wb-line) bg-(--wb-card) px-2.5 py-1.5 text-(--wb-muted) text-[13px] transition-colors focus-within:border-(--wb-line2)">
+        <IconSearch aria-hidden="true" className="size-3.5 shrink-0" />
         <input
           aria-label="搜索会话"
           className="min-w-0 flex-1 border-0 bg-transparent text-(--wb-fg) outline-none placeholder:text-(--wb-muted)"
@@ -219,15 +220,26 @@ export function MessageList() {
           type="search"
           value={search}
         />
-      </label>
+        {search === "" ? (
+          <button
+            aria-label="打开命令面板"
+            className="hidden shrink-0 cursor-pointer items-center rounded-[5px] border border-(--wb-line) bg-(--wb-card2) px-1.5 py-[1px] font-mono text-(--wb-muted) text-[10.5px] leading-[1.4] transition-colors hover:border-(--wb-line2) hover:text-(--wb-fg) focus-visible:outline-2 focus-visible:outline-(--wb-accent) md:inline-flex"
+            onClick={openCommandPalette}
+            title="全局命令面板 (⌘K / Ctrl+K)"
+            type="button"
+          >
+            ⌘K
+          </button>
+        ) : null}
+      </div>
       <fieldset
         aria-label="筛选"
-        className="m-0 flex min-w-0 gap-1.5 border-0 px-4 pt-0.5 pb-2.5"
+        className="m-0 flex min-w-0 gap-1 border-0 px-3.5 pt-0.5 pb-2.5"
       >
         {FILTERS.map(({ key, label }) => (
           <button
             aria-pressed={filter === key}
-            className="shrink-0 rounded-(--wb-radius-pill) border-0 bg-(--wb-card2) px-2.5 py-1 text-(--wb-muted) text-[12px] outline-none hover:text-(--wb-fg2) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-pressed:bg-(--wb-accent-soft) aria-pressed:font-semibold aria-pressed:text-(--wb-accent)"
+            className="shrink-0 cursor-pointer rounded-(--wb-radius-pill) border border-transparent bg-transparent px-2.5 py-1 text-(--wb-muted) text-[12px] outline-none transition-colors hover:bg-(--wb-hover) hover:text-(--wb-fg2) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-pressed:border-(--wb-accent-soft) aria-pressed:bg-(--wb-accent-soft) aria-pressed:font-semibold aria-pressed:text-(--wb-accent)"
             key={key}
             onClick={() => setFilter(key)}
             type="button"
@@ -521,7 +533,7 @@ const MessageRow = memo(function MessageRow({
     >
       <Link
         activeProps={{}}
-        className="flex w-full min-w-0 items-center gap-[11px] rounded-(--wb-radius) px-[10px] py-[10px] text-(--wb-fg) outline-none [contain-intrinsic-size:auto_62px] [content-visibility:auto] hover:bg-(--wb-hover) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:bg-(--wb-card) aria-[current=page]:shadow-(--wb-row-shadow)"
+        className="flex w-full min-w-0 items-center gap-2.5 rounded-[11px] border border-transparent px-2.5 py-2.5 text-(--wb-fg) outline-none transition-colors [contain-intrinsic-size:auto_60px] [content-visibility:auto] hover:bg-(--wb-hover) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:border-(--wb-line2) aria-[current=page]:bg-(--wb-card) aria-[current=page]:shadow-(--wb-row-shadow)"
         params={{ channelId: channel.id }}
         to={group ? "/group/$channelId" : "/channel/$channelId"}
       >
@@ -531,7 +543,7 @@ const MessageRow = memo(function MessageRow({
           <span className="relative shrink-0">
             <ChannelAvatar
               participantIds={channel.agentIds}
-              size={42}
+              size={40}
               typing={busy}
             />
             {/* 正在输入的小标也在右下角，它在的时候让给它。 */}
@@ -545,9 +557,9 @@ const MessageRow = memo(function MessageRow({
           </span>
         )}
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex min-w-0 items-center gap-1.5 text-[14px]">
+          <span className="flex min-w-0 items-center gap-1.5 text-[13.5px]">
             <span
-              className="min-w-0 truncate font-semibold"
+              className="min-w-0 truncate font-medium"
               data-message-first=""
               title={first}
             >
@@ -556,7 +568,7 @@ const MessageRow = memo(function MessageRow({
             {channel.pinned ? (
               <IconPinFilled
                 aria-label="已置顶"
-                className="size-3 shrink-0 text-(--wb-muted)"
+                className="size-3 shrink-0 text-(--wb-gold) opacity-80"
               />
             ) : null}
             {channel.lastMessageAt ? (

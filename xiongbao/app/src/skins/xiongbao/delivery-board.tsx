@@ -47,9 +47,16 @@ import {
  */
 
 const CARD =
-  "flex min-w-0 flex-col gap-2 rounded-(--wb-radius) border border-(--wb-line) bg-(--wb-card) px-[14px] py-3";
+  "flex min-w-0 flex-col gap-2 rounded-(--wb-radius) border border-(--wb-line) bg-(--wb-card) px-[14px] py-3 shadow-(--wb-inset) transition-[border-color,box-shadow] duration-150 hover:border-(--wb-line2) hover:shadow-(--wb-shadow-sm)";
 const CHIP =
   "inline-flex max-w-full items-center gap-[5px] self-start rounded-(--wb-radius-pill) bg-(--wb-card2) px-2 py-[3px] text-(--wb-fg2) text-[12px] leading-[1.4]";
+
+const LANE_DOT: Record<DeliveryLaneKey, string> = {
+  pending_accept: "bg-(--wb-muted)",
+  accepted: "bg-(--wb-amber)",
+  delivered: "bg-(--wb-blue)",
+  reviewed: "bg-(--wb-green)",
+};
 
 function ClockIcon({
   size = 12,
@@ -338,7 +345,7 @@ function BriefingStrip({
   return (
     <section
       aria-label={`${label}提示`}
-      className="flex flex-wrap items-center gap-3 rounded-(--wb-radius) border border-(--wb-line) bg-(--wb-list) px-4 py-3"
+      className="flex flex-wrap items-center gap-3 rounded-(--wb-radius) border border-(--gold-line,var(--wb-line)) bg-[linear-gradient(135deg,var(--wb-list),color-mix(in_oklab,var(--gold)_4%,var(--wb-list)))] px-4 py-3 shadow-(--wb-inset)"
     >
       <ClockIcon className="shrink-0 text-(--wb-amber)" size={18} />
       <span className="min-w-0 flex-1 basis-[240px] text-(--wb-fg) text-[13.5px] leading-[1.6]">
@@ -443,7 +450,7 @@ export function DeliveryBoard({
         <h2 className="m-0 font-bold text-[17px] leading-[24px] tracking-[-0.02em]">
           三步收货
         </h2>
-        <span className="text-(--wb-muted) text-[13px]">
+        <span className="text-(--wb-muted) text-[13px] tabular-nums">
           今天派出{" "}
           {cards.filter((card) => isToday(card.createdAt, now, zone)).length} 件
           · {count("accepted")} 件在做 · {count("delivered")} 件待验收 ·{" "}
@@ -508,8 +515,15 @@ export function DeliveryBoard({
               key={lane.key}
             >
               <div className="flex items-center gap-2 px-0.5 font-semibold text-(--wb-fg) text-[13px]">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-[7px] shrink-0 rounded-full",
+                    LANE_DOT[lane.key],
+                  )}
+                />
                 {lane.label}
-                <small className="font-normal text-(--wb-muted) text-[13px] tabular-nums">
+                <small className="rounded-full bg-(--wb-card2) px-1.5 py-[1px] font-medium text-(--wb-muted) text-[11.5px] tabular-nums">
                   {inLane.length}
                 </small>
               </div>

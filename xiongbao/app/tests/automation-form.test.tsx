@@ -170,10 +170,10 @@ test("AUT3: WakerFlow cannot be chosen while the deployment does not offer it", 
   );
   expect(flowOption?.disabled).toBe(true);
   expect(
-    view.getByText("WakerFlow 自动执行尚未开放，暂时只能选择 Waker。"),
+    view.getByText("WakerFlow 自动执行尚未开放，暂时只能选择员工。"),
   ).toBeTruthy();
-  // The Waker picker lists the coworkers and nothing asks for the flow list.
-  const picker = view.getByLabelText("选择 Waker") as HTMLSelectElement;
+  // The employee picker lists the coworkers and nothing asks for the flow list.
+  const picker = view.getByLabelText("选择员工") as HTMLSelectElement;
   expect(Array.from(picker.options).map((option) => option.value)).toEqual([
     "agent-a",
     "agent-b",
@@ -199,7 +199,7 @@ test("AUT3: with the capability, an existing WakerFlow is sent as the target", a
       FLOW_ID,
     ]),
   );
-  await user.type(view.getByLabelText("要做的事"), "生成周报");
+  await user.type(view.getByLabelText("任务名称"), "生成周报");
   await user.type(view.getByLabelText("cron 规则 1"), "0 9 * * 1");
   await user.click(view.getByRole("button", { name: "建立自动任务" }));
 
@@ -263,7 +263,7 @@ test("WF8: a chosen Flow's inputs appear, typed, and a missing required one bloc
   expect(urgent.getAttribute("role")).toBe("switch");
   expect(view.getByText("加急会跳过复核")).toBeTruthy();
 
-  await user.type(view.getByLabelText("要做的事"), "生成周报");
+  await user.type(view.getByLabelText("任务名称"), "生成周报");
   await user.type(view.getByLabelText("cron 规则 1"), "0 9 * * 1");
   await user.click(view.getByRole("button", { name: "建立自动任务" }));
   expect(await view.findByText("请填写 主题。")).toBeTruthy();
@@ -352,8 +352,8 @@ test("AUT1/AUT4: five triggers of every kind, a run cap and an end date go to th
   const created: CreatedAutomation[] = [];
   const { view, user } = draw({ onCreated: (c) => created.push(c) });
 
-  await user.type(view.getByLabelText("要做的事"), "整理客户反馈");
-  fireEvent.change(view.getByLabelText("选择 Waker"), {
+  await user.type(view.getByLabelText("任务名称"), "整理客户反馈");
+  fireEvent.change(view.getByLabelText("选择员工"), {
     target: { value: "agent-b" },
   });
   const add = view.getByRole("button", { name: "添加触发条件" });
@@ -432,6 +432,41 @@ test("AUT1/AUT4: five triggers of every kind, a run cap and an end date go to th
   ]);
 });
 
+test("employee target sends trimmed multi-line instruction separately from short name", async () => {
+  serve(accept);
+  const { view, user } = draw({ wakerflow: true });
+
+  await user.type(view.getByLabelText("任务名称"), "每周客户反馈汇总");
+  const instruction = view.getByLabelText("执行指令") as HTMLTextAreaElement;
+  await user.type(
+    instruction,
+    "  1. 读取工单导出表{enter}2. 按优先级输出 3 条改进建议  ",
+  );
+  // Switching to WakerFlow hides the employee instruction field; switching back keeps what was typed.
+  const kind = view.getByLabelText("执行对象") as HTMLSelectElement;
+  fireEvent.change(kind, { target: { value: "wakerflow" } });
+  expect(view.queryByLabelText("执行指令")).toBeNull();
+  fireEvent.change(kind, { target: { value: "waker" } });
+  expect(
+    (view.getByLabelText("执行指令") as HTMLTextAreaElement).value,
+  ).toContain("1. 读取工单导出表");
+
+  await user.type(view.getByLabelText("cron 规则 1"), "0 9 * * 1");
+  await user.click(view.getByRole("button", { name: "建立自动任务" }));
+
+  await waitFor(() => expect(writes()).toHaveLength(2));
+  expect(writes()[0]?.body).toEqual({
+    name: "每周客户反馈汇总",
+    target: {
+      kind: "waker",
+      agentId: "agent-a",
+      instruction: "1. 读取工单导出表\n2. 按优先级输出 3 条改进建议",
+    },
+    maxRuns: null,
+    endDate: null,
+  });
+});
+
 test("a refused automation shows the server's sentence verbatim and the form stays filled", async () => {
   const sentence = "最大运行次数至少为 1。";
   serve((method, path) =>
@@ -440,14 +475,18 @@ test("a refused automation shows the server's sentence verbatim and the form sta
       : accept(method, path, null),
   );
   const { view, user } = draw();
-  await user.type(view.getByLabelText("要做的事"), "每日巡检");
+  await user.type(view.getByLabelText("任务名称"), "每日巡检");
+  await user.type(view.getByLabelText("执行指令"), "检查核心服务健康状态");
   await user.type(view.getByLabelText("cron 规则 1"), "0 9 * * *");
   await user.type(view.getByLabelText("最大运行次数"), "0");
   await user.click(view.getByRole("button", { name: "建立自动任务" }));
 
   expect((await view.findByRole("alert")).textContent).toBe(sentence);
-  expect((view.getByLabelText("要做的事") as HTMLInputElement).value).toBe(
+  expect((view.getByLabelText("任务名称") as HTMLInputElement).value).toBe(
     "每日巡检",
+  );
+  expect((view.getByLabelText("执行指令") as HTMLTextAreaElement).value).toBe(
+    "检查核心服务健康状态",
   );
   // The cap is sent as typed; the rule is the server's.
   expect(writes()[0]?.body).toMatchObject({ maxRuns: 0 });
@@ -467,7 +506,7 @@ test("a refused trigger takes the half-made automation back and shows the refusa
   });
   const created: CreatedAutomation[] = [];
   const { view, user } = draw({ onCreated: (c) => created.push(c) });
-  await user.type(view.getByLabelText("要做的事"), "频繁检查");
+  await user.type(view.getByLabelText("任务名称"), "频繁检查");
   await user.type(view.getByLabelText("cron 规则 1"), "*/5 * * * *");
   await user.click(view.getByRole("button", { name: "建立自动任务" }));
 
@@ -493,6 +532,6 @@ test("nothing to submit until there is a job, and the last trigger cannot be rem
       .getByRole("button", { name: "移除触发条件 1" })
       .hasAttribute("disabled"),
   ).toBe(true);
-  await user.type(view.getByLabelText("要做的事"), "x");
+  await user.type(view.getByLabelText("任务名称"), "x");
   expect(submit.hasAttribute("disabled")).toBe(false);
 });

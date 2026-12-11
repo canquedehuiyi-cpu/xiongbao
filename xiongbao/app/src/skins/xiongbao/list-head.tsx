@@ -2,11 +2,11 @@ import type { ReactNode } from "react";
 import type { Rail } from "@/lib/navigation";
 import { RAIL_LABELS } from "./rail";
 
-/** 设计稿 `.icon-btn`：30px 的圆角方块，细描边。 */
+/** 精修图标按钮：28px 圆角方块，1px 发丝描边与柔和悬停反馈。 */
 export const iconButtonClassName =
-  "grid size-[30px] shrink-0 place-items-center rounded-(--wb-radius-sm) border border-(--wb-line2) bg-(--wb-card) text-(--wb-fg2) outline-none hover:text-(--wb-fg) focus-visible:outline-2 focus-visible:outline-(--wb-accent) [&>svg]:size-4";
+  "grid size-[28px] shrink-0 place-items-center rounded-[8px] border border-(--wb-line2) bg-(--wb-card) text-(--wb-fg2) shadow-(--wb-inset) outline-none transition-colors hover:bg-(--wb-hover) hover:text-(--wb-fg) focus-visible:outline-2 focus-visible:outline-(--wb-accent) [&>svg]:size-4";
 
-/** 设计稿 `.list-head`：列表栏顶上的入口名字，右边可以放按钮。 */
+/** 列表栏页头：紧凑 15px 半粗标题，右侧放主动作按钮。 */
 export function ListHead({
   rail,
   children,
@@ -16,8 +16,8 @@ export function ListHead({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-2 px-4 pt-4 pb-2.5">
-      <h2 className="m-0 flex-1 font-bold text-(--wb-fg) text-[17px] tracking-[-.01em]">
+    <div className="flex items-center gap-2 px-4 pt-3.5 pb-2.5">
+      <h2 className="m-0 flex-1 font-semibold text-(--wb-fg) text-[15px] tracking-[-0.015em]">
         {RAIL_LABELS[rail]}
       </h2>
       {children}

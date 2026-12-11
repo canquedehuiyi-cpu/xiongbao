@@ -23,13 +23,13 @@ import { ListHead } from "./list-head";
 import { currentMeLink, useMeMenu } from "./me-page";
 import { MessageList } from "./message-list";
 
-/** 设计稿 `.row`：一行一个入口，12px 圆角，悬停铺 `--wb-hover`，当前页抬成一张卡。 */
+/** 精修列表行：10px 圆角，悬停微亮，当前页呈带发丝描边与顶缘内高光的卡片态。 */
 const rowClassName =
-  "flex min-h-[44px] w-full min-w-0 items-center gap-[11px] rounded-(--wb-radius) border-0 bg-transparent px-[10px] py-2 text-left text-(--wb-fg) text-[14px] outline-none hover:bg-(--wb-hover) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:bg-(--wb-card) aria-[current=page]:shadow-(--wb-row-shadow) [&>svg]:size-[18px] [&>svg]:shrink-0 [&>svg]:text-(--wb-accent)";
+  "flex min-h-[40px] w-full min-w-0 items-center gap-2.5 rounded-[10px] border border-transparent bg-transparent px-2.5 py-2 text-left text-(--wb-fg2) text-[13.5px] outline-none transition-colors hover:bg-(--wb-hover) hover:text-(--wb-fg) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:border-(--wb-line2) aria-[current=page]:bg-(--wb-card) aria-[current=page]:text-(--wb-fg) aria-[current=page]:shadow-(--wb-row-shadow) [&>svg]:size-[17px] [&>svg]:shrink-0 [&>svg]:text-(--wb-muted) aria-[current=page]:[&>svg]:text-(--wb-accent)";
 
-/** 设计稿 `.sec`：分组的小标题。 */
+/** 分组小标题：11px 克制大写追踪字距。 */
 const sectionClassName =
-  "flex justify-between px-[10px] pt-3 pb-1.5 font-semibold text-(--wb-muted) text-[11px] tracking-[.06em]";
+  "flex justify-between px-2.5 pt-3.5 pb-1.5 font-semibold text-(--wb-muted) text-[11px] uppercase tracking-[.06em]";
 
 /**
  * 一个链接行：图标、名字，可选第二行。打开着的那一页标 `aria-current`（由 `current` 决定）。
