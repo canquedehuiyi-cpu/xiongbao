@@ -637,7 +637,11 @@ import { createEvidenceGate } from "./tasks/evidence-gate";
 import { CHECK_READ_MAX } from "./tasks/file-evidence";
 import { createNudgeRuns } from "./tasks/nudge-run";
 import { createTaskProjector } from "./tasks/projector";
-import { createRerunRunner, rerunBouncesOf } from "./tasks/rerun-gate";
+import {
+  createRerunRunner,
+  RECOMPUTE_BOUNCE_KEY,
+  rerunBouncesOf,
+} from "./tasks/rerun-gate";
 import { createTaskRoutes } from "./tasks/routes";
 import { createTaskRunner } from "./tasks/runner";
 import { createTaskStore } from "./tasks/store";
@@ -3041,6 +3045,9 @@ await startupLifecycle.run(async (startup) => {
        * 交付时复跑核对命令（`tasks/rerun-gate.ts`）：在员工自己的座位上、以这一轮的人的身份执行，和电脑工具一样
        * 先问这个人能不能用这台电脑；先用审批服务只读预判，真执行时也不开审批请求。没有电脑时都记「未复核」。
        */
+      // 汇总表核算对不上挡回的次数（`tasks/recompute-check.ts`）：满两次后照收，记「核算不一致」。
+      recomputeBounces: (tenantId, taskId) =>
+        rerunBouncesOf(database, tenantId, taskId, RECOMPUTE_BOUNCE_KEY),
       rerun: {
         cardHistory: (tenantId, taskId) =>
           evidenceGate.cardHistory(tenantId, taskId),
