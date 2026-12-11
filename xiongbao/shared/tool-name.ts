@@ -413,8 +413,8 @@ export function approvalDetails(
 /**
  * What an approval would do, as every surface that asks shows it before anyone decides: the card in
  * the conversation, the approvals list and the detail page (online audit P1, readable command
- * approvals). A command is its own text, where it runs and how long it may take; the card's title
- * only says 「执行命令（在 workspace 中）」, and the command itself showed only once the step was
+ * approvals). A command is its own text, where it runs (only a folder's is known) and how long it
+ * may take; the card's title only says 「执行命令（在 workspace 中）」, and the command itself showed only once the step was
  * refused. Anything else is its arguments as labelled lines (`approvalDetails`).
  *
  * `args` is what the server sent, already masked (`approvalArgsPreview`); nothing here un-masks or
@@ -422,7 +422,7 @@ export function approvalDetails(
  * nothing a person approves.
  */
 export type ApprovalContent =
-  | { kind: "command"; command: string; where: string; timeout?: string }
+  | { kind: "command"; command: string; where?: string; timeout?: string }
   | { kind: "fields"; fields: { label: string; value: string }[] };
 
 const COMMAND_TOOLS = new Set(["computer_run_command", "host/run_command"]);
@@ -450,9 +450,12 @@ export function approvalContent(action: {
     return {
       kind: "command",
       command: args.command,
-      where: folder
-        ? folderPlace(action.target)
-        : `员工自己的电脑（${action.scope}）`,
+      /*
+       * Only a folder's command says where it runs. `computer_run_command` runs on the Bot's own
+       * computer, on the person's paired computer, or in their current project's folder, and its
+       * approval (scope "workspace") does not say which: no place beats a wrong one.
+       */
+      ...(folder ? { where: folderPlace(action.target) } : {}),
       ...(timeout ? { timeout } : {}),
     };
   }

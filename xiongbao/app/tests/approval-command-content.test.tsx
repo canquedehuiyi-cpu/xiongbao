@@ -101,6 +101,8 @@ const clickOnPage: Request = {
 };
 
 const requests = [onComputer, onHostFolder, clickOnPage];
+/** Every decision a card sent, by approval id. */
+const decided: string[] = [];
 let originalFetch: typeof fetch;
 
 beforeAll(() => {
@@ -127,6 +129,13 @@ beforeAll(() => {
       (request) => url.pathname === `/api/approvals/${request.id}`,
     );
     if (one) return Response.json(one);
+    const decision = requests.find(
+      (request) => url.pathname === `/api/approvals/${request.id}/decision`,
+    );
+    if (decision) {
+      decided.push(decision.id);
+      return Response.json({ ...decision, status: "approved" });
+    }
     if (url.pathname === "/api/me")
       return Response.json({
         user: {
@@ -194,14 +203,19 @@ function contentOf(root: ParentNode, id: string) {
   return block as HTMLElement;
 }
 
-test("the card in the conversation shows the command, where it runs and its timeout before anyone decides", async () => {
+test("the card in the conversation shows the command and its timeout before anyone decides", async () => {
   const view = card("call-cmd-1");
   await view.findByRole("region", { name: "等你批准" });
   const block = contentOf(view.container, "cmd-1");
   expect(block.textContent).toContain("命令");
   expect(block.querySelector("pre")?.textContent).toBe(COMMAND);
-  expect(block.textContent).toContain("执行位置");
-  expect(block.textContent).toContain("员工自己的电脑（workspace）");
+  /*
+   * Not where it runs: the same tool runs on the Bot's own computer, on the person's paired
+   * computer, or in their current project's folder, and the approval does not say which. A wrong
+   * place on an approval is worse than none.
+   */
+  expect(block.textContent).not.toContain("执行位置");
+  expect(block.textContent).not.toContain("员工自己的电脑");
   expect(block.textContent).toContain("超时");
   expect(block.textContent).toContain("5 分钟");
   // Read-only: nothing on the card edits what was asked.
@@ -230,6 +244,28 @@ test("another action's details are there to open, not spread over the card", asy
   expect(folded?.open).toBe(false);
   expect(block.textContent).toContain("你好");
   expect(block.textContent).not.toContain("e4");
+});
+
+test("Enter on 查看具体内容 opens the details and decides nothing", async () => {
+  const view = card("call-click-1");
+  await view.findByRole("region", { name: "等你批准" });
+  const block = contentOf(view.container, "click-1");
+  const summary = (block.closest("details") ?? block).querySelector(
+    "summary",
+  ) as HTMLElement;
+  summary.focus();
+  expect(document.activeElement).toBe(summary);
+  const enter = new KeyboardEvent("keydown", {
+    key: "Enter",
+    code: "Enter",
+    bubbles: true,
+    cancelable: true,
+  });
+  summary.dispatchEvent(enter);
+  await settleReactWork();
+  expect(decided).toEqual([]);
+  // The browser's own Enter on a summary (opening it) is not taken away.
+  expect(enter.defaultPrevented).toBe(false);
 });
 
 test("the approvals list shows the same command block instead of raw JSON", async () => {

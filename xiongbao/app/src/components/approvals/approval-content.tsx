@@ -44,7 +44,7 @@ export function ApprovalContent({
             </pre>
           </dd>
         </div>
-        <Line label="执行位置" value={content.where} />
+        {content.where ? <Line label="执行位置" value={content.where} /> : null}
         {content.timeout ? <Line label="超时" value={content.timeout} /> : null}
       </dl>
     );
