@@ -243,7 +243,11 @@ describe("员工侧提示：程序也是交付项", () => {
 });
 
 describe("员工侧提示：汇总表写口径、用代码算", () => {
-  test("deliver_task 的说明和短说明都讲 recompute 和不要心算", () => {
+  /*
+   * 短说明（每轮都发）不讲 recompute：它放在接活回执的 summaryNote 里给一次，免得每轮多带几百字
+   * （`tests/delivery-tools.integration.test.ts` 的接活回执测试、`tests/delivery-tools-limits.test.ts`）。
+   */
+  test("deliver_task 的完整说明讲 recompute 和不要心算", () => {
     const [, deliver] = deliveryTools({
       delivery: {} as never,
       gate: {} as never,
@@ -251,12 +255,8 @@ describe("员工侧提示：汇总表写口径、用代码算", () => {
       ownerUserId: "o",
       agentId: "a",
     });
-    for (const text of [
-      deliver?.description ?? "",
-      TOOL_BRIEFS.deliver_task?.description ?? "",
-    ]) {
-      expect(text).toContain("recompute");
-      expect(text).toContain("金额、合计、笔数用代码从来源数据算");
-    }
+    const text = deliver?.description ?? "";
+    expect(text).toContain("recompute");
+    expect(text).toContain("金额、合计、笔数用代码从来源数据算");
   });
 });

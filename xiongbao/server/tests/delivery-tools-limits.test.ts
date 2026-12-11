@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { z } from "zod";
+import { TOOL_BRIEFS } from "../src/agents/prompt-slim";
 import { withinModelRun } from "../src/models/token-metering";
 import { deliveryTools } from "../src/tasks/delivery-tools";
 
@@ -147,4 +149,32 @@ test("recompute 的列数超限：execute 报一行中文，说清超了多少",
     "Refused. 第 1 个交付物的 recompute.source 要写来源文件的路径。",
   );
   expect((await call(summary(base))).startsWith("Refused.")).toBe(false);
+});
+
+test("每轮发给模型的 deliver_task 不带 recompute 的结构和说明：写法在接活回执里给", () => {
+  const schema = z.toJSONSchema(deliver().parameters, {
+    unrepresentable: "any",
+    io: "input",
+  }) as unknown as {
+    properties: {
+      items: { items: { properties: Record<string, unknown> } };
+    };
+  };
+  expect(schema.properties.items.items.properties.recompute).toEqual({});
+  expect(TOOL_BRIEFS.deliver_task?.description).not.toContain("recompute");
+});
+
+test("recompute 写错形状：execute 报一行中文，说清该怎么写", async () => {
+  const reply = await call({
+    items: [
+      {
+        kind: "workspace_file",
+        ref: "r.csv",
+        recompute: { source: "s.csv", group_by: "省份", sum: ["金额"] },
+      },
+    ],
+  });
+  expect(reply).toBe(
+    "Refused. 第 1 个交付物的 recompute 写法不对：source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名。",
+  );
 });

@@ -193,7 +193,11 @@ const deliverBase = z.object({
         title: z.string().optional(),
         port: z.number().optional(),
         path: z.string().optional(),
-        recompute: recomputeSchema.optional(),
+        /*
+         * 不展开结构：这个 schema 每轮都发给模型，展开要多带几百字（`tests/prompt-budget.test.ts`）。
+         * 形状由 `deliverSchema` 按 `recomputeSchema` 查，写法在接活回执的 summaryNote 里给。
+         */
+        recompute: z.unknown().optional(),
       }),
     )
     .max(30)
@@ -224,52 +228,69 @@ const RECOMPUTE_GROUPS_MAX = 3;
 const RECOMPUTE_SUMS_MAX = 5;
 const RECOMPUTE_WHERE_MAX = 5;
 const TITLE_MAX = 200;
-const deliverSchema = deliverBase.superRefine((value, ctx) => {
-  const refuse = (message: string) => ctx.addIssue({ code: "custom", message });
-  if (value.rerun.length > RERUN_MAX)
-    refuse(
-      `rerun 写了 ${value.rerun.length} 条，最多 ${RERUN_MAX} 条：只留最能证明结果的几条。`,
-    );
-  if (value.checks.length > CHECKS_MAX)
-    refuse(
-      `checks 写了 ${value.checks.length} 条，最多 ${CHECKS_MAX} 条：合并相近的几条。`,
-    );
-  const long = value.items.findIndex(
-    (entry) => (entry.title?.length ?? 0) > TITLE_MAX,
-  );
-  if (long >= 0)
-    refuse(
-      `第 ${long + 1} 个交付物的 title 有 ${value.items[long]?.title?.length} 字，超过 ${TITLE_MAX} 字：写成一句短名称。`,
-    );
-  overLong(
-    value.rerun,
-    "rerun",
-    "rerun 只写直接调用的核对命令（如「bun test 路径」）；长的核对逻辑复跑不了，改在 checks 写「无法复跑：原因」。",
-    ctx,
-  );
-  overLong(value.checks, "checks", "拆成几条短的，每条一件事。", ctx);
-  value.items.forEach((entry, index) => {
-    const summary = entry.recompute;
-    if (!summary) return;
-    const at = `第 ${index + 1} 个交付物的 recompute`;
-    if (!summary.source.trim()) refuse(`${at}.source 要写来源文件的路径。`);
-    if (summary.group_by.length > RECOMPUTE_GROUPS_MAX)
+const RECOMPUTE_SHAPE =
+  "source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名";
+const deliverSchema = deliverBase
+  .superRefine((value, ctx) => {
+    const refuse = (message: string) =>
+      ctx.addIssue({ code: "custom", message });
+    if (value.rerun.length > RERUN_MAX)
       refuse(
-        `${at}.group_by 写了 ${summary.group_by.length} 列，最多 ${RECOMPUTE_GROUPS_MAX} 列。`,
+        `rerun 写了 ${value.rerun.length} 条，最多 ${RERUN_MAX} 条：只留最能证明结果的几条。`,
       );
-    if (summary.sum.length === 0)
-      refuse(`${at}.sum 至少写 1 列，要核对的金额列。`);
-    if (summary.sum.length > RECOMPUTE_SUMS_MAX)
+    if (value.checks.length > CHECKS_MAX)
       refuse(
-        `${at}.sum 写了 ${summary.sum.length} 列，最多 ${RECOMPUTE_SUMS_MAX} 列。`,
+        `checks 写了 ${value.checks.length} 条，最多 ${CHECKS_MAX} 条：合并相近的几条。`,
       );
-    const conditions = Object.keys(summary.where ?? {}).length;
-    if (conditions > RECOMPUTE_WHERE_MAX)
+    const long = value.items.findIndex(
+      (entry) => (entry.title?.length ?? 0) > TITLE_MAX,
+    );
+    if (long >= 0)
       refuse(
-        `${at}.where 写了 ${conditions} 个条件，最多 ${RECOMPUTE_WHERE_MAX} 个。`,
+        `第 ${long + 1} 个交付物的 title 有 ${value.items[long]?.title?.length} 字，超过 ${TITLE_MAX} 字：写成一句短名称。`,
       );
-  });
-});
+    overLong(
+      value.rerun,
+      "rerun",
+      "rerun 只写直接调用的核对命令（如「bun test 路径」）；长的核对逻辑复跑不了，改在 checks 写「无法复跑：原因」。",
+      ctx,
+    );
+    overLong(value.checks, "checks", "拆成几条短的，每条一件事。", ctx);
+    value.items.forEach((entry, index) => {
+      if (entry.recompute === undefined) return;
+      const at = `第 ${index + 1} 个交付物的 recompute`;
+      const shaped = recomputeSchema.safeParse(entry.recompute);
+      if (!shaped.success) {
+        refuse(`${at} 写法不对：${RECOMPUTE_SHAPE}。`);
+        return;
+      }
+      const summary = shaped.data;
+      if (!summary.source.trim()) refuse(`${at}.source 要写来源文件的路径。`);
+      if (summary.group_by.length > RECOMPUTE_GROUPS_MAX)
+        refuse(
+          `${at}.group_by 写了 ${summary.group_by.length} 列，最多 ${RECOMPUTE_GROUPS_MAX} 列。`,
+        );
+      if (summary.sum.length === 0)
+        refuse(`${at}.sum 至少写 1 列，要核对的金额列。`);
+      if (summary.sum.length > RECOMPUTE_SUMS_MAX)
+        refuse(
+          `${at}.sum 写了 ${summary.sum.length} 列，最多 ${RECOMPUTE_SUMS_MAX} 列。`,
+        );
+      const conditions = Object.keys(summary.where ?? {}).length;
+      if (conditions > RECOMPUTE_WHERE_MAX)
+        refuse(
+          `${at}.where 写了 ${conditions} 个条件，最多 ${RECOMPUTE_WHERE_MAX} 个。`,
+        );
+    });
+  })
+  .transform((value) => ({
+    ...value,
+    items: value.items.map(({ recompute, ...entry }) =>
+      recompute === undefined
+        ? entry
+        : { ...entry, recompute: recomputeSchema.parse(recompute) },
+    ),
+  }));
 const extensionSchema = z.object({
   due_at: z.string().trim().min(1).max(100),
   reason: z.string().trim().min(1, "reason 不能为空").max(500),
@@ -561,6 +582,8 @@ export function deliveryTools(options: {
                   "交付时在交付物标题或自查里逐条写到这些必需项的原词。",
               }
             : {}),
+          // 汇总表的 recompute 写法只在这里给一次，不放进每轮都发的 deliver_task 说明里（提示词体积）。
+          summaryNote: RECOMPUTE_HINT,
           note: dueAt
             ? `已接下，预计 ${localTime(dueAt, timeZone)} 交。做完用 deliver_task 交付物和自查；交不了就用 request_extension。`
             : due && due.at === null

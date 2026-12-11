@@ -58,6 +58,7 @@ import { appendTaskEvent, listTaskEvents } from "../src/tasks/events";
 import { createEvidenceGate } from "../src/tasks/evidence-gate";
 import { noteAttachedFastPath } from "../src/tasks/fastpath-gate";
 import type { FileProbe } from "../src/tasks/file-evidence";
+import { RECOMPUTE_HINT } from "../src/tasks/physical-gate";
 import {
   createTaskProjector,
   type TaskProjector,
@@ -609,6 +610,7 @@ describe("accept_task", () => {
     expect(got.requiredNote).toBe(
       "交付时在交付物标题或自查里逐条写到这些必需项的原词。",
     );
+    expect(got.summaryNote).toBe(RECOMPUTE_HINT);
     const without = await turn({
       tenantId,
       agentId: `agent-${suite}-req-b`,
@@ -622,6 +624,7 @@ describe("accept_task", () => {
     const none = parsed(without.results[0] ?? "{}");
     expect(none.requiredItems).toBeUndefined();
     expect(none.requiredNote).toBeUndefined();
+    expect(none.summaryNote).toBe(RECOMPUTE_HINT);
   });
 
   test("accept_task without due_at sets due_reported false", async () => {

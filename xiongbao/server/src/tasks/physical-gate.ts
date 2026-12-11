@@ -149,4 +149,4 @@ export function physicalBounceNote(): string {
  * 交付说明里关于汇总表的那句（规格 2026-12-11-delivery-file-checks §4.5），长短两份说明共用。
  */
 export const RECOMPUTE_HINT =
-  "交付的 CSV/JSON 会被检查格式；汇总表（按某列分组求和、计数）在 workspace_file 上写 recompute（source、where、group_by、sum、count_as）声明口径，服务器从来源文件重算核对。金额、合计、笔数用代码从来源数据算，不要心算。";
+  "交付的 CSV/JSON 会被检查格式。交汇总表（按某列分组求和、计数）时，在那个 workspace_file 上写 recompute 声明口径：source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名；服务器从来源文件重算核对。金额、合计、笔数用代码从来源数据算，不要心算。";
