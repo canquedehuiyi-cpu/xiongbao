@@ -320,6 +320,7 @@ tests/fixed-employees.test.tsx
 tests/folder-step-words.test.tsx
 tests/follow-intent.test.ts
 tests/form-submit-controls.test.ts
+tests/gallery-arguments-check.test.ts
 tests/gallery-card-markdown.test.tsx
 tests/gallery-components.test.tsx
 tests/gallery-failed-call.test.tsx
