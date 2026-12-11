@@ -202,4 +202,119 @@ describe("runner files.stat & files.read_bytes", () => {
       },
     });
   });
+
+  test("生产分发器对 files.stat / files.read_bytes 旁路日志落盘，且直接调用 journal 也不留存 Base64 字节", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { createRunnerDispatcher } = await import("../src/dispatch");
+    const { createActionJournal } = await import("../src/journal");
+
+    const { execute } = setup();
+    const journalFile = join(
+      mkdtempSync(join(scratch, "journal-")),
+      "actions.sqlite",
+    );
+    const journal = createActionJournal(journalFile);
+    const dispatch = createRunnerDispatcher(journal, execute);
+
+    try {
+      const sent: Record<string, unknown>[] = [];
+      await dispatch(
+        "tenant-1",
+        {
+          type: "action",
+          id: "req-1",
+          key: "probe-stat-1",
+          action: "files.stat",
+          payload: { path: "reports/summary.csv" },
+        },
+        (frame) => sent.push(frame),
+      );
+      await dispatch(
+        "tenant-1",
+        {
+          type: "action",
+          id: "req-2",
+          key: "probe-read-1",
+          action: "files.read_bytes",
+          payload: { path: "reports/summary.csv", maxBytes: 1024 },
+        },
+        (frame) => sent.push(frame),
+      );
+
+      expect(sent).toHaveLength(2);
+      expect(sent[0]).toMatchObject({
+        type: "result",
+        id: "req-1",
+        ok: true,
+        output: { status: "ok", kind: "file", bytes: 8 },
+      });
+      expect(sent[1]).toMatchObject({
+        type: "result",
+        id: "req-2",
+        ok: true,
+        output: {
+          status: "ok",
+          bytes: 8,
+          dataBase64: Buffer.from("a,b\n1,2\n").toString("base64"),
+        },
+      });
+
+      const ro = new Database(journalFile, { readonly: true });
+      try {
+        expect(
+          ro
+            .query<{ count: number }, []>(
+              "SELECT COUNT(*) AS count FROM actions",
+            )
+            .get()?.count,
+        ).toBe(0);
+      } finally {
+        ro.close();
+      }
+
+      // 纵深防御：即使直接经过 journal.execute，也不会将 dataBase64 写入 SQLite
+      const directLive = await journal.execute(
+        "tenant-1",
+        "direct-read-1",
+        {
+          action: "files.read_bytes",
+          payload: { path: "reports/summary.csv", maxBytes: 1024 },
+        },
+        execute,
+      );
+      expect(JSON.stringify(directLive)).toContain(
+        Buffer.from("a,b\n1,2\n").toString("base64"),
+      );
+
+      const ro2 = new Database(journalFile, { readonly: true });
+      try {
+        const rows = ro2
+          .query<{ outcome: string }, []>("SELECT outcome FROM actions")
+          .all();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.outcome).not.toContain("dataBase64");
+        expect(rows[0]?.outcome).not.toContain(
+          Buffer.from("a,b\n1,2\n").toString("base64"),
+        );
+      } finally {
+        ro2.close();
+      }
+
+      const replayed = await journal.execute(
+        "tenant-1",
+        "direct-read-1",
+        {
+          action: "files.read_bytes",
+          payload: { path: "reports/summary.csv", maxBytes: 1024 },
+        },
+        execute,
+      );
+      expect(replayed).toEqual({
+        ok: false,
+        error: "File probe bytes are not retained for replay.",
+      });
+    } finally {
+      journal.close();
+    }
+  });
 });
