@@ -18,13 +18,31 @@ import type { BindingTransport, DeliverySender, TextTransport } from "./types";
  */
 
 /** 支持人级身份绑定与双向对话的国内 IM 通道。 */
-export const PERSON_IM_TRANSPORTS = ["wechat", "feishu"] as const;
+export const PERSON_IM_TRANSPORTS = [
+  "wechat",
+  "feishu",
+  "dingtalk",
+  "wecom",
+] as const;
 export type PersonImTransport = (typeof PERSON_IM_TRANSPORTS)[number];
 
 export function isPersonImTransport(
   transport: string,
 ): transport is PersonImTransport {
   return (PERSON_IM_TRANSPORTS as readonly string[]).includes(transport);
+}
+
+export function personImLabel(transport: PersonImTransport): string {
+  switch (transport) {
+    case "feishu":
+      return "飞书";
+    case "dingtalk":
+      return "钉钉";
+    case "wecom":
+      return "企业微信";
+    case "wechat":
+      return "微信";
+  }
 }
 
 export type CardActionKind = "approval" | "handin" | "overdue" | "pick_agent";
@@ -204,7 +222,14 @@ export type CardActionClaims = {
 
 export type CardActionSigner = {
   seal(
-    input: Omit<CardActionClaims, "expiresAtMs"> & { ttlMs?: number },
+    input: Omit<CardActionClaims, "expiresAtMs"> & {
+      ttlMs?: number;
+      /**
+       * 生成紧凑格式（`xbca2.`）：将 `connectionId` 与 `ownerUserId` 绑定进 GCM AAD，
+       * 使常规 UUID 令牌总长度严格控制在 128 字符以内，满足企业微信模板卡片 `button_list[].key` 上限。
+       */
+      compact?: boolean;
+    },
   ): string;
   open(
     token: string,
@@ -214,9 +239,36 @@ export type CardActionSigner = {
 
 const CARD_TOKEN_AAD = Buffer.from("xiongbao.card-action.v1", "utf8");
 const CARD_TOKEN_PREFIX = "xbca1.";
+const COMPACT_TOKEN_PREFIX = "xbca2.";
 const DEFAULT_CARD_TOKEN_TTL_MS = 72 * 60 * 60 * 1000;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
+
+const KIND_LIST: readonly CardActionKind[] = [
+  "approval",
+  "handin",
+  "overdue",
+  "pick_agent",
+];
+const ACTION_LIST: readonly CardActionName[] = [
+  "allow_once",
+  "deny",
+  "allow_conversation",
+  "handled",
+  "accept",
+  "return",
+  "nudge",
+  "extend",
+  "cancel",
+  "pick",
+];
+
+function compactAad(connectionId: string, ownerUserId: string): Buffer {
+  return Buffer.from(
+    `xiongbao.card-action.v2\0${connectionId}\0${ownerUserId}`,
+    "utf8",
+  );
+}
 
 function deriveCardKey(secret: string): Buffer {
   return createHash("sha256")
@@ -229,6 +281,7 @@ function deriveCardKey(secret: string): Buffer {
  * 签发并校验不透明加密按钮动作令牌（AES-256-GCM）。
  * 外部平台仅看到随机密文，无法反推出内部审批 ID、任务 ID 或用户 ID；
  * 解封时强校验 `connectionId`、`ownerUserId` 与有效期。
+ * 支持标准格式（`xbca1.`）与紧凑 AAD 绑定格式（`xbca2.`，适配企业微信 128 字节 `EventKey` 上限）。
  */
 export function createCardActionSigner(
   secret: string,
@@ -238,6 +291,37 @@ export function createCardActionSigner(
   return {
     seal(input) {
       const ttlMs = input.ttlMs ?? DEFAULT_CARD_TOKEN_TTL_MS;
+      if (input.compact) {
+        const kindIdx = KIND_LIST.indexOf(input.kind);
+        const actionIdx = ACTION_LIST.indexOf(input.action);
+        if (kindIdx !== -1 && actionIdx !== -1) {
+          const expiresAtMs = now() + ttlMs;
+          const expSec = Math.max(
+            0,
+            Math.min(
+              0xffffffff,
+              ttlMs <= 0
+                ? Math.floor(expiresAtMs / 1000)
+                : Math.ceil(expiresAtMs / 1000),
+            ),
+          );
+          const refBytes = Buffer.from(input.refId, "utf8");
+          const plain = Buffer.allocUnsafe(6 + refBytes.byteLength);
+          plain[0] = kindIdx;
+          plain[1] = actionIdx;
+          plain.writeUInt32BE(expSec, 2);
+          refBytes.copy(plain, 6);
+          const iv = randomBytes(IV_BYTES);
+          const cipher = createCipheriv("aes-256-gcm", key, iv);
+          cipher.setAAD(compactAad(input.connectionId, input.ownerUserId));
+          const encrypted = Buffer.concat([
+            cipher.update(plain),
+            cipher.final(),
+          ]);
+          const tag = cipher.getAuthTag();
+          return `${COMPACT_TOKEN_PREFIX}${Buffer.concat([iv, tag, encrypted]).toString("base64url")}`;
+        }
+      }
       const payload = JSON.stringify({
         v: 1,
         c: input.connectionId,
@@ -258,7 +342,52 @@ export function createCardActionSigner(
       return `${CARD_TOKEN_PREFIX}${Buffer.concat([iv, tag, encrypted]).toString("base64url")}`;
     },
     open(token, expected) {
-      if (typeof token !== "string" || !token.startsWith(CARD_TOKEN_PREFIX)) {
+      if (typeof token !== "string") return null;
+      if (token.startsWith(COMPACT_TOKEN_PREFIX)) {
+        const body = token.slice(COMPACT_TOKEN_PREFIX.length);
+        if (body.length < 40 || body.length > 4096) return null;
+        let raw: Buffer;
+        try {
+          raw = Buffer.from(body, "base64url");
+        } catch {
+          return null;
+        }
+        if (raw.length <= IV_BYTES + TAG_BYTES + 6) return null;
+        const iv = raw.subarray(0, IV_BYTES);
+        const tag = raw.subarray(IV_BYTES, IV_BYTES + TAG_BYTES);
+        const ciphertext = raw.subarray(IV_BYTES + TAG_BYTES);
+        let plain: Buffer;
+        try {
+          const decipher = createDecipheriv("aes-256-gcm", key, iv);
+          decipher.setAAD(
+            compactAad(expected.connectionId, expected.ownerUserId),
+          );
+          decipher.setAuthTag(tag);
+          plain = Buffer.concat([
+            decipher.update(ciphertext),
+            decipher.final(),
+          ]);
+        } catch {
+          return null;
+        }
+        if (plain.byteLength <= 6) return null;
+        const kind = KIND_LIST[plain[0] ?? 255];
+        const action = ACTION_LIST[plain[1] ?? 255];
+        if (!kind || !action) return null;
+        const expiresAtMs = plain.readUInt32BE(2) * 1000;
+        if (expiresAtMs <= now()) return null;
+        const refId = plain.subarray(6).toString("utf8");
+        if (!refId) return null;
+        return {
+          connectionId: expected.connectionId,
+          ownerUserId: expected.ownerUserId,
+          kind,
+          refId,
+          action,
+          expiresAtMs,
+        };
+      }
+      if (!token.startsWith(CARD_TOKEN_PREFIX)) {
         return null;
       }
       const body = token.slice(CARD_TOKEN_PREFIX.length);

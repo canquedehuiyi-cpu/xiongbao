@@ -1116,6 +1116,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     let savedConn: ChatConnection | null = null;
     const storeStub: ChatAppStore = {
       getConnection: async () => savedConn,
+      readConnectionSecretRaw: async () => null,
       readConnectionSecret: async () => ({
         appSecret: SECRET_VALUE,
         encryptKey: ENCRYPT_KEY,

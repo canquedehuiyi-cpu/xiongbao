@@ -19,6 +19,8 @@ export const APPROVAL_VIAS = [
   "slack",
   "teams",
   "feishu",
+  "dingtalk",
+  "wecom",
 ] as const;
 export type ApprovalVia = (typeof APPROVAL_VIAS)[number];
 
@@ -29,6 +31,8 @@ export const APPROVAL_VIA_NAMES: Record<ApprovalVia, string> = {
   slack: "Slack",
   teams: "Teams",
   feishu: "飞书",
+  dingtalk: "钉钉",
+  wecom: "企业微信",
 };
 
 /** 说出来的渠道名：没记渠道（旧数据）或不认识的值退回「网页」。 */

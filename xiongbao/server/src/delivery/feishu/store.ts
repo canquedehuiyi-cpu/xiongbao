@@ -38,6 +38,11 @@ export type RedeemLinkCodeResult =
 
 export type ChatAppStore = {
   getConnection(platform: ChatAppPlatform): Promise<ChatConnection | null>;
+  readConnectionSecretRaw(
+    connection: Pick<ChatConnection, "credentialId">,
+    credentials: CredentialSecretReader,
+    encryptionKey: string,
+  ): Promise<string | null>;
   readConnectionSecret(
     connection: Pick<ChatConnection, "credentialId">,
     credentials: CredentialSecretReader,
@@ -103,6 +108,26 @@ export function createChatAppStore(
   const asStorePlatform = <T>(fn: () => Promise<T>): Promise<T> =>
     runAsTenant("platform", fn);
 
+  async function readConnectionSecretRaw(
+    connection: Pick<ChatConnection, "credentialId">,
+    credentials: CredentialSecretReader,
+    encryptionKey: string,
+  ): Promise<string | null> {
+    if (!connection.credentialId) return null;
+    const credentialId = connection.credentialId;
+    return asStorePlatform(async () => {
+      try {
+        return await decryptCredentialForUse(
+          encryptionKey,
+          credentials,
+          credentialId,
+        );
+      } catch {
+        return null;
+      }
+    });
+  }
+
   return {
     async getConnection(platform) {
       return asStorePlatform(async () => {
@@ -115,21 +140,16 @@ export function createChatAppStore(
       });
     },
 
+    readConnectionSecretRaw,
+
     async readConnectionSecret(connection, credentials, encryptionKey) {
-      if (!connection.credentialId) return null;
-      const credentialId = connection.credentialId;
-      return asStorePlatform(async () => {
-        try {
-          const raw = await decryptCredentialForUse(
-            encryptionKey,
-            credentials,
-            credentialId,
-          );
-          return parseFeishuSecretPayload(raw);
-        } catch {
-          return null;
-        }
-      });
+      const raw = await readConnectionSecretRaw(
+        connection,
+        credentials,
+        encryptionKey,
+      );
+      if (!raw) return null;
+      return parseFeishuSecretPayload(raw);
     },
 
     async upsertConnection(input) {

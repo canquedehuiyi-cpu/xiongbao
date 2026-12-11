@@ -6,8 +6,14 @@ export type DeliveryScope = {
 };
 /** Chat platforms reached through the OpenTag pairing (Channels SDK front for Slack and Teams). */
 export type ChatTransport = "slack" | "teams";
-/** `wechat` 是微信 ClawBot；`feishu` 是飞书企业自建应用（路线图 T-11）。 */
-export type BindingTransport = ChatTransport | "sms" | "wechat" | "feishu";
+/** `wechat` 是微信 ClawBot；`feishu` / `dingtalk` / `wecom` 是企业自建聊天应用（路线图 T-11 / T-12）。 */
+export type BindingTransport =
+  | ChatTransport
+  | "sms"
+  | "wechat"
+  | "feishu"
+  | "dingtalk"
+  | "wecom";
 export type DeliveryBinding = DeliveryScope & {
   id: string;
   transport: BindingTransport;

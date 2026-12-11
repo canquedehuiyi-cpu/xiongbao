@@ -41,7 +41,9 @@ export type UpdateTransport =
   | "sms"
   | "push"
   | "wechat"
-  | "feishu";
+  | "feishu"
+  | "dingtalk"
+  | "wecom";
 export const UPDATE_KINDS: readonly UpdateKind[] = [
   "progress",
   "decision",
@@ -55,6 +57,8 @@ export const UPDATE_TRANSPORTS: readonly UpdateTransport[] = [
   "push",
   "wechat",
   "feishu",
+  "dingtalk",
+  "wecom",
 ];
 
 /**

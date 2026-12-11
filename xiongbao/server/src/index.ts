@@ -312,6 +312,15 @@ import {
   users,
 } from "./db/schema";
 import { createCardActionSigner } from "./delivery/cards";
+import type { ChatCardBuilder } from "./delivery/chat-app/engine";
+import {
+  createDingTalkClient,
+  parseDingTalkSecretPayload,
+} from "./delivery/dingtalk/client";
+import { dingtalkEnabled } from "./delivery/dingtalk/config";
+import { createDingTalkInbound } from "./delivery/dingtalk/inbound";
+import { createDingTalkTransport } from "./delivery/dingtalk/transport";
+import { createDingTalkWsRunner } from "./delivery/dingtalk/ws";
 import { createFeishuClient } from "./delivery/feishu/client";
 import { feishuEnabled } from "./delivery/feishu/config";
 import {
@@ -352,6 +361,13 @@ import {
   createWechatTransport,
   createWechatWindow,
 } from "./delivery/wechat/transport";
+import {
+  createWeComClient,
+  parseWeComSecretPayload,
+} from "./delivery/wecom/client";
+import { wecomEnabled } from "./delivery/wecom/config";
+import { createWeComInbound } from "./delivery/wecom/inbound";
+import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { createDeviceQueue } from "./devices/queue";
 import {
@@ -4688,10 +4704,40 @@ await startupLifecycle.run(async (startup) => {
     keyEncryptionKey: config.keyEncryptionKey,
   });
   const feishuOn = feishuEnabled(process.env.FEISHU_ENABLED);
+  const dingtalkOn = dingtalkEnabled(process.env.DINGTALK_ENABLED);
+  const wecomOn = wecomEnabled(process.env.WECOM_ENABLED);
   const feishuStore = createChatAppStore(database);
   const feishuClient = createFeishuClient();
+  const dingtalkClient = createDingTalkClient();
+  const wecomClient = createWeComClient();
   const feishuCardSigner = createCardActionSigner(config.keyEncryptionKey);
   let feishuCardBuilder: FeishuCardBuilder | undefined;
+  let dingtalkCardBuilder: ChatCardBuilder | undefined;
+  let wecomCardBuilder: ChatCardBuilder | undefined;
+
+  const resolveDingTalkCreds = async (connection: {
+    appId: string;
+    credentialId: string | null;
+  }) => {
+    const raw = await feishuStore.readConnectionSecretRaw(
+      connection,
+      credentialStore,
+      config.keyEncryptionKey,
+    );
+    const secret = raw ? parseDingTalkSecretPayload(raw) : null;
+    return secret ? { appId: connection.appId, ...secret } : null;
+  };
+  const resolveWeComCreds = async (connection: {
+    credentialId: string | null;
+  }) => {
+    const raw = await feishuStore.readConnectionSecretRaw(
+      connection,
+      credentialStore,
+      config.keyEncryptionKey,
+    );
+    return raw ? parseWeComSecretPayload(raw) : null;
+  };
+
   const deliveryProviders = {
     ...configuredDeliveryProviders(
       config.publicUrl ??
@@ -4723,6 +4769,28 @@ await startupLifecycle.run(async (startup) => {
             },
             client: feishuClient,
             cards: () => feishuCardBuilder,
+            appUrl: config.appUrl ?? config.publicUrl ?? null,
+          }),
+        }
+      : {}),
+    ...(dingtalkOn
+      ? {
+          dingtalk: createDingTalkTransport({
+            store: feishuStore,
+            resolveSecret: resolveDingTalkCreds,
+            client: dingtalkClient,
+            cards: () => dingtalkCardBuilder,
+            appUrl: config.appUrl ?? config.publicUrl ?? null,
+          }),
+        }
+      : {}),
+    ...(wecomOn
+      ? {
+          wecom: createWeComTransport({
+            store: feishuStore,
+            resolveSecret: resolveWeComCreds,
+            client: wecomClient,
+            cards: () => wecomCardBuilder,
             appUrl: config.appUrl ?? config.publicUrl ?? null,
           }),
         }
@@ -5770,6 +5838,105 @@ await startupLifecycle.run(async (startup) => {
       },
     );
   }
+  let dingtalkInbound: ReturnType<typeof createDingTalkInbound> | undefined;
+  let dingtalkWsRunner: ReturnType<typeof createDingTalkWsRunner> | undefined;
+  if (dingtalkOn) {
+    dingtalkInbound = createDingTalkInbound({
+      database,
+      store: feishuStore,
+      resolveSecret: resolveDingTalkCreds,
+      client: dingtalkClient,
+      signer: feishuCardSigner,
+      deliveries: deliveryStore,
+      router: deliveryRouter,
+      channels: channelStore,
+      bots: agentProfileStore,
+      actorFor,
+      scopeFor: deliveryScopeFor,
+      approvals: approvalService,
+      delivery: deliveryLoop,
+      turns: cardTurns,
+      rounds: nudgeRuns,
+      timeZone: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).timeZone,
+      endOfDay: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).end,
+      appUrl: config.appUrl ?? config.publicUrl ?? null,
+    });
+    dingtalkCardBuilder = dingtalkInbound.cards;
+    const activeDingTalkInbound = dingtalkInbound;
+    dingtalkWsRunner = createDingTalkWsRunner({
+      client: dingtalkClient,
+      resolveConfig: async () => {
+        const conn = await feishuStore.getConnection("dingtalk");
+        if (!conn || conn.status === "disabled") return null;
+        const creds = await resolveDingTalkCreds(conn);
+        return creds
+          ? {
+              connectionId: conn.id,
+              appId: creds.appId,
+              appSecret: creds.appSecret,
+            }
+          : null;
+      },
+      onMessage: async (payload) => {
+        await activeDingTalkInbound.handleMessageEvent(payload);
+      },
+      onCardAction: async (payload) =>
+        activeDingTalkInbound.handleCardAction(payload),
+      onStatus: async (connectionId, status, error) => {
+        await feishuStore.setConnectionStatus(
+          connectionId,
+          status,
+          error ?? null,
+          status === "connected" ? new Date() : undefined,
+        );
+      },
+    });
+    const activeDingTalkWs = dingtalkWsRunner;
+    startup.acquireSync(
+      () => {
+        void feishuStore
+          .getConnection("dingtalk")
+          .then((conn) => {
+            if (conn && conn.status !== "disabled") {
+              activeDingTalkWs.start();
+            }
+          })
+          .catch(() => {});
+        return activeDingTalkWs;
+      },
+      async (runner) => {
+        await runner.stop();
+      },
+    );
+  }
+  let wecomInbound: ReturnType<typeof createWeComInbound> | undefined;
+  if (wecomOn) {
+    wecomInbound = createWeComInbound({
+      database,
+      store: feishuStore,
+      resolveSecret: resolveWeComCreds,
+      client: wecomClient,
+      signer: feishuCardSigner,
+      deliveries: deliveryStore,
+      router: deliveryRouter,
+      channels: channelStore,
+      bots: agentProfileStore,
+      actorFor,
+      scopeFor: deliveryScopeFor,
+      approvals: approvalService,
+      delivery: deliveryLoop,
+      turns: cardTurns,
+      rounds: nudgeRuns,
+      timeZone: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).timeZone,
+      endOfDay: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).end,
+      appUrl: config.appUrl ?? config.publicUrl ?? null,
+    });
+    wecomCardBuilder = wecomInbound.cards;
+  }
   const coworkerName = async (tenantId: string, agentId: string) =>
     (await agentProfileStore.get(await actorFor(tenantId), agentId))?.name ??
     null;
@@ -6500,6 +6667,8 @@ await startupLifecycle.run(async (startup) => {
           pushProjectId: deliveryProviders.pushProjectId,
           ...(wechatBind ? { wechat: wechatBind } : {}),
           feishu: feishuOn,
+          dingtalk: dingtalkOn,
+          wecom: wecomOn,
         },
         feishu: {
           authenticated: {
@@ -6535,6 +6704,43 @@ await startupLifecycle.run(async (startup) => {
               feishuInbound
                 ? feishuInbound.handleCardAction(payload)
                 : { toast: { type: "error", content: "飞书通道未启用。" } },
+          },
+        },
+        dingtalk: {
+          authenticated: {
+            enabled: dingtalkOn,
+            store: feishuStore,
+            credentials: credentialStore,
+            encryptionKey: config.keyEncryptionKey,
+            client: dingtalkClient,
+            deliveries: deliveryStore,
+            onConnectionChanged: (mode) => {
+              if (!dingtalkWsRunner) return;
+              if (mode === "ws") dingtalkWsRunner.reconnectNow();
+              else void dingtalkWsRunner.stop();
+            },
+          },
+        },
+        wecom: {
+          authenticated: {
+            enabled: wecomOn,
+            store: feishuStore,
+            credentials: credentialStore,
+            encryptionKey: config.keyEncryptionKey,
+            client: wecomClient,
+            deliveries: deliveryStore,
+          },
+          webhooks: {
+            enabled: wecomOn,
+            store: feishuStore,
+            resolveSecret: async () => {
+              const conn = await feishuStore.getConnection("wecom");
+              if (!conn) return null;
+              return resolveWeComCreds(conn);
+            },
+            onXmlEvent: async (fields) => {
+              if (wecomInbound) await wecomInbound.handleXmlEvent(fields);
+            },
           },
         },
         webhooks: {
