@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { LIBRARY_LOWER, LIBRARY_SCOPE } from "../../scripts/brand/guard/words";
 import { router } from "../src/router";
-import {
+import viteConfig, {
   routeBuildRollupOutputOptions,
   routeCodeSplittingOptions,
   selectedRouteSplitBehavior,
@@ -98,4 +99,17 @@ test("does not manually chunk lazy content or dependencies", () => {
       "/repo/node_modules/.bun/react-dom@19.2.0/node_modules/react-dom/client.js",
     ),
   ).toBeUndefined();
+});
+
+test("deduplicates streamdown so nested v1 does not emit duplicate Shiki chunks", () => {
+  expect(viteConfig.resolve?.dedupe).toContain("streamdown");
+});
+
+test("activity.ts reads the chat runtime hook from v2/context rather than the full v2 barrel", () => {
+  const source = readFileSync(
+    new URL("../src/lib/computers/activity.ts", import.meta.url),
+    "utf8",
+  );
+  expect(source).toContain(`from "${LIBRARY_SCOPE}react-core/v2/context"`);
+  expect(source).not.toContain(`from "${LIBRARY_SCOPE}react-core/v2"`);
 });

@@ -8,6 +8,7 @@
       "!.superpowers",
       "!**/.venv*",
       "!app/src/lib/generated/application-config.ts",
+      "!app/src/lib/generated/third-party-notices.json",
       "!app/src/routeTree.gen.ts",
       "!**/target",
       "!server/drizzle"
