@@ -26,6 +26,8 @@ const EXTENSION_MAP: Record<string, StructuredFileFormat> = {
   pptx: "pptx",
 };
 
+const PREDEFINED_XML_ENTITIES = new Set(["amp", "lt", "gt", "quot", "apos"]);
+
 /** Returns the structured format handled by this validator, or null for other file types. */
 export function structuredFileFormatOf(
   filePath: string,
@@ -77,119 +79,14 @@ function validateJson(bytes: Uint8Array): FileIntegrityResult {
   }
 }
 
-type CsvRow = { line: number; cells: string[] };
-
-function parseCsvRows(
-  text: string,
-): { ok: true; rows: CsvRow[] } | { ok: false; detail: string } {
-  const rows: CsvRow[] = [];
-  let row: string[] = [];
-  let rowLine = 1;
-  let field = "";
-  let inQuotes = false;
-  let justClosedQuote = false;
-  let fieldStarted = false;
-  let line = 1;
-
-  const pushRow = () => {
-    row.push(field);
-    field = "";
-    fieldStarted = false;
-    justClosedQuote = false;
-    // Ignore completely empty blank lines (including a trailing newline at EOF).
-    if (!(row.length === 1 && (row[0] ?? "").trim() === "")) {
-      rows.push({ line: rowLine, cells: row });
-    }
-    row = [];
-    rowLine = line;
-  };
-
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text.charAt(i);
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-          justClosedQuote = true;
-        }
-      } else {
-        if (ch === "\n") line += 1;
-        else if (ch === "\r") {
-          if (text[i + 1] === "\n") i += 1;
-          line += 1;
-        }
-        field += ch;
-      }
-      continue;
-    }
-
-    if (justClosedQuote) {
-      if (ch === ",") {
-        row.push(field);
-        field = "";
-        fieldStarted = false;
-        justClosedQuote = false;
-        continue;
-      }
-      if (ch === "\n" || ch === "\r") {
-        if (ch === "\r" && text[i + 1] === "\n") i += 1;
-        line += 1;
-        pushRow();
-        continue;
-      }
-      return {
-        ok: false,
-        detail: `CSV 第 ${rowLine} 行引号闭合后出现非法字符，请检查引号转义`,
-      };
-    }
-
-    if (ch === '"') {
-      if (!fieldStarted && field.length === 0) {
-        inQuotes = true;
-        fieldStarted = true;
-        continue;
-      }
-      return {
-        ok: false,
-        detail: `CSV 第 ${rowLine} 行出现未转义引号，请将含引号的字段用双引号包裹并写成 ""`,
-      };
-    }
-
-    if (ch === ",") {
-      row.push(field);
-      field = "";
-      fieldStarted = false;
-      continue;
-    }
-
-    if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && text[i + 1] === "\n") i += 1;
-      line += 1;
-      pushRow();
-      continue;
-    }
-
-    field += ch;
-    fieldStarted = true;
-  }
-
-  if (inQuotes) {
-    return {
-      ok: false,
-      detail: `CSV 第 ${rowLine} 行引号未闭合，文件可能被截断或格式损坏`,
-    };
-  }
-
-  if (fieldStarted || row.length > 0 || justClosedQuote) {
-    pushRow();
-  }
-
-  return { ok: true, rows };
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
 }
 
+/**
+ * Single-pass, O(1)-memory RFC 4180 CSV validator. Validates quoting, column counts against the
+ * header row, and non-empty data without retaining parsed rows or cell strings in memory.
+ */
 function validateCsv(bytes: Uint8Array): FileIntegrityResult {
   const text = decodeUtf8Strict(bytes);
   if (text === null || text.includes("\u0000")) {
@@ -205,38 +102,161 @@ function validateCsv(bytes: Uint8Array): FileIntegrityResult {
     };
   }
 
-  const parsed = parseCsvRows(text);
-  if (!parsed.ok) return parsed;
-  const { rows } = parsed;
-
-  if (rows.length === 0) {
-    return { ok: false, detail: "CSV 内容为空，没有任何有效数据行" };
-  }
-
-  const header = rows[0];
-  if (!header || header.cells.every((cell) => cell.trim() === "")) {
-    return { ok: false, detail: "CSV 表头为空" };
-  }
-  if (rows.length === 1) {
-    return { ok: false, detail: "CSV 只有表头没有数据行（空表）" };
-  }
-
-  const expectedCols = header.cells.length;
+  let headerCols: number | null = null;
+  let dataRows = 0;
   let hasDataValue = false;
-  for (let i = 1; i < rows.length; i += 1) {
-    const current = rows[i];
-    if (!current) continue;
-    if (current.cells.length !== expectedCols) {
+
+  let rowCols = 0;
+  let rowHasNonBlank = false;
+  let rowLine = 1;
+  let fieldStarted = false;
+  let fieldHasNonBlank = false;
+  let inQuotes = false;
+  let justClosedQuote = false;
+  let line = 1;
+
+  const finishCell = () => {
+    rowCols += 1;
+    if (fieldHasNonBlank) rowHasNonBlank = true;
+    fieldStarted = false;
+    fieldHasNonBlank = false;
+    justClosedQuote = false;
+  };
+
+  const finishRow = (): FileIntegrityResult | null => {
+    finishCell();
+    const cols = rowCols;
+    const nonBlank = rowHasNonBlank;
+    const thisRowLine = rowLine;
+    rowCols = 0;
+    rowHasNonBlank = false;
+    rowLine = line;
+
+    // Ignore completely blank single-column lines (including trailing newline at EOF).
+    if (cols === 1 && !nonBlank) {
+      return null;
+    }
+
+    if (headerCols === null) {
+      if (!nonBlank) {
+        return { ok: false, detail: "CSV 表头为空" };
+      }
+      headerCols = cols;
+      return null;
+    }
+
+    if (cols !== headerCols) {
       return {
         ok: false,
-        detail: `CSV 第 ${current.line} 行列数与表头不一致（表头 ${expectedCols} 列，该行 ${current.cells.length} 列）`,
+        detail: `CSV 第 ${thisRowLine} 行列数与表头不一致（表头 ${headerCols} 列，该行 ${cols} 列）`,
       };
     }
-    if (!hasDataValue && current.cells.some((cell) => cell.trim() !== "")) {
-      hasDataValue = true;
+    dataRows += 1;
+    if (nonBlank) hasDataValue = true;
+    return null;
+  };
+
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+
+    if (inQuotes) {
+      if (code === 0x22) {
+        // `"`
+        if (i + 1 < len && text.charCodeAt(i + 1) === 0x22) {
+          fieldHasNonBlank = true;
+          i += 1;
+        } else {
+          inQuotes = false;
+          justClosedQuote = true;
+        }
+      } else {
+        if (code === 0x0a) {
+          line += 1;
+        } else if (code === 0x0d) {
+          if (i + 1 < len && text.charCodeAt(i + 1) === 0x0a) i += 1;
+          line += 1;
+        } else if (!isAsciiWhitespace(code) && text.charAt(i).trim() !== "") {
+          fieldHasNonBlank = true;
+        }
+      }
+      continue;
+    }
+
+    if (justClosedQuote) {
+      if (code === 0x2c) {
+        // `,`
+        finishCell();
+        continue;
+      }
+      if (code === 0x0a || code === 0x0d) {
+        if (code === 0x0d && i + 1 < len && text.charCodeAt(i + 1) === 0x0a) {
+          i += 1;
+        }
+        line += 1;
+        const err = finishRow();
+        if (err) return err;
+        continue;
+      }
+      return {
+        ok: false,
+        detail: `CSV 第 ${rowLine} 行引号闭合后出现非法字符，请检查引号转义`,
+      };
+    }
+
+    if (code === 0x22) {
+      if (!fieldStarted) {
+        inQuotes = true;
+        fieldStarted = true;
+        continue;
+      }
+      return {
+        ok: false,
+        detail: `CSV 第 ${rowLine} 行出现未转义引号，请将含引号的字段用双引号包裹并写成 ""`,
+      };
+    }
+
+    if (code === 0x2c) {
+      finishCell();
+      continue;
+    }
+
+    if (code === 0x0a || code === 0x0d) {
+      if (code === 0x0d && i + 1 < len && text.charCodeAt(i + 1) === 0x0a) {
+        i += 1;
+      }
+      line += 1;
+      const err = finishRow();
+      if (err) return err;
+      continue;
+    }
+
+    fieldStarted = true;
+    if (!fieldHasNonBlank) {
+      if (!isAsciiWhitespace(code) && text.charAt(i).trim() !== "") {
+        fieldHasNonBlank = true;
+      }
     }
   }
 
+  if (inQuotes) {
+    return {
+      ok: false,
+      detail: `CSV 第 ${rowLine} 行引号未闭合，文件可能被截断或格式损坏`,
+    };
+  }
+
+  if (fieldStarted || rowCols > 0 || justClosedQuote) {
+    const err = finishRow();
+    if (err) return err;
+  }
+
+  if (headerCols === null) {
+    return { ok: false, detail: "CSV 内容为空，没有任何有效数据行" };
+  }
+  if (dataRows === 0) {
+    return { ok: false, detail: "CSV 只有表头没有数据行（空表）" };
+  }
   if (!hasDataValue) {
     return { ok: false, detail: "CSV 数据行全部为空（空表）" };
   }
@@ -502,10 +522,76 @@ function readZipEntryBytes(
   return { ok: true, data: raw };
 }
 
+function isValidXmlCodePoint(cp: number): boolean {
+  return (
+    cp === 0x9 ||
+    cp === 0xa ||
+    cp === 0xd ||
+    (cp >= 0x20 && cp <= 0xd7ff) ||
+    (cp >= 0xe000 && cp <= 0xfffd) ||
+    (cp >= 0x10000 && cp <= 0x10ffff)
+  );
+}
+
 /**
- * Minimal linear-time XML well-formedness check: verifies balanced element tags, properly closed
- * comments/PI/CDATA/attributes, and exactly one root element. Catches truncated or corrupt XML
- * without false positives on namespace prefixes or attributes containing `>`.
+ * Verifies every `&` in `xml[start..end)` is a well-formed predefined entity (`&amp;`, `&lt;`,
+ * `&gt;`, `&quot;`, `&apos;`) or valid XML 1.0 numeric character reference. Scans strictly inside
+ * `[start, end)` so total work across an entire document stays O(N).
+ */
+function hasValidXmlEntities(xml: string, start: number, end: number): boolean {
+  for (let pos = start; pos < end; pos += 1) {
+    if (xml.charCodeAt(pos) !== 0x26) continue; // `&`
+    let semi = -1;
+    const limit = Math.min(end, pos + 12);
+    for (let k = pos + 1; k < limit; k += 1) {
+      if (xml.charCodeAt(k) === 0x3b) {
+        // `;`
+        semi = k;
+        break;
+      }
+    }
+    if (semi === -1 || semi === pos + 1) return false;
+    const ref = xml.slice(pos + 1, semi);
+    if (ref.startsWith("#")) {
+      let cp: number;
+      if (ref.startsWith("#x") || ref.startsWith("#X")) {
+        const hex = ref.slice(2);
+        if (!/^[0-9A-Fa-f]{1,7}$/.test(hex)) return false;
+        cp = Number.parseInt(hex, 16);
+      } else {
+        const dec = ref.slice(1);
+        if (!/^[0-9]{1,8}$/.test(dec)) return false;
+        cp = Number.parseInt(dec, 10);
+      }
+      if (!isValidXmlCodePoint(cp)) return false;
+    } else if (!PREDEFINED_XML_ENTITIES.has(ref)) {
+      return false;
+    }
+    pos = semi;
+  }
+  return true;
+}
+
+/** Checks that text slice `xml[start..end)` contains valid entities and no bare `]]>`. */
+function isValidXmlText(xml: string, start: number, end: number): boolean {
+  if (start >= end) return true;
+  for (let k = start; k + 2 < end; k += 1) {
+    if (
+      xml.charCodeAt(k) === 0x5d &&
+      xml.charCodeAt(k + 1) === 0x5d &&
+      xml.charCodeAt(k + 2) === 0x3e
+    ) {
+      return false;
+    }
+  }
+  return hasValidXmlEntities(xml, start, end);
+}
+
+/**
+ * Minimal linear-time XML well-formedness check: verifies balanced element tags, valid entity
+ * references in text nodes and quoted attribute values, properly closed comments/PI/CDATA, and
+ * exactly one root element. Catches truncated or corrupt XML (including bare `&` in text/attrs)
+ * without false positives on namespace prefixes, comments, CDATA, or attributes containing `>`.
  */
 export function isWellFormedXml(xml: string): boolean {
   const stack: string[] = [];
@@ -520,8 +606,11 @@ export function isWellFormedXml(xml: string): boolean {
       if (xml.slice(i).trim().length > 0) return false;
       break;
     }
-    if (stack.length === 0 && xml.slice(i, lt).trim().length > 0) {
-      return false;
+    if (stack.length === 0) {
+      if (lt > i && xml.slice(i, lt).trim().length > 0) return false;
+    } else if (lt > i) {
+      // Text content inside an element: bare `&` and `]]>` are forbidden by XML 1.0.
+      if (!isValidXmlText(xml, i, lt)) return false;
     }
 
     if (xml.startsWith("<!--", lt)) {
@@ -586,12 +675,19 @@ export function isWellFormedXml(xml: string): boolean {
     if (!name || !/^[A-Za-z_][\w:.-]*$/.test(name)) return false;
 
     let quote: string | null = null;
+    let attrValueStart = -1;
     while (j < n) {
       const ch = xml.charAt(j);
       if (quote) {
-        if (ch === quote) quote = null;
+        if (ch === "<") return false;
+        if (ch === quote) {
+          if (!hasValidXmlEntities(xml, attrValueStart, j)) return false;
+          quote = null;
+          attrValueStart = -1;
+        }
       } else if (ch === '"' || ch === "'") {
         quote = ch;
+        attrValueStart = j + 1;
       } else if (ch === "<") {
         return false;
       } else if (ch === ">") {
@@ -655,7 +751,7 @@ function decodeXmlEntities(text: string): string {
 
 function extractTagTexts(xml: string, localTagPattern: string): string[] {
   const re = new RegExp(
-    `<(?:[A-Za-z_][\\w.-]*:)?(?:${localTagPattern})(?:\\s[^>]*)?>(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([^<]*))<\\/(?:[A-Za-z_][\\w.-]*:)?(?:${localTagPattern})>`,
+    `<(?:[A-Za-z_][\\w.-]*:)?(?:${localTagPattern})(?:\\s[^>]*)?(?<!\\/)>(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([^<]*))<\\/(?:[A-Za-z_][\\w.-]*:)?(?:${localTagPattern})>`,
     "g",
   );
   const values: string[] = [];
@@ -670,24 +766,88 @@ function parseSharedStrings(xml: string): string[] {
   // Each `<si>` entry in sharedStrings.xml may hold one `<t>` or multiple `<r><t>` rich-text runs.
   const items: string[] = [];
   const siRe =
-    /<(?:[A-Za-z_][\w.-]*:)?si(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?si>/g;
+    /<(?:[A-Za-z_][\w.-]*:)?si(?:\s[^>]*)?(?:(\/>)|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?si>)/g;
   for (const match of xml.matchAll(siRe)) {
-    const runs = extractTagTexts(match[1] ?? "", "t");
-    items.push(runs.join(""));
+    if (match[1]) {
+      items.push("");
+    } else {
+      const runs = extractTagTexts(match[2] ?? "", "t");
+      items.push(runs.join(""));
+    }
   }
   return items;
 }
 
+/** Finds the closing `>` of a start tag beginning at `tagStart`, respecting quoted attributes. */
+function findTagEnd(xml: string, tagStart: number): number {
+  let quote: string | null = null;
+  for (let i = tagStart + 1; i < xml.length; i += 1) {
+    const ch = xml.charAt(i);
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function localNameOf(tagName: string): string {
+  const colon = tagName.indexOf(":");
+  return colon === -1 ? tagName : tagName.slice(colon + 1);
+}
+
+/**
+ * Linear-time scan for populated cells in an XLSX worksheet XML. Distinguishes self-closing
+ * formatted empty cells (`<c r="A1" s="1"/>`) so sheets with tens of thousands of blank styled
+ * cells never trigger quadratic regex backtracking.
+ */
 function worksheetHasData(
   xml: string,
   sharedStrings: string[] | null,
 ): boolean {
-  // Inspect `<c ...>...</c>` cells so shared-string cells (`t="s"`) verify the referenced string is non-empty.
-  const cellRe =
-    /<(?:[A-Za-z_][\w.-]*:)?c(\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?c>/g;
-  for (const match of xml.matchAll(cellRe)) {
-    const attrs = match[1] ?? "";
-    const inner = match[2] ?? "";
+  let pos = 0;
+  const n = xml.length;
+  while (pos < n) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) break;
+    const next = xml.charAt(lt + 1);
+    if (next === "/" || next === "!" || next === "?") {
+      if (xml.startsWith("<!--", lt)) {
+        const end = xml.indexOf("-->", lt + 4);
+        if (end === -1) break;
+        pos = end + 3;
+      } else if (xml.startsWith("<![CDATA[", lt)) {
+        const end = xml.indexOf("]]>", lt + 9);
+        if (end === -1) break;
+        pos = end + 3;
+      } else {
+        const gt = xml.indexOf(">", lt + 2);
+        if (gt === -1) break;
+        pos = gt + 1;
+      }
+      continue;
+    }
+
+    let nameEnd = lt + 1;
+    while (nameEnd < n && !/[\s/>]/.test(xml.charAt(nameEnd))) nameEnd += 1;
+    const fullName = xml.slice(lt + 1, nameEnd);
+    const gt = findTagEnd(xml, lt);
+    if (gt === -1) break;
+
+    if (localNameOf(fullName) !== "c" || xml.charAt(gt - 1) === "/") {
+      pos = gt + 1;
+      continue;
+    }
+
+    const attrs = xml.slice(nameEnd, gt);
+    const closeTag = `</${fullName}>`;
+    const closeIdx = xml.indexOf(closeTag, gt + 1);
+    if (closeIdx === -1) break;
+
+    const inner = xml.slice(gt + 1, closeIdx);
     const isSharedString = /\bt\s*=\s*["']s["']/.test(attrs);
     if (isSharedString) {
       const indices = extractTagTexts(inner, "v");
@@ -703,12 +863,115 @@ function worksheetHasData(
           return true;
         }
       }
-      continue;
+    } else {
+      const texts = extractTagTexts(inner, "v|t|f");
+      if (texts.some((t) => t.trim().length > 0)) return true;
     }
-    const texts = extractTagTexts(inner, "v|t|f");
-    if (texts.some((t) => t.trim().length > 0)) return true;
+    pos = closeIdx + closeTag.length;
   }
   return false;
+}
+
+/**
+ * Checks whether a single `<p:sp>...</p:sp>` shape block represents a visible native vector shape
+ * (as opposed to an unstyled empty text placeholder from a slide layout).
+ */
+function isVisibleNativeShape(shapeInnerXml: string): boolean {
+  const isPlaceholder = /<(?:[A-Za-z_][\w.-]*:)?ph\b/.test(shapeInnerXml);
+
+  // Extract `<p:spPr>...</p:spPr>` if present (ignoring self-closing `<p:spPr/>`).
+  const spPrMatch =
+    /<(?:[A-Za-z_][\w.-]*:)?spPr(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?spPr>/.exec(
+      shapeInnerXml,
+    );
+  const spPr = spPrMatch?.[1] ?? "";
+
+  const hasExplicitFill =
+    /<(?:[A-Za-z_][\w.-]*:)?(?:solidFill|gradFill|pattFill|blipFill)\b/.test(
+      spPr,
+    );
+  const hasVisibleStroke = (() => {
+    const lnMatch =
+      /<(?:[A-Za-z_][\w.-]*:)?ln(?:\s[^>]*)?(?:(\/>)|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?ln>)/.exec(
+        spPr,
+      );
+    if (!lnMatch) return false;
+    if (lnMatch[1]) return true;
+    return !/<(?:[A-Za-z_][\w.-]*:)?noFill\b/.test(lnMatch[2] ?? "");
+  })();
+  const hasGeometry = /<(?:[A-Za-z_][\w.-]*:)?(?:prstGeom|custGeom)\b/.test(
+    spPr,
+  );
+
+  if (isPlaceholder) {
+    // An empty text placeholder only counts as visual content if explicitly styled with fill/stroke.
+    return hasExplicitFill || hasVisibleStroke;
+  }
+  if (hasExplicitFill || hasVisibleStroke) return true;
+  if (hasGeometry && !/<(?:[A-Za-z_][\w.-]*:)?noFill\b/.test(spPr)) {
+    return true;
+  }
+  return false;
+}
+
+/** Linear-time check for visible non-text visuals on a PPTX slide (images, tables, charts, connectors, native shapes). */
+function slideHasVisualContent(slideXml: string): boolean {
+  if (
+    /<(?:[A-Za-z_][\w.-]*:)?(?:pic|tbl|graphic|blip|cxnSp)\b/.test(slideXml)
+  ) {
+    return true;
+  }
+
+  let pos = 0;
+  const n = slideXml.length;
+  while (pos < n) {
+    const lt = slideXml.indexOf("<", pos);
+    if (lt === -1) break;
+    const next = slideXml.charAt(lt + 1);
+    if (next === "/" || next === "!" || next === "?") {
+      if (slideXml.startsWith("<!--", lt)) {
+        const end = slideXml.indexOf("-->", lt + 4);
+        if (end === -1) break;
+        pos = end + 3;
+      } else if (slideXml.startsWith("<![CDATA[", lt)) {
+        const end = slideXml.indexOf("]]>", lt + 9);
+        if (end === -1) break;
+        pos = end + 3;
+      } else {
+        const gt = slideXml.indexOf(">", lt + 2);
+        if (gt === -1) break;
+        pos = gt + 1;
+      }
+      continue;
+    }
+
+    let nameEnd = lt + 1;
+    while (nameEnd < n && !/[\s/>]/.test(slideXml.charAt(nameEnd))) {
+      nameEnd += 1;
+    }
+    const fullName = slideXml.slice(lt + 1, nameEnd);
+    const gt = findTagEnd(slideXml, lt);
+    if (gt === -1) break;
+
+    if (localNameOf(fullName) !== "sp" || slideXml.charAt(gt - 1) === "/") {
+      pos = gt + 1;
+      continue;
+    }
+
+    const closeTag = `</${fullName}>`;
+    const closeIdx = slideXml.indexOf(closeTag, gt + 1);
+    if (closeIdx === -1) break;
+
+    if (isVisibleNativeShape(slideXml.slice(gt + 1, closeIdx))) {
+      return true;
+    }
+    pos = closeIdx + closeTag.length;
+  }
+  return false;
+}
+
+function compareNaturalPaths(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 }
 
 function validateOoxml(
@@ -731,7 +994,7 @@ function validateOoxml(
 
     const sheetNames = [...entries.keys()]
       .filter((name) => /^xl\/worksheets\/[^/]+\.xml$/i.test(name))
-      .sort();
+      .sort(compareNaturalPaths);
     if (sheetNames.length === 0) {
       return {
         ok: false,
@@ -753,6 +1016,7 @@ function validateOoxml(
       sharedStrings = parseSharedStrings(ss.xml);
     }
 
+    const truncated = sheetNames.length > MAX_OOXML_PARTS_CHECKED;
     let anyCellData = false;
     for (const sheetName of sheetNames.slice(0, MAX_OOXML_PARTS_CHECKED)) {
       const sheet = readXmlEntry(bytes, entries, sheetName);
@@ -768,7 +1032,7 @@ function validateOoxml(
       }
     }
 
-    if (!anyCellData) {
+    if (!anyCellData && !truncated) {
       return {
         ok: false,
         detail: "XLSX 工作簿没有任何有效单元格数据（空表）",
@@ -810,11 +1074,12 @@ function validateOoxml(
   if (!pres.ok) return pres;
   const slideNames = [...entries.keys()]
     .filter((name) => /^ppt\/slides\/[^/]+\.xml$/i.test(name))
-    .sort();
+    .sort(compareNaturalPaths);
   if (slideNames.length === 0) {
     return { ok: false, detail: "PPTX 演示文稿没有包含任何幻灯片" };
   }
 
+  const truncated = slideNames.length > MAX_OOXML_PARTS_CHECKED;
   let anySlideContent = false;
   for (const slideName of slideNames.slice(0, MAX_OOXML_PARTS_CHECKED)) {
     const slide = readXmlEntry(bytes, entries, slideName);
@@ -829,13 +1094,13 @@ function validateOoxml(
     if (
       !anySlideContent &&
       (texts.some((t) => t.trim().length > 0) ||
-        /<(?:[A-Za-z_][\w.-]*:)?(?:pic|tbl|graphic|blip)\b/.test(slide.xml))
+        slideHasVisualContent(slide.xml))
     ) {
       anySlideContent = true;
     }
   }
 
-  if (!anySlideContent) {
+  if (!anySlideContent && !truncated) {
     return { ok: false, detail: "PPTX 演示文稿所有幻灯片内容均为空" };
   }
   return { ok: true };

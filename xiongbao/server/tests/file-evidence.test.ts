@@ -403,11 +403,106 @@ describe("validateStructuredFile", () => {
     expect(validateStructuredFile("blank.pptx", blankSlide).ok).toBe(false);
   });
 
-  test("isWellFormedXml handles attributes containing > and rejects mismatched or truncated tags", () => {
+  test("isWellFormedXml handles attributes containing > and validates XML entity references", () => {
     expect(isWellFormedXml('<root attr="a > b"><child/></root>')).toBe(true);
+    expect(
+      isWellFormedXml(
+        '<root attr="A &amp; B"><!-- raw & ok --><![CDATA[raw & ok]]>Sales &amp; &#x4E2D;&#20013;</root>',
+      ),
+    ).toBe(true);
+    expect(isWellFormedXml("<root>Sales & Marketing</root>")).toBe(false);
+    expect(isWellFormedXml('<root attr="Sales & Marketing"/>')).toBe(false);
+    expect(isWellFormedXml("<root>&unknown;</root>")).toBe(false);
+    expect(isWellFormedXml("<root>&#0;</root>")).toBe(false);
     expect(isWellFormedXml("<root><a></b></root>")).toBe(false);
     expect(isWellFormedXml("<root><child>")).toBe(false);
     expect(isWellFormedXml("<a/><b/>")).toBe(false);
+  });
+
+  test("DOCX rejects unescaped ampersands in text nodes", () => {
+    const malformedDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Sales & Marketing</w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("bad-entity.docx", malformedDocx).ok).toBe(
+      false,
+    );
+  });
+
+  test("XLSX scans 30,000 self-closing formatted empty cells in linear time", () => {
+    const emptyCells = '<c r="A1" s="1"/>'.repeat(30_000);
+    const largeEmpty = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1">${emptyCells}</row></sheetData></worksheet>`,
+    });
+    const started = performance.now();
+    const res = validateStructuredFile("styled-empty.xlsx", largeEmpty);
+    const elapsedMs = performance.now() - started;
+    expect(res.ok).toBe(false);
+    expect(elapsedMs).toBeLessThan(1000);
+  });
+
+  test("XLSX with >100 worksheets does not falsely reject when data is beyond the 100-part inspection cap", () => {
+    const entries: Record<string, string> = {
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+    };
+    for (let i = 1; i <= 101; i += 1) {
+      entries[`xl/worksheets/sheet${i}.xml`] =
+        i === 101
+          ? '<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>'
+          : '<?xml version="1.0"?><worksheet><sheetData/></worksheet>';
+    }
+    const res = validateStructuredFile("many-sheets.xlsx", buildZip(entries));
+    expect(res).toEqual({ ok: true });
+  });
+
+  test("PPTX recognizes visible native vector shapes and connectors while still rejecting empty placeholders", () => {
+    const nativeRectDeck = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "ppt/presentation.xml":
+        '<?xml version="1.0"?><p:presentation><p:sldIdLst/></p:presentation>',
+      "ppt/slides/slide1.xml":
+        '<?xml version="1.0"?><p:sld><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Rect 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill></p:spPr></p:sp></p:spTree></p:cSld></p:sld>',
+    });
+    expect(validateStructuredFile("shapes.pptx", nativeRectDeck)).toEqual({
+      ok: true,
+    });
+
+    const connectorDeck = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "ppt/presentation.xml":
+        '<?xml version="1.0"?><p:presentation><p:sldIdLst/></p:presentation>',
+      "ppt/slides/slide1.xml":
+        '<?xml version="1.0"?><p:sld><p:cSld><p:spTree><p:cxnSp><p:nvCxnSpPr><p:cNvPr id="3" name="Line 1"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr><a:ln w="12700"/></p:spPr></p:cxnSp></p:spTree></p:cSld></p:sld>',
+    });
+    expect(validateStructuredFile("connectors.pptx", connectorDeck)).toEqual({
+      ok: true,
+    });
+
+    const emptyPlaceholderDeck = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "ppt/presentation.xml":
+        '<?xml version="1.0"?><p:presentation><p:sldIdLst/></p:presentation>',
+      "ppt/slides/slide1.xml":
+        '<?xml version="1.0"?><p:sld><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:p/></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+    });
+    expect(
+      validateStructuredFile("placeholder-only.pptx", emptyPlaceholderDeck).ok,
+    ).toBe(false);
+  });
+
+  test("CSV validates large single-column files in streaming O(1) memory without retaining rows", () => {
+    const body = `header\n${"a\n".repeat(500_000)}`;
+    const started = performance.now();
+    const res = validateStructuredFile("large.csv", utf8(body));
+    const elapsedMs = performance.now() - started;
+    expect(res).toEqual({ ok: true });
+    expect(elapsedMs).toBeLessThan(1000);
   });
 });
 
