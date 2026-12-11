@@ -146,21 +146,41 @@ describe("子代理答复的长度上限", () => {
     expect(written).toHaveLength(0);
   });
 
-  test("存不了（没有电脑、策略不让写）：答复原样给，一个字不丢", async () => {
+  test("存不了（没有电脑、策略不让写）：默认预算下仍截断至 3,000 字以内并提示完整答复位于子代理线程", async () => {
     await using f = await fixture({
       reply: longReply,
       sink: async () => undefined,
     });
-    const result = JSON.parse(await f.ask()) as Record<string, unknown>;
-    expect(result.answer).toBe(longReply);
+    const raw = await f.ask();
+    const result = readSubagentResult(raw);
+    if (!result || !("answer" in result)) throw new Error("it finished");
+    expect(result.answer.length).toBeLessThanOrEqual(3_000);
+    expect(result.answer).toContain("头部标记");
+    expect(result.answer).toContain("尾部标记");
     expect(result).not.toHaveProperty("savedTo");
-    expect(result).not.toHaveProperty("truncated");
+    expect(result.truncated).toContain("3000");
+    expect(result.truncated).toContain(result.threadId);
   });
 
-  test("没给存盘的办法：和以前一样，答复原样给", async () => {
+  test("没给存盘的办法：默认预算下同样截断至 3,000 字以内，关闭 XIONGBAO_SUBAGENT_BUDGET 后回到原样回传", async () => {
     await using f = await fixture({ reply: longReply });
-    const result = JSON.parse(await f.ask()) as Record<string, unknown>;
-    expect(result.answer).toBe(longReply);
-    expect(result).not.toHaveProperty("savedTo");
+    const raw = await f.ask();
+    const capped = readSubagentResult(raw);
+    if (!capped || !("answer" in capped)) throw new Error("it finished");
+    expect(capped.answer.length).toBeLessThanOrEqual(3_000);
+    expect(capped).not.toHaveProperty("savedTo");
+    expect(capped.truncated).toContain("3000");
+
+    const previous = process.env.XIONGBAO_SUBAGENT_BUDGET;
+    process.env.XIONGBAO_SUBAGENT_BUDGET = "off";
+    try {
+      const legacy = JSON.parse(await f.ask()) as Record<string, unknown>;
+      expect(legacy.answer).toBe(longReply);
+      expect(legacy).not.toHaveProperty("savedTo");
+      expect(legacy).not.toHaveProperty("truncated");
+    } finally {
+      if (previous === undefined) delete process.env.XIONGBAO_SUBAGENT_BUDGET;
+      else process.env.XIONGBAO_SUBAGENT_BUDGET = previous;
+    }
   });
 });

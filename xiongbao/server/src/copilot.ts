@@ -59,7 +59,11 @@ import {
 import { mediaGuidance } from "../../shared/media";
 import { planGuidance } from "../../shared/plan";
 import { READ_SKILL_TOOL, selfSkillGuidance } from "../../shared/self-skills";
-import { subagentGuidance, subagentModelGuidance } from "../../shared/subagent";
+import {
+  subagentGuidance,
+  subagentModelGuidance,
+  subagentParallelTemplateGuidance,
+} from "../../shared/subagent";
 import {
   codingToolsGuidance,
   PROMPT_SECTION_TOOLS,
@@ -121,6 +125,7 @@ import {
   slimWorkingGuidance,
 } from "./agents/slim-guidance";
 import { deliveryDueFor } from "./agents/step-hints";
+import { subagentBudgetOn } from "./agents/subagent";
 import {
   toolLimitFor,
   toolLimitRefusal,
@@ -1415,6 +1420,13 @@ export function builtInAgentConfiguration(
           : [
               subagentGuidance(tools.map((tool) => tool.name)),
               subagentModelGuidance(tools.map((tool) => tool.name)),
+              ...(subagentBudgetOn()
+                ? [
+                    subagentParallelTemplateGuidance(
+                      tools.map((tool) => tool.name),
+                    ),
+                  ]
+                : []),
             ]
               .filter((part) => part !== undefined)
               .join("\n\n") || undefined,

@@ -29,6 +29,9 @@ import {
   type Message,
 } from "@ag-ui/client";
 import {
+  SUBAGENT_BUDGET_ENV,
+  SUBAGENT_DEFAULT_MAX_ANSWER_CHARS,
+  SUBAGENT_DEFAULT_MAX_TOOL_SEGMENTS,
   SUBAGENT_MODEL_DESCRIPTION,
   SUBAGENT_TOOL,
   SUBAGENTS_PER_ANSWER,
@@ -43,6 +46,7 @@ import type {
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import { createTurnRunner } from "@xiongbao/toolkit/run-turn";
+import { Observable } from "rxjs";
 import { z } from "zod";
 import { currentApprovalContext } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
@@ -54,7 +58,12 @@ import {
   lastStepsOf,
   writtenFilesOf,
 } from "../tasks/failure-handoff";
-import { type OutputSink, spill } from "../tool-output";
+import {
+  OUTPUT_HEAD_BYTES,
+  OUTPUT_TAIL_BYTES,
+  type OutputSink,
+  spill,
+} from "../tool-output";
 import { resolveSubagentModel } from "./subagent-model";
 
 /**
@@ -114,16 +123,158 @@ export type SubagentParent = {
 
 type TurnOptions = Parameters<typeof createTurnRunner>[0];
 
+/** 路线图 T-09：子代理单次运行的步数与回传正文长度预算。 */
+export type SubagentBudget = {
+  enabled: boolean;
+  maxToolSegments: number;
+  maxAnswerChars: number | null;
+};
+
+type BudgetEnv = Readonly<Record<string, string | undefined>>;
+
+/** 子代理预算与并行编排模板开关：默认开启，设为 `XIONGBAO_SUBAGENT_BUDGET=off` 回退旧行为。 */
+export function subagentBudgetOn(env: BudgetEnv = process.env): boolean {
+  return env[SUBAGENT_BUDGET_ENV]?.trim().toLowerCase() !== "off";
+}
+
+/** 读取子代理运行预算：开启时限 15 轮工具调用与 3,000 字回传；关闭时回到旧默认值（80 轮、仅 16KB 落盘截断）。 */
+export function readSubagentBudget(
+  env: BudgetEnv = process.env,
+): SubagentBudget {
+  if (!subagentBudgetOn(env)) {
+    return {
+      enabled: false,
+      maxToolSegments: toolSegmentsFor("subagent"),
+      maxAnswerChars: null,
+    };
+  }
+  return {
+    enabled: true,
+    maxToolSegments: SUBAGENT_DEFAULT_MAX_TOOL_SEGMENTS,
+    maxAnswerChars: SUBAGENT_DEFAULT_MAX_ANSWER_CHARS,
+  };
+}
+
+function trimEndSurrogate(text: string): string {
+  if (!text) return text;
+  const code = text.charCodeAt(text.length - 1);
+  return code >= 0xd800 && code <= 0xdbff ? text.slice(0, -1) : text;
+}
+
+function trimStartSurrogate(text: string): string {
+  if (!text) return text;
+  const code = text.charCodeAt(0);
+  return code >= 0xdc00 && code <= 0xdfff ? text.slice(1) : text;
+}
+
+function headCharsClean(text: string, limit: number): string {
+  if (limit <= 0) return "";
+  const raw = trimEndSurrogate(text.slice(0, limit));
+  if (raw.length === text.length) return raw;
+  const newline = raw.lastIndexOf("\n");
+  return newline >= Math.floor(limit / 2) ? raw.slice(0, newline) : raw;
+}
+
+function tailCharsClean(text: string, limit: number): string {
+  if (limit <= 0) return "";
+  const raw = trimStartSurrogate(text.slice(Math.max(0, text.length - limit)));
+  if (raw.length === text.length) return raw;
+  const newline = raw.indexOf("\n");
+  return newline >= 0 && raw.length - (newline + 1) >= Math.floor(limit / 2)
+    ? raw.slice(newline + 1)
+    : raw;
+}
+
+function fitHeadBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let out = text;
+  while (out.length > 0 && Buffer.byteLength(out, "utf8") > maxBytes) {
+    const excess = Buffer.byteLength(out, "utf8") - maxBytes;
+    const step = Math.max(1, Math.ceil(excess / 3));
+    out = trimEndSurrogate(out.slice(0, Math.max(0, out.length - step)));
+  }
+  return out;
+}
+
+function fitTailBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let out = text;
+  while (out.length > 0 && Buffer.byteLength(out, "utf8") > maxBytes) {
+    const excess = Buffer.byteLength(out, "utf8") - maxBytes;
+    const step = Math.max(1, Math.ceil(excess / 3));
+    out = trimStartSurrogate(out.slice(Math.min(out.length, step)));
+  }
+  return out;
+}
+
+/**
+ * 保留开头（40%）与结尾（60%）并附省略提示，严格保证结果不超过 `maxChars`（以及可选的 UTF-8 `maxBytes`），
+ * 且不截断 UTF-16 代理对。
+ */
+export function excerptWithinBudget(
+  text: string,
+  maxChars: number,
+  maxBytes?: number,
+): string {
+  if (
+    text.length <= maxChars &&
+    (maxBytes === undefined || Buffer.byteLength(text, "utf8") <= maxBytes)
+  ) {
+    return text;
+  }
+  if (maxChars <= 0 || (maxBytes !== undefined && maxBytes <= 0)) return "";
+  const markerFor = (omitted: number) =>
+    `\n…（中间省略约 ${omitted} 字）…\n`;
+  const worstMarker = markerFor(text.length);
+  const reserveChars = worstMarker.length;
+  const reserveBytes = Buffer.byteLength(worstMarker, "utf8");
+  if (
+    maxChars <= reserveChars + 2 ||
+    (maxBytes !== undefined && maxBytes <= reserveBytes + 2)
+  ) {
+    const head = trimEndSurrogate(text.slice(0, maxChars));
+    return maxBytes === undefined ? head : fitHeadBytes(head, maxBytes);
+  }
+  const bodyChars = maxChars - reserveChars;
+  let first = headCharsClean(text, Math.max(1, Math.floor(bodyChars * 0.4)));
+  const rest = text.slice(first.length);
+  let last = tailCharsClean(rest, Math.max(0, bodyChars - first.length));
+  if (maxBytes !== undefined) {
+    const bodyBytes = maxBytes - reserveBytes;
+    if (
+      Buffer.byteLength(first, "utf8") + Buffer.byteLength(last, "utf8") >
+      bodyBytes
+    ) {
+      first = fitHeadBytes(first, Math.floor(bodyBytes * 0.4));
+      last = fitTailBytes(
+        last,
+        Math.max(0, bodyBytes - Buffer.byteLength(first, "utf8")),
+      );
+    }
+  }
+  if (first.length + last.length >= text.length) {
+    const overlap = first.length + last.length - text.length + 1;
+    last = trimStartSurrogate(last.slice(overlap));
+  }
+  const omitted = Math.max(1, text.length - first.length - last.length);
+  return `${first}${markerFor(omitted)}${last}`;
+}
+
 /**
  * The subagent's only message: the task, framed for a run nobody is watching.
  *
  * Written for the model. It is a user message rather than a prompt, so the Bot's own prompt, role
  * and standing instructions are exactly what they are in the conversation.
  */
-function framed(task: string, answer: string): string {
+function framed(task: string, answer: string, budget: SubagentBudget): string {
   return [
     "You are a subagent: you were given one part of a larger piece of work, to do on your own. Nobody is watching this run and you cannot ask the person anything. Do the work with your tools, then reply with the answer asked for and nothing else.",
     "If an action needs the person's approval, it is handed back to the main conversation; do not look for another way to do it.",
+    ...(budget.enabled && budget.maxAnswerChars !== null
+      ? [
+          `Budget: finish within ${budget.maxToolSegments} tool rounds and keep your final reply within ${budget.maxAnswerChars} characters. Return only the requested distilled summary, Markdown table, or JSON schema; never paste raw web pages or full logs.`,
+        ]
+      : []),
     `Task: ${task}`,
     `Answer wanted: ${answer}`,
   ].join("\n\n");
@@ -246,11 +397,16 @@ export function createSubagents(options: {
   models?: SubagentModels;
   /**
    * Where a long answer is kept for the Bot that asked: its workspace. Given the run asking, so the
-   * file lands where that Bot's own commands and file tools reach. Absent, or a sink that cannot write,
-   * an answer is handed back whole whatever its length.
+   * file lands where that Bot's own commands and file tools reach. When the subagent budget is enabled
+   * (default) and the sink is absent or cannot write, replies over `maxAnswerChars` are still trimmed
+   * to head and tail; set `XIONGBAO_SUBAGENT_BUDGET=off` to fall back to returning them whole.
    */
   outputSinkFor?: (parent: SubagentParent) => OutputSink | undefined;
   perAnswer?: number;
+  /** 路线图 T-09：覆盖子代理默认步数与回传正文长度预算（测试或调用方显式指定时使用）。 */
+  budget?: SubagentBudget;
+  /** 路线图 T-09：读取 `XIONGBAO_SUBAGENT_BUDGET` 的环境变量来源，默认 `process.env`。 */
+  env?: BudgetEnv;
 }) {
   const perAnswer = options.perAnswer ?? SUBAGENTS_PER_ANSWER;
   return {
@@ -332,15 +488,89 @@ export function createSubagents(options: {
             crypto.randomUUID();
           const threadId = await subagentThreadId(parent.threadId, toolCallId);
           const runId = crypto.randomUUID();
+          const budget = options.budget ?? readSubagentBudget(options.env);
+          const effectiveMaxRounds =
+            options.turn.maxToolSegments ?? budget.maxToolSegments;
+          const roundAbort = budget.enabled ? new AbortController() : undefined;
+          const parentSignal = execution?.signal;
+          const onParentAbort = () => roundAbort?.abort(parentSignal?.reason);
+          if (roundAbort && parentSignal) {
+            if (parentSignal.aborted) roundAbort.abort(parentSignal.reason);
+            else
+              parentSignal.addEventListener("abort", onParentAbort, {
+                once: true,
+              });
+          }
+          let toolRounds = 0;
+          let sawToolInStep = false;
+          let hasStepEvents = false;
+          let roundCapExceeded = false;
           let agent: AbstractAgent | undefined;
           const runTurn = createTurnRunner({
-            // A subagent does a part of the work, on the working turn's clock unless told (期五).
+            // A subagent does a part of the work, on the working turn's clock unless told (期五 / T-09).
             turnTimeoutMs: turnTimeoutFor("subagent"),
-            maxToolSegments: toolSegmentsFor("subagent"),
+            maxToolSegments: budget.maxToolSegments,
             ...options.turn,
             buildAgentFor: async (input) => {
-              agent = await options.buildAgentFor(input);
-              return agent;
+              const created = await options.buildAgentFor(input);
+              if (budget.enabled && typeof created.use === "function") {
+                /*
+                 * `maxToolSegments` only bounds headless computer-tool loops in `HeadlessToolsMiddleware`;
+                 * server-side tools (`web_search`, `web_fetch`, etc.) iterate inside one segment. Counting
+                 * distinct tool-calling rounds on the emitted event stream enforces one unified cap across
+                 * both paths while still counting parallel calls within the same step as a single round.
+                 */
+                created.use(
+                  (request, next) =>
+                    new Observable<BaseEvent>((observer) => {
+                      let tripped = false;
+                      let subscription: { unsubscribe: () => void } | undefined;
+                      subscription = next.run(request).subscribe({
+                        next: (event) => {
+                          if (tripped) return;
+                          if (event.type === EventType.STEP_STARTED) {
+                            hasStepEvents = true;
+                            sawToolInStep = false;
+                          } else if (
+                            event.type === EventType.RUN_STARTED ||
+                            (!hasStepEvents &&
+                              event.type === EventType.TOOL_CALL_RESULT)
+                          ) {
+                            sawToolInStep = false;
+                          } else if (
+                            event.type === EventType.TOOL_CALL_START &&
+                            !sawToolInStep
+                          ) {
+                            sawToolInStep = true;
+                            toolRounds += 1;
+                            if (toolRounds > effectiveMaxRounds) {
+                              tripped = true;
+                              roundCapExceeded = true;
+                              const limitError = new Error(
+                                `subagent exceeded tool round budget (${effectiveMaxRounds})`,
+                              );
+                              subscription?.unsubscribe();
+                              roundAbort?.abort(limitError);
+                              observer.error(limitError);
+                              return;
+                            }
+                          }
+                          observer.next(event);
+                        },
+                        error: (err) => {
+                          if (!tripped) observer.error(err);
+                        },
+                        complete: () => {
+                          if (!tripped) observer.complete();
+                        },
+                      });
+                      if (tripped) subscription.unsubscribe();
+                      return () => subscription?.unsubscribe();
+                    }),
+                );
+              }
+              agent = created;
+              return created;
             },
           });
           const messages = () => agent?.messages ?? [];
@@ -363,6 +593,7 @@ export function createSubagents(options: {
             pinned && options.models
               ? options.models.pin(threadId, pinned)
               : undefined;
+          const runSignal = roundAbort?.signal ?? parentSignal;
           try {
             const { replyText } = await runTurn({
               ownerUserId: parent.actorId,
@@ -374,18 +605,23 @@ export function createSubagents(options: {
               userMessage: {
                 id: crypto.randomUUID(),
                 role: "user",
-                content: framed(parsed.data.task, parsed.data.answer),
+                content: framed(parsed.data.task, parsed.data.answer, budget),
               },
               initiator: parent.initiator,
               depth: (parent.depth ?? 0) + 1,
-              ...(execution?.signal ? { signal: execution.signal } : {}),
+              ...(runSignal ? { signal: runSignal } : {}),
             });
             /*
              * What the subagent says comes back into the asking conversation and is sent again on every
              * step after it. A long one is kept in the workspace and only its head and tail come back,
              * with the path, as a long command output does (`tool-output.ts`); the subagent's own thread
-             * still holds all of it. A sink that cannot write leaves the answer whole: nothing is lost.
+             * still holds all of it. Under the T-09 default budget, even if the sink is absent or cannot
+             * write, replies longer than `maxAnswerChars` are still clamped so raw dumps never bloat the
+             * parent context (`XIONGBAO_SUBAGENT_BUDGET=off` restores returning them whole).
              */
+            const overCharCap =
+              budget.maxAnswerChars !== null &&
+              replyText.length > budget.maxAnswerChars;
             const sink = options.outputSinkFor?.(parent);
             const spilled = sink
               ? await spill({
@@ -393,19 +629,53 @@ export function createSubagents(options: {
                   id: toolCallId,
                   full: replyText,
                   sink,
+                  ...(overCharCap ? { inlineBytes: 0 } : {}),
                 })
               : null;
+            if (spilled?.savedTo) {
+              return answer({
+                answer:
+                  budget.maxAnswerChars !== null
+                    ? excerptWithinBudget(
+                        replyText,
+                        budget.maxAnswerChars,
+                        OUTPUT_HEAD_BYTES + OUTPUT_TAIL_BYTES,
+                      )
+                    : spilled.show(replyText),
+                savedTo: spilled.savedTo,
+                truncated: spilled.note,
+                threadId,
+                steps: stepsIn(messages()),
+                ms: elapsed(),
+              });
+            }
+            if (overCharCap && budget.maxAnswerChars !== null) {
+              return answer({
+                answer: excerptWithinBudget(replyText, budget.maxAnswerChars),
+                truncated: `子代理答复共 ${replyText.length} 字，超过单次返回上限 ${budget.maxAnswerChars} 字，已仅保留开头和结尾，且未能将完整内容存入工作区（完整答复仍保留在子代理线程 ${threadId} 中）。请缩小子任务范围或在 answer 参数中指定更精炼的表格或 JSON 摘要。`,
+                threadId,
+                steps: stepsIn(messages()),
+                ms: elapsed(),
+              });
+            }
             return answer({
-              answer: spilled?.savedTo ? spilled.show(replyText) : replyText,
-              ...(spilled?.savedTo
-                ? { savedTo: spilled.savedTo, truncated: spilled.note }
-                : {}),
+              answer: replyText,
               threadId,
               steps: stepsIn(messages()),
               ms: elapsed(),
             });
           } catch (error) {
             if (execution?.signal?.aborted) throw error;
+            if (roundCapExceeded) {
+              const progress = progressIn(messages());
+              return answer({
+                error: `子代理工具调用轮次已达上限（${effectiveMaxRounds} 轮），已中止当前子任务。`,
+                ...(progress ? { progress } : {}),
+                threadId,
+                steps: stepsIn(messages()),
+                ms: elapsed(),
+              });
+            }
             if (!(error instanceof HeadlessToolSuspension)) {
               const progress = progressIn(messages());
               return answer({
@@ -454,6 +724,7 @@ export function createSubagents(options: {
              * conversation, as above. Withdrawal only closes what is still pending and does nothing
              * twice, so on a run that opened nothing this costs one read.
              */
+            parentSignal?.removeEventListener("abort", onParentAbort);
             unpin?.();
             await options.withdrawApprovals(parent.actorId, runId);
           }
