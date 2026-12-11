@@ -423,8 +423,7 @@ function SignScreen() {
             {currentHero.caption}
           </h2>
           <p className="mt-1.5 max-w-[340px] text-pretty text-[13px] text-muted-foreground leading-relaxed">
-            账号、对话、任务与审计日志全部留在你的私有
-            PostgreSQL；付款、改密码与公开发布永远停下来交给你本人。
+            账号、对话、任务和审计日志都存在你自己的数据库里。付款和公开发布一定会停下来，交给你本人确认。
           </p>
         </div>
 
