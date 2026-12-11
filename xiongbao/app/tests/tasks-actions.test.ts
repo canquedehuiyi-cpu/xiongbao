@@ -143,15 +143,12 @@ test("review includes JSON deliveryEventId only when non-empty, archive ignores 
     verb: "review",
     deliveryEventId: "  evt-42  ",
   });
-  expect(fetch.mock.calls[0]).toEqual([
-    "/api/tasks/fixture-card/review",
-    {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ deliveryEventId: "evt-42" }),
-    },
-  ]);
+  expect(fetch).toHaveBeenNthCalledWith(1, "/api/tasks/fixture-card/review", {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ deliveryEventId: "evt-42" }),
+  });
 
   await taskAction({
     id: "fixture-card",
@@ -163,13 +160,13 @@ test("review includes JSON deliveryEventId only when non-empty, archive ignores 
     verb: "archive",
     deliveryEventId: "evt-42",
   });
-  expect(fetch.mock.calls[1]?.[1]).toEqual({
+  expect(fetch).toHaveBeenNthCalledWith(2, "/api/tasks/fixture-card/review", {
     method: "POST",
     credentials: "include",
     headers: undefined,
     body: undefined,
   });
-  expect(fetch.mock.calls[2]?.[1]).toEqual({
+  expect(fetch).toHaveBeenNthCalledWith(3, "/api/tasks/fixture-card/archive", {
     method: "POST",
     credentials: "include",
     headers: undefined,

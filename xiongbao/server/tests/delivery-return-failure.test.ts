@@ -4,7 +4,7 @@ import { eq, inArray, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
-import { taskEvents, tasks, users } from "../src/db/schema";
+import { tasks, users } from "../src/db/schema";
 import type { CardTurns } from "../src/tasks/card-turns";
 import type { Delivery } from "../src/tasks/delivery";
 import type { TaskProjector } from "../src/tasks/projector";
@@ -22,10 +22,9 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const tenantId = `drf-${randomUUID().slice(0, 8)}`;
 
 afterAll(async () => {
-  await runAsTenant(tenantId, async () => {
-    await database.delete(taskEvents).where(eq(taskEvents.tenantId, tenantId));
-    await database.delete(tasks).where(eq(tasks.tenantId, tenantId));
-  });
+  await runAsTenant(tenantId, () =>
+    database.delete(tasks).where(eq(tasks.tenantId, tenantId)),
+  );
   await runAsTenant("platform", () =>
     database.delete(users).where(inArray(users.id, [tenantId])),
   );
