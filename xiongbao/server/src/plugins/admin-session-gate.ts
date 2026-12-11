@@ -84,6 +84,8 @@ export const ENTERPRISE_ADMIN_PATHS: readonly AdminPathRule[] = [
  */
 export const QUOTA_ADMIN_PATHS: readonly AdminPathRule[] = [
   { methods: ["POST"], path: /^\/api\/quota\/plan\/?$/ },
+  { methods: ["PUT"], path: /^\/api\/quota\/budget\/?$/ },
+  { methods: ["PUT", "DELETE"], path: /^\/api\/quota\/pricing\/?$/ },
 ];
 
 /**

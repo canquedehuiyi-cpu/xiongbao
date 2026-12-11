@@ -66,7 +66,10 @@ export type AgentModelProxyDeps = {
   /** The employee's own model with the real key, null when it has none. Asked in the tenant's frame. */
   resolveUpstream: (claims: AgentModelClaims) => Promise<AgentUpstream | null>;
   /** A sentence when the tenant may not spend more, else null. */
-  quota?: (tenantId: string) => Promise<string | null>;
+  quota?: (
+    tenantId: string,
+    claims: AgentModelClaims,
+  ) => Promise<string | null>;
   sink: ModelTokenCallSink;
   /** The outbound check, plus the test doubles `guardedFetch` takes. */
   outbound?: OutboundPolicy;
@@ -276,7 +279,9 @@ export function createAgentModelProxy(
       const { claims } = admitted;
 
       if (deps.quota) {
-        const over = await deps.quota(claims.tenantId).catch(() => null);
+        const over = await deps
+          .quota(claims.tenantId, claims)
+          .catch(() => null);
         if (over)
           return failure(wire, {
             status: 429,

@@ -115,12 +115,59 @@ export class QuotaExceeded extends Error {
  */
 export const QUOTA_RUN_ERROR_CODE = "quota_exceeded";
 
+export type TokenBudgetScope = "run" | "day" | "month";
+export type TokenBudgetDimension = "tokens" | "cost";
+
+/**
+ * 预算硬熔断在对话事件流上使用的稳定错误码（路线图 T-08），与套餐额度 `quota_exceeded` 区分，
+ * 便于前端和审计准确展示是单次/按日/按月的 Token 或估算费用触顶。
+ */
+export const TOKEN_BUDGET_RUN_ERROR_CODE = "token_budget_exceeded";
+
+export class TokenBudgetExceeded extends Error {
+  readonly code = TOKEN_BUDGET_RUN_ERROR_CODE;
+
+  constructor(
+    readonly scope: TokenBudgetScope,
+    readonly dimension: TokenBudgetDimension,
+    readonly used: number,
+    readonly limit: number,
+    readonly period: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "TokenBudgetExceeded";
+  }
+
+  get body() {
+    return {
+      error: this.message,
+      code: this.code,
+      scope: this.scope,
+      dimension: this.dimension,
+      used: this.used,
+      limit: this.limit,
+      period: this.period,
+    };
+  }
+}
+
 /** One refused turn as the `RUN_ERROR` that says so: message, stable code, and the 402 body. */
 export function quotaRunError(refusal: QuotaExceeded): BaseEvent {
   return {
     type: EventType.RUN_ERROR,
     message: refusal.message,
     code: QUOTA_RUN_ERROR_CODE,
+    rawEvent: refusal.body,
+  } as BaseEvent;
+}
+
+/** 将预算硬熔断转为流式 `RUN_ERROR` 事件，避免对话静默中断。 */
+export function tokenBudgetRunError(refusal: TokenBudgetExceeded): BaseEvent {
+  return {
+    type: EventType.RUN_ERROR,
+    message: refusal.message,
+    code: TOKEN_BUDGET_RUN_ERROR_CODE,
     rawEvent: refusal.body,
   } as BaseEvent;
 }
@@ -133,7 +180,9 @@ export function quotaRefusalAsRunError(
     catchError((error: unknown) =>
       error instanceof QuotaExceeded
         ? of(quotaRunError(error))
-        : throwError(() => error),
+        : error instanceof TokenBudgetExceeded
+          ? of(tokenBudgetRunError(error))
+          : throwError(() => error),
     ),
   );
 }

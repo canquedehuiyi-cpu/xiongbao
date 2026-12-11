@@ -36,6 +36,7 @@ import {
   type ModelTokenCallSink,
   meteredLanguageModel,
   sha256Hex,
+  type TokenBudgetGate,
 } from "./token-metering";
 
 /**
@@ -132,6 +133,8 @@ export type AgentModelResolverOptions = {
    * the operator, never by a tenant route), so it is not held to the tenant policy.
    */
   outbound?: OutboundPolicy;
+  /** 可选 Token/费用预算闸门（路线图 T-08）：每次模型调用前执行软提醒与硬熔断。 */
+  budget?: TokenBudgetGate;
 };
 
 const OPENAI_COMPATIBLE_DEFAULTS: Record<string, string> = {
@@ -625,7 +628,13 @@ export function createNamedAgentModelResolver(
     );
     if (!binding) return null;
     if (binding.kind === "pool") {
-      return poolModel(binding, agentId, poolLanguageModel, sink);
+      return poolModel(
+        binding,
+        agentId,
+        poolLanguageModel,
+        sink,
+        options.budget,
+      );
     }
     const secret = await credentials
       .readSecret(binding.credentialId)
@@ -643,6 +652,7 @@ export function createNamedAgentModelResolver(
         ),
         metered,
         sink,
+        options.budget,
       );
       return { model, name: metered.originalText };
     } catch {
@@ -784,6 +794,7 @@ function poolModel(
   agentId: string,
   languageModel: LanguageModelFactory,
   sink: ModelTokenCallSink,
+  budget?: TokenBudgetGate,
 ): ResolvedAgentModel | null {
   try {
     const metered = poolMetering(binding, agentId);
@@ -796,6 +807,7 @@ function poolModel(
       ),
       metered,
       sink,
+      budget,
     );
     return { model, name: metered.originalText };
   } catch {
@@ -820,6 +832,7 @@ export function createAgentModelResolver(
       options,
     ),
     sink,
+    options.budget,
   );
 }
 
@@ -834,6 +847,7 @@ export function createAgentModelResolver(
 export function modelOf(
   resolve: (agentId: string) => Promise<ResolvedAgentModel | null>,
   sink?: ModelTokenCallSink,
+  budget?: TokenBudgetGate,
 ): AgentModelResolver {
   return async (agentId, deployment, options) => {
     const bound = options?.ignoreBinding
@@ -841,7 +855,7 @@ export function modelOf(
       : (await resolve(agentId))?.model;
     if (bound) return bound;
     if (!deployment || !sink) return null;
-    return meteredDeploymentModel(deployment, agentId, sink);
+    return meteredDeploymentModel(deployment, agentId, sink, budget);
   };
 }
 
@@ -858,6 +872,7 @@ export function meteredDeploymentModel(
   deployment: DeploymentModel,
   agentId: string,
   sink: ModelTokenCallSink,
+  budget?: TokenBudgetGate,
 ): LanguageModel {
   const tenantId = isTenantFramed() ? currentTenant() : "";
   if (!isPersonTenant(tenantId)) return deployment.model;
@@ -865,6 +880,7 @@ export function meteredDeploymentModel(
     deployment.model,
     deploymentMetering(deployment, tenantId, agentId),
     sink,
+    budget,
   );
 }
 

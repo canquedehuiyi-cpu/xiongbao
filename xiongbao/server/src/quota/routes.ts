@@ -7,6 +7,13 @@ import type { Database } from "../db/client";
 import { plans, subscriptions } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import type { QuotaService } from "./limits";
+import {
+  createTokenBudgetService,
+  parseBudgetInput,
+  parsePricingInput,
+  parseSummaryRange,
+  type TokenBudgetService,
+} from "./token-budget";
 import { tokenUsageFor } from "./token-usage";
 
 type Ctx = { Variables: AppVariables };
@@ -22,6 +29,15 @@ export function createQuotaRoutes(
   database: Database,
   quota: QuotaService,
   requireUser: MiddlewareHandler<Ctx>,
+  budget: Pick<
+    TokenBudgetService,
+    | "getBudget"
+    | "upsertBudget"
+    | "listPricing"
+    | "upsertPricing"
+    | "deletePricing"
+    | "costSummary"
+  > = createTokenBudgetService(database),
 ) {
   const routes = new Hono<Ctx>();
 
@@ -151,6 +167,73 @@ export function createQuotaRoutes(
       }),
     );
     return context.json({ planId, changed });
+  });
+
+  /** 读取当前工作区的 Token/费用预算与模型参考单价（路线图 T-08）。 */
+  routes.get("/budget", requireUser, async (context) => {
+    const tenantId = context.var.actor.id;
+    const [config, pricing] = await Promise.all([
+      budget.getBudget(tenantId),
+      budget.listPricing(tenantId),
+    ]);
+    return context.json({ budget: config, pricing });
+  });
+
+  /** 更新当前工作区的 Token/费用预算硬上限与软提醒阈值（仅平台管理员）。 */
+  routes.put("/budget", requireUser, async (context) => {
+    const denied = requireAdmin(context);
+    if (denied) return denied;
+    const body = await context.req.json<unknown>().catch(() => null);
+    const parsed = parseBudgetInput(body);
+    if (!parsed.ok) return context.json({ error: parsed.error }, 400);
+    const tenantId = context.var.actor.id;
+    const saved = await budget.upsertBudget(tenantId, tenantId, parsed.value);
+    return context.json({ budget: saved });
+  });
+
+  /** 新增或更新单个模型的参考单价（仅平台管理员，单位：micro-USD / 1M tokens）。 */
+  routes.put("/pricing", requireUser, async (context) => {
+    const denied = requireAdmin(context);
+    if (denied) return denied;
+    const body = await context.req.json<unknown>().catch(() => null);
+    const parsed = parsePricingInput(body);
+    if (!parsed.ok) return context.json({ error: parsed.error }, 400);
+    const tenantId = context.var.actor.id;
+    const saved = await budget.upsertPricing(tenantId, tenantId, parsed.value);
+    return context.json({ pricing: saved });
+  });
+
+  /** 删除单个模型的参考单价覆盖（仅平台管理员）。 */
+  routes.delete("/pricing", requireUser, async (context) => {
+    const denied = requireAdmin(context);
+    if (denied) return denied;
+    const provider = context.req.query("provider")?.trim() ?? "";
+    const modelName = context.req.query("modelName")?.trim() ?? "";
+    if (!provider || !modelName) {
+      return context.json(
+        { error: "请通过查询参数提供 provider 与 modelName。" },
+        400,
+      );
+    }
+    const tenantId = context.var.actor.id;
+    const deleted = await budget.deletePricing(
+      tenantId,
+      tenantId,
+      provider,
+      modelName,
+    );
+    return context.json({ deleted });
+  });
+
+  /** 读取当前工作区按日 / 近 7 天 / 本月汇总的 Token、缓存命中率、估算费用与 Top 10 排行。 */
+  routes.get("/cost-summary", requireUser, async (context) => {
+    const range = parseSummaryRange(context.req.query("range"));
+    if (!range) {
+      return context.json({ error: "range 仅支持 day、week 或 month。" }, 400);
+    }
+    const tenantId = context.var.actor.id;
+    const summary = await budget.costSummary(tenantId, range);
+    return context.json(summary);
   });
 
   return routes;
