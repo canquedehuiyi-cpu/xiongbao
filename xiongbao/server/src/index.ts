@@ -634,7 +634,7 @@ import {
   offeredDeliveryTools,
 } from "./tasks/delivery-tools";
 import { createEvidenceGate } from "./tasks/evidence-gate";
-import { CHECK_READ_MAX } from "./tasks/file-evidence";
+import { CHECK_READ_MAX, createGatewayFileReader } from "./tasks/file-evidence";
 import { createNudgeRuns } from "./tasks/nudge-run";
 import { createTaskProjector } from "./tasks/projector";
 import {
@@ -2754,6 +2754,10 @@ await startupLifecycle.run(async (startup) => {
             { path, maxBytes: CHECK_READ_MAX },
             signal,
           )
+      : undefined,
+    // Office files (.xlsx/.docx/.pptx) are read whole for their structure check (`tasks/file-integrity.ts`).
+    contentReader: computerGateway
+      ? createGatewayFileReader(computerGateway)
       : undefined,
     appProbe: computerGateway ? createAppProbe(computerGateway) : undefined,
   });

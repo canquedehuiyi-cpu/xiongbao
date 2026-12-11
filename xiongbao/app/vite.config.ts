@@ -231,6 +231,10 @@ export default defineConfig({
     alias: {
       "@": path.resolve(__dirname, "./src"),
     },
+    // `@copilotkit/react-core` nests `streamdown@1.x` (which bundles Shiki 3 and Mermaid) beside
+    // the app's own `streamdown@2.x` (`@streamdown/code` uses Shiki 4). Deduping keeps one
+    // Streamdown and one Shiki grammar set in the build.
+    dedupe: ["streamdown"],
   },
   server: serving,
   preview: serving,
