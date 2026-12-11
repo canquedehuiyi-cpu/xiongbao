@@ -24,9 +24,12 @@ image:
 imagePullSecrets: []
 
 server:
-  replicaCount: 2
-  # Two by default because horizontal is the point. Everything that has to survive a replica is in
-  # PostgreSQL, and one replica hides every bug that is not.
+  replicaCount: 1
+  # One until "is a turn running on this thread?" is answered across replicas. The runner's thread
+  # store, the Stop button and the delivery checker's idle check (server/src/tasks/delivery-checker.ts,
+  # DEPLOYMENT LIMIT) are each one process's word: with two replicas a nudge can take a card's round
+  # from a turn running on the other one, and Stop only reaches the replica that holds the turn.
+  # Raising it is allowed, and is how to find what else is not in PostgreSQL yet.
 
   # THE BROWSER IS NOT IN THIS POD. The image runs a Bot's computer beside the API for the
   # one-container case; a replica of the API must not carry one, because a browser is a few hundred
