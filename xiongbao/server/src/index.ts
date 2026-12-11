@@ -2776,7 +2776,7 @@ await startupLifecycle.run(async (startup) => {
       ? async ({ tenantId, agentId, path }) =>
           computerGateway.statFile(
             await computerGateway.seatFor(agentId, tenantId),
-            { path },
+            { path, allowDevice: true },
           )
       : undefined,
     // The delivery checks read a structured file or a summary's source (`tasks/file-evidence.ts`).
@@ -2784,7 +2784,7 @@ await startupLifecycle.run(async (startup) => {
       ? async ({ tenantId, agentId, path, signal }) =>
           computerGateway.readForCheck(
             await computerGateway.seatFor(agentId, tenantId),
-            { path, maxBytes: CHECK_READ_MAX },
+            { path, maxBytes: CHECK_READ_MAX, allowDevice: true },
             signal,
           )
       : undefined,

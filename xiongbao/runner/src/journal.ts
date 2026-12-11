@@ -6,6 +6,7 @@ import { actionFingerprint } from "../../shared/runner-actions";
 import type { ActionOutcome, RunnerAction } from "./execute";
 
 const CLIPBOARD_READ = "desktop.clipboard_read";
+const FILE_PROBE_READ_BYTES = "files.read_bytes";
 
 /**
  * What the journal keeps of a result. A desktop screenshot is large and sensitive and is never
@@ -15,10 +16,25 @@ const CLIPBOARD_READ = "desktop.clipboard_read";
  * replayed status without a session makes the server ask the device again or ask the owner again,
  * never skip a question. What `desktop.clipboard_read` read is kept as its length only (plan
  * docs/plans/2026-11-12-desktop-write.md: clipboard contents are recorded by length alone), so a
- * replay of it answers `DESKTOP_CLIPBOARD_NOT_KEPT` (`replayed`). Everything else is kept.
+ * replay of it answers `DESKTOP_CLIPBOARD_NOT_KEPT` (`replayed`). Raw bytes from `files.read_bytes`
+ * are likewise never persisted (`dataBase64` stripped) so direct journal callers cannot bloat SQLite.
+ * Everything else is kept.
  */
 function journaled(action: string, outcome: ActionOutcome): ActionOutcome {
-  if (!action.startsWith("desktop.") || !outcome.ok) return outcome;
+  if (!outcome.ok) return outcome;
+  if (action === FILE_PROBE_READ_BYTES) {
+    const output = outcome.output;
+    if (
+      typeof output === "object" &&
+      output !== null &&
+      "dataBase64" in output
+    ) {
+      const { dataBase64: _bytes, ...rest } = output as Record<string, unknown>;
+      return { ok: true, output: rest };
+    }
+    return outcome;
+  }
+  if (!action.startsWith("desktop.")) return outcome;
   const output = outcome.output;
   if (action === CLIPBOARD_READ) {
     const read = (output ?? {}) as { text?: unknown; truncated?: unknown };
@@ -48,6 +64,18 @@ function journaled(action: string, outcome: ActionOutcome): ActionOutcome {
 function replayed(action: string, outcome: ActionOutcome): ActionOutcome {
   if (action === CLIPBOARD_READ && outcome.ok)
     return { ok: false, error: DESKTOP_CLIPBOARD_NOT_KEPT };
+  if (
+    action === FILE_PROBE_READ_BYTES &&
+    outcome.ok &&
+    typeof outcome.output === "object" &&
+    outcome.output !== null &&
+    (outcome.output as { status?: unknown }).status === "ok"
+  ) {
+    return {
+      ok: false,
+      error: "File probe bytes are not retained for replay.",
+    };
+  }
   return outcome;
 }
 
