@@ -1020,7 +1020,11 @@ export function deliveryErrorText(error: unknown, verb: DeliveryVerb): string {
       ? Number((error as { status: unknown }).status)
       : 0;
   const message = error instanceof Error ? error.message.trim() : "";
-  if (status === 409 && message.includes("不是最新"))
+  if (
+    (verb === "extend" || verb === "deny") &&
+    status === 409 &&
+    message.includes("不是最新")
+  )
     return STALE_EXTENSION_TEXT;
   const said = message
     .replace(/接活工具（accept_task）/g, "接活功能")

@@ -143,6 +143,8 @@ function DeliveryCard({
   coworker,
   now,
   busy,
+  activeVerb,
+  completed,
   onAct,
   onOpen,
   onDecide,
@@ -152,6 +154,8 @@ function DeliveryCard({
   coworker: Coworker | undefined;
   now: Date;
   busy: boolean;
+  activeVerb?: "review" | "cancel" | "nudge";
+  completed?: "review" | "cancel";
   onAct: (card: FollowedCard, verb: "review" | "nudge") => void;
   onOpen: (open: OpenDialog) => void;
   /** 等你审批或回答的卡，在卡上直接批准 / 拒绝 / 回答（和「待关注」里同一套）。 */
@@ -269,6 +273,9 @@ function DeliveryCard({
 
   if (place?.lane === "delivered") {
     const line = deliverableLine(card.deliverableRef);
+    const reviewed = completed === "review";
+    const reviewing = busy && activeVerb === "review";
+    const locked = busy || completed !== undefined;
     return (
       <article
         className={cn(CARD, "border-(--wb-blue-line)")}
@@ -284,15 +291,15 @@ function DeliveryCard({
         <div className="flex flex-wrap gap-1.5">
           <button
             className={deliveryButton(true)}
-            disabled={busy}
+            disabled={locked}
             onClick={() => onAct(card, "review")}
             type="button"
           >
-            {busy ? "验收中…" : "验收"}
+            {reviewed ? "已验收" : reviewing ? "正在验收…" : "验收"}
           </button>
           <button
             className={deliveryButton()}
-            disabled={busy}
+            disabled={locked}
             onClick={() => onOpen({ kind: "return", card })}
             type="button"
           >
@@ -497,8 +504,10 @@ export function DeliveryBoard({
           );
           const draw = (card: FollowedCard) => (
             <DeliveryCard
+              activeVerb={writes.activeVerb.get(card.id)}
               busy={writes.busy.has(card.id)}
               card={card}
+              completed={writes.completed.get(card.id)}
               coworker={coworkerOf(card.executorAgentId)}
               key={card.id}
               now={now}

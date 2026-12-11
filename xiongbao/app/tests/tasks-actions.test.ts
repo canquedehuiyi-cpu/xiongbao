@@ -124,3 +124,55 @@ test("task id remains one URL path segment", async () => {
     "/api/tasks/fixture%2Fother%3Fx%3D1/review",
   );
 });
+
+test("review includes JSON deliveryEventId only when non-empty, archive ignores it", async () => {
+  const fetch = mock(
+    async (
+      _input: Parameters<typeof globalThis.fetch>[0],
+      _init?: RequestInit,
+    ) => Response.json({ ok: true }),
+  );
+  globalThis.fetch = Object.assign(fetch, {
+    preconnect: () => {
+      throw new Error("Network preconnect forbidden in tasks-actions tests");
+    },
+  });
+
+  await taskAction({
+    id: "fixture-card",
+    verb: "review",
+    deliveryEventId: "  evt-42  ",
+  });
+  expect(fetch.mock.calls[0]).toEqual([
+    "/api/tasks/fixture-card/review",
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deliveryEventId: "evt-42" }),
+    },
+  ]);
+
+  await taskAction({
+    id: "fixture-card",
+    verb: "review",
+    deliveryEventId: "   ",
+  });
+  await taskAction({
+    id: "fixture-card",
+    verb: "archive",
+    deliveryEventId: "evt-42",
+  });
+  expect(fetch.mock.calls[1]?.[1]).toEqual({
+    method: "POST",
+    credentials: "include",
+    headers: undefined,
+    body: undefined,
+  });
+  expect(fetch.mock.calls[2]?.[1]).toEqual({
+    method: "POST",
+    credentials: "include",
+    headers: undefined,
+    body: undefined,
+  });
+});

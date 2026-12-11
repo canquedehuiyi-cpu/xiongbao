@@ -913,6 +913,16 @@ export const auditEventTypes = [
    * or `domain`). Never the link or any token: the link is the credential.
    */
   "content.opened",
+  /*
+   * A person downloaded or previewed a file from a coworker's workspace through the computer file
+   * routes (computer/routes.ts). Policy enforcement and gateway logging stay under
+   * `computer_download_file`; these two events separate active attachment downloads (`download`)
+   * from in-place previews (`preview`, `preview_pdf`, `text`). Target `bot`; payload `bot`,
+   * `path`, `mode`, optional `kind`, `scopeType` (`channel`, `task` or `none`), `scopeId`, and
+   * `run` when present. Never file bytes, links or tokens.
+   */
+  "artifact.downloaded",
+  "artifact.previewed",
 ] as const;
 
 export type AuditEventType = (typeof auditEventTypes)[number];

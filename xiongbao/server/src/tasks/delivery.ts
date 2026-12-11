@@ -183,6 +183,17 @@ export type Delivery = {
     via: "archive" | "review",
   ): Promise<boolean | null>;
   /**
+   * Like `review`, with an optional `deliveryEventId` pinning the exact `delivered` event row the
+   * person saw. Locked on the task row before comparing so a concurrent hand-in cannot slip past.
+   */
+  reviewDelivered(
+    tenantId: string,
+    taskId: string,
+    actor: TaskEventActor,
+    via: "archive" | "review",
+    options?: { deliveryEventId?: string },
+  ): Promise<"ok" | "untracked" | "not_awaiting_review" | "stale_delivery">;
+  /**
    * The open card a coworker's run belongs to, followed or not: the followed card the run hangs on
    * (`active_run_ref`), the card the run opened (`run_ref`), or the card the turn's entry filed under
    * its own key (`entryRef`, a routine's firing). The newest-accepted first when there are several.
@@ -1683,41 +1694,94 @@ export function createDelivery(database: Database): Delivery {
         }),
       ),
 
-    review: (tenantId, taskId, actor, via) =>
-      runAsTenant(tenantId, async () => {
-        const [card] = await database
-          .select({ tracked: tasks.tracked })
-          .from(tasks)
-          .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)))
-          .limit(1);
-        if (!card?.tracked) return null;
-        // 验收 and its 「验收」 line, together or not at all.
-        return await database.transaction(async (transaction) => {
-          const reviewed = await transaction
-            .update(tasks)
-            // The work is over, and so is any round still running on it: nothing parks it again.
-            .set({ status: "done", activeRunRef: null, updatedAt: new Date() })
-            .where(
-              and(
-                eq(tasks.tenantId, tenantId),
-                eq(tasks.id, taskId),
-                eq(tasks.tracked, true),
-                eq(tasks.status, "awaiting_review"),
-              ),
-            )
-            .returning({ id: tasks.id });
-          if (reviewed.length === 0) return false;
-          await appendTaskEvent(transaction, {
-            tenantId,
-            taskId,
-            kind: "reviewed",
-            actor,
-            detail: { via },
-          });
-          return true;
-        });
-      }),
+    review: async (tenantId, taskId, actor, via) => {
+      const outcome = await reviewTrackedCard(
+        database,
+        tenantId,
+        taskId,
+        actor,
+        via,
+      );
+      if (outcome === "untracked") return null;
+      return outcome === "ok";
+    },
+
+    reviewDelivered: (tenantId, taskId, actor, via, options) =>
+      reviewTrackedCard(
+        database,
+        tenantId,
+        taskId,
+        actor,
+        via,
+        options?.deliveryEventId,
+      ),
   };
+}
+
+type ReviewOutcome =
+  | "ok"
+  | "untracked"
+  | "not_awaiting_review"
+  | "stale_delivery";
+
+async function reviewTrackedCard(
+  database: Database,
+  tenantId: string,
+  taskId: string,
+  actor: TaskEventActor,
+  via: "archive" | "review",
+  deliveryEventId?: string,
+): Promise<ReviewOutcome> {
+  return runAsTenant(tenantId, async () =>
+    // 验收 and its 「验收」 line, together or not at all; locking the card row first ensures a
+    // concurrent hand-in cannot slip between checking `deliveryEventId` and marking `done`.
+    database.transaction(async (transaction) => {
+      const [card] = await transaction
+        .select({ tracked: tasks.tracked, status: tasks.status })
+        .from(tasks)
+        .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)))
+        .for("update");
+      if (!card?.tracked) return "untracked";
+      if (card.status !== "awaiting_review") return "not_awaiting_review";
+      if (deliveryEventId !== undefined) {
+        const [latest] = await transaction
+          .select({ id: taskEvents.id })
+          .from(taskEvents)
+          .where(
+            and(
+              eq(taskEvents.tenantId, tenantId),
+              eq(taskEvents.taskId, taskId),
+              eq(taskEvents.kind, "delivered"),
+            ),
+          )
+          .orderBy(desc(taskEvents.createdAt), desc(taskEvents.id))
+          .limit(1);
+        if (latest?.id !== deliveryEventId) return "stale_delivery";
+      }
+      const reviewed = await transaction
+        .update(tasks)
+        // The work is over, and so is any round still running on it: nothing parks it again.
+        .set({ status: "done", activeRunRef: null, updatedAt: new Date() })
+        .where(
+          and(
+            eq(tasks.tenantId, tenantId),
+            eq(tasks.id, taskId),
+            eq(tasks.tracked, true),
+            eq(tasks.status, "awaiting_review"),
+          ),
+        )
+        .returning({ id: tasks.id });
+      if (reviewed.length === 0) return "not_awaiting_review";
+      await appendTaskEvent(transaction, {
+        tenantId,
+        taskId,
+        kind: "reviewed",
+        actor,
+        detail: { via },
+      });
+      return "ok";
+    }),
+  );
 }
 
 /**

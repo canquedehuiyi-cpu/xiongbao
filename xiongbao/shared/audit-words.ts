@@ -244,6 +244,8 @@ export const AUDIT_EVENT_WORDS: Readonly<Record<string, string>> = {
   "staffing.proposal_expired": "招聘提议过期",
   "media.generated": "生成图片或视频",
   "content.opened": "打开网页",
+  "artifact.downloaded": "下载文件",
+  "artifact.previewed": "预览文件",
 };
 
 /**

@@ -336,8 +336,11 @@ function ExtensionCard({
   const queryClient = useQueryClient();
   // 答复成功以后、流水重读回来之前，按钮就收起来，不让连点。
   const [answered, setAnswered] = useState(false);
-  const settled = () =>
+  const settled = () => {
     void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+    void queryClient.invalidateQueries({ queryKey: ["tasks-summary"] });
+    void queryClient.invalidateQueries({ queryKey: ["tasks-briefing"] });
+  };
   const grant = useMutation({
     // 显式带上卡上写的时间：准许的就是你在这张卡上看到的时间。
     mutationFn: (id: string) => grantExtension(id, event.dueAt, event.eventId),
@@ -536,8 +539,10 @@ function DeliveredCard({
   const checks = rows.filter((row) => row.kind === "check");
   const outcome =
     history && index >= 0 ? deliveredOutcome(history, index) : null;
-  // 对上的是流水里最新的那次交付、卡此刻还在等你验收，才给按钮。
+  const reviewed = card ? writes.completed.get(card.id) === "review" : false;
+  // 对上的是流水里最新的那次交付、卡此刻还在等你验收，且还没提交验收成功，才给按钮。
   const open =
+    !reviewed &&
     mine &&
     card !== undefined &&
     history !== undefined &&
@@ -601,12 +606,19 @@ function DeliveredCard({
       {outcome ? (
         <ResultLine>{outcomeText(outcome, now, zone)}</ResultLine>
       ) : null}
+      {!outcome && reviewed ? <ResultLine>已验收</ResultLine> : null}
       {open && card ? (
         <Buttons>
           <button
             className={deliveryButton(true)}
             disabled={busy}
-            onClick={() => writes.run(actionCardOf(card), "review")}
+            onClick={() =>
+              writes.run(
+                actionCardOf(card),
+                "review",
+                event.eventId ? { deliveryEventId: event.eventId } : undefined,
+              )
+            }
             type="button"
           >
             {busy ? "正在验收…" : "验收"}

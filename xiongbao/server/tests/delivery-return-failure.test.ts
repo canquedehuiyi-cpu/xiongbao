@@ -4,7 +4,7 @@ import { eq, inArray, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
-import { tasks, users } from "../src/db/schema";
+import { taskEvents, tasks, users } from "../src/db/schema";
 import type { CardTurns } from "../src/tasks/card-turns";
 import type { Delivery } from "../src/tasks/delivery";
 import type { TaskProjector } from "../src/tasks/projector";
@@ -22,9 +22,10 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const tenantId = `drf-${randomUUID().slice(0, 8)}`;
 
 afterAll(async () => {
-  await runAsTenant(tenantId, () =>
-    database.delete(tasks).where(eq(tasks.tenantId, tenantId)),
-  );
+  await runAsTenant(tenantId, async () => {
+    await database.delete(taskEvents).where(eq(taskEvents.tenantId, tenantId));
+    await database.delete(tasks).where(eq(tasks.tenantId, tenantId));
+  });
   await runAsTenant("platform", () =>
     database.delete(users).where(inArray(users.id, [tenantId])),
   );
@@ -112,4 +113,74 @@ test("a return whose card write throws lets the claim go, stops the started turn
   expect(stopped).toEqual([
     { threadId: "thread-x", agentId: "agent-x", runId: "run-started" },
   ]);
+});
+
+test("review rejects malformed body with 400 and stale deliveryEventId with 409 without marking done", async () => {
+  await runAsTenant(tenantId, () =>
+    database
+      .insert(users)
+      .values({ id: tenantId, email: `${tenantId}@example.test` })
+      .onConflictDoNothing(),
+  );
+  const [card] = (await runAsTenant(tenantId, () =>
+    database.execute(
+      sql`insert into tasks (title, executor_agent_id, source, status, tracked) values ('版本化验收', 'agent-x', 'chat', 'awaiting_review', true) returning id`,
+    ),
+  )) as unknown as { id: string }[];
+  const taskId = card?.id as string;
+  const oldEventId = randomUUID();
+  const latestEventId = randomUUID();
+  await runAsTenant(tenantId, () =>
+    database.execute(
+      sql`insert into task_events (id, tenant_id, task_id, kind, actor, detail, created_at) values
+        (${oldEventId}, ${tenantId}, ${taskId}, 'delivered', 'agent:agent-x', '{}'::jsonb, '2026-12-11T01:00:00.000Z'),
+        (${latestEventId}, ${tenantId}, ${taskId}, 'delivered', 'agent:agent-x', '{}'::jsonb, '2026-12-11T02:00:00.000Z')`,
+    ),
+  );
+  const requireUser: MiddlewareHandler<{ Variables: AppVariables }> = async (
+    context,
+    next,
+  ) => {
+    context.set("actor", {
+      id: tenantId,
+      email: `${tenantId}@example.test`,
+      role: "user" as const,
+    });
+    await next();
+  };
+  let reviewedHookCount = 0;
+  const routes = createTaskRoutes(database, requireUser, {} as TaskProjector, {
+    onReviewed: () => {
+      reviewedHookCount += 1;
+    },
+  });
+  const post = (body: string) =>
+    runAsTenant(tenantId, () =>
+      routes.request(
+        new Request(`http://xiongbao.test/${taskId}/review`, {
+          method: "POST",
+          body,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+  expect((await post("{broken")).status).toBe(400);
+  expect((await post(JSON.stringify({ deliveryEventId: "   " }))).status).toBe(
+    400,
+  );
+  const stale = await post(JSON.stringify({ deliveryEventId: oldEventId }));
+  expect(stale.status).toBe(409);
+  await expect(stale.json()).resolves.toEqual({
+    error: "这份交付已有新版本，刷新后再验收。",
+    code: "stale_delivery",
+  });
+  expect(reviewedHookCount).toBe(0);
+
+  const matched = await post(
+    JSON.stringify({ deliveryEventId: latestEventId }),
+  );
+  expect(matched.status).toBe(200);
+  await expect(matched.json()).resolves.toEqual({ ok: true });
+  expect(reviewedHookCount).toBe(1);
 });

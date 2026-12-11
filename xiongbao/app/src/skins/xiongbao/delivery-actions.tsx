@@ -4,7 +4,7 @@ import {
   runStopReasonOf,
   runStopText,
 } from "@xiongbao/shared/run-stop";
-import { type CSSProperties, type ReactNode, useState } from "react";
+import { type CSSProperties, type ReactNode, useRef, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -168,13 +168,26 @@ export type ActionCard = {
   executorAgentId: string | null;
 };
 
+type DeliveryWriteVerb = "review" | "cancel" | "nudge";
+type TerminalDeliveryVerb = "review" | "cancel";
+
 /**
- * 不带输入的几个写：验收、取消、催一下。按卡记着哪张正在提交，失败时留下服务器自己的那句话。写成功后看板和
- * 详情一起重读（查询键都以 `tasks` 开头）。
+ * 不带输入的几个写：验收、取消、催一下。用 ref 同步挡住同一渲染帧内的连点，并记住终态动作
+ * （验收、取消）已成功的卡，避免列表重读回来前按钮再次闪烁可点；失败时解锁并留下服务器自己的那句话。
+ * 写结束后看板、摘要和清点一起重读。
  */
 export function useDeliveryWrites() {
   const queryClient = useQueryClient();
+  const inflightRef = useRef(new Set<string>());
+  const activeVerbRef = useRef(new Map<string, DeliveryWriteVerb>());
+  const completedRef = useRef(new Map<string, TerminalDeliveryVerb>());
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const [activeVerb, setActiveVerb] = useState<
+    ReadonlyMap<string, DeliveryWriteVerb>
+  >(new Map());
+  const [completed, setCompleted] = useState<
+    ReadonlyMap<string, TerminalDeliveryVerb>
+  >(new Map());
   const [failure, setFailure] = useState<{
     title: string;
     message: string;
@@ -182,18 +195,25 @@ export function useDeliveryWrites() {
   const write = useMutation({
     mutationFn: (input: {
       card: ActionCard;
-      verb: "review" | "cancel" | "nudge";
+      verb: DeliveryWriteVerb;
+      deliveryEventId?: string;
     }) =>
       input.verb === "review"
-        ? taskAction({ id: input.card.id, verb: "review" })
+        ? taskAction({
+            id: input.card.id,
+            verb: "review",
+            deliveryEventId: input.deliveryEventId,
+          })
         : input.verb === "cancel"
           ? cancelTask(input.card.id)
           : nudgeTask(input.card.id),
     // 写没收到回应时也可能已经落了地：不重放，只把话说出来。
     retry: false,
-    onMutate: (input) => {
-      setFailure(null);
-      setBusy((current) => new Set([...current, input.card.id]));
+    onSuccess: (_data, input) => {
+      if (input.verb === "review" || input.verb === "cancel") {
+        completedRef.current.set(input.card.id, input.verb);
+        setCompleted(new Map(completedRef.current));
+      }
     },
     onError: (error, input) =>
       setFailure({
@@ -201,11 +221,10 @@ export function useDeliveryWrites() {
         message: deliveryErrorText(error, input.verb),
       }),
     onSettled: (_data, _error, input) => {
-      setBusy((current) => {
-        const next = new Set(current);
-        next.delete(input.card.id);
-        return next;
-      });
+      inflightRef.current.delete(input.card.id);
+      activeVerbRef.current.delete(input.card.id);
+      setBusy(new Set(inflightRef.current));
+      setActiveVerb(new Map(activeVerbRef.current));
       void queryClient.invalidateQueries({ queryKey: ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: ["tasks-summary"] });
       void queryClient.invalidateQueries({ queryKey: ["tasks-briefing"] });
@@ -213,11 +232,23 @@ export function useDeliveryWrites() {
   });
   return {
     busy,
+    activeVerb,
+    completed,
     failure,
     clearFailure: () => setFailure(null),
-    run: (card: ActionCard, verb: "review" | "cancel" | "nudge") => {
-      if (busy.has(card.id)) return;
-      write.mutate({ card, verb });
+    run: (
+      card: ActionCard,
+      verb: DeliveryWriteVerb,
+      options?: { deliveryEventId?: string },
+    ) => {
+      if (inflightRef.current.has(card.id) || completedRef.current.has(card.id))
+        return;
+      inflightRef.current.add(card.id);
+      activeVerbRef.current.set(card.id, verb);
+      setFailure(null);
+      setBusy(new Set(inflightRef.current));
+      setActiveVerb(new Map(activeVerbRef.current));
+      write.mutate({ card, verb, deliveryEventId: options?.deliveryEventId });
     },
   };
 }
