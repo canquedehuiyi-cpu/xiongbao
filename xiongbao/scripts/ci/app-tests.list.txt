@@ -609,6 +609,7 @@ tests/theme-preference.test.ts
 tests/thinking-block.test.tsx
 tests/thinking-replay.test.tsx
 tests/thread-messages.test.ts
+tests/token-budget-section.test.tsx
 tests/tool-activity.test.tsx
 tests/tool-args-summary.test.tsx
 tests/tool-boundary.test.tsx

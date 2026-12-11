@@ -78,10 +78,113 @@ export type Tier = {
   limits: PlanLimits;
 };
 
+export type TokenBudgetConfig = {
+  perRunTokenLimit: number;
+  dailyTokenLimit: number;
+  monthlyTokenLimit: number;
+  dailyCostMicroUsd: number;
+  monthlyCostMicroUsd: number;
+  softWarnPercent: number;
+  updatedBy: string | null;
+  updatedAt: string | null;
+};
+
+export type TokenBudgetInput = {
+  perRunTokenLimit: number;
+  dailyTokenLimit: number;
+  monthlyTokenLimit: number;
+  dailyCostMicroUsd: number;
+  monthlyCostMicroUsd: number;
+  softWarnPercent: number;
+};
+
+export type ModelPricingRate = {
+  provider: string;
+  modelName: string;
+  inputMicroUsdPerMtok: number;
+  cachedInputMicroUsdPerMtok: number;
+  outputMicroUsdPerMtok: number;
+};
+
+export type ModelPricingRecord = ModelPricingRate & {
+  updatedBy: string | null;
+  updatedAt: string | null;
+};
+
+export type TokenBudgetResponse = {
+  budget: TokenBudgetConfig;
+  pricing: ModelPricingRecord[];
+};
+
+export type CostSummaryRange = "day" | "week" | "month";
+
+export type CostSummaryTotals = {
+  calls: number;
+  reportedCalls: number;
+  partialCalls: number;
+  unknownUsageCalls: number;
+  unsettledCalls: number;
+  complete: boolean;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  cacheHitRate: number | null;
+  pricedCalls: number;
+  unpricedCalls: number;
+  estimatedCostMicroUsd: number | null;
+  cacheSavingsMicroUsd: number | null;
+};
+
+export type CostRankingEntry = {
+  id: string;
+  name: string | null;
+  calls: number;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  estimatedCostMicroUsd: number | null;
+  pricedCalls: number;
+  unpricedCalls: number;
+};
+
+export type ModelCostEntry = {
+  provider: string;
+  modelName: string;
+  calls: number;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  estimatedCostMicroUsd: number | null;
+  cacheSavingsMicroUsd: number | null;
+  pricing: {
+    inputMicroUsdPerMtok: number;
+    cachedInputMicroUsdPerMtok: number;
+    outputMicroUsdPerMtok: number;
+  } | null;
+};
+
+export type CostSummary = {
+  range: CostSummaryRange;
+  period: string;
+  start: string;
+  end: string;
+  scope: "coworker-calls";
+  totals: CostSummaryTotals;
+  byAgent: CostRankingEntry[];
+  byThread: CostRankingEntry[];
+  byModel: ModelCostEntry[];
+};
+
 export const quotaKeys = {
   all: ["quota"] as const,
   usage: () => ["quota", "usage"] as const,
   tiers: () => ["quota", "tiers"] as const,
+  budget: () => ["quota", "budget"] as const,
+  costSummary: (range: CostSummaryRange) =>
+    ["quota", "cost-summary", range] as const,
 };
 
 const readQuota = async (): Promise<Quota> => {
@@ -153,6 +256,80 @@ export function tiersQueryOptions() {
       return (await response.json()) as { plans: Tier[] };
     },
   });
+}
+
+export function tokenBudgetQueryOptions() {
+  return queryOptions({
+    queryKey: quotaKeys.budget(),
+    queryFn: async () => {
+      const response = await client("/api/quota/budget", {
+        fallback: "读不到 Token 预算与模型单价配置。",
+      });
+      return (await response.json()) as TokenBudgetResponse;
+    },
+  });
+}
+
+export function costSummaryQueryOptions(range: CostSummaryRange) {
+  return queryOptions({
+    queryKey: quotaKeys.costSummary(range),
+    queryFn: async () => {
+      const response = await client(
+        `/api/quota/cost-summary?range=${encodeURIComponent(range)}`,
+        { fallback: "读不到用量与成本统计。" },
+      );
+      return (await response.json()) as CostSummary;
+    },
+    refetchInterval: 30_000,
+  });
+}
+
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+
+/** 按字符串精确把美元金额（最多 6 位小数）转为 micro-USD 整数，避免浮点精度误差。 */
+export function parseUsdToMicroUsd(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(trimmed);
+  if (!match) return null;
+  const whole = BigInt(match[1] ?? "0");
+  const frac = BigInt((match[2] ?? "").padEnd(6, "0"));
+  const total = whole * 1_000_000n + frac;
+  if (total > MAX_SAFE_BIG) return null;
+  return Number(total);
+}
+
+/** 将 micro-USD 整数还原为无尾零的美元输入串。 */
+export function microUsdToInputString(microUsd: number): string {
+  if (!Number.isSafeInteger(microUsd) || microUsd <= 0) return "0";
+  const whole = Math.floor(microUsd / 1_000_000);
+  const frac = String(microUsd % 1_000_000)
+    .padStart(6, "0")
+    .replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : String(whole);
+}
+
+/** 诚实格式化 micro-USD 估算金额：null 保持「未知」，绝不假报 $0.00。 */
+export function formatMicroUsd(microUsd: number | null): string {
+  if (microUsd === null) return "未知";
+  const usd = microUsd / 1_000_000;
+  if (usd === 0) return "$0.00";
+  if (usd >= 0.01) return `$${usd.toFixed(2)}`;
+  return `$${usd.toFixed(4)}`;
+}
+
+/** 精确解析非负安全整数输入（空串按 0 处理）。 */
+export function parseNonNegativeIntInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+export function formatCacheHitRate(rate: number | null): string {
+  if (rate === null || !Number.isFinite(rate)) return "—";
+  return `${(rate * 100).toFixed(1)}%`;
 }
 
 /** One row of the panel: what is used, what is allowed, and whether the two have met. */

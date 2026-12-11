@@ -90,12 +90,56 @@ const tiers = {
   ],
 };
 
+const emptyBudget = {
+  budget: {
+    perRunTokenLimit: 0,
+    dailyTokenLimit: 0,
+    monthlyTokenLimit: 0,
+    dailyCostMicroUsd: 0,
+    monthlyCostMicroUsd: 0,
+    softWarnPercent: 80,
+    updatedBy: null,
+    updatedAt: null,
+  },
+  pricing: [],
+};
+
+const emptySummary = {
+  range: "month" as const,
+  period: "2026-10",
+  start: "2026-10-01T00:00:00.000Z",
+  end: "2026-11-01T00:00:00.000Z",
+  scope: "coworker-calls" as const,
+  totals: {
+    calls: 0,
+    reportedCalls: 0,
+    partialCalls: 0,
+    unknownUsageCalls: 0,
+    unsettledCalls: 0,
+    complete: true,
+    inputTokens: null,
+    cachedInputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    cacheHitRate: null,
+    pricedCalls: 0,
+    unpricedCalls: 0,
+    estimatedCostMicroUsd: null,
+    cacheSavingsMicroUsd: null,
+  },
+  byAgent: [],
+  byThread: [],
+  byModel: [],
+};
+
 function seed() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   queryClient.setQueryData(quotaKeys.usage(), free);
   queryClient.setQueryData(quotaKeys.tiers(), tiers);
+  queryClient.setQueryData(quotaKeys.budget(), emptyBudget);
+  queryClient.setQueryData(quotaKeys.costSummary("month"), emptySummary);
   globalThis.fetch = (async (
     path: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1],
@@ -112,6 +156,12 @@ function seed() {
     // otherwise replace its own seed with whatever this stub last returned, and then render nothing.
     if (url.includes("/api/quota/plans")) {
       return new Response(JSON.stringify(tiers), { status: 200 });
+    }
+    if (url.includes("/api/quota/budget")) {
+      return new Response(JSON.stringify(emptyBudget), { status: 200 });
+    }
+    if (url.includes("/api/quota/cost-summary")) {
+      return new Response(JSON.stringify(emptySummary), { status: 200 });
     }
     if (url.endsWith("/api/quota")) {
       return new Response(JSON.stringify(free), { status: 200 });

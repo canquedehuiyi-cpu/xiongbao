@@ -7,6 +7,7 @@ import { useState } from "react";
 import { StatusBadge } from "@/components/admin/admin-kit";
 import { PageSection, PageShell } from "@/components/layout/page-shell";
 import { UsageMeter } from "@/components/plans/usage-meter";
+import { TokenBudgetSection } from "@/components/quota/token-budget-section";
 import { Button } from "@/components/ui/button";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { switchPlanMutationOptions } from "@/lib/quota/mutations";
@@ -114,6 +115,8 @@ export function PlansPage() {
           </div>
         ) : null}
       </PageSection>
+
+      <TokenBudgetSection isAdmin={isAdmin} />
 
       <PageSection className="mt-10" title="全部套餐">
         {tiers.isPending ? (
