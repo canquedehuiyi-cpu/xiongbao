@@ -9,7 +9,7 @@ import {
   type RunAgentParameters,
   type RunAgentResult,
 } from "@ag-ui/client";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createDatabase } from "../src/db/client";
 import { tasks, threadRunEvents, threads, users } from "../src/db/schema";
@@ -146,6 +146,8 @@ const storedCalls = (runId: string) =>
         .select({ event: threadRunEvents.event })
         .from(threadRunEvents)
         .where(eq(threadRunEvents.runId, runId))
+        // Postgres does not promise insertion order without ORDER BY; the runner reads by seq too.
+        .orderBy(asc(threadRunEvents.seq))
     )
       .map((row) => row.event as { type?: string; toolCallId?: string })
       .filter((event) => event.toolCallId === "last-write")
