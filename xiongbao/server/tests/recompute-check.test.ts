@@ -199,4 +199,41 @@ describe("recompute", () => {
     expect(why.match(/交的是/g)?.length).toBe(10);
     expect(why.endsWith("等 12 处")).toBe(true);
   });
+
+  test("a listed group with 0 笔 is not an extra group", () => {
+    const paid: RecomputeSpec = { ...byProvince, where: { 状态: "已支付" } };
+    const source = "省份,状态,金额\n广东,已支付,10\n浙江,已取消,5\n";
+    // 浙江 has rows but none paid; 上海 is not in the source at all. Both are honest 0 rows.
+    expect(
+      check(source, "省份,金额,笔数\n广东,10,1\n浙江,,0\n上海,0.00,\n", paid),
+    ).toEqual({ result: "passed" });
+    // A group the source has no rows for but that claims money or rows is still extra.
+    const why = whyOf(
+      check(source, "省份,金额,笔数\n广东,10,1\n上海,3,1\n", paid),
+    );
+    expect(why).toContain("多出分组「上海」");
+  });
+
+  test("blank rows Excel leaves behind are not a group", () => {
+    const source = "省份,金额\r\n广东,120.50\r\n,\r\n广东,9.50\r\n,,\r\n";
+    expect(check(source, "省份,金额,笔数\r\n广东,130.00,2\r\n,,\r\n")).toEqual({
+      result: "passed",
+    });
+  });
+
+  test("a total rounded to the cent matches a source with more decimals", () => {
+    const source = "省份,金额\n广东,1.234\n广东,1.234\n";
+    // 2.468 rounds half-up to 2.47.
+    expect(check(source, "省份,金额,笔数\n广东,2.47,2\n")).toEqual({
+      result: "passed",
+    });
+    // Rounded wrong is still wrong, and the message gives the rounded figure.
+    const why = whyOf(check(source, "省份,金额,笔数\n广东,2.46,2\n"));
+    expect(why).toContain("交的是 2.46");
+    expect(why).toContain("2.47");
+    // A whole-number total is not taken as rounding: 2 is not 2.468.
+    expect(whyOf(check(source, "省份,金额,笔数\n广东,2,2\n"))).toContain(
+      "交的是 2.000",
+    );
+  });
 });

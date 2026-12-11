@@ -2748,10 +2748,11 @@ await startupLifecycle.run(async (startup) => {
       : undefined,
     // The delivery checks read a structured file or a summary's source (`tasks/file-evidence.ts`).
     fileReader: computerGateway
-      ? async ({ tenantId, agentId, path }) =>
+      ? async ({ tenantId, agentId, path, signal }) =>
           computerGateway.readForCheck(
             await computerGateway.seatFor(agentId, tenantId),
             { path, maxBytes: CHECK_READ_MAX },
+            signal,
           )
       : undefined,
     appProbe: computerGateway ? createAppProbe(computerGateway) : undefined,

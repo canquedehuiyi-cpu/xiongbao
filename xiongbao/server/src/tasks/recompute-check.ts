@@ -88,6 +88,17 @@ function add(tally: Tally, amounts: Amount[]) {
   });
 }
 
+/** `amount` rounded half-up (away from zero) to `scale` decimals; `scale` is below the amount's. */
+function rounded(amount: Amount, scale: number): bigint {
+  const factor = 10n ** BigInt(amount.scale - scale);
+  const size = amount.units < 0n ? -amount.units : amount.units;
+  const kept = size / factor + ((size % factor) * 2n >= factor ? 1n : 0n);
+  return amount.units < 0n ? -kept : kept;
+}
+
+/** A row whose every cell is empty: what Excel leaves behind, not a group or a record. */
+const blank = (row: string[]) => row.every((value) => value.trim() === "");
+
 const emptyTally = (columns: number): Tally => ({
   sums: Array.from({ length: columns }, () => ({ units: 0n, scale: 0 })),
   count: 0,
@@ -146,6 +157,7 @@ export function recompute(input: {
   const overall = emptyTally(spec.sum.length);
   const badRows: string[] = [];
   source.rows.forEach((row, index) => {
+    if (blank(row)) return;
     const kept = where.every(([column, wanted]) =>
       wanted.has(cell(row, at(source.header, column))),
     );
@@ -175,41 +187,59 @@ export function recompute(input: {
 
   // 结果表：每行一组；分组时第一分组列是「合计」之类的行是总计行。
   const differences: string[] = [];
-  const compare = (label: string, row: string[], tally: Tally) => {
+  const rows = result.rows.filter((row) => !blank(row));
+  const compare = (
+    label: string,
+    row: string[],
+    tally: Tally,
+    into: string[] = differences,
+  ) => {
     const prefix = label ? `${label}：` : "";
     spec.sum.forEach((column, index) => {
       const raw = cell(row, at(result.header, column));
       const handed = parseAmount(raw);
       const expected = tally.sums[index] as Amount;
       if (!handed) {
-        differences.push(`${prefix}${column} 交的是「${raw}」，不是数字`);
+        into.push(`${prefix}${column} 交的是「${raw}」，不是数字`);
         return;
       }
       const scale = Math.max(handed.scale, expected.scale);
-      if (scaled(handed, scale) !== scaled(expected, scale))
-        differences.push(
-          `${prefix}${column} 交的是 ${shown(scaled(handed, scale), scale)}，按来源算是 ${shown(scaled(expected, scale), scale)}（${tally.count} 笔）`,
+      if (scaled(handed, scale) === scaled(expected, scale)) return;
+      // A total written to the cent (or finer) is read as rounded half-up from a source with more
+      // decimals: 1.234 + 1.234 = 2.468 is 2.47. A whole number is not taken as rounding.
+      if (handed.scale >= 2 && handed.scale < expected.scale) {
+        const near = rounded(expected, handed.scale);
+        if (handed.units === near) return;
+        into.push(
+          `${prefix}${column} 交的是 ${shown(handed.units, handed.scale)}，按来源算是 ${shown(expected.units, expected.scale)}，四舍五入是 ${shown(near, handed.scale)}（${tally.count} 笔）`,
         );
+        return;
+      }
+      into.push(
+        `${prefix}${column} 交的是 ${shown(scaled(handed, scale), scale)}，按来源算是 ${shown(scaled(expected, scale), scale)}（${tally.count} 笔）`,
+      );
     });
     if (spec.count_as) {
       const raw = cell(row, at(result.header, spec.count_as));
-      if (raw !== String(tally.count))
-        differences.push(
+      // An empty count beside a group with no rows reads as 0, like an empty amount.
+      const counted = raw === "" && tally.count === 0 ? "0" : raw;
+      if (counted !== String(tally.count))
+        into.push(
           `${prefix}${spec.count_as} 交的是 ${raw || "空"}，按来源算是 ${tally.count}`,
         );
     }
   };
 
   if (spec.group_by.length === 0) {
-    if (result.rows.length !== 1)
+    if (rows.length !== 1)
       differences.push(
-        `${resultPath} 应该只有一行总计，交的有 ${result.rows.length} 行`,
+        `${resultPath} 应该只有一行总计，交的有 ${rows.length} 行`,
       );
-    else compare("", result.rows[0] as string[], overall);
+    else compare("", rows[0] as string[], overall);
   } else {
     const first = at(result.header, spec.group_by[0] as string);
     const seen = new Set<string>();
-    for (const row of result.rows) {
+    for (const row of rows) {
       if (TOTAL_ROW.test(cell(row, first))) {
         compare(cell(row, first), row, overall);
         continue;
@@ -224,7 +254,10 @@ export function recompute(input: {
       seen.add(key);
       const tally = groups.get(key);
       if (!tally) {
-        differences.push(`多出分组「${key}」`);
+        // A group the source has no rows for is fine when the table says so: 0 and 0 笔.
+        const claims: string[] = [];
+        compare(key, row, emptyTally(spec.sum.length), claims);
+        if (claims.length > 0) differences.push(`多出分组「${key}」`);
         continue;
       }
       compare(key, row, tally);

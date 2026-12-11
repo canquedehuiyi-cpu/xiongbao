@@ -97,6 +97,8 @@ export type FileReader = (input: {
   tenantId: string;
   agentId: string;
   path: string;
+  /** Aborted when the checks run out of time or no longer need the file. */
+  signal: AbortSignal;
 }) => Promise<Uint8Array | "too-large" | null>;
 
 /** One line of `DeliverableRef.fileChecks`. */
@@ -104,6 +106,14 @@ export type FileCheck = NonNullable<DeliverableRef["fileChecks"]>[number];
 
 const TOO_LARGE = "文件超过 5 MB，没有检查";
 const UNREADABLE = "读不到文件内容";
+const OUT_OF_TIME = "读文件超时，没有检查";
+
+/**
+ * How long all of one hand-in's file reads may take together. A computer that answered the existence
+ * check but streams slowly would otherwise hold `deliver_task` for the download's own backstop
+ * (minutes); past this the files not yet read are left unverified and the hand-in goes on.
+ */
+const CHECK_BUDGET_MS = 60_000;
 
 /**
  * What a hand-in's workspace files say (spec 2026-12-11-delivery-file-checks §4.2–4.4): each CSV / TSV /
@@ -119,95 +129,176 @@ export async function checkWorkspaceFiles(input: {
   summaries: readonly { path: string; spec: RecomputeSpec }[];
   skip: ReadonlySet<string>;
   reader: FileReader | undefined;
+  /** Overrides `CHECK_BUDGET_MS` (tests). */
+  budgetMs?: number;
 }): Promise<{
   refusal?: { path: string; reason: string };
   fileChecks: FileCheck[];
 }> {
-  const reads = new Map<string, Promise<Uint8Array | { why: string }>>();
-  const read = (path: string) => {
-    const held = reads.get(path);
-    if (held) return held;
-    const reader = input.reader;
-    const reading: Promise<Uint8Array | { why: string }> =
-      reader && !input.skip.has(path)
-        ? reader({ tenantId: input.tenantId, agentId: input.agentId, path })
-            .then((answer) =>
-              answer === "too-large"
-                ? { why: TOO_LARGE }
-                : answer === null
-                  ? { why: UNREADABLE }
-                  : answer,
-            )
-            .catch((error: unknown) => {
-              console.warn(
-                JSON.stringify({
-                  type: "file-check-unread",
-                  agentId: input.agentId,
-                  path,
-                  error: errorLabel(error),
-                }),
-              );
-              return { why: UNREADABLE };
-            })
-        : Promise.resolve({ why: UNREADABLE });
-    reads.set(path, reading);
-    return reading;
+  const reader = input.reader;
+  const formatPaths = reader
+    ? [...new Set(input.files)].filter(
+        (path) => isCheckedPath(path) && !input.skip.has(path),
+      )
+    : [];
+  const tabular = /\.(csv|tsv)$/i;
+  const summaries = input.summaries.filter(
+    ({ path, spec }) => tabular.test(path) && tabular.test(spec.source),
+  );
+  // Every path is read once, however many checks use it, and dropped after its last use.
+  const uses = new Map<string, number>();
+  const use = (path: string) => uses.set(path, (uses.get(path) ?? 0) + 1);
+  for (const path of formatPaths) use(path);
+  for (const { path, spec } of summaries) {
+    use(path);
+    use(spec.source);
+  }
+
+  const stop = new AbortController();
+  let outOfTime = false;
+  const timer = setTimeout(() => {
+    outOfTime = true;
+    stop.abort(new Error("file checks out of time"));
+  }, input.budgetMs ?? CHECK_BUDGET_MS);
+
+  // At most PROBE_CONCURRENCY reads at once; the rest wait their turn, in the order asked.
+  let running = 0;
+  const waiting: (() => void)[] = [];
+  const slot = async () => {
+    if (running >= PROBE_CONCURRENCY)
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    running += 1;
+  };
+  const free = () => {
+    running -= 1;
+    waiting.shift()?.();
   };
 
-  const fileChecks: FileCheck[] = [];
-  for (const path of new Set(input.files)) {
-    if (!isCheckedPath(path) || input.skip.has(path) || !input.reader) continue;
-    const bytes = await read(path);
-    if (!(bytes instanceof Uint8Array)) {
-      fileChecks.push({
+  const reads = new Map<string, Promise<Uint8Array | { why: string }>>();
+  const load = async (path: string): Promise<Uint8Array | { why: string }> => {
+    if (!reader || input.skip.has(path)) return { why: UNREADABLE };
+    await slot();
+    try {
+      if (stop.signal.aborted)
+        return { why: outOfTime ? OUT_OF_TIME : UNREADABLE };
+      const answer = await reader({
+        tenantId: input.tenantId,
+        agentId: input.agentId,
         path,
-        check: "format",
-        result: "unverified",
-        why: bytes.why,
+        signal: stop.signal,
       });
-      continue;
+      return answer === "too-large"
+        ? { why: TOO_LARGE }
+        : answer === null
+          ? { why: UNREADABLE }
+          : answer;
+    } catch (error: unknown) {
+      if (outOfTime) return { why: OUT_OF_TIME };
+      if (!stop.signal.aborted)
+        console.warn(
+          JSON.stringify({
+            type: "file-check-unread",
+            agentId: input.agentId,
+            path,
+            error: errorLabel(error),
+          }),
+        );
+      return { why: UNREADABLE };
+    } finally {
+      free();
     }
-    const verdict = checkFileFormat(path, bytes);
-    if (!verdict.ok)
-      return { refusal: { path, reason: verdict.reason }, fileChecks };
-    if (verdict.hint)
-      fileChecks.push({
-        path,
-        check: "format",
-        result: "passed",
-        why: verdict.hint,
-      });
+  };
+  const read = (path: string) => {
+    let reading = reads.get(path);
+    if (!reading) {
+      reading = load(path);
+      reads.set(path, reading);
+    }
+    return reading;
+  };
+  const done = (path: string) => {
+    const left = (uses.get(path) ?? 1) - 1;
+    uses.set(path, left);
+    if (left <= 0) reads.delete(path);
+  };
+  // Ask for every read up front so they run side by side; each check then waits for its own.
+  for (const path of uses.keys()) read(path);
+
+  try {
+    return await runChecks();
+  } finally {
+    clearTimeout(timer);
+    // A refusal returns early: the reads nobody will look at are stopped.
+    stop.abort(new Error("file checks finished"));
   }
 
-  for (const { path, spec } of input.summaries) {
-    const tabular = /\.(csv|tsv)$/i;
-    if (!tabular.test(path) || !tabular.test(spec.source)) {
-      fileChecks.push({
-        path,
-        check: "recompute",
-        result: "unverified",
-        why: "只能核算 CSV / TSV 表格",
-      });
-      continue;
+  async function runChecks(): Promise<{
+    refusal?: { path: string; reason: string };
+    fileChecks: FileCheck[];
+  }> {
+    const fileChecks: FileCheck[] = [];
+    for (const path of formatPaths) {
+      const bytes = await read(path);
+      done(path);
+      if (!(bytes instanceof Uint8Array)) {
+        fileChecks.push({
+          path,
+          check: "format",
+          result: "unverified",
+          why: bytes.why,
+        });
+        continue;
+      }
+      const verdict = checkFileFormat(path, bytes);
+      if (!verdict.ok)
+        return { refusal: { path, reason: verdict.reason }, fileChecks };
+      if (verdict.hint)
+        fileChecks.push({
+          path,
+          check: "format",
+          result: "passed",
+          why: verdict.hint,
+        });
     }
-    const [result, source] = await Promise.all([read(path), read(spec.source)]);
-    if (!(result instanceof Uint8Array) || !(source instanceof Uint8Array)) {
-      fileChecks.push({
-        path,
-        check: "recompute",
-        result: "unverified",
-        why: !(result instanceof Uint8Array)
-          ? result.why
-          : `来源文件 ${spec.source}：${(source as { why: string }).why}`,
-      });
-      continue;
+
+    for (const { path, spec } of input.summaries) {
+      if (
+        !summaries.some(
+          (summary) => summary.path === path && summary.spec === spec,
+        )
+      ) {
+        fileChecks.push({
+          path,
+          check: "recompute",
+          result: "unverified",
+          why: "只能核算 CSV / TSV 表格",
+        });
+        continue;
+      }
+      const [result, source] = await Promise.all([
+        read(path),
+        read(spec.source),
+      ]);
+      done(path);
+      done(spec.source);
+      if (!(result instanceof Uint8Array) || !(source instanceof Uint8Array)) {
+        fileChecks.push({
+          path,
+          check: "recompute",
+          result: "unverified",
+          why: !(result instanceof Uint8Array)
+            ? result.why
+            : `来源文件 ${spec.source}：${(source as { why: string }).why}`,
+        });
+        continue;
+      }
+      const verdict = recompute({ spec, resultPath: path, result, source });
+      fileChecks.push(
+        verdict.result === "passed"
+          ? { path, check: "recompute", result: "passed" }
+          : { path, check: "recompute", result: "mismatch", why: verdict.why },
+      );
     }
-    const verdict = recompute({ spec, resultPath: path, result, source });
-    fileChecks.push(
-      verdict.result === "passed"
-        ? { path, check: "recompute", result: "passed" }
-        : { path, check: "recompute", result: "mismatch", why: verdict.why },
-    );
+    return { fileChecks };
   }
-  return { fileChecks };
 }

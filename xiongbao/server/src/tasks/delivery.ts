@@ -1784,10 +1784,18 @@ export function mergeDeliverables(
     ...new Map(both("reruns").map((rerun) => [rerun.command, rerun])).values(),
   ];
   if (reruns.length) merged.reruns = reruns;
-  // Each file check once per file and kind, as the latest hand-in that made it found it.
+  // A file this hand-in delivered again is described only by what this hand-in found: an earlier
+  // 「已核算」 or 「核算不一致」 was about contents that may have changed since. Other files keep
+  // their lines, once per file and kind.
+  const redelivered = new Set(added.workspaceFiles ?? []);
   const fileChecks = [
     ...new Map(
-      both("fileChecks").map((line) => [`${line.check} ${line.path}`, line]),
+      [
+        ...(held?.fileChecks ?? []).filter(
+          (line) => !redelivered.has(line.path),
+        ),
+        ...(added.fileChecks ?? []),
+      ].map((line) => [`${line.check} ${line.path}`, line]),
     ).values(),
   ];
   if (fileChecks.length) merged.fileChecks = fileChecks;
