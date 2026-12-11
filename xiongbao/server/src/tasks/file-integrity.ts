@@ -856,15 +856,112 @@ function decodeXmlEntities(text: string): string {
   );
 }
 
+/**
+ * Linear-time extractor for text content inside elements whose local name matches `localTagPattern`
+ * (e.g. `"t"` or `"v|t|f"`). Concatenates mixed plain text (entity-decoded) and `<![CDATA[...]]>`
+ * segments while ignoring comments inside each matching element.
+ */
 function extractTagTexts(xml: string, localTagPattern: string): string[] {
-  const re = new RegExp(
-    `<(?:[A-Za-z_][\\w.-]*:)?(?:${localTagPattern})(?:\\s[^>]*)?(?<!\\/)>(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([^<]*))<\\/(?:[A-Za-z_][\\w.-]*:)?(?:${localTagPattern})>`,
-    "g",
-  );
+  const wanted = new Set(localTagPattern.split("|"));
   const values: string[] = [];
-  for (const match of xml.matchAll(re)) {
-    if (match[1] !== undefined) values.push(match[1]);
-    else values.push(decodeXmlEntities(match[2] ?? ""));
+  let pos = 0;
+  const n = xml.length;
+
+  while (pos < n) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) break;
+    const next = xml.charAt(lt + 1);
+    if (next === "/" || next === "!" || next === "?") {
+      if (xml.startsWith("<!--", lt)) {
+        const end = xml.indexOf("-->", lt + 4);
+        if (end === -1) break;
+        pos = end + 3;
+      } else if (xml.startsWith("<![CDATA[", lt)) {
+        const end = xml.indexOf("]]>", lt + 9);
+        if (end === -1) break;
+        pos = end + 3;
+      } else {
+        const gt = xml.indexOf(">", lt + 2);
+        if (gt === -1) break;
+        pos = gt + 1;
+      }
+      continue;
+    }
+
+    let nameEnd = lt + 1;
+    while (nameEnd < n && !/[\s/>]/.test(xml.charAt(nameEnd))) nameEnd += 1;
+    const fullName = xml.slice(lt + 1, nameEnd);
+    const gt = findTagEnd(xml, lt);
+    if (gt === -1) break;
+
+    if (!wanted.has(localNameOf(fullName)) || xml.charAt(gt - 1) === "/") {
+      pos = gt + 1;
+      continue;
+    }
+
+    // Collect every text node and CDATA section until the matching closing tag `</fullName>`.
+    let innerPos = gt + 1;
+    let depth = 1;
+    let text = "";
+    while (innerPos < n && depth > 0) {
+      const nextLt = xml.indexOf("<", innerPos);
+      if (nextLt === -1) {
+        text += decodeXmlEntities(xml.slice(innerPos));
+        innerPos = n;
+        break;
+      }
+      if (nextLt > innerPos) {
+        text += decodeXmlEntities(xml.slice(innerPos, nextLt));
+      }
+      if (xml.startsWith("<![CDATA[", nextLt)) {
+        const end = xml.indexOf("]]>", nextLt + 9);
+        if (end === -1) {
+          innerPos = n;
+          break;
+        }
+        text += xml.slice(nextLt + 9, end);
+        innerPos = end + 3;
+        continue;
+      }
+      if (xml.startsWith("<!--", nextLt)) {
+        const end = xml.indexOf("-->", nextLt + 4);
+        if (end === -1) {
+          innerPos = n;
+          break;
+        }
+        innerPos = end + 3;
+        continue;
+      }
+      if (xml.startsWith("<?", nextLt)) {
+        const end = xml.indexOf("?>", nextLt + 2);
+        if (end === -1) {
+          innerPos = n;
+          break;
+        }
+        innerPos = end + 2;
+        continue;
+      }
+      if (xml.charAt(nextLt + 1) === "/") {
+        const closeGt = xml.indexOf(">", nextLt + 2);
+        if (closeGt === -1) {
+          innerPos = n;
+          break;
+        }
+        depth -= 1;
+        innerPos = closeGt + 1;
+        continue;
+      }
+      const childGt = findTagEnd(xml, nextLt);
+      if (childGt === -1) {
+        innerPos = n;
+        break;
+      }
+      if (xml.charAt(childGt - 1) !== "/") depth += 1;
+      innerPos = childGt + 1;
+    }
+
+    values.push(text);
+    pos = innerPos;
   }
   return values;
 }

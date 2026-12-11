@@ -356,6 +356,24 @@ describe("validateStructuredFile", () => {
       ok: true,
     });
 
+    const mixedCdataDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Hello<![CDATA[ World]]></w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("mixed-cdata.docx", mixedCdataDocx)).toEqual({
+      ok: true,
+    });
+
+    const cdataMojibakeDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Hello<![CDATA[\uFFFD]]></w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("cdata-bad.docx", cdataMojibakeDocx).ok).toBe(
+      false,
+    );
+
     const mediaDocx = buildZip({
       "[Content_Types].xml": CONTENT_TYPES,
       "word/document.xml":
