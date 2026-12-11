@@ -942,7 +942,55 @@ function masked(match: string, before: string, value: string): string {
  * person approving sees what will run.
  */
 function runsCode(value: string): boolean {
-  return /\$\(|`/.test(value.replace(/'[^']*'/g, ""));
+  // Single-quoted text is literal; outside it an escaped character (`\``, `\$`) is text too.
+  return /\$\(|`/.test(value.replace(/'[^']*'/g, "").replace(/\\./g, ""));
+}
+
+/** The quote that is open at `at` in `text` (`"`, `'`), or "" outside quotes; escapes count as the shell reads them. */
+function openQuoteAt(text: string, at: number): string {
+  let open = "";
+  for (let index = 0; index < at; index++) {
+    const char = text[index];
+    if (open === "'") {
+      if (char === "'") open = "";
+    } else if (char === "\\") index++;
+    else if (char === '"') open = open ? "" : '"';
+    else if (char === "'" && !open) open = "'";
+  }
+  return open;
+}
+
+/** Where `quote` closes in `value` (escapes skipped inside double quotes), or -1. */
+function closingQuote(value: string, quote: string): number {
+  for (let index = 0; index < value.length; index++) {
+    if (quote === '"' && value[index] === "\\") index++;
+    else if (value[index] === quote) return index;
+  }
+  return -1;
+}
+
+type Mask = (match: string, before: string, value: string) => string;
+
+/**
+ * A masker that knows the quotes around it. A password inside an outer quoted command, such as
+ * `sh -c "mysql --password hunter2"; rm -rf ./reports`, ends where that outer quote closes; read
+ * alone, the outer closing quote would open another piece of the password and swallow the commands
+ * after it, hiding them from the person approving.
+ */
+function inQuotes(mask: Mask) {
+  return (
+    match: string,
+    before: string,
+    value: string,
+    offset: number,
+    whole: string,
+  ): string => {
+    const quote = openQuoteAt(whole, offset + before.length);
+    const end = quote ? closingQuote(value, quote) : -1;
+    if (end < 0) return mask(match, before, value);
+    const inner = value.slice(0, end);
+    return mask(before + inner, before, inner) + value.slice(end);
+  };
 }
 
 /**
@@ -984,25 +1032,25 @@ export function approvalPreview(args: unknown, depth = 0): unknown {
             String.raw`((?:password|token|secret|api[_-]?key)\s*[=:]\s*)${SECRET}`,
             "gi",
           ),
-          masked,
+          inQuotes(masked),
         )
         // A command's own ways of passing one: `--password hunter2`, mysql's `-phunter2`,
         // `curl -u admin:hunter2` and a Basic header. The command around them stays readable, and
         // each secret ends at a shell operator: `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`.
         .replace(
           new RegExp(String.raw`(--pass(?:word|wd)\s+)(?!-)${SECRET}`, "gi"),
-          masked,
+          inQuotes(masked),
         )
         .replace(
           new RegExp(
             String.raw`(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^;&|\n]*?\s-p)(?!\s)${SECRET}`,
             "gi",
           ),
-          masked,
+          inQuotes(masked),
         )
         .replace(
           new RegExp(String.raw`(\s(?:-u|--user)\s+)(?!-)${SECRET}`, "gi"),
-          maskedUser,
+          inQuotes(maskedUser),
         )
         .replace(
           /(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._~-]+/gi,

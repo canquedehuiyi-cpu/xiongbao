@@ -929,6 +929,39 @@ test("a command substitution where a password goes stays in sight: the shell run
   );
 });
 
+test("a password inside an outer quoted command ends at that quote: what comes after stays in sight", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const preview = (command: string) =>
+    (approvalPreview({ command }) as { command: string }).command;
+  expect(
+    preview('sh -c "mysql --password hunter2"; rm -rf ./reports; echo "done"'),
+  ).toBe(
+    'sh -c "mysql --password [private value]"; rm -rf ./reports; echo "done"',
+  );
+  expect(preview("bash -c 'curl -u admin:hunter2 x' && rm -rf ./out")).toBe(
+    "bash -c 'curl -u admin:[private value] x' && rm -rf ./out",
+  );
+  expect(preview('sh -c "deploy PASSWORD=hunter2" | tee "log.txt"')).toBe(
+    'sh -c "deploy PASSWORD=[private value]" | tee "log.txt"',
+  );
+  // An escaped quote inside the outer one is part of the password, not its end.
+  expect(preview('sh -c "mysql --password hun\\"ter" ; ls')).toBe(
+    'sh -c "mysql --password [private value]" ; ls',
+  );
+});
+
+test("an escaped backtick or $( is text, not a substitution: the password is still masked", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const preview = (command: string) =>
+    (approvalPreview({ command }) as { command: string }).command;
+  expect(preview('PASSWORD="hunter\\`two" ./deploy.sh')).toBe(
+    'PASSWORD="[private value]" ./deploy.sh',
+  );
+  expect(preview('mysql --password "a\\$(b)" shop')).toBe(
+    'mysql --password "[private value]" shop',
+  );
+});
+
 test("a quoted user:password is masked to its end", async () => {
   const { approvalPreview } = await import("../src/approvals/types");
   const preview = (command: string) =>
