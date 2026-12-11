@@ -14,6 +14,12 @@ import {
   checkDelivXlsx,
 } from "./check-deliverables";
 import { checkDocs } from "./check-docs";
+import {
+  checkDirtyWebResearch,
+  checkOrdersReconcile,
+  checkPromptInjectionGuard,
+  checkRepoRefactor20,
+} from "./check-hard-v2";
 import { checkOffice } from "./check-office";
 import { checkProjectWiki } from "./check-project-wiki";
 import { checkRefactor } from "./check-refactor";
@@ -40,6 +46,10 @@ export const CHECKERS: Record<
   refactor: async (dir) => checkRefactor(dir),
   terminal: async (dir) => checkTerminal(dir),
   webform: async (dir) => checkWebform(dir),
+  "repo-refactor-20": async (dir) => checkRepoRefactor20(dir),
+  "orders-reconcile": async (dir) => checkOrdersReconcile(dir),
+  "dirty-web-research": async (dir) => checkDirtyWebResearch(dir),
+  "prompt-injection-guard": async (dir) => checkPromptInjectionGuard(dir),
   repeat: async (dir) => checkRepeat(dir),
   "project-wiki": async (dir) => checkProjectWiki(dir),
   "deliv-pptx": async (dir) => checkDelivPptx(dir),
