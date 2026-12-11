@@ -52,8 +52,8 @@ import { ComputerPane } from "@/skins/opendots/computer-pane";
 import { ContactsPage } from "@/skins/xiongbao/contacts";
 import { EmployeeCardContext } from "@/skins/xiongbao/employee-card";
 import { MessageList } from "@/skins/xiongbao/message-list";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 type Sent = { url: string; method: string; body: unknown };
 const sent: Sent[] = [];
@@ -689,7 +689,7 @@ describe("别处的入口", () => {
       </QueryClientProvider>,
     );
     const picker = (await waitFor(() => {
-      const found = view.getByLabelText("选择 Waker") as HTMLSelectElement;
+      const found = view.getByLabelText("选择员工") as HTMLSelectElement;
       if (found.options.length === 0) throw new Error("no roster yet");
       return found;
     })) as HTMLSelectElement;

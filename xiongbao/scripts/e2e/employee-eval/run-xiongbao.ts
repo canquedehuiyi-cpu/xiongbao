@@ -227,9 +227,9 @@ import {
   listFiles,
   materialize,
   PROJECT_WIKI_TASK,
+  projectTaskPrompt,
   REPEAT_PITFALL_TASK,
   result,
-  projectTaskPrompt,
   selectTasks,
   TASK_TITLES,
   type TaskName,
@@ -299,7 +299,14 @@ import {
   stopPath,
   stopRunning,
 } from "./timeout-stop";
-import { modelSpans, toolSpans, wallSplit, wallSplitLine } from "./wall-split";
+import {
+  modelSpans,
+  toolDurationsByName,
+  toolSpans,
+  topToolsLine,
+  wallSplit,
+  wallSplitLine,
+} from "./wall-split";
 import {
   sealReceived,
   startWebformSite,
@@ -2506,6 +2513,10 @@ async function runWork(work: Work): Promise<EvalRecord> {
     `   ${judged.skipped ? "N/A " : record.passed ? "PASS" : "FAIL"} ${(wallMs / 1000).toFixed(1)} s, model calls ${record.modelCalls} (per round ${perRound.join("/")}), tokens ${record.tokens?.total ?? "?"} (cached input ${cachedInput ?? "?"}), nudges ${nudges}${timedOut ? ", timed out" : ""}`,
   );
   console.log(`   ${wallSplitLine(split, wallMs, record.steps)}`);
+  const topTools = eventsLost
+    ? undefined
+    : topToolsLine(toolDurationsByName(events));
+  if (topTools) console.log(`   ${topTools}`);
   for (const item of record.checks)
     console.log(`     ${item.ok ? "ok " : "NO "} ${item.name} ${item.detail}`);
   return record;
