@@ -16,6 +16,13 @@ import {
 import { isPersonTenant, runAsTenant } from "../../tenant/context";
 import type { AgentModelClaims, AgentModelTokens } from "./token";
 import {
+  createChatStreamTranslator,
+  translateErrorFromChatCompletions,
+  translateRequestToChatCompletions,
+  translateResponseFromChatCompletions,
+} from "./translate";
+import {
+  agentModelTranslateOn,
   type ModelWire,
   unsupportedWireMessage,
   upstreamTarget,
@@ -34,13 +41,12 @@ import { createUsageTap, type UsageTap } from "./usage";
  * employee and the thread. Every request also asks whether that employee is still one of that
  * tenant's external employees, so a deleted employee's pass stops working at once.
  *
- * WHAT IT DOES TO A REQUEST. It forwards it. The first version does not translate between formats:
- * a provider that speaks the format itself (DeepSeek speaks both) gets the body as it was, with three
- * changes. The `model` is the one the employee is bound to in XiongBao. The credential is the
- * employee's real one, read here and never sent anywhere but that provider. And the usage the
- * response reports, streamed or not, is written to `model_token_calls` under the tenant that pays,
- * like a call a built-in coworker makes. A provider that has no such endpoint is refused with a
- * sentence saying which model to pick instead.
+ * WHAT IT DOES TO A REQUEST. A provider that speaks the client's wire format natively (DeepSeek
+ * speaks both, OpenAI speaks Responses, Anthropic speaks Messages) gets the body untouched except
+ * for `model`, the real credential, and usage metering. Otherwise, when Chat Completions translation
+ * is enabled (default; disable via `XIONGBAO_AGENT_MODEL_TRANSLATE=off`), requests and streaming or
+ * non-streaming responses are translated cleanly via `/chat/completions` (`./translate.ts`). A
+ * provider with neither native nor compatible support is refused with an actionable Chinese message.
  *
  * WHERE IT GOES. Only where the employee's own model configuration points: nothing in the request
  * (a header, a query, a field in the body) names an address, and the destination goes through the
@@ -75,6 +81,10 @@ export type AgentModelProxyDeps = {
   outbound?: OutboundPolicy;
   /** Calls per employee per minute. */
   perMinute?: number;
+  /** 路线图 T-13：显式开关 Chat Completions 协议转换；未传时读取 `env.XIONGBAO_AGENT_MODEL_TRANSLATE`。 */
+  translate?: boolean;
+  /** 读取 `XIONGBAO_AGENT_MODEL_TRANSLATE` 的环境变量来源，默认 `process.env`。 */
+  env?: Readonly<Record<string, string | undefined>>;
   now?: () => number;
   log?: (message: string) => void;
 };
@@ -308,7 +318,10 @@ export function createAgentModelProxy(
           kind: "invalid_request_error",
           message: "这位员工还没有可用的模型，请在员工设置里为它选一个模型。",
         });
-      const target = upstreamTarget(wire, upstream.provider, upstream.baseUrl);
+      const translate = deps.translate ?? agentModelTranslateOn(deps.env);
+      const target = upstreamTarget(wire, upstream.provider, upstream.baseUrl, {
+        translate,
+      });
       if (!target)
         return failure(wire, {
           status: 400,
@@ -318,6 +331,7 @@ export function createAgentModelProxy(
             `${upstream.provider}/${upstream.modelName}`,
           ),
         });
+      const translating = target.mode === "chat-completions";
 
       const declared = Number(request.headers.get("content-length"));
       if (Number.isFinite(declared) && declared > MAX_REQUEST_BYTES)
@@ -345,18 +359,37 @@ export function createAgentModelProxy(
           message: "请求内容不是有效的 JSON。",
         });
       }
+      if (
+        translating &&
+        wire === "responses" &&
+        typeof body.previous_response_id === "string" &&
+        body.previous_response_id.trim().length > 0
+      ) {
+        return failure(wire, {
+          status: 400,
+          kind: "invalid_request_error",
+          message:
+            "当前模型的 Chat Completions 兼容转换不支持 previous_response_id，请改传完整上下文 input。",
+        });
+      }
       // The employee's model, whatever the agent asked for.
-      body.model = upstream.modelName;
+      const outboundBody = translating
+        ? translateRequestToChatCompletions(wire, body, upstream.modelName)
+        : { ...body, model: upstream.modelName };
 
       const headers = new Headers({
         "content-type": "application/json",
-        accept: request.headers.get("accept") ?? "application/json",
+        accept: translating
+          ? outboundBody.stream === true
+            ? "text/event-stream"
+            : "application/json"
+          : (request.headers.get("accept") ?? "application/json"),
         ...target.headers,
       });
       if (target.auth === "bearer")
         headers.set("authorization", `Bearer ${upstream.apiKey}`);
       else headers.set("x-api-key", upstream.apiKey);
-      if (wire === "messages") {
+      if (wire === "messages" && !translating) {
         headers.set(
           "anthropic-version",
           request.headers.get("anthropic-version") ?? "2023-06-01",
@@ -365,7 +398,7 @@ export function createAgentModelProxy(
         if (beta) headers.set("anthropic-beta", beta);
       }
 
-      const tap = createUsageTap(wire);
+      const tap = createUsageTap(translating ? "chat-completions" : wire);
       const record = recorder(upstream, claims, wire, tap);
       let response: Response;
       try {
@@ -374,7 +407,7 @@ export function createAgentModelProxy(
           {
             method: "POST",
             headers,
-            body: JSON.stringify(body),
+            body: JSON.stringify(outboundBody),
             signal: request.signal,
           },
           deps.outbound,
@@ -399,21 +432,58 @@ export function createAgentModelProxy(
         "text/event-stream",
       );
       if (response.status >= 400 || !response.body) {
-        // The provider's own error is passed on as it came; the call is recorded without usage.
+        // The provider's own error is passed on as it came (wrapped for Anthropic when translating);
+        // the call is recorded without usage.
         const text = await response.text().catch(() => "");
         record("failed");
-        return new Response(text, {
+        const outHeaders = answerHeaders(response.headers);
+        const errorBody = translating
+          ? translateErrorFromChatCompletions(wire, response.status, text)
+          : text;
+        if (translating && wire === "messages") {
+          outHeaders.set("content-type", "application/json; charset=utf-8");
+        }
+        return new Response(errorBody, {
           status: response.status,
-          headers: answerHeaders(response.headers),
+          headers: outHeaders,
         });
       }
       if (!streaming) {
         const text = await response.text().catch(() => "");
+        let parsed: unknown;
         try {
-          tap.json(JSON.parse(text));
+          parsed = JSON.parse(text);
         } catch {
-          // A body that is not JSON carries no usage.
+          parsed = undefined;
         }
+        if (translating) {
+          if (
+            typeof parsed !== "object" ||
+            parsed === null ||
+            Array.isArray(parsed)
+          ) {
+            record("failed");
+            return failure(wire, {
+              status: 502,
+              kind: "api_error",
+              message: "上游模型返回了无法解析的响应格式。",
+            });
+          }
+          tap.json(parsed);
+          record("end");
+          const outHeaders = answerHeaders(response.headers);
+          outHeaders.set("content-type", "application/json; charset=utf-8");
+          const translated = translateResponseFromChatCompletions(
+            wire,
+            parsed as Record<string, unknown>,
+            upstream.modelName,
+          );
+          return new Response(JSON.stringify(translated), {
+            status: response.status,
+            headers: outHeaders,
+          });
+        }
+        if (parsed !== undefined) tap.json(parsed);
         record("end");
         return new Response(text, {
           status: response.status,
@@ -423,11 +493,63 @@ export function createAgentModelProxy(
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
+      if (translating) {
+        const encoder = new TextEncoder();
+        const translator = createChatStreamTranslator(wire, upstream.modelName);
+        const outHeaders = answerHeaders(response.headers);
+        outHeaders.set("content-type", "text/event-stream; charset=utf-8");
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              for (;;) {
+                const next = await reader.read();
+                if (next.done) {
+                  const tail = decoder.decode();
+                  const pieces: string[] = [];
+                  if (tail) {
+                    tap.push(tail);
+                    const flushed = translator.push(tail);
+                    if (flushed) pieces.push(flushed);
+                  }
+                  const closing = translator.finish();
+                  if (closing) pieces.push(closing);
+                  if (pieces.length > 0) {
+                    controller.enqueue(encoder.encode(pieces.join("")));
+                  }
+                  record("end");
+                  controller.close();
+                  return;
+                }
+                const decoded = decoder.decode(next.value, { stream: true });
+                tap.push(decoded);
+                const emitted = translator.push(decoded);
+                if (emitted.length > 0) {
+                  controller.enqueue(encoder.encode(emitted));
+                  return;
+                }
+              }
+            } catch (error) {
+              record("error");
+              controller.error(error);
+            }
+          },
+          cancel(reason) {
+            record("cancel");
+            return reader.cancel(reason);
+          },
+        });
+        return new Response(stream, {
+          status: response.status,
+          headers: outHeaders,
+        });
+      }
       const stream = new ReadableStream<Uint8Array>({
         async pull(controller) {
           try {
             const next = await reader.read();
             if (next.done) {
+              const tail = decoder.decode();
+              if (tail) tap.push(tail);
               record("end");
               controller.close();
               return;

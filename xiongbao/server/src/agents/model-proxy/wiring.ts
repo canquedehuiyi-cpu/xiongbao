@@ -112,6 +112,7 @@ export function createAgentModelService(options: {
     ...(quotaGate ? { quota: quotaGate } : {}),
     sink: options.sink,
     outbound: options.outbound,
+    ...(options.environment ? { env: options.environment } : {}),
     ...(config.perMinute ? { perMinute: config.perMinute } : {}),
   });
   const access = createAcpModelAccess({

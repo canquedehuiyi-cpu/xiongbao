@@ -76,6 +76,8 @@ function setup(
     active?: (tenantId: string, agentId: string) => boolean;
     quota?: AgentModelProxyDeps["quota"];
     perMinute?: number;
+    translate?: boolean;
+    env?: Record<string, string | undefined>;
     now?: () => number;
   } = {},
 ) {
@@ -124,6 +126,10 @@ function setup(
       }) as typeof fetch,
     },
     ...(options.perMinute ? { perMinute: options.perMinute } : {}),
+    ...(options.translate !== undefined
+      ? { translate: options.translate }
+      : {}),
+    ...(options.env ? { env: options.env } : {}),
     now,
     log: () => undefined,
   });
@@ -458,14 +464,36 @@ describe("forwarding a Messages request (Claude Code)", () => {
 
 describe("a model that cannot serve the agent", () => {
   test.each([
+    ["responses", upstreamOf("anthropic", "claude-sonnet-4-5"), "Codex"],
+    ["responses", upstreamOf("google", "gemini-2.5-pro"), "Codex"],
+    ["messages", upstreamOf("google", "gemini-2.5-pro"), "Claude Code"],
+    ["messages", upstreamOf("custom-unknown", "model-x", null), "Claude Code"],
+  ] as const)(
+    "%s on %p is refused in Chinese even with translation enabled",
+    async (wire, upstream, harness) => {
+      const t = setup({ upstream });
+      const response = await t.post(wire, { input: "hi", messages: [] });
+      expect(response.status).toBe(400);
+      const text = JSON.stringify(await bodyOf(response));
+      expect(text).toContain(`不支持 ${harness} 接入`);
+      expect(text).toContain("请换成 DeepSeek 等兼容模型");
+      expect(t.seen).toHaveLength(0);
+      expect(t.rows).toHaveLength(0);
+    },
+  );
+
+  test.each([
     ["responses", upstreamOf("zhipu", "glm-4"), "Codex"],
     ["responses", upstreamOf("anthropic", "claude-sonnet-4-5"), "Codex"],
     ["messages", upstreamOf("openai", "gpt-5"), "Claude Code"],
     ["messages", upstreamOf("moonshot", "kimi"), "Claude Code"],
   ] as const)(
-    "%s on %p is refused in Chinese and nothing is sent",
+    "%s on %p is refused in Chinese when XIONGBAO_AGENT_MODEL_TRANSLATE=off",
     async (wire, upstream, harness) => {
-      const t = setup({ upstream });
+      const t = setup({
+        upstream,
+        env: { XIONGBAO_AGENT_MODEL_TRANSLATE: "off" },
+      });
       const response = await t.post(wire, { input: "hi", messages: [] });
       expect(response.status).toBe(400);
       const text = JSON.stringify(await bodyOf(response));
@@ -487,7 +515,7 @@ describe("a model that cannot serve the agent", () => {
   });
 
   test("the error has the shape the agent's own client reads", async () => {
-    const t = setup({ upstream: upstreamOf("zhipu", "glm-4") });
+    const t = setup({ upstream: upstreamOf("google", "gemini-2.5-pro") });
     const responses = await bodyOf(await t.post("responses", { input: "hi" }));
     expect(responses).toHaveProperty("error.message");
     const messages = await bodyOf(await t.post("messages", { messages: [] }));
