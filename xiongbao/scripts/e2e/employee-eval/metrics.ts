@@ -549,6 +549,26 @@ function proseOnlyChange(item: Record<string, unknown>): boolean {
 /** 跑了脚本的命令：可能改了数据，哪怕它的输出只重定向进一个文字文件。 */
 const SCRIPT_RUN = /python|bun\s|node\s/;
 
+/** 内联跑的代码：`python3 -c`、`python3 - <<EOF`、`bun -e`、`node -e`。 */
+const INLINE_CODE = /\b(?:python3?|bun|node)\s+(?:-c|-e|--eval|-)(?=\s|$)/;
+
+/** 内联代码里写文件的迹象：Python 的 `open(…, "w")`、`to_csv`、`json.dump`，JS 的 `Bun.write`、`writeFileSync` 等。 */
+const CODE_WRITES =
+  /open\([^)]*,\s*['"][wax]|(?<!stdout)\.write(?:Text|Bytes)?\(|Bun\.write|write(?:File|FileSync)\(|appendFile|\.to_(?:csv|excel|json|parquet|sql)\(|\.save\(|json\.dump\(|shutil\.|os\.(?:remove|rename|replace|unlink|makedirs|mkdir)\(|(?:unlink|rm|rename|mkdir)Sync\(/;
+
+/**
+ * 只读的内联代码：命令里跑的脚本都是内联的（没有 `python3 fix.py`、`bun run x.ts` 这种脚本文件），代码里看不出写文件，
+ * 也没有重定向进非文字文件。调研时员工常这样解析下载的网页、读数据，不该记成改动。
+ */
+function readOnlyInlineCode(command: string): boolean {
+  if (!INLINE_CODE.test(command)) return false;
+  const rest = command.replace(new RegExp(INLINE_CODE.source, "g"), " ");
+  if (SCRIPT_RUN.test(rest)) return false;
+  if (CODE_WRITES.test(command) || /\bsed\s+-i\b|\b(mv|cp)\s/.test(command))
+    return false;
+  return writtenByCommand(command).every(isProseFile);
+}
+
 /**
  * 这一次调用算不算「改动」（「改完验证」看的是最后一次改动之后有没有跑检查）。
  *
@@ -556,7 +576,7 @@ const SCRIPT_RUN = /python|bun\s|node\s/;
  * （`isProseFile`、`writtenByCommand`）：员工跑完测试再写 REPORT.md，不该记成「改完没验证」。
  * 注意 `PROSE_FILE` 也包括 docx、pptx、pdf：以后出「改文档」类、又记 `editsData` 的题，改这些文件也不会算改动，
  * 那时要为这类题另定口径。
- * 不直接用 `unverifiedChanges`：评测还把跑脚本（python、bun、node）算作改动（数据题常靠脚本改数据），运行时不算；
+ * 不直接用 `unverifiedChanges`：评测还把跑脚本（python、bun、node）算作改动（数据题常靠脚本改数据；只读的内联代码除外，见 `readOnlyInlineCode`），运行时不算；
  * 而且它答的是「还没验证的改动」，分不出「没改动」和「改完验证过」。
  */
 function changesWork(call: ToolCall): boolean {
@@ -569,7 +589,8 @@ function changesWork(call: ToolCall): boolean {
   // 跑脚本、重定向、就地改文件的命令也算改动；本身就是测试或校验的命令不算。
   if (
     !/(>|tee\s|sed\s+-i|mv\s|cp\s|python|bun\s|node\s)/.test(command) ||
-    VERIFY.test(command)
+    VERIFY.test(command) ||
+    readOnlyInlineCode(command)
   )
     return false;
   // 只往文字文件里写（`cat > NOTES.md`），又没跑脚本：不算改动。

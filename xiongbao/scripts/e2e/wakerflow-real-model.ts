@@ -49,6 +49,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Subprocess } from "bun";
+import { runFailureLines } from "./wakerflow-failure";
 
 // ---------------------------------------------------------------------------------------------
 // The gate: decided before anything starts. Reasons name variables, never their values.
@@ -451,7 +452,13 @@ type FlowRequest = {
   error: string | null;
   result: { plan: Plan; revision: number | null; applied?: boolean } | null;
 };
-type RunStep = { id: string; state: string; output?: string; runRef?: string };
+type RunStep = {
+  id: string;
+  state: string;
+  output?: string;
+  runRef?: string;
+  error?: string;
+};
 type Run = { id: string; status: string; steps: RunStep[] };
 
 async function readRun(flowId: string, runId: string): Promise<Run> {
@@ -760,6 +767,9 @@ try {
       300_000,
       1000,
     );
+    // 没跑完时先打出每一步的状态和失败原因（只打产品自己的话），断言失败后才看得出是哪一步、为什么。
+    if (run1.status !== "done")
+      for (const line of runFailureLines(run1)) console.log(`   ${line}`);
     equal(run1.status, "done", "API: run 1 is done (已完成)");
     equal(
       run1.steps.map((s) => s.state),
@@ -811,6 +821,8 @@ try {
       60_000,
       500,
     );
+    if (run2.status !== "aborted")
+      for (const line of runFailureLines(run2)) console.log(`   ${line}`);
     equal(run2.status, "aborted", "API: run 2 is aborted (已停止)");
     const firstOpen = run2.steps.findIndex((s) => s.state !== "done");
     check(

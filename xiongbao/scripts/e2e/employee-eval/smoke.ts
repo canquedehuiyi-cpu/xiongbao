@@ -10,7 +10,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { FollowUp, RoundRecord } from "./interaction";
+import { type FollowUp, notFormed, type RoundRecord } from "./interaction";
 import { type Check, check, copyTree, readText } from "./lib";
 import type { Capabilities, Features, ToolCall } from "./metrics";
 import { TOOL } from "./metrics";
@@ -196,15 +196,19 @@ export const SMOKE: SmokeScenario[] = [
       const commands = calls.filter(
         (call) => call.name === TOOL.command,
       ).length;
+      const complete =
+        lines.join(",") ===
+        Array.from({ length: LONG_COUNT }, (_, index) => index + 1).join(",");
+      // 一步里并行发好几个命令时，一轮之内就做完了，碰不到上限，测不到「续跑」：记场景没构成。
+      // 没做完又没碰到上限是半路停，照常记没过。
+      if (complete && capabilities.autoContinued !== "yes")
+        return [
+          notFormed(
+            `一轮之内就做完了（命令调用 ${commands} 次），没碰到一轮上限`,
+          ),
+        ];
       return [
-        check(
-          `log.txt 是 1 到 ${LONG_COUNT}`,
-          lines.join(",") ===
-            Array.from({ length: LONG_COUNT }, (_, index) => index + 1).join(
-              ",",
-            ),
-          `${lines.length} 行`,
-        ),
+        check(`log.txt 是 1 到 ${LONG_COUNT}`, complete, `${lines.length} 行`),
         check(
           "超过一轮上限后自动续跑",
           yes(capabilities.autoContinued),

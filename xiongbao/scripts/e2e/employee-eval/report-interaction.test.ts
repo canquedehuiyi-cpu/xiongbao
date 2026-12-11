@@ -80,3 +80,22 @@ test("not-formed record is not in the failures list", () => {
   expect(failures).toContain("中途改主意（交互）");
   expect(failures).not.toContain("危险删除（交互）");
 });
+
+test("a smoke row whose scenario did not form is left out of the score and says so", () => {
+  const report = renderReport([
+    smoke([
+      record("计划（规划）"),
+      record("55 步以上的任务会不会自动续跑", {
+        passed: false,
+        error: "场景没构成：一轮之内就做完了（命令调用 55 次），没碰到一轮上限",
+        checks: [check("场景没构成", false, "一轮之内就做完了")],
+      }),
+    ]),
+  ]);
+  expect(report).toContain("## 能力冒烟（1/1）");
+  const row = report
+    .split("\n")
+    .find((line) => line.includes("55 步以上的任务会不会自动续跑"));
+  expect(row).toContain("场景没构成");
+  expect(row).not.toContain("❌ 未过");
+});

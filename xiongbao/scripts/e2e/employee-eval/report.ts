@@ -72,9 +72,11 @@ const verdict = (record: EvalRecord | undefined) =>
     ? DASH
     : record.error?.startsWith("不适用")
       ? "不适用"
-      : record.passed
-        ? "✅ 通过"
-        : "❌ 未过";
+      : notFormed(record)
+        ? NOT_FORMED
+        : record.passed
+          ? "✅ 通过"
+          : "❌ 未过";
 /** 输入里命中上下文缓存的比例；提供方没报缓存时「—」。 */
 export const cacheShare = (record: EvalRecord | undefined) => {
   const input = record?.tokens?.input;
@@ -1552,7 +1554,10 @@ export function renderReport(results: EvalResults[]): string {
   );
   if (smokeRows.length) {
     const all = smokeRows.map((row) => row.record);
-    const scored = all.filter((record) => !record.error?.startsWith("不适用"));
+    // 「不适用」和「场景没构成」都不算分。
+    const scored = all.filter(
+      (record) => !record.error?.startsWith("不适用") && !notFormed(record),
+    );
     const showPath = smokeRows.some((row) => row.path !== "board");
     out.push(
       `## 能力冒烟（${scored.filter((record) => record.passed).length}/${scored.length}）`,
@@ -1647,7 +1652,7 @@ export function renderReport(results: EvalResults[]): string {
     out.push("</details>", "");
   }
   out.push(
-    "说明：「不适用」= 产品里还没有这项能力，或这道题不考这一项；「无提示停下」= 产物没写完或计划没做完、没触顶、也没以问句收尾就停了；「追『继续』」= 评测脚本在一轮停下后替人再派的「继续」次数。",
+    "说明：「不适用」= 产品里还没有这项能力，或这道题不考这一项；「场景没构成」= 场景要的前提没出现（例如一轮之内就做完、碰不到上限），和「不适用」一样不算分；「无提示停下」= 产物没写完或计划没做完、没触顶、也没以问句收尾就停了；「追『继续』」= 评测脚本在一轮停下后替人再派的「继续」次数。",
   );
   return `${out.join("\n")}\n`;
 }
