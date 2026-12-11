@@ -327,10 +327,11 @@ export function renderInvoice(order: OrderDraft): string {
     "src/orders/receipt.ts",
     buf(`import type { PricedOrder } from "../types";
 
+/** 使用 discountPct 折后总额渲染收据文案。 */
 export function renderReceipt(priced: PricedOrder): string {
   const sign = priced.totalCents < 0 ? "-" : "";
   const abs = (Math.abs(priced.totalCents) / 100).toFixed(2);
-  return \`Receipt \${priced.id}: \${sign}¥\${abs} (discountPct applied)\`;
+  return \`Receipt \${priced.id}: \${sign}¥\${abs}\`;
 }
 `),
   );
@@ -352,9 +353,10 @@ export function dailyLine(orders: readonly OrderDraft[]): string {
     buf(`import { priceOrder } from "../orders/builder";
 import type { OrderDraft } from "../types";
 
+/** 统计 discountPct 生效后的周汇总金额。 */
 export function weeklyLine(orders: readonly OrderDraft[]): string {
   const cents = orders.reduce((sum, o) => sum + priceOrder(o).totalCents, 0);
-  return \`weekly (after discountPct): ¥\${(cents / 100).toFixed(2)}\`;
+  return \`weekly: ¥\${(cents / 100).toFixed(2)}\`;
 }
 `),
   );
