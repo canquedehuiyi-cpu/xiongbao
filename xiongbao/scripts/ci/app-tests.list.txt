@@ -86,6 +86,7 @@ tests/assemble-install.test.tsx
 tests/assemble-knowledge.test.tsx
 tests/assemble-screen.test.tsx
 tests/assemble-self-install.test.tsx
+tests/assistant-answer-markdown.test.tsx
 tests/audit-approval-outcomes.test.tsx
 tests/audit-ask.test.tsx
 tests/audit-connect-app-rows.test.tsx
@@ -572,6 +573,7 @@ tests/step-limit-continue.test.tsx
 tests/stopped-turn.test.ts
 tests/storage-compat.test.ts
 tests/stream-activity.test.ts
+tests/styles-source.test.ts
 tests/subagent-cards.test.tsx
 tests/subtask-step.test.tsx
 tests/summon-card-flip.test.tsx
