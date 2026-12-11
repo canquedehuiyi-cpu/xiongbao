@@ -634,6 +634,7 @@ import {
   offeredDeliveryTools,
 } from "./tasks/delivery-tools";
 import { createEvidenceGate } from "./tasks/evidence-gate";
+import { CHECK_READ_MAX } from "./tasks/file-evidence";
 import { createNudgeRuns } from "./tasks/nudge-run";
 import { createTaskProjector } from "./tasks/projector";
 import { createRerunRunner, rerunBouncesOf } from "./tasks/rerun-gate";
@@ -2739,6 +2740,14 @@ await startupLifecycle.run(async (startup) => {
           computerGateway.statFile(
             await computerGateway.seatFor(agentId, tenantId),
             { path },
+          )
+      : undefined,
+    // The delivery checks read a structured file or a summary's source (`tasks/file-evidence.ts`).
+    fileReader: computerGateway
+      ? async ({ tenantId, agentId, path }) =>
+          computerGateway.readForCheck(
+            await computerGateway.seatFor(agentId, tenantId),
+            { path, maxBytes: CHECK_READ_MAX },
           )
       : undefined,
     appProbe: computerGateway ? createAppProbe(computerGateway) : undefined,

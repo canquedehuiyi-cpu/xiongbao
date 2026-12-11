@@ -109,3 +109,36 @@ describe("mergeDeliverables: reruns", () => {
     ).toBeUndefined();
   });
 });
+
+describe("mergeDeliverables: fileChecks", () => {
+  test("fileChecks keep the latest per path and check", () => {
+    const first = mergeDeliverables(undefined, {
+      kind: "deliverable",
+      workspaceFiles: ["reports/a.csv"],
+      fileChecks: [
+        {
+          path: "reports/a.csv",
+          check: "recompute",
+          result: "mismatch",
+          why: "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+        },
+        { path: "reports/a.csv", check: "format", result: "passed" },
+      ],
+    });
+    const again = mergeDeliverables(first, {
+      kind: "deliverable",
+      workspaceFiles: ["reports/a.csv"],
+      fileChecks: [
+        { path: "reports/a.csv", check: "recompute", result: "passed" },
+      ],
+    });
+    expect(again.fileChecks).toEqual([
+      { path: "reports/a.csv", check: "recompute", result: "passed" },
+      { path: "reports/a.csv", check: "format", result: "passed" },
+    ]);
+    expect(
+      mergeDeliverables(undefined, { kind: "deliverable", notes: ["x"] })
+        .fileChecks,
+    ).toBeUndefined();
+  });
+});

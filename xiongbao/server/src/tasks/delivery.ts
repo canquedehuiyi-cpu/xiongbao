@@ -1784,6 +1784,13 @@ export function mergeDeliverables(
     ...new Map(both("reruns").map((rerun) => [rerun.command, rerun])).values(),
   ];
   if (reruns.length) merged.reruns = reruns;
+  // Each file check once per file and kind, as the latest hand-in that made it found it.
+  const fileChecks = [
+    ...new Map(
+      both("fileChecks").map((line) => [`${line.check} ${line.path}`, line]),
+    ).values(),
+  ];
+  if (fileChecks.length) merged.fileChecks = fileChecks;
   // The computer of the latest hand-in that named one: the seat the server took that hand-in on.
   const seat = added.seat ?? held?.seat;
   if (seat) merged.seat = seat;

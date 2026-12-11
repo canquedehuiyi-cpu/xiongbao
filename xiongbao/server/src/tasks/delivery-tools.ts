@@ -169,6 +169,18 @@ const acceptSchema = z.object({
   criteria: z.string().trim().min(1, "criteria 不能为空").max(1000),
 });
 const DELIVER_ITEM_MAX = 500;
+/**
+ * workspace_file 上的汇总口径（`recompute-check.ts`）。只管形状；列数上限在 `deliverSchema` 里按中文报。
+ */
+const recomputeSchema = z.object({
+  source: z.string().max(4000),
+  where: z
+    .record(z.string(), z.union([z.string(), z.array(z.string())]))
+    .optional(),
+  group_by: z.array(z.string()).default([]),
+  sum: z.array(z.string()).default([]),
+  count_as: z.string().optional(),
+});
 const deliverBase = z.object({
   items: z
     .array(
@@ -178,6 +190,7 @@ const deliverBase = z.object({
         title: z.string().optional(),
         port: z.number().optional(),
         path: z.string().optional(),
+        recompute: recomputeSchema.optional(),
       }),
     )
     .max(30)
