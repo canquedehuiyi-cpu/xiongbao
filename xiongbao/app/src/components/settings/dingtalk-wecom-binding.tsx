@@ -410,11 +410,7 @@ function DingTalkAdminConfigDialog({
                 </Label>
                 {existing?.robotCode ? (
                   <Button
-                    onClick={() => {
-                      const next = !clearRobotCode;
-                      setClearRobotCode(next);
-                      if (next) setRobotCode("");
-                    }}
+                    onClick={() => setClearRobotCode((prev) => !prev)}
                     size="sm"
                     type="button"
                     variant="ghost"
@@ -436,7 +432,7 @@ function DingTalkAdminConfigDialog({
                     ? "保存后将清除，默认使用 Client ID"
                     : "留空默认与 Client ID 一致"
                 }
-                value={robotCode}
+                value={clearRobotCode ? "" : robotCode}
               />
             </div>
 
@@ -447,11 +443,7 @@ function DingTalkAdminConfigDialog({
                 </Label>
                 {existing?.hasCardTemplateId ? (
                   <Button
-                    onClick={() => {
-                      const next = !clearCardTemplateId;
-                      setClearCardTemplateId(next);
-                      if (next) setCardTemplateId("");
-                    }}
+                    onClick={() => setClearCardTemplateId((prev) => !prev)}
                     size="sm"
                     type="button"
                     variant="ghost"
@@ -475,7 +467,7 @@ function DingTalkAdminConfigDialog({
                       ? "已配置，留空保持不变"
                       : "可选，填写钉钉卡片模板编号以启用按钮卡片"
                 }
-                value={cardTemplateId}
+                value={clearCardTemplateId ? "" : cardTemplateId}
               />
             </div>
 

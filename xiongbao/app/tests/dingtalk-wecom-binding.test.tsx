@@ -464,6 +464,37 @@ test("钉钉管理员配置：普通成员不可见；管理员接入、清除�
   ).toBeTruthy();
   expect(adminView.container.textContent).not.toContain("dt_secret_xyz");
 
+  // 打开修改配置：点「清除已保存编码」再点「取消清除」必须恢复原值而非静默清空
+  fireEvent.click(adminView.getByRole("button", { name: "修改配置" }));
+  const cancelDialog = await adminView.findByRole("dialog");
+  const robotInput = within(cancelDialog).getByLabelText(
+    "机器人编码（RobotCode，可选）",
+  ) as HTMLInputElement;
+  expect(robotInput.value).toBe("ding_robot_001");
+  fireEvent.click(
+    within(cancelDialog).getByRole("button", { name: "清除已保存编码" }),
+  );
+  expect(robotInput.value).toBe("");
+  fireEvent.click(
+    within(cancelDialog).getByRole("button", { name: "取消清除" }),
+  );
+  expect(robotInput.value).toBe("ding_robot_001");
+  fireEvent.click(
+    within(cancelDialog).getByRole("button", { name: "检测连接并保存" }),
+  );
+  await waitFor(() =>
+    expect(
+      bodies.filter((entry) => entry.path === "/api/delivery/dingtalk/admin"),
+    ).toHaveLength(2),
+  );
+  expect(
+    bodies.filter((entry) => entry.path === "/api/delivery/dingtalk/admin")[1]
+      ?.body,
+  ).toEqual({
+    appId: "ding_live_001",
+    robotCode: "ding_robot_001",
+  });
+
   // 再次打开修改配置并显式清除机器人编码和卡片模板编号
   fireEvent.click(adminView.getByRole("button", { name: "修改配置" }));
   const editDialog = await adminView.findByRole("dialog");
@@ -479,10 +510,10 @@ test("钉钉管理员配置：普通成员不可见；管理员接入、清除�
   await waitFor(() =>
     expect(
       bodies.filter((entry) => entry.path === "/api/delivery/dingtalk/admin"),
-    ).toHaveLength(2),
+    ).toHaveLength(3),
   );
   expect(
-    bodies.filter((entry) => entry.path === "/api/delivery/dingtalk/admin")[1]
+    bodies.filter((entry) => entry.path === "/api/delivery/dingtalk/admin")[2]
       ?.body,
   ).toEqual({
     appId: "ding_live_001",
