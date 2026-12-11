@@ -409,9 +409,42 @@ docker compose --project-name xiongbao-local --env-file .env.delivery \
 应用连不上，员工自动退回进程内抓取，不报错。
 
 **单容器部署默认不带 SearXNG**：`web_search` 会回答「本部署没有配置搜索服务（未配置搜索）」，员工改用浏览器搜索或如实说明没能
-联网核对；`web_fetch` 和 `web_crawl` 照常可用（进程内抓取）。要打开搜索，另起一个 SearXNG（设置照抄
-`docker/searxng/settings.yml`，`search.formats` 必须含 `json`），在 `.env.delivery` 写 `XIONGBAO_SEARCH_URL=http://<它的地址>:8080`，
-重启应用容器。Crawl4AI 同理：写 `XIONGBAO_CRAWL_URL` 和 `XIONGBAO_CRAWL_TOKEN`。
+联网核对；`web_fetch` 和 `web_crawl` 照常可用（进程内抓取），但读不出靠脚本加载的页面（如很多价格表）。打开的做法：两个服务和
+应用容器放进同一个自建网络，应用按容器名找它们，两个服务都不对外发布端口。
+
+下面的命令在 Linux shell 里以 root 执行；Windows Docker Desktop 请在 WSL 的 Linux 发行版里执行（PowerShell 没有 `umask`、
+`$(...)`、`/dev/urandom`，路径也不同）。`<镜像>` 写按摘要钉死的引用，不要只写版本标签（标签可以被重新指向别的内容）：
+
+- Docker Hub：`searxng/searxng:2026.11.2-cccbc9e15@sha256:a7987fc9eb39317e1f9c04fba0722cc7be932d90f473c623f5e19a4d5c53c313`、
+  `unclecode/crawl4ai:0.9.5@sha256:636a6f9e5127f54771f14f709bf1b95693aacc30512426b26d09768b0269f1f4`（都是 linux/amd64 的清单）；
+- 连不上 Docker Hub 时，按下一段同步到自有仓库后写 `<仓库>@sha256:<同一个摘要>`。
+
+SearXNG 的设置文件要先放到宿主上：它是源码里的 `xiongbao/docker/searxng/settings.yml`（`search.formats` 必须含 `json`），
+单容器安装不会下载它，从对应版本发布页的源码压缩包（Source code）里取出，或从仓库同一标签下复制。挂载前先确认它是个文件：
+宿主路径不存在时 `docker run -v` 会在那里建一个空目录，SearXNG 就读不到设置。
+
+```bash
+docker network create xiongbao-web
+# 设置文件放在只有 root 能进的目录里，文件本身 644；不是文件就停下，别往下跑。
+test -f /opt/xiongbao/web-search-render/searxng-settings.yml
+docker run -d --name xiongbao-searxng --restart unless-stopped --network xiongbao-web \
+  --log-opt max-size=10m --log-opt max-file=3 -e FORCE_OWNERSHIP=false \
+  -v /opt/xiongbao/web-search-render/searxng-settings.yml:/etc/searxng/settings.yml:ro \
+  --entrypoint /bin/sh <SearXNG 镜像> \
+  -c 'export SEARXNG_SECRET="$(head -c 24 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"; exec /usr/local/searxng/entrypoint.sh'
+(umask 077 && openssl rand -hex 32 > /opt/xiongbao/web-search-render/crawl-token)
+docker run -d --name xiongbao-crawl4ai --restart unless-stopped --network xiongbao-web \
+  --shm-size 1g --memory 4g --log-opt max-size=10m --log-opt max-file=3 \
+  -e CRAWL4AI_API_TOKEN="$(cat /opt/xiongbao/web-search-render/crawl-token)" \
+  -e CRAWL4AI_ALLOW_DEEP_CRAWL=true -e CRAWL4AI_ALLOW_INTERNAL_URLS=false <Crawl4AI 镜像>
+printf '\nXIONGBAO_SEARCH_URL=http://xiongbao-searxng:8080\nXIONGBAO_CRAWL_URL=http://xiongbao-crawl4ai:11235\nXIONGBAO_CRAWL_TOKEN=%s\n' \
+  "$(cat /opt/xiongbao/web-search-render/crawl-token)" >> .env.delivery
+```
+
+然后按第 6 节重建应用容器，`docker run` 多带 `--network xiongbao-web`（端口发布照旧），或者照旧起完再
+`docker network connect xiongbao-web <应用容器>`。核对：`docker exec <应用容器> curl -sS -o /dev/null -w '%{http_code}\n'
+http://xiongbao-searxng:8080/healthz` 和 `…/xiongbao-crawl4ai:11235/health` 都回 `200`，再让员工搜一次、读一个靠脚本加载的页面。
+**以后每次重建应用容器都要接回这个网络**，漏了不会报错，只是搜索和渲染悄悄退回「未配置」。
 
 服务器连不上 Docker Hub 时（国内常见），先在 GitHub 上手动跑一次「同步联网服务镜像到自有仓库」
 （`.github/workflows/mirror-web-services.yml`，只能从 main 触发，用 `release` 环境里的自有仓库凭据）：它把和 Compose
@@ -445,6 +478,7 @@ PowerShell 通过管道重定向二进制可能改变内容；使用 `docker exe
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
 单容器重建时使用原命名卷和原 env-file，镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
+按 5.4 接了 SearXNG、Crawl4AI 的单容器，重建时还要带 `--network xiongbao-web`（或起完再 `docker network connect`），否则员工的搜索和渲染会退回「未配置」。
 Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引用，再 `pull` 和 `up -d`；
 内嵌库每次启动自动迁移；外接库先用新 digest 执行第 4 节的迁移命令，再重建 API 容器。标签可以被移动，digest 不能；回滚就是换回上一个版本的 digest。
 这一版只能从 v0.2.16 升级上来，还在 v0.2.15 或更早版本上的见 6.3；从 v0.2.16 升级的核对、回滚与清理见 6.4（回到 v0.2.16 不只是换回旧 digest）。
