@@ -965,4 +965,59 @@ describe("转换模式边界保护", () => {
     ]);
     expect(msgFrames[msgFrames.length - 1]?.event).toBe("message_stop");
   });
+
+  test("不支持的工具类型、tool_choice 与自定义工具历史项直接返回 400 且不请求上游", async () => {
+    const t = setup(upstreamOf("zhipu", "glm-4.5"), () =>
+      Response.json({ shouldNotBeCalled: true }),
+    );
+    const rejectedResponses = [
+      {
+        input: "patch file",
+        tools: [{ type: "custom", name: "apply_patch" }],
+      },
+      {
+        input: "patch file",
+        tool_choice: { type: "custom", name: "apply_patch" },
+      },
+      {
+        input: [
+          {
+            type: "custom_tool_call",
+            call_id: "ct_1",
+            name: "apply_patch",
+            input: "*** Begin Patch",
+          },
+        ],
+      },
+      {
+        input: [
+          {
+            type: "custom_tool_call_output",
+            call_id: "ct_1",
+            output: "ok",
+          },
+        ],
+      },
+    ];
+    for (const payload of rejectedResponses) {
+      const res = await t.post("responses", payload);
+      expect(res.status).toBe(400);
+    }
+
+    const rejectedMessages = [
+      {
+        messages: [{ role: "user", content: "search" }],
+        tools: [{ type: "web_search_20250305", name: "web_search" }],
+      },
+      {
+        messages: [{ role: "user", content: "search" }],
+        tool_choice: { type: "unsupported_mode" },
+      },
+    ];
+    for (const payload of rejectedMessages) {
+      const res = await t.post("messages", payload);
+      expect(res.status).toBe(400);
+    }
+    expect(t.seen).toHaveLength(0);
+  });
 });

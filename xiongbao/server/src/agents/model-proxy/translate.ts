@@ -430,6 +430,12 @@ export function responsesToChatCompletions(
       if (role === "user") {
         flushAssistant();
         pushUserWithPendingImages(responsesUserContent(rawItem.content));
+        continue;
+      }
+      if (itemType !== undefined || role !== undefined) {
+        throw new UnsupportedTranslationError(
+          `当前模型的 Chat Completions 兼容转换不支持 input 项（type="${itemType ?? ""}", role="${role ?? ""}"）。`,
+        );
       }
     }
     flushAssistant();
@@ -441,10 +447,21 @@ export function responsesToChatCompletions(
   if (Array.isArray(body.tools)) {
     const tools: JsonObject[] = [];
     for (const rawTool of body.tools) {
-      if (!isRecord(rawTool) || rawTool.type !== "function") continue;
+      if (!isRecord(rawTool) || rawTool.type !== "function") {
+        const kind = isRecord(rawTool)
+          ? String(rawTool.type ?? "")
+          : typeof rawTool;
+        throw new UnsupportedTranslationError(
+          `当前模型的 Chat Completions 兼容转换仅支持 function 工具，不支持 type="${kind}"。`,
+        );
+      }
       const fn = isRecord(rawTool.function) ? rawTool.function : rawTool;
-      const name = asString(fn.name);
-      if (!name) continue;
+      const name = asString(fn.name)?.trim();
+      if (!name) {
+        throw new UnsupportedTranslationError(
+          "请求参数 tools 中的 function 工具缺少非空 name。",
+        );
+      }
       const description = asString(fn.description);
       tools.push({
         type: "function",
@@ -461,22 +478,37 @@ export function responsesToChatCompletions(
     if (tools.length > 0) out.tools = tools;
   }
 
-  if (
-    body.tool_choice === "auto" ||
-    body.tool_choice === "none" ||
-    body.tool_choice === "required"
-  ) {
-    out.tool_choice = body.tool_choice;
-  } else if (
-    isRecord(body.tool_choice) &&
-    body.tool_choice.type === "function"
-  ) {
-    const name =
-      asString(body.tool_choice.name) ??
-      (isRecord(body.tool_choice.function)
-        ? asString(body.tool_choice.function.name)
-        : undefined);
-    if (name) out.tool_choice = { type: "function", function: { name } };
+  if (body.tool_choice !== undefined && body.tool_choice !== null) {
+    if (
+      body.tool_choice === "auto" ||
+      body.tool_choice === "none" ||
+      body.tool_choice === "required"
+    ) {
+      out.tool_choice = body.tool_choice;
+    } else if (
+      isRecord(body.tool_choice) &&
+      body.tool_choice.type === "function"
+    ) {
+      const name = (
+        asString(body.tool_choice.name) ??
+        (isRecord(body.tool_choice.function)
+          ? asString(body.tool_choice.function.name)
+          : undefined)
+      )?.trim();
+      if (!name) {
+        throw new UnsupportedTranslationError(
+          "请求参数 tool_choice (function) 必须提供非空 name。",
+        );
+      }
+      out.tool_choice = { type: "function", function: { name } };
+    } else {
+      const kind = isRecord(body.tool_choice)
+        ? String(body.tool_choice.type ?? "")
+        : String(body.tool_choice);
+      throw new UnsupportedTranslationError(
+        `当前模型的 Chat Completions 兼容转换不支持 tool_choice="${kind}"。`,
+      );
+    }
   }
 
   if (typeof body.max_output_tokens === "number") {
@@ -721,9 +753,23 @@ export function messagesToChatCompletions(
   if (Array.isArray(body.tools)) {
     const tools: JsonObject[] = [];
     for (const rawTool of body.tools) {
-      if (!isRecord(rawTool)) continue;
-      const name = asString(rawTool.name);
-      if (!name) continue;
+      if (!isRecord(rawTool)) {
+        throw new UnsupportedTranslationError(
+          "请求参数 tools 中的每一项必须是对象。",
+        );
+      }
+      const toolType = rawTool.type;
+      if (toolType !== undefined && toolType !== "custom") {
+        throw new UnsupportedTranslationError(
+          `当前模型的 Chat Completions 兼容转换不支持工具类型 "${String(toolType)}"。`,
+        );
+      }
+      const name = asString(rawTool.name)?.trim();
+      if (!name) {
+        throw new UnsupportedTranslationError(
+          "请求参数 tools 中的工具缺少非空 name。",
+        );
+      }
       const description = asString(rawTool.description);
       tools.push({
         type: "function",
@@ -739,15 +785,29 @@ export function messagesToChatCompletions(
     if (tools.length > 0) out.tools = tools;
   }
 
-  if (isRecord(body.tool_choice)) {
+  if (body.tool_choice !== undefined && body.tool_choice !== null) {
+    if (!isRecord(body.tool_choice)) {
+      throw new UnsupportedTranslationError(
+        "请求参数 tool_choice 必须是对象。",
+      );
+    }
     const choiceType = asString(body.tool_choice.type);
     if (choiceType === "auto" || choiceType === "none") {
       out.tool_choice = choiceType;
     } else if (choiceType === "any") {
       out.tool_choice = "required";
     } else if (choiceType === "tool") {
-      const name = asString(body.tool_choice.name);
-      if (name) out.tool_choice = { type: "function", function: { name } };
+      const name = asString(body.tool_choice.name)?.trim();
+      if (!name) {
+        throw new UnsupportedTranslationError(
+          "请求参数 tool_choice (tool) 必须提供非空 name。",
+        );
+      }
+      out.tool_choice = { type: "function", function: { name } };
+    } else {
+      throw new UnsupportedTranslationError(
+        `当前模型的 Chat Completions 兼容转换不支持 tool_choice.type="${String(body.tool_choice.type ?? "")}"。`,
+      );
     }
     if (body.tool_choice.disable_parallel_tool_use === true) {
       out.parallel_tool_calls = false;
