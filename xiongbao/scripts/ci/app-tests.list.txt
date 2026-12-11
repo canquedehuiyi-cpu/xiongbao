@@ -474,6 +474,7 @@ tests/resources-mine.test.tsx
 tests/resources-parity.test.tsx
 tests/role-templates.test.tsx
 tests/root-drop-guard.test.tsx
+tests/roster-direct-channel.test.ts
 tests/route-error.test.tsx
 tests/route-long-message.test.ts
 tests/route-sandbox.test.ts

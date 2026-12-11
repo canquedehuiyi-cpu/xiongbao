@@ -46,6 +46,8 @@ export function mainChannel(
   return channels?.find(
     (channel) =>
       channel.active !== false &&
+      // An automation's own conversation is not the Bot's main chat: its firings land there.
+      channel.automation !== true &&
       channel.agentIds.length === 1 &&
       channel.agentIds[0] === agentId,
   );

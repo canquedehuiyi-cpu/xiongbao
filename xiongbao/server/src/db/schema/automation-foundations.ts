@@ -8,6 +8,7 @@ import {
   timestamp,
   uuid,
 } from "drizzle-orm/pg-core";
+import { channels } from "./core";
 import { jsonb } from "./json";
 import { tenantId } from "./tenant";
 
@@ -27,9 +28,19 @@ export const automations = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
+    /** 0005: this automation's own conversation; null until its first Waker firing makes one. */
+    channelId: text("channel_id"),
   },
   (table) => [
     index("automations_tenant_idx").on(table.tenantId.asc().nullsLast()),
+    index("automations_channel_id_idx").on(table.channelId.asc().nullsLast()),
+    foreignKey({
+      name: "automations_channel_id_channels_id_fk",
+      columns: [table.channelId],
+      foreignColumns: [channels.id],
+    })
+      .onDelete("set null")
+      .onUpdate("no action"),
   ],
 );
 

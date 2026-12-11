@@ -121,6 +121,11 @@ export type ChannelSummary = AgentChannel & {
    * check-in. Absent from a server that predates tasks, which reads as not one.
    */
   task?: boolean;
+  /**
+   * Whether this is an automation's own conversation, now or before it moved to another employee.
+   * Clicking the employee never opens it (`latestDirectChannel`). Absent from an older server.
+   */
+  automation?: boolean;
 };
 
 export const channelKeys = {

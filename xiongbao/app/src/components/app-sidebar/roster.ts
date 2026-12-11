@@ -118,8 +118,11 @@ function lastActivity(channel: ChannelSummary): string {
  * Where clicking an employee in the 员工 list goes: its most recent 单聊 among the loaded pages.
  *
  * One-to-one only. A 群聊 the employee happens to be in is not "talking to it", and landing in a
- * shared transcript from a click on one name would be a surprise. Undefined means there is none
- * loaded, and the caller starts a new conversation addressed to it instead.
+ * shared transcript from a click on one name would be a surprise. Nor an automation's own
+ * conversation, which is the employee alone too: its firings land there, and manual work started
+ * in it collided with the next one, so it is left out here as the server's `direct` leaves it out.
+ * Undefined means there is none loaded, and the caller starts a new conversation addressed to it
+ * instead.
  */
 export function latestDirectChannel(
   channels: ChannelSummary[] | undefined,
@@ -127,7 +130,11 @@ export function latestDirectChannel(
 ): ChannelSummary | undefined {
   let latest: ChannelSummary | undefined;
   for (const channel of channels ?? []) {
-    if (channel.agentIds.length !== 1 || channel.agentIds[0] !== agentId)
+    if (
+      channel.agentIds.length !== 1 ||
+      channel.agentIds[0] !== agentId ||
+      channel.automation
+    )
       continue;
     if (!latest || lastActivity(channel) > lastActivity(latest))
       latest = channel;
