@@ -2,11 +2,24 @@ import type { UseQueryResult } from "@tanstack/react-query";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 import type { CommandOption } from "@/components/channels/composer";
+import { BOT_CREATOR_SLUG } from "@/lib/agents/proposal";
 import {
   agentPluginsQueryOptions,
   type GrantedPlugins,
 } from "@/lib/plugins/queries";
 import { useZh } from "@/lib/translations/queries";
+
+/**
+ * 移植审计标为 `blocked` 的技能默认从用户入口隐藏，避免 `/` 菜单与资源首屏铺满暂不可用项；
+ * `bot-creator` 是例外——它驱动对话内「造员工」入口，依赖的是服务端内建工具而非 `connectors.yaml`。
+ * 不改动 `skills.yaml` 与移植审计台账，显式调用 `/<slug>` 仍由服务端 `picked-skill.ts` 提示原因。
+ */
+export function isHiddenBlockedSkill(skill: {
+  slug: string;
+  runnable?: string | null;
+}): boolean {
+  return skill.runnable === "blocked" && skill.slug !== BOT_CREATOR_SLUG;
+}
 
 /** One granted skill as a `/` menu command. */
 function toCommand(
@@ -44,7 +57,10 @@ export function useSkillCommands(agentId: string): CommandOption[] {
   const zh = useZh();
 
   return useMemo(
-    () => (data?.skills ?? []).map((skill) => toCommand(skill, zh)),
+    () =>
+      (data?.skills ?? [])
+        .filter((skill) => !isHiddenBlockedSkill(skill))
+        .map((skill) => toCommand(skill, zh)),
     [data, zh],
   );
 }
@@ -75,6 +91,7 @@ export function useAnyBotSkillCommands(agentIds: readonly string[]): {
         const agentId = ids[index];
         if (!agentId) return;
         for (const skill of result.data?.skills ?? []) {
+          if (isHiddenBlockedSkill(skill)) continue;
           if (!commands.has(skill.slug))
             commands.set(skill.slug, toCommand(skill, zh));
           bots.set(skill.slug, [...(bots.get(skill.slug) ?? []), agentId]);

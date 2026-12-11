@@ -368,6 +368,9 @@ export type GrantedPlugins = {
     title: string;
     summary: string;
     instructions: string;
+    runnable?: string | null;
+    blockedReason?: string | null;
+    blockedReasonRef?: string | null;
   }[];
 };
 

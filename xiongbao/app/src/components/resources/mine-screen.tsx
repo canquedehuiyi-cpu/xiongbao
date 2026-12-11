@@ -32,6 +32,7 @@ import {
   personalConnections,
   pluginsPageQueryOptions,
 } from "@/lib/plugins/queries";
+import { isHiddenBlockedSkill } from "@/lib/plugins/skill-commands";
 import { cn } from "@/lib/utils";
 
 /**
@@ -96,9 +97,18 @@ function GradeChip({
   );
 }
 
-type GradeFilter = "all" | "full" | "degraded" | "blocked" | "unevaluated";
+type GradeFilter =
+  | "available"
+  | "all"
+  | "full"
+  | "degraded"
+  | "blocked"
+  | "unevaluated";
 
-const GRADE_CHIPS: { key: Exclude<GradeFilter, "all">; label: string }[] = [
+const GRADE_CHIPS: {
+  key: Exclude<GradeFilter, "available" | "all" | "unevaluated">;
+  label: string;
+}[] = [
   { key: "full", label: "完整可用" },
   { key: "degraded", label: "部分可用" },
   { key: "blocked", label: "暂不可用" },
@@ -149,7 +159,7 @@ export function MineScreen() {
     enabled: servers.length > 0,
   });
 
-  const [grade, setGrade] = useState<GradeFilter>("all");
+  const [grade, setGrade] = useState<GradeFilter>("available");
   const [query, setQuery] = useState("");
   const [shown, setShown] = useState(BATCH);
   const [onlyPending, setOnlyPending] = useState(false);
@@ -189,20 +199,25 @@ export function MineScreen() {
   }, [hash, jumpTo]);
 
   const counts = { full: 0, degraded: 0, blocked: 0, unevaluated: 0 };
+  let availableCount = 0;
   for (const skill of skills) {
     const value = runnableGrade(skill.runnable);
     if (value) counts[value] += 1;
     else counts.unevaluated += 1;
+    if (!isHiddenBlockedSkill(skill)) availableCount += 1;
   }
+  const hiddenBlockedCount = skills.length - availableCount;
 
   const visible = skills.filter((skill) => {
     const value = runnableGrade(skill.runnable);
     const sameGrade =
       grade === "all"
         ? true
-        : grade === "unevaluated"
-          ? value === undefined
-          : value === grade;
+        : grade === "available"
+          ? !isHiddenBlockedSkill(skill)
+          : grade === "unevaluated"
+            ? value === undefined
+            : value === grade;
     if (!sameGrade) return false;
     return textMatch(
       query,
@@ -248,9 +263,9 @@ export function MineScreen() {
     });
   };
 
-  /** 点已选中的那一档就放开筛选，而不是把人困在一种收窄里。 */
+  /** 点已选中的那一档就退回默认视图，而不是把人困在一种收窄里。 */
   const pickGrade = (key: GradeFilter) => {
-    setGrade((current) => (current === key ? "all" : key));
+    setGrade((current) => (current === key ? "available" : key));
     setShown(BATCH);
   };
 
@@ -351,7 +366,7 @@ export function MineScreen() {
   return (
     <div className="px-1 pb-6">
       <TabHeader
-        description="这个员工被给了什么：技能、团队、连接器。技能的档位是移植时逐条审出来的——完整可用能照正文干，部分可用缺了引用的文件，暂不可用缺的是运行环境或授权。"
+        description="这个员工被给了什么：技能、团队、连接器。技能的档位是移植时逐条审出来的——完整可用能照正文干，部分可用缺了引用的文件，暂不可用缺的是运行环境或授权（默认隐藏，点上方档位可随时查看）。"
         search={
           skills.length + teams.length + servers.length > 0 ? (
             <TabSearch
@@ -401,8 +416,22 @@ export function MineScreen() {
                 aria-label="按档位筛选"
                 className="m-0 flex min-w-0 flex-wrap items-center gap-[6px] border-0 p-0"
               >
+                {hiddenBlockedCount > 0 ? (
+                  <GradeChip
+                    active={grade === "available"}
+                    count={availableCount}
+                    label="可用"
+                    onClick={() => {
+                      setGrade("available");
+                      setShown(BATCH);
+                    }}
+                  />
+                ) : null}
                 <GradeChip
-                  active={grade === "all"}
+                  active={
+                    grade === "all" ||
+                    (hiddenBlockedCount === 0 && grade === "available")
+                  }
                   count={skills.length}
                   label="全部"
                   onClick={() => {
@@ -440,7 +469,16 @@ export function MineScreen() {
               title="还没有被给的技能"
             />
           ) : visible.length === 0 ? (
-            <NoMatch onClear={clearFilters} title="没有匹配的技能" />
+            <NoMatch
+              onClear={clearFilters}
+              title={
+                grade === "available" &&
+                query.trim().length === 0 &&
+                hiddenBlockedCount > 0
+                  ? "当前没有可直接使用的技能"
+                  : "没有匹配的技能"
+              }
+            />
           ) : (
             <>
               <CardGrid className="mt-[9px]" label="被给的技能">

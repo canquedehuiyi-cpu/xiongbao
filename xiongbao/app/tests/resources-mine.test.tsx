@@ -12,6 +12,7 @@ import {
 import { act, cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MineScreen } from "@/components/resources/mine-screen";
+import { BOT_CREATOR_SLUG } from "@/lib/agents/proposal";
 import type {
   PluginConnection,
   PluginsPage,
@@ -277,6 +278,7 @@ test("each skill is drawn with the grade the package claims, and a hand-written 
     ),
   );
   await waitFor(() => expect(view.getByText("完整技能")).toBeTruthy());
+  expect(view.queryByText("阻断技能")).toBeNull();
   const row = (title: string) =>
     within(view.getByText(title).closest("li") as HTMLElement);
   expect(row("完整技能").getByRole("status").textContent ?? "").toContain(
@@ -285,10 +287,14 @@ test("each skill is drawn with the grade the package claims, and a hand-written 
   expect(row("降级技能").getByRole("status").textContent ?? "").toContain(
     "部分可用",
   );
+  expect(row("手写技能").queryByRole("status")).toBeNull();
+
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  act(() => tally.getByRole("button", { name: /全部 4/ }).click());
+  await settleReactWork();
   expect(row("阻断技能").getByRole("status").textContent ?? "").toContain(
     "暂不可用",
   );
-  expect(row("手写技能").queryByRole("status")).toBeNull();
 });
 
 test("a badged row answers 缺什么 under the badge; full and hand-written rows stay clean", async () => {
@@ -306,9 +312,16 @@ test("a badged row answers 缺什么 under the badge; full and hand-written rows
       [],
     ),
   );
-  await waitFor(() => expect(view.getByText("阻断技能")).toBeTruthy());
+  await waitFor(() => expect(view.getByText("完整技能")).toBeTruthy());
+  expect(view.queryByText("阻断技能")).toBeNull();
   const row = (title: string) =>
     within(view.getByText(title).closest("li") as HTMLElement);
+  expect(row("完整技能").queryByText(/shell/)).toBeNull();
+  expect(row("手写技能").queryByText(/缺/)).toBeNull();
+
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  act(() => tally.getByRole("button", { name: /暂不可用 1/ }).click());
+  await settleReactWork();
   expect(row("阻断技能").getByText(/xiongbao 员工没有本地运行时/)).toBeTruthy();
   expect(
     (
@@ -317,8 +330,6 @@ test("a badged row answers 缺什么 under the badge; full and hand-written rows
         .closest("p") as HTMLElement
     ).title,
   ).toBe("shell-command-prose");
-  expect(row("完整技能").queryByText(/shell/)).toBeNull();
-  expect(row("手写技能").queryByText(/缺/)).toBeNull();
 });
 
 /**
@@ -652,15 +663,23 @@ test("each grade is counted before you scroll, and a count narrows the grid", as
     ),
   );
   await waitFor(() => expect(view.getByText("完整甲")).toBeTruthy());
+  expect(view.queryByText("阻断甲")).toBeNull();
 
   const tally = within(view.getByRole("group", { name: "按档位筛选" }));
-  expect(tally.getByRole("button", { name: /完整可用 2/ })).toBeTruthy();
-  expect(tally.getByRole("button", { name: /部分可用 1/ })).toBeTruthy();
-  expect(tally.getByRole("button", { name: /暂不可用 1/ })).toBeTruthy();
+  const availableChip = tally.getByRole("button", { name: /^可用\s*4$/ });
+  expect(availableChip.getAttribute("aria-pressed")).toBe("true");
+  expect(
+    tally
+      .getByRole("button", { name: /^全部\s*5$/ })
+      .getAttribute("aria-pressed"),
+  ).toBe("false");
+  expect(tally.getByRole("button", { name: /^完整可用\s*2$/ })).toBeTruthy();
+  expect(tally.getByRole("button", { name: /^部分可用\s*1$/ })).toBeTruthy();
+  expect(tally.getByRole("button", { name: /^暂不可用\s*1$/ })).toBeTruthy();
   // 没被移植审计过的手写技能单独一档，不并进「完整可用」。
-  expect(tally.getByRole("button", { name: /未评估 1/ })).toBeTruthy();
+  expect(tally.getByRole("button", { name: /^未评估\s*1$/ })).toBeTruthy();
 
-  act(() => tally.getByRole("button", { name: /暂不可用 1/ }).click());
+  act(() => tally.getByRole("button", { name: /^暂不可用\s*1$/ }).click());
   await settleReactWork();
   expect(view.getByText("阻断甲")).toBeTruthy();
   expect(view.queryByText("完整甲")).toBeNull();
@@ -668,14 +687,16 @@ test("each grade is counted before you scroll, and a count narrows the grid", as
   expect(view.getByText(/^5 条技能$/)).toBeTruthy();
   expect(
     tally
-      .getByRole("button", { name: /暂不可用 1/ })
+      .getByRole("button", { name: /^暂不可用\s*1$/ })
       .getAttribute("aria-pressed"),
   ).toBe("true");
 
-  // 再点一次放开，而不是把人困在一个筛选里。
-  act(() => tally.getByRole("button", { name: /暂不可用 1/ }).click());
+  // 再点一次退回默认的「可用」视图，而不是把人困在一个筛选里。
+  act(() => tally.getByRole("button", { name: /^暂不可用\s*1$/ }).click());
   await settleReactWork();
   expect(view.getByText("完整甲")).toBeTruthy();
+  expect(view.queryByText("阻断甲")).toBeNull();
+  expect(availableChip.getAttribute("aria-pressed")).toBe("true");
 });
 
 test("搜索词收窄技能列表，一条都不匹配时给出清除筛选的出口", async () => {
@@ -692,23 +713,30 @@ test("搜索词收窄技能列表，一条都不匹配时给出清除筛选的�
     ),
   );
   await waitFor(() => expect(view.getByText("导出市场")).toBeTruthy());
+  expect(view.queryByText("修删除守卫")).toBeNull();
 
   const user = userEvent.setup({ document });
-  await user.type(view.getByRole("searchbox", { name: SEARCH_LABEL }), "删除");
+  const searchbox = view.getByRole("searchbox", { name: SEARCH_LABEL });
+  await user.type(searchbox, "删除");
+  await settleReactWork();
+  // 默认停留在「可用」档位时，搜索严格尊重当前已按下的筛选芯片，不把隐藏的阻断项混进结果。
+  expect(view.queryByText("修删除守卫")).toBeNull();
+  expect(view.getByText("没有匹配的技能")).toBeTruthy();
+
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  act(() => tally.getByRole("button", { name: /^全部\s*2$/ }).click());
   await settleReactWork();
   expect(view.getByText("修删除守卫")).toBeTruthy();
   expect(view.queryByText("导出市场")).toBeNull();
 
-  await user.clear(view.getByRole("searchbox", { name: SEARCH_LABEL }));
-  await user.type(
-    view.getByRole("searchbox", { name: SEARCH_LABEL }),
-    "没有这回事",
-  );
+  await user.clear(searchbox);
+  await user.type(searchbox, "没有这回事");
   await settleReactWork();
   expect(view.getByText("没有匹配的技能")).toBeTruthy();
   act(() => view.getByRole("button", { name: "清除筛选" }).click());
   await settleReactWork();
   expect(view.getByText("导出市场")).toBeTruthy();
+  expect(view.getByText("修删除守卫")).toBeTruthy();
 });
 
 /**
@@ -729,7 +757,14 @@ test("a reason longer than the two lines on the card can be read in full there",
       [],
     ),
   );
-  await waitFor(() => expect(view.getByText("阻断甲")).toBeTruthy());
+  await waitFor(() =>
+    expect(view.getByText("当前没有可直接使用的技能")).toBeTruthy(),
+  );
+  expect(view.queryByText("阻断甲")).toBeNull();
+
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  act(() => tally.getByRole("button", { name: /^暂不可用\s*1$/ }).click());
+  await settleReactWork();
   const row = within(view.getByText("阻断甲").closest("li") as HTMLElement);
   const reason = () =>
     row.getByText(/xiongbao 员工没有本地运行时/).closest("p") as HTMLElement;
@@ -775,6 +810,13 @@ test("一批装得下的技能全部画出来，不画展开按钮", async () =>
     page([skill("a", "甲", "full"), skill("b", "乙", "blocked")], []),
   );
   await waitFor(() => expect(view.getByText("甲")).toBeTruthy());
+  expect(view.queryByText("乙")).toBeNull();
+  expect(view.queryByRole("button", { name: /展开其余/ })).toBeNull();
+  expect(view.queryByText(/已显示/)).toBeNull();
+
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  act(() => tally.getByRole("button", { name: /^全部\s*2$/ }).click());
+  await settleReactWork();
   expect(view.getByText("乙")).toBeTruthy();
   expect(view.queryByRole("button", { name: /展开其余/ })).toBeNull();
   expect(view.queryByText(/已显示/)).toBeNull();
@@ -792,9 +834,75 @@ test("a short reason draws no expand control, because there is nothing hidden", 
       [],
     ),
   );
-  await waitFor(() => expect(view.getByText("阻断乙")).toBeTruthy());
+  await waitFor(() =>
+    expect(view.getByText("当前没有可直接使用的技能")).toBeTruthy(),
+  );
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  act(() => tally.getByRole("button", { name: /^暂不可用\s*1$/ }).click());
+  await settleReactWork();
   const row = within(view.getByText("阻断乙").closest("li") as HTMLElement);
   expect(row.queryByRole("button", { name: "展开原因" })).toBeNull();
+});
+
+test("默认可用视图保留 bot-creator，同时保持档位汇总与审计分级一致", async () => {
+  const view = await renderMine(
+    page(
+      [
+        skill("full-a", "完整甲", "full"),
+        skill(BOT_CREATOR_SLUG, "造员工", "blocked", {
+          blockedReason: "unknown-mcp-tool",
+          blockedReasonRef: "引用服务端内建 staffing 工具",
+        }),
+        skill("dead-a", "阻断甲", "blocked", {
+          blockedReason: "shell-command-prose",
+          blockedReasonRef: "需要本地 shell",
+        }),
+      ],
+      [],
+    ),
+  );
+  await waitFor(() => expect(view.getByText("完整甲")).toBeTruthy());
+  expect(view.getByText("造员工")).toBeTruthy();
+  expect(view.queryByText("阻断甲")).toBeNull();
+
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  expect(
+    tally
+      .getByRole("button", { name: /^可用\s*2$/ })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
+  expect(tally.getByRole("button", { name: /^全部\s*3$/ })).toBeTruthy();
+  expect(tally.getByRole("button", { name: /^完整可用\s*1$/ })).toBeTruthy();
+  expect(tally.getByRole("button", { name: /^暂不可用\s*2$/ })).toBeTruthy();
+  expect(view.getByText(/^3 条技能$/)).toBeTruthy();
+
+  act(() => tally.getByRole("button", { name: /^暂不可用\s*2$/ }).click());
+  await settleReactWork();
+  expect(view.getByText("造员工")).toBeTruthy();
+  expect(view.getByText("阻断甲")).toBeTruthy();
+  expect(view.queryByText("完整甲")).toBeNull();
+});
+
+test("没有被默认隐藏的阻断技能时，不重复画可用芯片且默认选中全部", async () => {
+  const view = await renderMine(
+    page(
+      [
+        skill("full-a", "完整甲", "full"),
+        skill(BOT_CREATOR_SLUG, "造员工", "blocked"),
+      ],
+      [],
+    ),
+  );
+  await waitFor(() => expect(view.getByText("完整甲")).toBeTruthy());
+  expect(view.getByText("造员工")).toBeTruthy();
+
+  const tally = within(view.getByRole("group", { name: "按档位筛选" }));
+  expect(tally.queryByRole("button", { name: /^可用\s*/ })).toBeNull();
+  expect(
+    tally
+      .getByRole("button", { name: /^全部\s*2$/ })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
 });
 
 /**
