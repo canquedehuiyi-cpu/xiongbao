@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "xiongbao-codex-audit-webhook",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-11",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AUDIT_QUEUE",
+        "class_name": "AuditQueue"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "AuditQueue"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

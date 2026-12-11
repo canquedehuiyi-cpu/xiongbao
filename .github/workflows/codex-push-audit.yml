@@ -1,0 +1,116 @@
+name: 熊宝云端 Codex 提交审计
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/codex-push-audit.yml
+      - .github/codex-audit/**
+      - ops/codex-audit-webhook/**
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact commit SHA from the signed push or delivery CI
+        type: string
+        required: true
+      push_ref:
+        description: Original branch ref
+        type: string
+        required: true
+      delivery:
+        description: GitHub delivery UUID
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: codex-audit-${{ inputs.sha || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  AUDIT_MODEL: gpt-6.2-astra
+  AUDIT_REASONING: max
+
+jobs:
+  mechanism-test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the receiver and verdict rules on GitHub
+        run: node --test .github/codex-audit/*.test.mjs
+
+  review:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/audit-control'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: codex-audit
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+    env:
+      AUDIT_SHA: ${{ inputs.sha }}
+      AUDIT_PUSH_REF: ${{ inputs.push_ref }}
+      AUDIT_DELIVERY: ${{ inputs.delivery }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect Git and hosted CI evidence for the exact SHA
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/codex-audit/audit.mjs prepare
+      - name: Check OpenAI authorization is configured
+        env:
+          AUDIT_KEY_CONFIGURED: ${{ secrets.OPENAI_API_KEY != '' }}
+          AUDIT_OIDC_CONFIGURED: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID != '' && vars.OPENAI_SERVICE_ACCOUNT_ID != '' }}
+        run: test "$AUDIT_KEY_CONFIGURED" = true || test "$AUDIT_OIDC_CONFIGURED" = true
+      - name: Review with GPT-6.2 Astra MAX
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1
+        with:
+          model: gpt-6.2-astra
+          codex-args: '["-c", "model_reasoning_effort=\"max\"", "--skip-git-repo-check"]'
+          github-oidc: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID != '' && vars.OPENAI_SERVICE_ACCOUNT_ID != '' }}
+          identity-provider-id: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          openai-api-key: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID == '' && vars.OPENAI_SERVICE_ACCOUNT_ID == '' && secrets.OPENAI_API_KEY || '' }}
+          permission-profile: ':read-only'
+          safety-strategy: drop-sudo
+          working-directory: ${{ runner.temp }}/xiongbao-audit-evidence
+          prompt-file: ${{ github.workspace }}/.github/codex-audit/prompt.md
+          output-schema-file: ${{ github.workspace }}/.github/codex-audit/result.schema.json
+          output-file: ${{ runner.temp }}/xiongbao-audit-result.json
+      - name: Determine the verdict
+        id: result
+        if: always()
+        run: node .github/codex-audit/audit.mjs result
+
+  publish:
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/audit-control'
+    needs: review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the check to the audited commit
+        env:
+          AUDIT_SHA: ${{ inputs.sha }}
+          AUDIT_PUSH_REF: ${{ inputs.push_ref }}
+          AUDIT_DELIVERY: ${{ inputs.delivery }}
+          AUDIT_RESULT: ${{ needs.review.outputs.result }}
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/codex-audit/audit.mjs publish
