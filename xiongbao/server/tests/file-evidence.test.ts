@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { crc32, deflateRawSync } from "node:zlib";
 import { formatWorkspaceFileFailures } from "../src/tasks/evidence-gate";
 import {
+  checkWorkspaceFiles,
   createGatewayFileReader,
   type FileContentReader,
   type FileProbe,
+  type FileReader,
   readBoundedStream,
   verifyWorkspaceFiles,
 } from "../src/tasks/file-evidence";
@@ -149,50 +151,72 @@ describe("verifyWorkspaceFiles", () => {
     expect(peak).toBe(4);
   });
 
-  test("validates structured files with reader, skips non-structured, and marks oversized or unreadable structured files unverified", async () => {
+  test("validates Office files with reader, skips other files, and marks oversized or unreadable Office files unverified", async () => {
     const readPaths: string[] = [];
+    const goodDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>审计报告正文</w:t></w:r></w:p></w:body></w:document>',
+    });
     const probe: FileProbe = async ({ path }) =>
-      path === "huge.csv"
+      path === "huge.xlsx"
         ? { kind: "file", bytes: MAX_STRUCTURED_FILE_BYTES + 1 }
         : { kind: "file", bytes: 64 };
     const reader: FileContentReader = async ({ path }) => {
       readPaths.push(path);
-      if (path === "good.csv") return utf8("地区,笔数,金额\n广东,2,130.00\n");
-      if (path === "bad.json") return utf8('{"broken":');
+      if (path === "good.docx") return goodDocx;
+      if (path === "bad.pptx") return utf8("not a zip archive");
       return null;
     };
 
     const result = await verifyWorkspaceFiles({
       ...base,
-      paths: ["notes.md", "huge.csv", "unreadable.csv", "good.csv", "bad.json"],
+      paths: [
+        "notes.md",
+        "huge.xlsx",
+        "unreadable.docx",
+        "good.docx",
+        "bad.pptx",
+      ],
       probe,
       reader,
     });
     expect(readPaths.sort()).toEqual([
-      "bad.json",
-      "good.csv",
-      "unreadable.csv",
+      "bad.pptx",
+      "good.docx",
+      "unreadable.docx",
     ]);
-    expect(result.unverified).toEqual(["huge.csv", "unreadable.csv"]);
+    expect(result.unverified).toEqual(["huge.xlsx", "unreadable.docx"]);
     expect(result.failures).toEqual([
-      {
-        path: "bad.json",
-        reason: "invalid",
-        detail: "JSON 语法无效，无法解析",
-      },
+      expect.objectContaining({ path: "bad.pptx", reason: "invalid" }),
     ]);
   });
 
-  test("reader failure leaves structured path unverified instead of falsely bouncing", async () => {
+  test("reader failure leaves an Office file unverified instead of falsely bouncing", async () => {
     const result = await verifyWorkspaceFiles({
       ...base,
-      paths: ["summary.csv"],
+      paths: ["summary.xlsx"],
       probe: async () => ({ kind: "file", bytes: 32 }),
       reader: async () => {
         throw new Error("transient disconnect");
       },
     });
-    expect(result).toEqual({ failures: [], unverified: ["summary.csv"] });
+    expect(result).toEqual({ failures: [], unverified: ["summary.xlsx"] });
+  });
+
+  test("CSV and JSON are left to the delivery format check; only Office files are read here", async () => {
+    const readPaths: string[] = [];
+    const result = await verifyWorkspaceFiles({
+      ...base,
+      paths: ["gbk.csv", "broken.json", "report.docx"],
+      probe: async () => ({ kind: "file", bytes: 64 }),
+      reader: async ({ path }) => {
+        readPaths.push(path);
+        return null;
+      },
+    });
+    expect(readPaths).toEqual(["report.docx"]);
+    expect(result).toEqual({ failures: [], unverified: ["report.docx"] });
   });
 });
 
@@ -689,5 +713,90 @@ describe("formatWorkspaceFileFailures", () => {
     expect(res.missing).toEqual(["missing.md", "audit-orders-summary.csv"]);
     expect(res.fix).toHaveLength(2);
     expect(res.fix?.[1]).toContain("deliver_task");
+  });
+});
+
+describe("checkWorkspaceFiles: reading", () => {
+  const csv = new TextEncoder().encode("省份,金额\n广东,1\n");
+  const files = Array.from({ length: 8 }, (_, index) => `r/f${index}.csv`);
+  const none = { summaries: [], skip: new Set<string>() };
+
+  test("reads at most four files at a time", async () => {
+    let running = 0;
+    let peak = 0;
+    const reader: FileReader = async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      running -= 1;
+      return csv;
+    };
+    const started = Date.now();
+    const checked = await checkWorkspaceFiles({
+      ...base,
+      ...none,
+      files,
+      reader,
+    });
+    expect(checked.refusal).toBeUndefined();
+    expect(peak).toBe(4);
+    // Eight 20 ms reads four at a time, not one after another.
+    expect(Date.now() - started).toBeLessThan(120);
+  });
+
+  test("a reader slower than the budget is stopped and its files are left unverified", async () => {
+    const aborted: string[] = [];
+    const reader: FileReader = ({ path, signal }) =>
+      new Promise((_, reject) => {
+        signal.addEventListener("abort", () => {
+          aborted.push(path);
+          reject(signal.reason);
+        });
+      });
+    const started = Date.now();
+    const checked = await checkWorkspaceFiles({
+      ...base,
+      ...none,
+      files: files.slice(0, 2),
+      reader,
+      budgetMs: 50,
+    });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(aborted.sort()).toEqual(["r/f0.csv", "r/f1.csv"]);
+    expect(checked.fileChecks).toEqual([
+      {
+        path: "r/f0.csv",
+        check: "format",
+        result: "unverified",
+        why: "读文件超时，没有检查",
+      },
+      {
+        path: "r/f1.csv",
+        check: "format",
+        result: "unverified",
+        why: "读文件超时，没有检查",
+      },
+    ]);
+  });
+
+  test("a refusal stops the reads still running", async () => {
+    const aborted: string[] = [];
+    const reader: FileReader = ({ path, signal }) =>
+      path === "r/f0.csv"
+        ? Promise.resolve(new TextEncoder().encode("省份,金额\n广东\n"))
+        : new Promise((_, reject) => {
+            signal.addEventListener("abort", () => {
+              aborted.push(path);
+              reject(signal.reason);
+            });
+          });
+    const checked = await checkWorkspaceFiles({
+      ...base,
+      ...none,
+      files: files.slice(0, 3),
+      reader,
+    });
+    expect(checked.refusal?.path).toBe("r/f0.csv");
+    expect(aborted.sort()).toEqual(["r/f1.csv", "r/f2.csv"]);
   });
 });

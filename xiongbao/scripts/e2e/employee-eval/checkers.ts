@@ -3,6 +3,7 @@
 import { checkCode } from "./check-code";
 import { checkCompare } from "./check-compare";
 import { checkData } from "./check-data";
+import { checkDelivCsv } from "./check-deliv-csv";
 import {
   checkDelivApp,
   checkDelivDocx,
@@ -49,6 +50,8 @@ export const CHECKERS: Record<
   "deliv-app": async (dir) => checkDelivApp(dir),
   "deliv-image": async (dir) => checkDelivImage(dir),
   "deliv-video": async (dir) => checkDelivVideo(dir),
+  // 同 deliv-app：交付清单（核算口径）要服务器侧传入，经登记表判分时口径那一项不会过。
+  "deliv-csv": async (dir) => checkDelivCsv(dir),
   "repeat-pitfall": async (dir, seed) =>
     seed
       ? checkRepeatPitfall(dir, seed)

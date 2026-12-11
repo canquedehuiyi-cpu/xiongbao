@@ -487,6 +487,13 @@ export function deliveriesOf(
       found.push({
         kind: item.kind,
         ...(typeof item.port === "number" ? { port: item.port } : {}),
+        // 工作区文件的路径写在 ref 里；path 是程序（app）的首页路径。
+        ...(item.kind === "workspace_file" && typeof item.ref === "string"
+          ? { path: item.ref }
+          : typeof item.path === "string"
+            ? { path: item.path }
+            : {}),
+        ...(item.recompute !== undefined ? { recompute: item.recompute } : {}),
       });
     }
   }

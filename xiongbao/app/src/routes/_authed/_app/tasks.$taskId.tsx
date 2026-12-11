@@ -42,6 +42,8 @@ import {
   overdueMinutes,
   pendingExtension,
   type RerunRow,
+  fileChecksOf,
+  recomputeWarningOf,
   rerunsOf,
   rerunWarningOf,
   type TaskEvent,
@@ -277,8 +279,17 @@ export function EvidenceLine({
       <span className="ml-auto shrink-0 text-(--wb-muted) text-[12px]">
         {row.kind === "diff"
           ? `${row.detail} · ${ROW_NOTE.diff}`
-          : row.kind === "workspace_file" && row.unverified
-            ? `${ROW_NOTE.workspace_file} · 未核实`
+          : row.kind === "workspace_file" &&
+              (row.unverified || row.checked)
+            ? [
+                ROW_NOTE.workspace_file,
+                ...(row.unverified ? ["未核实"] : []),
+                ...(row.checked === "passed"
+                  ? ["已核算"]
+                  : row.checked === "mismatch"
+                    ? ["核算不一致"]
+                    : []),
+              ].join(" · ")
             : row.kind === "app"
               ? `${ROW_NOTE.app} · 端口 ${row.port}${row.unverified ? " · 未核实" : ""}`
               : ROW_NOTE[row.kind]}
@@ -359,8 +370,11 @@ export function DeliveryEvidence({
   agentId: string | null;
 }) {
   const evidence = evidenceOf(deliverable);
-  const reruns = rerunsOf(deliverable);
-  const warning = rerunWarningOf(deliverable);
+  const reruns = [...rerunsOf(deliverable), ...fileChecksOf(deliverable)];
+  const warnings = [
+    rerunWarningOf(deliverable),
+    recomputeWarningOf(deliverable),
+  ].filter((line): line is string => line !== null);
   /*
    * 预览面板：任务页本身已是从右边滑出的一层，文件预览再叠一层同宽的（手机上占满一屏），关上回到这张卡。
    * 开关放在组件里，不进地址栏：任务页的地址只管哪张卡。
@@ -378,14 +392,15 @@ export function DeliveryEvidence({
     <PreviewTargetContext.Provider value={preview}>
       <section aria-label="交付物与证据" className="flex flex-col gap-2">
         <h3 className={SECTION_TITLE}>交付物与证据</h3>
-        {warning ? (
+        {warnings.map((warning) => (
           <p
             className="m-0 rounded-[10px] bg-(--wb-amber-soft) px-3 py-2 font-medium text-(--wb-amber-fg) text-[13px]"
+            key={warning}
             role="alert"
           >
             {warning}
           </p>
-        ) : null}
+        ))}
         {evidence.length > 0 ? (
           evidence.map((row, index) => (
             <EvidenceLine

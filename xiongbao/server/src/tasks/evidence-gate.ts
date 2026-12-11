@@ -15,9 +15,12 @@ import { runAsTenant } from "../tenant/context";
 import { runEventsSoFar } from "../threads/run-side-events";
 import { diffSummary, editedFiles } from "./diff-summary";
 import {
+  checkWorkspaceFiles,
+  type FileCheck,
   type FileContentReader,
   type FileFailure,
   type FileProbe,
+  type FileReader,
   verifyWorkspaceFiles,
 } from "./file-evidence";
 import {
@@ -26,6 +29,7 @@ import {
   drawnComponents,
   producedAttachments,
 } from "./projector";
+import type { RecomputeSpec } from "./recompute-check";
 
 /**
  * The evidence gate (spec 2026-11-15-delivery-loop §5): whether a coworker's hand-in may move its card
@@ -71,6 +75,11 @@ export type DeliveryItem = {
   /** app: the port the program listens on, and its first page (default `/`); `title` is its name. */
   port?: number;
   path?: string;
+  /**
+   * workspace_file: how the summary in it was worked out, for the server to recompute from its
+   * source (`recompute-check.ts`). Its `source` is a workspace path like `ref`.
+   */
+  recompute?: RecomputeSpec;
 };
 
 /**
@@ -452,7 +461,7 @@ function partMet(part: string, whole: string): boolean {
 /**
  * Formats workspace-file verification failures into a Chinese bounce verdict for `deliver_task`.
  * Keeps the legacy phrasing for missing/empty-only failures, and adds per-file actionable repair
- * steps when structured files (`.csv`/`.json`/`.xlsx`/`.docx`/`.pptx`) fail integrity checks.
+ * steps when Office files (`.xlsx`/`.docx`/`.pptx`) fail integrity checks.
  */
 export function formatWorkspaceFileFailures(failures: readonly FileFailure[]): {
   reason: string;
@@ -508,7 +517,10 @@ export function createEvidenceGate(
   database: Database,
   options: {
     fileProbe?: FileProbe;
-    fileReader?: FileContentReader;
+    /** Reads a workspace file for the format check and the recompute (`file-evidence.ts`). */
+    fileReader?: FileReader;
+    /** Reads an Office file (.xlsx/.docx/.pptx) whole for the structure check (`file-integrity.ts`). */
+    contentReader?: FileContentReader;
     appProbe?: AppProbe;
   } = {},
 ): EvidenceGate & RunFiles & CardHistory {
@@ -752,6 +764,9 @@ export function createEvidenceGate(
         const links: { url: string; title: string }[] = [];
         const notes: string[] = [];
         const workspaceFiles: string[] = [];
+        /** The files a declared summary is recomputed from: checked for being there, not handed in. */
+        const sources: string[] = [];
+        const summaries: { path: string; spec: RecomputeSpec }[] = [];
         const apps: { port: number; path: string; title: string }[] = [];
 
         const wantedAttachments = items
@@ -865,6 +880,20 @@ export function createEvidenceGate(
                   missing: [name],
                 };
               workspaceFiles.push(path);
+              if (item.recompute) {
+                const source = workspaceFilePathOf(item.recompute.source);
+                if (!source)
+                  return {
+                    ok: false,
+                    reason: `recompute 的来源「${refusedPathText(item.recompute.source)}」不是工作区内的相对路径，核算不了。写来源文件在工作区里的相对路径。`,
+                    missing: [name],
+                  };
+                sources.push(source);
+                summaries.push({
+                  path,
+                  spec: { ...item.recompute, source },
+                });
+              }
               break;
             }
             case "app": {
@@ -911,9 +940,9 @@ export function createEvidenceGate(
           const { failures, unverified } = await verifyWorkspaceFiles({
             tenantId: input.tenantId,
             agentId: input.agentId,
-            paths: [...new Set(workspaceFiles)],
+            paths: [...new Set([...workspaceFiles, ...sources])],
             probe: options.fileProbe,
-            reader: options.fileReader,
+            reader: options.contentReader,
           });
           if (failures.length > 0) {
             return {
@@ -923,6 +952,33 @@ export function createEvidenceGate(
           }
           unverifiedFiles = unverified;
         }
+
+        /*
+         * What the files say (spec 2026-12-11-delivery-file-checks): a CSV / JSON in the wrong shape is
+         * refused here; a declared summary's recompute is only written down, and `deliver_task`
+         * decides whether a mismatch bounces. A file the server could not read is never refused.
+         */
+        let fileChecks: FileCheck[] = [];
+        if (input.agentId && (options.fileReader || summaries.length > 0)) {
+          const checked = await checkWorkspaceFiles({
+            tenantId: input.tenantId,
+            agentId: input.agentId,
+            files: workspaceFiles,
+            summaries,
+            skip: new Set(unverifiedFiles),
+            reader: options.fileReader,
+          });
+          if (checked.refusal)
+            return {
+              ok: false,
+              reason: `${checked.refusal.reason}。改好再交。`,
+              missing: [checked.refusal.path],
+            };
+          fileChecks = checked.fileChecks;
+        }
+        unverifiedFiles = unverifiedFiles.filter((path) =>
+          workspaceFiles.includes(path),
+        );
 
         const unverifiedApps: number[] = [];
         if (options.appProbe && input.agentId) {
@@ -980,6 +1036,7 @@ export function createEvidenceGate(
         if (workspaceFiles.length)
           ref.workspaceFiles = [...new Set(workspaceFiles)];
         if (unverifiedFiles.length) ref.unverifiedFiles = unverifiedFiles;
+        if (fileChecks.length) ref.fileChecks = fileChecks;
         if (apps.length) ref.apps = apps;
         if (unverifiedApps.length) ref.unverifiedApps = unverifiedApps;
         if (diffs.length) ref.diffs = diffs;

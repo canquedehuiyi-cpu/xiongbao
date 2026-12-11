@@ -1,5 +1,6 @@
 import type { BuiltInAgentClassicConfig } from "@copilotkit/runtime/v2";
 import { MODEL_TOOL_LIMIT } from "@xiongbao/shared/model-tool-limit";
+import { isEphemeralNotice } from "@xiongbao/shared/run-notices";
 import {
   SEARCH_TOOLS,
   TOOLS_FOUND_LINE,
@@ -694,6 +695,50 @@ function foundNames(output: unknown): string[] {
   return toolsFound(resultText(output));
 }
 
+type SeenTool = { name: string; first: number; last: number };
+
+function seenBySearch(
+  prompt: Prompt,
+  waiting: ReadonlySet<string>,
+): SeenTool[] {
+  const seen = new Map<string, { first: number; last: number }>();
+  // Where the window opens: the person's message FOUND_TURNS turns back, or the start.
+  // Transient per-step notices appended as `role: "user"` by `answersOnLastStep` are never
+  // persisted as user turns; skipping them avoids shifting the window on a single notice step and
+  // bouncing older found tools out and back in across consecutive requests.
+  const asked = prompt.flatMap((message, index) =>
+    message.role === "user" && !isEphemeralNotice(message) ? [index] : [],
+  );
+  const opens = asked[asked.length - FOUND_TURNS] ?? 0;
+  let position = 0;
+  const record = (name: string) => {
+    const existing = seen.get(name);
+    if (existing) existing.last = position;
+    else seen.set(name, { first: seen.size, last: position });
+  };
+  for (const message of prompt.slice(opens)) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content as PromptPart[]) {
+      // One tick per prompt part preserves search_tools' own relevance rank when capacity cuts
+      // through a single result batch (via the `a.first - b.first` tie-breaker below).
+      position += 1;
+      if (part.type === "tool-call") {
+        if (part.toolName && waiting.has(part.toolName)) record(part.toolName);
+      } else if (
+        part.type === "tool-result" &&
+        part.toolName === SEARCH_TOOLS
+      ) {
+        for (const name of foundNames(part.output))
+          if (waiting.has(name)) record(name);
+      }
+    }
+  }
+  return [...seen]
+    .map(([name, span]) => ({ name, ...span }))
+    .sort((a, b) => b.last - a.last || a.first - b.first)
+    .slice(0, FOUND_LIMIT);
+}
+
 /**
  * The waiting tools this conversation found or called lately, most recent first.
  *
@@ -706,40 +751,17 @@ export function loadedBySearch(
   prompt: Prompt,
   waiting: ReadonlySet<string>,
 ): string[] {
-  const seen = new Map<string, number>();
-  // Where the window opens: the person's message FOUND_TURNS turns back, or the start.
-  const asked = prompt.flatMap((message, index) =>
-    message.role === "user" ? [index] : [],
-  );
-  const opens = asked[asked.length - FOUND_TURNS] ?? 0;
-  let position = 0;
-  for (const message of prompt.slice(opens)) {
-    if (!Array.isArray(message.content)) continue;
-    for (const part of message.content as PromptPart[]) {
-      position += 1;
-      if (part.type === "tool-call") {
-        if (part.toolName && waiting.has(part.toolName))
-          seen.set(part.toolName, position);
-      } else if (
-        part.type === "tool-result" &&
-        part.toolName === SEARCH_TOOLS
-      ) {
-        for (const name of foundNames(part.output))
-          if (waiting.has(name)) seen.set(name, position);
-      }
-    }
-  }
-  return [...seen]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, FOUND_LIMIT)
-    .map(([name]) => name);
+  return seenBySearch(prompt, waiting).map((entry) => entry.name);
 }
 
 /**
- * The tools one model step is sent: everything that does not wait, then what has been found.
+ * The tools one model step is sent: everything that does not wait (frozen in its original front
+ * prefix), followed by what has been found in append-only first-seen order within the active
+ * window so searching or re-calling a deferred tool does not shift earlier tool definitions and
+ * invalidate provider KV-Cache prefixes.
  *
- * Found tools fill only the room left under {@link MODEL_TOOL_LIMIT}, newest first. Order is kept as
- * the runtime built it.
+ * When more deferred tools were seen than fit under {@link MODEL_TOOL_LIMIT}, the most recently
+ * seen ones (from tools actually present in `tools`) are kept, then ordered by first appearance.
  *
  * `relaxed` sends the found tools as not strict. On OpenAI's Responses API a function tool is strict
  * unless told otherwise, and the compiled size of every strict schema in one request is capped: a
@@ -753,20 +775,27 @@ export function toolsForStep(
   relaxed = false,
 ): ModelTool[] | undefined {
   if (!tools || waiting.size === 0) return tools ? [...tools] : tools;
-  const waits = (tool: ModelTool) =>
-    tool.type === "function" && waiting.has(tool.name);
-  const room = Math.max(
-    0,
-    MODEL_TOOL_LIMIT - tools.filter((tool) => !waits(tool)).length,
-  );
-  const found = new Set(loadedBySearch(prompt, waiting).slice(0, room));
-  return tools
-    .filter((tool) => !waits(tool) || found.has(tool.name))
-    .map((tool) =>
-      relaxed && waits(tool) && tool.type === "function"
+  const front: ModelTool[] = [];
+  const waitingByName = new Map<string, ModelTool>();
+  for (const tool of tools) {
+    if (tool.type === "function" && waiting.has(tool.name)) {
+      if (!waitingByName.has(tool.name)) waitingByName.set(tool.name, tool);
+    } else {
+      front.push(tool);
+    }
+  }
+  const room = Math.max(0, MODEL_TOOL_LIMIT - front.length);
+  const appended = seenBySearch(prompt, waiting)
+    .filter((entry) => waitingByName.has(entry.name))
+    .slice(0, room)
+    .sort((a, b) => a.first - b.first)
+    .map((entry) => {
+      const tool = waitingByName.get(entry.name) as ModelTool;
+      return relaxed && tool.type === "function"
         ? { ...tool, strict: false }
-        : tool,
-    );
+        : tool;
+    });
+  return [...front, ...appended];
 }
 
 /**

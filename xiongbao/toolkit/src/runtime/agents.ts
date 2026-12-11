@@ -53,7 +53,12 @@ import {
   startRun,
 } from "./last-step";
 import { reasoningByToolCall } from "./replayed-reasoning";
-import { FOLD_BUDGET_ENV, foldBudgetFrom } from "./turn-folding";
+import {
+  FOLD_BUDGET_ENV,
+  FOLD_REGROW_ENV,
+  foldBudgetFrom,
+  foldRegrowFrom,
+} from "./turn-folding";
 
 /**
  * The agents XiongBao runs its Bots as: a built-in Bot that will not send a broken
@@ -187,6 +192,11 @@ export type BuiltInAgentHooks = {
    * 不写就读环境变量 `XIONGBAO_TURN_FOLD_BUDGET_TOKENS`，再没有用默认值；0 关掉。
    */
   foldBudgetTokens?: number;
+  /**
+   * 绝对预算生效时的回涨比例（正数，`turn-folding.ts` 的 `FOLD_REGROW_OF_BUDGET`）。
+   * 不写就读环境变量 `XIONGBAO_TURN_FOLD_REGROW_OF_BUDGET`，再没有用默认值。
+   */
+  foldRegrowOfBudget?: number;
 };
 
 /**
@@ -364,9 +374,11 @@ export class BuiltInAgentWithSaneHistory extends BuiltInAgent {
         ...(hooks.wrapUp === true ? { wrapUp: true } : {}),
       },
     );
-    // 绝对预算：这一次运行的设置优先，其次是部署的环境变量，都没有就用默认值。
+    // 绝对预算及回涨比例：这一次运行的设置优先，其次是部署的环境变量，都没有就用默认值。
     const foldBudget =
       hooks.foldBudgetTokens ?? foldBudgetFrom(process.env[FOLD_BUDGET_ENV]);
+    const foldRegrowOfBudget =
+      hooks.foldRegrowOfBudget ?? foldRegrowFrom(process.env[FOLD_REGROW_ENV]);
     super(
       toolsWithin(
         /*
@@ -385,6 +397,9 @@ export class BuiltInAgentWithSaneHistory extends BuiltInAgent {
                   ? { windowFor: hooks.contextWindowFor }
                   : {}),
                 ...(foldBudget === undefined ? {} : { budget: foldBudget }),
+                ...(foldRegrowOfBudget === undefined
+                  ? {}
+                  : { regrowOfBudget: foldRegrowOfBudget }),
               }),
           steps,
         ),

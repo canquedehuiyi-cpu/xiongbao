@@ -190,6 +190,19 @@ export type DeliverableRef = {
     result: "passed" | "mismatch" | "unverified";
     why?: string;
   }[];
+  /**
+   * What the server found reading the hand-in's workspace files (`tasks/file-format-check.ts`,
+   * `tasks/recompute-check.ts`): a `format` line is only kept when there is something to say (a hint,
+   * or the file could not be read); a `recompute` line is each declared summary, passed (the card's
+   * 「已核算」), not matching its source (「核算不一致」, accepted only after two bounces), or not
+   * checked, with why. Absent when there was nothing to say.
+   */
+  fileChecks?: {
+    path: string;
+    check: "format" | "recompute";
+    result: "passed" | "mismatch" | "unverified";
+    why?: string;
+  }[];
 };
 
 /**

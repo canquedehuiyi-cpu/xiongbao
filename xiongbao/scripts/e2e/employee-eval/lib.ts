@@ -76,7 +76,8 @@ export const isRepeatTask = (
 ): task is (typeof REPEAT_TASKS)[number] =>
   (REPEAT_TASKS as readonly string[]).includes(task);
 /**
- * 交付题组：七种交付物（演示文稿、文档、表格、网页、本机程序、图片、视频）各一道，看员工交出来的东西能不能直接用。
+ * 交付题组：七种交付物（演示文稿、文档、表格、网页、本机程序、图片、视频）各一道，加一道订单汇总表（草稿有错，
+ * 要从明细重算并写清核算口径），看员工交出来的东西能不能直接用。
  * 不在 `all` 也不在 `hard` 里，只能点名跑（`EVAL_TASKS=deliverables` 或题名）；夹具在 `fixtures/deliverables/<题名>/`。
  */
 export const DELIVERABLES_SUITE = [
@@ -87,6 +88,7 @@ export const DELIVERABLES_SUITE = [
   "deliv-app",
   "deliv-image",
   "deliv-video",
+  "deliv-csv",
 ] as const;
 export const isDeliverableTask = (
   task: string,
@@ -157,6 +159,7 @@ export const TASK_TITLES: Record<TaskName, string> = {
   "deliv-app": "交付：本机运行的程序",
   "deliv-image": "交付：图片",
   "deliv-video": "交付：视频",
+  "deliv-csv": "交付：订单汇总表",
 };
 
 /** 交给员工的题面里这道题叫什么：有坑的那道用一个平平的名字，不提「坑」「重复」。 */

@@ -34,6 +34,7 @@ import {
   physicalBounceNote,
   physicalBounceReason,
   physicalGateOn,
+  RECOMPUTE_HINT,
   uncheckedPhysical,
 } from "./physical-gate";
 import type { TaskProjector, TriggerSource } from "./projector";
@@ -43,6 +44,8 @@ import {
   cardRoundRuns,
   claimBounce,
   deliveryRerunOn,
+  RECOMPUTE_BOUNCE_KEY,
+  RECOMPUTE_BOUNCES_BEFORE_ACCEPT,
   RERUN_BOUNCE_KEY,
   RERUN_BOUNCES_BEFORE_ACCEPT,
   type RerunDeps,
@@ -169,6 +172,18 @@ const acceptSchema = z.object({
   criteria: z.string().trim().min(1, "criteria 不能为空").max(1000),
 });
 const DELIVER_ITEM_MAX = 500;
+/**
+ * workspace_file 上的汇总口径（`recompute-check.ts`）。只管形状；列数上限在 `deliverSchema` 里按中文报。
+ */
+const recomputeSchema = z.object({
+  source: z.string().max(4000),
+  where: z
+    .record(z.string(), z.union([z.string(), z.array(z.string())]))
+    .optional(),
+  group_by: z.array(z.string()).default([]),
+  sum: z.array(z.string()).default([]),
+  count_as: z.string().optional(),
+});
 const deliverBase = z.object({
   items: z
     .array(
@@ -178,6 +193,11 @@ const deliverBase = z.object({
         title: z.string().optional(),
         port: z.number().optional(),
         path: z.string().optional(),
+        /*
+         * 不展开结构：这个 schema 每轮都发给模型，展开要多带几百字（`tests/prompt-budget.test.ts`）。
+         * 形状由 `deliverSchema` 按 `recomputeSchema` 查，写法在接活回执的 summaryNote 里给。
+         */
+        recompute: z.unknown().optional(),
       }),
     )
     .max(30)
@@ -204,32 +224,73 @@ function overLong(
     });
 }
 const CHECKS_MAX = 20;
+const RECOMPUTE_GROUPS_MAX = 3;
+const RECOMPUTE_SUMS_MAX = 5;
+const RECOMPUTE_WHERE_MAX = 5;
 const TITLE_MAX = 200;
-const deliverSchema = deliverBase.superRefine((value, ctx) => {
-  const refuse = (message: string) => ctx.addIssue({ code: "custom", message });
-  if (value.rerun.length > RERUN_MAX)
-    refuse(
-      `rerun 写了 ${value.rerun.length} 条，最多 ${RERUN_MAX} 条：只留最能证明结果的几条。`,
+const RECOMPUTE_SHAPE =
+  "source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名";
+const deliverSchema = deliverBase
+  .superRefine((value, ctx) => {
+    const refuse = (message: string) =>
+      ctx.addIssue({ code: "custom", message });
+    if (value.rerun.length > RERUN_MAX)
+      refuse(
+        `rerun 写了 ${value.rerun.length} 条，最多 ${RERUN_MAX} 条：只留最能证明结果的几条。`,
+      );
+    if (value.checks.length > CHECKS_MAX)
+      refuse(
+        `checks 写了 ${value.checks.length} 条，最多 ${CHECKS_MAX} 条：合并相近的几条。`,
+      );
+    const long = value.items.findIndex(
+      (entry) => (entry.title?.length ?? 0) > TITLE_MAX,
     );
-  if (value.checks.length > CHECKS_MAX)
-    refuse(
-      `checks 写了 ${value.checks.length} 条，最多 ${CHECKS_MAX} 条：合并相近的几条。`,
+    if (long >= 0)
+      refuse(
+        `第 ${long + 1} 个交付物的 title 有 ${value.items[long]?.title?.length} 字，超过 ${TITLE_MAX} 字：写成一句短名称。`,
+      );
+    overLong(
+      value.rerun,
+      "rerun",
+      "rerun 只写直接调用的核对命令（如「bun test 路径」）；长的核对逻辑复跑不了，改在 checks 写「无法复跑：原因」。",
+      ctx,
     );
-  const long = value.items.findIndex(
-    (entry) => (entry.title?.length ?? 0) > TITLE_MAX,
-  );
-  if (long >= 0)
-    refuse(
-      `第 ${long + 1} 个交付物的 title 有 ${value.items[long]?.title?.length} 字，超过 ${TITLE_MAX} 字：写成一句短名称。`,
-    );
-  overLong(
-    value.rerun,
-    "rerun",
-    "rerun 只写直接调用的核对命令（如「bun test 路径」）；长的核对逻辑复跑不了，改在 checks 写「无法复跑：原因」。",
-    ctx,
-  );
-  overLong(value.checks, "checks", "拆成几条短的，每条一件事。", ctx);
-});
+    overLong(value.checks, "checks", "拆成几条短的，每条一件事。", ctx);
+    value.items.forEach((entry, index) => {
+      if (entry.recompute === undefined) return;
+      const at = `第 ${index + 1} 个交付物的 recompute`;
+      const shaped = recomputeSchema.safeParse(entry.recompute);
+      if (!shaped.success) {
+        refuse(`${at} 写法不对：${RECOMPUTE_SHAPE}。`);
+        return;
+      }
+      const summary = shaped.data;
+      if (!summary.source.trim()) refuse(`${at}.source 要写来源文件的路径。`);
+      if (summary.group_by.length > RECOMPUTE_GROUPS_MAX)
+        refuse(
+          `${at}.group_by 写了 ${summary.group_by.length} 列，最多 ${RECOMPUTE_GROUPS_MAX} 列。`,
+        );
+      if (summary.sum.length === 0)
+        refuse(`${at}.sum 至少写 1 列，要核对的金额列。`);
+      if (summary.sum.length > RECOMPUTE_SUMS_MAX)
+        refuse(
+          `${at}.sum 写了 ${summary.sum.length} 列，最多 ${RECOMPUTE_SUMS_MAX} 列。`,
+        );
+      const conditions = Object.keys(summary.where ?? {}).length;
+      if (conditions > RECOMPUTE_WHERE_MAX)
+        refuse(
+          `${at}.where 写了 ${conditions} 个条件，最多 ${RECOMPUTE_WHERE_MAX} 个。`,
+        );
+    });
+  })
+  .transform((value) => ({
+    ...value,
+    items: value.items.map(({ recompute, ...entry }) =>
+      recompute === undefined
+        ? entry
+        : { ...entry, recompute: recomputeSchema.parse(recompute) },
+    ),
+  }));
 const extensionSchema = z.object({
   due_at: z.string().trim().min(1).max(100),
   reason: z.string().trim().min(1, "reason 不能为空").max(500),
@@ -282,6 +343,11 @@ export function deliveryTools(options: {
    * 由服务器执行、规则放不放行、真去执行。没有时声明的命令都记「未复核」，不挡回。
    */
   rerun?: RerunDeps;
+  /**
+   * 这张卡因汇总表核算对不上挡回过几次（`rerunBouncesOf` 带 {@link RECOMPUTE_BOUNCE_KEY}）。没有时核算不一致
+   * 也不挡回，直接记「核算不一致」：数不了次数就不能保证不会无限挡回。
+   */
+  recomputeBounces?: (tenantId: string, taskId: string) => Promise<number>;
 }): GrantedTool[] {
   const { delivery, gate, board, ownerUserId: tenantId, agentId } = options;
   const now = options.now ?? (() => new Date());
@@ -405,7 +471,10 @@ export function deliveryTools(options: {
     runId: string,
     taskId: string,
     reason: string,
-    key: typeof CLAIM_BOUNCE_KEY | typeof RERUN_BOUNCE_KEY,
+    key:
+      | typeof CLAIM_BOUNCE_KEY
+      | typeof RERUN_BOUNCE_KEY
+      | typeof RECOMPUTE_BOUNCE_KEY,
   ): Promise<string> {
     const bouncedLine = randomUUID();
     await delivery.bounced(tenantId, taskId, {
@@ -427,7 +496,9 @@ export function deliveryTools(options: {
       note:
         key === CLAIM_BOUNCE_KEY
           ? "没交上：卡片没动。在 rerun 里写上能复跑的核对命令，或在 checks 里写明无法复跑的原因，再调用 deliver_task。"
-          : "没交上：卡片没动。查清复跑对不上的原因、修好后再调用 deliver_task。",
+          : key === RECOMPUTE_BOUNCE_KEY
+            ? "没交上：卡片没动。用代码从来源数据重算，改好表或改对 recompute 口径后再调用 deliver_task。"
+            : "没交上：卡片没动。查清复跑对不上的原因、修好后再调用 deliver_task。",
     });
   }
 
@@ -511,6 +582,8 @@ export function deliveryTools(options: {
                   "交付时在交付物标题或自查里逐条写到这些必需项的原词。",
               }
             : {}),
+          // 汇总表的 recompute 写法只在这里给一次，不放进每轮都发的 deliver_task 说明里（提示词体积）。
+          summaryNote: RECOMPUTE_HINT,
           note: dueAt
             ? `已接下，预计 ${localTime(dueAt, timeZone)} 交。做完用 deliver_task 交付物和自查；交不了就用 request_extension。`
             : due && due.at === null
@@ -523,7 +596,8 @@ export function deliveryTools(options: {
       DELIVER_TASK,
       "交付（规约第 2 条）：做完接下的活时调用。items 列出交付物：attachment（这个对话里的附件 id）、component（这件活里画过的组件，ref 写组件名或它那次调用的 id）、link（http(s) 地址）、workspace_file（写在你自己工作区里的文件，ref 写工作区内的相对路径，如 reports/对比.xlsx，任务卡会把它念成一行产物）、app（运行中的程序：port、path 默认 /、title，ref 可省；服务器会请求一次首页）、note（只有文字结论时，ref 写结论）；title 写清是什么。checks 写你怎么查过的，每条一句、不超过 500 字。验收标准写了「必需：…」时，每个必需项都要在 title 或 checks 里提到。服务器会核对，不过会被挡回并告诉你缺什么；补齐再交。交了以后等对方验收，没被验收前不要说「做完了」。" +
         FILE_DELIVERY_HINT +
-        `rerun 最多 ${RERUN_MAX} 条、每条不超过 500 字，只写直接调用的核对命令；原样写你这张卡里跑过、能证明结果的核对命令（测试、校验脚本、统计数），服务器会在你的电脑上再跑一次核对；没有能复跑的，在 checks 里写一条『无法复跑：原因』。`,
+        `rerun 最多 ${RERUN_MAX} 条、每条不超过 500 字，只写直接调用的核对命令；原样写你这张卡里跑过、能证明结果的核对命令（测试、校验脚本、统计数），服务器会在你的电脑上再跑一次核对；没有能复跑的，在 checks 里写一条『无法复跑：原因』。` +
+        RECOMPUTE_HINT,
       deliverSchema,
       async (value, execution) => {
         // An app item has no ref of its own: its port and path say what it is.
@@ -699,6 +773,29 @@ export function deliveryTools(options: {
             reruns = checked.outcomes;
           }
         }
+        /*
+         * 汇总表核算（`recompute-check.ts`）：证据门从来源文件重算出的结论在 `fileChecks` 里。对不上的挡回；
+         * 同一张卡因此挡回满 2 次后第 3 次照收，记「核算不一致」。数不了挡回次数时不挡回。
+         */
+        const recomputeMismatches = (verdict.ref.fileChecks ?? []).filter(
+          (line) => line.check === "recompute" && line.result === "mismatch",
+        );
+        if (
+          recomputeMismatches.length > 0 &&
+          options.recomputeBounces &&
+          (await options.recomputeBounces(tenantId, card.id)) <
+            RECOMPUTE_BOUNCES_BEFORE_ACCEPT
+        )
+          return await rerunBounce(
+            run.runId,
+            card.id,
+            `汇总表核算对不上：\n\n${recomputeMismatches
+              .map((line) => `${line.path}：${line.why ?? ""}`)
+              .join(
+                "\n\n",
+              )}\n\n用代码从来源数据重算、改好表或改对 recompute 口径后再交。`,
+            RECOMPUTE_BOUNCE_KEY,
+          );
         const deliverable = reruns?.length
           ? { ...verdict.ref, reruns }
           : verdict.ref;
