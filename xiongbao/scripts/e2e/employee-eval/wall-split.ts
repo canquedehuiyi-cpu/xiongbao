@@ -93,40 +93,216 @@ export function modelSpans(rows: readonly CallRow[]): Span[] | undefined {
 
 type Event = Record<string, unknown> & { type?: string };
 
+type ToolSlot = {
+  name?: string;
+  start?: number;
+  chunk?: number;
+  end?: number;
+  execStart?: number;
+  result?: number;
+};
+
+type CollectedToolCall = {
+  name: string;
+  start: number;
+  end: number;
+  execStart: number | undefined;
+  result: number;
+  exact: boolean;
+};
+
+/** 读出事件里记录的工具名（若存在且非空）。 */
+function toolNameOf(event: Event): string | undefined {
+  return typeof event.toolCallName === "string" && event.toolCallName.trim()
+    ? event.toolCallName.trim()
+    : undefined;
+}
+
+/** 读出 `TOOL_CALL_RESULT.metadata.executionStartedAt`（工具实际开始执行时刻，不含排队等待）。 */
+function executionStartedAtOf(event: Event): number | undefined {
+  const { metadata } = event;
+  if (
+    typeof metadata !== "object" ||
+    metadata === null ||
+    Array.isArray(metadata)
+  ) {
+    return undefined;
+  }
+  return stampMs((metadata as Record<string, unknown>).executionStartedAt);
+}
+
 /**
- * 工具调用的执行区间，从运行事件读。每个调用要有「开始执行」（`TOOL_CALL_END`，没有就用 `TOOL_CALL_START`）和
- * `TOOL_CALL_RESULT` 两个时间戳；任何一个调用缺了，整题返回 undefined。没有工具调用是空数组（工具时间 0）。
+ * 顺序配对运行事件里的工具调用。
+ *
+ * 收到 `TOOL_CALL_RESULT` 即结单并移出活动表，这样跨回合/跨运行复用 `call_0` 这类 id 时不会覆盖前一次区间，
+ * 也不会把前一次缺失结果的开始时刻误配给后一次的结果。支持仅发 `TOOL_CALL_CHUNK` 的流（取首个分片时间戳作为
+ * 非精确起点）。任意调用缺少起点或结果时间戳时返回 undefined。
+ */
+function collectToolCalls(
+  events: readonly Event[],
+): CollectedToolCall[] | undefined {
+  const active = new Map<string, ToolSlot>();
+  const closed: ToolSlot[] = [];
+  const openFresh = (id: string): ToolSlot => {
+    const previous = active.get(id);
+    if (previous) closed.push(previous);
+    const next: ToolSlot = {};
+    active.set(id, next);
+    return next;
+  };
+  for (const event of events) {
+    const id = String(event.toolCallId ?? "");
+    if (!id) continue;
+    const at = stampMs(event.timestamp);
+    const name = toolNameOf(event);
+    if (event.type === "TOOL_CALL_START") {
+      const slot = openFresh(id);
+      if (name) slot.name = name;
+      if (at !== undefined) slot.start = at;
+    } else if (event.type === "TOOL_CALL_CHUNK") {
+      const slot = active.get(id) ?? openFresh(id);
+      if (name && !slot.name) slot.name = name;
+      if (at !== undefined && slot.chunk === undefined) slot.chunk = at;
+    } else if (event.type === "TOOL_CALL_END") {
+      const current = active.get(id);
+      const slot =
+        !current || current.end !== undefined ? openFresh(id) : current;
+      if (name && !slot.name) slot.name = name;
+      if (at !== undefined) slot.end = at;
+    } else if (event.type === "TOOL_CALL_RESULT") {
+      const execStart = executionStartedAtOf(event);
+      const current = active.get(id);
+      if (current) {
+        active.delete(id);
+        if (name && !current.name) current.name = name;
+        if (execStart !== undefined) current.execStart = execStart;
+        if (at !== undefined) current.result = at;
+        closed.push(current);
+      } else {
+        closed.push({
+          ...(name ? { name } : {}),
+          ...(execStart !== undefined ? { execStart } : {}),
+          ...(at !== undefined ? { result: at } : {}),
+        });
+      }
+    }
+  }
+  for (const dangling of active.values()) closed.push(dangling);
+  const collected: CollectedToolCall[] = [];
+  for (const call of closed) {
+    const start = call.end ?? call.start ?? call.chunk;
+    if (start === undefined || call.result === undefined) return undefined;
+    collected.push({
+      name: call.name ?? "(unknown)",
+      start,
+      end: Math.max(start, call.result),
+      execStart: call.execStart,
+      result: call.result,
+      exact: call.end !== undefined,
+    });
+  }
+  return collected;
+}
+
+/**
+ * 工具调用的执行区间，从运行事件读。每个调用要有「开始执行」（`TOOL_CALL_END`，没有就退回 `TOOL_CALL_START`
+ * 或首个 `TOOL_CALL_CHUNK`）和 `TOOL_CALL_RESULT` 两个时间戳；任何一个调用缺了，整题返回 undefined。
+ * 没有工具调用是空数组（工具时间 0）。
  * `exact`：每个调用都是用 `TOOL_CALL_END` 量的（区间不含模型流出参数的那段）。
  */
 export function toolSpans(
   events: readonly Event[],
 ): { spans: Span[]; exact: boolean } | undefined {
-  const calls = new Map<
-    string,
-    { start?: number; end?: number; result?: number }
-  >();
-  for (const event of events) {
-    const id = String(event.toolCallId ?? "");
-    if (!id) continue;
-    const at = stampMs(event.timestamp);
-    const slot = (key: "start" | "end" | "result") =>
-      calls.set(id, {
-        ...(calls.get(id) ?? {}),
-        ...(at === undefined ? {} : { [key]: at }),
-      });
-    if (event.type === "TOOL_CALL_START") slot("start");
-    else if (event.type === "TOOL_CALL_END") slot("end");
-    else if (event.type === "TOOL_CALL_RESULT") slot("result");
+  const calls = collectToolCalls(events);
+  if (!calls) return undefined;
+  return {
+    spans: calls.map(({ start, end }) => ({ start, end })),
+    exact: calls.every((call) => call.exact),
+  };
+}
+
+export type ToolDurationSummary = {
+  name: string;
+  calls: number;
+  /** 该工具各次调用实际执行耗时之和（毫秒，优先使用 `metadata.executionStartedAt` 排除排队等待；并行调用不去重）。 */
+  totalMs: number;
+};
+
+/** 任一缺少 `executionStartedAt` 的非空区间与另一非空区间严格重叠时，无法区分并发执行与串行排队。 */
+function hasAmbiguousQueueOverlap(
+  windows: readonly { start: number; end: number; hasExecStart: boolean }[],
+): boolean {
+  const nonEmpty = windows
+    .filter((window) => window.end > window.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  let maxEnd = Number.NEGATIVE_INFINITY;
+  let maxUnstampedEnd = Number.NEGATIVE_INFINITY;
+  for (const window of nonEmpty) {
+    if (
+      window.start < maxUnstampedEnd ||
+      (!window.hasExecStart && window.start < maxEnd)
+    ) {
+      return true;
+    }
+    if (window.end > maxEnd) maxEnd = window.end;
+    if (!window.hasExecStart && window.end > maxUnstampedEnd) {
+      maxUnstampedEnd = window.end;
+    }
   }
-  const spans: Span[] = [];
-  let exact = true;
-  for (const call of calls.values()) {
-    const start = call.end ?? call.start;
-    if (start === undefined || call.result === undefined) return undefined;
-    if (call.end === undefined) exact = false;
-    spans.push({ start, end: Math.max(start, call.result) });
+  return false;
+}
+
+/**
+ * 按工具名汇总累计实际执行耗时（降序，同耗时按名称升序）。
+ * 优先取 `TOOL_CALL_RESULT.metadata.executionStartedAt` 到 `timestamp` 的区间，避免同一步串行执行时把前序工具的
+ * 耗时算进后续排队工具里；若任一调用缺可靠时间戳，或存在缺少 `executionStartedAt` 且区间严格重叠的调用（无法
+ * 排除排队等待），返回 undefined。
+ */
+export function toolDurationsByName(
+  events: readonly Event[],
+): ToolDurationSummary[] | undefined {
+  const calls = collectToolCalls(events);
+  if (!calls) return undefined;
+  const windows = calls.map((call) => {
+    const start = call.execStart ?? call.start;
+    return {
+      name: call.name,
+      start,
+      end: Math.max(start, call.result),
+      hasExecStart: call.execStart !== undefined,
+    };
+  });
+  if (hasAmbiguousQueueOverlap(windows)) return undefined;
+  const totals = new Map<string, ToolDurationSummary>();
+  for (const window of windows) {
+    const entry = totals.get(window.name) ?? {
+      name: window.name,
+      calls: 0,
+      totalMs: 0,
+    };
+    entry.calls += 1;
+    entry.totalMs += window.end - window.start;
+    totals.set(window.name, entry);
   }
-  return { spans, exact };
+  return [...totals.values()].sort(
+    (a, b) => b.totalMs - a.totalMs || a.name.localeCompare(b.name),
+  );
+}
+
+/** 日志里的慢工具 Top N 摘要行；没有工具调用或拿不到时间戳时返回 undefined。 */
+export function topToolsLine(
+  durations: readonly ToolDurationSummary[] | undefined,
+  limit = 3,
+): string | undefined {
+  if (!durations || durations.length === 0 || limit <= 0) return undefined;
+  const shown = durations
+    .slice(0, limit)
+    .map(
+      (entry) =>
+        `${entry.name} ${secondsText(entry.totalMs)}（${entry.calls} 次）`,
+    )
+    .join("、");
+  return `工具耗时 Top ${Math.min(limit, durations.length)}（累计）：${shown}`;
 }
 
 /**
