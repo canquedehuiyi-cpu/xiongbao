@@ -422,7 +422,14 @@ export function approvalDetails(
  * nothing a person approves.
  */
 export type ApprovalContent =
-  | { kind: "command"; command: string; where?: string; timeout?: string }
+  | {
+      kind: "command";
+      command: string;
+      where?: string;
+      /** A folder command's access: read-only unless it asked to write (`writable`). */
+      access?: string;
+      timeout?: string;
+    }
   | { kind: "fields"; fields: { label: string; value: string }[] };
 
 const COMMAND_TOOLS = new Set(["computer_run_command", "host/run_command"]);
@@ -455,7 +462,12 @@ export function approvalContent(action: {
        * computer, on the person's paired computer, or in their current project's folder, and its
        * approval (scope "workspace") does not say which: no place beats a wrong one.
        */
-      ...(folder ? { where: folderPlace(action.target) } : {}),
+      ...(folder
+        ? {
+            where: folderPlace(action.target),
+            access: args.writable === true ? "可以修改文件夹里的文件" : "只读",
+          }
+        : {}),
       ...(timeout ? { timeout } : {}),
     };
   }

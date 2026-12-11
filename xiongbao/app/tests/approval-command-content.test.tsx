@@ -10,6 +10,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { cleanup, render, waitFor } from "@testing-library/react";
+import { approvalContent } from "@xiongbao/shared/tool-name";
 import { ApprovalDetail } from "@/components/approvals/approval-detail";
 import { ApprovalInbox } from "@/components/approvals/inbox";
 import { InlineApproval } from "@/components/approvals/inline-approval";
@@ -233,6 +234,32 @@ test("a command in a folder on the person's computer names the folder and the su
   // The grant's ids and who asked are handles, not something to approve.
   expect(block.textContent).not.toContain("host-grant-1");
   expect(block.textContent).not.toContain("actorId");
+  // Asked without write access: the person sees it is read-only.
+  expect(block.textContent).toContain("只读");
+});
+
+test("a folder command that asks to write says so before anyone decides", () => {
+  const writable = approvalContent({
+    ...onHostFolder.action,
+    args: {
+      ...(onHostFolder.action.args as Record<string, unknown>),
+      writable: true,
+    },
+  });
+  expect(writable).toMatchObject({
+    kind: "command",
+    access: "可以修改文件夹里的文件",
+  });
+  const readOnly = approvalContent(onHostFolder.action);
+  expect(readOnly).toMatchObject({ kind: "command", access: "只读" });
+  // A command on the Bot's own computer has no such mode.
+  expect(
+    approvalContent({
+      toolRef: "computer_run_command",
+      scope: "workspace",
+      args: { command: "ls" },
+    }),
+  ).not.toHaveProperty("access");
 });
 
 test("another action's details are there to open, not spread over the card", async () => {
