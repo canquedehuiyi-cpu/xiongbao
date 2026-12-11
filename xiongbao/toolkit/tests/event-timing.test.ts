@@ -124,5 +124,94 @@ describe("tool and reasoning event timing stamps (T-06)", () => {
     expect(typeof fastTs).toBe("number");
     // Results emit in call order, yet `fast` records its earlier true settlement timestamp.
     expect((fastTs as number) < (slowTs as number)).toBe(true);
+    expect(typeof results[0]?.metadata?.executionStartedAt).toBe("number");
+    expect(typeof results[1]?.metadata?.executionStartedAt).toBe("number");
+  });
+
+  test("HeadlessToolsMiddleware records executionStartedAt excluding queue time for sequential tools", async () => {
+    let segment = 0;
+    const agent = {
+      run: () =>
+        new Observable<BaseEvent>((subscriber) => {
+          segment += 1;
+          subscriber.next({
+            type: EventType.RUN_STARTED,
+            threadId: "t1",
+            runId: "r2",
+          } as BaseEvent);
+          if (segment === 1) {
+            const endTs = Date.now();
+            for (const id of ["slow", "fast"]) {
+              subscriber.next({
+                type: EventType.TOOL_CALL_START,
+                toolCallId: id,
+                toolCallName: `${id}_tool`,
+                timestamp: endTs,
+              } as BaseEvent);
+              subscriber.next({
+                type: EventType.TOOL_CALL_END,
+                toolCallId: id,
+                timestamp: endTs,
+              } as BaseEvent);
+            }
+          }
+          subscriber.next({
+            type: EventType.RUN_FINISHED,
+            threadId: "t1",
+            runId: "r2",
+          } as BaseEvent);
+          subscriber.complete();
+        }),
+    };
+
+    const middleware = new HeadlessToolsMiddleware([
+      {
+        definition: { name: "slow_tool", description: "slow", parameters: {} },
+        execute: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return { ok: true };
+        },
+      },
+      {
+        definition: { name: "fast_tool", description: "fast", parameters: {} },
+        execute: async () => ({ ok: true }),
+      },
+    ]);
+
+    const events: BaseEvent[] = [];
+    await new Promise<void>((resolve, reject) => {
+      middleware
+        .run(
+          {
+            threadId: "t1",
+            runId: "r2",
+            state: {},
+            messages: [],
+            tools: [],
+            context: [],
+          },
+          agent as never,
+        )
+        .subscribe({
+          next: (event) => events.push(event),
+          error: reject,
+          complete: resolve,
+        });
+    });
+
+    const results = events.filter(
+      (event) => event.type === EventType.TOOL_CALL_RESULT,
+    ) as (BaseEvent & {
+      toolCallId: string;
+      metadata?: { executionStartedAt?: number };
+    })[];
+    expect(results.map((event) => event.toolCallId)).toEqual(["slow", "fast"]);
+    const slowStart = results[0]?.metadata?.executionStartedAt as number;
+    const slowEnd = results[0]?.timestamp as number;
+    const fastStart = results[1]?.metadata?.executionStartedAt as number;
+    const fastEnd = results[1]?.timestamp as number;
+    expect(slowEnd - slowStart).toBeGreaterThanOrEqual(30);
+    expect(fastStart).toBeGreaterThanOrEqual(slowEnd);
+    expect(fastEnd - fastStart).toBeLessThan(slowEnd - slowStart);
   });
 });

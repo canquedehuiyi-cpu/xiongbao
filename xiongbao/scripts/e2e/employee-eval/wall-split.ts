@@ -98,6 +98,7 @@ type ToolSlot = {
   start?: number;
   chunk?: number;
   end?: number;
+  execStart?: number;
   result?: number;
 };
 
@@ -105,6 +106,8 @@ type CollectedToolCall = {
   name: string;
   start: number;
   end: number;
+  execStart: number | undefined;
+  result: number;
   exact: boolean;
 };
 
@@ -113,6 +116,19 @@ function toolNameOf(event: Event): string | undefined {
   return typeof event.toolCallName === "string" && event.toolCallName.trim()
     ? event.toolCallName.trim()
     : undefined;
+}
+
+/** 读出 `TOOL_CALL_RESULT.metadata.executionStartedAt`（工具实际开始执行时刻，不含排队等待）。 */
+function executionStartedAtOf(event: Event): number | undefined {
+  const { metadata } = event;
+  if (
+    typeof metadata !== "object" ||
+    metadata === null ||
+    Array.isArray(metadata)
+  ) {
+    return undefined;
+  }
+  return stampMs((metadata as Record<string, unknown>).executionStartedAt);
 }
 
 /**
@@ -154,15 +170,18 @@ function collectToolCalls(
       if (name && !slot.name) slot.name = name;
       if (at !== undefined) slot.end = at;
     } else if (event.type === "TOOL_CALL_RESULT") {
+      const execStart = executionStartedAtOf(event);
       const current = active.get(id);
       if (current) {
         active.delete(id);
         if (name && !current.name) current.name = name;
+        if (execStart !== undefined) current.execStart = execStart;
         if (at !== undefined) current.result = at;
         closed.push(current);
       } else {
         closed.push({
           ...(name ? { name } : {}),
+          ...(execStart !== undefined ? { execStart } : {}),
           ...(at !== undefined ? { result: at } : {}),
         });
       }
@@ -177,6 +196,8 @@ function collectToolCalls(
       name: call.name ?? "(unknown)",
       start,
       end: Math.max(start, call.result),
+      execStart: call.execStart,
+      result: call.result,
       exact: call.end !== undefined,
     });
   }
@@ -203,26 +224,65 @@ export function toolSpans(
 export type ToolDurationSummary = {
   name: string;
   calls: number;
-  /** 该工具各次调用耗时之和（毫秒，并行调用不去重，便于排查慢工具）。 */
+  /** 该工具各次调用实际执行耗时之和（毫秒，优先使用 `metadata.executionStartedAt` 排除排队等待；并行调用不去重）。 */
   totalMs: number;
 };
 
-/** 按工具名汇总累计耗时（降序，同耗时按名称升序）；任一调用缺可靠时间戳时返回 undefined。 */
+/** 任一缺少 `executionStartedAt` 的非空区间与另一非空区间严格重叠时，无法区分并发执行与串行排队。 */
+function hasAmbiguousQueueOverlap(
+  windows: readonly { start: number; end: number; hasExecStart: boolean }[],
+): boolean {
+  const nonEmpty = windows
+    .filter((window) => window.end > window.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  let maxEnd = Number.NEGATIVE_INFINITY;
+  let maxUnstampedEnd = Number.NEGATIVE_INFINITY;
+  for (const window of nonEmpty) {
+    if (
+      window.start < maxUnstampedEnd ||
+      (!window.hasExecStart && window.start < maxEnd)
+    ) {
+      return true;
+    }
+    if (window.end > maxEnd) maxEnd = window.end;
+    if (!window.hasExecStart && window.end > maxUnstampedEnd) {
+      maxUnstampedEnd = window.end;
+    }
+  }
+  return false;
+}
+
+/**
+ * 按工具名汇总累计实际执行耗时（降序，同耗时按名称升序）。
+ * 优先取 `TOOL_CALL_RESULT.metadata.executionStartedAt` 到 `timestamp` 的区间，避免同一步串行执行时把前序工具的
+ * 耗时算进后续排队工具里；若任一调用缺可靠时间戳，或存在缺少 `executionStartedAt` 且区间严格重叠的调用（无法
+ * 排除排队等待），返回 undefined。
+ */
 export function toolDurationsByName(
   events: readonly Event[],
 ): ToolDurationSummary[] | undefined {
   const calls = collectToolCalls(events);
   if (!calls) return undefined;
-  const totals = new Map<string, ToolDurationSummary>();
-  for (const call of calls) {
-    const entry = totals.get(call.name) ?? {
+  const windows = calls.map((call) => {
+    const start = call.execStart ?? call.start;
+    return {
       name: call.name,
+      start,
+      end: Math.max(start, call.result),
+      hasExecStart: call.execStart !== undefined,
+    };
+  });
+  if (hasAmbiguousQueueOverlap(windows)) return undefined;
+  const totals = new Map<string, ToolDurationSummary>();
+  for (const window of windows) {
+    const entry = totals.get(window.name) ?? {
+      name: window.name,
       calls: 0,
       totalMs: 0,
     };
     entry.calls += 1;
-    entry.totalMs += call.end - call.start;
-    totals.set(call.name, entry);
+    entry.totalMs += window.end - window.start;
+    totals.set(window.name, entry);
   }
   return [...totals.values()].sort(
     (a, b) => b.totalMs - a.totalMs || a.name.localeCompare(b.name),

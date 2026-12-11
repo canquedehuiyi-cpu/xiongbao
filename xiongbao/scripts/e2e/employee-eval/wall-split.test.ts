@@ -249,6 +249,109 @@ test("toolDurationsByName aggregates cumulative duration per tool and topToolsLi
   ).toBeUndefined();
 });
 
+test("toolDurationsByName uses executionStartedAt to exclude queue time for sequential tools", () => {
+  const events = [
+    {
+      type: "TOOL_CALL_START",
+      toolCallId: "1",
+      toolCallName: "slow_cmd",
+      timestamp: 100,
+    },
+    { type: "TOOL_CALL_END", toolCallId: "1", timestamp: 100 },
+    {
+      type: "TOOL_CALL_START",
+      toolCallId: "2",
+      toolCallName: "fast_cmd",
+      timestamp: 100,
+    },
+    { type: "TOOL_CALL_END", toolCallId: "2", timestamp: 100 },
+    {
+      type: "TOOL_CALL_RESULT",
+      toolCallId: "1",
+      timestamp: 10_100,
+      metadata: { executionStartedAt: 100 },
+    },
+    {
+      type: "TOOL_CALL_RESULT",
+      toolCallId: "2",
+      timestamp: 10_101,
+      metadata: { executionStartedAt: 10_100 },
+    },
+  ];
+  expect(toolDurationsByName(events)).toEqual([
+    { name: "slow_cmd", calls: 1, totalMs: 10_000 },
+    { name: "fast_cmd", calls: 1, totalMs: 1 },
+  ]);
+  expect(toolSpans(events)).toEqual({
+    exact: true,
+    spans: [
+      { start: 100, end: 10_100 },
+      { start: 100, end: 10_101 },
+    ],
+  });
+});
+
+test("toolDurationsByName returns undefined when overlapping calls lack executionStartedAt", () => {
+  const ambiguous = [
+    {
+      type: "TOOL_CALL_START",
+      toolCallId: "1",
+      toolCallName: "slow_cmd",
+      timestamp: 100,
+    },
+    { type: "TOOL_CALL_END", toolCallId: "1", timestamp: 100 },
+    {
+      type: "TOOL_CALL_START",
+      toolCallId: "2",
+      toolCallName: "fast_cmd",
+      timestamp: 100,
+    },
+    { type: "TOOL_CALL_END", toolCallId: "2", timestamp: 100 },
+    { type: "TOOL_CALL_RESULT", toolCallId: "1", timestamp: 10_100 },
+    { type: "TOOL_CALL_RESULT", toolCallId: "2", timestamp: 10_101 },
+  ];
+  expect(toolDurationsByName(ambiguous)).toBeUndefined();
+  // Wall-clock union remains accurate without per-tool start stamps.
+  expect(toolSpans(ambiguous)).toEqual({
+    exact: true,
+    spans: [
+      { start: 100, end: 10_100 },
+      { start: 100, end: 10_101 },
+    ],
+  });
+  // Concurrent calls that both record executionStartedAt are counted accurately.
+  const concurrent = [
+    {
+      type: "TOOL_CALL_END",
+      toolCallId: "1",
+      toolCallName: "slow_fetch",
+      timestamp: 100,
+    },
+    {
+      type: "TOOL_CALL_END",
+      toolCallId: "2",
+      toolCallName: "fast_fetch",
+      timestamp: 100,
+    },
+    {
+      type: "TOOL_CALL_RESULT",
+      toolCallId: "1",
+      timestamp: 5100,
+      metadata: { executionStartedAt: 100 },
+    },
+    {
+      type: "TOOL_CALL_RESULT",
+      toolCallId: "2",
+      timestamp: 400,
+      metadata: { executionStartedAt: 100 },
+    },
+  ];
+  expect(toolDurationsByName(concurrent)).toEqual([
+    { name: "slow_fetch", calls: 1, totalMs: 5000 },
+    { name: "fast_fetch", calls: 1, totalMs: 300 },
+  ]);
+});
+
 test("wallSplitLine and addWallSplits", () => {
   const line = wallSplitLine(
     { modelMs: 10_000, toolMs: null, otherMs: 10_000 },

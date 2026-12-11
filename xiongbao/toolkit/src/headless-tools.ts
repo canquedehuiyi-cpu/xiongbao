@@ -211,8 +211,10 @@ export class HeadlessToolsMiddleware extends Middleware {
           if (segment === this.maxSegments)
             throw new Error(SEGMENT_LIMIT_MESSAGE);
           const results = new Map<string, string>();
+          const startedAt = new Map<string, number>();
           const finishedAt = new Map<string, number>();
           const run = async (call: ToolCall, seen: Message[]) => {
+            startedAt.set(call.id, Date.now());
             try {
               const tool = tools.get(call.function.name);
               if (!tool)
@@ -326,6 +328,7 @@ export class HeadlessToolsMiddleware extends Middleware {
             results.set(call.id, content);
             // AG-UI 1.0's TOOL_CALL_RESULT has no `error` field and validation strips one; the
             // refusal travels in `content`, and on the tool message, which keeps `error`.
+            const executionStartedAt = startedAt.get(call.id);
             subscriber.next({
               type: EventType.TOOL_CALL_RESULT,
               messageId: message.id,
@@ -333,6 +336,9 @@ export class HeadlessToolsMiddleware extends Middleware {
               role: "tool",
               content,
               timestamp: finishedAt.get(call.id) ?? Date.now(),
+              ...(executionStartedAt !== undefined
+                ? { metadata: { executionStartedAt } }
+                : {}),
             });
           }
           const interrupts =
