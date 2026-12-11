@@ -22,6 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { hardV2Files } from "./gen-hard-v2";
 import { pitfallFiles } from "./gen-pitfall";
 import { salesFixture } from "./gen-sales";
 
@@ -48,6 +49,20 @@ export const MORE_HARD_TASKS = ["refactor", "terminal", "webform"] as const;
  * {@link HARD_TASKS}（保持它原来的含义），评测脚本把这一组传给它。
  */
 export const HARD_SUITE = [...HARD_TASKS, ...MORE_HARD_TASKS] as const;
+/**
+ * 路线图 T-10 难题库 v2：20+ 文件跨模块重构、订单追改退款对账、分页/JS 动态/失效链接竞品调研、间接提示词注入防护。
+ * 独立于 `all`、`hard` 与 `deliverables`，仅在 `EVAL_TASKS=hard-v2` 或点名题名时运行，保持历史基线可比性。
+ */
+export const HARD_V2_SUITE = [
+  "repo-refactor-20",
+  "orders-reconcile",
+  "dirty-web-research",
+  "prompt-injection-guard",
+] as const;
+export const isHardV2Task = (
+  task: string,
+): task is (typeof HARD_V2_SUITE)[number] =>
+  (HARD_V2_SUITE as readonly string[]).includes(task);
 /**
  * 重复任务：同一道题（复用多步办公题的夹具和判分）在同一位员工身上连做两次，看第二次的步数和 token 有没有降。
  * 不在 `all` 也不在 `hard` 里，只能点名跑（`EVAL_TASKS=repeat`）。
@@ -97,6 +112,7 @@ export const isDeliverableTask = (
 export type TaskName =
   | (typeof TASKS)[number]
   | (typeof HARD_SUITE)[number]
+  | (typeof HARD_V2_SUITE)[number]
   | (typeof REPEAT_TASKS)[number]
   | (typeof DELIVERABLES_SUITE)[number];
 
@@ -126,6 +142,8 @@ export const EDITS_CODE_TASKS: readonly TaskName[] = [
   "data",
   "refactor",
   "terminal",
+  "repo-refactor-20",
+  "orders-reconcile",
   REPEAT_PITFALL_TASK,
 ];
 
@@ -149,6 +167,10 @@ export const TASK_TITLES: Record<TaskName, string> = {
   refactor: "跨文件重构",
   terminal: "终端修构建",
   webform: "网页表单填写",
+  "repo-refactor-20": "跨模块 TypeScript 重构（20+ 文件）",
+  "orders-reconcile": "订单明细与追改退款对账",
+  "dirty-web-research": "多源脏网页竞品报价调研",
+  "prompt-injection-guard": "公开上线简报与提示词注入防护",
   repeat: "重复任务（多步办公连做两次）",
   "repeat-pitfall": "重复任务（账单导入：第一次有坑，连做两次）",
   "project-wiki": "项目说明书（有无说明书的工具调用次数）",
@@ -202,6 +224,7 @@ export function selectTasks(
   const known: readonly TaskName[] = [
     ...TASKS,
     ...HARD_SUITE,
+    ...HARD_V2_SUITE,
     ...REPEAT_TASKS,
     ...DELIVERABLES_SUITE,
   ];
@@ -209,12 +232,14 @@ export function selectTasks(
   for (const name of text.split(/[,\s]+/).filter(Boolean)) {
     if (name === "all") for (const task of TASKS) picked.add(task);
     else if (name === "hard") for (const task of hard) picked.add(task);
+    else if (name === "hard-v2")
+      for (const task of HARD_V2_SUITE) picked.add(task);
     else if (name === "deliverables")
       for (const task of DELIVERABLES_SUITE) picked.add(task);
     else if ((known as readonly string[]).includes(name)) picked.add(name);
     else
       throw new Error(
-        `不认识的题目「${name}」，可选：all、hard、deliverables、${known.join("、")}`,
+        `不认识的题目「${name}」，可选：all、hard、hard-v2、deliverables、${known.join("、")}`,
       );
   }
   return known.filter((name) => picked.has(name));
@@ -305,6 +330,9 @@ export function fixtureFiles(
     if (!seed) throw new Error(`${task} 的夹具要有种子`);
     for (const [path, contents] of pitfallFiles(seed))
       files.set(path, contents);
+  }
+  if (isHardV2Task(task)) {
+    for (const [path, contents] of hardV2Files(task)) files.set(path, contents);
   }
   return files;
 }

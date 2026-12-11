@@ -60,7 +60,7 @@ import {
   type EvalResults,
   writeResults,
 } from "./records";
-import { sealReceived, startWebformSite } from "./webform-site";
+import { startTaskSite } from "./hard-v2-site";
 
 /** 作业里安装的 Codex CLI 版本（npm 包 `@openai/codex`，Apache-2.0）。改版本时同步改 workflow。 */
 export const CODEX_VERSION = "0.166.0";
@@ -142,8 +142,8 @@ async function runOne(
     ? `${task}${options.pair ? `-p${options.pair}` : ""}-${options.round}`
     : task;
   const work = mkdtempSync(join(tmpdir(), `codex-${key}-`));
-  // 网页表单题：夹具网站在本机起，Codex 的命令访问得到；判分读它收到的记录。
-  const site = task === "webform" ? startWebformSite() : null;
+  // 需要本地回环夹具站点的题目（webform / dirty-web-research / prompt-injection-guard）：评测前启动、结束后封存服务端日志。
+  const site = startTaskSite(task);
   materialize(
     task,
     work,
@@ -203,7 +203,7 @@ async function runOne(
   }
   const wallMs = Date.now() - started;
   if (site) {
-    sealReceived(site, work);
+    site.seal(work);
     site.stop();
   }
   writeFileSync(transcript, stdout);

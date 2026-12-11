@@ -21,6 +21,7 @@ import { NOT_FORMED } from "./interaction";
 import {
   DELIVERABLES_SUITE,
   HARD_SUITE,
+  HARD_V2_SUITE,
   isDeliverableTask,
   MANUAL_TASKS,
   PROJECT_WIKI_TASK,
@@ -140,7 +141,11 @@ export function pathComparison(
   chat: EvalResults | undefined,
   codex?: EvalResults,
 ): string[][] {
-  const taskNames: readonly string[] = [...TASKS, ...HARD_SUITE];
+  const taskNames: readonly string[] = [
+    ...TASKS,
+    ...HARD_SUITE,
+    ...HARD_V2_SUITE,
+  ];
   const scored = (side: EvalResults | undefined) =>
     (side?.records ?? []).filter((record) => taskNames.includes(record.task));
   const column = (side: EvalResults | undefined) => {
@@ -1137,7 +1142,7 @@ export function renderReport(results: EvalResults[]): string {
     }
   }
 
-  const hard = HARD_SUITE.filter((task) =>
+  const hard = [...HARD_SUITE, ...HARD_V2_SUITE].filter((task) =>
     [...mineSides.map((mine) => mine.results), codex].some((side) =>
       side?.records.some((record) => record.task === task),
     ),

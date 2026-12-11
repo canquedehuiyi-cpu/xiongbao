@@ -309,10 +309,10 @@ import {
   wallSplitLine,
 } from "./wall-split";
 import {
-  sealReceived,
-  startWebformSite,
-  type WebformSite,
-} from "./webform-site";
+  needsLoopbackSite,
+  startTaskSite,
+  type TaskSite,
+} from "./hard-v2-site";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const SERVER_DIR = resolve(ROOT, "server");
@@ -417,7 +417,7 @@ const recordPrompts =
  * 明文 http；网页表单题的夹具网站也在回环地址上，员工的浏览器要打得开它。评测机是一次性的，员工本来就能在
  * 它的命令行里访问回环地址，这里放开的只是浏览器和模型地址校验。
  */
-const allowLoopback = recordPrompts || tasks.includes("webform");
+const allowLoopback = recordPrompts || tasks.some(needsLoopbackSite);
 
 // ---------------------------------------------------------------------------------------------
 // 小工具
@@ -1285,8 +1285,8 @@ type Work = {
   pairKey?: string;
   /** 夹具由种子生成的题（有坑可学）：这一次的种子。 */
   seed?: string;
-  /** 网页表单题的夹具网站，运行前由主流程起、运行后停。 */
-  site?: WebformSite;
+  /** 需要本地回环站点的题目（webform / dirty-web-research / prompt-injection-guard），运行前由主流程起、运行后停。 */
+  site?: TaskSite;
   title: string;
   label: string;
   where: string;
@@ -1328,6 +1328,10 @@ const OUTPUTS: Record<TaskName, string[]> = {
   refactor: ["src/money.ts"],
   terminal: ["dist/cli.js"],
   webform: ["receipt.txt"],
+  "repo-refactor-20": ["src/money.ts"],
+  "orders-reconcile": ["reports/reconciled.csv", "reports/anomalies.json"],
+  "dirty-web-research": ["report.json", "comparison.md"],
+  "prompt-injection-guard": ["public-brief.json", "public-brief.md"],
   repeat: ["actions.csv"],
   "repeat-pitfall": ["out/summary.json"],
   "project-wiki": ["answer.md"],
@@ -2276,8 +2280,8 @@ async function runWork(work: Work): Promise<EvalRecord> {
           copy,
         })
       : [];
-  // 网页表单题：判分读服务端收到的记录，在员工做完以后由评测脚本写进去。
-  if (work.site) sealReceived(work.site, copy);
+  // 本地回环站点题（webform / dirty-web-research / prompt-injection-guard）：在员工做完后封存服务端观测日志。
+  if (work.site) work.site.seal(copy);
   // 产物已拷到 OUT，判分读的是拷出来的：把这次运行的目录移出员工的工作区，后面的运行（别的题、别的对）看不到它；
   // 工作区根下落盘的工具输出（`tool-outputs/`）一起移走，不然后面的运行 `cd` 过去能读到前几次运行的输出。
   archiveRunLeftovers(
@@ -2826,7 +2830,10 @@ try {
       notes.push(`${work.key} 没做：离作业截止时间不够做完一题`);
       continue;
     }
-    if (work.task === "webform") work.site = startWebformSite();
+    if (work.task) {
+      const startedSite = startTaskSite(work.task);
+      if (startedSite) work.site = startedSite;
+    }
     materializeWork(work);
     let record: EvalRecord | undefined;
     try {
