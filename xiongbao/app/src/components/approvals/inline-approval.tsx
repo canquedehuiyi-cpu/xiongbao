@@ -22,6 +22,7 @@ import {
 } from "@/lib/approvals";
 import { noteWatched } from "@/lib/computers/activity";
 import { EASE_OUT } from "@/lib/motion";
+import { ApprovalContent } from "./approval-content";
 
 /**
  * 审批卡片上「目标」怎么称呼。
@@ -240,7 +241,10 @@ export function InlineApproval({
                 }))}
                 submitting={decision.isPending}
                 title={title.charAt(0).toUpperCase() + title.slice(1)}
-              />
+              >
+                {/* 决定之前看得到要执行什么：命令摊开，其余动作收在「查看具体内容」里。 */}
+                <ApprovalContent fold request={request} />
+              </DecisionCard>
             )}
           </motion.section>
         ) : null}

@@ -53,6 +53,7 @@ tests/approval-card-description.test.ts
 tests/approval-card-distinction.test.tsx
 tests/approval-card-internals.test.tsx
 tests/approval-carry-on-running.test.tsx
+tests/approval-command-content.test.tsx
 tests/approval-decided-via.test.tsx
 tests/approval-media-legacy-ref.test.ts
 tests/approval-member-settings.test.tsx

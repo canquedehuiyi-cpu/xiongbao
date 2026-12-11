@@ -810,6 +810,36 @@ test("an approval preview shows what will be typed, written or sent, and still h
   });
 });
 
+test("a command's approval preview hides a password given after a space and a Basic credential", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const preview = (command: string) =>
+    (approvalPreview({ command }) as { command: string }).command;
+  // The command is what the person approves, so it stays readable; only the secret goes.
+  expect(preview("mysql -u root --password hunter2 shop")).toBe(
+    "mysql -u root --password [private value] shop",
+  );
+  expect(preview("mysql -u root -phunter2 shop")).toBe(
+    "mysql -u root -p[private value] shop",
+  );
+  expect(preview("psql --password=hunter2 -c 'select 1'")).toBe(
+    "psql --password=[private value] -c 'select 1'",
+  );
+  expect(
+    preview(
+      'curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.example.com',
+    ),
+  ).toBe(
+    'curl -H "Authorization: Basic [private value]" https://api.example.com',
+  );
+  expect(preview("curl -u admin:hunter2 https://api.example.com")).toBe(
+    "curl -u admin:[private value] https://api.example.com",
+  );
+  // Ordinary flags and words are left alone.
+  expect(preview("ls -la /workspace && grep -p pattern notes.md")).toBe(
+    "ls -la /workspace && grep -p pattern notes.md",
+  );
+});
+
 test("an approval preview cuts a long value between characters, not inside an emoji", async () => {
   const { approvalPreview } = await import("../src/approvals/types");
   const { approvalFields } = await import("../src/delivery/opentag");

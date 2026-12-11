@@ -22,6 +22,7 @@ import {
 } from "@/lib/approvals";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { cn } from "@/lib/utils";
+import { ApprovalContent } from "./approval-content";
 
 /*
  * 审批详情（`/approvals?id=<审批 id>`）：手机网页上批一条「等你确认」，设计稿第 5 屏（外部员工 Task 12）。
@@ -141,16 +142,22 @@ function OneApproval({ id }: { id: string }) {
           {elsewhere}。
         </p>
       ) : !card ? (
-        // 外部员工以外的请求（交给你做的、参数要看全的）在审批列表里处理，这一页只画外部员工的。
-        <p
-          className="px-4 py-6 text-[color:var(--wb-fg2,var(--muted-foreground))]"
-          role="status"
-        >
-          这条请求请到审批列表里处理。{" "}
-          <Link className="underline underline-offset-2" to="/approvals">
-            打开审批列表
-          </Link>
-        </p>
+        /*
+         * 外部员工以外的请求在审批列表里决定，这一页只画外部员工的按钮。要执行的内容照样摆出来：从通知点进来的
+         * 人先看清是什么，再去列表里决定。
+         */
+        <div className="flex flex-col gap-3 px-4 py-6">
+          <ApprovalContent request={data} />
+          <p
+            className="m-0 text-[color:var(--wb-fg2,var(--muted-foreground))]"
+            role="status"
+          >
+            这条请求请到审批列表里处理。{" "}
+            <Link className="underline underline-offset-2" to="/approvals">
+              打开审批列表
+            </Link>
+          </p>
+        </div>
       ) : (
         <>
           {/* 手机上按钮贴在底部，内容留出按钮那么高的空白，最后一行不会被盖住。 */}

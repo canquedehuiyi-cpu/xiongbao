@@ -21,6 +21,7 @@ import {
   offersStandingRule,
   POLICY_SOURCE_LABELS,
 } from "@/lib/approvals";
+import { ApprovalContent } from "./approval-content";
 import { approvalTargetName } from "./inline-approval";
 import { isShareApproval, ShareApprovalCard } from "./share-approval-card";
 import { afterChinese } from "./waiting";
@@ -271,9 +272,7 @@ export function ApprovalInbox({
                       </p>
                     ) : null}
                   </div>
-                  <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words rounded-[9px] border border-border bg-background p-3 font-mono text-[12px]">
-                    {JSON.stringify(request.action.args, null, 2)}
-                  </pre>
+                  <ApprovalContent request={request} />
                   {request.action.policy?.behaviour === "hand_off" ? (
                     <div className="flex flex-wrap gap-[7px]">
                       <Button

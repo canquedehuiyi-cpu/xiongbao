@@ -410,6 +410,78 @@ export function approvalDetails(
   });
 }
 
+/**
+ * What an approval would do, as every surface that asks shows it before anyone decides: the card in
+ * the conversation, the approvals list and the detail page (online audit P1, readable command
+ * approvals). A command is its own text, where it runs and how long it may take; the card's title
+ * only says 「执行命令（在 workspace 中）」, and the command itself showed only once the step was
+ * refused. Anything else is its arguments as labelled lines (`approvalDetails`).
+ *
+ * `args` is what the server sent, already masked (`approvalArgsPreview`); nothing here un-masks or
+ * edits it. A folder action's own handles (the grant, who asked, which Bot) are left out: they name
+ * nothing a person approves.
+ */
+export type ApprovalContent =
+  | { kind: "command"; command: string; where: string; timeout?: string }
+  | { kind: "fields"; fields: { label: string; value: string }[] };
+
+const COMMAND_TOOLS = new Set(["computer_run_command", "host/run_command"]);
+const FOLDER_HANDLES = new Set(["grantId", "actorId", "botId"]);
+
+export function approvalContent(action: {
+  toolRef: string;
+  scope: string;
+  args: unknown;
+  target?: unknown;
+}): ApprovalContent | null {
+  const args =
+    action.args &&
+    typeof action.args === "object" &&
+    !Array.isArray(action.args)
+      ? (action.args as Record<string, unknown>)
+      : undefined;
+  const folder = action.toolRef.startsWith("host/");
+  if (
+    COMMAND_TOOLS.has(action.toolRef) &&
+    typeof args?.command === "string" &&
+    args.command.trim()
+  ) {
+    const timeout = timeoutWords(args.timeoutMs);
+    return {
+      kind: "command",
+      command: args.command,
+      where: folder
+        ? folderPlace(action.target)
+        : `员工自己的电脑（${action.scope}）`,
+      ...(timeout ? { timeout } : {}),
+    };
+  }
+  if (!args) return null;
+  const shown = folder
+    ? Object.fromEntries(
+        Object.entries(args).filter(([key]) => !FOLDER_HANDLES.has(key)),
+      )
+    : args;
+  const fields = approvalDetails(shown);
+  return fields.length > 0 ? { kind: "fields", fields } : null;
+}
+
+/** 「你电脑上的文件夹「工作资料」里的 reports」: the folder by its name, and the sub-folder if any. */
+function folderPlace(target: unknown): string {
+  const name = folderName(target);
+  const inside = folderFile(target);
+  const folder = name ? `你电脑上的文件夹「${name}」` : "你电脑上的文件夹";
+  return inside ? `${folder}里的 ${inside}` : folder;
+}
+
+/** 「5 分钟」「90 秒」 for a command's own limit; undefined when it set none. */
+function timeoutWords(value: unknown): string | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
+    return undefined;
+  if (value % 60_000 === 0) return `${value / 60_000} 分钟`;
+  return `${Math.round(value / 1000)} 秒`;
+}
+
 /** Argument words a person reads in capitals. */
 const ACRONYMS: Record<string, string> = { url: "URL", id: "ID" };
 

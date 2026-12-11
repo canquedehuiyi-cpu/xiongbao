@@ -927,12 +927,29 @@ export function approvalPreview(args: unknown, depth = 0): unknown {
         ]),
     );
   if (typeof args === "string")
-    return (args.length > 2000 ? `${cutAtCodeUnits(args, 1999)}…` : args)
-      .replace(
-        /((?:password|token|secret|api[_-]?key)\s*[=:]\s*)[^\s;]+/gi,
-        "$1[private value]",
-      )
-      .replace(/Bearer\s+\S+/gi, "Bearer [private value]");
+    return (
+      (args.length > 2000 ? `${cutAtCodeUnits(args, 1999)}…` : args)
+        .replace(
+          /((?:password|token|secret|api[_-]?key)\s*[=:]\s*)[^\s;]+/gi,
+          "$1[private value]",
+        )
+        // A command's own ways of passing one: `--password hunter2`, mysql's `-phunter2`,
+        // `curl -u admin:hunter2` and a Basic header. The command around them stays readable.
+        .replace(/(--pass(?:word|wd)\s+)(?!-)[^\s;'"]+/gi, "$1[private value]")
+        .replace(
+          /(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^;&|\n]*?\s-p)(?!\s)[^\s;'"]+/gi,
+          "$1[private value]",
+        )
+        .replace(
+          /(\s(?:-u|--user)\s+[^\s:'"]+:)[^\s;'"]+/gi,
+          "$1[private value]",
+        )
+        .replace(
+          /(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._~-]+/gi,
+          "$1[private value]",
+        )
+        .replace(/Bearer\s+\S+/gi, "Bearer [private value]")
+    );
   return args;
 }
 
