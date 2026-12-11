@@ -3,6 +3,7 @@ import { HttpAgent, type RunAgentInput } from "@ag-ui/client";
 import { of } from "rxjs";
 import { buildAgents, type RuntimeModel } from "../src/copilot";
 import { createModelCatalogue } from "../src/model-catalogue";
+import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 
 /*
  * The model and effort reach the harness that answers: a built-in Bot on a ChatGPT plan, through the
@@ -90,6 +91,7 @@ async function planBot(saved: { model?: string; effort?: string } | null) {
   };
   const modelsDev = await Bun.file(MODELS_DEV).json();
   const catalogue = createModelCatalogue({
+    now: LISTINGS_CAPTURED_AT,
     model,
     apiKey: async () => null,
     environment: {},

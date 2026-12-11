@@ -21,6 +21,7 @@ import {
   mountProviderOAuthProxy,
 } from "../src/provider-oauth";
 import { lockProviderCredentials } from "../src/provider-oauth-lock";
+import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 
 const cleanup: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -636,6 +637,7 @@ async function listThroughProxy(provider: "google" | "xai", botModel: string) {
     },
   );
   const catalogue = createModelCatalogue({
+    now: LISTINGS_CAPTURED_AT,
     model: { provider: "openai", defaultModel: botModel },
     apiKey: async () => "local-proxy-token",
     environment: {
