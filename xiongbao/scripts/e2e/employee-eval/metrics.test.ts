@@ -154,6 +154,41 @@ test("a report written after a passing check is not a change: verified stays yes
   expect(analyzeXiongbao(proseOnly, options).verified).toBe("no");
 });
 
+test("inline code that only reads is not a change; inline code that writes and a script file are", () => {
+  const options = { features: ALL, editsData: true, modelCallsPerRound: [3] };
+  const checkedThen = (command: string) => [
+    ...call("1", "computer_edit_file", {
+      path: "src/table.ts",
+      old_string: "a",
+      new_string: "b",
+    }),
+    ...call("2", "computer_run_command", { command: "bun test" }),
+    ...call("3", "computer_run_command", { command }),
+  ];
+  // 调研时常用内联脚本解析下载的网页、读数据：什么也没改，改完验证仍是 yes。
+  for (const readOnly of [
+    `python3 -c "import re;print(re.findall('¥[0-9.]+', open('kimi.html').read()))"`,
+    `bun -e "console.log((await Bun.file('data.json').json()).length)"`,
+    "node -e \"console.log(require('./out.json').total)\"",
+    "python3 - <<'EOF'\nimport json\nprint(json.load(open('a.json'))['rows'])\nEOF",
+  ])
+    expect(analyzeXiongbao(checkedThen(readOnly), options).verified).toBe(
+      "yes",
+    );
+  // 内联脚本里写文件、或者跑一个脚本文件（数据题常靠它改数据）：仍算改动，后面没再验证就是 no。
+  for (const writes of [
+    `python3 -c "open('summary.csv','w').write('a,b')"`,
+    "bun -e \"await Bun.write('out.json', '{}')\"",
+    "node -e \"require('fs').writeFileSync('out.json','{}')\"",
+    `python3 -c "from pathlib import Path; Path('out.json').write_text('{}')"`,
+    `python3 -c "import pathlib; pathlib.Path('a.bin').write_bytes(b'x')"`,
+    "python3 - <<'EOF'\nimport pandas as pd\npd.read_csv('a.csv').to_csv('b.csv')\nEOF",
+    "python3 fix_data.py",
+    "bun run scripts/migrate.ts",
+  ])
+    expect(analyzeXiongbao(checkedThen(writes), options).verified).toBe("no");
+});
+
 test("a capability the product does not have yet reads n/a, never an error", () => {
   const read = analyzeXiongbao([], {
     features: NONE,
