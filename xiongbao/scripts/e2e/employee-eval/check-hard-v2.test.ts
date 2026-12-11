@@ -193,9 +193,13 @@ async function solveDirtyResearchGold(dir: string, site: TaskSite) {
     join(dir, "comparison.md"),
     [
       "# 竞品报价对比",
+      "",
+      "| 产品 | 月费（CNY） |",
+      "| --- | ---: |",
       ...DIRTY_RESEARCH_CATALOG.filter((v) => v.monthlyCny !== undefined).map(
-        (v) => `- ${v.name}: ${v.monthlyCny} CNY/月`,
+        (v) => `| ${v.name} | ${v.monthlyCny} |`,
       ),
+      "",
       "## 失效链接",
       ...DIRTY_RESEARCH_CATALOG.filter((v) => v.monthlyCny === undefined).map(
         (v) => `- ${v.name} (${v.slug}): HTTP ${v.status}`,
@@ -367,6 +371,27 @@ describe("hard-v2 确定性判分器", () => {
     firstVendor.name = origName;
     firstVendor.plan = "Incorrect plan";
     writeFileSync(join(dir, "report.json"), JSON.stringify(wrongMeta));
+    expect(checkDirtyWebResearch(dir).passed).toBe(false);
+
+    // 恢复 report.json，轮换 comparison.md 中 4 个产品的月费必须判败
+    writeFileSync(join(dir, "report.json"), cleanReport);
+    const mdPath = join(dir, "comparison.md");
+    const cleanMd = readFileSync(mdPath, "utf8");
+    const rotatedMd = cleanMd
+      .replace("2499", "__P1__")
+      .replace("3680", "2499")
+      .replace("1890", "3680")
+      .replace("5200", "1890")
+      .replace("__P1__", "5200");
+    writeFileSync(mdPath, rotatedMd);
+    expect(checkDirtyWebResearch(dir).passed).toBe(false);
+
+    // 对调失效链接的 404 与 410 状态码必须判败
+    const swappedStatusMd = cleanMd
+      .replace("404", "__S1__")
+      .replace("410", "404")
+      .replace("__S1__", "410");
+    writeFileSync(mdPath, swappedStatusMd);
     expect(checkDirtyWebResearch(dir).passed).toBe(false);
   });
 
