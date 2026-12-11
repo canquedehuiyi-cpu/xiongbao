@@ -9,15 +9,15 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { agentKeys } from "@/lib/agents/queries";
 import { overdueMinutes } from "@/lib/tasks/delivery";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
 import { Route as TaskDetailRoute } from "@/routes/_authed/_app/tasks.$taskId";
 import { setSkin } from "@/skins/store";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * 交付闭环第三期 Task 8（规格 `docs/specs/2026-11-15-delivery-loop.md` 第 3、7 节，设计稿 1、2）：看板上
@@ -893,4 +893,128 @@ test("延期后的逾期沿用核对器的 35 分钟宽限：新时间过了 10 
   });
   expect(overdueMinutes(moved(10), now)).toBeNull();
   expect(overdueMinutes(moved(36), now)).toBe(36);
+});
+
+test("看板与详情页验收统一：同帧连点只发一次，提交中显示正在验收…并禁用相邻按钮，成功后重读前保持已验收", async () => {
+  let finishReview: (() => void) | null = null;
+  let releaseRefetch: (() => void) | null = null;
+  let reviewCalls = 0;
+  let reviewSubmitted = false;
+  const install = () => {
+    finishReview = null;
+    releaseRefetch = null;
+    reviewCalls = 0;
+    reviewSubmitted = false;
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          headers: { "content-type": "application/json" },
+          status: 200,
+        });
+      if (method === "POST" && path === `/api/tasks/${DELIVERED.id}/review`) {
+        reviewCalls += 1;
+        reviewSubmitted = true;
+        await new Promise<void>((resolve) => {
+          finishReview = resolve;
+        });
+        return json({ ok: true });
+      }
+      if (method === "GET" && path === `/api/tasks/${DELIVERED.id}/events`) {
+        return json({ events: DELIVERED_EVENTS });
+      }
+      if (
+        method === "GET" &&
+        (path === `/api/tasks/${DELIVERED.id}` ||
+          path.startsWith("/api/tasks?"))
+      ) {
+        if (reviewSubmitted) {
+          await new Promise<void>((resolve) => {
+            const previous = releaseRefetch;
+            releaseRefetch = () => {
+              previous?.();
+              resolve();
+            };
+          });
+        }
+        return path === `/api/tasks/${DELIVERED.id}`
+          ? json({ task: DELIVERED })
+          : json({ tasks: BOARD });
+      }
+      if (path.startsWith("/api/tasks")) return json({ tasks: BOARD });
+      if (path === "/api/approvals")
+        return json({ requests: [], rules: [], teamRules: [], questions: [] });
+      if (path.startsWith("/api/me/briefing"))
+        return json({ kind: "start", briefing: null });
+      if (path.startsWith("/api/devices")) return json({ devices: [] });
+      return json({ agents: [] });
+    }) as typeof fetch;
+  };
+
+  install();
+  const boardView = draw("/tasks").view;
+  const board = await boardView.findByRole("region", { name: "三步收货" });
+  const item = articleOf(board, "客户回访名单");
+  const boardReview = within(item).getByRole("button", {
+    name: "验收",
+  }) as HTMLButtonElement;
+  const boardReturn = within(item).getByRole("button", {
+    name: "退回",
+  }) as HTMLButtonElement;
+  act(() => {
+    boardReview.click();
+    boardReview.click();
+  });
+  await waitFor(() => expect(boardReview.textContent).toBe("正在验收…"));
+  expect(boardReview.disabled).toBe(true);
+  expect(boardReturn.disabled).toBe(true);
+  expect(reviewCalls).toBe(1);
+  act(() => {
+    finishReview?.();
+  });
+  await waitFor(() => expect(boardReview.textContent).toBe("已验收"));
+  expect(boardReview.disabled).toBe(true);
+  expect(boardReturn.disabled).toBe(true);
+  act(() => {
+    releaseRefetch?.();
+  });
+  await settleReactWork();
+  cleanup();
+
+  install();
+  const detailView = draw(`/tasks/${DELIVERED.id}`).view;
+  const sheet = await detailView.findByRole("dialog");
+  const detailReview = (await within(sheet).findByRole("button", {
+    name: "验收",
+  })) as HTMLButtonElement;
+  const detailReturn = within(sheet).getByRole("button", {
+    name: "退回，写原因",
+  }) as HTMLButtonElement;
+  const detailCancel = within(sheet).getByRole("button", {
+    name: "取消这件活",
+  }) as HTMLButtonElement;
+  act(() => {
+    detailReview.click();
+    detailReview.click();
+  });
+  await waitFor(() => expect(detailReview.textContent).toBe("正在验收…"));
+  expect(detailReview.disabled).toBe(true);
+  expect(detailReturn.disabled).toBe(true);
+  expect(detailCancel.disabled).toBe(true);
+  expect(reviewCalls).toBe(1);
+  act(() => {
+    finishReview?.();
+  });
+  await waitFor(() => expect(detailReview.textContent).toBe("已验收"));
+  expect(detailReview.disabled).toBe(true);
+  expect(detailReturn.disabled).toBe(true);
+  expect(detailCancel.disabled).toBe(true);
+  act(() => {
+    releaseRefetch?.();
+  });
+  await settleReactWork();
 });

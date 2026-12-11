@@ -671,10 +671,14 @@ function TaskDetail({ taskId }: { taskId: string }) {
   const stacked = late !== null && status === "running";
   const size = stacked ? "lg" : "md";
   const wide = stacked ? "w-full" : "max-sm:w-full";
+  const cardBusy = writes.busy.has(task.id);
+  const activeVerb = writes.activeVerb.get(task.id);
+  const completedVerb = writes.completed.get(task.id);
+  const cardLocked = cardBusy || completedVerb !== undefined;
   const extendButton = (label: string) => (
     <button
       className={cn(deliveryButton(false, size), wide)}
-      disabled={events.isError || events.isPending}
+      disabled={events.isError || events.isPending || cardLocked}
       onClick={() => setDialog({ kind: "extend", card: task })}
       title={events.isError ? "读不到流水，稍后再试" : undefined}
       type="button"
@@ -689,7 +693,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
         wide,
         stacked ? null : "sm:ml-auto",
       )}
-      disabled={writes.busy.has(task.id)}
+      disabled={cardLocked}
       onClick={() => {
         if (!confirmCancel) {
           setConfirmCancel(true);
@@ -700,7 +704,13 @@ function TaskDetail({ taskId }: { taskId: string }) {
       }}
       type="button"
     >
-      {confirmCancel ? "确定取消？再点一下" : "取消这件活"}
+      {completedVerb === "cancel"
+        ? "已取消"
+        : cardBusy && activeVerb === "cancel"
+          ? "正在取消…"
+          : confirmCancel
+            ? "确定取消？再点一下"
+            : "取消这件活"}
     </button>
   );
 
@@ -710,14 +720,22 @@ function TaskDetail({ taskId }: { taskId: string }) {
       <div className="flex flex-wrap gap-2">
         <button
           className={deliveryButton(true, "md")}
-          disabled={writes.busy.has(task.id)}
-          onClick={() => writes.run(task, "review")}
+          disabled={cardLocked}
+          onClick={() => {
+            setConfirmCancel(false);
+            writes.run(task, "review");
+          }}
           type="button"
         >
-          验收
+          {completedVerb === "review"
+            ? "已验收"
+            : cardBusy && activeVerb === "review"
+              ? "正在验收…"
+              : "验收"}
         </button>
         <button
           className={deliveryButton(false, "md")}
+          disabled={cardLocked}
           onClick={() => setDialog({ kind: "return", card: task })}
           type="button"
         >
@@ -772,7 +790,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
         {canNudge(task) ? (
           <button
             className={cn(deliveryButton(late !== null, size), wide)}
-            disabled={writes.busy.has(task.id)}
+            disabled={cardLocked}
             onClick={() => writes.run(task, "nudge")}
             type="button"
           >

@@ -1184,3 +1184,147 @@ test("群里看不到的员工（别人私有的）叫「一位员工」，不�
   expect(view.container.textContent).not.toContain("不在本群");
   expect(view.getAllByText("一位员工").length).toBeGreaterThan(0);
 });
+
+test("交付卡验收：带上 eventId、同帧连点只发一次，成功后在重读回来前收起按钮并显示已验收", async () => {
+  const versioned: ChatDeliveryEvent = { ...delivered, eventId: "deliv-9" };
+  let finishReview: (() => void) | null = null;
+  let releaseRefetch: (() => void) | null = null;
+  let reviewCalls = 0;
+  let lastBody: unknown;
+  let cardReads = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).replace(/^https?:\/\/[^/]+/, "");
+    const method = init?.method ?? "GET";
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+        status,
+      });
+    if (path === "/api/me") return json({ user: ME });
+    if (method === "GET" && path === `/api/tasks/${TASK}`) {
+      cardReads += 1;
+      if (cardReads > 1) {
+        await new Promise<void>((resolve) => {
+          releaseRefetch = resolve;
+        });
+        return json({ task: card({ status: "done", stage: "reviewed" }) });
+      }
+      return json({
+        task: card({ status: "awaiting_review", stage: "delivered" }),
+      });
+    }
+    if (method === "GET" && path === `/api/tasks/${TASK}/events`) {
+      return json({
+        events: [
+          {
+            id: "deliv-9",
+            actor: `agent:${XIAOZHOU.id}`,
+            kind: "delivered",
+            createdAt: todayAt(11, 20),
+            detail: { deliverable: stored(delivery(delivered)) },
+          },
+        ],
+      });
+    }
+    if (method === "POST" && path === `/api/tasks/${TASK}/review`) {
+      reviewCalls += 1;
+      lastBody =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      await new Promise<void>((resolve) => {
+        finishReview = resolve;
+      });
+      return json({ ok: true });
+    }
+    return json({});
+  }) as typeof fetch;
+
+  const view = withQueries(
+    <DeliveryChatCard agentName="小周" event={versioned} />,
+  );
+  const handIn = await view.findByRole("group", { name: "交付卡" });
+  const button = (await within(handIn).findByRole("button", {
+    name: "验收",
+  })) as HTMLButtonElement;
+  act(() => {
+    button.click();
+    button.click();
+  });
+  await waitFor(() => expect(button.textContent).toBe("正在验收…"));
+  expect(button.disabled).toBe(true);
+  expect(
+    within(handIn)
+      .getByRole("button", { name: "退回" })
+      .hasAttribute("disabled"),
+  ).toBe(true);
+  expect(reviewCalls).toBe(1);
+  expect(lastBody).toEqual({ deliveryEventId: "deliv-9" });
+
+  act(() => {
+    finishReview?.();
+  });
+  await waitFor(() => expect(handIn.textContent).toContain("已验收"));
+  expect(within(handIn).queryByRole("button", { name: /验收/ })).toBeNull();
+  expect(within(handIn).queryByRole("button", { name: "退回" })).toBeNull();
+  act(() => {
+    releaseRefetch?.();
+  });
+  await settleReactWork();
+});
+
+test("交付卡验收遇到新版本 409 时展示原话并恢复按钮可点", async () => {
+  const versioned: ChatDeliveryEvent = { ...delivered, eventId: "deliv-old" };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).replace(/^https?:\/\/[^/]+/, "");
+    const method = init?.method ?? "GET";
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+        status,
+      });
+    if (path === "/api/me") return json({ user: ME });
+    if (method === "GET" && path === `/api/tasks/${TASK}`) {
+      return json({
+        task: card({ status: "awaiting_review", stage: "delivered" }),
+      });
+    }
+    if (method === "GET" && path === `/api/tasks/${TASK}/events`) {
+      return json({
+        events: [
+          {
+            id: "deliv-old",
+            actor: `agent:${XIAOZHOU.id}`,
+            kind: "delivered",
+            createdAt: todayAt(11, 20),
+            detail: { deliverable: stored(delivery(delivered)) },
+          },
+        ],
+      });
+    }
+    if (method === "POST" && path === `/api/tasks/${TASK}/review`) {
+      return json(
+        {
+          error: "这份交付已有新版本，刷新后再验收。",
+          code: "stale_delivery",
+        },
+        409,
+      );
+    }
+    return json({});
+  }) as typeof fetch;
+
+  const view = withQueries(
+    <DeliveryChatCard agentName="小周" event={versioned} />,
+  );
+  const handIn = await view.findByRole("group", { name: "交付卡" });
+  await userEvent.click(
+    await within(handIn).findByRole("button", { name: "验收" }),
+  );
+  await waitFor(() =>
+    expect(handIn.textContent).toContain("这份交付已有新版本，刷新后再验收。"),
+  );
+  expect(
+    within(handIn)
+      .getByRole("button", { name: "验收" })
+      .hasAttribute("disabled"),
+  ).toBe(false);
+});

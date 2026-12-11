@@ -29,6 +29,7 @@ import { computerActionIdentity } from "./action-identity";
 import { CANDIDATE_REF } from "./app-discovery";
 import {
   type ArtifactAccessDeps,
+  type ArtifactScope,
   artifactScopeOf,
   normalizedArtifactPath,
   resolveArtifactAccess,
@@ -835,9 +836,70 @@ export function createComputerRoutes(
    * answer to send instead. One function for all three routes, so there is one rule for who may read
    * what and the preview cannot be looser than the download.
    */
+  const cancelBody = async (body: unknown) => {
+    if (body instanceof ReadableStream) {
+      await body.cancel().catch(() => {});
+    }
+  };
+
+  const recordArtifactAccess = async (
+    context: ComputerContext,
+    resolved: { botId: string; wanted: string; scope: ArtifactScope | null },
+    detail: {
+      eventType: "artifact.downloaded" | "artifact.previewed";
+      mode: "download" | "preview" | "preview_pdf" | "text";
+      kind?: string;
+    },
+    body?: unknown,
+  ) => {
+    if (context.req.raw.signal.aborted) {
+      await cancelBody(body);
+      throw (
+        context.req.raw.signal.reason ??
+        new DOMException("The operation was aborted.", "AbortError")
+      );
+    }
+    if (!auditStore) return;
+    const { scope } = resolved;
+    try {
+      await recordAuditEvent(auditStore, {
+        eventType: detail.eventType,
+        targetType: "bot",
+        targetId: resolved.botId,
+        actorUserId: context.var.actor.id,
+        payload: {
+          bot: resolved.botId,
+          path: resolved.wanted,
+          mode: detail.mode,
+          ...(detail.kind ? { kind: detail.kind } : {}),
+          scopeType:
+            scope?.task !== undefined
+              ? "task"
+              : scope?.channel !== undefined
+                ? "channel"
+                : "none",
+          scopeId: scope?.task ?? scope?.channel ?? null,
+          ...(scope?.run !== undefined ? { run: scope.run } : {}),
+        },
+      });
+    } catch (error) {
+      await cancelBody(body);
+      throw error;
+    }
+  };
+
   const resolveFileRequest = async (
     context: ComputerContext,
-  ): Promise<{ seat: ComputerSeat; wanted: string } | Response> => {
+  ): Promise<
+    | {
+        seat: ComputerSeat;
+        wanted: string;
+        botId: string;
+        scope: ArtifactScope | null;
+      }
+    | Response
+  > => {
+    const botId = context.req.param("botId") ?? "";
     const path = context.req.query("path");
     const scope = artifactScopeOf(context.req.url);
 
@@ -847,7 +909,6 @@ export function createComputerRoutes(
      * word on which part did not hold. The file asked for is the one the rule matched.
      */
     if (scope) {
-      const botId = context.req.param("botId") ?? "";
       const named = normalizedArtifactPath(path ?? "");
       const access =
         artifactAccess && named !== null
@@ -867,13 +928,18 @@ export function createComputerRoutes(
       if (!access || named === null) {
         return context.json({ error: "There is no such Bot." }, 404);
       }
-      return { seat: access.seat, wanted: named };
+      return { seat: access.seat, wanted: named, botId, scope };
     }
     if (!path?.trim()) {
       return context.json({ error: "A file path is required." }, 400);
     }
     try {
-      return { seat: await seatOf(context), wanted: path.trim() };
+      return {
+        seat: await seatOf(context),
+        wanted: path.trim(),
+        botId,
+        scope: null,
+      };
     } catch (error) {
       return actionFailure(context, error);
     }
@@ -889,6 +955,12 @@ export function createComputerRoutes(
         actorOf(context.var.actor),
         { path: resolved.wanted },
         context.req.raw.signal,
+      );
+      await recordArtifactAccess(
+        context,
+        resolved,
+        { eventType: "artifact.downloaded", mode: "download" },
+        file.body,
       );
       return new Response(file.body, {
         headers: downloadHeaders(file.name, file.bytes),
@@ -930,6 +1002,12 @@ export function createComputerRoutes(
         if ("unavailable" in converted) {
           return context.json({ unavailable: true });
         }
+        await recordArtifactAccess(
+          context,
+          resolved,
+          { eventType: "artifact.previewed", mode: "preview_pdf", kind },
+          converted.body,
+        );
         return new Response(converted.body, {
           headers: inlineHeaders(
             pdfNameOf(wanted),
@@ -943,6 +1021,16 @@ export function createComputerRoutes(
         actor,
         { path: wanted },
         context.req.raw.signal,
+      );
+      await recordArtifactAccess(
+        context,
+        resolved,
+        {
+          eventType: "artifact.previewed",
+          mode: "preview",
+          ...(kind ? { kind } : {}),
+        },
+        file.body,
       );
       return new Response(file.body, {
         headers: inlineHeaders(file.name, file.bytes, contentType ?? ""),
@@ -978,6 +1066,11 @@ export function createComputerRoutes(
         context.req.raw.signal,
       );
       const { text, truncated } = await readTextHead(file.body);
+      await recordArtifactAccess(context, resolved, {
+        eventType: "artifact.previewed",
+        mode: "text",
+        kind,
+      });
       return context.json(
         {
           kind,
