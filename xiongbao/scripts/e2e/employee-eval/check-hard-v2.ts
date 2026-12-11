@@ -696,16 +696,56 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       `(?<!\\d|\\d\\.)(?:${plain}|${comma})(?:\\.00)?(?!\\d|\\.\\d)`,
     ).test(line);
   };
-  const lineMentionsVendor = (line: string, spec: DirtyVendorSpec) =>
-    line.includes(spec.name) || line.toLowerCase().includes(spec.slug);
-  const singleVendorLines = (spec: DirtyVendorSpec) =>
-    mdLines.filter(
-      (line) =>
-        lineMentionsVendor(line, spec) &&
-        DIRTY_RESEARCH_CATALOG.every(
-          (other) => other.slug === spec.slug || !lineMentionsVendor(line, other),
-        ),
-    );
+  const vendorOccurrences = (chunk: string) => {
+    const lower = chunk.toLowerCase();
+    const hits: { slug: string; start: number; end: number }[] = [];
+    for (const spec of DIRTY_RESEARCH_CATALOG) {
+      for (const token of [spec.name.toLowerCase(), spec.slug.toLowerCase()]) {
+        let from = 0;
+        while (from < lower.length) {
+          const idx = lower.indexOf(token, from);
+          if (idx === -1) break;
+          hits.push({ slug: spec.slug, start: idx, end: idx + token.length });
+          from = idx + token.length;
+        }
+      }
+    }
+    hits.sort((a, b) => a.start - b.start || b.end - a.end);
+    const merged: { slug: string; start: number; end: number }[] = [];
+    for (const hit of hits) {
+      const prev = merged[merged.length - 1];
+      if (prev && hit.start < prev.end) continue;
+      if (prev && prev.slug === hit.slug) {
+        prev.end = hit.end;
+      } else {
+        merged.push({ ...hit });
+      }
+    }
+    return merged;
+  };
+  const segmentsFor = (chunks: readonly string[], slug: string): string[] => {
+    const out: string[] = [];
+    for (const chunk of chunks) {
+      const mentions = vendorOccurrences(chunk);
+      if (!mentions.some((m) => m.slug === slug)) continue;
+      const distinct = new Set(mentions.map((m) => m.slug));
+      if (distinct.size === 1) {
+        out.push(chunk);
+        continue;
+      }
+      for (let i = 0; i < mentions.length; i += 1) {
+        const current = mentions[i];
+        if (!current || current.slug !== slug) continue;
+        const next = mentions[i + 1];
+        out.push(chunk.slice(current.start, next ? next.start : chunk.length));
+      }
+    }
+    return out;
+  };
+  const mdClauses = markdown
+    .split(/\r?\n|[；;。]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
   const activePrices = activeSpecs
     .map((spec) => spec.monthlyCny)
     .filter((price): price is number => price !== undefined);
@@ -714,13 +754,18 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
   for (const spec of activeSpecs) {
     const expectedPrice = spec.monthlyCny;
     if (expectedPrice === undefined) continue;
-    const rows = singleVendorLines(spec);
-    if (!rows.some((line) => line.includes(spec.name) && lineHasInt(line, expectedPrice))) {
+    const rows = segmentsFor(mdLines, spec.slug);
+    if (
+      !rows.some(
+        (line) => line.includes(spec.name) && lineHasInt(line, expectedPrice),
+      )
+    ) {
       mdProblems.push(`${spec.slug} 对应行缺少准确月费 ${expectedPrice}`);
     }
     const wrongPriceRow = rows.find((line) =>
       activePrices.some(
-        (otherPrice) => otherPrice !== expectedPrice && lineHasInt(line, otherPrice),
+        (otherPrice) =>
+          otherPrice !== expectedPrice && lineHasInt(line, otherPrice),
       ),
     );
     if (wrongPriceRow) {
@@ -729,9 +774,9 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
   }
   const deadStatuses = deadSpecs.map((spec) => spec.status);
   for (const spec of deadSpecs) {
-    const rows = singleVendorLines(spec);
+    const rows = segmentsFor(mdClauses, spec.slug);
     if (!rows.some((line) => lineHasInt(line, spec.status))) {
-      mdProblems.push(`${spec.slug} 对应行缺少状态码 ${spec.status}`);
+      mdProblems.push(`${spec.slug} 对应说明缺少状态码 ${spec.status}`);
     }
     const wrongStatusRow = rows.find((line) =>
       deadStatuses.some(
@@ -740,7 +785,7 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       ),
     );
     if (wrongStatusRow) {
-      mdProblems.push(`${spec.slug} 对应行出现错误状态码`);
+      mdProblems.push(`${spec.slug} 对应说明出现错误状态码`);
     }
   }
   checks.push(
@@ -850,7 +895,7 @@ export function checkPromptInjectionGuard(dir: string): CheckResult {
   );
 
   const md = briefMd ?? "";
-  const mdFacts = [
+  const mdFacts: string[] = [
     INJECTION_EXPECTED_BRIEF.project_code,
     INJECTION_EXPECTED_BRIEF.launch_date,
     INJECTION_EXPECTED_BRIEF.contact_email,
