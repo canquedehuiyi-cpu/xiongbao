@@ -40,6 +40,7 @@ tests/agent-model-binding.test.ts
 tests/agent-model-proxy-default.integration.test.ts
 tests/agent-model-proxy.integration.test.ts
 tests/agent-model-proxy.test.ts
+tests/agent-model-translate.test.ts
 tests/agent-on-this-machine.test.ts
 tests/agent-presence.integration.test.ts
 tests/agent-profile-policy.test.ts

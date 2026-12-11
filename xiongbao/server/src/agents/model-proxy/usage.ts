@@ -93,6 +93,30 @@ function messagesUsage(raw: unknown): ProxyUsage | undefined {
   }) as ProxyUsage | undefined;
 }
 
+/** Usage as an OpenAI Chat Completions body or final SSE chunk reports it. */
+export function chatCompletionsUsage(raw: unknown): ProxyUsage | undefined {
+  const usage = record(raw);
+  if (!usage) return undefined;
+  const input = count(usage.prompt_tokens);
+  const output = count(usage.completion_tokens);
+  const cacheRead =
+    count(record(usage.prompt_tokens_details)?.cached_tokens) ??
+    count(usage.prompt_cache_hit_tokens);
+  const inputTokens = defined({
+    total: input,
+    cacheRead,
+  });
+  const outputTokens = defined({
+    total: output,
+    reasoning: count(record(usage.completion_tokens_details)?.reasoning_tokens),
+  });
+  return defined({
+    inputTokens,
+    outputTokens,
+    totalTokens: count(usage.total_tokens),
+  }) as ProxyUsage | undefined;
+}
+
 /** Later fields win, field by field: a stream says its input first and its output at the end. */
 function merge(
   earlier: ProxyUsage | undefined,
@@ -107,7 +131,9 @@ function merge(
   }) as ProxyUsage | undefined;
 }
 
-export function createUsageTap(wire: ModelWire): UsageTap {
+export type UsageWire = ModelWire | "chat-completions";
+
+export function createUsageTap(wire: UsageWire): UsageTap {
   let usage: ProxyUsage | undefined;
   let finished = false;
   let finishReason: string | null = null;
@@ -117,6 +143,17 @@ export function createUsageTap(wire: ModelWire): UsageTap {
   const readEvent = (event: unknown) => {
     const data = record(event);
     if (!data) return;
+    if (wire === "chat-completions") {
+      usage = merge(usage, chatCompletionsUsage(data.usage));
+      if (typeof data.model === "string") model = data.model;
+      const choices = Array.isArray(data.choices) ? data.choices : [];
+      const first = record(choices[0]);
+      if (typeof first?.finish_reason === "string") {
+        finishReason = first.finish_reason;
+        finished = true;
+      }
+      return;
+    }
     if (wire === "responses") {
       const response = record(data.response);
       if (
@@ -179,12 +216,18 @@ export function createUsageTap(wire: ModelWire): UsageTap {
       if (!data) return;
       usage = merge(
         usage,
-        wire === "responses"
-          ? responsesUsage(data.usage)
-          : messagesUsage(data.usage),
+        wire === "chat-completions"
+          ? chatCompletionsUsage(data.usage)
+          : wire === "responses"
+            ? responsesUsage(data.usage)
+            : messagesUsage(data.usage),
       );
       if (typeof data.model === "string") model = data.model;
-      if (wire === "responses") {
+      if (wire === "chat-completions") {
+        const choices = Array.isArray(data.choices) ? data.choices : [];
+        const reason = record(choices[0])?.finish_reason;
+        if (typeof reason === "string") finishReason = reason;
+      } else if (wire === "responses") {
         if (typeof data.status === "string") finishReason = data.status;
       } else if (typeof data.stop_reason === "string") {
         finishReason = data.stop_reason;
