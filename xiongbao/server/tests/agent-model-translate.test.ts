@@ -1020,4 +1020,143 @@ describe("转换模式边界保护", () => {
     }
     expect(t.seen).toHaveLength(0);
   });
+
+  test("不支持的文件、音频、未知图片源与非标准内容块返回 400，Anthropic output_config.format 正常映射", async () => {
+    const t = setup(upstreamOf("qwen", "qwen3-coder-plus"), () =>
+      Response.json({
+        id: "c-out",
+        model: "qwen3-coder-plus",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: '{"ok":true}' },
+            finish_reason: "stop",
+          },
+        ],
+      }),
+    );
+
+    const rejectedResponses = [
+      {
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_text", text: "总结 PDF" },
+              { type: "input_file", file_id: "file_123" },
+            ],
+          },
+        ],
+      },
+      {
+        input: [
+          {
+            role: "user",
+            content: [{ type: "input_image", file_id: "file_img_123" }],
+          },
+        ],
+      },
+      {
+        input: [
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: [{ type: "input_file", file_id: "file_pdf" }],
+          },
+        ],
+      },
+    ];
+    for (const payload of rejectedResponses) {
+      const res = await t.post("responses", payload);
+      expect(res.status).toBe(400);
+    }
+
+    const rejectedMessages = [
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "总结 PDF" },
+              {
+                type: "document",
+                source: {
+                  type: "base64",
+                  media_type: "application/pdf",
+                  data: "JVBERi0=",
+                },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: { type: "file", file_id: "file_img" },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_1",
+                content: [{ type: "document", source: { type: "file" } }],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "server_tool_use", id: "srv_1", name: "search" }],
+          },
+        ],
+      },
+    ];
+    for (const payload of rejectedMessages) {
+      const res = await t.post("messages", payload);
+      expect(res.status).toBe(400);
+    }
+    expect(t.seen).toHaveLength(0);
+
+    const schema = {
+      type: "object",
+      properties: { ok: { type: "boolean" } },
+      required: ["ok"],
+    };
+    const okRes = await t.post("messages", {
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "redacted_thinking", data: "opaque" },
+            { type: "text", text: "好的" },
+          ],
+        },
+        { role: "user", content: "输出 JSON" },
+      ],
+      output_config: {
+        effort: "medium",
+        format: { type: "json_schema", schema },
+      },
+    });
+    expect(okRes.status).toBe(200);
+    expect(t.seen[0]?.body.response_format).toEqual({
+      type: "json_schema",
+      json_schema: { name: "output", schema, strict: true },
+    });
+  });
 });

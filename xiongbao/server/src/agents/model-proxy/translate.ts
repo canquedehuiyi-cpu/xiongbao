@@ -141,8 +141,16 @@ function extractResponsesToolOutput(
       segments.push(asString(part.text) ?? "");
     } else if (part.type === "input_image") {
       const imagePart = responsesImageToChatPart(part);
-      if (imagePart) imageParts.push(imagePart);
-      else segments.push("[unsupported image content omitted]");
+      if (!imagePart) {
+        throw new UnsupportedTranslationError(
+          "当前模型的 Chat Completions 兼容转换仅支持 function_call_output 中携带 image_url 的 input_image 内容块。",
+        );
+      }
+      imageParts.push(imagePart);
+    } else if (part.type === "input_file") {
+      throw new UnsupportedTranslationError(
+        "当前模型的 Chat Completions 兼容转换不支持 function_call_output 中的 input_file 内容块。",
+      );
     } else {
       segments.push(serializeJson(part, ""));
     }
@@ -214,6 +222,40 @@ function translateResponsesTextFormat(text: unknown): JsonObject | undefined {
   );
 }
 
+function translateAnthropicOutputFormat(
+  format: unknown,
+): JsonObject | undefined {
+  if (format === undefined || format === null) return undefined;
+  if (!isRecord(format)) {
+    throw new UnsupportedTranslationError(
+      "请求参数 output_format 必须是对象，无法转换为 Chat Completions 的 response_format。",
+    );
+  }
+  const formatType = asString(format.type);
+  if (formatType === "json_schema") {
+    const schema = isRecord(format.schema) ? format.schema : undefined;
+    if (!schema) {
+      throw new UnsupportedTranslationError(
+        "请求参数 output_format (json_schema) 必须提供对象类型 schema。",
+      );
+    }
+    const name = asString(format.name)?.trim() || "output";
+    return {
+      type: "json_schema",
+      json_schema: {
+        name,
+        schema,
+        ...(typeof format.strict === "boolean"
+          ? { strict: format.strict }
+          : { strict: true }),
+      },
+    };
+  }
+  throw new UnsupportedTranslationError(
+    `当前模型的 Chat Completions 兼容转换不支持输出格式 output_format.type="${formatType ?? ""}"。`,
+  );
+}
+
 function textFromChatContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -255,16 +297,27 @@ function responsesUserContent(content: unknown): string | JsonObject[] {
       parts.push({ type: "text", text: part });
       continue;
     }
-    if (!isRecord(part)) continue;
+    if (!isRecord(part)) {
+      throw new UnsupportedTranslationError(
+        `当前模型的 Chat Completions 兼容转换不支持用户消息内容项（${typeof part}）。`,
+      );
+    }
     if (part.type === "input_text" || part.type === "text") {
       const text = asString(part.text) ?? "";
       parts.push({ type: "text", text });
     } else if (part.type === "input_image") {
       const imagePart = responsesImageToChatPart(part);
-      if (imagePart) {
-        allText = false;
-        parts.push(imagePart);
+      if (!imagePart) {
+        throw new UnsupportedTranslationError(
+          "当前模型的 Chat Completions 兼容转换仅支持携带 image_url 的 input_image 内容块。",
+        );
       }
+      allText = false;
+      parts.push(imagePart);
+    } else {
+      throw new UnsupportedTranslationError(
+        `当前模型的 Chat Completions 兼容转换不支持用户消息内容块 type="${String(part.type ?? "")}"。`,
+      );
     }
   }
   if (allText) return parts.map((part) => asString(part.text) ?? "").join("");
@@ -277,12 +330,18 @@ function responsesAssistantText(content: unknown): string {
   return content
     .map((part) => {
       if (typeof part === "string") return part;
-      if (!isRecord(part)) return "";
+      if (!isRecord(part)) {
+        throw new UnsupportedTranslationError(
+          `当前模型的 Chat Completions 兼容转换不支持助手消息内容项（${typeof part}）。`,
+        );
+      }
       if (part.type === "output_text" || part.type === "text") {
         return asString(part.text) ?? "";
       }
       if (part.type === "refusal") return asString(part.refusal) ?? "";
-      return "";
+      throw new UnsupportedTranslationError(
+        `当前模型的 Chat Completions 兼容转换不支持助手消息内容块 type="${String(part.type ?? "")}"。`,
+      );
     })
     .join("");
 }
@@ -293,8 +352,21 @@ function responsesSystemText(content: unknown): string {
   return content
     .map((part) => {
       if (typeof part === "string") return part;
-      if (!isRecord(part)) return "";
-      return asString(part.text) ?? "";
+      if (!isRecord(part)) {
+        throw new UnsupportedTranslationError(
+          `当前模型的 Chat Completions 兼容转换不支持系统消息内容项（${typeof part}）。`,
+        );
+      }
+      if (
+        part.type === "input_text" ||
+        part.type === "text" ||
+        (part.type === undefined && typeof part.text === "string")
+      ) {
+        return asString(part.text) ?? "";
+      }
+      throw new UnsupportedTranslationError(
+        `当前模型的 Chat Completions 兼容转换不支持系统消息内容块 type="${String(part.type ?? "")}"。`,
+      );
     })
     .join("");
 }
@@ -562,16 +634,16 @@ function extractAnthropicToolResult(
         segments.push(asString(block.text) ?? "");
       } else if (block.type === "image") {
         const part = anthropicImageToChatPart(block);
-        if (part) {
-          imageParts.push(part);
-        } else if (
-          isRecord(block.source) &&
-          typeof block.source.data === "string"
-        ) {
-          segments.push("[unsupported image content omitted]");
-        } else {
-          segments.push(serializeJson(block, ""));
+        if (!part) {
+          throw new UnsupportedTranslationError(
+            "当前模型的 Chat Completions 兼容转换仅支持 tool_result 中 base64 或 url 来源的图片块。",
+          );
         }
+        imageParts.push(part);
+      } else if (block.type === "document") {
+        throw new UnsupportedTranslationError(
+          "当前模型的 Chat Completions 兼容转换不支持 tool_result 中的 document 内容块。",
+        );
       } else {
         segments.push(serializeJson(block, ""));
       }
@@ -586,19 +658,19 @@ function extractAnthropicToolResult(
     text = segments.filter((segment) => segment.length > 0).join("\n");
   } else if (isRecord(content) && content.type === "image") {
     const part = anthropicImageToChatPart(content);
-    if (part) {
-      imageParts.push(part);
-      text = toolUseId
-        ? `[1 image(s) attached in the following user message for tool_result ${toolUseId}]`
-        : "[1 image(s) attached in the following user message]";
-    } else if (
-      isRecord(content.source) &&
-      typeof content.source.data === "string"
-    ) {
-      text = "[unsupported image content omitted]";
-    } else {
-      text = serializeJson(content, "");
+    if (!part) {
+      throw new UnsupportedTranslationError(
+        "当前模型的 Chat Completions 兼容转换仅支持 tool_result 中 base64 或 url 来源的图片块。",
+      );
     }
+    imageParts.push(part);
+    text = toolUseId
+      ? `[1 image(s) attached in the following user message for tool_result ${toolUseId}]`
+      : "[1 image(s) attached in the following user message]";
+  } else if (isRecord(content) && content.type === "document") {
+    throw new UnsupportedTranslationError(
+      "当前模型的 Chat Completions 兼容转换不支持 tool_result 中的 document 内容块。",
+    );
   } else {
     text = serializeJson(content, "");
   }
@@ -636,7 +708,10 @@ export function messagesToChatCompletions(
         if (isRecord(block) && block.type === "text") {
           return asString(block.text) ?? "";
         }
-        return "";
+        const kind = isRecord(block) ? String(block.type ?? "") : typeof block;
+        throw new UnsupportedTranslationError(
+          `当前模型的 Chat Completions 兼容转换不支持 system 内容块 type="${kind}"。`,
+        );
       })
       .filter((text) => text.length > 0)
       .join("\n\n");
@@ -663,7 +738,11 @@ export function messagesToChatCompletions(
             parts.push({ type: "text", text: block });
             continue;
           }
-          if (!isRecord(block)) continue;
+          if (!isRecord(block)) {
+            throw new UnsupportedTranslationError(
+              `当前模型的 Chat Completions 兼容转换不支持用户消息内容项（${typeof block}）。`,
+            );
+          }
           if (block.type === "tool_result") {
             const toolUseId = asString(block.tool_use_id) ?? "";
             const extracted = extractAnthropicToolResult(
@@ -684,10 +763,17 @@ export function messagesToChatCompletions(
             parts.push({ type: "text", text: asString(block.text) ?? "" });
           } else if (block.type === "image") {
             const imagePart = anthropicImageToChatPart(block);
-            if (imagePart) {
-              allText = false;
-              parts.push(imagePart);
+            if (!imagePart) {
+              throw new UnsupportedTranslationError(
+                "当前模型的 Chat Completions 兼容转换仅支持 base64 或 url 来源的图片块。",
+              );
             }
+            allText = false;
+            parts.push(imagePart);
+          } else {
+            throw new UnsupportedTranslationError(
+              `当前模型的 Chat Completions 兼容转换不支持用户消息内容块 type="${String(block.type ?? "")}"。`,
+            );
           }
         }
         // OpenAI Chat Completions 要求 tool 消息紧贴在上一条 assistant tool_calls 之后；
@@ -716,10 +802,16 @@ export function messagesToChatCompletions(
             texts.push(block);
             continue;
           }
-          if (!isRecord(block)) continue;
+          if (!isRecord(block)) {
+            throw new UnsupportedTranslationError(
+              `当前模型的 Chat Completions 兼容转换不支持助手消息内容项（${typeof block}）。`,
+            );
+          }
           if (block.type === "thinking") {
             const thinking = asString(block.thinking);
             if (thinking) thinkings.push(thinking);
+          } else if (block.type === "redacted_thinking") {
+            // 加密思考块无法在跨厂商 Chat Completions 中解码，安全忽略元数据。
           } else if (block.type === "text") {
             const text = asString(block.text);
             if (text) texts.push(text);
@@ -734,6 +826,10 @@ export function messagesToChatCompletions(
                 arguments: serializeJson(block.input, "{}"),
               },
             });
+          } else {
+            throw new UnsupportedTranslationError(
+              `当前模型的 Chat Completions 兼容转换不支持助手消息内容块 type="${String(block.type ?? "")}"。`,
+            );
           }
         }
         const text = texts.join("");
@@ -744,6 +840,10 @@ export function messagesToChatCompletions(
           ...(reasoning.length > 0 ? { reasoning_content: reasoning } : {}),
           ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
         });
+      } else {
+        throw new UnsupportedTranslationError(
+          `当前模型的 Chat Completions 兼容转换不支持消息角色 "${String(rawMessage.role ?? "")}"。`,
+        );
       }
     }
   }
@@ -812,6 +912,15 @@ export function messagesToChatCompletions(
     if (body.tool_choice.disable_parallel_tool_use === true) {
       out.parallel_tool_calls = false;
     }
+  }
+
+  const rawAnthropicFormat =
+    body.output_format ??
+    (isRecord(body.output_config) ? body.output_config.format : undefined);
+  const anthropicResponseFormat =
+    translateAnthropicOutputFormat(rawAnthropicFormat);
+  if (anthropicResponseFormat) {
+    out.response_format = anthropicResponseFormat;
   }
 
   for (const key of ["max_tokens", "temperature", "top_p"] as const) {
