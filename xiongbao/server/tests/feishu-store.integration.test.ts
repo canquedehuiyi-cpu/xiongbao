@@ -295,6 +295,67 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
     expect(decided.status).toBe("approved");
     expect(decided.decidedVia).toBe("feishu");
 
+    // 迁移 0008：验证 decided_via = "dingtalk" 与 "wecom" 通过 PostgreSQL CHECK 约束，
+    // 且 chat_connections 支持三平台独立并存
+    for (const via of ["dingtalk", "wecom"] as const) {
+      const extraReq = await runAsTenant(alice, () =>
+        approvalStore.open(
+          approvalAction({
+            actorId: alice,
+            botId: `bot-${suite}`,
+            toolRef: "files/write",
+            effect: "write",
+            scope: `${via}.md`,
+            args: { path: `${via}.md` },
+            continuation: {
+              runId: `run-${via}-${suite}`,
+              threadId: `thread-${via}-${suite}`,
+              toolCallId: `tc-${via}-${suite}`,
+              toolName: "files/write",
+              args: { path: `${via}.md` },
+              messages: [],
+              state: {},
+              context: [],
+              forwardedProps: {},
+            },
+          }),
+        ),
+      );
+      try {
+        await runAsTenant(alice, () =>
+          approvalService.decide(alice, extraReq.id, "allow_once", via),
+        );
+        const checked = await runAsTenant(alice, () =>
+          approvalStore.get(alice, extraReq.id),
+        );
+        expect(checked.status).toBe("approved");
+        expect(checked.decidedVia).toBe(via);
+      } finally {
+        await runAsTenant("platform", async () => {
+          await database
+            .delete(approvalRequests)
+            .where(eq(approvalRequests.id, extraReq.id));
+        });
+      }
+
+      const prevPlatformConn = await store.getConnection(via);
+      if (prevPlatformConn) await store.deleteConnection(prevPlatformConn.id);
+      const platformConn = await store.upsertConnection({
+        platform: via,
+        appId: `${via}_app_${suite}`,
+        appName: `${via}应用`,
+        credentialId: cred.id,
+        receiveMode: via === "dingtalk" ? "ws" : "webhook",
+      });
+      try {
+        const fetched = await store.getConnection(via);
+        expect(fetched?.id).toBe(platformConn.id);
+        expect(fetched?.platform).toBe(via);
+      } finally {
+        await store.deleteConnection(platformConn.id);
+      }
+    }
+
     // 写入旧账号关联的 delivery_bindings 行，先验证换绑新飞书账号时清空旧账号绑定
     const testAgentId = `feishu-agent-${suite}`;
     const testChannelId = `feishu-ch-${suite}`;

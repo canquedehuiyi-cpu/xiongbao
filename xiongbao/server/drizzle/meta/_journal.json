@@ -57,6 +57,13 @@
       "when": 1797017460770,
       "tag": "0007_chat_apps_feishu",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797025200000,
+      "tag": "0008_chat_apps_im_vias",
+      "breakpoints": true
     }
   ]
 }

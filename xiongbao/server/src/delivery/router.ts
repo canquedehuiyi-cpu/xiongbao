@@ -20,6 +20,7 @@ import {
   isPersonImTransport,
   PERSON_IM_TRANSPORTS,
   type PersonImTransport,
+  personImLabel,
 } from "./cards";
 import type { ExpoPushTransport } from "./push";
 import type { DeliveryStore } from "./store";
@@ -150,6 +151,10 @@ export function createDeliveryRouter(deps: {
     wechat?: TextTransport;
     /** 飞书企业自建应用发件箱出口（路线图 T-11）；默认关闭（FEISHU_ENABLED）。 */
     feishu?: TextTransport;
+    /** 钉钉 Stream 应用发件箱出口（路线图 T-12）；默认关闭（DINGTALK_ENABLED）。 */
+    dingtalk?: TextTransport;
+    /** 企业微信自建应用发件箱出口（路线图 T-12）；默认关闭（WECOM_ENABLED）。 */
+    wecom?: TextTransport;
     push?: ExpoPushTransport;
   };
   /**
@@ -369,7 +374,7 @@ export function createDeliveryRouter(deps: {
             await deps.store.setInbox(
               roundToClose,
               "failed",
-              `员工设成了不通知，回复没有发到${binding.transport === "feishu" ? "飞书" : "微信"}。`,
+              `员工设成了不通知，回复没有发到${personImLabel(binding.transport)}。`,
             );
             continue;
           }

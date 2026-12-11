@@ -94,6 +94,10 @@ export function createDeliveryRoutes(deps: {
   wechat?: WechatBindDeps;
   /** 飞书企业自建应用开关（FEISHU_ENABLED）；默认 false。 */
   feishu?: boolean;
+  /** 钉钉 Stream 应用开关（DINGTALK_ENABLED）；默认 false。 */
+  dingtalk?: boolean;
+  /** 企业微信自建应用开关（WECOM_ENABLED）；默认 false。 */
+  wecom?: boolean;
 }) {
   const routes = new Hono<{ Variables: AppVariables }>();
   routes.use("*", deps.requireUser, bodyLimit({ maxSize: 64 * 1024 }));
@@ -141,6 +145,8 @@ export function createDeliveryRoutes(deps: {
         push: Boolean(deps.pushProjectId),
         wechat: Boolean(wechat),
         feishu: Boolean(deps.feishu),
+        dingtalk: Boolean(deps.dingtalk),
+        wecom: Boolean(deps.wecom),
       },
       wechat: wechat ? await wechat.summary(c.var.actor.id) : null,
     }),

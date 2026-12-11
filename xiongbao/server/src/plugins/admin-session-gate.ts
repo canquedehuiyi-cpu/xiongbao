@@ -100,6 +100,22 @@ export const FEISHU_ADMIN_PATHS: readonly AdminPathRule[] = [
   },
 ];
 
+/** 钉钉 Stream 应用连接管理（路线图 T-12）：仅持有效管理员能力的请求可读写或停用部署级连接。 */
+export const DINGTALK_ADMIN_PATHS: readonly AdminPathRule[] = [
+  {
+    methods: ["GET", "PUT", "POST", "DELETE"],
+    path: /^\/api\/delivery\/dingtalk\/admin(\/.*)?$/,
+  },
+];
+
+/** 企业微信自建应用连接管理（路线图 T-12）：仅持有效管理员能力的请求可读写或停用部署级连接。 */
+export const WECOM_ADMIN_PATHS: readonly AdminPathRule[] = [
+  {
+    methods: ["GET", "PUT", "POST", "DELETE"],
+    path: /^\/api\/delivery\/wecom\/admin(\/.*)?$/,
+  },
+];
+
 export function createStaleAdminGate(
   requireAdminUser: MiddlewareHandler<{ Variables: AppVariables }>,
   rules: readonly AdminPathRule[] = ADMIN_PATHS,
