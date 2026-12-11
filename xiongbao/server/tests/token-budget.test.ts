@@ -21,6 +21,7 @@ import {
   QUOTA_ADMIN_PATHS,
 } from "../src/plugins/admin-session-gate";
 import {
+  findTokenBudgetExceeded,
   type QuotaService,
   quotaRefusalAsRunError,
   TOKEN_BUDGET_RUN_ERROR_CODE,
@@ -30,6 +31,7 @@ import { createQuotaRoutes } from "../src/quota/routes";
 import {
   computeCallCostMicroUsd,
   defaultTokenBudget,
+  enforcementRowTokens,
   evaluateTokenBudget,
   formatUsdFromMicroUsd,
   parseBudgetInput,
@@ -344,6 +346,73 @@ describe("meteredLanguageModel budget gate (built-in path)", () => {
     expect(shaped.rawEvent.scope).toBe("day");
     expect(shaped.rawEvent.dimension).toBe("cost");
     expect(appendBudgetNotice("raw-options", "msg")).toBe("raw-options");
+  });
+
+  test("unwraps TokenBudgetExceeded wrapped in nested cause or lastError chains and tolerates cycles", async () => {
+    const refusal = new TokenBudgetExceeded(
+      "run",
+      "tokens",
+      120_000,
+      100_000,
+      "run-wrapped",
+      "单次运行 Token 用量已达预算上限。",
+    );
+    const wrapped = new Error("BuiltInAgent failed", {
+      cause: new Error("stream error", { cause: refusal }),
+    });
+    const event = await firstValueFrom(
+      quotaRefusalAsRunError(throwError(() => wrapped)),
+    );
+    const shaped = event as {
+      type: string;
+      code: string;
+      message: string;
+      rawEvent: Record<string, unknown>;
+    };
+    expect(shaped.type).toBe(EventType.RUN_ERROR);
+    expect(shaped.code).toBe(TOKEN_BUDGET_RUN_ERROR_CODE);
+    expect(shaped.rawEvent.used).toBe(120_000);
+    expect(shaped.rawEvent.limit).toBe(100_000);
+
+    const retryLike = Object.assign(new Error("retry failed"), {
+      lastError: refusal,
+    });
+    expect(findTokenBudgetExceeded(retryLike)).toBe(refusal);
+
+    const cyclic = new Error("loop") as Error & { cause?: unknown };
+    cyclic.cause = cyclic;
+    expect(findTokenBudgetExceeded(cyclic)).toBeNull();
+  });
+
+  test("counts known single-sided partial usage in enforcementRowTokens", () => {
+    expect(
+      enforcementRowTokens({
+        totalTokens: null,
+        inputTokens: 120_000,
+        outputTokens: null,
+      }),
+    ).toBe(120_000);
+    expect(
+      enforcementRowTokens({
+        totalTokens: null,
+        inputTokens: null,
+        outputTokens: 35_000,
+      }),
+    ).toBe(35_000);
+    expect(
+      enforcementRowTokens({
+        totalTokens: null,
+        inputTokens: null,
+        outputTokens: null,
+      }),
+    ).toBe(0);
+    expect(
+      enforcementRowTokens({
+        totalTokens: 150_000,
+        inputTokens: 100_000,
+        outputTokens: 50_000,
+      }),
+    ).toBe(150_000);
   });
 });
 

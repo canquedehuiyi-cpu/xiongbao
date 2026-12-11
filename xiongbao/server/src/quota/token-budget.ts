@@ -583,20 +583,23 @@ function parseNullableNumber(
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function rowTotalTokens(row: {
+/**
+ * 预算执行下界使用的单行 token 数：若上游给了 totalTokens 则采用之，
+ * 否则对仅上报单侧的 `partial` 调用累加已知侧（报表汇总仍保持 `null` 诚实口径）。
+ */
+export function enforcementRowTokens(row: {
   totalTokens?: number | null;
   inputTokens?: number | null;
   outputTokens?: number | null;
-}): number | null {
+}): number {
   if (typeof row.totalTokens === "number") return row.totalTokens;
-  if (
-    typeof row.inputTokens === "number" &&
-    typeof row.outputTokens === "number"
-  ) {
-    return row.inputTokens + row.outputTokens;
-  }
-  return null;
+  const input = typeof row.inputTokens === "number" ? row.inputTokens : 0;
+  const output = typeof row.outputTokens === "number" ? row.outputTokens : 0;
+  return input + output;
 }
+
+const enforcementTotalSql = () =>
+  sql`case when ${modelTokenCalls.totalTokens} is null and ${modelTokenCalls.inputTokens} is null and ${modelTokenCalls.outputTokens} is null then null else coalesce(${modelTokenCalls.totalTokens}, coalesce(${modelTokenCalls.inputTokens}, 0) + coalesce(${modelTokenCalls.outputTokens}, 0)) end`;
 
 function addNullable(
   current: number | null,
@@ -991,7 +994,7 @@ export function createTokenBudgetService(
     needCost: boolean,
   ): Promise<{ totalTokens: number; costMicroUsd: number }> => {
     const table = modelTokenCalls;
-    const rowTotal = sql`coalesce(${table.totalTokens}, ${table.inputTokens} + ${table.outputTokens})`;
+    const rowTotal = enforcementTotalSql();
     const clampedCached = sql`case when ${table.inputTokens} is null or ${table.cachedInputTokens} is null then null else least(greatest(${table.cachedInputTokens}, 0), ${table.inputTokens}) end`;
     const filter = and(
       eq(table.tenantId, tenantId),
@@ -1046,7 +1049,7 @@ export function createTokenBudgetService(
 
     for (const row of tenantPending) {
       if (row.startedAt < start || row.startedAt >= end) continue;
-      totalTokens += rowTotalTokens(row) ?? 0;
+      totalTokens += enforcementRowTokens(row);
       if (needCost) {
         const rate = pricingMap.get(pricingKey(row.provider, row.modelName));
         if (rate) {
@@ -1072,7 +1075,7 @@ export function createTokenBudgetService(
     pendingUuids: string[],
   ): Promise<number> => {
     const table = modelTokenCalls;
-    const rowTotal = sql`coalesce(${table.totalTokens}, ${table.inputTokens} + ${table.outputTokens})`;
+    const rowTotal = enforcementTotalSql();
     const [row] = await runAsTenant(tenantId, () =>
       database
         .select({ totalTokens: sql<string | null>`sum(${rowTotal})::text` })
@@ -1090,7 +1093,7 @@ export function createTokenBudgetService(
     let total = parseNullableNumber(row?.totalTokens) ?? 0;
     for (const entry of tenantPending) {
       if (entry.runId === runId) {
-        total += rowTotalTokens(entry) ?? 0;
+        total += enforcementRowTokens(entry);
       }
     }
     return total;

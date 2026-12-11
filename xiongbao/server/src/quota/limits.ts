@@ -172,18 +172,33 @@ export function tokenBudgetRunError(refusal: TokenBudgetExceeded): BaseEvent {
   } as BaseEvent;
 }
 
+/** 沿 `cause` / `lastError` 链查找被 `BuiltInAgent` 或重试封装包裹的 `TokenBudgetExceeded`。 */
+export function findTokenBudgetExceeded(
+  value: unknown,
+  seen: Set<unknown> = new Set(),
+  depth = 0,
+): TokenBudgetExceeded | null {
+  if (depth > 8 || !(value instanceof Error) || seen.has(value)) return null;
+  if (value instanceof TokenBudgetExceeded) return value;
+  seen.add(value);
+  const wrapped = value as Error & { cause?: unknown; lastError?: unknown };
+  return (
+    findTokenBudgetExceeded(wrapped.cause, seen, depth + 1) ??
+    findTokenBudgetExceeded(wrapped.lastError, seen, depth + 1)
+  );
+}
+
 /** A quota refusal on a turn's stream becomes a `RUN_ERROR` and a normal close; anything else passes. */
 export function quotaRefusalAsRunError(
   stream: Observable<BaseEvent>,
 ): Observable<BaseEvent> {
   return stream.pipe(
-    catchError((error: unknown) =>
-      error instanceof QuotaExceeded
-        ? of(quotaRunError(error))
-        : error instanceof TokenBudgetExceeded
-          ? of(tokenBudgetRunError(error))
-          : throwError(() => error),
-    ),
+    catchError((error: unknown) => {
+      if (error instanceof QuotaExceeded) return of(quotaRunError(error));
+      const budgetRefusal = findTokenBudgetExceeded(error);
+      if (budgetRefusal) return of(tokenBudgetRunError(budgetRefusal));
+      return throwError(() => error);
+    }),
   );
 }
 

@@ -277,3 +277,81 @@ test("warns once per run, blocks at ceiling with audit, accounts for pending sin
   expect(types).toContain("model_pricing.updated");
   expect(types).toContain("token_budget.exceeded");
 });
+
+test("counts partial input-only usage toward enforcement while keeping costSummary totalTokens null", async () => {
+  const service = createTokenBudgetService(database, { now: () => fixedNow });
+  await service.upsertBudget(tenantB, tenantB, {
+    perRunTokenLimit: 100_000,
+    dailyTokenLimit: 100_000,
+    monthlyTokenLimit: 0,
+    dailyCostMicroUsd: 0,
+    monthlyCostMicroUsd: 0,
+    softWarnPercent: 80,
+  });
+  const callId = randomUUID();
+  const originalText = `openai/partial-model ${callId}`;
+  const runId = `run-partial-${suite}`;
+  const threadId = `thread-partial-${suite}`;
+  const agentId = `agent-partial-${suite}`;
+  await runAsTenant(tenantB, () =>
+    database.insert(modelTokenCalls).values({
+      tenantId: tenantB,
+      callId,
+      runId,
+      threadId,
+      agentId,
+      executionEpoch: 1,
+      modelRef: randomUUID(),
+      provider: "openai",
+      modelName: "partial-model",
+      credentialId: randomUUID(),
+      credentialDigest: sha256(`cred-${tenantB}`),
+      originalModelFingerprint: sha256(`fp-${tenantB}`),
+      sdkProvider: "openai",
+      sdkModelId: "partial-model",
+      originalText,
+      originalDigest: sha256(originalText),
+      outcome: "completed",
+      usageStatus: "partial",
+      inputTokens: 120_000,
+      outputTokens: null,
+      totalTokens: null,
+      reasoningTokens: null,
+      cachedInputTokens: null,
+      cacheWriteTokens: null,
+      receiptText: JSON.stringify({ callId }),
+      receiptDigest: sha256(JSON.stringify({ callId })),
+      startedAt: fixedNow,
+      observedAt: fixedNow,
+    }),
+  );
+
+  const runBlocked = await service.checkCall({
+    tenantId: tenantB,
+    agentId,
+    threadId,
+    runId,
+  });
+  expect(runBlocked.action).toBe("block");
+  if (runBlocked.action !== "block") throw new Error("expected run block");
+  const runRefusal = runBlocked.refusal as TokenBudgetExceeded;
+  expect(runRefusal.scope).toBe("run");
+  expect(runRefusal.used).toBe(120_000);
+
+  const dayBlocked = await service.checkCall({
+    tenantId: tenantB,
+    agentId,
+    threadId,
+  });
+  expect(dayBlocked.action).toBe("block");
+  if (dayBlocked.action !== "block") throw new Error("expected day block");
+  const dayRefusal = dayBlocked.refusal as TokenBudgetExceeded;
+  expect(dayRefusal.scope).toBe("day");
+  expect(dayRefusal.used).toBe(120_000);
+
+  const summary = await service.costSummary(tenantB, "day", fixedNow);
+  expect(summary.totals.partialCalls).toBe(1);
+  expect(summary.totals.inputTokens).toBe(120_000);
+  expect(summary.totals.totalTokens).toBeNull();
+  expect(summary.totals.complete).toBe(false);
+});
