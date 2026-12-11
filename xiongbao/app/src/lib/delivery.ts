@@ -20,7 +20,7 @@ export type Reachability = {
   /** The server's `delivery_outbox` rows (server/src/delivery/types.ts), newest first. */
   deliveries: {
     id: string;
-    transport: "slack" | "teams" | "sms" | "push" | "wechat";
+    transport: "slack" | "teams" | "sms" | "push" | "wechat" | "feishu";
     kind: "reply" | "question" | "approval" | "attention";
     state:
       | "queued"
@@ -47,6 +47,8 @@ export type Reachability = {
     push: boolean;
     /** 这里开通了微信 ClawBot 扫码绑定。 */
     wechat: boolean;
+    /** 这里开通了飞书企业自建应用接入（默认关闭，需服务端开启 FEISHU_ENABLED）。 */
+    feishu?: boolean;
   };
   /** 这个人的微信绑定（`server/src/delivery/wechat/bind.ts` 的 `summary`），没绑或没开通时是 null。 */
   wechat: WechatSummary | null;
@@ -253,6 +255,140 @@ export function unbindWechatMutationOptions(queryClient: QueryClient) {
       client("/api/delivery/wechat", {
         method: "DELETE",
         fallback: "没解绑成功，请再试一次",
+      }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: deliveryKey }),
+  });
+}
+
+/** 飞书企业自建应用个人绑定状态（`GET /api/delivery/feishu/me`），不含任何密钥或内部编号。 */
+export type FeishuMeSummary = {
+  available: boolean;
+  appName: string | null;
+  bound: {
+    displayName: string | null;
+    boundAt: string;
+  } | null;
+};
+
+/** 一次性飞书个人绑定码（`POST /api/delivery/feishu/link-code`）。 */
+export type FeishuLinkCode = {
+  code: string;
+  expiresAt: string;
+  command: string;
+};
+
+/** 飞书部署级连接状态（`GET /api/delivery/feishu/admin`），绝不返回明文密钥。 */
+export type FeishuAdminConnection = {
+  id: string;
+  appId: string;
+  appName: string | null;
+  receiveMode: "ws" | "webhook";
+  status: "connected" | "error" | "disabled";
+  lastError: string | null;
+  lastConnectedAt: string | null;
+  hasEncryptKey?: boolean;
+  hasVerificationToken?: boolean;
+};
+
+export type FeishuAdminSummary = {
+  enabled: boolean;
+  connection: FeishuAdminConnection | null;
+};
+
+export type SaveFeishuConnectionInput = {
+  appId: string;
+  appSecret?: string;
+  receiveMode: "ws" | "webhook";
+  encryptKey?: string;
+  verificationToken?: string;
+};
+
+export const feishuMeKey = [...deliveryKey, "feishu-me"] as const;
+export const feishuAdminKey = [...deliveryKey, "feishu-admin"] as const;
+
+export function feishuMeQueryOptions(options?: { poll?: boolean }) {
+  return queryOptions({
+    queryKey: feishuMeKey,
+    queryFn: async (): Promise<FeishuMeSummary> => {
+      const response = await client("/api/delivery/feishu/me", {
+        fallback: "读不到飞书绑定状态",
+      });
+      return response.json();
+    },
+    refetchInterval: options?.poll ? 3_000 : 10_000,
+  });
+}
+
+export function issueFeishuLinkCodeMutationOptions() {
+  return mutationOptions({
+    mutationFn: async (): Promise<FeishuLinkCode> => {
+      const response = await client("/api/delivery/feishu/link-code", {
+        method: "POST",
+        fallback: "没拿到关联码，请再试一次",
+      });
+      return response.json();
+    },
+  });
+}
+
+export function unbindFeishuMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: () =>
+      client("/api/delivery/feishu/me", {
+        method: "DELETE",
+        fallback: "没解绑成功，请再试一次",
+      }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: deliveryKey }),
+  });
+}
+
+export function feishuAdminQueryOptions() {
+  return queryOptions({
+    queryKey: feishuAdminKey,
+    queryFn: async (): Promise<FeishuAdminSummary> => {
+      const response = await client("/api/delivery/feishu/admin", {
+        fallback: "读不到飞书应用配置",
+      });
+      return response.json();
+    },
+  });
+}
+
+export function saveFeishuAdminMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (
+      input: SaveFeishuConnectionInput,
+    ): Promise<FeishuAdminSummary> => {
+      const response = await client("/api/delivery/feishu/admin", {
+        method: "PUT",
+        body: input,
+        fallback: "保存飞书应用配置失败",
+      });
+      return response.json();
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: deliveryKey }),
+  });
+}
+
+export function disableFeishuAdminMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async () => {
+      const response = await client("/api/delivery/feishu/admin/disable", {
+        method: "POST",
+        fallback: "停用飞书应用失败",
+      });
+      return response.json();
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: deliveryKey }),
+  });
+}
+
+export function deleteFeishuAdminMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: () =>
+      client("/api/delivery/feishu/admin", {
+        method: "DELETE",
+        fallback: "删除飞书连接失败",
       }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: deliveryKey }),
   });

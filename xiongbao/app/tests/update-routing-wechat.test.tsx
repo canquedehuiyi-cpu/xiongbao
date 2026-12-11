@@ -123,7 +123,14 @@ test("路由是 all 时打开微信：请求里是含 wechat 的显式列表，�
   await waitFor(() => expect(saved.length).toBe(1));
   const sent = saved[0] as { transports: string[] };
   // 现在允许的（"all" 的意思：除微信外全部）加上微信。
-  expect(sent.transports).toEqual(["push", "slack", "teams", "sms", "wechat"]);
+  expect(sent.transports).toEqual([
+    "push",
+    "slack",
+    "teams",
+    "sms",
+    "wechat",
+    "feishu",
+  ]);
 });
 
 test("显式列表里有微信时关掉微信：只保留推送，请求里带的是 push", async () => {
@@ -150,7 +157,7 @@ test("开着微信、其它渠道全开时关掉微信：折回 all", async () =
     wechatAvailable: true,
     wechat: { status: "bound" },
     routing: {
-      progress: ["push", "slack", "teams", "sms", "wechat"],
+      progress: ["push", "slack", "teams", "sms", "wechat", "feishu"],
       decision: "all",
       question: "all",
       attention: "all",

@@ -31,3 +31,11 @@ export function splitChatOrigin(
 export function isFromWechat(messageId: string): boolean {
   return messageId.startsWith("delivery:wechat:");
 }
+
+/**
+ * 飞书来的用户消息：服务器把投递进来的那条消息 ID 记成 `delivery:feishu:<runId>`
+ * （`server/src/delivery/message-id.ts` 的 `FEISHU_MESSAGE_ID_PREFIX`），对话里据此在消息下方标「来自飞书」。
+ */
+export function isFromFeishu(messageId: string): boolean {
+  return messageId.startsWith("delivery:feishu:");
+}

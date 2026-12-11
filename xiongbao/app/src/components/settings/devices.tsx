@@ -40,6 +40,7 @@ const CHANNEL: Record<Delivery["transport"], string> = {
   teams: "Microsoft Teams",
   sms: "短信",
   wechat: "微信",
+  feishu: "飞书",
 };
 
 /**
