@@ -197,4 +197,20 @@ describe("CommandPalette", () => {
       expect(document.documentElement.classList.contains("dark")).toBe(true);
     });
   });
+  test("输入法还在拼字时的回车是选字，不执行命令", async () => {
+    const { view, router } = mountPalette();
+    await view.findByText("首页");
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const input = await view.findByLabelText("搜索命令、页面、会话或员工");
+    fireEvent.change(input, { target: { value: "任务看板" } });
+    // Chromium 标 isComposing；WebKit 在 compositionend 之后补发、只带 keyCode 229。
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    await settleReactWork();
+    expect(router.state.location.pathname).toBe("/");
+    expect(view.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+    // 拼完字再按回车才执行。
+    fireEvent.keyDown(input, { key: "Enter" });
+    await view.findByText("任务看板页");
+  });
 });

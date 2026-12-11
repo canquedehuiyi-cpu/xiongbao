@@ -33,6 +33,7 @@ import { useBotNames } from "@/lib/agents/bot-names";
 import { agentListQueryOptions } from "@/lib/agents/queries";
 import { untitledLine } from "@/lib/channels/label";
 import { channelListQueryOptions } from "@/lib/channels/queries";
+import { isComposing } from "@/lib/composing";
 import { cn } from "@/lib/utils";
 import { useEmployeeCard } from "./employee-card";
 
@@ -325,6 +326,8 @@ function CommandPaletteModal({ onClose }: { onClose: () => void }) {
   }, [filtered]);
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    // 输入法还在拼字：回车是选字、方向键是挑候选、Esc 是放弃拼字，都归输入法。
+    if (isComposing(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
