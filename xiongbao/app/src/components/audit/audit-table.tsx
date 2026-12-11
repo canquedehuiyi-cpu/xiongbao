@@ -188,14 +188,18 @@ export function AuditTable({
       <Table
         containerClassName={rows.length > 0 ? "min-h-0 flex-1" : undefined}
       >
-        <TableHeader>
+        <TableHeader className="sticky top-0 z-10 bg-card/95">
           {table.getHeaderGroups().map((group) => (
-            <TableRow className="hover:bg-transparent" key={group.id}>
+            <TableRow
+              className="border-border/80 hover:bg-transparent"
+              key={group.id}
+            >
               {group.headers
                 .filter((header) => !UNDRAWN.has(header.column.id))
                 .map((header) => (
                   <TableHead
                     className={cn(
+                      "h-9 text-[11.5px] font-medium tracking-[0.02em] text-muted-foreground",
                       header.column.id === "mark" && "w-8 pr-0 pl-4",
                     )}
                     key={header.id}
@@ -213,7 +217,10 @@ export function AuditTable({
             const outcome = outcomeOf(row.original);
             return (
               <TableRow
-                className={OUTCOME_ROW[outcome]}
+                className={cn(
+                  "border-border/60 transition-colors hover:bg-muted/35",
+                  OUTCOME_ROW[outcome],
+                )}
                 data-outcome={outcome}
                 key={row.id}
               >

@@ -36,6 +36,13 @@
       "when": 1796408627401,
       "tag": "0004_project_wiki",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796961600000,
+      "tag": "0005_automation_channel",
+      "breakpoints": true
     }
   ]
 }

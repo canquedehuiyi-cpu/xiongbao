@@ -1,4 +1,3 @@
-import { IconSparkles } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
@@ -10,6 +9,7 @@ import {
   listedEmployees,
 } from "@/components/app-sidebar/roster";
 import { ChannelAvatar } from "@/components/channels/avatar";
+import { CloudFiligree, IP_HERO_IMAGES } from "@/components/layout/ip-motifs";
 import {
   SidebarToggleBar,
   useSidebarToggleVisible,
@@ -171,20 +171,23 @@ function RecruitTile({ pending }: { pending: readonly AgentProfile[] }) {
       <Link
         className={cn(
           cardClassName,
-          "border-[color:var(--wb-market-line,var(--border))] bg-[image:var(--wb-market-glow,none)]",
+          "relative overflow-hidden border-[color:var(--wb-market-line,var(--border))] bg-[image:var(--wb-market-glow,none)]",
         )}
         to="/bots"
       >
-        <span className="flex min-w-0 items-center gap-2.5">
+        <CloudFiligree className="pointer-events-none absolute right-0 top-0 w-[180px]" />
+        <span className="relative z-[1] flex min-w-0 items-center gap-2.5">
           <span
             aria-hidden="true"
-            className={cn(
-              "grid size-[42px] shrink-0 place-items-center rounded-[12px] bg-[image:var(--wb-market-icon,none)] [&>svg]:size-[18px]",
-              TONE.card2,
-              TONE.gold,
-            )}
+            className="grid size-[42px] shrink-0 overflow-hidden rounded-[30%] border border-[color:var(--wb-market-line,var(--border))] bg-[#f7efe4] shadow-[0_4px_12px_var(--wb-gold-glow,transparent)]"
           >
-            <IconSparkles />
+            <img
+              alt=""
+              className="size-full object-cover object-top select-none"
+              decoding="async"
+              draggable={false}
+              src={IP_HERO_IMAGES.lion}
+            />
           </span>
           <span className="flex min-w-0 flex-col">
             <span className="truncate font-semibold text-[14px]">
@@ -198,7 +201,7 @@ function RecruitTile({ pending }: { pending: readonly AgentProfile[] }) {
         {sample ? (
           <span
             className={cn(
-              "truncate rounded-[8px] px-2 py-1.5 text-[12px]",
+              "relative z-[1] truncate rounded-[8px] px-2 py-1.5 text-[12px]",
               TONE.card2,
               TONE.fg2,
             )}

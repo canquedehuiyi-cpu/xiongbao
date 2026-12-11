@@ -9,8 +9,8 @@
 
 | 交付物 | 当前版本 | 获取方式 |
 | --- | --- | --- |
-| 服务端镜像 | `v0.2.13` | `ghcr.io/canquedehuiyi-cpu/xiongbao:v0.2.13`，每个 Release 附 `container-images.json` 记录镜像 digest |
-| 设备端（Windows / Linux） | `device-v0.2.4-rc.1`（未签名内测版） | GitHub Releases 中「熊宝数字员工 设备端」，附 `SHA256SUMS` |
+| 服务端镜像 | `v0.2.21` | `ghcr.io/canquedehuiyi-cpu/xiongbao:v0.2.21`，每个 Release 附 `container-images.json` 记录镜像 digest |
+| 设备端（Windows / Linux） | `device-v0.2.16`（未签名内测版） | 本仓库还没有发布设备端；暂时从旧仓库的 [Release `device-v0.2.16`](https://github.com/canquedehuiyi-cpu/xiongbaowork/releases/tag/device-v0.2.16) 下载，附 `SHA256SUMS` |
 
 ## 能做什么
 
@@ -66,7 +66,7 @@ WSL 使用 Docker Desktop 时先启用该发行版的 WSL Integration，并确�
 
 <!-- g7:linux:begin -->
 ```bash
-XIONGBAO_TAG=${XIONGBAO_TAG:-v0.2.13}
+XIONGBAO_TAG=${XIONGBAO_TAG:-v0.2.21}
 XIONGBAO_IMAGE=${XIONGBAO_IMAGE:-ghcr.io/canquedehuiyi-cpu/xiongbao:$XIONGBAO_TAG}
 docker pull "$XIONGBAO_IMAGE"
 if [ -e .env.delivery ]; then
@@ -108,7 +108,7 @@ echo
 
 <!-- g7:windows:begin -->
 ```powershell
-$XiongbaoTag = if ($env:XIONGBAO_TAG) { $env:XIONGBAO_TAG } else { 'v0.2.13' }
+$XiongbaoTag = if ($env:XIONGBAO_TAG) { $env:XIONGBAO_TAG } else { 'v0.2.21' }
 $XiongbaoImage = if ($env:XIONGBAO_IMAGE) { $env:XIONGBAO_IMAGE } else { "ghcr.io/canquedehuiyi-cpu/xiongbao:$XiongbaoTag" }
 docker pull $XiongbaoImage
 if ($LASTEXITCODE -ne 0) { throw '拉取镜像失败' }
@@ -150,8 +150,9 @@ Git Bash 若使用 `docker -v/-w` 的绝对路径，先设置 `MSYS_NO_PATHCONV=
 
 ## 安装设备端
 
-1. 从 GitHub Releases 下载最新的「熊宝数字员工 设备端」：Windows 用 `.exe` 安装包，Linux 用 `.deb`；
-   用 `SHA256SUMS` 核对下载的文件。
+1. 下载「熊宝数字员工 设备端」：Windows 用 `.exe` 安装包，Linux 用 `.deb`；用 `SHA256SUMS` 核对下载的文件。
+   本仓库还没有发布设备端，目前最新的是旧仓库的
+   [`device-v0.2.16`](https://github.com/canquedehuiyi-cpu/xiongbaowork/releases/tag/device-v0.2.16)，可以配合上面的服务端使用。
 2. 目前是未签名的内测版，Windows 可能弹出 SmartScreen 提示，选「仍要运行」。
    减少误报的做法（签名等人工步骤）在私有运维仓库，不随本仓库发布。
 3. 在网页「设置 › 我的设备」里生成配对码，把服务器地址和配对码分别填进设备端。显示「在线」即可。

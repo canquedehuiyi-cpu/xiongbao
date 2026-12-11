@@ -21,8 +21,8 @@ export const GRID =
  * and the reference's faint top highlight.
  */
 export const CARD_SURFACE = cn(
-  "group/card relative isolate flex min-h-[177px] w-full min-w-0 flex-col overflow-hidden rounded-[16px] border border-border bg-card px-[14px] pt-[12px] pb-[12px] text-left shadow-[inset_0_1px_0_rgb(255_255_255/0.03)] transition-colors",
-  "before:pointer-events-none before:absolute before:inset-0 before:-z-10 before:bg-[radial-gradient(ellipse_at_20%_4%,color-mix(in_oklab,var(--foreground)_7%,transparent),transparent_74%)] before:content-['']",
+  "group/card relative isolate flex min-h-[177px] w-full min-w-0 flex-col overflow-hidden rounded-[16px] border border-border bg-card px-[14px] pt-[12px] pb-[12px] text-left shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] transition-[border-color,box-shadow] duration-150 hover:shadow-[0_10px_24px_-16px_rgb(0_0_0/0.32)]",
+  "before:pointer-events-none before:absolute before:inset-0 before:-z-10 before:bg-[radial-gradient(ellipse_at_16%_0%,color-mix(in_oklab,var(--gold)_9%,transparent),transparent_68%)] before:content-['']",
 );
 
 /**
@@ -31,7 +31,7 @@ export const CARD_SURFACE = cn(
  * still says what it is: its role line reads 个人分身.
  */
 export const PERSONAL_SURFACE =
-  "border-signal/25 before:bg-[radial-gradient(ellipse_at_8%_0,color-mix(in_oklab,var(--signal)_17%,transparent),transparent_75%)]";
+  "border-signal/30 before:bg-[radial-gradient(ellipse_at_8%_0,color-mix(in_oklab,var(--signal)_17%,transparent),transparent_75%)]";
 
 /** The mono ordinal at a card's top left, e.g. `PROFILE / 01`. Wayfinding only, so not announced. */
 export function CardIndex({ kind, index }: { kind: string; index: string }) {

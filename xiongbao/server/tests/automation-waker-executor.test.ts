@@ -101,8 +101,8 @@ function executor(overrides: Partial<WakerAutomationExecutorDeps> = {}) {
   return createWakerAutomationExecutor({
     store,
     channels: {
-      direct: async (actor, agentId) => {
-        calls.push(`direct:${actor.id}:${agentId}`);
+      forAutomation: async (actor, automation, agentId) => {
+        calls.push(`automation:${actor.id}:${automation.id}:${agentId}`);
         return channel;
       },
       recordActivity: async (_actor, channelId, activity) => {
@@ -237,6 +237,33 @@ describe("a firing that runs (AUT3, C2)", () => {
       channelRef: channel.id,
       status: "awaiting_review",
     });
+  });
+
+  test("passes target.instruction to the turn while keeping the short name on the board card", async () => {
+    const detail = "1. 读取本周反馈表\n2. 按严重度排序输出 Markdown 汇总";
+    const automation = await as(() =>
+      store.create({
+        name: `周报汇总 ${randomUUID().slice(0, 4)}`,
+        target: { kind: "waker", agentId: waker, instruction: detail },
+      }),
+    );
+    const { trigger } = await as(() =>
+      store.addTrigger(automation.id, {
+        kind: "schedule",
+        cron: "0 9 * * 1",
+        timezone: "Asia/Shanghai",
+      }),
+    );
+    const firing = await begin(automation.id, trigger.id);
+    await fire(firing);
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.input.instruction).toBe(
+      automationInstruction(automation.name, undefined, detail),
+    );
+    const cards = await cardFor(firing.id);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.title).toBe(automation.name);
   });
 
   test("a turn waiting on a person is recorded as waiting and goes to review", async () => {
@@ -409,6 +436,31 @@ describe("a firing that runs (AUT3, C2)", () => {
     expect((await firingRow(first.id))?.status).toBe("succeeded");
     expect((await firingRow(second.id))?.status).toBe("succeeded");
   });
+  test("firings of two automations of the same Waker do not wait for each other", async () => {
+    const daily = await newAutomation();
+    const weekly = await newAutomation();
+    const first = await begin(daily.automation.id, daily.trigger.id);
+    const second = await begin(weekly.automation.id, weekly.trigger.id);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    turnOutcome = async () => {
+      if (turns.length === 1) await gate;
+      return { replyText: "好了" };
+    };
+    const shared = executor();
+    const both = Promise.all([
+      as(() => shared.run(first)),
+      as(() => shared.run(second)),
+    ]);
+    // Each automation has its own conversation, so the second starts while the first is held.
+    await until(() => turns.length >= 2, "the second automation's turn");
+    release();
+    await both;
+    expect((await firingRow(first.id))?.status).toBe("succeeded");
+    expect((await firingRow(second.id))?.status).toBe("succeeded");
+  });
 });
 
 describe("the gates, in the routine runner's order", () => {
@@ -426,7 +478,8 @@ describe("the gates, in the routine runner's order", () => {
     expect(turns).toHaveLength(0);
     expect(await cardFor(firing.id)).toHaveLength(0);
     // The conversation is resolved first, as the routine runner reads its channel first.
-    expect(calls).toEqual([`direct:${tenant}:${waker}`]);
+    // The automation's own conversation, never the person's direct one with the Waker.
+    expect(calls).toEqual([`automation:${tenant}:${automation.id}:${waker}`]);
   });
 
   test("a paused Waker is skipped", async () => {
@@ -464,7 +517,7 @@ describe("the gates, in the routine runner's order", () => {
     const firing = await begin(automation.id, trigger.id);
     await fire(firing, {
       channels: {
-        direct: async () => {
+        forAutomation: async () => {
           throw new Error("那位 Waker 已不存在");
         },
         recordActivity: async () => {},

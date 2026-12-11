@@ -170,7 +170,7 @@ export function ToolLine({
   ) : running ? (
     <IconLoader2
       aria-hidden
-      className="size-[14px] shrink-0 text-muted-foreground motion-safe:animate-spin"
+      className="size-[14px] shrink-0 text-(--gold,var(--muted-foreground)) motion-safe:animate-spin"
     />
   ) : (
     (icon ?? (
@@ -240,7 +240,9 @@ export function ToolLine({
       </span>
       {detailNode}
       {spent ? (
-        <span className="shrink-0 tabular-nums opacity-70">{spent}</span>
+        <span className="shrink-0 rounded-[5px] bg-muted/65 px-1.5 py-[0.5px] font-mono text-[11.5px] tabular-nums opacity-80">
+          {spent}
+        </span>
       ) : null}
       {why ? (
         <span className="min-w-0 shrink-[100] truncate opacity-70">{why}</span>
@@ -254,7 +256,7 @@ export function ToolLine({
    * column of small events between the Bot's prose rather than as more prose.
    */
   const chip =
-    "inline-flex min-w-0 max-w-full items-center gap-[7px] rounded-[10px] border border-border bg-card px-[10px] py-[5px] shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]";
+    "inline-flex min-w-0 max-w-full items-center gap-[7px] rounded-[10px] border border-border bg-card px-[10px] py-[5px] shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] transition-colors";
 
   if (!children)
     return (
@@ -272,7 +274,7 @@ export function ToolLine({
       <summary
         className={cn(
           chip,
-          "cursor-pointer list-none outline-none hover:border-foreground/15 focus-visible:ring-2 focus-visible:ring-ring/60 [&::-webkit-details-marker]:hidden",
+          "cursor-pointer list-none outline-none hover:border-(--gold-line,var(--border)) focus-visible:ring-2 focus-visible:ring-ring/60 [&::-webkit-details-marker]:hidden",
         )}
       >
         {text}
@@ -286,7 +288,7 @@ export function ToolLine({
        * server wrote for a model, so its `#` is a section marker rather than a page title.
        */}
       <div
-        className={`mt-2 ml-[6px] border-border border-l pl-3 text-muted-foreground text-xs leading-relaxed ${bare ? "" : "max-h-80 overflow-auto"} [&_h1]:text-sm [&_h2]:text-xs [&_h3]:text-xs [&_h4]:text-xs [&_h1]:font-medium [&_h2]:font-medium [&_h3]:font-medium`}
+        className={`mt-2 ml-[7px] border-(--gold-line,var(--border)) border-l-2 pl-3 text-muted-foreground text-xs leading-relaxed ${bare ? "" : "max-h-80 overflow-auto"} [&_h1]:text-sm [&_h2]:text-xs [&_h3]:text-xs [&_h4]:text-xs [&_h1]:font-medium [&_h2]:font-medium [&_h3]:font-medium`}
       >
         {children}
       </div>

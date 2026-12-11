@@ -481,17 +481,13 @@ describe("工作台里的「我」", () => {
     expect(await list.findByRole("button", { name: "退出登录" })).toBeTruthy();
   });
 
-  test("在 /settings/devices 时列表栏只有「电脑与设备」是当前项", async () => {
+  test("在 /settings/devices 时桌面端收起冗余的「我」列表栏，避免与设置导航三重叠", async () => {
     const { view } = renderFrame("/settings/devices");
     await view.findByText("电脑与设备页内容");
-    const list = within(view.getByRole("complementary", { name: "列表栏" }));
-    await list.findByRole("link", { name: "电脑与设备" });
-    const current = list
-      .getAllByRole("link")
-      .filter((link) => link.getAttribute("aria-current") === "page");
-    expect(current.map((link) => link.getAttribute("href"))).toEqual([
-      "/settings/devices",
-    ]);
+    expect(view.queryByRole("complementary", { name: "列表栏" })).toBeNull();
+    expect(
+      document.querySelector("[data-workbench-frame]")?.className,
+    ).toContain("grid-cols-[60px_minmax(0,1fr)]");
   });
 });
 

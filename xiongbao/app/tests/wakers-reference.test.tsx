@@ -333,7 +333,7 @@ test("an employee card is a profile: status · environment badge, 44px face besi
   );
   // The person's own 分身 is the card that wears the local red (theme.css `.staff-card.personal`).
   expect(avatar.hasAttribute("data-personal")).toBe(true);
-  expect(avatar.className).toContain("border-signal/25");
+  expect(avatar.className).toContain("border-signal/30");
   // Each footer value is bold after its label, so the fact is read whole.
   const footer = avatar.querySelector("[data-card-footer]") as HTMLElement;
   expect(footer.querySelector("[data-task-count]")?.textContent).toBe(

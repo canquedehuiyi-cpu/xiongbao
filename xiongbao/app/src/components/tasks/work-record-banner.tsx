@@ -40,19 +40,19 @@ export function WorkRecordBanner({
   return (
     <section
       aria-label="工作记录"
-      className="relative overflow-hidden rounded-[18px] border border-border bg-card px-[13px] pt-[13px] pb-[13px] shadow-[inset_0_1px_0_rgb(255_255_255/0.03)] md:px-[16px]"
+      className="relative overflow-hidden rounded-[18px] border border-border/90 bg-card px-[14px] pt-[14px] pb-[14px] shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] md:px-[18px]"
       data-slot="work-record-banner"
     >
-      {/* The reference's `.telemetry` light: a pool in the top-left corner, under the content. */}
+      {/* Subtle warm-gold + foreground pool in the top-left corner, under the content. */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_7%_0,color-mix(in_oklab,var(--foreground)_5%,transparent),transparent_60%)]"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_8%_0,color-mix(in_oklab,var(--gold)_8%,transparent),transparent_56%)]"
       />
       <div className="relative flex min-h-[32px] flex-wrap items-center justify-between gap-[10px]">
-        <h2 className="flex items-center gap-[7px] font-bold text-[17px] leading-[24px] tracking-[-0.02em]">
+        <h2 className="flex items-center gap-[7px] font-bold text-[16.5px] leading-[24px] tracking-[-0.02em]">
           <IconActivity
             aria-hidden="true"
-            className="size-[18px] text-foreground/80"
+            className="size-[17px] text-(--gold,var(--foreground))"
           />
           工作记录
         </h2>

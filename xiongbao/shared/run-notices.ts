@@ -125,6 +125,25 @@ export function repeatedCheckNotice(times: number): string {
   return `You have run the same kind of successful check ${times} times. If the acceptance criteria are met, deliver now and list what is still imperfect; otherwise work only on what the criteria still require instead of adding new checks.`;
 }
 
+const READ_TARGET_CHARS = 160;
+
+/**
+ * Sent on that one call only when a run keeps reading small line windows of the same file without
+ * modifying it (`toolkit/src/runtime/repeated-checks.ts`, T-07). Long research runs looped across
+ * dozens of narrow `sed -n` / `awk` / `head` / `tail` / `computer_read_file` slices on one saved
+ * file instead of searching or reading a broader section. Once per target file per turn, never on
+ * the last step, and never written into the conversation.
+ */
+export function repeatedReadNotice(target: string, times: number): string {
+  const cleaned = target.replace(/\s*[\r\n]+\s*/g, " ").trim() || "this file";
+  const chars = Array.from(cleaned);
+  const shown =
+    chars.length > READ_TARGET_CHARS
+      ? `${chars.slice(0, READ_TARGET_CHARS - 1).join("")}…`
+      : cleaned;
+  return `You have read small line slices of ${shown} ${times} times without editing it. Instead of continuing narrow slice-by-slice reads, search it with computer_grep (or rg) for the exact terms you need, read a larger section at once, or move on to writing the deliverable from what you already have.`;
+}
+
 /**
  * Sent when a run's answer ends on a promise of work it did not do: "I'll fetch the rest now", and
  * no call after it. `promise` is the model's own sentence, quoted back as it wrote it.

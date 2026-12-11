@@ -4,6 +4,11 @@ import { motion, useReducedMotion } from "motion/react";
 import { useState } from "react";
 import { ProviderLogo } from "@/components/auth/provider-logo";
 import { BrandLogo } from "@/components/layout/brand-logo";
+import {
+  CloudFiligree,
+  IP_HERO_IMAGES,
+  type IpHeroId,
+} from "@/components/layout/ip-motifs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
@@ -340,6 +345,20 @@ function SignScreen() {
     </div>
   );
 
+  const [hero, setHero] =
+    useState<Extract<IpHeroId, "street" | "cyber" | "guofeng">>("street");
+  const heroOptions: readonly {
+    id: Extract<IpHeroId, "street" | "cyber" | "guofeng">;
+    label: string;
+    caption: string;
+  }[] = [
+    { id: "street", label: "潮酷街头", caption: "小管家 · 你的专属分身" },
+    { id: "cyber", label: "酷炫科技", caption: "研发与工程员工 · 本机协同" },
+    { id: "guofeng", label: "华贵国风", caption: "企业级安全底线 · 审批可控" },
+  ];
+  const currentHero =
+    heroOptions.find((option) => option.id === hero) ?? heroOptions[0];
+
   const prefersReducedMotion = useReducedMotion();
   const hidden = {
     opacity: 0,
@@ -351,138 +370,201 @@ function SignScreen() {
   };
 
   return (
-    <div className="flex flex-col h-dvh w-full items-center justify-center -mt-12">
-      <motion.div
-        animate="shown"
-        className="flex-1 flex w-full max-w-[380px] flex-col items-center justify-center p-4"
-        initial="hidden"
-        variants={{
-          hidden: {},
-          shown: { transition: { staggerChildren: ENTRANCE_STAGGER_SECONDS } },
-        }}
+    <div className="flex min-h-dvh w-full flex-col bg-background lg:flex-row">
+      {/* 左侧品牌展板：融入勇小熊官方 IP 造型与低噪祥云金纹，传达私有化与安全底线。 */}
+      <aside
+        aria-label="品牌介绍"
+        className="relative hidden flex-col justify-between overflow-hidden border-border border-r bg-sidebar p-10 lg:flex lg:w-[46%] xl:w-[44%]"
       >
+        <CloudFiligree className="pointer-events-none absolute -right-6 bottom-8 w-[440px]" />
+        <div className="relative z-[1] flex items-center gap-3">
+          <BrandLogo
+            className="rounded-[12px] border border-gold-line shadow-[0_6px_18px_var(--gold-soft)]"
+            size={40}
+          />
+          <div>
+            <div className="font-semibold text-[15px] tracking-tight">
+              {appConfig.brand.productName}
+            </div>
+            {appConfig.brand.englishName ? (
+              <div className="font-mono text-[11px] text-gold uppercase tracking-[0.14em]">
+                {appConfig.brand.englishName}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="relative z-[1] my-6 flex flex-col items-center text-center">
+          <div className="rounded-[26px] border border-gold-line bg-[radial-gradient(circle_at_50%_45%,var(--gold-soft),transparent_72%)] p-2 shadow-[0_14px_38px_var(--gold-soft)]">
+            <div className="h-[228px] w-[172px] overflow-hidden rounded-[20px] bg-[#f7efe4]">
+              <img
+                alt={currentHero.label}
+                className="size-full object-cover object-top select-none"
+                decoding="async"
+                draggable={false}
+                src={IP_HERO_IMAGES[currentHero.id]}
+              />
+            </div>
+          </div>
+          <div className="mt-4 flex items-center gap-1.5">
+            {heroOptions.map((option) => (
+              <button
+                aria-pressed={hero === option.id}
+                className="cursor-pointer rounded-full border border-border bg-transparent px-3 py-1 font-medium text-[11.5px] text-muted-foreground transition-colors hover:text-foreground aria-pressed:border-gold-line aria-pressed:bg-gold-soft aria-pressed:text-gold"
+                key={option.id}
+                onClick={() => setHero(option.id)}
+                type="button"
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <h2 className="mt-4 font-semibold text-[21px] leading-snug tracking-[-0.02em]">
+            {currentHero.caption}
+          </h2>
+          <p className="mt-1.5 max-w-[340px] text-pretty text-[13px] text-muted-foreground leading-relaxed">
+            账号、对话、任务和审计日志都存在你自己的数据库里。付款和公开发布一定会停下来，交给你本人确认。
+          </p>
+        </div>
+
+        <div className="relative z-[1] grid grid-cols-2 gap-4 border-border border-t pt-5 text-[12px]">
+          <div>
+            <div className="font-semibold text-foreground">行级隔离 RLS</div>
+            <div className="mt-0.5 text-muted-foreground">
+              多租户数据严格边界
+            </div>
+          </div>
+          <div>
+            <div className="font-semibold text-foreground">本机与云端协同</div>
+            <div className="mt-0.5 text-muted-foreground">
+              随时查看实时画面并接管
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* 右侧高信任登录表单区 */}
+      <div className="flex flex-1 flex-col items-center justify-center p-6">
         <motion.div
-          transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
-          variants={{ hidden, shown }}
-          className="flex items-center justify-center"
+          animate="shown"
+          className="flex w-full max-w-[384px] flex-col items-center justify-center"
+          initial="hidden"
+          variants={{
+            hidden: {},
+            shown: {
+              transition: { staggerChildren: ENTRANCE_STAGGER_SECONDS },
+            },
+          }}
         >
-          {/* The brand, as the workbench sidebar draws it: 熊宝's mask on its gold frame. */}
-          <BrandLogo className="rounded-[14px]" size={56} />
-        </motion.div>
-        {appConfig.brand.englishName ? (
-          <motion.p
-            className="mt-6 flex items-center gap-[8px] font-mono text-[10px] text-muted-foreground uppercase tracking-[0.14em]"
+          <motion.div
+            transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
+            variants={{ hidden, shown }}
+            className="flex items-center justify-center"
+          >
+            <BrandLogo
+              className="rounded-[14px] border border-gold-line shadow-[0_8px_22px_var(--gold-soft)]"
+              size={54}
+            />
+          </motion.div>
+          {appConfig.brand.englishName ? (
+            <motion.p
+              className="mt-5 flex items-center gap-[8px] font-mono text-[10px] text-muted-foreground uppercase tracking-[0.14em]"
+              transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
+              variants={{ hidden, shown }}
+            >
+              <span
+                aria-hidden="true"
+                className="h-[2px] w-[12px] rounded-[2px] bg-signal"
+              />
+              {appConfig.brand.englishName}
+            </motion.p>
+          ) : null}
+          <motion.h1
+            className="mt-2.5 text-center font-semibold text-[26px] leading-[1.18] tracking-[-0.03em]"
             transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
             variants={{ hidden, shown }}
           >
-            <span
-              aria-hidden="true"
-              className="h-[2px] w-[12px] rounded-[2px] bg-signal"
-            />
-            {appConfig.brand.englishName}
-          </motion.p>
-        ) : null}
-        <motion.h1
-          className="mt-3 text-center font-bold text-[28px] leading-[1.15] tracking-[-0.04em]"
-          transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
-          variants={{ hidden, shown }}
-        >
-          登录 {appConfig.brand.productName}
-        </motion.h1>
-        <motion.div
-          className="mt-7 w-full rounded-[18px] border border-border bg-card p-5 shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]"
-          transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
-          variants={{ hidden, shown }}
-        >
-          {options?.ssoRequired ? (
-            <p className="mb-3 text-center text-sm text-muted-foreground">
-              你的组织要求使用单点登录。
-            </p>
-          ) : null}
-          {providers.length > 0 && !options?.ssoRequired ? (
-            providerButtons
-          ) : options?.sso ||
-            options?.ssoRequired ||
-            options?.emailPassword ? null : (
-            <p className="text-center text-sm text-muted-foreground">
-              这个部署没有配置任何登录方式。
-            </p>
-          )}
-          {/*
-           * An address and a password: the way in for a person no provider covers, and the way a
-           * tenant is created at all — the server's `user.create` hook gives whoever registers a Free
-           * subscription and a 分身 before the screen below them has finished loading.
-           *
-           * Kept out of sight when an administrator requires single sign-on, because that is exactly
-           * when the server refuses a password (see the auth hooks' `isPasswordPath` guard). Offering
-           * it there would be a form whose only answer is "your organization requires single sign-on".
-           */}
-          {options?.emailPassword && !options?.ssoRequired ? (
-            <form className="mt-3" onSubmit={handlePasswordSubmit}>
-              {providers.length > 0 ? (
-                <div className="mb-3 flex items-center gap-3">
-                  <Separator className="flex-1" />
-                  <span className="text-muted-foreground text-xs">或</span>
-                  <Separator className="flex-1" />
-                </div>
-              ) : null}
-              {passwordFields}
-            </form>
-          ) : null}
-          {/*
-           * The way in for a company that runs its own identity provider.
-           *
-           * Below the buttons, because a deployment with both has more people arriving through the
-           * buttons: the registered providers are for the companies whose IdP was added by hand.
-           */}
-          {options?.sso ? (
-            <form className="mt-3" onSubmit={handleDomainSignIn}>
-              {providers.length > 0 ? (
-                <div className="mb-3 flex items-center gap-3">
-                  <Separator className="flex-1" />
-                  <span className="text-muted-foreground text-xs">或</span>
-                  <Separator className="flex-1" />
-                </div>
-              ) : null}
-              <Input
-                aria-label="企业邮箱"
-                autoComplete="email"
-                onChange={(event) => setEmail(event.target.value)}
-                placeholder="you@company.com"
-                required
-                type="email"
-                value={email}
-              />
-              <Button
-                className="mt-2 h-10 w-full tracking-tight"
-                disabled={opening !== null || email.trim().length === 0}
-                size="lg"
-                type="submit"
-                variant="outline"
+            登录 {appConfig.brand.productName}
+          </motion.h1>
+          <motion.div
+            className="mt-6 w-full rounded-[16px] border border-border bg-card p-5 shadow-[0_12px_32px_rgb(0_0_0/0.08),inset_0_1px_0_rgb(255_255_255/0.04)]"
+            transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
+            variants={{ hidden, shown }}
+          >
+            {options?.ssoRequired ? (
+              <p className="mb-3 text-center text-sm text-muted-foreground">
+                你的组织要求使用单点登录。
+              </p>
+            ) : null}
+            {providers.length > 0 && !options?.ssoRequired ? (
+              providerButtons
+            ) : options?.sso ||
+              options?.ssoRequired ||
+              options?.emailPassword ? null : (
+              <p className="text-center text-sm text-muted-foreground">
+                这个部署没有配置任何登录方式。
+              </p>
+            )}
+            {options?.emailPassword && !options?.ssoRequired ? (
+              <form className="mt-3" onSubmit={handlePasswordSubmit}>
+                {providers.length > 0 ? (
+                  <div className="mb-3 flex items-center gap-3">
+                    <Separator className="flex-1" />
+                    <span className="text-muted-foreground text-xs">或</span>
+                    <Separator className="flex-1" />
+                  </div>
+                ) : null}
+                {passwordFields}
+              </form>
+            ) : null}
+            {options?.sso ? (
+              <form className="mt-3" onSubmit={handleDomainSignIn}>
+                {providers.length > 0 ? (
+                  <div className="mb-3 flex items-center gap-3">
+                    <Separator className="flex-1" />
+                    <span className="text-muted-foreground text-xs">或</span>
+                    <Separator className="flex-1" />
+                  </div>
+                ) : null}
+                <Input
+                  aria-label="企业邮箱"
+                  autoComplete="email"
+                  onChange={(event) => setEmail(event.target.value)}
+                  placeholder="you@company.com"
+                  required
+                  type="email"
+                  value={email}
+                />
+                <Button
+                  className="mt-2 h-10 w-full tracking-tight"
+                  disabled={opening !== null || email.trim().length === 0}
+                  size="lg"
+                  type="submit"
+                  variant="outline"
+                >
+                  {opening === "sso" ? "正在打开…" : "使用企业账户继续"}
+                </Button>
+              </form>
+            ) : null}
+            {options?.ssoRequired && providers.length > 0 ? (
+              <details className="mt-4 text-sm">
+                <summary className="cursor-pointer text-center text-muted-foreground">
+                  管理员登录
+                </summary>
+                <div className="mt-3">{providerButtons}</div>
+              </details>
+            ) : null}
+            {error ? (
+              <p
+                className="mt-3 rounded-[12px] border border-signal/30 bg-signal-soft px-3 py-2 text-[13px] text-signal-ink"
+                role="alert"
               >
-                {opening === "sso" ? "正在打开…" : "使用企业账户继续"}
-              </Button>
-            </form>
-          ) : null}
-          {/* The administrators' audited break-glass while SSO is required; everybody else is refused. */}
-          {options?.ssoRequired && providers.length > 0 ? (
-            <details className="mt-4 text-sm">
-              <summary className="cursor-pointer text-center text-muted-foreground">
-                管理员登录
-              </summary>
-              <div className="mt-3">{providerButtons}</div>
-            </details>
-          ) : null}
-          {error ? (
-            <p
-              className="mt-3 rounded-[12px] border border-signal/30 bg-signal-soft px-3 py-2 text-[13px] text-signal-ink"
-              role="alert"
-            >
-              {error}
-            </p>
-          ) : null}
+                {error}
+              </p>
+            ) : null}
+          </motion.div>
         </motion.div>
-      </motion.div>
+      </div>
     </div>
   );
 }

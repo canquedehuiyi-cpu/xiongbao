@@ -4,6 +4,7 @@ import * as WebBrowser from "expo-web-browser";
 import { useEffect, useRef } from "react";
 import { authClient, serverUrl } from "../src/auth";
 import { notificationDestination } from "../src/links";
+import { usePalette } from "../src/ui";
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -14,6 +15,7 @@ Notifications.setNotificationHandler({
   }),
 });
 export default function Layout() {
+  const palette = usePalette();
   const { data: session } = authClient.useSession();
   const pending = useRef<unknown>(null);
   const handled = useRef<string | null>(null);
@@ -40,7 +42,16 @@ export default function Layout() {
     return () => subscription.remove();
   }, [session]);
   return (
-    <Stack screenOptions={{ headerBackTitle: "Back" }}>
+    <Stack
+      screenOptions={{
+        headerBackTitle: "Back",
+        headerStyle: { backgroundColor: palette.bg },
+        headerTintColor: palette.fg,
+        headerTitleStyle: { fontWeight: "700", fontSize: 16 },
+        headerShadowVisible: false,
+        contentStyle: { backgroundColor: palette.bg },
+      }}
+    >
       <Stack.Screen name="index" options={{ title: "熊宝" }} />
       <Stack.Screen name="conversation" options={{ title: "Conversation" }} />
       <Stack.Screen name="approvals" options={{ title: "Approval inbox" }} />

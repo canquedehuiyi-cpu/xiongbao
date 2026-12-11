@@ -130,6 +130,8 @@ export function DecisionCard({
             !card.current?.contains(focused)
           )
             return;
+          // A summary's Enter opens what it folds (查看具体内容), so the person can read before deciding.
+          if (focused instanceof Element && focused.closest("summary")) return;
           event.preventDefault();
           send();
         },

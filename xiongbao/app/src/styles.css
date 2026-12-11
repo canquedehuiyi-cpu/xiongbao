@@ -147,6 +147,139 @@ html {
   );
 }
 
+/*
+ * 上面两块是共用色板，也就是「经典」皮肤的原外观（经典不覆盖任何样式）。默认皮肤（熊宝，没有
+ * `data-skin`）的「宣纸描金 / 玄墨鎏金」写在下面两块里，覆盖共用块的每个颜色令牌；鎏金令牌只有默认
+ * 皮肤有，别的皮肤上组件里的 `var(--gold, 原色)` 才会落到原色。
+ * 选择器逐个排除已发布的其他皮肤，而不是写 `:not([data-skin])`：缓存了已下线皮肤名的浏览器，第一帧
+ * `<html>` 上带着那个名字，也要画默认外观。加一套皮肤要在这里加一个 `:not(...)`。
+ * tests/skin-palette-scope.test.ts 守着。
+ */
+:root:not([data-skin="classic"]):not([data-skin="openduet"]):not(
+  [data-skin="opendots"]
+):not([data-skin="openmuse"]) {
+  color-scheme: light;
+  /*
+   * 熊宝「宣纸描金」浅色体系：取色自勇小熊 IP 设定稿的温润宣纸米白、沉墨正文、朱砂印泥红与细腻鎏金，
+   * 对标国际一线生产力应用的克制层次。所有读字配对均满足 WCAG AA/AAA，且中性底色保持极低彩度（c < 0.01）。
+   */
+  --background: oklch(0.976 0.006 82);
+  --foreground: oklch(0.165 0.006 60);
+  --card: oklch(0.996 0.002 82);
+  --card-foreground: oklch(0.165 0.006 60);
+  --popover: oklch(0.996 0.002 82);
+  --popover-foreground: oklch(0.165 0.006 60);
+  --primary: oklch(0.165 0.006 60);
+  --primary-foreground: oklch(0.985 0.004 82);
+  --secondary: oklch(0.942 0.008 80);
+  --secondary-foreground: oklch(0.165 0.006 60);
+  --muted: oklch(0.955 0.007 80);
+  --muted-foreground: oklch(0.47 0.008 65);
+  --faint: oklch(0.505 0.007 65);
+  --accent: oklch(0.942 0.008 80);
+  --accent-foreground: oklch(0.165 0.006 60);
+  --destructive: oklch(0.525 0.195 25);
+  --success: oklch(0.56 0.13 160);
+  --border: oklch(0.25 0.018 70 / 10%);
+  --input: oklch(0.25 0.018 70 / 15%);
+  --ring: oklch(0.525 0.195 25);
+  /* 朱砂信号红：选中标记、未读角标、高危警示，正文级仍满足 WCAG AA。 */
+  --signal: oklch(0.525 0.195 25);
+  --signal-foreground: oklch(1 0 0);
+  --signal-ink: oklch(0.505 0.195 25);
+  --signal-soft: oklch(0.525 0.195 25 / 9%);
+  /* 系统审批蓝：与员工消息与品牌红严格隔离，专司治理与验收。 */
+  --approval-accent: oklch(0.51 0.18 258);
+  /* 鎏金点缀与低噪祥云纹：取自熊宝金圈与祥云刺绣，克制用于品牌高光。 */
+  --gold: oklch(0.61 0.125 76);
+  --gold-soft: oklch(0.61 0.125 76 / 11%);
+  --gold-line: oklch(0.61 0.125 76 / 28%);
+  --cloud-ink: oklch(0.61 0.125 76 / 9%);
+  --chart-1: oklch(0.525 0.195 25);
+  --chart-2: oklch(0.61 0.125 76);
+  --chart-3: oklch(0.47 0.008 65);
+  --chart-4: oklch(0.68 0.008 70);
+  --chart-5: oklch(0.84 0.007 78);
+  --radius: 0.75rem;
+  --sidebar: oklch(0.952 0.008 80);
+  --sidebar-foreground: oklch(0.165 0.006 60);
+  --sidebar-primary: oklch(0.165 0.006 60);
+  --sidebar-primary-foreground: oklch(0.985 0.004 82);
+  --sidebar-accent: oklch(0.996 0.002 82);
+  --sidebar-accent-foreground: oklch(0.165 0.006 60);
+  --sidebar-border: oklch(0.25 0.018 70 / 10%);
+  --sidebar-ring: oklch(0.525 0.195 25);
+  /* 哑光宣纸质感：极柔暖光 + 细腻卡片内光泽。 */
+  --app-backdrop:
+    radial-gradient(ellipse at 72% 0, oklch(0.998 0.003 82) 0, transparent 56%),
+    var(--background);
+  --card-sheen: linear-gradient(
+    155deg,
+    oklch(1 0 0 / 0%),
+    oklch(0.22 0.012 72 / 1.4%) 78%
+  );
+}
+
+:root:not([data-skin="classic"]):not([data-skin="openduet"]):not(
+  [data-skin="opendots"]
+):not([data-skin="openmuse"]).dark {
+  color-scheme: dark;
+  /*
+   * 熊宝「玄墨鎏金」深色体系：暖调玄墨黑底色 + 精密 1px 发丝边 + 细腻鎏金高光 + 朱砂信号红。
+   * 对标 Linear × Claude Desktop 精密质感，低眩光且层次清晰。
+   */
+  --background: oklch(0.155 0.005 288);
+  --foreground: oklch(0.968 0.004 80);
+  --card: oklch(0.202 0.006 288);
+  --card-foreground: oklch(0.968 0.004 80);
+  --popover: oklch(0.235 0.007 288);
+  --popover-foreground: oklch(0.968 0.004 80);
+  --primary: oklch(0.968 0.004 80);
+  --primary-foreground: oklch(0.155 0.005 288);
+  --secondary: oklch(0.242 0.007 288);
+  --secondary-foreground: oklch(0.968 0.004 80);
+  --muted: oklch(0.218 0.006 288);
+  --muted-foreground: oklch(0.76 0.006 75);
+  --faint: oklch(0.675 0.006 75);
+  --accent: oklch(0.278 0.008 288);
+  --accent-foreground: oklch(0.968 0.004 80);
+  --destructive: oklch(0.68 0.2 24);
+  --success: oklch(0.73 0.145 158);
+  --border: oklch(1 0 0 / 8.5%);
+  --input: oklch(1 0 0 / 11.5%);
+  --ring: oklch(0.655 0.205 25);
+  --signal: oklch(0.655 0.205 25);
+  --signal-foreground: oklch(0.155 0.005 288);
+  --signal-ink: oklch(0.79 0.125 22);
+  --signal-soft: oklch(0.655 0.205 25 / 12%);
+  --approval-accent: oklch(0.72 0.15 255);
+  --gold: oklch(0.795 0.118 82);
+  --gold-soft: oklch(0.795 0.118 82 / 13%);
+  --gold-line: oklch(0.795 0.118 82 / 26%);
+  --cloud-ink: oklch(0.795 0.118 82 / 7.5%);
+  --chart-1: oklch(0.655 0.205 25);
+  --chart-2: oklch(0.795 0.118 82);
+  --chart-3: oklch(0.76 0.006 75);
+  --chart-4: oklch(0.55 0.006 286);
+  --chart-5: oklch(0.36 0.006 286);
+  --sidebar: oklch(0.176 0.005 288);
+  --sidebar-foreground: oklch(0.968 0.004 80);
+  --sidebar-primary: oklch(0.968 0.004 80);
+  --sidebar-primary-foreground: oklch(0.155 0.005 288);
+  --sidebar-accent: oklch(0.222 0.007 288);
+  --sidebar-accent-foreground: oklch(0.985 0.004 80);
+  --sidebar-border: oklch(1 0 0 / 8.5%);
+  --sidebar-ring: oklch(0.655 0.205 25);
+  --app-backdrop:
+    radial-gradient(ellipse at 72% 0, oklch(0.212 0.008 78) 0, transparent 54%),
+    var(--background);
+  --card-sheen: linear-gradient(
+    155deg,
+    oklch(1 0 0 / 2.2%),
+    oklch(1 0 0 / 0%) 78%
+  );
+}
+
 * {
   box-sizing: border-box;
 }
@@ -215,6 +348,9 @@ body {
   --color-signal-ink: var(--signal-ink);
   --color-signal-soft: var(--signal-soft);
   --color-approval-accent: var(--approval-accent);
+  --color-gold: var(--gold, var(--muted-foreground));
+  --color-gold-soft: var(--gold-soft, transparent);
+  --color-gold-line: var(--gold-line, var(--border));
   --color-faint: var(--faint);
   --font-mono:
     ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;

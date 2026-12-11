@@ -148,7 +148,12 @@ export function latestChannelWith(
   let latest: ChannelSummary | undefined;
   let latestAt = "";
   for (const channel of channels ?? []) {
-    if (channel.agentIds.length !== 1 || channel.agentIds[0] !== agentId)
+    // An automation's own conversation is not where you left off with the Dot: its firings land there.
+    if (
+      channel.agentIds.length !== 1 ||
+      channel.agentIds[0] !== agentId ||
+      channel.automation
+    )
       continue;
     const at = channel.lastMessageAt ?? channel.createdAt;
     if (at > latestAt) {

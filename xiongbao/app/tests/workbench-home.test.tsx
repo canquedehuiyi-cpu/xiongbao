@@ -1031,10 +1031,10 @@ describe("工作台首页", () => {
     expect(stat(view, "今日完成")).toContain("—");
   });
 
-  test("手机上不横向溢出：页面一列是 minmax(0,1fr)、两边留白，六个数三列两行，应用格子三列", async () => {
+  test("手机上不横向溢出：页面一列是 minmax(0,1fr)、两边留白，六个数三列两行，应用格子双列不溢出", async () => {
     const { view } = renderHome();
     const heading = await view.findByRole("heading", { level: 1 });
-    const page = heading.parentElement as HTMLElement;
+    const page = heading.closest("header")?.parentElement as HTMLElement;
     // 默认的 `auto` 列会被今日动态里不换行的长标题撑宽，整页（连同四个数、应用格子）就伸出屏幕右边。
     expect(page.className).toContain("grid-cols-[minmax(0,1fr)]");
     expect(page.className).toContain("px-[13px]");
@@ -1051,10 +1051,10 @@ describe("工作台首页", () => {
 
     const apps = within(view.getByRole("region", { name: "应用" }));
     const grid = apps.getByRole("list");
-    // 手机上固定三列、均分宽度（`repeat(3,minmax(0,1fr))`）；够宽时才是每格至少 120px 的自动列数。
-    expect(grid.className.split(" ")).toContain("grid-cols-3");
+    // 手机上双列、均分宽度；够宽时每格至少 176px 自适应列数。
+    expect(grid.className.split(" ")).toContain("grid-cols-2");
     expect(grid.className).toContain(
-      "md:grid-cols-[repeat(auto-fill,minmax(120px,1fr))]",
+      "md:grid-cols-[repeat(auto-fill,minmax(176px,1fr))]",
     );
     expect(grid.className).not.toMatch(/(^| )grid-cols-\[repeat\(auto-fill/);
     for (const item of apps.getAllByRole("listitem")) {
