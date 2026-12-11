@@ -687,4 +687,282 @@ describe("转换模式边界保护", () => {
     expect(body.error.type).toBe("invalid_request_error");
     expect(t.seen).toHaveLength(0);
   });
+
+  test("Responses text.format 转换为 response_format，不支持或残缺格式返回 400", async () => {
+    const t = setup(upstreamOf("zhipu", "glm-4.5"), () =>
+      Response.json({
+        id: "c-fmt",
+        model: "glm-4.5",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: '{"ok":true}' },
+            finish_reason: "stop",
+          },
+        ],
+      }),
+    );
+
+    const schema = {
+      type: "object",
+      properties: { ok: { type: "boolean" } },
+      required: ["ok"],
+      additionalProperties: false,
+    };
+    const r1 = await t.post("responses", {
+      input: "返回 JSON",
+      text: {
+        format: {
+          type: "json_schema",
+          name: "check_result",
+          description: "校验结果",
+          schema,
+          strict: true,
+        },
+      },
+    });
+    expect(r1.status).toBe(200);
+    expect(t.seen[0]?.body.response_format).toEqual({
+      type: "json_schema",
+      json_schema: {
+        name: "check_result",
+        description: "校验结果",
+        schema,
+        strict: true,
+      },
+    });
+
+    const r2 = await t.post("responses", {
+      input: "返回对象",
+      text: { format: { type: "json_object" } },
+    });
+    expect(r2.status).toBe(200);
+    expect(t.seen[1]?.body.response_format).toEqual({ type: "json_object" });
+
+    const r3 = await t.post("responses", {
+      input: "使用不支持格式",
+      text: {
+        format: { type: "grammar", syntax: "lark", definition: "s: 'a'" },
+      },
+    });
+    expect(r3.status).toBe(400);
+    expect(t.seen).toHaveLength(2);
+
+    const r4 = await t.post("responses", {
+      input: "缺少 schema",
+      text: { format: { type: "json_schema", name: "broken" } },
+    });
+    expect(r4.status).toBe(400);
+    expect(t.seen).toHaveLength(2);
+  });
+
+  test("Anthropic tool_result 与 Responses function_call_output 的图片保留为关联 user 消息的 image_url", async () => {
+    const t = setup(upstreamOf("qwen", "qwen3-coder-plus"), () =>
+      Response.json({
+        id: "c-img",
+        model: "qwen3-coder-plus",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "已看到截图" },
+            finish_reason: "stop",
+          },
+        ],
+      }),
+    );
+    const res = await t.post("messages", {
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_shot",
+              name: "screenshot",
+              input: {},
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_shot",
+              content: [
+                { type: "text", text: "captured 1280x720" },
+                {
+                  type: "image",
+                  source: {
+                    type: "base64",
+                    media_type: "image/png",
+                    data: "iVBORw0KGgo=",
+                  },
+                },
+                {
+                  type: "image",
+                  source: { type: "url", url: "https://example.com/view.png" },
+                },
+              ],
+            },
+            { type: "text", text: "请检查按钮位置" },
+          ],
+        },
+      ],
+    });
+    expect(res.status).toBe(200);
+    const sentMessages = t.seen[0]?.body.messages as Array<
+      Record<string, unknown>
+    >;
+    expect(sentMessages).toHaveLength(3);
+    const toolMsg = sentMessages[1];
+    expect(toolMsg?.role).toBe("tool");
+    expect(toolMsg?.tool_call_id).toBe("toolu_shot");
+    expect(String(toolMsg?.content)).toContain("captured 1280x720");
+    expect(String(toolMsg?.content)).not.toContain("iVBORw0KGgo=");
+    expect(sentMessages[2]).toEqual({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "Attached image(s) returned by tool_result (toolu_shot):",
+        },
+        {
+          type: "image_url",
+          image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+        },
+        {
+          type: "image_url",
+          image_url: { url: "https://example.com/view.png" },
+        },
+        { type: "text", text: "请检查按钮位置" },
+      ],
+    });
+
+    const rRes = await t.post("responses", {
+      input: [
+        {
+          type: "function_call",
+          call_id: "call_shot",
+          name: "screenshot",
+          arguments: "{}",
+        },
+        {
+          type: "function_call_output",
+          call_id: "call_shot",
+          output: [
+            { type: "input_text", text: "ok" },
+            {
+              type: "input_image",
+              image_url: "data:image/png;base64,AAAA",
+              detail: "high",
+            },
+          ],
+        },
+      ],
+    });
+    expect(rRes.status).toBe(200);
+    const rMessages = t.seen[1]?.body.messages as Array<
+      Record<string, unknown>
+    >;
+    expect(rMessages).toHaveLength(3);
+    expect(String(rMessages[1]?.content)).not.toContain("AAAA");
+    expect(rMessages[2]).toEqual({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "Attached image(s) returned by function_call_output (call_shot):",
+        },
+        {
+          type: "image_url",
+          image_url: { url: "data:image/png;base64,AAAA", detail: "high" },
+        },
+      ],
+    });
+  });
+
+  test("上游 message.refusal 与流式 delta.refusal 在 Responses 与 Messages 两侧完整保留", async () => {
+    const nonStream = setup(upstreamOf("zhipu", "glm-4.5"), () =>
+      Response.json({
+        id: "c-ref",
+        model: "glm-4.5",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: null,
+              refusal: "无法协助执行该危险操作。",
+            },
+            finish_reason: "stop",
+          },
+        ],
+      }),
+    );
+
+    const respJson = (await (
+      await nonStream.post("responses", { input: "test" })
+    ).json()) as {
+      status: string;
+      output_text: string;
+      output: Array<{ type: string; content: Array<Record<string, unknown>> }>;
+    };
+    expect(respJson.status).toBe("completed");
+    expect(respJson.output_text).toBe("");
+    expect(respJson.output[0]?.type).toBe("message");
+    expect(respJson.output[0]?.content).toEqual([
+      { type: "refusal", refusal: "无法协助执行该危险操作。" },
+    ]);
+
+    const msgJson = (await (
+      await nonStream.post("messages", { messages: [] })
+    ).json()) as { content: Array<Record<string, unknown>> };
+    expect(msgJson.content).toEqual([
+      { type: "text", text: "无法协助执行该危险操作。" },
+    ]);
+
+    const streamProxy = setup(upstreamOf("zhipu", "glm-4.5"), () =>
+      streamFromStrings([
+        'data: {"id":"s-ref","model":"glm-4.5","choices":[{"index":0,"delta":{"refusal":"无法"}}]}\n\n',
+        'data: {"id":"s-ref","model":"glm-4.5","choices":[{"index":0,"delta":{"refusal":"协助"},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+    );
+
+    const respFrames = parseSseFrames(
+      await (
+        await streamProxy.post("responses", { input: "test", stream: true })
+      ).text(),
+    );
+    expect(
+      respFrames
+        .filter((frame) => frame.event === "response.refusal.delta")
+        .map((frame) => frame.data.delta),
+    ).toEqual(["无法", "协助"]);
+    const respDone = respFrames.find(
+      (frame) => frame.event === "response.completed",
+    );
+    const doneResponse = respDone?.data.response as {
+      output: Array<{ content: Array<Record<string, unknown>> }>;
+    };
+    expect(doneResponse.output[0]?.content).toEqual([
+      { type: "refusal", refusal: "无法协助" },
+    ]);
+
+    const msgFrames = parseSseFrames(
+      await (
+        await streamProxy.post("messages", { messages: [], stream: true })
+      ).text(),
+    );
+    expect(
+      msgFrames
+        .filter((frame) => frame.event === "content_block_delta")
+        .map((frame) => frame.data.delta),
+    ).toEqual([
+      { type: "text_delta", text: "无法" },
+      { type: "text_delta", text: "协助" },
+    ]);
+    expect(msgFrames[msgFrames.length - 1]?.event).toBe("message_stop");
+  });
 });

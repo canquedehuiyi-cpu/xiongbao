@@ -15,6 +15,11 @@ import { chatCompletionsUsage } from "./usage";
  * 双向转换；原生兼容端点（DeepSeek 双协议、OpenAI Responses、Anthropic Messages）继续在 `proxy.ts` 零开销直通。
  */
 
+/** 当调用方传入无法无损映射到 Chat Completions 的请求约束时抛出，由代理转为 HTTP 400。 */
+export class UnsupportedTranslationError extends Error {
+  override name = "UnsupportedTranslationError";
+}
+
 type JsonObject = Record<string, unknown>;
 
 type ChatToolCall = {
@@ -68,6 +73,147 @@ function reasoningFrom(value: JsonObject | undefined): string | undefined {
   return direct !== undefined && direct.length > 0 ? direct : undefined;
 }
 
+function refusalFrom(value: JsonObject | undefined): string | undefined {
+  if (!value) return undefined;
+  const direct = asString(value.refusal);
+  if (direct !== undefined && direct.length > 0) return direct;
+  if (!Array.isArray(value.content)) return undefined;
+  const joined = value.content
+    .map((part) =>
+      isRecord(part) && part.type === "refusal"
+        ? (asString(part.refusal) ?? "")
+        : "",
+    )
+    .join("");
+  return joined.length > 0 ? joined : undefined;
+}
+
+function anthropicImageToChatPart(block: JsonObject): JsonObject | null {
+  if (!isRecord(block.source)) return null;
+  const sourceType = asString(block.source.type);
+  if (sourceType === "base64") {
+    const mediaType = asString(block.source.media_type) ?? "image/png";
+    const data = asString(block.source.data);
+    if (!data) return null;
+    return {
+      type: "image_url",
+      image_url: { url: `data:${mediaType};base64,${data}` },
+    };
+  }
+  if (sourceType === "url") {
+    const url = asString(block.source.url);
+    if (!url) return null;
+    return { type: "image_url", image_url: { url } };
+  }
+  return null;
+}
+
+function responsesImageToChatPart(part: JsonObject): JsonObject | null {
+  const url =
+    asString(part.image_url) ??
+    (isRecord(part.image_url) ? asString(part.image_url.url) : undefined);
+  if (!url) return null;
+  const detail =
+    asString(part.detail) ??
+    (isRecord(part.image_url) ? asString(part.image_url.detail) : undefined);
+  return {
+    type: "image_url",
+    image_url: { url, ...(detail ? { detail } : {}) },
+  };
+}
+
+function extractResponsesToolOutput(
+  output: unknown,
+  callId: string,
+): { content: string; imageParts: JsonObject[] } {
+  if (!Array.isArray(output)) {
+    return { content: serializeJson(output, ""), imageParts: [] };
+  }
+  const imageParts: JsonObject[] = [];
+  const segments: string[] = [];
+  for (const part of output) {
+    if (typeof part === "string") {
+      segments.push(part);
+      continue;
+    }
+    if (!isRecord(part)) continue;
+    if (part.type === "input_text" || part.type === "text") {
+      segments.push(asString(part.text) ?? "");
+    } else if (part.type === "input_image") {
+      const imagePart = responsesImageToChatPart(part);
+      if (imagePart) imageParts.push(imagePart);
+      else segments.push("[unsupported image content omitted]");
+    } else {
+      segments.push(serializeJson(part, ""));
+    }
+  }
+  if (imageParts.length === 0) {
+    return { content: serializeJson(output, ""), imageParts: [] };
+  }
+  segments.push(
+    callId
+      ? `[${imageParts.length} image(s) attached in the following user message for function_call_output ${callId}]`
+      : `[${imageParts.length} image(s) attached in the following user message]`,
+  );
+  return {
+    content: segments.filter((segment) => segment.length > 0).join("\n"),
+    imageParts: [
+      {
+        type: "text",
+        text: callId
+          ? `Attached image(s) returned by function_call_output (${callId}):`
+          : "Attached image(s) returned by function_call_output:",
+      },
+      ...imageParts,
+    ],
+  };
+}
+
+function translateResponsesTextFormat(text: unknown): JsonObject | undefined {
+  if (text === undefined || text === null) return undefined;
+  if (!isRecord(text)) {
+    throw new UnsupportedTranslationError(
+      "请求参数 text 必须是对象，无法转换为 Chat Completions 请求。",
+    );
+  }
+  const format = text.format;
+  if (format === undefined || format === null) return undefined;
+  if (!isRecord(format)) {
+    throw new UnsupportedTranslationError(
+      "请求参数 text.format 必须是对象，无法转换为 Chat Completions 的 response_format。",
+    );
+  }
+  const formatType = asString(format.type);
+  if (formatType === "text" || formatType === "json_object") {
+    return { type: formatType };
+  }
+  if (formatType === "json_schema") {
+    const name = asString(format.name)?.trim();
+    const schema = isRecord(format.schema) ? format.schema : undefined;
+    if (!name || !schema) {
+      throw new UnsupportedTranslationError(
+        "请求参数 text.format (json_schema) 必须提供非空 name 与对象类型 schema。",
+      );
+    }
+    return {
+      type: "json_schema",
+      json_schema: {
+        name,
+        schema,
+        ...(typeof format.description === "string"
+          ? { description: format.description }
+          : {}),
+        ...(typeof format.strict === "boolean"
+          ? { strict: format.strict }
+          : {}),
+      },
+    };
+  }
+  throw new UnsupportedTranslationError(
+    `当前模型的 Chat Completions 兼容转换不支持输出格式 text.format.type="${formatType ?? ""}"。`,
+  );
+}
+
 function textFromChatContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -114,20 +260,10 @@ function responsesUserContent(content: unknown): string | JsonObject[] {
       const text = asString(part.text) ?? "";
       parts.push({ type: "text", text });
     } else if (part.type === "input_image") {
-      const url =
-        asString(part.image_url) ??
-        (isRecord(part.image_url) ? asString(part.image_url.url) : undefined);
-      if (url) {
+      const imagePart = responsesImageToChatPart(part);
+      if (imagePart) {
         allText = false;
-        const detail =
-          asString(part.detail) ??
-          (isRecord(part.image_url)
-            ? asString(part.image_url.detail)
-            : undefined);
-        parts.push({
-          type: "image_url",
-          image_url: { url, ...(detail ? { detail } : {}) },
-        });
+        parts.push(imagePart);
       }
     }
   }
@@ -201,13 +337,37 @@ export function responsesToChatCompletions(
     pendingAssistant = null;
   };
 
+  let pendingToolImages: JsonObject[] = [];
+  const flushToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    messages.push({ role: "user", content: pendingToolImages });
+    pendingToolImages = [];
+  };
+  const pushUserWithPendingImages = (content: string | JsonObject[]) => {
+    if (pendingToolImages.length === 0) {
+      messages.push({ role: "user", content });
+      return;
+    }
+    const trailing: JsonObject[] =
+      typeof content === "string"
+        ? content.length > 0
+          ? [{ type: "text", text: content }]
+          : []
+        : content;
+    messages.push({
+      role: "user",
+      content: [...pendingToolImages, ...trailing],
+    });
+    pendingToolImages = [];
+  };
+
   if (typeof body.input === "string") {
     messages.push({ role: "user", content: body.input });
   } else if (Array.isArray(body.input)) {
     for (const rawItem of body.input) {
       if (typeof rawItem === "string") {
         flushAssistant();
-        messages.push({ role: "user", content: rawItem });
+        pushUserWithPendingImages(rawItem);
         continue;
       }
       if (!isRecord(rawItem)) continue;
@@ -215,11 +375,13 @@ export function responsesToChatCompletions(
       const role = asString(rawItem.role);
 
       if (itemType === "reasoning") {
+        flushToolImages();
         const text = responsesReasoningText(rawItem);
         if (text.length > 0) ensureAssistant().reasonings.push(text);
         continue;
       }
       if (itemType === "function_call") {
+        flushToolImages();
         const name = asString(rawItem.name);
         if (!name) continue;
         const callId =
@@ -239,20 +401,26 @@ export function responsesToChatCompletions(
       if (itemType === "function_call_output") {
         flushAssistant();
         const callId = asString(rawItem.call_id) ?? "";
+        const extracted = extractResponsesToolOutput(rawItem.output, callId);
         messages.push({
           role: "tool",
           tool_call_id: callId,
-          content: serializeJson(rawItem.output, ""),
+          content: extracted.content,
         });
+        if (extracted.imageParts.length > 0) {
+          pendingToolImages.push(...extracted.imageParts);
+        }
         continue;
       }
       if (role === "assistant") {
+        flushToolImages();
         const text = responsesAssistantText(rawItem.content);
         ensureAssistant().texts.push(text);
         continue;
       }
       if (role === "system" || role === "developer") {
         flushAssistant();
+        flushToolImages();
         messages.push({
           role: "system",
           content: responsesSystemText(rawItem.content),
@@ -261,13 +429,11 @@ export function responsesToChatCompletions(
       }
       if (role === "user") {
         flushAssistant();
-        messages.push({
-          role: "user",
-          content: responsesUserContent(rawItem.content),
-        });
+        pushUserWithPendingImages(responsesUserContent(rawItem.content));
       }
     }
     flushAssistant();
+    flushToolImages();
   }
 
   const out: JsonObject = { model: modelName, messages };
@@ -329,6 +495,10 @@ export function responsesToChatCompletions(
   if (isRecord(body.reasoning) && typeof body.reasoning.effort === "string") {
     out.reasoning_effort = body.reasoning.effort;
   }
+  const responseFormat = translateResponsesTextFormat(body.text);
+  if (responseFormat) {
+    out.response_format = responseFormat;
+  }
   if (body.stream === true) {
     out.stream = true;
     out.stream_options = isRecord(body.stream_options)
@@ -339,28 +509,84 @@ export function responsesToChatCompletions(
   return isDeepSeekModelName(modelName) ? withToolTurnReasoning(out) : out;
 }
 
-function serializeAnthropicToolResult(
+function extractAnthropicToolResult(
   content: unknown,
   isError: unknown,
-): string {
+  toolUseId: string,
+): { content: string; imageParts: JsonObject[] } {
+  const imageParts: JsonObject[] = [];
   let text: string;
   if (typeof content === "string") {
     text = content;
   } else if (Array.isArray(content)) {
-    text = content
-      .map((block) => {
-        if (typeof block === "string") return block;
-        if (!isRecord(block)) return "";
-        if (block.type === "text") return asString(block.text) ?? "";
-        return serializeJson(block, "");
-      })
-      .join("\n");
+    const segments: string[] = [];
+    for (const block of content) {
+      if (typeof block === "string") {
+        segments.push(block);
+        continue;
+      }
+      if (!isRecord(block)) continue;
+      if (block.type === "text") {
+        segments.push(asString(block.text) ?? "");
+      } else if (block.type === "image") {
+        const part = anthropicImageToChatPart(block);
+        if (part) {
+          imageParts.push(part);
+        } else if (
+          isRecord(block.source) &&
+          typeof block.source.data === "string"
+        ) {
+          segments.push("[unsupported image content omitted]");
+        } else {
+          segments.push(serializeJson(block, ""));
+        }
+      } else {
+        segments.push(serializeJson(block, ""));
+      }
+    }
+    if (imageParts.length > 0) {
+      segments.push(
+        toolUseId
+          ? `[${imageParts.length} image(s) attached in the following user message for tool_result ${toolUseId}]`
+          : `[${imageParts.length} image(s) attached in the following user message]`,
+      );
+    }
+    text = segments.filter((segment) => segment.length > 0).join("\n");
+  } else if (isRecord(content) && content.type === "image") {
+    const part = anthropicImageToChatPart(content);
+    if (part) {
+      imageParts.push(part);
+      text = toolUseId
+        ? `[1 image(s) attached in the following user message for tool_result ${toolUseId}]`
+        : "[1 image(s) attached in the following user message]";
+    } else if (
+      isRecord(content.source) &&
+      typeof content.source.data === "string"
+    ) {
+      text = "[unsupported image content omitted]";
+    } else {
+      text = serializeJson(content, "");
+    }
   } else {
     text = serializeJson(content, "");
   }
-  return isError === true && !text.startsWith("Error:")
-    ? `Error: ${text}`
-    : text;
+  const labeledImages: JsonObject[] =
+    imageParts.length > 0
+      ? [
+          {
+            type: "text",
+            text: toolUseId
+              ? `Attached image(s) returned by tool_result (${toolUseId}):`
+              : "Attached image(s) returned by tool_result:",
+          },
+          ...imageParts,
+        ]
+      : [];
+  return {
+    content:
+      isError === true && !text.startsWith("Error:") ? `Error: ${text}` : text,
+    imageParts: labeledImages,
+  };
 }
 
 /** 将 Anthropic Messages 请求体转换为标准 Chat Completions 请求体。 */
@@ -397,6 +623,7 @@ export function messagesToChatCompletions(
         }
         if (!Array.isArray(content)) continue;
         const toolResults: ChatMessage[] = [];
+        const toolImageParts: JsonObject[] = [];
         const parts: JsonObject[] = [];
         let allText = true;
         for (const block of content) {
@@ -406,46 +633,41 @@ export function messagesToChatCompletions(
           }
           if (!isRecord(block)) continue;
           if (block.type === "tool_result") {
+            const toolUseId = asString(block.tool_use_id) ?? "";
+            const extracted = extractAnthropicToolResult(
+              block.content,
+              block.is_error,
+              toolUseId,
+            );
             toolResults.push({
               role: "tool",
-              tool_call_id: asString(block.tool_use_id) ?? "",
-              content: serializeAnthropicToolResult(
-                block.content,
-                block.is_error,
-              ),
+              tool_call_id: toolUseId,
+              content: extracted.content,
             });
+            if (extracted.imageParts.length > 0) {
+              allText = false;
+              toolImageParts.push(...extracted.imageParts);
+            }
           } else if (block.type === "text") {
             parts.push({ type: "text", text: asString(block.text) ?? "" });
-          } else if (block.type === "image" && isRecord(block.source)) {
-            const sourceType = asString(block.source.type);
-            if (sourceType === "base64") {
-              const mediaType =
-                asString(block.source.media_type) ?? "image/png";
-              const data = asString(block.source.data);
-              if (data) {
-                allText = false;
-                parts.push({
-                  type: "image_url",
-                  image_url: { url: `data:${mediaType};base64,${data}` },
-                });
-              }
-            } else if (sourceType === "url") {
-              const url = asString(block.source.url);
-              if (url) {
-                allText = false;
-                parts.push({ type: "image_url", image_url: { url } });
-              }
+          } else if (block.type === "image") {
+            const imagePart = anthropicImageToChatPart(block);
+            if (imagePart) {
+              allText = false;
+              parts.push(imagePart);
             }
           }
         }
-        // OpenAI Chat Completions 要求 tool 消息紧贴在上一条 assistant tool_calls 之后。
+        // OpenAI Chat Completions 要求 tool 消息紧贴在上一条 assistant tool_calls 之后；
+        // tool_result 中的图片随后置入关联 user 消息的 image_url 片段，兼容不支持多模态 tool 消息的上游。
         messages.push(...toolResults);
-        if (parts.length > 0) {
+        const combinedParts = [...toolImageParts, ...parts];
+        if (combinedParts.length > 0) {
           messages.push({
             role: "user",
             content: allText
-              ? parts.map((part) => asString(part.text) ?? "").join("")
-              : parts,
+              ? combinedParts.map((part) => asString(part.text) ?? "").join("")
+              : combinedParts,
           });
         }
       } else if (role === "assistant") {
@@ -672,6 +894,7 @@ export function chatCompletionsToResponses(
 
   const reasoning = reasoningFrom(message);
   const text = textFromChatContent(message?.content);
+  const refusal = refusalFrom(message);
   const toolCalls = extractChatToolCalls(message);
 
   const output: JsonObject[] = [];
@@ -683,13 +906,27 @@ export function chatCompletionsToResponses(
       summary: [{ type: "summary_text", text: reasoning }],
     });
   }
-  if (text.length > 0 || (toolCalls.length === 0 && reasoning === undefined)) {
+  const messageContent: JsonObject[] = [];
+  if (text.length > 0) {
+    messageContent.push({ type: "output_text", text, annotations: [] });
+  }
+  if (refusal !== undefined) {
+    messageContent.push({ type: "refusal", refusal });
+  }
+  if (
+    messageContent.length === 0 &&
+    toolCalls.length === 0 &&
+    reasoning === undefined
+  ) {
+    messageContent.push({ type: "output_text", text: "", annotations: [] });
+  }
+  if (messageContent.length > 0) {
     output.push({
       id: `msg_${randomUUID()}`,
       type: "message",
       status: "completed",
       role: "assistant",
-      content: [{ type: "output_text", text, annotations: [] }],
+      content: messageContent,
     });
   }
   for (const call of toolCalls) {
@@ -742,6 +979,7 @@ export function chatCompletionsToMessages(
 
   const reasoning = reasoningFrom(message);
   const text = textFromChatContent(message?.content);
+  const refusal = refusalFrom(message);
   const toolCalls = extractChatToolCalls(message);
 
   const content: JsonObject[] = [];
@@ -750,6 +988,9 @@ export function chatCompletionsToMessages(
   }
   if (text.length > 0) {
     content.push({ type: "text", text });
+  }
+  if (refusal !== undefined) {
+    content.push({ type: "text", text: refusal });
   }
   for (const call of toolCalls) {
     content.push({
@@ -883,12 +1124,52 @@ export function createChatStreamTranslator(
   // Responses 流状态
   let reasoningItem: { id: string; outputIndex: number; text: string } | null =
     null;
-  let messageItem: { id: string; outputIndex: number; text: string } | null =
-    null;
+  type ResponsesMessagePart = {
+    contentIndex: number;
+    kind: "output_text" | "refusal";
+    text: string;
+  };
+  let messageItem: {
+    id: string;
+    outputIndex: number;
+    nextContentIndex: number;
+    textPart: ResponsesMessagePart | null;
+    refusalPart: ResponsesMessagePart | null;
+  } | null = null;
   const toolsBySlot = new Map<number, BufferedTool>();
 
-  // Messages 流状态（thinking/text 实时输出；tool_calls 按 slot 聚合后在收尾按 index 顺序输出，防止交错分片破坏 Anthropic 块序）
-  let openBlock: { index: number; kind: "thinking" | "text" } | null = null;
+  // Messages 流状态（thinking/text/refusal 实时输出；tool_calls 按 slot 聚合后在收尾按 index 顺序输出，防止交错分片破坏 Anthropic 块序）
+  let openBlock: {
+    index: number;
+    kind: "thinking" | "text" | "refusal";
+  } | null = null;
+
+  const ensureResponsesMessage = (out: string[]) => {
+    if (!messageItem) {
+      messageItem = {
+        id: `msg_${randomUUID()}`,
+        outputIndex: nextIndex,
+        nextContentIndex: 0,
+        textPart: null,
+        refusalPart: null,
+      };
+      nextIndex += 1;
+      out.push(
+        formatSse("response.output_item.added", {
+          type: "response.output_item.added",
+          output_index: messageItem.outputIndex,
+          item: {
+            id: messageItem.id,
+            type: "message",
+            status: "in_progress",
+            role: "assistant",
+            content: [],
+          },
+        }),
+      );
+    }
+    return messageItem;
+  };
 
   const ensureResponsesStarted = (out: string[]) => {
     if (started) return;
@@ -998,6 +1279,7 @@ export function createChatStreamTranslator(
 
     const reasoningDelta = reasoningFrom(delta);
     const textDelta = asString(delta.content);
+    const refusalDelta = refusalFrom(delta);
     const rawToolDeltas = Array.isArray(delta.tool_calls)
       ? delta.tool_calls
       : [];
@@ -1047,44 +1329,63 @@ export function createChatStreamTranslator(
       }
 
       if (textDelta !== undefined && textDelta.length > 0) {
-        if (!messageItem) {
-          messageItem = {
-            id: `msg_${randomUUID()}`,
-            outputIndex: nextIndex,
+        const item = ensureResponsesMessage(out);
+        if (!item.textPart) {
+          item.textPart = {
+            contentIndex: item.nextContentIndex,
+            kind: "output_text",
             text: "",
           };
-          nextIndex += 1;
-          out.push(
-            formatSse("response.output_item.added", {
-              type: "response.output_item.added",
-              output_index: messageItem.outputIndex,
-              item: {
-                id: messageItem.id,
-                type: "message",
-                status: "in_progress",
-                role: "assistant",
-                content: [],
-              },
-            }),
-          );
+          item.nextContentIndex += 1;
           out.push(
             formatSse("response.content_part.added", {
               type: "response.content_part.added",
-              item_id: messageItem.id,
-              output_index: messageItem.outputIndex,
-              content_index: 0,
+              item_id: item.id,
+              output_index: item.outputIndex,
+              content_index: item.textPart.contentIndex,
               part: { type: "output_text", text: "", annotations: [] },
             }),
           );
         }
-        messageItem.text += textDelta;
+        item.textPart.text += textDelta;
         out.push(
           formatSse("response.output_text.delta", {
             type: "response.output_text.delta",
-            item_id: messageItem.id,
-            output_index: messageItem.outputIndex,
-            content_index: 0,
+            item_id: item.id,
+            output_index: item.outputIndex,
+            content_index: item.textPart.contentIndex,
             delta: textDelta,
+          }),
+        );
+      }
+
+      if (refusalDelta !== undefined && refusalDelta.length > 0) {
+        const item = ensureResponsesMessage(out);
+        if (!item.refusalPart) {
+          item.refusalPart = {
+            contentIndex: item.nextContentIndex,
+            kind: "refusal",
+            text: "",
+          };
+          item.nextContentIndex += 1;
+          out.push(
+            formatSse("response.content_part.added", {
+              type: "response.content_part.added",
+              item_id: item.id,
+              output_index: item.outputIndex,
+              content_index: item.refusalPart.contentIndex,
+              part: { type: "refusal", refusal: "" },
+            }),
+          );
+        }
+        item.refusalPart.text += refusalDelta;
+        out.push(
+          formatSse("response.refusal.delta", {
+            type: "response.refusal.delta",
+            item_id: item.id,
+            output_index: item.outputIndex,
+            content_index: item.refusalPart.contentIndex,
+            delta: refusalDelta,
           }),
         );
       }
@@ -1193,6 +1494,28 @@ export function createChatStreamTranslator(
       );
     }
 
+    if (refusalDelta !== undefined && refusalDelta.length > 0) {
+      if (openBlock?.kind !== "refusal") {
+        closeOpenMessageBlock(out);
+        openBlock = { index: nextIndex, kind: "refusal" };
+        nextIndex += 1;
+        out.push(
+          formatSse("content_block_start", {
+            type: "content_block_start",
+            index: openBlock.index,
+            content_block: { type: "text", text: "" },
+          }),
+        );
+      }
+      out.push(
+        formatSse("content_block_delta", {
+          type: "content_block_delta",
+          index: openBlock.index,
+          delta: { type: "text_delta", text: refusalDelta },
+        }),
+      );
+    }
+
     for (const rawCall of rawToolDeltas) {
       if (!isRecord(rawCall)) continue;
       const slot =
@@ -1276,37 +1599,77 @@ export function createChatStreamTranslator(
         });
       }
       if (messageItem) {
+        const orderedParts = [messageItem.textPart, messageItem.refusalPart]
+          .filter(
+            (
+              part,
+            ): part is {
+              contentIndex: number;
+              kind: "output_text" | "refusal";
+              text: string;
+            } => part !== null,
+          )
+          .sort((a, b) => a.contentIndex - b.contentIndex);
+        const doneContent: JsonObject[] = [];
+        for (const part of orderedParts) {
+          if (part.kind === "output_text") {
+            const finalizedPart: JsonObject = {
+              type: "output_text",
+              text: part.text,
+              annotations: [],
+            };
+            out.push(
+              formatSse("response.output_text.done", {
+                type: "response.output_text.done",
+                item_id: messageItem.id,
+                output_index: messageItem.outputIndex,
+                content_index: part.contentIndex,
+                text: part.text,
+              }),
+            );
+            out.push(
+              formatSse("response.content_part.done", {
+                type: "response.content_part.done",
+                item_id: messageItem.id,
+                output_index: messageItem.outputIndex,
+                content_index: part.contentIndex,
+                part: finalizedPart,
+              }),
+            );
+            doneContent.push(finalizedPart);
+          } else {
+            const finalizedPart: JsonObject = {
+              type: "refusal",
+              refusal: part.text,
+            };
+            out.push(
+              formatSse("response.refusal.done", {
+                type: "response.refusal.done",
+                item_id: messageItem.id,
+                output_index: messageItem.outputIndex,
+                content_index: part.contentIndex,
+                refusal: part.text,
+              }),
+            );
+            out.push(
+              formatSse("response.content_part.done", {
+                type: "response.content_part.done",
+                item_id: messageItem.id,
+                output_index: messageItem.outputIndex,
+                content_index: part.contentIndex,
+                part: finalizedPart,
+              }),
+            );
+            doneContent.push(finalizedPart);
+          }
+        }
         const doneMessage: JsonObject = {
           id: messageItem.id,
           type: "message",
           status: sawTerminal ? "completed" : "incomplete",
           role: "assistant",
-          content: [
-            { type: "output_text", text: messageItem.text, annotations: [] },
-          ],
+          content: doneContent,
         };
-        out.push(
-          formatSse("response.output_text.done", {
-            type: "response.output_text.done",
-            item_id: messageItem.id,
-            output_index: messageItem.outputIndex,
-            content_index: 0,
-            text: messageItem.text,
-          }),
-        );
-        out.push(
-          formatSse("response.content_part.done", {
-            type: "response.content_part.done",
-            item_id: messageItem.id,
-            output_index: messageItem.outputIndex,
-            content_index: 0,
-            part: {
-              type: "output_text",
-              text: messageItem.text,
-              annotations: [],
-            },
-          }),
-        );
         out.push(
           formatSse("response.output_item.done", {
             type: "response.output_item.done",
@@ -1367,7 +1730,7 @@ export function createChatStreamTranslator(
             incomplete_details: incompleteDetails,
             model,
             output: outputItems.map((entry) => entry.item),
-            output_text: messageItem?.text ?? "",
+            output_text: messageItem?.textPart?.text ?? "",
             ...(usage ? { usage } : {}),
           },
         }),

@@ -20,6 +20,7 @@ import {
   translateErrorFromChatCompletions,
   translateRequestToChatCompletions,
   translateResponseFromChatCompletions,
+  UnsupportedTranslationError,
 } from "./translate";
 import {
   agentModelTranslateOn,
@@ -373,9 +374,21 @@ export function createAgentModelProxy(
         });
       }
       // The employee's model, whatever the agent asked for.
-      const outboundBody = translating
-        ? translateRequestToChatCompletions(wire, body, upstream.modelName)
-        : { ...body, model: upstream.modelName };
+      let outboundBody: Record<string, unknown>;
+      try {
+        outboundBody = translating
+          ? translateRequestToChatCompletions(wire, body, upstream.modelName)
+          : { ...body, model: upstream.modelName };
+      } catch (error) {
+        if (error instanceof UnsupportedTranslationError) {
+          return failure(wire, {
+            status: 400,
+            kind: "invalid_request_error",
+            message: error.message,
+          });
+        }
+        throw error;
+      }
 
       const headers = new Headers({
         "content-type": "application/json",
