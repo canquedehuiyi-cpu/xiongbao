@@ -10,6 +10,10 @@
  * 就退回整页转换：`script`、`style` 这些照样去掉，但不再挑正文。
  *
  * 链接在交给 Readability 之前就补成完整地址；`javascript:` 这类只留文字。
+ *
+ * 交给 Readability 的那份也先去掉 `script`、`template` 这些：Mintlify 文档站把十几万字的站点配置 JSON 放在
+ * `<template>` 里，包正文的那层 class 又带 `banner`（Readability 当它是边角丢掉），剩下最长的就是那段 JSON，
+ * 被当成正文，转 Markdown 时又被去掉，读出来是空的（2026-12-11 评测里 Kimi 价格页渲染后只回 397 字）。
  */
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
@@ -151,6 +155,12 @@ function parse(html: string, baseUrl: string | undefined): Document {
   return document;
 }
 
+function dropTags(document: Document) {
+  for (const name of DROPPED)
+    for (const element of Array.from(document.querySelectorAll(name)))
+      element.remove();
+}
+
 /**
  * HTML 读成 `{ title, markdown }`。`baseUrl` 用来补全相对链接。
  */
@@ -158,16 +168,16 @@ export function extractReadable(html: string, baseUrl?: string): PageText {
   const service = turndownService();
   const page = parse(html, baseUrl);
   const pageTitle = (page.title ?? "").replace(/\s+/g, " ").trim();
-  for (const name of DROPPED)
-    for (const element of Array.from(page.querySelectorAll(name)))
-      element.remove();
+  dropTags(page);
   const body = page.body ?? page.documentElement;
   const bodyText = textLength(body?.textContent);
 
   let article: ReturnType<Readability["parse"]> = null;
   try {
     // Readability changes the document it reads, so it gets its own copy.
-    article = new Readability(parse(html, baseUrl), {
+    const copy = parse(html, baseUrl);
+    dropTags(copy);
+    article = new Readability(copy, {
       maxElemsToParse: MAX_ELEMENTS,
     }).parse();
   } catch {

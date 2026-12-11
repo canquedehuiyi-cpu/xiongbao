@@ -1332,6 +1332,32 @@ describe("Readability and turndown", () => {
     expect(page.markdown).toContain("[图片：示意图]");
   });
 
+  test("a page that keeps its site config in a <template> still yields its text (Mintlify docs)", () => {
+    // Kimi's docs, cut down: the wrapper's Tailwind class mentions "banner", so Readability drops it as clutter,
+    // and the only long text left was the site config JSON in the <template>, which turndown then dropped too.
+    const config = JSON.stringify({
+      docsConfig: {
+        name: "开放平台",
+        pages: Array.from({ length: 300 }, (_, index) => `docs/page-${index}`),
+      },
+    });
+    const page = extractReadable(
+      `<!doctype html><html><head><title>模型推理价格说明</title></head><body>
+       <div id="root"><div class="pt-[calc(6.5rem+var(--banner-height,2.5rem))]"><main>
+       <table><thead><tr><th>模型</th><th>输入</th><th>输出</th></tr></thead>
+       <tbody><tr><td>kimi-k3.1-pro</td><td>¥13.00 / MTok</td><td>¥68.00 / MTok</td></tr></tbody></table>
+       </main></div></div>
+       <template id="mint-config" data-mint="config">${config}</template>
+       </body></html>`,
+      "https://platform.example/docs/pricing/chat",
+    );
+    expect(page.markdown).toContain(
+      "| kimi-k3.1-pro | ¥13.00 / MTok | ¥68.00 / MTok |",
+    );
+    expect(page.markdown).not.toContain("docsConfig");
+    expect(page.title).toBe("模型推理价格说明");
+  });
+
   test("a table without a header row still becomes a Markdown table, pipes escaped", () => {
     const page = extractReadable(
       "<table><tbody><tr><td>a|b</td><td>c</td></tr><tr><td>d</td></tr></tbody></table>",
