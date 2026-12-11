@@ -182,11 +182,11 @@ function GrantedTool({
 /**
  * What a gallery tool call answers the model.
  *
- * Its arguments are checked against the component's schema first. CopilotKit only JSON-parses them,
+ * Its arguments are checked against the component's schema first. The chat runtime only JSON-parses them,
  * so a call with the wrong shape (a `columns` string instead of a list, say) used to be told "It is
  * now on screen" while its card showed that the data could not be read, and the model never tried
  * again. Such a call now fails, naming what is wrong, the way the server's headless path answers it
- * (`server/src/components/headless.ts`). CopilotKit turns the thrown error into the result
+ * (`server/src/components/headless.ts`). The chat runtime turns the thrown error into the result
  * `Error: …`, which `galleryCallFailure` draws as the unreadable-data card, live and reloaded.
  */
 export async function answerGalleryCall(

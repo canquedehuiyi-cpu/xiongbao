@@ -10,7 +10,7 @@ import {
 /**
  * A gallery call whose arguments are valid JSON but not what the component takes.
  *
- * CopilotKit only JSON-parses a frontend tool's arguments before the handler runs. Without its own
+ * The chat runtime only JSON-parses a frontend tool's arguments before the handler runs. Without its own
  * check the handler told the model "It is now on screen" while the card showed "员工发来的数据读不懂",
  * so the model believed it and never called again. The server's headless path already checks
  * (`server/src/components/headless.ts`); the browser now does too, and says what is wrong so the
@@ -80,7 +80,7 @@ test("the failed call's card says the data could not be read, as the transcript 
     () => "",
     (error: Error) => error.message,
   );
-  // CopilotKit turns a thrown handler error into the result `Error: <message>`.
+  // The chat runtime turns a thrown handler error into the result `Error: <message>`.
   expect(
     galleryCallFailure(table, {
       status: "complete",
