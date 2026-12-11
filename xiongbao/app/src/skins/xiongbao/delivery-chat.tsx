@@ -485,8 +485,15 @@ function EvidenceItem({
       </a>
     ) : row.kind === "diff" ? (
       `${row.label} · ${row.detail}`
-    ) : row.kind === "workspace_file" && row.unverified ? (
-      `${row.label}（未核实）`
+    ) : row.kind === "workspace_file" && (row.unverified || row.checked) ? (
+      `${row.label}（${[
+        ...(row.unverified ? ["未核实"] : []),
+        ...(row.checked === "passed"
+          ? ["已核算"]
+          : row.checked === "mismatch"
+            ? ["核算不一致"]
+            : []),
+      ].join("，")}）`
     ) : row.kind === "app" ? (
       [
         row.label,

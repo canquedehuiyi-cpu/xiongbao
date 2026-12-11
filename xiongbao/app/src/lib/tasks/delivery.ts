@@ -327,6 +327,8 @@ export type EvidenceRow =
       label: string;
       /** 服务器查不了这份文件在不在（配对的个人电脑，或电脑没应答）：卡上标「未核实」。 */
       unverified?: boolean;
+      /** 员工声明了口径的汇总表，服务器从来源重算的结果：「已核算」或「核算不一致」。 */
+      checked?: "passed" | "mismatch";
     }
   | {
       kind: "app";
@@ -379,13 +381,23 @@ export function evidenceOf(ref: unknown): EvidenceRow[] {
       });
     }
   const unverified = new Set(strings(record.unverifiedFiles));
-  for (const path of strings(record.workspaceFiles))
+  const recomputed = new Map(
+    fileCheckLines(record.fileChecks)
+      .filter(
+        (line) => line.check === "recompute" && line.result !== "unverified",
+      )
+      .map((line) => [line.path, line.result as "passed" | "mismatch"]),
+  );
+  for (const path of strings(record.workspaceFiles)) {
+    const checked = recomputed.get(path);
     rows.push({
       kind: "workspace_file",
       path,
       label: path,
       ...(unverified.has(path) ? { unverified: true } : {}),
+      ...(checked ? { checked } : {}),
     });
+  }
   const unverifiedApps = new Set(
     Array.isArray(record.unverifiedApps)
       ? record.unverifiedApps.filter(
@@ -465,6 +477,70 @@ export function rerunsOf(ref: unknown): RerunRow[] {
       },
     ];
   });
+}
+
+type FileCheckLine = {
+  path: string;
+  check: "format" | "recompute";
+  result: "passed" | "mismatch" | "unverified";
+  why: string;
+};
+
+/** 交付记录里服务器读文件的结论（`deliverableRef.fileChecks`）；读不懂的项不要。 */
+function fileCheckLines(value: unknown): FileCheckLine[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): FileCheckLine[] => {
+    if (!item || typeof item !== "object") return [];
+    const { path, check, result, why } = item as Record<string, unknown>;
+    if (typeof path !== "string" || !path.trim()) return [];
+    if (check !== "format" && check !== "recompute") return [];
+    if (typeof result !== "string" || !RERUN_RESULTS.has(result)) return [];
+    return [
+      {
+        path,
+        check,
+        result: result as FileCheckLine["result"],
+        why: typeof why === "string" ? why.trim() : "",
+      },
+    ];
+  });
+}
+
+/**
+ * 服务器交付时读文件的结论（规格 2026-12-11-delivery-file-checks §4.6），和复核结果画在同一张清单里：
+ * 「已核算：<文件>」「核算不一致：<文件>」（差异放 `why`）「未核算：<文件>（<原因>）」，
+ * 格式检查只在有话要说时出现：「格式提示：<文件>（<提示>）」「未检查格式：<文件>（<原因>）」。
+ */
+export function fileChecksOf(ref: unknown): RerunRow[] {
+  if (!ref || typeof ref !== "object") return [];
+  const aside = (why: string) => (why ? `（${why}）` : "");
+  return fileCheckLines((ref as Record<string, unknown>).fileChecks).map(
+    ({ path, check, result, why }): RerunRow => {
+      if (check === "format")
+        return {
+          result: "unverified",
+          text: `${result === "unverified" ? "未检查格式" : "格式提示"}：${path}${aside(why)}`,
+        };
+      if (result === "passed") return { result, text: `已核算：${path}` };
+      if (result === "mismatch")
+        return {
+          result,
+          text: `核算不一致：${path}`,
+          ...(why ? { why } : {}),
+        };
+      return { result, text: `未核算：${path}${aside(why)}` };
+    },
+  );
+}
+
+/** 带「核算不一致」的卡，交付详情顶部的那一行。 */
+export const RECOMPUTE_WARNING = "服务器核算和交上来的表对不上，验收时请留意";
+
+/** 交付记录里有核算不一致的汇总表时给 {@link RECOMPUTE_WARNING}，否则 null。 */
+export function recomputeWarningOf(ref: unknown): string | null {
+  return fileChecksOf(ref).some((row) => row.result === "mismatch")
+    ? RECOMPUTE_WARNING
+    : null;
 }
 
 /** 带「复核不一致」的卡，交付详情顶部的那一行。 */

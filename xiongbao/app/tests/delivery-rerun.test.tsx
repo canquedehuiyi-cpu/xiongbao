@@ -1,7 +1,14 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { cleanup, render } from "@testing-library/react";
-import { RERUN_WARNING, rerunsOf, rerunWarningOf } from "@/lib/tasks/delivery";
+import {
+  fileChecksOf,
+  RECOMPUTE_WARNING,
+  RERUN_WARNING,
+  recomputeWarningOf,
+  rerunsOf,
+  rerunWarningOf,
+} from "@/lib/tasks/delivery";
 import { DeliveryEvidence } from "@/routes/_authed/_app/tasks.$taskId";
 import { settleReactWork } from "./settle-react-work";
 
@@ -127,4 +134,95 @@ test("都通过时没有警告；没有复核结果时不画复核那一块", ()
   expect(none.queryByRole("list", { name: "服务器复核" })).toBeNull();
   expect(none.queryByRole("alert")).toBeNull();
   expect(none.getByText("y")).not.toBeNull();
+});
+
+const checked = {
+  kind: "deliverable",
+  workspaceFiles: ["reports/a.csv", "reports/b.csv", "reports/big.csv"],
+  checks: ["用脚本算的"],
+  fileChecks: [
+    { path: "reports/a.csv", check: "recompute", result: "passed" },
+    {
+      path: "reports/b.csv",
+      check: "recompute",
+      result: "mismatch",
+      why: "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+    },
+    {
+      path: "reports/big.csv",
+      check: "format",
+      result: "unverified",
+      why: "文件超过 5 MB，没有检查",
+    },
+    {
+      path: "reports/a.csv",
+      check: "format",
+      result: "passed",
+      why: "用 Excel 打开中文可能乱码，需要的话加 BOM",
+    },
+    {
+      path: "reports/c.csv",
+      check: "recompute",
+      result: "unverified",
+      why: "读不到文件内容",
+    },
+  ],
+};
+
+test("服务器读文件的结论各念成一行", () => {
+  expect(fileChecksOf(checked)).toEqual([
+    { result: "passed", text: "已核算：reports/a.csv" },
+    {
+      result: "mismatch",
+      text: "核算不一致：reports/b.csv",
+      why: "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+    },
+    {
+      result: "unverified",
+      text: "未检查格式：reports/big.csv（文件超过 5 MB，没有检查）",
+    },
+    {
+      result: "unverified",
+      text: "格式提示：reports/a.csv（用 Excel 打开中文可能乱码，需要的话加 BOM）",
+    },
+    {
+      result: "unverified",
+      text: "未核算：reports/c.csv（读不到文件内容）",
+    },
+  ]);
+  expect(
+    fileChecksOf({ kind: "deliverable", fileChecks: [{ path: 1 }] }),
+  ).toEqual([]);
+});
+
+test("带「核算不一致」的卡才有核算警告", () => {
+  expect(RECOMPUTE_WARNING).toBe("服务器核算和交上来的表对不上，验收时请留意");
+  expect(recomputeWarningOf(checked)).toBe(RECOMPUTE_WARNING);
+  expect(
+    recomputeWarningOf({
+      kind: "deliverable",
+      fileChecks: [{ path: "a.csv", check: "recompute", result: "passed" }],
+    }),
+  ).toBeNull();
+});
+
+test("交付详情：核算结果和复核挨着，不一致的有警告和差异", () => {
+  const view = evidence(checked);
+  expect(view.getByRole("alert").textContent).toBe(RECOMPUTE_WARNING);
+  const mismatch = view.getByText("核算不一致：reports/b.csv");
+  expect(mismatch.closest("[data-warn]")).not.toBeNull();
+  expect(
+    view.getByText("广东：金额 交的是 130.50，按来源算是 130.00（2 笔）"),
+  ).not.toBeNull();
+  expect(view.getByText("已核算：reports/a.csv").dataset.result).toBe("passed");
+  cleanup();
+  // 复跑和核算都不一致：两行警告都在。
+  const both = evidence({
+    ...checked,
+    reruns: [{ command: "bun test", result: "mismatch", why: "x" }],
+  });
+  expect(both.getAllByRole("alert").map((alert) => alert.textContent)).toEqual([
+    RERUN_WARNING,
+    RECOMPUTE_WARNING,
+  ]);
 });
