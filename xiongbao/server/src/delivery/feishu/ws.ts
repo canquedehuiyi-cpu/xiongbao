@@ -115,7 +115,8 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
   let socket: FeishuWsSocket | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let connecting = false;
+  let generation = 0;
+  let inFlightGeneration: number | null = null;
   const chunks = new Map<string, PendingChunks>();
 
   function clearTimers() {
@@ -201,7 +202,7 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
     attempts += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      void connect();
+      void connect(generation);
     }, delay);
   }
 
@@ -289,18 +290,24 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
     }
   }
 
-  async function connect() {
-    if (stopped || connecting) return;
-    connecting = true;
+  async function connect(attemptGen: number) {
+    if (
+      stopped ||
+      attemptGen !== generation ||
+      inFlightGeneration === attemptGen
+    ) {
+      return;
+    }
+    inFlightGeneration = attemptGen;
     try {
       const creds = await deps.resolveCredentials();
-      if (stopped) return;
+      if (stopped || attemptGen !== generation) return;
       if (!creds) {
         scheduleReconnect();
         return;
       }
       const endpoint: FeishuWsEndpoint = await deps.client.getWsEndpoint(creds);
-      if (stopped) return;
+      if (stopped || attemptGen !== generation) return;
       serviceId = serviceIdFromUrl(endpoint.url);
       pingIntervalMs =
         Math.max(5, endpoint.clientConfig.pingIntervalSec) * 1000;
@@ -309,7 +316,7 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
       socket = ws;
 
       ws.onopen = () => {
-        if (socket !== ws || stopped) {
+        if (socket !== ws || stopped || attemptGen !== generation) {
           ws.close();
           return;
         }
@@ -319,7 +326,7 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
       };
 
       ws.onmessage = (event) => {
-        if (socket !== ws || stopped) return;
+        if (socket !== ws || stopped || attemptGen !== generation) return;
         const bytes = toUint8Array(event.data);
         if (!bytes) return;
         let frame: FeishuFrame;
@@ -348,16 +355,19 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
           clearInterval(pingTimer);
           pingTimer = null;
         }
-        if (!stopped) scheduleReconnect();
+        if (!stopped && attemptGen === generation) scheduleReconnect();
       };
     } catch (error) {
+      if (attemptGen !== generation) return;
       log({
         type: "feishu-ws-connect-error",
         error: error instanceof Error ? error.name : "UnknownError",
       });
       if (!stopped) scheduleReconnect();
     } finally {
-      connecting = false;
+      if (inFlightGeneration === attemptGen) {
+        inFlightGeneration = null;
+      }
     }
   }
 
@@ -366,11 +376,13 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
       if (!stopped) return;
       stopped = false;
       attempts = 0;
-      void connect();
+      generation += 1;
+      void connect(generation);
     },
 
     async stop() {
       stopped = true;
+      generation += 1;
       connected = false;
       clearTimers();
       chunks.clear();
@@ -386,9 +398,8 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
     },
 
     reconnectNow() {
-      if (stopped) {
-        stopped = false;
-      }
+      stopped = false;
+      generation += 1;
       clearTimers();
       attempts = 0;
       const active = socket;
@@ -401,7 +412,7 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
           // ignore
         }
       }
-      void connect();
+      void connect(generation);
     },
 
     state() {

@@ -14,9 +14,25 @@
  *   DROP TABLE "public"."chat_identities";
  *   DROP TABLE "public"."chat_connections";
  *   ALTER TABLE "public"."approval_requests" DROP CONSTRAINT "approval_decided_via_check";
- *   ALTER TABLE "public"."approval_requests" ADD CONSTRAINT "approval_decided_via_check"
- *     CHECK ((decided_via = ANY (ARRAY['web'::text, 'wechat'::text, 'slack'::text, 'teams'::text])));
- *   -- 如需回滚 credentials 的 team_* 策略，将其中的 'chat_app'::text 移除并重建即可。
+ *   ALTER TABLE "public"."approval_requests" ADD CONSTRAINT "approval_decided_via_check" CHECK ((decided_via = ANY (ARRAY['web'::text, 'wechat'::text, 'slack'::text, 'teams'::text])));
+ *   DROP POLICY IF EXISTS team_read ON public.credentials;
+ *   DROP POLICY IF EXISTS team_write_insert ON public.credentials;
+ *   DROP POLICY IF EXISTS team_write_update ON public.credentials;
+ *   DROP POLICY IF EXISTS team_write_delete ON public.credentials;
+ *   DROP FUNCTION public.xiongbao_team_server_secret(text);
+ *   SELECT set_config('app.tenant_id', 'platform', true);
+ *   DELETE FROM public.credentials WHERE kind::text = 'chat_app';
+ *   ALTER TYPE public.credential_kind RENAME TO credential_kind_old;
+ *   CREATE TYPE public.credential_kind AS ENUM ('model', 'connector', 'agent', 'mcp', 'mcp_oauth_client', 'mcp_user_token', 'chat');
+ *   ALTER TABLE public.credentials ALTER COLUMN kind TYPE public.credential_kind USING kind::text::public.credential_kind;
+ *   DROP TYPE public.credential_kind_old;
+ *   CREATE FUNCTION public.xiongbao_team_server_secret(p_server_id text) RETURNS TABLE(id uuid, encrypted_value text, revoked_at timestamp with time zone, tenant_id text, kind public.credential_kind, created_at timestamp with time zone) LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS E'\n  SELECT c.id, c.encrypted_value, c.revoked_at, c.tenant_id, c.kind, c.created_at\n    FROM public.mcp_servers s JOIN public.credentials c ON c.id = s.credential_id\n   WHERE coalesce(current_setting(''app.tenant_id'', true), '''') NOT IN (''system'', ''platform'', ''team'', '''')\n     AND s.id = p_server_id AND s.tenant_id = ''team''\n     AND c.tenant_id = ''team'' AND c.kind::text IN (''mcp'', ''mcp_oauth_client'') ';
+ *   REVOKE ALL ON FUNCTION public.xiongbao_team_server_secret(p_server_id text) FROM PUBLIC;
+ *   GRANT ALL ON FUNCTION public.xiongbao_team_server_secret(p_server_id text) TO xiongbao_app;
+ *   CREATE POLICY team_read ON public.credentials FOR SELECT USING (((tenant_id = 'team'::text) AND ((kind)::text = ANY (ARRAY['mcp'::text, 'mcp_oauth_client'::text])) AND (current_setting('app.capability'::text, true) = 'admin'::text) AND (EXISTS ( SELECT 1 FROM public.user_roles r WHERE ((r.user_id = current_setting('app.tenant_id'::text, true)) AND (r.role = 'admin'::public.role))))));
+ *   CREATE POLICY team_write_insert ON public.credentials FOR INSERT WITH CHECK (((tenant_id = 'team'::text) AND ((kind)::text = ANY (ARRAY['mcp'::text, 'mcp_oauth_client'::text])) AND (current_setting('app.capability'::text, true) = 'admin'::text) AND (EXISTS ( SELECT 1 FROM public.user_roles r WHERE ((r.user_id = current_setting('app.tenant_id'::text, true)) AND (r.role = 'admin'::public.role))))));
+ *   CREATE POLICY team_write_update ON public.credentials FOR UPDATE USING (((tenant_id = 'team'::text) AND ((kind)::text = ANY (ARRAY['mcp'::text, 'mcp_oauth_client'::text])) AND (current_setting('app.capability'::text, true) = 'admin'::text) AND (EXISTS ( SELECT 1 FROM public.user_roles r WHERE ((r.user_id = current_setting('app.tenant_id'::text, true)) AND (r.role = 'admin'::public.role)))))) WITH CHECK (((tenant_id = 'team'::text) AND ((kind)::text = ANY (ARRAY['mcp'::text, 'mcp_oauth_client'::text])) AND (current_setting('app.capability'::text, true) = 'admin'::text) AND (EXISTS ( SELECT 1 FROM public.user_roles r WHERE ((r.user_id = current_setting('app.tenant_id'::text, true)) AND (r.role = 'admin'::public.role))))));
+ *   CREATE POLICY team_write_delete ON public.credentials FOR DELETE USING (((tenant_id = 'team'::text) AND ((kind)::text = ANY (ARRAY['mcp'::text, 'mcp_oauth_client'::text])) AND (current_setting('app.capability'::text, true) = 'admin'::text) AND (EXISTS ( SELECT 1 FROM public.user_roles r WHERE ((r.user_id = current_setting('app.tenant_id'::text, true)) AND (r.role = 'admin'::public.role))))));
  */
 ALTER TYPE public.credential_kind ADD VALUE IF NOT EXISTS 'chat_app';
 --> statement-breakpoint

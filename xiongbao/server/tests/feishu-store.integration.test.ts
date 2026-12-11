@@ -6,17 +6,19 @@ import { createApprovalStore } from "../src/approvals/store";
 import { approvalAction } from "../src/approvals/types";
 import { createCredentialStore, sealCredential } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
-import { userRoles, users } from "../src/db/schema";
+import { agents, channels, users } from "../src/db/schema";
 import { approvalRequests } from "../src/db/schema/approvals";
 import {
   chatConnections,
   chatIdentities,
   chatLinkCodes,
 } from "../src/db/schema/chat-apps";
+import { deliveryBindings } from "../src/db/schema/delivery";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { serializeFeishuSecretPayload } from "../src/delivery/feishu/client";
 import { createChatAppStore } from "../src/delivery/feishu/store";
-import { runAsTenant, withCapability } from "../src/tenant/context";
+import { runAsTenant } from "../src/tenant/context";
+import { createAdminRequest, seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -25,7 +27,8 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * - 验证 `chat_app` 加密凭据以 `team` 租户封存并通过 `readConnectionSecret` 正确解封；
  * - 验证一次性绑定码原子兑现、重复使用拒绝、同一飞书 `open_id` 不可被他人冒领且不消耗对方绑定码；
  * - 验证 `claimMessage` / `releaseMessage` 持久去重；
- * - 验证审批记录 `decided_via = 'feishu'` 通过数据库 CHECK 约束。
+ * - 验证审批记录 `decided_via = 'feishu'` 通过数据库 CHECK 约束；
+ * - 验证更换 App ID 时级联清理旧身份与旧 `delivery_bindings`。
  */
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -33,6 +36,7 @@ const store = createChatAppStore(database);
 const credentials = createCredentialStore(database);
 const approvalStore = createApprovalStore(database);
 const approvalService = createApprovalService(approvalStore);
+const asAdminRequest = createAdminRequest(database);
 
 const suite = randomUUID().slice(0, 8);
 const alice = `feishu-${suite}-alice`;
@@ -42,36 +46,40 @@ const encryptionKey = Buffer.alloc(32, 9).toString("base64");
 let createdConnId: string | null = null;
 let createdCredId: string | null = null;
 let createdApprovalId: string | null = null;
+let cleanupAdmin: (() => Promise<void>) | null = null;
 
 afterAll(async () => {
-  await runAsTenant("platform", async () => {
-    if (createdApprovalId) {
-      await database
-        .delete(approvalRequests)
-        .where(eq(approvalRequests.id, createdApprovalId));
+  try {
+    await runAsTenant("platform", async () => {
+      if (createdApprovalId) {
+        await database
+          .delete(approvalRequests)
+          .where(eq(approvalRequests.id, createdApprovalId));
+      }
+      if (createdConnId) {
+        await store.deleteConnection(createdConnId);
+      }
+      if (createdCredId) {
+        await credentials.revoke(createdCredId, undefined, TEAM_TENANT);
+      }
+      await database.delete(users).where(eq(users.id, bob));
+    });
+    if (cleanupAdmin) {
+      await cleanupAdmin();
     }
-    if (createdConnId) {
-      await database
-        .delete(chatConnections)
-        .where(eq(chatConnections.id, createdConnId));
-    }
-    if (createdCredId) {
-      await credentials.revoke(createdCredId, undefined, TEAM_TENANT);
-    }
-    await database.delete(users).where(eq(users.id, alice));
-    await database.delete(users).where(eq(users.id, bob));
-  });
-  await database.$client.close();
+  } finally {
+    await database.$client.close();
+  }
 });
 
 describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => {
   test("chat_app 凭据加密、连接隔离、一次性绑定码防冒领、持久去重与 decided_via=feishu", async () => {
+    cleanupAdmin = await seedAdministrator(database, alice);
     await runAsTenant("platform", async () => {
-      await database.insert(users).values([
-        { id: alice, email: `${alice}@xiongbao.test`, name: "Alice" },
-        { id: bob, email: `${bob}@xiongbao.test`, name: "Bob" },
-      ]);
-      await database.insert(userRoles).values({ userId: alice, role: "admin" });
+      await database
+        .insert(users)
+        .values({ id: bob, email: `${bob}@xiongbao.test`, name: "Bob" })
+        .onConflictDoNothing();
       // 清理可能遗留的 feishu 连接行以便独享唯一平台索引
       const existing = await store.getConnection("feishu");
       if (existing) await store.deleteConnection(existing.id);
@@ -96,53 +104,51 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
       ),
     ).rejects.toThrow();
 
-    // 真实管理员 Alice 持 admin 能力帧可直接写入并轮换 team chat_app 凭据（验证迁移 0007 更新后的 credentials RLS）
-    const cred = await runAsTenant(alice, () =>
-      withCapability("admin", async () => {
-        const created = await credentials.create({
-          kind: "chat_app",
-          provider: "feishu",
-          keyId: `feishu:test:${suite}`,
-          target: TEAM_TENANT,
-          metadata: { appId: `cli_${suite}` },
-          seal: (binding) =>
-            sealCredential(
-              encryptionKey,
-              binding,
-              serializeFeishuSecretPayload({
-                appSecret: `sec_v1_${suite}`,
-              }),
-            ),
-        });
-        const live = await credentials.findLiveByKey({
-          kind: "chat_app",
-          provider: "feishu",
-          keyId: `feishu:test:${suite}`,
-          target: TEAM_TENANT,
-        });
-        if (!live) {
-          throw new Error("expected live chat_app credential");
-        }
-        expect(live.id).toBe(created.id);
-        return credentials.rotate({
-          previousCredentialId: created.id,
-          kind: "chat_app",
-          provider: "feishu",
-          keyId: `feishu:test:${suite}`,
-          target: TEAM_TENANT,
-          metadata: { appId: `cli_${suite}` },
-          seal: (binding) =>
-            sealCredential(
-              encryptionKey,
-              binding,
-              serializeFeishuSecretPayload({
-                appSecret: `sec_${suite}`,
-                encryptKey: `enc_${suite}`,
-              }),
-            ),
-        });
-      }),
-    );
+    // 真实管理员 Alice 通过生产同款 adminCapability 帧写入并轮换 team chat_app 凭据（验证迁移 0007 更新后的 credentials RLS）
+    const cred = await asAdminRequest(alice, async () => {
+      const created = await credentials.create({
+        kind: "chat_app",
+        provider: "feishu",
+        keyId: `feishu:test:${suite}`,
+        target: TEAM_TENANT,
+        metadata: { appId: `cli_${suite}` },
+        seal: (binding) =>
+          sealCredential(
+            encryptionKey,
+            binding,
+            serializeFeishuSecretPayload({
+              appSecret: `sec_v1_${suite}`,
+            }),
+          ),
+      });
+      const live = await credentials.findLiveByKey({
+        kind: "chat_app",
+        provider: "feishu",
+        keyId: `feishu:test:${suite}`,
+        target: TEAM_TENANT,
+      });
+      if (!live) {
+        throw new Error("expected live chat_app credential");
+      }
+      expect(live.id).toBe(created.id);
+      return credentials.rotate({
+        previousCredentialId: created.id,
+        kind: "chat_app",
+        provider: "feishu",
+        keyId: `feishu:test:${suite}`,
+        target: TEAM_TENANT,
+        metadata: { appId: `cli_${suite}` },
+        seal: (binding) =>
+          sealCredential(
+            encryptionKey,
+            binding,
+            serializeFeishuSecretPayload({
+              appSecret: `sec_${suite}`,
+              encryptKey: `enc_${suite}`,
+            }),
+          ),
+      });
+    });
     createdCredId = cred.id;
     const conn = await store.upsertConnection({
       platform: "feishu",
@@ -269,6 +275,12 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
             runId: `run-${suite}`,
             threadId: `thread-${suite}`,
             toolCallId: `tc-${suite}`,
+            toolName: "files/write",
+            args: { path: "README.md" },
+            messages: [],
+            state: {},
+            context: [],
+            forwardedProps: {},
           },
         }),
       ),
@@ -283,7 +295,39 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
     expect(decided.status).toBe("approved");
     expect(decided.decidedVia).toBe("feishu");
 
-    // 切换为新的飞书 App ID 时必须重建连接 ID 并级联清空旧应用的 open_id 绑定
+    // 写入旧应用关联的 delivery_bindings 行，验证切换 App ID 时一并清理
+    const testAgentId = `feishu-agent-${suite}`;
+    const testChannelId = `feishu-ch-${suite}`;
+    await runAsTenant(alice, async () => {
+      await database.insert(agents).values({
+        id: testAgentId,
+        tenantId: alice,
+        name: "测试员工",
+        type: "built_in",
+        configuration: {},
+      });
+      await database.insert(channels).values({
+        id: testChannelId,
+        tenantId: alice,
+        name: "测试单聊",
+        description: "飞书绑定清理验证",
+      });
+      await database.insert(deliveryBindings).values({
+        id: `bind-${suite}`,
+        tenantId: alice,
+        ownerUserId: alice,
+        channelId: testChannelId,
+        agentId: testAgentId,
+        threadId: `th-${suite}`,
+        transport: "feishu",
+        realm: connId,
+        identity: `ou_alice_${suite}#${testAgentId}`,
+        address: `ou_alice_${suite}`,
+        enabled: true,
+      });
+    });
+
+    // 切换为新的飞书 App ID 时必须重建连接 ID 并级联清空旧应用的 open_id 绑定与 delivery_bindings
     const switched = await store.upsertConnection({
       platform: "feishu",
       appId: `cli_next_${suite}`,
@@ -298,5 +342,18 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
       `ou_alice_${suite}`,
     );
     expect(oldIdentity).toBeNull();
+    const staleBindings = await runAsTenant(alice, () =>
+      database
+        .select()
+        .from(deliveryBindings)
+        .where(eq(deliveryBindings.realm, connId)),
+    );
+    expect(staleBindings).toHaveLength(0);
+
+    // 清理本次新建的测试 channel 与 agent
+    await runAsTenant(alice, async () => {
+      await database.delete(channels).where(eq(channels.id, testChannelId));
+      await database.delete(agents).where(eq(agents.id, testAgentId));
+    });
   });
 });

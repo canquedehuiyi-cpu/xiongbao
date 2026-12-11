@@ -16,6 +16,7 @@ import {
   chatIdentities,
   chatLinkCodes,
 } from "../../db/schema/chat-apps";
+import { deliveryBindings } from "../../db/schema/delivery";
 import { isPersonTenant, runAsTenant } from "../../tenant/context";
 import { type FeishuAppSecret, parseFeishuSecretPayload } from "./client";
 
@@ -159,8 +160,16 @@ export function createChatAppStore(
             if (!updated) throw new Error("Failed to update chat connection");
             return updated;
           }
-          // 更换 App ID 时旧应用的 open_id 与卡片令牌全部失效，删除旧连接行以级联清空旧绑定与绑定码
+          // 更换 App ID 时旧应用的 open_id 与卡片令牌全部失效：删除关联 delivery_bindings 并级联清空旧绑定与绑定码
           if (current) {
+            await tx
+              .delete(deliveryBindings)
+              .where(
+                and(
+                  sql`${deliveryBindings.transport} = ${current.platform}`,
+                  eq(deliveryBindings.realm, current.id),
+                ),
+              );
             await tx
               .delete(chatConnections)
               .where(eq(chatConnections.id, current.id));
@@ -211,11 +220,28 @@ export function createChatAppStore(
     },
 
     async deleteConnection(connectionId) {
-      await asStorePlatform(async () => {
-        await database
-          .delete(chatConnections)
-          .where(eq(chatConnections.id, connectionId));
-      });
+      await asStorePlatform(async () =>
+        database.transaction(async (tx) => {
+          const [existing] = await tx
+            .select({ platform: chatConnections.platform })
+            .from(chatConnections)
+            .where(eq(chatConnections.id, connectionId))
+            .limit(1);
+          if (existing) {
+            await tx
+              .delete(deliveryBindings)
+              .where(
+                and(
+                  sql`${deliveryBindings.transport} = ${existing.platform}`,
+                  eq(deliveryBindings.realm, connectionId),
+                ),
+              );
+          }
+          await tx
+            .delete(chatConnections)
+            .where(eq(chatConnections.id, connectionId));
+        }),
+      );
     },
 
     async identityForUser(connectionId, userId) {

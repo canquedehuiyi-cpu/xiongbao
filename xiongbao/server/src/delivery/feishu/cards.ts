@@ -1,3 +1,4 @@
+import { productName } from "../../brand";
 import type { InteractiveCard } from "../cards";
 
 /**
@@ -80,7 +81,7 @@ export function renderFeishuCard(card: InteractiveCard): FeishuCardJson {
               : []),
           ];
       if (card.detailUrl) {
-        buttons.push(linkButton("在熊宝里看详情", card.detailUrl));
+        buttons.push(linkButton(`在${productName()}里看详情`, card.detailUrl));
       }
       return cardEnvelope("等你确认", "orange", [
         md(body),
@@ -202,7 +203,7 @@ export function renderFeishuCard(card: InteractiveCard): FeishuCardJson {
       if (card.detailUrl) {
         elements.push({
           tag: "action",
-          actions: [linkButton("在熊宝里查看", card.detailUrl)],
+          actions: [linkButton(`在${productName()}里查看`, card.detailUrl)],
         });
       }
       return cardEnvelope(card.title, template, elements);

@@ -14,7 +14,7 @@ import {
   afterChinese,
   offersStandingRule,
 } from "../../approvals/types";
-import { shortName } from "../../brand";
+import { productName, shortName } from "../../brand";
 import type { ChannelStore } from "../../channels/routes";
 import type { Database } from "../../db/client";
 import {
@@ -698,7 +698,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
             await deps.client.sendText({
               ...creds,
               openId: parsed.openId,
-              text: "没找到这位员工，请检查名字或在熊宝里确认。",
+              text: `没找到这位员工，请检查名字或在${productName()}里确认。`,
             });
             return { handled: true };
           }
@@ -1100,22 +1100,51 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
           }
           const timeZone =
             (await deps.timeZone?.(identity.userId)) ?? DEFAULT_TIME_ZONE;
-          await deps.rounds.nudgeNow(identity.userId, task.id, {
+          const nudged = await deps.rounds.nudgeNow(identity.userId, task.id, {
             actor: `user:${identity.userId}`,
             now: now(),
             timeZone,
           });
-          return resolvedResponse(
-            {
-              kind: "resolved",
-              title: "已再次催办",
-              summary: `已向员工催办「${task.title}」。`,
-              tone: "success",
-              detailUrl: taskUrl,
+          if (nudged.ok) {
+            const botName = await botNameFor(identity.userId, task.agentId);
+            return resolvedResponse(
+              {
+                kind: "resolved",
+                title: "已再次催办",
+                summary: `已向【${botName}】催办「${task.title}」。`,
+                tone: "success",
+                detailUrl: taskUrl,
+              },
+              "已发出催办",
+              "success",
+            );
+          }
+          if (nudged.why === "not_nudgeable") {
+            return resolvedResponse(
+              {
+                kind: "resolved",
+                title: "无需再催",
+                summary: `「${task.title}」当前不在员工手上（未在跟进、已提交、在等你处理或已结束）。`,
+                tone: "muted",
+                detailUrl: taskUrl,
+              },
+              "这件任务当前无需再催",
+              "info",
+            );
+          }
+          return {
+            toast: {
+              type: "info",
+              content:
+                nudged.why === "running"
+                  ? "员工正在处理这件任务，稍后再催。"
+                  : nudged.why === "just_nudged"
+                    ? "刚催过，请过一会儿再催。"
+                    : nudged.why === "refused"
+                      ? nudged.message
+                      : "暂时无法催办，请稍后再试。",
             },
-            "已发出催办",
-            "success",
-          );
+          };
         }
         if (claims.action === "extend") {
           const rawWhen = (parsed.formValue.extend_when ?? "").trim();
@@ -1204,11 +1233,31 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
           );
         }
         if (claims.action === "cancel") {
-          await deps.delivery.cancelTask(
+          const cancelled = await deps.delivery.cancelTask(
             identity.userId,
             task.id,
             `user:${identity.userId}`,
           );
+          if (!cancelled) {
+            return resolvedResponse(
+              {
+                kind: "resolved",
+                title: "任务已结束",
+                summary: `「${task.title}」不在跟进或已经结束。`,
+                tone: "muted",
+                detailUrl: taskUrl,
+              },
+              "这件任务不在跟进或已经结束",
+              "info",
+            );
+          }
+          if (cancelled.threadRef) {
+            await deps.turns?.stopRound(identity.userId, {
+              threadId: cancelled.threadRef,
+              agentId: cancelled.agentId,
+              runId: cancelled.runId,
+            });
+          }
           return resolvedResponse(
             {
               kind: "resolved",

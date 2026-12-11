@@ -10,7 +10,10 @@ import {
   isInteractiveCardTransport,
 } from "../src/delivery/cards";
 import { renderFeishuCard } from "../src/delivery/feishu/cards";
-import { createFeishuClient } from "../src/delivery/feishu/client";
+import {
+  createFeishuClient,
+  type FeishuWsEndpoint,
+} from "../src/delivery/feishu/client";
 import {
   feishuEnabled,
   isAllowedFeishuWsUrl,
@@ -564,6 +567,79 @@ describe("飞书客户端与长连接分片重组 / 断线重连", () => {
     expect(sockets.length).toBeGreaterThanOrEqual(2);
     await runner.stop();
   });
+
+  test("长连接在 getWsEndpoint 进行中收到 reconnectNow 会作废旧尝试并立即改连新凭据", async () => {
+    let activeAppId = "cli_old";
+    const pendingResolvers: Array<(value: FeishuWsEndpoint) => void> = [];
+    const requestedAppIds: string[] = [];
+    const openedUrls: string[] = [];
+
+    const runner = createFeishuWsRunner({
+      resolveCredentials: async () => ({
+        appId: activeAppId,
+        appSecret: "sec",
+      }),
+      client: {
+        getWsEndpoint: async (creds) => {
+          requestedAppIds.push(creds.appId);
+          if (creds.appId === "cli_old") {
+            return new Promise<FeishuWsEndpoint>((resolve) => {
+              pendingResolvers.push(resolve);
+            });
+          }
+          return {
+            url: "wss://msg-frontier.feishu.cn/ws/v2?service_id=99",
+            clientConfig: {
+              reconnectCount: -1,
+              reconnectIntervalSec: 120,
+              reconnectNonceSec: 30,
+              pingIntervalSec: 120,
+            },
+          };
+        },
+      },
+      createSocket: (url) => {
+        openedUrls.push(url);
+        const fake = makeFakeSocket();
+        queueMicrotask(() => fake.open());
+        return fake.socket;
+      },
+      onEvent: async () => ({ code: 200 }),
+      log: () => {},
+    });
+
+    runner.start();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(requestedAppIds).toEqual(["cli_old"]);
+
+    // 旧 endpoint 尚未返回时管理员切换应用并触发 reconnectNow
+    activeAppId = "cli_new";
+    runner.reconnectNow();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(requestedAppIds).toEqual(["cli_old", "cli_new"]);
+    expect(openedUrls).toEqual([
+      "wss://msg-frontier.feishu.cn/ws/v2?service_id=99",
+    ]);
+
+    // 迟到的旧 endpoint 响应被代际号丢弃，不得新建旧 socket
+    for (const resolveOld of pendingResolvers) {
+      resolveOld({
+        url: "wss://msg-frontier.feishu.cn/ws/v2?service_id=1",
+        clientConfig: {
+          reconnectCount: -1,
+          reconnectIntervalSec: 120,
+          reconnectNonceSec: 30,
+          pingIntervalSec: 120,
+        },
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(openedUrls).toEqual([
+      "wss://msg-frontier.feishu.cn/ws/v2?service_id=99",
+    ]);
+    expect(runner.state().serviceId).toBe(99);
+    await runner.stop();
+  });
 });
 
 describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与发件箱出口", () => {
@@ -626,16 +702,14 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
 
     const approvalsById = new Map<string, ApprovalRecord>();
     const openApproval = (id: string, baseline: boolean): ApprovalRecord => {
+      const toolName = baseline ? "shell/exec" : "files/write";
       const record: ApprovalRecord = {
         id,
         ownerUserId: "user-alice",
-        runId: "run-1",
-        toolCallId: "tc-1",
-        actionDigest: "digest-1",
         action: approvalAction({
           actorId: "user-alice",
           botId: "bot-code",
-          toolRef: baseline ? "shell/exec" : "files/write",
+          toolRef: toolName,
           effect: "write",
           scope: baseline ? "rm -rf /" : "README.md",
           args: { path: "README.md" },
@@ -643,6 +717,12 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
             runId: `run-${id}`,
             threadId: "th_1",
             toolCallId: `tc-${id}`,
+            toolName,
+            args: { path: "README.md" },
+            messages: [],
+            state: {},
+            context: [],
+            forwardedProps: {},
           },
           ...(baseline
             ? {
@@ -696,6 +776,23 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       },
     };
 
+    const aliceBinding = {
+      id: "bind_1",
+      tenantId: "user-alice",
+      ownerUserId: "user-alice",
+      channelId: "ch_1",
+      agentId: "bot-code",
+      threadId: "th_1",
+      transport: "feishu" as const,
+      realm: connection.id,
+      identity: "ou_alice#bot-code",
+      address: "ou_alice",
+      mentionId: null,
+      enabled: true,
+      optedOutAt: null,
+      createdAt: new Date(),
+    };
+
     const signer = createCardActionSigner("feishu-test-encryption-key");
     const inbound = createFeishuInbound({
       store,
@@ -717,36 +814,14 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       },
       signer,
       deliveries: {
-        bind: async () => ({
-          id: "bind_1",
-          ownerUserId: "user-alice",
-          channelId: "ch_1",
-          agentId: "bot-code",
-          threadId: "th_1",
-          transport: "feishu",
-          realm: connection.id,
-          identity: "ou_alice#bot-code",
-          address: "ou_alice",
-          enabled: true,
-        }),
+        bind: async () => aliceBinding,
       },
       router: {
         converse: async () => {
           observedTenants.push(currentTenant());
           return {
             kind: "waiting",
-            binding: {
-              id: "bind_1",
-              ownerUserId: "user-alice",
-              channelId: "ch_1",
-              agentId: "bot-code",
-              threadId: "th_1",
-              transport: "feishu",
-              realm: connection.id,
-              identity: "ou_alice#bot-code",
-              address: "ou_alice",
-              enabled: true,
-            },
+            binding: aliceBinding,
             inboxId: "in_1",
             replyText: "正在检查，先需要你确认写入 README.md。",
             extras: { approvals: ["appr-normal"], questions: [] },
@@ -1107,7 +1182,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
             revokedAt: null,
           };
         },
-        revoke: async () => {},
+        revoke: async () => new Date(),
         findLiveByKey: async () => null,
         readSecret: async () => null,
       },
@@ -1157,7 +1232,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
           id: "00000000-0000-4000-8000-000000000002",
           revokedAt: null,
         }),
-        revoke: async () => {},
+        revoke: async () => new Date(),
         findLiveByKey: async () => null,
         readSecret: async () => null,
       },
@@ -1297,5 +1372,193 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       }),
     );
     expect(wsBlocked.status).toBe(404);
+  });
+
+  test("逾期卡片：再催被拒时保留卡片可重试，取消任务时同步调用 stopRound 停下正在跑的一轮", async () => {
+    const connection: ChatConnection = {
+      id: "chatconn_overdue",
+      tenantId: "platform",
+      platform: "feishu",
+      appId: "cli_overdue",
+      appName: "测试飞书",
+      credentialId: null,
+      receiveMode: "ws",
+      status: "connected",
+      lastError: null,
+      lastConnectedAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const aliceIdentity: ChatIdentity = {
+      id: "chatid_overdue_alice",
+      tenantId: "user-alice",
+      connectionId: connection.id,
+      userId: "user-alice",
+      platform: "feishu",
+      platformUserId: "ou_alice",
+      displayName: "Alice",
+      lastAgentId: "bot-code",
+      recentMessageIds: [],
+      boundAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const stoppedRounds: {
+      tenantId: string;
+      threadId: string;
+      agentId: string | null;
+      runId: string | null;
+    }[] = [];
+    const signer = createCardActionSigner("feishu-overdue-test-key");
+    const taskRow = {
+      id: "task-late-1",
+      title: "整理季度财报",
+      dueAt: new Date("2026-12-11T09:00:00Z"),
+      agentId: "bot-code",
+      status: "running",
+      tracked: true,
+    };
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [taskRow],
+          }),
+        }),
+      }),
+    };
+
+    const inbound = createFeishuInbound({
+      store: {
+        getConnection: async () => connection,
+        identityByPlatformUser: async (_cid, openId) =>
+          openId === "ou_alice" ? aliceIdentity : null,
+        redeemLinkCode: async () => ({
+          ok: false,
+          reason: "invalid_or_expired",
+        }),
+        setLastAgent: async () => {},
+        claimMessage: async () => true,
+        releaseMessage: async () => {},
+      },
+      resolveSecret: async () => ({ appId: "cli_overdue", appSecret: "sec" }),
+      client: {
+        sendText: async () => ({ messageId: "m1" }),
+        sendCard: async () => ({ messageId: "m2" }),
+        updateCard: async () => {},
+        getUserDisplayName: async () => "Alice",
+      },
+      signer,
+      deliveries: {
+        bind: async () => ({
+          id: "bind_o",
+          tenantId: "user-alice",
+          ownerUserId: "user-alice",
+          channelId: "ch_1",
+          agentId: "bot-code",
+          threadId: "th_1",
+          transport: "feishu",
+          realm: connection.id,
+          identity: "ou_alice#bot-code",
+          address: "ou_alice",
+          mentionId: null,
+          enabled: true,
+          optedOutAt: null,
+          createdAt: new Date(),
+        }),
+      },
+      router: {
+        converse: async () => ({ kind: "unbound" }),
+      },
+      channels: {
+        direct: async () => ({ id: "ch_1" }) as never,
+        list: async () => ({ channels: [], nextCursor: null }),
+      },
+      bots: {
+        get: async () =>
+          ({
+            id: "bot-code",
+            name: "代码熊",
+            title: "工程师",
+            ownerUserId: "user-alice",
+          }) as never,
+        list: async () => [],
+      },
+      actorFor: async (id) => ({ id, email: `${id}@test`, role: "user" }),
+      scopeFor: async () => null,
+      approvals: {
+        store: {
+          get: async () => {
+            throw new Error("unused");
+          },
+        },
+        decide: async () => {},
+      },
+      database: fakeDb as never,
+      delivery: {
+        review: async () => ({ ok: true }) as never,
+        returnTask: async () => ({ ok: false, why: "not_returnable" }) as never,
+        claimReturn: async () => ({ ok: false, why: "not_returnable" }),
+        releaseReturn: async () => {},
+        decideExtension: async () => ({ ok: false, why: "no_request" }),
+        editTask: async () => ({ ok: false, why: "not_followed" }),
+        cancelTask: async () => ({
+          threadRef: "th_active_9",
+          agentId: "bot-code",
+          runId: "run_active_9",
+        }),
+      },
+      turns: {
+        sendAsUser: async () => ({ ok: true }) as never,
+        say: async () => {},
+        stopRound: async (tenantId, target) => {
+          stoppedRounds.push({
+            tenantId,
+            threadId: target.threadId,
+            agentId: target.agentId,
+            runId: target.runId,
+          });
+        },
+      },
+      rounds: {
+        nudgeNow: async () => ({ ok: false, why: "just_nudged" }),
+      },
+    });
+
+    const nudgeToken = signer.seal({
+      connectionId: connection.id,
+      ownerUserId: "user-alice",
+      kind: "overdue",
+      refId: taskRow.id,
+      action: "nudge",
+    });
+    const nudgeResp = await inbound.handleCardAction({
+      operator: { open_id: "ou_alice" },
+      action: { value: { xb_action: nudgeToken } },
+    });
+    // 刚催过属于可重试拒绝：不得替换掉卡片，只返回提示 toast
+    expect(nudgeResp.card).toBeUndefined();
+    expect(nudgeResp.toast?.content).toContain("刚催过");
+
+    const cancelToken = signer.seal({
+      connectionId: connection.id,
+      ownerUserId: "user-alice",
+      kind: "overdue",
+      refId: taskRow.id,
+      action: "cancel",
+    });
+    const cancelResp = await inbound.handleCardAction({
+      operator: { open_id: "ou_alice" },
+      action: { value: { xb_action: cancelToken } },
+    });
+    expect(stoppedRounds).toEqual([
+      {
+        tenantId: "user-alice",
+        threadId: "th_active_9",
+        agentId: "bot-code",
+        runId: "run_active_9",
+      },
+    ]);
+    expect(cancelResp.card).toBeDefined();
+    expect(cancelResp.toast?.content).toContain("已取消任务");
   });
 });
