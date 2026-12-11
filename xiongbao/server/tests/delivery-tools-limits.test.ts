@@ -120,3 +120,31 @@ test("正好 500 字的 rerun、check 照常进入证据门，501 字被拒并�
     "Refused. checks 第 1 条有 501 字，超过 500 字：拆成几条短的，每条一件事。",
   );
 });
+
+test("recompute 的列数超限：execute 报一行中文，说清超了多少", async () => {
+  const summary = (recompute: unknown) => ({
+    items: [{ kind: "workspace_file", ref: "r.csv", recompute }],
+  });
+  const base = { source: "s.csv", group_by: ["省份"], sum: ["金额"] };
+  expect(await call(summary({ ...base, group_by: ["a", "b", "c", "d"] }))).toBe(
+    "Refused. 第 1 个交付物的 recompute.group_by 写了 4 列，最多 3 列。",
+  );
+  expect(await call(summary({ ...base, sum: [] }))).toBe(
+    "Refused. 第 1 个交付物的 recompute.sum 至少写 1 列，要核对的金额列。",
+  );
+  expect(
+    await call(summary({ ...base, sum: ["a", "b", "c", "d", "e", "f"] })),
+  ).toBe("Refused. 第 1 个交付物的 recompute.sum 写了 6 列，最多 5 列。");
+  expect(
+    await call(
+      summary({
+        ...base,
+        where: { a: "1", b: "1", c: "1", d: "1", e: "1", f: "1" },
+      }),
+    ),
+  ).toBe("Refused. 第 1 个交付物的 recompute.where 写了 6 个条件，最多 5 个。");
+  expect(await call(summary({ ...base, source: "" }))).toBe(
+    "Refused. 第 1 个交付物的 recompute.source 要写来源文件的路径。",
+  );
+  expect((await call(summary(base))).startsWith("Refused.")).toBe(false);
+});

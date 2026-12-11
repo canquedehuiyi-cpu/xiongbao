@@ -46,6 +46,10 @@ export const DELIVERY_RERUN_CLAIM_GATE_ENV =
 
 /** 复跑不一致挡回的标记：写在挡回结果和 `bounced` 事件里，累计次数数的是它。 */
 export const RERUN_BOUNCE_KEY = "rerunBounce";
+/** 汇总表核算对不上挡回的标记（`recompute-check.ts`）：累计次数数的是它，和复跑分开数。 */
+export const RECOMPUTE_BOUNCE_KEY = "recomputeBounce";
+/** 同一张卡因核算挡回满这么多次后，下一次照收，记「核算不一致」。 */
+export const RECOMPUTE_BOUNCES_BEFORE_ACCEPT = 2;
 /** 说法门挡回的标记：这一轮的历史里有它，就是已经挡回过一次。 */
 export const CLAIM_BOUNCE_KEY = "rerunClaimBounce";
 
@@ -483,19 +487,21 @@ export async function rerunChecks(input: {
   };
 }
 
-/** 这张卡因复跑挡回过几次：数卡片历史里带 {@link RERUN_BOUNCE_KEY} 的 `bounced` 事件。 */
+/**
+ * 这张卡因复跑（或传入的另一种标记，如 {@link RECOMPUTE_BOUNCE_KEY}）挡回过几次：数卡片历史里带这个标记的
+ * `bounced` 事件。
+ */
 export async function rerunBouncesOf(
   database: Database,
   tenantId: string,
   taskId: string,
+  key: string = RERUN_BOUNCE_KEY,
 ): Promise<number> {
   const events = await runAsTenant(tenantId, () =>
     listTaskEvents(database, { tenantId, taskId }),
   );
   return events.filter(
-    (event) =>
-      event.kind === "bounced" &&
-      record(event.detail).gate === RERUN_BOUNCE_KEY,
+    (event) => event.kind === "bounced" && record(event.detail).gate === key,
   ).length;
 }
 

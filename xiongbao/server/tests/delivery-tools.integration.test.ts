@@ -62,7 +62,11 @@ import {
   createTaskProjector,
   type TaskProjector,
 } from "../src/tasks/projector";
-import { cardRoundRuns, rerunBouncesOf } from "../src/tasks/rerun-gate";
+import {
+  cardRoundRuns,
+  RECOMPUTE_BOUNCE_KEY,
+  rerunBouncesOf,
+} from "../src/tasks/rerun-gate";
 import { createTaskRoutes } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -129,6 +133,8 @@ const toolsFor = (tenantId: string, agentId: string) =>
     ownerUserId: tenantId,
     agentId,
     timeZone: () => ZONE,
+    recomputeBounces: (tenantId, taskId) =>
+      rerunBouncesOf(database, tenantId, taskId, RECOMPUTE_BOUNCE_KEY),
   });
 
 /** What a turn's coworker does mid-turn: draw on the stream, and call its tools. */
@@ -2519,6 +2525,69 @@ describe("deliver_task and what the files say", () => {
         { path: "reports/按省汇总.csv", check: "recompute", result: "passed" },
       ],
     });
+  });
+
+  test("a mismatched summary is bounced twice, then accepted marked 核算不一致", async () => {
+    const card = await acceptedCard("recompute-mismatch");
+    await withFiles(
+      {
+        "reports/按省汇总.csv": utf8("省份,金额,笔数\n广东,130.50,2\n"),
+        "data/orders.csv": orders,
+      },
+      async () => {
+        for (const attempt of [1, 2]) {
+          const answer = parsed((await deliverOnThread(card, summary)).result);
+          expect({ attempt, bounced: answer.bounced }).toEqual({
+            attempt,
+            bounced: true,
+          });
+          expect(answer.recomputeBounce).toBe(true);
+          expect(String(answer.reason)).toContain(
+            "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+          );
+          expect(
+            (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+          ).toBeNull();
+        }
+        expect(
+          parsed((await deliverOnThread(card, summary)).result).delivered,
+        ).toBe(true);
+      },
+    );
+    expect(
+      (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+    ).toMatchObject({
+      fileChecks: [
+        {
+          path: "reports/按省汇总.csv",
+          check: "recompute",
+          result: "mismatch",
+        },
+      ],
+    });
+  });
+
+  test("bounced once, then corrected: 已核算", async () => {
+    const card = await acceptedCard("recompute-corrected");
+    const files: Record<string, Uint8Array> = {
+      "reports/按省汇总.csv": utf8("省份,金额,笔数\n广东,130.50,2\n"),
+      "data/orders.csv": orders,
+    };
+    await withFiles(files, async () => {
+      expect(
+        parsed((await deliverOnThread(card, summary)).result).recomputeBounce,
+      ).toBe(true);
+      files["reports/按省汇总.csv"] = utf8("省份,金额,笔数\n广东,130.00,2\n");
+      expect(
+        parsed((await deliverOnThread(card, summary)).result).delivered,
+      ).toBe(true);
+    });
+    const ref = (await cardRow(card.tenantId, card.cardId))?.deliverableRef as {
+      fileChecks?: unknown[];
+    };
+    expect(ref.fileChecks).toEqual([
+      { path: "reports/按省汇总.csv", check: "recompute", result: "passed" },
+    ]);
   });
 
   test("a hand-in without structured files never reads", async () => {

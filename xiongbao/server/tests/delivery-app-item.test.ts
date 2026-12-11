@@ -10,7 +10,10 @@ import { personSeat } from "../src/computer/computer-key";
 import type { Database } from "../src/db/client";
 import { mergeDeliverables } from "../src/tasks/delivery";
 import { DELIVERY_EVENTS } from "../src/tasks/delivery-events";
-import { deliveryProtocolGuidance } from "../src/tasks/delivery-tools";
+import {
+  deliveryProtocolGuidance,
+  deliveryTools,
+} from "../src/tasks/delivery-tools";
 import {
   type AppProbe,
   createEvidenceGate,
@@ -236,5 +239,24 @@ describe("员工侧提示：程序也是交付项", () => {
     expect(TOOL_BRIEFS.deliver_task?.description ?? "").toContain(
       "workspace_file / app",
     );
+  });
+});
+
+describe("员工侧提示：汇总表写口径、用代码算", () => {
+  test("deliver_task 的说明和短说明都讲 recompute 和不要心算", () => {
+    const [, deliver] = deliveryTools({
+      delivery: {} as never,
+      gate: {} as never,
+      board: {} as never,
+      ownerUserId: "o",
+      agentId: "a",
+    });
+    for (const text of [
+      deliver?.description ?? "",
+      TOOL_BRIEFS.deliver_task?.description ?? "",
+    ]) {
+      expect(text).toContain("recompute");
+      expect(text).toContain("金额、合计、笔数用代码从来源数据算");
+    }
   });
 });
