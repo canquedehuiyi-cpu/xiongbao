@@ -9,6 +9,7 @@ import { pathMatches } from "../src/web/crawl";
 import {
   type CrawlService,
   crawl4aiService,
+  RENDER_QUIET_WAIT,
   resolveCrawlService,
 } from "../src/web/crawl4ai";
 import { extractReadable } from "../src/web/extract";
@@ -930,6 +931,81 @@ describe("web_fetch render_js", () => {
     expect(received[0]?.authorization).toBe("Bearer crawl-token");
     expect(received[0]?.body.urls).toEqual(["https://spa.example/app"]);
     expect(requested).toEqual([]);
+  });
+
+  test("asks Crawl4AI to wait for the page's load event, not just its DOM, before handing the page back", async () => {
+    // Crawl4AI hands a page back at DOMContentLoaded by default. Kimi's pricing tables (a Mintlify
+    // site) are only in the page once its scripts have run, after the load event.
+    const { base, received } = fakeCrawl4ai(() =>
+      Response.json({
+        success: true,
+        results: [
+          {
+            url: "https://spa.example/app",
+            success: true,
+            html: "<html><body><p>渲染后</p></body></html>",
+          },
+        ],
+      }),
+    );
+    await tools({
+      fetchPolicy: site({}).policy,
+      crawl: resolveCrawlService({ XIONGBAO_CRAWL_URL: base }),
+    }).fetch.execute({ url: "https://spa.example/app", render_js: true });
+    const sent = received[0]?.body.crawler_config as
+      | { params: Record<string, unknown> }
+      | undefined;
+    const params = sent?.params ?? {};
+    expect(params.wait_until).toBe("load");
+    expect(params.page_timeout).toBe(30_000);
+    // Then until the page has been quiet for a second (no DOM or network change), at most ten seconds;
+    // a wait that runs out still hands the page back, so a page that never settles is not lost.
+    expect(String(params.wait_for)).toStartWith("js:");
+    expect(params.wait_for_timeout).toBe(10_000);
+  });
+
+  test("the quiet-page wait holds until the page stops changing for a second", () => {
+    const check = new Function(
+      "window",
+      "document",
+      "performance",
+      "Date",
+      `return (${RENDER_QUIET_WAIT.slice(3)})();`,
+    );
+    let now = 0;
+    let html = "<p>首屏</p>";
+    let resources = 3;
+    const window: Record<string, unknown> = {};
+    const document = {
+      readyState: "complete",
+      get body() {
+        return { innerHTML: html };
+      },
+    };
+    const performance = {
+      getEntriesByType: () => Array.from({ length: resources }),
+    };
+    const clock = { now: () => now };
+    const poll = () => check(window, document, performance, clock);
+    expect(poll()).toBeFalse();
+    now = 600;
+    expect(poll()).toBeFalse();
+    // The tables arrive: the clock starts again.
+    html = "<p>首屏</p><table></table>";
+    now = 900;
+    expect(poll()).toBeFalse();
+    now = 1_800;
+    expect(poll()).toBeFalse();
+    // A script fetched another file: still not settled.
+    resources = 4;
+    now = 2_000;
+    expect(poll()).toBeFalse();
+    now = 3_000;
+    expect(poll()).toBeTrue();
+    // Never settled before the page finished loading.
+    document.readyState = "interactive";
+    now = 9_000;
+    expect(poll()).toBeFalse();
   });
 
   test("an internal address is never handed to Crawl4AI, and a render that landed inside is refused", async () => {

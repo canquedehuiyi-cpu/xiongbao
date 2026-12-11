@@ -59,6 +59,13 @@ export interface CrawlService {
 /** 渲染一页最多等多久。 */
 const RENDER_TIMEOUT_MS = 45_000;
 
+/**
+ * 渲染时等页面「静下来」：页面已加载完，且正文 HTML 长度和已发出的网络请求数连续 1 秒没变。
+ * Crawl4AI 每 100 毫秒调一次这个函数，状态记在页面自己的 window 上。
+ */
+export const RENDER_QUIET_WAIT =
+  'js:() => { const n = (document.body ? document.body.innerHTML.length : 0) + ":" + performance.getEntriesByType("resource").length; const now = Date.now(); const q = window.__xbQuiet; if (!q || q.n !== n) { window.__xbQuiet = { n, t: now }; return false; } return document.readyState === "complete" && now - q.t >= 1000; }';
+
 const BROWSER_CONFIG = {
   type: "BrowserConfig",
   params: { headless: true, text_mode: true, user_agent: CRAWLER_USER_AGENT },
@@ -152,6 +159,11 @@ export function crawl4aiService(options: {
             params: {
               cache_mode: "bypass",
               page_timeout: 30_000,
+              // Crawl4AI 默认在 DOMContentLoaded 就交回页面；很多价格表（如 Kimi 的 Mintlify 文档站）要等
+              // load 之后脚本再跑 0 到几秒才进页面。先等 load，再等页面静下来，最多 10 秒，等不到也照常交回。
+              wait_until: "load",
+              wait_for: RENDER_QUIET_WAIT,
+              wait_for_timeout: 10_000,
               user_agent: CRAWLER_USER_AGENT,
             },
           },
