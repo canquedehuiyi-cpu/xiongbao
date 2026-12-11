@@ -380,6 +380,11 @@ import { computerProviderFor, createDeviceSelector } from "./devices/selection";
 import { createDeviceStore } from "./devices/store";
 import { createDeviceTakeovers } from "./devices/takeover";
 import { currentEdition, editionHasMemory, setEdition } from "./edition";
+import {
+  createPostgresProxyRateLimiter,
+  type ReplicaCoordinator,
+  startReplicaCoordinator,
+} from "./ha/replica-coordinator";
 import { createHeartbeatRunner } from "./heartbeat/runner";
 import { createHeartbeatStore } from "./heartbeat/store";
 import { heartbeatTools } from "./heartbeat/tools";
@@ -1096,6 +1101,11 @@ await startupLifecycle.run(async (startup) => {
   let agentModelDeployment:
     | (() => Promise<DeploymentModel | undefined>)
     | undefined;
+  // 路线图 T-15：跨副本协调器（LISTEN/NOTIFY）在下方启动阶段初始化，此处先声明句柄以便模型代理与运行器双向接入。
+  let replicaCoordinator: ReplicaCoordinator | undefined;
+  let remoteStopHandler:
+    | ((signal: { tenantId: string; threadId: string }) => Promise<unknown>)
+    | undefined;
   const agentModel = createAgentModelService({
     database,
     credentials: credentialStore,
@@ -1107,6 +1117,21 @@ await startupLifecycle.run(async (startup) => {
     config: agentModelConfig,
     computerBaseUrl: agentModelComputerUrl,
     deployment: async () => agentModelDeployment?.(),
+    onTokenRevoke: (event) => {
+      if (!replicaCoordinator) return;
+      void replicaCoordinator
+        .publishProxyRevoke(database, event)
+        .catch((error) => {
+          console.warn(
+            JSON.stringify({
+              type: "replica-proxy-revoke-publish-failed",
+              agentId: event.agentId,
+              error: String(error),
+            }),
+          );
+        });
+    },
+    sharedRateLimit: createPostgresProxyRateLimiter(database),
   });
   const acpRuntimeForModel = deviceAcpRuntime();
   if (acpRuntimeForModel) acpRuntimeForModel.model = agentModel.access;
@@ -1366,6 +1391,16 @@ await startupLifecycle.run(async (startup) => {
   await startup.acquire(
     () => startPolicyListener(config.databaseUrl, policyStore),
     (listener) => listener.stop(),
+  );
+  // 路线图 T-15：跨副本停止转发与模型代理令牌吊销广播（单条专用 PostgreSQL LISTEN 连接）。
+  replicaCoordinator = await startup.acquire(
+    () =>
+      startReplicaCoordinator(config.databaseUrl, {
+        onRemoteStop: (signal) => remoteStopHandler?.(signal),
+        onRemoteProxyRevoke: (signal) =>
+          agentModel.tokens.applyRemoteRevoke(signal),
+      }),
+    (coordinator) => coordinator.stop(),
   );
 
   /*
@@ -3590,6 +3625,12 @@ await startupLifecycle.run(async (startup) => {
     // The board records a machine when the coworker has one, and nothing in cloud mode:
     // a conversation that happened without a device still happened (ticket 017).
     deviceIdForBot,
+  );
+  remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
+  localThreadRunner.setRemoteStopPublisher((target) =>
+    replicaCoordinator
+      ? replicaCoordinator.publishRunStop(database, target)
+      : Promise.resolve(false),
   );
 
   /*

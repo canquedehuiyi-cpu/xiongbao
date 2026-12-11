@@ -51,6 +51,8 @@ export class RunEventWriter {
   private headed = false;
   /** Whether the turn has a row in `thread_run_liveness`: it was written to while it ran. */
   private live = false;
+  /** Whether a mid-turn flush has already been queued (even if its INSERT has not resolved yet). */
+  private flushRequested = false;
   private pushed = 0;
   private chain: Promise<unknown> = Promise.resolve();
 
@@ -64,9 +66,9 @@ export class RunEventWriter {
     return this.pushed;
   }
 
-  /** Whether anything of the turn is in the database. */
+  /** Whether anything of the turn is in the database or already queued for a mid-turn write. */
   get started(): boolean {
-    return this.headed;
+    return this.headed || this.flushRequested;
   }
 
   push(event: BaseEvent): void {
@@ -88,6 +90,7 @@ export class RunEventWriter {
   /** Write what has settled, and stamp the turn as alive. Never rejects; a failure is logged and retried. */
   flush(): Promise<void> {
     this.pushed = 0;
+    this.flushRequested = true;
     return this.enqueue(false, undefined);
   }
 

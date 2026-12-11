@@ -25,11 +25,12 @@ imagePullSecrets: []
 
 server:
   replicaCount: 1
-  # One until "is a turn running on this thread?" is answered across replicas. The runner's thread
-  # store, the Stop button and the delivery checker's idle check (server/src/tasks/delivery-checker.ts,
-  # DEPLOYMENT LIMIT) are each one process's word: with two replicas a nudge can take a card's round
-  # from a turn running on the other one, and Stop only reaches the replica that holds the turn.
-  # Raising it is allowed, and is how to find what else is not in PostgreSQL yet.
+  # Multi-replica HA (roadmap T-15): cross-replica `isRunning`, `onlyOnIdleThread` delivery-checker
+  # admission, remote Stop (`NOTIFY xiongbao_run_stop`), policy/channel updates, and model-proxy
+  # revocation + shared rate limits are all coordinated through PostgreSQL with zero Redis required.
+  # Default stays 1 for single-node clusters; for production HA (`replicaCount >= 2` or HPA),
+  # keep `embeddedComputer: false`, use external PostgreSQL, and enable sticky sessions on Ingress
+  # for live SSE replay / WebSocket streams (see `docs/deployment/multi-replica-ha.md`).
 
   # THE BROWSER IS NOT IN THIS POD. The image runs a Bot's computer beside the API for the
   # one-container case; a replica of the API must not carry one, because a browser is a few hundred

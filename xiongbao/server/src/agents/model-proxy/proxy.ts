@@ -82,6 +82,12 @@ export type AgentModelProxyDeps = {
   outbound?: OutboundPolicy;
   /** Calls per employee per minute. */
   perMinute?: number;
+  /** 可选跨副本共享限流检查（路线图 T-15）：返回需要等待的秒数，0 表示放行。 */
+  sharedRateLimit?: (
+    claims: AgentModelClaims,
+    perMinute: number,
+    nowMs: number,
+  ) => Promise<number> | number;
   /** 路线图 T-13：显式开关 Chat Completions 协议转换；未传时读取 `env.XIONGBAO_AGENT_MODEL_TRANSLATE`。 */
   translate?: boolean;
   /** 读取 `XIONGBAO_AGENT_MODEL_TRANSLATE` 的环境变量来源，默认 `process.env`。 */
@@ -168,24 +174,44 @@ export function createAgentModelProxy(
   /** `tenant\nagent` → the instants of its calls in the last minute. */
   const recent = new Map<string, number[]>();
 
-  /** Seconds to wait, or 0 when this call may go. Counts the call when it may. */
-  function throttle(claims: AgentModelClaims): number {
-    const current = now();
+  /** Seconds to wait locally, or 0 when local sliding window allows this call. */
+  function localWait(claims: AgentModelClaims, current: number): number {
     const key = `${claims.tenantId}\n${claims.agentId}`;
     const kept = (recent.get(key) ?? []).filter((at) => current - at < 60_000);
+    recent.set(key, kept);
     if (kept.length >= perMinute) {
-      recent.set(key, kept);
       return Math.max(
         1,
         Math.ceil((60_000 - (current - (kept[0] ?? current))) / 1000),
       );
     }
+    return 0;
+  }
+
+  /** Record an admitted call in the local sliding window and prune idle keys. */
+  function recordLocalCall(claims: AgentModelClaims, current: number): void {
+    const key = `${claims.tenantId}\n${claims.agentId}`;
+    const kept = (recent.get(key) ?? []).filter((at) => current - at < 60_000);
     kept.push(current);
     recent.set(key, kept);
     // Employees that stopped asking should not be remembered forever.
     if (recent.size > 5_000)
       for (const [other, times] of recent)
         if (times.every((at) => current - at >= 60_000)) recent.delete(other);
+  }
+
+  /** Seconds to wait across local + optional shared replica rate limit, or 0 when admitted. */
+  async function throttle(claims: AgentModelClaims): Promise<number> {
+    const current = now();
+    const waitLocal = localWait(claims, current);
+    if (waitLocal > 0) return waitLocal;
+    if (deps.sharedRateLimit) {
+      const waitShared = await deps.sharedRateLimit(claims, perMinute, current);
+      if (waitShared > 0) return waitShared;
+      const recheck = localWait(claims, now());
+      if (recheck > 0) return recheck;
+    }
+    recordLocalCall(claims, now());
     return 0;
   }
 
@@ -225,7 +251,7 @@ export function createAgentModelProxy(
           message: "这位员工已经不在了，或不属于这个空间，模型不再可用。",
         }),
       };
-    const wait = throttle(claims);
+    const wait = await throttle(claims);
     if (wait > 0)
       return {
         refused: failure(wire, {
