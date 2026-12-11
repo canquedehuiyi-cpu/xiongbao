@@ -11,7 +11,9 @@ export type UpdateTransport =
   | "sms"
   | "push"
   | "wechat"
-  | "feishu";
+  | "feishu"
+  | "dingtalk"
+  | "wecom";
 
 /** The signed-in person's relationship with one Bot. Never anybody else's. */
 export type BotLifecycle = {

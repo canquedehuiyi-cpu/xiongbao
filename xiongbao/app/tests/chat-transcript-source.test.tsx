@@ -75,3 +75,26 @@ test("飞书来的用户消息下方有「来自飞书」，助手回复不显�
   expect(getAllByText("来自飞书")).toHaveLength(1);
   expect(queryByText("来自微信")).toBeNull();
 });
+
+test("钉钉与企业微信来的用户消息分别显示「来自钉钉」与「来自企业微信」，助手回复不显示", () => {
+  const { getByText, getAllByText, queryByText } = render(
+    <ChatTranscript
+      messages={[
+        user("delivery:dingtalk:run-10", "@研发 查线上告警"),
+        {
+          id: "delivery:dingtalk:reply",
+          role: "assistant",
+          content: "已排查完成",
+        },
+        user("delivery:wecom:run-11", "@法务 审一下合同"),
+        { id: "delivery:wecom:reply", role: "assistant", content: "收到" },
+      ]}
+    />,
+  );
+  expect(getByText("@研发 查线上告警")).toBeTruthy();
+  expect(getByText("@法务 审一下合同")).toBeTruthy();
+  expect(getAllByText("来自钉钉")).toHaveLength(1);
+  expect(getAllByText("来自企业微信")).toHaveLength(1);
+  expect(queryByText("来自微信")).toBeNull();
+  expect(queryByText("来自飞书")).toBeNull();
+});

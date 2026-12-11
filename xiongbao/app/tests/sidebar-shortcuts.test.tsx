@@ -526,7 +526,9 @@ test("turning a channel off on the employee's page saves the person's routing wi
       {
         url: "/api/bots/routing/progress",
         method: "PUT",
-        body: { transports: ["push", "slack", "teams", "feishu"] },
+        body: {
+          transports: ["push", "slack", "teams", "feishu", "dingtalk", "wecom"],
+        },
       },
     ]),
   );

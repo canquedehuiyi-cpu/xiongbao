@@ -8,6 +8,12 @@ import {
 import { CheckInsSection } from "@/components/settings/check-ins";
 import { NativeDevices, RecentDeliveries } from "@/components/settings/devices";
 import {
+  DingTalkAdminSection,
+  DingTalkBindingSection,
+  WeComAdminSection,
+  WeComBindingSection,
+} from "@/components/settings/dingtalk-wecom-binding";
+import {
   FeishuAdminSection,
   FeishuBindingSection,
 } from "@/components/settings/feishu-binding";
@@ -51,6 +57,8 @@ function NotificationsPage() {
       <UpdateRoutingSection />
       <WechatBindingSection />
       <FeishuBindingSection />
+      <DingTalkBindingSection />
+      <WeComBindingSection />
       <NativeDevices />
       <RecentDeliveries />
       <PageSection title="@Waker 触达">
@@ -73,6 +81,8 @@ function NotificationsPage() {
         </PageRows>
       </PageSection>
       <FeishuAdminSection />
+      <DingTalkAdminSection />
+      <WeComAdminSection />
       <TeamCheckInsSection />
     </PageShell>
   );

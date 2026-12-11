@@ -41,6 +41,8 @@ const CHANNEL: Record<Delivery["transport"], string> = {
   sms: "短信",
   wechat: "微信",
   feishu: "飞书",
+  dingtalk: "钉钉",
+  wecom: "企业微信",
 };
 
 /**

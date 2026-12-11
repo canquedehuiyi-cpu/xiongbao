@@ -266,7 +266,7 @@ test("个人绑定流程：未接入时提示管理员未配置；接入后可�
     (entry) => entry.path === "/api/bots/routing/progress",
   );
   expect(routingWrite?.body).toEqual({
-    transports: ["push", "slack", "teams", "sms"],
+    transports: ["push", "slack", "teams", "sms", "dingtalk", "wecom"],
   });
 
   fireEvent.click(boundView.getByRole("button", { name: "解绑" }));
