@@ -202,10 +202,11 @@ describe("search_tools 取随运行来的电脑工具", () => {
         ],
       },
     ];
+    // 按需搜到的工具追加到常驻工具前缀尾部，避免打碎前序工具定义与系统提示的 KV-Cache 前缀。
     expect(step(searched)).toEqual([
-      "computer_navigate",
       "computer_run_command",
       SEARCH_TOOLS,
+      "computer_navigate",
     ]);
     // 又过了几步（调用、结果），仍然在。
     const later = [

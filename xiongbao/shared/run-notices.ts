@@ -228,3 +228,27 @@ export type StepLimitPayload = {
   /** How many model steps the run took, its last (the one without tools) included. */
   steps: number;
 };
+
+const EPHEMERAL_NOTICE = Symbol.for("xiongbao.runtime.ephemeralNotice");
+
+/**
+ * Marks a transient `role: "user"` message appended only for a single model step (e.g. `told()` in
+ * `toolkit/src/runtime/last-step.ts`). Stored as a non-enumerable symbol so it never enters JSON
+ * payloads sent to model providers or structural equality checks.
+ */
+export function markEphemeralNotice<T extends object>(message: T): T {
+  Object.defineProperty(message, EPHEMERAL_NOTICE, {
+    value: true,
+    enumerable: false,
+  });
+  return message;
+}
+
+/** Whether a prompt message was created as a transient per-step runtime notice. */
+export function isEphemeralNotice(message: unknown): boolean {
+  return (
+    typeof message === "object" &&
+    message !== null &&
+    (message as Record<symbol, unknown>)[EPHEMERAL_NOTICE] === true
+  );
+}
