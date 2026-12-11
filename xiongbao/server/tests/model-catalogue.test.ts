@@ -17,6 +17,7 @@ import {
   reportModelRejected,
   templateVendors,
 } from "../src/model-catalogue";
+import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 
 const KEY = "sk-proj-not-a-real-key-0123456789";
 
@@ -236,6 +237,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       // The configured model is stale on purpose: the middle replaces it.
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
@@ -280,6 +282,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "anthropic", defaultModel: "claude-sonnet-4-6" },
       apiKey: async () => KEY,
       environment: {},
@@ -318,6 +321,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gemini-2.5-flash" },
       apiKey: async () => KEY,
       environment: { OPENAI_BASE_URL: base, BOT_MODEL: "gemini-2.5-flash" },
@@ -357,6 +361,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "grok-4.5" },
       apiKey: async () => KEY,
       environment: {
@@ -420,6 +425,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: {
         provider: "openai",
         defaultModel: "gpt-5.5",
@@ -502,6 +508,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
     const { fetcher, calls } = await anthropicForPlan();
     const lines: string[] = [];
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "anthropic", defaultModel: "claude-sonnet-5-5", plan },
       apiKey: async () => null,
       environment: claudePlanEnvironment,
@@ -533,6 +540,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
     const { fetcher, calls } = await anthropicForPlan();
     const lines: string[] = [];
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "anthropic", defaultModel: "claude-sonnet-5-5", plan },
       apiKey: async () => null,
       environment,
@@ -567,6 +575,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -592,6 +601,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       [MODELS_DEV]: new Response("unavailable", { status: 503 }),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-6.1-terra" },
       apiKey: async () => KEY,
       environment: {},
@@ -615,6 +625,7 @@ describe("the default and the thinking levels, from the providers' own data", ()
       ),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "grok-4.7" },
       apiKey: async () => KEY,
       environment: {
@@ -638,6 +649,7 @@ describe("whose model is the default", () => {
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     return createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", ...model },
       apiKey: async () => KEY,
       environment: {},
@@ -680,6 +692,7 @@ describe("whose model is the default", () => {
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: {
         provider: "openai",
         defaultModel: "gpt-5.5",
@@ -705,6 +718,7 @@ describe("a run's model and effort", () => {
       [MODELS_DEV]: await fixture("models-dev-api.json"),
     });
     return createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -969,6 +983,7 @@ describe("the catalogue a deployment offers", () => {
       ]),
     );
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -995,6 +1010,7 @@ describe("the catalogue a deployment offers", () => {
   test("asks the provider once and answers from memory after that", async () => {
     const { fetcher, calls } = provider(openAIListing(["gpt-5.5", "gpt-4o"]));
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1046,6 +1062,7 @@ describe("the catalogue a deployment offers", () => {
       ],
     });
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "anthropic", defaultModel: "claude-sonnet-5-5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1073,6 +1090,7 @@ describe("the catalogue a deployment offers", () => {
   test("a gateway that needs no key is asked without one", async () => {
     const { fetcher, calls } = provider(openAIListing(["fast", "smart"]));
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "fast" },
       apiKey: async () => null,
       environment: { OPENAI_BASE_URL: "http://127.0.0.1:4011/v1" },
@@ -1090,6 +1108,7 @@ describe("the catalogue a deployment offers", () => {
     // The ChatGPT plan's gpt-5.5 was this: configured, not offered, and every message failed.
     const { fetcher } = provider(openAIListing(["gpt-4o", "gpt-6-sol"]));
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1108,6 +1127,7 @@ describe("the catalogue a deployment offers", () => {
     // A gateway's operator named that model on purpose; its listing may be partial.
     const { fetcher } = provider(openAIListing(["fast"]));
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "smart" },
       apiKey: async () => null,
       environment: { OPENAI_BASE_URL: "http://127.0.0.1:4011/v1" },
@@ -1132,6 +1152,7 @@ describe("the catalogue a deployment offers", () => {
       return Response.json(openAIListing(["fast", "smart"]));
     }) as typeof fetch;
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "smart" },
       apiKey: async () => null,
       environment: { OPENAI_BASE_URL: "http://127.0.0.1:4011/v1" },
@@ -1172,6 +1193,7 @@ describe("the catalogue a deployment offers", () => {
         String(url) === "https://models.dev/api.json" ? modelsDev : listing,
       )) as typeof fetch;
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "x-ai/grok-4.7" },
       apiKey: async () => null,
       environment: { OPENAI_BASE_URL: "https://openrouter.ai/api/v1" },
@@ -1195,6 +1217,7 @@ describe("the catalogue a deployment offers", () => {
     const { fetcher } = provider({ error: "nope" }, 500);
     const logged: string[] = [];
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1224,6 +1247,7 @@ describe("the catalogue a deployment offers", () => {
       models: ["openai/gpt-5.5", "openai/gpt-4o"],
     };
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1248,6 +1272,7 @@ describe("the catalogue a deployment offers", () => {
     );
     let allowed: string[] = [];
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1275,6 +1300,7 @@ describe("the catalogue a deployment offers", () => {
       openAIListing(["gpt-4o", "gpt-5.5", "gpt-6-sol"]),
     );
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1295,6 +1321,7 @@ describe("the catalogue a deployment offers", () => {
     const listing = openAIListing(["gpt-4o", "gpt-5.5", "gpt-6-sol"]);
     const { fetcher } = provider(listing);
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1322,6 +1349,7 @@ describe("the catalogue a deployment offers", () => {
   test("allows only what it offers", async () => {
     const { fetcher } = provider(openAIListing(["gpt-4o", "gpt-5.5"]));
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1340,6 +1368,7 @@ describe("the catalogue a deployment offers", () => {
       openAIListing(["gpt-4o", "gpt-5.5", "gpt-6-sol"]),
     );
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1364,6 +1393,7 @@ describe("the catalogue a deployment offers", () => {
   test("an unreadable listing leaves an admin only the deployment's model", async () => {
     const { fetcher } = provider({ error: "down" }, 503);
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       apiKey: async () => KEY,
       environment: {},
@@ -1384,6 +1414,7 @@ describe("the catalogue a deployment offers", () => {
 
 describe("GET /api/models/available", () => {
   const catalogue = createModelCatalogue({
+    now: LISTINGS_CAPTURED_AT,
     model: { provider: "openai", defaultModel: "gpt-5.5" },
     apiKey: async () => KEY,
     environment: {},
@@ -1466,6 +1497,7 @@ describe("model context window", () => {
   };
   const catalogueFor = (fetcher: typeof fetch) =>
     createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model: { provider: "anthropic", defaultModel: "claude-x" },
       apiKey: async () => KEY,
       environment: {},
