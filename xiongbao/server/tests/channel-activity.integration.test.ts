@@ -288,6 +288,8 @@ describe("channel activity", () => {
           // The person who started it.
           canRename: true,
           task: false,
+          // An ordinary conversation, not an automation's own.
+          automation: false,
         },
       ]);
     });

@@ -227,6 +227,42 @@ describe("an automation's own conversation", () => {
     });
   });
 
+  test("stays out of the direct conversation after the automation moves to another Waker", async () => {
+    const owner = await createUser();
+    await as(owner, async () => {
+      const first = await createAgent(owner, "巡检熊宝");
+      const second = await createAgent(owner, "汇总熊宝");
+      const automation = await createAutomation(owner, first);
+      const before = await store.forAutomation(owner, automation, first);
+
+      // The automation now targets another Waker: its next firing gets a conversation with that one.
+      const after = await store.forAutomation(owner, automation, second);
+      expect(after.id).not.toBe(before.id);
+      expect(await storedChannelOf(automation.id)).toBe(after.id);
+
+      // The first Waker's direct conversation is still not the old automation transcript.
+      const direct = await store.direct(owner, first);
+      expect(direct.id).not.toBe(before.id);
+    });
+  });
+
+  test("the conversation list says which conversations are an automation's own", async () => {
+    const owner = await createUser();
+    await as(owner, async () => {
+      const agentId = await createAgent(owner);
+      const direct = await store.direct(owner, agentId);
+      const automation = await createAutomation(owner, agentId);
+      const own = await store.forAutomation(owner, automation, agentId);
+
+      const page = await store.list(owner);
+      const byId = new Map(
+        page.channels.map((channel) => [channel.id, channel]),
+      );
+      expect(byId.get(own.id)?.automation).toBe(true);
+      expect(byId.get(direct.id)?.automation).toBe(false);
+    });
+  });
+
   test("two firings asking at the same moment get the same conversation", async () => {
     const owner = await createUser();
     await as(owner, async () => {

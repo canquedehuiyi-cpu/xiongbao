@@ -34,8 +34,10 @@
 
 ### 数据
 
-- 迁移 `0005`：`automations` 加 `channel_id uuid null`，外键指向 `channels(id)`，`on delete set null`。
-  只存这一列，不加别的状态。
+- 迁移 `0005`：`automations` 加 `channel_id text null`，外键指向 `channels(id)`，`on delete set null`。
+  这是「这个自动任务现在用哪个对话」的指针。
+- 同一迁移：`channels` 加 `automation_id text null`，不加外键。这是对话自己身上的永久标记：
+  自动任务换了员工、被删掉以后，指针不再指向旧对话，但旧对话仍带着标记，不会变回单聊（Codex 审查 #73）。
 
 ### 取对话（替换第 424 行）
 
@@ -49,7 +51,11 @@
 ### 让单聊永远选不中它
 
 `channels.direct` 的查找条件里，照现有「排除任务对话」（`not exists bot_tasks`）的写法，
-再排除 `automations.channel_id` 指向的对话。
+再排除 `channels.automation_id` 有值的对话。
+
+浏览器里点员工打开「最近的单聊」是前端自己从会话列表里挑的（`latestDirectChannel`，以及 OpenDots、
+OpenMuse 两套皮肤各自的挑法），不经过 `direct`。所以会话列表给每个对话带上 `automation` 标记，
+这几处挑单聊时同样跳过（Codex 审查 #73）。
 
 ### 排队
 

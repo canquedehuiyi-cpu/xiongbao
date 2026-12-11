@@ -100,6 +100,12 @@ export type ChannelSummary = AgentChannel & {
    * "a conversation with this Bot", such as where its check-ins reach the person, leave these out.
    */
   task: boolean;
+  /**
+   * Whether this is an automation's own conversation, now or before it moved to another Waker. The
+   * employee list, which picks "the conversation with this Bot" in the browser, leaves these out as
+   * `direct` does.
+   */
+  automation: boolean;
 };
 
 /** What a client that ran an agent reports back about the message it just saw. */
@@ -713,9 +719,9 @@ export function createChannelStore(
                 // A task's conversation is made with its task row in one transaction, so a
                 // conversation without one is never a task's caught halfway.
                 sql`not exists (select 1 from ${botTasks} where ${botTasks.channelId} = ${channels.id})`,
-                // Nor an automation's own conversation: its firings land there, never in the
-                // conversation this person hands work to by hand.
-                sql`not exists (select 1 from ${automations} where ${automations.channelId} = ${channels.id})`,
+                // Nor an automation's own conversation, now or before it moved to another Waker: its
+                // firings land there, never in the conversation this person hands work to by hand.
+                isNull(channels.automationId),
               ),
             )
             .orderBy(...ROSTER_ORDER)
@@ -778,7 +784,10 @@ export function createChannelStore(
           const made = await makeChannel(transaction, actor, [agentId]);
           await transaction
             .update(channels)
-            .set({ title: `自动任务：${automation.name}` })
+            .set({
+              title: `自动任务：${automation.name}`,
+              automationId: automation.id,
+            })
             .where(eq(channels.id, made.id));
           await transaction
             .update(automations)
@@ -929,6 +938,7 @@ export function createChannelStore(
           lastReadAt: channelMemberships.lastReadAt,
           canRename: sql<boolean>`${starterOf(channels.id)} = ${actor.id}`,
           task: sql<boolean>`exists (select 1 from ${botTasks} where ${botTasks.channelId} = ${channels.id})`,
+          automation: sql<boolean>`${channels.automationId} is not null`,
         })
         .from(channels)
         .innerJoin(
@@ -996,6 +1006,7 @@ export function createChannelStore(
           lastReadAt: row.lastReadAt,
           canRename: row.canRename,
           task: row.task,
+          automation: row.automation,
         });
       }
       // A group's last word from an external employee the reader cannot see elsewhere: named anyway.
@@ -1981,6 +1992,7 @@ function channelSummaryDto(
     lastReadAt: channel.lastReadAt?.toISOString() ?? null,
     canRename: channel.canRename,
     task: channel.task,
+    automation: channel.automation,
     work: work.map(channelWorkDto),
     /*
      * Only ever true from here. A person's own run is not on any row this can read, so a roster

@@ -233,6 +233,7 @@ describe("what a channel is waiting on", () => {
       lastReadAt: null,
       canRename: true,
       task: false,
+      automation: false,
     });
     const store = fakeStore({
       list: async () => ({
@@ -255,8 +256,8 @@ describe("what a channel is waiting on", () => {
     expect(body.channels[1]?.work).toEqual([]);
   });
 
-  test("the roster says which conversation is a task's own", async () => {
-    const summary = (id: string, task: boolean) => ({
+  test("the roster says which conversation is a task's own and which an automation's", async () => {
+    const summary = (id: string, task: boolean, automation = false) => ({
       ...channel({ id }),
       summary: null,
       opening: null,
@@ -267,10 +268,15 @@ describe("what a channel is waiting on", () => {
       lastReadAt: null,
       canRename: true,
       task,
+      automation,
     });
     const store = fakeStore({
       list: async () => ({
-        channels: [summary("own", false), summary("task", true)],
+        channels: [
+          summary("own", false),
+          summary("task", true),
+          summary("automation", false, true),
+        ],
         nextCursor: null,
       }),
       workIn: async () => new Map(),
@@ -278,11 +284,19 @@ describe("what a channel is waiting on", () => {
 
     const response = await appFor(store).request("http://xiongbao.test/");
     const body = (await response.json()) as {
-      channels: Array<{ id: string; task: boolean }>;
+      channels: Array<{ id: string; task: boolean; automation: boolean }>;
     };
-    expect(body.channels.map(({ id, task }) => ({ id, task }))).toEqual([
-      { id: "own", task: false },
-      { id: "task", task: true },
+    expect(
+      body.channels.map(({ id, task, automation }) => ({
+        id,
+        task,
+        automation,
+      })),
+    ).toEqual([
+      { id: "own", task: false, automation: false },
+      { id: "task", task: true, automation: false },
+      // The employee list in the browser leaves this one out when it opens "the 单聊".
+      { id: "automation", task: false, automation: true },
     ]);
   });
 });
@@ -302,6 +316,7 @@ describe("who spoke last in a group", () => {
       lastReadAt: null,
       canRename: false,
       task: false,
+      automation: false,
     });
     const store = fakeStore({
       list: async () => ({
