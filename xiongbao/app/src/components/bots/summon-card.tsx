@@ -1,6 +1,7 @@
 import { useLocation } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
+import { CloudFiligree } from "@/components/layout/ip-motifs";
 import type { SummonProblem } from "@/components/summon/use-summon";
 import { Button } from "@/components/ui/button";
 import {
@@ -113,7 +114,7 @@ function SummonCard({
     <div
       className={cn(
         CARD_SURFACE,
-        "outline-none hover:border-foreground/20",
+        "outline-none hover:border-(--gold-line,var(--border))",
         isAvatar && cn(PERSONAL_SURFACE, "hover:border-signal/40"),
         lit && "ring-2 ring-signal/70",
       )}
@@ -122,13 +123,14 @@ function SummonCard({
       id={summonAnchor(agent.id)}
       tabIndex={-1}
     >
-      <div className="flex min-w-0 flex-col" data-slot="item-title">
+      <CloudFiligree className="pointer-events-none absolute -top-2 -right-4 h-12 w-28 opacity-45" />
+      <div className="relative flex min-w-0 flex-col" data-slot="item-title">
         <div className="flex min-h-[21px] items-start justify-between gap-[5px]">
           <span className="flex min-w-0 flex-wrap items-center gap-[4px]">
             <CardIndex index={index} kind="Profile" />
           </span>
           <span
-            className="inline-flex h-[21px] shrink-0 items-center rounded-full bg-foreground/[0.085] px-[8px] font-semibold text-[11px] text-foreground whitespace-nowrap"
+            className="inline-flex h-[21px] shrink-0 items-center rounded-full border border-(--gold-line,transparent) bg-(--gold-soft,var(--muted)) px-[8px] font-semibold text-[11px] text-(--gold,var(--foreground)) whitespace-nowrap"
             data-status="pending"
           >
             待召唤

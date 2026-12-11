@@ -23,6 +23,7 @@ import {
   StarterPrompts,
   useStarterPlan,
 } from "@/components/home/starter-prompts";
+import { CloudFiligree } from "@/components/layout/ip-motifs";
 import { SidebarToggleBar } from "@/components/layout/sidebar-toggle";
 import {
   BearMascot,
@@ -221,13 +222,14 @@ function RouteComponent() {
        * open heading — no card around it, so the composer below is the one thing on the page with a
        * frame. Scrolls inside the pane on a short window rather than clipping the list under it.
        */}
-      <div className="flex w-full min-h-0 flex-1 flex-col items-center overflow-y-auto px-[13px] pt-[6vh] pb-10 md:justify-center md:px-6 md:pt-0">
-        <div className="flex flex-col items-center text-center">
-          <BearMascot mood="happy" size={56} />
-          <h2 className="mt-[14px] font-mono text-[11px] text-muted-foreground uppercase tracking-[0.14em]">
+      <div className="relative flex w-full min-h-0 flex-1 flex-col items-center overflow-y-auto px-[13px] pt-[6vh] pb-10 md:justify-center md:px-6 md:pt-0">
+        <CloudFiligree className="pointer-events-none absolute top-0 right-0 w-[420px] opacity-85" />
+        <div className="relative z-[1] flex flex-col items-center text-center">
+          <BearMascot className="portrait-motion-idle" mood="happy" size={64} />
+          <h2 className="mt-3.5 font-mono text-[11px] text-muted-foreground uppercase tracking-[0.16em]">
             {appConfig.brand.productName}
           </h2>
-          <h1 className="mt-[6px] font-bold text-[28px] leading-[1.15] tracking-tight">
+          <h1 className="mt-1.5 font-semibold text-[26px] leading-[1.18] tracking-[-0.02em]">
             {homeGreeting(user, noConversations)}
           </h1>
           {noConversations ? (

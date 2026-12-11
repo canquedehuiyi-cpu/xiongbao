@@ -26,9 +26,9 @@ import { approvalTargetName } from "./inline-approval";
 import { isShareApproval, ShareApprovalCard } from "./share-approval-card";
 import { afterChinese } from "./waiting";
 
-/** Something that waits on the person: the red plate, with a red hairline. */
+/** Something that waits on the person: tactile governance plate with a clear left signal strip. */
 const ATTENTION_CARD =
-  "rounded-[13px] border border-signal/40 bg-signal-soft shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]";
+  "relative overflow-hidden rounded-[14px] border border-signal/35 border-l-[3px] border-l-signal bg-signal-soft shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] transition-colors";
 
 /**
  * What waits on the person: questions to answer and actions to approve. 待审批（`/approvals`）只剩待办；

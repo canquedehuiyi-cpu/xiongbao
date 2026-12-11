@@ -9,18 +9,16 @@ const buttonVariants = cva(
     variants: {
       variant: {
         /*
-         * docs/design/ios-studio: the primary action is the face's white (black on paper) with bold
-         * dark text and a soft drop; its icon takes the signal red. Secondary actions are a graphite
-         * plate with a hairline and a faint top highlight.
+         * 主按钮保持高对比玄墨/宣纸反差，图标克制点缀朱砂信号红；次级描边带极细 1px 边框与顶缘内高光。
          */
         default:
-          "border-primary bg-primary font-bold text-primary-foreground shadow-[0_4px_16px_rgb(0_0_0/0.16)] hover:bg-primary/88 [&_svg]:text-signal",
+          "border-primary bg-primary font-semibold text-primary-foreground shadow-[0_2px_10px_rgb(0_0_0/0.14),inset_0_1px_0_rgb(255_255_255/0.14)] hover:bg-primary/90 [&_svg]:text-signal",
         outline:
-          "border-border bg-card text-foreground shadow-[inset_0_1px_0_rgb(255_255_255/0.05)] hover:bg-accent hover:text-foreground aria-expanded:bg-accent aria-expanded:text-foreground dark:bg-foreground/[0.035] dark:hover:bg-foreground/[0.07]",
+          "border-border bg-card text-foreground shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] hover:border-foreground/20 hover:bg-accent hover:text-foreground aria-expanded:bg-accent aria-expanded:text-foreground dark:bg-card dark:hover:bg-accent/80",
         secondary:
           "bg-secondary text-secondary-foreground hover:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_5%)] aria-expanded:bg-secondary aria-expanded:text-secondary-foreground",
         ghost:
-          "hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:hover:bg-muted/50",
+          "hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:hover:bg-muted/60",
         destructive:
           "bg-destructive/10 text-destructive hover:bg-destructive/20 focus-visible:border-destructive/40 focus-visible:ring-destructive/20 dark:bg-destructive/20 dark:hover:bg-destructive/30 dark:focus-visible:ring-destructive/40",
         link: "text-primary underline-offset-4 hover:underline",

@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import logo256 from "@/assets/brand/xiongbao-logo-256.png";
+import { IP_GOLD_LOGO } from "@/components/layout/ip-motifs";
 import { shortName } from "@/lib/brand";
 import "./summon-card-flip.css";
 
@@ -209,7 +209,7 @@ export function SummonCardFlip({
                       alt=""
                       className="summon-back-logo"
                       draggable={false}
-                      src={logo256}
+                      src={IP_GOLD_LOGO}
                     />
                   </div>
                 </div>
@@ -271,7 +271,7 @@ function Badge({
           <div className="summon-badge-head">
             <span aria-hidden="true" className="summon-badge-slot" />
             <span className="summon-badge-org">
-              <img alt="" draggable={false} src={logo256} />
+              <img alt="" draggable={false} src={IP_GOLD_LOGO} />
               {shortName()} · 员工证
             </span>
           </div>

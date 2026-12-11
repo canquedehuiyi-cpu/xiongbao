@@ -101,8 +101,8 @@ function executor(overrides: Partial<WakerAutomationExecutorDeps> = {}) {
   return createWakerAutomationExecutor({
     store,
     channels: {
-      direct: async (actor, agentId) => {
-        calls.push(`direct:${actor.id}:${agentId}`);
+      forAutomation: async (actor, automation, agentId) => {
+        calls.push(`automation:${actor.id}:${automation.id}:${agentId}`);
         return channel;
       },
       recordActivity: async (_actor, channelId, activity) => {
@@ -409,6 +409,31 @@ describe("a firing that runs (AUT3, C2)", () => {
     expect((await firingRow(first.id))?.status).toBe("succeeded");
     expect((await firingRow(second.id))?.status).toBe("succeeded");
   });
+  test("firings of two automations of the same Waker do not wait for each other", async () => {
+    const daily = await newAutomation();
+    const weekly = await newAutomation();
+    const first = await begin(daily.automation.id, daily.trigger.id);
+    const second = await begin(weekly.automation.id, weekly.trigger.id);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    turnOutcome = async () => {
+      if (turns.length === 1) await gate;
+      return { replyText: "好了" };
+    };
+    const shared = executor();
+    const both = Promise.all([
+      as(() => shared.run(first)),
+      as(() => shared.run(second)),
+    ]);
+    // Each automation has its own conversation, so the second starts while the first is held.
+    await until(() => turns.length >= 2, "the second automation's turn");
+    release();
+    await both;
+    expect((await firingRow(first.id))?.status).toBe("succeeded");
+    expect((await firingRow(second.id))?.status).toBe("succeeded");
+  });
 });
 
 describe("the gates, in the routine runner's order", () => {
@@ -426,7 +451,8 @@ describe("the gates, in the routine runner's order", () => {
     expect(turns).toHaveLength(0);
     expect(await cardFor(firing.id)).toHaveLength(0);
     // The conversation is resolved first, as the routine runner reads its channel first.
-    expect(calls).toEqual([`direct:${tenant}:${waker}`]);
+    // The automation's own conversation, never the person's direct one with the Waker.
+    expect(calls).toEqual([`automation:${tenant}:${automation.id}:${waker}`]);
   });
 
   test("a paused Waker is skipped", async () => {
@@ -464,7 +490,7 @@ describe("the gates, in the routine runner's order", () => {
     const firing = await begin(automation.id, trigger.id);
     await fire(firing, {
       channels: {
-        direct: async () => {
+        forAutomation: async () => {
           throw new Error("那位 Waker 已不存在");
         },
         recordActivity: async () => {},

@@ -29,7 +29,7 @@ Release 附件 `container-images.json`，生成密钥，并把 `XIONGBAO_IMAGE` 
 需要 curl、OpenSSL 和 jq。不设置 `XIONGBAO_IMAGE` 时，Compose 使用只在源码构建后才存在的本机镜像，`up` 会失败。
 
 ```bash
-XIONGBAO_TAG=v0.2.17
+XIONGBAO_TAG=v0.2.21
 raw="https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbao/${XIONGBAO_TAG}/xiongbao/docker"
 mkdir -p docker
 curl --fail --silent --show-error --location -o docker/compose.delivery.yml "$raw/compose.delivery.yml"
@@ -675,7 +675,7 @@ COMMIT;
 部署和升级使用 digest，而不是可移动的标签；部署前可校验镜像由本仓库的发布流程构建。
 
 ```bash
-XIONGBAO_TAG=v0.2.17
+XIONGBAO_TAG=v0.2.21
 gh release download "$XIONGBAO_TAG" -R canquedehuiyi-cpu/xiongbao --pattern container-images.json
 XIONGBAO_IMAGE="$(jq -er '(.ghcr // .images.xiongbao).reference' container-images.json)"
 gh attestation verify "oci://$XIONGBAO_IMAGE" -R canquedehuiyi-cpu/xiongbao

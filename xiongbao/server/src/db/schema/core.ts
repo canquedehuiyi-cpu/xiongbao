@@ -347,6 +347,16 @@ export const channels = pgTable(
      */
     title: text("title"),
     /**
+     * The automation this conversation is the own conversation of, or null for any other.
+     *
+     * A mark on the conversation itself, kept for good: when the automation moves to another Waker
+     * or is deleted, `automations.channel_id` stops pointing here, and without this the old
+     * transcript would turn back into that Waker's direct conversation and take manual work again.
+     * No foreign key, so deleting the automation leaves the mark. Read by `direct`, which never picks
+     * one, and by the conversation list (`automation`), so the employee list does not either.
+     */
+    automationId: text("automation_id"),
+    /**
      * The first thing a person said here, as one plain line: what the conversation is called until
      * `summary` names it.
      *

@@ -67,7 +67,7 @@ test("a workbench page is full width under an open heading with an eyebrow, a la
     </SidebarProvider>,
   );
   const heading = view.getByRole("heading", { level: 1, name: "任务看板" });
-  expect(heading.className).toContain("text-[clamp(35px,4.5vw,55px)]");
+  expect(heading.className).toContain("text-[clamp(22px,2.4vw,28px)]");
   expect(view.getByText("说明").className).toContain("text-[13px]");
   const eyebrow = view.container.querySelector("[data-slot=eyebrow]");
   expect(eyebrow?.textContent).toBe("01工作记录");
