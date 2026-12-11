@@ -11,6 +11,7 @@ import { z } from "zod";
 /** 原版显示上限 5 (AUT1): an automation may have this many switched-on triggers at once. */
 export const MAX_ACTIVE_TRIGGERS = 5;
 export const MAX_AUTOMATION_NAME = 80;
+export const MAX_AUTOMATION_INSTRUCTION = 4000;
 /** A cap, not a setting: far beyond any schedule the 15-minute floor allows in a year. */
 export const MAX_RUNS_LIMIT = 100_000;
 
@@ -30,7 +31,7 @@ export class AutomationNotFoundError extends Error {
   }
 }
 
-const TARGET_REFUSED = "执行对象只能是一位 Waker 或一个已创建的 WakerFlow。";
+const TARGET_REFUSED = "执行对象只能是一位员工或一个已创建的 WakerFlow。";
 const FLOW_INPUTS_REFUSED = "流程输入格式不正确。";
 
 /**
@@ -46,8 +47,17 @@ export const automationTargetSchema = z.discriminatedUnion(
         agentId: z
           .string(TARGET_REFUSED)
           .trim()
-          .min(1, "请选择要执行的 Waker。")
+          .min(1, "请选择要执行的员工。")
           .max(200, TARGET_REFUSED),
+        instruction: z
+          .string("执行指令必须是文字。")
+          .trim()
+          .min(1, "执行指令不能为空白。")
+          .max(
+            MAX_AUTOMATION_INSTRUCTION,
+            `执行指令最多 ${MAX_AUTOMATION_INSTRUCTION} 个字。`,
+          )
+          .optional(),
       })
       .strict(),
     z

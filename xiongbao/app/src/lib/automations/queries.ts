@@ -17,9 +17,10 @@ import type { WakerFlowInput } from "@/lib/wakerflows";
 /** 原版显示上限 5 (AUT1): the server refuses a sixth switched-on trigger; the form offers five. */
 export const MAX_ACTIVE_TRIGGERS = 5;
 export const MAX_AUTOMATION_NAME = 80;
+export const MAX_AUTOMATION_INSTRUCTION = 4000;
 
 export type AutomationTarget =
-  | { kind: "waker"; agentId: string }
+  | { kind: "waker"; agentId: string; instruction?: string }
   | {
       kind: "wakerflow";
       flowId: string;
@@ -408,7 +409,9 @@ export function updateAutomationMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: (variables: {
       id: string;
-      changes: Partial<Pick<NewAutomation, "name" | "maxRuns" | "endDate">>;
+      changes: Partial<
+        Pick<NewAutomation, "name" | "target" | "maxRuns" | "endDate">
+      >;
     }) =>
       client<Automation>(automationPath(variables.id), "automation", {
         method: "PATCH",

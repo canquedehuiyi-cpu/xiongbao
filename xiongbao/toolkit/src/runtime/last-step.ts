@@ -26,7 +26,11 @@ import {
   wrapUpNotice,
 } from "@xiongbao/shared/run-notices";
 import { droppedConnection } from "../network-error";
-import { repeatedCheck, type SeenCommand } from "./repeated-checks";
+import {
+  repeatedCheck,
+  repeatedRead,
+  type SeenCommand,
+} from "./repeated-checks";
 import { withReplayedReasoning } from "./replayed-reasoning";
 import {
   DEFAULT_CONTEXT_WINDOW,
@@ -638,8 +642,16 @@ export function answersOnLastStep(
       lastStep,
       seen: steps.commands,
     });
+    const repeatRead = repeatedRead(prompt, {
+      before: steps.before ?? 0,
+      step,
+      lastStep,
+      seen: steps.commands,
+    });
     const own = stepNotice(step, lastStep, () => acceptedCriteria(prompt));
-    const all = (closing ? [closing, own] : [repeat, own]).filter(Boolean);
+    const all = (closing ? [closing, own] : [repeat, repeatRead, own]).filter(
+      Boolean,
+    );
     return all.length > 0 ? all.join("\n\n") : undefined;
   };
 

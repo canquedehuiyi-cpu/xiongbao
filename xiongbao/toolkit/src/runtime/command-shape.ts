@@ -165,11 +165,32 @@ const NEUTRAL = new Set([
   ":",
 ]);
 
-/** 按 `&&`、`||`、`;`、`|` 切开，引号里的不切（`grep -E 'a|b'`）。 */
-function segmentsOf(shape: string): string[] {
-  const segments: string[] = [];
+type PipelineSplit = {
+  pipelines: string[][];
+  hasConditionalOr: boolean;
+  unclosedQuote: boolean;
+};
+
+/**
+ * 按 `;`、`&&`、`||` 切成管道序列，每条管道再按 `|` 切成段，引号里的不切（`grep -E 'a|b'`）。
+ * 单次线性扫描；遇到未闭合引号时标记 `unclosedQuote`，避免把截断的命令猜成某个文件路径。
+ */
+function splitPipelines(shape: string): PipelineSplit {
+  const pipelines: string[][] = [];
+  let pipeline: string[] = [];
   let current = "";
   let quote: string | undefined;
+  let hasConditionalOr = false;
+  const flushSegment = () => {
+    const trimmed = current.trim();
+    if (trimmed) pipeline.push(trimmed);
+    current = "";
+  };
+  const flushPipeline = () => {
+    flushSegment();
+    if (pipeline.length > 0) pipelines.push(pipeline);
+    pipeline = [];
+  };
   for (let index = 0; index < shape.length; index += 1) {
     const char = shape[index] ?? "";
     if (quote) {
@@ -182,25 +203,44 @@ function segmentsOf(shape: string): string[] {
       current += char;
       continue;
     }
+    if (char === "\\" && index + 1 < shape.length) {
+      current += char + (shape[index + 1] ?? "");
+      index += 1;
+      continue;
+    }
     if (char === "'" || char === '"' || char === "`") {
       quote = char;
       current += char;
       continue;
     }
-    if (
-      char === ";" ||
-      char === "|" ||
-      (char === "&" && shape[index + 1] === "&")
-    ) {
-      segments.push(current);
-      current = "";
-      if (shape[index + 1] === char) index += 1;
+    if (char === ";") {
+      flushPipeline();
+      continue;
+    }
+    if (char === "&" && shape[index + 1] === "&") {
+      flushPipeline();
+      index += 1;
+      continue;
+    }
+    if (char === "|") {
+      if (shape[index + 1] === "|") {
+        hasConditionalOr = true;
+        flushPipeline();
+        index += 1;
+      } else {
+        flushSegment();
+      }
       continue;
     }
     current += char;
   }
-  segments.push(current);
-  return segments.map((segment) => segment.trim()).filter(Boolean);
+  flushPipeline();
+  return { pipelines, hasConditionalOr, unclosedQuote: quote !== undefined };
+}
+
+/** 按 `&&`、`||`、`;`、`|` 切开，引号里的不切（`grep -E 'a|b'`）。 */
+function segmentsOf(shape: string): string[] {
+  return splitPipelines(shape).pipelines.flat();
 }
 
 /** 一段命令做的是什么：读、写（`cat >`、`cat >>`、`tee`）、不做事，还是别的（可能是检查）。 */
@@ -237,4 +277,632 @@ export function countedCommand(command: string): boolean {
 export function shapeCounted(shape: string): boolean {
   const kinds = segmentsOf(shape).map(segmentKind);
   return !kinds.includes("fetch") && kinds.includes("other");
+}
+
+/** 单次读取不超过这么多行时，视为小窗口切片（常规 200 行顺序翻页不触发护栏）。 */
+export const SMALL_READ_WINDOW_LINES = 120;
+
+/** 超过此长度的 shell 命令不按单文件小窗口切片解析，保持解析 O(1) 上界。 */
+const MAX_SLICE_COMMAND_CHARS = 4096;
+
+type ShellToken = { value: string; quoted: boolean; hasGlobOrSub: boolean };
+
+const HARMLESS_STDERR_REDIRECTS = new Set(["2>/dev/null", "2>&1"]);
+
+/** 单次线性拆分一段 shell 词元；含未闭合引号或不支持的重定向/命令替换时返回 undefined。 */
+function tokenizeSimpleSegment(segment: string): ShellToken[] | undefined {
+  const tokens: ShellToken[] = [];
+  let value = "";
+  let inToken = false;
+  let quoted = false;
+  let hasGlobOrSub = false;
+  let quote: "'" | '"' | undefined;
+
+  const push = (): boolean => {
+    if (!inToken) return true;
+    if (!quoted && HARMLESS_STDERR_REDIRECTS.has(value)) {
+      value = "";
+      inToken = false;
+      quoted = false;
+      hasGlobOrSub = false;
+      return true;
+    }
+    if (
+      !quoted &&
+      (value.includes(">") || value.includes("<") || value.includes("&"))
+    ) {
+      return false;
+    }
+    tokens.push({ value, quoted, hasGlobOrSub });
+    value = "";
+    inToken = false;
+    quoted = false;
+    hasGlobOrSub = false;
+    return true;
+  };
+
+  for (let index = 0; index < segment.length; index += 1) {
+    const char = segment[index] ?? "";
+    if (quote === "'") {
+      if (char === "'") {
+        quote = undefined;
+      } else {
+        value += char;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (char === '"') {
+        quote = undefined;
+      } else if (char === "\\" && index + 1 < segment.length) {
+        const next = segment[index + 1] ?? "";
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          value += next;
+        } else {
+          value += `\\${next}`;
+        }
+        index += 1;
+      } else {
+        if (
+          char === "`" ||
+          (char === "$" &&
+            (segment[index + 1] === "(" || segment[index + 1] === "{"))
+        ) {
+          hasGlobOrSub = true;
+        }
+        value += char;
+      }
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (!push()) return undefined;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      inToken = true;
+      quoted = true;
+      continue;
+    }
+    if (
+      char === "`" ||
+      char === "(" ||
+      char === ")" ||
+      char === "{" ||
+      char === "}"
+    ) {
+      return undefined;
+    }
+    if (char === "\\" && index + 1 < segment.length) {
+      const next = segment[index + 1] ?? "";
+      inToken = true;
+      value += next;
+      index += 1;
+      continue;
+    }
+    if (char === "*" || char === "?" || char === "[" || char === "$") {
+      hasGlobOrSub = true;
+    }
+    inToken = true;
+    value += char;
+  }
+  if (quote !== undefined || !push()) return undefined;
+  return tokens;
+}
+
+/** 规范化被读取的文件路径，使 `cd dir && sed ... f`、`./dir/f` 与 `computer_read_file("dir/f")` 归到同一个键。 */
+export function normalizeReadPath(cwd: string, rawPath: string): string {
+  const cleaned = rawPath.replaceAll("\\", "/").trim();
+  if (!cleaned) return "";
+  const anchored =
+    cleaned.startsWith("/") ||
+    cleaned.startsWith("~/") ||
+    cleaned === "~" ||
+    /^[A-Za-z]:\//.test(cleaned);
+  const combined =
+    anchored || !cwd ? cleaned : `${cwd.replaceAll("\\", "/")}/${cleaned}`;
+  const isAbs = combined.startsWith("/");
+  const driveMatch = /^[A-Za-z]:/.exec(combined);
+  const prefix = isAbs ? "/" : driveMatch ? `${driveMatch[0]}/` : "";
+  const rest = prefix ? combined.slice(prefix.length) : combined;
+  const parts: string[] = [];
+  for (const part of rest.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!prefix) parts.push("..");
+      continue;
+    }
+    parts.push(part);
+  }
+  const normalized = `${prefix}${parts.join("/")}`;
+  return normalized || prefix || ".";
+}
+
+function isConcreteFile(token: ShellToken | undefined): token is ShellToken {
+  if (!token) return false;
+  if (!token.value || token.value === "-" || token.value === "/dev/stdin") {
+    return false;
+  }
+  return !token.hasGlobOrSub;
+}
+
+type LineWindow = { lines: number | undefined; dropLeading?: number };
+
+function parsePositiveInt(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
+}
+
+function parseHeadTailStage(
+  kind: "head" | "tail",
+  args: readonly ShellToken[],
+  expectFile: boolean,
+): { file?: string; window: LineWindow } | undefined {
+  let rawCount: string | undefined;
+  const files: ShellToken[] = [];
+  let endOfFlags = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index] as ShellToken;
+    const text = token.value;
+    if (!endOfFlags && !token.quoted && text === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && !token.quoted && text.startsWith("-") && text !== "-") {
+      if (
+        text === "-q" ||
+        text === "--quiet" ||
+        text === "--silent" ||
+        text === "-v" ||
+        text === "--verbose"
+      ) {
+        continue;
+      }
+      if (text === "-n" || text === "--lines") {
+        const next = args[index + 1];
+        if (!next) return undefined;
+        rawCount = next.value;
+        index += 1;
+        continue;
+      }
+      if (text.startsWith("-n")) {
+        rawCount = text.slice(2);
+        continue;
+      }
+      if (text.startsWith("--lines=")) {
+        rawCount = text.slice("--lines=".length);
+        continue;
+      }
+      if (kind === "head" && /^-\d+$/.test(text)) {
+        rawCount = text.slice(1);
+        continue;
+      }
+      if (kind === "tail" && /^-[+]?\d+$/.test(text)) {
+        rawCount = text.slice(1);
+        continue;
+      }
+      return undefined;
+    }
+    files.push(token);
+  }
+  if (expectFile) {
+    if (files.length !== 1 || !isConcreteFile(files[0])) return undefined;
+  } else if (files.length !== 0) {
+    return undefined;
+  }
+  let window: LineWindow;
+  if (rawCount === undefined) {
+    window = { lines: 10 };
+  } else if (kind === "tail" && rawCount.startsWith("+")) {
+    const start = parsePositiveInt(rawCount.slice(1));
+    if (start === undefined) return undefined;
+    window = { lines: undefined, dropLeading: start - 1 };
+  } else {
+    const normalized = rawCount.startsWith("+") ? rawCount.slice(1) : rawCount;
+    const lines = parsePositiveInt(normalized);
+    if (lines === undefined) return undefined;
+    window = { lines };
+  }
+  return expectFile ? { file: files[0]?.value, window } : { window };
+}
+
+const SED_SLICE_RE =
+  /^(\d+)\s*(?:,\s*(\+?)\s*(\d+|\$)\s*)?p(?:\s*;\s*(?:\d+\s*)?q)?$/;
+
+function sedWindowLines(script: string): LineWindow | undefined {
+  const trimmed = script.trim().replace(/;$/, "").trim();
+  const match = SED_SLICE_RE.exec(trimmed);
+  if (!match) return undefined;
+  const start = parsePositiveInt(match[1] ?? "");
+  if (start === undefined) return undefined;
+  const plus = match[2];
+  const endRaw = match[3];
+  if (endRaw === undefined) return { lines: 1 };
+  if (endRaw === "$") {
+    if (plus) return undefined;
+    return { lines: undefined, dropLeading: start - 1 };
+  }
+  const second = Number(endRaw);
+  if (!Number.isSafeInteger(second)) return undefined;
+  if (plus === "+") {
+    return second >= 0 ? { lines: second + 1 } : undefined;
+  }
+  return second >= start ? { lines: second - start + 1 } : undefined;
+}
+
+function parseSedStage(
+  args: readonly ShellToken[],
+  expectFile: boolean,
+): { file?: string; window: LineWindow } | undefined {
+  let quiet = false;
+  const scripts: string[] = [];
+  const positionals: ShellToken[] = [];
+  let endOfFlags = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index] as ShellToken;
+    const text = token.value;
+    if (!endOfFlags && !token.quoted && text === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && !token.quoted && text.startsWith("-") && text !== "-") {
+      if (text === "--quiet" || text === "--silent") {
+        quiet = true;
+        continue;
+      }
+      if (text === "--regexp-extended" || text === "--posix") {
+        continue;
+      }
+      if (text.startsWith("--expression=")) {
+        scripts.push(text.slice("--expression=".length));
+        continue;
+      }
+      if (text === "--expression") {
+        const next = args[index + 1];
+        if (!next) return undefined;
+        scripts.push(next.value);
+        index += 1;
+        continue;
+      }
+      if (text.startsWith("--")) return undefined;
+      for (let pos = 1; pos < text.length; pos += 1) {
+        const flag = text[pos];
+        if (flag === "n") quiet = true;
+        else if (flag === "E" || flag === "r") continue;
+        else if (flag === "e") {
+          const inline = text.slice(pos + 1);
+          if (inline) {
+            scripts.push(inline);
+          } else {
+            const next = args[index + 1];
+            if (!next) return undefined;
+            scripts.push(next.value);
+            index += 1;
+          }
+          break;
+        } else {
+          return undefined;
+        }
+      }
+      continue;
+    }
+    positionals.push(token);
+  }
+  if (!quiet) return undefined;
+  let script: string | undefined;
+  if (scripts.length === 1) {
+    script = scripts[0];
+  } else if (scripts.length === 0) {
+    const first = positionals.shift();
+    if (!first) return undefined;
+    script = first.value;
+  } else {
+    return undefined;
+  }
+  if (expectFile) {
+    if (positionals.length !== 1 || !isConcreteFile(positionals[0])) {
+      return undefined;
+    }
+  } else if (positionals.length !== 0) {
+    return undefined;
+  }
+  const window = sedWindowLines(script ?? "");
+  if (!window) return undefined;
+  return expectFile ? { file: positionals[0]?.value, window } : { window };
+}
+
+type Bound = { min?: number; max?: number };
+
+function parseNrAtom(atom: string): Bound | undefined {
+  const left = /^NR\s*(>=|<=|==|>|<)\s*(\d+)$/.exec(atom);
+  if (left) {
+    const op = left[1];
+    const value = Number(left[2]);
+    if (!Number.isSafeInteger(value)) return undefined;
+    if (op === "==") return { min: value, max: value };
+    if (op === ">=") return { min: value };
+    if (op === ">") return { min: value + 1 };
+    if (op === "<=") return { max: value };
+    return { max: value - 1 };
+  }
+  const right = /^(\d+)\s*(>=|<=|==|>|<)\s*NR$/.exec(atom);
+  if (right) {
+    const value = Number(right[1]);
+    const op = right[2];
+    if (!Number.isSafeInteger(value)) return undefined;
+    if (op === "==") return { min: value, max: value };
+    if (op === "<=") return { min: value };
+    if (op === "<") return { min: value + 1 };
+    if (op === ">=") return { max: value };
+    return { max: value - 1 };
+  }
+  return undefined;
+}
+
+const AWK_PRINT_ACTION_RE =
+  /^\{\s*print(?:\s+(?:\$0|NR(?:\s*(?:,|(?:"[^"]*"|'[^']*'))\s*\$0)?))?\s*;?\s*\}$/;
+
+function awkWindowLines(program: string): LineWindow | undefined {
+  let condition = program.trim();
+  const brace = condition.indexOf("{");
+  if (brace !== -1) {
+    const action = condition.slice(brace).trim();
+    if (!AWK_PRINT_ACTION_RE.test(action)) return undefined;
+    condition = condition.slice(0, brace).trim();
+  }
+  while (condition.startsWith("(") && condition.endsWith(")")) {
+    condition = condition.slice(1, -1).trim();
+  }
+  if (!condition) return undefined;
+  const separator = condition.includes("&&")
+    ? "&&"
+    : condition.includes(",")
+      ? ","
+      : undefined;
+  const atoms = separator
+    ? condition.split(separator).map((part) => part.trim())
+    : [condition];
+  if (atoms.length > 2 || atoms.some((atom) => !atom)) return undefined;
+  let min = 1;
+  let max: number | undefined;
+  for (const atom of atoms) {
+    const bound = parseNrAtom(atom);
+    if (!bound) return undefined;
+    if (bound.min !== undefined) min = Math.max(min, bound.min);
+    if (bound.max !== undefined) {
+      max = max === undefined ? bound.max : Math.min(max, bound.max);
+    }
+  }
+  if (max === undefined) return { lines: undefined, dropLeading: min - 1 };
+  return max >= min ? { lines: max - min + 1 } : undefined;
+}
+
+function parseAwkStage(
+  args: readonly ShellToken[],
+  expectFile: boolean,
+): { file?: string; window: LineWindow } | undefined {
+  const positionals: ShellToken[] = [];
+  let endOfFlags = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index] as ShellToken;
+    const text = token.value;
+    if (!endOfFlags && !token.quoted && text === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && !token.quoted && text.startsWith("-") && text !== "-") {
+      if (text === "-F" || text === "-v") {
+        if (!args[index + 1]) return undefined;
+        index += 1;
+        continue;
+      }
+      if (text.startsWith("-F") || text.startsWith("-v")) continue;
+      return undefined;
+    }
+    positionals.push(token);
+  }
+  const program = positionals.shift();
+  if (!program) return undefined;
+  if (expectFile) {
+    if (positionals.length !== 1 || !isConcreteFile(positionals[0])) {
+      return undefined;
+    }
+  } else if (positionals.length !== 0) {
+    return undefined;
+  }
+  const window = awkWindowLines(program.value);
+  if (!window) return undefined;
+  return expectFile ? { file: positionals[0]?.value, window } : { window };
+}
+
+function parseSingleFilePassthrough(
+  kind: "cat" | "nl" | "cut",
+  args: readonly ShellToken[],
+  expectFile: boolean,
+): string | true | undefined {
+  const valueFlags =
+    kind === "nl"
+      ? new Set(["-b", "-d", "-f", "-h", "-i", "-l", "-n", "-s", "-v", "-w"])
+      : kind === "cut"
+        ? new Set(["-b", "-c", "-d", "-f"])
+        : new Set<string>();
+  const files: ShellToken[] = [];
+  let endOfFlags = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index] as ShellToken;
+    const text = token.value;
+    if (!endOfFlags && !token.quoted && text === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && !token.quoted && text.startsWith("-") && text !== "-") {
+      if (valueFlags.has(text)) {
+        if (!args[index + 1]) return undefined;
+        index += 1;
+      }
+      continue;
+    }
+    files.push(token);
+  }
+  if (expectFile) {
+    return files.length === 1 && isConcreteFile(files[0])
+      ? files[0].value
+      : undefined;
+  }
+  return files.length === 0 ? true : undefined;
+}
+
+function stripEnvAssignments(tokens: readonly ShellToken[]): ShellToken[] {
+  let start = 0;
+  while (
+    start + 1 < tokens.length &&
+    !tokens[start]?.quoted &&
+    /^[A-Za-z_]\w*=/.test(tokens[start]?.value ?? "")
+  ) {
+    start += 1;
+  }
+  return tokens.slice(start);
+}
+
+function narrowWindow(
+  current: number | undefined,
+  stage: LineWindow,
+): number | undefined {
+  let next = current;
+  if (stage.dropLeading !== undefined && next !== undefined) {
+    next = Math.max(0, next - stage.dropLeading);
+  }
+  if (stage.lines !== undefined) {
+    next = next === undefined ? stage.lines : Math.min(next, stage.lines);
+  }
+  return next;
+}
+
+function extractPipelineSliceTarget(
+  pipeline: readonly string[],
+): string | undefined {
+  const firstRaw = pipeline[0];
+  if (!firstRaw) return undefined;
+  const firstTokens = tokenizeSimpleSegment(firstRaw);
+  if (!firstTokens || firstTokens.length === 0) return undefined;
+  const [headTok, ...headArgs] = stripEnvAssignments(firstTokens);
+  const headCmd = (headTok?.value ?? "").split("/").at(-1) ?? "";
+  let file: string | undefined;
+  let window: number | undefined;
+  if (headCmd === "head" || headCmd === "tail") {
+    const parsed = parseHeadTailStage(headCmd, headArgs, true);
+    if (!parsed?.file) return undefined;
+    file = parsed.file;
+    window = parsed.window.lines;
+  } else if (headCmd === "sed") {
+    const parsed = parseSedStage(headArgs, true);
+    if (!parsed?.file) return undefined;
+    file = parsed.file;
+    window = parsed.window.lines;
+  } else if (headCmd === "awk") {
+    const parsed = parseAwkStage(headArgs, true);
+    if (!parsed?.file) return undefined;
+    file = parsed.file;
+    window = parsed.window.lines;
+  } else if (headCmd === "cat" || headCmd === "nl") {
+    const parsed = parseSingleFilePassthrough(headCmd, headArgs, true);
+    if (typeof parsed !== "string") return undefined;
+    file = parsed;
+    window = undefined;
+  } else {
+    return undefined;
+  }
+  for (let index = 1; index < pipeline.length; index += 1) {
+    const stageRaw = pipeline[index] as string;
+    const stageTokens = tokenizeSimpleSegment(stageRaw);
+    if (!stageTokens || stageTokens.length === 0) return undefined;
+    const [cmdTok, ...args] = stripEnvAssignments(stageTokens);
+    const cmd = (cmdTok?.value ?? "").split("/").at(-1) ?? "";
+    if (cmd === "head" || cmd === "tail") {
+      const parsed = parseHeadTailStage(cmd, args, false);
+      if (!parsed) return undefined;
+      window = narrowWindow(window, parsed.window);
+    } else if (cmd === "sed") {
+      const parsed = parseSedStage(args, false);
+      if (!parsed) return undefined;
+      window = narrowWindow(window, parsed.window);
+    } else if (cmd === "awk") {
+      const parsed = parseAwkStage(args, false);
+      if (!parsed) return undefined;
+      window = narrowWindow(window, parsed.window);
+    } else if (cmd === "cat" || cmd === "nl" || cmd === "cut") {
+      if (parseSingleFilePassthrough(cmd, args, false) !== true) {
+        return undefined;
+      }
+    } else {
+      return undefined;
+    }
+  }
+  if (
+    file === undefined ||
+    window === undefined ||
+    window < 1 ||
+    window > SMALL_READ_WINDOW_LINES
+  ) {
+    return undefined;
+  }
+  return file;
+}
+
+/**
+ * 若单行命令形状是对单个本地文件的小窗口只读切片（`sed -n`、`awk` 行号区间、`head`、`tail`，
+ * 或 `cat`/`nl`/`tail -n +K` 管道收窄到不超过 {@link SMALL_READ_WINDOW_LINES} 行），返回规范化文件路径；
+ * 搜索（`rg`/`grep`）、抓网页（`curl`/`wget`）、写文件或宽窗口翻页（如 200 行）一律返回 undefined。
+ */
+export function readSliceTargetFromShape(shape: string): string | undefined {
+  if (!shape || shape.length > MAX_SLICE_COMMAND_CHARS) return undefined;
+  const { pipelines, hasConditionalOr, unclosedQuote } = splitPipelines(shape);
+  if (hasConditionalOr || unclosedQuote || pipelines.length === 0) {
+    return undefined;
+  }
+  let cwd = "";
+  let target: string | undefined;
+  for (const pipeline of pipelines) {
+    if (pipeline.length === 1) {
+      const seg = pipeline[0] as string;
+      const tokens = tokenizeSimpleSegment(seg);
+      if (tokens && tokens.length > 0) {
+        const stripped = stripEnvAssignments(tokens);
+        const cmd = (stripped[0]?.value ?? "").split("/").at(-1) ?? "";
+        if (cmd === "cd") {
+          const dir = stripped[1];
+          if (stripped.length !== 2 || !isConcreteFile(dir)) return undefined;
+          cwd = normalizeReadPath(cwd, dir.value);
+          continue;
+        }
+        if (NEUTRAL.has(cmd)) continue;
+      }
+    }
+    if (target !== undefined) return undefined;
+    const found = extractPipelineSliceTarget(pipeline);
+    if (!found) return undefined;
+    target = normalizeReadPath(cwd, found);
+  }
+  return target;
+}
+
+/** {@link readSliceTargetFromShape}，对原始 shell 命令（保留超过 200 字的长路径，先合并续行与换行）。 */
+export function readSliceTarget(command: string): string | undefined {
+  if (!command.trim() || command.length > MAX_SLICE_COMMAND_CHARS) {
+    return undefined;
+  }
+  let joined = "";
+  let previous = "";
+  for (const raw of command.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (!joined) joined = line;
+    else if (CONTINUES.test(previous))
+      joined = `${joined.replace(/\\$/, "")} ${line}`;
+    else joined = `${joined}; ${line}`;
+    previous = line;
+  }
+  return readSliceTargetFromShape(joined);
 }

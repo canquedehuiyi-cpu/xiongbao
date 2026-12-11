@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { BaseEvent } from "@ag-ui/client";
+import { type BaseEvent, EventType } from "@ag-ui/client";
+import { openTracker } from "../src/threads/open-tracker";
 import { compactRunEvents } from "../src/threads/run-event-compaction";
 
 const at = (n: number) => 1_700_000_000_000 + n;
@@ -100,5 +101,36 @@ describe("compacting a run's events before they are stored", () => {
       deltas.map((e) => (e as never as { delta: string }).delta).join(""),
     );
     expect(first.timestamp).toBe(at(0));
+  });
+
+  test("openTracker.closing stamps synthetic reasoning and tool-call boundaries", () => {
+    const tracker = openTracker();
+    tracker.see({
+      type: EventType.REASONING_START,
+      messageId: "r1",
+    } as BaseEvent);
+    tracker.see({
+      type: EventType.REASONING_MESSAGE_START,
+      messageId: "r1",
+    } as BaseEvent);
+    tracker.see({
+      type: EventType.TOOL_CALL_START,
+      toolCallId: "c1",
+      toolCallName: "computer_run_command",
+    } as BaseEvent);
+    const before = Date.now();
+    const closed = tracker.closing("stopped");
+    const after = Date.now();
+    expect(closed.map((event) => event.type)).toEqual([
+      EventType.REASONING_MESSAGE_END,
+      EventType.REASONING_END,
+      EventType.TOOL_CALL_END,
+      EventType.TOOL_CALL_RESULT,
+    ]);
+    for (const event of closed) {
+      expect(typeof event.timestamp).toBe("number");
+      expect(event.timestamp as number).toBeGreaterThanOrEqual(before);
+      expect(event.timestamp as number).toBeLessThanOrEqual(after);
+    }
   });
 });

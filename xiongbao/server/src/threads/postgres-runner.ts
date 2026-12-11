@@ -12,12 +12,14 @@ import {
   ɵGLOBAL_STORE,
   ɵSERVER_THREAD_OWNER,
 } from "@copilotkit/runtime/v2";
+import { stampTimingEvent } from "@xiongbao/toolkit/runtime/agents";
 import { asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   EMPTY,
   filter,
   finalize,
   from,
+  map,
   Observable,
   ReplaySubject,
   type Subscription,
@@ -1134,6 +1136,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       heartbeat = setInterval(() => writer.flushSoon(), FLUSH_EVERY_MS);
       heartbeat.unref?.();
       return started.pipe(
+        // Stamp bare timing boundaries at live arrival (before batched persistence); replay via
+        // `connect()` never passes here, and events that already carry a timestamp keep it.
+        map((event) => stampTimingEvent(event)),
         tap({
           // What the thread keeps; a heartbeat is passed on and not kept (`transient`).
           next: (event) => {
