@@ -6,8 +6,9 @@ import {
 import {
   commandShape,
   normalizeReadPath,
-  readSliceTarget,
-  readSliceTargetFromShape,
+  type ReadSlice,
+  readSlice,
+  readSliceFromShape,
   SMALL_READ_WINDOW_LINES,
   shapeCounted,
   shapeFingerprint,
@@ -44,10 +45,18 @@ const EDIT_FILE_TOOLS = new Set([
 export type SeenCommand = {
   fingerprint?: string;
   readTarget?: string;
+  /** 这次切片读的是第几行到第几行（含）；从末尾倒着读、说不出行号的是 undefined。 */
+  readStart?: number;
+  readEnd?: number;
   editedTarget?: string;
+  /** 成功跑完、又不是切片读取的 shell 命令原文：它要是改了某个文件，那个文件的计数清零。 */
+  shellText?: string;
 };
 
 type Message = Prompt[number];
+
+/** 一个文件工具或 shell 调用对文件做了什么，见 {@link SeenCommand}。 */
+type Access = Omit<SeenCommand, "fingerprint">;
 type Part = Exclude<Message["content"], string>[number];
 
 function parseToolInput(input: unknown): Record<string, unknown> | undefined {
@@ -75,6 +84,7 @@ function fileTargetIn(input: unknown):
   | {
       target: string;
       limit: number | undefined;
+      offset: number | undefined;
     }
   | undefined {
   const parsed = parseToolInput(input);
@@ -90,7 +100,18 @@ function fileTargetIn(input: unknown):
     typeof rawLimit === "number" && Number.isFinite(rawLimit)
       ? rawLimit
       : undefined;
-  return { target: root ? `${root}:${normalized}` : normalized, limit };
+  const rawOffset = parsed?.offset;
+  const offset =
+    typeof rawOffset === "number" &&
+    Number.isSafeInteger(rawOffset) &&
+    rawOffset >= 1
+      ? rawOffset
+      : undefined;
+  return {
+    target: root ? `${root}:${normalized}` : normalized,
+    limit,
+    offset,
+  };
 }
 
 /** 调用的命令形状：折掉的命令读它留下的形状，没留就是 undefined（数不上）。 */
@@ -103,14 +124,28 @@ function shapeOfCall(input: unknown): string | undefined {
 }
 
 /** shell 命令是不是对单个文件的小窗口只读切片；未折叠时读原始命令以保留长路径。 */
-function sliceTargetOfShellCall(input: unknown): string | undefined {
+function sliceOfShellCall(input: unknown): ReadSlice | undefined {
   const command = commandIn(input);
   if (!command.trim()) return undefined;
   if (command.startsWith(FOLDED_PREFIX)) {
     const shape = shapeOfFoldedCommand(command);
-    return shape ? readSliceTargetFromShape(shape) : undefined;
+    return shape ? readSliceFromShape(shape) : undefined;
   }
-  return readSliceTarget(command);
+  return readSlice(command);
+}
+
+/** 会改文件的 shell 写法：就地改（`sed -i`、`perl -i`）、重定向写入、`tee`、搬移复制删除，或交给脚本去改。 */
+const SHELL_WRITES =
+  /\b(?:sed|perl)\b[^|;&\n]*\s-[A-Za-z]*i|>|\btee\b|\b(?:mv|cp|rm|truncate|touch|patch|dos2unix|python3?|node|ruby|bun|deno)\b/;
+
+/** 这条 shell 命令是不是改了 `target`：提到了这个文件（路径或文件名），又是会写文件的写法。 */
+function shellRewrites(command: string, target: string): boolean {
+  if (!SHELL_WRITES.test(command)) return false;
+  const path = target.includes(":")
+    ? target.slice(target.indexOf(":") + 1)
+    : target;
+  const name = path.split("/").at(-1) ?? path;
+  return command.includes(path) || (name.length > 0 && command.includes(name));
 }
 
 /** 命令的结果是不是成功跑完：退出码 0，没有超时。折掉的结果读摘要里留下的 `exitCode=`。 */
@@ -305,9 +340,12 @@ export function repeatedCheck(
 /**
  * 这一步要不要提醒「对同一个文件反复做了多次小窗口只读切片」（T-07）。
  *
- * 覆盖 `computer_run_command`（`sed -n`、`awk` 行号区间、`head`、`tail` 等收窄到不超过
+ * 覆盖 `computer_run_command`（`sed -n`、`awk` 行号区间、`head`、`tail -n +K` 等收窄到不超过
  * {@link SMALL_READ_WINDOW_LINES} 行的单文件读取）以及带 `limit <= SMALL_READ_WINDOW_LINES` 的
- * `computer_read_file` / `host_read_file`。期间若通过写/改文件工具成功改动了该文件，则该文件计数清零。
+ * `computer_read_file` / `host_read_file`。只数「接着读同一处」的：新读的一段和这个文件已读过的某段重叠或紧挨着
+ * （一页页往下翻、同一段反复看）。跳到别处读（先 grep 定位再到几处各看一眼）不加数；从末尾倒着看
+ * （`tail -n 20 build.log` 看进度）不算。期间用写/改文件工具、或用 shell 改写（`sed -i`、重定向、脚本等，
+ * 命令里提到这个文件）成功改过它，计数清零。
  * 一旦达到 {@link REPEATED_READS_BEFORE_TOLD} 次，即在紧接着的下一步提醒一次（无需等到总步数一半），
  * 每个文件每轮最多提醒一次，最后一步从不提醒。
  */
@@ -333,21 +371,34 @@ export function repeatedRead(
     index: number,
     call: { toolCallId: string; toolName: string; input: unknown },
     outputs: Map<string, unknown> | undefined,
-  ): { readTarget?: string; editedTarget?: string } => {
+  ): Access => {
     const key = `${turn}:${index}:${call.toolCallId}`;
     const known = seen.get(key);
     if (known && Object.hasOwn(known, "readTarget")) {
       return {
         readTarget: known.readTarget,
+        readStart: known.readStart,
+        readEnd: known.readEnd,
         editedTarget: known.editedTarget,
+        shellText: known.shellText,
       };
     }
     if (!outputs?.has(call.toolCallId)) return {};
     const output = outputs.get(call.toolCallId);
-    let readTarget: string | undefined;
-    let editedTarget: string | undefined;
+    const access: Access = {};
     if (call.toolName === COMMAND_TOOL) {
-      if (succeeded(output)) readTarget = sliceTargetOfShellCall(call.input);
+      if (succeeded(output)) {
+        const slice = sliceOfShellCall(call.input);
+        if (slice) {
+          access.readTarget = slice.target;
+          access.readStart = slice.start;
+          access.readEnd = slice.end;
+        } else {
+          const command = commandIn(call.input);
+          if (command.trim() && !command.startsWith(FOLDED_PREFIX))
+            access.shellText = command;
+        }
+      }
     } else if (READ_FILE_TOOLS.has(call.toolName)) {
       if (fileToolSucceeded(output)) {
         const parsed = fileTargetIn(call.input);
@@ -357,19 +408,27 @@ export function repeatedRead(
           parsed.limit >= 1 &&
           parsed.limit <= SMALL_READ_WINDOW_LINES
         ) {
-          readTarget = parsed.target;
+          access.readTarget = parsed.target;
+          access.readStart = parsed.offset ?? 1;
+          access.readEnd = access.readStart + parsed.limit - 1;
         }
       }
     } else if (EDIT_FILE_TOOLS.has(call.toolName)) {
       if (fileToolSucceeded(output)) {
-        editedTarget = fileTargetIn(call.input)?.target;
+        access.editedTarget = fileTargetIn(call.input)?.target;
       }
     }
-    seen.set(key, { ...known, readTarget, editedTarget });
-    return { readTarget, editedTarget };
+    seen.set(key, { ...known, readTarget: undefined, ...access });
+    return access;
   };
 
   const counts = new Map<string, number>();
+  /** 每个文件这一轮读过的行段；新读的一段和其中某段重叠或紧挨着，才算接着读同一处。 */
+  const ranges = new Map<string, [number, number][]>();
+  const forget = (target: string) => {
+    counts.delete(target);
+    ranges.delete(target);
+  };
   const told = new Set<string>();
   let turns = 0;
   let due: { target: string; times: number } | undefined;
@@ -389,17 +448,32 @@ export function repeatedRead(
       ) {
         continue;
       }
-      const { readTarget, editedTarget } = accessOf(
-        turns,
-        index,
-        part,
-        outputs,
-      );
+      const { readTarget, readStart, readEnd, editedTarget, shellText } =
+        accessOf(turns, index, part, outputs);
       if (editedTarget !== undefined) {
-        counts.delete(editedTarget);
+        forget(editedTarget);
         continue;
       }
-      if (readTarget === undefined) continue;
+      if (shellText !== undefined) {
+        for (const target of [...counts.keys()])
+          if (shellRewrites(shellText, target)) forget(target);
+        continue;
+      }
+      // 从末尾倒着看（`tail -n 20 build.log`）是看进度，不是一段段翻。
+      if (
+        readTarget === undefined ||
+        readStart === undefined ||
+        readEnd === undefined
+      )
+        continue;
+      const read = ranges.get(readTarget) ?? [];
+      const continues = read.some(
+        ([start, end]) => readStart <= end + 1 && readEnd >= start - 1,
+      );
+      read.push([readStart, readEnd]);
+      ranges.set(readTarget, read);
+      // 跳到另一处去读（先 grep 定位、再到几个地方各看一眼）不算接着翻。
+      if (!continues && counts.has(readTarget)) continue;
       counts.set(readTarget, (counts.get(readTarget) ?? 0) + 1);
       if (!touchedSet.has(readTarget)) {
         touchedSet.add(readTarget);

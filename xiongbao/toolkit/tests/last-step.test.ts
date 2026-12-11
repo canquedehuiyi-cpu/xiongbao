@@ -1787,3 +1787,112 @@ describe("a run repeating the same kind of successful check", () => {
     expect(sanitized).toContain("…");
   });
 });
+
+describe("narrow reads that are not a slice-by-slice loop", () => {
+  let id = 0;
+  /** One model turn with one tool call and its result. */
+  const call = (
+    toolName: string,
+    input: Record<string, unknown>,
+    output: unknown,
+  ): Message[] => {
+    id += 1;
+    const toolCallId = `r${id}`;
+    return [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId,
+            toolName,
+            input: JSON.stringify(input),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId,
+            toolName,
+            output: { type: "text", value: JSON.stringify(output) },
+          },
+        ],
+      },
+    ];
+  };
+  const shell = (command: string) =>
+    call("computer_run_command", { command }, { exitCode: 0, stdout: "x" });
+  const read = (path: string, offset: number, limit: number) =>
+    call(
+      "computer_read_file",
+      { path, offset, limit },
+      { ok: true, content: "x" },
+    );
+  const noticeAfter = (turns: Message[][]) => {
+    const prompt: Message[] = [
+      { role: "user", content: [{ type: "text", text: "看看这个文件。" }] },
+      ...turns.flat(),
+    ];
+    return repeatedRead(prompt as never, {
+      before: 0,
+      step: turns.length + 1,
+      lastStep: 40,
+      seen: new Map<string, SeenCommand>(),
+    });
+  };
+
+  test("reading five separate places a search pointed to is not told", () => {
+    expect(
+      noticeAfter([
+        shell("grep -n 'price' docs/spec.md"),
+        read("docs/spec.md", 12, 40),
+        read("docs/spec.md", 220, 40),
+        read("docs/spec.md", 480, 40),
+        read("docs/spec.md", 905, 40),
+        read("docs/spec.md", 1310, 40),
+      ]),
+    ).toBeUndefined();
+  });
+
+  test("re-reading the same slice five times is still told", () => {
+    expect(
+      noticeAfter([1, 2, 3, 4, 5].map(() => read("docs/spec.md", 300, 40))),
+    ).toBe(repeatedReadNotice("docs/spec.md", 5));
+  });
+
+  test("a shell command that rewrites the file starts the count over", () => {
+    for (const edit of [
+      "sed -i 's/旧/新/' docs/spec.md",
+      "printf '\\n补充\\n' >> docs/spec.md",
+      "python3 fix_spec.py docs/spec.md",
+    ]) {
+      expect([
+        edit,
+        noticeAfter([
+          read("docs/spec.md", 1, 40),
+          read("docs/spec.md", 41, 40),
+          read("docs/spec.md", 81, 40),
+          shell(edit),
+          read("docs/spec.md", 81, 40),
+          read("docs/spec.md", 121, 40),
+        ]),
+      ]).toEqual([edit, undefined]);
+    }
+  });
+
+  test("checking the end of a log five times is not told", () => {
+    expect(
+      noticeAfter(
+        [1, 2, 3, 4, 5].map(() => shell("tail -n 20 /tmp/build.log")),
+      ),
+    ).toBeUndefined();
+    expect(
+      noticeAfter(
+        [1, 2, 3, 4, 5].map(() => shell("cat -n /tmp/build.log | tail -n 30")),
+      ),
+    ).toBeUndefined();
+  });
+});
