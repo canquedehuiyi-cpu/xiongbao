@@ -266,9 +266,9 @@ const SCHEDULE_REFUSED =
   "定时规则需要五段 cron 表达式和有效时区，且间隔不少于 15 分钟。";
 const TRIGGER_NOT_FOUND = "找不到这个触发条件。";
 const TOO_MANY_TRIGGERS = `每个自动任务最多同时启用 ${MAX_ACTIVE_TRIGGERS} 个触发条件。`;
-const WAKER_NOT_VISIBLE = "找不到这位 Waker，或你无权使用它。";
+const WAKER_NOT_VISIBLE = "找不到这位员工，或你无权使用它。";
 const WAKERFLOW_NOT_AVAILABLE =
-  "WakerFlow 自动执行尚未开放，暂时只能选择 Waker。";
+  "WakerFlow 自动执行尚未开放，暂时只能选择员工。";
 const ONCE_MISSED = "一次性触发错过了预定时间，没有执行。";
 const TRIGGER_UNREADABLE = "这个触发条件无法读取，已停用。";
 /**

@@ -239,6 +239,33 @@ describe("a firing that runs (AUT3, C2)", () => {
     });
   });
 
+  test("passes target.instruction to the turn while keeping the short name on the board card", async () => {
+    const detail = "1. 读取本周反馈表\n2. 按严重度排序输出 Markdown 汇总";
+    const automation = await as(() =>
+      store.create({
+        name: `周报汇总 ${randomUUID().slice(0, 4)}`,
+        target: { kind: "waker", agentId: waker, instruction: detail },
+      }),
+    );
+    const { trigger } = await as(() =>
+      store.addTrigger(automation.id, {
+        kind: "schedule",
+        cron: "0 9 * * 1",
+        timezone: "Asia/Shanghai",
+      }),
+    );
+    const firing = await begin(automation.id, trigger.id);
+    await fire(firing);
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.input.instruction).toBe(
+      automationInstruction(automation.name, undefined, detail),
+    );
+    const cards = await cardFor(firing.id);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.title).toBe(automation.name);
+  });
+
   test("a turn waiting on a person is recorded as waiting and goes to review", async () => {
     const { automation, trigger } = await newAutomation();
     const firing = await begin(automation.id, trigger.id);

@@ -9,6 +9,7 @@ import {
   checkpointThreeQuartersNotice,
   LAST_STEP_NOTICE,
   repeatedCheckNotice,
+  repeatedReadNotice,
   STEPS_LEFT_3_NOTICE,
   STEPS_LEFT_10_NOTICE,
 } from "@xiongbao/shared/run-notices";
@@ -22,6 +23,8 @@ import {
   commandFingerprint,
   commandShape,
   countedCommand,
+  normalizeReadPath,
+  readSliceTarget,
 } from "../src/runtime/command-shape";
 import {
   answersOnLastStep,
@@ -30,7 +33,12 @@ import {
   startRun,
   stepNotice,
 } from "../src/runtime/last-step";
-import { repeatedCheck } from "../src/runtime/repeated-checks";
+import {
+  REPEATED_READS_BEFORE_TOLD,
+  repeatedCheck,
+  repeatedRead,
+  type SeenCommand,
+} from "../src/runtime/repeated-checks";
 import { FOLDED_PREFIX, foldedSummary } from "../src/runtime/turn-folding";
 
 /**
@@ -1555,5 +1563,227 @@ describe("a run repeating the same kind of successful check", () => {
     expect(
       await repeatSteps(driving(20, { sameIds: true }), turns, 16),
     ).toEqual([[14, repeatedCheckNotice(4)]]);
+  });
+
+  test("readSliceTarget identifies single-file narrow slices and skips broad paging, searches, writes and dynamic targets", () => {
+    const longPath = `cache/${"segment-".repeat(28)}page.html`;
+    for (const [command, expected] of [
+      ["sed -n '1,50p' page.html", "page.html"],
+      ["sed -n '101,+40p;142q' ./page.html", "page.html"],
+      ["sed -ne '42p' 'my notes/report draft.md'", "my notes/report draft.md"],
+      ["head page.html", "page.html"],
+      ["head -n 60 cache/page.html", "cache/page.html"],
+      ["tail -50 cache/page.html", "cache/page.html"],
+      ["tail -n +101 cache/page.html | head -n 40", "cache/page.html"],
+      ["cat cache/page.html | sed -n '1,80p' | cat", "cache/page.html"],
+      ["nl -ba cache/page.html | head -n 120", "cache/page.html"],
+      ["awk 'NR>=10 && NR<=60' cache/page.html", "cache/page.html"],
+      [
+        "awk 'NR>=100 {print NR, $0}' cache/page.html | head -n 40",
+        "cache/page.html",
+      ],
+      ["cd cache && sed -n '1,40p' ./page.html", "cache/page.html"],
+      [
+        "echo '---' && LANG=C head -n 30 cache/page.html 2>/dev/null",
+        "cache/page.html",
+      ],
+      [`sed -n '1,30p' ${longPath}`, longPath],
+    ] as const) {
+      expect([command, readSliceTarget(command)]).toEqual([command, expected]);
+    }
+
+    for (const ignored of [
+      "sed -n '1,200p' build_deck.py",
+      "head -n 121 page.html",
+      "tail -n +100 page.html",
+      "head -n -10 page.html",
+      "cat page.html",
+      "sed -n '/pricing/p' page.html",
+      "sed -i '1,10d' page.html",
+      "awk '{print $1}' data.csv | sort | uniq -c",
+      "awk -f check.awk page.html",
+      "grep -nE 'title|body' build_deck.py | head -20",
+      "cat page.html | rg pricing | head -20",
+      "curl -sL https://example.com | head -20",
+      "head -n 20 a.txt b.txt",
+      "sed -n '1,20p' a.txt && sed -n '1,20p' b.txt",
+      "sed -n '1,20p' a.txt || head -n 20 b.txt",
+      "sed -n '1,20p' page.html > slice.txt",
+      "sed -n '1,20p' page.html &",
+      "sed -n '1,20p' $(next_file)",
+      "sed -n '1,20p' 'unclosed/page.html",
+      "sed -n '1,20p' *.html",
+    ]) {
+      expect([ignored, readSliceTarget(ignored)]).toEqual([ignored, undefined]);
+    }
+    expect(normalizeReadPath("slides/sub", "../deck.html")).toBe(
+      "slides/deck.html",
+    );
+  });
+
+  test("repeatedRead nudges once after 5 narrow slices across shell and read_file, even before halfway", async () => {
+    const sliceTurns: Turn[] = [
+      { command: "sed -n '1,40p' cache/page.html" },
+      { command: "cd cache && sed -n '41,80p' ./page.html" },
+      { command: "tail -n +81 cache/page.html | head -n 40" },
+      { command: "awk 'NR>=121 && NR<=160' cache/page.html" },
+      { command: "head -n 40 cache/page.html" },
+      { command: "tail -n 40 cache/page.html" },
+    ];
+    const drive = driving(40);
+    const seen: [number, string[]][] = [];
+    for (let step = 1; step <= 7; step += 1) {
+      const notices = await drive.noticesAt(sliceTurns.slice(0, step - 1));
+      if (notices.length > 0) seen.push([step, notices]);
+    }
+    expect(REPEATED_READS_BEFORE_TOLD).toBe(5);
+    expect(seen).toEqual([[6, [repeatedReadNotice("cache/page.html", 5)]]]);
+    // Retry of the told step returns the exact same notice deterministically.
+    expect(await drive.noticesAt(sliceTurns.slice(0, 5))).toEqual([
+      repeatedReadNotice("cache/page.html", 5),
+    ]);
+  });
+
+  test("repeatedRead counts computer_read_file slices, resets on edit of the same file, ignores wide/failed reads, and shares SeenCommand cleanly", () => {
+    const callTurn = (
+      id: string,
+      toolName: string,
+      input: Record<string, unknown>,
+      output: unknown,
+    ): Message[] => [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: id,
+            toolName,
+            input: JSON.stringify(input),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: id,
+            toolName,
+            output: { type: "text", value: JSON.stringify(output) },
+          },
+        ],
+      },
+    ];
+
+    const prompt: Message[] = [
+      { role: "user", content: [{ type: "text", text: "分析文件。" }] },
+      ...callTurn(
+        "c1",
+        "computer_read_file",
+        { path: "./docs/spec.md", offset: 1, limit: 50 },
+        { ok: true, content: "a" },
+      ),
+      ...callTurn(
+        "c2",
+        "computer_read_file",
+        { path: "docs/spec.md", offset: 51, limit: 50 },
+        { ok: true, content: "b" },
+      ),
+      // Failed read and wide read must not increment the counter.
+      ...callTurn(
+        "c3",
+        "computer_read_file",
+        { path: "docs/spec.md", offset: 101, limit: 50 },
+        { ok: false, error: "boom" },
+      ),
+      ...callTurn(
+        "c4",
+        "computer_read_file",
+        { path: "docs/spec.md", offset: 101, limit: 250 },
+        { ok: true, content: "wide" },
+      ),
+      ...callTurn(
+        "c5",
+        "computer_read_file",
+        { path: "docs/spec.md" },
+        { ok: true, content: "whole" },
+      ),
+      // Editing the same file resets the count back to zero.
+      ...callTurn(
+        "c6",
+        "computer_edit_file",
+        { path: "docs/spec.md", old_string: "a", new_string: "A" },
+        { ok: true },
+      ),
+      ...callTurn(
+        "c7",
+        "computer_read_file",
+        { path: "docs/spec.md", offset: 1, limit: 40 },
+        { ok: true, content: "1" },
+      ),
+      ...callTurn(
+        "c8",
+        "computer_read_file",
+        { path: "docs/spec.md", offset: 41, limit: 40 },
+        { ok: true, content: "2" },
+      ),
+      // Editing an unrelated file does not reset docs/spec.md.
+      ...callTurn(
+        "c9",
+        "computer_write_file",
+        { path: "report.md", content: "draft" },
+        { ok: true },
+      ),
+      ...callTurn(
+        "c10",
+        "computer_read_file",
+        { path: "docs/spec.md", offset: 81, limit: 40 },
+        { ok: true, content: "3" },
+      ),
+      ...callTurn(
+        "c11",
+        "computer_run_command",
+        { command: "sed -n '121,160p' docs/spec.md" },
+        { exitCode: 0, stdout: "4" },
+      ),
+      ...callTurn(
+        "c12",
+        "computer_read_file",
+        { path: "docs/spec.md", offset: 161, limit: 40 },
+        { ok: true, content: "5" },
+      ),
+    ];
+
+    const shared = new Map<string, SeenCommand>();
+    // Running repeatedCheck first must not mask repeatedRead entries in the shared cache.
+    expect(
+      repeatedCheck(prompt as never, {
+        before: 0,
+        step: 13,
+        lastStep: 40,
+        seen: shared,
+      }),
+    ).toBeUndefined();
+    expect(
+      repeatedRead(prompt as never, {
+        before: 0,
+        step: 13,
+        lastStep: 40,
+        seen: shared,
+      }),
+    ).toBe(repeatedReadNotice("docs/spec.md", 5));
+    // Never emitted on or after the last step.
+    expect(
+      repeatedRead(prompt as never, {
+        before: 0,
+        step: 13,
+        lastStep: 13,
+        seen: shared,
+      }),
+    ).toBeUndefined();
+    // Notice strips line breaks and bounds overly long paths.
+    const sanitized = repeatedReadNotice(`a\n${"x".repeat(220)}`, 5);
+    expect(sanitized).not.toContain("\n");
+    expect(sanitized).toContain("…");
   });
 });

@@ -908,6 +908,136 @@ export function approvalAction(candidate: ApprovalCandidate): ApprovalAction {
   };
 }
 
+/** One piece of a shell word: a double-quoted run (escapes kept inside), a single-quoted run, or bare text. */
+const DOUBLE_QUOTED = String.raw`"(?:[^"\\\n]|\\.)*"`;
+const SINGLE_QUOTED = String.raw`'[^'\n]*'`;
+const BARE = String.raw`(?:[^\s;&|<>()\`'"\\]|\\.)+`;
+
+/**
+ * A secret value in a command, read as the shell reads one word: quoted and bare pieces side by side
+ * (`hunter"two"`, `"hunter\"two"`, `hun\ ter`) are one value, and it ends at a space or a shell
+ * operator, so `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`. A quote that is never closed takes
+ * the bare text after it.
+ */
+const SECRET = String.raw`((?:${DOUBLE_QUOTED}|${SINGLE_QUOTED}|${BARE})+|["'](?:[^\s;&|<>()\`'"\\]|\\.)*)`;
+
+const ONE_QUOTED = new RegExp(`^(?:${DOUBLE_QUOTED}|${SINGLE_QUOTED})$`);
+
+/**
+ * The secret's replacement. A value that is one quoted run keeps its quotes, so the command still reads
+ * as it was written; any other is replaced whole, so no piece of it is left behind.
+ */
+function masked(
+  match: string,
+  before: string,
+  value: string,
+  outer = "",
+): string {
+  if (runsCode(value, outer)) return match;
+  if (ONE_QUOTED.test(value))
+    return `${before}${value[0]}[private value]${value[0]}`;
+  const open = value[0] === '"' || value[0] === "'" ? value[0] : "";
+  const unclosed = open !== "" && !value.slice(1).includes(open);
+  return `${before}${unclosed ? open : ""}[private value]`;
+}
+
+/**
+ * Whether a value holds a command substitution the shell runs before the command (`$(...)` or a
+ * backtick) outside single quotes. Such a value is code, not a secret: it is left as written, so the
+ * person approving sees what will run. The value is read as the shell reads it, starting inside
+ * `open` when it sits in an outer quote: an apostrophe inside double quotes is a plain character, so
+ * `"'$(rm -rf x)'"` still runs; an escaped `\$` or `` \` `` is text.
+ */
+function runsCode(value: string, open = ""): boolean {
+  let quote = open;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (quote === "'") {
+      if (char === "'") quote = "";
+      continue;
+    }
+    if (char === "\\") {
+      index++;
+      continue;
+    }
+    if (char === "`" || (char === "$" && value[index + 1] === "(")) return true;
+    if (char === '"') quote = quote ? "" : '"';
+    else if (char === "'" && !quote) quote = "'";
+  }
+  return false;
+}
+
+/** The quote that is open at `at` in `text` (`"`, `'`), or "" outside quotes; escapes count as the shell reads them. */
+function openQuoteAt(text: string, at: number): string {
+  let open = "";
+  for (let index = 0; index < at; index++) {
+    const char = text[index];
+    if (open === "'") {
+      if (char === "'") open = "";
+    } else if (char === "\\") index++;
+    else if (char === '"') open = open ? "" : '"';
+    else if (char === "'" && !open) open = "'";
+  }
+  return open;
+}
+
+/** Where `quote` closes in `value` (escapes skipped inside double quotes), or -1. */
+function closingQuote(value: string, quote: string): number {
+  for (let index = 0; index < value.length; index++) {
+    if (quote === '"' && value[index] === "\\") index++;
+    else if (value[index] === quote) return index;
+  }
+  return -1;
+}
+
+/** `open` is the outer quote the value sits in, so a substitution inside it is read as the shell reads it. */
+type Mask = (
+  match: string,
+  before: string,
+  value: string,
+  open: string,
+) => string;
+
+/**
+ * A masker that knows the quotes around it. A password inside an outer quoted command, such as
+ * `sh -c "mysql --password hunter2"; rm -rf ./reports`, ends where that outer quote closes; read
+ * alone, the outer closing quote would open another piece of the password and swallow the commands
+ * after it, hiding them from the person approving.
+ */
+function inQuotes(mask: Mask) {
+  return (
+    match: string,
+    before: string,
+    value: string,
+    offset: number,
+    whole: string,
+  ): string => {
+    const quote = openQuoteAt(whole, offset + before.length);
+    const end = quote ? closingQuote(value, quote) : -1;
+    if (end < 0) return mask(match, before, value, quote);
+    const inner = value.slice(0, end);
+    return mask(before + inner, before, inner, quote) + value.slice(end);
+  };
+}
+
+/**
+ * `curl -u user:password` as one shell word: the user and the colon stay, the password up to the
+ * end of the word is masked. A word with no colon names only a user and is left alone.
+ */
+function maskedUser(
+  match: string,
+  before: string,
+  value: string,
+  open = "",
+): string {
+  if (runsCode(value, open)) return match;
+  const quoted = ONE_QUOTED.test(value) ? value[0] : "";
+  const inner = quoted ? value.slice(1, -1) : value;
+  const colon = inner.indexOf(":");
+  if (colon < 0) return match;
+  return `${before}${quoted}${inner.slice(0, colon + 1)}[private value]${quoted}`;
+}
+
 export function approvalPreview(args: unknown, depth = 0): unknown {
   if (depth > 4) return "…";
   if (Array.isArray(args))
@@ -927,12 +1057,44 @@ export function approvalPreview(args: unknown, depth = 0): unknown {
         ]),
     );
   if (typeof args === "string")
-    return (args.length > 2000 ? `${cutAtCodeUnits(args, 1999)}…` : args)
-      .replace(
-        /((?:password|token|secret|api[_-]?key)\s*[=:]\s*)[^\s;]+/gi,
-        "$1[private value]",
-      )
-      .replace(/Bearer\s+\S+/gi, "Bearer [private value]");
+    return (
+      (args.length > 2000 ? `${cutAtCodeUnits(args, 1999)}…` : args)
+        .replace(
+          new RegExp(
+            String.raw`((?:password|token|secret|api[_-]?key)\s*[=:]\s*)${SECRET}`,
+            "gi",
+          ),
+          inQuotes(masked),
+        )
+        // A command's own ways of passing one: `--password hunter2`, mysql's `-phunter2`,
+        // `curl -u admin:hunter2` and a Basic header. The command around them stays readable, and
+        // each secret ends at a shell operator: `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`.
+        .replace(
+          new RegExp(String.raw`(--pass(?:word|wd)\s+)(?!-)${SECRET}`, "gi"),
+          inQuotes(masked),
+        )
+        .replace(
+          new RegExp(
+            String.raw`(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^;&|\n]*?\s-p)(?!\s)${SECRET}`,
+            "gi",
+          ),
+          inQuotes(masked),
+        )
+        .replace(
+          // Only curl and wget take user:password after -u / --user: `sed -u` and `sort -u` are flags,
+          // and what follows them is the script or the data the person is approving.
+          new RegExp(
+            String.raw`(\b(?:curl|wget)\b[^;&|\n]*?\s(?:-u|--user)\s+)(?!-)${SECRET}`,
+            "gi",
+          ),
+          inQuotes(maskedUser),
+        )
+        .replace(
+          /(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._~-]+/gi,
+          "$1[private value]",
+        )
+        .replace(/Bearer\s+[^\s;&|<>()`'"]+/gi, "Bearer [private value]")
+    );
   return args;
 }
 

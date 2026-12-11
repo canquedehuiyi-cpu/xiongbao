@@ -449,6 +449,8 @@ function transcriptLines(view: ReturnType<typeof render>): string[] {
     view.container.querySelectorAll("details, div.my-1\\.5, section.my-1\\.5"),
   )
     .filter((line) => !pane.contains(line))
+    // An approval card's own 「查看具体内容」 is a `details` too; it is the card, not a tool line.
+    .filter((line) => !line.closest("[data-approval-content]"))
     .map((line) => line.textContent ?? "");
 }
 

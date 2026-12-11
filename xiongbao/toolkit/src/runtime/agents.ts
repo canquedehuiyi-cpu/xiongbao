@@ -454,7 +454,7 @@ export class BuiltInAgentWithSaneHistory extends BuiltInAgent {
      * conversation and the screen keep it, this copy says where it went. See `tool-result-blobs.ts`.
      */
     const toModel = (messages: Message[]) =>
-      stampingReasoning(
+      stampingTiming(
         sayingStepLimit(
           observe(
             super.run({
@@ -562,31 +562,42 @@ function sayingStepLimit(
   );
 }
 
-/** The reasoning events a run's thinking is told in, which carry the moment they went out. */
-const STAMPED_REASONING: ReadonlySet<string> = new Set([
+/** The reasoning and tool-call lifecycle events stamped with epoch ms when emitted bare. */
+export const STAMPED_TIMING_EVENTS: ReadonlySet<string> = new Set([
   EventType.REASONING_START,
   EventType.REASONING_MESSAGE_START,
   EventType.REASONING_MESSAGE_END,
   EventType.REASONING_END,
+  EventType.TOOL_CALL_START,
+  EventType.TOOL_CALL_CHUNK,
+  EventType.TOOL_CALL_END,
+  EventType.TOOL_CALL_RESULT,
 ]);
 
 /**
- * The run's stream, with the moment each piece of thinking started and ended on its reasoning
- * events (the event's own `timestamp`, milliseconds since the epoch) (期三).
- *
- * The runtime sends them bare, so a conversation opened later had the thinking and not how long it
- * took: the replay arrives all at once. Stamped here, in the run's own stream, the runner stores the
- * moments with the run's other events, and the chat says 「思考了 N 秒」 on a reload as it did live.
- * An event that already carries a moment keeps it.
+ * Return `event` with epoch-millisecond `timestamp` filled in when it is a reasoning or tool-call
+ * boundary emitted without one. Events that already carry a timestamp keep it untouched.
  */
-function stampingReasoning(run: Observable<BaseEvent>): Observable<BaseEvent> {
-  return run.pipe(
-    map((event) =>
-      STAMPED_REASONING.has(event.type) && event.timestamp === undefined
-        ? ({ ...event, timestamp: Date.now() } as BaseEvent)
-        : event,
-    ),
-  );
+export function stampTimingEvent(
+  event: BaseEvent,
+  now: () => number = Date.now,
+): BaseEvent {
+  return STAMPED_TIMING_EVENTS.has(event.type) && event.timestamp === undefined
+    ? ({ ...event, timestamp: now() } as BaseEvent)
+    : event;
+}
+
+/**
+ * The run's stream, with the moment each reasoning block and tool call boundary went out (the
+ * event's own `timestamp`, milliseconds since the epoch) (期三, T-06).
+ *
+ * The runtime sends them bare, so a conversation opened later lacked thinking durations and tool
+ * wall-clock spans (`scripts/e2e/employee-eval/wall-split.ts` showed `—`). Stamped here as events
+ * stream out — before batching or persistence — replays keep accurate durations, while any event
+ * that already carries a timestamp keeps it.
+ */
+function stampingTiming(run: Observable<BaseEvent>): Observable<BaseEvent> {
+  return run.pipe(map((event) => stampTimingEvent(event)));
 }
 
 /**
