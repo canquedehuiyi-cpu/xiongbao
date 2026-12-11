@@ -341,11 +341,26 @@ export function createChatAppStore(
               )
               .limit(1);
             if (existingForUser) {
+              const switchedAccount =
+                existingForUser.platformUserId !== input.platformUserId;
+              if (switchedAccount) {
+                await tx
+                  .delete(deliveryBindings)
+                  .where(
+                    and(
+                      eq(deliveryBindings.ownerUserId, claimed.userId),
+                      sql`${deliveryBindings.transport} = ${input.platform}`,
+                      eq(deliveryBindings.realm, input.connectionId),
+                    ),
+                  );
+              }
               const [updated] = await tx
                 .update(chatIdentities)
                 .set({
                   platformUserId: input.platformUserId,
-                  displayName: input.displayName ?? existingForUser.displayName,
+                  displayName: switchedAccount
+                    ? (input.displayName ?? null)
+                    : (input.displayName ?? existingForUser.displayName),
                   boundAt: at,
                   updatedAt: at,
                 })

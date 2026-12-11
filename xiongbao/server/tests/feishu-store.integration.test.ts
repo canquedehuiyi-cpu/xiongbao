@@ -295,7 +295,7 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
     expect(decided.status).toBe("approved");
     expect(decided.decidedVia).toBe("feishu");
 
-    // 写入旧应用关联的 delivery_bindings 行，验证切换 App ID 时一并清理
+    // 写入旧账号关联的 delivery_bindings 行，先验证换绑新飞书账号时清空旧账号绑定
     const testAgentId = `feishu-agent-${suite}`;
     const testChannelId = `feishu-ch-${suite}`;
     await runAsTenant(alice, async () => {
@@ -313,6 +313,43 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
         description: "飞书绑定清理验证",
       });
       await database.insert(deliveryBindings).values({
+        id: `bind-old-acct-${suite}`,
+        tenantId: alice,
+        ownerUserId: alice,
+        channelId: testChannelId,
+        agentId: testAgentId,
+        threadId: `th-old-${suite}`,
+        transport: "feishu",
+        realm: connId,
+        identity: `ou_alice_${suite}#${testAgentId}`,
+        address: `ou_alice_${suite}`,
+        enabled: true,
+      });
+    });
+
+    // Alice 未解绑直接用新飞书账号兑现新绑定码：旧 open_id 下的 delivery_bindings 必须被清除
+    const relinkCode = await runAsTenant(alice, () =>
+      store.createLinkCode({ connectionId: connId, userId: alice }),
+    );
+    const relinked = await store.redeemLinkCode({
+      connectionId: connId,
+      platform: "feishu",
+      code: relinkCode.code,
+      platformUserId: `ou_alice_v2_${suite}`,
+      displayName: "Alice新号",
+    });
+    expect(relinked.ok).toBe(true);
+    const afterRelinkBindings = await runAsTenant(alice, () =>
+      database
+        .select()
+        .from(deliveryBindings)
+        .where(eq(deliveryBindings.realm, connId)),
+    );
+    expect(afterRelinkBindings).toHaveLength(0);
+
+    // 用新飞书账号新建一条 delivery_bindings 行，再验证管理员更换 App ID 时全量清空
+    await runAsTenant(alice, async () => {
+      await database.insert(deliveryBindings).values({
         id: `bind-${suite}`,
         tenantId: alice,
         ownerUserId: alice,
@@ -321,8 +358,8 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
         threadId: `th-${suite}`,
         transport: "feishu",
         realm: connId,
-        identity: `ou_alice_${suite}#${testAgentId}`,
-        address: `ou_alice_${suite}`,
+        identity: `ou_alice_v2_${suite}#${testAgentId}`,
+        address: `ou_alice_v2_${suite}`,
         enabled: true,
       });
     });
@@ -339,7 +376,7 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
     expect(switched.id).not.toBe(connId);
     const oldIdentity = await store.identityByPlatformUser(
       connId,
-      `ou_alice_${suite}`,
+      `ou_alice_v2_${suite}`,
     );
     expect(oldIdentity).toBeNull();
     const staleBindings = await runAsTenant(alice, () =>

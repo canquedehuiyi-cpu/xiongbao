@@ -576,11 +576,17 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       });
       return;
     }
-    if (result.replyText.trim().length > 0) {
+    const parts = [
+      result.replyText,
+      ...result.extras.questions.map((question) => question.text),
+    ]
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (parts.length > 0) {
       await deps.client.sendText({
         ...input.creds,
         openId: input.identity.platformUserId,
-        text: `【${agent.name}】${result.replyText}`,
+        text: `【${agent.name}】${parts.join("\n\n")}`,
       });
     }
     for (const approvalId of result.extras.approvals) {

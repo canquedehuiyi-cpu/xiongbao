@@ -817,8 +817,20 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         bind: async () => aliceBinding,
       },
       router: {
-        converse: async () => {
+        converse: async (input) => {
           observedTenants.push(currentTenant());
+          if (input.text.includes("提问")) {
+            return {
+              kind: "waiting",
+              binding: aliceBinding,
+              inboxId: "in_q",
+              replyText: "",
+              extras: {
+                approvals: [],
+                questions: [{ id: "q1", text: "请确认要发布到哪个分支？" }],
+              },
+            };
+          }
           return {
             kind: "waiting",
             binding: aliceBinding,
@@ -931,6 +943,22 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     const dupDm = await inbound.handleMessageEvent(dmEvent);
     expect(dupDm).toEqual({ handled: true, duplicate: true });
     expect(observedTenants).toHaveLength(1);
+
+    // 3b. 员工仅发起内联提问（replyText 为空、extras.questions 非空）→ 必须将提问文案发回飞书
+    const questionDm = await inbound.handleMessageEvent({
+      header: { event_type: "im.message.receive_v1", event_id: "ev-dm-q" },
+      event: {
+        sender: { sender_id: { open_id: "ou_alice" } },
+        message: {
+          message_id: "om_dm_q1",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: "请发起提问" }),
+        },
+      },
+    });
+    expect(questionDm).toEqual({ handled: true });
+    expect(sentTexts.at(-1)?.text).toBe("【代码熊】请确认要发布到哪个分支？");
 
     // 4. 拿到审批卡的按钮不透明令牌：Bob 跨人重放必须被拒绝
     const elements = sentCards[0]?.card.elements as Array<{
