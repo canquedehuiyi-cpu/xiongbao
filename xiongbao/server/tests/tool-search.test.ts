@@ -8,6 +8,10 @@ import {
 } from "@ag-ui/client";
 import { LLMock } from "@copilotkit/aimock";
 import { MODEL_TOOL_LIMIT } from "@xiongbao/shared/model-tool-limit";
+import {
+  isEphemeralNotice,
+  markEphemeralNotice,
+} from "@xiongbao/shared/run-notices";
 import { ownToolLabel } from "@xiongbao/shared/tool-name";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import {
@@ -15,6 +19,7 @@ import {
   TOOL_LIMIT_EXCEEDED,
   toolNamesSent,
 } from "@xiongbao/toolkit/runtime/agents";
+import { answersOnLastStep } from "@xiongbao/toolkit/runtime/last-step";
 import { lastValueFrom, toArray } from "rxjs";
 import { z } from "zod";
 import {
@@ -31,6 +36,7 @@ import {
   searchToolsTool,
   TOOL_SEARCH_FLOOR,
   toolsForStep,
+  withToolSearch,
 } from "../src/agents/tool-search";
 import type { AuditEventInput } from "../src/audit";
 import {
@@ -876,4 +882,200 @@ describe("the pre-flight count", () => {
       }
     },
   );
+});
+
+describe("KV-Cache tool prefix stability", () => {
+  const fnTool = (name: string) => ({
+    type: "function" as const,
+    name,
+    description: "",
+    inputSchema: {},
+  });
+  const searchResult = (names: string[]) => ({
+    role: "tool" as const,
+    content: [
+      {
+        type: "tool-result" as const,
+        toolCallId: `call-${names.join("-")}`,
+        toolName: SEARCH_TOOLS,
+        output: {
+          type: "text" as const,
+          value: `${FOUND_LINE} ${names.join(", ")}`,
+        },
+      },
+    ],
+  });
+  const toolUse = (name: string) => ({
+    role: "assistant" as const,
+    content: [
+      {
+        type: "tool-call" as const,
+        toolCallId: `use-${name}`,
+        toolName: name,
+        input: {},
+      },
+    ],
+  });
+  const userTurn = (text: string) => ({
+    role: "user" as const,
+    content: [{ type: "text" as const, text }],
+  });
+
+  test("appends found deferred tools after the frozen front prefix in first-seen order without reshuffling on reuse", () => {
+    // Waiting tools appear before front tools in the runtime registry array.
+    const registry = [
+      fnTool("defer_a"),
+      fnTool("defer_b"),
+      fnTool("defer_c"),
+      fnTool("front_1"),
+      fnTool("front_2"),
+    ];
+    const waiting = new Set(["defer_a", "defer_b", "defer_c"]);
+    const namesOf = (prompt: Parameters<typeof toolsForStep>[1]) =>
+      (toolsForStep(registry, prompt, waiting) ?? []).map((tool) => tool.name);
+
+    const step1 = [userTurn("start")];
+    expect(namesOf(step1)).toEqual(["front_1", "front_2"]);
+
+    const step2 = [...step1, searchResult(["defer_c", "defer_b"])];
+    expect(namesOf(step2)).toEqual([
+      "front_1",
+      "front_2",
+      "defer_c",
+      "defer_b",
+    ]);
+
+    // Re-calling defer_c bumps recency in loadedBySearch without reordering toolsForStep.
+    const step3 = [...step2, toolUse("defer_c")];
+    expect(loadedBySearch(step3, waiting)).toEqual(["defer_c", "defer_b"]);
+    expect(namesOf(step3)).toEqual([
+      "front_1",
+      "front_2",
+      "defer_c",
+      "defer_b",
+    ]);
+
+    // Discovering defer_a (declared first in registry) appends strictly at the tail.
+    const step4 = [...step3, searchResult(["defer_a"])];
+    expect(namesOf(step4)).toEqual([
+      "front_1",
+      "front_2",
+      "defer_c",
+      "defer_b",
+      "defer_a",
+    ]);
+  });
+
+  test("ignores revoked waiting names when slicing room and preserves batch rank tie-breaking", () => {
+    const front = Array.from({ length: MODEL_TOOL_LIMIT - 2 }, (_, i) =>
+      fnTool(`front_${i}`),
+    );
+    const registry = [
+      fnTool("defer_rank1"),
+      fnTool("defer_rank2"),
+      fnTool("defer_oldest"),
+      ...front,
+    ];
+    const waiting = new Set([
+      "defer_rank1",
+      "defer_rank2",
+      "defer_oldest",
+      "defer_revoked",
+    ]);
+    const prompt = [
+      userTurn("go"),
+      searchResult(["defer_oldest"]),
+      searchResult(["defer_rank1", "defer_rank2"]),
+      searchResult(["defer_revoked"]),
+    ];
+    const sent = toolsForStep(registry, prompt, waiting) ?? [];
+    expect(sent).toHaveLength(MODEL_TOOL_LIMIT);
+    expect(sent.slice(0, front.length).map((t) => t.name)).toEqual(
+      front.map((t) => t.name),
+    );
+    expect(sent.slice(front.length).map((t) => t.name)).toEqual([
+      "defer_rank1",
+      "defer_rank2",
+    ]);
+  });
+
+  test("ephemeral runtime notices stay invisible on the wire and do not shift the FOUND_TURNS window", async () => {
+    const notice = markEphemeralNotice(userTurn("ephemeral warning"));
+    expect(isEphemeralNotice(notice)).toBe(true);
+    expect(isEphemeralNotice(userTurn("real turn"))).toBe(false);
+    expect(Object.keys(notice)).toEqual(["role", "content"]);
+    expect(JSON.stringify(notice)).toBe(
+      JSON.stringify(userTurn("ephemeral warning")),
+    );
+
+    const waiting = new Set(["defer_turn1"]);
+    const threeTurns = [
+      userTurn("turn 1"),
+      searchResult(["defer_turn1"]),
+      {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "a1" }],
+      },
+      userTurn("turn 2"),
+      {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "a2" }],
+      },
+      userTurn("turn 3"),
+    ];
+    expect(loadedBySearch(threeTurns, waiting)).toEqual(["defer_turn1"]);
+    expect(loadedBySearch([...threeTurns, notice], waiting)).toEqual([
+      "defer_turn1",
+    ]);
+
+    // End-to-end composition: answersOnLastStep injects a transient user notice on step 1 of a
+    // 4-step budget (3 steps left); inner withToolSearch must retain turn 1's searched tool.
+    const seenTools: string[][] = [];
+    let sawEphemeralNotice = false;
+    const baseModel = {
+      specificationVersion: "v3" as const,
+      provider: "openai.chat",
+      modelId: "gpt-5.5",
+      supportedUrls: {},
+      doGenerate: async (options: {
+        prompt?: readonly unknown[];
+        tools?: readonly { name: string }[];
+      }) => {
+        sawEphemeralNotice = isEphemeralNotice(options.prompt?.at(-1));
+        seenTools.push((options.tools ?? []).map((tool) => tool.name));
+        return {
+          content: [{ type: "text" as const, text: "done" }],
+          finishReason: { unified: "stop" as const, raw: "stop" },
+          usage: {
+            inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 1, text: 1, reasoning: 0 },
+          },
+          warnings: [],
+        };
+      },
+      doStream: async () => {
+        throw new Error("unused");
+      },
+    };
+    const searchedModel = withToolSearch(baseModel as never, waiting);
+    const wrapped = answersOnLastStep(
+      {
+        model: searchedModel as never,
+        maxSteps: 4,
+        tools: [{ name: "front_1", description: "", parameters: z.object({}) }],
+      },
+      {},
+    );
+    const outerModel = (
+      wrapped as unknown as {
+        model: { doGenerate: (options: unknown) => Promise<unknown> };
+      }
+    ).model;
+    await outerModel.doGenerate({
+      prompt: threeTurns,
+      tools: [fnTool("defer_turn1"), fnTool("front_1")],
+    });
+    expect(sawEphemeralNotice).toBe(true);
+    expect(seenTools).toEqual([["front_1", "defer_turn1"]]);
+  });
 });

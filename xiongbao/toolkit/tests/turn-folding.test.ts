@@ -9,10 +9,12 @@ import {
   FIXED_PROMPT_TOKENS,
   FOLD_BUDGET_TOKENS,
   FOLD_KEEP_STEPS,
+  FOLD_REGROW_ENV,
   FOLDED_PREFIX,
   foldBudgetFrom,
   foldEarlyResults,
   foldedSummary,
+  foldRegrowFrom,
   NEVER_FOLDED_TOOLS,
 } from "../src/runtime/turn-folding";
 
@@ -778,5 +780,155 @@ describe("search_tools 的结果不折", () => {
     expect(NEVER_FOLDED_TOOLS.has("search_tools")).toBe(true);
     expect(outputOf(folded, 1)).toBe(resultText(1, 4_000));
     expect(outputOf(folded, 2).startsWith(FOLDED_PREFIX)).toBe(true);
+  });
+});
+
+describe("绝对预算回涨比例开关（XIONGBAO_TURN_FOLD_REGROW_OF_BUDGET）", () => {
+  test("foldRegrowFrom 只接受有限正数，其余返回 undefined", () => {
+    expect(foldRegrowFrom(undefined)).toBeUndefined();
+    expect(foldRegrowFrom("")).toBeUndefined();
+    expect(foldRegrowFrom("   ")).toBeUndefined();
+    expect(foldRegrowFrom("0")).toBeUndefined();
+    expect(foldRegrowFrom("-0.5")).toBeUndefined();
+    expect(foldRegrowFrom("NaN")).toBeUndefined();
+    expect(foldRegrowFrom("Infinity")).toBeUndefined();
+    expect(foldRegrowFrom("abc")).toBeUndefined();
+    expect(foldRegrowFrom("0.5")).toBe(0.5);
+    expect(foldRegrowFrom(" 1.25 ")).toBe(1.25);
+  });
+
+  test("增大 regrowOfBudget 会减少连续步骤中的前缀重折次数，且非法值回退默认值", () => {
+    const countRewrites = (regrowOfBudget?: number) => {
+      let rewrites = 0;
+      let previous = "";
+      for (let step = 1; step <= 32; step += 1) {
+        const current = JSON.stringify(
+          foldEarlyResults(promptAfter(step), {
+            window: 1_000_000,
+            budget: 14_000,
+            ...(regrowOfBudget === undefined ? {} : { regrowOfBudget }),
+          }),
+        );
+        if (previous && !current.startsWith(previous.slice(0, -1))) {
+          rewrites += 1;
+        }
+        previous = current;
+      }
+      return rewrites;
+    };
+    const defaultRewrites = countRewrites();
+    const widerRewrites = countRewrites(1.0);
+    expect(defaultRewrites).toBeGreaterThan(widerRewrites);
+    expect(countRewrites(0)).toBe(defaultRewrites);
+    expect(countRewrites(-1)).toBe(defaultRewrites);
+    expect(countRewrites(Number.NaN)).toBe(defaultRewrites);
+  });
+
+  test("XIONGBAO_TURN_FOLD_REGROW_OF_BUDGET 生效，且 foldRegrowOfBudget 勾子优先", async () => {
+    const saved = process.env[FOLD_REGROW_ENV];
+    const messages = [
+      { id: "ask", role: "user" as const, content: "查一下" },
+      ...Array.from({ length: 24 }, (_, index) => index + 1).flatMap((n) => [
+        {
+          id: `call-message-${n}`,
+          role: "assistant" as const,
+          content: "",
+          toolCalls: [
+            {
+              id: `call-${n}`,
+              type: "function" as const,
+              function: { name: "search", arguments: "{}" },
+            },
+          ],
+        },
+        {
+          id: `result-${n}`,
+          role: "tool" as const,
+          toolCallId: `call-${n}`,
+          content: resultText(n, 4_000),
+        },
+      ]),
+    ];
+    const capture = async (hooks: { foldRegrowOfBudget?: number }) => {
+      let captured: Prompt | undefined;
+      const answer = () =>
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "text-start", id: "t" });
+            controller.enqueue({
+              type: "text-delta",
+              id: "t",
+              delta: "好了。",
+            });
+            controller.enqueue({ type: "text-end", id: "t" });
+            controller.enqueue({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: {
+                inputTokens: {
+                  total: 1,
+                  noCache: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                },
+                outputTokens: { total: 1, text: 1, reasoning: 0 },
+              },
+            });
+            controller.close();
+          },
+        });
+      const agent = new BuiltInAgentWithSaneHistory(
+        {
+          model: {
+            specificationVersion: "v3",
+            provider: "test",
+            modelId: "test-model",
+            supportedUrls: {},
+            doGenerate: async () => {
+              throw new Error("unused");
+            },
+            doStream: async (options: { prompt: Prompt }) => {
+              captured = options.prompt;
+              return { stream: answer() };
+            },
+          } as never,
+          prompt: "查资料。",
+          maxSteps: 3,
+          tools: [
+            {
+              name: "search",
+              description: "Search the web.",
+              parameters: parametersFor({
+                type: "object",
+                properties: {},
+              } as never),
+              execute: async () => "A result.",
+            },
+          ],
+        } as BuiltInAgentConfiguration,
+        {
+          observe: (run) => run,
+          contextWindowFor: () => 1_000_000,
+          foldBudgetTokens: 12_000,
+          ...hooks,
+        },
+      );
+      agent.threadId = "thread";
+      agent.setMessages(messages);
+      await agent.runAgent({}, {});
+      if (!captured) throw new Error("The model was never asked.");
+      return JSON.stringify(captured);
+    };
+    try {
+      const baseline = await capture({});
+      process.env[FOLD_REGROW_ENV] = "1.5";
+      const fromEnv = await capture({});
+      const fromHook = await capture({ foldRegrowOfBudget: 0.25 });
+      expect(fromEnv).not.toBe(baseline);
+      expect(fromHook).toBe(baseline);
+    } finally {
+      if (saved === undefined) delete process.env[FOLD_REGROW_ENV];
+      else process.env[FOLD_REGROW_ENV] = saved;
+    }
   });
 });

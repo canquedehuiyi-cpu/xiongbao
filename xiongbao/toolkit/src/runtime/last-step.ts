@@ -11,6 +11,7 @@ import {
   checkpointThreeQuartersNotice,
   LAST_STEP_NOTICE,
   type MadeCall,
+  markEphemeralNotice,
   openPartsNudge,
   type PlanItem,
   planNudge,
@@ -411,7 +412,10 @@ function deliveredSince(prompt: Prompt, before: number): boolean {
 
 /** A one-turn message: in this call's prompt only, never in the conversation. */
 function told(prompt: Prompt, text: string): Prompt {
-  return [...prompt, { role: "user", content: [{ type: "text", text }] }];
+  return [
+    ...prompt,
+    markEphemeralNotice({ role: "user", content: [{ type: "text", text }] }),
+  ];
 }
 
 /**
@@ -1105,6 +1109,8 @@ export type FoldingOptions = {
   ) => number | undefined | Promise<number | undefined>;
   /** 绝对预算（token）：估算超过它就折叠，不管窗口多大。不写用 `FOLD_BUDGET_TOKENS`，0 关掉。 */
   budget?: number;
+  /** 绝对预算生效时的回涨比例（正数）。不写用 `FOLD_REGROW_OF_BUDGET`。 */
+  regrowOfBudget?: number;
 };
 
 /**
@@ -1157,6 +1163,9 @@ export function foldingEarlyResults(
     const prompt = foldEarlyResults(asked.prompt, {
       window: await windowOf(),
       ...(options.budget === undefined ? {} : { budget: options.budget }),
+      ...(options.regrowOfBudget === undefined
+        ? {}
+        : { regrowOfBudget: options.regrowOfBudget }),
     });
     return prompt === asked.prompt ? asked : { ...asked, prompt };
   };

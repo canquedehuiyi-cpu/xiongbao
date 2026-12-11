@@ -44,6 +44,8 @@ export const FOLD_REGROW = 0.15;
  * 折一次就不再折了；按预算的比例算，才是一批一批地折，而不是每步改一点前缀、把提供方的缓存前缀每步都废掉。
  */
 export const FOLD_REGROW_OF_BUDGET = 0.25;
+/** 覆盖 {@link FOLD_REGROW_OF_BUDGET} 的环境变量（正数；设更大可减少绝对预算模式下的前缀重折频次）。 */
+export const FOLD_REGROW_ENV = "XIONGBAO_TURN_FOLD_REGROW_OF_BUDGET";
 /**
  * 一轮的绝对预算（估算的 token）：不管窗口多大，估算超过它就折叠。窗口比例管不住大窗口：DeepSeek 的窗口是 1M，
  * 70% 是 70 万，一道调研题发到 13 万一步也没越线（评测 run 44517530843：19 步共输入 247 万，Codex 同题 34 万）。
@@ -102,6 +104,17 @@ export function foldBudgetFrom(raw: string | undefined): number | undefined {
   if (!text) return undefined;
   const value = Number(text);
   return Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+}
+
+/**
+ * 读环境变量里的预算回涨比例：没设、空、不是数字或非正数都当没设（用默认值
+ * {@link FOLD_REGROW_OF_BUDGET}）。设更大（如 `0.5`）可拉长两次折叠间隔、减少缓存前缀改写频次。
+ */
+export function foldRegrowFrom(raw: string | undefined): number | undefined {
+  const text = raw?.trim();
+  if (!text) return undefined;
+  const value = Number(text);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 type Env = Record<string, string | undefined>;
@@ -368,6 +381,8 @@ export type FoldOptions = {
   keepSteps?: number;
   /** 绝对预算（token）：默认 {@link FOLD_BUDGET_TOKENS}；0 关掉，只按窗口比例。 */
   budget?: number;
+  /** 绝对预算生效时的回涨比例（正数）：默认 {@link FOLD_REGROW_OF_BUDGET}。 */
+  regrowOfBudget?: number;
   /** 摘要写短一点；默认看 `XIONGBAO_TURN_FOLD_BRIEF`。 */
   brief?: boolean;
   /** 也折较早的写文件、改文件、长命令的参数；默认看 `XIONGBAO_TURN_FOLD_CALLS`。 */
@@ -385,6 +400,7 @@ export function foldEarlyResults(
     threshold = FOLD_AT,
     keepSteps = FOLD_KEEP_STEPS,
     budget = FOLD_BUDGET_TOKENS,
+    regrowOfBudget = FOLD_REGROW_OF_BUDGET,
     brief = foldBriefOn(),
     calls: foldCalls = foldCallsOn(),
   }: FoldOptions,
@@ -462,11 +478,15 @@ export function foldEarlyResults(
   });
 
   const capped = budget > 0;
+  const effectiveRegrow =
+    Number.isFinite(regrowOfBudget) && regrowOfBudget > 0
+      ? regrowOfBudget
+      : FOLD_REGROW_OF_BUDGET;
   const limit = capped
     ? Math.min(threshold * window, budget)
     : threshold * window;
   const regrow = capped
-    ? Math.min(FOLD_REGROW * window, FOLD_REGROW_OF_BUDGET * budget)
+    ? Math.min(FOLD_REGROW * window, effectiveRegrow * budget)
     : FOLD_REGROW * window;
   const folded = new Set<Result>();
   let running = FIXED_PROMPT_TOKENS;
