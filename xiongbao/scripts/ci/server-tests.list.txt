@@ -451,6 +451,7 @@ tests/external-agents-schema.integration.test.ts
 tests/failure-handoff.test.ts
 tests/fastpath-gate.test.ts
 tests/file-evidence.test.ts
+tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts
 tests/generated-media-group.integration.test.ts
 tests/generated-media.integration.test.ts
@@ -723,6 +724,7 @@ tests/quota-error-contract.test.ts
 tests/quota-token-usage.integration.test.ts
 tests/quota.test.ts
 tests/read-attachment-tool.test.ts
+tests/recompute-check.test.ts
 tests/recorder-schema.integration.test.ts
 tests/release-status.test.ts
 tests/remote-approval-context.test.ts

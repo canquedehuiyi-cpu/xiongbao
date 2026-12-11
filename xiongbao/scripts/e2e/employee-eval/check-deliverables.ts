@@ -311,7 +311,13 @@ export function checkDelivWeb(dir: string) {
 }
 
 /** 交付清单里的一项（只看判分用得到的字段）。 */
-export type DelivItem = { kind: string; port?: number };
+export type DelivItem = {
+  kind: string;
+  port?: number;
+  /** 工作区文件的路径和核算口径（`deliv-csv` 判分用）。 */
+  path?: string;
+  recompute?: unknown;
+};
 
 export function checkDelivApp(dir: string, deliveries?: readonly DelivItem[]) {
   const appDir = join(dir, APP_DIR);

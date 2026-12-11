@@ -157,6 +157,7 @@ import {
   runnerLabel,
   transcriptChecks,
 } from "./chat-path";
+import { checkDelivCsv } from "./check-deliv-csv";
 import { checkDelivApp, type DelivItem } from "./check-deliverables";
 import { CHECKERS } from "./checkers";
 import {
@@ -227,9 +228,9 @@ import {
   listFiles,
   materialize,
   PROJECT_WIKI_TASK,
+  projectTaskPrompt,
   REPEAT_PITFALL_TASK,
   result,
-  projectTaskPrompt,
   selectTasks,
   TASK_TITLES,
   type TaskName,
@@ -1330,6 +1331,7 @@ const OUTPUTS: Record<TaskName, string[]> = {
   "deliv-app": ["app/index.html"],
   "deliv-image": ["cover.png"],
   "deliv-video": ["intro.mp4"],
+  "deliv-csv": ["reports/summary.csv"],
 };
 
 /** 一道题交给员工、等它做完之后的结果：用到的运行、追了几次「继续」、有没有超时，和路径自己的几项判分。 */
@@ -2597,7 +2599,9 @@ function taskWork(
         const local =
           task === "deliv-app"
             ? checkDelivApp(dir, deliveries)
-            : await CHECKERS[task](dir, seed);
+            : task === "deliv-csv"
+              ? checkDelivCsv(dir, deliveries)
+              : await CHECKERS[task](dir, seed);
         return result(task, [...local.checks, ...serverSide]);
       }
       const outcome = await CHECKERS[task](dir, seed);

@@ -487,6 +487,8 @@ export function deliveriesOf(
       found.push({
         kind: item.kind,
         ...(typeof item.port === "number" ? { port: item.port } : {}),
+        ...(typeof item.path === "string" ? { path: item.path } : {}),
+        ...(item.recompute !== undefined ? { recompute: item.recompute } : {}),
       });
     }
   }

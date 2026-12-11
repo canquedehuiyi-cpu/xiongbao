@@ -429,7 +429,7 @@ describe("suite wiring", () => {
       expect(text).toContain("判分标准");
       expect(text).toMatch(/[一-龥]/);
       const dest = emptyDir();
-      expect(materialize(task, dest)).toEqual(["TASK.md"]);
+      expect(materialize(task, dest)).toContain("TASK.md");
       expect(taskPrompt(task, "eval/x")).toContain("eval/x/TASK.md");
     }
   });
@@ -444,7 +444,11 @@ describe("suite wiring", () => {
 
   test("the pass/ and fail/ samples are not handed to the employee", () => {
     for (const task of DELIVERABLES_SUITE)
-      expect(materialize(task, emptyDir())).toEqual(["TASK.md"]);
+      expect(
+        materialize(task, emptyDir()).filter((path) =>
+          /^(pass|fail)\//.test(path),
+        ),
+      ).toEqual([]);
   });
 });
 

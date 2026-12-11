@@ -180,6 +180,7 @@ const DELIVERABLES = [
   "deliv-app",
   "deliv-image",
   "deliv-video",
+  "deliv-csv",
 ];
 
 const deliverableSides = (
@@ -195,13 +196,13 @@ const deliverableSides = (
     ),
   );
 
-test("all 14 deliverable cells passing, one after a rerun, is reached", () => {
+test("all 16 deliverable cells passing, one after a rerun, is reached", () => {
   const markdown = renderReport(
     deliverableSides((path, task) =>
       path === "group" && task === "deliv-web" ? { reruns: 1 } : {},
     ),
   );
-  expect(markdown).toContain("## 交付题验收（14/14）");
+  expect(markdown).toContain("## 交付题验收（16/16）");
   expect(markdown).toContain("| 题目 | 单聊 | 群聊 |");
   expect(markdown).toContain("✅ 通过（重跑 1 次）");
   expect(markdown).toContain("判定：达成");
@@ -217,7 +218,7 @@ test("a missing cell makes the deliverables verdict not reached and names it", (
       path === "chat" && task === "deliv-video" ? null : {},
     ),
   );
-  expect(markdown).toContain("## 交付题验收（13/14）");
+  expect(markdown).toContain("## 交付题验收（15/16）");
   expect(markdown).toContain("判定：未达成");
   expect(markdown).toContain("没有结果：deliv-video（单聊）");
 });
@@ -230,7 +231,7 @@ test("a cell still failing after its rerun is a failure and shows reruns", () =>
         : {},
     ),
   );
-  expect(markdown).toContain("## 交付题验收（13/14）");
+  expect(markdown).toContain("## 交付题验收（15/16）");
   expect(markdown).toContain("❌ 未过（重跑 1 次）");
   expect(markdown).toContain("判定：未达成");
   expect(markdown).toContain("**熊宝（群聊） · deliv-app**");
