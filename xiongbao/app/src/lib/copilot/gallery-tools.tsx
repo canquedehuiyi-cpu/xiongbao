@@ -156,36 +156,84 @@ function GrantedTool({
     // Published descriptions are model-facing runtime behavior. A run is given its own Bot's.
     description: description ?? spec.description,
     parameters: spec.parameters,
-    handler: async (
-      args: Record<string, unknown>,
-      context: ToolCallContext = {},
-    ) => {
-      /*
-       * Asked about the Bot that drew it, which is not always the one on screen: a turn carries on
-       * after its person leaves the conversation. See `botOfCall`.
-       */
-      const decision = await decideComponent(
-        spec.name,
-        botOf(context?.agent),
-        spec.reads?.(args ?? {}) ?? [],
-      );
-      if (!decision.allowed) {
-        const reason = decision.reason ?? "That component is not allowed here.";
-        const id = context?.toolCall?.id;
-        if (id) {
+    handler: (args: Record<string, unknown>, context: ToolCallContext = {}) =>
+      answerGalleryCall(
+        spec,
+        args,
+        /*
+         * Asked about the Bot that drew it, which is not always the one on screen: a turn carries on
+         * after its person leaves the conversation. See `botOfCall`.
+         */
+        (reads) => decideComponent(spec.name, botOf(context?.agent), reads),
+        (reason) => {
+          const id = context?.toolCall?.id;
+          if (!id) return;
           store.set({
             refusals: new Map(store.get().refusals).set(id, reason),
           });
-        }
-        // Led with the same words the card shows, so the transcript and the card agree.
-        return `${NOT_SHOWN}${spec.title}. ${reason}${NOT_SHOWN_TAIL}`;
-      }
-      return spec.confirmation ?? "It is now on screen for the person.";
-    },
+        },
+      ),
     render,
   });
 
   return null;
+}
+
+/**
+ * What a gallery tool call answers the model.
+ *
+ * Its arguments are checked against the component's schema first. The chat runtime only JSON-parses them,
+ * so a call with the wrong shape (a `columns` string instead of a list, say) used to be told "It is
+ * now on screen" while its card showed that the data could not be read, and the model never tried
+ * again. Such a call now fails, naming what is wrong, the way the server's headless path answers it
+ * (`server/src/components/headless.ts`). The chat runtime turns the thrown error into the result
+ * `Error: …`, which `galleryCallFailure` draws as the unreadable-data card, live and reloaded.
+ */
+export async function answerGalleryCall(
+  spec: GalleryComponent,
+  args: Record<string, unknown> | undefined,
+  decide: (
+    reads: readonly string[],
+  ) => Promise<{ allowed: boolean; reason?: string }>,
+  onRefused: (reason: string) => void = () => {},
+): Promise<string> {
+  const problems = argumentProblems(spec, args);
+  if (problems)
+    throw new Error(
+      `The ${spec.name} call's arguments do not match its declared shape: ${problems}. Nothing was displayed; call ${spec.name} again with arguments that match its parameters.`,
+    );
+  const decision = await decide(spec.reads?.(args ?? {}) ?? []);
+  if (!decision.allowed) {
+    const reason = decision.reason ?? "That component is not allowed here.";
+    onRefused(reason);
+    // Led with the same words the card shows, so the transcript and the card agree.
+    return `${NOT_SHOWN}${spec.title}. ${reason}${NOT_SHOWN_TAIL}`;
+  }
+  return spec.confirmation ?? "It is now on screen for the person.";
+}
+
+/** What is wrong with a call's arguments, one line per issue, or `undefined` when they fit. */
+function argumentProblems(
+  spec: GalleryComponent,
+  args: unknown,
+): string | undefined {
+  const verdict = spec.parameters?.["~standard"]?.validate(args ?? {});
+  // A schema that cannot answer at once is left to the card, as before.
+  if (!verdict || verdict instanceof Promise || !verdict.issues)
+    return undefined;
+  return verdict.issues
+    .slice(0, 5)
+    .map((issue) => {
+      const path = (issue.path ?? [])
+        .map((part) =>
+          typeof part === "object" && part !== null && "key" in part
+            ? String(part.key)
+            : String(part),
+        )
+        .join(".");
+      return path ? `${path}: ${issue.message}` : issue.message;
+    })
+    .join("; ");
 }
 
 /**
