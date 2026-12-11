@@ -616,6 +616,18 @@ export interface ComputerGateway {
     signal?: AbortSignal,
   ): Promise<{ kind: "file" | "folder"; bytes: number } | "absent" | null>;
   /**
+   * A workspace file's bytes for the delivery checks (`tasks/file-format-check.ts`,
+   * `tasks/recompute-check.ts`): `"too-large"` when it is over `maxBytes`, `null` when there is nothing
+   * to read (no such file, a path the computer refuses, a folder) or on a paired personal computer.
+   * Not governed, like {@link statFile}: the server's own read-only check, not an act of the employee.
+   * A computer that cannot be reached throws.
+   */
+  readForCheck(
+    seat: ComputerSeat,
+    input: { path: string; maxBytes: number },
+    signal?: AbortSignal,
+  ): Promise<Uint8Array | "too-large" | null>;
+  /**
    * 一轮开始时登记「待记快照」，名字由调用方定、要全局唯一。只登记，不发请求、不唤醒电脑：电脑第一次
    * 被用到（定位）时才先记快照（`/files/mark`）再放行。不过 `govern`，设备上的电脑空操作。
    */
@@ -3542,6 +3554,56 @@ export function createComputerGateway(
           return "absent";
         throw error;
       }
+    },
+
+    async readForCheck(
+      seat: ComputerSeat,
+      input: { path: string; maxBytes: number },
+      signal?: AbortSignal,
+    ) {
+      if (options.resolveDevice) return null;
+      let download: ComputerDownload;
+      try {
+        download = await transport.download(
+          ...route(seat, await locate(seat)),
+          `/files/download?path=${encodeURIComponent(input.path)}`,
+          signal,
+          DOWNLOAD_BACKSTOP_MS,
+        );
+      } catch (error) {
+        if (error instanceof WorkspaceTooLargeError) return "too-large";
+        if (
+          error instanceof WorkspaceNotFoundError ||
+          error instanceof WorkspaceRefusedError ||
+          error instanceof WorkspaceRequestError
+        )
+          return null;
+        throw error;
+      }
+      if (download.bytes > input.maxBytes) {
+        await download.body.cancel().catch(() => undefined);
+        return "too-large";
+      }
+      const reader = download.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let read = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        read += value.byteLength;
+        if (read > input.maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return "too-large";
+        }
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(read);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return bytes;
     },
 
     async markTurn(seat: ComputerSeat, markId: string) {

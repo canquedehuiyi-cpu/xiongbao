@@ -634,10 +634,14 @@ import {
   offeredDeliveryTools,
 } from "./tasks/delivery-tools";
 import { createEvidenceGate } from "./tasks/evidence-gate";
-import { createGatewayFileReader } from "./tasks/file-evidence";
+import { CHECK_READ_MAX, createGatewayFileReader } from "./tasks/file-evidence";
 import { createNudgeRuns } from "./tasks/nudge-run";
 import { createTaskProjector } from "./tasks/projector";
-import { createRerunRunner, rerunBouncesOf } from "./tasks/rerun-gate";
+import {
+  createRerunRunner,
+  RECOMPUTE_BOUNCE_KEY,
+  rerunBouncesOf,
+} from "./tasks/rerun-gate";
 import { createTaskRoutes } from "./tasks/routes";
 import { createTaskRunner } from "./tasks/runner";
 import { createTaskStore } from "./tasks/store";
@@ -2742,7 +2746,17 @@ await startupLifecycle.run(async (startup) => {
             { path },
           )
       : undefined,
+    // The delivery checks read a structured file or a summary's source (`tasks/file-evidence.ts`).
     fileReader: computerGateway
+      ? async ({ tenantId, agentId, path, signal }) =>
+          computerGateway.readForCheck(
+            await computerGateway.seatFor(agentId, tenantId),
+            { path, maxBytes: CHECK_READ_MAX },
+            signal,
+          )
+      : undefined,
+    // Office files (.xlsx/.docx/.pptx) are read whole for their structure check (`tasks/file-integrity.ts`).
+    contentReader: computerGateway
       ? createGatewayFileReader(computerGateway)
       : undefined,
     appProbe: computerGateway ? createAppProbe(computerGateway) : undefined,
@@ -3036,6 +3050,9 @@ await startupLifecycle.run(async (startup) => {
        * 交付时复跑核对命令（`tasks/rerun-gate.ts`）：在员工自己的座位上、以这一轮的人的身份执行，和电脑工具一样
        * 先问这个人能不能用这台电脑；先用审批服务只读预判，真执行时也不开审批请求。没有电脑时都记「未复核」。
        */
+      // 汇总表核算对不上挡回的次数（`tasks/recompute-check.ts`）：满两次后照收，记「核算不一致」。
+      recomputeBounces: (tenantId, taskId) =>
+        rerunBouncesOf(database, tenantId, taskId, RECOMPUTE_BOUNCE_KEY),
       rerun: {
         cardHistory: (tenantId, taskId) =>
           evidenceGate.cardHistory(tenantId, taskId),

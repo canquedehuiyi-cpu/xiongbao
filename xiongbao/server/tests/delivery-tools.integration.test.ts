@@ -58,11 +58,16 @@ import { appendTaskEvent, listTaskEvents } from "../src/tasks/events";
 import { createEvidenceGate } from "../src/tasks/evidence-gate";
 import { noteAttachedFastPath } from "../src/tasks/fastpath-gate";
 import type { FileProbe } from "../src/tasks/file-evidence";
+import { RECOMPUTE_HINT } from "../src/tasks/physical-gate";
 import {
   createTaskProjector,
   type TaskProjector,
 } from "../src/tasks/projector";
-import { cardRoundRuns, rerunBouncesOf } from "../src/tasks/rerun-gate";
+import {
+  cardRoundRuns,
+  RECOMPUTE_BOUNCE_KEY,
+  rerunBouncesOf,
+} from "../src/tasks/rerun-gate";
 import { createTaskRoutes } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -129,6 +134,8 @@ const toolsFor = (tenantId: string, agentId: string) =>
     ownerUserId: tenantId,
     agentId,
     timeZone: () => ZONE,
+    recomputeBounces: (tenantId, taskId) =>
+      rerunBouncesOf(database, tenantId, taskId, RECOMPUTE_BOUNCE_KEY),
   });
 
 /** What a turn's coworker does mid-turn: draw on the stream, and call its tools. */
@@ -603,6 +610,7 @@ describe("accept_task", () => {
     expect(got.requiredNote).toBe(
       "交付时在交付物标题或自查里逐条写到这些必需项的原词。",
     );
+    expect(got.summaryNote).toBe(RECOMPUTE_HINT);
     const without = await turn({
       tenantId,
       agentId: `agent-${suite}-req-b`,
@@ -616,6 +624,7 @@ describe("accept_task", () => {
     const none = parsed(without.results[0] ?? "{}");
     expect(none.requiredItems).toBeUndefined();
     expect(none.requiredNote).toBeUndefined();
+    expect(none.summaryNote).toBe(RECOMPUTE_HINT);
   });
 
   test("accept_task without due_at sets due_reported false", async () => {
@@ -2344,6 +2353,283 @@ describe("deliver_task and the file really being there", () => {
     expect(
       (await cardRow(device.tenantId, device.cardId))?.deliverableRef,
     ).toMatchObject({ unverifiedFiles: ["reports/对比.xlsx"] });
+  });
+});
+
+describe("deliver_task and what the files say", () => {
+  const utf8 = (text: string) =>
+    new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(text)]);
+  /** A computer whose workspace holds `files`; `reads` lists each path the gate read. */
+  const withFiles = async (
+    files: Record<string, Uint8Array | "too-large" | "throws">,
+    run: (reads: string[]) => Promise<void>,
+  ) => {
+    const before = gate;
+    const reads: string[] = [];
+    gate = createEvidenceGate(database, {
+      fileProbe: async ({ path }) =>
+        path in files ? { kind: "file", bytes: 10 } : "absent",
+      fileReader: async ({ path }) => {
+        reads.push(path);
+        const held = files[path];
+        if (held === "throws") throw new Error("computer went away");
+        return held ?? null;
+      },
+    });
+    try {
+      await run(reads);
+    } finally {
+      gate = before;
+    }
+  };
+  const summary = {
+    items: [
+      {
+        kind: "workspace_file",
+        ref: "reports/按省汇总.csv",
+        title: "按省份汇总",
+        recompute: {
+          source: "data/orders.csv",
+          group_by: ["省份"],
+          sum: ["金额"],
+          count_as: "笔数",
+        },
+      },
+    ],
+    checks: ["用脚本从订单表算的"],
+  };
+  const orders = utf8("省份,金额\n广东,120.50\n广东,9.50\n");
+
+  test("a CSV with a misaligned row is bounced naming the row", async () => {
+    const card = await acceptedCard("file-format-bad");
+    await withFiles(
+      { "reports/a.csv": utf8("省份,金额\n广东,1\n广东,1,200.50\n") },
+      async () => {
+        const answer = parsed(
+          (
+            await deliverOnThread(card, {
+              items: [{ kind: "workspace_file", ref: "reports/a.csv" }],
+              checks: ["打开看过"],
+            })
+          ).result,
+        );
+        expect(answer.bounced).toBe(true);
+        expect(String(answer.reason)).toContain("第 3 行有 3 列，表头有 2 列");
+        expect(answer.missing).toContain("reports/a.csv");
+      },
+    );
+    const row = await cardRow(card.tenantId, card.cardId);
+    expect(row?.deliverableRef).toBeNull();
+  });
+
+  test("a file over 5 MB is delivered and marked 未核算", async () => {
+    const card = await acceptedCard("file-format-large");
+    await withFiles({ "reports/big.csv": "too-large" }, async () => {
+      const answer = parsed(
+        (
+          await deliverOnThread(card, {
+            items: [{ kind: "workspace_file", ref: "reports/big.csv" }],
+            checks: ["抽查过"],
+          })
+        ).result,
+      );
+      expect(answer.delivered).toBe(true);
+    });
+    expect(
+      (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+    ).toMatchObject({
+      fileChecks: [
+        {
+          path: "reports/big.csv",
+          check: "format",
+          result: "unverified",
+          why: "文件超过 5 MB，没有检查",
+        },
+      ],
+    });
+  });
+
+  test("a reader that throws leaves the hand-in delivered", async () => {
+    const card = await acceptedCard("file-format-throws");
+    await withFiles({ "reports/a.json": "throws" }, async () => {
+      expect(
+        parsed(
+          (
+            await deliverOnThread(card, {
+              items: [{ kind: "workspace_file", ref: "reports/a.json" }],
+              checks: ["抽查过"],
+            })
+          ).result,
+        ).delivered,
+      ).toBe(true);
+    });
+    expect(
+      (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+    ).toMatchObject({
+      fileChecks: [
+        {
+          path: "reports/a.json",
+          check: "format",
+          result: "unverified",
+          why: "读不到文件内容",
+        },
+      ],
+    });
+  });
+
+  test("a UTF-8 CSV without BOM is delivered with the Excel hint", async () => {
+    const card = await acceptedCard("file-format-hint");
+    await withFiles(
+      { "reports/a.csv": new TextEncoder().encode("省份,金额\n广东,1\n") },
+      async () => {
+        expect(
+          parsed(
+            (
+              await deliverOnThread(card, {
+                items: [{ kind: "workspace_file", ref: "reports/a.csv" }],
+                checks: ["抽查过"],
+              })
+            ).result,
+          ).delivered,
+        ).toBe(true);
+      },
+    );
+    expect(
+      (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+    ).toMatchObject({
+      fileChecks: [
+        {
+          path: "reports/a.csv",
+          check: "format",
+          result: "passed",
+          why: "用 Excel 打开中文可能乱码，需要的话加 BOM",
+        },
+      ],
+    });
+  });
+
+  test("a declared summary that matches is 已核算", async () => {
+    const card = await acceptedCard("recompute-passed");
+    await withFiles(
+      {
+        "reports/按省汇总.csv": utf8("省份,金额,笔数\n广东,130.00,2\n"),
+        "data/orders.csv": orders,
+      },
+      async () => {
+        expect(
+          parsed((await deliverOnThread(card, summary)).result).delivered,
+        ).toBe(true);
+      },
+    );
+    expect(
+      (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+    ).toMatchObject({
+      fileChecks: [
+        { path: "reports/按省汇总.csv", check: "recompute", result: "passed" },
+      ],
+    });
+  });
+
+  test("a mismatched summary is bounced twice, then accepted marked 核算不一致", async () => {
+    const card = await acceptedCard("recompute-mismatch");
+    await withFiles(
+      {
+        "reports/按省汇总.csv": utf8("省份,金额,笔数\n广东,130.50,2\n"),
+        "data/orders.csv": orders,
+      },
+      async () => {
+        for (const attempt of [1, 2]) {
+          const answer = parsed((await deliverOnThread(card, summary)).result);
+          expect({ attempt, bounced: answer.bounced }).toEqual({
+            attempt,
+            bounced: true,
+          });
+          expect(answer.recomputeBounce).toBe(true);
+          expect(String(answer.reason)).toContain(
+            "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+          );
+          expect(
+            (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+          ).toBeNull();
+        }
+        expect(
+          parsed((await deliverOnThread(card, summary)).result).delivered,
+        ).toBe(true);
+      },
+    );
+    expect(
+      (await cardRow(card.tenantId, card.cardId))?.deliverableRef,
+    ).toMatchObject({
+      fileChecks: [
+        {
+          path: "reports/按省汇总.csv",
+          check: "recompute",
+          result: "mismatch",
+        },
+      ],
+    });
+  });
+
+  test("bounced once, then corrected: 已核算", async () => {
+    const card = await acceptedCard("recompute-corrected");
+    const files: Record<string, Uint8Array> = {
+      "reports/按省汇总.csv": utf8("省份,金额,笔数\n广东,130.50,2\n"),
+      "data/orders.csv": orders,
+    };
+    await withFiles(files, async () => {
+      expect(
+        parsed((await deliverOnThread(card, summary)).result).recomputeBounce,
+      ).toBe(true);
+      files["reports/按省汇总.csv"] = utf8("省份,金额,笔数\n广东,130.00,2\n");
+      expect(
+        parsed((await deliverOnThread(card, summary)).result).delivered,
+      ).toBe(true);
+    });
+    const ref = (await cardRow(card.tenantId, card.cardId))?.deliverableRef as {
+      fileChecks?: unknown[];
+    };
+    expect(ref.fileChecks).toEqual([
+      { path: "reports/按省汇总.csv", check: "recompute", result: "passed" },
+    ]);
+  });
+
+  test("a hand-in without structured files never reads", async () => {
+    const card = await acceptedCard("file-format-xlsx");
+    await withFiles({ "reports/对比.xlsx": utf8("x") }, async (reads) => {
+      expect(
+        parsed(
+          (
+            await deliverOnThread(card, {
+              items: [{ kind: "workspace_file", ref: "reports/对比.xlsx" }],
+              checks: ["打开确认过"],
+            })
+          ).result,
+        ).delivered,
+      ).toBe(true);
+      expect(reads).toEqual([]);
+    });
+  });
+
+  test("the same path is read once", async () => {
+    const card = await acceptedCard("file-format-once");
+    await withFiles(
+      {
+        "reports/按省汇总.csv": utf8("省份,金额,笔数\n广东,130.00,2\n"),
+        "data/orders.csv": orders,
+      },
+      async (reads) => {
+        await deliverOnThread(card, {
+          ...summary,
+          items: [
+            ...summary.items,
+            { kind: "workspace_file", ref: "data/orders.csv", title: "来源" },
+          ],
+        });
+        expect([...reads].sort()).toEqual(
+          ["data/orders.csv", "reports/按省汇总.csv"].sort(),
+        );
+      },
+    );
   });
 });
 

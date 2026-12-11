@@ -438,7 +438,9 @@ describe("the computer gateway", () => {
     expect(rows[0]?.payload.file).toBe("notes.md");
     // The same guarantee as typed text: a Bot writes down what it was told, so a file body is exactly
     // as sensitive and is never put in the row.
-    expect(JSON.stringify(rows[0]?.payload)).not.toContain("4111-1111-1111-1111");
+    expect(JSON.stringify(rows[0]?.payload)).not.toContain(
+      "4111-1111-1111-1111",
+    );
   });
 
   test("a permitted command runs and is recorded by command, never by output", async () => {
@@ -452,7 +454,9 @@ describe("the computer gateway", () => {
     expect(rows[0]?.payload.command).toBe("cat secrets.txt");
     // The command IS the action, so it is recorded in full. Its output is the file body of this
     // pair: whatever the command read off a page or out of a file, and never in the row.
-    expect(JSON.stringify(rows[0]?.payload)).not.toContain("4111-1111-1111-1111");
+    expect(JSON.stringify(rows[0]?.payload)).not.toContain(
+      "4111-1111-1111-1111",
+    );
     // A command has no page element, so the row says nothing about a snapshot it was never part of.
     expect(rows[0]?.payload.element).toBeUndefined();
   });
@@ -2520,6 +2524,88 @@ describe("serveFile", () => {
     );
     await expect(
       gateway.serveFile(botSeat("bot-1"), { path: "x" }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("readForCheck", () => {
+  const download = (status: number, body: string) => ({
+    routes: {
+      "/files/download": () =>
+        new Response(body, {
+          status,
+          headers: { "content-length": String(Buffer.byteLength(body)) },
+        }),
+    },
+  });
+
+  test("returns the file's bytes and is not governed or recorded", async () => {
+    const { gateway, rows } = await gatewayWith(undefined);
+    expect(
+      await gateway.readForCheck(botSeat("bot-1"), {
+        path: "reports/a.csv",
+        maxBytes: 100,
+      }),
+    ).toEqual(Uint8Array.from([0, 1, 2, 255]));
+    // No policy at all, and still read: the server's own check, not an act of the employee.
+    expect(rows).toEqual([]);
+  });
+
+  test("a file over maxBytes is too-large", async () => {
+    const { gateway } = await gatewayWith(PERMISSIVE, download(200, "abcdef"));
+    expect(
+      await gateway.readForCheck(botSeat("bot-1"), { path: "x", maxBytes: 5 }),
+    ).toBe("too-large");
+    const { gateway: refused } = await gatewayWith(
+      PERMISSIVE,
+      download(413, JSON.stringify({ error: "too large" })),
+    );
+    expect(
+      await refused.readForCheck(botSeat("bot-1"), { path: "x", maxBytes: 5 }),
+    ).toBe("too-large");
+  });
+
+  test("404 and 403 are null", async () => {
+    for (const status of [404, 403, 400]) {
+      const { gateway } = await gatewayWith(
+        PERMISSIVE,
+        download(status, JSON.stringify({ error: "no" })),
+      );
+      expect(
+        await gateway.readForCheck(botSeat("bot-1"), {
+          path: "x",
+          maxBytes: 100,
+        }),
+      ).toBeNull();
+    }
+  });
+
+  test("a paired personal computer is null and nothing is asked", async () => {
+    const { provider } = fakeComputer();
+    const requests: string[] = [];
+    const gateway = createComputerGateway({
+      provider,
+      fetchImpl: (async (url: string) => {
+        requests.push(url);
+        return new Response("x");
+      }) as never,
+      auditStore: fakeAudit().store,
+      policy: () => PERMISSIVE,
+      resolveDevice: async () => ({ tenantId: "t", deviceId: "d" }),
+    });
+    expect(
+      await gateway.readForCheck(botSeat("bot-1"), { path: "a", maxBytes: 9 }),
+    ).toBeNull();
+    expect(requests).toEqual([]);
+  });
+
+  test("any other failure is thrown", async () => {
+    const { gateway } = await gatewayWith(
+      PERMISSIVE,
+      download(500, JSON.stringify({ error: "boom" })),
+    );
+    await expect(
+      gateway.readForCheck(botSeat("bot-1"), { path: "x", maxBytes: 9 }),
     ).rejects.toThrow();
   });
 });

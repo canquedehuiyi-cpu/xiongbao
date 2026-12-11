@@ -288,11 +288,11 @@ test("the report shows the prompt sizes by section, and says when the two sides 
   expect(markdown).toContain("| 跨文件重构 |");
 });
 
-test("selectTasks('deliverables', HARD_SUITE) gives seven; 'all' and 'hard' are unchanged", () => {
+test("selectTasks('deliverables', HARD_SUITE) gives eight; 'all' and 'hard' are unchanged", () => {
   expect(selectTasks("deliverables", HARD_SUITE)).toEqual([
     ...DELIVERABLES_SUITE,
   ]);
-  expect(selectTasks("deliverables", HARD_SUITE)).toHaveLength(7);
+  expect(selectTasks("deliverables", HARD_SUITE)).toHaveLength(8);
   expect(selectTasks("deliv-web, deliv-pptx", HARD_SUITE)).toEqual([
     "deliv-pptx",
     "deliv-web",
@@ -305,6 +305,6 @@ test("selectTasks('deliverables', HARD_SUITE) gives seven; 'all' and 'hard' are 
     "webform",
   ]);
   expect(selectTasks("all,hard", HARD_SUITE)).toHaveLength(9);
-  expect(selectTasks("all,hard,deliverables", HARD_SUITE)).toHaveLength(16);
+  expect(selectTasks("all,hard,deliverables", HARD_SUITE)).toHaveLength(17);
   expect(selectTasks(undefined, HARD_SUITE)).not.toContain("deliv-pptx");
 });

@@ -109,3 +109,66 @@ describe("mergeDeliverables: reruns", () => {
     ).toBeUndefined();
   });
 });
+
+describe("mergeDeliverables: fileChecks", () => {
+  test("fileChecks keep the latest per path and check", () => {
+    const first = mergeDeliverables(undefined, {
+      kind: "deliverable",
+      workspaceFiles: ["reports/a.csv"],
+      fileChecks: [
+        {
+          path: "reports/a.csv",
+          check: "recompute",
+          result: "mismatch",
+          why: "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+        },
+        { path: "reports/a.csv", check: "format", result: "passed" },
+      ],
+    });
+    const again = mergeDeliverables(first, {
+      kind: "deliverable",
+      workspaceFiles: ["reports/a.csv"],
+      fileChecks: [
+        { path: "reports/a.csv", check: "recompute", result: "passed" },
+      ],
+    });
+    // The file was handed in again: only what this hand-in found about it stands.
+    expect(again.fileChecks).toEqual([
+      { path: "reports/a.csv", check: "recompute", result: "passed" },
+    ]);
+    expect(
+      mergeDeliverables(undefined, { kind: "deliverable", notes: ["x"] })
+        .fileChecks,
+    ).toBeUndefined();
+  });
+
+  test("a file handed in again drops what earlier hand-ins said of it, even when this one says nothing", () => {
+    const held = mergeDeliverables(undefined, {
+      kind: "deliverable",
+      workspaceFiles: ["reports/s.csv", "reports/other.csv"],
+      fileChecks: [
+        {
+          path: "reports/s.csv",
+          check: "recompute",
+          result: "mismatch",
+          why: "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+        },
+        {
+          path: "reports/s.csv",
+          check: "format",
+          result: "unverified",
+          why: "读不到文件内容",
+        },
+        { path: "reports/other.csv", check: "recompute", result: "passed" },
+      ],
+    });
+    // Clean format and no recompute declared this time: no line for s.csv at all.
+    const again = mergeDeliverables(held, {
+      kind: "deliverable",
+      workspaceFiles: ["reports/s.csv"],
+    });
+    expect(again.fileChecks).toEqual([
+      { path: "reports/other.csv", check: "recompute", result: "passed" },
+    ]);
+  });
+});

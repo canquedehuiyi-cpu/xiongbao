@@ -152,3 +152,47 @@ test("task page row uses the card's own employee; none, no button", () => {
   const second = render(<EvidenceLine agentId={null} row={row} taskId="t1" />);
   expect(second.queryByRole("link", { name: "下载" })).toBeNull();
 });
+
+test("a recomputed summary says 已核算 or 核算不一致 on both cards", () => {
+  const view = draw(
+    delivered(
+      ["reports/按省汇总.csv", "reports/按月.csv"],
+      {
+        fileChecks: [
+          {
+            path: "reports/按省汇总.csv",
+            check: "recompute",
+            result: "passed",
+          },
+          {
+            path: "reports/按月.csv",
+            check: "recompute",
+            result: "mismatch",
+            why: "广东：金额 交的是 130.50，按来源算是 130.00（2 笔）",
+          },
+        ],
+      },
+      { agentId: "bot-1" },
+    ),
+  );
+  expect(view.getByText("reports/按省汇总.csv（已核算）")).toBeDefined();
+  expect(view.getByText("reports/按月.csv（核算不一致）")).toBeDefined();
+  cleanup();
+
+  const line = (checked: "passed" | "mismatch") =>
+    render(
+      <EvidenceLine
+        agentId="bot-9"
+        row={{
+          kind: "workspace_file",
+          path: "reports/a.csv",
+          label: "reports/a.csv",
+          checked,
+        }}
+        taskId="t1"
+      />,
+    );
+  expect(line("passed").getByText("工作区文件 · 已核算")).toBeDefined();
+  cleanup();
+  expect(line("mismatch").getByText("工作区文件 · 核算不一致")).toBeDefined();
+});
