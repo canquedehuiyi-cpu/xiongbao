@@ -209,6 +209,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // holder's tenant and so invisible to the caller's frame; it is read as `platform`, a holder who
   // is not the caller is refused there, and the write stays in the caller's own frame.
   "src/delivery/store.ts": { 'runAsTenant("platform"': 4 },
+  // 飞书自建应用通道（路线图 T-11，与微信同构）：唯一集中入口 `asStorePlatform` 仅读写部署级 `chat_connections`、
+  // 解封 `team` 下 `chat_app` 凭据、入站按 `(connection_id, open_id)` 定位本人与原子兑现一次性绑定码；
+  // 识别出本人后所有对话、审批、任务操作一律在 `runAsTenant(identity.tenantId, ...)` 个人帧中执行。
+  "src/delivery/feishu/store.ts": { 'runAsTenant("platform"': 1 },
   // 微信 ClawBot（规格 2026-11-16-im-channels、计划 Task 3；用户 2026-11-16 已批准的补登）：三处只读写
   // `wechat_accounts` 一张表。`accountByIlinkUser` 查这个微信号是否已绑在别人的账号上——那一行在别人的
   // 帧里，调用者的帧看不到，读到后只用来拒绝绑定，接口不回别人的任何字段；`claimForPolling` 是后台轮询器

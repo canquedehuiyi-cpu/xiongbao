@@ -92,6 +92,8 @@ export function createDeliveryRoutes(deps: {
   pushProjectId?: string;
   /** 微信 ClawBot 扫码绑定。不在时这个部署没开通微信。 */
   wechat?: WechatBindDeps;
+  /** 飞书企业自建应用开关（FEISHU_ENABLED）；默认 false。 */
+  feishu?: boolean;
 }) {
   const routes = new Hono<{ Variables: AppVariables }>();
   routes.use("*", deps.requireUser, bodyLimit({ maxSize: 64 * 1024 }));
@@ -138,6 +140,7 @@ export function createDeliveryRoutes(deps: {
         sms: Boolean(deps.twilio),
         push: Boolean(deps.pushProjectId),
         wechat: Boolean(wechat),
+        feishu: Boolean(deps.feishu),
       },
       wechat: wechat ? await wechat.summary(c.var.actor.id) : null,
     }),

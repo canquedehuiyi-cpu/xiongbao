@@ -113,6 +113,10 @@ import {
 import type { Database } from "./db/client";
 import { withoutStatement } from "./db/query-failure";
 import {
+  createFeishuRoutes,
+  createFeishuWebhookRoutes,
+} from "./delivery/feishu/routes";
+import {
   createDeliveryRoutes,
   createDeliveryWebhookRoutes,
 } from "./delivery/routes";
@@ -146,6 +150,7 @@ import {
   COMPUTER_ADMIN_PATHS,
   createStaleAdminGate,
   ENTERPRISE_ADMIN_PATHS,
+  FEISHU_ADMIN_PATHS,
   QUOTA_ADMIN_PATHS,
   STALE_ADMIN_REFUSAL,
 } from "./plugins/admin-session-gate";
@@ -491,6 +496,13 @@ export function createApp(
         "requireUser"
       >;
       webhooks: Parameters<typeof createDeliveryWebhookRoutes>[0];
+      feishu?: {
+        authenticated: Omit<
+          Parameters<typeof createFeishuRoutes>[0],
+          "requireUser" | "requireAdmin"
+        >;
+        webhooks: Parameters<typeof createFeishuWebhookRoutes>[0];
+      };
     };
     memory?: { store: MemoryStore; ingestion: MemoryIngestion };
     proactive?: { store: ProactiveStore; engine: ProactiveEngine };
@@ -2204,6 +2216,24 @@ export function createApp(
   }
 
   if (coworker?.delivery) {
+    if (coworker.delivery.feishu) {
+      app.use(
+        "/api/delivery/feishu/*",
+        createStaleAdminGate(requireAdminUser, FEISHU_ADMIN_PATHS),
+      );
+      app.route(
+        "/api/delivery/webhooks/feishu",
+        createFeishuWebhookRoutes(coworker.delivery.feishu.webhooks),
+      );
+      app.route(
+        "/api/delivery/feishu",
+        createFeishuRoutes({
+          ...coworker.delivery.feishu.authenticated,
+          requireUser,
+          requireAdmin: requireAdminUser,
+        }),
+      );
+    }
     app.route(
       "/api/delivery/webhooks",
       createDeliveryWebhookRoutes(coworker.delivery.webhooks),

@@ -92,6 +92,14 @@ export const QUOTA_ADMIN_PATHS: readonly AdminPathRule[] = [
  * `requireAdminUser` 是装配处那一个：先认出是谁，再让 `adminCapability` 重新读角色。不在表里的请求不查
  * 会话，直接放过去。`rules` 不给就是插件那张表。
  */
+/** 飞书企业自建应用连接管理（路线图 T-11）：仅持有效管理员能力的请求可读写或停用部署级连接。 */
+export const FEISHU_ADMIN_PATHS: readonly AdminPathRule[] = [
+  {
+    methods: ["GET", "PUT", "POST", "DELETE"],
+    path: /^\/api\/delivery\/feishu\/admin(\/.*)?$/,
+  },
+];
+
 export function createStaleAdminGate(
   requireAdminUser: MiddlewareHandler<{ Variables: AppVariables }>,
   rules: readonly AdminPathRule[] = ADMIN_PATHS,

@@ -59,7 +59,7 @@ export const updateRoutingPreferences = pgTable(
       .notNull(),
     transports: text("transports")
       .array()
-      .$type<("slack" | "teams" | "sms" | "push" | "wechat")[]>()
+      .$type<("slack" | "teams" | "sms" | "push" | "wechat" | "feishu")[]>()
       .notNull()
       .default([]),
     updatedAt: timestamp("updated_at", { withTimezone: true })
