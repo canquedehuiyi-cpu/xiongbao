@@ -150,9 +150,14 @@ html {
 /*
  * 上面两块是共用色板，也就是「经典」皮肤的原外观（经典不覆盖任何样式）。默认皮肤（熊宝，没有
  * `data-skin`）的「宣纸描金 / 玄墨鎏金」写在下面两块里，覆盖共用块的每个颜色令牌；鎏金令牌只有默认
- * 皮肤有，别的皮肤上组件里的 `var(--gold, 原色)` 才会落到原色。tests/skin-palette-scope.test.ts 守着。
+ * 皮肤有，别的皮肤上组件里的 `var(--gold, 原色)` 才会落到原色。
+ * 选择器逐个排除已发布的其他皮肤，而不是写 `:not([data-skin])`：缓存了已下线皮肤名的浏览器，第一帧
+ * `<html>` 上带着那个名字，也要画默认外观。加一套皮肤要在这里加一个 `:not(...)`。
+ * tests/skin-palette-scope.test.ts 守着。
  */
-:root:not([data-skin]) {
+:root:not([data-skin="classic"]):not([data-skin="openduet"]):not(
+  [data-skin="opendots"]
+):not([data-skin="openmuse"]) {
   color-scheme: light;
   /*
    * 熊宝「宣纸描金」浅色体系：取色自勇小熊 IP 设定稿的温润宣纸米白、沉墨正文、朱砂印泥红与细腻鎏金，
@@ -215,7 +220,9 @@ html {
   );
 }
 
-:root:not([data-skin]).dark {
+:root:not([data-skin="classic"]):not([data-skin="openduet"]):not(
+  [data-skin="opendots"]
+):not([data-skin="openmuse"]).dark {
   color-scheme: dark;
   /*
    * 熊宝「玄墨鎏金」深色体系：暖调玄墨黑底色 + 精密 1px 发丝边 + 细腻鎏金高光 + 朱砂信号红。
