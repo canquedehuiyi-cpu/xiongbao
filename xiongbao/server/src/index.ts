@@ -634,6 +634,7 @@ import {
   offeredDeliveryTools,
 } from "./tasks/delivery-tools";
 import { createEvidenceGate } from "./tasks/evidence-gate";
+import { createGatewayFileReader } from "./tasks/file-evidence";
 import { createNudgeRuns } from "./tasks/nudge-run";
 import { createTaskProjector } from "./tasks/projector";
 import { createRerunRunner, rerunBouncesOf } from "./tasks/rerun-gate";
@@ -2740,6 +2741,9 @@ await startupLifecycle.run(async (startup) => {
             await computerGateway.seatFor(agentId, tenantId),
             { path },
           )
+      : undefined,
+    fileReader: computerGateway
+      ? createGatewayFileReader(computerGateway)
       : undefined,
     appProbe: computerGateway ? createAppProbe(computerGateway) : undefined,
   });

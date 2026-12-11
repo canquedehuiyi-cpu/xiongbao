@@ -14,7 +14,12 @@ import {
 import { runAsTenant } from "../tenant/context";
 import { runEventsSoFar } from "../threads/run-side-events";
 import { diffSummary, editedFiles } from "./diff-summary";
-import { type FileProbe, verifyWorkspaceFiles } from "./file-evidence";
+import {
+  type FileContentReader,
+  type FileFailure,
+  type FileProbe,
+  verifyWorkspaceFiles,
+} from "./file-evidence";
 import {
   type DeliverableComponent,
   type DeliverableRef,
@@ -444,9 +449,68 @@ function partMet(part: string, whole: string): boolean {
   return met / pairs.length >= CJK_PAIR_SHARE;
 }
 
+/**
+ * Formats workspace-file verification failures into a Chinese bounce verdict for `deliver_task`.
+ * Keeps the legacy phrasing for missing/empty-only failures, and adds per-file actionable repair
+ * steps when structured files (`.csv`/`.json`/`.xlsx`/`.docx`/`.pptx`) fail integrity checks.
+ */
+export function formatWorkspaceFileFailures(failures: readonly FileFailure[]): {
+  reason: string;
+  missing: string[];
+  fix?: string[];
+} {
+  const names = failures.map((failure) => failure.path);
+  const missingOrEmpty = failures.filter(
+    (failure): failure is { path: string; reason: "missing" | "empty" } =>
+      failure.reason !== "invalid",
+  );
+  const invalid = failures.filter(
+    (failure): failure is { path: string; reason: "invalid"; detail: string } =>
+      failure.reason === "invalid",
+  );
+
+  if (invalid.length === 0) {
+    return {
+      reason: `工作区文件「${names.join("」「")}」不存在或是空的，先把它真正存到工作区再交。`,
+      missing: names,
+    };
+  }
+
+  const parts: string[] = [];
+  if (missingOrEmpty.length > 0) {
+    const missingNames = missingOrEmpty.map((failure) => failure.path);
+    parts.push(`工作区文件「${missingNames.join("」「")}」不存在或是空的`);
+  }
+  const invalidSummary = invalid
+    .map((failure) => `「${failure.path}」${failure.detail}`)
+    .join("；");
+  parts.push(`工作区文件完整性校验未通过：${invalidSummary}`);
+
+  const fix: string[] = [
+    ...missingOrEmpty.map(
+      (failure) =>
+        `将「${failure.path}」完整写入工作区（确保文件存在且非空）后再交付`,
+    ),
+    ...invalid.map(
+      (failure) =>
+        `修正「${failure.path}」（${failure.detail}），保存有效文件后重新调用 deliver_task`,
+    ),
+  ];
+
+  return {
+    reason: `${parts.join("；")}。请修正并重新保存后再交。`,
+    missing: names,
+    fix,
+  };
+}
+
 export function createEvidenceGate(
   database: Database,
-  options: { fileProbe?: FileProbe; appProbe?: AppProbe } = {},
+  options: {
+    fileProbe?: FileProbe;
+    fileReader?: FileContentReader;
+    appProbe?: AppProbe;
+  } = {},
 ): EvidenceGate & RunFiles & CardHistory {
   /** Every run the card has had: the one that opened it, the one on it now, and each in its history. */
   async function runsOf(tenantId: string, taskId: string): Promise<string[]> {
@@ -849,13 +913,12 @@ export function createEvidenceGate(
             agentId: input.agentId,
             paths: [...new Set(workspaceFiles)],
             probe: options.fileProbe,
+            reader: options.fileReader,
           });
           if (failures.length > 0) {
-            const names = failures.map((failure) => failure.path);
             return {
               ok: false,
-              reason: `工作区文件「${names.join("」「")}」不存在或是空的，先把它真正存到工作区再交。`,
-              missing: names,
+              ...formatWorkspaceFileFailures(failures),
             };
           }
           unverifiedFiles = unverified;
