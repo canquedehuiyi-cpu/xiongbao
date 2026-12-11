@@ -38,10 +38,19 @@ export const READ_ONLY_RUNNER_ACTIONS: readonly string[] = [
   "files.list",
   "files.glob",
   "files.grep",
+  "files.stat",
+  "files.read_bytes",
   "read",
   "snapshot",
   "screenshot",
 ];
+
+/**
+ * Single-file byte cap when reading raw bytes off a paired personal computer for delivery
+ * verification (`files.read_bytes`). Matches `CHECK_READ_MAX` (5 MiB) so Base64 JSON frames stay
+ * well within WebSocket payload limits and never bloat a user's machine.
+ */
+export const DEVICE_CHECK_READ_MAX_BYTES = 5 * 1024 * 1024;
 
 /** Whether a device action changes nothing on the machine ({@link READ_ONLY_RUNNER_ACTIONS}). */
 export function changesNothing(action: string): boolean {

@@ -83,21 +83,31 @@ export async function readBoundedStream(
 }
 
 /**
- * Adapts `ComputerGateway.serveFile` into a bounded {@link FileContentReader} for the evidence
- * gate. Reuses the computer's workspace boundary checks without creating a user download audit row.
+ * Adapts `ComputerGateway.serveFile` (and `readForCheck` with `allowDevice: true` on paired
+ * personal computers) into a bounded {@link FileContentReader} for the evidence gate. Reuses the
+ * computer's workspace boundary checks without creating a user download audit row.
  */
 export function createGatewayFileReader(
-  gateway: Pick<ComputerGateway, "seatFor" | "serveFile">,
+  gateway: Pick<ComputerGateway, "seatFor" | "serveFile"> &
+    Partial<Pick<ComputerGateway, "readForCheck">>,
 ): FileContentReader {
   return async ({ tenantId, agentId, path, maxBytes }) => {
     const seat = await gateway.seatFor(agentId, tenantId);
     const download = await gateway.serveFile(seat, { path });
-    if (!download) return null;
-    if (download.bytes > maxBytes) {
-      await download.body.cancel().catch(() => {});
-      return null;
+    if (download) {
+      if (download.bytes > maxBytes) {
+        await download.body.cancel().catch(() => {});
+        return null;
+      }
+      return readBoundedStream(download.body, maxBytes);
     }
-    return readBoundedStream(download.body, maxBytes);
+    if (!gateway.readForCheck) return null;
+    const checked = await gateway.readForCheck(seat, {
+      path,
+      maxBytes,
+      allowDevice: true,
+    });
+    return checked instanceof Uint8Array ? checked : null;
   };
 }
 

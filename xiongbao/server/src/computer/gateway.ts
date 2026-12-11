@@ -34,6 +34,7 @@ import {
   snapshotForStorage,
 } from "@xiongbao/shared/desktop-control";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { DEVICE_CHECK_READ_MAX_BYTES } from "../../../shared/runner-actions";
 import type { TurnArtifact } from "../../../shared/turn-artifacts";
 import { HEADER } from "../../../shared/wire-headers";
 // --- app discovery (sub-project 3) ---
@@ -606,25 +607,29 @@ export interface ComputerGateway {
   ): Promise<ListFilesResult>;
   /**
    * Whether something is at a workspace path, for the evidence gate: its kind and size, `"absent"` when
-   * there is nothing there (or the path leaves the workspace), and `null` on a paired personal computer,
-   * whose files this server cannot check. Not governed: it reads no content and is the server's own
-   * question, not an act of the employee. A computer that cannot be reached throws.
+   * there is nothing there (or the path leaves the workspace), and `null` on a paired personal computer
+   * unless `allowDevice: true` is passed (which sends a non-durable read-only `files.stat` probe and
+   * degrades cleanly to `null` when the device is offline or running an older runner). Not governed: it
+   * reads no content and is the server's own question, not an act of the employee. A container computer
+   * that cannot be reached throws.
    */
   statFile(
     seat: ComputerSeat,
-    input: { path: string },
+    input: { path: string; allowDevice?: boolean },
     signal?: AbortSignal,
   ): Promise<{ kind: "file" | "folder"; bytes: number } | "absent" | null>;
   /**
    * A workspace file's bytes for the delivery checks (`tasks/file-format-check.ts`,
-   * `tasks/recompute-check.ts`): `"too-large"` when it is over `maxBytes`, `null` when there is nothing
-   * to read (no such file, a path the computer refuses, a folder) or on a paired personal computer.
-   * Not governed, like {@link statFile}: the server's own read-only check, not an act of the employee.
-   * A computer that cannot be reached throws.
+   * `tasks/recompute-check.ts`, `tasks/file-integrity.ts`): `"too-large"` when it is over `maxBytes`,
+   * `null` when there is nothing to read (no such file, a path the computer refuses, a folder) or on a
+   * paired personal computer unless `allowDevice: true` is passed (which reads up to
+   * {@link DEVICE_CHECK_READ_MAX_BYTES} over a non-durable `files.read_bytes` frame and degrades to
+   * `null` when offline or unsupported). Not governed, like {@link statFile}: the server's own
+   * read-only check, not an act of the employee. A container computer that cannot be reached throws.
    */
   readForCheck(
     seat: ComputerSeat,
-    input: { path: string; maxBytes: number },
+    input: { path: string; maxBytes: number; allowDevice?: boolean },
     signal?: AbortSignal,
   ): Promise<Uint8Array | "too-large" | null>;
   /**
@@ -3536,10 +3541,52 @@ export function createComputerGateway(
 
     async statFile(
       seat: ComputerSeat,
-      input: { path: string },
+      input: { path: string; allowDevice?: boolean },
       signal?: AbortSignal,
     ) {
-      if (options.resolveDevice) return null;
+      if (options.resolveDevice) {
+        if (!input.allowDevice) return null;
+        let project: Awaited<ReturnType<typeof projectOf>>;
+        try {
+          project = await projectOf(seat);
+        } catch {
+          return null;
+        }
+        const machine = project
+          ? project.machine
+          : await options.resolveDevice(seat.botId).catch(() => null);
+        if (!machine || (project && !project.root.ok)) return null;
+        const rootRef = project?.root.ok ? project.root.rootRef : undefined;
+        try {
+          const found = await transport.post<{
+            status?: unknown;
+            kind?: unknown;
+            bytes?: unknown;
+          }>(
+            runnerAddress(machine),
+            seat.botId,
+            "/files/stat",
+            rootRef
+              ? { path: input.path, root: rootRef }
+              : { path: input.path },
+            signal,
+            15_000,
+          );
+          if (found?.status === "absent") return "absent";
+          if (
+            (found?.kind === "file" || found?.kind === "folder") &&
+            typeof found.bytes === "number" &&
+            Number.isFinite(found.bytes) &&
+            found.bytes >= 0
+          ) {
+            return { kind: found.kind, bytes: found.bytes };
+          }
+          return null;
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return null;
+        }
+      }
       try {
         const found = await post<{
           kind: "file" | "folder";
@@ -3558,10 +3605,71 @@ export function createComputerGateway(
 
     async readForCheck(
       seat: ComputerSeat,
-      input: { path: string; maxBytes: number },
+      input: { path: string; maxBytes: number; allowDevice?: boolean },
       signal?: AbortSignal,
     ) {
-      if (options.resolveDevice) return null;
+      if (options.resolveDevice) {
+        if (!input.allowDevice) return null;
+        if (!Number.isFinite(input.maxBytes) || input.maxBytes < 0)
+          return "too-large";
+        let project: Awaited<ReturnType<typeof projectOf>>;
+        try {
+          project = await projectOf(seat);
+        } catch {
+          return null;
+        }
+        const machine = project
+          ? project.machine
+          : await options.resolveDevice(seat.botId).catch(() => null);
+        if (!machine || (project && !project.root.ok)) return null;
+        const rootRef = project?.root.ok ? project.root.rootRef : undefined;
+        const deviceLimit = Math.min(
+          Math.floor(input.maxBytes),
+          DEVICE_CHECK_READ_MAX_BYTES,
+        );
+        try {
+          const found = await transport.post<{
+            status?: unknown;
+            bytes?: unknown;
+            dataBase64?: unknown;
+          }>(
+            runnerAddress(machine),
+            seat.botId,
+            "/files/read-bytes",
+            rootRef
+              ? { path: input.path, maxBytes: deviceLimit, root: rootRef }
+              : { path: input.path, maxBytes: deviceLimit },
+            signal,
+            30_000,
+          );
+          if (found?.status === "absent") return null;
+          if (found?.status === "too-large") {
+            if (
+              (typeof found.bytes === "number" &&
+                found.bytes > input.maxBytes) ||
+              input.maxBytes <= DEVICE_CHECK_READ_MAX_BYTES
+            ) {
+              return "too-large";
+            }
+            return null;
+          }
+          if (found?.status === "ok" && typeof found.dataBase64 === "string") {
+            const buf = Buffer.from(found.dataBase64, "base64");
+            if (
+              typeof found.bytes === "number" &&
+              buf.byteLength !== found.bytes
+            ) {
+              return null;
+            }
+            if (buf.byteLength > input.maxBytes) return "too-large";
+            return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          }
+          return null;
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return null;
+        }
+      }
       let download: ComputerDownload;
       try {
         download = await transport.download(

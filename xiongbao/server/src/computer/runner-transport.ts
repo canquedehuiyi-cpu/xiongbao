@@ -20,7 +20,16 @@ const READ_ONLY_FILE_ACTIONS = new Set([
   "files.list",
   "files.glob",
   "files.grep",
+  "files.stat",
+  "files.read_bytes",
 ]);
+
+/**
+ * Server-side delivery verification probes (`T-03`): always sent straight to the connected machine
+ * (`durable: false`) so an offline device or older runner degrades cleanly to `unverified` without
+ * queueing or pausing the owner's computer.
+ */
+const UNQUEUED_PROBE_ACTIONS = new Set(["files.stat", "files.read_bytes"]);
 
 const unqueuedReads = new AsyncLocalStorage<true>();
 
@@ -99,6 +108,8 @@ export function createRunnerTransport(
     // The coding tools (期五): `files/edit` is `files.edit`, and so on.
     if (bare === "files/edit" || bare === "files/grep" || bare === "files/glob")
       return bare.replace("/", ".");
+    if (bare === "files/stat") return "files.stat";
+    if (bare === "files/read-bytes") return "files.read_bytes";
     return bare === "exec"
       ? "exec"
       : bare === "files/list"
@@ -193,8 +204,9 @@ export function createRunnerTransport(
       // Discovery only reads. An enable is asked for while the person waits: it happens now or is
       // refused as offline, never parked; enabling the same candidate twice answers the same app.
       action === "apps.discover" ||
-      action === "apps.enable"
+      action === "apps.enable" ||
       // --- end app discovery ---
+      UNQUEUED_PROBE_ACTIONS.has(action)
     ) {
       return channel.dispatch<T>(
         target,

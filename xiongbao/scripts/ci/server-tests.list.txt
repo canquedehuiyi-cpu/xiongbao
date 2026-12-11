@@ -410,6 +410,7 @@ tests/dev-actor-email.test.ts
 tests/dev-actor.integration.test.ts
 tests/device-apps.integration.test.ts
 tests/device-definite-failure.test.ts
+tests/device-file-probe.test.ts
 tests/device-queue.test.ts
 tests/device-queued-results.integration.test.ts
 tests/device-read-lost.test.ts
