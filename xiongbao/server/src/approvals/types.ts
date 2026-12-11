@@ -921,20 +921,41 @@ const BARE = String.raw`(?:[^\s;&|<>()\`'"\\]|\\.)+`;
  */
 const SECRET = String.raw`((?:${DOUBLE_QUOTED}|${SINGLE_QUOTED}|${BARE})+|["'](?:[^\s;&|<>()\`'"\\]|\\.)*)`;
 
-const ONE_QUOTED = new RegExp(
-  `^(?:${DOUBLE_QUOTED}|${SINGLE_QUOTED})$`,
-);
+const ONE_QUOTED = new RegExp(`^(?:${DOUBLE_QUOTED}|${SINGLE_QUOTED})$`);
 
 /**
  * The secret's replacement. A value that is one quoted run keeps its quotes, so the command still reads
  * as it was written; any other is replaced whole, so no piece of it is left behind.
  */
-function masked(_match: string, before: string, value: string): string {
+function masked(match: string, before: string, value: string): string {
+  if (runsCode(value)) return match;
   if (ONE_QUOTED.test(value))
     return `${before}${value[0]}[private value]${value[0]}`;
   const open = value[0] === '"' || value[0] === "'" ? value[0] : "";
   const unclosed = open !== "" && !value.slice(1).includes(open);
   return `${before}${unclosed ? open : ""}[private value]`;
+}
+
+/**
+ * Whether a value holds a command substitution the shell runs before the command (`$(...)` or a
+ * backtick) outside single quotes. Such a value is code, not a secret: it is left as written, so the
+ * person approving sees what will run.
+ */
+function runsCode(value: string): boolean {
+  return /\$\(|`/.test(value.replace(/'[^']*'/g, ""));
+}
+
+/**
+ * `curl -u user:password` as one shell word: the user and the colon stay, the password up to the
+ * end of the word is masked. A word with no colon names only a user and is left alone.
+ */
+function maskedUser(match: string, before: string, value: string): string {
+  if (runsCode(value)) return match;
+  const quoted = ONE_QUOTED.test(value) ? value[0] : "";
+  const inner = quoted ? value.slice(1, -1) : value;
+  const colon = inner.indexOf(":");
+  if (colon < 0) return match;
+  return `${before}${quoted}${inner.slice(0, colon + 1)}[private value]${quoted}`;
 }
 
 export function approvalPreview(args: unknown, depth = 0): unknown {
@@ -980,8 +1001,8 @@ export function approvalPreview(args: unknown, depth = 0): unknown {
           masked,
         )
         .replace(
-          /(\s(?:-u|--user)\s+['"]?[^\s:'"]+:)[^\s;&|<>()`'"]+/gi,
-          "$1[private value]",
+          new RegExp(String.raw`(\s(?:-u|--user)\s+)(?!-)${SECRET}`, "gi"),
+          maskedUser,
         )
         .replace(
           /(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._~-]+/gi,
