@@ -410,12 +410,23 @@ docker compose --project-name xiongbao-local --env-file .env.delivery \
 
 **单容器部署默认不带 SearXNG**：`web_search` 会回答「本部署没有配置搜索服务（未配置搜索）」，员工改用浏览器搜索或如实说明没能
 联网核对；`web_fetch` 和 `web_crawl` 照常可用（进程内抓取），但读不出靠脚本加载的页面（如很多价格表）。打开的做法：两个服务和
-应用容器放进同一个自建网络，应用按容器名找它们，两个服务都不对外发布端口。下面的 `<镜像>` 写按摘要钉死的引用（Docker Hub 上的
-`searxng/searxng:2026.11.2-cccbc9e15`、`unclecode/crawl4ai:0.9.5`，或下一段同步到自有仓库后的 `<仓库>@sha256:<摘要>`）：
+应用容器放进同一个自建网络，应用按容器名找它们，两个服务都不对外发布端口。
+
+下面的命令在 Linux shell 里以 root 执行；Windows Docker Desktop 请在 WSL 的 Linux 发行版里执行（PowerShell 没有 `umask`、
+`$(...)`、`/dev/urandom`，路径也不同）。`<镜像>` 写按摘要钉死的引用，不要只写版本标签（标签可以被重新指向别的内容）：
+
+- Docker Hub：`searxng/searxng:2026.11.2-cccbc9e15@sha256:a7987fc9eb39317e1f9c04fba0722cc7be932d90f473c623f5e19a4d5c53c313`、
+  `unclecode/crawl4ai:0.9.5@sha256:636a6f9e5127f54771f14f709bf1b95693aacc30512426b26d09768b0269f1f4`（都是 linux/amd64 的清单）；
+- 连不上 Docker Hub 时，按下一段同步到自有仓库后写 `<仓库>@sha256:<同一个摘要>`。
+
+SearXNG 的设置文件要先放到宿主上：它是源码里的 `xiongbao/docker/searxng/settings.yml`（`search.formats` 必须含 `json`），
+单容器安装不会下载它，从对应版本发布页的源码压缩包（Source code）里取出，或从仓库同一标签下复制。挂载前先确认它是个文件：
+宿主路径不存在时 `docker run -v` 会在那里建一个空目录，SearXNG 就读不到设置。
 
 ```bash
 docker network create xiongbao-web
-# 设置照抄 docker/searxng/settings.yml（search.formats 必须含 json），放在只有 root 能进的目录里，文件本身 644。
+# 设置文件放在只有 root 能进的目录里，文件本身 644；不是文件就停下，别往下跑。
+test -f /opt/xiongbao/web-search-render/searxng-settings.yml
 docker run -d --name xiongbao-searxng --restart unless-stopped --network xiongbao-web \
   --log-opt max-size=10m --log-opt max-file=3 -e FORCE_OWNERSHIP=false \
   -v /opt/xiongbao/web-search-render/searxng-settings.yml:/etc/searxng/settings.yml:ro \

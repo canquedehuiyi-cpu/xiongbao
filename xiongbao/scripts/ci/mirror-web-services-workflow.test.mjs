@@ -24,6 +24,10 @@ const releaseDoc = Bun.YAML.parse(
   readFileSync(join(workflows, "release.yml"), "utf8"),
 );
 const evalText = readFileSync(join(workflows, "model-e2e.yml"), "utf8");
+const manual = readFileSync(
+  join(root, "xiongbao", "docs", "deployment-xiongbao.md"),
+  "utf8",
+);
 const compose = readFileSync(
   join(root, "xiongbao", "docker-compose.yml"),
   "utf8",
@@ -129,6 +133,14 @@ test("the images are the versions docker-compose.yml runs, each pinned to one ma
     expect([source, version]).toEqual([source, expect.any(String)]);
     // The tag here is the service's short name and compose's version.
     expect(tag).toBe(`${name.split("/")[1]}-${version}`);
+  }
+});
+
+test("the deployment manual's single-container recipe names the very manifests this workflow copies", () => {
+  for (const [source, digest, tag] of images) {
+    const name = source.replace(/^docker\.io\//, "");
+    const version = tag.slice(tag.indexOf("-") + 1);
+    expect(manual).toContain(`${name}:${version}@${digest}`);
   }
 });
 
