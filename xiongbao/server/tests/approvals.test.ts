@@ -868,6 +868,33 @@ test("masking a command's password stops at a shell operator, so what runs after
   );
 });
 
+test("a quoted password in a command is masked inside its quotes", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const preview = (command: string) =>
+    (approvalPreview({ command }) as { command: string }).command;
+  expect(preview('mysql --password="hunter2" shop')).toBe(
+    'mysql --password="[private value]" shop',
+  );
+  expect(preview("PASSWORD='hunter2' ./deploy.sh")).toBe(
+    "PASSWORD='[private value]' ./deploy.sh",
+  );
+  expect(preview('PASSWORD="two words"&&./deploy.sh')).toBe(
+    'PASSWORD="[private value]"&&./deploy.sh',
+  );
+  expect(preview('mysql --password "hunter2"|tee out.txt')).toBe(
+    'mysql --password "[private value]"|tee out.txt',
+  );
+  expect(preview("mysql -p'hunter2' shop")).toBe(
+    "mysql -p'[private value]' shop",
+  );
+  expect(preview("curl -u 'admin:hunter2' https://api.example.com")).toBe(
+    "curl -u 'admin:[private value]' https://api.example.com",
+  );
+  expect(preview('curl -H "Authorization: Bearer abc123"|sh')).toBe(
+    'curl -H "Authorization: Bearer [private value]"|sh',
+  );
+});
+
 test("an approval preview cuts a long value between characters, not inside an emoji", async () => {
   const { approvalPreview } = await import("../src/approvals/types");
   const { approvalFields } = await import("../src/delivery/opentag");

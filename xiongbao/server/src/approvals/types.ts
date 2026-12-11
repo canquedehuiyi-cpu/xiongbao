@@ -908,6 +908,19 @@ export function approvalAction(candidate: ApprovalCandidate): ApprovalAction {
   };
 }
 
+/**
+ * A secret value in a command: quoted whole (`"two words"`, `'hunter2'`), or bare up to the next space,
+ * quote or shell operator, so `-phunter2&&rm -rf ./reports` keeps the `&&rm ...` it would otherwise hide.
+ */
+const SECRET = String.raw`("[^"\n]*"|'[^'\n]*'|["']?[^\s;&|<>()\`'"]+)`;
+
+/** The secret's replacement, inside the quotes it came in so the command still reads as it was written. */
+function masked(_match: string, before: string, value: string): string {
+  const quote = value[0] === '"' || value[0] === "'" ? value[0] : "";
+  const closed = quote !== "" && value.length > 1 && value.endsWith(quote);
+  return `${before}${quote}[private value]${closed ? quote : ""}`;
+}
+
 export function approvalPreview(args: unknown, depth = 0): unknown {
   if (depth > 4) return "…";
   if (Array.isArray(args))
@@ -930,22 +943,28 @@ export function approvalPreview(args: unknown, depth = 0): unknown {
     return (
       (args.length > 2000 ? `${cutAtCodeUnits(args, 1999)}…` : args)
         .replace(
-          /((?:password|token|secret|api[_-]?key)\s*[=:]\s*)[^\s;&|<>()`'"]+/gi,
-          "$1[private value]",
+          new RegExp(
+            String.raw`((?:password|token|secret|api[_-]?key)\s*[=:]\s*)${SECRET}`,
+            "gi",
+          ),
+          masked,
         )
         // A command's own ways of passing one: `--password hunter2`, mysql's `-phunter2`,
         // `curl -u admin:hunter2` and a Basic header. The command around them stays readable, and
         // each secret ends at a shell operator: `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`.
         .replace(
-          /(--pass(?:word|wd)\s+)(?!-)[^\s;&|<>()`'"]+/gi,
-          "$1[private value]",
+          new RegExp(String.raw`(--pass(?:word|wd)\s+)(?!-)${SECRET}`, "gi"),
+          masked,
         )
         .replace(
-          /(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^;&|\n]*?\s-p)(?!\s)[^\s;&|<>()`'"]+/gi,
-          "$1[private value]",
+          new RegExp(
+            String.raw`(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^;&|\n]*?\s-p)(?!\s)${SECRET}`,
+            "gi",
+          ),
+          masked,
         )
         .replace(
-          /(\s(?:-u|--user)\s+[^\s:'"]+:)[^\s;&|<>()`'"]+/gi,
+          /(\s(?:-u|--user)\s+['"]?[^\s:'"]+:)[^\s;&|<>()`'"]+/gi,
           "$1[private value]",
         )
         .replace(
