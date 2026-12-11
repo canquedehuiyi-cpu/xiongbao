@@ -319,7 +319,7 @@ describe("AUT3: a Waker or an existing WakerFlow", () => {
           target: { kind: "waker", agentId: wakerB },
         }),
       ),
-    ).rejects.toThrow("找不到这位 Waker，或你无权使用它。");
+    ).rejects.toThrow("找不到这位员工，或你无权使用它。");
     await expect(
       as(tenantA, () =>
         store.create({
@@ -349,7 +349,7 @@ describe("AUT3: a Waker or an existing WakerFlow", () => {
       as(tenantA, () =>
         store.create({ name: "流程", target: { kind: "wakerflow", flowId } }),
       ),
-    ).rejects.toThrow("WakerFlow 自动执行尚未开放，暂时只能选择 Waker。");
+    ).rejects.toThrow("WakerFlow 自动执行尚未开放，暂时只能选择员工。");
     const created = await createFor(tenantA, wakerA);
     await expect(
       as(tenantA, () =>
