@@ -1159,4 +1159,34 @@ describe("转换模式边界保护", () => {
       json_schema: { name: "output", schema, strict: true },
     });
   });
+
+  test("Responses 流式转换始终强制开启 stream_options.include_usage=true 保障计量", async () => {
+    const t = setup(upstreamOf("zhipu", "glm-4.5"), () =>
+      streamFromStrings([
+        'data: {"id":"s-u","model":"glm-4.5","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+        'data: {"id":"s-u","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+    );
+    const r1 = await t.post("responses", {
+      input: "hi",
+      stream: true,
+      stream_options: {},
+    });
+    expect(r1.status).toBe(200);
+    await r1.text();
+    expect(t.seen[0]?.body.stream_options).toEqual({ include_usage: true });
+
+    const r2 = await t.post("responses", {
+      input: "hi",
+      stream: true,
+      stream_options: { include_usage: false, continuous_usage_stats: true },
+    });
+    expect(r2.status).toBe(200);
+    await r2.text();
+    expect(t.seen[1]?.body.stream_options).toEqual({
+      continuous_usage_stats: true,
+      include_usage: true,
+    });
+  });
 });

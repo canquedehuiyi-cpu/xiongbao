@@ -606,7 +606,7 @@ export function responsesToChatCompletions(
   if (body.stream === true) {
     out.stream = true;
     out.stream_options = isRecord(body.stream_options)
-      ? body.stream_options
+      ? { ...body.stream_options, include_usage: true }
       : { include_usage: true };
   }
 
