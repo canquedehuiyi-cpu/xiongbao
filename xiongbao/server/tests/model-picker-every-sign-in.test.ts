@@ -20,6 +20,7 @@ import {
   type ModelOAuthRecord,
   mountProviderOAuthProxy,
 } from "../src/provider-oauth";
+import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 
 const LISTINGS = `${import.meta.dir}/fixtures/model-listings/`;
 const listing = (name: string) => Bun.file(LISTINGS + name).json();
@@ -221,6 +222,7 @@ async function catalogueFor(
   const model = runtimeModelForEnvironment(PACKAGE_MODEL, environment);
   const lines: string[] = [];
   const catalogue = createModelCatalogue({
+    now: LISTINGS_CAPTURED_AT,
     model,
     apiKey: async () =>
       (model.provider === "anthropic"
@@ -268,8 +270,7 @@ describe("every sign-in the Desktop offers has a model to pick", () => {
   test("a ChatGPT plan: what the plan's harness lists", async () => {
     const { read, asked } = await catalogueFor({
       CHATGPT_AUTH_FILE: "/run/xiongbao/chatgpt-auth.json",
-      PICKED_HARNESS_IMAGE:
-        "ghcr.io/acme/xiongbao-agent-langgraph-agui:1.0.0",
+      PICKED_HARNESS_IMAGE: "ghcr.io/acme/xiongbao-agent-langgraph-agui:1.0.0",
       PICKED_HARNESS_URL: HARNESS,
       MANAGED_AGENT_TOKEN: MANAGED,
     });

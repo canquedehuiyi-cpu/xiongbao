@@ -20,6 +20,7 @@ import {
   createModelRoutes,
 } from "../src/model-catalogue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 import { afterAll, afterEach, test } from "./support/platform-frame";
 
 /*
@@ -85,6 +86,7 @@ function choices(
     defaultModel: "gpt-5.5",
   };
   const catalogue = createModelCatalogue({
+    now: LISTINGS_CAPTURED_AT,
     model,
     apiKey: async () => "synthetic-key",
     environment: {},
@@ -308,6 +310,7 @@ describe("who decides which models people may pick", () => {
   function routesFor(userId: string, allowed?: string[]) {
     const model = { provider: "openai" as const, defaultModel: "gpt-5.5" };
     const catalogue = createModelCatalogue({
+      now: LISTINGS_CAPTURED_AT,
       model,
       apiKey: async () => "synthetic-key",
       environment: {},
@@ -405,6 +408,7 @@ describe("who decides which models people may pick", () => {
       database,
       model: { provider: "openai", defaultModel: "gpt-5.5" },
       catalogue: createModelCatalogue({
+        now: LISTINGS_CAPTURED_AT,
         model: { provider: "openai", defaultModel: "gpt-5.5" },
         apiKey: async () => "synthetic-key",
         environment: {},
