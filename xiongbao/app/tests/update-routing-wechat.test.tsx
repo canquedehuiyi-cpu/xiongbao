@@ -130,6 +130,8 @@ test("路由是 all 时打开微信：请求里是含 wechat 的显式列表，�
     "sms",
     "wechat",
     "feishu",
+    "dingtalk",
+    "wecom",
   ]);
 });
 
@@ -157,7 +159,16 @@ test("开着微信、其它渠道全开时关掉微信：折回 all", async () =
     wechatAvailable: true,
     wechat: { status: "bound" },
     routing: {
-      progress: ["push", "slack", "teams", "sms", "wechat", "feishu"],
+      progress: [
+        "push",
+        "slack",
+        "teams",
+        "sms",
+        "wechat",
+        "feishu",
+        "dingtalk",
+        "wecom",
+      ],
       decision: "all",
       question: "all",
       attention: "all",

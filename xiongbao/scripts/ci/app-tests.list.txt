@@ -308,6 +308,7 @@ tests/devices-settings.test.tsx
 tests/dictation-draft.test.ts
 tests/dictation-session.test.ts
 tests/dictation-surface.test.tsx
+tests/dingtalk-wecom-binding.test.tsx
 tests/directory-read-fallback.test.ts
 tests/directory-state.test.ts
 tests/employee-detail-merged.test.tsx
