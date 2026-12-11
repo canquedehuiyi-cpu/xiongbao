@@ -335,3 +335,63 @@ test("管理员配置流程：普通成员不可见；管理员可接入、停�
     expect(requests).toContain("DELETE /api/delivery/feishu/admin"),
   );
 });
+
+test("事件回调模式支持显式清除已保存加密密钥，且清空全部验签项时拦截提交", async () => {
+  serving({
+    enabled: true,
+    adminConnection: {
+      id: "conn-wh",
+      appId: "cli_wh_001",
+      appName: "回调飞书",
+      receiveMode: "webhook",
+      status: "connected",
+      lastError: null,
+      lastConnectedAt: "2026-12-11T12:00:00Z",
+      hasEncryptKey: true,
+      hasVerificationToken: true,
+    },
+    bound: null,
+  });
+  queryClient.setQueryData(authKeys.currentUser(), {
+    id: "admin-1",
+    role: "admin",
+  });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <FeishuAdminSection />
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await view.findByRole("button", { name: "修改配置" }));
+  const dialog = await view.findByRole("dialog");
+
+  // 同时清除加密密钥和校验令牌：前端校验拦截，不发出 PUT
+  fireEvent.click(within(dialog).getByRole("button", { name: "清除加密密钥" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "清除校验令牌" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "校验并保存" }));
+  expect(
+    await within(dialog).findByText(/请至少填写加密密钥或校验令牌/),
+  ).toBeTruthy();
+  expect(
+    bodies.filter((entry) => entry.path === "/api/delivery/feishu/admin"),
+  ).toHaveLength(0);
+
+  // 撤销清除校验令牌、仅清除加密密钥：提交时必须显式带 encryptKey: "" 并省略 verificationToken
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "撤销清除校验令牌" }),
+  );
+  fireEvent.click(within(dialog).getByRole("button", { name: "校验并保存" }));
+  await waitFor(() =>
+    expect(
+      bodies.some((entry) => entry.path === "/api/delivery/feishu/admin"),
+    ).toBe(true),
+  );
+  const putBody = bodies.find(
+    (entry) => entry.path === "/api/delivery/feishu/admin",
+  )?.body as Record<string, unknown>;
+  expect(putBody).toEqual({
+    appId: "cli_wh_001",
+    receiveMode: "webhook",
+    encryptKey: "",
+  });
+});

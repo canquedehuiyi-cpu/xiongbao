@@ -467,8 +467,14 @@ function FeishuAdminConfigDialog({
     existing?.receiveMode ?? "ws",
   );
   const [encryptKey, setEncryptKey] = useState("");
+  const [clearEncryptKey, setClearEncryptKey] = useState(false);
   const [verificationToken, setVerificationToken] = useState("");
+  const [clearVerificationToken, setClearVerificationToken] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  const keepsEncrypt = Boolean(existing?.hasEncryptKey) && !clearEncryptKey;
+  const keepsVerify =
+    Boolean(existing?.hasVerificationToken) && !clearVerificationToken;
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -495,8 +501,8 @@ function FeishuAdminConfigDialog({
       receiveMode === "webhook" &&
       !trimmedEncrypt &&
       !trimmedVerify &&
-      !existing?.hasEncryptKey &&
-      !existing?.hasVerificationToken
+      !keepsEncrypt &&
+      !keepsVerify
     ) {
       setValidationError(
         "使用事件回调模式时，请至少填写加密密钥或校验令牌用于回调验签。",
@@ -509,8 +515,16 @@ function FeishuAdminConfigDialog({
         appId: trimmedAppId,
         ...(trimmedSecret ? { appSecret: trimmedSecret } : {}),
         receiveMode,
-        ...(trimmedEncrypt ? { encryptKey: trimmedEncrypt } : {}),
-        ...(trimmedVerify ? { verificationToken: trimmedVerify } : {}),
+        ...(trimmedEncrypt
+          ? { encryptKey: trimmedEncrypt }
+          : clearEncryptKey
+            ? { encryptKey: "" }
+            : {}),
+        ...(trimmedVerify
+          ? { verificationToken: trimmedVerify }
+          : clearVerificationToken
+            ? { verificationToken: "" }
+            : {}),
       },
       { onSuccess: () => onClose() },
     );
@@ -530,8 +544,12 @@ function FeishuAdminConfigDialog({
             保存时会先向飞书开放平台校验应用密钥与连接状态；所有密钥均加密保存，界面不会回显。
           </DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleSubmit}>
-          <DialogBody className="mt-4 flex flex-col gap-4 overflow-y-auto">
+        <DialogBody className="mt-4 overflow-y-auto">
+          <form
+            className="flex flex-col gap-4"
+            id="feishu-admin-config-form"
+            onSubmit={handleSubmit}
+          >
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="feishu-app-id">应用标识（App ID）</Label>
               <Input
@@ -597,36 +615,90 @@ function FeishuAdminConfigDialog({
                   </code>
                 </p>
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="feishu-encrypt-key">
-                    加密密钥（Encrypt Key
-                    {existing?.hasEncryptKey ? " · 已保存" : ""}）
-                  </Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="feishu-encrypt-key">
+                      加密密钥（Encrypt Key
+                      {keepsEncrypt
+                        ? " · 已保存"
+                        : clearEncryptKey
+                          ? " · 将清除"
+                          : ""}
+                      ）
+                    </Label>
+                    {existing?.hasEncryptKey ? (
+                      <Button
+                        onClick={() => {
+                          setClearEncryptKey((prev) => !prev);
+                          setEncryptKey("");
+                        }}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        {clearEncryptKey ? "撤销清除加密密钥" : "清除加密密钥"}
+                      </Button>
+                    ) : null}
+                  </div>
                   <Input
                     autoComplete="off"
+                    disabled={clearEncryptKey}
                     id="feishu-encrypt-key"
-                    onChange={(e) => setEncryptKey(e.target.value)}
+                    onChange={(e) => {
+                      setClearEncryptKey(false);
+                      setEncryptKey(e.target.value);
+                    }}
                     placeholder={
-                      existing?.hasEncryptKey
-                        ? "已加密保存，留空则沿用现有加密密钥"
-                        : "推荐填写，用于回调签名校验与消息体解密"
+                      clearEncryptKey
+                        ? "保存时将清除已保存的加密密钥"
+                        : existing?.hasEncryptKey
+                          ? "已加密保存，留空则沿用现有加密密钥"
+                          : "推荐填写，用于回调签名校验与消息体解密"
                     }
                     type="password"
                     value={encryptKey}
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="feishu-verify-token">
-                    校验令牌（Verification Token
-                    {existing?.hasVerificationToken ? " · 已保存" : ""}）
-                  </Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="feishu-verify-token">
+                      校验令牌（Verification Token
+                      {keepsVerify
+                        ? " · 已保存"
+                        : clearVerificationToken
+                          ? " · 将清除"
+                          : ""}
+                      ）
+                    </Label>
+                    {existing?.hasVerificationToken ? (
+                      <Button
+                        onClick={() => {
+                          setClearVerificationToken((prev) => !prev);
+                          setVerificationToken("");
+                        }}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        {clearVerificationToken
+                          ? "撤销清除校验令牌"
+                          : "清除校验令牌"}
+                      </Button>
+                    ) : null}
+                  </div>
                   <Input
                     autoComplete="off"
+                    disabled={clearVerificationToken}
                     id="feishu-verify-token"
-                    onChange={(e) => setVerificationToken(e.target.value)}
+                    onChange={(e) => {
+                      setClearVerificationToken(false);
+                      setVerificationToken(e.target.value);
+                    }}
                     placeholder={
-                      existing?.hasVerificationToken
-                        ? "已加密保存，留空则沿用现有校验令牌"
-                        : "可选，填写飞书事件订阅页的校验令牌"
+                      clearVerificationToken
+                        ? "保存时将清除已保存的校验令牌"
+                        : existing?.hasVerificationToken
+                          ? "已加密保存，留空则沿用现有校验令牌"
+                          : "可选，填写飞书事件订阅页的校验令牌"
                     }
                     type="password"
                     value={verificationToken}
@@ -655,16 +727,21 @@ function FeishuAdminConfigDialog({
                 {feishuError(save.error.message)}
               </p>
             ) : null}
-          </DialogBody>
-          <DialogFooter className="mt-4">
-            <Button onClick={onClose} size="sm" type="button" variant="outline">
-              取消
-            </Button>
-            <Button disabled={save.isPending} size="sm" type="submit">
-              {save.isPending ? "正在校验并保存…" : "校验并保存"}
-            </Button>
-          </DialogFooter>
-        </form>
+          </form>
+        </DialogBody>
+        <DialogFooter className="mt-4">
+          <Button onClick={onClose} size="sm" type="button" variant="outline">
+            取消
+          </Button>
+          <Button
+            disabled={save.isPending}
+            form="feishu-admin-config-form"
+            size="sm"
+            type="submit"
+          >
+            {save.isPending ? "正在校验并保存…" : "校验并保存"}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
