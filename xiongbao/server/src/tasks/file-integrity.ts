@@ -10,11 +10,29 @@ export const MAX_STRUCTURED_FILE_BYTES = 20 * 1024 * 1024;
 /** Upper bound for decompressing a single XML entry from an Office ZIP archive (zip-bomb guard). */
 const MAX_XML_ENTRY_BYTES = 10 * 1024 * 1024;
 
+/** Cumulative uncompressed byte budget across all XML parts inspected in one Office archive. */
+export const MAX_ARCHIVE_DECOMPRESS_BYTES = 20 * 1024 * 1024;
+
 /** Upper bound on central directory entries parsed in one archive. */
 const MAX_ZIP_ENTRIES = 10_000;
 
 /** Upper bound on worksheets or slides inspected per archive so huge decks stay fast. */
 const MAX_OOXML_PARTS_CHECKED = 100;
+
+/** XML 1.0 forbids C0 controls other than TAB/LF/CR and non-characters U+FFFE/U+FFFF. */
+function hasForbiddenXmlChar(xml: string): boolean {
+  for (let i = 0; i < xml.length; i += 1) {
+    const code = xml.charCodeAt(i);
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0xfffe ||
+      code === 0xffff
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
 
@@ -450,6 +468,7 @@ function parseZipDirectory(
 function readZipEntryBytes(
   bytes: Uint8Array,
   entry: ZipEntry,
+  maxBytes: number = MAX_XML_ENTRY_BYTES,
 ): { ok: true; data: Uint8Array } | { ok: false; detail: string } {
   if (entry.localHeaderOffset + 30 > bytes.byteLength) {
     return {
@@ -474,7 +493,7 @@ function readZipEntryBytes(
       detail: `OOXML 内部文件「${entry.name}」数据不完整（可能被截断）`,
     };
   }
-  if (entry.uncompressedSize > MAX_XML_ENTRY_BYTES) {
+  if (entry.uncompressedSize > maxBytes) {
     return {
       ok: false,
       detail: `OOXML 内部 XML「${entry.name}」解压体积异常过大`,
@@ -493,7 +512,7 @@ function readZipEntryBytes(
     raw = payload;
   } else if (entry.method === 8) {
     try {
-      raw = inflateRawSync(payload, { maxOutputLength: MAX_XML_ENTRY_BYTES });
+      raw = inflateRawSync(payload, { maxOutputLength: maxBytes });
     } catch {
       return {
         ok: false,
@@ -594,6 +613,7 @@ function isValidXmlText(xml: string, start: number, end: number): boolean {
  * without false positives on namespace prefixes, comments, CDATA, or attributes containing `>`.
  */
 export function isWellFormedXml(xml: string): boolean {
+  if (hasForbiddenXmlChar(xml)) return false;
   const stack: string[] = [];
   let sawRoot = false;
   let i = 0;
@@ -755,20 +775,45 @@ function findEntry(
   return undefined;
 }
 
+type ArchiveBudget = { remaining: number };
+
+type ReadXmlResult =
+  | { ok: true; xml: string }
+  | { ok: "budget_exceeded" }
+  | { ok: false; detail: string };
+
 function readXmlEntry(
   bytes: Uint8Array,
   entries: Map<string, ZipEntry>,
   name: string,
-): { ok: true; xml: string } | { ok: false; detail: string } {
+  budget: ArchiveBudget,
+): ReadXmlResult {
   const entry = findEntry(entries, name);
   if (!entry) {
     return { ok: false, detail: `OOXML 缺少必要部件「${name}」` };
   }
-  const raw = readZipEntryBytes(bytes, entry);
+  if (entry.uncompressedSize > MAX_XML_ENTRY_BYTES) {
+    return {
+      ok: false,
+      detail: `OOXML 内部 XML「${entry.name}」解压体积异常过大`,
+    };
+  }
+  if (entry.uncompressedSize > budget.remaining) {
+    return { ok: "budget_exceeded" };
+  }
+  const raw = readZipEntryBytes(
+    bytes,
+    entry,
+    Math.min(MAX_XML_ENTRY_BYTES, budget.remaining),
+  );
   if (!raw.ok) return raw;
+  budget.remaining -= raw.data.byteLength;
   const xml = decodeUtf8Strict(raw.data);
-  if (xml === null || xml.includes("\u0000")) {
-    return { ok: false, detail: `OOXML 部件「${name}」不是有效的 UTF-8 XML` };
+  if (xml === null || hasForbiddenXmlChar(xml)) {
+    return {
+      ok: false,
+      detail: `OOXML 部件「${name}」不是有效的 UTF-8 XML（含非法控制字符或编码错误）`,
+    };
   }
   if (!isWellFormedXml(xml)) {
     return { ok: false, detail: `OOXML 部件「${name}」XML 结构损坏或被截断` };
@@ -1043,13 +1088,21 @@ function validateOoxml(
   const zip = parseZipDirectory(bytes);
   if (!zip.ok) return zip;
   const { entries } = zip;
+  const budget: ArchiveBudget = { remaining: MAX_ARCHIVE_DECOMPRESS_BYTES };
 
-  const contentTypes = readXmlEntry(bytes, entries, "[Content_Types].xml");
-  if (!contentTypes.ok) return contentTypes;
+  const contentTypes = readXmlEntry(
+    bytes,
+    entries,
+    "[Content_Types].xml",
+    budget,
+  );
+  if (contentTypes.ok === false) return contentTypes;
+  if (contentTypes.ok === "budget_exceeded") return { ok: true };
 
   if (format === "xlsx") {
-    const workbook = readXmlEntry(bytes, entries, "xl/workbook.xml");
-    if (!workbook.ok) return workbook;
+    const workbook = readXmlEntry(bytes, entries, "xl/workbook.xml", budget);
+    if (workbook.ok === false) return workbook;
+    if (workbook.ok === "budget_exceeded") return { ok: true };
     if (!/<(?:[A-Za-z_][\w.-]*:)?sheet\b/.test(workbook.xml)) {
       return { ok: false, detail: "XLSX 工作簿中没有定义任何工作表" };
     }
@@ -1064,28 +1117,36 @@ function validateOoxml(
       };
     }
 
+    let truncated = sheetNames.length > MAX_OOXML_PARTS_CHECKED;
     let sharedStrings: string[] | null = null;
     if (findEntry(entries, "xl/sharedStrings.xml")) {
-      const ss = readXmlEntry(bytes, entries, "xl/sharedStrings.xml");
-      if (!ss.ok) return ss;
-      sharedStrings = parseSharedStrings(ss.xml);
-      if (
-        ss.xml.includes("\uFFFD") ||
-        sharedStrings.some((item) => item.includes("\uFFFD"))
-      ) {
-        return {
-          ok: false,
-          detail:
-            "XLSX 共享字符串表包含乱码替换字符（U+FFFD），请按 UTF-8 重新生成",
-        };
+      const ss = readXmlEntry(bytes, entries, "xl/sharedStrings.xml", budget);
+      if (ss.ok === false) return ss;
+      if (ss.ok === "budget_exceeded") {
+        truncated = true;
+      } else {
+        sharedStrings = parseSharedStrings(ss.xml);
+        if (
+          ss.xml.includes("\uFFFD") ||
+          sharedStrings.some((item) => item.includes("\uFFFD"))
+        ) {
+          return {
+            ok: false,
+            detail:
+              "XLSX 共享字符串表包含乱码替换字符（U+FFFD），请按 UTF-8 重新生成",
+          };
+        }
       }
     }
 
-    const truncated = sheetNames.length > MAX_OOXML_PARTS_CHECKED;
     let anyCellData = false;
     for (const sheetName of sheetNames.slice(0, MAX_OOXML_PARTS_CHECKED)) {
-      const sheet = readXmlEntry(bytes, entries, sheetName);
-      if (!sheet.ok) return sheet;
+      const sheet = readXmlEntry(bytes, entries, sheetName, budget);
+      if (sheet.ok === false) return sheet;
+      if (sheet.ok === "budget_exceeded") {
+        truncated = true;
+        break;
+      }
       if (
         sheet.xml.includes("\uFFFD") ||
         /&#(?:0*65533|[xX]0*[fF]{3}[dD]);/.test(sheet.xml)
@@ -1110,8 +1171,9 @@ function validateOoxml(
   }
 
   if (format === "docx") {
-    const doc = readXmlEntry(bytes, entries, "word/document.xml");
-    if (!doc.ok) return doc;
+    const doc = readXmlEntry(bytes, entries, "word/document.xml", budget);
+    if (doc.ok === false) return doc;
+    if (doc.ok === "budget_exceeded") return { ok: true };
     if (!/<(?:[A-Za-z_][\w.-]*:)?body\b/.test(doc.xml)) {
       return {
         ok: false,
@@ -1138,8 +1200,9 @@ function validateOoxml(
   }
 
   // pptx
-  const pres = readXmlEntry(bytes, entries, "ppt/presentation.xml");
-  if (!pres.ok) return pres;
+  const pres = readXmlEntry(bytes, entries, "ppt/presentation.xml", budget);
+  if (pres.ok === false) return pres;
+  if (pres.ok === "budget_exceeded") return { ok: true };
   const slideNames = [...entries.keys()]
     .filter((name) => /^ppt\/slides\/[^/]+\.xml$/i.test(name))
     .sort(compareNaturalPaths);
@@ -1147,11 +1210,15 @@ function validateOoxml(
     return { ok: false, detail: "PPTX 演示文稿没有包含任何幻灯片" };
   }
 
-  const truncated = slideNames.length > MAX_OOXML_PARTS_CHECKED;
+  let truncated = slideNames.length > MAX_OOXML_PARTS_CHECKED;
   let anySlideContent = false;
   for (const slideName of slideNames.slice(0, MAX_OOXML_PARTS_CHECKED)) {
-    const slide = readXmlEntry(bytes, entries, slideName);
-    if (!slide.ok) return slide;
+    const slide = readXmlEntry(bytes, entries, slideName, budget);
+    if (slide.ok === false) return slide;
+    if (slide.ok === "budget_exceeded") {
+      truncated = true;
+      break;
+    }
     const texts = extractTagTexts(slide.xml, "t");
     if (texts.some((t) => t.includes("\uFFFD"))) {
       return {

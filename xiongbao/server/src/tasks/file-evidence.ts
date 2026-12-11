@@ -173,9 +173,12 @@ export async function verifyWorkspaceFiles(input: {
       if (
         answer.kind === "file" &&
         input.reader &&
-        structuredFileFormatOf(path) !== null &&
-        answer.bytes <= MAX_STRUCTURED_FILE_BYTES
+        structuredFileFormatOf(path) !== null
       ) {
+        if (answer.bytes > MAX_STRUCTURED_FILE_BYTES) {
+          results[index] = { kind: "unverified" };
+          continue;
+        }
         let content: Uint8Array | null;
         try {
           content = await input.reader({
@@ -196,22 +199,24 @@ export async function verifyWorkspaceFiles(input: {
           results[index] = { kind: "unverified" };
           continue;
         }
-        if (content !== null) {
-          if (content.byteLength === 0) {
-            results[index] = {
-              kind: "failure",
-              failure: { path, reason: "empty" },
-            };
-            continue;
-          }
-          const verdict = validateStructuredFile(path, content);
-          if (!verdict.ok) {
-            results[index] = {
-              kind: "failure",
-              failure: { path, reason: "invalid", detail: verdict.detail },
-            };
-            continue;
-          }
+        if (content === null) {
+          results[index] = { kind: "unverified" };
+          continue;
+        }
+        if (content.byteLength === 0) {
+          results[index] = {
+            kind: "failure",
+            failure: { path, reason: "empty" },
+          };
+          continue;
+        }
+        const verdict = validateStructuredFile(path, content);
+        if (!verdict.ok) {
+          results[index] = {
+            kind: "failure",
+            failure: { path, reason: "invalid", detail: verdict.detail },
+          };
+          continue;
         }
       }
 

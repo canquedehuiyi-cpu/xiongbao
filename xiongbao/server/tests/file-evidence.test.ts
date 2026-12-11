@@ -149,7 +149,7 @@ describe("verifyWorkspaceFiles", () => {
     expect(peak).toBe(4);
   });
 
-  test("validates structured files with reader and skips non-structured or oversized files", async () => {
+  test("validates structured files with reader, skips non-structured, and marks oversized or unreadable structured files unverified", async () => {
     const readPaths: string[] = [];
     const probe: FileProbe = async ({ path }) =>
       path === "huge.csv"
@@ -164,12 +164,16 @@ describe("verifyWorkspaceFiles", () => {
 
     const result = await verifyWorkspaceFiles({
       ...base,
-      paths: ["notes.md", "huge.csv", "good.csv", "bad.json"],
+      paths: ["notes.md", "huge.csv", "unreadable.csv", "good.csv", "bad.json"],
       probe,
       reader,
     });
-    expect(readPaths.sort()).toEqual(["bad.json", "good.csv"]);
-    expect(result.unverified).toEqual([]);
+    expect(readPaths.sort()).toEqual([
+      "bad.json",
+      "good.csv",
+      "unreadable.csv",
+    ]);
+    expect(result.unverified).toEqual(["huge.csv", "unreadable.csv"]);
     expect(result.failures).toEqual([
       {
         path: "bad.json",
@@ -478,6 +482,36 @@ describe("validateStructuredFile", () => {
     expect(
       validateStructuredFile("entity-fffd.xlsx", entityReplacementXlsx).ok,
     ).toBe(false);
+
+    const forbiddenCtrlDocx = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "word/document.xml":
+        '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Hello\u0001World</w:t></w:r></w:p></w:body></w:document>',
+    });
+    expect(validateStructuredFile("ctrl-char.docx", forbiddenCtrlDocx).ok).toBe(
+      false,
+    );
+    expect(isWellFormedXml("<root>\u000B</root>")).toBe(false);
+    expect(isWellFormedXml("<root>\uFFFE</root>")).toBe(false);
+  });
+
+  test("XLSX enforces cumulative decompression budget across many highly compressible worksheets", () => {
+    const bigText = "A".repeat(4 * 1024 * 1024);
+    const sheetXml = `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${bigText}</t></is></c></row></sheetData></worksheet>`;
+    const entries: Record<string, string> = {
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+    };
+    for (let i = 1; i <= 50; i += 1) {
+      entries[`xl/worksheets/sheet${i}.xml`] = sheetXml;
+    }
+    const zip = buildZip(entries);
+    const started = performance.now();
+    const res = validateStructuredFile("compressible.xlsx", zip);
+    const elapsedMs = performance.now() - started;
+    expect(res).toEqual({ ok: true });
+    expect(elapsedMs).toBeLessThan(1000);
   });
 
   test("XLSX scans 30,000 self-closing formatted empty cells in linear time", () => {
