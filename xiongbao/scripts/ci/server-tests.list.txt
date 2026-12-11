@@ -923,6 +923,8 @@ tests/thread-routes.test.ts
 tests/thread-status.test.ts
 tests/thread-viewers.test.ts
 tests/three-tenant-demo.integration.test.ts
+tests/token-budget.integration.test.ts
+tests/token-budget.test.ts
 tests/tool-calls-come-back.integration.test.ts
 tests/tool-chooser-sign-in.test.ts
 tests/tool-images.test.ts

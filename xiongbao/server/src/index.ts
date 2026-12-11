@@ -535,6 +535,7 @@ import { createProjectStore } from "./projects/store";
 import { createProviderOAuthProxy } from "./provider-oauth";
 import { createQuotaService, QuotaExceeded } from "./quota/limits";
 import { createQuotaRoutes } from "./quota/routes";
+import { createTokenBudgetService } from "./quota/token-budget";
 import {
   abandonedWorkPhases,
   RECOVERY_PURGE_AFTER_MS,
@@ -1036,15 +1037,20 @@ await startupLifecycle.run(async (startup) => {
    */
   const mediaConfig = readMediaConfig(process.env, modelOutbound);
   const mediaStore = createMediaStore(database);
-  const tokenCallSink = databaseTokenCallSink(database);
+  const tokenBudget = createTokenBudgetService(database);
+  const tokenCallSink = tokenBudget.wrapSink(databaseTokenCallSink(database));
   const resolveNamedAgentModel = createNamedAgentModelResolver(
     database,
     credentialStore,
     config.keyEncryptionKey,
     tokenCallSink,
-    { outbound: modelOutbound },
+    { outbound: modelOutbound, budget: tokenBudget.gate },
   );
-  const resolveAgentModel = modelOf(resolveNamedAgentModel, tokenCallSink);
+  const resolveAgentModel = modelOf(
+    resolveNamedAgentModel,
+    tokenCallSink,
+    tokenBudget.gate,
+  );
   /*
    * 外部员工（Codex、Claude Code）的模型请求走这里：服务器用这位员工在熊宝配的模型和凭据转发，计量写进
    * `model_token_calls`，设备只拿一个短期令牌，拿不到真实的 key。`acp.open` 带上令牌和代理地址。
@@ -1070,6 +1076,7 @@ await startupLifecycle.run(async (startup) => {
     encryptionKey: config.keyEncryptionKey,
     sink: tokenCallSink,
     quota,
+    budget: tokenBudget,
     outbound: modelOutbound,
     config: agentModelConfig,
     computerBaseUrl: agentModelComputerUrl,
@@ -6724,6 +6731,7 @@ await startupLifecycle.run(async (startup) => {
       config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
+      tokenBudget,
     ),
   );
 

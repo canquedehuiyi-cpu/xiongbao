@@ -530,6 +530,10 @@ export const auditEventTypes = [
    * only record of who granted a tier and from what; written in the same transaction as the move.
    */
   "plan.changed",
+  /* 租户 Token/费用预算与模型参考单价的变更及运行期熔断记录（路线图 T-08）。 */
+  "token_budget.updated",
+  "token_budget.exceeded",
+  "model_pricing.updated",
   /*
    * An administrator took the trail out as a file. The trail is evidence, so who copied how much of
    * it, under which filter, belongs on it too.

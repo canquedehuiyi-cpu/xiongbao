@@ -8,6 +8,7 @@ import {
 import type { ModelTokenCallSink } from "../../models/token-metering";
 import type { OutboundPolicy } from "../../net/outbound-guard";
 import type { QuotaService } from "../../quota/limits";
+import type { TokenBudgetService } from "../../quota/token-budget";
 import { runAsTenant } from "../../tenant/context";
 import { loadDeviceAcpEmployee } from "../runtime-agents";
 import {
@@ -49,6 +50,8 @@ export function createAgentModelService(options: {
   encryptionKey: string;
   sink: ModelTokenCallSink;
   quota?: Pick<QuotaService, "planFor" | "usageFor">;
+  /** 可选 Token/费用预算服务（路线图 T-08）：触顶后在代理转发前直接返回 429。 */
+  budget?: Pick<TokenBudgetService, "checkCall">;
   outbound: OutboundPolicy;
   config: AgentModelProxyConfig;
   /** The proxy's address as a cloud computer reaches it (`readAgentModelComputerUrl`). */
@@ -75,6 +78,28 @@ export function createAgentModelService(options: {
     },
   );
   const quota = options.quota;
+  const budget = options.budget;
+  const quotaGate =
+    quota || budget
+      ? async (
+          tenantId: string,
+          claims: { agentId: string; threadId: string },
+        ): Promise<string | null> => {
+          if (quota) {
+            const allowance = await overMonthlyAllowance(quota, tenantId);
+            if (allowance) return allowance;
+          }
+          if (budget) {
+            const decision = await budget.checkCall({
+              tenantId,
+              agentId: claims.agentId,
+              threadId: claims.threadId,
+            });
+            if (decision.action === "block") return decision.refusal.message;
+          }
+          return null;
+        }
+      : undefined;
   const proxy = createAgentModelProxy({
     tokens,
     // Asked in the tenant's own frame (the proxy opens it): a deleted employee, one that is not an
@@ -84,9 +109,7 @@ export function createAgentModelService(options: {
       return employee?.ownerUserId === claims.tenantId;
     },
     resolveUpstream: (claims) => resolve(claims.agentId),
-    ...(quota
-      ? { quota: (tenantId: string) => overMonthlyAllowance(quota, tenantId) }
-      : {}),
+    ...(quotaGate ? { quota: quotaGate } : {}),
     sink: options.sink,
     outbound: options.outbound,
     ...(config.perMinute ? { perMinute: config.perMinute } : {}),

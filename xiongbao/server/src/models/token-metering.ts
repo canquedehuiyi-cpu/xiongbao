@@ -51,6 +51,29 @@ export type ModelTokenCallRow = typeof modelTokenCalls.$inferInsert;
 export type ModelTokenCallSink = (row: ModelTokenCallRow) => Promise<void>;
 export type MeteringOutcome = "completed" | "stopped" | "unknown";
 
+export type TokenBudgetDecision =
+  | { action: "allow" }
+  | {
+      action: "warn";
+      scope: "run" | "day" | "month";
+      dimension: "tokens" | "cost";
+      used: number;
+      limit: number;
+      percent: number;
+      message: string;
+    }
+  | { action: "block"; refusal: Error };
+
+/** 模型调用前的预算闸门（路线图 T-08）：返回 `block` 时直接中止调用，返回 `warn` 时在 prompt 尾部追加一次提醒。 */
+export type TokenBudgetGate = {
+  beforeCall: (request: {
+    tenantId: string;
+    agentId: string;
+    runId?: string;
+    threadId?: string;
+  }) => Promise<TokenBudgetDecision>;
+};
+
 /** Stands in for a run id or thread id when a call is made outside any run. */
 export const UNSCOPED = "unscoped";
 
@@ -263,6 +286,25 @@ function isMeterable(model: unknown): model is MeterableModel {
 }
 
 /**
+ * 在不改动调用方原数组与前序 KV-Cache 前缀的前提下，把一次性预算收尾提醒追加到 `prompt` 尾部。
+ */
+export function appendBudgetNotice(
+  options: CallOptions,
+  message: string,
+): CallOptions {
+  if (typeof options !== "object" || options === null) return options;
+  const record = options as Record<string, unknown>;
+  if (!Array.isArray(record.prompt)) return options;
+  return {
+    ...record,
+    prompt: [
+      ...record.prompt,
+      { role: "user", content: [{ type: "text", text: message }] },
+    ],
+  };
+}
+
+/**
  * The same model, with every `doGenerate`/`doStream` it serves metered. A Proxy rather than a copy so
  * the provider's own class (and its private state) keeps answering everything else.
  */
@@ -270,6 +312,7 @@ export function meteredLanguageModel(
   model: LanguageModel,
   binding: MeteredBinding,
   sink: ModelTokenCallSink,
+  budget?: TokenBudgetGate,
 ): LanguageModel {
   if (!isMeterable(model)) return model;
   const target = model;
@@ -277,6 +320,22 @@ export function meteredLanguageModel(
     typeof target.provider === "string" ? target.provider : binding.provider;
   const sdkModelId =
     typeof target.modelId === "string" ? target.modelId : binding.modelName;
+
+  const prepareCall = async (options: CallOptions): Promise<CallOptions> => {
+    if (!budget) return options;
+    const scope = currentModelRun();
+    const decision = await budget.beforeCall({
+      tenantId: binding.tenantId,
+      agentId: binding.agentId,
+      ...(scope?.runId ? { runId: scope.runId } : {}),
+      ...(scope?.threadId ? { threadId: scope.threadId } : {}),
+    });
+    if (decision.action === "block") throw decision.refusal;
+    if (decision.action === "warn") {
+      return appendBudgetNotice(options, decision.message);
+    }
+    return options;
+  };
 
   const begin = () => {
     const callId = randomUUID();
@@ -317,10 +376,11 @@ export function meteredLanguageModel(
   };
 
   const doGenerate = async (options: CallOptions) => {
+    const effective = await prepareCall(options);
     const settle = begin();
     let result: Record<string, unknown>;
     try {
-      result = await target.doGenerate(options);
+      result = await target.doGenerate(effective);
     } catch (error) {
       settle("unknown");
       throw error;
@@ -335,13 +395,14 @@ export function meteredLanguageModel(
   };
 
   const doStream = async (options: CallOptions) => {
+    const effective = await prepareCall(options);
     const settle = begin();
     let result: { stream: ReadableStream<StreamPart> } & Record<
       string,
       unknown
     >;
     try {
-      result = await target.doStream(options);
+      result = await target.doStream(effective);
     } catch (error) {
       settle("unknown");
       throw error;

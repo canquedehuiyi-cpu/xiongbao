@@ -115,6 +115,43 @@ export class QuotaExceeded extends Error {
  */
 export const QUOTA_RUN_ERROR_CODE = "quota_exceeded";
 
+export type TokenBudgetScope = "run" | "day" | "month";
+export type TokenBudgetDimension = "tokens" | "cost";
+
+/**
+ * 预算硬熔断在对话事件流上使用的稳定错误码（路线图 T-08），与套餐额度 `quota_exceeded` 区分，
+ * 便于前端和审计准确展示是单次/按日/按月的 Token 或估算费用触顶。
+ */
+export const TOKEN_BUDGET_RUN_ERROR_CODE = "token_budget_exceeded";
+
+export class TokenBudgetExceeded extends Error {
+  readonly code = TOKEN_BUDGET_RUN_ERROR_CODE;
+
+  constructor(
+    readonly scope: TokenBudgetScope,
+    readonly dimension: TokenBudgetDimension,
+    readonly used: number,
+    readonly limit: number,
+    readonly period: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "TokenBudgetExceeded";
+  }
+
+  get body() {
+    return {
+      error: this.message,
+      code: this.code,
+      scope: this.scope,
+      dimension: this.dimension,
+      used: this.used,
+      limit: this.limit,
+      period: this.period,
+    };
+  }
+}
+
 /** One refused turn as the `RUN_ERROR` that says so: message, stable code, and the 402 body. */
 export function quotaRunError(refusal: QuotaExceeded): BaseEvent {
   return {
@@ -125,16 +162,43 @@ export function quotaRunError(refusal: QuotaExceeded): BaseEvent {
   } as BaseEvent;
 }
 
+/** 将预算硬熔断转为流式 `RUN_ERROR` 事件，避免对话静默中断。 */
+export function tokenBudgetRunError(refusal: TokenBudgetExceeded): BaseEvent {
+  return {
+    type: EventType.RUN_ERROR,
+    message: refusal.message,
+    code: TOKEN_BUDGET_RUN_ERROR_CODE,
+    rawEvent: refusal.body,
+  } as BaseEvent;
+}
+
+/** 沿 `cause` / `lastError` 链查找被 `BuiltInAgent` 或重试封装包裹的 `TokenBudgetExceeded`。 */
+export function findTokenBudgetExceeded(
+  value: unknown,
+  seen: Set<unknown> = new Set(),
+  depth = 0,
+): TokenBudgetExceeded | null {
+  if (depth > 8 || !(value instanceof Error) || seen.has(value)) return null;
+  if (value instanceof TokenBudgetExceeded) return value;
+  seen.add(value);
+  const wrapped = value as Error & { cause?: unknown; lastError?: unknown };
+  return (
+    findTokenBudgetExceeded(wrapped.cause, seen, depth + 1) ??
+    findTokenBudgetExceeded(wrapped.lastError, seen, depth + 1)
+  );
+}
+
 /** A quota refusal on a turn's stream becomes a `RUN_ERROR` and a normal close; anything else passes. */
 export function quotaRefusalAsRunError(
   stream: Observable<BaseEvent>,
 ): Observable<BaseEvent> {
   return stream.pipe(
-    catchError((error: unknown) =>
-      error instanceof QuotaExceeded
-        ? of(quotaRunError(error))
-        : throwError(() => error),
-    ),
+    catchError((error: unknown) => {
+      if (error instanceof QuotaExceeded) return of(quotaRunError(error));
+      const budgetRefusal = findTokenBudgetExceeded(error);
+      if (budgetRefusal) return of(tokenBudgetRunError(budgetRefusal));
+      return throwError(() => error);
+    }),
   );
 }
 
