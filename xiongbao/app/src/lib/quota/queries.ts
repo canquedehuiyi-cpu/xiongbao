@@ -309,6 +309,11 @@ export function microUsdToInputString(microUsd: number): string {
   return frac ? `${whole}.${frac}` : String(whole);
 }
 
+/** 精确展示已配置的美元单价或预算上限（保留最多 6 位小数，不四舍五入）。 */
+export function formatExactMicroUsd(microUsd: number): string {
+  return `$${microUsdToInputString(microUsd)}`;
+}
+
 /** 诚实格式化 micro-USD 估算金额：null 保持「未知」，绝不假报 $0.00。 */
 export function formatMicroUsd(microUsd: number | null): string {
   if (microUsd === null) return "未知";

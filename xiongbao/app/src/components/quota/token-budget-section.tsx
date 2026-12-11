@@ -15,6 +15,7 @@ import {
   type CostSummaryTotals,
   costSummaryQueryOptions,
   formatCacheHitRate,
+  formatExactMicroUsd,
   formatMicroUsd,
   microUsdToInputString,
   parseNonNegativeIntInput,
@@ -120,7 +121,7 @@ function formatLimitTokens(value: number): string {
 }
 
 function formatLimitUsd(microUsd: number): string {
-  return microUsd === 0 ? "不限" : formatMicroUsd(microUsd);
+  return microUsd === 0 ? "不限" : formatExactMicroUsd(microUsd);
 }
 
 function RankingCard({
@@ -199,8 +200,10 @@ export function TokenBudgetSection({ isAdmin }: { isAdmin: boolean }) {
   const [pricingError, setPricingError] = useState<string | null>(null);
   const [pricingSaved, setPricingSaved] = useState<string | null>(null);
 
-  const currentBudget = budgetQuery.data?.budget;
-  const pricingRows = budgetQuery.data?.pricing ?? [];
+  const currentBudget = budgetQuery.data?.budget ?? null;
+  const pricingRows = Array.isArray(budgetQuery.data?.pricing)
+    ? budgetQuery.data.pricing
+    : [];
   const formValues =
     budgetDraft ?? (currentBudget ? toBudgetDraft(currentBudget) : null);
 
@@ -275,7 +278,7 @@ export function TokenBudgetSection({ isAdmin }: { isAdmin: boolean }) {
     const provider = pricingDraft.provider.trim().toLowerCase();
     const modelName = pricingDraft.modelName.trim();
     if (!provider || !modelName) {
-      setPricingError("请填写模型提供方与模型名。");
+      setPricingError("请填写模型厂商与模型名。");
       return;
     }
     const inputMicroUsdPerMtok = parseUsdToMicroUsd(pricingDraft.inputUsd);
@@ -312,7 +315,11 @@ export function TokenBudgetSection({ isAdmin }: { isAdmin: boolean }) {
     );
   };
 
-  const summary = summaryQuery.data;
+  const rawSummary = summaryQuery.data;
+  const summary = rawSummary?.totals ? rawSummary : null;
+  const byAgent = Array.isArray(summary?.byAgent) ? summary.byAgent : [];
+  const byThread = Array.isArray(summary?.byThread) ? summary.byThread : [];
+  const byModel = Array.isArray(summary?.byModel) ? summary.byModel : [];
   const tokenCard = summary ? formatTokenTotal(summary.totals) : null;
   const costCard = summary ? formatCostCard(summary.totals) : null;
   const deletingKey =
@@ -412,17 +419,17 @@ export function TokenBudgetSection({ isAdmin }: { isAdmin: boolean }) {
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <RankingCard
                 emptyText="该周期内暂无员工调用记录。"
-                entries={summary.byAgent}
+                entries={byAgent}
                 title="按员工排行 Top 10"
               />
               <RankingCard
                 emptyText="该周期内暂无会话调用记录。"
-                entries={summary.byThread}
+                entries={byThread}
                 title="按会话排行 Top 10"
               />
             </div>
 
-            {summary.byModel.length > 0 ? (
+            {byModel.length > 0 ? (
               <div className={cn("overflow-x-auto p-4", PANEL)}>
                 <h3 className="font-semibold text-[14px]">按模型明细</h3>
                 <table className="mt-3 w-full border-collapse text-left text-[12px]">
@@ -442,7 +449,7 @@ export function TokenBudgetSection({ isAdmin }: { isAdmin: boolean }) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border tabular-nums">
-                    {summary.byModel.map((row) => (
+                    {byModel.map((row) => (
                       <tr key={`${row.provider}/${row.modelName}`}>
                         <td className="py-2 pr-3 font-medium">
                           {row.provider}/{row.modelName}
@@ -720,13 +727,15 @@ export function TokenBudgetSection({ isAdmin }: { isAdmin: boolean }) {
                               {row.provider}/{row.modelName}
                             </td>
                             <td className="px-3 py-2 text-right">
-                              {formatMicroUsd(row.inputMicroUsdPerMtok)}
+                              {formatExactMicroUsd(row.inputMicroUsdPerMtok)}
                             </td>
                             <td className="px-3 py-2 text-right">
-                              {formatMicroUsd(row.cachedInputMicroUsdPerMtok)}
+                              {formatExactMicroUsd(
+                                row.cachedInputMicroUsdPerMtok,
+                              )}
                             </td>
                             <td className="px-3 py-2 text-right">
-                              {formatMicroUsd(row.outputMicroUsdPerMtok)}
+                              {formatExactMicroUsd(row.outputMicroUsdPerMtok)}
                             </td>
                             {isAdmin ? (
                               <td className="py-2 pl-3 text-right">

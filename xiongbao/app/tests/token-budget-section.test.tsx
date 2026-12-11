@@ -14,6 +14,7 @@ import { TokenBudgetSection } from "@/components/quota/token-budget-section";
 import {
   type CostSummary,
   formatCacheHitRate,
+  formatExactMicroUsd,
   formatMicroUsd,
   microUsdToInputString,
   parseNonNegativeIntInput,
@@ -167,6 +168,8 @@ describe("micro-USD decimal helpers", () => {
     expect(microUsdToInputString(0)).toBe("0");
     expect(microUsdToInputString(280_000)).toBe("0.28");
     expect(microUsdToInputString(1_500_000)).toBe("1.5");
+    expect(formatExactMicroUsd(28_000)).toBe("$0.028");
+    expect(formatExactMicroUsd(1)).toBe("$0.000001");
     expect(formatMicroUsd(null)).toBe("未知");
     expect(formatMicroUsd(0)).toBe("$0.00");
     expect(formatMicroUsd(149_800)).toBe("$0.15");
@@ -206,6 +209,10 @@ describe("TokenBudgetSection", () => {
     expect(view.getByText("1,200,000")).toBeTruthy();
     expect(view.getAllByText("$0.15").length).toBeGreaterThan(0);
     expect(view.getByText("$0.21")).toBeTruthy();
+    expect(view.getByText("$0.28")).toBeTruthy();
+    expect(view.getByText("$0.028")).toBeTruthy();
+    expect(view.getByText("$0.42")).toBeTruthy();
+    expect(view.getByText("$1.5")).toBeTruthy();
     expect(view.getByText(/已计价 3 次，另有 1 次未计价/)).toBeTruthy();
     expect(view.getByText("财务分析师")).toBeTruthy();
     expect(view.getByText("12月订单对账")).toBeTruthy();
