@@ -19,6 +19,7 @@ import {
   registeredAgentFromRow,
 } from "../src/copilot";
 import { createModelCatalogue } from "../src/model-catalogue";
+import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 
 /*
  * A Bot is told the framework it runs on by what runs it, whatever its subtitle says.
@@ -45,6 +46,7 @@ const model = (label: string) => `The AI model you are running on is ${label}.`;
 
 function catalogueFor(runtime: RuntimeModel) {
   return createModelCatalogue({
+    now: LISTINGS_CAPTURED_AT,
     model: runtime,
     apiKey: async () => "synthetic-key",
     environment: {},

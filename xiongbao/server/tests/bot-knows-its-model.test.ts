@@ -20,6 +20,7 @@ import {
 } from "../src/copilot";
 import { createModelCatalogue } from "../src/model-catalogue";
 import { loadTenantPackage } from "../src/tenant-package";
+import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 
 /*
  * A Bot knows the model it answers on, by the name the composer's model picker shows.
@@ -49,6 +50,7 @@ function catalogueFor(
   environment: Record<string, string | undefined> = {},
 ) {
   return createModelCatalogue({
+    now: LISTINGS_CAPTURED_AT,
     model,
     apiKey: async () => "synthetic-key",
     environment,
