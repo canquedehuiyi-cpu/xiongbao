@@ -211,31 +211,36 @@ export class HeadlessToolsMiddleware extends Middleware {
           if (segment === this.maxSegments)
             throw new Error(SEGMENT_LIMIT_MESSAGE);
           const results = new Map<string, string>();
+          const finishedAt = new Map<string, number>();
           const run = async (call: ToolCall, seen: Message[]) => {
-            const tool = tools.get(call.function.name);
-            if (!tool)
-              throw new Error(
-                `The tool ${call.function.name} is unavailable for this headless turn.`,
-              );
-            const args: unknown = JSON.parse(call.function.arguments || "{}");
-            const continuation = {
-              runId: request.runId,
-              threadId: request.threadId,
-              toolCallId: call.id,
-              toolName: call.function.name,
-              args,
-              messages: seen,
-              state,
-              context: request.context,
-              forwardedProps: request.forwardedProps,
-              initiator: this.initiator,
-            };
-            return withApprovalContext(continuation, () =>
-              tool.execute(args, {
+            try {
+              const tool = tools.get(call.function.name);
+              if (!tool)
+                throw new Error(
+                  `The tool ${call.function.name} is unavailable for this headless turn.`,
+                );
+              const args: unknown = JSON.parse(call.function.arguments || "{}");
+              const continuation = {
+                runId: request.runId,
+                threadId: request.threadId,
                 toolCallId: call.id,
-                signal: controller.signal,
-              }),
-            );
+                toolName: call.function.name,
+                args,
+                messages: seen,
+                state,
+                context: request.context,
+                forwardedProps: request.forwardedProps,
+                initiator: this.initiator,
+              };
+              return await withApprovalContext(continuation, () =>
+                tool.execute(args, {
+                  toolCallId: call.id,
+                  signal: controller.signal,
+                }),
+              );
+            } finally {
+              finishedAt.set(call.id, Date.now());
+            }
           };
           /*
            * A tool that may run beside the others is started now, with them all, and its result is
@@ -327,6 +332,7 @@ export class HeadlessToolsMiddleware extends Middleware {
               toolCallId: call.id,
               role: "tool",
               content,
+              timestamp: finishedAt.get(call.id) ?? Date.now(),
             });
           }
           const interrupts =
