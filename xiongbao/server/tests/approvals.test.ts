@@ -895,6 +895,23 @@ test("a quoted password in a command is masked inside its quotes", async () => {
   );
 });
 
+test("a password written as one shell word of several pieces is masked whole", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const preview = (command: string) =>
+    (approvalPreview({ command }) as { command: string }).command;
+  // An escaped quote inside, or quoted and bare pieces side by side, are still one value.
+  expect(preview('PASSWORD="hunter\\"two" ./deploy.sh')).toBe(
+    'PASSWORD="[private value]" ./deploy.sh',
+  );
+  expect(preview('PASSWORD=hunter"two" ./deploy.sh')).toBe(
+    "PASSWORD=[private value] ./deploy.sh",
+  );
+  expect(preview("mysql -p'a'b shop")).toBe("mysql -p[private value] shop");
+  expect(preview("mysql --password hun\\ ter&&ls")).toBe(
+    "mysql --password [private value]&&ls",
+  );
+});
+
 test("an approval preview cuts a long value between characters, not inside an emoji", async () => {
   const { approvalPreview } = await import("../src/approvals/types");
   const { approvalFields } = await import("../src/delivery/opentag");

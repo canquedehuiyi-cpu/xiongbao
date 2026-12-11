@@ -908,17 +908,33 @@ export function approvalAction(candidate: ApprovalCandidate): ApprovalAction {
   };
 }
 
-/**
- * A secret value in a command: quoted whole (`"two words"`, `'hunter2'`), or bare up to the next space,
- * quote or shell operator, so `-phunter2&&rm -rf ./reports` keeps the `&&rm ...` it would otherwise hide.
- */
-const SECRET = String.raw`("[^"\n]*"|'[^'\n]*'|["']?[^\s;&|<>()\`'"]+)`;
+/** One piece of a shell word: a double-quoted run (escapes kept inside), a single-quoted run, or bare text. */
+const DOUBLE_QUOTED = String.raw`"(?:[^"\\\n]|\\.)*"`;
+const SINGLE_QUOTED = String.raw`'[^'\n]*'`;
+const BARE = String.raw`(?:[^\s;&|<>()\`'"\\]|\\.)+`;
 
-/** The secret's replacement, inside the quotes it came in so the command still reads as it was written. */
+/**
+ * A secret value in a command, read as the shell reads one word: quoted and bare pieces side by side
+ * (`hunter"two"`, `"hunter\"two"`, `hun\ ter`) are one value, and it ends at a space or a shell
+ * operator, so `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`. A quote that is never closed takes
+ * the bare text after it.
+ */
+const SECRET = String.raw`((?:${DOUBLE_QUOTED}|${SINGLE_QUOTED}|${BARE})+|["'](?:[^\s;&|<>()\`'"\\]|\\.)*)`;
+
+const ONE_QUOTED = new RegExp(
+  `^(?:${DOUBLE_QUOTED}|${SINGLE_QUOTED})$`,
+);
+
+/**
+ * The secret's replacement. A value that is one quoted run keeps its quotes, so the command still reads
+ * as it was written; any other is replaced whole, so no piece of it is left behind.
+ */
 function masked(_match: string, before: string, value: string): string {
-  const quote = value[0] === '"' || value[0] === "'" ? value[0] : "";
-  const closed = quote !== "" && value.length > 1 && value.endsWith(quote);
-  return `${before}${quote}[private value]${closed ? quote : ""}`;
+  if (ONE_QUOTED.test(value))
+    return `${before}${value[0]}[private value]${value[0]}`;
+  const open = value[0] === '"' || value[0] === "'" ? value[0] : "";
+  const unclosed = open !== "" && !value.slice(1).includes(open);
+  return `${before}${unclosed ? open : ""}[private value]`;
 }
 
 export function approvalPreview(args: unknown, depth = 0): unknown {
