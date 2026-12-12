@@ -158,7 +158,7 @@ export function OnboardingFrame({
 
       <div
         className={cn(
-          "col-start-1 min-w-0 px-4 lg:col-start-1 lg:row-start-2 lg:px-10 lg:pt-[clamp(1.5rem,12svh_-_3rem,6rem)]",
+          "col-start-1 min-w-0 px-4 lg:col-start-1 lg:row-start-2 lg:px-10 lg:pt-[clamp(1.5rem,12svh_-_3rem,6rem)] lg:pb-10",
           demoFirst ? "row-start-3" : "row-start-2 pt-1.5",
         )}
         data-onboarding-intro=""

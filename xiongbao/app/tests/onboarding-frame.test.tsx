@@ -180,6 +180,9 @@ test("on a short desktop window the buttons stay in view", () => {
   const intro = view.container.querySelector("[data-onboarding-intro]");
   expect(intro?.className).not.toContain("lg:pt-24");
   expect(intro?.className).toContain("svh");
+  // Scrolled to the bottom of a short window, the words end above the 32px fade the pinned buttons
+  // cast, not under it (复核 1280×600, measured in a browser).
+  expect(intro?.className).toContain("lg:pb-10");
 });
 
 test("a step with its picture first puts it above the heading on a phone", () => {
