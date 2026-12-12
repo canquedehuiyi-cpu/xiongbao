@@ -10,7 +10,8 @@ import type { MiddlewareHandler } from "hono";
  *
  * 路由自己设过的不覆盖（附件、内容预览、本机浏览器登录页各有更严的 CSP）；它的 CSP 里已经写了
  * frame-ancestors 时，不再加 X-Frame-Options，免得两条规则打架。完整的 CSP（脚本、连接来源）要按前端
- * 实际加载的东西调，另做。响应头不能改的（`Response.redirect` 之类、WebSocket 握手）原样放过。
+ * 实际加载的东西调，另做。WebSocket 握手（101）不加。写响应头时抛错的（按 Fetch 规范，`Response.redirect`、
+ * `fetch` 回来的响应头是不可变的；Bun 里这两种其实能改，照常补上）原样放过，不让一个头把整个响应弄坏。
  */
 export function securityHeaders(): MiddlewareHandler {
   return async (context, next) => {
@@ -32,7 +33,7 @@ export function securityHeaders(): MiddlewareHandler {
         setIfAbsent("x-frame-options", "SAMEORIGIN");
       }
     } catch {
-      // 不可变的响应头：放过，不让一个头把整个响应弄坏。
+      // 响应头不可变（写入抛 TypeError）：原样放过。
     }
   };
 }

@@ -56,11 +56,33 @@ describe("security headers", () => {
     expect(plain.headers.get("x-frame-options")).toBe("SAMEORIGIN");
   });
 
+  /*
+   * Bun 里 `Response.redirect`、`fetch` 回来的响应头其实都能改，拿它们测不到放过的分支。这里把响应的
+   * headers 换成写入就抛错的 Headers，和真正不可变的头（比如别的运行时里的 Response.redirect）表现一致。
+   */
   test("a response whose headers cannot be changed is passed through untouched", async () => {
+    class FrozenHeaders extends Headers {
+      override set(): never {
+        throw new TypeError("immutable headers");
+      }
+      override append(): never {
+        throw new TypeError("immutable headers");
+      }
+    }
     const own = new Hono();
     own.use("*", securityHeaders());
-    own.get("/frozen", () => Response.redirect("http://xiongbao.test/x", 302));
+    own.get("/frozen", () => {
+      const response = new Response(null, {
+        status: 302,
+        headers: { location: "http://xiongbao.test/x" },
+      });
+      const frozen = new FrozenHeaders(response.headers);
+      Object.defineProperty(response, "headers", { value: frozen });
+      return response;
+    });
     const response = await own.request("http://xiongbao.test/frozen");
     expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("http://xiongbao.test/x");
+    expect(response.headers.get("x-frame-options")).toBeNull();
   });
 });
