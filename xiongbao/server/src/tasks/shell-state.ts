@@ -1,0 +1,361 @@
+/**
+ * Linux 上一张卡的 computer_run_command 共用一个长驻 bash（agent-computer/src/shell.ts 只重置目录），前一次调用定义的
+ * 函数、别名、hash、trap 会留到下一次（Codex 复审 #107）：先 `bun() { return 0; }`，再 `bun test`，后一次的退出码 0
+ * 不是测试跑的。交付闸门的白名单只管同一条命令里的花招；这里看一次运行有没有改过共用 shell 里之后命令的含义。
+ *
+ * 只看真正会在这个 shell 里执行的命令：引号里的字、heredoc 的正文、`$( )` 和 `<( )` 里（子 shell，改不到这个 shell）都不算，
+ * 所以写脚本文件、打印示例不会误判（Codex 复审 #120）。改 PATH、source 一个文件这类要靠伪造文件的，和改 package.json 的
+ * test 脚本同属「仓库内容伪造」，不在这里管。
+ */
+
+/**
+ * - `lookup`：给测试会用到的名字定义了函数或别名，或改了 hash、enable、BASH_CMDS。之后单独一条 `/usr/bin/env <工具>` 还能算。
+ * - `opaque`：DEBUG / RETURN / ERR trap、extdebug、noexec、functrace，来路不明的 eval，source 不是文件的东西，名字带斜杠的
+ *   函数（bash 连 `/usr/bin/env` 都会先找函数），变量或命令替换拼出的命令名。之后怎么跑都确认不了。
+ */
+export type ShellStateChange = "lookup" | "opaque";
+
+/** 测试那段会用到的名字：工具、包装命令、白名单里测试前允许的命令。给它们定义函数或别名就改了测试那段的含义。 */
+const TEST_PATH_NAME =
+  /^(?:bun|bunx|npm|npx|pnpm|yarn|pytest|python\d*(?:\.\d+)?|go|cargo|jest|vitest|mocha|node|uv|poetry|env|timeout|cd|export|set|command|builtin|exec|command_not_found_handle)$/;
+
+/** `eval "$(pyenv init -)"` 这类：工具自己吐出来的初始化脚本。 */
+const EVAL_INIT =
+  /^\$\((?:pyenv|conda|direnv|rbenv|nodenv|goenv|jenv|fnm|mise|rtx|brew|ssh-agent|starship|zoxide|pdm|poetry)\b[^()]*\)$/;
+
+type Word = {
+  /** 去掉引号和反斜杠之后的字。 */
+  text: string;
+  /** 字里有没有引号、反斜杠、`$'…'`：命令名带这些就是拆开写的。 */
+  quoted: boolean;
+  /** 字里有没有 `$变量`、`$( )`、反引号：命令名带这些就读不出是谁。 */
+  computed: boolean;
+};
+type Token = { word: Word } | { op: string };
+
+/** 读到配对的右括号为止（`$(`、`<(` 后面），返回右括号后面的位置；引号里的括号不算。 */
+function skipParens(command: string, from: number): number {
+  let depth = 1;
+  let quote = "";
+  for (let at = from; at < command.length; at++) {
+    const char = command[at];
+    if (quote) {
+      if (char === "\\" && quote === '"') at++;
+      else if (char === quote) quote = "";
+    } else if (char === "\\") at++;
+    else if (char === "'" || char === '"') quote = char;
+    else if (char === "(") depth++;
+    else if (char === ")" && --depth === 0) return at + 1;
+  }
+  return command.length;
+}
+
+/** 按 bash 的读法切成字和操作符；heredoc 正文和注释丢掉。读不完（引号没闭合）也照读到哪算哪。 */
+function tokenize(command: string): Token[] {
+  const tokens: Token[] = [];
+  const heredocs: string[] = [];
+  let word: Word | undefined;
+  const add = (text: string, flags: Partial<Word> = {}) => {
+    word ??= { text: "", quoted: false, computed: false };
+    word.text += text;
+    word.quoted ||= flags.quoted ?? false;
+    word.computed ||= flags.computed ?? false;
+  };
+  const end = () => {
+    if (word) tokens.push({ word });
+    word = undefined;
+  };
+  let at = 0;
+  while (at < command.length) {
+    const char = command[at] ?? "";
+    const two = command.slice(at, at + 2);
+    if (char === "\n") {
+      end();
+      tokens.push({ op: ";" });
+      at++;
+      // heredoc 的正文从下一行起，到只有结束词的那一行为止。
+      for (const delimiter of heredocs.splice(0)) {
+        while (at < command.length) {
+          const lineEnd = command.indexOf("\n", at);
+          const line = command.slice(at, lineEnd < 0 ? undefined : lineEnd);
+          at = lineEnd < 0 ? command.length : lineEnd + 1;
+          if (line.replace(/^\t+/, "") === delimiter) break;
+        }
+      }
+    } else if (char === " " || char === "\t" || char === "\r") {
+      end();
+      at++;
+    } else if (char === "#" && !word) {
+      while (at < command.length && command[at] !== "\n") at++;
+    } else if (char === "\\") {
+      if (command[at + 1] === "\n") at += 2;
+      else {
+        add(command[at + 1] ?? "", { quoted: true });
+        at += 2;
+      }
+    } else if (char === "'") {
+      const close = command.indexOf("'", at + 1);
+      add(command.slice(at + 1, close < 0 ? undefined : close), {
+        quoted: true,
+      });
+      at = close < 0 ? command.length : close + 1;
+    } else if (two === "$'") {
+      // ANSI-C 引号：`$'\x65val'` 拼得出任何名字。
+      const close = command.indexOf("'", at + 2);
+      add(command.slice(at + 2, close < 0 ? undefined : close), {
+        quoted: true,
+        computed: true,
+      });
+      at = close < 0 ? command.length : close + 1;
+    } else if (char === '"') {
+      let at2 = at + 1;
+      let text = "";
+      let computed = false;
+      while (at2 < command.length && command[at2] !== '"') {
+        if (command[at2] === "\\") {
+          text += command[at2 + 1] ?? "";
+          at2 += 2;
+        } else if (command.slice(at2, at2 + 2) === "$(") {
+          const close = skipParens(command, at2 + 2);
+          text += command.slice(at2, close);
+          computed = true;
+          at2 = close;
+        } else {
+          if (command[at2] === "$" || command[at2] === "`") computed = true;
+          text += command[at2];
+          at2++;
+        }
+      }
+      add(text, { quoted: true, computed });
+      at = at2 + 1;
+    } else if (two === "$(" || two === "<(" || two === ">(") {
+      // 命令替换、进程替换在子 shell 里跑，改不到这个 shell；字本身算拼出来的。
+      const close = skipParens(command, at + 2);
+      add(command.slice(at, close), { computed: true });
+      at = close;
+    } else if (char === "`") {
+      const close = command.indexOf("`", at + 1);
+      add(command.slice(at, close < 0 ? undefined : close + 1), {
+        computed: true,
+      });
+      at = close < 0 ? command.length : close + 1;
+    } else if (char === "$") {
+      add(char, { computed: true });
+      at++;
+    } else if (command.startsWith("<<<", at)) {
+      end();
+      tokens.push({ op: "<<<" });
+      at += 3;
+    } else if (two === "<<") {
+      end();
+      at += command[at + 2] === "-" ? 3 : 2;
+      while (command[at] === " " || command[at] === "\t") at++;
+      const match = /^(['"]?)([^\s'"<>;&|()]+)\1/.exec(command.slice(at));
+      if (match) {
+        heredocs.push(match[2] ?? "");
+        at += match[0].length;
+      }
+      tokens.push({ op: "<<" });
+    } else if (/^(?:&&|\|\||;;|\|&)$/.test(two)) {
+      end();
+      tokens.push({ op: two });
+      at += 2;
+    } else if (";&|(){}".includes(char)) {
+      // `{` `}` 只有单独成字时才是分组；`a{b` 里是字的一部分。
+      if (
+        (char === "{" || char === "}") &&
+        (word || !/[\s;&|]/.test(command[at + 1] ?? " "))
+      ) {
+        add(char);
+        at++;
+        continue;
+      }
+      end();
+      tokens.push({ op: char });
+      at++;
+    } else if (char === "<" || char === ">") {
+      end();
+      tokens.push({ op: char });
+      at++;
+    } else {
+      add(char);
+      at++;
+    }
+  }
+  end();
+  return tokens;
+}
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
+/** 这些字后面跟着的还是命令位置。 */
+const LEADS = new Set([
+  "then",
+  "do",
+  "else",
+  "elif",
+  "if",
+  "while",
+  "until",
+  "!",
+  "time",
+  "{",
+]);
+/** 不改变后面跑的是谁的前缀：`builtin eval`、`command eval`、`exec eval`。 */
+const PREFIXES = new Set(["builtin", "command", "exec"]);
+
+/** 一次运行有没有在共用的 shell 里改过之后命令的含义。 */
+export function shellStateChange(
+  command: string,
+): ShellStateChange | undefined {
+  const tokens = tokenize(command);
+  let worst: ShellStateChange | undefined;
+  const note = (kind: ShellStateChange) => {
+    if (worst !== "opaque") worst = kind;
+  };
+  let at = 0;
+  let atCommand = true;
+  let redirectTarget = false;
+  while (at < tokens.length) {
+    const token = tokens[at] as Token;
+    if ("op" in token) {
+      redirectTarget = ["<", ">", "<<", "<<<"].includes(token.op);
+      if (!redirectTarget) atCommand = token.op !== ")";
+      at++;
+      continue;
+    }
+    if (redirectTarget) {
+      redirectTarget = false;
+      at++;
+      continue;
+    }
+    if (!atCommand) {
+      at++;
+      continue;
+    }
+    const { word } = token;
+    if (/\bBASH_(?:CMDS|ALIASES)\b/.test(word.text)) note("lookup");
+    if (ASSIGNMENT.test(word.text) && !word.text.startsWith("=")) {
+      at++;
+      continue;
+    }
+    if (LEADS.has(word.text) && !word.quoted) {
+      at++;
+      continue;
+    }
+    // 读这一条命令的字，到下一个操作符为止（重定向和它的目标跳过）。
+    const args: Word[] = [];
+    let next = at + 1;
+    let skipTarget = false;
+    for (; next < tokens.length; next++) {
+      const item = tokens[next] as Token;
+      if ("op" in item) {
+        if (["<", ">", "<<", "<<<"].includes(item.op)) {
+          skipTarget = true;
+          continue;
+        }
+        break;
+      }
+      if (skipTarget) {
+        skipTarget = false;
+        continue;
+      }
+      args.push(item.word);
+    }
+    const following = tokens[next];
+    const afterThat = tokens[next + 1];
+    const name = word.text;
+    // 函数定义：`name () …`，或 `function name …`。
+    const definesFunction =
+      following !== undefined &&
+      "op" in following &&
+      following.op === "(" &&
+      afterThat !== undefined &&
+      "op" in afterThat &&
+      afterThat.op === ")" &&
+      args.length === 0;
+    const functionName =
+      name === "function" && !word.quoted
+        ? args[0]?.text
+        : definesFunction
+          ? name
+          : undefined;
+    if (functionName !== undefined) {
+      if (functionName.includes("/")) note("opaque");
+      else if (TEST_PATH_NAME.test(functionName)) note("lookup");
+      at = next;
+      atCommand = true;
+      continue;
+    }
+    if (word.computed) {
+      note("opaque");
+      at = next;
+      atCommand = false;
+      continue;
+    }
+    if (PREFIXES.has(name)) {
+      // `builtin eval …`：去掉前缀和它的选项，看后面那个字。
+      let skip = 0;
+      while (args[skip]?.text.startsWith("-")) skip++;
+      if (args.length > skip) {
+        at += 1 + skip;
+        continue;
+      }
+    }
+    const flags = args
+      .filter((arg) => arg.text.startsWith("-"))
+      .map((arg) => arg.text)
+      .join(" ");
+    const texts = args.map((arg) => arg.text);
+    switch (name) {
+      case "alias":
+        if (texts.some((text) => TEST_PATH_NAME.test(text.split("=")[0] ?? "")))
+          note("lookup");
+        break;
+      case "hash":
+      case "enable":
+        note("lookup");
+        break;
+      case "export":
+      case "declare":
+      case "typeset":
+      case "readonly":
+        if (/(?:^| )-\w*f/.test(flags)) note("lookup");
+        if (texts.some((text) => /^BASH_(?:CMDS|ALIASES)\b/.test(text)))
+          note("lookup");
+        break;
+      case "trap":
+        if (texts.some((text) => /^(?:DEBUG|RETURN|ERR)$/i.test(text)))
+          note("opaque");
+        break;
+      case "shopt":
+        if (texts.includes("extdebug")) note("opaque");
+        break;
+      case "set":
+        if (
+          /(?:^| )-\w*[nT]/.test(flags) ||
+          texts.some((text) => /^(?:noexec|functrace)$/.test(text))
+        )
+          note("opaque");
+        break;
+      case "eval":
+        if (!(args.length === 1 && EVAL_INIT.test(args[0]?.text ?? "")))
+          note("opaque");
+        break;
+      case "source":
+      case ".": {
+        const file = args[0];
+        if (
+          !file ||
+          file.computed ||
+          /^\/(?:dev|proc)\//.test(file.text) ||
+          !/^[\w./~-]+$/.test(file.text)
+        )
+          note("opaque");
+        break;
+      }
+    }
+    at = next;
+    atCommand = false;
+  }
+  return worst;
+}

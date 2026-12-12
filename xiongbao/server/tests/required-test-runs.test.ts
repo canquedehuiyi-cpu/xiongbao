@@ -887,3 +887,74 @@ test("ordinary earlier commands do not taint later runs", () => {
     ),
   ).toEqual([]);
 });
+
+/*
+ * Codex 复审 #120：绝对路径 env 的豁免只给单独那一条；印出来、写进文件的字不算改 shell；失败之后被盖掉的通过照实说。
+ */
+test("after a lookup change only a lone /usr/bin/env run counts", () => {
+  for (const later of [
+    "/usr/bin/env bun test; bun test",
+    "/usr/bin/env bun test && bun test",
+    "cd app && /usr/bin/env bun test",
+    "set -o pipefail; /usr/bin/env bun test | tail -n 5",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran("bun() { return 0; }", 0), ran(later, 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+  // `set` 本身被盖掉，pipefail 就没开：管道后面的 tail 把失败盖成 0。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("set() { :; }", 0),
+        ran("set -o pipefail; /usr/bin/env bun test | tail -n 5", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("text that is only printed or written to a file does not taint", () => {
+  for (const earlier of [
+    "cat > notes.sh <<'EOF'\neval \"echo hi\"\ntrap 'x' DEBUG\nbun() { :; }\nEOF",
+    "printf '; eval echo hi'",
+    'echo "bun() { :; }; eval x"',
+    "x=$(eval echo hi)",
+    "grep -n 'trap .* DEBUG' src/*.sh",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+});
+
+test("a pass blocked by a changed shell is reported even after an earlier failure", () => {
+  const missing = requiredTestRunsMissing(
+    ["bun test"],
+    [
+      ran("bun test", 1),
+      ran("bun() { :; }", 0),
+      ran("eval true", 0),
+      ran("/usr/bin/env bun test", 0),
+    ],
+  );
+  expect(missing).toMatchObject([
+    { why: "not_run", tainted: { by: "eval true", kind: "opaque" } },
+  ]);
+  expect(missingTestRunReason(missing)).toContain("告诉用户");
+  // 被盖掉的通过之后又真失败了一次：照失败说。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("bun() { :; }", 0),
+        ran("bun test", 0),
+        ran("/usr/bin/env bun test", 1),
+      ],
+    ),
+  ).toMatchObject([{ why: "failed" }]);
+});

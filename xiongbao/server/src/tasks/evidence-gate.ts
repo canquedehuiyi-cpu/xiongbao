@@ -14,6 +14,7 @@ import {
 import { runAsTenant } from "../tenant/context";
 import { runEventsSoFar } from "../threads/run-side-events";
 import { diffSummary, editedFiles } from "./diff-summary";
+import { type ShellStateChange, shellStateChange } from "./shell-state";
 import {
   checkWorkspaceFiles,
   type FileCheck,
@@ -1225,80 +1226,6 @@ function allowlistedRun(
  * 白名单里的写法：0 就是通过；测试段是最后一段、没接管道时非 0 就是失败，别的非 0 不算数。
  * 不是白名单里的写法：不算通过；但最后一段就是那个工具、前面只用 `;` `&&` 连着、非 0，照样记失败——读不准的写法躲不掉一次真失败。
  */
-/*
- * Linux 上一张卡的 computer_run_command 共用一个长驻 bash（agent-computer/src/shell.ts 只重置目录），前一次调用定义的函数、
- * 别名、hash、trap 会留到下一次（Codex 复审 #107）：先 `bun() { return 0; }`，再 `bun test`，后一次的退出码 0 不是测试跑的。
- * 白名单只管同一条命令里的花招，这里看这张卡更早的运行有没有改过 shell 状态。改 PATH、source 一个文件这类要靠伪造文件的，
- * 和改 package.json 的 test 脚本同属「仓库内容伪造」，不在这里管。
- */
-/** 测试那段会用到的名字：工具、包装命令、白名单里测试前允许的命令。给它们定义函数或别名就改了测试那段的含义。 */
-const TEST_PATH_NAMES =
-  "bun|bunx|npm|npx|pnpm|yarn|pytest|python\\d*(?:\\.\\d+)?|go|cargo|jest|vitest|mocha|node|uv|poetry|env|timeout|cd|export|set|command|builtin|exec|command_not_found_handle";
-/**
- * 命令位置：行首，或 ; & | ( { 之后，或 then / do / else 之后；前面的 builtin、command、exec 前缀不改变跑的是谁。
- * 看之前先去掉引号和反斜杠（{@link shellStateChange}），`ev''al`、`\\eval`、`'eval'` 都还原成 eval。
- */
-const AT_COMMAND =
-  "(?:^|[\\n;&|({]|\\b(?:then|do|else)\\b)\\s*(?:(?:builtin|command|exec)\\s+(?:-\\w+\\s+)*)*";
-/** 改了名字查找的：给上面的名字定义函数或别名，hash、enable、BASH_CMDS。前面加 `/usr/bin/env` 能绕开。 */
-const LOOKUP_CHANGE = new RegExp(
-  [
-    `${AT_COMMAND}(?:function\\s+)?(?:${TEST_PATH_NAMES})\\s*\\(\\s*\\)`,
-    `${AT_COMMAND}function\\s+(?:${TEST_PATH_NAMES})(?=[\\s{(]|$)`,
-    `${AT_COMMAND}alias\\b`,
-    `${AT_COMMAND}(?:hash|enable)\\b`,
-    "\\bBASH_(?:CMDS|ALIASES)\\b",
-    `${AT_COMMAND}(?:export|declare|typeset|readonly)\\s+-\\w*f`,
-  ].join("|"),
-  "m",
-);
-/** 怎么都确认不了的：DEBUG / RETURN / ERR trap、extdebug、noexec、functrace，eval 来路不明的字符串，source 不是文件的东西。 */
-const OPAQUE_CHANGE = new RegExp(
-  [
-    `${AT_COMMAND}trap\\b[^\\n;&|]*\\b(?:DEBUG|RETURN|ERR)\\b`,
-    `${AT_COMMAND}shopt\\b[^\\n;&|]*\\bextdebug\\b`,
-    `${AT_COMMAND}set\\s+(?:-\\w*[nT]|-o\\s+(?:noexec|functrace))`,
-    `${AT_COMMAND}eval\\b(?!\\s+\\$\\((?:pyenv|conda|direnv|rbenv|nodenv|goenv|jenv|fnm|mise|rtx|brew|ssh-agent|starship|zoxide|pdm|poetry)\\b[^()"]*\\)\\s*(?:$|[\\n;&]))`,
-    `${AT_COMMAND}(?:source|\\.)\\s+(?![\\w./~-]+\\s*(?:$|[\\n;&|]))`,
-    // 名字带斜杠的函数（`/usr/bin/env() { … }`）：bash 照样用它，连绝对路径都绕不开。
-    `${AT_COMMAND}(?:function\\s+)?[^\\s;&|()<>'"]*\\/[^\\s;&|()<>'"]*\\s*\\(\\s*\\)`,
-    `${AT_COMMAND}function\\s+[^\\s;&|()<>'"]*\\/`,
-  ].join("|"),
-  "m",
-);
-
-/** 命令名是变量、命令替换或 `$'…'` 拼出来的（`$e …`、`` `echo eval` …``）：读不出跑的是什么。 */
-const COMPUTED_COMMAND = new RegExp(`${AT_COMMAND}(?:\\$|\`)|\\$'`, "m");
-
-/** 一次运行有没有在共用的 shell 里改过之后命令的含义。 */
-export function shellStateChange(
-  command: string,
-): "lookup" | "opaque" | undefined {
-  if (COMPUTED_COMMAND.test(command)) return "opaque";
-  const plain = command
-    .replace(/\\\n/g, "")
-    .replace(/\\(.)/g, "$1")
-    .replace(/['"]/g, "");
-  if (OPAQUE_CHANGE.test(plain)) return "opaque";
-  if (LOOKUP_CHANGE.test(plain)) return "lookup";
-  return undefined;
-}
-
-/** 测试那段是不是用绝对路径的 env 起的（`/usr/bin/env bun test`）：函数、别名、hash 都管不到它。 */
-function viaAbsoluteEnv(command: string, tool: string): boolean {
-  const shape = shellShapeOf(command);
-  if (!shape) return false;
-  return shape.segments.some((segment) =>
-    segment.pipeline.some((part) => {
-      if (testCommandRead(part).tool !== tool) return false;
-      const first = part.words.find(
-        (word) => ASSIGNMENT.exec(word.text) === null,
-      );
-      return first?.text === "/usr/bin/env" || first?.text === "/bin/env";
-    }),
-  );
-}
-
 function testRunOutcome(
   run: CardCommandRun,
   tool: string,
@@ -1334,6 +1261,22 @@ function testRunOutcome(
 }
 
 /**
+ * 这张卡更早的调用在共用 shell 里改过命令查找（{@link shellStateChange} 的 `lookup`）之后，只认单独一条
+ * `/usr/bin/env <工具> …`：没有前置的 cd / export / set（它们也可能被函数盖掉，`set -o pipefail` 就没开），
+ * 没有管道和别的段（后面再接一条被盖掉的 `bun test` 能把真失败盖成 0）。绝对路径的 env 绕开函数、别名和 hash。
+ */
+function bareAbsoluteEnvRun(command: string, tool: string): boolean {
+  const shape = shellShapeOf(command);
+  if (shape?.segments.length !== 1) return false;
+  const pipeline = shape.segments[0]?.pipeline ?? [];
+  if (pipeline.length !== 1) return false;
+  const only = pipeline[0] as ShellCommand;
+  if (testCommandRead(only).tool !== tool) return false;
+  const first = only.words.find((word) => ASSIGNMENT.exec(word.text) === null);
+  return first?.text === "/usr/bin/env" || first?.text === "/bin/env";
+}
+
+/**
  * 必需项点了名的测试工具（bun test、pytest……），要在这张卡里实际跑过、最后一次退出码为 0（交付前审计 F01）：
  * 自查只是员工的自述，任务卡上的运行记录才是证据。只认工具（和脚本名），参数不论（审查 F01 重做）。
  * 没点名工具的必需项、交付物（测试报告……）不在这里看，交给文字比对。退出码归不到测试本身的运行
@@ -1349,7 +1292,8 @@ export function requiredTestRunsMissing(
     for (const command of requiredTestTools(item)) {
       let last: { run: CardCommandRun; outcome: string } | undefined;
       let ignored: string | undefined;
-      let changed: { by: string; kind: "lookup" | "opaque" } | undefined;
+      let changed: { by: string; kind: ShellStateChange } | undefined;
+      // 最后一次算数的运行之后、被改过的 shell 挡下的那次通过：有它就照它说，不念更早那次失败（Codex 复审 #120）。
       let tainted: typeof changed;
       for (const run of runs) {
         const outcome = testRunOutcome(run, command);
@@ -1357,22 +1301,27 @@ export function requiredTestRunsMissing(
         else if (
           outcome === "passed" &&
           changed &&
-          (changed.kind === "opaque" || !viaAbsoluteEnv(run.command, command))
+          (changed.kind === "opaque" ||
+            !bareAbsoluteEnvRun(run.command, command))
         )
           tainted = changed;
-        else if (outcome) last = { run, outcome };
+        else if (outcome) {
+          last = { run, outcome };
+          tainted = undefined;
+        }
         // 这次运行本身改的，从下一次起才算数：同一条里的花招由白名单管。
         const kind = shellStateChange(run.command);
         if (kind && changed?.kind !== "opaque")
           changed = { by: run.command, kind };
       }
-      if (!last)
+      if (tainted && last?.outcome !== "passed")
+        missing.push({ item, command, why: "not_run", tainted });
+      else if (!last)
         missing.push({
           item,
           command,
           why: "not_run",
           ...(ignored ? { ignored } : {}),
-          ...(tainted ? { tainted } : {}),
         });
       else if (last.outcome === "failed")
         missing.push({
@@ -1396,7 +1345,7 @@ export function missingTestRunReason(
       ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
       : line.tainted
         ? line.tainted.kind === "lookup"
-          ? `必需项「${line.item}」：这张卡之前跑过 \`${line.tainted.by}\`，它在共用的 shell 里给命令定义了函数、别名或改了命令查找，之后直接跑的 ${line.command} 看不出是不是真的测试工具，不算数。用 \`/usr/bin/env ${line.command}\` 再跑一次，通过后再交。`
+          ? `必需项「${line.item}」：这张卡之前跑过 \`${line.tainted.by}\`，它在共用的 shell 里给命令定义了函数、别名或改了命令查找，之后直接跑的 ${line.command} 看不出是不是真的测试工具，不算数。单独一条 \`/usr/bin/env ${line.command} …\` 再跑一次（前面不接 cd、export、set，后面不接管道或别的命令），通过后再交。`
           : `必需项「${line.item}」：这张卡之前跑过 \`${line.tainted.by}\`，它改了共用 shell 的执行方式（trap、eval、extdebug 之类），之后这张卡上的测试运行都确认不了，不算数，这张卡没法自动通过。停下来在对话里如实告诉用户发生了什么，由用户决定怎么验收。`
         : line.ignored
           ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 不是认得准的写法（前面只能 cd、export、set -euo pipefail 这几种，测试命令要放最后，管道只接 tail / head / tee 且开了 pipefail；不能有 ||、后台 &、注释、引号、eval、exit、trap，也不能带 --help 之类不跑用例的参数），看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
