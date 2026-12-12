@@ -378,7 +378,9 @@ function RouteComponent() {
               setPicked({ ...pick, files: boxFiles.current });
               setRestores((count) => count + 1);
               // Filled, not typed: a start that fails now comes back over it, as over a fresh box.
-              typed.current = false;
+              // Unless the person's own attachments came along: those are theirs, so the failed
+              // start stays stashed for the next home page rather than replacing them (审计 F10).
+              typed.current = boxFiles.current.length > 0;
             }}
           />
         </div>

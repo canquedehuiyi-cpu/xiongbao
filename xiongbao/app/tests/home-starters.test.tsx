@@ -32,6 +32,7 @@ import userEvent from "@testing-library/user-event";
 import { agentKeys } from "@/lib/agents/queries";
 import type { AgentReadiness } from "@/lib/agents/readiness";
 import { authKeys } from "@/lib/auth/queries";
+import { takeFailedStart } from "@/lib/channels/pending-start";
 import { channelKeys } from "@/lib/channels/queries";
 import { availableStarters, recommendBot, STARTERS } from "@/lib/home/starters";
 import { wakerGroupKeys } from "@/lib/waker-groups/queries";
@@ -731,4 +732,58 @@ describe("starters", () => {
       availableStarters({ netdiskConnected: true }).map((s) => s.label),
     ).toEqual(["整理这份附件", "在工作区生成清单", "列出我能读取的网盘资料"]);
   });
+});
+
+test("回首页选了附件再点示例：之前那条没开始成时不冲掉附件，那条留给下一个首页（审计 F10）", async () => {
+  let answer: (response: Response) => void = () => undefined;
+  serve({ verdicts: ALL_DISPATCHABLE });
+  const inner = respond;
+  respond = (request) => {
+    if (request.url === "/api/route")
+      return new Promise<Response>((resolve) => {
+        answer = resolve;
+      });
+    return inner(request);
+  };
+  const { view, router } = renderHome();
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  await user.type(
+    await view.findByRole("textbox", { name: "消息" }, SLOW),
+    "先发的那条",
+  );
+  await user.click(await view.findByRole("button", { name: "发送消息" }));
+  await waitFor(() =>
+    expect(router.state.location.pathname).toMatch(/^\/start\//),
+  );
+  await router.navigate({ to: "/" });
+  await view.findByRole("textbox", { name: "消息" }, SLOW);
+  fireEvent.change(
+    view.container.querySelector('input[type="file"]') as HTMLInputElement,
+    {
+      target: {
+        files: [new File(["数字"], "我的文件.txt", { type: "text/plain" })],
+      },
+    },
+  );
+  await view.findByLabelText("移除 我的文件.txt");
+  const region = await starters(view);
+  await user.click(region.getByRole("button", { name: /整理这份附件/ }));
+  await waitFor(() =>
+    expect(boxLines(view.getByRole("textbox", { name: "消息" }))[0]).toBe(
+      "员工：@小周",
+    ),
+  );
+  answer(
+    Response.json(
+      { error: "More than one coworker matches that name.", names: ["A", "B"] },
+      { status: 409 },
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await settleReactWork();
+  expect(view.queryByLabelText("移除 我的文件.txt")).toBeTruthy();
+  expect(boxLines(view.getByRole("textbox", { name: "消息" }))[0]).toBe(
+    "员工：@小周",
+  );
+  expect(takeFailedStart()?.text).toBe("先发的那条");
 });
