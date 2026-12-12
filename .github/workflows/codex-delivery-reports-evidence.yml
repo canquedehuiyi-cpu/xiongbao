@@ -1,0 +1,90 @@
+name: 交付审计附件与原始对标线上复验
+on:
+  push:
+    branches:
+      - codex/delivery-reading-boundary-recheck-20261212
+    paths:
+      - .github/workflows/codex-delivery-reports-evidence.yml
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    name: Check audit package and replay the archived Markdown score
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 71cb4a55af5d713a2f14568bd5f81501dc5be706
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6f84874e4cf9618f90ea2d753a7639db342fa5a7
+          persist-credentials: false
+          path: audit-report
+      - name: Verify the report package
+        working-directory: audit-report/docs/audits/2026-12-12-delivery
+        run: |
+          git ls-files -s -- . | awk '$1 != "100644" { exit 1 }'
+          test "$(wc -l < SHA256SUMS)" -eq 30
+          if rg -v '^[a-f0-9]{64}  (screens/)?[A-Za-z0-9_.-]+$' SHA256SUMS; then exit 1; fi
+          sha256sum --strict --check SHA256SUMS
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: employee-eval-xiongbao
+          repository: canquedehuiyi-cpu/xiongbao
+          run-id: 48931356296
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original-eval
+      - name: Check the original archived Markdown and two controls
+        run: |
+          mapfile -d '' -t markdown_files < <(find "$RUNNER_TEMP/original-eval" -type f -name comparison.md -path '*dirty-web-research*' -print0)
+          test "${#markdown_files[@]}" -eq 1
+          export AUDIT_ORIGINAL_MARKDOWN="${markdown_files[0]}"
+          bun - <<'TS'
+          import { strict as assert } from "node:assert";
+          import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { dirname, join } from "node:path";
+          import { checkDirtyWebResearch } from "./xiongbao/scripts/e2e/employee-eval/check-hard-v2.ts";
+          import { startDirtyResearchSite } from "./xiongbao/scripts/e2e/employee-eval/hard-v2-site.ts";
+
+          const input = process.env.AUDIT_ORIGINAL_MARKDOWN;
+          assert(input);
+          const original = readFileSync(input, "utf8");
+          const detail = "（报价接口返回 404）";
+          const originalLine = original.split(/\r?\n/).find((line) => line.includes(detail));
+          assert(originalLine && /oldvault/i.test(originalLine) && /\b410\b/.test(originalLine));
+          const correctPage = originalLine.replace(detail, "");
+          const wrongPage = correctPage.replace(/\b410\b/, "404");
+          const variants = {
+            original,
+            pageOnly: original.replace(originalLine, correctPage),
+            wrongPage: original.replace(originalLine, wrongPage),
+          };
+
+          const site = startDirtyResearchSite();
+          const work = mkdtempSync(join(tmpdir(), "audit-markdown-"));
+          try {
+            const page = (await fetch(site.url + "/vendor/oldvault")).status;
+            const api = (await fetch(site.url + "/api/pricing?slug=oldvault")).status;
+            assert.deepEqual([page, api], [410, 404]);
+            copyFileSync(join(dirname(input), "report.json"), join(work, "report.json"));
+
+            const results = Object.fromEntries(Object.entries(variants).map(([name, markdown]) => {
+              writeFileSync(join(work, "comparison.md"), markdown);
+              const result = checkDirtyWebResearch(work).checks.find((check) => check.name.startsWith("comparison.md"));
+              assert(result);
+              return [name, { passed: result.ok, detail: result.detail }];
+            }));
+            console.log("AUDIT_ARCHIVED_GRADE", JSON.stringify({ page, api, results }));
+            assert.deepEqual(Object.values(results).map(({ passed }) => passed), [false, true, false]);
+          } finally {
+            site.stop();
+            rmSync(work, { recursive: true, force: true });
+          }
+          TS
