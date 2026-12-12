@@ -83,6 +83,14 @@ function skipBackticks(command: string, open: number): number {
   return Math.min(at + 1, command.length);
 }
 
+/** 从 `$'` 的 `$` 起找收尾的单引号，返回它的位置；里面 `\'` 是转义的单引号（Codex 复审 #120）。没收尾就到结尾。 */
+function ansiCClose(command: string, open: number): number {
+  let at = open + 2;
+  while (at < command.length && command[at] !== "'")
+    at += command[at] === "\\" ? 2 : 1;
+  return Math.min(at, command.length);
+}
+
 /** 从 `${` 的 `$` 起找配对的 `}`（跳过引号、转义、命令替换和套着的 `${…}`），返回它后面的位置；没配对就到结尾。 */
 function skipBraces(command: string, open: number): number {
   let depth = 1;
@@ -90,6 +98,7 @@ function skipBraces(command: string, open: number): number {
     const char = command[at];
     const two = command.slice(at, at + 2);
     if (char === "\\") at++;
+    else if (two === "$'") at = ansiCClose(command, at);
     else if (char === "'") {
       const close = command.indexOf("'", at + 1);
       if (close < 0) return command.length;
@@ -167,6 +176,9 @@ function skipParens(command: string, from: number): number {
     } else if (char === "\\") {
       wordQuoted = true;
       at++;
+    } else if (char === "$" && command[at + 1] === "'") {
+      wordQuoted = true;
+      at = ansiCClose(command, at);
     } else if (char === "'" || char === '"') {
       wordQuoted = true;
       quote = char;

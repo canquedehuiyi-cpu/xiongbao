@@ -1926,3 +1926,30 @@ test("nested substitutions in parameter defaults and read-only prompt expansions
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第三十一轮）：`${…}`、`$( )` 里的 `$'…'` 认 `\'` 转义，里面的 `}`、`)` 不算收尾。
+ */
+test("ANSI-C quotes inside parameter defaults and command substitutions", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    `echo ${D}v:-$'don\\'t}; eval nothing'}`,
+    `echo "$(printf %s $'a\\') eval b')"`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo ${D}v:-$'don\\'t'}; eval x`,
+    `echo "$(printf %s $'a\\'')"; eval y`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
