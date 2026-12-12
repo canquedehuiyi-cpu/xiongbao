@@ -1325,7 +1325,7 @@ test("code the live shell runs between commands makes later runs unverifiable", 
     'trap "$h" WINCH',
     'bind \'"\\C-m": "x"\'',
     "enable -n printf",
-    "PS1='${BASH_CMDS[bun]:=/bin/true}'",
+    "PS1='$" + "{BASH_CMDS[bun]:=/bin/true}'",
     "read PS1 < prompt.txt",
     'export PS1="$PROMPT"',
   ])
