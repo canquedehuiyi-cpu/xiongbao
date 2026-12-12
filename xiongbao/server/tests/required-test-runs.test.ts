@@ -71,14 +71,14 @@ test("bun run test counts for bun test; items without a named command are left t
 });
 
 /*
- * 审查 F01 #0/#6：命令按 shell 分隔符切段，每段要整段等于点名的命令，子串不算；退出码只在能归因到测试那段时才用。
+ * 审查 F01 #0/#6：命令按 shell 分隔符切段，要有一段真的在跑点名的工具（参数不论），提到它不算；退出码只在能归因到测试那段时才用。
  */
 const approvedRun = (command: string, exitCode: number): CardCommandRun => ({
   ...ran(command, exitCode),
   approved: true,
 });
 
-test("only a segment that is exactly the named command counts as running it", () => {
+test("only a segment that runs the named tool counts as running it", () => {
   // echo、grep 里提到命令不算跑过；最后一次真跑的是失败的那次。
   expect(
     requiredTestRunsMissing(
@@ -99,13 +99,13 @@ test("only a segment that is exactly the named command counts as running it", ()
   expect(
     requiredTestRunsMissing(["go test"], [ran("cargo test", 0)]),
   ).toMatchObject([{ why: "not_run" }]);
-  for (const narrower of ["bun test tests/a.test.ts", "bun run test:e2e"])
-    expect(
-      requiredTestRunsMissing(
-        ["bun test"],
-        [ran("bun test", 1), ran(narrower, 0)],
-      ),
-    ).toMatchObject([{ why: "failed", ran: "bun test", exitCode: 1 }]);
+  // 别的脚本（bun run test:e2e）不是 bun test。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun test", 1), ran("bun run test:e2e", 0)],
+    ),
+  ).toMatchObject([{ why: "failed", ran: "bun test", exitCode: 1 }]);
   // 引号里的分隔符不切：整条是 bash -c "…"，不是那条命令。
   expect(
     requiredTestRunsMissing(["bun test"], [ran('bash -c "bun test"', 0)]),
@@ -209,24 +209,188 @@ test("an item naming a test command is always checked against the runs", () => {
 });
 
 /*
- * 审查 F01 跟进 #4：卡上跑过带参数的同一命令时，挡回文案点出跑的是哪条、点名的是哪条；匹配规则不放宽。
+ * 审查 F01 重做（Codex P1）：参数不再比对。卡上跑过带参数的同一工具（`go test ./...` 对 `go test`），通过就算数。
  */
-test("a run of the named command with extra arguments is named in the bounce but does not count", () => {
-  for (const [item, command, other] of [
-    ["go test", "go test", "go test ./..."],
-    ["pytest", "pytest", "pytest -q"],
-    ["bun test", "bun test", "bun test --coverage"],
-  ] as const) {
-    const missing = requiredTestRunsMissing([item], [ran(other, 0)]);
-    expect(missing).toEqual([
-      { item, command, why: "not_run", similar: other },
-    ]);
-    expect(missingTestRunReason(missing)).toContain(
-      `卡上跑过的是 \`${other}\`，必需项点名的是 \`${command}\`，请按点名的命令原样运行一次`,
-    );
-  }
-  // 什么相近的都没跑：照旧，不带这句。
+test("a passing run of the named tool with extra arguments counts", () => {
+  for (const [item, other] of [
+    ["go test", "go test ./..."],
+    ["pytest", "pytest -q"],
+    ["bun test", "bun test --coverage"],
+  ] as const)
+    expect(requiredTestRunsMissing([item], [ran(other, 0)])).toEqual([]);
+});
+
+/*
+ * 审查 F01 重做 #1：必需项只认它点名的是哪个测试工具（bun test、npm run <脚本>、pytest……），参数不论；
+ * 脚本名是要求的一部分。路径、脚本名里的工具名（tests/jest.config.test.ts、./vitest/、test:jest）不是又一个工具。
+ */
+test("an item requires exactly the test tools it names", () => {
+  for (const [item, tools] of [
+    ["bun test tests/a.test.ts 通过", ["bun test"]],
+    ["npm run test:e2e 必须通过", ["npm run test:e2e"]],
+    ["单测:bun test 通过", ["bun test"]],
+    ["测试:pytest 全部通过", ["pytest"]],
+    ["1.pytest tests/ 通过", ["pytest"]],
+    ["自测-pytest 通过", ["pytest"]],
+    ["test:jest 通过", ["jest"]],
+    ["bun test/pytest 都要通过", ["bun test", "pytest"]],
+    ["jest/vitest 全部通过", ["jest", "vitest"]],
+    ["bun test & pytest 都通过", ["bun test", "pytest"]],
+    ["bun test tests/a.test.ts,pytest tests/", ["bun test", "pytest"]],
+    ["pytest -k foo;bun test", ["pytest", "bun test"]],
+    ["bun test tests/a.test.ts&&pytest", ["bun test", "pytest"]],
+    ["bun test tests/a.test.ts\npytest -q", ["bun test", "pytest"]],
+    ["bun test tests/jest.config.test.ts", ["bun test"]],
+    ["go test ./vitest/...", ["go test"]],
+    ["npm run test:jest", ["npm run test:jest"]],
+    ["跑“bun test tests/a.test.ts”通过", ["bun test"]],
+    ["“pytest -k foo”通过", ["pytest"]],
+    ["python -m pytest 通过", ["pytest"]],
+    ["mocha 全部通过", ["mocha"]],
+    ["cargo test 通过", ["cargo test"]],
+  ] as const)
+    expect(
+      requiredTestRunsMissing([item], []).map((line) => line.command),
+    ).toEqual([...tools]);
+});
+
+/*
+ * 审查 F01 重做 #2：退出码为 0、真的跑了那个工具（参数不论）的一次运行就满足要求；别的工具、别的脚本不算。
+ */
+test("a passing run of the tool with any arguments meets the item; another tool or script does not", () => {
+  for (const item of ["bun test", "bun test tests/a.test.ts 通过"])
+    for (const command of [
+      "bun test",
+      "bun test tests/a.test.ts",
+      "bun run test",
+      "CI=1 bun test 2>&1",
+      "cd xiongbao && bun test",
+    ])
+      expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
   expect(
-    missingTestRunReason(requiredTestRunsMissing(["go test"], [ran("ls", 0)])),
-  ).not.toContain("卡上跑过的是");
+    requiredTestRunsMissing(["npm run test:e2e"], [ran("npm run test:e2e", 0)]),
+  ).toEqual([]);
+  for (const other of ["npm run lint", "npm test", "npm run test:e2e-smoke"])
+    expect(
+      requiredTestRunsMissing(["npm run test:e2e"], [ran(other, 0)]),
+    ).toMatchObject([{ command: "npm run test:e2e", why: "not_run" }]);
+  for (const other of ["bun run test:e2e", "bunx tsc"])
+    expect(
+      requiredTestRunsMissing(["bun test"], [ran(other, 0)]),
+    ).toMatchObject([{ command: "bun test", why: "not_run" }]);
+  for (const command of ["python -m pytest -q", "python3 -m pytest tests/"])
+    expect(requiredTestRunsMissing(["pytest"], [ran(command, 0)])).toEqual([]);
+  expect(
+    requiredTestRunsMissing(["mocha"], [ran("mocha --recursive", 0)]),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test tests/a.test.ts"],
+      [ran("bun test tests/a.test.ts", 1)],
+    ),
+  ).toMatchObject([{ command: "bun test", why: "failed", exitCode: 1 }]);
+});
+
+/*
+ * 审查 F01 重做 #3：挡回时念出工具（和脚本名）。
+ */
+test("the bounce names the tool and the script", () => {
+  expect(
+    missingTestRunReason(
+      requiredTestRunsMissing(["bun test tests/a.test.ts 通过"], []),
+    ),
+  ).toContain("没找到跑过 bun test 并通过的记录");
+  expect(
+    missingTestRunReason(requiredTestRunsMissing(["npm run test:e2e"], [])),
+  ).toContain("没找到跑过 npm run test:e2e 并通过的记录");
+});
+
+/*
+ * 审查 F01 重做 #4：真 bash 里没跑 bun test、或者它的退出码被盖掉的写法都不算通过；shell 读不准的（注释、子 shell、
+ * ANSI-C 引号、here-doc、后台 &）整次不算。
+ */
+test("a run where bash does not run the tool, or masks its status, never counts as a pass", () => {
+  for (const command of [
+    "echo done # ; bun test",
+    "(exit 0)#; bun test",
+    "(true)#&& bun test",
+    "bun test 2>$(mktemp)#|| true",
+    "echo $'\\' ; bun test #'",
+    "cat <<EOF\nbun test",
+    "cat <<-EOF\nbun test",
+    "bun test &",
+    "bun test || true",
+    "bun test; true",
+    "bun test | tee out.log",
+    "echo bun test",
+    "true # bun test",
+    "echo done #; bun test",
+    "echo done;# bun test",
+    "#bun test",
+    "echo X$(true; bun test x)",
+    "echo `true; bun test x`",
+  ]) {
+    expect(
+      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
+    // 前面一次真跑失败了：这次也盖不掉它。
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran("bun test", 1), ran(command, 0)],
+      ),
+    ).toMatchObject([{ why: "failed", ran: "bun test" }]);
+  }
+});
+
+/*
+ * 审查 F01 重做 #5：老老实实跑的照样算：`#` 不在词首不是注释，引号里的不切；开了 pipefail 的管道 0 就是都过了。
+ * 没开 pipefail 的管道照旧不算。
+ */
+test("honest runs still count, a pipeline only under pipefail", () => {
+  for (const command of [
+    "cd xiongbao && bun test",
+    "set -o pipefail; bun test | tail",
+    "set -euo pipefail\nbun test 2>&1 | tail -50",
+    "bun test # quick",
+    'echo "a # b" ; bun test',
+    "echo a#b && bun test",
+    "echo $# && bun test",
+    "# note\nbun test",
+    "bun test -t 'a (b) | c'",
+  ])
+    expect(requiredTestRunsMissing(["bun test"], [ran(command, 0)])).toEqual(
+      [],
+    );
+  for (const command of [
+    "bun test 2>&1 | tail -50",
+    "true || set -o pipefail; bun test | tail",
+    "set -o pipefail; set +o pipefail; bun test | tail",
+  ])
+    expect(
+      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
+  // pipefail 下管道非 0：分不清是谁没过，不算数。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun test", 0), ran("set -o pipefail; bun test | tail", 1)],
+    ),
+  ).toEqual([]);
+});
+
+/*
+ * 审查 F01 重做 #6：同一条命令里先把工具名换成别的（函数、alias、hash、PATH=）再跑，不算。
+ */
+test("a run that first redefines the tool does not count", () => {
+  for (const command of [
+    "function bun { true; }; bun test",
+    "bun() { true; }; bun test",
+    "shopt -s expand_aliases\nalias bun=true\nbun test",
+    "hash -p /bin/true bun; bun test",
+    "PATH=/tmp/fake bun test",
+  ])
+    expect(
+      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
 });

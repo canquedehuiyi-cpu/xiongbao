@@ -2782,7 +2782,7 @@ describe("deliver_task re-runs the checks it names (borrowed improvements PR 5)"
       testedClaim,
     );
     expect(answer.bounced).toBe(true);
-    expect(String(answer.reason)).toContain("没找到跑过 bun test 的记录");
+    expect(String(answer.reason)).toContain("没找到跑过 bun test 并通过的记录");
     expect(answer.missing).toEqual(["bun test"]);
     expect((await cardRow(card.tenantId, card.cardId))?.deliverableRef).toBe(
       null,
