@@ -68,7 +68,7 @@ function skipParens(command: string, from: number): number {
 /** 按 bash 的读法切成字和操作符；heredoc 正文和注释丢掉。读不完（引号没闭合）也照读到哪算哪。 */
 function tokenize(command: string): Token[] {
   const tokens: Token[] = [];
-  const heredocs: string[] = [];
+  const heredocs: { delimiter: string; tabs: boolean }[] = [];
   let word: Word | undefined;
   const add = (text: string, flags: Partial<Word> = {}) => {
     word ??= { text: "", quoted: false, computed: false };
@@ -89,12 +89,13 @@ function tokenize(command: string): Token[] {
       tokens.push({ op: ";" });
       at++;
       // heredoc 的正文从下一行起，到只有结束词的那一行为止。
-      for (const delimiter of heredocs.splice(0)) {
+      for (const { delimiter, tabs } of heredocs.splice(0)) {
         while (at < command.length) {
           const lineEnd = command.indexOf("\n", at);
           const line = command.slice(at, lineEnd < 0 ? undefined : lineEnd);
           at = lineEnd < 0 ? command.length : lineEnd + 1;
-          if (line.replace(/^\t+/, "") === delimiter) break;
+          // 只有 `<<-` 去掉行首的制表符；`<<EOF` 里带制表符的那行是正文（Codex 复审 #120）。
+          if ((tabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
         }
       }
     } else if (char === " " || char === "\t" || char === "\r") {
@@ -184,7 +185,8 @@ function tokenize(command: string): Token[] {
       at += 3;
     } else if (two === "<<") {
       end();
-      at += command[at + 2] === "-" ? 3 : 2;
+      const tabs = command[at + 2] === "-";
+      at += tabs ? 3 : 2;
       while (command[at] === " " || command[at] === "\t") at++;
       // 结束词照 shell 去掉引号和反斜杠：`<<\\EOF`、`<<'E'OF`、`<<"EOF"` 都以 `EOF` 那一行结束（Codex 复审 #120）。
       let delimiter = "";
@@ -205,7 +207,7 @@ function tokenize(command: string): Token[] {
         }
       }
       // 结束词已经读掉：留一个不带目标的记号，后面的字照常是命令名（`<<EOF trap … DEBUG`，Codex 复审 #120）。
-      if (read) heredocs.push(delimiter);
+      if (read) heredocs.push({ delimiter, tabs });
       tokens.push({ op: read ? HEREDOC_READ : "<<" });
     } else if (/^(?:&&|\|\||;;|\|&)$/.test(two)) {
       end();
@@ -373,9 +375,19 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
     listStart: number;
     piped: boolean;
     isCase: boolean;
+    /** case 里正在读模式（`in` 或 `;;` 之后到 `)`）：这时的 `|` `(` `)` 是模式的一部分。 */
+    pattern: boolean;
+    seenIn: boolean;
   };
   const frames: Frame[] = [
-    { start: 0, listStart: 0, piped: false, isCase: false },
+    {
+      start: 0,
+      listStart: 0,
+      piped: false,
+      isCase: false,
+      pattern: false,
+      seenIn: false,
+    },
   ];
   const mark = (from: number, to: number) => {
     for (let index = from; index < to; index++) mask[index] = true;
@@ -397,23 +409,41 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
           listStart: index + 1,
           piped: false,
           isCase: text === "case",
+          pattern: false,
+          seenIn: false,
         });
       else if (atCommand && CLOSING_WORDS.has(text) && frames.length > 1) {
         endPipeline(index);
         frames.pop();
+      } else if (frame.isCase && !frame.seenIn && text === "in") {
+        frame.seenIn = true;
+        frame.pattern = true;
       }
       atCommand = LEADS.has(text) || text === "in";
       continue;
     }
     atCommand = true;
     const op = token.op;
-    if (frame.isCase && (op === "|" || op === "(" || op === ")")) continue;
+    // case 的模式里 `|` 只是分隔，`)` 结束模式；分支正文里的 `|` 是真管道（Codex 复审 #120）。
+    if (frame.pattern && (op === "|" || op === "(" || op === ")")) {
+      if (op === ")") frame.pattern = false;
+      continue;
+    }
+    const previous = tokens[index - 1];
+    if (
+      frame.isCase &&
+      (op === ";;" ||
+        (op === "&" && previous && "op" in previous && previous.op === ";"))
+    )
+      frame.pattern = true;
     if (op === "(" || op === "{")
       frames.push({
         start: index + 1,
         listStart: index + 1,
         piped: false,
         isCase: false,
+        pattern: false,
+        seenIn: false,
       });
     else if ((op === ")" || op === "}") && frames.length > 1) {
       endPipeline(index);

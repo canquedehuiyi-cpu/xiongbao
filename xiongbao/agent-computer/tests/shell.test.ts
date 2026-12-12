@@ -963,3 +963,19 @@ describe("an employee's command out of this process's reach", () => {
     expect(result.stdout).not.toContain("WITH_NUL");
   });
 });
+
+describe("which shell a command ran in", () => {
+  test("a shell of its own says so, so the evidence gate keeps no shell state across it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "fresh-shell-"));
+    try {
+      const own = await newShell(root, source(), { oneShot: true }).run({
+        command: "f() { :; }; echo ok",
+      });
+      expect(own.freshShell).toBe(true);
+      const live = await newShell(root, source()).run({ command: "echo ok" });
+      expect(live.freshShell).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

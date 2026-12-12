@@ -1305,6 +1305,7 @@ export function requiredTestRunsMissing(
         if (outcome === "uncounted") ignored = run.command;
         else if (
           outcome === "passed" &&
+          !run.freshShell &&
           changed &&
           (changed.kind === "opaque" ||
             !bareAbsoluteEnvRun(run.command, command))
@@ -1314,7 +1315,9 @@ export function requiredTestRunsMissing(
           last = { run, outcome };
           tainted = undefined;
         }
-        // 这次运行本身改的，从下一次起才算数：同一条里的花招由白名单管。
+        // 这次运行本身改的，从下一次起才算数：同一条里的花招由白名单管。在它自己的 shell 里跑的改不到共用的
+        // shell，也不受它影响（Codex 复审 #120）。
+        if (run.freshShell) continue;
         const kind = shellStateChange(run.command, shell);
         if (kind && changed?.kind !== "opaque")
           changed = { by: run.command, kind };

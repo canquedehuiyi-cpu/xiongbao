@@ -51,6 +51,12 @@ export type ShellResult = {
   stopped?: boolean;
   /** Never typed: the shell was busy with something a person started. */
   notRun?: boolean;
+  /**
+   * Run in a shell of its own (`runOnce`: `oneShot`, or an employee's own user), not the live one:
+   * nothing an earlier command left in a shell (a function, a trap) reaches it, and nothing it
+   * leaves reaches a later one. The server's evidence gate reads this.
+   */
+  freshShell?: boolean;
 };
 
 /**
@@ -811,6 +817,7 @@ async function runOnce(input: {
     timedOut,
     ...(input.signal?.aborted ? { stopped: true } : {}),
     elapsedMs: Date.now() - started,
+    freshShell: true,
   };
 }
 

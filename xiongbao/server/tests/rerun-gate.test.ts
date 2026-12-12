@@ -659,6 +659,26 @@ describe("cardCommandRuns", () => {
     ]);
   });
 
+  test("电脑说在它自己的 shell 里跑的记下来，别的值不算", () => {
+    const runs = cardCommandRuns([
+      ...call("a", "bun test", {
+        ok: true,
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        freshShell: true,
+      }),
+      ...call("b", "bun test", {
+        ok: true,
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        freshShell: "true",
+      }),
+    ]);
+    expect(runs.map((run) => run.freshShell)).toEqual([true, undefined]);
+  });
+
   test("别的工具和没有结果的调用不算", () => {
     const runs = cardCommandRuns([
       ...call("a", "bun test"),

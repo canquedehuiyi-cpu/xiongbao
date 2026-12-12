@@ -350,6 +350,8 @@ export type RunCommandResult = {
   truncated: boolean;
   timedOut: boolean;
   elapsedMs: number;
+  /** 在它自己的 shell 里跑的（设备 runner、员工自己的用户），不是共用的实时 shell（agent-computer `ShellResult`）。 */
+  freshShell?: boolean;
 };
 
 export type WriteFileInput = {

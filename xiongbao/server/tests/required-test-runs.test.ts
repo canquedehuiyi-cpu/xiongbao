@@ -1550,3 +1550,58 @@ test("function-local prompts, escaped ANSI-C quotes and pipeline-local definitio
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第十八轮）：case 分支正文里的 `|` 是真管道；只有 `<<-` 去掉结束行前的制表符；电脑说在它自己的
+ * shell 里跑的（设备 runner、员工自己的用户）不带着前后的改动。
+ */
+test("case-body pipelines, tab-prefixed heredoc lines and fresh shells", () => {
+  for (const earlier of [
+    'case x in x) printf child | eval "marker=child";; esac',
+    "case x in a) echo;;& b|c) echo | eval x;; esac",
+    "cat <<EOF\n\tEOF\neval example\nEOF",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "case x in a|b) trap 'x' DEBUG;; esac",
+    "case x in (a|b) echo | cat; eval x;; esac",
+    "case x in a) echo;& b|c) eval x;; esac",
+    "cat <<-EOF\n\tEOF\neval example",
+    "cat <<EOF\n\tEOF\nEOF\neval x",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  const fresh = (command: string, exitCode: number) => ({
+    ...ran(command, exitCode),
+    freshShell: true,
+  });
+  // 在自己的 shell 里跑的：前面的 eval 碰不到后面那次，前面实时 shell 里的改动也碰不到它。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [fresh("eval 'marker=ready'", 0), fresh("bun test", 0)],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun() { :; }", 0), fresh("bun test", 0)],
+    ),
+  ).toEqual([]);
+  // 实时 shell 里那次照旧挡。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun() { :; }", 0), fresh("ls", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});

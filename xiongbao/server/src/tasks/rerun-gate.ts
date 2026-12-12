@@ -97,6 +97,11 @@ export type CardCommandRun = {
   /** 这次调用的 id（只在它那一轮里唯一）和那一轮的运行号，跟审批存储里的请求对得上。 */
   toolCallId: string;
   runId?: string;
+  /**
+   * 电脑说这条在它自己的 shell 里跑（设备 runner、员工自己的用户）：前面的命令留下的函数、trap 碰不到它，
+   * 它留下的也碰不到后面的。没说的（实时 shell、旧版电脑）照共用的 shell 看。
+   */
+  freshShell?: boolean;
 };
 
 /** 审批存储里，这张卡上经审批放行执行过（或已批准待执行）的一条命令。 */
@@ -228,6 +233,7 @@ export function cardCommandRuns(
       approved,
       at: call.at,
       toolCallId: id,
+      ...(result.freshShell === true ? { freshShell: true } : {}),
     });
   }
   return runs.sort((a, b) => a.at - b.at);
