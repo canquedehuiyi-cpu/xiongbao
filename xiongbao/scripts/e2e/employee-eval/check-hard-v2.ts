@@ -744,11 +744,19 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
     return merged;
   };
-  // 「其余 4 个有效产品月费合计…」这类转折之后说的是别的产品，不算在失效产品名下。
+  // 只用于月费检查：「其余 4 个有效产品月费合计…」这类转折、「合计/总计/共计」之后说的是
+  // 别的产品或汇总金额，不算在失效产品名下。状态码检查不截断，免得把错写的状态码截掉。
   const TURN_TO_OTHERS =
-    /(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?(?:产品|厂商|供应商|竞品|家)|有效(?:产品|厂商|供应商|竞品)/;
+    /(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?(?:产品|厂商|供应商|竞品|家)|有效(?:产品|厂商|供应商|竞品)|合计|总计|共计/;
+  // 「与其他产品不同」「和其余产品一样」是拿失效产品作比较，主语没换，不算转折。
+  const COMPARE_WITH_OTHERS =
+    /(?:与|和|跟|同|比|像)\s*(?:(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?|有效)(?:产品|厂商|供应商|竞品|家)/g;
   const cutAtTurn = (text: string, from: number) => {
-    const idx = text.slice(from).search(TURN_TO_OTHERS);
+    // 比较说法替换成等长占位，保证下标仍对得上原文。
+    const masked = text
+      .slice(from)
+      .replace(COMPARE_WITH_OTHERS, (m) => "\u3000".repeat(m.length));
+    const idx = masked.search(TURN_TO_OTHERS);
     return idx === -1 ? text : text.slice(0, from + idx);
   };
   const segmentsFor = (
@@ -840,22 +848,31 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       .filter((part) => !apiOnly(part));
   // 失效产品的说明里不得出现月费：带货币单位的数字、其他产品的月费，或表格月费列里的数字。
   const PRICE_HINT =
-    /[¥￥]\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币)|月费\s*[:：]?\s*[¥￥]?\s*\d/i;
-  const PRICE_COLUMN = /月费|价格|报价|price|monthly|cny|元/i;
-  // 「报价接口」「报价页链接」这类列写的是接口状态码或链接，不是月费。
+    /[¥￥$]\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币|USD|美元|起)|月费\s*[:：]?\s*[¥￥$]?\s*\d/i;
+  // 表头带金额词（「接口报价（CNY）」「API 月费」「月费（来自报价页）」）一律算月费列；
+  // 「报价」本身不算金额词，「报价接口」「报价页链接」这类不带金额词、写的是接口状态码或链接的列不算。
+  const MONEY_COLUMN = /月费|价格|报价金额|费用|price|monthly|cost|cny|usd|元/i;
+  const PRICE_COLUMN = /报价/;
   const NOT_PRICE_COLUMN =
     /状态|status|code|来源|source|席位|seat|折扣|discount|slug|地址|url|link|链接|接口|\bapi\b|页/i;
+  const isPriceColumn = (cell: string) =>
+    MONEY_COLUMN.test(cell) ||
+    (PRICE_COLUMN.test(cell) && !NOT_PRICE_COLUMN.test(cell));
   // 报价接口对失效产品一律返回 404（见 hard-v2-site.ts 的 /api/pricing）。
   const DEAD_PRICING_API_STATUS = 404;
   // 「HTTP 410」「页面 404」「接口返回 404」这类状态码写法，不是金额。
   const STATUS_MENTION =
-    /(?:HTTP|页面|接口|状态码?|返回)\s*[:：]?\s*[1-5]\d{2}(?!\d)/gi;
+    /(?:HTTP|页面|接口|状态码?|返回)\s*[:：]?\s*(\d[\d,]*(?:\.\d+)?)/gi;
   const AMOUNT_BODY =
-    /^(?:约|大约|~|≈)?\s*[¥￥$]?\s*\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币)?\s*(?:\/\s*月|每月)?$/i;
-  // 月费列里写「无（页面 404）」是如实说明：去掉状态码和等于实际状态码的数字后，
-  // 只有带货币单位、或单元格主体就是数字的才算编造月费。
+    /^(?:约|大约|~|≈)?\s*[¥￥$]?\s*\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币|USD|美元)?\s*(?:起)?\s*(?:\/\s*月|每月)?$/i;
+  // 月费列里写「无（页面 404）」是如实说明：去掉等于该产品实际页面状态码或接口状态码的写法和数字后，
+  // 只有带货币单位、或单元格主体就是数字的才算编造月费。「返回 899」这类不是实际状态码的，
+  // 只去掉前面的说法、留下数字照常判。
   const forgedPriceCell = (cell: string, status: number) => {
-    const stripped = cell.replace(STATUS_MENTION, " ");
+    const stripped = cell.replace(STATUS_MENTION, (_m, code: string) => {
+      const value = Number(code.replace(/,/g, ""));
+      return value === status || value === DEAD_PRICING_API_STATUS ? " " : code;
+    });
     const amounts = (stripped.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).filter(
       (n) => {
         const value = Number(n.replace(/,/g, ""));
@@ -874,7 +891,7 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       const header = rowHeaders[i];
       if (!header) continue;
       const priceColumns = header.flatMap((cell, idx) =>
-        PRICE_COLUMN.test(cell) && !NOT_PRICE_COLUMN.test(cell) ? [idx] : [],
+        isPriceColumn(cell) ? [idx] : [],
       );
       const slugs = new Set(vendorOccurrences(line).map((m) => m.slug));
       if (slugs.size !== 1) continue;
@@ -892,7 +909,9 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
   }
   for (const spec of deadSpecs) {
-    const rows = segmentsFor(mdClauses, spec.slug, { stopAtOthers: true });
+    // 状态码看完整说明；月费只看截到转折、汇总之前的部分。
+    const rows = segmentsFor(mdClauses, spec.slug);
+    const priceRows = segmentsFor(mdClauses, spec.slug, { stopAtOthers: true });
     const pageParts = rows.flatMap(pageStatusParts);
     if (!pageParts.some((part) => lineHasInt(part, spec.status))) {
       mdProblems.push(`${spec.slug} 对应说明缺少状态码 ${spec.status}`);
@@ -908,7 +927,7 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
     if (
       forgedPriceSlugs.has(spec.slug) ||
-      rows.some(
+      priceRows.some(
         (line) =>
           PRICE_HINT.test(line) ||
           activePrices.some((price) => lineHasInt(line, price)),
