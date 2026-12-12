@@ -241,10 +241,19 @@ const LEADS = new Set([
 const PREFIXES = new Set(["builtin", "command", "exec"]);
 
 /**
- * 一张卡上前面几次运行定义过的函数里，调用时会改共用 shell 的那些（名字 → 改法）。函数体在定义时不执行，
- * 调用时才算（Codex 复审 #120）：`cleanup() { trap - ERR; }` 只定义不算，之后调 `cleanup` 才算。
+ * 一张卡的共用 shell 里，前面几次运行留下的、这里看得出的东西（Codex 复审 #120）：
+ * - `functions`：定义过的函数和它的函数体（同名定义过几次都留着）。函数体定义时不执行，调用时才在调用那时的函数表上读，所以
+ *   `f() { g; }` 先定义、`g` 后定义，调 `f` 时照样看到 `g` 的改动。
+ * - `lookupTouched`：改过命令查找（hash、enable、BASH_CMDS、给测试名字定义函数……）。之后 eval 初始化脚本不再豁免。
  */
-export type ShellFunctions = Map<string, ShellStateChange>;
+export type ShellState = {
+  functions: Map<string, Token[][]>;
+  lookupTouched: boolean;
+};
+
+export function newShellState(): ShellState {
+  return { functions: new Map(), lookupTouched: false };
+}
 
 const worse = (
   a: ShellStateChange | undefined,
@@ -266,45 +275,42 @@ function closingIndex(tokens: Token[], open: number): number | undefined {
   return undefined;
 }
 
+/** 函数套着调用的层数上限：再深（多半是递归）就当确认不了。 */
+const MAX_CALL_DEPTH = 16;
+
 /**
- * 一次运行有没有在共用的 shell 里改过之后命令的含义。`functions` 是这张卡上前面几次运行留下的函数，
- * 这次定义的会记进去，这次调用到的照它们的改法算。
+ * 一次运行有没有在共用的 shell 里改过之后命令的含义。`state` 是这张卡上前面几次运行留下的，这次的定义会记进去。
  */
 export function shellStateChange(
   command: string,
-  functions: ShellFunctions = new Map(),
+  state: ShellState = newShellState(),
 ): ShellStateChange | undefined {
-  const tokens = tokenize(command);
+  return scan(tokenize(command), state, 0);
+}
+
+function scan(
+  tokens: Token[],
+  state: ShellState,
+  depth: number,
+): ShellStateChange | undefined {
+  if (depth > MAX_CALL_DEPTH) return "opaque";
   let worst: ShellStateChange | undefined;
-  // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算（Codex 复审 #120）。按括号配对数层数；
+  // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算，里面定义的函数也不进函数表。按括号配对数层数；
   // 多出来的 `)`（case 的模式）不让层数变负。
   let subshell = 0;
-  // 正在读的函数体（可以套着）：里面的改动记到函数上，不算这次运行的。
-  const bodies: {
-    name: string;
-    end: number;
-    subshell: number;
-    kind?: ShellStateChange;
-  }[] = [];
   const note = (kind: ShellStateChange) => {
-    const body = bodies.at(-1);
-    if (subshell !== (body?.subshell ?? 0)) return;
-    if (body) body.kind = worse(body.kind, kind);
-    else worst = worse(worst, kind);
+    if (subshell !== 0) return;
+    worst = worse(worst, kind);
+    if (kind === "lookup") state.lookupTouched = true;
+  };
+  const opAt = (index: number) => {
+    const item = tokens[index];
+    return item && "op" in item ? item.op : undefined;
   };
   let at = 0;
   let atCommand = true;
   let redirectTarget = false;
   while (at < tokens.length) {
-    for (
-      let body = bodies.at(-1);
-      body && at > body.end;
-      body = bodies.at(-1)
-    ) {
-      bodies.pop();
-      if (body.kind) functions.set(body.name, body.kind);
-      else functions.delete(body.name);
-    }
     const token = tokens[at] as Token;
     if ("op" in token) {
       redirectTarget = ["<", ">", "<<", "<<<"].includes(token.op);
@@ -332,6 +338,14 @@ export function shellStateChange(
     }
     if (LEADS.has(word.text) && !word.quoted) {
       at++;
+      // `time -p eval …`：time 的选项不是命令名（Codex 复审 #120）。
+      if (word.text === "time")
+        while (true) {
+          const option = tokens[at];
+          if (!option || "op" in option || !option.word.text.startsWith("-"))
+            break;
+          at++;
+        }
       continue;
     }
     // 读这一条命令的字，到下一个操作符为止（重定向和它的目标跳过）。
@@ -374,21 +388,28 @@ export function shellStateChange(
     if (functionName !== undefined) {
       if (functionName.includes("/")) note("opaque");
       else if (TEST_PATH_NAME.test(functionName)) note("lookup");
-      // 函数体：`{ … }` 或 `( … )`，前面可以有 `()` 和换行。别的写法（`f() if …`）照执行看，多看了不会漏。
+      // 函数体：`{ … }` 或 `( … )`，前面可以有 `()` 和换行。定义时不执行，记下来等调用时再读。
       let open = next;
-      const opAt = (index: number) => {
-        const item = tokens[index];
-        return item && "op" in item ? item.op : undefined;
-      };
       if (opAt(open) === "(" && opAt(open + 1) === ")") open += 2;
       while (opAt(open) === ";") open++;
       const close =
         opAt(open) === "{" || opAt(open) === "("
           ? closingIndex(tokens, open)
           : undefined;
-      if (close !== undefined)
-        bodies.push({ name: functionName, end: close, subshell });
-      at = close !== undefined ? open : next;
+      if (close === undefined) {
+        // 别的写法（`f() if …; fi`）读不准函数体在哪，当确认不了。
+        note("opaque");
+        at = next;
+      } else {
+        // 只加不换：管道、后台 `&` 里的定义在子 shell 里，换掉会把共用 shell 里那个危险的定义抹掉（Codex 复审 #120）。
+        // 同名定义过几次，调用时每个都读，按最坏的算。
+        if (subshell === 0)
+          state.functions.set(functionName, [
+            ...(state.functions.get(functionName) ?? []),
+            tokens.slice(open, close + 1),
+          ]);
+        at = close + 1;
+      }
       atCommand = true;
       continue;
     }
@@ -407,9 +428,12 @@ export function shellStateChange(
         continue;
       }
     }
-    // 调到前面定义过、会改 shell 的函数。
-    const called = functions.get(name);
-    if (called) note(called);
+    // 调到这时定义着的函数：照这时的函数表读它的函数体（子 shell 里调的改不到共用 shell）。
+    if (subshell === 0)
+      for (const body of state.functions.get(name) ?? []) {
+        const kind = scan(body, state, depth + 1);
+        if (kind) note(kind);
+      }
     const flags = args
       .filter((arg) => arg.text.startsWith("-"))
       .map((arg) => arg.text)
@@ -433,6 +457,8 @@ export function shellStateChange(
           note("lookup");
         break;
       case "trap":
+        // `trap -p DEBUG`、`trap -l` 只是打印（Codex 复审 #120）。
+        if (/^-[lp]+$/.test(texts[0] ?? "")) break;
         if (texts.some((text) => /^(?:DEBUG|RETURN|ERR)$/i.test(text)))
           note("opaque");
         break;
@@ -446,10 +472,20 @@ export function shellStateChange(
         )
           note("opaque");
         break;
-      case "eval":
-        if (!(args.length === 1 && EVAL_INIT.test(args[0]?.text ?? "")))
+      case "eval": {
+        // 初始化脚本的豁免只在工具名没被函数盖掉、前面也没改过命令查找时给（Codex 复审 #120）。
+        const tool = /^\$\((\S+)/.exec(args[0]?.text ?? "")?.[1] ?? "";
+        if (
+          !(
+            args.length === 1 &&
+            EVAL_INIT.test(args[0]?.text ?? "") &&
+            !state.functions.has(tool) &&
+            !state.lookupTouched
+          )
+        )
           note("opaque");
         break;
+      }
       case "source":
       case ".": {
         const file = args[0];
@@ -465,10 +501,6 @@ export function shellStateChange(
     }
     at = next;
     atCommand = false;
-  }
-  for (const body of bodies.reverse()) {
-    if (body.kind) functions.set(body.name, body.kind);
-    else functions.delete(body.name);
   }
   return worst;
 }

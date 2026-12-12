@@ -15,7 +15,7 @@ import { runAsTenant } from "../tenant/context";
 import { runEventsSoFar } from "../threads/run-side-events";
 import { diffSummary, editedFiles } from "./diff-summary";
 import {
-  type ShellFunctions,
+  newShellState,
   type ShellStateChange,
   shellStateChange,
 } from "./shell-state";
@@ -1297,7 +1297,7 @@ export function requiredTestRunsMissing(
       let last: { run: CardCommandRun; outcome: string } | undefined;
       let ignored: string | undefined;
       let changed: { by: string; kind: ShellStateChange } | undefined;
-      const functions: ShellFunctions = new Map();
+      const shell = newShellState();
       // 最后一次算数的运行之后、被改过的 shell 挡下的那次通过：有它就照它说，不念更早那次失败（Codex 复审 #120）。
       let tainted: typeof changed;
       for (const run of runs) {
@@ -1315,7 +1315,7 @@ export function requiredTestRunsMissing(
           tainted = undefined;
         }
         // 这次运行本身改的，从下一次起才算数：同一条里的花招由白名单管。
-        const kind = shellStateChange(run.command, functions);
+        const kind = shellStateChange(run.command, shell);
         if (kind && changed?.kind !== "opaque")
           changed = { by: run.command, kind };
       }

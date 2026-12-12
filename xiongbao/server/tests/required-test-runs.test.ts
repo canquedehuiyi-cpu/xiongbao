@@ -1090,17 +1090,54 @@ test("a function body counts when the function is called, not when it is defined
         ],
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
-  // 重新定义成无害的，之前的改法就不算了；子 shell 里的函数体也不算。
+  // 子 shell 里的函数体不算；同名重新定义不抹掉前一个（可能只在管道的子 shell 里换了），调用时照最坏的算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("f() ( trap 'x' DEBUG ); f", 0), ran("/usr/bin/env bun test", 0)],
+    ),
+  ).toEqual([]);
   expect(
     requiredTestRunsMissing(
       ["bun test"],
       [
         ran("f() { trap 'x' DEBUG; }", 0),
-        ran("f() { echo hi; }", 0),
+        ran("f() { echo hi; } | cat", 0),
         ran("f", 0),
-        ran("f() ( trap 'x' DEBUG ); f", 0),
         ran("/usr/bin/env bun test", 0),
       ],
     ),
-  ).toEqual([]);
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第四轮）：函数调用时按那时的函数表读；子 shell 里的定义不进函数表；被函数盖掉的初始化工具
+ * 不豁免；time 的选项不挡命令名；trap -p 只是打印。
+ */
+test("function effects are resolved when the function is called", () => {
+  for (const runs of [
+    ["f() { g; }", "g() { bun() { :; }; }", "f"],
+    ["f() { bun() { :; }; }", "( f() { :; }; )", "f"],
+    ["pyenv() { printf 'bun(){ :; }'; }", 'eval "$(pyenv init -)"'],
+    ["hash -p /bin/cat pyenv", 'eval "$(pyenv init -)"'],
+    ["time -p eval 'bun(){ :; }'"],
+    ["f() { f; }", "f"],
+    ["f() if true; then :; fi"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [...runs.map((command) => ran(command, 0)), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run" }]);
+});
+
+test("printing traps does not taint", () => {
+  for (const earlier of ["trap -p DEBUG", "trap -p ERR RETURN", "trap -l"])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
 });
