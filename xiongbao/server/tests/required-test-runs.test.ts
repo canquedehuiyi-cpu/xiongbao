@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   isStrictTestKind,
   missingTestRunReason,
+  requiredItemMet,
   requiredTestRunsMissing,
   requiredTestTools,
 } from "../src/tasks/evidence-gate";
@@ -758,4 +759,16 @@ test("an item names only the tools it requires, and the two readings agree", () 
   for (const item of ["配置 e2e-jest 通过", "jest.config 已更新"])
     expect(isStrictTestKind(item)).toBe(false);
   expect(isStrictTestKind("pytest-asyncio 用例通过")).toBe(true);
+});
+
+/*
+ * Codex 复审 #107：测试数据、测试环境、测试账号是要交的东西，交了就算对上，不要求跑测试。
+ */
+test("test resources are things to hand in, not test runs", () => {
+  for (const item of ["测试数据", "测试环境", "测试账号"]) {
+    expect(isStrictTestKind(item)).toBe(false);
+    expect(requiredItemMet(item, `交付物：${item}.zip`)).toBe(true);
+    expect(requiredTestRunsMissing([item], [])).toEqual([]);
+  }
+  expect(isStrictTestKind("测试全部通过")).toBe(true);
 });
