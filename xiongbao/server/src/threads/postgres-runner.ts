@@ -13,7 +13,18 @@ import {
   ɵSERVER_THREAD_OWNER,
 } from "@copilotkit/runtime/v2";
 import { stampTimingEvent } from "@xiongbao/toolkit/runtime/agents";
-import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  ne,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import {
   EMPTY,
   filter,
@@ -441,6 +452,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   /**
    * 查询 PostgreSQL `thread_run_liveness` 判断该线程是否在同租户的另一副本上活跃运行。
    * 必须在调用方租户帧内执行，依托 PostgreSQL RLS 保证绝不跨租户泄露运行态。
+   *
+   * 本进程已经结束、最后一笔写入还在路上的轮次（{@link persisting}）不算：它的存活行要等那笔写入
+   * 落库才改成 finished，在那之前仍是新鲜的 running。不排除它，一轮刚结束的线程会被当成另一副本
+   * 在跑——外部员工排队的轮次在电脑回来时因此被退回队列，白等一次心跳。
    */
   private async isRemotelyRunning(
     threadId: string,
@@ -448,6 +463,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   ): Promise<boolean> {
     if (!isTenantFramed()) return false;
     const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
+    const endedHere = [...persisting.keys()];
     const [row] = await this.database
       .select({ runId: threadRunLiveness.runId })
       .from(threadRunLiveness)
@@ -461,6 +477,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             sql`now() - make_interval(secs => ${staleSecs})`,
           ),
           ...(excludeRunId ? [ne(threadRunLiveness.runId, excludeRunId)] : []),
+          ...(endedHere.length
+            ? [notInArray(threadRunLiveness.runId, endedHere)]
+            : []),
         ),
       )
       .limit(1);
