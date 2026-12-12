@@ -38,6 +38,11 @@ export type TurnArtifact = {
   bytes: number;
   modifiedMs: number;
   change: "new" | "modified";
+  /**
+   * 这一轮结束时文件内容的 SHA-256（十六进制）：清单里的下载链接带着它，之后文件被换掉时下载路由
+   * 如实说出来（`shared/file-version.ts`）。太大或没算成的文件没有。
+   */
+  sha256?: string;
 };
 
 export type TurnArtifactsValue = {

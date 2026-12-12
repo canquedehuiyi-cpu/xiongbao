@@ -293,6 +293,7 @@ tests/computer-action-unfinished.test.ts
 tests/computer-client.test.ts
 tests/computer-culler.integration.test.ts
 tests/computer-download-routes.test.ts
+tests/computer-download-version.test.ts
 tests/computer-exec-timeout.test.ts
 tests/computer-fleet-route.test.ts
 tests/computer-gateway-turn.test.ts
