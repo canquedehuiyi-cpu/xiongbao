@@ -16,6 +16,7 @@ import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
 import type { AppVariables } from "../auth/guards";
+import { channelUserGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   channelAgents,
@@ -178,7 +179,13 @@ async function openTargetsFor(
     for (const row of await database
       .select({ id: channels.id })
       .from(channels)
-      .where(and(inArray(channels.id, resolved), isNull(channels.deletedAt)))) {
+      .where(
+        and(
+          inArray(channels.id, resolved),
+          isNull(channels.deletedAt),
+          channelUserGroupAccessSql(tenantId),
+        ),
+      )) {
       live.add(row.id);
     }
   }

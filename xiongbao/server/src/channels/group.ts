@@ -25,6 +25,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, asc, desc, eq, inArray, isNull, min, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
+import { isFileVersion } from "../../../shared/file-version";
 import {
   type PlanItem,
   readPlan,
@@ -51,6 +52,10 @@ import {
   recordAuditEvent,
 } from "../audit";
 import type { AppVariables } from "../auth/guards";
+import {
+  allowedChannelMemberIds,
+  channelMemberGroupAccessSql,
+} from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   channelAgents,
@@ -533,6 +538,8 @@ function turnArtifactsOf(
           ? Number(file.modifiedMs)
           : 0,
         change: file.change === "modified" ? "modified" : "new",
+        // 这一轮留下的那一版：群里的「下载」据此指明版本，文件后来被换掉时如实说（审计 F05）。
+        ...(isFileVersion(file.sha256) ? { sha256: file.sha256 } : {}),
       },
     ];
   });
@@ -1129,11 +1136,7 @@ export function createGroupStore(
       });
     },
     async members(channelId) {
-      const rows = await database
-        .select({ userId: channelMemberships.userId })
-        .from(channelMemberships)
-        .where(eq(channelMemberships.channelId, channelId));
-      return rows.map((row) => row.userId);
+      return allowedChannelMemberIds(database, channelId);
     },
     async people(channelId) {
       return database
@@ -1332,6 +1335,7 @@ export async function groupSourceForRun(
         eq(groupBotThreads.threadId, run.threadId),
         eq(groupBotThreads.ownerUserId, run.actorId),
         isNull(channels.deletedAt),
+        channelMemberGroupAccessSql(),
       ),
     )
     .limit(1);
@@ -1885,6 +1889,11 @@ export function createGroupConversations(deps: {
      * its status (`finished` skips it) and records the round instead (`tasks/delivery.ts`).
      */
     round?: { taskId: string | null; said?: string },
+    /**
+     * A close after a person's decision (an approval's carry-on): a card their denial ended
+     * (`resumed`) stays failed rather than being read as an answer to review (审计 F04).
+     */
+    afterDecision = false,
   ): Promise<void> {
     if (!deps.board) return;
     const logged = (error: unknown) =>
@@ -1922,6 +1931,7 @@ export function createGroupConversations(deps: {
         runRef: runId,
         failed,
         ...(deliverableRef ? { deliverableRef } : {}),
+        ...(afterDecision ? { keepFailed: true } : {}),
       });
     } catch (error) {
       logged(error);
@@ -2792,6 +2802,8 @@ export function createGroupConversations(deps: {
           agentId,
           runIdFor(row.id),
           false,
+          undefined,
+          true,
         );
         const shown: GroupTurn = {
           ownerUserId: row.ownerUserId,
@@ -2894,6 +2906,8 @@ export function createGroupConversations(deps: {
           agentId,
           runIdFor(row.id),
           false,
+          undefined,
+          true,
         );
         const turn: GroupTurn = {
           ownerUserId: row.ownerUserId,

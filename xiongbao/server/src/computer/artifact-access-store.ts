@@ -2,6 +2,7 @@ import type { BaseEvent } from "@ag-ui/client";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { TURN_ARTIFACTS_EVENT } from "../../../shared/turn-artifacts";
 import type { AgentActor } from "../agents/profile-types";
+import { channelGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
@@ -50,6 +51,7 @@ export function createArtifactAccessDeps(
           eq(channelMemberships.channelId, channelId),
           eq(channelMemberships.userId, actor.id),
           isNull(channels.deletedAt),
+          channelGroupAccessSql(actor),
         ),
       )
       .limit(1);

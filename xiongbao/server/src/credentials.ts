@@ -503,6 +503,7 @@ export type CredentialTarget = typeof TEAM_TENANT;
 const TEAM_CREDENTIAL_KINDS = [
   "mcp",
   "mcp_oauth_client",
+  "chat_app",
 ] as const satisfies readonly CredentialKind[];
 
 /**

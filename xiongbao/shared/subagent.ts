@@ -111,6 +111,27 @@ export function subagentModelGuidance(
     : undefined;
 }
 
+/** 路线图 T-09：控制子代理默认步数与返回正文上限的环境变量开关（设为 `off` 回退旧行为）。 */
+export const SUBAGENT_BUDGET_ENV = "XIONGBAO_SUBAGENT_BUDGET";
+/** 路线图 T-09：开启预算控制时，子代理单次运行的默认最大工具轮次。 */
+export const SUBAGENT_DEFAULT_MAX_TOOL_SEGMENTS = 15;
+/** 路线图 T-09：开启预算控制时，子代理回传主线程正文的默认最大字符数。 */
+export const SUBAGENT_DEFAULT_MAX_ANSWER_CHARS = 3_000;
+
+/**
+ * 路线图 T-09：子代理确定性并行编排模板。单独导出、不并进 {@link SUBAGENT_GUIDANCE}，
+ * 避免改动提示词夹具逐字钉住的段落。
+ */
+export const SUBAGENT_PARALLEL_TEMPLATE_GUIDANCE = `仅在面对 3 个及以上完全独立的外部对象采集/对比（如 3 家竞品价格）时并行派发只读子代理；调用时务必在 answer 参数中指定固定 Markdown 表格列名或 JSON 字段结构，要求子代理只交回提炼结果（不超过 ${SUBAGENT_DEFAULT_MAX_ANSWER_CHARS} 字），不要粘贴原始网页或长日志。`;
+
+export function subagentParallelTemplateGuidance(
+  toolNames: readonly string[],
+): string | undefined {
+  return toolNames.includes(SUBAGENT_TOOL)
+    ? SUBAGENT_PARALLEL_TEMPLATE_GUIDANCE
+    : undefined;
+}
+
 /** 期七：指定了模型的子代理，结果里带上它实际用的模型，和没用上难任务模型时的一句说明。 */
 export type SubagentModelFacts = {
   /** The model it ran on, when one was asked for and used. */
@@ -136,10 +157,11 @@ export type SubagentResult =
       ms?: number;
       /**
        * Where the whole answer is, when it was too long to hand back and `answer` is its head and
-       * tail: a file in the Bot's workspace. Absent for an answer given whole.
+       * tail: a file in the Bot's workspace. Absent when given whole or when the workspace cannot
+       * store the full reply.
        */
       savedTo?: string;
-      /** Said in words with `savedTo`: what was left out and how to read it. */
+      /** Said in words when truncated: what was left out and where to inspect the full reply. */
       truncated?: string;
     } & SubagentModelFacts)
   /**

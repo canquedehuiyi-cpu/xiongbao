@@ -4,10 +4,15 @@ import { createShell } from "../../agent-computer/src/shell";
 import {
   createWorkspace,
   type Workspace,
+  WorkspaceFileError,
+  WorkspaceFileNotFoundError,
+  WorkspaceFileTooLargeError,
+  WorkspacePathError,
 } from "../../agent-computer/src/workspace";
 // --- end app discovery ---
 // --- desktop control (sub-project 2) ---
 import { DESKTOP_ACTION_PREFIX } from "../../shared/desktop-control";
+import { DEVICE_CHECK_READ_MAX_BYTES } from "../../shared/runner-actions";
 import { AppHostError, type createAppHost } from "./app-host";
 import {
   BROWSER_ACTIONS,
@@ -94,6 +99,8 @@ function callerPayload(body: Record<string, unknown>): Record<string, unknown> {
 const ROOT_READS = new Set([
   "files.list",
   "files.read",
+  "files.stat",
+  "files.read_bytes",
   // Searching by content or name is reading too (期五).
   "files.grep",
   "files.glob",
@@ -183,6 +190,131 @@ async function globIn(
       ...(typeof body.path === "string" ? { path: body.path } : {}),
     }),
   };
+}
+
+/**
+ * Confined existence & size probe for delivery verification (`T-03`): returns a structured
+ * `ok` / `absent` result so missing or out-of-workspace paths never pause the device or depend on
+ * error-message parsing.
+ */
+async function statIn(
+  statFn: Workspace["stat"],
+  body: Record<string, unknown>,
+): Promise<ActionOutcome> {
+  const path = typeof body.path === "string" ? body.path : "";
+  try {
+    const found = await statFn(path);
+    return {
+      ok: true,
+      output: { status: "ok", kind: found.kind, bytes: found.bytes },
+    };
+  } catch (error) {
+    if (
+      error instanceof WorkspaceFileNotFoundError ||
+      error instanceof WorkspacePathError
+    ) {
+      return { ok: true, output: { status: "absent" } };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Bounded raw-byte read for delivery integrity verification (`T-03`). Clamps the byte ceiling to
+ * {@link DEVICE_CHECK_READ_MAX_BYTES} so a single frame can never exhaust device memory or exceed
+ * WebSocket frame limits.
+ */
+async function readBytesIn(
+  downloadFn: Workspace["download"],
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ActionOutcome> {
+  const path = typeof body.path === "string" ? body.path : "";
+  const requested = body.maxBytes;
+  if (
+    requested !== undefined &&
+    (typeof requested !== "number" ||
+      !Number.isFinite(requested) ||
+      requested < 0)
+  ) {
+    return { ok: false, error: "maxBytes must be a non-negative number." };
+  }
+  const limit =
+    requested === undefined
+      ? DEVICE_CHECK_READ_MAX_BYTES
+      : Math.min(Math.floor(requested), DEVICE_CHECK_READ_MAX_BYTES);
+
+  try {
+    const downloaded = await downloadFn(path);
+    if (downloaded.bytes > limit) {
+      if (downloaded.body instanceof ReadableStream) {
+        await downloaded.body.cancel().catch(() => undefined);
+      }
+      return {
+        ok: true,
+        output: { status: "too-large", bytes: downloaded.bytes },
+      };
+    }
+
+    let buf: Buffer;
+    if (downloaded.body instanceof ReadableStream) {
+      const reader = downloaded.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => undefined);
+            return {
+              ok: false,
+              error: "The device action was stopped before execution.",
+            };
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > limit) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: true, output: { status: "too-large", bytes: total } };
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      buf = Buffer.concat(chunks, total);
+    } else {
+      const slice = downloaded.body.slice(0, limit + 1);
+      buf = Buffer.from(await slice.arrayBuffer());
+      if (buf.byteLength > limit) {
+        return {
+          ok: true,
+          output: { status: "too-large", bytes: downloaded.bytes },
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      output: {
+        status: "ok",
+        bytes: buf.byteLength,
+        dataBase64: buf.toString("base64"),
+      },
+    };
+  } catch (error) {
+    if (error instanceof WorkspaceFileTooLargeError) {
+      return { ok: true, output: { status: "too-large" } };
+    }
+    if (
+      error instanceof WorkspaceFileNotFoundError ||
+      error instanceof WorkspacePathError ||
+      error instanceof WorkspaceFileError
+    ) {
+      return { ok: true, output: { status: "absent" } };
+    }
+    throw error;
+  }
 }
 
 /** The runner actions for a Git project (story RES2, §3.3). */
@@ -340,6 +472,9 @@ export function createRunnerExecutor(
         }
         if (action === "files.grep") return grepIn(folder.grep, body);
         if (action === "files.glob") return globIn(folder.glob, body);
+        if (action === "files.stat") return statIn(folder.stat, body);
+        if (action === "files.read_bytes")
+          return readBytesIn(folder.download, body, signal);
         return {
           ok: true,
           output:
@@ -495,6 +630,10 @@ export function createRunnerExecutor(
           return grepIn(workspace.grep, body);
         case "files.glob":
           return globIn(workspace.glob, body);
+        case "files.stat":
+          return statIn(workspace.stat, body);
+        case "files.read_bytes":
+          return readBytesIn(workspace.download, body, signal);
         case "files.write": {
           if (typeof body.contents !== "string") {
             return { ok: false, error: "The contents to write are required." };

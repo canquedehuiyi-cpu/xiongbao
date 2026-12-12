@@ -55,10 +55,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 要换版本，改 package.json、重生成 bun.lock，并同步 runner/src/acp/manifest.ts 的 ACP_MANIFEST。
 # 装完当场跑一遍，装不全或版本不对就构建失败。体积约 0.43 GB（Claude Code 约 350 MB，其余是依赖）。
 # 独立成一步，放在会常变的源码拷贝之前，改源码不会重装这一层。装进 /opt/xiongbao-acp，不碰系统的 node 和 bun。
+# 可通过 `--build-arg INSTALL_CLAUDE_CODE=off` 构建不含专有 Claude Code 的再分发合规镜像（路线图 T-17）；
+# 默认 `on` 保持既有全功能行为与锁文件版本自检不变。
+ARG INSTALL_CLAUDE_CODE=on
 WORKDIR /opt/xiongbao-acp
 COPY docker/acp-adapters/package.json docker/acp-adapters/bun.lock ./
-RUN bun install --frozen-lockfile --production \
-  && test "$(node node_modules/.bin/claude-agent-acp --version)" = "0.107.0" \
+RUN if [ "${INSTALL_CLAUDE_CODE}" = "on" ]; then bun install --frozen-lockfile --production \
+  && test "$(node node_modules/.bin/claude-agent-acp --version)" = "0.107.0"; \
+  else rm -f package.json bun.lock; fi \
   && rm -rf /root/.cache /root/.bun /usr/local/install/cache /tmp/*
 ENV XIONGBAO_ACP_ADAPTERS_DIR=/opt/xiongbao-acp
 # Where the agents' own state and the adapters' start folder live (acp-cloud.ts). Not the workspace: that is the
@@ -84,6 +88,8 @@ COPY shared/file-download.ts /shared/
 COPY shared/xiongbao-browser.ts shared/bot-browser.ts /shared/
 # The header names the server sends and src/wire-headers.ts reads (both sides take them from here).
 COPY shared/wire-headers.ts /shared/
+# What a turn left behind (src/workspace.ts lists it) and the version each listed file carries; neither imports anything.
+COPY shared/turn-artifacts.ts shared/file-version.ts /shared/
 RUN ln -s /app/node_modules /shared/node_modules
 
 # The external employees' host (src/acp-cloud.ts): the runner's own ACP host, which an owner's machine runs too.

@@ -749,6 +749,9 @@ export const auditEventTypes = [
    */
   "capability.changes_translated",
   "enterprise.setting_changed",
+  /* 路线图 T-17：管理员更新成员部门群组与频道允许访问部门。 */
+  "member.groups_updated",
+  "channel.allowed_groups_changed",
   // Turning SSO-required on ended the sessions made before it.
   "auth.sessions_revoked",
   /*

@@ -16,6 +16,12 @@ import {
 } from "../tenant/context";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
+import {
+  isPersonImTransport,
+  PERSON_IM_TRANSPORTS,
+  type PersonImTransport,
+  personImLabel,
+} from "./cards";
 import type { ExpoPushTransport } from "./push";
 import type { DeliveryStore } from "./store";
 import {
@@ -143,6 +149,12 @@ export function createDeliveryRouter(deps: {
     sms?: TextTransport;
     /** 微信 ClawBot 的发件箱出口（Task 8）；没有时发往微信的行记为失败。 */
     wechat?: TextTransport;
+    /** 飞书企业自建应用发件箱出口（路线图 T-11）；默认关闭（FEISHU_ENABLED）。 */
+    feishu?: TextTransport;
+    /** 钉钉 Stream 应用发件箱出口（路线图 T-12）；默认关闭（DINGTALK_ENABLED）。 */
+    dingtalk?: TextTransport;
+    /** 企业微信自建应用发件箱出口（路线图 T-12）；默认关闭（WECOM_ENABLED）。 */
+    wecom?: TextTransport;
     push?: ExpoPushTransport;
   };
   /**
@@ -211,12 +223,13 @@ export function createDeliveryRouter(deps: {
     }
     return false;
   }
-  /** 本人最近用过、还能进的那个微信绑定（「等你确认」没有对口绑定时回落用），没有就是 null。 */
-  async function wechatFallback(
+  /** 本人最近用过、还能进的对应 IM 绑定（「等你确认」没有对口绑定时回落用），没有就是 null。 */
+  async function personImFallback(
     ownerUserId: string,
+    transport: PersonImTransport,
   ): Promise<DeliveryBinding | null> {
     for (const binding of await deps.store.bindingsByUse(ownerUserId)) {
-      if (binding.transport !== "wechat") continue;
+      if (binding.transport !== transport) continue;
       if (binding.ownerUserId !== ownerUserId) continue;
       if (await deps.authoriseScope(binding)) return binding;
     }
@@ -310,13 +323,18 @@ export function createDeliveryRouter(deps: {
        * 的那个微信绑定，和逾期、清点一样（`notifyPerson`）。文字由微信出口按审批本身写（员工名、对话名、编号），
        * 所以这一行记在那个绑定的对话下。本人没打开微信、时间窗关着时照常不发。Slack / Teams 不回落。
        */
-      if (
-        (input.kind === "approval" || away) &&
-        deps.providers.wechat &&
-        !bindings.some((binding) => binding.transport === "wechat")
-      ) {
-        const fallback = await wechatFallback(scope.ownerUserId);
-        if (fallback) bindings.push(fallback);
+      for (const imTransport of PERSON_IM_TRANSPORTS) {
+        if (
+          (input.kind === "approval" || away) &&
+          deps.providers[imTransport] &&
+          !bindings.some((binding) => binding.transport === imTransport)
+        ) {
+          const fallback = await personImFallback(
+            scope.ownerUserId,
+            imTransport,
+          );
+          if (fallback) bindings.push(fallback);
+        }
       }
       for (const binding of bindings) {
         const open = inline.get(binding.id);
@@ -331,23 +349,32 @@ export function createDeliveryRouter(deps: {
           });
           continue;
         }
-        // 部署关了微信（`WECHAT_ENABLED`）：之前留下的微信绑定不再写行。
-        if (binding.transport === "wechat" && !deps.providers.wechat) continue;
+        // 部署关了对应人级 IM 通道（如 `WECHAT_ENABLED` / `FEISHU_ENABLED`）：之前留下的绑定不再写行。
+        if (
+          isPersonImTransport(binding.transport) &&
+          !deps.providers[binding.transport]
+        )
+          continue;
         let roundToClose: string | null = null;
-        if (binding.transport === "wechat" && input.kind === "reply" && !away) {
+        if (
+          isPersonImTransport(binding.transport) &&
+          input.kind === "reply" &&
+          !away
+        ) {
           /*
-           * 网页里发起的普通回复不推到微信：回复只发给入站来源为微信、还停在等人处理的那一轮（它在微信里停下等
-           * 审批，别处批了，后续的回复回到微信）。这一轮本来就是从微信发起的，回复属于那段对话，所以不看本人在
-           * 「消息发到哪里」开没开微信；员工的通知级别（「什么都别通知」）照样算。
+           * 网页里发起的普通回复不推到 IM：回复只发给入站来源为同一 IM、还停在等人处理的那一轮（在该 IM 里停下等
+           * 审批，别处批了，后续的回复回到原 IM）。这一轮本来就是从该 IM 发起的，回复属于那段对话，所以不看本人在
+           * 「消息发到哪里」开没开该通道；员工的通知级别（「什么都别通知」）照样算。
            */
           const last = await deps.store.latestInbox(binding.id);
-          if (last?.source !== "wechat" || last.state !== "accepted") continue;
+          if (last?.source !== binding.transport || last.state !== "accepted")
+            continue;
           roundToClose = last.id;
           if (!route.notify) {
             await deps.store.setInbox(
               roundToClose,
               "failed",
-              "员工设成了不通知，回复没有发到微信。",
+              `员工设成了不通知，回复没有发到${personImLabel(binding.transport)}。`,
             );
             continue;
           }
@@ -455,7 +482,11 @@ export function createDeliveryRouter(deps: {
     const later = heldAt ? { runAt: heldAt } : {};
     for (const binding of await deps.store.bindingsByUse(ping.ownerUserId)) {
       if (chosen.has(binding.transport)) continue;
-      if (binding.transport === "wechat" && !deps.providers.wechat) continue;
+      if (
+        isPersonImTransport(binding.transport) &&
+        !deps.providers[binding.transport]
+      )
+        continue;
       const carrier = await routeFor({
         ownerUserId: ping.ownerUserId,
         agentId: binding.agentId,
@@ -648,7 +679,7 @@ export function createDeliveryRouter(deps: {
             : text,
         kind: input.kind,
         requestId:
-          transport === "wechat" && input.wechatPrompt && requestId
+          isPersonImTransport(transport) && input.wechatPrompt && requestId
             ? wechatPromptRef(input.wechatPrompt, requestId)
             : requestId,
       });
@@ -754,8 +785,8 @@ export function createDeliveryRouter(deps: {
    * inbox for dedupe and visibility but not queued, since the caller is waiting for the answer.
    */
   async function converse(input: {
-    /** Slack/Teams 经 OpenTag 配对；`wechat` 由微信入站分流（delivery/wechat/inbound.ts）调用。 */
-    transport: ChatTransport | "wechat";
+    /** Slack/Teams 经 OpenTag 配对；`wechat` / `feishu` 由对应人级 IM 入站分流调用。 */
+    transport: ChatTransport | PersonImTransport;
     realm: string;
     identity: string;
     externalId: string;
@@ -774,7 +805,7 @@ export function createDeliveryRouter(deps: {
   async function converseAs(
     binding: NonNullable<Awaited<ReturnType<RouterStore["findBinding"]>>>,
     input: {
-      transport: ChatTransport | "wechat";
+      transport: ChatTransport | PersonImTransport;
       realm: string;
       externalId: string;
       text: string;
@@ -1092,7 +1123,7 @@ export function createDeliveryRouter(deps: {
           text: row.text,
           transport: row.transport,
           ...(sender ? { sender } : {}),
-          ...(row.transport === "wechat"
+          ...(isPersonImTransport(row.transport)
             ? {
                 context: {
                   ownerUserId: row.ownerUserId,

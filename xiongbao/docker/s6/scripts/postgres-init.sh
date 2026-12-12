@@ -19,6 +19,11 @@ APP_PW_FILE=/var/lib/postgresql/pgpassword-app
 WRITER_PW_FILE=/var/lib/postgresql/pgpassword-role-writer
 BIN=/usr/lib/postgresql/16/bin
 
+if [ ! -x "$BIN/initdb" ]; then
+  echo "postgres-init: EMBEDDED_POSTGRES=on requires the 'full' image flavor (built with XIONGBAO_IMAGE_FLAVOR=full); this image omits embedded PostgreSQL — provide an external DATABASE_URL or rebuild with XIONGBAO_IMAGE_FLAVOR=full." >&2
+  exit 1
+fi
+
 if [ ! -s "$DATA/PG_VERSION" ]; then
   # Created and owned here, as root, because this is the only step in a position to do it.
   #

@@ -8,7 +8,11 @@
  * A file made in a shared group carries that group's `channel_id` (migration 0231), and row security
  * then lets everyone in the group read it and nobody else, the same test every group row uses.
  */
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
+import {
+  channelMemberGroupAccessSql,
+  channelTenantGroupAccessSql,
+} from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   channelMemberships,
@@ -78,7 +82,21 @@ export function createMediaStore(database: Database): MediaStore {
           kind: generatedMedia.kind,
         })
         .from(generatedMedia)
-        .where(eq(generatedMedia.id, id))
+        .leftJoin(channels, eq(channels.id, generatedMedia.channelId))
+        .where(
+          and(
+            eq(generatedMedia.id, id),
+            or(
+              isNull(generatedMedia.channelId),
+              sql`current_setting('app.tenant_id', true) = 'platform'`,
+              and(
+                isNotNull(channels.id),
+                isNull(channels.deletedAt),
+                channelTenantGroupAccessSql(),
+              ),
+            ),
+          ),
+        )
         .limit(1);
       if (!row) return null;
       return {
@@ -120,6 +138,7 @@ export function mediaChannelOf(database: Database) {
           eq(groupBotThreads.agentId, agentId),
           eq(channels.tenantId, TEAM_TENANT),
           isNull(channels.deletedAt),
+          channelMemberGroupAccessSql(),
         ),
       )
       .limit(1);

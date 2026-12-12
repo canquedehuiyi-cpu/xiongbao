@@ -19,6 +19,10 @@ import {
 import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import type { AppVariables } from "../auth/guards";
+import {
+  channelGroupAccessSql,
+  channelMemberGroupAccessSql,
+} from "../auth/org-groups";
 import { englishName } from "../brand";
 import type { Database } from "../db/client";
 import {
@@ -210,6 +214,7 @@ export async function loadAttachmentForTurn(
     .where(
       and(
         eq(attachments.id, id),
+        channelMemberGroupAccessSql(),
         // The conversation this turn is running in, as a term in the same statement rather than as
         // a fact a caller looked up and passed. See {@link inTheTurnsChannel}.
         inTheTurnsChannel(database, turn.threadId),
@@ -761,7 +766,13 @@ export function createChannelAttachmentRoutes(
           eq(channelMemberships.userId, actor.id),
         ),
       )
-      .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+      .where(
+        and(
+          eq(channels.id, channelId),
+          isNull(channels.deletedAt),
+          channelGroupAccessSql(actor),
+        ),
+      )
       // Guarded like every other database call on these routes, and this is the one that runs
       // FIRST: without it a database that cannot answer takes the door out before the body is even
       // read, as a plain-text 500 the composer can only report as "could not upload".
@@ -943,6 +954,7 @@ export function createChannelAttachmentRoutes(
             and channel_memberships.user_id = ${actor.id}::text
           where channels.id = ${channelId}::text
             and channels.deleted_at is null
+            and ${channelGroupAccessSql(actor) ?? sql`true`}
         ),
         staged as (
           select count(*)::int as waiting
@@ -1392,6 +1404,7 @@ function visibleToActor(database: Database, actorId: string, id: string) {
             eq(channelMemberships.channelId, attachments.channelId),
             eq(channelMemberships.userId, actorId),
             isNull(channels.deletedAt),
+            channelMemberGroupAccessSql(),
           ),
         ),
     ),
@@ -1722,6 +1735,7 @@ export function createAttachmentRoutes(
                   eq(channelMemberships.channelId, attachments.channelId),
                   eq(channelMemberships.userId, actor.id),
                   isNull(channels.deletedAt),
+                  channelGroupAccessSql(actor),
                 ),
               ),
           ),
@@ -1792,7 +1806,13 @@ export function createAttachmentRoutes(
           eq(channelMemberships.userId, actor.id),
         ),
       )
-      .where(and(eq(attachments.id, id), eq(attachments.uploadedBy, actor.id)))
+      .where(
+        and(
+          eq(attachments.id, id),
+          eq(attachments.uploadedBy, actor.id),
+          channelGroupAccessSql(actor),
+        ),
+      )
       // Only the explanation is left to find, but a failure to find it is still not a 404: the
       // delete above already declined to withdraw anything, and answering "no such attachment"
       // because the second query failed would tell the composer to drop a row that is still there.

@@ -24,6 +24,10 @@ import {
 import type { AgentActor, AgentProfile } from "../agents/profile-types";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
+import {
+  allowedChannelMemberIds,
+  channelGroupAccessSql,
+} from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
@@ -529,14 +533,18 @@ export function createChannelStore(
   const ensureMappings = async (actor: AgentActor, channelIds: string[]) => {
     if (channelIds.length === 0) return;
     if (!isTenantFramed() || currentTenant() !== actor.id) return;
+    const groupFilter = channelGroupAccessSql(actor);
     const missing = await database
       .select({ channelId: channelMemberships.channelId })
       .from(channelMemberships)
+      .innerJoin(channels, eq(channels.id, channelMemberships.channelId))
       .where(
         and(
           inArray(channelMemberships.channelId, channelIds),
           eq(channelMemberships.userId, actor.id),
           eq(channelMemberships.tenantId, TEAM_TENANT),
+          isNull(channels.deletedAt),
+          groupFilter,
           notExists(
             database
               .select({ one: sql`1` })
@@ -607,11 +615,8 @@ export function createChannelStore(
     thread: { threadId: string; userId: string } | null,
     busy?: boolean,
   ): Promise<void> => {
-    const members = await database
-      .select({ userId: channelMemberships.userId })
-      .from(channelMemberships)
-      .where(eq(channelMemberships.channelId, channelId));
-    if (members.length === 0) return;
+    const memberIds = await allowedChannelMemberIds(database, channelId);
+    if (memberIds.length === 0) return;
 
     const notify = (event: ChannelActivityEvent) =>
       database.execute(
@@ -625,13 +630,8 @@ export function createChannelStore(
       ...(busy === undefined ? {} : { busy }),
     };
 
-    const owner =
-      thread && members.some((member) => member.userId === thread.userId)
-        ? thread
-        : null;
-    const others = members
-      .map((member) => member.userId)
-      .filter((userId) => userId !== owner?.userId);
+    const owner = thread && memberIds.includes(thread.userId) ? thread : null;
+    const others = memberIds.filter((userId) => userId !== owner?.userId);
 
     if (owner) {
       // Fixed-width UTC to the microsecond, so two stamps compare as strings.
@@ -839,7 +839,13 @@ export function createChannelStore(
           agentProfiles,
           eq(agentProfiles.agentId, channelAgents.agentId),
         )
-        .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+        .where(
+          and(
+            eq(channels.id, channelId),
+            isNull(channels.deletedAt),
+            channelGroupAccessSql(actor),
+          ),
+        )
         .orderBy(asc(channelAgents.agentId));
 
       const first = rows[0];
@@ -861,6 +867,7 @@ export function createChannelStore(
         MAX_CHANNEL_PAGE,
       );
       const cursor = decodeChannelCursor(query.cursor);
+      const groupFilter = channelGroupAccessSql(actor);
 
       /*
        * The page of channels is chosen first, and the agents are joined to that page.
@@ -892,6 +899,7 @@ export function createChannelStore(
         .where(
           and(
             isNull(channels.deletedAt),
+            groupFilter,
             // One row comparison over the whole sort key, which only reads as "everything after the
             // cursor" because every part of that key descends. See ROSTER_ORDER.
             cursor
@@ -975,6 +983,7 @@ export function createChannelStore(
             // on two snapshots, so a delete that commits between them would otherwise hand back a
             // channel this person can no longer see.
             isNull(channels.deletedAt),
+            groupFilter,
           ),
         )
         // The same order the page was chosen in, since the rows below are read in order.
@@ -1049,6 +1058,7 @@ export function createChannelStore(
                       and(
                         eq(channels.id, channelId),
                         isNull(channels.deletedAt),
+                        channelGroupAccessSql(actor),
                       ),
                     ),
                 ),
@@ -1105,7 +1115,11 @@ export function createChannelStore(
                 .select({ one: sql`1` })
                 .from(channels)
                 .where(
-                  and(eq(channels.id, channelId), isNull(channels.deletedAt)),
+                  and(
+                    eq(channels.id, channelId),
+                    isNull(channels.deletedAt),
+                    channelGroupAccessSql(actor),
+                  ),
                 ),
             ),
           ),
@@ -1128,7 +1142,13 @@ export function createChannelStore(
                 eq(channelMemberships.userId, actor.id),
               ),
             )
-            .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)));
+            .where(
+              and(
+                eq(channels.id, channelId),
+                isNull(channels.deletedAt),
+                channelGroupAccessSql(actor),
+              ),
+            );
           // Not a member, no such channel, or a deleted one: the same answer every way.
           if (!row) throw new ChannelNotFoundError(channelId);
           if (row.starter !== actor.id)
@@ -1143,15 +1163,15 @@ export function createChannelStore(
             });
           if (!renamed) throw new ChannelNotFoundError(channelId);
 
-          const members = await transaction
-            .select({ userId: channelMemberships.userId })
-            .from(channelMemberships)
-            .where(eq(channelMemberships.channelId, channelId));
+          const memberIds = await allowedChannelMemberIds(
+            transaction,
+            channelId,
+          );
 
-          // Every member, on commit, like a summary: the name is the conversation's, not one person's.
+          // Every authorized member, on commit, like a summary: the name is the conversation's, not one person's.
           const event: ChannelActivityEvent = {
             channelId,
-            memberIds: members.map((member) => member.userId),
+            memberIds,
             lastMessage: null,
             lastMessageAt: null,
             lastMessageAgentId: null,
@@ -1186,7 +1206,9 @@ export function createChannelStore(
                 eq(channelMemberships.userId, actor.id),
               ),
             )
-            .where(eq(channels.id, channelId));
+            .where(
+              and(eq(channels.id, channelId), channelGroupAccessSql(actor)),
+            );
           // Not a member, or no such channel: the same answer either way.
           if (!row) throw new ChannelNotFoundError(channelId);
           // Package channels are configuration; the sync that wrote them owns them.
@@ -1249,10 +1271,10 @@ export function createChannelStore(
           // Read on this transaction, so the members told are the ones the channel had when it was
           // hidden. Soft leaves the membership rows in place, so this reads the same list a repeat
           // call would.
-          const members = await transaction
-            .select({ userId: channelMemberships.userId })
-            .from(channelMemberships)
-            .where(eq(channelMemberships.channelId, channelId));
+          const memberIds = await allowedChannelMemberIds(
+            transaction,
+            channelId,
+          );
 
           /*
            * Announced inside the transaction, so it is delivered on commit and a refused delete —
@@ -1264,7 +1286,7 @@ export function createChannelStore(
            */
           const event: ChannelActivityEvent = {
             channelId,
-            memberIds: members.map((member) => member.userId),
+            memberIds,
             lastMessage: null,
             lastMessageAt: null,
             lastMessageAgentId: null,
@@ -1300,6 +1322,7 @@ export function createChannelStore(
               and(
                 eq(channelMemberships.channelId, channelId),
                 eq(channelMemberships.userId, actor.id),
+                channelGroupAccessSql(actor),
               ),
             );
           // Not a member, no such channel, or a deleted one: the same answer every way, so belonging
@@ -1378,11 +1401,10 @@ export function createChannelStore(
           // Nothing changed, so there is nothing to announce: a stale report is not news.
           if (applied.length === 0 && !opened) return;
 
-          const members = await transaction
-            .select({ userId: channelMemberships.userId })
-            .from(channelMemberships)
-            .where(eq(channelMemberships.channelId, channelId));
-          const memberIds = members.map((member) => member.userId);
+          const memberIds = await allowedChannelMemberIds(
+            transaction,
+            channelId,
+          );
 
           // Announced inside the transaction, so it is delivered on commit and a write that rolls
           // back is never announced. The payload carries the members because the writer has already
@@ -1489,6 +1511,7 @@ export function createChannelStore(
           and(
             eq(channelMemberships.channelId, channelId),
             eq(channelMemberships.userId, actor.id),
+            channelGroupAccessSql(actor),
           ),
         )
         .limit(1);

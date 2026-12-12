@@ -417,6 +417,13 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/codex" --no-save --no-audit --no-fund --ignore-scripts @openai/codex@0.166.0
           "$RUNNER_TEMP/codex/node_modules/.bin/codex" --version
+      # `hard-v2` 中的 `repo-refactor-20` 需要与仓库 devDependencies 一致的 TypeScript 5.9.3 执行严格类型检查。
+      - name: Install TypeScript 5.9.3 for repo-refactor-20 checker
+        if: contains(inputs.tasks, 'hard-v2') || contains(inputs.tasks, 'repo-refactor-20')
+        run: |
+          npm install --prefix "$RUNNER_TEMP/eval-tsc" --no-save --no-audit --no-fund --ignore-scripts typescript@5.9.3
+          echo "$RUNNER_TEMP/eval-tsc/node_modules/.bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/eval-tsc/node_modules/.bin/tsc" --version
       # Excel、Word、PPT 三道交付题的判分只读本地文件（python 库），Codex 侧也做；只在点了交付题时装（不装网页题的 Chromium）。
       - name: Install the deliverables checkers (python office libraries, LibreOffice)
         if: contains(inputs.tasks, 'deliv')
@@ -442,6 +449,7 @@ jobs:
           EVAL_SEED: ${{ github.run_id }}-${{ github.run_attempt }}
           EVAL_OUT: ${{ runner.temp }}/employee-eval
           CODEX_BIN: ${{ runner.temp }}/codex/node_modules/.bin/codex
+          EVAL_TSC_BIN: ${{ runner.temp }}/eval-tsc/node_modules/typescript/bin/tsc
           # The runner is the disposable sandbox, as it is for the Xiongbao employee's commands; Codex's
           # own Linux sandbox needs user namespaces the hosted runner does not reliably allow.
           EVAL_CODEX_SANDBOX: danger-full-access

@@ -21,7 +21,10 @@ import {
   withQuestionParking,
 } from "../src/approvals/questions";
 import { createApprovalStore } from "../src/approvals/store";
-import { approvalAction } from "../src/approvals/types";
+import {
+  type ApprovalContinuation,
+  approvalAction,
+} from "../src/approvals/types";
 import type { AppVariables } from "../src/auth/guards";
 import {
   createGroupConversations,
@@ -59,6 +62,7 @@ import { createTaskRoutes } from "../src/tasks/routes";
 import { roundOnCard } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { carryOnRunnerCard } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -1367,6 +1371,654 @@ test("reviewing a tracked awaiting_review card logs reviewed", async () => {
   ).toEqual([["reviewed", `user:${tenantId}`, { via: "review" }]]);
   expect((await review()).status).toBe(409);
   expect(await eventsOf(tenantId, id)).toHaveLength(1);
+});
+
+/**
+ * 审计 F04：普通单聊（没人跟进的卡）里一轮停下来等审批，人点了「允许一次」或「拒绝」，审批续跑的那一轮
+ * 是同一件活的后半段：挂在原来那张卡上，不再开第二张卡、不再扣第二次本月任务；拒绝了，那张卡如实结束，
+ * 不说「待查收」。续跑和审批续跑循环（`approvals/resume-sweep.ts`）一样，经服务端的 `createTurnRunner`
+ * 带着原来那一轮的快照进真的 runner。
+ */
+describe("an approval in a plain chat turn", () => {
+  /** 一轮普通单聊：要写文件，审批开在这一轮的 run id 上，这一轮随后结束（等人决定）。 */
+  async function parkedChat(label: string) {
+    const tenantId = await tenant(label);
+    const agentId = `agent-${suite}-${label}`;
+    const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+    let approvalId = "";
+    const runId = await turn({
+      tenantId,
+      agentId,
+      threadId,
+      ask: `保存${label}.txt，等待批准`,
+      events: reply("需要你批准写文件。"),
+      during: async (round) => {
+        approvalId = (
+          await openApproval(tenantId, agentId, threadId, round, label)
+        ).id;
+      },
+    });
+    return { tenantId, agentId, threadId, runId, approvalId };
+  }
+
+  /**
+   * 一轮经服务端 `createTurnRunner`（带 `serverTurnScope`）进真的 runner 的轮次：审批续跑循环的续跑、
+   * 或者例行任务那样自己开卡（`cardOwnedByCaller` + 自己的 `runRef`）的入口。`during` 在员工「想」的
+   * 时候跑，工具在这里开审批。返回这一轮自己的 run id。
+   */
+  async function headless(input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    says: string;
+    continuation?: {
+      snapshot: ApprovalContinuation;
+      result: { content: string };
+      messageId: string;
+    };
+    cardOwnedByCaller?: boolean;
+    runRef?: string;
+    during?: (runId: string) => Promise<void>;
+  }): Promise<string> {
+    let ownRun = "";
+    class HeadlessAgent extends AbstractAgent {
+      override async runAgent(
+        parameters?: RunAgentParameters,
+        subscriber?: AgentSubscriber,
+      ): Promise<RunAgentResult> {
+        const run = parameters as RunAgentInput;
+        ownRun = run.runId;
+        await input.during?.(run.runId);
+        const messageId = `reply-${run.runId}`;
+        const emit = (event: BaseEvent) =>
+          subscriber?.onEvent?.({ event } as Parameters<
+            NonNullable<AgentSubscriber["onEvent"]>
+          >[0]);
+        emit({
+          type: EventType.RUN_STARTED,
+          threadId: run.threadId,
+          runId: run.runId,
+        });
+        emit({
+          type: EventType.TEXT_MESSAGE_START,
+          messageId,
+          role: "assistant",
+        });
+        emit({
+          type: EventType.TEXT_MESSAGE_CONTENT,
+          messageId,
+          delta: input.says,
+        });
+        emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+        emit({
+          type: EventType.RUN_FINISHED,
+          threadId: run.threadId,
+          runId: run.runId,
+        });
+        this.messages = [
+          ...this.messages,
+          { id: messageId, role: "assistant", content: input.says },
+        ] as typeof this.messages;
+        return { result: undefined, newMessages: [] };
+      }
+      run() {
+        return EMPTY;
+      }
+    }
+    const runner = createTurnRunner({
+      admission: async ({ signal }) => signal ?? new AbortController().signal,
+      intelligence: {
+        getOrCreateThread: async (params: { threadId: string }) => ({
+          thread: { id: params.threadId },
+          created: false,
+        }),
+        getThreadMessages: async () => ({ messages: [] }),
+        ɵacquireThreadLock: async (params: {
+          threadId: string;
+          runId: string;
+        }) => ({
+          threadId: params.threadId,
+          runId: params.runId,
+          joinToken: "test",
+        }),
+        ɵrenewThreadLock: async () => ({ ttlSeconds: 20 }),
+        ɵcleanupThreadLock: async () => undefined,
+      } as never,
+      runner: new PostgresAgentRunner(database, projector, quota) as never,
+      buildAgentFor: async () => new HeadlessAgent({ agentId: input.agentId }),
+    });
+    await runAsTenant(input.tenantId, () =>
+      runner({
+        ownerUserId: input.tenantId,
+        routineId: "approval",
+        agentId: input.agentId,
+        threadId: input.threadId,
+        instruction: "",
+        ...(input.continuation ? { continuation: input.continuation } : {}),
+        ...(input.cardOwnedByCaller ? { cardOwnedByCaller: true } : {}),
+        ...(input.runRef ? { runRef: input.runRef } : {}),
+      }),
+    );
+    return ownRun;
+  }
+
+  /**
+   * 审批续跑循环做的那一次续跑：和 `resume-sweep.ts` 一样，快照取自审批行上存着的
+   * `action.continuation`，加上这次决定的结果。返回续跑自己的 run id。
+   */
+  async function carriedOn(input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    approvalId: string;
+    result: string;
+    says: string;
+    during?: (runId: string) => Promise<void>;
+  }): Promise<string> {
+    const request = await runAsTenant(input.tenantId, () =>
+      approvals.get(input.tenantId, input.approvalId),
+    );
+    const snapshot = request.action.continuation;
+    if (!snapshot) throw new Error("the approval holds no continuation");
+    return headless({
+      ...input,
+      continuation: {
+        snapshot,
+        result: { content: input.result },
+        messageId: `resume-${randomUUID()}`,
+      },
+    });
+  }
+
+  /** 这位员工名下的卡，等它们不再变化再读（看板写入是发出去不等的）。 */
+  const settledCards = async (tenantId: string, agentId: string) => {
+    let previous = "";
+    let rows = await cardsOf(tenantId, eq(tasks.executorAgentId, agentId));
+    for (let stable = 0, attempt = 0; stable < 3 && attempt < 60; attempt++) {
+      await settle(25);
+      rows = await cardsOf(tenantId, eq(tasks.executorAgentId, agentId));
+      const now = JSON.stringify(
+        rows.map((row) => [row.id, row.status, row.pendingApprovalId]),
+      );
+      stable = now === previous ? stable + 1 : 0;
+      previous = now;
+    }
+    return rows;
+  };
+
+  test("allowed once, the carried-on turn finishes the same card and the month counts one task", async () => {
+    const parked = await parkedChat("allow-once");
+    const { tenantId, agentId } = parked;
+    // 这一轮结束了，卡还在等人：「需要操作」，挂着这条审批。
+    let rows = await settledCards(tenantId, agentId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.runRef).toBe(parked.runId);
+    expect(rows[0]?.status).toBe("needs_action");
+    expect(rows[0]?.pendingApprovalId).toBe(parked.approvalId);
+    expect(await tasksUsed(tenantId)).toBe(1);
+
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, parked.approvalId, "allow_once", "web"),
+    );
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["running"]);
+
+    const continuationRun = await carriedOn({
+      ...parked,
+      result: "saved",
+      says: "已保存 allow-once.txt。",
+    });
+    expect(continuationRun).not.toBe(parked.runId);
+    rows = await settledCards(tenantId, agentId);
+    // 一件活一张卡：续跑没有另开一张，卡还是原来那一轮的，做完了等查收。
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.runRef).toBe(parked.runId);
+    expect(rows[0]?.status).toBe("awaiting_review");
+    expect(rows[0]?.pendingApprovalId).toBeNull();
+    // 本月任务只算一次：卡上的计量和本月的计数都是 1。
+    expect(rows.reduce((sum, row) => sum + row.quotaUnits, 0)).toBe(1);
+    expect(await tasksUsed(tenantId)).toBe(1);
+
+    // 再点一次「允许一次」：已经决定过了，什么都不变。
+    await expect(
+      runAsTenant(tenantId, () =>
+        approvals.decide(tenantId, parked.approvalId, "allow_once", "web"),
+      ),
+    ).rejects.toThrow();
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["awaiting_review"]);
+    expect(await tasksUsed(tenantId)).toBe(1);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+
+  test("declined, the carried-on turn stays on the same card, which ends declined rather than waiting for review", async () => {
+    const parked = await parkedChat("decline");
+    const { tenantId, agentId } = parked;
+    await settledCards(tenantId, agentId);
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, parked.approvalId, "deny", "web"),
+    );
+    let rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["failed"]);
+
+    // 被拒之后员工照样接着说一句（「好的，没有写」），这一轮好好地结束了，卡也不能因此变回「待查收」。
+    await carriedOn({
+      ...parked,
+      result: "The person declined this action. It was not carried out.",
+      says: "好的，没有保存 decline.txt。",
+    });
+    rows = await settledCards(tenantId, agentId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.runRef).toBe(parked.runId);
+    expect(rows[0]?.status).toBe("failed");
+    expect(rows[0]?.pendingApprovalId).toBeNull();
+    expect(rows.reduce((sum, row) => sum + row.quotaUnits, 0)).toBe(1);
+    expect(await tasksUsed(tenantId)).toBe(1);
+
+    // 再点、再读：同一个结果。
+    await expect(
+      runAsTenant(tenantId, () =>
+        approvals.decide(tenantId, parked.approvalId, "deny", "web"),
+      ),
+    ).rejects.toThrow();
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["failed"]);
+    expect(await tasksUsed(tenantId)).toBe(1);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+
+  /** 审批被撤回、不再续跑（子代理收尾时 `withdrawPending(resume: false)`）。 */
+  const withdraw = (tenantId: string, runId: string) =>
+    runAsTenant(tenantId, async () => {
+      const policy = approvals.policy;
+      if (!policy) throw new Error("the approval store has no policy");
+      return policy.withdrawPending(
+        tenantId,
+        "交回了",
+        (action) => action.runId === runId,
+        { resume: false },
+      );
+    });
+
+  test("withdrawn without a carry-on after the turn ended, the card does not stay waiting on it and can be filed away", async () => {
+    const parked = await parkedChat("withdraw-after");
+    const { tenantId, agentId } = parked;
+    await settledCards(tenantId, agentId);
+    expect(await withdraw(tenantId, parked.runId)).toEqual([parked.approvalId]);
+    const rows = await settledCards(tenantId, agentId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("awaiting_review");
+    expect(rows[0]?.pendingApprovalId).toBeNull();
+    expect(
+      await projector.archived({ tenantId, taskId: rows[0]?.id ?? "" }),
+    ).toBe(true);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+
+  test("withdrawn to be carried on (a rule now allows it), the card is running again rather than waiting on it", async () => {
+    const parked = await parkedChat("withdraw-resume");
+    const { tenantId, agentId } = parked;
+    await settledCards(tenantId, agentId);
+    const withdrawn = await runAsTenant(tenantId, async () => {
+      const policy = approvals.policy;
+      if (!policy) throw new Error("the approval store has no policy");
+      return policy.withdrawPending(
+        tenantId,
+        "规则允许了",
+        (action) => action.runId === parked.runId,
+      );
+    });
+    expect(withdrawn).toEqual([parked.approvalId]);
+    const rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => [row.status, row.pendingApprovalId])).toEqual([
+      ["running", null],
+    ]);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+
+  test("withdrawn while the turn is still running, the turn's end does not park the card on it either", async () => {
+    const tenantId = await tenant("withdraw-before");
+    const agentId = `agent-${suite}-withdraw-before`;
+    const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+    let approvalId = "";
+    await turn({
+      tenantId,
+      agentId,
+      threadId,
+      ask: "保存withdraw-before.txt",
+      events: reply("需要你批准写文件。"),
+      during: async (round) => {
+        approvalId = (
+          await openApproval(tenantId, agentId, threadId, round, "wd-before")
+        ).id;
+        await settle(50);
+        expect(await withdraw(tenantId, round)).toEqual([approvalId]);
+      },
+    });
+    const rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => [row.status, row.pendingApprovalId])).toEqual([
+      ["awaiting_review", null],
+    ]);
+    // 停卡的写入晚于撤回落地（发出去不等的写入可能这样排）：已经决定过的审批不再把卡停住。
+    await projector.needsAction({
+      tenantId,
+      runRef: rows[0]?.runRef ?? "",
+      approvalId,
+    });
+    expect(
+      (await settledCards(tenantId, agentId)).map((row) => row.status),
+    ).toEqual(["awaiting_review"]);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, approvalId)),
+    );
+  });
+
+  test("a turn started from inside the carried-on turn (a subagent) files its own card and leaves the carried-on card alone", async () => {
+    const parked = await parkedChat("nested");
+    const { tenantId, agentId } = parked;
+    await settledCards(tenantId, agentId);
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, parked.approvalId, "allow_once", "web"),
+    );
+    await settledCards(tenantId, agentId);
+    let nestedRun = "";
+    let midway: { runRef: string | null; status: string }[] = [];
+    await carriedOn({
+      ...parked,
+      result: "saved",
+      says: "做完了，子任务的结果也收好了。",
+      during: async () => {
+        nestedRun = await turn({
+          tenantId,
+          agentId,
+          threadId: `sub-${suite}-${randomUUID().slice(0, 8)}`,
+          ask: "子任务",
+          events: reply("子任务完成"),
+        });
+        midway = (await settledCards(tenantId, agentId)).map((row) => ({
+          runRef: row.runRef,
+          status: row.status,
+        }));
+      },
+    });
+    // 嵌套那一轮结束、续跑还在跑：它有自己的卡，原来那张卡还在进行中。
+    expect(midway).toEqual([
+      { runRef: parked.runId, status: "running" },
+      { runRef: nestedRun, status: "awaiting_review" },
+    ]);
+    const rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => [row.runRef, row.status])).toEqual([
+      [parked.runId, "awaiting_review"],
+      [nestedRun, "awaiting_review"],
+    ]);
+    // 续跑没再扣；嵌套那一轮是另一件活，照常算一次。
+    expect(await tasksUsed(tenantId)).toBe(2);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+
+  test("a carried-on turn that stops on a second approval parks the same card on it, and that one's carry-on finishes it, still one task", async () => {
+    const parked = await parkedChat("chain");
+    const { tenantId, agentId, threadId } = parked;
+    await settledCards(tenantId, agentId);
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, parked.approvalId, "allow_once", "web"),
+    );
+    await settledCards(tenantId, agentId);
+    let second = "";
+    await carriedOn({
+      ...parked,
+      result: "saved",
+      says: "第一个写好了，第二个也要你批准。",
+      during: async (round) => {
+        second = (
+          await openApproval(tenantId, agentId, threadId, round, "chain-2")
+        ).id;
+      },
+    });
+    let rows = await settledCards(tenantId, agentId);
+    // 第二个审批还等着人：还是这一张卡，停在需要操作上，挂着第二个审批。
+    expect(
+      rows.map((row) => [row.runRef, row.status, row.pendingApprovalId]),
+    ).toEqual([[parked.runId, "needs_action", second]]);
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, second, "allow_once", "web"),
+    );
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["running"]);
+    await carriedOn({
+      ...parked,
+      approvalId: second,
+      result: "saved",
+      says: "两个都写好了。",
+    });
+    rows = await settledCards(tenantId, agentId);
+    expect(
+      rows.map((row) => [row.runRef, row.status, row.pendingApprovalId]),
+    ).toEqual([[parked.runId, "awaiting_review", null]]);
+    expect(await tasksUsed(tenantId)).toBe(1);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(inArray(approvalRequests.id, [parked.approvalId, second])),
+    );
+  });
+
+  test("a carried-on turn that stops on a question parks the same card on it", async () => {
+    const parked = await parkedChat("chain-ask");
+    const { tenantId, agentId, threadId } = parked;
+    await settledCards(tenantId, agentId);
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, parked.approvalId, "allow_once", "web"),
+    );
+    await settledCards(tenantId, agentId);
+    let question = "";
+    const board = withQuestionParking(projector, questions);
+    const request = await runAsTenant(tenantId, () =>
+      approvals.get(tenantId, parked.approvalId),
+    );
+    const snapshot = request.action.continuation;
+    if (!snapshot) throw new Error("no continuation");
+    // 续跑这一轮里员工 ask_person：问题记在续跑自己的 run id 下，同时记着它所属的那张卡。
+    const continuationRun = await new Promise<string>((resolve, reject) => {
+      const runner = new PostgresAgentRunner(database, board, quota);
+      const runId = `run-${suite}-${randomUUID().slice(0, 8)}`;
+      const agent = {
+        agentId,
+        messages: [],
+        abortRun: () => undefined,
+        runAgent: async (
+          _input: RunAgentInput,
+          handlers: { onEvent: (arg: { event: BaseEvent }) => void },
+        ) => {
+          await settle(20);
+          question = await askPerson(tenantId, agentId, threadId, runId, "q");
+          for (const event of reply("要先问你一句。"))
+            handlers.onEvent({ event });
+        },
+      } as unknown as AbstractAgent;
+      runAsTenant(tenantId, () =>
+        carryOnRunnerCard(parked.runId, () =>
+          runner
+            .run({
+              threadId,
+              agent,
+              input: {
+                runId,
+                threadId,
+                state: {},
+                tools: [],
+                context: [],
+                forwardedProps: {},
+                messages: [
+                  { id: `msg-${randomUUID()}`, role: "user", content: "继续" },
+                ],
+              } as unknown as RunAgentInput,
+            })
+            .subscribe({ complete: () => resolve(runId), error: reject }),
+        ),
+      );
+    });
+    expect(continuationRun).not.toBe(parked.runId);
+    const rows = await settledCards(tenantId, agentId);
+    expect(
+      rows.map((row) => [row.runRef, row.status, row.pendingApprovalId]),
+    ).toEqual([[parked.runId, "needs_action", question]]);
+    expect(await tasksUsed(tenantId)).toBe(1);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+
+  test("an entry that files its own card under its own key (a routine) carries on after an approval on that card, still one task", async () => {
+    const tenantId = await tenant("routine-approval");
+    const agentId = `agent-${suite}-routine-approval`;
+    const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+    const routineRun = `routine_run_${randomUUID()}`;
+    // 例行任务先在自己的 key 下开卡并扣一次（`routines/runner.ts`），再让这一轮跑。
+    await projector.opened({
+      tenantId,
+      title: "每天整理日报",
+      executorAgentId: agentId,
+      source: "routine",
+      triggerSource: "routine",
+      channelRef: threadId,
+      runRef: routineRun,
+    });
+    expect(await tasksUsed(tenantId)).toBe(1);
+    let approvalId = "";
+    const firing = await headless({
+      tenantId,
+      agentId,
+      threadId,
+      says: "需要你批准写文件。",
+      cardOwnedByCaller: true,
+      runRef: routineRun,
+      during: async (round) => {
+        approvalId = (
+          await openApproval(tenantId, agentId, threadId, round, "routine")
+        ).id;
+      },
+    });
+    expect(firing).not.toBe(routineRun);
+    let rows = await settledCards(tenantId, agentId);
+    expect(
+      rows.map((row) => [row.runRef, row.status, row.pendingApprovalId]),
+    ).toEqual([[routineRun, "needs_action", approvalId]]);
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, approvalId, "allow_once", "web"),
+    );
+    await carriedOn({
+      tenantId,
+      agentId,
+      threadId,
+      approvalId,
+      result: "saved",
+      says: "日报写好了。",
+    });
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => [row.runRef, row.status])).toEqual([
+      [routineRun, "awaiting_review"],
+    ]);
+    expect(await tasksUsed(tenantId)).toBe(1);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, approvalId)),
+    );
+  });
+});
+
+test("a carried-on turn whose card is gone is asked the month like any new card (审计 F04)", async () => {
+  const tenantId = await tenant("carry-missing");
+  const agentId = `agent-${suite}-carry-missing`;
+  const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+  const asked: string[] = [];
+  const counting = {
+    ...quota,
+    assertCapacity: async (
+      ...args: Parameters<typeof quota.assertCapacity>
+    ) => {
+      asked.push(args[1]);
+      return quota.assertCapacity(...args);
+    },
+  } as typeof quota;
+  const carry = (cardRef: string) =>
+    new Promise<string>((resolve, reject) => {
+      const runner = new PostgresAgentRunner(database, projector, counting);
+      const runId = `run-${suite}-${randomUUID().slice(0, 8)}`;
+      const agent = {
+        agentId,
+        messages: [],
+        abortRun: () => undefined,
+        runAgent: async (
+          _input: RunAgentInput,
+          handlers: { onEvent: (arg: { event: BaseEvent }) => void },
+        ) => {
+          for (const event of reply("接着做完了。"))
+            handlers.onEvent({ event });
+        },
+      } as unknown as AbstractAgent;
+      runAsTenant(tenantId, () =>
+        carryOnRunnerCard(cardRef, () =>
+          runner
+            .run({
+              threadId,
+              agent,
+              input: {
+                runId,
+                threadId,
+                state: {},
+                tools: [],
+                context: [],
+                forwardedProps: {},
+                messages: [
+                  { id: `msg-${randomUUID()}`, role: "user", content: "继续" },
+                ],
+              } as unknown as RunAgentInput,
+            })
+            .subscribe({ complete: () => resolve(runId), error: reject }),
+        ),
+      );
+    });
+  // The card it carries on is there: no second charge, and the month is not asked.
+  const existing = `run-${suite}-carry-existing`;
+  await projector.opened({
+    tenantId,
+    title: "已有的卡",
+    executorAgentId: agentId,
+    source: "chat",
+    channelRef: threadId,
+    runRef: existing,
+  });
+  await carry(existing);
+  expect(asked).toEqual([]);
+  // The card is gone (or never was): the turn files a new one, so the month is asked first.
+  await carry(`run-${suite}-carry-gone`);
+  expect(asked).toEqual(["tasksPerMonth"]);
 });
 
 /**

@@ -6,19 +6,35 @@
  * shape as the computer boundary in `computer/policy-store.ts`, and for the same reason: a switch
  * that applies on one replica out of N reads as working while it does not.
  */
-import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  gte,
+  inArray,
+  isNull,
+  lt,
+  notExists,
+  sql,
+} from "drizzle-orm";
+import { normalizeOrgGroups } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   actionRecords,
   capabilitySettings,
+  channels,
   enterpriseSettings,
+  modelTokenCalls,
   modelUsage,
   networkPolicies,
+  revokedAccess,
   scimGroups,
   userRoles,
   users,
 } from "../db/schema";
 import { currentEdition, PERSONAL_ENTERPRISE_SETTINGS } from "../edition";
+import { isPersonTenant, runAsTenant } from "../tenant/context";
 import type { CapabilityRow, Member } from "./capabilities";
 
 export const ENTERPRISE_TOPIC = "enterprise_settings_changed";
@@ -474,7 +490,298 @@ export function createEnterpriseStore(database: Database) {
         .where(inArray(users.id, ids));
       return new Map(rows.map((row) => [row.id, row.email]));
     },
+
+    /** 活跃成员总数（剔除已通过 SCIM 停用或管理员封禁在 `revoked_access` 中的账号，路线图 T-17）。 */
+    async activeUserCount(): Promise<number> {
+      const [row] = await database
+        .select({ total: sql<number>`count(*)::int` })
+        .from(users)
+        .where(
+          notExists(
+            database
+              .select({ one: sql`1` })
+              .from(revokedAccess)
+              .where(
+                sql`lower(btrim(${revokedAccess.email})) = lower(btrim(${users.email}))`,
+              ),
+          ),
+        );
+      return Number(row?.total ?? 0);
+    },
+
+    /** 管理员同步/更新单个成员的部门群组（`users.groups`），并广播全副本刷新权限快照。 */
+    async setMemberGroups(
+      userId: string,
+      groups: readonly string[],
+    ): Promise<{ id: string; email: string; groups: string[] } | null> {
+      const normalized = normalizeOrgGroups(groups);
+      return database.transaction(async (tx) => {
+        const [updated] = await tx
+          .update(users)
+          .set({ groups: normalized, updatedAt: new Date() })
+          .where(eq(users.id, userId))
+          .returning({
+            id: users.id,
+            email: users.email,
+            groups: users.groups,
+          });
+        if (!updated) return null;
+        await announce(tx);
+        return updated;
+      });
+    },
+
+    /** 管理员更新频道的允许访问部门列表（`channels.allowed_groups`）。须在 `platform` 帧内调用。 */
+    async setChannelAllowedGroups(
+      channelId: string,
+      allowedGroups: readonly string[],
+    ): Promise<{ id: string; name: string; allowedGroups: string[] } | null> {
+      const normalized = normalizeOrgGroups(allowedGroups);
+      const [updated] = await database
+        .update(channels)
+        .set({ allowedGroups: normalized })
+        .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+        .returning({
+          id: channels.id,
+          name: channels.name,
+          allowedGroups: channels.allowedGroups,
+        });
+      return updated ?? null;
+    },
+
+    /**
+     * 按组织部门（`users.groups`）归集近 `sinceDays` 天内的模型 Token 用量（路线图 T-17）。
+     *
+     * 因 `model_token_calls` 强制执行属主 RLS（`tenant_id = current_setting('app.tenant_id', true)`），
+     * 按成员租户帧逐一聚合，既满足非特权 `xiongbao_app` 角色隔离约束，又同步产出不重复计数的全组织总计 `totals`。
+     * 部门桶键按大小写不敏感归一化（与 RBAC 判定语义保持一致），保留确定性展示标签；
+     * 与 `quota/token-usage.ts` 保持同一口径：缺失用量回执时不伪造为 `0`，而是保留 `null` 并返回
+     * `reportedCalls` / `partialCalls` / `unknownUsageCalls` / `unsettledCalls` / `complete`。
+     */
+    async groupCostSummary(sinceDays: number): Promise<GroupCostSummary> {
+      const since = new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000);
+      const people = await database
+        .select({ id: users.id, groups: users.groups })
+        .from(users);
+
+      const nullableCount = (
+        value: string | number | null | undefined,
+      ): number | null => {
+        if (value === null || value === undefined) return null;
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      const addNullable = (
+        acc: number | null,
+        next: number | null,
+      ): number | null => {
+        if (next === null) return acc;
+        return (acc ?? 0) + next;
+      };
+
+      const rowTotal = sql`coalesce(${modelTokenCalls.totalTokens}, ${modelTokenCalls.inputTokens} + ${modelTokenCalls.outputTokens})`;
+
+      const buckets = new Map<
+        string,
+        {
+          label: string;
+          members: Set<string>;
+          calls: number;
+          reportedCalls: number;
+          partialCalls: number;
+          unknownUsageCalls: number;
+          unsettledCalls: number;
+          inputTokens: number | null;
+          cachedInputTokens: number | null;
+          outputTokens: number | null;
+          totalTokens: number | null;
+        }
+      >();
+      const totals = {
+        members: 0,
+        calls: 0,
+        reportedCalls: 0,
+        partialCalls: 0,
+        unknownUsageCalls: 0,
+        unsettledCalls: 0,
+        inputTokens: null as number | null,
+        cachedInputTokens: null as number | null,
+        outputTokens: null as number | null,
+        totalTokens: null as number | null,
+        complete: true,
+      };
+
+      for (const person of people) {
+        if (!isPersonTenant(person.id)) continue;
+        const [usage] = await runAsTenant(person.id, () =>
+          database
+            .select({
+              calls: sql<number>`count(*)::int`,
+              reportedCalls: sql<number>`count(*) filter (where ${modelTokenCalls.usageStatus} = 'reported')::int`,
+              partialCalls: sql<number>`count(*) filter (where ${modelTokenCalls.usageStatus} = 'partial')::int`,
+              unknownUsageCalls: sql<number>`count(*) filter (where ${modelTokenCalls.usageStatus} = 'unknown')::int`,
+              unsettledCalls: sql<number>`count(*) filter (where ${modelTokenCalls.outcome} in ('pending', 'unknown'))::int`,
+              inputTokens: sql<
+                string | null
+              >`sum(${modelTokenCalls.inputTokens})::text`,
+              cachedInputTokens: sql<
+                string | null
+              >`sum(${modelTokenCalls.cachedInputTokens})::text`,
+              outputTokens: sql<
+                string | null
+              >`sum(${modelTokenCalls.outputTokens})::text`,
+              totalTokens: sql<string | null>`sum(${rowTotal})::text`,
+            })
+            .from(modelTokenCalls)
+            .where(
+              and(
+                eq(modelTokenCalls.tenantId, person.id),
+                gte(modelTokenCalls.startedAt, since),
+              ),
+            ),
+        );
+        const calls = Number(usage?.calls ?? 0);
+        const reportedCalls = Number(usage?.reportedCalls ?? 0);
+        const partialCalls = Number(usage?.partialCalls ?? 0);
+        const unknownUsageCalls = Number(usage?.unknownUsageCalls ?? 0);
+        const unsettledCalls = Number(usage?.unsettledCalls ?? 0);
+        const inputTokens = nullableCount(usage?.inputTokens);
+        const cachedInputTokens = nullableCount(usage?.cachedInputTokens);
+        const outputTokens = nullableCount(usage?.outputTokens);
+        const totalTokens = nullableCount(usage?.totalTokens);
+
+        if (calls > 0) {
+          totals.members += 1;
+          totals.calls += calls;
+          totals.reportedCalls += reportedCalls;
+          totals.partialCalls += partialCalls;
+          totals.unknownUsageCalls += unknownUsageCalls;
+          totals.unsettledCalls += unsettledCalls;
+          totals.inputTokens = addNullable(totals.inputTokens, inputTokens);
+          totals.cachedInputTokens = addNullable(
+            totals.cachedInputTokens,
+            cachedInputTokens,
+          );
+          totals.outputTokens = addNullable(totals.outputTokens, outputTokens);
+          totals.totalTokens = addNullable(totals.totalTokens, totalTokens);
+        }
+
+        const memberGroups =
+          person.groups.length > 0
+            ? normalizeOrgGroups(person.groups)
+            : ["(ungrouped)"];
+        for (const group of memberGroups) {
+          const key = group.toLowerCase();
+          let bucket = buckets.get(key);
+          if (!bucket) {
+            bucket = {
+              label: group,
+              members: new Set<string>(),
+              calls: 0,
+              reportedCalls: 0,
+              partialCalls: 0,
+              unknownUsageCalls: 0,
+              unsettledCalls: 0,
+              inputTokens: null,
+              cachedInputTokens: null,
+              outputTokens: null,
+              totalTokens: null,
+            };
+            buckets.set(key, bucket);
+          } else if (group < bucket.label) {
+            bucket.label = group;
+          }
+          bucket.members.add(person.id);
+          bucket.calls += calls;
+          bucket.reportedCalls += reportedCalls;
+          bucket.partialCalls += partialCalls;
+          bucket.unknownUsageCalls += unknownUsageCalls;
+          bucket.unsettledCalls += unsettledCalls;
+          bucket.inputTokens = addNullable(bucket.inputTokens, inputTokens);
+          bucket.cachedInputTokens = addNullable(
+            bucket.cachedInputTokens,
+            cachedInputTokens,
+          );
+          bucket.outputTokens = addNullable(bucket.outputTokens, outputTokens);
+          bucket.totalTokens = addNullable(bucket.totalTokens, totalTokens);
+        }
+      }
+
+      totals.complete =
+        totals.unknownUsageCalls +
+          totals.partialCalls +
+          totals.unsettledCalls ===
+        0;
+
+      const groups: GroupCostBucket[] = [...buckets.values()]
+        .map((entry) => ({
+          group: entry.label,
+          members: entry.members.size,
+          calls: entry.calls,
+          reportedCalls: entry.reportedCalls,
+          partialCalls: entry.partialCalls,
+          unknownUsageCalls: entry.unknownUsageCalls,
+          unsettledCalls: entry.unsettledCalls,
+          inputTokens: entry.inputTokens,
+          cachedInputTokens: entry.cachedInputTokens,
+          outputTokens: entry.outputTokens,
+          totalTokens: entry.totalTokens,
+          complete:
+            entry.unknownUsageCalls +
+              entry.partialCalls +
+              entry.unsettledCalls ===
+            0,
+        }))
+        .sort(
+          (a, b) =>
+            (b.totalTokens ?? -1) - (a.totalTokens ?? -1) ||
+            b.calls - a.calls ||
+            a.group.localeCompare(b.group),
+        );
+
+      return {
+        days: sinceDays,
+        multiGroupAttribution: "per_membership",
+        totals,
+        groups,
+      };
+    },
   };
 }
+
+export type GroupCostBucket = {
+  group: string;
+  members: number;
+  calls: number;
+  reportedCalls: number;
+  partialCalls: number;
+  unknownUsageCalls: number;
+  unsettledCalls: number;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  complete: boolean;
+};
+
+export type GroupCostSummary = {
+  days: number;
+  /** 多部门成员的用量会同时计入其所属的每个部门，`totals` 始终为组织去重总计。 */
+  multiGroupAttribution: "per_membership";
+  totals: {
+    members: number;
+    calls: number;
+    reportedCalls: number;
+    partialCalls: number;
+    unknownUsageCalls: number;
+    unsettledCalls: number;
+    inputTokens: number | null;
+    cachedInputTokens: number | null;
+    outputTokens: number | null;
+    totalTokens: number | null;
+    complete: boolean;
+  };
+  groups: GroupCostBucket[];
+};
 
 export type EnterpriseStore = ReturnType<typeof createEnterpriseStore>;

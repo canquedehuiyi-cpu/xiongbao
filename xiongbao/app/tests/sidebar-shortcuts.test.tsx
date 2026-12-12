@@ -43,8 +43,8 @@ import { userPreferencesQueryOptions } from "@/lib/settings/message-list";
 import { teamBotKeys } from "@/lib/team-bots";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
 import { Route as TeamBotsRoute } from "@/routes/_authed/_app/team-bots";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 class OfflineWebSocket extends EventTarget {
   readyState = 0;
@@ -526,7 +526,9 @@ test("turning a channel off on the employee's page saves the person's routing wi
       {
         url: "/api/bots/routing/progress",
         method: "PUT",
-        body: { transports: ["push", "slack", "teams"] },
+        body: {
+          transports: ["push", "slack", "teams", "feishu", "dingtalk", "wecom"],
+        },
       },
     ]),
   );

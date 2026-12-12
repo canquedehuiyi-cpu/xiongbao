@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   DESKTOP_REF,
   DESKTOP_WINDOW_ID,
@@ -6,6 +7,12 @@ import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
 import { downloadHeaders, inlineHeaders } from "../../../shared/file-download";
+import {
+  FILE_VERSION_MAX_BYTES,
+  FILE_VERSION_PARAM,
+  type FileVersionMismatch,
+  isFileVersion,
+} from "../../../shared/file-version";
 import {
   previewContentType,
   previewKindOf,
@@ -946,8 +953,51 @@ export function createComputerRoutes(
   };
 
   routes.get("/:botId/files/download", async (context) => {
+    /*
+     * 链接可以指明它要的是哪一版（`?sha256=`，见 `shared/file-version.ts`）：旧消息里的文件名、本轮产物
+     * 清单都带着保存那一刻的版本。带了就先核对，核不上不给字节：内容变了答 409，文件不在了答 410，
+     * 页面据此告诉人「这个文件后来改过」，而不是悄悄把新的一版当成原件存下来。不带版本就是当前版本。
+     */
+    const version = context.req.query(FILE_VERSION_PARAM);
+    if (version !== undefined && !isFileVersion(version)) {
+      return context.json({ error: "This file link is not valid." }, 400);
+    }
     const resolved = await resolveFileRequest(context);
     if (resolved instanceof Response) return resolved;
+
+    if (version !== undefined) {
+      let file: Awaited<ReturnType<ComputerGateway["downloadFile"]>>;
+      try {
+        file = await gateway.downloadFile(
+          resolved.seat,
+          actorOf(context.var.actor),
+          { path: resolved.wanted },
+          context.req.raw.signal,
+        );
+      } catch (error) {
+        if (error instanceof WorkspaceNotFoundError)
+          return versionMismatch(context, "missing");
+        return actionFailure(context, error);
+      }
+      try {
+        const bytes = await readVersionedBody(file.body);
+        if (
+          bytes === null ||
+          createHash("sha256").update(bytes).digest("hex") !== version
+        )
+          return versionMismatch(context, "changed");
+        await recordArtifactAccess(context, resolved, {
+          eventType: "artifact.downloaded",
+          mode: "download",
+        });
+        return new Response(bytes, {
+          headers: downloadHeaders(file.name, bytes.byteLength),
+        });
+      } catch (error) {
+        await cancelBody(file.body);
+        return actionFailure(context, error);
+      }
+    }
 
     try {
       const file = await gateway.downloadFile(
@@ -1571,6 +1621,56 @@ function actionFailure(context: ComputerContext, error: unknown) {
     return context.json({ error: error.message }, 403);
   }
   return context.json(errorBody(error), statusFor(error));
+}
+
+/**
+ * 带版本的链接核不上时的回答：没有附件头、没有一个字节的文件内容，只说是哪一种。
+ * `changed`（409）：文件还在，内容已经不是链接指的那一版；`missing`（410）：文件不在了。
+ */
+function versionMismatch(context: ComputerContext, state: FileVersionMismatch) {
+  return state === "missing"
+    ? context.json(
+        { error: "This file is no longer there.", version: state },
+        410,
+      )
+    : context.json(
+        {
+          error: "This file has changed since this link was made.",
+          version: state,
+        },
+        409,
+      );
+}
+
+/**
+ * 核版本要整份读进来：最多 {@link FILE_VERSION_MAX_BYTES}，超了答 null（这么大的文件从不记版本，
+ * 超了就不是记下的那一版）并取消读取。网关给的可能是流，也可能是已经在手的字节。
+ */
+async function readVersionedBody(
+  body: unknown,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const stream = new Response(body as BodyInit).body;
+  if (stream === null) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > FILE_VERSION_MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 /** The file's own name with its extension swapped for `.pdf`, which is what the preview serves. */

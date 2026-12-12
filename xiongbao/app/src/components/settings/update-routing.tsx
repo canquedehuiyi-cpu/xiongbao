@@ -25,7 +25,12 @@ import {
   updateRoutingQueryOptions,
 } from "@/lib/bot-lifecycle/queries";
 import { shortName } from "@/lib/brand";
-import { deliveryQueryOptions } from "@/lib/delivery";
+import {
+  deliveryQueryOptions,
+  dingtalkMeQueryOptions,
+  feishuMeQueryOptions,
+  wecomMeQueryOptions,
+} from "@/lib/delivery";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { appConfig } from "@/lib/generated/application-config";
 import { mayOpenSetup } from "@/lib/setup/queries";
@@ -33,11 +38,11 @@ import { cn } from "@/lib/utils";
 import { queryClient } from "@/query-client";
 
 /**
- * 「消息发到哪里」（M5b 从熊宝员工详情页的 `bot-profile/profile.tsx` 搬来，放在设置 › 通知里，
+ * 「消息发到哪里」（M5b 从员工详情页的 `bot-profile/profile.tsx` 搬来，放在设置 › 通知里，
  * 对这个人所有员工生效）。
  *
  * How each channel is turned on: Slack and Teams through an OpenTag pairing, text messages through Twilio, push through
- * the XiongBao phone app. Each is a setting where XiongBao runs, read at start-up, so the docs say what to set; the two
+ * the phone app. Each is a setting where the server runs, read at start-up, so the docs say what to set; the two
  * sections sit together there. The setup checklist links the same page for Slack and Teams: the deployment's support
  * page (brand `support_url`), and no link when it publishes none.
  */
@@ -64,7 +69,8 @@ const KIND_LABEL: Record<UpdateKind, { title: string; description: string }> = {
 
 /**
  * 要本人亲手打开才发的渠道：路由是 "all"（没设过）时它的开关是关的，其余照旧开着。
- * 和服务器 `agents/lifecycle.ts` 的 `OPT_IN_TRANSPORTS` 同一条规则（用户 2026-11-16 决定：绑定微信不自动发通知）。
+ * 和服务器 `agents/lifecycle.ts` 的 `OPT_IN_TRANSPORTS` 同一条规则（用户 2026-11-16 决定：绑定微信不自动发通知；
+ * 飞书、钉钉、企业微信按规格 §5b 绑定后默认承接审批与交付闭环）。
  */
 const OPT_IN_TRANSPORTS: UpdateTransport[] = ["wechat"];
 
@@ -74,6 +80,9 @@ const TRANSPORTS: { id: UpdateTransport; label: string }[] = [
   { id: "teams", label: "Microsoft Teams" },
   { id: "sms", label: "短信" },
   { id: "wechat", label: "微信" },
+  { id: "feishu", label: "飞书" },
+  { id: "dingtalk", label: "钉钉" },
+  { id: "wecom", label: "企业微信" },
 ];
 
 /**
@@ -83,9 +92,24 @@ const TRANSPORTS: { id: UpdateTransport; label: string }[] = [
 export function UpdateRoutingSection() {
   const routing = useQuery(updateRoutingQueryOptions());
   const reach = useQuery(deliveryQueryOptions());
+  const feishuEnabled = Boolean(reach.data?.available?.feishu);
+  const dingtalkEnabled = Boolean(reach.data?.available?.dingtalk);
+  const wecomEnabled = Boolean(reach.data?.available?.wecom);
+  const feishuMe = useQuery({
+    ...feishuMeQueryOptions(),
+    enabled: feishuEnabled,
+  });
+  const dingtalkMe = useQuery({
+    ...dingtalkMeQueryOptions(),
+    enabled: dingtalkEnabled,
+  });
+  const wecomMe = useQuery({
+    ...wecomMeQueryOptions(),
+    enabled: wecomEnabled,
+  });
   const save = useMutation(setUpdateRoutingMutationOptions(queryClient));
   /*
-   * Who can turn a channel on: an admin, or the one person running XiongBao themselves (the same rule as Settings,
+   * Who can turn a channel on: an admin, or the one person running the deployment themselves (the same rule as Settings,
    * Setup). They get the way to; anyone else is told it's their admin's to do.
    */
   const user = useQuery(currentUserQueryOptions());
@@ -107,7 +131,26 @@ export function UpdateRoutingSection() {
           reach.data.wechat &&
           reach.data.wechat.status !== "disconnected",
       );
-    return reach.data.available[transport];
+    // 飞书 / 钉钉 / 企业微信是一人一个绑定：部署开启、管理员已接入应用且本人完成绑定后才显示开关。
+    if (transport === "feishu")
+      return Boolean(
+        reach.data.available.feishu &&
+          feishuMe.data?.available &&
+          feishuMe.data?.bound,
+      );
+    if (transport === "dingtalk")
+      return Boolean(
+        reach.data.available.dingtalk &&
+          dingtalkMe.data?.available &&
+          dingtalkMe.data?.bound,
+      );
+    if (transport === "wecom")
+      return Boolean(
+        reach.data.available.wecom &&
+          wecomMe.data?.available &&
+          wecomMe.data?.bound,
+      );
+    return Boolean(reach.data.available[transport]);
   };
   /*
    * Only the channels that can carry something get a switch. A channel that is not set up has nothing to choose, and

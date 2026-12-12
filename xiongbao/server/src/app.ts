@@ -1,4 +1,5 @@
 import { MAX_IMAGE_BYTES } from "@xiongbao/shared/attachments";
+import { securityHeaders } from "./security-headers";
 import type { WhatIfVocabulary } from "@xiongbao/shared/what-if";
 import type { Context, Hono as HonoApp, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
@@ -112,10 +113,19 @@ import {
 } from "./credentials";
 import type { Database } from "./db/client";
 import { withoutStatement } from "./db/query-failure";
+import { createDingTalkRoutes } from "./delivery/dingtalk/routes";
+import {
+  createFeishuRoutes,
+  createFeishuWebhookRoutes,
+} from "./delivery/feishu/routes";
 import {
   createDeliveryRoutes,
   createDeliveryWebhookRoutes,
 } from "./delivery/routes";
+import {
+  createWeComRoutes,
+  createWeComWebhookRoutes,
+} from "./delivery/wecom/routes";
 import { createTranscriptionProvider } from "./dictation/provider";
 import { createDictationRoutes } from "./dictation/routes";
 import { editionHasMemory } from "./edition";
@@ -145,9 +155,12 @@ import {
   COMPONENT_ADMIN_PATHS,
   COMPUTER_ADMIN_PATHS,
   createStaleAdminGate,
+  DINGTALK_ADMIN_PATHS,
   ENTERPRISE_ADMIN_PATHS,
+  FEISHU_ADMIN_PATHS,
   QUOTA_ADMIN_PATHS,
   STALE_ADMIN_REFUSAL,
+  WECOM_ADMIN_PATHS,
 } from "./plugins/admin-session-gate";
 import type {
   ArcadeBroker,
@@ -491,6 +504,26 @@ export function createApp(
         "requireUser"
       >;
       webhooks: Parameters<typeof createDeliveryWebhookRoutes>[0];
+      feishu?: {
+        authenticated: Omit<
+          Parameters<typeof createFeishuRoutes>[0],
+          "requireUser" | "requireAdmin"
+        >;
+        webhooks: Parameters<typeof createFeishuWebhookRoutes>[0];
+      };
+      dingtalk?: {
+        authenticated: Omit<
+          Parameters<typeof createDingTalkRoutes>[0],
+          "requireUser" | "requireAdmin"
+        >;
+      };
+      wecom?: {
+        authenticated: Omit<
+          Parameters<typeof createWeComRoutes>[0],
+          "requireUser" | "requireAdmin"
+        >;
+        webhooks: Parameters<typeof createWeComWebhookRoutes>[0];
+      };
     };
     memory?: { store: MemoryStore; ingestion: MemoryIngestion };
     proactive?: { store: ProactiveStore; engine: ProactiveEngine };
@@ -633,6 +666,8 @@ export function createApp(
   profileStore?: ProfileStore,
 ) {
   const app = new Hono<{ Variables: AppVariables }>();
+  // 全站基础安全响应头：页面、/api 和静态文件都带上；路由自己设过的不覆盖（security-headers.ts）。
+  app.use("*", securityHeaders());
   // First, in every auth mode: a page from another website changes nothing here and opens no socket.
   // See request-trust.ts for what passes and why.
   app.use("/api/*", createOriginGuard(config));
@@ -2204,6 +2239,56 @@ export function createApp(
   }
 
   if (coworker?.delivery) {
+    if (coworker.delivery.feishu) {
+      app.use(
+        "/api/delivery/feishu/*",
+        createStaleAdminGate(requireAdminUser, FEISHU_ADMIN_PATHS),
+      );
+      app.route(
+        "/api/delivery/webhooks/feishu",
+        createFeishuWebhookRoutes(coworker.delivery.feishu.webhooks),
+      );
+      app.route(
+        "/api/delivery/feishu",
+        createFeishuRoutes({
+          ...coworker.delivery.feishu.authenticated,
+          requireUser,
+          requireAdmin: requireAdminUser,
+        }),
+      );
+    }
+    if (coworker.delivery.dingtalk) {
+      app.use(
+        "/api/delivery/dingtalk/*",
+        createStaleAdminGate(requireAdminUser, DINGTALK_ADMIN_PATHS),
+      );
+      app.route(
+        "/api/delivery/dingtalk",
+        createDingTalkRoutes({
+          ...coworker.delivery.dingtalk.authenticated,
+          requireUser,
+          requireAdmin: requireAdminUser,
+        }),
+      );
+    }
+    if (coworker.delivery.wecom) {
+      app.use(
+        "/api/delivery/wecom/*",
+        createStaleAdminGate(requireAdminUser, WECOM_ADMIN_PATHS),
+      );
+      app.route(
+        "/api/delivery/webhooks/wecom",
+        createWeComWebhookRoutes(coworker.delivery.wecom.webhooks),
+      );
+      app.route(
+        "/api/delivery/wecom",
+        createWeComRoutes({
+          ...coworker.delivery.wecom.authenticated,
+          requireUser,
+          requireAdmin: requireAdminUser,
+        }),
+      );
+    }
     app.route(
       "/api/delivery/webhooks",
       createDeliveryWebhookRoutes(coworker.delivery.webhooks),

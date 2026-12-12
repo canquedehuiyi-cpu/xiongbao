@@ -31,3 +31,34 @@ export function splitChatOrigin(
 export function isFromWechat(messageId: string): boolean {
   return messageId.startsWith("delivery:wechat:");
 }
+
+/**
+ * 飞书来的用户消息：服务器把投递进来的那条消息 ID 记成 `delivery:feishu:<runId>`
+ * （`server/src/delivery/message-id.ts` 的 `FEISHU_MESSAGE_ID_PREFIX`），对话里据此在消息下方标「来自飞书」。
+ */
+export function isFromFeishu(messageId: string): boolean {
+  return messageId.startsWith("delivery:feishu:");
+}
+
+/**
+ * 钉钉来的用户消息：`delivery:dingtalk:<runId>`，对话里据此标「来自钉钉」。
+ */
+export function isFromDingTalk(messageId: string): boolean {
+  return messageId.startsWith("delivery:dingtalk:");
+}
+
+/**
+ * 企业微信来的用户消息：`delivery:wecom:<runId>`，对话里据此标「来自企业微信」。
+ */
+export function isFromWeCom(messageId: string): boolean {
+  return messageId.startsWith("delivery:wecom:");
+}
+
+/** 人级 IM 渠道发来的用户消息来源文案，网页端发送的消息返回 null。 */
+export function personImOriginLabel(messageId: string): string | null {
+  if (isFromWechat(messageId)) return "来自微信";
+  if (isFromFeishu(messageId)) return "来自飞书";
+  if (isFromDingTalk(messageId)) return "来自钉钉";
+  if (isFromWeCom(messageId)) return "来自企业微信";
+  return null;
+}

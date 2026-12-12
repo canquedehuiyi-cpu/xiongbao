@@ -37,6 +37,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { refuseExternalEmployeeWork } from "../agents/acp/external";
+import { channelUserGroupAccessSql } from "../auth/org-groups";
 import {
   conversationCalled,
   conversationName,
@@ -572,7 +573,11 @@ export function createRoutineStore(database: Database): RoutineStore {
           ),
         )
         .where(
-          and(eq(channels.id, wanted.channelId), isNull(channels.deletedAt)),
+          and(
+            eq(channels.id, wanted.channelId),
+            isNull(channels.deletedAt),
+            channelUserGroupAccessSql(ownerUserId),
+          ),
         )
         .limit(1);
       const found = rows[0];
@@ -654,6 +659,7 @@ export function createRoutineStore(database: Database): RoutineStore {
         and(
           eq(intelligenceChannelMappings.threadId, threadId),
           eq(intelligenceChannelMappings.userId, ownerUserId),
+          channelUserGroupAccessSql(ownerUserId),
         ),
       )
       .limit(1);
@@ -692,7 +698,9 @@ export function createRoutineStore(database: Database): RoutineStore {
           eq(channelAgents.agentId, agentId),
         ),
       )
-      .where(isNull(channels.deletedAt))
+      .where(
+        and(isNull(channels.deletedAt), channelUserGroupAccessSql(ownerUserId)),
+      )
       .orderBy(...ROSTER_ORDER)
       .limit(MAX_NAMED_CHANNELS + 1);
   }
@@ -993,7 +1001,13 @@ export function createRoutineStore(database: Database): RoutineStore {
           channelExists: channels.id,
         })
         .from(routines)
-        .leftJoin(channels, eq(channels.id, routines.channelId))
+        .leftJoin(
+          channels,
+          and(
+            eq(channels.id, routines.channelId),
+            channelUserGroupAccessSql(ownerUserId),
+          ),
+        )
         .where(eq(routines.ownerUserId, ownerUserId))
         .orderBy(desc(routines.createdAt), desc(routines.id));
 

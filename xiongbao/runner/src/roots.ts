@@ -67,7 +67,10 @@ export type RegisteredRoot = {
 };
 
 /** One root, opened: the workspace's confinement over its folder, and what may be done there. */
-export type OpenRoot = Pick<Workspace, "list" | "read" | "grep" | "glob"> & {
+export type OpenRoot = Pick<
+  Workspace,
+  "list" | "read" | "grep" | "glob" | "stat" | "download"
+> & {
   mode: RootMode;
   /** The folder on this machine. Used to run a command there; never sent anywhere. */
   path: string;
@@ -352,6 +355,8 @@ export function createRootRegistry(options: {
             read: workspace.read,
             grep: workspace.grep,
             glob: workspace.glob,
+            stat: workspace.stat,
+            download: workspace.download,
             write: workspace.write,
             edit: workspace.edit,
             mode: "write",
@@ -362,6 +367,8 @@ export function createRootRegistry(options: {
             read: workspace.read,
             grep: workspace.grep,
             glob: workspace.glob,
+            stat: workspace.stat,
+            download: workspace.download,
             mode: "read",
             path: root.path,
           };

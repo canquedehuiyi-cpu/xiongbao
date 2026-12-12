@@ -28,7 +28,10 @@ import {
   SAVE_SKILL_TOOL,
   selfSkillGuidance,
 } from "../../../shared/self-skills";
-import { SUBAGENT_TOOL } from "../../../shared/subagent";
+import {
+  SUBAGENT_DEFAULT_MAX_ANSWER_CHARS,
+  SUBAGENT_TOOL,
+} from "../../../shared/subagent";
 import {
   WEB_CRAWL_TOOL,
   WEB_FETCH_TOOL,
@@ -37,6 +40,7 @@ import {
 import { BAIDU_SEARCH_URL, BING_SEARCH_URL } from "../plugins/tools";
 import { PARALLEL_TOOLS_ENV, parallelToolsOn } from "./parallel-tools";
 import { mergeCommandsOn } from "./step-hints";
+import { subagentBudgetOn } from "./subagent";
 
 /** 段与段之间、段内一组话之间的空行。 */
 const paragraphs = (...parts: readonly string[]) => parts.join("\n\n");
@@ -120,11 +124,17 @@ export const SLIM_NO_HANDOFF = paragraphs(
  */
 export function slimDelegationGuidance(
   toolNames: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
   if (!toolNames.includes(SUBAGENT_TOOL)) return undefined;
   return [
     ...(toolNames.includes(UPDATE_PLAN_TOOL)
       ? ["计划里独立的几项可同一步各派一个子代理，交回一项就标 done。"]
+      : []),
+    ...(subagentBudgetOn(env)
+      ? [
+          `≥3独立项并行，answer定表/JSON≤${SUBAGENT_DEFAULT_MAX_ANSWER_CHARS}字。`,
+        ]
       : []),
     '难的子任务可指定 model: "hard"（用设置里的难任务模型）。',
   ].join("");

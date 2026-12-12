@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { channelGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
@@ -322,7 +323,10 @@ export async function summonStates(
         ),
       )
       .where(
-        sql`(select count(*) from ${channelAgents} where ${channelAgents.channelId} = ${channels.id}) = 1`,
+        and(
+          channelGroupAccessSql(actor),
+          sql`(select count(*) from ${channelAgents} where ${channelAgents.channelId} = ${channels.id}) = 1`,
+        ),
       )
       .limit(1);
     avatarTalked = Boolean(row);

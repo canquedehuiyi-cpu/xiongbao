@@ -18,6 +18,11 @@ const questionSchema = z.object({
   /** The separate decisions inside the question, each answered on its own. */
   parts: z.array(questionPartSchema).max(6).optional(),
   mode: z.literal("completed_question"),
+  /**
+   * The key of the card the question parked, written when that is not `runId`: a turn carried on after
+   * an approval works on the first turn's card (审计 F04). Server-written by `parkRun`, never asked for.
+   */
+  cardRef: z.string().min(1).optional(),
   sourceBotId: z.string().min(1).optional(),
   channelId: z.string().min(1).optional(),
   /**
@@ -37,6 +42,9 @@ const questionSchema = z.object({
 });
 export const personQuestionSchema = questionSchema;
 export type PersonQuestion = z.infer<typeof questionSchema>;
+/** The key of the board card a question waits on. */
+export const questionCardRef = (question: PersonQuestion) =>
+  question.cardRef ?? question.runId;
 export const questionConversationBot = (question: PersonQuestion) =>
   question.sourceBotId ?? question.botId;
 /**
@@ -108,7 +116,7 @@ export type ApprovalQuestions = ReturnType<typeof createApprovalQuestions>;
 export function createApprovalQuestions(
   database: Database,
   authorise: (question: PersonQuestion) => Promise<void>,
-  board?: Pick<TaskProjector, "needsAction" | "resumed">,
+  board?: Pick<TaskProjector, "needsAction" | "resumed" | "finished">,
 ) {
   const owned = (owner: string, key?: string) =>
     and(
@@ -122,19 +130,30 @@ export function createApprovalQuestions(
      * the run's card was finished. The tenant the card is parked under is the one on the claimed question
      * row, read in that tenant's frame, never the caller's default.
      */
-    async parkRun(input: { tenantId: string; runRef: string }) {
+    async parkRun(input: {
+      tenantId: string;
+      runRef: string;
+      /** The run that asked, when the card is keyed by something else (a carried-on turn's). */
+      runId?: string;
+    }) {
       if (!board) return false;
       const [open] = await runAsTenant(
         input.tenantId,
         async () =>
           await database
-            .select({ tenantId: workItems.tenantId, key: workItems.key })
+            .select({
+              tenantId: workItems.tenantId,
+              key: workItems.key,
+              askedBy: sql<string>`${workItems.payload}->>'runId'`,
+            })
             .from(workItems)
             .where(
               and(
                 eq(workItems.kind, "person.question"),
                 eq(workItems.tenantId, input.tenantId),
-                sql`${workItems.payload}->>'runId' = ${input.runRef}`,
+                input.runId
+                  ? sql`${workItems.payload}->>'runId' in (${input.runRef}, ${input.runId})`
+                  : sql`${workItems.payload}->>'runId' = ${input.runRef}`,
                 isNull(workItems.finishedAt),
               ),
             )
@@ -142,6 +161,25 @@ export function createApprovalQuestions(
             .limit(1),
       );
       if (!open) return false;
+      // A carried-on turn's question names the card it waits on, so the answer's turn closes that card.
+      if (open.askedBy !== input.runRef)
+        await runAsTenant(
+          open.tenantId,
+          async () =>
+            await database
+              .update(workItems)
+              .set({
+                payload: sql`${workItems.payload} || jsonb_build_object('cardRef', ${input.runRef}::text)`,
+                updatedAt: sql`now()`,
+              })
+              .where(
+                and(
+                  eq(workItems.kind, "person.question"),
+                  eq(workItems.tenantId, open.tenantId),
+                  eq(workItems.key, open.key),
+                ),
+              ),
+        );
       await board.needsAction({
         tenantId: open.tenantId,
         runRef: input.runRef,
@@ -197,6 +235,7 @@ export function createApprovalQuestions(
       });
       // The tenant of the row claimed and locked below, for the board after the commit.
       let claimedTenant: string | undefined;
+      let question: PersonQuestion = parsed.data;
       const outcome = await database.transaction(async (tx) => {
         const [row] = await tx
           .select()
@@ -208,6 +247,9 @@ export function createApprovalQuestions(
         if (row.finishedAt)
           throw new ApprovalRefusedError("You already answered this question.");
         claimedTenant = row.tenantId;
+        // The question as locked: a park that landed since the read above wrote the card it waits on.
+        const lockedQuestion = questionSchema.safeParse(row.payload);
+        question = lockedQuestion.success ? lockedQuestion.data : parsed.data;
         if (group) {
           await tx
             .update(workItems)
@@ -237,7 +279,7 @@ export function createApprovalQuestions(
             key: id,
             payload: {
               ownerUserId: owner,
-              question: parsed.data,
+              question,
               response: answer,
             },
           })
@@ -254,10 +296,31 @@ export function createApprovalQuestions(
       // Answered: every card parked on this question goes back to work (spec I3), after the commit,
       // under the tenant of the row that was claimed and locked above.
       // A board write never decides whether an answer was saved: it is logged, not thrown.
-      if (board && claimedTenant)
-        await board
-          .resumed({ tenantId: claimedTenant, approvalId: id, failed: false })
-          .catch((error) => console.error("task projection failed", error));
+      if (board && claimedTenant) {
+        /*
+         * The card goes back to work and the answer's turn closes it. Answered in the open conversation,
+         * the work goes on as that conversation's next turn, on its own card: nothing would ever close
+         * this one, so an untracked card goes to review now (审计 F04). A followed card stays with its
+         * Bot: `finished` leaves it alone, and `resumed` has already sent it back to work.
+         */
+        const moved = (async () => {
+          await board.resumed({
+            tenantId: claimedTenant,
+            approvalId: id,
+            failed: false,
+          });
+          if ("continueHere" in outcome) {
+            await board.finished({
+              tenantId: claimedTenant,
+              runRef: questionCardRef(question),
+              onlyUnsettled: true,
+            });
+          }
+        })();
+        await moved.catch((error) =>
+          console.error("task projection failed", error),
+        );
+      }
       return outcome;
     },
     /**
@@ -292,7 +355,11 @@ export function withQuestionParking(
       await board.finished(input);
       if (input.failed || input.pipelineRunId) return;
       await questions
-        .parkRun({ tenantId: input.tenantId, runRef: input.runRef })
+        .parkRun({
+          tenantId: input.tenantId,
+          runRef: input.runRef,
+          ...(input.runId ? { runId: input.runId } : {}),
+        })
         .catch((error) => console.error("task projection failed", error));
     },
   };

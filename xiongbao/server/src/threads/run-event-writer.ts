@@ -51,6 +51,10 @@ export class RunEventWriter {
   private headed = false;
   /** Whether the turn has a row in `thread_run_liveness`: it was written to while it ran. */
   private live = false;
+  /** Whether a mid-turn flush or liveness write has already been queued. */
+  private flushRequested = false;
+  private livenessRequested = false;
+  private finished = false;
   private pushed = 0;
   private chain: Promise<unknown> = Promise.resolve();
 
@@ -64,14 +68,26 @@ export class RunEventWriter {
     return this.pushed;
   }
 
-  /** Whether anything of the turn is in the database. */
+  /** Whether anything of the turn is in the database or already queued for a mid-turn write. */
   get started(): boolean {
-    return this.headed;
+    return this.headed || this.flushRequested;
   }
 
   push(event: BaseEvent): void {
     this.compactor.push(event);
     this.pushed += 1;
+  }
+
+  /**
+   * 仅登记 `threads` / `thread_runs` / `thread_run_liveness(status='running')`，不提前冲刷事件队列：
+   * 使同租户其他副本在轮次启动后毫秒级即可识别运行态，同时保持事件批次按既定 5 秒 / 200 事件节奏落盘（路线图 T-15）。
+   */
+  ensureLiveness(): void {
+    if (this.livenessRequested || this.headed || this.finished) return;
+    this.livenessRequested = true;
+    this.flushRequested = true;
+    const next = this.chain.then(() => this.writeLivenessHeader());
+    this.chain = next.catch(() => undefined);
   }
 
   private flushing = false;
@@ -88,6 +104,7 @@ export class RunEventWriter {
   /** Write what has settled, and stamp the turn as alive. Never rejects; a failure is logged and retried. */
   flush(): Promise<void> {
     this.pushed = 0;
+    this.flushRequested = true;
     return this.enqueue(false, undefined);
   }
 
@@ -97,6 +114,7 @@ export class RunEventWriter {
    */
   finish(snapshot?: unknown[]): Promise<void> {
     this.pushed = 0;
+    this.finished = true;
     return this.enqueue(true, snapshot);
   }
 
@@ -106,6 +124,41 @@ export class RunEventWriter {
     const next = this.chain.then(() => this.write(final, snapshot));
     this.chain = next.catch(() => undefined);
     return next;
+  }
+
+  private async writeLivenessHeader(): Promise<void> {
+    if (this.headed || this.finished) return;
+    const { tenant, threadId, runId, agentId, startedAt } = this.target;
+    await runAsTenant(tenant, async () => {
+      try {
+        await this.database
+          .insert(threads)
+          .values({
+            id: threadId,
+            tenantId: tenant,
+            agentId,
+            createdAt: new Date(startedAt),
+          })
+          .onConflictDoNothing();
+        await this.database
+          .insert(threadRuns)
+          .values({
+            id: runId,
+            threadId,
+            agentId,
+            eventCount: 0,
+          })
+          .onConflictDoNothing();
+        await this.database
+          .insert(threadRunLiveness)
+          .values({ runId, status: "running" })
+          .onConflictDoNothing();
+        this.live = true;
+        this.headed = true;
+      } catch (error) {
+        console.error("thread liveness header failed", threadId, error);
+      }
+    });
   }
 
   private async write(

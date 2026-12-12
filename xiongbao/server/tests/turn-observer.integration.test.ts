@@ -135,7 +135,7 @@ afterAll(async () => {
           .select({ total: sql<number>`count(*)::int` })
           .from(threadRunEvents)
           .where(inArray(threadRunEvents.runId, [run.id]));
-        if (total < run.count) return false;
+        if (run.count === 0 || total < run.count) return false;
       }
       return true;
     };
@@ -237,6 +237,7 @@ test("an observer that throws does not fail the turn: the stream ends normally a
     let found = await stored();
     while (
       (found.runs.length !== 1 ||
+        (found.runs[0]?.count ?? 0) === 0 ||
         found.events.length < (found.runs[0]?.count ?? 1)) &&
       Date.now() < end
     ) {

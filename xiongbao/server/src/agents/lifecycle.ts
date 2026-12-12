@@ -35,7 +35,15 @@ export type BotNotify = "all" | "needs_input" | "none";
  * needs them, at most once an hour, every Bot in one message ("Something needs you").
  */
 export type UpdateKind = "progress" | "decision" | "question" | "attention";
-export type UpdateTransport = "slack" | "teams" | "sms" | "push" | "wechat";
+export type UpdateTransport =
+  | "slack"
+  | "teams"
+  | "sms"
+  | "push"
+  | "wechat"
+  | "feishu"
+  | "dingtalk"
+  | "wecom";
 export const UPDATE_KINDS: readonly UpdateKind[] = [
   "progress",
   "decision",
@@ -48,6 +56,9 @@ export const UPDATE_TRANSPORTS: readonly UpdateTransport[] = [
   "sms",
   "push",
   "wechat",
+  "feishu",
+  "dingtalk",
+  "wecom",
 ];
 
 /**

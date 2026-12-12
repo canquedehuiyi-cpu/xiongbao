@@ -2,7 +2,15 @@ import { crc32, inflateRawSync } from "node:zlib";
 
 export type StructuredFileFormat = "csv" | "json" | "xlsx" | "docx" | "pptx";
 
-export type FileIntegrityResult = { ok: true } | { ok: false; detail: string };
+/**
+ * `unchecked`：没发现问题，但没查完（读取预算或部件数到了上限，后面的内容没看）。调用方把它记成未核验，
+ * 不能当「已通过结构校验」（交付前审计 F06）。
+ */
+export type FileIntegrityResult =
+  | { ok: true; unchecked?: true }
+  | { ok: false; detail: string };
+
+const UNCHECKED: FileIntegrityResult = { ok: true, unchecked: true };
 
 /** Upper bound for reading a single workspace deliverable into memory for structural checks. */
 export const MAX_STRUCTURED_FILE_BYTES = 20 * 1024 * 1024;
@@ -792,13 +800,14 @@ function readXmlEntry(
   if (!entry) {
     return { ok: false, detail: `OOXML 缺少必要部件「${name}」` };
   }
-  if (entry.uncompressedSize > MAX_XML_ENTRY_BYTES) {
-    return {
-      ok: false,
-      detail: `OOXML 内部 XML「${entry.name}」解压体积异常过大`,
-    };
-  }
-  if (entry.uncompressedSize > budget.remaining) {
+  /*
+   * 目录里写明解压后超过单个部件的检查上限：一张十几万行的工作表就是这么大，不是压缩炸弹。
+   * 读不了就不查，和总预算用完一样算「没查完」；头信息写小、实际解压更大的，下面解压时照样挡回。
+   */
+  if (
+    entry.uncompressedSize > MAX_XML_ENTRY_BYTES ||
+    entry.uncompressedSize > budget.remaining
+  ) {
     return { ok: "budget_exceeded" };
   }
   const raw = readZipEntryBytes(
@@ -1194,12 +1203,12 @@ function validateOoxml(
     budget,
   );
   if (contentTypes.ok === false) return contentTypes;
-  if (contentTypes.ok === "budget_exceeded") return { ok: true };
+  if (contentTypes.ok === "budget_exceeded") return UNCHECKED;
 
   if (format === "xlsx") {
     const workbook = readXmlEntry(bytes, entries, "xl/workbook.xml", budget);
     if (workbook.ok === false) return workbook;
-    if (workbook.ok === "budget_exceeded") return { ok: true };
+    if (workbook.ok === "budget_exceeded") return UNCHECKED;
     if (!/<(?:[A-Za-z_][\w.-]*:)?sheet\b/.test(workbook.xml)) {
       return { ok: false, detail: "XLSX 工作簿中没有定义任何工作表" };
     }
@@ -1264,13 +1273,13 @@ function validateOoxml(
         detail: "XLSX 工作簿没有任何有效单元格数据（空表）",
       };
     }
-    return { ok: true };
+    return truncated ? UNCHECKED : { ok: true };
   }
 
   if (format === "docx") {
     const doc = readXmlEntry(bytes, entries, "word/document.xml", budget);
     if (doc.ok === false) return doc;
-    if (doc.ok === "budget_exceeded") return { ok: true };
+    if (doc.ok === "budget_exceeded") return UNCHECKED;
     if (!/<(?:[A-Za-z_][\w.-]*:)?body\b/.test(doc.xml)) {
       return {
         ok: false,
@@ -1299,7 +1308,7 @@ function validateOoxml(
   // pptx
   const pres = readXmlEntry(bytes, entries, "ppt/presentation.xml", budget);
   if (pres.ok === false) return pres;
-  if (pres.ok === "budget_exceeded") return { ok: true };
+  if (pres.ok === "budget_exceeded") return UNCHECKED;
   const slideNames = [...entries.keys()]
     .filter((name) => /^ppt\/slides\/[^/]+\.xml$/i.test(name))
     .sort(compareNaturalPaths);
@@ -1335,7 +1344,7 @@ function validateOoxml(
   if (!anySlideContent && !truncated) {
     return { ok: false, detail: "PPTX 演示文稿所有幻灯片内容均为空" };
   }
-  return { ok: true };
+  return truncated ? UNCHECKED : { ok: true };
 }
 
 /**

@@ -6,6 +6,7 @@ import type {
 } from "@xiongbao/shared/voice-session";
 import { and, asc, eq, gt, isNull, or } from "drizzle-orm";
 import type { AgentActor } from "../agents/profile-types";
+import { channelGroupAccessSql } from "../auth/org-groups";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
 import {
@@ -168,6 +169,7 @@ export function createVoiceSessionStore(
           eq(channels.id, channelId),
           eq(channelMemberships.userId, actor.id),
           isNull(channels.deletedAt),
+          channelGroupAccessSql(actor),
         ),
       )
       .for("share");
@@ -264,6 +266,7 @@ export function createVoiceSessionStore(
         .where(
           and(
             eq(voiceSessions.channelId, channelId),
+            channelGroupAccessSql(actor),
             after
               ? or(
                   gt(voiceSessions.startedAt, after.at),

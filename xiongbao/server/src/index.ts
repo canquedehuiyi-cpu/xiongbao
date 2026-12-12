@@ -311,6 +311,32 @@ import {
   modelTokenCalls,
   users,
 } from "./db/schema";
+import { createCardActionSigner } from "./delivery/cards";
+import type { ChatCardBuilder } from "./delivery/chat-app/engine";
+import {
+  createDingTalkClient,
+  parseDingTalkSecretPayload,
+} from "./delivery/dingtalk/client";
+import { dingtalkEnabled } from "./delivery/dingtalk/config";
+import { createDingTalkInbound } from "./delivery/dingtalk/inbound";
+import { createDingTalkTransport } from "./delivery/dingtalk/transport";
+import { createDingTalkWsRunner } from "./delivery/dingtalk/ws";
+import { createFeishuClient } from "./delivery/feishu/client";
+import { feishuEnabled } from "./delivery/feishu/config";
+import {
+  createFeishuInbound,
+  type FeishuCardBuilder,
+} from "./delivery/feishu/inbound";
+import { createChatAppStore } from "./delivery/feishu/store";
+import { createFeishuTransport } from "./delivery/feishu/transport";
+import { createFeishuWsRunner } from "./delivery/feishu/ws";
+import {
+  backgroundMessageHandler,
+  createFeishuWsEventHandler,
+  createInboundTasks,
+  createWeComXmlEventHandler,
+  INBOUND_DRAIN_GRACE_MS,
+} from "./delivery/inbound-tasks";
 import { deliveryMessageId } from "./delivery/message-id";
 import { createDeliveryRouter, DELIVERY_WORK_KINDS } from "./delivery/router";
 import { configuredDeliveryProviders } from "./delivery/routes";
@@ -342,6 +368,13 @@ import {
   createWechatTransport,
   createWechatWindow,
 } from "./delivery/wechat/transport";
+import {
+  createWeComClient,
+  parseWeComSecretPayload,
+} from "./delivery/wecom/client";
+import { wecomEnabled } from "./delivery/wecom/config";
+import { createWeComInbound } from "./delivery/wecom/inbound";
+import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { createDeviceQueue } from "./devices/queue";
 import {
@@ -354,6 +387,11 @@ import { computerProviderFor, createDeviceSelector } from "./devices/selection";
 import { createDeviceStore } from "./devices/store";
 import { createDeviceTakeovers } from "./devices/takeover";
 import { currentEdition, editionHasMemory, setEdition } from "./edition";
+import {
+  createPostgresProxyRateLimiter,
+  type ReplicaCoordinator,
+  startReplicaCoordinator,
+} from "./ha/replica-coordinator";
 import { createHeartbeatRunner } from "./heartbeat/runner";
 import { createHeartbeatStore } from "./heartbeat/store";
 import { heartbeatTools } from "./heartbeat/tools";
@@ -787,18 +825,39 @@ const startupLifecycle = createStartupLifecycle({
   seal: () => roleWriterLifecycle.stop(),
 });
 startupLifecycle.final(() => database.$client.close());
+/*
+ * 飞书 / 钉钉 / 企业微信的入站文本消息先回平台 ACK，对话在这里登记后台跑（delivery/inbound-tasks.ts）。
+ * 关停时先停接新消息（长连接断开；Webhook 上新来的消息回 500，平台稍后重推），再等在跑的轮次最多
+ * INBOUND_DRAIN_GRACE_MS，到时中止它们、短暂收尾，然后才进入下面的生命周期收尾（微信、关库等）。
+ */
+const inboundTasks = createInboundTasks();
+async function drainInboundTurns() {
+  const result = await inboundTasks.drain(INBOUND_DRAIN_GRACE_MS);
+  if (!result.drained) {
+    console.error(
+      JSON.stringify({
+        type: "inbound-drain-timeout",
+        pending: result.pending,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+  }
+}
 let shutdownStarted = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (shutdownStarted) return;
     shutdownStarted = true;
-    void startupLifecycle.stop().then(
-      () => process.exit(0),
-      () => {
-        console.error("Server shutdown is unconfirmed.");
-        process.exit(1);
-      },
-    );
+    void drainInboundTurns()
+      .catch(() => {})
+      .then(() => startupLifecycle.stop())
+      .then(
+        () => process.exit(0),
+        () => {
+          console.error("Server shutdown is unconfirmed.");
+          process.exit(1);
+        },
+      );
   });
 }
 await startupLifecycle.run(async (startup) => {
@@ -1070,6 +1129,11 @@ await startupLifecycle.run(async (startup) => {
   let agentModelDeployment:
     | (() => Promise<DeploymentModel | undefined>)
     | undefined;
+  // 路线图 T-15：跨副本协调器（LISTEN/NOTIFY）在下方启动阶段初始化，此处先声明句柄以便模型代理与运行器双向接入。
+  let replicaCoordinator: ReplicaCoordinator | undefined;
+  let remoteStopHandler:
+    | ((signal: { tenantId: string; threadId: string }) => Promise<unknown>)
+    | undefined;
   const agentModel = createAgentModelService({
     database,
     credentials: credentialStore,
@@ -1081,6 +1145,21 @@ await startupLifecycle.run(async (startup) => {
     config: agentModelConfig,
     computerBaseUrl: agentModelComputerUrl,
     deployment: async () => agentModelDeployment?.(),
+    onTokenRevoke: (event) => {
+      if (!replicaCoordinator) return;
+      void replicaCoordinator
+        .publishProxyRevoke(database, event)
+        .catch((error) => {
+          console.warn(
+            JSON.stringify({
+              type: "replica-proxy-revoke-publish-failed",
+              agentId: event.agentId,
+              error: String(error),
+            }),
+          );
+        });
+    },
+    sharedRateLimit: createPostgresProxyRateLimiter(database),
   });
   const acpRuntimeForModel = deviceAcpRuntime();
   if (acpRuntimeForModel) acpRuntimeForModel.model = agentModel.access;
@@ -1340,6 +1419,16 @@ await startupLifecycle.run(async (startup) => {
   await startup.acquire(
     () => startPolicyListener(config.databaseUrl, policyStore),
     (listener) => listener.stop(),
+  );
+  // 路线图 T-15：跨副本停止转发与模型代理令牌吊销广播（单条专用 PostgreSQL LISTEN 连接）。
+  replicaCoordinator = await startup.acquire(
+    () =>
+      startReplicaCoordinator(config.databaseUrl, {
+        onRemoteStop: (signal) => remoteStopHandler?.(signal),
+        onRemoteProxyRevoke: (signal) =>
+          agentModel.tokens.applyRemoteRevoke(signal),
+      }),
+    (coordinator) => coordinator.stop(),
   );
 
   /*
@@ -2750,7 +2839,7 @@ await startupLifecycle.run(async (startup) => {
       ? async ({ tenantId, agentId, path }) =>
           computerGateway.statFile(
             await computerGateway.seatFor(agentId, tenantId),
-            { path },
+            { path, allowDevice: true },
           )
       : undefined,
     // The delivery checks read a structured file or a summary's source (`tasks/file-evidence.ts`).
@@ -2758,7 +2847,7 @@ await startupLifecycle.run(async (startup) => {
       ? async ({ tenantId, agentId, path, signal }) =>
           computerGateway.readForCheck(
             await computerGateway.seatFor(agentId, tenantId),
-            { path, maxBytes: CHECK_READ_MAX },
+            { path, maxBytes: CHECK_READ_MAX, allowDevice: true },
             signal,
           )
       : undefined,
@@ -3565,6 +3654,12 @@ await startupLifecycle.run(async (startup) => {
     // a conversation that happened without a device still happened (ticket 017).
     deviceIdForBot,
   );
+  remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
+  localThreadRunner.setRemoteStopPublisher((target) =>
+    replicaCoordinator
+      ? replicaCoordinator.publishRunStop(database, target)
+      : Promise.resolve(false),
+  );
 
   /*
    * A queued device action's outcome, posted by its Bot into the conversation that queued it, through
@@ -3813,6 +3908,8 @@ await startupLifecycle.run(async (startup) => {
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    // 交付前审计 F12：按属主的真实角色取会话，管理员不因不在某个部门组里被当成「会话不存在」。
+    actorFor,
     runTurn: unattendedTurnRunner,
   });
 
@@ -4677,6 +4774,41 @@ await startupLifecycle.run(async (startup) => {
     credentials: credentialStore,
     keyEncryptionKey: config.keyEncryptionKey,
   });
+  const feishuOn = feishuEnabled(process.env.FEISHU_ENABLED);
+  const dingtalkOn = dingtalkEnabled(process.env.DINGTALK_ENABLED);
+  const wecomOn = wecomEnabled(process.env.WECOM_ENABLED);
+  const feishuStore = createChatAppStore(database);
+  const feishuClient = createFeishuClient();
+  const dingtalkClient = createDingTalkClient();
+  const wecomClient = createWeComClient();
+  const feishuCardSigner = createCardActionSigner(config.keyEncryptionKey);
+  let feishuCardBuilder: FeishuCardBuilder | undefined;
+  let dingtalkCardBuilder: ChatCardBuilder | undefined;
+  let wecomCardBuilder: ChatCardBuilder | undefined;
+
+  const resolveDingTalkCreds = async (connection: {
+    appId: string;
+    credentialId: string | null;
+  }) => {
+    const raw = await feishuStore.readConnectionSecretRaw(
+      connection,
+      credentialStore,
+      config.keyEncryptionKey,
+    );
+    const secret = raw ? parseDingTalkSecretPayload(raw) : null;
+    return secret ? { appId: connection.appId, ...secret } : null;
+  };
+  const resolveWeComCreds = async (connection: {
+    credentialId: string | null;
+  }) => {
+    const raw = await feishuStore.readConnectionSecretRaw(
+      connection,
+      credentialStore,
+      config.keyEncryptionKey,
+    );
+    return raw ? parseWeComSecretPayload(raw) : null;
+  };
+
   const deliveryProviders = {
     ...configuredDeliveryProviders(
       config.publicUrl ??
@@ -4689,6 +4821,48 @@ await startupLifecycle.run(async (startup) => {
             wechat: wechatStore,
             send: wechatSend,
             prompts: () => wechatPromptOpeners,
+          }),
+        }
+      : {}),
+    ...(feishuOn
+      ? {
+          feishu: createFeishuTransport({
+            store: feishuStore,
+            resolveSecret: async (connection) => {
+              const secret = await feishuStore.readConnectionSecret(
+                connection,
+                credentialStore,
+                config.keyEncryptionKey,
+              );
+              return secret
+                ? { appId: connection.appId, appSecret: secret.appSecret }
+                : null;
+            },
+            client: feishuClient,
+            cards: () => feishuCardBuilder,
+            appUrl: config.appUrl ?? config.publicUrl ?? null,
+          }),
+        }
+      : {}),
+    ...(dingtalkOn
+      ? {
+          dingtalk: createDingTalkTransport({
+            store: feishuStore,
+            resolveSecret: resolveDingTalkCreds,
+            client: dingtalkClient,
+            cards: () => dingtalkCardBuilder,
+            appUrl: config.appUrl ?? config.publicUrl ?? null,
+          }),
+        }
+      : {}),
+    ...(wecomOn
+      ? {
+          wecom: createWeComTransport({
+            store: feishuStore,
+            resolveSecret: resolveWeComCreds,
+            client: wecomClient,
+            cards: () => wecomCardBuilder,
+            appUrl: config.appUrl ?? config.publicUrl ?? null,
           }),
         }
       : {}),
@@ -5639,6 +5813,193 @@ await startupLifecycle.run(async (startup) => {
       },
     );
   }
+  let feishuInbound: ReturnType<typeof createFeishuInbound> | undefined;
+  let feishuWsRunner: ReturnType<typeof createFeishuWsRunner> | undefined;
+  if (feishuOn) {
+    feishuInbound = createFeishuInbound({
+      database,
+      store: feishuStore,
+      resolveSecret: async (connection) => {
+        const secret = await feishuStore.readConnectionSecret(
+          connection,
+          credentialStore,
+          config.keyEncryptionKey,
+        );
+        return secret
+          ? { appId: connection.appId, appSecret: secret.appSecret }
+          : null;
+      },
+      client: feishuClient,
+      signer: feishuCardSigner,
+      deliveries: deliveryStore,
+      router: deliveryRouter,
+      channels: channelStore,
+      bots: agentProfileStore,
+      actorFor,
+      scopeFor: deliveryScopeFor,
+      approvals: approvalService,
+      delivery: deliveryLoop,
+      turns: cardTurns,
+      rounds: nudgeRuns,
+      timeZone: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).timeZone,
+      endOfDay: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).end,
+      appUrl: config.appUrl ?? config.publicUrl ?? null,
+    });
+    feishuCardBuilder = feishuInbound.cards;
+    const activeInbound = feishuInbound;
+    feishuWsRunner = createFeishuWsRunner({
+      client: feishuClient,
+      resolveCredentials: async () => {
+        const conn = await feishuStore.getConnection("feishu");
+        if (!conn || conn.status === "disabled" || conn.receiveMode !== "ws") {
+          return null;
+        }
+        const secret = await feishuStore.readConnectionSecret(
+          conn,
+          credentialStore,
+          config.keyEncryptionKey,
+        );
+        return secret
+          ? { appId: conn.appId, appSecret: secret.appSecret }
+          : null;
+      },
+      // 卡片回调同步（responseData 随 ACK 返回）；文本消息登记后台跑，立即回 ACK。
+      onEvent: createFeishuWsEventHandler({
+        tasks: inboundTasks,
+        inbound: activeInbound,
+      }),
+    });
+    const activeWs = feishuWsRunner;
+    inboundTasks.addIntake(() => activeWs.stop());
+    startup.acquireSync(
+      () => {
+        void feishuStore
+          .getConnection("feishu")
+          .then((conn) => {
+            if (
+              conn &&
+              conn.status !== "disabled" &&
+              conn.receiveMode === "ws"
+            ) {
+              activeWs.start();
+            }
+          })
+          .catch(() => {});
+        return activeWs;
+      },
+      async (runner) => {
+        await runner.stop();
+      },
+    );
+  }
+  let dingtalkInbound: ReturnType<typeof createDingTalkInbound> | undefined;
+  let dingtalkWsRunner: ReturnType<typeof createDingTalkWsRunner> | undefined;
+  if (dingtalkOn) {
+    dingtalkInbound = createDingTalkInbound({
+      database,
+      store: feishuStore,
+      resolveSecret: resolveDingTalkCreds,
+      client: dingtalkClient,
+      signer: feishuCardSigner,
+      deliveries: deliveryStore,
+      router: deliveryRouter,
+      channels: channelStore,
+      bots: agentProfileStore,
+      actorFor,
+      scopeFor: deliveryScopeFor,
+      approvals: approvalService,
+      delivery: deliveryLoop,
+      turns: cardTurns,
+      rounds: nudgeRuns,
+      timeZone: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).timeZone,
+      endOfDay: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).end,
+      appUrl: config.appUrl ?? config.publicUrl ?? null,
+    });
+    dingtalkCardBuilder = dingtalkInbound.cards;
+    const activeDingTalkInbound = dingtalkInbound;
+    dingtalkWsRunner = createDingTalkWsRunner({
+      client: dingtalkClient,
+      resolveConfig: async () => {
+        const conn = await feishuStore.getConnection("dingtalk");
+        if (!conn || conn.status === "disabled") return null;
+        const creds = await resolveDingTalkCreds(conn);
+        return creds
+          ? {
+              connectionId: conn.id,
+              appId: creds.appId,
+              appSecret: creds.appSecret,
+            }
+          : null;
+      },
+      // ws.ts 已先回 ACK；这里登记后台跑，失败回告、停机时等它跑完。
+      onMessage: backgroundMessageHandler({
+        tasks: inboundTasks,
+        channel: "dingtalk",
+        handle: (payload, signal) =>
+          activeDingTalkInbound.handleMessageEvent(payload, signal),
+        notifyFailure: (payload) =>
+          activeDingTalkInbound.notifyMessageFailure(payload),
+      }),
+      onCardAction: async (payload) =>
+        activeDingTalkInbound.handleCardAction(payload),
+      onStatus: async (connectionId, status, error) => {
+        await feishuStore.setConnectionStatus(
+          connectionId,
+          status,
+          error ?? null,
+          status === "connected" ? new Date() : undefined,
+        );
+      },
+    });
+    const activeDingTalkWs = dingtalkWsRunner;
+    inboundTasks.addIntake(() => activeDingTalkWs.stop());
+    startup.acquireSync(
+      () => {
+        void feishuStore
+          .getConnection("dingtalk")
+          .then((conn) => {
+            if (conn && conn.status !== "disabled") {
+              activeDingTalkWs.start();
+            }
+          })
+          .catch(() => {});
+        return activeDingTalkWs;
+      },
+      async (runner) => {
+        await runner.stop();
+      },
+    );
+  }
+  let wecomInbound: ReturnType<typeof createWeComInbound> | undefined;
+  if (wecomOn) {
+    wecomInbound = createWeComInbound({
+      database,
+      store: feishuStore,
+      resolveSecret: resolveWeComCreds,
+      client: wecomClient,
+      signer: feishuCardSigner,
+      deliveries: deliveryStore,
+      router: deliveryRouter,
+      channels: channelStore,
+      bots: agentProfileStore,
+      actorFor,
+      scopeFor: deliveryScopeFor,
+      approvals: approvalService,
+      delivery: deliveryLoop,
+      turns: cardTurns,
+      rounds: nudgeRuns,
+      timeZone: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).timeZone,
+      endOfDay: async (tenantId) =>
+        (await readWorkHours(database, tenantId)).end,
+      appUrl: config.appUrl ?? config.publicUrl ?? null,
+    });
+    wecomCardBuilder = wecomInbound.cards;
+  }
   const coworkerName = async (tenantId: string, agentId: string) =>
     (await agentProfileStore.get(await actorFor(tenantId), agentId))?.name ??
     null;
@@ -6368,6 +6729,94 @@ await startupLifecycle.run(async (startup) => {
           twilio: deliveryProviders.sms,
           pushProjectId: deliveryProviders.pushProjectId,
           ...(wechatBind ? { wechat: wechatBind } : {}),
+          feishu: feishuOn,
+          dingtalk: dingtalkOn,
+          wecom: wecomOn,
+        },
+        feishu: {
+          authenticated: {
+            enabled: feishuOn,
+            store: feishuStore,
+            credentials: credentialStore,
+            encryptionKey: config.keyEncryptionKey,
+            client: feishuClient,
+            deliveries: deliveryStore,
+            onConnectionChanged: (mode) => {
+              if (!feishuWsRunner) return;
+              if (mode === "ws") feishuWsRunner.reconnectNow();
+              else void feishuWsRunner.stop();
+            },
+          },
+          webhooks: {
+            enabled: feishuOn,
+            store: feishuStore,
+            resolveSecret: async () => {
+              const conn = await feishuStore.getConnection("feishu");
+              if (!conn) return null;
+              return feishuStore.readConnectionSecret(
+                conn,
+                credentialStore,
+                config.keyEncryptionKey,
+              );
+            },
+            // 验签解密后立即回 200，对话登记后台跑（见 delivery/inbound-tasks.ts）。
+            onMessage: backgroundMessageHandler({
+              tasks: inboundTasks,
+              channel: "feishu",
+              handle: async (payload, signal) =>
+                feishuInbound?.handleMessageEvent(payload, signal),
+              notifyFailure: async (payload) =>
+                feishuInbound?.notifyMessageFailure(payload),
+            }),
+            onCardAction: async (payload) =>
+              feishuInbound
+                ? feishuInbound.handleCardAction(payload)
+                : { toast: { type: "error", content: "飞书通道未启用。" } },
+          },
+        },
+        dingtalk: {
+          authenticated: {
+            enabled: dingtalkOn,
+            store: feishuStore,
+            credentials: credentialStore,
+            encryptionKey: config.keyEncryptionKey,
+            client: dingtalkClient,
+            deliveries: deliveryStore,
+            onConnectionChanged: (mode) => {
+              if (!dingtalkWsRunner) return;
+              if (mode === "ws") dingtalkWsRunner.reconnectNow();
+              else void dingtalkWsRunner.stop();
+            },
+          },
+        },
+        wecom: {
+          authenticated: {
+            enabled: wecomOn,
+            store: feishuStore,
+            credentials: credentialStore,
+            encryptionKey: config.keyEncryptionKey,
+            client: wecomClient,
+            deliveries: deliveryStore,
+          },
+          webhooks: {
+            enabled: wecomOn,
+            store: feishuStore,
+            resolveSecret: async () => {
+              const conn = await feishuStore.getConnection("wecom");
+              if (!conn) return null;
+              return resolveWeComCreds(conn);
+            },
+            // 卡片事件同步；文本等消息验签解密后立即回 success，对话登记后台跑。
+            onXmlEvent: createWeComXmlEventHandler({
+              tasks: inboundTasks,
+              inbound: {
+                handleXmlEvent: async (fields, signal) =>
+                  wecomInbound?.handleXmlEvent(fields, signal),
+                notifyMessageFailure: async (fields) =>
+                  wecomInbound?.notifyMessageFailure(fields),
+              },
+            }),
+          },
         },
         webhooks: {
           store: deliveryStore,

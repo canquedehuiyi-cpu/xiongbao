@@ -40,6 +40,7 @@ tests/agent-model-binding.test.ts
 tests/agent-model-proxy-default.integration.test.ts
 tests/agent-model-proxy.integration.test.ts
 tests/agent-model-proxy.test.ts
+tests/agent-model-translate.test.ts
 tests/agent-on-this-machine.test.ts
 tests/agent-presence.integration.test.ts
 tests/agent-profile-policy.test.ts
@@ -292,6 +293,7 @@ tests/computer-action-unfinished.test.ts
 tests/computer-client.test.ts
 tests/computer-culler.integration.test.ts
 tests/computer-download-routes.test.ts
+tests/computer-download-version.test.ts
 tests/computer-exec-timeout.test.ts
 tests/computer-fleet-route.test.ts
 tests/computer-gateway-turn.test.ts
@@ -409,6 +411,7 @@ tests/dev-actor-email.test.ts
 tests/dev-actor.integration.test.ts
 tests/device-apps.integration.test.ts
 tests/device-definite-failure.test.ts
+tests/device-file-probe.test.ts
 tests/device-queue.test.ts
 tests/device-queued-results.integration.test.ts
 tests/device-read-lost.test.ts
@@ -419,6 +422,7 @@ tests/device-takeover.test.ts
 tests/devices.test.ts
 tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
+tests/dingtalk-wecom-channel.test.ts
 tests/directory-cache.test.ts
 tests/dockerfile-coding-tools.test.ts
 tests/dockerfile-runtime-tree.test.ts
@@ -437,6 +441,7 @@ tests/enterprise-allowlist-always-on.test.ts
 tests/enterprise-controls.integration.test.ts
 tests/enterprise-controls.test.ts
 tests/enterprise-frames.integration.test.ts
+tests/enterprise-license-and-rbac.test.ts
 tests/enterprise-list-query-validation.test.ts
 tests/enterprise-me-exemption.test.ts
 tests/entra-access.test.ts
@@ -450,6 +455,8 @@ tests/evidence-gate-required.test.ts
 tests/external-agents-schema.integration.test.ts
 tests/failure-handoff.test.ts
 tests/fastpath-gate.test.ts
+tests/feishu-channel.test.ts
+tests/feishu-store.integration.test.ts
 tests/file-evidence.test.ts
 tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts
@@ -474,6 +481,7 @@ tests/group-conversations.integration.test.ts
 tests/group-conversations.test.ts
 tests/group-delegation-freed.integration.test.ts
 tests/guards.test.ts
+tests/ha-turn-snapshot-order.integration.test.ts
 tests/handoff-availability-prompt.test.ts
 tests/handoff-caps-defaults.test.ts
 tests/handoff-child-card.test.ts
@@ -513,6 +521,7 @@ tests/identity-routes.test.ts
 tests/identity-schema.integration.test.ts
 tests/identity-slack-redeem.test.ts
 tests/identity-store.integration.test.ts
+tests/im-ack-first.test.ts
 tests/interrupted-run-messages.test.ts
 tests/isolated-bots.integration.test.ts
 tests/jsonb-encoding.integration.test.ts
@@ -574,6 +583,8 @@ tests/model-probe.test.ts
 tests/model-providers.test.ts
 tests/model-registry.test.ts
 tests/model-token-metering.test.ts
+tests/modular-exports.test.ts
+tests/multi-replica-ha.integration.test.ts
 tests/name-context.test.ts
 tests/network-allowlist-replay.integration.test.ts
 tests/network-allowlist-translate.test.ts
@@ -585,6 +596,7 @@ tests/oauth-refresh-redirect.test.ts
 tests/offboarding-retirement.integration.test.ts
 tests/onboarding-routes.test.ts
 tests/openai-compatible-endpoint.test.ts
+tests/org-group-channel-isolation.integration.test.ts
 tests/organization-auth.test.ts
 tests/organization-store.integration.test.ts
 tests/otel-export-scrubbing.test.ts
@@ -733,6 +745,7 @@ tests/remote-bot-handoff.integration.test.ts
 tests/remote-coordination.integration.test.ts
 tests/remote-coordination.test.ts
 tests/remote-person-question.integration.test.ts
+tests/replica-coordinator.test.ts
 tests/request-actor.test.ts
 tests/request-trust.integration.test.ts
 tests/rerun-gate.test.ts
@@ -806,6 +819,7 @@ tests/sandboxed-publication.integration.test.ts
 tests/sandboxed-routes.test.ts
 tests/sandboxed-save-fields.test.ts
 tests/schema.test.ts
+tests/security-headers.test.ts
 tests/self-host-banner.test.ts
 tests/self-skill-fingerprint.integration.test.ts
 tests/self-skill-injection.test.ts
@@ -861,6 +875,7 @@ tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
 tests/stream-keep-alive.test.ts
+tests/subagent-budget.test.ts
 tests/subagent-folding.test.ts
 tests/subagent-model.test.ts
 tests/subagent-progress.test.ts
@@ -992,6 +1007,7 @@ tests/wakerflow-versions.integration.test.ts
 tests/wakerflows-store.integration.test.ts
 tests/web-bot-auth.test.ts
 tests/web-research.test.ts
+tests/web-search-providers.test.ts
 tests/web-tools-run.test.ts
 tests/web-tools.test.ts
 tests/wechat-bind.integration.test.ts

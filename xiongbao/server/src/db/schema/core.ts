@@ -68,6 +68,12 @@ export const credentialKind = pgEnum("credential_kind", [
    * first. It belongs to that person's tenant, never to `team`. See migration 0223.
    */
   "chat",
+  /*
+   * A deployment's enterprise IM self-built app secret (Feishu / WeCom / DingTalk). Stored under
+   * the `team` tenant, writable only by an administrator holding the admin capability or `platform`.
+   * See migration 0007 (roadmap T-11).
+   */
+  "chat_app",
 ]);
 
 export const users = pgTable("users", {
