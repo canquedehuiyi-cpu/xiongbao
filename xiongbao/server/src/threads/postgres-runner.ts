@@ -214,9 +214,10 @@ export async function whenRunPersisted(
 
 /**
  * Resolves once every run of `threadId` that ended here has its last write in the database (its
- * `messages_snapshot`, its liveness row `finished`), or once `waitMs` passed. A turn that starts on the
- * thread after this cannot land its snapshot before the earlier turn's, which carries no version and
- * would overwrite it.
+ * `messages_snapshot`, its liveness row `finished`), or once `waitMs` passed. A turn that waits on this
+ * before it starts (a server-started turn that asks `isRunning` first, an idle-only turn's admission)
+ * cannot land its snapshot before the earlier turn's, which carries no version and would overwrite it.
+ * A person's chat turn does not ask, so it is not covered: the window is the earlier turn's last write.
  */
 async function whenThreadPersisted(
   threadId: string,
