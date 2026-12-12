@@ -26,6 +26,7 @@ import { modelNamedIn, recordHeadlessModelUsage } from "../admin/controls";
 import type { AuditInitiator } from "../audit";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
+import { markModelFree } from "../threads/model-free";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
@@ -789,6 +790,7 @@ class SpokenAnswer extends AbstractAgent {
     private readonly answer: { botId: string; name: string; text: string },
   ) {
     super();
+    markModelFree(this);
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {

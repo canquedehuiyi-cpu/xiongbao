@@ -16,10 +16,12 @@ import {
   agents,
   tasks,
   threadRunEvents,
+  threadRuns,
   threads,
   usageCounters,
   users,
 } from "../src/db/schema";
+import { createThreadResultPoster } from "../src/devices/queued-results";
 import {
   type DeploymentCredential,
   MODEL_NOT_CONNECTED_CODE,
@@ -255,6 +257,49 @@ describe("没有模型可调的一轮不开卡、不扣额度", () => {
     ]);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(await charged()).toEqual(before);
+  });
+
+  test("不调模型的回帖照常写进对话：设备结果（FixedReply）不受预检拦截（Codex 复审）", async () => {
+    deploymentKey = null;
+    const threadId = `mnc-device-${randomUUID()}`;
+    const runId = `mnc-device-run-${randomUUID()}`;
+    await runAsTenant(tenantId, () =>
+      database
+        .insert(threads)
+        .values({ id: threadId, tenantId, agentId: builtIn }),
+    );
+    const runner = new PostgresAgentRunner(
+      database,
+      projector,
+      quota,
+      undefined,
+      undefined,
+      preflight,
+    );
+    // 预检本身仍然拒绝这位员工：这一轮若要调模型就会被挡下。
+    expect(
+      await runAsTenant(tenantId, () => preflight(builtIn)),
+    ).toBeInstanceOf(ModelNotConnectedError);
+    const post = createThreadResultPoster({ database, runner });
+    const outcome = await post({
+      tenantId,
+      origin: { botId: builtIn, actorId: tenantId, threadId },
+      runId,
+      text: "设备上的命令跑完了：退出码 0。",
+    });
+    expect(outcome).toBe("posted");
+    const recorded = await runAsTenant(tenantId, async () => {
+      for (let i = 0; i < 50; i += 1) {
+        const rows = await database
+          .select({ id: threadRuns.id })
+          .from(threadRuns)
+          .where(eq(threadRuns.id, runId));
+        if (rows.length > 0) return rows.length;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return 0;
+    });
+    expect(recorded).toBe(1);
   });
 
   test("对照：有密钥时照常开卡、记一次任务", async () => {

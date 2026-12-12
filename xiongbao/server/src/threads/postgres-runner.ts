@@ -62,6 +62,7 @@ import {
   runAsTenant,
 } from "../tenant/context";
 import { runErrorCode } from "../wire-codes";
+import { isModelFree } from "./model-free";
 import {
   FLUSH_EVERY_EVENTS,
   FLUSH_EVERY_MS,
@@ -815,7 +816,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         /*
          * F03：在问额度、开卡之前。注定在运行里失败的一轮（没有模型可调）不该开卡、不该扣这个月的一次任务。
          */
-        const refused = await this.preflight?.(agentId);
+        // A run that calls no model (a device result, a notice) is not asked: it needs none.
+        const refused = isModelFree(request.agent)
+          ? null
+          : await this.preflight?.(agentId);
         if (refused) throw refused;
         const followed =
           this.board && !cardIsTaken
