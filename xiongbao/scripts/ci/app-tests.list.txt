@@ -499,6 +499,7 @@ tests/scroll-to-card.test.tsx
 tests/search-text.test.ts
 tests/self-host-banner.test.tsx
 tests/send-glide.test.ts
+tests/serve-security-headers.test.ts
 tests/serve.test.ts
 tests/server-computer-tools.test.tsx
 tests/server-run-chat.test.tsx

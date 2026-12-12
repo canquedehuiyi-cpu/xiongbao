@@ -16,6 +16,7 @@
 import { join, normalize, sep } from "node:path";
 import { DICTATION_HTTP_IDLE_SECONDS } from "@xiongbao/shared/dictation";
 import { listenPort } from "@xiongbao/shared/listen-port";
+import { BASELINE_SECURITY_HEADERS } from "@xiongbao/shared/security-headers";
 import { appListenHosts } from "@xiongbao/shared/this-machine";
 import { file, type ServerWebSocket } from "bun";
 
@@ -55,6 +56,33 @@ export function fileFor(pathname: string): string | null {
   if (wanted === DIST || pathname.endsWith("/"))
     return join(DIST, "index.html");
   return wanted;
+}
+
+/**
+ * The page and its files leave with the same baseline security headers the server puts on its own
+ * answers (`server/src/security-headers.ts`, values in `shared/security-headers.ts`). An installed or
+ * desktop app is served by this process, not the server's middleware, and when it listens on the
+ * local network a page without them could be framed by any site for clickjacking. `/api` answers are
+ * passed on as the server sent them.
+ */
+function withSecurityHeaders(response: Response): Response {
+  for (const [name, value] of Object.entries(BASELINE_SECURITY_HEADERS)) {
+    response.headers.set(name, value);
+  }
+  return response;
+}
+
+/** What this process answers itself: a built file, the page for a client route, or a 404. */
+async function answerFromDist(pathname: string): Promise<Response> {
+  const wanted = fileFor(pathname);
+  if (!wanted) return new Response("not found", { status: 404 });
+
+  const found = file(wanted);
+  if (await found.exists()) return new Response(found);
+  if (isClientRoute(pathname)) {
+    return new Response(file(join(DIST, "index.html")));
+  }
+  return new Response("not found", { status: 404 });
 }
 
 /** Whether the app's router should answer instead of the file system. */
@@ -274,15 +302,7 @@ if (import.meta.main) {
           });
         }
 
-        const wanted = fileFor(url.pathname);
-        if (!wanted) return new Response("not found", { status: 404 });
-
-        const found = file(wanted);
-        if (await found.exists()) return new Response(found);
-        if (isClientRoute(url.pathname)) {
-          return new Response(file(join(DIST, "index.html")));
-        }
-        return new Response("not found", { status: 404 });
+        return withSecurityHeaders(await answerFromDist(url.pathname));
       },
     });
 
