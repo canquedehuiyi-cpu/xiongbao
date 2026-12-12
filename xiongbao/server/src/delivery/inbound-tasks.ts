@@ -1,10 +1,13 @@
+import { shortName } from "../brand";
+
 /**
  * 原生 IM 通道入站消息的后台任务登记表（飞书 WS / 飞书 Webhook / 企业微信 Webhook / 钉钉 Stream）。
  *
  * 平台要求几秒内回 ACK / HTTP 200（飞书 3 秒、企业微信 5 秒），而一轮对话要十几秒到几分钟。所以文本消息在
  * 验签解密后立即回平台，对话交给这里在后台跑：
  * - `run` 登记并启动一轮，立即返回；失败时记日志并调用 `onFailure`（回告用户「请再发一次」）。持久去重的
- *   claim 由各入站处理器在异常时自己 `releaseMessage`，这里不碰。
+ *   claim 由各入站处理器在异常时自己 `releaseMessage`，这里不碰。对话已经跑完、只是回发失败的，入站处理器用
+ *   `deliverAfterTurn` 自己兜住，不会走到这里（那时叫人重发会把同一件事再做一遍）。
  * - `drain` 是停机用的：先关闭登记（之后 `run` 抛 `InboundTasksClosedError`，调用方回非 200 让平台稍后
  *   重推）并调用 `addIntake` 登记的入口停止函数（长连接断开），再等在跑的轮次，总共最多 `timeoutMs`；到时还没完的就中止它们的 `signal`，再给 `settleMs` 收尾（释放
  *   claim、回告用户），之后无论如何返回，不阻塞退出。
@@ -15,6 +18,14 @@
 
 /** 后台处理失败时回给发消息的人的一句话。 */
 export const INBOUND_FAILED_TEXT = "这条消息没处理成，请再发一次。";
+
+/**
+ * 对话已经跑完、只是回复（或审批卡片）没能完整发出时回的一句话。这条消息已经处理过，不能叫人再发一次，
+ * 否则同一件事（含副作用、审批申请）会以新消息再跑一轮。
+ */
+export function inboundReplyIncompleteText(): string {
+  return `回复没能完整发到这里，请到${shortName()}里打开这个会话查看结果。`;
+}
 /**
  * 停机时等在跑轮次的上限。compose / Helm 给 server 30 秒（`stop_grace_period` / terminationGracePeriodSeconds），
  * 这之后还要跑启动生命周期的收尾（其中微信最多再等 7 秒，`WECHAT_SHUTDOWN_GRACE_MS`）和关库。
@@ -58,6 +69,39 @@ function defaultLog(event: Record<string, unknown>) {
 
 function errorName(error: unknown) {
   return error instanceof Error ? error.name : "UnknownError";
+}
+
+/**
+ * 对话（`router.converse`）已经跑完后的回发阶段。这里失败不往外抛：外抛会让入站处理器释放 claim、让后台任务
+ * 回告「请再发一次」，用户照做就会把同一件事再跑一遍。改为记日志并补一句 `inboundReplyIncompleteText`；
+ * 这句也发不出去就只记日志。对话还没跑完时的失败不走这里，仍按原样外抛。
+ */
+export async function deliverAfterTurn(input: {
+  channel: string;
+  deliver: () => Promise<unknown>;
+  notify: (text: string) => Promise<unknown>;
+  log?: InboundTaskLog;
+}): Promise<void> {
+  const log = input.log ?? defaultLog;
+  try {
+    await input.deliver();
+    return;
+  } catch (error) {
+    log({
+      type: "inbound-reply-delivery-failed",
+      channel: input.channel,
+      error: errorName(error),
+    });
+  }
+  try {
+    await input.notify(inboundReplyIncompleteText());
+  } catch (error) {
+    log({
+      type: "inbound-reply-incomplete-notify-failed",
+      channel: input.channel,
+      error: errorName(error),
+    });
+  }
 }
 
 /** 在 `ms` 内等 `promise`，返回它是否按时结束；计时器总会清掉。 */

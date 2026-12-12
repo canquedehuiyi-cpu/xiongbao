@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { Hono } from "hono";
+import type { AgentProfile } from "../src/agents/profile-types";
+import { type ApprovalRecord, approvalAction } from "../src/approvals/types";
+import { shortName } from "../src/brand";
 import type { ChatConnection } from "../src/db/schema/chat-apps";
+import { createCardActionSigner } from "../src/delivery/cards";
 import { createChatAppEngine } from "../src/delivery/chat-app/engine";
 import { createDingTalkInbound } from "../src/delivery/dingtalk/inbound";
 import { createFeishuInbound } from "../src/delivery/feishu/inbound";
@@ -673,4 +677,273 @@ describe("钉钉：失败回告复用同一机制", () => {
     });
     expect(sent).toHaveLength(0);
   });
+});
+
+describe("对话跑完后回发失败：不叫人重发，也不释放 claim", () => {
+  /** 回发阶段失败时回的那句话：不诱导用户再发一次。 */
+  const incompleteText = () =>
+    `回复没能完整发到这里，请到${shortName()}里打开这个会话查看结果。`;
+
+  const bot = {
+    id: "bot_mail",
+    name: "邮件熊",
+    title: "助理",
+    ownerUserId: "alice",
+  } as AgentProfile;
+
+  function pendingApproval(id: string): ApprovalRecord {
+    return {
+      id,
+      ownerUserId: "alice",
+      status: "pending",
+      decision: null,
+      result: null,
+      decidedAt: null,
+      decidedVia: null,
+      consumedAt: null,
+      completedAt: null,
+      createdAt: new Date(),
+      action: {
+        ...approvalAction({
+          actorId: "alice",
+          botId: bot.id,
+          toolRef: "mail/send",
+          effect: "write",
+          scope: "mail",
+          args: { to: "bob@example.com" },
+          continuation: {
+            runId: "run-1",
+            threadId: "thread-1",
+            toolCallId: "tc-1",
+            toolName: "mail/send",
+            args: { to: "bob@example.com" },
+            messages: [],
+            state: {},
+            context: [],
+            forwardedProps: {},
+          },
+        }),
+        policy: { behaviour: "ask", source: "team_rule", reason: "需要审批" },
+      },
+    };
+  }
+
+  const repliedWithApproval = async () => ({
+    kind: "replied" as const,
+    binding: {} as never,
+    inboxId: "inb_1",
+    replyText: "好的，我去申请权限",
+    extras: { approvals: ["ap1"], questions: [] },
+  });
+
+  type Scenario = {
+    converse: () => Promise<unknown>;
+    /** 返回 true 表示这次发送要抛错（模拟平台 API 报错）。 */
+    failText?: (text: string) => boolean;
+    failCard?: boolean;
+  };
+
+  type Outcome = {
+    /** 尝试发出的文字（不论成功与否），按顺序。 */
+    texts: string[];
+    cards: number;
+    released: string[];
+    logs: Record<string, unknown>[];
+  };
+
+  /** 各平台共用的依赖（store / 路由 / 员工 / 审批），发送函数由各平台自己接。 */
+  function sharedDeps(
+    platform: ChatConnection["platform"],
+    platformUserId: string,
+    scenario: Scenario,
+    released: string[],
+    logs: Record<string, unknown>[],
+  ) {
+    return {
+      log: (event: Record<string, unknown>) => logs.push(event),
+      store: {
+        getConnection: async () => connectionOf(platform, "ws"),
+        identityByPlatformUser: async () => ({
+          id: "ident-1",
+          connectionId: `conn-${platform}`,
+          platform,
+          platformUserId,
+          userId: "alice",
+          tenantId: "alice",
+          displayName: null,
+          lastAgentId: bot.id,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+        claimMessage: async () => true,
+        releaseMessage: async (_identityId: string, messageId: string) => {
+          released.push(messageId);
+        },
+        setLastAgent: async () => {},
+        redeemLinkCode: async () => ({ ok: false, reason: "invalid" }),
+      },
+      signer: createCardActionSigner("im-ack-first-key"),
+      deliveries: { bind: async () => ({}) as never },
+      router: { converse: scenario.converse },
+      channels: {
+        direct: async () => ({ id: "ch_direct" }) as never,
+        list: async () => ({ channels: [], nextCursor: null }),
+      },
+      bots: {
+        get: async (_actor: unknown, id: string) =>
+          id === bot.id ? bot : null,
+        list: async () => [bot],
+      },
+      actorFor: async (userId: string) => ({ id: userId, role: "user" }),
+      scopeFor: async (
+        ownerUserId: string,
+        channelId: string,
+        agentId: string,
+      ) => ({ ownerUserId, channelId, agentId, threadId: "thread-1" }),
+      approvals: {
+        store: {
+          get: async (_owner: string, id: string) => pendingApproval(id),
+        },
+        decide: async () => {},
+      },
+    };
+  }
+
+  /** 钉钉 / 企业微信共用 `createChatAppEngine`，按平台各跑一遍；消息走真实的后台任务登记表。 */
+  async function runEngine(
+    platform: "dingtalk" | "wecom",
+    scenario: Scenario,
+  ): Promise<Outcome> {
+    const out: Outcome = { texts: [], cards: 0, released: [], logs: [] };
+    const engine = createChatAppEngine({
+      platform,
+      ...sharedDeps(platform, "u_alice", scenario, out.released, out.logs),
+      resolveSecret: async () => ({ token: "t" }),
+      sendText: async (_creds: unknown, _to: string, text: string) => {
+        out.texts.push(text);
+        if (scenario.failText?.(text)) throw new Error("text api 500");
+      },
+      sendCard: async () => {
+        out.cards += 1;
+        if (scenario.failCard) throw new Error("card api 500");
+      },
+      getUserDisplayName: async () => null,
+    } as never);
+    const tasks = createInboundTasks({ log: (event) => out.logs.push(event) });
+    const handler = backgroundMessageHandler({
+      tasks,
+      channel: platform,
+      handle: (parsed: Parameters<typeof engine.handleMessage>[0], signal) =>
+        engine.handleMessage(parsed, signal),
+      notifyFailure: (parsed) => engine.notifyMessageFailure(parsed),
+    });
+    await handler({
+      messageId: "msg-1",
+      platformUserId: "u_alice",
+      isPrivateChat: true,
+      isText: true,
+      text: "帮我发邮件",
+    });
+    expect((await tasks.drain(1_000)).drained).toBe(true);
+    return out;
+  }
+
+  async function runFeishu(scenario: Scenario): Promise<Outcome> {
+    const out: Outcome = { texts: [], cards: 0, released: [], logs: [] };
+    const inbound = createFeishuInbound({
+      ...sharedDeps("feishu", "ou_alice", scenario, out.released, out.logs),
+      resolveSecret: async () => ({ appId: "cli_1", appSecret: "s" }),
+      client: {
+        sendText: async (input: { text: string }) => {
+          out.texts.push(input.text);
+          if (scenario.failText?.(input.text)) throw new Error("text api 500");
+          return { messageId: "m" };
+        },
+        sendCard: async () => {
+          out.cards += 1;
+          if (scenario.failCard) throw new Error("card api 500");
+          return { messageId: "c" };
+        },
+        updateCard: async () => {},
+        getUserDisplayName: async () => null,
+      },
+    } as never);
+    const tasks = createInboundTasks({ log: (event) => out.logs.push(event) });
+    const handler = backgroundMessageHandler<Record<string, unknown>>({
+      tasks,
+      channel: "feishu",
+      handle: (payload, signal) => inbound.handleMessageEvent(payload, signal),
+      notifyFailure: (payload) => inbound.notifyMessageFailure(payload),
+    });
+    await handler(feishuMessagePayload("om_1"));
+    expect((await tasks.drain(1_000)).drained).toBe(true);
+    return out;
+  }
+
+  const platforms: {
+    name: string;
+    messageId: string;
+    run: (scenario: Scenario) => Promise<Outcome>;
+  }[] = [
+    {
+      name: "钉钉",
+      messageId: "msg-1",
+      run: (scenario) => runEngine("dingtalk", scenario),
+    },
+    {
+      name: "企业微信",
+      messageId: "msg-1",
+      run: (scenario) => runEngine("wecom", scenario),
+    },
+    { name: "飞书", messageId: "om_1", run: runFeishu },
+  ];
+
+  for (const platform of platforms) {
+    test(`${platform.name}：回复已发出、审批卡片发送失败 → 不回「请再发一次」、claim 不释放、改回一句查看结果`, async () => {
+      const out = await platform.run({
+        converse: repliedWithApproval,
+        failCard: true,
+      });
+      expect(out.cards).toBe(1);
+      expect(out.texts).toEqual([
+        "【邮件熊】好的，我去申请权限",
+        incompleteText(),
+      ]);
+      expect(out.texts).not.toContain(INBOUND_FAILED_TEXT);
+      expect(out.released).toEqual([]);
+      expect(out.logs.map((event) => event.type)).toEqual([
+        "inbound-reply-delivery-failed",
+      ]);
+    });
+
+    test(`${platform.name}：回复本身发送失败、连补的那句也发不出 → 只记日志，不释放 claim、不回「请再发一次」`, async () => {
+      const out = await platform.run({
+        converse: repliedWithApproval,
+        failText: () => true,
+      });
+      expect(out.texts).toEqual([
+        "【邮件熊】好的，我去申请权限",
+        incompleteText(),
+      ]);
+      expect(out.released).toEqual([]);
+      expect(out.logs.map((event) => event.type)).toEqual([
+        "inbound-reply-delivery-failed",
+        "inbound-reply-incomplete-notify-failed",
+      ]);
+    });
+
+    test(`${platform.name}：对话还没跑完就失败 → 仍回「请再发一次」并释放 claim`, async () => {
+      const out = await platform.run({
+        converse: async () => {
+          throw new Error("converse failed");
+        },
+      });
+      expect(out.cards).toBe(0);
+      expect(out.texts).toEqual([INBOUND_FAILED_TEXT]);
+      expect(out.released).toEqual([platform.messageId]);
+      expect(out.logs.map((event) => event.type)).toEqual([
+        "inbound-task-failed",
+      ]);
+    });
+  }
 });
