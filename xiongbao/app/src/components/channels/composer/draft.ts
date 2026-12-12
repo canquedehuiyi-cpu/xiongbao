@@ -242,7 +242,8 @@ export function applyCommandChips(
 }
 
 /*
- * 去连接、去申请授权之前记下的返回点和那时输入框里的草稿（settings consolidation §5.7.3）。
+ * 去连接、去申请授权之前记下的返回点，和离开对话时输入框里的草稿（settings consolidation §5.7.3；
+ * 交付前审计 F10：切换到别的对话再回来，没发出的字和附件也要在）。
  *
  * 发送区状态行里的「去连接」「申请管理员授权」「去员工设置改」都会离开对话页，输入框跟着卸载。点之前先记一个
  * 返回点（`saveReturnPoint`），输入框卸载时看到返回点是自己这段对话的，就把没发出的字和已经传好的附件存下来
@@ -263,8 +264,13 @@ export type StashedDraft = {
 
 const RETURN_POINT_KEY = "xiongbao:composer:return-point";
 const DRAFT_KEY_PREFIX = "xiongbao:composer:draft:";
-/** 返回点和草稿留这么久；过了还没回来，就不再提醒。 */
+/** 返回点留这么久；过了还没回来，就不再提醒。 */
 const KEEP_MS = 60 * 60 * 1000;
+/**
+ * 草稿留这么久（交付前审计 F10：切换对话不丢草稿）。比服务器清理没发出附件的 24 小时窗口短得多，
+ * 带回来的附件行还在。
+ */
+const DRAFT_KEEP_MS = 12 * 60 * 60 * 1000;
 
 /** 存储不可用时的退路，只活在这次页面加载里。 */
 const memory = new Map<string, string>();
@@ -278,12 +284,18 @@ function storage(): Storage | null {
 }
 
 function writeItem(key: string, value: string): void {
-  memory.set(key, value);
-  try {
-    storage()?.setItem(key, value);
-  } catch {
-    // 只留在内存里。
+  // 存储写得进去就只放存储里：内存里不再留一份，清掉存储就真的清掉了。
+  const store = storage();
+  if (store) {
+    try {
+      store.setItem(key, value);
+      memory.delete(key);
+      return;
+    } catch {
+      // 写不进去（满了、被禁用），退到内存。
+    }
   }
+  memory.set(key, value);
 }
 
 function readItem(key: string): string | null {
@@ -306,14 +318,14 @@ function removeItem(key: string): void {
 }
 
 /** 读一条带时间的记录；坏的、过期的当没有，并顺手删掉。 */
-function readFresh<T>(key: string): T | null {
+function readFresh<T>(key: string, keepMs = KEEP_MS): T | null {
   const raw = readItem(key);
   if (raw === null) return null;
   try {
     const parsed = JSON.parse(raw) as { savedAt?: unknown; value?: T };
     if (
       typeof parsed.savedAt === "number" &&
-      Date.now() - parsed.savedAt <= KEEP_MS &&
+      Date.now() - parsed.savedAt <= keepMs &&
       parsed.value !== undefined
     )
       return parsed.value;
@@ -367,7 +379,10 @@ export function stashDraft(channelId: string, draft: StashedDraft): void {
 
 /** 读这段对话存下的草稿，不清掉（React 可能把初始化跑两遍）。清掉用 `clearStashedDraft`。 */
 export function readStashedDraft(channelId: string): StashedDraft | null {
-  const draft = readFresh<StashedDraft>(DRAFT_KEY_PREFIX + channelId);
+  const draft = readFresh<StashedDraft>(
+    DRAFT_KEY_PREFIX + channelId,
+    DRAFT_KEEP_MS,
+  );
   if (!draft || !Array.isArray(draft.segments)) return null;
   return {
     segments: draft.segments,

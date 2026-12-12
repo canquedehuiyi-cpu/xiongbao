@@ -115,3 +115,23 @@ const routeSandbox = () =>
   ];
 beforeEach(() => routeSandbox()?.enterTest());
 afterEach(() => routeSandbox()?.leaveTest());
+
+/**
+ * 输入框卸载时会把没发出的草稿存进 sessionStorage（切对话回来还在）。同一个文件里的测试共用一个 happy-dom，
+ * 上一条测试留下的草稿会被下一条在同一个频道里读回来，所以每条测试前后都清掉草稿。只清草稿的键，别的存储照旧。
+ */
+const DRAFT_KEY_PREFIX = "xiongbao:composer:draft:";
+function clearComposerDrafts(): void {
+  const store = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  if (!store) return;
+  try {
+    for (let index = store.length - 1; index >= 0; index--) {
+      const key = store.key(index);
+      if (key?.startsWith(DRAFT_KEY_PREFIX)) store.removeItem(key);
+    }
+  } catch {
+    // 窗口已经关掉时读不到存储，没有草稿可清。
+  }
+}
+beforeEach(clearComposerDrafts);
+afterEach(clearComposerDrafts);

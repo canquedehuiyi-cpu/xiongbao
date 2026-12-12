@@ -89,6 +89,18 @@ describe("CSV and TSV", () => {
     );
   });
 
+  test("text after a closing quote is refused (交付前审计 F06)", () => {
+    expect(reasonOf("x.csv", 'name,amount\n"a"b,1\n')).toBe(
+      'x.csv 第 2 行有一格引号收尾后还跟着文字（如 "a"b）：整格放进引号里，格内的引号写成两个',
+    );
+    expect(
+      checkFileFormat("x.csv", utf8('name,amount\n"a" ,1\n"b""c",2\n')).ok,
+    ).toBe(true);
+    expect(checkFileFormat("x.tsv", utf8('name\tamount\n"a"\t1\n')).ok).toBe(
+      true,
+    );
+  });
+
   test("header only is refused", () => {
     expect(reasonOf("x.csv", "省份,金额\n")).toContain("只有表头");
   });

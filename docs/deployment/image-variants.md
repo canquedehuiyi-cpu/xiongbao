@@ -4,6 +4,8 @@
 >
 > **当前正式发布只提供 full 镜像，standard 需自行构建。** `.github/workflows/release.yml` 不传 `XIONGBAO_IMAGE_FLAVOR`，
 > 发布页与 `container-images.json` 里只有 full；没有可直接拉取的 standard 标签，本期也不对 standard 作可用承诺。
+> 每次改动由 `.github/workflows/image-variants.yml` 真的构建 standard，按第 2 节的四段命令原样迁移、启动、注册并跑 grant-admin，
+> 第 2 节的命令改了而跑不通时 CI 会红。
 
 ---
 

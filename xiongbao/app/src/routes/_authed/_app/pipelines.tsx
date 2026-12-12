@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import type { ReactNode, Ref } from "react";
 import { useEffect, useRef, useState } from "react";
 import { PageShell } from "@/components/layout/page-shell";
@@ -35,6 +35,22 @@ import {
   type StepDraft,
 } from "@/lib/pipelines/queries";
 import { wakerGroupsQueryOptions } from "@/lib/waker-groups/queries";
+
+/**
+ * 群组在哪：每个皮肤都有 `/bots?tab=groups`（人才市场的「群组」页签；熊宝皮肤侧栏叫「通讯录 › 我的群组」）。
+ * 写成链接而不是写一条菜单路径，换了皮肤也点得到（交付前审计遗留：其他皮肤没有「通讯录 › 我的群组」）。
+ */
+function GroupsLink() {
+  return (
+    <Link
+      className="mx-[2px] font-medium text-foreground underline underline-offset-2"
+      search={{ tab: "groups" }}
+      to="/bots"
+    >
+      「我的群组」
+    </Link>
+  );
+}
 
 export const Route = createFileRoute("/_authed/_app/pipelines")({
   component: RouteComponent,
@@ -218,7 +234,13 @@ function RouteComponent() {
       {crews.data === undefined ? null : crews.data.length === 0 ? (
         <WorkbenchEmpty
           className="border border-border"
-          description="流程的步骤只能交给群组里的员工。先到「通讯录 › 我的群组」建一个群组，再来这里排流程。"
+          description={
+            <>
+              流程的步骤只能交给群组里的员工。先到
+              <GroupsLink />
+              建一个群组，再来这里排流程。
+            </>
+          }
           title="还没有群组"
         />
       ) : (
@@ -397,8 +419,9 @@ function TemplateEditor(props: {
         />
         {props.coworkers.length === 0 ? (
           <p className="text-[13px] text-muted-foreground">
-            这个群组里还没有员工。流程的步骤只能交给组里的员工，先到「通讯录 ›
-            我的群组」点「管理成员」把人加进来。
+            这个群组里还没有员工。流程的步骤只能交给组里的员工，先到
+            <GroupsLink />
+            点「管理成员」把人加进来。
           </p>
         ) : steps.length === 0 ? (
           <p className="text-[13px] text-muted-foreground">

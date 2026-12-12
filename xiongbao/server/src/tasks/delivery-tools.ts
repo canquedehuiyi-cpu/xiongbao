@@ -24,6 +24,7 @@ import {
   isStrictTestKind,
   missingTestRunReason,
   requiredItemsOf,
+  recomputeNotDeclared,
   requiredTestRunsMissing,
 } from "./evidence-gate";
 import {
@@ -186,6 +187,8 @@ const recomputeSchema = z.object({
   group_by: z.array(z.string()).default([]),
   sum: z.array(z.string()).default([]),
   count_as: z.string().optional(),
+  decimals: z.number().optional(),
+  total: z.boolean().optional(),
 });
 const deliverBase = z.object({
   items: z
@@ -232,7 +235,7 @@ const RECOMPUTE_SUMS_MAX = 5;
 const RECOMPUTE_WHERE_MAX = 5;
 const TITLE_MAX = 200;
 const RECOMPUTE_SHAPE =
-  "source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名";
+  "source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名，decimals 写固定小数位，total 写 true 要求有合计行";
 const deliverSchema = deliverBase
   .superRefine((value, ctx) => {
     const refuse = (message: string) =>
@@ -279,6 +282,15 @@ const deliverSchema = deliverBase
         refuse(
           `${at}.sum 写了 ${summary.sum.length} 列，最多 ${RECOMPUTE_SUMS_MAX} 列。`,
         );
+      if (
+        summary.decimals !== undefined &&
+        !(
+          Number.isInteger(summary.decimals) &&
+          summary.decimals >= 0 &&
+          summary.decimals <= 6
+        )
+      )
+        refuse(`${at}.decimals 写 0 到 6 的整数。`);
       const conditions = Object.keys(summary.where ?? {}).length;
       if (conditions > RECOMPUTE_WHERE_MAX)
         refuse(
@@ -660,6 +672,18 @@ export function deliveryTools(options: {
               ok: false,
               reason: missingTestRunReason(missingRuns),
               missing: [...new Set(missingRuns.map((line) => line.item))],
+            };
+        }
+        if (verdict.ok) {
+          const undeclared = recomputeNotDeclared(
+            requiredItemsOf(card.criteria),
+            handedIn,
+          );
+          if (undeclared)
+            verdict = {
+              ok: false,
+              reason: `必需项「${undeclared.item}」要求从来源核算，${undeclared.paths.join("、")} 没写 recompute 口径，服务器核不了。在汇总表那个 workspace_file 上写 recompute（${RECOMPUTE_SHAPE}）后再交。`,
+              missing: [undeclared.item],
             };
         }
         if (!verdict.ok) {

@@ -474,6 +474,9 @@ afterAll(async () => {
       );
     }
   } finally {
+    // Put the real runtime back: Bun's module mock otherwise outlives this file, and a later file in
+    // the same shard would read and write this suite's stand-in store instead of the real one.
+    mock.module("@copilotkit/runtime/v2", () => realRuntime);
     await database.$client.close();
   }
 });

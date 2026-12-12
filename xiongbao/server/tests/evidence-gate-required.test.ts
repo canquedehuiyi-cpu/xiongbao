@@ -6,6 +6,7 @@ import {
   isStrictTestKind,
   isTestKind,
   passEvidenceIn,
+  recomputeNotDeclared,
   refusedPathText,
   requiredItemMet,
   requiredItemsOf,
@@ -402,4 +403,36 @@ test("an earlier 'not run' clause that a later passing clause answers is not a '
   expect(passEvidenceIn("bun test 全部用例通过（还没跑）")).toBe(false);
   expect(passEvidenceIn("pytest 用例全部通过，还没跑")).toBe(false);
   expect(passEvidenceIn("pytest 用例全部通过：没跑")).toBe(false);
+});
+
+test("a required 核算 needs a summary table to declare recompute (交付前审计 F06)", () => {
+  const table = { kind: "workspace_file" as const, ref: "reports/汇总.csv" };
+  const declared = {
+    ...table,
+    recompute: { source: "data/o.csv", group_by: [], sum: ["金额"] },
+  };
+  expect(recomputeNotDeclared(["从来源核算合计"], [table])).toEqual({
+    item: "从来源核算合计",
+    paths: ["reports/汇总.csv"],
+  });
+  expect(recomputeNotDeclared(["重算对账"], [table, declared])).toBeUndefined();
+  // Nothing to recompute: a Word report, or no 核算 item at all.
+  expect(
+    recomputeNotDeclared(
+      ["从来源核算合计"],
+      [{ kind: "workspace_file", ref: "reports/说明.docx" }],
+    ),
+  ).toBeUndefined();
+  expect(recomputeNotDeclared(["bun test"], [table])).toBeUndefined();
+  // 只说对账、没提合计汇总：交的可能是逐笔差异清单，recompute 写不出口径（Codex 复审 #121）。
+  expect(
+    recomputeNotDeclared(
+      ["与银行流水对账，列出差异"],
+      [{ kind: "workspace_file", ref: "reports/差异清单.csv" }],
+    ),
+  ).toBeUndefined();
+  expect(recomputeNotDeclared(["重算各省汇总"], [table])).toEqual({
+    item: "重算各省汇总",
+    paths: ["reports/汇总.csv"],
+  });
 });

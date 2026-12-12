@@ -244,4 +244,85 @@ describe("recompute", () => {
       "交的是 2.000",
     );
   });
+
+  describe("business checks (交付前审计 F06)", () => {
+    const source = "省份,金额\n广东,120.50\n浙江,9.50\n";
+    test("two total rows are refused even when both are right", () => {
+      expect(
+        whyOf(
+          check(
+            source,
+            "省份,金额,笔数\n广东,120.50,1\n浙江,9.50,1\n合计,130.00,2\n总计,130.00,2\n",
+          ),
+        ),
+      ).toBe("总计行出现了不止一次");
+    });
+    test("total: true needs a total row", () => {
+      const spec = { ...byProvince, total: true };
+      expect(
+        whyOf(
+          check(source, "省份,金额,笔数\n广东,120.50,1\n浙江,9.50,1\n", spec),
+        ),
+      ).toBe(
+        "reports/按省汇总.csv 缺少总计行：第一分组列写「合计」，下面各列写总数",
+      );
+      expect(
+        check(
+          source,
+          "省份,金额,笔数\n广东,120.50,1\n浙江,9.50,1\n合计,130.00,2\n",
+          spec,
+        ),
+      ).toEqual({ result: "passed" });
+      // Without the flag a table with no total row is still fine.
+      expect(
+        check(source, "省份,金额,笔数\n广东,120.50,1\n浙江,9.50,1\n"),
+      ).toEqual({ result: "passed" });
+    });
+    test("decimals fixes the places of every amount", () => {
+      const spec = { ...byProvince, decimals: 2 };
+      expect(
+        check(source, "省份,金额,笔数\n广东,120.50,1\n浙江,9.50,1\n", spec),
+      ).toEqual({ result: "passed" });
+      const why = whyOf(
+        check(
+          source,
+          "省份,金额,笔数\n广东,120.5,1\n浙江,9.50,1\n合计,130,2\n",
+          spec,
+        ),
+      );
+      expect(why).toContain("广东：金额 交的是「120.5」，要求写 2 位小数");
+      expect(why).toContain("合计：金额 交的是「130」，要求写 2 位小数");
+      expect(why).not.toContain("浙江");
+      // Without decimals the same values pass: 120.5 is 120.50.
+      expect(
+        check(
+          source,
+          "省份,金额,笔数\n广东,120.5,1\n浙江,9.50,1\n合计,130,2\n",
+        ),
+      ).toEqual({ result: "passed" });
+    });
+    test("decimals 0 or 1 accepts the total rounded to that many places (Codex 复审 #121)", () => {
+      const fine = "省份,金额\n广东,1.26\n";
+      expect(
+        check(fine, "省份,金额,笔数\n广东,1,1\n", {
+          ...byProvince,
+          decimals: 0,
+        }),
+      ).toEqual({ result: "passed" });
+      expect(
+        check(fine, "省份,金额,笔数\n广东,1.3,1\n", {
+          ...byProvince,
+          decimals: 1,
+        }),
+      ).toEqual({ result: "passed" });
+      expect(
+        whyOf(
+          check(fine, "省份,金额,笔数\n广东,1.2,1\n", {
+            ...byProvince,
+            decimals: 1,
+          }),
+        ),
+      ).toContain("四舍五入是 1.3");
+    });
+  });
 });

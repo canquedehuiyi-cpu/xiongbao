@@ -68,11 +68,14 @@ export function parseDelimited(
 function scanDelimited(
   text: string,
   delimiter: "," | "\t",
-): { rows: string[][]; unclosed: boolean } {
+): { rows: string[][]; unclosed: boolean; strayLine?: number } {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
   let quoted = false;
+  /** 这一格的引号已经收尾：再跟正文（`"a"b`）的，严格的 CSV 读法会读错（交付前审计 F06）。 */
+  let closed = false;
+  let strayLine: number | undefined;
   for (let at = 0; at < text.length; at++) {
     const char = text[at] as string;
     if (quoted) {
@@ -80,18 +83,27 @@ function scanDelimited(
       else if (text[at + 1] === '"') {
         cell += '"';
         at++;
-      } else quoted = false;
-    } else if (char === '"' && cell === "") quoted = true;
+      } else {
+        quoted = false;
+        closed = true;
+      }
+    } else if (char === '"' && cell === "" && !closed) quoted = true;
     else if (char === delimiter) {
       row.push(cell);
       cell = "";
+      closed = false;
     } else if (char === "\n" || char === "\r") {
       if (char === "\r" && text[at + 1] === "\n") at++;
       row.push(cell);
       rows.push(row);
       row = [];
       cell = "";
-    } else cell += char;
+      closed = false;
+    } else {
+      if (closed && char.trim() !== "" && strayLine === undefined)
+        strayLine = rows.length + 1;
+      cell += char;
+    }
   }
   if (cell !== "" || row.length > 0) {
     row.push(cell);
@@ -99,7 +111,11 @@ function scanDelimited(
   }
   while (rows.length > 0 && rows.at(-1)?.every((value) => value === ""))
     rows.pop();
-  return { rows, unclosed: quoted };
+  return {
+    rows,
+    unclosed: quoted,
+    ...(strayLine === undefined ? {} : { strayLine }),
+  };
 }
 
 /**
@@ -115,13 +131,17 @@ export function readTable(
     return {
       problem: `${path} 是乱码：既不是 UTF-8 也不是 GBK，用 UTF-8 重新保存再交`,
     };
-  const { rows, unclosed } = scanDelimited(
+  const { rows, unclosed, strayLine } = scanDelimited(
     decoded.text,
     extensionOf(path) === "tsv" ? "\t" : ",",
   );
   if (unclosed)
     return {
       problem: `${path} 的引号没有配对：有一格以引号开头却没有收尾的引号`,
+    };
+  if (strayLine !== undefined)
+    return {
+      problem: `${path} 第 ${strayLine} 行有一格引号收尾后还跟着文字（如 "a"b）：整格放进引号里，格内的引号写成两个`,
     };
   const [first, ...data] = rows;
   if (!first) return { problem: `${path} 是空的` };

@@ -1354,6 +1354,33 @@ export function requiredTestRunsMissing(
   return missing;
 }
 
+/**
+ * 必需项要求从来源核算汇总数（「必需：按来源核算合计」「必需：重算各省汇总」）时，交上来的 CSV / TSV 汇总表要写
+ * recompute，让服务器真的从来源重算（交付前审计 F06）：没写口径时只查得了格式，金额对不对没人核。
+ * 给出要求核算的那一项和没写口径的表；没交 CSV / TSV（Word、Excel 报告）或已经有表写了口径的不挡。
+ * 只说「对账」「核算差异」、没提合计汇总的不挡：交的可能是逐笔的差异清单，recompute 只会分组求和计数，写不出
+ * 口径（Codex 复审 #121）。
+ */
+export function recomputeNotDeclared(
+  required: readonly string[],
+  items: readonly DeliveryItem[],
+): { item: string; paths: string[] } | undefined {
+  const item = required.find(
+    (entry) =>
+      /核算|重算|对账/.test(entry) &&
+      /合计|汇总|总计|小计|总额|总数|求和/.test(entry),
+  );
+  if (!item) return undefined;
+  const tables = items.filter(
+    (entry) =>
+      entry.kind === "workspace_file" &&
+      /\.(?:csv|tsv)$/i.test(entry.ref.trim()),
+  );
+  if (tables.length === 0 || tables.some((entry) => entry.recompute))
+    return undefined;
+  return { item, paths: tables.map((entry) => entry.ref.trim()) };
+}
+
 /** 挡回时念给员工的一句：缺哪条运行、怎么补。 */
 export function missingTestRunReason(
   missing: readonly MissingTestRun[],

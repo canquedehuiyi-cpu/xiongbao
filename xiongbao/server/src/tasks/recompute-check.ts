@@ -20,6 +20,10 @@ export type RecomputeSpec = {
   sum: string[];
   /** 结果表里放笔数的列名。 */
   count_as?: string;
+  /** 求和列固定写几位小数（0–6）：写了就逐格查，`210` 和 `210.0` 在要求 2 位时都算不对。 */
+  decimals?: number;
+  /** 分组时结果表必须有一行总计（第一分组列写「合计」）。总计行写了两行的，不论写没写这条都算不对。 */
+  total?: boolean;
 };
 
 export type RecomputeVerdict =
@@ -216,11 +220,19 @@ export function recompute(input: {
         into.push(`${prefix}${column} 交的是「${raw}」，不是数字`);
         return;
       }
+      if (spec.decimals !== undefined && handed.scale !== spec.decimals)
+        into.push(
+          `${prefix}${column} 交的是「${raw}」，要求写 ${spec.decimals} 位小数`,
+        );
       const scale = Math.max(handed.scale, expected.scale);
       if (scaled(handed, scale) === scaled(expected, scale)) return;
       // A total written to the cent (or finer) is read as rounded half-up from a source with more
       // decimals: 1.234 + 1.234 = 2.468 is 2.47. A whole number is not taken as rounding.
-      if (handed.scale >= 2 && handed.scale < expected.scale) {
+      // 口径写明了小数位（decimals），按那个位数四舍五入，0 位、1 位也算（Codex 复审 #121）。
+      if (
+        (handed.scale >= 2 || spec.decimals === handed.scale) &&
+        handed.scale < expected.scale
+      ) {
         const near = rounded(expected, handed.scale);
         if (handed.units === near) return;
         into.push(
@@ -252,9 +264,12 @@ export function recompute(input: {
   } else {
     const first = at(result.header, spec.group_by[0] as string);
     const seen = new Set<string>();
+    let totals = 0;
     for (const row of rows) {
       if (TOTAL_ROW.test(cell(row, first))) {
-        compare(cell(row, first), row, overall);
+        // 两行总计哪怕数一样也是错表：读的人不知道该信哪一行（交付前审计 F06）。
+        if (++totals > 1) differences.push("总计行出现了不止一次");
+        else compare(cell(row, first), row, overall);
         continue;
       }
       const values = spec.group_by.map((column) =>
@@ -280,6 +295,10 @@ export function recompute(input: {
     for (const key of groups.keys())
       if (!seen.has(key))
         differences.push(`缺少分组「${groupLabel(JSON.parse(key))}」`);
+    if (spec.total && totals === 0)
+      differences.push(
+        `${resultPath} 缺少总计行：第一分组列写「合计」，下面各列写总数`,
+      );
   }
 
   if (differences.length === 0) return { result: "passed" };

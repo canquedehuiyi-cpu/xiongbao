@@ -417,7 +417,7 @@ test("another workspace's template, or no template at all, is a 404 to edit or d
   expect(row?.name).toBe("别人的流程");
 });
 
-test("refusals about the crew point to where crews are kept: 通讯录 › 我的群组 (反重力审计 P1-5)", async () => {
+test("refusals about the crew point to where crews are kept in every skin: 我的群组, 人才市场的群组页签 (反重力审计 P1-5)", async () => {
   const notACrew = await post("/templates", {
     groupId: "not-a-crew",
     name: "没选群组",
@@ -425,7 +425,7 @@ test("refusals about the crew point to where crews are kept: 通讯录 › 我�
   });
   expect(notACrew.status).toBe(400);
   const notACrewError = (await notACrew.json()).error as string;
-  expect(notACrewError).toContain("通讯录 › 我的群组");
+  expect(notACrewError).toContain("「我的群组」（人才市场的「群组」页签）");
   expect(notACrewError).not.toContain("员工管理");
 
   const emptyCrew = await post("/templates", {
@@ -435,6 +435,6 @@ test("refusals about the crew point to where crews are kept: 通讯录 › 我�
   });
   expect(emptyCrew.status).toBe(400);
   const emptyCrewError = (await emptyCrew.json()).error as string;
-  expect(emptyCrewError).toContain("通讯录 › 我的群组");
+  expect(emptyCrewError).toContain("「我的群组」（人才市场的「群组」页签）");
   expect(emptyCrewError).not.toContain("员工管理");
 });
