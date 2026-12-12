@@ -1,0 +1,149 @@
+name: 主干 standard 镜像启动与原始评测复验
+on:
+  push:
+    branches:
+      - codex/delivery-reading-boundary-recheck-20261212
+    paths:
+      - .github/workflows/codex-standard-main-verification.yml
+permissions:
+  actions: read
+  contents: read
+jobs:
+  standard-startup:
+    name: Build standard and boot with external PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 664c966dcfad40d74b82f0ef82dcb03adae22f1d
+          persist-credentials: false
+      - name: Follow the documented standard startup in an isolated Docker network
+        working-directory: xiongbao
+        run: |
+          set -euo pipefail
+          network='xb-standard-audit'
+          pg='xb-standard-audit-pg'
+          app='xb-standard-audit-app'
+          trap 'docker rm -f "$app" "$pg" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null 2>&1 || true' EXIT
+          docker build --build-arg XIONGBAO_IMAGE_FLAVOR=standard -f Dockerfile -t xiongbao:standard-audit .
+          docker network create --internal "$network"
+          docker run -d --network "$network" --name "$pg" \
+            -e POSTGRES_USER=xb_migrator -e POSTGRES_PASSWORD=audit_fixture_owner_42 -e POSTGRES_DB=xiongbao \
+            pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+          pg_deadline=$((SECONDS+60))
+          until docker exec "$pg" pg_isready -U xb_migrator -d xiongbao; do
+            test "$SECONDS" -lt "$pg_deadline"
+            sleep 1
+          done
+
+          config="$(mktemp -d "$RUNNER_TEMP/standard.XXXXXX")"
+          umask 077
+          printf '%s\n' 'DATABASE_URL=postgres://xb_migrator:audit_fixture_owner_42@xb-standard-audit-pg:5432/xiongbao' > "$config/.env.migration"
+          docker run --rm --network "$network" --env-file "$config/.env.migration" --entrypoint /bin/sh \
+            xiongbao:standard-audit -c 'cd /app/server && exec /usr/local/bin/bun scripts/migrate.ts'
+          docker exec -i "$pg" psql -U xb_migrator -d xiongbao -v ON_ERROR_STOP=1 <<'SQL'
+          ALTER ROLE xiongbao_app WITH LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'audit_fixture_app_42';
+          ALTER ROLE xiongbao_role_writer WITH LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS PASSWORD 'audit_fixture_writer_42';
+          SELECT rolname, rolsuper, rolbypassrls FROM pg_roles
+            WHERE rolname IN ('xiongbao_app', 'xiongbao_role_writer') ORDER BY rolname;
+          SQL
+          rm "$config/.env.migration"
+          {
+            printf '%s\n' 'DATABASE_URL=postgres://xiongbao_app:audit_fixture_app_42@xb-standard-audit-pg:5432/xiongbao';
+            printf '%s\n' 'ROLE_WRITER_DATABASE_URL=postgres://xiongbao_role_writer:audit_fixture_writer_42@xb-standard-audit-pg:5432/xiongbao';
+            printf 'KEY_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)";
+            printf '%s\n' 'XIONGBAO_SINGLE_USER=false' 'XIONGBAO_PUBLIC_URL=https://xiongbao-audit.example.invalid' 'BETTER_AUTH_URL=https://xiongbao-audit.example.invalid';
+            printf 'BETTER_AUTH_SECRET=%s\n' "$(openssl rand -hex 32)";
+            printf '%s\n' 'INITIAL_ADMIN_EMAILS=admin@example.invalid' 'TRUSTED_ORIGINS=https://xiongbao-audit.example.invalid';
+          } > "$config/.env.standard"
+
+          docker run -d --network "$network" --name "$app" --env-file "$config/.env.standard" \
+            -p 127.0.0.1:3772:3001 \
+            -v xiongbao-audit-workspace:/workspace -v xiongbao-audit-profiles:/profiles \
+            xiongbao:standard-audit
+          deadline=$((SECONDS+60))
+          until curl --fail --silent --max-time 2 http://127.0.0.1:3772/health; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo AUDIT_STANDARD_HEALTH_FAILED
+              docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$app"
+              docker logs --tail 65 "$app"
+              exit 1
+            fi
+            sleep 1
+          done
+          echo AUDIT_STANDARD_HEALTH_PASSED
+          output="$(docker exec "$app" sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts' 2>&1)" || result=$?
+          if [ "${result:-0}" -ne 2 ] || ! grep -Fq 'Usage: bun scripts/grant-admin.ts' <<<"$output"; then
+            printf '%s\n' "$output"
+            exit 1
+          fi
+          echo AUDIT_STANDARD_ADMIN_ENTRYPOINT_PASSED
+  rerun-archived-score:
+    name: Grade the archived work after merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 664c966dcfad40d74b82f0ef82dcb03adae22f1d
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: employee-eval-xiongbao
+          repository: canquedehuiyi-cpu/xiongbao
+          run-id: 48931356296
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original-eval
+      - name: Check the original archived Markdown and two controls
+        run: |
+          mapfile -d '' -t markdown_files < <(find "$RUNNER_TEMP/original-eval" -type f -name comparison.md -path '*dirty-web-research*' -print0)
+          test "${#markdown_files[@]}" -eq 1
+          export AUDIT_ORIGINAL_MARKDOWN="${markdown_files[0]}"
+          bun - <<'TS'
+          import { strict as assert } from "node:assert";
+          import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { dirname, join } from "node:path";
+          import { checkDirtyWebResearch } from "./xiongbao/scripts/e2e/employee-eval/check-hard-v2.ts";
+          import { startDirtyResearchSite } from "./xiongbao/scripts/e2e/employee-eval/hard-v2-site.ts";
+
+          const input = process.env.AUDIT_ORIGINAL_MARKDOWN;
+          assert(input);
+          const original = readFileSync(input, "utf8");
+          const detail = "（报价接口返回 404）";
+          const originalLine = original.split(/\r?\n/).find((line) => line.includes(detail));
+          assert(originalLine && /oldvault/i.test(originalLine) && /\b410\b/.test(originalLine));
+          const correctPage = originalLine.replace(detail, "");
+          const wrongPage = correctPage.replace(/\b410\b/, "404");
+          const variants = {
+            original,
+            pageOnly: original.replace(originalLine, correctPage),
+            wrongPage: original.replace(originalLine, wrongPage),
+          };
+
+          const site = startDirtyResearchSite();
+          const work = mkdtempSync(join(tmpdir(), "audit-markdown-"));
+          try {
+            const page = (await fetch(site.url + "/vendor/oldvault")).status;
+            const api = (await fetch(site.url + "/api/pricing?slug=oldvault")).status;
+            assert.deepEqual([page, api], [410, 404]);
+            copyFileSync(join(dirname(input), "report.json"), join(work, "report.json"));
+
+            const results = Object.fromEntries(Object.entries(variants).map(([name, markdown]) => {
+              writeFileSync(join(work, "comparison.md"), markdown);
+              const result = checkDirtyWebResearch(work).checks.find((check) => check.name.startsWith("comparison.md"));
+              assert(result);
+              return [name, { passed: result.ok, detail: result.detail }];
+            }));
+            console.log("AUDIT_ARCHIVED_GRADE", JSON.stringify({ page, api, results }));
+            assert.deepEqual(Object.values(results).map(({ passed }) => passed), [true, true, false]);
+          } finally {
+            site.stop();
+            rmSync(work, { recursive: true, force: true });
+          }
+          TS
+
