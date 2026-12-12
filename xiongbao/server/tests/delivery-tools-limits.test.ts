@@ -175,6 +175,24 @@ test("recompute 写错形状：execute 报一行中文，说清该怎么写", as
     ],
   });
   expect(reply).toBe(
-    "Refused. 第 1 个交付物的 recompute 写法不对：source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名。",
+    "Refused. 第 1 个交付物的 recompute 写法不对：source 写来源文件路径，group_by、sum 写列名数组，where 写 {列: 值或值数组}，count_as 写笔数列名，decimals 写固定小数位，total 写 true 要求有合计行。",
   );
+});
+
+test("recompute.decimals 只收 0 到 6 的整数", async () => {
+  const reply = (decimals: number) =>
+    call({
+      items: [
+        {
+          kind: "workspace_file",
+          ref: "r.csv",
+          recompute: { source: "s.csv", sum: ["金额"], decimals },
+        },
+      ],
+    });
+  expect(await reply(7)).toBe(
+    "Refused. 第 1 个交付物的 recompute.decimals 写 0 到 6 的整数。",
+  );
+  expect(await reply(1.5)).toStartWith("Refused.");
+  expect((await reply(2)).startsWith("Refused.")).toBe(false);
 });

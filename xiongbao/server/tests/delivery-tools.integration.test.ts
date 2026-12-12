@@ -2559,6 +2559,41 @@ describe("deliver_task and what the files say", () => {
     });
   });
 
+  test("a required 核算 with a summary table but no recompute is bounced (交付前审计 F06)", async () => {
+    const card = await acceptedCard(
+      "recompute-required",
+      "按省份汇总已完成订单。必需：从来源核算合计",
+    );
+    await withFiles(
+      {
+        "reports/按省汇总.csv": utf8("省份,金额,笔数\n广东,130.00,2\n"),
+        "data/orders.csv": orders,
+      },
+      async () => {
+        const bare = {
+          items: [{ ...summary.items[0], recompute: undefined }],
+          checks: ["从来源核算合计：用脚本算的"],
+        };
+        const answer = parsed((await deliverOnThread(card, bare)).result);
+        expect(answer.bounced).toBe(true);
+        expect(answer.reason).toContain(
+          "必需项「从来源核算合计」要求从来源核算，reports/按省汇总.csv 没写 recompute 口径",
+        );
+        expect(answer.missing).toEqual(["从来源核算合计"]);
+        expect(
+          parsed(
+            (
+              await deliverOnThread(card, {
+                ...summary,
+                checks: ["从来源核算合计：用脚本算的"],
+              })
+            ).result,
+          ).delivered,
+        ).toBe(true);
+      },
+    );
+  });
+
   test("a mismatched summary is bounced twice, then accepted marked 核算不一致", async () => {
     const card = await acceptedCard("recompute-mismatch");
     await withFiles(
