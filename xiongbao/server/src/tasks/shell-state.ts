@@ -28,6 +28,22 @@ const TEST_PATH_NAME =
  */
 const PROMPT_EXPANSIONS = /\$\{|\$\(\(|\$\[/;
 
+/** 去掉 `$( … )`（不是 `$(( … ))` 算术）和反引号整段。 */
+function withoutSubstitutions(text: string): string {
+  let kept = "";
+  for (let at = 0; at < text.length; at++) {
+    const char = text[at] ?? "";
+    if (char === "\\") {
+      kept += char + (text[at + 1] ?? "");
+      at++;
+    } else if (char === "$" && text[at + 1] === "(" && text[at + 2] !== "(")
+      at = skipParens(text, at + 2) - 1;
+    else if (char === "`") at = skipBackticks(text, at) - 1;
+    else kept += char;
+  }
+  return kept;
+}
+
 /** 先照提示符的规则解八进制转义（`\\033` 是颜色，`\\044` 是 `$`），再看有没有会改东西的展开（Codex 复审 #120）。 */
 function promptAssigns(value: string): boolean {
   let decoded = "";
@@ -47,10 +63,11 @@ function promptAssigns(value: string): boolean {
     }
   }
   // `${PWD}`、`${#x}` 只是读，不算；`${!x}` 间接引用可能落到带下标的名字、算术里赋值，照算（Codex 复审 #120）。
+  // `$( )`、反引号里的在子 shell 里展开，改不到共用 shell，去掉再看（Codex 复审 #120）。
   const reads = /\$\{#?[A-Za-z_]\w*\}/g;
   return (
-    PROMPT_EXPANSIONS.test(value.replace(reads, "")) ||
-    PROMPT_EXPANSIONS.test(decoded.replace(reads, ""))
+    PROMPT_EXPANSIONS.test(withoutSubstitutions(value).replace(reads, "")) ||
+    PROMPT_EXPANSIONS.test(withoutSubstitutions(decoded).replace(reads, ""))
   );
 }
 
@@ -910,13 +927,19 @@ function scan(
   tokens: Token[],
   state: ShellState,
   calls: Calls,
+  /**
+   * 在函数里跑时，这次调用（和调它的那些层）已经 `local` 过的名字：之后再写这些名字，函数返回就复原（Codex 复审 #120）。
+   * 顶层没有：函数外的 `local` 报错不生效。
+   */
+  locals?: Set<string>,
 ): ShellStateChange | undefined {
   if (calls.stack.size > MAX_CALL_DEPTH || --calls.left < 0) return "opaque";
   let worst: ShellStateChange | undefined;
   // 开了 lastpipe 以后，管道最后一段照共用 shell 看。
   const lastpipeFrom = lastpipeStart(tokens, state.lastpipe);
   if (lastpipeFrom !== Number.POSITIVE_INFINITY) state.lastpipe = true;
-  const piped = pipelineMask(tokens, lastpipeFrom);
+  const depth: number[] = [];
+  const piped = pipelineMask(tokens, lastpipeFrom, depth);
   // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算，里面定义的函数也不进函数表。按括号配对数层数；
   // 多出来的 `)`（case 的模式）不让层数变负。
   let subshell = 0;
@@ -937,10 +960,11 @@ function scan(
     local = false,
   ) => {
     const name = target.text.split("=")[0] ?? "";
+    const scoped = local || locals?.has(name) === true;
     if (/[$`]/.test(name)) note("opaque");
     else if (/^BASH_(?:CMDS|ALIASES)\b/.test(name)) note("lookup");
     else if (
-      !local &&
+      !scoped &&
       /^PS[124]$/.test(name) &&
       // 值在赋值时就展开（`PS1="$PROMPT"`）的看不到展开成什么；单引号里的 `$` 留到出提示符时才展开，照字看。
       (value === undefined || target.computed || promptAssigns(value))
@@ -1101,7 +1125,32 @@ function scan(
     }
     // 往参数点名的变量里写的内建命令（`printf -v BASH_CMDS[bun] …`、`read PS1`……）：只看写的是谁，
     // 提到名字（`rg BASH_CMDS`）不算（Codex 复审 #120）。值写在参数里（`declare X=…`）就照它看，读进来的值看不到。
+    /*
+     * 函数里一定会跑到的 `local NAME`（不在 `( )`、管道、`{ }`、if、循环里，前面不是 `&&`、`||`）：之后写 NAME
+     * 都是这次调用的局部变量。
+     */
+    const previous = tokens[at - 1];
+    const declaresLocals =
+      locals !== undefined &&
+      word.text === "local" &&
+      !word.quoted &&
+      subshell === 0 &&
+      !piped[at] &&
+      // 函数体自己的 `{ }` 是第一层。
+      (depth[at] ?? 0) === (opAt(0) === "{" ? 1 : 0) &&
+      !(
+        previous &&
+        "op" in previous &&
+        (previous.op === "&&" || previous.op === "||")
+      );
+    // `unset` 掉调用方的局部变量会露出外面那个，之后再写就写到外面（Codex 复审 #120）：不再当局部看。
+    if (locals && word.text === "unset")
+      for (const arg of args)
+        if (arg.computed) locals.clear();
+        else locals.delete(arg.text);
     for (const target of writtenVariables(word.text, args)) {
+      if (declaresLocals && !target.computed)
+        locals.add(target.text.split("=")[0] ?? "");
       const equals = target.text.indexOf("=");
       noteWrite(
         target,
@@ -1211,7 +1260,7 @@ function scan(
       else {
         calls.stack.add(name);
         for (const body of state.functions.get(name) ?? []) {
-          const kind = scan(body, state, calls);
+          const kind = scan(body, state, calls, new Set(locals ?? []));
           if (kind) note(kind);
         }
         calls.stack.delete(name);

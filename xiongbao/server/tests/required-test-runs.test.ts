@@ -2061,3 +2061,40 @@ test("keywords inside case patterns", () => {
     ),
   ).toMatchObject([{ why: "not_run" }]);
 });
+
+/*
+ * Codex 复审 #120（第三十五轮）：函数里 `local PS1` 之后再写 PS1 只是局部的；提示符里 `$( )` 中的 `${x:=}` 在子 shell 里。
+ */
+test("writes after local in a function, and assignments inside prompt substitutions", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    'helper() { local PS1; read -r PS1 <<< "plain"; }; helper',
+    "helper() { local PS1; PS1='$(eval x)'; }; helper",
+    "outer() { local PS1; inner; }; inner() { read -r PS1 <<< x; }; outer",
+    `PS1='$(printf "%s" "${D}scratch:=ready}")> '`,
+    `PS1='\`echo ${D}a:=1}\`> '`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'local PS1; read -r PS1 <<< "plain"',
+    "helper() { false && local PS1; read -r PS1 <<< x; }; helper",
+    "helper() { if false; then local PS1; fi; read -r PS1 <<< x; }; helper",
+    "helper() { (local PS1); read -r PS1 <<< x; }; helper",
+    "helper() { local PS1; }; helper; read -r PS1 <<< x",
+    "helper() { read -r PS1 <<< x; local PS1; }; helper",
+    `PS1='$(echo a)${D}b:=1}'`,
+    `PS1='$((x=1))'`,
+    "outer() { local PS1; inner; }; inner() { unset PS1; read -r PS1 <<< x; }; outer",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
