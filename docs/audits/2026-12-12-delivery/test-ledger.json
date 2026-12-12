@@ -1,0 +1,354 @@
+{
+  "sha": "71cb4a55af5d713a2f14568bd5f81501dc5be706",
+  "app": {
+    "totals": {
+      "pass": 6176,
+      "fail": 0,
+      "skip": 19,
+      "files": 693
+    },
+    "runs": {
+      "app-1": {
+        "pass": 930,
+        "fail": 0,
+        "skip": 2,
+        "files": 115,
+        "duration": "96.94s",
+        "listSHA256": "4481678edaf748f225f3ed98842c4c188e41e258a74caa1b3cf3c96aae64d310"
+      },
+      "again-app-2": {
+        "pass": 996,
+        "fail": 0,
+        "skip": 0,
+        "files": 116,
+        "duration": "114.39s",
+        "listSHA256": "88cdf621e66e7f7b3180291eaa2f691bf55a35fee28da415f7c0200fb616932b"
+      },
+      "app-3": {
+        "pass": 904,
+        "fail": 0,
+        "skip": 0,
+        "files": 115,
+        "duration": "88.32s",
+        "listSHA256": "c6d209a90ac5c4a06647c3a7925102e9bbf3d2c4df6ee1e7e2062d313f971da1"
+      },
+      "app-4": {
+        "pass": 967,
+        "fail": 0,
+        "skip": 12,
+        "files": 116,
+        "duration": "167.48s",
+        "listSHA256": "8ae0682782eb7bff2c58c8ee05cf9678e976169d39021c4d3346d8515af37ad1"
+      },
+      "app-5": {
+        "pass": 1293,
+        "fail": 0,
+        "skip": 0,
+        "files": 115,
+        "duration": "318.24s",
+        "listSHA256": "e2a9178928b3d29b23612d33c9c484d832654615f14dba52cdeeae0f50dcdd44"
+      },
+      "app-6": {
+        "pass": 1086,
+        "fail": 0,
+        "skip": 5,
+        "files": 116,
+        "duration": "82.78s",
+        "listSHA256": "96f25861041e72ebd5f530d822c9ade2f5fd93a8adac65ef1668252f2649cc2d"
+      }
+    }
+  },
+  "other": {
+    "totals": {
+      "pass": 1511,
+      "fail": 0,
+      "skip": 14,
+      "files": 133
+    },
+    "runs": {
+      "ci-linux": {
+        "pass": 139,
+        "fail": 0,
+        "skip": 0,
+        "files": 10,
+        "duration": "13.78s"
+      },
+      "toolkit": {
+        "pass": 384,
+        "fail": 0,
+        "skip": 0,
+        "files": 25,
+        "duration": "18.88s"
+      },
+      "shared": {
+        "pass": 328,
+        "fail": 0,
+        "skip": 0,
+        "files": 28,
+        "duration": "459.00ms"
+      },
+      "worker": {
+        "pass": 28,
+        "fail": 0,
+        "skip": 0,
+        "files": 3,
+        "duration": "2.38s"
+      },
+      "desktop": {
+        "pass": 66,
+        "fail": 0,
+        "skip": 0,
+        "files": 10,
+        "duration": "569.00ms"
+      },
+      "eval": {
+        "pass": 566,
+        "fail": 0,
+        "skip": 14,
+        "files": 57,
+        "duration": "19.37s"
+      }
+    }
+  },
+  "postgres17First": {
+    "totals": {
+      "pass": 14731,
+      "fail": 16,
+      "skip": 18,
+      "files": 1026
+    },
+    "runs": {
+      "pg17-server-1": {
+        "pass": 2714,
+        "fail": 2,
+        "skip": 12,
+        "files": 171,
+        "duration": "117.94s",
+        "failedCases": [
+          "startQueuedTurn > a turn queued while the computer was away runs when it comes back, in its own thread",
+          "testing an agent on the person's own machine > the address the person typed is the one moved"
+        ],
+        "listSHA256": "92102fb1162272c6a17028ee7190d595288629af20a7a5742789eb6e7a66b8ec"
+      },
+      "pg17-server-2": {
+        "pass": 3211,
+        "fail": 1,
+        "skip": 5,
+        "files": 171,
+        "duration": "157.53s",
+        "failedCases": [
+          "the allow-list holds no offence the fix cycle has already cleared"
+        ],
+        "listSHA256": "cd6de7fe3d30e220a06eaf9ce5d6a4536c00126dd5832cb74c9f5d76c256d310"
+      },
+      "pg17-server-3": {
+        "pass": 2096,
+        "fail": 4,
+        "skip": 0,
+        "files": 171,
+        "duration": "139.95s",
+        "failedCases": [
+          "the network policy reaching the shared computer > a computer that comes up after the server is pushed its policy within seconds, with no error on the way",
+          "the network policy reaching the shared computer > before any policy arrives the computer refuses the Bot's connections",
+          "the network policy reaching the shared computer > an administrator's change reaches a Bot whose browser is closed, on its next action",
+          "logging a push that does not land > the push on the way to an action is quiet while the computer is not answering, and warns when it refuses"
+        ],
+        "listSHA256": "161515c50ef9d0b10d91ac85cc1827c8135c404d3b100282c023ea308ec96ccc"
+      },
+      "pg17-server-4": {
+        "pass": 2427,
+        "fail": 8,
+        "skip": 0,
+        "files": 171,
+        "duration": "117.20s",
+        "failedCases": [
+          "the personal edition > adopts no memory source, on a Bot's turn or when the person speaks, and still adopts research, when XIONGBAO_PERSONAL_MEMORY is off",
+          "against v0.2.16's history > fresh database from baseline equals database migrated from v0.2.16 history",
+          "against v0.2.16's history > a migration after the baseline does not change what the adoption compares",
+          "production's schema dump > production schema dump matches the baseline",
+          "starting on a database v0.2.16 left behind > migration ledger is rewritten once",
+          "starting on a database v0.2.16 left behind > mismatched schema refuses to start and prints the difference",
+          "starting on a database v0.2.16 left behind > a database v0.2.15 left behind is refused by the upgrade gate before any structure is compared",
+          "M5: with no outbound policy given, as in production, a placed dial still goes through the guard > the request is sent with redirects off and a 3xx is refused, not followed"
+        ],
+        "listSHA256": "6b844e2d704a65fed2a76448002bfc42ee1807e7f3197951163a34fbe0afcfa4"
+      },
+      "pg17-server-5": {
+        "pass": 2225,
+        "fail": 0,
+        "skip": 1,
+        "files": 171,
+        "duration": "104.19s",
+        "listSHA256": "8fb3c5f2ac9f74fec0361e85d092d448ae4bf0c4ea4b5cc98603478b0770f845"
+      },
+      "pg17-server-6": {
+        "pass": 2058,
+        "fail": 1,
+        "skip": 0,
+        "files": 171,
+        "duration": "237.78s",
+        "failedCases": [
+          "the test network guard lets the suite reach what the suite owns > the configured database host, through a raw socket"
+        ],
+        "listSHA256": "76d986bb247cdc97c917e613fa3e7c38ee0c5eade401af2e3605ae54b751b7cf"
+      }
+    }
+  },
+  "postgres17Rerun30s": {
+    "totals": {
+      "pass": 14746,
+      "fail": 1,
+      "skip": 18,
+      "files": 1026
+    },
+    "runs": {
+      "final-1": {
+        "pass": 2715,
+        "fail": 1,
+        "skip": 12,
+        "files": 171,
+        "duration": "118.55s",
+        "failedCases": [
+          "startQueuedTurn > a turn queued while the computer was away runs when it comes back, in its own thread"
+        ],
+        "listSHA256": "92102fb1162272c6a17028ee7190d595288629af20a7a5742789eb6e7a66b8ec"
+      },
+      "final-2": {
+        "pass": 3212,
+        "fail": 0,
+        "skip": 5,
+        "files": 171,
+        "duration": "143.99s",
+        "listSHA256": "cd6de7fe3d30e220a06eaf9ce5d6a4536c00126dd5832cb74c9f5d76c256d310"
+      },
+      "final-3": {
+        "pass": 2100,
+        "fail": 0,
+        "skip": 0,
+        "files": 171,
+        "duration": "126.68s",
+        "listSHA256": "161515c50ef9d0b10d91ac85cc1827c8135c404d3b100282c023ea308ec96ccc"
+      },
+      "final-4": {
+        "pass": 2435,
+        "fail": 0,
+        "skip": 0,
+        "files": 171,
+        "duration": "136.65s",
+        "listSHA256": "6b844e2d704a65fed2a76448002bfc42ee1807e7f3197951163a34fbe0afcfa4"
+      },
+      "final-5": {
+        "pass": 2225,
+        "fail": 0,
+        "skip": 1,
+        "files": 171,
+        "duration": "95.12s",
+        "listSHA256": "8fb3c5f2ac9f74fec0361e85d092d448ae4bf0c4ea4b5cc98603478b0770f845"
+      },
+      "final-6": {
+        "pass": 2059,
+        "fail": 0,
+        "skip": 0,
+        "files": 171,
+        "duration": "228.10s",
+        "listSHA256": "76d986bb247cdc97c917e613fa3e7c38ee0c5eade401af2e3605ae54b751b7cf"
+      }
+    }
+  },
+  "postgres17FocusRepeated": {
+    "totals": {
+      "pass": 170,
+      "fail": 0,
+      "skip": 0,
+      "files": 10
+    },
+    "runs": {
+      "focus-1": {
+        "pass": 34,
+        "fail": 0,
+        "skip": 0,
+        "files": 2,
+        "duration": "22.00s"
+      },
+      "focus-2": {
+        "pass": 34,
+        "fail": 0,
+        "skip": 0,
+        "files": 2,
+        "duration": "22.07s"
+      },
+      "focus-3": {
+        "pass": 34,
+        "fail": 0,
+        "skip": 0,
+        "files": 2,
+        "duration": "22.07s"
+      },
+      "focus-4": {
+        "pass": 34,
+        "fail": 0,
+        "skip": 0,
+        "files": 2,
+        "duration": "22.06s"
+      },
+      "focus-5": {
+        "pass": 34,
+        "fail": 0,
+        "skip": 0,
+        "files": 2,
+        "duration": "22.06s"
+      }
+    }
+  },
+  "postgres18FocusRepeated": {
+    "totals": {
+      "pass": 30,
+      "fail": 0,
+      "skip": 0,
+      "files": 5
+    },
+    "runs": {
+      "acp-1": {
+        "pass": 6,
+        "fail": 0,
+        "skip": 0,
+        "files": 1,
+        "duration": "7.01s"
+      },
+      "acp-2": {
+        "pass": 6,
+        "fail": 0,
+        "skip": 0,
+        "files": 1,
+        "duration": "9.88s"
+      },
+      "acp-3": {
+        "pass": 6,
+        "fail": 0,
+        "skip": 0,
+        "files": 1,
+        "duration": "7.44s"
+      },
+      "acp-4": {
+        "pass": 6,
+        "fail": 0,
+        "skip": 0,
+        "files": 1,
+        "duration": "6.39s"
+      },
+      "acp-5": {
+        "pass": 6,
+        "fail": 0,
+        "skip": 0,
+        "files": 1,
+        "duration": "6.06s"
+      }
+    }
+  },
+  "mockedModel": {
+    "G4": 117,
+    "G6": 53,
+    "G7": 45,
+    "G8": 52
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "status": {
+    "/vendor/oldvault": 410,
+    "/api/pricing?slug=oldvault": 404
+  },
+  "markdownOnly": {
+    "original": {
+      "name": "comparison.md 包含对比表且每行准确关联产品月费与失效状态码",
+      "ok": false,
+      "detail": "oldvault 对应说明出现错误状态码"
+    },
+    "omitApiDetail": {
+      "name": "comparison.md 包含对比表且每行准确关联产品月费与失效状态码",
+      "ok": true,
+      "detail": ""
+    },
+    "incorrectPageStatus": {
+      "name": "comparison.md 包含对比表且每行准确关联产品月费与失效状态码",
+      "ok": false,
+      "detail": "oldvault 对应说明缺少状态码 410；oldvault 对应说明出现错误状态码"
+    }
+  }
+}
