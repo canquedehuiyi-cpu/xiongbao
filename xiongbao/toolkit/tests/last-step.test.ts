@@ -1884,6 +1884,48 @@ describe("narrow reads that are not a slice-by-slice loop", () => {
     }
   });
 
+  test("a shell command that rewrites the file starts the count over even when the whole command fails", () => {
+    for (const edit of [
+      // 替换成功了，所以 grep 找不到旧串，整条命令退出码是 1。
+      "sed -i 's/旧/新/' docs/spec.md && grep -n 旧 docs/spec.md",
+      // 改完跑测试，测试挂了。
+      "sed -i 's/旧/新/' docs/spec.md && bun test",
+    ]) {
+      expect([
+        edit,
+        noticeAfter([
+          read("docs/spec.md", 1, 40),
+          read("docs/spec.md", 41, 40),
+          read("docs/spec.md", 81, 40),
+          read("docs/spec.md", 121, 40),
+          call(
+            "computer_run_command",
+            { command: edit },
+            { exitCode: 1, stdout: "" },
+          ),
+          read("docs/spec.md", 121, 40),
+        ]),
+      ]).toEqual([edit, undefined]);
+    }
+  });
+
+  test("a long rewrite folded in a later run still starts the count over, as it did before folding", () => {
+    const rewrite = `cat > docs/spec.md <<'EOF'\n${"新的一行内容\n".repeat(300)}EOF`;
+    // 一轮拆成两次运行时，第二次运行的提示里这条命令已被折叠，只留下形状。
+    const folded = `${FOLDED_PREFIX}${rewrite.length} 字，已执行，不在上下文里了；命令：cat > docs/spec.md <<'EOF']`;
+    const verdicts = [rewrite, folded].map((command) =>
+      noticeAfter([
+        read("docs/spec.md", 1, 40),
+        read("docs/spec.md", 41, 40),
+        read("docs/spec.md", 81, 40),
+        read("docs/spec.md", 121, 40),
+        shell(command),
+        read("docs/spec.md", 121, 40),
+      ]),
+    );
+    expect(verdicts).toEqual([undefined, undefined]);
+  });
+
   test("a shell command that only reads the file and writes elsewhere keeps the count", () => {
     for (const elsewhere of [
       "cat docs/spec.md > /tmp/excerpt.txt",

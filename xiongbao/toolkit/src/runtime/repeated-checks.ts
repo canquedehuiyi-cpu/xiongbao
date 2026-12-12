@@ -49,7 +49,7 @@ export type SeenCommand = {
   readStart?: number;
   readEnd?: number;
   editedTarget?: string;
-  /** 成功跑完、又不是切片读取的 shell 命令原文：它要是改了某个文件，那个文件的计数清零。 */
+  /** 不是切片读取的 shell 命令原文（折掉的是它留下的形状），不论退出码：它要是改了某个文件，那个文件的计数清零。 */
   shellText?: string;
 };
 
@@ -414,8 +414,8 @@ export function repeatedCheck(
  * {@link SMALL_READ_WINDOW_LINES} 行的单文件读取）以及带 `limit <= SMALL_READ_WINDOW_LINES` 的
  * `computer_read_file` / `host_read_file`。只数「接着读同一处」的：新读的一段和这个文件已读过的某段重叠或紧挨着
  * （一页页往下翻、同一段反复看）。跳到别处读（先 grep 定位再到几处各看一眼）不加数；从末尾倒着看
- * （`tail -n 20 build.log` 看进度）不算。期间用写/改文件工具、或用 shell 改写（重定向、`tee`、`sed -i` 等写到
- * 这个文件，见 `shellRewrites`）成功改过它，计数清零；只读它、写到别处不算。
+ * （`tail -n 20 build.log` 看进度）不算。期间用写/改文件工具成功改过它、或 shell 命令里有写到这个文件的操作
+ * （重定向、`tee`、`sed -i` 等，见 `shellRewrites`；不看整条命令的退出码），计数清零；只读它、写到别处不算。
  * 一旦达到 {@link REPEATED_READS_BEFORE_TOLD} 次，即在紧接着的下一步提醒一次（无需等到总步数一半），
  * 每个文件每轮最多提醒一次，最后一步从不提醒。
  */
@@ -457,17 +457,21 @@ export function repeatedRead(
     const output = outputs.get(call.toolCallId);
     const access: Access = {};
     if (call.toolName === COMMAND_TOOL) {
-      if (succeeded(output)) {
-        const slice = sliceOfShellCall(call.input);
-        if (slice) {
+      const slice = sliceOfShellCall(call.input);
+      if (slice) {
+        if (succeeded(output)) {
           access.readTarget = slice.target;
           access.readStart = slice.start;
           access.readEnd = slice.end;
-        } else {
-          const command = commandIn(call.input);
-          if (command.trim() && !command.startsWith(FOLDED_PREFIX))
-            access.shellText = command;
         }
+      } else {
+        // 写没写到文件和整条命令最后的退出码无关（`sed -i … && grep 旧串` 替换成功时 grep 退出码是 1），
+        // 所以不看退出码；误清零只是少一次软提醒。折掉的命令读它留下的形状，和读取切片一样。
+        const command = commandIn(call.input);
+        const text = command.startsWith(FOLDED_PREFIX)
+          ? shapeOfFoldedCommand(command)
+          : command;
+        if (text?.trim()) access.shellText = text;
       }
     } else if (READ_FILE_TOOLS.has(call.toolName)) {
       if (fileToolSucceeded(output)) {
