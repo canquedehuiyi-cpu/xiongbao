@@ -352,6 +352,27 @@ function writtenVariables(name: string, args: Word[]): Word[] {
   }
 }
 
+/** `mapfile` / `readarray` 有没有 `-C 回调`：按选项读，`-d`、`-n`、`-O`、`-s`、`-u`、`-c` 的值不当选项。 */
+function mapfileCallback(args: Word[]): boolean {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index] as Word;
+    if (arg.computed) return true;
+    if (arg.text === "--" || !arg.text.startsWith("-") || arg.text === "-")
+      return false;
+    const letters = arg.text.slice(1);
+    for (let at = 0; at < letters.length; at++) {
+      const letter = letters[at] ?? "";
+      if (letter === "C") return true;
+      if ("dnOsuc".includes(letter)) {
+        // 值紧跟在字母后面就在这个字里，否则是下一个字。
+        if (at === letters.length - 1) index++;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * 按内建命令的选项读：`withValue` 里的字母带一个值（紧跟着写或下一个字），`targets` 里的那些的值是变量名。
  * 返回点名变量的参数：这些选项的值，加上选项后面的普通参数。
@@ -475,6 +496,8 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
     listStart: number;
     piped: boolean;
     isCase: boolean;
+    /** 这条管道从这里起是 `coproc`：整条在异步的子 shell 里跑（Codex 复审 #120）。 */
+    coproc?: number;
     /** case 里正在读模式（`in` 或 `;;` 之后到 `)`）：这时的 `|` `(` `)` 是模式的一部分。 */
     pattern: boolean;
     seenIn: boolean;
@@ -497,12 +520,15 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
     const token = tokens[index] as Token;
     const frame = frames.at(-1) as Frame;
     const endPipeline = (end: number) => {
+      if (frame.coproc !== undefined) mark(frame.coproc, end);
+      frame.coproc = undefined;
       if (frame.piped && !lastpipe) mark(frame.start, end);
       frame.piped = false;
       frame.start = end + 1;
     };
     if ("word" in token) {
       const text = token.word.quoted ? "" : token.word.text;
+      if (atCommand && text === "coproc") frame.coproc ??= index;
       if (atCommand && OPENING_WORDS.has(text))
         frames.push({
           start: index + 1,
@@ -559,8 +585,10 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
       if (op !== "&&" && op !== "||") frame.listStart = index + 1;
     }
   }
-  for (const frame of frames.reverse())
+  for (const frame of frames.reverse()) {
+    if (frame.coproc !== undefined) mark(frame.coproc, tokens.length);
     if (frame.piped && !lastpipe) mark(frame.start, tokens.length);
+  }
   return mask;
 }
 
@@ -1013,8 +1041,9 @@ function scan(
       }
       case "mapfile":
       case "readarray":
-        // `-C 回调` 在共用 shell 里执行回调（Codex 复审 #120）：读不出它做了什么。
-        if (args.some((arg) => /^-\w*C/.test(arg.text))) note("opaque");
+        // `-C 回调` 在共用 shell 里执行回调（Codex 复审 #120）：读不出它做了什么。带值的选项（`-dC` 里的 C 是
+        // 分隔符）先按值读掉。
+        if (mapfileCallback(args)) note("opaque");
         break;
       case "eval": {
         // 初始化脚本的豁免只在工具名没被函数盖掉、前面也没改过命令查找时给（Codex 复审 #120）。

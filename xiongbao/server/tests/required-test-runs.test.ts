@@ -1676,3 +1676,34 @@ test("continued pipelines, case inside substitutions and per-command prompt assi
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十二轮）：`mapfile -dC` 里的 C 是分隔符不是回调；`coproc` 整条在异步子 shell 里跑。
+ */
+test("mapfile option values and coprocesses", () => {
+  for (const earlier of [
+    "mapfile -dC records < input.txt",
+    "mapfile -tdC r",
+    'coproc { eval "marker=child"; }; wait',
+    "coproc N { eval x; }",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "mapfile -C cb records",
+    "mapfile -n 5 -C cb r",
+    "mapfile -u0 -Ccb r",
+    "coproc { :; }; eval x",
+    "coproc true && eval x",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
