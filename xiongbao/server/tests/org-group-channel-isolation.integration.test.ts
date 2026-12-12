@@ -23,12 +23,14 @@ import {
   intelligenceChannelMappings,
   modelTokenCalls,
   revokedAccess,
+  routines,
   threads,
   users,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { createMediaStore } from "../src/media/store";
 import { sha256Hex } from "../src/models/token-metering";
+import { createRoutineStore } from "../src/routines/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createConversationSidebar } from "../src/threads/sidebar";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -37,10 +39,10 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * 路线图 T-17 真实 PostgreSQL 集成测试（以非特权 NOBYPASSRLS `xiongbao_app` 角色执行）：
  * 1. 两部门（`finance` 与 `engineering`）频道按 `channels.allowed_groups` 与 `users.groups` 强制隔离：
  *    财务成员只看到财务频道与全员频道，研发成员只看到研发频道与全员频道，管理员全部可见；
- * 2. 频道实时事件广播（`recordActivity` -> `CHANNEL_ACTIVITY_TOPIC`）仅投递给满足 `allowed_groups` 的成员，
- *    不会向被隔离的研发成员泄漏财务频道消息预览；越权成员调用 `recordActivity` 被拒绝为 `ChannelNotFoundError`；
+ * 2. 频道实时事件广播（`recordActivity` -> `CHANNEL_ACTIVITY_TOPIC`）、侧栏、生成媒体及定时任务元数据均按
+ *    `allowed_groups` 隔离，不会向被排除的研发成员泄漏财务频道标题或消息预览；
  * 3. `activeUserCount()` 排除 `revoked_access` 中已停用/封禁的成员，避免离职替换误触发席位超限；
- * 4. `groupCostSummary` 在严格属主 RLS 下按大小写不敏感合并同名部门（`"Finance"` 与 `"finance"`）归集 Token 用量。
+ * 4. `groupCostSummary` 在严格属主 RLS 下按大小写不敏感合并同名部门并保留未知用量 `null` 与完备性语义。
  */
 
 const databaseUrl = testDatabaseUrl();
@@ -52,6 +54,7 @@ const channelStore = createChannelStore(database, profileStore, {
   owns: () => true,
 });
 const mediaStore = createMediaStore(database);
+const routineStore = createRoutineStore(database);
 
 const suite = randomUUID().slice(0, 8);
 const adminUser = `t17-admin-${suite}`;
@@ -273,6 +276,7 @@ afterAll(async () => {
   try {
     for (const userId of allUsers) {
       await runAsTenant(userId, async () => {
+        await database.delete(routines).where(eq(routines.ownerUserId, userId));
         await database
           .delete(modelTokenCalls)
           .where(eq(modelTokenCalls.tenantId, userId));
@@ -422,6 +426,50 @@ test("channels.allowed_groups 与 users.groups 在读/写/实时事件广播上�
   } finally {
     await listener.end();
   }
+
+  // 3b. 定时任务列表（GET /api/routines -> routineStore.listFor）保留任务行本身，但不向被排除成员泄漏受限频道标题/预览
+  const engRoutineId = `t17-rtn-eng-${suite}`;
+  const finRoutineId = `t17-rtn-fin-${suite}`;
+  const nextRunAt = new Date(Date.now() + 3_600_000);
+  await runAsTenant(engUser, () =>
+    database.insert(routines).values({
+      id: engRoutineId,
+      tenantId: engUser,
+      ownerUserId: engUser,
+      agentId: botId,
+      channelId: chFinance,
+      instruction: "检查日报",
+      cron: "0 9 * * *",
+      nextRunAt,
+    }),
+  );
+  await runAsTenant(financeUser, () =>
+    database.insert(routines).values({
+      id: finRoutineId,
+      tenantId: financeUser,
+      ownerUserId: financeUser,
+      agentId: botId,
+      channelId: chFinance,
+      instruction: "检查财务日报",
+      cron: "0 9 * * *",
+      nextRunAt,
+    }),
+  );
+  const engRoutines = await runAsTenant(engUser, () =>
+    routineStore.listFor(engUser),
+  );
+  const engRoutine = engRoutines.find((r) => r.id === engRoutineId);
+  expect(engRoutine).toBeDefined();
+  expect(engRoutine?.channelName).toBeNull();
+  expect(engRoutine?.channelTitle).toBeNull();
+
+  const finRoutines = await runAsTenant(financeUser, () =>
+    routineStore.listFor(financeUser),
+  );
+  const finRoutine = finRoutines.find((r) => r.id === finRoutineId);
+  expect(finRoutine).toBeDefined();
+  expect(finRoutine?.channelName).toBe("财务部频道");
+  expect(finRoutine?.channelTitle).toBe("机密财务报表预览");
 
   // 4. 管理员始终能看见全部三个频道
   const admPage = await runAsTenant(adminUser, () =>

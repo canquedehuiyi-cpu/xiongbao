@@ -21,6 +21,7 @@ import { parseAgentInput } from "../agents/routes";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import { isDevActorEmail } from "../auth/dev-actor-email";
 import type { AuthenticatedActor } from "../auth/guards";
+import { channelUserGroupAccessSql } from "../auth/org-groups";
 import {
   type GroupConversations,
   GroupNotFoundError,
@@ -229,7 +230,13 @@ export async function currentGroupVersion(
         eq(channelMemberships.userId, ownerUserId),
       ),
     )
-    .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+    .where(
+      and(
+        eq(channels.id, channelId),
+        isNull(channels.deletedAt),
+        channelUserGroupAccessSql(ownerUserId),
+      ),
+    )
     .limit(1);
   if (!row) return null;
   const current = new Set(await store.bots(channelId));

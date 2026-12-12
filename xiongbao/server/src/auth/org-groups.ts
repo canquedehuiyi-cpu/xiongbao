@@ -151,6 +151,35 @@ export function channelTenantGroupAccessSql() {
   )`;
 }
 
+/**
+ * 针对显式 `userId`（例如定时任务属主 `ownerUserId`、任务板属主 `owner`）检查 `channels.allowed_groups` 准入：
+ * 开放频道、管理员（`user_roles.role = 'admin'`），或 `users.groups` 与 `allowed_groups` 存在大小写不敏感交集时放行。
+ */
+export function channelUserGroupAccessSql(userId: string) {
+  return sql`(
+    cardinality(${channels.allowedGroups}) = 0
+    or exists (
+      select 1
+      from unnest(${channels.allowedGroups}) as ag(val)
+      where lower(btrim(ag.val)) in ('all', '*')
+    )
+    or exists (
+      select 1
+      from ${userRoles} as ur
+      where ur.user_id = ${userId}
+        and ur.role = 'admin'
+    )
+    or exists (
+      select 1
+      from ${users} as u
+      cross join lateral unnest(${channels.allowedGroups}) as ag(val)
+      cross join lateral unnest(u.groups) as ug(val)
+      where u.id = ${userId}
+        and lower(btrim(ag.val)) = lower(btrim(ug.val))
+    )
+  )`;
+}
+
 /** 查询指定频道中当前满足 `allowed_groups` 部门隔离约束的可投递成员 ID 列表。 */
 export async function allowedChannelMemberIds(
   executor: Pick<Database, "select">,

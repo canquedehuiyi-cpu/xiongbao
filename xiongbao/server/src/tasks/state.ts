@@ -2,6 +2,7 @@ import { runStopReasonOf } from "@xiongbao/shared/run-stop";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
 import { and, desc, eq, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
 import { DECISION_KIND } from "../approvals/decision-waits";
+import { channelUserGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   approvalRequests,
@@ -315,7 +316,9 @@ export async function readTaskStates(
         sourceId: channels.lastMessageSourceId,
       })
       .from(channels)
-      .where(inArray(channels.id, channelIds)),
+      .where(
+        and(inArray(channels.id, channelIds), channelUserGroupAccessSql(owner)),
+      ),
     database
       .select({
         channelId: intelligenceChannelMappings.channelId,
