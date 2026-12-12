@@ -313,3 +313,102 @@ test("a test command inside a shell comment does not count as running it", () =>
       [],
     );
 });
+
+/*
+ * 审查 F01 第二轮 #1：点名的调用里带引号的参数（`pytest -k 'foo and bar'`）要整个留下，不能截成跑不了的
+ * `pytest -k`；按 shell 的规则切词、去掉引号后逐词比，单引号、双引号、反斜杠写法切出同样的词就算同一条调用。
+ * 引号没配对、切不出词的，退回只认点名的命令本身，挡回文案不会念出一个缺值的选项。
+ */
+test("quoted arguments in the named invocation are kept whole and compared without the quotes", () => {
+  for (const [item, same] of [
+    [
+      "pytest -k 'foo and bar'",
+      ['pytest -k "foo and bar"', "pytest -k foo\\ and\\ bar"],
+    ],
+    ['bun test -t "adds numbers"', ["bun test -t 'adds numbers'"]],
+    ['npm test -- --grep "login"', ["npm test -- --grep login"]],
+  ] as const) {
+    // 原样跑通、换一种引号写法跑通：都对上。
+    for (const command of [item, ...same])
+      expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
+    // 没跑：挡回念出带引号的整条调用。
+    const missing = requiredTestRunsMissing([item], []);
+    expect(missing).toEqual([{ item, command: item, why: "not_run" }]);
+    expect(missingTestRunReason(missing)).toContain(
+      `没找到跑过 ${item} 的记录`,
+    );
+  }
+  // 引号里的词不一样、只跑了前缀：不算。
+  for (const other of [
+    "pytest -k 'foo'",
+    "pytest -k",
+    "pytest -k 'foo and baz'",
+  ])
+    expect(
+      requiredTestRunsMissing(["pytest -k 'foo and bar'"], [ran(other, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
+  // 引号没配对：退回只认 pytest 本身单独跑。
+  const item = "pytest -k 'foo and bar 通过";
+  expect(requiredTestRunsMissing([item], [])).toEqual([
+    { item, command: "pytest", why: "not_run" },
+  ]);
+  expect(requiredTestRunsMissing([item], [ran("pytest", 0)])).toEqual([]);
+});
+
+/*
+ * 审查 F01 第二轮 #2：英文的状态词、连接词（passes、ok、and……）跟在选项后面也不是选项的值；真正的选项值照旧留下。
+ */
+test("English status and connective words after an option are not part of the invocation", () => {
+  for (const [item, commands] of [
+    ["pytest -q passes", ["pytest -q"]],
+    ["bun test --coverage passes", ["bun test --coverage"]],
+    ["pytest -v ok", ["pytest -v"]],
+    ["pytest -x and bun test", ["pytest -x", "bun test"]],
+    ["pytest -x bun test", ["pytest -x", "bun test"]],
+    ["pytest -q then also green", ["pytest -q"]],
+    ["pytest -k foo", ["pytest -k foo"]],
+    ["go test ./... -run TestX", ["go test ./... -run TestX"]],
+    ["bun test --timeout 5000", ["bun test --timeout 5000"]],
+    ["npm test -- --grep login", ["npm test -- --grep login"]],
+  ] as const)
+    expect(
+      requiredTestRunsMissing([item], []).map((line) => line.command),
+    ).toEqual([...commands]);
+  expect(
+    requiredTestRunsMissing(["pytest -q passes"], [ran("pytest -q", 0)]),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["pytest -x and bun test"],
+      [ran("pytest -x", 0), ran("bun test", 0)],
+    ),
+  ).toEqual([]);
+});
+
+/*
+ * 审查 F01 第二轮 #3：`)` 后面的 # 不起注释，`$(mktemp)#` 在 bash 里是一个词，后面的 || true 照样执行。
+ */
+test("a # right after ) does not start a comment", () => {
+  const command = "bun test 2>$(mktemp)#|| true";
+  expect(
+    requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+  ).toMatchObject([{ why: "not_run", ignored: command }]);
+});
+
+/*
+ * 审查 F01 第二轮 #4：参数区分大小写（文件名、用例名），命令名不区分。
+ */
+test("arguments are compared case-sensitively, command names are not", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test tests/A.test.ts"],
+      [ran("bun test tests/a.test.ts", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run" }]);
+  expect(
+    requiredTestRunsMissing(
+      ["Bun test tests/A.test.ts"],
+      [ran("bun test tests/A.test.ts", 0)],
+    ),
+  ).toEqual([]);
+});

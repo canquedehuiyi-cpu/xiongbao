@@ -551,34 +551,128 @@ const sameTestCommand = (text: string) =>
     .replace(/\s+/g, " ")
     .replace(/\b(bun|npm|pnpm|yarn) run test(?=\s|$)/g, "$1 test");
 
-/** 点名的调用里跟在命令后面的一个参数：路径、选项、glob 之类，不含汉字和中文标点。 */
-const ARGUMENT = /^[ \t]+([\w./:=@+%*~-]+)/;
+/**
+ * 按 shell 的规则切词：空白分词；单引号里原样；双引号里只认 \" \\ \$ \` 的转义；引号外反斜杠转义下一个字符。
+ * `word` 是去掉引号后的词，`raw` 是原文。引号没配对时返回 undefined。
+ */
+function shellWords(text: string): { word: string; raw: string }[] | undefined {
+  const words: { word: string; raw: string }[] = [];
+  let word = "";
+  let start = -1;
+  const end = (index: number) => {
+    if (start >= 0) words.push({ word, raw: text.slice(start, index) });
+    word = "";
+    start = -1;
+  };
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index] ?? "";
+    if (/\s/.test(char)) {
+      end(index);
+      continue;
+    }
+    if (start < 0) start = index;
+    if (char === "'") {
+      const close = text.indexOf("'", index + 1);
+      if (close < 0) return undefined;
+      word += text.slice(index + 1, close);
+      index = close;
+    } else if (char === '"') {
+      for (index++; text[index] !== '"'; index++) {
+        if (index >= text.length) return undefined;
+        const next = text[index + 1] ?? "";
+        if (text[index] === "\\" && /["\\$`]/.test(next)) {
+          word += next;
+          index++;
+        } else word += text[index];
+      }
+    } else if (char === "\\") word += text[++index] ?? "";
+    else word += char;
+  }
+  end(text.length);
+  return words;
+}
+
+/** 点名的调用里一个参数能用的字符：路径、选项、glob 之类，不含汉字和中文标点；引号另外认。 */
+const ARGUMENT_CHAR = /[\w./:=@+%*~-]/;
+
+/** 跟在调用后面的英文状态词、连接词：跟在选项后面也不是它的值（「pytest -q passes」「pytest -x and bun test」）。 */
+const PROSE_WORD =
+  /^(?:pass|passes|passed|passing|ok|green|succeeds|succeeded|and|then|too|also|clean|works)[.:,!]*$/i;
+
+/** 要带值的常见选项：结尾落在它上面时连它一起去掉，挡回文案不念出缺值的命令。 */
+const VALUE_OPTION =
+  /^(?:-k|-m|-t|-g|-run|--run|--grep|--timeout|--test-name-pattern|--testNamePattern|--filter)$/;
+
+/**
+ * 从项名里命令后面读参数：每个参数前要有空白，由参数字符、配对的引号、反斜杠转义组成，读到别的字符（汉字、
+ * 中文标点、反引号）或状态词就停。引号没配对返回 undefined。
+ */
+function readArguments(rest: string): string[] | undefined {
+  const args: string[] = [];
+  let index = 0;
+  while (index < rest.length) {
+    const space = /^[ \t]+/.exec(rest.slice(index));
+    if (!space) break;
+    const start = index + space[0].length;
+    index = start;
+    while (index < rest.length) {
+      const char = rest[index] ?? "";
+      if (ARGUMENT_CHAR.test(char)) index++;
+      else if (char === "'") {
+        const close = rest.indexOf("'", index + 1);
+        if (close < 0) return undefined;
+        index = close + 1;
+      } else if (char === '"') {
+        for (index++; rest[index] !== '"'; index++) {
+          if (index >= rest.length) return undefined;
+          if (rest[index] === "\\") index++;
+        }
+        index++;
+      } else if (char === "\\" && index + 1 < rest.length) index += 2;
+      else break;
+    }
+    const arg = rest.slice(start, index);
+    if (!arg || PROSE_WORD.test(arg)) break;
+    args.push(arg);
+  }
+  return args;
+}
+
+/** 必需项点名要跑的一条调用：挡回时念的原文、按 shell 切好的词，以及前几个词是命令名（不分大小写）。 */
+type Invocation = { command: string; words: string[]; name: number };
 
 /**
  * 必需项点名要跑的整条调用：命令连同紧跟的脚本名（`npm run test:e2e`）和参数（`bun test tests/a.test.ts`、
- * `pytest -k foo`），运行记录要原样对上这一整条（审查 F01 跟进）。参数到汉字、中文标点为止；结尾的纯英文单词
- * （「bun test passes」）和单独的破折号不当参数，除非紧跟在选项后面（`-k foo`）。
+ * `pytest -k 'foo and bar'`），运行记录要对上这一整条（审查 F01 跟进）。参数到汉字、中文标点、英文状态词为止，
+ * 不越过下一条点名的命令；结尾的纯英文单词（「bun test passes」）和单独的破折号不当参数，除非紧跟在选项后面
+ * （`-k foo`）；结尾是要带值的选项时连它去掉。引号没配对时只认命令本身（审查 F01 第二轮）。
  */
-function requiredInvocations(item: string): string[] {
-  return [...item.matchAll(new RegExp(TEST_COMMAND.source, "gi"))].map(
-    (match) => {
-      let rest = item.slice((match.index ?? 0) + match[0].length);
-      const script = /^[:-][\w:.-]*\w/.exec(rest)?.[0] ?? "";
-      rest = rest.slice(script.length);
-      const args: string[] = [];
-      for (let arg = ARGUMENT.exec(rest); arg; arg = ARGUMENT.exec(rest)) {
-        args.push((arg[1] ?? "").replace(/(?<!\.)[.:]$/, ""));
-        rest = rest.slice(arg[0].length);
-      }
-      while (
-        /^-*$/.test(args.at(-1) ?? "x") ||
-        (/^\w+$/.test(args.at(-1) ?? "") &&
-          !/^--?[^-=][^=]*$/.test(args.at(-2) ?? ""))
-      )
-        args.pop();
-      return [sameTestCommand(`${match[0]}${script}`), ...args].join(" ");
-    },
-  );
+function requiredInvocations(item: string): Invocation[] {
+  const matches = [...item.matchAll(new RegExp(TEST_COMMAND.source, "gi"))];
+  return matches.map((match, at) => {
+    const from = (match.index ?? 0) + match[0].length;
+    let rest = item.slice(from, matches[at + 1]?.index ?? item.length);
+    const script = /^[:-][\w:.-]*\w/.exec(rest)?.[0] ?? "";
+    rest = rest.slice(script.length);
+    const prefix = sameTestCommand(`${match[0]}${script}`);
+    const args = (readArguments(rest) ?? []).map((arg) =>
+      arg.replace(/(?<!\.)[.:]$/, ""),
+    );
+    while (
+      /^-*$/.test(args.at(-1) ?? "x") ||
+      (/^\w+$/.test(args.at(-1) ?? "") &&
+        !/^--?[^-=][^=]*$/.test(args.at(-2) ?? "")) ||
+      VALUE_OPTION.test(args.at(-1) ?? "")
+    )
+      args.pop();
+    const words = shellWords(args.join(" "))?.map((arg) => arg.word) ?? [];
+    const name = prefix.split(" ");
+    return {
+      command: [prefix, ...args].join(" "),
+      words: [...name, ...words],
+      name: name.length,
+    };
+  });
 }
 
 /** 一个点了名的测试命令，这张卡里没跑过，或最后一次没通过。 */
@@ -629,8 +723,9 @@ function shellSegments(command: string): {
       current += char;
       continue;
     }
-    // 词首（行首、空白或 ; & | ( ) < > 之后）的 # 起注释，注释到行尾不执行：`echo done # ; bun test` 只跑了 echo。
-    if (char === "#" && /^$|[\s;&|()<>]/.test(command[index - 1] ?? "")) {
+    // 词首（行首、空白或 ; & | ( < > 之后）的 # 起注释，注释到行尾不执行：`echo done # ; bun test` 只跑了 echo。
+    // `)` 后面的不算：`$(mktemp)#` 在 bash 里是一个词（审查 F01 第二轮）。
+    if (char === "#" && /^$|[\s;&|(<>]/.test(command[index - 1] ?? "")) {
       while (index + 1 < command.length && command[index + 1] !== "\n") index++;
       continue;
     }
@@ -651,15 +746,47 @@ function shellSegments(command: string): {
 }
 
 /**
- * 一段命令归一化后拿来和点名的命令整段比：去掉开头的环境变量赋值（`CI=1 bun test`）和重定向
- * （`2>&1`、`> out.log`），它们不改变跑的是什么。
+ * 一段命令按 shell 切词，拿来和点名的调用逐词比：去掉开头的环境变量赋值（`CI=1 bun test`）和重定向
+ * （`2>&1`、`> out.log`），它们不改变跑的是什么；`bun run test` 当 `bun test`。引号没配对返回 undefined。
  */
-const segmentCommand = (segment: string) =>
-  sameTestCommand(
-    segment
-      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
-      .replace(/\s+\d*(?:>>?|<)&?\s*[^\s]+/g, ""),
-  ).trim();
+function segmentWords(segment: string): string[] | undefined {
+  const words = shellWords(segment);
+  if (!words) return undefined;
+  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]?.raw ?? "")) words.shift();
+  const kept: string[] = [];
+  for (let index = 0; index < words.length; index++) {
+    const raw = words[index]?.raw ?? "";
+    if (/^\d*(?:>>?|<)&?$/.test(raw)) index++;
+    else if (!/^\d*(?:>>?|<)/.test(raw)) kept.push(words[index]?.word ?? "");
+  }
+  if (
+    /^(?:bun|npm|pnpm|yarn)$/i.test(kept[0] ?? "") &&
+    /^run$/i.test(kept[1] ?? "") &&
+    /^test$/i.test(kept[2] ?? "")
+  )
+    kept.splice(1, 1);
+  return kept;
+}
+
+/** 一段的词是不是点名的调用（whole）或以它开头再加参数：命令名不分大小写，参数分（审查 F01 第二轮）。 */
+function invokes(
+  words: string[] | undefined,
+  invocation: Invocation,
+  whole: boolean,
+): boolean {
+  if (!words) return false;
+  if (
+    whole
+      ? words.length !== invocation.words.length
+      : words.length <= invocation.words.length
+  )
+    return false;
+  return invocation.words.every((word, index) =>
+    index < invocation.name
+      ? word.toLowerCase() === words[index]?.toLowerCase()
+      : word === words[index],
+  );
+}
 
 /**
  * 一次运行对点名的命令说明了什么：没跑它（undefined）、通过、失败、经审批执行而结果待核（pending），
@@ -671,10 +798,12 @@ const segmentCommand = (segment: string) =>
  */
 function testRunOutcome(
   run: CardCommandRun,
-  command: string,
+  invocation: Invocation,
 ): "passed" | "failed" | "pending" | "uncounted" | undefined {
   const { segments, seps } = shellSegments(run.command);
-  const at = segments.map(segmentCommand).lastIndexOf(command.toLowerCase());
+  const at = segments.findLastIndex((segment) =>
+    invokes(segmentWords(segment), invocation, true),
+  );
   if (at < 0) return undefined;
   if (seps.some((sep) => sep === "|" || sep === "||")) return "uncounted";
   if (seps.slice(at).includes(";")) return "uncounted";
@@ -696,15 +825,19 @@ export function requiredTestRunsMissing(
   const missing: MissingTestRun[] = [];
   for (const item of required) {
     if (!isStrictTestKind(item)) continue;
-    for (const command of new Set(requiredInvocations(item))) {
+    const seen = new Set<string>();
+    for (const invocation of requiredInvocations(item)) {
+      const { command } = invocation;
+      if (seen.has(command)) continue;
+      seen.add(command);
       let last: { run: CardCommandRun; outcome: string } | undefined;
       let ignored: string | undefined;
       let similar: string | undefined;
       for (const run of runs) {
-        const outcome = testRunOutcome(run, command);
+        const outcome = testRunOutcome(run, invocation);
         if (outcome === "uncounted") ignored = run.command;
         else if (outcome) last = { run, outcome };
-        else if (ranWithArguments(run, command)) similar = run.command;
+        else if (ranWithArguments(run, invocation)) similar = run.command;
       }
       if (!last)
         missing.push({
@@ -728,9 +861,12 @@ export function requiredTestRunsMissing(
 }
 
 /** 这次运行里有一段是点名的命令再加参数（`pytest -q` 对 `pytest`）：不算跑过，只拿来在挡回时提示。 */
-function ranWithArguments(run: CardCommandRun, command: string): boolean {
+function ranWithArguments(
+  run: CardCommandRun,
+  invocation: Invocation,
+): boolean {
   return shellSegments(run.command).segments.some((segment) =>
-    segmentCommand(segment).startsWith(`${command.toLowerCase()} `),
+    invokes(segmentWords(segment), invocation, false),
   );
 }
 
