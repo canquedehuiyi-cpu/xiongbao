@@ -1819,3 +1819,27 @@ test("comments inside command substitutions", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十七轮）：提示符里的八进制转义先解开再看：`\033` 是颜色，`\044{` 才是展开。
+ */
+test("prompt octal escapes are decoded before classifying", () => {
+  for (const earlier of ["PS1='\\[\\033[32m\\]\\w\\$ '", "PS1='\\\\044{x}'"])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "PS1='\\044{x:=1}'",
+    "PS1='\\44{x:=1}'",
+    "PS1='\\044((x=1))'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

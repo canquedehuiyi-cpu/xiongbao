@@ -26,7 +26,28 @@ const TEST_PATH_NAME =
  * 提示符里能在共用 shell 里改东西的展开：`${x:=…}`、`$((x=1))`、`$[x=1]`。提示符先解反斜杠转义再展开，
  * `\\${`、`\\044{`（八进制的 `$`）也算。`$(…)` 和反引号在子 shell 里跑，`$PWD` 只是读（Codex 复审 #120）。
  */
-const PROMPT_ASSIGNS = /\$\{|\$\(\(|\$\[|\\[0-7]/;
+const PROMPT_EXPANSIONS = /\$\{|\$\(\(|\$\[/;
+
+/** 先照提示符的规则解八进制转义（`\\033` 是颜色，`\\044` 是 `$`），再看有没有会改东西的展开（Codex 复审 #120）。 */
+function promptAssigns(value: string): boolean {
+  let decoded = "";
+  for (let at = 0; at < value.length; at++) {
+    const char = value[at] ?? "";
+    if (char !== "\\") {
+      decoded += char;
+      continue;
+    }
+    const octal = /^[0-7]{1,3}/.exec(value.slice(at + 1))?.[0];
+    if (octal) {
+      decoded += String.fromCharCode(Number.parseInt(octal, 8) & 0xff);
+      at += octal.length;
+    } else {
+      decoded += char + (value[at + 1] ?? "");
+      at++;
+    }
+  }
+  return PROMPT_EXPANSIONS.test(value) || PROMPT_EXPANSIONS.test(decoded);
+}
 
 /** 实时 shell 自己会在每条命令前后调的名字（shell.ts 的 `cd --`，live-shell.ts 提示符里的 read、printf、local）。 */
 const IMPLICIT_NAME = /^(?:cd|read|printf|local)$/;
@@ -758,7 +779,7 @@ function scan(
       !local &&
       /^PS[124]$/.test(name) &&
       // 值在赋值时就展开（`PS1="$PROMPT"`）的看不到展开成什么；单引号里的 `$` 留到出提示符时才展开，照字看。
-      (value === undefined || target.computed || PROMPT_ASSIGNS.test(value))
+      (value === undefined || target.computed || promptAssigns(value))
     )
       note("opaque");
   };
