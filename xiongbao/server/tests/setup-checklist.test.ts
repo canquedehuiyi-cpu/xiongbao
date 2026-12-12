@@ -108,11 +108,11 @@ describe("setup rows", () => {
 
     const model = row(rows, "model");
     expect(model.ready).toBe(false);
-    expect(model.detail).toBe("Without a model key, XiongBao can't answer.");
+    expect(model.detail).toBe("没有模型密钥，XiongBao没法回答。");
     expect(model.fix).toEqual({
       kind: "env",
       names: ["OPENAI_API_KEY"],
-      page: { label: "Credentials", path: "/admin/credentials" },
+      page: { label: "密钥页", path: "/admin/credentials" },
     });
     expect((model.fix as { docsUrl?: string }).docsUrl).toBeUndefined();
 
@@ -125,7 +125,7 @@ describe("setup rows", () => {
       names: ["COMPOSIO_API_KEY"],
     });
     expect(row(rows, "apps").detail).toBe(
-      "Without it, people can connect only the apps an admin adds.",
+      "没有它，大家只能连接管理员添加的应用。",
     );
     expect(row(rows, "chat").fix).toMatchObject({
       kind: "env",
@@ -151,7 +151,7 @@ describe("setup rows", () => {
 
     for (const candidate of rows.filter((c) => c.scope === "deployment")) {
       if (candidate.ready) continue;
-      expect(candidate.detail).toBe("Your admin sets this up.");
+      expect(candidate.detail).toBe("由管理员设置。");
       expect(candidate.fix).toBeNull();
     }
     const body = JSON.stringify(rows);
@@ -173,7 +173,7 @@ describe("setup rows", () => {
     );
     expect(row(key, "model").status).toBe("needs_setup");
     expect(row(key, "model").detail).toBe(
-      "OpenAI refused the model key, so XiongBao can't answer.",
+      "OpenAI 拒绝了这个模型密钥，XiongBao没法回答。",
     );
 
     const model = setupRows(
@@ -181,7 +181,7 @@ describe("setup rows", () => {
       { productName: PRODUCT, audience: "admin" },
     );
     expect(row(model, "model").detail).toBe(
-      "The model key can't use gpt-5.6-terra, so XiongBao can't answer.",
+      "这个模型密钥用不了 gpt-5.6-terra，XiongBao没法回答。",
     );
   });
 
@@ -193,8 +193,7 @@ describe("setup rows", () => {
     expect(row(unchecked, "model")).toMatchObject({
       status: "not_checked",
       ready: false,
-      detail:
-        "The key is set but hasn't been checked. Check again to ask OpenAI.",
+      detail: "密钥已设置，但还没检查过。点「再检查一遍」去问 OpenAI。",
       fix: null,
     });
 
@@ -204,7 +203,7 @@ describe("setup rows", () => {
     );
     expect(row(custom, "model")).toMatchObject({
       status: "not_checked",
-      detail: "The key is set. XiongBao can't check a custom endpoint.",
+      detail: "密钥已设置。XiongBao没法检查自定义的接口地址。",
     });
 
     const member = setupRows(
@@ -213,7 +212,7 @@ describe("setup rows", () => {
     );
     expect(row(member, "model")).toMatchObject({
       status: "not_checked",
-      detail: "It's set up but hasn't been checked yet.",
+      detail: "已经设置，但还没检查过。",
       fix: null,
     });
   });
@@ -586,7 +585,7 @@ describe("GET /api/setup", () => {
     const after = await checklistFrom(app);
     expect(row(after.checklist.rows, "model")).toMatchObject({
       status: "needs_setup",
-      detail: "OpenAI refused the model key, so XiongBao can't answer.",
+      detail: "OpenAI 拒绝了这个模型密钥，XiongBao没法回答。",
     });
 
     // Check again inside the interval is answered from that ask, with no second call out.
@@ -629,7 +628,7 @@ describe("GET /api/setup", () => {
     );
     expect(row(checklist.rows, "model")).toMatchObject({
       ready: false,
-      detail: "OpenAI refused the model key, so XiongBao can't answer.",
+      detail: "OpenAI 拒绝了这个模型密钥，XiongBao没法回答。",
     });
   });
 
@@ -644,7 +643,7 @@ describe("GET /api/setup", () => {
     expect(row(checklist.rows, "model")).toMatchObject({
       required: true,
       ready: false,
-      detail: "Your admin sets this up.",
+      detail: "由管理员设置。",
       fix: null,
     });
     expect(text).not.toMatch(/[A-Z]{3,}_[A-Z_]{3,}/);
@@ -1071,8 +1070,8 @@ test("a configured computer with none running says it is set up, and sends no re
     ),
   ).toMatchObject({
     status: "not_checked",
-    detail: "It's set up. A computer starts when a Bot first needs one.",
-    fix: { kind: "page", label: "Computers", path: "/admin/computers" },
+    detail: "已经设置好了。员工第一次需要电脑时才会启动一台。",
+    fix: { kind: "page", label: "电脑与设备", path: "/admin/computers" },
   });
   expect(
     row(
@@ -1080,7 +1079,7 @@ test("a configured computer with none running says it is set up, and sends no re
       "computer",
     ),
   ).toMatchObject({
-    detail: "It's set up but hasn't been checked yet.",
+    detail: "已经设置，但还没检查过。",
     fix: null,
   });
 });
@@ -1357,7 +1356,7 @@ describe("the personal edition's one computer", () => {
     const { checklist } = await checklistFrom(personalApp(token));
     expect(row(checklist.rows, "computer")).toMatchObject({
       status: "ready",
-      detail: "Bots can browse the web and work with files.",
+      detail: "员工可以上网浏览，也能处理文件。",
     });
   });
 
@@ -1387,7 +1386,7 @@ describe("the personal edition's one computer", () => {
     );
     expect(row(checklist.rows, "computer")).toMatchObject({
       status: "not_checked",
-      detail: "It's set up. A computer starts when a Bot first needs one.",
+      detail: "已经设置好了。员工第一次需要电脑时才会启动一台。",
     });
   });
 

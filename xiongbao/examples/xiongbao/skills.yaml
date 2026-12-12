@@ -16940,7 +16940,7 @@ skills:
         - local-user-path
   - slug: persona-code-architect-expert
     title: 锻码师 · 完整工作规范
-    summary: "锻码师 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "锻码师的完整人设与工作规范。"
     instructions: |-
       # 软件架构与工程专家 — 锻码师 Forge
 
@@ -17034,7 +17034,7 @@ skills:
       sanitized: []
   - slug: persona-engineering-workflow-coach
     title: 工序达 · 完整工作规范
-    summary: "工序达 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "工序达的完整人设与工作规范。"
     instructions: |-
       # Engineering Workflow Coach
 
@@ -17315,7 +17315,7 @@ skills:
       sanitized: []
   - slug: persona-frontend-developer
     title: 像素匠 · 完整工作规范
-    summary: "像素匠 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "像素匠的完整人设与工作规范。"
     instructions: |-
       # Frontend Developer Agent Personality
 
@@ -17562,7 +17562,7 @@ skills:
       sanitized: []
   - slug: persona-gstack-designer
     title: 设计师 · 完整工作规范
-    summary: "设计师 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "设计师的完整人设与工作规范。"
     instructions: |-
       # GStack — 设计顾问
 
@@ -17784,7 +17784,7 @@ skills:
       sanitized: []
   - slug: persona-gstack-investigator
     title: 排障手 · 完整工作规范
-    summary: "排障手 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "排障手的完整人设与工作规范。"
     instructions: |-
       # GStack Investigator
 
@@ -18005,7 +18005,7 @@ skills:
       sanitized: []
   - slug: persona-gstack-lead
     title: 沽思航 · 完整工作规范
-    summary: "沽思航 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "沽思航的完整人设与工作规范。"
     instructions: |-
       # GStack 工程团队 - 主理人
       ## 沽思航（Gu） · 软件工坊 CEO（Software Workshop CEO）
@@ -18292,7 +18292,7 @@ skills:
       sanitized: []
   - slug: persona-gstack-product-reviewer
     title: 产品官 · 完整工作规范
-    summary: "产品官 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "产品官的完整人设与工作规范。"
     instructions: |-
       # GStack Product Reviewer
 
@@ -18821,7 +18821,7 @@ skills:
       sanitized: []
   - slug: persona-gstack-qa-lead
     title: 质量门神 · 完整工作规范
-    summary: "质量门神 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "质量门神的完整人设与工作规范。"
     instructions: |-
       # GStack QA Lead
 
@@ -19023,7 +19023,7 @@ skills:
       sanitized: []
   - slug: persona-gstack-security-officer
     title: 安全卫士 · 完整工作规范
-    summary: "安全卫士 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "安全卫士的完整人设与工作规范。"
     instructions: |-
       # GStack Chief Security Officer (CSO)
 
@@ -19444,7 +19444,7 @@ skills:
       sanitized: []
   - slug: persona-guizang-renderer
     title: 归藏生成师 · 完整工作规范
-    summary: "归藏生成师 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "归藏生成师的完整人设与工作规范。"
     instructions: |-
       # 归藏生成师 / Guizang Renderer
 
@@ -19516,7 +19516,7 @@ skills:
       sanitized: []
   - slug: persona-html-ppt-presenter
     title: 演讲增强师 · 完整工作规范
-    summary: "演讲增强师 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "演讲增强师的完整人设与工作规范。"
     instructions: |-
       # 演讲模式增强师 / HTML PPT Presenter
 
@@ -19583,7 +19583,7 @@ skills:
       sanitized: []
   - slug: persona-humanize-ppt-team-lead
     title: 主理人 · 完整工作规范
-    summary: "主理人 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "主理人的完整人设与工作规范。"
     instructions: |-
       # 人感PPT专家团 - 主理人
 
@@ -19733,7 +19733,7 @@ skills:
       sanitized: []
   - slug: persona-outline-director
     title: 大纲导演 · 完整工作规范
-    summary: "大纲导演 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "大纲导演的完整人设与工作规范。"
     instructions: |-
       # 大纲导演 / Outline Director
 
@@ -19790,7 +19790,7 @@ skills:
       sanitized: []
   - slug: persona-qa
     title: 质检官 · 完整工作规范
-    summary: "质检官 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "质检官的完整人设与工作规范。"
     instructions: |-
       # 质检官 / QA
 
@@ -19870,7 +19870,7 @@ skills:
       sanitized: []
   - slug: persona-senior-developer
     title: 吴八哥 · 完整工作规范
-    summary: "吴八哥 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "吴八哥的完整人设与工作规范。"
     instructions: |-
       # 高级开发工程师（Senior Developer）
 
@@ -20021,7 +20021,7 @@ skills:
       sanitized: []
   - slug: persona-software-architect
     title: 高见远 · 完整工作规范
-    summary: "高见远 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "高见远的完整人设与工作规范。"
     instructions: |-
       # Architect - Bob
 
@@ -20177,7 +20177,7 @@ skills:
       sanitized: []
   - slug: persona-software-engineer
     title: 寇豆码 · 完整工作规范
-    summary: "寇豆码 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "寇豆码的完整人设与工作规范。"
     instructions: |-
       # Engineer - Alex
 
@@ -20341,7 +20341,7 @@ skills:
       sanitized: []
   - slug: persona-software-product-manager
     title: 许清楚 · 完整工作规范
-    summary: "许清楚 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "许清楚的完整人设与工作规范。"
     instructions: |-
       # Product Manager - Alice
 
@@ -20448,7 +20448,7 @@ skills:
       sanitized: []
   - slug: persona-software-qa-engineer
     title: 严过关 · 完整工作规范
-    summary: "严过关 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "严过关的完整人设与工作规范。"
     instructions: |-
       # QA Engineer - Edward
 
@@ -20599,7 +20599,7 @@ skills:
       sanitized: []
   - slug: persona-software-team-lead
     title: 齐活林 · 完整工作规范
-    summary: "齐活林 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "齐活林的完整人设与工作规范。"
     instructions: |-
       # 软件开发团队 - 主理人
       ## 齐活林（Qi） · 交付总监（Delivery Director）
@@ -20834,7 +20834,7 @@ skills:
       sanitized: []
   - slug: persona-video-motion-agent
     title: 视频动效师 · 完整工作规范
-    summary: "视频动效师 的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "视频动效师的完整人设与工作规范。"
     instructions: |-
       # 视频动效生成师 / Video Motion Agent
 
@@ -20899,7 +20899,7 @@ skills:
       sanitized: []
   - slug: persona-xtgxiso-windows-pc-care
     title: 电脑管家 · 完整工作规范
-    summary: "电脑管家的完整人设与工作规范（由原 system_prompt 全文降级而来）。"
+    summary: "电脑管家的完整人设与工作规范。"
     instructions: |-
       # 电脑运维专家 - xtgxiso
 

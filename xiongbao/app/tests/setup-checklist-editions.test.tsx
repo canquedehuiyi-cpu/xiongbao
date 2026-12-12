@@ -138,18 +138,18 @@ test("the personal edition's Setup speaks of no memory and no admin", async () =
   const { view, row } = await draw();
 
   expect(
-    row("apps").getByText(
-      "You can connect more apps than the ones XiongBao comes with.",
-    ),
+    row("apps").getByText("除了XiongBao自带的应用，你还能连接更多应用。"),
   ).toBeTruthy();
   // The pages it links are the ones its Settings sidebar names.
   // 服务器仍发 /settings/credentials（§3.2），前端按 SETTINGS_MOVES 画新地址（U21）。
-  expect(linkTo(row("model"), "Keys")).toBe("/settings/connections/keys");
+  expect(linkTo(row("model"), "密钥页")).toBe("/settings/connections/keys");
   // 服务器仍发 /settings/computer（§3.2），前端按 SETTINGS_MOVES 画新地址（U52）。
-  expect(linkTo(row("computer"), "Computer")).toBe(
+  expect(linkTo(row("computer"), "电脑与设备")).toBe(
     "/settings/devices#this-computer",
   );
-  expect(view.container.textContent).not.toMatch(/remember|memory|admin/i);
+  expect(view.container.textContent).not.toMatch(
+    /remember|memory|admin|记忆|管理员/i,
+  );
   expect(view.container.innerHTML).not.toContain("/admin/");
 });
 
@@ -158,11 +158,11 @@ test("the personal edition's gaps speak of no memory and no admin either", async
   const { view, row } = await draw();
 
   expect(
-    row("apps").getByText(
-      "Without it, you can connect only the apps XiongBao comes with.",
-    ),
+    row("apps").getByText("没有它，你只能连接XiongBao自带的应用。"),
   ).toBeTruthy();
-  expect(view.container.textContent).not.toMatch(/remember|memory|admin/i);
+  expect(view.container.textContent).not.toMatch(
+    /remember|memory|admin|记忆|管理员/i,
+  );
 });
 
 test("a team deployment's Setup keeps memory, its admin, and the Admin pages", async () => {
@@ -170,16 +170,12 @@ test("a team deployment's Setup keeps memory, its admin, and the Admin pages", a
   const { row } = await draw();
 
   expect(
-    row("apps").getByText(
-      "People can connect more apps than the ones an admin adds.",
-    ),
+    row("apps").getByText("除了管理员添加的应用，大家还能连接更多应用。"),
   ).toBeTruthy();
   // 服务器仍发 /admin/credentials（§3.2），前端按 SETTINGS_MOVES 画新地址（U19）。
-  expect(linkTo(row("model"), "Credentials")).toBe(
-    "/settings/connections/keys",
-  );
+  expect(linkTo(row("model"), "密钥页")).toBe("/settings/connections/keys");
   // 服务器仍发 /admin/computers（§3.2），前端按 SETTINGS_MOVES 画新地址（U51）。
-  expect(linkTo(row("computer"), "Computers")).toBe(
+  expect(linkTo(row("computer"), "电脑与设备")).toBe(
     "/settings/devices#team-computers",
   );
 });
@@ -189,9 +185,7 @@ test("a team deployment's gaps speak of the apps an admin adds", async () => {
   const { row } = await draw();
 
   expect(
-    row("apps").getByText(
-      "Without it, people can connect only the apps an admin adds.",
-    ),
+    row("apps").getByText("没有它，大家只能连接管理员添加的应用。"),
   ).toBeTruthy();
 });
 
@@ -201,10 +195,10 @@ test("a team deployment's gaps speak of the apps an admin adds", async () => {
  */
 describe("点部署清单的链接：去的是换过的新地址", () => {
   const cases = [
-    ["personal", "computer", "Computer", "/settings/devices#this-computer"],
-    ["team", "computer", "Computers", "/settings/devices#team-computers"],
-    ["personal", "model", "Keys", "/settings/connections/keys"],
-    ["team", "model", "Credentials", "/settings/connections/keys"],
+    ["personal", "computer", "电脑与设备", "/settings/devices#this-computer"],
+    ["team", "computer", "电脑与设备", "/settings/devices#team-computers"],
+    ["personal", "model", "密钥页", "/settings/connections/keys"],
+    ["team", "model", "密钥页", "/settings/connections/keys"],
   ] as const;
   for (const [edition, id, name, href] of cases) {
     test(`${edition} ${id}`, async () => {

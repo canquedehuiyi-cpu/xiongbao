@@ -98,8 +98,11 @@ test("an empty library shows the guide, and its button goes to connect a model",
   const region = await view.findByRole("region", { name: "接入模型" });
   expect(region.textContent).toContain("还没有接入任何模型");
 
+  // 按钮去的是 设置 › 员工与模型（`/settings/models#model-library`），名字跟着它叫；「能力与资源」早已改名
+  //（反重力审计 P1-5）。
+  expect(region.textContent).not.toContain("能力与资源");
   const user = userEvent.setup({ document: view.container.ownerDocument });
-  await user.click(view.getByRole("button", { name: "去能力与资源接入模型" }));
+  await user.click(view.getByRole("button", { name: "去员工与模型接入模型" }));
   expect(connects).toBe(1);
 });
 
