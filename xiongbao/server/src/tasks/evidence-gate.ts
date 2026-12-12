@@ -426,8 +426,10 @@ function canonicalCommands(text: string): string {
 }
 
 /** 必需项里点了名的测试命令。 */
+// 文件名、路径里的 jest、pytest（`jest.config.ts`、`pytest.ini`、`tests/jest.test.ts`）不是点名命令；
+// `python -m pytest` 连同启动方式整条算（Codex 复审 #107）。
 const TEST_COMMAND =
-  /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b|\bvitest\b|\bjest\b/gi;
+  /(?<![\w./-])(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|(?:python3?\s+-m\s+)?pytest|go\s+test|cargo\s+test|vitest|jest)\b(?![./-]\w)/gi;
 
 /** 必需项是「测试 / 校验 / 验证 / 核对」这一类：含这些词之一，或点了名的测试命令。 */
 export function isTestKind(required: string): boolean {

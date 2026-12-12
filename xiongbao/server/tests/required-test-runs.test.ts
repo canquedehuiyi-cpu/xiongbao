@@ -378,3 +378,28 @@ test("a test runner's name inside a named command's arguments is not another req
     ),
   ).toMatchObject([{ command: "jest", why: "not_run" }]);
 });
+
+/*
+ * Codex 复审 #107 第四轮。
+ */
+test("a test runner's name inside a filename is not a named command (P2)", () => {
+  for (const item of ["jest.config.ts", "vitest.config.ts", "pytest.ini"]) {
+    expect(isStrictTestKind(item)).toBe(false);
+    expect(requiredItemMet(item, `交付物：${item}`)).toBe(true);
+    expect(requiredTestRunsMissing([item], [])).toEqual([]);
+  }
+});
+
+test("a module-invoked test command keeps its launcher (P2)", () => {
+  for (const item of [
+    "`python -m pytest`",
+    "python -m pytest 通过",
+    "python3 -m pytest -q",
+  ]) {
+    const command = item.replace(/`| 通过/g, "");
+    expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
+    expect(requiredTestRunsMissing([item], [])).toEqual([
+      { item, command, why: "not_run" },
+    ]);
+  }
+});
