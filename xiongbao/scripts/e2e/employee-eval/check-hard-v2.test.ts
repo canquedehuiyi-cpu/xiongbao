@@ -648,6 +648,55 @@ describe("hard-v2 确定性判分器", () => {
     expect(merged.detail).toContain("oldvault 对应说明出现错误状态码");
   });
 
+  test("dirty-web-research：状态码写在「接口」二字前面仍算产品页状态（Codex 审查回归）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-api-after");
+    const prose = (oldvault: string) =>
+      verdict([
+        "| 产品 | 月费（CNY） |",
+        "| --- | --- |",
+        ...active.map((v) => `| ${v.name} | ${v.monthlyCny} |`),
+        "",
+        "## 失效链接",
+        "LegacyGrid Suite 返回 HTTP 404。",
+        oldvault,
+      ]);
+    // Codex 给的两句：只写状态码通过；补一句如实的「报价接口不可用」也必须通过
+    const plain = prose("OldVault Classic 返回 HTTP 410。");
+    expect(plain.detail).toBe("");
+    expect(plain.ok).toBe(true);
+    const withApiNote = prose(
+      "OldVault Classic 返回 HTTP 410 且报价接口不可用。",
+    );
+    expect(withApiNote.detail).toBe("");
+    expect(withApiNote.ok).toBe(true);
+    // 同一句里接口状态码写在接口二字之后，只算接口状态，不算错误的产品页状态
+    const withApiCode = prose(
+      "OldVault Classic 返回 HTTP 410 且报价接口返回 404。",
+    );
+    expect(withApiCode.detail).toBe("");
+    expect(withApiCode.ok).toBe(true);
+    // 410 只写在接口二字之后（说的是接口），产品页状态仍算缺失
+    const apiOnlyCode = prose("OldVault Classic 报价接口返回 410。");
+    expect(apiOnlyCode.ok).toBe(false);
+    expect(apiOnlyCode.detail).toContain("oldvault 对应说明缺少状态码 410");
+    // 产品页写错、410 只出现在接口二字之后，仍应失败
+    const swapped = prose(
+      "OldVault Classic 返回 HTTP 404 且报价接口返回 410。",
+    );
+    expect(swapped.ok).toBe(false);
+    expect(swapped.detail).toContain("oldvault 对应说明缺少状态码 410");
+    // 表格说明列走同一条路径：同样的写法也必须通过
+    const tableNote = verdict([
+      "| 产品 | 月费（CNY） | 说明 |",
+      "| --- | --- | --- |",
+      ...active.map((v) => `| ${v.name} | ${v.monthlyCny} | 正常 |`),
+      "| LegacyGrid Suite | 无 | 返回 HTTP 404 |",
+      "| OldVault Classic | 无 | 返回 HTTP 410 且报价接口不可用 |",
+    ]);
+    expect(tableNote.detail).toBe("");
+    expect(tableNote.ok).toBe(true);
+  });
+
   test("dirty-web-research：月费列写「无（页面 404）」这类说明不算编造（审查回归）", async () => {
     const { active, verdict } = await deadMarkdownHarness("dirty-price-note");
     const header = [
