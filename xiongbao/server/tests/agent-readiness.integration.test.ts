@@ -826,9 +826,13 @@ describe("F03：没有可用的模型凭据时不报可以派活", () => {
         headers: { "x-test-user": member.id },
       });
       expect(withKey.status).toBe(200);
-      expect(((await withKey.json()) as AgentReadiness).reason).not.toBe(
-        "no_credential",
-      );
+      const fellBack = (await withKey.json()) as AgentReadiness;
+      expect(fellBack.reason).not.toBe("no_credential");
+      // It describes what the run uses this moment: the deployment's model, not the library's.
+      expect(fellBack.source).toBe("deployment_default");
+      expect(fellBack.model).toBe(fellBack.deploymentDefault);
+      expect(fellBack.lastTest).toBeNull();
+      expect(fellBack.verdict).toBe("ready");
       deploymentKey = null;
       const withoutKey = await keyed.request(`/api/agents/${agent}/readiness`, {
         headers: { "x-test-user": member.id },

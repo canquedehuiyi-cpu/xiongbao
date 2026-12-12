@@ -206,6 +206,8 @@ export async function judgeReadiness(
    * Whether the run would have anything to call the model with: the binding (which carries its own
    * key), the deployment's plan, or the deployment's key. Read only once nothing earlier blocks it.
    */
+  // The binding could not be read and the run falls back to the deployment's model (F03 复核).
+  let fellBack = false;
   const credentialMissing = async () => {
     const credential = deps.modelCredential;
     if (credential === undefined) return false;
@@ -218,8 +220,10 @@ export async function judgeReadiness(
            * same failure, so with a plan or a key the answer is still known; without one it is not, and
            * the route says it couldn't check (F03 复核).
            */
-          if ((await resolveModelCredential(credential, false)) !== null)
+          if ((await resolveModelCredential(credential, false)) !== null) {
+            fellBack = true;
             return false;
+          }
           throw error;
         },
       ));
@@ -234,7 +238,8 @@ export async function judgeReadiness(
     if (judgment && !model) return blocked("no_model");
     if (judgment && !judgment.allowed) return blocked("not_allowed");
     if (await credentialMissing()) return blocked("no_credential");
-    if (source !== "model_library") return { verdict: "ready", reason: null };
+    if (fellBack || source !== "model_library")
+      return { verdict: "ready", reason: null };
     if (!lastTest) return { verdict: "untested", reason: null };
     if (lastTest.ok) return { verdict: "ready", reason: null };
     if (lastTest.status === 401 || lastTest.status === 403)
@@ -245,14 +250,16 @@ export async function judgeReadiness(
     return blocked("provider_unavailable");
   };
 
+  const decided = await verdict();
+  // Fallen back, the run uses the deployment's model this moment: say that, not the library's.
   return {
     agentId,
     kind: "built_in",
-    model,
-    source,
+    model: fellBack ? deploymentDefault : model,
+    source: fellBack ? "deployment_default" : source,
     deploymentDefault,
-    lastTest,
-    ...(await verdict()),
+    lastTest: fellBack ? null : lastTest,
+    ...decided,
   };
 }
 
