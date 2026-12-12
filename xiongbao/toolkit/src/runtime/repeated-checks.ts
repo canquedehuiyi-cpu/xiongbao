@@ -134,18 +134,88 @@ function sliceOfShellCall(input: unknown): ReadSlice | undefined {
   return readSlice(command);
 }
 
-/** 会改文件的 shell 写法：就地改（`sed -i`、`perl -i`）、重定向写入、`tee`、搬移复制删除，或交给脚本去改。 */
-const SHELL_WRITES =
-  /\b(?:sed|perl)\b[^|;&\n]*\s-[A-Za-z]*i|>|\btee\b|\b(?:mv|cp|rm|truncate|touch|patch|dos2unix|python3?|node|ruby|bun|deno)\b/;
+/** 改它命令行上所有文件参数的命令（`sed -i`/`perl -i` 另看是否带就地改的开关）。 */
+const EDITS_EVERY_ARG = new Set([
+  "mv",
+  "rm",
+  "unlink",
+  "truncate",
+  "touch",
+  "patch",
+  "dos2unix",
+  "tee",
+  "shred",
+]);
+/** 只改最后一个参数（目标）的命令：从它复制出去不算改它。 */
+const EDITS_LAST_ARG = new Set(["cp", "install", "rsync", "ln"]);
+/** 交给脚本去做：看不出它改了哪个文件，提到了就当改了。 */
+const SCRIPT_RUNNERS = new Set([
+  "python",
+  "python3",
+  "node",
+  "ruby",
+  "bun",
+  "deno",
+  "perl",
+]);
+/** 重定向写入的目标（`> f`、`>> f`、`2> f`）；`>&2`、`/dev/null` 不算文件。 */
+const REDIRECT_TARGET = /(?:^|[^<>&])\d?>>?\s*(?!&)(['"]?)([^\s'";|&<>]+)\1/g;
 
-/** 这条 shell 命令是不是改了 `target`：提到了这个文件（路径或文件名），又是会写文件的写法。 */
+/** 一个命令行上的词，去掉成对的引号。 */
+function wordsOf(segment: string): string[] {
+  return (segment.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((word) =>
+    /^(['"]).*\1$/.test(word) ? word.slice(1, -1) : word,
+  );
+}
+
+/**
+ * 这条 shell 命令是不是改了 `target`：看它往哪里写。重定向和 `tee` 的目标、`sed -i`/`perl -i`/`mv`/`rm` 等的
+ * 文件参数、`cp` 的目标里出现这个文件才算；只是读它、把结果写到别处（`cat f > /tmp/x`、`cp f /tmp/x`）不算。
+ * 交给脚本（`python3 fix.py f`）看不出写了哪里，提到了就算。
+ */
 function shellRewrites(command: string, target: string): boolean {
-  if (!SHELL_WRITES.test(command)) return false;
   const path = target.includes(":")
     ? target.slice(target.indexOf(":") + 1)
     : target;
-  const name = path.split("/").at(-1) ?? path;
-  return command.includes(path) || (name.length > 0 && command.includes(name));
+  const names = (word: string) => {
+    const normalized = normalizeReadPath("", word);
+    return (
+      normalized === path ||
+      normalized.endsWith(`/${path}`) ||
+      path.endsWith(`/${normalized}`)
+    );
+  };
+  for (const segment of command.split(/\|\||&&|[|;&\n]/)) {
+    for (const match of segment.matchAll(REDIRECT_TARGET)) {
+      const written = match[2] ?? "";
+      if (written !== "/dev/null" && names(written)) return true;
+    }
+    const words = wordsOf(segment.replace(REDIRECT_TARGET, " "));
+    while (
+      words.length > 0 &&
+      (/^[A-Za-z_]\w*=/.test(words[0] ?? "") ||
+        words[0] === "sudo" ||
+        words[0] === "env")
+    )
+      words.shift();
+    const name = (words[0] ?? "").split("/").at(-1) ?? "";
+    const flags = words.slice(1).filter((word) => word.startsWith("-"));
+    const args = words.slice(1).filter((word) => !word.startsWith("-"));
+    const inPlace = flags.some(
+      (flag) => /^-[A-Za-z]*i/.test(flag) || flag.startsWith("--in-place"),
+    );
+    if ((name === "sed" || name === "perl") && inPlace) {
+      if (args.some(names)) return true;
+    } else if (EDITS_EVERY_ARG.has(name)) {
+      if (args.some(names)) return true;
+    } else if (EDITS_LAST_ARG.has(name)) {
+      const last = args.at(-1);
+      if (last !== undefined && names(last)) return true;
+    } else if (SCRIPT_RUNNERS.has(name)) {
+      if (words.slice(1).some(names)) return true;
+    }
+  }
+  return false;
 }
 
 /** 命令的结果是不是成功跑完：退出码 0，没有超时。折掉的结果读摘要里留下的 `exitCode=`。 */
@@ -344,8 +414,8 @@ export function repeatedCheck(
  * {@link SMALL_READ_WINDOW_LINES} 行的单文件读取）以及带 `limit <= SMALL_READ_WINDOW_LINES` 的
  * `computer_read_file` / `host_read_file`。只数「接着读同一处」的：新读的一段和这个文件已读过的某段重叠或紧挨着
  * （一页页往下翻、同一段反复看）。跳到别处读（先 grep 定位再到几处各看一眼）不加数；从末尾倒着看
- * （`tail -n 20 build.log` 看进度）不算。期间用写/改文件工具、或用 shell 改写（`sed -i`、重定向、脚本等，
- * 命令里提到这个文件）成功改过它，计数清零。
+ * （`tail -n 20 build.log` 看进度）不算。期间用写/改文件工具、或用 shell 改写（重定向、`tee`、`sed -i` 等写到
+ * 这个文件，见 `shellRewrites`）成功改过它，计数清零；只读它、写到别处不算。
  * 一旦达到 {@link REPEATED_READS_BEFORE_TOLD} 次，即在紧接着的下一步提醒一次（无需等到总步数一半），
  * 每个文件每轮最多提醒一次，最后一步从不提醒。
  */

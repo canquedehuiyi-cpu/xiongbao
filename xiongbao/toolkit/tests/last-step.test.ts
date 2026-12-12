@@ -24,6 +24,7 @@ import {
   commandShape,
   countedCommand,
   normalizeReadPath,
+  readSlice,
   readSliceTarget,
 } from "../src/runtime/command-shape";
 import {
@@ -1880,6 +1881,39 @@ describe("narrow reads that are not a slice-by-slice loop", () => {
           read("docs/spec.md", 121, 40),
         ]),
       ]).toEqual([edit, undefined]);
+    }
+  });
+
+  test("a shell command that only reads the file and writes elsewhere keeps the count", () => {
+    for (const elsewhere of [
+      "cat docs/spec.md > /tmp/excerpt.txt",
+      "cp docs/spec.md /tmp/spec-backup.md",
+      "grep -n '价格' docs/spec.md | tee hits.txt",
+    ]) {
+      expect([
+        elsewhere,
+        noticeAfter([
+          read("docs/spec.md", 1, 40),
+          read("docs/spec.md", 41, 40),
+          read("docs/spec.md", 81, 40),
+          read("docs/spec.md", 121, 40),
+          shell(elsewhere),
+          read("docs/spec.md", 161, 40),
+        ]),
+      ]).toEqual([elsewhere, repeatedReadNotice("docs/spec.md", 5)]);
+    }
+  });
+
+  test("a pipeline's later range is clipped to what the earlier stage left", () => {
+    for (const [command, start, end] of [
+      ["head -n 100 f.md | sed -n '90,120p' | tail -n 1", 100, 100],
+      ["head -n 100 f.md | awk 'NR>=90 && NR<=120' | tail -n 1", 100, 100],
+      ["head -n 100 f.md | sed -n '90,120p'", 90, 100],
+    ] as const) {
+      expect([command, readSlice(command)]).toEqual([
+        command,
+        { target: "f.md", start, end },
+      ]);
     }
   });
 

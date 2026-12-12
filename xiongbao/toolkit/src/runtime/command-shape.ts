@@ -780,8 +780,12 @@ function narrowWindow(
   stage: LineWindow,
 ): number | undefined {
   let next = current;
-  if (stage.dropLeading !== undefined && next !== undefined) {
-    next = Math.max(0, next - stage.dropLeading);
+  // 先跳过这一段窗口之前的行（`tail -n +K`、`sed -n 'a,$p'` 的 dropLeading，或 `sed -n 'a,bp'`、awk 行号区间的起点），
+  // 再按它要的行数截：`head -n 100 | sed -n '90,120p'` 只剩 11 行。
+  const skip =
+    stage.dropLeading ?? (stage.start !== undefined ? stage.start - 1 : 0);
+  if (skip > 0 && next !== undefined) {
+    next = Math.max(0, next - skip);
   }
   if (stage.lines !== undefined) {
     next = next === undefined ? stage.lines : Math.min(next, stage.lines);
