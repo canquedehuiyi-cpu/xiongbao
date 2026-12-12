@@ -98,9 +98,10 @@ jobs:
               { kind: "workspace_file" as const, ref: "reports/月度汇总.csv" },
             ];
             const required = ["必需：按明细重算地区汇总.csv 和月度汇总.csv 两张表的合计"];
-            expect(recomputeNotDeclared(required, items)?.paths).toContain(
-              "reports/月度汇总.csv",
-            );
+            expect(recomputeNotDeclared(required, items)).toEqual({
+              item: required[0],
+              paths: ["reports/月度汇总.csv"],
+            });
           });
           AUDIT_TS
           bun test server/tests/audit-two-summaries.test.ts
@@ -136,56 +137,60 @@ jobs:
               tail -n 5 "$RUNNER_TEMP/antigravity-vite-$sample.log"
             )
           done
-      - name: Measure entry file and static imports
+      - name: Measure chat home static dependencies and the terminal chunk
+        shell: bash
         run: |
+          set -euo pipefail
           node --input-type=module <<'NODE' | tee -a "$GITHUB_STEP_SUMMARY"
           import { readFileSync } from 'node:fs';
-          import { join } from 'node:path';
+          import { basename, join } from 'node:path';
           import { gzipSync } from 'node:zlib';
-
+          
           function measure(sample) {
             const dist = join(sample, 'xiongbao', 'app', 'dist');
             const manifest = JSON.parse(readFileSync(join(dist, '.vite', 'manifest.json'), 'utf8'));
-            const index = Object.keys(manifest).find((key) => key === 'index.html' && manifest[key].isEntry);
-            const root = index ?? Object.keys(manifest).find((key) => manifest[key].isEntry);
-            if (!root || !/\.[mc]?js$/.test(manifest[root].file)) throw new Error('Missing JavaScript entry');
-            const visited = new Set();
-            const initialFiles = new Set();
-            function visit(key) {
-              if (visited.has(key)) return;
-              visited.add(key);
-              const item = manifest[key];
-              if (!item) throw new Error('Missing manifest import ' + key);
-              if (/\.[mc]?js$/.test(item.file)) initialFiles.add(item.file);
-              for (const dependency of item.imports ?? []) visit(dependency);
+            const entries = Object.entries(manifest);
+            const isJs = file => /\.[mc]?js$/.test(file);
+            const stem = file => basename(file).replace(/-[A-Za-z0-9_-]{8,}\.[mc]?js$/, '');
+            const home = entries.find(([, entry]) => /^route-chat-core(?:-|\.|$)/.test(basename(entry.file)));
+            const entry = entries.find(([key, chunk]) => key === 'index.html' && chunk.isEntry);
+            if (!home) throw new Error('Could not identify route-chat-core: ' + entries.filter(([, item]) => /chat/.test(item.file)).map(([, item]) => item.file).join(', '));
+            function staticFiles(key) {
+              const seen = new Set();
+              const files = new Set();
+              function visit(name) {
+                if (seen.has(name)) return;
+                seen.add(name);
+                const chunk = manifest[name];
+                if (!chunk) throw new Error('Missing static import ' + name);
+                if (isJs(chunk.file)) files.add(chunk.file);
+                for (const dependency of chunk.imports ?? []) visit(dependency);
+              }
+              visit(key);
+              return files;
             }
-            visit(root);
-            function stats(fileNames) {
-              const buffers = [...fileNames].map((file) => readFileSync(join(dist, file)));
-              return {
-                bytes: buffers.reduce((n, data) => n + data.byteLength, 0),
-                gzip: buffers.reduce((n, data) => n + gzipSync(data, { level: 9 }).byteLength, 0),
-                count: buffers.length,
-              };
+            function size(file) {
+              const bytes = readFileSync(join(dist, file));
+              return { stem: stem(file), file, bytes: bytes.byteLength, gzip: gzipSync(bytes).byteLength };
             }
-            return { entry: stats([manifest[root].file]), staticGraph: stats(initialFiles) };
+            const homeFiles = staticFiles(home[0]);
+            const initial = [...homeFiles].map(size).sort((a,b) => b.bytes - a.bytes);
+            const terminal = [...new Set(entries.filter(([key, item]) => isJs(item.file) &&
+              (/\/live-terminal\.[tj]sx?$/.test(key) || /^live-terminal-/.test(basename(item.file))))
+              .map(([, item]) => item.file))].map(file => ({ ...size(file), staticOnHome: homeFiles.has(file) }));
+            return {
+              rootEntry: entry && size(entry[1].file),
+              home: size(home[1].file),
+              staticBytes: initial.reduce((sum, item) => sum + item.bytes, 0),
+              staticGzip: initial.reduce((sum, item) => sum + item.gzip, 0),
+              staticAssets: initial.slice(0, 18),
+              terminal,
+            };
           }
           const before = measure('before');
           const after = measure('after');
-          const delta = (a, b) => ((1 - b / a) * 100).toFixed(2) + '% smaller';
-          console.log('Revision metric | f750c10 bytes | 75255c8 bytes | Reduction');
-          console.log('--- | ---: | ---: | ---:');
-          for (const [group, stat, name] of [
-            ['entry', 'bytes', 'Entry JavaScript'],
-            ['entry', 'gzip', 'Entry JavaScript gzip'],
-            ['staticGraph', 'bytes', 'Entry and static JavaScript'],
-            ['staticGraph', 'gzip', 'Entry and static JavaScript gzip'],
-          ]) {
-            const a = before[group][stat], b = after[group][stat];
-            console.log([name, a, b, delta(a, b)].join(' | '));
+          console.log('HOME_ROUTE_BUNDLE ' + JSON.stringify({ before, after }));
+          if (after.terminal.length === 0 || after.terminal.some(file => file.staticOnHome)) {
+            throw new Error('No separate lazy terminal chunk outside the home static dependencies');
           }
-          console.log('\nMeasured static files ' + before.staticGraph.count + ' -> ' + after.staticGraph.count + '.');
-          console.log('F10_BUNDLE ' + JSON.stringify({ before, after }));
-          if (after.entry.bytes >= before.entry.bytes) process.exitCode = 1;
           NODE
-
