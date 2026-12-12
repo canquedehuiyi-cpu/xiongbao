@@ -1151,7 +1151,7 @@ test("a heredoc before the command name and builtin writes to the lookup table a
     ["cat <<EOF; trap 'x' DEBUG\nhi\nEOF", "opaque"],
     ["printf -v BASH_CMDS[bun] %s /bin/true", "lookup"],
     ["read BASH_CMDS[bun] <<< /bin/true", "lookup"],
-    ['x=BASH_; printf -v "${x}CMDS[bun]" %s /bin/true', "opaque"],
+    ['x=BASH_; printf -v "$x"CMDS[bun] %s /bin/true', "opaque"],
     ['read "$v" <<< /bin/true', "opaque"],
   ] as const)
     expect(
