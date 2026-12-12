@@ -480,6 +480,7 @@ tests/group-conversations.integration.test.ts
 tests/group-conversations.test.ts
 tests/group-delegation-freed.integration.test.ts
 tests/guards.test.ts
+tests/ha-turn-snapshot-order.integration.test.ts
 tests/handoff-availability-prompt.test.ts
 tests/handoff-caps-defaults.test.ts
 tests/handoff-child-card.test.ts
