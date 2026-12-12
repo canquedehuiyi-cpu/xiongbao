@@ -48,14 +48,26 @@ export type AgentModelTokens = {
   };
   /** The claims of a pass this deployment signed that has not expired or been revoked, else null. */
   verify(token: string | undefined): AgentModelClaims | null;
-  /** Passes of this employee issued up to now stop working (this process only). */
+  /** Passes of this employee issued up to now stop working (and broadcast to peer replicas when wired). */
   revoke(target: { tenantId: string; agentId: string }): void;
+  /** Apply a revocation broadcast received from a peer replica without re-broadcasting. */
+  applyRemoteRevoke(target: {
+    tenantId: string;
+    agentId: string;
+    cutoffMs: number;
+  }): void;
 };
 
 export function createAgentModelTokens(options: {
   encryptionKey: string;
   now?: () => number;
   ttlMs?: number;
+  /** 可选跨副本吊销广播回调（路线图 T-15）：本副本调用 `revoke` 时同步通知其他副本。 */
+  onRevoke?: (event: {
+    tenantId: string;
+    agentId: string;
+    cutoffMs: number;
+  }) => void;
 }): AgentModelTokens {
   const now = options.now ?? Date.now;
   const ttlMs = options.ttlMs ?? AGENT_MODEL_TOKEN_TTL_MS;
@@ -63,6 +75,21 @@ export function createAgentModelTokens(options: {
   const revoked = new Map<string, number>();
   const keyOf = (tenantId: string, agentId: string) =>
     `${tenantId}\n${agentId}`;
+  const recordCutoff = (
+    tenantId: string,
+    agentId: string,
+    cutoffMs: number,
+  ) => {
+    const key = keyOf(tenantId, agentId);
+    const prev = revoked.get(key);
+    if (prev === undefined || cutoffMs > prev) {
+      revoked.set(key, cutoffMs);
+    }
+    const current = now();
+    // A revocation older than the longest pass it could cover has nothing left to cut.
+    for (const [entryKey, at] of revoked)
+      if (at + ttlMs < current) revoked.delete(entryKey);
+  };
 
   return {
     issue({ tenantId, agentId, threadId }) {
@@ -127,11 +154,14 @@ export function createAgentModelTokens(options: {
     },
 
     revoke({ tenantId, agentId }) {
-      const current = now();
-      revoked.set(keyOf(tenantId, agentId), current);
-      // A revocation older than the longest pass it could cover has nothing left to cut.
-      for (const [key, at] of revoked)
-        if (at + ttlMs < current) revoked.delete(key);
+      const cutoffMs = now();
+      recordCutoff(tenantId, agentId, cutoffMs);
+      options.onRevoke?.({ tenantId, agentId, cutoffMs });
+    },
+
+    applyRemoteRevoke({ tenantId, agentId, cutoffMs }) {
+      if (!Number.isFinite(cutoffMs) || cutoffMs <= 0) return;
+      recordCutoff(tenantId, agentId, Math.trunc(cutoffMs));
     },
   };
 }

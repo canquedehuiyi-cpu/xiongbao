@@ -579,6 +579,7 @@ tests/model-probe.test.ts
 tests/model-providers.test.ts
 tests/model-registry.test.ts
 tests/model-token-metering.test.ts
+tests/multi-replica-ha.integration.test.ts
 tests/name-context.test.ts
 tests/network-allowlist-replay.integration.test.ts
 tests/network-allowlist-translate.test.ts
@@ -738,6 +739,7 @@ tests/remote-bot-handoff.integration.test.ts
 tests/remote-coordination.integration.test.ts
 tests/remote-coordination.test.ts
 tests/remote-person-question.integration.test.ts
+tests/replica-coordinator.test.ts
 tests/request-actor.test.ts
 tests/request-trust.integration.test.ts
 tests/rerun-gate.test.ts

@@ -63,10 +63,23 @@ export function createAgentModelService(options: {
    * this service is. Absent, or answering nothing (no key), such an employee has no model.
    */
   deployment?: () => Promise<DeploymentModel | undefined>;
+  /** 可选跨副本吊销广播回调（路线图 T-15）。 */
+  onTokenRevoke?: (event: {
+    tenantId: string;
+    agentId: string;
+    cutoffMs: number;
+  }) => void;
+  /** 可选跨副本共享限流器（路线图 T-15）。 */
+  sharedRateLimit?: (
+    claims: { tenantId: string; agentId: string },
+    perMinute: number,
+    nowMs: number,
+  ) => Promise<number> | number;
 }): AgentModelService {
   const { database, config } = options;
   const tokens = createAgentModelTokens({
     encryptionKey: options.encryptionKey,
+    ...(options.onTokenRevoke ? { onRevoke: options.onTokenRevoke } : {}),
   });
   const resolve = createAgentUpstreamResolver(
     database,
@@ -114,6 +127,9 @@ export function createAgentModelService(options: {
     outbound: options.outbound,
     ...(options.environment ? { env: options.environment } : {}),
     ...(config.perMinute ? { perMinute: config.perMinute } : {}),
+    ...(options.sharedRateLimit
+      ? { sharedRateLimit: options.sharedRateLimit }
+      : {}),
   });
   const access = createAcpModelAccess({
     tokens,

@@ -1,4 +1,9 @@
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import {
+  NOTIFY_AFTER_NUDGE_MS,
+  NUDGE_AFTER_MS,
+  OVERDUE_AFTER_DUE_MS,
+} from "../../../shared/delivery-timing";
 import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
@@ -21,11 +26,6 @@ import { diffTitle } from "./diff-summary";
 import { clockOf } from "./due-time";
 import { appendTaskEvent } from "./events";
 import type { DeliverableRef } from "./projector";
-import {
-  NOTIFY_AFTER_NUDGE_MS,
-  NUDGE_AFTER_MS,
-  OVERDUE_AFTER_DUE_MS,
-} from "../../../shared/delivery-timing";
 
 /**
  * The delivery checker (spec 2026-11-15-delivery-loop §8): the server's own clock over every followed
@@ -68,15 +68,13 @@ import {
  * start, and a row lock held over that would block the turn's own write to the card. A nudge that
  * finds the thread busy after all gives its claim back.
  *
- * DEPLOYMENT LIMIT: "RUNNING" IS ONE PROCESS'S WORD. The claim and its dedupe hold across replicas; the
- * question "is a turn running on this thread?" ({@link threadRunning}, and the idle-only admission and
- * `attachRun`'s `keepIfRunning` behind a nudge) is answered by this process's runner only, which knows
- * nothing of a turn on another replica. With more than one server replica, a checker that claims a
- * card while its coworker's turn runs on another replica sees the thread idle: it opens a nudge round
- * there too, takes the card's `active_run_ref`, and the other round's `deliver_task` is then refused as
- * no longer the card's round. Until a cross-replica "running" signal exists, the delivery loop is only
- * reliable on a single server replica (the chart's default `server.replicaCount` is 1 for this), as the
- * runner's own thread store and stop button already are.
+ * CROSS-REPLICA RUNNING SIGNAL (路线图 T-15). `PostgresAgentRunner.isRunning`, `onlyOnIdleThread`
+ * admission, and `stop` now consult PostgreSQL `thread_run_liveness` (fresh heartbeats within
+ * `RUN_STALE_MS`, flushed immediately on the turn's first event) and coordinate cross-replica stops
+ * via `LISTEN/NOTIFY` (`xiongbao_run_stop`), so a second replica's checker sees an active turn on
+ * another replica and refuses to start a duplicate nudge round. Live SSE turn replay and paired-device
+ * WebSockets remain replica-local, so multi-replica clusters should still enable Ingress session
+ * affinity (see `docs/deployment/multi-replica-ha.md`).
  *
  * WHOSE FRAME. The pass asks as `platform` which cards are followed and open, across every tenant, and
  * nothing else; each card is then checked, and every line written, in the tenant stamped on its own row.
@@ -84,6 +82,7 @@ import {
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+
 /*
  * The nudge after a due time, the reminder after the nudge, and the overdue grace they add up to live in
  * `shared/delivery-timing.ts`: `tasks/overdue.ts` and the app's board read the same grace.
