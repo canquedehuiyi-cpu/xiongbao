@@ -788,6 +788,29 @@ describe("hard-v2 确定性判分器", () => {
     }
   });
 
+  test("dirty-web-research：用日期或版本写下线时间不算编造月费（审查回归）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-dates");
+    const table = [
+      "| 产品 | 月费（CNY） | 状态 | 备注 |",
+      "| --- | --- | --- | --- |",
+      ...active.map((v) => `| ${v.name} | ${v.monthlyCny} | 200 | — |`),
+      "| LegacyGrid Suite | — | 404 | 自 2025-06-30 起停止服务 |",
+      "| OldVault Classic | — | 410 | 页面返回 410，从 v2 起不再维护 |",
+      "",
+    ];
+    const dated = verdict(table);
+    expect(dated.detail).toBe("");
+    expect(dated.passed).toBe(true);
+    // 带货币单位的「起」仍判编造
+    const forged = verdict([
+      ...table.slice(0, -2),
+      "| OldVault Classic | — | 410 | 旧版 1299 元起 |",
+      "",
+    ]);
+    expect(forged.ok).toBe(false);
+    expect(forged.detail).toContain("oldvault 不得编造月费");
+  });
+
   test("dirty-web-research：月费列里带起、USD、美元、$ 或伪装成状态码的数字判编造（审查回归）", async () => {
     const { active, verdict } = await deadMarkdownHarness("dirty-forged-cell");
     const header = [

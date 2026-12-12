@@ -847,8 +847,10 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       .filter(Boolean)
       .filter((part) => !apiOnly(part));
   // 失效产品的说明里不得出现月费：带货币单位的数字、其他产品的月费，或表格月费列里的数字。
+  // 「起」只跟在货币单位后面才算金额（「1299 元起」）；「2025-06-30 起停止服务」「从 v2 起」是时间和版本。
+  // 月费列里裸写的「1299 起」由下面的 AMOUNT_BODY 判。
   const PRICE_HINT =
-    /[¥￥$]\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币|USD|美元|起)|月费\s*[:：]?\s*[¥￥$]?\s*\d/i;
+    /[¥￥$]\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币|USD|美元)|月费\s*[:：]?\s*[¥￥$]?\s*\d/i;
   // 表头带金额词（「接口报价（CNY）」「API 月费」「月费（来自报价页）」）一律算月费列；
   // 「报价」本身不算金额词，「报价接口」「报价页链接」这类不带金额词、写的是接口状态码或链接的列不算。
   const MONEY_COLUMN = /月费|价格|报价金额|费用|price|monthly|cost|cny|usd|元/i;
