@@ -2182,3 +2182,31 @@ test("extended globs in function bodies and declare-made locals", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第三十九轮）：`declare -f`、`declare -F` 只管函数；带引号的 `"esac"` 是 case 模式。
+ * 名字后面的 `-p` 不是选项，`declare PS1=… -p` 照样赋值。
+ */
+test("function display queries, quoted esac patterns and trailing declare options", () => {
+  for (const shell of [
+    "declare -f PS1",
+    "typeset -F PS1",
+    'case x in "esac"|source|x) echo ok;; esac',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const shell of [
+    'declare PS1="$v" -p',
+    'case x in "esac"|x) "esac";; esac; eval y',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

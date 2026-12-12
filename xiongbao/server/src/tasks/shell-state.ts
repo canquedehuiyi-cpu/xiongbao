@@ -510,8 +510,13 @@ function writtenVariables(name: string, args: Word[]): Word[] {
       return optionTargets(args, "CcdnOsu", "");
     case "declare":
     case "typeset":
-      // `declare -p 名字` 只是打印（Codex 复审 #120）。
-      if (args.some((arg) => /^-\w*p/.test(arg.text))) return [];
+      // `declare -p 名字`、`declare -f 名字`、`declare -F 名字` 只是打印或只管函数（Codex 复审 #120）。只认名字
+      // 前面的选项：`declare PS1=x -p` 照样赋值。选项是算出来的就当会写。
+      for (const arg of args) {
+        if (arg.computed || arg.text === "--" || !/^[-+]./.test(arg.text))
+          break;
+        if (/^-\w*[pfF]/.test(arg.text)) return [];
+      }
       return plain;
     case "local":
     case "export":
@@ -1045,7 +1050,11 @@ function scan(
       else if ("op" in token && token.op === ")") {
         casePattern = false;
         atCommand = true;
-      } else if ("word" in token && token.word.text === "esac") {
+      } else if (
+        "word" in token &&
+        !token.word.quoted &&
+        token.word.text === "esac"
+      ) {
         casePattern = false;
         caseDepth = Math.max(0, caseDepth - 1);
         atCommand = false;
