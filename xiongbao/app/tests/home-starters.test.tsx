@@ -21,7 +21,13 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor, within } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { agentKeys } from "@/lib/agents/queries";
 import type { AgentReadiness } from "@/lib/agents/readiness";
@@ -555,6 +561,96 @@ test("输入框是空的：点示例直接填，不问", async () => {
     ),
   );
   expect(view.queryByRole("dialog")).toBeNull();
+});
+
+/** 记下打开选文件对话框的点击（点的是输入框里那个 `type="file"`）。返回次数的读法。 */
+function countFilePickerOpens() {
+  let opened = 0;
+  const listener = (event: Event) => {
+    const target = event.target as HTMLInputElement | null;
+    if (target?.tagName === "INPUT" && target.type === "file") opened += 1;
+  };
+  document.addEventListener("click", listener, true);
+  return {
+    count: () => opened,
+    stop: () => document.removeEventListener("click", listener, true),
+  };
+}
+
+test("点「整理这份附件」：草稿填好的同时打开选文件，不用换到新建对话（审计 F10）", async () => {
+  serve({ verdicts: ALL_DISPATCHABLE });
+  const { view } = renderHome();
+  const region = await starters(view);
+  const opens = countFilePickerOpens();
+  try {
+    await userEvent.click(region.getByRole("button", { name: /整理这份附件/ }));
+    await waitFor(() =>
+      expect(boxLines(view.getByRole("textbox", { name: "消息" }))[0]).toBe(
+        "员工：@小周",
+      ),
+    );
+    await waitFor(() => expect(opens.count()).toBe(1));
+  } finally {
+    opens.stop();
+  }
+  // 「+」就在输入框上，取消了选择也能再点；草稿不再叫人等对话开始后才附上。
+  expect(view.getByLabelText("添加附件")).toBeTruthy();
+  const box = boxLines(view.getByRole("textbox", { name: "消息" }));
+  expect(box[1]).not.toContain("对话开始后");
+  expect(box[1]).toContain("+");
+  expect(sent.filter((request) => request.method !== "GET")).toEqual([]);
+});
+
+test("先放了附件再点「整理这份附件」：附件留在输入框里，不再弹选文件", async () => {
+  serve({ verdicts: ALL_DISPATCHABLE });
+  const { view } = renderHome();
+  const region = await starters(view);
+  await view.findByLabelText("添加附件");
+  fireEvent.change(
+    view.container.querySelector('input[type="file"]') as HTMLInputElement,
+    {
+      target: {
+        files: [new File(["数字"], "季度报告.txt", { type: "text/plain" })],
+      },
+    },
+  );
+  await view.findByLabelText("移除 季度报告.txt");
+  const opens = countFilePickerOpens();
+  try {
+    await userEvent.click(region.getByRole("button", { name: /整理这份附件/ }));
+    await waitFor(() =>
+      expect(boxLines(view.getByRole("textbox", { name: "消息" }))[0]).toBe(
+        "员工：@小周",
+      ),
+    );
+    await settleReactWork();
+    expect(opens.count()).toBe(0);
+  } finally {
+    opens.stop();
+  }
+  expect(view.getByLabelText("移除 季度报告.txt")).toBeTruthy();
+  expect(view.queryByRole("dialog")).toBeNull();
+});
+
+test("不要附件的示例只填草稿，不打开选文件", async () => {
+  serve({ verdicts: ALL_DISPATCHABLE });
+  const { view } = renderHome();
+  const region = await starters(view);
+  const opens = countFilePickerOpens();
+  try {
+    await userEvent.click(
+      region.getByRole("button", { name: /在工作区生成清单/ }),
+    );
+    await waitFor(() =>
+      expect(boxLines(view.getByRole("textbox", { name: "消息" }))[0]).toBe(
+        "员工：@小周",
+      ),
+    );
+    await settleReactWork();
+    expect(opens.count()).toBe(0);
+  } finally {
+    opens.stop();
+  }
 });
 
 describe("和入门引导", () => {
