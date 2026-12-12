@@ -13,18 +13,7 @@ import {
   ɵSERVER_THREAD_OWNER,
 } from "@copilotkit/runtime/v2";
 import { stampTimingEvent } from "@xiongbao/toolkit/runtime/agents";
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  gt,
-  inArray,
-  ne,
-  notInArray,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import {
   EMPTY,
   filter,
@@ -193,6 +182,8 @@ const enteringRuns = new Map<string, Set<string>>();
  * and dropped once the write has landed or failed. See {@link whenRunPersisted}.
  */
 const persisting = new Map<string, Promise<void>>();
+/** The same writes, by thread then run: what {@link whenThreadPersisted} waits for. */
+const persistingByThread = new Map<string, Map<string, Promise<void>>>();
 
 /** How long {@link whenRunPersisted} waits for a run's last write before it gives up. */
 export const RUN_PERSIST_WAIT_MS = 5_000;
@@ -216,6 +207,29 @@ export async function whenRunPersisted(
   });
   try {
     return await Promise.race([pending.then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Resolves once every run of `threadId` that ended here has its last write in the database (its
+ * `messages_snapshot`, its liveness row `finished`), or once `waitMs` passed. A turn that starts on the
+ * thread after this cannot land its snapshot before the earlier turn's, which carries no version and
+ * would overwrite it.
+ */
+async function whenThreadPersisted(
+  threadId: string,
+  waitMs = RUN_PERSIST_WAIT_MS,
+): Promise<void> {
+  const pending = persistingByThread.get(threadId);
+  if (!pending?.size) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, waitMs);
+  });
+  try {
+    await Promise.race([Promise.all(pending.values()), late]);
   } finally {
     clearTimeout(timer);
   }
@@ -453,17 +467,19 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * 查询 PostgreSQL `thread_run_liveness` 判断该线程是否在同租户的另一副本上活跃运行。
    * 必须在调用方租户帧内执行，依托 PostgreSQL RLS 保证绝不跨租户泄露运行态。
    *
-   * 本进程已经结束、最后一笔写入还在路上的轮次（{@link persisting}）不算：它的存活行要等那笔写入
-   * 落库才改成 finished，在那之前仍是新鲜的 running。不排除它，一轮刚结束的线程会被当成另一副本
-   * 在跑——外部员工排队的轮次在电脑回来时因此被退回队列，白等一次心跳。
+   * 本进程已经结束、最后一笔写入还在路上的轮次，先等那笔写入落库（{@link whenThreadPersisted}，有上限）
+   * 再查：它的存活行要等那笔写入才改成 finished，在那之前仍是新鲜的 running，一轮刚结束的线程会被
+   * 当成另一副本在跑（外部员工排队的轮次在电脑回来时因此被退回队列，白等一次心跳）。是等，不是把它
+   * 排除掉：那笔写入里还有线程的 `messages_snapshot`，放下一轮先跑，它的快照可能先落库，再被这一轮
+   * 晚到的旧快照盖掉。等不到（超时）就照原样查，存活行仍是 running 就答在跑。
    */
   private async isRemotelyRunning(
     threadId: string,
     excludeRunId?: string,
   ): Promise<boolean> {
     if (!isTenantFramed()) return false;
+    await whenThreadPersisted(threadId);
     const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
-    const endedHere = [...persisting.keys()];
     const [row] = await this.database
       .select({ runId: threadRunLiveness.runId })
       .from(threadRunLiveness)
@@ -477,9 +493,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             sql`now() - make_interval(secs => ${staleSecs})`,
           ),
           ...(excludeRunId ? [ne(threadRunLiveness.runId, excludeRunId)] : []),
-          ...(endedHere.length
-            ? [notInArray(threadRunLiveness.runId, endedHere)]
-            : []),
         ),
       )
       .limit(1);
@@ -1326,6 +1339,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       settled = resolve;
     });
     persisting.set(runId, pending);
+    const ofThread = persistingByThread.get(threadId) ?? new Map();
+    ofThread.set(runId, pending);
+    persistingByThread.set(threadId, ofThread);
     setTimeout(() => {
       void this.persist(
         tenant,
@@ -1339,6 +1355,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         // Written or failed: either way nobody is left waiting for it.
         settled();
         if (persisting.get(runId) === pending) persisting.delete(runId);
+        const left = persistingByThread.get(threadId);
+        if (left?.get(runId) === pending) left.delete(runId);
+        if (left?.size === 0) persistingByThread.delete(threadId);
       });
     }, 0);
   }
