@@ -180,6 +180,23 @@ describe("clicking a link that names a version", () => {
     expect(saved).toEqual([]);
   });
 
+  test("a 409 that is not about the version (a person has control) is a failed download, not a change", async () => {
+    downloadAnswer = () =>
+      Response.json(
+        { error: "A person has control.", humanHasControl: true },
+        { status: 409 },
+      );
+    render(<SavedLine href={href} name="交付核验.csv" />);
+    fireEvent.click(ui().getByText("交付核验.csv"));
+
+    await waitFor(() =>
+      expect(ui().getByText(/没能下载这个文件/)).toBeTruthy(),
+    );
+    expect(ui().queryByText(/后来改过/)).toBeNull();
+    expect(ui().queryByRole("link", { name: "下载当前版本" })).toBeNull();
+    expect(saved).toEqual([]);
+  });
+
   test("the file is the same: it is saved under its own name, with no notice", async () => {
     downloadAnswer = () => new Response("编号,结果\n");
     render(<SavedLine href={href} name="交付核验.csv" />);

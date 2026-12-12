@@ -25,10 +25,20 @@ export type VersionedDownloadState =
   | "missing"
   | "failed";
 
-/** 服务器的回答对应哪种情形。 */
-export function versionStateOf(status: number): VersionedDownloadState {
-  if (status === 409) return "changed";
-  if (status === 410) return "missing";
+/**
+ * 服务器的回答对应哪种情形：以回答里的 `version` 为准。别的原因的 409（有人接管着电脑、设备没回音）
+ * 不是「改过」，算没取成。
+ */
+export function versionStateOf(
+  status: number,
+  body?: unknown,
+): VersionedDownloadState {
+  const version =
+    body && typeof body === "object" && "version" in body
+      ? (body as { version?: unknown }).version
+      : undefined;
+  if (status === 409 && version === "changed") return "changed";
+  if (status === 410 && version === "missing") return "missing";
   return "failed";
 }
 
@@ -114,7 +124,8 @@ export function useVersionedDownload(
       try {
         const response = await fetch(href, { credentials: "same-origin" });
         if (!response.ok) {
-          setState(versionStateOf(response.status));
+          const body: unknown = await response.json().catch(() => undefined);
+          setState(versionStateOf(response.status, body));
           return;
         }
         saveBlob(await response.blob(), name);
