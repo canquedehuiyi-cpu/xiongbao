@@ -55,6 +55,7 @@ import {
   type PluginTool,
   pluginsPageQueryOptions,
 } from "@/lib/plugins/queries";
+import { toolCopy } from "@/lib/plugins/builtin-tool-copy";
 import { cn } from "@/lib/utils";
 
 /**
@@ -180,7 +181,18 @@ function useTrackedGrant() {
 const SKILL_SEARCH_FROM = 8;
 
 /** A skill this coworker holds, as `/api/plugins/for/:agentId` names it. */
-type HeldSkill = { slug: string; title: string; summary: string };
+type HeldSkill = {
+  slug: string;
+  title: string;
+  summary: string;
+  instructions?: string;
+};
+
+/** Two skills that say exactly the same thing: same name, same sentence, same instructions. */
+const sameSkill = (a: HeldSkill, b: HeldSkill) =>
+  a.title === b.title &&
+  a.summary === b.summary &&
+  (a.instructions ?? "") === (b.instructions ?? "");
 
 /**
  * The skills that can be put on this coworker, with a box for each.
@@ -217,14 +229,26 @@ export function SkillsZone({
     (skill) => skill.ownerUserId === null,
   );
   const known = new Set(deployment.map((skill) => skill.slug));
-  const catalogue = [
-    ...held.filter((skill) => !mineSlugs.has(skill.slug)),
-    ...deployment.filter((skill) => !installed.has(skill.slug)),
-  ].map((skill) =>
-    known.has(skill.slug)
-      ? (deployment.find((entry) => entry.slug === skill.slug) ?? skill)
-      : skill,
-  );
+  const heldHere = held
+    .filter((skill) => !mineSlugs.has(skill.slug))
+    .map((skill) =>
+      known.has(skill.slug)
+        ? (deployment.find((entry) => entry.slug === skill.slug) ?? skill)
+        : skill,
+    );
+  /*
+   * 一个包可能把同一份技能从几个来源各移植一份：slug 不同，内容逐字相同（熊宝包的 `fullstack-dev` 与
+   * `frontend-developer--fullstack-dev`）。没装上的逐字副本只列一份，装哪份都一样；装着的永远列出，
+   * 好让人取消勾选。
+   */
+  const offered: HeldSkill[] = [];
+  for (const skill of deployment) {
+    if (installed.has(skill.slug)) continue;
+    if ([...heldHere, ...offered].some((shown) => sameSkill(shown, skill)))
+      continue;
+    offered.push(skill);
+  }
+  const catalogue = [...heldHere, ...offered];
   const busy = (slug: string) => busyRef("skill", slug);
   const toggle = (slug: string, checked: boolean) =>
     setGrant.mutate({ agentId, granted: checked, kind: "skill", ref: slug });
@@ -326,6 +350,14 @@ function CatalogueSkills({
         ),
       )
     : skills;
+  /*
+   * 同名不同内容的技能（熊宝包里三份 `dev-expert` 来自三个来源）在标题旁写出各自的 `/slug`：人靠它分清，
+   * 也照它在对话里调用。
+   */
+  const titleCounts = new Map<string, number>();
+  for (const skill of skills)
+    titleCounts.set(skill.title, (titleCounts.get(skill.title) ?? 0) + 1);
+  const shared = (skill: HeldSkill) => (titleCounts.get(skill.title) ?? 0) > 1;
   return (
     <div className="mt-[16px]">
       <h3 className="font-semibold text-[13px] text-foreground/90">目录技能</h3>
@@ -350,13 +382,20 @@ function CatalogueSkills({
           {shown.map((skill) => (
             <Item key={skill.slug} size="sm">
               <ItemContent>
-                <ItemTitle>{skill.title}</ItemTitle>
+                <ItemTitle>
+                  {skill.title}
+                  {shared(skill) ? (
+                    <span className="ms-2 font-mono font-normal text-[11.5px] text-muted-foreground">
+                      /{skill.slug}
+                    </span>
+                  ) : null}
+                </ItemTitle>
                 <ItemDescription>{skill.summary}</ItemDescription>
               </ItemContent>
               <ItemActions>
                 <div className="flex items-center gap-[7px] text-[12.5px] text-muted-foreground">
                   <Checkbox
-                    aria-label={`安装目录技能 ${skill.title}`}
+                    aria-label={`安装目录技能 ${skill.title}${shared(skill) ? `（/${skill.slug}）` : ""}`}
                     checked={installed.has(skill.slug)}
                     disabled={!canManage || busy(skill.slug)}
                     onCheckedChange={(checked) => {
@@ -592,14 +631,18 @@ export function ConnectorZone({ agentId }: { agentId: string }) {
         <ProfileEmpty>什么都没授予，所以它只能对话。</ProfileEmpty>
       ) : (
         <ProfilePanel>
-          {tools.map((tool) => (
-            <Item key={tool.ref} size="sm">
-              <ItemContent>
-                <ItemTitle>{tool.toolName}</ItemTitle>
-                <ItemDescription>{tool.description}</ItemDescription>
-              </ItemContent>
-            </Item>
-          ))}
+          {tools.map((tool) => {
+            // 自带工具画人读的名字和说明，不画给模型的（反重力审计 P1-5）。
+            const copy = toolCopy(tool);
+            return (
+              <Item key={tool.ref} size="sm">
+                <ItemContent>
+                  <ItemTitle>{copy.title}</ItemTitle>
+                  <ItemDescription>{copy.description}</ItemDescription>
+                </ItemContent>
+              </Item>
+            );
+          })}
         </ProfilePanel>
       )}
     </ProfileSection>
