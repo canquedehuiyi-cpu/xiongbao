@@ -416,3 +416,25 @@ test("another workspace's template, or no template at all, is a 404 to edit or d
   );
   expect(row?.name).toBe("别人的流程");
 });
+
+test("refusals about the crew point to where crews are kept: 通讯录 › 我的群组 (反重力审计 P1-5)", async () => {
+  const notACrew = await post("/templates", {
+    groupId: "not-a-crew",
+    name: "没选群组",
+    steps: STEPS,
+  });
+  expect(notACrew.status).toBe(400);
+  const notACrewError = (await notACrew.json()).error as string;
+  expect(notACrewError).toContain("通讯录 › 我的群组");
+  expect(notACrewError).not.toContain("员工管理");
+
+  const emptyCrew = await post("/templates", {
+    groupId: randomUUID(),
+    name: "空群组",
+    steps: STEPS,
+  });
+  expect(emptyCrew.status).toBe(400);
+  const emptyCrewError = (await emptyCrew.json()).error as string;
+  expect(emptyCrewError).toContain("通讯录 › 我的群组");
+  expect(emptyCrewError).not.toContain("员工管理");
+});

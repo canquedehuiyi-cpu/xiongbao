@@ -480,7 +480,8 @@ function MemberStack({
 /**
  * 群组: one section. First the chats with two or more employees (every loaded one, drawn and menued
  * as in 会话; a chat that is a crew I made wears the crew's portrait), then the crews I made that
- * have no chat yet, by name, each saying what it lacks. A crew is managed in 员工 › 群组.
+ * have no chat yet, by name, each saying what it lacks. A crew is managed on 人才市场's 群组 tab
+ * (`/bots?tab=groups`; 通讯录 › 我的群组 in the 熊宝 skin).
  *
  * 「新建群组」 opens the page that makes a crew and its chat in one go.
  *
@@ -583,7 +584,7 @@ export function GroupList({
               const status = crewStatus(group);
               return (
                 <li className="flex" key={group.id}>
-                  {/* No chat yet to open; 员工 › 群组 is where the crew is fixed or started. */}
+                  {/* No chat yet to open; 人才市场 › 群组 is where the crew is fixed or started. */}
                   <Link
                     activeProps={{}}
                     className={rowClassName}

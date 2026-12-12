@@ -293,3 +293,30 @@ test("arriving with ?run= opens that run, without pressing anything", async () =
   expect(calls.some((entry) => entry.path.endsWith("/runs/run-9"))).toBe(true);
   expect(writes()).toEqual([]);
 });
+
+/*
+ * 反重力审计 P1-5：群组在侧栏「通讯录 › 我的群组」（`/bots?tab=groups`，人才市场页的「群组」页签），
+ * 早就没有「员工 › 群组」这个入口了。空状态得指向真实的地方。
+ */
+test("with no crew yet, the empty state points at 通讯录 › 我的群组", async () => {
+  serve();
+  const queryClient = seed();
+  queryClient.setQueryData(wakerGroupKeys.list(), []);
+  const view = draw(queryClient);
+  const empty = await view.findByText("还没有群组");
+  const card = empty.parentElement?.parentElement ?? empty;
+  expect(card.textContent).toContain("「通讯录 › 我的群组」");
+  expect(view.container.textContent).not.toContain("员工 › 群组");
+});
+
+test("a crew with nobody in it says where members are added", async () => {
+  serve();
+  const queryClient = seed();
+  queryClient.setQueryData(wakerGroupKeys.list(), [{ ...crew, members: [] }]);
+  queryClient.setQueryData(pipelineKeys.templates("crew-1"), []);
+  const view = draw(queryClient);
+  const line = await view.findByText(/这个群组里还没有员工/);
+  expect(line.textContent).toContain("「通讯录 › 我的群组」");
+  expect(line.textContent).toContain("管理成员");
+  expect(view.container.textContent).not.toContain("员工 › 群组");
+});

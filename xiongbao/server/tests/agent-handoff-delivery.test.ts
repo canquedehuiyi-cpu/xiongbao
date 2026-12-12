@@ -5,6 +5,7 @@ import { Observable } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
 import type { HandoffWork } from "../src/agents/handoff-runner";
 import { serverTurnAdmission } from "../src/agents/turn-admission";
+import { ModelNotConnectedError } from "../src/models/model-not-connected";
 import { runAsTenant } from "../src/tenant/context";
 
 /**
@@ -65,6 +66,7 @@ function delivery(
     history?: readonly unknown[];
     deadlineMs?: number;
     busyWaitMs?: number;
+    extra?: Partial<Parameters<typeof createHandoffDelivery>[0]>;
   } = {},
 ) {
   const requests: Array<{
@@ -88,6 +90,7 @@ function delivery(
       ...(options.busyWaitMs === undefined
         ? {}
         : { busyWaitMs: options.busyWaitMs }),
+      ...(options.extra ?? {}),
       agentFor: async (input) => {
         builtFor.push(input);
         return agent;
@@ -1202,5 +1205,83 @@ describe("a hop to a Bot that is paused while it works", () => {
     } finally {
       resetBotLifecycleForTests();
     }
+  });
+});
+
+describe("F03 审查后修复：没有模型可调的转交", () => {
+  test("预检拒绝时不问额度、不开卡、不拿锁、不跑，原样抛出中文的 ModelNotConnectedError", async () => {
+    const asked: string[] = [];
+    const opened: unknown[] = [];
+    const checked: string[] = [];
+    const {
+      delivery: deliver,
+      requests,
+      lockCalls,
+      builtFor,
+    } = delivery(FINISHED, stubAgent(), true, {
+      extra: {
+        modelNotConnected: async (agentId: string) => {
+          checked.push(agentId);
+          return new ModelNotConnectedError();
+        },
+        quota: {
+          assertCapacity: async (tenantId: string) => {
+            asked.push(tenantId);
+          },
+        } as never,
+        board: {
+          opened: async (card: unknown) => {
+            opened.push(card);
+            return { taskId: "t" };
+          },
+        } as never,
+      },
+    });
+
+    const outcome = await runAsTenant(WORK.actorId, () =>
+      deliver
+        .deliver({
+          work: WORK,
+          message: "assistant has asked you to help",
+          shown: "Assistant asked Researcher for this on your behalf: find it",
+          assertion: "signed",
+        })
+        .then(
+          () => null,
+          (error: unknown) => error,
+        ),
+    );
+
+    expect(outcome).toBeInstanceOf(ModelNotConnectedError);
+    expect(checked).toEqual([WORK.toBotId]);
+    expect(asked).toEqual([]);
+    expect(opened).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(lockCalls).toEqual([]);
+    expect(builtFor).toEqual([]);
+  });
+
+  test("回家的答话不跑模型，不做预检", async () => {
+    const checked: string[] = [];
+    const { delivery: deliver, requests } = delivery(FINISHED, null, true, {
+      extra: {
+        modelNotConnected: async (agentId: string) => {
+          checked.push(agentId);
+          return new ModelNotConnectedError();
+        },
+      },
+    });
+
+    await runAsTenant(WORK.actorId, () =>
+      deliver.deliver({
+        work: { ...WORK, answerIn: "thread-1", answer: "窗口是凌晨两点" },
+        message: "relay",
+        shown: undefined,
+        assertion: "signed",
+      }),
+    );
+
+    expect(checked).toEqual([]);
+    expect(requests).toHaveLength(1);
   });
 });

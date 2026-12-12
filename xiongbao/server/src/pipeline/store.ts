@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import {
+  WAKERFLOW_MAX_NESTING,
+  WAKERFLOW_MAX_STEPS,
+} from "../../../shared/wakerflows";
 import type { Database } from "../db/client";
 import {
   groupTaskRuns,
@@ -13,10 +17,6 @@ import {
   type PipelineStepStateRow,
   stepIsSettled,
 } from "../db/schema/pipeline";
-import {
-  WAKERFLOW_MAX_NESTING,
-  WAKERFLOW_MAX_STEPS,
-} from "../../../shared/wakerflows";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
@@ -763,7 +763,7 @@ export function createPipelineStore(options: {
     }
     if (!isUuid(input.groupId)) {
       throw new PipelineValidationError(
-        "流程要写给一个群组，得先从「员工管理 › 群组」里挑一个。",
+        "流程要写给一个群组，得先从「通讯录 › 我的群组」里挑一个。",
       );
     }
     const [flowOwned] = await runAsTenant(input.tenantId, async () =>
@@ -792,7 +792,7 @@ export function createPipelineStore(options: {
     );
     if (roster.length === 0) {
       throw new PipelineValidationError(
-        "这个群组里还没有员工。先到「员工管理 › 群组」把人加进去，再来排流程。",
+        "这个群组里还没有员工。先到「通讯录 › 我的群组」把人加进去，再来排流程。",
       );
     }
     if (

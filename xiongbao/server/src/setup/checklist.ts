@@ -141,8 +141,16 @@ const BROKER = {
   arcade: { key: "ARCADE_API_KEY" },
 } as const;
 
+/*
+ * 每一行的字都是界面上的字：部署设置把它们原样画在中文界面里（反重力审计 P1-5），所以写成中文。
+ * 专有名词（OpenAI、Slack、Microsoft Teams）和模型名照原样；管理员要设置的变量名只放在修法的 `names` 里。
+ */
+
 /** What a member is told about a dependency that is set up and was never checked. */
-const MEMBER_NOT_CHECKED = "It's set up but hasn't been checked yet.";
+const MEMBER_NOT_CHECKED = "已经设置，但还没检查过。";
+
+/** What a member is told about a gap: their admin sees to it. */
+const MEMBER_GAP = "由管理员设置。";
 
 /** The rows for one reader. Pure, so every branch can be pinned without a server. */
 export function setupRows(
@@ -190,20 +198,20 @@ export function setupRows(
           ? row.gapDetail
           : row.status === "not_checked"
             ? MEMBER_NOT_CHECKED
-            : "Your admin sets this up.",
+            : MEMBER_GAP,
     fix: row.status === "ready" || !admin ? null : row.fix,
   });
 
   const rows = [
     deployment({
       id: "model",
-      title: "AI model",
+      title: "模型",
       required: true,
       ...modelRow(facts.model, product, personal),
     }),
     deployment({
       id: "computer",
-      title: "Bot computer",
+      title: "员工的电脑",
       required: false,
       ...computerRow(
         facts.computer
@@ -214,15 +222,15 @@ export function setupRows(
     }),
     deployment({
       id: "apps",
-      title: "More apps",
+      title: "更多应用",
       required: false,
       status: facts.apps.configured ? "ready" : "needs_setup",
       readyDetail: personal
-        ? `You can connect more apps than the ones ${product} comes with.`
-        : "People can connect more apps than the ones an admin adds.",
+        ? `除了${product}自带的应用，你还能连接更多应用。`
+        : "除了管理员添加的应用，大家还能连接更多应用。",
       gapDetail: personal
-        ? `Without it, you can connect only the apps ${product} comes with.`
-        : "Without it, people can connect only the apps an admin adds.",
+        ? `没有它，你只能连接${product}自带的应用。`
+        : "没有它，大家只能连接管理员添加的应用。",
       fix: {
         kind: "env",
         names: [BROKER[facts.apps.provider ?? "composio"].key],
@@ -231,11 +239,11 @@ export function setupRows(
     }),
     deployment({
       id: "chat",
-      title: "Slack and Teams",
+      title: "Slack 和 Teams",
       required: false,
       status: facts.chat ? "ready" : "needs_setup",
-      readyDetail: `People can talk to ${product} in Slack and Microsoft Teams.`,
-      gapDetail: `Without it, people can talk to ${product} only here.`,
+      readyDetail: `大家可以在 Slack 和 Microsoft Teams 里和${product}对话。`,
+      gapDetail: `没有它，大家只能在这里和${product}对话。`,
       fix: {
         kind: "env",
         names: ["OPENTAG_SHARED_SECRET", "OPENTAG_URL"],
@@ -261,28 +269,28 @@ export function setupRows(
  * is the page where computers show up, because the variables are already set.
  */
 function computerRow(status: SetupStatus, personal: boolean) {
-  const readyDetail = "Bots can browse the web and work with files.";
+  const readyDetail = "员工可以上网浏览，也能处理文件。";
   if (status === "not_checked")
     return {
       status,
       readyDetail,
-      gapDetail: "It's set up. A computer starts when a Bot first needs one.",
+      gapDetail: "已经设置好了。员工第一次需要电脑时才会启动一台。",
       fix: personal
         ? {
             kind: "page" as const,
-            label: "Computer",
+            label: "电脑与设备",
             path: "/settings/computer",
           }
         : {
             kind: "page" as const,
-            label: "Computers",
+            label: "电脑与设备",
             path: "/admin/computers",
           },
     };
   return {
     status,
     readyDetail,
-    gapDetail: "Without it, Bots can't browse the web or work with files.",
+    gapDetail: "没有它，员工没法上网浏览，也没法处理文件。",
     fix: {
       kind: "env" as const,
       names: ["AGENT_COMPUTER_URL", "COMPUTER_TOKEN"],
@@ -303,15 +311,15 @@ function modelRow(
     names: [KEY_NAME[model.provider]],
     docsUrl: supportUrl(),
     page: personal
-      ? { label: "Keys", path: "/settings/credentials" }
-      : { label: "Credentials", path: "/admin/credentials" },
+      ? { label: "密钥页", path: "/settings/credentials" }
+      : { label: "密钥页", path: "/admin/credentials" },
   };
-  const readyDetail = `Lets ${product} answer you.`;
+  const readyDetail = `${product}用它回答你。`;
   if (model.source === null)
     return {
       status: "needs_setup" as const,
       readyDetail,
-      gapDetail: `Without a model key, ${product} can't answer.`,
+      gapDetail: `没有模型密钥，${product}没法回答。`,
       fix,
     };
   // A subscription plan answers without a key of ours, so there is no key to ask about.
@@ -324,28 +332,28 @@ function modelRow(
       return {
         status: "needs_setup" as const,
         readyDetail,
-        gapDetail: `${provider} refused the model key, so ${product} can't answer.`,
+        gapDetail: `${provider} 拒绝了这个模型密钥，${product}没法回答。`,
         fix,
       };
     case "refused_model":
       return {
         status: "needs_setup" as const,
         readyDetail,
-        gapDetail: `The model key can't use ${model.model}, so ${product} can't answer.`,
+        gapDetail: `这个模型密钥用不了 ${model.model}，${product}没法回答。`,
         fix,
       };
     case "cannot_check":
       return {
         status: "not_checked" as const,
         readyDetail,
-        gapDetail: `The key is set. ${product} can't check a custom endpoint.`,
+        gapDetail: `密钥已设置。${product}没法检查自定义的接口地址。`,
         fix: null,
       };
     case "not_checked":
       return {
         status: "not_checked" as const,
         readyDetail,
-        gapDetail: `The key is set but hasn't been checked. Check again to ask ${provider}.`,
+        gapDetail: `密钥已设置，但还没检查过。点「再检查一遍」去问 ${provider}。`,
         fix: null,
       };
   }

@@ -138,6 +138,9 @@ export function useStarterPlan(
     : { kind: "none" };
 }
 
+/** 点一张示例交给首页的：填进输入框的草稿，和这张示例要不要附件（`Starter.attach`）。 */
+export type StarterPick = { draft: Segment[]; attach: boolean };
+
 /**
  * 首页起点（settings consolidation §5.7.1、T03）：「开始新对话」下面的示例，只画当前走得通的。点一张只把草稿
  * 交给 `onPick` 填进输入框，不发送；输入框里已经有字时先问要不要替换。没有可派发的员工时只画一行（`NoBot`）。
@@ -152,7 +155,7 @@ export function StarterPrompts({
   /** 输入框里此刻有没有字（有字时填草稿会把它们换掉）；点示例时才问。 */
   replaces: () => boolean;
   disabled?: boolean;
-  onPick: (draft: Segment[]) => void;
+  onPick: (pick: StarterPick) => void;
 }) {
   if (plan.kind === "none") return null;
   return (
@@ -218,13 +221,13 @@ function Starters({
   starters: { starter: Starter; bot: Recipient }[];
   replaces: () => boolean;
   disabled: boolean;
-  onPick: (draft: Segment[]) => void;
+  onPick: (pick: StarterPick) => void;
 }) {
   // 等人确认替换的那张草稿；选「保留」或关掉对话框就丢掉它，输入框不动。
-  const [asking, setAsking] = useState<Segment[] | null>(null);
-  const pick = (draft: Segment[]) => {
-    if (replaces()) setAsking(draft);
-    else onPick(draft);
+  const [asking, setAsking] = useState<StarterPick | null>(null);
+  const pick = (picked: StarterPick) => {
+    if (replaces()) setAsking(picked);
+    else onPick(picked);
   };
   return (
     <section aria-label="示例">
@@ -237,7 +240,12 @@ function Starters({
             <button
               className="flex h-full w-full flex-col items-start gap-0.5 rounded-[12px] border border-border bg-card px-3 py-2.5 text-left outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:opacity-50"
               disabled={disabled}
-              onClick={() => pick(starterSegments(starter, bot))}
+              onClick={() =>
+                pick({
+                  draft: starterSegments(starter, bot),
+                  attach: starter.attach === true,
+                })
+              }
               type="button"
             >
               <span

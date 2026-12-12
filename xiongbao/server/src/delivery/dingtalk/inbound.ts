@@ -123,6 +123,11 @@ export function createDingTalkInbound(deps: DingTalkInboundDeps) {
       if (!parsed) return { handled: false };
       return engine.handleMessage(parsed, signal);
     },
+    /** 后台处理失败时回告发消息的人（见 `delivery/inbound-tasks.ts`）。 */
+    async notifyMessageFailure(payload: Record<string, unknown>) {
+      const parsed = parseDingTalkMessagePayload(payload);
+      if (parsed) await engine.notifyMessageFailure(parsed);
+    },
     async handleCardAction(
       payload: Record<string, unknown>,
     ): Promise<DingTalkCardCallbackResponse> {

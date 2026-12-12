@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
+import type { ComponentProps } from "react";
 import { z } from "zod";
 import { ToolLine } from "@/components/channels/tool-line";
+import { useVersionedDownload } from "@/components/channels/versioned-download";
 import { ComputerView } from "@/components/computer/computer-view";
 import { HelpRequestCard } from "@/components/computer/help-request-card";
 import {
@@ -10,11 +12,7 @@ import {
 } from "@/components/computer/terminal-block";
 import { client, tryClient } from "@/lib/client";
 import { noteBrowsed, outputOf, readOutcome } from "@/lib/computers/activity";
-import {
-  artifactDownloadHref,
-  artifactPathOf,
-  isWorkspaceScope,
-} from "@/lib/computers/artifact";
+import { isWorkspaceScope, savedFileHref } from "@/lib/computers/artifact";
 import { callComputer, type ToolOutcome } from "@/lib/computers/call";
 import { type ControlState, readControl } from "@/lib/computers/control";
 import {
@@ -155,6 +153,7 @@ function ActionLine({
   attempted,
   detail,
   link,
+  onLinkClick,
   running,
   refused,
   failed,
@@ -168,6 +167,8 @@ function ActionLine({
   detail?: string;
   /** `detail` 那个文件可以下载时给它的地址，见 `ToolLine` 的同名属性。 */
   link?: string;
+  /** 点 `link` 时先交给它，见 `ToolLine` 的同名属性。 */
+  onLinkClick?: ComponentProps<typeof ToolLine>["onLinkClick"];
   running?: boolean;
   /** A policy or a boundary said no. Final: nothing the Bot does differently will help. */
   refused?: boolean;
@@ -190,6 +191,7 @@ function ActionLine({
       label={label}
       link={link}
       notYet={notYet}
+      onLinkClick={onLinkClick}
       refused={refused}
       running={running}
     />
@@ -1227,35 +1229,45 @@ function FileSavedLine({
     outcome.refused !== true &&
     outcome.doneByPerson !== true &&
     onWorkspace
-      ? artifactDownloadHref(
+      ? savedFileHref(
           botId,
-          artifactPathOf((outcome as { path?: unknown }).path, args?.path),
+          outcome as { path?: unknown; sha256?: unknown },
+          args?.path,
         )
       : undefined;
+  // 写入报了这一版的摘要时，链接指明这一版：文件后来被改过，点开时如实说，不悄悄给新的一版（审计 F05）。
+  const fileName =
+    (typeof args?.path === "string" ? args.path : "").split(/[/\\]/).pop() ||
+    "download";
+  const versioned = useVersionedDownload(savedFile, fileName);
   return (
-    <ActionLine
-      running={status !== "complete"}
-      // The words the approval card and Activity use for the same action.
-      label={args?.append === true ? "追加到文件" : "保存了文件"}
-      attempted={args?.append === true ? "追加到文件" : "保存文件"}
-      // Show the path, never file contents.
-      detail={
-        outcome.refused === true
-          ? refusedDetail(
-              typeof args?.path === "string" ? args.path : undefined,
-              outcome,
-            )
-          : typeof args?.path === "string"
-            ? args.path
-            : undefined
-      }
-      link={savedFile}
-      declined={outcome.declined === true}
-      refused={outcome.refused === true}
-      failed={didNotWork(outcome)}
-      notYet={stillStarting(outcome)}
-      byYou={byPerson(outcome)}
-    />
+    <>
+      <ActionLine
+        running={status !== "complete"}
+        // The words the approval card and Activity use for the same action.
+        label={args?.append === true ? "追加到文件" : "保存了文件"}
+        attempted={args?.append === true ? "追加到文件" : "保存文件"}
+        // Show the path, never file contents.
+        detail={
+          outcome.refused === true
+            ? refusedDetail(
+                typeof args?.path === "string" ? args.path : undefined,
+                outcome,
+              )
+            : typeof args?.path === "string"
+              ? args.path
+              : undefined
+        }
+        link={savedFile}
+        onLinkClick={versioned.onClick}
+        declined={outcome.declined === true}
+        refused={outcome.refused === true}
+        failed={didNotWork(outcome)}
+        notYet={stillStarting(outcome)}
+        byYou={byPerson(outcome)}
+      />
+      {versioned.notice}
+    </>
   );
 }
 

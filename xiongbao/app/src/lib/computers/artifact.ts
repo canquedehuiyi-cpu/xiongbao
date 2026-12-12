@@ -1,4 +1,8 @@
 import type { Message } from "@ag-ui/core";
+import {
+  FILE_VERSION_PARAM,
+  isFileVersion,
+} from "../../../../shared/file-version";
 import { readOutcome } from "./activity";
 
 /*
@@ -120,6 +124,50 @@ export function artifactHref(input: {
   scope?: { channel: string; run: string } | { task: string };
 }): string | undefined {
   return scopedFileHref("download", input);
+}
+
+/**
+ * 一个文件地址，指明它要的是哪一版（`shared/file-version.ts`）。版本不是 64 位十六进制就原样返回，
+ * 那就是当前版本的地址。
+ *
+ * 版本参数放在最后：范围参数（`channel`、`run`、`task`）照旧在前，路由按名字读，不看顺序。
+ */
+export function withFileVersion(
+  href: string | undefined,
+  version: unknown,
+): string | undefined {
+  if (href === undefined) return undefined;
+  if (!isFileVersion(version)) return href;
+  return `${href}&${FILE_VERSION_PARAM}=${version}`;
+}
+
+/** 去掉版本的同一个地址：「下载当前版本」。没有版本的地址原样返回。 */
+export function withoutFileVersion(href: string): string {
+  const cut = href.indexOf(`&${FILE_VERSION_PARAM}=`);
+  if (cut < 0) return href;
+  const rest = href.indexOf("&", cut + 1);
+  return rest < 0 ? href.slice(0, cut) : href.slice(0, cut) + href.slice(rest);
+}
+
+/** 地址是否指明了版本。 */
+export function hasFileVersion(href: string): boolean {
+  return withoutFileVersion(href) !== href;
+}
+
+/**
+ * 「保存了文件」那一行的下载地址：路径以电脑回来的为准（{@link artifactPathOf}），写入报了这一版的
+ * 摘要（整份写入才有）就带上它。旧消息里的这一行点开时，文件若已被改过，服务器如实说出来，
+ * 不会悄悄给出新的一版（审计 F05）。追加不报版本，链接是当前版本，和以前一样。
+ */
+export function savedFileHref(
+  botId: string | undefined | null,
+  outcome: { path?: unknown; sha256?: unknown },
+  argumentPath: unknown,
+): string | undefined {
+  return withFileVersion(
+    artifactDownloadHref(botId, artifactPathOf(outcome.path, argumentPath)),
+    outcome.sha256,
+  );
 }
 
 /**

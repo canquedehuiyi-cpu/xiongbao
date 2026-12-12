@@ -116,6 +116,8 @@ export async function startHandoffDelivery(deps: {
   channelStore: ChannelStore;
   board?: TaskProjector;
   quota?: QuotaService;
+  /** F03：员工有没有模型可调，见 `createHandoffDelivery` 的同名选项。 */
+  modelNotConnected?: (agentId: string) => Promise<Error | null>;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -147,6 +149,10 @@ export async function startHandoffDelivery(deps: {
       ...(deps.board ? { board: deps.board } : {}),
       // ...and board work the plan pays for, asked here because the hop's card is the hop's charge.
       ...(deps.quota ? { quota: deps.quota } : {}),
+      // F03：没有模型可调的一跳，在问额度、开卡之前就停下。
+      ...(deps.modelNotConnected
+        ? { modelNotConnected: deps.modelNotConnected }
+        : {}),
       /*
        * Built as the person, WITH THEIR ROLE. The desk resolved it to decide the hop was allowed; a
        * delivery that then rebuilt them as an ordinary user could not find the Bot the desk had just
