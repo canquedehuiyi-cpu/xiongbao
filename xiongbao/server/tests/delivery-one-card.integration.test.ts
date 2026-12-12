@@ -1370,6 +1370,248 @@ test("reviewing a tracked awaiting_review card logs reviewed", async () => {
 });
 
 /**
+ * 审计 F04：普通单聊（没人跟进的卡）里一轮停下来等审批，人点了「允许一次」或「拒绝」，审批续跑的那一轮
+ * 是同一件活的后半段：挂在原来那张卡上，不再开第二张卡、不再扣第二次本月任务；拒绝了，那张卡如实结束，
+ * 不说「待查收」。续跑和审批续跑循环（`approvals/resume-sweep.ts`）一样，经服务端的 `createTurnRunner`
+ * 带着原来那一轮的快照进真的 runner。
+ */
+describe("an approval in a plain chat turn", () => {
+  /** 一轮普通单聊：要写文件，审批开在这一轮的 run id 上，这一轮随后结束（等人决定）。 */
+  async function parkedChat(label: string) {
+    const tenantId = await tenant(label);
+    const agentId = `agent-${suite}-${label}`;
+    const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+    let approvalId = "";
+    const runId = await turn({
+      tenantId,
+      agentId,
+      threadId,
+      ask: `保存${label}.txt，等待批准`,
+      events: reply("需要你批准写文件。"),
+      during: async (round) => {
+        approvalId = (
+          await openApproval(tenantId, agentId, threadId, round, label)
+        ).id;
+      },
+    });
+    return { tenantId, agentId, threadId, runId, approvalId };
+  }
+
+  /** 审批续跑循环做的那一次续跑：原来那一轮的快照，加上这次决定的结果。返回续跑自己的 run id。 */
+  async function carriedOn(input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    parkedRun: string;
+    label: string;
+    result: string;
+    says: string;
+  }): Promise<string> {
+    let continuationRun = "";
+    class ContinuingAgent extends AbstractAgent {
+      override async runAgent(
+        parameters?: RunAgentParameters,
+        subscriber?: AgentSubscriber,
+      ): Promise<RunAgentResult> {
+        const run = parameters as RunAgentInput;
+        continuationRun = run.runId;
+        const messageId = `reply-${run.runId}`;
+        const emit = (event: BaseEvent) =>
+          subscriber?.onEvent?.({ event } as Parameters<
+            NonNullable<AgentSubscriber["onEvent"]>
+          >[0]);
+        emit({
+          type: EventType.RUN_STARTED,
+          threadId: run.threadId,
+          runId: run.runId,
+        });
+        emit({
+          type: EventType.TEXT_MESSAGE_START,
+          messageId,
+          role: "assistant",
+        });
+        emit({
+          type: EventType.TEXT_MESSAGE_CONTENT,
+          messageId,
+          delta: input.says,
+        });
+        emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+        emit({
+          type: EventType.RUN_FINISHED,
+          threadId: run.threadId,
+          runId: run.runId,
+        });
+        this.messages = [
+          ...this.messages,
+          { id: messageId, role: "assistant", content: input.says },
+        ] as typeof this.messages;
+        return { result: undefined, newMessages: [] };
+      }
+      run() {
+        return EMPTY;
+      }
+    }
+    const continuationRunner = createTurnRunner({
+      admission: async ({ signal }) => signal ?? new AbortController().signal,
+      intelligence: {
+        getOrCreateThread: async (params: { threadId: string }) => ({
+          thread: { id: params.threadId },
+          created: false,
+        }),
+        getThreadMessages: async () => ({ messages: [] }),
+        ɵacquireThreadLock: async (params: {
+          threadId: string;
+          runId: string;
+        }) => ({
+          threadId: params.threadId,
+          runId: params.runId,
+          joinToken: "test",
+        }),
+        ɵrenewThreadLock: async () => ({ ttlSeconds: 20 }),
+        ɵcleanupThreadLock: async () => undefined,
+      } as never,
+      runner: new PostgresAgentRunner(database, projector, quota) as never,
+      buildAgentFor: async () =>
+        new ContinuingAgent({ agentId: input.agentId }),
+    });
+    await runAsTenant(input.tenantId, () =>
+      continuationRunner({
+        ownerUserId: input.tenantId,
+        routineId: "approval",
+        agentId: input.agentId,
+        threadId: input.threadId,
+        instruction: "",
+        continuation: {
+          snapshot: {
+            runId: input.parkedRun,
+            threadId: input.threadId,
+            toolCallId: `call-${input.label}-${suite}`,
+            toolName: "computer_write_file",
+            args: { path: `${input.label}.txt`, contents: "saved" },
+            messages: [],
+            state: {},
+            context: [],
+            forwardedProps: {},
+          },
+          result: { content: input.result },
+          messageId: `resume-${randomUUID()}`,
+        },
+      }),
+    );
+    return continuationRun;
+  }
+
+  /** 这位员工名下的卡，等它们不再变化再读（看板写入是发出去不等的）。 */
+  const settledCards = async (tenantId: string, agentId: string) => {
+    let previous = "";
+    let rows = await cardsOf(tenantId, eq(tasks.executorAgentId, agentId));
+    for (let stable = 0, attempt = 0; stable < 3 && attempt < 60; attempt++) {
+      await settle(25);
+      rows = await cardsOf(tenantId, eq(tasks.executorAgentId, agentId));
+      const now = JSON.stringify(
+        rows.map((row) => [row.id, row.status, row.pendingApprovalId]),
+      );
+      stable = now === previous ? stable + 1 : 0;
+      previous = now;
+    }
+    return rows;
+  };
+
+  test("allowed once, the carried-on turn finishes the same card and the month counts one task", async () => {
+    const parked = await parkedChat("allow-once");
+    const { tenantId, agentId } = parked;
+    // 这一轮结束了，卡还在等人：「需要操作」，挂着这条审批。
+    let rows = await settledCards(tenantId, agentId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.runRef).toBe(parked.runId);
+    expect(rows[0]?.status).toBe("needs_action");
+    expect(rows[0]?.pendingApprovalId).toBe(parked.approvalId);
+    expect(await tasksUsed(tenantId)).toBe(1);
+
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, parked.approvalId, "allow_once", "web"),
+    );
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["running"]);
+
+    const continuationRun = await carriedOn({
+      ...parked,
+      parkedRun: parked.runId,
+      label: "allow-once",
+      result: "saved",
+      says: "已保存 allow-once.txt。",
+    });
+    expect(continuationRun).not.toBe(parked.runId);
+    rows = await settledCards(tenantId, agentId);
+    // 一件活一张卡：续跑没有另开一张，卡还是原来那一轮的，做完了等查收。
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.runRef).toBe(parked.runId);
+    expect(rows[0]?.status).toBe("awaiting_review");
+    expect(rows[0]?.pendingApprovalId).toBeNull();
+    // 本月任务只算一次：卡上的计量和本月的计数都是 1。
+    expect(rows.reduce((sum, row) => sum + row.quotaUnits, 0)).toBe(1);
+    expect(await tasksUsed(tenantId)).toBe(1);
+
+    // 再点一次「允许一次」：已经决定过了，什么都不变。
+    await expect(
+      runAsTenant(tenantId, () =>
+        approvals.decide(tenantId, parked.approvalId, "allow_once", "web"),
+      ),
+    ).rejects.toThrow();
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["awaiting_review"]);
+    expect(await tasksUsed(tenantId)).toBe(1);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+
+  test("declined, the carried-on turn stays on the same card, which ends declined rather than waiting for review", async () => {
+    const parked = await parkedChat("decline");
+    const { tenantId, agentId } = parked;
+    await settledCards(tenantId, agentId);
+    await runAsTenant(tenantId, () =>
+      approvals.decide(tenantId, parked.approvalId, "deny", "web"),
+    );
+    let rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["failed"]);
+
+    // 被拒之后员工照样接着说一句（「好的，没有写」），这一轮好好地结束了，卡也不能因此变回「待查收」。
+    await carriedOn({
+      ...parked,
+      parkedRun: parked.runId,
+      label: "decline",
+      result: "The person declined this action. It was not carried out.",
+      says: "好的，没有保存 decline.txt。",
+    });
+    rows = await settledCards(tenantId, agentId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.runRef).toBe(parked.runId);
+    expect(rows[0]?.status).toBe("failed");
+    expect(rows[0]?.pendingApprovalId).toBeNull();
+    expect(rows.reduce((sum, row) => sum + row.quotaUnits, 0)).toBe(1);
+    expect(await tasksUsed(tenantId)).toBe(1);
+
+    // 再点、再读：同一个结果。
+    await expect(
+      runAsTenant(tenantId, () =>
+        approvals.decide(tenantId, parked.approvalId, "deny", "web"),
+      ),
+    ).rejects.toThrow();
+    rows = await settledCards(tenantId, agentId);
+    expect(rows.map((row) => row.status)).toEqual(["failed"]);
+    expect(await tasksUsed(tenantId)).toBe(1);
+    await runAsTenant(tenantId, () =>
+      database
+        .delete(approvalRequests)
+        .where(eq(approvalRequests.id, parked.approvalId)),
+    );
+  });
+});
+
+/**
  * 失败交接（设计稿 2026-11-25-borrowed-improvements 5.4）：看板卡一轮在 `runEnded` 里按失败结束时，同一事务里
  * 写 `run_failed` 和一份 `failure_handoff`；被接替的一轮不写。下一轮开头取最近一份还没带过的，带过就不再给。
  */

@@ -73,6 +73,27 @@ export function suppressedCardRef(): string | undefined {
   return store.getStore()?.cardRef;
 }
 
+const carriedOnCard = new AsyncLocalStorage<string>();
+
+/**
+ * Run `body` -- the rest of a turn that stopped for a person (an approval, an answer at the computer)
+ * -- on the card the turn it carries on already has, under that turn's run id (`runRef`, the
+ * snapshot's). The carried-on turn has a run id of its own, and without this it filed a second card
+ * and was charged a second task for the same piece of work (审计 F04). Like `adoptRunnerCard`: no
+ * second card, no second charge. Unlike it, a card the person's decision already settled stays
+ * settled: a denial ends the card (`resumed` in `tasks/projector.ts`), and the turn that only says it
+ * did not do the thing does not bring it back to 待查收. Set by `serverTurnScope`
+ * (`routines/run-turn.ts`) for a continuation whose caller owns no card; read at `run()`.
+ */
+export function carryOnRunnerCard<T>(runRef: string, body: () => T): T {
+  return carriedOnCard.run(runRef, () => personChat.exit(body));
+}
+
+/** The run id of the turn whose card the turn now being accepted carries on (`carryOnRunnerCard`). */
+export function carriedOnCardRef(): string | undefined {
+  return carriedOnCard.getStore();
+}
+
 const hung = new AsyncLocalStorage<true>();
 
 /**

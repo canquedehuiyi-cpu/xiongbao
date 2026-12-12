@@ -69,6 +69,7 @@ import {
 } from "./run-event-writer";
 import { watched } from "./thread-viewers";
 import {
+  carriedOnCardRef,
   clearPersonChat,
   entryHungRound,
   onlyOnIdleThreadRequested,
@@ -753,7 +754,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
     const idleOnly = onlyOnIdleThreadRequested();
-    const adopted = adoptedCard.getStore();
+    // A queued external employee's card, or else the card of the turn this one carries on.
+    const carriedOn = carriedOnCardRef();
+    const adopted = adoptedCard.getStore() ?? carriedOn;
+    // The carried-on turn closes its card only while it is still unsettled (`carryOnRunnerCard`).
+    const settledStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
      * `run` would supersede that tenant's live turn, append this run to their history, and the
@@ -866,6 +871,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               enter,
               idleOnly,
               personChat,
+              settledStays,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
@@ -951,6 +957,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     idleOnly = false,
     /** The turn arrived as a person's own chat request (`asPersonChat`). */
     personChat = false,
+    /** Close the adopted card only while unsettled: this turn carries another on (`carryOnRunnerCard`). */
+    settledStays = false,
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1142,6 +1150,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             runRef: cardRef,
             failed,
             deliverableRef,
+            ...(settledStays ? { onlyUnsettled: true } : {}),
           });
           /*
            * The card this turn opened is nobody's followed card -- unless `accept_task` took it on

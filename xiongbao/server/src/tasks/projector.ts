@@ -4,7 +4,7 @@ import { NOT_SHOWN } from "../../../shared/component-markers";
 import { attachmentIdsIn } from "../channels/attachment-parts";
 import { HEADLESS_COMPONENTS } from "../components/headless";
 import type { Database } from "../db/client";
-import { groupTaskRuns, tasks } from "../db/schema";
+import { approvalRequests, groupTaskRuns, tasks } from "../db/schema";
 import { taskArchives } from "../db/schema/task-archives";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
@@ -586,13 +586,22 @@ export function createTaskProjector(
          * §3), so its status and its hand-in stay as they are, and the round's line is written by
          * `tasks/delivery.ts`'s `runEnded`. Not an ended card either (reviewed or cancelled): a run that
          * ends after the person ended the work must not bring the card back.
+         *
+         * 一轮停在审批上就结束了（审批续跑另起一轮接着做）：这一轮开的审批还没人决定，卡就还在等人
+         * （需要操作，挂着这条审批），不是「待查收」。不然决定之后 `resumed` 按审批 id 找不到这张卡：
+         * 允许了也不回到进行中，拒绝了也不结束（审计 F04）。没做完的一轮照旧记失败。
          */
+        const waiting = input.failed
+          ? null
+          : sql`(select ${approvalRequests.id} from ${approvalRequests} where ${approvalRequests.tenantId} = ${input.tenantId} and ${approvalRequests.runId} = ${input.runRef} and ${approvalRequests.status} = 'pending' order by ${approvalRequests.createdAt} desc limit 1)`;
         await database
           .update(tasks)
           .set({
-            status: input.failed ? "failed" : "awaiting_review",
+            status: input.failed
+              ? "failed"
+              : sql`case when ${waiting} is not null then 'needs_action'::task_status else 'awaiting_review'::task_status end`,
             deliverableRef: input.deliverableRef ?? null,
-            pendingApprovalId: null,
+            pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })
           .where(

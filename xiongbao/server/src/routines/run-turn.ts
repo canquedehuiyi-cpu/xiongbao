@@ -41,6 +41,7 @@ import {
 } from "../tenant/context";
 import {
   asBoardTurn,
+  carryOnRunnerCard,
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
@@ -91,7 +92,12 @@ export const serverTurnScope: TurnScope = (input, run) =>
   // A turn the server starts is not the person's own chat, even when it starts inside that request.
   clearPersonChat(() =>
     asBoardTurn(input.boardCard === true, () =>
-      input.cardOwnedByCaller ? suppressRunnerCard(run, input.runRef) : run(),
+      input.cardOwnedByCaller
+        ? suppressRunnerCard(run, input.runRef)
+        : input.continuation
+          ? // 审批、电脑前的回答之后接着做的那一轮：同一件活，挂在停下来那一轮的卡上（审计 F04）。
+            carryOnRunnerCard(input.continuation.snapshot.runId, run)
+          : run(),
     ),
   );
 
