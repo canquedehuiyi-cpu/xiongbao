@@ -1,6 +1,6 @@
 # 工程问题与复验条件
 
-[返回决策页](README.md) · [运行记录](verification.md) · [产品对标](codex.md)
+[返回决策页](README.md) · [运行记录](verification.md) · [产品对标](codex.md) · [F12–F14 与补充实测](cross-check.md)
 
 下文把浏览器看到的结果、服务端落库结果、代码推断分别标明。测试使用隔离租户和合成订单。P0 表示不建议按当前口径签收，P1 表示影响主要使用路径，P2 表示体验或评价体系需要完善。
 
@@ -35,6 +35,8 @@
 
 <a id="f03"></a>
 ## F03　P1　无凭据时误报模型可用，首条消息失败
+
+[继续核对模型接入与用量](cross-check.md#plan)发现，Free 页面锁定，测试管理员可切换到 Pro 解锁。首条失败消息也占用 1 次任务。
 
 **两版浏览器复现**　新建空单用户实例，不注入模型凭据。引导同时提示尚未接入模型和将使用部署默认模型。按“继续”完成引导，发送“请仅回复测试完成。”。模型状态显示“可以派活”，对话返回英文 `Model credential is not configured`。在候选采集到的 readiness 结果是 `source=conversation`、`lastTest=null`、`verdict=ready`、`reason=null`。
 
@@ -96,7 +98,7 @@
 
 [原始观察](results.json)分为 8 个文字、11 个格式、8 个数值核算和 5 个组合探针。文件读取由合成样本提供。它们未向模型发起生成任务，不能代表两轮真实追改一次成功率。
 
-[核算函数](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/recompute-check.ts)给出差异，交付工具另有[退回次数策略](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/delivery-tools.ts#L777-L798)。在能取到计数时，前两次不一致退回，之后允许带“核算不一致”提交。取不到计数时也不在这里阻止提交。[前端有差异提示](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/app/src/lib/tasks/delivery.ts#L511-L536)。Office 文件超过 [20 MiB](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/file-integrity.ts#L8)时走[未核验分支](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/file-evidence.ts#L194-L207)。上述次数与尺寸边界来自代码阅读，未在真实大文件上跑完三次交付。
+[核算函数](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/recompute-check.ts)给出差异，交付工具另有[退回次数策略](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/delivery-tools.ts#L777-L798)。在能取到计数时，前两次不一致退回，之后允许带“核算不一致”提交。取不到计数时也不在这里阻止提交。[前端有差异提示](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/app/src/lib/tasks/delivery.ts#L511-L536)。Office 文件超过 [20 MiB](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/file-integrity.ts#L8)时走[未核验分支](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/tasks/file-evidence.ts#L194-L207)。[内部 XML 超限时的单独实验](cross-check.md#office)发现另一条没有记录未核验的路径。上述次数与外部文件尺寸边界来自代码阅读，未在真实大文件上跑完三次交付。
 
 **修复与复验**　把“必须从来源核算”绑定到任务模板或验收条件。来源缺失、口径漏填、结果不一致均单列状态，达到重试上限转人工复核。按需求分别校验币种、舍入、缺失值、总计唯一、列顺序、固定小数位。加入原表、修改表、来源快照和哈希对照，每轮回读实际下载文件。
 

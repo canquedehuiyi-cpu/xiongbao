@@ -11,6 +11,8 @@
 | M3 · v0.2.24 团队 | **有实现，部分指标通过** | IM、模型代理有自动测试。入口包缩小，冷访问 JS 总量未降。缺真实外部租户和正式设备证据 |
 | M4 · v0.3.0 企业 | **暂不能据此签收企业能力** | 多副本、许可与部门逻辑存在测试。双副本演练、跨部门真实权限和再分发审查未完成核验，单文件上限仍超目标 |
 
+[补充验证](cross-check.md)记录了 T-03 大表检查状态、T-11 与 T-12 的回执时机、T-17 管理员定时任务故障以及 T-18 独立镜像实测。
+
 ## 一　按任务核对
 
 表内测试数来自此次前端六分片和服务端第二轮六分片中按文件名识别的子集。它们已计入[总表](test-ledger.json)，不再相加。某类用例全过只说明这些场景通过。
@@ -33,8 +35,8 @@
 | T-14 前端与工具链 · [#79](https://github.com/canquedehuiyi-cpu/xiongbao/pull/79) [#88](https://github.com/canquedehuiyi-cpu/xiongbao/pull/88) | lint、类型检查与构建完成。相对发布版入口 gzip 减少 56.1% | [首页实际总量](first-load.json)增加 3.22%。这里对照 v0.2.21，计划另指定 f750c10。还需复验指定基线、Shiki 资源重复与 8 GB 机器峰值 |
 | T-15 多副本 · [#99](https://github.com/canquedehuiyi-cpu/xiongbao/pull/99) | 副本相关 3 个文件 9 项通过 | 验证真实双副本、跨副本停止、滚动升级与节点故障，追踪每个任务的唯一结果和未完成队列 |
 | T-16 架构拆分 · [#100](https://github.com/canquedehuiyi-cpu/xiongbao/pull/100) | 已有模块拆分。[server/src/index.ts](https://github.com/canquedehuiyi-cpu/xiongbao/blob/71cb4a55af5d713a2f14568bd5f81501dc5be706/xiongbao/server/src/index.ts) 仍有 7,535 行，按 wc -l 计 | 距单文件 ≤2,000 行尚有差距。缺同机类型检查峰值下降 ≥30% 和遗留目录去留证据 |
-| T-17 组织和许可 · [#101](https://github.com/canquedehuiyi-cpu/xiongbao/pull/101) | 许可与角色相关 6 项、部门相关 13 项通过。生成了第三方声明 | 补两部门账号的授权、调岗、离职、资源可见性与审计结果。再分发许可应由责任人按交付清单复核，本次没有作法律结论 |
-| T-18 镜像和搜索 · [#102](https://github.com/canquedehuiyi-cpu/xiongbao/pull/102) | 有对应合入记录，旧版 GHCR 清单摘要可验证 | 对候选镜像实测未压缩体积小于 2.5 GB 或双版本对照，空白配置填一项搜索凭据后 1 分钟内完成真实检索。镜像清单大小不代表解压体积 |
+| T-17 组织和许可 · [#101](https://github.com/canquedehuiyi-cpu/xiongbao/pull/101) | 许可与角色相关 6 项、部门相关 13 项通过。生成了第三方声明 | [管理员定时报告被跳过](cross-check.md#f12)。补两部门账号的授权、调岗、离职、资源可见性与审计结果。再分发许可应由责任人按交付清单复核，本次没有作法律结论 |
+| T-18 镜像和搜索 · [#102](https://github.com/canquedehuiyi-cpu/xiongbao/pull/102) | [独立作业](cross-check.md#f13)中 standard 未压缩层约 3.03 GB，文档示例未通过健康检查 | 对候选镜像实测未压缩体积小于 2.5 GB 或双版本对照，空白配置填一项搜索凭据后 1 分钟内完成真实检索。镜像清单大小不代表解压体积 |
 
 <a id="first"></a>
 ## 二　五个首用场景的验收单
