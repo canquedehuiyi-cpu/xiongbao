@@ -675,6 +675,8 @@ function pipelineMask(
     };
     if ("word" in token) {
       const text = token.word.quoted ? "" : token.word.text;
+      // case 的模式里的字（`if|x)`）不是命令，关键字也不开新的一层；只有 `esac` 收尾（Codex 复审 #120）。
+      if (frame.pattern && text !== "esac") continue;
       if (atCommand && text === "coproc") frame.coproc ??= index;
       if (atCommand && OPENING_WORDS.has(text))
         frames.push({

@@ -2027,3 +2027,37 @@ test("unquoted parameter expansions inside $( ), and lastpipe set in a subshell"
     ),
   ).toEqual([]);
 });
+
+/*
+ * Codex 复审 #120（第三十四轮）：case 模式里的关键字（`if|x)`）不是命令，不开新的一层。
+ */
+test("keywords inside case patterns", () => {
+  for (const earlier of [
+    "case x in if|x) printf child | read PS1;; esac",
+    "case x in while|done) echo a | read PS1;; esac",
+    'echo "$(case x in if|x) printf a;; esac)"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "case x in if|x) eval y;; esac",
+    "case x in if|x) printf a | read PS1;; esac; eval z",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 函数体里的 case 模式带关键字：函数照样记下，调用时照样看出来。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun() { case x in if|x) :;; esac; }", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run" }]);
+});
