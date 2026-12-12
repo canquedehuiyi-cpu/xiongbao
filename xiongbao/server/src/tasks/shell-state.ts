@@ -126,7 +126,12 @@ function skipParens(command: string, from: number): number {
       else if (char === quote) quote = "";
       continue;
     }
-    if (char === "\\") {
+    if (char === "#" && !word && !wordQuoted) {
+      // 字开头的 `#` 起是注释，到行尾为止：里面的括号不算（Codex 复审 #120）。
+      const lineEnd = command.indexOf("\n", at);
+      if (lineEnd < 0) return command.length;
+      at = lineEnd - 1;
+    } else if (char === "\\") {
       wordQuoted = true;
       at++;
     } else if (char === "'" || char === '"') {

@@ -1764,3 +1764,29 @@ test("heredoc bodies inside command substitutions", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十五轮）：`$( )` 里注释中的 `)` 不是替换的结尾。
+ */
+test("comments inside command substitutions", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran('printf x "$(\n# )\n printf "%s" "a; eval nothing"\n)"', 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  for (const earlier of [
+    "echo $(echo a#b); eval x",
+    "echo $(echo $#); eval x",
+    "echo $(# )\n); eval y",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
