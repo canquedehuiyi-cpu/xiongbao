@@ -386,7 +386,7 @@ afterAll(async () => {
           .select({ total: sql<number>`count(*)::int` })
           .from(threadRunEvents)
           .where(eq(threadRunEvents.runId, run.id));
-        if (total < run.count) return false;
+        if (run.count === 0 || total < run.count) return false;
       }
       return true;
     };
