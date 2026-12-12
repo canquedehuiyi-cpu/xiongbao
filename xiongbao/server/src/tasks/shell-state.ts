@@ -57,18 +57,75 @@ function skipBackticks(command: string, open: number): number {
   return Math.min(at + 1, command.length);
 }
 
+/**
+ * 从 `$(` 后面起找配对的 `)`，返回它后面的位置；没配对就到结尾。里面 case 的模式（`x)`、`(x|y)`）的括号不算
+ * （Codex 复审 #120）：只认命令位置上的 `case 字 in`，认不出就照括号数，最多早停，早停只会多看。
+ */
 function skipParens(command: string, from: number): number {
   let depth = 1;
   let quote = "";
+  let word = "";
+  let wordQuoted = false;
+  let atCommand = true;
+  // 0：没在 case 头里；1：读到 case，等主语；2：读到主语，等 in。
+  let caseHead = 0;
+  let caseLevel = 0;
+  let pattern = false;
+  const endWord = () => {
+    if (!word && !wordQuoted) return;
+    const keyword = wordQuoted ? "" : word;
+    if (caseHead === 1) caseHead = 2;
+    else if (caseHead === 2) {
+      caseHead = 0;
+      if (keyword === "in") {
+        caseLevel++;
+        pattern = true;
+      }
+    } else if (atCommand && keyword === "case") caseHead = 1;
+    else if (atCommand && keyword === "esac" && caseLevel > 0) {
+      caseLevel--;
+      pattern = false;
+    }
+    if (!pattern) atCommand = false;
+    word = "";
+    wordQuoted = false;
+  };
   for (let at = from; at < command.length; at++) {
-    const char = command[at];
+    const char = command[at] ?? "";
     if (quote) {
       if (char === "\\" && quote === '"') at++;
       else if (char === quote) quote = "";
-    } else if (char === "\\") at++;
-    else if (char === "'" || char === '"') quote = char;
-    else if (char === "(") depth++;
-    else if (char === ")" && --depth === 0) return at + 1;
+      continue;
+    }
+    if (char === "\\") {
+      wordQuoted = true;
+      at++;
+    } else if (char === "'" || char === '"') {
+      wordQuoted = true;
+      quote = char;
+    } else if (/\s/.test(char)) {
+      endWord();
+      if (char === "\n" && caseHead !== 2) atCommand = true;
+    } else if ("();&|<>".includes(char)) {
+      endWord();
+      if (pattern && (char === "(" || char === "|")) continue;
+      if (pattern && char === ")") {
+        pattern = false;
+        atCommand = true;
+        continue;
+      }
+      if (char === ";" && command[at + 1] === ";") {
+        at++;
+        if (caseLevel > 0) pattern = true;
+        atCommand = true;
+        continue;
+      }
+      if (char === "&" && command[at - 1] === ";" && caseLevel > 0)
+        pattern = true;
+      if (char === "(") depth++;
+      else if (char === ")" && --depth === 0) return at + 1;
+      atCommand = !"<>".includes(char);
+    } else word += char;
   }
   return command.length;
 }
@@ -94,7 +151,10 @@ function tokenize(command: string): Token[] {
     const two = command.slice(at, at + 2);
     if (char === "\n") {
       end();
-      tokens.push({ op: ";" });
+      // `a |`、`a &&`、`a ||` 后面换行是接着写，不是结束（Codex 复审 #120）。
+      const last = tokens.at(-1);
+      if (!(last && "op" in last && /^(?:\|&?|&&|\|\|)$/.test(last.op)))
+        tokens.push({ op: ";" });
       at++;
       // heredoc 的正文从下一行起，到只有结束词的那一行为止。
       for (const { delimiter, tabs } of heredocs.splice(0)) {
@@ -363,6 +423,34 @@ export function newShellState(): ShellState {
   return { functions: new Map(), lookupTouched: false, lastpipe: false };
 }
 
+/**
+ * 前面的赋值会留在 shell 里的命令：POSIX 模式下的特殊内建、声明类内建，和改变执行方式的前缀。
+ */
+const PERSISTING_PREFIX = new Set([
+  ":",
+  ".",
+  "break",
+  "continue",
+  "eval",
+  "exec",
+  "exit",
+  "export",
+  "readonly",
+  "return",
+  "set",
+  "shift",
+  "times",
+  "trap",
+  "unset",
+  "source",
+  "local",
+  "declare",
+  "typeset",
+  "builtin",
+  "command",
+  "time",
+  "coproc",
+]);
 const PIPELINE_ENDS = new Set([";", "&&", "||", "&", ";;"]);
 const OPENING_WORDS = new Set([
   "if",
@@ -622,7 +710,24 @@ function scan(
     }
     const { word } = token;
     if (ASSIGNMENT.test(word.text) && !word.text.startsWith("=")) {
-      noteWrite(word, word.text.slice(word.text.indexOf("=") + 1));
+      // 后面跟着普通命令（不是特殊内建、函数、拼出来的名字）时只是那条命令的环境，跑完就复原（Codex 复审 #120）。
+      let after = at + 1;
+      for (;;) {
+        const item = tokens[after];
+        if (!item || !("word" in item) || !ASSIGNMENT.test(item.word.text))
+          break;
+        after++;
+      }
+      const following = tokens[after];
+      const temporary =
+        following !== undefined &&
+        "word" in following &&
+        !following.word.computed &&
+        !following.word.quoted &&
+        /^[\w./+-]+$/.test(following.word.text) &&
+        !PERSISTING_PREFIX.has(following.word.text) &&
+        !state.functions.has(following.word.text);
+      noteWrite(word, word.text.slice(word.text.indexOf("=") + 1), temporary);
       at++;
       continue;
     }

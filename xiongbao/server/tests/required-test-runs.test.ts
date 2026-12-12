@@ -1642,3 +1642,37 @@ test("quoted backticks, attribute-only prompt exports and fall-through patterns"
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十一轮）：`|`、`&&` 后面换行是接着写；`$( )` 里 case 模式的 `)` 不是替换的结尾；
+ * 普通命令前面的赋值只在那条命令的环境里。
+ */
+test("continued pipelines, case inside substitutions and per-command prompt assignments", () => {
+  for (const earlier of [
+    "printf child |\n eval marker=child",
+    "echo |\n\n eval x",
+    'echo "$(case x in x) printf "%s" "a; eval x";; esac)"',
+    'PS1="$USER> " /bin/true',
+    'PS4="+ $x" bash -x -c true',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "true &&\n eval x",
+    "echo $(case x in (x|y) echo a;; esac); eval y",
+    "echo $(echo case in) ; eval x",
+    'PS1="$x" eval true',
+    'f(){ :; }; PS1="$x" f',
+    'PS1="$x" $cmd',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
