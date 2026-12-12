@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   reading-boundaries:
-    name: Main checkout: path identity, quoted text, and short-file bounds
+    name: Main read path identity, quoted text, and short-file bounds
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -80,7 +80,7 @@ jobs:
           TS
           bun test toolkit/tests/last-step.test.ts toolkit/tests/codex-read-identity-boundaries.test.ts
   model-fallback:
-    name: Main checkout: effective model when a bound key cannot be decrypted
+    name: Main effective model when a bound key cannot be decrypted
     runs-on: ubuntu-latest
     timeout-minutes: 12
     services:
