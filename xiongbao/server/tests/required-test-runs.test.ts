@@ -1470,6 +1470,11 @@ test("background lists and hash listings are not shell changes", () => {
     "declare -f",
     "typeset -f helper",
     "declare -fp helper other",
+    "declare -p BASH_CMDS",
+    "typeset -p BASH_ALIASES",
+    "enable -n",
+    "enable -np",
+    'source "/tmp/project workspace/.venv/bin/activate"',
   ])
     expect(
       requiredTestRunsMissing(
@@ -1482,6 +1487,11 @@ test("background lists and hash listings are not shell changes", () => {
     "sleep 1 &\ntrap 'x' DEBUG",
     "case x in x) echo;;& *) trap 'x' DEBUG;; esac",
     "case x in x) echo;& y) eval x;; esac",
+    "enable -n printf",
+    "enable -n $x",
+    "source //dev/stdin",
+    "source ../../dev/fd/0",
+    ". /proc/self/fd/0",
   ])
     expect(
       requiredTestRunsMissing(
@@ -1499,6 +1509,8 @@ test("background lists and hash listings are not shell changes", () => {
     "declare -f -t bun",
     "typeset +x -f bun",
     "export -f bun",
+    "declare -p BASH_CMDS[bun]=/bin/true",
+    "typeset BASH_ALIASES",
   ])
     expect(
       requiredTestRunsMissing(

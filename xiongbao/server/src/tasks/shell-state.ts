@@ -762,29 +762,35 @@ function scan(
         break;
       case "enable":
         // `enable -f` 载入共享库、`enable -n` 关掉提示符要用的内建命令、`-d` 删掉载入的：都读不出。
-        // `enable -p`、`-a` 只是列出（Codex 复审 #120）。
-        if (/(?:^| )-\w*[nfd]/.test(flags)) note("opaque");
+        // `enable -p`、`-a`，和不带名字的 `enable -n` 只是列出（Codex 复审 #120）。
+        if (
+          /(?:^| )-\w*[fd]/.test(flags) ||
+          (/(?:^| )-\w*n/.test(flags) &&
+            args.some((arg) => arg.computed || !arg.text.startsWith("-")))
+        )
+          note("opaque");
         break;
       case "export":
       case "declare":
       case "typeset":
-      case "readonly":
-        if (/(?:^| )-\w*f/.test(flags)) {
-          // `declare -f`、`typeset -f 名字` 只是打印函数定义，不改查找（Codex 复审 #120）。
-          const display =
-            (name === "declare" || name === "typeset") &&
-            args.every(
-              (arg) =>
-                !arg.computed &&
-                !arg.text.startsWith("+") &&
-                !arg.text.includes("=") &&
-                (!arg.text.startsWith("-") || /^-[fFp]+$/.test(arg.text)),
-            );
-          if (!display) note("lookup");
-        }
+      case "readonly": {
+        // `declare -f`、`typeset -f 名字`、`declare -p BASH_CMDS` 只是打印，不改查找（Codex 复审 #120）。
+        const display =
+          (name === "declare" || name === "typeset") &&
+          flags !== "" &&
+          args.every(
+            (arg) =>
+              !arg.computed &&
+              !arg.text.startsWith("+") &&
+              !arg.text.includes("=") &&
+              (!arg.text.startsWith("-") || /^-[fFp]+$/.test(arg.text)),
+          );
+        if (display) break;
+        if (/(?:^| )-\w*f/.test(flags)) note("lookup");
         if (texts.some((text) => /^BASH_(?:CMDS|ALIASES)\b/.test(text)))
           note("lookup");
         break;
+      }
       case "trap": {
         // `trap -p DEBUG`、`trap -l` 只是打印（Codex 复审 #120）。
         if (/^-[lp]+$/.test(texts[0] ?? "")) break;
@@ -864,8 +870,10 @@ function scan(
         if (
           !file ||
           file.computed ||
-          /^\/(?:dev|proc)\//.test(file.text) ||
-          !/^[\w./~-]+$/.test(file.text)
+          // 带空格的普通文件名照样是一个文件（Codex 复审 #120）；路径里任何一段是 dev、proc（`//dev/stdin`、
+          // `../../dev/fd/0`）都读不出内容。
+          /(?:^|\/)(?:dev|proc)(?:\/|$)/.test(file.text) ||
+          /[\n<>()]/.test(file.text)
         )
           note("opaque");
         break;
