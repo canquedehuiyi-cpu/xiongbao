@@ -243,6 +243,9 @@ function writtenVariables(name: string, args: Word[]): Word[] {
       return optionTargets(args, "CcdnOsu", "");
     case "declare":
     case "typeset":
+      // `declare -p 名字` 只是打印（Codex 复审 #120）。
+      if (args.some((arg) => /^-\w*p/.test(arg.text))) return [];
+      return plain;
     case "local":
     case "export":
     case "readonly":
@@ -343,8 +346,14 @@ function closingIndex(tokens: Token[], open: number): number | undefined {
   return undefined;
 }
 
-/** 函数套着调用的层数上限：再深（多半是递归）就当确认不了。 */
+/**
+ * 函数套着调用的层数上限，和一次运行里总共读函数体的次数上限：再多就当确认不了，免得一个函数里调好几次自己
+ * 把交付检查拖住（Codex 复审 #120）。递归（调到调用栈上已有的函数）直接当确认不了。
+ */
 const MAX_CALL_DEPTH = 16;
+const MAX_BODY_SCANS = 500;
+
+type Calls = { stack: Set<string>; left: number };
 
 /**
  * 一次运行有没有在共用的 shell 里改过之后命令的含义。`state` 是这张卡上前面几次运行留下的，这次的定义会记进去。
@@ -353,15 +362,18 @@ export function shellStateChange(
   command: string,
   state: ShellState = newShellState(),
 ): ShellStateChange | undefined {
-  return scan(tokenize(command), state, 0);
+  return scan(tokenize(command), state, {
+    stack: new Set(),
+    left: MAX_BODY_SCANS,
+  });
 }
 
 function scan(
   tokens: Token[],
   state: ShellState,
-  depth: number,
+  calls: Calls,
 ): ShellStateChange | undefined {
-  if (depth > MAX_CALL_DEPTH) return "opaque";
+  if (calls.stack.size > MAX_CALL_DEPTH || --calls.left < 0) return "opaque";
   let worst: ShellStateChange | undefined;
   // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算，里面定义的函数也不进函数表。按括号配对数层数；
   // 多出来的 `)`（case 的模式）不让层数变负。
@@ -379,6 +391,8 @@ function scan(
   let atCommand = true;
   let redirectTarget = false;
   while (at < tokens.length) {
+    // 已经确认不了：后面再看什么都一样。
+    if (worst === "opaque") return worst;
     const token = tokens[at] as Token;
     if ("op" in token && token.op === HEREDOC_READ) {
       at++;
@@ -528,11 +542,17 @@ function scan(
       }
     }
     // 调到这时定义着的函数：照这时的函数表读它的函数体（子 shell 里调的改不到共用 shell）。
-    if (subshell === 0)
-      for (const body of state.functions.get(name) ?? []) {
-        const kind = scan(body, state, depth + 1);
-        if (kind) note(kind);
+    if (subshell === 0 && state.functions.has(name)) {
+      if (calls.stack.has(name)) note("opaque");
+      else {
+        calls.stack.add(name);
+        for (const body of state.functions.get(name) ?? []) {
+          const kind = scan(body, state, calls);
+          if (kind) note(kind);
+        }
+        calls.stack.delete(name);
       }
+    }
     const flags = args
       .filter((arg) => arg.text.startsWith("-"))
       .map((arg) => arg.text)
@@ -572,6 +592,11 @@ function scan(
           texts.some((text) => /^(?:noexec|functrace)$/.test(text))
         )
           note("opaque");
+        break;
+      case "mapfile":
+      case "readarray":
+        // `-C 回调` 在共用 shell 里执行回调（Codex 复审 #120）：读不出它做了什么。
+        if (args.some((arg) => /^-\w*C/.test(arg.text))) note("opaque");
         break;
       case "eval": {
         // 初始化脚本的豁免只在工具名没被函数盖掉、前面也没改过命令查找时给（Codex 复审 #120）。

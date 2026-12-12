@@ -1208,3 +1208,32 @@ test("conditions, lookups and option values are not shell changes", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第七轮）：declare -p 只是打印；mapfile -C 执行回调；递归函数不拖住检查。
+ */
+test("declare -p is not a write, mapfile callbacks and recursion are unverifiable", () => {
+  for (const earlier of ['declare -p "$name"', 'typeset -p "$name"'])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  const started = performance.now();
+  for (const runs of [
+    ["f() { bun() { :; }; }", "mapfile -C f -c 1 lines <<< x"],
+    ["mapfile -t -C 'trap x DEBUG' lines < file.txt"],
+    ["f() { f; f; f; f; f; f; }", "f"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(performance.now() - started).toBeLessThan(1000);
+});
