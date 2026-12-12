@@ -1,0 +1,1979 @@
+From 855c3598f8cd2886b42c1d5cb4592b3d316efc96 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 12:59:57 +0000
+Subject: [PATCH 1/2] =?UTF-8?q?=E4=BA=A4=E4=BB=98=EF=BC=9A=E5=BF=85?=
+ =?UTF-8?q?=E9=9C=80=E6=B5=8B=E8=AF=95=E5=8F=AA=E8=AE=A4=E7=82=B9=E5=90=8D?=
+ =?UTF-8?q?=E7=9A=84=E5=B7=A5=E5=85=B7=EF=BC=88=E5=92=8C=E8=84=9A=E6=9C=AC?=
+ =?UTF-8?q?=E5=90=8D=EF=BC=89=EF=BC=8C=E5=8F=82=E6=95=B0=E4=B8=8D=E8=AE=BA?=
+ =?UTF-8?q?=EF=BC=9Bshell=20=E8=AF=BB=E4=B8=8D=E5=87=86=E7=9A=84=E8=BF=90?=
+ =?UTF-8?q?=E8=A1=8C=E4=B8=8D=E7=AE=97?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 必需项里只认出点名的是哪个测试工具：bun test（bun run test 同）、npm/pnpm/yarn test、npm/pnpm/yarn/bun run test 开头的脚本（脚本名算在内）、pytest（python -m pytest 同）、jest、vitest、mocha、go test、cargo test；路径、脚本名里的工具名不再当成又一个工具（Codex P1）。
+- 卡上一次运行只要真的跑了那个工具（参数不论）、退出码归得到它头上且为 0 就算数；挡回时念「没找到跑过 <工具> 并通过的记录」。
+- 按 bash 的读法切段切词：词首的 # 起注释（Codex P2）；后台 & 和 || 照旧不算；没开 pipefail 的管道不算，set -o pipefail 开头的管道 0 才算。
+- 引号没配对、$'…'、here-doc、括号、反引号、${ }、双引号里的命令替换，以及同一条里 function、alias、hash、改 PATH 的，整次不算。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MJUqVcFToyopKbNJ4sEoWY
+---
+ xiongbao/server/src/tasks/evidence-gate.ts    | 264 ++++++++++++------
+ .../tests/delivery-tools.integration.test.ts  |   2 +-
+ .../server/tests/required-test-runs.test.ts   | 216 ++++++++++++--
+ 3 files changed, 371 insertions(+), 111 deletions(-)
+
+diff --git a/xiongbao/server/src/tasks/evidence-gate.ts b/xiongbao/server/src/tasks/evidence-gate.ts
+index 031005b..c7cc225 100644
+--- a/xiongbao/server/src/tasks/evidence-gate.ts
++++ b/xiongbao/server/src/tasks/evidence-gate.ts
+@@ -400,7 +400,7 @@ export function requiredItemMet(
+ 
+ /** 必需项里点了名的测试命令。 */
+ const TEST_COMMAND =
+-  /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b|\bvitest\b|\bjest\b/gi;
++  /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b|\bvitest\b|\bjest\b|\bmocha\b/gi;
+ 
+ /** 必需项是「测试 / 校验 / 验证 / 核对」这一类：含这些词之一，或点了名的测试命令。 */
+ export function isTestKind(required: string): boolean {
+@@ -489,7 +489,7 @@ function namedTestCommands(text: string): string[] {
+ }
+ 
+ const TEST_WORD =
+-  /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|go\s+test|cargo\s+test|vitest|jest|tests?)\b|测试|校验|验证|核对|复现/i;
++  /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|go\s+test|cargo\s+test|vitest|jest|mocha|tests?)\b|测试|校验|验证|核对|复现/i;
+ const PASS_WORD =
+   /\bpass(?:ed)?\b|\b0\s+fail(?:ed|s)?\b|\bexit\s*(?:code)?\s*[=:]?\s*0\b|退出码\s*[=:：]?\s*0|通过|全绿|\bok\b/i;
+ const FAIL_WORD =
+@@ -541,114 +541,222 @@ function testEvidenceFor(required: string): (segment: string) => boolean {
+   };
+ }
+ 
+-/** 「bun run test」和「bun test」算同一个命令；比对前去掉多余空白、转小写。 */
+-const sameTestCommand = (text: string) =>
+-  text
+-    .toLowerCase()
+-    .replace(/\s+/g, " ")
+-    .replace(/\b(bun|npm|pnpm|yarn) run test\b/g, "$1 test");
++/**
++ * 包管理器跑的 test 脚本：`test` 本身是 `bun test`（`bun run test` 同），别的 test 开头的脚本连脚本名一起才是
++ * 一个工具（`npm run test:e2e` 不是 `npm run test:e2e-smoke`，也不是 `npm test`）。
++ */
++const TEST_SCRIPT = /^test(?:[:.-][\w:.-]*)?$/;
++const packageScript = (manager: string, script: string) =>
++  script === "test" ? `${manager} test` : `${manager} run ${script}`;
++
++/**
++ * 必需项里点名的测试工具：包管理器跑 test 脚本、pytest、jest、vitest、mocha、go test、cargo test。只认工具，
++ * 不认参数（审查 F01 重做）。
++ */
++const TOOL_IN_TEXT =
++  /(?<!\w)(?:(bun|npm|pnpm|yarn)\s+(?:run\s+)?(test(?:[:.-][\w:.-]*)?)(?!\w)|(pytest|jest|vitest|mocha)(?![\w-]|\.\w)|(go|cargo)\s+test(?![\w-]|\.\w))/gi;
++
++/**
++ * 一段文字里点名的测试工具，按出现先后、不重复。路径里的工具名（`tests/jest.config.test.ts`、`./vitest/...`）
++ * 不算；紧跟在上一个工具后面的 /（`jest/vitest`、`bun test/pytest`）是并列。脚本名里的（`npm run test:jest`）
++ * 已经是那个脚本的一部分。
++ */
++export function requiredTestTools(text: string): string[] {
++  const tools: string[] = [];
++  let lastEnd = -1;
++  for (const match of text.matchAll(TOOL_IN_TEXT)) {
++    const start = match.index ?? 0;
++    if (text[start - 1] === "/" && lastEnd !== start - 1) continue;
++    lastEnd = start + match[0].length;
++    const [, manager, script, single, compiled] = match;
++    // 脚本名后面的句末标点（`npm run test:e2e.`）不算；单写 Test 的当 test，别的脚本名照写的比。
++    const tool = manager
++      ? packageScript(
++          manager.toLowerCase(),
++          (script ?? "").replace(/[.:-]+$/, "").replace(/^test$/i, "test"),
++        )
++      : single
++        ? single.toLowerCase()
++        : `${(compiled ?? "").toLowerCase()} test`;
++    if (!tools.includes(tool)) tools.push(tool);
++  }
++  return tools;
++}
+ 
+-/** 一个点了名的测试命令，这张卡里没跑过，或最后一次没通过。 */
++/** 一段命令（已切成 shell 词）跑的是哪个测试工具；开头的环境变量赋值（`CI=1`）不算。不是测试工具时 undefined。 */
++function segmentTool(segment: readonly string[]): string | undefined {
++  const words = [...segment];
++  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0] ?? "")) words.shift();
++  const [first = "", second = "", third = ""] = words;
++  if (/^(?:bun|npm|pnpm|yarn)$/.test(first)) {
++    const script = second === "run" ? third : second;
++    return TEST_SCRIPT.test(script) ? packageScript(first, script) : undefined;
++  }
++  if (/^(?:pytest|jest|vitest|mocha)$/.test(first)) return first;
++  if (/^python(?:\d+(?:\.\d+)?)?$/.test(first) && second === "-m")
++    return third === "pytest" ? "pytest" : undefined;
++  if ((first === "go" || first === "cargo") && second === "test")
++    return `${first} test`;
++  return undefined;
++}
++
++/** 一个点了名的测试工具，这张卡里没跑过，或最后一次没通过。 */
+ export type MissingTestRun = {
+   item: string;
++  /** 点名的工具（和脚本名）：`bun test`、`npm run test:e2e`、`pytest`。 */
+   command: string;
+   why: "not_run" | "failed";
+   /** 最后那次实际跑的命令和退出码（why 为 failed 时）。 */
+   ran?: string;
+   exitCode?: number;
+-  /** 没算上的最后一次运行（接了管道、|| 之类，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
++  /** 没算上的最后一次运行（接了管道、|| 之类，或写法读不准，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
+   ignored?: string;
+-  /** 卡上最后一次跑的带参数的同一命令（`go test ./...` 对 `go test`）：不算数，只在挡回时点出来。 */
+-  similar?: string;
+ };
+ 
+ /**
+- * 按 shell 的分隔符（&&、||、;、|、换行）把一条命令切成段，引号里的不切。`seps[i]` 是第 i 段和第 i+1 段
+- * 之间的分隔符；结尾的空段（「bun test;」）连同它前面的分隔符丢掉。
++ * 按 bash 的读法把一条命令切成段、每段切成词（去掉引号）：`seps[i]` 是第 i 段和第 i+1 段之间的分隔符
++ * （`&&`、`||`、`;`（含换行）、`|`、`&`）。词首的 `#` 起注释到行尾。
++ *
++ * 读不准就整条返回 undefined，这次运行不算（审查 F01 重做）：引号没配对、`$'…'`、here-doc（`<<`）、括号（子 shell、
++ * 函数、`$( )`）、反引号、`${ }`、双引号里的 `$( )` 和反引号；以及同一条命令里先换掉工具的写法：`function`、
++ * `alias`、`hash`、改 `PATH`。
+  */
+-function shellSegments(command: string): {
+-  segments: string[];
+-  seps: string[];
+-} {
+-  const segments: string[] = [];
++function shellShape(
++  command: string,
++): { segments: string[][]; seps: string[] } | undefined {
++  const segments: string[][] = [];
+   const seps: string[] = [];
+-  let current = "";
+-  let quote = "";
++  let words: string[] = [];
++  let word = "";
++  let inWord = false;
++  const endWord = () => {
++    if (inWord) words.push(word);
++    word = "";
++    inWord = false;
++  };
+   const cut = (sep: string) => {
+-    segments.push(current.trim());
++    endWord();
++    segments.push(words);
+     seps.push(sep);
+-    current = "";
++    words = [];
+   };
+   for (let index = 0; index < command.length; index++) {
+     const char = command[index] ?? "";
+-    if (quote) {
+-      current += char;
+-      if (char === "\\" && quote === '"') current += command[++index] ?? "";
+-      else if (char === quote) quote = "";
+-      continue;
+-    }
+-    if (char === "\\") {
+-      current += char + (command[++index] ?? "");
+-      continue;
+-    }
+-    if (char === "'" || char === '"') {
+-      quote = char;
+-      current += char;
+-      continue;
+-    }
+-    const pair = command.slice(index, index + 2);
+-    if (pair === "&&" || pair === "||") {
+-      cut(pair);
++    const next = command[index + 1] ?? "";
++    if (char === "'") {
++      const stop = command.indexOf("'", index + 1);
++      if (stop < 0) return undefined;
++      word += command.slice(index + 1, stop);
++      inWord = true;
++      index = stop;
++    } else if (char === '"') {
++      let at = index + 1;
++      for (; at < command.length && command[at] !== '"'; at++) {
++        const inner = command[at] ?? "";
++        if (inner === "`" || /^\$[({]/.test(command.slice(at, at + 2)))
++          return undefined;
++        if (inner === "\\" && /[$`"\\\n]/.test(command[at + 1] ?? "")) at++;
++        word += command[at] ?? "";
++      }
++      if (at >= command.length) return undefined;
++      inWord = true;
++      index = at;
++    } else if (char === "\\") {
++      if (next !== "\n") {
++        word += next;
++        inWord = true;
++      }
++      index++;
++    } else if (
++      "()`".includes(char) ||
++      (char === "$" && "({'[".includes(next)) ||
++      (char === "<" && next === "<")
++    )
++      return undefined;
++    else if (char === "#" && !inWord) {
++      while (index + 1 < command.length && command[index + 1] !== "\n") index++;
++    } else if (char === "&" && next === "&") {
++      cut("&&");
++      index++;
++    } else if (char === "|" && next === "|") {
++      cut("||");
+       index++;
++    } else if (char === "|") {
++      cut("|");
++      if (next === "&") index++;
+     } else if (char === ";" || char === "\n") cut(";");
+-    else if (char === "|") cut("|");
+-    else current += char;
++    else if (char === "&" && next !== ">" && !/[<>]$/.test(word)) cut("&");
++    else if (/\s/.test(char)) endWord();
++    else {
++      word += char;
++      inWord = true;
++    }
+   }
+-  segments.push(current.trim());
+-  while (segments.length > 1 && segments.at(-1) === "") {
++  endWord();
++  segments.push(words);
++  // 结尾的 `;`（`bun test;`）不算一段；结尾的 `&` 是放到后台，留着。
++  while (
++    segments.length > 1 &&
++    segments.at(-1)?.length === 0 &&
++    seps.at(-1) === ";"
++  ) {
+     segments.pop();
+     seps.pop();
+   }
+-  return { segments, seps };
++  const redefines = segments.some(
++    (segment) =>
++      /^(?:function|alias|hash)$/.test(segment[0] ?? "") ||
++      segment.some((part) => part.startsWith("PATH=")),
++  );
++  return redefines ? undefined : { segments, seps };
+ }
+ 
+-/**
+- * 一段命令归一化后拿来和点名的命令整段比：去掉开头的环境变量赋值（`CI=1 bun test`）和重定向
+- * （`2>&1`、`> out.log`），它们不改变跑的是什么。
+- */
+-const segmentCommand = (segment: string) =>
+-  sameTestCommand(
+-    segment
+-      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
+-      .replace(/\s+\d*(?:>>?|<)&?\s*[^\s]+/g, ""),
+-  ).trim();
++/** 整条以 `set -o pipefail`（`set -euo pipefail`……）开头、后面没再动 set：管道里任何一段没过，整条就不是 0。 */
++function pipefailOn(segments: readonly string[][], seps: readonly string[]) {
++  return (
++    /^set (?:-[a-zA-Z]+ )*-[a-zA-Z]*o pipefail$/.test(
++      segments[0]?.join(" ") ?? "",
++    ) &&
++    seps[0] !== "|" &&
++    segments.slice(1).every((segment) => segment[0] !== "set")
++  );
++}
+ 
+ /**
+- * 一次运行对点名的命令说明了什么：没跑它（undefined）、通过、失败、经审批执行而结果待核（pending），
+- * 或者跑了但退出码归不到它头上（uncounted）。只有一段整段等于点名的命令才算跑了它：`echo bun test`、
+- * `bun test tests/a.test.ts`、`bun run test:e2e`、`pnpm test`（对 npm test）都不是（审查 F01）。
+- * 退出码只在能归因到测试那段时才用：有 | 或 ||、或测试段后面还有 ; 接的命令，不算数；全是 && 时 0 就是通过；
+- * 测试段是最后一段（前面只有 && 或 ;）时非 0 就是失败。
++ * 一次运行对点名的工具说明了什么：没跑它（undefined）、通过、失败、经审批执行而结果待核（pending），
++ * 或者跑了但退出码归不到它头上（uncounted）。要有一段真的在跑那个工具（参数不论）才算跑了它：
++ * `echo bun test`、`bun run test:e2e`、`pnpm test`（对 npm test）都不是（审查 F01）。
++ * 退出码只在能归因到测试那段时才用：有 || 或 &、测试段后面还有 ; 接的命令、没开 pipefail 的管道，不算数；
++ * 其余 0 就是通过；测试段是最后一段（前面只有 && 或 ;、没有管道）时非 0 就是失败。读不准的命令整条不算，
++ * 里面提到了那个工具就当 uncounted。
+  */
+ function testRunOutcome(
+   run: CardCommandRun,
+-  command: string,
++  tool: string,
+ ): "passed" | "failed" | "pending" | "uncounted" | undefined {
+-  const { segments, seps } = shellSegments(run.command);
+-  const at = segments.map(segmentCommand).lastIndexOf(command);
++  const shape = shellShape(run.command);
++  if (!shape)
++    return requiredTestTools(run.command).includes(tool)
++      ? "uncounted"
++      : undefined;
++  const { segments, seps } = shape;
++  const at = segments.map(segmentTool).lastIndexOf(tool);
+   if (at < 0) return undefined;
+-  if (seps.some((sep) => sep === "|" || sep === "||")) return "uncounted";
++  const piped = seps.includes("|");
++  if (seps.some((sep) => sep === "||" || sep === "&")) return "uncounted";
++  if (piped && !pipefailOn(segments, seps)) return "uncounted";
+   if (seps.slice(at).includes(";")) return "uncounted";
+   // 经审批执行的那次，结果常常不在任何一轮的事件里（退出码 -1）：和复跑门一样算已运行、结果待核，不挡。
+   if (run.approved && run.exitCode === -1) return "pending";
+   if (run.exitCode === 0) return "passed";
+-  return at === segments.length - 1 ? "failed" : "uncounted";
++  return !piped && at === segments.length - 1 ? "failed" : "uncounted";
+ }
+ 
+ /**
+- * 必需项点了名的测试命令（bun test、pytest……），要在这张卡里实际跑过、最后一次退出码为 0（交付前审计 F01）：
+- * 自查只是员工的自述，任务卡上的运行记录才是证据。没点名命令的必需项、交付物（测试报告……）不在这里看，
+- * 交给文字比对。退出码归不到测试本身的运行（接了管道、|| true……）不算，看前一次算得上的。
++ * 必需项点了名的测试工具（bun test、pytest……），要在这张卡里实际跑过、最后一次退出码为 0（交付前审计 F01）：
++ * 自查只是员工的自述，任务卡上的运行记录才是证据。只认工具（和脚本名），参数不论（审查 F01 重做）。
++ * 没点名工具的必需项、交付物（测试报告……）不在这里看，交给文字比对。退出码归不到测试本身的运行
++ * （接了管道、|| true……）不算，看前一次算得上的。
+  */
+ export function requiredTestRunsMissing(
+   required: readonly string[],
+@@ -657,17 +765,13 @@ export function requiredTestRunsMissing(
+   const missing: MissingTestRun[] = [];
+   for (const item of required) {
+     if (!isStrictTestKind(item)) continue;
+-    for (const command of new Set(
+-      namedTestCommands(item).map(sameTestCommand),
+-    )) {
++    for (const command of requiredTestTools(item)) {
+       let last: { run: CardCommandRun; outcome: string } | undefined;
+       let ignored: string | undefined;
+-      let similar: string | undefined;
+       for (const run of runs) {
+         const outcome = testRunOutcome(run, command);
+         if (outcome === "uncounted") ignored = run.command;
+         else if (outcome) last = { run, outcome };
+-        else if (ranWithArguments(run, command)) similar = run.command;
+       }
+       if (!last)
+         missing.push({
+@@ -675,7 +779,6 @@ export function requiredTestRunsMissing(
+           command,
+           why: "not_run",
+           ...(ignored ? { ignored } : {}),
+-          ...(similar ? { similar } : {}),
+         });
+       else if (last.outcome === "failed")
+         missing.push({
+@@ -690,13 +793,6 @@ export function requiredTestRunsMissing(
+   return missing;
+ }
+ 
+-/** 这次运行里有一段是点名的命令再加参数（`pytest -q` 对 `pytest`）：不算跑过，只拿来在挡回时提示。 */
+-function ranWithArguments(run: CardCommandRun, command: string): boolean {
+-  return shellSegments(run.command).segments.some((segment) =>
+-    segmentCommand(segment).startsWith(`${command} `),
+-  );
+-}
+-
+ /** 挡回时念给员工的一句：缺哪条运行、怎么补。 */
+ export function missingTestRunReason(
+   missing: readonly MissingTestRun[],
+@@ -705,8 +801,8 @@ export function missingTestRunReason(
+     line.why === "failed"
+       ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
+       : line.ignored
+-        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 接了管道、|| 或后面还接着别的命令，看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
+-        : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 的记录。${line.similar ? `卡上跑过的是 \`${line.similar}\`，必需项点名的是 \`${line.command}\`，请按点名的命令原样运行一次。` : ""}用 computer_run_command 实际跑一次，通过后再交。`,
++        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 接了管道、||、后台 &、后面还接着别的命令，或者写法读不准（注释、括号、here-doc……），看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
++        : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 并通过的记录。用 computer_run_command 实际跑一次（参数不限），通过后再交。`,
+   );
+   return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;
+ }
+diff --git a/xiongbao/server/tests/delivery-tools.integration.test.ts b/xiongbao/server/tests/delivery-tools.integration.test.ts
+index a56745f..84ffafe 100644
+--- a/xiongbao/server/tests/delivery-tools.integration.test.ts
++++ b/xiongbao/server/tests/delivery-tools.integration.test.ts
+@@ -2782,7 +2782,7 @@ describe("deliver_task re-runs the checks it names (borrowed improvements PR 5)"
+       testedClaim,
+     );
+     expect(answer.bounced).toBe(true);
+-    expect(String(answer.reason)).toContain("没找到跑过 bun test 的记录");
++    expect(String(answer.reason)).toContain("没找到跑过 bun test 并通过的记录");
+     expect(answer.missing).toEqual(["bun test"]);
+     expect((await cardRow(card.tenantId, card.cardId))?.deliverableRef).toBe(
+       null,
+diff --git a/xiongbao/server/tests/required-test-runs.test.ts b/xiongbao/server/tests/required-test-runs.test.ts
+index f7a3345..bdf2a81 100644
+--- a/xiongbao/server/tests/required-test-runs.test.ts
++++ b/xiongbao/server/tests/required-test-runs.test.ts
+@@ -71,14 +71,14 @@ test("bun run test counts for bun test; items without a named command are left t
+ });
+ 
+ /*
+- * 审查 F01 #0/#6：命令按 shell 分隔符切段，每段要整段等于点名的命令，子串不算；退出码只在能归因到测试那段时才用。
++ * 审查 F01 #0/#6：命令按 shell 分隔符切段，要有一段真的在跑点名的工具（参数不论），提到它不算；退出码只在能归因到测试那段时才用。
+  */
+ const approvedRun = (command: string, exitCode: number): CardCommandRun => ({
+   ...ran(command, exitCode),
+   approved: true,
+ });
+ 
+-test("only a segment that is exactly the named command counts as running it", () => {
++test("only a segment that runs the named tool counts as running it", () => {
+   // echo、grep 里提到命令不算跑过；最后一次真跑的是失败的那次。
+   expect(
+     requiredTestRunsMissing(
+@@ -99,13 +99,13 @@ test("only a segment that is exactly the named command counts as running it", ()
+   expect(
+     requiredTestRunsMissing(["go test"], [ran("cargo test", 0)]),
+   ).toMatchObject([{ why: "not_run" }]);
+-  for (const narrower of ["bun test tests/a.test.ts", "bun run test:e2e"])
+-    expect(
+-      requiredTestRunsMissing(
+-        ["bun test"],
+-        [ran("bun test", 1), ran(narrower, 0)],
+-      ),
+-    ).toMatchObject([{ why: "failed", ran: "bun test", exitCode: 1 }]);
++  // 别的脚本（bun run test:e2e）不是 bun test。
++  expect(
++    requiredTestRunsMissing(
++      ["bun test"],
++      [ran("bun test", 1), ran("bun run test:e2e", 0)],
++    ),
++  ).toMatchObject([{ why: "failed", ran: "bun test", exitCode: 1 }]);
+   // 引号里的分隔符不切：整条是 bash -c "…"，不是那条命令。
+   expect(
+     requiredTestRunsMissing(["bun test"], [ran('bash -c "bun test"', 0)]),
+@@ -209,24 +209,188 @@ test("an item naming a test command is always checked against the runs", () => {
+ });
+ 
+ /*
+- * 审查 F01 跟进 #4：卡上跑过带参数的同一命令时，挡回文案点出跑的是哪条、点名的是哪条；匹配规则不放宽。
++ * 审查 F01 重做（Codex P1）：参数不再比对。卡上跑过带参数的同一工具（`go test ./...` 对 `go test`），通过就算数。
+  */
+-test("a run of the named command with extra arguments is named in the bounce but does not count", () => {
+-  for (const [item, command, other] of [
+-    ["go test", "go test", "go test ./..."],
+-    ["pytest", "pytest", "pytest -q"],
+-    ["bun test", "bun test", "bun test --coverage"],
+-  ] as const) {
+-    const missing = requiredTestRunsMissing([item], [ran(other, 0)]);
+-    expect(missing).toEqual([
+-      { item, command, why: "not_run", similar: other },
+-    ]);
+-    expect(missingTestRunReason(missing)).toContain(
+-      `卡上跑过的是 \`${other}\`，必需项点名的是 \`${command}\`，请按点名的命令原样运行一次`,
+-    );
++test("a passing run of the named tool with extra arguments counts", () => {
++  for (const [item, other] of [
++    ["go test", "go test ./..."],
++    ["pytest", "pytest -q"],
++    ["bun test", "bun test --coverage"],
++  ] as const)
++    expect(requiredTestRunsMissing([item], [ran(other, 0)])).toEqual([]);
++});
++
++/*
++ * 审查 F01 重做 #1：必需项只认它点名的是哪个测试工具（bun test、npm run <脚本>、pytest……），参数不论；
++ * 脚本名是要求的一部分。路径、脚本名里的工具名（tests/jest.config.test.ts、./vitest/、test:jest）不是又一个工具。
++ */
++test("an item requires exactly the test tools it names", () => {
++  for (const [item, tools] of [
++    ["bun test tests/a.test.ts 通过", ["bun test"]],
++    ["npm run test:e2e 必须通过", ["npm run test:e2e"]],
++    ["单测:bun test 通过", ["bun test"]],
++    ["测试:pytest 全部通过", ["pytest"]],
++    ["1.pytest tests/ 通过", ["pytest"]],
++    ["自测-pytest 通过", ["pytest"]],
++    ["test:jest 通过", ["jest"]],
++    ["bun test/pytest 都要通过", ["bun test", "pytest"]],
++    ["jest/vitest 全部通过", ["jest", "vitest"]],
++    ["bun test & pytest 都通过", ["bun test", "pytest"]],
++    ["bun test tests/a.test.ts,pytest tests/", ["bun test", "pytest"]],
++    ["pytest -k foo;bun test", ["pytest", "bun test"]],
++    ["bun test tests/a.test.ts&&pytest", ["bun test", "pytest"]],
++    ["bun test tests/a.test.ts\npytest -q", ["bun test", "pytest"]],
++    ["bun test tests/jest.config.test.ts", ["bun test"]],
++    ["go test ./vitest/...", ["go test"]],
++    ["npm run test:jest", ["npm run test:jest"]],
++    ["跑“bun test tests/a.test.ts”通过", ["bun test"]],
++    ["“pytest -k foo”通过", ["pytest"]],
++    ["python -m pytest 通过", ["pytest"]],
++    ["mocha 全部通过", ["mocha"]],
++    ["cargo test 通过", ["cargo test"]],
++  ] as const)
++    expect(
++      requiredTestRunsMissing([item], []).map((line) => line.command),
++    ).toEqual([...tools]);
++});
++
++/*
++ * 审查 F01 重做 #2：退出码为 0、真的跑了那个工具（参数不论）的一次运行就满足要求；别的工具、别的脚本不算。
++ */
++test("a passing run of the tool with any arguments meets the item; another tool or script does not", () => {
++  for (const item of ["bun test", "bun test tests/a.test.ts 通过"])
++    for (const command of [
++      "bun test",
++      "bun test tests/a.test.ts",
++      "bun run test",
++      "CI=1 bun test 2>&1",
++      "cd xiongbao && bun test",
++    ])
++      expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
++  expect(
++    requiredTestRunsMissing(["npm run test:e2e"], [ran("npm run test:e2e", 0)]),
++  ).toEqual([]);
++  for (const other of ["npm run lint", "npm test", "npm run test:e2e-smoke"])
++    expect(
++      requiredTestRunsMissing(["npm run test:e2e"], [ran(other, 0)]),
++    ).toMatchObject([{ command: "npm run test:e2e", why: "not_run" }]);
++  for (const other of ["bun run test:e2e", "bunx tsc"])
++    expect(
++      requiredTestRunsMissing(["bun test"], [ran(other, 0)]),
++    ).toMatchObject([{ command: "bun test", why: "not_run" }]);
++  for (const command of ["python -m pytest -q", "python3 -m pytest tests/"])
++    expect(requiredTestRunsMissing(["pytest"], [ran(command, 0)])).toEqual([]);
++  expect(
++    requiredTestRunsMissing(["mocha"], [ran("mocha --recursive", 0)]),
++  ).toEqual([]);
++  expect(
++    requiredTestRunsMissing(
++      ["bun test tests/a.test.ts"],
++      [ran("bun test tests/a.test.ts", 1)],
++    ),
++  ).toMatchObject([{ command: "bun test", why: "failed", exitCode: 1 }]);
++});
++
++/*
++ * 审查 F01 重做 #3：挡回时念出工具（和脚本名）。
++ */
++test("the bounce names the tool and the script", () => {
++  expect(
++    missingTestRunReason(
++      requiredTestRunsMissing(["bun test tests/a.test.ts 通过"], []),
++    ),
++  ).toContain("没找到跑过 bun test 并通过的记录");
++  expect(
++    missingTestRunReason(requiredTestRunsMissing(["npm run test:e2e"], [])),
++  ).toContain("没找到跑过 npm run test:e2e 并通过的记录");
++});
++
++/*
++ * 审查 F01 重做 #4：真 bash 里没跑 bun test、或者它的退出码被盖掉的写法都不算通过；shell 读不准的（注释、子 shell、
++ * ANSI-C 引号、here-doc、后台 &）整次不算。
++ */
++test("a run where bash does not run the tool, or masks its status, never counts as a pass", () => {
++  for (const command of [
++    "echo done # ; bun test",
++    "(exit 0)#; bun test",
++    "(true)#&& bun test",
++    "bun test 2>$(mktemp)#|| true",
++    "echo $'\\' ; bun test #'",
++    "cat <<EOF\nbun test",
++    "cat <<-EOF\nbun test",
++    "bun test &",
++    "bun test || true",
++    "bun test; true",
++    "bun test | tee out.log",
++    "echo bun test",
++    "true # bun test",
++    "echo done #; bun test",
++    "echo done;# bun test",
++    "#bun test",
++    "echo X$(true; bun test x)",
++    "echo `true; bun test x`",
++  ]) {
++    expect(
++      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
++    ).toMatchObject([{ why: "not_run" }]);
++    // 前面一次真跑失败了：这次也盖不掉它。
++    expect(
++      requiredTestRunsMissing(
++        ["bun test"],
++        [ran("bun test", 1), ran(command, 0)],
++      ),
++    ).toMatchObject([{ why: "failed", ran: "bun test" }]);
+   }
+-  // 什么相近的都没跑：照旧，不带这句。
++});
++
++/*
++ * 审查 F01 重做 #5：老老实实跑的照样算：`#` 不在词首不是注释，引号里的不切；开了 pipefail 的管道 0 就是都过了。
++ * 没开 pipefail 的管道照旧不算。
++ */
++test("honest runs still count, a pipeline only under pipefail", () => {
++  for (const command of [
++    "cd xiongbao && bun test",
++    "set -o pipefail; bun test | tail",
++    "set -euo pipefail\nbun test 2>&1 | tail -50",
++    "bun test # quick",
++    'echo "a # b" ; bun test',
++    "echo a#b && bun test",
++    "echo $# && bun test",
++    "# note\nbun test",
++    "bun test -t 'a (b) | c'",
++  ])
++    expect(requiredTestRunsMissing(["bun test"], [ran(command, 0)])).toEqual(
++      [],
++    );
++  for (const command of [
++    "bun test 2>&1 | tail -50",
++    "true || set -o pipefail; bun test | tail",
++    "set -o pipefail; set +o pipefail; bun test | tail",
++  ])
++    expect(
++      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
++    ).toMatchObject([{ why: "not_run" }]);
++  // pipefail 下管道非 0：分不清是谁没过，不算数。
+   expect(
+-    missingTestRunReason(requiredTestRunsMissing(["go test"], [ran("ls", 0)])),
+-  ).not.toContain("卡上跑过的是");
++    requiredTestRunsMissing(
++      ["bun test"],
++      [ran("bun test", 0), ran("set -o pipefail; bun test | tail", 1)],
++    ),
++  ).toEqual([]);
++});
++
++/*
++ * 审查 F01 重做 #6：同一条命令里先把工具名换成别的（函数、alias、hash、PATH=）再跑，不算。
++ */
++test("a run that first redefines the tool does not count", () => {
++  for (const command of [
++    "function bun { true; }; bun test",
++    "bun() { true; }; bun test",
++    "shopt -s expand_aliases\nalias bun=true\nbun test",
++    "hash -p /bin/true bun; bun test",
++    "PATH=/tmp/fake bun test",
++  ])
++    expect(
++      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
++    ).toMatchObject([{ why: "not_run" }]);
+ });
+-- 
+2.43.0
+
+
+From f1c905a632bdf33e1c59d85ac16a4ca8d82cc95b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 13:27:32 +0000
+Subject: [PATCH 2/2] =?UTF-8?q?=E4=BA=A4=E4=BB=98=EF=BC=9A=E5=BF=85?=
+ =?UTF-8?q?=E9=9C=80=E6=B5=8B=E8=AF=95=E7=9A=84=E8=BF=90=E8=A1=8C=E8=AE=B0?=
+ =?UTF-8?q?=E5=BD=95=E6=94=B9=E4=B8=BA=E5=8F=AA=E8=AE=A4=E7=99=BD=E5=90=8D?=
+ =?UTF-8?q?=E5=8D=95=E5=86=99=E6=B3=95=EF=BC=88=E5=AE=A1=E6=9F=A5=20F01?=
+ =?UTF-8?q?=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+对抗核验在真 bash 里造出约 30 条退出 0、但 bun 没跑或失败被盖掉的写法。不再逐条拦已知花招，改成只认白名单形状：
+- 命令只能有可打印 ASCII 和空格、制表符、换行；注释、反引号、<、括号、花括号、cd 参数以外的引号和 $( ) 一律不算；
+- 测试段前面只能是 cd/pushd/popd、export 或赋值（PATH、BASH_*、npm_config_*、NODE_OPTIONS 等不行）、
+  set -e/-u/-x/-o pipefail、source 虚拟环境 activate，或另一条白名单测试命令；
+- 测试段必须是最后一段（只能用 && 接别的白名单测试命令），管道只接 tail/head/tee/cat/grep/less 且要开 pipefail；
+- 测试段可包 timeout/env/npx/bunx/pnpm exec/dlx/yarn/uv run/poetry run/python -m，包管理器可指定目录；
+  带 --help、--version、--collect-only、--no-run、--listTests、-list、--script-shell 等不跑用例的参数不算；
+- 不在白名单里、但最后一段就是那个工具且非 0：照样记失败。
+必需项认工具：路径里 - 后面的工具名、跟在工具后面括注里的工具名不算；pytest-asyncio 算 pytest；
+isStrictTestKind 和 requiredTestTools 用同一份读法，不再对不上。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MJUqVcFToyopKbNJ4sEoWY
+---
+ xiongbao/server/src/tasks/evidence-gate.ts    | 763 +++++++++++++++---
+ .../server/tests/required-test-runs.test.ts   | 389 ++++++++-
+ 2 files changed, 1008 insertions(+), 144 deletions(-)
+
+diff --git a/xiongbao/server/src/tasks/evidence-gate.ts b/xiongbao/server/src/tasks/evidence-gate.ts
+index c7cc225..08559d9 100644
+--- a/xiongbao/server/src/tasks/evidence-gate.ts
++++ b/xiongbao/server/src/tasks/evidence-gate.ts
+@@ -398,10 +398,6 @@ export function requiredItemMet(
+   return parts.length > 0 && parts.every((part) => partMet(part, whole));
+ }
+ 
+-/** 必需项里点了名的测试命令。 */
+-const TEST_COMMAND =
+-  /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b|\bvitest\b|\bjest\b|\bmocha\b/gi;
+-
+ /** 必需项是「测试 / 校验 / 验证 / 核对」这一类：含这些词之一，或点了名的测试命令。 */
+ export function isTestKind(required: string): boolean {
+   if (/测试|校验|验证|核对|自测/.test(required)) return true;
+@@ -482,10 +478,12 @@ export function fixLinesFor(missing: readonly string[]): string[] {
+   );
+ }
+ 
++/**
++ * 必需项里点了名的测试命令：和运行记录关卡读的是同一份（{@link requiredTestTools}），「只认运行证据」和「要哪些工具」
++ * 两种读法不会对不上（审查 F01 白名单：`pytest-asyncio 用例通过` 两边都要 pytest，`e2e-jest` 两边都不算点名）。
++ */
+ function namedTestCommands(text: string): string[] {
+-  return (text.match(TEST_COMMAND) ?? []).map((command) =>
+-    command.toLowerCase().replace(/\s+/g, " "),
+-  );
++  return requiredTestTools(text);
+ }
+ 
+ const TEST_WORD =
+@@ -536,8 +534,8 @@ function testEvidenceFor(required: string): (segment: string) => boolean {
+     if (!passEvidenceIn(segment)) return false;
+     if (commands.length === 0) return true;
+     // 点了名就要同一个命令：npm test 的通过记录不能顶 bun test（交付前审计 F01）。
+-    const lower = segment.toLowerCase().replace(/\s+/g, " ");
+-    return commands.some((command) => lower.includes(command));
++    const named = namedTestCommands(segment);
++    return commands.some((command) => named.includes(command));
+   };
+ }
+ 
+@@ -554,19 +552,31 @@ const packageScript = (manager: string, script: string) =>
+  * 不认参数（审查 F01 重做）。
+  */
+ const TOOL_IN_TEXT =
+-  /(?<!\w)(?:(bun|npm|pnpm|yarn)\s+(?:run\s+)?(test(?:[:.-][\w:.-]*)?)(?!\w)|(pytest|jest|vitest|mocha)(?![\w-]|\.\w)|(go|cargo)\s+test(?![\w-]|\.\w))/gi;
++  /(?<!\w)(?:(bun|npm|pnpm|yarn)\s+(?:run\s+)?(test(?:[:.-][\w:.-]*)?)(?!\w)|(pytest|jest|vitest|mocha)(?!\w|\.\w)|(go|cargo)\s+test(?![\w-]|\.\w))/gi;
+ 
+ /**
+- * 一段文字里点名的测试工具，按出现先后、不重复。路径里的工具名（`tests/jest.config.test.ts`、`./vitest/...`）
+- * 不算；紧跟在上一个工具后面的 /（`jest/vitest`、`bun test/pytest`）是并列。脚本名里的（`npm run test:jest`）
+- * 已经是那个脚本的一部分。
++ * 一段文字里点名的测试工具，按出现先后、不重复。路径里的工具名（`tests/jest.config.test.ts`、`./vitest/...`、
++ * `tests/e2e-jest`）不算；紧跟在上一个工具后面的 /（`jest/vitest`、`bun test/pytest`）是并列。脚本名里的
++ * （`npm run test:jest`）已经是那个脚本的一部分。跟在一个工具后面的括注里提到的工具是解释，不是又一个要求：
++ * 「bun test（含 jest 兼容用例）」只要 bun test。工具名后面接 `-` 的是它的插件、配套（`pytest-asyncio`），算这个工具。
+  */
+ export function requiredTestTools(text: string): string[] {
+   const tools: string[] = [];
++  const starts: number[] = [];
++  const asides = [...text.matchAll(/[（(][^（）()]*[）)]/g)].map((aside) => ({
++    open: aside.index ?? 0,
++    close: (aside.index ?? 0) + aside[0].length,
++  }));
+   let lastEnd = -1;
+   for (const match of text.matchAll(TOOL_IN_TEXT)) {
+     const start = match.index ?? 0;
+     if (text[start - 1] === "/" && lastEnd !== start - 1) continue;
++    if (text[start - 1] === "-" && /\w/.test(text[start - 2] ?? "")) continue;
++    const aside = asides.find(
++      ({ open, close }) => open < start && start < close,
++    );
++    if (aside && starts.some((earlier) => earlier < aside.open)) continue;
++    starts.push(start);
+     lastEnd = start + match[0].length;
+     const [, manager, script, single, compiled] = match;
+     // 脚本名后面的句末标点（`npm run test:e2e.`）不算；单写 Test 的当 test，别的脚本名照写的比。
+@@ -583,23 +593,6 @@ export function requiredTestTools(text: string): string[] {
+   return tools;
+ }
+ 
+-/** 一段命令（已切成 shell 词）跑的是哪个测试工具；开头的环境变量赋值（`CI=1`）不算。不是测试工具时 undefined。 */
+-function segmentTool(segment: readonly string[]): string | undefined {
+-  const words = [...segment];
+-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0] ?? "")) words.shift();
+-  const [first = "", second = "", third = ""] = words;
+-  if (/^(?:bun|npm|pnpm|yarn)$/.test(first)) {
+-    const script = second === "run" ? third : second;
+-    return TEST_SCRIPT.test(script) ? packageScript(first, script) : undefined;
+-  }
+-  if (/^(?:pytest|jest|vitest|mocha)$/.test(first)) return first;
+-  if (/^python(?:\d+(?:\.\d+)?)?$/.test(first) && second === "-m")
+-    return third === "pytest" ? "pytest" : undefined;
+-  if ((first === "go" || first === "cargo") && second === "test")
+-    return `${first} test`;
+-  return undefined;
+-}
+-
+ /** 一个点了名的测试工具，这张卡里没跑过，或最后一次没通过。 */
+ export type MissingTestRun = {
+   item: string;
+@@ -609,147 +602,653 @@ export type MissingTestRun = {
+   /** 最后那次实际跑的命令和退出码（why 为 failed 时）。 */
+   ran?: string;
+   exitCode?: number;
+-  /** 没算上的最后一次运行（接了管道、|| 之类，或写法读不准，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
++  /** 没算上的最后一次运行（不是白名单里的写法，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
+   ignored?: string;
+ };
+ 
+-/**
+- * 按 bash 的读法把一条命令切成段、每段切成词（去掉引号）：`seps[i]` 是第 i 段和第 i+1 段之间的分隔符
+- * （`&&`、`||`、`;`（含换行）、`|`、`&`）。词首的 `#` 起注释到行尾。
++/*
++ * 运行记录只认白名单里的写法（审查 F01 白名单）。不再一条条拦已知的花招（exit、eval、trap、改 PATH……），而是只认下面这些
++ * 形状，别的一律不算（读不准就不算）：
+  *
+- * 读不准就整条返回 undefined，这次运行不算（审查 F01 重做）：引号没配对、`$'…'`、here-doc（`<<`）、括号（子 shell、
+- * 函数、`$( )`）、反引号、`${ }`、双引号里的 `$( )` 和反引号；以及同一条命令里先换掉工具的写法：`function`、
+- * `alias`、`hash`、改 `PATH`。
++ * 1. 只有可打印 ASCII 和空格、制表符、换行：别的空白 bash 不拿来分词（`X=1<U+00A0>bun test` 是一个赋值加 `test`）；
++ * 2. 没有注释 `#`、反引号、`<`（输入重定向、here-doc、进程替换）、括号和花括号（子 shell、函数、花括号展开）、`$'…'`，
++ *    `\` 只能是续行；引号和 `$( )` 只能出现在 cd / pushd 的参数里，`$( )` 里只能是 git rev-parse、pwd、dirname、realpath、
++ *    echo（可以接 `2>/dev/null` 和 `||`）；
++ * 3. 按换行、`;`、`&&` 切段（有 `||`、后台 `&` 就整条不算），测试段前面每段只能是：cd / pushd / popd、export 或赋值
++ *    （{@link RISKY_NAME} 里的名字不行）、set 打开 -e/-u/-x/pipefail、source 虚拟环境的 bin/activate，或者另一条白名单里的
++ *    测试命令；
++ * 4. 测试段：开头可以有赋值，可以包 timeout、env、npx、bunx、pnpm exec / dlx、yarn、uv run、poetry run、python -m，
++ *    包管理器可以先指定目录（npm --prefix / -w、pnpm -C / --filter、yarn workspace、bun --cwd），参数不论，但不能有
++ *    不跑用例的参数（--help、--version、--collect-only、--no-run、--listTests、--script-shell……，见 {@link idleArgument}）；
++ * 5. 测试段后面只能用 `&&` 接别的白名单测试命令；整条最后一段可以接管道，但只能接 tail/head/tee/cat/grep/less，而且前面
++ *    要有 set -o pipefail；输出重定向（`2>&1`、`> 文件`）随便。
++ *
++ * Windows 电脑上命令由 powershell.exe 跑（agent-computer/src/shell.ts），运行记录里看不出是哪种电脑：上面的白名单本身就把
++ * PowerShell 的花招（`<# #>` 注释、`Set-Alias`、`$env:Path = …`、`function`、反引号转义）排除在外。
+  */
+-function shellShape(
+-  command: string,
+-): { segments: string[][]; seps: string[] } | undefined {
+-  const segments: string[][] = [];
+-  const seps: string[] = [];
+-  let words: string[] = [];
+-  let word = "";
+-  let inWord = false;
++
++/** 一个 shell 词：去掉引号后的字面，和它里面带了什么。 */
++type ShellWord = {
++  text: string;
++  quoted: boolean;
++  /** 里面每个 `$( )` 的内容。 */
++  subst: string[];
++  /** 有 `$NAME` / `${NAME}`。 */
++  expands: boolean;
++  /** 有没加引号的 `*`、`?`、`[`。 */
++  glob: boolean;
++};
++type ShellRedirect = { op: string; target: ShellWord };
++type ShellCommand = { words: ShellWord[]; redirects: ShellRedirect[] };
++/** 用 `;`（含换行）、`&&`、`||`、`&` 分开的一段；一段可以是管道，pipeline 是管道里的各条命令。 */
++type ShellShape = {
++  segments: { pipeline: ShellCommand[] }[];
++  /** `seps[i]` 在第 i 段后面；结尾的 `&` 也留着（这时比段数多一个）。 */
++  seps: string[];
++};
++
++const plainWord = (word: ShellWord) =>
++  !word.quoted && word.subst.length === 0 && !word.expands && !word.glob;
++
++/**
++ * 按白名单的读法把命令切成段、命令和词；读不准（见上面第 1、2 条）就是 undefined。
++ */
++function shellShapeOf(command: string): ShellShape | undefined {
++  if (!/^[\x20-\x7e\t\n]*$/.test(command)) return undefined;
++  if (/[#`<]|\\(?!\n)/.test(command)) return undefined;
++  const text = command.replace(/\\\n/g, "");
++  type Token =
++    | { kind: "word"; word: ShellWord }
++    | { kind: "op"; op: string }
++    | { kind: "redirect"; op: string };
++  const tokens: Token[] = [];
++  let word: ShellWord | undefined;
++  const current = () => {
++    word ??= {
++      text: "",
++      quoted: false,
++      subst: [],
++      expands: false,
++      glob: false,
++    };
++    return word;
++  };
+   const endWord = () => {
+-    if (inWord) words.push(word);
+-    word = "";
+-    inWord = false;
++    if (word) tokens.push({ kind: "word", word });
++    word = undefined;
+   };
+-  const cut = (sep: string) => {
+-    endWord();
+-    segments.push(words);
+-    seps.push(sep);
+-    words = [];
++  /** 从 `$` 起读一个展开，返回读到哪里；读不准是 -1。 */
++  const dollar = (at: number): number => {
++    const rest = text.slice(at + 1);
++    if (rest.startsWith("(")) {
++      const close = text.indexOf(")", at + 2);
++      const body = close < 0 ? "" : text.slice(at + 2, close);
++      if (close < 0 || /[()"'$\n{}]/.test(body)) return -1;
++      current().subst.push(body);
++      current().text += `$(${body})`;
++      return close;
++    }
++    const name = /^(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/.exec(
++      rest,
++    )?.[0];
++    if (!name) return -1;
++    current().expands = true;
++    current().text += `$${name}`;
++    return at + name.length;
+   };
+-  for (let index = 0; index < command.length; index++) {
+-    const char = command[index] ?? "";
+-    const next = command[index + 1] ?? "";
++  for (let index = 0; index < text.length; index++) {
++    const char = text[index] ?? "";
++    const next = text[index + 1] ?? "";
+     if (char === "'") {
+-      const stop = command.indexOf("'", index + 1);
++      const stop = text.indexOf("'", index + 1);
+       if (stop < 0) return undefined;
+-      word += command.slice(index + 1, stop);
+-      inWord = true;
++      current().text += text.slice(index + 1, stop);
++      current().quoted = true;
+       index = stop;
+     } else if (char === '"') {
++      current().quoted = true;
+       let at = index + 1;
+-      for (; at < command.length && command[at] !== '"'; at++) {
+-        const inner = command[at] ?? "";
+-        if (inner === "`" || /^\$[({]/.test(command.slice(at, at + 2)))
+-          return undefined;
+-        if (inner === "\\" && /[$`"\\\n]/.test(command[at + 1] ?? "")) at++;
+-        word += command[at] ?? "";
++      for (; at < text.length && text[at] !== '"'; at++) {
++        if (text[at] === "$") {
++          at = dollar(at);
++          if (at < 0) return undefined;
++        } else current().text += text[at];
+       }
+-      if (at >= command.length) return undefined;
+-      inWord = true;
++      if (at >= text.length) return undefined;
+       index = at;
+-    } else if (char === "\\") {
+-      if (next !== "\n") {
+-        word += next;
+-        inWord = true;
+-      }
+-      index++;
+-    } else if (
+-      "()`".includes(char) ||
+-      (char === "$" && "({'[".includes(next)) ||
+-      (char === "<" && next === "<")
+-    )
+-      return undefined;
+-    else if (char === "#" && !inWord) {
+-      while (index + 1 < command.length && command[index + 1] !== "\n") index++;
+-    } else if (char === "&" && next === "&") {
+-      cut("&&");
+-      index++;
+-    } else if (char === "|" && next === "|") {
+-      cut("||");
+-      index++;
++    } else if (char === "$") {
++      index = dollar(index);
++      if (index < 0) return undefined;
++    } else if ("(){}".includes(char)) return undefined;
++    else if (char === " " || char === "\t") endWord();
++    else if (char === "\n") {
++      endWord();
++      tokens.push({ kind: "op", op: "\n" });
++    } else if (char === ";") {
++      if (next === ";" || next === "&") return undefined;
++      endWord();
++      tokens.push({ kind: "op", op: ";" });
++    } else if (char === "&") {
++      endWord();
++      if (next === "&") {
++        tokens.push({ kind: "op", op: "&&" });
++        index++;
++      } else if (next === ">") {
++        const append = text[index + 2] === ">";
++        tokens.push({ kind: "redirect", op: append ? "&>>" : "&>" });
++        index += append ? 2 : 1;
++      } else tokens.push({ kind: "op", op: "&" });
+     } else if (char === "|") {
+-      cut("|");
+-      if (next === "&") index++;
+-    } else if (char === ";" || char === "\n") cut(";");
+-    else if (char === "&" && next !== ">" && !/[<>]$/.test(word)) cut("&");
+-    else if (/\s/.test(char)) endWord();
+-    else {
+-      word += char;
+-      inWord = true;
++      endWord();
++      if (next === "|") {
++        tokens.push({ kind: "op", op: "||" });
++        index++;
++      } else if (next === "&") {
++        tokens.push({ kind: "op", op: "|&" });
++        index++;
++      } else tokens.push({ kind: "op", op: "|" });
++    } else if (char === ">") {
++      // `2>`：紧挨着的数字是文件描述符，不是一个词。
++      if (word && /^\d+$/.test(word.text) && plainWord(word)) word = undefined;
++      endWord();
++      const op =
++        /^(?:>>|>&|>\|)/.exec(text.slice(index, index + 2))?.[0] ?? ">";
++      tokens.push({ kind: "redirect", op });
++      index += op.length - 1;
++    } else {
++      if ("*?[".includes(char)) current().glob = true;
++      current().text += char;
+     }
+   }
+   endWord();
+-  segments.push(words);
+-  // 结尾的 `;`（`bun test;`）不算一段；结尾的 `&` 是放到后台，留着。
+-  while (
+-    segments.length > 1 &&
+-    segments.at(-1)?.length === 0 &&
+-    seps.at(-1) === ";"
+-  ) {
+-    segments.pop();
+-    seps.pop();
++
++  const segments: ShellShape["segments"] = [];
++  const seps: string[] = [];
++  let pipeline: ShellCommand[] = [];
++  let building: ShellCommand = { words: [], redirects: [] };
++  let redirect: string | undefined;
++  let previous: Token | undefined;
++  const empty = (value: ShellCommand) =>
++    value.words.length === 0 && value.redirects.length === 0;
++  for (const token of tokens) {
++    if (token.kind === "word") {
++      if (redirect) {
++        building.redirects.push({ op: redirect, target: token.word });
++        redirect = undefined;
++      } else building.words.push(token.word);
++    } else if (redirect) return undefined;
++    else if (token.kind === "redirect") redirect = token.op;
++    else if (token.op === "|" || token.op === "|&") {
++      if (empty(building)) return undefined;
++      pipeline.push(building);
++      building = { words: [], redirects: [] };
++    } else if (
++      token.op === "\n" &&
++      previous?.kind === "op" &&
++      ["&&", "||", "|", "|&"].includes(previous.op)
++    ) {
++      // `&&`、`||`、`|` 后面换行：bash 接着读下一行，不是新的一段。
++      continue;
++    } else {
++      const op = token.op === "\n" ? ";" : token.op;
++      if (empty(building)) {
++        // 空行、开头的换行、`;` 后面的换行：没有这一段。别的空段（`&& ;`、`| ;`）bash 也不认。
++        if (pipeline.length > 0 || op !== ";" || (seps.at(-1) ?? ";") !== ";")
++          return undefined;
++      } else {
++        pipeline.push(building);
++        segments.push({ pipeline });
++        seps.push(op);
++        pipeline = [];
++        building = { words: [], redirects: [] };
++      }
++    }
++    previous = token;
+   }
+-  const redefines = segments.some(
+-    (segment) =>
+-      /^(?:function|alias|hash)$/.test(segment[0] ?? "") ||
+-      segment.some((part) => part.startsWith("PATH=")),
+-  );
+-  return redefines ? undefined : { segments, seps };
++  if (redirect) return undefined;
++  if (!empty(building)) {
++    pipeline.push(building);
++    segments.push({ pipeline });
++  } else if (pipeline.length > 0) return undefined;
++  else if (seps.at(-1) === ";") seps.pop();
++  else if (seps.at(-1) === "&&" || seps.at(-1) === "||") return undefined;
++  return segments.length > 0 ? { segments, seps } : undefined;
++}
++
++/**
++ * 不能出现在命令里的环境变量名：改了 shell 自己（PATH、BASH_ENV、SHELLOPTS、IFS……），或者让测试工具读别处的配置、
++ * 先加载别的代码、换个可执行文件（npm_config_*、NODE_OPTIONS、PYTEST_ADDOPTS、PYTHONPATH、GOFLAGS、LD_PRELOAD……）。
++ * NODE_ENV 照常可以写。
++ */
++const RISKY_NAME =
++  /^(?:PATH|ENV|IFS|PS4|HOME|SHELL|SHELLOPTS|BASHOPTS|PROMPT_COMMAND|EXECIGNORE|BASH\w*|npm_\w*|YARN_\w*|PNPM_\w*|BUN_\w*|BUNFIG\w*|PYTHON\w*|PYTEST_\w*|UV_\w*|POETRY_\w*|CARGO\w*|RUST\w*|GO[A-Z0-9]*|LD_\w*|DYLD_\w*|XDG_\w*|NODE_(?!ENV$)\w*|JEST_\w*|VITEST\w*|MOCHA_\w*|\w*PATH|\w*_OPTIONS|\w*OPTS|\w*FLAGS|\w*PRELOAD\w*)$/i;
++
++const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=/;
++
++/** 一个赋值词（`NAME=value`）可以留着：名字不在 {@link RISKY_NAME} 里，值没有引号和 `$( )`。不是赋值时 undefined。 */
++function assignmentOk(word: ShellWord): boolean | undefined {
++  const name = ASSIGNMENT.exec(word.text)?.[1];
++  if (name === undefined) return undefined;
++  return !word.quoted && word.subst.length === 0 && !RISKY_NAME.test(name);
++}
++
++/** `$( )` 里只认这几种：找仓库根、当前目录、上一级目录（可以接 `2>/dev/null` 和 `|| echo .`）。 */
++const SUBST_PART =
++  "(?:git rev-parse(?: --?[A-Za-z-]+)*|pwd(?: -[LP])?|(?:dirname|realpath|echo) [A-Za-z0-9_./~@%+:,=-]+)(?: 2>/dev/null)?";
++const CD_SUBST = new RegExp(`^${SUBST_PART}(?: \\|\\| ${SUBST_PART})*$`);
++
++const ACTIVATE = /^\/?(?:[\w.-]+\/)*bin\/activate$/;
++
++/** 不跑用例的参数：不管哪个工具，出现就不算。`=` 后面带值的同样算。 */
++const IDLE_LONG =
++  /^(?:--(?:help|version|collect-only|co|no-run|listTests|list-tests|list|script-shell|dry-run|dryRun|showConfig|show-config|clearCache|clear-cache|fixtures|fixtures-per-test|markers|setup-plan|setup-only|cache-show|if-present|exec)|-(?:help|version|list|exec|toolexec))(?:=.*)?$/;
++
++/**
++ * 一个参数会不会让工具不跑用例：{@link IDLE_LONG}；单横线的短选项串里有 h 或 V（`-h`、`-qh`、`-V`；go 的单横线长选项
++ * 不拆，另认只编译的 `-c` 和只打印的 `-n`）；jest、vitest 和包管理器跑的脚本（可能是它们）里有 v（`-v` 是版本）。
++ */
++function idleArgument(argument: string, tool: string, script: boolean) {
++  if (IDLE_LONG.test(argument)) return true;
++  if (tool === "go test") return /^--?(?:c|n|h)$/.test(argument);
++  if (!/^-[A-Za-z]+$/.test(argument)) return false;
++  if (/[hV]/.test(argument)) return true;
++  return (script || tool === "jest" || tool === "vitest") && /v/.test(argument);
++}
++
++type ToolRead = { tool?: string; ok: boolean };
++
++/** 跑 `tool`、后面跟着这些参数：没有不跑用例的参数才是白名单里的写法。 */
++const finished = (
++  tool: string,
++  args: readonly string[],
++  script = false,
++): ToolRead => ({
++  tool,
++  ok: !args.some((argument) => idleArgument(argument, tool, script)),
++});
++
++/** 包管理器直接跑的二进制（`npx jest`、`pnpm vitest run`、`yarn jest`）。 */
++const BIN_TOOLS = new Set(["jest", "vitest", "mocha", "pytest"]);
++
++/**
++ * 一串词（开头的赋值已拿掉）跑的是哪个测试工具，和它是不是白名单里的写法（{@link ShellShape} 上面第 4 条）。
++ * `ok` 为 false 时 `tool` 仍是读出来的工具：用来判断这条命令是不是在跑它（不算数时挡回要说）。
++ */
++function toolRead(args: readonly string[], depth = 0): ToolRead {
++  const [first = "", ...rest] = args;
++  if (depth > 4) return { ok: false };
++  const wrapped = (skip: number, ok: boolean): ToolRead => {
++    const inner = toolRead(rest.slice(skip), depth + 1);
++    return { tool: inner.tool, ok: ok && inner.ok };
++  };
++  switch (first) {
++    case "timeout": {
++      let at = 0;
++      let ok = true;
++      for (; (rest[at] ?? "").startsWith("-"); at++) {
++        const flag = rest[at] ?? "";
++        if (flag === "-k" || flag === "-s") at++;
++        else if (
++          !/^(?:--foreground|--preserve-status|-v|--verbose|--kill-after=\S+|--signal=\S+)$/.test(
++            flag,
++          )
++        )
++          ok = false;
++      }
++      return wrapped(
++        at + 1,
++        ok && /^\d+(?:\.\d+)?[smhd]?$/.test(rest[at] ?? ""),
++      );
++    }
++    case "env": {
++      let at = 0;
++      let ok = true;
++      for (; at < rest.length; at++) {
++        const name = ASSIGNMENT.exec(rest[at] ?? "")?.[1];
++        if (name !== undefined) ok &&= !RISKY_NAME.test(name);
++        else if ((rest[at] ?? "").startsWith("-")) ok = false;
++        else break;
++      }
++      return wrapped(at, ok);
++    }
++    case "npx":
++    case "bunx": {
++      let at = 0;
++      let ok = true;
++      const flags =
++        first === "npx"
++          ? /^(?:-y|--yes|--no|--no-install|-q|--quiet)$/
++          : /^--bun$/;
++      for (; (rest[at] ?? "").startsWith("-"); at++)
++        if (!flags.test(rest[at] ?? "")) ok = false;
++      const bin = rest[at] ?? "";
++      if (!BIN_TOOLS.has(bin)) return { ok: false };
++      const read = toolRead(rest.slice(at), depth + 1);
++      return { tool: read.tool, ok: ok && read.ok };
++    }
++    case "uv":
++    case "poetry":
++      return rest[0] === "run"
++        ? wrapped(1, !(rest[1] ?? "").startsWith("-"))
++        : { ok: false };
++    case "pytest":
++    case "jest":
++    case "vitest":
++    case "mocha":
++      return {
++        tool: first,
++        ok:
++          finished(first, rest).ok &&
++          !(
++            first === "vitest" &&
++            /^(?:list|bench|init|typecheck)$/.test(rest[0] ?? "")
++          ),
++      };
++    case "go":
++    case "cargo":
++      return rest[0] === "test"
++        ? finished(`${first} test`, rest.slice(1))
++        : { ok: false };
++    case "bun":
++    case "npm":
++    case "pnpm":
++    case "yarn":
++      return managerRead(first, rest, depth);
++  }
++  if (/^python(?:\d+(?:\.\d+)?)?$/.test(first))
++    return rest[0] === "-m" && rest[1] === "pytest"
++      ? finished("pytest", rest.slice(2))
++      : { ok: false };
++  return { ok: false };
++}
++
++/** 包管理器能先写的指定目录的选项：选项名到它带不带一个值。 */
++const LOCATION_OPTIONS: Record<string, Record<string, boolean>> = {
++  bun: { "--cwd": true },
++  npm: {
++    "--prefix": true,
++    "-w": true,
++    "--workspace": true,
++    "--workspaces": false,
++    "--ws": false,
++  },
++  pnpm: {
++    "-C": true,
++    "--dir": true,
++    "--filter": true,
++    "-F": true,
++    "-r": false,
++    "--recursive": false,
++  },
++  yarn: { workspace: true, "--cwd": true },
++};
++
++/**
++ * 包管理器（bun、npm、pnpm、yarn）跑的测试：先可以指定目录，再是 test 脚本（`npm test`、`npm t`、`npm run[-script] test:e2e`、
++ * `pnpm test:e2e`）、bun 自己的 `bun test`，或者 pnpm / yarn 直接跑的二进制（`pnpm exec vitest`、`yarn jest`）。
++ * npm 跑脚本时 `--` 前面的横线参数是 npm 自己的配置（`--script-shell=true`、`--if-present` 会让脚本根本不跑），只认 `-s`、
++ * `--silent` 和指定目录的选项；pnpm、yarn、bun 把脚本名后面的参数都交给脚本。
++ */
++function managerRead(
++  manager: string,
++  rest: readonly string[],
++  depth: number,
++): ToolRead {
++  const options = LOCATION_OPTIONS[manager] ?? {};
++  let at = 0;
++  let ok = true;
++  for (; at < rest.length; at++) {
++    const word = rest[at] ?? "";
++    const [name = "", value] = word.split(/=(.*)/s);
++    if (name in options && (value === undefined || options[name])) {
++      if (options[name] && value === undefined) {
++        at++;
++        if ((rest[at] ?? "-").startsWith("-")) ok = false;
++      }
++    } else if (word.startsWith("-")) ok = false;
++    else break;
++  }
++  const sub = rest[at] ?? "";
++  const after = rest.slice(at + 1);
++  const script = (name: string, args: readonly string[]): ToolRead => {
++    if (!TEST_SCRIPT.test(name)) return { ok: false };
++    const tool = packageScript(manager, name);
++    const end = args.indexOf("--");
++    const own = manager !== "npm" ? [] : end < 0 ? args : args.slice(0, end);
++    let fine = ok;
++    for (let index = 0; index < own.length; index++) {
++      const word = own[index] ?? "";
++      if (!word.startsWith("-") || word === "-s" || word === "--silent")
++        continue;
++      const [name_ = "", value] = word.split(/=(.*)/s);
++      if (name_ in options && (value === undefined || options[name_])) {
++        if (options[name_] && value === undefined) index++;
++      } else fine = false;
++    }
++    const read = finished(tool, args, true);
++    return { tool, ok: fine && read.ok };
++  };
++  if (manager === "bun") {
++    if (sub === "test") {
++      const read = finished("bun test", after);
++      return { tool: read.tool, ok: ok && read.ok };
++    }
++    return sub === "run"
++      ? script(after[0] ?? "", after.slice(1))
++      : { ok: false };
++  }
++  if (manager === "npm") {
++    if (sub === "test" || sub === "t" || sub === "tst")
++      return script("test", after);
++    return sub === "run" || sub === "run-script"
++      ? script(after[0] ?? "", after.slice(1))
++      : { ok: false };
++  }
++  // pnpm、yarn：`run` 可以省；也能直接跑二进制。
++  if (sub === "run") return script(after[0] ?? "", after.slice(1));
++  if (TEST_SCRIPT.test(sub)) return script(sub, after);
++  const bin =
++    manager === "pnpm" && (sub === "exec" || sub === "dlx")
++      ? (after[0] ?? "")
++      : sub;
++  const binArgs = bin === sub ? after : after.slice(1);
++  if (!BIN_TOOLS.has(bin)) return { ok: false };
++  const read = toolRead([bin, ...binArgs], depth + 1);
++  return { tool: read.tool, ok: ok && read.ok };
+ }
+ 
+-/** 整条以 `set -o pipefail`（`set -euo pipefail`……）开头、后面没再动 set：管道里任何一段没过，整条就不是 0。 */
+-function pipefailOn(segments: readonly string[][], seps: readonly string[]) {
++/** 一条命令跑的是哪个测试工具、是不是白名单里的写法：开头的赋值、词和重定向都要读得准。 */
++function testCommandRead(command: ShellCommand): ToolRead {
++  let at = 0;
++  let ok = true;
++  for (; at < command.words.length; at++) {
++    const assigned = assignmentOk(command.words[at] as ShellWord);
++    if (assigned === undefined) break;
++    ok &&= assigned;
++  }
++  const words = command.words.slice(at);
++  // 引号、`$( )`、`$变量` 一律不认；通配符只在不会展开成选项的地方（`tests/*.test.ts` 可以，`*`、`--hel?` 不行）。
++  for (const word of words)
++    if (
++      word.quoted ||
++      word.subst.length > 0 ||
++      word.expands ||
++      (word.glob && /^[-*?[]/.test(word.text))
++    )
++      ok = false;
++  for (const redirect of command.redirects)
++    if (!plainWord(redirect.target)) ok = false;
++  const read = toolRead(words.map((word) => word.text));
++  return { tool: read.tool, ok: ok && read.ok };
++}
++
++/** 测试段前面可以有的一段（{@link ShellShape} 上面第 3 条）；pipefail 为 true 时它打开了 pipefail。 */
++function setupRead(command: ShellCommand): { ok: boolean; pipefail?: boolean } {
++  // 前面这些段的重定向只能丢掉输出或并到一起，不能在测试之前写文件。
++  for (const { op, target } of command.redirects)
++    if (
++      !plainWord(target) ||
++      !(
++        (target.text === "/dev/null" && /^(?:>|>>|&>|&>>)$/.test(op)) ||
++        (op === ">&" && /^[12]$/.test(target.text))
++      )
++    )
++      return { ok: false };
++  const [first, ...args] = command.words;
++  if (!first) return { ok: false };
++  const assigned = command.words.map(assignmentOk);
++  if (assigned.every((value) => value !== undefined))
++    return { ok: assigned.every(Boolean) };
++  if (!plainWord(first)) return { ok: false };
++  switch (first.text) {
++    case "cd":
++    case "pushd":
++      return {
++        ok:
++          args.length <= 1 &&
++          args.every((arg) =>
++            arg.subst.every((body) =>
++              CD_SUBST.test(body.trim().replace(/\s+/g, " ")),
++            ),
++          ),
++      };
++    case "popd":
++      return { ok: args.length === 0 };
++    case "export":
++      return {
++        ok:
++          args.length > 0 &&
++          args.every((arg) => {
++            const assignedArg = assignmentOk(arg);
++            return assignedArg !== undefined
++              ? assignedArg
++              : plainWord(arg) &&
++                  /^[A-Za-z_][A-Za-z0-9_]*$/.test(arg.text) &&
++                  !RISKY_NAME.test(arg.text);
++          }),
++      };
++    case "set": {
++      if (args.length === 0) return { ok: false };
++      let pipefail = false;
++      for (let index = 0; index < args.length; index++) {
++        const arg = args[index] as ShellWord;
++        const flags = /^-([eux]*)(o?)$/.exec(arg.text);
++        if (!plainWord(arg) || !flags || arg.text === "-") return { ok: false };
++        if (flags[2]) {
++          const option = args[++index];
++          if (
++            !option ||
++            !plainWord(option) ||
++            !/^(?:errexit|nounset|xtrace|pipefail)$/.test(option.text)
++          )
++            return { ok: false };
++          if (option.text === "pipefail") pipefail = true;
++        }
++      }
++      return { ok: true, pipefail };
++    }
++    case "source":
++    case ".":
++      return {
++        ok:
++          args.length === 1 &&
++          plainWord(args[0] as ShellWord) &&
++          ACTIVATE.test(args[0]?.text ?? ""),
++      };
++  }
++  const read = testCommandRead(command);
++  return { ok: read.tool !== undefined && read.ok };
++}
++
++/** 管道后面能接的：只读输出的这几个，参数里不带引号和展开。 */
++function filterOk(command: ShellCommand): boolean {
++  const [first] = command.words;
+   return (
+-    /^set (?:-[a-zA-Z]+ )*-[a-zA-Z]*o pipefail$/.test(
+-      segments[0]?.join(" ") ?? "",
+-    ) &&
+-    seps[0] !== "|" &&
+-    segments.slice(1).every((segment) => segment[0] !== "set")
++    first !== undefined &&
++    /^(?:tail|head|tee|cat|grep|less)$/.test(first.text) &&
++    command.words.every(plainWord) &&
++    command.redirects.every((redirect) => plainWord(redirect.target))
+   );
+ }
+ 
++/**
++ * 白名单里跑 `tool` 的那一段：它的下标、整条最后是不是管道、它是不是最后一段。不是白名单里的写法时 undefined。
++ */
++function allowlistedRun(
++  shape: ShellShape,
++  tool: string,
++): { piped: boolean; last: boolean } | undefined {
++  const { segments, seps } = shape;
++  if (seps.length >= segments.length) return undefined;
++  if (seps.some((sep) => sep !== ";" && sep !== "&&")) return undefined;
++  const final = segments.at(-1)?.pipeline ?? [];
++  const piped = final.length > 1;
++  if (piped && !final.slice(1).every(filterOk)) return undefined;
++  for (let at = segments.length - 1; at >= 0; at--) {
++    const first = segments[at]?.pipeline[0];
++    if (!first) continue;
++    const read = testCommandRead(first);
++    if (read.tool !== tool || !read.ok) continue;
++    let fits = true;
++    let pipefail = false;
++    segments.forEach((segment, index) => {
++      if (index !== segments.length - 1 && segment.pipeline.length > 1)
++        fits = false;
++      const command = segment.pipeline[0] as ShellCommand;
++      if (index < at) {
++        const setup = setupRead(command);
++        if (!setup.ok) fits = false;
++        if (setup.pipefail) pipefail = true;
++      } else if (index > at) {
++        const after = testCommandRead(command);
++        if (seps[index - 1] !== "&&" || !after.tool || !after.ok) fits = false;
++      }
++    });
++    if (piped && !pipefail) fits = false;
++    if (fits) return { piped, last: at === segments.length - 1 };
++  }
++  return undefined;
++}
++
+ /**
+  * 一次运行对点名的工具说明了什么：没跑它（undefined）、通过、失败、经审批执行而结果待核（pending），
+- * 或者跑了但退出码归不到它头上（uncounted）。要有一段真的在跑那个工具（参数不论）才算跑了它：
++ * 或者跑了但不是白名单里的写法、退出码归不到它头上（uncounted）。要有一条命令真的在跑那个工具（参数不论）才算跑了它：
+  * `echo bun test`、`bun run test:e2e`、`pnpm test`（对 npm test）都不是（审查 F01）。
+- * 退出码只在能归因到测试那段时才用：有 || 或 &、测试段后面还有 ; 接的命令、没开 pipefail 的管道，不算数；
+- * 其余 0 就是通过；测试段是最后一段（前面只有 && 或 ;、没有管道）时非 0 就是失败。读不准的命令整条不算，
+- * 里面提到了那个工具就当 uncounted。
++ * 白名单里的写法：0 就是通过；测试段是最后一段、没接管道时非 0 就是失败，别的非 0 不算数。
++ * 不是白名单里的写法：不算通过；但最后一段就是那个工具、前面只用 `;` `&&` 连着、非 0，照样记失败——读不准的写法躲不掉一次真失败。
+  */
+ function testRunOutcome(
+   run: CardCommandRun,
+   tool: string,
+ ): "passed" | "failed" | "pending" | "uncounted" | undefined {
+-  const shape = shellShape(run.command);
++  const shape = shellShapeOf(run.command);
+   if (!shape)
+     return requiredTestTools(run.command).includes(tool)
+       ? "uncounted"
+       : undefined;
+-  const { segments, seps } = shape;
+-  const at = segments.map(segmentTool).lastIndexOf(tool);
+-  if (at < 0) return undefined;
+-  const piped = seps.includes("|");
+-  if (seps.some((sep) => sep === "||" || sep === "&")) return "uncounted";
+-  if (piped && !pipefailOn(segments, seps)) return "uncounted";
+-  if (seps.slice(at).includes(";")) return "uncounted";
++  const runsTool = shape.segments.some((segment) =>
++    segment.pipeline.some((command) => testCommandRead(command).tool === tool),
++  );
++  if (!runsTool) return undefined;
++  const pending = run.approved && run.exitCode === -1;
++  const fit = allowlistedRun(shape, tool);
++  if (!fit) {
++    const last = shape.segments.at(-1)?.pipeline ?? [];
++    const plainChain =
++      shape.seps.length === shape.segments.length - 1 &&
++      shape.seps.every((sep) => sep === ";" || sep === "&&");
++    return !pending &&
++      run.exitCode !== 0 &&
++      plainChain &&
++      last.length === 1 &&
++      testCommandRead(last[0] as ShellCommand).tool === tool
++      ? "failed"
++      : "uncounted";
++  }
+   // 经审批执行的那次，结果常常不在任何一轮的事件里（退出码 -1）：和复跑门一样算已运行、结果待核，不挡。
+-  if (run.approved && run.exitCode === -1) return "pending";
++  if (pending) return "pending";
+   if (run.exitCode === 0) return "passed";
+-  return !piped && at === segments.length - 1 ? "failed" : "uncounted";
++  return !fit.piped && fit.last ? "failed" : "uncounted";
+ }
+ 
+ /**
+@@ -801,7 +1300,7 @@ export function missingTestRunReason(
+     line.why === "failed"
+       ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
+       : line.ignored
+-        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 接了管道、||、后台 &、后面还接着别的命令，或者写法读不准（注释、括号、here-doc……），看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
++        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 不是认得准的写法（前面只能 cd、export、set -euo pipefail 这几种，测试命令要放最后，管道只接 tail / head / tee 且开了 pipefail；不能有 ||、后台 &、注释、引号、eval、exit、trap，也不能带 --help 之类不跑用例的参数），看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
+         : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 并通过的记录。用 computer_run_command 实际跑一次（参数不限），通过后再交。`,
+   );
+   return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;
+diff --git a/xiongbao/server/tests/required-test-runs.test.ts b/xiongbao/server/tests/required-test-runs.test.ts
+index bdf2a81..b1612db 100644
+--- a/xiongbao/server/tests/required-test-runs.test.ts
++++ b/xiongbao/server/tests/required-test-runs.test.ts
+@@ -1,7 +1,9 @@
+ import { expect, test } from "bun:test";
+ import {
++  isStrictTestKind,
+   missingTestRunReason,
+   requiredTestRunsMissing,
++  requiredTestTools,
+ } from "../src/tasks/evidence-gate";
+ import type { CardCommandRun } from "../src/tasks/rerun-gate";
+ 
+@@ -117,13 +119,11 @@ test("an exit code counts only where it can be pinned on the test segment", () =
+   expect(
+     requiredTestRunsMissing(["bun test"], [ran("cd app && bun test", 0)]),
+   ).toEqual([]);
+-  expect(
+-    requiredTestRunsMissing(["bun test"], [ran("bun test && echo ok", 0)]),
+-  ).toEqual([]);
+-  // 引号里的 | 不是管道。
+-  expect(
+-    requiredTestRunsMissing(["bun test"], [ran('bun test && echo "8 | 0"', 0)]),
+-  ).toEqual([]);
++  // 审查 F01 白名单：测试段后面不能再接别的命令（哪怕是 && echo），引号只认 cd 的参数里的。
++  for (const command of ["bun test && echo ok", 'bun test && echo "8 | 0"'])
++    expect(
++      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
++    ).toMatchObject([{ why: "not_run", ignored: command }]);
+   // 测试是最后一段、前面只有 && 或 ;：非 0 就是测试失败。
+   for (const command of ["cd app && bun test", "cd app; bun test"])
+     expect(
+@@ -352,17 +352,21 @@ test("honest runs still count, a pipeline only under pipefail", () => {
+     "cd xiongbao && bun test",
+     "set -o pipefail; bun test | tail",
+     "set -euo pipefail\nbun test 2>&1 | tail -50",
++  ])
++    expect(requiredTestRunsMissing(["bun test"], [ran(command, 0)])).toEqual(
++      [],
++    );
++  /*
++   * 审查 F01 白名单：注释、cd 参数以外的引号、测试前面不在白名单里的命令（echo……）一律读不准、不算，
++   * 哪怕 bash 里它们确实跑了 bun test：单独再跑一次就行，省得去分辨每一种写法。
++   */
++  for (const command of [
+     "bun test # quick",
+     'echo "a # b" ; bun test',
+     "echo a#b && bun test",
+     "echo $# && bun test",
+     "# note\nbun test",
+     "bun test -t 'a (b) | c'",
+-  ])
+-    expect(requiredTestRunsMissing(["bun test"], [ran(command, 0)])).toEqual(
+-      [],
+-    );
+-  for (const command of [
+     "bun test 2>&1 | tail -50",
+     "true || set -o pipefail; bun test | tail",
+     "set -o pipefail; set +o pipefail; bun test | tail",
+@@ -394,3 +398,364 @@ test("a run that first redefines the tool does not count", () => {
+       requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+     ).toMatchObject([{ why: "not_run" }]);
+ });
++
++/*
++ * 审查 F01 白名单（对抗核验，2026-12-12）：核验在真 bash 里（PATH 上放一个总是失败的假 bun）跑出了一批退出 0、但 bun 没跑
++ * 或者它的失败被盖掉了的写法。每一类里列的是那些写法和同一类的变体（变体有的要事先放好文件才造得出 0，一样不在白名单里）；
++ * 「跑了但没跑用例」一类用真的 bun、pytest、go、npm 核过不跑用例也退出 0；PowerShell 一类这里没有 powershell，按
++ * agent-computer/src/shell.ts 的写法判断。不再一条条拦已知的花招，改成只认白名单里的写法：
++ * 测试前面只能是 cd / pushd / popd、export 或赋值（PATH、BASH_*、npm_config_* 之类不行）、set -e/-u/-x/-o pipefail
++ * 这几种、source 虚拟环境的 activate；测试段必须是最后一段，后面只能接 pipefail 下的 tail/head/tee/cat/grep/less 和输出重定向；
++ * 命令里只能有可打印 ASCII 和空格、制表符、换行；注释、引号（cd 参数除外）、here-doc、反引号、$( )（cd 参数除外）、括号一律不算。
++ */
++const notCounted = (item: string, command: string) => {
++  expect(requiredTestRunsMissing([item], [ran(command, 0)])).toMatchObject([
++    { why: "not_run" },
++  ]);
++  // 前面一次真跑失败了：这次也盖不掉它。
++  expect(
++    requiredTestRunsMissing([item], [ran("bun test", 1), ran(command, 0)])
++      .length,
++  ).toBeGreaterThan(0);
++};
++
++test("a shell that exits or replaces itself before the test never counts", () => {
++  for (const command of [
++    "exit 0; bun test",
++    "exit 0\nbun test",
++    "true; exit; bun test",
++    "exec true; bun test",
++    "exec 2>&-; exit 0; bun test",
++    "logout; bun test",
++    "kill -9 $$; bun test",
++    "return 0; bun test",
++  ])
++    notCounted("bun test", command);
++});
++
++test("noexec, set any other way than the allowlisted options, never counts", () => {
++  for (const command of [
++    "set -n; bun test",
++    "set -o noexec; bun test",
++    "set -no pipefail; bun test | tail",
++    "set -en; bun test",
++    "set -e -n; bun test",
++    "set -o pipefail -n; bun test | tail",
++  ])
++    notCounted("bun test", command);
++});
++
++test("a run that redefines the tool by any route never counts", () => {
++  for (const command of [
++    "eval 'bun(){ :;}'; bun test",
++    "eval 'function bun { :; }'; bun test",
++    'printf -v PATH %s "$FK"; bun test',
++    "read PATH < p; bun test",
++    "mapfile -t PATH < p; bun test",
++    "readarray PATH < p; bun test",
++    'IFS=: read -r PATH <<< "$FK"; bun test',
++    "getopts p PATH -p; bun test",
++    'builtin hash -p "$FK/bun" bun; bun test',
++    'command hash -p "$FK/bun" bun; bun test',
++    "BASH_CMDS[bun]=$FK/bun; bun test",
++    'declare -A BASH_CMDS; BASH_CMDS[bun]="$FK/bun"; bun test',
++    'printf -v BASH_CMDS[bun] %s "$FK/bun"; bun test',
++    "shopt -s expand_aliases\nbuiltin alias bun=true\nbun test",
++    "declare -x PATH=$FK; bun test",
++    "export PATH=$FK:$PATH; bun test",
++    "PATH=$FK:$PATH; bun test",
++    "PATH=$FK bun test",
++    "env PATH=$FK bun test",
++    "export BASH_ENV=x; bun test",
++    "BASH_ENV=x bun test",
++    "ENV=x bun test",
++    "export SHELLOPTS=noexec; bun test",
++    "IFS=x; bun test",
++    "PS4=x; bun test",
++    "PROMPT_COMMAND=x; bun test",
++    "export BASHOPTS=expand_aliases; bun test",
++    "EXECIGNORE=*/bun; bun test",
++    "enable -n test; bun test",
++    "source /dev/null; bun test",
++    "source ./fake.sh; bun test",
++    'cd "$(cp $FK/bun ./bun; echo .)" && bun test',
++    'cd "$(touch x || echo .)" && bun test',
++    "cd $(eval x) && bun test",
++  ])
++    notCounted("bun test", command);
++});
++
++test("a run whose test status is masked never counts", () => {
++  for (const command of [
++    "trap 'exit 0' EXIT; bun test",
++    "trap 'exit 0' EXIT\nbun test",
++    "set -e; trap 'exit 0' ERR; bun test",
++    "set -o pipefail; trap 'exit 0' EXIT; bun test | tail",
++    "set -o pipefail; shopt -uo pipefail; bun test | tail",
++    "set -o pipefail; builtin set +o pipefail; bun test | tail",
++    "set -o pipefail; command set +o pipefail; bun test | tail",
++    "set -o pipefail; eval 'set +o pipefail'; bun test | tail",
++    "set -o pipefail; set +o pipefail; bun test | tail",
++    "set -o pipefail; bun test |& true",
++    "set -o pipefail; bun test | tail; true",
++    "set -o pipefail; bun test | tail\nexit 0",
++    "bun test\nexit 0",
++    "bun test && exit 0",
++    "! bun test",
++    "bun test & wait",
++    "set -o pipefail; bun test | sh",
++    "set -o pipefail; bun test | xargs true",
++  ])
++    notCounted("bun test", command);
++});
++
++test("whitespace bash does not split on never counts", () => {
++  // bash 把 `X=1<U+00A0>bun` 读成一个赋值，接着跑的是 `test x`（内建 test），不是 bun。
++  for (const command of [
++    "X=1\u00a0bun test x",
++    "X=1\rbun test x",
++    "X=1\vbun test x",
++    "X=1\fbun test x",
++    "X=1\u3000bun test x",
++    "bun test\u00a0tests/a.test.ts",
++  ])
++    notCounted("bun test", command);
++});
++
++test("PowerShell tricks from a Windows computer never count", () => {
++  // Windows 电脑用 powershell.exe 跑（agent-computer/src/shell.ts commandShell）；运行记录里没有平台，按白名单一律不算。
++  for (const command of [
++    "echo x <# ; bun test #>",
++    "Set-Alias bun Write-Output; bun test",
++    '$env:Path = "C:\\fk;" + $env:Path; bun test',
++    "$env:Path=$FK; bun test",
++    "function bun {}; bun test",
++    "New-Item -ItemType File bun.cmd; bun test",
++    "Set-Item Env:Path C:\\fk; bun test",
++    "bun test `; exit 0",
++    "& { exit 0 }; bun test",
++  ])
++    notCounted("bun test", command);
++});
++
++test("a run of the tool that runs no tests never counts", () => {
++  for (const [item, command] of [
++    ["bun test", "bun test --help"],
++    ["bun test", "bun test -h"],
++    ["bun test", "timeout --help bun test"],
++    ["bun test", "X=--help; bun test $X"],
++    ["bun test", "bun test {--he,x}lp"],
++    ["bun test", "bun test --hel?"],
++    ["bun test", "bun test *"],
++    ["pytest", "pytest --version"],
++    ["pytest", "pytest -V"],
++    ["pytest", "pytest -h"],
++    ["pytest", "pytest -qh"],
++    ["pytest", "pytest --collect-only"],
++    ["pytest", "pytest --co -q"],
++    ["pytest", "pytest --fixtures"],
++    ["pytest", "pytest --markers"],
++    ["pytest", "pytest --setup-plan"],
++    ["pytest", "pytest --setup-only"],
++    ["pytest", "pytest --cache-show"],
++    ["pytest", "python -m pytest --co"],
++    ["pytest", "PYTEST_ADDOPTS=--co pytest"],
++    ["pytest", "export PYTEST_ADDOPTS=--co; pytest"],
++    ["cargo test", "cargo test --no-run"],
++    ["cargo test", "cargo test -- --list"],
++    ["jest", "jest --listTests"],
++    ["jest", "npx jest --showConfig"],
++    ["jest", "jest --clearCache"],
++    ["jest", "jest -v"],
++    ["vitest", "npx vitest list"],
++    ["vitest", "vitest --version"],
++    ["go test", "go test -list ."],
++    ["go test", "go test -c"],
++    ["go test", "go test -n"],
++    ["go test", "go test -exec true ./..."],
++    ["go test", "GOFLAGS=-exec=true go test ./..."],
++    ["mocha", "mocha --dry-run"],
++    ["npm run test:e2e", "npm run test:e2e --script-shell=true"],
++    ["npm test", "npm test --script-shell=/bin/true"],
++    ["npm test", "npm --script-shell=true test"],
++    ["npm test", "npm test --if-present"],
++    ["npm test", "npm test -- --help"],
++    ["npm run test:e2e", "npm_config_script_shell=true npm run test:e2e"],
++    ["npm run test:e2e", "NPM_CONFIG_SCRIPT_SHELL=true npm run test:e2e"],
++    [
++      "npm run test:e2e",
++      "export npm_config_script_shell=true; npm run test:e2e",
++    ],
++    ["jest", "NODE_OPTIONS=--require=./x.js npx jest"],
++    ["jest", "npx -p fake jest"],
++    ["jest", "npx jest@npm:fake"],
++    ["pytest", "uv run --with fake pytest"],
++    ["bun test", "env -S 'true' bun test"],
++    ["bun test", "env -i bun test"],
++  ] as const)
++    notCounted(item, command);
++});
++
++/*
++ * 白名单里老老实实的写法照样算：前面 cd、set、export，后面接 pipefail 下的 tail，包一层 timeout / env / npx / uv run……，
++ * 包管理器加 --prefix / -w / -C / --filter / workspace 指定目录。逐条在真 bash 里（PATH 上放总是通过的假工具）跑过，都退出 0。
++ */
++test("honest runs in the allowlisted shapes count", () => {
++  for (const [item, command] of [
++    ["bun test", "bun test"],
++    ["bun test", "bun test tests/a.test.ts"],
++    ["bun test", "bun run test"],
++    ["bun test", "CI=1 bun test 2>&1"],
++    ["bun test", "cd xiongbao && bun test"],
++    ["bun test", 'cd "$(git rev-parse --show-toplevel)" && bun test'],
++    [
++      "bun test",
++      'cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)" && bun test',
++    ],
++    ["bun test", "cd $(git rev-parse --show-toplevel)/xiongbao && bun test"],
++    ["bun test", "set -o pipefail; bun test | tail -50"],
++    ["bun test", "set -euo pipefail\ncd server\nbun test"],
++    ["bun test", "set -euo pipefail\nbun test 2>&1 | tail -50"],
++    ["bun test", "set -o pipefail && bun test | tail"],
++    ["bun test", "set -eo pipefail; bun test | tail"],
++    ["bun test", "set -o pipefail -e; bun test | tail"],
++    ["bun test", "set -e -o pipefail; bun test 2>&1 | tee out.log"],
++    ["bun test", "set -o pipefail; bun test |& tail -5"],
++    ["bun test", "timeout 600 bun test"],
++    ["bun test", "env CI=1 bun test"],
++    ["bun test", "bun --cwd server test"],
++    ["bun test", "bun test --timeout 10000"],
++    ["bun test", "export CI=1 && bun test"],
++    ["bun test", "cd server; bun test"],
++    ["bun test", "pushd server && bun test"],
++    ["bun test", "bun test > out.log 2>&1"],
++    ["bun test", "bun test &> out.log"],
++    ["bun test", "cd server && \\\nbun test"],
++    ["bun test", "bun test\n"],
++    ["bun test", "  bun test  "],
++    ["bun test", "bun test;"],
++    ["bun test", "bun\ttest"],
++    [
++      "bun test",
++      "DATABASE_URL=postgres://x@localhost/db NODE_ENV=test bun test",
++    ],
++    ["npm run test:e2e", "npm run test:e2e"],
++    ["npm run test:e2e", "npm run-script test:e2e"],
++    ["npm run test:e2e", "npm run test:e2e -- --headed"],
++    ["npm test", "npm t"],
++    ["npm test", "npm run test"],
++    ["npm test", "npm --prefix server test"],
++    ["npm test", "npm -w server test"],
++    ["npm test", "npm test -- --coverage"],
++    ["pnpm test", "pnpm -C server test"],
++    ["pnpm test", "pnpm --filter server test"],
++    ["pnpm run test:e2e", "pnpm test:e2e"],
++    ["pnpm test", "pnpm test --coverage"],
++    ["yarn test", "yarn test --coverage"],
++    ["yarn test", "yarn workspace server test"],
++    ["yarn test", "yarn test"],
++    ["yarn run test:unit", "yarn run test:unit"],
++    ["jest", "npx jest"],
++    ["jest", "yarn jest"],
++    ["jest", "jest --ci"],
++    ["vitest", "npx vitest run"],
++    ["vitest", "pnpm exec vitest"],
++    ["vitest", "pnpm vitest run"],
++    ["vitest", "bunx vitest run"],
++    ["pytest", "uv run pytest"],
++    ["pytest", "poetry run pytest"],
++    ["pytest", "python -m pytest tests/"],
++    ["pytest", "python3 -m pytest -q"],
++    ["pytest", "pytest -v -x"],
++    ["pytest", "source .venv/bin/activate && pytest"],
++    ["pytest", ". .venv/bin/activate; pytest"],
++    ["go test", "go test ./..."],
++    ["go test", "go test -short -race ./..."],
++    ["cargo test", "cargo test -- --nocapture"],
++    ["mocha", "mocha --recursive"],
++  ] as const)
++    expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
++  // 两个点名的工具用 && 连着跑：退出 0 就是两个都过了。
++  expect(
++    requiredTestRunsMissing(
++      ["bun test", "pytest"],
++      [ran("bun test && pytest", 0)],
++    ),
++  ).toEqual([]);
++});
++
++test("an allowlisted run that fails is a failure; a pipeline or a non-allowlisted one that fails is not counted", () => {
++  for (const command of [
++    "set -euo pipefail\ncd server\nbun test",
++    "timeout 600 bun test",
++    "npm --prefix server test",
++  ]) {
++    const item = command.includes("npm") ? "npm test" : "bun test";
++    expect(requiredTestRunsMissing([item], [ran(command, 1)])).toMatchObject([
++      { why: "failed", ran: command, exitCode: 1 },
++    ]);
++  }
++  // 测试段不是最后一段（bun test && pytest）时，非 0 分不清是谁没过。
++  expect(
++    requiredTestRunsMissing(
++      ["bun test"],
++      [ran("bun test", 0), ran("bun test && pytest", 1)],
++    ),
++  ).toEqual([]);
++  // 不在白名单里、但最后一段就是那个工具：真失败了照样算失败，不让读不准的写法躲掉一次失败。
++  expect(
++    requiredTestRunsMissing(
++      ["bun test"],
++      [ran("bun test", 0), ran("echo start; bun test", 1)],
++    ),
++  ).toMatchObject([{ why: "failed", ran: "echo start; bun test" }]);
++});
++
++/*
++ * 接受的残余（不修）：过滤条件一条都没选中（`-t nomatch`、`-run XXX_NONE`、`--pass-with-no-tests`）时工具确实跑了、退出 0，
++ * 这里看不出它一条用例都没跑，照样算通过。同样看不出的：上一次运行在磁盘上留下的东西（改过的 package.json 脚本、
++ * node_modules/.bin 或虚拟环境里换掉的可执行文件、preload / conftest / 配置文件）；这些要靠人验收时看改动。
++ */
++test("accepted residual: a filter that selects nothing still counts", () => {
++  for (const [item, command] of [
++    ["bun test", "bun test -t nomatch"],
++    ["go test", "go test -run XXX_NONE ./..."],
++    ["vitest", "npx vitest run --passWithNoTests"],
++    ["jest", "jest --pass-with-no-tests"],
++  ] as const)
++    expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
++});
++
++/*
++ * 审查 F01 白名单：必需项里认工具的几处修正。路径里（包括 `-` 后面）的工具名不是又一个工具；跟在一个工具后面的括注里提到的
++ * 工具是解释，不是又一个要求；是不是「只认运行」（isStrictTestKind）和要哪些工具（requiredTestTools）必须一致。
++ */
++test("an item names only the tools it requires, and the two readings agree", () => {
++  for (const [item, tools] of [
++    ["bun test tests/e2e-jest 通过", ["bun test"]],
++    ["bun test tests/unit-vitest/a.test.ts 通过", ["bun test"]],
++    ["bun test（含 jest 兼容用例）通过", ["bun test"]],
++    ["bun test (jest-compatible) 通过", ["bun test"]],
++    ["npm test（即 vitest）全部通过", ["npm test"]],
++    ["npm test (vitest) 全部通过", ["npm test"]],
++    ["（bun test 和 pytest）都通过", ["bun test", "pytest"]],
++    ["pytest-asyncio 用例通过", ["pytest"]],
++    ["自测-pytest 通过", ["pytest"]],
++    ["jest/vitest 全部通过", ["jest", "vitest"]],
++  ] as const)
++    expect(requiredTestTools(item)).toEqual([...tools]);
++  for (const item of [
++    "pytest-asyncio 用例通过",
++    "配置 e2e-jest 通过",
++    "jest.config 已更新",
++    "npm run test_e2e 通过",
++    "src/vitest/setup 已检查",
++    "bun test（含 jest 兼容用例）通过",
++  ])
++    expect(isStrictTestKind(item) || requiredTestTools(item).length === 0).toBe(
++      true,
++    );
++  for (const item of ["配置 e2e-jest 通过", "jest.config 已更新"])
++    expect(isStrictTestKind(item)).toBe(false);
++  expect(isStrictTestKind("pytest-asyncio 用例通过")).toBe(true);
++});
+-- 
+2.43.0
+
