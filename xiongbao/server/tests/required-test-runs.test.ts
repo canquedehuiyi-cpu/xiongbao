@@ -805,7 +805,7 @@ test("a function or alias left in the shared shell by an earlier call taints a l
   for (const earlier of [
     "bun() { return 0; }",
     "function bun { :; }",
-    "cd() { bun(){ :; }; }",
+    "export() { bun(){ :; }; }",
     "hash -p /bin/true bun",
     "BASH_CMDS[bun]=/bin/true",
     "export -f bun",
@@ -1281,7 +1281,7 @@ test("printed option strings and builtin wrappers are not shell changes", () => 
   for (const runs of [
     ["printf '%s\\n' -v \"$value\""],
     ['echo() { builtin echo "$@"; }', "echo hello"],
-    ['cd() { command cd "$@" && ls; }', "cd app"],
+    ['pushd() { command pushd "$@" >/dev/null; }', "pushd app"],
   ])
     expect(
       requiredTestRunsMissing(
@@ -1307,4 +1307,47 @@ test("printed option strings and builtin wrappers are not shell changes", () => 
         ],
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第十轮）：实时 shell 是交互的，每条命令前跑 `cd --`、每次提示符跑 read / printf；
+ * 别的信号的 trap、改按键绑定、带展开的 PS1 都会在共用 shell 里跑代码。只提到 BASH_CMDS 不算。
+ */
+test("code the live shell runs between commands makes later runs unverifiable", () => {
+  for (const earlier of [
+    "cd() { /usr/bin/env() { return 0; }; }",
+    "printf() { :; }",
+    "read() { :; }",
+    "local() { :; }",
+    "trap 'bun(){ :; }' CHLD",
+    "trap -- 'x' SIGCHLD",
+    "trap 'x' 17",
+    'trap "$h" WINCH',
+    'bind \'"\\C-m": "x"\'',
+    "enable -n printf",
+    "PS1='${BASH_CMDS[bun]:=/bin/true}'",
+    "read PS1 < prompt.txt",
+    'export PS1="$PROMPT"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  for (const earlier of [
+    "rg -n BASH_CMDS .",
+    'echo "BASH_ALIASES is a bash array"',
+    "trap - CHLD",
+    "trap '' INT",
+    "trap 'rm -f tmp' EXIT",
+    "PS1='> '",
+    "x=BASH_CMDS",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
 });

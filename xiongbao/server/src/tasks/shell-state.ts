@@ -22,6 +22,9 @@ export type ShellStateChange = "lookup" | "opaque";
 const TEST_PATH_NAME =
   /^(?:bun|bunx|npm|npx|pnpm|yarn|pytest|python\d*(?:\.\d+)?|go|cargo|jest|vitest|mocha|node|uv|poetry|env|timeout|cd|pushd|popd|export|set|source|\.|tail|head|tee|cat|grep|less|command|builtin|exec|command_not_found_handle)$/;
 
+/** 实时 shell 自己会在每条命令前后调的名字（shell.ts 的 `cd --`，live-shell.ts 提示符里的 read、printf、local）。 */
+const IMPLICIT_NAME = /^(?:cd|read|printf|local)$/;
+
 /**
  * `eval "$(pyenv init -)"` 这类：工具自己吐出来的初始化脚本。替换里只能是这个工具加几个普通参数，不能再接 `;`、管道
  * 或别的命令（`$(pyenv init -; printf 'alias bun=true')` 不算，Codex 复审 #120）。
@@ -394,6 +397,18 @@ function scan(
     worst = worse(worst, kind);
     if (kind === "lookup") state.lookupTouched = true;
   };
+  // 写一个变量：名字是拼出来的读不出写了谁；写 BASH_CMDS / BASH_ALIASES 改命令查找；写 PS1 时值里的
+  // `${…:=…}` 每次出提示符都在共用 shell 里展开（实时 shell 是交互的，live-shell.ts），值看不到或带展开就确认不了。
+  const noteWrite = (target: Word, value: string | undefined) => {
+    const name = target.text.split("=")[0] ?? "";
+    if (/[$`]/.test(name)) note("opaque");
+    else if (/^BASH_(?:CMDS|ALIASES)\b/.test(name)) note("lookup");
+    else if (
+      /^PS[124]$/.test(name) &&
+      (value === undefined || /[$`]/.test(value))
+    )
+      note("opaque");
+  };
   const opAt = (index: number) => {
     const item = tokens[index];
     return item && "op" in item ? item.op : undefined;
@@ -449,8 +464,8 @@ function scan(
       continue;
     }
     const { word } = token;
-    if (/\bBASH_(?:CMDS|ALIASES)\b/.test(word.text)) note("lookup");
     if (ASSIGNMENT.test(word.text) && !word.text.startsWith("=")) {
+      noteWrite(word, word.text.slice(word.text.indexOf("=") + 1));
       at++;
       continue;
     }
@@ -521,13 +536,17 @@ function scan(
       }
       args.push(item.word);
     }
-    // 参数里写 BASH_CMDS / BASH_ALIASES 也算（`printf -v BASH_CMDS[bun] …`、`read BASH_CMDS[bun] <<< …`，Codex 复审 #120）。
-    if (args.some((arg) => /\bBASH_(?:CMDS|ALIASES)\b/.test(arg.text)))
-      note("lookup");
-    // 往参数点名的变量里写的内建命令：变量名是拼出来的，就读不出写的是谁。
-    const varNames = writtenVariables(word.text, args);
-    if (varNames.some((arg) => /[$`]/.test(arg.text.split("=")[0] ?? "")))
-      note("opaque");
+    // 往参数点名的变量里写的内建命令（`printf -v BASH_CMDS[bun] …`、`read PS1`……）：只看写的是谁，
+    // 提到名字（`rg BASH_CMDS`）不算（Codex 复审 #120）。值写在参数里（`declare X=…`）就照它看，读进来的值看不到。
+    for (const target of writtenVariables(word.text, args)) {
+      const equals = target.text.indexOf("=");
+      noteWrite(
+        target,
+        equals >= 0 && word.text !== "printf"
+          ? target.text.slice(equals + 1)
+          : undefined,
+      );
+    }
     const following = tokens[next];
     const afterThat = tokens[next + 1];
     const name = word.text;
@@ -548,6 +567,9 @@ function scan(
           : undefined;
     if (functionName !== undefined) {
       if (functionName.includes("/")) note("opaque");
+      // 实时 shell 自己在每条命令前后调的（live-shell.ts 提示符里的 read / printf / local，shell.ts 每条命令前的
+      // `cd -- 工作区`）：盖掉它们，之后每条命令都会先跑一段看不到的代码（Codex 复审 #120）。
+      else if (IMPLICIT_NAME.test(functionName)) note("opaque");
       else if (TEST_PATH_NAME.test(functionName)) note("lookup");
       // 函数体：`{ … }` 或 `( … )`，前面可以有 `()` 和换行。定义时不执行，记下来等调用时再读。
       let open = next;
@@ -621,8 +643,11 @@ function scan(
         if (texts.some((text) => text.includes("="))) note("opaque");
         break;
       case "hash":
-      case "enable":
         note("lookup");
+        break;
+      case "enable":
+        // `enable -f` 载入共享库、`enable -n` 关掉提示符要用的内建命令：都读不出。
+        note("opaque");
         break;
       case "export":
       case "declare":
@@ -632,11 +657,25 @@ function scan(
         if (texts.some((text) => /^BASH_(?:CMDS|ALIASES)\b/.test(text)))
           note("lookup");
         break;
-      case "trap":
+      case "trap": {
         // `trap -p DEBUG`、`trap -l` 只是打印（Codex 复审 #120）。
         if (/^-[lp]+$/.test(texts[0] ?? "")) break;
-        if (texts.some((text) => /^(?:DEBUG|RETURN|ERR)$/i.test(text)))
+        const rest = args[0]?.text === "--" ? args.slice(1) : args;
+        const [handler, ...signals] = rest;
+        // `trap - 信号` 复原、`trap '' 信号` 忽略，都不跑代码；一个参数时也是复原；`trap 命令 EXIT` 在长驻 shell 里
+        // 不会触发。别的信号（CHLD、WINCH、数字……）的处理代码会在共用 shell 里跑，读不出（Codex 复审 #120）。
+        if (!handler || signals.length === 0) break;
+        if (!handler.computed && (handler.text === "-" || handler.text === ""))
+          break;
+        if (
+          signals.some((signal) => !/^(?:EXIT|SIGEXIT|0)$/i.test(signal.text))
+        )
           note("opaque");
+        break;
+      }
+      case "bind":
+        // 实时 shell 用 readline 收命令：改按键绑定能让之后敲进去的命令变成别的（Codex 复审 #120）。
+        note("opaque");
         break;
       case "shopt":
         // 只有 `-s` 才打开；`shopt -p / -q extdebug` 只是查（Codex 复审 #120）。
