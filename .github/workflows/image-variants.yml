@@ -1,0 +1,179 @@
+# 两个没有发布、却写进了文档的镜像，每次改动都真的构建、真的跑一遍（交付前审计「没在真实环境验证」）：
+#
+# - standard：`docs/deployment/image-variants.md` 第 2 节的四段命令（t18:*）原样执行，外接一台 pgvector/pg17，
+#   再用邮箱注册一个人、在容器里跑 grant-admin，看到 admin-granted。
+# - agent-computer：docker-compose.yml 里的员工电脑镜像，构建后起容器等 /health，再查文档工具链和 Claude Code 适配器。
+#
+# 发布流程（release.yml）只出 full 镜像，这里不推送任何镜像。
+name: 熊宝镜像变体冒烟
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-variants-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: xiongbao
+
+jobs:
+  standard:
+    name: image (standard, external PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: The manual's blocks
+        run: |
+          set -euo pipefail
+          EVIDENCE="$RUNNER_TEMP/standard-evidence"
+          CUSTOMER="$RUNNER_TEMP/customer"
+          printf 'EVIDENCE=%s\nCUSTOMER=%s\n' "$EVIDENCE" "$CUSTOMER" >> "$GITHUB_ENV"
+          mkdir -p "$EVIDENCE" "$CUSTOMER"
+          for block in standard-migrate standard-roles standard-env standard-run; do
+            bun scripts/ci/manual-blocks.mjs ../docs/deployment/image-variants.md "t18:$block" \
+              > "$EVIDENCE/$block.txt"
+          done
+      - name: Build the standard image (section 1, verbatim flags)
+        run: |
+          docker build -f Dockerfile \
+            --build-arg XIONGBAO_IMAGE_FLAVOR=standard \
+            -t xiongbao:standard .
+      - name: No embedded PostgreSQL in it
+        run: |
+          set -euo pipefail
+          if docker run --rm --entrypoint /bin/sh xiongbao:standard -c 'ls /usr/lib/postgresql 2>/dev/null | grep -q .'; then
+            echo "::error::the standard image still carries PostgreSQL"
+            exit 1
+          fi
+      - name: External PostgreSQL (a separate pgvector/pg17 server)
+        run: |
+          set -euo pipefail
+          owner_pw="$(openssl rand -hex 32)"
+          echo "::add-mask::$owner_pw"
+          docker run -d --name xiongbao-external-pg \
+            -e POSTGRES_USER=xiongbao -e POSTGRES_PASSWORD="$owner_pw" -e POSTGRES_DB=xiongbao \
+            pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd >/dev/null
+          deadline=$((SECONDS+60))
+          until docker exec xiongbao-external-pg pg_isready -h 127.0.0.1 -U xiongbao -d xiongbao >/dev/null 2>&1; do
+            if [ "$SECONDS" -ge "$deadline" ]; then docker logs xiongbao-external-pg; exit 1; fi
+            sleep 1
+          done
+          host="$(docker inspect xiongbao-external-pg --format '{{(index .NetworkSettings.Networks "bridge").IPAddress}}')"
+          [[ "$host" =~ ^[0-9.]+$ ]]
+          echo "PG_HOST=$host" >> "$GITHUB_ENV"
+          cd "$CUSTOMER"
+          umask 077
+          printf 'DATABASE_URL=postgres://xiongbao:%s@%s:5432/xiongbao\n' "$owner_pw" "$host" > .env.migration
+      - name: 2.1 Migrate (verbatim)
+        run: |
+          set -euo pipefail
+          cd "$CUSTOMER"
+          bash -euo pipefail "$EVIDENCE/standard-migrate.txt"
+          rm -f .env.migration
+          migrations="$(docker exec xiongbao-external-pg psql -U xiongbao -d xiongbao -At -v ON_ERROR_STOP=1 \
+            -c 'SELECT count(*) FROM drizzle.__drizzle_migrations')"
+          echo "applied_migrations=$migrations"
+          [ "$migrations" -gt 0 ]
+      - name: 2.2 Role passwords, 2.3 runtime settings (verbatim, placeholders filled)
+        run: |
+          set -euo pipefail
+          app_pw="$(openssl rand -hex 32)"
+          writer_pw="$(openssl rand -hex 32)"
+          echo "::add-mask::$app_pw"
+          echo "::add-mask::$writer_pw"
+          umask 077
+          sed -e "s/<app随机口令>/$app_pw/" -e "s/<role_writer随机口令>/$writer_pw/" \
+            "$EVIDENCE/standard-roles.txt" > "$RUNNER_TEMP/roles.sql"
+          if grep -q '<[^>]*>' "$RUNNER_TEMP/roles.sql"; then
+            echo "::error::the manual's role block has a placeholder this job does not fill"
+            exit 1
+          fi
+          roles="$(docker exec -i xiongbao-external-pg psql -U xiongbao -d xiongbao -At -v ON_ERROR_STOP=1 \
+            < "$RUNNER_TEMP/roles.sql")"
+          rm -f "$RUNNER_TEMP/roles.sql"
+          printf '%s\n' "$roles"
+          grep -qx 'xiongbao_app|f|f' <<< "$roles"
+          grep -qx 'xiongbao_role_writer|f|f' <<< "$roles"
+          sed -e "s/<app随机口令>/$app_pw/" -e "s/<role_writer随机口令>/$writer_pw/" \
+            -e "s/<pg-host>/$PG_HOST/g" -e "s/<your-bocha-api-key>/ci-placeholder-key/" \
+            "$EVIDENCE/standard-env.txt" > "$RUNNER_TEMP/env.sh"
+          if grep -q '<[^>]*>' "$RUNNER_TEMP/env.sh"; then
+            echo "::error::the manual's settings block has a placeholder this job does not fill"
+            exit 1
+          fi
+          cd "$CUSTOMER"
+          bash -euo pipefail "$RUNNER_TEMP/env.sh"
+          rm -f "$RUNNER_TEMP/env.sh"
+          [ "$(stat -c %a .env.standard)" = 600 ]
+      - name: 2.4 Start and wait for health (verbatim)
+        run: |
+          set -euo pipefail
+          cd "$CUSTOMER"
+          bash -euo pipefail "$EVIDENCE/standard-run.txt"
+      - name: Register the initial admin's address, then grant-admin in the container (section 2.3)
+        run: |
+          set -euo pipefail
+          origin=https://xiongbao.example.com
+          status="$(curl -sS --max-time 60 -o "$RUNNER_TEMP/signup.json" -w '%{http_code}' \
+            -X POST -H "origin: $origin" -H 'content-type: application/json' \
+            --data "$(jq -cn --arg password "pw-$(openssl rand -hex 16)" '{name: "管理员", email: "admin@example.com", password: $password}')" \
+            http://127.0.0.1:3772/api/auth/sign-up/email)"
+          if [ "$status" != 200 ]; then
+            echo "::error::sign-up answered $status"; cat "$RUNNER_TEMP/signup.json"; exit 1
+          fi
+          out="$(docker exec xiongbao sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts admin@example.com')"
+          printf '%s\n' "$out"
+          grep -q '"type":"admin-granted"' <<< "$out"
+      - name: Container logs
+        if: failure()
+        run: docker logs xiongbao 2>&1 | tail -200 || true
+
+  agent-computer:
+    name: image (agent-computer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build (as docker-compose.yml builds it)
+        run: docker build -f agent-computer/Dockerfile -t xiongbao-agent-computer:ci .
+      - name: Start and wait for its own health check
+        run: |
+          set -euo pipefail
+          # As docker-compose.yml starts it: the token it refuses to start without, its own workspaces.
+          docker run -d --name agent-computer --cap-add NET_RAW \
+            -e COMPUTER_TOKEN="ci-$(openssl rand -hex 16)" -e COMPUTER_SEPARATE_WORKSPACES=on \
+            xiongbao-agent-computer:ci >/dev/null
+          deadline=$((SECONDS+90))
+          until [ "$(docker inspect agent-computer --format '{{.State.Health.Status}}')" = healthy ]; do
+            if [ "$SECONDS" -ge "$deadline" ] || [ "$(docker inspect agent-computer --format '{{.State.Running}}')" != true ]; then
+              docker logs agent-computer; exit 1
+            fi
+            sleep 2
+          done
+          echo "agent-computer healthy in ${SECONDS}s"
+      - name: Documents toolchain and the Claude Code adapter answer inside it
+        run: |
+          set -euo pipefail
+          docker exec agent-computer python3 /opt/docs-toolchain/selfcheck.py --require-pandoc
+          test "$(docker exec -w /opt/xiongbao-acp agent-computer node node_modules/.bin/claude-agent-acp --version)" = 0.107.0
+          docker exec agent-computer sh -c 'command -v git && command -v rg && command -v python3'
+      - name: Container logs
+        if: failure()
+        run: docker logs agent-computer 2>&1 | tail -200 || true
