@@ -207,6 +207,10 @@ function skipParens(command: string, from: number): number {
       // `${v//)/}` 里的 `)` 不是这一层的（Codex 复审 #120）。
       wordQuoted = true;
       at = skipBraces(command, at) - 1;
+    } else if (char === "`") {
+      // 反引号里的命令替换整段跳过：里面的 case 模式的 `)` 不是这一层的（Codex 复审 #120）。
+      wordQuoted = true;
+      at = skipBackticks(command, at) - 1;
     } else if (char === "'" || char === '"') {
       wordQuoted = true;
       quote = char;

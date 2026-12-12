@@ -2098,3 +2098,30 @@ test("writes after local in a function, and assignments inside prompt substituti
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第三十六轮）：`$( )` 里不带引号的反引号整段跳过。
+ */
+test("unquoted backticks inside $( )", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran(
+          'echo "$(printf %s `case x in x) printf "%s" "a; eval nothing";; esac`)"',
+          0,
+        ),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran('echo "$(printf %s `echo a`)"; eval y', 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
