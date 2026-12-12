@@ -3838,7 +3838,11 @@ describe("a failed turn with no message still holds its files for the owner", ()
  */
 describe("a group turn carried on after an approval, with nothing said", () => {
   /** Run in the owner's frame (`as`), as every case here is. */
-  async function waitingGroup(owner: AgentActor, label: string) {
+  async function waitingGroup(
+    owner: AgentActor,
+    label: string,
+    board?: Parameters<typeof service>[0]["board"],
+  ) {
     const ada = await bot(owner, "Ada");
     const grace = await bot(owner, "Grace");
     const said: string[] = [];
@@ -3860,6 +3864,7 @@ describe("a group turn carried on after an approval, with nothing said", () => {
       announce: async (event) => {
         announced.push(event);
       },
+      ...(board ? { board } : {}),
     });
     const channel = await conversations.create(owner.id, {
       agentIds: [ada, grace],
@@ -3905,6 +3910,47 @@ describe("a group turn carried on after an approval, with nothing said", () => {
         lastMessage: null,
       });
       expect(announced[0]?.memberIds).toContain(owner.id);
+    });
+  });
+
+  test("declined: the card the decision ended stays ended when the carried-on turn answers", async () => {
+    const owner = await person();
+    const board = createTaskProjector(database);
+    await as(owner, async () => {
+      const { grace, channel, conversations, approvalId } = await waitingGroup(
+        owner,
+        "declined-card",
+        board,
+      );
+      const graceCard = async () =>
+        (
+          await runAsTenant(owner.id, () =>
+            database
+              .select({ status: tasks.status, runRef: tasks.runRef })
+              .from(tasks)
+              .where(
+                and(
+                  eq(tasks.channelRef, channel.id),
+                  eq(tasks.executorAgentId, grace),
+                ),
+              ),
+          )
+        )[0];
+      const card = await graceCard();
+      if (!card?.runRef) throw new Error("Grace's turn opened no card");
+      // 审批开出时卡停在需要操作（`approvals/store.ts` open），人点了拒绝（decide → resumed）。
+      await board.needsAction({
+        tenantId: owner.id,
+        runRef: card.runRef,
+        approvalId,
+      });
+      await board.resumed({ tenantId: owner.id, approvalId, failed: true });
+      expect((await graceCard())?.status).toBe("failed");
+
+      await conversations.continueWaiting(approvalId, async () => ({
+        replyText: "好的，那就不做了。",
+      }));
+      expect((await graceCard())?.status).toBe("failed");
     });
   });
 

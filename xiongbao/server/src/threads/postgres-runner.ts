@@ -35,6 +35,7 @@ import {
 } from "../approvals/continuation-target-local";
 import type { Database } from "../db/client";
 import {
+  tasks,
   threadRunEvents,
   threadRunLiveness,
   threadRuns,
@@ -69,6 +70,7 @@ import {
 } from "./run-event-writer";
 import { watched } from "./thread-viewers";
 import {
+  carriedOnCardRef,
   clearPersonChat,
   entryHungRound,
   onlyOnIdleThreadRequested,
@@ -761,6 +763,23 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     return super.run(asStoreOwner(request, currentTenant()));
   }
 
+  /** Whether a card is filed under `runRef` for `tenant`; a failed read answers yes (no extra charge). */
+  private async cardFiled(tenant: string, runRef: string): Promise<boolean> {
+    try {
+      const [row] = await runAsTenant(tenant, () =>
+        this.database
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(and(eq(tasks.tenantId, tenant), eq(tasks.runRef, runRef)))
+          .limit(1),
+      );
+      return row !== undefined;
+    } catch (error) {
+      console.error("task card lookup failed", error);
+      return true;
+    }
+  }
+
   override run(request: AgentRunnerRunRequest): Observable<BaseEvent> {
     if (request.input.runId.startsWith("ap-local-"))
       return new Observable((subscriber) =>
@@ -786,7 +805,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
     const idleOnly = onlyOnIdleThreadRequested();
-    const adopted = adoptedCard.getStore();
+    // A queued external employee's card, or else the card of the turn this one carries on.
+    const carriedOn = carriedOnCardRef(request.input.runId);
+    const adopted = adoptedCard.getStore() ?? carriedOn;
+    // The carried-on turn leaves a card the person's denial ended as it is (`carryOnRunnerCard`).
+    const settledStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
      * `run` would supersede that tenant's live turn, append this run to their history, and the
@@ -850,7 +873,18 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             : null;
         // A card already filed (and charged) is not asked about again: an entry's, a followed card,
         // or the card a queued external employee's run left open (`adoptRunnerCard`).
-        const ceiling = cardIsTaken || followed || adopted ? undefined : quota;
+        /*
+         * A card this turn carries on that is not there (never filed, or gone) is opened anew below, and a
+         * new card is a new task: the month is asked as for any other (审计 F04).
+         */
+        const adoptedFiled =
+          adopted && quota && !cardIsTaken && !followed
+            ? await this.cardFiled(tenant, adopted)
+            : true;
+        const ceiling =
+          cardIsTaken || followed || (adopted && adoptedFiled)
+            ? undefined
+            : quota;
         if (ceiling) await ceiling.assertCapacity(tenant, "tasksPerMonth");
         /*
          * A round of a card the person asked to follow that its coworker has not taken on yet (派出 ·
@@ -899,6 +933,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               enter,
               idleOnly,
               personChat,
+              settledStays,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
@@ -984,6 +1019,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     idleOnly = false,
     /** The turn arrived as a person's own chat request (`asPersonChat`). */
     personChat = false,
+    /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
+    settledStays = false,
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1175,6 +1212,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             runRef: cardRef,
             failed,
             deliverableRef,
+            // A card the person's denial ended stays failed (`carryOnRunnerCard`).
+            ...(settledStays ? { keepFailed: true } : {}),
+            // A question this run left open parks the card it worked for.
+            ...(cardRef !== runId ? { runId } : {}),
           });
           /*
            * The card this turn opened is nobody's followed card -- unless `accept_task` took it on
