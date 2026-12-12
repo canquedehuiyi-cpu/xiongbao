@@ -9,7 +9,7 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { AgentProfile } from "@/lib/agents/queries";
 import { agentKeys } from "@/lib/agents/queries";
@@ -298,14 +298,19 @@ test("arriving with ?run= opens that run, without pressing anything", async () =
  * 反重力审计 P1-5：群组在侧栏「通讯录 › 我的群组」（`/bots?tab=groups`，人才市场页的「群组」页签），
  * 早就没有「员工 › 群组」这个入口了。空状态得指向真实的地方。
  */
-test("with no crew yet, the empty state points at 通讯录 › 我的群组", async () => {
+test("with no crew yet, the empty state links to 我的群组 in every skin", async () => {
   serve();
   const queryClient = seed();
   queryClient.setQueryData(wakerGroupKeys.list(), []);
   const view = draw(queryClient);
   const empty = await view.findByText("还没有群组");
   const card = empty.parentElement?.parentElement ?? empty;
-  expect(card.textContent).toContain("「通讯录 › 我的群组」");
+  const link = within(card as HTMLElement).getByRole("link", {
+    name: "「我的群组」",
+  });
+  expect(link.getAttribute("href")).toBe("/bots?tab=groups");
+  // A menu path only one skin has is not written out any more: the link works in all of them.
+  expect(view.container.textContent).not.toContain("通讯录 ›");
   expect(view.container.textContent).not.toContain("员工 › 群组");
 });
 
@@ -316,7 +321,11 @@ test("a crew with nobody in it says where members are added", async () => {
   queryClient.setQueryData(pipelineKeys.templates("crew-1"), []);
   const view = draw(queryClient);
   const line = await view.findByText(/这个群组里还没有员工/);
-  expect(line.textContent).toContain("「通讯录 › 我的群组」");
+  expect(
+    within(line)
+      .getByRole("link", { name: "「我的群组」" })
+      .getAttribute("href"),
+  ).toBe("/bots?tab=groups");
   expect(line.textContent).toContain("管理成员");
   expect(view.container.textContent).not.toContain("员工 › 群组");
 });
