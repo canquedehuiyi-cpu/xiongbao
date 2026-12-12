@@ -21,7 +21,10 @@ import { dueRefusalText, readDueTime } from "./due-time";
 import {
   DELIVERY_ITEM_KINDS,
   type EvidenceGate,
+  isStrictTestKind,
+  missingTestRunReason,
   requiredItemsOf,
+  requiredTestRunsMissing,
 } from "./evidence-gate";
 import {
   FASTPATH_BOUNCE_KEY,
@@ -627,7 +630,7 @@ export function deliveryTools(options: {
             return `${REFUSAL_MARKER} 这件活现在接不了：它已经结束或已经被接下了。`;
           autoAccepted = true;
         }
-        const verdict = await gate.checkEvidence({
+        let verdict = await gate.checkEvidence({
           tenantId,
           taskId: card.id,
           threadRef: card.threadRef,
@@ -636,6 +639,29 @@ export function deliveryTools(options: {
           criteria: card.criteria,
           agentId,
         });
+        /*
+         * 必需项点了名的测试命令（bun test、pytest……）要有这张卡里实际跑过、最后一次通过的运行记录（交付前审计
+         * F01）：自查写的不算。读不到这张卡的运行记录时（没接复跑）不在这里挡。
+         */
+        if (verdict.ok && options.rerun) {
+          const required = requiredItemsOf(card.criteria);
+          const missingRuns = required.some(isStrictTestKind)
+            ? requiredTestRunsMissing(
+                required,
+                await options.rerun
+                  .cardHistory(tenantId, card.id)
+                  .then((history) =>
+                    cardRoundRuns(history.rounds, history.approved),
+                  ),
+              )
+            : [];
+          if (missingRuns.length > 0)
+            verdict = {
+              ok: false,
+              reason: missingTestRunReason(missingRuns),
+              missing: [...new Set(missingRuns.map((line) => line.item))],
+            };
+        }
         if (!verdict.ok) {
           const bouncedLine = randomUUID();
           await delivery.bounced(tenantId, card.id, {

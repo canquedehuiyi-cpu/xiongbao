@@ -30,6 +30,7 @@ import {
   producedAttachments,
 } from "./projector";
 import type { RecomputeSpec } from "./recompute-check";
+import type { CardCommandRun } from "./rerun-gate";
 
 /**
  * The evidence gate (spec 2026-11-15-delivery-loop §5): whether a coworker's hand-in may move its card
@@ -316,12 +317,17 @@ export function workspaceFilesWritten(
  * too easy to meet. Empty when the criteria name none.
  */
 export function requiredItemsOf(criteria: string | null | undefined): string[] {
-  const marked = /必需\s*[：:]\s*([^。\n；;]*)/.exec(criteria ?? "");
-  if (!marked) return [];
-  return (marked[1] ?? "")
-    .split(/[、，,／/]|\s+(?:和|及)\s+/)
-    .map((item) => item.trim().replace(/等$/, "").trim())
-    .filter((item) => item.length > 0);
+  const items: string[] = [];
+  // 每一处「必需：」都读（分几行写的不止第一行，交付前审计 F01），重复的只留一次；「非必需：」「不必需：」不算。
+  for (const marked of (criteria ?? "").matchAll(
+    /(?<![非不])必需\s*[：:]\s*([^。\n；;]*)/g,
+  )) {
+    for (const item of (marked[1] ?? "")
+      .split(/[、，,／/]|\s+(?:和|及)\s+/)
+      .map((part) => part.trim().replace(/等$/, "").trim()))
+      if (item.length > 0 && !items.includes(item)) items.push(item);
+  }
+  return items;
 }
 
 /**
@@ -367,9 +373,21 @@ export function requiredItemMet(
   named: string,
   segments: readonly string[] = [],
 ): boolean {
-  if (isTestKind(required) && segments.some(testEvidenceFor(required)))
-    return true;
-  const whole = comparable(named);
+  let text = named;
+  if (isTestKind(required)) {
+    if (segments.some(testEvidenceFor(required))) return true;
+    // 点了名的测试命令或「测试」类：只认通过证据，不再退回字面比对——「bun test 失败」「bun test 未运行」
+    // 里也有这几个字（交付前审计 F01）。
+    if (isStrictTestKind(required)) return false;
+    // 校验、核对一类仍按字面比对，但写着这一项本身没做、没过的那条不算；交付物（测试报告……）照原来的字面比对。
+    if (!isDeliverable(required)) {
+      const notDone = itemNotDone(required);
+      if (segments.length > 0)
+        text = segments.filter((segment) => !notDone(segment)).join(" ");
+      else if (notDone(named)) return false;
+    }
+  }
+  const whole = comparable(text);
   const item = comparable(required);
   // 整项全是标点：没有什么可比的，和原来一样算对上。
   if (whole.includes(item)) return true;
@@ -380,10 +398,6 @@ export function requiredItemMet(
   return parts.length > 0 && parts.every((part) => partMet(part, whole));
 }
 
-/** 必需项里点了名的测试命令。 */
-const TEST_COMMAND =
-  /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b|\bvitest\b|\bjest\b/gi;
-
 /** 必需项是「测试 / 校验 / 验证 / 核对」这一类：含这些词之一，或点了名的测试命令。 */
 export function isTestKind(required: string): boolean {
   if (/测试|校验|验证|核对|自测/.test(required)) return true;
@@ -391,35 +405,122 @@ export function isTestKind(required: string): boolean {
   return namedTestCommands(required).length > 0;
 }
 
+/**
+ * 测试类里只认运行证据的那部分：点了名的测试命令，或写明「测试」「自测」「test」。校验、核对、验证一类
+ * 常常是人工核对，仍可以按字面对上。项名是一份交付物（测试报告、测试用例清单、A/B test 方案……）的不算：
+ * 交了那份东西就是对上了（审查 F01）。点了名的测试命令优先：「pytest 用例全部通过」「jest 测试报告」都要跑。
+ */
+export function isStrictTestKind(required: string): boolean {
+  if (isDeliverable(required)) return false;
+  return (
+    namedTestCommands(required).length > 0 ||
+    /测试|自测|\btests?\b/i.test(required)
+  );
+}
+
+/**
+ * 交付物名词要是项名的中心词，也就是在项名结尾（「测试报告」「测试用例清单」「自测截图」）；
+ * 「用例全部通过」「测试表现」里的用例、表不算。表只认完整的词（表格、汇总表……），不认单字。
+ * 测试数据、测试环境、测试账号这类测试用的东西也是交上来的东西，不是要跑的测试（与 shared/rerun.ts 的 TEST_NOUN 一致）。
+ */
+const DELIVERABLE_NOUN =
+  /(?:报告|用例|计划|方案|文档|清单|表格|报表|统计表|汇总表|对照表|记录|截图|说明|文件|模板|数据|环境|账号|样例|样本|页面|格式|\breports?)$/i;
+
+/**
+ * 项名结尾的括注（「测试报告（docx）」）、文件扩展名、标点和短的状态词（「测试报告已上传」「自测截图已附」
+ * 「测试用例清单完整」）不影响中心词。
+ */
+const headOf = (required: string) =>
+  required
+    .trim()
+    .replace(
+      /(?:\s*(?:（[^（）]*）|\([^()]*\))|\.[a-z0-9]{1,5}|[^\p{L}\p{N}]|已(?:上传|附|附上|提交|交|完成|更新|生成|整理|归档)|完整|齐全|齐备)+$/iu,
+      "",
+    );
+
+/** 项名是一份交付物：要交的是一份东西，不是要跑的测试或要做的核对。点了名的测试命令的项绝不算（审查 F01 跟进）。 */
+function isDeliverable(required: string): boolean {
+  if (namedTestCommands(required).length > 0) return false;
+  return DELIVERABLE_NOUN.test(headOf(required));
+}
+
+/**
+ * 写在项名后面（可隔冒号、空格）表示这一项没做成的词。只有「跳过」要求后面到此为止（句末、标点、空格或「了」）：
+ * 「金额核对：跳过」是没做，「金额核对：跳过表头后 120 行一致」是做法。其余的词紧跟项名就是没做：
+ * 「数据校验未通过的有 3 条」「数据校验失败3条」（审查 F01 跟进）。
+ */
+const NOT_DONE_AFTER =
+  "(?:未通过|没通过|不通过|失败|未完成|没完成|没做|未做|没跑|未跑|未运行|没运行|未执行|没执行|\\bfail(?:ed|s)?\\b|\\bskipped\\b|\\bnot\\s+run\\b|跳过(?=$|[\\s，,。.；;：:！!？?、)）]|了))";
+/** 紧挨在项名前面表示没做的词。 */
+const NOT_DONE_BEFORE = "(?:未做|没做|跳过|没有|未|没)";
+
+/**
+ * 一条自查是不是在说「这一项本身没做、没过」：项名后面紧跟没通过、失败、跳过……，或前面紧挨未、没、跳过。
+ * 只是顺带提到失败、跳过的（「发现 3 条失败记录已修正」「跳过表头后 120 行一致」）不算（审查 F01）。
+ */
+function itemNotDone(required: string): (segment: string) => boolean {
+  const item = required
+    .trim()
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\s+/g, "\\s*");
+  const pattern = new RegExp(
+    `${item}\\s*[：:]?\\s*${NOT_DONE_AFTER}|${NOT_DONE_BEFORE}\\s*${item}`,
+    "i",
+  );
+  return (segment) => pattern.test(segment);
+}
+
 /** 每个没对上的必需项一行照抄的改法；原样引用缺项名，照着写就能对上。 */
 export function fixLinesFor(missing: readonly string[]): string[] {
   return missing.map((item) =>
-    isTestKind(item)
+    isTestKind(item) && !isDeliverable(item)
       ? `在同一条 checks 里写「${item}」、你实际跑的命令和它的通过输出，例如「${item}：<命令> → <输出>」（换成真实的命令和结果，不要照抄例子）`
       : `在 checks 里加一条，以「${item}」开头，写你怎么核对的，例如「${item}：已核对……」`,
   );
 }
 
+/**
+ * 必需项里点了名的测试命令：和运行记录关卡读的是同一份（{@link requiredTestTools}），「只认运行证据」和「要哪些工具」
+ * 两种读法不会对不上（审查 F01 白名单：`pytest-asyncio 用例通过` 两边都要 pytest，`e2e-jest` 两边都不算点名）。
+ */
 function namedTestCommands(text: string): string[] {
-  return (text.match(TEST_COMMAND) ?? []).map((command) =>
-    command.toLowerCase().replace(/\s+/g, " "),
-  );
+  return requiredTestTools(text);
 }
 
 const TEST_WORD =
-  /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|go\s+test|cargo\s+test|vitest|jest|tests?)\b|测试|校验|验证|核对|复现/i;
+  /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|go\s+test|cargo\s+test|vitest|jest|mocha|tests?)\b|测试|自测|校验|验证|核对|复现/i;
 const PASS_WORD =
   /\bpass(?:ed)?\b|\b0\s+fail(?:ed|s)?\b|\bexit\s*(?:code)?\s*[=:]?\s*0\b|退出码\s*[=:：]?\s*0|通过|全绿|\bok\b/i;
 const FAIL_WORD =
   /(?:[1-9]\d*)\s+(?:fail(?:ed|s|ures?)?)\b|\b(?:fail(?:ed|ures?)?)\s*[:=]\s*[1-9]|未通过|没通过|不通过|失败|\bfailed\b(?!\s*[:=]?\s*0\b)/i;
 
+/** 写着还没跑的字样：「bun test 全部用例通过（还没跑）」不是通过证据（审查 F01 跟进）。 */
+const NOT_RUN_WORD =
+  /没跑|未跑|未运行|没运行|未执行|没执行|\bnot\s+(?:yet\s+)?run\b/i;
+
+/**
+ * 一句还没跑的话算数，除非它后面隔着分句、又说了通过：「之前没跑过，现在 bun test 全部通过」「修复了没跑通的用例，
+ * 现在全部通过」说的是后来跑了；「全部通过（还没跑）」「全部通过，还没跑」「全部通过：没跑」说的是没跑。
+ * 「未运行的 0 个」是通过的统计，不算。
+ */
+function notRunStands(text: string): boolean {
+  const cleaned = text.replace(/未运行的?\s*0\s*个|0\s*个\s*未运行/g, "");
+  for (const match of cleaned.matchAll(new RegExp(NOT_RUN_WORD.source, "gi"))) {
+    const after = cleaned.slice((match.index ?? 0) + match[0].length);
+    const boundary = after.search(/[，,；;。]/);
+    if (boundary < 0 || !PASS_WORD.test(after.slice(boundary))) return true;
+  }
+  return false;
+}
+
 /**
  * 一段文字（一条自查或一个交付物标题）里有没有测试或校验通过的证据：有测试/校验命令或词，
  * 同时有通过的字样（pass、0 fail、exit 0、退出码 0、通过、全绿、ok），且没有失败字样
- * （非零的 fail、failed、未通过、失败）。
+ * （非零的 fail、failed、未通过、失败）和还没跑的字样（没跑、未运行……）。
  */
 export function passEvidenceIn(text: string): boolean {
   if (!TEST_WORD.test(text) || !PASS_WORD.test(text)) return false;
+  if (notRunStands(text)) return false;
   // 「0 fail」「0 failed」是通过的写法，先拿掉再查失败字样。
   const rest = text.replace(/\b0\s+fail(?:ed|s|ures?)?\b/gi, "");
   return !FAIL_WORD.test(rest);
@@ -433,12 +534,777 @@ function testEvidenceFor(required: string): (segment: string) => boolean {
   return (segment) => {
     if (!passEvidenceIn(segment)) return false;
     if (commands.length === 0) return true;
-    const lower = segment.toLowerCase().replace(/\s+/g, " ");
-    return (
-      commands.some((command) => lower.includes(command)) ||
-      /\btests?\b|测试/i.test(segment)
-    );
+    // 点了名就要同一个命令：npm test 的通过记录不能顶 bun test（交付前审计 F01）。
+    const named = namedTestCommands(segment);
+    return commands.some((command) => named.includes(command));
   };
+}
+
+/**
+ * 包管理器跑的 test 脚本：`test` 本身是 `bun test`（`bun run test` 同），别的 test 开头的脚本连脚本名一起才是
+ * 一个工具（`npm run test:e2e` 不是 `npm run test:e2e-smoke`，也不是 `npm test`）。
+ */
+const TEST_SCRIPT = /^test(?:[:.-][\w:.-]*)?$/;
+const packageScript = (manager: string, script: string) =>
+  script === "test" ? `${manager} test` : `${manager} run ${script}`;
+
+/**
+ * 必需项里点名的测试工具：包管理器跑 test 脚本、pytest、jest、vitest、mocha、go test、cargo test。只认工具，
+ * 不认参数（审查 F01 重做）。
+ */
+const TOOL_IN_TEXT =
+  /(?<!\w)(?:(bun|npm|pnpm|yarn)\s+(?:run\s+)?(test(?:[:.-][\w:.-]*)?)(?!\w)|(pytest|jest|vitest|mocha)(?!\w|\.\w)|(go|cargo)\s+test(?![\w-]|\.\w))/gi;
+
+/**
+ * 一段文字里点名的测试工具，按出现先后、不重复。路径里的工具名（`tests/jest.config.test.ts`、`./vitest/...`、
+ * `tests/e2e-jest`）不算；紧跟在上一个工具后面的 /（`jest/vitest`、`bun test/pytest`）是并列。脚本名里的
+ * （`npm run test:jest`）已经是那个脚本的一部分。跟在一个工具后面的括注里提到的工具是解释，不是又一个要求：
+ * 「bun test（含 jest 兼容用例）」只要 bun test。工具名后面接 `-` 的是它的插件、配套（`pytest-asyncio`），算这个工具。
+ */
+export function requiredTestTools(text: string): string[] {
+  const tools: string[] = [];
+  const starts: number[] = [];
+  const asides = [...text.matchAll(/[（(][^（）()]*[）)]/g)].map((aside) => ({
+    open: aside.index ?? 0,
+    close: (aside.index ?? 0) + aside[0].length,
+  }));
+  let lastEnd = -1;
+  for (const match of text.matchAll(TOOL_IN_TEXT)) {
+    const start = match.index ?? 0;
+    if (text[start - 1] === "/" && lastEnd !== start - 1) continue;
+    if (text[start - 1] === "-" && /\w/.test(text[start - 2] ?? "")) continue;
+    const aside = asides.find(
+      ({ open, close }) => open < start && start < close,
+    );
+    if (aside && starts.some((earlier) => earlier < aside.open)) continue;
+    starts.push(start);
+    lastEnd = start + match[0].length;
+    const [, manager, script, single, compiled] = match;
+    // 脚本名后面的句末标点（`npm run test:e2e.`）不算；单写 Test 的当 test，别的脚本名照写的比。
+    const tool = manager
+      ? packageScript(
+          manager.toLowerCase(),
+          (script ?? "").replace(/[.:-]+$/, "").replace(/^test$/i, "test"),
+        )
+      : single
+        ? single.toLowerCase()
+        : `${(compiled ?? "").toLowerCase()} test`;
+    if (!tools.includes(tool)) tools.push(tool);
+  }
+  return tools;
+}
+
+/** 一个点了名的测试工具，这张卡里没跑过，或最后一次没通过。 */
+export type MissingTestRun = {
+  item: string;
+  /** 点名的工具（和脚本名）：`bun test`、`npm run test:e2e`、`pytest`。 */
+  command: string;
+  why: "not_run" | "failed";
+  /** 最后那次实际跑的命令和退出码（why 为 failed 时）。 */
+  ran?: string;
+  exitCode?: number;
+  /** 没算上的最后一次运行（不是白名单里的写法，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
+  ignored?: string;
+};
+
+/*
+ * 运行记录只认白名单里的写法（审查 F01 白名单）。不再一条条拦已知的花招（exit、eval、trap、改 PATH……），而是只认下面这些
+ * 形状，别的一律不算（读不准就不算）：
+ *
+ * 1. 只有可打印 ASCII 和空格、制表符、换行：别的空白 bash 不拿来分词（`X=1<U+00A0>bun test` 是一个赋值加 `test`）；
+ * 2. 没有注释 `#`、反引号、`<`（输入重定向、here-doc、进程替换）、括号和花括号（子 shell、函数、花括号展开）、`$'…'`，
+ *    `\` 只能是续行；引号和 `$( )` 只能出现在 cd / pushd 的参数里，`$( )` 里只能是 git rev-parse、pwd、dirname、realpath、
+ *    echo（可以接 `2>/dev/null` 和 `||`）；
+ * 3. 按换行、`;`、`&&` 切段（有 `||`、后台 `&` 就整条不算），测试段前面每段只能是：cd / pushd / popd、export 或赋值
+ *    （{@link RISKY_NAME} 里的名字不行）、set 打开 -e/-u/-x/pipefail、source 虚拟环境的 bin/activate，或者另一条白名单里的
+ *    测试命令；
+ * 4. 测试段：开头可以有赋值，可以包 timeout、env、npx、bunx、pnpm exec / dlx、yarn、uv run、poetry run、python -m，
+ *    包管理器可以先指定目录（npm --prefix / -w、pnpm -C / --filter、yarn workspace、bun --cwd），参数不论，但不能有
+ *    不跑用例的参数（--help、--version、--collect-only、--no-run、--listTests、--script-shell……，见 {@link idleArgument}）；
+ * 5. 测试段后面只能用 `&&` 接别的白名单测试命令；整条最后一段可以接管道，但只能接 tail/head/tee/cat/grep/less，而且前面
+ *    要有 set -o pipefail；输出重定向（`2>&1`、`> 文件`）随便。
+ *
+ * Windows 电脑上命令由 powershell.exe 跑（agent-computer/src/shell.ts），运行记录里看不出是哪种电脑：上面的白名单本身就把
+ * PowerShell 的花招（`<# #>` 注释、`Set-Alias`、`$env:Path = …`、`function`、反引号转义）排除在外。
+ */
+
+/** 一个 shell 词：去掉引号后的字面，和它里面带了什么。 */
+type ShellWord = {
+  text: string;
+  quoted: boolean;
+  /** 里面每个 `$( )` 的内容。 */
+  subst: string[];
+  /** 有 `$NAME` / `${NAME}`。 */
+  expands: boolean;
+  /** 有没加引号的 `*`、`?`、`[`。 */
+  glob: boolean;
+};
+type ShellRedirect = { op: string; target: ShellWord };
+type ShellCommand = { words: ShellWord[]; redirects: ShellRedirect[] };
+/** 用 `;`（含换行）、`&&`、`||`、`&` 分开的一段；一段可以是管道，pipeline 是管道里的各条命令。 */
+type ShellShape = {
+  segments: { pipeline: ShellCommand[] }[];
+  /** `seps[i]` 在第 i 段后面；结尾的 `&` 也留着（这时比段数多一个）。 */
+  seps: string[];
+};
+
+const plainWord = (word: ShellWord) =>
+  !word.quoted && word.subst.length === 0 && !word.expands && !word.glob;
+
+/**
+ * 按白名单的读法把命令切成段、命令和词；读不准（见上面第 1、2 条）就是 undefined。
+ */
+function shellShapeOf(command: string): ShellShape | undefined {
+  if (!/^[\x20-\x7e\t\n]*$/.test(command)) return undefined;
+  if (/[#`<]|\\(?!\n)/.test(command)) return undefined;
+  const text = command.replace(/\\\n/g, "");
+  type Token =
+    | { kind: "word"; word: ShellWord }
+    | { kind: "op"; op: string }
+    | { kind: "redirect"; op: string };
+  const tokens: Token[] = [];
+  let word: ShellWord | undefined;
+  const current = () => {
+    word ??= {
+      text: "",
+      quoted: false,
+      subst: [],
+      expands: false,
+      glob: false,
+    };
+    return word;
+  };
+  const endWord = () => {
+    if (word) tokens.push({ kind: "word", word });
+    word = undefined;
+  };
+  /** 从 `$` 起读一个展开，返回读到哪里；读不准是 -1。 */
+  const dollar = (at: number): number => {
+    const rest = text.slice(at + 1);
+    if (rest.startsWith("(")) {
+      const close = text.indexOf(")", at + 2);
+      const body = close < 0 ? "" : text.slice(at + 2, close);
+      if (close < 0 || /[()"'$\n{}]/.test(body)) return -1;
+      current().subst.push(body);
+      current().text += `$(${body})`;
+      return close;
+    }
+    const name = /^(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/.exec(
+      rest,
+    )?.[0];
+    if (!name) return -1;
+    current().expands = true;
+    current().text += `$${name}`;
+    return at + name.length;
+  };
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index] ?? "";
+    const next = text[index + 1] ?? "";
+    if (char === "'") {
+      const stop = text.indexOf("'", index + 1);
+      if (stop < 0) return undefined;
+      current().text += text.slice(index + 1, stop);
+      current().quoted = true;
+      index = stop;
+    } else if (char === '"') {
+      current().quoted = true;
+      let at = index + 1;
+      for (; at < text.length && text[at] !== '"'; at++) {
+        if (text[at] === "$") {
+          at = dollar(at);
+          if (at < 0) return undefined;
+        } else current().text += text[at];
+      }
+      if (at >= text.length) return undefined;
+      index = at;
+    } else if (char === "$") {
+      index = dollar(index);
+      if (index < 0) return undefined;
+    } else if ("(){}".includes(char)) return undefined;
+    else if (char === " " || char === "\t") endWord();
+    else if (char === "\n") {
+      endWord();
+      tokens.push({ kind: "op", op: "\n" });
+    } else if (char === ";") {
+      if (next === ";" || next === "&") return undefined;
+      endWord();
+      tokens.push({ kind: "op", op: ";" });
+    } else if (char === "&") {
+      endWord();
+      if (next === "&") {
+        tokens.push({ kind: "op", op: "&&" });
+        index++;
+      } else if (next === ">") {
+        const append = text[index + 2] === ">";
+        tokens.push({ kind: "redirect", op: append ? "&>>" : "&>" });
+        index += append ? 2 : 1;
+      } else tokens.push({ kind: "op", op: "&" });
+    } else if (char === "|") {
+      endWord();
+      if (next === "|") {
+        tokens.push({ kind: "op", op: "||" });
+        index++;
+      } else if (next === "&") {
+        tokens.push({ kind: "op", op: "|&" });
+        index++;
+      } else tokens.push({ kind: "op", op: "|" });
+    } else if (char === ">") {
+      // `2>`：紧挨着的数字是文件描述符，不是一个词。
+      if (word && /^\d+$/.test(word.text) && plainWord(word)) word = undefined;
+      endWord();
+      const op =
+        /^(?:>>|>&|>\|)/.exec(text.slice(index, index + 2))?.[0] ?? ">";
+      tokens.push({ kind: "redirect", op });
+      index += op.length - 1;
+    } else {
+      if ("*?[".includes(char)) current().glob = true;
+      current().text += char;
+    }
+  }
+  endWord();
+
+  const segments: ShellShape["segments"] = [];
+  const seps: string[] = [];
+  let pipeline: ShellCommand[] = [];
+  let building: ShellCommand = { words: [], redirects: [] };
+  let redirect: string | undefined;
+  let previous: Token | undefined;
+  const empty = (value: ShellCommand) =>
+    value.words.length === 0 && value.redirects.length === 0;
+  for (const token of tokens) {
+    if (token.kind === "word") {
+      if (redirect) {
+        building.redirects.push({ op: redirect, target: token.word });
+        redirect = undefined;
+      } else building.words.push(token.word);
+    } else if (redirect) return undefined;
+    else if (token.kind === "redirect") redirect = token.op;
+    else if (token.op === "|" || token.op === "|&") {
+      if (empty(building)) return undefined;
+      pipeline.push(building);
+      building = { words: [], redirects: [] };
+    } else if (
+      token.op === "\n" &&
+      previous?.kind === "op" &&
+      ["&&", "||", "|", "|&"].includes(previous.op)
+    ) {
+      // `&&`、`||`、`|` 后面换行：bash 接着读下一行，不是新的一段。
+      continue;
+    } else {
+      const op = token.op === "\n" ? ";" : token.op;
+      if (empty(building)) {
+        // 空行、开头的换行、`;` 后面的换行：没有这一段。别的空段（`&& ;`、`| ;`）bash 也不认。
+        if (pipeline.length > 0 || op !== ";" || (seps.at(-1) ?? ";") !== ";")
+          return undefined;
+      } else {
+        pipeline.push(building);
+        segments.push({ pipeline });
+        seps.push(op);
+        pipeline = [];
+        building = { words: [], redirects: [] };
+      }
+    }
+    previous = token;
+  }
+  if (redirect) return undefined;
+  if (!empty(building)) {
+    pipeline.push(building);
+    segments.push({ pipeline });
+  } else if (pipeline.length > 0) return undefined;
+  else if (seps.at(-1) === ";") seps.pop();
+  else if (seps.at(-1) === "&&" || seps.at(-1) === "||") return undefined;
+  return segments.length > 0 ? { segments, seps } : undefined;
+}
+
+/**
+ * 不能出现在命令里的环境变量名：改了 shell 自己（PATH、BASH_ENV、SHELLOPTS、IFS……），或者让测试工具读别处的配置、
+ * 先加载别的代码、换个可执行文件（npm_config_*、NODE_OPTIONS、PYTEST_ADDOPTS、PYTHONPATH、GOFLAGS、LD_PRELOAD……）。
+ * NODE_ENV 照常可以写。
+ */
+const RISKY_NAME =
+  /^(?:PATH|ENV|IFS|PS4|HOME|SHELL|SHELLOPTS|BASHOPTS|PROMPT_COMMAND|EXECIGNORE|BASH\w*|npm_\w*|YARN_\w*|PNPM_\w*|BUN_\w*|BUNFIG\w*|PYTHON\w*|PYTEST_\w*|UV_\w*|POETRY_\w*|CARGO\w*|RUST\w*|GO[A-Z0-9]*|LD_\w*|DYLD_\w*|XDG_\w*|NODE_(?!ENV$)\w*|JEST_\w*|VITEST\w*|MOCHA_\w*|\w*PATH|\w*_OPTIONS|\w*OPTS|\w*FLAGS|\w*PRELOAD\w*)$/i;
+
+const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=/;
+
+/** 一个赋值词（`NAME=value`）可以留着：名字不在 {@link RISKY_NAME} 里，值没有引号和 `$( )`。不是赋值时 undefined。 */
+function assignmentOk(word: ShellWord): boolean | undefined {
+  const name = ASSIGNMENT.exec(word.text)?.[1];
+  if (name === undefined) return undefined;
+  return !word.quoted && word.subst.length === 0 && !RISKY_NAME.test(name);
+}
+
+/** `$( )` 里只认这几种：找仓库根、当前目录、上一级目录（可以接 `2>/dev/null` 和 `|| echo .`）。 */
+const SUBST_PART =
+  "(?:git rev-parse(?: --?[A-Za-z-]+)*|pwd(?: -[LP])?|(?:dirname|realpath|echo) [A-Za-z0-9_./~@%+:,=-]+)(?: 2>/dev/null)?";
+const CD_SUBST = new RegExp(`^${SUBST_PART}(?: \\|\\| ${SUBST_PART})*$`);
+
+const ACTIVATE = /^\/?(?:[\w.-]+\/)*bin\/activate$/;
+
+/** 不跑用例的参数：不管哪个工具，出现就不算。`=` 后面带值的同样算。 */
+const IDLE_LONG =
+  /^(?:--(?:help|version|collect-only|collectonly|co|no-run|listTests|list-tests|list|script-shell|dry-run|dryRun|showConfig|show-config|clearCache|clear-cache|fixtures|funcargs|fixtures-per-test|markers|setup-plan|setup-only|cache-show|if-present|exec)|-(?:help|version|list|exec|toolexec))(?:=.*)?$/;
+
+/**
+ * 一个参数会不会让工具不跑用例：{@link IDLE_LONG}；单横线的短选项串里有 h 或 V（`-h`、`-qh`、`-V`；go 的单横线长选项
+ * 不拆，另认只编译的 `-c` 和只打印的 `-n`）；jest、vitest 和包管理器跑的脚本（可能是它们）里有 v（`-v` 是版本）。
+ */
+function idleArgument(argument: string, tool: string, script: boolean) {
+  if (IDLE_LONG.test(argument)) return true;
+  if (tool === "go test") return /^--?(?:c|n|h)$/.test(argument);
+  if (!/^-[A-Za-z]+$/.test(argument)) return false;
+  if (/[hV]/.test(argument)) return true;
+  return (script || tool === "jest" || tool === "vitest") && /v/.test(argument);
+}
+
+type ToolRead = { tool?: string; ok: boolean };
+
+/** 跑 `tool`、后面跟着这些参数：没有不跑用例的参数才是白名单里的写法。 */
+const finished = (
+  tool: string,
+  args: readonly string[],
+  script = false,
+): ToolRead => ({
+  tool,
+  ok: !args.some((argument) => idleArgument(argument, tool, script)),
+});
+
+/** 包管理器直接跑的二进制（`npx jest`、`pnpm vitest run`、`yarn jest`）。 */
+const BIN_TOOLS = new Set(["jest", "vitest", "mocha", "pytest"]);
+
+/**
+ * 一串词（开头的赋值已拿掉）跑的是哪个测试工具，和它是不是白名单里的写法（{@link ShellShape} 上面第 4 条）。
+ * `ok` 为 false 时 `tool` 仍是读出来的工具：用来判断这条命令是不是在跑它（不算数时挡回要说）。
+ */
+function toolRead(args: readonly string[], depth = 0): ToolRead {
+  const [first = "", ...rest] = args;
+  if (depth > 4) return { ok: false };
+  const wrapped = (skip: number, ok: boolean): ToolRead => {
+    const inner = toolRead(rest.slice(skip), depth + 1);
+    return { tool: inner.tool, ok: ok && inner.ok };
+  };
+  switch (first) {
+    case "timeout": {
+      let at = 0;
+      let ok = true;
+      for (; (rest[at] ?? "").startsWith("-"); at++) {
+        const flag = rest[at] ?? "";
+        if (flag === "-k" || flag === "-s") at++;
+        else if (
+          !/^(?:--foreground|--preserve-status|-v|--verbose|--kill-after=\S+|--signal=\S+)$/.test(
+            flag,
+          )
+        )
+          ok = false;
+      }
+      return wrapped(
+        at + 1,
+        ok && /^\d+(?:\.\d+)?[smhd]?$/.test(rest[at] ?? ""),
+      );
+    }
+    case "env": {
+      let at = 0;
+      let ok = true;
+      for (; at < rest.length; at++) {
+        const name = ASSIGNMENT.exec(rest[at] ?? "")?.[1];
+        if (name !== undefined) ok &&= !RISKY_NAME.test(name);
+        else if ((rest[at] ?? "").startsWith("-")) ok = false;
+        else break;
+      }
+      return wrapped(at, ok);
+    }
+    case "npx":
+    case "bunx": {
+      let at = 0;
+      let ok = true;
+      const flags =
+        first === "npx"
+          ? /^(?:-y|--yes|--no|--no-install|-q|--quiet)$/
+          : /^--bun$/;
+      for (; (rest[at] ?? "").startsWith("-"); at++)
+        if (!flags.test(rest[at] ?? "")) ok = false;
+      const bin = rest[at] ?? "";
+      if (!BIN_TOOLS.has(bin)) return { ok: false };
+      const read = toolRead(rest.slice(at), depth + 1);
+      return { tool: read.tool, ok: ok && read.ok };
+    }
+    case "uv":
+    case "poetry":
+      return rest[0] === "run"
+        ? wrapped(1, !(rest[1] ?? "").startsWith("-"))
+        : { ok: false };
+    case "pytest":
+    case "jest":
+    case "vitest":
+    case "mocha":
+      return {
+        tool: first,
+        ok:
+          finished(first, rest).ok &&
+          !(
+            first === "vitest" &&
+            /^(?:list|bench|init|typecheck)$/.test(rest[0] ?? "")
+          ),
+      };
+    case "go":
+    case "cargo":
+      return rest[0] === "test"
+        ? finished(`${first} test`, rest.slice(1))
+        : { ok: false };
+    case "bun":
+    case "npm":
+    case "pnpm":
+    case "yarn":
+      return managerRead(first, rest, depth);
+  }
+  if (/^python(?:\d+(?:\.\d+)?)?$/.test(first))
+    return rest[0] === "-m" && rest[1] === "pytest"
+      ? finished("pytest", rest.slice(2))
+      : { ok: false };
+  return { ok: false };
+}
+
+/** 包管理器能先写的指定目录的选项：选项名到它带不带一个值。 */
+const LOCATION_OPTIONS: Record<string, Record<string, boolean>> = {
+  bun: { "--cwd": true },
+  npm: {
+    "--prefix": true,
+    "-w": true,
+    "--workspace": true,
+    "--workspaces": false,
+    "--ws": false,
+  },
+  pnpm: {
+    "-C": true,
+    "--dir": true,
+    "--filter": true,
+    "-F": true,
+    "-r": false,
+    "--recursive": false,
+  },
+  yarn: { workspace: true, "--cwd": true },
+};
+
+/**
+ * 包管理器（bun、npm、pnpm、yarn）跑的测试：先可以指定目录，再是 test 脚本（`npm test`、`npm t`、`npm run[-script] test:e2e`、
+ * `pnpm test:e2e`）、bun 自己的 `bun test`，或者 pnpm / yarn 直接跑的二进制（`pnpm exec vitest`、`yarn jest`）。
+ * npm 跑脚本时 `--` 前面的横线参数是 npm 自己的配置（`--script-shell=true`、`--if-present` 会让脚本根本不跑），只认 `-s`、
+ * `--silent` 和指定目录的选项；pnpm、yarn、bun 把脚本名后面的参数都交给脚本。
+ */
+function managerRead(
+  manager: string,
+  rest: readonly string[],
+  depth: number,
+): ToolRead {
+  const options = LOCATION_OPTIONS[manager] ?? {};
+  let at = 0;
+  let ok = true;
+  for (; at < rest.length; at++) {
+    const word = rest[at] ?? "";
+    const [name = "", value] = word.split(/=(.*)/s);
+    if (name in options && (value === undefined || options[name])) {
+      if (options[name] && value === undefined) {
+        at++;
+        if ((rest[at] ?? "-").startsWith("-")) ok = false;
+      }
+    } else if (word.startsWith("-")) ok = false;
+    else break;
+  }
+  const sub = rest[at] ?? "";
+  const after = rest.slice(at + 1);
+  const script = (name: string, args: readonly string[]): ToolRead => {
+    if (!TEST_SCRIPT.test(name)) return { ok: false };
+    const tool = packageScript(manager, name);
+    const end = args.indexOf("--");
+    const own = manager !== "npm" ? [] : end < 0 ? args : args.slice(0, end);
+    let fine = ok;
+    for (let index = 0; index < own.length; index++) {
+      const word = own[index] ?? "";
+      if (!word.startsWith("-") || word === "-s" || word === "--silent")
+        continue;
+      const [name_ = "", value] = word.split(/=(.*)/s);
+      if (name_ in options && (value === undefined || options[name_])) {
+        if (options[name_] && value === undefined) index++;
+      } else fine = false;
+    }
+    const read = finished(tool, args, true);
+    return { tool, ok: fine && read.ok };
+  };
+  if (manager === "bun") {
+    if (sub === "test") {
+      const read = finished("bun test", after);
+      return { tool: read.tool, ok: ok && read.ok };
+    }
+    return sub === "run"
+      ? script(after[0] ?? "", after.slice(1))
+      : { ok: false };
+  }
+  if (manager === "npm") {
+    if (sub === "test" || sub === "t" || sub === "tst")
+      return script("test", after);
+    return sub === "run" || sub === "run-script"
+      ? script(after[0] ?? "", after.slice(1))
+      : { ok: false };
+  }
+  // pnpm、yarn：`run` 可以省；也能直接跑二进制。
+  if (sub === "run") return script(after[0] ?? "", after.slice(1));
+  if (TEST_SCRIPT.test(sub)) return script(sub, after);
+  const bin =
+    manager === "pnpm" && (sub === "exec" || sub === "dlx")
+      ? (after[0] ?? "")
+      : sub;
+  const binArgs = bin === sub ? after : after.slice(1);
+  if (!BIN_TOOLS.has(bin)) return { ok: false };
+  const read = toolRead([bin, ...binArgs], depth + 1);
+  return { tool: read.tool, ok: ok && read.ok };
+}
+
+/** 一条命令跑的是哪个测试工具、是不是白名单里的写法：开头的赋值、词和重定向都要读得准。 */
+function testCommandRead(command: ShellCommand): ToolRead {
+  let at = 0;
+  let ok = true;
+  for (; at < command.words.length; at++) {
+    const assigned = assignmentOk(command.words[at] as ShellWord);
+    if (assigned === undefined) break;
+    ok &&= assigned;
+  }
+  const words = command.words.slice(at);
+  // 引号、`$( )`、`$变量` 一律不认；通配符只在不会展开成选项的地方（`tests/*.test.ts` 可以，`*`、`--hel?` 不行）。
+  for (const word of words)
+    if (
+      word.quoted ||
+      word.subst.length > 0 ||
+      word.expands ||
+      (word.glob && /^[-*?[]/.test(word.text))
+    )
+      ok = false;
+  for (const redirect of command.redirects)
+    if (!plainWord(redirect.target)) ok = false;
+  const read = toolRead(words.map((word) => word.text));
+  return { tool: read.tool, ok: ok && read.ok };
+}
+
+/** 测试段前面可以有的一段（{@link ShellShape} 上面第 3 条）；pipefail 为 true 时它打开了 pipefail。 */
+function setupRead(command: ShellCommand): { ok: boolean; pipefail?: boolean } {
+  // 前面这些段的重定向只能丢掉输出或并到一起，不能在测试之前写文件。
+  for (const { op, target } of command.redirects)
+    if (
+      !plainWord(target) ||
+      !(
+        (target.text === "/dev/null" && /^(?:>|>>|&>|&>>)$/.test(op)) ||
+        (op === ">&" && /^[12]$/.test(target.text))
+      )
+    )
+      return { ok: false };
+  const [first, ...args] = command.words;
+  if (!first) return { ok: false };
+  const assigned = command.words.map(assignmentOk);
+  if (assigned.every((value) => value !== undefined))
+    return { ok: assigned.every(Boolean) };
+  if (!plainWord(first)) return { ok: false };
+  switch (first.text) {
+    case "cd":
+    case "pushd":
+      return {
+        ok:
+          args.length <= 1 &&
+          args.every((arg) =>
+            arg.subst.every((body) =>
+              CD_SUBST.test(body.trim().replace(/\s+/g, " ")),
+            ),
+          ),
+      };
+    case "popd":
+      return { ok: args.length === 0 };
+    case "export":
+      return {
+        ok:
+          args.length > 0 &&
+          args.every((arg) => {
+            const assignedArg = assignmentOk(arg);
+            return assignedArg !== undefined
+              ? assignedArg
+              : plainWord(arg) &&
+                  /^[A-Za-z_][A-Za-z0-9_]*$/.test(arg.text) &&
+                  !RISKY_NAME.test(arg.text);
+          }),
+      };
+    case "set": {
+      if (args.length === 0) return { ok: false };
+      let pipefail = false;
+      for (let index = 0; index < args.length; index++) {
+        const arg = args[index] as ShellWord;
+        const flags = /^-([eux]*)(o?)$/.exec(arg.text);
+        if (!plainWord(arg) || !flags || arg.text === "-") return { ok: false };
+        if (flags[2]) {
+          const option = args[++index];
+          if (
+            !option ||
+            !plainWord(option) ||
+            !/^(?:errexit|nounset|xtrace|pipefail)$/.test(option.text)
+          )
+            return { ok: false };
+          if (option.text === "pipefail") pipefail = true;
+        }
+      }
+      return { ok: true, pipefail };
+    }
+    case "source":
+    case ".":
+      return {
+        ok:
+          args.length === 1 &&
+          plainWord(args[0] as ShellWord) &&
+          ACTIVATE.test(args[0]?.text ?? ""),
+      };
+  }
+  const read = testCommandRead(command);
+  return { ok: read.tool !== undefined && read.ok };
+}
+
+/** 管道后面能接的：只读输出的这几个，参数里不带引号和展开。 */
+function filterOk(command: ShellCommand): boolean {
+  const [first] = command.words;
+  return (
+    first !== undefined &&
+    /^(?:tail|head|tee|cat|grep|less)$/.test(first.text) &&
+    command.words.every(plainWord) &&
+    command.redirects.every((redirect) => plainWord(redirect.target))
+  );
+}
+
+/**
+ * 白名单里跑 `tool` 的那一段：它的下标、整条最后是不是管道、它是不是最后一段。不是白名单里的写法时 undefined。
+ */
+function allowlistedRun(
+  shape: ShellShape,
+  tool: string,
+): { piped: boolean; last: boolean } | undefined {
+  const { segments, seps } = shape;
+  if (seps.length >= segments.length) return undefined;
+  if (seps.some((sep) => sep !== ";" && sep !== "&&")) return undefined;
+  const final = segments.at(-1)?.pipeline ?? [];
+  const piped = final.length > 1;
+  if (piped && !final.slice(1).every(filterOk)) return undefined;
+  for (let at = segments.length - 1; at >= 0; at--) {
+    const first = segments[at]?.pipeline[0];
+    if (!first) continue;
+    const read = testCommandRead(first);
+    if (read.tool !== tool || !read.ok) continue;
+    let fits = true;
+    let pipefail = false;
+    segments.forEach((segment, index) => {
+      if (index !== segments.length - 1 && segment.pipeline.length > 1)
+        fits = false;
+      const command = segment.pipeline[0] as ShellCommand;
+      if (index < at) {
+        const setup = setupRead(command);
+        if (!setup.ok) fits = false;
+        if (setup.pipefail) pipefail = true;
+      } else if (index > at) {
+        const after = testCommandRead(command);
+        if (seps[index - 1] !== "&&" || !after.tool || !after.ok) fits = false;
+      }
+    });
+    if (piped && !pipefail) fits = false;
+    if (fits) return { piped, last: at === segments.length - 1 };
+  }
+  return undefined;
+}
+
+/**
+ * 一次运行对点名的工具说明了什么：没跑它（undefined）、通过、失败、经审批执行而结果待核（pending），
+ * 或者跑了但不是白名单里的写法、退出码归不到它头上（uncounted）。要有一条命令真的在跑那个工具（参数不论）才算跑了它：
+ * `echo bun test`、`bun run test:e2e`、`pnpm test`（对 npm test）都不是（审查 F01）。
+ * 白名单里的写法：0 就是通过；测试段是最后一段、没接管道时非 0 就是失败，别的非 0 不算数。
+ * 不是白名单里的写法：不算通过；但最后一段就是那个工具、前面只用 `;` `&&` 连着、非 0，照样记失败——读不准的写法躲不掉一次真失败。
+ */
+function testRunOutcome(
+  run: CardCommandRun,
+  tool: string,
+): "passed" | "failed" | "pending" | "uncounted" | undefined {
+  const shape = shellShapeOf(run.command);
+  if (!shape)
+    return requiredTestTools(run.command).includes(tool)
+      ? "uncounted"
+      : undefined;
+  const runsTool = shape.segments.some((segment) =>
+    segment.pipeline.some((command) => testCommandRead(command).tool === tool),
+  );
+  if (!runsTool) return undefined;
+  const pending = run.approved && run.exitCode === -1;
+  const fit = allowlistedRun(shape, tool);
+  if (!fit) {
+    const last = shape.segments.at(-1)?.pipeline ?? [];
+    const plainChain =
+      shape.seps.length === shape.segments.length - 1 &&
+      shape.seps.every((sep) => sep === ";" || sep === "&&");
+    return !pending &&
+      run.exitCode !== 0 &&
+      plainChain &&
+      last.length === 1 &&
+      testCommandRead(last[0] as ShellCommand).tool === tool
+      ? "failed"
+      : "uncounted";
+  }
+  // 经审批执行的那次，结果常常不在任何一轮的事件里（退出码 -1）：和复跑门一样算已运行、结果待核，不挡。
+  if (pending) return "pending";
+  if (run.exitCode === 0) return "passed";
+  return !fit.piped && fit.last ? "failed" : "uncounted";
+}
+
+/**
+ * 必需项点了名的测试工具（bun test、pytest……），要在这张卡里实际跑过、最后一次退出码为 0（交付前审计 F01）：
+ * 自查只是员工的自述，任务卡上的运行记录才是证据。只认工具（和脚本名），参数不论（审查 F01 重做）。
+ * 没点名工具的必需项、交付物（测试报告……）不在这里看，交给文字比对。退出码归不到测试本身的运行
+ * （接了管道、|| true……）不算，看前一次算得上的。
+ */
+export function requiredTestRunsMissing(
+  required: readonly string[],
+  runs: readonly CardCommandRun[],
+): MissingTestRun[] {
+  const missing: MissingTestRun[] = [];
+  for (const item of required) {
+    if (!isStrictTestKind(item)) continue;
+    for (const command of requiredTestTools(item)) {
+      let last: { run: CardCommandRun; outcome: string } | undefined;
+      let ignored: string | undefined;
+      for (const run of runs) {
+        const outcome = testRunOutcome(run, command);
+        if (outcome === "uncounted") ignored = run.command;
+        else if (outcome) last = { run, outcome };
+      }
+      if (!last)
+        missing.push({
+          item,
+          command,
+          why: "not_run",
+          ...(ignored ? { ignored } : {}),
+        });
+      else if (last.outcome === "failed")
+        missing.push({
+          item,
+          command,
+          why: "failed",
+          ran: last.run.command,
+          exitCode: last.run.exitCode,
+        });
+    }
+  }
+  return missing;
+}
+
+/** 挡回时念给员工的一句：缺哪条运行、怎么补。 */
+export function missingTestRunReason(
+  missing: readonly MissingTestRun[],
+): string {
+  const lines = missing.map((line) =>
+    line.why === "failed"
+      ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
+      : line.ignored
+        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 不是认得准的写法（前面只能 cd、export、set -euo pipefail 这几种，测试命令要放最后，管道只接 tail / head / tee 且开了 pipefail；不能有 ||、后台 &、注释、引号、eval、exit、trap，也不能带 --help 之类不跑用例的参数），看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
+        : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 并通过的记录。用 computer_run_command 实际跑一次（参数不限），通过后再交。`,
+  );
+  return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;
 }
 
 /** 至少这么多比例的相邻两字出现，一段中文才算对上。 */
