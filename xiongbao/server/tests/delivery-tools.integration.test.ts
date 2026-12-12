@@ -2764,6 +2764,87 @@ describe("deliver_task re-runs the checks it names (borrowed improvements PR 5)"
     rerun: ["bun test tests/rows.test.ts"],
   };
 
+  /*
+   * 交付前审计 F01（2026-12-12）：「必需：bun test」要有这张卡里实际跑过、通过的那次运行；自查写得再像也不算。
+   */
+  const testedClaim = {
+    items: [{ kind: "note", ref: "改好了，测试都过了。" }],
+    checks: ["bun test：8 pass 0 fail"],
+    rerun: ["bun test"],
+  };
+
+  test("a required bun test with no run on the card is bounced, however the check reads", async () => {
+    const card = await acceptedCard("required-test-none", "必需：bun test");
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", []),
+      testedClaim,
+    );
+    expect(answer.bounced).toBe(true);
+    expect(String(answer.reason)).toContain("没找到跑过 bun test 的记录");
+    expect(answer.missing).toEqual(["bun test"]);
+    expect((await cardRow(card.tenantId, card.cardId))?.deliverableRef).toBe(
+      null,
+    );
+  });
+
+  test("a required bun test whose last run failed is bounced", async () => {
+    const card = await acceptedCard(
+      "required-test-failed",
+      "必需：bun test",
+      async (run) => {
+        for (const event of ranCommand("t1", "bun test", 1, "7 pass 1 fail"))
+          run.draw(event);
+      },
+    );
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", []),
+      testedClaim,
+    );
+    expect(answer.bounced).toBe(true);
+    expect(String(answer.reason)).toContain("退出码 1");
+  });
+
+  test("a required bun test that ran and passed on the card goes through", async () => {
+    const card = await acceptedCard(
+      "required-test-passed",
+      "必需：bun test",
+      async (run) => {
+        for (const event of ranCommand("t1", "bun test", 0, "8 pass"))
+          run.draw(event);
+      },
+    );
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", []),
+      testedClaim,
+    );
+    expect(answer.delivered).toBe(true);
+  });
+
+  test("the audit's text-only claims are all bounced: failed, not run, another command", async () => {
+    for (const [label, check] of [
+      ["failed", "bun test 失败，1 fail"],
+      ["notrun", "bun test 未运行"],
+      ["npm", "npm test 8 pass 0 fail"],
+    ] as const) {
+      const card = await acceptedCard(
+        `required-text-${label}`,
+        "必需：bun test",
+      );
+      const answer = await handIn(card, rerunTools(card, "8 pass", []), {
+        items: [{ kind: "note", ref: "改好了。" }],
+        checks: [check],
+        rerun: ["bun test"],
+      });
+      expect({ label, bounced: answer.bounced }).toEqual({
+        label,
+        bounced: true,
+      });
+    }
+  });
+
   test("a re-run that does not match is bounced twice; the third hand-in goes through, marked 复核不一致", async () => {
     const card = await acceptedCard(
       "rerun-mismatch",

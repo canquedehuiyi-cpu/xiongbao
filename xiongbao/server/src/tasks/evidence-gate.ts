@@ -30,6 +30,7 @@ import {
   producedAttachments,
 } from "./projector";
 import type { RecomputeSpec } from "./recompute-check";
+import type { CardCommandRun } from "./rerun-gate";
 
 /**
  * The evidence gate (spec 2026-11-15-delivery-loop §5): whether a coworker's hand-in may move its card
@@ -316,12 +317,17 @@ export function workspaceFilesWritten(
  * too easy to meet. Empty when the criteria name none.
  */
 export function requiredItemsOf(criteria: string | null | undefined): string[] {
-  const marked = /必需\s*[：:]\s*([^。\n；;]*)/.exec(criteria ?? "");
-  if (!marked) return [];
-  return (marked[1] ?? "")
-    .split(/[、，,／/]|\s+(?:和|及)\s+/)
-    .map((item) => item.trim().replace(/等$/, "").trim())
-    .filter((item) => item.length > 0);
+  const items: string[] = [];
+  // 每一处「必需：」都读（分几行写的不止第一行，交付前审计 F01），重复的只留一次。
+  for (const marked of (criteria ?? "").matchAll(
+    /必需\s*[：:]\s*([^。\n；;]*)/g,
+  )) {
+    for (const item of (marked[1] ?? "")
+      .split(/[、，,／/]|\s+(?:和|及)\s+/)
+      .map((part) => part.trim().replace(/等$/, "").trim()))
+      if (item.length > 0 && !items.includes(item)) items.push(item);
+  }
+  return items;
 }
 
 /**
@@ -367,9 +373,18 @@ export function requiredItemMet(
   named: string,
   segments: readonly string[] = [],
 ): boolean {
-  if (isTestKind(required) && segments.some(testEvidenceFor(required)))
-    return true;
-  const whole = comparable(named);
+  let text = named;
+  if (isTestKind(required)) {
+    if (segments.some(testEvidenceFor(required))) return true;
+    // 点了名的测试命令或「测试」类：只认通过证据，不再退回字面比对——「bun test 失败」「bun test 未运行」
+    // 里也有这几个字（交付前审计 F01）。
+    if (isStrictTestKind(required)) return false;
+    // 校验、核对一类仍按字面比对，但写着没做成的那条不算。
+    if (segments.length > 0)
+      text = segments.filter((segment) => !NOT_DONE.test(segment)).join(" ");
+    else if (NOT_DONE.test(named)) return false;
+  }
+  const whole = comparable(text);
   const item = comparable(required);
   // 整项全是标点：没有什么可比的，和原来一样算对上。
   if (whole.includes(item)) return true;
@@ -390,6 +405,21 @@ export function isTestKind(required: string): boolean {
   if (/\b(?:tests?|check|verify|verified)\b/i.test(required)) return true;
   return namedTestCommands(required).length > 0;
 }
+
+/**
+ * 测试类里只认运行证据的那部分：点了名的测试命令，或写明「测试」「自测」「test」。校验、核对、验证一类
+ * 常常是人工核对，仍可以按字面对上。
+ */
+export function isStrictTestKind(required: string): boolean {
+  return (
+    namedTestCommands(required).length > 0 ||
+    /测试|自测|\btests?\b/i.test(required)
+  );
+}
+
+/** 一条自查写着没做成：失败、没跑、跳过、没完成。 */
+const NOT_DONE =
+  /未通过|没通过|不通过|失败|未运行|没运行|没有运行|未执行|没执行|没有执行|没跑|未跑|跳过|未完成|没完成|\bfail(?:ed|s|ures?)?\b|\bskipped\b|\bnot\s+run\b/i;
 
 /** 每个没对上的必需项一行照抄的改法；原样引用缺项名，照着写就能对上。 */
 export function fixLinesFor(missing: readonly string[]): string[] {
@@ -433,12 +463,69 @@ function testEvidenceFor(required: string): (segment: string) => boolean {
   return (segment) => {
     if (!passEvidenceIn(segment)) return false;
     if (commands.length === 0) return true;
+    // 点了名就要同一个命令：npm test 的通过记录不能顶 bun test（交付前审计 F01）。
     const lower = segment.toLowerCase().replace(/\s+/g, " ");
-    return (
-      commands.some((command) => lower.includes(command)) ||
-      /\btests?\b|测试/i.test(segment)
-    );
+    return commands.some((command) => lower.includes(command));
   };
+}
+
+/** 「bun run test」和「bun test」算同一个命令；比对前去掉多余空白、转小写。 */
+const sameTestCommand = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/\b(bun|npm|pnpm|yarn) run test\b/g, "$1 test");
+
+/** 一个点了名的测试命令，这张卡里没跑过，或最后一次没通过。 */
+export type MissingTestRun = {
+  item: string;
+  command: string;
+  why: "not_run" | "failed";
+  /** 最后那次实际跑的命令和退出码（why 为 failed 时）。 */
+  ran?: string;
+  exitCode?: number;
+};
+
+/**
+ * 必需项点了名的测试命令（bun test、pytest……），要在这张卡里实际跑过、最后一次退出码为 0（交付前审计 F01）：
+ * 自查只是员工的自述，任务卡上的运行记录才是证据。没点名命令的必需项不在这里看，交给文字比对。
+ */
+export function requiredTestRunsMissing(
+  required: readonly string[],
+  runs: readonly CardCommandRun[],
+): MissingTestRun[] {
+  const missing: MissingTestRun[] = [];
+  for (const item of required) {
+    for (const command of new Set(
+      namedTestCommands(item).map(sameTestCommand),
+    )) {
+      const last = runs
+        .filter((run) => sameTestCommand(run.command).includes(command))
+        .at(-1);
+      if (!last) missing.push({ item, command, why: "not_run" });
+      else if (last.exitCode !== 0)
+        missing.push({
+          item,
+          command,
+          why: "failed",
+          ran: last.command,
+          exitCode: last.exitCode,
+        });
+    }
+  }
+  return missing;
+}
+
+/** 挡回时念给员工的一句：缺哪条运行、怎么补。 */
+export function missingTestRunReason(
+  missing: readonly MissingTestRun[],
+): string {
+  const lines = missing.map((line) =>
+    line.why === "not_run"
+      ? `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 的记录。用 computer_run_command 实际跑一次，通过后再交。`
+      : `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`,
+  );
+  return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;
 }
 
 /** 至少这么多比例的相邻两字出现，一段中文才算对上。 */

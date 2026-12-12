@@ -45,7 +45,13 @@ test("required items are split on punctuation, and on 和 / 及 only when they s
  */
 test("a required item is met when its punctuation differs, or when each of its parts is named", () => {
   expect(requiredItemMet("汇总表", "交付物：汇总表.xlsx")).toBe(true);
-  expect(requiredItemMet("单元测试(unit)", "已跑 单元测试 “unit”")).toBe(true);
+  // 测试类必需项要有通过证据：光写「已跑」不算（交付前审计 F01）。
+  expect(requiredItemMet("单元测试(unit)", "已跑 单元测试 “unit”")).toBe(false);
+  expect(
+    requiredItemMet("单元测试(unit)", "已跑 单元测试 “unit”：12 pass 0 fail", [
+      "已跑 单元测试 “unit”：12 pass 0 fail",
+    ]),
+  ).toBe(true);
   expect(requiredItemMet("README 更新", "更新了 README 文件")).toBe(true);
   expect(requiredItemMet("A-B  Report", "a b report 已核对")).toBe(true);
 });
@@ -203,4 +209,39 @@ test("the gate's verdict is unchanged: same ok and missing as before, now with f
     "验收标准里的必需项没对上：缺 汇总表、测试通过。在交付物标题或自查里逐一写到再交。",
   );
   expect(verdict.fix).toHaveLength(verdict.missing?.length ?? -1);
+});
+
+/*
+ * 交付前审计 F01（2026-12-12）：「必需：bun test」时，自查写失败、没跑、换了别的命令，都不能算对上；
+ * 必需项分几行写的，每一行都要解析出来。
+ */
+test("a named test item is not met by a line that says it failed, did not run, or ran another command", () => {
+  const item = "bun test";
+  expect(met(item, "bun test 失败，1 fail")).toBe(false);
+  expect(met(item, "bun test 未运行")).toBe(false);
+  expect(met(item, "没有执行 bun test")).toBe(false);
+  expect(met(item, "npm test 8 pass 0 fail")).toBe(false);
+  expect(met(item, "跑了测试，8 pass 0 fail")).toBe(false);
+  expect(met(item, "bun test 8 pass 0 fail")).toBe(true);
+  expect(met("运行测试", "运行测试未通过")).toBe(false);
+  expect(met("运行测试", "运行测试：bun test 3 pass 0 fail")).toBe(true);
+});
+
+test("check-type items still read plainly, but not where the line says it was not done", () => {
+  expect(met("核对三家报价", "核对三家报价：已逐家对照")).toBe(true);
+  expect(met("核对三家报价", "核对三家报价：未完成")).toBe(false);
+  expect(met("验证链接", "验证链接失败，2 个打不开")).toBe(false);
+});
+
+test("every 必需 line is read, not only the first", () => {
+  expect(requiredItemsOf("必需：bun test\n必需：提供截图")).toEqual([
+    "bun test",
+    "提供截图",
+  ]);
+  expect(requiredItemsOf("说明。必需：汇总表。另外必需：截图、日志")).toEqual([
+    "汇总表",
+    "截图",
+    "日志",
+  ]);
+  expect(requiredItemsOf("必需：A家\n必需：A家")).toEqual(["A家"]);
 });
