@@ -6,12 +6,15 @@
  * shape as the computer boundary in `computer/policy-store.ts`, and for the same reason: a switch
  * that applies on one replica out of N reads as working while it does not.
  */
-import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNull, lt, sql } from "drizzle-orm";
+import { normalizeOrgGroups } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   actionRecords,
   capabilitySettings,
+  channels,
   enterpriseSettings,
+  modelTokenCalls,
   modelUsage,
   networkPolicies,
   scimGroups,
@@ -19,6 +22,7 @@ import {
   users,
 } from "../db/schema";
 import { currentEdition, PERSONAL_ENTERPRISE_SETTINGS } from "../edition";
+import { isPersonTenant, runAsTenant } from "../tenant/context";
 import type { CapabilityRow, Member } from "./capabilities";
 
 export const ENTERPRISE_TOPIC = "enterprise_settings_changed";
@@ -474,7 +478,197 @@ export function createEnterpriseStore(database: Database) {
         .where(inArray(users.id, ids));
       return new Map(rows.map((row) => [row.id, row.email]));
     },
+
+    /** 活跃成员总数（用于商业授权席位统计，路线图 T-17）。 */
+    async activeUserCount(): Promise<number> {
+      const [row] = await database
+        .select({ total: sql<number>`count(*)::int` })
+        .from(users);
+      return Number(row?.total ?? 0);
+    },
+
+    /** 管理员同步/更新单个成员的部门群组（`users.groups`），并广播全副本刷新权限快照。 */
+    async setMemberGroups(
+      userId: string,
+      groups: readonly string[],
+    ): Promise<{ id: string; email: string; groups: string[] } | null> {
+      const normalized = normalizeOrgGroups(groups);
+      return database.transaction(async (tx) => {
+        const [updated] = await tx
+          .update(users)
+          .set({ groups: normalized, updatedAt: new Date() })
+          .where(eq(users.id, userId))
+          .returning({
+            id: users.id,
+            email: users.email,
+            groups: users.groups,
+          });
+        if (!updated) return null;
+        await announce(tx);
+        return updated;
+      });
+    },
+
+    /** 管理员更新频道的允许访问部门列表（`channels.allowed_groups`）。须在 `platform` 帧内调用。 */
+    async setChannelAllowedGroups(
+      channelId: string,
+      allowedGroups: readonly string[],
+    ): Promise<{ id: string; name: string; allowedGroups: string[] } | null> {
+      const normalized = normalizeOrgGroups(allowedGroups);
+      const [updated] = await database
+        .update(channels)
+        .set({ allowedGroups: normalized })
+        .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+        .returning({
+          id: channels.id,
+          name: channels.name,
+          allowedGroups: channels.allowedGroups,
+        });
+      return updated ?? null;
+    },
+
+    /**
+     * 按组织部门（`users.groups`）归集近 `sinceDays` 天内的模型 Token 用量（路线图 T-17）。
+     *
+     * 因 `model_token_calls` 强制执行属主 RLS（`tenant_id = current_setting('app.tenant_id', true)`），
+     * 按成员租户帧逐一聚合，既满足非特权 `xiongbao_app` 角色隔离约束，又同步产出不重复计数的全组织总计 `totals`。
+     */
+    async groupCostSummary(sinceDays: number): Promise<GroupCostSummary> {
+      const since = new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000);
+      const people = await database
+        .select({ id: users.id, groups: users.groups })
+        .from(users);
+
+      const buckets = new Map<
+        string,
+        {
+          members: Set<string>;
+          calls: number;
+          inputTokens: number;
+          cachedInputTokens: number;
+          outputTokens: number;
+          totalTokens: number;
+        }
+      >();
+      const totals = {
+        members: 0,
+        calls: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      };
+
+      for (const person of people) {
+        if (!isPersonTenant(person.id)) continue;
+        const [usage] = await runAsTenant(person.id, () =>
+          database
+            .select({
+              calls: sql<number>`count(*)::int`,
+              inputTokens: sql<string>`coalesce(sum(${modelTokenCalls.inputTokens}), 0)::text`,
+              cachedInputTokens: sql<string>`coalesce(sum(${modelTokenCalls.cachedInputTokens}), 0)::text`,
+              outputTokens: sql<string>`coalesce(sum(${modelTokenCalls.outputTokens}), 0)::text`,
+              totalTokens: sql<string>`coalesce(sum(${modelTokenCalls.totalTokens}), 0)::text`,
+            })
+            .from(modelTokenCalls)
+            .where(
+              and(
+                eq(modelTokenCalls.tenantId, person.id),
+                gte(modelTokenCalls.startedAt, since),
+              ),
+            ),
+        );
+        const calls = Number(usage?.calls ?? 0);
+        const inputTokens = Number(usage?.inputTokens ?? 0);
+        const cachedInputTokens = Number(usage?.cachedInputTokens ?? 0);
+        const outputTokens = Number(usage?.outputTokens ?? 0);
+        const totalTokens = Number(usage?.totalTokens ?? 0);
+
+        if (calls > 0) {
+          totals.members += 1;
+          totals.calls += calls;
+          totals.inputTokens += inputTokens;
+          totals.cachedInputTokens += cachedInputTokens;
+          totals.outputTokens += outputTokens;
+          totals.totalTokens += totalTokens;
+        }
+
+        const memberGroups =
+          person.groups.length > 0
+            ? normalizeOrgGroups(person.groups)
+            : ["(ungrouped)"];
+        for (const group of memberGroups) {
+          let bucket = buckets.get(group);
+          if (!bucket) {
+            bucket = {
+              members: new Set<string>(),
+              calls: 0,
+              inputTokens: 0,
+              cachedInputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+            };
+            buckets.set(group, bucket);
+          }
+          bucket.members.add(person.id);
+          bucket.calls += calls;
+          bucket.inputTokens += inputTokens;
+          bucket.cachedInputTokens += cachedInputTokens;
+          bucket.outputTokens += outputTokens;
+          bucket.totalTokens += totalTokens;
+        }
+      }
+
+      const groups: GroupCostBucket[] = [...buckets.entries()]
+        .map(([group, entry]) => ({
+          group,
+          members: entry.members.size,
+          calls: entry.calls,
+          inputTokens: entry.inputTokens,
+          cachedInputTokens: entry.cachedInputTokens,
+          outputTokens: entry.outputTokens,
+          totalTokens: entry.totalTokens,
+        }))
+        .sort(
+          (a, b) =>
+            b.totalTokens - a.totalTokens ||
+            b.calls - a.calls ||
+            a.group.localeCompare(b.group),
+        );
+
+      return {
+        days: sinceDays,
+        multiGroupAttribution: "per_membership",
+        totals,
+        groups,
+      };
+    },
   };
 }
+
+export type GroupCostBucket = {
+  group: string;
+  members: number;
+  calls: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+};
+
+export type GroupCostSummary = {
+  days: number;
+  /** 多部门成员的用量会同时计入其所属的每个部门，`totals` 始终为组织去重总计。 */
+  multiGroupAttribution: "per_membership";
+  totals: {
+    members: number;
+    calls: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+  groups: GroupCostBucket[];
+};
 
 export type EnterpriseStore = ReturnType<typeof createEnterpriseStore>;

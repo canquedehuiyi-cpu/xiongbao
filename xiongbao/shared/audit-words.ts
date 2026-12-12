@@ -213,6 +213,8 @@ export const AUDIT_EVENT_WORDS: Readonly<Record<string, string>> = {
   "capability.changed": "修改权限",
   "capability.changes_translated": "根据描述写权限修改",
   "enterprise.setting_changed": "修改组织设置",
+  "member.groups_updated": "更新成员部门组",
+  "channel.allowed_groups_changed": "修改频道部门权限",
   "network_policy.changed": "修改网络策略",
   "network_policy.removed": "删除网络策略",
   "network_policy.translated": "根据描述写网络允许名单",

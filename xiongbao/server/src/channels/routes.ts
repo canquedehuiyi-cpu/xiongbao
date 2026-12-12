@@ -24,6 +24,7 @@ import {
 import type { AgentActor, AgentProfile } from "../agents/profile-types";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
+import { channelGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
@@ -529,14 +530,18 @@ export function createChannelStore(
   const ensureMappings = async (actor: AgentActor, channelIds: string[]) => {
     if (channelIds.length === 0) return;
     if (!isTenantFramed() || currentTenant() !== actor.id) return;
+    const groupFilter = channelGroupAccessSql(actor);
     const missing = await database
       .select({ channelId: channelMemberships.channelId })
       .from(channelMemberships)
+      .innerJoin(channels, eq(channels.id, channelMemberships.channelId))
       .where(
         and(
           inArray(channelMemberships.channelId, channelIds),
           eq(channelMemberships.userId, actor.id),
           eq(channelMemberships.tenantId, TEAM_TENANT),
+          isNull(channels.deletedAt),
+          groupFilter,
           notExists(
             database
               .select({ one: sql`1` })
@@ -839,7 +844,13 @@ export function createChannelStore(
           agentProfiles,
           eq(agentProfiles.agentId, channelAgents.agentId),
         )
-        .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+        .where(
+          and(
+            eq(channels.id, channelId),
+            isNull(channels.deletedAt),
+            channelGroupAccessSql(actor),
+          ),
+        )
         .orderBy(asc(channelAgents.agentId));
 
       const first = rows[0];
@@ -861,6 +872,7 @@ export function createChannelStore(
         MAX_CHANNEL_PAGE,
       );
       const cursor = decodeChannelCursor(query.cursor);
+      const groupFilter = channelGroupAccessSql(actor);
 
       /*
        * The page of channels is chosen first, and the agents are joined to that page.
@@ -892,6 +904,7 @@ export function createChannelStore(
         .where(
           and(
             isNull(channels.deletedAt),
+            groupFilter,
             // One row comparison over the whole sort key, which only reads as "everything after the
             // cursor" because every part of that key descends. See ROSTER_ORDER.
             cursor
@@ -975,6 +988,7 @@ export function createChannelStore(
             // on two snapshots, so a delete that commits between them would otherwise hand back a
             // channel this person can no longer see.
             isNull(channels.deletedAt),
+            groupFilter,
           ),
         )
         // The same order the page was chosen in, since the rows below are read in order.
