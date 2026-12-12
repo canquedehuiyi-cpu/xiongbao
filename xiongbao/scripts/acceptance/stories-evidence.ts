@@ -292,13 +292,53 @@ function countRefs(stories: Stories): number {
   return stories.rows.reduce((n, row) => n + row.evidence.length, 0);
 }
 
-function main(argv: readonly string[]): void {
-  const markdown = readFileSync(join(REPO_ROOT, STORIES_DOC), "utf8");
-  const report = checkStories({ markdown, facts: loadFacts() });
-  const json = argv.includes("--json");
+export interface CliOptions {
+  /** 仓库根，默认的表按它解析。测试用来指向一个空目录。 */
+  readonly repoRoot?: string;
+  readonly log?: (line: string) => void;
+  readonly facts?: Facts;
+}
 
-  if (json) {
-    console.log(
+/**
+ * `bun run stories:check [--json] [--stories <路径>]`，返回退出码。
+ *
+ * 77 故事表不随这份仓库发布：导出新仓库时按用户裁定排除了 `docs/acceptance/STORIES.md`（表里钉的是旧仓库的提交号，
+ * 见运维仓库 `export/manifest.txt` 与 `export/docs-review.md`）。所以默认路径不存在时说明原因、跳过并返回 0，
+ * 不再抛 ENOENT 的栈；要核一份放在别处的表，用 `--stories <路径>` 点名（相对当前目录），点名的表找不到返回 1。
+ */
+export function runCli(
+  argv: readonly string[],
+  options: CliOptions = {},
+): number {
+  const log = options.log ?? ((line: string) => console.log(line));
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const flag = argv.indexOf("--stories");
+  const named = flag >= 0 ? argv[flag + 1] : undefined;
+  if (flag >= 0 && !named) {
+    log("--stories 后面要跟故事表的路径");
+    return 1;
+  }
+  const file = named ? resolve(named) : join(repoRoot, STORIES_DOC);
+  const shown = named ?? STORIES_DOC;
+  if (!existsSync(file)) {
+    if (named) {
+      log(`找不到点名的故事表：${file}`);
+      return 1;
+    }
+    log(
+      `跳过：${STORIES_DOC} 不在这份检出里。77 故事验收表没有随本仓库发布（导出时排除，表里钉的是旧仓库的提交号）；` +
+        "要核一份放在别处的表，用 `bun run stories:check -- --stories <路径>`。",
+    );
+    return 0;
+  }
+  const markdown = readFileSync(file, "utf8");
+  const report = checkStories({
+    markdown,
+    facts: options.facts ?? loadFacts(),
+  });
+
+  if (argv.includes("--json")) {
+    log(
       JSON.stringify(
         {
           rows: report.stories.rows.length,
@@ -312,23 +352,24 @@ function main(argv: readonly string[]): void {
       ),
     );
   } else {
-    console.log(
+    log(
       `故事表 ${report.stories.rows.length} 行 / 证据引用 ${report.refs} 条 / 不同文件 ${report.files} 个 / 钉住 ${report.stories.headerPin ?? "（缺）"}`,
     );
     for (const p of report.problems) {
-      console.log(`  ${p.story ?? "表"}：${p.detail}`);
+      log(`  ${p.story ?? "表"}：${p.detail}`);
     }
   }
 
   if (report.problems.length > 0) {
     // 先打印注解再退出：Bun 会把 `error:` 前缀和栈塞进同一行，注解会被截断。
     for (const p of report.problems) {
-      console.log(
-        `::error file=${STORIES_DOC},line=1,title=${p.story ?? "故事表"} 的证据站不住::${p.detail}`,
+      log(
+        `::error file=${shown},line=1,title=${p.story ?? "故事表"} 的证据站不住::${p.detail}`,
       );
     }
-    process.exit(1);
+    return 1;
   }
+  return 0;
 }
 
-if (import.meta.main) main(process.argv.slice(2));
+if (import.meta.main) process.exit(runCli(process.argv.slice(2)));

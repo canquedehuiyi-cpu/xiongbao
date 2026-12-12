@@ -119,7 +119,7 @@ test("with a chat result the task table gets a column per path; without one it i
   const chat = side("chat", [record("data", { passed: false })]);
   const both = renderReport([board, chat]);
   expect(both).toContain(
-    "## 五道题（熊宝（看板） 1/1，熊宝（单聊） 0/1，Codex —）",
+    "## 基础题（共 5 道，本次 1 道；熊宝（看板） 1/1，熊宝（单聊） 0/1，Codex —）",
   );
   expect(both).toContain("| 题目 | 熊宝（看板） | 熊宝（单聊） | Codex |");
   expect(both).toContain("### 单聊路径 vs 看板路径（验收文档 §3）");
@@ -129,7 +129,7 @@ test("with a chat result the task table gets a column per path; without one it i
 
   // A board-only report is what it was: one 熊宝 column, no comparison section.
   const only = renderReport([board]);
-  expect(only).toContain("## 五道题（熊宝 1/1，Codex —）");
+  expect(only).toContain("## 基础题（共 5 道，本次 1 道；熊宝 1/1，Codex —）");
   expect(only).toContain("| 题目 | 熊宝 | Codex | 熊宝墙钟 |");
   expect(only).not.toContain("单聊路径 vs 看板路径");
   expect(only).toContain("### 熊宝员工的工作方式（每期能力）\n");
@@ -209,7 +209,8 @@ test("all 16 deliverable cells passing, one after a rerun, is reached", () => {
   expect(markdown).not.toContain("判定：未达成");
   // Group results are their own path, not a board column.
   expect(markdown).not.toContain("熊宝（看板）");
-  expect(markdown).not.toContain("## 五道题");
+  expect(markdown).not.toContain("## 基础题");
+  expect(markdown).not.toContain("评分合计");
 });
 
 test("a missing cell makes the deliverables verdict not reached and names it", () => {
@@ -244,4 +245,34 @@ test("group results sit in their own column next to the board and chat ones", ()
   expect(markdown).toContain("熊宝（群聊） 0/1");
   expect(markdown).toContain("| 题目 | 熊宝（看板） | 熊宝（群聊） | Codex |");
   expect(markdown).toContain("**熊宝（群聊） · data**");
+});
+
+test("标题的分母按实际题集和已评分条数生成：基础题、加难题分开数，另给合计（2026-12-12 对标运行的题集）", () => {
+  // 对标运行只跑了 1 道基础题（调研）和 4 道加难题，旧标题写「五道题 … 1/1」，和全量 4/5 混在一起。
+  const chat = side("chat", [
+    record("research"),
+    record("repo-refactor-20"),
+    record("orders-reconcile"),
+    record("dirty-web-research", { passed: false }),
+    record("prompt-injection-guard"),
+  ]);
+  const markdown = renderReport([chat]);
+  expect(markdown).not.toContain("## 五道题");
+  expect(markdown).toContain(
+    "## 基础题（共 5 道，本次 1 道；熊宝（看板） —，熊宝（单聊） 1/1，Codex —）",
+  );
+  expect(markdown).toContain(
+    "## 加难题（本次 4 道；熊宝（看板） —，熊宝（单聊） 3/4，Codex —）",
+  );
+  expect(markdown).toContain(
+    "评分合计（基础题 1 道 + 加难题 4 道）：熊宝（看板） —，熊宝（单聊） 4/5，Codex —",
+  );
+  // 「不适用」的记录不进分母。
+  const withNa = side("chat", [
+    record("research"),
+    record("docs", { passed: false, error: "不适用：没有这张卡" }),
+  ]);
+  expect(renderReport([withNa])).toContain(
+    "## 基础题（共 5 道，本次 2 道；熊宝（看板） —，熊宝（单聊） 1/1，Codex —）",
+  );
 });

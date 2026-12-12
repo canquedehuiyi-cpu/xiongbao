@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   checkStories,
   type Facts,
   jobFor,
   loadFacts,
   parseStories,
+  runCli,
   STORY_COUNT,
 } from "./stories-evidence";
 
@@ -242,5 +244,48 @@ describe.skipIf(!storiesPresent)("仓库里的真表", () => {
     const { headerPin, rows } = parseStories(markdown);
     const pins = new Set(rows.map((r) => r.pin));
     expect(pins).toEqual(new Set([headerPin]));
+  });
+});
+
+// `bun run stories:check` 的入口：验收表不随这份仓库发布（导出时排除，见 xiongbao-ops 的 export/manifest.txt），
+// 干净检出里不能再抛 ENOENT 的栈；点名的表找不到则仍要红。
+describe("runCli", () => {
+  const capture = () => {
+    const lines: string[] = [];
+    return { lines, log: (line: string) => lines.push(line) };
+  };
+
+  test("仓库里没有默认的表：说明原因并跳过，退出码 0", () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), "stories-empty-"));
+    const out = capture();
+    expect(runCli([], { repoRoot, log: out.log })).toBe(0);
+    expect(out.lines.join("\n")).toContain(
+      "docs/acceptance/STORIES.md 不在这份检出里",
+    );
+    expect(out.lines.join("\n")).toContain("--stories");
+  });
+
+  test("用 --stories 点名的表不存在：报错，退出码 1", () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), "stories-named-"));
+    const out = capture();
+    expect(
+      runCli(["--stories", join(repoRoot, "nope.md")], {
+        repoRoot,
+        log: out.log,
+      }),
+    ).toBe(1);
+    expect(out.lines.join("\n")).toContain("找不到");
+  });
+
+  test("用 --stories 点名的表照四条判据核：行数不对就红", () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), "stories-short-"));
+    const file = join(repoRoot, "short.md");
+    writeFileSync(file, table([row("A1", "`server/tests/a.test.ts`")]));
+    const out = capture();
+    expect(
+      runCli(["--stories", file], { repoRoot, log: out.log, facts: FACTS }),
+    ).toBe(1);
+    expect(out.lines.join("\n")).toContain("故事表 1 行");
+    expect(out.lines.join("\n")).toContain(`应为 ${STORY_COUNT} 行`);
   });
 });

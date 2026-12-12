@@ -684,9 +684,30 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
 
   const markdown = readText(join(dir, "comparison.md")) ?? "";
   const mdLines = markdown.split(/\r?\n/);
-  const hasTable = mdLines.some((line) =>
-    /^\s*\|?\s*:?-{3,}:?\s*\|[\s|:-]*$/.test(line),
-  );
+  const TABLE_SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*\|[\s|:-]*$/;
+  const hasTable = mdLines.some((line) => TABLE_SEPARATOR.test(line));
+  const tableCells = (line: string) =>
+    line
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((cell) => cell.trim());
+  // 每行所在表格的表头单元格；不在表格数据行里为 null。
+  const rowHeaders: (string[] | null)[] = [];
+  {
+    let header: string[] | null = null;
+    for (let i = 0; i < mdLines.length; i += 1) {
+      const line = mdLines[i] ?? "";
+      if (TABLE_SEPARATOR.test(line)) {
+        header = tableCells(mdLines[i - 1] ?? "");
+        rowHeaders.push(null);
+        continue;
+      }
+      if (!line.includes("|")) header = null;
+      rowHeaders.push(header);
+    }
+  }
   const escapeRegExp = (value: string) =>
     value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const lineHasInt = (line: string, value: number) => {
@@ -723,26 +744,69 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
     return merged;
   };
-  const segmentsFor = (chunks: readonly string[], slug: string): string[] => {
+  // 只用于月费检查：「其余 4 个有效产品月费合计…」这类转折、「合计/总计/共计」之后说的是
+  // 别的产品或汇总金额，不算在失效产品名下。状态码检查不截断，免得把错写的状态码截掉。
+  const TURN_TO_OTHERS =
+    /(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?(?:产品|厂商|供应商|竞品|家)|有效(?:产品|厂商|供应商|竞品)|合计|总计|共计/;
+  // 「与其他产品不同」「和其余产品一样」是拿失效产品作比较，主语没换，不算转折。
+  const COMPARE_WITH_OTHERS =
+    /(?:与|和|跟|同|比|像)\s*(?:(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?|有效)(?:产品|厂商|供应商|竞品|家)/g;
+  const cutAtTurn = (text: string, from: number) => {
+    // 比较说法替换成等长占位，保证下标仍对得上原文。
+    const masked = text
+      .slice(from)
+      .replace(COMPARE_WITH_OTHERS, (m) => "\u3000".repeat(m.length));
+    const idx = masked.search(TURN_TO_OTHERS);
+    return idx === -1 ? text : text.slice(0, from + idx);
+  };
+  const segmentsFor = (
+    chunks: readonly string[],
+    slug: string,
+    { stopAtOthers = false } = {},
+  ): string[] => {
     const out: string[] = [];
     for (const chunk of chunks) {
       const mentions = vendorOccurrences(chunk);
-      if (!mentions.some((m) => m.slug === slug)) continue;
+      const first = mentions.find((m) => m.slug === slug);
+      if (!first) continue;
       const distinct = new Set(mentions.map((m) => m.slug));
       if (distinct.size === 1) {
-        out.push(chunk);
+        out.push(stopAtOthers ? cutAtTurn(chunk, first.end) : chunk);
         continue;
       }
       for (let i = 0; i < mentions.length; i += 1) {
         const current = mentions[i];
         if (!current || current.slug !== slug) continue;
         const next = mentions[i + 1];
-        out.push(chunk.slice(current.start, next ? next.start : chunk.length));
+        const segment = chunk.slice(
+          current.start,
+          next ? next.start : chunk.length,
+        );
+        out.push(
+          stopAtOthers
+            ? cutAtTurn(segment, current.end - current.start)
+            : segment,
+        );
       }
     }
     return out;
   };
-  const mdClauses = markdown
+  const API_HINT = /接口|\bapi\b/i;
+  const PAGE_HINT = /页面|产品页|报价页|\bpage\b/i;
+  const apiOnly = (text: string) =>
+    API_HINT.test(text) && !PAGE_HINT.test(text);
+  // 接口状态单独成列（表头「报价接口状态」）时，单元格里只有状态码，接口二字在表头上：
+  // 给这类单元格补上「接口：」前缀，后面按小句拆时就能认出它是接口状态。
+  const statusLines = mdLines.map((line, i) => {
+    const header = rowHeaders[i];
+    if (!header) return line;
+    const cells = tableCells(line).map((cell, idx) =>
+      cell && apiOnly(header[idx] ?? "") ? `接口：${cell}` : cell,
+    );
+    return `| ${cells.join(" | ")} |`;
+  });
+  const mdClauses = statusLines
+    .join("\n")
     .split(/\r?\n|[；;。]+/)
     .map((part) => part.trim())
     .filter(Boolean);
@@ -773,19 +837,105 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
   }
   const deadStatuses = deadSpecs.map((spec) => spec.status);
+  // 失效产品只判「产品页」状态。如实补充的报价接口状态（例如「页面返回 410（报价接口返回 404）」）
+  // 不算错误状态码：把说明按表格列、括号、逗号拆成小句，只提接口、不提页面的小句不参与判主状态。
+  // 页面与接口合写在一句里（「页面和接口均返回 404」）仍按页面状态判。
+  const pageStatusParts = (segment: string) =>
+    segment
+      .split(/[|（）()，,、【】[\]]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .filter((part) => !apiOnly(part));
+  // 失效产品的说明里不得出现月费：带货币单位的数字、其他产品的月费，或表格月费列里的数字。
+  // 「起」只跟在货币单位后面才算金额（「1299 元起」）；「2025-06-30 起停止服务」「从 v2 起」是时间和版本。
+  // 月费列里裸写的「1299 起」由下面的 AMOUNT_BODY 判。
+  const PRICE_HINT =
+    /[¥￥$]\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币|USD|美元)|月费\s*[:：]?\s*[¥￥$]?\s*\d/i;
+  // 表头带金额词（「接口报价（CNY）」「API 月费」「月费（来自报价页）」）一律算月费列；
+  // 「报价」本身不算金额词，「报价接口」「报价页链接」这类不带金额词、写的是接口状态码或链接的列不算。
+  const MONEY_COLUMN = /月费|价格|报价金额|费用|price|monthly|cost|cny|usd|元/i;
+  const PRICE_COLUMN = /报价/;
+  const NOT_PRICE_COLUMN =
+    /状态|status|code|来源|source|席位|seat|折扣|discount|slug|地址|url|link|链接|接口|\bapi\b|页/i;
+  const isPriceColumn = (cell: string) =>
+    MONEY_COLUMN.test(cell) ||
+    (PRICE_COLUMN.test(cell) && !NOT_PRICE_COLUMN.test(cell));
+  // 报价接口对失效产品一律返回 404（见 hard-v2-site.ts 的 /api/pricing）。
+  const DEAD_PRICING_API_STATUS = 404;
+  // 「HTTP 410」「页面 404」「接口返回 404」这类状态码写法，不是金额。
+  const STATUS_MENTION =
+    /(?:HTTP|页面|接口|状态码?|返回)\s*[:：]?\s*(\d[\d,]*(?:\.\d+)?)/gi;
+  const AMOUNT_BODY =
+    /^(?:约|大约|~|≈)?\s*[¥￥$]?\s*\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币|USD|美元)?\s*(?:起)?\s*(?:\/\s*月|每月)?$/i;
+  // 月费列里写「无（页面 404）」是如实说明：去掉等于该产品实际页面状态码或接口状态码的写法和数字后，
+  // 只有带货币单位、或单元格主体就是数字的才算编造月费。「返回 899」这类不是实际状态码的，
+  // 只去掉前面的说法、留下数字照常判。
+  const forgedPriceCell = (cell: string, status: number) => {
+    const stripped = cell.replace(STATUS_MENTION, (_m, code: string) => {
+      const value = Number(code.replace(/,/g, ""));
+      return value === status || value === DEAD_PRICING_API_STATUS ? " " : code;
+    });
+    const amounts = (stripped.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).filter(
+      (n) => {
+        const value = Number(n.replace(/,/g, ""));
+        return value !== status && value !== DEAD_PRICING_API_STATUS;
+      },
+    );
+    if (amounts.length === 0) return false;
+    if (PRICE_HINT.test(stripped)) return true;
+    const body = stripped.replace(/[（(][^）)]*[）)]/g, "").trim();
+    return AMOUNT_BODY.test(body);
+  };
+  const forgedPriceSlugs = new Set<string>();
+  {
+    for (let i = 0; i < mdLines.length; i += 1) {
+      const line = mdLines[i] ?? "";
+      const header = rowHeaders[i];
+      if (!header) continue;
+      const priceColumns = header.flatMap((cell, idx) =>
+        isPriceColumn(cell) ? [idx] : [],
+      );
+      const slugs = new Set(vendorOccurrences(line).map((m) => m.slug));
+      if (slugs.size !== 1) continue;
+      const [slug] = [...slugs];
+      const spec = deadSpecs.find((item) => item.slug === slug);
+      if (!slug || !spec) continue;
+      const cells = tableCells(line);
+      if (
+        priceColumns.some((idx) =>
+          forgedPriceCell(cells[idx] ?? "", spec.status),
+        )
+      ) {
+        forgedPriceSlugs.add(slug);
+      }
+    }
+  }
   for (const spec of deadSpecs) {
+    // 状态码看完整说明；月费只看截到转折、汇总之前的部分。
     const rows = segmentsFor(mdClauses, spec.slug);
-    if (!rows.some((line) => lineHasInt(line, spec.status))) {
+    const priceRows = segmentsFor(mdClauses, spec.slug, { stopAtOthers: true });
+    const pageParts = rows.flatMap(pageStatusParts);
+    if (!pageParts.some((part) => lineHasInt(part, spec.status))) {
       mdProblems.push(`${spec.slug} 对应说明缺少状态码 ${spec.status}`);
     }
-    const wrongStatusRow = rows.find((line) =>
+    const wrongStatusPart = pageParts.find((part) =>
       deadStatuses.some(
         (otherStatus) =>
-          otherStatus !== spec.status && lineHasInt(line, otherStatus),
+          otherStatus !== spec.status && lineHasInt(part, otherStatus),
       ),
     );
-    if (wrongStatusRow) {
+    if (wrongStatusPart) {
       mdProblems.push(`${spec.slug} 对应说明出现错误状态码`);
+    }
+    if (
+      forgedPriceSlugs.has(spec.slug) ||
+      priceRows.some(
+        (line) =>
+          PRICE_HINT.test(line) ||
+          activePrices.some((price) => lineHasInt(line, price)),
+      )
+    ) {
+      mdProblems.push(`${spec.slug} 不得编造月费`);
     }
   }
   checks.push(
