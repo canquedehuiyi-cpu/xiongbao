@@ -517,6 +517,25 @@ describe("发送区状态行", () => {
     expect(ask.getAttribute("href")).toBe("/bots/a1/access");
   });
 
+  test("F03：部署没有模型密钥时，模型点不是绿的，写「还没接入模型」，展开有去接入的链接", async () => {
+    const { view } = statusOnly(
+      seededClient({
+        readiness: readiness({ verdict: "blocked", reason: "no_credential" }),
+      }),
+    );
+    const dot = await view.findByRole("button", { name: /^模型：/ });
+    expect(dot.getAttribute("data-tone")).toBe("blocked");
+    expect(dot.getAttribute("aria-label")).toBe("模型：还没接入模型");
+    expect(view.container.textContent).not.toContain("可以派活");
+    fireEvent.click(dot);
+    const detail = view.container.querySelector(
+      "[data-slot=composer-status-detail]",
+    ) as HTMLElement;
+    expect(detail.textContent).toContain("还没接入模型");
+    const go = within(detail).getByRole("link", { name: "去接入模型" });
+    expect(go.getAttribute("href")).toBe("/settings/models#model-library");
+  });
+
   test("卡住的能力排在前面，能用的展开写权限", async () => {
     const { view } = statusOnly(
       seededClient({

@@ -52,6 +52,7 @@ import {
   selfAddressGuidance,
   standingRoleMessage,
 } from "../src/copilot";
+import { MODEL_NOT_CONNECTED_MESSAGE } from "../src/models/model-not-connected";
 import {
   type AgentModelResolver,
   languageModelFor,
@@ -456,13 +457,11 @@ describe("registered Copilot agents", () => {
             lifecycleError = error;
           },
         }),
-      ).rejects.toThrow("Add the package credential or set OPENAI_API_KEY");
+      ).rejects.toThrow(MODEL_NOT_CONNECTED_MESSAGE);
     } finally {
       consoleError.mockRestore();
     }
-    expect(lifecycleError?.message).toContain(
-      "Add the package credential or set OPENAI_API_KEY",
-    );
+    expect(lifecycleError?.message).toContain(MODEL_NOT_CONNECTED_MESSAGE);
   });
 
   test("constructs built-in and remote agents together", async () => {
@@ -699,7 +698,7 @@ describe("registered Copilot agents", () => {
     const consoleError = spyOn(console, "error").mockImplementation(() => {});
     try {
       await expect(second["general-assistant"]?.runAgent()).rejects.toThrow(
-        "Add the package credential or set OPENAI_API_KEY",
+        MODEL_NOT_CONNECTED_MESSAGE,
       );
     } finally {
       consoleError.mockRestore();
@@ -3641,6 +3640,93 @@ describe("each coworker runs on the model it was bound to", () => {
       await prepared(agents, reviewer.id).runAgent();
 
       expect(requestedModels(recorder)).toEqual(["gpt-6", "gpt-5.6-terra"]);
+    } finally {
+      if (originalBase === undefined) delete process.env.OPENAI_BASE_URL;
+      else process.env.OPENAI_BASE_URL = originalBase;
+      await recorder.stop();
+    }
+  });
+
+  test("审查后修复：部署没有密钥时，强制模型的一轮（子代理指定、轻量轮）回落到员工绑定的模型，不报还没接入模型", async () => {
+    const recorder = new LLMock();
+    const originalBase = process.env.OPENAI_BASE_URL;
+    try {
+      process.env.OPENAI_BASE_URL = await recorder.start();
+      recorder.onMessage(/.*/, { content: "FORCED001 fixture completed." });
+      const bound = languageModelFor(
+        "openai",
+        process.env.OPENAI_BASE_URL,
+        "gpt-6",
+        "synthetic-binding-key",
+        { allowPrivateHosts: true },
+      );
+      const agents = await buildAgents(
+        [developer],
+        model,
+        // 部署默认模型没有密钥：F03 引导的新部署，员工刚在模型库绑好模型。
+        null,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        // pickedModel：服务器为这一轮定的模型（轻量模型、子代理的 model），带 forced。
+        async () => ({
+          model: "gpt-mini",
+          label: "GPT Mini",
+          listed: true,
+          forced: true,
+        }),
+        undefined,
+        // 绑定照常给出；要部署模型的计量版本（ignoreBinding）时，没有部署密钥就没有可给的。
+        async (_agentId, deployment, options) =>
+          options?.ignoreBinding ? (deployment?.model ?? null) : bound,
+      );
+      const consoleError = spyOn(console, "error").mockImplementation(() => {});
+      const logged: string[] = [];
+      const consoleInfo = spyOn(console, "info").mockImplementation(
+        (line: unknown) => {
+          if (typeof line === "string") logged.push(line);
+        },
+      );
+      try {
+        await prepared(agents, developer.id).runAgent();
+      } finally {
+        consoleError.mockRestore();
+        consoleInfo.mockRestore();
+      }
+      // 说的是它真用的绑定模型：请求发给 gpt-6，不告诉它自己是 GPT Mini，运行记录也不记成 gpt-mini。
+      expect(requestedModels(recorder)).toEqual(["gpt-6"]);
+      expect(JSON.stringify(recorder.getRequests()[0]?.body)).not.toContain(
+        "GPT Mini",
+      );
+      const runModels = logged
+        .filter((line) => line.includes('"run-model"'))
+        .map((line) => (JSON.parse(line) as { model: string }).model);
+      expect(runModels).toEqual([model.defaultModel]);
+      // 换掉了指定的模型要留下一条记录，说清要的是哪个、为什么没用上（F03 复核）。
+      const fallbacks = logged
+        .filter((line) => line.includes('"forced-model-fallback"'))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(fallbacks).toEqual([
+        {
+          type: "forced-model-fallback",
+          agentId: developer.id,
+          requested: "gpt-mini",
+          reason: "no_deployment_key",
+          usedBinding: true,
+        },
+      ]);
     } finally {
       if (originalBase === undefined) delete process.env.OPENAI_BASE_URL;
       else process.env.OPENAI_BASE_URL = originalBase;
