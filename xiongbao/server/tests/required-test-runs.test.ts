@@ -1519,3 +1519,34 @@ test("background lists and hash listings are not shell changes", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
 });
+
+/*
+ * Codex 复审 #120（第十七轮）：函数里 `local PS1` 返回就复原；`$'…\'…'` 里转义的单引号不是结尾；管道里的函数定义不进共用 shell。
+ */
+test("function-local prompts, escaped ANSI-C quotes and pipeline-local definitions are not shell changes", () => {
+  for (const earlier of [
+    'helper() { local PS1; printf "working\\n"; }; helper',
+    "local PS1='$(eval x)'",
+    "printf '%s\\n' $'don\\'t; eval nothing'",
+    'helper() { echo parent; }; printf child | { helper() { eval "marker=child"; }; }; helper',
+    "helper() { echo parent; }; { helper() { eval x; }; } & wait; helper",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "helper() { PS1='$" + "{x:=1}'; }; helper",
+    "helper() { declare PS1; }; helper",
+    "echo $'a\\\\'; eval x",
+    "helper() { eval x; }; printf child | { helper() { :; }; }; helper",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

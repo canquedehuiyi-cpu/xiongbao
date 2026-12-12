@@ -116,7 +116,11 @@ function tokenize(command: string): Token[] {
       at = close < 0 ? command.length : close + 1;
     } else if (two === "$'") {
       // ANSI-C 引号：`$'\x65val'` 拼得出任何名字。
-      const close = command.indexOf("'", at + 2);
+      // 里面 `\'` 是转义的单引号，不是结尾（Codex 复审 #120）。
+      let close = at + 2;
+      while (close < command.length && command[close] !== "'")
+        close += command[close] === "\\" ? 2 : 1;
+      if (close >= command.length) close = -1;
       add(command.slice(at + 2, close < 0 ? undefined : close), {
         quoted: true,
         computed: true,
@@ -498,11 +502,17 @@ function scan(
   };
   // 写一个变量：名字是拼出来的读不出写了谁；写 BASH_CMDS / BASH_ALIASES 改命令查找；写 PS1 时值里的
   // `${…:=…}` 每次出提示符都在共用 shell 里展开（实时 shell 是交互的，live-shell.ts），值看不到或带展开就确认不了。
-  const noteWrite = (target: Word, value: string | undefined) => {
+  // `local` 写的只在函数里，函数返回就复原，出提示符时已经不在了；在函数外 `local` 直接报错不写（Codex 复审 #120）。
+  const noteWrite = (
+    target: Word,
+    value: string | undefined,
+    local = false,
+  ) => {
     const name = target.text.split("=")[0] ?? "";
     if (/[$`]/.test(name)) note("opaque");
     else if (/^BASH_(?:CMDS|ALIASES)\b/.test(name)) note("lookup");
     else if (
+      !local &&
       /^PS[124]$/.test(name) &&
       // 值在赋值时就展开（`PS1="$PROMPT"`）的看不到展开成什么；单引号里的 `$` 留到出提示符时才展开，照字看。
       (value === undefined || target.computed || PROMPT_ASSIGNS.test(value))
@@ -648,6 +658,7 @@ function scan(
         equals >= 0 && word.text !== "printf"
           ? target.text.slice(equals + 1)
           : undefined,
+        word.text === "local",
       );
     }
     const following = tokens[next];
@@ -687,9 +698,10 @@ function scan(
         note("opaque");
         at = next;
       } else {
-        // 只加不换：管道、后台 `&` 里的定义在子 shell 里，换掉会把共用 shell 里那个危险的定义抹掉（Codex 复审 #120）。
+        // 只加不换，换掉可能把共用 shell 里那个危险的定义抹掉；`( )`、管道、后台 `&` 里的定义在子 shell 里，不记
+        // （Codex 复审 #120）。
         // 同名定义过几次，调用时每个都读，按最坏的算。
-        if (subshell === 0)
+        if (subshell === 0 && !piped[at])
           state.functions.set(functionName, [
             ...(state.functions.get(functionName) ?? []),
             tokens.slice(open, close + 1),
