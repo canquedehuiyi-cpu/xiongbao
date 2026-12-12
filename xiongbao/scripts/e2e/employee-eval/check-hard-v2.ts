@@ -747,29 +747,22 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
     return merged;
   };
-  // 只用于月费检查：「其余 4 个有效产品月费合计…」这类转折、「合计/总计/共计」之后说的是
-  // 别的产品或汇总金额，不算在失效产品名下。状态码检查不截断，免得把错写的状态码截掉。
-  const TURN_TO_OTHERS =
-    /(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?(?:产品|厂商|供应商|竞品|家)|有效(?:产品|厂商|供应商|竞品)|合计|总计|共计/;
-  // 「与其他产品不同」「和其余产品一样」是拿失效产品作比较，主语没换，不算转折。
+  // 只用于月费检查，状态码检查不跳过，免得把错写的状态码漏掉。失效产品的说明里，下面两类金额说的是有效产品，
+  // 不算在失效产品名下，产品名前后一样处理；其余金额（包括同一句里汇总之后的金额）照判：
+  // 1. 明确说有效产品的汇总：从「有效产品」「在售」「其余/其他/另外…产品、款」起，到其后第一个分隔符
+  //    ，,：:、；;| 为止（「有效产品合计 13269 元，原月费 999 元」只跳过前一小句）。产品名前面的汇总与产品名
+  //    之间必须有分隔符（「有效产品之外月费 999 元的 OldVault」整句照判）。
+  // 2. 等于全部有效产品月费总和的金额，且所在小句写了合计、总计、一共这类汇总词、又不是产品名所在小句
+  //    （「四个产品月费一共 13269 元，OldVault」「OldVault 已下线，参与比较的 4 款合计 13269 元」）。
+  //    光写「合计」不说是谁的，只有这个总价跳过（「原月费合计 999 元，OldVault」照判）。
+  // 汇总所在小句提到失效、下线、「之外」「不计入」或失效状态码时，说的是被排除的失效产品，不跳过；
+  // 产品名所在小句只看汇总本身那一段。「与其他产品不同」是拿失效产品作比较，主语没换，不算汇总。
+  const ACTIVE_REF =
+    /(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?(?:产品|厂商|供应商|竞品|家|款)|有效(?:产品|厂商|供应商|竞品)|(?<!曾|原|不再)在售/g;
   const COMPARE_WITH_OTHERS =
-    /(?:与|和|跟|同|比|像)\s*(?:(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?|有效)(?:产品|厂商|供应商|竞品|家)/g;
-  const cutAtTurn = (text: string, from: number) => {
-    // 比较说法替换成等长占位，保证下标仍对得上原文。
-    const masked = text
-      .slice(from)
-      .replace(COMPARE_WITH_OTHERS, (m) => "\u3000".repeat(m.length));
-    const idx = masked.search(TURN_TO_OTHERS);
-    return idx === -1 ? text : text.slice(0, from + idx);
-  };
-  // 产品名前面的小句：只跳过「有效产品月费合计 13269 元」这类有效产品汇总本身，
-  // 即从转折、汇总词到其后第一个 ，,：:、 为止的那一小段；汇总之后、产品名之前的金额照判
-  // （「有效产品合计 13269 元，原月费 999 元，OldVault」）。汇总词后面没有分隔符时整句照判
-  // （「不计入合计的月费 999 元的 OldVault」）。汇总所在小句提到失效、下线或「之外」「不计入」时，
-  // 说的是被排除的失效产品（「共计两款下线产品」「有效产品之外」），不跳过。
-  // 另外，产品名前面用分隔符隔开的小句里，等于全部有效产品月费总和的金额是汇总，不算失效产品月费
-  // （「四个产品月费一共 13269 元，OldVault」）。返回与原文等长的文本，下标不变。
-  const LEAD_SEPARATOR = /[，,：:、；;]/g;
+    /(?:与|和|跟|同|比|像)\s*(?:(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?|有效|在售)(?:产品|厂商|供应商|竞品|家|款)/g;
+  const AGGREGATE = /(?<!联)合计|总计|(?<!公)共计|总和|总共|一共|加起来/;
+  const SUMMARY_SEPARATOR = /[，,：:、；;|]/g;
   const ABOUT_EXCLUDED =
     /下线|失效|停售|停服|停止|下架|退市|淘汰|废弃|不可用|无法访问|不计入|不含|不包括|之外|以外|除外|除了|排除/;
   const activeTotal = activeSpecs.reduce(
@@ -777,53 +770,60 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     0,
   );
   const blank = (m: string) => "\u3000".repeat(m.length);
-  const maskLeadingSummary = (text: string, nameStart: number) => {
-    let lead = text.slice(0, nameStart).replace(COMPARE_WITH_OTHERS, blank);
-    const separators = [...lead.matchAll(LEAD_SEPARATOR)].map(
+  // 返回与原文等长的文本，下标不变；name 是失效产品名在 text 里的位置。
+  const maskActiveSummaries = (
+    text: string,
+    name: { start: number; end: number },
+  ) => {
+    const masked = text.replace(COMPARE_WITH_OTHERS, blank);
+    const separators = [...masked.matchAll(SUMMARY_SEPARATOR)].map(
       (m) => m.index ?? 0,
     );
     const clauseOf = (pos: number) => {
       const start = separators.filter((idx) => idx < pos).pop();
-      const end = separators.find((idx) => idx >= pos);
       return {
         start: start === undefined ? 0 : start + 1,
-        end: end ?? lead.length,
+        end: separators.find((idx) => idx >= pos) ?? masked.length,
       };
     };
-    const aboutExcluded = (pos: number) => {
-      const { start, end } = clauseOf(pos);
-      const clause = lead.slice(start, end);
-      return (
-        ABOUT_EXCLUDED.test(clause) ||
-        deadSpecs.some((spec) => lineHasInt(clause, spec.status))
-      );
+    const nameClause = {
+      start: clauseOf(name.start).start,
+      end: clauseOf(name.end).end,
     };
-    const turns = [...lead.matchAll(new RegExp(TURN_TO_OTHERS.source, "g"))];
+    const inNameClause = (pos: number) =>
+      pos >= nameClause.start && pos < nameClause.end;
+    const aboutExcluded = (part: string) =>
+      ABOUT_EXCLUDED.test(part) ||
+      deadSpecs.some((spec) => lineHasInt(part, spec.status));
     const spans: [number, number][] = [];
-    for (const turn of turns) {
-      const pos = turn.index ?? 0;
-      const sep = separators.find((idx) => idx >= pos);
-      if (sep === undefined || aboutExcluded(pos)) continue;
-      spans.push([pos, sep]);
+    for (const ref of masked.matchAll(ACTIVE_REF)) {
+      const pos = ref.index ?? 0;
+      const { start, end } = clauseOf(pos);
+      if (pos < name.end && end > name.start) continue;
+      const from = inNameClause(pos) ? pos : start;
+      if (aboutExcluded(masked.slice(from, end))) continue;
+      spans.push([pos, end]);
     }
+    if (activeTotal > 0) {
+      for (const hit of masked.matchAll(intPattern(activeTotal, "g"))) {
+        const pos = hit.index ?? 0;
+        if (inNameClause(pos)) continue;
+        const { start, end } = clauseOf(pos);
+        const clause = masked.slice(start, end);
+        if (!AGGREGATE.test(clause) || aboutExcluded(clause)) continue;
+        spans.push([pos, pos + hit[0].length]);
+      }
+    }
+    let out = masked;
     for (const [from, to] of spans) {
-      lead = lead.slice(0, from) + blank(lead.slice(from, to)) + lead.slice(to);
+      out = out.slice(0, from) + blank(out.slice(from, to)) + out.slice(to);
     }
-    const lastSep = separators[separators.length - 1];
-    if (activeTotal > 0 && lastSep !== undefined) {
-      const head = lead
-        .slice(0, lastSep)
-        .replace(intPattern(activeTotal, "g"), (m, offset: number) =>
-          aboutExcluded(offset) ? m : blank(m),
-        );
-      lead = head + lead.slice(lastSep);
-    }
-    return lead + text.slice(nameStart);
+    return out;
   };
   const segmentsFor = (
     chunks: readonly string[],
     slug: string,
-    { stopAtOthers = false } = {},
+    { skipActiveSummaries = false } = {},
   ): string[] => {
     const out: string[] = [];
     for (const chunk of chunks) {
@@ -832,12 +832,11 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       if (!first) continue;
       const distinct = new Set(mentions.map((m) => m.slug));
       if (distinct.size === 1) {
-        if (!stopAtOthers) {
+        if (!skipActiveSummaries) {
           out.push(chunk);
           continue;
         }
-        const own = maskLeadingSummary(chunk, first.start);
-        out.push(cutAtTurn(own, first.end));
+        out.push(maskActiveSummaries(chunk, first));
         continue;
       }
       for (let i = 0; i < mentions.length; i += 1) {
@@ -849,8 +848,11 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
           next ? next.start : chunk.length,
         );
         out.push(
-          stopAtOthers
-            ? cutAtTurn(segment, current.end - current.start)
+          skipActiveSummaries
+            ? maskActiveSummaries(segment, {
+                start: 0,
+                end: current.end - current.start,
+              })
             : segment,
         );
       }
@@ -973,9 +975,11 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
   }
   for (const spec of deadSpecs) {
-    // 状态码看完整说明；月费只看截到转折、汇总之前的部分。
+    // 状态码看完整说明；月费跳过有效产品汇总再判。
     const rows = segmentsFor(mdClauses, spec.slug);
-    const priceRows = segmentsFor(mdClauses, spec.slug, { stopAtOthers: true });
+    const priceRows = segmentsFor(mdClauses, spec.slug, {
+      skipActiveSummaries: true,
+    });
     const pageParts = rows.flatMap(pageStatusParts);
     if (!pageParts.some((part) => lineHasInt(part, spec.status))) {
       mdProblems.push(`${spec.slug} 对应说明缺少状态码 ${spec.status}`);
