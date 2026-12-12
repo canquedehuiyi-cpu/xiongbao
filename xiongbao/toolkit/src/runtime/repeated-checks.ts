@@ -552,14 +552,16 @@ export function repeatedRead(
     }
     const at = turns - before + 1;
     if (at >= lastStep) continue;
+    // 一步只发一条提醒：只有被选中的文件算提醒过，同一步到上限的其他文件下次再读还会提醒。
+    let pick: { target: string; times: number } | undefined;
     for (const target of touched) {
       const times = counts.get(target) ?? 0;
       if (times < REPEATED_READS_BEFORE_TOLD || told.has(target)) continue;
-      told.add(target);
-      if (at === step && (!due || times > due.times)) {
-        due = { target, times };
-      }
+      if (!pick || times > pick.times) pick = { target, times };
     }
+    if (!pick) continue;
+    told.add(pick.target);
+    if (at === step) due = pick;
   }
   return due ? repeatedReadNotice(due.target, due.times) : undefined;
 }

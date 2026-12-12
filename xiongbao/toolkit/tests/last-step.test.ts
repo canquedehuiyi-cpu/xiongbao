@@ -1930,3 +1930,48 @@ describe("narrow reads that are not a slice-by-slice loop", () => {
     ).toBeUndefined();
   });
 });
+
+describe("two files that reach the slice limit in the same step", () => {
+  /** One model turn that reads a 10-line slice of each path, with results. */
+  const round = (turn: number, paths: string[]): Message[] => {
+    const calls = paths.map((path, index) => ({
+      type: "tool-call" as const,
+      toolCallId: `both-${turn}-${index}`,
+      toolName: "computer_read_file",
+      input: { path, offset: turn, limit: 10 },
+    }));
+    return [
+      { role: "assistant", content: calls },
+      {
+        role: "tool",
+        content: calls.map(({ toolCallId, toolName }) => ({
+          type: "tool-result" as const,
+          toolCallId,
+          toolName,
+          output: {
+            type: "json" as const,
+            value: { ok: true, content: "sample row" },
+          },
+        })),
+      },
+    ] as Message[];
+  };
+
+  test("the file left out of the one notice is still told on its next slice", () => {
+    const prompt = Array.from({ length: 5 }, (_, turn) =>
+      round(turn, ["sales.csv", "returns.csv"]),
+    ).flat();
+    const seen = new Map<string, SeenCommand>();
+    expect(
+      repeatedRead(prompt as never, { before: 0, step: 6, lastStep: 20, seen }),
+    ).toBe(repeatedReadNotice("sales.csv", 5));
+    expect(
+      repeatedRead([...prompt, ...round(5, ["returns.csv"])] as never, {
+        before: 0,
+        step: 7,
+        lastStep: 20,
+        seen,
+      }),
+    ).toBe(repeatedReadNotice("returns.csv", 6));
+  });
+});
