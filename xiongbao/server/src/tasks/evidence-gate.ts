@@ -15,6 +15,11 @@ import { runAsTenant } from "../tenant/context";
 import { runEventsSoFar } from "../threads/run-side-events";
 import { diffSummary, editedFiles } from "./diff-summary";
 import {
+  newShellState,
+  type ShellStateChange,
+  shellStateChange,
+} from "./shell-state";
+import {
   checkWorkspaceFiles,
   type FileCheck,
   type FileContentReader,
@@ -605,6 +610,11 @@ export type MissingTestRun = {
   exitCode?: number;
   /** 没算上的最后一次运行（不是白名单里的写法，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
   ignored?: string;
+  /**
+   * 这张卡更早的一次运行在共用的 shell 里改了命令的含义（见 {@link shellStateChange}），之后那次通过的运行不算：
+   * 那次改动的命令，和能不能用 `/usr/bin/env` 绕开（`lookup`）还是怎么都确认不了（`opaque`）。
+   */
+  tainted?: { by: string; kind: "lookup" | "opaque" };
 };
 
 /*
@@ -901,7 +911,9 @@ function toolRead(args: readonly string[], depth = 0): ToolRead {
         ok && /^\d+(?:\.\d+)?[smhd]?$/.test(rest[at] ?? ""),
       );
     }
-    case "env": {
+    case "env":
+    case "/usr/bin/env":
+    case "/bin/env": {
       let at = 0;
       let ok = true;
       for (; at < rest.length; at++) {
@@ -1253,6 +1265,22 @@ function testRunOutcome(
 }
 
 /**
+ * 这张卡更早的调用在共用 shell 里改过命令查找（{@link shellStateChange} 的 `lookup`）之后，只认单独一条
+ * `/usr/bin/env <工具> …`：没有前置的 cd / export / set（它们也可能被函数盖掉，`set -o pipefail` 就没开），
+ * 没有管道和别的段（后面再接一条被盖掉的 `bun test` 能把真失败盖成 0）。绝对路径的 env 绕开函数、别名和 hash。
+ */
+function bareAbsoluteEnvRun(command: string, tool: string): boolean {
+  const shape = shellShapeOf(command);
+  if (shape?.segments.length !== 1) return false;
+  const pipeline = shape.segments[0]?.pipeline ?? [];
+  if (pipeline.length !== 1) return false;
+  const only = pipeline[0] as ShellCommand;
+  if (testCommandRead(only).tool !== tool) return false;
+  const first = only.words.find((word) => ASSIGNMENT.exec(word.text) === null);
+  return first?.text === "/usr/bin/env" || first?.text === "/bin/env";
+}
+
+/**
  * 必需项点了名的测试工具（bun test、pytest……），要在这张卡里实际跑过、最后一次退出码为 0（交付前审计 F01）：
  * 自查只是员工的自述，任务卡上的运行记录才是证据。只认工具（和脚本名），参数不论（审查 F01 重做）。
  * 没点名工具的必需项、交付物（测试报告……）不在这里看，交给文字比对。退出码归不到测试本身的运行
@@ -1268,12 +1296,45 @@ export function requiredTestRunsMissing(
     for (const command of requiredTestTools(item)) {
       let last: { run: CardCommandRun; outcome: string } | undefined;
       let ignored: string | undefined;
+      let changed: { by: string; kind: ShellStateChange } | undefined;
+      let shell = newShellState();
+      let session: string | undefined;
+      // 最后一次算数的运行之后、被改过的 shell 挡下的那次通过：有它就照它说，不念更早那次失败（Codex 复审 #120）。
+      let tainted: typeof changed;
       for (const run of runs) {
+        // 实时 shell 换了一个（退出、被停掉后重开）：前一个留下的函数、trap 跟着没了，从头记（Codex 复审 #120）。
+        // 两次都说了是哪个 shell、又不一样才算换过；没说的照同一个看。
+        if (!run.freshShell && !run.notRun && run.shellSession) {
+          if (session && run.shellSession !== session) {
+            changed = undefined;
+            shell = newShellState();
+          }
+          session = run.shellSession;
+        }
         const outcome = testRunOutcome(run, command);
         if (outcome === "uncounted") ignored = run.command;
-        else if (outcome) last = { run, outcome };
+        else if (
+          outcome === "passed" &&
+          !run.freshShell &&
+          changed &&
+          (changed.kind === "opaque" ||
+            !bareAbsoluteEnvRun(run.command, command))
+        )
+          tainted = changed;
+        else if (outcome) {
+          last = { run, outcome };
+          tainted = undefined;
+        }
+        // 这次运行本身改的，从下一次起才算数：同一条里的花招由白名单管。在它自己的 shell 里跑的改不到共用的
+        // shell，也不受它影响；电脑说根本没打进 shell 的什么也没改（Codex 复审 #120）。
+        if (run.freshShell || run.notRun) continue;
+        const kind = shellStateChange(run.command, shell);
+        if (kind && changed?.kind !== "opaque")
+          changed = { by: run.command, kind };
       }
-      if (!last)
+      if (tainted && last?.outcome !== "passed")
+        missing.push({ item, command, why: "not_run", tainted });
+      else if (!last)
         missing.push({
           item,
           command,
@@ -1300,9 +1361,13 @@ export function missingTestRunReason(
   const lines = missing.map((line) =>
     line.why === "failed"
       ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
-      : line.ignored
-        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 不是认得准的写法（前面只能 cd、export、set -euo pipefail 这几种，测试命令要放最后，管道只接 tail / head / tee 且开了 pipefail；不能有 ||、后台 &、注释、引号、eval、exit、trap，也不能带 --help 之类不跑用例的参数），看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
-        : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 并通过的记录。用 computer_run_command 实际跑一次（参数不限），通过后再交。`,
+      : line.tainted
+        ? line.tainted.kind === "lookup"
+          ? `必需项「${line.item}」：这张卡之前跑过 \`${line.tainted.by}\`，它在共用的 shell 里给命令定义了函数、别名或改了命令查找，之后直接跑的 ${line.command} 看不出是不是真的测试工具，不算数。单独一条 \`/usr/bin/env ${line.command} …\` 再跑一次（前面不接 cd、export、set，后面不接管道或别的命令），通过后再交。`
+          : `必需项「${line.item}」：这张卡之前跑过 \`${line.tainted.by}\`，它改了共用 shell 的执行方式（trap、eval、extdebug 之类），之后这张卡上的测试运行都确认不了，不算数，这张卡没法自动通过。停下来在对话里如实告诉用户发生了什么，由用户决定怎么验收。`
+        : line.ignored
+          ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 不是认得准的写法（前面只能 cd、export、set -euo pipefail 这几种，测试命令要放最后，管道只接 tail / head / tee 且开了 pipefail；不能有 ||、后台 &、注释、引号、eval、exit、trap，也不能带 --help 之类不跑用例的参数），看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
+          : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 并通过的记录。用 computer_run_command 实际跑一次（参数不限），通过后再交。`,
   );
   return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;
 }

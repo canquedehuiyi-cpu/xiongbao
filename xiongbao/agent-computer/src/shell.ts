@@ -51,6 +51,14 @@ export type ShellResult = {
   stopped?: boolean;
   /** Never typed: the shell was busy with something a person started. */
   notRun?: boolean;
+  /**
+   * Run in a shell of its own (`runOnce`: `oneShot`, or an employee's own user), not the live one:
+   * nothing an earlier command left in a shell (a function, a trap) reaches it, and nothing it
+   * leaves reaches a later one. The server's evidence gate reads this.
+   */
+  freshShell?: boolean;
+  /** Which live bash it was typed into (`CommandOutcome.session`): changes when the shell is replaced. */
+  shellSession?: string;
 };
 
 /**
@@ -514,6 +522,7 @@ export function createShell(
         ...(outcome.stopped || input.signal?.aborted ? { stopped: true } : {}),
         elapsedMs: Date.now() - started,
         ...(outcome.busy ? { notRun: true } : {}),
+        ...(outcome.session ? { shellSession: outcome.session } : {}),
       };
     },
     /** What a person watching or driving the shell reaches. See live-shell.ts. */
@@ -811,6 +820,7 @@ async function runOnce(input: {
     timedOut,
     ...(input.signal?.aborted ? { stopped: true } : {}),
     elapsedMs: Date.now() - started,
+    freshShell: true,
   };
 }
 

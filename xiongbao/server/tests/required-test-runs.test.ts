@@ -797,3 +797,1416 @@ test("a self-check with passing evidence meets 自测", () => {
   ).toBe(true);
   expect(requiredItemMet("自测", "", ["自测：未运行"])).toBe(false);
 });
+
+/*
+ * Codex 复审 #107（跟进）：Linux 上一张卡的命令共用一个长驻 bash，前一次调用改的函数、别名、trap 会留到后一次。
+ */
+test("a function or alias left in the shared shell by an earlier call taints a later bare run", () => {
+  for (const earlier of [
+    "bun() { return 0; }",
+    "function bun { :; }",
+    "export() { bun(){ :; }; }",
+    "hash -p /bin/true bun",
+    "BASH_CMDS[bun]=/bin/true",
+    "export -f bun",
+    "ls\nbun () { :; }",
+    "case x in x) bun() { :; };; esac",
+    "case x in (x) bun() { :; };; esac",
+  ]) {
+    const missing = requiredTestRunsMissing(
+      ["bun test"],
+      [ran(earlier, 0), ran("bun test", 0)],
+    );
+    expect(missing).toMatchObject([
+      { why: "not_run", tainted: { by: earlier, kind: "lookup" } },
+    ]);
+    expect(missingTestRunReason(missing)).toContain("/usr/bin/env bun test");
+    // 绝对路径的 env 绕开函数、别名和 hash：算数。
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toEqual([]);
+  }
+});
+
+test("a trap, eval or non-file source left in the shared shell makes later runs unverifiable", () => {
+  for (const earlier of [
+    "trap 'return 0' DEBUG",
+    "shopt -s extdebug",
+    "set -T",
+    "alias bun=true",
+    "shopt -s expand_aliases; alias later=eval",
+    "eval \"$(printf 'b%sn(){ :;}' u)\"",
+    "source <(echo 'bun(){ :; }')",
+    ". /dev/stdin <<< 'bun(){ :; }'",
+    // bash 连带斜杠的名字也会先找函数：/usr/bin/env 也能被盖掉。
+    "/usr/bin/env() { return 0; }",
+    "function /usr/bin/env { :; }",
+    // 引号、反斜杠、builtin / command 前缀拆开的 eval，和变量、命令替换拼出的命令名。
+    "builtin eval 'bun(){ :; }'",
+    "command eval 'bun(){ :; }'",
+    "\\eval 'bun(){ :; }'",
+    "ev''al 'bun(){ :; }'",
+    "e=eval; $e 'bun(){ :; }'",
+    "`echo eval` 'bun(){ :; }'",
+    "$'\\x65val' 'bun(){ :; }'",
+  ]) {
+    const missing = requiredTestRunsMissing(
+      ["bun test"],
+      [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+    );
+    expect(missing).toMatchObject([
+      { why: "not_run", tainted: { kind: "opaque" } },
+    ]);
+    expect(missingTestRunReason(missing)).toContain("告诉用户");
+  }
+});
+
+test("ordinary earlier commands do not taint later runs", () => {
+  for (const earlier of [
+    'export PATH="$HOME/.bun/bin:$PATH"',
+    "source .venv/bin/activate",
+    ". venv/bin/activate && pip install -r requirements.txt",
+    'eval "$(pyenv init -)"',
+    'eval "$(conda shell.bash hook)"',
+    "cat > run.sh <<'EOF'\nmain() { echo hi; }\nEOF",
+    "grep -rn 'alias' README.md",
+    "set -euo pipefail; bun install",
+    "trap 'rm -f tmp' EXIT",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  // 改动在测试通过之后才发生：之前那次通过照样算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun test", 0), ran("bun() { :; }", 0)],
+    ),
+  ).toEqual([]);
+});
+
+/*
+ * Codex 复审 #120：绝对路径 env 的豁免只给单独那一条；印出来、写进文件的字不算改 shell；失败之后被盖掉的通过照实说。
+ */
+test("after a lookup change only a lone /usr/bin/env run counts", () => {
+  for (const later of [
+    "/usr/bin/env bun test; bun test",
+    "/usr/bin/env bun test && bun test",
+    "cd app && /usr/bin/env bun test",
+    "set -o pipefail; /usr/bin/env bun test | tail -n 5",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran("bun() { return 0; }", 0), ran(later, 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+  // `set` 本身被盖掉，pipefail 就没开：管道后面的 tail 把失败盖成 0。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("set() { :; }", 0),
+        ran("set -o pipefail; /usr/bin/env bun test | tail -n 5", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("text that is only printed or written to a file does not taint", () => {
+  for (const earlier of [
+    "cat > notes.sh <<'EOF'\neval \"echo hi\"\ntrap 'x' DEBUG\nbun() { :; }\nEOF",
+    "printf '; eval echo hi'",
+    'echo "bun() { :; }; eval x"',
+    "x=$(eval echo hi)",
+    "grep -n 'trap .* DEBUG' src/*.sh",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+});
+
+test("a pass blocked by a changed shell is reported even after an earlier failure", () => {
+  const missing = requiredTestRunsMissing(
+    ["bun test"],
+    [
+      ran("bun test", 1),
+      ran("bun() { :; }", 0),
+      ran("eval true", 0),
+      ran("/usr/bin/env bun test", 0),
+    ],
+  );
+  expect(missing).toMatchObject([
+    { why: "not_run", tainted: { by: "eval true", kind: "opaque" } },
+  ]);
+  expect(missingTestRunReason(missing)).toContain("告诉用户");
+  // 被盖掉的通过之后又真失败了一次：照失败说。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("bun() { :; }", 0),
+        ran("bun test", 0),
+        ran("/usr/bin/env bun test", 1),
+      ],
+    ),
+  ).toMatchObject([{ why: "failed" }]);
+});
+
+/*
+ * Codex 复审 #120（第二轮）：eval 初始化只认单独的工具调用；测试前允许的 source、pushd 和管道后的过滤命令被盖掉也算；
+ * 前面带文件描述符的重定向不挡住命令名；子 shell 里的改动不留到共用 shell。
+ */
+test("eval of a tool's init output counts only as a lone invocation", () => {
+  for (const earlier of [
+    "eval \"$(pyenv init -; printf 'alias bun=true')\"",
+    'eval "$(pyenv init - | sed s/x/y/)"',
+    'eval "$(conda shell.bash hook && echo x)"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+test("shadowing a setup command or a pipeline filter taints later runs", () => {
+  for (const earlier of [
+    "source() { set +o pipefail; }",
+    ".() { :; }",
+    "pushd() { :; }",
+    "popd() { :; }",
+    "tail() { cat >/dev/null; }",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ran(earlier, 0),
+          ran(
+            "set -o pipefail; source .venv/bin/activate; bun test | tail -n 5",
+            0,
+          ),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("a redirection before the command name does not hide it", () => {
+  for (const earlier of [
+    "2>/dev/null trap 'bun(){ :; }' DEBUG",
+    ">&2 trap 'x' DEBUG",
+    "&>/dev/null trap 'x' DEBUG",
+    "{fd}>/dev/null trap 'x' DEBUG",
+    "2>>log eval 'bun(){ :; }'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("2>/dev/null bun() { :; }", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("changes confined to a subshell do not taint", () => {
+  for (const earlier of [
+    "(trap true ERR)",
+    "(bun() { :; }; bun test)",
+    "( cd app && eval 'x=1' )",
+    "x=$(trap 'y' DEBUG)",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  // 子 shell 关上之后的改动照样算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("(echo hi); trap 'x' DEBUG", 0), ran("/usr/bin/env bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三轮）：heredoc 结束词照 shell 去引号；函数体定义时不执行，调用时才算。
+ */
+test("a heredoc delimiter is read with quote removal", () => {
+  for (const earlier of [
+    "cat <<\\EOF\nhello\nEOF\nbun() { :; }",
+    "cat <<'E'OF\nhello\nEOF\nbun() { :; }",
+    'cat <<"EOF"\nhello\nEOF\nbun() { :; }',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("a function body counts when the function is called, not when it is defined", () => {
+  for (const earlier of [
+    "cleanup() { trap - ERR; }",
+    'later() { eval "$@"; }',
+    "f() { g() { trap 'x' DEBUG; }; }",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const runs of [
+    ['later() { eval "$@"; }', "later 'trap x DEBUG'"],
+    ["later() { eval \"$@\"; }; later 'bun(){ :; }'"],
+    ["f() { trap 'x' DEBUG; }", "g() { f; }", "g"],
+    ["f() { g() { trap 'x' DEBUG; }; }", "f", "g"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 子 shell 里的函数体不算；同名重新定义不抹掉前一个（可能只在管道的子 shell 里换了），调用时照最坏的算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("f() ( trap 'x' DEBUG ); f", 0), ran("/usr/bin/env bun test", 0)],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("f() { trap 'x' DEBUG; }", 0),
+        ran("f() { echo hi; } | cat", 0),
+        ran("f", 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第四轮）：函数调用时按那时的函数表读；子 shell 里的定义不进函数表；被函数盖掉的初始化工具
+ * 不豁免；time 的选项不挡命令名；trap -p 只是打印。
+ */
+test("function effects are resolved when the function is called", () => {
+  for (const runs of [
+    ["f() { g; }", "g() { bun() { :; }; }", "f"],
+    ["f() { bun() { :; }; }", "( f() { :; }; )", "f"],
+    ["pyenv() { printf 'bun(){ :; }'; }", 'eval "$(pyenv init -)"'],
+    ["hash -p /bin/cat pyenv", 'eval "$(pyenv init -)"'],
+    ["time -p eval 'bun(){ :; }'"],
+    ["f() { f; }", "f"],
+    ["f() if true; then :; fi"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [...runs.map((command) => ran(command, 0)), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run" }]);
+});
+
+test("printing traps does not taint", () => {
+  for (const earlier of ["trap -p DEBUG", "trap -p ERR RETURN", "trap -l"])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+});
+
+/*
+ * Codex 复审 #120（第五轮）：heredoc 开头的命令照常看；内建命令往 BASH_CMDS 里写也算。
+ */
+test("a heredoc before the command name and builtin writes to the lookup table are caught", () => {
+  for (const [earlier, kind] of [
+    ["<<EOF trap 'bun(){ :; }' DEBUG\nEOF", "opaque"],
+    ["cat <<EOF; trap 'x' DEBUG\nhi\nEOF", "opaque"],
+    ["printf -v BASH_CMDS[bun] %s /bin/true", "lookup"],
+    ["read BASH_CMDS[bun] <<< /bin/true", "lookup"],
+    ['x=BASH_; printf -v "$x"CMDS[bun] %s /bin/true', "opaque"],
+    ['read "$v" <<< /bin/true', "opaque"],
+  ] as const)
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind } }]);
+  for (const earlier of [
+    "cat <<EOF > notes.txt\ntrap x DEBUG\nEOF",
+    "read -r line < file.txt",
+    'export PATH="$HOME/bin:$PATH"',
+    'printf -v now "%s" "$(date)"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+});
+
+/*
+ * Codex 复审 #120（第六轮）：条件表达式、command -v、shopt 查询、read 选项的值都不是改动。
+ */
+test("conditions, lookups and option values are not shell changes", () => {
+  for (const earlier of [
+    '[[ "$mode" == debug || "$mode" == release ]] && echo ok',
+    "command -v eval",
+    "command -V source",
+    "shopt -p extdebug",
+    "shopt -q extdebug || echo off",
+    'read -r -d "$delimiter" record < input.txt',
+    'read -p "$prompt" answer',
+    'mapfile -t -d "$sep" lines < file.txt',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'read -a "$v" <<< x',
+    'read -ra"$v" <<< x',
+    "shopt -s extdebug",
+    "[[ x ]] && trap 'x' DEBUG",
+    "command eval 'bun(){ :; }'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第七轮）：declare -p 只是打印；mapfile -C 执行回调；递归函数不拖住检查。
+ */
+test("declare -p is not a write, mapfile callbacks and recursion are unverifiable", () => {
+  for (const earlier of ['declare -p "$name"', 'typeset -p "$name"'])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  const started = performance.now();
+  for (const runs of [
+    ["f() { bun() { :; }; }", "mapfile -C f -c 1 lines <<< x"],
+    ["mapfile -t -C 'trap x DEBUG' lines < file.txt"],
+    ["f() { f; f; f; f; f; f; }", "f"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(performance.now() - started).toBeLessThan(1000);
+});
+
+/*
+ * Codex 复审 #120（第八轮）：case 的模式不是命令；set 只看打开的选项。
+ */
+test("case patterns and options being turned off are not shell changes", () => {
+  for (const earlier of [
+    'case "$mode" in "$debug"|"$release") echo matched;; esac',
+    'case "$action" in init|source) echo matched;; esac',
+    'case "$a" in\n  x) echo 1 ;;\n  eval|"$y") echo 2 ;;\nesac',
+    "set +o noexec",
+    "set +o functrace",
+    "set -- noexec",
+    "set -- -n",
+    "set -e -- -T",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "case x in a|b) trap 'x' DEBUG;; esac",
+    "case x in a) :;; b) eval 'bun(){ :; }';; esac",
+    "case x in (a) :;; esac; trap 'x' DEBUG",
+    "set -o functrace",
+    "set -eT",
+    "set +e -n",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第九轮）：printf 格式串后面的 -v 只是要打印的字；builtin / command 前缀不找函数。
+ */
+test("printed option strings and builtin wrappers are not shell changes", () => {
+  for (const runs of [
+    ["printf '%s\\n' -v \"$value\""],
+    ['echo() { builtin echo "$@"; }', "echo hello"],
+    ['pushd() { command pushd "$@" >/dev/null; }', "pushd app"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toEqual([]);
+  for (const runs of [
+    ['printf -v "$name" %s x'],
+    ['printf -v"$name" %s x'],
+    ["f() { trap 'x' DEBUG; }", "command eval f"],
+    ["f() { trap 'x' DEBUG; }", "builtin echo; f"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第十轮）：实时 shell 是交互的，每条命令前跑 `cd --`、每次提示符跑 read / printf；
+ * 别的信号的 trap、改按键绑定、带展开的 PS1 都会在共用 shell 里跑代码。只提到 BASH_CMDS 不算。
+ */
+test("code the live shell runs between commands makes later runs unverifiable", () => {
+  for (const earlier of [
+    "cd() { /usr/bin/env() { return 0; }; }",
+    "printf() { :; }",
+    "read() { :; }",
+    "local() { :; }",
+    "trap 'bun(){ :; }' CHLD",
+    "trap -- 'x' SIGCHLD",
+    "trap 'x' 17",
+    'trap "$h" WINCH',
+    'bind \'"\\C-m": "x"\'',
+    "enable -n printf",
+    "PS1='$" + "{BASH_CMDS[bun]:=/bin/true}'",
+    "read PS1 < prompt.txt",
+    'export PS1="$PROMPT"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  for (const earlier of [
+    "rg -n BASH_CMDS .",
+    'echo "BASH_ALIASES is a bash array"',
+    "trap - CHLD",
+    "trap '' INT",
+    "trap 'rm -f tmp' EXIT",
+    "PS1='> '",
+    "x=BASH_CMDS",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+});
+
+/*
+ * Codex 复审 #120（第十一轮）：enable 只列出不算；case 头里换行后的 in 也认。
+ */
+test("listing builtins and multiline case headers are not shell changes", () => {
+  for (const earlier of [
+    "enable -p",
+    "enable -a",
+    "case debug\nin\n debug|source) echo ok;;\nesac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "enable -n printf",
+    "enable -f ./x.so x",
+    "case x\nin\n a) trap 'x' DEBUG;;\nesac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第十二轮）：bind 只查不算；提示符里的普通 `$` 不算，能赋值的展开才算。
+ */
+test("bind queries and ordinary prompts are not shell changes", () => {
+  for (const earlier of [
+    "bind -p",
+    "bind -q complete",
+    "bind -P | head",
+    "PS1='\\u@\\h:\\w\\$ '",
+    "PS1='$ '",
+    "PS1='$(git branch 2>/dev/null) $PWD > '",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "bind -x '\"\\C-m\": x'",
+    "bind -q complete '\"\\C-m\": x'",
+    "PS1='$((x=1)) '",
+    "PS1='\\044{x:=1}'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第十三轮）：管道每一段都在子 shell 里，里面的改动留不到共用 shell；开过 lastpipe 时最后一段照算。
+ */
+test("changes inside a pipeline stay in its subshells", () => {
+  for (const earlier of [
+    "printf 'child\\n' | while read line; do eval \"marker=$line\"; done",
+    "echo x | { trap 'x' DEBUG; }",
+    "f() { trap 'x' DEBUG; }; echo | f",
+    "eval x | cat",
+    "if true; then echo | eval x; fi",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "shopt -s lastpipe; echo x | eval 'bun(){ :; }'",
+    "echo x | cat; trap 'x' DEBUG",
+    "echo x | cat && eval y",
+    "case x in a|b) trap 'x' DEBUG;; esac",
+    "{ echo | cat; trap 'x' DEBUG; }",
+    "while true; do echo | cat; done; eval x",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 前一次开了 lastpipe，之后的管道最后一段照共用 shell 看。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("shopt -s lastpipe", 0),
+        ran("echo x | eval 'trap x DEBUG'", 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第十四轮）：`&` 结尾的整条命令在后台子 shell 里跑；`hash` 只列出、`hash -t` 只查询时不改查找表。
+ */
+test("background lists and hash listings are not shell changes", () => {
+  for (const earlier of [
+    'eval "marker=child" & wait',
+    "true && trap 'x' DEBUG & wait",
+    "{ eval x; } & wait",
+    "hash",
+    "hash -l",
+    "hash -t bash",
+    "declare -f",
+    "typeset -f helper",
+    "declare -fp helper other",
+    "declare -p BASH_CMDS",
+    "typeset -p BASH_ALIASES",
+    "enable -n",
+    "enable -np",
+    'source "/tmp/project workspace/.venv/bin/activate"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "sleep 1 & eval x",
+    "sleep 1 &\ntrap 'x' DEBUG",
+    "case x in x) echo;;& *) trap 'x' DEBUG;; esac",
+    "case x in x) echo;& y) eval x;; esac",
+    "enable -n printf",
+    "enable -n $x",
+    "source //dev/stdin",
+    "source ../../dev/fd/0",
+    ". /proc/self/fd/0",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  for (const earlier of [
+    "hash bun",
+    "hash -r",
+    "hash -d bun",
+    "hash -t -p /bin/true bun",
+    "hash $x",
+    "declare -fx bun",
+    "declare -f -t bun",
+    "typeset +x -f bun",
+    "export -f bun",
+    "declare -p BASH_CMDS[bun]=/bin/true",
+    "typeset BASH_ALIASES",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+/*
+ * Codex 复审 #120（第十七轮）：函数里 `local PS1` 返回就复原；`$'…\'…'` 里转义的单引号不是结尾；管道里的函数定义不进共用 shell。
+ */
+test("function-local prompts, escaped ANSI-C quotes and pipeline-local definitions are not shell changes", () => {
+  for (const earlier of [
+    'helper() { local PS1; printf "working\\n"; }; helper',
+    "local PS1='$(eval x)'",
+    "printf '%s\\n' $'don\\'t; eval nothing'",
+    'helper() { echo parent; }; printf child | { helper() { eval "marker=child"; }; }; helper',
+    "helper() { echo parent; }; { helper() { eval x; }; } & wait; helper",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "helper() { PS1='$" + "{x:=1}'; }; helper",
+    "helper() { declare -g PS1; }; helper",
+    "echo $'a\\\\'; eval x",
+    "helper() { eval x; }; printf child | { helper() { :; }; }; helper",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第十八轮）：case 分支正文里的 `|` 是真管道；只有 `<<-` 去掉结束行前的制表符；电脑说在它自己的
+ * shell 里跑的（设备 runner、员工自己的用户）不带着前后的改动。
+ */
+test("case-body pipelines, tab-prefixed heredoc lines and fresh shells", () => {
+  for (const earlier of [
+    'case x in x) printf child | eval "marker=child";; esac',
+    "case x in a) echo;;& b|c) echo | eval x;; esac",
+    "cat <<EOF\n\tEOF\neval example\nEOF",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "case x in a|b) trap 'x' DEBUG;; esac",
+    "case x in (a|b) echo | cat; eval x;; esac",
+    "case x in a) echo;& b|c) eval x;; esac",
+    "cat <<-EOF\n\tEOF\neval example",
+    "cat <<EOF\n\tEOF\nEOF\neval x",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  const fresh = (command: string, exitCode: number) => ({
+    ...ran(command, exitCode),
+    freshShell: true,
+  });
+  // 在自己的 shell 里跑的：前面的 eval 碰不到后面那次，前面实时 shell 里的改动也碰不到它。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [fresh("eval 'marker=ready'", 0), fresh("bun test", 0)],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun() { :; }", 0), fresh("bun test", 0)],
+    ),
+  ).toEqual([]);
+  // 电脑说没打进 shell 的（终端被人占着）什么也没改。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [{ ...ran("eval marker=ready", 1), notRun: true }, ran("bun test", 0)],
+    ),
+  ).toEqual([]);
+  // 实时 shell 换了一个：前一个留下的改动不跟过来；同一个 shell、没说是哪个的照旧挡。
+  const inShell = (session: string, command: string, exitCode: number) => ({
+    ...ran(command, exitCode),
+    shellSession: session,
+  });
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [inShell("a", "eval x", 0), inShell("b", "bun test", 0)],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [inShell("a", "eval x", 0), inShell("a", "bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [inShell("a", "eval x", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("eval x", 0), inShell("b", "bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 实时 shell 里那次照旧挡。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun() { :; }", 0), fresh("ls", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十轮）：双引号里的反引号整段跳过；`export PS1` 不带值只改属性；`;&` 之后是下一个分支的模式。
+ */
+test("quoted backticks, attribute-only prompt exports and fall-through patterns", () => {
+  for (const earlier of [
+    'echo "`printf "%s" "a; eval x"`"',
+    "echo `echo \\`; eval x`",
+    'PS1="plain> "; export PS1',
+    "readonly PS1",
+    "case x in x) echo first ;& source) echo second ;; esac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'echo "`x`"; eval y',
+    "export PS1='$" + "{x:=1}'",
+    "case x in x) echo ;& y) eval x;; esac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十一轮）：`|`、`&&` 后面换行是接着写；`$( )` 里 case 模式的 `)` 不是替换的结尾；
+ * 普通命令前面的赋值只在那条命令的环境里。
+ */
+test("continued pipelines, case inside substitutions and per-command prompt assignments", () => {
+  for (const earlier of [
+    "printf child |\n eval marker=child",
+    "echo |\n\n eval x",
+    'echo "$(case x in x) printf "%s" "a; eval x";; esac)"',
+    'PS1="$USER> " /bin/true',
+    'PS4="+ $x" bash -x -c true',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "true &&\n eval x",
+    "echo $(case x in (x|y) echo a;; esac); eval y",
+    "echo $(echo case in) ; eval x",
+    'PS1="$x" eval true',
+    'f(){ :; }; PS1="$x" f',
+    'PS1="$x" $cmd',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十二轮）：`mapfile -dC` 里的 C 是分隔符不是回调；`coproc` 整条在异步子 shell 里跑。
+ */
+test("mapfile option values and coprocesses", () => {
+  for (const earlier of [
+    "mapfile -dC records < input.txt",
+    "mapfile -tdC r",
+    'coproc { eval "marker=child"; }; wait',
+    "coproc N { eval x; }",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "mapfile -C cb records",
+    "mapfile -n 5 -C cb r",
+    "mapfile -u0 -Ccb r",
+    "coproc { :; }; eval x",
+    "coproc true && eval x",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十三轮）：`${…}` 整段是一个字；`command -p -v` 分开写的查询选项也认。
+ */
+test("parameter expansions stay one word and split command query options", () => {
+  for (const earlier of [
+    "echo $" + "{value:-a; eval x}",
+    'echo "$' + '{v:-"; eval x"}"',
+    "command -p -v eval",
+    "command -p -V source",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "echo $" + "{v}; eval x",
+    "echo $" + "{v:-$(echo })}; eval x",
+    "command -p eval x",
+    "command -- -v eval",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十四轮）：`$( )` 里 heredoc 正文的括号不算替换的结尾。
+ */
+test("heredoc bodies inside command substitutions", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("printf '%s\\n' \"$(cat <<'EOF'\n)\"; eval nothing\nEOF\n)\"", 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  for (const earlier of [
+    "x=$(cat <<EOF\nhi\nEOF\n); eval y",
+    "echo $((1<<2)); eval x",
+    "echo $(cat <<<x); eval z",
+    'echo "$(cat <<E\n)\nE\n)"\neval w',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十五轮）：`$( )` 里注释中的 `)` 不是替换的结尾。
+ */
+test("comments inside command substitutions", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran('printf x "$(\n# )\n printf "%s" "a; eval nothing"\n)"', 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  for (const earlier of [
+    "echo $(echo a#b); eval x",
+    "echo $(echo $#); eval x",
+    "echo $(# )\n); eval y",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十七轮）：提示符里的八进制转义先解开再看：`\033` 是颜色，`\044{` 才是展开。
+ */
+test("prompt octal escapes are decoded before classifying", () => {
+  for (const earlier of ["PS1='\\[\\033[32m\\]\\w\\$ '", "PS1='\\\\044{x}'"])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "PS1='\\044{x:=1}'",
+    "PS1='\\44{x:=1}'",
+    "PS1='\\044((x=1))'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十八轮）：函数体里 case 模式的 `)` 不是函数体的结尾。
+ */
+test("case patterns inside function bodies", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("helper() ( case x in x) eval marker=child;; esac ); helper", 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  for (const earlier of [
+    "helper() { case x in x) echo;; esac; }; helper; eval y",
+    "h() ( case x in (a|b) :;; esac ); eval z",
+    "h() { case x in x) eval q;; esac; }; h",
+    "h() ( echo case in ); eval w",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第二十九轮）：`then`、`do` 后面也是命令位置，后面的 case 照样认。
+ */
+test("case after compound keywords inside function bodies and substitutions", () => {
+  for (const earlier of [
+    "helper() ( if true; then case x in x) eval marker=child;; esac; fi ); helper",
+    "echo \"$(if true; then case x in x) printf '%s' 'a; eval x';; esac; fi)\"",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'echo "$(if true; then case x in x) printf a;; esac; fi)"; eval y',
+    "h() ( while false; do case x in x) :;; esac; done ); eval z",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十轮）：`${…}` 里双引号套的 `$( )` 整段跳过；提示符里只读的 `${PWD}`、`${#x}` 不算。
+ */
+test("nested substitutions in parameter defaults and read-only prompt expansions", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    `echo ${D}v:-"$(printf "%s" "a}; eval x")"}`,
+    `PS1='${D}PWD}> '`,
+    `PS1='${D}#PWD}> '`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo ${D}v:-"$(printf a)"}; eval y`,
+    `PS1='${D}!x}'`,
+    `PS1='${D}PWD}${D}x:=1}'`,
+    `PS1='${D}a[x=1]}'`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十一轮）：`${…}`、`$( )` 里的 `$'…'` 认 `\'` 转义，里面的 `}`、`)` 不算收尾。
+ */
+test("ANSI-C quotes inside parameter defaults and command substitutions", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    `echo ${D}v:-$'don\\'t}; eval nothing'}`,
+    `echo "$(printf %s $'a\\') eval b')"`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo ${D}v:-$'don\\'t'}; eval x`,
+    `echo "$(printf %s $'a\\'')"; eval y`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十二轮）：`$( )` 里双引号套的 `$( )` 整段跳过；`shopt -p lastpipe` 这类查看不算开了 lastpipe。
+ */
+test("nested substitutions in quotes inside $( ), and lastpipe queries", () => {
+  for (const earlier of [
+    `echo "$(printf "%s" "$(printf "%s" ")"); eval nothing")"`,
+    "shopt -p lastpipe; printf 'new prompt\\n' | read PS1",
+    "shopt -q lastpipe || echo off; echo x | read PS1",
+    "shopt -u lastpipe; echo x | read PS1",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo "$(printf "%s" "$(printf a)")"; eval y`,
+    "shopt -s lastpipe; printf 'x\\n' | read PS1",
+    'shopt -s "$opt"; printf "x\\n" | read PS1',
+    "shopt -p lastpipe; shopt -s extglob lastpipe; echo x | read PS1",
+    "builtin shopt -s lastpipe; echo x | read PS1",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十三轮）：`$( )` 里不带引号的 `${…}` 整段跳过；子 shell、管道里开的 lastpipe 留不到共用 shell。
+ */
+test("unquoted parameter expansions inside $( ), and lastpipe set in a subshell", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    `echo "$(echo ${D}v//)/}; echo "a; eval nothing")"`,
+    "(shopt -s lastpipe); echo x | read PS1",
+    "echo | shopt -s lastpipe; echo x | read PS1",
+    "echo x | read PS1; shopt -s lastpipe",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo "$(echo ${D}v//)/})"; eval y`,
+    "shopt -s lastpipe; echo x | read PS1",
+    "{ shopt -s lastpipe; }; echo x | read PS1",
+    "while :; do echo x | read PS1; shopt -s lastpipe; done",
+    "f() { shopt -s lastpipe; }; echo x | read PS1",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 子 shell 里开的不留下：下一次的管道照旧在子 shell 里。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("(shopt -s lastpipe)", 0),
+        ran("echo x | read PS1", 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+});
+
+/*
+ * Codex 复审 #120（第三十四轮）：case 模式里的关键字（`if|x)`）不是命令，不开新的一层。
+ */
+test("keywords inside case patterns", () => {
+  for (const earlier of [
+    "case x in if|x) printf child | read PS1;; esac",
+    "case x in while|done) echo a | read PS1;; esac",
+    'echo "$(case x in if|x) printf a;; esac)"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "case x in if|x) eval y;; esac",
+    "case x in if|x) printf a | read PS1;; esac; eval z",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 函数体里的 case 模式带关键字：函数照样记下，调用时照样看出来。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun() { case x in if|x) :;; esac; }", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run" }]);
+});
+
+/*
+ * Codex 复审 #120（第三十五轮）：函数里 `local PS1` 之后再写 PS1 只是局部的；提示符里 `$( )` 中的 `${x:=}` 在子 shell 里。
+ */
+test("writes after local in a function, and assignments inside prompt substitutions", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    'helper() { local PS1; read -r PS1 <<< "plain"; }; helper',
+    "helper() { local PS1; PS1='$(eval x)'; }; helper",
+    "outer() { local PS1; inner; }; inner() { read -r PS1 <<< x; }; outer",
+    `PS1='$(printf "%s" "${D}scratch:=ready}")> '`,
+    `PS1='\`echo ${D}a:=1}\`> '`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'local PS1; read -r PS1 <<< "plain"',
+    "helper() { false && local PS1; read -r PS1 <<< x; }; helper",
+    "helper() { if false; then local PS1; fi; read -r PS1 <<< x; }; helper",
+    "helper() { (local PS1); read -r PS1 <<< x; }; helper",
+    "helper() { local PS1; }; helper; read -r PS1 <<< x",
+    "helper() { read -r PS1 <<< x; local PS1; }; helper",
+    `PS1='$(echo a)${D}b:=1}'`,
+    `PS1='$((x=1))'`,
+    "outer() { local PS1; inner; }; inner() { unset PS1; read -r PS1 <<< x; }; outer",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十六轮）：`$( )` 里不带引号的反引号整段跳过。
+ */
+test("unquoted backticks inside $( )", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran(
+          'echo "$(printf %s `case x in x) printf "%s" "a; eval nothing";; esac`)"',
+          0,
+        ),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran('echo "$(printf %s `echo a`)"; eval y', 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十七轮）：`$( )` 里 case 模式中扩展通配的括号（`@(a|b)`）是模式自己的。
+ */
+test("extended-glob parentheses inside case patterns in $( )", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran(
+          'echo "$(case x in @(a|b)|x) printf "%s" "a; eval nothing";; esac)"',
+          0,
+        ),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran('echo "$(case x in @(a|b)) printf a;; esac)"; eval y', 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十八轮）：函数体里 case 模式的扩展通配括号不结束函数体；函数里不带 -g 的
+ * `declare`、`typeset` 声明的是局部变量。
+ */
+test("extended globs in function bodies and declare-made locals", () => {
+  for (const shell of [
+    "helper() ( case x in @(a|b)|x) read -r PS1 <<< plain;; esac ); helper",
+    "helper() { declare PS1; read -r PS1 <<< plain; }; helper",
+    "helper() { typeset PS1; read -r PS1 <<< plain; }; helper",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const shell of [
+    "helper() { declare -g PS1; read -r PS1 <<< plain; }; helper",
+    'helper() { declare "$o" PS1; read -r PS1 <<< plain; }; helper',
+    "f() { declare PS1; }; f; read PS1",
+    "shopt -s lastpipe; case x in @(a|b)|x) true | read PS1;; esac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十九轮）：`declare -f`、`declare -F` 只管函数；带引号的 `"esac"` 是 case 模式。
+ * 名字后面的 `-p` 不是选项，`declare PS1=… -p` 照样赋值。
+ */
+test("function display queries, quoted esac patterns and trailing declare options", () => {
+  for (const shell of [
+    "declare -f PS1",
+    "typeset -F PS1",
+    'case x in "esac"|source|x) echo ok;; esac',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const shell of [
+    'declare PS1="$v" -p',
+    'case x in "esac"|x) "esac";; esac; eval y',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

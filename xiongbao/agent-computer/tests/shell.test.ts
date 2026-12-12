@@ -963,3 +963,27 @@ describe("an employee's command out of this process's reach", () => {
     expect(result.stdout).not.toContain("WITH_NUL");
   });
 });
+
+describe("which shell a command ran in", () => {
+  test("a shell of its own says so, so the evidence gate keeps no shell state across it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "fresh-shell-"));
+    try {
+      const own = await newShell(root, source(), { oneShot: true }).run({
+        command: "f() { :; }; echo ok",
+      });
+      expect(own.freshShell).toBe(true);
+      const shell = newShell(root, source());
+      const live = await shell.run({ command: "echo ok" });
+      expect(live.freshShell).toBeUndefined();
+      // 同一个 bash 里是同一个 id；它退出后重开的是另一个。
+      const again = await shell.run({ command: "echo again" });
+      expect(again.shellSession).toBe(live.shellSession);
+      await shell.run({ command: "exit 0" });
+      const next = await shell.run({ command: "echo next" });
+      expect(typeof next.shellSession).toBe("string");
+      expect(next.shellSession).not.toBe(live.shellSession);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
