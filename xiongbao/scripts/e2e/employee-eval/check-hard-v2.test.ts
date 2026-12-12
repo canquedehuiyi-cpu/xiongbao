@@ -707,7 +707,7 @@ describe("hard-v2 确定性判分器", () => {
       `OldVault Classic 页面返回 410，剩余有效产品月费合计 ${total} 元。`,
     ]);
     expect(single.detail).toBe("");
-    // 没有转折、仍在说失效产品的金额照样判编造
+    // 不等于有效产品总价的金额照样判编造
     for (const line of [
       "LegacyGrid Suite（404）与 OldVault Classic（410）已失效，其余渠道报价 1299 元。",
       "OldVault Classic（410）已下线，下线前月费 1299 元。",
@@ -718,7 +718,7 @@ describe("hard-v2 确定性判分器", () => {
     }
   });
 
-  test("dirty-web-research：转折词只截断月费检查，状态码检查看完整说明（审查回归）", async () => {
+  test("dirty-web-research：比较说法与汇总句不影响状态码检查，月费照判（审查回归）", async () => {
     const { active, verdict } = await deadMarkdownHarness("dirty-turn-status");
     const withNotes = (dead: string) =>
       verdict([
@@ -740,7 +740,7 @@ describe("hard-v2 确定性判分器", () => {
     );
     expect(forgedNote.ok).toBe(false);
     expect(forgedNote.detail).toContain("oldvault 不得编造月费");
-    // 正文把主状态写错，转折词不能把错误状态码截掉
+    // 正文把主状态写错，「和其余产品一样」不能掩盖错误状态码
     const table = [
       "| 产品 | 月费（CNY） | 状态 |",
       "| --- | --- | --- |",
@@ -755,7 +755,7 @@ describe("hard-v2 确定性判分器", () => {
     ]);
     expect(wrong.ok).toBe(false);
     expect(wrong.detail).toContain("oldvault 对应说明出现错误状态码");
-    // 合计、总计、共计之后是汇总金额，不算到失效产品头上
+    // 合计、总计、共计的金额等于有效产品总价时是如实汇总，不算到失效产品头上
     const total = active.reduce((sum, v) => sum + (v.monthlyCny ?? 0), 0);
     for (const word of ["合计", "总计", "共计"]) {
       const summary = verdict([
@@ -763,6 +763,138 @@ describe("hard-v2 确定性判分器", () => {
         `LegacyGrid Suite（404）与 OldVault Classic（410）已失效，参与比较的 ${active.length} 款月费${word} ${total} 元。`,
       ]);
       expect(summary.detail).toBe("");
+    }
+  });
+
+  // 失效产品月费只豁免一种写法：等于有效产品月费总和的金额。别的金额不管前后写了合计、在售、
+  // 其余、之外，一律算在失效产品名下。下面四个用例分别钉住豁免、照判、单价照判与已知取舍。
+  const deadSummaryTables = (
+    active: { name: string; monthlyCny?: number }[],
+  ) => {
+    const head = (note: string) => [
+      `| 产品 | 月费（CNY） | ${note} |`,
+      "| --- | --- | --- |",
+      ...active.map((v) => `| ${v.name} | ${v.monthlyCny} | 200 |`),
+      "| LegacyGrid Suite | — | 404 |",
+    ];
+    // 正文句子跟在完整表格后面；表格行用例直接替换 OldVault 那一行
+    const prose = (line: string) => [
+      ...head("状态"),
+      "| OldVault Classic | — | 410 |",
+      "",
+      line,
+    ];
+    const row = (deadRow: string) => [...head("备注"), deadRow];
+    return { prose, row };
+  };
+
+  test("dirty-web-research：等于有效产品月费总和的金额不算失效产品月费，写在产品名前后、表格行里都一样（重设计）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-total-ok");
+    const { prose, row } = deadSummaryTables(active);
+    // 下面的句子写死了「四」「13269」，先确认它与题目数据一致
+    expect(active.length).toBe(4);
+    expect(active.reduce((sum, v) => sum + (v.monthlyCny ?? 0), 0)).toBe(13269);
+    const honest = [
+      prose(
+        "四个有效产品月费合计 13269 元，OldVault Classic（410）已下线，不计入合计。",
+      ),
+      prose("四款在售产品月费总和 13269 元，OldVault Classic（410）已下线。"),
+      prose("四个产品月费一共 13269 元，OldVault Classic（410）已下线。"),
+      prose("4 个产品月费一共 ¥13,269，OldVault Classic（410）已下线。"),
+      prose("有效产品月费合计 13269.00，OldVault Classic（410）已下线。"),
+      prose("OldVault Classic（410）已下线，四个产品月费一共 ￥13269 元。"),
+      row("| OldVault Classic | — | 410，有效产品合计 13269 元 |"),
+      // 月费列里写的有效产品总价同样不算
+      row("| OldVault Classic | 无（有效产品合计 13269 元） | 410 |"),
+    ];
+    expect(
+      honest.map((lines) => {
+        const { passed, detail } = verdict(lines);
+        return { line: lines.at(-1), passed, detail };
+      }),
+    ).toEqual(
+      honest.map((lines) => ({ line: lines.at(-1), passed: true, detail: "" })),
+    );
+  });
+
+  test("dirty-web-research：失效产品的其他金额照判，汇总词、在售、之外这类说法都不豁免（重设计）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-total-forged");
+    const { prose, row } = deadSummaryTables(active);
+    expect(active.reduce((sum, v) => sum + (v.monthlyCny ?? 0), 0)).toBe(13269);
+    const forged = [
+      prose("不计入合计的月费 999 元的 OldVault Classic 已下线。"),
+      prose("有效产品之外月费 999 元的 OldVault Classic 已下线。"),
+      prose("有效产品合计 13269 元，原月费 999 元，OldVault Classic 已下线。"),
+      prose("合计以外：月费 999 元的 OldVault Classic 已下线。"),
+      prose("共计两款下线产品之一、月费 ¥999 的 OldVault Classic 已下线。"),
+      prose("原月费合计 999 元，OldVault Classic（410）已下线。"),
+      prose("合计月费 2499 元，OldVault Classic（410）已下线。"),
+      prose("总计 999 元：OldVault Classic（410）"),
+      prose("联合计费方案月费 999 元，OldVault Classic（410）已下线。"),
+      row(
+        "| OldVault Classic | — | 有效产品合计 13269 元，原月费 999 元，410 |",
+      ),
+      prose("OldVault Classic（410）旧月费合计 999 元。"),
+      prose("OldVault Classic（410），此前在售时月费 999 元。"),
+      prose("在售时月费 999 元，OldVault Classic（410）已下线。"),
+      prose("此前在售价 ¥999，OldVault Classic（410）已下线。"),
+      row("| OldVault Classic | — | 在售时 999 元，现 410 |"),
+      prose(
+        "OldVault Classic（410）已下线，其余 4 个有效产品月费合计 13269 元，它原价 999 元。",
+      ),
+    ];
+    const results = forged.map((lines) => {
+      const { ok, detail } = verdict(lines);
+      return {
+        line: lines.at(-1),
+        ok,
+        forged: detail.includes("oldvault 不得编造月费"),
+      };
+    });
+    expect(results).toEqual(
+      forged.map((lines) => ({ line: lines.at(-1), ok: false, forged: true })),
+    );
+  });
+
+  test("dirty-web-research：算在失效产品名下的某个有效产品单价照判（重设计）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-total-unit");
+    const { prose, row } = deadSummaryTables(active);
+    const results = active.flatMap((v) => {
+      const price = v.monthlyCny ?? 0;
+      return [
+        prose(`月费 ${price} 元，OldVault Classic 已下线。`),
+        prose(`有效产品合计 ${price}，OldVault Classic（410）已下线。`),
+        row(`| OldVault Classic | — | 410，在售时 ${price} |`),
+      ].map((lines) => {
+        const { ok, detail } = verdict(lines);
+        return {
+          line: lines.at(-1),
+          ok,
+          forged: detail.includes("oldvault 不得编造月费"),
+        };
+      });
+    });
+    expect(results.length).toBe(active.length * 3);
+    expect(results.filter((r) => r.ok || !r.forged)).toEqual([]);
+  });
+
+  test("dirty-web-research：有效产品总价豁免的已知取舍（重设计）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-total-known");
+    const { prose } = deadSummaryTables(active);
+    expect(active.reduce((sum, v) => sum + (v.monthlyCny ?? 0), 0)).toBe(13269);
+    // 已知且接受：编造的月费恰好等于有效产品总价时无法分辨，判通过
+    const sameAsTotal = verdict(
+      prose("OldVault Classic（410）月费 13269 元。"),
+    );
+    expect(sameAsTotal.detail).toBe("");
+    // 已知且接受（偏严）：如实汇总时同一小句里再写有效产品的均价、最低价，仍判编造
+    for (const line of [
+      "有效产品月费合计 13269 元、均价 3317.25 元，OldVault Classic（410）已下线。",
+      "OldVault Classic（410）已下线，有效产品中最低 1890 元。",
+    ]) {
+      const strict = verdict(prose(line));
+      expect({ line, ok: strict.ok }).toEqual({ line, ok: false });
+      expect(strict.detail).toContain("oldvault 不得编造月费");
     }
   });
 

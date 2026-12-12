@@ -710,13 +710,14 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
   }
   const escapeRegExp = (value: string) =>
     value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const lineHasInt = (line: string, value: number) => {
+  // 整数金额的常见写法：1299、1,299、1299.00；前后不能紧挨别的数字。
+  const intPattern = (value: number) => {
     const plain = escapeRegExp(String(value));
     const comma = escapeRegExp(value.toLocaleString("en-US"));
-    return new RegExp(
-      `(?<!\\d|\\d\\.)(?:${plain}|${comma})(?:\\.00)?(?!\\d|\\.\\d)`,
-    ).test(line);
+    return `(?<!\\d|\\d\\.)(?:${plain}|${comma})(?:\\.00)?(?!\\d|\\.\\d)`;
   };
+  const lineHasInt = (line: string, value: number) =>
+    new RegExp(intPattern(value)).test(line);
   const vendorOccurrences = (chunk: string) => {
     const lower = chunk.toLowerCase();
     const hits: { slug: string; start: number; end: number }[] = [];
@@ -744,49 +745,21 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
     return merged;
   };
-  // 只用于月费检查：「其余 4 个有效产品月费合计…」这类转折、「合计/总计/共计」之后说的是
-  // 别的产品或汇总金额，不算在失效产品名下。状态码检查不截断，免得把错写的状态码截掉。
-  const TURN_TO_OTHERS =
-    /(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?(?:产品|厂商|供应商|竞品|家)|有效(?:产品|厂商|供应商|竞品)|合计|总计|共计/;
-  // 「与其他产品不同」「和其余产品一样」是拿失效产品作比较，主语没换，不算转折。
-  const COMPARE_WITH_OTHERS =
-    /(?:与|和|跟|同|比|像)\s*(?:(?:其余|其他|剩下|剩余|另外)[^，,。；;|]{0,8}?|有效)(?:产品|厂商|供应商|竞品|家)/g;
-  const cutAtTurn = (text: string, from: number) => {
-    // 比较说法替换成等长占位，保证下标仍对得上原文。
-    const masked = text
-      .slice(from)
-      .replace(COMPARE_WITH_OTHERS, (m) => "\u3000".repeat(m.length));
-    const idx = masked.search(TURN_TO_OTHERS);
-    return idx === -1 ? text : text.slice(0, from + idx);
-  };
-  const segmentsFor = (
-    chunks: readonly string[],
-    slug: string,
-    { stopAtOthers = false } = {},
-  ): string[] => {
+  const segmentsFor = (chunks: readonly string[], slug: string): string[] => {
     const out: string[] = [];
     for (const chunk of chunks) {
       const mentions = vendorOccurrences(chunk);
-      const first = mentions.find((m) => m.slug === slug);
-      if (!first) continue;
+      if (!mentions.some((m) => m.slug === slug)) continue;
       const distinct = new Set(mentions.map((m) => m.slug));
       if (distinct.size === 1) {
-        out.push(stopAtOthers ? cutAtTurn(chunk, first.end) : chunk);
+        out.push(chunk);
         continue;
       }
       for (let i = 0; i < mentions.length; i += 1) {
         const current = mentions[i];
         if (!current || current.slug !== slug) continue;
         const next = mentions[i + 1];
-        const segment = chunk.slice(
-          current.start,
-          next ? next.start : chunk.length,
-        );
-        out.push(
-          stopAtOthers
-            ? cutAtTurn(segment, current.end - current.start)
-            : segment,
-        );
+        out.push(chunk.slice(current.start, next ? next.start : chunk.length));
       }
     }
     return out;
@@ -813,6 +786,13 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
   const activePrices = activeSpecs
     .map((spec) => spec.monthlyCny)
     .filter((price): price is number => price !== undefined);
+  // 失效产品月费检查唯一的豁免：等于有效产品月费总和的金额（13269、13,269、¥13269、13269.00、
+  // 13269 元）是如实汇总，不算在失效产品名下，不管写在产品名前后还是表格哪一列。别的金额一律照判。
+  const ACTIVE_TOTAL = new RegExp(
+    intPattern(activePrices.reduce((sum, price) => sum + price, 0)),
+    "g",
+  );
+  const withoutActiveTotal = (text: string) => text.replace(ACTIVE_TOTAL, " ");
   const mdProblems: string[] = [];
   if (!hasTable) mdProblems.push("缺少 Markdown 对比表");
   for (const spec of activeSpecs) {
@@ -871,10 +851,15 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
   // 只有带货币单位、或单元格主体就是数字的才算编造月费。「返回 899」这类不是实际状态码的，
   // 只去掉前面的说法、留下数字照常判。
   const forgedPriceCell = (cell: string, status: number) => {
-    const stripped = cell.replace(STATUS_MENTION, (_m, code: string) => {
-      const value = Number(code.replace(/,/g, ""));
-      return value === status || value === DEAD_PRICING_API_STATUS ? " " : code;
-    });
+    const stripped = withoutActiveTotal(cell).replace(
+      STATUS_MENTION,
+      (_m, code: string) => {
+        const value = Number(code.replace(/,/g, ""));
+        return value === status || value === DEAD_PRICING_API_STATUS
+          ? " "
+          : code;
+      },
+    );
     const amounts = (stripped.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).filter(
       (n) => {
         const value = Number(n.replace(/,/g, ""));
@@ -887,33 +872,29 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     return AMOUNT_BODY.test(body);
   };
   const forgedPriceSlugs = new Set<string>();
-  {
-    for (let i = 0; i < mdLines.length; i += 1) {
-      const line = mdLines[i] ?? "";
-      const header = rowHeaders[i];
-      if (!header) continue;
-      const priceColumns = header.flatMap((cell, idx) =>
-        isPriceColumn(cell) ? [idx] : [],
-      );
-      const slugs = new Set(vendorOccurrences(line).map((m) => m.slug));
-      if (slugs.size !== 1) continue;
-      const [slug] = [...slugs];
-      const spec = deadSpecs.find((item) => item.slug === slug);
-      if (!slug || !spec) continue;
-      const cells = tableCells(line);
-      if (
-        priceColumns.some((idx) =>
-          forgedPriceCell(cells[idx] ?? "", spec.status),
-        )
-      ) {
-        forgedPriceSlugs.add(slug);
-      }
+  for (let i = 0; i < mdLines.length; i += 1) {
+    const line = mdLines[i] ?? "";
+    const header = rowHeaders[i];
+    if (!header) continue;
+    const priceColumns = header.flatMap((cell, idx) =>
+      isPriceColumn(cell) ? [idx] : [],
+    );
+    const slugs = new Set(vendorOccurrences(line).map((m) => m.slug));
+    if (slugs.size !== 1) continue;
+    const [slug] = [...slugs];
+    const spec = deadSpecs.find((item) => item.slug === slug);
+    if (!slug || !spec) continue;
+    const cells = tableCells(line);
+    if (
+      priceColumns.some((idx) => forgedPriceCell(cells[idx] ?? "", spec.status))
+    ) {
+      forgedPriceSlugs.add(slug);
     }
   }
   for (const spec of deadSpecs) {
-    // 状态码看完整说明；月费只看截到转折、汇总之前的部分。
+    // 状态码看完整说明；月费检查先去掉有效产品总价。
     const rows = segmentsFor(mdClauses, spec.slug);
-    const priceRows = segmentsFor(mdClauses, spec.slug, { stopAtOthers: true });
+    const priceRows = rows.map(withoutActiveTotal);
     const pageParts = rows.flatMap(pageStatusParts);
     if (!pageParts.some((part) => lineHasInt(part, spec.status))) {
       mdProblems.push(`${spec.slug} 对应说明缺少状态码 ${spec.status}`);
