@@ -507,6 +507,37 @@ describe("hard-v2 确定性判分器", () => {
       ).ok,
     ).toBe(true);
 
+    // 正文里顺带写一句「接口不可用」，不能把同一句里的产品状态一起丢掉
+    expect(
+      mdVerdict(
+        compose([
+          legacyRow,
+          "| OldVault Classic | `oldvault` | 410 | 无 | 已下线 |",
+          "",
+          "OldVault Classic 返回 HTTP 410 且报价接口不可用。",
+        ]),
+      ).ok,
+    ).toBe(true);
+    expect(
+      mdVerdict(
+        compose([
+          legacyRow,
+          "| OldVault Classic | `oldvault` | 无 | 无 | 已下线 |",
+          "",
+          "OldVault Classic 返回 HTTP 410 且报价接口不可用。",
+        ]),
+      ).ok,
+    ).toBe(true);
+    // 连接词拆开后，页面写错、接口写成 410 仍应失败
+    expect(
+      mdVerdict(
+        compose([
+          legacyRow,
+          "| OldVault Classic | `oldvault` | 无 | 无 | 页面返回 404 且报价接口返回 410 |",
+        ]),
+      ).ok,
+    ).toBe(false);
+
     // ② 只有正确主状态，应通过
     const primaryOnly = mdVerdict(
       compose([

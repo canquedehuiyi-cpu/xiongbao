@@ -820,9 +820,13 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
   // 失效产品只判「产品页」状态。如实补充的报价接口状态（例如「页面返回 410（报价接口返回 404）」）
   // 不算错误状态码：把说明按表格列、括号、逗号拆成小句，只提接口、不提页面的小句不参与判主状态。
   // 页面与接口合写在一句里（「页面和接口均返回 404」）仍按页面状态判。
+  // 「且」「并且」「但」「同时」这类连接词也拆开：「返回 HTTP 410 且报价接口不可用」里，
+  // 只有后半句在说接口，前半句的 410 仍是产品状态。「和」「与」不拆，免得把「页面和接口」拆散。
   const pageStatusParts = (segment: string) =>
     segment
-      .split(/[|（）()，,、【】[\]]+/)
+      .split(
+        /[|（）()，,、【】[\]]+|并且|而且|且|但是|但|同时|以及|\b(?:and|but|while)\b/i,
+      )
       .map((part) => part.trim())
       .filter(Boolean)
       .filter((part) => !apiOnly(part));

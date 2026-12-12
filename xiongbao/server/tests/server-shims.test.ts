@@ -32,6 +32,7 @@ describe("server shims", () => {
       "server/scripts/cull-idle-computers.ts",
       "server/scripts/cull-staged-attachments.ts",
       "server/scripts/fire-routines.ts",
+      "server/scripts/grant-admin.ts",
       "server/scripts/migrate.ts",
     ]);
   });
