@@ -18,7 +18,7 @@ jobs:
         with:
           ref: 664c966dcfad40d74b82f0ef82dcb03adae22f1d
           persist-credentials: false
-      - name: Follow the documented standard startup in an isolated Docker network
+      - name: Follow the documented standard startup on a fresh Docker bridge
         working-directory: xiongbao
         run: |
           set -euo pipefail
@@ -27,7 +27,7 @@ jobs:
           app='xb-standard-audit-app'
           trap 'docker rm -f "$app" "$pg" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null 2>&1 || true' EXIT
           docker build --build-arg XIONGBAO_IMAGE_FLAVOR=standard -f Dockerfile -t xiongbao:standard-audit .
-          docker network create --internal "$network"
+          docker network create "$network"
           docker run -d --network "$network" --name "$pg" \
             -e POSTGRES_USER=xb_migrator -e POSTGRES_PASSWORD=audit_fixture_owner_42 -e POSTGRES_DB=xiongbao \
             pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
@@ -67,14 +67,15 @@ jobs:
             if [ "$SECONDS" -ge "$deadline" ]; then
               echo AUDIT_STANDARD_HEALTH_FAILED
               docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$app"
+              docker exec "$app" /usr/local/bin/bun -e 'try { const response=await fetch("http://127.0.0.1:3001/health",{signal:AbortSignal.timeout(2000)}); console.log("AUDIT_CONTAINER_HTTP",response.status); } catch (error) { console.log("AUDIT_CONTAINER_HTTP",error.name); }' || true
               docker logs --tail 65 "$app"
               exit 1
             fi
             sleep 1
           done
           echo AUDIT_STANDARD_HEALTH_PASSED
-          output="$(docker exec "$app" sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts' 2>&1)" || result=$?
-          if [ "${result:-0}" -ne 2 ] || ! grep -Fq 'Usage: bun scripts/grant-admin.ts' <<<"$output"; then
+          output="$(docker exec "$app" sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts audit-unregistered@example.invalid' 2>&1)" || result=$?
+          if [ "${result:-0}" -ne 1 ] || ! grep -Fq 'Sign up first, then run this again.' <<<"$output"; then
             printf '%s\n' "$output"
             exit 1
           fi
