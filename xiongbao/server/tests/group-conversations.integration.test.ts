@@ -3505,6 +3505,66 @@ const leftFile = (path: string) => ({
   change: "new" as const,
 });
 
+/*
+ * 审计 F05（审查后）：群聊「本轮产物」的文件要带上这一轮留下的那一版（`sha256`），群里的「下载」才能
+ * 指明版本；之后同名文件被换掉时，下载路由如实说「后来改过」，不悄悄给新的一版。运行中记下、存进回复行、
+ * 读回来，都不能把它丢了；不是 64 位十六进制的值不带。
+ */
+describe("a group turn's files keep the version the turn left", () => {
+  test("the stored row carries each file's sha256, read back for every member", async () => {
+    const owner = await person();
+    const teammate = await person();
+    const ada = await as(owner, () => bot(owner, "Ada"));
+    const grace = await as(owner, () => bot(owner, "Grace"));
+    const version = "b".repeat(64);
+    const { conversations } = service({
+      replies: {
+        [ada]: (input) => {
+          input.onCustom?.({
+            name: TURN_ARTIFACTS_EVENT,
+            value: {
+              botId: ada,
+              seat: "person:private",
+              files: [
+                { ...leftFile("交付核验.csv"), sha256: version },
+                { ...leftFile("forged.csv"), sha256: "not-a-version" },
+              ],
+              scanned: 2,
+              scanTruncated: false,
+              omitted: 0,
+            },
+          });
+          return "存好了";
+        },
+      },
+    });
+    const channel = await as(owner, () =>
+      conversations.create(owner.id, { agentIds: [ada, grace] }),
+    );
+    await as(owner, async () => {
+      await conversations.addMember(owner.id, channel.id, {
+        email: await emailOf(teammate),
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-versioned-files`,
+        text: "存一份核验表",
+        agentId: ada,
+      });
+      await drain(conversations);
+    });
+    for (const reader of [owner, teammate]) {
+      const seen = await as(reader, () =>
+        conversations.list(reader.id, channel.id),
+      );
+      const files = seen.messages.at(-1)?.turnArtifacts?.[0]?.value.files;
+      expect(files?.map((file) => [file.path, file.sha256])).toEqual([
+        ["交付核验.csv", version],
+        ["forged.csv", undefined],
+      ]);
+    }
+  });
+});
+
 describe("a group turn that ends in an error still shows the files it left", () => {
   test("the row is failed and carries the files, under the run the download is asked by, for every member", async () => {
     const owner = await person();

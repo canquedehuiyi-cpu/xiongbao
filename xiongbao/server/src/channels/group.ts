@@ -25,6 +25,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, asc, desc, eq, inArray, isNull, min, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
+import { isFileVersion } from "../../../shared/file-version";
 import {
   type PlanItem,
   readPlan,
@@ -537,6 +538,8 @@ function turnArtifactsOf(
           ? Number(file.modifiedMs)
           : 0,
         change: file.change === "modified" ? "modified" : "new",
+        // 这一轮留下的那一版：群里的「下载」据此指明版本，文件后来被换掉时如实说（审计 F05）。
+        ...(isFileVersion(file.sha256) ? { sha256: file.sha256 } : {}),
       },
     ];
   });

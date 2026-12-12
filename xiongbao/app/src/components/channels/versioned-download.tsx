@@ -10,6 +10,12 @@ import { hasFileVersion, withoutFileVersion } from "@/lib/computers/artifact";
  * 取不到就在链接下面说清楚是怎么回事，改过的再给一个明说「当前版本」的下载。
  *
  * 不带版本的链接不经过这里，和以前一样由浏览器直接下载。
+ *
+ * 为什么内容没变（200）时也由页面存，而不是放给浏览器直接下载：浏览器直接跟链接走时，页面拿不到回答，
+ * 认不出 409/410；先发一次「只核对」再让浏览器下载，要多问一次电脑、多记一条下载审计，而第二次点击同样
+ * 发生在等待之后，并不比现在更靠近用户手势，两次之间文件还可能被换掉。存 blob 用的是带 `download` 的
+ * 链接点击，不是弹窗，等待之后点也不会被拦；Safari/iOS 的问题在于收回 blob 地址太早，见
+ * {@link BLOB_REVOKE_DELAY_MS}。
  */
 
 export type VersionedDownloadState =
@@ -26,8 +32,19 @@ export function versionStateOf(status: number): VersionedDownloadState {
   return "failed";
 }
 
-/** 存下取回的文件：名字用文件自己的名字（和路由的 Content-Disposition 一致）。 */
-function saveBlob(blob: Blob, name: string) {
+/**
+ * 取回的 blob 地址过多久才收回。Safari/iOS 在 click 返回之后才异步去读这个地址，收回早了下载就失败
+ * （WebKitBlobResource 错误或存出空文件）；FileSaver.js 为此等 40 秒，这里一样。
+ */
+export const BLOB_REVOKE_DELAY_MS = 40_000;
+
+/**
+ * 存下取回的文件：名字用文件自己的名字（和路由的 Content-Disposition 一致）。
+ *
+ * 收回地址的计时挂在模块上，不跟着组件：那一行被卸载（换了对话、列表重画）时浏览器可能还在读，
+ * 不能因此提前收回。地址最多多留 {@link BLOB_REVOKE_DELAY_MS}，之后一定收回。
+ */
+export function saveBlob(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -36,8 +53,7 @@ function saveBlob(blob: Blob, name: string) {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  // 留一拍再收回：有的浏览器在 click 返回后才开始读这个地址。
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
 }
 
 /** 链接下面那一句：改过、不在了、没取成。 */

@@ -12,6 +12,7 @@ import {
   beforeEach,
   describe,
   expect,
+  jest,
   test,
 } from "bun:test";
 import type { Message } from "@ag-ui/core";
@@ -27,8 +28,15 @@ import {
 import type { ReactNode } from "react";
 import { ArtifactPreview } from "@/components/channels/artifact-preview";
 import { ToolLine } from "@/components/channels/tool-line";
-import { turnArtifactNotes } from "@/components/channels/turn-artifacts";
-import { useVersionedDownload } from "@/components/channels/versioned-download";
+import {
+  GroupTurnArtifacts,
+  turnArtifactNotes,
+} from "@/components/channels/turn-artifacts";
+import {
+  BLOB_REVOKE_DELAY_MS,
+  saveBlob,
+  useVersionedDownload,
+} from "@/components/channels/versioned-download";
 import {
   createTurnArtifactTracker,
   type TurnArtifactTracker,
@@ -48,6 +56,7 @@ const V1 = "a".repeat(64);
 let downloadAnswer: () => Response = () => new Response("x");
 let downloads: string[] = [];
 let saved: string[] = [];
+let revoked: string[] = [];
 
 beforeAll(() => {
   GlobalRegistrator.register({ url: "http://localhost/" });
@@ -69,7 +78,10 @@ beforeEach(() => {
     { preconnect: originalFetch.preconnect },
   );
   URL.createObjectURL = () => "blob:saved";
-  URL.revokeObjectURL = () => {};
+  revoked = [];
+  URL.revokeObjectURL = (url: string) => {
+    revoked.push(url);
+  };
   // happy-dom 不真的下载：记下页面点了哪个文件名。
   HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
     saved.push(this.download);
@@ -291,5 +303,105 @@ describe("the preview pane", () => {
       />,
     );
     expect(ui().getByText("当前版本")).toBeTruthy();
+  });
+});
+
+/*
+ * 审查后（F05 #2）：Safari/iOS 在 click 返回之后才异步去读 blob 地址，收回得太早会下载失败
+ * （FileSaver.js 因此等约 40 秒）。所以存下之后要过 `BLOB_REVOKE_DELAY_MS` 才收回，组件卸载也不提前收回。
+ */
+describe("the saved blob's address", () => {
+  test("is not revoked right after the click, only after the delay", () => {
+    jest.useFakeTimers();
+    try {
+      saveBlob(new Blob(["x"]), "交付核验.csv");
+      expect(saved).toEqual(["交付核验.csv"]);
+      // 一步一步往前拨：bun 的假定时器在 happy-dom 下一次拨很远时会把将到期的也提前触发。
+      jest.advanceTimersByTime(0);
+      expect(revoked).toEqual([]);
+      jest.advanceTimersByTime(1_000);
+      expect(revoked).toEqual([]);
+      jest.advanceTimersByTime(BLOB_REVOKE_DELAY_MS - 2_000);
+      expect(revoked).toEqual([]);
+      jest.advanceTimersByTime(1_000);
+      expect(revoked).toEqual(["blob:saved"]);
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(BLOB_REVOKE_DELAY_MS).toBeGreaterThanOrEqual(40_000);
+  });
+
+  test("unmounting the line does not revoke it early", async () => {
+    downloadAnswer = () => new Response("编号,结果\n");
+    const href = `/api/computers/b1/files/download?path=a.csv&sha256=${V1}`;
+    const view = render(<SavedLine href={href} name="a.csv" />);
+    fireEvent.click(ui().getByText("a.csv"));
+    await waitFor(() => expect(saved).toEqual(["a.csv"]));
+    view.unmount();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(revoked).toEqual([]);
+  });
+});
+
+/*
+ * 审查后（F05 #1）：群聊的「本轮产物」读的是回复行上存的 `turnArtifacts`；服务器存下了 `sha256`，
+ * 群里的「下载」就要指明那一版，点开核不上时同样提示「后来改过」。
+ */
+describe("the group conversation's file list", () => {
+  const row = (files: Record<string, unknown>[]) => ({
+    agentId: "b1",
+    turnArtifacts: [
+      {
+        runId: "r1",
+        value: {
+          botId: "b1",
+          scanned: 1,
+          scanTruncated: false,
+          omitted: 0,
+          files,
+        },
+      },
+    ],
+  });
+  const csv = {
+    path: "交付核验.csv",
+    bytes: 68,
+    modifiedMs: 1,
+    change: "new",
+    sha256: V1,
+  };
+
+  test("a stored file's download names its version", () => {
+    render(
+      <GroupTurnArtifacts
+        channelId="g1"
+        messages={[{ agentId: null }, row([csv])]}
+        nameOf={() => "小熊"}
+      />,
+    );
+    expect(
+      ui()
+        .getByRole("link", { name: "下载 交付核验.csv" })
+        .getAttribute("href"),
+    ).toBe(
+      `/api/computers/b1/files/download?path=${encodeURIComponent("交付核验.csv")}&channel=g1&run=r1&sha256=${V1}`,
+    );
+  });
+
+  test("a changed file is reported in the group list", async () => {
+    downloadAnswer = () =>
+      Response.json({ version: "changed" }, { status: 409 });
+    render(
+      <GroupTurnArtifacts
+        channelId="g1"
+        messages={[{ agentId: null }, row([csv])]}
+        nameOf={() => "小熊"}
+      />,
+    );
+    fireEvent.click(ui().getByRole("link", { name: "下载 交付核验.csv" }));
+    await waitFor(() =>
+      expect(ui().getByText(/这个文件后来改过/)).toBeTruthy(),
+    );
+    expect(saved).toEqual([]);
   });
 });
