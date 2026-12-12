@@ -1003,6 +1003,7 @@ tests/wakerflow-versions.integration.test.ts
 tests/wakerflows-store.integration.test.ts
 tests/web-bot-auth.test.ts
 tests/web-research.test.ts
+tests/web-search-providers.test.ts
 tests/web-tools-run.test.ts
 tests/web-tools.test.ts
 tests/wechat-bind.integration.test.ts

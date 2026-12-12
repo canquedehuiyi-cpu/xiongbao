@@ -298,17 +298,33 @@ COPY docker/defaults.env /etc/xiongbao/defaults.env
 
 COPY docker/s6 /etc/s6-overlay
 
+# Image flavor (Roadmap T-18):
+#   full (default) — all-in-one image with embedded PostgreSQL 16 + pgvector, LibreOffice nogui, and Noto CJK.
+#   standard       — slim single-container image for deployments with an external DATABASE_URL:
+#                    omits embedded PostgreSQL (~380 MB), LibreOffice nogui (~1.2 GB), and Noto CJK (~300 MB)
+#                    while keeping Chromium, Python docs libraries (docx/xlsx/pptx/weasyprint/reportlab/markitdown),
+#                    pandoc, and WenQuanYi Micro Hei Chinese fonts.
+ARG XIONGBAO_IMAGE_FLAVOR=full
+
 # PostgreSQL, for the deployment that wants one thing to run rather than two.
 #
 # OFF UNLESS ASKED FOR. Set `EMBEDDED_POSTGRES=on` and the container runs its own; leave it and
 # `DATABASE_URL` points wherever you like. The trade is the one you would expect: a database inside
 # a container lives and dies with that container unless /var/lib/postgresql is a mounted volume, and
 # the audit trail is the thing you would be losing.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      postgresql-16 postgresql-16-pgvector \
-  && rm -rf /var/lib/apt/lists/* \
-  && mkdir -p /var/lib/postgresql/data /var/run/postgresql \
-  && chown -R postgres:postgres /var/lib/postgresql /var/run/postgresql
+RUN set -eu; \
+  case "${XIONGBAO_IMAGE_FLAVOR}" in \
+    full) \
+      apt-get update && apt-get install -y --no-install-recommends \
+        postgresql-16 postgresql-16-pgvector \
+      && rm -rf /var/lib/apt/lists/* \
+      && mkdir -p /var/lib/postgresql/data /var/run/postgresql \
+      && chown -R postgres:postgres /var/lib/postgresql /var/run/postgresql ;; \
+    standard) \
+      echo "XIONGBAO_IMAGE_FLAVOR=standard: omitting embedded PostgreSQL (provide external DATABASE_URL)" ;; \
+    *) \
+      echo "Unsupported XIONGBAO_IMAGE_FLAVOR=${XIONGBAO_IMAGE_FLAVOR}; expected 'full' or 'standard'" >&2; exit 1 ;; \
+  esac
 
 # The default employee (pwuser) may install system packages as root, and nothing else as root.
 #
@@ -395,19 +411,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends acl procps git 
 ENV COMPUTER_PER_BOT_USERS=on
 
 # 生成与读取文档的环境，与 agent-computer/Dockerfile 同一套（docker/docs-toolchain）：Python 文档库与
-# markitdown、pandoc、中文字体（Noto CJK 给排版和浏览器，文泉驿微米黑是 TrueType 轮廓给 reportlab）。
-# 单镜像另装 LibreOffice 的无界面精简版（*-nogui，不装推荐包），员工用 `soffice --headless --convert-to pdf`
-# 把 Word、Excel、PPT 转成 PDF 来交付或检查版面。装完当场生成一遍各类文件再读回来，出不了中文就构建失败；
-# CI 的 image job 再以员工用户跑一次同一个自检。
+# markitdown、pandoc、中文字体（full 版附带 Noto CJK + 文泉驿微米黑及 LibreOffice 无界面精简版；
+# standard 版保留文泉驿微米黑、pandoc 与全部 Python 文档库，省略约 1.5 GB 的 LibreOffice 与 Noto CJK）。
+# 装完当场生成一遍各类文件再读回来，出不了中文就构建失败；CI 的 image job 再以员工用户跑一次同一个自检。
 COPY docker/docs-toolchain /opt/docs-toolchain
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 python3-venv fontconfig fonts-noto-cjk fonts-wqy-microhei pandoc \
-      libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
-      libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
-  && rm -rf /var/lib/apt/lists/* \
-  && sh /opt/docs-toolchain/install.sh /opt/docs-toolchain/requirements.txt \
-  && python3 /opt/docs-toolchain/selfcheck.py --require-pandoc --require-soffice \
-  && rm -rf /root/.cache /tmp/*
+RUN set -eu; \
+  case "${XIONGBAO_IMAGE_FLAVOR}" in \
+    full) \
+      apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-venv fontconfig fonts-noto-cjk fonts-wqy-microhei pandoc \
+        libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
+        libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
+      && rm -rf /var/lib/apt/lists/* \
+      && sh /opt/docs-toolchain/install.sh /opt/docs-toolchain/requirements.txt \
+      && python3 /opt/docs-toolchain/selfcheck.py --require-pandoc --require-soffice \
+      && rm -rf /root/.cache /tmp/* ;; \
+    standard) \
+      apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-venv fontconfig fonts-wqy-microhei pandoc \
+        libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
+      && rm -rf /var/lib/apt/lists/* \
+      && sh /opt/docs-toolchain/install.sh /opt/docs-toolchain/requirements.txt \
+      && python3 /opt/docs-toolchain/selfcheck.py --require-pandoc \
+      && rm -rf /root/.cache /tmp/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* ;; \
+    *) \
+      echo "Unsupported XIONGBAO_IMAGE_FLAVOR=${XIONGBAO_IMAGE_FLAVOR}; expected 'full' or 'standard'" >&2; exit 1 ;; \
+  esac
 
 # THE PACKAGE MANAGER AND THE SHELL STAY. Both were removed here once as hardening, which was
 # backwards: a Bot being able to open a shell and use the tools it needs is a requested feature, not
