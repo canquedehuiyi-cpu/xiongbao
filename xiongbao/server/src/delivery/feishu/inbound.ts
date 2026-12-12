@@ -39,6 +39,7 @@ import type {
   PickAgentCard,
   ResolvedCard,
 } from "../cards";
+import { INBOUND_FAILED_TEXT } from "../inbound-tasks";
 import type { DeliveryRouter } from "../router";
 import type { DeliveryScopeResolver } from "../routes";
 import type { DeliveryStore } from "../store";
@@ -603,6 +604,24 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
         });
       }
     }
+  }
+
+  /**
+   * 后台处理这条消息失败时（见 `delivery/inbound-tasks.ts`）给发消息的人回一句「请再发一次」。解析不出发送人、
+   * 连接已停用或取不到密钥就不回；claim 已由 `handleMessageEvent` 在异常时释放。
+   */
+  async function notifyMessageFailure(payload: Record<string, unknown>) {
+    const parsed = parseFeishuMessageEvent(payload);
+    if (!parsed) return;
+    const connection = await deps.store.getConnection("feishu");
+    if (!connection || connection.status === "disabled") return;
+    const creds = await deps.resolveSecret(connection);
+    if (!creds) return;
+    await deps.client.sendText({
+      ...creds,
+      openId: parsed.openId,
+      text: INBOUND_FAILED_TEXT,
+    });
   }
 
   async function handleMessageEvent(
@@ -1284,6 +1303,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
 
   return {
     handleMessageEvent,
+    notifyMessageFailure,
     handleCardAction,
     cards: {
       buildApprovalCard,

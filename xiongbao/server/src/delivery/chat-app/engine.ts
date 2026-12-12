@@ -46,6 +46,7 @@ import {
   type ResolvedCard,
 } from "../cards";
 import type { ChatAppStore } from "../feishu/store";
+import { INBOUND_FAILED_TEXT } from "../inbound-tasks";
 import type { DeliveryRouter } from "../router";
 import type { DeliveryScopeResolver } from "../routes";
 import type { DeliveryStore } from "../store";
@@ -528,6 +529,18 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
         await deps.sendCard(input.creds, input.identity.platformUserId, card);
       }
     }
+  }
+
+  /**
+   * 后台处理这条消息失败时（见 `delivery/inbound-tasks.ts`）给发消息的人回一句「请再发一次」。连接已停用或
+   * 取不到密钥就不回；claim 已由 `handleMessage` 在异常时释放。
+   */
+  async function notifyMessageFailure(parsed: NormalizedChatMessage) {
+    const connection = await deps.store.getConnection(deps.platform);
+    if (!connection || connection.status === "disabled") return;
+    const creds = await deps.resolveSecret(connection);
+    if (!creds) return;
+    await deps.sendText(creds, parsed.platformUserId, INBOUND_FAILED_TEXT);
   }
 
   async function handleMessage(
@@ -1193,6 +1206,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
 
   return {
     handleMessage,
+    notifyMessageFailure,
     handleCardAction,
     cards: {
       buildApprovalCard,
