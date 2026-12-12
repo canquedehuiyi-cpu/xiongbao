@@ -160,6 +160,28 @@ test("the step's words and its picture sit in their own panes, words first", () 
   expect(header?.className).toContain("lg:col-start-1");
 });
 
+/*
+ * 反重力审计 P1-5：1280×712 的桌面窗口里，欢迎这一步的文字加上「接入模型」提示把「继续」挤到了首屏以下
+ * （主按钮的上沿在 721px）。现在框架跟着内容长高、页面滚动，按钮那一栏在桌面上也贴着窗口底边；文字上方的
+ * 留白随窗口高度缩，矮窗口不再先空出 96px。真实的版面由截图核对（happy-dom 不排版），这里钉住做到这点的类。
+ */
+test("on a short desktop window the buttons stay in view", () => {
+  const view = draw({ initialStepId: "two" });
+  const frame = view.container.querySelector("[data-onboarding-frame]");
+  // A frame held at the window's height let a tall step spill past it, buttons and all.
+  expect(frame?.className).toContain("lg:min-h-svh");
+  expect(frame?.className).not.toMatch(/(^|\s)lg:h-svh(\s|$)/);
+  // The buttons are pinned to the bottom on a desktop too, not only on a phone.
+  expect(footer(view).className).toContain("sticky");
+  expect(footer(view).className).toContain("bottom-0");
+  expect(footer(view).className).not.toContain("lg:static");
+  expect(footer(view).className).not.toContain("lg:bg-transparent");
+  // The space above the heading shrinks with the window rather than being a fixed 96px.
+  const intro = view.container.querySelector("[data-onboarding-intro]");
+  expect(intro?.className).not.toContain("lg:pt-24");
+  expect(intro?.className).toContain("svh");
+});
+
 test("a step with its picture first puts it above the heading on a phone", () => {
   const view = draw({
     initialStepId: "two",
@@ -510,12 +532,14 @@ test("on a desktop, where somebody is takes one line, and opens the list of step
  * but the one line sits above the heading, the list is not in the page until it is opened, and
  * neither the words nor the buttons scroll or shrink. That every step's buttons are on screen at
  * 1280 by 800 and 1280 by 700, with the heading near the top, was checked in a browser, step by step.
+ * The welcome step with the 接入模型 prompt under it did not fit at 1280 by 712 (反重力审计 P1-5): the
+ * frame now grows with its step and the buttons are pinned, see the test above.
  */
 test("on a desktop, only the one line sits above the step's heading, and the list opens over the page", () => {
   const view = draw({ initialStepId: "two" });
 
   const frame = view.container.querySelector("[data-onboarding-frame]");
-  expect(frame?.className).toContain("lg:h-svh");
+  expect(frame?.className).toContain("lg:min-h-svh");
   expect(frame?.className).toContain("lg:grid-rows-[auto_auto_1fr_auto]");
   // Above the heading, the header holds the phone's bar and the desktop's one line, nothing more.
   const header = view.container.querySelector("header");
