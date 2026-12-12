@@ -23,10 +23,11 @@ import { createDatabase } from "../src/db/client";
 import { auditEvents } from "../src/db/schema";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
+import { beginTurn, endTurn } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
-import { fetchDouble } from "./support/fetch-double";
 import { createApprovalFixtureService } from "./helpers/approval-producer-model";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { fetchDouble } from "./support/fetch-double";
 
 /**
  * The interactive path, over HTTP: a person's own chat asks the browser to click, the browser posts
@@ -277,6 +278,39 @@ test("deny blocks the click and tells the conversation", async () => {
     { content: DECLINED_BY_PERSON, error: DECLINED_BY_PERSON },
   ]);
   expect(DECLINED_BY_PERSON).toContain("not a policy or a boundary");
+});
+
+test("a card key in the browser's request is not taken: the request is filed under its own run (审计 F04)", async () => {
+  clicks.length = 0;
+  const click = { ...snapshot(), cardRef: `${prefix}-someone-elses-card` };
+  const pending = await call(owner, `/computer/${botId}`, click);
+  expect(pending.status).toBe(202);
+  const { approvalId } = (await pending.json()) as { approvalId: string };
+  const saved = await asOwner(() => store.get(owner, approvalId));
+  expect(Object.keys(saved.action.continuation ?? {})).not.toContain("cardRef");
+  expect(saved.action.runId).toBe(click.runId);
+});
+
+test("a run id the browser names that is another card's turn in flight here is refused (审计 F04)", async () => {
+  clicks.length = 0;
+  const click = snapshot();
+  // A routine's turn, running in this process under its own card key.
+  beginTurn(click.runId, `${prefix}-routine-card`);
+  try {
+    const refused = await call(owner, `/computer/${botId}`, click);
+    expect(refused.status).toBe(400);
+    expect(clicks).toEqual([]);
+    const listed = (await (await call(owner, "")).json()) as {
+      requests: { action: { toolCallId?: string } }[];
+    };
+    expect(
+      listed.requests.some(
+        (request) => request.action.toolCallId === click.toolCallId,
+      ),
+    ).toBe(false);
+  } finally {
+    endTurn(click.runId);
+  }
 });
 
 test("always allow runs this one and saves a rule, so the next click in this place does not ask", async () => {

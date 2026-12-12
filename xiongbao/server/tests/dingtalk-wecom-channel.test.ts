@@ -1123,6 +1123,8 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
         enabled: true,
         store,
         resolveSecret: async () => secretPayload,
+        // 下面的签名用固定 timestamp，路由校验 ±300 秒时间窗，时钟钉在它附近
+        now: () => 1797000010 * 1000,
         onXmlEvent: async (fields) => {
           await inbound.handleXmlEvent(fields);
         },

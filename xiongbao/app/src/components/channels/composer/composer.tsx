@@ -26,6 +26,7 @@ import {
   useEffect,
   useId,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -245,6 +246,16 @@ export type ComposerProps = {
    */
   deferUploads?: boolean;
   /**
+   * 和 `deferUploads` 一起用：挂载时已经放在输入框里的文件，只读这一次。首页用它把没能开始的那条消息的附件
+   * 和字一起放回来（`lib/channels/pending-start.ts` 的 `FailedStart`），不让人再选一遍。
+   */
+  initialFiles?: readonly File[];
+  /**
+   * 挂载时打开一次选文件，和点 `+` 是同一个入口、同一套筛选。首页「整理这份附件」示例用它：那张示例就是要交
+   * 一份附件，草稿填好的同时就能选文件。只在附件入口开着、输入框能用时起作用；取消了选择，`+` 还在原处。
+   */
+  pickFilesOnMount?: boolean;
+  /**
    * There is a run on the wire for Stop to reach.
    *
    * Not the same question as `pending`, and telling them apart is the whole reason this exists. A
@@ -316,6 +327,11 @@ export type ComposerProps = {
    * first before an example replaces it.
    */
   onEmptyChange?: (empty: boolean) => void;
+  /**
+   * 本地放着、还没上传的文件（`deferUploads`）每变一次就报一次。首页用它：示例换掉草稿、输入框重新挂载时，
+   * 已经放进来的附件跟着带过去（`initialFiles`），不丢。
+   */
+  onFilesChange?: (files: readonly File[]) => void;
   /**
    * 下一步提示里的第一句。输入框空着时它代替占位文字，右边叠一个「Tab」键帽；按 Tab 或 → 、或在手机上点这行灰字，
    * 就把它填进输入框，不发送。
@@ -424,6 +440,8 @@ export function Composer({
   autoFocus = false,
   channelId,
   deferUploads = false,
+  initialFiles,
+  pickFilesOnMount = false,
   stoppable,
   initialValue,
   droppedAttachments,
@@ -431,6 +449,7 @@ export function Composer({
   queuedAttachmentCount = 0,
   routine,
   onEmptyChange,
+  onFilesChange,
   suggestion,
   fillRef,
 }: ComposerProps) {
@@ -732,6 +751,17 @@ export function Composer({
     return true;
   }, []);
 
+  /*
+   * 挂载时带回来的文件（`initialFiles`），读一次。放进来走 `addDeferred`，和点 `+` 选的一样画预览、能移除；
+   * 开发环境下 StrictMode 先卸一次再挂，上面的清理把它们收回，这里再放一遍，所以不加「只放一次」的记号。
+   */
+  const [handedBack] = useState(() =>
+    deferUploads && !channelId ? (initialFiles ?? []) : [],
+  );
+  useEffect(() => {
+    if (handedBack.length > 0) addDeferred(handedBack);
+  }, [handedBack, addDeferred]);
+
   /** 附件入口开着：有对话可传，或者这一屏要先放在本地。 */
   const attachmentsOn = attachmentsEnabled || deferring;
 
@@ -748,6 +778,18 @@ export function Composer({
    * `onImagePaste` is PromptArea's call and not ours, so the choke point has to answer for itself.
    */
   const canAttach = attachmentsOn && !disabled;
+
+  /*
+   * 挂载时打开一次选文件（`pickFilesOnMount`）。用 layout effect：点示例那一下引起的这次挂载在同一个任务里
+   * 提交，浏览器还认得这是人点的，才肯打开系统的选文件框。记号挡住 StrictMode 的第二遍，不弹两次。
+   */
+  const pickedOnMount = useRef(false);
+  useLayoutEffect(() => {
+    // 只看挂载那一刻：后来才能附件（员工读到了）时不再弹，那时已经不是人点的那一下了。
+    if (!pickFilesOnMount || pickedOnMount.current) return;
+    pickedOnMount.current = true;
+    if (canAttach) fileInputRef.current?.click();
+  }, [pickFilesOnMount, canAttach, fileInputRef]);
 
   /**
    * THE ATTACHMENTS A SEND IN FLIGHT IS ALREADY CARRYING, HIDDEN FOR THE LENGTH OF THE RUN.
@@ -792,6 +834,9 @@ export function Composer({
     () => stagedDeferred.map((entry) => entry.file),
     [stagedDeferred],
   );
+  useEffect(() => {
+    onFilesChange?.(stagedFiles);
+  }, [stagedFiles, onFilesChange]);
 
   /*
    * 离开时存下草稿，只在离开前记了回到这段对话的返回点时（发送区状态行的「去连接」「申请管理员授权」）。读最新

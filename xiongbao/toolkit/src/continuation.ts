@@ -17,6 +17,12 @@ export type ApprovalContinuation = {
   context: RunAgentInput["context"];
   forwardedProps: unknown;
   initiator?: AuditInitiator;
+  /**
+   * The board card the stopped turn works for, when its key is not the turn's own run id: an entry's
+   * card (a routine's, under its firing), or the card a carried-on turn hangs on. The rest of the turn
+   * carries on there rather than on a card of its own. Absent, the card is keyed by `runId`.
+   */
+  cardRef?: string;
 };
 
 const actionContext = new AsyncLocalStorage<ApprovalContinuation>();

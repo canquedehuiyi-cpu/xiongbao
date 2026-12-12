@@ -18,6 +18,8 @@ export type ReadinessModelSource =
 
 export type ReadinessReason =
   | "no_model"
+  /** 内置员工没有可用的模型凭据：没绑带密钥的模型，部署也没有密钥（F03）。 */
+  | "no_credential"
   | "key_rejected"
   | "provider_unavailable"
   | "not_allowed"

@@ -27,6 +27,8 @@ import {
   subscriptions,
   users,
 } from "../src/db/schema";
+import { modelNotConnected } from "../src/models/run-credential";
+import { createNamedAgentModelResolver } from "../src/models/runtime-resolver";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -194,6 +196,51 @@ app.route(
     .basePath("/api/runtime")
     .all("*", (context) => context.json({ ran: true })),
 );
+
+/*
+ * F03：同一套路由，再给它部署默认模型的凭据来源（index.ts 给的是 `resolveRuntimeModelApiKey` 和
+ * `runtimeModel.plan`），按测试切换「有密钥 / 没密钥 / 套餐通道」。
+ */
+const namedResolver = createNamedAgentModelResolver(
+  database,
+  credentialStore,
+  encryptionKey,
+  async () => {},
+);
+let deploymentKey: string | null = null;
+let deploymentPlan = false;
+/** Stands in for the binding read, for a test that needs it to fail. */
+let boundRead: ((agentId: string) => Promise<boolean>) | undefined;
+const keyed = new Hono<{ Variables: AppVariables }>();
+keyed.route(
+  "/api/agents",
+  createReadinessRoutes(
+    {
+      agentProfileStore: profiles,
+      database,
+      modelCredential: {
+        plan: () => deploymentPlan,
+        apiKey: async () => deploymentKey,
+        // As index.ts gives it: the run's own resolver, which opens the key (审查后修复), read strictly.
+        bound: async (agentId) =>
+          boundRead
+            ? boundRead(agentId)
+            : (await namedResolver(agentId, { strict: true })) !== null,
+      },
+    },
+    requireUser,
+  ),
+);
+async function keyedReadiness(
+  agentId: string,
+  as: string = member.id,
+): Promise<AgentReadiness> {
+  const response = await keyed.request(`/api/agents/${agentId}/readiness`, {
+    headers: { "x-test-user": as },
+  });
+  expect(response.status).toBe(200);
+  return (await response.json()) as AgentReadiness;
+}
 
 const readinessResponse = (agentId: string, as: string | null = member.id) =>
   app.request(`/api/agents/${agentId}/readiness`, {
@@ -599,5 +646,231 @@ describe("GET /api/agents/:agentId/readiness", () => {
     expect(audit).toEqual([]);
     // 不探测服务商：没有测试结果被写下。
     expect(tests).toEqual([{ lastTestAt: null }]);
+  });
+});
+
+describe("F03：没有可用的模型凭据时不报可以派活", () => {
+  test("没绑定、部署没有密钥也没有套餐：blocked / no_credential，不是 ready", async () => {
+    deploymentKey = null;
+    deploymentPlan = false;
+    const agent = await newCoworker(member);
+    expect(await keyedReadiness(agent)).toMatchObject({
+      kind: "built_in",
+      model: DEPLOYMENT_MODEL,
+      source: "conversation",
+      deploymentDefault: DEPLOYMENT_MODEL,
+      verdict: "blocked",
+      reason: "no_credential",
+    });
+  });
+
+  test("部署默认模型有密钥（环境变量或保管库）：ready", async () => {
+    deploymentKey = "sk-from-environment";
+    deploymentPlan = false;
+    try {
+      const agent = await newCoworker(member);
+      expect(await keyedReadiness(agent)).toMatchObject({
+        source: "conversation",
+        verdict: "ready",
+        reason: null,
+      });
+    } finally {
+      deploymentKey = null;
+    }
+  });
+
+  test("部署走订阅套餐通道（不要密钥）：ready", async () => {
+    deploymentKey = null;
+    deploymentPlan = true;
+    try {
+      const agent = await newCoworker(member);
+      expect((await keyedReadiness(agent)).verdict).toBe("ready");
+    } finally {
+      deploymentPlan = false;
+    }
+  });
+
+  test("绑了模型库里带密钥的模型：部署没有密钥也照常 ready / untested", async () => {
+    deploymentKey = null;
+    const model = await connectModel(member.id, "openai", "gpt-own-key");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    expect(await keyedReadiness(agent)).toMatchObject({
+      source: "model_library",
+      verdict: "untested",
+      reason: null,
+    });
+    await lastTested(member.id, model.id, {
+      ok: true,
+      status: 200,
+      reason: null,
+    });
+    expect((await keyedReadiness(agent)).verdict).toBe("ready");
+  });
+
+  test("绑定的密钥被吊销、回落到部署默认，而部署没有密钥：no_credential", async () => {
+    deploymentKey = null;
+    const model = await connectModel(member.id, "openai", "gpt-revoked-nokey");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    await runAsTenant(member.id, () =>
+      database
+        .update(credentials)
+        .set({ revokedAt: new Date() })
+        .where(eq(credentials.id, model.credentialId)),
+    );
+    expect(await keyedReadiness(agent)).toMatchObject({
+      source: "deployment_default",
+      verdict: "blocked",
+      reason: "no_credential",
+    });
+  });
+
+  test("绑定的密钥解不开（运行会回落到部署默认），而部署没有密钥：no_credential", async () => {
+    deploymentKey = null;
+    const model = await runAsTenant(member.id, async () => {
+      const credential = await credentialStore.create({
+        kind: "model",
+        provider: "openai",
+        keyId: `${member.id}-gpt-undecryptable-${suite}`,
+        // 用另一把主密钥封的：保管库里有这一行、没吊销，但这台服务器解不开。
+        encryptedValue: await encryptSecret(
+          Buffer.alloc(32, 9).toString("base64"),
+          "sk-live",
+        ),
+        metadata: {},
+      });
+      const [row] = await database
+        .insert(modelRegistry)
+        .values({
+          provider: "openai",
+          modelName: "gpt-undecryptable",
+          credentialId: credential.id,
+        })
+        .returning({ id: modelRegistry.id });
+      return row;
+    });
+    const agent = await newCoworker(member, { modelRef: model.id });
+    expect(await keyedReadiness(agent)).toMatchObject({
+      verdict: "blocked",
+      reason: "no_credential",
+    });
+  });
+
+  test("读保管库一时出错：预检放行，不把员工判成没接模型（F03 复核）", async () => {
+    deploymentKey = null;
+    const model = await connectModel(member.id, "openai", "gpt-flaky-vault");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    const flaky = createNamedAgentModelResolver(
+      database,
+      {
+        readSecret: async () => {
+          throw new Error("connection reset");
+        },
+      } as never,
+      encryptionKey,
+      async () => {},
+    );
+    const refusal = await runAsTenant(member.id, () =>
+      modelNotConnected(database, agent, {
+        plan: () => false,
+        apiKey: async () => null,
+        // As index.ts gives it: the run's resolver, strict, so a read that failed is not "unbound".
+        bound: async (id) => (await flaky(id, { strict: true })) !== null,
+      }),
+    );
+    expect(refusal).toBeNull();
+    // A key that will not decrypt is still no model at all, strict or not.
+    const sealedElsewhere = await runAsTenant(member.id, async () => {
+      const credential = await credentialStore.create({
+        kind: "model",
+        provider: "openai",
+        keyId: `${member.id}-gpt-sealed-elsewhere-${suite}`,
+        encryptedValue: await encryptSecret(
+          Buffer.alloc(32, 9).toString("base64"),
+          "sk-live",
+        ),
+        metadata: {},
+      });
+      const [row] = await database
+        .insert(modelRegistry)
+        .values({
+          provider: "openai",
+          modelName: "gpt-sealed-elsewhere",
+          credentialId: credential.id,
+        })
+        .returning({ id: modelRegistry.id });
+      return row;
+    });
+    const sealedAgent = await newCoworker(member, {
+      modelRef: sealedElsewhere.id,
+    });
+    const refused = await runAsTenant(member.id, () =>
+      modelNotConnected(database, sealedAgent, {
+        plan: () => false,
+        apiKey: async () => null,
+        bound: async (id) =>
+          (await namedResolver(id, { strict: true })) !== null,
+      }),
+    );
+    expect(refused?.name).toBe("ModelNotConnectedError");
+  });
+
+  test("读绑定一时出错：部署有密钥时照常判（运行会回落到部署默认），没有密钥时说查不了（F03 复核）", async () => {
+    const model = await connectModel(member.id, "openai", "gpt-read-fails");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    boundRead = async () => {
+      throw new Error("connection reset");
+    };
+    try {
+      deploymentKey = "sk-deployment";
+      const withKey = await keyed.request(`/api/agents/${agent}/readiness`, {
+        headers: { "x-test-user": member.id },
+      });
+      expect(withKey.status).toBe(200);
+      const fellBack = (await withKey.json()) as AgentReadiness;
+      expect(fellBack.reason).not.toBe("no_credential");
+      // It describes what the run uses this moment: the deployment's model, not the library's.
+      expect(fellBack.source).toBe("deployment_default");
+      expect(fellBack.model).toBe(fellBack.deploymentDefault);
+      expect(fellBack.lastTest).toBeNull();
+      expect(fellBack.verdict).toBe("ready");
+      deploymentKey = null;
+      const withoutKey = await keyed.request(`/api/agents/${agent}/readiness`, {
+        headers: { "x-test-user": member.id },
+      });
+      expect(withoutKey.status).toBe(503);
+    } finally {
+      boundRead = undefined;
+      deploymentKey = null;
+    }
+  });
+
+  test("远程员工不看部署的密钥", async () => {
+    deploymentKey = null;
+    const remote = await newCoworker(member, { type: "remote_ag_ui" });
+    expect((await keyedReadiness(remote)).verdict).toBe("remote");
+  });
+
+  test("管理员关了使用员工时先报 capability_off", async () => {
+    deploymentKey = null;
+    const agent = await newCoworker(member);
+    const off = { scopeKind: "organization" as const, scopeId: "" };
+    await asPlatform(async () => {
+      await controls.store.setCapability(
+        { ...off, capability: "useBots", allowed: false },
+        "readiness-test",
+      );
+      await controls.refresh();
+    });
+    try {
+      expect((await keyedReadiness(agent)).reason).toBe("capability_off");
+    } finally {
+      await asPlatform(async () => {
+        await controls.store.setCapability(
+          { ...off, capability: "useBots", allowed: null },
+          "readiness-test",
+        );
+        await controls.refresh();
+      });
+    }
   });
 });

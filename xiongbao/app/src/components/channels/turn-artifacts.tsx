@@ -2,6 +2,7 @@ import type { Message } from "@ag-ui/core";
 import { IconDownload } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import type { TranscriptNote } from "@/components/channels/chat-transcript";
+import { useVersionedDownload } from "@/components/channels/versioned-download";
 import {
   groupTurnArtifactEvents,
   mergedTurnArtifacts,
@@ -16,6 +17,7 @@ import {
   artifactHref,
   isWorkspaceScope,
   normalizedArtifactPath,
+  withFileVersion,
   writtenPathsInTurn,
 } from "@/lib/computers/artifact";
 import { callComputer } from "@/lib/computers/call";
@@ -264,6 +266,56 @@ export function PreviewButton({ target }: { target: FilePreviewTarget }) {
 }
 
 /**
+ * 事件版清单里的一个文件：文件名、大小、「预览」「下载」。
+ *
+ * 这一轮留下的那一版有摘要时，「下载」指明这一版（审计 F05）：之后同名文件被换掉、哪怕一样大，
+ * 点开也会如实说「后来改过」并给出「下载当前版本」，不会把新的一版当成这一轮的产物存下来。
+ * 预览看的是工作区里现在的文件（面板上标着「当前版本」）。
+ */
+function EventArtifactRow({
+  botId,
+  channelId,
+  file,
+}: {
+  botId: string;
+  channelId: string;
+  file: TurnArtifactGroup["files"][number];
+}) {
+  const scope = { channel: channelId, run: file.runId };
+  const href = artifactHref({ botId, path: file.path, scope });
+  const versioned = withFileVersion(href, file.sha256);
+  const download = useVersionedDownload(
+    versioned,
+    file.path.split("/").pop() || file.path,
+  );
+  return (
+    <>
+      <div className={ROW} data-artifact-path={file.path}>
+        <span className="min-w-0 truncate">{file.path}</span>
+        <span className="shrink-0 opacity-70">{formatBytes(file.bytes)}</span>
+        {href === undefined ? null : (
+          <PreviewButton target={{ botId, path: file.path, scope }} />
+        )}
+        {versioned === undefined ? null : (
+          <a
+            aria-label={`下载 ${file.path}`}
+            className={ARTIFACT_DOWNLOAD_LINK}
+            // 空值：文件名由路由的 Content-Disposition 定，见老清单同一处的说明。
+            download=""
+            href={versioned}
+            onClick={download.onClick}
+            rel="noopener"
+          >
+            下载
+          </a>
+        )}
+      </div>
+      {download.notice}
+    </>
+  );
+}
+
+/**
  * 有事件时的清单：一位员工一组，每个文件一行（文件名、大小、「下载」）。
  *
  * 链接带上这个对话和列出这个文件的那条事件所在的 run：服务器只放行「在哪里被宣布」的文件，同一轮被切成
@@ -309,46 +361,14 @@ export function EventArtifacts({
             {named === null ? null : (
               <span className="opacity-70">{named}</span>
             )}
-            {group.files.map((file) => {
-              const href = artifactHref({
-                botId: group.botId,
-                path: file.path,
-                scope: { channel: channelId, run: file.runId },
-              });
-              return (
-                <div
-                  className={ROW}
-                  data-artifact-path={file.path}
-                  key={file.path}
-                >
-                  <span className="min-w-0 truncate">{file.path}</span>
-                  <span className="shrink-0 opacity-70">
-                    {formatBytes(file.bytes)}
-                  </span>
-                  {href === undefined ? null : (
-                    <PreviewButton
-                      target={{
-                        botId: group.botId,
-                        path: file.path,
-                        scope: { channel: channelId, run: file.runId },
-                      }}
-                    />
-                  )}
-                  {href === undefined ? null : (
-                    <a
-                      aria-label={`下载 ${file.path}`}
-                      className={ARTIFACT_DOWNLOAD_LINK}
-                      // 空值：文件名由路由的 Content-Disposition 定，见下面老清单同一处的说明。
-                      download=""
-                      href={href}
-                      rel="noopener"
-                    >
-                      下载
-                    </a>
-                  )}
-                </div>
-              );
-            })}
+            {group.files.map((file) => (
+              <EventArtifactRow
+                botId={group.botId}
+                channelId={channelId}
+                file={file}
+                key={file.path}
+              />
+            ))}
             {group.omitted > 0 ? (
               <span className="opacity-70">
                 这一轮还有 {group.omitted} 项没列出

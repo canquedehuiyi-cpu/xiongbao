@@ -10,6 +10,7 @@ import {
 import type { ApprovalVia } from "../../../shared/approval-via";
 import type { AuditEventInput, AuditInitiator } from "../audit";
 import { cutAtCodeUnits } from "../channels/text";
+import { entryCardRefOf } from "../tasks/turn-cards";
 import type { ContinuationReceipt } from "./continuation-protocol";
 
 /**
@@ -840,6 +841,9 @@ export function parseApprovalContinuation(
     context: parsed.data.context,
     forwardedProps: parsed.data.forwardedProps,
     ...(input.initiator ? { initiator: input.initiator } : {}),
+    ...(typeof input.cardRef === "string" && input.cardRef
+      ? { cardRef: input.cardRef }
+      : {}),
   };
 }
 /** The tool that calls a local app's MCP tool on a paired machine (device MCP bridge). */
@@ -898,9 +902,14 @@ export function approvalAction(candidate: ApprovalCandidate): ApprovalAction {
       }),
     )
     .digest("hex");
+  /*
+   * The card the asking turn works for, read while that turn is in flight here (`beginTurn`), when its
+   * key is not the run id: the request's carry-on and its park go to that card (审计 F04).
+   */
+  const cardRef = continuation.cardRef ?? entryCardRefOf(continuation.runId);
   return {
     ...identity,
-    continuation,
+    continuation: cardRef ? { ...continuation, cardRef } : continuation,
     runId: continuation.runId,
     threadId: continuation.threadId,
     toolCallId: continuation.toolCallId,

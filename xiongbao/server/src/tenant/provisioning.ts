@@ -124,6 +124,11 @@ export async function provisionTenant(
   options: {
     /** 新建出分身时一并给它「招聘与组群」（`staffing/default-grant.ts`）；开通的入口按需要传。 */
     withStaffing?: boolean;
+    /**
+     * 第一次开通写哪个套餐。不传是 Free：多租户的每条入口（注册、OAuth、SSO、组织登录）都不传。只有单用户自托管
+     * 的那一个人传 Pro（`auth/dev-actor.ts`，F03）：部署者自己的服务器，不该被 Free 锁住自带模型。已有的行不动。
+     */
+    planId?: "free" | "pro";
   } = {},
 ): Promise<void> {
   // The rows name a tenant that does not exist yet, so the write has to run
@@ -136,7 +141,7 @@ export async function provisionTenant(
     // alone.
     await database
       .insert(subscriptions)
-      .values({ tenantId: user.id, planId: "free" })
+      .values({ tenantId: user.id, planId: options.planId ?? "free" })
       .onConflictDoNothing({ target: subscriptions.tenantId });
 
     // One 分身 per tenant, keyed by a deterministic id so a retried hook cannot make a second.

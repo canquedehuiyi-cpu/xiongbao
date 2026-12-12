@@ -184,6 +184,8 @@ import { modelSourceFor, type RunChoice } from "./model-catalogue";
 import { observeModelConnection } from "./model-connection";
 import { contextWindowOf } from "./models/context-window";
 import { speaksDeepSeek } from "./models/deepseek-thinking";
+import { ModelNotConnectedError } from "./models/model-not-connected";
+import { modelCredentialOf } from "./models/run-credential";
 import type { AgentModelResolver } from "./models/runtime-resolver";
 import { withModelRun } from "./models/token-metering";
 import {
@@ -1050,14 +1052,34 @@ export function builtInAgentConfiguration(
 ): BuiltInAgentConfiguration {
   const slim = promptSlimOn();
   const unattended = isUnattended(run.mode);
-  if (!apiKey && !planModel && !agentModel) {
+  /*
+   * Nothing to call the model with: the same judgment the readiness route and the turn's pre-flight
+   * make (`models/run-credential.ts`, F03), so a turn that reaches here was not told it could run. The
+   * person is told in their words; the operator gets the variable's name in the log.
+   */
+  if (
+    !modelCredentialOf({
+      plan: Boolean(planModel),
+      bound: Boolean(agentModel),
+      apiKey,
+    })
+  ) {
     return {
       type: "custom",
       // biome-ignore lint/correctness/useYield: this agent must fail when iteration starts.
       factory: async function* () {
-        throw new Error(
-          `Model credential is not configured for ${agent.name}. Add the package credential or set ${model.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"}.`,
-        );
+        console.error({
+          error: "model_credential_missing",
+          context: {
+            agentId: agent.id,
+            set:
+              model.provider === "anthropic"
+                ? "ANTHROPIC_API_KEY"
+                : "OPENAI_API_KEY",
+          },
+          timestamp: new Date().toISOString(),
+        });
+        throw new ModelNotConnectedError();
       },
     };
   }
@@ -2356,6 +2378,27 @@ async function buildAgent(
     if (picked.forced) {
       try {
         const metered = apiKey ? deploymentModel(picked, apiKey) : undefined;
+        /*
+         * 部署没有密钥（F03 审查后修复）：指定的是部署目录里的模型，没有密钥就调不了。员工绑了模型库里的模型时，
+         * 这一轮回落到它，和没指定时一样说成部署的（不带指定模型的名字和档位），免得它被告知自己是没在用的那个
+         * 模型。没绑定时照旧没有模型可调，与就绪检查、开卡前预检一致。
+         */
+        if (!metered) {
+          const bound = await resolveAgentModel(agent.id);
+          if (bound) {
+            // 指定的模型没用上，留一条记录（F03 复核）：要的是哪个、为什么、换成了绑定。
+            console.info(
+              JSON.stringify({
+                type: "forced-model-fallback",
+                agentId: agent.id,
+                requested: picked.defaultModel,
+                reason: "no_deployment_key",
+                usedBinding: true,
+              }),
+            );
+            return { runModel: model, runAgentModel: bound };
+          }
+        }
         return {
           runModel: picked,
           runAgentModel: metered

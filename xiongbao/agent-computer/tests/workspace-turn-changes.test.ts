@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FILE_VERSION_MAX_BYTES } from "../../shared/file-version";
 import { isIgnoredArtifactPath } from "../../shared/turn-artifacts";
 import { createWorkspace, DEFAULT_WORKSPACE_LIMITS } from "../src/workspace";
 
@@ -46,6 +47,35 @@ describe("turn changes", () => {
     expect(result?.files.find((f) => f.path === "deck.pptx")?.bytes).toBe(50);
     expect(result?.omitted).toBe(0);
     expect(result?.scanTruncated).toBe(false);
+  });
+
+  /*
+   * 审计 F05：本轮产物清单里的下载链接要指明「这一轮留下的是哪一版」，事后同名文件被换（哪怕一样大）
+   * 时下载路由才认得出来。所以每个列出的文件带上它此刻内容的 SHA-256；太大的文件不算（见
+   * `FILE_VERSION_MAX_BYTES`），链接就还是当前版本。
+   */
+  test("each listed file carries the version this turn left", async () => {
+    const ws = workspace();
+    await ws.mark("r1");
+    await writeFile(join(root, "交付核验.csv"), "编号,结果\n1,通过\n");
+    const result = await ws.changedSince("r1");
+    expect(result?.files[0]?.sha256).toBe(
+      new Bun.CryptoHasher("sha256")
+        .update("编号,结果\n1,通过\n")
+        .digest("hex"),
+    );
+  });
+
+  test("a file over the version limit is listed without a version", async () => {
+    const ws = workspace();
+    await ws.mark("r1");
+    await writeFile(
+      join(root, "big.bin"),
+      new Uint8Array(FILE_VERSION_MAX_BYTES + 1),
+    );
+    const result = await ws.changedSince("r1");
+    expect(result?.files[0]?.path).toBe("big.bin");
+    expect(result?.files[0]?.sha256).toBeUndefined();
   });
 
   test("same size but newer mtime counts as modified", async () => {

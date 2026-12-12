@@ -596,7 +596,7 @@ test("the switch names each count with what it counts", async () => {
   ).toEqual(["会话", "员工，2 位", "群组，0 个"]);
 });
 
-test("a crew short of members reads 待补成员 and opens 员工 › 群组", async () => {
+test("a crew short of members reads 待补成员 and opens 人才市场 › 群组", async () => {
   const { view } = renderSidebar("/bots", {
     channels: [CHANNELS[0] as ChannelSummary],
     groups: [

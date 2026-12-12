@@ -1,4 +1,5 @@
 import type { Message } from "@ag-ui/core";
+import { isFileVersion } from "../../../../shared/file-version";
 import {
   TURN_ARTIFACTS_EVENT,
   type TurnArtifact,
@@ -27,7 +28,8 @@ export type TrackedTurnArtifacts = {
 /** 一位员工本轮合并后的清单。 */
 export type TurnArtifactGroup = {
   botId: string;
-  files: { path: string; bytes: number; runId: string }[];
+  /** `sha256`：这一轮留下的那一版，有就带进下载链接（`shared/file-version.ts`）。 */
+  files: { path: string; bytes: number; runId: string; sha256?: string }[];
   omitted: number;
   scanTruncated: boolean;
 };
@@ -47,6 +49,7 @@ function readFile(raw: unknown): TurnArtifact | null {
         ? file.modifiedMs
         : 0,
     change: file.change === "modified" ? "modified" : "new",
+    ...(isFileVersion(file.sha256) ? { sha256: file.sha256 } : {}),
   };
 }
 
@@ -203,7 +206,10 @@ export function mergedTurnArtifacts(
   const groups = new Map<
     string,
     {
-      files: Map<string, { bytes: number; runId: string; modifiedMs: number }>;
+      files: Map<
+        string,
+        { bytes: number; runId: string; modifiedMs: number; sha256?: string }
+      >;
       omitted: number;
       scanTruncated: boolean;
     }
@@ -223,6 +229,7 @@ export function mergedTurnArtifacts(
         bytes: file.bytes,
         runId,
         modifiedMs: file.modifiedMs,
+        ...(file.sha256 !== undefined ? { sha256: file.sha256 } : {}),
       });
     }
   }
@@ -232,6 +239,7 @@ export function mergedTurnArtifacts(
       path,
       bytes: file.bytes,
       runId: file.runId,
+      ...(file.sha256 !== undefined ? { sha256: file.sha256 } : {}),
     })),
     omitted: group.omitted,
     scanTruncated: group.scanTruncated,

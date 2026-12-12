@@ -88,6 +88,8 @@ COPY shared/file-download.ts /shared/
 COPY shared/xiongbao-browser.ts shared/bot-browser.ts /shared/
 # The header names the server sends and src/wire-headers.ts reads (both sides take them from here).
 COPY shared/wire-headers.ts /shared/
+# What a turn left behind (src/workspace.ts lists it) and the version each listed file carries; neither imports anything.
+COPY shared/turn-artifacts.ts shared/file-version.ts /shared/
 RUN ln -s /app/node_modules /shared/node_modules
 
 # The external employees' host (src/acp-cloud.ts): the runner's own ACP host, which an owner's machine runs too.

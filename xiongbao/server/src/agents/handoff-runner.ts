@@ -277,7 +277,26 @@ export function createHandoffRunner(options: {
       } as unknown as Record<string, unknown>,
     });
 
-  const tell = (work: HandoffWork, key: string, reason: string) =>
+  /*
+   * What the asking Bot is told when a hop failed for good: by the asked Bot's name, and plainly whose
+   * problem it is, so a reason such as 「还没接入模型」 is not read as the asking Bot's own (F03 复核).
+   */
+  const neverAnswered = (name: string, reason: string, theirs: boolean) => {
+    const said = /[.。!！?？]$/.test(reason) ? reason : `${reason}.`;
+    // Only a reason known to be the other Bot's is put on it; a refusal may be about this person.
+    const why = theirs
+      ? `The problem is with ${name}, not with you: ${said}`
+      : `The reason: ${said}`;
+    return `You asked ${name} to help with this and it never answered. ${why} Tell the person plainly that ${name} did not come back, say what you had asked it for, and offer what you can do yourself.`;
+  };
+
+  const tell = (
+    work: HandoffWork,
+    key: string,
+    reason: string,
+    /** The reason is the asked Bot's own (it has no model to answer with). */
+    theirs = false,
+  ) =>
     queue.offer({
       kind: HANDOFF_KIND,
       /*
@@ -304,7 +323,11 @@ export function createHandoffRunner(options: {
         depth: work.depth,
         ...(work.initiator ? { initiator: work.initiator } : {}),
         answerIn: work.threadId,
-        task: `You asked ${work.toBotId} to help with this and it never answered: ${forThePerson(reason)}. Tell the person plainly that it did not come back, say what you had asked it for, and offer what you can do yourself.`,
+        task: neverAnswered(
+          work.toName ?? work.toBotId,
+          forThePerson(reason),
+          theirs,
+        ),
       } as unknown as Record<string, unknown>,
     });
 
@@ -407,7 +430,10 @@ export function createHandoffRunner(options: {
             await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner });
             ours.delete(item.key);
             console.warn(
-              JSON.stringify({ type: "handoff-untrusted-tenant", key: item.key }),
+              JSON.stringify({
+                type: "handoff-untrusted-tenant",
+                key: item.key,
+              }),
             );
             await runAsTenant("platform", () =>
               recordAuditEvent(auditStore, {
@@ -584,7 +610,9 @@ export function createHandoffRunner(options: {
               });
             } catch (error) {
               const reason =
-                error instanceof Error ? error.message : "could not be delivered";
+                error instanceof Error
+                  ? error.message
+                  : "could not be delivered";
               /*
                * A CONVERSATION SOMEBODY ELSE IS RUNNING IN IS NOT A FAILURE, and does not spend an
                * attempt: nothing was started, and the attempts are for things that went wrong. A
@@ -632,12 +660,21 @@ export function createHandoffRunner(options: {
               // Bot's address is one this deployment will not dial. Trying again in a minute gets the
               // same answer, so this is the last try, whatever the count says. Retrying a refused
               // address left the person watching "Asking …" for five minutes before being told.
+              // F03：被转交的员工没有模型可调（ModelNotConnectedError，见 handoff-delivery 的预检），
+              // 一分钟后再试还是一样，也就是最后一次：告诉对方，结束这一跳。
               const refused =
                 (error instanceof Error &&
-                  error.name === "CapabilityRefusedError") ||
+                  (error.name === "CapabilityRefusedError" ||
+                    error.name === "ModelNotConnectedError")) ||
                 isEndpointRefusal(error);
               if ((refused || item.attempts >= maxAttempts) && !work.answerIn) {
-                await tell(work, item.key, reason).catch((failure) => {
+                await tell(
+                  work,
+                  item.key,
+                  reason,
+                  error instanceof Error &&
+                    error.name === "ModelNotConnectedError",
+                ).catch((failure) => {
                   // A notice that cannot be queued must not take the release with it: leaving the row
                   // claimed would be worse than a hop nobody was told about.
                   console.warn(
@@ -652,7 +689,11 @@ export function createHandoffRunner(options: {
                * controls is the exception: it is final, so the work ends here.
                */
               if (refused)
-                await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner });
+                await queue.finish({
+                  kind: HANDOFF_KIND,
+                  key: item.key,
+                  owner,
+                });
               else
                 await queue.release({
                   kind: HANDOFF_KIND,

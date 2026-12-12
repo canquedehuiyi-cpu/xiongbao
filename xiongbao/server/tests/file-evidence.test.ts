@@ -561,7 +561,8 @@ describe("validateStructuredFile", () => {
     const started = performance.now();
     const res = validateStructuredFile("compressible.xlsx", zip);
     const elapsedMs = performance.now() - started;
-    expect(res).toEqual({ ok: true });
+    // 预算用完、后面的工作表没看：不判坏，但标成没查完（交付前审计 F06）。
+    expect(res).toEqual({ ok: true, unchecked: true });
     expect(elapsedMs).toBeLessThan(1000);
   });
 
@@ -580,7 +581,49 @@ describe("validateStructuredFile", () => {
     });
     expect(validateStructuredFile("big-report.xlsx", big)).toEqual({
       ok: true,
+      unchecked: true,
     });
+  });
+
+  test("a workbook whose sheet is too large to inspect lands in the receipt as unverified", async () => {
+    const rows = Array.from(
+      { length: 1_200 },
+      (_, i) =>
+        `<row r="${i + 1}"><c r="A${i + 1}" t="inlineStr"><is><t>${"x".repeat(9_000)}</t></is></c></row>`,
+    ).join("");
+    const big = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData>${rows}</sheetData></worksheet>`,
+    });
+    const path = "big-report.xlsx";
+    expect(big.byteLength).toBeLessThan(MAX_STRUCTURED_FILE_BYTES);
+    const receipt = await verifyWorkspaceFiles({
+      ...base,
+      paths: [path],
+      probe: async () => ({ kind: "file", bytes: big.byteLength }),
+      reader: async () => big,
+    });
+    expect(receipt).toEqual({ failures: [], unverified: [path] });
+  });
+
+  test("a small, fully inspected workbook is not marked unverified", async () => {
+    const small = buildZip({
+      "[Content_Types].xml": CONTENT_TYPES,
+      "xl/workbook.xml":
+        '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+      "xl/worksheets/sheet1.xml":
+        '<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>',
+    });
+    expect(validateStructuredFile("small.xlsx", small)).toEqual({ ok: true });
+    const receipt = await verifyWorkspaceFiles({
+      ...base,
+      paths: ["small.xlsx"],
+      probe: async () => ({ kind: "file", bytes: small.byteLength }),
+      reader: async () => small,
+    });
+    expect(receipt).toEqual({ failures: [], unverified: [] });
   });
 
   test("DOCX: a document body too large to inspect is left unchecked, not refused", () => {
@@ -590,7 +633,10 @@ describe("validateStructuredFile", () => {
       "[Content_Types].xml": CONTENT_TYPES,
       "word/document.xml": `<?xml version="1.0"?><w:document><w:body>${paragraphs}</w:body></w:document>`,
     });
-    expect(validateStructuredFile("big.docx", big)).toEqual({ ok: true });
+    expect(validateStructuredFile("big.docx", big)).toEqual({
+      ok: true,
+      unchecked: true,
+    });
   });
 
   test("XLSX: a part that inflates past what its header declares is still refused", () => {
@@ -635,7 +681,7 @@ describe("validateStructuredFile", () => {
           : '<?xml version="1.0"?><worksheet><sheetData/></worksheet>';
     }
     const res = validateStructuredFile("many-sheets.xlsx", buildZip(entries));
-    expect(res).toEqual({ ok: true });
+    expect(res).toEqual({ ok: true, unchecked: true });
   });
 
   test("PPTX recognizes visible native vector shapes and connectors while still rejecting empty placeholders", () => {

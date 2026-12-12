@@ -1,4 +1,5 @@
 import { MAX_IMAGE_BYTES } from "@xiongbao/shared/attachments";
+import { securityHeaders } from "./security-headers";
 import type { WhatIfVocabulary } from "@xiongbao/shared/what-if";
 import type { Context, Hono as HonoApp, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
@@ -142,6 +143,7 @@ import {
   createModelRoutes,
   type ModelCatalogueReader,
 } from "./model-catalogue";
+import type { DeploymentCredential } from "./models/run-credential";
 import { parsePageLimit } from "./paging";
 import { createPasswordRoutes, createSignInRoutes } from "./passwords/routes";
 import type { SignInService } from "./passwords/service";
@@ -581,7 +583,11 @@ export function createApp(
      * Whether a coworker can be given work right now, by the run gate's own judgment, for
      * `GET /api/agents/:agentId/readiness` (agents/readiness.ts). Read-only. Absent, not mounted.
      */
-    readiness?: { database: Database };
+    readiness?: {
+      database: Database;
+      /** The deployment model's credential, as the run reads it (agents/readiness.ts, F03). */
+      modelCredential?: DeploymentCredential;
+    };
     /** Pause, reset, Activity and attention for a person's own Bots. See agents/lifecycle.ts. */
     lifecycle?: BotLifecycleServices;
     /**
@@ -665,6 +671,8 @@ export function createApp(
   profileStore?: ProfileStore,
 ) {
   const app = new Hono<{ Variables: AppVariables }>();
+  // 全站基础安全响应头：页面、/api 和静态文件都带上；路由自己设过的不覆盖（security-headers.ts）。
+  app.use("*", securityHeaders());
   // First, in every auth mode: a page from another website changes nothing here and opens no socket.
   // See request-trust.ts for what passes and why.
   app.use("/api/*", createOriginGuard(config));
@@ -2033,6 +2041,9 @@ export function createApp(
           {
             agentProfileStore,
             database: coworker.readiness.database,
+            ...(coworker.readiness.modelCredential
+              ? { modelCredential: coworker.readiness.modelCredential }
+              : {}),
             ...(coworker.presence ? { presence: coworker.presence } : {}),
           },
           requireUser,

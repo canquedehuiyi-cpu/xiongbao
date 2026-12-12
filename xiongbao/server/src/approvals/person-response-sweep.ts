@@ -12,6 +12,7 @@ import { resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
   personQuestionSchema,
+  questionCardRef,
   questionConversationBot,
 } from "./questions";
 import { ApprovalRefusedError } from "./types";
@@ -113,7 +114,7 @@ export function createPersonResponseTick(deps: {
               await deps.board
                 .finished({
                   tenantId,
-                  runRef: payload.question.runId,
+                  runRef: questionCardRef(payload.question),
                   onlyUnsettled: true,
                 })
                 .catch((error) =>

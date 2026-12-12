@@ -7,6 +7,10 @@ import type {
   ChannelActivity,
   ChannelStore,
 } from "../src/channels/routes";
+import {
+  MODEL_NOT_CONNECTED_MESSAGE,
+  ModelNotConnectedError,
+} from "../src/models/model-not-connected";
 import { QuotaExceeded } from "../src/quota/limits";
 import { createRoutineRunner } from "../src/routines/runner";
 import type {
@@ -113,6 +117,17 @@ function harness(options: {
   /** The switch-off cannot be written (spec C3: the card must not claim it happened). */
   setEnabledError?: Error;
   signalBusy?: () => Promise<void>;
+  /** F03：这位内置员工没有模型可调（部署没密钥、没绑定）。 */
+  noModel?: boolean;
+  /** 额度被问了几次，记在这里。 */
+  quotaAsked?: { count: number };
+  /** 这条例行任务之前的运行记录（新的在前，不含这一次）。 */
+  previousRuns?: { status: string; error: string | null }[];
+  /** 这一次是怎么起的：排期、人点「立即运行」、事件触发。 */
+  source?: "schedule" | "run_now" | "trigger";
+  /** How the runner reads the owner's real role (交付前审计 F12); the channel is read as this actor. */
+  actorFor?: (userId: string) => Promise<AgentActor>;
+  expectedActor?: AgentActor;
 }) {
   const closes: Close[] = [];
   const recorded: Recorded = {
@@ -129,7 +144,28 @@ function harness(options: {
     conversationFor: () => unreachable("conversationFor"),
     linkGoal: () => unreachable("linkGoal"),
     startManualRun: () => unreachable("startManualRun"),
-    listRuns: () => unreachable("listRuns"),
+    async listRuns(ownerUserId, id) {
+      expect(ownerUserId).toBe(CONTEXT.ownerUserId);
+      expect(id).toBe(CONTEXT.routineId);
+      const at = new Date();
+      return [
+        {
+          id: RUN_ID,
+          status: null,
+          error: null,
+          source: options.source ?? "schedule",
+        },
+        ...(options.previousRuns ?? []).map((run, index) => ({
+          ...run,
+          id: `${RUN_ID}-before-${index}`,
+          source: "schedule",
+        })),
+      ].map((run) => ({
+        ...run,
+        startedAt: at,
+        finishedAt: null,
+      })) as never;
+    },
     routineForFiring: () => unreachable("routineForFiring"),
     reapAbandonedRuns: () => unreachable("reapAbandonedRuns"),
     recordSweep: () => unreachable("recordSweep"),
@@ -181,7 +217,7 @@ function harness(options: {
     workIn: () => unreachable("channels.workIn"),
 
     async get(actor, channelId) {
-      expect(actor).toEqual(OWNER);
+      expect(actor).toEqual(options.expectedActor ?? OWNER);
       expect(channelId).toBe(CONTEXT.channelId);
       return options.channel === undefined ? CHANNEL : options.channel;
     },
@@ -213,13 +249,19 @@ function harness(options: {
       channelStore,
       runTurn,
       board: recordingBoard(recorded, closes),
+      modelNotConnected: async (agentId) => {
+        expect(agentId).toBe(CONTEXT.agentId);
+        return options.noModel ? new ModelNotConnectedError() : null;
+      },
       quota: {
         async assertCapacity() {
+          if (options.quotaAsked) options.quotaAsked.count += 1;
           if (options.overQuota) {
             throw new QuotaExceeded("tasksPerMonth", 50, 50, "Free");
           }
         },
       } as unknown as Parameters<typeof createRoutineRunner>[0]["quota"],
+      ...(options.actorFor ? { actorFor: options.actorFor } : {}),
     }),
   };
 }
@@ -578,6 +620,70 @@ describe("the board a headless firing leaves", () => {
     expect(recorded.activity).toHaveLength(1);
   });
 
+  test("F03 审查后修复：没有模型可调时不问额度、不开卡、不跑，记 skipped 并在对话里说「还没接入模型」", async () => {
+    const quotaAsked = { count: 0 };
+    const { runner, recorded } = harness({ noModel: true, quotaAsked });
+
+    await runner.run(RUN_ID);
+
+    expect(quotaAsked.count).toBe(0);
+    expect(recorded.board.opened).toEqual([]);
+    expect(recorded.turns).toEqual([]);
+    // skipped，不是 failed：没接模型不是例行任务坏了，不该累积到十次被自动停用。
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE },
+    ]);
+    expect(recorded.activity.map((entry) => entry.activity.text)).toEqual([
+      MODEL_NOT_CONNECTED_MESSAGE,
+    ]);
+  });
+
+  test("F03 复核：上一次已因没接模型跳过并说过，这一次只记 skipped，不在对话里再说一遍", async () => {
+    const { runner, recorded } = harness({
+      noModel: true,
+      previousRuns: [{ status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE }],
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE },
+    ]);
+    expect(recorded.activity).toEqual([]);
+  });
+
+  test("F03 复核：人点「立即运行」时，上一次说过也照样告诉他为什么没跑", async () => {
+    const { runner, recorded } = harness({
+      noModel: true,
+      source: "run_now",
+      previousRuns: [{ status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE }],
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.activity.map((entry) => entry.activity.text)).toEqual([
+      MODEL_NOT_CONNECTED_MESSAGE,
+    ]);
+  });
+
+  test("F03 复核：上一次是别的结果（跑成了、或别的原因跳过），没接模型时照常说一句", async () => {
+    for (const previous of [
+      { status: "succeeded", error: null },
+      { status: "skipped", error: "The Free plan allows 50 tasks per month." },
+    ]) {
+      const { runner, recorded } = harness({
+        noModel: true,
+        previousRuns: [previous],
+      });
+
+      await runner.run(RUN_ID);
+
+      expect(recorded.activity.map((entry) => entry.activity.text)).toEqual([
+        MODEL_NOT_CONNECTED_MESSAGE,
+      ]);
+    }
+  });
+
   test("a firing waiting on a person reviews, rather than pretending to be approved", async () => {
     const { runner, recorded } = harness({
       runTurn: async () => {
@@ -742,5 +848,33 @@ describe("the circuit breaker on the card", () => {
       tenantId: CONTEXT.tenantId,
       runRef: RUN_ID,
     });
+  });
+});
+
+/*
+ * 交付前审计 F12（2026-12-12）：管理员在部门受限的会话里建的定时任务，执行时被当成普通用户去取会话，
+ * 取不到就记「the channel is gone」跳过。执行时要按属主的真实角色取会话；角色读不出来时按普通用户，
+ * 不越权。
+ */
+describe("the owner's real role", () => {
+  test("an administrator owner reads the channel as an administrator, and the turn runs", async () => {
+    const admin: AgentActor = { id: OWNER.id, role: "admin" };
+    const { runner, recorded } = harness({
+      actorFor: async (userId) => ({ id: userId, role: "admin" }),
+      expectedActor: admin,
+    });
+    await runner.run(RUN_ID);
+    expect(recorded.turns).toHaveLength(1);
+    expect(recorded.finished[0]?.status).toBe("succeeded");
+  });
+
+  test("when the role cannot be read, the owner is read as a plain user", async () => {
+    const { runner, recorded } = harness({
+      actorFor: async () => {
+        throw new Error("roles table unreachable");
+      },
+    });
+    await runner.run(RUN_ID);
+    expect(recorded.turns).toHaveLength(1);
   });
 });

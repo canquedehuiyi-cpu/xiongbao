@@ -11,6 +11,10 @@ import {
   dispatchRunId,
 } from "../src/channels/dispatch";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import {
+  MODEL_NOT_CONNECTED_MESSAGE,
+  ModelNotConnectedError,
+} from "../src/models/model-not-connected";
 import { QuotaExceeded } from "../src/quota/limits";
 import type { TurnRunner } from "../src/routines/runner";
 import { DISPATCH_LEDGER_KIND } from "../src/tasks/reclaim";
@@ -50,8 +54,10 @@ function harness(
     bots?: Record<string, string>;
     runTurn?: TurnRunner;
     quotaFull?: boolean;
+    noModel?: boolean;
   } = {},
 ) {
+  const checked: string[] = [];
   const items = new Map<string, WorkItem & { finished: boolean }>();
   const cards = new Map<string, Card>();
   const said: { channelId: string; pinnedAgentId: string; text: string }[] = [];
@@ -142,6 +148,10 @@ function harness(
     busy: async (threadId, value) => {
       busy.push([threadId, value]);
     },
+    modelNotConnected: async (agentId) => {
+      checked.push(agentId);
+      return options.noModel ? new ModelNotConnectedError() : null;
+    },
   };
   const inner = deps.runTurn;
   deps.runTurn = async (input) => {
@@ -155,6 +165,7 @@ function harness(
     said,
     busy,
     turns,
+    checked,
   };
 }
 
@@ -416,6 +427,34 @@ test("over the month's ceiling: 402 at the door, and the queued item never runs"
   await service.sweep();
   expect(turns).toHaveLength(0);
   expect([...items.values()].every((item) => item.finished)).toBe(true);
+});
+
+test("F03 审查后修复：被派活的员工没有模型可调，门口就 400 中文拒绝，不排队、不开卡、不扣额度", async () => {
+  const { service, turns, items, cards, checked } = harness({ noModel: true });
+  const routes = new Hono<{ Variables: AppVariables }>().route(
+    "/api/channels",
+    createChannelDispatchRoutes(service, async (context, next) => {
+      context.set("actor", { ...OWNER, email: "owner@example.test" });
+      await runAsTenant(OWNER.id, () => next());
+    }),
+  );
+  const response = await routes.request(
+    `/api/channels/${CHANNEL.id}/dispatch`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "m1", agentId: "reviewer", text: "x" }),
+    },
+  );
+  expect(response.status).toBe(400);
+  expect(((await response.json()) as { error: string }).error).toBe(
+    MODEL_NOT_CONNECTED_MESSAGE,
+  );
+  expect(checked).toEqual(["reviewer"]);
+  expect(items.size).toBe(0);
+  expect(cards.size).toBe(0);
+  await service.sweep();
+  expect(turns).toHaveLength(0);
 });
 
 test("the route answers 202, 404, 400 as the story needs", async () => {
