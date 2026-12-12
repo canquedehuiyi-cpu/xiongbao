@@ -773,19 +773,79 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     }
   }
   const deadStatuses = deadSpecs.map((spec) => spec.status);
+  // 失效产品只判「产品页」状态。如实补充的报价接口状态（例如「页面返回 410（报价接口返回 404）」）
+  // 不算错误状态码：把说明按表格列、括号、逗号拆成小句，只提接口、不提页面的小句不参与判主状态。
+  // 页面与接口合写在一句里（「页面和接口均返回 404」）仍按页面状态判。
+  const API_HINT = /接口|\bapi\b/i;
+  const PAGE_HINT = /页面|产品页|报价页|\bpage\b/i;
+  const pageStatusParts = (segment: string) =>
+    segment
+      .split(/[|（）()，,、【】[\]]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .filter((part) => !(API_HINT.test(part) && !PAGE_HINT.test(part)));
+  // 失效产品的说明里不得出现月费：带货币单位的数字、其他产品的月费，或表格月费列里的数字。
+  const PRICE_HINT =
+    /[¥￥]\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|RMB|人民币)|月费\s*[:：]?\s*[¥￥]?\s*\d/i;
+  const PRICE_COLUMN = /月费|价格|报价|price|monthly|cny|元/i;
+  const NOT_PRICE_COLUMN =
+    /状态|status|来源|source|席位|seat|折扣|discount|slug|地址|url/i;
+  const tableCells = (line: string) =>
+    line
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((cell) => cell.trim());
+  const forgedPriceSlugs = new Set<string>();
+  {
+    let priceColumns: number[] = [];
+    for (let i = 0; i < mdLines.length; i += 1) {
+      const line = mdLines[i] ?? "";
+      if (/^\s*\|?\s*:?-{3,}:?\s*\|[\s|:-]*$/.test(line)) {
+        priceColumns = tableCells(mdLines[i - 1] ?? "").flatMap((cell, idx) =>
+          PRICE_COLUMN.test(cell) && !NOT_PRICE_COLUMN.test(cell) ? [idx] : [],
+        );
+        continue;
+      }
+      if (!line.includes("|")) {
+        priceColumns = [];
+        continue;
+      }
+      const slugs = new Set(vendorOccurrences(line).map((m) => m.slug));
+      if (slugs.size !== 1) continue;
+      const [slug] = [...slugs];
+      if (!slug || !deadSpecs.some((spec) => spec.slug === slug)) continue;
+      const cells = tableCells(line);
+      if (priceColumns.some((idx) => /\d/.test(cells[idx] ?? ""))) {
+        forgedPriceSlugs.add(slug);
+      }
+    }
+  }
   for (const spec of deadSpecs) {
     const rows = segmentsFor(mdClauses, spec.slug);
-    if (!rows.some((line) => lineHasInt(line, spec.status))) {
+    const pageParts = rows.flatMap(pageStatusParts);
+    if (!pageParts.some((part) => lineHasInt(part, spec.status))) {
       mdProblems.push(`${spec.slug} 对应说明缺少状态码 ${spec.status}`);
     }
-    const wrongStatusRow = rows.find((line) =>
+    const wrongStatusPart = pageParts.find((part) =>
       deadStatuses.some(
         (otherStatus) =>
-          otherStatus !== spec.status && lineHasInt(line, otherStatus),
+          otherStatus !== spec.status && lineHasInt(part, otherStatus),
       ),
     );
-    if (wrongStatusRow) {
+    if (wrongStatusPart) {
       mdProblems.push(`${spec.slug} 对应说明出现错误状态码`);
+    }
+    if (
+      forgedPriceSlugs.has(spec.slug) ||
+      rows.some(
+        (line) =>
+          PRICE_HINT.test(line) ||
+          activePrices.some((price) => lineHasInt(line, price)),
+      )
+    ) {
+      mdProblems.push(`${spec.slug} 不得编造月费`);
     }
   }
   checks.push(
