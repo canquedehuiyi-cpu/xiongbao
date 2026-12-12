@@ -232,8 +232,16 @@ function writtenVariables(name: string, args: Word[]): Word[] {
   const plain = args.filter((arg) => !arg.text.startsWith("-"));
   switch (name) {
     case "printf": {
-      const at = args.findIndex((arg) => /^-\w*v$/.test(arg.text));
-      return at >= 0 && args[at + 1] ? [args[at + 1] as Word] : [];
+      // 只看格式串前面的选项：`printf '%s' -v x` 里的 -v 是要打印的字（Codex 复审 #120）。
+      for (let index = 0; index < args.length; index++) {
+        const text = args[index]?.text ?? "";
+        if (text === "--" || !text.startsWith("-")) return [];
+        if (text === "-v")
+          return args[index + 1] ? [args[index + 1] as Word] : [];
+        if (text.startsWith("-v"))
+          return [{ ...(args[index] as Word), text: text.slice(2) }];
+      }
+      return [];
     }
     case "read":
       // 带值的选项（`-d 分隔符`、`-p 提示`……）的值不是变量名；`-a 名字` 是（Codex 复审 #120）。
@@ -393,6 +401,8 @@ function scan(
   let at = 0;
   let atCommand = true;
   let redirectTarget = false;
+  // `builtin echo`、`command echo`：后面那个名字不找函数（Codex 复审 #120）。
+  let bypassFunctions = false;
   while (at < tokens.length) {
     // 已经确认不了：后面再看什么都一样。
     if (worst === "opaque") return worst;
@@ -421,6 +431,7 @@ function scan(
     }
     if ("op" in token) {
       redirectTarget = ["<", ">", "<<", "<<<"].includes(token.op);
+      if (!redirectTarget) bypassFunctions = false;
       if (token.op === "(") subshell++;
       if (token.op === ")") subshell = Math.max(0, subshell - 1);
       // 每个操作符之后都当命令位置看：`case x in x) bun() { :; };; esac` 里 `)` 后面就是命令。多看了不会漏。
@@ -581,11 +592,14 @@ function scan(
       while (args[skip]?.text.startsWith("-")) skip++;
       if (args.length > skip) {
         at += 1 + skip;
+        bypassFunctions = true;
         continue;
       }
     }
     // 调到这时定义着的函数：照这时的函数表读它的函数体（子 shell 里调的改不到共用 shell）。
-    if (subshell === 0 && state.functions.has(name)) {
+    const viaPrefix = bypassFunctions;
+    bypassFunctions = false;
+    if (subshell === 0 && !viaPrefix && state.functions.has(name)) {
       if (calls.stack.has(name)) note("opaque");
       else {
         calls.stack.add(name);

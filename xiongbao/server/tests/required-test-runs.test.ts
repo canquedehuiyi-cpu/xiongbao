@@ -1273,3 +1273,38 @@ test("case patterns and options being turned off are not shell changes", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第九轮）：printf 格式串后面的 -v 只是要打印的字；builtin / command 前缀不找函数。
+ */
+test("printed option strings and builtin wrappers are not shell changes", () => {
+  for (const runs of [
+    ["printf '%s\\n' -v \"$value\""],
+    ['echo() { builtin echo "$@"; }', "echo hello"],
+    ['cd() { command cd "$@" && ls; }', "cd app"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toEqual([]);
+  for (const runs of [
+    ['printf -v "$name" %s x'],
+    ['printf -v"$name" %s x'],
+    ["f() { trap 'x' DEBUG; }", "command eval f"],
+    ["f() { trap 'x' DEBUG; }", "builtin echo; f"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
