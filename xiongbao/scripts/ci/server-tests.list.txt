@@ -828,6 +828,7 @@ tests/server-shims.test.ts
 tests/server-side-tools.integration.test.ts
 tests/settings-instructions-routes.test.ts
 tests/setup-checklist-arcade.test.ts
+tests/setup-checklist-copy.test.ts
 tests/setup-checklist.test.ts
 tests/shared-accounts.test.ts
 tests/shared-approval-with-grant-and-switch.integration.test.ts
@@ -1023,4 +1024,5 @@ tests/work-queue.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
+tests/xiongbao-package-skill-copy.test.ts
 tests/xiongbao-package.test.ts

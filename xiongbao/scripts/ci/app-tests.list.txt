@@ -86,6 +86,7 @@ tests/assemble-install.test.tsx
 tests/assemble-knowledge.test.tsx
 tests/assemble-screen.test.tsx
 tests/assemble-self-install.test.tsx
+tests/assemble-user-copy.test.tsx
 tests/assistant-answer-markdown.test.tsx
 tests/audit-approval-outcomes.test.tsx
 tests/audit-ask.test.tsx
