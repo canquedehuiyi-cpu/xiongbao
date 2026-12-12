@@ -284,12 +284,18 @@ function storage(): Storage | null {
 }
 
 function writeItem(key: string, value: string): void {
-  memory.set(key, value);
-  try {
-    storage()?.setItem(key, value);
-  } catch {
-    // 只留在内存里。
+  // 存储写得进去就只放存储里：内存里不再留一份，清掉存储就真的清掉了。
+  const store = storage();
+  if (store) {
+    try {
+      store.setItem(key, value);
+      memory.delete(key);
+      return;
+    } catch {
+      // 写不进去（满了、被禁用），退到内存。
+    }
   }
+  memory.set(key, value);
 }
 
 function readItem(key: string): string | null {
