@@ -3,6 +3,7 @@ import type { Database } from "../src/db/client";
 import {
   createEvidenceGate,
   fixLinesFor,
+  isStrictTestKind,
   isTestKind,
   passEvidenceIn,
   refusedPathText,
@@ -244,4 +245,65 @@ test("every 必需 line is read, not only the first", () => {
     "日志",
   ]);
   expect(requiredItemsOf("必需：A家\n必需：A家")).toEqual(["A家"]);
+});
+
+/*
+ * 审查 F01 #3：项名带交付物名词（报告、用例、计划、方案、清单……）的不是测试命令：交了那份东西就算对上，
+ * 走「先看通过证据、再字面比对」。
+ */
+test("a deliverable named after tests is not a strict test item, and is met by handing it in", () => {
+  for (const item of [
+    "测试报告",
+    "测试用例清单",
+    "测试计划",
+    "A/B test 方案",
+    "自测记录",
+    "测试截图",
+  ])
+    expect({ item, strict: isStrictTestKind(item) }).toEqual({
+      item,
+      strict: false,
+    });
+  for (const item of ["bun test", "单元测试", "运行测试", "自测"])
+    expect({ item, strict: isStrictTestKind(item) }).toEqual({
+      item,
+      strict: true,
+    });
+  expect(met("测试报告", "测试报告 reports/测试报告.docx")).toBe(true);
+  expect(met("测试用例清单", "测试用例清单 cases/测试用例清单.xlsx")).toBe(
+    true,
+  );
+  // QA 报告本身记着失败用例，照样算交了。
+  expect(met("测试报告", "测试报告：3 条用例失败，已记录原因")).toBe(true);
+  // 改法也按交付物写，不让员工去写「跑的命令和通过输出」。
+  expect(fixLinesFor(["测试报告"])[0]).toContain("「测试报告」开头");
+});
+
+/*
+ * 审查 F01 #4：「非必需：」「不必需：」后面的不是必需项。
+ */
+test("items after 非必需 or 不必需 are not required", () => {
+  expect(requiredItemsOf("必需：汇总表。非必需：图表")).toEqual(["汇总表"]);
+  expect(requiredItemsOf("非必需：图表。必需：汇总表")).toEqual(["汇总表"]);
+  expect(requiredItemsOf("必需：汇总表。不必需：图表")).toEqual(["汇总表"]);
+});
+
+/*
+ * 审查 F01 #5：校验、核对一类只丢掉「这一项本身没做、没过」的那条；顺带提到失败、跳过的照常比对。
+ */
+test("a check item is dropped only where the line says that item itself was not done", () => {
+  expect(
+    met("数据校验", "x", "数据校验：发现 3 条失败记录已修正，全部一致"),
+  ).toBe(true);
+  expect(met("金额核对", "金额核对：跳过表头后 120 行与原表一致")).toBe(true);
+  for (const line of [
+    "数据校验：未通过",
+    "数据校验 失败",
+    "数据校验没跑",
+    "未做数据校验",
+    "没有数据校验",
+    "跳过数据校验",
+  ])
+    expect({ line, met: met("数据校验", line) }).toEqual({ line, met: false });
+  expect(met("金额核对", "金额核对：跳过")).toBe(false);
 });

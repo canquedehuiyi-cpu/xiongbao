@@ -318,9 +318,9 @@ export function workspaceFilesWritten(
  */
 export function requiredItemsOf(criteria: string | null | undefined): string[] {
   const items: string[] = [];
-  // 每一处「必需：」都读（分几行写的不止第一行，交付前审计 F01），重复的只留一次。
+  // 每一处「必需：」都读（分几行写的不止第一行，交付前审计 F01），重复的只留一次；「非必需：」「不必需：」不算。
   for (const marked of (criteria ?? "").matchAll(
-    /必需\s*[：:]\s*([^。\n；;]*)/g,
+    /(?<![非不])必需\s*[：:]\s*([^。\n；;]*)/g,
   )) {
     for (const item of (marked[1] ?? "")
       .split(/[、，,／/]|\s+(?:和|及)\s+/)
@@ -379,10 +379,13 @@ export function requiredItemMet(
     // 点了名的测试命令或「测试」类：只认通过证据，不再退回字面比对——「bun test 失败」「bun test 未运行」
     // 里也有这几个字（交付前审计 F01）。
     if (isStrictTestKind(required)) return false;
-    // 校验、核对一类仍按字面比对，但写着没做成的那条不算。
-    if (segments.length > 0)
-      text = segments.filter((segment) => !NOT_DONE.test(segment)).join(" ");
-    else if (NOT_DONE.test(named)) return false;
+    // 校验、核对一类仍按字面比对，但写着这一项本身没做、没过的那条不算；交付物（测试报告……）照原来的字面比对。
+    if (!isDeliverable(required)) {
+      const notDone = itemNotDone(required);
+      if (segments.length > 0)
+        text = segments.filter((segment) => !notDone(segment)).join(" ");
+      else if (notDone(named)) return false;
+    }
   }
   const whole = comparable(text);
   const item = comparable(required);
@@ -408,23 +411,54 @@ export function isTestKind(required: string): boolean {
 
 /**
  * 测试类里只认运行证据的那部分：点了名的测试命令，或写明「测试」「自测」「test」。校验、核对、验证一类
- * 常常是人工核对，仍可以按字面对上。
+ * 常常是人工核对，仍可以按字面对上。项名是一份交付物（测试报告、测试用例清单、A/B test 方案……）的不算：
+ * 交了那份东西就是对上了（审查 F01）。
  */
 export function isStrictTestKind(required: string): boolean {
+  if (isDeliverable(required)) return false;
   return (
     namedTestCommands(required).length > 0 ||
     /测试|自测|\btests?\b/i.test(required)
   );
 }
 
-/** 一条自查写着没做成：失败、没跑、跳过、没完成。 */
-const NOT_DONE =
-  /未通过|没通过|不通过|失败|未运行|没运行|没有运行|未执行|没执行|没有执行|没跑|未跑|跳过|未完成|没完成|\bfail(?:ed|s|ures?)?\b|\bskipped\b|\bnot\s+run\b/i;
+/** 项名里有交付物名词：要交的是一份东西，不是要跑的测试或要做的核对。 */
+const DELIVERABLE_NOUN =
+  /报告|用例|计划|方案|文档|清单|表|记录|截图|说明|文件|模板|\breports?\b/i;
+
+function isDeliverable(required: string): boolean {
+  return DELIVERABLE_NOUN.test(required);
+}
+
+/**
+ * 写在项名后面（可隔冒号、空格）表示这一项没做成的词，后面到此为止（句末、标点、空格或「了」）：
+ * 「金额核对：跳过」是没做，「金额核对：跳过表头后 120 行一致」是做法。
+ */
+const NOT_DONE_AFTER =
+  "(?:未通过|没通过|不通过|失败|未完成|没完成|没做|未做|没跑|未跑|未运行|没运行|未执行|没执行|跳过|\\bfail(?:ed|s)?\\b|\\bskipped\\b|\\bnot\\s+run\\b)(?=$|[\\s，,。.；;：:！!？?、)）]|了)";
+/** 紧挨在项名前面表示没做的词。 */
+const NOT_DONE_BEFORE = "(?:未做|没做|跳过|没有|未|没)";
+
+/**
+ * 一条自查是不是在说「这一项本身没做、没过」：项名后面紧跟没通过、失败、跳过……，或前面紧挨未、没、跳过。
+ * 只是顺带提到失败、跳过的（「发现 3 条失败记录已修正」「跳过表头后 120 行一致」）不算（审查 F01）。
+ */
+function itemNotDone(required: string): (segment: string) => boolean {
+  const item = required
+    .trim()
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\s+/g, "\\s*");
+  const pattern = new RegExp(
+    `${item}\\s*[：:]?\\s*${NOT_DONE_AFTER}|${NOT_DONE_BEFORE}\\s*${item}`,
+    "i",
+  );
+  return (segment) => pattern.test(segment);
+}
 
 /** 每个没对上的必需项一行照抄的改法；原样引用缺项名，照着写就能对上。 */
 export function fixLinesFor(missing: readonly string[]): string[] {
   return missing.map((item) =>
-    isTestKind(item)
+    isTestKind(item) && !isDeliverable(item)
       ? `在同一条 checks 里写「${item}」、你实际跑的命令和它的通过输出，例如「${item}：<命令> → <输出>」（换成真实的命令和结果，不要照抄例子）`
       : `在 checks 里加一条，以「${item}」开头，写你怎么核对的，例如「${item}：已核对……」`,
   );
@@ -484,11 +518,97 @@ export type MissingTestRun = {
   /** 最后那次实际跑的命令和退出码（why 为 failed 时）。 */
   ran?: string;
   exitCode?: number;
+  /** 没算上的最后一次运行（接了管道、|| 之类，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
+  ignored?: string;
 };
 
 /**
+ * 按 shell 的分隔符（&&、||、;、|、换行）把一条命令切成段，引号里的不切。`seps[i]` 是第 i 段和第 i+1 段
+ * 之间的分隔符；结尾的空段（「bun test;」）连同它前面的分隔符丢掉。
+ */
+function shellSegments(command: string): {
+  segments: string[];
+  seps: string[];
+} {
+  const segments: string[] = [];
+  const seps: string[] = [];
+  let current = "";
+  let quote = "";
+  const cut = (sep: string) => {
+    segments.push(current.trim());
+    seps.push(sep);
+    current = "";
+  };
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index] ?? "";
+    if (quote) {
+      current += char;
+      if (char === "\\" && quote === '"') current += command[++index] ?? "";
+      else if (char === quote) quote = "";
+      continue;
+    }
+    if (char === "\\") {
+      current += char + (command[++index] ?? "");
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    const pair = command.slice(index, index + 2);
+    if (pair === "&&" || pair === "||") {
+      cut(pair);
+      index++;
+    } else if (char === ";" || char === "\n") cut(";");
+    else if (char === "|") cut("|");
+    else current += char;
+  }
+  segments.push(current.trim());
+  while (segments.length > 1 && segments.at(-1) === "") {
+    segments.pop();
+    seps.pop();
+  }
+  return { segments, seps };
+}
+
+/**
+ * 一段命令归一化后拿来和点名的命令整段比：去掉开头的环境变量赋值（`CI=1 bun test`）和重定向
+ * （`2>&1`、`> out.log`），它们不改变跑的是什么。
+ */
+const segmentCommand = (segment: string) =>
+  sameTestCommand(
+    segment
+      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
+      .replace(/\s+\d*(?:>>?|<)&?\s*[^\s]+/g, ""),
+  ).trim();
+
+/**
+ * 一次运行对点名的命令说明了什么：没跑它（undefined）、通过、失败、经审批执行而结果待核（pending），
+ * 或者跑了但退出码归不到它头上（uncounted）。只有一段整段等于点名的命令才算跑了它：`echo bun test`、
+ * `bun test tests/a.test.ts`、`bun run test:e2e`、`pnpm test`（对 npm test）都不是（审查 F01）。
+ * 退出码只在能归因到测试那段时才用：有 | 或 ||、或测试段后面还有 ; 接的命令，不算数；全是 && 时 0 就是通过；
+ * 测试段是最后一段（前面只有 && 或 ;）时非 0 就是失败。
+ */
+function testRunOutcome(
+  run: CardCommandRun,
+  command: string,
+): "passed" | "failed" | "pending" | "uncounted" | undefined {
+  const { segments, seps } = shellSegments(run.command);
+  const at = segments.map(segmentCommand).lastIndexOf(command);
+  if (at < 0) return undefined;
+  if (seps.some((sep) => sep === "|" || sep === "||")) return "uncounted";
+  if (seps.slice(at).includes(";")) return "uncounted";
+  // 经审批执行的那次，结果常常不在任何一轮的事件里（退出码 -1）：和复跑门一样算已运行、结果待核，不挡。
+  if (run.approved && run.exitCode === -1) return "pending";
+  if (run.exitCode === 0) return "passed";
+  return at === segments.length - 1 ? "failed" : "uncounted";
+}
+
+/**
  * 必需项点了名的测试命令（bun test、pytest……），要在这张卡里实际跑过、最后一次退出码为 0（交付前审计 F01）：
- * 自查只是员工的自述，任务卡上的运行记录才是证据。没点名命令的必需项不在这里看，交给文字比对。
+ * 自查只是员工的自述，任务卡上的运行记录才是证据。没点名命令的必需项、交付物（测试报告……）不在这里看，
+ * 交给文字比对。退出码归不到测试本身的运行（接了管道、|| true……）不算，看前一次算得上的。
  */
 export function requiredTestRunsMissing(
   required: readonly string[],
@@ -496,20 +616,31 @@ export function requiredTestRunsMissing(
 ): MissingTestRun[] {
   const missing: MissingTestRun[] = [];
   for (const item of required) {
+    if (!isStrictTestKind(item)) continue;
     for (const command of new Set(
       namedTestCommands(item).map(sameTestCommand),
     )) {
-      const last = runs
-        .filter((run) => sameTestCommand(run.command).includes(command))
-        .at(-1);
-      if (!last) missing.push({ item, command, why: "not_run" });
-      else if (last.exitCode !== 0)
+      let last: { run: CardCommandRun; outcome: string } | undefined;
+      let ignored: string | undefined;
+      for (const run of runs) {
+        const outcome = testRunOutcome(run, command);
+        if (outcome === "uncounted") ignored = run.command;
+        else if (outcome) last = { run, outcome };
+      }
+      if (!last)
+        missing.push({
+          item,
+          command,
+          why: "not_run",
+          ...(ignored ? { ignored } : {}),
+        });
+      else if (last.outcome === "failed")
         missing.push({
           item,
           command,
           why: "failed",
-          ran: last.command,
-          exitCode: last.exitCode,
+          ran: last.run.command,
+          exitCode: last.run.exitCode,
         });
     }
   }
@@ -521,9 +652,11 @@ export function missingTestRunReason(
   missing: readonly MissingTestRun[],
 ): string {
   const lines = missing.map((line) =>
-    line.why === "not_run"
-      ? `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 的记录。用 computer_run_command 实际跑一次，通过后再交。`
-      : `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`,
+    line.why === "failed"
+      ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
+      : line.ignored
+        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 接了管道、|| 或后面还接着别的命令，看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
+        : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 的记录。用 computer_run_command 实际跑一次，通过后再交。`,
   );
   return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;
 }
