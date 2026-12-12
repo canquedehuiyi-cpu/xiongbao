@@ -186,6 +186,10 @@ function skipParens(command: string, from: number): number {
     } else if (char === "$" && command[at + 1] === "'") {
       wordQuoted = true;
       at = ansiCClose(command, at);
+    } else if (char === "$" && command[at + 1] === "{") {
+      // `${v//)/}` 里的 `)` 不是这一层的（Codex 复审 #120）。
+      wordQuoted = true;
+      at = skipBraces(command, at) - 1;
     } else if (char === "'" || char === '"') {
       wordQuoted = true;
       quote = char;
@@ -626,7 +630,11 @@ const CLOSING_WORDS = new Set(["fi", "done", "esac"]);
  * 看错只会把子 shell 当成共用 shell（多挡），不会反过来：只有真看到同层的 `|` 才标。
  * 以 `&` 结尾的整条命令列表在后台的子 shell 里跑（`eval … & wait`），也标上；`;&`、`;;&` 是 case 的分支结尾，不算。
  */
-function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
+function pipelineMask(
+  tokens: Token[],
+  lastpipeFrom: number,
+  depth?: number[],
+): boolean[] {
   const mask = tokens.map(() => false);
   type Frame = {
     start: number;
@@ -656,10 +664,12 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index] as Token;
     const frame = frames.at(-1) as Frame;
+    if (depth) depth[index] = frames.length - 1;
     const endPipeline = (end: number) => {
       if (frame.coproc !== undefined) mark(frame.coproc, end);
       frame.coproc = undefined;
-      if (frame.piped && !lastpipe) mark(frame.start, end);
+      // 开了 lastpipe 之后的管道，最后一段在共用 shell 里跑。
+      if (frame.piped && frame.start < lastpipeFrom) mark(frame.start, end);
       frame.piped = false;
       frame.start = end + 1;
     };
@@ -724,7 +734,8 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
   }
   for (const frame of frames.reverse()) {
     if (frame.coproc !== undefined) mark(frame.coproc, tokens.length);
-    if (frame.piped && !lastpipe) mark(frame.start, tokens.length);
+    if (frame.piped && frame.start < lastpipeFrom)
+      mark(frame.start, tokens.length);
   }
   return mask;
 }
@@ -824,13 +835,14 @@ export function shellStateChange(
  * 的地方提到 lastpipe 也算。`shopt -p lastpipe`、`shopt -q lastpipe`、`shopt -u lastpipe` 只是查看或关掉，不算
  * （Codex 复审 #120）。
  */
-function mayEnableLastpipe(tokens: Token[]): boolean {
+function lastpipeEnablers(tokens: Token[]): number[] {
+  const found: number[] = [];
   for (let at = 0; at < tokens.length; at++) {
     const token = tokens[at] as Token;
     if (!("word" in token)) continue;
     const { word } = token;
     if (word.text !== "shopt" || word.quoted || word.computed) {
-      if (/lastpipe/.test(word.text)) return true;
+      if (/lastpipe/.test(word.text)) found.push(at);
       continue;
     }
     let sets = false;
@@ -858,10 +870,38 @@ function mayEnableLastpipe(tokens: Token[]): boolean {
       options = false;
       if (arg.computed || /lastpipe/.test(arg.text)) named = true;
     }
-    if (sets && named) return true;
+    if (sets && named) found.push(at);
     at = end - 1;
   }
-  return false;
+  return found;
+}
+
+/**
+ * 从第几个记号起管道最后一段在共用 shell 里跑（lastpipe 开着）：之前就开了是 0；这条命令里在顶层（不在 `( )`、
+ * 管道、后台里）开的，从那里起；开在 `{ }`、循环、函数这类复合命令里的，循环可能回头再跑前面的管道，整条都算；
+ * 只在子 shell 里开的不算（Codex 复审 #120）。都没有是 Infinity。
+ */
+function lastpipeStart(tokens: Token[], already: boolean): number {
+  if (already) return 0;
+  const enablers = lastpipeEnablers(tokens);
+  if (enablers.length === 0) return Number.POSITIVE_INFINITY;
+  const depth: number[] = [];
+  const piped = pipelineMask(tokens, Number.POSITIVE_INFINITY, depth);
+  // 和 scan 一样数 `( )` 的层数；多出来的 `)`（case 的模式）不让层数变负。
+  const subshellAt: number[] = [];
+  let subshell = 0;
+  tokens.forEach((token, index) => {
+    if ("op" in token && token.op === "(") subshell++;
+    subshellAt[index] = subshell;
+    if ("op" in token && token.op === ")") subshell = Math.max(0, subshell - 1);
+  });
+  for (const at of enablers) {
+    if (piped[at]) continue;
+    // 在 `( )` 里是子 shell（`f() ( … )` 的函数体也是），改不到共用 shell。
+    if ((subshellAt[at] ?? 0) > 0) continue;
+    return (depth[at] ?? 0) === 0 ? at : 0;
+  }
+  return Number.POSITIVE_INFINITY;
 }
 
 function scan(
@@ -871,9 +911,10 @@ function scan(
 ): ShellStateChange | undefined {
   if (calls.stack.size > MAX_CALL_DEPTH || --calls.left < 0) return "opaque";
   let worst: ShellStateChange | undefined;
-  // 这条命令可能开了 lastpipe 就当它开了，管道最后一段照共用 shell 看。
-  if (mayEnableLastpipe(tokens)) state.lastpipe = true;
-  const piped = pipelineMask(tokens, state.lastpipe);
+  // 开了 lastpipe 以后，管道最后一段照共用 shell 看。
+  const lastpipeFrom = lastpipeStart(tokens, state.lastpipe);
+  if (lastpipeFrom !== Number.POSITIVE_INFINITY) state.lastpipe = true;
+  const piped = pipelineMask(tokens, lastpipeFrom);
   // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算，里面定义的函数也不进函数表。按括号配对数层数；
   // 多出来的 `)`（case 的模式）不让层数变负。
   let subshell = 0;
@@ -1256,7 +1297,6 @@ function scan(
         }
         break;
       case "shopt":
-        if (args.some((arg) => arg.computed)) state.lastpipe = true;
         // 只有 `-s` 才打开；`shopt -p / -q extdebug` 只是查（Codex 复审 #120）。
         if (texts.includes("extdebug") && /(?:^| )-\w*s/.test(flags))
           note("opaque");

@@ -1984,3 +1984,46 @@ test("nested substitutions in quotes inside $( ), and lastpipe queries", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第三十三轮）：`$( )` 里不带引号的 `${…}` 整段跳过；子 shell、管道里开的 lastpipe 留不到共用 shell。
+ */
+test("unquoted parameter expansions inside $( ), and lastpipe set in a subshell", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    `echo "$(echo ${D}v//)/}; echo "a; eval nothing")"`,
+    "(shopt -s lastpipe); echo x | read PS1",
+    "echo | shopt -s lastpipe; echo x | read PS1",
+    "echo x | read PS1; shopt -s lastpipe",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo "$(echo ${D}v//)/})"; eval y`,
+    "shopt -s lastpipe; echo x | read PS1",
+    "{ shopt -s lastpipe; }; echo x | read PS1",
+    "while :; do echo x | read PS1; shopt -s lastpipe; done",
+    "f() { shopt -s lastpipe; }; echo x | read PS1",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 子 shell 里开的不留下：下一次的管道照旧在子 shell 里。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("(shopt -s lastpipe)", 0),
+        ran("echo x | read PS1", 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+});
