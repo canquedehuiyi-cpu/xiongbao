@@ -230,3 +230,86 @@ test("a run of the named command with extra arguments is named in the bounce but
     missingTestRunReason(requiredTestRunsMissing(["go test"], [ran("ls", 0)])),
   ).not.toContain("卡上跑过的是");
 });
+
+/*
+ * 审查 F01 跟进（Codex P1）：必需项点名的是带参数或带脚本名的调用（`bun test tests/a.test.ts`、`npm run test:e2e`），
+ * 要比对的就是这整条调用：原样跑通的那次算数，别的脚本、别的参数、光跑前缀命令都不算，挡回时念出整条调用。
+ * 光写 `bun test` 的必需项照旧只认整段 `bun test`，跑单个文件不算（见上面 narrower 那条）。
+ */
+test("an item naming a test invocation with arguments or a script name is matched on that whole invocation", () => {
+  for (const [item, command] of [
+    ["bun test tests/a.test.ts", "bun test tests/a.test.ts"],
+    ["npm run test:e2e", "npm run test:e2e"],
+    ["pnpm run test:unit-fast 全部通过", "pnpm run test:unit-fast"],
+    ["yarn test:e2e", "yarn test:e2e"],
+    ["pytest -k foo 用例全部通过", "pytest -k foo"],
+    ["go test ./...", "go test ./..."],
+  ] as const) {
+    // 原样跑通：对上。
+    expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
+    expect(
+      requiredTestRunsMissing([item], [ran(`cd app && ${command}`, 0)]),
+    ).toEqual([]);
+    // 没跑：挡回念出整条调用。
+    const missing = requiredTestRunsMissing([item], []);
+    expect(missing).toEqual([{ item, command, why: "not_run" }]);
+    expect(missingTestRunReason(missing)).toContain(
+      `没找到跑过 ${command} 的记录`,
+    );
+  }
+  // 跑的是别的脚本、只跑前缀命令：都不算。
+  for (const [item, other] of [
+    ["npm run test:e2e", "npm run lint"],
+    ["npm run test:e2e", "npm test"],
+    ["npm run test:e2e", "npm run test"],
+    ["npm run test:e2e", "npm run test:e2e-smoke"],
+    ["bun test tests/a.test.ts", "bun test"],
+    ["bun test tests/a.test.ts", "bun test tests/b.test.ts"],
+  ] as const)
+    expect(requiredTestRunsMissing([item], [ran(other, 0)])).toMatchObject([
+      { why: "not_run" },
+    ]);
+  // 项名里命令后面的冒号、破折号、英文状态词、句末句点不是调用的一部分。
+  for (const [item, command] of [
+    ["bun test: 全部通过", "bun test"],
+    ["bun test - all green", "bun test"],
+    ["bun test passes", "bun test"],
+    ["pytest -q: 通过", "pytest -q"],
+    ["Run bun test tests/a.test.ts.", "bun test tests/a.test.ts"],
+    ["`npm run test:e2e` 通过", "npm run test:e2e"],
+  ] as const)
+    expect(requiredTestRunsMissing([item], [])).toEqual([
+      { item, command, why: "not_run" },
+    ]);
+  // 原样跑了但没过：照旧是失败。
+  expect(
+    requiredTestRunsMissing(["npm run test:e2e"], [ran("npm run test:e2e", 1)]),
+  ).toMatchObject([{ why: "failed", command: "npm run test:e2e" }]);
+});
+
+/*
+ * 审查 F01 跟进（Codex P2）：shell 注释里的东西没执行。`#` 只在一个词开头（行首、空白或 ; & | ( ) < > 之后）、
+ * 引号外才起注释，注释到行尾；`a#b`、`$#`、引号里的 `#` 都不是注释。
+ */
+test("a test command inside a shell comment does not count as running it", () => {
+  for (const command of [
+    "echo done # ; bun test",
+    "echo done #; bun test",
+    "echo done;# bun test",
+    "#bun test",
+  ])
+    expect(
+      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
+  for (const command of [
+    "bun test # quick",
+    'echo "a # b" ; bun test',
+    "echo a#b && bun test",
+    "echo $# && bun test",
+    "# note\nbun test",
+    "echo done # ; rm -rf x\nbun test",
+  ])
+    expect(requiredTestRunsMissing(["bun test"], [ran(command, 0)])).toEqual(
+      [],
+    );
+});

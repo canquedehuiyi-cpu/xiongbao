@@ -541,12 +541,45 @@ function testEvidenceFor(required: string): (segment: string) => boolean {
   };
 }
 
-/** 「bun run test」和「bun test」算同一个命令；比对前去掉多余空白、转小写。 */
+/**
+ * 「bun run test」和「bun test」算同一个命令；比对前去掉多余空白、转小写。只合并整词 test：
+ * `npm run test:e2e` 是另一个脚本，不能变成 `npm test:e2e`。
+ */
 const sameTestCommand = (text: string) =>
   text
     .toLowerCase()
     .replace(/\s+/g, " ")
-    .replace(/\b(bun|npm|pnpm|yarn) run test\b/g, "$1 test");
+    .replace(/\b(bun|npm|pnpm|yarn) run test(?=\s|$)/g, "$1 test");
+
+/** 点名的调用里跟在命令后面的一个参数：路径、选项、glob 之类，不含汉字和中文标点。 */
+const ARGUMENT = /^[ \t]+([\w./:=@+%*~-]+)/;
+
+/**
+ * 必需项点名要跑的整条调用：命令连同紧跟的脚本名（`npm run test:e2e`）和参数（`bun test tests/a.test.ts`、
+ * `pytest -k foo`），运行记录要原样对上这一整条（审查 F01 跟进）。参数到汉字、中文标点为止；结尾的纯英文单词
+ * （「bun test passes」）和单独的破折号不当参数，除非紧跟在选项后面（`-k foo`）。
+ */
+function requiredInvocations(item: string): string[] {
+  return [...item.matchAll(new RegExp(TEST_COMMAND.source, "gi"))].map(
+    (match) => {
+      let rest = item.slice((match.index ?? 0) + match[0].length);
+      const script = /^[:-][\w:.-]*\w/.exec(rest)?.[0] ?? "";
+      rest = rest.slice(script.length);
+      const args: string[] = [];
+      for (let arg = ARGUMENT.exec(rest); arg; arg = ARGUMENT.exec(rest)) {
+        args.push((arg[1] ?? "").replace(/(?<!\.)[.:]$/, ""));
+        rest = rest.slice(arg[0].length);
+      }
+      while (
+        /^-*$/.test(args.at(-1) ?? "x") ||
+        (/^\w+$/.test(args.at(-1) ?? "") &&
+          !/^--?[^-=][^=]*$/.test(args.at(-2) ?? ""))
+      )
+        args.pop();
+      return [sameTestCommand(`${match[0]}${script}`), ...args].join(" ");
+    },
+  );
+}
 
 /** 一个点了名的测试命令，这张卡里没跑过，或最后一次没通过。 */
 export type MissingTestRun = {
@@ -563,7 +596,7 @@ export type MissingTestRun = {
 };
 
 /**
- * 按 shell 的分隔符（&&、||、;、|、换行）把一条命令切成段，引号里的不切。`seps[i]` 是第 i 段和第 i+1 段
+ * 按 shell 的分隔符（&&、||、;、|、换行）把一条命令切成段，引号里的不切，注释（词首的 # 到行尾）丢掉。`seps[i]` 是第 i 段和第 i+1 段
  * 之间的分隔符；结尾的空段（「bun test;」）连同它前面的分隔符丢掉。
  */
 function shellSegments(command: string): {
@@ -596,6 +629,11 @@ function shellSegments(command: string): {
       current += char;
       continue;
     }
+    // 词首（行首、空白或 ; & | ( ) < > 之后）的 # 起注释，注释到行尾不执行：`echo done # ; bun test` 只跑了 echo。
+    if (char === "#" && /^$|[\s;&|()<>]/.test(command[index - 1] ?? "")) {
+      while (index + 1 < command.length && command[index + 1] !== "\n") index++;
+      continue;
+    }
     const pair = command.slice(index, index + 2);
     if (pair === "&&" || pair === "||") {
       cut(pair);
@@ -625,8 +663,9 @@ const segmentCommand = (segment: string) =>
 
 /**
  * 一次运行对点名的命令说明了什么：没跑它（undefined）、通过、失败、经审批执行而结果待核（pending），
- * 或者跑了但退出码归不到它头上（uncounted）。只有一段整段等于点名的命令才算跑了它：`echo bun test`、
- * `bun test tests/a.test.ts`、`bun run test:e2e`、`pnpm test`（对 npm test）都不是（审查 F01）。
+ * 或者跑了但退出码归不到它头上（uncounted）。只有一段整段等于点名的调用才算跑了它：`echo bun test`、
+ * `bun test tests/a.test.ts`、`bun run test:e2e`、`pnpm test`（对 npm test）都不是（审查 F01）；点名的是
+ * `bun test tests/a.test.ts` 时整段就得是它。
  * 退出码只在能归因到测试那段时才用：有 | 或 ||、或测试段后面还有 ; 接的命令，不算数；全是 && 时 0 就是通过；
  * 测试段是最后一段（前面只有 && 或 ;）时非 0 就是失败。
  */
@@ -635,7 +674,7 @@ function testRunOutcome(
   command: string,
 ): "passed" | "failed" | "pending" | "uncounted" | undefined {
   const { segments, seps } = shellSegments(run.command);
-  const at = segments.map(segmentCommand).lastIndexOf(command);
+  const at = segments.map(segmentCommand).lastIndexOf(command.toLowerCase());
   if (at < 0) return undefined;
   if (seps.some((sep) => sep === "|" || sep === "||")) return "uncounted";
   if (seps.slice(at).includes(";")) return "uncounted";
@@ -657,9 +696,7 @@ export function requiredTestRunsMissing(
   const missing: MissingTestRun[] = [];
   for (const item of required) {
     if (!isStrictTestKind(item)) continue;
-    for (const command of new Set(
-      namedTestCommands(item).map(sameTestCommand),
-    )) {
+    for (const command of new Set(requiredInvocations(item))) {
       let last: { run: CardCommandRun; outcome: string } | undefined;
       let ignored: string | undefined;
       let similar: string | undefined;
@@ -693,7 +730,7 @@ export function requiredTestRunsMissing(
 /** 这次运行里有一段是点名的命令再加参数（`pytest -q` 对 `pytest`）：不算跑过，只拿来在挡回时提示。 */
 function ranWithArguments(run: CardCommandRun, command: string): boolean {
   return shellSegments(run.command).segments.some((segment) =>
-    segmentCommand(segment).startsWith(`${command} `),
+    segmentCommand(segment).startsWith(`${command.toLowerCase()} `),
   );
 }
 
