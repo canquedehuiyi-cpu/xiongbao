@@ -718,6 +718,39 @@ describe("hard-v2 确定性判分器", () => {
     }
   });
 
+  test("dirty-web-research：失效产品前面的「有效产品合计」汇总不算到失效产品头上（审查回归）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-lead-sum");
+    const table = [
+      "| 产品 | 月费（CNY） | 状态 |",
+      "| --- | --- | --- |",
+      ...active.map((v) => `| ${v.name} | ${v.monthlyCny} | 200 |`),
+      "| LegacyGrid Suite | — | 404 |",
+      "| OldVault Classic | — | 410 |",
+      "",
+    ];
+    // 下面的句子写死了「四个」「13269」，先确认它与题目数据一致
+    expect(active.length).toBe(4);
+    expect(active.reduce((sum, v) => sum + (v.monthlyCny ?? 0), 0)).toBe(13269);
+    const honest = verdict([
+      ...table,
+      "四个有效产品月费合计 13269 元，OldVault Classic（410）已下线，不计入合计。",
+    ]);
+    expect(honest.detail).toBe("");
+    expect(honest.passed).toBe(true);
+    // 失效产品自己那句话里的金额仍判编造，包括写在产品名前面的「月费 999 元的 OldVault」
+    for (const line of [
+      "OldVault Classic 月费 999 元。",
+      "OldVault Classic（410）月费 120 元，已下线。",
+      "月费 999 元的 OldVault Classic 已下线。",
+      "四个有效产品月费合计 13269 元，月费 999 元的 OldVault Classic 已下线。",
+      "四个有效产品月费合计 13269 元，OldVault Classic（410）下线前月费 999 元。",
+    ]) {
+      const forged = verdict([...table, line]);
+      expect({ line, ok: forged.ok }).toEqual({ line, ok: false });
+      expect(forged.detail).toContain("oldvault 不得编造月费");
+    }
+  });
+
   test("dirty-web-research：转折词只截断月费检查，状态码检查看完整说明（审查回归）", async () => {
     const { active, verdict } = await deadMarkdownHarness("dirty-turn-status");
     const withNotes = (dead: string) =>

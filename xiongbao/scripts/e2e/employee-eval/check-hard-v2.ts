@@ -759,6 +759,18 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
     const idx = masked.search(TURN_TO_OTHERS);
     return idx === -1 ? text : text.slice(0, from + idx);
   };
+  // 产品名前面先说了别的产品或汇总（「四个有效产品月费合计 13269 元，OldVault Classic 已下线」），
+  // 从转折之后的最后一个逗号起算，没有逗号就从产品名起算；
+  // 前面没有转折时保留整句，「月费 999 元的 OldVault Classic」仍判编造。
+  const startAfterLeadingTurn = (text: string, nameStart: number) => {
+    const masked = text
+      .slice(0, nameStart)
+      .replace(COMPARE_WITH_OTHERS, (m) => "\u3000".repeat(m.length));
+    const turn = masked.search(TURN_TO_OTHERS);
+    if (turn === -1) return text;
+    const comma = Math.max(masked.lastIndexOf("，"), masked.lastIndexOf(","));
+    return text.slice(comma > turn ? comma + 1 : nameStart);
+  };
   const segmentsFor = (
     chunks: readonly string[],
     slug: string,
@@ -771,7 +783,12 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
       if (!first) continue;
       const distinct = new Set(mentions.map((m) => m.slug));
       if (distinct.size === 1) {
-        out.push(stopAtOthers ? cutAtTurn(chunk, first.end) : chunk);
+        if (!stopAtOthers) {
+          out.push(chunk);
+          continue;
+        }
+        const own = startAfterLeadingTurn(chunk, first.start);
+        out.push(cutAtTurn(own, first.end - (chunk.length - own.length)));
         continue;
       }
       for (let i = 0; i < mentions.length; i += 1) {
