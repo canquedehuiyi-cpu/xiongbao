@@ -357,6 +357,7 @@ tests/harness-mark.test.tsx
 tests/heartbeat-settings.test.tsx
 tests/help-handback.test.tsx
 tests/history-loading.test.ts
+tests/home-attachments.test.tsx
 tests/home-fallback-routing.test.tsx
 tests/home-skill-commands.test.tsx
 tests/home-starters.test.tsx

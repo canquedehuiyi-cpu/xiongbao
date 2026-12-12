@@ -143,6 +143,22 @@ function uploadFailed(error: unknown): string {
 }
 
 /**
+ * 对话建好之前先画出来的那一条。带附件时附件还在上传，没有地方可指，所以只用一句话说明；对话打开后换成
+ * 真正的那一条，附件在里面。新对话页和首页的占位页（`/start/$startId`）都用它。
+ */
+export function firstMessagePreview(
+  text: string,
+  files: readonly File[],
+): string {
+  if (files.length === 0) return text;
+  const uploading =
+    files.length === 1
+      ? `正在上传附件：${files[0]?.name ?? ""}`
+      : `正在上传 ${files.length} 个附件`;
+  return text ? `${text}\n\n${uploading}` : uploading;
+}
+
+/**
  * Start a channel from a just-submitted first message, then navigate there.
  *
  * Ordering matters: create, seed the channel cache, stash the first message, then navigate. That
