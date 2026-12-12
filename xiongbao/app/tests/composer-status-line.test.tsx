@@ -16,6 +16,7 @@ import {
   createRoute,
   createRouter,
   RouterProvider,
+  useParams,
 } from "@tanstack/react-router";
 import {
   act,
@@ -634,6 +635,67 @@ describe("发送区状态行", () => {
     expect(await view.findByText("季度报表.xlsx")).toBeTruthy();
     // 回来了，返回点和存下的草稿都清掉。
     expect(takeReturnPoint()).toBeNull();
+  });
+
+  test("切到别的对话再回来，没发出的字和附件都在（交付前审计 F10）", async () => {
+    preloaded = [
+      {
+        id: "att-1",
+        type: "document",
+        filename: "季度报表.xlsx",
+        size: 1024,
+        status: "ready",
+        source: { type: "url", value: "/api/attachments/row-1/content" },
+        metadata: { attachmentId: "row-1" },
+      } as ReactCoreV2.Attachment,
+    ];
+    function Conversation() {
+      const { channelId } = useParams({ strict: false }) as {
+        channelId: string;
+      };
+      return (
+        <Composer
+          channelId={channelId}
+          compact
+          key={channelId}
+          onSubmit={() => undefined}
+        />
+      );
+    }
+    const { router, view } = drawRoutes(seededClient({}), Conversation);
+    await view.findByText("季度报表.xlsx");
+    typeInto(view.container, "按门店拆开");
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[contenteditable]")?.textContent,
+      ).toContain("按门店拆开"),
+    );
+    preloaded = [];
+    await act(async () => {
+      await router.navigate({ to: "/channel/c2" } as never);
+    });
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe("/channel/c2"),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[contenteditable]")?.textContent ?? "",
+      ).not.toContain("按门店拆开"),
+    );
+    expect(view.queryByText("季度报表.xlsx")).toBeNull();
+    // 没去连接，也不记返回点。
+    expect(peekReturnPoint()).toBeNull();
+
+    await act(async () => {
+      await router.navigate({ to: "/channel/c1" } as never);
+    });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[contenteditable]")?.textContent,
+      ).toContain("按门店拆开"),
+    );
+    expect(await view.findByText("季度报表.xlsx")).toBeTruthy();
+    clearStashedDraft("c2");
   });
 
   test("390 宽时状态行折行，不出横向滚动", async () => {

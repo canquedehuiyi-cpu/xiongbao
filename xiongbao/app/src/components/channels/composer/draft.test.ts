@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { Attachment } from "@copilotkit/react-core/v2";
 import { chip, type Segment, text } from "prompt-area/helpers";
 import {
@@ -281,5 +281,21 @@ describe("回到原来的对话", () => {
   test("只有附件也存", () => {
     stashDraft("c1", { segments: [], attachments: [attachment("ready")] });
     expect(readStashedDraft("c1")?.attachments).toHaveLength(1);
+  });
+
+  test("切换对话留下的草稿过了一小时还在，过了半天才丢；返回点一小时就过期", () => {
+    const start = Date.now();
+    const now = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      saveReturnPoint("c1");
+      stashDraft("c1", { segments: [text("写到一半")], attachments: [] });
+      now.mockReturnValue(start + 2 * 60 * 60 * 1000);
+      expect(peekReturnPoint()).toBeNull();
+      expect(readStashedDraft("c1")?.segments).toEqual([text("写到一半")]);
+      now.mockReturnValue(start + 13 * 60 * 60 * 1000);
+      expect(readStashedDraft("c1")).toBeNull();
+    } finally {
+      now.mockRestore();
+    }
   });
 });

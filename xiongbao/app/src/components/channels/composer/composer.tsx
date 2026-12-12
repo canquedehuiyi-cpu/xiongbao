@@ -839,7 +839,7 @@ export function Composer({
   }, [stagedFiles, onFilesChange]);
 
   /*
-   * 离开时存下草稿，只在离开前记了回到这段对话的返回点时（发送区状态行的「去连接」「申请管理员授权」）。读最新
+   * 离开这段对话时存下草稿：切到别的对话、去连接、去申请授权都算（交付前审计 F10）。读最新
    * 的字和附件要用 ref：卸载时的清理函数只看得到挂载那一刻的值。ref 在每次提交后的 effect 里更新；卸载时的清理
    * 在最后一次提交之后才跑，读到的就是屏幕上最后的样子。
    */
@@ -850,10 +850,7 @@ export function Composer({
   });
   useEffect(() => {
     if (!channelId) return;
-    return () => {
-      if (peekReturnPoint()?.channelId !== channelId) return;
-      stashDraft(channelId, latestDraft.current);
-    };
+    return () => stashDraft(channelId, latestDraft.current);
   }, [channelId]);
 
   /**
