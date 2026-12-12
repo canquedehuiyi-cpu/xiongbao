@@ -2125,3 +2125,30 @@ test("unquoted backticks inside $( )", () => {
     ),
   ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第三十七轮）：`$( )` 里 case 模式中扩展通配的括号（`@(a|b)`）是模式自己的。
+ */
+test("extended-glob parentheses inside case patterns in $( )", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran(
+          'echo "$(case x in @(a|b)|x) printf "%s" "a; eval nothing";; esac)"',
+          0,
+        ),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran('echo "$(case x in @(a|b)) printf a;; esac)"; eval y', 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

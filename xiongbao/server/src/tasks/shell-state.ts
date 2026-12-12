@@ -156,6 +156,7 @@ function skipParens(command: string, from: number): number {
   let caseHead = 0;
   let caseLevel = 0;
   let pattern = false;
+  let extglob = 0;
   const endWord = () => {
     if (!word && !wordQuoted) return;
     const keyword = wordQuoted ? "" : word;
@@ -260,7 +261,16 @@ function skipParens(command: string, from: number): number {
       atCommand = false;
     } else if ("();&|<>".includes(char)) {
       endWord();
-      if (pattern && (char === "(" || char === "|")) continue;
+      if (pattern && char === "(") {
+        // `@(a|b)` 这类扩展通配的括号是模式自己的（Codex 复审 #120）。
+        if ("@!?*+".includes(command[at - 1] ?? "")) extglob++;
+        continue;
+      }
+      if (pattern && char === "|") continue;
+      if (pattern && char === ")" && extglob > 0) {
+        extglob--;
+        continue;
+      }
       if (pattern && char === ")") {
         pattern = false;
         atCommand = true;
