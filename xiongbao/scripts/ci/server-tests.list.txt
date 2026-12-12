@@ -745,6 +745,7 @@ tests/remote-person-question.integration.test.ts
 tests/replica-coordinator.test.ts
 tests/request-actor.test.ts
 tests/request-trust.integration.test.ts
+tests/required-test-runs.test.ts
 tests/rerun-gate.test.ts
 tests/resource-projects.integration.test.ts
 tests/responsibilities-engine.test.ts

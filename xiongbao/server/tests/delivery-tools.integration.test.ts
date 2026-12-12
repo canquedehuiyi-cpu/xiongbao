@@ -10,6 +10,7 @@ import {
   type RunAgentParameters,
   type RunAgentResult,
 } from "@ag-ui/client";
+import { HEADLESS_WAITING_EVENT } from "@xiongbao/toolkit/headless-tools";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import { Observable, of } from "rxjs";
@@ -2763,6 +2764,152 @@ describe("deliver_task re-runs the checks it names (borrowed improvements PR 5)"
     checks: ["数过行数：100 行"],
     rerun: ["bun test tests/rows.test.ts"],
   };
+
+  /*
+   * 交付前审计 F01（2026-12-12）：「必需：bun test」要有这张卡里实际跑过、通过的那次运行；自查写得再像也不算。
+   */
+  const testedClaim = {
+    items: [{ kind: "note", ref: "改好了，测试都过了。" }],
+    checks: ["bun test：8 pass 0 fail"],
+    rerun: ["bun test"],
+  };
+
+  test("a required bun test with no run on the card is bounced, however the check reads", async () => {
+    const card = await acceptedCard("required-test-none", "必需：bun test");
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", []),
+      testedClaim,
+    );
+    expect(answer.bounced).toBe(true);
+    expect(String(answer.reason)).toContain("没找到跑过 bun test 的记录");
+    expect(answer.missing).toEqual(["bun test"]);
+    expect((await cardRow(card.tenantId, card.cardId))?.deliverableRef).toBe(
+      null,
+    );
+  });
+
+  test("a required bun test whose last run failed is bounced", async () => {
+    const card = await acceptedCard(
+      "required-test-failed",
+      "必需：bun test",
+      async (run) => {
+        for (const event of ranCommand("t1", "bun test", 1, "7 pass 1 fail"))
+          run.draw(event);
+      },
+    );
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", []),
+      testedClaim,
+    );
+    expect(answer.bounced).toBe(true);
+    // 新关卡自己的文案和 missing：原有复跑门的「（退出码 1）」挡回没有这两样（审查 F01 #8）。
+    expect(String(answer.reason)).toContain("必需的测试要有这张卡里的运行记录");
+    expect(String(answer.reason)).toContain(
+      "最后一次运行 `bun test` 退出码 1，没有通过",
+    );
+    expect(answer.missing).toEqual(["bun test"]);
+  });
+
+  /*
+   * 审查 F01 #0：接了管道、|| true 的那次运行看不出测试本身过没过，不算数；挡回时让员工单独再跑一次。
+   */
+  test("a required bun test whose only run is piped is bounced, told to run it alone", async () => {
+    const card = await acceptedCard(
+      "required-test-piped",
+      "必需：bun test",
+      async (run) => {
+        for (const event of ranCommand(
+          "t1",
+          "bun test 2>&1 | tail -20",
+          0,
+          "7 pass 1 fail",
+        ))
+          run.draw(event);
+      },
+    );
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", []),
+      testedClaim,
+    );
+    expect(answer.bounced).toBe(true);
+    expect(String(answer.reason)).toContain(
+      "直接单独运行 `bun test`，不要接管道或 || true",
+    );
+    expect(answer.missing).toEqual(["bun test"]);
+  });
+
+  /*
+   * 审查 F01 #1：经审批执行的那次，结果不在这一轮的事件里（退出码取不到）：和复跑门一样视为已运行、结果待核，不挡。
+   */
+  test("a required bun test that ran through an approval, its result not on the card, goes through", async () => {
+    const card = await acceptedCard(
+      "required-test-approved",
+      "必需：bun test",
+      async (run) => {
+        const [start, args, end] = ranCommand("t1", "bun test", 0, "");
+        for (const event of [start, args, end]) if (event) run.draw(event);
+        run.draw({
+          type: EventType.CUSTOM,
+          name: HEADLESS_WAITING_EVENT,
+          value: {
+            kind: "approval",
+            approvalId: "ap1",
+            continuation: { toolCallId: "t1" },
+          },
+        } as unknown as BaseEvent);
+      },
+    );
+    const ran: string[] = [];
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", ran),
+      testedClaim,
+    );
+    expect(answer.delivered).toBe(true);
+    expect(ran).toEqual([]);
+  });
+
+  test("a required bun test that ran and passed on the card goes through", async () => {
+    const card = await acceptedCard(
+      "required-test-passed",
+      "必需：bun test",
+      async (run) => {
+        for (const event of ranCommand("t1", "bun test", 0, "8 pass"))
+          run.draw(event);
+      },
+    );
+    const answer = await handIn(
+      card,
+      rerunTools(card, "8 pass", []),
+      testedClaim,
+    );
+    expect(answer.delivered).toBe(true);
+  });
+
+  test("the audit's text-only claims are all bounced: failed, not run, another command", async () => {
+    for (const [label, check] of [
+      ["failed", "bun test 失败，1 fail"],
+      ["notrun", "bun test 未运行"],
+      ["npm", "npm test 8 pass 0 fail"],
+    ] as const) {
+      const card = await acceptedCard(
+        `required-text-${label}`,
+        "必需：bun test",
+      );
+      const answer = await handIn(card, rerunTools(card, "8 pass", []), {
+        items: [{ kind: "note", ref: "改好了。" }],
+        checks: [check],
+        rerun: ["bun test"],
+      });
+      expect({ label, bounced: answer.bounced }).toEqual({
+        label,
+        bounced: true,
+      });
+    }
+  });
 
   test("a re-run that does not match is bounced twice; the third hand-in goes through, marked 复核不一致", async () => {
     const card = await acceptedCard(
