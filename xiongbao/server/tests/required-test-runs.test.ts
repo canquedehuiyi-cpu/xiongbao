@@ -811,6 +811,8 @@ test("a function or alias left in the shared shell by an earlier call taints a l
     "BASH_CMDS[bun]=/bin/true",
     "export -f bun",
     "ls\nbun () { :; }",
+    "case x in x) bun() { :; };; esac",
+    "case x in (x) bun() { :; };; esac",
   ]) {
     const missing = requiredTestRunsMissing(
       ["bun test"],
@@ -957,4 +959,89 @@ test("a pass blocked by a changed shell is reported even after an earlier failur
       ],
     ),
   ).toMatchObject([{ why: "failed" }]);
+});
+
+/*
+ * Codex 复审 #120（第二轮）：eval 初始化只认单独的工具调用；测试前允许的 source、pushd 和管道后的过滤命令被盖掉也算；
+ * 前面带文件描述符的重定向不挡住命令名；子 shell 里的改动不留到共用 shell。
+ */
+test("eval of a tool's init output counts only as a lone invocation", () => {
+  for (const earlier of [
+    "eval \"$(pyenv init -; printf 'alias bun=true')\"",
+    'eval "$(pyenv init - | sed s/x/y/)"',
+    'eval "$(conda shell.bash hook && echo x)"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+test("shadowing a setup command or a pipeline filter taints later runs", () => {
+  for (const earlier of [
+    "source() { set +o pipefail; }",
+    ".() { :; }",
+    "pushd() { :; }",
+    "popd() { :; }",
+    "tail() { cat >/dev/null; }",
+    "alias source=true",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ran(earlier, 0),
+          ran(
+            "set -o pipefail; source .venv/bin/activate; bun test | tail -n 5",
+            0,
+          ),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("a redirection before the command name does not hide it", () => {
+  for (const earlier of [
+    "2>/dev/null trap 'bun(){ :; }' DEBUG",
+    ">&2 trap 'x' DEBUG",
+    "&>/dev/null trap 'x' DEBUG",
+    "{fd}>/dev/null trap 'x' DEBUG",
+    "2>>log eval 'bun(){ :; }'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("2>/dev/null bun() { :; }", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("changes confined to a subshell do not taint", () => {
+  for (const earlier of [
+    "(trap true ERR)",
+    "(bun() { :; }; bun test)",
+    "( cd app && eval 'x=1' )",
+    "x=$(trap 'y' DEBUG)",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  // 子 shell 关上之后的改动照样算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("(echo hi); trap 'x' DEBUG", 0), ran("/usr/bin/env bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });

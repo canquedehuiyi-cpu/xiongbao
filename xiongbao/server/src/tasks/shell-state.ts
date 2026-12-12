@@ -15,13 +15,19 @@
  */
 export type ShellStateChange = "lookup" | "opaque";
 
-/** 测试那段会用到的名字：工具、包装命令、白名单里测试前允许的命令。给它们定义函数或别名就改了测试那段的含义。 */
+/**
+ * 测试那段会用到的名字：工具、包装命令、白名单里测试前允许的命令（evidence-gate.ts 的 setupRead：cd、pushd、popd、
+ * export、set、source、.）和管道后面允许接的（filterOk）。给它们定义函数或别名就改了测试那段的含义（Codex 复审 #120）。
+ */
 const TEST_PATH_NAME =
-  /^(?:bun|bunx|npm|npx|pnpm|yarn|pytest|python\d*(?:\.\d+)?|go|cargo|jest|vitest|mocha|node|uv|poetry|env|timeout|cd|export|set|command|builtin|exec|command_not_found_handle)$/;
+  /^(?:bun|bunx|npm|npx|pnpm|yarn|pytest|python\d*(?:\.\d+)?|go|cargo|jest|vitest|mocha|node|uv|poetry|env|timeout|cd|pushd|popd|export|set|source|\.|tail|head|tee|cat|grep|less|command|builtin|exec|command_not_found_handle)$/;
 
-/** `eval "$(pyenv init -)"` 这类：工具自己吐出来的初始化脚本。 */
+/**
+ * `eval "$(pyenv init -)"` 这类：工具自己吐出来的初始化脚本。替换里只能是这个工具加几个普通参数，不能再接 `;`、管道
+ * 或别的命令（`$(pyenv init -; printf 'alias bun=true')` 不算，Codex 复审 #120）。
+ */
 const EVAL_INIT =
-  /^\$\((?:pyenv|conda|direnv|rbenv|nodenv|goenv|jenv|fnm|mise|rtx|brew|ssh-agent|starship|zoxide|pdm|poetry)\b[^()]*\)$/;
+  /^\$\((?:pyenv|conda|direnv|rbenv|nodenv|goenv|jenv|fnm|mise|rtx|brew|ssh-agent|starship|zoxide|pdm|poetry)(?: [\w./=-]+)*\)$/;
 
 type Word = {
   /** 去掉引号和反斜杠之后的字。 */
@@ -142,6 +148,23 @@ function tokenize(command: string): Token[] {
     } else if (char === "$") {
       add(char, { computed: true });
       at++;
+    } else if (
+      (char === "<" || char === ">") &&
+      word &&
+      !word.quoted &&
+      !word.computed &&
+      /^(?:\d+|\{[A-Za-z_]\w*\})$/.test(word.text)
+    ) {
+      // `2>/dev/null trap …`、`{fd}>file`：前面的数字是重定向的一部分，不是命令名（Codex 复审 #120）。
+      word = undefined;
+    } else if (
+      (char === "&" && (command[at + 1] === ">" || command[at + 1] === "<")) ||
+      /^(?:<>|<&|>&|>>|>\|)$/.test(two)
+    ) {
+      // `&>`、`&>>`、`>&2`、`<&0`、`>>`、`>|`、`<>`：都是一个重定向，后面跟它的目标。
+      end();
+      at += char === "&" && command[at + 2] === ">" ? 3 : 2;
+      tokens.push({ op: ">" });
     } else if (command.startsWith("<<<", at)) {
       end();
       tokens.push({ op: "<<<" });
@@ -209,8 +232,11 @@ export function shellStateChange(
 ): ShellStateChange | undefined {
   const tokens = tokenize(command);
   let worst: ShellStateChange | undefined;
+  // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算（Codex 复审 #120）。按括号配对数层数；
+  // 多出来的 `)`（case 的模式）不让层数变负。
+  let subshell = 0;
   const note = (kind: ShellStateChange) => {
-    if (worst !== "opaque") worst = kind;
+    if (subshell === 0 && worst !== "opaque") worst = kind;
   };
   let at = 0;
   let atCommand = true;
@@ -219,7 +245,10 @@ export function shellStateChange(
     const token = tokens[at] as Token;
     if ("op" in token) {
       redirectTarget = ["<", ">", "<<", "<<<"].includes(token.op);
-      if (!redirectTarget) atCommand = token.op !== ")";
+      if (token.op === "(") subshell++;
+      if (token.op === ")") subshell = Math.max(0, subshell - 1);
+      // 每个操作符之后都当命令位置看：`case x in x) bun() { :; };; esac` 里 `)` 后面就是命令。多看了不会漏。
+      if (!redirectTarget) atCommand = true;
       at++;
       continue;
     }
