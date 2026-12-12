@@ -1737,3 +1737,30 @@ test("parameter expansions stay one word and split command query options", () =>
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十四轮）：`$( )` 里 heredoc 正文的括号不算替换的结尾。
+ */
+test("heredoc bodies inside command substitutions", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("printf '%s\\n' \"$(cat <<'EOF'\n)\"; eval nothing\nEOF\n)\"", 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  for (const earlier of [
+    "x=$(cat <<EOF\nhi\nEOF\n); eval y",
+    "echo $((1<<2)); eval x",
+    "echo $(cat <<<x); eval z",
+    'echo "$(cat <<E\n)\nE\n)"\neval w',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

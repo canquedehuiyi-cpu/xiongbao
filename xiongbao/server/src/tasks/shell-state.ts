@@ -116,6 +116,9 @@ function skipParens(command: string, from: number): number {
     word = "";
     wordQuoted = false;
   };
+  // `$((…))` 是算术，里面的 `<<` 是移位。
+  const arithmetic = command[from] === "(";
+  const heredocs: { delimiter: string; tabs: boolean }[] = [];
   for (let at = from; at < command.length; at++) {
     const char = command[at] ?? "";
     if (quote) {
@@ -132,6 +135,47 @@ function skipParens(command: string, from: number): number {
     } else if (/\s/.test(char)) {
       endWord();
       if (char === "\n" && caseHead !== 2) atCommand = true;
+      // heredoc 的正文从下一行起，到只有结束词的那一行为止：里面的括号不算（Codex 复审 #120）。
+      if (char === "\n")
+        for (const { delimiter, tabs } of heredocs.splice(0)) {
+          let line = at + 1;
+          for (;;) {
+            const lineEnd = command.indexOf("\n", line);
+            const text = command.slice(line, lineEnd < 0 ? undefined : lineEnd);
+            if (lineEnd < 0) return command.length;
+            line = lineEnd + 1;
+            if ((tabs ? text.replace(/^\t+/, "") : text) === delimiter) break;
+          }
+          at = line - 1;
+        }
+    } else if (
+      char === "<" &&
+      command[at + 1] === "<" &&
+      command[at + 2] !== "<" &&
+      !arithmetic
+    ) {
+      endWord();
+      const tabs = command[at + 2] === "-";
+      let end = at + (tabs ? 3 : 2);
+      while (command[end] === " " || command[end] === "\t") end++;
+      let delimiter = "";
+      while (end < command.length && !/[\s<>;&|()]/.test(command[end] ?? "")) {
+        const letter = command[end] ?? "";
+        if (letter === "\\") {
+          delimiter += command[end + 1] ?? "";
+          end += 2;
+        } else if (letter === "'" || letter === '"') {
+          const close = command.indexOf(letter, end + 1);
+          delimiter += command.slice(end + 1, close < 0 ? undefined : close);
+          end = close < 0 ? command.length : close + 1;
+        } else {
+          delimiter += letter;
+          end++;
+        }
+      }
+      if (delimiter) heredocs.push({ delimiter, tabs });
+      at = end - 1;
+      atCommand = false;
     } else if ("();&|<>".includes(char)) {
       endWord();
       if (pattern && (char === "(" || char === "|")) continue;
