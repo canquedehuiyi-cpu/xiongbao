@@ -1,0 +1,124 @@
+name: 交付证据和重复读取边界线上复验
+
+on:
+  push:
+    branches:
+      - codex/delivery-reading-boundary-recheck-20261212
+
+permissions:
+  contents: read
+
+jobs:
+  office-evidence:
+    name: PR 103 Office inspection result on the exact merge tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aeda262d0fd71558988214a757da03dec97b05cb
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Install frozen dependencies
+        working-directory: xiongbao
+        run: bun install --frozen-lockfile
+      - name: Run the accepted-workbook evidence boundary
+        working-directory: xiongbao
+        run: |
+          test "$(git rev-parse HEAD)" = "aeda262d0fd71558988214a757da03dec97b05cb"
+          cat >> server/tests/file-evidence.test.ts <<'TS'
+
+          test("an accepted workbook that exceeded the inspection budget is recorded as unverified", async () => {
+              // 约 12 万行的真实报表，sheet1.xml 解压后 30 多 MB：一张大表不是压缩炸弹。
+              const rows = Array.from(
+                { length: 1_200 },
+                (_, i) =>
+                  `<row r="${i + 1}"><c r="A${i + 1}" t="inlineStr"><is><t>${"x".repeat(9_000)}</t></is></c></row>`,
+              ).join("");
+              const big = buildZip({
+                "[Content_Types].xml": CONTENT_TYPES,
+                "xl/workbook.xml":
+                  '<?xml version="1.0"?><workbook><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>',
+                "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData>${rows}</sheetData></worksheet>`,
+              });
+            const path = "big-report.xlsx";
+            expect(big.byteLength).toBeLessThan(MAX_STRUCTURED_FILE_BYTES);
+            const receipt = await verifyWorkspaceFiles({
+              ...base,
+              paths: [path],
+              probe: async () => ({ kind: "file", bytes: big.byteLength }),
+              reader: async () => big,
+            });
+            console.log("OFFICE_BUDGET_OBSERVED", JSON.stringify({
+              bytes: big.byteLength, failures: receipt.failures.length, unverified: receipt.unverified,
+            }));
+            expect(receipt).toEqual({ failures: [], unverified: [path] });
+          });
+          TS
+          bun test server/tests/file-evidence.test.ts
+
+  separate-read-notices:
+    name: PR 104 two notices on the exact merge tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b0cbf9820ff8022fdf0e9e3472728c00de644af6
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Install frozen dependencies
+        working-directory: xiongbao
+        run: bun install --frozen-lockfile
+      - name: Run the parallel-file receipt
+        working-directory: xiongbao
+        run: |
+          test "$(git rev-parse HEAD)" = "b0cbf9820ff8022fdf0e9e3472728c00de644af6"
+          cat > toolkit/tests/antigravity-parallel-read-audit.test.ts <<'TS'
+          import { expect, test } from 'bun:test';
+          import { repeatedRead, type SeenCommand } from '../src/runtime/repeated-checks';
+
+          type Prompt = Parameters<typeof repeatedRead>[0];
+
+          function round(roundIndex: number, paths: string[]): Prompt {
+            const calls = paths.map((path, index) => ({
+              type: 'tool-call' as const,
+              toolCallId: String(roundIndex) + '-' + String(index),
+              toolName: 'computer_read_file',
+              input: { path, offset: roundIndex, limit: 10 },
+            }));
+            const results = calls.map(({ toolCallId, toolName }) => ({
+              type: 'tool-result' as const,
+              toolCallId,
+              toolName,
+              output: { type: 'json' as const, value: { ok: true, content: 'sample row' } },
+            }));
+            return [
+              { role: 'assistant', content: calls },
+              { role: 'tool', content: results },
+            ];
+          }
+
+          test('a second file remains eligible when the first gets the only notice', () => {
+            const prompt = Array.from({ length: 5 }, (_, index) =>
+              round(index, ['sales.csv', 'returns.csv']),
+            ).flat() as Prompt;
+            const seen = new Map<string, SeenCommand>();
+            const first = repeatedRead(prompt, { before: 0, step: 6, lastStep: 20, seen });
+            const next = repeatedRead(
+              [...prompt, ...round(5, ['returns.csv'])],
+              { before: 0, step: 7, lastStep: 20, seen },
+            );
+            console.log('PARALLEL_READ_OBSERVED', JSON.stringify({
+              first: first ?? null,
+              next: next ?? null,
+            }));
+            expect(first ?? '').toContain('sales.csv');
+            expect(next ?? '').toContain('returns.csv');
+          });
+          TS
+          bun test toolkit/tests/antigravity-parallel-read-audit.test.ts
