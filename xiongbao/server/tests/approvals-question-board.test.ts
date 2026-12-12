@@ -358,6 +358,28 @@ test("an answer given in the conversation closes the card the question parked, n
   expect(card?.pendingApprovalId).toBeNull();
 });
 
+test("an answer given in the conversation sends a followed card back to its Bot, not stuck waiting (审计 F04)", async () => {
+  const { taskId, runRef, key } = await askingRun("followed-in-conversation");
+  await runAsTenant(
+    owner,
+    async () =>
+      await database
+        .update(tasks)
+        .set({ tracked: true })
+        .where(eq(tasks.id, taskId)),
+  );
+  await board.needsAction({ tenantId: owner, runRef, approvalId: key });
+  expect((await ownerCard(taskId))?.status).toBe("needs_action");
+  const outcome = await runAsTenant(owner, () =>
+    questions.respond(owner, key, "就合到 main", { inConversation: true }),
+  );
+  expect(outcome).toEqual({ id: key, continueHere: true });
+  const card = await ownerCard(taskId);
+  // A followed card is the person's to end: answered, it goes back to its Bot.
+  expect(card?.status).toBe("running");
+  expect(card?.pendingApprovalId).toBeNull();
+});
+
 test("an answer queued while the card is being parked still names the card (审计 F04)", async () => {
   const cardRef = `run-race-card-${suite}`;
   const askedBy = `run-race-asker-${suite}`;

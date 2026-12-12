@@ -298,22 +298,25 @@ export function createApprovalQuestions(
       // A board write never decides whether an answer was saved: it is logged, not thrown.
       if (board && claimedTenant) {
         /*
-         * Answered in the open conversation, the work goes on as that conversation's next turn, on its
-         * own card: nothing would ever close this one, so it goes to review now (审计 F04). Otherwise
-         * the card goes back to work and the answer's turn closes it.
+         * The card goes back to work and the answer's turn closes it. Answered in the open conversation,
+         * the work goes on as that conversation's next turn, on its own card: nothing would ever close
+         * this one, so an untracked card goes to review now (审计 F04). A followed card stays with its
+         * Bot: `finished` leaves it alone, and `resumed` has already sent it back to work.
          */
-        const moved =
-          "continueHere" in outcome
-            ? board.finished({
-                tenantId: claimedTenant,
-                runRef: questionCardRef(question),
-                onlyUnsettled: true,
-              })
-            : board.resumed({
-                tenantId: claimedTenant,
-                approvalId: id,
-                failed: false,
-              });
+        const moved = (async () => {
+          await board.resumed({
+            tenantId: claimedTenant,
+            approvalId: id,
+            failed: false,
+          });
+          if ("continueHere" in outcome) {
+            await board.finished({
+              tenantId: claimedTenant,
+              runRef: questionCardRef(question),
+              onlyUnsettled: true,
+            });
+          }
+        })();
         await moved.catch((error) =>
           console.error("task projection failed", error),
         );
