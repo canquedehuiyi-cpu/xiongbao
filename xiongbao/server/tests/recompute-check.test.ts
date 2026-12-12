@@ -301,5 +301,28 @@ describe("recompute", () => {
         ),
       ).toEqual({ result: "passed" });
     });
+    test("decimals 0 or 1 accepts the total rounded to that many places (Codex 复审 #121)", () => {
+      const fine = "省份,金额\n广东,1.26\n";
+      expect(
+        check(fine, "省份,金额,笔数\n广东,1,1\n", {
+          ...byProvince,
+          decimals: 0,
+        }),
+      ).toEqual({ result: "passed" });
+      expect(
+        check(fine, "省份,金额,笔数\n广东,1.3,1\n", {
+          ...byProvince,
+          decimals: 1,
+        }),
+      ).toEqual({ result: "passed" });
+      expect(
+        whyOf(
+          check(fine, "省份,金额,笔数\n广东,1.2,1\n", {
+            ...byProvince,
+            decimals: 1,
+          }),
+        ),
+      ).toContain("四舍五入是 1.3");
+    });
   });
 });

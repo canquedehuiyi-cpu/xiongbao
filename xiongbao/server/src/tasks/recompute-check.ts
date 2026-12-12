@@ -228,7 +228,11 @@ export function recompute(input: {
       if (scaled(handed, scale) === scaled(expected, scale)) return;
       // A total written to the cent (or finer) is read as rounded half-up from a source with more
       // decimals: 1.234 + 1.234 = 2.468 is 2.47. A whole number is not taken as rounding.
-      if (handed.scale >= 2 && handed.scale < expected.scale) {
+      // 口径写明了小数位（decimals），按那个位数四舍五入，0 位、1 位也算（Codex 复审 #121）。
+      if (
+        (handed.scale >= 2 || spec.decimals === handed.scale) &&
+        handed.scale < expected.scale
+      ) {
         const near = rounded(expected, handed.scale);
         if (handed.units === near) return;
         into.push(

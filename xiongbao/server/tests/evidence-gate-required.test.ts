@@ -424,4 +424,15 @@ test("a required 核算 needs a summary table to declare recompute (交付前审
     ),
   ).toBeUndefined();
   expect(recomputeNotDeclared(["bun test"], [table])).toBeUndefined();
+  // 只说对账、没提合计汇总：交的可能是逐笔差异清单，recompute 写不出口径（Codex 复审 #121）。
+  expect(
+    recomputeNotDeclared(
+      ["与银行流水对账，列出差异"],
+      [{ kind: "workspace_file", ref: "reports/差异清单.csv" }],
+    ),
+  ).toBeUndefined();
+  expect(recomputeNotDeclared(["重算各省汇总"], [table])).toEqual({
+    item: "重算各省汇总",
+    paths: ["reports/汇总.csv"],
+  });
 });
