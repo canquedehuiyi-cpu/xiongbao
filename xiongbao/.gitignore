@@ -30,6 +30,9 @@ THIRD-PARTY-NOTICES.md
 # TanStack Router scratch output
 app/.tanstack/
 
+# TypeScript incremental typecheck caches (T-16)
+**/*.tsbuildinfo
+
 # Helm subchart tarballs, fetched by `helm dependency build`. The lock beside them is NOT ignored:
 # it is what makes that fetch reproducible, and ignoring it meant every build resolved the dependency
 # afresh, so CI and a customer install could take different subchart versions with no diff to show it.

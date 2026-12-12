@@ -141,7 +141,7 @@
       "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
     },
     {
-      "file": "server/src/copilot.ts",
+      "file": "server/src/copilot-models.ts",
       "text": "PBCVYBGXVG_BCRANV_NCV",
       "category": "dependency",
       "reason": "依赖库运行时读取的环境变量开关"

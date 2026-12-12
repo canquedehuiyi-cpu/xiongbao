@@ -28,6 +28,7 @@
   // put `app/src` under this project wholesale — only what those two suites actually import.
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "tsBuildInfoFile": "./tsconfig.tests.tsbuildinfo",
     "jsx": "react-jsx",
     "baseUrl": ".",
     "paths": {
