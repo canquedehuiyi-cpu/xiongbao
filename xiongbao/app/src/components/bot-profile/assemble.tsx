@@ -186,13 +186,24 @@ type HeldSkill = {
   title: string;
   summary: string;
   instructions?: string;
+  /** The tools it declares (`PluginSkill.tools`); selection offers a Bot its granted ones of these. */
+  tools?: readonly string[];
 };
 
-/** Two skills that say exactly the same thing: same name, same sentence, same instructions. */
+/** A skill's declared tools as one comparable key: order and repeats do not matter. */
+const toolsKey = (skill: HeldSkill) =>
+  [...new Set(skill.tools ?? [])].sort().join("\n");
+
+/**
+ * Two skills that do exactly the same thing: same name, same sentence, same instructions, and the
+ * same tools declared. The declaration decides which granted tools a run is offered when the skill
+ * is chosen, so two copies that name different tools are different skills and both stay listed.
+ */
 const sameSkill = (a: HeldSkill, b: HeldSkill) =>
   a.title === b.title &&
   a.summary === b.summary &&
-  (a.instructions ?? "") === (b.instructions ?? "");
+  (a.instructions ?? "") === (b.instructions ?? "") &&
+  toolsKey(a) === toolsKey(b);
 
 /**
  * The skills that can be put on this coworker, with a box for each.

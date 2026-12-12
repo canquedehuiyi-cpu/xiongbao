@@ -74,6 +74,7 @@ const STAFFING_DESCRIPTION =
 function draw(
   zone: "skills" | "connectors",
   held: { skills?: string[]; tools?: { ref: string; toolName: string }[] },
+  catalogue: PluginSkill[] = CATALOGUE,
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
@@ -82,7 +83,7 @@ function draw(
   queryClient.setQueryData(pluginKeys.page(), {
     catalogue: [],
     servers: [],
-    skills: CATALOGUE,
+    skills: catalogue,
     botsMayCallBack: true,
     redirectUri: null,
     composioConfigured: false,
@@ -94,7 +95,7 @@ function draw(
       inputSchema: {},
     })),
     skills: (held.skills ?? []).map((slug) => {
-      const found = CATALOGUE.find((entry) => entry.slug === slug);
+      const found = catalogue.find((entry) => entry.slug === slug);
       return {
         slug,
         title: found?.title ?? slug,
@@ -151,6 +152,24 @@ test("逐字相同的目录技能只列一份，同名不同内容的写出各�
   expect(view.getByText("/senior-developer--fullstack-dev")).toBeDefined();
   // 不重名的照旧只写标题。
   expect(view.queryByText("/assign-work")).toBeNull();
+});
+
+test("文字相同但声明的工具不同的目录技能不合并：选中技能才会给员工哪些工具（Codex 复审）", async () => {
+  const withTools = (slug: string, tools: string[]): PluginSkill => ({
+    ...skill(slug, "mail-helper", "整理邮件。", "己"),
+    tools,
+  });
+  const view = draw("skills", {}, [
+    withTools("mail-helper--plain", []),
+    withTools("mail-helper--gmail", ["gmail/send", "drive/read"]),
+    // 同一组工具、顺序不同：仍是逐字副本，只列一份。
+    withTools("mail-helper--gmail-copy", ["drive/read", "gmail/send"]),
+  ]);
+  await view.findByText("目录技能");
+  expect(boxes(view)).toEqual([
+    "安装目录技能 mail-helper（/mail-helper--plain）",
+    "安装目录技能 mail-helper（/mail-helper--gmail）",
+  ]);
 });
 
 test("装在这位员工身上的副本照样列出，好让人取消勾选", async () => {
