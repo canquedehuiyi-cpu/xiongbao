@@ -115,6 +115,17 @@ describe("T-17 Ed25519 offline commercial license verification", () => {
     expect(grace.status).toBe("grace");
     expect(grace.valid).toBe(true);
 
+    // 宽限期内若超出席位上限，仍必须拒绝（不得借宽限期绕过席位上限）
+    const graceOverSeats = resolveLicenseState(
+      env,
+      51,
+      Date.parse("2027-01-04T00:00:00Z"),
+    );
+    expect(graceOverSeats.status).toBe("seat_limit_exceeded");
+    expect(graceOverSeats.valid).toBe(false);
+    expect(graceOverSeats.seats.exceeded).toBe(true);
+    expect(hasLicenseFeature(graceOverSeats, "scim_rbac")).toBe(false);
+
     const expired = resolveLicenseState(
       env,
       10,

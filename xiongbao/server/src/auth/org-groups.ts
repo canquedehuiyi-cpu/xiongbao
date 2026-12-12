@@ -1,5 +1,6 @@
-import { sql } from "drizzle-orm";
-import { channels, users } from "../db/schema";
+import { and, eq, sql } from "drizzle-orm";
+import type { Database } from "../db/client";
+import { channelMemberships, channels, userRoles, users } from "../db/schema";
 
 /**
  * 组织 / 部门群组权限归一化与频道准入判断（路线图 T-17）：
@@ -85,6 +86,54 @@ export function channelGroupAccessSql(actor: {
         and lower(btrim(ag.val)) = lower(btrim(ug.val))
     )
   )`;
+}
+
+/**
+ * 在广播频道实时事件（`CHANNEL_ACTIVITY_TOPIC`）时过滤接收成员：
+ * 仅向允许访问该频道的成员（开放频道、管理员，或 `users.groups` 与 `channels.allowed_groups`
+ * 存在大小写不敏感交集的成员）投递消息预览与摘要更新，防止被移出部门的成员经 WebSocket 旁路读取。
+ */
+export function channelMemberGroupAccessSql() {
+  return sql`(
+    cardinality(${channels.allowedGroups}) = 0
+    or exists (
+      select 1
+      from unnest(${channels.allowedGroups}) as ag(val)
+      where lower(btrim(ag.val)) in ('all', '*')
+    )
+    or exists (
+      select 1
+      from ${userRoles} as ur
+      where ur.user_id = ${channelMemberships.userId}
+        and ur.role = 'admin'
+    )
+    or exists (
+      select 1
+      from ${users} as u
+      cross join lateral unnest(${channels.allowedGroups}) as ag(val)
+      cross join lateral unnest(u.groups) as ug(val)
+      where u.id = ${channelMemberships.userId}
+        and lower(btrim(ag.val)) = lower(btrim(ug.val))
+    )
+  )`;
+}
+
+/** 查询指定频道中当前满足 `allowed_groups` 部门隔离约束的可投递成员 ID 列表。 */
+export async function allowedChannelMemberIds(
+  executor: Pick<Database, "select">,
+  channelId: string,
+): Promise<string[]> {
+  const rows = await executor
+    .select({ userId: channelMemberships.userId })
+    .from(channelMemberships)
+    .innerJoin(channels, eq(channels.id, channelMemberships.channelId))
+    .where(
+      and(
+        eq(channelMemberships.channelId, channelId),
+        channelMemberGroupAccessSql(),
+      ),
+    );
+  return rows.map((row) => row.userId);
 }
 
 /**

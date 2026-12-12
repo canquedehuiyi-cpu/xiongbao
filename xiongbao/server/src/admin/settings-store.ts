@@ -6,7 +6,18 @@
  * shape as the computer boundary in `computer/policy-store.ts`, and for the same reason: a switch
  * that applies on one replica out of N reads as working while it does not.
  */
-import { and, desc, eq, gt, gte, inArray, isNull, lt, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  gte,
+  inArray,
+  isNull,
+  lt,
+  notExists,
+  sql,
+} from "drizzle-orm";
 import { normalizeOrgGroups } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
@@ -17,6 +28,7 @@ import {
   modelTokenCalls,
   modelUsage,
   networkPolicies,
+  revokedAccess,
   scimGroups,
   userRoles,
   users,
@@ -479,11 +491,21 @@ export function createEnterpriseStore(database: Database) {
       return new Map(rows.map((row) => [row.id, row.email]));
     },
 
-    /** 活跃成员总数（用于商业授权席位统计，路线图 T-17）。 */
+    /** 活跃成员总数（剔除已通过 SCIM 停用或管理员封禁在 `revoked_access` 中的账号，路线图 T-17）。 */
     async activeUserCount(): Promise<number> {
       const [row] = await database
         .select({ total: sql<number>`count(*)::int` })
-        .from(users);
+        .from(users)
+        .where(
+          notExists(
+            database
+              .select({ one: sql`1` })
+              .from(revokedAccess)
+              .where(
+                sql`lower(btrim(${revokedAccess.email})) = lower(btrim(${users.email}))`,
+              ),
+          ),
+        );
       return Number(row?.total ?? 0);
     },
 
@@ -532,6 +554,7 @@ export function createEnterpriseStore(database: Database) {
      *
      * 因 `model_token_calls` 强制执行属主 RLS（`tenant_id = current_setting('app.tenant_id', true)`），
      * 按成员租户帧逐一聚合，既满足非特权 `xiongbao_app` 角色隔离约束，又同步产出不重复计数的全组织总计 `totals`。
+     * 部门桶键按大小写不敏感归一化（与 RBAC 判定语义保持一致），保留确定性展示标签。
      */
     async groupCostSummary(sinceDays: number): Promise<GroupCostSummary> {
       const since = new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000);
@@ -542,6 +565,7 @@ export function createEnterpriseStore(database: Database) {
       const buckets = new Map<
         string,
         {
+          label: string;
           members: Set<string>;
           calls: number;
           inputTokens: number;
@@ -598,9 +622,11 @@ export function createEnterpriseStore(database: Database) {
             ? normalizeOrgGroups(person.groups)
             : ["(ungrouped)"];
         for (const group of memberGroups) {
-          let bucket = buckets.get(group);
+          const key = group.toLowerCase();
+          let bucket = buckets.get(key);
           if (!bucket) {
             bucket = {
+              label: group,
               members: new Set<string>(),
               calls: 0,
               inputTokens: 0,
@@ -608,7 +634,9 @@ export function createEnterpriseStore(database: Database) {
               outputTokens: 0,
               totalTokens: 0,
             };
-            buckets.set(group, bucket);
+            buckets.set(key, bucket);
+          } else if (group < bucket.label) {
+            bucket.label = group;
           }
           bucket.members.add(person.id);
           bucket.calls += calls;
@@ -619,9 +647,9 @@ export function createEnterpriseStore(database: Database) {
         }
       }
 
-      const groups: GroupCostBucket[] = [...buckets.entries()]
-        .map(([group, entry]) => ({
-          group,
+      const groups: GroupCostBucket[] = [...buckets.values()]
+        .map((entry) => ({
+          group: entry.label,
           members: entry.members.size,
           calls: entry.calls,
           inputTokens: entry.inputTokens,

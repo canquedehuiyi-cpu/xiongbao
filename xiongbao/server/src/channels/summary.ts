@@ -16,6 +16,7 @@
  */
 import { readFiring } from "@xiongbao/shared/routine-firing";
 import { and, asc, eq, isNull, notExists, notInArray, sql } from "drizzle-orm";
+import { allowedChannelMemberIds } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   channelMemberships,
@@ -392,16 +393,13 @@ async function summariseOne(
         return remaining ? "written" : "nothing to name it with";
       }
 
-      const members = await transaction
-        .select({ userId: channelMemberships.userId })
-        .from(channelMemberships)
-        .where(eq(channelMemberships.channelId, channelId));
+      const memberIds = await allowedChannelMemberIds(transaction, channelId);
 
       // Announced inside the transaction, so it is delivered on commit and a write that rolls back
       // is never announced — the rule every other writer in this area follows.
       const event: ChannelActivityEvent = {
         channelId,
-        memberIds: members.map((member) => member.userId),
+        memberIds,
         lastMessage: null,
         lastMessageAt: null,
         lastMessageAgentId: null,

@@ -1,9 +1,17 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import postgres from "postgres";
 import { createEnterpriseStore } from "../src/admin/settings-store";
 import { createAgentProfileStore } from "../src/agents/profile-store";
-import { createChannelStore } from "../src/channels/routes";
+import {
+  CHANNEL_ACTIVITY_TOPIC,
+  type ChannelActivityEvent,
+} from "../src/channels/events";
+import {
+  ChannelNotFoundError,
+  createChannelStore,
+} from "../src/channels/routes";
 import { createDatabase } from "../src/db/client";
 import {
   agentProfiles,
@@ -13,6 +21,7 @@ import {
   channels,
   intelligenceChannelMappings,
   modelTokenCalls,
+  revokedAccess,
   threads,
   users,
 } from "../src/db/schema";
@@ -25,11 +34,14 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * 路线图 T-17 真实 PostgreSQL 集成测试（以非特权 NOBYPASSRLS `xiongbao_app` 角色执行）：
  * 1. 两部门（`finance` 与 `engineering`）频道按 `channels.allowed_groups` 与 `users.groups` 强制隔离：
  *    财务成员只看到财务频道与全员频道，研发成员只看到研发频道与全员频道，管理员全部可见；
- * 2. 管理员调用 `setMemberGroups` / `setChannelAllowedGroups` 后，部门可见性即时生效；
- * 3. `groupCostSummary` 在严格属主 RLS 下正确按部门归集 `model_token_calls` 用量，并输出去重组织总计。
+ * 2. 频道实时事件广播（`recordActivity` -> `CHANNEL_ACTIVITY_TOPIC`）仅投递给满足 `allowed_groups` 的成员，
+ *    不会向被隔离的研发成员泄漏财务频道消息预览；越权成员调用 `recordActivity` 被拒绝为 `ChannelNotFoundError`；
+ * 3. `activeUserCount()` 排除 `revoked_access` 中已停用/封禁的成员，避免离职替换误触发席位超限；
+ * 4. `groupCostSummary` 在严格属主 RLS 下按大小写不敏感合并同名部门（`"Finance"` 与 `"finance"`）归集 Token 用量。
  */
 
-const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const databaseUrl = testDatabaseUrl();
+const database = createDatabase(databaseUrl, TEST_POOL);
 const enterpriseStore = createEnterpriseStore(database);
 const profileStore = createAgentProfileStore(database, undefined);
 const channelStore = createChannelStore(database, profileStore, {
@@ -40,14 +52,25 @@ const channelStore = createChannelStore(database, profileStore, {
 const suite = randomUUID().slice(0, 8);
 const adminUser = `t17-admin-${suite}`;
 const financeUser = `t17-fin-${suite}`;
+const financeUpperUser = `t17-fin2-${suite}`;
 const engUser = `t17-eng-${suite}`;
+const revokedUser = `t17-rev-${suite}`;
+const revokedEmail = `${revokedUser}@example.test`;
 const botId = `t17-bot-${suite}`;
 const chFinance = `t17-ch-fin-${suite}`;
 const chEng = `t17-ch-eng-${suite}`;
 const chOpen = `t17-ch-open-${suite}`;
 const threadFin = `t17-th-fin-${suite}`;
+const threadFin2 = `t17-th-fin2-${suite}`;
 const threadEng = `t17-th-eng-${suite}`;
-const allUsers = [adminUser, financeUser, engUser];
+const allUsers = [
+  adminUser,
+  financeUser,
+  financeUpperUser,
+  engUser,
+  revokedUser,
+];
+const channelUsers = [adminUser, financeUser, engUser];
 const allChannels = [chFinance, chEng, chOpen];
 
 beforeAll(async () => {
@@ -64,8 +87,19 @@ beforeAll(async () => {
         groups: ["finance"],
       },
       {
+        id: financeUpperUser,
+        email: `${financeUpperUser}@example.test`,
+        // 故意使用不同大小写验证成本归集按大小写不敏感合并为同一部门桶
+        groups: ["Finance"],
+      },
+      {
         id: engUser,
         email: `${engUser}@example.test`,
+        groups: ["engineering"],
+      },
+      {
+        id: revokedUser,
+        email: revokedEmail,
         groups: ["engineering"],
       },
     ]);
@@ -117,10 +151,10 @@ beforeAll(async () => {
       })),
     );
 
-    // 三人都挂在三个频道成员表下，验证仅凭 `channels.allowed_groups` 即可完成跨部门隔离
+    // 三人都挂在三个频道成员表下，验证仅凭 `channels.allowed_groups` 即可完成跨部门读/写/事件隔离
     await database.insert(channelMemberships).values(
       allChannels.flatMap((channelId) =>
-        allUsers.map((userId) => ({
+        channelUsers.map((userId) => ({
           channelId,
           userId,
           tenantId: TEAM_TENANT,
@@ -129,7 +163,7 @@ beforeAll(async () => {
     );
   });
 
-  // 为财务与研发成员各自写入模型 Token 调用记录
+  // 为财务（两名大小写不同拼写成员）与研发成员各自写入模型 Token 调用记录
   const now = new Date();
   const baseRow = {
     agentId: botId,
@@ -166,6 +200,23 @@ beforeAll(async () => {
     });
   });
 
+  await runAsTenant(financeUpperUser, async () => {
+    await database
+      .insert(threads)
+      .values({ id: threadFin2, tenantId: financeUpperUser, agentId: botId });
+    await database.insert(modelTokenCalls).values({
+      ...baseRow,
+      tenantId: financeUpperUser,
+      callId: randomUUID(),
+      runId: `run-fin2-${suite}`,
+      threadId: threadFin2,
+      inputTokens: 500,
+      cachedInputTokens: 100,
+      outputTokens: 200,
+      totalTokens: 700,
+    });
+  });
+
   await runAsTenant(engUser, async () => {
     await database
       .insert(threads)
@@ -198,6 +249,9 @@ afterAll(async () => {
       });
     }
     await runAsTenant("platform", async () => {
+      await database
+        .delete(revokedAccess)
+        .where(eq(revokedAccess.email, revokedEmail));
       await database.delete(channels).where(inArray(channels.id, allChannels));
       await database
         .delete(agentProfiles)
@@ -211,7 +265,7 @@ afterAll(async () => {
   await database.$client.close();
 });
 
-test("channels.allowed_groups 与 users.groups 在真实 PostgreSQL 下严格隔离两个部门", async () => {
+test("channels.allowed_groups 与 users.groups 在读/写/实时事件广播上严格隔离两个部门", async () => {
   const finActor = { id: financeUser, role: "user" as const };
   const engActor = { id: engUser, role: "user" as const };
   const admActor = { id: adminUser, role: "admin" as const };
@@ -235,7 +289,7 @@ test("channels.allowed_groups 与 users.groups 在真实 PostgreSQL 下严格隔
     )?.id,
   ).toBe(chFinance);
 
-  // 2. 研发成员只能看见研发频道 + 全员频道，绝不能读取财务频道
+  // 2. 研发成员只能看见研发频道 + 全员频道，绝不能读取财务频道或向其写入动态
   const engPage = await runAsTenant(engUser, () => channelStore.list(engActor));
   const engIds = engPage.channels.map((c) => c.id);
   expect(engIds).toContain(chEng);
@@ -244,8 +298,52 @@ test("channels.allowed_groups 与 users.groups 在真实 PostgreSQL 下严格隔
   expect(
     await runAsTenant(engUser, () => channelStore.get(engActor, chFinance)),
   ).toBeNull();
+  await expect(
+    runAsTenant(engUser, () =>
+      channelStore.recordActivity(engActor, chFinance, {
+        text: "越权探测消息",
+        agentId: null,
+        at: new Date(),
+      }),
+    ),
+  ).rejects.toBeInstanceOf(ChannelNotFoundError);
 
-  // 3. 管理员始终能看见全部三个频道
+  // 3. 财务成员在财务频道发送消息 -> PG NOTIFY 仅投递给允许访问财务频道的成员，绝不投递给研发成员
+  const listener = postgres(databaseUrl, { max: 1 });
+  const received: ChannelActivityEvent[] = [];
+  let resolveEvent!: () => void;
+  const gotFinanceEvent = new Promise<void>((resolve) => {
+    resolveEvent = resolve;
+  });
+  await listener.listen(CHANNEL_ACTIVITY_TOPIC, (raw) => {
+    const ev = JSON.parse(raw) as ChannelActivityEvent;
+    if (ev.channelId === chFinance && ev.lastMessage) {
+      received.push(ev);
+      resolveEvent();
+    }
+  });
+  try {
+    await runAsTenant(financeUser, () =>
+      channelStore.recordActivity(finActor, chFinance, {
+        text: "机密财务报表预览",
+        agentId: null,
+        at: new Date(),
+      }),
+    );
+    await Promise.race([
+      gotFinanceEvent,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("channel event timed out")), 5_000),
+      ),
+    ]);
+    expect(received.length).toBeGreaterThanOrEqual(1);
+    expect(received[0]?.memberIds).toContain(financeUser);
+    expect(received[0]?.memberIds).not.toContain(engUser);
+  } finally {
+    await listener.end();
+  }
+
+  // 4. 管理员始终能看见全部三个频道
   const admPage = await runAsTenant(adminUser, () =>
     channelStore.list(admActor),
   );
@@ -254,7 +352,7 @@ test("channels.allowed_groups 与 users.groups 在真实 PostgreSQL 下严格隔
   expect(admIds).toContain(chEng);
   expect(admIds).toContain(chOpen);
 
-  // 4. 管理员通过 setMemberGroups 为财务成员追加 engineering 组 -> 立即解锁研发频道
+  // 5. 管理员通过 setMemberGroups 为财务成员追加 engineering 组 -> 立即解锁研发频道，撤回后立即失效
   const updatedMember = await runAsTenant("platform", () =>
     enterpriseStore.setMemberGroups(financeUser, ["finance", "engineering"]),
   );
@@ -264,7 +362,6 @@ test("channels.allowed_groups 与 users.groups 在真实 PostgreSQL 下严格隔
       ?.id,
   ).toBe(chEng);
 
-  // 恢复财务成员单部门，保证后续部门成本测试清晰可断言
   await runAsTenant("platform", () =>
     enterpriseStore.setMemberGroups(financeUser, ["finance"]),
   );
@@ -273,19 +370,37 @@ test("channels.allowed_groups 与 users.groups 在真实 PostgreSQL 下严格隔
   ).toBeNull();
 });
 
-test("groupCostSummary 在严格属主 RLS 下按部门归集 Token 用量", async () => {
+test("activeUserCount 排除 revoked_access 停用成员，groupCostSummary 按大小写不敏感合并同名部门", async () => {
+  const beforeRevoke = await runAsTenant("platform", () =>
+    enterpriseStore.activeUserCount(),
+  );
+  await runAsTenant("platform", () =>
+    database.insert(revokedAccess).values({
+      email: revokedEmail.toUpperCase(),
+      revokedBy: "scim:directory",
+    }),
+  );
+  const afterRevoke = await runAsTenant("platform", () =>
+    enterpriseStore.activeUserCount(),
+  );
+  expect(afterRevoke).toBe(beforeRevoke - 1);
+
   const summary = await runAsTenant("platform", () =>
     enterpriseStore.groupCostSummary(7),
   );
-  const financeBucket = summary.groups.find((g) => g.group === "finance");
-  const engBucket = summary.groups.find((g) => g.group === "engineering");
+  const financeBuckets = summary.groups.filter(
+    (g) => g.group.toLowerCase() === "finance",
+  );
+  // "Finance" 与 "finance" 必须合并为单个部门桶（合计 2 名成员、2000 tokens）
+  expect(financeBuckets).toHaveLength(1);
+  expect(financeBuckets[0]?.members).toBeGreaterThanOrEqual(2);
+  expect(financeBuckets[0]?.calls).toBeGreaterThanOrEqual(2);
+  expect(financeBuckets[0]?.totalTokens).toBeGreaterThanOrEqual(2_000);
 
-  expect(financeBucket).toBeDefined();
-  expect(financeBucket?.calls).toBeGreaterThanOrEqual(1);
-  expect(financeBucket?.totalTokens).toBeGreaterThanOrEqual(1_300);
-
+  const engBucket = summary.groups.find(
+    (g) => g.group.toLowerCase() === "engineering",
+  );
   expect(engBucket).toBeDefined();
-  expect(engBucket?.calls).toBeGreaterThanOrEqual(1);
   expect(engBucket?.totalTokens).toBeGreaterThanOrEqual(5_500);
-  expect(summary.totals.totalTokens).toBeGreaterThanOrEqual(6_800);
+  expect(summary.totals.totalTokens).toBeGreaterThanOrEqual(7_500);
 });

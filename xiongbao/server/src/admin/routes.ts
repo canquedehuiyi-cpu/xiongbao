@@ -443,6 +443,25 @@ export function createEnterpriseAdminRoutes(
     return context.json({ removed });
   });
 
+  const runAsAdminPlatform = async <T>(
+    context: Context<{ Variables: AppVariables }>,
+    work: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false; response: Response }> => {
+    if (adminScope && capabilityFor(context.var.actor.id) !== "admin") {
+      return {
+        ok: false,
+        response: context.json(
+          { error: "Administrator access required." },
+          403,
+        ),
+      };
+    }
+    const value = adminScope
+      ? await adminScope.asAdminPlatform(context.var.actor, work)
+      : await runAsTenant("platform", work);
+    return { ok: true, value };
+  };
+
   routes.get("/models/usage", async (context) => {
     const controls = enterpriseControls();
     if (!controls) return unavailable(context);
@@ -456,14 +475,16 @@ export function createEnterpriseAdminRoutes(
      * deployment-wide view an administrator asks for here is read in the explicit platform frame,
      * as admin routes do (decision 2). `requireAdmin` above is what keeps it administrators-only.
      */
-    const [summary, recent] = await runAsTenant(
-      "platform",
+    const usage = await runAsAdminPlatform(
+      context,
       async () =>
         [
           await controls.store.modelUsageSummary(days),
           await controls.store.recentModelUsage(50),
         ] as const,
     );
+    if (!usage.ok) return usage.response;
+    const [summary, recent] = usage.value;
     const emails = await controls.store.usersById([
       ...new Set(recent.flatMap((row) => (row.userId ? [row.userId] : []))),
     ]);
@@ -490,15 +511,11 @@ export function createEnterpriseAdminRoutes(
     // Every person's recorded actions, as `platform`: each row is stamped with the person whose Bot
     // acted, so the administrator's own frame showed only their own (G01-E P7).
     // A role removed since sign-in holds no capability: a 403, not a refused platform read.
-    if (adminScope && capabilityFor(context.var.actor.id) !== "admin") {
-      return context.json({ error: "Administrator access required." }, 403);
-    }
-    const actions = () => controls.store.actions(limit);
-    return context.json({
-      actions: adminScope
-        ? await adminScope.asAdminPlatform(context.var.actor, actions)
-        : await actions(),
-    });
+    const actions = await runAsAdminPlatform(context, () =>
+      controls.store.actions(limit),
+    );
+    if (!actions.ok) return actions.response;
+    return context.json({ actions: actions.value });
   });
 
   routes.post("/people/:userId/terminate-computers", async (context) => {
@@ -529,25 +546,6 @@ export function createEnterpriseAdminRoutes(
   const groupsBody = z.strictObject({
     groups: z.array(z.string().trim().min(1).max(128)).max(200),
   });
-
-  const runAsAdminPlatform = async <T>(
-    context: Context<{ Variables: AppVariables }>,
-    work: () => Promise<T>,
-  ): Promise<{ ok: true; value: T } | { ok: false; response: Response }> => {
-    if (adminScope && capabilityFor(context.var.actor.id) !== "admin") {
-      return {
-        ok: false,
-        response: context.json(
-          { error: "Administrator access required." },
-          403,
-        ),
-      };
-    }
-    const value = adminScope
-      ? await adminScope.asAdminPlatform(context.var.actor, work)
-      : await runAsTenant("platform", work);
-    return { ok: true, value };
-  };
 
   routes.get("/license", async (context) => {
     const controls = enterpriseControls();

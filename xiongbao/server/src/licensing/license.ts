@@ -301,14 +301,14 @@ export function resolveLicenseState(
     status = "expired";
     valid = false;
     reason = `商业授权已于 ${payload.expiresAt} 到期并超过 ${payload.graceDays} 天宽限期。`;
-  } else if (nowMs > expiresMs) {
-    status = "grace";
-    valid = true;
-    reason = `商业授权已于 ${payload.expiresAt} 到期，当前处于 ${payload.graceDays} 天宽限期内，请尽快续期。`;
   } else if (seatExceeded) {
     status = "seat_limit_exceeded";
     valid = false;
     reason = `当前活跃成员数（${activeSeats}）已超过授权席位上限（${seatLimit}）。`;
+  } else if (nowMs > expiresMs) {
+    status = "grace";
+    valid = true;
+    reason = `商业授权已于 ${payload.expiresAt} 到期，当前处于 ${payload.graceDays} 天宽限期内，请尽快续期。`;
   }
 
   return {
