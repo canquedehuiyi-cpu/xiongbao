@@ -554,7 +554,9 @@ export function createEnterpriseStore(database: Database) {
      *
      * 因 `model_token_calls` 强制执行属主 RLS（`tenant_id = current_setting('app.tenant_id', true)`），
      * 按成员租户帧逐一聚合，既满足非特权 `xiongbao_app` 角色隔离约束，又同步产出不重复计数的全组织总计 `totals`。
-     * 部门桶键按大小写不敏感归一化（与 RBAC 判定语义保持一致），保留确定性展示标签。
+     * 部门桶键按大小写不敏感归一化（与 RBAC 判定语义保持一致），保留确定性展示标签；
+     * 与 `quota/token-usage.ts` 保持同一口径：缺失用量回执时不伪造为 `0`，而是保留 `null` 并返回
+     * `reportedCalls` / `partialCalls` / `unknownUsageCalls` / `unsettledCalls` / `complete`。
      */
     async groupCostSummary(sinceDays: number): Promise<GroupCostSummary> {
       const since = new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000);
@@ -562,25 +564,51 @@ export function createEnterpriseStore(database: Database) {
         .select({ id: users.id, groups: users.groups })
         .from(users);
 
+      const nullableCount = (
+        value: string | number | null | undefined,
+      ): number | null => {
+        if (value === null || value === undefined) return null;
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      const addNullable = (
+        acc: number | null,
+        next: number | null,
+      ): number | null => {
+        if (next === null) return acc;
+        return (acc ?? 0) + next;
+      };
+
+      const rowTotal = sql`coalesce(${modelTokenCalls.totalTokens}, ${modelTokenCalls.inputTokens} + ${modelTokenCalls.outputTokens})`;
+
       const buckets = new Map<
         string,
         {
           label: string;
           members: Set<string>;
           calls: number;
-          inputTokens: number;
-          cachedInputTokens: number;
-          outputTokens: number;
-          totalTokens: number;
+          reportedCalls: number;
+          partialCalls: number;
+          unknownUsageCalls: number;
+          unsettledCalls: number;
+          inputTokens: number | null;
+          cachedInputTokens: number | null;
+          outputTokens: number | null;
+          totalTokens: number | null;
         }
       >();
       const totals = {
         members: 0,
         calls: 0,
-        inputTokens: 0,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
+        reportedCalls: 0,
+        partialCalls: 0,
+        unknownUsageCalls: 0,
+        unsettledCalls: 0,
+        inputTokens: null as number | null,
+        cachedInputTokens: null as number | null,
+        outputTokens: null as number | null,
+        totalTokens: null as number | null,
+        complete: true,
       };
 
       for (const person of people) {
@@ -589,10 +617,20 @@ export function createEnterpriseStore(database: Database) {
           database
             .select({
               calls: sql<number>`count(*)::int`,
-              inputTokens: sql<string>`coalesce(sum(${modelTokenCalls.inputTokens}), 0)::text`,
-              cachedInputTokens: sql<string>`coalesce(sum(${modelTokenCalls.cachedInputTokens}), 0)::text`,
-              outputTokens: sql<string>`coalesce(sum(${modelTokenCalls.outputTokens}), 0)::text`,
-              totalTokens: sql<string>`coalesce(sum(${modelTokenCalls.totalTokens}), 0)::text`,
+              reportedCalls: sql<number>`count(*) filter (where ${modelTokenCalls.usageStatus} = 'reported')::int`,
+              partialCalls: sql<number>`count(*) filter (where ${modelTokenCalls.usageStatus} = 'partial')::int`,
+              unknownUsageCalls: sql<number>`count(*) filter (where ${modelTokenCalls.usageStatus} = 'unknown')::int`,
+              unsettledCalls: sql<number>`count(*) filter (where ${modelTokenCalls.outcome} in ('pending', 'unknown'))::int`,
+              inputTokens: sql<
+                string | null
+              >`sum(${modelTokenCalls.inputTokens})::text`,
+              cachedInputTokens: sql<
+                string | null
+              >`sum(${modelTokenCalls.cachedInputTokens})::text`,
+              outputTokens: sql<
+                string | null
+              >`sum(${modelTokenCalls.outputTokens})::text`,
+              totalTokens: sql<string | null>`sum(${rowTotal})::text`,
             })
             .from(modelTokenCalls)
             .where(
@@ -603,18 +641,29 @@ export function createEnterpriseStore(database: Database) {
             ),
         );
         const calls = Number(usage?.calls ?? 0);
-        const inputTokens = Number(usage?.inputTokens ?? 0);
-        const cachedInputTokens = Number(usage?.cachedInputTokens ?? 0);
-        const outputTokens = Number(usage?.outputTokens ?? 0);
-        const totalTokens = Number(usage?.totalTokens ?? 0);
+        const reportedCalls = Number(usage?.reportedCalls ?? 0);
+        const partialCalls = Number(usage?.partialCalls ?? 0);
+        const unknownUsageCalls = Number(usage?.unknownUsageCalls ?? 0);
+        const unsettledCalls = Number(usage?.unsettledCalls ?? 0);
+        const inputTokens = nullableCount(usage?.inputTokens);
+        const cachedInputTokens = nullableCount(usage?.cachedInputTokens);
+        const outputTokens = nullableCount(usage?.outputTokens);
+        const totalTokens = nullableCount(usage?.totalTokens);
 
         if (calls > 0) {
           totals.members += 1;
           totals.calls += calls;
-          totals.inputTokens += inputTokens;
-          totals.cachedInputTokens += cachedInputTokens;
-          totals.outputTokens += outputTokens;
-          totals.totalTokens += totalTokens;
+          totals.reportedCalls += reportedCalls;
+          totals.partialCalls += partialCalls;
+          totals.unknownUsageCalls += unknownUsageCalls;
+          totals.unsettledCalls += unsettledCalls;
+          totals.inputTokens = addNullable(totals.inputTokens, inputTokens);
+          totals.cachedInputTokens = addNullable(
+            totals.cachedInputTokens,
+            cachedInputTokens,
+          );
+          totals.outputTokens = addNullable(totals.outputTokens, outputTokens);
+          totals.totalTokens = addNullable(totals.totalTokens, totalTokens);
         }
 
         const memberGroups =
@@ -629,10 +678,14 @@ export function createEnterpriseStore(database: Database) {
               label: group,
               members: new Set<string>(),
               calls: 0,
-              inputTokens: 0,
-              cachedInputTokens: 0,
-              outputTokens: 0,
-              totalTokens: 0,
+              reportedCalls: 0,
+              partialCalls: 0,
+              unknownUsageCalls: 0,
+              unsettledCalls: 0,
+              inputTokens: null,
+              cachedInputTokens: null,
+              outputTokens: null,
+              totalTokens: null,
             };
             buckets.set(key, bucket);
           } else if (group < bucket.label) {
@@ -640,26 +693,48 @@ export function createEnterpriseStore(database: Database) {
           }
           bucket.members.add(person.id);
           bucket.calls += calls;
-          bucket.inputTokens += inputTokens;
-          bucket.cachedInputTokens += cachedInputTokens;
-          bucket.outputTokens += outputTokens;
-          bucket.totalTokens += totalTokens;
+          bucket.reportedCalls += reportedCalls;
+          bucket.partialCalls += partialCalls;
+          bucket.unknownUsageCalls += unknownUsageCalls;
+          bucket.unsettledCalls += unsettledCalls;
+          bucket.inputTokens = addNullable(bucket.inputTokens, inputTokens);
+          bucket.cachedInputTokens = addNullable(
+            bucket.cachedInputTokens,
+            cachedInputTokens,
+          );
+          bucket.outputTokens = addNullable(bucket.outputTokens, outputTokens);
+          bucket.totalTokens = addNullable(bucket.totalTokens, totalTokens);
         }
       }
+
+      totals.complete =
+        totals.unknownUsageCalls +
+          totals.partialCalls +
+          totals.unsettledCalls ===
+        0;
 
       const groups: GroupCostBucket[] = [...buckets.values()]
         .map((entry) => ({
           group: entry.label,
           members: entry.members.size,
           calls: entry.calls,
+          reportedCalls: entry.reportedCalls,
+          partialCalls: entry.partialCalls,
+          unknownUsageCalls: entry.unknownUsageCalls,
+          unsettledCalls: entry.unsettledCalls,
           inputTokens: entry.inputTokens,
           cachedInputTokens: entry.cachedInputTokens,
           outputTokens: entry.outputTokens,
           totalTokens: entry.totalTokens,
+          complete:
+            entry.unknownUsageCalls +
+              entry.partialCalls +
+              entry.unsettledCalls ===
+            0,
         }))
         .sort(
           (a, b) =>
-            b.totalTokens - a.totalTokens ||
+            (b.totalTokens ?? -1) - (a.totalTokens ?? -1) ||
             b.calls - a.calls ||
             a.group.localeCompare(b.group),
         );
@@ -678,10 +753,15 @@ export type GroupCostBucket = {
   group: string;
   members: number;
   calls: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
+  reportedCalls: number;
+  partialCalls: number;
+  unknownUsageCalls: number;
+  unsettledCalls: number;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  complete: boolean;
 };
 
 export type GroupCostSummary = {
@@ -691,10 +771,15 @@ export type GroupCostSummary = {
   totals: {
     members: number;
     calls: number;
-    inputTokens: number;
-    cachedInputTokens: number;
-    outputTokens: number;
-    totalTokens: number;
+    reportedCalls: number;
+    partialCalls: number;
+    unknownUsageCalls: number;
+    unsettledCalls: number;
+    inputTokens: number | null;
+    cachedInputTokens: number | null;
+    outputTokens: number | null;
+    totalTokens: number | null;
+    complete: boolean;
   };
   groups: GroupCostBucket[];
 };

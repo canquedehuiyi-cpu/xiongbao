@@ -19,6 +19,7 @@ import {
   channelAgents,
   channelMemberships,
   channels,
+  generatedMedia,
   intelligenceChannelMappings,
   modelTokenCalls,
   revokedAccess,
@@ -26,6 +27,7 @@ import {
   users,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
+import { createMediaStore } from "../src/media/store";
 import { sha256Hex } from "../src/models/token-metering";
 import { runAsTenant } from "../src/tenant/context";
 import { createConversationSidebar } from "../src/threads/sidebar";
@@ -49,12 +51,15 @@ const channelStore = createChannelStore(database, profileStore, {
   mint: () => `t17-thread-${randomUUID()}`,
   owns: () => true,
 });
+const mediaStore = createMediaStore(database);
 
 const suite = randomUUID().slice(0, 8);
 const adminUser = `t17-admin-${suite}`;
 const financeUser = `t17-fin-${suite}`;
 const financeUpperUser = `t17-fin2-${suite}`;
 const engUser = `t17-eng-${suite}`;
+const unknownUsageUser = `t17-unk-${suite}`;
+const unknownGroup = `legal-${suite}`;
 const revokedUser = `t17-rev-${suite}`;
 const revokedEmail = `${revokedUser}@example.test`;
 const botId = `t17-bot-${suite}`;
@@ -64,11 +69,13 @@ const chOpen = `t17-ch-open-${suite}`;
 const threadFin = `t17-th-fin-${suite}`;
 const threadFin2 = `t17-th-fin2-${suite}`;
 const threadEng = `t17-th-eng-${suite}`;
+const threadUnk = `t17-th-unk-${suite}`;
 const allUsers = [
   adminUser,
   financeUser,
   financeUpperUser,
   engUser,
+  unknownUsageUser,
   revokedUser,
 ];
 const channelUsers = [adminUser, financeUser, engUser];
@@ -97,6 +104,11 @@ beforeAll(async () => {
         id: engUser,
         email: `${engUser}@example.test`,
         groups: ["engineering"],
+      },
+      {
+        id: unknownUsageUser,
+        email: `${unknownUsageUser}@example.test`,
+        groups: [unknownGroup],
       },
       {
         id: revokedUser,
@@ -179,7 +191,7 @@ beforeAll(async () => {
     sdkModelId: "deepseek-chat",
     originalText: "deepseek/deepseek-chat",
     originalDigest: sha256Hex("deepseek/deepseek-chat"),
-    outcome: "unknown" as const,
+    outcome: "completed" as const,
     usageStatus: "reported" as const,
     startedAt: now,
   };
@@ -234,6 +246,24 @@ beforeAll(async () => {
       totalTokens: 5_500,
     });
   });
+
+  await runAsTenant(unknownUsageUser, async () => {
+    await database
+      .insert(threads)
+      .values({ id: threadUnk, tenantId: unknownUsageUser, agentId: botId });
+    await database.insert(modelTokenCalls).values({
+      ...baseRow,
+      tenantId: unknownUsageUser,
+      callId: randomUUID(),
+      runId: `run-unk-${suite}`,
+      threadId: threadUnk,
+      usageStatus: "unknown",
+      inputTokens: null,
+      cachedInputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+    });
+  });
 });
 
 afterAll(async () => {
@@ -250,6 +280,9 @@ afterAll(async () => {
       });
     }
     await runAsTenant("platform", async () => {
+      await database
+        .delete(generatedMedia)
+        .where(inArray(generatedMedia.tenantId, allUsers));
       await database
         .delete(revokedAccess)
         .where(eq(revokedAccess.email, revokedEmail));
@@ -329,6 +362,29 @@ test("channels.allowed_groups 与 users.groups 在读/写/实时事件广播上�
     await runAsTenant(adminUser, () => sidebar.forChannel(admActor, chFinance)),
   ).not.toBeNull();
 
+  // 2c. 频道生成媒体（GET /api/media/:id）同样强制部门隔离
+  const financeMediaId = await runAsTenant(financeUser, () =>
+    mediaStore.save({
+      agentId: botId,
+      kind: "image",
+      mimeType: "image/png",
+      bytes: Buffer.from("png-bytes"),
+      prompt: "机密财务图表",
+      provider: "openai-compatible",
+      model: "image-model-1",
+      channelId: chFinance,
+    }),
+  );
+  expect(
+    await runAsTenant(financeUser, () => mediaStore.read(financeMediaId)),
+  ).not.toBeNull();
+  expect(
+    await runAsTenant(engUser, () => mediaStore.read(financeMediaId)),
+  ).toBeNull();
+  expect(
+    await runAsTenant("platform", () => mediaStore.read(financeMediaId)),
+  ).not.toBeNull();
+
   // 3. 财务成员在财务频道发送消息 -> PG NOTIFY 仅投递给允许访问财务频道的成员，绝不投递给研发成员
   const listener = postgres(databaseUrl, { max: 1 });
   const received: ChannelActivityEvent[] = [];
@@ -391,7 +447,7 @@ test("channels.allowed_groups 与 users.groups 在读/写/实时事件广播上�
   ).toBeNull();
 });
 
-test("activeUserCount 排除 revoked_access 停用成员，groupCostSummary 按大小写不敏感合并同名部门", async () => {
+test("activeUserCount 排除 revoked_access 停用成员，groupCostSummary 合并同名部门并保留未知用量语义", async () => {
   const beforeRevoke = await runAsTenant("platform", () =>
     enterpriseStore.activeUserCount(),
   );
@@ -416,12 +472,27 @@ test("activeUserCount 排除 revoked_access 停用成员，groupCostSummary 按�
   expect(financeBuckets).toHaveLength(1);
   expect(financeBuckets[0]?.members).toBeGreaterThanOrEqual(2);
   expect(financeBuckets[0]?.calls).toBeGreaterThanOrEqual(2);
-  expect(financeBuckets[0]?.totalTokens).toBeGreaterThanOrEqual(2_000);
+  expect(financeBuckets[0]?.totalTokens ?? 0).toBeGreaterThanOrEqual(2_000);
 
   const engBucket = summary.groups.find(
     (g) => g.group.toLowerCase() === "engineering",
   );
   expect(engBucket).toBeDefined();
-  expect(engBucket?.totalTokens).toBeGreaterThanOrEqual(5_500);
-  expect(summary.totals.totalTokens).toBeGreaterThanOrEqual(7_500);
+  expect(engBucket?.totalTokens ?? 0).toBeGreaterThanOrEqual(5_500);
+  expect(summary.totals.totalTokens ?? 0).toBeGreaterThanOrEqual(7_500);
+
+  // 全部调用都缺失 usage 回执的部门必须返回 null（而非伪造为 0），且标记 complete: false
+  const unkBucket = summary.groups.find(
+    (g) => g.group.toLowerCase() === unknownGroup.toLowerCase(),
+  );
+  expect(unkBucket).toBeDefined();
+  expect(unkBucket?.calls).toBe(1);
+  expect(unkBucket?.unknownUsageCalls).toBe(1);
+  expect(unkBucket?.reportedCalls).toBe(0);
+  expect(unkBucket?.inputTokens).toBeNull();
+  expect(unkBucket?.outputTokens).toBeNull();
+  expect(unkBucket?.totalTokens).toBeNull();
+  expect(unkBucket?.complete).toBe(false);
+  expect(summary.totals.unknownUsageCalls).toBeGreaterThanOrEqual(1);
+  expect(summary.totals.complete).toBe(false);
 });

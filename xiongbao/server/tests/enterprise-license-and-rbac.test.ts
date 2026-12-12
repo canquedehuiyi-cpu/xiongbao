@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditRedistributionCompliance } from "../../scripts/compliance/redistribution-audit";
 import {
@@ -201,5 +203,42 @@ describe("T-17 commercial redistribution compliance scanner", () => {
     expect(report.checkedPackages).toHaveLength(1);
     expect(report.packageLeaks.length).toBeGreaterThan(0);
     expect(report.cleanForRedistribution).toBe(false);
+  });
+
+  test("flags packaged skills.yaml entries marked _porting.redistributable: false even when absent from lockfile", () => {
+    const dir = mkdtempSync(join(tmpdir(), "t17-audit-"));
+    try {
+      const lockfile = join(dir, "capability-lock.yaml");
+      writeFileSync(lockfile, "entries: []\n", "utf8");
+      writeFileSync(
+        join(dir, "skills.yaml"),
+        [
+          "skills:",
+          "  - slug: custom-proprietary-skill",
+          "    _porting:",
+          "      source: vendor-private",
+          "      license: Proprietary",
+          "      redistributable: false",
+        ].join("\n"),
+        "utf8",
+      );
+      const report = auditRedistributionCompliance({
+        lockfilePath: lockfile,
+        packageDirs: [dir],
+      });
+      expect(report.cleanForRedistribution).toBe(false);
+      expect(report.packageLeaks).toEqual([
+        {
+          packageDir: dir,
+          detectedVia: "skills-yaml",
+          slug: "custom-proprietary-skill",
+          kind: "skill",
+          license: "Proprietary",
+          source: "vendor-private",
+        },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

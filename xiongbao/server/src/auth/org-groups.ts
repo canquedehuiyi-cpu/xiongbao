@@ -118,6 +118,39 @@ export function channelMemberGroupAccessSql() {
   )`;
 }
 
+/**
+ * 在当前租户帧（`current_setting('app.tenant_id', true)`）直接读取与频道关联的资源（如 `generated_media`）时，
+ * 校验当前租户是否满足 `channels.allowed_groups`：
+ * - `platform` 帧放行（与表级 RLS 策略一致）；
+ * - `allowed_groups` 为空或含 `all` / `*` 时放行；
+ * - 管理员或 `users.groups` 与 `allowed_groups` 存在大小写不敏感交集时放行。
+ */
+export function channelTenantGroupAccessSql() {
+  return sql`(
+    current_setting('app.tenant_id', true) = 'platform'
+    or cardinality(${channels.allowedGroups}) = 0
+    or exists (
+      select 1
+      from unnest(${channels.allowedGroups}) as ag(val)
+      where lower(btrim(ag.val)) in ('all', '*')
+    )
+    or exists (
+      select 1
+      from ${userRoles} as ur
+      where ur.user_id = current_setting('app.tenant_id', true)
+        and ur.role = 'admin'
+    )
+    or exists (
+      select 1
+      from ${users} as u
+      cross join lateral unnest(${channels.allowedGroups}) as ag(val)
+      cross join lateral unnest(u.groups) as ug(val)
+      where u.id = current_setting('app.tenant_id', true)
+        and lower(btrim(ag.val)) = lower(btrim(ug.val))
+    )
+  )`;
+}
+
 /** 查询指定频道中当前满足 `allowed_groups` 部门隔离约束的可投递成员 ID 列表。 */
 export async function allowedChannelMemberIds(
   executor: Pick<Database, "select">,

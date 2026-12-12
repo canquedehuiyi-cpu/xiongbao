@@ -149,6 +149,30 @@ export function auditRedistributionCompliance(options: {
       for (const item of list) {
         const slug = typeof item.slug === "string" ? item.slug : "";
         if (!slug || seenSlugs.has(slug)) continue;
+        const porting =
+          item._porting && typeof item._porting === "object"
+            ? (item._porting as Record<string, unknown>)
+            : null;
+        const ownRedist = porting?.redistributable;
+        const ownNonRedistributable =
+          ownRedist === false ||
+          (typeof ownRedist === "string" &&
+            ownRedist.trim().toLowerCase() === "false");
+        if (ownNonRedistributable) {
+          seenSlugs.add(slug);
+          packageLeaks.push({
+            packageDir: pkgDir,
+            detectedVia: "skills-yaml",
+            slug,
+            kind: typeof porting?.kind === "string" ? porting.kind : "skill",
+            license:
+              typeof porting?.license === "string"
+                ? porting.license
+                : "unspecified",
+            source: typeof porting?.source === "string" ? porting.source : "",
+          });
+          continue;
+        }
         const blocked = nonRedistributableBySlug.get(slug);
         if (blocked) {
           seenSlugs.add(slug);
