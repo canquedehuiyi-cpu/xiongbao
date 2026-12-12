@@ -206,13 +206,25 @@ export async function judgeReadiness(
    * Whether the run would have anything to call the model with: the binding (which carries its own
    * key), the deployment's plan, or the deployment's key. Read only once nothing earlier blocks it.
    */
-  const credentialMissing = async () =>
-    deps.modelCredential !== undefined &&
-    (await resolveModelCredential(
-      deps.modelCredential,
+  const credentialMissing = async () => {
+    const credential = deps.modelCredential;
+    if (credential === undefined) return false;
+    const bound =
       binding !== null &&
-        (await hasUsableBinding(deps.database, agentId, deps.modelCredential)),
-    )) === null;
+      (await hasUsableBinding(deps.database, agentId, credential).catch(
+        async (error) => {
+          /*
+           * The binding could not be read just now. The run falls back to the deployment's model on the
+           * same failure, so with a plan or a key the answer is still known; without one it is not, and
+           * the route says it couldn't check (F03 复核).
+           */
+          if ((await resolveModelCredential(credential, false)) !== null)
+            return false;
+          throw error;
+        },
+      ));
+    return (await resolveModelCredential(credential, bound)) === null;
+  };
 
   const verdict = async (): Promise<
     Pick<AgentReadiness, "verdict" | "reason">

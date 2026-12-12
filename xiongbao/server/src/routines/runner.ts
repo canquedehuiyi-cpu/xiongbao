@@ -269,10 +269,15 @@ export function createRoutineRunner(options: {
      */
     const noModel = await options.modelNotConnected?.(agentId);
     if (noModel) {
-      // 上一次已经为同一个原因跳过、说过了，就只记运行记录，不在对话里每次触发都说一遍（F03 复核）。
+      /*
+       * 排期触发的上一次已经为同一个原因跳过、说过了，就只记运行记录，不在对话里每次触发都说一遍（F03 复核）。
+       * 人点「立即运行」是在等一个回答，照样说。
+       */
       const saidBefore = await routineStore
         .listRuns(ownerUserId, routineId, 5)
         .then((runs) => {
+          const current = runs.find((run) => run.id === routineRunId);
+          if (current?.source === "run_now") return false;
           const previous = runs.find((run) => run.id !== routineRunId);
           return (
             previous?.status === "skipped" && previous.error === noModel.message

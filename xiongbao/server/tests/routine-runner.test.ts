@@ -123,6 +123,8 @@ function harness(options: {
   quotaAsked?: { count: number };
   /** 这条例行任务之前的运行记录（新的在前，不含这一次）。 */
   previousRuns?: { status: string; error: string | null }[];
+  /** 这一次是怎么起的：排期、人点「立即运行」、事件触发。 */
+  source?: "schedule" | "run_now" | "trigger";
 }) {
   const closes: Close[] = [];
   const recorded: Recorded = {
@@ -144,16 +146,21 @@ function harness(options: {
       expect(id).toBe(CONTEXT.routineId);
       const at = new Date();
       return [
-        { id: RUN_ID, status: null, error: null },
+        {
+          id: RUN_ID,
+          status: null,
+          error: null,
+          source: options.source ?? "schedule",
+        },
         ...(options.previousRuns ?? []).map((run, index) => ({
           ...run,
           id: `${RUN_ID}-before-${index}`,
+          source: "schedule",
         })),
       ].map((run) => ({
         ...run,
         startedAt: at,
         finishedAt: null,
-        source: "schedule",
       })) as never;
     },
     routineForFiring: () => unreachable("routineForFiring"),
@@ -639,6 +646,20 @@ describe("the board a headless firing leaves", () => {
       { runId: RUN_ID, status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE },
     ]);
     expect(recorded.activity).toEqual([]);
+  });
+
+  test("F03 复核：人点「立即运行」时，上一次说过也照样告诉他为什么没跑", async () => {
+    const { runner, recorded } = harness({
+      noModel: true,
+      source: "run_now",
+      previousRuns: [{ status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE }],
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.activity.map((entry) => entry.activity.text)).toEqual([
+      MODEL_NOT_CONNECTED_MESSAGE,
+    ]);
   });
 
   test("F03 复核：上一次是别的结果（跑成了、或别的原因跳过），没接模型时照常说一句", async () => {

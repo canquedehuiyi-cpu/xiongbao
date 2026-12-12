@@ -281,12 +281,22 @@ export function createHandoffRunner(options: {
    * What the asking Bot is told when a hop failed for good: by the asked Bot's name, and plainly whose
    * problem it is, so a reason such as 「还没接入模型」 is not read as the asking Bot's own (F03 复核).
    */
-  const neverAnswered = (name: string, reason: string) => {
+  const neverAnswered = (name: string, reason: string, theirs: boolean) => {
     const said = /[.。!！?？]$/.test(reason) ? reason : `${reason}.`;
-    return `You asked ${name} to help with this and it never answered. The problem is with ${name}, not with you: ${said} Tell the person plainly that ${name} did not come back, say what you had asked it for, and offer what you can do yourself.`;
+    // Only a reason known to be the other Bot's is put on it; a refusal may be about this person.
+    const why = theirs
+      ? `The problem is with ${name}, not with you: ${said}`
+      : `The reason: ${said}`;
+    return `You asked ${name} to help with this and it never answered. ${why} Tell the person plainly that ${name} did not come back, say what you had asked it for, and offer what you can do yourself.`;
   };
 
-  const tell = (work: HandoffWork, key: string, reason: string) =>
+  const tell = (
+    work: HandoffWork,
+    key: string,
+    reason: string,
+    /** The reason is the asked Bot's own (it has no model to answer with). */
+    theirs = false,
+  ) =>
     queue.offer({
       kind: HANDOFF_KIND,
       /*
@@ -313,7 +323,11 @@ export function createHandoffRunner(options: {
         depth: work.depth,
         ...(work.initiator ? { initiator: work.initiator } : {}),
         answerIn: work.threadId,
-        task: neverAnswered(work.toName ?? work.toBotId, forThePerson(reason)),
+        task: neverAnswered(
+          work.toName ?? work.toBotId,
+          forThePerson(reason),
+          theirs,
+        ),
       } as unknown as Record<string, unknown>,
     });
 
@@ -654,7 +668,13 @@ export function createHandoffRunner(options: {
                     error.name === "ModelNotConnectedError")) ||
                 isEndpointRefusal(error);
               if ((refused || item.attempts >= maxAttempts) && !work.answerIn) {
-                await tell(work, item.key, reason).catch((failure) => {
+                await tell(
+                  work,
+                  item.key,
+                  reason,
+                  error instanceof Error &&
+                    error.name === "ModelNotConnectedError",
+                ).catch((failure) => {
                   // A notice that cannot be queued must not take the release with it: leaving the row
                   // claimed would be worse than a hop nobody was told about.
                   console.warn(

@@ -209,6 +209,8 @@ const namedResolver = createNamedAgentModelResolver(
 );
 let deploymentKey: string | null = null;
 let deploymentPlan = false;
+/** Stands in for the binding read, for a test that needs it to fail. */
+let boundRead: ((agentId: string) => Promise<boolean>) | undefined;
 const keyed = new Hono<{ Variables: AppVariables }>();
 keyed.route(
   "/api/agents",
@@ -219,8 +221,11 @@ keyed.route(
       modelCredential: {
         plan: () => deploymentPlan,
         apiKey: async () => deploymentKey,
-        // As index.ts gives it: the run's own resolver, which opens the key (审查后修复).
-        bound: async (agentId) => (await namedResolver(agentId)) !== null,
+        // As index.ts gives it: the run's own resolver, which opens the key (审查后修复), read strictly.
+        bound: async (agentId) =>
+          boundRead
+            ? boundRead(agentId)
+            : (await namedResolver(agentId, { strict: true })) !== null,
       },
     },
     requireUser,
@@ -807,6 +812,32 @@ describe("F03：没有可用的模型凭据时不报可以派活", () => {
       }),
     );
     expect(refused?.name).toBe("ModelNotConnectedError");
+  });
+
+  test("读绑定一时出错：部署有密钥时照常判（运行会回落到部署默认），没有密钥时说查不了（F03 复核）", async () => {
+    const model = await connectModel(member.id, "openai", "gpt-read-fails");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    boundRead = async () => {
+      throw new Error("connection reset");
+    };
+    try {
+      deploymentKey = "sk-deployment";
+      const withKey = await keyed.request(`/api/agents/${agent}/readiness`, {
+        headers: { "x-test-user": member.id },
+      });
+      expect(withKey.status).toBe(200);
+      expect(((await withKey.json()) as AgentReadiness).reason).not.toBe(
+        "no_credential",
+      );
+      deploymentKey = null;
+      const withoutKey = await keyed.request(`/api/agents/${agent}/readiness`, {
+        headers: { "x-test-user": member.id },
+      });
+      expect(withoutKey.status).toBe(503);
+    } finally {
+      boundRead = undefined;
+      deploymentKey = null;
+    }
   });
 
   test("远程员工不看部署的密钥", async () => {

@@ -480,6 +480,8 @@ describe("a hop that failed for good", () => {
     });
     expect(offered).toHaveLength(1);
     expect(offered[0]?.task).toContain("Use Bots is turned off");
+    // A refusal can be about the asking Bot's own person: it is not blamed on the other Bot (F03 复核).
+    expect(offered[0]?.task).not.toContain("not with you");
   });
 
   test("F03 审查后修复：被转交的员工没有模型可调，第一次就结束并告诉对方，不再隔一分钟重试", async () => {
