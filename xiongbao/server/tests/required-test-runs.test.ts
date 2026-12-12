@@ -1237,3 +1237,39 @@ test("declare -p is not a write, mapfile callbacks and recursion are unverifiabl
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
   expect(performance.now() - started).toBeLessThan(1000);
 });
+
+/*
+ * Codex 复审 #120（第八轮）：case 的模式不是命令；set 只看打开的选项。
+ */
+test("case patterns and options being turned off are not shell changes", () => {
+  for (const earlier of [
+    'case "$mode" in "$debug"|"$release") echo matched;; esac',
+    'case "$action" in init|source) echo matched;; esac',
+    'case "$a" in\n  x) echo 1 ;;\n  eval|"$y") echo 2 ;;\nesac',
+    "set +o noexec",
+    "set +o functrace",
+    "set -- noexec",
+    "set -- -n",
+    "set -e -- -T",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "case x in a|b) trap 'x' DEBUG;; esac",
+    "case x in a) :;; b) eval 'bun(){ :; }';; esac",
+    "case x in (a) :;; esac; trap 'x' DEBUG",
+    "set -o functrace",
+    "set -eT",
+    "set +e -n",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

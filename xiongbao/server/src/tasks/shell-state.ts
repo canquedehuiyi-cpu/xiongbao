@@ -378,6 +378,9 @@ function scan(
   // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算，里面定义的函数也不进函数表。按括号配对数层数；
   // 多出来的 `)`（case 的模式）不让层数变负。
   let subshell = 0;
+  // case 的模式（`in` 之后、`;;` 之后到 `)` 为止）：`a|source)` 里的字不是命令（Codex 复审 #120）。
+  let caseDepth = 0;
+  let casePattern = false;
   const note = (kind: ShellStateChange) => {
     if (subshell !== 0) return;
     worst = worse(worst, kind);
@@ -395,6 +398,24 @@ function scan(
     if (worst === "opaque") return worst;
     const token = tokens[at] as Token;
     if ("op" in token && token.op === HEREDOC_READ) {
+      at++;
+      continue;
+    }
+    if (casePattern) {
+      // 模式读到 `)` 为止；早停只会多看，不会漏。
+      if ("op" in token && token.op === ")") {
+        casePattern = false;
+        atCommand = true;
+      } else if ("word" in token && token.word.text === "esac") {
+        casePattern = false;
+        caseDepth = Math.max(0, caseDepth - 1);
+        atCommand = false;
+      }
+      at++;
+      continue;
+    }
+    if ("op" in token && token.op === ";;" && caseDepth > 0) {
+      casePattern = true;
       at++;
       continue;
     }
@@ -423,6 +444,28 @@ function scan(
       continue;
     }
     // `[[ … ]]` 里的 `||`、`&&` 连的是条件，不是命令（Codex 复审 #120）：整段跳过，里面没有会执行的命令名。
+    if (word.text === "case" && !word.quoted) {
+      const subject = tokens[at + 1];
+      const keyword = tokens[at + 2];
+      if (
+        subject &&
+        "word" in subject &&
+        keyword &&
+        "word" in keyword &&
+        keyword.word.text === "in"
+      ) {
+        caseDepth++;
+        casePattern = true;
+        at += 3;
+        continue;
+      }
+    }
+    if (word.text === "esac" && !word.quoted && caseDepth > 0) {
+      caseDepth--;
+      at++;
+      atCommand = false;
+      continue;
+    }
     if (word.text === "[[" && !word.quoted) {
       let close = at + 1;
       while (close < tokens.length) {
@@ -586,13 +629,24 @@ function scan(
         if (texts.includes("extdebug") && /(?:^| )-\w*s/.test(flags))
           note("opaque");
         break;
-      case "set":
-        if (
-          /(?:^| )-\w*[nT]/.test(flags) ||
-          texts.some((text) => /^(?:noexec|functrace)$/.test(text))
-        )
-          note("opaque");
+      case "set": {
+        // 只看 `-` 打开的选项，到 `--` 或第一个不是选项的字为止（后面是位置参数）；`+` 是关掉（Codex 复审 #120）。
+        for (let index = 0; index < texts.length; index++) {
+          const text = texts[index] ?? "";
+          if (text === "--" || text === "-" || !/^[-+]/.test(text)) break;
+          if (!text.startsWith("-")) {
+            if (/o$/.test(text)) index++;
+            continue;
+          }
+          if (/[nT]/.test(text.slice(1).replace(/o$/, ""))) note("opaque");
+          if (
+            text.endsWith("o") &&
+            /^(?:noexec|functrace)$/.test(texts[++index] ?? "")
+          )
+            note("opaque");
+        }
         break;
+      }
       case "mapfile":
       case "readarray":
         // `-C 回调` 在共用 shell 里执行回调（Codex 复审 #120）：读不出它做了什么。
