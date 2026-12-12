@@ -49,6 +49,14 @@ type Word = {
 type Token = { word: Word } | { op: string };
 
 /** 读到配对的右括号为止（`$(`、`<(` 后面），返回右括号后面的位置；引号里的括号不算。 */
+/** 从开头的反引号起找配对的反引号（跳过反斜杠转义），返回它后面的位置；没配对就到结尾。 */
+function skipBackticks(command: string, open: number): number {
+  let at = open + 1;
+  while (at < command.length && command[at] !== "`")
+    at += command[at] === "\\" ? 2 : 1;
+  return Math.min(at + 1, command.length);
+}
+
 function skipParens(command: string, from: number): number {
   let depth = 1;
   let quote = "";
@@ -140,8 +148,14 @@ function tokenize(command: string): Token[] {
           text += command.slice(at2, close);
           computed = true;
           at2 = close;
+        } else if (command[at2] === "`") {
+          // 旧式命令替换整段跳过：里面的引号不是外层的（Codex 复审 #120）。
+          const close = skipBackticks(command, at2);
+          text += command.slice(at2, close);
+          computed = true;
+          at2 = close;
         } else {
-          if (command[at2] === "$" || command[at2] === "`") computed = true;
+          if (command[at2] === "$") computed = true;
           text += command[at2];
           at2++;
         }
@@ -154,11 +168,9 @@ function tokenize(command: string): Token[] {
       add(command.slice(at, close), { computed: true });
       at = close;
     } else if (char === "`") {
-      const close = command.indexOf("`", at + 1);
-      add(command.slice(at, close < 0 ? undefined : close + 1), {
-        computed: true,
-      });
-      at = close < 0 ? command.length : close + 1;
+      const close = skipBackticks(command, at);
+      add(command.slice(at, close), { computed: true });
+      at = close;
     } else if (char === "$") {
       add(char, { computed: true });
       at++;
@@ -579,7 +591,12 @@ function scan(
       at++;
       continue;
     }
-    if ("op" in token && token.op === ";;" && caseDepth > 0) {
+    // `;;`、`;&`、`;;&` 之后是下一个分支的模式（Codex 复审 #120）。
+    if (
+      "op" in token &&
+      caseDepth > 0 &&
+      (token.op === ";;" || (token.op === "&" && opAt(at - 1) === ";"))
+    ) {
       casePattern = true;
       at++;
       continue;
@@ -688,7 +705,9 @@ function scan(
         equals >= 0 && word.text !== "printf"
           ? target.text.slice(equals + 1)
           : undefined,
-        word.text === "local",
+        // `export PS1`、`readonly PS1` 不带值只改属性，提示符不变（Codex 复审 #120）。
+        word.text === "local" ||
+          (equals < 0 && (word.text === "export" || word.text === "readonly")),
       );
     }
     const following = tokens[next];

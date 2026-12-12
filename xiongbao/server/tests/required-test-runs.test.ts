@@ -1612,3 +1612,33 @@ test("case-body pipelines, tab-prefixed heredoc lines and fresh shells", () => {
     ),
   ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十轮）：双引号里的反引号整段跳过；`export PS1` 不带值只改属性；`;&` 之后是下一个分支的模式。
+ */
+test("quoted backticks, attribute-only prompt exports and fall-through patterns", () => {
+  for (const earlier of [
+    'echo "`printf "%s" "a; eval x"`"',
+    "echo `echo \\`; eval x`",
+    'PS1="plain> "; export PS1',
+    "readonly PS1",
+    "case x in x) echo first ;& source) echo second ;; esac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'echo "`x`"; eval y',
+    "export PS1='$" + "{x:=1}'",
+    "case x in x) echo ;& y) eval x;; esac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
