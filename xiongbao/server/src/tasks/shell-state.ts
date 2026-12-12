@@ -22,6 +22,12 @@ export type ShellStateChange = "lookup" | "opaque";
 const TEST_PATH_NAME =
   /^(?:bun|bunx|npm|npx|pnpm|yarn|pytest|python\d*(?:\.\d+)?|go|cargo|jest|vitest|mocha|node|uv|poetry|env|timeout|cd|pushd|popd|export|set|source|\.|tail|head|tee|cat|grep|less|command|builtin|exec|command_not_found_handle)$/;
 
+/**
+ * 提示符里能在共用 shell 里改东西的展开：`${x:=…}`、`$((x=1))`、`$[x=1]`。提示符先解反斜杠转义再展开，
+ * `\\${`、`\\044{`（八进制的 `$`）也算。`$(…)` 和反引号在子 shell 里跑，`$PWD` 只是读（Codex 复审 #120）。
+ */
+const PROMPT_ASSIGNS = /\$\{|\$\(\(|\$\[|\\[0-7]/;
+
 /** 实时 shell 自己会在每条命令前后调的名字（shell.ts 的 `cd --`，live-shell.ts 提示符里的 read、printf、local）。 */
 const IMPLICIT_NAME = /^(?:cd|read|printf|local)$/;
 
@@ -405,7 +411,8 @@ function scan(
     else if (/^BASH_(?:CMDS|ALIASES)\b/.test(name)) note("lookup");
     else if (
       /^PS[124]$/.test(name) &&
-      (value === undefined || /[$`]/.test(value))
+      // 值在赋值时就展开（`PS1="$PROMPT"`）的看不到展开成什么；单引号里的 `$` 留到出提示符时才展开，照字看。
+      (value === undefined || target.computed || PROMPT_ASSIGNS.test(value))
     )
       note("opaque");
   };
@@ -679,7 +686,17 @@ function scan(
       }
       case "bind":
         // 实时 shell 用 readline 收命令：改按键绑定能让之后敲进去的命令变成别的（Codex 复审 #120）。
-        note("opaque");
+        // 只列出、查询（-p -P -v -V -s -S -l -X，`-q 功能`，`-m 键位表`）不算。
+        for (let index = 0; index < texts.length; index++) {
+          const text = texts[index] ?? "";
+          if (/^-[pPvVsSlX]+$/.test(text)) continue;
+          if (text === "-q" || text === "-m") {
+            index++;
+            continue;
+          }
+          note("opaque");
+          break;
+        }
         break;
       case "shopt":
         // 只有 `-s` 才打开；`shopt -p / -q extdebug` 只是查（Codex 复审 #120）。

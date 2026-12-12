@@ -1379,3 +1379,35 @@ test("listing builtins and multiline case headers are not shell changes", () => 
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第十二轮）：bind 只查不算；提示符里的普通 `$` 不算，能赋值的展开才算。
+ */
+test("bind queries and ordinary prompts are not shell changes", () => {
+  for (const earlier of [
+    "bind -p",
+    "bind -q complete",
+    "bind -P | head",
+    "PS1='\\u@\\h:\\w\\$ '",
+    "PS1='$ '",
+    "PS1='$(git branch 2>/dev/null) $PWD > '",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "bind -x '\"\\C-m\": x'",
+    "bind -q complete '\"\\C-m\": x'",
+    "PS1='$((x=1)) '",
+    "PS1='\\044{x:=1}'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
