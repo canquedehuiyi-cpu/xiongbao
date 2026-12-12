@@ -1455,3 +1455,48 @@ test("changes inside a pipeline stay in its subshells", () => {
     ),
   ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第十四轮）：`&` 结尾的整条命令在后台子 shell 里跑；`hash` 只列出、`hash -t` 只查询时不改查找表。
+ */
+test("background lists and hash listings are not shell changes", () => {
+  for (const earlier of [
+    'eval "marker=child" & wait',
+    "true && trap 'x' DEBUG & wait",
+    "{ eval x; } & wait",
+    "hash",
+    "hash -l",
+    "hash -t bash",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "sleep 1 & eval x",
+    "sleep 1 &\ntrap 'x' DEBUG",
+    "case x in x) echo;;& *) trap 'x' DEBUG;; esac",
+    "case x in x) echo;& y) eval x;; esac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  for (const earlier of [
+    "hash bun",
+    "hash -r",
+    "hash -d bun",
+    "hash -t -p /bin/true bun",
+    "hash $x",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});

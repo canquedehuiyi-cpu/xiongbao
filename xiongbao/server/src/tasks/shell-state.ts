@@ -360,11 +360,19 @@ const CLOSING_WORDS = new Set(["fi", "done", "esac"]);
  * 每个字是不是在管道的一段里（管道每一段都在子 shell 里跑，Codex 复审 #120）。按 `( )`、`{ }`、if / while / for /
  * case 分层，在同一层里看 `|`。开过 lastpipe 时最后一段可能在共用 shell 里，不算。case 里的 `|` 是模式的分隔，不看。
  * 看错只会把子 shell 当成共用 shell（多挡），不会反过来：只有真看到同层的 `|` 才标。
+ * 以 `&` 结尾的整条命令列表在后台的子 shell 里跑（`eval … & wait`），也标上；`;&`、`;;&` 是 case 的分支结尾，不算。
  */
 function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
   const mask = tokens.map(() => false);
-  type Frame = { start: number; piped: boolean; isCase: boolean };
-  const frames: Frame[] = [{ start: 0, piped: false, isCase: false }];
+  type Frame = {
+    start: number;
+    listStart: number;
+    piped: boolean;
+    isCase: boolean;
+  };
+  const frames: Frame[] = [
+    { start: 0, listStart: 0, piped: false, isCase: false },
+  ];
   const mark = (from: number, to: number) => {
     for (let index = from; index < to; index++) mask[index] = true;
   };
@@ -382,6 +390,7 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
       if (atCommand && OPENING_WORDS.has(text))
         frames.push({
           start: index + 1,
+          listStart: index + 1,
           piped: false,
           isCase: text === "case",
         });
@@ -396,7 +405,12 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
     const op = token.op;
     if (frame.isCase && (op === "|" || op === "(" || op === ")")) continue;
     if (op === "(" || op === "{")
-      frames.push({ start: index + 1, piped: false, isCase: false });
+      frames.push({
+        start: index + 1,
+        listStart: index + 1,
+        piped: false,
+        isCase: false,
+      });
     else if ((op === ")" || op === "}") && frames.length > 1) {
       endPipeline(index);
       frames.pop();
@@ -404,7 +418,12 @@ function pipelineMask(tokens: Token[], lastpipe: boolean): boolean[] {
       mark(frame.start, index);
       frame.piped = true;
       frame.start = index + 1;
-    } else if (PIPELINE_ENDS.has(op)) endPipeline(index);
+    } else if (PIPELINE_ENDS.has(op)) {
+      endPipeline(index);
+      // `a && b &` 整条在后台；紧跟在 `;`、`;;` 后面的 `&` 前面是空的，标不到东西。
+      if (op === "&") mark(frame.listStart, index);
+      if (op !== "&&" && op !== "||") frame.listStart = index + 1;
+    }
   }
   for (const frame of frames.reverse())
     if (frame.piped && !lastpipe) mark(frame.start, tokens.length);
@@ -732,7 +751,14 @@ function scan(
         if (texts.some((text) => text.includes("="))) note("opaque");
         break;
       case "hash":
-        note("lookup");
+        // 只有 `hash 名字`、`-p`、`-d`、`-r` 会改查找表；`hash`、`hash -l`、`hash -t 名字` 只是列出（Codex 复审 #120）。
+        if (
+          args.some((arg) => arg.computed) ||
+          /(?:^| )-\w*[pdr]/.test(flags) ||
+          (!/(?:^| )-\w*t/.test(flags) &&
+            args.some((arg) => !arg.text.startsWith("-")))
+        )
+          note("lookup");
         break;
       case "enable":
         // `enable -f` 载入共享库、`enable -n` 关掉提示符要用的内建命令、`-d` 删掉载入的：都读不出。
