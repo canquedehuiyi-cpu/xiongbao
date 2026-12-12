@@ -322,9 +322,23 @@ export function requiredItemsOf(criteria: string | null | undefined): string[] {
   for (const marked of (criteria ?? "").matchAll(
     /(?<![非不])必需\s*[：:]\s*([^。\n；;]*)/g,
   )) {
-    for (const item of (marked[1] ?? "")
-      .split(/[、，,／/]|\s+(?:和|及)\s+/)
-      .map((part) => part.trim().replace(/等$/, "").trim()))
+    // 反引号里的、点了名的测试命令连同参数先护住再拆：`bun test tests/a.test.ts` 的斜杠不是分隔符（Codex 复审 #107）。
+    const kept: string[] = [];
+    const protectedText = (marked[1] ?? "").replace(
+      /`[^`]*`|\0/g,
+      (span) => `\0${kept.push(span) - 1}\0`,
+    );
+    const guarded = protectedText.replace(
+      TEST_COMMAND_INVOCATION,
+      (span) => `\0${kept.push(span) - 1}\0`,
+    );
+    for (const item of guarded.split(/[、，,／/]|\s+(?:和|及)\s+/).map((part) =>
+      part
+        .replace(/\0(\d+)\0/g, (_m, i: string) => kept[Number(i)] ?? "")
+        .trim()
+        .replace(/等$/, "")
+        .trim(),
+    ))
       if (item.length > 0 && !items.includes(item)) items.push(item);
   }
   return items;
@@ -398,6 +412,19 @@ export function requiredItemMet(
   return parts.length > 0 && parts.every((part) => partMet(part, whole));
 }
 
+/**
+ * 命令比对前的统一写法：合并空白，测试命令本身（`BUN TEST`、`bun run test`）转小写并把裸的 `run test` 折成 `test`；
+ * 参数、路径、脚本后缀保留大小写（`Foo.test.ts` 和 `foo.test.ts` 在区分大小写的文件系统上是两个文件）。
+ * `run test:e2e` 是别的脚本，不折；`bun run test: 12 pass` 里的冒号是正文，照折。卡上的运行记录和自查文字用同一套，
+ * 两道闸门认的写法一致（Codex 复审 #107）。
+ */
+function canonicalCommands(text: string): string {
+  return text
+    .replace(/\s+/g, " ")
+    .replace(TEST_COMMAND, (command) => command.toLowerCase())
+    .replace(/\b(bun|npm|pnpm|yarn) run test(?![\w-]|:\w)/g, "$1 test");
+}
+
 /** 必需项里点了名的测试命令。 */
 const TEST_COMMAND =
   /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b|\bvitest\b|\bjest\b/gi;
@@ -425,9 +452,10 @@ export function isStrictTestKind(required: string): boolean {
 /**
  * 交付物名词要是项名的中心词，也就是在项名结尾（「测试报告」「测试用例清单」「自测截图」）；
  * 「用例全部通过」「测试表现」里的用例、表不算。表只认完整的词（表格、汇总表……），不认单字。
+ * 测试数据、测试环境、测试账号这类测试用的东西也是交上来的东西，不是要跑的测试（Codex 复审 #107，与 shared/rerun.ts 的 TEST_NOUN 一致）。
  */
 const DELIVERABLE_NOUN =
-  /(?:报告|用例|计划|方案|文档|清单|表格|报表|统计表|汇总表|对照表|记录|截图|说明|文件|模板|\breports?)$/i;
+  /(?:报告|用例|计划|方案|文档|清单|表格|报表|统计表|汇总表|对照表|记录|截图|说明|文件|模板|数据|环境|账号|样例|样本|页面|格式|\breports?)$/i;
 
 /**
  * 项名结尾的括注（「测试报告（docx）」）、文件扩展名、标点和短的状态词（「测试报告已上传」「自测截图已附」
@@ -486,9 +514,15 @@ export function fixLinesFor(missing: readonly string[]): string[] {
  * 点名命令后面紧跟的脚本后缀（`npm run test:e2e` 的 `:e2e`）和参数：只认长得像参数的词，以 `-` 开头的开关，
  * 或带 `/`、`.` 的路径（`tests/a.test.ts`、`./...`）。「bun test passes」「bun test 全部通过」后面是说明文字，不算参数。
  */
-const TEST_COMMAND_TAIL =
-  /^(?::[\w:.-]+)?(?:[ \t]+(?:-[\w-]+(?:=[\w@./*:,=-]+)?|[\w@*-]*[./][\w@./*:=-]*))*/;
+const TEST_COMMAND_TAIL_SOURCE =
+  "(?::[\\w:.-]+)?(?:[ \\t]+(?:-[\\w-]+(?:=[\\w@./*:,=-]+)?|[\\w@*-]*[./][\\w@./*:=-]*))*";
+const TEST_COMMAND_TAIL = new RegExp(`^${TEST_COMMAND_TAIL_SOURCE}`);
 const TEST_COMMAND_AT_START = new RegExp(`^(?:${TEST_COMMAND.source})`, "i");
+/** 点了名的测试命令连同参数，拆必需项时整段护住。 */
+const TEST_COMMAND_INVOCATION = new RegExp(
+  `(?:${TEST_COMMAND.source})${TEST_COMMAND_TAIL_SOURCE}`,
+  "gi",
+);
 
 /**
  * 必需项里点了名的测试命令，连同点名的参数和脚本后缀（Codex 复审 #107）：`bun test tests/a.test.ts` 就要跑这一条，
@@ -507,7 +541,7 @@ function namedTestCommands(text: string): string[] {
     // 句末的句号、逗号不是参数的一部分（`./...` 的点不动）。
     commands.push(`${match[0]}${tail}`.replace(/(?<=\w)[.,:;]$/, ""));
   }
-  return commands.map((command) => command.toLowerCase().replace(/\s+/g, " "));
+  return commands.map(canonicalCommands);
 }
 
 const TEST_WORD =
@@ -558,17 +592,13 @@ function testEvidenceFor(required: string): (segment: string) => boolean {
     if (!passEvidenceIn(segment)) return false;
     if (commands.length === 0) return true;
     // 点了名就要同一个命令：npm test 的通过记录不能顶 bun test（交付前审计 F01）。
-    const lower = segment.toLowerCase().replace(/\s+/g, " ");
-    return commands.some((command) => lower.includes(command));
+    const written = canonicalCommands(segment);
+    return commands.some((command) => written.includes(command));
   };
 }
 
 /** 「bun run test」和「bun test」算同一个命令（`bun run test:e2e` 是别的脚本，不折）；比对前去掉多余空白、转小写。 */
-const sameTestCommand = (text: string) =>
-  text
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .replace(/\b(bun|npm|pnpm|yarn) run test(?![\w:-])/g, "$1 test");
+const sameTestCommand = (text: string) => canonicalCommands(text);
 
 /** 一个点了名的测试命令，这张卡里没跑过，或最后一次没通过。 */
 export type MissingTestRun = {
@@ -666,6 +696,15 @@ function testRunOutcome(
   if (at < 0) return undefined;
   if (seps.some((sep) => sep === "|" || sep === "||")) return "uncounted";
   if (seps.slice(at).includes(";")) return "uncounted";
+  // 前面有 exit、return、exec 这类会让 shell 提前结束的命令，退出码 0 说明不了测试跑过（Codex 复审 #107）。
+  if (
+    segments
+      .slice(0, at)
+      .some((segment) =>
+        /^(?:exit|return|exec|logout)\b/.test(segmentCommand(segment)),
+      )
+  )
+    return "uncounted";
   // 经审批执行的那次，结果常常不在任何一轮的事件里（退出码 -1）：和复跑门一样算已运行、结果待核，不挡。
   if (run.approved && run.exitCode === -1) return "pending";
   if (run.exitCode === 0) return "passed";
@@ -732,7 +771,7 @@ export function missingTestRunReason(
     line.why === "failed"
       ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
       : line.ignored
-        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 接了管道、|| 或后面还接着别的命令，看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
+        ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 接了管道、||，前面有 exit 之类会提前结束的命令，或后面还接着别的命令，看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
         : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 的记录。${line.similar ? `卡上跑过的是 \`${line.similar}\`，必需项点名的是 \`${line.command}\`，请按点名的命令原样运行一次。` : ""}用 computer_run_command 实际跑一次，通过后再交。`,
   );
   return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;

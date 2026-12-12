@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import {
+  isStrictTestKind,
   missingTestRunReason,
+  requiredItemMet,
+  requiredItemsOf,
   requiredTestRunsMissing,
 } from "../src/tasks/evidence-gate";
 import type { CardCommandRun } from "../src/tasks/rerun-gate";
@@ -278,4 +281,70 @@ test("a test command inside a shell comment is not a run of it", () => {
   expect(
     requiredTestRunsMissing(["bun test"], [ran("echo a#b && bun test", 0)]),
   ).toEqual([]);
+});
+
+/*
+ * Codex 复审 #107 第二轮。
+ */
+test("a path in a named command survives splitting the criteria into items (P1)", () => {
+  for (const criteria of [
+    "必需：bun test tests/a.test.ts",
+    "必需：`bun test tests/a.test.ts`、交付说明",
+  ]) {
+    const items = requiredItemsOf(criteria);
+    expect(items[0]).toBe(
+      criteria.includes("`")
+        ? "`bun test tests/a.test.ts`"
+        : "bun test tests/a.test.ts",
+    );
+    expect(
+      requiredTestRunsMissing(items, [ran("bun test tests/a.test.ts", 0)]),
+    ).toEqual([]);
+  }
+  // 普通的斜杠照旧拆开。
+  expect(requiredItemsOf("必需：发票/收据")).toEqual(["发票", "收据"]);
+});
+
+test("a run that exits before reaching the test is not a run of it (P2)", () => {
+  for (const command of [
+    "exit 0; bun test",
+    "exit 0 && bun test",
+    "return 0; bun test",
+    "exec true; bun test",
+  ])
+    expect(
+      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
+});
+
+test("arguments of a named command keep their case (P2)", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test Foo.test.ts"],
+      [ran("bun test foo.test.ts", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", command: "bun test Foo.test.ts" }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test Foo.test.ts"],
+      [ran("BUN TEST Foo.test.ts", 0)],
+    ),
+  ).toEqual([]);
+});
+
+test("test resources are things to hand in, not test runs (P2)", () => {
+  for (const item of ["测试数据", "测试环境", "测试账号"]) {
+    expect(isStrictTestKind(item)).toBe(false);
+    expect(requiredItemMet(item, `交付物：${item}.zip`)).toBe(true);
+  }
+  expect(isStrictTestKind("测试全部通过")).toBe(true);
+});
+
+test("bun run test in the checks counts for a named bun test, as it does in the runs (P2)", () => {
+  expect(
+    requiredItemMet("bun test", "", ["bun run test: 12 pass, 0 fail"]),
+  ).toBe(true);
+  expect(
+    requiredItemMet("npm run test:e2e", "", ["npm test: 3 pass, 0 fail"]),
+  ).toBe(false);
 });
