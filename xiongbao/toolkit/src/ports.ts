@@ -112,7 +112,7 @@ export type TurnScope = <T>(
     cardOwnedByCaller?: boolean;
     runRef?: string;
     boardCard?: boolean;
-    continuation?: { snapshot: { runId: string } };
+    continuation?: { snapshot: { runId: string; cardRef?: string } };
   },
   run: () => Promise<T>,
 ) => Promise<T>;

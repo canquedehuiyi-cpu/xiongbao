@@ -89,11 +89,21 @@ export type TaskProjector = {
     runRef: string;
     approvalId: string;
     pipelineRunId?: string;
+    /**
+     * The card the asking run works for, when its key is not that run's id (`ApprovalContinuation`'s
+     * `cardRef`): a routine's card, or the card a carried-on turn hangs on.
+     */
+    cardRef?: string;
   }): Promise<void>;
   resumed(input: {
     tenantId: string;
     approvalId: string;
     failed: boolean;
+    /**
+     * Nothing carries the turn on (an approval withdrawn without a resume): the card is left where
+     * the turn's own end left it, as if it had never been parked.
+     */
+    withdrawn?: boolean;
   }): Promise<void>;
   finished(input: {
     tenantId: string;
@@ -102,6 +112,13 @@ export type TaskProjector = {
     failed?: boolean;
     pipelineRunId?: string;
     onlyUnsettled?: boolean;
+    /** A close after a person's decision: a card their denial ended stays failed. */
+    keepFailed?: boolean;
+    /**
+     * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
+     * left open parks the card too (`withQuestionParking`).
+     */
+    runId?: string;
   }): Promise<void>;
   reviewed(input: { tenantId: string; taskId: string }): Promise<boolean>;
   /**
@@ -539,8 +556,15 @@ export function createTaskProjector(
           .where(
             and(
               eq(tasks.tenantId, input.tenantId),
-              runOf(input.runRef),
+              input.cardRef
+                ? or(runOf(input.runRef), eq(tasks.runRef, input.cardRef))
+                : runOf(input.runRef),
               notInArray(tasks.status, [...ENDED]),
+              /*
+               * Not for a request already decided or withdrawn: the park is written without waiting
+               * and may land after that (审计 F04). A question's key is no request, and parks.
+               */
+              sql`not exists (select 1 from ${approvalRequests} where ${approvalRequests.tenantId} = ${input.tenantId} and ${approvalRequests.id} = ${input.approvalId} and ${approvalRequests.status} <> 'pending')`,
               ...(input.pipelineRunId
                 ? [
                     sql`exists (select 1 from ${groupTaskRuns} where ${groupTaskRuns.id} = ${input.pipelineRunId} and ${groupTaskRuns.tenantId} = ${input.tenantId} and ${groupTaskRuns.status} = 'awaiting_action')`,
@@ -562,9 +586,12 @@ export function createTaskProjector(
              * ended by one round: it goes back to its coworker (spec 2026-11-15-delivery-loop §3) --
              * unless it was handed in, which a round after the hand-in does not undo (`needsAction`).
              */
-            status: input.failed
-              ? sql`case when ${tasks.tracked} and ${tasks.status} = 'awaiting_review' then ${tasks.status} when ${tasks.tracked} then 'running'::task_status else 'failed'::task_status end`
-              : sql`case when ${tasks.tracked} and ${tasks.status} = 'awaiting_review' then ${tasks.status} else 'running'::task_status end`,
+            status: input.withdrawn
+              ? // 没人再接着做：停着的卡回到这一轮结束时本该有的样子（跟进的卡回到员工手里）。
+                sql`case when ${tasks.status} <> 'needs_action' then ${tasks.status} when ${tasks.tracked} then 'running'::task_status else 'awaiting_review'::task_status end`
+              : input.failed
+                ? sql`case when ${tasks.tracked} and ${tasks.status} = 'awaiting_review' then ${tasks.status} when ${tasks.tracked} then 'running'::task_status else 'failed'::task_status end`
+                : sql`case when ${tasks.tracked} and ${tasks.status} = 'awaiting_review' then ${tasks.status} else 'running'::task_status end`,
             pendingApprovalId: null,
             updatedAt: new Date(),
           })
@@ -587,13 +614,14 @@ export function createTaskProjector(
          * `tasks/delivery.ts`'s `runEnded`. Not an ended card either (reviewed or cancelled): a run that
          * ends after the person ended the work must not bring the card back.
          *
-         * 一轮停在审批上就结束了（审批续跑另起一轮接着做）：这一轮开的审批还没人决定，卡就还在等人
-         * （需要操作，挂着这条审批），不是「待查收」。不然决定之后 `resumed` 按审批 id 找不到这张卡：
-         * 允许了也不回到进行中，拒绝了也不结束（审计 F04）。没做完的一轮照旧记失败。
+         * 一轮停在审批上就结束了（审批续跑另起一轮接着做）：卡挂着的审批（`needsAction` 停上去的）还没人
+         * 决定，卡就还在等人（需要操作），不是「待查收」。不然决定之后 `resumed` 按审批 id 找不到这张卡：
+         * 允许了也不回到进行中，拒绝了也不结束（审计 F04）。已经决定或撤回的审批不算。没做完的一轮照旧
+         * 记失败。
          */
         const waiting = input.failed
           ? null
-          : sql`(select ${approvalRequests.id} from ${approvalRequests} where ${approvalRequests.tenantId} = ${input.tenantId} and ${approvalRequests.runId} = ${input.runRef} and ${approvalRequests.status} = 'pending' order by ${approvalRequests.createdAt} desc limit 1)`;
+          : sql`(select ar.id from approval_requests ar where ar.tenant_id = ${input.tenantId} and ar.id = "tasks"."pending_approval_id" and ar.status = 'pending')`;
         await database
           .update(tasks)
           .set({
@@ -613,6 +641,7 @@ export function createTaskProjector(
               ...(input.onlyUnsettled
                 ? [sql`${tasks.status} in ('running', 'needs_action')`]
                 : []),
+              ...(input.keepFailed ? [sql`${tasks.status} <> 'failed'`] : []),
               ...(input.pipelineRunId
                 ? [
                     sql`exists (select 1 from ${groupTaskRuns} where ${groupTaskRuns.id} = ${input.pipelineRunId} and ${groupTaskRuns.tenantId} = ${input.tenantId} and ${groupTaskRuns.status} not in ('aborted', 'failed'))`,

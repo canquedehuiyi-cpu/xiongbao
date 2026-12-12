@@ -1886,6 +1886,11 @@ export function createGroupConversations(deps: {
      * its status (`finished` skips it) and records the round instead (`tasks/delivery.ts`).
      */
     round?: { taskId: string | null; said?: string },
+    /**
+     * A close after a person's decision (an approval's carry-on): a card their denial ended
+     * (`resumed`) stays failed rather than being read as an answer to review (审计 F04).
+     */
+    afterDecision = false,
   ): Promise<void> {
     if (!deps.board) return;
     const logged = (error: unknown) =>
@@ -1923,6 +1928,7 @@ export function createGroupConversations(deps: {
         runRef: runId,
         failed,
         ...(deliverableRef ? { deliverableRef } : {}),
+        ...(afterDecision ? { keepFailed: true } : {}),
       });
     } catch (error) {
       logged(error);
@@ -2793,6 +2799,8 @@ export function createGroupConversations(deps: {
           agentId,
           runIdFor(row.id),
           false,
+          undefined,
+          true,
         );
         const shown: GroupTurn = {
           ownerUserId: row.ownerUserId,
@@ -2895,6 +2903,8 @@ export function createGroupConversations(deps: {
           agentId,
           runIdFor(row.id),
           false,
+          undefined,
+          true,
         );
         const turn: GroupTurn = {
           ownerUserId: row.ownerUserId,

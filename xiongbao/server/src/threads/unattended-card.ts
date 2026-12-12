@@ -73,7 +73,11 @@ export function suppressedCardRef(): string | undefined {
   return store.getStore()?.cardRef;
 }
 
-const carriedOnCard = new AsyncLocalStorage<string>();
+const carriedOnCard = new AsyncLocalStorage<{
+  runRef: string;
+  /** The run that took it: the carried-on turn itself, the first run accepted in the frame. */
+  takenBy?: string;
+}>();
 
 /**
  * Run `body` -- the rest of a turn that stopped for a person (an approval, an answer at the computer)
@@ -84,14 +88,29 @@ const carriedOnCard = new AsyncLocalStorage<string>();
  * settled: a denial ends the card (`resumed` in `tasks/projector.ts`), and the turn that only says it
  * did not do the thing does not bring it back to 待查收. Set by `serverTurnScope`
  * (`routines/run-turn.ts`) for a continuation whose caller owns no card; read at `run()`.
+ *
+ * ONLY THE CARRIED-ON TURN ITSELF. A turn it starts from inside (a subagent, a hop) runs in the same
+ * async frame, and is other work with a card of its own: the first run accepted here takes the card,
+ * and no other run does (`carriedOnCardRef`), whichever entry it comes through.
  */
 export function carryOnRunnerCard<T>(runRef: string, body: () => T): T {
-  return carriedOnCard.run(runRef, () => personChat.exit(body));
+  return carriedOnCard.run({ runRef }, () => personChat.exit(body));
 }
 
-/** The run id of the turn whose card the turn now being accepted carries on (`carryOnRunnerCard`). */
-export function carriedOnCardRef(): string | undefined {
-  return carriedOnCard.getStore();
+/**
+ * The key of the card the run `runId`, now being accepted, carries on (`carryOnRunnerCard`): for the
+ * first run accepted in that frame, and again for that same run, never for a run started inside it.
+ */
+export function carriedOnCardRef(runId: string): string | undefined {
+  const carried = carriedOnCard.getStore();
+  if (!carried) return undefined;
+  carried.takenBy ??= runId;
+  return carried.takenBy === runId ? carried.runRef : undefined;
+}
+
+/** Run `body` outside any carried-on turn's frame: a turn it starts is its own work. */
+export function apartFromCarriedOnCard<T>(body: () => T): T {
+  return carriedOnCard.exit(body);
 }
 
 const hung = new AsyncLocalStorage<true>();

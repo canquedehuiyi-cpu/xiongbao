@@ -122,7 +122,12 @@ export function createApprovalQuestions(
      * the run's card was finished. The tenant the card is parked under is the one on the claimed question
      * row, read in that tenant's frame, never the caller's default.
      */
-    async parkRun(input: { tenantId: string; runRef: string }) {
+    async parkRun(input: {
+      tenantId: string;
+      runRef: string;
+      /** The run that asked, when the card is keyed by something else (a carried-on turn's). */
+      runId?: string;
+    }) {
       if (!board) return false;
       const [open] = await runAsTenant(
         input.tenantId,
@@ -134,7 +139,9 @@ export function createApprovalQuestions(
               and(
                 eq(workItems.kind, "person.question"),
                 eq(workItems.tenantId, input.tenantId),
-                sql`${workItems.payload}->>'runId' = ${input.runRef}`,
+                input.runId
+                  ? sql`${workItems.payload}->>'runId' in (${input.runRef}, ${input.runId})`
+                  : sql`${workItems.payload}->>'runId' = ${input.runRef}`,
                 isNull(workItems.finishedAt),
               ),
             )
@@ -292,7 +299,11 @@ export function withQuestionParking(
       await board.finished(input);
       if (input.failed || input.pipelineRunId) return;
       await questions
-        .parkRun({ tenantId: input.tenantId, runRef: input.runRef })
+        .parkRun({
+          tenantId: input.tenantId,
+          runRef: input.runRef,
+          ...(input.runId ? { runId: input.runId } : {}),
+        })
         .catch((error) => console.error("task projection failed", error));
     },
   };
