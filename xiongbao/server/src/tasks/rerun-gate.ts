@@ -102,6 +102,8 @@ export type CardCommandRun = {
    * 它留下的也碰不到后面的。没说的（实时 shell、旧版电脑）照共用的 shell 看。
    */
   freshShell?: boolean;
+  /** 电脑说这条根本没打进 shell（有人在终端里跑着别的，agent-computer `ShellResult.notRun`）。 */
+  notRun?: boolean;
 };
 
 /** 审批存储里，这张卡上经审批放行执行过（或已批准待执行）的一条命令。 */
@@ -234,6 +236,7 @@ export function cardCommandRuns(
       at: call.at,
       toolCallId: id,
       ...(result.freshShell === true ? { freshShell: true } : {}),
+      ...(result.notRun === true ? { notRun: true } : {}),
     });
   }
   return runs.sort((a, b) => a.at - b.at);

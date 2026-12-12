@@ -1597,6 +1597,13 @@ test("case-body pipelines, tab-prefixed heredoc lines and fresh shells", () => {
       [ran("bun() { :; }", 0), fresh("bun test", 0)],
     ),
   ).toEqual([]);
+  // 电脑说没打进 shell 的（终端被人占着）什么也没改。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [{ ...ran("eval marker=ready", 1), notRun: true }, ran("bun test", 0)],
+    ),
+  ).toEqual([]);
   // 实时 shell 里那次照旧挡。
   expect(
     requiredTestRunsMissing(

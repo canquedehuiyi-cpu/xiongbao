@@ -1316,8 +1316,8 @@ export function requiredTestRunsMissing(
           tainted = undefined;
         }
         // 这次运行本身改的，从下一次起才算数：同一条里的花招由白名单管。在它自己的 shell 里跑的改不到共用的
-        // shell，也不受它影响（Codex 复审 #120）。
-        if (run.freshShell) continue;
+        // shell，也不受它影响；电脑说根本没打进 shell 的什么也没改（Codex 复审 #120）。
+        if (run.freshShell || run.notRun) continue;
         const kind = shellStateChange(run.command, shell);
         if (kind && changed?.kind !== "opaque")
           changed = { by: run.command, kind };

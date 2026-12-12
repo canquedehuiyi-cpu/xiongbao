@@ -674,9 +674,11 @@ describe("cardCommandRuns", () => {
         stdout: "",
         stderr: "",
         freshShell: "true",
+        notRun: true,
       }),
     ]);
     expect(runs.map((run) => run.freshShell)).toEqual([true, undefined]);
+    expect(runs.map((run) => run.notRun)).toEqual([undefined, true]);
   });
 
   test("别的工具和没有结果的调用不算", () => {
