@@ -31,6 +31,40 @@ jobs:
               -t "xiongbao:t18-audit-$flavor" .
             echo "AUDIT_IMAGE_BYTES $flavor $(docker image inspect -f '{{.Size}}' "xiongbao:t18-audit-$flavor")"
           done
+      - name: Measure uncompressed layer bytes for both saved images
+        run: |
+          cat > "$RUNNER_TEMP/image-layers.py" <<'PY'
+          import gzip
+          import io
+          import json
+          import sys
+          import tarfile
+
+          sizes = {}
+          manifest = None
+          with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
+              for member in archive:
+                  if not member.isfile():
+                      continue
+                  name = member.name.removeprefix("./")
+                  if name == "manifest.json":
+                      manifest = json.load(archive.extractfile(member))
+                  elif name.endswith("layer.tar") or name.startswith("blobs/sha256/"):
+                      source = io.BufferedReader(archive.extractfile(member))
+                      magic = source.peek(4)
+                      if magic.startswith(b"\x1f\x8b"):
+                          with gzip.GzipFile(fileobj=source) as layer:
+                              sizes[name] = sum(len(block) for block in iter(lambda: layer.read(1 << 20), b""))
+                      elif not magic.startswith(b"\x28\xb5\x2f\xfd"):
+                          sizes[name] = member.size
+          assert manifest is not None and len(manifest) == 1, "Expected one exported image"
+          layers = [name.removeprefix("./") for name in manifest[0]["Layers"]]
+          assert all(name in sizes for name in layers), "Unsupported exported layer compression"
+          print("AUDIT_UNCOMPRESSED_LAYER_BYTES", sys.argv[1], sum(sizes[name] for name in layers))
+          PY
+          for flavor in standard full; do
+            docker image save "xiongbao:t18-audit-$flavor" | python3 "$RUNNER_TEMP/image-layers.py" "$flavor"
+          done
       - name: Boot the standard variant with an isolated external PostgreSQL
         run: |
           image=xiongbao:t18-audit-standard
@@ -76,13 +110,13 @@ jobs:
             done
             return 1
           }
-          docker run -d --name "$documented" "$common[@]" "$image" >/dev/null
+          docker run -d --name "$documented" "${common[@]}" "$image" >/dev/null
           documented_ok=false
           if wait_health "$documented"; then documented_ok=true; fi
           echo "AUDIT_DOCUMENTED_STARTUP_HEALTHY=$documented_ok"
           docker logs "$documented" 2>&1 | grep -F 'ROLE_WRITER_DATABASE_URL is required' || true
           docker rm -f "$documented" >/dev/null
-          docker run -d --name "$control" "$common[@]" \
+          docker run -d --name "$control" "${common[@]}" \
             -e "ROLE_WRITER_DATABASE_URL=$writer_url" "$image" >/dev/null
           if wait_health "$control"; then
             echo 'AUDIT_CONTROL_STARTUP_HEALTHY=true'
