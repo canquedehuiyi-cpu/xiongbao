@@ -185,3 +185,35 @@ test("连接器里的招聘与组群工具用中文名和一句给人看的话�
   expect(within(zone as HTMLElement).getByText("查看员工和群组")).toBeDefined();
   expect(within(zone as HTMLElement).getByText("起草新员工")).toBeDefined();
 });
+
+test("个人版常开的定时任务工具也用中文名，不画工具名和写给模型的说明（反重力审计 P1-5）", async () => {
+  const names = [
+    "create_routine",
+    "list_routines",
+    "update_routine",
+    "delete_routine",
+    "create_trigger",
+    "list_triggers",
+    "pause_trigger",
+    "resume_trigger",
+    "delete_trigger",
+    "create_goal",
+    "list_goals",
+    "update_goal",
+    "run_goal",
+    "pause_goal",
+    "resume_goal",
+    "complete_goal",
+  ];
+  const view = draw("connectors", {
+    tools: names.map((toolName) => ({ ref: `routines/${toolName}`, toolName })),
+  });
+  const section = await view.findByText("连接器");
+  const zone = (section.closest("section") ?? view.container) as HTMLElement;
+  const text = zone.textContent ?? "";
+  for (const name of names) expect(text).not.toContain(name);
+  expect(text).not.toContain("提议里的 id");
+  expect(within(zone).getByText("新建定时任务")).toBeDefined();
+  expect(within(zone).getByText("新建目标")).toBeDefined();
+  expect(within(zone).getByText("新建触发条件")).toBeDefined();
+});

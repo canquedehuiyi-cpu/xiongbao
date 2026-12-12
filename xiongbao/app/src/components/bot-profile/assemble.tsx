@@ -40,6 +40,7 @@ import {
 } from "@/lib/knowledge/queries";
 import { useManagePaths } from "@/lib/manage-paths";
 import { isBrokeredProvenance } from "@/lib/plugins/brokered";
+import { toolCopy } from "@/lib/plugins/builtin-tool-copy";
 import {
   invalidatePlugins,
   setPluginGrantMutationOptions,
@@ -55,7 +56,6 @@ import {
   type PluginTool,
   pluginsPageQueryOptions,
 } from "@/lib/plugins/queries";
-import { toolCopy } from "@/lib/plugins/builtin-tool-copy";
 import { cn } from "@/lib/utils";
 
 /**
