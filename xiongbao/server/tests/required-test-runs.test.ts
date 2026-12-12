@@ -1141,3 +1141,35 @@ test("printing traps does not taint", () => {
       ),
     ).toEqual([]);
 });
+
+/*
+ * Codex 复审 #120（第五轮）：heredoc 开头的命令照常看；内建命令往 BASH_CMDS 里写也算。
+ */
+test("a heredoc before the command name and builtin writes to the lookup table are caught", () => {
+  for (const [earlier, kind] of [
+    ["<<EOF trap 'bun(){ :; }' DEBUG\nEOF", "opaque"],
+    ["cat <<EOF; trap 'x' DEBUG\nhi\nEOF", "opaque"],
+    ["printf -v BASH_CMDS[bun] %s /bin/true", "lookup"],
+    ["read BASH_CMDS[bun] <<< /bin/true", "lookup"],
+    ['x=BASH_; printf -v "${x}CMDS[bun]" %s /bin/true', "opaque"],
+    ['read "$v" <<< /bin/true', "opaque"],
+  ] as const)
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind } }]);
+  for (const earlier of [
+    "cat <<EOF > notes.txt\ntrap x DEBUG\nEOF",
+    "read -r line < file.txt",
+    'export PATH="$HOME/bin:$PATH"',
+    'printf -v now "%s" "$(date)"',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+});

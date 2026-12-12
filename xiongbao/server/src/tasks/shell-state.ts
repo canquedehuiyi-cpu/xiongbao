@@ -191,8 +191,9 @@ function tokenize(command: string): Token[] {
           at++;
         }
       }
+      // 结束词已经读掉：留一个不带目标的记号，后面的字照常是命令名（`<<EOF trap … DEBUG`，Codex 复审 #120）。
       if (read) heredocs.push(delimiter);
-      tokens.push({ op: "<<" });
+      tokens.push({ op: read ? HEREDOC_READ : "<<" });
     } else if (/^(?:&&|\|\||;;|\|&)$/.test(two)) {
       end();
       tokens.push({ op: two });
@@ -222,6 +223,36 @@ function tokenize(command: string): Token[] {
   end();
   return tokens;
 }
+
+/**
+ * 这些内建命令把值写进参数点名的变量：`printf -v 名字`、`read 名字…`、`mapfile 名字`、`getopts 选项 名字`、
+ * `declare / typeset / local / export / readonly 名字=…`。返回点名变量的那些参数。
+ */
+function writtenVariables(name: string, args: Word[]): Word[] {
+  const plain = args.filter((arg) => !arg.text.startsWith("-"));
+  switch (name) {
+    case "printf": {
+      const at = args.findIndex((arg) => /^-\w*v$/.test(arg.text));
+      return at >= 0 && args[at + 1] ? [args[at + 1] as Word] : [];
+    }
+    case "read":
+    case "mapfile":
+    case "readarray":
+    case "declare":
+    case "typeset":
+    case "local":
+    case "export":
+    case "readonly":
+      return plain;
+    case "getopts":
+      return plain.slice(1, 2);
+    default:
+      return [];
+  }
+}
+
+/** 结束词已经读掉的 heredoc：不是分隔符，也没有目标。 */
+const HEREDOC_READ = "<<…";
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
 /** 这些字后面跟着的还是命令位置。 */
@@ -312,6 +343,10 @@ function scan(
   let redirectTarget = false;
   while (at < tokens.length) {
     const token = tokens[at] as Token;
+    if ("op" in token && token.op === HEREDOC_READ) {
+      at++;
+      continue;
+    }
     if ("op" in token) {
       redirectTarget = ["<", ">", "<<", "<<<"].includes(token.op);
       if (token.op === "(") subshell++;
@@ -355,6 +390,7 @@ function scan(
     for (; next < tokens.length; next++) {
       const item = tokens[next] as Token;
       if ("op" in item) {
+        if (item.op === HEREDOC_READ) continue;
         if (["<", ">", "<<", "<<<"].includes(item.op)) {
           skipTarget = true;
           continue;
@@ -367,6 +403,13 @@ function scan(
       }
       args.push(item.word);
     }
+    // 参数里写 BASH_CMDS / BASH_ALIASES 也算（`printf -v BASH_CMDS[bun] …`、`read BASH_CMDS[bun] <<< …`，Codex 复审 #120）。
+    if (args.some((arg) => /\bBASH_(?:CMDS|ALIASES)\b/.test(arg.text)))
+      note("lookup");
+    // 往参数点名的变量里写的内建命令：变量名是拼出来的，就读不出写的是谁。
+    const varNames = writtenVariables(word.text, args);
+    if (varNames.some((arg) => /[$`]/.test(arg.text.split("=")[0] ?? "")))
+      note("opaque");
     const following = tokens[next];
     const afterThat = tokens[next + 1];
     const name = word.text;
