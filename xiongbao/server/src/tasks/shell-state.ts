@@ -173,11 +173,25 @@ function tokenize(command: string): Token[] {
       end();
       at += command[at + 2] === "-" ? 3 : 2;
       while (command[at] === " " || command[at] === "\t") at++;
-      const match = /^(['"]?)([^\s'"<>;&|()]+)\1/.exec(command.slice(at));
-      if (match) {
-        heredocs.push(match[2] ?? "");
-        at += match[0].length;
+      // 结束词照 shell 去掉引号和反斜杠：`<<\\EOF`、`<<'E'OF`、`<<"EOF"` 都以 `EOF` 那一行结束（Codex 复审 #120）。
+      let delimiter = "";
+      let read = false;
+      while (at < command.length && !/[\s<>;&|()]/.test(command[at] ?? "")) {
+        const char = command[at] ?? "";
+        read = true;
+        if (char === "\\") {
+          delimiter += command[at + 1] ?? "";
+          at += 2;
+        } else if (char === "'" || char === '"') {
+          const close = command.indexOf(char, at + 1);
+          delimiter += command.slice(at + 1, close < 0 ? undefined : close);
+          at = close < 0 ? command.length : close + 1;
+        } else {
+          delimiter += char;
+          at++;
+        }
       }
+      if (read) heredocs.push(delimiter);
       tokens.push({ op: "<<" });
     } else if (/^(?:&&|\|\||;;|\|&)$/.test(two)) {
       end();
@@ -226,22 +240,71 @@ const LEADS = new Set([
 /** 不改变后面跑的是谁的前缀：`builtin eval`、`command eval`、`exec eval`。 */
 const PREFIXES = new Set(["builtin", "command", "exec"]);
 
-/** 一次运行有没有在共用的 shell 里改过之后命令的含义。 */
+/**
+ * 一张卡上前面几次运行定义过的函数里，调用时会改共用 shell 的那些（名字 → 改法）。函数体在定义时不执行，
+ * 调用时才算（Codex 复审 #120）：`cleanup() { trap - ERR; }` 只定义不算，之后调 `cleanup` 才算。
+ */
+export type ShellFunctions = Map<string, ShellStateChange>;
+
+const worse = (
+  a: ShellStateChange | undefined,
+  b: ShellStateChange,
+): ShellStateChange => (a === "opaque" ? a : b);
+
+/** 从 `{` 或 `(` 起找配对的那一个，返回它的下标；找不到返回 undefined。 */
+function closingIndex(tokens: Token[], open: number): number | undefined {
+  const first = tokens[open];
+  if (!first || !("op" in first)) return undefined;
+  const close = first.op === "{" ? "}" : ")";
+  let depth = 0;
+  for (let at = open; at < tokens.length; at++) {
+    const token = tokens[at] as Token;
+    if (!("op" in token)) continue;
+    if (token.op === first.op) depth++;
+    else if (token.op === close && --depth === 0) return at;
+  }
+  return undefined;
+}
+
+/**
+ * 一次运行有没有在共用的 shell 里改过之后命令的含义。`functions` 是这张卡上前面几次运行留下的函数，
+ * 这次定义的会记进去，这次调用到的照它们的改法算。
+ */
 export function shellStateChange(
   command: string,
+  functions: ShellFunctions = new Map(),
 ): ShellStateChange | undefined {
   const tokens = tokenize(command);
   let worst: ShellStateChange | undefined;
   // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算（Codex 复审 #120）。按括号配对数层数；
   // 多出来的 `)`（case 的模式）不让层数变负。
   let subshell = 0;
+  // 正在读的函数体（可以套着）：里面的改动记到函数上，不算这次运行的。
+  const bodies: {
+    name: string;
+    end: number;
+    subshell: number;
+    kind?: ShellStateChange;
+  }[] = [];
   const note = (kind: ShellStateChange) => {
-    if (subshell === 0 && worst !== "opaque") worst = kind;
+    const body = bodies.at(-1);
+    if (subshell !== (body?.subshell ?? 0)) return;
+    if (body) body.kind = worse(body.kind, kind);
+    else worst = worse(worst, kind);
   };
   let at = 0;
   let atCommand = true;
   let redirectTarget = false;
   while (at < tokens.length) {
+    for (
+      let body = bodies.at(-1);
+      body && at > body.end;
+      body = bodies.at(-1)
+    ) {
+      bodies.pop();
+      if (body.kind) functions.set(body.name, body.kind);
+      else functions.delete(body.name);
+    }
     const token = tokens[at] as Token;
     if ("op" in token) {
       redirectTarget = ["<", ">", "<<", "<<<"].includes(token.op);
@@ -311,7 +374,21 @@ export function shellStateChange(
     if (functionName !== undefined) {
       if (functionName.includes("/")) note("opaque");
       else if (TEST_PATH_NAME.test(functionName)) note("lookup");
-      at = next;
+      // 函数体：`{ … }` 或 `( … )`，前面可以有 `()` 和换行。别的写法（`f() if …`）照执行看，多看了不会漏。
+      let open = next;
+      const opAt = (index: number) => {
+        const item = tokens[index];
+        return item && "op" in item ? item.op : undefined;
+      };
+      if (opAt(open) === "(" && opAt(open + 1) === ")") open += 2;
+      while (opAt(open) === ";") open++;
+      const close =
+        opAt(open) === "{" || opAt(open) === "("
+          ? closingIndex(tokens, open)
+          : undefined;
+      if (close !== undefined)
+        bodies.push({ name: functionName, end: close, subshell });
+      at = close !== undefined ? open : next;
       atCommand = true;
       continue;
     }
@@ -330,6 +407,9 @@ export function shellStateChange(
         continue;
       }
     }
+    // 调到前面定义过、会改 shell 的函数。
+    const called = functions.get(name);
+    if (called) note(called);
     const flags = args
       .filter((arg) => arg.text.startsWith("-"))
       .map((arg) => arg.text)
@@ -337,8 +417,8 @@ export function shellStateChange(
     const texts = args.map((arg) => arg.text);
     switch (name) {
       case "alias":
-        if (texts.some((text) => TEST_PATH_NAME.test(text.split("=")[0] ?? "")))
-          note("lookup");
+        // 开了 expand_aliases 之后任何别名都能展开成 eval、trap（`alias later=eval`），看名字拦不住（Codex 复审 #120）。
+        if (texts.some((text) => text.includes("="))) note("opaque");
         break;
       case "hash":
       case "enable":
@@ -385,6 +465,10 @@ export function shellStateChange(
     }
     at = next;
     atCommand = false;
+  }
+  for (const body of bodies.reverse()) {
+    if (body.kind) functions.set(body.name, body.kind);
+    else functions.delete(body.name);
   }
   return worst;
 }

@@ -806,7 +806,6 @@ test("a function or alias left in the shared shell by an earlier call taints a l
     "bun() { return 0; }",
     "function bun { :; }",
     "cd() { bun(){ :; }; }",
-    "alias bun=true",
     "hash -p /bin/true bun",
     "BASH_CMDS[bun]=/bin/true",
     "export -f bun",
@@ -837,6 +836,8 @@ test("a trap, eval or non-file source left in the shared shell makes later runs 
     "trap 'return 0' DEBUG",
     "shopt -s extdebug",
     "set -T",
+    "alias bun=true",
+    "shopt -s expand_aliases; alias later=eval",
     "eval \"$(printf 'b%sn(){ :;}' u)\"",
     "source <(echo 'bun(){ :; }')",
     ". /dev/stdin <<< 'bun(){ :; }'",
@@ -986,7 +987,6 @@ test("shadowing a setup command or a pipeline filter taints later runs", () => {
     "pushd() { :; }",
     "popd() { :; }",
     "tail() { cat >/dev/null; }",
-    "alias source=true",
   ])
     expect(
       requiredTestRunsMissing(
@@ -1044,4 +1044,63 @@ test("changes confined to a subshell do not taint", () => {
       [ran("(echo hi); trap 'x' DEBUG", 0), ran("/usr/bin/env bun test", 0)],
     ),
   ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三轮）：heredoc 结束词照 shell 去引号；函数体定义时不执行，调用时才算。
+ */
+test("a heredoc delimiter is read with quote removal", () => {
+  for (const earlier of [
+    "cat <<\\EOF\nhello\nEOF\nbun() { :; }",
+    "cat <<'E'OF\nhello\nEOF\nbun() { :; }",
+    'cat <<"EOF"\nhello\nEOF\nbun() { :; }',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "lookup" } }]);
+});
+
+test("a function body counts when the function is called, not when it is defined", () => {
+  for (const earlier of [
+    "cleanup() { trap - ERR; }",
+    'later() { eval "$@"; }',
+    "f() { g() { trap 'x' DEBUG; }; }",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const runs of [
+    ['later() { eval "$@"; }', "later 'trap x DEBUG'"],
+    ["later() { eval \"$@\"; }; later 'bun(){ :; }'"],
+    ["f() { trap 'x' DEBUG; }", "g() { f; }", "g"],
+    ["f() { g() { trap 'x' DEBUG; }; }", "f", "g"],
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [
+          ...runs.map((command) => ran(command, 0)),
+          ran("/usr/bin/env bun test", 0),
+        ],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 重新定义成无害的，之前的改法就不算了；子 shell 里的函数体也不算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("f() { trap 'x' DEBUG; }", 0),
+        ran("f() { echo hi; }", 0),
+        ran("f", 0),
+        ran("f() ( trap 'x' DEBUG ); f", 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
 });
