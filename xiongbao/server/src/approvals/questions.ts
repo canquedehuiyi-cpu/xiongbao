@@ -116,7 +116,7 @@ export type ApprovalQuestions = ReturnType<typeof createApprovalQuestions>;
 export function createApprovalQuestions(
   database: Database,
   authorise: (question: PersonQuestion) => Promise<void>,
-  board?: Pick<TaskProjector, "needsAction" | "resumed">,
+  board?: Pick<TaskProjector, "needsAction" | "resumed" | "finished">,
 ) {
   const owned = (owner: string, key?: string) =>
     and(
@@ -235,6 +235,7 @@ export function createApprovalQuestions(
       });
       // The tenant of the row claimed and locked below, for the board after the commit.
       let claimedTenant: string | undefined;
+      let question: PersonQuestion = parsed.data;
       const outcome = await database.transaction(async (tx) => {
         const [row] = await tx
           .select()
@@ -246,6 +247,9 @@ export function createApprovalQuestions(
         if (row.finishedAt)
           throw new ApprovalRefusedError("You already answered this question.");
         claimedTenant = row.tenantId;
+        // The question as locked: a park that landed since the read above wrote the card it waits on.
+        const lockedQuestion = questionSchema.safeParse(row.payload);
+        question = lockedQuestion.success ? lockedQuestion.data : parsed.data;
         if (group) {
           await tx
             .update(workItems)
@@ -275,7 +279,7 @@ export function createApprovalQuestions(
             key: id,
             payload: {
               ownerUserId: owner,
-              question: parsed.data,
+              question,
               response: answer,
             },
           })
@@ -292,10 +296,28 @@ export function createApprovalQuestions(
       // Answered: every card parked on this question goes back to work (spec I3), after the commit,
       // under the tenant of the row that was claimed and locked above.
       // A board write never decides whether an answer was saved: it is logged, not thrown.
-      if (board && claimedTenant)
-        await board
-          .resumed({ tenantId: claimedTenant, approvalId: id, failed: false })
-          .catch((error) => console.error("task projection failed", error));
+      if (board && claimedTenant) {
+        /*
+         * Answered in the open conversation, the work goes on as that conversation's next turn, on its
+         * own card: nothing would ever close this one, so it goes to review now (审计 F04). Otherwise
+         * the card goes back to work and the answer's turn closes it.
+         */
+        const moved =
+          "continueHere" in outcome
+            ? board.finished({
+                tenantId: claimedTenant,
+                runRef: questionCardRef(question),
+                onlyUnsettled: true,
+              })
+            : board.resumed({
+                tenantId: claimedTenant,
+                approvalId: id,
+                failed: false,
+              });
+        await moved.catch((error) =>
+          console.error("task projection failed", error),
+        );
+      }
       return outcome;
     },
     /**

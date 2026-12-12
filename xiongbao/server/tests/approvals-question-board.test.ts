@@ -343,3 +343,75 @@ test("a question asked on its own card keeps naming its own run", async () => {
   expect(question.cardRef).toBeUndefined();
   expect(questionCardRef(question)).toBe(runRef);
 });
+
+test("an answer given in the conversation closes the card the question parked, not left in 进行中 (审计 F04)", async () => {
+  const { taskId, runRef, key } = await askingRun("in-conversation");
+  await board.finished({ tenantId: owner, runRef });
+  expect((await ownerCard(taskId))?.status).toBe("needs_action");
+  const outcome = await runAsTenant(owner, () =>
+    questions.respond(owner, key, "就合到 main", { inConversation: true }),
+  );
+  expect(outcome).toEqual({ id: key, continueHere: true });
+  const card = await ownerCard(taskId);
+  // The conversation's next turn carries the work on its own card; this one waits for review.
+  expect(card?.status).toBe("awaiting_review");
+  expect(card?.pendingApprovalId).toBeNull();
+});
+
+test("an answer queued while the card is being parked still names the card (审计 F04)", async () => {
+  const cardRef = `run-race-card-${suite}`;
+  const askedBy = `run-race-asker-${suite}`;
+  const taskId = await board.opened({
+    tenantId: owner,
+    title: "停卡和回答撞在一起",
+    executorAgentId: `agent-${suite}`,
+    source: "chat",
+    runRef: cardRef,
+  });
+  const key = `question-race-${suite}`;
+  questionKeys.push(key);
+  await runAsTenant(
+    owner,
+    async () =>
+      await database.insert(workItems).values({
+        kind: "person.question",
+        key,
+        payload: {
+          actorId: owner,
+          botId: `bot-${suite}`,
+          threadId: `thread-race-${suite}`,
+          runId: askedBy,
+          question: "撞车：发给谁？",
+          mode: "completed_question",
+        },
+      }),
+  );
+  // The park lands after the answer read the question and before it locked the row.
+  const racing = createApprovalQuestions(
+    database,
+    async () => {
+      await board.finished({
+        tenantId: owner,
+        runRef: cardRef,
+        runId: askedBy,
+      });
+    },
+    plainBoard,
+  );
+  await runAsTenant(owner, () => racing.respond(owner, key, "发给李四"));
+  const [queued] = await runAsTenant(
+    owner,
+    async () =>
+      await database
+        .select({ payload: workItems.payload })
+        .from(workItems)
+        .where(
+          and(eq(workItems.kind, "person.response"), eq(workItems.key, key)),
+        ),
+  );
+  const question = personQuestionSchema.parse(
+    (queued?.payload as { question?: unknown } | undefined)?.question,
+  );
+  expect(questionCardRef(question)).toBe(cardRef);
+  expect((await ownerCard(taskId))?.status).toBe("running");
+});
