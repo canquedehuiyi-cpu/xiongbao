@@ -319,6 +319,7 @@ tests/external-hire.test.tsx
 tests/external-marks.test.tsx
 tests/failed-send-attachments.test.tsx
 tests/feishu-binding.test.tsx
+tests/file-version-download.test.tsx
 tests/first-conversation-greeting.test.ts
 tests/fitted-window.test.ts
 tests/fixed-employees.test.tsx
@@ -357,6 +358,7 @@ tests/harness-mark.test.tsx
 tests/heartbeat-settings.test.tsx
 tests/help-handback.test.tsx
 tests/history-loading.test.ts
+tests/home-attachments.test.tsx
 tests/home-fallback-routing.test.tsx
 tests/home-skill-commands.test.tsx
 tests/home-starters.test.tsx
@@ -500,6 +502,7 @@ tests/scroll-to-card.test.tsx
 tests/search-text.test.ts
 tests/self-host-banner.test.tsx
 tests/send-glide.test.ts
+tests/serve-security-headers.test.ts
 tests/serve.test.ts
 tests/server-computer-tools.test.tsx
 tests/server-run-chat.test.tsx

@@ -6,7 +6,6 @@ import {
   useRouter,
   useSearch,
 } from "@tanstack/react-router";
-import type { Segment } from "prompt-area/helpers";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { AgentCard } from "@/components/agents/agent-card";
@@ -20,6 +19,7 @@ import {
 } from "@/components/channels/composer";
 import { WorkingNow } from "@/components/channels/working-now";
 import {
+  type StarterPick,
   StarterPrompts,
   useStarterPlan,
 } from "@/components/home/starter-prompts";
@@ -50,7 +50,7 @@ import {
   CoworkerRoutingRefusedError,
   routeMessage,
 } from "@/lib/channels/route";
-import { useStartChannel } from "@/lib/channels/start";
+import { firstMessagePreview, useStartChannel } from "@/lib/channels/start";
 import { appConfig } from "@/lib/generated/application-config";
 import { newId } from "@/lib/new-id";
 import { useAnyBotSkillCommands } from "@/lib/plugins/skill-commands";
@@ -118,7 +118,11 @@ function RouteComponent() {
   const [restores, setRestores] = useState(0);
   // The draft an example under the box filled in (§5.7.1): in the box, addressed to the Bot it
   // recommends, and not sent. A failed start coming back replaces it, as it replaces anything else.
-  const [picked, setPicked] = useState<Segment[] | null>(null);
+  // 要附件的示例（「整理这份附件」）同时打开选文件（审计 F10）。`files` 是点示例时输入框里已经放着的附件，
+  // 跟着草稿进新的输入框；已经有附件时不再弹选文件。
+  const [picked, setPicked] = useState<
+    (StarterPick & { files: readonly File[] }) | null
+  >(null);
   /*
    * Whether the box has words in it: an example then asks before it replaces them. A ref, read when
    * an example is clicked: as state, the re-render on the first keystroke moved the caret, and the
@@ -127,6 +131,11 @@ function RouteComponent() {
   const boxEmpty = useRef(true);
   const noteBoxEmpty = useCallback((empty: boolean) => {
     boxEmpty.current = empty;
+  }, []);
+  /** 输入框里本地放着、还没上传的附件，点示例时读：示例换掉字，不换掉附件。 */
+  const boxFiles = useRef<readonly File[]>([]);
+  const noteBoxFiles = useCallback((files: readonly File[]) => {
+    boxFiles.current = files;
   }, []);
   // 一位都派不了活时，「先选模型」只算本人的员工：别人的员工本人改不了它的模型（终审 #21）。
   const starterPlan = useStarterPlan(roster, (agentId) =>
@@ -181,11 +190,19 @@ function RouteComponent() {
   const startBehind = async (pendingId: string, draft: ComposerDraft) => {
     // A `/` skill stays at the start of the words, where the server finds it and gives the Bot its
     // instructions, only if the Bot holds it (server/src/plugins/picked-skill.ts).
+    // 附件先放在输入框里（`deferUploads`），和新对话页一样由开始对话的流程在建好对话之后上传。
+    const files = draft.files ?? [];
     try {
       if (draft.agentId) {
         // Recorded and started as one sequence, shared with `/channel/new`: the person already
         // decided, and the trail has to say so wherever they decided it.
-        await startChosen(draft.agentId, draft.text, undefined, pendingId);
+        await startChosen(
+          draft.agentId,
+          draft.text,
+          undefined,
+          pendingId,
+          files,
+        );
         return;
       }
       let agentId: string | undefined;
@@ -201,11 +218,13 @@ function RouteComponent() {
         agentId = fallback?.id;
       }
       if (!agentId) throw new Error("没有可以接收这条消息的员工，请刷新页面。");
-      await start(agentId, draft.text, undefined, pendingId);
+      await start(agentId, draft.text, undefined, pendingId, files);
     } catch (caught) {
+      // 附件和字一起回到首页的输入框（审计 F10）：没开始成的对话，选过的文件也不该丢。
       stashFailedStart({
         text: draft.text,
         error: caught instanceof Error ? caught.message : "对话没能开始。",
+        ...(files.length > 0 ? { files } : {}),
       });
       if (router.state.location.pathname === pendingStartPath(pendingId))
         await navigate({ replace: true, to: "/" });
@@ -250,6 +269,14 @@ function RouteComponent() {
           onPasteCapture={() => {
             typed.current = true;
           }}
+          // 选了文件、拖进来文件也算写过（审计 F10）：之前那条没开始成时，不拿它把选好的附件冲掉。
+          onChangeCapture={(event) => {
+            if ((event.target as HTMLInputElement).type === "file")
+              typed.current = true;
+          }}
+          onDropCapture={() => {
+            typed.current = true;
+          }}
         >
           {/*
            * The starter tour (a first-run list that sends on a click) and the examples under the box
@@ -270,15 +297,27 @@ function RouteComponent() {
             agents={withGroupMembers(roster, toGroupOptions(groups, roster))}
             commands={skillCommands}
             className="w-full max-w-2xl"
+            // 还没有对话：附件先放在输入框里，发出第一条消息、对话建好之后再上传，和新对话页一样（审计 F10）。
+            deferUploads
             disabled={!fallback}
             // The box reads its words once, when it mounts; a start that fails while this page is
             // open, or an example picked under it, is a new box with them in it.
             key={restores}
             onEmptyChange={noteBoxEmpty}
+            onFilesChange={noteBoxFiles}
             {...(restored
-              ? { initialValue: restored.text }
+              ? {
+                  initialValue: restored.text,
+                  ...(restored.files ? { initialFiles: restored.files } : {}),
+                }
               : picked
-                ? { initialValue: picked, autoFocus: true }
+                ? {
+                    initialValue: picked.draft,
+                    autoFocus: true,
+                    initialFiles: picked.files,
+                    pickFilesOnMount:
+                      picked.attach && picked.files.length === 0,
+                  }
                 : asked
                   ? { initialValue: asked, autoFocus: true }
                   : {})}
@@ -288,8 +327,9 @@ function RouteComponent() {
               // both is what kept send looking dead for seconds.
               setError(null);
               const pendingId = newId();
+              // 占位页画的那一条：带附件时说一句附件正在上传，和新对话页一样。
               beginPendingStart(pendingId, {
-                text: draft.text,
+                text: firstMessagePreview(draft.text, draft.files ?? []),
                 agentId: draft.agentId,
               });
               await navigate({
@@ -332,13 +372,15 @@ function RouteComponent() {
             disabled={pending}
             plan={starterPlan}
             replaces={() => !boxEmpty.current}
-            onPick={(draft) => {
+            onPick={(pick) => {
               setRestored(null);
               setError(null);
-              setPicked(draft);
+              setPicked({ ...pick, files: boxFiles.current });
               setRestores((count) => count + 1);
               // Filled, not typed: a start that fails now comes back over it, as over a fresh box.
-              typed.current = false;
+              // Unless the person's own attachments came along: those are theirs, so the failed
+              // start stays stashed for the next home page rather than replacing them (审计 F10).
+              typed.current = boxFiles.current.length > 0;
             }}
           />
         </div>

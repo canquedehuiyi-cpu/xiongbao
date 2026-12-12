@@ -37,7 +37,7 @@ import {
   agentListQueryOptions,
   agentQueryOptions,
 } from "@/lib/agents/queries";
-import { useStartChannel } from "@/lib/channels/start";
+import { firstMessagePreview, useStartChannel } from "@/lib/channels/start";
 import { modelCatalogueQueryOptions } from "@/lib/models/queries";
 import { useDraftModel } from "@/lib/models/run-model";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
@@ -75,19 +75,6 @@ type UnreadableRecipient = AgentProfile & { readonly unreadable: true };
 /** 群组的第一条消息带着附件时说的话：现在还不行，以及怎么办。 */
 const GROUP_ATTACHMENTS_REFUSED =
   "群组的第一条消息还不能带附件。请先移除附件，或者只留一位员工。";
-
-/**
- * 对话建好之前先画出来的那一条。带附件时附件还在上传，没有地方可指，所以只用一句话说明；对话打开后换成
- * 真正的那一条，附件在里面。
- */
-function firstMessagePreview(text: string, files: readonly File[]): string {
-  if (files.length === 0) return text;
-  const uploading =
-    files.length === 1
-      ? `正在上传附件：${files[0]?.name ?? ""}`
-      : `正在上传 ${files.length} 个附件`;
-  return text ? `${text}\n\n${uploading}` : uploading;
-}
 
 function unreadableRecipient(id: string): AgentProfile {
   const placeholder = {

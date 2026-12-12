@@ -235,6 +235,11 @@ export async function verifyWorkspaceFiles(input: {
           };
           continue;
         }
+        // 没查完（太大，后面的部件没看）：不算坏，也不能算核对过（交付前审计 F06）。
+        if (verdict.unchecked) {
+          results[index] = { kind: "unverified" };
+          continue;
+        }
       }
 
       results[index] = { kind: "ok" };

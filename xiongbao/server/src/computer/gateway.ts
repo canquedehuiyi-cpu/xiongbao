@@ -20,6 +20,7 @@
  * The refs are opaque to the caller precisely so that the server holds the mapping.
  */
 
+import { createHash } from "node:crypto";
 import { DECLINED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
 import type {
   ControlRequestInput,
@@ -3829,7 +3830,23 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        () => post<WriteFileResult>(seat, "/files/write", input, signal),
+        async () => {
+          const saved = await post<WriteFileResult>(
+            seat,
+            "/files/write",
+            input,
+            signal,
+          );
+          // 整份写入：写下的就是这段文字，它的摘要就是这一版（见 `WriteFileResult.sha256`）。
+          return input.append === true
+            ? saved
+            : {
+                ...saved,
+                sha256: createHash("sha256")
+                  .update(input.contents, "utf8")
+                  .digest("hex"),
+              };
+        },
       );
     },
 

@@ -547,3 +547,18 @@ test("activeUserCount 排除 revoked_access 停用成员，groupCostSummary 合�
   expect(summary.totals.unknownUsageCalls).toBeGreaterThanOrEqual(1);
   expect(summary.totals.complete).toBe(false);
 });
+
+/*
+ * 交付前审计 F12（2026-12-12）：同一位管理员，按普通用户身份取财务会话取不到，按管理员身份取得到——
+ * 定时任务执行器原来写死普通用户，所以管理员的定时任务被记成「会话不存在」。执行器现在按真实角色取。
+ */
+test("an administrator outside the finance group reaches its channel only when read with the real role", async () => {
+  const asUser = await runAsTenant(adminUser, () =>
+    channelStore.get({ id: adminUser, role: "user" }, chFinance),
+  );
+  const asAdmin = await runAsTenant(adminUser, () =>
+    channelStore.get({ id: adminUser, role: "admin" }, chFinance),
+  );
+  expect(asUser).toBeNull();
+  expect(asAdmin?.id).toBe(chFinance);
+});
