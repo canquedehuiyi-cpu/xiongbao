@@ -797,3 +797,93 @@ test("a self-check with passing evidence meets 自测", () => {
   ).toBe(true);
   expect(requiredItemMet("自测", "", ["自测：未运行"])).toBe(false);
 });
+
+/*
+ * Codex 复审 #107（跟进）：Linux 上一张卡的命令共用一个长驻 bash，前一次调用改的函数、别名、trap 会留到后一次。
+ */
+test("a function or alias left in the shared shell by an earlier call taints a later bare run", () => {
+  for (const earlier of [
+    "bun() { return 0; }",
+    "function bun { :; }",
+    "cd() { bun(){ :; }; }",
+    "alias bun=true",
+    "hash -p /bin/true bun",
+    "BASH_CMDS[bun]=/bin/true",
+    "export -f bun",
+    "ls\nbun () { :; }",
+  ]) {
+    const missing = requiredTestRunsMissing(
+      ["bun test"],
+      [ran(earlier, 0), ran("bun test", 0)],
+    );
+    expect(missing).toMatchObject([
+      { why: "not_run", tainted: { by: earlier, kind: "lookup" } },
+    ]);
+    expect(missingTestRunReason(missing)).toContain("/usr/bin/env bun test");
+    // 绝对路径的 env 绕开函数、别名和 hash：算数。
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toEqual([]);
+  }
+});
+
+test("a trap, eval or non-file source left in the shared shell makes later runs unverifiable", () => {
+  for (const earlier of [
+    "trap 'return 0' DEBUG",
+    "shopt -s extdebug",
+    "set -T",
+    "eval \"$(printf 'b%sn(){ :;}' u)\"",
+    "source <(echo 'bun(){ :; }')",
+    ". /dev/stdin <<< 'bun(){ :; }'",
+    // bash 连带斜杠的名字也会先找函数：/usr/bin/env 也能被盖掉。
+    "/usr/bin/env() { return 0; }",
+    "function /usr/bin/env { :; }",
+    // 引号、反斜杠、builtin / command 前缀拆开的 eval，和变量、命令替换拼出的命令名。
+    "builtin eval 'bun(){ :; }'",
+    "command eval 'bun(){ :; }'",
+    "\\eval 'bun(){ :; }'",
+    "ev''al 'bun(){ :; }'",
+    "e=eval; $e 'bun(){ :; }'",
+    "`echo eval` 'bun(){ :; }'",
+    "$'\\x65val' 'bun(){ :; }'",
+  ]) {
+    const missing = requiredTestRunsMissing(
+      ["bun test"],
+      [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+    );
+    expect(missing).toMatchObject([
+      { why: "not_run", tainted: { kind: "opaque" } },
+    ]);
+    expect(missingTestRunReason(missing)).toContain("告诉用户");
+  }
+});
+
+test("ordinary earlier commands do not taint later runs", () => {
+  for (const earlier of [
+    'export PATH="$HOME/.bun/bin:$PATH"',
+    "source .venv/bin/activate",
+    ". venv/bin/activate && pip install -r requirements.txt",
+    'eval "$(pyenv init -)"',
+    'eval "$(conda shell.bash hook)"',
+    "cat > run.sh <<'EOF'\nmain() { echo hi; }\nEOF",
+    "grep -rn 'alias' README.md",
+    "set -euo pipefail; bun install",
+    "trap 'rm -f tmp' EXIT",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  // 改动在测试通过之后才发生：之前那次通过照样算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("bun test", 0), ran("bun() { :; }", 0)],
+    ),
+  ).toEqual([]);
+});
