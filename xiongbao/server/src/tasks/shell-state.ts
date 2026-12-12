@@ -769,7 +769,19 @@ function scan(
       case "declare":
       case "typeset":
       case "readonly":
-        if (/(?:^| )-\w*f/.test(flags)) note("lookup");
+        if (/(?:^| )-\w*f/.test(flags)) {
+          // `declare -f`、`typeset -f 名字` 只是打印函数定义，不改查找（Codex 复审 #120）。
+          const display =
+            (name === "declare" || name === "typeset") &&
+            args.every(
+              (arg) =>
+                !arg.computed &&
+                !arg.text.startsWith("+") &&
+                !arg.text.includes("=") &&
+                (!arg.text.startsWith("-") || /^-[fFp]+$/.test(arg.text)),
+            );
+          if (!display) note("lookup");
+        }
         if (texts.some((text) => /^BASH_(?:CMDS|ALIASES)\b/.test(text)))
           note("lookup");
         break;

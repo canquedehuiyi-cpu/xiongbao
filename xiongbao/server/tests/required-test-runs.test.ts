@@ -1467,6 +1467,9 @@ test("background lists and hash listings are not shell changes", () => {
     "hash",
     "hash -l",
     "hash -t bash",
+    "declare -f",
+    "typeset -f helper",
+    "declare -fp helper other",
   ])
     expect(
       requiredTestRunsMissing(
@@ -1492,6 +1495,10 @@ test("background lists and hash listings are not shell changes", () => {
     "hash -d bun",
     "hash -t -p /bin/true bun",
     "hash $x",
+    "declare -fx bun",
+    "declare -f -t bun",
+    "typeset +x -f bun",
+    "export -f bun",
   ])
     expect(
       requiredTestRunsMissing(
