@@ -12,6 +12,7 @@ import type { Database } from "../db/client";
 import { threadRuns, threads } from "../db/schema";
 import { scrubCommand } from "../telemetry/scrub";
 import { runAsTenant } from "../tenant/context";
+import { markModelFree } from "../threads/model-free";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import type { DispatchTarget } from "./channel";
 import type { DeviceQueue, QueuedNotice, QueuedOrigin } from "./queue";
@@ -225,6 +226,7 @@ class FixedReply extends AbstractAgent {
     private readonly text: string,
   ) {
     super({ agentId });
+    markModelFree(this);
   }
 
   run(input: { threadId: string; runId: string }): Observable<BaseEvent> {

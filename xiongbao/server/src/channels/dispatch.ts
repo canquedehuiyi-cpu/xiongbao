@@ -175,6 +175,11 @@ export type ChannelDispatchDeps = {
   workspaceFilesOf?: AutoDeliveryReader["workspaceFilesOf"];
   eventsPersisted?: AutoDeliveryReader["eventsPersisted"];
   deviceIdOf?(agentId: string): Promise<string | null>;
+  /**
+   * F03：被派活的员工有没有模型可调（`models/run-credential.ts` 的 `modelNotConnected`）。返回错误就是没有：
+   * 在排队、开卡（开卡即扣本月任务）之前拒绝，把它的中文原话作为 400 回给发消息的人。省略即不检查。
+   */
+  modelNotConnected?(agentId: string): Promise<Error | null>;
 };
 
 function reasonOf(error: unknown): string {
@@ -379,6 +384,9 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         );
       const bot = await deps.bot(actor, body.agentId);
       if (!bot) throw new ChannelDispatchNotFoundError();
+      // F03：这一轮根本调不到模型，就不排队、不开卡、不扣额度，在门口说清楚。
+      const noModel = await deps.modelNotConnected?.(bot.id);
+      if (noModel) throw new ChannelDispatchRefusedError(noModel.message);
 
       const runId = dispatchRunId(actor.id, channel.id, body.id);
       const offered = await deps.queue.offer({

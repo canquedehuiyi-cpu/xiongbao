@@ -62,7 +62,10 @@ import { createEvidenceGate } from "../src/tasks/evidence-gate";
 import { createNudgeRuns, handoverText } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  PostgresAgentRunner,
+  whenRunPersisted,
+} from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -92,6 +95,13 @@ const profiles = createAgentProfileStore(
 const suite = randomUUID().slice(0, 8);
 const tenants: string[] = [];
 const hired: string[] = [];
+/**
+ * Each harness's runs still going when the file ends, stopped. A nudge's round reaches the computer
+ * and waits there for ever (nothing here answers it); left running, its writer flushes every five
+ * seconds through this file's database, which `afterAll` closes, and every later file of the shard
+ * logs `ERR_POSTGRES_CONNECTION_CLOSED` for it.
+ */
+const leftRunning: (() => Promise<void>)[] = [];
 configureBotLifecycle({ database });
 /** The tools an external employee does not hold, which nothing it is told may name. */
 const TOOL_NAMES = /accept_task|deliver_task|request_extension/;
@@ -113,6 +123,8 @@ async function until(
 }
 
 afterAll(async () => {
+  // A stop that does not land is waited for some seconds per conversation: more than a hook's default 5.
+  for (const stop of leftRunning.splice(0)) await stop();
   // The pause switch reads this file's database, which closes below: later suites must not inherit it.
   resetBotLifecycleForTests();
   for (const id of tenants) {
@@ -145,7 +157,7 @@ afterAll(async () => {
     database.delete(users).where(inArray(users.id, tenants)),
   );
   await database.$client.close();
-});
+}, 30_000);
 
 /** A hirer with an external employee on a computer, and the server that runs it. */
 async function harness(
@@ -265,6 +277,35 @@ async function harness(
     relay.fromRunner(from, { agentId, ...frame });
     await relay.drain(from);
   };
+  /** Every conversation a turn was asked in: a nudge's round runs in its card's, which is one of them. */
+  const conversations = new Set<string>();
+  leftRunning.push(() =>
+    runAsTenant(tenantId, async () => {
+      for (const threadId of conversations) {
+        // Best effort: a cleanup that cannot stop a run says so and does not fail the file.
+        try {
+          if (await runner.isRunning({ threadId })) {
+            await runner.stop({ threadId });
+            await until(
+              async () => !(await runner.isRunning({ threadId })),
+              "a run left going to stop",
+            );
+          }
+          // Every run's last write lands before the database closes.
+          const runs = await database
+            .select({ id: threadRuns.id })
+            .from(threadRuns)
+            .where(eq(threadRuns.threadId, threadId));
+          for (const run of runs) await whenRunPersisted(run.id);
+        } catch (error) {
+          console.warn(
+            `a run left going in ${threadId} was not stopped`,
+            error,
+          );
+        }
+      }
+    }),
+  );
 
   /**
    * The person says `text` in `threadId`; resolves with the run's id and, once it ends, its events.
@@ -279,6 +320,7 @@ async function harness(
     options: { dispatched?: boolean } = {},
   ) => {
     const runId = `acpdl-run-${randomUUID().slice(0, 8)}`;
+    conversations.add(threadId);
     const events: BaseEvent[] = [];
     const filed = options.dispatched
       ? runAsTenant(tenantId, () =>

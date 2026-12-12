@@ -295,6 +295,9 @@ export function createApprovalStore(
               tenantId: row.ownerUserId,
               runRef: row.runId,
               approvalId: row.id,
+              ...(row.action.continuation?.cardRef
+                ? { cardRef: row.action.continuation.cardRef }
+                : {}),
             })
             .catch((error) => console.error("task projection failed", error));
         }
@@ -516,7 +519,7 @@ export function createApprovalStore(
         )
         .orderBy(desc(approvalRules.createdAt));
     },
-    policy: createPolicyStore(database),
+    policy: createPolicyStore(database, board),
     /*
      * A check-in task's conversation, found by the thread an action names: the task's own turn, the
      * turn an approval carries on, and the person replying there all run in that thread. Started from
@@ -589,7 +592,11 @@ async function teamRuleRows(executor: Database) {
   return rows.map(ruleRow);
 }
 
-function createPolicyStore(database: Database): ApprovalPolicyStore {
+function createPolicyStore(
+  database: Database,
+  /** The board a withdrawn request's parked card is let go on (`withdrawPending`). */
+  board?: TaskProjector,
+): ApprovalPolicyStore {
   const audit = createAuditStore(database);
   /** One Bot's floors as the CURRENT frame sees them: its owner's row, or the defaults. */
   const securityOf = async (
@@ -1055,6 +1062,22 @@ function createPolicyStore(database: Database): ApprovalPolicyStore {
         });
         if (!done) continue;
         withdrawn.push(request.id);
+        /*
+         * A card parked on this request would otherwise wait on a request nobody can decide any more,
+         * and could not be filed away (审计 F04). Withdrawn with nothing to carry the turn on, it goes
+         * back to where the turn's own end left it; carried on, it is running again, as after a
+         * decision, until that turn closes it. An external employee's request is its permission
+         * bridge's to settle (`agents/acp/permissions.ts`), as in `decide`.
+         */
+        if (board && !isAcpAction(request.action))
+          await board
+            .resumed({
+              tenantId: owner,
+              approvalId: request.id,
+              failed: false,
+              ...(options.resume === false ? { withdrawn: true } : {}),
+            })
+            .catch((error) => console.error("task projection failed", error));
         await recordAuditEvent(audit, {
           eventType: "approval.withdrawn",
           targetType: "approval",

@@ -22,6 +22,7 @@
  * can be tested against a temporary directory instead of being taken on trust.
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   constants,
   type FileHandle,
@@ -45,6 +46,7 @@ import {
   resolve,
   sep,
 } from "node:path";
+import { FILE_VERSION_MAX_BYTES } from "../../shared/file-version";
 import {
   ARTIFACT_LIST_LIMIT,
   ARTIFACT_SCAN_LIMIT,
@@ -54,6 +56,12 @@ import {
 
 /** Most turn snapshots one workspace keeps at once. */
 const ARTIFACT_MARK_LIMIT = 50;
+
+/**
+ * 一轮清单里最多为多少字节算版本（SHA-256）。轮末要在时限内答完，清单里排在后面、超出这个总量的
+ * 文件就不带版本，它们的链接仍是当前版本。
+ */
+const ARTIFACT_VERSION_BUDGET = 4 * FILE_VERSION_MAX_BYTES;
 
 export class WorkspacePathError extends Error {
   constructor(message: string) {
@@ -958,6 +966,25 @@ export function createWorkspace(
     return { files, scanned, scanTruncated };
   }
 
+  /** 一个文件此刻内容的 SHA-256；读不了、比 {@link FILE_VERSION_MAX_BYTES} 大就没有。 */
+  async function versionOf(path: string): Promise<string | undefined> {
+    try {
+      const opened = await api.download(path);
+      if (opened.bytes > FILE_VERSION_MAX_BYTES) {
+        if (opened.body instanceof ReadableStream)
+          await opened.body.cancel().catch(() => undefined);
+        return undefined;
+      }
+      const bytes = new Uint8Array(
+        await new Response(opened.body).arrayBuffer(),
+      );
+      if (bytes.byteLength > FILE_VERSION_MAX_BYTES) return undefined;
+      return createHash("sha256").update(bytes).digest("hex");
+    } catch {
+      return undefined;
+    }
+  }
+
   const api = {
     resolvePath,
 
@@ -1006,8 +1033,22 @@ export function createWorkspace(
         });
       }
       changed.sort((a, b) => b.modifiedMs - a.modifiedMs);
+      const listed = changed.slice(0, ARTIFACT_LIST_LIMIT);
+      /*
+       * 每个列出的文件带上它此刻内容的 SHA-256（审计 F05）：清单里的下载链接据此指明「这一轮留下的
+       * 是哪一版」，之后同名文件被换掉、哪怕一样大，下载路由也认得出来。太大、超出这一轮的总量、
+       * 读不了的文件不带，链接就是当前版本。按最新的先算，和清单的顺序一样。
+       */
+      let budget = ARTIFACT_VERSION_BUDGET;
+      for (const file of listed) {
+        if (file.bytes > FILE_VERSION_MAX_BYTES || file.bytes > budget)
+          continue;
+        budget -= file.bytes;
+        const version = await versionOf(file.path);
+        if (version !== undefined) file.sha256 = version;
+      }
       return {
-        files: changed.slice(0, ARTIFACT_LIST_LIMIT),
+        files: listed,
         scanned,
         scanTruncated,
         omitted: Math.max(0, changed.length - ARTIFACT_LIST_LIMIT),

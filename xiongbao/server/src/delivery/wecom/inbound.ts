@@ -135,6 +135,11 @@ export function createWeComInbound(deps: WeComInboundDeps) {
       const result = await engine.handleMessage(message, signal);
       return { kind: "message", ...result };
     },
+    /** 后台处理消息失败时回告发消息的人（见 `delivery/inbound-tasks.ts`）；事件（含卡片点击）不回。 */
+    async notifyMessageFailure(fields: Record<string, string>) {
+      const message = parseWeComMessageFields(fields);
+      if (message) await engine.notifyMessageFailure(message);
+    },
     cards: engine.cards satisfies ChatCardBuilder,
   };
 }

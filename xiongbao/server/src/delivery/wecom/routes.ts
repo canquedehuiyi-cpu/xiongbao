@@ -67,7 +67,20 @@ export type WeComWebhookDeps = {
   store: Pick<ChatAppStore, "getConnection">;
   resolveSecret(): Promise<WeComAppSecret | null>;
   onXmlEvent(fields: Record<string, string>): Promise<unknown>;
+  /** 当前时间（毫秒），测试注入；默认 `Date.now`。 */
+  now?: () => number;
 };
+
+/** 企业微信回调 URL 上 timestamp 允许的偏差（秒），防止截获的旧请求被重放。 */
+export const WECOM_WEBHOOK_MAX_SKEW_SEC = 300;
+
+function freshWeComTimestamp(timestamp: string, nowMs: number): boolean {
+  if (!/^\d{1,12}$/.test(timestamp)) return false;
+  return (
+    Math.abs(Math.floor(nowMs / 1000) - Number(timestamp)) <=
+    WECOM_WEBHOOK_MAX_SKEW_SEC
+  );
+}
 
 function splitWeComAppId(appId: string): {
   corpId: string;
@@ -366,6 +379,7 @@ export function createWeComRoutes(deps: WeComRoutesDeps) {
 
 export function createWeComWebhookRoutes(deps: WeComWebhookDeps) {
   const routes = new Hono();
+  const now = deps.now ?? Date.now;
   routes.use("*", bodyLimit({ maxSize: 256 * 1024 }));
 
   routes.get("/", async (c) => {
@@ -383,6 +397,7 @@ export function createWeComWebhookRoutes(deps: WeComWebhookDeps) {
     const echostr = c.req.query("echostr") ?? "";
 
     if (
+      !freshWeComTimestamp(timestamp, now()) ||
       !verifyWeComSignature({
         token: secret.token,
         timestamp,
@@ -432,6 +447,7 @@ export function createWeComWebhookRoutes(deps: WeComWebhookDeps) {
     const encrypt = outer.Encrypt ?? "";
     if (
       !encrypt ||
+      !freshWeComTimestamp(timestamp, now()) ||
       !verifyWeComSignature({
         token: secret.token,
         timestamp,

@@ -370,6 +370,11 @@ export type WriteFileResult = {
   path: string;
   bytes: number;
   appended: boolean;
+  /**
+   * 整份写入时，写下的这一版的 SHA-256（十六进制）：对话里「保存了文件」那一行的链接带着它，点开时
+   * 文件若已被改过，下载路由如实说出来（`shared/file-version.ts`）。追加不知道整份文件是什么，不报。
+   */
+  sha256?: string;
 };
 
 /**

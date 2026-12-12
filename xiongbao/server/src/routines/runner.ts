@@ -98,6 +98,16 @@ export function createRoutineRunner(options: {
   accessRevokedOf?: (userId: string) => Promise<boolean>;
   /** Which of the owner's machines this coworker's actions run on, in device mode. */
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
+  /**
+   * F03：这位内置员工这一轮有没有模型可调（`models/run-credential.ts` 的 `modelNotConnected`，在 owner 的帧里问）。
+   * 给出错误就在问额度、开卡之前跳过这次触发。
+   */
+  modelNotConnected?: (agentId: string) => Promise<Error | null>;
+  /**
+   * The owner with their real role (交付前审计 F12). Read at each firing, so a role taken away since the
+   * routine was made counts. Without it, or when it cannot be read, the owner is a plain user.
+   */
+  actorFor?: (userId: string) => Promise<AgentActor>;
 }): RoutineRunner {
   const {
     routineStore,
@@ -190,8 +200,24 @@ export function createRoutineRunner(options: {
     }
 
     const { routineId, ownerUserId, agentId, channelId, instruction } = context;
-    // Everything below is done AS the owner: their channel, their thread, their grants.
-    const owner: AgentActor = { id: ownerUserId, role: "user" };
+    // Everything below is done AS the owner: their channel, their thread, their grants -- and their
+    // role, so an administrator outside a department's group still reaches the channel they can open
+    // (交付前审计 F12). A role that cannot be read is a plain user's, never more.
+    let owner: AgentActor = { id: ownerUserId, role: "user" };
+    if (options.actorFor) {
+      try {
+        const actor = await options.actorFor(ownerUserId);
+        if (actor.id === ownerUserId) owner = actor;
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            type: "routine-owner-role-unread",
+            routineRunId,
+            reason: reasonOf(error),
+          }),
+        );
+      }
+    }
 
     /** One activity record, from the routine's Bot, or a logged miss. Never a throw. */
     async function say(text: string): Promise<void> {
@@ -255,6 +281,32 @@ export function createRoutineRunner(options: {
     // A paused Bot's firing is skipped, not failed, so a long pause never trips the fatigue rule.
     if (await isBotPaused(ownerUserId, agentId)) {
       await routineStore.finishRun(routineRunId, "skipped", BOT_PAUSED_REASON);
+      return;
+    }
+    /*
+     * F03：没有模型可调（部署没有密钥，员工也没绑带密钥的模型），这一轮注定在运行里失败。在问额度、开卡之前
+     * 跳过：不扣这个月的任务。`skipped` 而不是 `failed`，同额度用完：例行任务本身没坏，接上模型就照常跑，
+     * 不该攒满十次被疲劳规则停掉。原因照样写进运行记录，也在对话里说一句。
+     */
+    const noModel = await options.modelNotConnected?.(agentId);
+    if (noModel) {
+      /*
+       * 排期触发的上一次已经为同一个原因跳过、说过了，就只记运行记录，不在对话里每次触发都说一遍（F03 复核）。
+       * 人点「立即运行」是在等一个回答，照样说。
+       */
+      const saidBefore = await routineStore
+        .listRuns(ownerUserId, routineId, 5)
+        .then((runs) => {
+          const current = runs.find((run) => run.id === routineRunId);
+          if (current?.source === "run_now") return false;
+          const previous = runs.find((run) => run.id !== routineRunId);
+          return (
+            previous?.status === "skipped" && previous.error === noModel.message
+          );
+        })
+        .catch(() => false);
+      await routineStore.finishRun(routineRunId, "skipped", noModel.message);
+      if (!saidBefore) await say(noModel.message);
       return;
     }
     /*
@@ -358,12 +410,12 @@ export function createRoutineRunner(options: {
             error.waiting,
           );
           /*
-           * The card goes to the review lane, which is where a person looks when work needs them.
+           * The card is closed here and nothing new is filed under the approval column: a headless
+           * suspension waits on a durable request id, and the run row carries the real waiting state.
            *
-           * Not `needs_action`, deliberately: that transition exists to hold a card against an approval
-           * row, and a headless suspension waits on a durable request id, not an approval. Filing one
-           * under the approval column would produce a card only a signature it does not have can move —
-           * and the run row already carries the real waiting state.
+           * A card the round already parked on an approval it opened stays in 需要操作 (`finished` keeps a
+           * card whose pending approval is still undecided), so the decision finds it and the carried-on
+           * turn finishes it (审计 F04). Otherwise it goes to the review lane.
            */
           if (carded && board) {
             await board

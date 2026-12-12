@@ -649,6 +649,11 @@ function FilePreview({
         >
           {name}
         </span>
+        {/*
+         * 预览和这里的「下载」读的都是工作区里现在的文件，不是哪一轮留下的那一版（审计 F05）：
+         * 说出来，别让人把它当成原件。
+         */}
+        <span className="shrink-0 text-xs text-muted-foreground">当前版本</span>
         {download === undefined ? null : (
           <a
             aria-label={`下载 ${name}`}

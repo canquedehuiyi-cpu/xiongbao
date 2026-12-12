@@ -13,6 +13,7 @@ import { groupBotThreads } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import type { TurnRunner } from "../routines/run-turn";
 import { runAsTenant } from "../tenant/context";
+import { markModelFree } from "../threads/model-free";
 import { emitRunEvent } from "../threads/run-side-events";
 import {
   onlyOnIdleThread,
@@ -342,6 +343,7 @@ class ServerNotice extends AbstractAgent {
     private readonly event: BaseEvent,
   ) {
     super({ agentId });
+    markModelFree(this);
   }
 
   run(input: { threadId: string; runId: string }): Observable<BaseEvent> {

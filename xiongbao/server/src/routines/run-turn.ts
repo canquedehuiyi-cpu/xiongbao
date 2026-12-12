@@ -40,7 +40,9 @@ import {
   isTenantFramed,
 } from "../tenant/context";
 import {
+  apartFromCarriedOnCard,
   asBoardTurn,
+  carryOnRunnerCard,
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
@@ -91,7 +93,20 @@ export const serverTurnScope: TurnScope = (input, run) =>
   // A turn the server starts is not the person's own chat, even when it starts inside that request.
   clearPersonChat(() =>
     asBoardTurn(input.boardCard === true, () =>
-      input.cardOwnedByCaller ? suppressRunnerCard(run, input.runRef) : run(),
+      input.cardOwnedByCaller
+        ? apartFromCarriedOnCard(() => suppressRunnerCard(run, input.runRef))
+        : input.continuation
+          ? /*
+             * 审批、电脑前的回答之后接着做的那一轮：同一件活，挂在停下来那一轮所属的卡上（审计 F04）。
+             * 那张卡的 key 不是那一轮的 run id 时（例行任务的卡、链式续跑挂着的卡），快照里记着它。
+             */
+            carryOnRunnerCard(
+              input.continuation.snapshot.cardRef ??
+                input.continuation.snapshot.runId,
+              run,
+            )
+          : // 从一轮续跑里面起的另一轮（子代理等）是另一件活，不挂到续跑的卡上。
+            apartFromCarriedOnCard(run),
     ),
   );
 

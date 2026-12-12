@@ -11,7 +11,7 @@ import { agentProfiles, agents, subscriptions, users } from "../src/db/schema";
 import { createProfileStore } from "../src/people/profile";
 import { createQuotaService } from "../src/quota/limits";
 import { isTenantFramed, runAsTenant } from "../src/tenant/context";
-import { avatarAgentId } from "../src/tenant/provisioning";
+import { avatarAgentId, provisionTenant } from "../src/tenant/provisioning";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const databaseUrl = testDatabaseUrl();
@@ -163,7 +163,7 @@ describe("development actor persistence", () => {
     ).toEqual([]);
   });
 
-  test("the single-user actor gets one Free subscription row, however often it starts", async () => {
+  test("the single-user actor gets one Pro subscription row, however often it starts", async () => {
     const inaccessibleDatabase = {
       get select(): never {
         throw new Error("disabled provisioning accessed the database");
@@ -210,12 +210,13 @@ describe("development actor persistence", () => {
         Math.max(1, before.subscriptions.length),
       );
       if (before.subscriptions.length === 0)
-        expect(after.subscriptions[0]?.planId).toBe("free");
+        expect(after.subscriptions[0]?.planId).toBe("pro");
       expect(after.avatar).toHaveLength(1);
       if (before.subscriptions.length === 0) {
+        // F03 / P0-1：自托管的唯一一个人不被 Free 锁住自带模型。
         const plan = await createQuotaService(database).planFor(DEV_ACTOR.id);
-        expect(plan.id).toBe("free");
-        expect(plan.limits.customModels).toBeFalse();
+        expect(plan.id).toBe("pro");
+        expect(plan.limits.customModels).toBeTrue();
       }
     } finally {
       await runAsTenant(DEV_ACTOR.id, async () => {
@@ -231,6 +232,76 @@ describe("development actor persistence", () => {
           await database
             .delete(subscriptions)
             .where(eq(subscriptions.tenantId, DEV_ACTOR.id));
+      });
+    }
+  });
+
+  test("升级：已有单用户实例开通时写下、从没切过的 Free 行，启动时改成 Pro；管理员切过的保留", async () => {
+    const rollback = new Error("rollback single-user plan upgrade test");
+    const planOf = async (transaction: typeof database) =>
+      (
+        await transaction
+          .select({ planId: subscriptions.planId })
+          .from(subscriptions)
+          .where(eq(subscriptions.tenantId, DEV_ACTOR.id))
+      ).map((row) => row.planId);
+    await expect(
+      runAsTenant(DEV_ACTOR.id, () =>
+        database.transaction(async (transaction) => {
+          const tx = transaction as unknown as typeof database;
+          await initializeDevActorUser(transaction, true);
+          // 旧版本开通时写下的那一行：Free，从没被改过（updated_at = created_at）。
+          await transaction
+            .delete(subscriptions)
+            .where(eq(subscriptions.tenantId, DEV_ACTOR.id));
+          await transaction
+            .insert(subscriptions)
+            .values({ tenantId: DEV_ACTOR.id, planId: "free" });
+          expect(await provisionDevActorTenant(tx, true)).toBe(true);
+          expect(await planOf(tx)).toEqual(["pro"]);
+
+          // 管理员在 /settings/plans 主动切回 Free（`POST /api/quota/plan` 会动 updated_at）：下次启动不改回去。
+          await transaction
+            .update(subscriptions)
+            .set({ planId: "free", updatedAt: new Date(Date.now() + 60_000) })
+            .where(eq(subscriptions.tenantId, DEV_ACTOR.id));
+          expect(await provisionDevActorTenant(tx, true)).toBe(true);
+          expect(await planOf(tx)).toEqual(["free"]);
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
+  });
+
+  test("多租户不变：普通租户开通仍是 Free，不能自带模型", async () => {
+    const id = `plain-tenant-${randomUUID()}`;
+    const email = `${id}@example.test`;
+    await runAsTenant(id, () =>
+      database.insert(users).values({ id, email, name: id }),
+    );
+    try {
+      await provisionTenant(database, { id, email, name: id });
+      const rows = await runAsTenant(id, () =>
+        database
+          .select({ planId: subscriptions.planId })
+          .from(subscriptions)
+          .where(eq(subscriptions.tenantId, id)),
+      );
+      expect(rows).toEqual([{ planId: "free" }]);
+      const plan = await createQuotaService(database).planFor(id);
+      expect(plan.id).toBe("free");
+      expect(plan.limits.customModels).toBeFalse();
+      expect(plan.limits.tasksPerMonth).toBe(50);
+    } finally {
+      await runAsTenant(id, async () => {
+        await database
+          .delete(agentProfiles)
+          .where(eq(agentProfiles.agentId, avatarAgentId(id)));
+        await database.delete(agents).where(eq(agents.tenantId, id));
+        await database
+          .delete(subscriptions)
+          .where(eq(subscriptions.tenantId, id));
+        await database.delete(users).where(eq(users.id, id));
       });
     }
   });

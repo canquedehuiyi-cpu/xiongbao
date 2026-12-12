@@ -426,6 +426,29 @@ describe("the computer gateway", () => {
     expect(calls).toEqual(["readFile"]);
   });
 
+  /*
+   * 审计 F05：保存文件那一行的链接要能指明「保存的是哪一版」。整份写入时，写进去的就是这段文字，
+   * 它的 SHA-256 就是文件的版本；追加只知道追加的那一段，不知道整份文件是什么，所以不报版本。
+   */
+  test("a whole-file write reports the version it saved; an append reports none", async () => {
+    const { gateway } = await gatewayWith(PERMISSIVE);
+    const contents = "编号,项目,结果\n1,格式检查,通过\n";
+    const saved = await gateway.writeFile(botSeat("bot-1"), ACTOR, {
+      path: "交付核验.csv",
+      contents,
+    });
+    expect(saved.sha256).toBe(
+      new Bun.CryptoHasher("sha256").update(contents).digest("hex"),
+    );
+
+    const appended = await gateway.writeFile(botSeat("bot-1"), ACTOR, {
+      path: "交付核验.csv",
+      contents: "2,核算,通过\n",
+      append: true,
+    });
+    expect(appended.sha256).toBeUndefined();
+  });
+
   test("a permitted write happens and is recorded by path, never by contents", async () => {
     const { gateway, calls, rows } = await gatewayWith(PERMISSIVE);
     await gateway.writeFile(botSeat("bot-1"), ACTOR, {

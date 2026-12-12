@@ -1,8 +1,9 @@
+import { and, eq } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import { envName } from "../../../shared/env-name";
 import type { SingleUserAccess } from "../config";
 import type { Database } from "../db/client";
-import { users } from "../db/schema";
+import { subscriptions, users } from "../db/schema";
 import { callerOf, singleUserRefusal } from "../request-trust";
 import { runAsTenant } from "../tenant/context";
 import { provisionTenant } from "../tenant/provisioning";
@@ -96,12 +97,19 @@ export async function seedDevActorRole(
 }
 
 /**
- * The single-user actor's tenant: a Free subscription row and its 分身.
+ * The single-user actor's tenant: a Pro subscription row and its 分身.
  *
  * The actor is written at start-up, not by Better Auth's user-create hook, so it never got a
- * subscription. Quota fails closed to Free on an absent row (audit #7), so the limits are the same
- * either way -- including `customModels: false`, which refuses POST /api/models until the plan is
- * switched -- but with the row in place the administrator can switch it with POST /api/quota/plan.
+ * subscription. Quota fails closed to Free on an absent row (audit #7). Free has `customModels: false`,
+ * which locked the one person of a self-hosted deployment out of connecting their own model (POST
+ * /api/models) and held them to 50 tasks a month on their own server, until they found
+ * /settings/plans (delivery audit F03 / P0-1). So the row is written as Pro. Multi-tenant provisioning
+ * is untouched and still writes Free.
+ *
+ * An existing instance upgrades once: a Free row that nobody has switched since it was written
+ * (`updated_at = created_at`; `POST /api/quota/plan` moves `updated_at`) is the old provisioning
+ * default, not a choice, and becomes Pro at the next start. A row an admin switched, to Free
+ * included, is left alone, as is a canceled row.
  *
  * Separate from {@link initializeDevActorUser} because provisioning writes tenant-scoped rows and has
  * to run in the actor's own tenant scope, which a transaction already opened as `system` cannot give
@@ -112,11 +120,37 @@ export async function provisionDevActorTenant(
   enabled: boolean,
 ): Promise<boolean> {
   if (!enabled) return false;
-  await provisionTenant(database, {
-    id: DEV_ACTOR.id,
-    email: DEV_ACTOR.email,
-    name: DEV_ACTOR.name ?? DEV_ACTOR.email,
-  });
+  await provisionTenant(
+    database,
+    {
+      id: DEV_ACTOR.id,
+      email: DEV_ACTOR.email,
+      name: DEV_ACTOR.name ?? DEV_ACTOR.email,
+    },
+    { planId: "pro" },
+  );
+  const upgraded = await runAsTenant(DEV_ACTOR.id, () =>
+    database
+      .update(subscriptions)
+      .set({ planId: "pro", updatedAt: new Date() })
+      .where(
+        and(
+          eq(subscriptions.tenantId, DEV_ACTOR.id),
+          eq(subscriptions.planId, "free"),
+          eq(subscriptions.status, "active"),
+          eq(subscriptions.updatedAt, subscriptions.createdAt),
+        ),
+      )
+      .returning({ id: subscriptions.id }),
+  );
+  if (upgraded.length > 0)
+    console.info(
+      JSON.stringify({
+        type: "single-user-plan-upgraded",
+        from: "free",
+        to: "pro",
+      }),
+    );
   return true;
 }
 
