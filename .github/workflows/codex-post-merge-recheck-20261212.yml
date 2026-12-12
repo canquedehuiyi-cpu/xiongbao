@@ -1,0 +1,136 @@
+name: 合并主干后的读取提醒与模型就绪复验
+
+on:
+  push:
+    branches:
+      - codex/delivery-reading-boundary-recheck-20261212
+    paths:
+      - .github/workflows/codex-post-merge-recheck-20261212.yml
+
+permissions:
+  contents: read
+
+jobs:
+  reading-boundaries:
+    name: PR 104 path identity, quoted text, and short-file bounds
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d8c882627654e5bc563c68f65c704bb1e3aa0b09
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Install frozen dependencies
+        working-directory: xiongbao
+        run: bun install --frozen-lockfile
+      - name: Check three ordinary read and shell-result cases
+        working-directory: xiongbao
+        run: |
+          test "$(git rev-parse HEAD)" = "d8c882627654e5bc563c68f65c704bb1e3aa0b09"
+          cat > toolkit/tests/codex-read-identity-boundaries.test.ts <<'TS'
+          import { expect, test } from "bun:test";
+          import { readSlice } from "../src/runtime/command-shape";
+          import { repeatedRead, type SeenCommand } from "../src/runtime/repeated-checks";
+
+          type Prompt = Parameters<typeof repeatedRead>[0];
+
+          function makeTurn(id: string, toolName: string, input: unknown, result: unknown): Prompt {
+            return [
+              { role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName, input }] },
+              { role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName, output: { type: "json", value: result } }] },
+            ];
+          }
+
+          function noticeAfter(command: string): string | undefined {
+            const report = "docs/report.md";
+            const read = (id: string) => makeTurn(
+              id, "computer_read_file", { path: report, offset: 1, limit: 10 },
+              { ok: true, content: "synthetic report" },
+            );
+            const prompt = [
+              ...[1, 2, 3, 4].flatMap(n => read(String(n))),
+              ...makeTurn("5", "computer_run_command", { command }, { exitCode: 0, stdout: "sample" }),
+              ...read("6"),
+            ] as Prompt;
+            return repeatedRead(prompt, {
+              before: 0, step: 7, lastStep: 20, seen: new Map<string, SeenCommand>(),
+            });
+          }
+
+          test("writing a different file with the same name preserves the notice", () => {
+            const result = noticeAfter("cd /workspace && printf sample > report.md");
+            console.log("AUDIT_DIFFERENT_FILE_NOTICE", JSON.stringify(result ?? null));
+            expect(result ?? "").toContain("docs/report.md");
+          });
+
+          test("a redirect example printed as text preserves the notice", () => {
+            const result = noticeAfter("printf '%s' 'example > docs/report.md'");
+            console.log("AUDIT_QUOTED_TEXT_NOTICE", JSON.stringify(result ?? null));
+            expect(result ?? "").toContain("docs/report.md");
+          });
+
+          test("a head upper bound cannot identify the tail line without the file length", () => {
+            const slice = readSlice("head -n 100 notes.md | tail -n 1");
+            console.log("AUDIT_SHORT_FILE_BOUND", JSON.stringify(slice ?? null));
+            expect(slice?.start).toBeUndefined();
+          });
+          TS
+          bun test toolkit/tests/last-step.test.ts toolkit/tests/codex-read-identity-boundaries.test.ts
+  model-fallback:
+    name: PR 113 reports the effective model when a bound key cannot be decrypted
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        # 钉住版本；升级 PostgreSQL 要显式改这里并跑全量
+        image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_USER: xiongbao
+          POSTGRES_PASSWORD: ci-owner
+          POSTGRES_DB: xiongbao_b_head
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U xiongbao -d xiongbao_b_head"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      NODE_ENV: test
+      KEY_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      INTELLIGENCE_MODE: local
+      DATABASE_URL: postgres://xiongbao_app:ci-app@127.0.0.1:5432/xiongbao_b_head
+      TEST_DATABASE_URL: postgres://xiongbao_app:ci-app@127.0.0.1:5432/xiongbao_b_head
+      TEST_ROLE_WRITER_DATABASE_URL: postgres://xiongbao_role_writer:ci-role-writer@127.0.0.1:5432/xiongbao_b_head
+      TEST_DATABASE_ADMIN_URL: postgres://xiongbao:ci-owner@127.0.0.1:5432/postgres
+      PGPASSWORD: ci-owner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9142da6c29e25b7d3fd2c5ec189ad40126434114
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Install locked dependencies and migrate the runner's test database
+        working-directory: xiongbao
+        run: |
+          bun install --frozen-lockfile
+          DATABASE_URL=postgres://xiongbao:ci-owner@127.0.0.1:5432/xiongbao_b_head bun run --cwd server scripts/migrate.ts
+          psql -h 127.0.0.1 -U xiongbao -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE xiongbao_app WITH PASSWORD 'ci-app' NOSUPERUSER NOBYPASSRLS"
+          psql -h 127.0.0.1 -U xiongbao -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE xiongbao_role_writer WITH PASSWORD 'ci-role-writer'"
+      - name: Compare readiness with the model used by the fallback
+        working-directory: xiongbao/server
+        run: |
+          test "$(git rev-parse HEAD)" = "9142da6c29e25b7d3fd2c5ec189ad40126434114"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tests/agent-readiness.integration.test.ts")
+          marker = '  test("读保管库一时出错：预检放行，不把员工判成没接模型（F03 复核）", async () => {'
+          scenario = "  test(\"online audit says which model actually handles the fallback\", async () => {\n    deploymentKey = \"synthetic-deployment-credential\";\n    try {\n      const model = await runAsTenant(member.id, async () => {\n        const credential = await credentialStore.create({\n          kind: \"model\",\n          provider: \"openai\",\n          keyId: `${member.id}-gpt-readiness-fallback-${suite}`,\n          // 用另一把主密钥封的：保管库里有这一行、没吊销，但这台服务器解不开。\n          encryptedValue: await encryptSecret(\n            Buffer.alloc(32, 9).toString(\"base64\"),\n            \"synthetic-model-credential\",\n          ),\n          metadata: {},\n        });\n        const [row] = await database\n          .insert(modelRegistry)\n          .values({\n            provider: \"openai\",\n            modelName: \"gpt-readiness-fallback\",\n            credentialId: credential.id,\n          })\n          .returning({ id: modelRegistry.id });\n        return row;\n      });\n      const agent = await newCoworker(member, { modelRef: model.id });\n      const answer = await keyedReadiness(agent);\n      console.log(\"AUDIT_MODEL_FALLBACK\", JSON.stringify({ model: answer.model, source: answer.source, deploymentDefault: answer.deploymentDefault, verdict: answer.verdict }));\n      expect(answer).toMatchObject({\n        model: DEPLOYMENT_MODEL,\n        source: \"deployment_default\",\n        verdict: \"ready\",\n        lastTest: null,\n        reason: null,\n      });\n    } finally {\n      deploymentKey = null;\n    }\n  });"
+          data = path.read_text(encoding="utf-8")
+          assert data.count(marker) == 1
+          path.write_text(data.replace(marker, scenario + "\n\n" + marker, 1), encoding="utf-8")
+          PY
+          bun test tests/agent-readiness.integration.test.ts -t 'online audit says which model actually handles the fallback'
