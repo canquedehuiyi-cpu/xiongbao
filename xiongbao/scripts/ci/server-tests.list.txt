@@ -440,6 +440,7 @@ tests/enterprise-allowlist-always-on.test.ts
 tests/enterprise-controls.integration.test.ts
 tests/enterprise-controls.test.ts
 tests/enterprise-frames.integration.test.ts
+tests/enterprise-license-and-rbac.test.ts
 tests/enterprise-list-query-validation.test.ts
 tests/enterprise-me-exemption.test.ts
 tests/entra-access.test.ts
@@ -592,6 +593,7 @@ tests/oauth-refresh-redirect.test.ts
 tests/offboarding-retirement.integration.test.ts
 tests/onboarding-routes.test.ts
 tests/openai-compatible-endpoint.test.ts
+tests/org-group-channel-isolation.integration.test.ts
 tests/organization-auth.test.ts
 tests/organization-store.integration.test.ts
 tests/otel-export-scrubbing.test.ts

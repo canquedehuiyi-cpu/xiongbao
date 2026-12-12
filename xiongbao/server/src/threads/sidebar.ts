@@ -31,6 +31,7 @@ import { ownerOfBotRow } from "../agents/bot-owner";
 import { readAgentPresence } from "../agents/presence";
 import { agentAccessFilter } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
+import { channelGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
@@ -341,7 +342,13 @@ export function createConversationSidebar(
           eq(channelMemberships.userId, viewer.id),
         ),
       )
-      .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+      .where(
+        and(
+          eq(channels.id, channelId),
+          isNull(channels.deletedAt),
+          channelGroupAccessSql(viewer),
+        ),
+      )
       .limit(1);
     if (!channel) return null;
     const agentRows = await database

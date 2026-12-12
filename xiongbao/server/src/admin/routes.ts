@@ -10,6 +10,7 @@ import { z } from "zod";
 import { recordAuditEvent } from "../audit";
 import type { AdminScope } from "../auth/admin-scope";
 import { type AppVariables, requireAdmin } from "../auth/guards";
+import { normalizeOrgGroups } from "../auth/org-groups";
 import { scimStatus } from "../auth/scim";
 import {
   hasIdentityProvider,
@@ -21,6 +22,7 @@ import {
 } from "../computer/policy-network";
 import { mcpServers } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import { resolveLicenseState } from "../licensing/license";
 import { parsePageLimit } from "../paging";
 import { otelConfigured } from "../telemetry/otel";
 import { capabilityFor, runAsTenant } from "../tenant/context";
@@ -441,6 +443,25 @@ export function createEnterpriseAdminRoutes(
     return context.json({ removed });
   });
 
+  const runAsAdminPlatform = async <T>(
+    context: Context<{ Variables: AppVariables }>,
+    work: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false; response: Response }> => {
+    if (adminScope && capabilityFor(context.var.actor.id) !== "admin") {
+      return {
+        ok: false,
+        response: context.json(
+          { error: "Administrator access required." },
+          403,
+        ),
+      };
+    }
+    const value = adminScope
+      ? await adminScope.asAdminPlatform(context.var.actor, work)
+      : await runAsTenant("platform", work);
+    return { ok: true, value };
+  };
+
   routes.get("/models/usage", async (context) => {
     const controls = enterpriseControls();
     if (!controls) return unavailable(context);
@@ -454,14 +475,16 @@ export function createEnterpriseAdminRoutes(
      * deployment-wide view an administrator asks for here is read in the explicit platform frame,
      * as admin routes do (decision 2). `requireAdmin` above is what keeps it administrators-only.
      */
-    const [summary, recent] = await runAsTenant(
-      "platform",
+    const usage = await runAsAdminPlatform(
+      context,
       async () =>
         [
           await controls.store.modelUsageSummary(days),
           await controls.store.recentModelUsage(50),
         ] as const,
     );
+    if (!usage.ok) return usage.response;
+    const [summary, recent] = usage.value;
     const emails = await controls.store.usersById([
       ...new Set(recent.flatMap((row) => (row.userId ? [row.userId] : []))),
     ]);
@@ -488,15 +511,11 @@ export function createEnterpriseAdminRoutes(
     // Every person's recorded actions, as `platform`: each row is stamped with the person whose Bot
     // acted, so the administrator's own frame showed only their own (G01-E P7).
     // A role removed since sign-in holds no capability: a 403, not a refused platform read.
-    if (adminScope && capabilityFor(context.var.actor.id) !== "admin") {
-      return context.json({ error: "Administrator access required." }, 403);
-    }
-    const actions = () => controls.store.actions(limit);
-    return context.json({
-      actions: adminScope
-        ? await adminScope.asAdminPlatform(context.var.actor, actions)
-        : await actions(),
-    });
+    const actions = await runAsAdminPlatform(context, () =>
+      controls.store.actions(limit),
+    );
+    if (!actions.ok) return actions.response;
+    return context.json({ actions: actions.value });
   });
 
   routes.post("/people/:userId/terminate-computers", async (context) => {
@@ -522,6 +541,109 @@ export function createEnterpriseAdminRoutes(
         skipped: "another server is sweeping, or the sweep is off",
       },
     );
+  });
+
+  const groupsBody = z.strictObject({
+    groups: z.array(z.string().trim().min(1).max(128)).max(200),
+  });
+
+  routes.get("/license", async (context) => {
+    const controls = enterpriseControls();
+    if (!controls) return unavailable(context);
+    const seats = await runAsAdminPlatform(context, () =>
+      controls.store.activeUserCount(),
+    );
+    if (!seats.ok) return seats.response;
+    const state = resolveLicenseState(
+      controls.deps.env ?? process.env,
+      seats.value,
+    );
+    return context.json({ license: state });
+  });
+
+  routes.put("/members/:userId/groups", async (context) => {
+    const controls = enterpriseControls();
+    if (!controls) return unavailable(context);
+    const parsed = groupsBody.safeParse(
+      await context.req.json().catch(() => null),
+    );
+    if (!parsed.success) {
+      return context.json(
+        { error: parsed.error.issues[0]?.message ?? "Invalid groups payload." },
+        400,
+      );
+    }
+    const userId = context.req.param("userId");
+    const normalized = normalizeOrgGroups(parsed.data.groups);
+    const updated = await runAsAdminPlatform(context, () =>
+      controls.store.setMemberGroups(userId, normalized),
+    );
+    if (!updated.ok) return updated.response;
+    if (!updated.value) {
+      return context.json({ error: "Member not found." }, 404);
+    }
+    await controls.refresh();
+    await recordAuditEvent(controls.deps.auditStore, {
+      eventType: "member.groups_updated",
+      targetType: "person",
+      targetId: updated.value.id,
+      actorUserId: context.var.actor.id,
+      payload: {
+        email: updated.value.email,
+        groups: updated.value.groups,
+        by: context.var.actor.email,
+      },
+    });
+    return context.json({ member: updated.value });
+  });
+
+  routes.put("/channels/:channelId/allowed-groups", async (context) => {
+    const controls = enterpriseControls();
+    if (!controls) return unavailable(context);
+    const parsed = groupsBody.safeParse(
+      await context.req.json().catch(() => null),
+    );
+    if (!parsed.success) {
+      return context.json(
+        { error: parsed.error.issues[0]?.message ?? "Invalid groups payload." },
+        400,
+      );
+    }
+    const channelId = context.req.param("channelId");
+    const normalized = normalizeOrgGroups(parsed.data.groups);
+    const updated = await runAsAdminPlatform(context, () =>
+      controls.store.setChannelAllowedGroups(channelId, normalized),
+    );
+    if (!updated.ok) return updated.response;
+    if (!updated.value) {
+      return context.json({ error: "Channel not found." }, 404);
+    }
+    await recordAuditEvent(controls.deps.auditStore, {
+      eventType: "channel.allowed_groups_changed",
+      targetType: "channel",
+      targetId: updated.value.id,
+      actorUserId: context.var.actor.id,
+      payload: {
+        name: updated.value.name,
+        allowedGroups: updated.value.allowedGroups,
+        by: context.var.actor.email,
+      },
+    });
+    return context.json({ channel: updated.value });
+  });
+
+  routes.get("/cost/by-group", async (context) => {
+    const controls = enterpriseControls();
+    if (!controls) return unavailable(context);
+    const parsedDays = parseEnterpriseDays(context.req.query("days") ?? null);
+    if (!parsedDays.ok) {
+      return context.json({ error: parsedDays.error }, 400);
+    }
+    const summary = await runAsAdminPlatform(context, () =>
+      controls.store.groupCostSummary(parsedDays.days),
+    );
+    if (!summary.ok) return summary.response;
+    return context.json(summary.value);
   });
 
   return routes;

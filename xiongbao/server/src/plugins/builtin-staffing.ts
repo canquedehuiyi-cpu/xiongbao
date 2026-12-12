@@ -9,6 +9,7 @@ import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor, AgentProfile } from "../agents/profile-types";
 import { parseAgentInput } from "../agents/routes";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { channelUserGroupAccessSql } from "../auth/org-groups";
 import type { GroupStore } from "../channels/group";
 import { cutAtCodeUnits } from "../channels/text";
 import type { Database } from "../db/client";
@@ -637,7 +638,13 @@ async function groupsStartedBy(
         eq(channelMemberships.userId, run.ownerId),
       ),
     )
-    .where(and(isNull(channels.deletedAt), inArray(channels.id, groupIds)));
+    .where(
+      and(
+        isNull(channels.deletedAt),
+        inArray(channels.id, groupIds),
+        channelUserGroupAccessSql(run.ownerId),
+      ),
+    );
   const started: { id: string; name: string; order: string[] }[] = [];
   for (const row of rows) {
     if ((await deps.groups.store.people(row.id))[0]?.userId !== run.ownerId)
@@ -963,7 +970,9 @@ async function checkGroupChange(
   const [row] = await deps.database
     .select({ title: channels.title, name: channels.name })
     .from(channels)
-    .where(eq(channels.id, channelId))
+    .where(
+      and(eq(channels.id, channelId), channelUserGroupAccessSql(run.ownerId)),
+    )
     .limit(1);
   const groupName = row?.title ?? row?.name ?? channelId;
 
