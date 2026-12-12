@@ -24,6 +24,7 @@ import {
   commandShape,
   countedCommand,
   normalizeReadPath,
+  readSlice,
   readSliceTarget,
 } from "../src/runtime/command-shape";
 import {
@@ -1785,5 +1786,234 @@ describe("a run repeating the same kind of successful check", () => {
     const sanitized = repeatedReadNotice(`a\n${"x".repeat(220)}`, 5);
     expect(sanitized).not.toContain("\n");
     expect(sanitized).toContain("…");
+  });
+});
+
+describe("narrow reads that are not a slice-by-slice loop", () => {
+  let id = 0;
+  /** One model turn with one tool call and its result. */
+  const call = (
+    toolName: string,
+    input: Record<string, unknown>,
+    output: unknown,
+  ): Message[] => {
+    id += 1;
+    const toolCallId = `r${id}`;
+    return [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId,
+            toolName,
+            input: JSON.stringify(input),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId,
+            toolName,
+            output: { type: "text", value: JSON.stringify(output) },
+          },
+        ],
+      },
+    ];
+  };
+  const shell = (command: string) =>
+    call("computer_run_command", { command }, { exitCode: 0, stdout: "x" });
+  const read = (path: string, offset: number, limit: number) =>
+    call(
+      "computer_read_file",
+      { path, offset, limit },
+      { ok: true, content: "x" },
+    );
+  const noticeAfter = (turns: Message[][]) => {
+    const prompt: Message[] = [
+      { role: "user", content: [{ type: "text", text: "看看这个文件。" }] },
+      ...turns.flat(),
+    ];
+    return repeatedRead(prompt as never, {
+      before: 0,
+      step: turns.length + 1,
+      lastStep: 40,
+      seen: new Map<string, SeenCommand>(),
+    });
+  };
+
+  test("reading five separate places a search pointed to is not told", () => {
+    expect(
+      noticeAfter([
+        shell("grep -n 'price' docs/spec.md"),
+        read("docs/spec.md", 12, 40),
+        read("docs/spec.md", 220, 40),
+        read("docs/spec.md", 480, 40),
+        read("docs/spec.md", 905, 40),
+        read("docs/spec.md", 1310, 40),
+      ]),
+    ).toBeUndefined();
+  });
+
+  test("re-reading the same slice five times is still told", () => {
+    expect(
+      noticeAfter([1, 2, 3, 4, 5].map(() => read("docs/spec.md", 300, 40))),
+    ).toBe(repeatedReadNotice("docs/spec.md", 5));
+  });
+
+  test("a shell command that rewrites the file starts the count over", () => {
+    for (const edit of [
+      "sed -i 's/旧/新/' docs/spec.md",
+      "printf '\\n补充\\n' >> docs/spec.md",
+      "python3 fix_spec.py docs/spec.md",
+    ]) {
+      expect([
+        edit,
+        noticeAfter([
+          read("docs/spec.md", 1, 40),
+          read("docs/spec.md", 41, 40),
+          read("docs/spec.md", 81, 40),
+          shell(edit),
+          read("docs/spec.md", 81, 40),
+          read("docs/spec.md", 121, 40),
+        ]),
+      ]).toEqual([edit, undefined]);
+    }
+  });
+
+  test("a shell command that rewrites the file starts the count over even when the whole command fails", () => {
+    for (const edit of [
+      // 替换成功了，所以 grep 找不到旧串，整条命令退出码是 1。
+      "sed -i 's/旧/新/' docs/spec.md && grep -n 旧 docs/spec.md",
+      // 改完跑测试，测试挂了。
+      "sed -i 's/旧/新/' docs/spec.md && bun test",
+    ]) {
+      expect([
+        edit,
+        noticeAfter([
+          read("docs/spec.md", 1, 40),
+          read("docs/spec.md", 41, 40),
+          read("docs/spec.md", 81, 40),
+          read("docs/spec.md", 121, 40),
+          call(
+            "computer_run_command",
+            { command: edit },
+            { exitCode: 1, stdout: "" },
+          ),
+          read("docs/spec.md", 121, 40),
+        ]),
+      ]).toEqual([edit, undefined]);
+    }
+  });
+
+  test("a long rewrite folded in a later run still starts the count over, as it did before folding", () => {
+    const rewrite = `cat > docs/spec.md <<'EOF'\n${"新的一行内容\n".repeat(300)}EOF`;
+    // 一轮拆成两次运行时，第二次运行的提示里这条命令已被折叠，只留下形状。
+    const folded = `${FOLDED_PREFIX}${rewrite.length} 字，已执行，不在上下文里了；命令：cat > docs/spec.md <<'EOF']`;
+    const verdicts = [rewrite, folded].map((command) =>
+      noticeAfter([
+        read("docs/spec.md", 1, 40),
+        read("docs/spec.md", 41, 40),
+        read("docs/spec.md", 81, 40),
+        read("docs/spec.md", 121, 40),
+        shell(command),
+        read("docs/spec.md", 121, 40),
+      ]),
+    );
+    expect(verdicts).toEqual([undefined, undefined]);
+  });
+
+  test("a shell command that only reads the file and writes elsewhere keeps the count", () => {
+    for (const elsewhere of [
+      "cat docs/spec.md > /tmp/excerpt.txt",
+      "cp docs/spec.md /tmp/spec-backup.md",
+      "grep -n '价格' docs/spec.md | tee hits.txt",
+    ]) {
+      expect([
+        elsewhere,
+        noticeAfter([
+          read("docs/spec.md", 1, 40),
+          read("docs/spec.md", 41, 40),
+          read("docs/spec.md", 81, 40),
+          read("docs/spec.md", 121, 40),
+          shell(elsewhere),
+          read("docs/spec.md", 161, 40),
+        ]),
+      ]).toEqual([elsewhere, repeatedReadNotice("docs/spec.md", 5)]);
+    }
+  });
+
+  test("a pipeline's later range is clipped to what the earlier stage left", () => {
+    for (const [command, start, end] of [
+      ["head -n 100 f.md | sed -n '90,120p' | tail -n 1", 100, 100],
+      ["head -n 100 f.md | awk 'NR>=90 && NR<=120' | tail -n 1", 100, 100],
+      ["head -n 100 f.md | sed -n '90,120p'", 90, 100],
+    ] as const) {
+      expect([command, readSlice(command)]).toEqual([
+        command,
+        { target: "f.md", start, end },
+      ]);
+    }
+  });
+
+  test("checking the end of a log five times is not told", () => {
+    expect(
+      noticeAfter(
+        [1, 2, 3, 4, 5].map(() => shell("tail -n 20 /tmp/build.log")),
+      ),
+    ).toBeUndefined();
+    expect(
+      noticeAfter(
+        [1, 2, 3, 4, 5].map(() => shell("cat -n /tmp/build.log | tail -n 30")),
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe("two files that reach the slice limit in the same step", () => {
+  /** One model turn that reads a 10-line slice of each path, with results. */
+  const round = (turn: number, paths: string[]): Message[] => {
+    const calls = paths.map((path, index) => ({
+      type: "tool-call" as const,
+      toolCallId: `both-${turn}-${index}`,
+      toolName: "computer_read_file",
+      input: { path, offset: turn, limit: 10 },
+    }));
+    return [
+      { role: "assistant", content: calls },
+      {
+        role: "tool",
+        content: calls.map(({ toolCallId, toolName }) => ({
+          type: "tool-result" as const,
+          toolCallId,
+          toolName,
+          output: {
+            type: "json" as const,
+            value: { ok: true, content: "sample row" },
+          },
+        })),
+      },
+    ] as Message[];
+  };
+
+  test("the file left out of the one notice is still told on its next slice", () => {
+    const prompt = Array.from({ length: 5 }, (_, turn) =>
+      round(turn, ["sales.csv", "returns.csv"]),
+    ).flat();
+    const seen = new Map<string, SeenCommand>();
+    expect(
+      repeatedRead(prompt as never, { before: 0, step: 6, lastStep: 20, seen }),
+    ).toBe(repeatedReadNotice("sales.csv", 5));
+    expect(
+      repeatedRead([...prompt, ...round(5, ["returns.csv"])] as never, {
+        before: 0,
+        step: 7,
+        lastStep: 20,
+        seen,
+      }),
+    ).toBe(repeatedReadNotice("returns.csv", 6));
   });
 });

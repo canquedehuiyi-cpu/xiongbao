@@ -427,7 +427,16 @@ function isConcreteFile(token: ShellToken | undefined): token is ShellToken {
   return !token.hasGlobOrSub;
 }
 
-type LineWindow = { lines: number | undefined; dropLeading?: number };
+/**
+ * 一段读取在它的输入里留下哪几行：`lines` 行（undefined 是读到尾）；`dropLeading` 跳过开头几行再往后全要；
+ * `start` 是这段窗口在输入里的第一行（从 1 起，没写就是第 1 行）；`fromEnd` 是从输入末尾往回数（`tail -n N`）。
+ */
+type LineWindow = {
+  lines: number | undefined;
+  dropLeading?: number;
+  start?: number;
+  fromEnd?: boolean;
+};
 
 function parsePositiveInt(raw: string): number | undefined {
   if (!/^\d+$/.test(raw)) return undefined;
@@ -494,7 +503,7 @@ function parseHeadTailStage(
   }
   let window: LineWindow;
   if (rawCount === undefined) {
-    window = { lines: 10 };
+    window = kind === "tail" ? { lines: 10, fromEnd: true } : { lines: 10 };
   } else if (kind === "tail" && rawCount.startsWith("+")) {
     const start = parsePositiveInt(rawCount.slice(1));
     if (start === undefined) return undefined;
@@ -503,7 +512,7 @@ function parseHeadTailStage(
     const normalized = rawCount.startsWith("+") ? rawCount.slice(1) : rawCount;
     const lines = parsePositiveInt(normalized);
     if (lines === undefined) return undefined;
-    window = { lines };
+    window = kind === "tail" ? { lines, fromEnd: true } : { lines };
   }
   return expectFile ? { file: files[0]?.value, window } : { window };
 }
@@ -519,7 +528,7 @@ function sedWindowLines(script: string): LineWindow | undefined {
   if (start === undefined) return undefined;
   const plus = match[2];
   const endRaw = match[3];
-  if (endRaw === undefined) return { lines: 1 };
+  if (endRaw === undefined) return { lines: 1, start };
   if (endRaw === "$") {
     if (plus) return undefined;
     return { lines: undefined, dropLeading: start - 1 };
@@ -527,9 +536,9 @@ function sedWindowLines(script: string): LineWindow | undefined {
   const second = Number(endRaw);
   if (!Number.isSafeInteger(second)) return undefined;
   if (plus === "+") {
-    return second >= 0 ? { lines: second + 1 } : undefined;
+    return second >= 0 ? { lines: second + 1, start } : undefined;
   }
-  return second >= start ? { lines: second - start + 1 } : undefined;
+  return second >= start ? { lines: second - start + 1, start } : undefined;
 }
 
 function parseSedStage(
@@ -676,7 +685,7 @@ function awkWindowLines(program: string): LineWindow | undefined {
     }
   }
   if (max === undefined) return { lines: undefined, dropLeading: min - 1 };
-  return max >= min ? { lines: max - min + 1 } : undefined;
+  return max >= min ? { lines: max - min + 1, start: min } : undefined;
 }
 
 function parseAwkStage(
@@ -771,8 +780,12 @@ function narrowWindow(
   stage: LineWindow,
 ): number | undefined {
   let next = current;
-  if (stage.dropLeading !== undefined && next !== undefined) {
-    next = Math.max(0, next - stage.dropLeading);
+  // 先跳过这一段窗口之前的行（`tail -n +K`、`sed -n 'a,$p'` 的 dropLeading，或 `sed -n 'a,bp'`、awk 行号区间的起点），
+  // 再按它要的行数截：`head -n 100 | sed -n '90,120p'` 只剩 11 行。
+  const skip =
+    stage.dropLeading ?? (stage.start !== undefined ? stage.start - 1 : 0);
+  if (skip > 0 && next !== undefined) {
+    next = Math.max(0, next - skip);
   }
   if (stage.lines !== undefined) {
     next = next === undefined ? stage.lines : Math.min(next, stage.lines);
@@ -780,9 +793,28 @@ function narrowWindow(
   return next;
 }
 
+/**
+ * 这一段窗口读完后，原文件里第一行的位置：`from` 是当前输入的第一行在原文件里是第几行，`avail` 是当前输入有几行
+ * （undefined 是不知道）。从末尾往回数又不知道有几行时，位置就不知道了（答 undefined）。
+ */
+function advanceStart(
+  from: number | undefined,
+  avail: number | undefined,
+  stage: LineWindow,
+): number | undefined {
+  if (from === undefined) return undefined;
+  if (stage.fromEnd) {
+    if (avail === undefined || stage.lines === undefined) return undefined;
+    return from + Math.max(0, avail - stage.lines);
+  }
+  const skip =
+    stage.dropLeading ?? (stage.start !== undefined ? stage.start - 1 : 0);
+  return from + skip;
+}
+
 function extractPipelineSliceTarget(
   pipeline: readonly string[],
-): string | undefined {
+): { file: string; start: number | undefined; lines: number } | undefined {
   const firstRaw = pipeline[0];
   if (!firstRaw) return undefined;
   const firstTokens = tokenizeSimpleSegment(firstRaw);
@@ -791,21 +823,25 @@ function extractPipelineSliceTarget(
   const headCmd = (headTok?.value ?? "").split("/").at(-1) ?? "";
   let file: string | undefined;
   let window: number | undefined;
+  let start: number | undefined = 1;
   if (headCmd === "head" || headCmd === "tail") {
     const parsed = parseHeadTailStage(headCmd, headArgs, true);
     if (!parsed?.file) return undefined;
     file = parsed.file;
     window = parsed.window.lines;
+    start = advanceStart(start, undefined, parsed.window);
   } else if (headCmd === "sed") {
     const parsed = parseSedStage(headArgs, true);
     if (!parsed?.file) return undefined;
     file = parsed.file;
     window = parsed.window.lines;
+    start = advanceStart(start, undefined, parsed.window);
   } else if (headCmd === "awk") {
     const parsed = parseAwkStage(headArgs, true);
     if (!parsed?.file) return undefined;
     file = parsed.file;
     window = parsed.window.lines;
+    start = advanceStart(start, undefined, parsed.window);
   } else if (headCmd === "cat" || headCmd === "nl") {
     const parsed = parseSingleFilePassthrough(headCmd, headArgs, true);
     if (typeof parsed !== "string") return undefined;
@@ -823,14 +859,17 @@ function extractPipelineSliceTarget(
     if (cmd === "head" || cmd === "tail") {
       const parsed = parseHeadTailStage(cmd, args, false);
       if (!parsed) return undefined;
+      start = advanceStart(start, window, parsed.window);
       window = narrowWindow(window, parsed.window);
     } else if (cmd === "sed") {
       const parsed = parseSedStage(args, false);
       if (!parsed) return undefined;
+      start = advanceStart(start, window, parsed.window);
       window = narrowWindow(window, parsed.window);
     } else if (cmd === "awk") {
       const parsed = parseAwkStage(args, false);
       if (!parsed) return undefined;
+      start = advanceStart(start, window, parsed.window);
       window = narrowWindow(window, parsed.window);
     } else if (cmd === "cat" || cmd === "nl" || cmd === "cut") {
       if (parseSingleFilePassthrough(cmd, args, false) !== true) {
@@ -848,7 +887,7 @@ function extractPipelineSliceTarget(
   ) {
     return undefined;
   }
-  return file;
+  return { file, start, lines: window };
 }
 
 /**
@@ -857,13 +896,28 @@ function extractPipelineSliceTarget(
  * 搜索（`rg`/`grep`）、抓网页（`curl`/`wget`）、写文件或宽窗口翻页（如 200 行）一律返回 undefined。
  */
 export function readSliceTargetFromShape(shape: string): string | undefined {
+  return readSliceFromShape(shape)?.target;
+}
+
+/**
+ * 一次小窗口只读切片读了哪个文件的哪几行：`start` 到 `end`（含）；从文件末尾往回数、又说不出是第几行的
+ * （`tail -n 20 build.log`），`start`/`end` 是 undefined。不是切片的答 undefined。
+ */
+export type ReadSlice = {
+  target: string;
+  start: number | undefined;
+  end: number | undefined;
+};
+
+/** {@link readSliceTargetFromShape}，连同读的是哪几行。 */
+export function readSliceFromShape(shape: string): ReadSlice | undefined {
   if (!shape || shape.length > MAX_SLICE_COMMAND_CHARS) return undefined;
   const { pipelines, hasConditionalOr, unclosedQuote } = splitPipelines(shape);
   if (hasConditionalOr || unclosedQuote || pipelines.length === 0) {
     return undefined;
   }
   let cwd = "";
-  let target: string | undefined;
+  let slice: ReadSlice | undefined;
   for (const pipeline of pipelines) {
     if (pipeline.length === 1) {
       const seg = pipeline[0] as string;
@@ -880,16 +934,26 @@ export function readSliceTargetFromShape(shape: string): string | undefined {
         if (NEUTRAL.has(cmd)) continue;
       }
     }
-    if (target !== undefined) return undefined;
+    if (slice !== undefined) return undefined;
     const found = extractPipelineSliceTarget(pipeline);
     if (!found) return undefined;
-    target = normalizeReadPath(cwd, found);
+    slice = {
+      target: normalizeReadPath(cwd, found.file),
+      start: found.start,
+      end:
+        found.start === undefined ? undefined : found.start + found.lines - 1,
+    };
   }
-  return target;
+  return slice;
 }
 
 /** {@link readSliceTargetFromShape}，对原始 shell 命令（保留超过 200 字的长路径，先合并续行与换行）。 */
 export function readSliceTarget(command: string): string | undefined {
+  return readSlice(command)?.target;
+}
+
+/** {@link readSliceFromShape}，对原始 shell 命令（同 {@link readSliceTarget}）。 */
+export function readSlice(command: string): ReadSlice | undefined {
   if (!command.trim() || command.length > MAX_SLICE_COMMAND_CHARS) {
     return undefined;
   }
@@ -904,5 +968,5 @@ export function readSliceTarget(command: string): string | undefined {
     else joined = `${joined}; ${line}`;
     previous = line;
   }
-  return readSliceTargetFromShape(joined);
+  return readSliceFromShape(joined);
 }
