@@ -193,7 +193,10 @@ beforeAll(async () => {
     originalDigest: sha256Hex("deepseek/deepseek-chat"),
     outcome: "completed" as const,
     usageStatus: "reported" as const,
+    receiptText: '{"usage":{"total_tokens":1}}',
+    receiptDigest: sha256Hex('{"usage":{"total_tokens":1}}'),
     startedAt: now,
+    observedAt: now,
   };
 
   await runAsTenant(financeUser, async () => {
