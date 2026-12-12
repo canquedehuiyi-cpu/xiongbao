@@ -3880,6 +3880,8 @@ await startupLifecycle.run(async (startup) => {
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    // 交付前审计 F12：按属主的真实角色取会话，管理员不因不在某个部门组里被当成「会话不存在」。
+    actorFor,
     runTurn: unattendedTurnRunner,
   });
 

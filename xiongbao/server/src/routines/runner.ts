@@ -98,6 +98,11 @@ export function createRoutineRunner(options: {
   accessRevokedOf?: (userId: string) => Promise<boolean>;
   /** Which of the owner's machines this coworker's actions run on, in device mode. */
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
+  /**
+   * The owner with their real role (交付前审计 F12). Read at each firing, so a role taken away since the
+   * routine was made counts. Without it, or when it cannot be read, the owner is a plain user.
+   */
+  actorFor?: (userId: string) => Promise<AgentActor>;
 }): RoutineRunner {
   const {
     routineStore,
@@ -190,8 +195,24 @@ export function createRoutineRunner(options: {
     }
 
     const { routineId, ownerUserId, agentId, channelId, instruction } = context;
-    // Everything below is done AS the owner: their channel, their thread, their grants.
-    const owner: AgentActor = { id: ownerUserId, role: "user" };
+    // Everything below is done AS the owner: their channel, their thread, their grants -- and their
+    // role, so an administrator outside a department's group still reaches the channel they can open
+    // (交付前审计 F12). A role that cannot be read is a plain user's, never more.
+    let owner: AgentActor = { id: ownerUserId, role: "user" };
+    if (options.actorFor) {
+      try {
+        const actor = await options.actorFor(ownerUserId);
+        if (actor.id === ownerUserId) owner = actor;
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            type: "routine-owner-role-unread",
+            routineRunId,
+            reason: reasonOf(error),
+          }),
+        );
+      }
+    }
 
     /** One activity record, from the routine's Bot, or a logged miss. Never a throw. */
     async function say(text: string): Promise<void> {
