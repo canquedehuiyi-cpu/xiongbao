@@ -133,7 +133,7 @@ function skipParens(command: string, from: number): number {
       caseLevel--;
       pattern = false;
     }
-    if (!pattern) atCommand = false;
+    if (!pattern) atCommand = LEADS.has(keyword);
     word = "";
     wordQuoted = false;
   };
@@ -737,7 +737,7 @@ function closingIndex(tokens: Token[], open: number): number | undefined {
         atCommand = false;
         continue;
       }
-      if (!pattern) atCommand = false;
+      if (!pattern) atCommand = LEADS.has(text);
       continue;
     }
     if (pattern) {

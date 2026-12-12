@@ -1870,3 +1870,29 @@ test("case patterns inside function bodies", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十九轮）：`then`、`do` 后面也是命令位置，后面的 case 照样认。
+ */
+test("case after compound keywords inside function bodies and substitutions", () => {
+  for (const earlier of [
+    "helper() ( if true; then case x in x) eval marker=child;; esac; fi ); helper",
+    "echo \"$(if true; then case x in x) printf '%s' 'a; eval x';; esac; fi)\"",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'echo "$(if true; then case x in x) printf a;; esac; fi)"; eval y',
+    "h() ( while false; do case x in x) :;; esac; done ); eval z",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
