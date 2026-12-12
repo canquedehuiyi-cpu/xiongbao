@@ -676,6 +676,8 @@ function pipelineMask(
     coproc?: number;
     /** case 里正在读模式（`in` 或 `;;` 之后到 `)`）：这时的 `|` `(` `)` 是模式的一部分。 */
     pattern: boolean;
+    /** 模式里扩展通配 `@(…)` 开着几层。 */
+    extglob: number;
     seenIn: boolean;
   };
   const frames: Frame[] = [
@@ -685,6 +687,7 @@ function pipelineMask(
       piped: false,
       isCase: false,
       pattern: false,
+      extglob: 0,
       seenIn: false,
     },
   ];
@@ -716,6 +719,7 @@ function pipelineMask(
           piped: false,
           isCase: text === "case",
           pattern: false,
+          extglob: 0,
           seenIn: false,
         });
       else if (atCommand && CLOSING_WORDS.has(text) && frames.length > 1) {
@@ -732,7 +736,17 @@ function pipelineMask(
     const op = token.op;
     // case 的模式里 `|` 只是分隔，`)` 结束模式；分支正文里的 `|` 是真管道（Codex 复审 #120）。
     if (frame.pattern && (op === "|" || op === "(" || op === ")")) {
-      if (op === ")") frame.pattern = false;
+      // 扩展通配 `@(a|b)` 里的 `)` 不结束模式（Codex 复审 #120）。
+      const before = tokens[index - 1];
+      if (
+        op === "(" &&
+        before &&
+        "word" in before &&
+        /[@!?*+]$/.test(before.word.text)
+      )
+        frame.extglob++;
+      else if (op === ")" && frame.extglob > 0) frame.extglob--;
+      else if (op === ")") frame.pattern = false;
       continue;
     }
     const previous = tokens[index - 1];
@@ -749,6 +763,7 @@ function pipelineMask(
         piped: false,
         isCase: false,
         pattern: false,
+        extglob: 0,
         seenIn: false,
       });
     else if ((op === ")" || op === "}") && frames.length > 1) {
@@ -790,6 +805,7 @@ function closingIndex(tokens: Token[], open: number): number | undefined {
   let atCommand = true;
   let caseLevel = 0;
   let pattern = false;
+  let extglob = 0;
   for (let at = open; at < tokens.length; at++) {
     const token = tokens[at] as Token;
     if ("word" in token) {
@@ -816,7 +832,17 @@ function closingIndex(tokens: Token[], open: number): number | undefined {
       continue;
     }
     if (pattern) {
-      if (token.op === ")") {
+      // 扩展通配 `@(a|b)`、`!(x)`：里面的 `)` 不结束模式（Codex 复审 #120）。
+      const before = tokens[at - 1];
+      if (
+        token.op === "(" &&
+        before &&
+        "word" in before &&
+        /[@!?*+]$/.test(before.word.text)
+      )
+        extglob++;
+      else if (token.op === ")" && extglob > 0) extglob--;
+      else if (token.op === ")") {
         pattern = false;
         atCommand = true;
       }
@@ -960,6 +986,7 @@ function scan(
   // case 的模式（`in` 之后、`;;` 之后到 `)` 为止）：`a|source)` 里的字不是命令（Codex 复审 #120）。
   let caseDepth = 0;
   let casePattern = false;
+  let patternExtglob = 0;
   const note = (kind: ShellStateChange) => {
     if (subshell !== 0 || piped[at]) return;
     worst = worse(worst, kind);
@@ -1003,8 +1030,19 @@ function scan(
       continue;
     }
     if (casePattern) {
-      // 模式读到 `)` 为止；早停只会多看，不会漏。
-      if ("op" in token && token.op === ")") {
+      // 模式读到 `)` 为止；早停只会多看，不会漏。扩展通配 `@(a|b)` 里的 `)` 不算（Codex 复审 #120）。
+      const before = tokens[at - 1];
+      if (
+        "op" in token &&
+        token.op === "(" &&
+        before &&
+        "word" in before &&
+        /[@!?*+]$/.test(before.word.text)
+      )
+        patternExtglob++;
+      else if ("op" in token && token.op === ")" && patternExtglob > 0)
+        patternExtglob--;
+      else if ("op" in token && token.op === ")") {
         casePattern = false;
         atCommand = true;
       } else if ("word" in token && token.word.text === "esac") {
@@ -1144,9 +1182,18 @@ function scan(
      * 都是这次调用的局部变量。
      */
     const previous = tokens[at - 1];
+    // 函数里不带 -g 的 `declare`、`typeset` 和 `local` 一样声明局部变量（Codex 复审 #120）；选项是算出来的就当全局看。
+    const declaresLocal =
+      !word.quoted &&
+      (word.text === "local" ||
+        (locals !== undefined &&
+          (word.text === "declare" || word.text === "typeset") &&
+          !args.some(
+            (arg) => arg.computed || /^[-+][A-Za-z]*g/.test(arg.text),
+          )));
     const declaresLocals =
       locals !== undefined &&
-      word.text === "local" &&
+      declaresLocal &&
       !word.quoted &&
       subshell === 0 &&
       !piped[at] &&
@@ -1172,7 +1219,7 @@ function scan(
           ? target.text.slice(equals + 1)
           : undefined,
         // `export PS1`、`readonly PS1` 不带值只改属性，提示符不变（Codex 复审 #120）。
-        word.text === "local" ||
+        declaresLocal ||
           (equals < 0 && (word.text === "export" || word.text === "readonly")),
       );
     }

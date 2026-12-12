@@ -1539,7 +1539,7 @@ test("function-local prompts, escaped ANSI-C quotes and pipeline-local definitio
     ).toEqual([]);
   for (const earlier of [
     "helper() { PS1='$" + "{x:=1}'; }; helper",
-    "helper() { declare PS1; }; helper",
+    "helper() { declare -g PS1; }; helper",
     "echo $'a\\\\'; eval x",
     "helper() { eval x; }; printf child | { helper() { :; }; }; helper",
   ])
@@ -2151,4 +2151,34 @@ test("extended-glob parentheses inside case patterns in $( )", () => {
       ],
     ),
   ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
+
+/*
+ * Codex 复审 #120（第三十八轮）：函数体里 case 模式的扩展通配括号不结束函数体；函数里不带 -g 的
+ * `declare`、`typeset` 声明的是局部变量。
+ */
+test("extended globs in function bodies and declare-made locals", () => {
+  for (const shell of [
+    "helper() ( case x in @(a|b)|x) read -r PS1 <<< plain;; esac ); helper",
+    "helper() { declare PS1; read -r PS1 <<< plain; }; helper",
+    "helper() { typeset PS1; read -r PS1 <<< plain; }; helper",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const shell of [
+    "helper() { declare -g PS1; read -r PS1 <<< plain; }; helper",
+    'helper() { declare "$o" PS1; read -r PS1 <<< plain; }; helper',
+    "f() { declare PS1; }; f; read PS1",
+    "shopt -s lastpipe; case x in @(a|b)|x) true | read PS1;; esac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(shell, 0), ran("bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
