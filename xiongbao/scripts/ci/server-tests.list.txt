@@ -817,6 +817,7 @@ tests/sandboxed-publication.integration.test.ts
 tests/sandboxed-routes.test.ts
 tests/sandboxed-save-fields.test.ts
 tests/schema.test.ts
+tests/security-headers.test.ts
 tests/self-host-banner.test.ts
 tests/self-skill-fingerprint.integration.test.ts
 tests/self-skill-injection.test.ts
