@@ -62,7 +62,7 @@ jobs:
             try {
               await seed`insert into user_roles (user_id, role) values (${adminUser}, 'admin') on conflict do nothing`;
               const { routineId, runId } = await runAsTenant(adminUser, async () => {
-                expect(await channelStore.get(admActor, chFinance)).not.toBeNull();
+                expect(await channelStore.get({ id: adminUser, role: "admin" }, chFinance)).not.toBeNull();
                 const routine = await routineStore.create({
                   ownerUserId: adminUser,
                   agentId: botId,
