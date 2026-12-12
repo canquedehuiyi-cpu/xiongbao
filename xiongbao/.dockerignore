@@ -11,5 +11,6 @@ dist
 app/dist
 .nx
 *.log
+**/*.tsbuildinfo
 .DS_Store
 assets/*.svg

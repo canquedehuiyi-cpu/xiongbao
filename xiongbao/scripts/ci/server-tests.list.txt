@@ -579,6 +579,7 @@ tests/model-probe.test.ts
 tests/model-providers.test.ts
 tests/model-registry.test.ts
 tests/model-token-metering.test.ts
+tests/modular-exports.test.ts
 tests/multi-replica-ha.integration.test.ts
 tests/name-context.test.ts
 tests/network-allowlist-replay.integration.test.ts
