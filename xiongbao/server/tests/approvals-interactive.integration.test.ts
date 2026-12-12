@@ -287,7 +287,7 @@ test("a card key in the browser's request is not taken: the request is filed und
   expect(pending.status).toBe(202);
   const { approvalId } = (await pending.json()) as { approvalId: string };
   const saved = await asOwner(() => store.get(owner, approvalId));
-  expect(saved.action.continuation?.cardRef).toBeUndefined();
+  expect(Object.keys(saved.action.continuation ?? {})).not.toContain("cardRef");
   expect(saved.action.runId).toBe(click.runId);
 });
 
