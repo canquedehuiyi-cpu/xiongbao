@@ -28,6 +28,7 @@ import {
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { sha256Hex } from "../src/models/token-metering";
 import { runAsTenant } from "../src/tenant/context";
+import { createConversationSidebar } from "../src/threads/sidebar";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -307,6 +308,26 @@ test("channels.allowed_groups 与 users.groups 在读/写/实时事件广播上�
       }),
     ),
   ).rejects.toBeInstanceOf(ChannelNotFoundError);
+
+  // 2b. 对话侧栏（GET /api/channels/:channelId/sidebar）同样强制部门隔离
+  const sidebar = createConversationSidebar({
+    database,
+    runtime: "cloud",
+    deploymentModelLabel: null,
+    contextWindowFor: async () => undefined,
+    meteringTenants: async () => new Map(),
+  });
+  expect(
+    await runAsTenant(engUser, () => sidebar.forChannel(engActor, chFinance)),
+  ).toBeNull();
+  expect(
+    await runAsTenant(financeUser, () =>
+      sidebar.forChannel(finActor, chFinance),
+    ),
+  ).not.toBeNull();
+  expect(
+    await runAsTenant(adminUser, () => sidebar.forChannel(admActor, chFinance)),
+  ).not.toBeNull();
 
   // 3. 财务成员在财务频道发送消息 -> PG NOTIFY 仅投递给允许访问财务频道的成员，绝不投递给研发成员
   const listener = postgres(databaseUrl, { max: 1 });

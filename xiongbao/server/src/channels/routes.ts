@@ -1058,6 +1058,7 @@ export function createChannelStore(
                       and(
                         eq(channels.id, channelId),
                         isNull(channels.deletedAt),
+                        channelGroupAccessSql(actor),
                       ),
                     ),
                 ),
@@ -1114,7 +1115,11 @@ export function createChannelStore(
                 .select({ one: sql`1` })
                 .from(channels)
                 .where(
-                  and(eq(channels.id, channelId), isNull(channels.deletedAt)),
+                  and(
+                    eq(channels.id, channelId),
+                    isNull(channels.deletedAt),
+                    channelGroupAccessSql(actor),
+                  ),
                 ),
             ),
           ),
@@ -1201,7 +1206,9 @@ export function createChannelStore(
                 eq(channelMemberships.userId, actor.id),
               ),
             )
-            .where(eq(channels.id, channelId));
+            .where(
+              and(eq(channels.id, channelId), channelGroupAccessSql(actor)),
+            );
           // Not a member, or no such channel: the same answer either way.
           if (!row) throw new ChannelNotFoundError(channelId);
           // Package channels are configuration; the sync that wrote them owns them.
@@ -1504,6 +1511,7 @@ export function createChannelStore(
           and(
             eq(channelMemberships.channelId, channelId),
             eq(channelMemberships.userId, actor.id),
+            channelGroupAccessSql(actor),
           ),
         )
         .limit(1);

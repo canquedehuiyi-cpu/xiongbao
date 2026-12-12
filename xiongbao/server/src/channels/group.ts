@@ -51,6 +51,10 @@ import {
   recordAuditEvent,
 } from "../audit";
 import type { AppVariables } from "../auth/guards";
+import {
+  allowedChannelMemberIds,
+  channelMemberGroupAccessSql,
+} from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
   channelAgents,
@@ -1129,11 +1133,7 @@ export function createGroupStore(
       });
     },
     async members(channelId) {
-      const rows = await database
-        .select({ userId: channelMemberships.userId })
-        .from(channelMemberships)
-        .where(eq(channelMemberships.channelId, channelId));
-      return rows.map((row) => row.userId);
+      return allowedChannelMemberIds(database, channelId);
     },
     async people(channelId) {
       return database
@@ -1332,6 +1332,7 @@ export async function groupSourceForRun(
         eq(groupBotThreads.threadId, run.threadId),
         eq(groupBotThreads.ownerUserId, run.actorId),
         isNull(channels.deletedAt),
+        channelMemberGroupAccessSql(),
       ),
     )
     .limit(1);

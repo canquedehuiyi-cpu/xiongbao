@@ -27,6 +27,7 @@ import {
   DECISION_KIND,
   type DecisionPayload,
 } from "../approvals/decision-waits";
+import { channelMemberGroupAccessSql } from "../auth/org-groups";
 import { plainLine } from "../channels/text";
 import type { Database } from "../db/client";
 import {
@@ -732,6 +733,7 @@ export function createActivityStore(database: Database) {
         .where(
           and(
             isNull(channels.deletedAt),
+            channelMemberGroupAccessSql(),
             sql`${channels.lastMessageAgentId} is not null`,
             or(
               isNull(channelMemberships.lastReadAt),
