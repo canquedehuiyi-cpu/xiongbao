@@ -429,12 +429,15 @@ export function isStrictTestKind(required: string): boolean {
 const DELIVERABLE_NOUN =
   /(?:报告|用例|计划|方案|文档|清单|表格|报表|统计表|汇总表|对照表|记录|截图|说明|文件|模板|\breports?)$/i;
 
-/** 项名结尾的括注（「测试报告（docx）」）、文件扩展名和标点不影响中心词。 */
+/**
+ * 项名结尾的括注（「测试报告（docx）」）、文件扩展名、标点和短的状态词（「测试报告已上传」「自测截图已附」
+ * 「测试用例清单完整」）不影响中心词。
+ */
 const headOf = (required: string) =>
   required
     .trim()
     .replace(
-      /(?:\s*(?:（[^（）]*）|\([^()]*\))|\.[a-z0-9]{1,5}|[^\p{L}\p{N}])+$/iu,
+      /(?:\s*(?:（[^（）]*）|\([^()]*\))|\.[a-z0-9]{1,5}|[^\p{L}\p{N}]|已(?:上传|附|附上|提交|交|完成|更新|生成|整理|归档)|完整|齐全|齐备)+$/iu,
       "",
     );
 
@@ -497,13 +500,28 @@ const NOT_RUN_WORD =
   /没跑|未跑|未运行|没运行|未执行|没执行|\bnot\s+(?:yet\s+)?run\b/i;
 
 /**
+ * 一句还没跑的话算数，除非它后面隔着分句、又说了通过：「之前没跑过，现在 bun test 全部通过」「修复了没跑通的用例，
+ * 现在全部通过」说的是后来跑了；「全部通过（还没跑）」「全部通过，还没跑」「全部通过：没跑」说的是没跑。
+ * 「未运行的 0 个」是通过的统计，不算。
+ */
+function notRunStands(text: string): boolean {
+  const cleaned = text.replace(/未运行的?\s*0\s*个|0\s*个\s*未运行/g, "");
+  for (const match of cleaned.matchAll(new RegExp(NOT_RUN_WORD.source, "gi"))) {
+    const after = cleaned.slice((match.index ?? 0) + match[0].length);
+    const boundary = after.search(/[，,；;。]/);
+    if (boundary < 0 || !PASS_WORD.test(after.slice(boundary))) return true;
+  }
+  return false;
+}
+
+/**
  * 一段文字（一条自查或一个交付物标题）里有没有测试或校验通过的证据：有测试/校验命令或词，
  * 同时有通过的字样（pass、0 fail、exit 0、退出码 0、通过、全绿、ok），且没有失败字样
  * （非零的 fail、failed、未通过、失败）和还没跑的字样（没跑、未运行……）。
  */
 export function passEvidenceIn(text: string): boolean {
   if (!TEST_WORD.test(text) || !PASS_WORD.test(text)) return false;
-  if (NOT_RUN_WORD.test(text)) return false;
+  if (notRunStands(text)) return false;
   // 「0 fail」「0 failed」是通过的写法，先拿掉再查失败字样。
   const rest = text.replace(/\b0\s+fail(?:ed|s|ures?)?\b/gi, "");
   return !FAIL_WORD.test(rest);

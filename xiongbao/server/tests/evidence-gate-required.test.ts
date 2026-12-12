@@ -378,3 +378,28 @@ test("not-done words right after the item count even when more text follows, exc
     expect({ line, met: met("数据校验", line) }).toEqual({ line, met: false });
   expect(met("金额核对", "金额核对：跳过表头后 120 行与原表一致")).toBe(true);
 });
+
+test("a deliverable followed by a short status word is still a deliverable", () => {
+  for (const item of ["测试报告已上传", "自测截图已附", "测试用例清单完整"]) {
+    expect({ item, strict: isStrictTestKind(item) }).toEqual({
+      item,
+      strict: false,
+    });
+  }
+  expect(met("测试报告已上传", "x", "测试报告已上传：report.docx")).toBe(true);
+  expect(met("测试用例清单完整", "x", "测试用例清单完整，共 30 条")).toBe(true);
+});
+
+test("an earlier 'not run' clause that a later passing clause answers is not a 'not run' claim", () => {
+  expect(
+    passEvidenceIn("之前没跑过，现在 bun test 全部通过 12 pass 0 fail"),
+  ).toBe(true);
+  expect(passEvidenceIn("修复了没跑通的用例，现在 bun test 全部通过")).toBe(
+    true,
+  );
+  expect(passEvidenceIn("bun test 12 pass 0 fail（未运行的 0 个）")).toBe(true);
+  // Still a claim that nothing ran:
+  expect(passEvidenceIn("bun test 全部用例通过（还没跑）")).toBe(false);
+  expect(passEvidenceIn("pytest 用例全部通过，还没跑")).toBe(false);
+  expect(passEvidenceIn("pytest 用例全部通过：没跑")).toBe(false);
+});
