@@ -236,8 +236,11 @@ function writtenVariables(name: string, args: Word[]): Word[] {
       return at >= 0 && args[at + 1] ? [args[at + 1] as Word] : [];
     }
     case "read":
+      // 带值的选项（`-d 分隔符`、`-p 提示`……）的值不是变量名；`-a 名字` 是（Codex 复审 #120）。
+      return optionTargets(args, "adinNptu", "a");
     case "mapfile":
     case "readarray":
+      return optionTargets(args, "CcdnOsu", "");
     case "declare":
     case "typeset":
     case "local":
@@ -249,6 +252,40 @@ function writtenVariables(name: string, args: Word[]): Word[] {
     default:
       return [];
   }
+}
+
+/**
+ * 按内建命令的选项读：`withValue` 里的字母带一个值（紧跟着写或下一个字），`targets` 里的那些的值是变量名。
+ * 返回点名变量的参数：这些选项的值，加上选项后面的普通参数。
+ */
+function optionTargets(
+  args: Word[],
+  withValue: string,
+  targets: string,
+): Word[] {
+  const named: Word[] = [];
+  let index = 0;
+  for (; index < args.length; index++) {
+    const arg = args[index] as Word;
+    if (arg.text === "--") {
+      index++;
+      break;
+    }
+    if (!arg.text.startsWith("-") || arg.text === "-") break;
+    const letters = arg.text.slice(1);
+    for (let at = 0; at < letters.length; at++) {
+      const letter = letters[at] ?? "";
+      if (!withValue.includes(letter)) continue;
+      // 值紧跟在字母后面（`-d,`）就在这个字里，否则是下一个字。
+      const value =
+        at + 1 < letters.length
+          ? { ...arg, text: letters.slice(at + 1) }
+          : args[++index];
+      if (value && targets.includes(letter)) named.push(value);
+      break;
+    }
+  }
+  return [...named, ...args.slice(index)];
 }
 
 /** 结束词已经读掉的 heredoc：不是分隔符，也没有目标。 */
@@ -371,6 +408,19 @@ function scan(
       at++;
       continue;
     }
+    // `[[ … ]]` 里的 `||`、`&&` 连的是条件，不是命令（Codex 复审 #120）：整段跳过，里面没有会执行的命令名。
+    if (word.text === "[[" && !word.quoted) {
+      let close = at + 1;
+      while (close < tokens.length) {
+        const item = tokens[close] as Token;
+        if ("word" in item && item.word.text === "]]" && !item.word.quoted)
+          break;
+        close++;
+      }
+      at = close + 1;
+      atCommand = false;
+      continue;
+    }
     if (LEADS.has(word.text) && !word.quoted) {
       at++;
       // `time -p eval …`：time 的选项不是命令名（Codex 复审 #120）。
@@ -462,6 +512,12 @@ function scan(
       atCommand = false;
       continue;
     }
+    // `command -v eval`、`command -V source` 只是查命令在哪，不执行（Codex 复审 #120）。
+    if (name === "command" && /^-\w*[vV]/.test(args[0]?.text ?? "")) {
+      at = next;
+      atCommand = false;
+      continue;
+    }
     if (PREFIXES.has(name)) {
       // `builtin eval …`：去掉前缀和它的选项，看后面那个字。
       let skip = 0;
@@ -506,7 +562,9 @@ function scan(
           note("opaque");
         break;
       case "shopt":
-        if (texts.includes("extdebug")) note("opaque");
+        // 只有 `-s` 才打开；`shopt -p / -q extdebug` 只是查（Codex 复审 #120）。
+        if (texts.includes("extdebug") && /(?:^| )-\w*s/.test(flags))
+          note("opaque");
         break;
       case "set":
         if (

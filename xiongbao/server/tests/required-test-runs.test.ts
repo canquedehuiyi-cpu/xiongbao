@@ -1173,3 +1173,38 @@ test("a heredoc before the command name and builtin writes to the lookup table a
       ),
     ).toEqual([]);
 });
+
+/*
+ * Codex 复审 #120（第六轮）：条件表达式、command -v、shopt 查询、read 选项的值都不是改动。
+ */
+test("conditions, lookups and option values are not shell changes", () => {
+  for (const earlier of [
+    '[[ "$mode" == debug || "$mode" == release ]] && echo ok',
+    "command -v eval",
+    "command -V source",
+    "shopt -p extdebug",
+    "shopt -q extdebug || echo off",
+    'read -r -d "$delimiter" record < input.txt',
+    'read -p "$prompt" answer',
+    'mapfile -t -d "$sep" lines < file.txt',
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    'read -a "$v" <<< x',
+    'read -ra"$v" <<< x',
+    "shopt -s extdebug",
+    "[[ x ]] && trap 'x' DEBUG",
+    "command eval 'bun(){ :; }'",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
