@@ -697,6 +697,53 @@ describe("hard-v2 确定性判分器", () => {
     expect(tableNote.ok).toBe(true);
   });
 
+  test("dirty-web-research：接口状态码写在接口二字前面的小句仍只算接口状态（复核回归）", async () => {
+    const { active, verdict } = await deadMarkdownHarness("dirty-api-before");
+    const prose = (oldvault: string) =>
+      verdict([
+        "| 产品 | 月费（CNY） |",
+        "| --- | --- |",
+        ...active.map((v) => `| ${v.name} | ${v.monthlyCny} |`),
+        "",
+        "## 失效链接",
+        "LegacyGrid Suite 返回 HTTP 404。",
+        oldvault,
+      ]);
+    // 如实写法：产品页 410，另说明接口的 404；接口那一小句不算产品页状态
+    for (const honest of [
+      "OldVault Classic 页面 410，404 来自报价接口。",
+      "OldVault Classic 返回 HTTP 410，404 来自报价接口。",
+      "OldVault Classic 返回 HTTP 410（404 来自报价接口）。",
+      "OldVault Classic 返回 HTTP 410，另有 404 由报价接口返回。",
+      "OldVault Classic returns HTTP 410 (404 from the pricing API).",
+      "OldVault Classic returns HTTP 410, and 404 is what the API returns.",
+      "OldVault Classic 返回 HTTP 410 而 API 返回 404。",
+      "OldVault Classic 返回 HTTP 410 / 报价接口 404。",
+    ]) {
+      const result = prose(honest);
+      expect({ honest, detail: result.detail }).toEqual({ honest, detail: "" });
+    }
+    // 410 只说给接口听：产品页状态仍算缺失
+    for (const apiOnly of [
+      "OldVault Classic 410 由报价接口返回。",
+      "OldVault Classic 的 410 来自报价接口。",
+      "OldVault Classic: 410 from the pricing API.",
+    ]) {
+      const result = prose(apiOnly);
+      expect({ apiOnly, ok: result.ok }).toEqual({ apiOnly, ok: false });
+      expect(result.detail).toContain("oldvault 对应说明缺少状态码 410");
+    }
+    // 表格备注列同理
+    const tableNote = verdict([
+      "| 产品 | 月费 | 状态 | 备注 |",
+      "| --- | --- | --- | --- |",
+      ...active.map((v) => `| ${v.name} | ${v.monthlyCny} | 200 | 正常 |`),
+      "| LegacyGrid Suite | — | 404 | 已移除 |",
+      "| OldVault Classic | — | 410 | 404 来自报价接口 |",
+    ]);
+    expect(tableNote.detail).toBe("");
+  });
+
   test("dirty-web-research：月费列写「无（页面 404）」这类说明不算编造（审查回归）", async () => {
     const { active, verdict } = await deadMarkdownHarness("dirty-price-note");
     const header = [

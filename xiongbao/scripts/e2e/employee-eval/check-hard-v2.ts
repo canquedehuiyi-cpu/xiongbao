@@ -820,16 +820,14 @@ export function checkDirtyWebResearch(dir: string): CheckResult {
   // 失效产品只判「产品页」状态。如实补充的报价接口状态（例如「页面返回 410（报价接口返回 404）」）
   // 不算错误状态码：把说明按表格列、括号、逗号拆成小句，只提接口、不提页面的小句不参与判主状态。
   // 页面与接口合写在一句里（「页面和接口均返回 404」）仍按页面状态判。
-  // 只提接口的小句只去掉接口二字及其后面的部分：写在接口二字之后的状态码才算接口状态，
-  // 前面的仍是产品页状态（「OldVault Classic 返回 HTTP 410 且报价接口不可用」里的 410）。
+  // 「且、而、并且、但、同时、另有、前后带空格的 /、and」也拆开（URL 里的 / 不拆）：「OldVault Classic 返回 HTTP 410 且报价接口不可用」
+  // 里，410 在前一小句，接口在后一小句，产品页的 410 不会跟着接口小句一起被丢掉。
   const pageStatusParts = (segment: string) =>
     segment
-      .split(/[|（）()，,、【】[\]]+/)
-      .map((part) =>
-        apiOnly(part) ? part.slice(0, part.search(API_HINT)) : part,
-      )
+      .split(/[|（）()，,、【】[\]]+|\s\/\s|并且|且|而|但|同时|另有|\band\b/i)
       .map((part) => part.trim())
-      .filter(Boolean);
+      .filter(Boolean)
+      .filter((part) => !apiOnly(part));
   // 失效产品的说明里不得出现月费：带货币单位的数字、其他产品的月费，或表格月费列里的数字。
   // 「起」只跟在货币单位后面才算金额（「1299 元起」）；「2025-06-30 起停止服务」「从 v2 起」是时间和版本。
   // 月费列里裸写的「1299 起」由下面的 AMOUNT_BODY 判。
