@@ -166,6 +166,13 @@ function skipParens(command: string, from: number): number {
     if (quote) {
       if (char === "\\" && quote === '"') at++;
       else if (char === quote) quote = "";
+      else if (quote === '"') {
+        // 双引号里套的 `$( )`、`${…}`、反引号整段跳过：里面的引号、括号不是这一层的（Codex 复审 #120）。
+        const two = command.slice(at, at + 2);
+        if (two === "$(") at = skipParens(command, at + 2) - 1;
+        else if (two === "${") at = skipBraces(command, at) - 1;
+        else if (char === "`") at = skipBackticks(command, at) - 1;
+      }
       continue;
     }
     if (char === "#" && !word && !wordQuoted) {
@@ -812,6 +819,51 @@ export function shellStateChange(
   });
 }
 
+/**
+ * 这条命令可能开 lastpipe：`shopt` 带 `-s`（或拼出来的选项）且名字里有 lastpipe（或拼出来的名字）；`shopt` 以外
+ * 的地方提到 lastpipe 也算。`shopt -p lastpipe`、`shopt -q lastpipe`、`shopt -u lastpipe` 只是查看或关掉，不算
+ * （Codex 复审 #120）。
+ */
+function mayEnableLastpipe(tokens: Token[]): boolean {
+  for (let at = 0; at < tokens.length; at++) {
+    const token = tokens[at] as Token;
+    if (!("word" in token)) continue;
+    const { word } = token;
+    if (word.text !== "shopt" || word.quoted || word.computed) {
+      if (/lastpipe/.test(word.text)) return true;
+      continue;
+    }
+    let sets = false;
+    let options = true;
+    let named = false;
+    let end = at + 1;
+    for (; end < tokens.length; end++) {
+      const next = tokens[end] as Token;
+      if (!("word" in next)) break;
+      const arg = next.word;
+      if (options && arg.text === "--" && !arg.computed) {
+        options = false;
+        continue;
+      }
+      if (arg.computed) {
+        // 拼出来的字既可能是 `-s`，也可能是 lastpipe。
+        sets = true;
+        named = true;
+        continue;
+      }
+      if (options && /^-/.test(arg.text)) {
+        if (arg.text.includes("s")) sets = true;
+        continue;
+      }
+      options = false;
+      if (arg.computed || /lastpipe/.test(arg.text)) named = true;
+    }
+    if (sets && named) return true;
+    at = end - 1;
+  }
+  return false;
+}
+
 function scan(
   tokens: Token[],
   state: ShellState,
@@ -819,11 +871,8 @@ function scan(
 ): ShellStateChange | undefined {
   if (calls.stack.size > MAX_CALL_DEPTH || --calls.left < 0) return "opaque";
   let worst: ShellStateChange | undefined;
-  // 这条命令里提到 lastpipe（或拼出来的 shopt 选项）就当它可能开了，管道最后一段照共用 shell 看。
-  if (
-    tokens.some((token) => "word" in token && /lastpipe/.test(token.word.text))
-  )
-    state.lastpipe = true;
+  // 这条命令可能开了 lastpipe 就当它开了，管道最后一段照共用 shell 看。
+  if (mayEnableLastpipe(tokens)) state.lastpipe = true;
   const piped = pipelineMask(tokens, state.lastpipe);
   // `( … )` 里是子 shell，改不到共用的 shell：`(trap true ERR)` 不算，里面定义的函数也不进函数表。按括号配对数层数；
   // 多出来的 `)`（case 的模式）不让层数变负。

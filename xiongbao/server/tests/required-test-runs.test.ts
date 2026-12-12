@@ -1953,3 +1953,34 @@ test("ANSI-C quotes inside parameter defaults and command substitutions", () => 
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第三十二轮）：`$( )` 里双引号套的 `$( )` 整段跳过；`shopt -p lastpipe` 这类查看不算开了 lastpipe。
+ */
+test("nested substitutions in quotes inside $( ), and lastpipe queries", () => {
+  for (const earlier of [
+    `echo "$(printf "%s" "$(printf "%s" ")"); eval nothing")"`,
+    "shopt -p lastpipe; printf 'new prompt\\n' | read PS1",
+    "shopt -q lastpipe || echo off; echo x | read PS1",
+    "shopt -u lastpipe; echo x | read PS1",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo "$(printf "%s" "$(printf a)")"; eval y`,
+    "shopt -s lastpipe; printf 'x\\n' | read PS1",
+    'shopt -s "$opt"; printf "x\\n" | read PS1',
+    "shopt -p lastpipe; shopt -s extglob lastpipe; echo x | read PS1",
+    "builtin shopt -s lastpipe; echo x | read PS1",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
