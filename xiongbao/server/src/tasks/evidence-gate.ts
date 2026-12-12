@@ -412,7 +412,7 @@ export function isTestKind(required: string): boolean {
 /**
  * 测试类里只认运行证据的那部分：点了名的测试命令，或写明「测试」「自测」「test」。校验、核对、验证一类
  * 常常是人工核对，仍可以按字面对上。项名是一份交付物（测试报告、测试用例清单、A/B test 方案……）的不算：
- * 交了那份东西就是对上了（审查 F01）。
+ * 交了那份东西就是对上了（审查 F01）。点了名的测试命令优先：「pytest 用例全部通过」「jest 测试报告」都要跑。
  */
 export function isStrictTestKind(required: string): boolean {
   if (isDeliverable(required)) return false;
@@ -422,20 +422,35 @@ export function isStrictTestKind(required: string): boolean {
   );
 }
 
-/** 项名里有交付物名词：要交的是一份东西，不是要跑的测试或要做的核对。 */
+/**
+ * 交付物名词要是项名的中心词，也就是在项名结尾（「测试报告」「测试用例清单」「自测截图」）；
+ * 「用例全部通过」「测试表现」里的用例、表不算。表只认完整的词（表格、汇总表……），不认单字。
+ */
 const DELIVERABLE_NOUN =
-  /报告|用例|计划|方案|文档|清单|表|记录|截图|说明|文件|模板|\breports?\b/i;
+  /(?:报告|用例|计划|方案|文档|清单|表格|报表|统计表|汇总表|对照表|记录|截图|说明|文件|模板|\breports?)$/i;
 
+/** 项名结尾的括注（「测试报告（docx）」）、文件扩展名和标点不影响中心词。 */
+const headOf = (required: string) =>
+  required
+    .trim()
+    .replace(
+      /(?:\s*(?:（[^（）]*）|\([^()]*\))|\.[a-z0-9]{1,5}|[^\p{L}\p{N}])+$/iu,
+      "",
+    );
+
+/** 项名是一份交付物：要交的是一份东西，不是要跑的测试或要做的核对。点了名的测试命令的项绝不算（审查 F01 跟进）。 */
 function isDeliverable(required: string): boolean {
-  return DELIVERABLE_NOUN.test(required);
+  if (namedTestCommands(required).length > 0) return false;
+  return DELIVERABLE_NOUN.test(headOf(required));
 }
 
 /**
- * 写在项名后面（可隔冒号、空格）表示这一项没做成的词，后面到此为止（句末、标点、空格或「了」）：
- * 「金额核对：跳过」是没做，「金额核对：跳过表头后 120 行一致」是做法。
+ * 写在项名后面（可隔冒号、空格）表示这一项没做成的词。只有「跳过」要求后面到此为止（句末、标点、空格或「了」）：
+ * 「金额核对：跳过」是没做，「金额核对：跳过表头后 120 行一致」是做法。其余的词紧跟项名就是没做：
+ * 「数据校验未通过的有 3 条」「数据校验失败3条」（审查 F01 跟进）。
  */
 const NOT_DONE_AFTER =
-  "(?:未通过|没通过|不通过|失败|未完成|没完成|没做|未做|没跑|未跑|未运行|没运行|未执行|没执行|跳过|\\bfail(?:ed|s)?\\b|\\bskipped\\b|\\bnot\\s+run\\b)(?=$|[\\s，,。.；;：:！!？?、)）]|了)";
+  "(?:未通过|没通过|不通过|失败|未完成|没完成|没做|未做|没跑|未跑|未运行|没运行|未执行|没执行|\\bfail(?:ed|s)?\\b|\\bskipped\\b|\\bnot\\s+run\\b|跳过(?=$|[\\s，,。.；;：:！!？?、)）]|了))";
 /** 紧挨在项名前面表示没做的词。 */
 const NOT_DONE_BEFORE = "(?:未做|没做|跳过|没有|未|没)";
 
@@ -477,13 +492,18 @@ const PASS_WORD =
 const FAIL_WORD =
   /(?:[1-9]\d*)\s+(?:fail(?:ed|s|ures?)?)\b|\b(?:fail(?:ed|ures?)?)\s*[:=]\s*[1-9]|未通过|没通过|不通过|失败|\bfailed\b(?!\s*[:=]?\s*0\b)/i;
 
+/** 写着还没跑的字样：「bun test 全部用例通过（还没跑）」不是通过证据（审查 F01 跟进）。 */
+const NOT_RUN_WORD =
+  /没跑|未跑|未运行|没运行|未执行|没执行|\bnot\s+(?:yet\s+)?run\b/i;
+
 /**
  * 一段文字（一条自查或一个交付物标题）里有没有测试或校验通过的证据：有测试/校验命令或词，
  * 同时有通过的字样（pass、0 fail、exit 0、退出码 0、通过、全绿、ok），且没有失败字样
- * （非零的 fail、failed、未通过、失败）。
+ * （非零的 fail、failed、未通过、失败）和还没跑的字样（没跑、未运行……）。
  */
 export function passEvidenceIn(text: string): boolean {
   if (!TEST_WORD.test(text) || !PASS_WORD.test(text)) return false;
+  if (NOT_RUN_WORD.test(text)) return false;
   // 「0 fail」「0 failed」是通过的写法，先拿掉再查失败字样。
   const rest = text.replace(/\b0\s+fail(?:ed|s|ures?)?\b/gi, "");
   return !FAIL_WORD.test(rest);
@@ -520,6 +540,8 @@ export type MissingTestRun = {
   exitCode?: number;
   /** 没算上的最后一次运行（接了管道、|| 之类，看不出测试本身过没过）：why 为 not_run 时挡回让它单独再跑。 */
   ignored?: string;
+  /** 卡上最后一次跑的带参数的同一命令（`go test ./...` 对 `go test`）：不算数，只在挡回时点出来。 */
+  similar?: string;
 };
 
 /**
@@ -622,10 +644,12 @@ export function requiredTestRunsMissing(
     )) {
       let last: { run: CardCommandRun; outcome: string } | undefined;
       let ignored: string | undefined;
+      let similar: string | undefined;
       for (const run of runs) {
         const outcome = testRunOutcome(run, command);
         if (outcome === "uncounted") ignored = run.command;
         else if (outcome) last = { run, outcome };
+        else if (ranWithArguments(run, command)) similar = run.command;
       }
       if (!last)
         missing.push({
@@ -633,6 +657,7 @@ export function requiredTestRunsMissing(
           command,
           why: "not_run",
           ...(ignored ? { ignored } : {}),
+          ...(similar ? { similar } : {}),
         });
       else if (last.outcome === "failed")
         missing.push({
@@ -647,6 +672,13 @@ export function requiredTestRunsMissing(
   return missing;
 }
 
+/** 这次运行里有一段是点名的命令再加参数（`pytest -q` 对 `pytest`）：不算跑过，只拿来在挡回时提示。 */
+function ranWithArguments(run: CardCommandRun, command: string): boolean {
+  return shellSegments(run.command).segments.some((segment) =>
+    segmentCommand(segment).startsWith(`${command} `),
+  );
+}
+
 /** 挡回时念给员工的一句：缺哪条运行、怎么补。 */
 export function missingTestRunReason(
   missing: readonly MissingTestRun[],
@@ -656,7 +688,7 @@ export function missingTestRunReason(
       ? `必需项「${line.item}」：最后一次运行 \`${line.ran}\` 退出码 ${line.exitCode}，没有通过。修好后重跑，通过后再交。`
       : line.ignored
         ? `必需项「${line.item}」：跑过的 \`${line.ignored}\` 接了管道、|| 或后面还接着别的命令，看不出 ${line.command} 本身过没过，不算数。直接单独运行 \`${line.command}\`，不要接管道或 || true，通过后再交。`
-        : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 的记录。用 computer_run_command 实际跑一次，通过后再交。`,
+        : `必需项「${line.item}」：这张卡里没找到跑过 ${line.command} 的记录。${line.similar ? `卡上跑过的是 \`${line.similar}\`，必需项点名的是 \`${line.command}\`，请按点名的命令原样运行一次。` : ""}用 computer_run_command 实际跑一次，通过后再交。`,
   );
   return `必需的测试要有这张卡里的运行记录，自查里写的不算：\n${lines.join("\n")}`;
 }

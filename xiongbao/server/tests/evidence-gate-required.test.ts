@@ -307,3 +307,74 @@ test("a check item is dropped only where the line says that item itself was not 
     expect({ line, met: met("数据校验", line) }).toEqual({ line, met: false });
   expect(met("金额核对", "金额核对：跳过")).toBe(false);
 });
+
+/*
+ * 审查 F01 跟进 #1：项名里点了测试命令的绝不当交付物；没点命令时，交付物名词要是项名的中心词（在结尾）才算。
+ * 「用例全部通过」「用例通过」说的是测试结果，不是一份东西。
+ */
+test("an item naming a test command, or saying the cases pass, is a strict test item", () => {
+  for (const item of [
+    "bun test 全部用例通过",
+    "pytest 用例全部通过",
+    "回归测试用例全部通过",
+    "测试用例通过",
+    "pytest 用例",
+    "bun test 用例记录",
+    "jest 测试报告",
+  ])
+    expect({ item, strict: isStrictTestKind(item) }).toEqual({
+      item,
+      strict: true,
+    });
+  for (const item of ["自测截图", "测试报告（docx）", "test report"])
+    expect({ item, strict: isStrictTestKind(item) }).toEqual({
+      item,
+      strict: false,
+    });
+  // 点了命令：自查里写着没跑的，既不算通过证据，也不退回字面比对。
+  expect(met("bun test 全部用例通过", "bun test 全部用例通过（还没跑）")).toBe(
+    false,
+  );
+  expect(met("pytest 用例全部通过", "pytest 用例全部通过：没跑")).toBe(false);
+  expect(met("pytest 用例", "pytest 用例：没跑")).toBe(false);
+  expect(met("回归测试用例全部通过", "回归测试用例全部通过：未运行")).toBe(
+    false,
+  );
+  // 改法按测试写，要写命令和通过输出。
+  expect(fixLinesFor(["pytest 用例全部通过"])[0]).toContain("实际跑的命令");
+});
+
+/*
+ * 审查 F01 跟进 #2：单字「表」不再算交付物；只认表格、报表、汇总表这类完整的词。
+ */
+test("a lone 表 inside a word does not make the item a deliverable", () => {
+  for (const item of [
+    "测试表现良好",
+    "代表性场景测试",
+    "测试表达式解析",
+    "自测（含表单）",
+  ])
+    expect({ item, strict: isStrictTestKind(item) }).toEqual({
+      item,
+      strict: true,
+    });
+  for (const item of ["测试统计表", "自测表格", "测试对照表", "测试结果汇总表"])
+    expect({ item, strict: isStrictTestKind(item) }).toEqual({
+      item,
+      strict: false,
+    });
+});
+
+/*
+ * 审查 F01 跟进 #3：只有「跳过」要看后面是不是到此为止（「跳过表头」是做法）；其余没做、没过的词紧跟项名就算没做。
+ */
+test("not-done words right after the item count even when more text follows, except 跳过", () => {
+  for (const line of [
+    "数据校验未通过的有 3 条",
+    "数据校验失败3条",
+    "数据校验：未完成全部",
+    "数据校验没跑完",
+  ])
+    expect({ line, met: met("数据校验", line) }).toEqual({ line, met: false });
+  expect(met("金额核对", "金额核对：跳过表头后 120 行与原表一致")).toBe(true);
+});

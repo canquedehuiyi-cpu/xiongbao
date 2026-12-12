@@ -190,7 +190,43 @@ test("an approved run with no result is not bounced; an approved run that did fa
  * 审查 F01 #3：交付物名里带「测试」（测试报告、测试用例清单）不是测试命令，不进运行记录关卡。
  */
 test("deliverables named after tests are left out of the run check", () => {
+  expect(requiredTestRunsMissing(["测试报告", "测试用例清单"], [])).toEqual([]);
+});
+
+/*
+ * 审查 F01 跟进 #1：项名里认得出测试命令的，不论后面跟着用例、记录还是报告，都要有运行记录。
+ */
+test("an item naming a test command is always checked against the runs", () => {
+  for (const [item, command] of [
+    ["bun test 全部用例通过", "bun test"],
+    ["pytest 用例全部通过", "pytest"],
+    ["jest 测试报告", "jest"],
+    ["bun test 用例清单", "bun test"],
+  ] as const)
+    expect(requiredTestRunsMissing([item], [])).toEqual([
+      { item, command, why: "not_run" },
+    ]);
+});
+
+/*
+ * 审查 F01 跟进 #4：卡上跑过带参数的同一命令时，挡回文案点出跑的是哪条、点名的是哪条；匹配规则不放宽。
+ */
+test("a run of the named command with extra arguments is named in the bounce but does not count", () => {
+  for (const [item, command, other] of [
+    ["go test", "go test", "go test ./..."],
+    ["pytest", "pytest", "pytest -q"],
+    ["bun test", "bun test", "bun test --coverage"],
+  ] as const) {
+    const missing = requiredTestRunsMissing([item], [ran(other, 0)]);
+    expect(missing).toEqual([
+      { item, command, why: "not_run", similar: other },
+    ]);
+    expect(missingTestRunReason(missing)).toContain(
+      `卡上跑过的是 \`${other}\`，必需项点名的是 \`${command}\`，请按点名的命令原样运行一次`,
+    );
+  }
+  // 什么相近的都没跑：照旧，不带这句。
   expect(
-    requiredTestRunsMissing(["jest 测试报告", "bun test 用例清单"], []),
-  ).toEqual([]);
+    missingTestRunReason(requiredTestRunsMissing(["go test"], [ran("ls", 0)])),
+  ).not.toContain("卡上跑过的是");
 });
