@@ -658,7 +658,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: agent-team-orchestration
-    title: Agent Team Orchestration
+    title: 多智能体团队编排
     summary: 多智能体团队编排：角色定义、任务流转、交接协议与质量门禁
     instructions: |-
       # Agent Team Orchestration
@@ -817,7 +817,7 @@ skills:
         - references/
       refs_bytes: 15231
   - slug: awesome-design-md
-    title: awesome-design-md
+    title: 知名网站设计系统模板
     summary: 54 个知名网站设计系统模板，一键复用品牌级 UI 风格
     instructions: |-
       # Awesome DESIGN.md
@@ -1063,7 +1063,7 @@ skills:
         - references/voltagent.md（25.7KB，超过单文件 24KB 入仓上限）
       refs_bytes: 822183
   - slug: baseline-regression-triage
-    title: baseline-regression-triage
+    title: 基线回归分诊
     summary: 用「基线树对照 + 失败集合 diff」证明一批红灯到底是**预存债**还是**本次改动引入的回归**，而不是靠"看起来无关"下结论。当测试跑完有一批红灯、你需要回答"这些是不是我改坏的"、要给出"新增回归 = 0"的可复核证据、或团队/…
     instructions: |-
       # 基线回归归因（Baseline Regression Triage）
@@ -1322,7 +1322,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: canvasflow-ppt
-    title: canvasflow-ppt
+    title: 画布式网页演示稿
     summary: "用 CanvasFlow 的画布模板把内容蒸馏成单文件 HTML 横向翻页演示。"
     instructions: |-
       # CanvasFlow PPT Skill
@@ -1545,7 +1545,7 @@ skills:
         - scripts/
       refs_bytes: 51295
   - slug: code
-    title: code
+    title: 中文代码协作
     summary: "面向中文交互与工作流场景的代码协作技能，覆盖静态分析与质量评分。"
     instructions: |-
       > **功能说明**: 本技能涵盖 中文交互、化工作流场景 等核心能力。
@@ -1760,7 +1760,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: code-error-fixer
-    title: code-error-fixer
+    title: 代码报错诊断与修复
     summary: 代码报错自动诊断与修复技能
     instructions: |-
       # Code Error Fixer — 代码报错自动修复技能
@@ -2433,7 +2433,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: cursor-memory-backup
-    title: cursor-memory-backup
+    title: Cursor 会话记忆备份
     summary: 备份/恢复/校验 Cursor 的会话记忆（composer 会话正文、消息、检查点、CLI transcript）。当用户问「怎么备份 Cursor 会话/聊天记录」「Cursor 对话丢了怎么找回」「迁移 Cursor 到新机器」「导…
     instructions: |-
       # Cursor 会话记忆备份
@@ -2628,8 +2628,8 @@ skills:
         - scripts/
       refs_bytes: 0
   - slug: darwin-skill
-    title: darwin-skill
-    summary: "Darwin Skill (达尔文.skill): autonomous skill optimizer inspired by Karpathy's autoresearch. Evaluates SKILL.md files usin…"
+    title: 技能自动优化（达尔文）
+    summary: "达尔文技能：自动评估并迭代优化 SKILL.md，借鉴自主研究的思路，只保留确实变好的改动。"
     instructions: |-
       # Darwin Skill
     
@@ -3048,7 +3048,7 @@ skills:
         - templates/
       refs_bytes: 0
   - slug: design-token-forensics
-    title: design-token-forensics
+    title: 设计令牌取证与对齐
     summary: 从「参考应用」里取证**真实**设计令牌，再与本地项目逐项对齐。当用户说"一切参考 XX 的整体风格/UI"、"按 XX 的样式来"、"对齐 XX"、或需要知道某个第三方应用的主色/描边/圆角/字号刻度时使用。触发词：参考 XX 风格、对…
     instructions: |-
       # 设计令牌取证（Design Token Forensics）
@@ -3203,7 +3203,7 @@ skills:
       sanitized:
         - local-user-path
   - slug: dev-expert--indiv-weishui
-    title: dev-expert
+    title: 编程专家（全栈助手）
     summary: 适用场景：全栈编程助手。接到需求先读现有代码和约束，再动手：Java/PHP 开发、接口设计、缺陷定位、代码评审、重构、测试用例、性能排查、技术选型与文档产出，也做 CMS 二次开发、前端页面和 MySQL 调优。每次改动先给方案和影响范…
     instructions: |-
       # 编程专家.Skill — P8级编程助手 一直被模仿，从未被超越.
@@ -3363,7 +3363,7 @@ skills:
         - references/routing.md（36.4KB，超过单文件 24KB 入仓上限）
       refs_bytes: 605807
   - slug: dev-expert--skillhub
-    title: dev-expert
+    title: 编程专家（技能市场版）
     summary: 编程专家.Skill P8级编程助手,25年实战经验技能Skill，全栈：Java/Php网站/软件项目、API设计、Bug诊断、代码生成、代码审查、重构、测试用例、性能基准、技术选型、文档生成、任务拆解、Spec驱动、Karpathy规…
     instructions: |-
       # 编程专家.Skill （终结版）
@@ -3509,7 +3509,7 @@ skills:
         - references/routing.md（41.7KB，超过单文件 24KB 入仓上限）
       refs_bytes: 689191
   - slug: dev-expert--user-814dbe54
-    title: dev-expert
+    title: 编程专家（用户版）
     summary: 编程专家.Skill P8级编程助手,25年实战经验技能Skill，全栈：Java/Php网站/软件项目、API设计、Bug诊断、代码生成、代码审查、重构、测试用例、性能基准、技术选型、文档生成、任务拆解、Spec驱动、Karpathy规…
     instructions: |-
       # 编程专家.Skill （终结版）
@@ -3655,7 +3655,7 @@ skills:
         - references/routing.md（41.7KB，超过单文件 24KB 入仓上限）
       refs_bytes: 689191
   - slug: dev-expert-pro
-    title: dev-expert-pro
+    title: 编程专家 Pro
     summary: 编程专家 Pro：融合编程专家 2.0.3 工程专题与编程大神的鸿蒙 ArkTS/ArkUI、微信小程序和小游戏开发资料。用于项目实现、根因调试、审查、重构、测试、架构性能分析及多端开发验证。支持自然语言和 @专题标识，按任务读取包内知识…
     instructions: |-
       # 编程专家 Pro
@@ -3849,7 +3849,7 @@ skills:
         - references/wechat-devtools/tools.yaml（53.9KB，超过单文件 24KB 入仓上限）
       refs_bytes: 950915
   - slug: dev-god
-    title: dev-god
+    title: 编程大神
     summary: 编程大神：面向复杂真实项目的高阶全栈编程助手。不止生成代码，而是从一句目标接手陌生代码库，拆解需求、补齐实现、追到根因、完成重构、联调前后端，并把结果推进到能运行、能验证、能交付。覆盖 Web、后端、脚本、鸿蒙 ArkUI、微信小程序及其…
     instructions: |-
       # 编程大神
@@ -4010,7 +4010,7 @@ skills:
         - references/wechat-devtools/tools.yaml（53.9KB，超过单文件 24KB 入仓上限）
       refs_bytes: 359675
   - slug: engineering-workflow
-    title: engineering-workflow
+    title: 全栈工程工作流
     summary: 全栈工程工作流教练，覆盖从创意到上线的完整生命周期。 根据用户意图自动匹配对应阶段，按需加载详细工程实践指导。 触发词：spec、规约、任务拆解、增量实现、TDD、测试、代码评审、review、 安全审计、security、CI/CD、发…
     instructions: |-
       # 工程工作流
@@ -4289,7 +4289,7 @@ skills:
         - scripts/
       refs_bytes: 9319
   - slug: frontend-artifact-contract-drift-triage
-    title: frontend-artifact-contract-drift-triage
+    title: 前端产物契约漂移排查
     summary: 定位并证明「后端/目录/策略都已放开，但线上前端产物仍在拦截」这类契约漂移事故。当用户报「以前能用现在报错」「报错文案变了」「解锁了还是不行」「前后端行为不一致」，或需要判断某个限制到底是产品意图还是产物滞后时使用。触发词：前端产物滞后、…
     instructions: |-
       # 前端产物契约漂移定位
@@ -4406,7 +4406,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: frontend-build-verification
-    title: frontend-build-verification
+    title: 前端构建生效验证
     summary: 验证前端改动"真的生效"的纪律——断言构建产物 CSS、对测试断言做变异验证、避免在压缩产物上写正则。当你在改 Tailwind/Vite/PostCSS 前端样式、组件或路由，需要证明改动确实编译进产物、且测试断言不是空转时使用。触发词…
     instructions: |-
       # 前端构建产物验证纪律
@@ -4754,7 +4754,7 @@ skills:
       sanitized:
         - local-user-path
   - slug: frontend-developer--brand-guidelines
-    title: brand-guidelines
+    title: 品牌规范应用
     summary: 应用 Anthropic 品牌配色和排版到设计产物
     instructions: |-
       # Anthropic Brand Styling
@@ -4839,7 +4839,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: frontend-developer--browser-use
-    title: browser-use
+    title: 浏览器自动化
     summary: 浏览器自动化（导航、点击、截图、数据提取、多会话、云浏览器）
     instructions: |-
       # Browser Automation with browser-use CLI
@@ -5098,7 +5098,7 @@ skills:
         - references/
       refs_bytes: 6467
   - slug: frontend-developer--frontend-dev
-    title: frontend-dev
+    title: 前端开发与 AI 媒体生成
     summary: 前端开发与 AI 媒体生成
     instructions: |-
       # Frontend Studio
@@ -5677,7 +5677,7 @@ skills:
         - references/minimax-voice-catalog.md（46.4KB，超过单文件 24KB 入仓上限）
       refs_bytes: 80923
   - slug: frontend-developer--fullstack-dev
-    title: fullstack-dev
+    title: 全栈开发指南
     summary: 全栈应用架构与开发指南
     instructions: |-
       # Full-Stack Development Practices
@@ -7453,7 +7453,7 @@ skills:
         - references/
       refs_bytes: 86119
   - slug: frontend-developer--github
-    title: github
+    title: GitHub 协作管理
     summary: 管理 GitHub Issues、PR 和 CI
     instructions: |-
       # GitHub Skill
@@ -7513,7 +7513,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: frontend-developer--impeccable
-    title: impeccable
+    title: 高品质界面设计
     summary: 高品质 UI/UX 设计工具集：帮助生成独特、生产级的前端界面，涵盖视觉风格、布局排版、动效交互、质量保障、设计系统等全方位设计能力，避免泛 AI 审美
     instructions: |-
       # Impeccable — 高品质前端设计工具集
@@ -7711,7 +7711,7 @@ skills:
         - references/
       refs_bytes: 199872
   - slug: fullstack-dev
-    title: fullstack-dev
+    title: 全栈开发指南
     summary: 全栈应用架构与开发指南
     instructions: |-
       # Full-Stack Development Practices
@@ -9487,7 +9487,7 @@ skills:
         - references/
       refs_bytes: 86119
   - slug: github
-    title: github
+    title: GitHub 协作管理
     summary: 管理 GitHub Issues、PR 和 CI
     instructions: |-
       # GitHub Skill
@@ -10013,7 +10013,7 @@ skills:
         - scripts/
       refs_bytes: 0
   - slug: grill-me
-    title: grill-me
+    title: 深度追问式方案审查
     summary: 深度追问式方案审查：逐层拆解设计决策，直到达成共识
     instructions: |-
       # Grill Me
@@ -10072,8 +10072,8 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: gstack--design-html
-    title: design-html
-    summary: Generate production-quality HTML/CSS using the Pretext framework. Works with approved mockups or from scratch. 30KB ove…
+    title: 生产级 HTML/CSS 设计
+    summary: "用 Pretext 框架生成生产级 HTML/CSS，可基于已确认的设计稿或从零开始。"
     instructions: |-
       # Design HTML — Production HTML/CSS Generation
     
@@ -10121,8 +10121,8 @@ skills:
         - vendor/
       refs_bytes: 0
   - slug: gstack--qa
-    title: qa
-    summary: "Systematic QA testing with test-fix-verify loop. Three tiers: Quick, Standard, Exhaustive. Includes issue taxonomy and…"
+    title: 系统化质量测试
+    summary: "测试、修复、复验循环的系统化质量测试，分快速、标准、全面三档，附问题分类。"
     instructions: |-
       # QA Test → Fix → Verify
     
@@ -10182,8 +10182,8 @@ skills:
         - templates/
       refs_bytes: 3619
   - slug: gstack--review
-    title: review
-    summary: Pre-landing PR code review with 7 specialist sub-reviewers. Analyzes diff for SQL safety, LLM trust boundary violations…
+    title: 合并前代码评审
+    summary: "合并前的代码评审，由 7 个专项评审分别检查 SQL 安全、模型信任边界等问题。"
     instructions: |-
       # PR Code Review
     
@@ -10238,7 +10238,7 @@ skills:
         - specialists/
       refs_bytes: 0
   - slug: hash-bound-review-loop
-    title: hash-bound-review-loop
+    title: 哈希绑定多轮审查
     summary: 在 Windows/PowerShell 环境下对「单组件改动」执行哈希绑定的多轮独立审查循环（实现→独立规格审查+独立质量审查→修正→重生成证据→复审），含证据树约定、新鲜度自查、变异测试与真实可复现的验证命令。当需要按「实施者不得自审…
     instructions: |-
       # 哈希绑定独立审查循环
@@ -10375,7 +10375,7 @@ skills:
       sanitized:
         - local-user-path
   - slug: hostile-git-repo-recovery
-    title: hostile-git-repo-recovery
+    title: Git 仓库误删恢复
     summary: "git 写嵌套 ref 后父目录被整棵删除时，按已证实的真因取证并恢复仓库。"
     instructions: |-
       # 敌意环境下的 Git 仓库恢复
@@ -10777,8 +10777,8 @@ skills:
       sanitized:
         - local-user-path
   - slug: humanize-ppt-team--frontend-slides
-    title: frontend-slides
-    summary: Create stunning, animation-rich HTML presentations from scratch or by converting PowerPoint files. Use when the user wa…
+    title: 动效网页演示稿
+    summary: "从零或由 PowerPoint 转换，制作动效丰富的网页演示稿。"
     instructions: |-
       # Frontend Slides
     
@@ -11117,7 +11117,7 @@ skills:
       sanitized:
         - local-user-path
   - slug: humanize-ppt-team--guizang-ppt-skill
-    title: guizang-ppt-skill
+    title: 杂志风网页演示稿
     summary: 生成"电子杂志 × 电子墨水"风格的横向翻页网页 PPT（单 HTML 文件），含 WebGL 流体背景、衬线标题 + 非衬线正文、章节幕封、数据大字报、图片网格等模板。当用户需要制作分享 / 演讲 / 发布会风格的网页 PPT，或提到"…
     instructions: |-
       # Magazine Web Ppt
@@ -11460,8 +11460,8 @@ skills:
         - references/layouts.md（27.6KB，超过单文件 24KB 入仓上限）
       refs_bytes: 76383
   - slug: humanize-ppt-team--html-ppt
-    title: html-ppt
-    summary: HTML PPT Studio — author professional static HTML presentations in many styles, layouts, and animations, all driven by…
+    title: 网页演示稿工作室
+    summary: "网页演示稿工作室：多种风格、版式和动效的静态 HTML 演示稿。"
     instructions: |-
       # html-ppt — HTML PPT Studio
     
@@ -11710,8 +11710,8 @@ skills:
         - templates/
       refs_bytes: 40675
   - slug: humanize-ppt-team--humanize-ppt
-    title: humanize-ppt
-    summary: AST-based outline director for human-centered AI presentation workflows. Use before generating PPT/HTML slides from raw…
+    title: 演示稿大纲导演
+    summary: "以人为中心的演示稿大纲导演：生成幻灯片前先把原始材料整理成清晰大纲。"
     instructions: |-
       # Humanize PPT
     
@@ -11820,7 +11820,7 @@ skills:
         - scripts/
       refs_bytes: 2987
   - slug: mutation-driver-engineering
-    title: mutation-driver-engineering
+    title: 变异验证脚本
     summary: 写「变异验证驱动脚本」的工程纪律——脚本自动改源码→跑测试→判是否转红→还原。当你要证明一批测试断言不是空转、要批量做 mutation testing、或已有一个 `mutate_*.py` 驱动脚本要加固时使用。覆盖：三重判定（防假红…
     instructions: |-
       # 变异验证驱动脚本的工程纪律
@@ -12425,7 +12425,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: postgres-real-verification
-    title: postgres-real-verification
+    title: 本机 PostgreSQL 真库验证
     summary: 在 Docker 不可用的 Windows 机器上，用本机 PostgreSQL 二进制起一个可抛弃集群，跑那些默认被跳过的 `*.postgres.test.ts`（触发器、唯一索引、`SELECT ... FOR UPDATE`、并发…
     instructions: |-
       # 真库验证装置（本机 PostgreSQL，不依赖 Docker）
@@ -12538,7 +12538,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: ppt-craft-master
-    title: ppt-craft-master
+    title: PPT 生成助手
     summary: PPT生成助手。不止"做 PPT"，而是以"内容策略 + 视觉设计 + 叙事导演"三位一体，产出有观点、有数据、有金句、排版精致、绝不溢出的演示文稿。内置页数→结构骨架、风格选择矩阵、设计令牌系统、28 种带图示版式库、金句弹药库、图文资…
     instructions: |-
       # PPT生成助手
@@ -12976,7 +12976,7 @@ skills:
         - scripts/
       refs_bytes: 0
   - slug: ppt-designer
-    title: ppt-designer
+    title: PPT 设计师
     summary: PPT全流程设计与制作助手——从理清思路到生成脚本，一步到位。做PPT、制作演示文稿、做汇报、做路演、不知道PPT怎么做时使用。触发词：做PPT、PPT设计、帮我做个PPT、做个汇报PPT、PPT怎么做、演示文稿、做汇报、做路演、制作演示…
     instructions: |-
       # PPT设计师
@@ -13353,7 +13353,7 @@ skills:
         - references/
       refs_bytes: 33452
   - slug: ppt-generator
-    title: ppt-generator
+    title: 极简科技风演示稿
     summary: 将用户讲稿一键生成乔布斯风极简科技感竖屏HTML演示稿。当用户需要生成PPT、演示文稿、Slides、幻灯片，或要求科技风/极简风/乔布斯风格的演示时触发此技能。输出为单个可直接运行的HTML文件。
     instructions: |-
       # PPT Generator
@@ -13458,7 +13458,7 @@ skills:
         - references/
       refs_bytes: 5950
   - slug: ppt-logic-organizer
-    title: ppt-logic-organizer
+    title: PPT 逻辑梳理
     summary: 帮助用户梳理PPT逻辑框架的实用工具。根据用户使用场景、制作目的、目标受众等维度，快速整理出清晰的PPT结构和内容逻辑，让PPT制作更高效、更有说服力。
     instructions: |-
       # PPT逻辑梳理师
@@ -13939,7 +13939,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: project-expert-orchestration
-    title: project-expert-orchestration
+    title: 项目专家调度与验收
     summary: 以产品经理/项目负责人身份调动「项目内匹配的虚拟专家」分工产出方案，并跟踪汇总结果，对产出逐条取证验收（专家在沙箱跑、看不到你的本地仓库，所以结论必须自己复核）。当用户说"调用项目里的专家""让专家各自出方案""按每个人的能力分工""发布…
     instructions: |-
       # 调动项目虚拟专家（WorkBuddy 项目）
@@ -14044,8 +14044,8 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: prompt-engineering-expert
-    title: prompt-engineering-expert
-    summary: Advanced expert in prompt engineering, custom instructions design, and prompt optimization for AI agents
+    title: 提示词工程专家
+    summary: "提示词工程专家：自定义指令设计与智能体提示词优化。"
     instructions: |-
       # Prompt Engineering Expert Skill
     
@@ -14327,8 +14327,8 @@ skills:
         - references/playbook.md（24.1KB，超过单文件 24KB 入仓上限）
       refs_bytes: 36327
   - slug: remotion-video-toolkit
-    title: remotion-video-toolkit
-    summary: Complete toolkit for programmatic video creation with Remotion + React. Covers animations, timing, rendering (CLI/Node.…
+    title: Remotion 程序化视频
+    summary: "用 Remotion + React 程序化制作视频，涵盖动画、时间轴和渲染。"
     instructions: |-
       # Remotion Video Toolkit
     
@@ -14506,7 +14506,7 @@ skills:
         - rules/
       refs_bytes: 0
   - slug: reverse-engineering-fusion
-    title: reverse-engineering-fusion
+    title: 逆向工程融合
     summary: 逆向工程融合技能 - 通过ORRI方法论(观察→逆向→重建→创新)系统化提取外部系统核心设计并融合。适用场景:融合竞品能力、提取协议格式、重构系统架构、学习未知代码库。当用户提到"逆向工程融合"、"ORRI方法"、"提取协议格式"、"NE…
     instructions: |-
       # 逆向工程融合技能 v2.0
@@ -14734,7 +14734,7 @@ skills:
         - references/parser-implementation.ts（非文本附件，skill_assets 无载体）
       refs_bytes: 18324
   - slug: senior-developer--frontend-dev
-    title: frontend-dev
+    title: 前端开发与 AI 媒体生成
     summary: 前端开发与AI媒体生成
     instructions: |-
       # Frontend Studio
@@ -14903,7 +14903,7 @@ skills:
         - references/minimax-voice-catalog.md（46.4KB，超过单文件 24KB 入仓上限）
       refs_bytes: 85190
   - slug: senior-developer--fullstack-dev
-    title: fullstack-dev
+    title: 全栈开发指南
     summary: 全栈应用架构与开发指南
     instructions: |-
       # Full-Stack Development Practices
@@ -15183,7 +15183,7 @@ skills:
         - references/
       refs_bytes: 39728
   - slug: super-all-around-ppt-master
-    title: super-all-around-ppt-master
+    title: 超级全能 PPT 大师
     summary: 超级全能PPT大师 — 基于万物互爱安好哲学体系，根据一句话生成极致精美PPT的全流程巅峰创作技能。深度融合诗心-法思-和想象力三元认知引擎与聚合-舒展叙事节律，覆盖全类型演示文稿（商业路演/产品发布/项目提案/工作总结/述职报告/教育培…
     instructions: |-
       # 超级全能PPT大师（Super All-Around PPT Master）
@@ -15808,7 +15808,7 @@ skills:
         - references/
       refs_bytes: 7229
   - slug: token-efficient-dev
-    title: token-efficient-dev
+    title: 省 Token 编程
     summary: 在 AI 辅助编程任务中自动执行 Token 节流协议：精准裁剪上下文、Diff 优先输出、避免重复返工，实现功能不变、质量不降、Token 减半。按调用量付费，适用于代码开发、调试、重构、审查等全研发链路。
     instructions: |-
       # Token-Efficient Dev Protocol
@@ -16033,7 +16033,7 @@ skills:
         - token-efficient-dev/
       refs_bytes: 0
   - slug: video-content-forensics
-    title: video-content-forensics
+    title: 短视频内容取证
     summary: 取证并判读"反爬平台上的短视频到底展示了什么"——尤其适用于用户丢来一个抖音/头条/西瓜/B站链接，要求判断视频里的功能/产品/演示是真实可达还是 AI 生成、摆拍、概念片。触发词：分析这个视频、视频里的功能能不能做出来、这个视频是真的吗…
     instructions: |-
       # 视频内容取证（反爬平台）
@@ -16198,7 +16198,7 @@ skills:
         - templates/
       refs_bytes: 18772
   - slug: wiring-and-coverage-audit
-    title: wiring-and-coverage-audit
+    title: 接线与覆盖审计
     summary: 在判定「死代码」或规划「接线」之前，用实证方法证明代码到底有没有被接上、有没有被类型检查、有没有被挂载。适用于任何「实现了但没接线」的仓库——前端有文件没进路由、后端有路由没进挂载白名单、`tsc/build` 全绿但覆盖不到目标文件。触…
     instructions: |-
       # 接线与覆盖审计
@@ -16684,7 +16684,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: workbuddy-market-export
-    title: workbuddy-market-export
+    title: WorkBuddy 市场批量导出
     summary: 把 WorkBuddy（CodeBuddy）三个市场——专家、技能、插件——的全部内容批量导出成中文命名、按类目分目录的本地素材库。当用户要求"把 WorkBuddy 市场里的专家/技能/插件全下载下来""导出技能市场""做成中文素材库给…
     instructions: |-
       # WorkBuddy 三市场批量导出
@@ -16785,7 +16785,7 @@ skills:
       dropped: []
       refs_bytes: 0
   - slug: workbuddy-safe-delete-guard
-    title: workbuddy-safe-delete-guard
+    title: WorkBuddy 安全删除守卫修复
     summary: 诊断并修复 WorkBuddy 沙箱环境下"安全删除批量守卫"引发的测试/启动期崩溃。当 pytest 出现 `TestClient.__enter__` → `concurrent.futures._base.CancelledErro…
     instructions: |-
       # WorkBuddy 安全删除批量守卫：诊断与修复

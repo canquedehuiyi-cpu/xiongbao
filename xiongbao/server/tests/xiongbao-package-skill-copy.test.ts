@@ -19,3 +19,10 @@ test("熊宝包里每条技能的简介都不带开发说明和内部名字", ()
     }
   }
 });
+
+test("熊宝包里每条技能的标题和简介都是中文（交付前审计：英文技能标题）", () => {
+  for (const skill of loaded.skills) {
+    expect(skill.title, skill.slug).toMatch(/\p{Script=Han}/u);
+    expect(skill.summary ?? "", skill.slug).toMatch(/\p{Script=Han}/u);
+  }
+});
