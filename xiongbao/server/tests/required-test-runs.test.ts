@@ -1896,3 +1896,33 @@ test("case after compound keywords inside function bodies and substitutions", ()
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第三十轮）：`${…}` 里双引号套的 `$( )` 整段跳过；提示符里只读的 `${PWD}`、`${#x}` 不算。
+ */
+test("nested substitutions in parameter defaults and read-only prompt expansions", () => {
+  const D = "$" + "{";
+  for (const earlier of [
+    `echo ${D}v:-"$(printf "%s" "a}; eval x")"}`,
+    `PS1='${D}PWD}> '`,
+    `PS1='${D}#PWD}> '`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    `echo ${D}v:-"$(printf a)"}; eval y`,
+    `PS1='${D}!x}'`,
+    `PS1='${D}PWD}${D}x:=1}'`,
+    `PS1='${D}a[x=1]}'`,
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

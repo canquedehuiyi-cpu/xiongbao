@@ -46,7 +46,12 @@ function promptAssigns(value: string): boolean {
       at++;
     }
   }
-  return PROMPT_EXPANSIONS.test(value) || PROMPT_EXPANSIONS.test(decoded);
+  // `${PWD}`、`${#x}` 只是读，不算；`${!x}` 间接引用可能落到带下标的名字、算术里赋值，照算（Codex 复审 #120）。
+  const reads = /\$\{#?[A-Za-z_]\w*\}/g;
+  return (
+    PROMPT_EXPANSIONS.test(value.replace(reads, "")) ||
+    PROMPT_EXPANSIONS.test(decoded.replace(reads, ""))
+  );
 }
 
 /** 实时 shell 自己会在每条命令前后调的名字（shell.ts 的 `cd --`，live-shell.ts 提示符里的 read、printf、local）。 */
@@ -90,9 +95,16 @@ function skipBraces(command: string, open: number): number {
       if (close < 0) return command.length;
       at = close;
     } else if (char === '"') {
+      // 双引号里套的 `$( )`、反引号、`${…}` 整段跳过：里面的引号不是这一层的（Codex 复审 #120）。
       let end = at + 1;
-      while (end < command.length && command[end] !== '"')
-        end += command[end] === "\\" ? 2 : 1;
+      while (end < command.length && command[end] !== '"') {
+        const pair = command.slice(end, end + 2);
+        if (command[end] === "\\") end += 2;
+        else if (pair === "$(") end = skipParens(command, end + 2);
+        else if (pair === "${") end = skipBraces(command, end);
+        else if (command[end] === "`") end = skipBackticks(command, end);
+        else end++;
+      }
       at = end;
     } else if (two === "$(") at = skipParens(command, at + 2) - 1;
     else if (char === "`") at = skipBackticks(command, at) - 1;
