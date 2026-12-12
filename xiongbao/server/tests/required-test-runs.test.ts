@@ -230,3 +230,52 @@ test("a run of the named command with extra arguments is named in the bounce but
     missingTestRunReason(requiredTestRunsMissing(["go test"], [ran("ls", 0)])),
   ).not.toContain("卡上跑过的是");
 });
+
+/*
+ * Codex 复审 #107（P1）：必需项点名的是带参数或带脚本后缀的命令（`bun test tests/a.test.ts`、`npm run test:e2e`）时，
+ * 要按点名的整条命令比，不能截成 `bun test`、`npm test`，否则原样跑了点名的命令反而被挡。
+ */
+test("an item naming a test command with arguments or a script suffix is matched as named", () => {
+  for (const [item, command] of [
+    ["`bun test tests/a.test.ts` 通过", "bun test tests/a.test.ts"],
+    ["bun test tests/a.test.ts 全部通过", "bun test tests/a.test.ts"],
+    ["npm run test:e2e 通过", "npm run test:e2e"],
+    ["`npm run test:e2e`", "npm run test:e2e"],
+    ["pytest -q tests/test_api.py 通过", "pytest -q tests/test_api.py"],
+  ] as const) {
+    expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
+    expect(requiredTestRunsMissing([item], [])).toEqual([
+      { item, command, why: "not_run" },
+    ]);
+  }
+  // 点名了带参数的命令，只跑不带参数的不算。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test tests/a.test.ts 通过"],
+      [ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", command: "bun test tests/a.test.ts" }]);
+  // 后面跟的是说明文字，不是参数：仍按 `bun test` 比。
+  expect(
+    requiredTestRunsMissing(["bun test passes"], [ran("bun test", 0)]),
+  ).toEqual([]);
+});
+
+/*
+ * Codex 复审 #107（P2）：`#` 之后是 shell 注释，不执行；注释里的 `; bun test` 不是一段命令。
+ */
+test("a test command inside a shell comment is not a run of it", () => {
+  expect(
+    requiredTestRunsMissing(["bun test"], [ran("echo done # ; bun test", 0)]),
+  ).toMatchObject([{ why: "not_run" }]);
+  expect(
+    requiredTestRunsMissing(["bun test"], [ran("# just a note\nbun test", 0)]),
+  ).toEqual([]);
+  // 引号里、词中间的 # 不是注释。
+  expect(
+    requiredTestRunsMissing(["bun test"], [ran("echo 'a # b' && bun test", 0)]),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(["bun test"], [ran("echo a#b && bun test", 0)]),
+  ).toEqual([]);
+});

@@ -482,10 +482,32 @@ export function fixLinesFor(missing: readonly string[]): string[] {
   );
 }
 
+/**
+ * 点名命令后面紧跟的脚本后缀（`npm run test:e2e` 的 `:e2e`）和参数：只认长得像参数的词，以 `-` 开头的开关，
+ * 或带 `/`、`.` 的路径（`tests/a.test.ts`、`./...`）。「bun test passes」「bun test 全部通过」后面是说明文字，不算参数。
+ */
+const TEST_COMMAND_TAIL =
+  /^(?::[\w:.-]+)?(?:[ \t]+(?:-[\w-]+(?:=[\w@./*:,=-]+)?|[\w@*-]*[./][\w@./*:=-]*))*/;
+const TEST_COMMAND_AT_START = new RegExp(`^(?:${TEST_COMMAND.source})`, "i");
+
+/**
+ * 必需项里点了名的测试命令，连同点名的参数和脚本后缀（Codex 复审 #107）：`bun test tests/a.test.ts` 就要跑这一条，
+ * 不能截成 `bun test`。反引号里以测试命令开头的整段原样算一条命令。
+ */
 function namedTestCommands(text: string): string[] {
-  return (text.match(TEST_COMMAND) ?? []).map((command) =>
-    command.toLowerCase().replace(/\s+/g, " "),
-  );
+  const commands: string[] = [];
+  const rest = text.replace(/`([^`]*)`/g, (span, inner: string) => {
+    if (!TEST_COMMAND_AT_START.test(inner.trim())) return span;
+    commands.push(inner.trim());
+    return " ";
+  });
+  for (const match of rest.matchAll(TEST_COMMAND)) {
+    const end = (match.index ?? 0) + match[0].length;
+    const tail = TEST_COMMAND_TAIL.exec(rest.slice(end))?.[0] ?? "";
+    // 句末的句号、逗号不是参数的一部分（`./...` 的点不动）。
+    commands.push(`${match[0]}${tail}`.replace(/(?<=\w)[.,:;]$/, ""));
+  }
+  return commands.map((command) => command.toLowerCase().replace(/\s+/g, " "));
 }
 
 const TEST_WORD =
@@ -541,12 +563,12 @@ function testEvidenceFor(required: string): (segment: string) => boolean {
   };
 }
 
-/** 「bun run test」和「bun test」算同一个命令；比对前去掉多余空白、转小写。 */
+/** 「bun run test」和「bun test」算同一个命令（`bun run test:e2e` 是别的脚本，不折）；比对前去掉多余空白、转小写。 */
 const sameTestCommand = (text: string) =>
   text
     .toLowerCase()
     .replace(/\s+/g, " ")
-    .replace(/\b(bun|npm|pnpm|yarn) run test\b/g, "$1 test");
+    .replace(/\b(bun|npm|pnpm|yarn) run test(?![\w:-])/g, "$1 test");
 
 /** 一个点了名的测试命令，这张卡里没跑过，或最后一次没通过。 */
 export type MissingTestRun = {
@@ -589,6 +611,11 @@ function shellSegments(command: string): {
     }
     if (char === "\\") {
       current += char + (command[++index] ?? "");
+      continue;
+    }
+    // 词首的 # 起到行尾是注释，不执行（Codex 复审 #107）：`echo done # ; bun test` 只跑了 echo。
+    if (char === "#" && (current === "" || /\s$/.test(current))) {
+      while (index + 1 < command.length && command[index + 1] !== "\n") index++;
       continue;
     }
     if (char === "'" || char === '"') {
