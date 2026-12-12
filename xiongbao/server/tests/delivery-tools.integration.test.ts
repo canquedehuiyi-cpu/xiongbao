@@ -1480,7 +1480,7 @@ describe("deliver_task and the evidence gate", () => {
     expect(String(answer.reason)).toContain("缺 C家");
     expect(answer.fix).toHaveLength(1);
     expect(String((answer.fix as string[])[0])).toContain("C家");
-    expect(String(answer.note)).toContain("照 fix");
+    expect(String(answer.note)).toContain("照 fix 逐条处理");
   });
 
   test("a bounce leaves the card unchanged and returns the reason to the employee", async () => {
@@ -2399,6 +2399,34 @@ describe("deliver_task and what the files say", () => {
     checks: ["用脚本从订单表算的"],
   };
   const orders = utf8("省份,金额\n广东,120.50\n广东,9.50\n");
+
+  test("a broken Office file is bounced with a note that matches its fix lines", async () => {
+    const card = await acceptedCard("file-office-broken");
+    const before = gate;
+    gate = createEvidenceGate(database, {
+      fileProbe: async () => ({ kind: "file", bytes: 10 }),
+      contentReader: async () => new TextEncoder().encode("not a zip archive"),
+    });
+    try {
+      const answer = parsed(
+        (
+          await deliverOnThread(card, {
+            items: [{ kind: "workspace_file", ref: "reports/汇总.xlsx" }],
+            checks: ["打开看过"],
+          })
+        ).result,
+      );
+      expect(answer.bounced).toBe(true);
+      expect(String((answer.fix as string[])[0])).toContain(
+        "重新调用 deliver_task",
+      );
+      // fix 让员工修文件重交；说明不能再叫它去补 checks。
+      expect(String(answer.note)).not.toContain("补进 checks");
+      expect(String(answer.note)).toContain("照 fix 逐条处理");
+    } finally {
+      gate = before;
+    }
+  });
 
   test("a CSV with a misaligned row is bounced naming the row", async () => {
     const card = await acceptedCard("file-format-bad");
