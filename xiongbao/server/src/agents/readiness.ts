@@ -19,6 +19,11 @@
  * reconnects (devices/selection.ts). Nothing in the run path refuses a run because a machine is
  * offline, so saying so here would disagree with the run.
  *
+ * `no_credential` (F03) is a built-in coworker the run would refuse before it calls anything: no binding
+ * with its own key, and the deployment has neither a plan nor a key for its default model. The run, the
+ * turn's pre-flight and this route ask the same `models/run-credential.ts`, so a fresh deployment with no
+ * key no longer says "可以派活" and then fails the first message.
+ *
  * `plan_locked` is in the vocabulary but never answered either, for the same reason. A plan without
  * `customModels` stops a person adding a model of their own (`POST /api/models`), but the run does not
  * read the plan for a library binding (`bindingsFor` in models/runtime-resolver.ts asks only whether
@@ -32,6 +37,10 @@ import { judgeRunModel, type RunModelJudgment } from "../admin/gate";
 import type { AppVariables } from "../auth/guards";
 import type { Database } from "../db/client";
 import { modelRegistry } from "../db/schema";
+import {
+  type DeploymentCredential,
+  resolveModelCredential,
+} from "../models/run-credential";
 import { bindingRefsFor, boundModelName } from "../models/runtime-resolver";
 import type { AgentPresenceReader } from "./presence";
 import type { AgentProfileStore } from "./profile-store";
@@ -46,6 +55,8 @@ export type ReadinessModelSource =
 
 export type ReadinessReason =
   | "no_model"
+  /** 内置员工这一轮没有可用的模型凭据：没绑定带密钥的模型，部署也没有密钥或套餐（F03）。 */
+  | "no_credential"
   | "key_rejected"
   | "provider_unavailable"
   | "not_allowed"
@@ -84,6 +95,13 @@ export type ReadinessDeps = {
   presence?: AgentPresenceReader;
   /** The running enterprise controls; a test may pass its own. Defaults to {@link enterpriseControls}. */
   controls?: () => ReturnType<typeof enterpriseControls>;
+  /**
+   * Where the deployment default model's credential comes from, as the run reads it (F03): the plan
+   * and the key `resolveRuntimeModelApiKey` resolves. With it, a built-in coworker the run would refuse
+   * for want of a credential is `no_credential` (`models/run-credential.ts`, the same judgment the
+   * run and the turn's pre-flight make). Absent (a unit assembly), the credential is not asked.
+   */
+  modelCredential?: DeploymentCredential;
 };
 
 const blocked = (reason: ReadinessReason) =>
@@ -183,11 +201,23 @@ export async function judgeReadiness(
         }
       : null;
 
-  const verdict = (): Pick<AgentReadiness, "verdict" | "reason"> => {
+  /*
+   * Whether the run would have anything to call the model with: the binding (which carries its own
+   * key), the deployment's plan, or the deployment's key. Read only once nothing earlier blocks it.
+   */
+  const credentialMissing = async () =>
+    deps.modelCredential !== undefined &&
+    (await resolveModelCredential(deps.modelCredential, binding !== null)) ===
+      null;
+
+  const verdict = async (): Promise<
+    Pick<AgentReadiness, "verdict" | "reason">
+  > => {
     if (!useBots) return blocked("capability_off");
     // Known only with the controls, which hold the deployment's model.
     if (judgment && !model) return blocked("no_model");
     if (judgment && !judgment.allowed) return blocked("not_allowed");
+    if (await credentialMissing()) return blocked("no_credential");
     if (source !== "model_library") return { verdict: "ready", reason: null };
     if (!lastTest) return { verdict: "untested", reason: null };
     if (lastTest.ok) return { verdict: "ready", reason: null };
@@ -206,7 +236,7 @@ export async function judgeReadiness(
     source,
     deploymentDefault,
     lastTest,
-    ...verdict(),
+    ...(await verdict()),
   };
 }
 

@@ -195,6 +195,38 @@ app.route(
     .all("*", (context) => context.json({ ran: true })),
 );
 
+/*
+ * F03：同一套路由，再给它部署默认模型的凭据来源（index.ts 给的是 `resolveRuntimeModelApiKey` 和
+ * `runtimeModel.plan`），按测试切换「有密钥 / 没密钥 / 套餐通道」。
+ */
+let deploymentKey: string | null = null;
+let deploymentPlan = false;
+const keyed = new Hono<{ Variables: AppVariables }>();
+keyed.route(
+  "/api/agents",
+  createReadinessRoutes(
+    {
+      agentProfileStore: profiles,
+      database,
+      modelCredential: {
+        plan: () => deploymentPlan,
+        apiKey: async () => deploymentKey,
+      },
+    },
+    requireUser,
+  ),
+);
+async function keyedReadiness(
+  agentId: string,
+  as: string = member.id,
+): Promise<AgentReadiness> {
+  const response = await keyed.request(`/api/agents/${agentId}/readiness`, {
+    headers: { "x-test-user": as },
+  });
+  expect(response.status).toBe(200);
+  return (await response.json()) as AgentReadiness;
+}
+
 const readinessResponse = (agentId: string, as: string | null = member.id) =>
   app.request(`/api/agents/${agentId}/readiness`, {
     headers: as ? { "x-test-user": as } : {},
@@ -599,5 +631,111 @@ describe("GET /api/agents/:agentId/readiness", () => {
     expect(audit).toEqual([]);
     // 不探测服务商：没有测试结果被写下。
     expect(tests).toEqual([{ lastTestAt: null }]);
+  });
+});
+
+describe("F03：没有可用的模型凭据时不报可以派活", () => {
+  test("没绑定、部署没有密钥也没有套餐：blocked / no_credential，不是 ready", async () => {
+    deploymentKey = null;
+    deploymentPlan = false;
+    const agent = await newCoworker(member);
+    expect(await keyedReadiness(agent)).toMatchObject({
+      kind: "built_in",
+      model: DEPLOYMENT_MODEL,
+      source: "conversation",
+      deploymentDefault: DEPLOYMENT_MODEL,
+      verdict: "blocked",
+      reason: "no_credential",
+    });
+  });
+
+  test("部署默认模型有密钥（环境变量或保管库）：ready", async () => {
+    deploymentKey = "sk-from-environment";
+    deploymentPlan = false;
+    try {
+      const agent = await newCoworker(member);
+      expect(await keyedReadiness(agent)).toMatchObject({
+        source: "conversation",
+        verdict: "ready",
+        reason: null,
+      });
+    } finally {
+      deploymentKey = null;
+    }
+  });
+
+  test("部署走订阅套餐通道（不要密钥）：ready", async () => {
+    deploymentKey = null;
+    deploymentPlan = true;
+    try {
+      const agent = await newCoworker(member);
+      expect((await keyedReadiness(agent)).verdict).toBe("ready");
+    } finally {
+      deploymentPlan = false;
+    }
+  });
+
+  test("绑了模型库里带密钥的模型：部署没有密钥也照常 ready / untested", async () => {
+    deploymentKey = null;
+    const model = await connectModel(member.id, "openai", "gpt-own-key");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    expect(await keyedReadiness(agent)).toMatchObject({
+      source: "model_library",
+      verdict: "untested",
+      reason: null,
+    });
+    await lastTested(member.id, model.id, {
+      ok: true,
+      status: 200,
+      reason: null,
+    });
+    expect((await keyedReadiness(agent)).verdict).toBe("ready");
+  });
+
+  test("绑定的密钥被吊销、回落到部署默认，而部署没有密钥：no_credential", async () => {
+    deploymentKey = null;
+    const model = await connectModel(member.id, "openai", "gpt-revoked-nokey");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    await runAsTenant(member.id, () =>
+      database
+        .update(credentials)
+        .set({ revokedAt: new Date() })
+        .where(eq(credentials.id, model.credentialId)),
+    );
+    expect(await keyedReadiness(agent)).toMatchObject({
+      source: "deployment_default",
+      verdict: "blocked",
+      reason: "no_credential",
+    });
+  });
+
+  test("远程员工不看部署的密钥", async () => {
+    deploymentKey = null;
+    const remote = await newCoworker(member, { type: "remote_ag_ui" });
+    expect((await keyedReadiness(remote)).verdict).toBe("remote");
+  });
+
+  test("管理员关了使用员工时先报 capability_off", async () => {
+    deploymentKey = null;
+    const agent = await newCoworker(member);
+    const off = { scopeKind: "organization" as const, scopeId: "" };
+    await asPlatform(async () => {
+      await controls.store.setCapability(
+        { ...off, capability: "useBots", allowed: false },
+        "readiness-test",
+      );
+      await controls.refresh();
+    });
+    try {
+      expect((await keyedReadiness(agent)).reason).toBe("capability_off");
+    } finally {
+      await asPlatform(async () => {
+        await controls.store.setCapability(
+          { ...off, capability: "useBots", allowed: null },
+          "readiness-test",
+        );
+        await controls.refresh();
+      });
+    }
   });
 });

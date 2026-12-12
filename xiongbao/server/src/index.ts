@@ -434,6 +434,10 @@ import {
 } from "./models/deepseek-thinking";
 import { createModelRoutes, createModelShelf } from "./models/routes";
 import {
+  type DeploymentCredential,
+  modelNotConnected,
+} from "./models/run-credential";
+import {
   createNamedAgentModelResolver,
   type DeploymentModel,
   meteringTenantsFor,
@@ -2493,6 +2497,14 @@ await startupLifecycle.run(async (startup) => {
       keyId: tenantPackage.model.credentialSecretRef,
       environment: process.env,
     });
+  /*
+   * 部署默认模型的凭据从哪儿来（F03）：就绪检查和开卡前的预检按这一份判断，和运行读的是同一个密钥、同一个套餐。
+   * 见 `models/run-credential.ts`。
+   */
+  const deploymentCredential: DeploymentCredential = {
+    plan: () => Boolean(runtimeModel.plan),
+    apiKey: resolveRuntimeModelApiKey,
+  };
   // 外部员工没有自己的模型时用的默认模型（期八·一，规格 §8.3）：和内置员工每轮解析的是同一个。
   agentModelDeployment = async () => {
     const key = await resolveRuntimeModelApiKey();
@@ -3625,6 +3637,12 @@ await startupLifecycle.run(async (startup) => {
     // The board records a machine when the coworker has one, and nothing in cloud mode:
     // a conversation that happened without a device still happened (ticket 017).
     deviceIdForBot,
+    undefined,
+    /*
+     * F03：内置员工这一轮没有模型可调（没绑定带密钥的模型，部署也没有密钥或套餐）时，在开卡、扣本月任务额度
+     * 之前就拒绝，说同一句中文。和就绪检查同一个判断。
+     */
+    (agentId) => modelNotConnected(database, agentId, deploymentCredential),
   );
   remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
   localThreadRunner.setRemoteStopPublisher((target) =>
@@ -6846,7 +6864,7 @@ await startupLifecycle.run(async (startup) => {
         direct: (actor, agentId) => channelStore.direct(actor, agentId),
       },
       // Whether each coworker can be given work now, by the run gate's own judgment; read-only.
-      readiness: { database },
+      readiness: { database, modelCredential: deploymentCredential },
       // 员工此刻: the same pause row and running tasks the per-Bot reads use, for a batch at once;
       // an external employee whose computer cannot be reached anywhere is offline.
       presence: {

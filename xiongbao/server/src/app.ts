@@ -142,6 +142,7 @@ import {
   createModelRoutes,
   type ModelCatalogueReader,
 } from "./model-catalogue";
+import type { DeploymentCredential } from "./models/run-credential";
 import { parsePageLimit } from "./paging";
 import { createPasswordRoutes, createSignInRoutes } from "./passwords/routes";
 import type { SignInService } from "./passwords/service";
@@ -581,7 +582,11 @@ export function createApp(
      * Whether a coworker can be given work right now, by the run gate's own judgment, for
      * `GET /api/agents/:agentId/readiness` (agents/readiness.ts). Read-only. Absent, not mounted.
      */
-    readiness?: { database: Database };
+    readiness?: {
+      database: Database;
+      /** The deployment model's credential, as the run reads it (agents/readiness.ts, F03). */
+      modelCredential?: DeploymentCredential;
+    };
     /** Pause, reset, Activity and attention for a person's own Bots. See agents/lifecycle.ts. */
     lifecycle?: BotLifecycleServices;
     /**
@@ -2033,6 +2038,9 @@ export function createApp(
           {
             agentProfileStore,
             database: coworker.readiness.database,
+            ...(coworker.readiness.modelCredential
+              ? { modelCredential: coworker.readiness.modelCredential }
+              : {}),
             ...(coworker.presence ? { presence: coworker.presence } : {}),
           },
           requireUser,

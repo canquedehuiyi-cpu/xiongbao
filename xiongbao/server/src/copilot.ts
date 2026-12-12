@@ -184,6 +184,8 @@ import { modelSourceFor, type RunChoice } from "./model-catalogue";
 import { observeModelConnection } from "./model-connection";
 import { contextWindowOf } from "./models/context-window";
 import { speaksDeepSeek } from "./models/deepseek-thinking";
+import { ModelNotConnectedError } from "./models/model-not-connected";
+import { modelCredentialOf } from "./models/run-credential";
 import type { AgentModelResolver } from "./models/runtime-resolver";
 import { withModelRun } from "./models/token-metering";
 import {
@@ -1050,14 +1052,34 @@ export function builtInAgentConfiguration(
 ): BuiltInAgentConfiguration {
   const slim = promptSlimOn();
   const unattended = isUnattended(run.mode);
-  if (!apiKey && !planModel && !agentModel) {
+  /*
+   * Nothing to call the model with: the same judgment the readiness route and the turn's pre-flight
+   * make (`models/run-credential.ts`, F03), so a turn that reaches here was not told it could run. The
+   * person is told in their words; the operator gets the variable's name in the log.
+   */
+  if (
+    !modelCredentialOf({
+      plan: Boolean(planModel),
+      bound: Boolean(agentModel),
+      apiKey,
+    })
+  ) {
     return {
       type: "custom",
       // biome-ignore lint/correctness/useYield: this agent must fail when iteration starts.
       factory: async function* () {
-        throw new Error(
-          `Model credential is not configured for ${agent.name}. Add the package credential or set ${model.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"}.`,
-        );
+        console.error({
+          error: "model_credential_missing",
+          context: {
+            agentId: agent.id,
+            set:
+              model.provider === "anthropic"
+                ? "ANTHROPIC_API_KEY"
+                : "OPENAI_API_KEY",
+          },
+          timestamp: new Date().toISOString(),
+        });
+        throw new ModelNotConnectedError();
       },
     };
   }

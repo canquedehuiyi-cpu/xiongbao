@@ -575,6 +575,7 @@ tests/model-e2e-reconcile.test.ts
 tests/model-e2e-repeat-pairs-workflow.test.ts
 tests/model-e2e-workflow.test.ts
 tests/model-library-routes.test.ts
+tests/model-not-connected-turn.integration.test.ts
 tests/model-picker-every-sign-in.test.ts
 tests/model-probe.test.ts
 tests/model-providers.test.ts

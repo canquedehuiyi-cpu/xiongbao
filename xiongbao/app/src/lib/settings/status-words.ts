@@ -75,6 +75,13 @@ export function modelStatusLine(r: AgentReadiness, ctx: ModelCtx): StatusLine {
   });
   const tell = { label: "告诉管理员" } as const;
   switch (r.reason) {
+    case "no_credential":
+      // F03：新部署没有任何模型密钥。谁都能去模型库接一个自己的；管理员在同一页还能配团队的。
+      return {
+        tone: "blocked",
+        text: "还没接入模型",
+        next: { label: "去接入模型", to: paths.modelLibrary() },
+      };
     case "key_rejected":
       return {
         tone: "blocked",

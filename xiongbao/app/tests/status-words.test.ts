@@ -62,6 +62,21 @@ describe("模型状态", () => {
     expect(to("no_model")).toBe("/bots/$agentId/setup");
   });
 
+  test("no_credential（F03）：还没接入模型，不是绿色，下一步去 员工与模型 › 模型库；成员也能去", () => {
+    for (const isAdmin of [true, false]) {
+      const line = modelStatusLine(blockedBy("no_credential"), {
+        ...ctx(isAdmin),
+        sourceLabel: MODEL_SOURCE_LABEL.conversation,
+      });
+      expect(line.tone).not.toBe("ok");
+      expect(line.text).toBe("还没接入模型");
+      expect(line.text).not.toContain("可以派活");
+      expect(line.next?.label).toBe("去接入模型");
+      expect(line.next?.to?.to).toBe("/settings/models");
+      expect(line.next?.to?.hash).toBe("model-library");
+    }
+  });
+
   test("再测一次是动作，不是跳转", () => {
     const next = modelStatusLine(
       blockedBy("provider_unavailable"),

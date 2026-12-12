@@ -52,6 +52,7 @@ import {
   selfAddressGuidance,
   standingRoleMessage,
 } from "../src/copilot";
+import { MODEL_NOT_CONNECTED_MESSAGE } from "../src/models/model-not-connected";
 import {
   type AgentModelResolver,
   languageModelFor,
@@ -456,13 +457,11 @@ describe("registered Copilot agents", () => {
             lifecycleError = error;
           },
         }),
-      ).rejects.toThrow("Add the package credential or set OPENAI_API_KEY");
+      ).rejects.toThrow(MODEL_NOT_CONNECTED_MESSAGE);
     } finally {
       consoleError.mockRestore();
     }
-    expect(lifecycleError?.message).toContain(
-      "Add the package credential or set OPENAI_API_KEY",
-    );
+    expect(lifecycleError?.message).toContain(MODEL_NOT_CONNECTED_MESSAGE);
   });
 
   test("constructs built-in and remote agents together", async () => {
@@ -699,7 +698,7 @@ describe("registered Copilot agents", () => {
     const consoleError = spyOn(console, "error").mockImplementation(() => {});
     try {
       await expect(second["general-assistant"]?.runAgent()).rejects.toThrow(
-        "Add the package credential or set OPENAI_API_KEY",
+        MODEL_NOT_CONNECTED_MESSAGE,
       );
     } finally {
       consoleError.mockRestore();

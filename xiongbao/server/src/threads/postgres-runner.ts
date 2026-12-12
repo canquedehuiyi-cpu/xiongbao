@@ -424,6 +424,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       taskRef?: string,
     ) => Promise<string | null>,
     coordination?: ReplicaRunCoordination,
+    /**
+     * 开卡之前问一次这一轮能不能开始（F03）：给出一个错误就拒绝这一轮，什么都不写，不记任务、不扣本月任务额度，
+     * 这个错误就是流的失败。生产里是 `models/run-credential.ts` 的 `modelNotConnected`：内置员工没有模型可调。
+     * 在调用方的租户帧里问。
+     */
+    private readonly preflight?: (agentId: string) => Promise<Error | null>,
   ) {
     super({ onConcurrentRun: "supersede" });
     this.delivery = createDelivery(database);
@@ -806,6 +812,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       let inner: Subscription | undefined;
       let closed = false;
       void (async () => {
+        /*
+         * F03：在问额度、开卡之前。注定在运行里失败的一轮（没有模型可调）不该开卡、不该扣这个月的一次任务。
+         */
+        const refused = await this.preflight?.(agentId);
+        if (refused) throw refused;
         const followed =
           this.board && !cardIsTaken
             ? await this.delivery
