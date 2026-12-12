@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { checkDatabaseCredential } from "../src/auth/role-writer-lifecycle";
+import { loadConfig } from "../src/config";
 import type { HostPacer } from "../src/web/robots";
 import {
   bochaProvider,
@@ -18,7 +21,8 @@ import {
  * 路线图 T-18 单元测试：
  * 1. Tavily / Bocha（博查）/ Brave 三个零运维轻量级 HTTP 搜索提供方的请求格式、结果归一化、去重截断与错误处理；
  * 2. 安全约束：凭据仅放请求头、`redirect: "manual"` 拒绝 3xx 跳转、报错信息绝不泄漏 API Key、不误读 SearXNG 默认地址；
- * 3. `Dockerfile` 的 `XIONGBAO_IMAGE_FLAVOR=full|standard` 精简规格分支及 `postgres-init.sh` 防误用校验。
+ * 3. `Dockerfile` 的 `XIONGBAO_IMAGE_FLAVOR=full|standard` 精简规格分支及 `postgres-init.sh` 防误用校验；
+ * 4. `docs/deployment/image-variants.md` 的 standard 启动示例照抄能过服务器的启动检查（防文档与代码漂移）。
  */
 
 const noWaitPacer: HostPacer = {
@@ -404,5 +408,144 @@ describe("T-18 single-container Dockerfile flavor & embedded Postgres guard", ()
     );
     expect(initScript).toContain('if [ ! -x "$BIN/initdb" ]; then');
     expect(initScript).toContain("XIONGBAO_IMAGE_FLAVOR=full");
+  });
+});
+
+/*
+ * 文档里 standard 的启动示例要能照抄：把示例写进 `.env.standard` 的变量、`docker run` 的 `-e`，加上镜像自带的
+ * ENV 与 docker/defaults.env（env-defaults.sh 按 XIONGBAO_ 前缀写入），交给服务器真实的 loadConfig 与
+ * index.ts 开头的必需变量检查。没跑 Docker：这里核的是配置层的启动检查，不是镜像本身。
+ */
+describe("T-18 standard 镜像文档的启动示例对得上服务器启动检查", () => {
+  const repoRoot = join(import.meta.dir, "..", "..");
+  const doc = readFileSync(
+    join(repoRoot, "..", "docs/deployment/image-variants.md"),
+    "utf8",
+  );
+  const block = (name: string): string =>
+    new RegExp(
+      `<!-- t18:${name}:begin -->([\\s\\S]*?)<!-- t18:${name}:end -->`,
+    ).exec(doc)?.[1] ?? "";
+  // 文档里的生成命令与 <占位> 换成形状正确的值；占位不会是公开的默认口令。
+  const fill = (value: string): string =>
+    value
+      .replace(/^"(.*)"$/, "$1")
+      .replace(/\$\(openssl rand -base64 32\)/g, () =>
+        randomBytes(32).toString("base64"),
+      )
+      .replace(/\$\(openssl rand -hex 32\)/g, () =>
+        randomBytes(32).toString("hex"),
+      )
+      .replace(/<[^<>]*>/g, "placeholder");
+
+  /** 镜像自带的环境：最终阶段的 `ENV X=Y`，加 defaults.env 经 env-defaults.sh 写下的那些。 */
+  const imageEnvironment = (): Record<string, string> => {
+    const env: Record<string, string> = {};
+    const dockerfile = readFileSync(join(repoRoot, "Dockerfile"), "utf8");
+    const finalStage = dockerfile.split(/^FROM\s.*$/m).pop() ?? "";
+    for (const m of finalStage.matchAll(/^ENV ([A-Z][A-Z0-9_]*)=(\S+)$/gm)) {
+      const [, name, value] = m;
+      if (name && value && !value.includes("${")) env[name] = value;
+    }
+    let thirdParty = false;
+    for (const raw of readFileSync(
+      join(repoRoot, "docker/defaults.env"),
+      "utf8",
+    ).split("\n")) {
+      const line = raw.trim();
+      if (line === "#third-party") {
+        thirdParty = true;
+        continue;
+      }
+      if (!line || line.startsWith("#")) continue;
+      const at = line.indexOf("=");
+      if (at <= 0) continue;
+      const name = thirdParty
+        ? line.slice(0, at)
+        : `XIONGBAO_${line.slice(0, at)}`;
+      env[name] = line.slice(at + 1);
+      thirdParty = false;
+    }
+    return env;
+  };
+
+  /** 文档让部署方设置的变量：`.env.standard` 的每一行，加 `docker run` 的 `-e`。 */
+  const documentedEnvironment = (): Record<string, string> => {
+    const env: Record<string, string> = {};
+    for (const raw of block("standard-env").split("\n")) {
+      const m = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(raw.trim());
+      if (m?.[1] && m[2] !== undefined) env[m[1]] = fill(m[2]);
+    }
+    for (const m of block("standard-run").matchAll(
+      /-e\s+([A-Z][A-Z0-9_]*)=("[^"]*"|\S+)/g,
+    )) {
+      if (m[1] && m[2]) env[m[1]] = fill(m[2]);
+    }
+    return env;
+  };
+
+  test("启动命令用 standard 镜像，读 .env.standard，不挂内嵌数据库的卷", () => {
+    const run = block("standard-run");
+    expect(run).toContain("docker run");
+    expect(run).toContain("xiongbao:standard");
+    expect(run).not.toContain("/var/lib/postgresql");
+    if (block("standard-env"))
+      expect(run).toContain("--env-file .env.standard");
+  });
+
+  test("文档给出的变量过得了 loadConfig 与 index.ts 的必需变量检查", () => {
+    const documented = documentedEnvironment();
+    // index.ts:780 起：没有它服务器拒绝启动。
+    expect(Object.keys(documented)).toContain("ROLE_WRITER_DATABASE_URL");
+    expect(Object.keys(documented)).toContain("DATABASE_URL");
+    expect(Object.keys(documented)).toContain("KEY_ENCRYPTION_KEY");
+    // 认证：要么一整套登录配置，要么单用户（单用户不能配公网地址，由 loadConfig 判）。
+    const signIn =
+      Boolean(documented.BETTER_AUTH_SECRET) &&
+      Boolean(documented.BETTER_AUTH_URL) &&
+      Boolean(documented.INITIAL_ADMIN_EMAILS);
+    expect(signIn || documented.XIONGBAO_SINGLE_USER === "true").toBe(true);
+
+    const environment = { ...imageEnvironment(), ...documented };
+    expect(environment.NODE_ENV).toBe("production");
+    expect(() => loadConfig(environment)).not.toThrow();
+    // 运行期连接用应用角色与角色写入角色，不是迁移 owner；口令不是公开默认值（生产模式下会拒绝启动）。
+    expect(new URL(documented.DATABASE_URL ?? "").username).toBe(
+      "xiongbao_app",
+    );
+    expect(new URL(documented.ROLE_WRITER_DATABASE_URL ?? "").username).toBe(
+      "xiongbao_role_writer",
+    );
+    for (const variable of [
+      "DATABASE_URL",
+      "ROLE_WRITER_DATABASE_URL",
+    ] as const) {
+      expect(() =>
+        checkDatabaseCredential({
+          url: documented[variable],
+          production: true,
+          report: () => {},
+          variable,
+        }),
+      ).not.toThrow();
+    }
+  });
+
+  test("外接库先迁移、再给两个运行角色设口令；体积写实测值，写明正式发布只有 full", () => {
+    const migrate = block("standard-migrate");
+    expect(migrate).toContain("--entrypoint /bin/sh");
+    expect(migrate).toContain("xiongbao:standard");
+    expect(migrate).toContain("scripts/migrate.ts");
+    const roles = block("standard-roles");
+    expect(roles).toContain(
+      "ALTER ROLE xiongbao_app WITH LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD",
+    );
+    expect(roles).toContain(
+      "ALTER ROLE xiongbao_role_writer WITH LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS PASSWORD",
+    );
+    expect(doc).not.toContain("1.8–2.0 GB");
+    expect(doc).toContain("3,025,744,384");
+    expect(doc).toContain("3,766,200,832");
+    expect(doc).toContain("当前正式发布只提供 full 镜像，standard 需自行构建");
   });
 });

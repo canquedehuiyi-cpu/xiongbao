@@ -32,8 +32,27 @@ describe("server shims", () => {
       "server/scripts/cull-idle-computers.ts",
       "server/scripts/cull-staged-attachments.ts",
       "server/scripts/fire-routines.ts",
+      "server/scripts/grant-admin.ts",
       "server/scripts/migrate.ts",
     ]);
+  });
+
+  test("every `bun scripts/….ts` the deployment docs run in /app/server has a shim", () => {
+    // 只用邮箱密码登录的部署要在容器里执行 grant-admin.ts 指定首位管理员；镜像里没有这个文件，
+    // 手册里的命令就跑不起来，注册的账号永远不是管理员。
+    const docs = [
+      join(root, "docs/deployment-xiongbao.md"),
+      join(root, "../docs/deployment/image-variants.md"),
+    ];
+    const run = docs.flatMap((doc) =>
+      [
+        ...readFileSync(doc, "utf8").matchAll(
+          /cd \/app\/server && bun (scripts\/[\w-]+\.ts)/g,
+        ),
+      ].map((m) => `server/${m[1]}`),
+    );
+    expect(run).toContain("server/scripts/grant-admin.ts");
+    for (const script of run) expect(shims).toContain(script);
   });
 
   test.each(shims)("%s is exactly one import of its bundle", (shim) => {

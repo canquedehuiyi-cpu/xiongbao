@@ -148,7 +148,9 @@ test("the report puts both sides of a task in one row", () => {
     notes: [],
   });
   const markdown = renderReport([side("xiongbao", true), side("codex", false)]);
-  expect(markdown).toContain("## 五道题（熊宝 1/1，Codex 0/1）");
+  expect(markdown).toContain(
+    "## 基础题（共 5 道，本次 1 道；熊宝 1/1，Codex 0/1）",
+  );
   expect(markdown).toContain(
     "| 数据处理（data） | ✅ 通过 | ❌ 未过 | 61 s | 61 s | 15 | 15 | 3 | 3 |",
   );
