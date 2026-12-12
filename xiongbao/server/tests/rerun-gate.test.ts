@@ -667,6 +667,7 @@ describe("cardCommandRuns", () => {
         stdout: "",
         stderr: "",
         freshShell: true,
+        shellSession: "s1",
       }),
       ...call("b", "bun test", {
         ok: true,
@@ -679,6 +680,7 @@ describe("cardCommandRuns", () => {
     ]);
     expect(runs.map((run) => run.freshShell)).toEqual([true, undefined]);
     expect(runs.map((run) => run.notRun)).toEqual([undefined, true]);
+    expect(runs.map((run) => run.shellSession)).toEqual(["s1", undefined]);
   });
 
   test("别的工具和没有结果的调用不算", () => {

@@ -1604,6 +1604,35 @@ test("case-body pipelines, tab-prefixed heredoc lines and fresh shells", () => {
       [{ ...ran("eval marker=ready", 1), notRun: true }, ran("bun test", 0)],
     ),
   ).toEqual([]);
+  // 实时 shell 换了一个：前一个留下的改动不跟过来；同一个 shell、没说是哪个的照旧挡。
+  const inShell = (session: string, command: string, exitCode: number) => ({
+    ...ran(command, exitCode),
+    shellSession: session,
+  });
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [inShell("a", "eval x", 0), inShell("b", "bun test", 0)],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [inShell("a", "eval x", 0), inShell("a", "bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [inShell("a", "eval x", 0), ran("bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("eval x", 0), inShell("b", "bun test", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
   // 实时 shell 里那次照旧挡。
   expect(
     requiredTestRunsMissing(

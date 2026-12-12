@@ -972,8 +972,16 @@ describe("which shell a command ran in", () => {
         command: "f() { :; }; echo ok",
       });
       expect(own.freshShell).toBe(true);
-      const live = await newShell(root, source()).run({ command: "echo ok" });
+      const shell = newShell(root, source());
+      const live = await shell.run({ command: "echo ok" });
       expect(live.freshShell).toBeUndefined();
+      // 同一个 bash 里是同一个 id；它退出后重开的是另一个。
+      const again = await shell.run({ command: "echo again" });
+      expect(again.shellSession).toBe(live.shellSession);
+      await shell.run({ command: "exit 0" });
+      const next = await shell.run({ command: "echo next" });
+      expect(typeof next.shellSession).toBe("string");
+      expect(next.shellSession).not.toBe(live.shellSession);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

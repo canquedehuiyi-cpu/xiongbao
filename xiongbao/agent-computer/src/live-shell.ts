@@ -84,6 +84,12 @@ export type CommandOutcome = {
   busy: boolean;
   /** The shell was still waiting for the rest of the command, so it was abandoned. */
   incomplete: boolean;
+  /**
+   * Which bash process it was typed into, a fresh id each time a shell starts. A shell that exited
+   * or was stopped takes its functions and traps with it, so the evidence gate starts over when this
+   * changes. Absent when the command was never typed.
+   */
+  session?: string;
 };
 
 /** Where a viewer's bytes go. Binary is terminal output; text is a JSON message. */
@@ -127,6 +133,8 @@ type Running = {
   directory: string;
   turnFile: string;
   startedAt: number;
+  /** A fresh id for this bash process (`CommandOutcome.session`). */
+  session: string;
   /** Resolves once the shell has drawn its first prompt. */
   ready: Promise<void>;
 };
@@ -490,6 +498,7 @@ export function createLiveShell(options: LiveShellOptions) {
       directory,
       turnFile,
       startedAt: Date.now(),
+      session: crypto.randomUUID(),
       ready,
     };
     void child.exited.then((code) => onExit(mine, code));
@@ -662,6 +671,7 @@ export function createLiveShell(options: LiveShellOptions) {
       stopped: current.stopped,
       busy: false,
       incomplete: current.incomplete,
+      session: shell.session,
     };
   }
 

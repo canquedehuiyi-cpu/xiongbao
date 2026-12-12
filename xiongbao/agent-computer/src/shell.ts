@@ -57,6 +57,8 @@ export type ShellResult = {
    * leaves reaches a later one. The server's evidence gate reads this.
    */
   freshShell?: boolean;
+  /** Which live bash it was typed into (`CommandOutcome.session`): changes when the shell is replaced. */
+  shellSession?: string;
 };
 
 /**
@@ -520,6 +522,7 @@ export function createShell(
         ...(outcome.stopped || input.signal?.aborted ? { stopped: true } : {}),
         elapsedMs: Date.now() - started,
         ...(outcome.busy ? { notRun: true } : {}),
+        ...(outcome.session ? { shellSession: outcome.session } : {}),
       };
     },
     /** What a person watching or driving the shell reaches. See live-shell.ts. */

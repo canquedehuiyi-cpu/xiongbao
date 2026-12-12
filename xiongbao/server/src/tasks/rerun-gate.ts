@@ -102,6 +102,8 @@ export type CardCommandRun = {
    * 它留下的也碰不到后面的。没说的（实时 shell、旧版电脑）照共用的 shell 看。
    */
   freshShell?: boolean;
+  /** 打进的是哪一个实时 bash：shell 退出、被停掉后重开的是另一个，前一个留下的函数、trap 跟着没了。 */
+  shellSession?: string;
   /** 电脑说这条根本没打进 shell（有人在终端里跑着别的，agent-computer `ShellResult.notRun`）。 */
   notRun?: boolean;
 };
@@ -237,6 +239,9 @@ export function cardCommandRuns(
       toolCallId: id,
       ...(result.freshShell === true ? { freshShell: true } : {}),
       ...(result.notRun === true ? { notRun: true } : {}),
+      ...(typeof result.shellSession === "string" && result.shellSession
+        ? { shellSession: result.shellSession }
+        : {}),
     });
   }
   return runs.sort((a, b) => a.at - b.at);

@@ -1297,10 +1297,20 @@ export function requiredTestRunsMissing(
       let last: { run: CardCommandRun; outcome: string } | undefined;
       let ignored: string | undefined;
       let changed: { by: string; kind: ShellStateChange } | undefined;
-      const shell = newShellState();
+      let shell = newShellState();
+      let session: string | undefined;
       // 最后一次算数的运行之后、被改过的 shell 挡下的那次通过：有它就照它说，不念更早那次失败（Codex 复审 #120）。
       let tainted: typeof changed;
       for (const run of runs) {
+        // 实时 shell 换了一个（退出、被停掉后重开）：前一个留下的函数、trap 跟着没了，从头记（Codex 复审 #120）。
+        // 两次都说了是哪个 shell、又不一样才算换过；没说的照同一个看。
+        if (!run.freshShell && !run.notRun && run.shellSession) {
+          if (session && run.shellSession !== session) {
+            changed = undefined;
+            shell = newShellState();
+          }
+          session = run.shellSession;
+        }
         const outcome = testRunOutcome(run, command);
         if (outcome === "uncounted") ignored = run.command;
         else if (

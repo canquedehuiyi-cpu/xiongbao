@@ -352,6 +352,8 @@ export type RunCommandResult = {
   elapsedMs: number;
   /** 在它自己的 shell 里跑的（设备 runner、员工自己的用户），不是共用的实时 shell（agent-computer `ShellResult`）。 */
   freshShell?: boolean;
+  /** 打进的是哪一个实时 bash（agent-computer `ShellResult.shellSession`）：shell 换过就不同。 */
+  shellSession?: string;
   /** 没打进 shell：有人在终端里跑着别的（agent-computer `ShellResult.notRun`）。 */
   notRun?: boolean;
 };
