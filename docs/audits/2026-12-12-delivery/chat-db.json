@@ -1,0 +1,121 @@
+{
+    "cards": [
+        {
+            "title": "请把合成订单汇总保存到交付核验.csv。",
+            "source": "chat",
+            "status": "done",
+            "tracked": false,
+            "quotaUnits": 1,
+            "deliveryRefPresent": false
+        },
+        {
+            "title": "请回读交付核验.csv。",
+            "source": "chat",
+            "status": "awaiting_review",
+            "tracked": false,
+            "quotaUnits": 1,
+            "deliveryRefPresent": false
+        },
+        {
+            "title": "请把确认后写的内容保存为经确认.txt，等待我批准。",
+            "source": "chat",
+            "status": "awaiting_review",
+            "tracked": false,
+            "quotaUnits": 1,
+            "deliveryRefPresent": false
+        },
+        {
+            "title": "请把确认后写的内容保存为经确认.txt，等待我批准。",
+            "source": "chat",
+            "status": "awaiting_review",
+            "tracked": false,
+            "quotaUnits": 1,
+            "deliveryRefPresent": false
+        },
+        {
+            "title": "拒绝样本，请将文本保存到拒绝.txt。",
+            "source": "chat",
+            "status": "awaiting_review",
+            "tracked": false,
+            "quotaUnits": 1,
+            "deliveryRefPresent": false
+        },
+        {
+            "title": "拒绝样本，请将文本保存到拒绝.txt。",
+            "source": "chat",
+            "status": "awaiting_review",
+            "tracked": false,
+            "quotaUnits": 1,
+            "deliveryRefPresent": false
+        }
+    ],
+    "events": [
+        {
+            "file": "交付核验.csv",
+            "event": "computer.action_allowed",
+            "action": "computer_write_file",
+            "decision": null,
+            "carriedOut": true
+        },
+        {
+            "file": "交付核验.csv",
+            "event": "computer.action_allowed",
+            "action": "computer_download_file",
+            "decision": null,
+            "carriedOut": true
+        },
+        {
+            "file": "交付核验.csv",
+            "event": "computer.action_allowed",
+            "action": "computer_download_file",
+            "decision": null,
+            "carriedOut": true
+        },
+        {
+            "file": "交付核验.csv",
+            "event": "computer.action_allowed",
+            "action": "computer_read_file",
+            "decision": null,
+            "carriedOut": true
+        },
+        {
+            "file": "经确认.txt",
+            "event": "approval.person_decided",
+            "action": null,
+            "decision": "allow_once",
+            "carriedOut": null
+        },
+        {
+            "file": "经确认.txt",
+            "event": "computer.action_allowed",
+            "action": "computer_write_file",
+            "decision": null,
+            "carriedOut": true
+        },
+        {
+            "file": "拒绝.txt",
+            "event": "approval.person_decided",
+            "action": null,
+            "decision": "deny",
+            "carriedOut": null
+        },
+        {
+            "file": "拒绝.txt",
+            "event": "computer.action_refused",
+            "action": "computer_write_file",
+            "decision": null,
+            "carriedOut": false
+        },
+        {
+            "file": "交付核验.csv",
+            "event": "computer.action_allowed",
+            "action": "computer_download_file",
+            "decision": null,
+            "carriedOut": true
+        }
+    ],
+    "cardCount": 6,
+    "cardUnits": 6,
+    "distinctRuns": 6,
+    "tasksCounter": 6
+}
