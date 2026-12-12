@@ -27,6 +27,7 @@ import {
   subscriptions,
   users,
 } from "../src/db/schema";
+import { createNamedAgentModelResolver } from "../src/models/runtime-resolver";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -199,6 +200,12 @@ app.route(
  * F03：同一套路由，再给它部署默认模型的凭据来源（index.ts 给的是 `resolveRuntimeModelApiKey` 和
  * `runtimeModel.plan`），按测试切换「有密钥 / 没密钥 / 套餐通道」。
  */
+const namedResolver = createNamedAgentModelResolver(
+  database,
+  credentialStore,
+  encryptionKey,
+  async () => {},
+);
 let deploymentKey: string | null = null;
 let deploymentPlan = false;
 const keyed = new Hono<{ Variables: AppVariables }>();
@@ -211,6 +218,8 @@ keyed.route(
       modelCredential: {
         plan: () => deploymentPlan,
         apiKey: async () => deploymentKey,
+        // As index.ts gives it: the run's own resolver, which opens the key (审查后修复).
+        bound: async (agentId) => (await namedResolver(agentId)) !== null,
       },
     },
     requireUser,
@@ -704,6 +713,37 @@ describe("F03：没有可用的模型凭据时不报可以派活", () => {
     );
     expect(await keyedReadiness(agent)).toMatchObject({
       source: "deployment_default",
+      verdict: "blocked",
+      reason: "no_credential",
+    });
+  });
+
+  test("绑定的密钥解不开（运行会回落到部署默认），而部署没有密钥：no_credential", async () => {
+    deploymentKey = null;
+    const model = await runAsTenant(member.id, async () => {
+      const credential = await credentialStore.create({
+        kind: "model",
+        provider: "openai",
+        keyId: `${member.id}-gpt-undecryptable-${suite}`,
+        // 用另一把主密钥封的：保管库里有这一行、没吊销，但这台服务器解不开。
+        encryptedValue: await encryptSecret(
+          Buffer.alloc(32, 9).toString("base64"),
+          "sk-live",
+        ),
+        metadata: {},
+      });
+      const [row] = await database
+        .insert(modelRegistry)
+        .values({
+          provider: "openai",
+          modelName: "gpt-undecryptable",
+          credentialId: credential.id,
+        })
+        .returning({ id: modelRegistry.id });
+      return row;
+    });
+    const agent = await newCoworker(member, { modelRef: model.id });
+    expect(await keyedReadiness(agent)).toMatchObject({
       verdict: "blocked",
       reason: "no_credential",
     });

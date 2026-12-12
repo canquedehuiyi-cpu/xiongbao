@@ -7,6 +7,10 @@ import type {
   ChannelActivity,
   ChannelStore,
 } from "../src/channels/routes";
+import {
+  MODEL_NOT_CONNECTED_MESSAGE,
+  ModelNotConnectedError,
+} from "../src/models/model-not-connected";
 import { QuotaExceeded } from "../src/quota/limits";
 import { createRoutineRunner } from "../src/routines/runner";
 import type {
@@ -113,6 +117,10 @@ function harness(options: {
   /** The switch-off cannot be written (spec C3: the card must not claim it happened). */
   setEnabledError?: Error;
   signalBusy?: () => Promise<void>;
+  /** F03：这位内置员工没有模型可调（部署没密钥、没绑定）。 */
+  noModel?: boolean;
+  /** 额度被问了几次，记在这里。 */
+  quotaAsked?: { count: number };
 }) {
   const closes: Close[] = [];
   const recorded: Recorded = {
@@ -213,8 +221,13 @@ function harness(options: {
       channelStore,
       runTurn,
       board: recordingBoard(recorded, closes),
+      modelNotConnected: async (agentId) => {
+        expect(agentId).toBe(CONTEXT.agentId);
+        return options.noModel ? new ModelNotConnectedError() : null;
+      },
       quota: {
         async assertCapacity() {
+          if (options.quotaAsked) options.quotaAsked.count += 1;
           if (options.overQuota) {
             throw new QuotaExceeded("tasksPerMonth", 50, 50, "Free");
           }
@@ -576,6 +589,24 @@ describe("the board a headless firing leaves", () => {
       },
     ]);
     expect(recorded.activity).toHaveLength(1);
+  });
+
+  test("F03 审查后修复：没有模型可调时不问额度、不开卡、不跑，记 skipped 并在对话里说「还没接入模型」", async () => {
+    const quotaAsked = { count: 0 };
+    const { runner, recorded } = harness({ noModel: true, quotaAsked });
+
+    await runner.run(RUN_ID);
+
+    expect(quotaAsked.count).toBe(0);
+    expect(recorded.board.opened).toEqual([]);
+    expect(recorded.turns).toEqual([]);
+    // skipped，不是 failed：没接模型不是例行任务坏了，不该累积到十次被自动停用。
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE },
+    ]);
+    expect(recorded.activity.map((entry) => entry.activity.text)).toEqual([
+      MODEL_NOT_CONNECTED_MESSAGE,
+    ]);
   });
 
   test("a firing waiting on a person reviews, rather than pretending to be approved", async () => {

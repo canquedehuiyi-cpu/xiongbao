@@ -8,6 +8,10 @@ import {
 import { signHandoffDeliveryRun } from "../src/agents/handoff-signing";
 import type { AuditStore } from "../src/audit";
 import {
+  MODEL_NOT_CONNECTED_MESSAGE,
+  ModelNotConnectedError,
+} from "../src/models/model-not-connected";
+import {
   assertPersonTenant,
   currentTenant,
   requireTenant,
@@ -71,7 +75,13 @@ function runner(options?: {
   const queue = {
     claim: async () =>
       options?.claimed ?? [
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:abc", payload: WORK, attempts: 1 },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:abc",
+          payload: WORK,
+          attempts: 1,
+        },
       ],
     renew: async () => true,
     finish: async ({ key, owner }: { key: string; owner: string }) => {
@@ -308,7 +318,13 @@ describe("delivering a hop", () => {
   test("a second attempt says so, before it runs anything", async () => {
     const { runner: sweep, events } = runner({
       claimed: [
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:abc", payload: WORK, attempts: 2 },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:abc",
+          payload: WORK,
+          attempts: 2,
+        },
       ],
     });
 
@@ -348,7 +364,13 @@ describe("delivering a hop", () => {
   test("a hop that was retried or that failed names the Bot too", async () => {
     const retried = runner({
       claimed: [
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:abc", payload: WORK, attempts: 2 },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:abc",
+          payload: WORK,
+          attempts: 2,
+        },
       ],
     });
     await retried.runner.sweep();
@@ -376,7 +398,13 @@ describe("delivering a hop", () => {
   test("a row that is not a hop is finished rather than released", async () => {
     const { runner: sweep, calls } = runner({
       claimed: [
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:junk", payload: {}, attempts: 1 },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:junk",
+          payload: {},
+          attempts: 1,
+        },
       ],
     });
 
@@ -454,6 +482,29 @@ describe("a hop that failed for good", () => {
     expect(offered[0]?.task).toContain("Use Bots is turned off");
   });
 
+  test("F03 审查后修复：被转交的员工没有模型可调，第一次就结束并告诉对方，不再隔一分钟重试", async () => {
+    const {
+      runner: sweeper,
+      offered,
+      calls,
+    } = runner({
+      deliver: async () => {
+        throw new ModelNotConnectedError();
+      },
+    });
+
+    await sweeper.sweep();
+
+    expect(calls.filter((call) => call.verb === "release")).toEqual([]);
+    expect(calls).toContainEqual({
+      verb: "finish",
+      key: "run-1:abc",
+      owner: "replica-a",
+    });
+    expect(offered).toHaveLength(1);
+    expect(offered[0]?.task).toContain(MODEL_NOT_CONNECTED_MESSAGE);
+  });
+
   test("a hop to an address this deployment will not dial ends on its first try", async () => {
     const {
       runner: sweeper,
@@ -493,7 +544,13 @@ describe("a hop that failed for good", () => {
       offered,
     } = runner({
       claimed: [
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:abc", payload: WORK, attempts: 5 },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:abc",
+          payload: WORK,
+          attempts: 5,
+        },
       ] as unknown as WorkItem[],
       deliver: async () => {
         throw new Error("nope");
@@ -516,8 +573,20 @@ describe("a hop that failed for good", () => {
   test("two lost questions to one Bot leave two notices", async () => {
     const { runner: sweeper, calls } = runner({
       claimed: [
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:aaa", payload: WORK, attempts: 5 },
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:bbb", payload: WORK, attempts: 5 },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:aaa",
+          payload: WORK,
+          attempts: 5,
+        },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:bbb",
+          payload: WORK,
+          attempts: 5,
+        },
       ] as unknown as WorkItem[],
       deliver: async () => {
         throw new Error("nope");
@@ -565,7 +634,13 @@ describe("a hop that failed for good", () => {
       calls,
     } = runner({
       claimed: [
-        { kind: "bot.message", tenantId: "user-1", key: "run-1:abc", payload: WORK, attempts: 2 },
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:abc",
+          payload: WORK,
+          attempts: 2,
+        },
       ] as unknown as WorkItem[],
       deliver: async () => {
         throw new Error("busy");

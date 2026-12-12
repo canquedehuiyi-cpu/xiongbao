@@ -2504,6 +2504,8 @@ await startupLifecycle.run(async (startup) => {
   const deploymentCredential: DeploymentCredential = {
     plan: () => Boolean(runtimeModel.plan),
     apiKey: resolveRuntimeModelApiKey,
+    // 绑定算不算数，用运行自己的解析器：密钥解不开时运行回落到部署默认，这里也不算有绑定。
+    bound: async (agentId) => (await resolveNamedAgentModel(agentId)) !== null,
   };
   // 外部员工没有自己的模型时用的默认模型（期八·一，规格 §8.3）：和内置员工每轮解析的是同一个。
   agentModelDeployment = async () => {
@@ -3898,6 +3900,9 @@ await startupLifecycle.run(async (startup) => {
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
+    modelNotConnected: (agentId) =>
+      modelNotConnected(database, agentId, deploymentCredential),
     runTurn: unattendedTurnRunner,
   });
 
@@ -6186,6 +6191,8 @@ await startupLifecycle.run(async (startup) => {
       evidenceGate.workspaceFilesOf({ tenantId, runRef }),
     eventsPersisted: (runId) => whenRunPersisted(runId),
     deviceIdOf: deviceIdForBot,
+    modelNotConnected: (agentId) =>
+      modelNotConnected(database, agentId, deploymentCredential),
   });
   startup.acquireSync(
     () =>
@@ -6270,6 +6277,8 @@ await startupLifecycle.run(async (startup) => {
       channelStore,
       board: taskProjector,
       quota,
+      modelNotConnected: (agentId) =>
+        modelNotConnected(database, agentId, deploymentCredential),
       startup,
     });
   }

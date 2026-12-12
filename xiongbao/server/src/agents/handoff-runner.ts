@@ -407,7 +407,10 @@ export function createHandoffRunner(options: {
             await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner });
             ours.delete(item.key);
             console.warn(
-              JSON.stringify({ type: "handoff-untrusted-tenant", key: item.key }),
+              JSON.stringify({
+                type: "handoff-untrusted-tenant",
+                key: item.key,
+              }),
             );
             await runAsTenant("platform", () =>
               recordAuditEvent(auditStore, {
@@ -584,7 +587,9 @@ export function createHandoffRunner(options: {
               });
             } catch (error) {
               const reason =
-                error instanceof Error ? error.message : "could not be delivered";
+                error instanceof Error
+                  ? error.message
+                  : "could not be delivered";
               /*
                * A CONVERSATION SOMEBODY ELSE IS RUNNING IN IS NOT A FAILURE, and does not spend an
                * attempt: nothing was started, and the attempts are for things that went wrong. A
@@ -632,9 +637,12 @@ export function createHandoffRunner(options: {
               // Bot's address is one this deployment will not dial. Trying again in a minute gets the
               // same answer, so this is the last try, whatever the count says. Retrying a refused
               // address left the person watching "Asking …" for five minutes before being told.
+              // F03：被转交的员工没有模型可调（ModelNotConnectedError，见 handoff-delivery 的预检），
+              // 一分钟后再试还是一样，也就是最后一次：告诉对方，结束这一跳。
               const refused =
                 (error instanceof Error &&
-                  error.name === "CapabilityRefusedError") ||
+                  (error.name === "CapabilityRefusedError" ||
+                    error.name === "ModelNotConnectedError")) ||
                 isEndpointRefusal(error);
               if ((refused || item.attempts >= maxAttempts) && !work.answerIn) {
                 await tell(work, item.key, reason).catch((failure) => {
@@ -652,7 +660,11 @@ export function createHandoffRunner(options: {
                * controls is the exception: it is final, so the work ends here.
                */
               if (refused)
-                await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner });
+                await queue.finish({
+                  kind: HANDOFF_KIND,
+                  key: item.key,
+                  owner,
+                });
               else
                 await queue.release({
                   kind: HANDOFF_KIND,

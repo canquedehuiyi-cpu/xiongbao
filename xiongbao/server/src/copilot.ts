@@ -2378,6 +2378,15 @@ async function buildAgent(
     if (picked.forced) {
       try {
         const metered = apiKey ? deploymentModel(picked, apiKey) : undefined;
+        /*
+         * 部署没有密钥（F03 审查后修复）：指定的是部署目录里的模型，没有密钥就调不了。员工绑了模型库里的模型时，
+         * 这一轮回落到它，和没指定时一样说成部署的（不带指定模型的名字和档位），免得它被告知自己是没在用的那个
+         * 模型。没绑定时照旧没有模型可调，与就绪检查、开卡前预检一致。
+         */
+        if (!metered) {
+          const bound = await resolveAgentModel(agent.id);
+          if (bound) return { runModel: model, runAgentModel: bound };
+        }
         return {
           runModel: picked,
           runAgentModel: metered

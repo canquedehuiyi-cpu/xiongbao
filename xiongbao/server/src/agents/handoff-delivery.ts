@@ -154,6 +154,12 @@ export function createHandoffDelivery(options: {
    */
   quota?: QuotaService;
   /**
+   * F03：这个员工现在有没有模型可调（`models/run-credential.ts` 的 `modelNotConnected`）。
+   * 返回错误就是没有：这一跳在问额度、开卡、拿锁之前就停下，原样抛出，由转交队列当作最终拒绝告诉对方，
+   * 不开卡、不扣本月任务。省略即不检查。
+   */
+  modelNotConnected?: (agentId: string) => Promise<Error | null>;
+  /**
    * How long one delivery may take before it is given up on.
    *
    * A HOP MUST BE BOUNDED, because nothing else bounds it. The addressed Bot's run is an ordinary
@@ -201,6 +207,7 @@ export function createHandoffDelivery(options: {
     newRunId,
     board,
     quota,
+    modelNotConnected,
     botNames,
     deadlineMs = DEFAULT_DELIVERY_DEADLINE_MS,
     busyWaitMs = BUSY_WAIT_MS,
@@ -233,6 +240,14 @@ export function createHandoffDelivery(options: {
         work.answerIn && typeof work.answer === "string" && work.answer.trim()
           ? work.answer
           : null;
+      /*
+       * F03：要跑模型的一跳，先看员工有没有模型可调。没有就在问额度、开卡、拿锁之前停下：
+       * 这一跳根本不会调用模型，不该占对话、不该记一张卡、更不该扣本月任务。
+       */
+      if (!spoken) {
+        const noModel = await modelNotConnected?.(work.toBotId);
+        if (noModel) throw noModel;
+      }
       const agent: AbstractAgent | null = spoken
         ? new SpokenAnswer({
             botId: work.fromBotId,

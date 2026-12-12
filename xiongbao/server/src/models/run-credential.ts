@@ -41,7 +41,25 @@ export type DeploymentCredential = {
   plan: () => boolean;
   /** 只在没有套餐、没有绑定时才读：读保管库是一次数据库查询。 */
   apiKey: () => Promise<string | null>;
+  /**
+   * 这位员工的绑定这一轮真能用上吗：运行自己的解析器（`createNamedAgentModelResolver`）解得出模型才算。
+   * `bindingRefsFor` 不解密，密钥解不开的绑定它仍算有，运行却回落到部署默认（F03 审查后修复）。
+   * 不给时退回 `bindingRefsFor` 的答案（测试、单元装配）。在调用方的租户帧里问。
+   */
+  bound?: (agentId: string) => Promise<boolean>;
 };
+
+/** 这位员工有没有一条运行用得上的绑定：给了 `bound` 就按它，否则按绑定行。 */
+export async function hasUsableBinding(
+  database: Database,
+  agentId: string,
+  deployment: DeploymentCredential,
+): Promise<boolean> {
+  if (deployment.bound) return deployment.bound(agentId);
+  return (
+    ((await bindingRefsFor(database, [agentId])).get(agentId) ?? null) !== null
+  );
+}
 
 /** {@link modelCredentialOf}，密钥按需再读。 */
 export async function resolveModelCredential(
@@ -75,9 +93,8 @@ export async function modelNotConnected(
       .limit(1);
     if (row?.type !== "built_in") return null;
     if (deployment.plan()) return null;
-    const binding =
-      (await bindingRefsFor(database, [agentId])).get(agentId) ?? null;
-    return (await resolveModelCredential(deployment, binding !== null))
+    const bound = await hasUsableBinding(database, agentId, deployment);
+    return (await resolveModelCredential(deployment, bound))
       ? null
       : new ModelNotConnectedError();
   } catch {

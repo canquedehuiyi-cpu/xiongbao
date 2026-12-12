@@ -98,6 +98,11 @@ export function createRoutineRunner(options: {
   accessRevokedOf?: (userId: string) => Promise<boolean>;
   /** Which of the owner's machines this coworker's actions run on, in device mode. */
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
+  /**
+   * F03：这位内置员工这一轮有没有模型可调（`models/run-credential.ts` 的 `modelNotConnected`，在 owner 的帧里问）。
+   * 给出错误就在问额度、开卡之前跳过这次触发。
+   */
+  modelNotConnected?: (agentId: string) => Promise<Error | null>;
 }): RoutineRunner {
   const {
     routineStore,
@@ -255,6 +260,17 @@ export function createRoutineRunner(options: {
     // A paused Bot's firing is skipped, not failed, so a long pause never trips the fatigue rule.
     if (await isBotPaused(ownerUserId, agentId)) {
       await routineStore.finishRun(routineRunId, "skipped", BOT_PAUSED_REASON);
+      return;
+    }
+    /*
+     * F03：没有模型可调（部署没有密钥，员工也没绑带密钥的模型），这一轮注定在运行里失败。在问额度、开卡之前
+     * 跳过：不扣这个月的任务。`skipped` 而不是 `failed`，同额度用完：例行任务本身没坏，接上模型就照常跑，
+     * 不该攒满十次被疲劳规则停掉。原因照样写进运行记录，也在对话里说一句。
+     */
+    const noModel = await options.modelNotConnected?.(agentId);
+    if (noModel) {
+      await routineStore.finishRun(routineRunId, "skipped", noModel.message);
+      await say(noModel.message);
       return;
     }
     /*

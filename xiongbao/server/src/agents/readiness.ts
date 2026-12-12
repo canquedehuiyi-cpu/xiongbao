@@ -39,6 +39,7 @@ import type { Database } from "../db/client";
 import { modelRegistry } from "../db/schema";
 import {
   type DeploymentCredential,
+  hasUsableBinding,
   resolveModelCredential,
 } from "../models/run-credential";
 import { bindingRefsFor, boundModelName } from "../models/runtime-resolver";
@@ -207,8 +208,11 @@ export async function judgeReadiness(
    */
   const credentialMissing = async () =>
     deps.modelCredential !== undefined &&
-    (await resolveModelCredential(deps.modelCredential, binding !== null)) ===
-      null;
+    (await resolveModelCredential(
+      deps.modelCredential,
+      binding !== null &&
+        (await hasUsableBinding(deps.database, agentId, deps.modelCredential)),
+    )) === null;
 
   const verdict = async (): Promise<
     Pick<AgentReadiness, "verdict" | "reason">
