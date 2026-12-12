@@ -1411,3 +1411,47 @@ test("bind queries and ordinary prompts are not shell changes", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第十三轮）：管道每一段都在子 shell 里，里面的改动留不到共用 shell；开过 lastpipe 时最后一段照算。
+ */
+test("changes inside a pipeline stay in its subshells", () => {
+  for (const earlier of [
+    "printf 'child\\n' | while read line; do eval \"marker=$line\"; done",
+    "echo x | { trap 'x' DEBUG; }",
+    "f() { trap 'x' DEBUG; }; echo | f",
+    "eval x | cat",
+    "if true; then echo | eval x; fi",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "shopt -s lastpipe; echo x | eval 'bun(){ :; }'",
+    "echo x | cat; trap 'x' DEBUG",
+    "echo x | cat && eval y",
+    "case x in a|b) trap 'x' DEBUG;; esac",
+    "{ echo | cat; trap 'x' DEBUG; }",
+    "while true; do echo | cat; done; eval x",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+  // 前一次开了 lastpipe，之后的管道最后一段照共用 shell 看。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("shopt -s lastpipe", 0),
+        ran("echo x | eval 'trap x DEBUG'", 0),
+        ran("/usr/bin/env bun test", 0),
+      ],
+    ),
+  ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
