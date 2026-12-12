@@ -412,3 +412,141 @@ test("arguments are compared case-sensitively, command names are not", () => {
     ),
   ).toEqual([]);
 });
+
+/*
+ * 审查 F01 第三轮 A：子 shell 的 `)` 后面的 # 是注释（bash -c "(echo A)#; echo B" 只打印 A）；只有收 `$(` 的 `)`
+ * 后面的 # 是词的一部分。
+ */
+test("a # right after a subshell's ) starts a comment, after $( ) it does not", () => {
+  for (const command of ["(exit 0)#; bun test", "(true)#&& bun test"])
+    expect(
+      requiredTestRunsMissing(["bun test"], [ran(command, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("echo X$(echo Y)#; bun test", 0)],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [ran("echo $( (cd app) )#; bun test", 0)],
+    ),
+  ).toEqual([]);
+});
+
+/*
+ * 审查 F01 第三轮 B：路径里的命令名（tests/jest.config.test.ts、./vitest/...）不是下一条点名的命令。
+ */
+test("a test command name inside a path does not start another invocation", () => {
+  for (const item of [
+    "bun test tests/jest.config.test.ts",
+    "go test ./vitest/...",
+    "npm run test:jest",
+  ]) {
+    expect(requiredTestRunsMissing([item], [])).toEqual([
+      { item, command: item, why: "not_run" },
+    ]);
+    expect(requiredTestRunsMissing([item], [ran(item, 0)])).toEqual([]);
+  }
+});
+
+/*
+ * 审查 F01 第三轮 C：英文缩写里的撇号（doesn't、shouldn’t）不是引号；读参数到英文散文为止。
+ */
+test("an apostrophe inside an English word is not a quote, and English prose ends the arguments", () => {
+  for (const [item, command] of [
+    ["pytest tests/test_a.py doesn't fail", "pytest tests/test_a.py"],
+    ["bun test tests/a.test.ts shouldn't regress", "bun test tests/a.test.ts"],
+    ["bun test tests/a.test.ts shouldn’t regress", "bun test tests/a.test.ts"],
+    ["pytest -k 'foo and bar' shouldn't fail", "pytest -k 'foo and bar'"],
+    ["pytest tests/test_a.py should not fail", "pytest tests/test_a.py"],
+  ] as const) {
+    expect(requiredTestRunsMissing([item], []).map((l) => l.command)).toEqual([
+      command,
+    ]);
+    expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
+  }
+});
+
+/*
+ * 审查 F01 第三轮 D：参数是整个按空白分开的 shell 词（含汉字、[ ] ^ $）；读到中文散文词或分句的标点为止。
+ */
+test("an argument is a whole shell word of any characters, up to prose or a clause break", () => {
+  for (const [item, command] of [
+    ["bun test tests/加法.test.ts 通过", "bun test tests/加法.test.ts"],
+    ["pytest tests/test_x.py::test_b[1]", "pytest tests/test_x.py::test_b[1]"],
+    ["go test ./... -run ^TestFoo$", "go test ./... -run ^TestFoo$"],
+    ["bun test -t 加法 通过", "bun test -t 加法"],
+    ["bun test tests/a.test.ts，然后看日志", "bun test tests/a.test.ts"],
+    ["pytest tests/x.py; then deploy", "pytest tests/x.py"],
+    ["pytest tests/x.py, then deploy", "pytest tests/x.py"],
+    ["bun test tests/a.test.ts 必须通过", "bun test tests/a.test.ts"],
+    ["bun test tests/a.test.ts通过", "bun test tests/a.test.ts"],
+    ["vitest run src/加法.spec.ts 通过", "vitest run src/加法.spec.ts"],
+    ["cargo test parse --nocapture", "cargo test parse --nocapture"],
+    ["pytest 12 passed", "pytest"],
+    ["pytest -k jest 通过", "pytest -k jest"],
+  ] as const) {
+    expect(requiredTestRunsMissing([item], []).map((l) => l.command)).toEqual([
+      command,
+    ]);
+    expect(requiredTestRunsMissing([item], [ran(command, 0)])).toEqual([]);
+  }
+  expect(
+    requiredTestRunsMissing(
+      ["pytest tests/test_x.py::test_b[1]"],
+      [ran("pytest tests/test_x.py::test_b", 0)],
+    ),
+  ).toMatchObject([{ why: "not_run" }]);
+});
+
+/*
+ * 审查 F01 第三轮 E：单独的 . 是参数（当前目录），不是句号。
+ */
+test("a lone . is an argument, not a full stop", () => {
+  for (const item of ["go test .", "pytest .", "go test -bench ."]) {
+    expect(requiredTestRunsMissing([item], []).map((l) => l.command)).toEqual([
+      item,
+    ]);
+    expect(requiredTestRunsMissing([item], [ran(item, 0)])).toEqual([]);
+  }
+});
+
+/*
+ * 审查 F01 第三轮 F：挡回文案不念出缺值的选项；要带值的选项后面的汉字词是它的值。
+ */
+test("an option that takes a value keeps its value or is dropped", () => {
+  for (const [item, command] of [
+    ["pytest -n passes", "pytest"],
+    ["cargo test --test 集成 通过", "cargo test --test 集成"],
+    ["vitest --project 前端 通过", "vitest --project 前端"],
+  ] as const)
+    expect(requiredTestRunsMissing([item], []).map((l) => l.command)).toEqual([
+      command,
+    ]);
+});
+
+/*
+ * 审查 F01 第三轮 G：中文弯引号当引号；反斜杠转义的句点不是句号。
+ */
+test("curly quotes are read as quotes and an escaped full stop is kept", () => {
+  expect(
+    requiredTestRunsMissing(["pytest -k “foo and bar”"], []).map(
+      (l) => l.command,
+    ),
+  ).toEqual(['pytest -k "foo and bar"']);
+  expect(
+    requiredTestRunsMissing(
+      ["pytest -k “foo and bar”"],
+      [ran("pytest -k 'foo and bar'", 0)],
+    ),
+  ).toEqual([]);
+  expect(
+    requiredTestRunsMissing(["pytest -k foo\\."], []).map((l) => l.command),
+  ).toEqual(["pytest -k foo\\."]);
+  expect(
+    requiredTestRunsMissing(["pytest -k foo\\."], [ran("pytest -k foo.", 0)]),
+  ).toEqual([]);
+});

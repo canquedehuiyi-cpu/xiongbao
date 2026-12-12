@@ -398,9 +398,12 @@ export function requiredItemMet(
   return parts.length > 0 && parts.every((part) => partMet(part, whole));
 }
 
-/** 必需项里点了名的测试命令。 */
+/**
+ * 必需项里点了名的测试命令。命令名要在词首：路径、单词、脚本名里的不算（`tests/jest.config.test.ts`、`./vitest/`、
+ * `test:jest`、`--reporter=jest`），后面接着路径的也不算（`jest.config.js`、`vitest/`）（审查 F01 第三轮）。
+ */
 const TEST_COMMAND =
-  /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b|\bvitest\b|\bjest\b/gi;
+  /(?<![\w./\\:=@~-])(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|go\s+test|cargo\s+test|vitest|jest)\b(?![/\\]|\.[\w/])/gi;
 
 /** 必需项是「测试 / 校验 / 验证 / 核对」这一类：含这些词之一，或点了名的测试命令。 */
 export function isTestKind(required: string): boolean {
@@ -592,50 +595,149 @@ function shellWords(text: string): { word: string; raw: string }[] | undefined {
   return words;
 }
 
-/** 点名的调用里一个参数能用的字符：路径、选项、glob 之类，不含汉字和中文标点；引号另外认。 */
-const ARGUMENT_CHAR = /[\w./:=@+%*~-]/;
+/**
+ * 分句的标点：中文标点、全角符号、破折号、省略号，还有反引号。参数读到这里为止，前面半个词照样算参数
+ * （「bun test tests/a.test.ts，然后……」）。
+ */
+const CLAUSE_BREAK =
+  /[`\u2014\u2026\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]/;
 
 /** 跟在调用后面的英文状态词、连接词：跟在选项后面也不是它的值（「pytest -q passes」「pytest -x and bun test」）。 */
 const PROSE_WORD =
-  /^(?:pass|passes|passed|passing|ok|green|succeeds|succeeded|and|then|too|also|clean|works)[.:,!]*$/i;
+  /^(?:pass|passes|passed|passing|ok|green|succeeds|succeeded|fail|fails|failed|failing|regress|regresses|and|or|then|too|also|clean|cleanly|works|should|must|not|never|without|all)$/i;
 
-/** 要带值的常见选项：结尾落在它上面时连它一起去掉，挡回文案不念出缺值的命令。 */
+/** 英文缩写（doesn't、shouldn’t）：撇号夹在两个字母中间，不是引号，这个词是英文散文。 */
+const CONTRACTION = /^[A-Za-z]+['’][A-Za-z]+$/;
+
+/** 要带值的常见选项：后面那个词是它的值（汉字也是：`-t 加法`）；结尾落在它上面时连它一起去掉，挡回文案不念出缺值的命令。 */
 const VALUE_OPTION =
-  /^(?:-k|-m|-t|-g|-run|--run|--grep|--timeout|--test-name-pattern|--testNamePattern|--filter)$/;
+  /^(?:-[kmtgnpc]|-run|-bench|-count|-tags|-timeout|--run|--grep|--timeout|--test-name-pattern|--testNamePattern|--testPathPattern|--filter|--project|--test|--bench|--package|--config|--reporter|--maxfail|--deselect|--ignore|--shard|--features)$/;
+
+/** 一个不带 `=` 值的选项（`-q`、`--coverage`）：后面的英文单词可能是它的值。 */
+const isOption = (raw: string) => /^--?[^-=][^=]*$/.test(raw);
+
+/** 点名调用里的一个参数：`raw` 是项名里的原文（挡回时念），`word` 是按 shell 去掉引号、转义后的词（拿来比）。 */
+type Argument = { raw: string; word: string; start: number; end: number };
+
+/** 英文状态词、连接词、缩写：在哪儿都是散文。 */
+const englishProse = (raw: string) =>
+  PROSE_WORD.test(raw) || CONTRACTION.test(raw);
+
+/** 以非 ASCII 字符开头又不像路径的词（「通过」「全部通过」；`加法.test.ts` 是路径）。 */
+const cjkProse = (raw: string) =>
+  /^\P{ASCII}/u.test(raw) && !/[/\\]|\.[A-Za-z0-9]+$/.test(raw);
+
+/** 纯英文单词或纯数字：后面接着真参数时是参数（`vitest run src/a.ts`），不然是散文（「bun test passes」）。 */
+const plainWord = (raw: string) => /^(?:[A-Za-z]+|\d+)$/.test(raw);
 
 /**
- * 从项名里命令后面读参数：每个参数前要有空白，由参数字符、配对的引号、反斜杠转义组成，读到别的字符（汉字、
- * 中文标点、反引号）或状态词就停。引号没配对返回 undefined。
+ * 第 `at` 个词是不是散文，读到它就停：英文状态词、连接词、缩写；不跟在要带值的选项后面时，以非 ASCII 字符开头又
+ * 不像路径的词；不跟在选项后面的纯英文单词、纯数字，除非它们后面接着一个不是散文的参数（「pytest 12 passed」
+ * 「cargo test parse 通过」是散文，`vitest run src/a.ts`、`cargo test parse --nocapture` 不是）。
  */
-function readArguments(rest: string): string[] | undefined {
-  const args: string[] = [];
+function proseArgument(tokens: readonly Argument[], at: number): boolean {
+  const raw = tokens[at]?.raw ?? "";
+  const previous = tokens[at - 1]?.raw ?? "";
+  if (englishProse(raw)) return true;
+  if (VALUE_OPTION.test(previous)) return false;
+  if (cjkProse(raw)) return true;
+  if (!plainWord(raw) || isOption(previous)) return false;
+  let next = at + 1;
+  while (
+    next < tokens.length &&
+    plainWord(tokens[next]?.raw ?? "") &&
+    !englishProse(tokens[next]?.raw ?? "")
+  )
+    next++;
+  const after = tokens[next]?.raw;
+  return after === undefined || englishProse(after) || cjkProse(after);
+}
+
+/**
+ * 从项名里命令后面切词（审查 F01 第三轮）：每个词前要有空白，是一个按空白分开的整个 shell 词，引号、反斜杠转义
+ * 照 shell 认，别的字符（汉字、[ ] ^ $……）都是词的一部分；夹在两个字母中间的撇号不是引号。切到下一条点名的测试
+ * 命令（要带值的选项的值除外）或分句的地方为止：{@link CLAUSE_BREAK}，词尾的 , ; . : ! ?（去掉它；单独的 `.`、
+ * `./...` 的点和 `\.` 不算），以及粘在文件名后面的汉字（`a.test.ts通过`）。引号没配对返回 undefined。
+ */
+function argumentTokens(rest: string): Argument[] | undefined {
+  const tokens: Argument[] = [];
+  const command = new RegExp(TEST_COMMAND.source, "iy");
   let index = 0;
-  while (index < rest.length) {
+  for (;;) {
     const space = /^[ \t]+/.exec(rest.slice(index));
-    if (!space) break;
+    if (!space) return tokens;
     const start = index + space[0].length;
-    index = start;
-    while (index < rest.length) {
+    command.lastIndex = start;
+    if (
+      start >= rest.length ||
+      (!VALUE_OPTION.test(tokens.at(-1)?.raw ?? "") && command.test(rest))
+    )
+      return tokens;
+    let word = "";
+    let stop = false;
+    for (
+      index = start;
+      index < rest.length && !/[ \t]/.test(rest[index] ?? "");
+    ) {
       const char = rest[index] ?? "";
-      if (ARGUMENT_CHAR.test(char)) index++;
-      else if (char === "'") {
+      if (
+        char === "'" &&
+        !(
+          /[A-Za-z]/.test(rest[index - 1] ?? "") &&
+          /[A-Za-z]/.test(rest[index + 1] ?? "")
+        )
+      ) {
         const close = rest.indexOf("'", index + 1);
         if (close < 0) return undefined;
+        word += rest.slice(index + 1, close);
         index = close + 1;
       } else if (char === '"') {
         for (index++; rest[index] !== '"'; index++) {
           if (index >= rest.length) return undefined;
-          if (rest[index] === "\\") index++;
+          const next = rest[index + 1] ?? "";
+          if (rest[index] === "\\" && /["\\$`]/.test(next)) {
+            word += next;
+            index++;
+          } else word += rest[index];
         }
         index++;
-      } else if (char === "\\" && index + 1 < rest.length) index += 2;
-      else break;
+      } else if (char === "\\" && index + 1 < rest.length) {
+        word += rest[index + 1];
+        index += 2;
+      } else if (CLAUSE_BREAK.test(char)) {
+        stop = true;
+        break;
+      } else {
+        word += char;
+        index++;
+      }
     }
-    const arg = rest.slice(start, index);
-    if (!arg || PROSE_WORD.test(arg)) break;
-    args.push(arg);
+    let raw = rest.slice(start, index);
+    const tail =
+      /[^.\\]([.,;:!?])$/.exec(raw)?.[1] ??
+      /\.[A-Za-z0-9]+(\p{Script=Han}+)$/u.exec(raw)?.[1];
+    if (tail) {
+      raw = raw.slice(0, -tail.length);
+      word = word.slice(0, -tail.length);
+      stop = true;
+    }
+    if (raw) tokens.push({ raw, word, start, end: index });
+    if (stop || !raw) return tokens;
   }
-  return args;
+}
+
+/**
+ * 从项名里命令后面读参数：{@link argumentTokens} 切出的词，读到第一个散文词（{@link proseArgument}）为止。返回读到
+ * 的参数和停下的位置（从那里接着找下一条点名的命令）；引号没配对返回 undefined。
+ */
+function readArguments(
+  rest: string,
+): { args: Argument[]; end: number } | undefined {
+  const tokens = argumentTokens(rest);
+  if (!tokens) return undefined;
+  const prose = tokens.findIndex((_, at) => proseArgument(tokens, at));
+  if (prose < 0) return { args: tokens, end: tokens.at(-1)?.end ?? 0 };
+  return { args: tokens.slice(0, prose), end: tokens[prose]?.start ?? 0 };
 }
 
 /** 必需项点名要跑的一条调用：挡回时念的原文、按 shell 切好的词，以及前几个词是命令名（不分大小写）。 */
@@ -643,36 +745,36 @@ type Invocation = { command: string; words: string[]; name: number };
 
 /**
  * 必需项点名要跑的整条调用：命令连同紧跟的脚本名（`npm run test:e2e`）和参数（`bun test tests/a.test.ts`、
- * `pytest -k 'foo and bar'`），运行记录要对上这一整条（审查 F01 跟进）。参数到汉字、中文标点、英文状态词为止，
- * 不越过下一条点名的命令；结尾的纯英文单词（「bun test passes」）和单独的破折号不当参数，除非紧跟在选项后面
- * （`-k foo`）；结尾是要带值的选项时连它去掉。引号没配对时只认命令本身（审查 F01 第二轮）。
+ * `pytest -k 'foo and bar'`），运行记录要对上这一整条（审查 F01 跟进）。参数怎么读见 {@link readArguments}；
+ * 一条调用读完，从它停下的地方接着找下一条。结尾单独的破折号、缺值的选项去掉。中文弯引号当引号。引号没配对时
+ * 只认命令本身（审查 F01 第二轮）。
  */
 function requiredInvocations(item: string): Invocation[] {
-  const matches = [...item.matchAll(new RegExp(TEST_COMMAND.source, "gi"))];
-  return matches.map((match, at) => {
-    const from = (match.index ?? 0) + match[0].length;
-    let rest = item.slice(from, matches[at + 1]?.index ?? item.length);
-    const script = /^[:-][\w:.-]*\w/.exec(rest)?.[0] ?? "";
-    rest = rest.slice(script.length);
-    const prefix = sameTestCommand(`${match[0]}${script}`);
-    const args = (readArguments(rest) ?? []).map((arg) =>
-      arg.replace(/(?<!\.)[.:]$/, ""),
-    );
+  const text = item
+    .replace(/[“”]/g, '"')
+    .replace(/‘|(?<![A-Za-z])’|’(?![A-Za-z])/g, "'");
+  const pattern = new RegExp(TEST_COMMAND.source, "gi");
+  const invocations: Invocation[] = [];
+  for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+    const from = match.index + match[0].length;
+    const script = /^[:-][\w:.-]*\w/.exec(text.slice(from))?.[0] ?? "";
+    const read = readArguments(text.slice(from + script.length));
+    const args = read?.args ?? [];
     while (
-      /^-*$/.test(args.at(-1) ?? "x") ||
-      (/^\w+$/.test(args.at(-1) ?? "") &&
-        !/^--?[^-=][^=]*$/.test(args.at(-2) ?? "")) ||
-      VALUE_OPTION.test(args.at(-1) ?? "")
+      /^-+$/.test(args.at(-1)?.raw ?? "") ||
+      VALUE_OPTION.test(args.at(-1)?.raw ?? "")
     )
       args.pop();
-    const words = shellWords(args.join(" "))?.map((arg) => arg.word) ?? [];
+    pattern.lastIndex = from + script.length + (read?.end ?? 0);
+    const prefix = sameTestCommand(`${match[0]}${script}`);
     const name = prefix.split(" ");
-    return {
-      command: [prefix, ...args].join(" "),
-      words: [...name, ...words],
+    invocations.push({
+      command: [prefix, ...args.map((arg) => arg.raw)].join(" "),
+      words: [...name, ...args.map((arg) => arg.word)],
       name: name.length,
-    };
-  });
+    });
+  }
+  return invocations;
 }
 
 /** 一个点了名的测试命令，这张卡里没跑过，或最后一次没通过。 */
@@ -690,7 +792,7 @@ export type MissingTestRun = {
 };
 
 /**
- * 按 shell 的分隔符（&&、||、;、|、换行）把一条命令切成段，引号里的不切，注释（词首的 # 到行尾）丢掉。`seps[i]` 是第 i 段和第 i+1 段
+ * 按 shell 的分隔符（&&、||、;、|、换行）把一条命令切成段，引号里的不切，注释（词首或子 shell 的 `)` 后面的 # 到行尾）丢掉。`seps[i]` 是第 i 段和第 i+1 段
  * 之间的分隔符；结尾的空段（「bun test;」）连同它前面的分隔符丢掉。
  */
 function shellSegments(command: string): {
@@ -701,6 +803,10 @@ function shellSegments(command: string): {
   const seps: string[] = [];
   let current = "";
   let quote = "";
+  /** 开着的括号：true 是命令替换 `$(`（或 `<(` `>(`），false 是子 shell `(`。 */
+  const parens: boolean[] = [];
+  /** 最近一个收括号的 `)` 在哪、收的是不是命令替换。 */
+  let closed = { at: -1, substitution: false };
   const cut = (sep: string) => {
     segments.push(current.trim());
     seps.push(sep);
@@ -723,9 +829,17 @@ function shellSegments(command: string): {
       current += char;
       continue;
     }
+    if (char === "(") parens.push(/[$<>]/.test(command[index - 1] ?? ""));
+    else if (char === ")")
+      closed = { at: index, substitution: parens.pop() ?? false };
     // 词首（行首、空白或 ; & | ( < > 之后）的 # 起注释，注释到行尾不执行：`echo done # ; bun test` 只跑了 echo。
-    // `)` 后面的不算：`$(mktemp)#` 在 bash 里是一个词（审查 F01 第二轮）。
-    if (char === "#" && /^$|[\s;&|(<>]/.test(command[index - 1] ?? "")) {
+    // 子 shell 的 `)` 后面也是：`(exit 0)#; bun test` 只跑了子 shell（审查 F01 第三轮）；收命令替换的 `)` 后面不是，
+    // `$(mktemp)#` 在 bash 里是一个词（审查 F01 第二轮）。
+    if (
+      char === "#" &&
+      (/^$|[\s;&|(<>]/.test(command[index - 1] ?? "") ||
+        (closed.at === index - 1 && !closed.substitution))
+    ) {
       while (index + 1 < command.length && command[index + 1] !== "\n") index++;
       continue;
     }
