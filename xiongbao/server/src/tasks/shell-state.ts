@@ -472,7 +472,10 @@ function scan(
     // `[[ … ]]` 里的 `||`、`&&` 连的是条件，不是命令（Codex 复审 #120）：整段跳过，里面没有会执行的命令名。
     if (word.text === "case" && !word.quoted) {
       const subject = tokens[at + 1];
-      const keyword = tokens[at + 2];
+      // `case x` 和 `in` 之间可以换行（Codex 复审 #120）。
+      let inAt = at + 2;
+      while (opAt(inAt) === ";") inAt++;
+      const keyword = tokens[inAt];
       if (
         subject &&
         "word" in subject &&
@@ -482,7 +485,7 @@ function scan(
       ) {
         caseDepth++;
         casePattern = true;
-        at += 3;
+        at = inAt + 1;
         continue;
       }
     }
@@ -646,8 +649,9 @@ function scan(
         note("lookup");
         break;
       case "enable":
-        // `enable -f` 载入共享库、`enable -n` 关掉提示符要用的内建命令：都读不出。
-        note("opaque");
+        // `enable -f` 载入共享库、`enable -n` 关掉提示符要用的内建命令、`-d` 删掉载入的：都读不出。
+        // `enable -p`、`-a` 只是列出（Codex 复审 #120）。
+        if (/(?:^| )-\w*[nfd]/.test(flags)) note("opaque");
         break;
       case "export":
       case "declare":

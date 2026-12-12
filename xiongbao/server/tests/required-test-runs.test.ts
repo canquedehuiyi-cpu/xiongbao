@@ -1351,3 +1351,31 @@ test("code the live shell runs between commands makes later runs unverifiable", 
       ),
     ).toEqual([]);
 });
+
+/*
+ * Codex 复审 #120（第十一轮）：enable 只列出不算；case 头里换行后的 in 也认。
+ */
+test("listing builtins and multiline case headers are not shell changes", () => {
+  for (const earlier of [
+    "enable -p",
+    "enable -a",
+    "case debug\nin\n debug|source) echo ok;;\nesac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "enable -n printf",
+    "enable -f ./x.so x",
+    "case x\nin\n a) trap 'x' DEBUG;;\nesac",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
