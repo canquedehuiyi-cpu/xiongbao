@@ -516,9 +516,8 @@ export function fixLinesFor(missing: readonly string[]): string[] {
  */
 const TEST_COMMAND_TAIL_SOURCE =
   "(?::[\\w:.-]+)?(?:[ \\t]+(?:-[\\w-]+(?:=[\\w@./*:,=-]+)?|[\\w@*-]*[./][\\w@./*:=-]*))*";
-const TEST_COMMAND_TAIL = new RegExp(`^${TEST_COMMAND_TAIL_SOURCE}`);
 const TEST_COMMAND_AT_START = new RegExp(`^(?:${TEST_COMMAND.source})`, "i");
-/** 点了名的测试命令连同参数，拆必需项时整段护住。 */
+/** 点了名的测试命令连同参数：拆必需项时整段护住，取点名命令时整段取出。 */
 const TEST_COMMAND_INVOCATION = new RegExp(
   `(?:${TEST_COMMAND.source})${TEST_COMMAND_TAIL_SOURCE}`,
   "gi",
@@ -535,12 +534,10 @@ function namedTestCommands(text: string): string[] {
     commands.push(inner.trim());
     return " ";
   });
-  for (const match of rest.matchAll(TEST_COMMAND)) {
-    const end = (match.index ?? 0) + match[0].length;
-    const tail = TEST_COMMAND_TAIL.exec(rest.slice(end))?.[0] ?? "";
-    // 句末的句号、逗号不是参数的一部分（`./...` 的点不动）。
-    commands.push(`${match[0]}${tail}`.replace(/(?<=\w)[.,:;]$/, ""));
-  }
+  // 整条命令连同参数一次匹配完再往后找：`bun test tests/jest.test.ts` 路径里的 jest 不是又点名了一个命令（Codex 复审 #107）。
+  // 句末的句号、逗号不是参数的一部分（`./...` 的点不动）。
+  for (const match of rest.matchAll(TEST_COMMAND_INVOCATION))
+    commands.push(match[0].replace(/(?<=\w)[.,:;]$/, ""));
   return commands.map(canonicalCommands);
 }
 
@@ -670,13 +667,16 @@ function shellSegments(command: string): {
 }
 
 /**
- * 一段命令归一化后拿来和点名的命令整段比：去掉开头的环境变量赋值（`CI=1 bun test`）和重定向
+ * 一段命令归一化后拿来和点名的命令整段比：去掉开头的环境变量赋值（`CI=1 bun test`，值带引号和空格的整个去掉）和重定向
  * （`2>&1`、`> out.log`），它们不改变跑的是什么。
  */
 const segmentCommand = (segment: string) =>
   sameTestCommand(
     segment
-      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
+      .replace(
+        /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'])*\s+)+/,
+        "",
+      )
       .replace(/\s+\d*(?:>>?|<)&?\s*[^\s]+/g, ""),
   ).trim();
 

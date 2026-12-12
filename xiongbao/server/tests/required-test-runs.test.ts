@@ -348,3 +348,33 @@ test("bun run test in the checks counts for a named bun test, as it does in the 
     requiredItemMet("npm run test:e2e", "", ["npm test: 3 pass, 0 fail"]),
   ).toBe(false);
 });
+
+/*
+ * Codex 复审 #107 第三轮。
+ */
+test("an environment assignment with a quoted value is not part of the command (P2)", () => {
+  for (const command of [
+    'NODE_OPTIONS="--max-old-space-size=4096 --experimental-vm-modules" npm test',
+    "FOO='a b' BAR=1 npm test",
+    'A="x\\" y" npm test',
+  ])
+    expect(requiredTestRunsMissing(["npm test"], [ran(command, 0)])).toEqual(
+      [],
+    );
+});
+
+test("a test runner's name inside a named command's arguments is not another required command (P2)", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test tests/jest.test.ts"],
+      [ran("bun test tests/jest.test.ts", 0)],
+    ),
+  ).toEqual([]);
+  // 正文里另外点名的命令照旧要跑。
+  expect(
+    requiredTestRunsMissing(
+      ["bun test tests/a.test.ts 和 jest"],
+      [ran("bun test tests/a.test.ts", 0)],
+    ),
+  ).toMatchObject([{ command: "jest", why: "not_run" }]);
+});
