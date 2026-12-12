@@ -772,3 +772,28 @@ test("test resources are things to hand in, not test runs", () => {
   }
   expect(isStrictTestKind("测试全部通过")).toBe(true);
 });
+
+/*
+ * Codex 复审 #107：pytest 的 --funcargs（--fixtures 的别名）、--collectonly（--collect-only 的别名）不跑用例。
+ */
+test("pytest's non-running option aliases do not count as a run", () => {
+  for (const command of [
+    "pytest --funcargs tests/test_failure.py",
+    "pytest --collectonly",
+  ])
+    expect(
+      requiredTestRunsMissing(["pytest"], [ran(command, 0)]),
+    ).toMatchObject([{ why: "not_run" }]);
+});
+
+/*
+ * Codex 复审 #107：「必需：自测」没点名测试工具，按文字证据判；写了自测和通过证据就算对上。
+ */
+test("a self-check with passing evidence meets 自测", () => {
+  expect(
+    requiredItemMet("自测", "", [
+      "自测：curl -f http://localhost:3000/health → 退出码 0",
+    ]),
+  ).toBe(true);
+  expect(requiredItemMet("自测", "", ["自测：未运行"])).toBe(false);
+});

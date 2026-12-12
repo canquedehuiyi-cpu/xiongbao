@@ -488,7 +488,7 @@ function namedTestCommands(text: string): string[] {
 }
 
 const TEST_WORD =
-  /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|go\s+test|cargo\s+test|vitest|jest|mocha|tests?)\b|测试|校验|验证|核对|复现/i;
+  /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|go\s+test|cargo\s+test|vitest|jest|mocha|tests?)\b|测试|自测|校验|验证|核对|复现/i;
 const PASS_WORD =
   /\bpass(?:ed)?\b|\b0\s+fail(?:ed|s)?\b|\bexit\s*(?:code)?\s*[=:]?\s*0\b|退出码\s*[=:：]?\s*0|通过|全绿|\bok\b/i;
 const FAIL_WORD =
@@ -842,7 +842,7 @@ const ACTIVATE = /^\/?(?:[\w.-]+\/)*bin\/activate$/;
 
 /** 不跑用例的参数：不管哪个工具，出现就不算。`=` 后面带值的同样算。 */
 const IDLE_LONG =
-  /^(?:--(?:help|version|collect-only|co|no-run|listTests|list-tests|list|script-shell|dry-run|dryRun|showConfig|show-config|clearCache|clear-cache|fixtures|fixtures-per-test|markers|setup-plan|setup-only|cache-show|if-present|exec)|-(?:help|version|list|exec|toolexec))(?:=.*)?$/;
+  /^(?:--(?:help|version|collect-only|collectonly|co|no-run|listTests|list-tests|list|script-shell|dry-run|dryRun|showConfig|show-config|clearCache|clear-cache|fixtures|funcargs|fixtures-per-test|markers|setup-plan|setup-only|cache-show|if-present|exec)|-(?:help|version|list|exec|toolexec))(?:=.*)?$/;
 
 /**
  * 一个参数会不会让工具不跑用例：{@link IDLE_LONG}；单横线的短选项串里有 h 或 V（`-h`、`-qh`、`-V`；go 的单横线长选项
