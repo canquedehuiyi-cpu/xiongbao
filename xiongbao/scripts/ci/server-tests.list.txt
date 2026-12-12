@@ -520,6 +520,7 @@ tests/identity-routes.test.ts
 tests/identity-schema.integration.test.ts
 tests/identity-slack-redeem.test.ts
 tests/identity-store.integration.test.ts
+tests/im-ack-first.test.ts
 tests/interrupted-run-messages.test.ts
 tests/isolated-bots.integration.test.ts
 tests/jsonb-encoding.integration.test.ts

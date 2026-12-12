@@ -46,6 +46,11 @@ import {
   type ResolvedCard,
 } from "../cards";
 import type { ChatAppStore } from "../feishu/store";
+import {
+  deliverAfterTurn,
+  INBOUND_FAILED_TEXT,
+  type InboundTaskLog,
+} from "../inbound-tasks";
 import type { DeliveryRouter } from "../router";
 import type { DeliveryScopeResolver } from "../routes";
 import type { DeliveryStore } from "../store";
@@ -108,6 +113,8 @@ export type ChatCardBuilder = {
 };
 
 export type ChatAppEngineDeps<TCreds> = {
+  /** 回发阶段失败的日志（默认写 stderr），测试可注入。 */
+  log?: InboundTaskLog;
   platform: ChatAppPlatform;
   /** 是否签发紧凑 `xbca2.` 令牌（企业微信模板卡片 `EventKey` 128 字符上限需要开启）。 */
   compactTokens?: boolean;
@@ -497,37 +504,62 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
       signal: input.signal,
     });
     if (result.kind === "duplicate" || result.kind === "unbound") return;
-    if (result.kind === "failed") {
-      await deps.sendText(
-        input.creds,
-        input.identity.platformUserId,
-        `【${agent.name}】暂时没能处理这条消息：${result.message}`,
-      );
-      return;
-    }
-    const parts = [
-      result.replyText,
-      ...result.extras.questions.map((question) => question.text),
-    ]
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0);
-    if (parts.length > 0) {
-      await deps.sendText(
-        input.creds,
-        input.identity.platformUserId,
-        `【${agent.name}】${parts.join("\n\n")}`,
-      );
-    }
-    for (const approvalId of result.extras.approvals) {
-      const card = await buildApprovalCard(
-        input.connection.id,
-        input.identity.userId,
-        approvalId,
-      );
-      if (card) {
-        await deps.sendCard(input.creds, input.identity.platformUserId, card);
-      }
-    }
+    // 对话已经跑完（这条消息已处理过）：回发失败不外抛，免得释放 claim、叫人再发一次把同一件事重做一遍。
+    await deliverAfterTurn({
+      channel: deps.platform,
+      log: deps.log,
+      notify: (text) =>
+        deps.sendText(input.creds, input.identity.platformUserId, text),
+      deliver: async () => {
+        if (result.kind === "failed") {
+          await deps.sendText(
+            input.creds,
+            input.identity.platformUserId,
+            `【${agent.name}】暂时没能处理这条消息：${result.message}`,
+          );
+          return;
+        }
+        const parts = [
+          result.replyText,
+          ...result.extras.questions.map((question) => question.text),
+        ]
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0);
+        if (parts.length > 0) {
+          await deps.sendText(
+            input.creds,
+            input.identity.platformUserId,
+            `【${agent.name}】${parts.join("\n\n")}`,
+          );
+        }
+        for (const approvalId of result.extras.approvals) {
+          const card = await buildApprovalCard(
+            input.connection.id,
+            input.identity.userId,
+            approvalId,
+          );
+          if (card) {
+            await deps.sendCard(
+              input.creds,
+              input.identity.platformUserId,
+              card,
+            );
+          }
+        }
+      },
+    });
+  }
+
+  /**
+   * 后台处理这条消息失败时（见 `delivery/inbound-tasks.ts`）给发消息的人回一句「请再发一次」。连接已停用或
+   * 取不到密钥就不回；claim 已由 `handleMessage` 在异常时释放。
+   */
+  async function notifyMessageFailure(parsed: NormalizedChatMessage) {
+    const connection = await deps.store.getConnection(deps.platform);
+    if (!connection || connection.status === "disabled") return;
+    const creds = await deps.resolveSecret(connection);
+    if (!creds) return;
+    await deps.sendText(creds, parsed.platformUserId, INBOUND_FAILED_TEXT);
   }
 
   async function handleMessage(
@@ -1193,6 +1225,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
 
   return {
     handleMessage,
+    notifyMessageFailure,
     handleCardAction,
     cards: {
       buildApprovalCard,
