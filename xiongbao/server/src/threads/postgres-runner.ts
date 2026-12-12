@@ -35,6 +35,7 @@ import {
 } from "../approvals/continuation-target-local";
 import type { Database } from "../db/client";
 import {
+  tasks,
   threadRunEvents,
   threadRunLiveness,
   threadRuns,
@@ -729,6 +730,23 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     return super.run(asStoreOwner(request, currentTenant()));
   }
 
+  /** Whether a card is filed under `runRef` for `tenant`; a failed read answers yes (no extra charge). */
+  private async cardFiled(tenant: string, runRef: string): Promise<boolean> {
+    try {
+      const [row] = await runAsTenant(tenant, () =>
+        this.database
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(and(eq(tasks.tenantId, tenant), eq(tasks.runRef, runRef)))
+          .limit(1),
+      );
+      return row !== undefined;
+    } catch (error) {
+      console.error("task card lookup failed", error);
+      return true;
+    }
+  }
+
   override run(request: AgentRunnerRunRequest): Observable<BaseEvent> {
     if (request.input.runId.startsWith("ap-local-"))
       return new Observable((subscriber) =>
@@ -822,7 +840,18 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             : null;
         // A card already filed (and charged) is not asked about again: an entry's, a followed card,
         // or the card a queued external employee's run left open (`adoptRunnerCard`).
-        const ceiling = cardIsTaken || followed || adopted ? undefined : quota;
+        /*
+         * A card this turn carries on that is not there (never filed, or gone) is opened anew below, and a
+         * new card is a new task: the month is asked as for any other (审计 F04).
+         */
+        const adoptedFiled =
+          adopted && quota && !cardIsTaken && !followed
+            ? await this.cardFiled(tenant, adopted)
+            : true;
+        const ceiling =
+          cardIsTaken || followed || (adopted && adoptedFiled)
+            ? undefined
+            : quota;
         if (ceiling) await ceiling.assertCapacity(tenant, "tasksPerMonth");
         /*
          * A round of a card the person asked to follow that its coworker has not taken on yet (派出 ·

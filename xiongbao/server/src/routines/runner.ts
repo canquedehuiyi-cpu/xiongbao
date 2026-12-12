@@ -358,12 +358,12 @@ export function createRoutineRunner(options: {
             error.waiting,
           );
           /*
-           * The card goes to the review lane, which is where a person looks when work needs them.
+           * The card is closed here and nothing new is filed under the approval column: a headless
+           * suspension waits on a durable request id, and the run row carries the real waiting state.
            *
-           * Not `needs_action`, deliberately: that transition exists to hold a card against an approval
-           * row, and a headless suspension waits on a durable request id, not an approval. Filing one
-           * under the approval column would produce a card only a signature it does not have can move —
-           * and the run row already carries the real waiting state.
+           * A card the round already parked on an approval it opened stays in 需要操作 (`finished` keeps a
+           * card whose pending approval is still undecided), so the decision finds it and the carried-on
+           * turn finishes it (审计 F04). Otherwise it goes to the review lane.
            */
           if (carded && board) {
             await board

@@ -1952,6 +1952,75 @@ describe("an approval in a plain chat turn", () => {
   });
 });
 
+test("a carried-on turn whose card is gone is asked the month like any new card (审计 F04)", async () => {
+  const tenantId = await tenant("carry-missing");
+  const agentId = `agent-${suite}-carry-missing`;
+  const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+  const asked: string[] = [];
+  const counting = {
+    ...quota,
+    assertCapacity: async (
+      ...args: Parameters<typeof quota.assertCapacity>
+    ) => {
+      asked.push(args[1]);
+      return quota.assertCapacity(...args);
+    },
+  } as typeof quota;
+  const carry = (cardRef: string) =>
+    new Promise<string>((resolve, reject) => {
+      const runner = new PostgresAgentRunner(database, projector, counting);
+      const runId = `run-${suite}-${randomUUID().slice(0, 8)}`;
+      const agent = {
+        agentId,
+        messages: [],
+        abortRun: () => undefined,
+        runAgent: async (
+          _input: RunAgentInput,
+          handlers: { onEvent: (arg: { event: BaseEvent }) => void },
+        ) => {
+          for (const event of reply("接着做完了。"))
+            handlers.onEvent({ event });
+        },
+      } as unknown as AbstractAgent;
+      runAsTenant(tenantId, () =>
+        carryOnRunnerCard(cardRef, () =>
+          runner
+            .run({
+              threadId,
+              agent,
+              input: {
+                runId,
+                threadId,
+                state: {},
+                tools: [],
+                context: [],
+                forwardedProps: {},
+                messages: [
+                  { id: `msg-${randomUUID()}`, role: "user", content: "继续" },
+                ],
+              } as unknown as RunAgentInput,
+            })
+            .subscribe({ complete: () => resolve(runId), error: reject }),
+        ),
+      );
+    });
+  // The card it carries on is there: no second charge, and the month is not asked.
+  const existing = `run-${suite}-carry-existing`;
+  await projector.opened({
+    tenantId,
+    title: "已有的卡",
+    executorAgentId: agentId,
+    source: "chat",
+    channelRef: threadId,
+    runRef: existing,
+  });
+  await carry(existing);
+  expect(asked).toEqual([]);
+  // The card is gone (or never was): the turn files a new one, so the month is asked first.
+  await carry(`run-${suite}-carry-gone`);
+  expect(asked).toEqual(["tasksPerMonth"]);
+});
+
 /**
  * 失败交接（设计稿 2026-11-25-borrowed-improvements 5.4）：看板卡一轮在 `runEnded` 里按失败结束时，同一事务里
  * 写 `run_failed` 和一份 `failure_handoff`；被接替的一轮不写。下一轮开头取最近一份还没带过的，带过就不再给。

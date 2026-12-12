@@ -279,6 +279,17 @@ test("deny blocks the click and tells the conversation", async () => {
   expect(DECLINED_BY_PERSON).toContain("not a policy or a boundary");
 });
 
+test("a card key in the browser's request is not taken: the request is filed under its own run (审计 F04)", async () => {
+  clicks.length = 0;
+  const click = { ...snapshot(), cardRef: `${prefix}-someone-elses-card` };
+  const pending = await call(owner, `/computer/${botId}`, click);
+  expect(pending.status).toBe(202);
+  const { approvalId } = (await pending.json()) as { approvalId: string };
+  const saved = await asOwner(() => store.get(owner, approvalId));
+  expect(saved.action.continuation?.cardRef).toBeUndefined();
+  expect(saved.action.runId).toBe(click.runId);
+});
+
 test("always allow runs this one and saves a rule, so the next click in this place does not ask", async () => {
   clicks.length = 0;
   const pending = await call(owner, `/computer/${botId}`, snapshot());

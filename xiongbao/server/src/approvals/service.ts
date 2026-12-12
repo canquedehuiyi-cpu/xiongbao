@@ -542,6 +542,11 @@ export function createApprovalService(
         );
       const snapshot = parseApprovalContinuation(input);
       snapshot.initiator = PERSON_INITIATOR;
+      /*
+       * The card a request carries on is the server's to know (`approvalAction` reads the asking turn's),
+       * never the browser's: a key named here would hang the resume on any card and skip its charge.
+       */
+      delete snapshot.cardRef;
       if (!snapshot.toolName.startsWith("computer_"))
         throw new ApprovalRefusedError(
           "That tool cannot be called through this computer request.",

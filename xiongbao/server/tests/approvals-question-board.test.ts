@@ -4,6 +4,8 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import {
   createApprovalQuestions,
+  personQuestionSchema,
+  questionCardRef,
   withQuestionParking,
 } from "../src/approvals/questions";
 import { createApprovalRoutes } from "../src/approvals/routes";
@@ -263,4 +265,81 @@ test("another tenant's answer is a 404 and the owner's card is unchanged", async
   // The question is still the owner's to answer.
   expect((await ownerSide.answer(key, "main")).status).toBe(200);
   expect((await ownerCard(taskId))?.status).toBe("running");
+});
+
+test("a carried-on turn's question names the card it parked, so the answer closes that card (审计 F04)", async () => {
+  // A turn carried on after an approval works on the first turn's card: the card is keyed by the first
+  // run, the question by the run that asked.
+  const cardRef = `run-chain-card-${suite}`;
+  const askedBy = `run-chain-asker-${suite}`;
+  const taskId = await board.opened({
+    tenantId: owner,
+    title: "链式续跑里提问",
+    executorAgentId: `agent-${suite}`,
+    source: "chat",
+    runRef: cardRef,
+  });
+  const key = `question-chain-${suite}`;
+  questionKeys.push(key);
+  await runAsTenant(
+    owner,
+    async () =>
+      await database.insert(workItems).values({
+        kind: "person.question",
+        key,
+        payload: {
+          actorId: owner,
+          botId: `bot-${suite}`,
+          threadId: `thread-chain-${suite}`,
+          runId: askedBy,
+          question: "链式：发给谁？",
+          mode: "completed_question",
+        },
+      }),
+  );
+  await board.finished({ tenantId: owner, runRef: cardRef, runId: askedBy });
+  expect((await ownerCard(taskId))?.status).toBe("needs_action");
+
+  expect((await ownerSide.answer(key, "发给张三")).status).toBe(200);
+  expect((await ownerCard(taskId))?.status).toBe("running");
+
+  // The queued answer carries the card it is for: the sweep closes that card, not the asking run's.
+  const [queued] = await runAsTenant(
+    owner,
+    async () =>
+      await database
+        .select({ payload: workItems.payload })
+        .from(workItems)
+        .where(
+          and(eq(workItems.kind, "person.response"), eq(workItems.key, key)),
+        ),
+  );
+  const question = personQuestionSchema.parse(
+    (queued?.payload as { question?: unknown } | undefined)?.question,
+  );
+  expect(questionCardRef(question)).toBe(cardRef);
+  await board.finished({
+    tenantId: owner,
+    runRef: questionCardRef(question),
+    onlyUnsettled: true,
+  });
+  expect((await ownerCard(taskId))?.status).toBe("awaiting_review");
+});
+
+test("a question asked on its own card keeps naming its own run", async () => {
+  const { runRef, key } = await askingRun("own-card");
+  await board.finished({ tenantId: owner, runRef });
+  const [row] = await runAsTenant(
+    owner,
+    async () =>
+      await database
+        .select({ payload: workItems.payload })
+        .from(workItems)
+        .where(
+          and(eq(workItems.kind, "person.question"), eq(workItems.key, key)),
+        ),
+  );
+  const question = personQuestionSchema.parse(row?.payload);
+  expect(question.cardRef).toBeUndefined();
+  expect(questionCardRef(question)).toBe(runRef);
 });

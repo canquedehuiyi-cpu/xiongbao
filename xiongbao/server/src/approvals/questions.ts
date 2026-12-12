@@ -18,6 +18,11 @@ const questionSchema = z.object({
   /** The separate decisions inside the question, each answered on its own. */
   parts: z.array(questionPartSchema).max(6).optional(),
   mode: z.literal("completed_question"),
+  /**
+   * The key of the card the question parked, written when that is not `runId`: a turn carried on after
+   * an approval works on the first turn's card (审计 F04). Server-written by `parkRun`, never asked for.
+   */
+  cardRef: z.string().min(1).optional(),
   sourceBotId: z.string().min(1).optional(),
   channelId: z.string().min(1).optional(),
   /**
@@ -37,6 +42,9 @@ const questionSchema = z.object({
 });
 export const personQuestionSchema = questionSchema;
 export type PersonQuestion = z.infer<typeof questionSchema>;
+/** The key of the board card a question waits on. */
+export const questionCardRef = (question: PersonQuestion) =>
+  question.cardRef ?? question.runId;
 export const questionConversationBot = (question: PersonQuestion) =>
   question.sourceBotId ?? question.botId;
 /**
@@ -133,7 +141,11 @@ export function createApprovalQuestions(
         input.tenantId,
         async () =>
           await database
-            .select({ tenantId: workItems.tenantId, key: workItems.key })
+            .select({
+              tenantId: workItems.tenantId,
+              key: workItems.key,
+              askedBy: sql<string>`${workItems.payload}->>'runId'`,
+            })
             .from(workItems)
             .where(
               and(
@@ -149,6 +161,25 @@ export function createApprovalQuestions(
             .limit(1),
       );
       if (!open) return false;
+      // A carried-on turn's question names the card it waits on, so the answer's turn closes that card.
+      if (open.askedBy !== input.runRef)
+        await runAsTenant(
+          open.tenantId,
+          async () =>
+            await database
+              .update(workItems)
+              .set({
+                payload: sql`${workItems.payload} || jsonb_build_object('cardRef', ${input.runRef}::text)`,
+                updatedAt: sql`now()`,
+              })
+              .where(
+                and(
+                  eq(workItems.kind, "person.question"),
+                  eq(workItems.tenantId, open.tenantId),
+                  eq(workItems.key, open.key),
+                ),
+              ),
+        );
       await board.needsAction({
         tenantId: open.tenantId,
         runRef: input.runRef,
