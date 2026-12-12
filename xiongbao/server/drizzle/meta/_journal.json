@@ -64,6 +64,13 @@
       "when": 1797025200000,
       "tag": "0008_chat_apps_im_vias",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797032400000,
+      "tag": "0009_replica_proxy_rate_limit",
+      "breakpoints": true
     }
   ]
 }

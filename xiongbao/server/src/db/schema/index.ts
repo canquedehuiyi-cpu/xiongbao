@@ -2,6 +2,7 @@
 
 export * from "./acp-turns";
 export * from "./admin";
+export * from "./agent-model-rate-windows";
 export * from "./agent-security-settings";
 export * from "./app-access-requests";
 export * from "./approval-conversation-grants";

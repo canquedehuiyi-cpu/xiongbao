@@ -1218,8 +1218,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             if (transient(event)) return;
             events.push(event);
             writer.push(event);
-            if (!writer.started || writer.pending >= FLUSH_EVERY_EVENTS)
-              writer.flushSoon();
+            writer.ensureLiveness();
+            if (writer.pending >= FLUSH_EVERY_EVENTS) writer.flushSoon();
           },
           complete: () => {
             /*

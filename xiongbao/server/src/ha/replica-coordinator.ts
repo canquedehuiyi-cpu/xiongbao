@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import postgres from "postgres";
 import type { Database } from "../db/client";
-import { modelTokenCalls } from "../db/schema";
+import { agentModelRateWindows } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 
 /**
@@ -11,7 +11,8 @@ import { runAsTenant } from "../tenant/context";
  * 复用现有 PostgreSQL `LISTEN/NOTIFY` 机制（零 Redis 外部依赖），在多副本部署下同步原本仅存在于单进程内存中的控制信号：
  * 1. `xiongbao_run_stop`：当「停止」请求落到未持有该轮次的副本时，通过 NOTIFY 广播给持有轮次的副本立即中止；
  * 2. `xiongbao_proxy_revoke`：外部编码代理（Codex / Claude Code）的模型代理短令牌吊销实时广播到全部副本；
- * 3. `createPostgresProxyRateLimiter`：基于现有 `model_token_calls` 的 `(tenant_id, started_at DESC)` 索引实现跨副本每分钟调用频控。
+ * 3. `createPostgresProxyRateLimiter`：基于 `agent_model_rate_windows`（迁移 0009）的单条原子 UPSERT
+ *    实现准入前跨副本每分钟配额预留，彻底消除并发流式请求的竞争窗口。
  *
  * 与 `computer/policy-listener.ts` 一致，监听器独占一条 `max: 1` 连接并在服务关闭时随 `startup.acquire` 释放。
  */
@@ -256,8 +257,10 @@ export async function startReplicaCoordinator(
 }
 
 /**
- * 基于 `model_token_calls`（`model_token_calls_time_idx` 索引 + 租户 RLS）的跨副本每分钟频控检查。
- * 返回需等待的秒数（`0` 表示放行）。若数据库查询暂不可用则降级为放行，交由本副本内存滑动窗兜底。
+ * 基于 `agent_model_rate_windows`（迁移 0009 + 租户 RLS）的跨副本原子准入前每分钟频控：
+ * 通过单条 `INSERT ... ON CONFLICT DO UPDATE ... WHERE call_count < limit RETURNING call_count`
+ * 在转发上游模型前原子预留额度，彻底消除多副本并发流式请求的竞争窗口。
+ * 返回需等待的秒数（`0` 表示已成功预留并放行）；若数据库暂不可用则降级为放行并由本副本内存滑动窗兜底。
  */
 export function createPostgresProxyRateLimiter(database: Database) {
   return async (
@@ -265,35 +268,62 @@ export function createPostgresProxyRateLimiter(database: Database) {
     perMinute: number,
     nowMs: number,
   ): Promise<number> => {
-    const windowStart = new Date(nowMs - 60_000);
+    const windowMinute = Math.max(0, Math.floor(nowMs / 60_000));
+    const retryAfter = Math.max(
+      1,
+      Math.ceil(((windowMinute + 1) * 60_000 - nowMs) / 1000),
+    );
+    const limit = Math.floor(perMinute);
+    if (!Number.isFinite(limit) || limit <= 0) return retryAfter;
+    const agentId = claims.agentId.trim();
+    if (!agentId) return 0;
+
     try {
-      const [row] = await runAsTenant(claims.tenantId, () =>
-        database
-          .select({
-            count: sql<number>`count(*)::int`,
-            oldest: sql<
-              Date | string | null
-            >`min(${modelTokenCalls.startedAt})`,
+      const reserved = await runAsTenant(claims.tenantId, async () => {
+        const rows = await database
+          .insert(agentModelRateWindows)
+          .values({
+            tenantId: claims.tenantId,
+            agentId,
+            windowMinute,
+            callCount: 1,
+            updatedAt: new Date(nowMs),
           })
-          .from(modelTokenCalls)
-          .where(
-            and(
-              eq(modelTokenCalls.tenantId, claims.tenantId),
-              eq(modelTokenCalls.agentId, claims.agentId),
-              gte(modelTokenCalls.startedAt, windowStart),
-            ),
-          ),
-      );
-      const count = Number(row?.count ?? 0);
-      if (count < perMinute) return 0;
-      const oldestMs =
-        row?.oldest instanceof Date
-          ? row.oldest.getTime()
-          : typeof row?.oldest === "string"
-            ? Date.parse(row.oldest)
-            : Number.NaN;
-      if (!Number.isFinite(oldestMs)) return 1;
-      return Math.max(1, Math.ceil((60_000 - (nowMs - oldestMs)) / 1000));
+          .onConflictDoUpdate({
+            target: [
+              agentModelRateWindows.tenantId,
+              agentModelRateWindows.agentId,
+              agentModelRateWindows.windowMinute,
+            ],
+            set: {
+              callCount: sql`${agentModelRateWindows.callCount} + 1`,
+              updatedAt: new Date(nowMs),
+            },
+            setWhere: lt(agentModelRateWindows.callCount, limit),
+          })
+          .returning({ callCount: agentModelRateWindows.callCount });
+
+        const admitted = rows[0];
+        if (!admitted) return false;
+
+        // 每个新分钟桶首次放行时顺手清理 2 分钟前的过期窗口行，保持表体积有界。
+        if (admitted.callCount === 1 && windowMinute >= 2) {
+          try {
+            await database
+              .delete(agentModelRateWindows)
+              .where(
+                and(
+                  eq(agentModelRateWindows.tenantId, claims.tenantId),
+                  lt(agentModelRateWindows.windowMinute, windowMinute - 2),
+                ),
+              );
+          } catch {
+            // 清理失败不影响本次已成功预留的准入结果。
+          }
+        }
+        return true;
+      });
+      return reserved ? 0 : retryAfter;
     } catch (error) {
       console.warn(
         JSON.stringify({

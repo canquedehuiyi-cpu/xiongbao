@@ -13,7 +13,7 @@
 | 交付循环催办与提醒防重 | `for update skip locked` 原子认领 + 跨副本 `isRunning` / `onlyOnIdleThread` 守卫，避免两个副本同时向同一任务卡派发催办轮次 | `xiongbao/server/src/tasks/delivery-checker.ts` |
 | 安全边界策略实时同步 | 管理员修改安全边界后通过 `pg_notify('xiongbao_action_policy', '')` 推送至全部副本并重连自动回读 | `xiongbao/server/src/computer/policy-listener.ts` |
 | 频道动态、审批恢复与工作队列 | `pg_notify('xiongbao_channel_activity', ...)` 与 `pg_notify('xiongbao_work_offered', ...)` | `xiongbao/server/src/channels/events.ts`、`work/queue.ts` |
-| 外部编码代理模型网关（Codex / Claude Code） | 短令牌吊销经 `pg_notify('xiongbao_proxy_revoke', ...)` 实时同步至全部副本；每分钟调用频控通过 `model_token_calls` 索引实现跨副本共享窗口 | `xiongbao/server/src/agents/model-proxy/token.ts`、`proxy.ts`、`ha/replica-coordinator.ts` |
+| 外部编码代理模型网关（Codex / Claude Code） | 短令牌吊销经 `pg_notify('xiongbao_proxy_revoke', ...)` 实时同步至全部副本；每分钟调用频控通过 `agent_model_rate_windows`（迁移 0009）单条原子 UPSERT 在准入前预留跨副本配额 | `xiongbao/server/src/agents/model-proxy/token.ts`、`proxy.ts`、`ha/replica-coordinator.ts` |
 | 宕机中断恢复 | 任意存活副本周期扫描过期心跳轮次并原子切换为 `interrupted`，不会重复执行副作用工具调用 | `xiongbao/server/src/recovery/interrupted-runs.ts` |
 
 ## 2. 推荐 Helm 生产 HA 配置示例
