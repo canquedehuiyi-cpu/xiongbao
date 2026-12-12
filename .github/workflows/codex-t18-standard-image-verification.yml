@@ -1,0 +1,94 @@
+name: T-18 镜像体积和外置数据库启动复验
+
+on:
+  push:
+    branches:
+      - codex/t18-standard-image-verification-20261212
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Compare full and standard images, and check the documented startup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: xiongbao
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: de26ff7ea6b189419541586e2090378337083588
+          persist-credentials: false
+      - name: Measure both production image flavors built from the same source
+        run: |
+          test "$(git rev-parse HEAD)" = "de26ff7ea6b189419541586e2090378337083588"
+          for flavor in standard full; do
+            docker build --progress plain -f Dockerfile \
+              --build-arg "XIONGBAO_IMAGE_FLAVOR=$flavor" \
+              -t "xiongbao:t18-audit-$flavor" .
+            echo "AUDIT_IMAGE_BYTES $flavor $(docker image inspect -f '{{.Size}}' "xiongbao:t18-audit-$flavor")"
+          done
+      - name: Boot the standard variant with an isolated external PostgreSQL
+        run: |
+          image=xiongbao:t18-audit-standard
+          pg_image=pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+          network=xb-t18-audit
+          pg=xb-t18-audit-pg
+          documented=xb-t18-audit-document
+          control=xb-t18-audit-control
+          cleanup() {
+            docker rm -f "$documented" "$control" "$pg" >/dev/null 2>&1 || true
+            docker network rm "$network" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create "$network" >/dev/null
+          docker run -d --name "$pg" --network "$network" \
+            -e POSTGRES_USER=xiongbao -e POSTGRES_PASSWORD=ci-owner \
+            -e POSTGRES_DB=xiongbao "$pg_image" >/dev/null
+          for try in $(seq 1 40); do
+            if docker exec "$pg" pg_isready -U xiongbao -d xiongbao >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -U xiongbao -d xiongbao
+          docker run --rm --network "$network" --workdir /app/server \
+            --entrypoint /usr/local/bin/bun \
+            -e "DATABASE_URL=postgres://xiongbao:ci-owner@$pg:5432/xiongbao" \
+            "$image" scripts/migrate.ts
+          docker exec "$pg" psql -U xiongbao -d xiongbao -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE xiongbao_app WITH PASSWORD 'ci-app'; ALTER ROLE xiongbao_role_writer WITH PASSWORD 'ci-writer';"
+          runtime_url="postgres://xiongbao_app:ci-app@$pg:5432/xiongbao"
+          writer_url="postgres://xiongbao_role_writer:ci-writer@$pg:5432/xiongbao"
+          key="$(openssl rand -base64 32)"
+          common=(
+            --network "$network" -p 127.0.0.1:3772:3001
+            -e "DATABASE_URL=$runtime_url" -e "KEY_ENCRYPTION_KEY=$key"
+            -e XIONGBAO_PUBLIC_URL=http://127.0.0.1:3772
+            -e EMBEDDED_COMPUTER=off -e DO_NOT_TRACK=1
+          )
+          wait_health() {
+            for try in $(seq 1 60); do
+              if curl -fsS --max-time 2 http://127.0.0.1:3772/health >/dev/null 2>&1; then return 0; fi
+              if [ "$(docker inspect -f '{{.State.Running}}' "$1")" != true ]; then return 1; fi
+              sleep 1
+            done
+            return 1
+          }
+          docker run -d --name "$documented" "$common[@]" "$image" >/dev/null
+          documented_ok=false
+          if wait_health "$documented"; then documented_ok=true; fi
+          echo "AUDIT_DOCUMENTED_STARTUP_HEALTHY=$documented_ok"
+          docker logs "$documented" 2>&1 | grep -F 'ROLE_WRITER_DATABASE_URL is required' || true
+          docker rm -f "$documented" >/dev/null
+          docker run -d --name "$control" "$common[@]" \
+            -e "ROLE_WRITER_DATABASE_URL=$writer_url" "$image" >/dev/null
+          if wait_health "$control"; then
+            echo 'AUDIT_CONTROL_STARTUP_HEALTHY=true'
+          else
+            echo 'AUDIT_CONTROL_STARTUP_HEALTHY=false'
+            docker logs "$control" --tail 30 2>&1
+            exit 1
+          fi
+          test "$documented_ok" = true
