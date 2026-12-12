@@ -57,6 +57,32 @@ function skipBackticks(command: string, open: number): number {
   return Math.min(at + 1, command.length);
 }
 
+/** 从 `${` 的 `$` 起找配对的 `}`（跳过引号、转义、命令替换和套着的 `${…}`），返回它后面的位置；没配对就到结尾。 */
+function skipBraces(command: string, open: number): number {
+  let depth = 1;
+  for (let at = open + 2; at < command.length; at++) {
+    const char = command[at];
+    const two = command.slice(at, at + 2);
+    if (char === "\\") at++;
+    else if (char === "'") {
+      const close = command.indexOf("'", at + 1);
+      if (close < 0) return command.length;
+      at = close;
+    } else if (char === '"') {
+      let end = at + 1;
+      while (end < command.length && command[end] !== '"')
+        end += command[end] === "\\" ? 2 : 1;
+      at = end;
+    } else if (two === "$(") at = skipParens(command, at + 2) - 1;
+    else if (char === "`") at = skipBackticks(command, at) - 1;
+    else if (two === "${") {
+      depth++;
+      at++;
+    } else if (char === "}" && --depth === 0) return at + 1;
+  }
+  return command.length;
+}
+
 /**
  * 从 `$(` 后面起找配对的 `)`，返回它后面的位置；没配对就到结尾。里面 case 的模式（`x)`、`(x|y)`）的括号不算
  * （Codex 复审 #120）：只认命令位置上的 `case 字 in`，认不出就照括号数，最多早停，早停只会多看。
@@ -208,6 +234,11 @@ function tokenize(command: string): Token[] {
           text += command.slice(at2, close);
           computed = true;
           at2 = close;
+        } else if (command.slice(at2, at2 + 2) === "${") {
+          const close = skipBraces(command, at2);
+          text += command.slice(at2, close);
+          computed = true;
+          at2 = close;
         } else if (command[at2] === "`") {
           // 旧式命令替换整段跳过：里面的引号不是外层的（Codex 复审 #120）。
           const close = skipBackticks(command, at2);
@@ -229,6 +260,11 @@ function tokenize(command: string): Token[] {
       at = close;
     } else if (char === "`") {
       const close = skipBackticks(command, at);
+      add(command.slice(at, close), { computed: true });
+      at = close;
+    } else if (two === "${") {
+      // 参数展开整段是一个字：`${v:-a; eval x}` 里的 `;` 不是命令分隔（Codex 复审 #120）。
+      const close = skipBraces(command, at);
       add(command.slice(at, close), { computed: true });
       at = close;
     } else if (char === "$") {
@@ -900,7 +936,20 @@ function scan(
       continue;
     }
     // `command -v eval`、`command -V source` 只是查命令在哪，不执行（Codex 复审 #120）。
-    if (name === "command" && /^-\w*[vV]/.test(args[0]?.text ?? "")) {
+    // 选项可以分开写（`command -p -v eval`）：看完所有选项再定。
+    if (
+      name === "command" &&
+      args
+        .slice(
+          0,
+          ((index) => (index < 0 ? args.length : index))(
+            args.findIndex(
+              (arg) => arg.text === "--" || !arg.text.startsWith("-"),
+            ),
+          ),
+        )
+        .some((arg) => /^-\w*[vV]/.test(arg.text))
+    ) {
       at = next;
       atCommand = false;
       continue;

@@ -1707,3 +1707,33 @@ test("mapfile option values and coprocesses", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十三轮）：`${…}` 整段是一个字；`command -p -v` 分开写的查询选项也认。
+ */
+test("parameter expansions stay one word and split command query options", () => {
+  for (const earlier of [
+    "echo $" + "{value:-a; eval x}",
+    'echo "$' + '{v:-"; eval x"}"',
+    "command -p -v eval",
+    "command -p -V source",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("bun test", 0)],
+      ),
+    ).toEqual([]);
+  for (const earlier of [
+    "echo $" + "{v}; eval x",
+    "echo $" + "{v:-$(echo })}; eval x",
+    "command -p eval x",
+    "command -- -v eval",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});
