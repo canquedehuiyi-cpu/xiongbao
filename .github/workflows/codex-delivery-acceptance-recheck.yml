@@ -1,0 +1,191 @@
+name: 主干交付与草稿线上复验
+
+on:
+  push:
+    branches:
+      - codex/delivery-acceptance-recheck-20261213
+
+permissions:
+  contents: read
+
+env:
+  TENANT_PACKAGE_DIR: ../examples/xiongbao
+  NODE_OPTIONS: --max-old-space-size=4096
+
+jobs:
+  regressions:
+    name: Synthetic regression / ${{ matrix.case }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [draft-storage, two-summaries]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 44bd8a2c98f1f0e93d0615729d636f9ac9c7fe12
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Install the locked dependencies
+        working-directory: xiongbao
+        run: bun install --frozen-lockfile
+      - name: Preserve draft when a later browser storage write fails
+        if: matrix.case == 'draft-storage'
+        working-directory: xiongbao
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = 44bd8a2c98f1f0e93d0615729d636f9ac9c7fe12
+          bun run generate:app-config
+          cat > app/src/components/channels/composer/audit-storage-quota.test.ts <<'AUDIT_TS'
+          import { expect, test } from "bun:test";
+          import { text } from "prompt-area/helpers";
+          import { clearStashedDraft, readStashedDraft, stashDraft } from "./draft";
+          
+          test("restores the newest draft when a later sessionStorage write fails", () => {
+            const key = "xiongbao:composer:draft:synthetic-audit-draft";
+            const id = "synthetic-audit-draft";
+            const descriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+            const records = new Map<string, string>();
+            let quotaReached = false;
+            Object.defineProperty(globalThis, "sessionStorage", {
+              configurable: true,
+              value: {
+                getItem: (key: string) => records.get(key) ?? null,
+                setItem: (key: string, value: string) => {
+                  if (quotaReached) throw new Error("synthetic browser quota");
+                  records.set(key, value);
+                },
+                removeItem: (key: string) => records.delete(key),
+              },
+            });
+            try {
+              const saved = [text("draft saved before navigation")];
+              const latest = [text("draft edited after returning")];
+              stashDraft(id, { segments: saved, attachments: [] });
+              expect(records.has(key)).toBe(true);
+              expect(readStashedDraft(id)?.segments).toEqual(saved);
+              quotaReached = true;
+              stashDraft(id, { segments: latest, attachments: [] });
+              expect(readStashedDraft(id)?.segments).toEqual(latest);
+            } finally {
+              clearStashedDraft(id);
+              if (descriptor) Object.defineProperty(globalThis, "sessionStorage", descriptor);
+              else Reflect.deleteProperty(globalThis, "sessionStorage");
+            }
+          });
+          AUDIT_TS
+          bun test app/src/components/channels/composer/audit-storage-quota.test.ts
+      - name: Independently verify two requested summary tables
+        if: matrix.case == 'two-summaries'
+        working-directory: xiongbao
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = 44bd8a2c98f1f0e93d0615729d636f9ac9c7fe12
+          cat > server/tests/audit-two-summaries.test.ts <<'AUDIT_TS'
+          import { expect, test } from "bun:test";
+          import { recomputeNotDeclared } from "../src/tasks/evidence-gate";
+          
+          test("requires verification for both explicitly requested summary files", () => {
+            const items = [
+              {
+                kind: "workspace_file" as const,
+                ref: "reports/地区汇总.csv",
+                recompute: { source: "input/明细.csv", group_by: ["地区"], sum: ["金额"] },
+              },
+              { kind: "workspace_file" as const, ref: "reports/月度汇总.csv" },
+            ];
+            const required = ["必需：按明细重算地区汇总.csv 和月度汇总.csv 两张表的合计"];
+            expect(recomputeNotDeclared(required, items)?.paths).toContain(
+              "reports/月度汇总.csv",
+            );
+          });
+          AUDIT_TS
+          bun test server/tests/audit-two-summaries.test.ts
+
+  bundle:
+    name: Build and measure PR 122's fixed candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 44bd8a2c98f1f0e93d0615729d636f9ac9c7fe12
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2924939c8e9611e505618b9ed596b65da4487eb5
+          path: after
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Build both revisions with identical options
+        run: |
+          for sample in before after; do
+            (
+              cd "$sample/xiongbao"
+              git rev-parse HEAD
+              bun install --frozen-lockfile
+              cd app
+              bun run prebuild
+              bun --bun vite build --manifest > "$RUNNER_TEMP/antigravity-vite-$sample.log"
+              tail -n 5 "$RUNNER_TEMP/antigravity-vite-$sample.log"
+            )
+          done
+      - name: Measure entry file and static imports
+        run: |
+          node --input-type=module <<'NODE' | tee -a "$GITHUB_STEP_SUMMARY"
+          import { readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { gzipSync } from 'node:zlib';
+
+          function measure(sample) {
+            const dist = join(sample, 'xiongbao', 'app', 'dist');
+            const manifest = JSON.parse(readFileSync(join(dist, '.vite', 'manifest.json'), 'utf8'));
+            const index = Object.keys(manifest).find((key) => key === 'index.html' && manifest[key].isEntry);
+            const root = index ?? Object.keys(manifest).find((key) => manifest[key].isEntry);
+            if (!root || !/\.[mc]?js$/.test(manifest[root].file)) throw new Error('Missing JavaScript entry');
+            const visited = new Set();
+            const initialFiles = new Set();
+            function visit(key) {
+              if (visited.has(key)) return;
+              visited.add(key);
+              const item = manifest[key];
+              if (!item) throw new Error('Missing manifest import ' + key);
+              if (/\.[mc]?js$/.test(item.file)) initialFiles.add(item.file);
+              for (const dependency of item.imports ?? []) visit(dependency);
+            }
+            visit(root);
+            function stats(fileNames) {
+              const buffers = [...fileNames].map((file) => readFileSync(join(dist, file)));
+              return {
+                bytes: buffers.reduce((n, data) => n + data.byteLength, 0),
+                gzip: buffers.reduce((n, data) => n + gzipSync(data, { level: 9 }).byteLength, 0),
+                count: buffers.length,
+              };
+            }
+            return { entry: stats([manifest[root].file]), staticGraph: stats(initialFiles) };
+          }
+          const before = measure('before');
+          const after = measure('after');
+          const delta = (a, b) => ((1 - b / a) * 100).toFixed(2) + '% smaller';
+          console.log('Revision metric | f750c10 bytes | 75255c8 bytes | Reduction');
+          console.log('--- | ---: | ---: | ---:');
+          for (const [group, stat, name] of [
+            ['entry', 'bytes', 'Entry JavaScript'],
+            ['entry', 'gzip', 'Entry JavaScript gzip'],
+            ['staticGraph', 'bytes', 'Entry and static JavaScript'],
+            ['staticGraph', 'gzip', 'Entry and static JavaScript gzip'],
+          ]) {
+            const a = before[group][stat], b = after[group][stat];
+            console.log([name, a, b, delta(a, b)].join(' | '));
+          }
+          console.log('\nMeasured static files ' + before.staticGraph.count + ' -> ' + after.staticGraph.count + '.');
+          console.log('F10_BUNDLE ' + JSON.stringify({ before, after }));
+          if (after.entry.bytes >= before.entry.bytes) process.exitCode = 1;
+          NODE
+
