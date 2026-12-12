@@ -3505,6 +3505,66 @@ const leftFile = (path: string) => ({
   change: "new" as const,
 });
 
+/*
+ * 审计 F05（审查后）：群聊「本轮产物」的文件要带上这一轮留下的那一版（`sha256`），群里的「下载」才能
+ * 指明版本；之后同名文件被换掉时，下载路由如实说「后来改过」，不悄悄给新的一版。运行中记下、存进回复行、
+ * 读回来，都不能把它丢了；不是 64 位十六进制的值不带。
+ */
+describe("a group turn's files keep the version the turn left", () => {
+  test("the stored row carries each file's sha256, read back for every member", async () => {
+    const owner = await person();
+    const teammate = await person();
+    const ada = await as(owner, () => bot(owner, "Ada"));
+    const grace = await as(owner, () => bot(owner, "Grace"));
+    const version = "b".repeat(64);
+    const { conversations } = service({
+      replies: {
+        [ada]: (input) => {
+          input.onCustom?.({
+            name: TURN_ARTIFACTS_EVENT,
+            value: {
+              botId: ada,
+              seat: "person:private",
+              files: [
+                { ...leftFile("交付核验.csv"), sha256: version },
+                { ...leftFile("forged.csv"), sha256: "not-a-version" },
+              ],
+              scanned: 2,
+              scanTruncated: false,
+              omitted: 0,
+            },
+          });
+          return "存好了";
+        },
+      },
+    });
+    const channel = await as(owner, () =>
+      conversations.create(owner.id, { agentIds: [ada, grace] }),
+    );
+    await as(owner, async () => {
+      await conversations.addMember(owner.id, channel.id, {
+        email: await emailOf(teammate),
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-versioned-files`,
+        text: "存一份核验表",
+        agentId: ada,
+      });
+      await drain(conversations);
+    });
+    for (const reader of [owner, teammate]) {
+      const seen = await as(reader, () =>
+        conversations.list(reader.id, channel.id),
+      );
+      const files = seen.messages.at(-1)?.turnArtifacts?.[0]?.value.files;
+      expect(files?.map((file) => [file.path, file.sha256])).toEqual([
+        ["交付核验.csv", version],
+        ["forged.csv", undefined],
+      ]);
+    }
+  });
+});
+
 describe("a group turn that ends in an error still shows the files it left", () => {
   test("the row is failed and carries the files, under the run the download is asked by, for every member", async () => {
     const owner = await person();
@@ -3838,7 +3898,11 @@ describe("a failed turn with no message still holds its files for the owner", ()
  */
 describe("a group turn carried on after an approval, with nothing said", () => {
   /** Run in the owner's frame (`as`), as every case here is. */
-  async function waitingGroup(owner: AgentActor, label: string) {
+  async function waitingGroup(
+    owner: AgentActor,
+    label: string,
+    board?: Parameters<typeof service>[0]["board"],
+  ) {
     const ada = await bot(owner, "Ada");
     const grace = await bot(owner, "Grace");
     const said: string[] = [];
@@ -3860,6 +3924,7 @@ describe("a group turn carried on after an approval, with nothing said", () => {
       announce: async (event) => {
         announced.push(event);
       },
+      ...(board ? { board } : {}),
     });
     const channel = await conversations.create(owner.id, {
       agentIds: [ada, grace],
@@ -3905,6 +3970,47 @@ describe("a group turn carried on after an approval, with nothing said", () => {
         lastMessage: null,
       });
       expect(announced[0]?.memberIds).toContain(owner.id);
+    });
+  });
+
+  test("declined: the card the decision ended stays ended when the carried-on turn answers", async () => {
+    const owner = await person();
+    const board = createTaskProjector(database);
+    await as(owner, async () => {
+      const { grace, channel, conversations, approvalId } = await waitingGroup(
+        owner,
+        "declined-card",
+        board,
+      );
+      const graceCard = async () =>
+        (
+          await runAsTenant(owner.id, () =>
+            database
+              .select({ status: tasks.status, runRef: tasks.runRef })
+              .from(tasks)
+              .where(
+                and(
+                  eq(tasks.channelRef, channel.id),
+                  eq(tasks.executorAgentId, grace),
+                ),
+              ),
+          )
+        )[0];
+      const card = await graceCard();
+      if (!card?.runRef) throw new Error("Grace's turn opened no card");
+      // 审批开出时卡停在需要操作（`approvals/store.ts` open），人点了拒绝（decide → resumed）。
+      await board.needsAction({
+        tenantId: owner.id,
+        runRef: card.runRef,
+        approvalId,
+      });
+      await board.resumed({ tenantId: owner.id, approvalId, failed: true });
+      expect((await graceCard())?.status).toBe("failed");
+
+      await conversations.continueWaiting(approvalId, async () => ({
+        replyText: "好的，那就不做了。",
+      }));
+      expect((await graceCard())?.status).toBe("failed");
     });
   });
 

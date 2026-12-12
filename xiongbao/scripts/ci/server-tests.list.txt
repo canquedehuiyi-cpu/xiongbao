@@ -293,6 +293,7 @@ tests/computer-action-unfinished.test.ts
 tests/computer-client.test.ts
 tests/computer-culler.integration.test.ts
 tests/computer-download-routes.test.ts
+tests/computer-download-version.test.ts
 tests/computer-exec-timeout.test.ts
 tests/computer-fleet-route.test.ts
 tests/computer-gateway-turn.test.ts
@@ -480,6 +481,7 @@ tests/group-conversations.integration.test.ts
 tests/group-conversations.test.ts
 tests/group-delegation-freed.integration.test.ts
 tests/guards.test.ts
+tests/ha-turn-snapshot-order.integration.test.ts
 tests/handoff-availability-prompt.test.ts
 tests/handoff-caps-defaults.test.ts
 tests/handoff-child-card.test.ts
@@ -519,6 +521,7 @@ tests/identity-routes.test.ts
 tests/identity-schema.integration.test.ts
 tests/identity-slack-redeem.test.ts
 tests/identity-store.integration.test.ts
+tests/im-ack-first.test.ts
 tests/interrupted-run-messages.test.ts
 tests/isolated-bots.integration.test.ts
 tests/jsonb-encoding.integration.test.ts
@@ -817,6 +820,7 @@ tests/sandboxed-publication.integration.test.ts
 tests/sandboxed-routes.test.ts
 tests/sandboxed-save-fields.test.ts
 tests/schema.test.ts
+tests/security-headers.test.ts
 tests/self-host-banner.test.ts
 tests/self-skill-fingerprint.integration.test.ts
 tests/self-skill-injection.test.ts

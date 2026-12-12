@@ -62,7 +62,12 @@ export function startedChannelFor(id: string): string | null {
  * gone by the time a start fails behind its placeholder, so the words and the reason are kept here
  * for the next home page to take, once.
  */
-export type FailedStart = { text: string; error: string };
+export type FailedStart = {
+  text: string;
+  error: string;
+  /** 随这条消息选的文件，还没上传（或者没传上去）：和字一起回到首页的输入框，不丢（审计 F10）。 */
+  files?: readonly File[];
+};
 
 let failedStart: FailedStart | null = null;
 

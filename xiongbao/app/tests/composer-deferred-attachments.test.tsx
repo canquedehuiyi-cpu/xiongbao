@@ -321,3 +321,26 @@ test("a disabled new conversation still takes no files", async () => {
   const alert = container.querySelector('[role="alert"]');
   expect(alert?.textContent).toContain("已经不能再发消息了");
 });
+
+test("files handed back when it mounts (a start that failed) are on the strip and go with the next send", async () => {
+  const drafts: ComposerDraft[] = [];
+  const back = png("back.png");
+  const { container, findByLabelText } = render(
+    <Composer
+      compact
+      deferUploads
+      initialFiles={[back]}
+      onSubmit={(draft) => {
+        drafts.push(draft);
+      }}
+    />,
+  );
+
+  expect(await findByLabelText("移除 back.png")).toBeTruthy();
+  expect(sendButton(container).disabled).toBe(false);
+  fireEvent.click(sendButton(container));
+
+  await waitFor(() => expect(drafts.length).toBe(1));
+  expect(drafts[0]?.files).toEqual([back]);
+  expect(requests).toEqual([]);
+});

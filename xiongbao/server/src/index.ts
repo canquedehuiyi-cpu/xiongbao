@@ -330,6 +330,13 @@ import {
 import { createChatAppStore } from "./delivery/feishu/store";
 import { createFeishuTransport } from "./delivery/feishu/transport";
 import { createFeishuWsRunner } from "./delivery/feishu/ws";
+import {
+  backgroundMessageHandler,
+  createFeishuWsEventHandler,
+  createInboundTasks,
+  createWeComXmlEventHandler,
+  INBOUND_DRAIN_GRACE_MS,
+} from "./delivery/inbound-tasks";
 import { deliveryMessageId } from "./delivery/message-id";
 import { createDeliveryRouter, DELIVERY_WORK_KINDS } from "./delivery/router";
 import { configuredDeliveryProviders } from "./delivery/routes";
@@ -822,18 +829,39 @@ const startupLifecycle = createStartupLifecycle({
   seal: () => roleWriterLifecycle.stop(),
 });
 startupLifecycle.final(() => database.$client.close());
+/*
+ * 飞书 / 钉钉 / 企业微信的入站文本消息先回平台 ACK，对话在这里登记后台跑（delivery/inbound-tasks.ts）。
+ * 关停时先停接新消息（长连接断开；Webhook 上新来的消息回 500，平台稍后重推），再等在跑的轮次最多
+ * INBOUND_DRAIN_GRACE_MS，到时中止它们、短暂收尾，然后才进入下面的生命周期收尾（微信、关库等）。
+ */
+const inboundTasks = createInboundTasks();
+async function drainInboundTurns() {
+  const result = await inboundTasks.drain(INBOUND_DRAIN_GRACE_MS);
+  if (!result.drained) {
+    console.error(
+      JSON.stringify({
+        type: "inbound-drain-timeout",
+        pending: result.pending,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+  }
+}
 let shutdownStarted = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (shutdownStarted) return;
     shutdownStarted = true;
-    void startupLifecycle.stop().then(
-      () => process.exit(0),
-      () => {
-        console.error("Server shutdown is unconfirmed.");
-        process.exit(1);
-      },
-    );
+    void drainInboundTurns()
+      .catch(() => {})
+      .then(() => startupLifecycle.stop())
+      .then(
+        () => process.exit(0),
+        () => {
+          console.error("Server shutdown is unconfirmed.");
+          process.exit(1);
+        },
+      );
   });
 }
 await startupLifecycle.run(async (startup) => {
@@ -3905,6 +3933,8 @@ await startupLifecycle.run(async (startup) => {
     // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
     modelNotConnected: (agentId) =>
       modelNotConnected(database, agentId, deploymentCredential),
+    // 交付前审计 F12：按属主的真实角色取会话，管理员不因不在某个部门组里被当成「会话不存在」。
+    actorFor,
     runTurn: unattendedTurnRunner,
   });
 
@@ -5860,29 +5890,14 @@ await startupLifecycle.run(async (startup) => {
           ? { appId: conn.appId, appSecret: secret.appSecret }
           : null;
       },
-      onEvent: async ({ payload }) => {
-        const header =
-          payload.header &&
-          typeof payload.header === "object" &&
-          !Array.isArray(payload.header)
-            ? (payload.header as Record<string, unknown>)
-            : undefined;
-        const eventType =
-          typeof header?.event_type === "string" ? header.event_type : "";
-        if (
-          eventType === "card.action.trigger" ||
-          (payload.action && typeof payload.action === "object")
-        ) {
-          const responseData = await activeInbound.handleCardAction(payload);
-          return { code: 200, responseData };
-        }
-        if (eventType === "im.message.receive_v1") {
-          await activeInbound.handleMessageEvent(payload);
-        }
-        return { code: 200 };
-      },
+      // 卡片回调同步（responseData 随 ACK 返回）；文本消息登记后台跑，立即回 ACK。
+      onEvent: createFeishuWsEventHandler({
+        tasks: inboundTasks,
+        inbound: activeInbound,
+      }),
     });
     const activeWs = feishuWsRunner;
+    inboundTasks.addIntake(() => activeWs.stop());
     startup.acquireSync(
       () => {
         void feishuStore
@@ -5945,9 +5960,15 @@ await startupLifecycle.run(async (startup) => {
             }
           : null;
       },
-      onMessage: async (payload) => {
-        await activeDingTalkInbound.handleMessageEvent(payload);
-      },
+      // ws.ts 已先回 ACK；这里登记后台跑，失败回告、停机时等它跑完。
+      onMessage: backgroundMessageHandler({
+        tasks: inboundTasks,
+        channel: "dingtalk",
+        handle: (payload, signal) =>
+          activeDingTalkInbound.handleMessageEvent(payload, signal),
+        notifyFailure: (payload) =>
+          activeDingTalkInbound.notifyMessageFailure(payload),
+      }),
       onCardAction: async (payload) =>
         activeDingTalkInbound.handleCardAction(payload),
       onStatus: async (connectionId, status, error) => {
@@ -5960,6 +5981,7 @@ await startupLifecycle.run(async (startup) => {
       },
     });
     const activeDingTalkWs = dingtalkWsRunner;
+    inboundTasks.addIntake(() => activeDingTalkWs.stop());
     startup.acquireSync(
       () => {
         void feishuStore
@@ -6766,10 +6788,15 @@ await startupLifecycle.run(async (startup) => {
                 config.keyEncryptionKey,
               );
             },
-            onMessage: async (payload) => {
-              if (feishuInbound)
-                await feishuInbound.handleMessageEvent(payload);
-            },
+            // 验签解密后立即回 200，对话登记后台跑（见 delivery/inbound-tasks.ts）。
+            onMessage: backgroundMessageHandler({
+              tasks: inboundTasks,
+              channel: "feishu",
+              handle: async (payload, signal) =>
+                feishuInbound?.handleMessageEvent(payload, signal),
+              notifyFailure: async (payload) =>
+                feishuInbound?.notifyMessageFailure(payload),
+            }),
             onCardAction: async (payload) =>
               feishuInbound
                 ? feishuInbound.handleCardAction(payload)
@@ -6808,9 +6835,16 @@ await startupLifecycle.run(async (startup) => {
               if (!conn) return null;
               return resolveWeComCreds(conn);
             },
-            onXmlEvent: async (fields) => {
-              if (wecomInbound) await wecomInbound.handleXmlEvent(fields);
-            },
+            // 卡片事件同步；文本等消息验签解密后立即回 success，对话登记后台跑。
+            onXmlEvent: createWeComXmlEventHandler({
+              tasks: inboundTasks,
+              inbound: {
+                handleXmlEvent: async (fields, signal) =>
+                  wecomInbound?.handleXmlEvent(fields, signal),
+                notifyMessageFailure: async (fields) =>
+                  wecomInbound?.notifyMessageFailure(fields),
+              },
+            }),
           },
         },
         webhooks: {

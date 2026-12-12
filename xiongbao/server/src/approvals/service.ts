@@ -14,6 +14,7 @@ import {
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { desktopActionWordsOf } from "../../../shared/desktop-control";
 import { PERSON_INITIATOR } from "../audit";
+import { entryCardRefOf } from "../tasks/turn-cards";
 import { currentTenant } from "../tenant/context";
 import {
   DESKTOP_SESSION_TOOL,
@@ -542,6 +543,20 @@ export function createApprovalService(
         );
       const snapshot = parseApprovalContinuation(input);
       snapshot.initiator = PERSON_INITIATOR;
+      /*
+       * The card a request carries on is the server's to know (`approvalAction` reads the asking turn's),
+       * never the browser's: a key named here would hang the resume on any card and skip its charge.
+       */
+      delete snapshot.cardRef;
+      /*
+       * Nor a run of the server's own: a browser's request is a person's chat turn, which files no card
+       * under another key. A run id that names such a turn in flight here (a routine's, a carried-on
+       * turn's) is not this conversation's, and would hang the request on that card (审计 F04).
+       */
+      if (entryCardRefOf(snapshot.runId) !== undefined)
+        throw new ApprovalRefusedError(
+          "The action does not match an unanswered tool call in this conversation.",
+        );
       if (!snapshot.toolName.startsWith("computer_"))
         throw new ApprovalRefusedError(
           "That tool cannot be called through this computer request.",

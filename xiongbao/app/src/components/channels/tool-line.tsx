@@ -5,7 +5,7 @@ import {
   IconChevronRight,
   IconLoader2,
 } from "@tabler/icons-react";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 /**
@@ -74,6 +74,7 @@ export function ToolLine({
   attempted,
   detail,
   link,
+  onLinkClick,
   elapsed,
   exitCode,
   failure,
@@ -106,6 +107,11 @@ export function ToolLine({
    * back is an attachment, never a page rendered on this origin.
    */
   link?: string;
+  /**
+   * 点 `link` 时先交给它：链接指明了文件的版本时，由页面自己取，核不上就说出来（审计 F05，
+   * `versioned-download.tsx`）。不给就是浏览器直接下载。
+   */
+  onLinkClick?: ((event: MouseEvent<HTMLAnchorElement>) => void) | undefined;
   /**
    * 这一步跑了多久，毫秒。结果里带了才写（`elapsedWords`），没带就一个字也不写——写一个没量出来的
    * `0.0s` 比不写更糟：读的人以为这是个真的读数。
@@ -193,6 +199,7 @@ export function ToolLine({
         // `true`，存下来就成了一个叫 true 的文件。名字归路由的 Content-Disposition 定（安全决策 A4）。
         download=""
         href={link}
+        onClick={onLinkClick}
         rel="noopener"
       >
         {detail}
