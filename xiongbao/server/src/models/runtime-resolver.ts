@@ -587,6 +587,14 @@ export async function meteringTenantsFor(
   );
 }
 
+/**
+ * How a resolve treats a read that failed (the database, the vault). By default it answers `null` and the
+ * run falls back to the deployment's model. `strict` throws instead, for a caller that must tell "no
+ * binding" from "could not read it" (the model preflight, 交付前审计 F03). A key that will not decrypt is
+ * no binding either way.
+ */
+export type AgentModelRead = { strict?: boolean };
+
 /** The model a coworker's run will speak with, and its `provider/model` name, decided together. */
 export type ResolvedAgentModel = { model: LanguageModel; name: string };
 
@@ -608,7 +616,10 @@ export function createNamedAgentModelResolver(
   encryptionKey: string,
   sink: ModelTokenCallSink = databaseTokenCallSink(database),
   options: AgentModelResolverOptions = {},
-): (agentId: string) => Promise<ResolvedAgentModel | null> {
+): (
+  agentId: string,
+  read?: AgentModelRead,
+) => Promise<ResolvedAgentModel | null> {
   const environment = options.environment ?? process.env;
   const outbound = options.outbound ?? {};
   // A library binding's base URL is the tenant's, so the default factory holds it to the guard.
@@ -617,12 +628,12 @@ export function createNamedAgentModelResolver(
     ((provider, baseUrl, modelName, apiKey) =>
       languageModelFor(provider, baseUrl, modelName, apiKey, outbound));
   const poolLanguageModel = options.languageModel ?? languageModelFor;
-  return async (agentId) => {
+  return async (agentId, read = {}) => {
     // A binding that will not read falls back to the deployment's model, but a missing tenant frame
-    // is the caller's bug and must not pass as "unbound".
+    // is the caller's bug and must not pass as "unbound". A strict read lets the failure through.
     const binding = await bindingFor(database, agentId, environment).catch(
       (error) => {
-        if (error instanceof TenantContextError) throw error;
+        if (error instanceof TenantContextError || read.strict) throw error;
         return null;
       },
     );
@@ -638,7 +649,10 @@ export function createNamedAgentModelResolver(
     }
     const secret = await credentials
       .readSecret(binding.credentialId)
-      .catch(() => null);
+      .catch((error) => {
+        if (read.strict) throw error;
+        return null;
+      });
     if (!secret || secret.revokedAt) return null;
     try {
       const apiKey = await openCredential(encryptionKey, secret);

@@ -505,6 +505,32 @@ describe("a hop that failed for good", () => {
     expect(offered[0]?.task).toContain(MODEL_NOT_CONNECTED_MESSAGE);
   });
 
+  test("F03 复核：告诉对方时用被转交员工的名字，并说清是那位员工的问题", async () => {
+    const { runner: sweeper, offered } = runner({
+      deliver: async () => {
+        throw new ModelNotConnectedError();
+      },
+      claimed: [
+        {
+          kind: "bot.message",
+          tenantId: "user-1",
+          key: "run-1:abc",
+          payload: { ...WORK, toName: "Researcher" },
+          attempts: 1,
+        } as WorkItem,
+      ],
+    });
+
+    await sweeper.sweep();
+
+    expect(offered).toHaveLength(1);
+    expect(offered[0]?.task).toContain("You asked Researcher");
+    expect(offered[0]?.task).not.toContain("You asked researcher");
+    expect(offered[0]?.task).toContain(
+      `The problem is with Researcher, not with you: ${MODEL_NOT_CONNECTED_MESSAGE}`,
+    );
+  });
+
   test("a hop to an address this deployment will not dial ends on its first try", async () => {
     const {
       runner: sweeper,

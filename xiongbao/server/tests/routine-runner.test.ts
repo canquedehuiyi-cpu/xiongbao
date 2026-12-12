@@ -121,6 +121,8 @@ function harness(options: {
   noModel?: boolean;
   /** 额度被问了几次，记在这里。 */
   quotaAsked?: { count: number };
+  /** 这条例行任务之前的运行记录（新的在前，不含这一次）。 */
+  previousRuns?: { status: string; error: string | null }[];
 }) {
   const closes: Close[] = [];
   const recorded: Recorded = {
@@ -137,7 +139,23 @@ function harness(options: {
     conversationFor: () => unreachable("conversationFor"),
     linkGoal: () => unreachable("linkGoal"),
     startManualRun: () => unreachable("startManualRun"),
-    listRuns: () => unreachable("listRuns"),
+    async listRuns(ownerUserId, id) {
+      expect(ownerUserId).toBe(CONTEXT.ownerUserId);
+      expect(id).toBe(CONTEXT.routineId);
+      const at = new Date();
+      return [
+        { id: RUN_ID, status: null, error: null },
+        ...(options.previousRuns ?? []).map((run, index) => ({
+          ...run,
+          id: `${RUN_ID}-before-${index}`,
+        })),
+      ].map((run) => ({
+        ...run,
+        startedAt: at,
+        finishedAt: null,
+        source: "schedule",
+      })) as never;
+    },
     routineForFiring: () => unreachable("routineForFiring"),
     reapAbandonedRuns: () => unreachable("reapAbandonedRuns"),
     recordSweep: () => unreachable("recordSweep"),
@@ -607,6 +625,38 @@ describe("the board a headless firing leaves", () => {
     expect(recorded.activity.map((entry) => entry.activity.text)).toEqual([
       MODEL_NOT_CONNECTED_MESSAGE,
     ]);
+  });
+
+  test("F03 复核：上一次已因没接模型跳过并说过，这一次只记 skipped，不在对话里再说一遍", async () => {
+    const { runner, recorded } = harness({
+      noModel: true,
+      previousRuns: [{ status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE }],
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: MODEL_NOT_CONNECTED_MESSAGE },
+    ]);
+    expect(recorded.activity).toEqual([]);
+  });
+
+  test("F03 复核：上一次是别的结果（跑成了、或别的原因跳过），没接模型时照常说一句", async () => {
+    for (const previous of [
+      { status: "succeeded", error: null },
+      { status: "skipped", error: "The Free plan allows 50 tasks per month." },
+    ]) {
+      const { runner, recorded } = harness({
+        noModel: true,
+        previousRuns: [previous],
+      });
+
+      await runner.run(RUN_ID);
+
+      expect(recorded.activity.map((entry) => entry.activity.text)).toEqual([
+        MODEL_NOT_CONNECTED_MESSAGE,
+      ]);
+    }
   });
 
   test("a firing waiting on a person reviews, rather than pretending to be approved", async () => {

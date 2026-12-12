@@ -2385,7 +2385,19 @@ async function buildAgent(
          */
         if (!metered) {
           const bound = await resolveAgentModel(agent.id);
-          if (bound) return { runModel: model, runAgentModel: bound };
+          if (bound) {
+            // 指定的模型没用上，留一条记录（F03 复核）：要的是哪个、为什么、换成了绑定。
+            console.info(
+              JSON.stringify({
+                type: "forced-model-fallback",
+                agentId: agent.id,
+                requested: picked.defaultModel,
+                reason: "no_deployment_key",
+                usedBinding: true,
+              }),
+            );
+            return { runModel: model, runAgentModel: bound };
+          }
         }
         return {
           runModel: picked,

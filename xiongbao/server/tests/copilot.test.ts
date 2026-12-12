@@ -3714,6 +3714,19 @@ describe("each coworker runs on the model it was bound to", () => {
         .filter((line) => line.includes('"run-model"'))
         .map((line) => (JSON.parse(line) as { model: string }).model);
       expect(runModels).toEqual([model.defaultModel]);
+      // 换掉了指定的模型要留下一条记录，说清要的是哪个、为什么没用上（F03 复核）。
+      const fallbacks = logged
+        .filter((line) => line.includes('"forced-model-fallback"'))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(fallbacks).toEqual([
+        {
+          type: "forced-model-fallback",
+          agentId: developer.id,
+          requested: "gpt-mini",
+          reason: "no_deployment_key",
+          usedBinding: true,
+        },
+      ]);
     } finally {
       if (originalBase === undefined) delete process.env.OPENAI_BASE_URL;
       else process.env.OPENAI_BASE_URL = originalBase;

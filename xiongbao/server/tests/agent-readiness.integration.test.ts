@@ -27,6 +27,7 @@ import {
   subscriptions,
   users,
 } from "../src/db/schema";
+import { modelNotConnected } from "../src/models/run-credential";
 import { createNamedAgentModelResolver } from "../src/models/runtime-resolver";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -747,6 +748,65 @@ describe("F03：没有可用的模型凭据时不报可以派活", () => {
       verdict: "blocked",
       reason: "no_credential",
     });
+  });
+
+  test("读保管库一时出错：预检放行，不把员工判成没接模型（F03 复核）", async () => {
+    deploymentKey = null;
+    const model = await connectModel(member.id, "openai", "gpt-flaky-vault");
+    const agent = await newCoworker(member, { modelRef: model.id });
+    const flaky = createNamedAgentModelResolver(
+      database,
+      {
+        readSecret: async () => {
+          throw new Error("connection reset");
+        },
+      } as never,
+      encryptionKey,
+      async () => {},
+    );
+    const refusal = await runAsTenant(member.id, () =>
+      modelNotConnected(database, agent, {
+        plan: () => false,
+        apiKey: async () => null,
+        // As index.ts gives it: the run's resolver, strict, so a read that failed is not "unbound".
+        bound: async (id) => (await flaky(id, { strict: true })) !== null,
+      }),
+    );
+    expect(refusal).toBeNull();
+    // A key that will not decrypt is still no model at all, strict or not.
+    const sealedElsewhere = await runAsTenant(member.id, async () => {
+      const credential = await credentialStore.create({
+        kind: "model",
+        provider: "openai",
+        keyId: `${member.id}-gpt-sealed-elsewhere-${suite}`,
+        encryptedValue: await encryptSecret(
+          Buffer.alloc(32, 9).toString("base64"),
+          "sk-live",
+        ),
+        metadata: {},
+      });
+      const [row] = await database
+        .insert(modelRegistry)
+        .values({
+          provider: "openai",
+          modelName: "gpt-sealed-elsewhere",
+          credentialId: credential.id,
+        })
+        .returning({ id: modelRegistry.id });
+      return row;
+    });
+    const sealedAgent = await newCoworker(member, {
+      modelRef: sealedElsewhere.id,
+    });
+    const refused = await runAsTenant(member.id, () =>
+      modelNotConnected(database, sealedAgent, {
+        plan: () => false,
+        apiKey: async () => null,
+        bound: async (id) =>
+          (await namedResolver(id, { strict: true })) !== null,
+      }),
+    );
+    expect(refused?.name).toBe("ModelNotConnectedError");
   });
 
   test("远程员工不看部署的密钥", async () => {

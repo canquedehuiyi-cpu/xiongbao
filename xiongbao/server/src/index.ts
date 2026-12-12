@@ -2505,7 +2505,9 @@ await startupLifecycle.run(async (startup) => {
     plan: () => Boolean(runtimeModel.plan),
     apiKey: resolveRuntimeModelApiKey,
     // 绑定算不算数，用运行自己的解析器：密钥解不开时运行回落到部署默认，这里也不算有绑定。
-    bound: async (agentId) => (await resolveNamedAgentModel(agentId)) !== null,
+    // 严格读：读库出错不算「没绑定」，预检放行，交给运行自己判断（F03 复核）。
+    bound: async (agentId) =>
+      (await resolveNamedAgentModel(agentId, { strict: true })) !== null,
   };
   // 外部员工没有自己的模型时用的默认模型（期八·一，规格 §8.3）：和内置员工每轮解析的是同一个。
   agentModelDeployment = async () => {

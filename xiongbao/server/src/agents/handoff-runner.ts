@@ -277,6 +277,15 @@ export function createHandoffRunner(options: {
       } as unknown as Record<string, unknown>,
     });
 
+  /*
+   * What the asking Bot is told when a hop failed for good: by the asked Bot's name, and plainly whose
+   * problem it is, so a reason such as 「还没接入模型」 is not read as the asking Bot's own (F03 复核).
+   */
+  const neverAnswered = (name: string, reason: string) => {
+    const said = /[.。!！?？]$/.test(reason) ? reason : `${reason}.`;
+    return `You asked ${name} to help with this and it never answered. The problem is with ${name}, not with you: ${said} Tell the person plainly that ${name} did not come back, say what you had asked it for, and offer what you can do yourself.`;
+  };
+
   const tell = (work: HandoffWork, key: string, reason: string) =>
     queue.offer({
       kind: HANDOFF_KIND,
@@ -304,7 +313,7 @@ export function createHandoffRunner(options: {
         depth: work.depth,
         ...(work.initiator ? { initiator: work.initiator } : {}),
         answerIn: work.threadId,
-        task: `You asked ${work.toBotId} to help with this and it never answered: ${forThePerson(reason)}. Tell the person plainly that it did not come back, say what you had asked it for, and offer what you can do yourself.`,
+        task: neverAnswered(work.toName ?? work.toBotId, forThePerson(reason)),
       } as unknown as Record<string, unknown>,
     });
 
