@@ -1843,3 +1843,30 @@ test("prompt octal escapes are decoded before classifying", () => {
       ),
     ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
 });
+
+/*
+ * Codex 复审 #120（第二十八轮）：函数体里 case 模式的 `)` 不是函数体的结尾。
+ */
+test("case patterns inside function bodies", () => {
+  expect(
+    requiredTestRunsMissing(
+      ["bun test"],
+      [
+        ran("helper() ( case x in x) eval marker=child;; esac ); helper", 0),
+        ran("bun test", 0),
+      ],
+    ),
+  ).toEqual([]);
+  for (const earlier of [
+    "helper() { case x in x) echo;; esac; }; helper; eval y",
+    "h() ( case x in (a|b) :;; esac ); eval z",
+    "h() { case x in x) eval q;; esac; }; h",
+    "h() ( echo case in ); eval w",
+  ])
+    expect(
+      requiredTestRunsMissing(
+        ["bun test"],
+        [ran(earlier, 0), ran("/usr/bin/env bun test", 0)],
+      ),
+    ).toMatchObject([{ why: "not_run", tainted: { kind: "opaque" } }]);
+});

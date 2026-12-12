@@ -703,19 +703,67 @@ const worse = (
   b: ShellStateChange,
 ): ShellStateChange => (a === "opaque" ? a : b);
 
-/** 从 `{` 或 `(` 起找配对的那一个，返回它的下标；找不到返回 undefined。 */
+/**
+ * 从 `{` 或 `(` 起找配对的那一个，返回它的下标；找不到返回 undefined。case 的模式里的 `(`、`|`、`)` 不算
+ * （Codex 复审 #120）：只认命令位置上的 `case 字 in`。
+ */
 function closingIndex(tokens: Token[], open: number): number | undefined {
   const first = tokens[open];
   if (!first || !("op" in first)) return undefined;
   const close = first.op === "{" ? "}" : ")";
   let depth = 0;
+  let atCommand = true;
+  let caseLevel = 0;
+  let pattern = false;
   for (let at = open; at < tokens.length; at++) {
     const token = tokens[at] as Token;
-    if (!("op" in token)) continue;
+    if ("word" in token) {
+      const text = token.word.quoted ? "" : token.word.text;
+      if (atCommand && text === "case") {
+        // `case 字 [换行] in`
+        let inAt = at + 2;
+        while (opAt(tokens, inAt) === ";") inAt++;
+        const keyword = tokens[inAt];
+        if (keyword && "word" in keyword && keyword.word.text === "in") {
+          caseLevel++;
+          pattern = true;
+          at = inAt;
+          continue;
+        }
+      }
+      if (caseLevel > 0 && (pattern || atCommand) && text === "esac") {
+        caseLevel--;
+        pattern = false;
+        atCommand = false;
+        continue;
+      }
+      if (!pattern) atCommand = false;
+      continue;
+    }
+    if (pattern) {
+      if (token.op === ")") {
+        pattern = false;
+        atCommand = true;
+      }
+      continue;
+    }
+    atCommand = true;
+    if (
+      caseLevel > 0 &&
+      (token.op === ";;" || (token.op === "&" && opAt(tokens, at - 1) === ";"))
+    ) {
+      pattern = true;
+      continue;
+    }
     if (token.op === first.op) depth++;
     else if (token.op === close && --depth === 0) return at;
   }
   return undefined;
+}
+
+function opAt(tokens: Token[], index: number): string | undefined {
+  const item = tokens[index];
+  return item && "op" in item ? item.op : undefined;
 }
 
 /**
