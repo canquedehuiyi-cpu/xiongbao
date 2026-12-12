@@ -113,6 +113,9 @@ function harness(options: {
   /** The switch-off cannot be written (spec C3: the card must not claim it happened). */
   setEnabledError?: Error;
   signalBusy?: () => Promise<void>;
+  /** How the runner reads the owner's real role (交付前审计 F12); the channel is read as this actor. */
+  actorFor?: (userId: string) => Promise<AgentActor>;
+  expectedActor?: AgentActor;
 }) {
   const closes: Close[] = [];
   const recorded: Recorded = {
@@ -181,7 +184,7 @@ function harness(options: {
     workIn: () => unreachable("channels.workIn"),
 
     async get(actor, channelId) {
-      expect(actor).toEqual(OWNER);
+      expect(actor).toEqual(options.expectedActor ?? OWNER);
       expect(channelId).toBe(CONTEXT.channelId);
       return options.channel === undefined ? CHANNEL : options.channel;
     },
@@ -220,6 +223,7 @@ function harness(options: {
           }
         },
       } as unknown as Parameters<typeof createRoutineRunner>[0]["quota"],
+      ...(options.actorFor ? { actorFor: options.actorFor } : {}),
     }),
   };
 }
@@ -742,5 +746,33 @@ describe("the circuit breaker on the card", () => {
       tenantId: CONTEXT.tenantId,
       runRef: RUN_ID,
     });
+  });
+});
+
+/*
+ * 交付前审计 F12（2026-12-12）：管理员在部门受限的会话里建的定时任务，执行时被当成普通用户去取会话，
+ * 取不到就记「the channel is gone」跳过。执行时要按属主的真实角色取会话；角色读不出来时按普通用户，
+ * 不越权。
+ */
+describe("the owner's real role", () => {
+  test("an administrator owner reads the channel as an administrator, and the turn runs", async () => {
+    const admin: AgentActor = { id: OWNER.id, role: "admin" };
+    const { runner, recorded } = harness({
+      actorFor: async (userId) => ({ id: userId, role: "admin" }),
+      expectedActor: admin,
+    });
+    await runner.run(RUN_ID);
+    expect(recorded.turns).toHaveLength(1);
+    expect(recorded.finished[0]?.status).toBe("succeeded");
+  });
+
+  test("when the role cannot be read, the owner is read as a plain user", async () => {
+    const { runner, recorded } = harness({
+      actorFor: async () => {
+        throw new Error("roles table unreachable");
+      },
+    });
+    await runner.run(RUN_ID);
+    expect(recorded.turns).toHaveLength(1);
   });
 });
