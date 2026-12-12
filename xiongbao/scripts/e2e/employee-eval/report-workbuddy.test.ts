@@ -192,7 +192,7 @@ test("three-way table: 熊宝单聊 / Codex / WorkBuddy, dashes for gaps", () =>
   ]);
   expect(rowOf("repeat-pitfall")[0]).toContain("repeat-pitfall");
   expect(heading).toBe("## 三方对比（熊宝单聊 1/1，Codex 1/1，WorkBuddy 1/2）");
-  // 五道题的标题也数 WorkBuddy，且 WorkBuddy 独有的题也出行。
+  // 基础题的标题也数 WorkBuddy，且 WorkBuddy 独有的题也出行。
   expect(report).toContain("Codex 1/1，WorkBuddy 1/2）");
   expect(mainTable(report).header).toContain("WorkBuddy");
   expect(report).toContain("| 数据处理（data） |");

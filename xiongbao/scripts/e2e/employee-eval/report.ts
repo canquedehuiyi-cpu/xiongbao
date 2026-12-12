@@ -1,5 +1,5 @@
 /**
- * 把评测结果合成一份 Markdown 报告：五道题两边并排的对比表、熊宝每道题的工作方式指标、能力冒烟表，以及没过
+ * 把评测结果合成一份 Markdown 报告：基础题（五道对标题里本次跑了的）两边并排的对比表、加难题表（标题里各自按已评分条数数通过，两组都有时另给合计）、熊宝每道题的工作方式指标、能力冒烟表，以及没过
  * 的检查项。写到 `<结果目录>/report.md`，在 GitHub Actions 里同时追加到 `$GITHUB_STEP_SUMMARY`。
  *
  * 用法：bun scripts/e2e/employee-eval/report.ts <结果目录>
@@ -952,6 +952,39 @@ export function renderReport(results: EvalResults[]): string {
   ];
   if (workbuddy) out.push(...threeWaySection(results), "");
 
+  const hard = [...HARD_SUITE, ...HARD_V2_SUITE].filter((task) =>
+    [...mineSides.map((mine) => mine.results), codex].some((side) =>
+      side?.records.some((record) => record.task === task),
+    ),
+  );
+  /*
+   * 标题里的通过数按实际题集算：基础题（五道对标题里本次跑了的）、加难题各数各的，分母是每一侧已评分的条数
+   * （「不适用」不算）；两组都有时另给一行合计，和「通过率（通过 / 评分题数）」同一个口径。
+   * 没有这一侧、或这一侧在该组没有评分记录时写「—」，不写 0/0。
+   */
+  const headingCounts = (only: readonly string[]) =>
+    [
+      ...mineSides.map((mine) => [mine.label, mine.results] as const),
+      ["Codex", codex] as const,
+      ...(workbuddy ? [["WorkBuddy", workbuddy] as const] : []),
+    ]
+      .map(([label, side]) => {
+        const count = passCount(side, only);
+        return `${label} ${count.endsWith("/0") ? DASH : count}`;
+      })
+      .join("，");
+  const ranTasks = TASKS.filter((task) =>
+    [...mineSides.map((mine) => mine.results), codex, workbuddy].some((side) =>
+      side?.records.some((record) => record.task === task),
+    ),
+  );
+  if (ranTasks.length && hard.length) {
+    out.push(
+      `评分合计（基础题 ${ranTasks.length} 道 + 加难题 ${hard.length} 道）：${headingCounts([...TASKS, ...hard])}`,
+      "",
+    );
+  }
+
   if (board || chat || groupSide || codex) {
     const find = (side: EvalResults | undefined, task: string) =>
       side?.records.find((record) => record.task === task);
@@ -964,11 +997,7 @@ export function renderReport(results: EvalResults[]): string {
     const marked = (record: EvalRecord | undefined) =>
       verdict(record) + (record?.timedOut ? " ⏱" : "");
     out.push(
-      `## 五道题（${mineSides
-        .map((mine) => `${mine.label} ${passCount(mine.results, TASKS)}`)
-        .join("，")}，Codex ${passCount(codex, TASKS)}${
-        workbuddy ? `，WorkBuddy ${passCount(workbuddy, TASKS)}` : ""
-      }）`,
+      `## 基础题（共 ${TASKS.length} 道，本次 ${tasks.length} 道；${headingCounts(TASKS)}）`,
       "",
     );
     out.push(
@@ -1142,17 +1171,14 @@ export function renderReport(results: EvalResults[]): string {
     }
   }
 
-  const hard = [...HARD_SUITE, ...HARD_V2_SUITE].filter((task) =>
-    [...mineSides.map((mine) => mine.results), codex].some((side) =>
-      side?.records.some((record) => record.task === task),
-    ),
-  );
   if (hard.length) {
     const find = (side: EvalResults | undefined, task: string) =>
       side?.records.find((record) => record.task === task);
     const tri = (value: Tri | undefined) => (value ? TRI[value] : DASH);
     out.push(
-      "## 加难题（多个独立部分 + 汇总：看会不会列计划、派子代理）",
+      `## 加难题（本次 ${hard.length} 道；${headingCounts(hard)}）`,
+      "",
+      "多个独立部分 + 汇总：看会不会列计划、派子代理。",
       "",
       table(
         [

@@ -131,7 +131,13 @@ test("the report shows the hard task in its own section and keeps it out of the 
     notes: [],
   };
   const markdown = renderReport([side]);
-  expect(markdown).toContain("## 五道题（熊宝 1/1，Codex —）");
+  expect(markdown).toContain(
+    "## 基础题（共 5 道，本次 1 道；熊宝 1/1，Codex —）",
+  );
+  expect(markdown).toContain("## 加难题（本次 1 道；熊宝 1/1，Codex —）");
+  expect(markdown).toContain(
+    "评分合计（基础题 1 道 + 加难题 1 道）：熊宝 2/2，Codex —",
+  );
   expect(markdown).toContain(
     "| 五个开源项目对比 | ✅ 通过 | — | 1,000 | — | 30 | 是 | 是（5） | — | — |",
   );
