@@ -150,9 +150,40 @@ Environment 的 job（比如 G7 的 `clean-deploy.yml`）读到的是空串。v0
   `XB_DOWNLOAD_BUCKET`、`XB_DOWNLOAD_ENDPOINT`、`XB_DOWNLOAD_REGION`，只设一半就在发布之前报错，再把结果作为
   job 输出交给 `download-page`。所以 `XB_DOWNLOAD_BUCKET` 不需要仓库级的一份，但设备端要上传下载页，这三个变量和
   `XB_DOWNLOAD_ACCESS_KEY_ID`、`XB_DOWNLOAD_SECRET_ACCESS_KEY` 两个 secret 要设在 `device-release` Environment
-  （它看不到 `release` Environment 里的值）。设备端仍要求仓库级的只有 `DEVICE_RELEASE_MACOS`、
+  （它看不到 `release` Environment 里的值）。设备端仍要求仓库级的只有 `DEVICE_RELEASE_MACOS`、`DEVICE_UPDATER_PUBKEY`、
   `DEVICE_RELEASE_REQUIRE_SIGNED`（job 级 `if:` 和没有 Environment 的 `assemble` 读它们，见人工步骤清单：运维仓库
   `canquedehuiyi-cpu/xiongbao-ops` 的 `human-steps/HUMAN-STEPS.md`）。
+
+### 设备端自动更新（device-release.yml）
+
+设备端（Windows 安装包与 Linux deb）用 Tauri updater 从 GitHub Releases 自动更新，代码在
+`desktop-device/src-tauri/src/update.rs`。一次性设置（只需做一次，之后每次发版自动生效）：
+
+1. 在自己电脑的仓库里生成更新签名密钥（只在本机，私钥不进仓库）：
+   `cd xiongbao/tools/tauri-cli`，`bun install --frozen-lockfile --ignore-scripts`，
+   `node_modules/.bin/tauri signer generate -w <仓库外的路径>/xiongbao-device-updater.key`，按提示设一个密码。
+2. 仓库级**变量** `DEVICE_UPDATER_PUBKEY` = `xiongbao-device-updater.key.pub` 的全部内容（公钥，不保密；Linux 构建
+   job 没有 Environment，所以必须放仓库级）。
+3. `device-release` Environment 的 **secret** `DEVICE_UPDATER_PRIVATE_KEY` = `xiongbao-device-updater.key` 的全部内容，
+   `DEVICE_UPDATER_PRIVATE_KEY_PASSWORD` = 第 1 步设的密码（必须有密码：CI 里没有终端可以输入）。
+4. 私钥和密码另外安全备份。**丢了就再也发不出已安装设备能接受的更新**，只能让所有人手动重装新密钥的版本。
+
+设好之后：
+
+- Windows、Linux 构建把公钥和更新通道写进应用：`device-vX.Y.Z-rc.N` 标签是**内测通道**（接收之后所有已发布的设备端
+  版本，包括预发布），`device-vX.Y.Z` 是**正式通道**（只接收正式版；正式版只有安装包都签过名才会发布，所以已签名的
+  安装不会被换成未签名的）。没有 Windows 代码签名之前，请继续用 `-rc` 标签发版。
+- `publish` 在 `device-release` Environment 里用私钥给每个安装包签名，核对签名的密钥就是 `DEVICE_UPDATER_PUBKEY`，
+  再生成 `latest.json`，和 `.sig` 一起上传到 Release（`SHA256SUMS` 仍只列安装包）。公钥设了、私钥或密码没设，
+  `publish` 在发布任何东西之前报错。
+- 应用启动约 90 秒后、之后每 6 小时查一次 GitHub 上最新的设备端 Release（`api.github.com`，匿名，每台机器每小时
+  远低于 60 次的限额），有更新就下载并校验签名。Windows 在没有桌面操作会话时自动安装并重新打开；Linux 安装 deb 要
+  管理员密码，所以在托盘或窗口里点「安装新版本」。托盘与窗口「版本」一行都能手动检查。
+- 同一基础版本的不同 rc（如 0.2.22-rc.1 与 rc.2）对应用来说是同一个版本号，不会互相更新：要推送更新就提升
+  `package.json` 的版本。
+- macOS 版暂不自动更新（需要额外的 `.app.tar.gz`，D5 决定发 macOS 时再加）。
+- 没设 `DEVICE_UPDATER_PUBKEY` 时一切照旧：应用里没有更新器，Release 里没有 `latest.json`，说明里写「没有自动更新」。
+- 第一个带自动更新的版本需要手动安装一次；之后的版本才会自动推送。
 
 **重跑。** 后面的 job 失败后重跑（Re-run all jobs，或对同一标签手动运行），`image` 先查 GHCR 上的
 `sha-<commit>` 和版本标签：已经有了，就用 `gh attestation verify` 核对它的 provenance（本仓库 `release.yml`、

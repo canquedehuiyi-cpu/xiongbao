@@ -24,6 +24,7 @@ mod process_tree;
 mod roots;
 mod sidecar;
 mod supervise;
+mod update;
 
 use desktop_guard::{DesktopEvent, Effects, Guard, GuardAction, HotkeyError};
 use serde::Serialize;
@@ -37,6 +38,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 use tauri_plugin_global_shortcut::GlobalShortcut;
+use tauri_plugin_updater::UpdaterExt;
 
 const PRODUCT: &str = "熊宝数字员工 设备端";
 const BROWSER_MISSING: &str = "未检测到 Chrome 或 Edge，浏览器相关任务无法执行";
@@ -471,6 +473,8 @@ struct View {
     browser_missing: bool,
     autostart: bool,
     log: String,
+    version: String,
+    update: update::Status,
 }
 
 #[tauri::command]
@@ -487,6 +491,8 @@ fn status(app: AppHandle) -> View {
         browser_missing: device.browser.is_none(),
         autostart: autostart::is_enabled(&app.config().identifier),
         log: device.paths.log.display().to_string(),
+        version: app.package_info().version.to_string(),
+        update: app.state::<Updates>().status.lock().unwrap().clone(),
     }
 }
 
@@ -560,7 +566,10 @@ async fn list_apps(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
 }
 
 #[tauri::command]
-async fn add_app(app: AppHandle, definition: serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
+async fn add_app(
+    app: AppHandle,
+    definition: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
     apps::validate_app(&definition)?;
     app_reply(&app, apps::AppCommand::Add(definition)).map(|reply| apps::apps_of(&reply))
 }
@@ -747,6 +756,7 @@ fn chose(app: &AppHandle, id: &str) {
             }
             set_autostart_check(app, autostart::is_enabled(&identifier));
         }
+        "update" => update_clicked(app),
         "quit" => quit(app),
         _ => {}
     }
@@ -767,6 +777,15 @@ fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri
         None::<&str>,
     )?;
     let restart = MenuItem::with_id(app, "restart", "重新启动设备端服务", true, None::<&str>)?;
+    let updates = app.state::<Updates>();
+    let update_status = updates.status.lock().unwrap().clone();
+    let update_item = MenuItem::with_id(
+        app,
+        "update",
+        update_status.label(&app.package_info().version.to_string()),
+        update_status.clickable(),
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let separator_two = PredefinedMenuItem::separator(app)?;
@@ -782,6 +801,7 @@ fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri
                 &folders,
                 &autostart,
                 &restart,
+                &update_item,
                 &separator_two,
                 &quit,
             ],
@@ -797,6 +817,7 @@ fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri
                 &folders,
                 &autostart,
                 &restart,
+                &update_item,
                 &separator_two,
                 &quit,
             ],
@@ -812,8 +833,228 @@ fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri
     *device.status_item.lock().unwrap() = Some(status);
     *device.autostart_item.lock().unwrap() = Some(autostart);
     *device.stop_desktop_item.lock().unwrap() = Some(stop_desktop);
+    *updates.item.lock().unwrap() = Some(update_item);
     Ok(())
 }
+
+// --- auto-update (src/update.rs) ---
+
+/// The updater's state. `settings` is None in a build without the release workflow's overlay.
+struct Updates {
+    settings: Option<update::Settings>,
+    status: Mutex<update::Status>,
+    /// Downloaded and verified, waiting to be installed.
+    ready: Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>,
+    /// A check or download is under way.
+    busy: AtomicBool,
+    item: Mutex<Option<MenuItem<Wry>>>,
+}
+
+fn set_update_status(app: &AppHandle, status: update::Status) {
+    let updates = app.state::<Updates>();
+    if let Some(item) = menu_item(&updates.item) {
+        let _ = item.set_text(status.label(&app.package_info().version.to_string()));
+        let _ = item.set_enabled(status.clickable());
+    }
+    if let update::Status::Failed { message } = &status {
+        eprintln!("[device] update: {message}");
+    }
+    *updates.status.lock().unwrap() = status;
+}
+
+/// Ask GitHub for the newest release of this build's channel, then let the updater fetch its
+/// manifest and download (and verify) the installer. Some(version) once one is ready.
+async fn find_and_download(
+    app: &AppHandle,
+    settings: &update::Settings,
+) -> Result<Option<String>, String> {
+    let current = app.package_info().version.clone();
+    // reqwest is built without a crypto provider of its own; the updater plugin installs the same
+    // one when it checks.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // The plugin's own provider, deprecated only for lacking post-quantum key exchange.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    let client = reqwest::Client::builder()
+        .user_agent(format!("xiongbao-device/{current}"))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|error| format!("无法创建网络连接：{error}"))?;
+    let releases: Vec<update::Release> = client
+        .get(settings.releases_url())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("无法从 GitHub 读取版本列表：{error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("GitHub 返回的版本列表无法解析：{error}"))?;
+    let Some(picked) = update::pick(&releases, settings.channel, &current, &settings.repository)
+    else {
+        return Ok(None);
+    };
+    let manifest = tauri::Url::parse(&picked.manifest_url).map_err(|error| error.to_string())?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![manifest])
+        .and_then(|builder| builder.build())
+        .map_err(|error| format!("更新器设置有误：{error}"))?;
+    let Some(found) = updater
+        .check()
+        .await
+        .map_err(|error| format!("无法读取 {} 的更新清单：{error}", picked.tag))?
+    else {
+        return Ok(None);
+    };
+    if found.version != picked.version.to_string() {
+        return Err(format!(
+            "{} 的更新清单写的是版本 {}，与发布不符",
+            picked.tag, found.version
+        ));
+    }
+    let version = found.version.clone();
+    set_update_status(
+        app,
+        update::Status::Downloading {
+            version: version.clone(),
+        },
+    );
+    // Verified against the key built into this app before it is returned.
+    let bytes = found
+        .download(|_, _| {}, || {})
+        .await
+        .map_err(|error| format!("下载或校验新版本 {version} 失败：{error}"))?;
+    *app.state::<Updates>().ready.lock().unwrap() = Some((found, bytes));
+    Ok(Some(version))
+}
+
+/// One check. Not on the main thread: it may go on to install, which locks the guard.
+fn check_for_updates(app: &AppHandle, clicked: bool) {
+    let updates = app.state::<Updates>();
+    let Some(settings) = updates.settings.clone() else {
+        return;
+    };
+    if updates.ready.lock().unwrap().is_some() {
+        install_when_quiet(app, clicked);
+        return;
+    }
+    if updates.busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    set_update_status(app, update::Status::Checking);
+    let result = tauri::async_runtime::block_on(find_and_download(app, &settings));
+    updates.busy.store(false, Ordering::SeqCst);
+    match result {
+        Ok(Some(version)) => {
+            set_update_status(app, update::Status::Ready { version });
+            install_when_quiet(app, false);
+        }
+        Ok(None) => set_update_status(app, update::Status::UpToDate),
+        Err(message) => set_update_status(app, update::Status::Failed { message }),
+    }
+}
+
+/// Install a ready update now if a person asked, or by itself at a quiet moment (not on Linux).
+fn install_when_quiet(app: &AppHandle, clicked: bool) {
+    let in_session = app
+        .state::<Device>()
+        .guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .in_session();
+    if clicked || update::installs_by_itself(cfg!(target_os = "linux"), in_session) {
+        install_update(app);
+    }
+}
+
+/// Stop the runner as on Quit, install, and start again on the new version. On Windows the
+/// installer takes over and this process ends inside `install`. If installing fails, the runner
+/// is started again and the update is kept for another try.
+fn install_update(app: &AppHandle) {
+    let device = app.state::<Device>();
+    let updates = app.state::<Updates>();
+    let Some((found, bytes)) = updates.ready.lock().unwrap().take() else {
+        return;
+    };
+    if device.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let version = found.version.clone();
+    set_update_status(
+        app,
+        update::Status::Installing {
+            version: version.clone(),
+        },
+    );
+    if let Some(item) = menu_item(&device.status_item) {
+        let _ = item.set_text(format!("状态：正在更新到 {version}…"));
+    }
+    stop(app);
+    device.stopped.store(true, Ordering::SeqCst);
+    match found.install(&bytes) {
+        // macOS and Linux: the new version is in place; start it.
+        Ok(()) => app.restart(),
+        Err(error) => {
+            *updates.ready.lock().unwrap() = Some((found, bytes));
+            set_update_status(
+                app,
+                update::Status::Failed {
+                    message: format!("安装新版本 {version} 失败：{error}"),
+                },
+            );
+            device.stopped.store(false, Ordering::SeqCst);
+            device.quitting.store(false, Ordering::SeqCst);
+            match device.settings() {
+                Some(settings) => {
+                    if let Err(error) = start(app, settings, None) {
+                        *device.state.lock().unwrap() = State::Failed { message: error };
+                    }
+                    show_state(app, &device.state.lock().unwrap().clone());
+                }
+                None => show_state(app, &State::Unpaired),
+            }
+        }
+    }
+}
+
+fn update_clicked(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || check_for_updates(&app, true));
+}
+
+/// The window's 「检查更新」/「立即更新」, the same as the tray item.
+#[tauri::command]
+fn update_now(app: AppHandle) {
+    update_clicked(&app);
+}
+
+/// The first check soon after start, then every few hours; a ready update that waits for a quiet
+/// moment is tried again every few minutes.
+fn watch_for_updates(app: &AppHandle) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("device-updates".into())
+        .spawn(move || {
+            let step = std::time::Duration::from_secs(5 * 60);
+            std::thread::sleep(std::time::Duration::from_secs(update::FIRST_CHECK_SECS));
+            loop {
+                check_for_updates(&app, false);
+                let mut waited = 0;
+                while waited < update::CHECK_EVERY_SECS {
+                    std::thread::sleep(step);
+                    waited += step.as_secs();
+                    if app.state::<Updates>().ready.lock().unwrap().is_some() {
+                        install_when_quiet(&app, false);
+                    }
+                }
+            }
+        });
+}
+
+// --- end auto-update ---
 
 /// Set by a termination signal; read by a thread that turns it into an ordinary quit.
 #[cfg(unix)]
@@ -863,6 +1104,16 @@ fn main() {
     } else {
         builder.plugin(stop_key_plugin())
     };
+    // The updater only in a build the release workflow gave an update key and channel (update.rs).
+    let context = tauri::generate_context!();
+    let plugins = &context.config().plugins.0;
+    let update_settings =
+        update::Settings::from_config(plugins.get(update::CONFIG_KEY), plugins.get("updater"));
+    let builder = if update_settings.is_some() {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        builder
+    };
     builder
         .invoke_handler(tauri::generate_handler![
             status,
@@ -883,7 +1134,8 @@ fn main() {
             desktop_permissions,
             open_desktop_settings,
             restart_app,
-            read_bundled_text
+            read_bundled_text,
+            update_now
         ])
         // Closing the window hides it; the app lives in the tray and Quit is there.
         .on_window_event(|window, event| {
@@ -924,6 +1176,18 @@ fn main() {
                 control: ControlPipe::default(),
                 stop_desktop_item: Mutex::new(None),
             });
+            let updates_on = update_settings.is_some();
+            app.manage(Updates {
+                status: Mutex::new(if updates_on {
+                    update::Status::Idle
+                } else {
+                    update::Status::Off
+                }),
+                settings: update_settings,
+                ready: Mutex::new(None),
+                busy: AtomicBool::new(false),
+                item: Mutex::new(None),
+            });
             let handle = app.handle().clone();
             #[cfg(unix)]
             route_signals_to_quit(&handle);
@@ -938,6 +1202,9 @@ fn main() {
             // No mouse check on Linux: no session can be ready there (no write actions either).
             if !cfg!(target_os = "linux") {
                 watch_the_mouse(&handle);
+            }
+            if updates_on {
+                watch_for_updates(&handle);
             }
 
             match device.settings() {
@@ -958,7 +1225,7 @@ fn main() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("熊宝数字员工 设备端 could not start")
         .run(|app, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {

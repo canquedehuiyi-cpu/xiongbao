@@ -564,10 +564,12 @@ const device = load("device-release.yml");
 // Read at job level (macos's `if:`) or in a job without an Environment (assemble), so they must be
 // repository variables; the manual-steps checklist says so (it lives in the operations repository
 // canquedehuiyi-cpu/xiongbao-ops, human-steps/HUMAN-STEPS.md, and is checked against this code there).
-// XB_DOWNLOAD_BUCKET is not one of them.
+// XB_DOWNLOAD_BUCKET is not one of them. DEVICE_UPDATER_PUBKEY (the updater's public key) is read
+// by the linux build job, which has no Environment.
 const DEVICE_REPO_LEVEL_VARS = [
   "DEVICE_RELEASE_MACOS",
   "DEVICE_RELEASE_REQUIRE_SIGNED",
+  "DEVICE_UPDATER_PUBKEY",
 ];
 
 test("device-release reads XB_DOWNLOAD_* only inside the device-release Environment", () => {

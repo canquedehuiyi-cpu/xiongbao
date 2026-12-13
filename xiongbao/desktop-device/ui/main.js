@@ -21,6 +21,7 @@ import {
   WRITE_WARNING,
 } from "./folders.js";
 import { describeState, screenFor, submitPairing } from "./pairing.js";
+import { describeUpdate, updateNow } from "./update.js";
 
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
@@ -50,7 +51,18 @@ function render(view) {
   $("autostart").textContent = view.autostart ? "已开启" : "未开启";
   $("restart").hidden = !["failed", "stopped"].includes(view.state.state);
   $("log").textContent = view.log;
+  const update = describeUpdate(view.version, view.update);
+  $("version").textContent = update.text;
+  $("version").dataset.tone = update.tone;
+  $("update-action").hidden = update.action === null;
+  $("update-action").textContent = update.action ?? "";
 }
+
+$("update-action").addEventListener("click", async () => {
+  $("update-action").hidden = true;
+  await updateNow(invoke);
+  await refresh();
+});
 
 /** The 「桌面操作」 card, drawn from the shell's answer. Text only. */
 function drawDesktop(described) {

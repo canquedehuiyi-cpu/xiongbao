@@ -387,6 +387,11 @@ impl Guard {
         vec![GuardAction::HideBanner, GuardAction::UnregisterHotkey]
     }
 
+    /// A desktop session is being set up or is under way: no time to restart the app for an update.
+    pub fn in_session(&self) -> bool {
+        self.active || self.setting_up.is_some()
+    }
+
     /// 有会话且不在 headed 期间。
     pub fn is_polling(&self) -> bool {
         self.active && self.headed.is_empty() && !self.stopped

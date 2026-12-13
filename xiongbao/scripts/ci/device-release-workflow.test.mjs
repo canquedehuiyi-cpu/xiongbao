@@ -122,6 +122,7 @@ test("the tag must be device-vX.Y.Z[-rc.N] for the version package.json builds",
     tag: "device-v0.1.0",
     version: "0.1.0",
     rc: "false",
+    channel: "stable",
   });
   const rc = run("tag-check", "tag", { REF_NAME: "device-v0.1.0-rc.2" }, cwd);
   expect(rc.status).toBe(0);
@@ -129,6 +130,7 @@ test("the tag must be device-vX.Y.Z[-rc.N] for the version package.json builds",
     tag: "device-v0.1.0-rc.2",
     version: "0.1.0",
     rc: "true",
+    channel: "beta",
   });
   for (const bad of [
     "v0.1.0",
@@ -200,6 +202,8 @@ test("no run script interpolates an expression, and secrets reach steps only thr
     "DEVICE_APPLE_API_KEY_P8",
     "DEVICE_APPLE_CERTIFICATE",
     "DEVICE_APPLE_CERTIFICATE_PASSWORD",
+    "DEVICE_UPDATER_PRIVATE_KEY",
+    "DEVICE_UPDATER_PRIVATE_KEY_PASSWORD",
     "GITHUB_TOKEN",
     "XB_DOWNLOAD_ACCESS_KEY_ID",
     "XB_DOWNLOAD_SECRET_ACCESS_KEY",
@@ -557,6 +561,8 @@ test("the release carries exactly the installers and their SHA256SUMS", () => {
     MACOS_SIGNED: "skipped",
     MACOS_TEAM: "",
     COMMIT: "abc",
+    UPDATER: "false",
+    CHANNEL: "stable",
   };
   const unsigned = run("assemble", "assets", env, cwd);
   expect(unsigned.status).toBe(0);
@@ -2555,4 +2561,362 @@ test("clean-deploy finds the product directory of the tag, and refuses a tag wit
   const neither = tagged(null);
   expect(neither.status).not.toBe(0);
   expect(neither.log).toContain("has no xiongbao/ directory");
+});
+
+// --- auto-update (desktop-device/src-tauri/src/update.rs) ---
+
+/** A Tauri updater public key (base64 of minisign's public key file) with key id `id`. */
+function updaterPubkey(id) {
+  const line = Buffer.concat([
+    Buffer.from("Ed"),
+    Buffer.from(id, "hex"),
+    Buffer.alloc(32),
+  ]).toString("base64");
+  return Buffer.from(
+    `untrusted comment: minisign public key ${id}\n${line}\n`,
+  ).toString("base64");
+}
+
+/** A `.sig` as `tauri signer sign` writes it, by key id `id`. */
+function updaterSignature(id) {
+  const line = Buffer.concat([
+    Buffer.from("ED"),
+    Buffer.from(id, "hex"),
+    Buffer.alloc(64),
+  ]).toString("base64");
+  return Buffer.from(
+    `untrusted comment: signature from tauri secret key\n${line}\ntrusted comment: timestamp:1\tfile:x\n${Buffer.alloc(64).toString("base64")}\n`,
+  ).toString("base64");
+}
+
+const KEY_ID = "0123456789abcdef";
+
+test("auto-update: the Windows and Linux builds bake in the public key and channel, or nothing", () => {
+  const linux = step("linux", "updater");
+  const windows = step("windows", "updater");
+  expect(windows.run).toBe(linux.run);
+  expect(linux.env).toEqual(windows.env);
+  expect(linux.env.PUBKEY).toBe(expression("vars.DEVICE_UPDATER_PUBKEY"));
+  expect(linux.env.CHANNEL).toBe(expression("needs.tag-check.outputs.channel"));
+  expect(workflow.jobs.linux.outputs.updater).toBe(
+    expression("steps.updater.outputs.enabled"),
+  );
+  expect(workflow.jobs.windows.outputs.updater).toBe(
+    expression("steps.updater.outputs.enabled"),
+  );
+  // macOS has no updater yet: no overlay, so its app has none.
+  expect(workflow.jobs.macos.steps.some((s) => s.id === "updater")).toBe(false);
+  // Each bundle step adds the overlay only when the step made one.
+  for (const job of ["linux", "windows"]) {
+    const bundle = workflow.jobs[job].steps.find((s) =>
+      String(s.run ?? "").includes("tauri build"),
+    );
+    expect(bundle.env.UPDATER_CONFIG).toBe(
+      expression("steps.updater.outputs.config"),
+    );
+    expect(bundle.run).toContain('configs+=(--config "$UPDATER_CONFIG")');
+    const at = workflow.jobs[job].steps.indexOf(bundle);
+    expect(
+      workflow.jobs[job].steps.findIndex((s) => s.id === "updater"),
+    ).toBeLessThan(at);
+  }
+
+  const out = join(scratch(), "updater.conf.json");
+  const off = run("linux", "updater", {
+    PUBKEY: "",
+    CHANNEL: "stable",
+    REPOSITORY: "o/r",
+    OUT: out,
+  });
+  expect(off.status).toBe(0);
+  expect(off.outputs).toEqual({ enabled: "false" });
+  expect(existsSync(out)).toBe(false);
+
+  const pubkey = updaterPubkey(KEY_ID);
+  for (const channel of ["stable", "beta"]) {
+    const on = run("linux", "updater", {
+      PUBKEY: pubkey,
+      CHANNEL: channel,
+      REPOSITORY: "o/r",
+      OUT: out,
+    });
+    expect(on.status).toBe(0);
+    expect(on.outputs).toEqual({ enabled: "true", config: out });
+    expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({
+      bundle: { createUpdaterArtifacts: false },
+      plugins: {
+        updater: { pubkey },
+        "xiongbao-device-update": { channel, repository: "o/r" },
+      },
+    });
+  }
+  for (const env of [
+    { PUBKEY: pubkey, CHANNEL: "" },
+    { PUBKEY: pubkey, CHANNEL: "nightly" },
+    { PUBKEY: "not a key", CHANNEL: "stable" },
+    { PUBKEY: Buffer.from("hello\n").toString("base64"), CHANNEL: "stable" },
+  ]) {
+    const refused = run("linux", "updater", {
+      ...env,
+      REPOSITORY: "o/r",
+      OUT: join(scratch(), "x.json"),
+    });
+    expect(refused.status).not.toBe(0);
+    expect(refused.outputs).toEqual({});
+  }
+});
+
+test("auto-update: both installers have the updater or neither, and the notes say which", () => {
+  const decide = (LINUX_UPDATER, WINDOWS_UPDATER) =>
+    run("assemble", "updater", { LINUX_UPDATER, WINDOWS_UPDATER });
+  expect(decide("true", "true").outputs).toEqual({ updater: "true" });
+  expect(decide("false", "false").outputs).toEqual({ updater: "false" });
+  for (const [a, b] of [
+    ["true", "false"],
+    ["false", "true"],
+    ["", ""],
+    ["true", ""],
+  ]) {
+    const refused = decide(a, b);
+    expect(refused.status).not.toBe(0);
+    expect(refused.outputs).toEqual({});
+  }
+  expect(workflow.jobs.assemble.outputs.updater).toBe(
+    expression("steps.updater.outputs.updater"),
+  );
+
+  const notes = (UPDATER, CHANNEL) => {
+    const cwd = scratch();
+    mkdirSync(join(cwd, "dist"));
+    writeFileSync(join(cwd, "dist", "xiongbao-device_0.1.0_amd64.deb"), "deb");
+    writeFileSync(
+      join(cwd, "dist", "xiongbao-device_0.1.0_x64-setup.exe"),
+      "exe",
+    );
+    const result = run(
+      "assemble",
+      "assets",
+      {
+        TAG: "device-v0.1.0",
+        VERSION: "0.1.0",
+        SIGNED: "false",
+        UNSIGNED: "Windows",
+        WINDOWS_SIGNED: "false",
+        WINDOWS_PUBLISHER: "",
+        MACOS_SIGNED: "skipped",
+        MACOS_TEAM: "",
+        COMMIT: "abc",
+        UPDATER,
+        CHANNEL,
+      },
+      cwd,
+    );
+    expect(result.status).toBe(0);
+    return readFileSync(join(cwd, "notes.md"), "utf8");
+  };
+  expect(notes("false", "stable")).toContain(
+    "本版本没有自动更新，新版本需要重新下载安装。",
+  );
+  const beta = notes("true", "beta");
+  expect(beta).toContain("**自动更新**");
+  expect(beta).toContain("内测通道");
+  expect(beta).not.toContain("本版本没有自动更新");
+  expect(notes("true", "stable")).toContain("正式通道");
+});
+
+test("auto-update: publish refuses a half-set updater key before anything is published", () => {
+  const steps = workflow.jobs.publish.steps;
+  const ids = steps.map((s) => s.id);
+  expect(ids.indexOf("updater-key")).toBeLessThan(ids.indexOf("updater"));
+  expect(ids.indexOf("updater")).toBeLessThan(ids.indexOf("publish"));
+  const key = step("publish", "updater-key");
+  expect(key.env.UPDATER).toBe(expression("needs.assemble.outputs.updater"));
+  // Only whether each secret is set reaches this script.
+  expect(key.env.HAS_DEVICE_UPDATER_PRIVATE_KEY).toBe(
+    expression("secrets.DEVICE_UPDATER_PRIVATE_KEY != ''"),
+  );
+  const check = (env) =>
+    run("publish", "updater-key", {
+      PUBKEY: "k",
+      HAS_DEVICE_UPDATER_PRIVATE_KEY: "true",
+      HAS_DEVICE_UPDATER_PRIVATE_KEY_PASSWORD: "true",
+      ...env,
+    });
+  expect(check({ UPDATER: "false", PUBKEY: "" }).status).toBe(0);
+  expect(check({ UPDATER: "true" }).status).toBe(0);
+  for (const env of [
+    { UPDATER: "" },
+    { UPDATER: "yes" },
+    { UPDATER: "true", PUBKEY: "" },
+    { UPDATER: "true", HAS_DEVICE_UPDATER_PRIVATE_KEY: "false" },
+    { UPDATER: "true", HAS_DEVICE_UPDATER_PRIVATE_KEY_PASSWORD: "false" },
+  ]) {
+    expect(check(env).status).not.toBe(0);
+  }
+  // The signing step and its tools run only for installers built with the updater.
+  for (const s of steps.slice(
+    ids.indexOf("updater-key") + 1,
+    ids.indexOf("updater") + 1,
+  )) {
+    expect(s.if).toBe(expression("needs.assemble.outputs.updater == 'true'"));
+  }
+});
+
+/** Runs publish's signing step over two installers, with a stub `tauri` that signs as key `signedBy`. */
+function signUpdates(signedBy, pubkeyId = KEY_ID, files = ["exe", "deb"]) {
+  const cwd = scratch();
+  const dist = join(cwd, "release", "dist");
+  mkdirSync(dist, { recursive: true });
+  const names = {
+    exe: "xiongbao-device_0.2.22_x64-setup.exe",
+    deb: "xiongbao-device_0.2.22_amd64.deb",
+  };
+  for (const file of files) writeFileSync(join(dist, names[file]), file);
+  const sums = spawnSync(
+    "sha256sum",
+    files.map((f) => names[f]),
+    {
+      cwd: dist,
+      encoding: "utf8",
+    },
+  );
+  writeFileSync(join(dist, "SHA256SUMS"), sums.stdout);
+  const sig = join(cwd, "stub.sig");
+  writeFileSync(sig, updaterSignature(signedBy));
+  const tauri = join(cwd, "tauri");
+  const calls = join(cwd, "tauri-calls");
+  writeFileSync(
+    tauri,
+    `#!/usr/bin/env bash\nprintf '%s|%s\\n' "$*" "$TAURI_SIGNING_PRIVATE_KEY" >> ${JSON.stringify(calls)}\ncp ${JSON.stringify(sig)} "$3.sig"\n`,
+  );
+  chmodSync(tauri, 0o755);
+  const result = run(
+    "publish",
+    "updater",
+    {
+      TAURI: tauri,
+      TAURI_SIGNING_PRIVATE_KEY: "secret-key",
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "pw",
+      PUBKEY: updaterPubkey(pubkeyId),
+      TAG: "device-v0.2.22-rc.1",
+      VERSION: "0.2.22",
+      REPOSITORY: "o/r",
+    },
+    cwd,
+  );
+  return { ...result, cwd, sig: readFileSync(sig, "utf8"), calls };
+}
+
+test("auto-update: publish signs both installers with the key the app trusts and writes latest.json", () => {
+  const signed = signUpdates(KEY_ID);
+  expect(signed.status).toBe(0);
+  const updater = join(signed.cwd, "release", "updater");
+  const manifest = JSON.parse(
+    readFileSync(join(updater, "latest.json"), "utf8"),
+  );
+  const base = "https://github.com/o/r/releases/download/device-v0.2.22-rc.1";
+  expect(manifest).toMatchObject({
+    version: "0.2.22",
+    platforms: {
+      "windows-x86_64": {
+        url: `${base}/xiongbao-device_0.2.22_x64-setup.exe`,
+        signature: signed.sig,
+      },
+      "linux-x86_64-deb": {
+        url: `${base}/xiongbao-device_0.2.22_amd64.deb`,
+        signature: signed.sig,
+      },
+    },
+  });
+  expect(Object.keys(manifest.platforms).sort()).toEqual([
+    "linux-x86_64-deb",
+    "windows-x86_64",
+  ]);
+  expect(manifest.pub_date).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  // The key reached the CLI through env, never on its command line; dist still holds installers only.
+  for (const line of readFileSync(signed.calls, "utf8").trim().split("\n")) {
+    const [args, env] = line.split("|");
+    expect(args).toMatch(/^signer sign release\/dist\/xiongbao-device_/);
+    expect(args).not.toContain("secret-key");
+    expect(env).toBe("secret-key");
+  }
+  expect(
+    spawnSync("ls", [join(signed.cwd, "release", "dist")], {
+      encoding: "utf8",
+    })
+      .stdout.split("\n")
+      .filter(Boolean),
+  ).toEqual([
+    "SHA256SUMS",
+    "xiongbao-device_0.2.22_amd64.deb",
+    "xiongbao-device_0.2.22_x64-setup.exe",
+  ]);
+
+  // Signed by another key than the one in the app: nothing to publish.
+  const wrong = signUpdates("fedcba9876543210");
+  expect(wrong.status).not.toBe(0);
+  expect(wrong.log).toContain("the app would refuse the update");
+  expect(existsSync(join(wrong.cwd, "release", "updater", "latest.json"))).toBe(
+    false,
+  );
+  // An installer missing from dist: no manifest.
+  const missing = signUpdates(KEY_ID, KEY_ID, ["exe"]);
+  expect(missing.status).not.toBe(0);
+  expect(
+    existsSync(join(missing.cwd, "release", "updater", "latest.json")),
+  ).toBe(false);
+});
+
+test("auto-update: latest.json and the signatures go up with the release", () => {
+  const cwd = scratch();
+  mkdirSync(join(cwd, "release", "dist"), { recursive: true });
+  mkdirSync(join(cwd, "release", "updater"));
+  mkdirSync(join(cwd, "evidence"));
+  writeFileSync(join(cwd, "release", "notes.md"), "notes\n");
+  writeFileSync(join(cwd, "release", "dist", "a.exe"), "installer");
+  writeFileSync(
+    join(cwd, "release", "dist", "SHA256SUMS"),
+    spawnSync("sha256sum", ["a.exe"], {
+      cwd: join(cwd, "release", "dist"),
+      encoding: "utf8",
+    }).stdout,
+  );
+  writeFileSync(join(cwd, "release", "updater", "a.exe.sig"), "sig");
+  writeFileSync(join(cwd, "release", "updater", "latest.json"), "{}");
+  for (const os of ["linux", "windows"])
+    writeFileSync(
+      join(cwd, "evidence", `device-clean-${os}-evidence.txt`),
+      "RESULT: PASS\n",
+    );
+  const bin = join(cwd, "bin");
+  mkdirSync(bin);
+  const calls = join(cwd, "gh-calls");
+  writeFileSync(
+    join(bin, "gh"),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > ${JSON.stringify(calls)}\n`,
+  );
+  chmodSync(join(bin, "gh"), 0o755);
+  const result = run(
+    "publish",
+    "publish",
+    {
+      TAG: "device-v0.1.0",
+      TITLE: "t",
+      GH_TOKEN: "x",
+      GH_REPO: "o/r",
+      PRERELEASE: "true",
+      SIGNED: "false",
+    },
+    cwd,
+    `${bin}:${process.env.PATH}`,
+  );
+  expect(result.status).toBe(0);
+  expect(readFileSync(calls, "utf8").trim().split("\n").slice(2, 8)).toEqual([
+    "device-v0.1.0",
+    "release/dist/SHA256SUMS",
+    "release/dist/a.exe",
+    "release/updater/a.exe.sig",
+    "release/updater/latest.json",
+    ...EVIDENCE.slice(0, 1),
+  ]);
 });
