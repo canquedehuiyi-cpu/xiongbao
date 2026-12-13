@@ -28,26 +28,38 @@ pub const WIDTH: f64 = 1280.0;
 pub const HEIGHT: f64 = 820.0;
 
 /// Where the window goes on a monitor whose work area (the screen without the taskbar) is
-/// `area_x, area_y, area_w, area_h` in physical pixels at `scale`: its preferred size, shrunk to
-/// 92% of the work area when that is smaller, centred in it. Physical `(x, y, w, h)`.
+/// `area_x, area_y, area_w, area_h` in physical pixels at `scale`, for a window whose title bar and
+/// borders add `frame_w, frame_h` to its content. The whole window, frame included, gets its
+/// preferred size, shrunk to 92% of the work area when that is smaller, centred in it. Returns the
+/// outer position and the content (inner) size, physical: `(x, y, inner_w, inner_h)`.
 ///
 /// Placed by hand rather than with the builder's `center()`, which on a scaled Windows display put
 /// the window partly above the screen, its title bar out of reach.
-pub fn fit(area_x: i32, area_y: i32, area_w: u32, area_h: u32, scale: f64) -> (i32, i32, u32, u32) {
+#[allow(clippy::too_many_arguments)]
+pub fn fit(
+    area_x: i32,
+    area_y: i32,
+    area_w: u32,
+    area_h: u32,
+    scale: f64,
+    frame_w: u32,
+    frame_h: u32,
+) -> (i32, i32, u32, u32) {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
     };
-    let w = ((WIDTH * scale).round() as u32)
-        .min((area_w as f64 * 0.92) as u32)
-        .max(1);
-    let h = ((HEIGHT * scale).round() as u32)
-        .min((area_h as f64 * 0.92) as u32)
-        .max(1);
-    let x = area_x + ((area_w.saturating_sub(w)) / 2) as i32;
-    let y = area_y + ((area_h.saturating_sub(h)) / 2) as i32;
-    (x, y, w, h)
+    let outer_w = ((WIDTH * scale).round() as u32 + frame_w).min((area_w as f64 * 0.92) as u32);
+    let outer_h = ((HEIGHT * scale).round() as u32 + frame_h).min((area_h as f64 * 0.92) as u32);
+    let x = area_x + (area_w.saturating_sub(outer_w) / 2) as i32;
+    let y = area_y + (area_h.saturating_sub(outer_h) / 2) as i32;
+    (
+        x,
+        y,
+        outer_w.saturating_sub(frame_w).max(1),
+        outer_h.saturating_sub(frame_h).max(1),
+    )
 }
 
 /// What to do with a navigation of the window's own page.
@@ -145,19 +157,20 @@ mod tests {
 
     #[test]
     fn the_window_fits_inside_the_work_area() {
-        // A 1920x1080 screen at 150% with a 48 px taskbar: 1280x820 logical is 1920x1230
-        // physical, too big, so it shrinks and stays inside.
-        let (x, y, w, h) = fit(0, 0, 1920, 1032, 1.5);
+        // A 1920x1080 screen at 150% with a 48 px taskbar and a 16x59 px frame: 1280x820 logical
+        // is 1920x1230 physical, too big, so the whole window, frame included, shrinks to fit.
+        let (x, y, w, h) = fit(0, 0, 1920, 1032, 1.5, 16, 59);
         assert!(x >= 0 && y >= 0);
-        assert!(x as u32 + w <= 1920 && y as u32 + h <= 1032);
-        assert_eq!((w, h), (1766, 949));
-        // Room to spare: the preferred size, centred.
-        assert_eq!(fit(0, 0, 2560, 1400, 1.0), (640, 290, 1280, 820));
+        assert!(x as u32 + w + 16 <= 1920 && y as u32 + h + 59 <= 1032);
+        assert_eq!((x, y, w, h), (77, 41, 1750, 890));
+        // Room to spare: the preferred size, centred with its frame.
+        assert_eq!(fit(0, 0, 2560, 1400, 1.0, 0, 0), (640, 290, 1280, 820));
+        assert_eq!(fit(0, 0, 2560, 1400, 1.0, 16, 40), (632, 270, 1280, 820));
         // A second monitor to the left keeps its own origin.
-        let (x, y, ..) = fit(-1920, 0, 1920, 1040, 1.0);
+        let (x, y, ..) = fit(-1920, 0, 1920, 1040, 1.0, 0, 0);
         assert_eq!((x, y), (-1600, 110));
         // A nonsense scale is treated as 1.
-        assert_eq!(fit(0, 0, 2560, 1400, 0.0), (640, 290, 1280, 820));
+        assert_eq!(fit(0, 0, 2560, 1400, 0.0, 0, 0), (640, 290, 1280, 820));
     }
 
     #[test]

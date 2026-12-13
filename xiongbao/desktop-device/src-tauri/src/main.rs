@@ -535,12 +535,22 @@ fn place_workspace(window: &tauri::WebviewWindow) {
         return;
     };
     let area = monitor.work_area();
+    // What the title bar and borders add, so the whole window fits, not only its content.
+    let (frame_w, frame_h) = match (window.outer_size(), window.inner_size()) {
+        (Ok(outer), Ok(inner)) => (
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        ),
+        _ => (0, 0),
+    };
     let (x, y, w, h) = workspace::fit(
         area.position.x,
         area.position.y,
         area.size.width,
         area.size.height,
         monitor.scale_factor(),
+        frame_w,
+        frame_h,
     );
     let _ = window.set_size(tauri::PhysicalSize::new(w, h));
     let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
