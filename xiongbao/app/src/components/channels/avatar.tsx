@@ -1,7 +1,10 @@
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import Avatar from "boring-avatars";
 import { memo, type ReactNode, useContext } from "react";
-import { AbstractAvatar } from "@/components/agents/abstract-avatar";
+import {
+  AbstractAvatar,
+  type AvatarMotionPolicy,
+} from "@/components/agents/abstract-avatar";
 import { useBotLook } from "@/components/agents/bot-look";
 import { BotOrb } from "@/components/agents/bot-orb";
 import type { AvatarMotionState } from "@/components/portraits/preset-animations";
@@ -29,6 +32,8 @@ export const ChannelAvatar = memo(function ChannelAvatar({
   size = 32,
   typing = false,
   motion,
+  motionPolicy,
+  hovered,
   motionIds,
   groupId,
 }: {
@@ -43,6 +48,10 @@ export const ChannelAvatar = memo(function ChannelAvatar({
    * or no video, falls back to the still picture).
    */
   motion?: AvatarMotionState;
+  /** Playback policy forwarded to `AbstractAvatar` ("always" | "hover" | "never"). */
+  motionPolicy?: AvatarMotionPolicy;
+  /** External hover state from enclosing row/card when `motionPolicy="hover"`. */
+  hovered?: boolean;
   /** Limit `motion` to these participants, so a group animates only whoever is speaking. */
   motionIds?: readonly string[];
 }) {
@@ -53,6 +62,8 @@ export const ChannelAvatar = memo(function ChannelAvatar({
       id,
       faceSize,
       motionIds && !motionIds.includes(id) ? undefined : motion,
+      motionIds && !motionIds.includes(id) ? undefined : motionPolicy,
+      hovered,
     );
   const avatar =
     participantIds.length === 1 ? (
@@ -139,17 +150,41 @@ const ORB_PAIR: Layout = {
   ],
 };
 
-function boringFace(id: string, size: number, motion?: AvatarMotionState) {
+function boringFace(
+  id: string,
+  size: number,
+  motion?: AvatarMotionState,
+  motionPolicy?: AvatarMotionPolicy,
+  hovered?: boolean,
+) {
   return (
-    <ChosenPortrait id={id} motion={motion} size={size}>
+    <ChosenPortrait
+      hovered={hovered}
+      id={id}
+      motion={motion}
+      motionPolicy={motionPolicy}
+      size={size}
+    >
       <Avatar className="size-full" name={id} size={size} />
     </ChosenPortrait>
   );
 }
 
-function orbFace(id: string, size: number, motion?: AvatarMotionState) {
+function orbFace(
+  id: string,
+  size: number,
+  motion?: AvatarMotionState,
+  motionPolicy?: AvatarMotionPolicy,
+  hovered?: boolean,
+) {
   return (
-    <ChosenPortrait id={id} motion={motion} size={size}>
+    <ChosenPortrait
+      hovered={hovered}
+      id={id}
+      motion={motion}
+      motionPolicy={motionPolicy}
+      size={size}
+    >
       <OrbFace id={id} size={size} />
     </ChosenPortrait>
   );
@@ -163,18 +198,28 @@ function orbFace(id: string, size: number, motion?: AvatarMotionState) {
 export function ChosenPortrait({
   id,
   motion,
+  motionPolicy,
+  hovered,
   size,
   children,
 }: {
   id: string;
   motion?: AvatarMotionState;
+  motionPolicy?: AvatarMotionPolicy;
+  hovered?: boolean;
   size: number;
   children: ReactNode;
 }) {
   const queryClient = useContext(QueryClientContext);
   if (!queryClient) return children;
   return (
-    <ChosenPortraitFace id={id} motion={motion} size={size}>
+    <ChosenPortraitFace
+      hovered={hovered}
+      id={id}
+      motion={motion}
+      motionPolicy={motionPolicy}
+      size={size}
+    >
       {children}
     </ChosenPortraitFace>
   );
@@ -183,11 +228,15 @@ export function ChosenPortrait({
 function ChosenPortraitFace({
   id,
   motion,
+  motionPolicy,
+  hovered,
   size,
   children,
 }: {
   id: string;
   motion?: AvatarMotionState;
+  motionPolicy?: AvatarMotionPolicy;
+  hovered?: boolean;
   size: number;
   children: ReactNode;
 }) {
@@ -197,7 +246,9 @@ function ChosenPortraitFace({
     <span className="block size-full overflow-hidden rounded-full">
       <AbstractAvatar
         decorative
+        hovered={hovered}
         motion={motion}
+        motionPolicy={motionPolicy}
         name=""
         portrait={{ kind: "coworker", id }}
         seed={id}

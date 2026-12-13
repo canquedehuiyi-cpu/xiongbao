@@ -1,14 +1,94 @@
 import { QueryClientContext } from "@tanstack/react-query";
 import Avatar from "boring-avatars";
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { useBotLook } from "@/components/agents/bot-look";
 import { BotOrb } from "@/components/agents/bot-orb";
 import {
   AVATAR_MOTION_CLASS,
   type AvatarMotionState,
 } from "@/components/portraits/preset-animations";
-import { usePortraitSrc, usePortraitVideo } from "@/components/portraits/use-portrait";
+import {
+  usePortraitSrc,
+  usePortraitVideo,
+} from "@/components/portraits/use-portrait";
 import type { PortraitKind } from "@/lib/portraits/queries";
+
+/** 头像动效播放策略：always 常播（视口内）、hover 悬停播放、never 静态封面。 */
+export type AvatarMotionPolicy = "always" | "hover" | "never";
+
+/** 同一屏最多同时播放的动态头像视频数，防止多行列表同时解码拖垮 GPU。 */
+export const MAX_CONCURRENT_AVATAR_VIDEOS = 8;
+/** 尺寸 ≤ 32px 的小头像永远保持静态，避免视觉噪点与解码浪费。 */
+const MIN_ANIMATED_AVATAR_SIZE = 33;
+
+const activeVideoSlots = new Set<string>();
+const slotListeners = new Set<() => void>();
+
+function notifySlotListeners() {
+  for (const listener of slotListeners) listener();
+}
+
+function tryAcquireVideoSlot(id: string): boolean {
+  if (activeVideoSlots.has(id)) return true;
+  if (activeVideoSlots.size >= MAX_CONCURRENT_AVATAR_VIDEOS) return false;
+  activeVideoSlots.add(id);
+  return true;
+}
+
+function releaseVideoSlot(id: string) {
+  if (activeVideoSlots.delete(id)) notifySlotListeners();
+}
+
+function useVideoPlaybackSlot(wantsSlot: boolean): boolean {
+  const slotId = useId();
+  const [granted, setGranted] = useState<boolean>(() =>
+    wantsSlot ? tryAcquireVideoSlot(slotId) : false,
+  );
+
+  useEffect(() => {
+    if (!wantsSlot) {
+      releaseVideoSlot(slotId);
+      setGranted(false);
+      return;
+    }
+    const sync = () => {
+      setGranted(tryAcquireVideoSlot(slotId));
+    };
+    sync();
+    slotListeners.add(sync);
+    return () => {
+      slotListeners.delete(sync);
+      releaseVideoSlot(slotId);
+    };
+  }, [slotId, wantsSlot]);
+
+  return wantsSlot && granted;
+}
+
+function useInViewport(
+  ref: React.RefObject<HTMLSpanElement | null>,
+  enabled: boolean,
+): boolean {
+  const [inView, setInView] = useState(true);
+  useEffect(() => {
+    if (!enabled || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const node = ref.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) setInView(entry.isIntersecting);
+      },
+      { rootMargin: "40px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [enabled, ref]);
+  return inView;
+}
 
 type FaceProps = {
   name: string;
@@ -29,6 +109,14 @@ type FaceProps = {
    * still: a list never plays a video on its own, and a detail view plays only the state it is in.
    */
   motion?: AvatarMotionState;
+  /**
+   * Playback policy: `"always"` plays while visible in viewport (up to 8 concurrent), `"hover"`
+   * plays only while hovered (by parent `hovered` prop or pointer over the avatar), `"never"`
+   * stays static. Defaults to `"always"` when `motion` is supplied without a policy, else `"never"`.
+   */
+  motionPolicy?: AvatarMotionPolicy;
+  /** External hover signal from an enclosing row or card when `motionPolicy="hover"`. */
+  hovered?: boolean;
 };
 
 /** A coworker's avatar: a chosen portrait, else its orb, or its face in a skin that has not opted in to orbs. */
@@ -52,14 +140,20 @@ function PortraitFace(
   },
 ) {
   const src = usePortraitSrc(props.portrait.kind, props.portrait.id);
+  const effectivePolicy: AvatarMotionPolicy =
+    props.motionPolicy ?? (props.motion ? "always" : "never");
+  const requestedMotion: AvatarMotionState | undefined =
+    effectivePolicy === "never" ? undefined : (props.motion ?? "idle");
   const videoUrl = usePortraitVideo(
     props.portrait.kind,
     props.portrait.id,
-    props.motion,
+    requestedMotion,
   );
   return (
     <Face
       {...props}
+      motion={requestedMotion}
+      motionPolicy={effectivePolicy}
       src={src ?? undefined}
       videoUrl={videoUrl ?? undefined}
     />
@@ -93,19 +187,49 @@ function Face({
   src,
   videoUrl,
   motion,
+  motionPolicy,
+  hovered = false,
   look,
 }: FaceProps & {
   src?: string;
   videoUrl?: string;
   look: "orb" | "face";
 }) {
+  const containerRef = useRef<HTMLSpanElement>(null);
+  const [selfHovered, setSelfHovered] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
   // A failed video stays failed only for that URL: a replacement upload retries playback.
   useEffect(() => {
     if (videoUrl) setVideoFailed(false);
   }, [videoUrl]);
+
   const prefersReducedMotion = usePrefersReducedMotion();
-  const motionClass = motion ? AVATAR_MOTION_CLASS[motion] : undefined;
+  const effectivePolicy: AvatarMotionPolicy =
+    motionPolicy ?? (motion ? "always" : "never");
+  const sizeAllowsMotion = size >= MIN_ANIMATED_AVATAR_SIZE;
+  const activeHover = hovered || selfHovered;
+  const wantsMotion =
+    sizeAllowsMotion &&
+    !prefersReducedMotion &&
+    Boolean(motion) &&
+    (effectivePolicy === "always" ||
+      (effectivePolicy === "hover" && activeHover));
+
+  const inView = useInViewport(containerRef, wantsMotion && Boolean(videoUrl));
+  const wantsVideo = Boolean(videoUrl) && wantsMotion && !videoFailed && inView;
+  const videoSlotGranted = useVideoPlaybackSlot(wantsVideo);
+
+  const motionClass =
+    wantsMotion && motion ? AVATAR_MOTION_CLASS[motion] : undefined;
+
+  const hoverHandlers =
+    effectivePolicy === "hover"
+      ? {
+          onMouseEnter: () => setSelfHovered(true),
+          onMouseLeave: () => setSelfHovered(false),
+        }
+      : undefined;
+
   // A skin that draws coworkers as orbs still shows a portrait somebody chose for them.
   if (look === "orb" && !src) {
     const orb = <BotOrb name={name} seed={seed} size={size} />;
@@ -128,7 +252,7 @@ function Face({
     );
   }
   const drawing =
-    videoUrl && motion && !videoFailed && !prefersReducedMotion ? (
+    videoUrl && wantsVideo && videoSlotGranted ? (
       <video
         autoPlay
         className="size-full object-cover"
@@ -160,8 +284,10 @@ function Face({
   if (decorative) {
     return (
       <span
+        {...hoverHandlers}
         aria-hidden="true"
         className={`inline-flex shrink-0 overflow-hidden rounded-[30%] ${motionClass ?? ""}`}
+        ref={containerRef}
         style={{ height: size, width: size }}
       >
         {drawing}
@@ -170,9 +296,11 @@ function Face({
   }
   return (
     <span
-      role="img"
+      {...hoverHandlers}
       aria-label={name}
       className={`inline-flex shrink-0 overflow-hidden rounded-[30%] ${motionClass ?? ""}`}
+      ref={containerRef}
+      role="img"
       style={{ height: size, width: size }}
     >
       {/* The drawing carries its own role; hidden so the coworker is announced once, by name. */}
