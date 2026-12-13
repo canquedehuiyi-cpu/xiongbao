@@ -123,11 +123,11 @@ const teamMember = (id: string, name: string, title: string) => ({
   title,
   roleDescription: `端到端测试里的${title}。`,
   avatarSeed: id,
-  portrait: "programmer",
+  portrait: "programmer" as const,
   department: "研发部",
   type: "built_in" as const,
   configuration: { systemPrompt: `你是${title}。` },
-  skills: [],
+  skills: [] as string[],
 });
 const teams: PackageTeam[] = [
   {
