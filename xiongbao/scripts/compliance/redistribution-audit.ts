@@ -173,7 +173,15 @@ export function auditRedistributionCompliance(options: {
           });
           continue;
         }
-        const blocked = nonRedistributableBySlug.get(slug);
+        // 包里这条自己声明了可再分发（熊宝自写的 `skill-creator` 和锁文件里官方插件同名）：以它自己的声明为准，
+        // 不按同名的锁文件条目算泄漏。
+        const ownRedistributable =
+          ownRedist === true ||
+          (typeof ownRedist === "string" &&
+            ownRedist.trim().toLowerCase() === "true");
+        const blocked = ownRedistributable
+          ? undefined
+          : nonRedistributableBySlug.get(slug);
         if (blocked) {
           seenSlugs.add(slug);
           packageLeaks.push({

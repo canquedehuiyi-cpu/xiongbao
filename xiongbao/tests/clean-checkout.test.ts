@@ -45,8 +45,6 @@ describe("a clone that has only run bun install", () => {
       "model.yaml",
       "knowledge.yaml",
       "skills.yaml",
-      "connectors.yaml",
-      "teams.yaml",
       ...readdirSync(join(directory, "agents"))
         .filter((name) => /\.ya?ml$/.test(name))
         .map((name) => `agents/${name}`),

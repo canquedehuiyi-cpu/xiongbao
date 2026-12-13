@@ -23,9 +23,10 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
  * Ticket 024 acceptance (spec G1, test decision #3) plus the P2 port acceptance (§P2): the 熊宝
- * package is a package the loader accepts, it says the product's own name, it carries the ported
- * capability block (23 coworkers, 60 skills, 3 teams, 3 connectors), and applying it twice is one
- * application.
+ * package is a package the loader accepts, it says the product's own name, it carries only what it
+ * may redistribute (交付前审计 T-17: the WorkBuddy marketplace snapshots marked `redistributable: false`
+ * -- 22 coworkers, their 3 teams, their skills and 3 connectors -- were taken out of the default
+ * package), and applying it twice is one application.
  *
  * The second part is the one that matters after an update. A package is re-read on every boot,
  * so an upsert that is not idempotent would duplicate coworkers in each person's workspace the first
@@ -42,11 +43,10 @@ const seedIds = [
   "qa-engineer",
   "ops-assistant",
 ];
-const PORTED_AGENT_COUNT = 23;
-const PORTED_SKILL_COUNT = 82;
-const PORTED_ASSET_FILE_COUNT = 473;
-const PORTED_SKILLS_WITH_ASSETS = 30;
-const BOT_GRANT_EDGE_COUNT = 15;
+const PORTED_AGENT_COUNT = 1;
+const PORTED_SKILL_COUNT = 9;
+const PORTED_ASSET_FILE_COUNT = 47;
+const PORTED_SKILLS_WITH_ASSETS = 6;
 
 const loaded = await loadTenantPackage("../examples/xiongbao");
 
@@ -84,9 +84,6 @@ test("every preset coworker in the package has a Chinese display name, not a raw
       "你是 xtgxiso",
     );
   }
-  expect(
-    loaded.agents.find((entry) => entry.id === "xtgxiso-windows-pc-care")?.name,
-  ).toBe("电脑管家");
 });
 
 test("every preset coworker in the package has a Chinese job title, with no English and no internal slug", () => {
@@ -100,7 +97,6 @@ test("every preset coworker in the package has a Chinese job title, with no Engl
     loaded.agents.find((entry) => entry.id === id)?.title;
   expect(titleOf("general-assistant")).toBe("通用助理");
   expect(titleOf("ops-assistant")).toBe("运营专员");
-  expect(titleOf("guizang-renderer")).toBe("中文幻灯片生成");
 });
 
 test("every preset coworker in the package has a full persona in all three parts", () => {
@@ -124,7 +120,7 @@ test("every preset coworker in the package has a full persona in all three parts
   }
 });
 
-test("the package declares the product, five seed coworkers, the ported twenty-three, and the navigation entries", () => {
+test("the package declares the product, five seed coworkers, the one ported coach, and the navigation entries", () => {
   // collectAgents reads agents.yaml first, then agents/ in filename order, so the five seeds stay in
   // front and the ported block trails them.
   expect(
@@ -138,8 +134,8 @@ test("the package declares the product, five seed coworkers, the ported twenty-t
   expect(
     loaded.agents.find((entry) => entry.id === "backend-engineer")?.title,
   ).toBe("后端开发");
-  // Four declared channels plus one per ported team.
-  expect(loaded.channels.length).toBe(7);
+  // The four declared channels; no ported team ships, so none is added.
+  expect(loaded.channels.length).toBe(4);
 });
 
 test("the default conversation is the person's own 分身, and the shared Bot does not claim to be it", () => {
@@ -177,59 +173,38 @@ test("the default conversation is the person's own 分身, and the shared Bot do
   expect(shared?.skills).toEqual(["bot-creator", "skill-creator"]);
 });
 
-test("the ported capability block lands whole: three teams, three connectors, seeded leads, avatar seeds", () => {
+test("only redistributable capabilities ship: no teams, no connectors, the coach and its MIT skills", () => {
   /*
-   * `teams` and `connectors` are optional on `TenantPackage` — a deployment need not ship either —
-   * so the assertions below have to say they are here before reading them. Throwing is the point:
-   * a package that quietly lost its teams should fail this test, not skip its checks.
+   * 交付前审计 T-17: everything left in the package says `redistributable: true` in the capability
+   * manifest, and `scripts/compliance/redistribution-audit.ts --strict` (run in CI) holds it there. The
+   * teams and connectors that came from the WorkBuddy marketplace are gone; GitHub stays reachable
+   * through the built-in connector catalogue.
    */
-  const { teams, connectors } = loaded;
-  if (!teams) throw new Error("the package ships no teams");
-  if (!connectors) throw new Error("the package ships no connectors");
-  // Teams: ids, and each materialises as a channel under its own id (4b-B1).
-  expect(teams.map((team) => team.id).sort()).toEqual([
-    "gstack",
-    "humanize-ppt-team",
-    "software-company",
-  ]);
-  for (const team of teams) {
-    const channel = loaded.channels.find((entry) => entry.id === team.id);
-    expect(channel).toBeDefined();
-    expect(channel?.permittedAgents).toContain(team.lead);
-  }
-  // The lead's prompt carries its team, so a seeded lead knows who it leads.
-  const lead = loaded.agents.find((entry) => entry.id === "software-team-lead");
-  expect(lead?.configuration.systemPrompt as string).toContain("你的团队");
+  expect(loaded.teams ?? []).toEqual([]);
+  expect(loaded.connectors ?? []).toEqual([]);
+  for (const gone of [
+    "software-team-lead",
+    "gstack-lead",
+    "xtgxiso-windows-pc-care",
+  ])
+    expect(loaded.agents.some((entry) => entry.id === gone)).toBeFalse();
+  for (const gone of [
+    "dev-expert--skillhub",
+    "token-efficient-dev",
+    "persona-gstack-lead",
+  ])
+    expect(loaded.skills.some((entry) => entry.slug === gone)).toBeFalse();
 
-  // Connectors: the three authorised ones, with the auth the build can actually serve. tencent-docs
-  // has no catalogue entry, so `user-oauth` there would be refused at sync (ad5b738c) — the
-  // assembler downgrades it to `deployment-bearer`, stated in connectors.yaml itself.
-  expect(connectors.map((entry) => entry.id).sort()).toEqual([
-    "github",
-    "tapd",
-    "tencent-docs",
-  ]);
-  expect(connectors.find((entry) => entry.id === "github")?.auth).toBe(
-    "user-oauth",
-  );
-  expect(connectors.find((entry) => entry.id === "tapd")?.auth).toBe(
-    "deployment-bearer",
-  );
-  expect(connectors.find((entry) => entry.id === "tencent-docs")?.auth).toBe(
-    "deployment-bearer",
-  );
-  for (const connector of connectors) {
-    expect(connector.credentialEnv).toMatch(/^[A-Z_][A-Z0-9_]*$/);
-  }
-
-  // Skills: the seed twenty-seven plus the ported sixty.
+  // Skills: the seed twenty-seven plus the ported nine (MIT skills and the coach's persona).
   expect(loaded.skills.length).toBe(27 + PORTED_SKILL_COUNT);
   expect(
-    loaded.skills.some((entry) => entry.slug === "dev-expert--skillhub"),
+    loaded.skills.some(
+      (entry) => entry.slug === "persona-engineering-workflow-coach",
+    ),
   ).toBeTrue();
 
-  // Attachments ride the P1 skillAssets contract: 29 skills ship 470 files, all inside their own
-  // skills/<slug>/ directory (the loader already refused a path that would escape).
+  // Attachments ride the P1 skillAssets contract, all inside their own skills/<slug>/ directory (the
+  // loader already refused a path that would escape).
   const assetSlugs = Object.keys(loaded.skillAssets ?? {});
   expect(assetSlugs.length).toBe(PORTED_SKILLS_WITH_ASSETS);
   const assetFiles = Object.values(loaded.skillAssets ?? {}).reduce(
@@ -243,7 +218,7 @@ test("the ported capability block lands whole: three teams, three connectors, se
     }
   }
 
-  // Every ported coworker keeps a stable, unique avatar seed.
+  // Every coworker keeps a stable, unique avatar seed.
   expect(
     new Set(loaded.agents.map((entry) => entry.avatarSeed ?? entry.id)).size,
   ).toBe(loaded.agents.length);
@@ -300,42 +275,6 @@ test("the shipped brand copy says nothing in English that a person would read as
     "Everyday Work",
   ]) {
     expect(text.includes(leftover)).toBeFalse();
-  }
-});
-
-/*
- * 期四：租户包讲子代理时，讲多部分任务主动委派，而不是「优先串行」「只能发起短小子任务」。
- * 硬约束（每轮最多 5 个、不能嵌套、团队成员不是子代理）照写。
- */
-test("the package tells a coworker to share independent parts out to subagents, not to keep them serial or short", () => {
-  const said = loaded.skills
-    .filter((skill) => skill.instructions.includes("run_subagent"))
-    .map((skill) => skill.instructions);
-  expect(said.length).toBeGreaterThan(0);
-  for (const instructions of said)
-    for (const discouraging of [
-      "优先串行",
-      "短小子任务",
-      "禁止无限制创建大量子代理",
-    ])
-      expect(instructions).not.toContain(discouraging);
-  const tokens = loaded.skills.find(
-    (skill) => skill.slug === "token-efficient-dev",
-  )?.instructions;
-  expect(tokens).toContain(
-    "任务能拆成两个以上相互独立的部分时（如分别检索几个模块、写完后另派一个校验），给每部分派一个子代理并行去做",
-  );
-  expect(tokens).toContain("一两步的轻量任务自己做，不派");
-  expect(tokens).toContain("`run_subagent` 每 run 最多 5 次发起");
-  expect(tokens).toContain("子代理不能再生子代理");
-  for (const slug of ["persona-gstack-lead", "persona-software-team-lead"]) {
-    const lead = loaded.skills.find(
-      (skill) => skill.slug === slug,
-    )?.instructions;
-    expect(lead).toContain("团队成员是独立的数字员工，不是子代理");
-    expect(lead).toContain(
-      "`run_subagent` 用来把你自己手上相互独立的几部分工作分给子代理并行去做（每轮最多 5 个，子代理不能再派子代理）",
-    );
   }
 });
 
@@ -420,14 +359,8 @@ test("synchronising twice leaves one row per declaration, not two", async () => 
       .from(mcpServers)
       .where(eq(mcpServers.addedBy, "tenant-package")),
   );
-  expect(serverRows.map((row) => row.id).sort()).toEqual([
-    "github",
-    "tapd",
-    "tencent-docs",
-  ]);
-  // No connector is bound to a credential on a package's say-so (R8): the vault pointer stays null
-  // until an administrator or the environment actually provides one.
-  for (const row of serverRows) expect(row.credentialId).toBeNull();
+  // The package declares no connectors any more (交付前审计 T-17), so it adds no MCP servers.
+  expect(serverRows).toEqual([]);
 
   const botGrants = await runAsTenant("platform", () =>
     database
@@ -441,7 +374,8 @@ test("synchronising twice leaves one row per declaration, not two", async () => 
         ),
       ),
   );
-  expect(botGrants.length).toBe(BOT_GRANT_EDGE_COUNT);
+  // No teams ship, so no lead is granted its members.
+  expect(botGrants.length).toBe(0);
 
   const stamped = await runAsTenant("platform", () =>
     database

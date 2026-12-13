@@ -27,9 +27,15 @@ import { pickedSkillGuidance } from "../src/plugins/picked-skill";
 import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import {
+  type LoadedTenantPackage,
   loadTenantPackage,
   synchronizeTenantPackage,
 } from "../src/tenant-package";
+import {
+  type PackageTeam,
+  teamChannels,
+  teamLeadPrompts,
+} from "../src/tenant-package-capabilities";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -45,6 +51,12 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  *
  * The real package under test is `examples/xiongbao`, by a path resolved from THIS FILE, not from
  * the working directory: a test's truth must not depend on where bun happened to be started.
+ *
+ * 交付前审计 T-17 took the WorkBuddy marketplace snapshots (`redistributable: false`) out of that
+ * package, and with them its only team and its connectors. The team hop and the connector call still
+ * have to be walked against the real sync, so this file adds a team of two and one connector of its
+ * own to the loaded package before syncing it -- folded the way the loader folds a `teams.yaml`
+ * (`teamChannels`, `teamLeadPrompts`), so the sync sees exactly what it would see from files.
  * Only the model is played. Everything else — the files, the sync, row security, the queue, the
  * MCP wire — is the deployment's own code against PostgreSQL.
  */
@@ -98,12 +110,63 @@ const desk = createHandoffDesk({
  * The package, by a path anchored to this file. `../examples/xiongbao` would be read against the
  * working directory, which is whoever started bun's choice, not the test's.
  */
-const loaded = await loadTenantPackage(
+const shipped = await loadTenantPackage(
   fileURLToPath(new URL("../../examples/xiongbao", import.meta.url)),
 );
 
+/** The team this file brings: a lead who may hand work to one member. */
+const LEAD = "port-l0-team-lead";
+const MEMBER = "port-l0-product-manager";
+const teamMember = (id: string, name: string, title: string) => ({
+  id,
+  name,
+  title,
+  roleDescription: `端到端测试里的${title}。`,
+  avatarSeed: id,
+  portrait: "programmer",
+  department: "研发部",
+  type: "built_in" as const,
+  configuration: { systemPrompt: `你是${title}。` },
+  skills: [],
+});
+const teams: PackageTeam[] = [
+  {
+    id: "port-l0-team",
+    name: "端到端测试组",
+    description: "一个组长带一个产品经理。",
+    lead: LEAD,
+    members: [{ id: MEMBER, role: "产品经理" }],
+    address: [{ from: LEAD, to: [MEMBER] }],
+  },
+];
+const loaded: LoadedTenantPackage = {
+  ...shipped,
+  agents: teamLeadPrompts(
+    [
+      ...shipped.agents,
+      teamMember(LEAD, "测试组长", "测试组组长"),
+      teamMember(MEMBER, "测试产品经理", "测试组产品经理"),
+    ],
+    teams,
+  ),
+  channels: [...shipped.channels, ...teamChannels(teams)],
+  teams,
+  connectors: [
+    {
+      id: "tapd",
+      title: "TAPD",
+      vendor: "腾讯",
+      url: "https://websocket.tapd.cn/mcp/mcp",
+      host: "websocket.tapd.cn",
+      auth: "deployment-bearer",
+      credentialEnv: "TAPD_MCP_CREDENTIAL_ID",
+      docsUrl: null,
+    },
+  ],
+};
+
 /*
- * The tapd connector declares `credential_env: TAPD_MCP_CREDENTIAL_ID`, and the value being set is
+ * The tapd connector above declares `credential_env: TAPD_MCP_CREDENTIAL_ID`, and the value being set is
  * what turns 「待绑定」into a bound server: the sync stores it through the vault and stamps the
  * server row. Set before the sync, unset after the file, as a deployment's environment is.
  */
@@ -155,8 +218,8 @@ const botGrant = async () =>
         .where(
           and(
             eq(pluginGrants.kind, "bot"),
-            eq(pluginGrants.agentId, "software-team-lead"),
-            eq(pluginGrants.ref, "software-product-manager"),
+            eq(pluginGrants.agentId, LEAD),
+            eq(pluginGrants.ref, MEMBER),
           ),
         )
         .limit(1),
@@ -175,13 +238,13 @@ const leadSends = (depth: number) =>
   runAsTenant(OWNER, () =>
     desk.send({
       from: {
-        botId: "software-team-lead",
+        botId: LEAD,
         actorId: OWNER,
         runId: `run-${suite}`,
         threadId: `thread-${suite}`,
         depth,
       },
-      target: "software-product-manager",
+      target: MEMBER,
       envelope: {
         task: "把登录页的验收标准整理成一份可勾选的清单",
         expecting: "一份验收清单",
@@ -212,7 +275,7 @@ afterAll(async () => {
       .where(
         and(
           eq(pluginGrants.kind, "mcp"),
-          eq(pluginGrants.agentId, "software-team-lead"),
+          eq(pluginGrants.agentId, LEAD),
           eq(pluginGrants.ref, "tapd/list_issues"),
         ),
       );
@@ -220,12 +283,7 @@ afterAll(async () => {
   await runAsTenant(OWNER, async () => {
     await database
       .delete(pluginGrants)
-      .where(
-        and(
-          eq(pluginGrants.kind, "mcp"),
-          eq(pluginGrants.agentId, "software-team-lead"),
-        ),
-      );
+      .where(and(eq(pluginGrants.kind, "mcp"), eq(pluginGrants.agentId, LEAD)));
   });
   await runAsTenant("platform", () =>
     database.delete(users).where(eq(users.id, OWNER)),
@@ -234,10 +292,12 @@ afterAll(async () => {
   await database.$client.close();
 });
 
-describe("the ported package, end to end", () => {
-  test("every one of the package's 28 员工 is on the roster, with a unique avatar seed", async () => {
-    expect(loaded.agents).toHaveLength(28);
-    expect(await agentRows()).toHaveLength(28);
+describe("the shipped package, end to end", () => {
+  test("every one of the package's 员工 is on the roster, with a unique avatar seed", async () => {
+    // The shipped six (five seeds and the coach) and this file's team of two.
+    expect(shipped.agents).toHaveLength(6);
+    expect(loaded.agents).toHaveLength(8);
+    expect(await agentRows()).toHaveLength(8);
 
     const seeded = await runAsTenant("platform", () =>
       database
@@ -248,27 +308,22 @@ describe("the ported package, end to end", () => {
         .from(agentProfiles)
         .where(inArray(agentProfiles.agentId, packageAgentIds)),
     );
-    expect(seeded).toHaveLength(28);
-    expect(new Set(seeded.map((row) => row.seed)).size).toBe(28);
+    expect(seeded).toHaveLength(8);
+    expect(new Set(seeded.map((row) => row.seed)).size).toBe(8);
   });
 
-  test("the audit's grades reach the database: 36 blocked skills are blocked, not silently full", async () => {
+  test("the audit's grades reach the database: blocked skills are blocked, not silently full", async () => {
     /*
      * The gap this chain exists to catch: the assembler writes the grade under `_porting`, the
      * loader used to read only a top-level `runnable`, and the whole package loaded as `full` —
-     * 35 「暂不可用」skills advertised as 完整可用. `docs/porting/tool-ref-audit.md` is the table
-     * this count must agree with; the 36th is `workbuddy-market-export`, blocked by the porting
-     * pipeline's host-specific rule (its body only describes WorkBuddy's own three marketplaces),
-     * which the static tool audit cannot see because there is no tool call in it to flag.
+     * 「暂不可用」skills advertised as 完整可用. Six of the skills still shipped are graded blocked
+     * (交付前审计 T-17 took the rest out with the marketplace snapshots).
      */
     const blocked = loaded.skills.filter(
       (skill) => skill.runnable === "blocked",
     );
-    expect(blocked).toHaveLength(36);
+    expect(blocked).toHaveLength(6);
     expect(blocked.map((skill) => skill.slug)).toContain("bot-creator");
-    expect(blocked.map((skill) => skill.slug)).toContain(
-      "workbuddy-market-export",
-    );
 
     // Every slug the package declares landed, with the grade the audit gave it.
     const rows = await runAsTenant("platform", () =>
@@ -301,7 +356,7 @@ describe("the ported package, end to end", () => {
         .where(inArray(skillTable.id, packageSkillSlugs)),
     );
     const reasonRows = grades.filter((row) => row.runnable === "blocked");
-    expect(reasonRows).toHaveLength(36);
+    expect(reasonRows).toHaveLength(6);
     for (const row of reasonRows) {
       expect(row.blockedReason, row.id).toBeTruthy();
       expect(row.blockedReasonRef, row.id).toBeTruthy();
@@ -309,13 +364,11 @@ describe("the ported package, end to end", () => {
     expect(reasonRows.map((row) => row.id)).toContain("bot-creator");
 
     /*
-     * `degraded` 同理：部分可用必须说清缺什么。11 条里有 9 条是逐条按"正文引用了没随包附上的附件"
-     * 判出来的，理由行由 `port:verdict-refresh` 写在 `_porting.reason` / `reason_ref` 上；另 2 条
-     * 是规则表 `references-without-assets` 判的（正文引用了 references/，包内连目录都没有）。
+     * `degraded` 同理：部分可用必须说清缺什么（还在包里的是 `engineering-workflow` 一条）。
      * 一条没有理由的 degraded 和被静默升成 full 一样，都只是换了颜色的谎。
      */
     const degradedRows = grades.filter((row) => row.runnable === "degraded");
-    expect(degradedRows).toHaveLength(11);
+    expect(degradedRows).toHaveLength(1);
     // 两类降级：附件按文件级账本判缺（`missing-asset-references`），以及规则表的
     // `references-without-assets`（正文引用了 references/，包内连目录都没有）。
     const DEGRADE_RULES = new Set([
@@ -407,7 +460,7 @@ describe("the ported package, end to end", () => {
   test("a team lead hands work to a member, and what allows it is the grant the package wrote", async () => {
     const outcome = await leadSends(0);
     expect(outcome.ok).toBe(true);
-    if (outcome.ok) expect(outcome.to).toBe("software-product-manager");
+    if (outcome.ok) expect(outcome.to).toBe(MEMBER);
 
     // The hop is a row, and only a row: the asking run and the delivery never speak directly.
     const queued = await runAsTenant("platform", () =>
@@ -422,9 +475,7 @@ describe("the ported package, end to end", () => {
         ),
     );
     expect(
-      queued.some((row) =>
-        JSON.stringify(row.payload).includes("software-product-manager"),
-      ),
+      queued.some((row) => JSON.stringify(row.payload).includes(MEMBER)),
     ).toBe(true);
 
     // Another replica, sharing nothing but the row: the delivery reads what the ask wrote.
@@ -445,8 +496,7 @@ describe("the ported package, end to end", () => {
     expect(
       delivered.some(
         ({ work }) =>
-          work.toBotId === "software-product-manager" &&
-          work.threadId === `thread-${suite}`,
+          work.toBotId === MEMBER && work.threadId === `thread-${suite}`,
       ),
     ).toBe(true);
 
@@ -460,8 +510,8 @@ describe("the ported package, end to end", () => {
         .where(
           and(
             eq(pluginGrants.kind, "bot"),
-            eq(pluginGrants.agentId, "software-team-lead"),
-            eq(pluginGrants.ref, "software-product-manager"),
+            eq(pluginGrants.agentId, LEAD),
+            eq(pluginGrants.ref, MEMBER),
           ),
         ),
     );
@@ -483,7 +533,7 @@ describe("the ported package, end to end", () => {
     expect(outcome.ok).toBe(false);
     const hits = refusals("depth_cap");
     expect(hits.length).toBeGreaterThan(0);
-    expect(hits[0]?.payload.bot).toBe("software-team-lead");
+    expect(hits[0]?.payload.bot).toBe(LEAD);
   });
 
   test("a declared connector binds a credential, lists, grants a tool, and calls it", async () => {
@@ -532,12 +582,7 @@ describe("the ported package, end to end", () => {
 
       // Granting is still an administrator's decision; the package never granted a tool.
       await runAsTenant(OWNER, () =>
-        pluginStore.grant(
-          "mcp",
-          "tapd/list_issues",
-          "software-team-lead",
-          OWNER,
-        ),
+        pluginStore.grant("mcp", "tapd/list_issues", LEAD, OWNER),
       );
 
       // The employee calls it, and the answer crosses the wire both ways.
@@ -545,7 +590,7 @@ describe("the ported package, end to end", () => {
         pluginStore.callTool({
           ref: "tapd/list_issues",
           args: {},
-          botId: "software-team-lead",
+          botId: LEAD,
           actorId: OWNER,
         }),
       );
