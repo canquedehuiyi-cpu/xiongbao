@@ -1,0 +1,85 @@
+name: T-17 默认包在线复核
+
+on:
+  push:
+    branches:
+      - codex/redistribution-recheck-20261213
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Compare the locked default package before and after
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 27c62c72c250d239c9ccae4ab697f6c42c1deeda
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 157465746f3b3520c67d21e1f87c47c55e209a85
+          path: after
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Collect the exact package reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sample in before after; do
+            (
+              cd "$sample/xiongbao"
+              git rev-parse HEAD
+              bun install --frozen-lockfile
+              bun scripts/compliance/redistribution-audit.ts --json > "$RUNNER_TEMP/$sample-redistribution.json"
+            )
+          done
+      - name: Compare retained and removed entries
+        working-directory: after/xiongbao
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > audit-package-diff.mts <<'AUDIT_TS'
+          import { readFileSync } from "node:fs";
+          import { join } from "node:path";
+          import { parse } from "yaml";
+          
+          function inspect(label, packagePath) {
+            const report = JSON.parse(readFileSync(join(process.env.RUNNER_TEMP, label + "-redistribution.json"), "utf8"));
+            const manifest = parse(readFileSync(join(packagePath, "capability-manifest.yaml"), "utf8"));
+            const skillList = parse(readFileSync(join(packagePath, "skills.yaml"), "utf8")).skills;
+            if (report.checkedPackages.length !== 1 || !Array.isArray(manifest) || !Array.isArray(skillList)) {
+              throw new Error("The expected default tenant package was not audited");
+            }
+            return { report, manifest, skillList };
+          }
+          const before = inspect("before", "../../before/xiongbao/examples/xiongbao");
+          const after = inspect("after", "examples/xiongbao");
+          const afterIds = new Set(after.manifest.map(item => item.kind + ":" + item.slug));
+          const retainedSlugs = new Set([...after.manifest, ...after.skillList].map(item => item.slug));
+          const removed = before.manifest.filter(item => !afterIds.has(item.kind + ":" + item.slug));
+          const removeKinds = {};
+          for (const item of removed) removeKinds[item.kind] = (removeKinds[item.kind] ?? 0) + 1;
+          const stats = {
+            beforeHits: before.report.packageLeaks.length,
+            afterHits: after.report.packageLeaks.length,
+            beforeManifestDenied: before.manifest.filter(item => item.redistributable === false).length,
+            afterManifestDenied: after.manifest.filter(item => item.redistributable === false).length,
+            beforeSkills: before.skillList.length,
+            afterSkills: after.skillList.length,
+            removedKinds: removeKinds,
+            formerHitsStillPresent: before.report.packageLeaks.filter(item => retainedSlugs.has(item.slug))
+              .map(item => ({ slug: item.slug, kind: item.kind, via: item.detectedVia })),
+          };
+          console.log("T17_ONLINE " + JSON.stringify(stats));
+          if (stats.afterHits !== 0 || stats.afterManifestDenied !== 0) {
+            throw new Error("The audited default package still has denied entries");
+          }
+          AUDIT_TS
+          bun audit-package-diff.mts
+          bun scripts/compliance/redistribution-audit.ts --strict
