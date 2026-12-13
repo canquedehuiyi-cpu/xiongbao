@@ -3,11 +3,15 @@ import heroCyber from "@/assets/brand/ip/hero-cyber.webp";
 import heroGuofeng from "@/assets/brand/ip/hero-guofeng.webp";
 import heroLion from "@/assets/brand/ip/hero-lion.webp";
 import heroStreet from "@/assets/brand/ip/hero-street.webp";
+import loginHeroVideo from "@/assets/brand/ip/login-hero-20261213.webm";
+import loginHeroPoster from "@/assets/brand/ip/login-hero-20261213-poster.webp";
 import logoGold from "@/assets/brand/ip/logo-gold.webp";
+import peekingUpperBlink from "@/assets/brand/ip/peeking-upper-blink.webp";
+import peekingUpperOpen from "@/assets/brand/ip/peeking-upper-open.webp";
 import { cn } from "@/lib/utils";
 
 /**
- * 勇小熊（熊宝）官方 IP 五大造型与鎏金徽标，供欢迎区、工作台伴随问候、人才市场与企业登录页使用。
+ * 宝小熊（熊宝）官方 IP 五大透明精抠造型、鎏金徽标与登录页透明 3D 动画素材。
  * 员工头像仍由 `AbstractAvatar` / `PRESET_IMAGES`（5 表情 + 45 职业熊宝 + 350 态动效）统一承载。
  */
 export const IP_HERO_IMAGES = {
@@ -21,6 +25,13 @@ export const IP_HERO_IMAGES = {
 export type IpHeroId = keyof typeof IP_HERO_IMAGES;
 
 export const IP_GOLD_LOGO = logoGold;
+
+export const IP_LOGIN_MEDIA = {
+  video: loginHeroVideo,
+  poster: loginHeroPoster,
+  peekingOpen: peekingUpperOpen,
+  peekingBlink: peekingUpperBlink,
+} as const;
 
 /**
  * 低噪点「祥云金纹」装饰纹样（5%–8% 透明度），只放在品牌情绪锚点（首页欢迎光晕、工作台问候横幅、

@@ -1,246 +1,255 @@
 /*
- * 熊宝数字员工默认外观（「玄墨鎏金」深色 × 「宣纸描金」浅色）令牌：
- * 取色自「勇小熊」官方 IP 设定稿与鎏金徽标，对标 Linear × Claude Desktop × Apple macOS 精密质感。
+ * 熊宝数字员工默认外观（「曜石纯黑」深色 × 「素瓷亮白」浅色，v6 商业级确认稿）令牌：
+ * 取色自「宝小熊」官方 IP 的黑红金潮玩基因，对标 Apple Pro × Linear × Porsche Design 精密商业质感。
  *
  * 默认皮肤不在 `<html>` 上写 `data-skin`（`store.ts` 对默认皮肤调 `setRootSkin(null)`，`index.html` 的
  * 预绘制脚本也跳过它），所以这里挂在 `:root:not([data-skin])` 上：选了任何别的皮肤（包括「经典」）时一条
  * 也不生效。暗色跟着 `<html class="dark">` 走，暗色块重写浅色块里的每一个令牌。
  */
 :root:not([data-skin]) {
-  --wb-bg: #f1ece2;
-  --wb-frame: #fbf9f4;
-  --wb-rail: #eee8dc;
-  --wb-list: #f7f3eb;
-  --wb-main: #fbf9f4;
+  --wb-bg: #f4f4f5;
+  --wb-frame: #f7f7f8;
+  --wb-rail: #efeff1;
+  --wb-list: #f2f2f4;
+  --wb-main: #f7f7f8;
   --wb-card: #ffffff;
-  --wb-card2: #f3eee4;
-  --wb-hover: #efe9dd;
-  --wb-glass: rgba(96, 74, 42, 0.025);
-  --wb-fg: #181512;
-  --wb-fg2: #4f4840;
-  --wb-muted: #7c7368;
-  --wb-line: rgba(96, 74, 42, 0.1);
-  --wb-line2: rgba(96, 74, 42, 0.17);
-  --wb-inset: inset 0 1px 0 rgba(255, 255, 255, 0.88);
-  --wb-accent: #d63329;
-  --wb-accent2: #e04f3d;
-  --wb-accent-soft: rgba(214, 51, 41, 0.09);
-  --wb-gold: #a67218;
-  --wb-gold-soft: rgba(166, 114, 24, 0.11);
-  --wb-gold-line: rgba(176, 125, 38, 0.3);
-  --wb-gold-glow: rgba(176, 125, 38, 0.12);
-  --wb-cloud-ink: rgba(166, 114, 24, 0.085);
-  --wb-brand-bar: linear-gradient(180deg, #b88424, #d63329);
-  --wb-green: #159957;
-  --wb-amber: #c2780a;
-  --wb-gray: #7c7368;
-  /* 自己的气泡：克制的温润宣纸色调胶囊（取消刺眼红橙渐变墙），带细鎏金描边与沉墨正文。 */
-  --wb-me: linear-gradient(145deg, #f4efe5, #ebe3d5);
-  --wb-me-fg: #181512;
-  --wb-me-border: rgba(166, 114, 24, 0.22);
-  /* 拍板与高优先级操作按钮：沉稳墨黑主操作，与系统蓝审批隔离。 */
-  --wb-cta: linear-gradient(180deg, #27231e, #181512);
-  --wb-cta-fg: #fbf9f4;
-  --wb-shadow: 0 22px 54px rgba(40, 28, 12, 0.11);
+  --wb-card2: #f1f1f3;
+  --wb-hover: #ececef;
+  --wb-glass: rgba(0, 0, 0, 0.02);
+  --wb-fg: #111113;
+  --wb-fg2: #3a3a40;
+  --wb-muted: #6e6e76;
+  --wb-line: rgba(17, 17, 19, 0.08);
+  --wb-line2: rgba(17, 17, 19, 0.15);
+  --wb-inset: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  --wb-accent: #d92b26;
+  --wb-accent2: #e5322d;
+  --wb-accent-soft: rgba(217, 43, 38, 0.085);
+  --wb-gold: #9a742c;
+  --wb-gold-soft: rgba(154, 116, 44, 0.1);
+  --wb-gold-line: rgba(154, 116, 44, 0.28);
+  --wb-gold-glow: rgba(154, 116, 44, 0.12);
+  --wb-cloud-ink: rgba(17, 17, 19, 0.055);
+  --wb-brand-bar: linear-gradient(180deg, #e5322d, #b81e1a);
+  --wb-green: #16a34a;
+  --wb-amber: #b45309;
+  --wb-gray: #6e6e76;
+  /* 自己的气泡：克制的戏曲朱红微光胶囊渐变 + 细发丝描边，右肩小圆角。 */
+  --wb-me: linear-gradient(135deg, #fdf3f2, #f8e8e6);
+  --wb-me-fg: #111113;
+  --wb-me-border: rgba(217, 43, 38, 0.14);
+  /* 拍板与高优先级操作按钮：纯碳黑主操作。 */
+  --wb-cta: linear-gradient(180deg, #1d1d21, #111113);
+  --wb-cta-fg: #ffffff;
+  --wb-shadow-1:
+    0 1px 2px rgba(17, 17, 19, 0.04), 0 4px 12px -6px rgba(17, 17, 19, 0.08);
+  --wb-shadow-2:
+    0 2px 4px rgba(17, 17, 19, 0.04), 0 16px 40px -16px rgba(17, 17, 19, 0.18);
+  --wb-shadow: var(--wb-shadow-2);
   --wb-row-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 2px 8px rgba(40, 28, 12, 0.05);
+    0 1px 0 rgba(255, 255, 255, 0.92) inset, 0 2px 8px rgba(17, 17, 19, 0.05);
   --wb-logo-shadow:
-    0 0 0 1.5px rgba(176, 125, 38, 0.32), 0 6px 18px rgba(176, 125, 38, 0.18);
-  --wb-me-avatar: linear-gradient(145deg, #f3eee4, #e5ddd0);
-  --wb-plan: linear-gradient(135deg, #ebd094, #cf9d42);
-  --wb-plan-fg: #2a1a06;
-  /* 通讯录与员工名片：宣纸微金封面、祥云呼吸感与人才市场鎏金点缀。 */
+    0 0 0 1px rgba(17, 17, 19, 0.12), 0 6px 16px rgba(17, 17, 19, 0.1);
+  --wb-me-avatar: linear-gradient(145deg, #f3f3f5, #e6e6ea);
+  --wb-plan: linear-gradient(135deg, #e8cc88, #c4933a);
+  --wb-plan-fg: #1c1304;
   --wb-cover:
     radial-gradient(
       180px 100px at 26% 42%,
-      rgba(176, 125, 38, 0.18),
+      rgba(217, 43, 38, 0.1),
       transparent 72%
     ),
-    linear-gradient(135deg, #f5ecdc, #eee6d8);
-  --wb-cover-button: rgba(255, 255, 255, 0.82);
-  --wb-cover-button-fg: #181512;
-  --wb-drawer-shadow: -20px 0 44px rgba(40, 28, 12, 0.11);
+    linear-gradient(135deg, #f3f3f5, #eaeaee);
+  --wb-cover-button: rgba(255, 255, 255, 0.86);
+  --wb-cover-button-fg: #111113;
+  --wb-drawer-shadow: -20px 0 44px rgba(17, 17, 19, 0.1);
   --wb-tag-ai: linear-gradient(
     135deg,
-    rgba(176, 125, 38, 0.14),
-    rgba(214, 51, 41, 0.09)
+    rgba(154, 116, 44, 0.13),
+    rgba(217, 43, 38, 0.08)
   );
   --wb-market-icon: linear-gradient(
     135deg,
-    rgba(176, 125, 38, 0.18),
-    rgba(214, 51, 41, 0.1)
+    rgba(154, 116, 44, 0.14),
+    rgba(217, 43, 38, 0.08)
   );
   --wb-market-glow: radial-gradient(
     180px 110px at 85% 0%,
-    rgba(176, 125, 38, 0.11),
+    rgba(154, 116, 44, 0.09),
     transparent 72%
   );
-  --wb-market-line: rgba(176, 125, 38, 0.34);
-  /* 员工状态点：忙碌琥珀、空闲翠绿、已暂停暖灰。 */
+  --wb-market-line: rgba(154, 116, 44, 0.3);
   --wb-busy: #d48914;
-  --wb-idle: #17a35d;
-  --wb-paused: #7c7368;
-  /* 对话圆角阶梯。 */
+  --wb-idle: #16a34a;
+  --wb-paused: #6e6e76;
   --wb-radius-bubble: 16px;
-  --wb-radius-tail: 4px;
-  --wb-done-soft: rgba(21, 153, 87, 0.12);
+  --wb-radius-tail: 6px;
+  --wb-done-soft: rgba(22, 163, 74, 0.11);
   --wb-radius-frame: 16px;
   --wb-radius: 12px;
-  --wb-radius-sm: 9px;
+  --wb-radius-sm: 10px;
   --wb-radius-pill: 99px;
-  /* 工作台首页快捷应用坞：克制统一中性微暖底，淘汰刺眼七彩渐变块；以图标前景色区分语义。 */
-  --wb-app-red: linear-gradient(180deg, #f7f2ea, #f1eadf);
-  --wb-app-amber: linear-gradient(180deg, #f7f2ea, #f1eadf);
-  --wb-app-violet: linear-gradient(180deg, #f7f2ea, #f1eadf);
-  --wb-app-gold: linear-gradient(180deg, #f7f2ea, #f1eadf);
-  --wb-app-teal: linear-gradient(180deg, #f7f2ea, #f1eadf);
-  --wb-app-blue: linear-gradient(180deg, #f7f2ea, #f1eadf);
-  --wb-app-admin: linear-gradient(180deg, #f3eee5, #ebe4d8);
-  --wb-app-fg: #181512;
-  --wb-app-tint-red: #d63329;
-  --wb-app-tint-amber: #c2780a;
-  --wb-app-tint-violet: #6d5ce0;
-  --wb-app-tint-gold: #a67218;
-  --wb-app-tint-teal: #159957;
-  --wb-app-tint-blue: #2563eb;
-  --wb-app-tint-admin: #6b645c;
-  /* 对话侧栏上下文色条与状态色。 */
-  --wb-ctx-messages: #2563eb;
-  --wb-ctx-system: #d63329;
-  --wb-ctx-tools: #0f9680;
-  --wb-ctx-skills: #a67218;
-  --wb-ctx-memory: #6d5ce0;
-  --wb-ctx-reserve: #9a9186;
-  --wb-ctx-track: #e8e1d4;
-  --wb-ctx-track-line: rgba(96, 74, 42, 0.18);
-  --wb-amber-soft: rgba(194, 120, 10, 0.12);
-  --wb-amber-fg: #9a5d04;
-  --wb-green-fg: #137d47;
-  /* 看板三步收货与系统审批蓝。 */
-  --wb-blue: #2563eb;
+  --wb-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* 工作台首页快捷应用坞：统一中性底色 + 品牌金/中性图标前景色，杜绝花哨多色渐变。 */
+  --wb-app-red: linear-gradient(180deg, #f6f6f7, #efeff2);
+  --wb-app-amber: linear-gradient(180deg, #f6f6f7, #efeff2);
+  --wb-app-violet: linear-gradient(180deg, #f6f6f7, #efeff2);
+  --wb-app-gold: linear-gradient(180deg, #f6f6f7, #efeff2);
+  --wb-app-teal: linear-gradient(180deg, #f6f6f7, #efeff2);
+  --wb-app-blue: linear-gradient(180deg, #f6f6f7, #efeff2);
+  --wb-app-admin: linear-gradient(180deg, #f1f1f3, #e9e9ec);
+  --wb-app-fg: #111113;
+  --wb-app-tint-red: #d92b26;
+  --wb-app-tint-amber: #9a742c;
+  --wb-app-tint-violet: #3a3a40;
+  --wb-app-tint-gold: #9a742c;
+  --wb-app-tint-teal: #3a3a40;
+  --wb-app-tint-blue: #3a3a40;
+  --wb-app-tint-admin: #6e6e76;
+  --wb-ctx-messages: #3a3a40;
+  --wb-ctx-system: #d92b26;
+  --wb-ctx-tools: #16a34a;
+  --wb-ctx-skills: #9a742c;
+  --wb-ctx-memory: #6e6e76;
+  --wb-ctx-reserve: #9e9ea8;
+  --wb-ctx-track: #e6e6ea;
+  --wb-ctx-track-line: rgba(17, 17, 19, 0.14);
+  --wb-amber-soft: rgba(180, 83, 9, 0.11);
+  --wb-amber-fg: #92400e;
+  --wb-green-fg: #15803d;
+  --wb-blue: #111113;
   --wb-blue-fg: #ffffff;
-  --wb-blue-line: rgba(37, 99, 235, 0.36);
-  --wb-danger-fg: #c22e24;
-  --wb-danger-soft: rgba(214, 51, 41, 0.09);
-  --wb-danger-line: rgba(214, 51, 41, 0.38);
-  --wb-blue-soft: rgba(37, 99, 235, 0.1);
-  --wb-blue-text: #1d4ed8;
+  --wb-blue-line: rgba(17, 17, 19, 0.24);
+  --wb-danger-fg: #c81e1a;
+  --wb-danger-soft: rgba(217, 43, 38, 0.09);
+  --wb-danger-line: rgba(217, 43, 38, 0.36);
+  --wb-blue-soft: rgba(17, 17, 19, 0.07);
+  --wb-blue-text: #111113;
 }
 
 :root:not([data-skin]).dark {
-  --wb-bg: #08070a;
-  --wb-frame: #0e0d11;
-  --wb-rail: #0c0b0f;
-  --wb-list: #121116;
-  --wb-main: #0e0d11;
-  --wb-card: #17161c;
-  --wb-card2: #201e27;
-  --wb-hover: #1d1b23;
-  --wb-glass: rgba(255, 248, 235, 0.025);
-  --wb-fg: #f5f3ef;
-  --wb-fg2: #b4afa8;
-  --wb-muted: #7e7973;
-  --wb-line: rgba(255, 248, 235, 0.068);
-  --wb-line2: rgba(255, 248, 235, 0.13);
-  --wb-inset: inset 0 1px 0 rgba(255, 248, 235, 0.048);
-  --wb-accent: #f0473d;
-  --wb-accent2: #f46d5b;
-  --wb-accent-soft: rgba(240, 71, 61, 0.13);
-  --wb-gold: #e2b456;
-  --wb-gold-soft: rgba(226, 180, 86, 0.14);
-  --wb-gold-line: rgba(226, 180, 86, 0.28);
-  --wb-gold-glow: rgba(226, 180, 86, 0.16);
-  --wb-cloud-ink: rgba(226, 180, 86, 0.075);
-  --wb-brand-bar: linear-gradient(180deg, #e2b456, #f0473d);
-  --wb-green: #34c77b;
-  --wb-amber: #e5a030;
-  --wb-gray: #716c66;
-  /* 自己的气泡：玄墨微金色调胶囊（低眩光、高阅读质感，彻底告别刺眼红橙渐变）。 */
-  --wb-me: linear-gradient(145deg, #25232e, #1d1b24);
-  --wb-me-fg: #f5f3ef;
-  --wb-me-border: rgba(226, 180, 86, 0.2);
-  --wb-cta: linear-gradient(180deg, #f8f6f2, #e8e4dc);
-  --wb-cta-fg: #0e0d11;
-  --wb-shadow:
-    0 24px 64px rgba(0, 0, 0, 0.54), 0 1px 0 rgba(255, 248, 235, 0.045) inset;
+  /*
+   * 曜石纯黑（v6 确认稿）：零蓝偏纯正中性黑（#070708 / #0D0D10 / #131316）+ 1px 钛银细边 +
+   * 钛白主交互（#F5F5F7）+ 戏曲朱红品牌红（#E5322D）+ 克制拉丝钛金（#D6B36A）。
+   */
+  --wb-bg: #070708;
+  --wb-frame: #09090b;
+  --wb-rail: #0b0b0d;
+  --wb-list: #0e0e11;
+  --wb-main: #09090b;
+  --wb-card: #131316;
+  --wb-card2: #1b1b1f;
+  --wb-hover: #19191d;
+  --wb-glass: rgba(255, 255, 255, 0.025);
+  --wb-fg: #f5f5f7;
+  --wb-fg2: #c8c8ce;
+  --wb-muted: #8e8e96;
+  --wb-line: rgba(255, 255, 255, 0.085);
+  --wb-line2: rgba(255, 255, 255, 0.16);
+  --wb-inset: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --wb-accent: #e5322d;
+  --wb-accent2: #ff453a;
+  --wb-accent-soft: rgba(229, 50, 45, 0.14);
+  --wb-gold: #d6b36a;
+  --wb-gold-soft: rgba(214, 179, 106, 0.13);
+  --wb-gold-line: rgba(214, 179, 106, 0.28);
+  --wb-gold-glow: rgba(214, 179, 106, 0.15);
+  --wb-cloud-ink: rgba(255, 255, 255, 0.055);
+  --wb-brand-bar: linear-gradient(180deg, #ff453a, #c81e1a);
+  --wb-green: #30d158;
+  --wb-amber: #f5a524;
+  --wb-gray: #63636b;
+  /* 自己的气泡：低眩光曜石抬升渐变胶囊 + 细发丝描边，不再刺眼。 */
+  --wb-me: linear-gradient(135deg, #232329, #18181d);
+  --wb-me-fg: #f5f5f7;
+  --wb-me-border: rgba(255, 255, 255, 0.14);
+  /* 钛白高质感主操作按钮。 */
+  --wb-cta: linear-gradient(180deg, #ffffff, #ededf0);
+  --wb-cta-fg: #09090b;
+  --wb-shadow-1:
+    0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px -10px rgba(0, 0, 0, 0.72);
+  --wb-shadow-2:
+    0 2px 6px rgba(0, 0, 0, 0.45), 0 22px 54px -16px rgba(0, 0, 0, 0.88);
+  --wb-shadow: var(--wb-shadow-2);
   --wb-row-shadow:
-    0 1px 0 rgba(255, 248, 235, 0.055) inset, 0 4px 12px rgba(0, 0, 0, 0.22);
+    0 1px 0 rgba(255, 255, 255, 0.07) inset, 0 4px 12px rgba(0, 0, 0, 0.35);
   --wb-logo-shadow:
-    0 0 0 1.5px rgba(226, 180, 86, 0.34), 0 6px 20px rgba(226, 180, 86, 0.18);
-  --wb-me-avatar: linear-gradient(145deg, #2b2933, #1d1b23);
-  --wb-plan: linear-gradient(135deg, #ecc974, #c9963a);
-  --wb-plan-fg: #1f1404;
+    0 0 0 1px rgba(255, 255, 255, 0.18), 0 8px 22px rgba(0, 0, 0, 0.65);
+  --wb-me-avatar: linear-gradient(145deg, #242429, #16161a);
+  --wb-plan: linear-gradient(135deg, #ebd08c, #c4943a);
+  --wb-plan-fg: #181002;
   --wb-cover:
     radial-gradient(
-      180px 100px at 26% 42%,
-      rgba(226, 180, 86, 0.22),
+      200px 110px at 26% 42%,
+      rgba(229, 50, 45, 0.16),
       transparent 72%
     ),
-    linear-gradient(135deg, #1b171b, #0f0e13);
-  --wb-cover-button: rgba(14, 13, 17, 0.65);
-  --wb-cover-button-fg: #f5f3ef;
-  --wb-drawer-shadow: -24px 0 48px rgba(0, 0, 0, 0.44);
+    linear-gradient(135deg, #17171b, #0c0c0f);
+  --wb-cover-button: rgba(14, 14, 17, 0.72);
+  --wb-cover-button-fg: #f5f5f7;
+  --wb-drawer-shadow: -24px 0 56px rgba(0, 0, 0, 0.65);
   --wb-tag-ai: linear-gradient(
     135deg,
-    rgba(226, 180, 86, 0.18),
-    rgba(240, 71, 61, 0.14)
+    rgba(214, 179, 106, 0.16),
+    rgba(229, 50, 45, 0.12)
   );
   --wb-market-icon: linear-gradient(
     135deg,
-    rgba(226, 180, 86, 0.24),
-    rgba(240, 71, 61, 0.16)
+    rgba(214, 179, 106, 0.2),
+    rgba(229, 50, 45, 0.14)
   );
   --wb-market-glow: radial-gradient(
     180px 110px at 85% 0%,
-    rgba(226, 180, 86, 0.15),
+    rgba(214, 179, 106, 0.13),
     transparent 72%
   );
-  --wb-market-line: rgba(226, 180, 86, 0.3);
-  --wb-busy: #e5a030;
-  --wb-idle: #34c77b;
-  --wb-paused: #716c66;
+  --wb-market-line: rgba(214, 179, 106, 0.3);
+  --wb-busy: #f5a524;
+  --wb-idle: #30d158;
+  --wb-paused: #63636b;
   --wb-radius-bubble: 16px;
-  --wb-radius-tail: 4px;
-  --wb-done-soft: rgba(52, 199, 123, 0.14);
+  --wb-radius-tail: 6px;
+  --wb-done-soft: rgba(48, 209, 88, 0.14);
   --wb-radius-frame: 16px;
   --wb-radius: 12px;
-  --wb-radius-sm: 9px;
+  --wb-radius-sm: 10px;
   --wb-radius-pill: 99px;
-  /* 工作台首页快捷应用坞：深色玄墨金属质感底，以细腻语义色图标区分功能。 */
-  --wb-app-red: linear-gradient(180deg, #22202a, #1b1922);
-  --wb-app-amber: linear-gradient(180deg, #22202a, #1b1922);
-  --wb-app-violet: linear-gradient(180deg, #22202a, #1b1922);
-  --wb-app-gold: linear-gradient(180deg, #22202a, #1b1922);
-  --wb-app-teal: linear-gradient(180deg, #22202a, #1b1922);
-  --wb-app-blue: linear-gradient(180deg, #22202a, #1b1922);
-  --wb-app-admin: linear-gradient(180deg, #1d1c24, #17161c);
-  --wb-app-fg: #f5f3ef;
-  --wb-app-tint-red: #f0473d;
-  --wb-app-tint-amber: #e5a030;
-  --wb-app-tint-violet: #9b87f5;
-  --wb-app-tint-gold: #e2b456;
-  --wb-app-tint-teal: #34c77b;
-  --wb-app-tint-blue: #4d8df7;
-  --wb-app-tint-admin: #9b958d;
-  --wb-ctx-messages: #4d8df7;
-  --wb-ctx-system: #f0473d;
-  --wb-ctx-tools: #2bb89c;
-  --wb-ctx-skills: #e2b456;
-  --wb-ctx-memory: #9680f5;
-  --wb-ctx-reserve: #6b6862;
-  --wb-ctx-track: #24222c;
-  --wb-ctx-track-line: #44404c;
-  --wb-amber-soft: rgba(229, 160, 48, 0.14);
-  --wb-amber-fg: #f2be66;
-  --wb-green-fg: #7ce0aa;
-  --wb-blue: #4d8df7;
-  --wb-blue-fg: #ffffff;
-  --wb-blue-line: rgba(77, 141, 247, 0.42);
-  --wb-danger-fg: #f49993;
-  --wb-danger-soft: rgba(240, 71, 61, 0.15);
-  --wb-danger-line: rgba(240, 71, 61, 0.45);
-  --wb-blue-soft: rgba(77, 141, 247, 0.16);
-  --wb-blue-text: #8eb8fb;
+  --wb-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* 工作台首页快捷应用坞：深色碳黑底 + 克制钛金/钛白图标前景色。 */
+  --wb-app-red: linear-gradient(180deg, #1d1d22, #151519);
+  --wb-app-amber: linear-gradient(180deg, #1d1d22, #151519);
+  --wb-app-violet: linear-gradient(180deg, #1d1d22, #151519);
+  --wb-app-gold: linear-gradient(180deg, #1d1d22, #151519);
+  --wb-app-teal: linear-gradient(180deg, #1d1d22, #151519);
+  --wb-app-blue: linear-gradient(180deg, #1d1d22, #151519);
+  --wb-app-admin: linear-gradient(180deg, #19191d, #131316);
+  --wb-app-fg: #f5f5f7;
+  --wb-app-tint-red: #ff453a;
+  --wb-app-tint-amber: #d6b36a;
+  --wb-app-tint-violet: #d6b36a;
+  --wb-app-tint-gold: #d6b36a;
+  --wb-app-tint-teal: #f5f5f7;
+  --wb-app-tint-blue: #f5f5f7;
+  --wb-app-tint-admin: #8e8e96;
+  --wb-ctx-messages: #c8c8ce;
+  --wb-ctx-system: #ff453a;
+  --wb-ctx-tools: #30d158;
+  --wb-ctx-skills: #d6b36a;
+  --wb-ctx-memory: #a1a1aa;
+  --wb-ctx-reserve: #5a5a62;
+  --wb-ctx-track: #222227;
+  --wb-ctx-track-line: #3a3a42;
+  --wb-amber-soft: rgba(245, 165, 36, 0.14);
+  --wb-amber-fg: #f6c465;
+  --wb-green-fg: #5de285;
+  --wb-blue: #f5f5f7;
+  --wb-blue-fg: #09090b;
+  --wb-blue-line: rgba(255, 255, 255, 0.24);
+  --wb-danger-fg: #ff6961;
+  --wb-danger-soft: rgba(229, 50, 45, 0.15);
+  --wb-danger-line: rgba(229, 50, 45, 0.45);
+  --wb-blue-soft: rgba(255, 255, 255, 0.1);
+  --wb-blue-text: #f5f5f7;
 }
 
 /*
@@ -248,7 +257,7 @@
  * 选了其他备选皮肤（含「经典」）时零影响。
  */
 
-/* 自己的气泡：克制的色调胶囊 + 细鎏金描边，右肩收成小圆角。 */
+/* 自己的气泡：克制的色调胶囊 + 细发丝描边，右肩收成 6px 小圆角。 */
 :root:not([data-skin])
   [data-workbench-frame]
   [data-mine]
@@ -274,7 +283,7 @@
   border: 1px solid var(--wb-line);
   border-radius: var(--wb-radius-tail) var(--wb-radius-bubble)
     var(--wb-radius-bubble) var(--wb-radius-bubble);
-  box-shadow: var(--wb-inset);
+  box-shadow: var(--wb-inset), var(--wb-shadow-1);
 }
 
 /* 对话顶栏：干净利落的 1px 发丝分隔与微高光层次。 */
@@ -287,11 +296,12 @@
   color: var(--wb-fg);
 }
 
-/* 悬浮对话输入框：圆润 16px 容器 + 聚焦微鎏金描边与柔和层级投影。 */
+/* 悬浮对话输入框：圆润 16px 卡片 + --wb-shadow-2 投影与聚焦细高光。 */
 :root:not([data-skin]) [data-workbench-frame] [data-slot="composer"] {
   background: var(--wb-card);
   border-color: var(--wb-line2);
-  box-shadow: var(--wb-inset);
+  border-radius: 16px;
+  box-shadow: var(--wb-inset), var(--wb-shadow-2);
 }
 :root:not([data-skin])
   [data-workbench-frame]
