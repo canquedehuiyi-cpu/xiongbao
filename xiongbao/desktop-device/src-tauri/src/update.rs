@@ -26,6 +26,16 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+/// Releases per page of GitHub's list (its maximum).
+pub const PER_PAGE: usize = 100;
+/// Pages a check reads at most: five anonymous API calls, the newest 500 releases.
+pub const MAX_PAGES: u32 = 5;
+
+/// Whether to read another page: this one was full and nothing was picked yet.
+pub fn read_on(page: u32, page_len: usize, picked: bool) -> bool {
+    !picked && page_len >= PER_PAGE && page < MAX_PAGES
+}
+
 /// The config overlay's own key under `plugins`.
 pub const CONFIG_KEY: &str = "xiongbao-device-update";
 /// The manifest's file name on each device release.
@@ -65,9 +75,11 @@ impl Settings {
         valid_repository(&settings.repository).then_some(settings)
     }
 
-    pub fn releases_url(&self) -> String {
+    /// One page of the release list, newest first. Server (`v*`) releases share the list, so a
+    /// check reads on until it finds a device release or [`MAX_PAGES`] run out.
+    pub fn releases_url(&self, page: u32) -> String {
         format!(
-            "https://api.github.com/repos/{}/releases?per_page=30",
+            "https://api.github.com/repos/{}/releases?per_page={PER_PAGE}&page={page}",
             self.repository
         )
     }
@@ -385,9 +397,18 @@ mod tests {
             repository: REPO.into(),
         };
         assert_eq!(
-            settings.releases_url(),
-            "https://api.github.com/repos/acme/xiongbao/releases?per_page=30"
+            settings.releases_url(2),
+            "https://api.github.com/repos/acme/xiongbao/releases?per_page=100&page=2"
         );
+    }
+
+    #[test]
+    fn a_check_reads_on_past_full_pages_until_it_picks_something() {
+        assert!(read_on(1, PER_PAGE, false));
+        assert!(!read_on(1, PER_PAGE, true));
+        assert!(!read_on(1, PER_PAGE - 1, false));
+        assert!(!read_on(MAX_PAGES, PER_PAGE, false));
+        assert!(read_on(MAX_PAGES - 1, PER_PAGE, false));
     }
 
     #[test]

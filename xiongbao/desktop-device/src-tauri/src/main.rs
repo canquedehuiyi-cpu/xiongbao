@@ -881,19 +881,30 @@ async fn find_and_download(
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| format!("无法创建网络连接：{error}"))?;
-    let releases: Vec<update::Release> = client
-        .get(settings.releases_url())
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("无法从 GitHub 读取版本列表：{error}"))?
-        .json()
-        .await
-        .map_err(|error| format!("GitHub 返回的版本列表无法解析：{error}"))?;
-    let Some(picked) = update::pick(&releases, settings.channel, &current, &settings.repository)
-    else {
+    // Server releases share the list, so read on past full pages until a device release is picked.
+    let mut releases: Vec<update::Release> = Vec::new();
+    let mut page = 1;
+    let picked = loop {
+        let batch: Vec<update::Release> = client
+            .get(settings.releases_url(page))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| format!("无法从 GitHub 读取版本列表：{error}"))?
+            .json()
+            .await
+            .map_err(|error| format!("GitHub 返回的版本列表无法解析：{error}"))?;
+        let page_len = batch.len();
+        releases.extend(batch);
+        let picked = update::pick(&releases, settings.channel, &current, &settings.repository);
+        if !update::read_on(page, page_len, picked.is_some()) {
+            break picked;
+        }
+        page += 1;
+    };
+    let Some(picked) = picked else {
         return Ok(None);
     };
     let manifest = tauri::Url::parse(&picked.manifest_url).map_err(|error| error.to_string())?;
@@ -1012,7 +1023,10 @@ fn install_update(app: &AppHandle) {
                     if let Err(error) = start(app, settings, None) {
                         *device.state.lock().unwrap() = State::Failed { message: error };
                     }
-                    show_state(app, &device.state.lock().unwrap().clone());
+                    // Released before show_state: it waits for the main thread, which may be
+                    // waiting for this lock in `status`.
+                    let state = device.state.lock().unwrap().clone();
+                    show_state(app, &state);
                 }
                 None => show_state(app, &State::Unpaired),
             }
