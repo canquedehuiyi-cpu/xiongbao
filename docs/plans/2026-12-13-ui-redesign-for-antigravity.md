@@ -21,10 +21,10 @@
 
 另有一项不在网页前端里：Windows 安装向导（第 4.7 节），改的是 `xiongbao/desktop-device/src-tauri/` 的打包配置。
 
-## 2. 先排除的两个「不是 bug」的原因（执行前先确认）
+## 2. 与本方案无关、另行处理的问题
 
-1. **外观选择存在账号里。** 用户从旧服务器换到了新服务器 `work.xiong-agent.com`，新账号的外观是默认值。先在「我 → 设置 → 外观」看一下，以前用的是不是别的外观（例如 OpenMuse）。如果用户其实想要的是以前那个外观，只需切回去，本方案的第 4、5 节可以缩小范围。
-2. **员工头像存在服务器数据库里。** 自选头像和动态头像（`portraits`、`portrait_media` 表）是按服务器保存的，换了服务器就没有了，需要在员工详情页「更换头像」重新选。另外按现有设计，**动态头像只在员工详情页按状态播放，列表里一律是静态封面**（`app/src/components/agents/abstract-avatar.tsx`、`app/src/components/portraits/use-portrait.ts`）。第 5.4 节会改成列表里也能动。
+- **员工视频头像「没了」**：不是前端问题。v0.2.22 从默认包移除了 22 位 WorkBuddy 市场员工（数据保留、从花名册消失），用户配了 Muse 视频的员工很可能在其中。恢复这些员工由 Claude 在服务端单独处理，**Antigravity 不要改服务端，也不要动 `portraits`、`portrait_media` 相关逻辑**。
+- 现有设计里动态头像只在对话顶栏、对话开场卡和群聊里按状态播放，列表里一律是静态封面（`app/src/components/agents/abstract-avatar.tsx`、`app/src/components/portraits/use-portrait.ts`）。第 5 节会改成列表里悬停也能动。
 
 ## 3. 设计方向：以熊猫 IP 为核心
 
@@ -59,7 +59,7 @@
 - IP 只用仓库里已有的官方素材（见第 8 节），**不要自己画、不要用 AI 生成、不要从网上找**；缺的素材列清单交给用户。
 - 每个 IP 出现的位置都要有暗色模式的效果检查（脸谱的白在暗底上要加一圈柔和的光晕，避免像贴纸）。
 
-## 3. 设计规范（Design tokens）
+### 3.0.3 设计规范（Design tokens）
 
 所有颜色、圆角、阴影都写成 CSS 变量，放在 `app/src/skins/xiongbao/skin.css`（已有 `--wb-*` 一套变量，在它的基础上改，不要另起一套）。亮色和暗色两套都要给。
 
