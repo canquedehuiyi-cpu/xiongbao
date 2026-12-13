@@ -682,3 +682,61 @@ describe("budget parsers, routes, and stale-admin gate", () => {
     expect(gateHits).toBe(3);
   });
 });
+
+describe("budget edges (F09)", () => {
+  const config = {
+    perRunTokenLimit: 0,
+    dailyTokenLimit: 100_000,
+    monthlyTokenLimit: 0,
+    dailyCostMicroUsd: 0,
+    monthlyCostMicroUsd: 0,
+    softWarnPercent: 80,
+  };
+  const at = (dailyTokens: number) =>
+    evaluateTokenBudget(config, {
+      dayPeriod: "2026-12-13",
+      monthPeriod: "2026-12",
+      runId: null,
+      runTokens: 0,
+      dailyTokens,
+      monthlyTokens: 0,
+      dailyCostMicroUsd: 0,
+      monthlyCostMicroUsd: 0,
+    });
+
+  test("79% passes quietly, 80% warns", () => {
+    expect(at(79_999)).toEqual({ action: "allow" });
+    const warned = at(80_000);
+    expect(warned.action).toBe("warn");
+    if (warned.action !== "warn") throw new Error("expected warn");
+    expect(warned.percent).toBe(80);
+  });
+
+  test("one token under the ceiling still lets the last call through; reaching it blocks the next", () => {
+    const last = at(99_999);
+    expect(last.action).toBe("warn");
+    if (last.action !== "warn") throw new Error("expected warn");
+    // Never shows 100% while a call is still allowed.
+    expect(last.percent).toBe(99);
+    expect(at(100_000).action).toBe("block");
+    expect(at(150_000).action).toBe("block");
+  });
+
+  test("day and month windows are UTC and end exactly at midnight", () => {
+    const beforeMidnight = summaryWindow(
+      "month",
+      new Date("2026-12-31T23:59:59.999Z"),
+    );
+    const afterMidnight = summaryWindow(
+      "month",
+      new Date("2027-01-01T00:00:00.000Z"),
+    );
+    expect(beforeMidnight.period).toBe("2026-12");
+    expect(afterMidnight.period).toBe("2027-01");
+    expect(beforeMidnight.end.toISOString()).toBe(
+      afterMidnight.start.toISOString(),
+    );
+    const day = summaryWindow("day", new Date("2026-12-13T23:59:59.999Z"));
+    expect(day.end.toISOString()).toBe("2026-12-14T00:00:00.000Z");
+  });
+});
