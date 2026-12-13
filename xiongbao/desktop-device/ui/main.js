@@ -20,7 +20,13 @@ import {
   removeFolder,
   WRITE_WARNING,
 } from "./folders.js";
-import { describeState, screenFor, submitPairing } from "./pairing.js";
+import {
+  describeState,
+  FORGET_WARNING,
+  forgetServer,
+  screenFor,
+  submitPairing,
+} from "./pairing.js";
 import { describeUpdate, updateNow } from "./update.js";
 
 const invoke = window.__TAURI__.core.invoke;
@@ -419,6 +425,27 @@ $("app-form").addEventListener("submit", async (event) => {
     $(id).value = "";
   }
   renderApps(result.apps);
+});
+
+$("forget-warning").textContent = FORGET_WARNING;
+$("forget").addEventListener("click", () => {
+  $("forget-error").textContent = "";
+  $("forget").hidden = true;
+  $("forget-confirm").hidden = false;
+});
+$("forget-no").addEventListener("click", () => {
+  $("forget-confirm").hidden = true;
+  $("forget").hidden = false;
+});
+$("forget-yes").addEventListener("click", async () => {
+  $("forget-yes").disabled = true;
+  const error = await forgetServer(invoke);
+  $("forget-yes").disabled = false;
+  $("forget-confirm").hidden = true;
+  $("forget").hidden = false;
+  $("forget-error").textContent = error ?? "";
+  if (error === null) $("form-error").textContent = "";
+  await refresh();
 });
 
 $("restart").addEventListener("click", async () => {

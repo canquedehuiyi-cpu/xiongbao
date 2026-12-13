@@ -96,3 +96,23 @@ export async function submitPairing(form, invoke) {
     return String(error);
   }
 }
+
+/** What the 「更换服务器」 confirmation says before anything is changed. */
+export const FORGET_WARNING =
+  "更换后，这台电脑会断开原来的服务器，回到配对页面。共享的文件夹和本地应用会保留。原服务器上的这台设备记录需要在那边的「我的设备」页面手动删除。";
+
+/**
+ * Unpair from the current server so the form can pair to another. Resolves to an error message,
+ * or null once the form is back.
+ *
+ * @param {(command: string, args?: object) => Promise<unknown>} invoke
+ * @returns {Promise<string | null>}
+ */
+export async function forgetServer(invoke) {
+  try {
+    await invoke("forget_server");
+    return null;
+  } catch (error) {
+    return String(error);
+  }
+}

@@ -504,13 +504,32 @@ async fn pair(app: AppHandle, server: String, code: String, name: String) -> Res
         if current.server != settings.server {
             // The runner refuses this too, with a message in English; saying it here is kinder.
             return Err(format!(
-                "这台电脑已配对到 {}。请先在该服务器的「我的设备」页面移除它，再配对到新的服务器。",
+                "这台电脑已配对到 {}。要配对到新的服务器，请先点「更换服务器」。",
                 current.server
             ));
         }
     }
     *app.state::<Device>().state.lock().unwrap() = State::Pairing;
     start(&app, settings, Some(code))
+}
+
+/// Unpair this computer from its server, so it can be paired to another (the old server is not
+/// reachable to be asked first, which is the usual reason for this). The runner is stopped, the
+/// pairing forgotten, and the window shows the form; the old server keeps a device record that its
+/// owner can remove on 「我的设备」. Pairing again replaces the runner's token.
+#[tauri::command]
+async fn forget_server(app: AppHandle) -> Result<(), String> {
+    let device = app.state::<Device>();
+    if device.quitting.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    stop(&app);
+    *device.pending.lock().unwrap() = None;
+    Settings::forget(&device.paths.settings)
+        .map_err(|error| format!("无法清除原来的配对记录：{error}"))?;
+    *device.state.lock().unwrap() = State::Unpaired;
+    show_state(&app, &State::Unpaired);
+    Ok(())
 }
 
 /// Start the runner again, after it was given up on or stopped.
@@ -891,8 +910,15 @@ async fn find_and_download(
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| format!("无法从 GitHub 读取版本列表：{error}"))?
+            .map_err(|error| {
+                format!(
+                    "{}（{}）",
+                    update::UNREACHABLE_HINT,
+                    update::explain(&error.without_url())
+                )
+            })?
+            .error_for_status()
+            .map_err(|error| format!("GitHub 拒绝了版本列表请求：{error}"))?
             .json()
             .await
             .map_err(|error| format!("GitHub 返回的版本列表无法解析：{error}"))?;
@@ -915,10 +941,13 @@ async fn find_and_download(
         .map(|builder| builder.timeout(std::time::Duration::from_secs(30)))
         .and_then(|builder| builder.build())
         .map_err(|error| format!("更新器设置有误：{error}"))?;
-    let Some(mut found) = updater
-        .check()
-        .await
-        .map_err(|error| format!("无法读取 {} 的更新清单：{error}", picked.tag))?
+    let Some(mut found) = updater.check().await.map_err(|error| {
+        format!(
+            "无法读取 {} 的更新清单：{}",
+            picked.tag,
+            update::explain(&error)
+        )
+    })?
     else {
         return Ok(None);
     };
@@ -940,10 +969,12 @@ async fn find_and_download(
         },
     );
     // Verified against the key built into this app before it is returned.
-    let bytes = found
-        .download(|_, _| {}, || {})
-        .await
-        .map_err(|error| format!("下载或校验新版本 {version} 失败：{error}"))?;
+    let bytes = found.download(|_, _| {}, || {}).await.map_err(|error| {
+        format!(
+            "下载或校验新版本 {version} 失败：{}",
+            update::explain(&error)
+        )
+    })?;
     *app.state::<Updates>().ready.lock().unwrap() = Some((found, bytes));
     Ok(Some(version))
 }
@@ -1138,6 +1169,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             status,
             pair,
+            forget_server,
             restart,
             list_roots,
             add_root,
