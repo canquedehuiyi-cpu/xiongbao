@@ -64,6 +64,10 @@ function render(view) {
   $("update-action").textContent = update.action ?? "";
 }
 
+$("open-workspace").addEventListener("click", () => {
+  void invoke("open_workspace");
+});
+
 $("update-action").addEventListener("click", async () => {
   $("update-action").hidden = true;
   await updateNow(invoke);
