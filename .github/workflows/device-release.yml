@@ -17,7 +17,14 @@
 #   to pass verify-macos.sh (codesign, stapler validate, spctl --assess); otherwise it is ad-hoc
 #   signed only and counts as unsigned, like Windows above.
 # The Linux deb is checksum-only (no OS-level signature check applies to a downloaded .deb).
-# No updater (D6): the release carries no update manifest or updater key.
+# Auto-update (xiongbao/desktop-device/src-tauri/src/update.rs) once a person sets the repository
+# variable DEVICE_UPDATER_PUBKEY (the public half of a `tauri signer generate` key) and the
+# device-release Environment secrets DEVICE_UPDATER_PRIVATE_KEY and
+# DEVICE_UPDATER_PRIVATE_KEY_PASSWORD: the Windows and Linux builds then have the public key and
+# their channel (beta for -rc tags, stable otherwise) baked in, and publish signs each of their
+# installers and adds latest.json, the manifest the app reads. Without the variable nothing changes:
+# no updater in the app, no manifest. A half-set key fails publish before anything is published.
+# macOS builds have no updater yet (its update needs an .app.tar.gz the release does not make).
 # Before anything is published, clean-linux and clean-windows install the exact files assemble made
 # on fresh GitHub-hosted machines (HUMAN-STEPS 12.6), and their records
 # (device-clean-{linux,windows}-evidence.txt) go up with the release, outside SHA256SUMS.
@@ -63,6 +70,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
       rc: ${{ steps.tag.outputs.rc }}
+      channel: ${{ steps.tag.outputs.channel }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,10 +123,14 @@ jobs:
             exit 1
           fi
           if [ -n "${BASH_REMATCH[5]}" ]; then rc=true; else rc=false; fi
+          # The update channel baked into the app: an -rc build takes every published device
+          # release, prereleases included; a plain build only full (signed) releases.
+          if [ "$rc" = true ]; then channel=beta; else channel=stable; fi
           {
             echo "tag=$REF_NAME"
             echo "version=$base"
             echo "rc=$rc"
+            echo "channel=$channel"
           } >> "$GITHUB_OUTPUT"
           echo "Device release $REF_NAME: version $base, rc=$rc"
 
@@ -138,6 +150,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      updater: ${{ steps.updater.outputs.enabled }}
     defaults:
       run:
         working-directory: xiongbao
@@ -168,9 +182,50 @@ jobs:
       # The bundle ships THIRD-PARTY-NOTICES.md (tauri.bundle.conf.json); it is generated, never committed.
       - name: Write the third-party notices the bundle ships
         run: bun scripts/brand/third-party-notices.ts
+      # The updater's public key and this build's channel, as a config overlay (update.rs). Without
+      # DEVICE_UPDATER_PUBKEY the app is built with no updater, as before.
+      - id: updater
+        name: Updater config overlay (public key and channel)
+        env:
+          PUBKEY: ${{ vars.DEVICE_UPDATER_PUBKEY }}
+          CHANNEL: ${{ needs.tag-check.outputs.channel }}
+          REPOSITORY: ${{ github.repository }}
+          OUT: ${{ runner.temp }}/updater.conf.json
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBKEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DEVICE_UPDATER_PUBKEY is not set: this build has no auto-update."
+            exit 0
+          fi
+          case "${CHANNEL:-}" in
+            stable | beta) ;;
+            *) echo "::error::channel is '${CHANNEL:-}', expected stable or beta."; exit 1 ;;
+          esac
+          # A Tauri updater public key is base64 of minisign's two-line public key file.
+          decoded="$(printf '%s' "$PUBKEY" | base64 -d 2> /dev/null || true)"
+          if ! grep -q '^untrusted comment: ' <<<"$decoded"; then
+            echo "::error::DEVICE_UPDATER_PUBKEY is not a Tauri updater public key (the .key.pub file's contents)."
+            exit 1
+          fi
+          jq -n --arg pubkey "$PUBKEY" --arg channel "$CHANNEL" --arg repository "$REPOSITORY" \
+            '{bundle: {createUpdaterArtifacts: false},
+              plugins: {updater: {pubkey: $pubkey},
+                        "xiongbao-device-update": {channel: $channel, repository: $repository}}}' > "$OUT"
+          {
+            echo "enabled=true"
+            echo "config=$OUT"
+          } >> "$GITHUB_OUTPUT"
+          echo "Updater on, channel $CHANNEL"
       - name: Bundle the deb
         working-directory: xiongbao/desktop-device
-        run: ../tools/tauri-cli/node_modules/.bin/tauri build --ci --bundles deb --config src-tauri/tauri.bundle.conf.json
+        env:
+          UPDATER_CONFIG: ${{ steps.updater.outputs.config }}
+        run: |
+          set -euo pipefail
+          configs=(--config src-tauri/tauri.bundle.conf.json)
+          if [ -n "${UPDATER_CONFIG:-}" ]; then configs+=(--config "$UPDATER_CONFIG"); fi
+          ../tools/tauri-cli/node_modules/.bin/tauri build --ci --bundles deb "${configs[@]}"
       - name: Check the package and stage it under its release name
         env:
           VERSION: ${{ needs.tag-check.outputs.version }}
@@ -209,6 +264,7 @@ jobs:
     outputs:
       signed: ${{ steps.done.outputs.signed }}
       publisher: ${{ steps.done.outputs.publisher }}
+      updater: ${{ steps.updater.outputs.enabled }}
     # windows-latest runs a step in PowerShell unless it says otherwise. These steps are bash
     # (Git Bash on the runner); the ones written for PowerShell declare `shell: pwsh`.
     defaults:
@@ -317,15 +373,52 @@ jobs:
       # The bundle ships THIRD-PARTY-NOTICES.md (tauri.bundle.conf.json); it is generated, never committed.
       - name: Write the third-party notices the bundle ships
         run: bun scripts/brand/third-party-notices.ts
+      # The updater's public key and this build's channel, as a config overlay (update.rs). Without
+      # DEVICE_UPDATER_PUBKEY the app is built with no updater, as before.
+      - id: updater
+        name: Updater config overlay (public key and channel)
+        env:
+          PUBKEY: ${{ vars.DEVICE_UPDATER_PUBKEY }}
+          CHANNEL: ${{ needs.tag-check.outputs.channel }}
+          REPOSITORY: ${{ github.repository }}
+          OUT: ${{ runner.temp }}/updater.conf.json
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBKEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DEVICE_UPDATER_PUBKEY is not set: this build has no auto-update."
+            exit 0
+          fi
+          case "${CHANNEL:-}" in
+            stable | beta) ;;
+            *) echo "::error::channel is '${CHANNEL:-}', expected stable or beta."; exit 1 ;;
+          esac
+          # A Tauri updater public key is base64 of minisign's two-line public key file.
+          decoded="$(printf '%s' "$PUBKEY" | base64 -d 2> /dev/null || true)"
+          if ! grep -q '^untrusted comment: ' <<<"$decoded"; then
+            echo "::error::DEVICE_UPDATER_PUBKEY is not a Tauri updater public key (the .key.pub file's contents)."
+            exit 1
+          fi
+          jq -n --arg pubkey "$PUBKEY" --arg channel "$CHANNEL" --arg repository "$REPOSITORY" \
+            '{bundle: {createUpdaterArtifacts: false},
+              plugins: {updater: {pubkey: $pubkey},
+                        "xiongbao-device-update": {channel: $channel, repository: $repository}}}' > "$OUT"
+          {
+            echo "enabled=true"
+            echo "config=$OUT"
+          } >> "$GITHUB_OUTPUT"
+          echo "Updater on, channel $CHANNEL"
       # Signed: Tauri runs sign-windows.ps1 on the app, the runner sidecar and the installer.
       - name: Bundle the NSIS installer
         working-directory: xiongbao/desktop-device
         env:
           MODE: ${{ steps.mode.outputs.mode }}
+          UPDATER_CONFIG: ${{ steps.updater.outputs.config }}
         run: |
           set -euo pipefail
           configs=(--config src-tauri/tauri.bundle.conf.json)
           if [ "$MODE" != none ]; then configs+=(--config src-tauri/tauri.windows-signing.conf.json); fi
+          if [ -n "${UPDATER_CONFIG:-}" ]; then configs+=(--config "$UPDATER_CONFIG"); fi
           ../tools/tauri-cli/node_modules/.bin/tauri build --ci --bundles nsis "${configs[@]}"
       - name: Verify the installer (verify-windows-signatures.ps1)
         working-directory: xiongbao/desktop-device
@@ -593,7 +686,23 @@ jobs:
       prerelease: ${{ steps.kind.outputs.prerelease }}
       signed: ${{ steps.kind.outputs.signed }}
       title: ${{ steps.kind.outputs.title }}
+      updater: ${{ steps.updater.outputs.updater }}
     steps:
+      # The Windows and Linux builds both have the updater, or neither does.
+      - id: updater
+        name: Whether the installers can update themselves
+        env:
+          LINUX_UPDATER: ${{ needs.linux.outputs.updater }}
+          WINDOWS_UPDATER: ${{ needs.windows.outputs.updater }}
+        run: |
+          set -euo pipefail
+          case "$LINUX_UPDATER/$WINDOWS_UPDATER" in
+            true/true) updater=true ;;
+            false/false) updater=false ;;
+            *) echo "::error::linux updater='$LINUX_UPDATER', windows updater='$WINDOWS_UPDATER': expected both true or both false."; exit 1 ;;
+          esac
+          echo "updater=$updater" >> "$GITHUB_OUTPUT"
+          echo "Auto-update: $updater"
       - id: kind
         name: Decide the release kind (unsigned is always a prerelease)
         env:
@@ -670,6 +779,8 @@ jobs:
           MACOS_SIGNED: ${{ needs.macos.result == 'skipped' && 'skipped' || needs.macos.outputs.signed }}
           MACOS_TEAM: ${{ needs.macos.outputs.team }}
           COMMIT: ${{ github.sha }}
+          UPDATER: ${{ steps.updater.outputs.updater }}
+          CHANNEL: ${{ needs.tag-check.outputs.channel }}
         run: |
           set -euo pipefail
           windows="xiongbao-device_${VERSION}_x64-setup.exe"
@@ -722,7 +833,16 @@ jobs:
             echo
             echo "\`device-clean-linux-evidence.txt\` 与 \`device-clean-windows-evidence.txt\` 是发布前在全新的 GitHub 托管 Ubuntu 与 Windows 机器上，用上表这些文件自动做的校验、安装、启动、退出与卸载记录（不在 SHA256SUMS 里）。"
             echo
-            echo "本版本没有自动更新，新版本需要重新下载安装。"
+            if [ "$UPDATER" = true ]; then
+              if [ "$CHANNEL" = beta ]; then
+                channel_words="内测通道：接收之后发布的所有设备端版本，包括内测版"
+              else
+                channel_words="正式通道：只接收之后发布的正式版（安装包都已签名）"
+              fi
+              echo "**自动更新**：Windows 与 Linux 版装好后会自动检查新版本（${channel_words}）。Windows 在没有桌面操作时自动安装并重新打开；Linux 在托盘菜单或窗口里点「安装新版本」，输入管理员密码后完成。更新包都带签名，校验不通过不会安装。macOS 版暂不支持自动更新。"
+            else
+              echo "本版本没有自动更新，新版本需要重新下载安装。"
+            fi
           } > notes.md
           cat notes.md
           cat dist/SHA256SUMS
@@ -981,6 +1101,90 @@ jobs:
         with:
           name: device-clean-windows-evidence
           path: evidence
+      # Auto-update: each installer's updater signature and latest.json, beside SHA256SUMS (which
+      # still names the installers only). Checked before anything is published.
+      - id: updater-key
+        name: The updater key, when the installers were built with the updater
+        env:
+          UPDATER: ${{ needs.assemble.outputs.updater }}
+          PUBKEY: ${{ vars.DEVICE_UPDATER_PUBKEY }}
+          HAS_DEVICE_UPDATER_PRIVATE_KEY: ${{ secrets.DEVICE_UPDATER_PRIVATE_KEY != '' }}
+          HAS_DEVICE_UPDATER_PRIVATE_KEY_PASSWORD: ${{ secrets.DEVICE_UPDATER_PRIVATE_KEY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          case "${UPDATER:-}" in
+            false) echo "::notice::The installers have no updater: no latest.json."; exit 0 ;;
+            true) ;;
+            *) echo "::error::updater is '${UPDATER:-}', expected true or false."; exit 1 ;;
+          esac
+          if [ -z "${PUBKEY:-}" ]; then
+            echo "::error::The installers were built with the updater, but DEVICE_UPDATER_PUBKEY is not set here."
+            exit 1
+          fi
+          # Without a password the CLI would ask for one on a terminal the runner does not have.
+          for name in DEVICE_UPDATER_PRIVATE_KEY DEVICE_UPDATER_PRIVATE_KEY_PASSWORD; do
+            has="HAS_$name"
+            if [ "${!has:-}" != true ]; then
+              echo "::error::The installers were built with the updater, but the device-release Environment has no $name secret."
+              exit 1
+            fi
+          done
+      - if: ${{ needs.assemble.outputs.updater == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+      - if: ${{ needs.assemble.outputs.updater == 'true' }}
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - if: ${{ needs.assemble.outputs.updater == 'true' }}
+        name: Install the pinned Tauri CLI from its own frozen lockfile (no lifecycle scripts)
+        working-directory: source/xiongbao/tools/tauri-cli
+        run: bun install --frozen-lockfile --ignore-scripts
+      - id: updater
+        if: ${{ needs.assemble.outputs.updater == 'true' }}
+        name: Sign the installers for the updater and write latest.json
+        env:
+          TAURI: ${{ github.workspace }}/source/xiongbao/tools/tauri-cli/node_modules/.bin/tauri
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.DEVICE_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.DEVICE_UPDATER_PRIVATE_KEY_PASSWORD }}
+          PUBKEY: ${{ vars.DEVICE_UPDATER_PUBKEY }}
+          TAG: ${{ needs.tag-check.outputs.tag }}
+          VERSION: ${{ needs.tag-check.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # minisign's key id: bytes 2..9 of the base64 line after the untrusted comment.
+          keyid() { sed -n 2p | base64 -d | od -An -tx1 -j2 -N8 | tr -d ' \n'; }
+          want="$(printf '%s' "$PUBKEY" | base64 -d | keyid)"
+          [ "${#want}" -eq 16 ] || { echo "::error::DEVICE_UPDATER_PUBKEY has no key id."; exit 1; }
+          mkdir -p release/updater
+          base="https://github.com/$REPOSITORY/releases/download/$TAG"
+          windows="xiongbao-device_${VERSION}_x64-setup.exe"
+          linux="xiongbao-device_${VERSION}_amd64.deb"
+          for file in "$windows" "$linux"; do
+            [ -f "release/dist/$file" ] || { echo "::error::release/dist/$file is missing."; exit 1; }
+            # The key and its password reach the CLI through env only.
+            "$TAURI" signer sign "release/dist/$file" > /dev/null
+            mv "release/dist/$file.sig" "release/updater/$file.sig"
+            got="$(base64 -d < "release/updater/$file.sig" | keyid)"
+            if [ "$got" != "$want" ]; then
+              echo "::error::$file was signed with key $got, but DEVICE_UPDATER_PUBKEY is key $want: the app would refuse the update."
+              exit 1
+            fi
+          done
+          jq -n --arg version "$VERSION" --arg notes "熊宝数字员工 设备端 $VERSION（$TAG）" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg windows_url "$base/$windows" --rawfile windows_sig "release/updater/$windows.sig" \
+            --arg linux_url "$base/$linux" --rawfile linux_sig "release/updater/$linux.sig" \
+            '{version: $version, notes: $notes, pub_date: $pub_date, platforms: {
+                "windows-x86_64": {url: $windows_url, signature: $windows_sig},
+                "linux-x86_64-deb": {url: $linux_url, signature: $linux_sig}}}' > release/updater/latest.json
+          cat release/updater/latest.json
+          # Only installers in dist: SHA256SUMS names nothing else.
+          (cd release/dist && sha256sum -c SHA256SUMS)
       - id: publish
         name: Publish the GitHub Release (existing tag only)
         env:
@@ -1008,7 +1212,10 @@ jobs:
               exit 1
             fi
           done
-          gh release create "$TAG" release/dist/* "${evidence[@]}" \
+          # latest.json and the updater signatures, when publish made them (auto-update).
+          shopt -s nullglob
+          updater=(release/updater/*)
+          gh release create "$TAG" release/dist/* "${updater[@]}" "${evidence[@]}" \
             --verify-tag --title "$TITLE" --notes-file release/notes.md "${flags[@]}"
       - name: Our download page is not configured
         if: ${{ steps.channel.outputs.download == 'false' }}
