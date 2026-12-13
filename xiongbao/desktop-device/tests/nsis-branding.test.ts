@@ -1,0 +1,55 @@
+/**
+ * Windows NSIS 安装向导品牌配置与 24-bit BMP 素材契约检查。
+ * NSIS MUI2 要求侧栏与顶栏图片为无压缩 24-bit RGB BMP（不允许带 Alpha 通道）。
+ */
+
+import { expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const tauri = join(import.meta.dir, "..", "src-tauri");
+
+function inspectBmp24(filePath: string) {
+  const buf = readFileSync(filePath);
+  expect(buf.subarray(0, 2).toString("ascii")).toBe("BM");
+  const width = buf.readInt32LE(18);
+  const height = Math.abs(buf.readInt32LE(22));
+  const bpp = buf.readUInt16LE(28);
+  const compression = buf.readUInt32LE(30);
+  return { width, height, bpp, compression };
+}
+
+test("tauri.conf.json configures Simplified Chinese NSIS branding without language picker", () => {
+  const conf = JSON.parse(readFileSync(join(tauri, "tauri.conf.json"), "utf8"));
+  const nsis = conf.bundle?.windows?.nsis;
+  expect(nsis).toEqual({
+    languages: ["SimpChinese"],
+    displayLanguageSelector: false,
+    installerIcon: "icons/icon.ico",
+    headerImage: "installer/header.bmp",
+    sidebarImage: "installer/sidebar.bmp",
+    installMode: "currentUser",
+  });
+  expect(existsSync(join(tauri, nsis.installerIcon))).toBe(true);
+});
+
+test("NSIS sidebar and header assets are valid uncompressed 24-bit BMPs with exact dimensions", () => {
+  const sidebar = inspectBmp24(join(tauri, "installer/sidebar.bmp"));
+  expect(sidebar).toEqual({
+    width: 164,
+    height: 314,
+    bpp: 24,
+    compression: 0,
+  });
+
+  const header = inspectBmp24(join(tauri, "installer/header.bmp"));
+  expect(header).toEqual({
+    width: 150,
+    height: 57,
+    bpp: 24,
+    compression: 0,
+  });
+
+  expect(existsSync(join(tauri, "installer/sidebar.png"))).toBe(true);
+  expect(existsSync(join(tauri, "installer/header.png"))).toBe(true);
+});

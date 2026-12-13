@@ -38,6 +38,16 @@
     "linux": {
       "deb": { "depends": ["procps"] }
     },
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp",
+        "installMode": "currentUser"
+      }
+    },
     "copyright": "Copyright (c) 2026 熊宝",
     "category": "Utility",
     "shortDescription": "让熊宝数字员工在这台电脑上工作",
