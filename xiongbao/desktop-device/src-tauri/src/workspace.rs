@@ -1,0 +1,210 @@
+//! The 工作台 window: the paired server's own web app, in a window of this app, so a person installs
+//! one program and gets both the workspace and the computer their coworkers use.
+//!
+//! The window shows remote content, so it must never reach this app's commands. Tauri already refuses
+//! IPC from a remote origin unless a capability names it with `remote.urls` (none does, and a test
+//! below keeps it that way), and `main.rs` also rejects every app command that does not come from the
+//! local `main` window.
+//!
+//! Everything here is a pure decision about a URL, so it can be tested without a window.
+
+use tauri::Url;
+
+/// The window's label. Never `main`: only `main` may call this app's commands.
+pub const LABEL: &str = "workspace";
+pub const TITLE: &str = "熊宝数字员工";
+
+/// The address the window opens: the server's own root, which sends a signed-out person to sign in.
+pub fn start_url(server: &str) -> Result<Url, String> {
+    let url = Url::parse(server).map_err(|_| format!("服务器地址无效：{server}"))?;
+    if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none() {
+        return Err(format!("服务器地址无效：{server}"));
+    }
+    Ok(url)
+}
+
+/// What to do with a navigation of the window's own page.
+///
+/// Any web page may be shown: signing in with an organization's SSO and connecting an app both pass
+/// through other sites and come back. What is not a web page (`file:`, a custom scheme) is refused,
+/// and a `mailto:` goes to the system's mail program.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Navigation {
+    Allow,
+    System(Url),
+    Deny,
+}
+
+pub fn navigation(url: &Url) -> Navigation {
+    match url.scheme() {
+        "https" | "http" => Navigation::Allow,
+        "about" if url.path() == "blank" => Navigation::Allow,
+        "mailto" => Navigation::System(url.clone()),
+        _ => Navigation::Deny,
+    }
+}
+
+/// What to do with a page's `window.open` or a `target="_blank"` link.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewWindow {
+    /// A window of this app, sharing the workspace's sign-in: the server's own pages, and the blank
+    /// tab the web app claims on a click and only then points at a consent page (see
+    /// `app/src/components/plugins/connect-in-new-tab.ts`).
+    Allow,
+    /// Another site: the person's own browser.
+    System(Url),
+    Deny,
+}
+
+pub fn new_window(server: &Url, url: &Url) -> NewWindow {
+    match url.scheme() {
+        "about" if url.path() == "blank" => NewWindow::Allow,
+        "https" | "http" if url.origin() == server.origin() => NewWindow::Allow,
+        "https" | "http" | "mailto" => NewWindow::System(url.clone()),
+        _ => NewWindow::Deny,
+    }
+}
+
+/// Open `url` in the person's default browser (or mail program). Only a URL `navigation` or
+/// `new_window` chose: http, https or mailto, already parsed, so it holds no spaces or quotes.
+pub fn open_in_system(url: &Url) -> std::io::Result<()> {
+    if !matches!(url.scheme(), "https" | "http" | "mailto") {
+        return Err(std::io::Error::other(
+            "refused a scheme that is not a web page",
+        ));
+    }
+    let mut command = system_opener(url.as_str());
+    command.spawn().map(|_| ())
+}
+
+fn system_opener(url: &str) -> std::process::Command {
+    if cfg!(target_os = "windows") {
+        // Not `cmd /c start`: cmd would read `&` in a query as a second command.
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg(url);
+        command
+    } else {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_window_opens_the_paired_server() {
+        assert_eq!(
+            start_url("https://work.example.com").unwrap().as_str(),
+            "https://work.example.com/"
+        );
+        assert_eq!(
+            start_url("http://10.0.0.5:3772").unwrap().as_str(),
+            "http://10.0.0.5:3772/"
+        );
+        assert!(start_url("file:///etc/passwd").is_err());
+        assert!(start_url("not a url").is_err());
+    }
+
+    #[test]
+    fn the_page_can_go_through_other_sites_but_not_leave_the_web() {
+        assert_eq!(
+            navigation(&url("https://work.example.com/chat")),
+            Navigation::Allow
+        );
+        // An organization's SSO, or an app's consent page, on the way back to the server.
+        assert_eq!(
+            navigation(&url("https://login.example.org/authorize?x=1&y=2")),
+            Navigation::Allow
+        );
+        assert_eq!(navigation(&url("about:blank")), Navigation::Allow);
+        assert_eq!(
+            navigation(&url("mailto:someone@example.com")),
+            Navigation::System(url("mailto:someone@example.com"))
+        );
+        assert_eq!(navigation(&url("file:///C:/Windows")), Navigation::Deny);
+        assert_eq!(navigation(&url("tauri://localhost/")), Navigation::Deny);
+        assert_eq!(navigation(&url("javascript:alert(1)")), Navigation::Deny);
+    }
+
+    #[test]
+    fn new_windows_stay_in_the_app_only_for_the_server_itself() {
+        let server = url("https://work.example.com/");
+        assert_eq!(
+            new_window(&server, &url("https://work.example.com/artifacts/1")),
+            NewWindow::Allow
+        );
+        assert_eq!(new_window(&server, &url("about:blank")), NewWindow::Allow);
+        assert_eq!(
+            new_window(&server, &url("https://docs.example.org/page")),
+            NewWindow::System(url("https://docs.example.org/page"))
+        );
+        // Another port is another origin.
+        assert_eq!(
+            new_window(&server, &url("https://work.example.com:8443/")),
+            NewWindow::System(url("https://work.example.com:8443/"))
+        );
+        assert_eq!(
+            new_window(&server, &url("file:///etc/passwd")),
+            NewWindow::Deny
+        );
+    }
+
+    #[test]
+    fn only_web_and_mail_addresses_are_handed_to_the_system() {
+        assert!(open_in_system(&url("file:///etc/passwd")).is_err());
+        assert!(open_in_system(&url("smb://host/share")).is_err());
+    }
+
+    #[test]
+    fn the_label_is_not_the_one_window_allowed_to_call_commands() {
+        assert_ne!(LABEL, "main");
+    }
+
+    /// Remote content reaches this app's commands only through a capability with `remote.urls`, and
+    /// only a window a capability names gets any permission at all.
+    #[test]
+    fn no_capability_lets_remote_content_or_the_workspace_in() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(
+                value.get("remote").is_none(),
+                "{} lets remote content call commands",
+                path.display()
+            );
+            let windows = value
+                .get("windows")
+                .and_then(|w| w.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !windows
+                    .iter()
+                    .any(|w| w.as_str() == Some(LABEL) || w.as_str() == Some("*")),
+                "{} names the workspace window",
+                path.display()
+            );
+            let webviews = value.get("webviews").and_then(|w| w.as_array());
+            assert!(
+                webviews.map_or(true, |w| w
+                    .iter()
+                    .all(|w| w.as_str() != Some(LABEL) && w.as_str() != Some("*"))),
+                "{} names the workspace webview",
+                path.display()
+            );
+        }
+    }
+}

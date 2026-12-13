@@ -25,6 +25,7 @@ mod roots;
 mod sidecar;
 mod supervise;
 mod update;
+mod workspace;
 
 use desktop_guard::{DesktopEvent, Effects, Guard, GuardAction, HotkeyError};
 use serde::Serialize;
@@ -35,7 +36,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 use supervise::{Observer, Policy, State, Supervisor};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 use tauri_plugin_global_shortcut::GlobalShortcut;
 use tauri_plugin_updater::UpdaterExt;
@@ -122,6 +123,8 @@ impl Observer for Tray {
             Ok(()) => set_autostart_check(&self.0, true),
             Err(error) => eprintln!("[device] could not turn on start at login: {error}"),
         }
+        // Paired: the person's next step is the workspace itself.
+        show_workspace(&self.0);
     }
 
     fn desktop_permission(&self) {
@@ -444,6 +447,108 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+// --- 工作台 window (src/workspace.rs) ---
+
+/// The workspace window, made on first use for the paired server. Not paired: the device window,
+/// which is where pairing happens.
+fn show_workspace(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(workspace::LABEL) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return;
+    }
+    let Some(settings) = app.state::<Device>().settings() else {
+        show_window(app);
+        return;
+    };
+    // Made on a thread of its own: this is called from the tray's and single-instance's synchronous
+    // callbacks, where making a window can deadlock on Windows. One at a time, so a double click
+    // does not try to make it twice.
+    static CREATING: AtomicBool = AtomicBool::new(false);
+    if CREATING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if app.get_webview_window(workspace::LABEL).is_none() {
+            if let Err(error) = create_workspace(&app, &settings.server) {
+                eprintln!("[device] could not open the workspace window: {error}");
+                show_window(&app);
+            }
+            // 「更换服务器」 while it was being made: a window for the old server must not stay.
+            let current = app.state::<Device>().settings().map(|s| s.server);
+            if current.as_deref() != Some(settings.server.as_str()) {
+                close_workspace(&app);
+            }
+        }
+        CREATING.store(false, Ordering::SeqCst);
+    });
+}
+
+fn create_workspace(app: &AppHandle, server: &str) -> Result<(), String> {
+    let start = workspace::start_url(server)?;
+    let origin = start.clone();
+    WebviewWindowBuilder::new(app, workspace::LABEL, WebviewUrl::External(start))
+        .title(workspace::TITLE)
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(900.0, 600.0)
+        .center()
+        // The web app's own HTML5 drop (attachments in the chat composer) needs this on Windows.
+        .disable_drag_drop_handler()
+        .on_navigation(|url| match workspace::navigation(url) {
+            workspace::Navigation::Allow => true,
+            workspace::Navigation::System(url) => {
+                open_externally(&url);
+                false
+            }
+            workspace::Navigation::Deny => false,
+        })
+        .on_new_window(
+            move |url, _features| match workspace::new_window(&origin, &url) {
+                workspace::NewWindow::Allow => tauri::webview::NewWindowResponse::Allow,
+                workspace::NewWindow::System(url) => {
+                    open_externally(&url);
+                    tauri::webview::NewWindowResponse::Deny
+                }
+                workspace::NewWindow::Deny => tauri::webview::NewWindowResponse::Deny,
+            },
+        )
+        .build()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn open_externally(url: &tauri::Url) {
+    if let Err(error) = workspace::open_in_system(url) {
+        eprintln!("[device] could not open {url} in the browser: {error}");
+    }
+}
+
+/// Close the workspace window, for a pairing that no longer holds (its server is gone).
+fn close_workspace(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(workspace::LABEL) {
+        let _ = window.destroy();
+    }
+}
+
+/// The device window's 「打开工作台」.
+#[tauri::command]
+async fn open_workspace(app: AppHandle) {
+    show_workspace(&app);
+}
+
+/// The window a launch brings up: the workspace once paired, otherwise the pairing form.
+fn show_front(app: &AppHandle) {
+    if app.state::<Device>().settings().is_some() {
+        show_workspace(app);
+    } else {
+        show_window(app);
+    }
+}
+
+// --- end 工作台 window ---
+
 /// Quit, on a thread of its own: stopping the runner can take its grace period, and the event loop
 /// must keep answering meanwhile or the OS reports the app as not responding.
 fn quit(app: &AppHandle) {
@@ -529,6 +634,7 @@ async fn forget_server(app: AppHandle) -> Result<(), String> {
         .map_err(|error| format!("无法清除原来的配对记录：{error}"))?;
     *device.state.lock().unwrap() = State::Unpaired;
     show_state(&app, &State::Unpaired);
+    close_workspace(&app);
     Ok(())
 }
 
@@ -750,6 +856,7 @@ fn show_folders(app: &AppHandle) {
 
 fn chose(app: &AppHandle, id: &str) {
     match id {
+        "workspace" => show_workspace(app),
         "open" => show_window(app),
         "folders" => show_folders(app),
         // Off the main thread: the guard is never locked there.
@@ -784,7 +891,8 @@ fn chose(app: &AppHandle, id: &str) {
 fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "状态：未配对", false, None::<&str>)?;
     let browser = MenuItem::with_id(app, "browser", BROWSER_MISSING, false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "打开设备端窗口", true, None::<&str>)?;
+    let workspace = MenuItem::with_id(app, "workspace", "打开工作台", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "设备设置…", true, None::<&str>)?;
     let folders = MenuItem::with_id(app, "folders", "添加本地文件夹…", true, None::<&str>)?;
     let stop_desktop = MenuItem::with_id(app, "stop-desktop", "停止桌面操作", false, None::<&str>)?;
     let autostart = CheckMenuItem::with_id(
@@ -816,6 +924,7 @@ fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri
                 &browser,
                 &stop_desktop,
                 &separator,
+                &workspace,
                 &open,
                 &folders,
                 &autostart,
@@ -832,6 +941,7 @@ fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri
                 &status,
                 &stop_desktop,
                 &separator,
+                &workspace,
                 &open,
                 &folders,
                 &autostart,
@@ -847,6 +957,19 @@ fn build_tray(app: &AppHandle, browser_missing: bool, identifier: &str) -> tauri
         .tooltip(PRODUCT)
         .menu(&menu)
         .on_menu_event(|app, event| chose(app, event.id().as_ref()))
+        // A left click opens the workspace; the menu is on the right button. (Linux trays always
+        // show the menu and send no clicks.)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_workspace(tray.app_handle());
+            }
+        })
         .build(app)?;
     let device = app.state::<Device>();
     *device.status_item.lock().unwrap() = Some(status);
@@ -1147,7 +1270,7 @@ fn main() {
     let builder = tauri::Builder::default()
         // Two copies would run two runners with one device token. A second launch shows the window.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            show_window(app);
+            show_front(app);
         }));
     // The stop key, registered only during a desktop session. Not on Linux (no session there).
     let builder = if cfg!(target_os = "linux") {
@@ -1165,30 +1288,41 @@ fn main() {
     } else {
         builder
     };
+    let commands: Box<tauri::ipc::InvokeHandler<Wry>> = Box::new(tauri::generate_handler![
+        status,
+        pair,
+        forget_server,
+        restart,
+        list_roots,
+        add_root,
+        remove_root,
+        list_apps,
+        add_app,
+        remove_app,
+        test_app,
+        set_app_enabled,
+        // --- app discovery (sub-project 3) ---
+        discover_apps,
+        enable_candidate,
+        // --- end app discovery ---
+        desktop_permissions,
+        open_desktop_settings,
+        restart_app,
+        read_bundled_text,
+        update_now,
+        open_workspace
+    ]);
     builder
-        .invoke_handler(tauri::generate_handler![
-            status,
-            pair,
-            forget_server,
-            restart,
-            list_roots,
-            add_root,
-            remove_root,
-            list_apps,
-            add_app,
-            remove_app,
-            test_app,
-            set_app_enabled,
-            // --- app discovery (sub-project 3) ---
-            discover_apps,
-            enable_candidate,
-            // --- end app discovery ---
-            desktop_permissions,
-            open_desktop_settings,
-            restart_app,
-            read_bundled_text,
-            update_now
-        ])
+        // Only the device window, which shows this app's own pages, may call its commands: never the
+        // workspace (a remote site) or the banner. Tauri refuses remote content already; this holds
+        // even if a capability someday says otherwise.
+        .invoke_handler(move |invoke: tauri::ipc::Invoke<Wry>| {
+            if invoke.message.webview_ref().label() != "main" {
+                invoke.resolver.reject("这个窗口不能调用设备端命令。");
+                return true;
+            }
+            commands(invoke)
+        })
         // Closing the window hides it; the app lives in the tray and Quit is there.
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1267,8 +1401,10 @@ fn main() {
                     show_state(&handle, &device.state.lock().unwrap().clone());
                     // Restarted from the 「桌面操作」 card: shown even when it was started at login.
                     let show_once = desktop_permissions::take_show_once(&device.paths.show_once);
-                    if !autostarted || show_once {
+                    if show_once {
                         show_window(&handle);
+                    } else if !autostarted {
+                        show_workspace(&handle);
                     }
                 }
                 // Not paired: the window is the only thing that can fix that, so it opens even when
