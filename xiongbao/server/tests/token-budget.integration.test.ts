@@ -24,6 +24,9 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);
 const tenantA = `tbud-a-${suite}`;
 const tenantB = `tbud-b-${suite}`;
+const tenantConcurrent = `tbud-c-${suite}`;
+const tenantUnpriced = `tbud-d-${suite}`;
+const tenantMonth = `tbud-e-${suite}`;
 const fixedNow = new Date("2026-12-11T10:00:00.000Z");
 const sha256 = (text: string) =>
   createHash("sha256").update(text, "utf8").digest("hex");
@@ -77,7 +80,13 @@ function makeCallRow(input: {
 }
 
 afterAll(async () => {
-  for (const tenant of [tenantA, tenantB]) {
+  for (const tenant of [
+    tenantA,
+    tenantB,
+    tenantConcurrent,
+    tenantUnpriced,
+    tenantMonth,
+  ]) {
     await runAsTenant(tenant, async () => {
       await database
         .delete(modelTokenCalls)
@@ -354,4 +363,171 @@ test("counts partial input-only usage toward enforcement while keeping costSumma
   expect(summary.totals.inputTokens).toBe(120_000);
   expect(summary.totals.totalTokens).toBeNull();
   expect(summary.totals.complete).toBe(false);
+});
+
+/*
+ * F09 boundary checks (2026-12-12 delivery audit). The gate is a pre-call check against recorded usage:
+ * it promises "no new call once the ceiling is reached", not "the provider bill never passes the
+ * ceiling". These pin the edges of that promise so a change to either side is a visible decision.
+ */
+async function seedAgentThread(tenantId: string, label: string) {
+  const agentId = `agent-${label}-${suite}`;
+  const threadId = `thread-${label}-${suite}`;
+  await runAsTenant(tenantId, async () => {
+    await database.insert(agents).values({
+      id: agentId,
+      name: `边界测试 ${label}`,
+      type: "built_in",
+      configuration: {},
+    });
+    await database
+      .insert(threads)
+      .values({ id: threadId, agentId, name: `边界测试 ${label}` });
+  });
+  return { agentId, threadId };
+}
+
+test("two calls checked concurrently just under the ceiling both pass; the next one is blocked", async () => {
+  const service = createTokenBudgetService(database, { now: () => fixedNow });
+  await service.upsertBudget(tenantConcurrent, tenantConcurrent, {
+    perRunTokenLimit: 0,
+    dailyTokenLimit: 100_000,
+    monthlyTokenLimit: 0,
+    dailyCostMicroUsd: 0,
+    monthlyCostMicroUsd: 0,
+    softWarnPercent: 80,
+  });
+  const { agentId, threadId } = await seedAgentThread(tenantConcurrent, "c");
+  await runAsTenant(tenantConcurrent, () =>
+    database.insert(modelTokenCalls).values(
+      makeCallRow({
+        tenantId: tenantConcurrent,
+        agentId,
+        threadId,
+        runId: `run-c0-${suite}`,
+        provider: "deepseek",
+        modelName: "deepseek-chat",
+        inputTokens: 98_000,
+        outputTokens: 1_000,
+      }),
+    ),
+  );
+
+  // 99% used: two parallel runs both see room, because neither call's usage exists until it returns.
+  const [first, second] = await Promise.all([
+    service.checkCall({ tenantId: tenantConcurrent, runId: `run-c1-${suite}` }),
+    service.checkCall({ tenantId: tenantConcurrent, runId: `run-c2-${suite}` }),
+  ]);
+  expect(first.action).not.toBe("block");
+  expect(second.action).not.toBe("block");
+
+  // Both calls finish and are recorded: the day ends over the ceiling by what was in flight.
+  for (const runId of [`run-c1-${suite}`, `run-c2-${suite}`]) {
+    await runAsTenant(tenantConcurrent, () =>
+      database.insert(modelTokenCalls).values(
+        makeCallRow({
+          tenantId: tenantConcurrent,
+          agentId,
+          threadId,
+          runId,
+          provider: "deepseek",
+          modelName: "deepseek-chat",
+          inputTokens: 4_000,
+          outputTokens: 1_000,
+        }),
+      ),
+    );
+  }
+  const after = await service.checkCall({
+    tenantId: tenantConcurrent,
+    runId: `run-c3-${suite}`,
+  });
+  expect(after.action).toBe("block");
+  if (after.action !== "block") throw new Error("expected block");
+  const refusal = after.refusal as TokenBudgetExceeded;
+  expect(refusal.used).toBe(109_000);
+  expect(refusal.limit).toBe(100_000);
+});
+
+test("a model with no price counts toward token ceilings but not toward cost ceilings", async () => {
+  const service = createTokenBudgetService(database, { now: () => fixedNow });
+  await service.upsertBudget(tenantUnpriced, tenantUnpriced, {
+    perRunTokenLimit: 0,
+    dailyTokenLimit: 0,
+    monthlyTokenLimit: 0,
+    dailyCostMicroUsd: 1_000_000,
+    monthlyCostMicroUsd: 0,
+    softWarnPercent: 80,
+  });
+  await service.upsertPricing(tenantUnpriced, tenantUnpriced, {
+    provider: "deepseek",
+    modelName: "deepseek-chat",
+    inputMicroUsdPerMtok: 280_000,
+    cachedInputMicroUsdPerMtok: 28_000,
+    outputMicroUsdPerMtok: 420_000,
+  });
+  const { agentId, threadId } = await seedAgentThread(tenantUnpriced, "d");
+  await runAsTenant(tenantUnpriced, () =>
+    database.insert(modelTokenCalls).values(
+      makeCallRow({
+        tenantId: tenantUnpriced,
+        agentId,
+        threadId,
+        runId: `run-d-${suite}`,
+        provider: "other",
+        modelName: "unpriced-model",
+        inputTokens: 50_000_000,
+        outputTokens: 5_000_000,
+      }),
+    ),
+  );
+
+  // 55M tokens on a model with no price: the cost ceiling cannot see them and does not stop the next call.
+  const decision = await service.checkCall({ tenantId: tenantUnpriced });
+  expect(decision.action).toBe("allow");
+
+  // The cost summary is where the gap shows: the call is listed as unpriced, with no estimated cost.
+  const summary = await service.costSummary(tenantUnpriced, "day", fixedNow);
+  expect(summary.totals.unpricedCalls).toBe(1);
+  expect(summary.totals.pricedCalls).toBe(0);
+});
+
+test("the monthly ceiling resets at the UTC month boundary", async () => {
+  const lastMoment = new Date("2026-11-30T23:59:59.000Z");
+  const nextMonth = new Date("2026-12-01T00:00:01.000Z");
+  const november = createTokenBudgetService(database, {
+    now: () => lastMoment,
+  });
+  await november.upsertBudget(tenantMonth, tenantMonth, {
+    perRunTokenLimit: 0,
+    dailyTokenLimit: 0,
+    monthlyTokenLimit: 1_000_000,
+    dailyCostMicroUsd: 0,
+    monthlyCostMicroUsd: 0,
+    softWarnPercent: 80,
+  });
+  const { agentId, threadId } = await seedAgentThread(tenantMonth, "e");
+  await runAsTenant(tenantMonth, () =>
+    database.insert(modelTokenCalls).values(
+      makeCallRow({
+        tenantId: tenantMonth,
+        agentId,
+        threadId,
+        runId: `run-e-${suite}`,
+        provider: "deepseek",
+        modelName: "deepseek-chat",
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        startedAt: new Date("2026-11-30T23:00:00.000Z"),
+      }),
+    ),
+  );
+
+  expect((await november.checkCall({ tenantId: tenantMonth })).action).toBe(
+    "block",
+  );
+  const december = createTokenBudgetService(database, { now: () => nextMonth });
+  expect((await december.checkCall({ tenantId: tenantMonth })).action).toBe(
+    "allow",
+  );
 });
