@@ -23,6 +23,33 @@ pub fn start_url(server: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// The size the window would like, in logical pixels.
+pub const WIDTH: f64 = 1280.0;
+pub const HEIGHT: f64 = 820.0;
+
+/// Where the window goes on a monitor whose work area (the screen without the taskbar) is
+/// `area_x, area_y, area_w, area_h` in physical pixels at `scale`: its preferred size, shrunk to
+/// 92% of the work area when that is smaller, centred in it. Physical `(x, y, w, h)`.
+///
+/// Placed by hand rather than with the builder's `center()`, which on a scaled Windows display put
+/// the window partly above the screen, its title bar out of reach.
+pub fn fit(area_x: i32, area_y: i32, area_w: u32, area_h: u32, scale: f64) -> (i32, i32, u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let w = ((WIDTH * scale).round() as u32)
+        .min((area_w as f64 * 0.92) as u32)
+        .max(1);
+    let h = ((HEIGHT * scale).round() as u32)
+        .min((area_h as f64 * 0.92) as u32)
+        .max(1);
+    let x = area_x + ((area_w.saturating_sub(w)) / 2) as i32;
+    let y = area_y + ((area_h.saturating_sub(h)) / 2) as i32;
+    (x, y, w, h)
+}
+
 /// What to do with a navigation of the window's own page.
 ///
 /// Any web page may be shown: signing in with an organization's SSO and connecting an app both pass
@@ -114,6 +141,23 @@ mod tests {
         );
         assert!(start_url("file:///etc/passwd").is_err());
         assert!(start_url("not a url").is_err());
+    }
+
+    #[test]
+    fn the_window_fits_inside_the_work_area() {
+        // A 1920x1080 screen at 150% with a 48 px taskbar: 1280x820 logical is 1920x1230
+        // physical, too big, so it shrinks and stays inside.
+        let (x, y, w, h) = fit(0, 0, 1920, 1032, 1.5);
+        assert!(x >= 0 && y >= 0);
+        assert!(x as u32 + w <= 1920 && y as u32 + h <= 1032);
+        assert_eq!((w, h), (1766, 949));
+        // Room to spare: the preferred size, centred.
+        assert_eq!(fit(0, 0, 2560, 1400, 1.0), (640, 290, 1280, 820));
+        // A second monitor to the left keeps its own origin.
+        let (x, y, ..) = fit(-1920, 0, 1920, 1040, 1.0);
+        assert_eq!((x, y), (-1600, 110));
+        // A nonsense scale is treated as 1.
+        assert_eq!(fit(0, 0, 2560, 1400, 0.0), (640, 290, 1280, 820));
     }
 
     #[test]

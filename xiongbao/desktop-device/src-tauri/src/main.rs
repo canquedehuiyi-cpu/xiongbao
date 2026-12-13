@@ -489,11 +489,12 @@ fn show_workspace(app: &AppHandle) {
 fn create_workspace(app: &AppHandle, server: &str) -> Result<(), String> {
     let start = workspace::start_url(server)?;
     let origin = start.clone();
-    WebviewWindowBuilder::new(app, workspace::LABEL, WebviewUrl::External(start))
+    let window = WebviewWindowBuilder::new(app, workspace::LABEL, WebviewUrl::External(start))
         .title(workspace::TITLE)
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(900.0, 600.0)
-        .center()
+        .inner_size(workspace::WIDTH, workspace::HEIGHT)
+        .min_inner_size(800.0, 560.0)
+        // Shown once placed on the screen below.
+        .visible(false)
         // The web app's own HTML5 drop (attachments in the chat composer) needs this on Windows.
         .disable_drag_drop_handler()
         .on_navigation(|url| match workspace::navigation(url) {
@@ -515,8 +516,34 @@ fn create_workspace(app: &AppHandle, server: &str) -> Result<(), String> {
             },
         )
         .build()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    place_workspace(&window);
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// Size and centre the window inside its monitor's work area (see `workspace::fit`).
+fn place_workspace(window: &tauri::WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        let _ = window.center();
+        return;
+    };
+    let area = monitor.work_area();
+    let (x, y, w, h) = workspace::fit(
+        area.position.x,
+        area.position.y,
+        area.size.width,
+        area.size.height,
+        monitor.scale_factor(),
+    );
+    let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
 fn open_externally(url: &tauri::Url) {
