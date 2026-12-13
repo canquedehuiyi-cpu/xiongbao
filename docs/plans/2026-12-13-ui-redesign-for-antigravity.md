@@ -116,6 +116,7 @@
 
 ### 5.1 现状
 
+- 用户给员工用的是**自己上传的视频头像**（用 Muse 制作的 MP4/WebM，≤2 MB、≤6 秒），存在服务器数据库的 `portrait_media` 表里。上传的视频优先于自带动画（`usePortraitVideo` 先取 `videoUrl`），下面的播放策略对上传视频和自带动画一视同仁。
 - 5 个表情各有 7 种状态的视频（`app/src/components/portraits/preset-animations.ts`）；45 个角色形象只有 CSS 动画。
 - `Face` 组件只在传了 `motion` 时播放视频，列表组件都没传，所以列表里全是静态图。
 
