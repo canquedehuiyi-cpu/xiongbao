@@ -476,6 +476,11 @@ fn show_workspace(app: &AppHandle) {
                 eprintln!("[device] could not open the workspace window: {error}");
                 show_window(&app);
             }
+            // 「更换服务器」 while it was being made: a window for the old server must not stay.
+            let current = app.state::<Device>().settings().map(|s| s.server);
+            if current.as_deref() != Some(settings.server.as_str()) {
+                close_workspace(&app);
+            }
         }
         CREATING.store(false, Ordering::SeqCst);
     });
