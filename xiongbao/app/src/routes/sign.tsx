@@ -2,13 +2,15 @@ import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { motion, useReducedMotion } from "motion/react";
 import { useState } from "react";
+import coolIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/cool-idle.mp4";
+import coolPoster from "@/assets/brand/xiongbao-cool.png";
+import {
+  PeekingMascot,
+  type PeekingMascotMood,
+} from "@/components/auth/peeking-mascot";
 import { ProviderLogo } from "@/components/auth/provider-logo";
 import { BrandLogo } from "@/components/layout/brand-logo";
-import {
-  CloudFiligree,
-  IP_HERO_IMAGES,
-  type IpHeroId,
-} from "@/components/layout/ip-motifs";
+import { CloudFiligree, IP_LOGIN_MEDIA } from "@/components/layout/ip-motifs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
@@ -227,21 +229,23 @@ function SignScreen() {
     passwordEmail.trim().length > 0 &&
     (mode === "sign-in" || accountName.trim().length > 0);
 
+  const [mascotMood, setMascotMood] = useState<PeekingMascotMood>("idle");
+
   const passwordFields = (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2.5">
       {/*
        * The pill segmented control every two-way choice in the redesign uses (docs/design/ios-studio):
        * a sunken track, the chosen half raised. `aria-pressed` says which half is on, since the two
        * are buttons rather than tabs over separate panels.
        */}
-      <div className="flex gap-[3px] rounded-[11px] border border-border bg-background/50 p-[3px]">
+      <div className="flex gap-[3px] rounded-[11px] border border-border bg-background/60 p-[3px]">
         {(["sign-in", "sign-up"] as const).map((each) => (
           <Button
             aria-pressed={mode === each}
             className={
               mode === each
-                ? "h-[28px] flex-1 rounded-[8px] bg-accent font-medium tracking-tight shadow-[inset_0_1px_0_rgb(255_255_255/0.05)] hover:bg-accent"
-                : "h-[28px] flex-1 rounded-[8px] text-muted-foreground tracking-tight"
+                ? "h-[30px] flex-1 rounded-[8px] bg-accent font-medium tracking-tight shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] hover:bg-accent"
+                : "h-[30px] flex-1 rounded-[8px] text-muted-foreground tracking-tight"
             }
             // Toggling is how a person gets out of a refusal they caused on the other half, so the
             // message goes with the mode rather than lingering over a different form.
@@ -262,7 +266,10 @@ function SignScreen() {
         <Input
           aria-label="你的名字"
           autoComplete="name"
+          className="h-11 rounded-[10px]"
+          onBlur={() => setMascotMood("idle")}
           onChange={(event) => setAccountName(event.target.value)}
+          onFocus={() => setMascotMood("typing")}
           placeholder="你的名字"
           required
           value={accountName}
@@ -271,7 +278,10 @@ function SignScreen() {
       <Input
         aria-label="邮箱"
         autoComplete="email"
+        className="h-11 rounded-[10px]"
+        onBlur={() => setMascotMood("idle")}
         onChange={(event) => setPasswordEmail(event.target.value)}
+        onFocus={() => setMascotMood("typing")}
         placeholder="you@example.com"
         required
         type="email"
@@ -281,10 +291,13 @@ function SignScreen() {
         // `new-password` rather than `current-password` on the registration half, which is what tells
         // a password manager to offer a strong one instead of filling in an old answer.
         autoComplete={mode === "sign-up" ? "new-password" : "current-password"}
+        className="h-11 rounded-[10px]"
         minLength={mode === "sign-up" ? MIN_PASSWORD_LENGTH : undefined}
         aria-describedby={mode === "sign-up" ? "sign-password-hint" : undefined}
         aria-label="密码"
+        onBlur={() => setMascotMood("idle")}
         onChange={(event) => setPassword(event.target.value)}
+        onFocus={() => setMascotMood("covering")}
         placeholder="密码"
         required
         type="password"
@@ -296,12 +309,15 @@ function SignScreen() {
         </p>
       ) : null}
       {/*
-       * White, the redesign's primary action, when the password form is the only way in. Beside a
-       * provider's button it stays outlined like them, for the reason given on those buttons: no
-       * sign-in option may be louder than Google's.
+       * Primary crimson CTA when password form is the sole sign-in option; alongside OAuth
+       * providers it stays outlined for parity with Google's sign-in guidelines.
        */}
       <Button
-        className="mt-1 h-10 w-full tracking-tight"
+        className={
+          providers.length > 0
+            ? "mt-1 h-11 w-full rounded-[10px] tracking-tight"
+            : "mt-1 h-11 w-full rounded-[10px] border border-[#ff9b96]/25 bg-[#e5322d] font-semibold text-white tracking-tight shadow-[0_8px_24px_-6px_rgba(229,50,45,0.45)] hover:bg-[#cf2621]"
+        }
         disabled={!passwordReady || submitting}
         size="lg"
         type="submit"
@@ -324,7 +340,7 @@ function SignScreen() {
          * that configured three has three, and none of them is the recommended one.
          */
         <Button
-          className="h-10 w-full justify-start gap-3 px-3 tracking-tight"
+          className="h-11 w-full justify-start gap-3 rounded-[10px] px-3 tracking-tight"
           disabled={opening !== null}
           key={provider}
           onClick={() => handleSignIn(provider)}
@@ -345,21 +361,38 @@ function SignScreen() {
     </div>
   );
 
-  const [hero, setHero] =
-    useState<Extract<IpHeroId, "street" | "cyber" | "guofeng">>("street");
-  const heroOptions: readonly {
-    id: Extract<IpHeroId, "street" | "cyber" | "guofeng">;
+  type SignClipId = "hero3d" | "cool";
+  const [clipId, setClipId] = useState<SignClipId>("hero3d");
+  const [videoReady, setVideoReady] = useState(false);
+  const clipOptions: readonly {
+    id: SignClipId;
     label: string;
     caption: string;
+    video: string;
+    poster: string;
+    transparent: boolean;
   }[] = [
-    { id: "street", label: "潮酷街头", caption: "小管家 · 你的专属分身" },
-    { id: "cyber", label: "酷炫科技", caption: "研发与工程员工 · 本机协同" },
-    { id: "guofeng", label: "华贵国风", caption: "企业级安全底线 · 审批可控" },
+    {
+      id: "hero3d",
+      label: "宝小熊 3D 合集",
+      caption: "下一代私有化 AI 员工中控台",
+      video: IP_LOGIN_MEDIA.video,
+      poster: IP_LOGIN_MEDIA.poster,
+      transparent: true,
+    },
+    {
+      id: "cool",
+      label: "酷炫待机",
+      caption: "本机与云端协同 · 随时接管",
+      video: coolIdleVideo,
+      poster: coolPoster,
+      transparent: false,
+    },
   ];
-  const currentHero =
-    heroOptions.find((option) => option.id === hero) ?? heroOptions[0];
+  const currentClip =
+    clipOptions.find((option) => option.id === clipId) ?? clipOptions[0];
 
-  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotion = Boolean(useReducedMotion());
   const hidden = {
     opacity: 0,
     ...(prefersReducedMotion ? {} : { transform: ENTRANCE_OFFSET }),
@@ -370,16 +403,20 @@ function SignScreen() {
   };
 
   return (
-    <div className="flex min-h-dvh w-full flex-col bg-background lg:flex-row">
-      {/* 左侧品牌展板：融入勇小熊官方 IP 造型与低噪祥云金纹，传达私有化与安全底线。 */}
+    <div className="flex min-h-dvh w-full flex-col bg-background md:flex-row">
+      {/* 左侧品牌展板（md ≥ 768px 显示）：透明 3D 宝小熊循环视频 + 曜石微光底座 + 低噪祥云纹。 */}
       <aside
         aria-label="品牌介绍"
-        className="relative hidden flex-col justify-between overflow-hidden border-border border-r bg-sidebar p-10 lg:flex lg:w-[46%] xl:w-[44%]"
+        className="relative hidden flex-col justify-between overflow-hidden border-border border-r bg-sidebar p-8 md:flex md:w-[44%] lg:p-10"
+        style={{
+          backgroundImage:
+            "radial-gradient(circle at 50% 48%, color-mix(in oklch, var(--signal) 10%, transparent), color-mix(in oklch, var(--gold, transparent) 7%, transparent) 46%, transparent 74%)",
+        }}
       >
-        <CloudFiligree className="pointer-events-none absolute -right-6 bottom-8 w-[440px]" />
+        <CloudFiligree className="pointer-events-none absolute -right-6 bottom-8 w-[420px]" />
         <div className="relative z-[1] flex items-center gap-3">
           <BrandLogo
-            className="rounded-[12px] border border-gold-line shadow-[0_6px_18px_var(--gold-soft)]"
+            className="rounded-[12px] border border-border shadow-[0_8px_22px_rgba(0,0,0,0.28)]"
             size={40}
           />
           <div>
@@ -394,25 +431,84 @@ function SignScreen() {
           </div>
         </div>
 
-        <div className="relative z-[1] my-6 flex flex-col items-center text-center">
-          <div className="rounded-[26px] border border-gold-line bg-[radial-gradient(circle_at_50%_45%,var(--gold-soft),transparent_72%)] p-2 shadow-[0_14px_38px_var(--gold-soft)]">
-            <div className="h-[228px] w-[172px] overflow-hidden rounded-[20px] bg-[#f7efe4]">
-              <img
-                alt={currentHero.label}
-                className="size-full object-cover object-top select-none"
-                decoding="async"
-                draggable={false}
-                src={IP_HERO_IMAGES[currentHero.id]}
-              />
+        <div className="relative z-[1] my-4 flex flex-col items-center text-center">
+          <div className="relative flex h-[340px] w-[280px] items-center justify-center">
+            {/* 曜石钛银 × 朱红微光底座（无蓝光） */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-2 flex items-center justify-center"
+            >
+              <div
+                className="relative flex size-[210px] items-center justify-center"
+                style={{ transform: "perspective(600px) rotateX(74deg)" }}
+              >
+                <div className="absolute inset-0 rounded-full border border-foreground/25" />
+                <div className="absolute inset-5 rounded-full border border-signal/55 border-dashed" />
+              </div>
             </div>
+            {currentClip.transparent ? (
+              <div className="relative z-[1] size-full">
+                <img
+                  alt={currentClip.label}
+                  className={`size-full object-contain select-none drop-shadow-[0_20px_34px_rgba(0,0,0,0.5)] transition-opacity duration-200 ${!prefersReducedMotion && videoReady ? "opacity-0" : "opacity-100"}`}
+                  decoding="async"
+                  draggable={false}
+                  src={currentClip.poster}
+                />
+                {prefersReducedMotion ? null : (
+                  <video
+                    autoPlay
+                    className={`absolute inset-0 size-full object-contain select-none drop-shadow-[0_20px_34px_rgba(0,0,0,0.5)] transition-opacity duration-200 ${videoReady ? "opacity-100" : "opacity-0"}`}
+                    data-login-hero-video=""
+                    draggable={false}
+                    key={currentClip.id}
+                    loop
+                    muted
+                    onLoadedData={() => setVideoReady(true)}
+                    onPlaying={() => setVideoReady(true)}
+                    playsInline
+                    src={currentClip.video}
+                  />
+                )}
+              </div>
+            ) : (
+              <div className="relative z-[1] size-[244px] overflow-hidden rounded-full border border-border bg-card shadow-[0_20px_48px_rgba(0,0,0,0.45)]">
+                <img
+                  alt={currentClip.label}
+                  className={`size-full object-cover select-none transition-opacity duration-200 ${!prefersReducedMotion && videoReady ? "opacity-0" : "opacity-100"}`}
+                  decoding="async"
+                  draggable={false}
+                  src={currentClip.poster}
+                />
+                {prefersReducedMotion ? null : (
+                  <video
+                    autoPlay
+                    className={`absolute inset-0 size-full object-cover select-none transition-opacity duration-200 ${videoReady ? "opacity-100" : "opacity-0"}`}
+                    data-login-hero-video=""
+                    draggable={false}
+                    key={currentClip.id}
+                    loop
+                    muted
+                    onLoadedData={() => setVideoReady(true)}
+                    onPlaying={() => setVideoReady(true)}
+                    playsInline
+                    src={currentClip.video}
+                  />
+                )}
+              </div>
+            )}
           </div>
-          <div className="mt-4 flex items-center gap-1.5">
-            {heroOptions.map((option) => (
+
+          <div className="mt-3 flex items-center gap-1.5">
+            {clipOptions.map((option) => (
               <button
-                aria-pressed={hero === option.id}
-                className="cursor-pointer rounded-full border border-border bg-transparent px-3 py-1 font-medium text-[11.5px] text-muted-foreground transition-colors hover:text-foreground aria-pressed:border-gold-line aria-pressed:bg-gold-soft aria-pressed:text-gold"
+                aria-pressed={clipId === option.id}
+                className="cursor-pointer rounded-full border border-border bg-transparent px-3.5 py-1 font-medium text-[12px] text-muted-foreground transition-colors hover:text-foreground aria-pressed:border-foreground/25 aria-pressed:bg-accent aria-pressed:text-foreground"
                 key={option.id}
-                onClick={() => setHero(option.id)}
+                onClick={() => {
+                  setVideoReady(false);
+                  setClipId(option.id);
+                }}
                 type="button"
               >
                 {option.label}
@@ -420,14 +516,14 @@ function SignScreen() {
             ))}
           </div>
           <h2 className="mt-4 font-semibold text-[21px] leading-snug tracking-[-0.02em]">
-            {currentHero.caption}
+            {currentClip.caption}
           </h2>
           <p className="mt-1.5 max-w-[340px] text-pretty text-[13px] text-muted-foreground leading-relaxed">
             账号、对话、任务和审计日志都存在你自己的数据库里。付款和公开发布一定会停下来，交给你本人确认。
           </p>
         </div>
 
-        <div className="relative z-[1] grid grid-cols-2 gap-4 border-border border-t pt-5 text-[12px]">
+        <div className="relative z-[1] grid grid-cols-2 gap-4 border-border border-t pt-4 text-[12px]">
           <div>
             <div className="font-semibold text-foreground">行级隔离 RLS</div>
             <div className="mt-0.5 text-muted-foreground">
@@ -443,11 +539,11 @@ function SignScreen() {
         </div>
       </aside>
 
-      {/* 右侧高信任登录表单区 */}
+      {/* 右侧登录表单区：上方宝小熊探出上半身连袖扶住登录卡片，眨眼并在输入密码时捂眼。 */}
       <div className="flex flex-1 flex-col items-center justify-center p-6">
         <motion.div
           animate="shown"
-          className="flex w-full max-w-[384px] flex-col items-center justify-center"
+          className="flex w-full max-w-[400px] flex-col items-center justify-center"
           initial="hidden"
           variants={{
             hidden: {},
@@ -457,40 +553,34 @@ function SignScreen() {
           }}
         >
           <motion.div
+            className="w-full"
             transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
             variants={{ hidden, shown }}
-            className="flex items-center justify-center"
           >
-            <BrandLogo
-              className="rounded-[14px] border border-gold-line shadow-[0_8px_22px_var(--gold-soft)]"
-              size={54}
+            <PeekingMascot
+              mood={mascotMood}
+              reducedMotion={prefersReducedMotion}
             />
           </motion.div>
-          {appConfig.brand.englishName ? (
-            <motion.p
-              className="mt-5 flex items-center gap-[8px] font-mono text-[10px] text-muted-foreground uppercase tracking-[0.14em]"
-              transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
-              variants={{ hidden, shown }}
-            >
-              <span
-                aria-hidden="true"
-                className="h-[2px] w-[12px] rounded-[2px] bg-signal"
-              />
-              {appConfig.brand.englishName}
-            </motion.p>
-          ) : null}
-          <motion.h1
-            className="mt-2.5 text-center font-semibold text-[26px] leading-[1.18] tracking-[-0.03em]"
-            transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
-            variants={{ hidden, shown }}
-          >
-            登录 {appConfig.brand.productName}
-          </motion.h1>
           <motion.div
-            className="mt-6 w-full rounded-[16px] border border-border bg-card p-5 shadow-[0_12px_32px_rgb(0_0_0/0.08),inset_0_1px_0_rgb(255_255_255/0.04)]"
+            className="relative z-[15] w-full rounded-[20px] border border-border bg-card px-6 pt-7 pb-6 shadow-[0_22px_54px_-16px_rgba(0,0,0,0.35),inset_0_1px_0_rgb(255_255_255/0.06)]"
             transition={{ duration: ENTRANCE_SECONDS, ease: EASE_OUT }}
             variants={{ hidden, shown }}
           >
+            <div className="mb-5 text-center">
+              {appConfig.brand.englishName ? (
+                <p className="mb-1.5 inline-flex items-center gap-[8px] font-mono text-[10px] text-muted-foreground uppercase tracking-[0.14em]">
+                  <span
+                    aria-hidden="true"
+                    className="h-[2px] w-[12px] rounded-[2px] bg-signal"
+                  />
+                  {appConfig.brand.englishName}
+                </p>
+              ) : null}
+              <h1 className="m-0 font-semibold text-[28px] leading-[1.18] tracking-[-0.025em]">
+                登录 {appConfig.brand.productName}
+              </h1>
+            </div>
             {options?.ssoRequired ? (
               <p className="mb-3 text-center text-sm text-muted-foreground">
                 你的组织要求使用单点登录。
@@ -529,14 +619,17 @@ function SignScreen() {
                 <Input
                   aria-label="企业邮箱"
                   autoComplete="email"
+                  className="h-11 rounded-[10px]"
+                  onBlur={() => setMascotMood("idle")}
                   onChange={(event) => setEmail(event.target.value)}
+                  onFocus={() => setMascotMood("typing")}
                   placeholder="you@company.com"
                   required
                   type="email"
                   value={email}
                 />
                 <Button
-                  className="mt-2 h-10 w-full tracking-tight"
+                  className="mt-2 h-11 w-full rounded-[10px] tracking-tight"
                   disabled={opening !== null || email.trim().length === 0}
                   size="lg"
                   type="submit"

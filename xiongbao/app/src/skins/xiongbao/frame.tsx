@@ -201,8 +201,8 @@ export function WorkbenchFrame({ children }: { children: ReactNode }) {
           phone
             ? "flex flex-col"
             : settingsOwnsList
-              ? "grid grid-cols-[60px_minmax(0,1fr)]"
-              : "grid grid-cols-[60px_276px_minmax(0,1fr)]",
+              ? "grid grid-cols-[72px_minmax(0,1fr)]"
+              : "grid grid-cols-[72px_260px_minmax(0,1fr)]",
         )}
         data-workbench-frame
         data-workbench-phone={phone ? "" : undefined}

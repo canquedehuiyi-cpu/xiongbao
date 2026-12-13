@@ -166,63 +166,62 @@ html {
 ):not([data-skin="openmuse"]) {
   color-scheme: light;
   /*
-   * 熊宝「宣纸描金」浅色体系：取色自勇小熊 IP 设定稿的温润宣纸米白、沉墨正文、朱砂印泥红与细腻鎏金，
-   * 对标国际一线生产力应用的克制层次。所有读字配对均满足 WCAG AA/AAA，且中性底色保持极低彩度（c < 0.01）。
+   * 熊宝「素瓷亮白」浅色体系（v6 确认稿）：纯正中性素瓷灰白底色、碳墨正文、戏曲朱红信号色与克制拉丝钛金，
+   * 彻底去除旧版偏黄米色调，保持 Apple Pro / Linear 级中性克制层次，全部文本配对满足 WCAG AA/AAA。
    */
-  --background: oklch(0.976 0.006 82);
-  --foreground: oklch(0.165 0.006 60);
-  --card: oklch(0.996 0.002 82);
-  --card-foreground: oklch(0.165 0.006 60);
-  --popover: oklch(0.996 0.002 82);
-  --popover-foreground: oklch(0.165 0.006 60);
-  --primary: oklch(0.165 0.006 60);
-  --primary-foreground: oklch(0.985 0.004 82);
-  --secondary: oklch(0.942 0.008 80);
-  --secondary-foreground: oklch(0.165 0.006 60);
-  --muted: oklch(0.955 0.007 80);
-  --muted-foreground: oklch(0.47 0.008 65);
-  --faint: oklch(0.505 0.007 65);
-  --accent: oklch(0.942 0.008 80);
-  --accent-foreground: oklch(0.165 0.006 60);
-  --destructive: oklch(0.525 0.195 25);
-  --success: oklch(0.56 0.13 160);
-  --border: oklch(0.25 0.018 70 / 10%);
-  --input: oklch(0.25 0.018 70 / 15%);
-  --ring: oklch(0.525 0.195 25);
-  /* 朱砂信号红：选中标记、未读角标、高危警示，正文级仍满足 WCAG AA。 */
-  --signal: oklch(0.525 0.195 25);
+  --background: oklch(0.968 0.002 285);
+  --foreground: oklch(0.16 0.002 285);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.16 0.002 285);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.16 0.002 285);
+  --primary: oklch(0.16 0.002 285);
+  --primary-foreground: oklch(0.99 0 0);
+  --secondary: oklch(0.938 0.002 285);
+  --secondary-foreground: oklch(0.16 0.002 285);
+  --muted: oklch(0.952 0.002 285);
+  --muted-foreground: oklch(0.465 0.004 285);
+  --faint: oklch(0.5 0.004 285);
+  --accent: oklch(0.938 0.002 285);
+  --accent-foreground: oklch(0.16 0.002 285);
+  --destructive: oklch(0.535 0.205 26);
+  --success: oklch(0.56 0.145 152);
+  --border: oklch(0.16 0.002 285 / 8.5%);
+  --input: oklch(0.16 0.002 285 / 14%);
+  --ring: oklch(0.535 0.205 26);
+  /* 戏曲朱红：选中标记、未读角标、高危警示，正文级满足 WCAG AA。 */
+  --signal: oklch(0.535 0.205 26);
   --signal-foreground: oklch(1 0 0);
-  --signal-ink: oklch(0.505 0.195 25);
-  --signal-soft: oklch(0.525 0.195 25 / 9%);
-  /* 系统审批蓝：与员工消息与品牌红严格隔离，专司治理与验收。 */
-  --approval-accent: oklch(0.51 0.18 258);
-  /* 鎏金点缀与低噪祥云纹：取自熊宝金圈与祥云刺绣，克制用于品牌高光。 */
-  --gold: oklch(0.61 0.125 76);
-  --gold-soft: oklch(0.61 0.125 76 / 11%);
-  --gold-line: oklch(0.61 0.125 76 / 28%);
-  --cloud-ink: oklch(0.61 0.125 76 / 9%);
-  --chart-1: oklch(0.525 0.195 25);
-  --chart-2: oklch(0.61 0.125 76);
-  --chart-3: oklch(0.47 0.008 65);
-  --chart-4: oklch(0.68 0.008 70);
-  --chart-5: oklch(0.84 0.007 78);
+  --signal-ink: oklch(0.505 0.205 26);
+  --signal-soft: oklch(0.535 0.205 26 / 9%);
+  /* 审批强调色：与员工普通对话隔离。 */
+  --approval-accent: oklch(0.49 0.16 255);
+  /* 克制拉丝钛金点缀与低噪祥云纹。 */
+  --gold: oklch(0.6 0.11 80);
+  --gold-soft: oklch(0.6 0.11 80 / 10%);
+  --gold-line: oklch(0.6 0.11 80 / 26%);
+  --cloud-ink: oklch(0.6 0.11 80 / 7.5%);
+  --chart-1: oklch(0.535 0.205 26);
+  --chart-2: oklch(0.6 0.11 80);
+  --chart-3: oklch(0.465 0.004 285);
+  --chart-4: oklch(0.68 0.003 285);
+  --chart-5: oklch(0.84 0.002 285);
   --radius: 0.75rem;
-  --sidebar: oklch(0.952 0.008 80);
-  --sidebar-foreground: oklch(0.165 0.006 60);
-  --sidebar-primary: oklch(0.165 0.006 60);
-  --sidebar-primary-foreground: oklch(0.985 0.004 82);
-  --sidebar-accent: oklch(0.996 0.002 82);
-  --sidebar-accent-foreground: oklch(0.165 0.006 60);
-  --sidebar-border: oklch(0.25 0.018 70 / 10%);
-  --sidebar-ring: oklch(0.525 0.195 25);
-  /* 哑光宣纸质感：极柔暖光 + 细腻卡片内光泽。 */
+  --sidebar: oklch(0.946 0.002 285);
+  --sidebar-foreground: oklch(0.16 0.002 285);
+  --sidebar-primary: oklch(0.16 0.002 285);
+  --sidebar-primary-foreground: oklch(0.99 0 0);
+  --sidebar-accent: oklch(1 0 0);
+  --sidebar-accent-foreground: oklch(0.16 0.002 285);
+  --sidebar-border: oklch(0.16 0.002 285 / 8.5%);
+  --sidebar-ring: oklch(0.535 0.205 26);
   --app-backdrop:
-    radial-gradient(ellipse at 72% 0, oklch(0.998 0.003 82) 0, transparent 56%),
+    radial-gradient(ellipse at 50% 0, oklch(1 0 0) 0, transparent 58%),
     var(--background);
   --card-sheen: linear-gradient(
     155deg,
     oklch(1 0 0 / 0%),
-    oklch(0.22 0.012 72 / 1.4%) 78%
+    oklch(0.16 0.002 285 / 1.5%) 78%
   );
 }
 
@@ -231,57 +230,61 @@ html {
 ):not([data-skin="openmuse"]).dark {
   color-scheme: dark;
   /*
-   * 熊宝「玄墨鎏金」深色体系：暖调玄墨黑底色 + 精密 1px 发丝边 + 细腻鎏金高光 + 朱砂信号红。
-   * 对标 Linear × Claude Desktop 精密质感，低眩光且层次清晰。
+   * 熊宝「曜石纯黑」深色体系（v6 确认稿）：零蓝偏纯正中性曜石黑基底 + 1px 钛银发丝边 + 钛白主交互 +
+   * 戏曲朱红主行动与安全底线 + 克制拉丝钛金微点缀。
    */
-  --background: oklch(0.155 0.005 288);
-  --foreground: oklch(0.968 0.004 80);
-  --card: oklch(0.202 0.006 288);
-  --card-foreground: oklch(0.968 0.004 80);
-  --popover: oklch(0.235 0.007 288);
-  --popover-foreground: oklch(0.968 0.004 80);
-  --primary: oklch(0.968 0.004 80);
-  --primary-foreground: oklch(0.155 0.005 288);
-  --secondary: oklch(0.242 0.007 288);
-  --secondary-foreground: oklch(0.968 0.004 80);
-  --muted: oklch(0.218 0.006 288);
-  --muted-foreground: oklch(0.76 0.006 75);
-  --faint: oklch(0.675 0.006 75);
-  --accent: oklch(0.278 0.008 288);
-  --accent-foreground: oklch(0.968 0.004 80);
-  --destructive: oklch(0.68 0.2 24);
-  --success: oklch(0.73 0.145 158);
+  --background: oklch(0.146 0.001 285);
+  --foreground: oklch(0.968 0.001 285);
+  --card: oklch(0.184 0.001 285);
+  --card-foreground: oklch(0.968 0.001 285);
+  --popover: oklch(0.214 0.002 285);
+  --popover-foreground: oklch(0.968 0.001 285);
+  --primary: oklch(0.968 0.001 285);
+  --primary-foreground: oklch(0.146 0.001 285);
+  --secondary: oklch(0.228 0.002 285);
+  --secondary-foreground: oklch(0.968 0.001 285);
+  --muted: oklch(0.205 0.001 285);
+  --muted-foreground: oklch(0.755 0.003 285);
+  --faint: oklch(0.67 0.003 285);
+  --accent: oklch(0.258 0.002 285);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.64 0.215 26);
+  --success: oklch(0.74 0.16 148);
   --border: oklch(1 0 0 / 8.5%);
-  --input: oklch(1 0 0 / 11.5%);
-  --ring: oklch(0.655 0.205 25);
-  --signal: oklch(0.655 0.205 25);
-  --signal-foreground: oklch(0.155 0.005 288);
-  --signal-ink: oklch(0.79 0.125 22);
-  --signal-soft: oklch(0.655 0.205 25 / 12%);
-  --approval-accent: oklch(0.72 0.15 255);
-  --gold: oklch(0.795 0.118 82);
-  --gold-soft: oklch(0.795 0.118 82 / 13%);
-  --gold-line: oklch(0.795 0.118 82 / 26%);
-  --cloud-ink: oklch(0.795 0.118 82 / 7.5%);
-  --chart-1: oklch(0.655 0.205 25);
-  --chart-2: oklch(0.795 0.118 82);
-  --chart-3: oklch(0.76 0.006 75);
-  --chart-4: oklch(0.55 0.006 286);
-  --chart-5: oklch(0.36 0.006 286);
-  --sidebar: oklch(0.176 0.005 288);
-  --sidebar-foreground: oklch(0.968 0.004 80);
-  --sidebar-primary: oklch(0.968 0.004 80);
-  --sidebar-primary-foreground: oklch(0.155 0.005 288);
-  --sidebar-accent: oklch(0.222 0.007 288);
-  --sidebar-accent-foreground: oklch(0.985 0.004 80);
+  --input: oklch(1 0 0 / 12%);
+  --ring: oklch(0.625 0.215 26);
+  --signal: oklch(0.625 0.215 26);
+  --signal-foreground: oklch(1 0 0);
+  --signal-ink: oklch(0.76 0.155 24);
+  --signal-soft: oklch(0.625 0.215 26 / 13%);
+  --approval-accent: oklch(0.78 0.105 82);
+  --gold: oklch(0.785 0.105 82);
+  --gold-soft: oklch(0.785 0.105 82 / 12%);
+  --gold-line: oklch(0.785 0.105 82 / 26%);
+  --cloud-ink: oklch(1 0 0 / 5.5%);
+  --chart-1: oklch(0.625 0.215 26);
+  --chart-2: oklch(0.785 0.105 82);
+  --chart-3: oklch(0.755 0.003 285);
+  --chart-4: oklch(0.54 0.003 285);
+  --chart-5: oklch(0.35 0.002 285);
+  --sidebar: oklch(0.162 0.001 285);
+  --sidebar-foreground: oklch(0.968 0.001 285);
+  --sidebar-primary: oklch(0.968 0.001 285);
+  --sidebar-primary-foreground: oklch(0.146 0.001 285);
+  --sidebar-accent: oklch(0.214 0.002 285);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 8.5%);
-  --sidebar-ring: oklch(0.655 0.205 25);
+  --sidebar-ring: oklch(0.625 0.215 26);
   --app-backdrop:
-    radial-gradient(ellipse at 72% 0, oklch(0.212 0.008 78) 0, transparent 54%),
+    radial-gradient(
+      ellipse at 50% -6%,
+      oklch(0.21 0.002 285) 0,
+      transparent 58%
+    ),
     var(--background);
   --card-sheen: linear-gradient(
     155deg,
-    oklch(1 0 0 / 2.2%),
+    oklch(1 0 0 / 2.5%),
     oklch(1 0 0 / 0%) 78%
   );
 }

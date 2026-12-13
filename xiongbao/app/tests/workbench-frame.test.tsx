@@ -404,13 +404,13 @@ describe("工作台主题", () => {
     document.documentElement.classList.add("dark");
     const { view } = renderFrame("/");
     await view.findByText("首页内容");
-    expect(bg()).toBe("#08070a");
+    expect(bg()).toBe("#070708");
     // 外壳只从令牌取色。
     const frame = document.querySelector("[data-workbench-frame]");
     expect(frame?.className).toContain("bg-(--wb-frame)");
 
     document.documentElement.classList.remove("dark");
-    expect(bg()).toBe("#f1ece2");
+    expect(bg()).toBe("#f4f4f5");
   });
 
   test("选了别的皮肤（包括经典）时一个令牌也不生效", () => {

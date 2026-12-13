@@ -25,11 +25,11 @@ export const RAIL_LABELS: Record<Rail, string> = {
 };
 
 /*
- * 精简 60px 入口栏：46px 按钮，20px 图标在上、11px 字在下；选中态铺一层微暖底色，
- * 左侧一根 2.5px 鎏金到朱砂红的极细竖条。
+ * 72px 曜石入口栏：54px 按钮区，22px / 1.75 线宽图标在上、11px 字在下；选中态 40×40 圆角 12px 底座 +
+ * 左侧 3px 品牌竖条，文字与图标点亮。
  */
 const railButtonClassName =
-  "relative grid w-[46px] cursor-pointer justify-items-center gap-1 rounded-[10px] border-0 bg-transparent pt-2 pb-[7px] text-[11px] font-medium text-(--wb-muted) outline-none transition-colors hover:bg-(--wb-hover) hover:text-(--wb-fg2) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--wb-accent) aria-pressed:bg-(--wb-card2) aria-pressed:text-(--wb-fg) aria-pressed:before:absolute aria-pressed:before:top-2.5 aria-pressed:before:bottom-2.5 aria-pressed:before:-left-[7px] aria-pressed:before:w-[2.5px] aria-pressed:before:rounded-full aria-pressed:before:bg-(image:--wb-brand-bar) aria-pressed:before:content-[''] [&>svg]:size-[20px] [&>svg]:stroke-[1.8] aria-pressed:[&>svg]:text-(--wb-accent)";
+  "relative grid w-[54px] cursor-pointer justify-items-center gap-1 rounded-[12px] border border-transparent bg-transparent py-1.5 text-[11px] font-medium text-(--wb-muted) outline-none transition-colors duration-150 hover:bg-(--wb-hover) hover:text-(--wb-fg2) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--wb-accent) aria-pressed:border-(--wb-line2) aria-pressed:bg-(--wb-card2) aria-pressed:text-(--wb-fg) aria-pressed:before:absolute aria-pressed:before:top-2.5 aria-pressed:before:bottom-2.5 aria-pressed:before:-left-[9px] aria-pressed:before:w-[3px] aria-pressed:before:rounded-full aria-pressed:before:bg-(image:--wb-brand-bar) aria-pressed:before:content-[''] [&>svg]:size-[22px] [&>svg]:stroke-[1.75] aria-pressed:[&>svg]:text-(--wb-gold)";
 
 /*
  * 手机上的底部标签栏（像微信）：四个入口平分一行，图标 24px 在上、11px 的字在下；选中的那个图标和字都换成
@@ -126,14 +126,14 @@ export function WorkbenchRail({
   const tabs = layout === "tabs";
   const badgeClassName = tabs
     ? "top-0.5 left-1/2 ml-[5px]"
-    : "top-[3px] right-[9px]";
+    : "top-[2px] right-[6px]";
   return (
     <nav
       aria-label="入口"
       className={
         tabs
           ? "order-last flex shrink-0 items-stretch border-(--wb-line) border-t bg-(--wb-rail) px-1 pt-0.5 pb-[calc(2px+env(safe-area-inset-bottom))] text-(--wb-muted)"
-          : "flex min-h-0 flex-col items-center gap-1 border-(--wb-line) border-r bg-(--wb-rail) pt-4 pb-[14px] text-(--wb-muted)"
+          : "flex min-h-0 flex-col items-center gap-1.5 border-(--wb-line) border-r bg-(--wb-rail) pt-4 pb-[14px] text-(--wb-muted)"
       }
       data-workbench-rail
       data-workbench-tabbar={tabs ? "" : undefined}
@@ -143,10 +143,10 @@ export function WorkbenchRail({
       {tabs ? null : (
         <Link
           aria-label={`${appConfig.brand.productName}首页`}
-          className="mb-3 grid size-[38px] shrink-0 place-items-center overflow-hidden rounded-[11px] shadow-(--wb-logo-shadow) outline-none transition-transform duration-150 motion-safe:hover:scale-[1.04] focus-visible:outline-2 focus-visible:outline-(--wb-accent)"
+          className="mb-3 grid size-[40px] shrink-0 place-items-center overflow-hidden rounded-[12px] shadow-(--wb-logo-shadow) outline-none transition-transform duration-150 motion-safe:hover:scale-[1.04] focus-visible:outline-2 focus-visible:outline-(--wb-accent)"
           to="/"
         >
-          <BrandLogo className="rounded-[11px]" size={38} />
+          <BrandLogo className="rounded-[12px]" size={40} />
         </Link>
       )}
       {(["msg", "contacts", "work"] as const).map((id) => {
@@ -165,7 +165,7 @@ export function WorkbenchRail({
             {id === "msg" && unread > 0 ? (
               <span
                 className={cn(
-                  "absolute h-4 min-w-4 rounded-(--wb-radius-pill) bg-(--wb-accent) px-1 font-semibold text-[10px] text-white leading-4 tabular-nums shadow-[0_0_0_2px_var(--wb-rail)]",
+                  "absolute h-[18px] min-w-[18px] rounded-(--wb-radius-pill) bg-(--wb-accent) px-1 font-semibold text-[11px] text-white leading-[18px] tabular-nums shadow-[0_0_0_2px_var(--wb-rail)]",
                   badgeClassName,
                 )}
                 data-testid="workbench-unread"
@@ -200,7 +200,7 @@ export function WorkbenchRail({
           aria-hidden="true"
           className={cn(
             "grid place-items-center rounded-full border border-(--wb-gold-line) bg-(image:--wb-me-avatar) font-semibold text-(--wb-fg)",
-            tabs ? "size-6 text-[11px]" : "size-[30px] text-[12px]",
+            tabs ? "size-6 text-[11px]" : "size-[36px] text-[13px]",
           )}
           data-testid="workbench-me-initial"
         >

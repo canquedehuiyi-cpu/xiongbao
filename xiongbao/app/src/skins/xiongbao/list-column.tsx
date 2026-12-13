@@ -23,13 +23,13 @@ import { ListHead } from "./list-head";
 import { currentMeLink, useMeMenu } from "./me-page";
 import { MessageList } from "./message-list";
 
-/** 精修列表行：10px 圆角，悬停微亮，当前页呈带发丝描边与顶缘内高光的卡片态。 */
+/** 二级菜单行：36px 高、10px 圆角，悬停用卡片底色，选中抬升 --wb-shadow-1 且字重 500。 */
 const rowClassName =
-  "flex min-h-[40px] w-full min-w-0 items-center gap-2.5 rounded-[10px] border border-transparent bg-transparent px-2.5 py-2 text-left text-(--wb-fg2) text-[13.5px] outline-none transition-colors hover:bg-(--wb-hover) hover:text-(--wb-fg) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:border-(--wb-line2) aria-[current=page]:bg-(--wb-card) aria-[current=page]:text-(--wb-fg) aria-[current=page]:shadow-(--wb-row-shadow) [&>svg]:size-[17px] [&>svg]:shrink-0 [&>svg]:text-(--wb-muted) aria-[current=page]:[&>svg]:text-(--wb-accent)";
+  "flex min-h-[36px] w-full min-w-0 items-center gap-2.5 rounded-[10px] border border-transparent bg-transparent px-2.5 py-1.5 text-left text-(--wb-fg2) text-[13.5px] outline-none transition-colors duration-150 hover:bg-(--wb-card) hover:text-(--wb-fg) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:border-(--wb-line2) aria-[current=page]:bg-(--wb-card) aria-[current=page]:font-medium aria-[current=page]:text-(--wb-fg) aria-[current=page]:shadow-(--wb-shadow-1) [&>svg]:size-[17px] [&>svg]:shrink-0 [&>svg]:text-(--wb-muted) aria-[current=page]:[&>svg]:text-(--wb-gold)";
 
-/** 分组小标题：11px 克制大写追踪字距。 */
+/** 分组小标题：12px 次文字色、字距 0.04em。 */
 const sectionClassName =
-  "flex justify-between px-2.5 pt-3.5 pb-1.5 font-semibold text-(--wb-muted) text-[11px] uppercase tracking-[.06em]";
+  "flex justify-between px-2.5 pt-3.5 pb-1.5 font-medium text-(--wb-muted) text-[12px] tracking-[.04em]";
 
 /**
  * 一个链接行：图标、名字，可选第二行。打开着的那一页标 `aria-current`（由 `current` 决定）。

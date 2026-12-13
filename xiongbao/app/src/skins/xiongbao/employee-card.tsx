@@ -245,7 +245,12 @@ function CardBody({
         )}
       >
         <span aria-hidden="true" className="block">
-          <ChannelAvatar participantIds={[agent.id]} size={72} />
+          <ChannelAvatar
+            motion={presence?.status === "working" ? "working" : "idle"}
+            motionPolicy="always"
+            participantIds={[agent.id]}
+            size={72}
+          />
         </span>
         <StatusDot
           className="right-0.5 bottom-0.5 size-3.5 border-[color:var(--wb-frame,var(--background))]"

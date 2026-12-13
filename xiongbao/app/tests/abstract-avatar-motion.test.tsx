@@ -127,8 +127,7 @@ function mockMatchMedia(matches: boolean) {
     removeListener: () => {},
     dispatchEvent: () => false,
   };
-  window.matchMedia = () =>
-    query as unknown as MediaQueryList;
+  window.matchMedia = () => query as unknown as MediaQueryList;
   return () => {
     window.matchMedia = original;
   };
@@ -155,4 +154,67 @@ test("without reduced motion the video plays", () => {
   } finally {
     restore();
   }
+});
+
+test("hover motionPolicy plays only while hovered and resets on leave", () => {
+  const { ui } = withClient(
+    [filmed],
+    <AbstractAvatar
+      motion="working"
+      motionPolicy="hover"
+      name="客服小熊"
+      portrait={{ kind: "coworker", id: "bot-1" }}
+      seed="seed-1"
+      size={48}
+    />,
+  );
+  const view = render(ui);
+  expect(videoOf(view)).toBeNull();
+  expect(posterOf(view)).not.toBeNull();
+
+  const host = view.container.querySelector("[role='img']") as Element;
+  fireEvent.mouseEnter(host);
+  expect(videoOf(view)).not.toBeNull();
+
+  fireEvent.mouseLeave(host);
+  expect(videoOf(view)).toBeNull();
+  expect(posterOf(view)).not.toBeNull();
+});
+
+test("avatars <= 32px always stay static even with motionPolicy='always'", () => {
+  const { ui } = withClient(
+    [filmed],
+    <AbstractAvatar
+      motion="idle"
+      motionPolicy="always"
+      name="客服小熊"
+      portrait={{ kind: "coworker", id: "bot-1" }}
+      seed="seed-1"
+      size={32}
+    />,
+  );
+  const view = render(ui);
+  expect(videoOf(view)).toBeNull();
+  expect(posterOf(view)).not.toBeNull();
+});
+
+test("at most 8 avatar videos play concurrently on screen", () => {
+  const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+  const many = ids.map((id) => (
+    <AbstractAvatar
+      key={id}
+      motion="idle"
+      motionPolicy="always"
+      name={`员工 ${id}`}
+      portrait={{ kind: "coworker", id: "bot-1" }}
+      seed={`seed-${id}`}
+      size={48}
+    />
+  ));
+  const { ui } = withClient([filmed], <div>{many}</div>);
+  const view = render(ui);
+  expect(
+    view.container.querySelectorAll("video[data-portrait-video]").length,
+  ).toBe(8);
+  expect(view.container.querySelectorAll("img[data-portrait]").length).toBe(2);
 });
