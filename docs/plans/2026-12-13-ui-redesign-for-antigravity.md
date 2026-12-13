@@ -17,6 +17,8 @@
 - 不改信息架构：左侧图标栏「消息 / 通讯录 / 工作台 / 我」、二级菜单、各页面的功能和入口都保持不变。
 - 不改任何接口、数据结构、权限逻辑和 i18n 键名。
 
+另有一项不在网页前端里：Windows 安装向导（第 4.7 节），改的是 `xiongbao/desktop-device/src-tauri/` 的打包配置。
+
 ## 2. 先排除的两个「不是 bug」的原因（执行前先确认）
 
 1. **外观选择存在账号里。** 用户从旧服务器换到了新服务器 `work.xiong-agent.com`，新账号的外观是默认值。先在「我 → 设置 → 外观」看一下，以前用的是不是别的外观（例如 OpenMuse）。如果用户其实想要的是以前那个外观，只需切回去，本方案的第 4、5 节可以缩小范围。
@@ -112,6 +114,23 @@
 - 员工卡片改为竖版：上半部分 160px 高展示员工动态头像（大尺寸、居中、浅色渐变背景），下半部分名字、部门、状态徽章和「对话」主按钮。
 - 网格每行 3～4 张，悬停时卡片上移 2px 并播放动态头像的 `working` 动画。
 
+### 4.7 Windows 安装向导（设备端安装包 `*-setup.exe`）
+
+现状：Tauri 默认的 NSIS 安装向导，没有任何品牌元素，界面语言也不一定是中文（配置在 `xiongbao/desktop-device/src-tauri/tauri.conf.json` 的 `bundle`，目前没有 `windows.nsis` 段）。
+
+改为（只用 Tauri 2 自带的 NSIS 配置项，不写自定义 NSIS 脚本）：
+
+1. 在 `tauri.conf.json` 的 `bundle.windows.nsis` 加：
+   - `"languages": ["SimpChinese"]`、`"displayLanguageSelector": false`：全程简体中文。
+   - `"installerIcon": "icons/icon.ico"`：安装包图标用小熊 logo。
+   - `"headerImage": "installer/header.bmp"`：每一步顶部的横幅，**150×57 像素、24 位 BMP**，左侧金色 logo，右侧留白，底色用设计规范里的页面底色。
+   - `"sidebarImage": "installer/sidebar.bmp"`：欢迎页和完成页左侧的竖图，**164×314 像素、24 位 BMP**，用宝小熊形象（从 `app/src/assets/brand/ip/hero-*.webp` 里选一套裁出来），配品牌金到透明的渐变和祥云纹。
+   - `"installMode": "currentUser"`：不需要管理员权限，少一个 UAC 弹窗（先确认现在的安装方式和自动更新是否依赖 `perMachine`；如果依赖，保留原值并在 PR 里说明）。
+2. 新建目录 `xiongbao/desktop-device/src-tauri/installer/`，放上面两张 BMP，再放一张同尺寸的 PNG 源图方便以后修改。
+3. 欢迎页和完成页的文字（NSIS 语言文件里的默认句子）保持中文默认，不要另写；完成页勾选「运行 熊宝数字员工」默认开启。
+4. macOS 的 `dmg`（以后做 macOS 时）：在 `tauri.macos.conf.json` 加 `bundle.macOS.dmg.background`（660×400 PNG，小熊 + 「拖到应用程序」箭头），本次只留说明，不必实现。
+5. 验证：Windows CI 任务「device app unsigned NSIS installer (windows-latest)」能构建通过；PR 里附安装向导欢迎页、安装中、完成页三张截图（可在 Windows 虚拟机里截）。
+
 ## 5. 员工动态形象
 
 ### 5.1 现状
@@ -135,6 +154,7 @@
 3. 图标栏、二级菜单（4.2、4.3）。
 4. 工作台首页（4.4）+ 动态头像策略（第 5 节）。
 5. 消息、对话、通讯录（4.5、4.6）。
+6. Windows 安装向导（4.7），单独一个 PR，因为它只影响设备端安装包。
 
 每个 PR 描述里放改动前后的截图（1440×900 和 1024×700 两个尺寸，亮色和暗色各一张）。
 
