@@ -24,6 +24,7 @@ import type { Database } from "./db/client";
 import {
   agentProfiles,
   agents as agentTable,
+  attachments as attachmentTable,
   channelAgents,
   channelMemberships,
   channels as channelTable,
@@ -32,6 +33,7 @@ import {
   pluginGrants,
   skills as skillTable,
   skillTools,
+  threads as threadTable,
   users,
 } from "./db/schema";
 import { SYSTEM_TENANT } from "./db/schema/tenant";
@@ -2804,15 +2806,12 @@ export async function synchronizeTenantPackage(
         packageChannelId(userId, channelId),
       );
       if (kept.length > 0) {
-        await database
-          .delete(channelTable)
-          .where(
-            and(
-              eq(channelTable.tenantId, userId),
-              eq(channelTable.packageId, synced.deploymentPackage.id),
-              notInArray(channelTable.id, kept),
-            ),
-          );
+        await retirePersonPackageChannels(
+          database,
+          userId,
+          synced.deploymentPackage.id,
+          kept,
+        );
       } else if (!bundledPersonal) {
         /*
          * The same empty-declaration rule the catalogue sweep carries: a package that stopped
@@ -2821,14 +2820,12 @@ export async function synchronizeTenantPackage(
          * empty re-sync declaration means keep (its seeded conversation is dropped from the
          * declaration on purpose), so the sweep stays out of its way here too.
          */
-        await database
-          .delete(channelTable)
-          .where(
-            and(
-              eq(channelTable.tenantId, userId),
-              eq(channelTable.packageId, synced.deploymentPackage.id),
-            ),
-          );
+        await retirePersonPackageChannels(
+          database,
+          userId,
+          synced.deploymentPackage.id,
+          [],
+        );
       }
 
       for (const channel of synced.channels) {
@@ -2848,8 +2845,14 @@ export async function synchronizeTenantPackage(
           })
           .onConflictDoUpdate({
             target: channelTable.id,
-            setWhere: eq(channelTable.packageId, synced.deploymentPackage.id),
+            // A copy an earlier boot set aside (see retirePersonPackageChannels) carries no package
+            // id but keeps this package's namespaced id; declaring it again takes it back.
+            setWhere: or(
+              eq(channelTable.packageId, synced.deploymentPackage.id),
+              isNull(channelTable.packageId),
+            ),
             set: {
+              packageId: synced.deploymentPackage.id,
               name: channel.name,
               description: channel.description,
               allowedGroups: channel.allowedGroups,
@@ -3023,4 +3026,37 @@ export function createPackageStatusReader(
         : null;
     },
   };
+}
+
+/**
+ * Retire one person's copies of the conversations a package stopped declaring (all of them when
+ * `kept` is empty).
+ *
+ * A copy nobody used goes, as before: a menu entry that opens on a thread nobody seeds again. A copy
+ * that holds this person's own data -- an uploaded file, or history: every copy is seeded with a
+ * thread mapping, but the `threads` row behind it only exists once somebody has talked there -- is set aside
+ * instead: its package id is cleared, which makes it an ordinary conversation of theirs that no later
+ * sweep touches. Deleting it would cascade into `attachments` and `intelligence_channel_mappings` and
+ * lose what the person put there, which withdrawing a template from the package must never do.
+ */
+async function retirePersonPackageChannels(
+  database: Database,
+  userId: string,
+  packageId: string,
+  kept: string[],
+): Promise<void> {
+  const retired = and(
+    eq(channelTable.tenantId, userId),
+    eq(channelTable.packageId, packageId),
+    kept.length > 0 ? notInArray(channelTable.id, kept) : undefined,
+  );
+  const used = or(
+    sql`exists (select 1 from ${attachmentTable} where ${attachmentTable.channelId} = ${channelTable.id})`,
+    sql`exists (select 1 from ${intelligenceChannelMappings} join ${threadTable} on ${threadTable.id} = ${intelligenceChannelMappings.threadId} where ${intelligenceChannelMappings.channelId} = ${channelTable.id})`,
+  );
+  await database
+    .update(channelTable)
+    .set({ packageId: null, updatedAt: new Date() })
+    .where(and(retired, used));
+  await database.delete(channelTable).where(retired);
 }

@@ -6,10 +6,12 @@
 
 ## 汇总
 
+> 2026-12-13：默认包剥离了全部不可再分发的第三方条目（T-15/16/17），汇总改为剥离后的口径；下方逐条表只保留仍在包里的条目，「抽样复核」「已知限制」两节是剥离前的历史记录。
+
 | 类型 | full | degraded | blocked | 合计 |
 |---|---|---|---|---|
-| skill | 62 | 11 | 36 | 109 |
-| agent | 26 | 1 | 1 | 28 |
+| skill | 29 | 1 | 6 | 36 |
+| agent | 6 | 0 | 0 | 6 |
 
 口径与 `examples/xiongbao/tool-ref-audit.md` 同一份：两处数字不一致就是缺陷（`package-audit-report.test.ts`
 把技能侧 62/11/36 与员工侧 26/1/1 钉死）。两份表都由「包内记录的档位」说了算，规则表重扫只提供证据。
@@ -33,54 +35,12 @@
 | 类型 | slug | 档位 | 规则 | 决定性命中（原文 + 行号 + 位置性质） | 命中数 |
 |---|---|---|---|---|---|
 | skill | `bot-creator` | blocked | `unknown-mcp-server` | L1（行内代码）：`先用 mcp__staffing__list_staff 看一眼现有的员工、群和能用的技能，别招重复的人。 一次问一个问题，把模糊的说法逼成能验收的边界：这个员工负责什么、明确不负责什么、越界时怎么回` | 4 |
-| skill | `baseline-regression-triage` | blocked | `shell-command-prose` | L24（代码块内命令）：`git log --oneline -8                      # 找到任务起点` | 12 |
-| skill | `code-error-fixer` | blocked | `shell-command-prose` | L170（代码块内命令）：`node --version && npx tsc --version` | 5 |
-| skill | `cursor-memory-backup` | blocked | `shell-command-prose` | L120（代码块内命令）：`python scripts/cursor-memory-backup.py backup                    # 默认：D:\CursorMemoryBackup（Win）或 ~/` | 5 |
-| skill | `darwin-skill` | blocked | `shell-command-prose` | L164（代码块内命令）：`git revert HEAD（创建新commit回滚，不用reset --hard）` | 8 |
-| skill | `dev-expert--indiv-weishui` | blocked | `executable-scripts` | L12（散文提及）：`**幂等跳过**：hooks 已注册且图谱已建 → 免本步（仅首次 / 换机 / 环境变更时执行）。**前置检测（Python ≥3.8，须先做；由 Agent 用 Bash 在 Python 之外实` | 1 |
-| skill | `dev-expert--skillhub` | blocked | `executable-scripts` | L10（散文提及）：`**幂等跳过**：hooks 已注册且图谱已建→免（仅首次/换机/环境变更执行）。**前置检测（Python≥3.8，Bash 实跑）**：Windows `py -3`→`python`→`pyth` | 1 |
-| skill | `dev-expert--user-814dbe54` | blocked | `executable-scripts` | L10（散文提及）：`**幂等跳过**：hooks 已注册且图谱已建→免（仅首次/换机/环境变更执行）。**前置检测（Python≥3.8，Bash 实跑）**：Windows `py -3`→`python`→`pyth` | 1 |
-| skill | `dev-expert-pro` | blocked | `shell-command-prose` | L43（代码块内命令）：`python3 "<本技能目录>/scripts/skill_lookup.py" @harmonyos` | 2 |
-| skill | `dev-god` | blocked | `shell-command-prose` | L18（代码块内命令）：`python3 <本技能目录>/scripts/project_probe.py <目标工程目录>` | 2 |
-| skill | `fore-vip-pc-clear` | blocked | `shell-command-prose` | L63（代码块内命令）：`python3 scripts/gen_clean_script.py --platform macos --title "PC清理" --steps steps.json` | 2 |
-| skill | `frontend-artifact-contract-drift-triage` | blocked | `shell-command-prose` | L61（代码块内命令）：`ssh -i key.pem ubuntu@host 'sudo env NODE_PATH=<release>/node_modules /usr/bin/node /tmp/probe.js'` | 3 |
-| skill | `frontend-build-verification` | blocked | `shell-command-prose` | L17（代码块内命令）：`npx tsc --noEmit          # 类型` | 3 |
-| skill | `frontend-developer--browser-use` | blocked | `shell-tool-call` | L234（散文提及）：`- **Bash(browser-use:*)**: 使用 Bash(browser-use:*) 工具` | 1 |
 | skill | `frontend-developer--frontend-dev` | blocked | `executable-scripts` | L18（散文提及）：`├── scripts/                      # Asset generation scripts` | 1 |
 | skill | `frontend-developer--fullstack-dev` | blocked | `shell-command-prose` | L351（代码块内命令）：`npx prisma migrate dev          alembic revision --autogenerate  migrate -source file://migrations` | 2 |
 | skill | `fullstack-dev` | blocked | `shell-command-prose` | L351（代码块内命令）：`npx prisma migrate dev          alembic revision --autogenerate  migrate -source file://migrations` | 2 |
-| skill | `graphify` | blocked | `shell-command-prose` | L408（代码块内命令）：`python run.py --selftest` | 2 |
-| skill | `hash-bound-review-loop` | blocked | `shell-command-prose` | L9（行内代码）：`3. **不复述工具输出**。任何数字（diff、计数、时间）必须在**产出该字节的那个 worktree 里真跑该工具**。曾因把旧记录里的 `git --shortstat` 数字照抄，被审查判为` | 3 |
-| skill | `hostile-git-repo-recovery` | blocked | `shell-command-prose` | L28（代码块内命令）：`git init -q t && cd t && git commit -q --allow-empty -m x` | 41 |
-| skill | `humanize-ppt-team--frontend-slides` | blocked | `shell-command-prose` | L246（行首命令）：`bash scripts/deploy.sh <path-to-presentation>` | 5 |
-| skill | `humanize-ppt-team--guizang-ppt-skill` | blocked | `shell-command-prose` | L234（行内代码）：`- JS 检查：把非 module inline script 抽出后跑 `node --check`。` | 1 |
-| skill | `humanize-ppt-team--html-ppt` | blocked | `executable-scripts` | L94（散文提及）：`./scripts/new-deck.sh my-talk` | 6 |
 | skill | `humanize-ppt-team--humanize-ppt` | blocked | `executable-scripts` | L78（代码块内命令）：`python3 scripts/humanize_ppt_v1.py \` | 2 |
-| skill | `mutation-driver-engineering` | blocked | `shell-command-prose` | L197（代码块内命令）：`python -c "` | 4 |
-| skill | `postgres-real-verification` | blocked | `shell-command-prose` | L42（代码块内命令）：`node node_modules/vitest/vitest.mjs run --no-file-parallelism <文件…>` | 2 |
-| skill | `ppt-craft-master` | blocked | `executable-scripts` | L336（行内代码）：`- **路径 B（脚本）**：先产结构化大纲 JSON（每页 type/title/要点/数据/版式/金句），喂给 `scripts/generate.js`。` | 1 |
-| skill | `project-expert-orchestration` | blocked | `unknown-mcp-server` | L8（行内代码）：`4. 列出项目可用专家：`mcp__wb-issues__automation_list_experts`（返回 `expert_id` / `display_name_zh` / `professi` | 1 |
-| skill | `remotion-video-toolkit` | blocked | `shell-command-prose` | L130（代码块内命令）：`npx remotion render src/index.ts MyComposition out/video.mp4` | 1 |
-| skill | `reverse-engineering-fusion` | blocked | `executable-scripts` | L186（行内代码）：`- `scripts/test-nes.ts` - 集成测试脚本` | 1 |
 | skill | `senior-developer--frontend-dev` | blocked | `executable-scripts` | L10（散文提及）：`├── scripts/                      # AI 资产生成脚本` | 1 |
-| skill | `video-content-forensics` | blocked | `shell-command-prose` | L35（散文提及）：`# 首次：cd /c/Users/<user>/.workbuddy/binaries/node/workspace && npm i playwright && npx playwright ins` | 1 |
-| skill | `windows-pc-tuneup` | blocked | `executable-scripts` | L10（行内代码）：`4. **出建议或交付 bat**：建议逐条过 references 清单 §5 自检门禁后再输出；bat 以 `templates/tuneup-template.bat` 为骨架填充，交付前必跑 ` | 1 |
-| skill | `wiring-and-coverage-audit` | blocked | `shell-command-prose` | L42（代码块内命令）：`npx tsc --noEmit --listFiles > /tmp/before.txt     # 记录基线` | 2 |
-| skill | `workbuddy-safe-delete-guard` | blocked | `shell-command-prose` | L40（代码块内命令）：`python - <<'EOF'` | 2 |
-| skill | `workbuddy-market-export` | blocked | `host-specific-skill` | 包内记录（名单理由）：正文整篇只讲 WorkBuddy/CodeBuddy 三个市场（专家、技能、插件）怎么批量导出：官方市场的免鉴权整包接口、workbuddy_marketplace_* 工具、市场目录结构。熊宝没有这三个市场、没有这些接口与工具，每一步都落空。 ← `workbuddy_marketplace_skill` | 1 |
-| skill | `awesome-design-md` | degraded | `missing-asset-references` | 包内记录（文件级账本）：文件 references/voltagent.md 未入包，正文引用 references/voltagent.md | 1 |
-| skill | `canvasflow-ppt` | degraded | `missing-asset-references` | 包内记录（文件级账本）：目录 assets 未入包，正文引用 assets/template.html | 1 |
 | skill | `engineering-workflow` | degraded | `missing-asset-references` | 包内记录（文件级账本）：目录 reference 未入包，正文引用 reference/api-and-interface-design.md、reference/browser-testing-with-devtools.md、reference/ci-cd-and-automation.md 等 23 个 | 1 |
-| skill | `gstack--design-html` | degraded | `missing-asset-references` | 包内记录（文件级账本）：目录 vendor 未入包，正文引用 vendor/pretext.js | 1 |
-| skill | `gstack--qa` | degraded | `missing-asset-references` | 包内记录（文件级账本）：目录 templates 未入包，正文引用 templates/qa-report-template.md | 1 |
-| skill | `gstack--review` | degraded | `missing-asset-references` | 包内记录（文件级账本）：目录 specialists 未入包，正文引用 specialists/api-contract.md、specialists/data-migration.md、specialists/maintainability.md 等 7 个 | 1 |
-| skill | `persona-gstack-qa-lead` | degraded | `references-without-assets` | L32（行内代码）：`3. **Collect issues** — Classify using `references/issue-taxonomy.md` (from qa skill)` | 1 |
-| skill | `persona-xtgxiso-windows-pc-care` | degraded | `references-without-assets` | L112（行内代码）：`> **脚本模板见 `references/script-templates.md`，需要时再读取**，不要把模板常驻在每一次回答里。` | 1 |
-| skill | `ppt-generator` | degraded | `missing-asset-references` | 包内记录（文件级账本）：目录 assets 未入包，正文引用 assets/template.html | 1 |
-| skill | `qqbrowser-skill` | degraded | `missing-asset-references` | 包内记录（文件级账本）：文件 references/playbook.md 未入包，正文引用 references/playbook.md | 1 |
-| skill | `super-all-around-ppt-master` | degraded | `missing-asset-references` | 包内记录（文件级账本）：目录 assets 未入包，正文引用 assets/design-template.md、assets/quality-checklist.md、assets/slide-plan-template.md 等 4 个 | 1 |
-| agent | `frontend-slides-renderer` | blocked | `executable-scripts` | L9（行内代码）：`3. 如果需要部署或 PDF 导出，优先使用 Skill 内置 `scripts/deploy.sh` 与 `scripts/export-pdf.sh` 的规则。` | 1 |
-| agent | `gstack-qa-lead` | degraded | `manifest-runnable` | 包内记录（manifest）：员工正文里已无该引用，降级说明由 persona 技能 `persona-gstack-qa-lead` 承载 | 1 |
 
 `决定性命中` 一列有两类来源：带 `L<行号>` 的是规则表在正文里真扫到的原文；标 `包内记录` 的是**规则表扫不到**
 的那 11 条（9 条附件缺口 + 1 条宿主专属技能 + 1 条员工侧建档降级）——它们的判据在包内记录
