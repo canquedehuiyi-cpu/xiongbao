@@ -93,7 +93,7 @@ const KEPT: readonly Kept[] = [
   },
   {
     file: "app/src/routes/sign.tsx",
-    text: 'aria-label="密码" onChange=',
+    text: 'aria-label="密码" onBlur=',
     reason: "登录页密码输入框的读屏名（量具把属性读进了 JSX 文字），同上",
   },
   {

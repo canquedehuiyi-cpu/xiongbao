@@ -153,7 +153,7 @@ function PortraitFace(
     <Face
       {...props}
       motion={requestedMotion}
-      motionPolicy={effectivePolicy}
+      motionPolicy={props.motionPolicy}
       src={src ?? undefined}
       videoUrl={videoUrl ?? undefined}
     />
@@ -206,7 +206,10 @@ function Face({
   const prefersReducedMotion = usePrefersReducedMotion();
   const effectivePolicy: AvatarMotionPolicy =
     motionPolicy ?? (motion ? "always" : "never");
-  const sizeAllowsMotion = size >= MIN_ANIMATED_AVATAR_SIZE;
+  // Only the new list policies keep small faces still: a caller that names a motion state without a
+  // policy (a group's members, a folded line) plays it at any size, as before.
+  const sizeAllowsMotion =
+    motionPolicy === undefined || size >= MIN_ANIMATED_AVATAR_SIZE;
   const activeHover = hovered || selfHovered;
   const wantsMotion =
     sizeAllowsMotion &&
