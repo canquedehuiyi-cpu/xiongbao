@@ -643,7 +643,10 @@ describe("withDisplayName", () => {
     );
     for (const [id, title] of Object.entries(AGENT_TITLE_OVERRIDES)) {
       expect(title, id).not.toMatch(/[A-Za-z/]/);
-      const file = readFileSync(join(committed, `${id}.yaml`), "utf8");
+      // 默认包已剥离不可再分发的第三方员工（T-15/16/17）：不再随包提交的员工没有文件可对。
+      const path = join(committed, `${id}.yaml`);
+      if (!existsSync(path)) continue;
+      const file = readFileSync(path, "utf8");
       expect(file, id).toContain(`\ntitle: ${title}\n`);
     }
   });

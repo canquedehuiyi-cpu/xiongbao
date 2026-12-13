@@ -40,6 +40,6 @@
 
 以下事项超出纯代码工程范围，在正式对外商业化/公开收费分发前须由项目负责人与法务确认：
 
-1. **81 项随仓第三方市场快照处置**：`examples/xiongbao/` 当前包含 81 项 `redistributable: false` 的第三方快照条目（详见 `bun scripts/compliance/redistribution-audit.ts --json`）。正式商业打包前需拍板：由法务逐项取得再分发授权，或在商用发行分支从 `examples/xiongbao/` 中剥离并通过 `redistribution-audit.ts --strict` 门禁。
+1. **81 项随仓第三方市场快照处置（2026-12-13 已处理：剥离）**：项目负责人决定由工程侧处理，已从 `examples/xiongbao/` 移除 22 位员工、3 个专家团、52 条技能（及 21 条由这些员工改写的 `persona-*` 技能）和 3 个连接器（GitHub 仍可从内置连接器目录添加）；`redistribution-audit.ts --strict` 已进 CI 的 static 任务，之后再打包不可再分发的条目会被挡住。原文如下：`examples/xiongbao/` 当前包含 81 项 `redistributable: false` 的第三方快照条目（详见 `bun scripts/compliance/redistribution-audit.ts --json`）。正式商业打包前需拍板：由法务逐项取得再分发授权，或在商用发行分支从 `examples/xiongbao/` 中剥离并通过 `redistribution-audit.ts --strict` 门禁。
 2. **Claude Code 商业再分发条款**：若对外托管或向企业客户打包分发含 Claude Code 的镜像，须确认符合 Anthropic 商业许可条款；否则应默认使用 `--build-arg INSTALL_CLAUDE_CODE=off` 构建洁净镜像并指引客户按自身授权安装。
 3. **SaaS / 个人版支付渠道与定价策略**：微信支付、支付宝或 Stripe 商户主体申请、Webhook 验签密钥配置、退款/发票流程与席位定价方案。

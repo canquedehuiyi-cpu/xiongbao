@@ -56,6 +56,9 @@ jobs:
       # stale list would drop test files from every run, and neither suite would notice.
       - run: bun test test-report.test.mjs release-tag.test.mjs release-refs.test.mjs manual-blocks.test.mjs device-release-workflow.test.mjs mirror-release-workflow.test.mjs mirror-web-services-workflow.test.mjs release-workflow.test.mjs app-shards.test.mjs server-shards.test.mjs
         working-directory: xiongbao/scripts/ci
+      # 默认包里不能有不可再分发的第三方条目（交付前审计 T-17）：新加进去的会在这里挡住。
+      - run: bun scripts/compliance/redistribution-audit.ts --strict
+        working-directory: xiongbao
 
   # The tests sit outside `server/tsconfig.json`, so `bun run typecheck` above says nothing about them:
   # a change can type-check as a product and still leave the test that exercises it unrepresentable.

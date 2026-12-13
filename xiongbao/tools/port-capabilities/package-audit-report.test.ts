@@ -325,12 +325,10 @@ describe("examples/xiongbao 的三面一致", () => {
     );
   });
 
-  test("落位口径钉死：技能 62/11/36、员工 26/1/1", () => {
+  test("落位口径钉死：技能 29/1/6、员工 6/0/0（默认包剥离第三方条目后）", () => {
     const report = readFileSync(EXAMPLE_REPORT, "utf8");
-    expect(report).toContain(
-      "合计 109 条：full 62 / degraded 11 / blocked 36。",
-    );
-    expect(report).toContain("合计 28 条：full 26 / degraded 1 / blocked 1。");
+    expect(report).toContain("合计 36 条：full 29 / degraded 1 / blocked 6。");
+    expect(report).toContain("合计 6 条：full 6 / degraded 0 / blocked 0。");
   });
 
   test("docs/porting/tool-ref-audit.md 的汇总不许另说一套", () => {
@@ -342,7 +340,7 @@ describe("examples/xiongbao 的三面一致", () => {
       join(REPO, "docs", "porting", "tool-ref-audit.md"),
       "utf8",
     );
-    expect(doc).toContain("| skill | 62 | 11 | 36 | 109 |");
-    expect(doc).toContain("| agent | 26 | 1 | 1 | 28 |");
+    expect(doc).toContain("| skill | 29 | 1 | 6 | 36 |");
+    expect(doc).toContain("| agent | 6 | 0 | 0 | 6 |");
   });
 });

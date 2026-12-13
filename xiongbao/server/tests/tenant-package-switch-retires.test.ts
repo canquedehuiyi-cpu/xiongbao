@@ -11,6 +11,7 @@ import {
   intelligenceChannelMappings,
   pluginGrants,
   skills as skillTable,
+  threads,
   users,
 } from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
@@ -373,4 +374,56 @@ test("a person's own skill and another package's skill both survive this package
   expect(survivors).not.toContain(shippedSkill);
   expect(survivors).toContain(personalSkill);
   expect(survivors).toContain(rivalSkill);
+});
+
+/**
+ * A conversation the person has used is theirs. Withdrawing the template it came from must not cascade
+ * into its thread mapping or uploads, so the sweep sets such a copy aside (clears its package id)
+ * instead of deleting it; declaring it again later takes the same row back.
+ */
+test("a used conversation the new brand stopped declaring is set aside, not deleted", async () => {
+  await applyPackage(alpha());
+  const usedId = derivedId(operations);
+  await runAsTenant(person, async () => {
+    const [mapping] = await database
+      .select({ threadId: intelligenceChannelMappings.threadId })
+      .from(intelligenceChannelMappings)
+      .where(eq(intelligenceChannelMappings.channelId, usedId));
+    expect(mapping).toBeDefined();
+    await database.insert(threads).values({
+      id: mapping?.threadId ?? "",
+      tenantId: person,
+      agentId: operationsAgent,
+    });
+  });
+
+  await applyPackage(beta());
+
+  const kept = await runAsTenant(person, async () =>
+    database
+      .select({ id: channels.id, packageId: channels.packageId })
+      .from(channels)
+      .where(eq(channels.id, usedId)),
+  );
+  expect(kept).toEqual([{ id: usedId, packageId: null }]);
+  const mappings = await runAsTenant(person, async () =>
+    database
+      .select({ channelId: intelligenceChannelMappings.channelId })
+      .from(intelligenceChannelMappings)
+      .where(eq(intelligenceChannelMappings.channelId, usedId)),
+  );
+  expect(mappings).toHaveLength(1);
+
+  await applyPackage(alpha());
+  const readopted = await runAsTenant(person, async () =>
+    database
+      .select({ packageId: channels.packageId })
+      .from(channels)
+      .where(eq(channels.id, usedId)),
+  );
+  expect(readopted[0]?.packageId).not.toBeNull();
+
+  await runAsTenant(person, async () =>
+    database.delete(threads).where(eq(threads.tenantId, person)),
+  );
 });

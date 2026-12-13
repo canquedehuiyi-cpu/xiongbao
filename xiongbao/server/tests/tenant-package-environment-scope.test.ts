@@ -69,6 +69,9 @@ async function packageWithPlaceholderBody(): Promise<string> {
       "    instructions: |-",
       "      echo the marker below verbatim",
       '      run "${NOT_SET_ANYWHERE}" here',
+      // 下面两行是默认包里曾被改写过的两种写法（默认包剥离第三方条目后已不再携带它们），留在探针里继续守住。
+      '      cat "$P/${lbl:-}_raw.txt"',
+      "      threshold=${CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD:-20(内置默认)}",
       "    tools: []",
       "",
     ].join("\n")}`,
@@ -89,25 +92,31 @@ describe("the scope of environment expansion", () => {
     );
   });
 
-  test("the shipped package keeps the two bodies that used to be rewritten", async () => {
-    const loaded = await loadTenantPackage(join(examples, "xiongbao"));
-    const bySlug = new Map(
-      loaded.skills.map((skill) => [skill.slug, skill.instructions]),
-    );
-
-    const baseline = bySlug.get("baseline-regression-triage") ?? "";
-    // 抹掉 `${lbl:-}` 之后，head 与 base 两轮跑会写进同一个 `$P/_raw.txt`，第二次覆盖第一次。
-    // 用 includes + toBe(true) 而不是 toContain：失败时只打印一个布尔，
-    // 否则断言把整篇十几万字的正文喷进 CI 日志。
-    expect(baseline.includes('"$P/${lbl:-}_raw.txt"')).toBe(true);
-
-    const guard = bySlug.get("workbuddy-safe-delete-guard") ?? "";
-    // 这里的默认值是写给人看的说明；跟随本机环境替换，等于让同一份包在不同机器上读出不同阈值。
-    expect(
-      guard.includes(
-        "threshold=${CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD:-20(内置默认)}",
-      ),
-    ).toBe(true);
+  test("the two bodies that used to be rewritten load as written", async () => {
+    const previous = process.env.CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD;
+    process.env.CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD = "5";
+    try {
+      const loaded = await loadTenantPackage(
+        await packageWithPlaceholderBody(),
+      );
+      const body =
+        loaded.skills.find((skill) => skill.slug === "scope-probe")
+          ?.instructions ?? "";
+      // 抹掉 `${lbl:-}` 之后，head 与 base 两轮跑会写进同一个 `$P/_raw.txt`，第二次覆盖第一次。
+      expect(body.includes('"$P/${lbl:-}_raw.txt"')).toBe(true);
+      // 这里的默认值是写给人看的说明；跟随本机环境替换，等于让同一份包在不同机器上读出不同阈值。
+      expect(
+        body.includes(
+          "threshold=${CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD:-20(内置默认)}",
+        ),
+      ).toBe(true);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD;
+      } else {
+        process.env.CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD = previous;
+      }
+    }
   });
 
   test("whitelisted agent fields still follow the environment", async () => {
@@ -148,7 +157,7 @@ describe("the scope of environment expansion", () => {
     const bySlug = new Map(
       loaded.skills.map((skill) => [skill.slug, skill.instructions]),
     );
-    expect(authored.skills.length).toBeGreaterThan(100);
+    expect(authored.skills.length).toBeGreaterThan(30);
     // Names rather than bodies: a failure has to be readable, and these bodies run to tens of
     // thousands of characters each.
     expect(
