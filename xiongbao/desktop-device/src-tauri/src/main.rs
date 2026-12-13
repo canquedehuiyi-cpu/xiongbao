@@ -911,9 +911,11 @@ async fn find_and_download(
     let updater = app
         .updater_builder()
         .endpoints(vec![manifest])
+        // reqwest has no timeout of its own: a stalled connection would leave the check busy.
+        .map(|builder| builder.timeout(std::time::Duration::from_secs(30)))
         .and_then(|builder| builder.build())
         .map_err(|error| format!("更新器设置有误：{error}"))?;
-    let Some(found) = updater
+    let Some(mut found) = updater
         .check()
         .await
         .map_err(|error| format!("无法读取 {} 的更新清单：{error}", picked.tag))?
@@ -927,6 +929,10 @@ async fn find_and_download(
         ));
     }
     let version = found.version.clone();
+    // The whole download, body included: generous for a slow line, but it does end.
+    found.timeout = Some(std::time::Duration::from_secs(
+        update::DOWNLOAD_TIMEOUT_SECS,
+    ));
     set_update_status(
         app,
         update::Status::Downloading {

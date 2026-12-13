@@ -26,6 +26,8 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+/// A download that has not finished in this long (30 minutes) fails and is tried again later.
+pub const DOWNLOAD_TIMEOUT_SECS: u64 = 30 * 60;
 /// Releases per page of GitHub's list (its maximum).
 pub const PER_PAGE: usize = 100;
 /// Pages a check reads at most: five anonymous API calls, the newest 500 releases.
