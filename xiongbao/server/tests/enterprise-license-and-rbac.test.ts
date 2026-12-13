@@ -188,7 +188,7 @@ describe("T-17 org-groups RBAC & directory claim extraction", () => {
 });
 
 describe("T-17 commercial redistribution compliance scanner", () => {
-  test("audits real capability-lock.yaml and flags bundled non-redistributable items", () => {
+  test("audits real capability-lock.yaml and finds the shipped package clean", () => {
     const repoRoot = join(import.meta.dir, "..", "..");
     const report = auditRedistributionCompliance({
       lockfilePath: join(repoRoot, "capability-lock.yaml"),
@@ -201,8 +201,9 @@ describe("T-17 commercial redistribution compliance scanner", () => {
       report.totalLockEntries,
     );
     expect(report.checkedPackages).toHaveLength(1);
-    expect(report.packageLeaks.length).toBeGreaterThan(0);
-    expect(report.cleanForRedistribution).toBe(false);
+    // 默认包已剥离全部不可再分发条目（T-15/16/17），CI 里 --strict 也守着这一点。
+    expect(report.packageLeaks).toEqual([]);
+    expect(report.cleanForRedistribution).toBe(true);
   });
 
   test("flags packaged skills.yaml entries marked _porting.redistributable: false even when absent from lockfile", () => {
