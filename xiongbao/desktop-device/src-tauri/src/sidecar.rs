@@ -47,6 +47,16 @@ impl Settings {
         std::fs::write(&temporary, text)?;
         std::fs::rename(temporary, file)
     }
+
+    /// Forget the pairing so the window offers the form again, for a new server. The file is kept
+    /// beside as `device.json.old` (replacing an older one), not deleted: a mistaken click can be
+    /// undone by renaming it back. Nothing to forget is not an error.
+    pub fn forget(file: &Path) -> io::Result<()> {
+        match std::fs::rename(file, file.with_extension("json.old")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
 }
 
 /// The server address the runner accepts: http(s), no trailing slash.
@@ -697,6 +707,26 @@ mod tests {
         assert_eq!(Settings::load(&file), Some(settings()));
         std::fs::write(&file, r#"{"server":"not a url"}"#).unwrap();
         assert_eq!(Settings::load(&file), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forgetting_keeps_the_old_file_and_can_be_repeated() {
+        let dir = crate::process_tree::tests::scratch("forget");
+        let file = dir.join("device.json");
+        Settings::forget(&file).unwrap();
+        settings().save(&file).unwrap();
+        Settings::forget(&file).unwrap();
+        assert_eq!(Settings::load(&file), None);
+        assert_eq!(
+            Settings::load(&dir.join("device.json.old")),
+            Some(settings())
+        );
+        // A second pairing forgotten replaces the first one's leftover.
+        settings().save(&file).unwrap();
+        Settings::forget(&file).unwrap();
+        assert!(!file.exists());
+        assert!(dir.join("device.json.old").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

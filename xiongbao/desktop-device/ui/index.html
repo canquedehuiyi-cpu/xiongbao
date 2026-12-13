@@ -223,12 +223,13 @@
       }
       dt { color: var(--muted); font-weight: 500; }
       dd { margin: 0; word-break: break-all; color: var(--fg); font-variant-numeric: tabular-nums; }
-      #restart {
+      #forget-confirm { margin-top: 14px; }
+      #restart, button.quiet {
         background: var(--card2);
         color: var(--fg);
         border: 1px solid var(--line2);
       }
-      #restart:hover:not(:disabled) {
+      #restart:hover:not(:disabled), button.quiet:hover:not(:disabled) {
         background: var(--hover);
         border-color: var(--gold-line);
       }
@@ -468,6 +469,15 @@
           <dd><span id="version"></span> <button id="update-action" type="button" hidden></button></dd>
         </dl>
         <button id="restart" type="button" hidden>重新启动设备端服务</button>
+        <button id="forget" type="button" class="quiet">更换服务器</button>
+        <div id="forget-confirm" class="notice" hidden>
+          <span id="forget-warning"></span>
+          <div>
+            <button id="forget-yes" type="button">确认更换</button>
+            <button id="forget-no" type="button" class="quiet">取消</button>
+          </div>
+        </div>
+        <div id="forget-error" class="error" role="alert"></div>
         <p class="hint">关闭此窗口后，设备端会继续在托盘中运行。要停止，请在托盘菜单中选择「退出」。</p>
       </section>
 

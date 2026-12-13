@@ -5,6 +5,7 @@
 import { expect, test } from "bun:test";
 import {
   describeState,
+  forgetServer,
   normalizeServer,
   screenFor,
   submitPairing,
@@ -111,4 +112,19 @@ test("every state the shell reports has words, matching the tray's", () => {
     tone: "bad",
   });
   expect(describeState({ state: "unpaired" }).text).toBe("未配对");
+});
+
+test("changing the server asks the shell to forget the pairing and reports a refusal", async () => {
+  const calls: unknown[] = [];
+  expect(
+    await forgetServer(async (command: string) => {
+      calls.push(command);
+    }),
+  ).toBeNull();
+  expect(calls).toEqual(["forget_server"]);
+  expect(
+    await forgetServer(async () => {
+      throw "无法清除原来的配对记录：拒绝访问";
+    }),
+  ).toBe("无法清除原来的配对记录：拒绝访问");
 });

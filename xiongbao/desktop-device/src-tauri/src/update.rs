@@ -240,9 +240,63 @@ pub fn installs_by_itself(linux: bool, in_session: bool) -> bool {
     !linux && !in_session
 }
 
+/// An error and every cause under it, so "error sending request" says what actually went wrong
+/// (a DNS failure, a refused connection, a timeout). A cause whose words its parent already
+/// repeats is left out.
+pub fn explain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let words = cause.to_string();
+        if !words.is_empty() && !text.contains(&words) {
+            text.push('：');
+            text.push_str(&words);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+/// Said when GitHub cannot be reached at all, with the likely fix for this network.
+pub const UNREACHABLE_HINT: &str =
+    "这台电脑连不上 GitHub。如果要通过代理上网，请在系统设置里开启代理（本应用会使用系统代理），然后点重试";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|layer| layer as _)
+        }
+    }
+
+    #[test]
+    fn an_error_is_explained_down_to_its_cause() {
+        let error = Layer(
+            "error sending request",
+            Some(Box::new(Layer(
+                "client error (Connect)",
+                Some(Box::new(Layer("dns error: no such host", None))),
+            ))),
+        );
+        assert_eq!(
+            explain(&error),
+            "error sending request：client error (Connect)：dns error: no such host"
+        );
+        let repeated = Layer(
+            "timed out: deadline",
+            Some(Box::new(Layer("deadline", None))),
+        );
+        assert_eq!(explain(&repeated), "timed out: deadline");
+    }
 
     const REPO: &str = "acme/xiongbao";
 
