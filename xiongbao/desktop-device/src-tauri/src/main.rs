@@ -462,10 +462,23 @@ fn show_workspace(app: &AppHandle) {
         show_window(app);
         return;
     };
-    if let Err(error) = create_workspace(app, &settings.server) {
-        eprintln!("[device] could not open the workspace window: {error}");
-        show_window(app);
+    // Made on a thread of its own: this is called from the tray's and single-instance's synchronous
+    // callbacks, where making a window can deadlock on Windows. One at a time, so a double click
+    // does not try to make it twice.
+    static CREATING: AtomicBool = AtomicBool::new(false);
+    if CREATING.swap(true, Ordering::SeqCst) {
+        return;
     }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if app.get_webview_window(workspace::LABEL).is_none() {
+            if let Err(error) = create_workspace(&app, &settings.server) {
+                eprintln!("[device] could not open the workspace window: {error}");
+                show_window(&app);
+            }
+        }
+        CREATING.store(false, Ordering::SeqCst);
+    });
 }
 
 fn create_workspace(app: &AppHandle, server: &str) -> Result<(), String> {
@@ -476,6 +489,8 @@ fn create_workspace(app: &AppHandle, server: &str) -> Result<(), String> {
         .inner_size(1280.0, 820.0)
         .min_inner_size(900.0, 600.0)
         .center()
+        // The web app's own HTML5 drop (attachments in the chat composer) needs this on Windows.
+        .disable_drag_drop_handler()
         .on_navigation(|url| match workspace::navigation(url) {
             workspace::Navigation::Allow => true,
             workspace::Navigation::System(url) => {
@@ -512,8 +527,7 @@ fn close_workspace(app: &AppHandle) {
     }
 }
 
-/// The device window's 「打开工作台」. Async: on Windows a synchronous command that makes a window
-/// deadlocks the event loop.
+/// The device window's 「打开工作台」.
 #[tauri::command]
 async fn open_workspace(app: AppHandle) {
     show_workspace(&app);
