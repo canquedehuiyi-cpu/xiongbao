@@ -487,7 +487,7 @@ describe("工作台里的「我」", () => {
     expect(view.queryByRole("complementary", { name: "列表栏" })).toBeNull();
     expect(
       document.querySelector("[data-workbench-frame]")?.className,
-    ).toContain("grid-cols-[60px_minmax(0,1fr)]");
+    ).toContain("grid-cols-[72px_minmax(0,1fr)]");
   });
 });
 

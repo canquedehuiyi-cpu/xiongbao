@@ -19,7 +19,14 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, type LinkProps } from "@tanstack/react-router";
 import { runStopReasonOf, runStopText } from "@xiongbao/shared/run-stop";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
+import { useReducedMotion } from "motion/react";
 import { type ReactNode, useEffect, useId, useState } from "react";
+import coolIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/cool-idle.mp4";
+import happyIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/happy-idle.mp4";
+import sweetIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/sweet-idle.mp4";
+import coolPoster from "@/assets/brand/xiongbao-cool.png";
+import happyPoster from "@/assets/brand/xiongbao-happy.png";
+import sweetPoster from "@/assets/brand/xiongbao-sweet.png";
 import {
   employeeGroups,
   listedEmployees,
@@ -30,6 +37,12 @@ import {
   SidebarToggleBar,
   useSidebarToggleVisible,
 } from "@/components/layout/sidebar-toggle";
+import type { AvatarMotionState } from "@/components/portraits/preset-animations";
+import {
+  knownPresence,
+  type PresenceStatus,
+  usePresence,
+} from "@/lib/agents/presence";
 import { agentListQueryOptions } from "@/lib/agents/queries";
 import { type ApprovalInboxData, approvalInboxOptions } from "@/lib/approvals";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
@@ -58,7 +71,7 @@ import {
   waitingApprovals,
   waitingTasks,
 } from "@/lib/workbench/today";
-import { TONE } from "./employee-card";
+import { TONE, useEmployeeCard } from "./employee-card";
 
 /** 现在几点，每分钟走一次：问候、「今天」「今晚」跨过点时跟着变。 */
 function useNow(fixed: Date | undefined): Date {
@@ -115,51 +128,120 @@ function Stat({
   label,
   value,
   toggle,
+  featured = false,
+  accent,
+  hint,
+  actionLabel,
+  className,
 }: {
   label: string;
   value: Reading;
   toggle?: StatToggle;
+  featured?: boolean;
+  accent?: "red" | "gold";
+  hint?: string;
+  actionLabel?: string;
+  className?: string;
 }) {
   const labelId = useId();
   const valueId = useId();
   const interactive = toggle !== undefined && typeof value === "number";
+  const positive = typeof value === "number" && value > 0;
+  const zero = typeof value === "number" && value === 0;
   return (
     <div
       className={cn(
-        "relative flex min-w-0 flex-col-reverse rounded-[14px] border p-3.5",
+        "relative flex min-w-0 flex-col justify-between overflow-hidden rounded-[16px] border transition-[transform,border-color,box-shadow] duration-150",
+        featured ? "p-5" : "p-4",
         TONE.card,
         interactive && toggle.expanded ? TONE.line2 : TONE.line,
+        "shadow-[var(--wb-shadow-1,none)]",
         interactive &&
-          "transition-[border-color] duration-150 hover:border-[color:var(--wb-line2,var(--border))] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[color:var(--wb-accent,var(--ring))]",
+          "motion-safe:hover:-translate-y-px hover:border-[color:var(--wb-line2,var(--border))] hover:shadow-[var(--wb-shadow-2,none)] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[color:var(--wb-accent,var(--ring))]",
+        className,
       )}
     >
-      <dt className={cn("text-[12px]", TONE.muted)} id={labelId}>
-        {label}
-      </dt>
-      <dd className="m-0 font-bold text-[24px] tabular-nums leading-tight">
-        {interactive ? (
-          <button
-            // 清单只在展开时画，收起时不指向不存在的元素。
-            aria-controls={toggle.expanded ? toggle.controls : undefined}
-            aria-expanded={toggle.expanded}
-            aria-labelledby={`${labelId} ${valueId}`}
-            className="m-0 cursor-pointer border-0 bg-transparent p-0 text-left font-[inherit] text-inherit outline-none after:absolute after:inset-0 after:rounded-[14px] after:content-['']"
-            onClick={toggle.onToggle}
-            type="button"
-          >
-            <span id={valueId}>{value}</span>
-          </button>
-        ) : typeof value === "number" ? (
-          value
-        ) : (
-          <>
-            <span aria-hidden="true">—</span>
-            <span className="sr-only">
-              {value === "error" ? "读不到" : "正在读取"}
+      {featured && positive && accent === "red" ? (
+        <span
+          aria-hidden="true"
+          className="absolute top-3.5 bottom-3.5 left-0 w-[3px] rounded-r-full bg-[color:var(--wb-accent,var(--signal))]"
+        />
+      ) : null}
+      {featured && positive && accent === "gold" ? (
+        <span
+          aria-hidden="true"
+          className="absolute top-3.5 bottom-3.5 left-0 w-[3px] rounded-r-full bg-[color:var(--wb-gold,var(--muted-foreground))]"
+        />
+      ) : null}
+      <div className="flex flex-col-reverse gap-1">
+        <dt
+          className={cn(
+            featured
+              ? "font-medium text-[12px] tracking-[0.04em]"
+              : "text-[12px]",
+            featured && positive && accent === "red"
+              ? "text-[color:var(--wb-accent2,var(--signal-ink))]"
+              : featured && positive && accent === "gold"
+                ? "text-[color:var(--wb-gold,var(--muted-foreground))]"
+                : TONE.muted,
+          )}
+          id={labelId}
+        >
+          {label}
+        </dt>
+        <dd
+          className={cn(
+            "m-0 font-semibold tabular-nums leading-none tracking-[-0.03em]",
+            featured ? "text-[36px]" : "text-[26px]",
+            zero ? TONE.muted : TONE.fg,
+          )}
+        >
+          {interactive ? (
+            <button
+              // 清单只在展开时画，收起时不指向不存在的元素。
+              aria-controls={toggle.expanded ? toggle.controls : undefined}
+              aria-expanded={toggle.expanded}
+              aria-labelledby={`${labelId} ${valueId}`}
+              className="m-0 cursor-pointer border-0 bg-transparent p-0 text-left font-[inherit] text-inherit outline-none after:absolute after:inset-0 after:rounded-[16px] after:content-['']"
+              onClick={toggle.onToggle}
+              type="button"
+            >
+              <span id={valueId}>{value}</span>
+            </button>
+          ) : typeof value === "number" ? (
+            value
+          ) : (
+            <>
+              <span aria-hidden="true">—</span>
+              <span className="sr-only">
+                {value === "error" ? "读不到" : "正在读取"}
+              </span>
+            </>
+          )}
+        </dd>
+      </div>
+      {featured && (hint || actionLabel) ? (
+        <div className="mt-3 flex items-center justify-between gap-2 text-[12.5px]">
+          {hint ? (
+            <span className={cn("min-w-0 truncate", TONE.muted)}>{hint}</span>
+          ) : (
+            <span />
+          )}
+          {actionLabel ? (
+            <span
+              aria-hidden="true"
+              className={cn(
+                "shrink-0 font-medium",
+                positive && accent === "red"
+                  ? "text-[color:var(--wb-accent2,var(--signal-ink))]"
+                  : TONE.fg,
+              )}
+            >
+              {actionLabel}
             </span>
-          </>
-        )}
-      </dd>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -529,7 +611,7 @@ function TileLink({ tile }: { tile: Tile }) {
         {...tile.link}
         aria-describedby={detailId}
         className={cn(
-          "grid w-full min-w-0 grid-cols-[32px_minmax(0,1fr)] items-center gap-x-3 gap-y-0.5 rounded-[12px] border px-3.5 py-3 font-medium text-[13.5px] shadow-[var(--wb-inset,none)] transition-[transform,border-color,background-color] duration-150 motion-safe:hover:-translate-y-0.5 hover:border-[color:var(--wb-line2,var(--border))] hover:bg-[color:var(--wb-hover,var(--accent))]",
+          "grid w-full min-w-0 grid-cols-[40px_minmax(0,1fr)] items-center gap-x-3 gap-y-0.5 rounded-[16px] border px-3.5 py-3 font-medium text-[13.5px] shadow-[var(--wb-shadow-1,none)] transition-[transform,border-color,background-color,box-shadow] duration-150 motion-safe:hover:-translate-y-px hover:border-[color:var(--wb-line2,var(--border))] hover:bg-[color:var(--wb-hover,var(--accent))] hover:shadow-[var(--wb-shadow-2,none)]",
           TONE.card,
           TONE.line,
           TONE.fg,
@@ -539,7 +621,7 @@ function TileLink({ tile }: { tile: Tile }) {
         <span
           aria-hidden="true"
           className={cn(
-            "row-span-2 grid size-8 shrink-0 place-items-center rounded-[9px] border [&>svg]:size-[17px]",
+            "row-span-2 grid size-10 shrink-0 place-items-center rounded-[12px] border [&>svg]:size-[19px]",
             TONE.line,
           )}
           style={{
@@ -552,7 +634,7 @@ function TileLink({ tile }: { tile: Tile }) {
         <span className="truncate font-medium">{tile.label}</span>
         <span
           aria-hidden="true"
-          className={cn("truncate font-normal text-[11.5px]", TONE.muted)}
+          className={cn("truncate font-normal text-[12px]", TONE.muted)}
           id={detailId}
         >
           {tile.detail}
@@ -563,22 +645,99 @@ function TileLink({ tile }: { tile: Tile }) {
 }
 
 /**
- * 快捷应用坞：手机上双列、桌面宽屏自适应多列，摒弃旧版花哨彩色渐变块。
+ * 快捷应用坞：手机上双列、平板自适应、桌面固定 4 列排布（40px 圆角 12px 中性图标底）。
  */
 const tileGridClassName =
-  "m-0 grid list-none grid-cols-2 gap-2.5 p-0 md:grid-cols-[repeat(auto-fill,minmax(176px,1fr))]";
+  "m-0 grid list-none grid-cols-2 gap-3 p-0 md:grid-cols-[repeat(auto-fill,minmax(176px,1fr))] lg:grid-cols-4";
 
 /**
  * 页面的一列：`minmax(0,1fr)` 而不是默认的 `auto`，这一列就不会被里面不换行的长内容（今日动态里截断的
  * 长标题）撑得比屏幕还宽；左右留 13px（够宽时 26px）。
  */
 const pageClassName =
-  "grid grid-cols-[minmax(0,1fr)] gap-[18px] px-[13px] py-[22px] md:px-[26px]";
+  "mx-auto grid w-full max-w-[1280px] grid-cols-[minmax(0,1fr)] gap-5 px-[13px] py-6 md:px-[26px]";
 
 const sectionTitleClassName = cn(
-  "m-0 mb-2.5 font-semibold text-[13px] tracking-[.04em]",
+  "m-0 mb-2.5 font-semibold text-[12px] tracking-[.04em]",
   TONE.muted,
 );
+
+type HeroMoodId = "happy" | "cool" | "sweet";
+
+const HERO_MOODS: Record<
+  HeroMoodId,
+  {
+    id: HeroMoodId;
+    label: string;
+    role: string;
+    status: string;
+    video: string;
+    poster: string;
+  }
+> = {
+  happy: {
+    id: "happy",
+    label: "小管家",
+    role: "晨间活力",
+    status: "随时待命 · 准备就绪",
+    video: happyIdleVideo,
+    poster: happyPoster,
+  },
+  cool: {
+    id: "cool",
+    label: "研发熊",
+    role: "午后专注",
+    status: "高效推进 · 全速运转",
+    video: coolIdleVideo,
+    poster: coolPoster,
+  },
+  sweet: {
+    id: "sweet",
+    label: "贴心熊",
+    role: "晚间值守",
+    status: "底线护航 · 安稳收尾",
+    video: sweetIdleVideo,
+    poster: sweetPoster,
+  },
+};
+
+function defaultMoodForHour(hour: number): HeroMoodId {
+  if (hour >= 5 && hour < 12) return "happy";
+  if (hour >= 12 && hour < 18) return "cool";
+  return "sweet";
+}
+
+function presenceToMotion(
+  status: PresenceStatus | undefined,
+): AvatarMotionState {
+  if (status === "working") return "working";
+  return "idle";
+}
+
+function presenceText(status: PresenceStatus | undefined): {
+  label: string;
+  toneClass: string;
+} {
+  if (status === "working") {
+    return {
+      label: "工作中",
+      toneClass: "text-[color:var(--wb-gold,var(--foreground))]",
+    };
+  }
+  if (status === "paused") {
+    return {
+      label: "已暂停",
+      toneClass: TONE.muted,
+    };
+  }
+  if (status === "offline") {
+    return { label: "离线", toneClass: TONE.muted };
+  }
+  return {
+    label: "待机",
+    toneClass: "text-[color:var(--wb-green-fg,var(--success))]",
+  };
+}
 
 /**
  * 三张管理磁贴给不给：与设置里团队版管理员的节同一个判断（`useSettingsAudience`）。用户和版本都读完之前不画，
@@ -589,8 +748,9 @@ function useShowsTeamAdminTiles(): boolean {
 }
 
 /**
- * 工作台首页（`/workbench`，设计稿工作台那一屏）：按本地时间问好；今日六个数，前三格是等你处理、可验收、
- * 正在运行（spec §5.7.4、A10，点开列出是哪几件、每件直达那张卡），后面是在岗员工、今日完成、今晚定时任务；今日动态（今天做完的任务，按时间倒序，最多 10 条）；应用格子（个人版没有能力、团队 Bot），
+ * 工作台首页（`/workbench`，设计稿工作台那一屏）：按本地时间问好；今日六个数（2 大 + 4 小），前三格是等你处理、可验收、
+ * 正在运行（spec §5.7.4、A10，点开列出是哪几件、每件直达那张卡），后面是在岗员工、今日完成、今晚定时任务；在岗员工动态条；
+ * 今日动态时间线（今天做完的任务，按时间倒序，最多 10 条）；4 列应用格子（个人版没有能力、团队 Bot），
  * 团队版管理员在格子最后多三张管理磁贴。
  * 「整理今日日报」先不做（规格「不做」）。
  *
@@ -601,6 +761,8 @@ function useShowsTeamAdminTiles(): boolean {
  */
 export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
   const now = useNow(fixedNow);
+  const prefersReducedMotion = Boolean(useReducedMotion());
+  const cards = useEmployeeCard();
   const showToggle = useSidebarToggleVisible();
   const user = useQuery(currentUserQueryOptions()).data;
   const agents = useQuery(agentListQueryOptions());
@@ -612,6 +774,10 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
   const automations = useQuery(automationListQueryOptions());
   const teamAdminTiles = useShowsTeamAdminTiles();
   const edition = useNavigationEdition();
+
+  const [selectedMood, setSelectedMood] = useState<HeroMoodId | null>(null);
+  const heroMood =
+    HERO_MOODS[selectedMood ?? defaultMoodForHour(now.getHours())];
 
   const names = new Map(
     (agents.data ?? []).map((agent) => [agent.id, agent.name]),
@@ -636,11 +802,11 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
     now,
   });
   /** 本人的员工：「在岗员工」数的是他们，「今日完成」和今日动态也只算他们做完的。 */
-  const employees = agents.data
-    ? employeeGroups(listedEmployees(agents.data)).summoned.map(
-        (agent) => agent.id,
-      )
+  const summonedAgents = agents.data
+    ? employeeGroups(listedEmployees(agents.data)).summoned
     : [];
+  const employees = summonedAgents.map((agent) => agent.id);
+  const presenceMap = usePresence(employees);
   // 先知道本人有哪些员工，再按他们读今天做完的卡。
   const tasks = useQuery({
     ...workbenchTasksQueryOptions(employees),
@@ -719,6 +885,13 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
     ...(teamAdminTiles ? ADMIN_TILES : []),
   ];
 
+  const waitingVal = readingFrom(headline.waiting, [
+    inbox,
+    attention,
+    botTasks,
+  ]);
+  const toAcceptVal = readingFrom(headline.toAccept, [tasks, agents]);
+
   return (
     <div
       className={cn("flex h-full min-h-0 flex-col", TONE.fg)}
@@ -727,68 +900,154 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
       {showToggle ? <SidebarToggleBar /> : null}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className={pageClassName}>
+          {/* HERO: 左侧大问候与今日摘要，右侧「头像动画形象卡」（按时段切换 happy / cool / sweet） */}
           <header
             className={cn(
-              "relative flex items-center justify-between gap-4 overflow-hidden rounded-[16px] border border-[color:var(--wb-gold-line,var(--border))] px-5 py-4 shadow-[var(--wb-inset,none)]",
+              "relative grid grid-cols-1 items-center gap-5 overflow-hidden rounded-[20px] border px-6 py-5 shadow-[var(--wb-shadow-2,none)] md:grid-cols-12",
               TONE.card,
+              TONE.line2,
             )}
+            style={{
+              minHeight: 184,
+              backgroundImage:
+                "radial-gradient(ellipse 52% 90% at 88% 45%, var(--wb-gold-soft, transparent), transparent 72%)",
+            }}
           >
-            <CloudFiligree className="pointer-events-none absolute right-0 bottom-0 w-[340px]" />
-            <div className="relative z-[1] min-w-0 space-y-1">
-              <p className="m-0 inline-flex items-center rounded-full bg-[color:var(--wb-gold-soft,var(--muted))] px-2 py-0.5 font-medium text-[11px] text-[color:var(--wb-gold,var(--muted-foreground))]">
+            <CloudFiligree className="pointer-events-none absolute right-2 bottom-0 w-[340px]" />
+            <div className="relative z-[1] min-w-0 space-y-2 md:col-span-7">
+              <p className="m-0 inline-flex items-center gap-1.5 rounded-full border border-[color:var(--wb-line2,var(--border))] bg-[color:var(--wb-card2,var(--muted))] px-2.5 py-0.5 font-medium text-[11px] text-[color:var(--wb-fg2,var(--muted-foreground))]">
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 rounded-full bg-[color:var(--wb-green,var(--success))]"
+                />
                 工作台 · 今日概览
               </p>
-              <h1 className="m-0 font-semibold text-[22px] tracking-[-0.02em] [overflow-wrap:anywhere]">
+              <h1 className="m-0 font-semibold text-[28px] leading-tight tracking-[-0.02em] [overflow-wrap:anywhere]">
                 {name ? `${hello}，${name}` : hello}
               </h1>
-              <p className={cn("m-0 text-[12.5px]", TONE.muted)}>
+              <p className={cn("m-0 text-[14px] leading-relaxed", TONE.muted)}>
                 查看员工在岗动态、待处理审批与可验收交付物。
               </p>
             </div>
-            <div
-              aria-hidden="true"
-              className="relative z-[1] hidden h-[96px] w-[76px] shrink-0 overflow-hidden rounded-[12px] border border-[color:var(--wb-gold-line,var(--border))] bg-[#f7efe4] shadow-[0_6px_18px_var(--wb-gold-glow,transparent)] sm:block"
-            >
-              <img
-                alt=""
-                className="size-full object-cover object-top select-none"
-                decoding="async"
-                draggable={false}
-                src={IP_HERO_IMAGES.street}
-              />
+
+            {/* 曜石动画头像形象卡（v6 确认稿：循环头像视频 + 状态环 + 3 态一键切换） */}
+            <div className="relative z-[1] hidden justify-end sm:flex md:col-span-5">
+              <div
+                className={cn(
+                  "flex w-full max-w-[276px] flex-col items-center rounded-[18px] border px-4 py-3.5 text-center shadow-[var(--wb-shadow-1,none)]",
+                  TONE.line2,
+                )}
+                style={{
+                  background:
+                    "linear-gradient(160deg, var(--wb-card2, var(--muted)), var(--wb-card, var(--card)))",
+                }}
+              >
+                <div className="relative mb-2 size-[88px] rounded-full p-[2.5px] ring-1 ring-[color:var(--wb-gold-line,var(--border))]">
+                  <div className="size-full overflow-hidden rounded-full bg-[color:var(--wb-frame,var(--background))]">
+                    {prefersReducedMotion ? (
+                      <img
+                        alt={heroMood.label}
+                        className="size-full object-cover select-none"
+                        decoding="async"
+                        draggable={false}
+                        src={heroMood.poster}
+                      />
+                    ) : (
+                      <video
+                        autoPlay
+                        className="size-full object-cover select-none"
+                        data-hero-avatar-video=""
+                        draggable={false}
+                        key={heroMood.id}
+                        loop
+                        muted
+                        playsInline
+                        poster={heroMood.poster}
+                        src={heroMood.video}
+                      />
+                    )}
+                  </div>
+                </div>
+                <div className="font-semibold text-[14px] tracking-tight">
+                  {heroMood.label}
+                  <span
+                    className={cn("ml-1 font-normal text-[11.5px]", TONE.muted)}
+                  >
+                    · {heroMood.role}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-[color:var(--wb-green-fg,var(--success))]">
+                  ● {heroMood.status}
+                </div>
+                <div className="mt-2.5 flex items-center gap-1 rounded-full border border-[color:var(--wb-line,var(--border))] bg-[color:var(--wb-frame,var(--background))] p-0.5">
+                  {(["happy", "cool", "sweet"] as const).map((moodId) => {
+                    const active = heroMood.id === moodId;
+                    return (
+                      <button
+                        aria-pressed={active}
+                        className={cn(
+                          "cursor-pointer rounded-full px-2.5 py-0.5 font-medium text-[11px] transition-colors",
+                          active
+                            ? "bg-[color:var(--wb-fg,var(--primary))] text-[color:var(--wb-frame,var(--primary-foreground))]"
+                            : cn(
+                                TONE.muted,
+                                "hover:text-[color:var(--wb-fg,var(--foreground))]",
+                              ),
+                        )}
+                        key={moodId}
+                        onClick={() => setSelectedMood(moodId)}
+                        type="button"
+                      >
+                        {HERO_MOODS[moodId].label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </header>
 
+          {/* 统计卡：手机 3 列 2 行；桌面 2 大（等你处理 / 可验收）+ 4 小（正在运行 / 在岗员工 / 今日完成 / 今晚定时任务） */}
           <section aria-label="今日数据">
-            <dl className="m-0 grid grid-cols-3 gap-2.5 md:gap-3">
+            <dl className="m-0 grid grid-cols-3 gap-3 md:grid-cols-12">
               <Stat
+                accent="red"
+                actionLabel="去处理 →"
+                className="col-span-1 md:col-span-6"
+                featured
+                hint="含员工提问、受阻任务与敏感审批"
                 label={HEADLINES.waiting.label}
                 toggle={toggleOf("waiting")}
-                value={readingFrom(headline.waiting, [
-                  inbox,
-                  attention,
-                  botTasks,
-                ])}
+                value={waitingVal}
               />
               <Stat
+                accent="gold"
+                actionLabel="去验收 →"
+                className="col-span-1 md:col-span-6"
+                featured
+                hint="员工已提交交付物，点开核验"
                 label={HEADLINES.toAccept.label}
                 toggle={toggleOf("toAccept")}
-                value={readingFrom(headline.toAccept, [tasks, agents])}
+                value={toAcceptVal}
               />
               <Stat
+                className="col-span-1 md:col-span-3"
                 label={HEADLINES.running.label}
                 toggle={toggleOf("running")}
                 value={readingFrom(headline.running, [tasks, agents])}
               />
               <Stat
+                className="col-span-1 md:col-span-3"
                 label="在岗员工"
                 value={reading(agents, () => counts.onDuty)}
               />
               <Stat
+                className="col-span-1 md:col-span-3"
                 label="今日完成"
                 value={readingOf([tasks, agents], () => counts.doneToday)}
               />
               <Stat
+                className="col-span-1 md:col-span-3"
                 label="今晚定时任务"
                 value={readingOf(
                   [overview, automationsReading],
@@ -801,19 +1060,110 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
             ) : null}
           </section>
 
+          {/* 在岗员工横向动态条：常播动态头像（按实时状态切换 idle / working / waiting_for_subagents） */}
+          {summonedAgents.length > 0 ? (
+            <section aria-labelledby="workbench-onduty-title">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <h2
+                  className={cn(sectionTitleClassName, "mb-0")}
+                  id="workbench-onduty-title"
+                >
+                  在岗员工动态
+                </h2>
+                <Link
+                  className={cn(
+                    "font-medium text-[12px] transition-colors hover:underline",
+                    TONE.muted,
+                    TONE.focus,
+                  )}
+                  to="/contacts"
+                >
+                  查看全部 →
+                </Link>
+              </div>
+              <ul className="m-0 flex list-none gap-3 overflow-x-auto p-0 pb-1">
+                {summonedAgents.slice(0, 8).map((agent) => {
+                  const status = knownPresence(
+                    presenceMap.get(agent.id),
+                  )?.status;
+                  const meta = presenceText(status);
+                  const motion = presenceToMotion(status);
+                  const content = (
+                    <>
+                      <ChannelAvatar
+                        motion={motion}
+                        motionPolicy="always"
+                        participantIds={[agent.id]}
+                        size={42}
+                        typing={status === "working"}
+                      />
+                      <span className="flex min-w-0 flex-1 flex-col text-left">
+                        <span className="truncate font-semibold text-[13.5px]">
+                          {agent.name}
+                        </span>
+                        <span
+                          className={cn(
+                            "mt-0.5 truncate font-medium text-[11.5px]",
+                            meta.toneClass,
+                          )}
+                        >
+                          ● {meta.label}
+                        </span>
+                      </span>
+                    </>
+                  );
+                  return (
+                    <li className="shrink-0" key={agent.id}>
+                      {cards ? (
+                        <button
+                          className={cn(
+                            "flex w-[184px] cursor-pointer items-center gap-3 rounded-[16px] border px-3.5 py-2.5 shadow-[var(--wb-shadow-1,none)] transition-[transform,border-color,box-shadow] duration-150 motion-safe:hover:-translate-y-px hover:border-[color:var(--wb-line2,var(--border))] hover:shadow-[var(--wb-shadow-2,none)]",
+                            TONE.card,
+                            TONE.line,
+                            TONE.fg,
+                            TONE.focus,
+                          )}
+                          onClick={() => cards.openEmployeeCard(agent.id)}
+                          type="button"
+                        >
+                          {content}
+                        </button>
+                      ) : (
+                        <Link
+                          className={cn(
+                            "flex w-[184px] items-center gap-3 rounded-[16px] border px-3.5 py-2.5 shadow-[var(--wb-shadow-1,none)] transition-[transform,border-color,box-shadow] duration-150 motion-safe:hover:-translate-y-px hover:border-[color:var(--wb-line2,var(--border))] hover:shadow-[var(--wb-shadow-2,none)]",
+                            TONE.card,
+                            TONE.line,
+                            TONE.fg,
+                            TONE.focus,
+                          )}
+                          params={{ agentId: agent.id }}
+                          to="/bots/$agentId/setup"
+                        >
+                          {content}
+                        </Link>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ) : null}
+
+          {/* 今日动态：2px 竖线时间线 + 空状态宝小熊插画 */}
           <section aria-labelledby="workbench-feed-title">
             <h2 className={sectionTitleClassName} id="workbench-feed-title">
               今日动态
             </h2>
             <div
               className={cn(
-                "rounded-[14px] border px-3.5 py-1.5",
+                "rounded-[16px] border px-4 py-3 shadow-[var(--wb-shadow-1,none)]",
                 TONE.card,
                 TONE.line,
               )}
             >
               {feed.length > 0 ? (
-                <ol className="m-0 list-none p-0">
+                <ol className="relative m-0 ml-2.5 list-none space-y-2.5 border-[color:var(--wb-line2,var(--border))] border-l-2 p-0 pl-4">
                   {feed.map((task) => {
                     const who = task.executorAgentId
                       ? names.get(task.executorAgentId)
@@ -821,12 +1171,15 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
                     return (
                       <li
                         className={cn(
-                          "flex items-center gap-2.5 border-t py-2.5 text-[13px] first:border-t-0",
-                          TONE.line,
+                          "relative flex items-center gap-2.5 py-1 text-[13px]",
                           TONE.fg2,
                         )}
                         key={task.id}
                       >
+                        <span
+                          aria-hidden="true"
+                          className="absolute -left-[22px] size-2.5 rounded-full border-2 border-[color:var(--wb-card,var(--card))] bg-[color:var(--wb-gold,var(--foreground))]"
+                        />
                         <span aria-hidden="true" className="shrink-0">
                           {task.executorAgentId ? (
                             <ChannelAvatar
@@ -845,7 +1198,10 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
                             : `「${task.title}」已完成`}
                         </span>
                         <time
-                          className={cn("shrink-0 text-[11.5px]", TONE.muted)}
+                          className={cn(
+                            "shrink-0 font-mono text-[11.5px] tabular-nums",
+                            TONE.muted,
+                          )}
                           dateTime={task.updatedAt}
                         >
                           {clockOf(task.updatedAt)}
@@ -855,14 +1211,24 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
                   })}
                 </ol>
               ) : (
-                <p className={cn("m-0 py-2.5 text-[13px]", TONE.muted)}>
-                  {feedReady
-                    ? "今天还没有做完的任务。"
-                    : (tasks.isError && !tasks.data) ||
-                        (agents.isError && !agents.data)
-                      ? "读不到今天的任务。"
-                      : "正在读取今天的任务…"}
-                </p>
+                <div className="flex items-center gap-3.5 py-2">
+                  <img
+                    alt=""
+                    aria-hidden="true"
+                    className="size-12 shrink-0 object-contain select-none"
+                    decoding="async"
+                    draggable={false}
+                    src={IP_HERO_IMAGES.casual}
+                  />
+                  <p className={cn("m-0 text-[13px]", TONE.muted)}>
+                    {feedReady
+                      ? "今天还没有做完的任务。"
+                      : (tasks.isError && !tasks.data) ||
+                          (agents.isError && !agents.data)
+                        ? "读不到今天的任务。"
+                        : "正在读取今天的任务…"}
+                  </p>
+                </div>
               )}
             </div>
           </section>

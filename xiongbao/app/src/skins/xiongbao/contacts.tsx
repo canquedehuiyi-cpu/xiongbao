@@ -80,7 +80,7 @@ export function departmentGroups(
 }
 
 const cardClassName = cn(
-  "grid h-full w-full cursor-pointer gap-2.5 rounded-[14px] border p-3.5 text-left transition-[transform,border-color] duration-150 motion-safe:hover:-translate-y-0.5 hover:border-[color:var(--wb-line2,var(--border))]",
+  "flex h-full w-full cursor-pointer flex-col overflow-hidden rounded-[16px] border text-left shadow-[var(--wb-shadow-1,none)] transition-[transform,border-color,box-shadow] duration-150 motion-safe:hover:-translate-y-0.5 hover:border-[color:var(--wb-line2,var(--border))] hover:shadow-[var(--wb-shadow-2,none)]",
   TONE.card,
   TONE.line,
   TONE.fg,
@@ -100,6 +100,7 @@ function EmployeeTile({
   device?: RegisteredDevice;
   onOpen: (agentId: string) => void;
 }) {
+  const [hovered, setHovered] = useState(false);
   const known = knownPresence(presence);
   const doing = presenceDoing(known);
   const external = agent.external;
@@ -108,6 +109,16 @@ function EmployeeTile({
     external && agent.title === externalMark(external, device)
       ? ""
       : agent.title;
+  const statusLabel =
+    known?.status === "working"
+      ? "工作中"
+      : known?.status === "paused"
+        ? "已暂停"
+        : known?.status === "offline"
+          ? "离线"
+          : known?.status === "resting"
+            ? "待机"
+            : null;
   return (
     <li className="flex">
       <button
@@ -115,38 +126,90 @@ function EmployeeTile({
         className={cardClassName}
         data-employee={agent.id}
         onClick={() => onOpen(agent.id)}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
         type="button"
       >
-        <span className="flex min-w-0 items-center gap-2.5">
+        {/* 上半部分 160px 动态形象展示台，悬停播放 working 动画 */}
+        <span
+          className={cn(
+            "relative flex h-[156px] w-full items-center justify-center border-b",
+            TONE.line,
+          )}
+          style={{
+            background:
+              "radial-gradient(circle at 50% 45%, var(--wb-gold-soft, transparent), transparent 72%), var(--wb-card2, var(--muted))",
+          }}
+        >
           <span className="relative shrink-0">
-            <span aria-hidden="true">
-              <ChannelAvatar participantIds={[agent.id]} size={42} />
+            <span
+              aria-hidden="true"
+              className="block rounded-full ring-2 ring-[color:var(--wb-line2,var(--border))] shadow-[0_10px_28px_rgba(0,0,0,0.28)]"
+            >
+              <ChannelAvatar
+                hovered={hovered}
+                motion="working"
+                motionPolicy="hover"
+                participantIds={[agent.id]}
+                size={84}
+              />
             </span>
             <StatusDot
-              className="border-[color:var(--wb-card,var(--card))]"
+              className="right-0.5 bottom-0.5 size-3.5 border-[color:var(--wb-card,var(--card))]"
               overlay
               status={known?.status}
             />
           </span>
-          <span className="flex min-w-0 flex-col">
-            <span className="truncate font-semibold text-[14px]">
+          {statusLabel ? (
+            <span
+              className={cn(
+                "absolute top-2.5 right-2.5 rounded-full border px-2 py-0.5 font-medium text-[11px]",
+                TONE.card,
+                TONE.line,
+                known?.status === "working"
+                  ? "text-[color:var(--wb-gold,var(--foreground))]"
+                  : known?.status === "resting"
+                    ? "text-[color:var(--wb-green-fg,var(--success))]"
+                    : TONE.muted,
+              )}
+            >
+              {statusLabel}
+            </span>
+          ) : null}
+        </span>
+
+        {/* 下半部分：姓名、职务/部门、此刻状态与对话入口提示 */}
+        <span className="flex flex-1 flex-col gap-1.5 p-3.5">
+          <span className="flex min-w-0 items-baseline justify-between gap-2">
+            <span className="truncate font-semibold text-[15px]">
               {agent.name}
             </span>
-            {title ? (
-              <span className={cn("mt-0.5 truncate text-[12px]", TONE.muted)}>
-                {title}
-              </span>
-            ) : null}
-            {external ? (
-              <ExternalMark
-                className="mt-1"
-                device={device}
-                external={external}
-              />
-            ) : null}
+          </span>
+          {title ? (
+            <span className={cn("truncate text-[12px]", TONE.muted)}>
+              {title}
+            </span>
+          ) : null}
+          {external ? (
+            <ExternalMark
+              className="mt-0.5"
+              device={device}
+              external={external}
+            />
+          ) : null}
+          {doing ? <NowDoing className="mt-1" doing={doing} /> : null}
+          <span
+            aria-hidden="true"
+            className={cn(
+              "mt-auto flex h-8 w-full items-center justify-center rounded-[10px] border font-medium text-[12.5px] transition-colors",
+              TONE.card2,
+              TONE.line,
+              TONE.fg,
+            )}
+          >
+            查看名片与对话
           </span>
         </span>
-        {doing ? <NowDoing doing={doing} /> : null}
       </button>
     </li>
   );
@@ -171,51 +234,52 @@ function RecruitTile({ pending }: { pending: readonly AgentProfile[] }) {
       <Link
         className={cn(
           cardClassName,
-          "relative overflow-hidden border-[color:var(--wb-market-line,var(--border))] bg-[image:var(--wb-market-glow,none)]",
+          "relative border-[color:var(--wb-market-line,var(--border))] bg-[image:var(--wb-market-glow,none)]",
         )}
         to="/bots"
       >
-        <CloudFiligree className="pointer-events-none absolute right-0 top-0 w-[180px]" />
-        <span className="relative z-[1] flex min-w-0 items-center gap-2.5">
-          <span
+        <CloudFiligree className="pointer-events-none absolute top-0 right-0 w-[190px]" />
+        <span
+          className={cn(
+            "relative z-[1] flex h-[156px] w-full items-center justify-center border-b",
+            TONE.line,
+          )}
+        >
+          <img
+            alt=""
             aria-hidden="true"
-            className="grid size-[42px] shrink-0 overflow-hidden rounded-[30%] border border-[color:var(--wb-market-line,var(--border))] bg-[#f7efe4] shadow-[0_4px_12px_var(--wb-gold-glow,transparent)]"
-          >
-            <img
-              alt=""
-              className="size-full object-cover object-top select-none"
-              decoding="async"
-              draggable={false}
-              src={IP_HERO_IMAGES.lion}
-            />
-          </span>
-          <span className="flex min-w-0 flex-col">
-            <span className="truncate font-semibold text-[14px]">
-              招一位新同事
-            </span>
-            <span className={cn("mt-0.5 text-[12px] leading-snug", TONE.muted)}>
-              人才市场 · 从我的电脑招
-            </span>
-          </span>
+            className="h-[132px] w-auto object-contain select-none drop-shadow-[0_12px_20px_rgba(0,0,0,0.45)]"
+            decoding="async"
+            draggable={false}
+            src={IP_HERO_IMAGES.lion}
+          />
         </span>
-        {sample ? (
-          <span
-            className={cn(
-              "relative z-[1] truncate rounded-[8px] px-2 py-1.5 text-[12px]",
-              TONE.card2,
-              TONE.fg2,
-            )}
-          >
-            {names.length > 3 ? `${sample}…` : sample}
+        <span className="relative z-[1] flex flex-1 flex-col gap-1.5 p-3.5">
+          <span className="truncate font-semibold text-[15px]">
+            招一位新同事
           </span>
-        ) : null}
+          <span className={cn("text-[12px] leading-snug", TONE.muted)}>
+            人才市场 · 从我的电脑招
+          </span>
+          {sample ? (
+            <span
+              className={cn(
+                "mt-auto truncate rounded-[8px] px-2 py-1.5 text-[12px]",
+                TONE.card2,
+                TONE.fg2,
+              )}
+            >
+              {names.length > 3 ? `${sample}…` : sample}
+            </span>
+          ) : null}
+        </span>
       </Link>
     </li>
   );
 }
 
 const gridClassName =
-  "m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-3 p-0";
+  "m-0 grid list-none grid-cols-1 gap-3.5 p-0 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4";
 
 /** 组织架构本身：标题，然后一组一个部门，每位员工一张卡，点开是员工名片。 */
 function OrgChart({ onOpen }: { onOpen: (agentId: string) => void }) {

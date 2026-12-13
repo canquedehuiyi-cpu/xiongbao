@@ -502,6 +502,7 @@ const MessageRow = memo(function MessageRow({
   /** 这位员工有事等你确认（只对一对一会话）。 */
   waitsOnMe: boolean;
 }) {
+  const [hovered, setHovered] = useState(false);
   const unread = useParams({
     strict: false,
     select: (params) =>
@@ -533,7 +534,9 @@ const MessageRow = memo(function MessageRow({
     >
       <Link
         activeProps={{}}
-        className="flex w-full min-w-0 items-center gap-2.5 rounded-[11px] border border-transparent px-2.5 py-2.5 text-(--wb-fg) outline-none transition-colors [contain-intrinsic-size:auto_60px] [content-visibility:auto] hover:bg-(--wb-hover) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:border-(--wb-line2) aria-[current=page]:bg-(--wb-card) aria-[current=page]:shadow-(--wb-row-shadow)"
+        className="flex min-h-[64px] w-full min-w-0 items-center gap-3 rounded-[12px] border border-transparent px-2.5 py-2.5 text-(--wb-fg) outline-none transition-colors duration-150 [contain-intrinsic-size:auto_64px] [content-visibility:auto] hover:bg-(--wb-hover) focus-visible:outline-2 focus-visible:outline-(--wb-accent) aria-[current=page]:border-(--wb-line2) aria-[current=page]:bg-(--wb-card) aria-[current=page]:shadow-(--wb-shadow-1)"
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
         params={{ channelId: channel.id }}
         to={group ? "/group/$channelId" : "/channel/$channelId"}
       >
@@ -542,6 +545,9 @@ const MessageRow = memo(function MessageRow({
         ) : (
           <span className="relative shrink-0">
             <ChannelAvatar
+              hovered={hovered}
+              motion="idle"
+              motionPolicy="hover"
               participantIds={channel.agentIds}
               size={40}
               typing={busy}
