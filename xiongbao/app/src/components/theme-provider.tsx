@@ -1,6 +1,7 @@
 import {
   createContext,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
   useState,
@@ -9,6 +10,7 @@ import { readStored } from "@/lib/storage-migrate";
 import {
   applyDarkTheme,
   parseStoredDarkTheme,
+  rememberDarkTheme,
   THEME_STORAGE_KEY,
 } from "@/lib/theme";
 
@@ -20,13 +22,24 @@ type ThemeContextValue = {
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [dark, setDark] = useState(() =>
+  const [dark, setDarkState] = useState(() =>
     parseStoredDarkTheme(readStored(THEME_STORAGE_KEY)),
   );
 
+  // Only a person's own flip is stored; the default stays unstored so a later default can change it.
+  const setDark = useCallback((next: boolean) => {
+    try {
+      rememberDarkTheme(next, (key, value) =>
+        window.localStorage.setItem(key, value),
+      );
+    } catch {
+      // localStorage throws in some privacy modes; the theme still applies for this visit.
+    }
+    setDarkState(next);
+  }, []);
+
   useEffect(() => {
     applyDarkTheme(dark, {
-      setStoredValue: (key, value) => window.localStorage.setItem(key, value),
       toggleRootClass: (name, force) =>
         document.documentElement.classList.toggle(name, force),
       setRootColorScheme: (scheme) => {

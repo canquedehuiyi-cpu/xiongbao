@@ -187,6 +187,10 @@ describe("CommandPalette", () => {
   test("在命令面板中可切换深色与浅色主题", async () => {
     const { view } = mountPalette();
     await view.findByText("首页");
+    // 没选过主题时默认深色，切换一次变成浅色。
+    await waitFor(() => {
+      expect(document.documentElement.classList.contains("dark")).toBe(true);
+    });
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const input = await view.findByLabelText("搜索命令、页面、会话或员工");
@@ -194,7 +198,7 @@ describe("CommandPalette", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() => {
-      expect(document.documentElement.classList.contains("dark")).toBe(true);
+      expect(document.documentElement.classList.contains("dark")).toBe(false);
     });
   });
   test("输入法还在拼字时的回车是选字，不执行命令", async () => {

@@ -13,7 +13,8 @@
       try {
         // Same fallback as `readMigrated` (lib/storage-migrate.ts), duplicated because nothing can be imported here.
         const read = (key) => window.localStorage.getItem(key);
-        const dark = read("xiongbao-theme") === "dark";
+        // Dark unless the person chose light (lib/theme.ts: THEME_STORAGE_KEY, parseStoredDarkTheme).
+        const dark = read("xiongbao-theme-choice") !== "light";
         document.documentElement.classList.toggle("dark", dark);
         document.documentElement.style.colorScheme = dark ? "dark" : "light";
         const skin = read("xiongbao-skin");

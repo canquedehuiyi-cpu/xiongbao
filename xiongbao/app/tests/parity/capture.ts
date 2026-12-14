@@ -274,7 +274,7 @@ export async function newContext(
         window.localStorage.setItem(key, value);
       } catch {}
     },
-    ["xiongbao-theme", theme] as const,
+    ["xiongbao-theme-choice", theme] as const,
   );
   await context.addInitScript((css: string) => {
     const inject = () => {

@@ -193,7 +193,17 @@ test("unknown APIs keep 404 and frontend deep links receive the SPA", async () =
   }
   const response = await request("/tasks", tenantA);
   expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-cache");
   expect(await response.text()).toBe(html);
+});
+
+test("the app's HTML is revalidated on every load, so an upgrade is never hidden by a cache", async () => {
+  for (const path of ["/", "/index.html"]) {
+    const response = await request(path, tenantA);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-cache");
+    expect(await response.text()).toBe(html);
+  }
 });
 
 afterAll(async () => {
