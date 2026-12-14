@@ -2853,9 +2853,20 @@ export function createApp(
     const isApiPath = (path: string) =>
       path === "/api" || path.startsWith("/api/");
     const staticFiles = serveStatic({ root });
-    app.use("/*", (context, next) =>
-      isApiPath(context.req.path) ? next() : staticFiles(context, next),
-    );
+    /*
+     * The app's HTML must be revalidated on every load. Its scripts and styles carry a content hash
+     * in their names, but `index.html` keeps its name across releases, so a cached copy (in the
+     * desktop client's webview, a browser, or a CDN in front of the server) keeps loading the old
+     * release's bundle after an upgrade. `no-cache` still allows a cached copy, only after checking.
+     */
+    app.use("/*", async (context, next) => {
+      if (isApiPath(context.req.path)) return next();
+      const served = await staticFiles(context, next);
+      if (served?.headers.get("content-type")?.startsWith("text/html")) {
+        served.headers.set("cache-control", HTML_CACHE_CONTROL);
+      }
+      return served;
+    });
     /*
      * A single-page app owns its routing, so a path with no file behind it is not missing: it is a
      * route the browser resolves once index.html has loaded. Without this, every deep link and every
@@ -2873,13 +2884,19 @@ export function createApp(
       const index = Bun.file(`${root}/index.html`);
       if (!(await index.exists())) return context.notFound();
       return new Response(index, {
-        headers: { "content-type": "text/html; charset=utf-8" },
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": HTML_CACHE_CONTROL,
+        },
       });
     });
   }
 
   return app;
 }
+
+/** See the static mount in `createApp`: the app's HTML is always revalidated. */
+const HTML_CACHE_CONTROL = "no-cache";
 
 function credentialInput(
   value: unknown,
