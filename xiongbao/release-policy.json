@@ -1,6 +1,6 @@
 {
   "$schema": "./shared/release-policy.schema.json",
-  "version": "v0.2.23",
+  "version": "v0.2.24",
   "compatibility": {
     "launcherApi": 1,
     "configSchema": 1,
@@ -13,7 +13,7 @@
     "intelligenceCapabilities": []
   },
   "upgrade": {
-    "fromVersions": ["v0.2.22"],
+    "fromVersions": ["v0.2.23"],
     "requiresDowntime": true,
     "recovery": "restart-previous"
   }

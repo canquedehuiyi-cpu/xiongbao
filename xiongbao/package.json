@@ -1,6 +1,6 @@
 {
   "name": "xiongbao",
-  "version": "0.2.23",
+  "version": "0.2.24",
   "license": "MIT",
   "private": true,
   "packageManager": "bun@1.4.4",
