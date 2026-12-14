@@ -10,7 +10,7 @@ import { compile } from "tailwindcss";
  *
  * 打包与样式管线与 transcript-rail-clearance.test.tsx 完全一致：Bun.build 打包旁边的 fixture，
  * Tailwind 按页面上真实出现的类编译应用自己的 styles.css。深色不是手挂 class：页面加载前把
- * `xiongbao-theme` 置成 dark，fixture 里的 ThemeProvider 走产品逻辑上深色。
+ * `xiongbao-theme-choice` 置成 dark，fixture 里的 ThemeProvider 走产品逻辑上深色。
  *
  *   XIONGBAO_APP_BROWSER=1 XIONGBAO_APP_SHOTS=<dir> bun test app/tests/wp32-status-shots.test.tsx
  *
@@ -129,7 +129,7 @@ async function open(hash: string, wait: string): Promise<Page> {
   page.on("pageerror", (error) => console.error(error));
   // 深色走产品逻辑：ThemeProvider 挂载时读这个键。
   await page.addInitScript(() => {
-    window.localStorage.setItem("xiongbao-theme", "dark");
+    window.localStorage.setItem("xiongbao-theme-choice", "dark");
   });
   await page.route(`${ORIGIN}/**`, (route) => {
     const path = new URL(route.request().url()).pathname;

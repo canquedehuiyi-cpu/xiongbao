@@ -684,7 +684,7 @@ try {
       acceptDownloads: true,
     });
     await context.addInitScript(() => {
-      window.localStorage.setItem("xiongbao-theme", "dark");
+      window.localStorage.setItem("xiongbao-theme-choice", "dark");
     });
     await context.route(INTERCEPTED, (route) => fixedComputer(route));
     await context.tracing.start({ screenshots: true, snapshots: true });

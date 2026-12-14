@@ -11,7 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
  * 截图取证。画面按地址的 `#片段` 选：model／tool／answer／typing／observed。
  *
  * 都是真组件、真样式：转录是 `ChatTranscript` 本人，深色走 `ThemeProvider` 读 localStorage 的产品
- * 逻辑（测试在页面加载前把 `xiongbao-theme` 置成 dark），不是手挂 class。默认皮肤就是工作台
+ * 逻辑（测试在页面加载前把 `xiongbao-theme-choice` 置成 dark），不是手挂 class。默认皮肤就是工作台
  * （`DEFAULT_SKIN` = xiongbao），「<员工名> 正在输入」给 typist 就画。
  */
 

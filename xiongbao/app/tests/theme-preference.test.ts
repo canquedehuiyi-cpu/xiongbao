@@ -3,30 +3,48 @@ import { readFileSync } from "node:fs";
 import {
   applyDarkTheme,
   parseStoredDarkTheme,
+  rememberDarkTheme,
   THEME_STORAGE_KEY,
 } from "../src/lib/theme";
 
 describe("theme preference", () => {
-  test("only the stored dark value enables dark theme", () => {
+  test("dark is the default; only a stored light choice turns it off", () => {
     expect(parseStoredDarkTheme("dark")).toBe(true);
     expect(parseStoredDarkTheme("light")).toBe(false);
-    expect(parseStoredDarkTheme(null)).toBe(false);
+    expect(parseStoredDarkTheme(null)).toBe(true);
+    expect(parseStoredDarkTheme("anything else")).toBe(true);
   });
 
-  test("persists and applies the selected theme", () => {
-    const writes: Array<[string, string]> = [];
+  test("applying a theme stores nothing, so the default never turns into a choice", () => {
     const toggles: Array<[string, boolean]> = [];
     const schemes: Array<string> = [];
 
-    applyDarkTheme(true, {
-      setStoredValue: (key, value) => writes.push([key, value]),
+    applyDarkTheme(false, {
       toggleRootClass: (name, force) => toggles.push([name, force]),
       setRootColorScheme: (scheme) => schemes.push(scheme),
     });
 
-    expect(writes).toEqual([[THEME_STORAGE_KEY, "dark"]]);
-    expect(toggles).toEqual([["dark", true]]);
-    expect(schemes).toEqual(["dark"]);
+    expect(toggles).toEqual([["dark", false]]);
+    expect(schemes).toEqual(["light"]);
+  });
+
+  test("a person's own choice is remembered under the new key", () => {
+    const writes: Array<[string, string]> = [];
+    rememberDarkTheme(false, (key, value) => writes.push([key, value]));
+    rememberDarkTheme(true, (key, value) => writes.push([key, value]));
+    expect(THEME_STORAGE_KEY).toBe("xiongbao-theme-choice");
+    expect(writes).toEqual([
+      [THEME_STORAGE_KEY, "light"],
+      [THEME_STORAGE_KEY, "dark"],
+    ]);
+  });
+
+  test("the pre-paint script in index.html reads the same key with the same default", () => {
+    const html = readFileSync(
+      new URL("../index.html", import.meta.url),
+      "utf8",
+    );
+    expect(html).toContain(`read("${THEME_STORAGE_KEY}") !== "light"`);
   });
 });
 
