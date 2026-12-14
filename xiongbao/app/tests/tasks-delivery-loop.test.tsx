@@ -317,7 +317,11 @@ type Call = { method: string; path: string; body: unknown };
 /** 某个请求要服务器拒：`"POST /api/tasks/…/review"` → 状态码和回的话。 */
 type Refusals = Record<string, { status: number; body: unknown }>;
 
-function controlFetch(calls: Call[], refusals: Refusals = {}) {
+function controlFetch(
+  calls: Call[],
+  refusals: Refusals = {},
+  board: unknown[] = BOARD,
+) {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     const method = init?.method ?? "GET";
@@ -343,7 +347,7 @@ function controlFetch(calls: Call[], refusals: Refusals = {}) {
       if (one[2]) return json({ events: EVENTS[one[1] ?? ""] ?? [] });
       return json({ task: BOARD.find((entry) => entry.id === one[1]) });
     }
-    if (path.startsWith("/api/tasks")) return json({ tasks: BOARD });
+    if (path.startsWith("/api/tasks")) return json({ tasks: board });
     if (path === "/api/approvals")
       return json({
         enabled: true,
@@ -481,6 +485,69 @@ test("四列归类：在跟卡按阶段进四列，未接下的 needs_action 卡
   const gone = articleOf(board, "核对上月发票和报销单");
   expect(gone.textContent).toContain("员工 · ");
   expect(gone.textContent).not.toContain("agent-go");
+});
+
+test("已验收越攒越多也不拉长整页：只摆最近验收的 5 张，最新的在上面，「再看更早的 N 件」展开、再点收起", async () => {
+  // 23 张已验收（截图里的样子），第 i 张在 i 分钟前验收；服务器给的先后故意打乱。
+  const done = Array.from({ length: 23 }, (_, index) =>
+    card(
+      `d0000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      `交付物 ${index}`,
+      { status: "done", stage: "reviewed", updatedAt: ago(index + 1) },
+    ),
+  );
+  const shuffled = [
+    ...done.filter((_, index) => index % 2 === 1),
+    ...done.filter((_, index) => index % 2 === 0),
+  ];
+  controlFetch([], {}, [PENDING, ...shuffled, CANCELLED]);
+  const { view } = draw("/tasks");
+  const board = await view.findByRole("region", { name: "三步收货" });
+  const reviewed = lane(board, "已验收");
+
+  // 列头照旧写全数，列里只摆最近的 5 张，最近验收的在最上面。
+  expect(reviewed.querySelector("small")?.textContent).toBe("23");
+  expect(cardsIn(reviewed)).toEqual([
+    "交付物 0",
+    "交付物 1",
+    "交付物 2",
+    "交付物 3",
+    "交付物 4",
+  ]);
+  const more = within(reviewed).getByRole("button", {
+    name: "再看更早的 18 件",
+  });
+  expect(more.getAttribute("aria-expanded")).toBe("false");
+  // 取消的照旧折叠在下面。
+  expect(reviewed.querySelector("summary")?.textContent).toBe("已取消 1 件");
+
+  await user().click(more);
+  expect(cardsIn(reviewed)).toEqual(
+    Array.from({ length: 23 }, (_, index) => `交付物 ${index}`),
+  );
+  const less = within(reviewed).getByRole("button", {
+    name: "收起，只看最近 5 件",
+  });
+  expect(less.getAttribute("aria-expanded")).toBe("true");
+
+  await user().click(less);
+  expect(cardsIn(reviewed)).toHaveLength(5);
+
+  // 卡摆在一个限高、能自己滚的列身里，别的列也一样（列头不在里面）。
+  for (const label of LANE_LABELS) {
+    const body = lane(board, label).querySelector("[data-lane-body]");
+    expect(body?.className ?? "").toContain("overflow-y-auto");
+    expect(body?.textContent ?? "").not.toContain(label);
+  }
+});
+
+test("已验收不到 6 张时全摆出来，没有「再看更早的」", async () => {
+  controlFetch([]);
+  const { view } = draw("/tasks");
+  const board = await view.findByRole("region", { name: "三步收货" });
+  expect(
+    within(lane(board, "已验收")).queryByRole("button", { name: /再看更早的/ }),
+  ).toBeNull();
 });
 
 test("逾期卡：红框，写「逾期 40 分钟 · 已催 1 次」，带「催一下」「准许延期」；「只看逾期」写进地址只留逾期的", async () => {
