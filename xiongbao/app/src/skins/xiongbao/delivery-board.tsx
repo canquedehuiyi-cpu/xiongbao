@@ -51,6 +51,15 @@ const CARD =
 const CHIP =
   "inline-flex max-w-full items-center gap-[5px] self-start rounded-(--wb-radius-pill) bg-(--wb-card2) px-2 py-[3px] text-(--wb-fg2) text-[12px] leading-[1.4]";
 
+/*
+ * 列不能把整页拉长：做完的活只会越攒越多，已验收那一列全摆出来能有二三十张，前三列空着也被它拉开，页面
+ * 一屏屏往下拖。所以已验收只摆最近验收的几张，更早的点「再看更早的 N 件」才展开；每一列的卡再限个高度，
+ * 超出就在列里滚（只在两列及以上时；一列竖排时整页往下走本来就是顺的）。
+ */
+const REVIEWED_PREVIEW = 5;
+const LANE_BODY =
+  "flex min-w-0 flex-col gap-2.5 *:shrink-0 sm:-mx-1 sm:max-h-[min(70vh,720px)] sm:overflow-y-auto sm:px-1 sm:pb-0.5";
+
 const LANE_DOT: Record<DeliveryLaneKey, string> = {
   pending_accept: "bg-(--wb-muted)",
   accepted: "bg-(--wb-amber)",
@@ -420,6 +429,7 @@ export function DeliveryBoard({
   const writes = useDeliveryWrites();
   const [dialog, setDialog] = useState<OpenDialog>(null);
   const [byCoworker, setByCoworker] = useState(false);
+  const [allReviewed, setAllReviewed] = useState(false);
 
   const placed = cards.flatMap((card) => {
     const place = deliveryLaneOf(card);
@@ -502,6 +512,29 @@ export function DeliveryBoard({
           const folded = ordered.filter(
             (entry) => entry.lane === lane.key && entry.folded,
           );
+          /*
+           * 已验收：最近验收的在最上面（验收时间就是卡最后一次更新）；按员工排时照员工的先后，只是挑的仍是
+           * 最近的那几张。收着时只摆 REVIEWED_PREVIEW 张。
+           */
+          let drawn = inLane;
+          let older = 0;
+          if (lane.key === "reviewed") {
+            const newest = [...inLane].sort(
+              (a, b) =>
+                (Date.parse(b.card.updatedAt) || 0) -
+                (Date.parse(a.card.updatedAt) || 0),
+            );
+            drawn = byCoworker ? inLane : newest;
+            if (!allReviewed && inLane.length > REVIEWED_PREVIEW) {
+              const keep = new Set(
+                newest.slice(0, REVIEWED_PREVIEW).map((entry) => entry.card.id),
+              );
+              drawn = drawn.filter((entry) => keep.has(entry.card.id));
+              older = inLane.length - REVIEWED_PREVIEW;
+            }
+          }
+          const expandable =
+            lane.key === "reviewed" && inLane.length > REVIEWED_PREVIEW;
           const draw = (card: FollowedCard) => (
             <DeliveryCard
               activeVerb={writes.activeVerb.get(card.id)}
@@ -536,22 +569,48 @@ export function DeliveryBoard({
                   {inLane.length}
                 </small>
               </div>
-              {inLane.map(({ card }) => draw(card))}
-              {inLane.length === 0 && folded.length === 0 ? (
-                <p className="m-0 rounded-(--wb-radius) border border-(--wb-line) border-dashed px-3 py-4 text-center text-(--wb-muted) text-[12px]">
-                  {onlyOverdue ? "这一列没有逾期的活" : "这一列暂时是空的"}
-                </p>
-              ) : null}
-              {folded.length > 0 ? (
-                <details className="group flex flex-col gap-2.5">
-                  <summary className="cursor-pointer list-none px-0.5 text-(--wb-muted) text-[12px] outline-none hover:text-(--wb-fg2) focus-visible:text-(--wb-fg) [&::-webkit-details-marker]:hidden">
-                    已取消 {folded.length} 件
-                  </summary>
-                  <div className="mt-2.5 flex flex-col gap-2.5">
-                    {folded.map(({ card }) => draw(card))}
+              <div className={LANE_BODY} data-lane-body>
+                {drawn.map(({ card }) => draw(card))}
+                {inLane.length === 0 && folded.length === 0 ? (
+                  <p className="m-0 rounded-(--wb-radius) border border-(--wb-line) border-dashed px-3 py-4 text-center text-(--wb-muted) text-[12px]">
+                    {onlyOverdue ? "这一列没有逾期的活" : "这一列暂时是空的"}
+                  </p>
+                ) : null}
+                {expandable ? (
+                  /*
+                   * 展开以后列在自己滚，「收起」贴在列底，不用滚到最后才找得到；底下渐隐一截，看得出上面还有卡。
+                   */
+                  <div
+                    className={cn(
+                      "flex",
+                      allReviewed
+                        ? "sm:sticky sm:bottom-0 sm:-mt-2.5 sm:bg-[linear-gradient(to_top,var(--wb-main)_60%,transparent)] sm:pt-5"
+                        : null,
+                    )}
+                  >
+                    <button
+                      aria-expanded={allReviewed}
+                      className="cursor-pointer rounded-(--wb-radius-pill) px-2 py-1 text-(--wb-muted) text-[12px] outline-none transition-colors hover:bg-(--wb-hover) hover:text-(--wb-fg2) focus-visible:text-(--wb-fg)"
+                      onClick={() => setAllReviewed((value) => !value)}
+                      type="button"
+                    >
+                      {allReviewed
+                        ? `收起，只看最近 ${REVIEWED_PREVIEW} 件`
+                        : `再看更早的 ${older} 件`}
+                    </button>
                   </div>
-                </details>
-              ) : null}
+                ) : null}
+                {folded.length > 0 ? (
+                  <details className="group flex shrink-0 flex-col gap-2.5">
+                    <summary className="cursor-pointer list-none px-0.5 text-(--wb-muted) text-[12px] outline-none hover:text-(--wb-fg2) focus-visible:text-(--wb-fg) [&::-webkit-details-marker]:hidden">
+                      已取消 {folded.length} 件
+                    </summary>
+                    <div className="mt-2.5 flex flex-col gap-2.5">
+                      {folded.map(({ card }) => draw(card))}
+                    </div>
+                  </details>
+                ) : null}
+              </div>
             </section>
           );
         })}
