@@ -18,8 +18,10 @@ import { withUntrustedNotice } from "../untrusted-content";
 import { ComputerUnavailableError } from "./client";
 import {
   type DesktopControlCache,
+  type DesktopTreeCache,
   type DesktopWindowCache,
   desktopCacheKey,
+  diffDesktopTrees,
 } from "./desktop-state";
 import {
   type ActionActor,
@@ -44,6 +46,39 @@ import {
 export const DESKTOP_UNAVAILABLE_RULE = "desktop.unavailable";
 /** Outlasts the runner's own deadlines: helper start 30s plus a request of 15s, with room to spare. */
 export const DESKTOP_BACKSTOP_MS = 90_000;
+
+/*
+ * What a read of only the changes says about itself (`changes` in the answer). The model reads these:
+ * English, as the tool descriptions are.
+ */
+export const DESKTOP_CHANGES_NOTE =
+  "Only the controls that changed (each with what it was) or are new since the read named in since are listed in elements, with their refs to use from now on; removed lists the ones that went away. The other controls are as they were, and their refs from your earlier reads of this window still work here.";
+export const DESKTOP_CHANGES_FIRST_READ =
+  "No earlier read of this window is known here, so this is the whole window.";
+export const DESKTOP_CHANGES_NOT_LAST =
+  "The read named in since is not the last read of this window known here (another read came after it), so this is the whole window.";
+export const DESKTOP_CHANGES_MOSTLY_NEW =
+  "Most of this window is new since the read named in since, so this is the whole window.";
+
+/** A tree the device sent that a diff can read: every control with a ref, a type, a name and a depth. */
+function wellFormedTree(snapshot: DesktopSnapshot): boolean {
+  return (
+    !!snapshot &&
+    typeof snapshot.snapshotId === "string" &&
+    Array.isArray(snapshot.elements) &&
+    snapshot.elements.every(
+      (element) =>
+        !!element &&
+        typeof element.ref === "string" &&
+        DESKTOP_REF.test(element.ref) &&
+        typeof element.type === "string" &&
+        typeof element.name === "string" &&
+        Number.isInteger(element.depth) &&
+        element.depth >= 0 &&
+        (element.value === undefined || typeof element.value === "string"),
+    )
+  );
+}
 
 /** A runner from before desktop viewing answers "Nothing on this machine handles ...". */
 export const DESKTOP_OLD_RUNNER =
@@ -184,6 +219,8 @@ export function createDesktopMethods(deps: {
   windows: DesktopWindowCache;
   /** Where a window's controls are kept for the writes (desktop-write.ts). */
   controls?: DesktopControlCache;
+  /** The last full read of each window, for a read of only what changed (desktop-state.ts). */
+  trees?: DesktopTreeCache;
 }) {
   /** The machine's answer, with an old runner's English "does not handle this" made Chinese. */
   const post = async <T>(...args: Parameters<DesktopPost>): Promise<T> => {
@@ -238,6 +275,13 @@ export function createDesktopMethods(deps: {
     screenshot: boolean;
     timeoutMs: number;
     signal: AbortSignal | undefined;
+    /** A read of the whole window (no `from`): kept as the window's last full tree. */
+    whole: boolean;
+    /**
+     * Answer with only what changed since this read, when it is this window's last full read known
+     * here. Named by the caller, so a read another conversation made since is never taken for its own.
+     */
+    since?: string;
   }): Promise<{ untrusted: string } & DesktopSnapshot> {
     const { toolName, botId, actor, input, signal } = read;
     const machine = await ownersMachine(botId, actor);
@@ -281,6 +325,15 @@ export function createDesktopMethods(deps: {
       if (refused) return refuse(refused);
     }
     const key = desktopCacheKey(machine, botId);
+    // A control named by a ref an earlier read gave, carried over to this window's latest read.
+    const payload =
+      typeof read.payload.from === "string"
+        ? {
+            ...read.payload,
+            from:
+              deps.trees?.carry(key, read.payload.from) ?? read.payload.from,
+          }
+        : read.payload;
     let window = deps.windows.find(key, windowId);
     if (!window) {
       try {
@@ -327,7 +380,7 @@ export function createDesktopMethods(deps: {
         const snapshot = await post<DesktopSnapshot>(
           botId,
           read.path,
-          { windowId, ...read.payload, allowSensitive: word !== undefined },
+          { windowId, ...payload, allowSensitive: word !== undefined },
           signal,
           read.timeoutMs,
           runnerAddress(machine),
@@ -337,13 +390,70 @@ export function createDesktopMethods(deps: {
           ...snapshot,
           window: { ...snapshot?.window, windowId },
         });
-        return snapshot;
+        return keepTree(key, windowId, snapshot, read);
       },
     );
     return withUntrustedNotice(result, "desktop window", [
       "window",
       "elements",
+      "changes",
     ]);
+  }
+
+  /**
+   * Keeps a whole, untruncated read as the window's last full tree, with the refs it carries over
+   * from the one before; and, when the caller asked for only the changes since a read of its own
+   * (`since`) and that read is the window's last full read known here, answers with those instead of
+   * the whole tree. Anything the device sent that is not a well-formed tree is answered as it came and
+   * kept as nothing.
+   */
+  function keepTree(
+    key: string,
+    windowId: string,
+    snapshot: DesktopSnapshot,
+    read: { whole: boolean; since?: string },
+  ): DesktopSnapshot {
+    if (!deps.trees || !read.whole || !wellFormedTree(snapshot))
+      return snapshot;
+    if (snapshot.truncated) return snapshot;
+    const before = deps.trees.last(key, windowId);
+    const diff = before
+      ? diffDesktopTrees(before.elements, snapshot.elements)
+      : undefined;
+    deps.trees.remember(
+      key,
+      windowId,
+      { snapshotId: snapshot.snapshotId, elements: snapshot.elements },
+      diff?.carried ?? new Map(),
+    );
+    if (read.since === undefined) return snapshot;
+    if (!before || !diff)
+      return {
+        ...snapshot,
+        changes: { since: null, note: DESKTOP_CHANGES_FIRST_READ },
+      };
+    if (before.snapshotId !== read.since)
+      return {
+        ...snapshot,
+        changes: { since: null, note: DESKTOP_CHANGES_NOT_LAST },
+      };
+    const listed = [...diff.changed, ...diff.added];
+    // Mostly new: the whole tree says it better than a list of differences.
+    if (listed.length + diff.removed.length > snapshot.elements.length / 2)
+      return {
+        ...snapshot,
+        changes: { since: before.snapshotId, note: DESKTOP_CHANGES_MOSTLY_NEW },
+      };
+    return {
+      ...snapshot,
+      elements: listed,
+      changes: {
+        since: before.snapshotId,
+        unchanged: diff.unchanged,
+        removed: diff.removed,
+        note: DESKTOP_CHANGES_NOTE,
+      },
+    };
   }
 
   return {
@@ -373,7 +483,12 @@ export function createDesktopMethods(deps: {
     async snapshotDesktop(
       botId: string,
       actor: ActionActor,
-      input: { windowId: string; from?: string; screenshot?: boolean },
+      input: {
+        windowId: string;
+        from?: string;
+        screenshot?: boolean;
+        since?: string;
+      },
       signal?: AbortSignal,
     ): Promise<{ untrusted: string } & DesktopSnapshot> {
       const { from } = input;
@@ -396,6 +511,10 @@ export function createDesktopMethods(deps: {
         screenshot,
         timeoutMs: DESKTOP_BACKSTOP_MS,
         signal,
+        whole: from === undefined,
+        ...(from === undefined && input.since !== undefined
+          ? { since: input.since }
+          : {}),
       });
     },
 
@@ -453,6 +572,8 @@ export function createDesktopMethods(deps: {
         screenshot: false,
         timeoutMs: secondsOk ? desktopWaitBudgetMs(timeoutSec) : 0,
         signal,
+        // A wait ends by reading the whole window, so it is the window's last full read too.
+        whole: true,
       });
     },
   };

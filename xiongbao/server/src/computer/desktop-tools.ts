@@ -4,6 +4,7 @@ import {
   DESKTOP_KEYS,
   DESKTOP_LIMITS,
   DESKTOP_REF,
+  DESKTOP_SNAPSHOT_ID,
   DESKTOP_WINDOW_ID,
 } from "../../../shared/desktop-control";
 import { LOCAL_TOOL_DESCRIPTIONS } from "../../../shared/local-tools";
@@ -34,7 +35,7 @@ export const DESKTOP_SNAPSHOT_DESCRIPTION: string =
 
 /** What every write tool says about the session, stale refs and Linux. */
 const DESKTOP_WRITE_TERMS =
-  "Needs a desktop session: the first call asks the person, who sees a banner and can stop it by moving the mouse or pressing Ctrl+Alt+Esc. A refusal or a stop is final for that step: do not retry it in other words. After any change, read the window again; refs from before are refused. Linux computers are read-only.";
+  "Needs a desktop session: the first call asks the person, who sees a banner and can stop it by moving the mouse or pressing Ctrl+Alt+Esc. A refusal or a stop is final for that step: do not retry it in other words. After any change, read the window again (computer_desktop_snapshot with since: your last read's snapshotId lists only what changed); a ref of a control that changed or is gone is refused. Linux computers are read-only.";
 
 export const DESKTOP_CLICK_DESCRIPTION = `Click one control in a window on the person's own paired computer, by its ref from the latest computer_desktop_snapshot of that window. Clicking a control named like Send, Delete or Pay asks every time. ${DESKTOP_WRITE_TERMS}`;
 
@@ -97,6 +98,7 @@ export function desktopTools(
         windowId,
         from: ref.optional(),
         screenshot: z.boolean().optional(),
+        since: z.string().regex(DESKTOP_SNAPSHOT_ID).optional(),
       }),
       async (input, { signal }) => ({
         ok: true,

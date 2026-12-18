@@ -127,6 +127,7 @@ import {
 import { createDesktopSessionCache } from "./desktop-session";
 import {
   createDesktopControlCache,
+  createDesktopTreeCache,
   createDesktopWindowCache,
 } from "./desktop-state";
 import {
@@ -820,7 +821,13 @@ export interface ComputerGateway {
   snapshotDesktop(
     botId: string,
     actor: ActionActor,
-    input: { windowId: string; from?: string; screenshot?: boolean },
+    input: {
+      windowId: string;
+      from?: string;
+      screenshot?: boolean;
+      /** Only what changed since this read of the window, when it is the last one known (desktop-state.ts). */
+      since?: string;
+    },
     signal?: AbortSignal,
   ): Promise<{ untrusted: string } & DesktopSnapshot>;
   /** Click a control a snapshot showed, inside the owner's desktop session (desktop-write.ts). */
@@ -2644,6 +2651,8 @@ export function createComputerGateway(
   const desktopWindows = createDesktopWindowCache({ now });
   /** The controls a read showed, which the writes name by ref. */
   const desktopControls = createDesktopControlCache({ now });
+  /** Each window's last full read, for reading only what changed, and the refs carried over. */
+  const desktopTrees = createDesktopTreeCache({ now });
   /** This replica's memory of the owners' desktop sessions; the device is authoritative. */
   const desktopSessions = createDesktopSessionCache({ now });
   // --- end desktop control ---
@@ -2668,6 +2677,7 @@ export function createComputerGateway(
       post: desktopPost,
       windows: desktopWindows,
       controls: desktopControls,
+      trees: desktopTrees,
     }),
     ...createDesktopWriteMethods({
       gate: createDesktopWriteGate({
@@ -2679,6 +2689,7 @@ export function createComputerGateway(
       }),
       windows: desktopWindows,
       controls: desktopControls,
+      trees: desktopTrees,
       actionWords: async () =>
         desktopActionWordsOf(
           (await options.desktopActionWords?.()) ?? undefined,

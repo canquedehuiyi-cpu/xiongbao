@@ -403,6 +403,7 @@ tests/demoted-admin-writes.test.ts
 tests/deployment-frames.test.ts
 tests/deployment-model-metering.test.ts
 tests/deployment-route-bot-end-to-end.test.ts
+tests/desktop-changes.test.ts
 tests/desktop-gateway.test.ts
 tests/desktop-session.test.ts
 tests/desktop-tools.integration.test.ts

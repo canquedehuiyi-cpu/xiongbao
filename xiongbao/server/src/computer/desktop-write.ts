@@ -48,6 +48,7 @@ import {
 import {
   type DesktopControlCache,
   type DesktopControlEntry,
+  type DesktopTreeCache,
   type DesktopWindowCache,
   desktopCacheKey,
 } from "./desktop-state";
@@ -874,6 +875,11 @@ export function createDesktopWriteMethods(deps: {
   gate: DesktopWriteGate;
   windows: DesktopWindowCache;
   controls: DesktopControlCache;
+  /**
+   * Refs carried over by later reads of a window (desktop-state.ts): a click or type that names a
+   * control by a ref from an earlier read is sent with the latest read's ref of the same control.
+   */
+  trees?: DesktopTreeCache;
   /** The team's action words, or the default (`desktopActionWordsOf` is applied again here). */
   actionWords: () => Promise<readonly string[]>;
   post: DesktopPost;
@@ -966,16 +972,32 @@ export function createDesktopWriteMethods(deps: {
     let machine: { tenantId: string; deviceId: string } | undefined;
     let facts: DesktopWriteFacts | undefined;
     let windowId = plan.windowId;
+    /*
+     * The latest read's ref for the control the model named by an earlier read's ref, when a read in
+     * between carried it over; what the device is sent and the control the floors judge. The model's
+     * own ref stays what the approval binds (`boundControl`) and what a re-asked card compares.
+     * Worked out once per call, at its first resolve: the same call's requests all carry the same ref,
+     * so the journal never sees one key with two payloads from a read that came in between. A later
+     * call (a replay after such a read) that carries it elsewhere meets the journal's refusal of a
+     * different payload under the same key, never the other control.
+     */
+    let carriedRef: string | undefined;
+    let carriedOnce = false;
     const resolve = async (owner: {
       tenantId: string;
       deviceId: string;
     }): Promise<DesktopWriteResolved> => {
       machine = owner;
       const key = desktopCacheKey(owner, plan.botId);
+      if (!carriedOnce) {
+        carriedOnce = true;
+        carriedRef =
+          plan.ref === undefined ? undefined : deps.trees?.carry(key, plan.ref);
+      }
       const control =
         plan.ref === undefined
           ? undefined
-          : (deps.controls.control(key, plan.ref) ??
+          : (deps.controls.control(key, carriedRef ?? plan.ref) ??
             boundControl(plan.toolName, plan.action, plan.ref));
       if (plan.ref !== undefined) windowId = control?.windowId;
       const more = plan.facts?.(control) ?? {};
@@ -1111,6 +1133,7 @@ export function createDesktopWriteMethods(deps: {
               ? { approvedProcess: facts?.process ?? null }
               : {}),
             ...plan.payload,
+            ...(carriedRef !== undefined ? { ref: carriedRef } : {}),
           },
           plan.signal,
           DESKTOP_BACKSTOP_MS,
