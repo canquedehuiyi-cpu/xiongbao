@@ -93,6 +93,27 @@ test("create_trigger is attributed to the connection and never echoes the key", 
   ]);
 });
 
+test("create_trigger passes GitHub's allowed senders and mention through", async () => {
+  const calls = install();
+  const result = await callTool(CONNECTION, "create_trigger", {
+    goalId: "goal-1",
+    kind: "github",
+    repository: "acme/app",
+    allowedSenders: ["alice", "dependabot[bot]"],
+    mentionLogin: "xiongbao-bot",
+  });
+  expect(result.isError).toBe(false);
+  expect(calls.find((call) => call[0] === "create")?.[3]).toEqual({
+    config: {
+      kind: "github",
+      filter: { eventTypes: [] },
+      repository: "acme/app",
+      allowedSenders: ["alice", "dependabot[bot]"],
+      mention: "xiongbao-bot",
+    },
+  });
+});
+
 test("create_trigger still takes the goal as responsibilityId, its name before it said goal", async () => {
   const calls = install();
   const result = await callTool(CONNECTION, "create_trigger", {

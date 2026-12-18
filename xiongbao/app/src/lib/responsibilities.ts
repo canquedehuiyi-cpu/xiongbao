@@ -157,7 +157,15 @@ export type TriggerConfig =
       kind: "webhook" | "linear" | "sentry" | "pagerduty";
       filter: TriggerFilter;
     }
-  | { kind: "github"; repository?: string; filter: TriggerFilter }
+  | {
+      kind: "github";
+      repository?: string;
+      /** GitHub logins allowed to set it off; absent or empty is anyone. */
+      allowedSenders?: string[];
+      /** Only events whose own new text mentions this login. */
+      mention?: string;
+      filter: TriggerFilter;
+    }
   | { kind: "email"; allowedSenders: string[]; filter: TriggerFilter }
   | {
       kind: "slack";

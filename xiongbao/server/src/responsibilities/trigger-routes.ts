@@ -31,6 +31,7 @@ import {
 } from "./signatures";
 import {
   fitPayload,
+  githubSenderRefusal,
   matchesFilter,
   type ResolvedTrigger,
   type TriggerDirectory,
@@ -52,8 +53,8 @@ export type DeliveryOutcome =
 
 /**
  * The one path every trigger kind (webhook, providers, email, Slack) takes after authentication:
- * lifecycle gate, narrow filter, then the store's transactional event + run + queue insert, audited
- * with the trigger source.
+ * lifecycle gate, the sender gate where the kind has one, narrow filter, then the store's
+ * transactional event + run + queue insert, audited with the trigger source.
  */
 export async function deliverToTrigger(
   deps: Pick<TriggerIngressDeps, "ingest" | "auditStore">,
@@ -64,6 +65,8 @@ export async function deliverToTrigger(
     payload: Record<string, unknown>;
   },
   filterPasses: boolean,
+  /** Why this sender may not set the trigger off (`githubSenderRefusal`), or null when it may. */
+  refusal: string | null = null,
 ): Promise<DeliveryOutcome> {
   // Paused and completed responsibilities never run, however they are triggered. Nothing is
   // recorded for them, so resuming later does not replay what arrived while paused.
@@ -74,6 +77,7 @@ export async function deliverToTrigger(
       status: "inactive",
       reason: `The goal is ${trigger.responsibilityStatus}.`,
     };
+  if (refusal) return { status: "ignored", reason: refusal };
   if (!filterPasses)
     return { status: "ignored", reason: "The trigger's filter did not match." };
   const result = await deps.ingest({
@@ -231,6 +235,7 @@ export function createTriggerIngressRoutes(deps: TriggerIngressDeps) {
         payload: Record<string, unknown>;
       },
       extraPass = true,
+      refusal: string | null = null,
     ) => {
       const filter =
         trigger.config.kind === "slack" ? null : trigger.config.filter;
@@ -241,6 +246,7 @@ export function createTriggerIngressRoutes(deps: TriggerIngressDeps) {
           delivery,
           extraPass &&
             (!filter || matchesFilter(filter, delivery.type, delivery.payload)),
+          refusal,
         ),
       );
       if (outcome.status === "inactive" && trigger.kind === "webhook")
@@ -334,11 +340,17 @@ export function createTriggerIngressRoutes(deps: TriggerIngressDeps) {
             403,
           );
         const action = str(payload.action);
-        return deliver({
-          deliveryId: signedBodyId(raw),
-          type: action ? `${event}.${action}` : event,
-          payload,
-        });
+        return deliver(
+          {
+            deliveryId: signedBodyId(raw),
+            type: action ? `${event}.${action}` : event,
+            payload,
+          },
+          true,
+          trigger.config.kind === "github"
+            ? githubSenderRefusal(trigger.config, payload)
+            : null,
+        );
       }
       case "linear": {
         if (
