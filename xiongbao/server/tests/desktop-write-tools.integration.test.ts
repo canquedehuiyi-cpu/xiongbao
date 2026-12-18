@@ -560,7 +560,7 @@ test("the owner's run gets the four write tools; a teammate's and a catalogue Bo
       "Needs a desktop session: the first call asks the person, who sees a banner and can stop it by moving the mouse or pressing Ctrl+Alt+Esc. A refusal or a stop is final for that step: do not retry it in other words.",
     );
     expect(words).toContain(
-      "After any change, read the window again; refs from before are refused.",
+      "After any change, read the window again (computer_desktop_snapshot with since: your last read's snapshotId lists only what changed); a ref of a control that changed or is gone is refused.",
     );
     expect(words).toContain("Linux computers are read-only.");
   }

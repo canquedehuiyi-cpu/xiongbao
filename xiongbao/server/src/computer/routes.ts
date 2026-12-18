@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   DESKTOP_REF,
+  DESKTOP_SNAPSHOT_ID,
   DESKTOP_WINDOW_ID,
 } from "@xiongbao/shared/desktop-control";
 import type { Context, MiddlewareHandler } from "hono";
@@ -1496,6 +1497,7 @@ const LOCAL_TOOL_INPUT = {
     windowId: z.string().regex(DESKTOP_WINDOW_ID),
     from: z.string().regex(DESKTOP_REF).optional(),
     screenshot: z.boolean().optional(),
+    since: z.string().regex(DESKTOP_SNAPSHOT_ID).optional(),
   }),
 };
 

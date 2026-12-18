@@ -30,6 +30,7 @@ import {
 } from "../../../../shared/computer-tool-words";
 import {
   DESKTOP_REF,
+  DESKTOP_SNAPSHOT_ID,
   DESKTOP_WINDOW_ID,
 } from "../../../../shared/desktop-control";
 import {
@@ -1499,9 +1500,15 @@ function LocalTools() {
       windowId: z.string().regex(DESKTOP_WINDOW_ID),
       from: z.string().regex(DESKTOP_REF).optional(),
       screenshot: z.boolean().optional(),
+      since: z.string().regex(DESKTOP_SNAPSHOT_ID).optional(),
     }),
     handler: async (
-      input: { windowId: string; from?: string; screenshot?: boolean },
+      input: {
+        windowId: string;
+        from?: string;
+        screenshot?: boolean;
+        since?: string;
+      },
       { signal }: { signal?: AbortSignal } = {},
     ) =>
       callComputer(

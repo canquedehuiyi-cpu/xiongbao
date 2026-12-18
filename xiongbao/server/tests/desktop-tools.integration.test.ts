@@ -396,7 +396,7 @@ test("the owner's run gets both desktop tools; a teammate and a catalogue Bot ge
   );
   expect(params.computer_desktop_windows).toEqual([]);
   expect(params.computer_desktop_snapshot).toEqual(
-    ["from", "screenshot", "windowId"].sort(),
+    ["from", "screenshot", "since", "windowId"].sort(),
   );
 
   const teammate = {

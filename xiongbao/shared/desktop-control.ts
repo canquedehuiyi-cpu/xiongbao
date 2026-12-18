@@ -822,6 +822,8 @@ export function desktopTextNeedsApproval(
  * a prefix that no longer matches and is refused as stale.
  */
 export const DESKTOP_REF = /^[0-9a-f]{6}-[1-9]\d{0,8}:\d{1,4}$/;
+/** A read's own id (`snapshotId`), the part of its refs before the colon. */
+export const DESKTOP_SNAPSHOT_ID = /^[0-9a-f]{6}-[1-9]\d{0,8}$/;
 
 /**
  * A window id: the phase-1 `w<window handle in decimal>-<process id>` or the agent-desktop engine's
@@ -911,4 +913,15 @@ export type DesktopSnapshot = {
   image?: DesktopImage;
   /** Why there is no image when one was asked for; the tree is returned all the same. */
   imageError?: string;
+  /**
+   * Set by the server, never by the device, when a read asked for only what changed: which earlier
+   * read it compares with (null when none is known, and the whole window is in `elements`), how many
+   * controls stayed as they were, and the ones that went away.
+   */
+  changes?: {
+    since: string | null;
+    unchanged?: number;
+    removed?: { type: string; name: string; depth: number }[];
+    note: string;
+  };
 };
