@@ -363,6 +363,16 @@ export const channels = pgTable(
      */
     automationId: text("automation_id"),
     /**
+     * The chat app group thread this conversation is the own conversation of, or null for any other:
+     * `feishu:<connection>:<chat>:<root message>`, one per person and Bot (`forImThread`).
+     *
+     * Kept apart from the person's direct conversation for the reason an automation's is, and one
+     * more: what is said in a group thread is answered back to that group, so the person's private
+     * messages must never be in its history. Read by `direct`, which never picks one, and by the
+     * conversation list (`imThread`), so the employee list does not either.
+     */
+    imThread: text("im_thread"),
+    /**
      * The first thing a person said here, as one plain line: what the conversation is called until
      * `summary` names it.
      *
@@ -428,6 +438,10 @@ export const channels = pgTable(
     index("channels_awaiting_summary_idx")
       .on(table.id)
       .where(sql`${table.summary} is null and ${table.deletedAt} is null`),
+    /** A chat app group thread's own conversation, found when someone there @-mentions XiongBao (0011). */
+    index("channels_im_thread_idx")
+      .on(table.imThread)
+      .where(sql`${table.imThread} is not null`),
   ],
 );
 

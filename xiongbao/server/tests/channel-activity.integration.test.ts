@@ -290,6 +290,8 @@ describe("channel activity", () => {
           task: false,
           // An ordinary conversation, not an automation's own.
           automation: false,
+          // Nor a chat app group thread's.
+          imThread: false,
         },
       ]);
     });

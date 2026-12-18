@@ -3,7 +3,15 @@
  * borrowed. Re-exported from audit.ts, which is where the rest of the server reads it.
  */
 export type AuditInitiator =
-  | { kind: "person" }
+  | {
+      kind: "person";
+      /**
+       * Where the person asked, when others read the answer: `im_group` is a chat app's group (a
+       * Feishu group they @-mentioned XiongBao in), whose reply everyone in it reads. Such a run is
+       * not given the person's private memory. Absent is the person's own conversation.
+       */
+      audience?: "im_group";
+    }
   | { kind: "deployment" }
   | { kind: "routine"; id: string }
   | {

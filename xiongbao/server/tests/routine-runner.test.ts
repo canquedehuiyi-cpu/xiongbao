@@ -212,6 +212,7 @@ function harness(options: {
     softDelete: () => unreachable("channels.softDelete"),
     direct: () => unreachable("channels.direct"),
     forAutomation: () => unreachable("channels.forAutomation"),
+    forImThread: () => unreachable("channels.forImThread"),
     signalChannelBusy: () => unreachable("channels.signalChannelBusy"),
     signalWork: () => unreachable("channels.signalWork"),
     workIn: () => unreachable("channels.workIn"),

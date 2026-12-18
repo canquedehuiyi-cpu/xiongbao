@@ -77,6 +77,7 @@ function fakeStore(
   const base: ChannelStore = {
     direct: unexpected,
     forAutomation: unexpected,
+    forImThread: unexpected,
     list: unexpected,
     recordActivity: unexpected,
     signalBusy: unexpected,
@@ -234,6 +235,7 @@ describe("what a channel is waiting on", () => {
       canRename: true,
       task: false,
       automation: false,
+      imThread: false,
     });
     const store = fakeStore({
       list: async () => ({
@@ -269,6 +271,7 @@ describe("what a channel is waiting on", () => {
       canRename: true,
       task,
       automation,
+      imThread: false,
     });
     const store = fakeStore({
       list: async () => ({
@@ -317,6 +320,7 @@ describe("who spoke last in a group", () => {
       canRename: false,
       task: false,
       automation: false,
+      imThread: false,
     });
     const store = fakeStore({
       list: async () => ({

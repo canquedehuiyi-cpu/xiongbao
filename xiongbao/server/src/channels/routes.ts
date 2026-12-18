@@ -110,6 +110,11 @@ export type ChannelSummary = AgentChannel & {
    * `direct` does.
    */
   automation: boolean;
+  /**
+   * Whether this is a chat app group thread's own conversation (`forImThread`), whose replies go
+   * back to that group. Left out of "the conversation with this Bot" as an automation's is.
+   */
+  imThread: boolean;
 };
 
 /** What a client that ran an agent reports back about the message it just saw. */
@@ -260,6 +265,20 @@ export type ChannelStore = {
   forAutomation(
     actor: AgentActor,
     automation: { id: string; name: string },
+    agentId: string,
+  ): Promise<AgentChannel>;
+  /**
+   * The conversation one chat app group thread is answered in, for this person and this Bot, made on
+   * its first message there (`delivery/feishu/inbound.ts`).
+   *
+   * NEVER THE PERSON'S DIRECT ONE, and never picked by `direct`: its replies are posted back to the
+   * group, so nothing the person said privately may be in its history, and nothing said in the group
+   * lands in their private conversation. `key` names the thread (`feishu:<connection>:<chat>:<root>`);
+   * a conversation that was deleted or gained another Bot is replaced rather than reused.
+   */
+  forImThread(
+    actor: AgentActor,
+    thread: { key: string; title: string },
     agentId: string,
   ): Promise<AgentChannel>;
   get(actor: AgentActor, channelId: string): Promise<AgentChannel | null>;
@@ -722,6 +741,8 @@ export function createChannelStore(
                 // Nor an automation's own conversation, now or before it moved to another Waker: its
                 // firings land there, never in the conversation this person hands work to by hand.
                 isNull(channels.automationId),
+                // Nor a chat app group thread's: its replies go back to that group (`forImThread`).
+                isNull(channels.imThread),
               ),
             )
             .orderBy(...ROSTER_ORDER)
@@ -793,6 +814,54 @@ export function createChannelStore(
             .update(automations)
             .set({ channelId: made.id })
             .where(eq(automations.id, automation.id));
+          return made.id;
+        },
+        { isolationLevel: "read committed" },
+      );
+      const channel = await store.get(actor, id);
+      if (!channel) throw new ChannelNotFoundError(id);
+      return channel;
+    },
+
+    async forImThread(actor, thread, agentId) {
+      const id = await database.transaction(
+        async (transaction) => {
+          // One at a time per person, Bot and thread, across replicas: two first messages make one.
+          await transaction.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${`channel:im-thread:${actor.id}:${agentId}:${thread.key}`}))`,
+          );
+          const [usable] = await transaction
+            .select({ id: channels.id })
+            .from(channels)
+            .innerJoin(
+              channelMemberships,
+              and(
+                eq(channelMemberships.channelId, channels.id),
+                eq(channelMemberships.userId, actor.id),
+              ),
+            )
+            .innerJoin(
+              channelAgents,
+              and(
+                eq(channelAgents.channelId, channels.id),
+                eq(channelAgents.agentId, agentId),
+              ),
+            )
+            .where(
+              and(
+                eq(channels.imThread, thread.key),
+                isNull(channels.deletedAt),
+                sql`(select count(*) from ${channelAgents} where ${channelAgents.channelId} = ${channels.id}) = 1`,
+              ),
+            )
+            .orderBy(desc(channels.createdAt))
+            .limit(1);
+          if (usable) return usable.id;
+          const made = await makeChannel(transaction, actor, [agentId]);
+          await transaction
+            .update(channels)
+            .set({ title: thread.title, imThread: thread.key })
+            .where(eq(channels.id, made.id));
           return made.id;
         },
         { isolationLevel: "read committed" },
@@ -947,6 +1016,7 @@ export function createChannelStore(
           canRename: sql<boolean>`${starterOf(channels.id)} = ${actor.id}`,
           task: sql<boolean>`exists (select 1 from ${botTasks} where ${botTasks.channelId} = ${channels.id})`,
           automation: sql<boolean>`${channels.automationId} is not null`,
+          imThread: sql<boolean>`${channels.imThread} is not null`,
         })
         .from(channels)
         .innerJoin(
@@ -1016,6 +1086,7 @@ export function createChannelStore(
           canRename: row.canRename,
           task: row.task,
           automation: row.automation,
+          imThread: row.imThread,
         });
       }
       // A group's last word from an external employee the reader cannot see elsewhere: named anyway.

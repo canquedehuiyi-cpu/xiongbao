@@ -31,7 +31,11 @@ const questionSchema = z.object({
    */
   initiator: z
     .discriminatedUnion("kind", [
-      z.object({ kind: z.literal("person") }),
+      z.object({
+        kind: z.literal("person"),
+        // Asked in a chat app's group: the answer resumes it there, still without private memory.
+        audience: z.literal("im_group").optional(),
+      }),
       z.object({ kind: z.literal("deployment") }),
       z.object({ kind: z.literal("routine"), id: z.string().min(1) }),
       z.object({

@@ -56,6 +56,25 @@ export type FeishuClient = {
     appSecret: string;
     openId: string;
   }): Promise<string | null>;
+  /**
+   * 回复一条消息（群聊准入）：`inThread` 时开成话题（或回到这条消息所在的话题），群里其他人的消息
+   * 不会被这条回复打断。
+   */
+  replyText(input: {
+    appId: string;
+    appSecret: string;
+    messageId: string;
+    text: string;
+    inThread: boolean;
+  }): Promise<{ messageId: string }>;
+  /**
+   * 这个应用的机器人自己的 `open_id`，用来判断群消息 @ 的是不是它；取不到时为 null。按应用缓存，
+   * 机器人的 open_id 在应用内不变。
+   */
+  botOpenId(input: {
+    appId: string;
+    appSecret: string;
+  }): Promise<string | null>;
   invalidateToken(appId: string): void;
 };
 
@@ -135,6 +154,8 @@ export function createFeishuClient(
   const now = options.now ?? Date.now;
   const tokenCache = new Map<string, TokenEntry>();
   const inflight = new Map<string, Promise<string>>();
+  /** 每个应用的机器人 open_id（`botOpenId`），应用内不变。 */
+  const botOpenIds = new Map<string, string>();
 
   async function callJson(
     path: string,
@@ -397,8 +418,61 @@ export function createFeishuClient(
       }
     },
 
+    async replyText({ appId, appSecret, messageId, text, inThread }) {
+      const record = await authedJson(
+        appId,
+        appSecret,
+        `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            msg_type: "text",
+            content: JSON.stringify({ text }),
+            reply_in_thread: inThread,
+          }),
+        },
+      );
+      const data =
+        record.data &&
+        typeof record.data === "object" &&
+        !Array.isArray(record.data)
+          ? (record.data as Record<string, unknown>)
+          : undefined;
+      return {
+        messageId: typeof data?.message_id === "string" ? data.message_id : "",
+      };
+    },
+
+    async botOpenId({ appId, appSecret }) {
+      const cached = botOpenIds.get(appId);
+      if (cached) return cached;
+      try {
+        const record = await authedJson(
+          appId,
+          appSecret,
+          "/open-apis/bot/v3/info",
+          { method: "GET" },
+        );
+        const bot =
+          record.bot &&
+          typeof record.bot === "object" &&
+          !Array.isArray(record.bot)
+            ? (record.bot as Record<string, unknown>)
+            : undefined;
+        const openId =
+          typeof bot?.open_id === "string" && bot.open_id.trim().length > 0
+            ? bot.open_id.trim()
+            : null;
+        if (openId) botOpenIds.set(appId, openId);
+        return openId;
+      } catch {
+        return null;
+      }
+    },
+
     invalidateToken(appId) {
       tokenCache.delete(appId);
+      botOpenIds.delete(appId);
     },
   };
 }

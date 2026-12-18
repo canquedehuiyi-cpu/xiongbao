@@ -643,7 +643,7 @@ describe("飞书客户端与长连接分片重组 / 断线重连", () => {
 });
 
 describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与发件箱出口", () => {
-  test("全闭环：私聊 @员工派活、重复消息幂等、群聊拦截、卡片一键审批、跨人重放拦截、已处理同步与发件箱卡片", async () => {
+  test("全闭环：私聊 @员工派活、重复消息幂等、群里没绑定的人只提醒绑定、卡片一键审批、跨人重放拦截、已处理同步与发件箱卡片", async () => {
     const connection: ChatConnection = {
       id: "chatconn_1",
       tenantId: "platform",
@@ -811,6 +811,14 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         },
         updateCard: async () => {},
         getUserDisplayName: async () => "Alice",
+        replyText: async (input) => {
+          sentTexts.push({
+            openId: `thread:${input.messageId}`,
+            text: input.text,
+          });
+          return { messageId: `om_r_${sentTexts.length}` };
+        },
+        botOpenId: async () => "ou_bot",
       },
       signer,
       deliveries: {
@@ -851,6 +859,11 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
             lastMessageAt: null,
           }) as never,
         list: async () => ({ channels: [], nextCursor: null }),
+        forImThread: async () =>
+          ({
+            id: "ch_group",
+            agentIds: ["bot-code"],
+          }) as never,
       },
       bots: {
         get: async (_actor, id) =>
@@ -904,20 +917,27 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       appUrl: "https://xb.example",
     });
 
-    // 1. 群消息拒绝，不派发给任何员工
+    // 1. 群里没绑定的人 @ 机器人：只在话题里提醒去私聊绑定，不派发给任何员工（群聊准入详见 feishu-group.test.ts）
     await inbound.handleMessageEvent({
       header: { event_type: "im.message.receive_v1", event_id: "ev-group" },
       event: {
-        sender: { sender_id: { open_id: "ou_alice" } },
+        sender: { sender_id: { open_id: "ou_carol" } },
         message: {
           message_id: "om_group_1",
+          chat_id: "oc_team",
           chat_type: "group",
           message_type: "text",
           content: JSON.stringify({ text: "@_user_1 @代码熊 查报错" }),
+          mentions: [
+            { key: "@_user_1", id: { open_id: "ou_bot" }, name: "熊宝助理" },
+          ],
         },
       },
     });
-    expect(sentTexts[0]?.text).toContain("目前只在私聊里工作");
+    expect(sentTexts[0]).toEqual({
+      openId: "thread:om_group_1",
+      text: expect.stringContaining("请先私聊我完成绑定"),
+    });
     expect(observedTenants).toHaveLength(0);
 
     // 2. 私聊 @代码熊 派活 → 在 user-alice 租户帧运行并回发回复 + 交互审批卡
@@ -1475,6 +1495,8 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         sendCard: async () => ({ messageId: "m2" }),
         updateCard: async () => {},
         getUserDisplayName: async () => "Alice",
+        replyText: async () => ({ messageId: "m3" }),
+        botOpenId: async () => "ou_bot",
       },
       signer,
       deliveries: {
@@ -1501,6 +1523,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       channels: {
         direct: async () => ({ id: "ch_1" }) as never,
         list: async () => ({ channels: [], nextCursor: null }),
+        forImThread: async () => ({ id: "ch_group" }) as never,
       },
       bots: {
         get: async () =>

@@ -21,6 +21,7 @@ import {
   type SignRun,
   type ToolSelection,
 } from "../copilot";
+import { isImGroupInitiator } from "../delivery/im-group";
 import type { LoadPersonalMemory } from "../memory/tools";
 import type { AgentModelResolver } from "../models/runtime-resolver";
 import { NameContextMiddleware } from "../people/name-context";
@@ -171,6 +172,12 @@ export function createActorAgentResolver(
      * lists is what a real run would have reached for.
      */
     const readOnly = isReadOnlyInitiator(context?.initiator);
+    /*
+     * Asked in a chat app's group, whose reply everyone there reads: no private memory in its context
+     * and no 分身 information sources (`delivery/im-group.ts`). Its memory tools are left out where its
+     * tools are loaded.
+     */
+    const inGroup = isImGroupInitiator(context?.initiator);
     const runnable = readOnly ? registered.map(onXiongBaoRunner) : registered;
     const granted = deps.loadToolsForActor?.(actor.id, context?.initiator);
     const allowed = context?.toolAllowList;
@@ -210,12 +217,12 @@ export function createActorAgentResolver(
       context?.initiator,
       deps.loadAttachmentForActor?.(actor.id),
       deps.markAttachmentsSentForActor?.(actor.id),
-      deps.loadPersonalMemoryForActor?.(actor.id),
+      inGroup ? undefined : deps.loadPersonalMemoryForActor?.(actor.id),
       deps.recordToolLimitRefusalForActor?.(actor.id, context?.initiator),
       context?.holdsTools,
       deps.pickedModelForActor?.(actor.id, context?.initiator),
       deps.resolveAgentModel,
-      deps.loadAvatarSourcesForActor?.(actor.id),
+      inGroup ? undefined : deps.loadAvatarSourcesForActor?.(actor.id),
       deps.loadCurrentProjectForActor?.(actor.id),
       deps.recordContextBreakdownForActor?.(actor.id),
       // 子代理在自己的线程里跑一段，它的历史不压缩。

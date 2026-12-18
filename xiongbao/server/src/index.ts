@@ -331,6 +331,11 @@ import { createChatAppStore } from "./delivery/feishu/store";
 import { createFeishuTransport } from "./delivery/feishu/transport";
 import { createFeishuWsRunner } from "./delivery/feishu/ws";
 import {
+  framedForImGroup,
+  IM_GROUP_INITIATOR,
+  withoutMemoryInImGroup,
+} from "./delivery/im-group";
+import {
   backgroundMessageHandler,
   createFeishuWsEventHandler,
   createInboundTasks,
@@ -4397,9 +4402,12 @@ await startupLifecycle.run(async (startup) => {
       restrictToolsForRun(
         initiator,
         actorId,
-        withoutGoalCopiesInGoalRun(
+        withoutMemoryInImGroup(
           initiator,
-          loadToolsForActor(actorId, initiator),
+          withoutGoalCopiesInGoalRun(
+            initiator,
+            loadToolsForActor(actorId, initiator),
+          ),
         ),
         checkInScope,
       ),
@@ -4943,6 +4951,9 @@ await startupLifecycle.run(async (startup) => {
         { id: `delivery-input:${input.runId}` },
       );
       await channelStore.signalBusy(input.threadId, true);
+      // Asked in a chat app's group: told so, and run without the person's private memory.
+      const inGroup = input.audience === "im_group";
+      const content = inGroup ? framedForImGroup(input.text) : input.text;
       try {
         const result = await continuationRunner({
           ownerUserId: input.ownerUserId,
@@ -4951,13 +4962,13 @@ await startupLifecycle.run(async (startup) => {
           runId: input.runId,
           agentId: input.agentId,
           threadId: input.threadId,
-          instruction: input.text,
+          instruction: content,
           userMessage: {
             id: deliveryMessageId(input.source, input.runId),
             role: "user",
-            content: input.text,
+            content,
           },
-          initiator: PERSON_INITIATOR,
+          initiator: inGroup ? IM_GROUP_INITIATOR : PERSON_INITIATOR,
           signal: input.signal,
         });
         if (result.replyText)

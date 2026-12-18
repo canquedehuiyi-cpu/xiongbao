@@ -121,6 +121,7 @@ function lastActivity(channel: ChannelSummary): string {
  * shared transcript from a click on one name would be a surprise. Nor an automation's own
  * conversation, which is the employee alone too: its firings land there, and manual work started
  * in it collided with the next one, so it is left out here as the server's `direct` leaves it out.
+ * Nor a chat app group thread's, whose replies go back to that group.
  * Undefined means there is none loaded, and the caller starts a new conversation addressed to it
  * instead.
  */
@@ -133,7 +134,8 @@ export function latestDirectChannel(
     if (
       channel.agentIds.length !== 1 ||
       channel.agentIds[0] !== agentId ||
-      channel.automation
+      channel.automation ||
+      channel.imThread
     )
       continue;
     if (!latest || lastActivity(channel) > lastActivity(latest))
