@@ -90,6 +90,10 @@ export function memoryDeviceStore() {
     },
     // Enabling an app writes it on the device record; this probe enables none.
     async rememberApp() {},
+    // Trusting an app's read-only claims is the owner's call on the web page; this probe makes none.
+    async setAppTrust() {
+      return { ok: false, reason: "no_app" } as const;
+    },
     async remove(tenantId, id) {
       for (const [key, device] of devices) {
         if (device.tenantId === tenantId && device.id === id) {
