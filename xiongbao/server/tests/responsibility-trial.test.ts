@@ -108,6 +108,30 @@ describe("a goal on trial is held to reading", () => {
     expect(await tools[0]?.execute({})).toBe("linear/list_issues ran");
     expect(calls).toEqual(["linear/list_issues"]);
     calls.length = 0;
+    // XiongBao's own web search and page reading run on trial, as a real run would use them; a
+    // check-in still has neither.
+    const web = (name: string): GrantedTool => ({
+      ...granted(`bot/${name}`, calls),
+      name,
+    });
+    const withWeb = async () => [web("web_search"), web("web_fetch")];
+    const onTrial = await restrictToolsForRun(
+      TRIAL,
+      "person",
+      withWeb,
+      scope,
+    )("bot");
+    expect(await onTrial[0]?.execute({})).toBe("bot/web_search ran");
+    expect(await onTrial[1]?.execute({})).toBe("bot/web_fetch ran");
+    expect(
+      await restrictToolsForRun(
+        { kind: "routine", id: "proactive:r" },
+        "person",
+        withWeb,
+        scope,
+      )("bot"),
+    ).toEqual([]);
+    calls.length = 0;
     // A live goal keeps everything, as before.
     expect(restrictToolsForRun(LIVE, "person", load, scope)).toBe(load);
 
@@ -240,6 +264,17 @@ describe("a goal's trial setting", () => {
           trial: false,
         }),
     ).toStartWith("Refused. Only the person turns a goal on for real");
+    // Nor may the turn that carries on after the person answers the goal's question.
+    const answering = responsibilityTools({
+      ...options,
+      responsibilityRunId: undefined,
+      inGoalRun: true,
+    });
+    expect(
+      await answering
+        .find((tool) => tool.name === "update_goal")
+        ?.execute({ id: "goal-1", patch: { trial: false } }),
+    ).toStartWith("Refused. Only the person turns a goal on for real");
   });
 
   test("in a conversation, only a turn the person started may take a goal off trial", async () => {
@@ -284,9 +319,13 @@ describe("a goal's trial setting", () => {
         { kind: "handoff", id: "h" } as const,
       ])
         expect(await asIf(steered)).toStartWith("Refused. Only the person");
+      // A call with no turn around it cannot say whose it is.
+      expect(await ask()).toStartWith("Refused. Only the person");
       expect(updated).toEqual([]);
       expect(await asIf({ kind: "person" })).not.toStartWith("Refused.");
-      expect(updated).toEqual([{ trial: false }]);
+      // A turn that names no initiator is a person's, as everywhere.
+      expect(await asIf(undefined)).not.toStartWith("Refused.");
+      expect(updated).toEqual([{ trial: false }, { trial: false }]);
     } finally {
       useGoalTools(null);
     }

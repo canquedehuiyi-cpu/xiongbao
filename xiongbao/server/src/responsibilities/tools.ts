@@ -40,6 +40,12 @@ export function responsibilityTools(options: {
   channelId: string;
   responsibilityRunId?: string;
   /**
+   * The turn works for the goal, not for the person: one of its runs, or the turn that carries on
+   * after the person answers its question (which may have no run to report against). Such a turn may
+   * not turn a goal on for real. Implied by `responsibilityRunId`.
+   */
+  inGoalRun?: boolean;
+  /**
    * The run is of a goal on trial. It keeps only `list_goals`, and `report_goal_progress`, which
    * records nothing then: a trial run that made a goal, changed one (taking itself off trial),
    * started one, ended one or wrote would-be actions into its progress would be acting.
@@ -55,6 +61,7 @@ export function responsibilityTools(options: {
     responsibilityRunId,
     trial,
   } = options;
+  const inGoalRun = options.inGoalRun || responsibilityRunId !== undefined;
   const identity = z.object({ id: z.string().trim().min(1).max(128) });
   async function owned(id: string) {
     const goal = await store.get(ownerUserId, id);
@@ -106,7 +113,7 @@ export function responsibilityTools(options: {
    * event it read. A conversation decides by who started the turn (`callGoalTool`).
    */
   function refuseForRealInRun(asked: boolean | undefined) {
-    if (responsibilityRunId && asked === false)
+    if (inGoalRun && asked === false)
       throw new ResponsibilityRefusedError(ONLY_THE_PERSON_TURNS_ON);
   }
   const tools = [

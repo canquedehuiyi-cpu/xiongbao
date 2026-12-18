@@ -258,16 +258,21 @@ export async function callGoalTool(
   /*
    * Making a goal work for real, or taking one off trial, is the person's: refused in a turn that
    * someone else started (a routine, a goal's run, another Bot), which could be steered into it by
-   * what it read. Unknown is allowed, as for every other goal tool: a person's own turn may carry
-   * no approval context.
+   * what it read. Only a call made inside a turn may do it, and only one that turn's initiator says
+   * is a person's (none named is a person's, as everywhere: `readInitiator`). A call with no turn
+   * around it at all cannot say whose it is, so it is refused too; the person still has the card.
    */
-  const initiator = currentApprovalContext()?.initiator;
+  const context = currentApprovalContext();
+  const initiator = context?.initiator;
   const forReal =
     name === "create_goal"
       ? input.trial === false
       : name === "update_goal" &&
         (input.patch as { trial?: unknown } | undefined)?.trial === false;
-  if (forReal && initiator && initiator.kind !== "person")
+  if (
+    forReal &&
+    (!context || (initiator !== undefined && initiator.kind !== "person"))
+  )
     return `Refused. ${ONLY_THE_PERSON_TURNS_ON}`;
   let channelId = "";
   if (name === "create_goal") {

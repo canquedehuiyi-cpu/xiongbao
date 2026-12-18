@@ -4566,6 +4566,7 @@ await startupLifecycle.run(async (startup) => {
       agentId: responsibility.agentId,
       channelId: responsibility.channelId,
       ...(responsibilityRunId ? { responsibilityRunId } : {}),
+      inGoalRun: true,
       ...(responsibility.trial ? { trial: true } : {}),
     });
     return createTurnRunner({

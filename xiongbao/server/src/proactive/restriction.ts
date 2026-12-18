@@ -51,8 +51,20 @@ export const PROACTIVE_OWN_READS: ReadonlySet<string> = new Set([
   "recall_personal_memory",
 ]);
 
-/** Whether a tool XiongBao built itself may be called by a check-in. Never true for a connector. */
-const ownRead = (name: string) => PROACTIVE_OWN_READS.has(name);
+/**
+ * XiongBao's own reads a goal on trial may call besides: searching the web and reading a page, which
+ * a goal's real run reaches for and which change nothing. Not a check-in's, which reads only what the
+ * person connected. By name, for the reason given above.
+ */
+export const TRIAL_OWN_READS: ReadonlySet<string> = new Set([
+  "web_search",
+  "web_fetch",
+]);
+
+/** Whether a tool XiongBao built itself may be called by this read-only run. Never a connector. */
+const ownRead = (name: string, initiator?: AuditInitiator | null) =>
+  PROACTIVE_OWN_READS.has(name) ||
+  (isTrialInitiator(initiator) && TRIAL_OWN_READS.has(name));
 
 function refused(name: string, initiator?: AuditInitiator | null) {
   return isTrialInitiator(initiator)
@@ -77,7 +89,7 @@ export function restrictToolsForRun(
 ): (botId: string) => Promise<GrantedTool[]> {
   if (!isReadOnlyInitiator(initiator)) return load;
   const allowedIn = (reads: CheckInReads, tool: GrantedTool) =>
-    ownRead(tool.name) || reads.has(tool.ref);
+    ownRead(tool.name, initiator) || reads.has(tool.ref);
   const trial = isTrialInitiator(initiator);
   return async (botId) => {
     const [tools, reads] = await Promise.all([
@@ -142,7 +154,7 @@ export async function guardProactiveCallback(
 ): Promise<{ text: string; isError: true } | null> {
   const initiator = input.initiator ?? input.run?.initiator ?? undefined;
   if (!isReadOnlyInitiator(initiator)) return null;
-  if (ownRead(input.name)) return null;
+  if (ownRead(input.name, initiator)) return null;
   let reads: CheckInReads;
   try {
     reads = await scope(input.actorId, input.botId);
