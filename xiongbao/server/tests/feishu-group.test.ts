@@ -9,6 +9,7 @@ import {
   feishuLeadsWithPerson,
   feishuMentionsBot,
   parseFeishuMessageEvent,
+  withoutFeishuAtTags,
 } from "../src/delivery/feishu/inbound";
 import type { ConverseResult } from "../src/delivery/router";
 import { currentTenant } from "../src/tenant/context";
@@ -389,6 +390,43 @@ describe("飞书群聊准入", () => {
     ]);
     expect(h.replies[0]?.text).toContain("不要发在群里");
     expect(h.replies[0]?.text).toContain("已经作废");
+  });
+
+  test("没 @ 机器人贴出的绑定码也作废（开了读全部群消息的应用会收到）", async () => {
+    const h = harness({ identity: null });
+    await h.inbound.handleMessageEvent(
+      groupEvent({
+        messageId: "om_1",
+        text: "绑定 ABCDEF123",
+        mentions: [],
+      }),
+    );
+    expect(h.redeemed).toEqual([]);
+    expect(h.revoked).toEqual([
+      { connectionId: expect.any(String), code: "ABCDEF123" },
+    ]);
+    expect(h.replies[0]?.text).toContain("已经作废");
+  });
+
+  test("员工回复里的 <at> 标签发到群里不再是真的 @", async () => {
+    const h = harness({
+      converse: () => ({
+        kind: "replied",
+        binding: {} as never,
+        inboxId: "in_1",
+        replyText: '通知：<at user_id="all">所有人</at> 下午三点开会',
+        extras: { approvals: [], questions: [] },
+      }),
+    });
+    await h.inbound.handleMessageEvent(
+      groupEvent({ messageId: "om_1", text: "@_user_1 @代码熊 写个开会通知" }),
+    );
+    const text = h.replies[0]?.text ?? "";
+    expect(text).toContain("下午三点开会");
+    expect(text).not.toMatch(/<at\b/i);
+    expect(
+      withoutFeishuAtTags("<AT user_id='ou_x'></AT> < at id=all>"),
+    ).not.toMatch(/<\s*at\b/i);
   });
 
   test("已绑定的人 @ 机器人派活：在话题自己的对话里、按群聊跑，回复回到话题", async () => {

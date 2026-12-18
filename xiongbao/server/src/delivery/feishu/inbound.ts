@@ -324,6 +324,14 @@ export function feishuLeadsWithPerson(
  * 群消息去掉对机器人的 @ 后的正文：@ 别人的占位还原成「@名字」，@所有人还原成「@所有人」，免得意思变了。
  * 不知道机器人的 open_id 时去掉所有 @ 占位（和私聊一样）。
  */
+/**
+ * 飞书文本消息里的「<at user_id="…">」会被当成真的 @（`user_id="all"` 就是 @所有人）。发到群里的员工回复
+ * 在 `<` 后插一个零宽空格，看起来一样，但不再是标签。
+ */
+export function withoutFeishuAtTags(text: string): string {
+  return text.replace(/<(?=\s*at\b)/giu, "<\u200b");
+}
+
 export function feishuGroupBody(
   rawText: string,
   mentions: readonly FeishuMention[],
@@ -1007,7 +1015,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
    * - 没 @ 机器人的群消息：不是对它说的，一律不理（应用只开「接收群聊中 @ 机器人的消息」时根本收不到）。
    * - @ 了机器人、发消息的人没绑定：在话题里提醒去私聊绑定，每人每群每天一次。
    * - @ 了机器人、发消息的人已绑定：按本人派活，见 `dispatchGroupTurn`。
-   * - 在群里发绑定码：不兑换，提醒私聊并重新生成（码已经被群里的人看到了）。
+   * - 在群里发绑定码（不管 @ 没 @ 机器人）：不兑换，立即作废，提醒私聊并重新生成。
    */
   async function handleGroupMessage(
     parsed: FeishuParsedMessage,
@@ -1018,13 +1026,12 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
     const chatId = parsed.chatId;
     if (!chatId) return { handled: true };
     const botOpenId = await deps.client.botOpenId(creds);
-    if (!feishuMentionsBot(parsed.mentions, botOpenId))
-      return { handled: true };
+    // 发到群里的话：员工写的「<at …>」在飞书文本里会变成真的 @（甚至 @所有人），先拆掉。
     const reply = (text: string) =>
       deps.client.replyText({
         ...creds,
         messageId: parsed.messageId,
-        text,
+        text: withoutFeishuAtTags(text),
         inThread: true,
       });
     const body =
@@ -1035,7 +1042,8 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
     if (posted?.[1]) {
       /*
        * Everyone in the group has seen it, so it is spent before anything is said: a member who DMs it
-       * a moment later must not bind their own account to the poster's.
+       * a moment later must not bind their own account to the poster's. Whether or not it @-mentions
+       * the bot: an app allowed to read every group message gets one that does not.
        */
       await deps.store.revokeLinkCode({
         connectionId: connection.id,
@@ -1046,6 +1054,8 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       );
       return { handled: true };
     }
+    if (!feishuMentionsBot(parsed.mentions, botOpenId))
+      return { handled: true };
     const identity = await deps.store.identityByPlatformUser(
       connection.id,
       parsed.openId,

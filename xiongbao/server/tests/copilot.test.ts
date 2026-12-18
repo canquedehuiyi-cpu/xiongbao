@@ -45,6 +45,7 @@ import {
   createRequestAgents,
   generativeUiMiddlewares,
   type LoadInstructions,
+  mountCopilotRuntime,
   onXiongBaoRunner,
   registeredAgentFromRow,
   resolveRuntimeAgents,
@@ -59,6 +60,7 @@ import {
 } from "../src/models/runtime-resolver";
 import { grantedToolGuidance } from "../src/plugins/tools";
 import { loadTenantPackage } from "../src/tenant-package";
+import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { UNTRUSTED_GUIDANCE } from "../src/untrusted-content";
 import { testEnvironment } from "./support/environment";
 import { fetchDouble } from "./support/fetch-double";
@@ -1051,6 +1053,47 @@ describe("standing agent roles", () => {
     expect(checked).toEqual(["thread-group", "thread-own", "thread-group"]);
     // The runtime still reads the body it was sent.
     expect(await groupRequest.json()).toEqual({ threadId: "thread-group" });
+  });
+
+  test("builds a Bot a hop asks for as a run in the conversation that asked, when that is a group thread's", async () => {
+    // The hop's answer goes back to the asking conversation, so a group thread's gets no private context.
+    const contexts: unknown[] = [];
+    const runtime = mountCopilotRuntime(
+      loadConfig(testEnvironment()),
+      {
+        resolveAgentsForActor: async () => ({}),
+        resolveAgentForActor: async (_actor, _botId, context) => {
+          contexts.push(context);
+          return {} as never;
+        },
+      },
+      async () => ({ id: "user-7", name: "user-7" }),
+      async () => ({ id: "user-7", role: "user" as const }),
+      {
+        localRunner: new PostgresAgentRunner({} as never),
+        isImThread: async (threadId) => threadId === "thread-group",
+      },
+    );
+    const actor = { id: "user-7", role: "user" as const };
+    const initiator = { kind: "routine", id: "follow-up:1" } as const;
+    await runtime.agentFor({
+      actor,
+      botId: "bot",
+      initiator,
+      threadId: "thread-group",
+    });
+    await runtime.agentFor({
+      actor,
+      botId: "bot",
+      initiator,
+      threadId: "thread-own",
+    });
+    await runtime.agentFor({ actor, botId: "bot", initiator });
+    expect(contexts).toEqual([
+      { initiator, imThread: true },
+      { initiator },
+      { initiator },
+    ]);
   });
 
   test("rebuilds each agent from the loader so an edited role applies to the next run", async () => {

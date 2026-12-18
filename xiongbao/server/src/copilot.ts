@@ -4292,6 +4292,8 @@ export type MountedCopilotRuntime = {
     actor: AgentActor;
     botId: string;
     initiator?: AuditInitiator;
+    /** The conversation the answer goes back to: a chat app group thread's builds it without private context. */
+    threadId?: string;
   }) => Promise<AbstractAgent | null>;
   /** The conversation so far, read on the backend this deployment mounted. */
   history: (input: {
@@ -4393,6 +4395,8 @@ export function mountCopilotRuntime(
     actor: AgentActor;
     botId: string;
     initiator?: AuditInitiator;
+    /** The conversation the answer goes back to (`MountedCopilotRuntime.agentFor`). */
+    threadId?: string;
   }): Promise<AbstractAgent | null> => {
     /*
      * In the frame of the person it is for, ALL of it — the roster, what the Bot holds, its model
@@ -4400,9 +4404,14 @@ export function mountCopilotRuntime(
      * delivery's frame, and this says whose Bot it is rather than leaning on which frame that is.
      */
     try {
-      return await runAsRuntimeActor(input.actor, () =>
+      return await runAsRuntimeActor(input.actor, async () =>
         resolver.resolveAgentForActor(input.actor, input.botId, {
           initiator: input.initiator,
+          ...(input.threadId &&
+          options.isImThread &&
+          (await options.isImThread(input.threadId))
+            ? { imThread: true }
+            : {}),
         }),
       );
     } catch (error) {
