@@ -544,6 +544,7 @@ tests/sign-resume.test.tsx
 tests/skill-creator-slug.test.ts
 tests/skill-form.test.ts
 tests/skill-group-grant.test.tsx
+tests/skill-md-import.test.tsx
 tests/skill-proposal.test.ts
 tests/skills-read-failure.test.tsx
 tests/skills-screen-installed.test.tsx

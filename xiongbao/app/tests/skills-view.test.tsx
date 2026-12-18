@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import { SkillView } from "@/components/skills/skill-view";
 
 /**
@@ -40,6 +40,7 @@ type Row = {
   blockedReason?: string | null;
   blockedReasonRef?: string | null;
   tools?: string[];
+  origin?: string;
 };
 
 const skill = (row: Row) => ({
@@ -49,7 +50,7 @@ const skill = (row: Row) => ({
   title: row.title,
   summary: row.summary ?? "",
   instructions: row.instructions ?? "",
-  origin: "xiongbao-package",
+  origin: row.origin ?? "xiongbao-package",
   installedBy: null,
   runnable: row.runnable ?? "full",
   blockedReason: row.blockedReason ?? null,
@@ -184,4 +185,62 @@ test("读不到技能列表时说明读不到，而不是断言它不存在", as
   const alert = await view.findByRole("alert");
   expect(alert.textContent ?? "").toContain("读不到这个技能");
   expect(view.queryByText(/不在了/)).toBeNull();
+});
+
+test("自己的技能能导出成 SKILL.md：下载的就是标准技能包的那份文件", async () => {
+  const blobs: Blob[] = [];
+  const downloads: string[] = [];
+  const { createObjectURL, revokeObjectURL } = URL;
+  const click = HTMLAnchorElement.prototype.click;
+  URL.createObjectURL = (blob: Blob) => {
+    blobs.push(blob);
+    return "blob:skill";
+  };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+    downloads.push(this.download);
+  };
+  try {
+    const view = renderView("report-writer", [
+      {
+        slug: "report-writer",
+        title: "写周报",
+        summary: "把一周的活攒成一份周报。",
+        instructions: "第一步：读本周的提交。",
+        origin: "yours",
+      },
+    ]);
+    fireEvent.click(await view.findByRole("button", { name: "导出 SKILL.md" }));
+    expect(downloads).toEqual(["SKILL.md"]);
+    expect(await blobs[0]?.text()).toBe(
+      [
+        "---",
+        "name: report-writer",
+        'description: "把一周的活攒成一份周报。"',
+        "---",
+        "",
+        "# 写周报",
+        "",
+        "第一步：读本周的提交。",
+        "",
+      ].join("\n"),
+    );
+  } finally {
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+    HTMLAnchorElement.prototype.click = click;
+  }
+});
+
+test("包里带来的技能不给导出：它的许可跟着那个包走", async () => {
+  const view = renderView("from-package", [
+    {
+      slug: "from-package",
+      title: "包里的技能",
+      instructions: "正文。",
+      origin: "xiongbao-package",
+    },
+  ]);
+  expect(await view.findByText("包里的技能")).toBeTruthy();
+  expect(view.queryByRole("button", { name: "导出 SKILL.md" })).toBeNull();
 });
