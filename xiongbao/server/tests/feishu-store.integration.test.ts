@@ -235,6 +235,30 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
     });
     expect(bindBob.ok).toBe(true);
 
+    // 发到群里的绑定码立即作废（入站不在谁的帧里）：之后谁私聊发来都兑不了，作废第二次也不算数
+    const postedCode = await runAsTenant(alice, () =>
+      store.createLinkCode({ connectionId: connId, userId: alice }),
+    );
+    expect(
+      await store.revokeLinkCode({
+        connectionId: connId,
+        code: postedCode.code.toLowerCase(),
+      }),
+    ).toBe(true);
+    expect(
+      await store.revokeLinkCode({
+        connectionId: connId,
+        code: postedCode.code,
+      }),
+    ).toBe(false);
+    const afterPosted = await store.redeemLinkCode({
+      connectionId: connId,
+      platform: "feishu",
+      code: postedCode.code,
+      platformUserId: `ou_colleague_${suite}`,
+    });
+    expect(afterPosted).toEqual({ ok: false, reason: "invalid_or_expired" });
+
     // RLS 隔离：Bob 看不到 Alice 的 chat_identities 行
     const bobSeesAliceIdentity = await runAsTenant(bob, () =>
       database

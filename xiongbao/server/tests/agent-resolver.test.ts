@@ -428,3 +428,93 @@ describe("a tool allow-list", () => {
       expect(narrowed).toContain(name);
   });
 });
+
+/*
+ * 群话题那段对话里跑的一轮，不管是谁发起的（员工自己约的跟进、接着跑的审批、网页里接着聊）：它写下的历史就是
+ * 群里下一次回答依据的历史，所以和群里问的一轮一样，不给记忆工具，也带"群里人人看得见"的说明。模型是本地的 aimock。
+ */
+describe("a run in a chat app group thread's conversation", () => {
+  let llm: LLMock;
+  let bodies: { tools: string[]; text: string }[];
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(async () => {
+    llm = new LLMock({ host: "127.0.0.1", port: 0 });
+    bodies = [];
+    llm.on({ predicate: () => true }, (request: ChatCompletionRequest) => {
+      const body = request as unknown as {
+        tools?: { function?: { name?: string } }[];
+      };
+      bodies.push({
+        tools: (body.tools ?? []).map((tool) => tool.function?.name ?? ""),
+        text: JSON.stringify(request),
+      });
+      return { content: "好了。" };
+    });
+    saved.OPENAI_BASE_URL = process.env.OPENAI_BASE_URL;
+    saved.XIONGBAO_PROMPT_SLIM = process.env.XIONGBAO_PROMPT_SLIM;
+    process.env.OPENAI_BASE_URL = `${await llm.start()}/v1`;
+    process.env.XIONGBAO_PROMPT_SLIM = "off";
+  });
+
+  afterEach(async () => {
+    await llm.stop();
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  const held = (ref: string): GrantedTool => ({
+    name: ref.replace("/", "__"),
+    ref,
+    description: `The ${ref} tool.`,
+    parameters: z.object({}),
+    execute: async () => "ok",
+  });
+
+  async function sent(context: {
+    initiator: AuditInitiator;
+    imThread?: boolean;
+  }) {
+    const resolver = createActorAgentResolver({
+      loadAgents: async () => [
+        { id: "bot", name: "员工", type: "built_in", systemPrompt: "做事。" },
+      ],
+      model: { provider: "openai", defaultModel: "gpt-5.5" },
+      resolveModelApiKey: async () => "test-key",
+      loadToolsForActor: () => async () => [
+        held("memory/recall_personal_memory"),
+        held("linear/list_issues"),
+      ],
+    });
+    const agent = await resolver.resolveAgentForActor(
+      { id: "owner", role: "user" },
+      "bot",
+      context,
+    );
+    const run = agent.clone();
+    run.threadId = "thread-group";
+    run.setMessages([
+      { id: "ask", role: "user", content: "到点了，跟进一下。" },
+    ]);
+    await run.runAgent({}, { onEvent: () => undefined });
+    const seen = bodies.at(-1);
+    if (!seen) throw new Error("the model was never asked");
+    return seen;
+  }
+
+  test("is offered no memory tools and is told the group reads what it writes, whoever started it", async () => {
+    const followUp: AuditInitiator = { kind: "routine", id: "follow-up:1" };
+    const own = await sent({ initiator: followUp });
+    expect(own.tools).toContain("memory__recall_personal_memory");
+    expect(own.text).not.toContain("chat app group");
+
+    const inThread = await sent({ initiator: followUp, imThread: true });
+    expect(inThread.tools).not.toContain("memory__recall_personal_memory");
+    expect(inThread.tools).toContain("linear__list_issues");
+    expect(inThread.text).toContain(
+      "This conversation belongs to a thread in a chat app group",
+    );
+  });
+});

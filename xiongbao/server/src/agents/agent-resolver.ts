@@ -21,6 +21,11 @@ import {
   type SignRun,
   type ToolSelection,
 } from "../copilot";
+import {
+  ImGroupContextMiddleware,
+  isImGroupInitiator,
+  withoutMemoryTools,
+} from "../delivery/im-group";
 import type { LoadPersonalMemory } from "../memory/tools";
 import type { AgentModelResolver } from "../models/runtime-resolver";
 import { NameContextMiddleware } from "../people/name-context";
@@ -51,6 +56,13 @@ export type AgentResolutionContext = {
    * subagent, it has no coordination either: no other Bot, no person, no subagent of its own.
    */
   toolAllowList?: ReadonlySet<string>;
+  /**
+   * The run is in a chat app group thread's own conversation (`delivery/im-group.ts`), whoever started
+   * it: a follow-up the Bot scheduled, an approval carried on, a turn added in the browser. What it
+   * writes there is the history the group's next reply is written from, so it is built as a turn asked
+   * in the group is, without the person's private context. Set by the caller that knows the thread.
+   */
+  imThread?: boolean;
 };
 
 export class CoworkerUnavailableError extends Error {}
@@ -171,8 +183,19 @@ export function createActorAgentResolver(
      * lists is what a real run would have reached for.
      */
     const readOnly = isReadOnlyInitiator(context?.initiator);
+    /*
+     * Asked in a chat app's group, or run in a group thread's own conversation, whose history the
+     * group's replies are written from: no private memory in its context, no 分身 information sources
+     * and no current project (`delivery/im-group.ts`), no memory tools, and told that the group reads
+     * what it writes. A run asked in the group has its memory tools left out where its tools are
+     * loaded (by its initiator); any other run in such a conversation has them left out here.
+     */
+    const askedInGroup = isImGroupInitiator(context?.initiator);
+    const inGroup = askedInGroup || context?.imThread === true;
     const runnable = readOnly ? registered.map(onXiongBaoRunner) : registered;
-    const granted = deps.loadToolsForActor?.(actor.id, context?.initiator);
+    const loaded = deps.loadToolsForActor?.(actor.id, context?.initiator);
+    const granted =
+      loaded && inGroup && !askedInGroup ? withoutMemoryTools(loaded) : loaded;
     const allowed = context?.toolAllowList;
     /** No coordination: a subagent's run, and a run held to an allow-list. */
     const alone = context?.subagent || allowed !== undefined;
@@ -210,17 +233,23 @@ export function createActorAgentResolver(
       context?.initiator,
       deps.loadAttachmentForActor?.(actor.id),
       deps.markAttachmentsSentForActor?.(actor.id),
-      deps.loadPersonalMemoryForActor?.(actor.id),
+      inGroup ? undefined : deps.loadPersonalMemoryForActor?.(actor.id),
       deps.recordToolLimitRefusalForActor?.(actor.id, context?.initiator),
       context?.holdsTools,
       deps.pickedModelForActor?.(actor.id, context?.initiator),
       deps.resolveAgentModel,
-      deps.loadAvatarSourcesForActor?.(actor.id),
-      deps.loadCurrentProjectForActor?.(actor.id),
+      inGroup ? undefined : deps.loadAvatarSourcesForActor?.(actor.id),
+      inGroup ? undefined : deps.loadCurrentProjectForActor?.(actor.id),
       deps.recordContextBreakdownForActor?.(actor.id),
       // 子代理在自己的线程里跑一段，它的历史不压缩。
       context?.subagent ? undefined : deps.compactionForActor?.(actor.id),
     ).then((agents) => {
+      if (inGroup) {
+        for (const registeredAgent of runnable) {
+          if (registeredAgent.type !== "built_in") continue;
+          agents[registeredAgent.id]?.use(new ImGroupContextMiddleware());
+        }
+      }
       const loadName = deps.loadNameForActor;
       if (loadName) {
         for (const registeredAgent of runnable) {

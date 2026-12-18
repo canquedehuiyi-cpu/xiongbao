@@ -76,7 +76,12 @@ function delivery(
   }> = [];
   const lockCalls: string[] = [];
   const released: string[] = [];
-  const builtFor: { actorId: string; botId: string; fromBotId: string }[] = [];
+  const builtFor: {
+    actorId: string;
+    botId: string;
+    fromBotId: string;
+    threadId?: string;
+  }[] = [];
   return {
     requests,
     lockCalls,
@@ -1058,7 +1063,7 @@ describe("a history read that fails", () => {
 });
 
 describe("what the trail is told started the hop", () => {
-  test("the addressed Bot is built for the Bot that handed the work on", async () => {
+  test("the addressed Bot is built for the Bot that handed the work on, for the conversation that asked", async () => {
     const { delivery: deliver, builtFor } = delivery(FINISHED);
 
     await runAsTenant(WORK.actorId, () =>
@@ -1070,8 +1075,14 @@ describe("what the trail is told started the hop", () => {
       }),
     );
 
+    // The asking conversation, so a hop asked in a chat app group thread's is built as a run there.
     expect(builtFor).toEqual([
-      { actorId: "user-1", botId: "researcher", fromBotId: "assistant" },
+      {
+        actorId: "user-1",
+        botId: "researcher",
+        fromBotId: "assistant",
+        threadId: WORK.threadId,
+      },
     ]);
   });
 });

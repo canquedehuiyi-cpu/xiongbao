@@ -327,7 +327,11 @@ export type CoordinationRunAuthority = {
  * or something that named an id when it kicked the work off. A handoff's own initiator is
  * layered on top of this union below, carrying one of these roots as its optional origin. */
 const rootInitiator = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("person") }),
+  z.object({
+    kind: z.literal("person"),
+    // Asked in a chat app's group: the work it hands on stays without the person's private memory.
+    audience: z.literal("im_group").optional(),
+  }),
   z.object({ kind: z.literal("deployment") }),
   z.object({ kind: z.literal("routine"), id: z.string().min(1) }),
   z.object({

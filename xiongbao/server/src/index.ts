@@ -331,6 +331,13 @@ import { createChatAppStore } from "./delivery/feishu/store";
 import { createFeishuTransport } from "./delivery/feishu/transport";
 import { createFeishuWsRunner } from "./delivery/feishu/ws";
 import {
+  createImThreadCheck,
+  IM_GROUP_INITIATOR,
+  memoryRefusalForCallback,
+  withoutMemoryInImGroup,
+  withoutMemoryInImThread,
+} from "./delivery/im-group";
+import {
   backgroundMessageHandler,
   createFeishuWsEventHandler,
   createInboundTasks,
@@ -2768,6 +2775,9 @@ await startupLifecycle.run(async (startup) => {
     },
     ingestion: memoryIngestion,
   });
+  /** Whether a thread is a chat app group thread's own conversation, which is never given memory. */
+  const isImThread = createImThreadCheck(database);
+  const loadMemoryForActor = memoryRuntime.loadForActor;
   startup.acquireSync(
     () => repeatAfterEach(memoryRuntime.sweep, 60_000),
     (resource) => resource.stop(),
@@ -3612,6 +3622,7 @@ await startupLifecycle.run(async (startup) => {
     depth,
     subagent,
     toolAllowList,
+    threadId,
   }: {
     ownerUserId: string;
     agentId: string;
@@ -3621,17 +3632,22 @@ await startupLifecycle.run(async (startup) => {
     subagent?: boolean;
     /** Only these of the Bot's tools, and no coordination (a project wiki round). */
     toolAllowList?: ReadonlySet<string>;
+    /** The conversation the turn runs in: a chat app group thread's is built without private context. */
+    threadId?: string;
   }) => {
     const actor = await actorFor(ownerUserId);
     let agent: AbstractAgent | undefined;
     try {
       // In the owner's frame, the whole build: the roster, what the Bot holds, its model binding.
-      agent = await runAsTenant(actor.id, () =>
+      agent = await runAsTenant(actor.id, async () =>
         actorAgentResolver.resolveAgentForActor(actor, agentId, {
           initiator,
           depth,
           ...(subagent ? { subagent } : {}),
           ...(toolAllowList ? { toolAllowList } : {}),
+          ...(threadId && (await isImThread(threadId))
+            ? { imThread: true }
+            : {}),
         }),
       );
     } catch (error) {
@@ -4397,9 +4413,13 @@ await startupLifecycle.run(async (startup) => {
       restrictToolsForRun(
         initiator,
         actorId,
-        withoutGoalCopiesInGoalRun(
+        withoutMemoryInImGroup(
           initiator,
-          loadToolsForActor(actorId, initiator),
+          withoutGoalCopiesInGoalRun(
+            initiator,
+            loadToolsForActor(actorId, initiator),
+          ),
+          isImThread,
         ),
         checkInScope,
       ),
@@ -4450,8 +4470,15 @@ await startupLifecycle.run(async (startup) => {
     // The files on a message, and that they went out in a send — only the person's own.
     loadAttachmentForActor,
     markAttachmentsSentForActor,
-    ...(memoryRuntime.loadForActor
-      ? { loadPersonalMemoryForActor: memoryRuntime.loadForActor }
+    /*
+     * Never in a chat app group thread's own conversation, whoever runs a turn there: its replies go
+     * back to that group (`delivery/im-group.ts`).
+     */
+    ...(loadMemoryForActor
+      ? {
+          loadPersonalMemoryForActor: (actorId: string) =>
+            withoutMemoryInImThread(loadMemoryForActor(actorId), isImThread),
+        }
       : {}),
     recordToolLimitRefusalForActor: toolLimitRecorder(bootAuditStore),
     resolveAgentModel,
@@ -4492,6 +4519,8 @@ await startupLifecycle.run(async (startup) => {
       },
       // The thread store, and the runtime's runner: one object, `threads/postgres-runner.ts`.
       localRunner: localThreadRunner,
+      // A turn added in the browser to a Feishu group thread's own conversation gets no private context.
+      isImThread,
       // Off by default: only with the deployment switch on is a chat that asks for it run by the server.
       ...(config.chatServerComputerTools
         ? {
@@ -4943,6 +4972,9 @@ await startupLifecycle.run(async (startup) => {
         { id: `delivery-input:${input.runId}` },
       );
       await channelStore.signalBusy(input.threadId, true);
+      // Asked in a chat app's group: run without the person's private context, and told so
+      // (`delivery/im-group.ts`). The message is kept as the person wrote it.
+      const inGroup = input.audience === "im_group";
       try {
         const result = await continuationRunner({
           ownerUserId: input.ownerUserId,
@@ -4957,7 +4989,7 @@ await startupLifecycle.run(async (startup) => {
             role: "user",
             content: input.text,
           },
-          initiator: PERSON_INITIATOR,
+          initiator: inGroup ? IM_GROUP_INITIATOR : PERSON_INITIATOR,
           signal: input.signal,
         });
         if (result.replyText)
@@ -6615,13 +6647,25 @@ await startupLifecycle.run(async (startup) => {
         const text = await followUp.execute(input.args);
         return { text, isError: text.startsWith(REFUSAL_MARKER) };
       }
-      const { name, args, botId, actorId, initiator } = input;
+      const { name, args, botId, actorId, initiator, run } = input;
       const memory = offeredMemoryTools(config.edition, {
         store: personalMemoryStore,
         ingestion: memoryIngestion,
         ownerUserId: actorId,
         agentId: botId,
       }).find((candidate) => candidate.name === name);
+      /*
+       * A run asked in a chat app's group, or run in a group thread's own conversation, is not offered
+       * memory; a remote Bot calling it anyway is refused. The thread is the one this deployment signed.
+       */
+      const groupRefusal = await memoryRefusalForCallback(
+        name,
+        initiator,
+        memory !== undefined,
+        run.threadId,
+        isImThread,
+      );
+      if (groupRefusal) return { text: groupRefusal, isError: true };
       if (memory) {
         const text = await memory.execute(args);
         return { text, isError: text.startsWith(REFUSAL_MARKER) };

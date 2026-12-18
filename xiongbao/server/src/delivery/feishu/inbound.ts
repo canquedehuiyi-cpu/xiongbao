@@ -59,7 +59,8 @@ import type { ChatAppStore } from "./store";
  * - 支持 WebSocket 长连接与验签 Webhook 双入口共用同一套业务处理。
  * - 安全边界：
  *   1. 发送者只采信事件中验签/长连接鉴权后的结构化 `open_id`。
- *   2. 群聊默认拒答并引导私聊，防止跨成员权限与共享边界泄露。
+ *   2. 群聊只接 @ 了机器人、且发消息的人已绑定的消息，按那个人自己派活（`handleGroupMessage`）：
+ *      在这个群话题自己的对话里跑，不用本人私聊那段对话，不带本人的私人记忆；审批私聊发给本人。
  *   3. 识别绑定身份后立刻校验 `isPersonTenant(identity.tenantId)` 并切入 `runAsTenant(identity.tenantId, ...)`；
  *      所有对话、审批、任务操作均只在该本人帧中执行。
  *   4. 卡片按钮令牌经 AES-256-GCM 解封并校验 `connectionId` 与 `ownerUserId`；审批统一经
@@ -68,10 +69,23 @@ import type { ChatAppStore } from "./store";
  */
 
 const PICK_LIMIT = 5;
+/** 群里一条回复最多这么长，更长的截断并指向网页里的完整对话：群聊里刷屏没人看。 */
+const GROUP_REPLY_CHARS = 800;
+/** 群聊话题对话名里取正文的前这么多字。 */
+const GROUP_TITLE_CHARS = 20;
+/** 没绑定的人在群里 @ 机器人：每人每群每天只提醒一次；记这么多条后清空重来。 */
+const GROUP_NUDGE_MEMORY = 5_000;
 const PICK_TOKEN_TTL_MS = 10 * 60 * 1000;
 const RETURN_REASON_CHARS = 500;
 const AFTER_NAME = /^[\s,，:：、]+/u;
 const LINK_COMMAND = /^(?:绑定|link)[\s:：]+([A-Za-z0-9_-]{6,64})$/iu;
+
+/** 群消息里的一处 @：`key` 是正文里的占位（`@_user_1`），`openId` 是被 @ 的人或机器人。 */
+export type FeishuMention = {
+  key: string;
+  openId: string | null;
+  name: string;
+};
 
 export type FeishuParsedMessage = {
   eventId: string | null;
@@ -79,7 +93,16 @@ export type FeishuParsedMessage = {
   openId: string;
   chatType: string;
   messageType: string;
+  /** 去掉所有 @ 占位后的文字（私聊用）。 */
   text: string | null;
+  /** 群聊：群 id；私聊也有，但不用。 */
+  chatId: string | null;
+  /** 群聊：这条消息所在话题的根消息；不在话题里时为 null。 */
+  rootId: string | null;
+  /** 群聊：这条消息里的 @。 */
+  mentions: FeishuMention[];
+  /** 带 @ 占位的原文，群聊按 `mentions` 还原成「@名字」。 */
+  rawText: string | null;
 };
 
 export type FeishuParsedCardAction = {
@@ -97,6 +120,7 @@ export type FeishuInboundDeps = {
     | "getConnection"
     | "identityByPlatformUser"
     | "redeemLinkCode"
+    | "revokeLinkCode"
     | "setLastAgent"
     | "claimMessage"
     | "releaseMessage"
@@ -106,12 +130,20 @@ export type FeishuInboundDeps = {
   ): Promise<{ appId: string; appSecret: string } | null>;
   client: Pick<
     FeishuClient,
-    "sendText" | "sendCard" | "updateCard" | "getUserDisplayName"
+    | "sendText"
+    | "sendCard"
+    | "updateCard"
+    | "getUserDisplayName"
+    | "replyText"
+    | "botOpenId"
   >;
   signer: CardActionSigner;
   deliveries: Pick<DeliveryStore, "bind">;
   router: Pick<DeliveryRouter, "converse">;
-  channels: Pick<ChannelStore, "direct" | "list">;
+  channels: Pick<
+    ChannelStore,
+    "direct" | "list" | "forImThread" | "imThreadAgent"
+  >;
   bots: Pick<AgentProfileStore, "get" | "list">;
   actorFor(userId: string): Promise<AgentActor>;
   scopeFor: DeliveryScopeResolver;
@@ -212,15 +244,31 @@ export function parseFeishuMessageEvent(
   if (!openId || !messageId) return null;
 
   let text: string | null = null;
+  let rawText: string | null = null;
   if (messageType === "text") {
     const contentRaw = asString(message?.content) ?? "";
     try {
       const parsed: unknown = JSON.parse(contentRaw);
       if (isRecord(parsed) && typeof parsed.text === "string") {
+        rawText = parsed.text;
         text = stripFeishuMentionKeys(parsed.text);
       }
     } catch {
       text = null;
+    }
+  }
+  const mentions: FeishuMention[] = [];
+  if (Array.isArray(message?.mentions)) {
+    for (const item of message.mentions) {
+      if (!isRecord(item)) continue;
+      const key = asString(item.key)?.trim();
+      if (!key) continue;
+      const id = isRecord(item.id) ? item.id : undefined;
+      mentions.push({
+        key,
+        openId: asString(id?.open_id)?.trim() || null,
+        name: asString(item.name)?.trim() ?? "",
+      });
     }
   }
   return {
@@ -230,7 +278,76 @@ export function parseFeishuMessageEvent(
     chatType,
     messageType,
     text,
+    chatId: asString(message?.chat_id)?.trim() || null,
+    rootId: asString(message?.root_id)?.trim() || null,
+    mentions,
+    rawText,
   };
+}
+
+/**
+ * 群消息是不是 @ 了这个机器人：只认机器人自己的 open_id。取不到机器人信息时一律不算（不接活）：
+ * 应用开了「读取群里全部消息」时，@ 同事的消息也会推过来，不能当成对机器人说的。只 @所有人 也不算。
+ */
+export function feishuMentionsBot(
+  mentions: readonly FeishuMention[],
+  botOpenId: string | null,
+): boolean {
+  if (!botOpenId) return false;
+  return mentions.some((mention) => mention.openId === botOpenId);
+}
+
+/**
+ * 群消息去掉对机器人的 @ 之后，开头是不是 @ 了群里的某个人（不是员工名）：只看开头那一处 @ 占位，
+ * 正文里别处 @ 的人不算。
+ */
+export function feishuLeadsWithPerson(
+  rawText: string,
+  mentions: readonly FeishuMention[],
+  botOpenId: string | null,
+): boolean {
+  const byKey = new Map(mentions.map((mention) => [mention.key, mention]));
+  let rest = rawText.trimStart();
+  for (;;) {
+    const lead = /^@_(?:user_\d+|all)/.exec(rest)?.[0];
+    if (!lead) return false;
+    const mention = byKey.get(lead);
+    if (mention && mention.openId === botOpenId) {
+      rest = rest.slice(lead.length).trimStart();
+      continue;
+    }
+    return lead === "@_all" || mention !== undefined;
+  }
+}
+
+/**
+ * 群消息去掉对机器人的 @ 后的正文：@ 别人的占位还原成「@名字」，@所有人还原成「@所有人」，免得意思变了。
+ * 不知道机器人的 open_id 时去掉所有 @ 占位（和私聊一样）。
+ */
+/**
+ * 飞书文本消息里的「<at user_id="…">」会被当成真的 @（`user_id="all"` 就是 @所有人）。发到群里的员工回复
+ * 在 `<` 后插一个零宽空格，看起来一样，但不再是标签。
+ */
+export function withoutFeishuAtTags(text: string): string {
+  return text.replace(/<(?=\s*at\b)/giu, "<\u200b");
+}
+
+export function feishuGroupBody(
+  rawText: string,
+  mentions: readonly FeishuMention[],
+  botOpenId: string | null,
+): string {
+  if (!botOpenId) return stripFeishuMentionKeys(rawText);
+  const byKey = new Map(mentions.map((mention) => [mention.key, mention]));
+  return rawText
+    .replace(/@_(?:user_\d+|all)/g, (key) => {
+      if (key === "@_all") return "@所有人";
+      const mention = byKey.get(key);
+      if (!mention || mention.openId === botOpenId) return "";
+      return mention.name ? `@${mention.name}` : "";
+    })
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
 }
 
 export function parseFeishuCardActionEvent(
@@ -255,6 +372,15 @@ export function parseFeishuCardActionEvent(
     }
   }
   return { openId, actionToken, formValue };
+}
+
+/** 一个群话题的 key：每人每位员工在这个话题里一段专属对话（`ChannelStore.forImThread`）。 */
+function feishuThreadKey(
+  connectionId: string,
+  chatId: string,
+  rootId: string,
+): string {
+  return `feishu:${connectionId}:${chatId}:${rootId}`;
 }
 
 function appLink(base: string | null | undefined, path: string): string | null {
@@ -636,10 +762,386 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
     if (!connection || connection.status === "disabled") return;
     const creds = await deps.resolveSecret(connection);
     if (!creds) return;
+    if (parsed.chatType !== "p2p") {
+      // 群里只回 @ 了机器人的消息，在它的话题里回，不私聊一个可能没绑定的人。
+      const botOpenId = await deps.client.botOpenId(creds);
+      if (!feishuMentionsBot(parsed.mentions, botOpenId)) return;
+      await deps.client.replyText({
+        ...creds,
+        messageId: parsed.messageId,
+        text: INBOUND_FAILED_TEXT,
+        inThread: true,
+      });
+      return;
+    }
     await deps.client.sendText({
       ...creds,
       openId: parsed.openId,
       text: INBOUND_FAILED_TEXT,
+    });
+  }
+
+  /** 没绑定的人在群里 @ 机器人：`群:人` → 上次提醒的日期（UTC）。只在本进程里记，重启后最多多提醒一次。 */
+  const groupNudges = new Map<string, string>();
+  /** 群里已经回过提醒的消息 id（`firstGroupNotice`）。 */
+  const groupNotices = new Set<string>();
+
+  /** 群里同一条消息只回一次提醒（飞书重投同一事件时不再回）。 */
+  function firstGroupNotice(messageId: string): boolean {
+    if (groupNotices.has(messageId)) return false;
+    if (groupNotices.size >= GROUP_NUDGE_MEMORY) groupNotices.clear();
+    groupNotices.add(messageId);
+    return true;
+  }
+
+  function firstGroupNudgeToday(chatId: string, openId: string): boolean {
+    const day = now().toISOString().slice(0, 10);
+    const key = `${chatId}:${openId}`;
+    if (groupNudges.get(key) === day) return false;
+    if (groupNudges.size >= GROUP_NUDGE_MEMORY) groupNudges.clear();
+    groupNudges.set(key, day);
+    return true;
+  }
+
+  /** 群里的一条回复：太长就截断，并指向网页里的完整对话。 */
+  function clipForGroup(text: string, link: string | null): string {
+    const chars = Array.from(text);
+    if (chars.length <= GROUP_REPLY_CHARS) return text;
+    const head = chars.slice(0, GROUP_REPLY_CHARS).join("").trimEnd();
+    return `${head}……\n（回复太长，完整内容请到${shortName()}里看${link ? `：${link}` : "。"}）`;
+  }
+
+  /**
+   * 群里这条消息找哪位员工：开头「@员工名」按名字找（同私聊）；否则在已有话题里找这个人在这个话题
+   * 最近派活的那位（回答员工在话题里的提问）；再否则找这个人最近派活的那位。开头的「@名字」是群里
+   * @ 的某个人（不是员工）时不当员工名。找不到时给一句回群里的话。
+   */
+  async function groupAgentFor(input: {
+    actor: AgentActor;
+    identity: ChatIdentity;
+    body: string;
+    /** 开头是 @ 群里某个人的占位（`feishuLeadsWithPerson`）。 */
+    leadsWithPerson: boolean;
+    /** 这条消息在已有话题里时，话题的 key（`feishu:<连接>:<群>:<根消息>`）。 */
+    threadKey: string | null;
+  }): Promise<{ agent: AgentProfile; text: string } | { say: string }> {
+    const mention = /^[@＠]\s*(.+)$/su.exec(input.body);
+    const after = mention?.[1];
+    if (after !== undefined && !input.leadsWithPerson) {
+      const all = await roster(input.actor);
+      const lowered = after.toLowerCase();
+      const fits = all.filter(
+        (agent) =>
+          agent.name &&
+          lowered.startsWith(agent.name.toLowerCase()) &&
+          endsAtBoundary(agent.name, after),
+      );
+      const longest = Math.max(0, ...fits.map((agent) => agent.name.length));
+      const hits = fits.filter((agent) => agent.name.length === longest);
+      if (hits.length === 0)
+        return {
+          say: `没找到这位员工，请检查名字或在${productName()}里确认。`,
+        };
+      if (hits.length > 1)
+        return {
+          say: "有几位重名员工，请先私聊我用「@员工名」选一位，之后在群里 @我 就会找这位员工。",
+        };
+      const chosen = hits[0];
+      if (!chosen) return { say: "没找到这位员工。" };
+      const text = after
+        .slice(chosen.name.length)
+        .replace(AFTER_NAME, "")
+        .trim();
+      if (!text)
+        return {
+          say: `要【${chosen.name}】做什么？请在「@${chosen.name}」后面接着写需求。`,
+        };
+      return { agent: chosen, text };
+    }
+    if (input.threadKey) {
+      const inThread = await deps.channels.imThreadAgent(
+        input.actor,
+        input.threadKey,
+      );
+      const agent = inThread
+        ? await deps.bots.get(input.actor, inThread)
+        : null;
+      if (agent) return { agent, text: input.body };
+    }
+    if (input.identity.lastAgentId) {
+      const existing = await deps.bots.get(
+        input.actor,
+        input.identity.lastAgentId,
+      );
+      if (existing) return { agent: existing, text: input.body };
+    }
+    return {
+      say: "请写「@员工名 你的需求」，我才知道找哪位员工。",
+    };
+  }
+
+  /**
+   * 群里一条 @ 机器人的消息，由已绑定的本人发出：在这个群话题自己的对话里跑本人的员工
+   * （`forImThread`，不是本人的私聊），不带本人的私人记忆（`audience: "im_group"`）。
+   *
+   * 回复和提问回到群里这个话题；审批卡私聊发给本人，审批之后的结果也只私聊发（绑定的地址是本人
+   * 的飞书账号，发件箱出口只发给本人）。
+   */
+  async function dispatchGroupTurn(input: {
+    connection: ChatConnection;
+    creds: { appId: string; appSecret: string };
+    identity: ChatIdentity;
+    actor: AgentActor;
+    agent: AgentProfile;
+    chatId: string;
+    rootId: string;
+    messageId: string;
+    text: string;
+    signal: AbortSignal;
+    reply: (text: string) => Promise<unknown>;
+  }) {
+    const { agent } = input;
+    const key = feishuThreadKey(
+      input.connection.id,
+      input.chatId,
+      input.rootId,
+    );
+    const excerpt = Array.from(input.text.replace(/\s+/g, " ").trim())
+      .slice(0, GROUP_TITLE_CHARS)
+      .join("");
+    const channel = await deps.channels.forImThread(
+      input.actor,
+      { key, title: `飞书群聊：${excerpt}` },
+      agent.id,
+    );
+    const scope = await deps.scopeFor(
+      input.identity.userId,
+      channel.id,
+      agent.id,
+    );
+    if (!scope) {
+      await input.reply(
+        `暂时联系不上【${agent.name}】，请到${shortName()}里查看。`,
+      );
+      return;
+    }
+    const bindingIdentity = `${input.identity.platformUserId}#${agent.id}#${key}`;
+    try {
+      await deps.deliveries.bind({
+        ...scope,
+        transport: "feishu",
+        realm: input.connection.id,
+        identity: bindingIdentity,
+        // 本人的飞书账号，不是群：审批之后的结果、提醒等后来才发的话只私聊发给本人。
+        address: input.identity.platformUserId,
+      });
+    } catch (error) {
+      if (!(error instanceof DeliveryRefusedError)) throw error;
+      await input.reply(
+        `这个飞书账号与【${agent.name}】的会话已绑定在其他${shortName()}账号上，请在网页端处理。`,
+      );
+      return;
+    }
+    // 和私聊一样记下最近派活的员工：群里下一条没点名的 @ 就找这位。
+    await deps.store.setLastAgent(input.identity.id, agent.id);
+    const result = await deps.router.converse({
+      transport: "feishu",
+      realm: input.connection.id,
+      identity: bindingIdentity,
+      externalId: input.messageId,
+      text: input.text,
+      signal: input.signal,
+      audience: "im_group",
+    });
+    if (result.kind === "duplicate" || result.kind === "unbound") return;
+    await deliverAfterTurn({
+      channel: "feishu",
+      log: deps.log,
+      notify: (text) => input.reply(text),
+      deliver: async () => {
+        if (result.kind === "failed") {
+          // 原因只私聊给本人：里面可能有内部信息，群里只说没处理成。
+          await deps.client.sendText({
+            ...input.creds,
+            openId: input.identity.platformUserId,
+            text: `【${agent.name}】群里这条没处理成：${result.message}`,
+          });
+          await input.reply(
+            `【${agent.name}】这条没处理成，原因已私聊发给你，请稍后再试。`,
+          );
+          return;
+        }
+        const link = appLink(
+          deps.appUrl,
+          `/channel/${encodeURIComponent(channel.id)}`,
+        );
+        const said = result.replyText.trim();
+        if (said)
+          await input.reply(clipForGroup(`【${agent.name}】${said}`, link));
+        const questions = result.extras.questions
+          .map((question) => question.text.trim())
+          .filter((text) => text.length > 0);
+        for (const question of questions) {
+          await input.reply(
+            clipForGroup(
+              `【${agent.name}】${question}\n（在这个话题里 @我 回答）`,
+              link,
+            ),
+          );
+        }
+        let cards = 0;
+        for (const approvalId of result.extras.approvals) {
+          const card = await buildApprovalCard(
+            input.connection.id,
+            input.identity.userId,
+            approvalId,
+          );
+          if (!card) continue;
+          await deps.client.sendCard({
+            ...input.creds,
+            openId: input.identity.platformUserId,
+            card: renderFeishuCard(card),
+          });
+          cards += 1;
+        }
+        if (cards > 0) {
+          await input.reply(
+            `【${agent.name}】有一步要你确认，已私聊发给你；确认后的结果也会私聊发你。`,
+          );
+        } else if (
+          result.kind === "waiting" &&
+          !said &&
+          questions.length === 0
+        ) {
+          await input.reply(
+            `【${agent.name}】还在等一步，接下来的进展会私聊发给你。`,
+          );
+        }
+      },
+    });
+  }
+
+  /**
+   * 群聊准入（借鉴 DeepSeek super-agent）：
+   *
+   * - 没 @ 机器人的群消息：不是对它说的，一律不理（应用只开「接收群聊中 @ 机器人的消息」时根本收不到）。
+   * - @ 了机器人、发消息的人没绑定：在话题里提醒去私聊绑定，每人每群每天一次。
+   * - @ 了机器人、发消息的人已绑定：按本人派活，见 `dispatchGroupTurn`。
+   * - 在群里发绑定码（不管 @ 没 @ 机器人）：不兑换，立即作废，提醒私聊并重新生成。
+   */
+  async function handleGroupMessage(
+    parsed: FeishuParsedMessage,
+    connection: ChatConnection,
+    creds: { appId: string; appSecret: string },
+    signal: AbortSignal,
+  ): Promise<{ handled: boolean; duplicate?: boolean }> {
+    const chatId = parsed.chatId;
+    if (!chatId) return { handled: true };
+    const botOpenId = await deps.client.botOpenId(creds);
+    // 发到群里的话：员工写的「<at …>」在飞书文本里会变成真的 @（甚至 @所有人），先拆掉。
+    const reply = (text: string) =>
+      deps.client.replyText({
+        ...creds,
+        messageId: parsed.messageId,
+        text: withoutFeishuAtTags(text),
+        inThread: true,
+      });
+    const body =
+      parsed.rawText === null
+        ? null
+        : feishuGroupBody(parsed.rawText, parsed.mentions, botOpenId);
+    const addressed = feishuMentionsBot(parsed.mentions, botOpenId);
+    const posted = body === null ? null : LINK_COMMAND.exec(body);
+    if (posted?.[1]) {
+      /*
+       * Everyone in the group has seen it, so it is spent before anything is said: a member who DMs it
+       * a moment later must not bind their own account to the poster's. Whether or not it @-mentions
+       * the bot: an app allowed to read every group message gets one that does not. Only one said to
+       * the bot is answered (once per message), and told it was spent only if it was a live code.
+       */
+      const revoked = await deps.store.revokeLinkCode({
+        connectionId: connection.id,
+        code: posted[1],
+      });
+      if (addressed && firstGroupNotice(parsed.messageId))
+        await reply(
+          revoked
+            ? `绑定码请私聊发给我，不要发在群里。这个码已经被群里的人看到，已经作废了，请回到${shortName()}重新生成一个再私聊发我。`
+            : "绑定码请私聊发给我，不要发在群里。",
+        );
+      return { handled: true };
+    }
+    if (!addressed) {
+      // 取不到机器人自己是谁时不知道是不是 @ 了它：不接，但记一笔，好查「群里 @ 了没反应」。
+      if (botOpenId === null)
+        deps.log?.({ type: "feishu-group-bot-unknown", channel: "feishu" });
+      return { handled: true };
+    }
+    const identity = await deps.store.identityByPlatformUser(
+      connection.id,
+      parsed.openId,
+    );
+    if (!identity || !isPersonTenant(identity.tenantId)) {
+      if (firstGroupNudgeToday(chatId, parsed.openId)) {
+        await reply(
+          `请先私聊我完成绑定：在${shortName()}「我 › 通知 › 飞书」获取绑定码，私聊发给我「绑定 <绑定码>」。绑定后在群里 @我 就能派活。`,
+        );
+      }
+      return { handled: true };
+    }
+    return runAsTenant(identity.tenantId, async () => {
+      const claimed = await deps.store.claimMessage(
+        identity.id,
+        parsed.messageId,
+      );
+      if (!claimed) return { handled: true, duplicate: true };
+      try {
+        if (parsed.messageType !== "text" || body === null) {
+          await reply(`目前只认文字，图片和文件请在${shortName()}里发。`);
+          return { handled: true };
+        }
+        if (!body) {
+          await reply(
+            "要我做什么？在群里 @我 时接着写需求，比如「@员工名 你的需求」。",
+          );
+          return { handled: true };
+        }
+        const actor = await deps.actorFor(identity.userId);
+        const picked = await groupAgentFor({
+          actor,
+          identity,
+          body,
+          leadsWithPerson: feishuLeadsWithPerson(
+            parsed.rawText ?? "",
+            parsed.mentions,
+            botOpenId,
+          ),
+          threadKey: parsed.rootId
+            ? feishuThreadKey(connection.id, chatId, parsed.rootId)
+            : null,
+        });
+        if ("say" in picked) {
+          await reply(picked.say);
+          return { handled: true };
+        }
+        await dispatchGroupTurn({
+          connection,
+          creds,
+          identity,
+          actor,
+          agent: picked.agent,
+          chatId,
+          rootId: parsed.rootId ?? parsed.messageId,
+          messageId: parsed.messageId,
+          text: picked.text,
+          signal,
+          reply,
+        });
+        return { handled: true };
+      } catch (error) {
+        await deps.store.releaseMessage(identity.id, parsed.messageId);
+        throw error;
+      }
     });
   }
 
@@ -657,12 +1159,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
     if (!creds) return { handled: false };
 
     if (parsed.chatType !== "p2p") {
-      await deps.client.sendText({
-        ...creds,
-        openId: parsed.openId,
-        text: "目前只在私聊里工作，请直接私聊我并发送「@员工名 你的需求」派活。",
-      });
-      return { handled: true };
+      return handleGroupMessage(parsed, connection, creds, signal);
     }
 
     if (parsed.text) {

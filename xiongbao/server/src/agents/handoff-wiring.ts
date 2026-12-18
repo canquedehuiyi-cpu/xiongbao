@@ -158,7 +158,7 @@ export async function startHandoffDelivery(deps: {
        * delivery that then rebuilt them as an ordinary user could not find the Bot the desk had just
        * agreed to, and the person was told it never answered.
        */
-      agentFor: async ({ actorId, botId, fromBotId, initiator }) => {
+      agentFor: async ({ actorId, botId, fromBotId, initiator, threadId }) => {
         const actor = await actorFor(actorId).catch(() => null);
         if (!actor) {
           throw new Error(
@@ -169,6 +169,7 @@ export async function startHandoffDelivery(deps: {
           actor,
           botId,
           initiator: handoffInitiator(fromBotId, initiator),
+          ...(threadId ? { threadId } : {}),
         });
       },
       history: copilotRuntime.history,

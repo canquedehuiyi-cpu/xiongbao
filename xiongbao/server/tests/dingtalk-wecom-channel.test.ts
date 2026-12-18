@@ -217,6 +217,13 @@ function createMemoryChatStore(): {
       identities.set(id.id, id);
       return { ok: true, identity: id };
     },
+    async revokeLinkCode(input) {
+      const code = linkCodes.get(input.code.trim().toUpperCase());
+      if (!code || code.connectionId !== input.connectionId || code.consumedAt)
+        return false;
+      code.consumedAt = new Date();
+      return true;
+    },
     async unbindUser(connectionId, userId) {
       for (const [key, id] of identities.entries()) {
         if (id.connectionId === connectionId && id.userId === userId) {

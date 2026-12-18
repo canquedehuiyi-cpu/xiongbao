@@ -48,6 +48,8 @@ export function mainChannel(
       channel.active !== false &&
       // An automation's own conversation is not the Bot's main chat: its firings land there.
       channel.automation !== true &&
+      // Nor a chat app group thread's: its replies go back to that group.
+      channel.imThread !== true &&
       channel.agentIds.length === 1 &&
       channel.agentIds[0] === agentId,
   );

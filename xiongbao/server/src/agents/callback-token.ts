@@ -237,10 +237,18 @@ export function readRunAssertion(
  * A kind that is not one this deployment writes is read as a person rather than kept, so a field
  * from a future version cannot arrive as a string the Audit screen has no branch for.
  */
+/** A person's run asked in a chat app's group keeps that mark, so its callbacks never read memory. */
+function readPerson(value: object): AuditInitiator {
+  return (value as { audience?: unknown }).audience === "im_group"
+    ? { kind: "person", audience: "im_group" }
+    : { kind: "person" };
+}
+
 function readInitiator(value: unknown): AuditInitiator {
   if (!value || typeof value !== "object") return PERSON_INITIATOR;
   const kind = (value as { kind?: unknown }).kind;
-  if (kind === "person" || kind === "deployment") return { kind };
+  if (kind === "person") return readPerson(value);
+  if (kind === "deployment") return { kind };
   if (
     kind !== "routine" &&
     kind !== "handoff" &&
@@ -274,7 +282,8 @@ function readInitiator(value: unknown): AuditInitiator {
 export function readOrigin(value: unknown): AuditInitiator | undefined {
   if (!value || typeof value !== "object") return undefined;
   const kind = (value as { kind?: unknown }).kind;
-  if (kind === "person" || kind === "deployment") return { kind };
+  if (kind === "person") return readPerson(value);
+  if (kind === "deployment") return { kind };
   if (kind !== "routine" && kind !== "responsibility" && kind !== "memory")
     return undefined;
   const id = (value as { id?: unknown }).id;

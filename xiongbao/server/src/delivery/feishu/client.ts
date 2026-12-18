@@ -56,6 +56,25 @@ export type FeishuClient = {
     appSecret: string;
     openId: string;
   }): Promise<string | null>;
+  /**
+   * 回复一条消息（群聊准入）：`inThread` 时开成话题（或回到这条消息所在的话题），群里其他人的消息
+   * 不会被这条回复打断。
+   */
+  replyText(input: {
+    appId: string;
+    appSecret: string;
+    messageId: string;
+    text: string;
+    inThread: boolean;
+  }): Promise<{ messageId: string }>;
+  /**
+   * 这个应用的机器人自己的 `open_id`，用来判断群消息 @ 的是不是它；取不到时为 null。按应用缓存，
+   * 机器人的 open_id 在应用内不变。
+   */
+  botOpenId(input: {
+    appId: string;
+    appSecret: string;
+  }): Promise<string | null>;
   invalidateToken(appId: string): void;
 };
 
@@ -127,6 +146,11 @@ function readNumber(value: unknown, fallback: number): number {
     : fallback;
 }
 
+/** 机器人信息里没有 open_id（多半没开机器人能力）时隔多久再试（`botOpenId`）。 */
+const BOT_OPEN_ID_RETRY_MS = 60_000;
+/** 接口报错（网络抖动、偶发失败）时只等这么久再问：这期间群里 @ 机器人的消息接不了。 */
+const BOT_OPEN_ID_ERROR_RETRY_MS = 5_000;
+
 export function createFeishuClient(
   options: { fetch?: ProviderFetch; origin?: string; now?: () => number } = {},
 ): FeishuClient {
@@ -135,6 +159,10 @@ export function createFeishuClient(
   const now = options.now ?? Date.now;
   const tokenCache = new Map<string, TokenEntry>();
   const inflight = new Map<string, Promise<string>>();
+  /** 每个应用的机器人 open_id（`botOpenId`），应用内不变。 */
+  const botOpenIds = new Map<string, string>();
+  /** 取机器人 open_id 失败的应用，到这个时间前不再请求，免得每条群消息都打一次接口。 */
+  const botOpenIdRetryAt = new Map<string, number>();
 
   async function callJson(
     path: string,
@@ -262,6 +290,11 @@ export function createFeishuClient(
           typeof bot?.app_name === "string" && bot.app_name.trim().length > 0
             ? bot.app_name.trim()
             : null;
+        // 顺手记下机器人自己的 open_id：群里判断「是不是 @ 了我」用它，不用等第一条群消息再问。
+        if (typeof bot?.open_id === "string" && bot.open_id.trim()) {
+          botOpenIds.set(appId, bot.open_id.trim());
+          botOpenIdRetryAt.delete(appId);
+        }
         return { appName };
       } catch {
         // 部分未单独勾选机器人信息接口的应用只要换出 tenant_access_token 也算连通。
@@ -397,8 +430,65 @@ export function createFeishuClient(
       }
     },
 
+    async replyText({ appId, appSecret, messageId, text, inThread }) {
+      const record = await authedJson(
+        appId,
+        appSecret,
+        `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            msg_type: "text",
+            content: JSON.stringify({ text }),
+            reply_in_thread: inThread,
+          }),
+        },
+      );
+      const data =
+        record.data &&
+        typeof record.data === "object" &&
+        !Array.isArray(record.data)
+          ? (record.data as Record<string, unknown>)
+          : undefined;
+      return {
+        messageId: typeof data?.message_id === "string" ? data.message_id : "",
+      };
+    },
+
+    async botOpenId({ appId, appSecret }) {
+      const cached = botOpenIds.get(appId);
+      if (cached) return cached;
+      if ((botOpenIdRetryAt.get(appId) ?? 0) > now()) return null;
+      try {
+        const record = await authedJson(
+          appId,
+          appSecret,
+          "/open-apis/bot/v3/info",
+          { method: "GET" },
+        );
+        const bot =
+          record.bot &&
+          typeof record.bot === "object" &&
+          !Array.isArray(record.bot)
+            ? (record.bot as Record<string, unknown>)
+            : undefined;
+        const openId =
+          typeof bot?.open_id === "string" && bot.open_id.trim().length > 0
+            ? bot.open_id.trim()
+            : null;
+        if (openId) botOpenIds.set(appId, openId);
+        else botOpenIdRetryAt.set(appId, now() + BOT_OPEN_ID_RETRY_MS);
+        return openId;
+      } catch {
+        botOpenIdRetryAt.set(appId, now() + BOT_OPEN_ID_ERROR_RETRY_MS);
+        return null;
+      }
+    },
+
     invalidateToken(appId) {
       tokenCache.delete(appId);
+      botOpenIds.delete(appId);
+      botOpenIdRetryAt.delete(appId);
     },
   };
 }
