@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { withApprovalContext } from "@xiongbao/toolkit/continuation";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
+import { EMPTY } from "rxjs";
 import { z } from "zod";
 import { createActorAgentResolver } from "../src/agents/agent-resolver";
 import {
@@ -9,10 +11,13 @@ import {
 import { personQuestionSchema } from "../src/approvals/questions";
 import type { AuditInitiator } from "../src/audit";
 import {
-  framedForImGroup,
+  IM_GROUP_CONTEXT,
   IM_GROUP_INITIATOR,
+  ImGroupContextMiddleware,
   isImGroupInitiator,
+  memoryRefusalForCallback,
   withoutMemoryInImGroup,
+  withoutMemoryInImThread,
 } from "../src/delivery/im-group";
 
 /**
@@ -67,11 +72,54 @@ describe("a turn asked in a chat app's group", () => {
     expect(withoutMemoryInImGroup(undefined, load)).toBe(load);
   });
 
-  test("is told the group reads the reply, before what the person wrote", () => {
-    const framed = framedForImGroup("查一下线上报错");
-    expect(framed.endsWith("\n\n查一下线上报错")).toBe(true);
-    expect(framed).toContain("everyone in it reads it");
-    expect(framed).toContain("privately");
+  test("a remote Bot calling a memory tool back in such a run is refused", () => {
+    expect(
+      memoryRefusalForCallback(
+        "recall_personal_memory",
+        IM_GROUP_INITIATOR,
+        true,
+      ),
+    ).toStartWith("Refused.");
+    expect(
+      memoryRefusalForCallback(
+        "recall_personal_memory",
+        { kind: "person" },
+        true,
+      ),
+    ).toBeNull();
+    expect(
+      memoryRefusalForCallback("linear__list", IM_GROUP_INITIATOR, false),
+    ).toBeNull();
+  });
+
+  test("is told the group reads the reply, as context, never in the person's message", () => {
+    const middleware = new ImGroupContextMiddleware();
+    let seen: { context: { description: string; value: string }[] } | undefined;
+    const next = {
+      run: (input: typeof seen) => {
+        seen = input;
+        return EMPTY;
+      },
+    };
+    middleware
+      .run(
+        {
+          threadId: "t",
+          runId: "r",
+          messages: [{ id: "m", role: "user", content: "查一下线上报错" }],
+          tools: [],
+          context: [{ description: IM_GROUP_CONTEXT, value: "stale" }],
+          state: {},
+          forwardedProps: {},
+        } as never,
+        next as never,
+      )
+      .subscribe();
+    const entries = seen?.context.filter(
+      (entry) => entry.description === IM_GROUP_CONTEXT,
+    );
+    expect(entries).toHaveLength(1);
+    expect(entries?.[0]?.value).toContain("everyone in it reads it");
   });
 
   test("keeps its mark through the signed run assertion and a saved question", () => {
@@ -105,7 +153,54 @@ describe("a turn asked in a chat app's group", () => {
     ).toEqual(IM_GROUP_INITIATOR);
   });
 
-  test("is built without the person's memory or 分身 sources", async () => {
+  test("a group thread's own conversation is never given memory, whoever runs a turn there", async () => {
+    const isImThread = async (threadId: string) => threadId === "group-thread";
+    const load = withoutMemoryInImThread(
+      async (_bot, _query, threadId) => `memory for ${threadId}`,
+      isImThread,
+    );
+    expect(await load("bot", "q", "group-thread")).toBe("");
+    expect(await load("bot", "q", "own-thread")).toBe("memory for own-thread");
+
+    // A person's own turn there (the browser) keeps the memory tools listed, and each refuses there.
+    const calls: string[] = [];
+    const memoryTool: GrantedTool = {
+      ...tool("memory/recall_personal_memory"),
+      execute: async () => {
+        calls.push("recall");
+        return "remembered";
+      },
+    };
+    const tools = await withoutMemoryInImGroup(
+      { kind: "person" },
+      async () => [memoryTool],
+      isImThread,
+    )("bot");
+    const continuation = (threadId: string) => ({
+      runId: "run",
+      threadId,
+      toolCallId: "call",
+      toolName: "recall_personal_memory",
+      args: {},
+      messages: [],
+      state: {},
+      context: [],
+      forwardedProps: undefined,
+    });
+    expect(
+      await withApprovalContext(continuation("group-thread"), () =>
+        tools[0]?.execute({}),
+      ),
+    ).toStartWith("Refused.");
+    expect(
+      await withApprovalContext(continuation("own-thread"), () =>
+        tools[0]?.execute({}),
+      ),
+    ).toBe("remembered");
+    expect(calls).toEqual(["recall"]);
+  });
+
+  test("is built without the person's memory, 分身 sources or current project", async () => {
     const loaded: string[] = [];
     const resolver = createActorAgentResolver({
       loadAgents: async () => [
@@ -121,6 +216,10 @@ describe("a turn asked in a chat app's group", () => {
         loaded.push(`avatar:${id}`);
         return async () => [];
       },
+      loadCurrentProjectForActor: (id) => {
+        loaded.push(`project:${id}`);
+        return async () => null;
+      },
     });
     const actor = { id: "u1", role: "user" as const };
     await resolver.resolveAgentForActor(actor, "bot", {
@@ -130,6 +229,6 @@ describe("a turn asked in a chat app's group", () => {
     await resolver.resolveAgentForActor(actor, "bot", {
       initiator: { kind: "person" },
     });
-    expect(loaded).toEqual(["memory:u1", "avatar:u1"]);
+    expect(loaded).toEqual(["memory:u1", "avatar:u1", "project:u1"]);
   });
 });

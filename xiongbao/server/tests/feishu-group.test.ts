@@ -549,6 +549,29 @@ describe("飞书群聊准入", () => {
     expect(h.conversed).toEqual([]);
   });
 
+  test("没处理成：原因只私聊给本人，群里只说没处理成", async () => {
+    const h = harness({
+      converse: () => ({
+        kind: "failed",
+        binding: {} as never,
+        inboxId: "in_1",
+        message: "internal: model endpoint 10.0.0.5 refused",
+      }),
+    });
+    await h.inbound.handleMessageEvent(
+      groupEvent({ messageId: "om_1", text: "@_user_1 @代码熊 查报错" }),
+    );
+    expect(h.texts).toEqual([
+      {
+        openId: "ou_alice",
+        text: expect.stringContaining("10.0.0.5"),
+      },
+    ]);
+    expect(h.replies).toHaveLength(1);
+    expect(h.replies[0]?.text).toContain("原因已私聊发给你");
+    expect(h.replies[0]?.text).not.toContain("10.0.0.5");
+  });
+
   test("审批卡私聊发给本人，群里只说一句；提问回到话题；太长的回复截断并指向网页", async () => {
     const long = "很长".repeat(500);
     const h = harness({

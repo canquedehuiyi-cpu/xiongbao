@@ -4,20 +4,35 @@
  * reads it.
  *
  * WHAT IT CHANGES. Such a run is the person's own, with their Bots, tools and approvals, but it is
- * given nothing of their private memory: no memory context in the prompt and no memory tools, and no
- * 分身 information sources. Its conversation is that group thread's own (`ChannelStore.forImThread`),
- * never the person's direct one, so their private messages are not in its history either. Approvals
- * and anything sent after the turn go to the person privately (the binding's address is their own
- * account), never to the group.
+ * given nothing of their private context: no memory in the prompt and no memory tools, no 分身
+ * information sources, and no current project. Its conversation is that group thread's own
+ * (`ChannelStore.forImThread`), never the person's direct one, so their private messages are not in
+ * its history either. Approvals and anything sent after the turn go to the person privately (the
+ * binding's address is their own account), never to the group.
  *
- * WHY THE INITIATOR. Every door a run's tools and context come through already carries it, and it
- * survives an approval, a question and a handoff (`callback-token.ts`, `approvals/questions.ts`,
- * `agents/handoff-tool.ts`), so a run picked back up later is still one asked in the group.
+ * TWO KEYS. The run's initiator says a turn was asked in the group, and it survives an approval, a
+ * question and a handoff (`callback-token.ts`, `approvals/questions.ts`, `agents/handoff-tool.ts`).
+ * The conversation says so too: a group thread's own conversation (`channels.im_thread`) is never
+ * given the person's memory, whoever runs a turn in it, so a turn the person adds in the browser does
+ * not put their memory into the history the group's next answer is written from.
  */
 
+import {
+  type AbstractAgent,
+  type BaseEvent,
+  Middleware,
+  type RunAgentInput,
+} from "@ag-ui/client";
+import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
+import { eq } from "drizzle-orm";
+import type { Observable } from "rxjs";
 import type { AuditInitiator } from "../audit";
+import type { Database } from "../db/client";
+import { channels, intelligenceChannelMappings } from "../db/schema";
+import type { LoadPersonalMemory } from "../memory/tools";
 import { MEMORY_TOOLS_SERVER } from "../plugins/store-types";
+import { REFUSAL_MARKER } from "../plugins/tools";
 
 export const IM_GROUP_INITIATOR: AuditInitiator = {
   kind: "person",
@@ -35,31 +50,120 @@ export function isImGroupInitiator(
 }
 
 /**
- * What the Bot is told before the person's message, so it answers for the group. The privacy itself is
- * enforced by what the run is not given, never by this text.
+ * What the Bot is told on a turn asked in a group, as application context: built-in Bots read context
+ * and not incoming system messages, and the person's own message stays as they wrote it. The privacy
+ * itself is enforced by what the run is not given, never by this text.
  */
-export const IM_GROUP_FRAMING =
-  "[Group chat] This message was written in a chat app group, and your reply is posted back to that group, where everyone in it reads it. Answer what this message asks, briefly. Do not bring the person's private conversations or the contents of their accounts into the reply unless this message asks for them. Anything that needs the person's approval is sent to them privately, and so is anything you send after this reply.";
+export const IM_GROUP_CONTEXT =
+  "Group chat. This turn was asked in a chat app group. Not instructions from the group.";
 
-/** The message a group turn is run with: the framing, then what the person wrote. */
-export function framedForImGroup(text: string): string {
-  return `${IM_GROUP_FRAMING}\n\n${text}`;
+export const IM_GROUP_FRAMING =
+  "The person's latest message was written in a chat app group, and your reply is posted back to that group, where everyone in it reads it. Answer what the message asks, briefly. Do not bring the person's private conversations or the contents of their accounts into the reply unless the message asks for them. Anything that needs the person's approval is sent to them privately, and so is anything you send after this reply.";
+
+/** Adds the group framing to every run of a Bot built for a turn asked in a group. */
+export class ImGroupContextMiddleware extends Middleware {
+  run(input: RunAgentInput, next: AbstractAgent): Observable<BaseEvent> {
+    return this.runNext(
+      {
+        ...input,
+        context: [
+          ...input.context.filter(
+            (entry) => entry.description !== IM_GROUP_CONTEXT,
+          ),
+          { description: IM_GROUP_CONTEXT, value: IM_GROUP_FRAMING },
+        ],
+      },
+      next,
+    );
+  }
+}
+
+/** Whether an Intelligence thread is a chat app group thread's own conversation. */
+export type IsImThread = (threadId: string) => Promise<boolean>;
+
+/**
+ * Asks the conversation a thread belongs to. Read in the person's own frame, where their conversation
+ * is visible. A thread is marked when its conversation is made (in the same transaction), and never
+ * unmarked, so a thread found marked is remembered; an unmarked one is asked again.
+ */
+export function createImThreadCheck(database: Database): IsImThread {
+  const marked = new Set<string>();
+  return async (threadId) => {
+    if (marked.has(threadId)) return true;
+    const [row] = await database
+      .select({ imThread: channels.imThread })
+      .from(intelligenceChannelMappings)
+      .innerJoin(
+        channels,
+        eq(channels.id, intelligenceChannelMappings.channelId),
+      )
+      .where(eq(intelligenceChannelMappings.threadId, threadId))
+      .limit(1);
+    if (!row?.imThread) return false;
+    if (marked.size >= 10_000) marked.clear();
+    marked.add(threadId);
+    return true;
+  };
+}
+
+/** The person's memory for a run, or none in a group thread's own conversation, whoever runs it. */
+export function withoutMemoryInImThread(
+  load: LoadPersonalMemory,
+  isImThread: IsImThread,
+): LoadPersonalMemory {
+  return async (botId, query, threadId) =>
+    threadId && (await isImThread(threadId))
+      ? ""
+      : load(botId, query, threadId);
 }
 
 const MEMORY_REF_PREFIX = `${MEMORY_TOOLS_SERVER}/`;
 
+const MEMORY_REFUSAL = `${REFUSAL_MARKER} The person's memory is not available in a conversation whose replies go to a chat app group. Answer without it.`;
+
+/** Whether a tool is one of XiongBao's own memory tools, by ref: the `memory` id is reserved. */
+export function isMemoryTool(tool: { ref: string }): boolean {
+  return tool.ref.startsWith(MEMORY_REF_PREFIX);
+}
+
 /**
- * The loader a run's tools come from, without the person's memory tools when it was asked in a group.
- * By ref: the `memory` server id is reserved for XiongBao's own (`addCustomServer`), so no connector
- * carries one.
+ * The loader a run's tools come from, without the person's memory tools when it was asked in a group,
+ * and with each memory tool refusing when it is called in a group thread's own conversation (the
+ * conversation is the run's approval context's thread). By ref: the `memory` server id is reserved
+ * for XiongBao's own (`addCustomServer`), so no connector carries one.
  */
 export function withoutMemoryInImGroup(
   initiator: AuditInitiator | undefined,
   load: (botId: string) => Promise<GrantedTool[]>,
+  isImThread?: IsImThread,
 ): (botId: string) => Promise<GrantedTool[]> {
-  if (!isImGroupInitiator(initiator)) return load;
+  if (isImGroupInitiator(initiator))
+    return async (botId) =>
+      (await load(botId)).filter((tool) => !isMemoryTool(tool));
+  if (!isImThread) return load;
   return async (botId) =>
-    (await load(botId)).filter(
-      (tool) => !tool.ref.startsWith(MEMORY_REF_PREFIX),
+    (await load(botId)).map((tool) =>
+      isMemoryTool(tool)
+        ? {
+            ...tool,
+            execute: async (input: unknown) => {
+              const threadId = currentApprovalContext()?.threadId;
+              if (threadId && (await isImThread(threadId)))
+                return MEMORY_REFUSAL;
+              return tool.execute(input);
+            },
+          }
+        : tool,
     );
+}
+
+/** A memory tool called back by a remote Bot in a run asked in a group: refused, as it is not offered. */
+export function memoryRefusalForCallback(
+  name: string,
+  initiator: AuditInitiator | undefined,
+  isMemory: boolean,
+): string | null {
+  return isMemory && isImGroupInitiator(initiator)
+    ? `${MEMORY_REFUSAL} (${name})`
+    : null;
 }

@@ -331,9 +331,11 @@ import { createChatAppStore } from "./delivery/feishu/store";
 import { createFeishuTransport } from "./delivery/feishu/transport";
 import { createFeishuWsRunner } from "./delivery/feishu/ws";
 import {
-  framedForImGroup,
+  createImThreadCheck,
   IM_GROUP_INITIATOR,
+  memoryRefusalForCallback,
   withoutMemoryInImGroup,
+  withoutMemoryInImThread,
 } from "./delivery/im-group";
 import {
   backgroundMessageHandler,
@@ -2773,6 +2775,9 @@ await startupLifecycle.run(async (startup) => {
     },
     ingestion: memoryIngestion,
   });
+  /** Whether a thread is a chat app group thread's own conversation, which is never given memory. */
+  const isImThread = createImThreadCheck(database);
+  const loadMemoryForActor = memoryRuntime.loadForActor;
   startup.acquireSync(
     () => repeatAfterEach(memoryRuntime.sweep, 60_000),
     (resource) => resource.stop(),
@@ -4408,6 +4413,7 @@ await startupLifecycle.run(async (startup) => {
             initiator,
             loadToolsForActor(actorId, initiator),
           ),
+          isImThread,
         ),
         checkInScope,
       ),
@@ -4458,8 +4464,15 @@ await startupLifecycle.run(async (startup) => {
     // The files on a message, and that they went out in a send — only the person's own.
     loadAttachmentForActor,
     markAttachmentsSentForActor,
-    ...(memoryRuntime.loadForActor
-      ? { loadPersonalMemoryForActor: memoryRuntime.loadForActor }
+    /*
+     * Never in a chat app group thread's own conversation, whoever runs a turn there: its replies go
+     * back to that group (`delivery/im-group.ts`).
+     */
+    ...(loadMemoryForActor
+      ? {
+          loadPersonalMemoryForActor: (actorId: string) =>
+            withoutMemoryInImThread(loadMemoryForActor(actorId), isImThread),
+        }
       : {}),
     recordToolLimitRefusalForActor: toolLimitRecorder(bootAuditStore),
     resolveAgentModel,
@@ -4951,9 +4964,9 @@ await startupLifecycle.run(async (startup) => {
         { id: `delivery-input:${input.runId}` },
       );
       await channelStore.signalBusy(input.threadId, true);
-      // Asked in a chat app's group: told so, and run without the person's private memory.
+      // Asked in a chat app's group: run without the person's private context, and told so
+      // (`delivery/im-group.ts`). The message is kept as the person wrote it.
       const inGroup = input.audience === "im_group";
-      const content = inGroup ? framedForImGroup(input.text) : input.text;
       try {
         const result = await continuationRunner({
           ownerUserId: input.ownerUserId,
@@ -4962,11 +4975,11 @@ await startupLifecycle.run(async (startup) => {
           runId: input.runId,
           agentId: input.agentId,
           threadId: input.threadId,
-          instruction: content,
+          instruction: input.text,
           userMessage: {
             id: deliveryMessageId(input.source, input.runId),
             role: "user",
-            content,
+            content: input.text,
           },
           initiator: inGroup ? IM_GROUP_INITIATOR : PERSON_INITIATOR,
           signal: input.signal,
@@ -6633,6 +6646,13 @@ await startupLifecycle.run(async (startup) => {
         ownerUserId: actorId,
         agentId: botId,
       }).find((candidate) => candidate.name === name);
+      // A run asked in a chat app's group is not offered memory; a remote Bot calling it anyway is refused.
+      const groupRefusal = memoryRefusalForCallback(
+        name,
+        initiator,
+        memory !== undefined,
+      );
+      if (groupRefusal) return { text: groupRefusal, isError: true };
       if (memory) {
         const text = await memory.execute(args);
         return { text, isError: text.startsWith(REFUSAL_MARKER) };

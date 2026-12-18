@@ -939,8 +939,14 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       notify: (text) => input.reply(text),
       deliver: async () => {
         if (result.kind === "failed") {
+          // 原因只私聊给本人：里面可能有内部信息，群里只说没处理成。
+          await deps.client.sendText({
+            ...input.creds,
+            openId: input.identity.platformUserId,
+            text: `【${agent.name}】群里这条没处理成：${result.message}`,
+          });
           await input.reply(
-            `【${agent.name}】暂时没能处理这条消息：${result.message}`,
+            `【${agent.name}】这条没处理成，原因已私聊发给你，请稍后再试。`,
           );
           return;
         }

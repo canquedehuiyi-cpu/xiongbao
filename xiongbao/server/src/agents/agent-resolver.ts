@@ -21,7 +21,10 @@ import {
   type SignRun,
   type ToolSelection,
 } from "../copilot";
-import { isImGroupInitiator } from "../delivery/im-group";
+import {
+  ImGroupContextMiddleware,
+  isImGroupInitiator,
+} from "../delivery/im-group";
 import type { LoadPersonalMemory } from "../memory/tools";
 import type { AgentModelResolver } from "../models/runtime-resolver";
 import { NameContextMiddleware } from "../people/name-context";
@@ -173,9 +176,9 @@ export function createActorAgentResolver(
      */
     const readOnly = isReadOnlyInitiator(context?.initiator);
     /*
-     * Asked in a chat app's group, whose reply everyone there reads: no private memory in its context
-     * and no 分身 information sources (`delivery/im-group.ts`). Its memory tools are left out where its
-     * tools are loaded.
+     * Asked in a chat app's group, whose reply everyone there reads: no private memory in its context,
+     * no 分身 information sources and no current project (`delivery/im-group.ts`), and told that the
+     * group reads the reply. Its memory tools are left out where its tools are loaded.
      */
     const inGroup = isImGroupInitiator(context?.initiator);
     const runnable = readOnly ? registered.map(onXiongBaoRunner) : registered;
@@ -223,11 +226,17 @@ export function createActorAgentResolver(
       deps.pickedModelForActor?.(actor.id, context?.initiator),
       deps.resolveAgentModel,
       inGroup ? undefined : deps.loadAvatarSourcesForActor?.(actor.id),
-      deps.loadCurrentProjectForActor?.(actor.id),
+      inGroup ? undefined : deps.loadCurrentProjectForActor?.(actor.id),
       deps.recordContextBreakdownForActor?.(actor.id),
       // 子代理在自己的线程里跑一段，它的历史不压缩。
       context?.subagent ? undefined : deps.compactionForActor?.(actor.id),
     ).then((agents) => {
+      if (inGroup) {
+        for (const registeredAgent of runnable) {
+          if (registeredAgent.type !== "built_in") continue;
+          agents[registeredAgent.id]?.use(new ImGroupContextMiddleware());
+        }
+      }
       const loadName = deps.loadNameForActor;
       if (loadName) {
         for (const registeredAgent of runnable) {
