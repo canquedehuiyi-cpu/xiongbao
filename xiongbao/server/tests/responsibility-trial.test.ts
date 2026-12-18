@@ -108,26 +108,32 @@ describe("a goal on trial is held to reading", () => {
     expect(await tools[0]?.execute({})).toBe("linear/list_issues ran");
     expect(calls).toEqual(["linear/list_issues"]);
     calls.length = 0;
-    // XiongBao's own web search and page reading run on trial, as a real run would use them; a
-    // check-in still has neither.
-    const web = (name: string): GrantedTool => ({
+    // XiongBao's own reads (skills, attachments, a web search) run on trial, as a real run would use
+    // them. Fetching a page does not: a URL the event names could carry out what the run read. A
+    // check-in has none of them.
+    const own = (name: string): GrantedTool => ({
       ...granted(`bot/${name}`, calls),
       name,
     });
-    const withWeb = async () => [web("web_search"), web("web_fetch")];
+    const withOwn = async () => [
+      own("read_skill"),
+      own("web_search"),
+      own("web_fetch"),
+    ];
     const onTrial = await restrictToolsForRun(
       TRIAL,
       "person",
-      withWeb,
+      withOwn,
       scope,
     )("bot");
-    expect(await onTrial[0]?.execute({})).toBe("bot/web_search ran");
-    expect(await onTrial[1]?.execute({})).toBe("bot/web_fetch ran");
+    expect(await onTrial[0]?.execute({})).toBe("bot/read_skill ran");
+    expect(await onTrial[1]?.execute({})).toBe("bot/web_search ran");
+    expect(await onTrial[2]?.execute({})).toStartWith("Refused.");
     expect(
       await restrictToolsForRun(
         { kind: "routine", id: "proactive:r" },
         "person",
-        withWeb,
+        withOwn,
         scope,
       )("bot"),
     ).toEqual([]);
