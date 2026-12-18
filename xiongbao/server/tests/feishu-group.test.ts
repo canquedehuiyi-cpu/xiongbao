@@ -93,6 +93,8 @@ function harness(
     botOpenId?: string | null;
     /** The Bot this person last worked with in a thread, by its key. */
     threadAgents?: Record<string, string>;
+    /** Whether a posted link code was a live one (`revokeLinkCode`). */
+    liveCode?: boolean;
   } = {},
 ) {
   const identity = options.identity === undefined ? alice() : options.identity;
@@ -105,6 +107,7 @@ function harness(
   const tenants: string[] = [];
   const redeemed: string[] = [];
   const revoked: { connectionId: string; code: string }[] = [];
+  const lastAgents: { id: string; agentId: string | null }[] = [];
   const claimed = new Set<string>();
   const approval: ApprovalRecord = {
     id: "appr-1",
@@ -173,9 +176,11 @@ function harness(
       },
       revokeLinkCode: async (input) => {
         revoked.push(input);
-        return true;
+        return options.liveCode ?? true;
       },
-      setLastAgent: async () => {},
+      setLastAgent: async (id, agentId) => {
+        lastAgents.push({ id, agentId });
+      },
       claimMessage: async (id, messageId) => {
         const key = `${id}:${messageId}`;
         if (claimed.has(key)) return false;
@@ -275,6 +280,7 @@ function harness(
     tenants,
     redeemed,
     revoked,
+    lastAgents,
   };
 }
 
@@ -392,7 +398,7 @@ describe("飞书群聊准入", () => {
     expect(h.replies[0]?.text).toContain("已经作废");
   });
 
-  test("没 @ 机器人贴出的绑定码也作废（开了读全部群消息的应用会收到）", async () => {
+  test("没 @ 机器人贴出的绑定码也作废，但不在群里插话（开了读全部群消息的应用会收到）", async () => {
     const h = harness({ identity: null });
     await h.inbound.handleMessageEvent(
       groupEvent({
@@ -405,7 +411,19 @@ describe("飞书群聊准入", () => {
     expect(h.revoked).toEqual([
       { connectionId: expect.any(String), code: "ABCDEF123" },
     ]);
-    expect(h.replies[0]?.text).toContain("已经作废");
+    expect(h.replies).toEqual([]);
+  });
+
+  test("@ 机器人发的不是有效绑定码：只提醒私聊，不说作废；同一条消息重投只回一次", async () => {
+    const h = harness({ identity: null, liveCode: false });
+    const event = groupEvent({
+      messageId: "om_1",
+      text: "@_user_1 link github",
+    });
+    await h.inbound.handleMessageEvent(event);
+    await h.inbound.handleMessageEvent(event);
+    expect(h.replies).toHaveLength(1);
+    expect(h.replies[0]?.text).toBe("绑定码请私聊发给我，不要发在群里。");
   });
 
   test("员工回复里的 <at> 标签发到群里不再是真的 @", async () => {
@@ -458,6 +476,10 @@ describe("飞书群聊准入", () => {
       audience: "im_group",
       externalId: "om_1",
     });
+    // 记下最近派活的员工：群里下一条没点名的 @ 就找这位。
+    expect(h.lastAgents).toEqual([
+      { id: expect.any(String), agentId: "bot-code" },
+    ]);
     expect(h.replies).toEqual([
       {
         messageId: "om_1",

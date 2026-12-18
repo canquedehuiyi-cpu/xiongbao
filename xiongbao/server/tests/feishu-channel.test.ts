@@ -463,6 +463,58 @@ describe("飞书客户端与长连接分片重组 / 断线重连", () => {
     expect(thrownMessage).not.toContain(APP_SECRET);
   });
 
+  test("机器人 open_id：连通检查时记下；接口报错只等 5 秒再问，没有 open_id 等 60 秒", async () => {
+    let clock = 1_000_000;
+    let infoCalls = 0;
+    let info: "ok" | "error" | "empty" = "error";
+    const client = createFeishuClient({
+      now: () => clock,
+      fetch: async (url) => {
+        const textUrl = String(url);
+        if (textUrl.endsWith("/tenant_access_token/internal"))
+          return Response.json({
+            code: 0,
+            tenant_access_token: "tok",
+            expire: 7200,
+          });
+        if (textUrl.endsWith("/bot/v3/info")) {
+          infoCalls += 1;
+          if (info === "error")
+            return Response.json({ code: 500, msg: "busy" }, { status: 500 });
+          return Response.json({
+            code: 0,
+            bot:
+              info === "ok"
+                ? { app_name: "熊宝", open_id: "ou_bot_probe" }
+                : { app_name: "熊宝" },
+          });
+        }
+        return Response.json({ code: 0 });
+      },
+    });
+    const creds = { appId: "cli_bot", appSecret: "sec" };
+
+    // 网络抖动：5 秒内不再问，之后再问
+    expect(await client.botOpenId(creds)).toBeNull();
+    expect(await client.botOpenId(creds)).toBeNull();
+    expect(infoCalls).toBe(1);
+    clock += 5_001;
+    info = "empty";
+    expect(await client.botOpenId(creds)).toBeNull();
+    expect(infoCalls).toBe(2);
+    // 没有 open_id：60 秒内不再问
+    clock += 5_001;
+    expect(await client.botOpenId(creds)).toBeNull();
+    expect(infoCalls).toBe(2);
+
+    // 连通检查顺手记下，之后不用再问
+    info = "ok";
+    await client.probeApp(creds);
+    const calls = infoCalls;
+    expect(await client.botOpenId(creds)).toBe("ou_bot_probe");
+    expect(infoCalls).toBe(calls);
+  });
+
   test("长连接支持多帧分片重组、ACK 回写卡片更新与断线指数退避重连", async () => {
     const sockets: ReturnType<typeof makeFakeSocket>[] = [];
     const seenEvents: Record<string, unknown>[] = [];

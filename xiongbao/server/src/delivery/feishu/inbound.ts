@@ -783,6 +783,16 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
 
   /** 没绑定的人在群里 @ 机器人：`群:人` → 上次提醒的日期（UTC）。只在本进程里记，重启后最多多提醒一次。 */
   const groupNudges = new Map<string, string>();
+  /** 群里已经回过提醒的消息 id（`firstGroupNotice`）。 */
+  const groupNotices = new Set<string>();
+
+  /** 群里同一条消息只回一次提醒（飞书重投同一事件时不再回）。 */
+  function firstGroupNotice(messageId: string): boolean {
+    if (groupNotices.has(messageId)) return false;
+    if (groupNotices.size >= GROUP_NUDGE_MEMORY) groupNotices.clear();
+    groupNotices.add(messageId);
+    return true;
+  }
 
   function firstGroupNudgeToday(chatId: string, openId: string): boolean {
     const day = now().toISOString().slice(0, 10);
@@ -932,6 +942,8 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       );
       return;
     }
+    // 和私聊一样记下最近派活的员工：群里下一条没点名的 @ 就找这位。
+    await deps.store.setLastAgent(input.identity.id, agent.id);
     const result = await deps.router.converse({
       transport: "feishu",
       realm: input.connection.id,
@@ -1038,24 +1050,33 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       parsed.rawText === null
         ? null
         : feishuGroupBody(parsed.rawText, parsed.mentions, botOpenId);
+    const addressed = feishuMentionsBot(parsed.mentions, botOpenId);
     const posted = body === null ? null : LINK_COMMAND.exec(body);
     if (posted?.[1]) {
       /*
        * Everyone in the group has seen it, so it is spent before anything is said: a member who DMs it
        * a moment later must not bind their own account to the poster's. Whether or not it @-mentions
-       * the bot: an app allowed to read every group message gets one that does not.
+       * the bot: an app allowed to read every group message gets one that does not. Only one said to
+       * the bot is answered (once per message), and told it was spent only if it was a live code.
        */
-      await deps.store.revokeLinkCode({
+      const revoked = await deps.store.revokeLinkCode({
         connectionId: connection.id,
         code: posted[1],
       });
-      await reply(
-        `绑定码请私聊发给我，不要发在群里。这个码已经被群里的人看到，已经作废了，请回到${shortName()}重新生成一个再私聊发我。`,
-      );
+      if (addressed && firstGroupNotice(parsed.messageId))
+        await reply(
+          revoked
+            ? `绑定码请私聊发给我，不要发在群里。这个码已经被群里的人看到，已经作废了，请回到${shortName()}重新生成一个再私聊发我。`
+            : "绑定码请私聊发给我，不要发在群里。",
+        );
       return { handled: true };
     }
-    if (!feishuMentionsBot(parsed.mentions, botOpenId))
+    if (!addressed) {
+      // 取不到机器人自己是谁时不知道是不是 @ 了它：不接，但记一笔，好查「群里 @ 了没反应」。
+      if (botOpenId === null)
+        deps.log?.({ type: "feishu-group-bot-unknown", channel: "feishu" });
       return { handled: true };
+    }
     const identity = await deps.store.identityByPlatformUser(
       connection.id,
       parsed.openId,

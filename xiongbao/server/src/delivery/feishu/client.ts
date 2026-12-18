@@ -146,8 +146,10 @@ function readNumber(value: unknown, fallback: number): number {
     : fallback;
 }
 
-/** 取机器人 open_id 失败后隔多久再试（`botOpenId`）。 */
+/** 机器人信息里没有 open_id（多半没开机器人能力）时隔多久再试（`botOpenId`）。 */
 const BOT_OPEN_ID_RETRY_MS = 60_000;
+/** 接口报错（网络抖动、偶发失败）时只等这么久再问：这期间群里 @ 机器人的消息接不了。 */
+const BOT_OPEN_ID_ERROR_RETRY_MS = 5_000;
 
 export function createFeishuClient(
   options: { fetch?: ProviderFetch; origin?: string; now?: () => number } = {},
@@ -288,6 +290,11 @@ export function createFeishuClient(
           typeof bot?.app_name === "string" && bot.app_name.trim().length > 0
             ? bot.app_name.trim()
             : null;
+        // 顺手记下机器人自己的 open_id：群里判断「是不是 @ 了我」用它，不用等第一条群消息再问。
+        if (typeof bot?.open_id === "string" && bot.open_id.trim()) {
+          botOpenIds.set(appId, bot.open_id.trim());
+          botOpenIdRetryAt.delete(appId);
+        }
         return { appName };
       } catch {
         // 部分未单独勾选机器人信息接口的应用只要换出 tenant_access_token 也算连通。
@@ -473,7 +480,7 @@ export function createFeishuClient(
         else botOpenIdRetryAt.set(appId, now() + BOT_OPEN_ID_RETRY_MS);
         return openId;
       } catch {
-        botOpenIdRetryAt.set(appId, now() + BOT_OPEN_ID_RETRY_MS);
+        botOpenIdRetryAt.set(appId, now() + BOT_OPEN_ID_ERROR_RETRY_MS);
         return null;
       }
     },
