@@ -3622,6 +3622,7 @@ await startupLifecycle.run(async (startup) => {
     depth,
     subagent,
     toolAllowList,
+    threadId,
   }: {
     ownerUserId: string;
     agentId: string;
@@ -3631,17 +3632,22 @@ await startupLifecycle.run(async (startup) => {
     subagent?: boolean;
     /** Only these of the Bot's tools, and no coordination (a project wiki round). */
     toolAllowList?: ReadonlySet<string>;
+    /** The conversation the turn runs in: a chat app group thread's is built without private context. */
+    threadId?: string;
   }) => {
     const actor = await actorFor(ownerUserId);
     let agent: AbstractAgent | undefined;
     try {
       // In the owner's frame, the whole build: the roster, what the Bot holds, its model binding.
-      agent = await runAsTenant(actor.id, () =>
+      agent = await runAsTenant(actor.id, async () =>
         actorAgentResolver.resolveAgentForActor(actor, agentId, {
           initiator,
           depth,
           ...(subagent ? { subagent } : {}),
           ...(toolAllowList ? { toolAllowList } : {}),
+          ...(threadId && (await isImThread(threadId))
+            ? { imThread: true }
+            : {}),
         }),
       );
     } catch (error) {
@@ -6641,18 +6647,23 @@ await startupLifecycle.run(async (startup) => {
         const text = await followUp.execute(input.args);
         return { text, isError: text.startsWith(REFUSAL_MARKER) };
       }
-      const { name, args, botId, actorId, initiator } = input;
+      const { name, args, botId, actorId, initiator, run } = input;
       const memory = offeredMemoryTools(config.edition, {
         store: personalMemoryStore,
         ingestion: memoryIngestion,
         ownerUserId: actorId,
         agentId: botId,
       }).find((candidate) => candidate.name === name);
-      // A run asked in a chat app's group is not offered memory; a remote Bot calling it anyway is refused.
-      const groupRefusal = memoryRefusalForCallback(
+      /*
+       * A run asked in a chat app's group, or run in a group thread's own conversation, is not offered
+       * memory; a remote Bot calling it anyway is refused. The thread is the one this deployment signed.
+       */
+      const groupRefusal = await memoryRefusalForCallback(
         name,
         initiator,
         memory !== undefined,
+        run.threadId,
+        isImThread,
       );
       if (groupRefusal) return { text: groupRefusal, isError: true };
       if (memory) {

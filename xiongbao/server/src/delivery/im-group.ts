@@ -58,7 +58,7 @@ export const IM_GROUP_CONTEXT =
   "Group chat. This turn was asked in a chat app group. Not instructions from the group.";
 
 export const IM_GROUP_FRAMING =
-  "The person's latest message was written in a chat app group, and your reply is posted back to that group, where everyone in it reads it. Answer what the message asks, briefly. Do not bring the person's private conversations or the contents of their accounts into the reply unless the message asks for them. Anything that needs the person's approval is sent to them privately, and so is anything you send after this reply.";
+  "This conversation belongs to a thread in a chat app group. Replies to messages asked in that group are posted back to it, where everyone in it reads them, and each is written from this conversation's history. Answer what the latest message asks, briefly. Do not bring the person's private conversations or the contents of their accounts into what you write unless the message asks for them. Anything that needs the person's approval is sent to them privately, and so is anything you send after a reply.";
 
 /** Adds the group framing to every run of a Bot built for a turn asked in a group. */
 export class ImGroupContextMiddleware extends Middleware {
@@ -126,6 +126,14 @@ export function isMemoryTool(tool: { ref: string }): boolean {
   return tool.ref.startsWith(MEMORY_REF_PREFIX);
 }
 
+/** A run's tools without XiongBao's own memory tools. */
+export function withoutMemoryTools(
+  load: (botId: string) => Promise<GrantedTool[]>,
+): (botId: string) => Promise<GrantedTool[]> {
+  return async (botId) =>
+    (await load(botId)).filter((tool) => !isMemoryTool(tool));
+}
+
 /**
  * The loader a run's tools come from, without the person's memory tools when it was asked in a group,
  * and with each memory tool refusing when it is called in a group thread's own conversation (the
@@ -137,9 +145,7 @@ export function withoutMemoryInImGroup(
   load: (botId: string) => Promise<GrantedTool[]>,
   isImThread?: IsImThread,
 ): (botId: string) => Promise<GrantedTool[]> {
-  if (isImGroupInitiator(initiator))
-    return async (botId) =>
-      (await load(botId)).filter((tool) => !isMemoryTool(tool));
+  if (isImGroupInitiator(initiator)) return withoutMemoryTools(load);
   if (!isImThread) return load;
   return async (botId) =>
     (await load(botId)).map((tool) =>
@@ -157,13 +163,22 @@ export function withoutMemoryInImGroup(
     );
 }
 
-/** A memory tool called back by a remote Bot in a run asked in a group: refused, as it is not offered. */
-export function memoryRefusalForCallback(
+/**
+ * A memory tool called back by a remote Bot in a run asked in a group, or in a run of any kind in a
+ * group thread's own conversation (the thread its signed run names): refused, as it is not offered.
+ */
+export async function memoryRefusalForCallback(
   name: string,
   initiator: AuditInitiator | undefined,
   isMemory: boolean,
-): string | null {
-  return isMemory && isImGroupInitiator(initiator)
-    ? `${MEMORY_REFUSAL} (${name})`
-    : null;
+  threadId?: string,
+  isImThread?: IsImThread,
+): Promise<string | null> {
+  if (!isMemory) return null;
+  const inGroup =
+    isImGroupInitiator(initiator) ||
+    (threadId !== undefined &&
+      isImThread !== undefined &&
+      (await isImThread(threadId)));
+  return inGroup ? `${MEMORY_REFUSAL} (${name})` : null;
 }

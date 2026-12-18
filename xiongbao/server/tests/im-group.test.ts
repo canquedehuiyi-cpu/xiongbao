@@ -18,6 +18,7 @@ import {
   memoryRefusalForCallback,
   withoutMemoryInImGroup,
   withoutMemoryInImThread,
+  withoutMemoryTools,
 } from "../src/delivery/im-group";
 
 /**
@@ -72,23 +73,60 @@ describe("a turn asked in a chat app's group", () => {
     expect(withoutMemoryInImGroup(undefined, load)).toBe(load);
   });
 
-  test("a remote Bot calling a memory tool back in such a run is refused", () => {
+  test("a remote Bot calling a memory tool back in such a run is refused", async () => {
     expect(
-      memoryRefusalForCallback(
+      await memoryRefusalForCallback(
         "recall_personal_memory",
         IM_GROUP_INITIATOR,
         true,
       ),
     ).toStartWith("Refused.");
     expect(
-      memoryRefusalForCallback(
+      await memoryRefusalForCallback(
         "recall_personal_memory",
         { kind: "person" },
         true,
       ),
     ).toBeNull();
     expect(
-      memoryRefusalForCallback("linear__list", IM_GROUP_INITIATOR, false),
+      await memoryRefusalForCallback("linear__list", IM_GROUP_INITIATOR, false),
+    ).toBeNull();
+  });
+
+  test("a remote Bot calling memory back in a group thread's conversation is refused, whoever started the run", async () => {
+    // A follow-up the Bot scheduled, or an approval carried on: not asked in the group, but in its thread.
+    const isImThread = async (threadId: string) => threadId === "group-thread";
+    for (const initiator of [
+      { kind: "routine", id: "follow-up:1" },
+      { kind: "person" },
+    ] as AuditInitiator[]) {
+      expect(
+        await memoryRefusalForCallback(
+          "recall_personal_memory",
+          initiator,
+          true,
+          "group-thread",
+          isImThread,
+        ),
+      ).toStartWith("Refused.");
+      expect(
+        await memoryRefusalForCallback(
+          "recall_personal_memory",
+          initiator,
+          true,
+          "own-thread",
+          isImThread,
+        ),
+      ).toBeNull();
+    }
+    expect(
+      await memoryRefusalForCallback(
+        "linear__list",
+        { kind: "person" },
+        false,
+        "group-thread",
+        isImThread,
+      ),
     ).toBeNull();
   });
 
@@ -119,7 +157,7 @@ describe("a turn asked in a chat app's group", () => {
       (entry) => entry.description === IM_GROUP_CONTEXT,
     );
     expect(entries).toHaveLength(1);
-    expect(entries?.[0]?.value).toContain("everyone in it reads it");
+    expect(entries?.[0]?.value).toContain("everyone in it reads them");
   });
 
   test("keeps its mark through the signed run assertion and a saved question", () => {
@@ -226,9 +264,25 @@ describe("a turn asked in a chat app's group", () => {
       initiator: IM_GROUP_INITIATOR,
     });
     expect(loaded).toEqual([]);
+    // Any run in a group thread's own conversation (a follow-up, an approval carried on) neither.
+    await resolver.resolveAgentForActor(actor, "bot", {
+      initiator: { kind: "routine", id: "follow-up:1" },
+      imThread: true,
+    });
+    expect(loaded).toEqual([]);
     await resolver.resolveAgentForActor(actor, "bot", {
       initiator: { kind: "person" },
     });
     expect(loaded).toEqual(["memory:u1", "avatar:u1", "project:u1"]);
+  });
+
+  test("leaves out only XiongBao's own memory tools, by ref", async () => {
+    const load = withoutMemoryTools(async () => [
+      tool("memory/recall_personal_memory"),
+      tool("linear/list_issues"),
+    ]);
+    expect((await load("bot")).map((item) => item.ref)).toEqual([
+      "linear/list_issues",
+    ]);
   });
 });
