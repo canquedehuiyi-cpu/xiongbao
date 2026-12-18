@@ -10,11 +10,20 @@
  * its history either. Approvals and anything sent after the turn go to the person privately (the
  * binding's address is their own account), never to the group.
  *
+ * WHAT IT KEEPS, ON PURPOSE. The person's standing instructions to their Bots and their name. Those
+ * say how the work is done (tone, language, format, who is asking), and a Bot that dropped them in a
+ * group would work differently from the one the person set up. They are what the person wrote for
+ * every run, and the group framing (`IM_GROUP_FRAMING`) tells the Bot to keep private matters out of
+ * what it writes unless the message asks. A person who keeps facts they would not share in their
+ * instructions, and then asks in a group for them, is asking for them.
+ *
  * TWO KEYS. The run's initiator says a turn was asked in the group, and it survives an approval, a
  * question and a handoff (`callback-token.ts`, `approvals/questions.ts`, `agents/handoff-tool.ts`).
- * The conversation says so too: a group thread's own conversation (`channels.im_thread`) is never
- * given the person's memory, whoever runs a turn in it, so a turn the person adds in the browser does
- * not put their memory into the history the group's next answer is written from.
+ * The conversation says so too: any run in a group thread's own conversation (`channels.im_thread`),
+ * whoever started it (a follow-up, an approval carried on, a turn added in the browser), and any Bot
+ * a run there hands work to or starts as a subagent, is built the same way (`imThread` in
+ * `agents/agent-resolver.ts`), and a remote Bot calling memory back from it is refused. So nothing
+ * private reaches the history the group's next answer is written from.
  */
 
 import {
