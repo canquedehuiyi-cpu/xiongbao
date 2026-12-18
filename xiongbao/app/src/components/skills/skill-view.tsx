@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { exportSkillMd } from "@xiongbao/shared/skill-md";
 import {
   RunnableBadge,
   runnableGrade,
 } from "@/components/resources/runnable-badge";
+import { Button } from "@/components/ui/button";
 import { pluginsPageQueryOptions } from "@/lib/plugins/queries";
 import { useZh } from "@/lib/translations/queries";
 import { cn } from "@/lib/utils";
@@ -74,6 +76,21 @@ export function SkillView({ slug }: { slug: string }) {
         {skill.summary ? (
           <p className="text-muted-foreground text-sm">{zh(skill.summary)}</p>
         ) : null}
+        {/*
+         * Only a skill the person wrote (or imported) themselves: one a package brought in carries its
+         * own licence, and handing it out as a file is not this screen's call.
+         */}
+        {skill.origin === "yours" ? (
+          <div>
+            <Button
+              onClick={() => downloadSkillMd(skill)}
+              size="sm"
+              variant="outline"
+            >
+              导出 SKILL.md
+            </Button>
+          </div>
+        ) : null}
       </header>
 
       {reason ? (
@@ -125,6 +142,31 @@ export function SkillView({ slug }: { slug: string }) {
       </section>
     </div>
   );
+}
+
+/**
+ * 把一条技能存成标准技能包的 SKILL.md（`shared/skill-md.ts`），由浏览器下载。放进一个和命令名同名的文件夹，
+ * 就是一份别的智能体也认的技能包。写的是原文，不是界面上的译文。
+ */
+function downloadSkillMd(skill: {
+  slug: string;
+  title: string;
+  summary: string;
+  instructions: string;
+}) {
+  const blob = new Blob([exportSkillMd(skill)], {
+    type: "text/markdown;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "SKILL.md";
+  link.dataset.skill = skill.slug;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // After the click has handed the file to the browser.
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 /**
