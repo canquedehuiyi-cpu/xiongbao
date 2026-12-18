@@ -78,6 +78,7 @@ function fakeStore(
     direct: unexpected,
     forAutomation: unexpected,
     forImThread: unexpected,
+    imThreadAgent: unexpected,
     list: unexpected,
     recordActivity: unexpected,
     signalBusy: unexpected,
@@ -259,7 +260,12 @@ describe("what a channel is waiting on", () => {
   });
 
   test("the roster says which conversation is a task's own and which an automation's", async () => {
-    const summary = (id: string, task: boolean, automation = false) => ({
+    const summary = (
+      id: string,
+      task: boolean,
+      automation = false,
+      imThread = false,
+    ) => ({
       ...channel({ id }),
       summary: null,
       opening: null,
@@ -271,7 +277,7 @@ describe("what a channel is waiting on", () => {
       canRename: true,
       task,
       automation,
-      imThread: false,
+      imThread,
     });
     const store = fakeStore({
       list: async () => ({
@@ -279,6 +285,7 @@ describe("what a channel is waiting on", () => {
           summary("own", false),
           summary("task", true),
           summary("automation", false, true),
+          summary("group", false, false, true),
         ],
         nextCursor: null,
       }),
@@ -287,19 +294,27 @@ describe("what a channel is waiting on", () => {
 
     const response = await appFor(store).request("http://xiongbao.test/");
     const body = (await response.json()) as {
-      channels: Array<{ id: string; task: boolean; automation: boolean }>;
+      channels: Array<{
+        id: string;
+        task: boolean;
+        automation: boolean;
+        imThread: boolean;
+      }>;
     };
     expect(
-      body.channels.map(({ id, task, automation }) => ({
+      body.channels.map(({ id, task, automation, imThread }) => ({
         id,
         task,
         automation,
+        imThread,
       })),
     ).toEqual([
-      { id: "own", task: false, automation: false },
-      { id: "task", task: true, automation: false },
+      { id: "own", task: false, automation: false, imThread: false },
+      { id: "task", task: true, automation: false, imThread: false },
       // The employee list in the browser leaves this one out when it opens "the 单聊".
-      { id: "automation", task: false, automation: true },
+      { id: "automation", task: false, automation: true, imThread: false },
+      // And a Feishu group thread's own, whose replies go back to that group.
+      { id: "group", task: false, automation: false, imThread: true },
     ]);
   });
 });

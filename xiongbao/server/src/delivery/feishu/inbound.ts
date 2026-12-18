@@ -139,7 +139,10 @@ export type FeishuInboundDeps = {
   signer: CardActionSigner;
   deliveries: Pick<DeliveryStore, "bind">;
   router: Pick<DeliveryRouter, "converse">;
-  channels: Pick<ChannelStore, "direct" | "list" | "forImThread">;
+  channels: Pick<
+    ChannelStore,
+    "direct" | "list" | "forImThread" | "imThreadAgent"
+  >;
   bots: Pick<AgentProfileStore, "get" | "list">;
   actorFor(userId: string): Promise<AgentActor>;
   scopeFor: DeliveryScopeResolver;
@@ -282,17 +285,38 @@ export function parseFeishuMessageEvent(
 }
 
 /**
- * 群消息是不是 @ 了这个机器人。知道机器人的 open_id 时只认它；不知道时（取机器人信息失败）认任何一个
- * 有 open_id 的 @：应用只开「接收群聊中 @ 机器人的消息」时，飞书只把 @ 了机器人的群消息推过来。
- * 只 @所有人 的消息不算。
+ * 群消息是不是 @ 了这个机器人：只认机器人自己的 open_id。取不到机器人信息时一律不算（不接活）：
+ * 应用开了「读取群里全部消息」时，@ 同事的消息也会推过来，不能当成对机器人说的。只 @所有人 也不算。
  */
 export function feishuMentionsBot(
   mentions: readonly FeishuMention[],
   botOpenId: string | null,
 ): boolean {
-  return mentions.some((mention) =>
-    botOpenId ? mention.openId === botOpenId : mention.openId !== null,
-  );
+  if (!botOpenId) return false;
+  return mentions.some((mention) => mention.openId === botOpenId);
+}
+
+/**
+ * 群消息去掉对机器人的 @ 之后，开头是不是 @ 了群里的某个人（不是员工名）：只看开头那一处 @ 占位，
+ * 正文里别处 @ 的人不算。
+ */
+export function feishuLeadsWithPerson(
+  rawText: string,
+  mentions: readonly FeishuMention[],
+  botOpenId: string | null,
+): boolean {
+  const byKey = new Map(mentions.map((mention) => [mention.key, mention]));
+  let rest = rawText.trimStart();
+  for (;;) {
+    const lead = /^@_(?:user_\d+|all)/.exec(rest)?.[0];
+    if (!lead) return false;
+    const mention = byKey.get(lead);
+    if (mention && mention.openId === botOpenId) {
+      rest = rest.slice(lead.length).trimStart();
+      continue;
+    }
+    return lead === "@_all" || mention !== undefined;
+  }
 }
 
 /**
@@ -339,6 +363,15 @@ export function parseFeishuCardActionEvent(
     }
   }
   return { openId, actionToken, formValue };
+}
+
+/** 一个群话题的 key：每人每位员工在这个话题里一段专属对话（`ChannelStore.forImThread`）。 */
+function feishuThreadKey(
+  connectionId: string,
+  chatId: string,
+  rootId: string,
+): string {
+  return `feishu:${connectionId}:${chatId}:${rootId}`;
 }
 
 function appLink(base: string | null | undefined, path: string): string | null {
@@ -721,7 +754,9 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
     const creds = await deps.resolveSecret(connection);
     if (!creds) return;
     if (parsed.chatType !== "p2p") {
-      // 群里的消息在它的话题里回，不私聊一个可能没绑定的人。
+      // 群里只回 @ 了机器人的消息，在它的话题里回，不私聊一个可能没绑定的人。
+      const botOpenId = await deps.client.botOpenId(creds);
+      if (!feishuMentionsBot(parsed.mentions, botOpenId)) return;
       await deps.client.replyText({
         ...creds,
         messageId: parsed.messageId,
@@ -758,27 +793,22 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
   }
 
   /**
-   * 群里这条消息找哪位员工：开头「@员工名」按名字找（同私聊），否则找这个人最近派活的那位。
-   * 开头的「@名字」是群里 @ 的某个人（不是员工）时不当员工名。找不到时给一句回群里的话。
+   * 群里这条消息找哪位员工：开头「@员工名」按名字找（同私聊）；否则在已有话题里找这个人在这个话题
+   * 最近派活的那位（回答员工在话题里的提问）；再否则找这个人最近派活的那位。开头的「@名字」是群里
+   * @ 的某个人（不是员工）时不当员工名。找不到时给一句回群里的话。
    */
   async function groupAgentFor(input: {
     actor: AgentActor;
     identity: ChatIdentity;
     body: string;
-    mentions: readonly FeishuMention[];
-    botOpenId: string | null;
+    /** 开头是 @ 群里某个人的占位（`feishuLeadsWithPerson`）。 */
+    leadsWithPerson: boolean;
+    /** 这条消息在已有话题里时，话题的 key（`feishu:<连接>:<群>:<根消息>`）。 */
+    threadKey: string | null;
   }): Promise<{ agent: AgentProfile; text: string } | { say: string }> {
     const mention = /^[@＠]\s*(.+)$/su.exec(input.body);
     const after = mention?.[1];
-    const aPerson =
-      after !== undefined &&
-      input.mentions.some(
-        (item) =>
-          item.openId !== input.botOpenId &&
-          item.name.length > 0 &&
-          after.startsWith(item.name),
-      );
-    if (after !== undefined && !aPerson) {
+    if (after !== undefined && !input.leadsWithPerson) {
       const all = await roster(input.actor);
       const lowered = after.toLowerCase();
       const fits = all.filter(
@@ -808,6 +838,16 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
           say: `要【${chosen.name}】做什么？请在「@${chosen.name}」后面接着写需求。`,
         };
       return { agent: chosen, text };
+    }
+    if (input.threadKey) {
+      const inThread = await deps.channels.imThreadAgent(
+        input.actor,
+        input.threadKey,
+      );
+      const agent = inThread
+        ? await deps.bots.get(input.actor, inThread)
+        : null;
+      if (agent) return { agent, text: input.body };
     }
     if (input.identity.lastAgentId) {
       const existing = await deps.bots.get(
@@ -842,7 +882,11 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
     reply: (text: string) => Promise<unknown>;
   }) {
     const { agent } = input;
-    const key = `feishu:${input.connection.id}:${input.chatId}:${input.rootId}`;
+    const key = feishuThreadKey(
+      input.connection.id,
+      input.chatId,
+      input.rootId,
+    );
     const excerpt = Array.from(input.text.replace(/\s+/g, " ").trim())
       .slice(0, GROUP_TITLE_CHARS)
       .join("");
@@ -1020,8 +1064,14 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
           actor,
           identity,
           body,
-          mentions: parsed.mentions,
-          botOpenId,
+          leadsWithPerson: feishuLeadsWithPerson(
+            parsed.rawText ?? "",
+            parsed.mentions,
+            botOpenId,
+          ),
+          threadKey: parsed.rootId
+            ? feishuThreadKey(connection.id, chatId, parsed.rootId)
+            : null,
         });
         if ("say" in picked) {
           await reply(picked.say);

@@ -281,6 +281,11 @@ export type ChannelStore = {
     thread: { key: string; title: string },
     agentId: string,
   ): Promise<AgentChannel>;
+  /**
+   * The Bot this person last worked with in that chat app group thread, or null when they have no
+   * conversation there yet: a follow-up in the thread that names no Bot goes back to that one.
+   */
+  imThreadAgent(actor: AgentActor, key: string): Promise<string | null>;
   get(actor: AgentActor, channelId: string): Promise<AgentChannel | null>;
   list(actor: AgentActor, query?: ChannelQuery): Promise<ChannelPage>;
   /** Pin or unpin the caller's own membership. Throws ChannelNotFoundError for a non-member. */
@@ -869,6 +874,32 @@ export function createChannelStore(
       const channel = await store.get(actor, id);
       if (!channel) throw new ChannelNotFoundError(id);
       return channel;
+    },
+
+    async imThreadAgent(actor, key) {
+      const [row] = await database
+        .select({ agentId: channelAgents.agentId })
+        .from(channels)
+        .innerJoin(
+          channelMemberships,
+          and(
+            eq(channelMemberships.channelId, channels.id),
+            eq(channelMemberships.userId, actor.id),
+          ),
+        )
+        .innerJoin(channelAgents, eq(channelAgents.channelId, channels.id))
+        .where(
+          and(
+            eq(channels.imThread, key),
+            isNull(channels.deletedAt),
+            sql`(select count(*) from ${channelAgents} where ${channelAgents.channelId} = ${channels.id}) = 1`,
+          ),
+        )
+        .orderBy(
+          desc(sql`coalesce(${channels.lastMessageAt}, ${channels.createdAt})`),
+        )
+        .limit(1);
+      return row?.agentId ?? null;
     },
 
     async get(actor, channelId) {
@@ -2087,6 +2118,8 @@ function channelSummaryDto(
     canRename: channel.canRename,
     task: channel.task,
     automation: channel.automation,
+    // The browser's "open this employee's latest chat" leaves a group thread's own out, as `direct` does.
+    imThread: channel.imThread,
     work: work.map(channelWorkDto),
     /*
      * Only ever true from here. A person's own run is not on any row this can read, so a roster

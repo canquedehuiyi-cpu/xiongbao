@@ -864,6 +864,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
             id: "ch_group",
             agentIds: ["bot-code"],
           }) as never,
+        imThreadAgent: async () => null,
       },
       bots: {
         get: async (_actor, id) =>
@@ -1524,6 +1525,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         direct: async () => ({ id: "ch_1" }) as never,
         list: async () => ({ channels: [], nextCursor: null }),
         forImThread: async () => ({ id: "ch_group" }) as never,
+        imThreadAgent: async () => null,
       },
       bots: {
         get: async () =>

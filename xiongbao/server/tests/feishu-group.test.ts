@@ -6,6 +6,7 @@ import {
   createFeishuInbound,
   type FeishuMention,
   feishuGroupBody,
+  feishuLeadsWithPerson,
   feishuMentionsBot,
   parseFeishuMessageEvent,
 } from "../src/delivery/feishu/inbound";
@@ -89,6 +90,8 @@ function harness(
     identity?: ChatIdentity | null;
     converse?: (input: { text: string }) => ConverseResult;
     botOpenId?: string | null;
+    /** The Bot this person last worked with in a thread, by its key. */
+    threadAgents?: Record<string, string>;
   } = {},
 ) {
   const identity = options.identity === undefined ? alice() : options.identity;
@@ -231,6 +234,7 @@ function harness(
         threads.push({ ...thread, agentId });
         return { id: "ch_group", agentIds: [agentId] } as never;
       },
+      imThreadAgent: async (_actor, key) => options.threadAgents?.[key] ?? null,
     },
     bots: {
       get: async (_actor, id) =>
@@ -298,16 +302,36 @@ describe("飞书群消息解析", () => {
     );
   });
 
-  test("只认 @ 机器人：@ 别人或只 @所有人 都不算", () => {
+  test("只认 @ 机器人：@ 别人或只 @所有人 都不算，取不到机器人是谁时一律不算", () => {
     const zhang = { key: "@_user_2", openId: "ou_zhang", name: "张三" };
     const all = { key: "@_all", openId: null, name: "所有人" };
     expect(feishuMentionsBot([botMention], BOT)).toBe(true);
     expect(feishuMentionsBot([zhang], BOT)).toBe(false);
     expect(feishuMentionsBot([all], BOT)).toBe(false);
     expect(feishuMentionsBot([], BOT)).toBe(false);
-    // 取不到机器人自己的 open_id：只开 @ 权限时推来的群消息都 @ 了它，认任何一个有 open_id 的 @。
-    expect(feishuMentionsBot([zhang], null)).toBe(true);
-    expect(feishuMentionsBot([all], null)).toBe(false);
+    // 开了「读取群里全部消息」时 @ 同事的消息也会推来：不知道机器人是谁就不接。
+    expect(feishuMentionsBot([zhang], null)).toBe(false);
+    expect(feishuMentionsBot([botMention], null)).toBe(false);
+  });
+
+  test("开头是不是 @ 了群里的人：只看去掉机器人之后开头那一处", () => {
+    const zhang = { key: "@_user_2", openId: "ou_zhang", name: "张三" };
+    const mentions = [botMention, zhang];
+    expect(feishuLeadsWithPerson("@_user_1 @_user_2 周报", mentions, BOT)).toBe(
+      true,
+    );
+    expect(feishuLeadsWithPerson("@_user_1 @_all 开会", mentions, BOT)).toBe(
+      true,
+    );
+    // 员工名「张三助理」以群成员「张三」开头，但开头不是 @ 占位：是员工名。
+    expect(
+      feishuLeadsWithPerson(
+        "@_user_1 @张三助理 帮我查一下 @_user_2 的出差单",
+        mentions,
+        BOT,
+      ),
+    ).toBe(false);
+    expect(feishuLeadsWithPerson("@_user_1 查报错", mentions, BOT)).toBe(false);
   });
 });
 
@@ -417,6 +441,73 @@ describe("飞书群聊准入", () => {
     );
     expect(h.threads[0]?.key).toBe("feishu:chatconn_1:oc_team:om_1");
     expect(h.conversed[0]).toMatchObject({ text: "再看看日志" });
+  });
+
+  test("员工名和群里某人名字开头相同：开头的「@员工名」仍按员工找", async () => {
+    const h = harness({ identity: alice("bot-doc") });
+    await h.inbound.handleMessageEvent(
+      groupEvent({
+        messageId: "om_1",
+        text: "@_user_1 @代码熊 帮我查一下 @_user_2 的报错",
+        mentions: [
+          { key: "@_user_1", id: { open_id: BOT }, name: "熊宝助理" },
+          { key: "@_user_2", id: { open_id: "ou_dai" }, name: "代码" },
+        ],
+      }),
+    );
+    expect(h.threads[0]?.agentId).toBe("bot-code");
+    expect(h.conversed[0]).toMatchObject({ text: "帮我查一下 @代码 的报错" });
+  });
+
+  test("在话题里回答员工的提问：回到这个话题里派活的那位，不是私聊最近的那位", async () => {
+    const h = harness({
+      identity: alice("bot-doc"),
+      threadAgents: { "feishu:chatconn_1:oc_team:om_1": "bot-code" },
+    });
+    await h.inbound.handleMessageEvent(
+      groupEvent({
+        messageId: "om_3",
+        rootId: "om_1",
+        text: "@_user_1 选方案A",
+      }),
+    );
+    expect(h.threads[0]).toMatchObject({
+      key: "feishu:chatconn_1:oc_team:om_1",
+      agentId: "bot-code",
+    });
+    expect(h.conversed[0]).toMatchObject({ text: "选方案A" });
+  });
+
+  test("取不到机器人是谁：群消息一律不接；处理失败也只回 @ 了机器人的消息", async () => {
+    const unknown = harness({ botOpenId: null });
+    await unknown.inbound.handleMessageEvent(
+      groupEvent({ messageId: "om_1", text: "@_user_1 @代码熊 查报错" }),
+    );
+    expect(unknown.conversed).toEqual([]);
+    expect(unknown.replies).toEqual([]);
+
+    const h = harness();
+    await h.inbound.notifyMessageFailure(
+      groupEvent({
+        messageId: "om_2",
+        text: "@_user_2 你看下",
+        mentions: [
+          { key: "@_user_2", id: { open_id: "ou_zhang" }, name: "张三" },
+        ],
+      }),
+    );
+    expect(h.replies).toEqual([]);
+    await h.inbound.notifyMessageFailure(
+      groupEvent({ messageId: "om_3", text: "@_user_1 查报错" }),
+    );
+    expect(h.replies).toEqual([
+      {
+        messageId: "om_3",
+        text: expect.stringContaining("再发一次"),
+        inThread: true,
+      },
+    ]);
+    expect(h.texts).toEqual([]);
   });
 
   test("开头 @ 的是群里的人，不当员工名：找这个人最近派活的员工", async () => {

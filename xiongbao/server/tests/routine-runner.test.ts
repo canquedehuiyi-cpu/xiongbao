@@ -213,6 +213,7 @@ function harness(options: {
     direct: () => unreachable("channels.direct"),
     forAutomation: () => unreachable("channels.forAutomation"),
     forImThread: () => unreachable("channels.forImThread"),
+    imThreadAgent: () => unreachable("channels.imThreadAgent"),
     signalChannelBusy: () => unreachable("channels.signalChannelBusy"),
     signalWork: () => unreachable("channels.signalWork"),
     workIn: () => unreachable("channels.workIn"),

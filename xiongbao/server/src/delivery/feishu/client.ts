@@ -146,6 +146,9 @@ function readNumber(value: unknown, fallback: number): number {
     : fallback;
 }
 
+/** 取机器人 open_id 失败后隔多久再试（`botOpenId`）。 */
+const BOT_OPEN_ID_RETRY_MS = 60_000;
+
 export function createFeishuClient(
   options: { fetch?: ProviderFetch; origin?: string; now?: () => number } = {},
 ): FeishuClient {
@@ -156,6 +159,8 @@ export function createFeishuClient(
   const inflight = new Map<string, Promise<string>>();
   /** 每个应用的机器人 open_id（`botOpenId`），应用内不变。 */
   const botOpenIds = new Map<string, string>();
+  /** 取机器人 open_id 失败的应用，到这个时间前不再请求，免得每条群消息都打一次接口。 */
+  const botOpenIdRetryAt = new Map<string, number>();
 
   async function callJson(
     path: string,
@@ -446,6 +451,7 @@ export function createFeishuClient(
     async botOpenId({ appId, appSecret }) {
       const cached = botOpenIds.get(appId);
       if (cached) return cached;
+      if ((botOpenIdRetryAt.get(appId) ?? 0) > now()) return null;
       try {
         const record = await authedJson(
           appId,
@@ -464,8 +470,10 @@ export function createFeishuClient(
             ? bot.open_id.trim()
             : null;
         if (openId) botOpenIds.set(appId, openId);
+        else botOpenIdRetryAt.set(appId, now() + BOT_OPEN_ID_RETRY_MS);
         return openId;
       } catch {
+        botOpenIdRetryAt.set(appId, now() + BOT_OPEN_ID_RETRY_MS);
         return null;
       }
     },
@@ -473,6 +481,7 @@ export function createFeishuClient(
     invalidateToken(appId) {
       tokenCache.delete(appId);
       botOpenIds.delete(appId);
+      botOpenIdRetryAt.delete(appId);
     },
   };
 }

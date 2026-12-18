@@ -161,6 +161,35 @@ describe("a chat app group thread's own conversation", () => {
     });
   });
 
+  test("names the Bot the person last worked with in that thread, and only theirs", async () => {
+    const owner = await createUser();
+    const other = await createUser();
+    await as(owner, async () => {
+      const coder = await createAgent(owner, "代码熊");
+      const writer = await createAgent(owner, "文档熊");
+      expect(await store.imThreadAgent(owner, THREAD.key)).toBeNull();
+
+      const first = await store.forImThread(owner, THREAD, coder);
+      await store.recordActivity(owner, first.id, {
+        text: "查一下报错",
+        agentId: null,
+        at: new Date("2026-12-18T01:00:00Z"),
+      });
+      expect(await store.imThreadAgent(owner, THREAD.key)).toBe(coder);
+
+      const second = await store.forImThread(owner, THREAD, writer);
+      await store.recordActivity(owner, second.id, {
+        text: "写周报",
+        agentId: null,
+        at: new Date("2026-12-18T02:00:00Z"),
+      });
+      expect(await store.imThreadAgent(owner, THREAD.key)).toBe(writer);
+    });
+    expect(
+      await as(other, () => store.imThreadAgent(other, THREAD.key)),
+    ).toBeNull();
+  });
+
   test("two people in the same thread each get their own", async () => {
     const alice = await createUser();
     const bob = await createUser();
