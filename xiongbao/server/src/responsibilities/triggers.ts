@@ -328,22 +328,30 @@ const bareLogin = (login: string) =>
  * `<!-- cc @bot -->` would start a run for every pull request opened from it.
  */
 function ownWords(text: string): string {
-  return text
+  const unquoted: string[] = [];
+  // A quote runs from a `>` line to the next blank line: a line after it without its own `>` is
+  // still inside it (Markdown's lazy continuation).
+  let quoting = false;
+  for (const line of text
     .replace(/<!--[\s\S]*?(-->|(?![\s\S]))/g, "")
     .replace(
-      /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(^ {0,3}\1[^\n]*$|(?![\s\S]))/gm,
+      /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))/gm,
       "",
     )
-    .replace(/(`+)[\s\S]*?\1/g, "")
-    .split("\n")
-    .filter((line) => !/^ {0,3}>/.test(line))
-    .join("\n");
+    .split("\n")) {
+    if (/^ {0,3}>/.test(line)) quoting = true;
+    else if (!line.trim()) quoting = false;
+    if (!quoting) unquoted.push(line);
+  }
+  // An inline code span never crosses a blank line, so a lone backtick cannot swallow a paragraph.
+  return unquoted.join("\n").replace(/(`+)(?:(?!\n[ \t]*\n)[\s\S])*?\1/g, "");
 }
 
 function mentions(text: string, login: string): boolean {
   // A bare login is only letters, digits, hyphens and underscores, so it needs no escaping here.
   return new RegExp(
-    `(^|[^A-Za-z0-9_-])@${bareLogin(login)}(?![A-Za-z0-9_-])`,
+    // Not inside a link (`medium.com/@bot`) and not a team (`@org/bot`, `@bot/team`).
+    `(^|[^A-Za-z0-9_./-])@${bareLogin(login)}(?![A-Za-z0-9_/-])`,
     "i",
   ).test(ownWords(text));
 }

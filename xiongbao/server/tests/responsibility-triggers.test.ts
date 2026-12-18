@@ -235,8 +235,30 @@ describe("matching rule", () => {
       refusal(comment("alice", "```\nexample\n```\n@xiongbao-bot go")),
     ).toBeNull();
     expect(
-      refusal(comment("alice", "> earlier point\n@xiongbao-bot go")),
+      refusal(comment("alice", "> earlier point\n\n@xiongbao-bot go")),
     ).toBeNull();
+    // A line right after a quote, without its own `>`, is still in the quote.
+    expect(
+      refusal(comment("alice", "> as said\n@xiongbao-bot deploy\n\nwhy?")),
+    ).toContain("does not mention");
+    // A lone backtick does not swallow the next paragraph.
+    expect(
+      refusal(comment("alice", "no ` here\n\n@xiongbao-bot go\n\nuse `x`")),
+    ).toBeNull();
+    // "```js" inside a block does not close it.
+    expect(
+      refusal(
+        comment("alice", "```\nexample\n```js\n@xiongbao-bot in code\n```"),
+      ),
+    ).toContain("does not mention");
+    // A link or a team is not a mention of the account.
+    expect(
+      refusal(comment("alice", "see https://medium.com/@xiongbao-bot/post")),
+    ).toContain("does not mention");
+    expect(refusal(comment("alice", "cc @acme/xiongbao-bot"))).toContain(
+      "does not mention",
+    );
+    expect(refusal(comment("alice", "(@xiongbao-bot) thanks"))).toBeNull();
     expect(
       refusal({
         action: "opened",
