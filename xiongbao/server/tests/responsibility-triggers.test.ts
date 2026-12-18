@@ -639,9 +639,15 @@ describe("provider ingress", () => {
   test("GitHub: stored configs from before the sender gate still admit anyone", async () => {
     const secret = "gh-secret";
     const { events, post } = ingress(
-      trigger({ kind: "github", filter: { eventTypes: [] } } as TriggerConfig, {
-        secret,
-      }),
+      trigger(
+        {
+          kind: "github",
+          filter: { eventTypes: [] },
+        } as unknown as TriggerConfig,
+        {
+          secret,
+        },
+      ),
     );
     const raw = JSON.stringify({ action: "opened", sender: { login: "x" } });
     const response = await post(raw, {
