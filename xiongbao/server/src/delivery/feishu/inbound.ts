@@ -120,6 +120,7 @@ export type FeishuInboundDeps = {
     | "getConnection"
     | "identityByPlatformUser"
     | "redeemLinkCode"
+    | "revokeLinkCode"
     | "setLastAgent"
     | "claimMessage"
     | "releaseMessage"
@@ -1030,9 +1031,18 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       parsed.rawText === null
         ? null
         : feishuGroupBody(parsed.rawText, parsed.mentions, botOpenId);
-    if (body !== null && LINK_COMMAND.test(body)) {
+    const posted = body === null ? null : LINK_COMMAND.exec(body);
+    if (posted?.[1]) {
+      /*
+       * Everyone in the group has seen it, so it is spent before anything is said: a member who DMs it
+       * a moment later must not bind their own account to the poster's.
+       */
+      await deps.store.revokeLinkCode({
+        connectionId: connection.id,
+        code: posted[1],
+      });
       await reply(
-        `绑定码请私聊发给我，不要发在群里。这个码已经被群里的人看到了，请回到${shortName()}重新生成一个再私聊发我。`,
+        `绑定码请私聊发给我，不要发在群里。这个码已经被群里的人看到，已经作废了，请回到${shortName()}重新生成一个再私聊发我。`,
       );
       return { handled: true };
     }

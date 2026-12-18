@@ -83,22 +83,37 @@ export type IsImThread = (threadId: string) => Promise<boolean>;
 
 /**
  * Asks the conversation a thread belongs to. Read in the person's own frame, where their conversation
- * is visible. A thread is marked when its conversation is made (in the same transaction), and never
+ * is visible: every caller runs there (the browser's runtime, a headless turn's build, a remote Bot's
+ * call back). A thread is marked when its conversation is made (in the same transaction), and never
  * unmarked, so a thread found marked is remembered; an unmarked one is asked again.
+ *
+ * A read that fails answers yes: the run then goes without the person's private context, which costs
+ * one run its memory, where a no could put that memory in a group's reply.
  */
 export function createImThreadCheck(database: Database): IsImThread {
   const marked = new Set<string>();
   return async (threadId) => {
     if (marked.has(threadId)) return true;
-    const [row] = await database
-      .select({ imThread: channels.imThread })
-      .from(intelligenceChannelMappings)
-      .innerJoin(
-        channels,
-        eq(channels.id, intelligenceChannelMappings.channelId),
-      )
-      .where(eq(intelligenceChannelMappings.threadId, threadId))
-      .limit(1);
+    let row: { imThread: string | null } | undefined;
+    try {
+      [row] = await database
+        .select({ imThread: channels.imThread })
+        .from(intelligenceChannelMappings)
+        .innerJoin(
+          channels,
+          eq(channels.id, intelligenceChannelMappings.channelId),
+        )
+        .where(eq(intelligenceChannelMappings.threadId, threadId))
+        .limit(1);
+    } catch {
+      // Never log the thrown value: a database error can carry row contents.
+      console.error({
+        error: "im_thread_check_failed",
+        context: { operation: "createImThreadCheck" },
+        timestamp: new Date().toISOString(),
+      });
+      return true;
+    }
     if (!row?.imThread) return false;
     if (marked.size >= 10_000) marked.clear();
     marked.add(threadId);

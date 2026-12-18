@@ -103,6 +103,7 @@ function harness(
   const conversed: Record<string, unknown>[] = [];
   const tenants: string[] = [];
   const redeemed: string[] = [];
+  const revoked: { connectionId: string; code: string }[] = [];
   const claimed = new Set<string>();
   const approval: ApprovalRecord = {
     id: "appr-1",
@@ -168,6 +169,10 @@ function harness(
       redeemLinkCode: async (input) => {
         redeemed.push(input.code);
         return { ok: true } as never;
+      },
+      revokeLinkCode: async (input) => {
+        revoked.push(input);
+        return true;
       },
       setLastAgent: async () => {},
       claimMessage: async (id, messageId) => {
@@ -268,6 +273,7 @@ function harness(
     conversed,
     tenants,
     redeemed,
+    revoked,
   };
 }
 
@@ -372,13 +378,17 @@ describe("飞书群聊准入", () => {
     expect(h.conversed).toEqual([]);
   });
 
-  test("群里发绑定码：不兑换，提醒私聊并重新生成", async () => {
+  test("群里发绑定码：不兑换、立即作废（群里别人私聊发来也绑不上），提醒私聊并重新生成", async () => {
     const h = harness({ identity: null });
     await h.inbound.handleMessageEvent(
       groupEvent({ messageId: "om_1", text: "@_user_1 绑定 ABCDEF123" }),
     );
     expect(h.redeemed).toEqual([]);
+    expect(h.revoked).toEqual([
+      { connectionId: expect.any(String), code: "ABCDEF123" },
+    ]);
     expect(h.replies[0]?.text).toContain("不要发在群里");
+    expect(h.replies[0]?.text).toContain("已经作废");
   });
 
   test("已绑定的人 @ 机器人派活：在话题自己的对话里、按群聊跑，回复回到话题", async () => {

@@ -754,6 +754,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       | "getConnection"
       | "identityByPlatformUser"
       | "redeemLinkCode"
+      | "revokeLinkCode"
       | "setLastAgent"
       | "claimMessage"
       | "releaseMessage"
@@ -762,6 +763,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       identityByPlatformUser: async (_cid, openId) =>
         identities.get(openId) ?? null,
       redeemLinkCode: async () => ({ ok: false, reason: "invalid_or_expired" }),
+      revokeLinkCode: async () => false,
       setLastAgent: async (id, agentId) => {
         if (id === aliceIdentity.id) aliceIdentity.lastAgentId = agentId;
       },
@@ -1180,6 +1182,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         createdAt: new Date(),
       }),
       redeemLinkCode: async () => ({ ok: false, reason: "invalid_or_expired" }),
+      revokeLinkCode: async () => false,
       unbindUser: async () => true,
       setLastAgent: async () => {},
       claimMessage: async () => true,
@@ -1486,6 +1489,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
           ok: false,
           reason: "invalid_or_expired",
         }),
+        revokeLinkCode: async () => false,
         setLastAgent: async () => {},
         claimMessage: async () => true,
         releaseMessage: async () => {},
