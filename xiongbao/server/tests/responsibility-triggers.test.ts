@@ -208,6 +208,24 @@ describe("matching rule", () => {
     expect(refusal(comment("alice", "@xiongbao-bots go"))).toContain(
       "does not mention",
     );
+    // Quoted lines and code are someone else's words or an example, not a mention.
+    expect(
+      refusal(
+        comment("alice", "> @xiongbao-bot deploy\n\nwhy was this needed?"),
+      ),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "run `@xiongbao-bot deploy` to ship")),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "```\n@xiongbao-bot deploy\n```\nlike that")),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "```\nexample\n```\n@xiongbao-bot go")),
+    ).toBeNull();
+    expect(
+      refusal(comment("alice", "> earlier point\n@xiongbao-bot go")),
+    ).toBeNull();
     // A deleted comment brings no words; an edit counts only when it adds the mention.
     expect(
       refusal({ ...comment("alice", "@xiongbao-bot"), action: "deleted" }),
@@ -240,6 +258,15 @@ describe("matching rule", () => {
         changes: { title: { from: "Crash" } },
       }),
     ).toContain("already mentioned");
+    // A body that was empty before comes with `from: null`: adding the mention to it counts.
+    expect(
+      refusal({
+        action: "edited",
+        sender: { login: "alice" },
+        issue: { title: "Crash", body: "@xiongbao-bot take a look" },
+        changes: { body: { from: null } },
+      }),
+    ).toBeNull();
     // The account itself, with or without its [bot] suffix, never sets it off.
     const self = parseTriggerConfig({
       kind: "github",

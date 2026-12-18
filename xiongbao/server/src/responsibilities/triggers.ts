@@ -287,10 +287,11 @@ function githubEventText(payload: Record<string, unknown>): {
   if (!GITHUB_TEXT_ACTIONS.has(action)) return { now: "", before: "" };
   const changes = objectAt(payload.changes);
   // GitHub names each changed field under `changes` with its old value; an unchanged one is absent.
+  // A field that was empty before comes with `from: null`, which is no text at all.
   const was = (field: string, current: string) => {
     if (action !== "edited") return "";
     const change = objectAt(changes?.[field]);
-    return typeof change?.from === "string" ? change.from : current;
+    return change ? textAt(change.from) : current;
   };
   for (const key of ["comment", "review"]) {
     const item = objectAt(payload[key]);
@@ -318,12 +319,29 @@ function githubEventText(payload: Record<string, unknown>): {
 const bareLogin = (login: string) =>
   login.replace(/\[bot\]$/i, "").toLowerCase();
 
+/**
+ * The words the writer wrote themselves: without quoted lines (`> …`, someone else's words being
+ * answered) and without code (fenced blocks and inline spans), where GitHub does not treat an `@`
+ * as a mention either. Otherwise a reply quoting "@bot deploy" would start a second deploy.
+ */
+function ownWords(text: string): string {
+  return text
+    .replace(
+      /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(^ {0,3}\1[^\n]*$|(?![\s\S]))/gm,
+      "",
+    )
+    .replace(/(`+)[\s\S]*?\1/g, "")
+    .split("\n")
+    .filter((line) => !/^ {0,3}>/.test(line))
+    .join("\n");
+}
+
 function mentions(text: string, login: string): boolean {
   // A bare login is only letters, digits and hyphens, so it needs no escaping inside the pattern.
   return new RegExp(
     `(^|[^A-Za-z0-9-])@${bareLogin(login)}(?![A-Za-z0-9-])`,
     "i",
-  ).test(text);
+  ).test(ownWords(text));
 }
 
 /**
