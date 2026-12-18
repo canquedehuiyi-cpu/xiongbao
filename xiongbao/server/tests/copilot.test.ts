@@ -988,6 +988,71 @@ describe("standing agent roles", () => {
     expectWrappedHttpTransport(resolved.agent_expense);
   });
 
+  test("builds a run in a chat app group thread's conversation as one asked in that group", async () => {
+    /*
+     * A person can open the conversation of a group thread in the browser and add a turn there. That
+     * turn's history is what the group's next answer is written from, so it must be built as a group
+     * turn too (no memory, no avatar sources, no current project), not as a private chat of theirs.
+     * Read off the initiator the resolver was handed, for a run naming the group thread, a run naming
+     * an ordinary thread, the single route's envelope, and a body that is not JSON.
+     */
+    const contexts: unknown[] = [];
+    const checked: string[] = [];
+    const factory = createRequestAgents(
+      async () => ({ id: "user-7", role: "user" as const }),
+      {
+        resolveAgentsForActor: async (_actor, context) => {
+          contexts.push(context?.initiator);
+          return {};
+        },
+        resolveAgentForActor: async () => {
+          throw new Error("not reached");
+        },
+      },
+      undefined,
+      async (threadId) => {
+        checked.push(threadId);
+        return threadId === "thread-group";
+      },
+    );
+    const post = (body: string) =>
+      new Request("http://xiongbao.test/api/runtime/agent/agent_expense/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+
+    const groupRequest = post(JSON.stringify({ threadId: "thread-group" }));
+    await factory({ request: groupRequest });
+    await factory({
+      request: post(JSON.stringify({ threadId: "thread-own" })),
+    });
+    await factory({
+      request: post(
+        JSON.stringify({
+          method: "agent/run",
+          params: { agentId: "agent_expense" },
+          body: { threadId: "thread-group" },
+        }),
+      ),
+    });
+    await factory({ request: post("not json") });
+    await factory({
+      request: new Request("http://xiongbao.test/api/runtime/info"),
+    });
+
+    expect(contexts).toEqual([
+      { kind: "person", audience: "im_group" },
+      undefined,
+      { kind: "person", audience: "im_group" },
+      undefined,
+      undefined,
+    ]);
+    expect(checked).toEqual(["thread-group", "thread-own", "thread-group"]);
+    // The runtime still reads the body it was sent.
+    expect(await groupRequest.json()).toEqual({ threadId: "thread-group" });
+  });
+
   test("rebuilds each agent from the loader so an edited role applies to the next run", async () => {
     /*
      * READ OFF THE SECOND AGENT'S OWN RUN, not recomputed from the test's local.

@@ -4513,6 +4513,8 @@ await startupLifecycle.run(async (startup) => {
       },
       // The thread store, and the runtime's runner: one object, `threads/postgres-runner.ts`.
       localRunner: localThreadRunner,
+      // A turn added in the browser to a Feishu group thread's own conversation gets no private context.
+      isImThread,
       // Off by default: only with the deployment switch on is a chat that asks for it run by the server.
       ...(config.chatServerComputerTools
         ? {

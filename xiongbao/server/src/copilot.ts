@@ -16,6 +16,7 @@ import {
   todayGuidance,
   workingGuidance,
 } from "@xiongbao/shared/bot-prompt";
+import { IM_GROUP_INITIATOR, type IsImThread } from "./delivery/im-group";
 
 export {
   chooseOpenAIApi,
@@ -4171,15 +4172,51 @@ export function createRequestAgents(
   resolver: ActorAgentResolver,
   /** A chat whose computer tools the server runs (`threads/chat-server-tools.ts`). Absent: the browser does. */
   chatServerTools?: ChatServerTools,
+  /**
+   * Whether a thread is a chat app group thread's own conversation (`delivery/im-group.ts`). A turn
+   * the person adds there in the browser is built as one asked in that group: its history is what the
+   * group's next answer is written from, so it gets none of their private context either.
+   */
+  isImThread?: IsImThread,
 ) {
   return async ({ request }: { request: Request }) => {
     const actor = await identifyActor(request);
+    const inGroupThread =
+      isImThread !== undefined &&
+      (await requestInImThread(request, isImThread));
     const agents = await resolver.resolveAgentsForActor(actor, {
       holdsTools: isAskedRun,
+      ...(inGroupThread ? { initiator: IM_GROUP_INITIATOR } : {}),
     });
     chatServerTools?.attach(agents, actor);
     return agents;
   };
+}
+
+/**
+ * Whether a runtime request runs a turn in a chat app group thread's own conversation, by the thread
+ * its body names. A body that is not a run's, or names no thread, is not; a check that fails is not
+ * either, and the memory such a turn would load is still refused by its thread (`withoutMemoryInImThread`).
+ */
+async function requestInImThread(
+  request: Request,
+  isImThread: IsImThread,
+): Promise<boolean> {
+  if (request.method !== "POST") return false;
+  try {
+    const body: unknown = await request.clone().json();
+    if (!isPlainObject(body)) return false;
+    const nested = isPlainObject(body.body) ? body.body : undefined;
+    const threadId =
+      typeof body.threadId === "string"
+        ? body.threadId
+        : typeof nested?.threadId === "string"
+          ? nested.threadId
+          : undefined;
+    return threadId ? await isImThread(threadId) : false;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -4309,6 +4346,8 @@ export function mountCopilotRuntime(
      * Stop to the tool in flight. Absent, the switch is off and the browser runs them all.
      */
     chatServerTools?: ChatServerTools;
+    /** Whether a thread is a chat app group thread's own conversation (`createRequestAgents`). */
+    isImThread?: IsImThread;
   } = {},
 ): MountedCopilotRuntime {
   const {
@@ -4450,6 +4489,7 @@ export function mountCopilotRuntime(
       actorOf,
       resolver,
       options.chatServerTools,
+      options.isImThread,
     ) as never,
   };
 
