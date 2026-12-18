@@ -24,7 +24,10 @@ import {
 import type { LoadPersonalMemory } from "../memory/tools";
 import type { AgentModelResolver } from "../models/runtime-resolver";
 import { NameContextMiddleware } from "../people/name-context";
-import { isProactiveInitiator } from "../proactive/initiator";
+import {
+  isProactiveInitiator,
+  isReadOnlyInitiator,
+} from "../proactive/initiator";
 import { computerGuidanceForRun } from "../proactive/restriction";
 import type { RunCompaction } from "../threads/compaction";
 import type { RecordContextBreakdown } from "../threads/context-usage";
@@ -161,7 +164,13 @@ export function createActorAgentResolver(
      * the person connected (`proactive/scope.ts`), so a narrowing could only drop an app.
      */
     const checkIn = isProactiveInitiator(context?.initiator);
-    const runnable = checkIn ? registered.map(onXiongBaoRunner) : registered;
+    /*
+     * A goal on trial is held to reading as a check-in is, so it too never calls a Bot's own
+     * endpoint, whose tools XiongBao cannot hold to reading. Its tools are still narrowed by skill,
+     * as the goal's real runs are, so what it lists is what a real run would have reached for.
+     */
+    const readOnly = isReadOnlyInitiator(context?.initiator);
+    const runnable = readOnly ? registered.map(onXiongBaoRunner) : registered;
     const granted = deps.loadToolsForActor?.(actor.id, context?.initiator);
     const allowed = context?.toolAllowList;
     /** No coordination: a subagent's run, and a run held to an allow-list. */

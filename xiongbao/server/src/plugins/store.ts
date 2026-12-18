@@ -76,7 +76,11 @@ import { sharedUseApprovals, sharedUseRequests } from "../db/schema/shared-use";
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { appsPage, appsPageZh, currentEdition } from "../edition";
 import type { OutboundPolicy } from "../net/outbound-guard";
-import { isProactiveInitiator } from "../proactive/initiator";
+import {
+  isProactiveInitiator,
+  isReadOnlyInitiator,
+  isTrialInitiator,
+} from "../proactive/initiator";
 import { presetsOnlyFor, sharedBot } from "../team-bots/shared-bot";
 import {
   capabilityFor,
@@ -11113,7 +11117,8 @@ export function createPluginStore(options: PluginStoreOptions) {
       );
 
       /*
-       * A CHECK-IN ONLY READS, AND THAT IS DECIDED HERE TOO, not only where its tools are loaded.
+       * A CHECK-IN ONLY READS, AND THAT IS DECIDED HERE TOO, not only where its tools are loaded. So
+       * does a goal on trial (`isReadOnlyInitiator`), by the same rule.
        *
        * `proactive/restriction.ts` offers a check-in only the tools the catalogue calls a read, and
        * checks again before each call. This is the same rule at the one door every call passes, so a
@@ -11125,13 +11130,14 @@ export function createPluginStore(options: PluginStoreOptions) {
        * `classifyTool` 对没有任何标签的工具推断出的读，在这里不算。
        */
       if (
-        isProactiveInitiator(input.initiator) &&
+        isReadOnlyInitiator(input.initiator) &&
         !(
           advertised[0] &&
           effect === "read" &&
           checkInRead(entry, toolName, advertised[0])
         )
       ) {
+        const trial = isTrialInitiator(input.initiator);
         await recordAuditEvent(auditStore, {
           eventType: "mcp.call_rejected",
           targetType: "mcp_tool",
@@ -11142,11 +11148,13 @@ export function createPluginStore(options: PluginStoreOptions) {
             bot: input.botId,
             server: serverId,
             tool: toolName,
-            refusal: "check_in_not_a_read",
+            refusal: trial ? "trial_not_a_read" : "check_in_not_a_read",
           },
         });
         throw new PluginRefusedError(
-          `${input.ref} is not available during a check-in, which can only read.`,
+          trial
+            ? `${input.ref} is not available while this goal is on trial, which can only read. List it as something you would have done.`
+            : `${input.ref} is not available during a check-in, which can only read.`,
           null,
         );
       }
@@ -11314,6 +11322,8 @@ export function createPluginStore(options: PluginStoreOptions) {
         };
         if (isProactiveInitiator(input.initiator))
           await refuseShared("主动提醒只能读你自己连接的账号");
+        if (isTrialInitiator(input.initiator))
+          await refuseShared("试运行只能读你自己连接的账号");
         const steering = await steeringOf(
           input.initiator,
           options.responsibilitySources ?? (async () => ["unknown"]),

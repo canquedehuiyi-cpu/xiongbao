@@ -34,7 +34,12 @@ const questionSchema = z.object({
       z.object({ kind: z.literal("person") }),
       z.object({ kind: z.literal("deployment") }),
       z.object({ kind: z.literal("routine"), id: z.string().min(1) }),
-      z.object({ kind: z.literal("responsibility"), id: z.string().min(1) }),
+      z.object({
+        kind: z.literal("responsibility"),
+        id: z.string().min(1),
+        // A goal on trial stays one wherever its run is written down and read back.
+        trial: z.literal(true).optional(),
+      }),
       z.object({ kind: z.literal("memory"), id: z.string().min(1) }),
       z.object({ kind: z.literal("handoff"), id: z.string().min(1) }),
     ])

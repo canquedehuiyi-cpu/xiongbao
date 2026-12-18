@@ -39,6 +39,12 @@ const goalFields = {
    * run. A goal a routine runs or an event wakes repeats without it (`GoalRepeats`).
    */
   recurring: z.boolean(),
+  /**
+   * On trial: each run only reads, held by the same doors as a check-in, and ends with what it would
+   * have done, so the person sees how it judges before it acts. A new goal starts on trial; the
+   * person turns it on for real (`trial: false`) once its lists look right.
+   */
+  trial: z.boolean(),
 };
 export const responsibilityInputSchema = z
   .object({
@@ -47,6 +53,7 @@ export const responsibilityInputSchema = z
     ...goalFields,
     subscriptions: goalFields.subscriptions.default([]),
     recurring: goalFields.recurring.default(false),
+    trial: goalFields.trial.default(true),
   })
   .strict();
 /**
@@ -114,7 +121,7 @@ export function parseResponsibilityPatch(input: unknown): ResponsibilityPatch {
   const result = responsibilityPatchSchema.safeParse(input);
   if (!result.success || Object.keys(result.data).length === 0)
     throw new ResponsibilityRefusedError(
-      "Supply a title, instruction, success criteria or event subscriptions.",
+      "Supply a title, instruction, success criteria, event subscriptions or trial.",
     );
   return result.data;
 }
@@ -237,6 +244,8 @@ export type ResponsibilityRunContext = {
   continuation: ResponsibilityContinuation | null;
   /** Why this goal runs again, or null when this run may complete it. Absent is null. */
   repeats?: GoalRepeats | null;
+  /** The goal is on trial: this run only reads and lists what it would have done. Absent is false. */
+  trial?: boolean;
 };
 export type ResponsibilityRunOutcome =
   | { status: "succeeded"; replyText: string }

@@ -237,3 +237,19 @@ test("waiting response resumes the same run once with stored pending tool contex
       "Graph rendered.",
     );
   }));
+
+test("a new goal starts on trial, its run says so, and the person can turn it on for real", () =>
+  asOwner(async () => {
+    const value = await goal();
+    expect(value.trial).toBe(true);
+    const [runId] = (await event(value.id)).runIds;
+    if (!runId) throw new Error("no run");
+    expect((await store.beginRun(runId))?.trial).toBe(true);
+
+    expect(
+      (await store.update(ownerId, value.id, { trial: false })).trial,
+    ).toBe(false);
+    const [liveRunId] = (await event(value.id)).runIds;
+    if (!liveRunId) throw new Error("no run");
+    expect((await store.beginRun(liveRunId))?.trial).toBe(false);
+  }));

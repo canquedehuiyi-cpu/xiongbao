@@ -109,6 +109,7 @@ const duty = (
   instruction: `${title}的说明`,
   successCriteria: "",
   status: "active",
+  trial: false,
   progress: "",
   lastResult: null,
   subscriptions: [],

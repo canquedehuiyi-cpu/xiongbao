@@ -358,6 +358,8 @@ function answers(input: RunAgentInput | undefined) {
 /** "Make the goal and a daily 08:00 UTC routine that runs it, and run it now", as the Bot did. */
 async function askedInTheConversation(options: { recurring?: boolean } = {}) {
   const made = await call("create_goal", {
+    // These goals work for real; a goal on trial is its own suite.
+    trial: false,
     title: "Morning XiongBao release check",
     instruction:
       "Check the latest release on github.com/example/app/releases and tell the person what changed since the last check.",
@@ -610,6 +612,8 @@ describe("ending a goal that repeats", () => {
 
   test("a change to its title leaves it recurring and keeps the events that wake it", async () => {
     const made = await call("create_goal", {
+      // These goals work for real; a goal on trial is its own suite.
+      trial: false,
       title: "Release notes",
       instruction: "Summarise each new release.",
       successCriteria: "Each release is summarised.",
@@ -648,6 +652,8 @@ describe("which goal a routine runs", () => {
 
   async function goalTitled(title: string) {
     const made = await call("create_goal", {
+      // These goals work for real; a goal on trial is its own suite.
+      trial: false,
       title,
       instruction: "Tell the person how many unread messages they have.",
       successCriteria: "The person is told the count.",

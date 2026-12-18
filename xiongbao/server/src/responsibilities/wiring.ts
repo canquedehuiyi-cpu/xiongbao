@@ -108,9 +108,12 @@ export function createServerResponsibilityEngine(deps: {
         ? { accessRevokedOf: deps.accessRevokedOf }
         : {}),
       runTurn: async (context) => {
+        // A goal on trial is marked on its initiator, which every door that holds a run to reading
+        // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
         const initiator: AuditInitiator = {
           kind: "responsibility",
           id: context.responsibilityId,
+          ...(context.trial ? { trial: true as const } : {}),
         };
         const tools = responsibilityTools({
           store: responsibilityStore,
@@ -119,6 +122,7 @@ export function createServerResponsibilityEngine(deps: {
           agentId: context.agentId,
           channelId: context.channelId,
           responsibilityRunId: context.runId,
+          ...(context.trial ? { trial: true } : {}),
         });
         const runner = createTurnRunner({
           // A responsibility's patrol is a light turn and keeps the light clock (期五).
@@ -132,7 +136,9 @@ export function createServerResponsibilityEngine(deps: {
           toolsForTurn: async () => {
             const actor = await actorFor(context.ownerUserId);
             // A Team Bot's teammate uses the Bot, not its owner's signed-in computer.
+            // A run on trial only reads, and the computer is never only reading.
             const computer =
+              !context.trial &&
               computerGateway &&
               canUseComputer(
                 await agentProfileStore
@@ -212,6 +218,7 @@ export function createServerResponsibilityEngine(deps: {
             ...(context.repeats
               ? { repeats: whyItRepeats(context.repeats) }
               : {}),
+            ...(context.trial ? { trial: true } : {}),
           }),
         });
       },

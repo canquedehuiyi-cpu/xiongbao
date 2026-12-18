@@ -35,6 +35,12 @@ export function responsibilityTools(options: {
   agentId: string;
   channelId: string;
   responsibilityRunId?: string;
+  /**
+   * The run is of a goal on trial. It keeps only what reads or records its own result
+   * (`list_goals`, `report_goal_progress`), and never completes the goal: a trial run that made a
+   * goal, changed one (taking itself off trial), started one or ended one would be acting.
+   */
+  trial?: boolean;
 }): GrantedTool[] {
   const {
     store,
@@ -43,6 +49,7 @@ export function responsibilityTools(options: {
     agentId,
     channelId,
     responsibilityRunId,
+    trial,
   } = options;
   const identity = z.object({ id: z.string().trim().min(1).max(128) });
   async function owned(id: string) {
@@ -56,6 +63,8 @@ export function responsibilityTools(options: {
    */
   async function repeatsInRun(id: string) {
     if (!responsibilityRunId) return null;
+    if (trial)
+      return "This goal is on trial, so a run can't complete it. It stays active. Only the person ends it or turns it on for real.";
     const repeats = await store.repeats(ownerUserId, id);
     return repeats
       ? `This goal repeats because ${whyItRepeats(repeats)}, so a run can't complete it. It stays active. Only the person ends it.`
@@ -92,7 +101,7 @@ export function responsibilityTools(options: {
   const tools = [
     tool(
       "create_goal",
-      "Create a lasting goal for this Bot in this conversation. State the instruction and measurable success criteria; optional event subscriptions trigger future runs. Set recurring when the person wants it done again and again, every morning or each time something happens: a recurring goal is never completed by one of its runs.",
+      "Create a lasting goal for this Bot in this conversation. State the instruction and measurable success criteria; optional event subscriptions trigger future runs. Set recurring when the person wants it done again and again, every morning or each time something happens: a recurring goal is never completed by one of its runs. It starts on trial (its runs only read and list what they would have done); set trial false only when the person asks to skip the trial.",
       responsibilityInputSchema.omit({ agentId: true, channelId: true }),
       (input) => store.create(ownerUserId, { ...input, agentId, channelId }),
     ),
@@ -107,7 +116,7 @@ export function responsibilityTools(options: {
     ),
     tool(
       "update_goal",
-      "Edit a goal's instruction, success criteria, title or event subscriptions.",
+      "Edit a goal's instruction, success criteria, title, event subscriptions, or whether it is on trial (false turns it on for real, only when the person asks).",
       identity.extend({ patch: responsibilityPatchSchema }),
       async ({ id, patch }) => {
         await owned(id);
@@ -185,5 +194,10 @@ export function responsibilityTools(options: {
       }),
     );
   }
+  if (trial)
+    return tools.filter(
+      (tool) =>
+        tool.name === "list_goals" || tool.name === "report_goal_progress",
+    );
   return tools;
 }

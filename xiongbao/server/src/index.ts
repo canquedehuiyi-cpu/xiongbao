@@ -4553,9 +4553,11 @@ await startupLifecycle.run(async (startup) => {
     responsibility: Responsibility;
     responsibilityRunId: string | undefined;
   }) => {
+    // A goal on trial stays on trial when a person answers its question: read off the goal now.
     const initiator: AuditInitiator = {
       kind: "responsibility",
       id: responsibility.id,
+      ...(responsibility.trial ? { trial: true as const } : {}),
     };
     const tools = responsibilityTools({
       store: responsibilityStore,
@@ -4564,6 +4566,7 @@ await startupLifecycle.run(async (startup) => {
       agentId: responsibility.agentId,
       channelId: responsibility.channelId,
       ...(responsibilityRunId ? { responsibilityRunId } : {}),
+      ...(responsibility.trial ? { trial: true } : {}),
     });
     return createTurnRunner({
       // A responsibility's patrol is a light turn and keeps the light clock (期五).
@@ -4574,11 +4577,14 @@ await startupLifecycle.run(async (startup) => {
       components: headlessComponents,
       buildAgentFor: (input) => buildAgentFor({ ...input, initiator }),
       toolsForTurn: async () => [
-        ...(await approvalComputerTools(
-          responsibility.ownerUserId,
-          responsibility.agentId,
-          initiator,
-        )),
+        // A goal on trial only reads, and the computer is never only reading.
+        ...(responsibility.trial
+          ? []
+          : await approvalComputerTools(
+              responsibility.ownerUserId,
+              responsibility.agentId,
+              initiator,
+            )),
         ...tools.map((tool) => ({
           definition: {
             name: tool.name,

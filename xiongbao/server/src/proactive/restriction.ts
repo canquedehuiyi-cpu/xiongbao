@@ -1,5 +1,6 @@
 /**
- * The read-only boundary a proactive run is held to, enforced where tools are dispatched.
+ * The read-only boundary a proactive run is held to, enforced where tools are dispatched. A goal on
+ * trial (`isTrialInitiator`) is held to the same boundary through the same doors.
  *
  * A proactive run is a Bot looking through a person's apps while nobody is watching. It may read:
  * the apps the person connected with their own account, through the tools that say they only read
@@ -23,12 +24,14 @@
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import type { AuditInitiator } from "../audit";
 import { REFUSAL_MARKER } from "../plugins/tools";
-import { isProactiveInitiator } from "./initiator";
+import { isReadOnlyInitiator, isTrialInitiator } from "./initiator";
 import type { CheckInReads, CheckInScope } from "./scope";
 
 // In `./initiator` so the plugin store can ask the same question without importing this module.
 export {
   isProactiveInitiator,
+  isReadOnlyInitiator,
+  isTrialInitiator,
   PROACTIVE_INITIATOR_PREFIX,
   proactiveInitiator,
   proactiveRunIdOf,
@@ -51,14 +54,16 @@ export const PROACTIVE_OWN_READS: ReadonlySet<string> = new Set([
 /** Whether a tool XiongBao built itself may be called by a check-in. Never true for a connector. */
 const ownRead = (name: string) => PROACTIVE_OWN_READS.has(name);
 
-function refused(name: string) {
-  return `${REFUSAL_MARKER} ${name} is not available during a check-in, which can only read what the person connected. If something needs doing, raise it as a next step instead.`;
+function refused(name: string, initiator?: AuditInitiator | null) {
+  return isTrialInitiator(initiator)
+    ? `${REFUSAL_MARKER} ${name} is not available while this goal is on trial: a trial run only reads what the person connected. Don't look for another way to do it. Add it to the list of what you would have done, with what you would have sent or changed, so the person can check it.`
+    : `${REFUSAL_MARKER} ${name} is not available during a check-in, which can only read what the person connected. If something needs doing, raise it as a next step instead.`;
 }
 
 /**
- * The loader a run's granted tools come from, narrowed for a proactive run.
+ * The loader a run's granted tools come from, narrowed for a proactive run or a goal on trial.
  *
- * Unchanged for every other initiator. For a proactive one, only the person's check-in reads (and
+ * Unchanged for every other initiator. For a read-only one, only the person's check-in reads (and
  * XiongBao's own) are offered, and each is checked again when it executes, so a connection withdrawn
  * or a tool relabelled mid-run is refused on its next call.
  */
@@ -68,7 +73,7 @@ export function restrictToolsForRun(
   load: (botId: string) => Promise<GrantedTool[]>,
   scope: CheckInScope,
 ): (botId: string) => Promise<GrantedTool[]> {
-  if (!isProactiveInitiator(initiator)) return load;
+  if (!isReadOnlyInitiator(initiator)) return load;
   const allowedIn = (reads: CheckInReads, tool: GrantedTool) =>
     ownRead(tool.name) || reads.has(tool.ref);
   return async (botId) => {
@@ -82,7 +87,7 @@ export function restrictToolsForRun(
         ...tool,
         execute: async (input: unknown) => {
           if (!allowedIn(await scope(actorId, botId), tool))
-            return refused(tool.name);
+            return refused(tool.name, initiator);
           return tool.execute(input);
         },
       }));
@@ -91,21 +96,21 @@ export function restrictToolsForRun(
 
 /**
  * 后台调研的运行没有电脑（它的工具只有 ./scope 的 `checkInToolsFor` 给的那些），所以也不告诉它
- * 有浏览器：电脑说明和随之而来的网页搜索引导一并不给。其他运行照旧。
+ * 有浏览器：电脑说明和随之而来的网页搜索引导一并不给。试运行中的长期职责同样没有电脑。其他运行照旧。
  */
 export function computerGuidanceForRun<G>(
   initiator: AuditInitiator | undefined,
   guidance: G | undefined,
 ): G | undefined {
-  return isProactiveInitiator(initiator) ? undefined : guidance;
+  return isReadOnlyInitiator(initiator) ? undefined : guidance;
 }
 
-/** Handing work to a Bot or asking a person is a message; a proactive run is given neither. */
+/** Handing work to a Bot or asking a person is a message; a read-only run is given neither. */
 export function restrictCoordinationForRun<A extends unknown[], R>(
   initiator: AuditInitiator | undefined,
   coordination: (...args: A) => Promise<R[]>,
 ): (...args: A) => Promise<R[]> {
-  if (!isProactiveInitiator(initiator)) return coordination;
+  if (!isReadOnlyInitiator(initiator)) return coordination;
   return async () => [];
 }
 
@@ -128,17 +133,17 @@ export async function guardProactiveCallback(
   scope: CheckInScope,
 ): Promise<{ text: string; isError: true } | null> {
   const initiator = input.initiator ?? input.run?.initiator ?? undefined;
-  if (!isProactiveInitiator(initiator)) return null;
+  if (!isReadOnlyInitiator(initiator)) return null;
   if (ownRead(input.name)) return null;
   let reads: CheckInReads;
   try {
     reads = await scope(input.actorId, input.botId);
   } catch {
-    return { text: refused(input.name), isError: true };
+    return { text: refused(input.name, initiator), isError: true };
   }
   return reads.has(input.name)
     ? null
-    : { text: refused(input.name), isError: true };
+    : { text: refused(input.name, initiator), isError: true };
 }
 
 /**

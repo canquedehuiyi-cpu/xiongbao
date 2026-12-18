@@ -183,12 +183,15 @@ function cardFixture(
   runTurn: (
     input: ResponsibilityRunContext & { signal: AbortSignal },
   ) => Promise<{ replyText: string }>,
-  options: { overQuota?: boolean } = {},
+  options: { overQuota?: boolean; trial?: boolean } = {},
 ) {
   const cards: { kind: string; [key: string]: unknown }[] = [];
   const outcomes: ResponsibilityRunOutcome[] = [];
   const finished: string[] = [];
-  const context = runContext();
+  const context = {
+    ...runContext(),
+    ...(options.trial ? { trial: true } : {}),
+  };
   const item: WorkItem = {
     kind: "responsibility.run",
     key: "run-1",
@@ -276,6 +279,18 @@ test("an event that woke a coworker opens one card and closes it on the same run
     runRef: "run-1",
   });
   expect(outcomes[0]).toMatchObject({ status: "succeeded" });
+});
+
+test("a goal on trial says so on its card, so the person checks what it would have done", async () => {
+  const live = cardFixture(async () => ({ replyText: "Done." }));
+  await live.engine.dispatch({ owner: "replica-1" });
+  expect(live.cards[0]?.title).toBe("Produce the quarterly graph");
+
+  const trial = cardFixture(async () => ({ replyText: "Would have…" }), {
+    trial: true,
+  });
+  await trial.engine.dispatch({ owner: "replica-1" });
+  expect(trial.cards[0]?.title).toBe("试运行：Produce the quarterly graph");
 });
 
 test("a goal that failed closes its card as failed", async () => {
