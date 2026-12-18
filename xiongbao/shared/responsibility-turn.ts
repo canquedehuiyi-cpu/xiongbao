@@ -24,6 +24,12 @@ const EVENT = "\nEvent data:\n";
 const REPEATS = "\n\nThis goal repeats because ";
 const ONE_OF_MANY =
   ". This run is one of many: record its result with report_goal_progress, and the goal stays active. Only the person ends it. If it looks finished for good, say so in your reply.";
+/**
+ * A goal on trial: the run reads, and lists what it would have done instead of doing it. Inside the
+ * scaffolding, like `REPEATS`, so the person's instruction is drawn as it was.
+ */
+const TRIAL =
+  "\n\nThis goal is on trial. Read whatever you need, but anything that would change something (writing to an app, sending or posting a message, using the computer, handing work to someone) is not available and is refused: don't look for another way to do it. End your reply with a short list headed, in the person's language, \"What I would have done\": each action you would have taken, where, and with what content or change, so the person can check it before turning the goal on for real. Nothing you would have done is progress: report_goal_progress records nothing while the goal is on trial.";
 const REPORT =
   "\n\nRecord meaningful progress with report_goal_progress for goal ";
 /**
@@ -43,6 +49,8 @@ export type ResponsibilityTurnParts = {
   responsibilityId: string;
   /** Why the goal repeats, in words ("a routine runs it"), when it does. */
   repeats?: string;
+  /** The goal is on trial: the run only reads and lists what it would have done. */
+  trial?: boolean;
 };
 
 /** The model-facing message for one responsibility turn. */
@@ -52,7 +60,8 @@ export function buildResponsibilityTurn(
   const repeats = parts.repeats
     ? `${REPEATS}${parts.repeats}${ONE_OF_MANY}`
     : "";
-  return `${parts.instruction}${CRITERIA}${parts.successCriteria}${PROGRESS}${parts.progress || "No progress recorded yet."}${TRIGGER}${parts.trigger.source}/${parts.trigger.type}${EVENT}${parts.eventData}${repeats}${REPORT}${parts.responsibilityId}.`;
+  const trial = parts.trial ? TRIAL : "";
+  return `${parts.instruction}${CRITERIA}${parts.successCriteria}${PROGRESS}${parts.progress || "No progress recorded yet."}${TRIGGER}${parts.trigger.source}/${parts.trigger.type}${EVENT}${parts.eventData}${repeats}${trial}${REPORT}${parts.responsibilityId}.`;
 }
 
 export type ResponsibilityTurn = {

@@ -71,6 +71,13 @@
       "when": 1797032400000,
       "tag": "0009_replica_proxy_rate_limit",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797568172227,
+      "tag": "0010_responsibility_trial",
+      "breakpoints": true
     }
   ]
 }

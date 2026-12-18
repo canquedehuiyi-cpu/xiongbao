@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   Field,
+  FieldContent,
   FieldDescription,
   FieldGroup,
   FieldLabel,
@@ -25,6 +26,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { takesUnattendedWork } from "@/lib/agents/external";
 import { agentListQueryOptions } from "@/lib/agents/queries";
@@ -69,6 +71,8 @@ export function NewResponsibilityDialog({
   const [successCriteria, setSuccessCriteria] = useState("");
   const [source, setSource] = useState<Source>("none");
   const [eventType, setEventType] = useState("");
+  // 新建默认先试运行：员工只读不动手，每次列出本来会做的事，看过没问题再转为正式。
+  const [trial, setTrial] = useState(true);
   const selectedChannel = channels.data?.find(
     (channel) => channel.id === channelId,
   );
@@ -110,6 +114,7 @@ export function NewResponsibilityDialog({
                   successCriteria,
                   subscriptions:
                     source === "none" ? [] : [{ source, eventType }],
+                  trial,
                 },
                 { onSuccess: onClose },
               );
@@ -277,6 +282,19 @@ export function NewResponsibilityDialog({
                   </Field>
                 )}
               </FieldGroup>
+              <Field orientation="horizontal">
+                <FieldContent>
+                  <FieldLabel htmlFor={`${formId}-trial`}>先试运行</FieldLabel>
+                  <FieldDescription>
+                    试运行时员工只读不动手，每次把本来会做的事列给你看。看着没问题，再在它的卡片上转为正式。
+                  </FieldDescription>
+                </FieldContent>
+                <Switch
+                  checked={trial}
+                  id={`${formId}-trial`}
+                  onCheckedChange={(next: boolean) => setTrial(next)}
+                />
+              </Field>
             </FieldGroup>
           </form>
           {create.error && (

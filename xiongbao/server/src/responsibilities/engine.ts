@@ -201,7 +201,10 @@ export function createResponsibilityEngine(options: {
           try {
             await board.opened({
               tenantId: context.ownerUserId,
-              title: context.instruction,
+              // A trial run's card is what it would have done, to check before turning it on.
+              title: context.trial
+                ? `试运行：${context.instruction}`
+                : context.instruction,
               executorAgentId: context.agentId,
               source: "responsibility",
               triggerSource: "responsibility",

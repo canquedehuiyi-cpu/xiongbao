@@ -254,6 +254,12 @@ function readInitiator(value: unknown): AuditInitiator {
     const origin = readOrigin((value as { origin?: unknown }).origin);
     return origin ? { kind, id, origin } : { kind, id };
   }
+  // A goal on trial stays one: dropping the mark here would let its callbacks write.
+  if (
+    kind === "responsibility" &&
+    (value as { trial?: unknown }).trial === true
+  )
+    return { kind, id, trial: true };
   return { kind, id };
 }
 

@@ -456,6 +456,7 @@ export function createResponsibilityStore(
           },
           continuation: run.continuation,
           repeats,
+          trial: goal.trial,
         };
       });
     },

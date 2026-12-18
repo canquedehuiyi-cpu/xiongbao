@@ -368,6 +368,8 @@ async function askedInTheConversation(options: { recurring?: boolean } = {}) {
   expect(made.isError).toBe(false);
   const [goal] = await goals();
   if (!goal) throw new Error("The goal was not made.");
+  // These goals work for real: the person turns each on, as on its card.
+  await goalStore.update(OWNER, goal.id, { trial: false });
   return goal;
 }
 
@@ -619,6 +621,8 @@ describe("ending a goal that repeats", () => {
     expect(made.isError).toBe(false);
     const [goal] = await goals();
     if (!goal) throw new Error("The goal was not made.");
+    // These goals work for real: the person turns each on, as on its card.
+    await goalStore.update(OWNER, goal.id, { trial: false });
 
     expect(
       (
@@ -655,6 +659,8 @@ describe("which goal a routine runs", () => {
     expect(made.isError).toBe(false);
     const [goal] = (await goals()).filter((each) => each.title === title);
     if (!goal) throw new Error("The goal was not made.");
+    // These goals work for real: the person turns each on, as on its card.
+    await goalStore.update(OWNER, goal.id, { trial: false });
     return goal;
   }
 

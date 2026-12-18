@@ -15,6 +15,8 @@ export type ResponsibilityRecord = {
   instruction: string;
   successCriteria: string;
   status: "active" | "paused" | "completed";
+  /** On trial: its runs only read and list what they would have done. */
+  trial: boolean;
   progress: string;
   lastResult: string | null;
   subscriptions: {
@@ -92,6 +94,7 @@ export function createResponsibility(input: {
   instruction: string;
   successCriteria: string;
   subscriptions: ResponsibilityRecord["subscriptions"];
+  trial?: boolean;
 }) {
   return client<ResponsibilityRecord>(
     "/api/responsibilities",
@@ -103,10 +106,13 @@ export function createResponsibility(input: {
     },
   );
 }
-export function updateResponsibility(
-  id: string,
-  patch: { title: string; instruction: string; successCriteria: string },
-) {
+export type ResponsibilityPatch = Partial<{
+  title: string;
+  instruction: string;
+  successCriteria: string;
+  trial: boolean;
+}>;
+export function updateResponsibility(id: string, patch: ResponsibilityPatch) {
   return client(`/api/responsibilities/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: patch,
@@ -288,13 +294,8 @@ export function createResponsibilityMutationOptions(queryClient: QueryClient) {
 
 export function updateResponsibilityMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: ({
-      id,
-      patch,
-    }: {
-      id: string;
-      patch: { title: string; instruction: string; successCriteria: string };
-    }) => updateResponsibility(id, patch),
+    mutationFn: ({ id, patch }: { id: string; patch: ResponsibilityPatch }) =>
+      updateResponsibility(id, patch),
     onSuccess: settleResponsibilities(queryClient),
   });
 }

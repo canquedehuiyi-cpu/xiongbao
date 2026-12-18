@@ -95,7 +95,12 @@ export async function resumePersonQuestion(input: {
       routineId: responsibility.id,
       agentId,
       threadId: question.threadId,
-      initiator,
+      // Whether the goal is on trial is the goal's now, not what it was when the question was asked.
+      initiator: {
+        kind: "responsibility",
+        id: responsibility.id,
+        ...(responsibility.trial ? { trial: true as const } : {}),
+      },
       instruction: "",
       userMessage,
     });

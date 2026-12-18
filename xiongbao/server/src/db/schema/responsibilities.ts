@@ -60,6 +60,12 @@ export const responsibilities = pgTable(
       .default([]),
     /** Done again and again, and never completed by one of its runs. See `GoalRepeats`. */
     recurring: boolean("recurring").notNull().default(false),
+    /**
+     * On trial: its runs only read, as a check-in does, and each lists what it would have done. A
+     * new goal starts on trial (`responsibilityInputSchema`); goals made before this column work for
+     * real, as they did.
+     */
+    trial: boolean("trial").notNull().default(false),
     completedAt: timestamp("completed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
