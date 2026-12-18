@@ -85,6 +85,16 @@
     "reason": "example-value: 邮箱与域名示例"
   },
   {
+    "file": "app/src/components/responsibilities/triggers.tsx",
+    "text": "octocat, dependabot[bot]",
+    "reason": "example-value: GitHub 账号写法示例，翻了就填不对"
+  },
+  {
+    "file": "app/src/components/responsibilities/triggers.tsx",
+    "text": "xiongbao-bot",
+    "reason": "example-value: GitHub 账号写法示例"
+  },
+  {
     "file": "app/src/components/settings/github-sources.tsx",
     "text": "owner/repository",
     "reason": "example-value: 仓库写法示例，翻了就填不对"
@@ -183,6 +193,16 @@
     "file": "app/src/routes/_authed/_app/responsibilities.tsx",
     "text": "ops@example.com, example.com",
     "reason": "example-value: 邮箱与域名示例"
+  },
+  {
+    "file": "app/src/routes/_authed/_app/responsibilities.tsx",
+    "text": "octocat, dependabot[bot]",
+    "reason": "example-value: GitHub 账号写法示例，翻了就填不对"
+  },
+  {
+    "file": "app/src/routes/_authed/_app/responsibilities.tsx",
+    "text": "xiongbao-bot",
+    "reason": "example-value: GitHub 账号写法示例"
   },
   {
     "file": "app/src/routes/_authed/_app/wakerflows.$flowId.tsx",

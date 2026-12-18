@@ -164,6 +164,10 @@ function describeFilter(config: TriggerConfig) {
     );
   if (config.kind === "github" && config.repository)
     parts.push(`来自 ${config.repository}`);
+  if (config.kind === "github" && config.allowedSenders?.length)
+    parts.push(`仅限 ${config.allowedSenders.join("、")} 发起`);
+  if (config.kind === "github" && config.mention)
+    parts.push(`且提到 @${config.mention.replace(/\[bot\]$/i, "")}`);
   if (config.kind === "email" && config.allowedSenders.length)
     parts.push(`来自 ${config.allowedSenders.join("、")}（已验证）`);
   return parts.join(" ");
@@ -451,8 +455,9 @@ function TriggerRow({
 
 /**
  * A new trigger, in a dialog stacked over the responsibility's own. The fields follow the kind: Slack
- * is a workspace, a mode and channels; every other kind is an event filter, plus a repository for
- * GitHub, senders for email, and a signing secret for the vendors that issue their own.
+ * is a workspace, a mode and channels; every other kind is an event filter, plus a repository,
+ * senders and a mention for GitHub, senders for email, and a signing secret for the vendors that
+ * issue their own.
  */
 function NewTriggerDialog({
   goalId,
@@ -475,6 +480,7 @@ function NewTriggerDialog({
   const [fieldEquals, setFieldEquals] = useState("");
   const [repository, setRepository] = useState("");
   const [senders, setSenders] = useState("");
+  const [mention, setMention] = useState("");
   const [secret, setSecret] = useState("");
   const [teamId, setTeamId] = useState("");
   const [mode, setMode] = useState<SlackMode>("mention");
@@ -504,6 +510,8 @@ function NewTriggerDialog({
         kind,
         filter,
         ...(repository.trim() ? { repository: repository.trim() } : {}),
+        allowedSenders: list(senders),
+        ...(mention.trim() ? { mention: mention.trim() } : {}),
       };
     if (kind === "email")
       return { kind, filter, allowedSenders: list(senders) };
@@ -688,6 +696,40 @@ function NewTriggerDialog({
                         value={repository}
                         onChange={(event) => setRepository(event.target.value)}
                       />
+                    </Field>
+                  )}
+                  {kind === "github" && (
+                    <Field className="sm:col-span-2">
+                      <FieldLabel htmlFor={`${id}-gh-senders`}>
+                        谁可以触发（GitHub 账号，留空表示任何人）
+                      </FieldLabel>
+                      <Input
+                        id={`${id}-gh-senders`}
+                        placeholder="octocat, dependabot[bot]"
+                        value={senders}
+                        onChange={(event) => setSenders(event.target.value)}
+                      />
+                      <FieldDescription>
+                        公开仓库里任何人都能评论。填上你自己和同事的账号，陌生人的评论就不会让它开工；机器人按它的账号填，比如
+                        dependabot[bot]。
+                      </FieldDescription>
+                    </Field>
+                  )}
+                  {kind === "github" && (
+                    <Field className="sm:col-span-2">
+                      <FieldLabel htmlFor={`${id}-mention`}>
+                        只在 @ 这个账号时触发（可选）
+                      </FieldLabel>
+                      <Input
+                        id={`${id}-mention`}
+                        placeholder="xiongbao-bot"
+                        value={mention}
+                        onChange={(event) => setMention(event.target.value)}
+                      />
+                      <FieldDescription>
+                        只看这次新写的评论、评审或新开的 issue 和 PR 里有没有 @
+                        它；这个账号自己发的不算。
+                      </FieldDescription>
                     </Field>
                   )}
                   {kind === "email" && (

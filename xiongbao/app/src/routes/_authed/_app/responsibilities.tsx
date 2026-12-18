@@ -785,6 +785,10 @@ function describeFilter(config: TriggerConfig) {
     );
   if (config.kind === "github" && config.repository)
     parts.push(`from ${config.repository}`);
+  if (config.kind === "github" && config.allowedSenders?.length)
+    parts.push(`only by ${config.allowedSenders.join(", ")}`);
+  if (config.kind === "github" && config.mention)
+    parts.push(`mentioning @${config.mention.replace(/\[bot\]$/i, "")}`);
   if (config.kind === "email" && config.allowedSenders.length)
     parts.push(`from ${config.allowedSenders.join(", ")} (authenticated)`);
   return parts.join(" ");
@@ -1081,6 +1085,7 @@ function NewTrigger({
   const [fieldEquals, setFieldEquals] = useState("");
   const [repository, setRepository] = useState("");
   const [senders, setSenders] = useState("");
+  const [mention, setMention] = useState("");
   const [secret, setSecret] = useState("");
   const [teamId, setTeamId] = useState("");
   const [mode, setMode] = useState<
@@ -1112,6 +1117,8 @@ function NewTrigger({
         kind,
         filter,
         ...(repository.trim() ? { repository: repository.trim() } : {}),
+        allowedSenders: list(senders),
+        ...(mention.trim() ? { mention: mention.trim() } : {}),
       };
     if (kind === "email")
       return { kind, filter, allowedSenders: list(senders) };
@@ -1251,6 +1258,28 @@ function NewTrigger({
                 placeholder="owner/name"
                 value={repository}
                 onChange={(event) => setRepository(event.target.value)}
+              />
+            </label>
+          )}
+          {kind === "github" && (
+            <label className={fieldClass} htmlFor={`${id}-gh-senders`}>
+              谁可以触发（GitHub 账号，留空表示任何人）
+              <Input
+                id={`${id}-gh-senders`}
+                placeholder="octocat, dependabot[bot]"
+                value={senders}
+                onChange={(event) => setSenders(event.target.value)}
+              />
+            </label>
+          )}
+          {kind === "github" && (
+            <label className={fieldClass} htmlFor={`${id}-mention`}>
+              只在 @ 这个账号时触发（可选）
+              <Input
+                id={`${id}-mention`}
+                placeholder="xiongbao-bot"
+                value={mention}
+                onChange={(event) => setMention(event.target.value)}
               />
             </label>
           )}
