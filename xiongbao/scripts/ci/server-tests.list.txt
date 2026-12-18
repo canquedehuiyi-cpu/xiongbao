@@ -755,6 +755,7 @@ tests/resource-projects.integration.test.ts
 tests/responsibilities-engine.test.ts
 tests/responsibilities-github.test.ts
 tests/responsibilities-store.integration.test.ts
+tests/responsibility-trial.test.ts
 tests/responsibility-trigger-tools.test.ts
 tests/responsibility-triggers.integration.test.ts
 tests/responsibility-triggers.test.ts
