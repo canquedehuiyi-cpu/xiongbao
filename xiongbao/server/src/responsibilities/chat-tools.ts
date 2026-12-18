@@ -18,7 +18,7 @@ import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import type { AuditInitiator } from "../audit";
 import type { ResponsibilityEngine } from "./engine";
-import { responsibilityTools } from "./tools";
+import { ONLY_THE_PERSON_TURNS_ON, responsibilityTools } from "./tools";
 import { type ResponsibilityStore, responsibilitySources } from "./types";
 
 type McpToolShape = {
@@ -255,6 +255,20 @@ export async function callGoalTool(
   let input = given(args);
   if (name === "update_goal" && "patch" in input)
     input = { ...input, patch: given(input.patch) };
+  /*
+   * Making a goal work for real, or taking one off trial, is the person's: refused in a turn that
+   * someone else started (a routine, a goal's run, another Bot), which could be steered into it by
+   * what it read. Unknown is allowed, as for every other goal tool: a person's own turn may carry
+   * no approval context.
+   */
+  const initiator = currentApprovalContext()?.initiator;
+  const forReal =
+    name === "create_goal"
+      ? input.trial === false
+      : name === "update_goal" &&
+        (input.patch as { trial?: unknown } | undefined)?.trial === false;
+  if (forReal && initiator && initiator.kind !== "person")
+    return `Refused. ${ONLY_THE_PERSON_TURNS_ON}`;
   let channelId = "";
   if (name === "create_goal") {
     const { channelId: wanted, ...rest } = input;
@@ -278,7 +292,6 @@ export async function callGoalTool(
    * A routine's firing that runs a goal is that goal's routine. One made before routines recorded
    * their goal, or made without `goalId`, is linked here the first time it runs one.
    */
-  const initiator = currentApprovalContext()?.initiator;
   if (
     name === "run_goal" &&
     !answer.startsWith("Refused.") &&

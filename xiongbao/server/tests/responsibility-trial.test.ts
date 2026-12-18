@@ -4,6 +4,7 @@ import {
   readResponsibilityTurn,
 } from "@xiongbao/shared/responsibility-turn";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
+import { withApprovalContext } from "@xiongbao/toolkit/continuation";
 import { z } from "zod";
 import {
   mintRunAssertion,
@@ -20,6 +21,7 @@ import {
   restrictToolsForRun,
 } from "../src/proactive/restriction";
 import { createCheckInScope } from "../src/proactive/scope";
+import { callGoalTool, useGoalTools } from "../src/responsibilities/chat-tools";
 import { responsibilityTools } from "../src/responsibilities/tools";
 import {
   parseResponsibilityInput,
@@ -95,7 +97,17 @@ describe("a goal on trial is held to reading", () => {
       load,
       scope,
     )("bot");
-    expect(tools.map((tool) => tool.ref)).toEqual(["linear/list_issues"]);
+    // Offered its writes too, so it can name what it would have used, but none of them runs.
+    expect(tools.map((tool) => tool.ref)).toEqual([
+      "linear/list_issues",
+      "linear/create_issue",
+    ]);
+    const write = await tools[1]?.execute({ title: "Bug" });
+    expect(write).toStartWith("Refused.");
+    expect(write).toContain("on trial");
+    expect(await tools[0]?.execute({})).toBe("linear/list_issues ran");
+    expect(calls).toEqual(["linear/list_issues"]);
+    calls.length = 0;
     // A live goal keeps everything, as before.
     expect(restrictToolsForRun(LIVE, "person", load, scope)).toBe(load);
 
@@ -208,11 +220,76 @@ describe("a goal's trial setting", () => {
         complete: true,
       });
     expect(answer).toContain("on trial");
-    expect(recorded).toEqual([expect.objectContaining({ complete: false })]);
-    // A live run keeps them all.
-    expect(responsibilityTools(options).map((tool) => tool.name)).toContain(
-      "update_goal",
-    );
+    // What it would have done is not progress: the first real run would read it as done.
+    expect(recorded).toEqual([]);
+    // A live run keeps them all, but may not turn a goal on for real: that is the person's.
+    const live = responsibilityTools(options);
+    expect(live.map((tool) => tool.name)).toContain("update_goal");
+    expect(
+      await live
+        .find((tool) => tool.name === "update_goal")
+        ?.execute({ id: "goal-1", patch: { trial: false } }),
+    ).toStartWith("Refused. Only the person turns a goal on for real");
+    expect(
+      await live
+        .find((tool) => tool.name === "create_goal")
+        ?.execute({
+          title: "Another",
+          instruction: "Do it",
+          successCriteria: "Done",
+          trial: false,
+        }),
+    ).toStartWith("Refused. Only the person turns a goal on for real");
+  });
+
+  test("in a conversation, only a turn the person started may take a goal off trial", async () => {
+    const updated: unknown[] = [];
+    const goal = { id: "goal-1", agentId: "bot" } as Responsibility;
+    useGoalTools({
+      store: {
+        get: async () => goal,
+        update: async (_owner: string, _id: string, patch: unknown) => {
+          updated.push(patch);
+          return goal;
+        },
+      } as unknown as ResponsibilityStore,
+      engine: { ingest: async () => ({}) as never },
+      conversationFor: async () => "channel",
+    });
+    try {
+      const ask = () =>
+        callGoalTool({ ownerUserId: "person", agentId: "bot" }, "update_goal", {
+          id: "goal-1",
+          patch: { trial: false },
+        });
+      const asIf = (initiator: Parameters<typeof isTrialInitiator>[0]) =>
+        withApprovalContext(
+          {
+            runId: "r",
+            threadId: "t",
+            toolCallId: "c",
+            toolName: "update_goal",
+            args: {},
+            messages: [],
+            state: {},
+            context: [],
+            forwardedProps: {},
+            ...(initiator ? { initiator } : {}),
+          },
+          ask,
+        );
+      for (const steered of [
+        { kind: "routine", id: "morning" } as const,
+        LIVE,
+        { kind: "handoff", id: "h" } as const,
+      ])
+        expect(await asIf(steered)).toStartWith("Refused. Only the person");
+      expect(updated).toEqual([]);
+      expect(await asIf({ kind: "person" })).not.toStartWith("Refused.");
+      expect(updated).toEqual([{ trial: false }]);
+    } finally {
+      useGoalTools(null);
+    }
   });
 
   test("a trial turn tells the model to list what it would have done, and still reads back as the goal's turn", () => {

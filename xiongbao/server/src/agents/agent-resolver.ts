@@ -166,8 +166,9 @@ export function createActorAgentResolver(
     const checkIn = isProactiveInitiator(context?.initiator);
     /*
      * A goal on trial is held to reading as a check-in is, so it too never calls a Bot's own
-     * endpoint, whose tools XiongBao cannot hold to reading. Its tools are still narrowed by skill,
-     * as the goal's real runs are, so what it lists is what a real run would have reached for.
+     * endpoint, whose tools XiongBao cannot hold to reading. It is still offered its writes, each
+     * refused (`restrictToolsForRun`), and narrowed by skill as the goal's real runs are, so what it
+     * lists is what a real run would have reached for.
      */
     const readOnly = isReadOnlyInitiator(context?.initiator);
     const runnable = readOnly ? registered.map(onXiongBaoRunner) : registered;

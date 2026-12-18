@@ -29,7 +29,7 @@ const ONE_OF_MANY =
  * scaffolding, like `REPEATS`, so the person's instruction is drawn as it was.
  */
 const TRIAL =
-  "\n\nThis goal is on trial. Read whatever you need, but anything that would change something (writing to an app, sending or posting a message, using the computer, handing work to someone) is not available and is refused: don't look for another way to do it. End your reply with a short list headed, in the person's language, \"What I would have done\": each action you would have taken, where, and with what content or change, so the person can check it before turning the goal on for real.";
+  "\n\nThis goal is on trial. Read whatever you need, but anything that would change something (writing to an app, sending or posting a message, using the computer, handing work to someone) is not available and is refused: don't look for another way to do it. End your reply with a short list headed, in the person's language, \"What I would have done\": each action you would have taken, where, and with what content or change, so the person can check it before turning the goal on for real. Nothing you would have done is progress: report_goal_progress records nothing while the goal is on trial.";
 const REPORT =
   "\n\nRecord meaningful progress with report_goal_progress for goal ";
 /**

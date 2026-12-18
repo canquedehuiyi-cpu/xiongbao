@@ -64,8 +64,10 @@ function refused(name: string, initiator?: AuditInitiator | null) {
  * The loader a run's granted tools come from, narrowed for a proactive run or a goal on trial.
  *
  * Unchanged for every other initiator. For a read-only one, only the person's check-in reads (and
- * XiongBao's own) are offered, and each is checked again when it executes, so a connection withdrawn
- * or a tool relabelled mid-run is refused on its next call.
+ * XiongBao's own) execute, and each is checked again when it executes, so a connection withdrawn or a
+ * tool relabelled mid-run is refused on its next call. A check-in is offered only those. A goal on
+ * trial is offered the rest too, each answering with the trial refusal and nothing else, so its list
+ * of what it would have done names the tool and the arguments a real run would have used.
  */
 export function restrictToolsForRun(
   initiator: AuditInitiator | undefined,
@@ -76,21 +78,27 @@ export function restrictToolsForRun(
   if (!isReadOnlyInitiator(initiator)) return load;
   const allowedIn = (reads: CheckInReads, tool: GrantedTool) =>
     ownRead(tool.name) || reads.has(tool.ref);
+  const trial = isTrialInitiator(initiator);
   return async (botId) => {
     const [tools, reads] = await Promise.all([
       load(botId),
       scope(actorId, botId),
     ]);
     return tools
-      .filter((tool) => allowedIn(reads, tool))
-      .map((tool) => ({
-        ...tool,
-        execute: async (input: unknown) => {
-          if (!allowedIn(await scope(actorId, botId), tool))
-            return refused(tool.name, initiator);
-          return tool.execute(input);
-        },
-      }));
+      .filter((tool) => trial || allowedIn(reads, tool))
+      .map((tool) =>
+        allowedIn(reads, tool)
+          ? {
+              ...tool,
+              execute: async (input: unknown) => {
+                if (!allowedIn(await scope(actorId, botId), tool))
+                  return refused(tool.name, initiator);
+                return tool.execute(input);
+              },
+            }
+          : // Never the tool's own `execute`: only its name and arguments reach the model.
+            { ...tool, execute: async () => refused(tool.name, initiator) },
+      );
   };
 }
 
