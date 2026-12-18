@@ -169,7 +169,7 @@ test("v0.2.15 runner frames are accepted by the v0.2.16 server", async () => {
     { ref: "fld_AAAAAAAAAAAAAAAAAAAAAA", name: "Invoices" },
   ]);
   expect(device?.apps).toEqual([
-    { ref: "app_BBBBBBBBBBBBBBBBBBBBBB", name: "Excel" },
+    { ref: "app_BBBBBBBBBBBBBBBBBBBBBB", name: "Excel", trustReadOnly: false },
   ]);
   expect(stops).toEqual([
     {

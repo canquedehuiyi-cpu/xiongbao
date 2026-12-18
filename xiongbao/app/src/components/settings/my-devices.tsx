@@ -9,16 +9,19 @@ import {
   ItemDescription,
   ItemTitle,
 } from "@/components/ui/item";
+import { Switch } from "@/components/ui/switch";
 import { productName } from "@/lib/brand";
 import {
   mintPairCodeMutationOptions,
   removeDeviceMutationOptions,
   reviewDeviceActionMutationOptions,
+  setDeviceAppTrustMutationOptions,
 } from "@/lib/devices/mutations";
 import {
   type DeviceActionReview,
   deviceActionsQueryOptions,
   devicesQueryOptions,
+  type RegisteredDevice,
 } from "@/lib/devices/queries";
 import { relativeTime } from "@/lib/relative-time";
 
@@ -187,6 +190,11 @@ export function MyDevices() {
                     移除
                   </Button>
                 </ItemActions>
+                {device.apps?.some(
+                  (app) => typeof app.trustReadOnly === "boolean",
+                ) ? (
+                  <DeviceApps device={device} />
+                ) : null}
                 {reviewing === device.id ? (
                   <DeviceReviews id={device.id} />
                 ) : null}
@@ -206,6 +214,53 @@ export function MyDevices() {
         ) : null}
       </div>
     </PageSection>
+  );
+}
+
+/**
+ * One switch per local app: whether its「只读」claims are believed.
+ *
+ * A local MCP server names its own tools read-only, and nothing on this side can check that it is
+ * telling the truth (a tool called "query" can still run a DELETE). So a newly offered app starts with
+ * every tool asking first, and the owner turns this on only for an app they trust. Turning it off
+ * again takes effect at the next call.
+ */
+function DeviceApps({ device }: { device: RegisteredDevice }) {
+  const queryClient = useQueryClient();
+  const setTrust = useMutation(
+    setDeviceAppTrustMutationOptions(queryClient, device.id),
+  );
+  const apps = (device.apps ?? []).filter(
+    (app) => typeof app.trustReadOnly === "boolean",
+  );
+  return (
+    <div className="w-full space-y-2 rounded-md border p-3 text-sm">
+      <p className="text-muted-foreground">
+        本机应用自己声明哪些操作「只读」，这里无法核实。默认每个操作都先请你批准；只有你信得过的应用，才打开「只读免审」，让它声明只读的操作直接运行。会改动东西的操作始终先问你。
+      </p>
+      {apps.map((app) => (
+        <div className="flex items-center justify-between gap-3" key={app.ref}>
+          <span>{app.name}</span>
+          <span className="flex items-center gap-2 text-muted-foreground">
+            只读免审
+            <Switch
+              aria-label={`只读免审：${app.name}`}
+              checked={app.trustReadOnly === true}
+              disabled={setTrust.isPending}
+              onCheckedChange={(checked) =>
+                setTrust.mutate({ ref: app.ref, trusted: checked })
+              }
+              size="sm"
+            />
+          </span>
+        </div>
+      ))}
+      {setTrust.error ? (
+        <p className="text-destructive" role="alert">
+          {setTrust.error.message}
+        </p>
+      ) : null}
+    </div>
   );
 }
 

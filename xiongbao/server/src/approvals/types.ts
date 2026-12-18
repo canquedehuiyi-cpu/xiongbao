@@ -217,7 +217,11 @@ export type ApprovalSubject = {
    * fetched by the gateway, says it is read-only and not destructive. Never from the model's
    * arguments; absent means unknown, which is not read-only.
    */
-  appTool?: { readOnly: boolean };
+  appTool?: {
+    readOnly: boolean;
+    /** The app says read-only, but its owner has not trusted the app's claims (migration 0012). */
+    untrustedReadOnly?: boolean;
+  };
   /**
    * 这次调用经插件仓库的调用路径而来（MCP、Composio 授予的工具），由那里设置。删除类底线据此
    * 认定它是应用工具：服务器 id 由管理员起名，可以叫 `host` 或 `memory`，不能靠 ref 前缀判断。

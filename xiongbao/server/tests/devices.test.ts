@@ -314,6 +314,90 @@ test("another tenant cannot see, name or evict this machine", async () => {
   expect(untouched?.id).toBe(device.id);
 });
 
+test("the owner trusts one local app's read-only claims, and nobody else can", async () => {
+  const { device } = await pair(`${suite}-apps`, "App machine");
+  const excel = "app_AAAAAAAAAAAAAAAAAAAAAA";
+  const blender = "app_BBBBBBBBBBBBBBBBBBBBBB";
+  await runAsTenant(tenant, () =>
+    database
+      .update(registeredDevices)
+      .set({
+        apps: [
+          { ref: excel, name: "Excel" },
+          { ref: blender, name: "Blender" },
+        ],
+      })
+      .where(eq(registeredDevices.id, device.id)),
+  );
+  type Listed = {
+    devices: (DeviceRow & {
+      apps?: { ref: string; name: string; trustReadOnly: boolean }[];
+    })[];
+  };
+  const apps = async () =>
+    (await call<Listed>(mine, "GET", "/")).body.devices.find(
+      (row) => row.id === device.id,
+    )?.apps;
+
+  // A newly reported app is not trusted: its read-only claims count for nothing yet.
+  expect(await apps()).toEqual([
+    { ref: excel, name: "Excel", trustReadOnly: false },
+    { ref: blender, name: "Blender", trustReadOnly: false },
+  ]);
+
+  const on = await call<{ app: { trustReadOnly: boolean } }>(
+    mine,
+    "PUT",
+    `/${device.id}/apps/${excel}/trust`,
+    { body: { trusted: true } },
+  );
+  expect(on.status).toBe(200);
+  expect(on.body.app.trustReadOnly).toBeTrue();
+  // Only that app.
+  expect((await apps())?.map((app) => app.trustReadOnly)).toEqual([
+    true,
+    false,
+  ]);
+
+  // Another tenant cannot reach the switch, nor learn the machine is there.
+  const stolen = await call(
+    theirs,
+    "PUT",
+    `/${device.id}/apps/${blender}/trust`,
+    {
+      body: { trusted: true },
+    },
+  );
+  expect(stolen.status).toBe(404);
+  expect((await apps())?.[1]?.trustReadOnly).toBeFalse();
+
+  // An app the machine does not report, a malformed id, or a body without a yes or no: refused.
+  const unknown = await call(
+    mine,
+    "PUT",
+    `/${device.id}/apps/app_CCCCCCCCCCCCCCCCCCCCCC/trust`,
+    { body: { trusted: true } },
+  );
+  expect(unknown.status).toBe(404);
+  const malformed = await call(mine, "PUT", `/not-a-uuid/apps/${excel}/trust`, {
+    body: { trusted: true },
+  });
+  expect(malformed.status).toBe(404);
+  const vague = await call(mine, "PUT", `/${device.id}/apps/${excel}/trust`, {
+    body: { trusted: "yes" },
+  });
+  expect(vague.status).toBe(400);
+
+  const off = await call<{ app: { trustReadOnly: boolean } }>(
+    mine,
+    "PUT",
+    `/${device.id}/apps/${excel}/trust`,
+    { body: { trusted: false } },
+  );
+  expect(off.body.app.trustReadOnly).toBeFalse();
+  expect((await apps())?.every((app) => !app.trustReadOnly)).toBeTrue();
+});
+
 test("removing a device retires its credential", async () => {
   const { token, device } = await pair(`${suite}-removed`, "To be removed");
 

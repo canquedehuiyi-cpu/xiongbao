@@ -310,7 +310,7 @@ export type ComputerGatewayOptions = {
   deviceApps?: (machine: {
     tenantId: string;
     deviceId: string;
-  }) => Promise<{ ref: string; name: string }[]>;
+  }) => Promise<{ ref: string; name: string; trustReadOnly?: boolean }[]>;
   // --- app discovery (sub-project 3) ---
   /**
    * Whether a frame can be written to the machine from this process now. False refuses an enable
@@ -1468,6 +1468,11 @@ export function createComputerGateway(
         name: string;
         tool: string;
         readOnly?: boolean;
+        /**
+         * The app marks the tool read-only and not destructive, but its owner has not said that the
+         * app's claims count (migration 0012), so it is asked about as a write.
+         */
+        untrustedReadOnly?: boolean;
         description?: string;
       };
       /**
@@ -1475,7 +1480,11 @@ export function createComputerGateway(
        * has got past a takeover, a refusal, the deployment's policy and an outright refusal by the
        * gate, and before the gate decides. May refuse (a tool the list does not have).
        */
-      resolveApp?: () => Promise<{ readOnly: boolean; description?: string }>;
+      resolveApp?: () => Promise<{
+        readOnly: boolean;
+        untrustedReadOnly?: boolean;
+        description?: string;
+      }>;
       // --- app discovery (sub-project 3) ---
       /**
        * A discovered app this call enables: its candidate reference, name and where it was found.
@@ -1889,7 +1898,14 @@ export function createComputerGateway(
           ...(subject.key !== undefined ? { key: subject.key } : {}),
           runner: target !== null,
           // The device-list verdict for a local app's tool, for the app-tool floor (§4.4).
-          ...(app ? { appTool: { readOnly: app.readOnly === true } } : {}),
+          ...(app
+            ? {
+                appTool: {
+                  readOnly: app.readOnly === true,
+                  ...(app.untrustedReadOnly ? { untrustedReadOnly: true } : {}),
+                },
+              }
+            : {}),
           // --- desktop control (sub-project 2) ---
           // The window's title and the word it matched, for the desktop-window floor (§4.2).
           ...(subject.desktop
@@ -4025,7 +4041,11 @@ export function createComputerGateway(
       const { machine, apps } = await appsOf(botId, actor);
       const app = findApp(apps, input.app);
       const refusal = app ? undefined : noSuchApp(input.app, apps);
-      const resolveApp = async (known: { ref: string; name: string }) => {
+      const resolveApp = async (known: {
+        ref: string;
+        name: string;
+        trustReadOnly?: boolean;
+      }) => {
         const tools = await appToolsFor(machine, botId, known.ref, signal);
         const tool = tools?.find((candidate) => candidate.name === input.tool);
         if (tools && !tool)
@@ -4033,10 +4053,18 @@ export function createComputerGateway(
             `「${known.name}」没有名为「${input.tool}」的工具（已有：${tools.map((candidate) => candidate.name).join("、") || "无"}）`,
             APP_UNAVAILABLE_RULE,
           );
+        /*
+         * The app's word about its own tool, and whether its owner lets that word count (migration
+         * 0012). Both are needed to run without asking: a hint is the third party's own claim, and a
+         * wrong one would let a write through unasked.
+         */
+        const declaredReadOnly =
+          tool?.annotations?.readOnlyHint === true &&
+          tool.annotations.destructiveHint !== true;
+        const trusted = known.trustReadOnly === true;
         return {
-          readOnly:
-            tool?.annotations?.readOnlyHint === true &&
-            tool.annotations.destructiveHint !== true,
+          readOnly: declaredReadOnly && trusted,
+          ...(declaredReadOnly && !trusted ? { untrustedReadOnly: true } : {}),
           ...(tool?.description ? { description: tool.description } : {}),
         };
       };
@@ -4289,10 +4317,10 @@ function cutUtf8(text: string, limit: number): string {
 }
 
 /** An app by the name the model used, without regard to case or surrounding spaces. */
-function findApp(
-  apps: { ref: string; name: string }[],
+function findApp<App extends { ref: string; name: string }>(
+  apps: App[],
   name: string,
-): { ref: string; name: string } | undefined {
+): App | undefined {
   const wanted = name.trim().toLowerCase();
   return apps.find((app) => app.name.trim().toLowerCase() === wanted);
 }

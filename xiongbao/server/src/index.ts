@@ -7289,6 +7289,7 @@ await startupLifecycle.run(async (startup) => {
             { durable: false },
           ),
       },
+      bootAuditStore,
     ),
   );
   app.route("/api/runner", createRunnerRoutes(deviceStore, quota));

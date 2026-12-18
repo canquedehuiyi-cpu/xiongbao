@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
+import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import type { QuotaService } from "../quota/limits";
 import { QuotaExceeded } from "../quota/limits";
@@ -38,6 +39,8 @@ export function createDeviceRoutes(
     isReachable: (target: DispatchTarget) => boolean;
     discover: (target: DispatchTarget) => Promise<unknown>;
   },
+  /** Where a change to which local apps' read-only claims count is written down. */
+  audit?: AuditStore,
 ) {
   const routes = new Hono<Ctx>();
 
@@ -154,6 +157,49 @@ export function createDeviceRoutes(
         502,
       );
     }
+  });
+
+  /*
+   * Whether one local app's own "read-only" claims count (migration 0012). Off, every call of the
+   * app's tools asks; on, a tool the app marks read-only and not destructive runs without asking.
+   * Only the owner's own machines, only an app the machine reports now.
+   */
+  routes.put("/:id/apps/:ref/trust", requireUser, async (context) => {
+    const tenantId = context.var.actor.id;
+    const body = await context.req.json().catch(() => null);
+    if (typeof body?.trusted !== "boolean")
+      return context.json({ error: "请说明是否信任这个应用的只读声明。" }, 400);
+    const id = context.req.param("id");
+    const result = await store.setAppTrust(
+      tenantId,
+      id,
+      context.req.param("ref"),
+      body.trusted,
+    );
+    if (!result.ok)
+      return context.json(
+        {
+          error:
+            result.reason === "no_device"
+              ? "找不到该设备。"
+              : "这台设备上没有这个本机应用，请刷新后再试。",
+        },
+        404,
+      );
+    if (audit)
+      await recordAuditEvent(audit, {
+        eventType: "configuration.changed",
+        targetType: "device_app",
+        targetId: result.app.ref,
+        actorUserId: tenantId,
+        payload: {
+          change: "app_read_only_trust",
+          device: id,
+          app: result.app.name,
+          trusted: result.app.trustReadOnly,
+        },
+      });
+    return context.json({ app: result.app });
   });
 
   routes.delete("/:id", requireUser, async (context) => {
