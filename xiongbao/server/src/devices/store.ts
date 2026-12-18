@@ -40,9 +40,15 @@ export type DeviceRecord = {
   pairedByUserId: string | null;
   /** The read-only folders the machine offers (story F1, stage 2): a reference and a name, no path. */
   roots: DeviceRoot[];
-  /** The local apps (MCP) the machine offers: a reference and a name, no command or path. */
-  apps: DeviceApp[];
+  /**
+   * The local apps (MCP) the machine offers: a reference and a name, no command or path, and whether
+   * the owner trusts the app's own "read-only" claims (`trustReadOnly`, migration 0010).
+   */
+  apps: TrustedDeviceApp[];
 };
+
+/** A local app as the owner sees it: what the machine reported, and whether its read-only claims count. */
+export type TrustedDeviceApp = DeviceApp & { trustReadOnly: boolean };
 
 /**
  * A folder as a report keeps it: the stored `DeviceRoot`, and, when the machine's owner registered it
@@ -99,6 +105,10 @@ export const DEVICE_APP_LIMIT = 20;
 /** The runner's app reference shape: `app_` and 128 random bits in base64url. */
 const APP_REF = /^app_[A-Za-z0-9_-]{22}$/;
 
+/** The shape of a registered device's row id (a uuid), checked before a URL's id reaches a query. */
+const DEVICE_ROW_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * A runner's report of its local apps, as this server keeps it, or undefined when the frame carried
  * none (an older runner), which leaves what is stored alone. Untrusted input from a device: an entry
@@ -120,6 +130,29 @@ export function reportedApps(value: unknown): DeviceApp[] | undefined {
   }
   return kept;
 }
+
+/** At most this many trusted references are kept (the column's CHECK); the oldest go first. */
+export const TRUSTED_APP_REF_LIMIT = 50;
+
+/**
+ * The stored list of trusted app references, kept to the runner's reference shape, each once. Not
+ * filtered by what the machine reports now: an app switched off on the machine and back on keeps its
+ * trust; one removed and added again has a new reference and starts untrusted.
+ */
+export function trustedAppRefs(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const kept: string[] = [];
+  for (const ref of value) {
+    if (typeof ref !== "string" || !APP_REF.test(ref)) continue;
+    if (!kept.includes(ref)) kept.push(ref);
+  }
+  return kept.slice(-TRUSTED_APP_REF_LIMIT);
+}
+
+/** One answer of {@link DeviceStore.setAppTrust}. */
+export type AppTrustResult =
+  | { ok: true; app: TrustedDeviceApp }
+  | { ok: false; reason: "no_device" | "no_app" };
 
 export type DeviceStore = {
   /** A code for the person's screen, minted under their own tenant. */
@@ -176,6 +209,17 @@ export type DeviceStore = {
     app: DeviceApp,
   ) => Promise<void>;
   // --- end app discovery ---
+  /**
+   * Trust, or stop trusting, one local app's own "read-only" claims (migration 0010). The device is
+   * named by its row id and must be the tenant's; the app by its reference and must be one the
+   * machine reports now. Returns the app as it now stands.
+   */
+  setAppTrust: (
+    tenantId: string,
+    id: string,
+    ref: string,
+    trusted: boolean,
+  ) => Promise<AppTrustResult>;
   remove: (tenantId: string, id: string) => Promise<boolean>;
 };
 
@@ -264,6 +308,7 @@ const record = (row: {
   pairedByUserId?: string | null;
   roots?: DeviceRoot[] | null;
   apps?: DeviceApp[] | null;
+  trustedAppRefs?: string[] | null;
   createdAt?: Date;
 }): DeviceRecord => ({
   id: row.id,
@@ -273,11 +318,20 @@ const record = (row: {
   lastSeenAt: row.lastSeenAt,
   pairedByUserId: row.pairedByUserId ?? null,
   roots: reportedRoots(row.roots) ?? [],
-  apps: reportedApps(row.apps) ?? [],
+  apps: withTrust(
+    reportedApps(row.apps) ?? [],
+    trustedAppRefs(row.trustedAppRefs),
+  ),
   online:
     row.lastSeenAt !== null &&
     Date.now() - row.lastSeenAt.getTime() < OFFLINE_AFTER_MS,
 });
+
+const withTrust = (
+  apps: DeviceApp[],
+  trusted: readonly string[],
+): TrustedDeviceApp[] =>
+  apps.map((app) => ({ ...app, trustReadOnly: trusted.includes(app.ref) }));
 
 export function createDeviceStore(
   database: Database,
@@ -546,6 +600,47 @@ export function createDeviceStore(
       });
     },
     // --- end app discovery ---
+
+    async setAppTrust(tenantId, id, ref, trusted) {
+      // Both come from a URL: a malformed one names nothing, rather than reaching the database.
+      if (!DEVICE_ROW_ID.test(id)) return { ok: false, reason: "no_device" };
+      if (!APP_REF.test(ref)) return { ok: false, reason: "no_app" };
+      return runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          const where = and(
+            eq(registeredDevices.tenantId, tenantId),
+            eq(registeredDevices.id, id),
+          );
+          // Locked so two switches flipped at once on one machine both land.
+          const [row] = await transaction
+            .select({
+              apps: registeredDevices.apps,
+              trustedAppRefs: registeredDevices.trustedAppRefs,
+            })
+            .from(registeredDevices)
+            .where(where)
+            .limit(1)
+            .for("update");
+          if (!row) return { ok: false, reason: "no_device" } as const;
+          const app = (reportedApps(row.apps) ?? []).find(
+            (known) => known.ref === ref,
+          );
+          if (!app) return { ok: false, reason: "no_app" } as const;
+          const stored = trustedAppRefs(row.trustedAppRefs).filter(
+            (known) => known !== ref,
+          );
+          const next = trustedAppRefs(trusted ? [...stored, ref] : stored);
+          await transaction
+            .update(registeredDevices)
+            .set({ trustedAppRefs: next, updatedAt: new Date() })
+            .where(where);
+          return {
+            ok: true,
+            app: { ...app, trustReadOnly: next.includes(ref) },
+          } as const;
+        }),
+      );
+    },
 
     async remove(tenantId, id) {
       const [removed] = await runAsTenant(tenantId, () =>

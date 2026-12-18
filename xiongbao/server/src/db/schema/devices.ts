@@ -69,6 +69,20 @@ export const registeredDevices = pgTable(
      */
     apps: jsonb("apps").$type<DeviceApp[]>().notNull().default([]),
     /**
+     * The local apps whose own "read-only" claims the owner trusts (migration 0010), by reference.
+     *
+     * A tool an app marks read-only and not destructive runs without asking only when its app is in
+     * this list. The hint is the app's own word about itself, and a wrong one would let a write run
+     * unasked, so a new app starts out untrusted and every call asks until the owner turns this on.
+     * Set by the owner on the web, never by the runner: a heartbeat rewrites `apps`, not this. A
+     * reference that is no longer reported stays here, so an app switched off and back on keeps it;
+     * one removed and added again gets a new reference and starts untrusted.
+     */
+    trustedAppRefs: jsonb("trusted_app_refs")
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    /**
      * The person who paired this machine (migration 0215): the owner an external ACP agent running
      * on it answers to. Null for a device paired before 0215 in a tenant with more than one user.
      */
@@ -89,6 +103,10 @@ export const registeredDevices = pgTable(
     check(
       "registered_devices_apps_shape",
       sql`jsonb_typeof(${table.apps}) = 'array' AND jsonb_array_length(${table.apps}) <= 50`,
+    ),
+    check(
+      "registered_devices_trusted_app_refs_shape",
+      sql`jsonb_typeof(${table.trustedAppRefs}) = 'array' AND jsonb_array_length(${table.trustedAppRefs}) <= 50`,
     ),
   ],
 );

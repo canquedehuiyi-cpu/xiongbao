@@ -66,3 +66,31 @@ export function reviewDeviceActionMutationOptions(
       queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
   });
 }
+
+/**
+ * Whether a local app's「只读」claims are believed (the device MCP bridge). Off, every tool the app
+ * offers asks first; on, a tool that calls itself read-only runs unasked. The app is named by its
+ * opaque reference, never by a command or path.
+ */
+export function setDeviceAppTrustMutationOptions(
+  queryClient: QueryClient,
+  id: string,
+) {
+  return mutationOptions({
+    mutationFn: async (input: { ref: string; trusted: boolean }) => {
+      const response = await client(
+        `/api/devices/${encodeURIComponent(id)}/apps/${encodeURIComponent(input.ref)}/trust`,
+        {
+          method: "PUT",
+          body: { trusted: input.trusted },
+          fallback: "没能保存这个本机应用的设置。",
+        },
+      );
+      return response.json() as Promise<{
+        app: { ref: string; name: string; trustReadOnly: boolean };
+      }>;
+    },
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
+  });
+}

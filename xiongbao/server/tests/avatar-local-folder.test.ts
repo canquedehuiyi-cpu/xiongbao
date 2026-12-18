@@ -245,7 +245,9 @@ describe("the local apps a machine reports", () => {
   test("a heartbeat's apps are stored and listed for the owner", async () => {
     const { deviceId, beat } = await machine(personA, []);
     const appsOf = async () =>
-      (await devices.list(personA)).find((d) => d.deviceId === deviceId)?.apps;
+      (await devices.list(personA))
+        .find((d) => d.deviceId === deviceId)
+        ?.apps.map(({ ref, name }) => ({ ref, name }));
     await beat(
       JSON.stringify({
         type: "heartbeat",
@@ -258,7 +260,7 @@ describe("the local apps a machine reports", () => {
     }>(deviceRoutes(personA), "GET", "/");
     expect(
       listed.body.devices.find((d) => d.deviceId === deviceId)?.apps,
-    ).toEqual([{ ref: appRef("A"), name: "记账本" }]);
+    ).toEqual([{ ref: appRef("A"), name: "记账本", trustReadOnly: false }]);
   });
 
   test("malformed apps (bad ref, 41-char name, 21st entry, duplicate) are dropped", async () => {
@@ -281,9 +283,9 @@ describe("the local apps a machine reports", () => {
         ],
       }),
     );
-    const apps = (await devices.list(personA)).find(
-      (d) => d.deviceId === deviceId,
-    )?.apps;
+    const apps = (await devices.list(personA))
+      .find((d) => d.deviceId === deviceId)
+      ?.apps.map(({ ref, name }) => ({ ref, name }));
     expect(apps).toEqual(good);
     expect(reportedApps("nope")).toBeUndefined();
   });
@@ -292,7 +294,9 @@ describe("the local apps a machine reports", () => {
     const { deviceId, beat } = await machine(personA, []);
     await beat(JSON.stringify({ type: "heartbeat", roots: [] }));
     const appsOf = async () =>
-      (await devices.list(personA)).find((d) => d.deviceId === deviceId)?.apps;
+      (await devices.list(personA))
+        .find((d) => d.deviceId === deviceId)
+        ?.apps.map(({ ref, name }) => ({ ref, name }));
     expect(await appsOf()).toEqual([]);
     await beat(
       JSON.stringify({

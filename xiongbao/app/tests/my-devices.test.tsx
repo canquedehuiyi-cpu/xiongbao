@@ -22,7 +22,7 @@ afterEach(() => {
 afterAll(() => GlobalRegistrator.unregister());
 
 const originalFetch = globalThis.fetch;
-const calls: { method: string; path: string }[] = [];
+const calls: { method: string; path: string; body?: string }[] = [];
 
 const studio: RegisteredDevice = {
   id: "device-1",
@@ -53,7 +53,24 @@ function draw(devices: RegisteredDevice[]) {
     init?: Parameters<typeof fetch>[1],
   ) => {
     const url = String(path);
-    calls.push({ method: init?.method ?? "GET", path: url });
+    calls.push({
+      method: init?.method ?? "GET",
+      path: url,
+      body: typeof init?.body === "string" ? init.body : undefined,
+    });
+    if (url.includes("/trust")) {
+      const trusted = JSON.parse(String(init?.body)).trusted as boolean;
+      return new Response(
+        JSON.stringify({
+          app: {
+            ref: "app_AAAAAAAAAAAAAAAAAAAAAA",
+            name: "Excel",
+            trustReadOnly: trusted,
+          },
+        }),
+        { status: 200 },
+      );
+    }
     if (url.includes("/pair")) {
       return new Response(
         JSON.stringify({
@@ -98,6 +115,62 @@ test("a device with apps shows 本机应用：Excel、Blender, and one without s
 
   expect(await view.findByText(/本机应用：Excel、Blender/)).toBeTruthy();
   expect(view.queryAllByText(/本机应用：/)).toHaveLength(1);
+});
+
+test("each local app has its own 只读免审 switch, off until the owner turns it on, and turning it on is a write against that app alone", async () => {
+  const { view } = draw([
+    {
+      ...studio,
+      apps: [
+        {
+          ref: "app_AAAAAAAAAAAAAAAAAAAAAA",
+          name: "Excel",
+          trustReadOnly: false,
+        },
+        {
+          ref: "app_BBBBBBBBBBBBBBBBBBBBBB",
+          name: "Blender",
+          trustReadOnly: true,
+        },
+      ],
+    },
+  ]);
+
+  const excel = await view.findByRole("switch", { name: "只读免审：Excel" });
+  const blender = view.getByRole("switch", { name: "只读免审：Blender" });
+  expect(excel.getAttribute("aria-checked")).toBe("false");
+  expect(blender.getAttribute("aria-checked")).toBe("true");
+  // The person is told why it is off by default before they reach for it.
+  expect(view.getByText(/这里无法核实/)).toBeTruthy();
+
+  await userEvent
+    .setup({ document: view.baseElement.ownerDocument })
+    .click(excel);
+
+  await waitFor(() =>
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "PUT" &&
+          c.path.endsWith(
+            "/api/devices/device-1/apps/app_AAAAAAAAAAAAAAAAAAAAAA/trust",
+          ) &&
+          c.body === JSON.stringify({ trusted: true }),
+      ),
+    ).toBeTrue(),
+  );
+});
+
+test("an app list from an older server, without the trust field, shows no switches", async () => {
+  const { view } = draw([
+    {
+      ...studio,
+      apps: [{ ref: "app_AAAAAAAAAAAAAAAAAAAAAA", name: "Excel" }],
+    },
+  ]);
+
+  expect(await view.findByText(/本机应用：Excel/)).toBeTruthy();
+  expect(view.queryAllByRole("switch")).toHaveLength(0);
 });
 
 test("a device with an empty apps list shows no 本机应用 line", async () => {

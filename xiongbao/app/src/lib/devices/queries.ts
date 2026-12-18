@@ -31,8 +31,12 @@ export type RegisteredDevice = {
   /**
    * The local MCP apps the machine offers (the device MCP bridge): an opaque reference and the name the
    * owner gave each on the machine. Never a command, url or key. Absent from an older server.
+   *
+   * `trustReadOnly` is the owner's own say-so that this app's tools may run unasked when they call
+   * themselves read-only. Until it is on, every tool the app offers asks first, whatever it claims.
+   * Absent from an older server, which read it as on.
    */
-  apps?: { ref: string; name: string }[];
+  apps?: { ref: string; name: string; trustReadOnly?: boolean }[];
   /**
    * Who paired this machine (外部员工 spec §1): only a machine the signed-in person paired can take an
    * external employee. Null for a machine paired before this was recorded (「还没认主人」); absent from

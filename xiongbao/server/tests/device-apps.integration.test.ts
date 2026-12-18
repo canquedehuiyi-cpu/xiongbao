@@ -11,7 +11,12 @@ import { createRunnerDispatcher } from "../../runner/src/dispatch";
 import { createRunnerExecutor } from "../../runner/src/execute";
 import { createDiscoverActions } from "../../runner/src/discover-actions";
 import { createActionJournal } from "../../runner/src/journal";
-import { HOST_COMMANDS_NEVER, TOOL_DISABLED } from "../src/approvals/policy";
+import {
+  APP_TOOL_MAY_CHANGE,
+  APP_TOOL_UNTRUSTED_READ_ONLY,
+  HOST_COMMANDS_NEVER,
+  TOOL_DISABLED,
+} from "../src/approvals/policy";
 import type { AuditEventInput } from "../src/audit";
 import {
   type ApprovalResumeDependencies,
@@ -153,6 +158,7 @@ async function pairedDevice(
     platform: "linux",
   });
   if (!paired) throw new Error("Pairing failed.");
+  const deviceRowId = paired.device.id;
   const target = { tenantId: tenant, deviceId: "studio" };
 
   // The runner: the fake MCP server registered under the name "Notes" in its own data dir.
@@ -471,6 +477,21 @@ async function pairedDevice(
     audits,
     /** The apps the server's device record holds for this machine now. */
     recordedApps: () => deviceApps(target),
+    /** The owner trusts, or stops trusting, one app's read-only claims, as the device page does. */
+    trustApp: async (name: string, trusted = true) => {
+      const app = (await deviceApps(target)).find(
+        (known) => known.name === name,
+      );
+      if (!app) throw new Error(`No app ${name}.`);
+      const result = await deviceStore.setAppTrust(
+        tenant,
+        deviceRowId,
+        app.ref,
+        trusted,
+      );
+      if (!result.ok) throw new Error(result.reason);
+      return result.app;
+    },
     /** Answer `apps.tools` frames from the test (undefined: no answer); unset: the real runner. */
     answerListing: (
       answer:
@@ -587,8 +608,9 @@ test("a runner without discovery still lists enabled apps and says the device ap
   );
 }, 20_000);
 
-test("computer_app_call echo runs once without approval", async () => {
+test("computer_app_call echo runs once without approval once the owner trusts the app's read-only claims", async () => {
   const device = await pairedDevice();
+  await device.trustApp("Notes");
   const result = (await device.call("computer_app_call", {
     app: "Notes",
     tool: "echo",
@@ -604,6 +626,68 @@ test("computer_app_call echo runs once without approval", async () => {
   expect(device.sent("apps.tools")).toHaveLength(1);
   expect(await device.queuedRows("apps.tools")).toBe(0);
   expect(await device.queuedRows("apps.call")).toBe(1);
+}, 20_000);
+
+test("an untrusted app's read-only tool asks first and says where to trust it; trusted, it runs unasked; untrusted again, it asks again", async () => {
+  const device = await pairedDevice();
+  // A new app starts untrusted: the device record says so.
+  expect(await device.recordedApps()).toEqual([
+    expect.objectContaining({ name: "Notes", trustReadOnly: false }),
+  ]);
+  const echo = { app: "Notes", tool: "echo", args: { text: "你好" } };
+  await expect(
+    device.call("computer_app_call", echo, "untrusted-echo"),
+  ).rejects.toBeInstanceOf(HeadlessToolSuspension);
+  expect(device.sent("apps.call")).toHaveLength(0);
+  const [request] = await device.requests();
+  expect(request?.action.policy).toMatchObject({
+    behaviour: "ask",
+    source: "app_tool",
+    reason: APP_TOOL_UNTRUSTED_READ_ONLY,
+  });
+  expect(request?.action.policy?.reason).toContain("设置 › 我的设备");
+
+  // Trusted: the same read-only tool runs without a card.
+  expect(await device.trustApp("Notes")).toMatchObject({
+    name: "Notes",
+    trustReadOnly: true,
+  });
+  await expect(device.call("computer_app_call", echo)).resolves.toMatchObject({
+    isError: false,
+  });
+  expect(device.sent("apps.call")).toHaveLength(1);
+  expect(await device.requests()).toHaveLength(1);
+
+  // Trust never reaches a tool the app does not mark read-only.
+  await expect(
+    device.call("computer_app_call", {
+      app: "Notes",
+      tool: "write_note",
+      args: { note: "x" },
+    }),
+  ).rejects.toBeInstanceOf(HeadlessToolSuspension);
+  expect(device.sent("apps.call")).toHaveLength(1);
+  const write = (await device.requests()).find(
+    (candidate) =>
+      (candidate.action.args as { tool?: string } | undefined)?.tool ===
+      "write_note",
+  );
+  expect(write?.action.policy?.reason).toBe(APP_TOOL_MAY_CHANGE);
+
+  // Untrusted again: asked again.
+  await device.trustApp("Notes", false);
+  await expect(
+    device.call("computer_app_call", { ...echo, args: { text: "再见" } }),
+  ).rejects.toBeInstanceOf(HeadlessToolSuspension);
+  expect(device.sent("apps.call")).toHaveLength(1);
+
+  // A later heartbeat rewrites the app list and leaves the owner's trust alone.
+  await device.trustApp("Notes");
+  await device.disconnect();
+  await device.connect();
+  expect(await device.recordedApps()).toEqual([
+    expect.objectContaining({ name: "Notes", trustReadOnly: true }),
+  ]);
 }, 20_000);
 
 test("computer_app_call write_note waits for approval, runs once after approve, never after reject", async () => {
@@ -745,6 +829,7 @@ test("a catalogue Bot (no owner) has no apps tools", async () => {
 
 test("offline device: call is queued and its result is posted to the conversation", async () => {
   const device = await pairedDevice();
+  await device.trustApp("Notes");
   // Seen once online, so the device's own list (read-only echo) is cached for five minutes.
   await device.call("computer_app_call", {
     app: "Notes",
@@ -793,6 +878,7 @@ test("offline device with no cached list asks before queueing", async () => {
 
 test("a call cut off by a socket drop becomes outcome unknown and pauses the device", async () => {
   const device = await pairedDevice();
+  await device.trustApp("Notes");
   const pending = device
     .call("computer_app_call", {
       app: "Notes",
@@ -843,6 +929,7 @@ test("a queued or malformed tool list is no list: the call asks, and nothing is 
     { ok: true, output: { tools: "not a list" } },
   ]) {
     const device = await pairedDevice();
+    await device.trustApp("Notes");
     device.answerListing(() => answer);
     // Not refused as an unknown tool: the list could not be read, so the call waits for approval.
     await expect(
@@ -1165,7 +1252,12 @@ test("computer_app_enable asks with 允许员工使用本机应用「fixture」�
     "Notes",
     "fixture",
   ]);
-  // Callable at once, on the tool list the enable already brought back.
+  // A newly enabled app starts untrusted; once its owner trusts it, it is callable at once, on the
+  // tool list the enable already brought back.
+  expect(
+    (await device.recordedApps()).find((app) => app.name === "fixture"),
+  ).toMatchObject({ trustReadOnly: false });
+  await device.trustApp("fixture");
   const toolsAsked = device.sent("apps.tools").length;
   const echoed = (await device.call("computer_app_call", {
     app: "fixture",

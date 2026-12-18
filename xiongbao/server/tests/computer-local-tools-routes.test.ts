@@ -77,7 +77,12 @@ function asActor(
 }
 
 function harness(
-  options: { actor?: AuthenticatedActor; device?: boolean } = {},
+  options: {
+    actor?: AuthenticatedActor;
+    device?: boolean;
+    /** Whether the owner trusts Notes' read-only claims (on unless a test says otherwise). */
+    trusted?: boolean;
+  } = {},
 ) {
   const posts: { path: string; payload: unknown }[] = [];
   const rows: AuditEventInput[] = [];
@@ -158,7 +163,13 @@ function harness(
       ? {}
       : {
           resolveDevice: async () => MACHINE,
-          deviceApps: async () => [{ ref: "app-notes", name: "Notes" }],
+          deviceApps: async () => [
+            {
+              ref: "app-notes",
+              name: "Notes",
+              trustReadOnly: options.trusted !== false,
+            },
+          ],
         }),
     approvalGate: service.gate,
     approvalRefusal: service.refusal,
@@ -255,6 +266,17 @@ describe("local apps from a plain route", () => {
       path: "/apps/call",
       payload: { app: "app-notes", tool: "read_note", args: { id: 1 } },
     });
+  });
+
+  test("a read-only tool of an app the owner has not trusted is asked about, so with nobody to ask it does not run", async () => {
+    const h = harness({ trusted: false });
+    const response = await h.send("/apps/call", {
+      app: "Notes",
+      tool: "read_note",
+      args: { id: 1 },
+    });
+    expect(response.status).toBe(403);
+    expect(h.paths()).not.toContain("/apps/call");
   });
 
   test("a tool that changes things is asked about, so with nobody to ask it does not run", async () => {
