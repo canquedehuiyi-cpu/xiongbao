@@ -756,6 +756,8 @@ export function createTurnRunner(options: {
     agentId: string;
     initiator: AuditInitiator;
     depth?: number;
+    /** The conversation the turn runs in, for a Bot built differently there (a chat app group's). */
+    threadId?: string;
   }) => Promise<AbstractAgent>;
   toolsForTurn?: (input: {
     ownerUserId: string;
@@ -957,6 +959,7 @@ export function createTurnRunner(options: {
       agentId,
       initiator,
       ...(depth ? { depth } : {}),
+      threadId,
     });
     agent.threadId = threadId;
     agent.setMessages(messages);

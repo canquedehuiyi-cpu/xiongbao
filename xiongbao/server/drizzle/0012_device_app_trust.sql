@@ -1,5 +1,5 @@
 /*
- * 本机应用的只读声明要本人信任才算数（0011）：`registered_devices.trusted_app_refs`。
+ * 本机应用的只读声明要本人信任才算数（0012）：`registered_devices.trusted_app_refs`。
  *
  * - 本机 MCP 工具自己声明的 `readOnlyHint` 是第三方的自述，写错就会让写操作免审批执行
  *   （同类问题见 passenger 0.5.7：智能体的「只读」数据库访问在多种数据库上并没有守住）。

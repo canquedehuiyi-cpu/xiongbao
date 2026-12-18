@@ -84,6 +84,14 @@ export type ChatAppStore = {
     platformUserId: string;
     displayName?: string | null;
   }): Promise<RedeemLinkCodeResult>;
+  /**
+   * Spends a link code nobody redeemed, so it binds no one: one posted where others saw it (a group
+   * chat). Whatever the code, it only ever names a code of this connection. Whether one was spent.
+   */
+  revokeLinkCode(input: {
+    connectionId: string;
+    code: string;
+  }): Promise<boolean>;
   unbindUser(connectionId: string, userId: string): Promise<boolean>;
   setLastAgent(identityId: string, agentId: string | null): Promise<void>;
   claimMessage(identityId: string, messageId: string): Promise<boolean>;
@@ -313,6 +321,26 @@ export function createChatAppStore(
         .returning();
       if (!row) throw new Error("Failed to issue chat link code");
       return row;
+    },
+
+    async revokeLinkCode(input) {
+      const normalized = input.code.trim().toUpperCase();
+      if (!normalized) return false;
+      // A deployment row's code, read and spent as the redeem below does: the sender may be anyone.
+      const spent = await asStorePlatform(() =>
+        database
+          .update(chatLinkCodes)
+          .set({ consumedAt: now() })
+          .where(
+            and(
+              eq(chatLinkCodes.code, normalized),
+              eq(chatLinkCodes.connectionId, input.connectionId),
+              isNull(chatLinkCodes.consumedAt),
+            ),
+          )
+          .returning({ code: chatLinkCodes.code }),
+      );
+      return spent.length > 0;
     },
 
     async redeemLinkCode(input) {

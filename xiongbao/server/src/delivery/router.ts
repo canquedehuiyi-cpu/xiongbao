@@ -136,6 +136,11 @@ export function createDeliveryRouter(deps: {
       signal: AbortSignal;
       /** Where the person wrote: the native app, or a chat or text platform. */
       source: DeliveryInbox["source"];
+      /**
+       * `im_group`: asked in a chat app's group, whose reply everyone there reads, so the turn runs
+       * without the person's private memory (`delivery/im-group.ts`). Absent is the person's own chat.
+       */
+      audience?: "im_group";
     },
   ): Promise<{
     replyText: string;
@@ -792,6 +797,8 @@ export function createDeliveryRouter(deps: {
     externalId: string;
     text: string;
     signal: AbortSignal;
+    /** Asked in a chat app's group (see `runTurn`). */
+    audience?: "im_group";
   }): Promise<ConverseResult> {
     // Looked up as the platform, then run as the binding's own tenant, as `receive` is.
     const binding = await runAsTenant("platform", () =>
@@ -810,6 +817,7 @@ export function createDeliveryRouter(deps: {
       externalId: string;
       text: string;
       signal: AbortSignal;
+      audience?: "im_group";
     },
   ): Promise<ConverseResult> {
     if (!(await deps.authoriseScope(binding))) return { kind: "unbound" };
@@ -840,6 +848,7 @@ export function createDeliveryRouter(deps: {
         text: input.text,
         signal: input.signal,
         source: input.transport,
+        ...(input.audience ? { audience: input.audience } : {}),
       });
       await deps.store.setInbox(row.id, "sent");
       await deps.audit?.({

@@ -73,6 +73,11 @@ export function createHandoffDelivery(options: {
     fromBotId: string;
     /** What started the original run, so a Bot built for a hop still knows who it ultimately acts for. */
     initiator?: AuditInitiator;
+    /**
+     * The conversation that asked, where the answer goes back: a chat app group thread's makes the
+     * addressed Bot one built without the person's private context, as a run there is.
+     */
+    threadId?: string;
   }) => Promise<AbstractAgent | null>;
   /**
    * The conversation so far, so the addressed Bot is not answering out of context.
@@ -260,6 +265,7 @@ export function createHandoffDelivery(options: {
             botId: work.toBotId,
             fromBotId: work.fromBotId,
             ...(work.initiator ? { initiator: work.initiator } : {}),
+            threadId: work.threadId,
           });
       if (!agent) {
         /*

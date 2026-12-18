@@ -58,3 +58,15 @@ test("the other skins' own picks leave it out too", () => {
   expect(latestChannelWith([manual, automation], "bot-1")?.id).toBe("manual");
   expect(mainChannel("bot-1", [automation, manual])?.id).toBe("manual");
 });
+
+test("a chat app group thread's own conversation is never picked either, in any skin", () => {
+  // Its replies go back to that Feishu group: manual work typed into it would be read there next time.
+  const manual = conversation("manual", "2026-12-10T08:00:00Z");
+  const group = conversation("group", "2026-12-11T08:00:00Z", {
+    imThread: true,
+  });
+  expect(latestDirectChannel([manual, group], "bot-1")?.id).toBe("manual");
+  expect(latestDirectChannel([group], "bot-1")).toBeUndefined();
+  expect(latestChannelWith([manual, group], "bot-1")?.id).toBe("manual");
+  expect(mainChannel("bot-1", [group, manual])?.id).toBe("manual");
+});

@@ -126,6 +126,12 @@ export type ChannelSummary = AgentChannel & {
    * Clicking the employee never opens it (`latestDirectChannel`). Absent from an older server.
    */
   automation?: boolean;
+  /**
+   * Whether this is a chat app group thread's own conversation (a Feishu group someone @-mentioned
+   * XiongBao in), whose replies go back to that group. Clicking the employee never opens it, as with
+   * an automation's. Absent from an older server.
+   */
+  imThread?: boolean;
 };
 
 export const channelKeys = {

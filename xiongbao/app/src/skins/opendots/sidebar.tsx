@@ -149,10 +149,12 @@ export function latestChannelWith(
   let latestAt = "";
   for (const channel of channels ?? []) {
     // An automation's own conversation is not where you left off with the Dot: its firings land there.
+    // Nor a chat app group thread's: its replies go back to that group.
     if (
       channel.agentIds.length !== 1 ||
       channel.agentIds[0] !== agentId ||
-      channel.automation
+      channel.automation ||
+      channel.imThread
     )
       continue;
     const at = channel.lastMessageAt ?? channel.createdAt;

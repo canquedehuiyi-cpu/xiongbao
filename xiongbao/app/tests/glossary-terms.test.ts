@@ -74,12 +74,15 @@ test("the app and the server say 员工, never 唤醒者, 数字员工 or Waker 
 
 /*
  * CONTEXT.md: a 群组 with a chat is what used to be called a 群聊, so the word is retired
- * everywhere a person reads it. IM chats (the 触达 page and its components) are a different
- * thing and keep it; comments are skipped.
+ * everywhere a person reads it. IM chats (the 触达 page and its components, and a Feishu group the
+ * bot is @-mentioned in, whose permission Feishu itself names 「接收群聊中 @ 机器人的消息」) are a
+ * different thing and keep it; comments are skipped.
  */
 const IM_CHATS = [
   "app/src/routes/_authed/_app/reachability.tsx",
   "app/src/components/reachability/",
+  "app/src/components/settings/feishu-binding.tsx",
+  "server/src/delivery/feishu/",
 ];
 
 test("the app and the server say 群组, never 群聊 (IM chats aside)", () => {

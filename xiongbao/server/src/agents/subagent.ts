@@ -223,8 +223,7 @@ export function excerptWithinBudget(
     return text;
   }
   if (maxChars <= 0 || (maxBytes !== undefined && maxBytes <= 0)) return "";
-  const markerFor = (omitted: number) =>
-    `\n…（中间省略约 ${omitted} 字）…\n`;
+  const markerFor = (omitted: number) => `\n…（中间省略约 ${omitted} 字）…\n`;
   const worstMarker = markerFor(text.length);
   const reserveChars = worstMarker.length;
   const reserveBytes = Buffer.byteLength(worstMarker, "utf8");
@@ -512,7 +511,14 @@ export function createSubagents(options: {
             maxToolSegments: budget.maxToolSegments,
             ...options.turn,
             buildAgentFor: async (input) => {
-              const created = await options.buildAgentFor(input);
+              /*
+               * Built as in the asking conversation: its answer goes back there, so a subagent of a run
+               * in a chat app group thread's conversation gets none of the person's private context either.
+               */
+              const created = await options.buildAgentFor({
+                ...input,
+                threadId: parent.threadId,
+              });
               if (budget.enabled && typeof created.use === "function") {
                 /*
                  * `maxToolSegments` only bounds headless computer-tool loops in `HeadlessToolsMiddleware`;

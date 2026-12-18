@@ -1469,7 +1469,7 @@ export const APP_TOOL_MAY_CHANGE =
   "这个本机应用操作可能修改数据，需要你批准后再执行。";
 /**
  * The app marks this tool read-only, but its owner has not trusted the app's claims yet (migration
- * 0011): asked like a write, and the card says where the claims can be trusted.
+ * 0012): asked like a write, and the card says where the claims can be trusted.
  */
 export const APP_TOOL_UNTRUSTED_READ_ONLY =
   "这个本机应用说这个操作只读，但你还没有信任它的只读声明，所以先请你批准。如果信得过这个应用，可以在「设置 › 我的设备」里为它打开「只读免审」。";
@@ -2029,7 +2029,7 @@ export async function decideAction(input: {
     /*
      * A local app's tool runs without asking only when the device's own list marks it read-only and
      * not destructive AND its owner trusts that app's claims (`subject.appTool`, set by the gateway;
-     * migration 0011). Unannotated, destructive, unknown, untrusted or a list that could not be
+     * migration 0012). Unannotated, destructive, unknown, untrusted or a list that could not be
      * fetched: at least ask. Trusting the app on the device page is the only thing that relaxes it.
      */
     (candidate.toolRef === "computer_app_call" &&

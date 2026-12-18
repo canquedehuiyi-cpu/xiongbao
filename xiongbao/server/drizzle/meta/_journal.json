@@ -82,8 +82,15 @@
     {
       "idx": 11,
       "version": "7",
+      "when": 1797570838918,
+      "tag": "0011_channel_im_thread",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
       "when": 1797572371000,
-      "tag": "0011_device_app_trust",
+      "tag": "0012_device_app_trust",
       "breakpoints": true
     }
   ]

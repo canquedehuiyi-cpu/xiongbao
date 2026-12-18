@@ -219,7 +219,7 @@ export type ApprovalSubject = {
    */
   appTool?: {
     readOnly: boolean;
-    /** The app says read-only, but its owner has not trusted the app's claims (migration 0011). */
+    /** The app says read-only, but its owner has not trusted the app's claims (migration 0012). */
     untrustedReadOnly?: boolean;
   };
   /**
