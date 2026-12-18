@@ -234,6 +234,7 @@ import {
 } from "./channels/next-steps";
 import { readAttachmentTools } from "./channels/read-attachment-tool";
 import { type ChannelStore, createChannelStore } from "./channels/routes";
+import { searchConversationTools } from "./channels/search-conversation-tool";
 import { createStallGuard } from "./channels/stall-guard";
 import {
   forgetSettledSummaries,
@@ -718,6 +719,7 @@ import {
   advisoryThreadLock,
   type CompactionDeps,
   compactThread,
+  latestCompaction,
   modelSummarizer,
   runCompaction,
 } from "./threads/compaction";
@@ -3120,6 +3122,26 @@ await startupLifecycle.run(async (startup) => {
         runAsTenant(actorId, () =>
           loadAttachmentForTurn(database, { actorId, threadId }, id),
         ),
+    }),
+    /*
+     * 在这段对话的原消息里找原话（`search_conversation`）：压缩后摘要只留要点，原消息还在线程存储里。每位员工
+     * 默认都有，工具权限里关掉 `bot/search_conversation` 即不给。只读这一轮所在的对话，以这一轮的人读，和压缩读
+     * 的是同一份线程存储。
+     */
+    ...searchConversationTools({
+      load: (threadId) =>
+        runAsTenant(actorId, async () => {
+          await localThreadRunner.hydrate();
+          return localThreadRunner.getThreadMessages(threadId);
+        }),
+      compactedUpTo: async (threadId) =>
+        (
+          await latestCompaction(database, {
+            tenantId: actorId,
+            threadId,
+            agentId: botId,
+          })
+        )?.uptoMessageId ?? null,
     }),
     // 心跳清单（`update_heartbeat_checklist`）：每位员工默认都有，工具权限里关掉 `bot/update_heartbeat_checklist` 即不给。
     ...heartbeatTools({
