@@ -322,11 +322,14 @@ const bareLogin = (login: string) =>
 
 /**
  * The words the writer wrote themselves: without quoted lines (`> …`, someone else's words being
- * answered) and without code (fenced blocks and inline spans), where GitHub does not treat an `@`
- * as a mention either. Otherwise a reply quoting "@bot deploy" would start a second deploy.
+ * answered), without code (fenced blocks and inline spans) and without HTML comments (an issue or
+ * pull request template's hidden notes), where GitHub does not treat an `@` as a mention either.
+ * Otherwise a reply quoting "@bot deploy" would start a second deploy, and a template saying
+ * `<!-- cc @bot -->` would start a run for every pull request opened from it.
  */
 function ownWords(text: string): string {
   return text
+    .replace(/<!--[\s\S]*?(-->|(?![\s\S]))/g, "")
     .replace(
       /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(^ {0,3}\1[^\n]*$|(?![\s\S]))/gm,
       "",

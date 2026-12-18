@@ -237,6 +237,19 @@ describe("matching rule", () => {
     expect(
       refusal(comment("alice", "> earlier point\n@xiongbao-bot go")),
     ).toBeNull();
+    expect(
+      refusal({
+        action: "opened",
+        sender: { login: "alice" },
+        pull_request: {
+          title: "Fix login",
+          body: "<!-- Need help? cc @xiongbao-bot -->\nFixes the login page.",
+        },
+      }),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "<!-- draft -->@xiongbao-bot go")),
+    ).toBeNull();
     // A deleted comment brings no words; an edit counts only when it adds the mention.
     expect(
       refusal({ ...comment("alice", "@xiongbao-bot"), action: "deleted" }),
