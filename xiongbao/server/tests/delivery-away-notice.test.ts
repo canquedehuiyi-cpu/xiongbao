@@ -86,6 +86,7 @@ function fixture(
     devices: async () => options.devices ?? [device],
     // The last round on a binding came from the web, or there was none: never a WeChat round.
     latestInbox: async () => null,
+    closeWaitingInbox: async () => {},
     setInbox: async () => {},
     offerOutbox: async (row: Row) => {
       rows.push(row);

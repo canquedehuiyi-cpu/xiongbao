@@ -385,6 +385,49 @@ test("a paired chat turn is recorded once, running, and never queued", async () 
     });
   });
 });
+test("closing a binding's waiting rounds closes every row still waiting, and nothing still running", async () => {
+  await asOwner(async () => {
+    const binding = await store.bind({
+      ...scope,
+      transport: "feishu",
+      realm: `${prefix}-F`,
+      identity: "UMERGE#bot",
+      address: "UMERGE",
+    });
+    const row = async (externalId: string) => {
+      const recorded = await store.recordInbox({
+        ...scope,
+        bindingId: binding.id,
+        source: "feishu",
+        realm: `${prefix}-F`,
+        externalId,
+        text: externalId,
+      });
+      if (!recorded) throw new Error("not recorded");
+      return recorded.id;
+    };
+    // A merged round of three waiting on a decision, and a newer message still running.
+    const waiting = [await row("w1"), await row("w2"), await row("w3")];
+    for (const id of waiting)
+      await store.setInbox(id, "accepted", "Waiting for a person's decision.");
+    const running = await row("r1");
+
+    await store.closeWaitingInbox(binding.id, "sent");
+
+    const states = await db
+      .select({ id: deliveryInbox.id, state: deliveryInbox.state })
+      .from(deliveryInbox)
+      .where(inArray(deliveryInbox.id, [...waiting, running]));
+    expect(
+      Object.fromEntries(states.map((entry) => [entry.id, entry.state])),
+    ).toEqual({
+      [waiting[0] ?? ""]: "sent",
+      [waiting[1] ?? ""]: "sent",
+      [waiting[2] ?? ""]: "sent",
+      [running]: "running",
+    });
+  });
+});
 test("SMS STOP keeps the binding connected but marked; START clears it", async () => {
   await asOwner(() =>
     store.bind({

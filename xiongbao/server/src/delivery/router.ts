@@ -22,6 +22,7 @@ import {
   type PersonImTransport,
   personImLabel,
 } from "./cards";
+import { type CoalesceOptions, createCoalescer, joinedText } from "./coalesce";
 import type { ExpoPushTransport } from "./push";
 import type { DeliveryStore } from "./store";
 import {
@@ -33,12 +34,23 @@ import {
   DeliveryProviderError,
   DeliveryRefusedError,
   type DeliveryScope,
+  type DeliveryState,
   PERSON_DELIVERY_KINDS,
   type PersonDeliveryKind,
   type TextTransport,
   type WechatPromptRefKind,
   wechatPromptRef,
 } from "./types";
+
+/**
+ * 连发合并的渠道：入站在后台并发处理的企业 IM。微信 ClawBot 的轮询器逐条等上一轮，合并只会白等；Slack、Teams
+ * 经 OpenTag 一问一答，每条都在等自己的回答。
+ */
+const COALESCED_TRANSPORTS: ReadonlySet<string> = new Set([
+  "feishu",
+  "dingtalk",
+  "wecom",
+]);
 /** What a paired chat turn produced besides its reply, surfaced in that same turn. */
 export type InlineTurnExtras = {
   approvals: string[];
@@ -47,6 +59,10 @@ export type InlineTurnExtras = {
 export type ConverseResult =
   | { kind: "unbound" }
   | { kind: "duplicate"; binding: DeliveryBinding }
+  /**
+   * 并进了同一会话前一条消息的那一轮（`delivery/coalesce.ts`）：那一轮会一起回答，这条自己不跑、不回。
+   */
+  | { kind: "merged"; binding: DeliveryBinding; inboxId: string }
   | {
       kind: "replied" | "waiting";
       binding: DeliveryBinding;
@@ -88,6 +104,7 @@ type RouterStore = Pick<
   | "latestInbox"
   | "inbox"
   | "setInbox"
+  | "closeWaitingInbox"
   | "offerOutbox"
   | "outbox"
   | "outboxByKey"
@@ -187,8 +204,14 @@ export function createDeliveryRouter(deps: {
     kind: string;
     state: string;
   }): Promise<void>;
+  /**
+   * 飞书、钉钉、企业微信里同一会话连发的几条消息合成一轮（`delivery/coalesce.ts`）。没有时每条各跑一轮。
+   * 微信 ClawBot 不在内：它的轮询器本来就逐条等上一轮跑完。
+   */
+  coalesce?: CoalesceOptions;
 }) {
   const leaseMs = 60_000;
+  const coalescer = deps.coalesce ? createCoalescer(deps.coalesce) : null;
   /**
    * The person a stored record says it belongs to, or null (G01).
    *
@@ -376,8 +399,8 @@ export function createDeliveryRouter(deps: {
             continue;
           roundToClose = last.id;
           if (!route.notify) {
-            await deps.store.setInbox(
-              roundToClose,
+            await deps.store.closeWaitingInbox(
+              binding.id,
               "failed",
               `员工设成了不通知，回复没有发到${personImLabel(binding.transport)}。`,
             );
@@ -401,8 +424,8 @@ export function createDeliveryRouter(deps: {
            * 微信。
            */
           if (roundToClose)
-            await deps.store.setInbox(
-              roundToClose,
+            await deps.store.closeWaitingInbox(
+              binding.id,
               "failed",
               "微信的时间窗已关，回复没有发到微信。",
             );
@@ -442,9 +465,12 @@ export function createDeliveryRouter(deps: {
         });
         /*
          * 这一轮的回复交出去了：把那一轮的入站行置为终态。它停下等审批时被记成 `accepted`，网页聊天不会产生新的
-         * 入站行，不置终态的话它会一直是「最新一条」，之后网页里发起的回复也会被当成它的而推到微信。
+         * 入站行，不置终态的话它会一直是「最新一条」，之后网页里发起的回复也会被当成它的而推到微信。连发合并的
+         * 一轮带着好几行，都停在 `accepted`，一起收尾（`closeWaitingInbox`）；比它更早、还停着的行反正再也不会是
+         * 「最新一条」，也一并收掉。
          */
-        if (roundToClose) await deps.store.setInbox(roundToClose, "sent");
+        if (roundToClose)
+          await deps.store.closeWaitingInbox(binding.id, "sent");
       }
     }
     if (route.allows("push") && (away?.push ?? true))
@@ -799,6 +825,8 @@ export function createDeliveryRouter(deps: {
     signal: AbortSignal;
     /** Asked in a chat app's group (see `runTurn`). */
     audience?: "im_group";
+    /** 平台给的发送时间（毫秒）。连发合并按它排先后；没有就按并进来的先后。 */
+    sentAt?: number | null;
   }): Promise<ConverseResult> {
     // Looked up as the platform, then run as the binding's own tenant, as `receive` is.
     const binding = await runAsTenant("platform", () =>
@@ -818,6 +846,7 @@ export function createDeliveryRouter(deps: {
       text: string;
       signal: AbortSignal;
       audience?: "im_group";
+      sentAt?: number | null;
     },
   ): Promise<ConverseResult> {
     if (!(await deps.authoriseScope(binding))) return { kind: "unbound" };
@@ -836,6 +865,49 @@ export function createDeliveryRouter(deps: {
       text: input.text,
     });
     if (!row) return { kind: "duplicate", binding };
+    /*
+     * 每条消息照旧各记一行收件箱（按平台消息 ID 去重不变），再看要不要并进同一会话正在收集的那一批。并进去的
+     * 这条直接返回，由领头那条用合起来的文字跑一轮；那一轮的结局也记到这几行上。群聊里的不合并：那里每条 @ 是一件
+     * 单独的事，合起来的文字也分不清是谁说的。
+     */
+    let text = input.text;
+    let followers: string[] = [];
+    if (
+      coalescer &&
+      COALESCED_TRANSPORTS.has(input.transport) &&
+      input.audience === undefined
+    ) {
+      const joined = coalescer.join(
+        binding.id,
+        { id: row.id, text: input.text, sentAt: input.sentAt },
+        input.signal,
+      );
+      if (!joined.leader) return { kind: "merged", binding, inboxId: row.id };
+      // 按发送的先后排好了；领头的这条不一定排第一。
+      const pieces = await joined.batch;
+      text = joinedText(pieces);
+      followers = pieces
+        .filter((piece) => piece.id !== row.id)
+        .map((piece) => piece.id);
+    }
+    /*
+     * 这一轮的结局记到它带的每一行上。领头那行照旧：写不进去就和以前一样当这一轮出了错。并进来的几行尽力而为：
+     * 写失败只记日志，不能把已经跑完、已经有回答的一轮改判成失败（那会叫人重发，同一件事再做一遍）。
+     */
+    const settle = async (state: DeliveryState, error?: string) => {
+      await deps.store.setInbox(row.id, state, error);
+      for (const id of followers)
+        await deps.store.setInbox(id, state, error).catch((failure) =>
+          console.error(
+            JSON.stringify({
+              type: "delivery-inbox-merged-settle-failed",
+              inboxId: id,
+              state,
+              error: failure instanceof Error ? failure.name : "UnknownError",
+            }),
+          ),
+        );
+    };
     // Slack responsibilities are fed by the pairing route through `ingestSlackEvent`, once per
     // event, so the turn itself does not also emit one.
     const extras: InlineTurnExtras = { approvals: [], questions: [] };
@@ -845,12 +917,12 @@ export function createDeliveryRouter(deps: {
         ...scope,
         tenantId: binding.tenantId,
         runId: row.id,
-        text: input.text,
+        text,
         signal: input.signal,
         source: input.transport,
         ...(input.audience ? { audience: input.audience } : {}),
       });
-      await deps.store.setInbox(row.id, "sent");
+      await settle("sent");
       await deps.audit?.({
         ...scope,
         id: row.id,
@@ -886,11 +958,7 @@ export function createDeliveryRouter(deps: {
           !extras.approvals.includes(pending)
         )
           extras.approvals.push(pending);
-        await deps.store.setInbox(
-          row.id,
-          "accepted",
-          "Waiting for a person's decision.",
-        );
+        await settle("accepted", "Waiting for a person's decision.");
         return {
           kind: "waiting",
           binding,
@@ -904,7 +972,7 @@ export function createDeliveryRouter(deps: {
         error instanceof DeliveryRefusedError
           ? error.message
           : "The agent turn failed. Inspect the conversation before retrying.";
-      await deps.store.setInbox(row.id, "failed", message);
+      await settle("failed", message);
       await deps.audit?.({
         ...scope,
         id: row.id,

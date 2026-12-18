@@ -36,6 +36,14 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/** 钉钉的 `createAt`（毫秒，数字或数字字符串）；认不出就不写。 */
+function epochMs(value: unknown): number | null {
+  const parsed = typeof value === "string" ? Number(value) : value;
+  return typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : null;
+}
+
 export function parseDingTalkMessagePayload(
   payload: Record<string, unknown>,
 ): NormalizedChatMessage | null {
@@ -58,6 +66,7 @@ export function parseDingTalkMessagePayload(
     isPrivateChat,
     isText: msgtype === "text",
     text: rawText && rawText.length > 0 ? rawText : null,
+    sentAt: epochMs(payload.createAt),
   };
 }
 

@@ -103,6 +103,8 @@ export type FeishuParsedMessage = {
   mentions: FeishuMention[];
   /** 带 @ 占位的原文，群聊按 `mentions` 还原成「@名字」。 */
   rawText: string | null;
+  /** 消息的发送时间（`message.create_time`，毫秒）。连发合并按它排先后。 */
+  sentAt: number | null;
 };
 
 export type FeishuParsedCardAction = {
@@ -271,6 +273,7 @@ export function parseFeishuMessageEvent(
       });
     }
   }
+  const created = Number(asString(message?.create_time));
   return {
     eventId: asString(header?.event_id) ?? null,
     messageId,
@@ -282,6 +285,7 @@ export function parseFeishuMessageEvent(
     rootId: asString(message?.root_id)?.trim() || null,
     mentions,
     rawText,
+    sentAt: Number.isFinite(created) && created > 0 ? created : null,
   };
 }
 
@@ -649,6 +653,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
     messageId: string;
     text: string;
     signal: AbortSignal;
+    sentAt: number | null;
   }) {
     const agent = await deps.bots.get(input.actor, input.agentId);
     if (!agent) {
@@ -699,8 +704,15 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       externalId: input.messageId,
       text: input.text,
       signal: input.signal,
+      sentAt: input.sentAt,
     });
-    if (result.kind === "duplicate" || result.kind === "unbound") return;
+    // 并进了前一条的那一轮（连发合并）：那一轮一起回答，这条不再回。
+    if (
+      result.kind === "duplicate" ||
+      result.kind === "unbound" ||
+      result.kind === "merged"
+    )
+      return;
     // 对话已经跑完（这条消息已处理过）：回发失败不外抛，免得释放 claim、叫人再发一次把同一件事重做一遍。
     await deliverAfterTurn({
       channel: "feishu",
@@ -953,7 +965,13 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       signal: input.signal,
       audience: "im_group",
     });
-    if (result.kind === "duplicate" || result.kind === "unbound") return;
+    // 群里的不做连发合并（router.ts），这里不会是 merged；写上只为把它排除在外。
+    if (
+      result.kind === "duplicate" ||
+      result.kind === "unbound" ||
+      result.kind === "merged"
+    )
+      return;
     await deliverAfterTurn({
       channel: "feishu",
       log: deps.log,
@@ -1292,6 +1310,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
             messageId: parsed.messageId,
             text: body,
             signal,
+            sentAt: parsed.sentAt,
           });
           return { handled: true };
         }
@@ -1308,6 +1327,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
               messageId: parsed.messageId,
               text,
               signal,
+              sentAt: parsed.sentAt,
             });
             return { handled: true };
           }

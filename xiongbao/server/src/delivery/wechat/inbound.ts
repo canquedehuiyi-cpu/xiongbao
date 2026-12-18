@@ -472,6 +472,8 @@ export function createWechatInbound(deps: WechatInboundDeps) {
       const signed = (line: string) => `【${agent.name}】${line}`;
       switch (result.kind) {
         case "duplicate":
+        // 微信不做连发合并（轮询器逐条等上一轮），这里只为类型完整。
+        case "merged":
           return;
         case "unbound":
           await reply(signed(`暂时联系不上，请到${shortName()}里看看。`));

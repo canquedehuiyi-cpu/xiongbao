@@ -378,6 +378,7 @@ tests/delivery-away-notice.test.ts
 tests/delivery-briefing.integration.test.ts
 tests/delivery-chat-replay.integration.test.ts
 tests/delivery-checker.integration.test.ts
+tests/delivery-coalesce.test.ts
 tests/delivery-events.test.ts
 tests/delivery-link-audit.test.ts
 tests/delivery-message-id.test.ts

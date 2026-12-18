@@ -45,6 +45,8 @@ export function parseWeComMessageFields(
     isPrivateChat: true,
     isText,
     text: text && text.length > 0 ? text : null,
+    // CreateTime 是秒：同一秒里连发的几条再按并进来的先后排。
+    sentAt: /^\d{1,12}$/.test(createTime) ? Number(createTime) * 1000 : null,
   };
 }
 
