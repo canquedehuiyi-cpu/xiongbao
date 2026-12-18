@@ -238,6 +238,7 @@ describe("长期职责按员工筛选", () => {
     instruction: `${title}的说明`,
     successCriteria: "",
     status: "active",
+    trial: false,
     progress: "",
     lastResult: null,
     subscriptions: [],

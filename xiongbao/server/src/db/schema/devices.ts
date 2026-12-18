@@ -69,7 +69,7 @@ export const registeredDevices = pgTable(
      */
     apps: jsonb("apps").$type<DeviceApp[]>().notNull().default([]),
     /**
-     * The local apps whose own "read-only" claims the owner trusts (migration 0010), by reference.
+     * The local apps whose own "read-only" claims the owner trusts (migration 0011), by reference.
      *
      * A tool an app marks read-only and not destructive runs without asking only when its app is in
      * this list. The hint is the app's own word about itself, and a wrong one would let a write run

@@ -75,8 +75,15 @@
     {
       "idx": 10,
       "version": "7",
-      "when": 1797039600000,
-      "tag": "0010_device_app_trust",
+      "when": 1797568172227,
+      "tag": "0010_responsibility_trial",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797572371000,
+      "tag": "0011_device_app_trust",
       "breakpoints": true
     }
   ]

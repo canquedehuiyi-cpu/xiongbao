@@ -184,6 +184,8 @@ test("a remote responsibility question suspends, saves an answer, and resumes wi
     instruction: "Ask which city",
     successCriteria: "City known",
     subscriptions: [],
+    // Working for real: a goal on trial asks nobody.
+    trial: false,
   });
   const event = await store.ingestEvent({
     ownerUserId: owner,

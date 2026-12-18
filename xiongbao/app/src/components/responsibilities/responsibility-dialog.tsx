@@ -2,6 +2,7 @@ import {
   IconChevronRight,
   IconCircleCheck,
   IconFlag,
+  IconFlask,
   IconHistory,
   IconMessage,
   IconPlayerPause,
@@ -90,6 +91,7 @@ export function summaryFor(
   const status = STATUS[goal.status].label;
   if (goal.status === "completed") return status;
   if (goal.status === "paused") return `${status} · 恢复之前不会开工`;
+  const mode = goal.trial ? " · 试运行" : "";
   const starts = [
     ...goal.subscriptions.map(
       (subscription) =>
@@ -99,8 +101,8 @@ export function summaryFor(
       .filter((trigger) => trigger.enabled)
       .map((trigger) => `${KIND_LABEL[trigger.kind]}触发`),
   ];
-  if (starts.length) return `${status} · 由${starts.join("、")}开工`;
-  return triggers ? `${status} · 被要求时运行` : status;
+  if (starts.length) return `${status}${mode} · 由${starts.join("、")}开工`;
+  return triggers ? `${status}${mode} · 被要求时运行` : `${status}${mode}`;
 }
 
 /**
@@ -184,6 +186,34 @@ export function ResponsibilityDialog({
                 <Separator />
               </>
             ) : null}
+            {goal.status !== "completed" ? (
+              <>
+                <Item size="sm" variant="muted">
+                  <ItemMedia variant="icon">
+                    <IconFlask />
+                  </ItemMedia>
+                  <ItemContent>
+                    <ItemTitle>试运行</ItemTitle>
+                    <ItemDescription>
+                      {goal.trial
+                        ? "员工只读不动手，每次把本来会做的事列出来。看着没问题，关掉它就转为正式。"
+                        : "已转为正式，员工会真的去做。打开它就回到只读的试运行。"}
+                    </ItemDescription>
+                  </ItemContent>
+                  <ItemActions>
+                    <Switch
+                      aria-label="试运行"
+                      checked={goal.trial}
+                      disabled={edit.isPending}
+                      onCheckedChange={(trial: boolean) =>
+                        edit.mutate({ id: goal.id, patch: { trial } })
+                      }
+                    />
+                  </ItemActions>
+                </Item>
+                <Separator />
+              </>
+            ) : null}
             {goal.status === "active" ? (
               <>
                 <Item
@@ -206,7 +236,9 @@ export function ResponsibilityDialog({
                   <ItemContent>
                     <ItemTitle>立即运行</ItemTitle>
                     <ItemDescription>
-                      现在就真的运行一次：员工会去做这件事，可能会发消息和执行动作。
+                      {goal.trial
+                        ? "现在试运行一次：员工只读，不会发消息或执行动作，最后列出本来会做的事。"
+                        : "现在就真的运行一次：员工会去做这件事，可能会发消息和执行动作。"}
                     </ItemDescription>
                   </ItemContent>
                 </Item>

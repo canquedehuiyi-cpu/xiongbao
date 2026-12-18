@@ -160,7 +160,7 @@ export function createDeviceRoutes(
   });
 
   /*
-   * Whether one local app's own "read-only" claims count (migration 0010). Off, every call of the
+   * Whether one local app's own "read-only" claims count (migration 0011). Off, every call of the
    * app's tools asks; on, a tool the app marks read-only and not destructive runs without asking.
    * Only the owner's own machines, only an app the machine reports now.
    */

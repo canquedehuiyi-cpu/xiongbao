@@ -28,6 +28,10 @@ import {
  * a conversation or the goal's card. Checked when the run asks, not when it starts, so a routine made
  * while the run works counts.
  */
+/** Why a Bot may not, on its own, make a goal work for real. Ends in what to do instead. */
+export const ONLY_THE_PERSON_TURNS_ON =
+  "Only the person turns a goal on for real, in a conversation with you or on its card. Leave it on trial and tell them it is ready to check.";
+
 export function responsibilityTools(options: {
   store: ResponsibilityStore;
   engine: Pick<ResponsibilityEngine, "ingest">;
@@ -35,6 +39,18 @@ export function responsibilityTools(options: {
   agentId: string;
   channelId: string;
   responsibilityRunId?: string;
+  /**
+   * The turn works for the goal, not for the person: one of its runs, or the turn that carries on
+   * after the person answers its question (which may have no run to report against). Such a turn may
+   * not turn a goal on for real. Implied by `responsibilityRunId`.
+   */
+  inGoalRun?: boolean;
+  /**
+   * The run is of a goal on trial. It keeps only `list_goals`, and `report_goal_progress`, which
+   * records nothing then: a trial run that made a goal, changed one (taking itself off trial),
+   * started one, ended one or wrote would-be actions into its progress would be acting.
+   */
+  trial?: boolean;
 }): GrantedTool[] {
   const {
     store,
@@ -43,7 +59,9 @@ export function responsibilityTools(options: {
     agentId,
     channelId,
     responsibilityRunId,
+    trial,
   } = options;
+  const inGoalRun = options.inGoalRun || responsibilityRunId !== undefined;
   const identity = z.object({ id: z.string().trim().min(1).max(128) });
   async function owned(id: string) {
     const goal = await store.get(ownerUserId, id);
@@ -89,12 +107,24 @@ export function responsibilityTools(options: {
       },
     };
   }
+  /**
+   * A goal's run is never the person's own turn, so it may not make a goal that works for real or
+   * take one off trial: that is the person's to decide, and a run could be steered into it by the
+   * event it read. A conversation decides by who started the turn (`callGoalTool`).
+   */
+  function refuseForRealInRun(asked: boolean | undefined) {
+    if (inGoalRun && asked === false)
+      throw new ResponsibilityRefusedError(ONLY_THE_PERSON_TURNS_ON);
+  }
   const tools = [
     tool(
       "create_goal",
-      "Create a lasting goal for this Bot in this conversation. State the instruction and measurable success criteria; optional event subscriptions trigger future runs. Set recurring when the person wants it done again and again, every morning or each time something happens: a recurring goal is never completed by one of its runs.",
+      "Create a lasting goal for this Bot in this conversation. State the instruction and measurable success criteria; optional event subscriptions trigger future runs. Set recurring when the person wants it done again and again, every morning or each time something happens: a recurring goal is never completed by one of its runs. It starts on trial (its runs only read and list what they would have done); set trial false only when the person asks to skip the trial.",
       responsibilityInputSchema.omit({ agentId: true, channelId: true }),
-      (input) => store.create(ownerUserId, { ...input, agentId, channelId }),
+      (input) => {
+        refuseForRealInRun(input.trial);
+        return store.create(ownerUserId, { ...input, agentId, channelId });
+      },
     ),
     tool(
       "list_goals",
@@ -107,9 +137,10 @@ export function responsibilityTools(options: {
     ),
     tool(
       "update_goal",
-      "Edit a goal's instruction, success criteria, title or event subscriptions.",
+      "Edit a goal's instruction, success criteria, title, event subscriptions, or whether it is on trial (false turns it on for real, only when the person asks).",
       identity.extend({ patch: responsibilityPatchSchema }),
       async ({ id, patch }) => {
+        refuseForRealInRun(patch.trial);
         await owned(id);
         return store.update(ownerUserId, id, patch);
       },
@@ -122,7 +153,14 @@ export function responsibilityTools(options: {
         complete: z.boolean().optional(),
       }),
       async ({ id, summary, complete }) => {
-        await owned(id);
+        const current = await owned(id);
+        // What a trial run would have done is not progress: the first real run would read it as
+        // already done. Its reply is what the person checks.
+        if (trial)
+          return {
+            ...current,
+            note: "Not recorded. This goal is on trial, so its progress stays as it was. Put what you would have done in your reply.",
+          };
         const repeats = complete ? await repeatsInRun(id) : null;
         const goal = await store.recordProgress(
           ownerUserId,
@@ -185,5 +223,10 @@ export function responsibilityTools(options: {
       }),
     );
   }
+  if (trial)
+    return tools.filter(
+      (tool) =>
+        tool.name === "list_goals" || tool.name === "report_goal_progress",
+    );
   return tools;
 }

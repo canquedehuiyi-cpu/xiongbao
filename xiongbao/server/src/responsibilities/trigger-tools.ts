@@ -64,6 +64,10 @@ export const TRIGGER_TOOLS: readonly McpToolShape[] = Object.freeze([
       "`incident.triggered` (a prefix like `issues` matches every issues event), and optionally one",
       "`fieldPath`/`fieldEquals` pair such as `data.team.key` = `ENG`.",
       "",
+      "For GitHub, suggest `allowedSenders` (the person's own login and anyone they name) so a stranger's",
+      "comment on the repository cannot start a run, and `mentionLogin` when it should act only when",
+      "someone writes @ that account.",
+      "",
       "You never see or handle a secret. The result gives the URL (or address); tell the person to open",
       "the goal's card on the Goals page to copy the key, or to paste the vendor's",
       "signing secret there for Linear, Sentry and PagerDuty. Never ask them to paste a secret into chat.",
@@ -101,7 +105,13 @@ export const TRIGGER_TOOLS: readonly McpToolShape[] = Object.freeze([
         },
         allowedSenders: {
           ...stringList,
-          description: "Email only: addresses or domains.",
+          description:
+            "Email: addresses or domains. GitHub: logins whose events may set it off (a bot by its login, e.g. dependabot[bot]); empty is anyone who can act on the repository.",
+        },
+        mentionLogin: {
+          type: "string",
+          description:
+            "GitHub only: run only when the event's own text mentions this account (@login).",
         },
         teamId: { type: "string", description: "Slack only: T…" },
         mode: {
@@ -234,6 +244,10 @@ export async function callTriggerTool(
               filter,
               ...(str(args.repository)
                 ? { repository: str(args.repository) }
+                : {}),
+              allowedSenders: strings(args.allowedSenders),
+              ...(str(args.mentionLogin)
+                ? { mention: str(args.mentionLogin) }
                 : {}),
             }
           : kind === "email"

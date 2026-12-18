@@ -175,6 +175,8 @@ function NewResponsibility() {
     "none" | ResponsibilityRecord["subscriptions"][number]["source"]
   >("none");
   const [eventType, setEventType] = useState("");
+  // 新建默认先试运行：员工只读不动手，每次列出本来会做的事，看过没问题再转为正式。
+  const [trial, setTrial] = useState(true);
   const selectedChannel = channels.data?.find(
     (channel) => channel.id === channelId,
   );
@@ -202,6 +204,7 @@ function NewResponsibility() {
           instruction,
           successCriteria,
           subscriptions: source === "none" ? [] : [{ source, eventType }],
+          trial,
         });
       }}
     >
@@ -331,6 +334,20 @@ function NewResponsibility() {
           </label>
         )}
       </div>
+      <label className="flex items-start gap-2 text-[13px]">
+        <input
+          checked={trial}
+          className="mt-[3px]"
+          onChange={(event) => setTrial(event.target.checked)}
+          type="checkbox"
+        />
+        <span>
+          先试运行
+          <span className="block text-muted-foreground">
+            员工只读不动手，每次把本来会做的事列给你看。看着没问题，再在卡片上转为正式。
+          </span>
+        </span>
+      </label>
       {create.error && (
         <p role="alert" className="text-[13px] text-signal-ink">
           {create.error.message}
@@ -362,6 +379,10 @@ function GoalCard({ goal }: { goal: ResponsibilityRecord }) {
       await refresh();
     },
   });
+  const mode = useMutation({
+    mutationFn: (trial: boolean) => updateResponsibility(goal.id, { trial }),
+    onSuccess: refresh,
+  });
   const runs = useQuery({
     ...responsibilityRunsQueryOptions(goal.id),
     enabled: showRuns,
@@ -372,9 +393,14 @@ function GoalCard({ goal }: { goal: ResponsibilityRecord }) {
         <h3 className="min-w-0 font-bold text-[15px] tracking-[-0.01em]">
           {goal.title}
         </h3>
-        <Tag tone={GOAL_STATUS[goal.status]?.tone ?? "muted"}>
-          {statusLabel(goal.status)}
-        </Tag>
+        <span className="flex items-center gap-[6px]">
+          {goal.trial && goal.status !== "completed" ? (
+            <Tag tone="muted">试运行</Tag>
+          ) : null}
+          <Tag tone={GOAL_STATUS[goal.status]?.tone ?? "muted"}>
+            {statusLabel(goal.status)}
+          </Tag>
+        </span>
       </div>
       {editing ? (
         <form
@@ -467,6 +493,21 @@ function GoalCard({ goal }: { goal: ResponsibilityRecord }) {
         >
           编辑
         </Button>
+        {goal.status !== "completed" && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={mode.isPending}
+            onClick={() => mode.mutate(!goal.trial)}
+            title={
+              goal.trial
+                ? "看过试运行列出的事，没问题就转为正式：之后员工会真的去做。"
+                : "改回只读的试运行：员工不动手，只列出本来会做的事。"
+            }
+          >
+            {goal.trial ? "转为正式" : "改回试运行"}
+          </Button>
+        )}
         {goal.status === "active" && (
           <>
             <Button
@@ -476,9 +517,13 @@ function GoalCard({ goal }: { goal: ResponsibilityRecord }) {
                 setShowRuns(true);
                 action.mutate("run");
               }}
-              title="现在就真的运行一次：员工会去做这件事，可能会发消息和执行动作。"
+              title={
+                goal.trial
+                  ? "现在试运行一次：员工只读，不会发消息或执行动作，最后列出本来会做的事。"
+                  : "现在就真的运行一次：员工会去做这件事，可能会发消息和执行动作。"
+              }
             >
-              立即运行（真实运行）
+              {goal.trial ? "立即试运行" : "立即运行（真实运行）"}
             </Button>
             <Button
               variant="outline"
@@ -785,6 +830,10 @@ function describeFilter(config: TriggerConfig) {
     );
   if (config.kind === "github" && config.repository)
     parts.push(`from ${config.repository}`);
+  if (config.kind === "github" && config.allowedSenders?.length)
+    parts.push(`only by ${config.allowedSenders.join(", ")}`);
+  if (config.kind === "github" && config.mention)
+    parts.push(`mentioning @${config.mention.replace(/\[bot\]$/i, "")}`);
   if (config.kind === "email" && config.allowedSenders.length)
     parts.push(`from ${config.allowedSenders.join(", ")} (authenticated)`);
   return parts.join(" ");
@@ -1081,6 +1130,10 @@ function NewTrigger({
   const [fieldEquals, setFieldEquals] = useState("");
   const [repository, setRepository] = useState("");
   const [senders, setSenders] = useState("");
+  // Its own field: an email sender list carried over to GitHub (or back) on a change of kind would
+  // be silently kept and lock the trigger to senders that can never arrive.
+  const [githubSenders, setGithubSenders] = useState("");
+  const [mention, setMention] = useState("");
   const [secret, setSecret] = useState("");
   const [teamId, setTeamId] = useState("");
   const [mode, setMode] = useState<
@@ -1112,6 +1165,8 @@ function NewTrigger({
         kind,
         filter,
         ...(repository.trim() ? { repository: repository.trim() } : {}),
+        allowedSenders: list(githubSenders),
+        ...(mention.trim() ? { mention: mention.trim() } : {}),
       };
     if (kind === "email")
       return { kind, filter, allowedSenders: list(senders) };
@@ -1251,6 +1306,28 @@ function NewTrigger({
                 placeholder="owner/name"
                 value={repository}
                 onChange={(event) => setRepository(event.target.value)}
+              />
+            </label>
+          )}
+          {kind === "github" && (
+            <label className={fieldClass} htmlFor={`${id}-gh-senders`}>
+              谁可以触发（GitHub 账号，留空表示任何人）
+              <Input
+                id={`${id}-gh-senders`}
+                placeholder="octocat, dependabot[bot]"
+                value={githubSenders}
+                onChange={(event) => setGithubSenders(event.target.value)}
+              />
+            </label>
+          )}
+          {kind === "github" && (
+            <label className={fieldClass} htmlFor={`${id}-mention`}>
+              只在 @ 这个账号时触发（可选）
+              <Input
+                id={`${id}-mention`}
+                placeholder="xiongbao-bot"
+                value={mention}
+                onChange={(event) => setMention(event.target.value)}
               />
             </label>
           )}

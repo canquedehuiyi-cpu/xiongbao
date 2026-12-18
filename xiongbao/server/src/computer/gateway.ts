@@ -1470,7 +1470,7 @@ export function createComputerGateway(
         readOnly?: boolean;
         /**
          * The app marks the tool read-only and not destructive, but its owner has not said that the
-         * app's claims count (migration 0010), so it is asked about as a write.
+         * app's claims count (migration 0011), so it is asked about as a write.
          */
         untrustedReadOnly?: boolean;
         description?: string;
@@ -4055,7 +4055,7 @@ export function createComputerGateway(
           );
         /*
          * The app's word about its own tool, and whether its owner lets that word count (migration
-         * 0010). Both are needed to run without asking: a hint is the third party's own claim, and a
+         * 0011). Both are needed to run without asking: a hint is the third party's own claim, and a
          * wrong one would let a write through unasked.
          */
         const declaredReadOnly =

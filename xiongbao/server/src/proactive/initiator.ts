@@ -33,3 +33,27 @@ export function proactiveRunIdOf(initiator: AuditInitiator | undefined) {
     ? initiator.id.slice(PROACTIVE_INITIATOR_PREFIX.length)
     : null;
 }
+
+/** A run of a goal that is on trial (`trial` on the goal): it may only read, and does nothing. */
+export function isTrialInitiator(
+  initiator: AuditInitiator | undefined | null,
+): boolean {
+  return (
+    !!initiator &&
+    initiator.kind === "responsibility" &&
+    "trial" in initiator &&
+    initiator.trial === true
+  );
+}
+
+/**
+ * A run held to reading: a check-in, or a goal on trial. Every door that keeps a check-in from
+ * writing (the tools it is offered, each call, coordination, the computer, a remote Bot's callback)
+ * asks this, so a goal's trial is held by the same rule and not by a second copy of it. What only a
+ * check-in has (its light model, its own run ledger) still asks `isProactiveInitiator`.
+ */
+export function isReadOnlyInitiator(
+  initiator: AuditInitiator | undefined | null,
+): boolean {
+  return isProactiveInitiator(initiator) || isTrialInitiator(initiator);
+}

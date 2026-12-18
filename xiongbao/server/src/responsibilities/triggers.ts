@@ -83,6 +83,21 @@ export const triggerFilterSchema = z
 export type TriggerFilter = z.infer<typeof triggerFilterSchema>;
 
 const slackMode = z.enum(["mention", "phrase", "reaction", "message"]);
+/**
+ * A GitHub login as people type it: `octocat`, `@octocat`, or a bot's `dependabot[bot]`. Stored
+ * without the `@`. GitHub's own rule is up to 39 letters, digits or single hyphens, not starting with
+ * a hyphen; an Enterprise Managed User adds `_shortcode` (`alice_acme`). This is a little looser,
+ * which costs nothing because a login is only compared.
+ */
+const githubLogin = z
+  .string()
+  .trim()
+  .transform((value) => value.replace(/^@/, ""))
+  .pipe(
+    z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}(\[bot\])?$/i, {
+      message: "Use a GitHub login such as octocat or dependabot[bot].",
+    }),
+  );
 export const triggerConfigSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -102,6 +117,20 @@ export const triggerConfigSchema = z.discriminatedUnion("kind", [
         })
         .max(256)
         .optional(),
+      /**
+       * Who may set this trigger off, by GitHub login; a bot by its own login (`dependabot[bot]`).
+       * Empty admits whoever can act on the repository, as before this field existed. The login read
+       * is `sender.login` inside the signed body, so a request cannot choose it.
+       */
+      allowedSenders: z.array(githubLogin).max(50).default([]),
+      /**
+       * Only an event whose own new text mentions this account (`@login`) sets it off: a comment or
+       * review as it is written, or the title and body of an issue, pull request or discussion as it
+       * is opened; an edit counts only when it adds the mention. Events without text of their own
+       * (labels, closes, pushes) never do, and neither does one that account sent itself, so the
+       * Bot's own reply quoting the mention cannot start it again.
+       */
+      mention: githubLogin.optional(),
       filter: triggerFilterSchema.default({ eventTypes: [] }),
     })
     .strict(),
@@ -228,6 +257,134 @@ export function matchesFilter(
       return false;
   }
   return true;
+}
+
+const objectAt = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+const textAt = (value: unknown): string =>
+  typeof value === "string" ? value : "";
+
+/** The actions by which a GitHub event brings words of its own; a deletion or a label brings none. */
+const GITHUB_TEXT_ACTIONS = new Set([
+  "created",
+  "opened",
+  "submitted",
+  "edited",
+]);
+
+/**
+ * The words a GitHub event itself brought, which is where a mention counts, and for an edit the words
+ * as they stood before it. A comment event also carries the issue it is on, whose body may have
+ * mentioned the account long ago; reading that would let every later comment through. An event that
+ * adds no text (labeled, closed, deleted, a push) brought none.
+ */
+function githubEventText(payload: Record<string, unknown>): {
+  now: string;
+  before: string;
+} {
+  const action = textAt(payload.action);
+  if (!GITHUB_TEXT_ACTIONS.has(action)) return { now: "", before: "" };
+  const changes = objectAt(payload.changes);
+  // GitHub names each changed field under `changes` with its old value; an unchanged one is absent.
+  // A field that was empty before comes with `from: null`, which is no text at all.
+  const was = (field: string, current: string) => {
+    if (action !== "edited") return "";
+    const change = objectAt(changes?.[field]);
+    return change ? textAt(change.from) : current;
+  };
+  for (const key of ["comment", "review"]) {
+    const item = objectAt(payload[key]);
+    if (!item) continue;
+    const body = textAt(item.body);
+    return { now: body, before: was("body", body) };
+  }
+  for (const key of ["issue", "pull_request", "discussion"]) {
+    const item = objectAt(payload[key]);
+    if (!item) continue;
+    const title = textAt(item.title);
+    const body = textAt(item.body);
+    return {
+      now: `${title}\n${body}`,
+      before:
+        action === "edited"
+          ? `${was("title", title)}\n${was("body", body)}`
+          : "",
+    };
+  }
+  return { now: "", before: "" };
+}
+
+/** A login without the `[bot]` a GitHub App's own account carries, lower-cased for comparing. */
+const bareLogin = (login: string) =>
+  login.replace(/\[bot\]$/i, "").toLowerCase();
+
+/**
+ * The words the writer wrote themselves: without quoted lines (`> …`, someone else's words being
+ * answered), without code (fenced blocks and inline spans) and without HTML comments (an issue or
+ * pull request template's hidden notes), where GitHub does not treat an `@` as a mention either.
+ * Otherwise a reply quoting "@bot deploy" would start a second deploy, and a template saying
+ * `<!-- cc @bot -->` would start a run for every pull request opened from it.
+ */
+function ownWords(text: string): string {
+  const unquoted: string[] = [];
+  // A quote runs from a `>` line to the next blank line: a line after it without its own `>` is
+  // still inside it (Markdown's lazy continuation).
+  let quoting = false;
+  for (const line of text
+    .replace(/<!--[\s\S]*?(-->|(?![\s\S]))/g, "")
+    .replace(
+      /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))/gm,
+      "",
+    )
+    .split("\n")) {
+    if (/^ {0,3}>/.test(line)) quoting = true;
+    else if (!line.trim()) quoting = false;
+    if (!quoting) unquoted.push(line);
+  }
+  // An inline code span never crosses a blank line, so a lone backtick cannot swallow a paragraph.
+  return unquoted.join("\n").replace(/(`+)(?:(?!\n[ \t]*\n)[\s\S])*?\1/g, "");
+}
+
+function mentions(text: string, login: string): boolean {
+  // A bare login is only letters, digits, hyphens and underscores, so it needs no escaping here.
+  return new RegExp(
+    // Not inside a link (`medium.com/@bot`) and not a team (`@org/bot`, `@bot/team`).
+    `(^|[^A-Za-z0-9_./-])@${bareLogin(login)}(?![A-Za-z0-9_/-])`,
+    "i",
+  ).test(ownWords(text));
+}
+
+/**
+ * Why a signed GitHub delivery may not set this trigger off, or null when it may: the sender is not
+ * on the trigger's list, or the event does not newly mention the account the trigger waits for.
+ * Checked after the signature and the repository lock, so it reads a body GitHub vouched for.
+ *
+ * Takes the stored shape, not the parsed one: rows saved before these fields existed have neither.
+ */
+export function githubSenderRefusal(
+  config: { allowedSenders?: readonly string[]; mention?: string },
+  payload: Record<string, unknown>,
+): string | null {
+  const sender = textAt(objectAt(payload.sender)?.login).toLowerCase();
+  const allowed = config.allowedSenders ?? [];
+  if (
+    allowed.length > 0 &&
+    !allowed.some((login) => login.toLowerCase() === sender)
+  )
+    return "The sender is not on this trigger's allowed list.";
+  if (config.mention) {
+    const name = bareLogin(config.mention);
+    if (sender && bareLogin(sender) === name)
+      return "The mentioned account sent this event itself.";
+    const text = githubEventText(payload);
+    if (!mentions(text.now, name))
+      return `The event does not mention @${name}.`;
+    if (mentions(text.before, name))
+      return `@${name} was already mentioned before this edit.`;
+  }
+  return null;
 }
 
 export const MAX_EVENT_PAYLOAD = 32_768;

@@ -73,6 +73,7 @@ const responsibility: Responsibility = {
   successCriteria: "Lunch choice recorded",
   subscriptions: [],
   recurring: false,
+  trial: false,
   status: "active",
   progress: "",
   lastResult: null,

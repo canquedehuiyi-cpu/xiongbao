@@ -28,6 +28,7 @@ import {
 import { createTriggerIngressRoutes } from "../src/responsibilities/trigger-routes";
 import {
   fitPayload,
+  githubSenderRefusal,
   matchesFilter,
   parseTriggerConfig,
   type ResolvedTrigger,
@@ -178,6 +179,149 @@ describe("matching rule", () => {
     expect(JSON.stringify(fitted).length).toBeLessThanOrEqual(32_768);
     expect(fitted.field0).toBe("y".repeat(1000));
     expect(fitted.truncated).toBe(true);
+  });
+  test("GitHub sender gate: list, mention, self-sent, edits and text-less events", () => {
+    const config = parseTriggerConfig({
+      kind: "github",
+      allowedSenders: [" @Alice ", "renovate[bot]"],
+      mention: "xiongbao-bot[bot]",
+    });
+    if (config.kind !== "github") throw new Error("expected github");
+    expect(config.allowedSenders).toEqual(["Alice", "renovate[bot]"]);
+    expect(() =>
+      parseTriggerConfig({ kind: "github", allowedSenders: ["not a login"] }),
+    ).toThrow();
+    const refusal = (payload: Record<string, unknown>) =>
+      githubSenderRefusal(config, payload);
+    const comment = (login: string, body: string, extra = {}) => ({
+      action: "created",
+      sender: { login },
+      comment: { body },
+      ...extra,
+    });
+    expect(refusal(comment("alice", "@xiongbao-bot go"))).toBeNull();
+    expect(refusal(comment("Renovate[bot]", "(@xiongbao-bot)"))).toBeNull();
+    expect(refusal(comment("bob", "@xiongbao-bot go"))).toContain("allowed");
+    expect(
+      refusal(comment("alice", "email me at a@xiongbao-bot.dev")),
+    ).toContain("does not mention");
+    expect(refusal(comment("alice", "@xiongbao-bots go"))).toContain(
+      "does not mention",
+    );
+    expect(refusal(comment("alice", "@xiongbao-bot_acme go"))).toContain(
+      "does not mention",
+    );
+    // Enterprise Managed Users carry `_shortcode`; a bot's suffix may be written in capitals.
+    const emu = parseTriggerConfig({
+      kind: "github",
+      allowedSenders: ["alice_acme", "Renovate[BOT]"],
+    });
+    if (emu.kind !== "github") throw new Error("expected github");
+    expect(githubSenderRefusal(emu, comment("alice_acme", "hi"))).toBeNull();
+    expect(githubSenderRefusal(emu, comment("renovate[bot]", "hi"))).toBeNull();
+    // Quoted lines and code are someone else's words or an example, not a mention.
+    expect(
+      refusal(
+        comment("alice", "> @xiongbao-bot deploy\n\nwhy was this needed?"),
+      ),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "run `@xiongbao-bot deploy` to ship")),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "```\n@xiongbao-bot deploy\n```\nlike that")),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "```\nexample\n```\n@xiongbao-bot go")),
+    ).toBeNull();
+    expect(
+      refusal(comment("alice", "> earlier point\n\n@xiongbao-bot go")),
+    ).toBeNull();
+    // A line right after a quote, without its own `>`, is still in the quote.
+    expect(
+      refusal(comment("alice", "> as said\n@xiongbao-bot deploy\n\nwhy?")),
+    ).toContain("does not mention");
+    // A lone backtick does not swallow the next paragraph.
+    expect(
+      refusal(comment("alice", "no ` here\n\n@xiongbao-bot go\n\nuse `x`")),
+    ).toBeNull();
+    // "```js" inside a block does not close it.
+    expect(
+      refusal(
+        comment("alice", "```\nexample\n```js\n@xiongbao-bot in code\n```"),
+      ),
+    ).toContain("does not mention");
+    // A link or a team is not a mention of the account.
+    expect(
+      refusal(comment("alice", "see https://medium.com/@xiongbao-bot/post")),
+    ).toContain("does not mention");
+    expect(refusal(comment("alice", "cc @acme/xiongbao-bot"))).toContain(
+      "does not mention",
+    );
+    expect(refusal(comment("alice", "(@xiongbao-bot) thanks"))).toBeNull();
+    expect(
+      refusal({
+        action: "opened",
+        sender: { login: "alice" },
+        pull_request: {
+          title: "Fix login",
+          body: "<!-- Need help? cc @xiongbao-bot -->\nFixes the login page.",
+        },
+      }),
+    ).toContain("does not mention");
+    expect(
+      refusal(comment("alice", "<!-- draft -->@xiongbao-bot go")),
+    ).toBeNull();
+    // A deleted comment brings no words; an edit counts only when it adds the mention.
+    expect(
+      refusal({ ...comment("alice", "@xiongbao-bot"), action: "deleted" }),
+    ).toContain("does not mention");
+    expect(
+      refusal({
+        ...comment("alice", "@xiongbao-bot go, typo fixed"),
+        action: "edited",
+        changes: { body: { from: "@xiongbao-bot go, tpyo" } },
+      }),
+    ).toContain("already mentioned");
+    expect(
+      refusal({
+        ...comment("alice", "now @xiongbao-bot"),
+        action: "edited",
+        changes: { body: { from: "now" } },
+      }),
+    ).toBeNull();
+    // Issues count as they are opened, by title or body; a label adds nothing.
+    const issue = (action: string) => ({
+      action,
+      sender: { login: "alice" },
+      issue: { title: "Crash on start", body: "@xiongbao-bot take a look" },
+    });
+    expect(refusal(issue("opened"))).toBeNull();
+    expect(refusal(issue("labeled"))).toContain("does not mention");
+    expect(
+      refusal({
+        ...issue("edited"),
+        changes: { title: { from: "Crash" } },
+      }),
+    ).toContain("already mentioned");
+    // A body that was empty before comes with `from: null`: adding the mention to it counts.
+    expect(
+      refusal({
+        action: "edited",
+        sender: { login: "alice" },
+        issue: { title: "Crash", body: "@xiongbao-bot take a look" },
+        changes: { body: { from: null } },
+      }),
+    ).toBeNull();
+    // The account itself, with or without its [bot] suffix, never sets it off.
+    const self = parseTriggerConfig({
+      kind: "github",
+      mention: "xiongbao-bot",
+    });
+    if (self.kind !== "github") throw new Error("expected github");
+    expect(
+      githubSenderRefusal(self, comment("xiongbao-bot[bot]", "@xiongbao-bot")),
+    ).toContain("itself");
   });
   test("config validation refuses a phrase listener with no phrases", () => {
     expect(() =>
@@ -455,6 +599,64 @@ describe("provider ingress", () => {
     expect((await send("xiongbao/demo")).status).toBe(200);
     expect((await send("someone/else")).status).toBe(403);
     expect(events.map((event) => event.type)).toEqual(["issues.opened"]);
+  });
+  test("GitHub: a sender outside the list or an event that does not mention the Bot is acknowledged, not queued", async () => {
+    const secret = "gh-secret";
+    const { events, post } = ingress(
+      trigger(
+        parseTriggerConfig({
+          kind: "github",
+          allowedSenders: ["Alice", "dependabot[bot]"],
+          mention: "@xiongbao-bot",
+        }),
+        { secret },
+      ),
+    );
+    let n = 0;
+    const send = async (sender: string, body: string) => {
+      const raw = JSON.stringify({
+        action: "created",
+        sender: { login: sender },
+        issue: { title: "Old issue", body: "@xiongbao-bot long ago" },
+        comment: { body },
+      });
+      const response = await post(raw, {
+        "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`,
+        "x-github-event": "issue_comment",
+        "x-github-delivery": `g-${++n}`,
+      });
+      expect(response.status).toBe(200);
+    };
+    await send("mallory", "@xiongbao-bot please deploy");
+    await send("alice", "looks good to me");
+    await send("alice", "@xiongbao-bot please fix the lint");
+    await send("dependabot[bot]", "cc @XiongBao-Bot");
+    expect(events.map((event) => event.type)).toEqual([
+      "issue_comment.created",
+      "issue_comment.created",
+    ]);
+  });
+  test("GitHub: stored configs from before the sender gate still admit anyone", async () => {
+    const secret = "gh-secret";
+    const { events, post } = ingress(
+      trigger(
+        {
+          kind: "github",
+          filter: { eventTypes: [] },
+        } as unknown as TriggerConfig,
+        {
+          secret,
+        },
+      ),
+    );
+    const raw = JSON.stringify({ action: "opened", sender: { login: "x" } });
+    const response = await post(raw, {
+      "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`,
+      "x-github-event": "issues",
+      "x-github-delivery": "g-legacy",
+    });
+    expect(response.status).toBe(200);
+    expect(events).toHaveLength(1);
   });
   test("a provider trigger with no pasted secret yet refuses with 503", async () => {
     const { post } = ingress(

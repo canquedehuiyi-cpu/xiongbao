@@ -18,7 +18,7 @@ import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import type { AuditInitiator } from "../audit";
 import type { ResponsibilityEngine } from "./engine";
-import { responsibilityTools } from "./tools";
+import { ONLY_THE_PERSON_TURNS_ON, responsibilityTools } from "./tools";
 import { type ResponsibilityStore, responsibilitySources } from "./types";
 
 type McpToolShape = {
@@ -93,6 +93,11 @@ const goalFields = {
     description:
       "True when the person wants it done again and again, such as every morning or each time something happens. Its runs never complete it.",
   },
+  trial: {
+    type: "boolean",
+    description:
+      "On trial, its runs only read and end with what they would have done, so the person can check before it acts. A new goal starts on trial; set false only when the person says to skip the trial or to turn the goal on for real.",
+  },
 } as const;
 const goalId = {
   type: "object",
@@ -122,6 +127,11 @@ export const GOAL_TOOLS: readonly McpToolShape[] = Object.freeze([
       "happens. A goal that repeats, because it is `recurring`, a routine runs it or an event wakes it, is",
       "never completed by one of its runs. Each run reports its result, and only the person ends it.",
       "",
+      "A new goal starts on trial: its runs read but change nothing, and each lists what it would have",
+      "done. Tell the person, and that once the lists look right they can turn it on for real (on its",
+      "card, or by asking you: `update_goal` with `trial` false). Set `trial` false when creating only if",
+      "they ask to skip the trial.",
+      "",
       "Its runs post into this conversation. Leave `channelId` out, or empty, for this conversation, and",
       "pass one only when the person asks for a different conversation you share. It takes no owner and",
       "no Bot: the goal is the person's, and you carry it out.",
@@ -142,7 +152,7 @@ export const GOAL_TOOLS: readonly McpToolShape[] = Object.freeze([
   {
     name: "list_goals",
     description: [
-      "List the person's goals that you carry out: each one's id, title, status, whether it is recurring,",
+      "List the person's goals that you carry out: each one's id, title, status, whether it is recurring or on trial,",
       "progress, last result and conversation. Take the id from here before changing, running, pausing,",
       "resuming or completing one, or adding a trigger to it.",
     ].join("\n"),
@@ -151,7 +161,7 @@ export const GOAL_TOOLS: readonly McpToolShape[] = Object.freeze([
   {
     name: "update_goal",
     description:
-      "Change one of the person's goals that you carry out: its title, instruction, success criteria, event subscriptions or whether it is recurring. Give the id from `list_goals` and, in `patch`, only what changes; an empty field is left as it is.",
+      "Change one of the person's goals that you carry out: its title, instruction, success criteria, event subscriptions, whether it is recurring, or whether it is on trial (`trial` false turns it on for real; do that only when the person asks). Give the id from `list_goals` and, in `patch`, only what changes; an empty field is left as it is.",
     inputSchema: {
       type: "object",
       properties: {
@@ -245,6 +255,25 @@ export async function callGoalTool(
   let input = given(args);
   if (name === "update_goal" && "patch" in input)
     input = { ...input, patch: given(input.patch) };
+  /*
+   * Making a goal work for real, or taking one off trial, is the person's: refused in a turn that
+   * someone else started (a routine, a goal's run, another Bot), which could be steered into it by
+   * what it read. Only a call made inside a turn may do it, and only one that turn's initiator says
+   * is a person's (none named is a person's, as everywhere: `readInitiator`). A call with no turn
+   * around it at all cannot say whose it is, so it is refused too; the person still has the card.
+   */
+  const context = currentApprovalContext();
+  const initiator = context?.initiator;
+  const forReal =
+    name === "create_goal"
+      ? input.trial === false
+      : name === "update_goal" &&
+        (input.patch as { trial?: unknown } | undefined)?.trial === false;
+  if (
+    forReal &&
+    (!context || (initiator !== undefined && initiator.kind !== "person"))
+  )
+    return `Refused. ${ONLY_THE_PERSON_TURNS_ON}`;
   let channelId = "";
   if (name === "create_goal") {
     const { channelId: wanted, ...rest } = input;
@@ -268,7 +297,6 @@ export async function callGoalTool(
    * A routine's firing that runs a goal is that goal's routine. One made before routines recorded
    * their goal, or made without `goalId`, is linked here the first time it runs one.
    */
-  const initiator = currentApprovalContext()?.initiator;
   if (
     name === "run_goal" &&
     !answer.startsWith("Refused.") &&
@@ -278,5 +306,12 @@ export async function callGoalTool(
   )
     await deps.linkRoutine?.(ownerUserId, agentId, initiator.id, input.id);
   if (name !== "create_goal" || answer.startsWith("Refused.")) return answer;
-  return `That goal is set. It runs when asked, or when an event wakes it; it has no schedule of its own.\n${answer}`;
+  const trial = (() => {
+    try {
+      return (JSON.parse(answer) as { trial?: unknown }).trial === true;
+    } catch {
+      return false;
+    }
+  })();
+  return `That goal is set. It runs when asked, or when an event wakes it; it has no schedule of its own.${trial ? " It starts on trial: its runs only read and list what they would have done, until the person turns it on for real." : ""}\n${answer}`;
 }

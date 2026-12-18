@@ -42,7 +42,7 @@ export type DeviceRecord = {
   roots: DeviceRoot[];
   /**
    * The local apps (MCP) the machine offers: a reference and a name, no command or path, and whether
-   * the owner trusts the app's own "read-only" claims (`trustReadOnly`, migration 0010).
+   * the owner trusts the app's own "read-only" claims (`trustReadOnly`, migration 0011).
    */
   apps: TrustedDeviceApp[];
 };
@@ -210,7 +210,7 @@ export type DeviceStore = {
   ) => Promise<void>;
   // --- end app discovery ---
   /**
-   * Trust, or stop trusting, one local app's own "read-only" claims (migration 0010). The device is
+   * Trust, or stop trusting, one local app's own "read-only" claims (migration 0011). The device is
    * named by its row id and must be the tenant's; the app by its reference and must be one the
    * machine reports now. Returns the app as it now stands.
    */

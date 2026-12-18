@@ -151,6 +151,7 @@ async function runNow() {
     title: "Watch XiongBao releases",
     instruction: "Check the releases page.",
     successCriteria: "Each new release is reported.",
+    trial: false,
   });
   const { runIds: [runId] = [] } = await engine.ingest({
     ownerUserId: ownerId,
