@@ -208,6 +208,17 @@ describe("matching rule", () => {
     expect(refusal(comment("alice", "@xiongbao-bots go"))).toContain(
       "does not mention",
     );
+    expect(refusal(comment("alice", "@xiongbao-bot_acme go"))).toContain(
+      "does not mention",
+    );
+    // Enterprise Managed Users carry `_shortcode`; a bot's suffix may be written in capitals.
+    const emu = parseTriggerConfig({
+      kind: "github",
+      allowedSenders: ["alice_acme", "Renovate[BOT]"],
+    });
+    if (emu.kind !== "github") throw new Error("expected github");
+    expect(githubSenderRefusal(emu, comment("alice_acme", "hi"))).toBeNull();
+    expect(githubSenderRefusal(emu, comment("renovate[bot]", "hi"))).toBeNull();
     // Quoted lines and code are someone else's words or an example, not a mention.
     expect(
       refusal(

@@ -86,14 +86,15 @@ const slackMode = z.enum(["mention", "phrase", "reaction", "message"]);
 /**
  * A GitHub login as people type it: `octocat`, `@octocat`, or a bot's `dependabot[bot]`. Stored
  * without the `@`. GitHub's own rule is up to 39 letters, digits or single hyphens, not starting with
- * a hyphen; this is a little looser about hyphens, which costs nothing because it is only compared.
+ * a hyphen; an Enterprise Managed User adds `_shortcode` (`alice_acme`). This is a little looser,
+ * which costs nothing because a login is only compared.
  */
 const githubLogin = z
   .string()
   .trim()
   .transform((value) => value.replace(/^@/, ""))
   .pipe(
-    z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/, {
+    z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}(\[bot\])?$/i, {
       message: "Use a GitHub login such as octocat or dependabot[bot].",
     }),
   );
@@ -337,9 +338,9 @@ function ownWords(text: string): string {
 }
 
 function mentions(text: string, login: string): boolean {
-  // A bare login is only letters, digits and hyphens, so it needs no escaping inside the pattern.
+  // A bare login is only letters, digits, hyphens and underscores, so it needs no escaping here.
   return new RegExp(
-    `(^|[^A-Za-z0-9-])@${bareLogin(login)}(?![A-Za-z0-9-])`,
+    `(^|[^A-Za-z0-9_-])@${bareLogin(login)}(?![A-Za-z0-9_-])`,
     "i",
   ).test(ownWords(text));
 }

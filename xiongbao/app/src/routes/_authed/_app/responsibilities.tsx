@@ -1085,6 +1085,9 @@ function NewTrigger({
   const [fieldEquals, setFieldEquals] = useState("");
   const [repository, setRepository] = useState("");
   const [senders, setSenders] = useState("");
+  // Its own field: an email sender list carried over to GitHub (or back) on a change of kind would
+  // be silently kept and lock the trigger to senders that can never arrive.
+  const [githubSenders, setGithubSenders] = useState("");
   const [mention, setMention] = useState("");
   const [secret, setSecret] = useState("");
   const [teamId, setTeamId] = useState("");
@@ -1117,7 +1120,7 @@ function NewTrigger({
         kind,
         filter,
         ...(repository.trim() ? { repository: repository.trim() } : {}),
-        allowedSenders: list(senders),
+        allowedSenders: list(githubSenders),
         ...(mention.trim() ? { mention: mention.trim() } : {}),
       };
     if (kind === "email")
@@ -1267,8 +1270,8 @@ function NewTrigger({
               <Input
                 id={`${id}-gh-senders`}
                 placeholder="octocat, dependabot[bot]"
-                value={senders}
-                onChange={(event) => setSenders(event.target.value)}
+                value={githubSenders}
+                onChange={(event) => setGithubSenders(event.target.value)}
               />
             </label>
           )}
