@@ -82,6 +82,8 @@ export const DEFERRED_TOOLS: Readonly<Record<string, string>> = {
   report_refusal: "refuse refusal decline declined record",
   update_heartbeat_checklist: "heartbeat checklist wake periodic check",
   read_attachment: "attachment file earlier message summary ref read again",
+  search_conversation:
+    "search earlier conversation history message original words summary compacted find quote",
   save_learned_skill: "skill learn save lesson reuse",
   refine_skill: "skill learn refine improve lesson",
 };

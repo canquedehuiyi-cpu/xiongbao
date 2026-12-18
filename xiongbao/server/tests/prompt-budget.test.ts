@@ -156,6 +156,8 @@ function grantedForBoardTurn(): GrantedTool[] {
     "update_heartbeat_checklist",
     // 按引用读回早先的附件，也排在检索后面。
     "read_attachment",
+    // 在早前对话的原消息里找原话，也排在检索后面。
+    "search_conversation",
   ].filter((name) => !have.has(name));
   return [...real, ...others.map(stub)];
 }

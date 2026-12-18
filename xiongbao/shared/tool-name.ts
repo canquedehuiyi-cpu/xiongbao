@@ -849,6 +849,10 @@ const OWN_TOOLS: Record<string, OwnTool> = {
     running: "正在读取早先的附件",
     done: "读取了早先的附件",
   },
+  search_conversation: {
+    running: "正在查找早前对话的原话",
+    done: "查找了早前对话的原话",
+  },
   [OFFER_CHECK_IN_TOOL]: {
     running: "正在提议主动巡检",
     done: "提议了主动巡检",
