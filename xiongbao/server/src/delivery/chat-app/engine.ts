@@ -81,6 +81,8 @@ export type NormalizedChatMessage = {
   isPrivateChat: boolean;
   isText: boolean;
   text: string | null;
+  /** 平台给的发送时间（毫秒）。连发合并按它排先后；平台没给就不写。 */
+  sentAt?: number | null;
 };
 
 export type NormalizedCardAction = {
@@ -452,6 +454,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
     messageId: string;
     text: string;
     signal: AbortSignal;
+    sentAt?: number | null;
   }) {
     const agent = await deps.bots.get(input.actor, input.agentId);
     if (!agent) {
@@ -502,8 +505,15 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
       externalId: input.messageId,
       text: input.text,
       signal: input.signal,
+      sentAt: input.sentAt,
     });
-    if (result.kind === "duplicate" || result.kind === "unbound") return;
+    // 并进了前一条的那一轮（连发合并）：那一轮一起回答，这条不再回。
+    if (
+      result.kind === "duplicate" ||
+      result.kind === "unbound" ||
+      result.kind === "merged"
+    )
+      return;
     // 对话已经跑完（这条消息已处理过）：回发失败不外抛，免得释放 claim、叫人再发一次把同一件事重做一遍。
     await deliverAfterTurn({
       channel: deps.platform,
@@ -708,6 +718,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
             messageId: parsed.messageId,
             text: body,
             signal,
+            sentAt: parsed.sentAt,
           });
           return { handled: true };
         }
@@ -724,6 +735,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
               messageId: parsed.messageId,
               text,
               signal,
+              sentAt: parsed.sentAt,
             });
             return { handled: true };
           }

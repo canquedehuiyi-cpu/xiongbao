@@ -243,6 +243,7 @@ describe("通知投递", () => {
       },
       outboxByKey: async () => null,
       latestInbox: async () => null,
+      closeWaitingInbox: async () => {},
     };
     const deliveries = createDeliveryRouter({
       store: store as never,

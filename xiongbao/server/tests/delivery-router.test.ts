@@ -101,6 +101,7 @@ function fixture(
      * asks — but the key set is checked, which is how this was found.
      */
     latestInbox: async () => null,
+    closeWaitingInbox: async () => {},
     setInbox: async (_id: string, state: string, error?: string | null) => {
       statuses.push({ state, error });
     },

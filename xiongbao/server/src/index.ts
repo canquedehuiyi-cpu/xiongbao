@@ -313,6 +313,7 @@ import {
 } from "./db/schema";
 import { createCardActionSigner } from "./delivery/cards";
 import type { ChatCardBuilder } from "./delivery/chat-app/engine";
+import { IM_COALESCE } from "./delivery/coalesce";
 import {
   createDingTalkClient,
   parseDingTalkSecretPayload,
@@ -4950,6 +4951,8 @@ await startupLifecycle.run(async (startup) => {
   const deliveryRouter = createDeliveryRouter({
     store: deliveryStore,
     quietUntil,
+    // 飞书、钉钉、企业微信里同一会话连发的几条消息合成一轮（delivery/coalesce.ts）。
+    coalesce: IM_COALESCE,
     queue: createWorkQueue(database),
     owner: workOwner("delivery"),
     providers: deliveryProviders,

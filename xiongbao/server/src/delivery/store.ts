@@ -517,6 +517,25 @@ export function createDeliveryStore(database: Database) {
         .set({ state, error })
         .where(eq(deliveryInbox.id, id));
     },
+    /**
+     * 这个绑定上停着等人处理（`accepted`）的入站行一起置终态：回复交出去了，或者交不出去。连发合并的一轮带着
+     * 好几行，一条语句一起改；正在跑的行（`running`）不碰。
+     */
+    async closeWaitingInbox(
+      bindingId: string,
+      state: DeliveryState,
+      error: string | null = null,
+    ) {
+      await database
+        .update(deliveryInbox)
+        .set({ state, error })
+        .where(
+          and(
+            eq(deliveryInbox.bindingId, bindingId),
+            eq(deliveryInbox.state, "accepted"),
+          ),
+        );
+    },
     async outbox(id: string) {
       return (
         (
