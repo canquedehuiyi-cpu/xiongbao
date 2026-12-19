@@ -378,6 +378,15 @@ export type ResponsibilityStore = {
    * False when it is no longer running.
    */
   requeueRun(runId: string): Promise<boolean>;
+  /**
+   * Pause an active goal whose runs since it was last changed have failed `limit` times, so a goal
+   * whose model or integration is broken stops spending on every event. The failures counted, and
+   * whether this call paused it. See `FAILURE_LIMIT` in engine.ts.
+   */
+  pauseAfterFailures(
+    responsibilityId: string,
+    limit: number,
+  ): Promise<{ failures: number; paused: boolean }>;
   resumeWaiting(
     ownerUserId: string,
     runId: string,

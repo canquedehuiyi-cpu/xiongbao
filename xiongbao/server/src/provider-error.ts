@@ -1,7 +1,8 @@
 import { type BaseEvent, EventType } from "@ag-ui/client";
+import { droppedConnection } from "@xiongbao/toolkit/network-error";
 import { catchError, type Observable, of, throwError } from "rxjs";
 import { BILLING } from "./model-billing";
-import { runErrorCode } from "./wire-codes";
+import { isRunErrorCode, runErrorCode } from "./wire-codes";
 
 /**
  * A provider's refusal, turned into something a person can read.
@@ -147,4 +148,34 @@ export function providerFailureAsRunError(
       return of(runError(failure));
     }),
   );
+}
+
+/** The status {@link runError} writes into its sentence, read back by {@link worthTryingAgain}. */
+const STATUS_IN_SENTENCE = /（HTTP (\d{3})）/;
+
+/**
+ * Whether a failed turn failed for a reason that passes: a connection that dropped or never opened,
+ * or a provider that said it timed out (408), was rate-limited (429) or broke (5xx). Not a refusal
+ * for want of credit, whatever its status (some providers say that with a 429), and not any other
+ * refusal: those stay wrong until a person changes something.
+ *
+ * Read from the failure as a turn reports it: the `RUN_ERROR` this file emits, which the turn
+ * runner raises with the code it carried, or the network error itself.
+ */
+export function worthTryingAgain(error: unknown): boolean {
+  const code =
+    error instanceof Error
+      ? (error as Error & { code?: unknown }).code
+      : undefined;
+  /*
+   * A failure that carries a run's error code is decided by that code alone. Its sentence quotes
+   * the provider, whose own words ("Image fetch failed: …") must not read as a dropped connection.
+   */
+  if (typeof code !== "string" || !code.startsWith(runErrorCode("")))
+    return droppedConnection(error);
+  if (!(error instanceof Error)) return false;
+  if (!isRunErrorCode(code, "PROVIDER_REQUEST_REFUSED")) return false;
+  if (error.message.startsWith(BILLING_REFUSAL)) return false;
+  const status = Number(STATUS_IN_SENTENCE.exec(error.message)?.[1]);
+  return status === 408 || status === 429 || (status >= 500 && status < 600);
 }

@@ -8,6 +8,7 @@ import {
   responsibilityRuns,
 } from "../src/db/schema/responsibilities";
 import { workItems } from "../src/db/schema/work";
+import { NEVER_STARTED } from "../src/responsibilities/engine";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import {
   ResponsibilityNotFoundError,
@@ -440,4 +441,65 @@ test("an ingress's subject read off the whole delivery folds a payload too large
         subject: "not a subject",
       }),
     ).rejects.toBeInstanceOf(ResponsibilityRefusedError);
+  }));
+
+test("an event never folds into a run waiting to be tried again after its model failed", () =>
+  asOwner(async () => {
+    await onlyGoal();
+    const [runId] = (await issueEvent(14)).runIds;
+    if (!runId) throw new Error("Expected a queued run.");
+    await database
+      .update(workItems)
+      .set({ payload: { runId, failedRetries: 1 } })
+      .where(
+        and(eq(workItems.kind, "responsibility.run"), eq(workItems.key, runId)),
+      );
+    const [later] = (await issueEvent(14)).runIds;
+    expect(later).not.toBe(runId);
+    expect((await runRow(runId))?.mergedEventIds).toEqual([]);
+  }));
+
+test("a goal whose runs fail ten times since it last changed is paused, and a resume counts afresh", () =>
+  asOwner(async () => {
+    const value = await onlyGoal();
+    const fail = async (times: number) => {
+      for (let index = 0; index < times; index += 1) {
+        const [runId] = (await event(value.id)).runIds;
+        if (!runId) throw new Error("Expected a queued run.");
+        await store.beginRun(runId);
+        await store.settleRun(runId, { status: "failed", error: "broken" });
+      }
+    };
+    await fail(9);
+    // A run that never started because its conversation stayed busy spent nothing, and is not counted.
+    const [busy] = (await event(value.id)).runIds;
+    if (!busy) throw new Error("Expected a queued run.");
+    await store.beginRun(busy);
+    await store.settleRun(busy, {
+      status: "failed",
+      error: `${NEVER_STARTED} for about 9 minutes, so the run never started.`,
+    });
+    expect(await store.pauseAfterFailures(value.id, 10)).toEqual({
+      failures: 9,
+      paused: false,
+    });
+    await fail(1);
+    expect(await store.pauseAfterFailures(value.id, 10)).toEqual({
+      failures: 10,
+      paused: true,
+    });
+    expect((await store.get(ownerId, value.id)).status).toBe("paused");
+    // Paused already: nothing more to do.
+    expect(await store.pauseAfterFailures(value.id, 10)).toMatchObject({
+      paused: false,
+    });
+
+    // The person turns it back on, and it starts counting again.
+    await store.transition(ownerId, value.id, "active");
+    await fail(1);
+    expect(await store.pauseAfterFailures(value.id, 10)).toEqual({
+      failures: 1,
+      paused: false,
+    });
+    expect((await store.get(ownerId, value.id)).status).toBe("active");
   }));

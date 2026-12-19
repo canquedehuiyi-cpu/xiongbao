@@ -10,7 +10,7 @@ import {
   responsibilityTriggers,
 } from "../db/schema/responsibilities";
 import { workItems } from "../db/schema/work";
-import { RESPONSIBILITY_RUN_KIND } from "./engine";
+import { NEVER_STARTED, RESPONSIBILITY_RUN_KIND } from "./engine";
 import {
   eventSubject,
   type GoalRepeats,
@@ -131,6 +131,11 @@ export function createResponsibilityStore(
    * reads its events or not at all. One resumed after an answer (`continuation`) carries on a turn
    * already under way, so it never takes events.
    *
+   * NOT A RUN WAITING TO BE TRIED AGAIN. One whose model failed waits up to an hour between tries
+   * and may fail for good when they are spent; an event folded into it would wait as long and be
+   * lost with it, and would change the message the run already sent once. Such a run has started
+   * before, so it takes no events: a new one gets a run of its own.
+   *
    * THE NEWEST SUCH RUN. When the oldest is full by payload, a later event opened another; the
    * events after that belong in the newer one, not each in a run of its own.
    *
@@ -165,6 +170,8 @@ export function createResponsibilityStore(
           isNull(responsibilityRuns.continuation),
           eq(responsibilityEvents.subject, subject),
           sql`jsonb_array_length(${responsibilityRuns.mergedEventIds}) < ${MAX_FOLDED_EVENTS}`,
+          // Not one waiting to be tried again after its model failed (`FAILED_RETRY`): see above.
+          sql`not exists (select 1 from ${workItems} where ${workItems.kind} = ${RESPONSIBILITY_RUN_KIND} and ${workItems.key} = ${responsibilityRuns.id} and ${workItems.payload} ? 'failedRetries')`,
         ),
       )
       .orderBy(desc(responsibilityRuns.createdAt))
@@ -660,6 +667,47 @@ export function createResponsibilityStore(
         )
         .returning({ id: responsibilityRuns.id });
       return Boolean(requeued);
+    },
+    async pauseAfterFailures(responsibilityId, limit) {
+      return database.transaction(async (transaction) => {
+        const [goal] = await transaction
+          .select({
+            status: responsibilities.status,
+            updatedAt: responsibilities.updatedAt,
+          })
+          .from(responsibilities)
+          .where(eq(responsibilities.id, responsibilityId))
+          .for("update");
+        if (!goal) return { failures: 0, paused: false };
+        /*
+         * SINCE THE GOAL LAST CHANGED. A run that succeeds, a resume, and an edit each touch
+         * `updated_at`, so a goal the person turned back on, or changed, starts counting afresh. So
+         * does a run that records progress before it fails: it got something done, and a goal that
+         * keeps getting things done is not the broken one this rule is for.
+         * A skipped run (a paused Bot, the month's quota) neither counts nor breaks the count, and
+         * nor does one that failed without starting because its conversation stayed busy: those
+         * spent nothing, and a person chatting a lot is no reason to pause their goal.
+         */
+        const [counted] = await transaction
+          .select({ failures: sql<number>`count(*)::int` })
+          .from(responsibilityRuns)
+          .where(
+            and(
+              eq(responsibilityRuns.responsibilityId, responsibilityId),
+              eq(responsibilityRuns.status, "failed"),
+              sql`${responsibilityRuns.createdAt} > ${goal.updatedAt}`,
+              sql`coalesce(${responsibilityRuns.error}, '') not like ${`${NEVER_STARTED}%`}`,
+            ),
+          );
+        const failures = counted?.failures ?? 0;
+        if (goal.status !== "active" || failures < limit)
+          return { failures, paused: false };
+        await transaction
+          .update(responsibilities)
+          .set({ status: "paused", updatedAt: new Date() })
+          .where(eq(responsibilities.id, responsibilityId));
+        return { failures, paused: true };
+      });
     },
     async resumeWaiting(ownerUserId, runId, response) {
       if (JSON.stringify(response)?.length > 32_768)
