@@ -161,6 +161,57 @@ describe("in a conversation", () => {
     }
   });
 
+  test("a goal's run, or a Bot it handed work to, starts no goal's run", async () => {
+    const { store, engine, ingested } = fixture();
+    useGoalTools({ store, engine, conversationFor: async () => "channel" });
+    try {
+      const asIf = (initiator: AuditInitiator) =>
+        withApprovalContext(
+          {
+            runId: "r",
+            threadId: "t",
+            toolCallId: "c",
+            toolName: "run_goal",
+            args: {},
+            messages: [],
+            state: {},
+            context: [],
+            forwardedProps: {},
+            initiator,
+          },
+          () =>
+            callGoalTool(
+              { ownerUserId: "person", agentId: "bot" },
+              "run_goal",
+              { id: "goal-1" },
+            ),
+        );
+      for (const fromAGoal of [
+        { kind: "responsibility", id: "goal-2" },
+        {
+          kind: "handoff",
+          id: "other-bot",
+          origin: { kind: "responsibility", id: "goal-2" },
+        },
+      ] satisfies AuditInitiator[])
+        expect(await asIf(fromAGoal)).toStartWith(
+          "Refused. A goal's run can't start a goal's run",
+        );
+      expect(ingested).toEqual([]);
+      // A hop a person started still may.
+      expect(
+        await asIf({
+          kind: "handoff",
+          id: "other-bot",
+          origin: { kind: "person" },
+        }),
+      ).not.toStartWith("Refused.");
+      expect(ingested).toHaveLength(1);
+    } finally {
+      useGoalTools(null);
+    }
+  });
+
   test("a routine's firing still runs an active goal", async () => {
     const { store, engine, ingested } = fixture();
     useGoalTools({ store, engine, conversationFor: async () => "channel" });

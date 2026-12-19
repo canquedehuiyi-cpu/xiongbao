@@ -19,6 +19,7 @@ import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import type { AuditInitiator } from "../audit";
 import type { ResponsibilityEngine } from "./engine";
 import {
+  A_RUN_STARTS_NO_RUN,
   ONLY_THE_PERSON_RESUMES,
   ONLY_THE_PERSON_TURNS_ON,
   responsibilityTools,
@@ -284,6 +285,18 @@ export async function callGoalTool(
    */
   if (name === "resume_goal" && notThePersons)
     return `Refused. ${ONLY_THE_PERSON_RESUMES}`;
+  /*
+   * A goal's run starts no goal's run here either. Its own turn is not offered these copies
+   * (`withoutGoalCopiesInGoalRun`), but a Bot it handed work to is, and that Bot's goal could hand
+   * back: goal A's run asks Bot B, B runs its goal, that run asks A, A runs goal A. The hop carries
+   * the goal as its origin (`handoffInitiator`), so it is refused by that.
+   */
+  const fromAGoal =
+    initiator?.kind === "responsibility" ||
+    (initiator?.kind === "handoff" &&
+      initiator.origin?.kind === "responsibility");
+  if (name === "run_goal" && fromAGoal)
+    return `Refused. ${A_RUN_STARTS_NO_RUN}`;
   let channelId = "";
   if (name === "create_goal") {
     const { channelId: wanted, ...rest } = input;
