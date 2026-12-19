@@ -18,7 +18,12 @@ import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import type { AuditInitiator } from "../audit";
 import type { ResponsibilityEngine } from "./engine";
-import { ONLY_THE_PERSON_TURNS_ON, responsibilityTools } from "./tools";
+import {
+  A_RUN_STARTS_NO_RUN,
+  ONLY_THE_PERSON_RESUMES,
+  ONLY_THE_PERSON_TURNS_ON,
+  responsibilityTools,
+} from "./tools";
 import { type ResponsibilityStore, responsibilitySources } from "./types";
 
 type McpToolShape = {
@@ -185,7 +190,8 @@ export const GOAL_TOOLS: readonly McpToolShape[] = Object.freeze([
   },
   {
     name: "resume_goal",
-    description: "Resume one of the person's paused goals.",
+    description:
+      "Resume one of the person's paused goals, when the person asks you to. A turn the person did not start (a routine, a follow-up, another Bot) can't resume one.",
     inputSchema: goalId,
   },
   {
@@ -264,16 +270,33 @@ export async function callGoalTool(
    */
   const context = currentApprovalContext();
   const initiator = context?.initiator;
+  const notThePersons =
+    !context || (initiator !== undefined && initiator.kind !== "person");
   const forReal =
     name === "create_goal"
       ? input.trial === false
       : name === "update_goal" &&
         (input.patch as { trial?: unknown } | undefined)?.trial === false;
-  if (
-    forReal &&
-    (!context || (initiator !== undefined && initiator.kind !== "person"))
-  )
-    return `Refused. ${ONLY_THE_PERSON_TURNS_ON}`;
+  if (forReal && notThePersons) return `Refused. ${ONLY_THE_PERSON_TURNS_ON}`;
+  /*
+   * Resuming a paused goal is the person's on the same terms: pausing is how they stop it running,
+   * and a routine's firing, a follow-up or another Bot could otherwise start it again on words the
+   * person never wrote. Pausing stays open to every turn; it only ever stops something.
+   */
+  if (name === "resume_goal" && notThePersons)
+    return `Refused. ${ONLY_THE_PERSON_RESUMES}`;
+  /*
+   * A goal's run starts no goal's run here either. Its own turn is not offered these copies
+   * (`withoutGoalCopiesInGoalRun`), but a Bot it handed work to is, and that Bot's goal could hand
+   * back: goal A's run asks Bot B, B runs its goal, that run asks A, A runs goal A. The hop carries
+   * the goal as its origin (`handoffInitiator`), so it is refused by that.
+   */
+  const fromAGoal =
+    initiator?.kind === "responsibility" ||
+    (initiator?.kind === "handoff" &&
+      initiator.origin?.kind === "responsibility");
+  if (name === "run_goal" && fromAGoal)
+    return `Refused. ${A_RUN_STARTS_NO_RUN}`;
   let channelId = "";
   if (name === "create_goal") {
     const { channelId: wanted, ...rest } = input;

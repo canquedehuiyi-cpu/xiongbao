@@ -472,6 +472,7 @@ tests/github-oauth-signup.test.ts
 tests/goal-conversation.integration.test.ts
 tests/goal-run-busy-conversation.integration.test.ts
 tests/goal-run-recurring.integration.test.ts
+tests/goal-run-restart.test.ts
 tests/goal-run-tools.integration.test.ts
 tests/goal-words.integration.test.ts
 tests/google-drive-rest.test.ts

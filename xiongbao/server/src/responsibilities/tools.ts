@@ -32,6 +32,28 @@ import {
 export const ONLY_THE_PERSON_TURNS_ON =
   "Only the person turns a goal on for real, in a conversation with you or on its card. Leave it on trial and tell them it is ready to check.";
 
+/**
+ * Why a goal's own run may not start a goal's run, its own or another's. Ends in what to do instead.
+ *
+ * A RUN STARTING A RUN IS A LOOP NOBODY ASKED FOR. Each run of a goal was handed `run_goal`, and
+ * nothing counted how deep a chain of runs went: a run could queue its own goal again, every run
+ * after it the same, or two goals could queue each other, until the month's task quota ran out. The
+ * event a run reads is somebody else's words, so it could be steered into that. A follow-up
+ * (`agents/wake-up.ts`) and a hop to another Bot (`agents/handoff.ts`) are capped; this was not.
+ * Learned from agent-autoloop, whose agents' own events carry a hop count no agent can reset.
+ */
+export const A_RUN_STARTS_NO_RUN =
+  "A goal's run can't start a goal's run, its own or another's: that is how a goal would keep itself running with nobody asking. To look again later, schedule a follow-up. To have another goal run now, tell the person.";
+
+/**
+ * Why only the person resumes a paused goal. Ends in what to do instead.
+ *
+ * PAUSED MEANS IT SPENDS AND DOES NOTHING UNTIL THE PERSON SAYS SO. A goal's run, a routine's
+ * firing or another Bot could resume it, and each of those reads words the person did not write.
+ */
+export const ONLY_THE_PERSON_RESUMES =
+  "Only the person resumes a paused goal, in a conversation with you or on its card: pausing it is how they stop it running. Tell them why it should run again.";
+
 export function responsibilityTools(options: {
   store: ResponsibilityStore;
   engine: Pick<ResponsibilityEngine, "ingest">;
@@ -181,6 +203,8 @@ export function responsibilityTools(options: {
       "Queue one of this Bot's active goals to be worked on without the person's browser open.",
       identity,
       async ({ id }) => {
+        if (inGoalRun)
+          throw new ResponsibilityRefusedError(A_RUN_STARTS_NO_RUN);
         const goal = await owned(id);
         /*
          * A goal that is not active never runs, so asking says so. Before, it answered with no run at
@@ -192,7 +216,7 @@ export function responsibilityTools(options: {
           );
         if (goal.status === "paused")
           throw new ResponsibilityRefusedError(
-            `"${goal.title}" is paused, so it didn't run. Resume it first, if the person wants it to run.`,
+            `"${goal.title}" is paused, so it didn't run. Only the person resumes a paused goal: ask them whether it should run again.`,
           );
         return engine.ingest({
           ownerUserId,
@@ -207,7 +231,11 @@ export function responsibilityTools(options: {
   ];
   for (const [action, status, description] of [
     ["pause", "paused", "Pause one of this Bot's goals."],
-    ["resume", "active", "Resume one of this Bot's paused goals."],
+    [
+      "resume",
+      "active",
+      "Resume one of this Bot's paused goals, when the person asks. A goal's own run can't resume one.",
+    ],
     [
       "complete",
       "completed",
@@ -216,6 +244,9 @@ export function responsibilityTools(options: {
   ] as const) {
     tools.push(
       tool(`${action}_goal`, description, identity, async ({ id }) => {
+        // Pausing stops a goal, which any run may do; starting it again is the person's.
+        if (action === "resume" && inGoalRun)
+          throw new ResponsibilityRefusedError(ONLY_THE_PERSON_RESUMES);
         await owned(id);
         const repeats = action === "complete" ? await repeatsInRun(id) : null;
         if (repeats) throw new ResponsibilityRefusedError(repeats);
