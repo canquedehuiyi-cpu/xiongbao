@@ -94,6 +94,8 @@ export const responsibilityEvents = pgTable(
     externalId: text("external_id").notNull(),
     type: text("type").notNull(),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    /** What it is about (`eventSubject`), for folding a burst into one run; null is never folded. */
+    subject: text("subject"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -118,6 +120,11 @@ export const responsibilityRuns = pgTable(
     eventId: text("event_id")
       .notNull()
       .references(() => responsibilityEvents.id, { onDelete: "cascade" }),
+    /** Events about the same subject folded into this run while it was queued, oldest first. */
+    mergedEventIds: jsonb("merged_event_ids")
+      .$type<string[]>()
+      .notNull()
+      .default([]),
     status: responsibilityRunStatus("status").notNull().default("queued"),
     replyText: text("reply_text"),
     error: text("error"),

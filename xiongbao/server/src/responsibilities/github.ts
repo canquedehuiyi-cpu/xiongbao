@@ -8,7 +8,11 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { fitPayload } from "./triggers";
-import type { ResponsibilityEvent, ResponsibilityEventResult } from "./types";
+import {
+  type ResponsibilityEvent,
+  type ResponsibilityEventResult,
+  subjectOf,
+} from "./types";
 
 /**
  * GitHub sends whole objects: a `pull_request` delivery repeats the repository under `head` and
@@ -139,6 +143,7 @@ export function createGithubResponsibilityRoutes(options: {
           : eventType,
         // Fitted last: anything that reads the payload's fields, as a trigger filter does, reads them above.
         payload: fitPayload(payload.data),
+        ...subjectOf("github", payload.data),
       }),
     );
     return context.json(result, 202);

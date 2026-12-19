@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { refuseExternalEmployeeWork } from "../agents/acp/external";
 import type { Database } from "../db/client";
 import { routines } from "../db/schema/coworker";
@@ -12,6 +12,7 @@ import {
 import { workItems } from "../db/schema/work";
 import { RESPONSIBILITY_RUN_KIND } from "./engine";
 import {
+  eventSubject,
   type GoalRepeats,
   parseResponsibilityEvent,
   parseResponsibilityInput,
@@ -25,6 +26,18 @@ import {
 } from "./types";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+/**
+ * How many events one run carries: its own and at most this many folded in after it, the same cap
+ * the `merged_event_ids` column checks (migration 0013). Past it a new run starts.
+ */
+export const MAX_FOLDED_EVENTS = 9;
+/**
+ * How much event payload one run carries in all, in JSON characters. An event fits in 32 KiB
+ * (`MAX_EVENT_PAYLOAD`); ten of them would be a turn of mostly event, so a run stops taking more at
+ * twice that.
+ */
+export const MAX_FOLDED_PAYLOAD = 65_536;
 type Connection = Database | Transaction;
 export type ResponsibilityTargetResolver = (
   ownerUserId: string,
@@ -108,6 +121,87 @@ export function createResponsibilityStore(
       )
       .limit(1);
     return trigger ? "event" : null;
+  }
+  /**
+   * Folds this event into a run of this goal that is about the same subject and has not started:
+   * queued, never answered, with room for one more event. The run's id, or null to make a new run.
+   *
+   * Called with the goal's row locked (`ingestEvent` takes it `for update`), and `beginRun` takes the
+   * same lock before it moves a run off `queued`, so an event is folded into a run before that run
+   * reads its events or not at all. One resumed after an answer (`continuation`) carries on a turn
+   * already under way, so it never takes events.
+   *
+   * THE NEWEST SUCH RUN. When the oldest is full by payload, a later event opened another; the
+   * events after that belong in the newer one, not each in a run of its own.
+   *
+   * A RUN WAITING FOR ITS CONVERSATION TAKES EVENTS, AND ITS WAIT STARTS AGAIN. A run put back
+   * because another run had the conversation (`BUSY_RETRY`) has run nothing, and is exactly where a
+   * burst lands while the first event's run is under way. Its wait is counted on its queue item and
+   * it fails when the wait is spent; an event folded in near the end would fail with it, though a
+   * run of its own would have had the whole wait. So folding in gives the run its wait back.
+   */
+  async function foldInto(
+    transaction: Transaction,
+    responsibilityId: string,
+    subject: string,
+    eventId: string,
+    event: { payload: Record<string, unknown> },
+  ): Promise<string | null> {
+    const waiting = await transaction
+      .select({
+        id: responsibilityRuns.id,
+        eventId: responsibilityRuns.eventId,
+        mergedEventIds: responsibilityRuns.mergedEventIds,
+      })
+      .from(responsibilityRuns)
+      .innerJoin(
+        responsibilityEvents,
+        eq(responsibilityEvents.id, responsibilityRuns.eventId),
+      )
+      .where(
+        and(
+          eq(responsibilityRuns.responsibilityId, responsibilityId),
+          eq(responsibilityRuns.status, "queued"),
+          isNull(responsibilityRuns.continuation),
+          eq(responsibilityEvents.subject, subject),
+          sql`jsonb_array_length(${responsibilityRuns.mergedEventIds}) < ${MAX_FOLDED_EVENTS}`,
+        ),
+      )
+      .orderBy(desc(responsibilityRuns.createdAt))
+      .limit(1)
+      .for("update", { of: responsibilityRuns });
+    const run = waiting[0];
+    if (!run) return null;
+    const [carried] = await transaction
+      .select({
+        size: sql<number>`coalesce(sum(length(${responsibilityEvents.payload}::text)), 0)::int`,
+      })
+      .from(responsibilityEvents)
+      .where(
+        inArray(responsibilityEvents.id, [run.eventId, ...run.mergedEventIds]),
+      );
+    if (
+      (carried?.size ?? 0) + JSON.stringify(event.payload).length >
+      MAX_FOLDED_PAYLOAD
+    )
+      return null;
+    await transaction
+      .update(responsibilityRuns)
+      .set({ mergedEventIds: [...run.mergedEventIds, eventId] })
+      .where(eq(responsibilityRuns.id, run.id));
+    await transaction
+      .update(workItems)
+      .set({
+        // `::text::jsonb`, as the queue writes it: the driver sends a JSON string as a jsonb string.
+        payload: sql`${workItems.payload} || ${JSON.stringify({ busyRetries: 0 })}::text::jsonb`,
+      })
+      .where(
+        and(
+          eq(workItems.kind, RESPONSIBILITY_RUN_KIND),
+          eq(workItems.key, run.id),
+        ),
+      );
+    return run.id;
   }
   const store: ResponsibilityStore = {
     async create(ownerUserId, input) {
@@ -271,6 +365,8 @@ export function createResponsibilityStore(
           if (!trigger) throw new ResponsibilityNotFoundError();
         }
         const eventId = randomUUID();
+        const subject =
+          event.subject ?? eventSubject(event.source, event.payload);
         const inserted = await transaction
           .insert(responsibilityEvents)
           .values({
@@ -280,6 +376,7 @@ export function createResponsibilityStore(
             externalId: event.externalId,
             type: event.type,
             payload: event.payload,
+            subject,
           })
           .onConflictDoNothing({
             target: [
@@ -304,10 +401,26 @@ export function createResponsibilityStore(
             throw new Error(
               "Duplicate responsibility event could not be loaded.",
             );
+          /*
+           * The runs it made, and the run it was folded into. Only this owner's goals' runs are
+           * read, by the (goal, event) index: neither `event_id` alone nor `merged_event_ids` has
+           * one, and a redelivery is common enough not to read every run there is.
+           */
           const runs = await transaction
             .select({ id: responsibilityRuns.id })
             .from(responsibilityRuns)
-            .where(eq(responsibilityRuns.eventId, existing.id));
+            .where(
+              and(
+                inArray(
+                  responsibilityRuns.responsibilityId,
+                  transaction
+                    .select({ id: responsibilities.id })
+                    .from(responsibilities)
+                    .where(eq(responsibilities.ownerUserId, event.ownerUserId)),
+                ),
+                sql`(${responsibilityRuns.eventId} = ${existing.id} or ${responsibilityRuns.mergedEventIds} @> jsonb_build_array(${existing.id}::text))`,
+              ),
+            );
           return {
             eventId: existing.id,
             duplicate: true,
@@ -341,6 +454,13 @@ export function createResponsibilityStore(
         );
         const runIds: string[] = [];
         for (const goal of matching) {
+          const folded = subject
+            ? await foldInto(transaction, goal.id, subject, eventId, event)
+            : null;
+          if (folded) {
+            runIds.push(folded);
+            continue;
+          }
           const runId = randomUUID();
           await transaction
             .insert(responsibilityRuns)
@@ -431,6 +551,30 @@ export function createResponsibilityStore(
           .from(responsibilityEvents)
           .where(eq(responsibilityEvents.id, run.eventId));
         if (!event) throw new Error("Responsibility run has no event.");
+        const folded = run.mergedEventIds.length
+          ? await transaction
+              .select({
+                id: responsibilityEvents.id,
+                source: responsibilityEvents.source,
+                type: responsibilityEvents.type,
+                payload: responsibilityEvents.payload,
+              })
+              .from(responsibilityEvents)
+              .where(inArray(responsibilityEvents.id, run.mergedEventIds))
+          : [];
+        // In the order they arrived, which is the order they were folded in.
+        const laterEvents = run.mergedEventIds.flatMap((id) => {
+          const found = folded.find((each) => each.id === id);
+          return found
+            ? [
+                {
+                  source: found.source,
+                  type: found.type,
+                  payload: found.payload,
+                },
+              ]
+            : [];
+        });
         await transaction
           .update(responsibilityRuns)
           .set({ status: "running", startedAt: new Date(), finishedAt: null })
@@ -454,6 +598,7 @@ export function createResponsibilityStore(
             type: event.type,
             payload: event.payload,
           },
+          ...(laterEvents.length ? { laterEvents } : {}),
           continuation: run.continuation,
           repeats,
           trial: goal.trial,

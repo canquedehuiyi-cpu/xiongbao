@@ -210,10 +210,30 @@ export function createServerResponsibilityEngine(deps: {
             successCriteria: context.successCriteria,
             progress: context.progress,
             trigger: context.event,
-            eventData: markUntrusted(
-              JSON.stringify(context.event.payload),
-              `${context.event.source} event`,
-            ),
+            /*
+             * One event is its payload, as it always was. Several folded into this run are a list
+             * of each one's source, type and payload, oldest first, in one envelope.
+             */
+            eventData: context.laterEvents?.length
+              ? markUntrusted(
+                  JSON.stringify(
+                    [context.event, ...context.laterEvents].map(
+                      ({ source, type, payload }) => ({
+                        source,
+                        type,
+                        payload,
+                      }),
+                    ),
+                  ),
+                  `${context.event.source} events`,
+                )
+              : markUntrusted(
+                  JSON.stringify(context.event.payload),
+                  `${context.event.source} event`,
+                ),
+            ...(context.laterEvents?.length
+              ? { events: context.laterEvents.length + 1 }
+              : {}),
             responsibilityId: context.responsibilityId,
             ...(context.repeats
               ? { repeats: whyItRepeats(context.repeats) }

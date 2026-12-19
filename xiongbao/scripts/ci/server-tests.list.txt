@@ -470,6 +470,7 @@ tests/git-tools-approval.test.ts
 tests/git-tools.test.ts
 tests/github-oauth-signup.test.ts
 tests/goal-conversation.integration.test.ts
+tests/goal-event-fold.test.ts
 tests/goal-run-busy-conversation.integration.test.ts
 tests/goal-run-recurring.integration.test.ts
 tests/goal-run-restart.test.ts

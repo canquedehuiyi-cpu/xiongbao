@@ -30,6 +30,13 @@ const ONE_OF_MANY =
  */
 const TRIAL =
   "\n\nThis goal is on trial. Read whatever you need, but anything that would change something (writing to an app, sending or posting a message, using the computer, handing work to someone) is not available and is refused: don't look for another way to do it. End your reply with a short list headed, in the person's language, \"What I would have done\": each action you would have taken, where, and with what content or change, so the person can check it before turning the goal on for real. Nothing you would have done is progress: report_goal_progress records nothing while the goal is on trial.";
+/**
+ * Several events about one thing, folded into this run while it waited to start: the event data is
+ * then a list, oldest first, and the trigger above is the first of them. Inside the scaffolding, like
+ * `REPEATS`, so the person's instruction is drawn as it was.
+ */
+const FOLDED = (count: number) =>
+  `\n\nThis run carries ${count} events about the same thing, oldest first, in the event data above: the later ones arrived before it started. Handle them together in this one run, and act on where things stand now rather than on each event in turn.`;
 const REPORT =
   "\n\nRecord meaningful progress with report_goal_progress for goal ";
 /**
@@ -51,6 +58,8 @@ export type ResponsibilityTurnParts = {
   repeats?: string;
   /** The goal is on trial: the run only reads and lists what it would have done. */
   trial?: boolean;
+  /** How many events the event data holds, when more than one was folded into this run. */
+  events?: number;
 };
 
 /** The model-facing message for one responsibility turn. */
@@ -61,7 +70,9 @@ export function buildResponsibilityTurn(
     ? `${REPEATS}${parts.repeats}${ONE_OF_MANY}`
     : "";
   const trial = parts.trial ? TRIAL : "";
-  return `${parts.instruction}${CRITERIA}${parts.successCriteria}${PROGRESS}${parts.progress || "No progress recorded yet."}${TRIGGER}${parts.trigger.source}/${parts.trigger.type}${EVENT}${parts.eventData}${repeats}${trial}${REPORT}${parts.responsibilityId}.`;
+  const folded =
+    parts.events !== undefined && parts.events > 1 ? FOLDED(parts.events) : "";
+  return `${parts.instruction}${CRITERIA}${parts.successCriteria}${PROGRESS}${parts.progress || "No progress recorded yet."}${TRIGGER}${parts.trigger.source}/${parts.trigger.type}${EVENT}${parts.eventData}${folded}${repeats}${trial}${REPORT}${parts.responsibilityId}.`;
 }
 
 export type ResponsibilityTurn = {
