@@ -36,8 +36,8 @@ import type { AgentProfile } from "@/lib/agents/queries";
 import type { PluginSkill, PluginsPage } from "@/lib/plugins/queries";
 import type { ResponsibilityRecord } from "@/lib/responsibilities";
 import { Route as ResponsibilitiesRoute } from "@/routes/_authed/_app/responsibilities";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 let registeredHere = false;
 beforeAll(() => {
@@ -289,6 +289,33 @@ describe("长期职责按员工筛选", () => {
     const { view } = page("/responsibilities");
     expect(await view.findByText("盯住慢查询")).toBeTruthy();
     expect(view.getByText("每周对账")).toBeTruthy();
+  });
+
+  test("外部员工试运行中的职责不给「转为正式」，熊宝自己的员工照旧给", async () => {
+    serve({
+      ...answers,
+      "/api/responsibilities": {
+        responsibilities: [
+          { ...goal("g1", "agent-a", "盯住慢查询"), trial: true },
+          { ...goal("g3", "agent-x", "看着构建"), trial: true },
+        ],
+      },
+      "/api/agents": {
+        agents: [
+          { id: "agent-a", name: "后端工程师" },
+          { id: "agent-x", name: "小码", external: { harness: "codex" } },
+        ],
+      },
+    });
+    const { view } = drawAt(
+      "/responsibilities",
+      { path: "/responsibilities", route: ResponsibilitiesRoute },
+      ["/bots/$agentId/responsibilities"],
+    );
+    expect(await view.findByText("看着构建")).toBeTruthy();
+    await waitFor(() =>
+      expect(view.getAllByRole("button", { name: "转为正式" })).toHaveLength(1),
+    );
   });
 
   test("皮肤里的长期职责分区链到这位员工自己的长期职责页", async () => {

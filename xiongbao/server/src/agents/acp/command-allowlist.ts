@@ -208,3 +208,68 @@ export function strictlySafe(command: string): boolean {
   if (!program || !Object.hasOwn(STRICT_COMMANDS, program)) return false;
   return fits(STRICT_COMMANDS[program] as Shape, words.slice(1));
 }
+
+/**
+ * Programs of {@link STRICT_COMMANDS} that only read: no build, test or install (those run what the
+ * project says, which may write), no `git add` or `git commit`. What a goal on trial lets an external
+ * employee run (agents/acp/permissions.ts, `trialAllows`).
+ */
+const READ_ONLY_PROGRAMS: ReadonlySet<string> = new Set([
+  "ls",
+  "dir",
+  "cat",
+  "type",
+  "head",
+  "tail",
+  "wc",
+  "grep",
+  "find",
+  "pwd",
+  "echo",
+  "which",
+  "whoami",
+  "date",
+  "Get-ChildItem",
+  "Get-Content",
+  "node",
+  "python",
+  "python3",
+]);
+const READ_ONLY_GIT: ReadonlySet<string> = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "branch",
+  "rev-parse",
+  "ls-files",
+  "blame",
+  "--version",
+]);
+
+/** What makes `git diff` or `git show` print names and counts, not the lines of the files. */
+const GIT_SUMMARY = new Set(["--stat", "--name-only", "--name-status"]);
+
+/**
+ * Whether a command line is strictly safe ({@link strictlySafe}) and only reads: one of the reading
+ * programs, or one of git's reading subcommands. `find` is offered no `-exec` or `-delete`, `git
+ * branch` no name to make, and nothing at all may redirect, pipe or chain.
+ *
+ * NOT GIT'S HISTORY OF A FILE NOBODY NAMED. A revision reads as a path here (`git diff main`), so a
+ * git line that prints file contents may print one that holds secrets, committed once: `git log -p`
+ * and `git grep` are left out, and `git diff` and `git show` only print names and counts. A file the
+ * line names is checked like any other path.
+ */
+export function strictlyReadOnly(command: string): boolean {
+  if (!strictlySafe(command)) return false;
+  const [program, subcommand, ...rest] = command.trim().split(/ +/);
+  if (program === "git") {
+    if (subcommand === undefined || !READ_ONLY_GIT.has(subcommand))
+      return false;
+    if (subcommand === "log") return !rest.includes("-p");
+    if (subcommand === "diff" || subcommand === "show")
+      return rest.some((word) => GIT_SUMMARY.has(word));
+    return true;
+  }
+  return program !== undefined && READ_ONLY_PROGRAMS.has(program);
+}

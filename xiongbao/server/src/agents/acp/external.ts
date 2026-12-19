@@ -7,20 +7,28 @@ import { asPlatform, isPersonTenant, runAsTenant } from "../../tenant/context";
  * What an external employee (`device_acp`) is to the rest of the server: only the hirer's, and only
  * for work somebody asks for (spec §1, 「不做」).
  *
- * UNATTENDED WORK IS REFUSED. A routine, a responsibility (职责), proactive work (主动工作) or a
- * wake-up would run it with nobody there to answer its permission requests, so none can be made for
- * it in this step: the stores refuse them with {@link ExternalEmployeeWorkRefusedError}, which the
- * routes answer 409.
+ * UNATTENDED WORK IS REFUSED. A routine, proactive work (主动工作) or a wake-up would run it with
+ * nobody there to answer its permission requests, so none can be made for it in this step: the
+ * stores refuse them with {@link ExternalEmployeeWorkRefusedError}, which the routes answer 409.
+ *
+ * EXCEPT A GOAL ON TRIAL (外部员工接试运行职责, step 1). A trial run only reads and asks nobody: the
+ * permission bridge lets reading through and refuses the rest, listing it in the result
+ * (`trialAllows`). So a goal can be made for an external employee, on trial only, and taken off
+ * trial never ({@link EXTERNAL_GOAL_TRIAL_ONLY}).
  */
 
 /** Why an external employee takes no unattended work yet, in the words the screens show. */
 export const EXTERNAL_UNATTENDED_REFUSAL =
-  "外部员工现在只接有人发起的活（单聊、群里 @、别人转给它），例行任务、职责、主动工作和定时唤醒还不能交给它。";
+  "外部员工现在只接有人发起的活（单聊、群里 @、别人转给它）和试运行的长期职责，例行任务、主动工作和定时唤醒还不能交给它。";
+
+/** Why an external employee's goal stays on trial, in the words the screens show. */
+export const EXTERNAL_GOAL_TRIAL_ONLY =
+  "外部员工的长期职责目前只能试运行：它只读不动手，把本来要做的列在结果里。";
 
 export class ExternalEmployeeWorkRefusedError extends Error {
   override name = "ExternalEmployeeWorkRefusedError";
-  constructor() {
-    super(EXTERNAL_UNATTENDED_REFUSAL);
+  constructor(message: string = EXTERNAL_UNATTENDED_REFUSAL) {
+    super(message);
   }
 }
 

@@ -84,6 +84,7 @@ import {
   deviceAcpAgentFor,
 } from "./agents/acp/agent";
 import { acpPersonaText } from "./agents/acp/context";
+import { EXTERNAL_GOAL_TRIAL_ONLY } from "./agents/acp/external";
 import {
   type ActorAgentResolver,
   CoworkerUnavailableError,
@@ -219,6 +220,7 @@ import {
   holdsAppTools,
   holdsBrowserSearchTools,
 } from "./plugins/tools";
+import { isTrialInitiator } from "./proactive/initiator";
 import { isProjectWikiInitiator } from "./project-wiki/turn-scope";
 import { type ProjectForPrompt, projectGuidance } from "./projects/context";
 import { withQuotaRunErrors } from "./quota/limits";
@@ -2033,8 +2035,23 @@ async function buildAgent(
         name: agent.name,
         reason: refusedBecause,
       });
+    /*
+     * A goal's run, with nobody there (外部员工接试运行职责): only on trial, held to reading by the
+     * permission bridge's layer 0, and never left waiting in the queue. A goal not on trial is
+     * refused here as well as where it is saved.
+     */
+    const unattended = initiator?.kind === "responsibility";
+    if (unattended && !isTrialInitiator(initiator))
+      return new UnavailableAgent({
+        id: agent.id,
+        name: agent.name,
+        reason: EXTERNAL_GOAL_TRIAL_ONLY,
+      });
     const device =
-      deviceAcpAgentFor(agent, { tenantId: currentTenant() }) ??
+      deviceAcpAgentFor(agent, {
+        tenantId: currentTenant(),
+        ...(unattended ? { unattended: { trial: true } } : {}),
+      }) ??
       new UnavailableAgent({
         id: agent.id,
         name: agent.name,

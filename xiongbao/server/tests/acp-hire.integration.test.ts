@@ -8,6 +8,7 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { createAppRegistry } from "../../runner/src/apps";
 import { createDiscoverActions } from "../../runner/src/discover-actions";
 import {
+  EXTERNAL_GOAL_TRIAL_ONLY,
   EXTERNAL_UNATTENDED_REFUSAL,
   externalEmployeesAmong,
   externalHirerOf,
@@ -818,7 +819,7 @@ describe("work nobody asks for", () => {
       name: "每天跑一遍构建",
       target: { kind: "waker", agentId: agent.id },
     });
-    // The same refusal, status and sentence as a routine or a duty.
+    // The same refusal, status and sentence as a routine.
     expect(response.status).toBe(409);
     expect(((await response.json()) as { error: string }).error).toBe(
       EXTERNAL_UNATTENDED_REFUSAL,
@@ -846,18 +847,49 @@ describe("work nobody asks for", () => {
     expect(allowed.status).toBe(201);
   });
 
-  test("duties, proactive work and wake-ups cannot be set up for a device_acp employee", async () => {
+  test("a duty only on trial, and no proactive work or wake-ups, for a device_acp employee", async () => {
     const owner = await person();
     const device = await computer(owner);
     const { agent } = await hired(owner, device);
+    // A duty that would act for real: refused, in the screens' words. On trial it only reads.
     const duty = await call(owner, "POST", "/responsibilities", {
       agentId: agent.id,
       channelId: "channel",
       title: "守着构建",
       instruction: "构建坏了就修",
       successCriteria: "构建是绿的",
+      trial: false,
     });
     expect(duty.status).toBe(409);
+    expect(((await duty.json()) as { error: string }).error).toBe(
+      EXTERNAL_GOAL_TRIAL_ONLY,
+    );
+    // On trial (the default) it is made, and it cannot be taken off trial.
+    const trial = await call(owner, "POST", "/responsibilities", {
+      agentId: agent.id,
+      channelId: "channel",
+      title: "守着构建",
+      instruction: "构建坏了就说一声",
+      successCriteria: "构建坏了有人知道",
+    });
+    expect(trial.status).toBe(201);
+    const made = (
+      (await trial.json()) as {
+        responsibility: { id: string; trial: boolean };
+      }
+    ).responsibility;
+    expect(made.trial).toBe(true);
+    const forReal = await call(owner, "PATCH", `/responsibilities/${made.id}`, {
+      trial: false,
+    });
+    expect(forReal.status).toBe(409);
+    expect(((await forReal.json()) as { error: string }).error).toBe(
+      EXTERNAL_GOAL_TRIAL_ONLY,
+    );
+    const renamed = await call(owner, "PATCH", `/responsibilities/${made.id}`, {
+      title: "看着构建",
+    });
+    expect(renamed.status).toBe(200);
     await expect(
       runAsTenant(owner.id, () =>
         createProactiveStore(database).create(

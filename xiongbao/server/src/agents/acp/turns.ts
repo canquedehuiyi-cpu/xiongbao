@@ -56,17 +56,21 @@ export type AcpTurnRow = typeof acpTurns.$inferSelect;
 export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   content: unknown[];
   runRef?: string;
+  /** A goal's turn on trial: held to reading, whoever follows it (`trialAllows`). */
+  trial?: true;
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
   if (prompt && typeof prompt === "object") {
-    const { content, runRef } = prompt as {
+    const { content, runRef, trial } = prompt as {
       content?: unknown;
       runRef?: unknown;
+      trial?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
       ...(typeof runRef === "string" && runRef ? { runRef } : {}),
+      ...(trial === true ? { trial: true as const } : {}),
     };
   }
   return { content: [] };

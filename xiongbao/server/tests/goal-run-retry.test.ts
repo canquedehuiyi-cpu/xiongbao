@@ -7,6 +7,7 @@ import {
 } from "../../toolkit/src/run-turn";
 import { worthTryingAgain } from "../src/provider-error";
 import {
+  COMPUTER_STAYED_AWAY,
   createResponsibilityEngine,
   FAILED_RETRY,
   FAILURE_LIMIT,
@@ -285,6 +286,7 @@ describe("a goal's run that failed", () => {
     tries?: number;
     tryAgain?: boolean;
     pause?: boolean;
+    payload?: Record<string, unknown>;
   }) {
     const outcomes: ResponsibilityRunOutcome[] = [];
     const released: { delayMs?: number; payload?: unknown }[] = [];
@@ -298,6 +300,7 @@ describe("a goal's run that failed", () => {
       payload: {
         runId: "run-1",
         ...(options.tries ? { failedRetries: options.tries } : {}),
+        ...options.payload,
       },
       attempts: 1,
     };
@@ -452,5 +455,113 @@ describe("a goal's run that failed", () => {
     const retried = fixture({ error: refusal("（HTTP 429）") });
     await retried.engine.dispatch({ owner: "worker" });
     expect(retried.paused).toEqual([]);
+  });
+});
+
+describe("an external employee's goal run whose computer was away", () => {
+  const away = () =>
+    Object.assign(new Error("小码的电脑现在不在线，这一轮没有开始。"), {
+      name: "RoutineTurnRunError",
+      code: runErrorCode("ACP_NOT_STARTED"),
+    });
+
+  function fixture(payload: Record<string, unknown> = {}) {
+    const outcomes: ResponsibilityRunOutcome[] = [];
+    const released: { delayMs?: number; payload?: unknown }[] = [];
+    const finished: string[] = [];
+    const paused: string[] = [];
+    const engine = createResponsibilityEngine({
+      store: {
+        ingestEvent: async () => ({
+          eventId: "event-1",
+          duplicate: false,
+          runIds: ["run-1"],
+        }),
+        beginRun: async () => ({
+          runId: "run-1",
+          responsibilityId: "goal-1",
+          ownerUserId: "person-1",
+          tenantId: "person-1",
+          agentId: "codex-1",
+          channelId: "channel-1",
+          threadId: "thread-1",
+          instruction: "Watch the issues",
+          successCriteria: "",
+          progress: "",
+          eventId: "event-1",
+          event: { source: "github", type: "issues.opened", payload: {} },
+          continuation: null,
+          trial: true,
+        }),
+        settleRun: async (_id, outcome) => {
+          outcomes.push(outcome);
+        },
+        requeueRun: async () => true,
+        pauseAfterFailures: async (id) => {
+          paused.push(id);
+          return { failures: 0, paused: false };
+        },
+      },
+      queue: {
+        claim: async () => [
+          {
+            kind: "responsibility.run",
+            key: "run-1",
+            tenantId: "person-1",
+            payload: { runId: "run-1", ...payload },
+            attempts: 1,
+          },
+        ],
+        renew: async () => true,
+        finish: async (input) => {
+          finished.push(input.key);
+          return true;
+        },
+        release: async (input) => {
+          released.push({ delayMs: input.delayMs, payload: input.payload });
+          return true;
+        },
+      },
+      runTurn: async () => {
+        throw away();
+      },
+    });
+    return { engine, outcomes, released, finished, paused };
+  }
+
+  test("waits for it as a failed run would, counted on its own and never toward pausing", async () => {
+    const first = fixture();
+    const report = await first.engine.dispatch({ owner: "worker" });
+    expect(report.retrying).toEqual([
+      { runId: "run-1", error: "小码的电脑现在不在线，这一轮没有开始。" },
+    ]);
+    expect(report.failed).toEqual([]);
+    expect(first.outcomes).toEqual([]);
+    expect(first.finished).toEqual([]);
+    expect(first.released).toEqual([
+      { delayMs: 5 * 60_000, payload: { offlineRetries: 1 } },
+    ]);
+    expect(first.paused).toEqual([]);
+
+    // A run that had failed for another reason still waits for its computer.
+    const later = fixture({ failedRetries: 5, offlineRetries: 4 });
+    await later.engine.dispatch({ owner: "worker" });
+    expect(later.released).toEqual([
+      { delayMs: 60 * 60_000, payload: { offlineRetries: 5 } },
+    ]);
+  });
+
+  test("is skipped, not failed, once the waits are spent", async () => {
+    const spent = fixture({ offlineRetries: FAILED_RETRY.tries });
+    const report = await spent.engine.dispatch({ owner: "worker" });
+    expect(report.skipped).toEqual(["run-1"]);
+    expect(report.failed).toEqual([]);
+    expect(report.retrying).toEqual([]);
+    expect(spent.outcomes).toEqual([
+      { status: "skipped", error: COMPUTER_STAYED_AWAY },
+    ]);
+    expect(spent.released).toEqual([]);
+    expect(spent.finished).toEqual(["run-1"]);
+    expect(spent.paused).toEqual([]);
   });
 });

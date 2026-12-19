@@ -28,7 +28,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { takesUnattendedWork } from "@/lib/agents/external";
+import { EXTERNAL_GOAL_TRIAL_ONLY_NOTE } from "@/lib/agents/external";
 import { agentListQueryOptions } from "@/lib/agents/queries";
 import { conversationLabel } from "@/lib/channels/label";
 import { channelListQueryOptions } from "@/lib/channels/queries";
@@ -76,12 +76,13 @@ export function NewResponsibilityDialog({
   const selectedChannel = channels.data?.find(
     (channel) => channel.id === channelId,
   );
-  // 外部员工这一步不接长期职责（外部员工规格「不做」），不列它。
+  // 外部员工也列：它的长期职责只能试运行（服务器同样只认试运行）。
   const availableBots =
-    bots.data?.filter(
-      (bot) =>
-        selectedChannel?.agentIds.includes(bot.id) && takesUnattendedWork(bot),
-    ) ?? [];
+    bots.data?.filter((bot) => selectedChannel?.agentIds.includes(bot.id)) ??
+    [];
+  const external = Boolean(
+    bots.data?.find((bot) => bot.id === agentId)?.external,
+  );
   const offered =
     channels.data?.filter(
       (channel) =>
@@ -114,7 +115,7 @@ export function NewResponsibilityDialog({
                   successCriteria,
                   subscriptions:
                     source === "none" ? [] : [{ source, eventType }],
-                  trial,
+                  trial: external || trial,
                 },
                 { onSuccess: onClose },
               );
@@ -286,11 +287,14 @@ export function NewResponsibilityDialog({
                 <FieldContent>
                   <FieldLabel htmlFor={`${formId}-trial`}>先试运行</FieldLabel>
                   <FieldDescription>
-                    试运行时员工只读不动手，每次把本来会做的事列给你看。看着没问题，再在它的卡片上转为正式。
+                    {external
+                      ? EXTERNAL_GOAL_TRIAL_ONLY_NOTE
+                      : "试运行时员工只读不动手，每次把本来会做的事列给你看。看着没问题，再在它的卡片上转为正式。"}
                   </FieldDescription>
                 </FieldContent>
                 <Switch
-                  checked={trial}
+                  checked={external || trial}
+                  disabled={external}
                   id={`${formId}-trial`}
                   onCheckedChange={(next: boolean) => setTrial(next)}
                 />

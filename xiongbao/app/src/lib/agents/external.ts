@@ -273,7 +273,14 @@ export function takesUnattendedWork(
 
 /** 和服务器拒绝时说的同一句话（`EXTERNAL_UNATTENDED_REFUSAL`）。 */
 export const EXTERNAL_UNATTENDED_NOTE =
-  "外部员工现在只接有人发起的活（单聊、群里 @、别人转给它），例行任务、职责、主动工作和定时唤醒还不能交给它。";
+  "外部员工现在只接有人发起的活（单聊、群里 @、别人转给它）和试运行的长期职责，例行任务、主动工作和定时唤醒还不能交给它。";
+
+/**
+ * 外部员工的长期职责只能试运行（服务器的 `EXTERNAL_GOAL_TRIAL_ONLY`，同一句话）：只读不动手，没人在场也不会
+ * 卡在审批上，本来要做的列在结果里。所以新建时「先试运行」锁定打开，卡片上也关不掉。
+ */
+export const EXTERNAL_GOAL_TRIAL_ONLY_NOTE =
+  "外部员工的长期职责目前只能试运行：它只读不动手，把本来要做的列在结果里。";
 
 /** 对话顶栏的副标题：「状态 · 此刻 · 在 <电脑名> 上」，哪一段没有就省掉那一段，不留空的「·」。 */
 export function externalSubtitle(
