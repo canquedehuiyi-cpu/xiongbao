@@ -253,3 +253,191 @@ test("a new goal starts on trial, its run says so, and the person can turn it on
     if (!liveRunId) throw new Error("no run");
     expect((await store.beginRun(liveRunId))?.trial).toBe(false);
   }));
+
+/*
+ * 同一对象的事件合并成一轮（借鉴 agent-autoloop）：a burst of events about one issue while its goal's
+ * run waits to start is that one run, not a run each.
+ */
+async function issueEvent(
+  number: number,
+  extra: Record<string, unknown> = {},
+  externalId = randomUUID(),
+) {
+  const result = await store.ingestEvent({
+    ownerUserId: ownerId,
+    source: "github",
+    externalId,
+    type: "issues.opened",
+    payload: {
+      repository: { full_name: "Acme/App" },
+      issue: { number, title: `Issue ${number}` },
+      ...extra,
+    },
+  });
+  keys.push(...result.runIds);
+  return result;
+}
+/** A goal that is the only active one, so an event's runs are all its own. */
+async function onlyGoal() {
+  for (const other of await store.list(ownerId))
+    if (other.status === "active")
+      await store.transition(ownerId, other.id, "paused");
+  return goal();
+}
+async function runRow(runId: string) {
+  const [row] = await database
+    .select()
+    .from(responsibilityRuns)
+    .where(eq(responsibilityRuns.id, runId));
+  return row;
+}
+
+test("events about one issue while its run waits are folded into that run, oldest first", () =>
+  asOwner(async () => {
+    const value = await onlyGoal();
+    const first = await issueEvent(7, { step: 1 });
+    const [runId] = first.runIds;
+    if (!runId) throw new Error("Expected a queued run.");
+    const second = await issueEvent(7, { step: 2 });
+    const third = await issueEvent(7, { step: 3 });
+    expect(second.runIds).toEqual([runId]);
+    expect(third.runIds).toEqual([runId]);
+    expect((await runRow(runId))?.mergedEventIds).toEqual([
+      second.eventId,
+      third.eventId,
+    ]);
+    // One run, one queue item.
+    expect(await store.listRuns(ownerId, value.id)).toHaveLength(1);
+    expect(
+      await database
+        .select()
+        .from(workItems)
+        .where(
+          and(
+            eq(workItems.kind, "responsibility.run"),
+            eq(workItems.key, runId),
+          ),
+        ),
+    ).toHaveLength(1);
+    // A delivery sent again finds the run it was folded into.
+    const again = await store.ingestEvent({
+      ownerUserId: ownerId,
+      source: "github",
+      externalId: (
+        await database
+          .select({ externalId: responsibilityEvents.externalId })
+          .from(responsibilityEvents)
+          .where(eq(responsibilityEvents.id, second.eventId))
+      )[0]?.externalId as string,
+      type: "issues.opened",
+      payload: {},
+    });
+    expect(again).toEqual({
+      eventId: second.eventId,
+      duplicate: true,
+      runIds: [runId],
+    });
+
+    const context = await store.beginRun(runId);
+    expect(context?.event.payload.step).toBe(1);
+    expect(context?.laterEvents?.map((each) => each.payload.step)).toEqual([
+      2, 3,
+    ]);
+    expect(context?.laterEvents?.[0]).toMatchObject({
+      source: "github",
+      type: "issues.opened",
+    });
+  }));
+
+test("another issue, a run under way, and a manual run are never folded", () =>
+  asOwner(async () => {
+    const value = await onlyGoal();
+    const [first] = (await issueEvent(8)).runIds;
+    const [other] = (await issueEvent(9)).runIds;
+    expect(other).not.toBe(first);
+    if (!first) throw new Error("Expected a queued run.");
+    await store.beginRun(first);
+    // Started: what arrives now is a run of its own.
+    const [later] = (await issueEvent(8)).runIds;
+    expect(later).not.toBe(first);
+    expect((await runRow(first))?.mergedEventIds).toEqual([]);
+    // Each manual run is somebody asking, and is its own.
+    const [manualA] = (await event(value.id)).runIds;
+    const [manualB] = (await event(value.id)).runIds;
+    expect(manualA).not.toBe(manualB);
+  }));
+
+test("a run takes at most ten events, and no more payload than it can carry", () =>
+  asOwner(async () => {
+    await onlyGoal();
+    const runs = new Set<string>();
+    for (let index = 0; index < 11; index += 1)
+      for (const id of (await issueEvent(10)).runIds) runs.add(id);
+    expect(runs.size).toBe(2);
+    const [full] = [...runs];
+    if (!full) throw new Error("Expected a run.");
+    expect((await runRow(full))?.mergedEventIds).toHaveLength(9);
+
+    const big = "x".repeat(30_000);
+    const [heavy] = (await issueEvent(11, { body: big })).runIds;
+    const [second] = (await issueEvent(11, { body: big })).runIds;
+    // Two of them still fit; a third would take the run past 64 KiB.
+    expect(second).toBe(heavy);
+    const [third] = (await issueEvent(11, { body: big })).runIds;
+    expect(third).not.toBe(heavy);
+    // What follows goes to the newer run, not each to a run of its own.
+    const [small] = (await issueEvent(11)).runIds;
+    expect(small).toBe(third);
+  }));
+
+test("an event folded into a run waiting for its conversation gives it its wait back", () =>
+  asOwner(async () => {
+    await onlyGoal();
+    const [runId] = (await issueEvent(13)).runIds;
+    if (!runId) throw new Error("Expected a queued run.");
+    const item = and(
+      eq(workItems.kind, "responsibility.run"),
+      eq(workItems.key, runId),
+    );
+    await database
+      .update(workItems)
+      .set({ payload: { runId, busyRetries: 11 } })
+      .where(item);
+    expect((await issueEvent(13)).runIds).toEqual([runId]);
+    const [row] = await database
+      .select({ payload: workItems.payload })
+      .from(workItems)
+      .where(item);
+    expect(row?.payload).toEqual({ runId, busyRetries: 0 });
+  }));
+
+test("an ingress's subject read off the whole delivery folds a payload too large to keep it", () =>
+  asOwner(async () => {
+    await onlyGoal();
+    const ingest = async () => {
+      const result = await store.ingestEvent({
+        ownerUserId: ownerId,
+        source: "github",
+        externalId: randomUUID(),
+        type: "issues.opened",
+        // What `fitPayload` leaves of a large delivery: no repository, no issue.
+        payload: { truncated: true, excerpt: "" },
+        subject: "acme/app#12",
+      });
+      keys.push(...result.runIds);
+      return result.runIds;
+    };
+    const [first] = await ingest();
+    const [second] = await ingest();
+    expect(second).toBe(first);
+    await expect(
+      store.ingestEvent({
+        ownerUserId: ownerId,
+        source: "github",
+        externalId: randomUUID(),
+        type: "issues.opened",
+        payload: {},
+        subject: "not a subject",
+      }),
+    ).rejects.toBeInstanceOf(ResponsibilityRefusedError);
+  }));

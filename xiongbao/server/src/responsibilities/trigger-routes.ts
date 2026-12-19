@@ -36,7 +36,11 @@ import {
   type ResolvedTrigger,
   type TriggerDirectory,
 } from "./triggers";
-import type { ResponsibilityEvent, ResponsibilityEventResult } from "./types";
+import {
+  type ResponsibilityEvent,
+  type ResponsibilityEventResult,
+  subjectOf,
+} from "./types";
 
 export const TRIGGER_BODY_LIMIT = 256 * 1024;
 
@@ -88,6 +92,8 @@ export async function deliverToTrigger(
     externalId: `${trigger.id}:${delivery.deliveryId}`.slice(0, 256),
     type: delivery.type.slice(0, 128) || "received",
     payload: fitPayload(delivery.payload),
+    // Read off the whole delivery: fitting a large payload keeps only its top-level scalars.
+    ...subjectOf(trigger.kind, delivery.payload),
   });
   if (deps.auditStore && !result.duplicate)
     await recordAuditEvent(deps.auditStore, {

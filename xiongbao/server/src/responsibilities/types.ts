@@ -64,6 +64,9 @@ export const responsibilityPatchSchema = z
   .object(goalFields)
   .partial()
   .strict();
+/** An event subject: identifier characters only, at most 200 of them. */
+const SUBJECT = /^[\w.:/#@-]{1,200}$/;
+
 export const responsibilityEventSchema = z
   .object({
     ownerUserId: text(128),
@@ -78,6 +81,12 @@ export const responsibilityEventSchema = z
      * consulted because the trigger's own filter already matched.
      */
     triggerId: text(128).optional(),
+    /**
+     * What the event is about, for folding events into one run (`eventSubject`). Server-set by the
+     * ingress from the whole delivery, before its payload is fitted; absent, the store reads it off
+     * the stored payload. Only identifier characters, like agent-autoloop's `subject`.
+     */
+    subject: z.string().regex(SUBJECT).optional(),
   })
   .strict()
   .superRefine((event, context) => {
@@ -206,6 +215,61 @@ export function routineRunsGoal(
   );
 }
 
+/**
+ * What an event is about, so that a burst of events about one thing is one run (借鉴 agent-autoloop 的
+ * 「同一事项排队时新来的事件并进这一轮」): a GitHub issue or pull request (`owner/repo#12`), a Slack
+ * thread (`C123:1712345678.000100`). Null when the event names no such thing, and then it is never
+ * folded: a manual run, a schedule, an email, a webhook of somebody else's shape.
+ *
+ * FOUND READING THE CODE (2026-12-19): every event made its own run, and a goal's runs share one
+ * conversation, so an issue opened, labelled and commented on three times was five model turns in a
+ * row, each waiting up to nine minutes (`BUSY_RETRY`) for the one before and failing if it was not
+ * done by then.
+ */
+export function eventSubject(
+  source: ResponsibilitySource,
+  payload: Record<string, unknown>,
+): string | null {
+  const record = (value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
+  const fits = (subject: string) => (SUBJECT.test(subject) ? subject : null);
+  if (source === "github") {
+    const name = record(payload.repository)?.full_name;
+    if (typeof name !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(name))
+      return null;
+    const number = [
+      record(payload.issue)?.number,
+      record(payload.pull_request)?.number,
+      record(payload.discussion)?.number,
+      payload.number,
+    ].find(
+      (value): value is number =>
+        typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+    );
+    return number === undefined
+      ? null
+      : fits(`${name.toLowerCase()}#${number}`);
+  }
+  if (source === "slack") {
+    const { channelId, threadTs } = payload;
+    return typeof channelId === "string" && typeof threadTs === "string"
+      ? fits(`${channelId}:${threadTs}`)
+      : null;
+  }
+  return null;
+}
+
+/** `{ subject }` for an ingress to spread into the event it ingests, or nothing when there is none. */
+export function subjectOf(
+  source: ResponsibilitySource,
+  payload: Record<string, unknown>,
+): { subject?: string } {
+  const subject = eventSubject(source, payload);
+  return subject ? { subject } : {};
+}
+
 /** The reason, for a sentence the model reads: "This goal repeats because ...". */
 export function whyItRepeats(repeats: GoalRepeats): string {
   switch (repeats) {
@@ -241,6 +305,15 @@ export type ResponsibilityRunContext = {
     type: string;
     payload: Record<string, unknown>;
   };
+  /**
+   * Events about the same thing (`eventSubject`) that arrived while this run waited to start, oldest
+   * first, folded into it rather than each made a run of its own. Absent is none.
+   */
+  laterEvents?: {
+    source: ResponsibilitySource;
+    type: string;
+    payload: Record<string, unknown>;
+  }[];
   continuation: ResponsibilityContinuation | null;
   /** Why this goal runs again, or null when this run may complete it. Absent is null. */
   repeats?: GoalRepeats | null;
@@ -255,6 +328,8 @@ export type ResponsibilityRun = {
   id: string;
   responsibilityId: string;
   eventId: string;
+  /** Events folded into this run after `eventId`, oldest first (`ResponsibilityRunContext.laterEvents`). */
+  mergedEventIds: string[];
   status: ResponsibilityRunStatus;
   replyText: string | null;
   error: string | null;
