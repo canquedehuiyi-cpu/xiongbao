@@ -9,7 +9,8 @@
  *
  * Only these: `MODEL_REFUSED`, `MODEL_BILLING`, `PROVIDER_REQUEST_REFUSED`, `LEARNED_SKILLS_ERROR`,
  * `AP_LOCAL_STREAM_ERROR`, `AP_LOCAL_TERMINAL_MISSING`, `HARNESS_START_FAILED`, `HEADLESS_TOOL_ERROR`,
- * `TOOL_LIMIT_EXCEEDED` and `MODEL_AUTH_REQUIRED`. An approval's version string
+ * `TOOL_LIMIT_EXCEEDED`, `MODEL_AUTH_REQUIRED` and `ACP_NOT_STARTED` (a goal's run on an external
+ * employee whose computer is away or busy: it did not start, and is tried again later). An approval's version string
  * (`…APPROVAL_EXACT_*_V1`, `…EXACT_INPUT_JSON_V1`) is not a `RUN_ERROR` code.
  */
 import { NEW_PREFIX } from "../../shared/env-name";

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { EXTERNAL_GOAL_TRIAL_ONLY_NOTE } from "@/lib/agents/external";
 import { legacyResponsibilitiesTarget } from "@/lib/agents/legacy-routes";
 import { agentListQueryOptions } from "@/lib/agents/queries";
 import { conversationLabel } from "@/lib/channels/label";
@@ -183,6 +184,10 @@ function NewResponsibility() {
   const availableBots =
     bots.data?.filter((bot) => selectedChannel?.agentIds.includes(bot.id)) ??
     [];
+  // 外部员工的长期职责只能试运行（服务器同样只认试运行）：开关锁定打开。
+  const external = Boolean(
+    bots.data?.find((bot) => bot.id === agentId)?.external,
+  );
   const create = useMutation({
     mutationFn: createResponsibility,
     onSuccess: async () => {
@@ -204,7 +209,7 @@ function NewResponsibility() {
           instruction,
           successCriteria,
           subscriptions: source === "none" ? [] : [{ source, eventType }],
-          trial,
+          trial: external || trial,
         });
       }}
     >
@@ -336,15 +341,18 @@ function NewResponsibility() {
       </div>
       <label className="flex items-start gap-2 text-[13px]">
         <input
-          checked={trial}
+          checked={external || trial}
           className="mt-[3px]"
+          disabled={external}
           onChange={(event) => setTrial(event.target.checked)}
           type="checkbox"
         />
         <span>
           先试运行
           <span className="block text-muted-foreground">
-            员工只读不动手，每次把本来会做的事列给你看。看着没问题，再在卡片上转为正式。
+            {external
+              ? EXTERNAL_GOAL_TRIAL_ONLY_NOTE
+              : "员工只读不动手，每次把本来会做的事列给你看。看着没问题，再在卡片上转为正式。"}
           </span>
         </span>
       </label>
@@ -383,6 +391,11 @@ function GoalCard({ goal }: { goal: ResponsibilityRecord }) {
     mutationFn: (trial: boolean) => updateResponsibility(goal.id, { trial }),
     onSuccess: refresh,
   });
+  // 外部员工的长期职责只能试运行：不给「转为正式」（服务器同样拒绝）。
+  const bots = useQuery(agentListQueryOptions());
+  const trialOnly =
+    goal.trial &&
+    Boolean(bots.data?.find((bot) => bot.id === goal.agentId)?.external);
   const runs = useQuery({
     ...responsibilityRunsQueryOptions(goal.id),
     enabled: showRuns,
@@ -493,7 +506,7 @@ function GoalCard({ goal }: { goal: ResponsibilityRecord }) {
         >
           编辑
         </Button>
-        {goal.status !== "completed" && (
+        {goal.status !== "completed" && !trialOnly && (
           <Button
             variant="outline"
             size="sm"

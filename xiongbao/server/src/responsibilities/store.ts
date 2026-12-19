@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { refuseExternalEmployeeWork } from "../agents/acp/external";
+import {
+  EXTERNAL_GOAL_TRIAL_ONLY,
+  ExternalEmployeeWorkRefusedError,
+  isExternalEmployee,
+} from "../agents/acp/external";
 import type { Database } from "../db/client";
 import { routines } from "../db/schema/coworker";
 import {
@@ -131,7 +135,8 @@ export function createResponsibilityStore(
    * reads its events or not at all. One resumed after an answer (`continuation`) carries on a turn
    * already under way, so it never takes events.
    *
-   * NOT A RUN WAITING TO BE TRIED AGAIN. One whose model failed waits up to an hour between tries
+   * NOT A RUN WAITING TO BE TRIED AGAIN. One whose model failed, or whose external employee's
+   * computer was away (`offlineRetries`), waits up to an hour between tries
    * and may fail for good when they are spent; an event folded into it would wait as long and be
    * lost with it, and would change the message the run already sent once. Such a run has started
    * before, so it takes no events: a new one gets a run of its own.
@@ -171,7 +176,7 @@ export function createResponsibilityStore(
           eq(responsibilityEvents.subject, subject),
           sql`jsonb_array_length(${responsibilityRuns.mergedEventIds}) < ${MAX_FOLDED_EVENTS}`,
           // Not one waiting to be tried again after its model failed (`FAILED_RETRY`): see above.
-          sql`not exists (select 1 from ${workItems} where ${workItems.kind} = ${RESPONSIBILITY_RUN_KIND} and ${workItems.key} = ${responsibilityRuns.id} and ${workItems.payload} ? 'failedRetries')`,
+          sql`not exists (select 1 from ${workItems} where ${workItems.kind} = ${RESPONSIBILITY_RUN_KIND} and ${workItems.key} = ${responsibilityRuns.id} and ${workItems.payload} ?| array['failedRetries', 'offlineRetries'])`,
         ),
       )
       .orderBy(desc(responsibilityRuns.createdAt))
@@ -213,8 +218,15 @@ export function createResponsibilityStore(
   const store: ResponsibilityStore = {
     async create(ownerUserId, input) {
       const value = parseResponsibilityInput(input);
-      // A duty runs with nobody asking, so nobody would answer an external employee's requests.
-      await refuseExternalEmployeeWork(database, ownerUserId, value.agentId);
+      /*
+       * A duty runs with nobody asking, so nobody would answer an external employee's requests: its
+       * goal is on trial only, which reads and asks nobody (agents/acp/external.ts).
+       */
+      if (
+        !value.trial &&
+        (await isExternalEmployee(database, ownerUserId, value.agentId))
+      )
+        throw new ExternalEmployeeWorkRefusedError(EXTERNAL_GOAL_TRIAL_ONLY);
       const target = await options.resolveTarget(
         ownerUserId,
         value.agentId,
@@ -247,7 +259,13 @@ export function createResponsibilityStore(
     async update(ownerUserId, id, input) {
       const patch = parseResponsibilityPatch(input);
       return database.transaction(async (transaction) => {
-        await owned(transaction, ownerUserId, id, true);
+        const existing = await owned(transaction, ownerUserId, id, true);
+        // An external employee's goal stays on trial (agents/acp/external.ts).
+        if (
+          patch.trial === false &&
+          (await isExternalEmployee(database, ownerUserId, existing.agentId))
+        )
+          throw new ExternalEmployeeWorkRefusedError(EXTERNAL_GOAL_TRIAL_ONLY);
         const [row] = await transaction
           .update(responsibilities)
           .set({ ...patch, updatedAt: new Date() })

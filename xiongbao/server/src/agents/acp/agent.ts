@@ -19,8 +19,9 @@ import type { DeviceChannel } from "../../devices/channel";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
-import { clearPersonChat } from "../../threads/unattended-card";
 import { withRunSideEvents } from "../../threads/run-side-events";
+import { clearPersonChat } from "../../threads/unattended-card";
+import { runErrorCode } from "../../wire-codes";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
@@ -248,6 +249,13 @@ export type AcpPermissionRequest = {
   progress?: { done: string[]; files: string[] };
   /** Says one sentence in the conversation while the run is open (a refusal, with its rule). */
   say?: (text: string) => void;
+  /**
+   * A goal on trial (`trialAllows`, layer 0): nothing is asked, reading is let through, the rest is
+   * refused. Read off the turn itself, so a turn followed after a restart is held the same way.
+   */
+  trial?: true;
+  /** For a trial run: a refused request, listed in the run's result rather than said at once. */
+  denied?: (line: string) => void;
 };
 
 export type AcpPermissionHook = (request: AcpPermissionRequest) => void;
@@ -260,8 +268,10 @@ export function acpPermissionRequestOf(
   row: AcpTurnRow,
   frame: Record<string, unknown>,
 ): AcpPermissionRequest {
-  const runRef = acpPromptOf(row).runRef ?? `acp-${row.turnId}`;
+  const prompt = acpPromptOf(row);
+  const runRef = prompt.runRef ?? `acp-${row.turnId}`;
   return {
+    ...(prompt.trial ? { trial: true as const } : {}),
     frame,
     tenantId: row.tenantId,
     ownerUserId: row.tenantId,
@@ -373,6 +383,12 @@ export type DeviceAcpAgentConfig = {
   delivery?: AcpDelivery;
   /** How long the end waits for the hand-in ({@link ACP_DELIVERY_SETTLE_MS}). Injected for a test. */
   deliverySettleMs?: number;
+  /**
+   * A run with nobody there: a goal's (外部员工接试运行职责). It never waits in the queue: a computer
+   * that is away, or a lane still busy, ends it at once with {@link ACP_NOT_STARTED}, and the goal's
+   * engine tries again later. `trial` holds it to reading (`trialAllows`).
+   */
+  unattended?: { trial: boolean };
 };
 
 const defaultEvery = (ms: number, tick: () => void) => {
@@ -460,6 +476,13 @@ class AcpRun {
   private dueSeen = false;
   /** The turn ended and the run is settling its hand-in before it finishes. */
   private ending = false;
+  /** A trial run's refused requests, listed at its end (`trialNote`). */
+  private readonly trialDenied: string[] = [];
+  /**
+   * Held to reading (`trialAllows`): a goal's run on trial, or a turn of one this run follows after a
+   * restart (the stored turn says so), so nothing it asks for reaches a person as an approval.
+   */
+  private readonly trial: boolean;
 
   constructor(
     private readonly config: DeviceAcpAgentConfig,
@@ -477,6 +500,9 @@ class AcpRun {
     this.cardRef =
       (config.claimed ? acpPromptOf(config.claimed).runRef : undefined) ??
       input.runId;
+    this.trial =
+      config.unattended?.trial === true ||
+      (config.claimed ? acpPromptOf(config.claimed).trial === true : false);
   }
 
   private log(message: string) {
@@ -637,8 +663,25 @@ class AcpRun {
         deviceId: config.deviceId,
         turnId,
         // This run's card waits for the run that does the work (`acp.queued`, `adoptRunnerCard`).
-        prompt: { content: this.prompt, runRef: input.runId },
+        prompt: {
+          content: this.prompt,
+          runRef: input.runId,
+          ...(config.unattended?.trial ? { trial: true } : {}),
+        },
       };
+      /*
+       * Away from every server: it does not wait in the queue (nobody is there to see it start), the
+       * goal's engine tries again later. Online on another server: queued as a person's turn is, and
+       * that server runs it, held to reading by its stored prompt (`trial`).
+       */
+      if (
+        config.unattended &&
+        !config.reachable() &&
+        !(await this.onlineElsewhere())
+      ) {
+        this.notStarted(`${this.name}的电脑现在不在线，这一轮没有开始。`);
+        return;
+      }
       if (!config.reachable()) {
         await turns.enqueue(turn);
         await config.delivery?.queued(this.deliveryTurn, "conversation");
@@ -669,6 +712,18 @@ class AcpRun {
         next?.turnId !== turnId ||
         !(await turns.claim(config.tenantId, turnId))
       ) {
+        /*
+         * Nobody is waiting for it: it is not left in the lane, and the goal tries again later. Taken
+         * back only while it is still queued (the claim is the check): one the computer's return
+         * started meanwhile goes on, as a person's would.
+         */
+        if (config.unattended && (await turns.claim(config.tenantId, turnId))) {
+          await turns.setStatus(config.tenantId, turnId, "cancelled");
+          this.notStarted(
+            `${this.name}在这个对话里还有一件活没做完，这一轮没有开始。`,
+          );
+          return;
+        }
         // A cloud employee's older turn may be one nobody here follows any more: ask its computer.
         config.resume?.();
         this.queued(
@@ -880,6 +935,14 @@ class AcpRun {
             runRef: this.cardRef,
             progress: { done: [...this.done], files: [...this.changed] },
             say: (text) => this.say(text),
+            ...(this.trial
+              ? {
+                  trial: true as const,
+                  denied: (line: string) => {
+                    this.trialDenied.push(line);
+                  },
+                }
+              : {}),
           });
         } catch (error) {
           this.log(
@@ -939,6 +1002,32 @@ class AcpRun {
     for (const event of this.note(text)) this.emit(event);
   }
 
+  /** An unattended run that did not start: one sentence, as the run's error, with its code. */
+  private notStarted(message: string) {
+    this.handle.resolve();
+    this.finish([
+      {
+        type: EventType.RUN_ERROR,
+        message,
+        code: runErrorCode("ACP_NOT_STARTED"),
+      } as BaseEvent,
+    ]);
+  }
+
+  /** A trial run's refused requests, as one note at its end: what it would have done. */
+  private trialNote(): BaseEvent[] {
+    if (this.trialDenied.length === 0) return [];
+    const shown = this.trialDenied.slice(0, 30);
+    const more = this.trialDenied.length - shown.length;
+    return this.note(
+      [
+        "试运行，下面这些它本来要做，没有执行：",
+        ...shown.map((line) => `- ${line}`),
+        ...(more > 0 ? [`- 另有 ${more} 项`] : []),
+      ].join("\n"),
+    );
+  }
+
   private end(frame: Record<string, unknown>) {
     // Over before its prompt was written (reconciled away): there is nothing to put back.
     this.handle.resolve();
@@ -970,12 +1059,13 @@ class AcpRun {
     }
     const { delivery } = this.config;
     if (!delivery) {
-      this.finish([this.finished()]);
+      this.finish([...this.trialNote(), this.finished()]);
       return;
     }
     // The hand-in is settled before the run ends: the round is still the card's until then.
     this.ending = true;
     for (const event of this.translator.close()) this.out(event);
+    for (const event of this.trialNote()) this.emit(event);
     const turn = this.deliveryTurn;
     const cap = this.config.deliverySettleMs ?? ACP_DELIVERY_SETTLE_MS;
     void (async () => {
@@ -1213,7 +1303,13 @@ export const ACP_UNAVAILABLE_REASON = "外部员工在这台服务器上还不�
  */
 export function deviceAcpAgentFor(
   employee: DeviceAcpEmployee,
-  options: { tenantId: string; claimed?: AcpTurnRow; adopted?: boolean },
+  options: {
+    tenantId: string;
+    claimed?: AcpTurnRow;
+    adopted?: boolean;
+    /** A goal's run, with nobody there (`DeviceAcpAgentConfig.unattended`). */
+    unattended?: { trial: boolean };
+  },
 ): DeviceAcpAgent | null {
   const runtime = installed;
   if (!runtime) return null;
@@ -1269,6 +1365,7 @@ export function deviceAcpAgentFor(
     ...(runtime.delivery ? { delivery: runtime.delivery } : {}),
     ...(options.claimed ? { claimed: options.claimed } : {}),
     ...(options.claimed && options.adopted ? { adopted: true } : {}),
+    ...(options.unattended ? { unattended: options.unattended } : {}),
   });
 }
 

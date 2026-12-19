@@ -11,6 +11,7 @@ import { EMPTY } from "rxjs";
 import {
   ACP_WAITING_MS,
   type AcpPermissionRequest,
+  acpPermissionRequestOf,
   BUN_IDLE_TIMEOUT_MS,
   createAcpSessionHints,
   createAcpTurnStarter,
@@ -43,6 +44,7 @@ import {
 } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { runErrorCode } from "../src/wire-codes";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -687,6 +689,126 @@ describe("DeviceAcpAgent", () => {
     const run = watch(cloned, input("离线时"));
     await until(() => run.state.done, "the run to end");
     expect(texts(run.events)).toContain("小码的电脑现在离线");
+  });
+});
+
+describe("a goal's run on trial (外部员工接试运行职责)", () => {
+  const NOT_STARTED = runErrorCode("ACP_NOT_STARTED");
+
+  test("a computer that is away ends the run at once, with nothing queued", async () => {
+    const t = setup({ reachable: false });
+    const run = watch(
+      t.agent({ unattended: { trial: true } }),
+      input("看看新来的 issue"),
+    );
+    await until(() => run.state.done, "the run to end");
+    expect(run.events.at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: NOT_STARTED,
+      message: "小码的电脑现在不在线，这一轮没有开始。",
+    });
+    expect(t.turns.rows).toHaveLength(0);
+    expect(t.down).toHaveLength(0);
+    expect(t.ticks.size).toBe(0);
+  });
+
+  test("a computer online on another server takes the turn there, still on trial", async () => {
+    const t = setup({ reachable: false });
+    const run = watch(
+      t.agent({
+        unattended: { trial: true },
+        onlineElsewhere: async () => true,
+      }),
+      input("看看新来的 issue"),
+    );
+    await until(() => run.state.done, "the run to end");
+    expect(run.events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(texts(run.events)).toBe("小码的这件活已排队，马上开始。");
+    expect(t.turns.rows).toHaveLength(1);
+    expect(t.turns.rows[0]).toMatchObject({
+      status: "queued",
+      prompt: { trial: true },
+    });
+  });
+
+  test("a lane still busy ends the run at once, and its turn is not left waiting", async () => {
+    const t = setup();
+    const first = watch(t.agent(), input("第一件"));
+    await until(() => t.sent("acp.open").length === 1, "acp.open");
+    const goal = watch(
+      t.agent({ unattended: { trial: true } }),
+      input("看看新来的 issue"),
+    );
+    await until(() => goal.state.done, "the goal's run to end");
+    expect(goal.events.at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: NOT_STARTED,
+    });
+    expect(t.turns.rows.map((row) => row.status)).toEqual([
+      "sent",
+      "cancelled",
+    ]);
+    first.subscription.unsubscribe();
+  });
+
+  test("its turn is stored on trial, asks nobody, and ends with what it would have done", async () => {
+    const t = setup();
+    const permissions: AcpPermissionRequest[] = [];
+    const run = watch(
+      t.agent({
+        unattended: { trial: true },
+        onPermission: (request) => permissions.push(request),
+      }),
+      input("看看新来的 issue"),
+    );
+    await until(() => t.sent("acp.open").length === 1, "acp.open");
+    await t.device({ type: "acp.session", sessionId: "s", loaded: true });
+    await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+    const turnId = String(t.sent("acp.prompt")[0]?.turnId);
+    expect(t.turns.rows[0]?.prompt).toMatchObject({ trial: true });
+    await t.device({ type: "acp.turn.ack", turnId });
+    await t.device({
+      type: "acp.permission.request",
+      turnId,
+      requestId: "req-1",
+      toolCall: { toolCallId: "call-1", kind: "edit", title: "Edit src/a.ts" },
+      options: [{ optionId: "allow", kind: "allow_once", name: "Allow" }],
+      facts: { insideWorkdir: true, paths: ["src/a.ts"] },
+    });
+    expect(permissions).toHaveLength(1);
+    expect(permissions[0]?.trial).toBe(true);
+    // The bridge refuses it and hands its sentence back for the run's end.
+    permissions[0]?.denied?.("小码想要改文件：Edit src/a.ts");
+    await t.device(chunk(1, turnId, "看完了。"));
+    await t.device(end(turnId));
+    await until(() => run.state.done, "the run to end");
+    expect(run.events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(texts(run.events)).toBe(
+      "看完了。试运行，下面这些它本来要做，没有执行：\n- 小码想要改文件：Edit src/a.ts",
+    );
+  });
+
+  test("a turn followed after a restart keeps its trial; any other is not on trial", () => {
+    const row = (prompt: unknown) =>
+      ({
+        tenantId: "tenant-a",
+        agentId: "agent-1",
+        threadId: "thread-1",
+        deviceId: "laptop",
+        turnId: "turn-9",
+        prompt,
+      }) as unknown as AcpTurnRow;
+    const frame = { requestId: "req-1" };
+    expect(
+      acpPermissionRequestOf(
+        row({ content: [], runRef: "run-1", trial: true }),
+        frame,
+      ).trial,
+    ).toBe(true);
+    expect(
+      acpPermissionRequestOf(row({ content: [], runRef: "run-1" }), frame)
+        .trial,
+    ).toBeUndefined();
   });
 });
 

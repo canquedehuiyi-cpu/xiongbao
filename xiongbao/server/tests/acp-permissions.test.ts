@@ -8,6 +8,7 @@ import {
 import { offersStandingRule } from "@xiongbao/shared/standing-rule";
 import {
   strictCharacters,
+  strictlyReadOnly,
   strictlySafe,
 } from "../src/agents/acp/command-allowlist";
 import {
@@ -17,6 +18,7 @@ import {
   classifyRequest,
   optionFor,
   resolvePermission,
+  trialAllows,
 } from "../src/agents/acp/permissions";
 import { decideAction } from "../src/approvals/policy";
 import type {
@@ -1418,5 +1420,180 @@ describe("optionFor", () => {
     );
     // Nothing close: cancelled.
     expect(optionFor([option("a2", "allow_always")], "reject_once")).toBeNull();
+  });
+});
+
+describe("layer 0: a goal on trial never asks, reads and refuses the rest", () => {
+  const allows = async (
+    request: AcpPermissionAsk,
+    options: {
+      policy?: ReturnType<typeof engine>;
+      employeeRules?: Record<AcpRuleKey, string>;
+    } = {},
+  ) => {
+    const classified = classifyRequest(request);
+    return trialAllows(
+      classified,
+      await (options.policy ?? engine())(classified.candidate),
+      options.employeeRules ?? rules(),
+    );
+  };
+  const read = (path: string, inside: boolean | null = true) =>
+    ask({
+      kind: "read",
+      title: `Read ${path}`,
+      rawInput: { path },
+      facts: { insideWorkdir: inside, paths: [path] },
+    });
+
+  test("only lines that read are read-only", () => {
+    for (const command of [
+      "git status",
+      "git log --oneline -20",
+      "git diff --stat",
+      "git diff --name-only main",
+      "git show --stat HEAD",
+      "git branch -a",
+      "ls -la src",
+      "cat README.md",
+      "grep -n login src/app.ts",
+      "find src -name app.ts",
+      "node --version",
+    ])
+      expect({ command, readOnly: strictlyReadOnly(command) }).toEqual({
+        command,
+        readOnly: true,
+      });
+    for (const command of [
+      "git add -A",
+      "git commit -m wip",
+      "git",
+      "npm test",
+      "npm install",
+      "bun test",
+      "make build",
+      "cargo test",
+      "tsc --noEmit",
+      "cat .env",
+      "cat ../secret.txt",
+      "cat /etc/passwd",
+      "find src -delete",
+      "find src -exec rm",
+      // What git prints of files nobody named: a revision reads as a path.
+      "git log -p",
+      "git diff",
+      "git diff main",
+      "git show HEAD",
+      "git grep -n password",
+      "ls | sh",
+      "cat a.txt > b.txt",
+      "git status; rm -rf src",
+      "rm -rf build",
+    ])
+      expect({ command, readOnly: strictlyReadOnly(command) }).toEqual({
+        command,
+        readOnly: false,
+      });
+  });
+
+  test("reading inside the working folder, and a read-only command there, go through", async () => {
+    expect(await allows(read("src/app.ts"))).toBe(true);
+    expect(
+      await allows(
+        ask({
+          kind: "search",
+          title: "Search login",
+          rawInput: { query: "login" },
+          facts: { insideWorkdir: true, paths: ["src"] },
+        }),
+      ),
+    ).toBe(true);
+    expect(await allows(run("git status"))).toBe(true);
+    expect(await allows(run("grep -n login src/app.ts"))).toBe(true);
+  });
+
+  test("changing, building, testing, going online or leaving the folder is refused", async () => {
+    expect(await allows(ask())).toBe(false);
+    expect(
+      await allows(
+        ask({
+          kind: "delete",
+          title: "Delete src/app.ts",
+          rawInput: { path: "src/app.ts" },
+        }),
+      ),
+    ).toBe(false);
+    for (const command of [
+      "npm test",
+      "git commit -m wip",
+      "git push origin main",
+      "curl https://example.com",
+      "rm -rf build",
+      "cat .env",
+    ])
+      expect({ command, allowed: await allows(run(command)) }).toEqual({
+        command,
+        allowed: false,
+      });
+    expect(await allows(run("git status", false))).toBe(false);
+    expect(await allows(read("notes.txt", false))).toBe(false);
+    expect(await allows(read("notes.txt", null))).toBe(false);
+    expect(
+      await allows(
+        ask({
+          kind: "fetch",
+          title: "Fetch https://example.com",
+          rawInput: { url: "https://example.com" },
+          facts: { insideWorkdir: null, paths: [] },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      await allows(
+        ask({
+          kind: "switch_mode",
+          title: "Switch to full access",
+          rawInput: {},
+          facts: { insideWorkdir: null, paths: [] },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      await allows(
+        ask({
+          kind: "other",
+          title: "Something else",
+          rawInput: {},
+          facts: { insideWorkdir: true, paths: [] },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  test("a read still meets every floor and rule: secrets, a rule that refuses or asks, no answer", async () => {
+    expect(await allows(read(".env"))).toBe(false);
+    expect(await allows(read("id_rsa"))).toBe(false);
+    expect(
+      await allows(read("src/app.ts"), {
+        policy: engine({ personal: [rule("deny")] }),
+      }),
+    ).toBe(false);
+    expect(
+      await allows(read("src/app.ts"), {
+        policy: engine({ team: [teamRule("ask")] }),
+      }),
+    ).toBe(false);
+    const classified = classifyRequest(read("src/app.ts"));
+    expect(trialAllows(classified, undefined, rules())).toBe(false);
+  });
+
+  test("a hirer who asks before every command is not overruled; reading still goes through", async () => {
+    const askFirst = rules({ runCommand: "ask" });
+    expect(await allows(run("git status"), { employeeRules: askFirst })).toBe(
+      false,
+    );
+    expect(await allows(read("src/app.ts"), { employeeRules: askFirst })).toBe(
+      true,
+    );
   });
 });

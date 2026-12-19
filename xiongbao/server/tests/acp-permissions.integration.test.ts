@@ -152,6 +152,7 @@ const OPTIONS = [
 async function harness(
   hirer: AgentActor,
   permissions: Record<string, string> = {},
+  options: { trial?: boolean } = {},
 ) {
   const profile = await runAsTenant(hirer.id, () =>
     profileStore.create(hirer, {
@@ -236,6 +237,7 @@ async function harness(
     onPermission: (request: AcpPermissionRequest) => {
       pending.push(bridge.onRequest(request));
     },
+    ...(options.trial ? { unattended: { trial: true } } : {}),
     log: () => undefined,
   });
   const events: BaseEvent[] = [];
@@ -320,6 +322,7 @@ async function harness(
     turnId,
     threadId,
     events,
+    subscription,
     device,
     request,
     answers,
@@ -504,6 +507,73 @@ describe("an external employee's permission requests", () => {
     expect(answers()).toEqual([
       expect.objectContaining({ requestId: "req-mode", optionId: "no" }),
     ]);
+  });
+
+  test("a goal on trial asks nobody: it reads, refuses the rest, and lists it at the end", async () => {
+    const hirer = await person("hirer");
+    const { device, request, turnId, approvals, answers, card, events } =
+      await harness(hirer, {}, { trial: true });
+    await request("req-status", "git status");
+    await request("req-push", "git push origin main");
+    await request("req-test", "npm test");
+    await device({
+      type: "acp.permission.request",
+      turnId,
+      requestId: "req-env",
+      toolCall: {
+        toolCallId: "read-env",
+        kind: "read",
+        title: "Read .env",
+        rawInput: { path: ".env" },
+      },
+      options: OPTIONS,
+      facts: { insideWorkdir: true, paths: [".env"] },
+    });
+    await device({
+      type: "acp.permission.request",
+      turnId,
+      requestId: "req-read",
+      toolCall: {
+        toolCallId: "read-app",
+        kind: "read",
+        title: "Read src/app.ts",
+        rawInput: { path: "src/app.ts" },
+      },
+      options: OPTIONS,
+      facts: { insideWorkdir: true, paths: ["src/app.ts"] },
+    });
+    expect(await approvals()).toHaveLength(0);
+    expect(answers().map((frame) => [frame.requestId, frame.optionId])).toEqual(
+      [
+        ["req-status", "yes"],
+        ["req-push", "no"],
+        ["req-test", "no"],
+        ["req-env", "no"],
+        ["req-read", "yes"],
+      ],
+    );
+    // Nothing waits for a person: the card keeps running.
+    expect((await card()).status).toBe("running");
+    await device({
+      type: "acp.turn.end",
+      turnId,
+      stopReason: "end_turn",
+      interrupted: false,
+    });
+    await until(
+      () => events.some((event) => event.type === EventType.RUN_FINISHED),
+      "the run to finish",
+    );
+    const said = events
+      .filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+      .map((event) => String((event as { delta?: unknown }).delta))
+      .join("");
+    expect(said).toContain("试运行，下面这些它本来要做，没有执行：");
+    expect(said).toContain("git push origin main");
+    expect(said).toContain("npm test");
+    expect(said).toContain("Read .env");
+    expect(said).not.toContain("git status");
+    expect(said).not.toContain("src/app.ts");
   });
 
   test("a file request on a file that may hold secrets asks every time, once only, even inside the working folder", async () => {

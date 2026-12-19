@@ -205,16 +205,12 @@ export function BotSettingsRows({ agent }: { agent: AgentProfile }) {
    * personal edition has neither.
    */
   /*
-   * 外部员工这一步不接长期职责和定时任务（外部员工规格「不做」：没有人在场批它的许可请求，服务器对它
-   * 一律 409），这两行对它不画。
+   * 外部员工这一步不接定时任务（外部员工规格「不做」：没有人在场批它的许可请求，服务器对它一律 409），
+   * 这一行对它不画。长期职责照画：它的长期职责只能试运行，只读不动手，不用问人。
    */
   const offered = takesUnattendedWork(agent)
     ? allRows
-    : allRows.filter(
-        (row) =>
-          row.to !== "/bots/$agentId/responsibilities" &&
-          row.to !== "/bots/$agentId/routines",
-      );
+    : allRows.filter((row) => row.to !== "/bots/$agentId/routines");
   const rows = personal
     ? offered.flatMap((row): Row[] =>
         row.to === "/bots/$agentId/access"

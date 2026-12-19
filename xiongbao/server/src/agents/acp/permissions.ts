@@ -32,7 +32,11 @@ import type { TaskProjector } from "../../tasks/projector";
 import { runAsTenant } from "../../tenant/context";
 import { ownerTenantOfBot } from "../bot-owner";
 import type { AcpPermissionRequest } from "./agent";
-import { strictCharacters, strictlySafe } from "./command-allowlist";
+import {
+  strictCharacters,
+  strictlyReadOnly,
+  strictlySafe,
+} from "./command-allowlist";
 import {
   analyseCommand,
   type CommandAnalysis,
@@ -461,6 +465,54 @@ const UNPLAIN = "看不清这条命令，先问你。";
 /** Said when a request is refused because it would leave the ask-first mode. */
 export const ACP_SWITCH_MODE_REFUSED =
   "外部员工不能自己离开「先请求许可」的模式，已拒绝。";
+
+/** The line a refused request leaves in a trial run's result. */
+export const ACP_TRIAL_NOT_DONE = "（试运行，未执行）";
+
+/**
+ * LAYER 0, A GOAL ON TRIAL (外部员工接试运行职责, step 1). Nobody is there to answer, so it never
+ * asks: it lets through reading inside the working folder (the agent's reads and searches, and a
+ * command line `strictlyReadOnly` proves only reads, unless the employee's rules ask before every
+ * command), and refuses everything else. What it lets through still meets every floor first: a file
+ * that may hold secrets, a dangerous or risky command, a rule saying no, leaving it to people or
+ * asking first, a floor the engine names. Refused, the request is listed in the run's result as
+ * something it would have done. The run's own words (`buildResponsibilityTurn`'s trial note)
+ * already told the employee it may only read.
+ */
+export function trialAllows(
+  classified: AcpClassified,
+  outcome: ApprovalPolicyOutcome | undefined,
+  employeeRules: Record<AcpRuleKey, string>,
+): boolean {
+  const { kind, rules, analysis, command } = classified;
+  if (classified.unrecognised || classified.elsewhere) return false;
+  const reading =
+    (kind === "read" || kind === "search" || kind === "think") &&
+    rules.length === 0;
+  // A hirer who wants to be asked before every command is not overruled because nobody is there.
+  const readOnlyCommand =
+    kind === "execute" &&
+    employeeRules.runCommand !== "ask" &&
+    command !== null &&
+    rules.length === 1 &&
+    rules[0] === "runCommand" &&
+    analysis?.clean === true &&
+    !analysis.writesFile &&
+    !analysis.network &&
+    !analysis.push &&
+    strictlyReadOnly(command);
+  if (!reading && !readOnlyCommand) return false;
+  if (analysis?.floor || analysis?.risky || analysis?.danger) return false;
+  if (safetyRequirement(classified.candidate)) return false;
+  // No answer from the policy engine, or one that refuses, hands it to people or asks (a floor, a
+  // custom rule, the reviewer): nobody is there to answer, so it is not done. Only the engine's own
+  // "ask before changes" default does not count, as in `resolvePermission`.
+  if (!outcome) return false;
+  if (outcome.behaviour === "deny" || outcome.behaviour === "hand_off")
+    return false;
+  if (outcome.behaviour === "ask" && outcome.source !== "default") return false;
+  return true;
+}
 
 /**
  * What XiongBao does with one permission request, layer by layer (see the top of this file).
@@ -1169,6 +1221,25 @@ export function createAcpPermissionBridge(
     );
     // Classified once: what is decided and what the approval stores are the same reading.
     const classified = classifyRequest(ask);
+    if (request.trial) {
+      // Layer 0: a goal on trial. Never asks; what it refuses is listed in the run's result.
+      const allowed = trialAllows(
+        classified,
+        await deps.policy(classified.candidate),
+        employee.rules,
+      );
+      if (turnEnded(entry)) return;
+      if (allowed) {
+        answer(entry, optionFor(entry.options, "allow_once"));
+        return;
+      }
+      answer(entry, optionFor(entry.options, "reject_once"));
+      // Listed under the run's "would have done" note; said on its own only for a followed turn.
+      const line = sentence(employee.name, kind, title);
+      if (request.denied) request.denied(line);
+      else say(entry, `${line}${ACP_TRIAL_NOT_DONE}`);
+      return;
+    }
     const decided = await resolvePermission({
       request: ask,
       classified,

@@ -39,6 +39,8 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { EXTERNAL_GOAL_TRIAL_ONLY_NOTE } from "@/lib/agents/external";
+import { agentListQueryOptions } from "@/lib/agents/queries";
 import { markdownComponents } from "@/lib/markdown";
 import {
   type ResponsibilityRecord,
@@ -123,6 +125,11 @@ export function ResponsibilityDialog({
   const [instruction, setInstruction] = useState(goal.instruction);
   const [successCriteria, setSuccessCriteria] = useState(goal.successCriteria);
   const triggers = useQuery(triggersQueryOptions(goal.id));
+  // 外部员工的长期职责只能试运行：开关锁定（服务器同样拒绝关掉）。
+  const bots = useQuery(agentListQueryOptions());
+  const external = Boolean(
+    bots.data?.find((bot) => bot.id === goal.agentId)?.external,
+  );
   const action = useMutation(responsibilityActionMutationOptions(queryClient));
   const edit = useMutation(updateResponsibilityMutationOptions(queryClient));
   const standing = [
@@ -195,16 +202,18 @@ export function ResponsibilityDialog({
                   <ItemContent>
                     <ItemTitle>试运行</ItemTitle>
                     <ItemDescription>
-                      {goal.trial
-                        ? "员工只读不动手，每次把本来会做的事列出来。看着没问题，关掉它就转为正式。"
-                        : "已转为正式，员工会真的去做。打开它就回到只读的试运行。"}
+                      {external && goal.trial
+                        ? EXTERNAL_GOAL_TRIAL_ONLY_NOTE
+                        : goal.trial
+                          ? "员工只读不动手，每次把本来会做的事列出来。看着没问题，关掉它就转为正式。"
+                          : "已转为正式，员工会真的去做。打开它就回到只读的试运行。"}
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions>
                     <Switch
                       aria-label="试运行"
                       checked={goal.trial}
-                      disabled={edit.isPending}
+                      disabled={edit.isPending || (external && goal.trial)}
                       onCheckedChange={(trial: boolean) =>
                         edit.mutate({ id: goal.id, patch: { trial } })
                       }

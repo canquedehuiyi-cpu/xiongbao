@@ -1,7 +1,7 @@
 /*
  * 外部员工招进来以后（外部员工 Task 11）：通讯录卡片、员工名片、对话顶栏上的「外部员工 · Codex」标记；名片上
  * 在哪台电脑、本机智能体「不会请求许可」的警示，「配置」去招聘设置的编辑态；顶栏副标题「状态 · 此刻 · 在
- * <电脑名> 上」和「看它的屏幕」；消息列表顶上的离线提示条；例行任务、长期职责这些入口对它不显示。
+ * <电脑名> 上」和「看它的屏幕」；消息列表顶上的离线提示条；例行任务的入口对它不显示，长期职责照显示（只能试运行）。
  *
  * 页面、路由、查询都是真的，接口由下面的假 fetch 按产品接口的形状回答。
  */
@@ -624,12 +624,13 @@ describe("消息列表", () => {
 });
 
 describe("没人在场的活", () => {
-  test("routine/duty entries are hidden for an external employee", async () => {
+  test("the routine entry is hidden for an external employee; its goals (trial only) are not", async () => {
     answers.set("GET /api/routines", { routines: [] });
     answers.set("GET /api/responsibilities", { responsibilities: [] });
     const { view } = renderAt("/", () => <BotSettingsRows agent={CODEX} />);
     await view.findByText("这位员工的设置");
-    expect(view.queryByRole("link", { name: /长期职责/ })).toBeNull();
+    // 长期职责照列：外部员工的长期职责只能试运行，只读不动手，不用问人。
+    expect(view.getByRole("link", { name: /长期职责/ })).toBeTruthy();
     expect(view.queryByRole("link", { name: /定时任务/ })).toBeNull();
     // What it can still be set up with stays.
     expect(view.getByRole("link", { name: /设置/ })).toBeTruthy();

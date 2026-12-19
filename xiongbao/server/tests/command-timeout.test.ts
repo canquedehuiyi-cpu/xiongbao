@@ -178,8 +178,10 @@ describe("how long a headless turn may run", () => {
       optionsOf(index, "const proactiveEngine = createProactiveEngine({"),
     ).toContain("turnTimeoutMs: 3 * 60_000");
     expect(index).toContain('turnTimeoutMs: turnTimeoutFor("patrol")');
-    expect(source("responsibilities", "wiring.ts")).toContain(
-      'turnTimeoutMs: turnTimeoutFor("patrol")',
+    // A goal's patrol keeps the light clock; an external employee's goal run, the working one.
+    const goals = source("responsibilities", "wiring.ts");
+    expect(goals).toContain(
+      'turnTimeoutMs: external\n            ? turnTimeoutFor("unattended")\n            : turnTimeoutFor("patrol")',
     );
   });
 

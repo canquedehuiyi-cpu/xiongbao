@@ -10,6 +10,7 @@ import {
   type TaskProjector,
 } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
 import type { ResponsibilityRunContext, ResponsibilityStore } from "./types";
 
@@ -85,6 +86,13 @@ export const FAILURE_LIMIT = 10;
 export function passedBeforeAnyTool(error: unknown): boolean {
   return worthTryingAgain(error) && askedForAToolBefore(error) === false;
 }
+
+/**
+ * Why an external employee's goal run was skipped: its computer stayed away for every try
+ * (`FAILED_RETRY`'s waits). Not a failure: nothing broke and nothing was spent.
+ */
+export const COMPUTER_STAYED_AWAY =
+  "员工的电脑一直不在线，这一轮没有开始，什么都没做。电脑上线后的下一个事件会照常处理。";
 
 export const PAUSED_AFTER_FAILURES =
   "This goal has failed ten times in a row, so I have paused it. Ask me to resume it when whatever it needs is working.";
@@ -465,6 +473,53 @@ export function createResponsibilityEngine(options: {
                   "Responsibility work lease was lost before the run could wait.",
                 );
               report.busy.push(runId);
+            }
+          } else if (
+            !lostLease &&
+            error instanceof Error &&
+            isRunErrorCode(
+              (error as Error & { code?: unknown }).code,
+              "ACP_NOT_STARTED",
+            )
+          ) {
+            /*
+             * AN EXTERNAL EMPLOYEE'S COMPUTER WAS AWAY, OR STILL BUSY IN THIS CONVERSATION. Nothing
+             * started there and nothing was sent: the run goes back to queued and waits as a failed
+             * one would (`FAILED_RETRY`), counted on its own. Once the waits are spent it is skipped,
+             * not failed: a computer that is off is no broken goal, so the fatigue rule never sees it.
+             */
+            const waited = Number(
+              (item.payload as { offlineRetries?: unknown }).offlineRetries ??
+                0,
+            );
+            const tries = Number.isFinite(waited) ? waited : 0;
+            if (tries >= failedRetry.tries) {
+              await store.settleRun(runId, {
+                status: "skipped",
+                error: COMPUTER_STAYED_AWAY,
+              });
+              report.skipped.push(runId);
+              await closeCard(true);
+            } else if (!(await store.requeueRun(runId))) {
+              report.skipped.push(runId);
+            } else {
+              released = await queue.release({
+                kind: RESPONSIBILITY_RUN_KIND,
+                key: item.key,
+                owner: input.owner,
+                delayMs: Math.min(
+                  failedRetry.firstMs * 2 ** tries,
+                  failedRetry.maxMs,
+                ),
+                reason: errorText(error),
+                uncounted: true,
+                payload: { offlineRetries: tries + 1 },
+              });
+              if (!released)
+                throw new Error(
+                  "Responsibility work lease was lost before the run could wait for its computer.",
+                );
+              report.retrying.push({ runId, error: errorText(error) });
             }
           } else {
             const reason = errorText(error);

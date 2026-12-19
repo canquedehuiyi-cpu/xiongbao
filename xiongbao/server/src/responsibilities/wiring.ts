@@ -2,6 +2,7 @@ import { buildResponsibilityTurn } from "@xiongbao/shared/responsibility-turn";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { ComponentCatalog } from "@xiongbao/toolkit/ports";
 import { z } from "zod";
+import { isExternalEmployee } from "../agents/acp/external";
 import { canUseComputer } from "../agents/computer-access";
 import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
@@ -124,9 +125,20 @@ export function createServerResponsibilityEngine(deps: {
           responsibilityRunId: context.runId,
           ...(context.trial ? { trial: true } : {}),
         });
+        /*
+         * An external employee works on its hirer's computer, in its own agent, and is slower than a
+         * patrol's light clock allows: its goal's run keeps the working clock (外部员工接试运行职责).
+         */
+        const external = await isExternalEmployee(
+          database,
+          context.ownerUserId,
+          context.agentId,
+        ).catch(() => false);
         const runner = createTurnRunner({
           // A responsibility's patrol is a light turn and keeps the light clock (期五).
-          turnTimeoutMs: turnTimeoutFor("patrol"),
+          turnTimeoutMs: external
+            ? turnTimeoutFor("unattended")
+            : turnTimeoutFor("patrol"),
           maxToolSegments: toolSegmentsFor("patrol"),
           admission: serverTurnAdmission,
           intelligence: routineIntelligence,
