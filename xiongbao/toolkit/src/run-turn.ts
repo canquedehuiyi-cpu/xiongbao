@@ -97,6 +97,12 @@ export type TurnRunner = (input: {
     messageId: string;
   };
   userMessage?: Message;
+  /**
+   * The id of the message this turn frames from `instruction`, when the caller runs the same work
+   * again. A turn whose message the thread already holds does not add it twice (see
+   * {@link turnMessages}). Absent, a fresh id. Ignored with `userMessage` or `continuation`.
+   */
+  turnMessageId?: string;
   /** Durable inbound delivery id; reused by lock, runner and emitted events. */
   runId?: string;
   /**
@@ -376,8 +382,10 @@ export function turnMessages(input: {
   const { seeded, historicIds, turn, continuation } = input;
   /*
    * A turn whose message the thread already holds is a retry of it, which a failed run that got as
-   * far as persisting its input leaves behind: the message is there once, never sent twice.
+   * far as persisting its input leaves behind: the message is there once, never sent twice. It is
+   * what this turn answers, so it goes last, after whatever was said in the thread since.
    */
+  const held = seeded.findIndex((message) => message.id === turn.id);
   const messages: Message[] = continuation
     ? sanitizeSeededHistory([
         ...continuation.snapshot.messages,
@@ -389,9 +397,13 @@ export function turnMessages(input: {
         },
         ...notRunBeside(continuation),
       ])
-    : seeded.some((message) => message.id === turn.id)
-      ? seeded
-      : [...seeded, turn];
+    : held === -1
+      ? [...seeded, turn]
+      : [
+          ...seeded.slice(0, held),
+          ...seeded.slice(held + 1),
+          seeded[held] as Message,
+        ];
   return {
     messages,
     persistedInputMessages: messages.filter(
@@ -702,6 +714,24 @@ export function settle(evidence: TurnEvidence): TurnOutcome {
  * Never raised for a turn that made a hand-in its host accepts (`handedIn`) and then stopped: that
  * turn completed, with an empty reply.
  */
+/**
+ * Whether a turn that failed had asked for a tool first, keyed by the error it failed with.
+ *
+ * A failure before any tool was asked for did nothing anywhere, so its work can be done again from
+ * the start; after one, doing it again may do that thing twice. Read with {@link askedForAToolBefore}.
+ */
+const toolsBeforeFailure = new WeakMap<object, boolean>();
+
+/**
+ * Whether the turn that failed with `error` had asked for a tool before it did: `undefined` for an
+ * error no turn recorded, which a caller treats as "it may have".
+ */
+export function askedForAToolBefore(error: unknown): boolean | undefined {
+  return typeof error === "object" && error !== null
+    ? toolsBeforeFailure.get(error)
+    : undefined;
+}
+
 export class EmptyTurnError extends Error {
   constructor() {
     super("The turn finished without saying anything.");
@@ -930,7 +960,7 @@ export function createTurnRunner(options: {
     const turn =
       userMessage ??
       ({
-        id: crypto.randomUUID(),
+        id: hostTurn.turnMessageId ?? crypto.randomUUID(),
         role: "user",
         content: frameFiring(instruction),
       } as Message);
@@ -1178,6 +1208,9 @@ export function createTurnRunner(options: {
                   : "The routine's turn failed.";
               terminal = new Error(message);
               terminal.name = "RoutineTurnRunError";
+              // The sender's code, so a reader can tell whose refusal this was (`wire-codes.ts`).
+              if ("code" in event && typeof event.code === "string")
+                Object.assign(terminal, { code: event.code });
             },
             error: reject,
             complete: () => {
@@ -1243,6 +1276,20 @@ export function createTurnRunner(options: {
       componentNames: components?.names ?? new Set(),
       ...(handedIn ? { handedIn, conversation: [...agent.messages] } : {}),
     });
+    if (
+      outcome.kind === "failed" &&
+      typeof outcome.error === "object" &&
+      outcome.error !== null
+    )
+      toolsBeforeFailure.set(
+        outcome.error,
+        added.some(
+          (message) =>
+            message.role === "tool" ||
+            (message.role === "assistant" &&
+              (message.toolCalls?.length ?? 0) > 0),
+        ),
+      );
     const reply = await conclude(outcome, stopPromise, turnTimeoutMs);
     /*
      * Only here, once the turn has answered: a refused, failed or waiting turn did not finish on any

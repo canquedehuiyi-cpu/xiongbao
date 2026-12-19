@@ -196,6 +196,12 @@ export function createServerResponsibilityEngine(deps: {
           threadId: context.threadId,
           initiator,
           signal: context.signal,
+          /*
+           * The same run tried again (`FAILED_RETRY`) or picked up after a crash sends its message
+           * once: one the conversation already holds is not added twice. Counted by its events, so
+           * a run that took more events while it waited sends them, in a message of its own.
+           */
+          turnMessageId: `responsibility-turn:${context.runId}:${1 + (context.laterEvents?.length ?? 0)}`,
           ...(snapshot && toolResult
             ? {
                 continuation: {

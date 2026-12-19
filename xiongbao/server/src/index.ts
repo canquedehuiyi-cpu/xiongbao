@@ -4661,7 +4661,8 @@ await startupLifecycle.run(async (startup) => {
             report.succeeded.length ||
             report.failed.length ||
             report.waiting.length ||
-            report.busy.length
+            report.busy.length ||
+            report.retrying.length
           )
             console.info(
               JSON.stringify({ type: "responsibility-dispatch", ...report }),

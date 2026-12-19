@@ -1,6 +1,8 @@
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
+import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
 import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
+import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
   type DeliverableComponent,
@@ -30,6 +32,8 @@ export type ResponsibilityDispatchReport = {
   skipped: string[];
   /** Put back to wait for a conversation another run was using. Nothing ran. */
   busy: string[];
+  /** Put back to be tried again later: the model failed for a reason that passes, before any tool. */
+  retrying: { runId: string; error: string }[];
   failed: { runId: string; error: string }[];
 };
 
@@ -50,6 +54,44 @@ export const BUSY_RETRY: BusyRetry = {
   tries: 12,
 };
 
+/**
+ * How a run that failed for a reason that passes is tried again: after `firstMs`, doubling, never
+ * more than `maxMs` apart, at most `tries` more times. Only a run that asked for no tool before it
+ * failed, so trying again cannot do anything twice (`askedForAToolBefore`).
+ *
+ * FROM agent-autoloop, which waits five minutes and doubles to an hour. A provider's rate limit
+ * (429), a 5xx and a dropped connection are each gone within the hour as a rule; the model call
+ * already tried once more on its own by then. The defaults wait about two and a quarter hours in
+ * all, then the run fails as it always did.
+ */
+export const FAILED_RETRY: BusyRetry = {
+  firstMs: 5 * 60_000,
+  maxMs: 60 * 60_000,
+  tries: 5,
+};
+
+/**
+ * Failed runs in a row, since the goal last changed, after which it is paused (`pauseAfterFailures`).
+ * Ten, as a routine's fatigue rule: a goal whose model or integration is broken would otherwise spend
+ * on every event it is sent, failing each time.
+ */
+export const FAILURE_LIMIT = 10;
+
+/**
+ * Whether a failed turn may be tried again: it failed for a reason that passes (`worthTryingAgain`)
+ * and had asked for no tool first. A failure the turn runner did not record is treated as one that
+ * may have.
+ */
+export function passedBeforeAnyTool(error: unknown): boolean {
+  return worthTryingAgain(error) && askedForAToolBefore(error) === false;
+}
+
+export const PAUSED_AFTER_FAILURES =
+  "This goal has failed ten times in a row, so I have paused it. Ask me to resume it when whatever it needs is working.";
+
+/** How the failure of a run whose conversation stayed busy begins, so it is not counted as one that ran. */
+export const NEVER_STARTED = "This goal's conversation was busy";
+
 /** The longest a run waits in all, in whole minutes, for the sentence that says it gave up. */
 function waitedFor({ firstMs, maxMs, tries }: BusyRetry): string {
   let total = 0;
@@ -69,7 +111,8 @@ export function createResponsibilityEngine(options: {
   store: Pick<
     ResponsibilityStore,
     "ingestEvent" | "beginRun" | "settleRun" | "requeueRun"
-  >;
+  > &
+    Partial<Pick<ResponsibilityStore, "pauseAfterFailures">>;
   queue: Pick<WorkQueue, "claim" | "renew" | "finish" | "release">;
   runTurn: RunResponsibilityTurn;
   /**
@@ -91,6 +134,9 @@ export function createResponsibilityEngine(options: {
     replyText: string,
   ) => Promise<void>;
   busyRetry?: BusyRetry;
+  failedRetry?: BusyRetry;
+  /** Whether a failed turn is tried again later. Defaults to {@link passedBeforeAnyTool}. */
+  tryAgain?: (error: unknown) => boolean;
 }) {
   const {
     store,
@@ -103,6 +149,8 @@ export function createResponsibilityEngine(options: {
     accessRevokedOf,
   } = options;
   const busyRetry = options.busyRetry ?? BUSY_RETRY;
+  const failedRetry = options.failedRetry ?? FAILED_RETRY;
+  const tryAgain = options.tryAgain ?? passedBeforeAnyTool;
   return {
     ingest: (event: unknown) => store.ingestEvent(event),
     async dispatch(input: {
@@ -118,6 +166,7 @@ export function createResponsibilityEngine(options: {
         waiting: [],
         skipped: [],
         busy: [],
+        retrying: [],
         failed: [],
       };
       const items = await queue.claim({
@@ -252,6 +301,50 @@ export function createResponsibilityEngine(options: {
             );
           }
         };
+        /**
+         * The run failed for good. Then the fatigue rule, read after the failure is recorded so the
+         * count includes it: a goal failing `FAILURE_LIMIT` times in a row is paused, and says so
+         * once, in its channel. Nothing in the rule may keep the card from closing. A run that never
+         * started (its conversation stayed busy) spent nothing, so it is not what the rule is for:
+         * it neither asks nor is counted (`pauseAfterFailures`).
+         */
+        const failed = async (reason: string, { ran }: { ran: boolean }) => {
+          await store.settleRun(runId, { status: "failed", error: reason });
+          report.failed.push({ runId, error: reason });
+          let paused = false;
+          if (ran)
+            try {
+              paused = Boolean(
+                (
+                  await store.pauseAfterFailures?.(
+                    context.responsibilityId,
+                    FAILURE_LIMIT,
+                  )
+                )?.paused,
+              );
+            } catch (error) {
+              console.error(
+                JSON.stringify({
+                  type: "responsibility-fatigue-rule-failed",
+                  runId,
+                  reason: errorText(error),
+                }),
+              );
+            }
+          await closeCard(true);
+          if (paused && onReply)
+            await runAsTenant(context.tenantId, () =>
+              onReply(context, PAUSED_AFTER_FAILURES),
+            ).catch((error) =>
+              console.error(
+                JSON.stringify({
+                  type: "responsibility-fatigue-notice-failed",
+                  runId,
+                  reason: errorText(error),
+                }),
+              ),
+            );
+        };
         const controller = new AbortController();
         /** Put back on the queue to wait for its conversation, so not finished here. */
         let released = false;
@@ -348,10 +441,10 @@ export function createResponsibilityEngine(options: {
             );
             const tries = Number.isFinite(waited) ? waited : 0;
             if (tries >= busyRetry.tries) {
-              const reason = `This goal's conversation was busy for about ${waitedFor(busyRetry)}, so the run never started and nothing was done. Run the goal again when the conversation is free.`;
-              await store.settleRun(runId, { status: "failed", error: reason });
-              report.failed.push({ runId, error: reason });
-              await closeCard(true);
+              await failed(
+                `${NEVER_STARTED} for about ${waitedFor(busyRetry)}, so the run never started and nothing was done. Run the goal again when the conversation is free.`,
+                { ran: false },
+              );
             } else if (!(await store.requeueRun(runId))) {
               report.skipped.push(runId);
             } else {
@@ -375,9 +468,41 @@ export function createResponsibilityEngine(options: {
             }
           } else {
             const reason = errorText(error);
-            await store.settleRun(runId, { status: "failed", error: reason });
-            report.failed.push({ runId, error: reason });
-            await closeCard(true);
+            const waited = Number(
+              (item.payload as { failedRetries?: unknown }).failedRetries ?? 0,
+            );
+            const tries = Number.isFinite(waited) ? waited : 0;
+            /*
+             * A FAILURE THAT PASSES, BEFORE ANY TOOL, IS TRIED AGAIN LATER. The provider was
+             * rate-limited, broke or could not be reached, and the turn had asked for nothing: the
+             * run goes back to queued and its item back on the queue, uncounted, after a wait that
+             * doubles (`FAILED_RETRY`). Its card stays open meanwhile, as a busy run's does. Asked
+             * for a tool, or unknown, it fails now: doing it again might do that thing twice.
+             */
+            if (!lostLease && tries < failedRetry.tries && tryAgain(error)) {
+              if (!(await store.requeueRun(runId))) {
+                // No longer running (cancelled meanwhile): nothing to try again, as a busy run's.
+                report.skipped.push(runId);
+              } else {
+                released = await queue.release({
+                  kind: RESPONSIBILITY_RUN_KIND,
+                  key: item.key,
+                  owner: input.owner,
+                  delayMs: Math.min(
+                    failedRetry.firstMs * 2 ** tries,
+                    failedRetry.maxMs,
+                  ),
+                  reason,
+                  uncounted: true,
+                  payload: { failedRetries: tries + 1 },
+                });
+                if (!released)
+                  throw new Error(
+                    "Responsibility work lease was lost before the run could be tried again.",
+                  );
+                report.retrying.push({ runId, error: reason });
+              }
+            } else await failed(reason, { ran: true });
           }
         } finally {
           stopped = true;
