@@ -22,10 +22,16 @@ export type WindowPicture = {
   taken: { width: number; height: number };
   /** The window's bounds then, as `list-windows` gives them. */
   bounds: Rect;
+  /** Its whole title then. A browser that went to another page or tab changes nothing else. */
+  title: string;
+  /** The picture itself, as it was taken. */
+  png: Uint8Array;
 };
 
 /** Windows' invisible resize border is 7 pixels at 100 %, and grows with the display's scale. */
 const BORDER_MAX = 32;
+/** What rounding at a scale such as 125 % may put between the border's sides, in pixels. */
+const ROUNDING = 2;
 
 /** Whether pictures are laid out as `screenPoint` reads them. A Mac's has the window's shadow around it. */
 export function picturesHavePlaces(platform: DesktopPlatform): boolean {
@@ -33,8 +39,8 @@ export function picturesHavePlaces(platform: DesktopPlatform): boolean {
 }
 
 /**
- * Where a place in the picture is on the screen, in the pixels `--xy` takes; undefined when it is
- * outside the picture, or the picture's size does not fit the window's.
+ * Where a place in the picture is on the screen, in the pixels `--xy` takes; undefined when the
+ * picture's size does not fit the window's, so that nowhere in it can be told.
  *
  * On Windows a window's bounds (`GetWindowRect`) are in physical pixels and include an invisible border
  * left, right and below, which the picture leaves out: measured 520 × 360 against 506 × 353 (FACTS
@@ -43,18 +49,38 @@ export function picturesHavePlaces(platform: DesktopPlatform): boolean {
  * picture as big as the bounds (agent-desktop's older way to take one) has no border.
  */
 export function screenPoint(
-  picture: WindowPicture,
+  picture: Pick<WindowPicture, "width" | "height" | "taken" | "bounds">,
   point: DesktopPoint,
 ): DesktopPoint | undefined {
-  const { width, height, taken, bounds } = picture;
-  if (!inside({ x: 0, y: 0, width, height }, point)) return undefined;
+  const { taken, bounds } = picture;
   const side = (bounds.width - taken.width) / 2;
-  const top = bounds.height - taken.height - side;
-  if (side < 0 || side > BORDER_MAX || top < 0 || top > side) return undefined;
-  // The middle of the picture's pixel, so a picture made smaller is not read towards its top left.
+  const above = bounds.height - taken.height - side;
+  if (
+    side < 0 ||
+    side > BORDER_MAX ||
+    above < -ROUNDING ||
+    above > side + ROUNDING
+  )
+    return undefined;
+  const top = Math.min(Math.max(above, 0), side);
+  const at = takenPoint(picture, point);
   return {
-    x: Math.floor(bounds.x + side + ((point.x + 0.5) * taken.width) / width),
-    y: Math.floor(bounds.y + top + ((point.y + 0.5) * taken.height) / height),
+    x: Math.floor(bounds.x + side + at.x),
+    y: Math.floor(bounds.y + top + at.y),
+  };
+}
+
+/**
+ * A place in the picture the model saw, in the picture as it was taken. The middle of the pixel, so a
+ * picture made smaller is not read towards its top left.
+ */
+export function takenPoint(
+  { width, height, taken }: Pick<WindowPicture, "width" | "height" | "taken">,
+  point: DesktopPoint,
+): DesktopPoint {
+  return {
+    x: ((point.x + 0.5) * taken.width) / width,
+    y: ((point.y + 0.5) * taken.height) / height,
   };
 }
 
@@ -146,7 +172,8 @@ export type PlaceFound = {
  * From the innermost control there outwards, the first named one that is not a mere holder. Not told
  * (no `control`), so that the owner is asked, whenever there is any doubt: a tree that was cut short,
  * nothing there but holders (a drawn canvas, a window whose controls cannot be read), a control that
- * can be acted on and has no name, or two that lie over each other and are not both told.
+ * can be pressed and has no name, one inside it that does not say where it is, or two that lie over
+ * each other and are not both told.
  */
 export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
   const envelope = isNode(data) ? data : {};
@@ -159,13 +186,8 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
 
   /** `path`: the nodes the place is in, without the window. True when it is in this node or below. */
   const walk = (node: Node, path: Node[]): boolean => {
-    const states = Array.isArray(node.states) ? node.states : [];
     const rect = rectOf(node.bounds);
-    const here =
-      rect !== undefined &&
-      inside(rect, point) &&
-      !states.includes("hidden") &&
-      !states.includes("offscreen");
+    const here = rect !== undefined && inside(rect, point) && !unseen(node);
     const inner = here ? [...path, node] : path;
     if (here) {
       if (textOf(node.name).trim() !== "") names.push(textOf(node.name));
@@ -180,7 +202,10 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
       children.length === 0 &&
       typeof node.children_count === "number" &&
       node.children_count > 0;
-    const control = cut ? undefined : namedControl(inner);
+    const lost = children.some(
+      (child) => rectOf(child.bounds) === undefined && !unseen(child),
+    );
+    const control = cut || lost ? undefined : namedControl(inner);
     if (!control) doubt = true;
     else told ??= control;
     return true;
@@ -189,6 +214,22 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
   for (const child of childrenOf(tree)) walk(child, []);
   return { ...(told && !doubt ? { control: told } : {}), names, roles };
 }
+
+function unseen(node: Node): boolean {
+  const states = Array.isArray(node.states) ? node.states : [];
+  return states.includes("hidden") || states.includes("offscreen");
+}
+
+/** What a click does to a control that has it: pressing, choosing, opening, ticking. */
+const PRESSED: ReadonlySet<unknown> = new Set([
+  "Click",
+  "Select",
+  "Toggle",
+  "Check",
+  "Uncheck",
+  "Expand",
+  "Collapse",
+]);
 
 function textOf(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -203,16 +244,21 @@ function namedControl(path: Node[]): PlaceFound["control"] {
   for (const node of [...path].reverse()) {
     const type = textOf(node.role);
     const name = textOf(node.name);
+    const actions = Array.isArray(node.available_actions)
+      ? node.available_actions
+      : [];
     // A holder text can be put into is a text box (Notepad's page is a `document`).
-    const holder =
-      HOLDERS.has(type) &&
-      !(
-        Array.isArray(node.available_actions) &&
-        node.available_actions.includes("SetValue")
-      );
+    const holder = HOLDERS.has(type) && !actions.includes("SetValue");
     if (!holder && name.trim() !== "") return { type, name };
-    // One that can be acted on, with no name: what is around it does not say what it does.
-    if (!holder && typeof node.ref_id === "string") return undefined;
+    // One that can be pressed, with no name: what is around it does not say what it does. A page draws
+    // its icon buttons as a `group` often enough that the role does not tell.
+    if (
+      name.trim() === "" &&
+      (holder
+        ? actions.some((action) => PRESSED.has(action))
+        : typeof node.ref_id === "string")
+    )
+      return undefined;
   }
   return undefined;
 }

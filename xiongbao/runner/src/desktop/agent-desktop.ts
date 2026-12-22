@@ -64,6 +64,11 @@ export type AdRunOptions = {
   force?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * `signal` keeps it from starting, and once started it is let finish (or time out): a drag ended
+   * half way leaves the mouse button held down.
+   */
+  whole?: boolean;
 };
 
 export type AgentDesktopCli = {
@@ -465,7 +470,7 @@ export function createAgentDesktopCli(opts: {
     let onAbort: (() => void) | undefined;
     const interrupted = new Promise<"timeout" | "abort">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), timeoutMs);
-      if (signal) {
+      if (signal && !o.whole) {
         onAbort = () => resolve("abort");
         signal.addEventListener("abort", onAbort, { once: true });
       }

@@ -57,13 +57,16 @@ export const DESKTOP_CLIPBOARD_WRITE_DESCRIPTION = `Put text on the person's cli
 
 /** What the tools that take a place in the picture say about it. */
 const DESKTOP_PLACE_TERMS =
-  "Places are pixels of the picture you were shown, counted from its top left corner, with the snapshotId of that very read: call computer_desktop_snapshot with screenshot: true first, and again after every change. Windows computers only. The window must be in front (computer_desktop_focus) and not covered. The device reads what is there and asks the person when a name there reads like Send, Delete or Pay, or when it cannot tell what is there.";
+  "Places are pixels of the picture you were shown, counted from its top left corner, with the snapshotId of that very read: call computer_desktop_snapshot with screenshot: true first, and again after every change. Windows computers only. The window must be in front (computer_desktop_focus) and not covered.";
+/** What a press there is asked about. Turning a wheel presses nothing. */
+const DESKTOP_PRESS_TERMS =
+  "The device reads what is there and asks the person when a name there reads like Send, Delete or Pay, or when it cannot tell what is there.";
 
-export const DESKTOP_CLICK_AT_DESCRIPTION = `Click a place in the picture of a window on the person's own paired computer, with the real mouse. Only for what has no ref in the control tree, such as a drawn canvas or an app whose controls are not listed: whenever the control has a ref, use computer_desktop_click. button right opens a menu; count 2 double-clicks. ${DESKTOP_PLACE_TERMS} ${DESKTOP_WRITE_TERMS}`;
+export const DESKTOP_CLICK_AT_DESCRIPTION = `Click a place in the picture of a window on the person's own paired computer, with the real mouse. Only for what has no ref in the control tree, such as a drawn canvas or an app whose controls are not listed: whenever the control has a ref, use computer_desktop_click. button right opens a menu; count 2 double-clicks. ${DESKTOP_PLACE_TERMS} ${DESKTOP_PRESS_TERMS} ${DESKTOP_WRITE_TERMS}`;
 
-export const DESKTOP_SCROLL_DESCRIPTION = `Scroll in a window on the person's own paired computer: give the ref of a scroll area (or a control in one) from the latest computer_desktop_snapshot, or else windowId, snapshotId, x and y to turn the real mouse wheel over a place in the picture. Prefer the ref. amount is in wheel steps, 1 to ${DESKTOP_LIMITS.scrollMax} (3 by default). Read the window again to see what came into view. ${DESKTOP_PLACE_TERMS} ${DESKTOP_WRITE_TERMS}`;
+export const DESKTOP_SCROLL_DESCRIPTION = `Scroll in a window on the person's own paired computer: give the ref of a scroll area (or a control in one) from the latest computer_desktop_snapshot, or else windowId, snapshotId, x and y to turn the real mouse wheel over a place in the picture. Prefer the ref. amount is in wheel steps, 1 to ${DESKTOP_LIMITS.scrollMax} (3 by default). Read the window again to see what came into view. ${DESKTOP_PLACE_TERMS} The device asks the person when the wheel is over a list box, a slider or a number box, whose value it would change. ${DESKTOP_WRITE_TERMS}`;
 
-export const DESKTOP_DRAG_DESCRIPTION = `Drag with the real mouse from one place to another in the picture of one window on the person's own paired computer: to move an item, select text or draw. ${DESKTOP_PLACE_TERMS} ${DESKTOP_WRITE_TERMS}`;
+export const DESKTOP_DRAG_DESCRIPTION = `Drag with the real mouse from one place to another in the picture of one window on the person's own paired computer: to move an item, select text or draw. ${DESKTOP_PLACE_TERMS} ${DESKTOP_PRESS_TERMS} ${DESKTOP_WRITE_TERMS}`;
 
 /** The factory of `headless-tools.ts`: parses the arguments and runs as the tool call. */
 export type DesktopToolFactory = <T extends z.ZodType>(

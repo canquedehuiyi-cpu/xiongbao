@@ -219,6 +219,8 @@ export const DESKTOP_LIMITS = {
   clipboardReadMaxChars: 8_000,
   /** The longest one `desktop.wait` may wait, in seconds. */
   waitMaxSec: 30,
+  /** Windows whose latest picture the device keeps, to tell a place in it (`desktop.click_at`). */
+  picturesKept: 4,
   /** The most wheel steps one `desktop.scroll` takes. */
   scrollMax: 20,
   /** Tree depth of the read that says what is at a place in the picture: web pages nest deeply. */
@@ -342,11 +344,11 @@ export function desktopMessage(
     case "not_foreground":
       return "这个窗口不在前台，请先用 computer_desktop_focus 把它切到前台。";
     case "stale_picture":
-      return "这张截图对不上现在的窗口了（窗口动过、变了大小，或者那次读取没有截图），请带截图重新读取窗口。";
+      return "这张截图对不上现在的窗口了（窗口动过、变了大小、换了标题、那个位置的画面变了，或者那次读取没有截图），请带截图重新读取窗口。";
     case "covered":
       return "这个位置被另一个窗口挡住了，没有操作。请先把挡住它的窗口移开或关掉。";
     case "position_unsupported":
-      return "这台电脑暂时不能按截图上的位置操作，请改用控件编号。";
+      return "这个窗口暂时不能按截图上的位置操作，请改用控件编号。";
     case "outcome_unknown":
       return "不确定这一步是否已经生效，请先重新读取窗口确认。";
     case "failed":

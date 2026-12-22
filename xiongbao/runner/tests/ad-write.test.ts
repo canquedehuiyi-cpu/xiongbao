@@ -2910,8 +2910,12 @@ describe("desktop writes: the final review, round 4", () => {
   });
 });
 
-/** A blank PNG of a given size, as `screenshot` answers one. */
-function shotOf(width: number, height: number) {
+/** A black PNG of a given size, as `screenshot` answers one, with a white part when `drawn` says so. */
+function shotOf(
+  width: number,
+  height: number,
+  drawn?: { x: number; y: number; width: number; height: number },
+) {
   const chunk = (type: string, data: Buffer) => {
     const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
     const out = Buffer.alloc(body.length + 8);
@@ -2924,10 +2928,19 @@ function shotOf(width: number, height: number) {
   head.writeUInt32BE(width, 0);
   head.writeUInt32BE(height, 4);
   head.set([8, 2, 0, 0, 0], 8);
+  const line = width * 3 + 1;
+  const pixels = Buffer.alloc(line * height);
+  if (drawn)
+    for (let y = drawn.y; y < drawn.y + drawn.height; y++)
+      pixels.fill(
+        255,
+        y * line + 1 + drawn.x * 3,
+        y * line + 1 + (drawn.x + drawn.width) * 3,
+      );
   const png = Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", head),
-    chunk("IDAT", deflateSync(Buffer.alloc((width * 3 + 1) * height))),
+    chunk("IDAT", deflateSync(pixels)),
     chunk("IEND", Buffer.alloc(0)),
   ]);
   return {
@@ -3187,10 +3200,176 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
     }
     t.set("list-windows", listing(FORM));
     expect(await at(await pictured(t, false))).toEqual(stale);
+    // A picture that is not laid out as Windows' are: reading again would not help.
     t.set("screenshot", shotOf(700, 353));
-    expect(await at(await pictured(t))).toEqual(stale);
+    expect(await at(await pictured(t))).toEqual(
+      fail(desktopMessage("position_unsupported")),
+    );
     expect(t.writes()).toEqual([]);
     expect(t.trace).toEqual([]);
+  });
+
+  test("never once the window shows something else there: another page, or a list that moved on", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const stale = fail(desktopMessage("stale_picture"));
+    const at = (action: string, more: Record<string, unknown>) =>
+      t.write(action, {
+        windowId,
+        snapshotId,
+        approved: true,
+        approvedTitle: "表单",
+        ...more,
+      });
+    t.set("list-windows", listing({ ...FORM, title: "另一页" }));
+    expect(await at("desktop.click_at", click(SAVE))).toEqual(stale);
+    t.set("list-windows", listing(FORM));
+
+    t.set(
+      "screenshot",
+      shotOf(506, 353, { x: 10, y: 10, width: 80, height: 30 }),
+    );
+    expect(await at("desktop.click_at", click(SAVE))).toEqual(stale);
+    // Either end of a drag.
+    expect(
+      await at("desktop.drag", { from: { x: 330, y: 150 }, to: SAVE }),
+    ).toEqual(stale);
+    expect(t.writes()).toEqual([]);
+    // Turning the wheel does not press what is there; and elsewhere the picture still holds.
+    output(
+      await at("desktop.scroll", {
+        x: 20,
+        y: 110,
+        direction: "down",
+        amount: 1,
+      }),
+    );
+    t.set("screenshot", shotOf(506, 353));
+    const again = await pictured(t);
+    // A caret came, and something changed far from the place.
+    t.set(
+      "screenshot",
+      shotOf(506, 353, { x: 30, y: 12, width: 2, height: 20 }),
+    );
+    output(
+      await t.write(
+        "desktop.click_at",
+        click({
+          windowId: again.windowId,
+          snapshotId: again.snapshotId,
+          ...SAVE,
+        }),
+      ),
+    );
+    expect(t.writes()).toHaveLength(2);
+  });
+
+  test("approved in another window: the one approved for comes back to the front first", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const body = {
+      ...click({ windowId, snapshotId, ...EMPTY }),
+      approved: true,
+      approvedTitle: "表单",
+      approvedReason: "认不出这个位置是什么控件",
+    };
+    const focus = ["focus-window", "--window-id", "w-1"];
+    t.set("list-windows", listing({ ...FORM, is_focused: false }));
+    // Not the title the card showed: left where it is.
+    expect(
+      await t.write("desktop.click_at", { ...body, approvedTitle: "别的" }),
+    ).toEqual(fail(desktopMessage("not_foreground")));
+    expect(t.writes()).toEqual([]);
+    // It would not come: refused as before, for a key too.
+    expect(await t.write("desktop.click_at", body)).toEqual(
+      fail(desktopMessage("not_foreground")),
+    );
+    expect(
+      await t.write("desktop.key", {
+        windowId,
+        keys: "enter",
+        approved: true,
+        approvedTitle: "表单",
+      }),
+    ).toEqual(fail(desktopMessage("not_foreground")));
+    expect(t.writes()).toEqual([focus, focus]);
+
+    const front = windowsSetup(
+      {},
+      {
+        wrapCli: (cli) => ({
+          ...cli,
+          run: async (args, o) => {
+            const data = await cli.run(args, o);
+            if (args[0] === "focus-window")
+              front.set("list-windows", listing(FORM));
+            return data;
+          },
+        }),
+      },
+    );
+    await front.start();
+    const seen = await pictured(front);
+    front.set("list-windows", listing({ ...FORM, is_focused: false }));
+    output(
+      await front.write("desktop.click_at", {
+        ...body,
+        windowId: seen.windowId,
+        snapshotId: seen.snapshotId,
+      }),
+    );
+    expect(front.writes().map((args) => args.slice(0, 2))).toEqual([
+      ["focus-window", "--window-id"],
+      ["--headed", "mouse-click"],
+    ]);
+  });
+
+  test("a control's name that reads like this device's own reason approves nothing", async () => {
+    const said = "认不出这个位置是什么控件";
+    const t = windowsSetup({
+      snapshot: treeOf(node("button", `${said}；发送`, 1, [10, 10, 80, 30])),
+    });
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const asked = `控件名含「发送」：「${said}；发送」`;
+    const body = click({ windowId, snapshotId, ...SAVE });
+    expect(await t.write("desktop.click_at", body)).toEqual(
+      fail(desktopMessage("needs_approval", asked)),
+    );
+    // Approved for that button; by the time it runs, nobody can tell what is there.
+    t.set("snapshot", treeOf());
+    expect(
+      await t.write("desktop.click_at", {
+        ...body,
+        approved: true,
+        approvedTitle: "表单",
+        approvedReason: asked,
+      }),
+    ).toEqual(fail(desktopMessage("needs_approval", said)));
+    expect(t.writes()).toEqual([]);
+  });
+
+  test("a drag that has started is let finish, so the button is never left held", async () => {
+    const t = windowsSetup({ "--headed drag": { delayMs: 400 } });
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const pending = t.write("desktop.drag", {
+      windowId,
+      snapshotId,
+      from: { x: 330, y: 110 },
+      to: { x: 330, y: 150 },
+    });
+    await waitFor(() => t.writes().length === 1);
+    t.queue.push(JSON.stringify({ control: "stop", reason: "hotkey" }));
+    expect(await pending).toMatchObject({ ok: true });
+    // And the session is over all the same.
+    expect(
+      await t.write("desktop.click_at", {
+        ...click({ windowId, snapshotId, ...SAVE }),
+      }),
+    ).toEqual(fail(desktopMessage("stopped")));
   });
 
   test("never behind another window, and only in the window in front", async () => {

@@ -546,7 +546,7 @@ export function createAgentDesktopReader(opts: {
     image?: DesktopImage;
     imageError?: string;
     /** The picture as it was taken, before it was made smaller. */
-    taken?: { width: number; height: number };
+    taken?: { width: number; height: number; png: Uint8Array };
   }> {
     let data: unknown;
     try {
@@ -564,10 +564,8 @@ export function createAgentDesktopReader(opts: {
     const shot = isNode(data) ? data : {};
     if (typeof shot.data !== "string" || (shot.format ?? "png") !== "png")
       return { imageError: SCREENSHOT_UNSUPPORTED };
-    const scaled = scalePngToMaxEdge(
-      new Uint8Array(Buffer.from(shot.data, "base64")),
-      DESKTOP_LIMITS.screenshotMaxEdge,
-    );
+    const png = new Uint8Array(Buffer.from(shot.data, "base64"));
+    const scaled = scalePngToMaxEdge(png, DESKTOP_LIMITS.screenshotMaxEdge);
     if (scaled === "unsupported") return { imageError: SCREENSHOT_UNSUPPORTED };
     return {
       image: {
@@ -576,7 +574,7 @@ export function createAgentDesktopReader(opts: {
         height: scaled.height,
       },
       ...(typeof shot.width === "number" && typeof shot.height === "number"
-        ? { taken: { width: shot.width, height: shot.height } }
+        ? { taken: { width: shot.width, height: shot.height, png } }
         : {}),
     };
   }
@@ -786,13 +784,23 @@ export function createAgentDesktopReader(opts: {
         taken &&
         window.bounds &&
         kept?.snapshotId === snapshotId
-      )
+      ) {
+        const { png, ...size } = taken;
         kept.picture = {
           width: picture.image.width,
           height: picture.image.height,
-          taken,
+          taken: size,
           bounds: window.bounds,
+          title: typeof after.title === "string" ? after.title : "",
+          png,
         };
+        // Whole pictures are big: only the newest few windows keep theirs.
+        const older = [...snaps.values()].filter(
+          (snap) => snap !== kept && snap.picture,
+        );
+        for (const snap of older.slice(0, -(DESKTOP_LIMITS.picturesKept - 1)))
+          delete snap.picture;
+      }
     }
     return result;
   }

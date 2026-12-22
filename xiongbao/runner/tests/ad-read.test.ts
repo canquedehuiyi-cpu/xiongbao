@@ -585,6 +585,52 @@ describe("agent-desktop reader: snapshot", () => {
     ).toBe("no_window");
   });
 
+  test("whole pictures are kept for the newest few windows only", async () => {
+    const shown = sample("windows", "list-windows").data[0];
+    const png = Buffer.from(rgbaPng(500, 350)).toString("base64");
+    const { reader } = setup("windows", {
+      "list-windows": ok(
+        "list-windows",
+        Array.from({ length: 6 }, (_, i) => ({ ...shown, id: `w-${i}` })),
+      ),
+      screenshot: ok("screenshot", {
+        data: png,
+        format: "png",
+        width: 500,
+        height: 350,
+        scale_factor: 1,
+      }),
+    });
+    const { windows } = await reader.windows();
+    expect(windows).toHaveLength(6);
+    const read = async (at: number) => {
+      const windowId = windows[at]?.windowId ?? "";
+      const { snapshotId } = await reader.snapshot({
+        windowId,
+        screenshot: true,
+      });
+      return () => reader.picture?.(windowId, snapshotId) !== undefined;
+    };
+    await read(0);
+    const second = await read(1);
+    // Read again, the first is the newest.
+    const kept = [await read(0), await read(2), await read(3)];
+    expect([second, ...kept].map((has) => has())).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    kept.push(await read(4));
+    expect([second, ...kept].map((has) => has())).toEqual([
+      false,
+      true,
+      true,
+      true,
+      true,
+    ]);
+  });
+
   test("a screenshot is attached, scaled to 1280, or explained", async () => {
     // The sample's 1x1 picture comes back as is.
     const plain = setup("windows");

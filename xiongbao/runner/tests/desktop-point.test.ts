@@ -8,7 +8,8 @@ import {
 
 /* A place in a window's picture: where it is on the screen, and what the tree says is there. */
 
-const picture = (more: Partial<WindowPicture> = {}): WindowPicture => ({
+type Laid = Pick<WindowPicture, "width" | "height" | "taken" | "bounds">;
+const picture = (more: Partial<Laid> = {}): Laid => ({
   width: 506,
   height: 353,
   taken: { width: 506, height: 353 },
@@ -58,13 +59,16 @@ describe("screenPoint", () => {
     expect(screenPoint(left, { x: 10, y: 10 })).toEqual({ x: -983, y: 50 });
   });
 
-  test("outside the picture, or a picture that does not fit the window: nowhere", () => {
-    for (const point of [
-      { x: -1, y: 0 },
-      { x: 506, y: 0 },
-      { x: 0, y: 353 },
-    ])
-      expect(screenPoint(picture(), point)).toBeUndefined();
+  test("a border rounded by a pixel, as at 125 %, is still read", () => {
+    const rounded = picture({ taken: { width: 505, height: 353 } });
+    // 7 and 8 at the sides, 7 below: half a pixel too little above is none.
+    expect(screenPoint({ ...rounded, width: 505 }, { x: 0, y: 0 })).toEqual({
+      x: 86,
+      y: 78,
+    });
+  });
+
+  test("a picture that does not fit the window: nowhere", () => {
     for (const taken of [
       // A Mac's picture has the window's shadow around it: bigger than the bounds.
       { width: 632, height: 472 },
@@ -179,6 +183,62 @@ describe("placeIn", () => {
     );
     expect(found.control).toBeUndefined();
     expect(found.names).toEqual(["张三"]);
+  });
+
+  test("a page's icon button, a `group` with no name, is not told by the toolbar it is in", () => {
+    const at = (available_actions: string[]) =>
+      placeIn(
+        tree([
+          {
+            role: "toolbar",
+            name: "工具",
+            bounds: rect(0, 0, 200, 100),
+            children: [
+              {
+                role: "listitem",
+                name: "第一条",
+                bounds: rect(40, 40, 100, 30),
+                children: [
+                  {
+                    role: "group",
+                    ref_id: "@s1:e2",
+                    available_actions,
+                    bounds: rect(45, 45, 20, 20),
+                  },
+                ],
+              },
+            ],
+          },
+        ]),
+        HERE,
+      ).control;
+    expect(at(["Click"])).toBeUndefined();
+    // One that only scrolls or takes the focus is what holds the rest.
+    expect(at(["Scroll", "SetFocus"])).toEqual({
+      type: "listitem",
+      name: "第一条",
+    });
+  });
+
+  test("a control with something in it that does not say where it is: not told", () => {
+    const row = (child: Record<string, unknown>) =>
+      placeIn(
+        tree([
+          {
+            role: "row",
+            name: "张三",
+            bounds: rect(0, 40, 300, 30),
+            children: [child],
+          },
+        ]),
+        HERE,
+      ).control;
+    const lost = { role: "button", name: "移除", ref_id: "@s1:e2" };
+    expect(row(lost)).toBeUndefined();
+    expect(row({ ...lost, states: ["offscreen"] })).toEqual({
+      type: "row",
+      name: "张三",
+    });
   });
 
   test("two over each other: every name counts, and both must be told", () => {

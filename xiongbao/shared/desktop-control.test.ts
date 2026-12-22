@@ -139,6 +139,7 @@ describe("desktop-control protocol", () => {
       clipboardReadMaxChars: 8_000,
       waitMaxSec: 30,
       scrollMax: 20,
+      picturesKept: 4,
       pointTreeMaxDepth: 30,
     });
   });

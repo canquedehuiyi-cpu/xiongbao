@@ -283,6 +283,65 @@ function encode(
   return out;
 }
 
+/** How far around a place two pictures are compared, in pixels, and how much of it may differ. */
+const AROUND = { x: 48, y: 24 };
+const PIXEL_DIFFERS = 48;
+/** A blinking caret is under 2 % of it. */
+const PATCH_DIFFERS = 0.04;
+
+/**
+ * Whether two pictures of a window show the same thing around each of these places: a click is only
+ * as good as the picture it was chosen in. False too when either cannot be read, or their sizes differ.
+ */
+export function samePlaces(
+  before: Uint8Array,
+  now: Uint8Array,
+  places: readonly { x: number; y: number }[],
+): boolean {
+  // The same bytes, which is what a window that has not changed gives.
+  if (Buffer.compare(before, now) === 0) return true;
+  let a: Image;
+  let b: Image;
+  try {
+    a = decode(before);
+    b = decode(now);
+  } catch {
+    return false;
+  }
+  if (a.width !== b.width || a.height !== b.height) return false;
+  return places.every((place) => {
+    const [cx, cy] = [Math.floor(place.x), Math.floor(place.y)];
+    let seen = 0;
+    let differ = 0;
+    for (
+      let y = Math.max(0, cy - AROUND.y);
+      y < Math.min(a.height, cy + AROUND.y);
+      y++
+    )
+      for (
+        let x = Math.max(0, cx - AROUND.x);
+        x < Math.min(a.width, cx + AROUND.x);
+        x++
+      ) {
+        const [pa, pb] = [
+          (y * a.width + x) * a.channels,
+          (y * b.width + x) * b.channels,
+        ];
+        seen += 1;
+        for (let c = 0; c < 3; c++)
+          if (
+            Math.abs(
+              (a.pixels[pa + c] as number) - (b.pixels[pb + c] as number),
+            ) > PIXEL_DIFFERS
+          ) {
+            differ += 1;
+            break;
+          }
+      }
+    return seen > 0 && differ / seen <= PATCH_DIFFERS;
+  });
+}
+
 export function scalePngToMaxEdge(
   png: Uint8Array,
   maxEdge: number,

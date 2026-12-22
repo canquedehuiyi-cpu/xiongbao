@@ -40,6 +40,7 @@ import {
 } from "./agent-desktop";
 import type { ControlChannel } from "./control";
 import { DesktopHelperError } from "./host";
+import { samePlaces } from "./png-scale";
 import {
   inside,
   type PlaceFound,
@@ -47,6 +48,7 @@ import {
   placeIn,
   sameRect,
   screenPoint,
+  takenPoint,
   type WindowPicture,
 } from "./point";
 import type { DesktopSessions } from "./session";
@@ -117,14 +119,18 @@ import type { DesktopSessions } from "./session";
  * `desktop.scroll` (which may name a control by its ref instead: then it is a headless write like a
  * click). A place is in the picture the window's latest read took; ./point.ts turns it into a place on
  * the screen. A real pointer goes to a point, not to a control, so on top of the steps above:
- *  - only where a picture's layout is known (Windows today), the window exactly where and as big as it
- *    was (`stale_picture`), in front (`not_foreground`), and no window listed above it over the place
- *    (`covered`; `list-windows` lists front to back). None of these can be approved away.
+ *  - only where a picture's layout is known (Windows today, `position_unsupported`), the window
+ *    exactly where and as big as it was, with the same title, and for a click or a drag the same
+ *    picture around the place (`stale_picture`: an approval can take minutes, and a list may have moved
+ *    on), in front (`not_foreground`; approved, the device brings it there first, as for a key), and
+ *    no window listed above it over the place (`covered`; `list-windows` lists front to back). None of
+ *    these can be approved away.
  *  - what is there is read again at that moment (`placeIn`): an action word in any name around the
  *    place, a place where no control can be told, a wheel over a control whose value it turns, and
  *    something dropped on a bin are asked about, approved or not, unless the reason the owner approved
  *    says it.
- *  - one command, inside headed-begin/ack/end, never retried.
+ *  - one command, inside headed-begin/ack/end, never retried. A drag that has started is let finish
+ *    (half a second): ended half way, Windows would still hold the mouse button down.
  */
 
 /**
@@ -246,6 +252,8 @@ function seenInReason(reason: string): {
   self: boolean;
   title: string[];
   control: string[];
+  /** Its sentences before the control's words, whole: what this device writes and no name can. */
+  said: string[];
 } {
   const marked = (list: string) =>
     [...list.matchAll(/「([^「」]*)」/g)].map((match) => match[1] as string);
@@ -258,6 +266,7 @@ function seenInReason(reason: string): {
     self: reason.startsWith(DESKTOP_SELF_WINDOW_REASON),
     title: title ? marked(title[1] as string) : [],
     control: words ? marked(words[1] as string) : [],
+    said: head.split("；"),
   };
 }
 
@@ -373,7 +382,12 @@ type Target = {
 };
 
 /** A pointer write's places, in the picture and on the screen (a drag's start, then its end). */
-type Places = { picture: WindowPicture; screen: DesktopPoint[] };
+type Places = {
+  picture: WindowPicture;
+  points: DesktopPoint[];
+  /** Undefined when the picture does not fit the window's bounds, so nowhere in it can be told. */
+  screen: DesktopPoint[] | undefined;
+};
 
 function pointOf(value: unknown): DesktopPoint | undefined {
   if (!isNode(value)) return undefined;
@@ -395,26 +409,25 @@ function placeOfControl(control: DesktopControl | undefined): PlaceFound {
 
 /**
  * What a pointer write asks about: `found` is what is at its place (a drag's start, then its end), and
- * `seen` what the owner has approved already, from this device's own reason (its action words, and
- * the reasons whole). The words come last, as in every reason (`seenInReason` reads them there).
+ * `seen` what the owner has approved already, from this device's own reason. The words come last, as
+ * in every reason (`seenInReason` reads them there).
  */
 function pointerFindings(
   action: string,
   found: PlaceFound[],
   words: readonly string[],
-  seen: { words: string[]; reasons: string[] },
+  seen: { control: string[]; said: string[] },
 ): string[] {
   const findings: string[] = [];
   const ask = (reason: string) => {
-    if (!seen.reasons.some((one) => one.includes(reason)))
-      findings.push(reason);
+    if (!seen.said.includes(reason)) findings.push(reason);
   };
   if (action === "desktop.scroll") {
     if (
       found.some((place) => place.roles.some((role) => WHEEL_ROLES.has(role)))
     )
       ask(WHEEL_TURNS_VALUE);
-    // Turning a wheel presses nothing: a name, or none, says nothing about it.
+    // Turning a wheel presses nothing: a name, or none, says nothing about it (spec §12).
     return findings;
   }
   if (found.some((place) => !place.control)) ask(PLACE_UNKNOWN);
@@ -426,7 +439,7 @@ function pointerFindings(
   const hits = asked.filter(
     (word, index) =>
       asked.indexOf(word) === index &&
-      !seen.words.includes(word) &&
+      !seen.control.includes(word) &&
       names.some((name) => desktopWordHits(name, [word]).length > 0),
   );
   if (hits.length > 0) {
@@ -632,22 +645,19 @@ export function createAgentDesktopWriter(opts: {
       ).map(pointOf);
       const picture = reader.picture?.(windowId, text(body.snapshotId));
       if (!picture) return fail(desktopMessage("stale_picture"));
-      const screen: DesktopPoint[] = [];
+      const told: DesktopPoint[] = [];
       for (const point of points) {
-        const there = point && screenPoint(picture, point);
-        if (!there) {
-          // In the picture and yet nowhere on the screen: the picture's size does not fit the window's.
-          const fits =
-            point !== undefined && inside({ x: 0, y: 0, ...picture }, point);
-          return fail(
-            fits
-              ? desktopMessage("stale_picture")
-              : desktopMessage("failed", BAD_PLACE),
-          );
-        }
-        screen.push(there);
+        const { width, height } = picture;
+        if (!point || !inside({ x: 0, y: 0, width, height }, point))
+          return fail(desktopMessage("failed", BAD_PLACE));
+        told.push(point);
       }
-      places = { picture, screen };
+      const screen = told.flatMap((point) => screenPoint(picture, point) ?? []);
+      places = {
+        picture,
+        points: told,
+        screen: screen.length === told.length ? screen : undefined,
+      };
     }
 
     // 4. What no approval allows.
@@ -702,9 +712,34 @@ export function createAgentDesktopWriter(opts: {
     const failure = (error: unknown, changed: boolean): ActionOutcome =>
       failureIn(error, changed, windowId);
 
+    /*
+     * The owner answers a card in another window, often on this very computer, and that puts it in
+     * front. Approved, the window the card named is brought back before anything is looked at, or the
+     * approval would be spent on `not_foreground` every time. Whatever comes of it, step 5 looks.
+     */
+    if (approved && (places?.screen || action === "desktop.key"))
+      try {
+        const listed = await run(["list-windows"]);
+        const named = (Array.isArray(listed) ? listed : [])
+          .filter(isNode)
+          .find((entry) => entry.id === adWindowId && entry.pid === target.pid);
+        if (
+          named &&
+          named.is_focused !== true &&
+          clip(text(named.title), DESKTOP_LIMITS.titleMax) ===
+            body.approvedTitle
+        )
+          await run(["focus-window", "--window-id", adWindowId]);
+      } catch (error) {
+        return failure(error, false);
+      }
+
     // What is at each place, read before the window is looked at, so that look is the later one.
     let found: PlaceFound[] = [];
-    if (places) {
+    const onScreen = places?.screen ?? [];
+    /** A click or a drag: whether the picture still shows what is there. */
+    let samePicture = true;
+    if (places?.screen) {
       let tree: unknown;
       try {
         tree = await run(
@@ -720,10 +755,21 @@ export function createAgentDesktopWriter(opts: {
           ],
           { timeoutMs: DESKTOP_LIMITS.adCommandTimeoutMs },
         );
+        if (action !== "desktop.scroll") {
+          const shot = await run(["screenshot", "--window-id", adWindowId]);
+          const { picture, points } = places;
+          samePicture = samePlaces(
+            picture.png,
+            new Uint8Array(
+              Buffer.from(isNode(shot) ? text(shot.data) : "", "base64"),
+            ),
+            points.map((point) => takenPoint(picture, point)),
+          );
+        }
       } catch (error) {
         return failureIn(error, false, windowId, true);
       }
-      found = places.screen.map((point) => placeIn(tree, point));
+      found = onScreen.map((point) => placeIn(tree, point));
     }
 
     // 5. The window as it is now.
@@ -768,8 +814,14 @@ export function createAgentDesktopWriter(opts: {
           self: all.self || one.self,
           title: [...all.title, ...one.title],
           control: [...all.control, ...one.control],
+          said: [...all.said, ...one.said],
         }),
-        { self: false, title: [] as string[], control: [] as string[] },
+        {
+          self: false,
+          title: [] as string[],
+          control: [] as string[],
+          said: [] as string[],
+        },
       );
     /*
      * I1 checks a name the card showed, and the process it showed, only when the server says which
@@ -900,15 +952,20 @@ export function createAgentDesktopWriter(opts: {
     }
     if (places) {
       // None of these can be approved, so they are said before anything is asked.
-      if (!sameRect(boundsOf(live.bounds), places.picture.bounds))
+      if (
+        !sameRect(boundsOf(live.bounds), places.picture.bounds) ||
+        liveTitle !== places.picture.title ||
+        !samePicture
+      )
         return fail(desktopMessage("stale_picture"));
+      if (!places.screen) return fail(desktopMessage("position_unsupported"));
       if (live.is_focused !== true)
         return fail(desktopMessage("not_foreground"));
       const over = above
         .filter((entry) => entry.minimized !== true)
         .map((entry) => boundsOf(entry.bounds));
       if (
-        places.screen.some((point) =>
+        onScreen.some((point) =>
           over.some((rect) => rect !== undefined && inside(rect, point)),
         )
       )
@@ -920,15 +977,7 @@ export function createAgentDesktopWriter(opts: {
           action,
           places ? found : [placeOfControl(target.control)],
           allWords,
-          approved
-            ? {
-                words: reasonSeen.control,
-                reasons:
-                  typeof body.approvedReason === "string"
-                    ? [body.approvedReason]
-                    : strings(body.approvedReason),
-              }
-            : { words: [], reasons: [] },
+          approved ? reasonSeen : { control: [], said: [] },
         ),
       );
     if (findings.length > 0) return needs(findings.join("；"));
@@ -955,12 +1004,16 @@ export function createAgentDesktopWriter(opts: {
       }
     };
     /** A real pointer, with the device's mouse check paused around it. */
-    const headed = (args: string[], stdin?: string) => {
+    const headed = (args: string[], stdin?: string, whole = false) => {
       // Stopped while the headless attempt ran: no pause is announced and nothing physical runs.
       if (runSignal?.aborted) return Promise.reject(abortError());
       physical = true;
       return control.headed(() =>
-        run(args, { headed: true, ...(stdin === undefined ? {} : { stdin }) }),
+        run(args, {
+          headed: true,
+          ...(whole ? { whole } : {}),
+          ...(stdin === undefined ? {} : { stdin }),
+        }),
       );
     };
 
@@ -995,7 +1048,7 @@ export function createAgentDesktopWriter(opts: {
         case "desktop.click_at":
           data = await headed([
             "mouse-click",
-            `--xy=${xy((places as Places).screen[0] as DesktopPoint)}`,
+            `--xy=${xy(onScreen[0] as DesktopPoint)}`,
             "--button",
             body.button as string,
             "--count",
@@ -1003,25 +1056,26 @@ export function createAgentDesktopWriter(opts: {
           ]);
           break;
         case "desktop.drag": {
-          const [from, to] = (places as Places).screen as [
-            DesktopPoint,
-            DesktopPoint,
-          ];
-          data = await headed([
-            "drag",
-            `--from-xy=${xy(from)}`,
-            `--to-xy=${xy(to)}`,
-            "--duration",
-            String(DRAG_MS),
-            "--timeout-ms",
-            String(DRAG_BUDGET_MS),
-          ]);
+          const [from, to] = onScreen as [DesktopPoint, DesktopPoint];
+          data = await headed(
+            [
+              "drag",
+              `--from-xy=${xy(from)}`,
+              `--to-xy=${xy(to)}`,
+              "--duration",
+              String(DRAG_MS),
+              "--timeout-ms",
+              String(DRAG_BUDGET_MS),
+            ],
+            undefined,
+            true,
+          );
           break;
         }
         case "desktop.scroll": {
           const { direction, amount } = scroll as NonNullable<typeof scroll>;
           if (places) {
-            const { x, y } = places.screen[0] as DesktopPoint;
+            const { x, y } = onScreen[0] as DesktopPoint;
             // Up and right are positive.
             const lines =
               direction === "up" || direction === "right" ? amount : -amount;
