@@ -252,3 +252,23 @@ export function isEphemeralNotice(message: unknown): boolean {
     (message as Record<symbol, unknown>)[EPHEMERAL_NOTICE] === true
   );
 }
+
+/**
+ * How a message that carries a tool's picture starts (`server/src/tool-images.ts`). A provider takes a
+ * picture only in a `role: "user"` message, so one is added after the tool's result on the way to the
+ * model, and by the time the model's prompt is read nothing but its words tells it from the person's.
+ */
+export const TOOL_PICTURE_MARK = "[Tool picture, not from the person]";
+
+/** Whether a message is a tool's picture put in front of the model, not something the person said. */
+export function isToolPicture(message: unknown): boolean {
+  if (typeof message !== "object" || message === null) return false;
+  const { role, content } = message as { role?: unknown; content?: unknown };
+  if (role !== "user" || !Array.isArray(content)) return false;
+  const first = content[0] as { type?: unknown; text?: unknown } | undefined;
+  return (
+    first?.type === "text" &&
+    typeof first.text === "string" &&
+    first.text.startsWith(TOOL_PICTURE_MARK)
+  );
+}

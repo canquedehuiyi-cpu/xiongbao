@@ -689,6 +689,63 @@ export function parseContextWindows(body: unknown): ContextWindows {
   return found;
 }
 
+/** Whether each model of every vendor in models.dev takes images (`modalities.input`), by `vendor/id`. */
+export type ImageInputs = Map<string, boolean>;
+
+/** Reads `modalities.input` of every model of every vendor. A model that does not say is left out. */
+export function parseImageInputs(body: unknown): ImageInputs {
+  const found: ImageInputs = new Map();
+  if (!body || typeof body !== "object") return found;
+  for (const [vendor, entry] of Object.entries(
+    body as Record<string, unknown>,
+  )) {
+    const models = (entry as { models?: unknown } | null)?.models;
+    if (!models || typeof models !== "object") continue;
+    for (const [id, raw] of Object.entries(models as Record<string, unknown>)) {
+      const input = (raw as { modalities?: { input?: unknown } } | null)
+        ?.modalities?.input;
+      if (!Array.isArray(input)) continue;
+      found.set(
+        `${vendor}/${id}`,
+        input.some(
+          (kind) =>
+            typeof kind === "string" &&
+            // Written as a kind, or as the media types the lab lists.
+            (kind === "image" || kind.startsWith("image/")),
+        ),
+      );
+    }
+  }
+  return found;
+}
+
+/**
+ * Whether common models take images, from the vendors' own pages (read on 2026-12-22): DeepSeek
+ * "Models & Pricing" and "Vision", Zhipu's GLM-4.6V-Flash page, Kimi's vision guide, and Alibaba Model
+ * Studio's image understanding page. Asked before models.dev: the retired `deepseek-v4-flash` names are
+ * answered by today's Flash model, which a listing by name would not know.
+ * Keys are lower-case model names, matched whole: a host that lists `deepseek-ai/DeepSeek-V4-Flash` serves
+ * the open weights of that model, which take text only, and is left to models.dev.
+ */
+export const KNOWN_IMAGE_INPUTS: Readonly<Record<string, boolean>> = {
+  "deepseek-flash": true,
+  "deepseek-v4-flash": true,
+  "deepseek-v4-flash-vision-exp": true,
+  "deepseek-v4-pro": false,
+  "glm-4.6v": true,
+  "glm-4.6v-flash": true,
+  "kimi-k3": true,
+  "kimi-k3.1-pro": true,
+  "qwen3-vl-plus": true,
+  "qwen3.7-plus": true,
+  "qwen4-max": true,
+};
+
+/** Lines whose every chat model takes images, for a deployment that cannot reach models.dev. */
+const IMAGE_INPUT_LINES = /^(?:claude-|gemini-|gpt-(?:4o|4\.1|5|6))/;
+/** The text-only models of those lines. */
+const TEXT_ONLY = /-spark\b/;
+
 /**
  * A small table for the most common China-market models, used when the catalogue has no answer
  * (models.dev unreachable or blocked, which is normal for a deployment in China).
@@ -771,6 +828,21 @@ const HOST_VENDORS: [RegExp, string[]][] = [
 /** Failed capability reads are not retried sooner than this, so an unreachable models.dev costs nothing. */
 const CAPABILITIES_BACKOFF_MS = 10 * 60_000;
 
+/** The models.dev vendors a provider template and a custom base URL name. */
+function namedVendors(providerId: string, baseUrl?: string | null): string[] {
+  const vendors = [...templateVendors(providerId)];
+  if (baseUrl) {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      for (const [pattern, ids] of HOST_VENDORS)
+        if (pattern.test(host)) vendors.push(...ids);
+    } catch {
+      // an unparsable address names no vendor
+    }
+  }
+  return vendors;
+}
+
 /** Pure lookup: the vendor-aware match, then the name-only match when exactly one entry has it. */
 export function lookupContextWindow(
   table: ContextWindows | undefined,
@@ -780,16 +852,7 @@ export function lookupContextWindow(
 ): number | undefined {
   const bare = modelName.split("/").at(-1) ?? modelName;
   if (table) {
-    const vendors = [...templateVendors(providerId)];
-    if (baseUrl) {
-      try {
-        const host = new URL(baseUrl).hostname.toLowerCase();
-        for (const [pattern, ids] of HOST_VENDORS)
-          if (pattern.test(host)) vendors.push(...ids);
-      } catch {
-        // an unparsable address names no vendor
-      }
-    }
+    const vendors = namedVendors(providerId, baseUrl);
     for (const vendor of vendors) {
       const hit =
         table.get(`${vendor}/${modelName}`) ?? table.get(`${vendor}/${bare}`);
@@ -811,6 +874,41 @@ export function lookupContextWindow(
     }
   }
   return KNOWN_CONTEXT_WINDOWS[bare.toLowerCase()];
+}
+
+/**
+ * Whether a model takes images, or undefined when nothing says. The vendors' own pages first, then the
+ * vendor's entry in models.dev, then every entry of that name when they all agree, then the lines
+ * known to take them. Undefined is not a yes: a provider refuses the whole request for a picture its
+ * model cannot take, on this turn and every later one that carries it.
+ */
+export function lookupImageInput(
+  table: ImageInputs | undefined,
+  providerId: string,
+  modelName: string,
+  baseUrl?: string | null,
+): boolean | undefined {
+  const bare = (modelName.split("/").at(-1) ?? modelName).toLowerCase();
+  const whole = modelName.toLowerCase();
+  if (Object.hasOwn(KNOWN_IMAGE_INPUTS, whole))
+    return KNOWN_IMAGE_INPUTS[whole];
+  if (table) {
+    for (const vendor of namedVendors(providerId, baseUrl)) {
+      const hit =
+        table.get(`${vendor}/${modelName}`) ?? table.get(`${vendor}/${bare}`);
+      if (hit !== undefined) return hit;
+    }
+    const said = new Set<boolean>();
+    for (const [key, value] of table) {
+      const id = key.slice(key.indexOf("/") + 1).toLowerCase();
+      if (id === bare || id.endsWith(`/${bare}`)) said.add(value);
+    }
+    if (said.size === 1) return said.has(true);
+    if (said.size > 1) return undefined;
+  }
+  return IMAGE_INPUT_LINES.test(bare) && !TEXT_ONLY.test(bare)
+    ? true
+    : undefined;
 }
 
 /** Reads models.dev's `api.json`. Anything malformed is skipped, never thrown. */
@@ -947,6 +1045,7 @@ export function createModelCatalogue(options: {
   let attemptedAt: number | undefined;
   let capabilities: { data: Capabilities; at: number } | undefined;
   let contextWindows: ContextWindows | undefined;
+  let imageInputs: ImageInputs | undefined;
   let capabilitiesFailedAt: number | undefined;
   let capabilitiesFlight: Promise<void> | undefined;
   let inFlight: Promise<void> | undefined;
@@ -1018,6 +1117,7 @@ export function createModelCatalogue(options: {
       if (data.size === 0) throw new Error("empty");
       capabilities = { data, at: now() };
       contextWindows = parseContextWindows(body);
+      imageInputs = parseImageInputs(body);
       capabilitiesFailedAt = undefined;
     } catch (error) {
       capabilitiesFailedAt = now();
@@ -1266,6 +1366,23 @@ export function createModelCatalogue(options: {
     };
   }
 
+  /** Read models.dev again in the background when it is due; whoever asks never waits for it. */
+  function refreshCapabilitiesIfDue(): void {
+    if (
+      capabilitiesUrl &&
+      !capabilitiesFlight &&
+      !(capabilities && now() - capabilities.at < refreshMs) &&
+      !(
+        capabilitiesFailedAt !== undefined &&
+        now() - capabilitiesFailedAt < CAPABILITIES_BACKOFF_MS
+      )
+    ) {
+      capabilitiesFlight = readCapabilities().finally(() => {
+        capabilitiesFlight = undefined;
+      });
+    }
+  }
+
   let lastEarly = Number.NEGATIVE_INFINITY;
   const unsubscribe = onModelRejected(() => {
     if (now() - lastEarly < EARLY_REFRESH_MS) return;
@@ -1297,25 +1414,25 @@ export function createModelCatalogue(options: {
       modelName: string,
       baseUrl?: string | null,
     ): Promise<number | undefined> {
-      if (
-        capabilitiesUrl &&
-        !capabilitiesFlight &&
-        !(capabilities && now() - capabilities.at < refreshMs) &&
-        !(
-          capabilitiesFailedAt !== undefined &&
-          now() - capabilitiesFailedAt < CAPABILITIES_BACKOFF_MS
-        )
-      ) {
-        capabilitiesFlight = readCapabilities().finally(() => {
-          capabilitiesFlight = undefined;
-        });
-      }
+      refreshCapabilitiesIfDue();
       return lookupContextWindow(
         contextWindows,
         providerId,
         modelName,
         baseUrl,
       );
+    },
+    /**
+     * Whether a model takes images ({@link lookupImageInput}), or undefined when nothing says. Like
+     * `contextWindowFor`, it never waits on the network.
+     */
+    async acceptsImagesFor(
+      providerId: string,
+      modelName: string,
+      baseUrl?: string | null,
+    ): Promise<boolean | undefined> {
+      refreshCapabilitiesIfDue();
+      return lookupImageInput(imageInputs, providerId, modelName, baseUrl);
     },
     /** The efforts one offered model takes, or none. */
     async effortsFor(id: string): Promise<string[]> {

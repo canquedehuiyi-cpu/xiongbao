@@ -186,6 +186,7 @@ import { modelSourceFor, type RunChoice } from "./model-catalogue";
 import { observeModelConnection } from "./model-connection";
 import { contextWindowOf } from "./models/context-window";
 import { speaksDeepSeek } from "./models/deepseek-thinking";
+import { acceptsImages } from "./models/image-input";
 import { ModelNotConnectedError } from "./models/model-not-connected";
 import { modelCredentialOf } from "./models/run-credential";
 import type { AgentModelResolver } from "./models/runtime-resolver";
@@ -1814,6 +1815,25 @@ export type MarkAttachmentsSent = (
 ) => Promise<void>;
 
 /**
+ * Whether the model a built-in run speaks with takes images: the coworker's own binding when it has one
+ * (it outranks the pick, see `bindingFor`), otherwise the run's. A plan's harness takes them
+ * (`planMessages`). Undefined when the catalogue does not know the model.
+ */
+async function runTakesImages(
+  runModel: RuntimeModel,
+  bound: LanguageModel | undefined,
+): Promise<boolean | undefined> {
+  if (runModel.plan) return true;
+  if (typeof bound === "object")
+    return acceptsImages(
+      bound.provider.split(".")[0] ?? bound.provider,
+      bound.modelId,
+    );
+  if (typeof bound === "string") return acceptsImages("", bound);
+  return acceptsImages(runModel.provider, runModel.defaultModel);
+}
+
+/**
  * The same history with every attached file put in front of the model.
  *
  * USER MESSAGES ONLY. A stored reference gets into a thread by somebody attaching a file to what
@@ -2800,6 +2820,7 @@ async function buildAgent(
                 markAttachmentsSent,
               )
             : messages,
+          { acceptsImages: () => runTakesImages(runModel, runAgentModel) },
         ),
     };
     return variantFor
@@ -3498,6 +3519,7 @@ function remoteAgentWithStandingRole(
      * Then the images a tool handed back, for the same endpoint that cannot open a storage link
      * either; see `tool-images.ts`.
      */
+    const choice = chooseModel?.(input);
     return from(
       Promise.all([
         (loadAttachment
@@ -3509,8 +3531,16 @@ function remoteAgentWithStandingRole(
               markAttachmentsSent,
             )
           : Promise.resolve(history)
-        ).then((inlined) => inlineToolImages(inlined)),
-        chooseModel?.(input),
+        ).then((inlined) =>
+          inlineToolImages(inlined, {
+            // Known only where this deployment chose the harness's model.
+            acceptsImages: async () => {
+              const spoken = (await choice)?.model;
+              return spoken ? acceptsImages("", spoken) : undefined;
+            },
+          }),
+        ),
+        choice,
       ]),
     ).pipe(
       switchMap(([messages, chosen]) => {

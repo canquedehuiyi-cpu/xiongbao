@@ -1,6 +1,6 @@
 import type { BuiltInAgentClassicConfig } from "@copilotkit/runtime/v2";
 import { MODEL_TOOL_LIMIT } from "@xiongbao/shared/model-tool-limit";
-import { isEphemeralNotice } from "@xiongbao/shared/run-notices";
+import { isEphemeralNotice, isToolPicture } from "@xiongbao/shared/run-notices";
 import {
   SEARCH_TOOLS,
   TOOLS_FOUND_LINE,
@@ -705,9 +705,14 @@ function seenBySearch(
   // Where the window opens: the person's message FOUND_TURNS turns back, or the start.
   // Transient per-step notices appended as `role: "user"` by `answersOnLastStep` are never
   // persisted as user turns; skipping them avoids shifting the window on a single notice step and
-  // bouncing older found tools out and back in across consecutive requests.
+  // bouncing older found tools out and back in across consecutive requests. A tool's picture is a
+  // `user` message for the provider's sake only, and is skipped for the same reason.
   const asked = prompt.flatMap((message, index) =>
-    message.role === "user" && !isEphemeralNotice(message) ? [index] : [],
+    message.role === "user" &&
+    !isEphemeralNotice(message) &&
+    !isToolPicture(message)
+      ? [index]
+      : [],
   );
   const opens = asked[asked.length - FOUND_TURNS] ?? 0;
   let position = 0;

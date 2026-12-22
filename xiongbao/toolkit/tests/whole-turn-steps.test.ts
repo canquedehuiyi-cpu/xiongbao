@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import type { BaseEvent } from "@ag-ui/client";
+import type { BaseEvent, Message } from "@ag-ui/client";
 import type { BuiltInAgentConfiguration } from "@copilotkit/runtime/v2";
+import { TOOL_PICTURE_MARK } from "@xiongbao/shared/run-notices";
 import { parametersFor } from "../src/granted-tool";
 import { HeadlessToolsMiddleware } from "../src/headless-tools";
 import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
@@ -73,7 +74,26 @@ function askingForever(choices: (string | undefined)[]) {
   };
 }
 
-function turn(wholeTurn: boolean, maxSegments: number) {
+/** After every tool result, a picture as the server adds one: a `user` message nobody said. */
+const withPictures = async (messages: Message[]) =>
+  messages.flatMap((message) =>
+    message.role === "tool"
+      ? [
+          message,
+          {
+            id: `${message.id}-images`,
+            role: "user",
+            content: [{ type: "text", text: `${TOOL_PICTURE_MARK} A window:` }],
+          } as Message,
+        ]
+      : [message],
+  );
+
+function turn(
+  wholeTurn: boolean,
+  maxSegments: number,
+  inline?: (messages: Message[]) => Promise<Message[]>,
+) {
   const choices: (string | undefined)[] = [];
   const configuration = {
     model: askingForever(choices) as never,
@@ -91,6 +111,7 @@ function turn(wholeTurn: boolean, maxSegments: number) {
   const agent = new BuiltInAgentWithSaneHistory(configuration, {
     observe: (run) => run,
     ...(wholeTurn ? { wholeTurn: () => true } : {}),
+    ...(inline ? { inline } : {}),
   });
   let executed = 0;
   agent.use(
@@ -136,6 +157,14 @@ async function run(agent: BuiltInAgentWithSaneHistory) {
 describe("a turn's steps across the rounds the host runs between", () => {
   test("are one budget: the last step of the turn is sent without tools", async () => {
     const { agent, choices, executed } = turn(true, 10);
+    const { text } = await run(agent);
+    expect(choices).toEqual(["auto", "auto", "none"]);
+    expect(executed()).toBe(2);
+    expect(text).toBe("Out of steps.");
+  });
+
+  test("stay one budget when the tools hand back pictures", async () => {
+    const { agent, choices, executed } = turn(true, 10, withPictures);
     const { text } = await run(agent);
     expect(choices).toEqual(["auto", "auto", "none"]);
     expect(executed()).toBe(2);

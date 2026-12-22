@@ -53,6 +53,7 @@ import {
   selfAddressGuidance,
   standingRoleMessage,
 } from "../src/copilot";
+import { configureImageInputSource } from "../src/models/image-input";
 import { MODEL_NOT_CONNECTED_MESSAGE } from "../src/models/model-not-connected";
 import {
   type AgentModelResolver,
@@ -3226,6 +3227,90 @@ describe("where an attachment reaches the model, and where it deliberately does 
       (messages[2] as { content?: { source?: unknown }[] }).content?.[0]
         ?.source,
     ).toMatchObject({ type: "data" });
+  });
+
+  /** A turn in which the Bot has just looked at a window on the person's computer, picture and all. */
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from(Array.from({ length: 6_000 }, (_, at) => (at * 37) % 251)),
+  ]).toString("base64");
+  const lookedAtWindow = [
+    { id: "m1", role: "user" as const, content: "看看记事本" },
+    {
+      id: "m2",
+      role: "assistant" as const,
+      content: "",
+      toolCalls: [
+        {
+          id: "look",
+          type: "function" as const,
+          function: { name: "computer_desktop_snapshot", arguments: "{}" },
+        },
+      ],
+    },
+    {
+      id: "m3",
+      role: "tool" as const,
+      toolCallId: "look",
+      content: JSON.stringify({
+        ok: true,
+        window: { title: "记事本" },
+        elements: [],
+        image: { base64: png, width: 800, height: 600 },
+      }),
+    },
+  ];
+
+  test("a built-in Bot whose model takes images is shown the window it looked at", async () => {
+    const asked: string[][] = [];
+    configureImageInputSource(async (provider, name) => {
+      asked.push([provider, name]);
+      return true;
+    });
+    try {
+      const seen: RunAgentInput[] = [];
+      const agent = await builtInWith(async () => null);
+      expect(
+        await runToCompletion(agent, input(lookedAtWindow), (received) => {
+          seen.push(received);
+        }),
+      ).toEqual([]);
+      const messages = seen[0]?.messages ?? [];
+      expect(messages.map((message) => message.id)).toEqual([
+        "m1",
+        "m2",
+        "m3",
+        "m3-images",
+      ]);
+      expect(messages[3]?.content).toContainEqual({
+        type: "image",
+        source: { type: "data", value: png, mimeType: "image/png" },
+      });
+      expect(JSON.stringify(messages[2])).not.toContain(png);
+      expect(asked).toEqual([[model.provider, model.defaultModel]]);
+    } finally {
+      configureImageInputSource();
+    }
+  });
+
+  test("and one whose model takes none is told so, and sent no picture its provider would refuse", async () => {
+    configureImageInputSource(async () => false);
+    try {
+      const seen: RunAgentInput[] = [];
+      const agent = await builtInWith(async () => null);
+      expect(
+        await runToCompletion(agent, input(lookedAtWindow), (received) => {
+          seen.push(received);
+        }),
+      ).toEqual([]);
+      expect(seen[0]?.messages).toHaveLength(3);
+      expect(JSON.stringify(seen[0]?.messages)).not.toContain(png);
+      expect(JSON.stringify(seen[0]?.messages)).toContain(
+        "not known to view images",
+      );
+    } finally {
+      configureImageInputSource();
+    }
   });
 
   test("the message being asked about still fails, history behind it or not", async () => {
