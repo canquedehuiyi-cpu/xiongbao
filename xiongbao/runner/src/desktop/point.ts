@@ -172,8 +172,8 @@ export type PlaceFound = {
  * From the innermost control there outwards, the first named one that is not a mere holder. Not told
  * (no `control`), so that the owner is asked, whenever there is any doubt: a tree that was cut short,
  * nothing there but holders (a drawn canvas, a window whose controls cannot be read), a control that
- * can be pressed and has no name, one inside it that does not say where it is, or two that lie over
- * each other and are not both told.
+ * can be pressed and has no name, one around the place that does not say where it is, or two that lie
+ * over each other and are not both told.
  */
 export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
   const envelope = isNode(data) ? data : {};
@@ -183,6 +183,13 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
   if (!isNode(tree)) return { names, roles };
   let told: PlaceFound["control"];
   let doubt = envelope.complete === false;
+  /** Whatever in this node does not say where it is may be at the place, over what does. */
+  const suspect = (node: Node) => {
+    for (const lost of unplaced(node)) {
+      doubt = true;
+      if (textOf(lost.name).trim() !== "") names.push(textOf(lost.name));
+    }
+  };
 
   /** `path`: the nodes the place is in, without the window. True when it is in this node or below. */
   const walk = (node: Node, path: Node[]): boolean => {
@@ -192,6 +199,7 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
     if (here) {
       if (textOf(node.name).trim() !== "") names.push(textOf(node.name));
       roles.push(textOf(node.role));
+      suspect(node);
     }
     const children = childrenOf(node);
     let below = false;
@@ -202,17 +210,28 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
       children.length === 0 &&
       typeof node.children_count === "number" &&
       node.children_count > 0;
-    const lost = children.some(
-      (child) => rectOf(child.bounds) === undefined && !unseen(child),
-    );
-    const control = cut || lost ? undefined : namedControl(inner);
+    const control = cut ? undefined : namedControl(inner);
     if (!control) doubt = true;
     else told ??= control;
     return true;
   };
 
+  suspect(tree);
   for (const child of childrenOf(tree)) walk(child, []);
   return { ...(told && !doubt ? { control: told } : {}), names, roles };
+}
+
+/**
+ * The controls in this node, down to the first that say where they are, that do not. A bare holder
+ * (no name, no ref) is nothing to click; what is in it counts.
+ */
+function unplaced(node: Node): Node[] {
+  return childrenOf(node).flatMap((child) => {
+    if (rectOf(child.bounds) || unseen(child)) return [];
+    const told =
+      textOf(child.name).trim() !== "" || typeof child.ref_id === "string";
+    return [...(told ? [child] : []), ...unplaced(child)];
+  });
 }
 
 function unseen(node: Node): boolean {

@@ -882,11 +882,11 @@ describe("clicking by place, scrolling and dragging (2026-12-22)", () => {
     expect(
       h.writesPosted().map(({ payload }) => ({
         approved: payload.approved,
-        approvedReason: payload.approvedReason,
+        approvedReason: payload.approvedReason ?? null,
         x: payload.x,
       })),
     ).toEqual([
-      { approved: false, approvedReason: undefined, x: 120 },
+      { approved: false, approvedReason: null, x: 120 },
       { approved: true, approvedReason: reason, x: 120 },
     ]);
   });

@@ -241,6 +241,49 @@ describe("placeIn", () => {
     });
   });
 
+  test("nor when something beside it says where it is, or it is further up; its name counts too", () => {
+    const text = {
+      role: "statictext",
+      name: "张三",
+      bounds: rect(0, 40, 100, 30),
+    };
+    const lost = { role: "button", name: "删除", ref_id: "@s1:e2" };
+    // In a bare group with no bounds either.
+    const group = { role: "group", children: [lost] };
+    for (const children of [
+      [
+        {
+          role: "row",
+          bounds: rect(0, 40, 300, 30),
+          children: [text, lost],
+        },
+      ],
+      [
+        {
+          role: "row",
+          bounds: rect(0, 40, 300, 30),
+          children: [group, text],
+        },
+      ],
+      [text, lost],
+    ]) {
+      const found = placeIn(tree(children), HERE);
+      expect(found.control).toBeUndefined();
+      expect(found.names).toContain("删除");
+    }
+    // One in a part of the window the place is not in, or a bare group, puts nothing in doubt.
+    expect(
+      placeIn(
+        tree([
+          text,
+          { role: "group" },
+          { role: "row", bounds: rect(0, 200, 300, 30), children: [lost] },
+        ]),
+        HERE,
+      ).control,
+    ).toEqual({ type: "statictext", name: "张三" });
+  });
+
   test("two over each other: every name counts, and both must be told", () => {
     const under = {
       role: "button",

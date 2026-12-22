@@ -2,8 +2,8 @@
  * The Windows half of the desktop probe that points at places in a picture (`desktop.click_at`,
  * `desktop.scroll`, `desktop.drag`; spec 2026-11-12 §12), against a real Notepad.
  *
- * What the runner did is judged by Windows itself (`desktop-places.ps1`: DWM and UI Automation), not by
- * agent-desktop: where a word is on the screen, where the window's visible frame starts, and what is
+ * What the runner did is judged by Windows itself (`desktop-places.ps1`: DWM and Notepad's own text box), not
+ * by agent-desktop: where a word is on the screen, where the window's visible frame starts, and what is
  * selected afterwards. A place in the picture is worked out from that frame, so a wrong guess in
  * `runner/src/desktop/point.ts` about the picture's border selects another word and fails here.
  *
@@ -208,7 +208,11 @@ export async function windowsPlaceChecks({
     const now = selected();
     return {
       from,
-      passed: done?.ok === true && String(now.text ?? "").trim() === word,
+      // Told what it clicked as well: a plain text box is nothing to ask the owner about.
+      passed:
+        done?.ok === true &&
+        (done.output as { control?: unknown }).control !== undefined &&
+        String(now.text ?? "").trim() === word,
       seen: { word: at.said, look: from.seen, done, selected: now },
     };
   };

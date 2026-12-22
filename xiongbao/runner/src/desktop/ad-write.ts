@@ -121,8 +121,8 @@ import type { DesktopSessions } from "./session";
  * the screen. A real pointer goes to a point, not to a control, so on top of the steps above:
  *  - only where a picture's layout is known (Windows today, `position_unsupported`), the window
  *    exactly where and as big as it was, with the same title, and for a click or a drag the same
- *    picture around the place (`stale_picture`: an approval can take minutes, and a list may have moved
- *    on), in front (`not_foreground`; approved, the device brings it there first, as for a key), and
+ *    picture across the window at the place's height (`stale_picture`: an approval can take minutes,
+ *    and a list may have moved on), in front (`not_foreground`; approved, the device brings it there first, as for a key), and
  *    no window listed above it over the place (`covered`; `list-windows` lists front to back). None of
  *    these can be approved away.
  *  - what is there is read again at that moment (`placeIn`): an action word in any name around the
@@ -723,12 +723,8 @@ export function createAgentDesktopWriter(opts: {
         const named = (Array.isArray(listed) ? listed : [])
           .filter(isNode)
           .find((entry) => entry.id === adWindowId && entry.pid === target.pid);
-        if (
-          named &&
-          named.is_focused !== true &&
-          clip(text(named.title), DESKTOP_LIMITS.titleMax) ===
-            body.approvedTitle
-        )
+        // Whatever its title is now: the server's may be minutes old, and step 5 judges the live one.
+        if (named && named.is_focused !== true)
           await run(["focus-window", "--window-id", adWindowId]);
       } catch (error) {
         return failure(error, false);

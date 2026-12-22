@@ -3247,7 +3247,7 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
     );
     t.set("screenshot", shotOf(506, 353));
     const again = await pictured(t);
-    // A caret came, and something changed far from the place.
+    // Only a caret came.
     t.set(
       "screenshot",
       shotOf(506, 353, { x: 30, y: 12, width: 2, height: 20 }),
@@ -3277,9 +3277,9 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
     };
     const focus = ["focus-window", "--window-id", "w-1"];
     t.set("list-windows", listing({ ...FORM, is_focused: false }));
-    // Not the title the card showed: left where it is.
+    // Not approved: left where it is.
     expect(
-      await t.write("desktop.click_at", { ...body, approvedTitle: "别的" }),
+      await t.write("desktop.click_at", { ...body, approved: false }),
     ).toEqual(fail(desktopMessage("not_foreground")));
     expect(t.writes()).toEqual([]);
     // It would not come: refused as before, for a key too.
@@ -3316,6 +3316,8 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
     output(
       await front.write("desktop.click_at", {
         ...body,
+        // The title the server knew, from before the page changed.
+        approvedTitle: "上一页",
         windowId: seen.windowId,
         snapshotId: seen.snapshotId,
       }),

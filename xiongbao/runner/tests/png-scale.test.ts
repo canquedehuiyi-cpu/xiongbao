@@ -387,15 +387,26 @@ describe("samePlaces", () => {
     expect(samePlaces(before, page(400, 200), [HERE])).toBe(true);
     // Written another way, it is the same picture.
     expect(samePlaces(before, page(400, 200, undefined, 3), [HERE])).toBe(true);
-    const elsewhere = page(400, 200, { x: 0, y: 0, width: 100, height: 60 });
+    const elsewhere = page(400, 200, { x: 0, y: 0, width: 400, height: 60 });
     expect(samePlaces(before, elsewhere, [HERE])).toBe(true);
     // Every place counts.
     expect(samePlaces(before, elsewhere, [HERE, { x: 20, y: 20 }])).toBe(false);
   });
 
+  test("a list that moved by whole rows: the same button there, another name at the row's other end", () => {
+    // One digit of it is enough.
+    const row = page(400, 200, { x: 12, y: 96, width: 5, height: 7 });
+    expect(samePlaces(before, row, [{ x: 380, y: 100 }])).toBe(false);
+    const stroke = page(400, 200, { x: 12, y: 96, width: 2, height: 4 });
+    expect(samePlaces(before, stroke, [{ x: 380, y: 100 }])).toBe(false);
+  });
+
   test("a caret does not count, a line of text does", () => {
     const caret = page(400, 200, { x: 200, y: 90, width: 2, height: 20 });
     expect(samePlaces(before, caret, [HERE])).toBe(true);
+    // Half of one, at the edge of what is compared.
+    const cut = page(400, 200, { x: 30, y: 70, width: 2, height: 10 });
+    expect(samePlaces(before, cut, [HERE])).toBe(true);
     const text = page(400, 200, { x: 170, y: 95, width: 60, height: 10 });
     expect(samePlaces(before, text, [HERE])).toBe(false);
   });
