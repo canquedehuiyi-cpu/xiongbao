@@ -61,6 +61,7 @@
 答案：`data` 恰好 5 个键：`data`（base64 PNG）、`format`（`"png"`）、`width`、`height`、`scale_factor`（浮点，三平台实测 `1.0`）。信封键为 `version`、`ok`、`command`、`data`。
 
 - 宽高是窗口像素：Windows 506×353，macOS 785×551，Linux 910×756。
+- 和同一窗口在 `list-windows` 里的 `bounds` 不一样大：Windows 是 520×360，多出左、右、下各 7 像素看不见的边框（`GetWindowRect` 算它，截图不含）；macOS 是 673×439，截图反而更大，四周带窗口阴影。`runner/src/desktop/point.ts` 只按 Windows 的关系换算位置。
 - macOS 需要「屏幕录制」授权（`permissions` 里 `screen_recording: granted`）；Linux、Windows 的 `screen_recording` 是 `not_required`。
 - 样本里的 `data` 已替换成 1×1 PNG，其它字段原样。
 

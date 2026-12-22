@@ -17,6 +17,7 @@ import type { ActionOutcome } from "../execute";
 import { type AgentDesktopCli, AgentDesktopError } from "./agent-desktop";
 import { DesktopHelperError } from "./host";
 import { scalePngToMaxEdge } from "./png-scale";
+import type { WindowPicture } from "./point";
 import { scrub } from "./scrub";
 
 /**
@@ -104,6 +105,12 @@ export type AgentDesktopReader = {
    * stand-in reader may leave it out.
    */
   readFullTitle?(windowId: string): string | undefined;
+  /**
+   * The picture this window's latest read took, or undefined when `snapshotId` is not that read or it
+   * took none: what a place in the picture is worked out from (./point.ts). Optional so a stand-in
+   * reader may leave it out.
+   */
+  picture?(windowId: string, snapshotId: string): WindowPicture | undefined;
   /** After a write succeeds, and after the idle wipe: this window's refs (or every window's) are void. */
   invalidate(windowId?: string): void;
 };
@@ -116,6 +123,7 @@ type Snap = {
   adRefs: (string | undefined)[];
   /** Index → the whole name of a node whose name was cut for `elements`; never passed on. */
   longNames?: Map<number, string>;
+  picture?: WindowPicture;
 };
 
 /** agent-desktop's own qualified ref, `@<snapshot id>:e<N>`; nothing else is ever passed back to it. */
@@ -319,7 +327,7 @@ export function flattenTree(
   };
 }
 
-function boundsOf(value: unknown): DesktopWindow["bounds"] {
+export function boundsOf(value: unknown): DesktopWindow["bounds"] {
   if (!isNode(value)) return undefined;
   const { x, y, width, height } = value;
   if (
@@ -534,7 +542,12 @@ export function createAgentDesktopReader(opts: {
   async function screenshot(
     adWindowId: string,
     signal?: AbortSignal,
-  ): Promise<{ image?: DesktopImage; imageError?: string }> {
+  ): Promise<{
+    image?: DesktopImage;
+    imageError?: string;
+    /** The picture as it was taken, before it was made smaller. */
+    taken?: { width: number; height: number };
+  }> {
     let data: unknown;
     try {
       data = await cli.run(
@@ -562,6 +575,9 @@ export function createAgentDesktopReader(opts: {
         width: scaled.width,
         height: scaled.height,
       },
+      ...(typeof shot.width === "number" && typeof shot.height === "number"
+        ? { taken: { width: shot.width, height: shot.height } }
+        : {}),
     };
   }
 
@@ -760,8 +776,24 @@ export function createAgentDesktopReader(opts: {
       truncated: flat.truncated || envelope.complete === false,
       elements: flat.elements,
     };
-    if (body.screenshot === true)
-      Object.assign(result, await screenshot(target.adWindowId, signal));
+    if (body.screenshot === true) {
+      const { taken, ...picture } = await screenshot(target.adWindowId, signal);
+      Object.assign(result, picture);
+      // Kept with the read it belongs to, unless that was replaced or voided meanwhile.
+      const kept = snaps.get(windowId);
+      if (
+        picture.image &&
+        taken &&
+        window.bounds &&
+        kept?.snapshotId === snapshotId
+      )
+        kept.picture = {
+          width: picture.image.width,
+          height: picture.image.height,
+          taken,
+          bounds: window.bounds,
+        };
+    }
     return result;
   }
 
@@ -857,6 +889,10 @@ export function createAgentDesktopReader(opts: {
     },
     readFullTitle(windowId) {
       return fullTitles.get(windowId);
+    },
+    picture(windowId, snapshotId) {
+      const snap = snaps.get(windowId);
+      return snap?.snapshotId === snapshotId ? snap.picture : undefined;
     },
     invalidate(windowId) {
       epoch++;

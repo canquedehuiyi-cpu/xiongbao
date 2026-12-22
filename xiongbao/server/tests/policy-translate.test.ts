@@ -405,6 +405,9 @@ describe("the intents the writer and the reader are told (final review M4)", () 
       "computer_desktop_focus",
       "computer_desktop_launch",
       "computer_desktop_clipboard_write",
+      "computer_desktop_click_at",
+      "computer_desktop_scroll",
+      "computer_desktop_drag",
     ]) {
       const intent = intentOf(tool, undefined) as string;
       expect({ tool, intent, named: lineOf(intent).includes(tool) }).toEqual({

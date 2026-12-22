@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 import {
   DESKTOP_CLIPBOARD_NOT_KEPT,
   DESKTOP_LIMITS,
@@ -49,6 +50,10 @@ const WRITES: ReadonlySet<string> = new Set([
   "clear",
   "press",
   "focus-window",
+  "scroll",
+  "mouse-click",
+  "mouse-wheel",
+  "drag",
 ]);
 
 const sample = (platform: string, key: string) =>
@@ -2902,5 +2907,523 @@ describe("desktop writes: the final review, round 4", () => {
         .filter((entry) => entry.args.includes("--stdin"))
         .map((entry) => entry.args[0]),
     ).toEqual(["type", "set-value", "clipboard-set"]);
+  });
+});
+
+/** A blank PNG of a given size, as `screenshot` answers one. */
+function shotOf(width: number, height: number) {
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(Bun.hash.crc32(body), body.length + 4);
+    return out;
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  head.set([8, 2, 0, 0, 0], 8);
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", head),
+    chunk("IDAT", deflateSync(Buffer.alloc((width * 3 + 1) * height))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  return {
+    envelope: {
+      version: "2.6",
+      ok: true,
+      command: "screenshot",
+      data: {
+        data: png.toString("base64"),
+        format: "png",
+        width,
+        height,
+        scale_factor: 1,
+      },
+    },
+  };
+}
+
+describe("desktop writes: by place in the picture (2026-12-22)", () => {
+  /** The measured window: 520 × 360 at (78, 78), its picture 506 × 353. */
+  const FORM = {
+    accessible: true,
+    app_name: "form.exe",
+    bounds: { x: 78, y: 78, width: 520, height: 360 },
+    id: "w-1",
+    is_focused: true,
+    minimized: false,
+    pid: 7,
+    title: "表单",
+    visible: true,
+  };
+  const listing = (...windows: Record<string, unknown>[]) => ({
+    envelope: {
+      version: "2.6",
+      ok: true,
+      command: "list-windows",
+      data: windows,
+    },
+  });
+  const node = (
+    role: string,
+    name: string,
+    n: number,
+    [x, y, width, height]: [number, number, number, number],
+  ) => ({
+    role,
+    ...(name ? { name } : {}),
+    ref_id: `@s1:e${n}`,
+    // Given in the picture's pixels; the tree's are the screen's.
+    bounds: { x: x + 85, y: y + 78, width, height },
+  });
+  const treeOf = (...children: Record<string, unknown>[]) => ({
+    envelope: {
+      version: "2.6",
+      ok: true,
+      command: "snapshot",
+      data: {
+        complete: true,
+        snapshot_id: "s1",
+        tree: { role: "window", name: "表单", bounds: FORM.bounds, children },
+      },
+    },
+  });
+  const CONTROLS = [
+    node("button", "保存", 1, [10, 10, 80, 30]),
+    node("button", "发送", 2, [110, 10, 80, 30]),
+    node("scrollarea", "", 3, [10, 100, 300, 200]),
+    node("combobox", "城市", 4, [10, 60, 100, 20]),
+    node("treeitem", "报告.docx", 5, [320, 100, 100, 20]),
+    node("treeitem", "归档", 6, [320, 140, 100, 20]),
+    node("treeitem", "回收站", 7, [320, 180, 100, 20]),
+  ];
+  const SAVE = { x: 20, y: 20 };
+  const SEND = { x: 120, y: 20 };
+  const EMPTY = { x: 450, y: 300 };
+
+  const windowsSetup = (
+    commands: Record<string, Command> = {},
+    options: Parameters<typeof setup>[2] = {},
+  ) =>
+    setup(
+      "windows",
+      {
+        "list-windows": listing(FORM),
+        screenshot: shotOf(506, 353),
+        snapshot: treeOf(...CONTROLS),
+        ...commands,
+      },
+      options,
+    );
+
+  /** Lists the window and reads it with a picture: what a place names. */
+  async function pictured(t: Setup, screenshot = true) {
+    const { windows } = await t.reader.windows();
+    const windowId = windows[0]?.windowId ?? "";
+    const snap = await t.reader.snapshot({ windowId, screenshot });
+    return { windowId, snapshotId: snap.snapshotId, snap };
+  }
+  const click = (more: Record<string, unknown>) => ({
+    button: "left",
+    count: 1,
+    ...more,
+  });
+
+  test("a click goes to the place on the screen, by the real mouse, inside begin, ack and end", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const done = output(
+      await t.write(
+        "desktop.click_at",
+        click({ windowId, snapshotId, ...SAVE }),
+      ),
+    );
+    expect(t.writes()).toEqual([
+      [
+        "--headed",
+        "mouse-click",
+        "--xy=105,98",
+        "--button",
+        "left",
+        "--count",
+        "1",
+      ],
+    ]);
+    expect(t.trace).toEqual(["begin", "ack", "end"]);
+    expect(done).toMatchObject({
+      physical: true,
+      delivery: "unverified",
+      window: { windowId, title: "表单", process: "form.exe" },
+      control: { type: "button", name: "保存" },
+      note: NOTE,
+    });
+    // The picture is void with the refs: the next place needs a new read.
+    expect(
+      await t.write(
+        "desktop.click_at",
+        click({ windowId, snapshotId, ...SAVE }),
+      ),
+    ).toEqual(fail(desktopMessage("stale_picture")));
+    expect(t.writes()).toHaveLength(1);
+  });
+
+  test("a double click and a right click say so", async () => {
+    const t = windowsSetup();
+    await t.start();
+    for (const [button, count] of [
+      ["left", 2],
+      ["right", 1],
+    ] as const) {
+      const { windowId, snapshotId } = await pictured(t);
+      output(
+        await t.write("desktop.click_at", {
+          windowId,
+          snapshotId,
+          ...SAVE,
+          button,
+          count,
+        }),
+      );
+      expect(t.writes().at(-1)?.slice(-3)).toEqual([
+        button,
+        "--count",
+        String(count),
+      ]);
+    }
+  });
+
+  test("a control named with an action word asks, and goes through once the owner approved that reason", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const body = click({ windowId, snapshotId, ...SEND });
+    const reason = "控件名含「发送」：「发送」";
+    const asked = fail(desktopMessage("needs_approval", reason));
+    expect(await t.write("desktop.click_at", body)).toEqual(asked);
+    // Approved for something else (the card that opened the session): still asked.
+    expect(
+      await t.write("desktop.click_at", {
+        ...body,
+        approved: true,
+        approvedTitle: "表单",
+        approvedProcess: "form.exe",
+      }),
+    ).toEqual(asked);
+    expect(t.writes()).toEqual([]);
+    output(
+      await t.write("desktop.click_at", {
+        ...body,
+        approved: true,
+        approvedTitle: "表单",
+        approvedProcess: "form.exe",
+        approvedReason: reason,
+      }),
+    );
+    expect(t.writes()).toHaveLength(1);
+  });
+
+  test("a place where no control can be told asks, whatever else was approved", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const body = click({ windowId, snapshotId, ...EMPTY });
+    const reason = "认不出这个位置是什么控件";
+    for (const approved of [{}, { approved: true, approvedTitle: "表单" }])
+      expect(
+        await t.write("desktop.click_at", { ...body, ...approved }),
+      ).toEqual(fail(desktopMessage("needs_approval", reason)));
+    expect(t.writes()).toEqual([]);
+    const done = output(
+      await t.write("desktop.click_at", {
+        ...body,
+        approved: true,
+        approvedTitle: "表单",
+        approvedReason: [reason],
+      }),
+    );
+    expect(done.control).toBeUndefined();
+    expect(t.writes()).toHaveLength(1);
+  });
+
+  test("what is there is read again at the click, not taken from the picture's read", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    t.set("snapshot", treeOf(node("button", "删除", 1, [10, 10, 80, 30])));
+    expect(
+      await t.write(
+        "desktop.click_at",
+        click({ windowId, snapshotId, ...SAVE }),
+      ),
+    ).toEqual(
+      fail(desktopMessage("needs_approval", "控件名含「删除」：「删除」")),
+    );
+  });
+
+  test("never where the picture no longer fits: moved, resized, no picture, an older read", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const stale = fail(desktopMessage("stale_picture"));
+    const first = await pictured(t);
+    const at = (seen: { windowId: string; snapshotId: string }) =>
+      t.write("desktop.click_at", {
+        ...click({ ...SAVE, windowId: seen.windowId }),
+        snapshotId: seen.snapshotId,
+        approved: true,
+        approvedTitle: "表单",
+      });
+    const second = await pictured(t);
+    expect(await at(first)).toEqual(stale);
+    for (const bounds of [
+      { ...FORM.bounds, x: 79 },
+      { ...FORM.bounds, width: 600 },
+    ]) {
+      t.set("list-windows", listing({ ...FORM, bounds }));
+      expect(await at(second)).toEqual(stale);
+    }
+    t.set("list-windows", listing(FORM));
+    expect(await at(await pictured(t, false))).toEqual(stale);
+    t.set("screenshot", shotOf(700, 353));
+    expect(await at(await pictured(t))).toEqual(stale);
+    expect(t.writes()).toEqual([]);
+    expect(t.trace).toEqual([]);
+  });
+
+  test("never behind another window, and only in the window in front", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const at = (place: { x: number; y: number }) =>
+      t.write("desktop.click_at", click({ windowId, snapshotId, ...place }));
+    const over = {
+      ...FORM,
+      id: "w-2",
+      pid: 8,
+      title: "提示",
+      is_focused: false,
+      bounds: { x: 100, y: 90, width: 30, height: 30 },
+    };
+    t.set("list-windows", listing(over, FORM));
+    expect(await at(SAVE)).toEqual(fail(desktopMessage("covered")));
+    // Listed after it (behind it), minimised, or elsewhere: not in the way.
+    t.set("list-windows", listing({ ...FORM, is_focused: false }));
+    expect(await at(SAVE)).toEqual(fail(desktopMessage("not_foreground")));
+    expect(t.writes()).toEqual([]);
+    t.set("list-windows", listing({ ...over, minimized: true }, FORM, over));
+    output(await at(SAVE));
+    expect(t.writes()).toHaveLength(1);
+  });
+
+  test("a sensitive title and the product's own window are asked about as for any write", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const body = click({ windowId, snapshotId, ...SAVE });
+    t.set("list-windows", listing({ ...FORM, title: "招商银行" }));
+    expect(await t.write("desktop.click_at", body)).toEqual(
+      fail(
+        desktopMessage(
+          "needs_approval",
+          "窗口标题刚刚变成含「银行」，请重新列出窗口",
+        ),
+      ),
+    );
+    t.set(
+      "list-windows",
+      listing({ ...FORM, app_name: "xiongbao-device.exe" }),
+    );
+    expect(await t.write("desktop.click_at", body)).toEqual(
+      fail(desktopMessage("needs_approval", DESKTOP_SELF_WINDOW_REASON)),
+    );
+    expect(t.writes()).toEqual([]);
+  });
+
+  test("a drag: both ends are judged, and one dropped on the bin asks", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const file = { x: 330, y: 110 };
+    const seen = await pictured(t);
+    const drag = (to: { x: number; y: number }, more = {}) =>
+      t.write("desktop.drag", {
+        windowId: seen.windowId,
+        snapshotId: seen.snapshotId,
+        from: file,
+        to,
+        ...more,
+      });
+    expect(await drag({ x: 330, y: 190 })).toEqual(
+      fail(desktopMessage("needs_approval", "控件名含「回收站」：「回收站」")),
+    );
+    expect(await drag(EMPTY)).toEqual(
+      fail(desktopMessage("needs_approval", "认不出这个位置是什么控件")),
+    );
+    expect(await drag({ x: 330, y: 5000 })).toEqual(
+      fail(desktopMessage("failed", "位置写得不对")),
+    );
+    expect(t.writes()).toEqual([]);
+    output(await drag({ x: 330, y: 150 }));
+    expect(t.writes()).toEqual([
+      [
+        "--headed",
+        "drag",
+        "--from-xy=415,188",
+        "--to-xy=415,228",
+        "--duration",
+        "500",
+        "--timeout-ms",
+        "8000",
+      ],
+    ]);
+    expect(t.trace).toEqual(["begin", "ack", "end"]);
+  });
+
+  test("scrolling a control by its ref stays off the mouse, and needs no name", async () => {
+    const t = windowsSetup({
+      scroll: { write: { delivery: "delivered_verified" } },
+    });
+    await t.start();
+    const { snap } = await pictured(t, false);
+    const ref = snap.elements.find((e) => e.type === "scrollarea")?.ref ?? "";
+    const target = adRef(t, ref);
+    const done = output(
+      await t.write("desktop.scroll", { ref, direction: "down", amount: 5 }),
+    );
+    expect(done).toMatchObject({ physical: false, delivery: "verified" });
+    expect(t.writes()).toEqual([
+      ["scroll", target, "--direction", "down", "--amount", "5"],
+    ]);
+    expect(t.trace).toEqual([]);
+  });
+
+  test("the wheel over a place: its direction, and a control whose value it turns asks", async () => {
+    const t = windowsSetup();
+    await t.start();
+    for (const [direction, axis] of [
+      ["down", "--dy=-3"],
+      ["up", "--dy=3"],
+      ["left", "--dx=-3"],
+      ["right", "--dx=3"],
+    ] as const) {
+      const { windowId, snapshotId } = await pictured(t);
+      output(
+        await t.write("desktop.scroll", {
+          windowId,
+          snapshotId,
+          x: 20,
+          y: 110,
+          direction,
+          amount: 3,
+        }),
+      );
+      expect(t.writes().at(-1)).toEqual([
+        "--headed",
+        "mouse-wheel",
+        "--x=105",
+        "--y=188",
+        axis,
+      ]);
+    }
+    const { windowId, snapshotId, snap } = await pictured(t);
+    const combo = snap.elements.find((e) => e.type === "combobox")?.ref;
+    const turns = fail(
+      desktopMessage("needs_approval", "滚轮可能会改动这个控件的值"),
+    );
+    for (const target of [
+      { windowId, snapshotId, x: 20, y: 70 },
+      { ref: combo },
+    ])
+      expect(
+        await t.write("desktop.scroll", {
+          ...target,
+          direction: "down",
+          amount: 1,
+        }),
+      ).toEqual(turns);
+    expect(t.writes()).toHaveLength(4);
+  });
+
+  test("a direction, an amount or a way to click that is none is refused before anything runs", async () => {
+    const t = windowsSetup();
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    const before = t.log().length;
+    const place = { windowId, snapshotId, ...SAVE };
+    for (const bad of [
+      { direction: "sideways", amount: 1 },
+      { direction: "down", amount: 0 },
+      { direction: "down", amount: 21 },
+      { direction: "down", amount: 1.5 },
+    ])
+      expect(await t.write("desktop.scroll", { ...place, ...bad })).toEqual(
+        fail(desktopMessage("failed", "滚动的方向或格数不对")),
+      );
+    for (const bad of [
+      { button: "middle", count: 1 },
+      { button: "left", count: 3 },
+    ])
+      expect(await t.write("desktop.click_at", { ...place, ...bad })).toEqual(
+        fail(desktopMessage("failed", "点击方式不对")),
+      );
+    expect(
+      await t.write("desktop.click_at", click({ ...place, x: 1.5 })),
+    ).toEqual(fail(desktopMessage("failed", "位置写得不对")));
+    expect(t.log().length).toBe(before);
+  });
+
+  test("a Mac refuses places, and still scrolls a control by its ref", async () => {
+    const t = setup("macos", {
+      snapshot: treeOf(...CONTROLS),
+      "list-windows": listing(FORM),
+      screenshot: shotOf(632, 472),
+    });
+    await t.start();
+    const { windowId, snapshotId, snap } = await pictured(t);
+    expect(
+      await t.write(
+        "desktop.click_at",
+        click({ windowId, snapshotId, ...SAVE }),
+      ),
+    ).toEqual(fail(desktopMessage("position_unsupported")));
+    const ref = snap.elements.find((e) => e.type === "scrollarea")?.ref;
+    output(
+      await t.write("desktop.scroll", { ref, direction: "up", amount: 1 }),
+    );
+    expect(t.writes().map((args) => args[0])).toEqual(["scroll"]);
+  });
+
+  test("a click that may have happened is never made again, and one never confirmed never runs", async () => {
+    const t = windowsSetup({
+      "--headed mouse-click": {
+        write: { delivery: "delivered_unverified", error: "TIMEOUT" },
+      },
+    });
+    await t.start();
+    const { windowId, snapshotId } = await pictured(t);
+    expect(
+      await t.write(
+        "desktop.click_at",
+        click({ windowId, snapshotId, ...SAVE }),
+      ),
+    ).toEqual(unknown);
+    expect(t.writes()).toHaveLength(1);
+
+    const quiet = windowsSetup({}, { ack: false, ackMs: 50 });
+    await quiet.start();
+    const seen = await pictured(quiet);
+    expect(
+      await quiet.write(
+        "desktop.click_at",
+        click({
+          windowId: seen.windowId,
+          snapshotId: seen.snapshotId,
+          ...SAVE,
+        }),
+      ),
+    ).toEqual(fail(desktopMessage("headed_unconfirmed")));
+    expect(quiet.writes()).toEqual([]);
   });
 });

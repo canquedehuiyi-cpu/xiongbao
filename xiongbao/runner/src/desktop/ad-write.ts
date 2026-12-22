@@ -2,7 +2,9 @@ import {
   classifyDesktopKeys,
   DESKTOP_APP_NAME,
   DESKTOP_APPROVAL_WORDS,
+  DESKTOP_BIN_WORDS,
   DESKTOP_LIMITS,
+  DESKTOP_SCROLL_DIRECTIONS,
   DESKTOP_SELF_WINDOW_REASON,
   DESKTOP_TEXT_ROLES,
   DESKTOP_WINDOW_WORDS,
@@ -12,6 +14,8 @@ import {
   type DesktopKeyClass,
   type DesktopLaunchOutput,
   type DesktopPlatform,
+  type DesktopPoint,
+  type DesktopScrollDirection,
   type DesktopWriteOutput,
   desktopActionWordsOf,
   desktopActivationKey,
@@ -24,6 +28,7 @@ import {
 import type { ActionOutcome } from "../execute";
 import {
   type AgentDesktopReader,
+  boundsOf,
   type DesktopControl,
   toReadError,
   toWriteError,
@@ -35,6 +40,15 @@ import {
 } from "./agent-desktop";
 import type { ControlChannel } from "./control";
 import { DesktopHelperError } from "./host";
+import {
+  inside,
+  type PlaceFound,
+  picturesHavePlaces,
+  placeIn,
+  sameRect,
+  screenPoint,
+  type WindowPicture,
+} from "./point";
 import type { DesktopSessions } from "./session";
 
 /**
@@ -98,6 +112,19 @@ import type { DesktopSessions } from "./session";
  *  - clipboard_write: `clipboard-set --stdin` with at most `textMaxBytes`; never asked about here,
  *    since nothing is typed (the server decides).
  * No window's refs are voided by these.
+ *
+ * THREE WRITES BY PLACE (2026-12-22, spec 2026-11-12 §12): `desktop.click_at`, `desktop.drag` and
+ * `desktop.scroll` (which may name a control by its ref instead: then it is a headless write like a
+ * click). A place is in the picture the window's latest read took; ./point.ts turns it into a place on
+ * the screen. A real pointer goes to a point, not to a control, so on top of the steps above:
+ *  - only where a picture's layout is known (Windows today), the window exactly where and as big as it
+ *    was (`stale_picture`), in front (`not_foreground`), and no window listed above it over the place
+ *    (`covered`; `list-windows` lists front to back). None of these can be approved away.
+ *  - what is there is read again at that moment (`placeIn`): an action word in any name around the
+ *    place, a place where no control can be told, a wheel over a control whose value it turns, and
+ *    something dropped on a bin are asked about, approved or not, unless the reason the owner approved
+ *    says it.
+ *  - one command, inside headed-begin/ack/end, never retried.
  */
 
 /**
@@ -113,6 +140,22 @@ export const DESKTOP_WRITE_NOTE =
 
 export const DESKTOP_LAUNCH_NOTE =
   "The app may have opened a new window: list the windows to find it.";
+
+const BAD_PLACE = "位置写得不对";
+/** What the pointer writes ask about besides action words, as the owner reads it. */
+const PLACE_UNKNOWN = "认不出这个位置是什么控件";
+const WHEEL_TURNS_VALUE = "滚轮可能会改动这个控件的值";
+/** Controls a wheel over them turns the value of. */
+const WHEEL_ROLES: ReadonlySet<string> = new Set([
+  "combobox",
+  "incrementor",
+  "slider",
+  "datefield",
+  "timefield",
+]);
+/** A drag's own time, and the whole of it with its pickup and drop. */
+const DRAG_MS = 500;
+const DRAG_BUDGET_MS = 8_000;
 
 const BAD_APP = "应用名只能是应用的名字，不能带路径或参数";
 const CLIPBOARD_READ_REASON = "读取剪贴板，里面可能有刚复制的密码或验证码";
@@ -329,6 +372,71 @@ type Target = {
   control?: DesktopControl;
 };
 
+/** A pointer write's places, in the picture and on the screen (a drag's start, then its end). */
+type Places = { picture: WindowPicture; screen: DesktopPoint[] };
+
+function pointOf(value: unknown): DesktopPoint | undefined {
+  if (!isNode(value)) return undefined;
+  const { x, y } = value;
+  return typeof x === "number" &&
+    typeof y === "number" &&
+    Number.isInteger(x) &&
+    Number.isInteger(y)
+    ? { x, y }
+    : undefined;
+}
+
+const xy = (point: DesktopPoint) => `${point.x},${point.y}`;
+
+/** A control named by its ref, as `placeIn` tells one: a wheel over it is judged the same way. */
+function placeOfControl(control: DesktopControl | undefined): PlaceFound {
+  return { names: [], roles: control ? [control.type] : [] };
+}
+
+/**
+ * What a pointer write asks about: `found` is what is at its place (a drag's start, then its end), and
+ * `seen` what the owner has approved already, from this device's own reason (its action words, and
+ * the reasons whole). The words come last, as in every reason (`seenInReason` reads them there).
+ */
+function pointerFindings(
+  action: string,
+  found: PlaceFound[],
+  words: readonly string[],
+  seen: { words: string[]; reasons: string[] },
+): string[] {
+  const findings: string[] = [];
+  const ask = (reason: string) => {
+    if (!seen.reasons.some((one) => one.includes(reason)))
+      findings.push(reason);
+  };
+  if (action === "desktop.scroll") {
+    if (
+      found.some((place) => place.roles.some((role) => WHEEL_ROLES.has(role)))
+    )
+      ask(WHEEL_TURNS_VALUE);
+    // Turning a wheel presses nothing: a name, or none, says nothing about it.
+    return findings;
+  }
+  if (found.some((place) => !place.control)) ask(PLACE_UNKNOWN);
+  const names = found.flatMap((place) => place.names);
+  const asked = [
+    ...words,
+    ...(action === "desktop.drag" ? DESKTOP_BIN_WORDS : []),
+  ];
+  const hits = asked.filter(
+    (word, index) =>
+      asked.indexOf(word) === index &&
+      !seen.words.includes(word) &&
+      names.some((name) => desktopWordHits(name, [word]).length > 0),
+  );
+  if (hits.length > 0) {
+    const name =
+      names.find((one) => desktopWordHits(one, hits).length > 0) ?? "";
+    findings.push(`控件名含「${hits.join("」「")}」：「${shownName(name)}」`);
+  }
+  return findings;
+}
+
 export function createAgentDesktopWriter(opts: {
   cli: AgentDesktopCli;
   reader: AgentDesktopReader;
@@ -492,7 +600,16 @@ export function createAgentDesktopWriter(opts: {
 
     // 3. The target.
     let target: Target;
-    if (action === "desktop.click" || action === "desktop.type") {
+    let places: Places | undefined;
+    const byRef =
+      action === "desktop.click" ||
+      action === "desktop.type" ||
+      (action === "desktop.scroll" && body.ref !== undefined);
+    const byPlace =
+      action === "desktop.click_at" ||
+      action === "desktop.drag" ||
+      (action === "desktop.scroll" && !byRef);
+    if (byRef) {
       const resolved = reader.resolveRef(body.ref as string);
       if (resolved === "stale") return fail(desktopMessage("stale"));
       if (resolved === "not_actionable")
@@ -507,6 +624,31 @@ export function createAgentDesktopWriter(opts: {
       target = { windowId, ...ad };
     }
     const { windowId, adWindowId } = target;
+    if (byPlace) {
+      if (!picturesHavePlaces(platform))
+        return fail(desktopMessage("position_unsupported"));
+      const points = (
+        action === "desktop.drag" ? [body.from, body.to] : [body]
+      ).map(pointOf);
+      const picture = reader.picture?.(windowId, text(body.snapshotId));
+      if (!picture) return fail(desktopMessage("stale_picture"));
+      const screen: DesktopPoint[] = [];
+      for (const point of points) {
+        const there = point && screenPoint(picture, point);
+        if (!there) {
+          // In the picture and yet nowhere on the screen: the picture's size does not fit the window's.
+          const fits =
+            point !== undefined && inside({ x: 0, y: 0, ...picture }, point);
+          return fail(
+            fits
+              ? desktopMessage("stale_picture")
+              : desktopMessage("failed", BAD_PLACE),
+          );
+        }
+        screen.push(there);
+      }
+      places = { picture, screen };
+    }
 
     // 4. What no approval allows.
     let typed = "";
@@ -524,6 +666,30 @@ export function createAgentDesktopWriter(opts: {
       if (Buffer.byteLength(typed, "utf8") > DESKTOP_LIMITS.textMaxBytes)
         return fail(desktopMessage("failed", "文字太长"));
     }
+    let scroll:
+      | { direction: DesktopScrollDirection; amount: number }
+      | undefined;
+    if (action === "desktop.scroll") {
+      const direction = DESKTOP_SCROLL_DIRECTIONS.find(
+        (one) => one === body.direction,
+      );
+      const { amount } = body;
+      if (
+        !direction ||
+        typeof amount !== "number" ||
+        !Number.isInteger(amount) ||
+        amount < 1 ||
+        amount > DESKTOP_LIMITS.scrollMax
+      )
+        return fail(desktopMessage("failed", "滚动的方向或格数不对"));
+      scroll = { direction, amount };
+    }
+    if (
+      action === "desktop.click_at" &&
+      ((body.button !== "left" && body.button !== "right") ||
+        (body.count !== 1 && body.count !== 2))
+    )
+      return fail(desktopMessage("failed", "点击方式不对"));
     const keysText = text(body.keys);
     if (action === "desktop.key") {
       keys = classifyKeysOn(keysText, platform);
@@ -536,14 +702,42 @@ export function createAgentDesktopWriter(opts: {
     const failure = (error: unknown, changed: boolean): ActionOutcome =>
       failureIn(error, changed, windowId);
 
+    // What is at each place, read before the window is looked at, so that look is the later one.
+    let found: PlaceFound[] = [];
+    if (places) {
+      let tree: unknown;
+      try {
+        tree = await run(
+          [
+            "snapshot",
+            "--window-id",
+            adWindowId,
+            "--include-bounds",
+            "--max-depth",
+            String(DESKTOP_LIMITS.pointTreeMaxDepth),
+            "--timeout-ms",
+            String(DESKTOP_LIMITS.adSnapshotTimeoutMs),
+          ],
+          { timeoutMs: DESKTOP_LIMITS.adCommandTimeoutMs },
+        );
+      } catch (error) {
+        return failureIn(error, false, windowId, true);
+      }
+      found = places.screen.map((point) => placeIn(tree, point));
+    }
+
     // 5. The window as it is now.
     let live: Node | undefined;
+    /** The windows listed before it: in front of it. */
+    let above: Node[] = [];
     try {
       const listed = await run(["list-windows"]);
-      live = (Array.isArray(listed) ? listed : []).find(
-        (entry): entry is Node =>
-          isNode(entry) && entry.id === adWindowId && entry.pid === target.pid,
+      const windows = (Array.isArray(listed) ? listed : []).filter(isNode);
+      const at = windows.findIndex(
+        (entry) => entry.id === adWindowId && entry.pid === target.pid,
       );
+      live = windows[at];
+      above = windows.slice(0, Math.max(at, 0));
     } catch (error) {
       // Listing changes nothing.
       return failure(error, false);
@@ -704,6 +898,39 @@ export function createAgentDesktopWriter(opts: {
         if (hits.length > 0) findings.push(`控件名含「${hits.join("」「")}」`);
       }
     }
+    if (places) {
+      // None of these can be approved, so they are said before anything is asked.
+      if (!sameRect(boundsOf(live.bounds), places.picture.bounds))
+        return fail(desktopMessage("stale_picture"));
+      if (live.is_focused !== true)
+        return fail(desktopMessage("not_foreground"));
+      const over = above
+        .filter((entry) => entry.minimized !== true)
+        .map((entry) => boundsOf(entry.bounds));
+      if (
+        places.screen.some((point) =>
+          over.some((rect) => rect !== undefined && inside(rect, point)),
+        )
+      )
+        return fail(desktopMessage("covered"));
+    }
+    if (places || action === "desktop.scroll")
+      findings.push(
+        ...pointerFindings(
+          action,
+          places ? found : [placeOfControl(target.control)],
+          allWords,
+          approved
+            ? {
+                words: reasonSeen.control,
+                reasons:
+                  typeof body.approvedReason === "string"
+                    ? [body.approvedReason]
+                    : strings(body.approvedReason),
+              }
+            : { words: [], reasons: [] },
+        ),
+      );
     if (findings.length > 0) return needs(findings.join("；"));
     // A key press goes to the window in front, and only there.
     if (action === "desktop.key" && live.is_focused !== true)
@@ -765,6 +992,61 @@ export function createAgentDesktopWriter(opts: {
             }
           }
           break;
+        case "desktop.click_at":
+          data = await headed([
+            "mouse-click",
+            `--xy=${xy((places as Places).screen[0] as DesktopPoint)}`,
+            "--button",
+            body.button as string,
+            "--count",
+            String(body.count),
+          ]);
+          break;
+        case "desktop.drag": {
+          const [from, to] = (places as Places).screen as [
+            DesktopPoint,
+            DesktopPoint,
+          ];
+          data = await headed([
+            "drag",
+            `--from-xy=${xy(from)}`,
+            `--to-xy=${xy(to)}`,
+            "--duration",
+            String(DRAG_MS),
+            "--timeout-ms",
+            String(DRAG_BUDGET_MS),
+          ]);
+          break;
+        }
+        case "desktop.scroll": {
+          const { direction, amount } = scroll as NonNullable<typeof scroll>;
+          if (places) {
+            const { x, y } = places.screen[0] as DesktopPoint;
+            // Up and right are positive.
+            const lines =
+              direction === "up" || direction === "right" ? amount : -amount;
+            const axis =
+              direction === "up" || direction === "down" ? "dy" : "dx";
+            data = await headed([
+              "mouse-wheel",
+              `--x=${x}`,
+              `--y=${y}`,
+              `--${axis}=${lines}`,
+            ]);
+            break;
+          }
+          const args = [
+            "scroll",
+            adRef,
+            "--direction",
+            direction,
+            "--amount",
+            String(amount),
+          ];
+          data = await semantic(args);
+          if (data === FALL_BACK) data = await headed(args);
+          break;
+        }
         case "desktop.key": {
           const combo = keys as DesktopKeyClass;
           // Real keyboard input, but no pointer: the mouse check stays on.
@@ -800,6 +1082,15 @@ export function createAgentDesktopWriter(opts: {
       ...(target.control && action !== "desktop.focus"
         ? {
             control: { type: target.control.type, name: target.control.name },
+          }
+        : {}),
+      // What a click or a wheel by place landed on, when it could be told.
+      ...(found.length === 1 && found[0]?.control
+        ? {
+            control: {
+              type: found[0].control.type,
+              name: clip(found[0].control.name, DESKTOP_LIMITS.nameMax),
+            },
           }
         : {}),
       note: DESKTOP_WRITE_NOTE,

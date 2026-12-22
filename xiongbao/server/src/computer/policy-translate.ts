@@ -83,7 +83,7 @@ const INTENTS: Record<Intent, string> = {
   app_call:
     "any call to a connected app's tool, whether it reads or changes something",
   write:
-    "operating the owner's own desktop: computer_desktop_click, computer_desktop_type, computer_desktop_key, computer_desktop_focus, computer_desktop_launch, computer_desktop_clipboard_write",
+    "operating the owner's own desktop: computer_desktop_click, computer_desktop_type, computer_desktop_key, computer_desktop_focus, computer_desktop_launch, computer_desktop_clipboard_write, computer_desktop_click_at, computer_desktop_scroll, computer_desktop_drag",
 };
 
 /**

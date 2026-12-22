@@ -8,6 +8,8 @@
  * four write actions inside a session (`desktop.click`, `desktop.type`, `desktop.key`,
  * `desktop.focus`, plan Task 21). Task 24 adds a third read, `desktop.wait` (for a control to show
  * up), and three more writes: `desktop.launch`, `desktop.clipboard_read`, `desktop.clipboard_write`.
+ * Three more writes since 2026-12-22 (the owner's decision, spec 2026-11-12 §12): `desktop.click_at`,
+ * `desktop.scroll` and `desktop.drag`, by a place in the picture a snapshot took of the window.
  * A further action joins this set only with the task that brings it.
  *
  * The Chinese copy is the spec's §5 and the plan's design decision 8, word for word. The server
@@ -31,6 +33,9 @@ export const DESKTOP_ACTIONS: ReadonlySet<string> = new Set([
   "desktop.launch",
   "desktop.clipboard_read",
   "desktop.clipboard_write",
+  "desktop.click_at",
+  "desktop.scroll",
+  "desktop.drag",
 ]);
 
 /** The write actions among them: each runs inside the device's desktop session (`DesktopWritePayload`). */
@@ -42,6 +47,9 @@ export const DESKTOP_WRITE_ACTIONS: ReadonlySet<string> = new Set([
   "desktop.launch",
   "desktop.clipboard_read",
   "desktop.clipboard_write",
+  "desktop.click_at",
+  "desktop.scroll",
+  "desktop.drag",
 ]);
 
 /**
@@ -84,6 +92,21 @@ export type DesktopWriteCommon = {
    */
   approvedReason?: string | string[];
 };
+/** A place in a window's picture, in the picture's own pixels, from its top left corner. */
+export type DesktopPoint = { x: number; y: number };
+/**
+ * The picture a place is in: the window's latest read (`snapshotId`), which must have taken one. The
+ * device refuses any other read, and a window that moved or changed size since (`stale_picture`).
+ */
+export type DesktopPicture = { windowId: string; snapshotId: string };
+export const DESKTOP_SCROLL_DIRECTIONS = [
+  "up",
+  "down",
+  "left",
+  "right",
+] as const;
+export type DesktopScrollDirection = (typeof DESKTOP_SCROLL_DIRECTIONS)[number];
+
 /** What each desktop write carries besides `DesktopWriteCommon`, by action. */
 export type DesktopWriteTargets = {
   "desktop.click": { ref: string };
@@ -94,6 +117,15 @@ export type DesktopWriteTargets = {
   /** Nothing more, but `approved: true`, always. */
   "desktop.clipboard_read": { approved: true };
   "desktop.clipboard_write": { text: string };
+  "desktop.click_at": DesktopPicture &
+    DesktopPoint & { button: "left" | "right"; count: 1 | 2 };
+  /** Over a control (by its ref) or over a place in the picture. */
+  "desktop.scroll": {
+    direction: DesktopScrollDirection;
+    /** 1 to `DESKTOP_LIMITS.scrollMax` wheel steps. */
+    amount: number;
+  } & ({ ref: string } | (DesktopPicture & DesktopPoint));
+  "desktop.drag": DesktopPicture & { from: DesktopPoint; to: DesktopPoint };
 };
 export type DesktopWriteAction = keyof DesktopWriteTargets;
 
@@ -187,6 +219,10 @@ export const DESKTOP_LIMITS = {
   clipboardReadMaxChars: 8_000,
   /** The longest one `desktop.wait` may wait, in seconds. */
   waitMaxSec: 30,
+  /** The most wheel steps one `desktop.scroll` takes. */
+  scrollMax: 20,
+  /** Tree depth of the read that says what is at a place in the picture: web pages nest deeply. */
+  pointTreeMaxDepth: 30,
 } as const;
 
 /** The agent-desktop release the runner is built against; any other version is refused. */
@@ -239,6 +275,9 @@ export type DesktopErrorCode =
   | "needs_approval"
   | "password_field"
   | "not_foreground"
+  | "stale_picture"
+  | "covered"
+  | "position_unsupported"
   | "outcome_unknown"
   | "failed";
 
@@ -302,6 +341,12 @@ export function desktopMessage(
       return "这是密码框，员工不能往里输入。请用 computer_request_secret 让主人自己输入。";
     case "not_foreground":
       return "这个窗口不在前台，请先用 computer_desktop_focus 把它切到前台。";
+    case "stale_picture":
+      return "这张截图对不上现在的窗口了（窗口动过、变了大小，或者那次读取没有截图），请带截图重新读取窗口。";
+    case "covered":
+      return "这个位置被另一个窗口挡住了，没有操作。请先把挡住它的窗口移开或关掉。";
+    case "position_unsupported":
+      return "这台电脑暂时不能按截图上的位置操作，请改用控件编号。";
     case "outcome_unknown":
       return "不确定这一步是否已经生效，请先重新读取窗口确认。";
     case "failed":
@@ -392,6 +437,15 @@ export const DESKTOP_APPROVAL_WORDS: readonly string[] = [
   "allow",
   "deny",
   "reject",
+];
+
+/** Dropping something on one of these deletes it: asked about whatever the list of action words. */
+export const DESKTOP_BIN_WORDS: readonly string[] = [
+  "回收站",
+  "废纸篓",
+  "垃圾桶",
+  "recycle bin",
+  "trash",
 ];
 
 const ASCII_WORD = /^[\x20-\x7e]+$/;

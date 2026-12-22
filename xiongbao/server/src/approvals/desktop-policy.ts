@@ -75,6 +75,9 @@ export const DESKTOP_WRITE_TOOLS: ReadonlySet<string> = new Set(
       "launch",
       "clipboard_read",
       "clipboard_write",
+      "click_at",
+      "scroll",
+      "drag",
     ] satisfies DesktopWriteAction[]
   ).map((action) => `computer_desktop_${action}`),
 );
@@ -113,6 +116,10 @@ export function activeDesktopSession(candidate: ApprovalCandidate): boolean {
  *  6. typing into a control that is not a text box (`notTextTarget`), a newline into a single-line
  *     field, which submits it, and any other control character (`controlCharacters`).
  *
+ * A click or a drag by its place in a picture (2026-12-22) has no control this server knows: only the
+ * device can read what is there, so it does, and asks (`deviceReason`) when a name there has an action
+ * word or no control can be told.
+ *
  * The device checks the same with the same shared functions (Task 21); when it still asks for
  * approval the server did not ask for, its reason (`deviceReason`) comes first, asked once.
  *
@@ -126,6 +133,9 @@ const ACTION_VERB: Record<DesktopWriteAction, string> = {
   launch: "启动程序",
   clipboard_read: "读取剪贴板",
   clipboard_write: "写入剪贴板",
+  click_at: "点击",
+  scroll: "滚动",
+  drag: "拖动",
 };
 export const DESKTOP_CLIPBOARD_READ_REASON =
   "读取你的剪贴板（里面可能有刚复制的密码或验证码），需要你批准。";
@@ -152,6 +162,9 @@ const IN_A_WINDOW: ReadonlySet<DesktopWriteAction> = new Set([
   "type",
   "key",
   "focus",
+  "click_at",
+  "scroll",
+  "drag",
 ]);
 
 /**
