@@ -2343,6 +2343,12 @@ async function buildAgent(
               model: choice.model,
               ...(choice.effort ? { reasoningEffort: choice.effort } : {}),
               ...(choice.label ? { label: choice.label } : {}),
+              // One of the deployment's own models, so on the deployment's own provider and address.
+              takesImages: () =>
+                runTakesImages(
+                  { ...model, defaultModel: choice.model },
+                  undefined,
+                ),
             };
           }
         : undefined,
@@ -3357,6 +3363,8 @@ function remoteAgentWithStandingRole(
         reasoningEffort?: string;
         /** What the composer's model picker calls it. Never sent on `xiongbaoModel`. */
         label?: string;
+        /** Whether it takes images, or undefined when nothing says. See `runTakesImages`. */
+        takesImages: () => Promise<boolean | undefined>;
       }
     | undefined
   >,
@@ -3539,10 +3547,7 @@ function remoteAgentWithStandingRole(
      */
     const endpoint = showingToolPictures(next, {
       // Known only where this deployment chose the harness's model.
-      acceptsImages: async () => {
-        const spoken = (await choice)?.model;
-        return spoken ? acceptsImages("", spoken) : undefined;
-      },
+      acceptsImages: async () => (await choice)?.takesImages(),
     });
     return from(
       Promise.all([

@@ -9,7 +9,7 @@ import {
   test,
 } from "bun:test";
 import { fileURLToPath } from "node:url";
-import { HttpAgent, type RunAgentInput } from "@ag-ui/client";
+import { HttpAgent, type Message, type RunAgentInput } from "@ag-ui/client";
 import { LLMock } from "@copilotkit/aimock";
 import { of } from "rxjs";
 import {
@@ -19,6 +19,7 @@ import {
   registeredAgentFromRow,
 } from "../src/copilot";
 import { createModelCatalogue } from "../src/model-catalogue";
+import { configureImageInputSource } from "../src/models/image-input";
 import { loadTenantPackage } from "../src/tenant-package";
 import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 
@@ -388,14 +389,21 @@ describe("a Bot on a harness this deployment runs", () => {
     }
   });
 
-  /** The standing role each run of the Bot at `endpoint` was sent, in order. */
-  async function standingRoles(
+  /** What each run of the Bot at `endpoint` was sent, in order. */
+  async function runsSent(
     endpoint: string,
     framework: string,
     model: RuntimeModel,
     catalogue: Catalogue,
     picks: (typeof saved)[],
-  ): Promise<string[]> {
+    messages: Message[] = [
+      {
+        id: "q",
+        role: "user",
+        content: "Which AI model and which agent framework do you run on?",
+      },
+    ],
+  ): Promise<RunAgentInput[]> {
     const requests: RunAgentInput[] = [];
     const run = spyOn(HttpAgent.prototype, "run").mockImplementation(
       (input) => {
@@ -449,24 +457,25 @@ describe("a Bot on a harness this deployment runs", () => {
         );
         const agent = agents["picked-harness"];
         if (!agent) throw new Error("Bot missing");
-        agent.messages = [
-          {
-            id: "q",
-            role: "user",
-            content: "Which AI model and which agent framework do you run on?",
-          },
-        ];
+        agent.messages = messages;
         await agent.runAgent();
       }
-      return requests.map((request) => {
-        const role = request.messages[0];
-        return role?.role === "system" && typeof role.content === "string"
-          ? role.content
-          : "";
-      });
+      return requests;
     } finally {
       run.mockRestore();
     }
+  }
+
+  /** The standing role each of those runs was sent. */
+  async function standingRoles(
+    ...sent: Parameters<typeof runsSent>
+  ): Promise<string[]> {
+    return (await runsSent(...sent)).map((request) => {
+      const role = request.messages[0];
+      return role?.role === "system" && typeof role.content === "string"
+        ? role.content
+        : "";
+    });
   }
 
   test.each([
@@ -507,6 +516,71 @@ describe("a Bot on a harness this deployment runs", () => {
       expect(after).not.toContain(first);
     },
   );
+
+  test("is shown the window it looked at, when the deployment's own provider at its own address takes images", async () => {
+    process.env.PICKED_HARNESS_IMAGE =
+      "ghcr.io/acme/xiongbao-agent-langgraph-agui@sha256:0123";
+    const model: RuntimeModel = { provider: "openai", defaultModel: "gpt-5.5" };
+    const base = process.env.OPENAI_BASE_URL;
+    process.env.OPENAI_BASE_URL = "https://relay.test/v1";
+    const asked: unknown[] = [];
+    configureImageInputSource(async (...about) => {
+      asked.push(about);
+      return true;
+    });
+    const picture = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(300, 7),
+    ]).toString("base64");
+    try {
+      const [sent] = await runsSent(
+        PICKED,
+        "LangChain",
+        model,
+        catalogueFor(model),
+        [null],
+        [
+          { id: "q", role: "user", content: "看看记事本" },
+          {
+            id: "look",
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              {
+                id: "call-look",
+                type: "function",
+                function: {
+                  name: "computer_desktop_snapshot",
+                  arguments: "{}",
+                },
+              },
+            ],
+          },
+          {
+            id: "seen",
+            role: "tool",
+            toolCallId: "call-look",
+            content: JSON.stringify({ ok: true, image: { base64: picture } }),
+          },
+        ],
+      );
+      expect(asked).toEqual([
+        ["openai", "gpt-6.1-terra", "https://relay.test/v1"],
+      ]);
+      expect(sent?.messages.at(-1)).toMatchObject({
+        id: "seen-images",
+        role: "user",
+        content: [
+          { type: "text" },
+          { type: "image", source: { type: "data", value: picture } },
+        ],
+      });
+    } finally {
+      configureImageInputSource();
+      if (base === undefined) delete process.env.OPENAI_BASE_URL;
+      else process.env.OPENAI_BASE_URL = base;
+    }
+  });
 
   test("a harness somebody brought themselves picks its own model, so none is named", async () => {
     process.env.PICKED_HARNESS_IMAGE =
