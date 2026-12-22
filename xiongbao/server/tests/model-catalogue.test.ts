@@ -8,11 +8,13 @@ import {
   createModelRoutes,
   isModelUnavailableMessage,
   lookupContextWindow,
+  lookupImageInput,
   type ModelOption,
   modelLabel,
   modelsUrl,
   modelVendor,
   parseCapabilities,
+  parseImageInputs,
   REFRESH_MS,
   reportModelRejected,
   templateVendors,
@@ -1543,6 +1545,73 @@ describe("model context window", () => {
     expect(
       await catalogue.contextWindowFor("custom", "nobody-knows"),
     ).toBeUndefined();
+  });
+
+  test("whether a model takes images: the vendor's own page, then models.dev, and unknown is not a yes", () => {
+    const table = parseImageInputs({
+      zhipuai: {
+        models: {
+          "glm-5": { modalities: { input: ["text"] } },
+          "glm-5v": { modalities: { input: ["text", "image"] } },
+        },
+      },
+      // The media types a lab lists, rather than a kind.
+      moonshotai: {
+        models: {
+          "kimi-x": { modalities: { input: ["text/plain", "image/png"] } },
+        },
+      },
+      openrouter: {
+        models: { "z-ai/glm-5v": { modalities: { input: ["text", "image"] } } },
+      },
+      one: {
+        models: {
+          "disputed-model": { modalities: { input: ["image"] } },
+          "claude-disputed": { modalities: { input: ["text", "image"] } },
+          "deepseek-v4-flash": { modalities: { input: ["text"] } },
+        },
+      },
+      two: {
+        models: {
+          "disputed-model": { modalities: { input: ["text"] } },
+          "claude-disputed": { modalities: { input: ["text"] } },
+        },
+      },
+      silent: { models: { "says-nothing": {} } },
+    });
+    expect(lookupImageInput(table, "zhipu", "glm-5")).toBe(false);
+    expect(lookupImageInput(table, "zhipu", "glm-5v")).toBe(true);
+    expect(lookupImageInput(table, "moonshot", "kimi-x")).toBe(true);
+    // Another host's name for it.
+    expect(lookupImageInput(table, "custom", "GLM-5V")).toBe(true);
+    expect(lookupImageInput(table, "openrouter", "z-ai/glm-5v")).toBe(true);
+    // Vendors that disagree, a model that does not say, and one nobody lists.
+    expect(lookupImageInput(table, "custom", "disputed-model")).toBeUndefined();
+    // One of a line that takes them, whatever a reseller's entry says.
+    expect(lookupImageInput(table, "custom", "claude-disputed")).toBe(true);
+    // DeepSeek's own API answers the retired name with today's model; another host does not.
+    expect(lookupImageInput(table, "deepseek", "deepseek-v4-flash")).toBe(true);
+    expect(lookupImageInput(table, "custom", "deepseek-v4-flash")).toBe(false);
+    expect(lookupImageInput(table, "custom", "says-nothing")).toBeUndefined();
+    expect(lookupImageInput(table, "custom", "nobody-knows")).toBeUndefined();
+  });
+
+  test("with models.dev out of reach, the common models are still known", () => {
+    const takes = (model: string, baseUrl?: string) =>
+      lookupImageInput(undefined, "openai", model, baseUrl);
+    const deepSeek = "https://api.deepseek.com/v1";
+    expect(takes("deepseek-flash", deepSeek)).toBe(true);
+    // A retired name the current Flash model answers.
+    expect(takes("deepseek-v4-flash", deepSeek)).toBe(true);
+    expect(takes("deepseek-v4-pro", deepSeek)).toBe(false);
+    // The open weights of the retired model, on somebody else's host: not the same model.
+    expect(takes("deepseek-v4-flash")).toBeUndefined();
+    expect(takes("deepseek-ai/DeepSeek-V4-Flash")).toBeUndefined();
+    expect(takes("glm-4.6v-flash")).toBe(true);
+    expect(takes("claude-sonnet-5-6")).toBe(true);
+    expect(takes("gpt-6.1-terra")).toBe(true);
+    expect(takes("gpt-5.3-codex-spark")).toBe(false);
+    expect(takes("qwen-turbo")).toBeUndefined();
   });
 
   test("the four-vendor effort and price behaviour is unchanged by the wider context table", () => {

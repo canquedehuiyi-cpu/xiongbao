@@ -408,3 +408,48 @@ def test_a_long_task_keeps_its_request_and_its_latest_results(sdk):
             await adapter.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_a_tools_picture_is_not_the_persons_latest_message(sdk):
+    """A picture a tool handed back is sent as a user message, the only kind that can hold one. Taken
+    for the person's, their real request was the first thing a long turn left out."""
+    from src.replay import CHARS_PER_TOKEN, REPLAY_BUDGET_TOKENS, TOOL_PICTURE_MARK
+
+    budget = int(REPLAY_BUDGET_TOKENS * CHARS_PER_TOKEN)
+    call = {
+        "id": "call-look",
+        "type": "function",
+        "function": {"name": "computer_desktop_snapshot", "arguments": "{}"},
+    }
+    request = run_input(
+        say("user", "OLD_QUESTION"),
+        say("assistant", "OLD_ANSWER"),
+        say("user", "LATEST_QUESTION " + "l" * int(budget * 0.6)),
+        say("assistant", "", id="assistant-look", toolCalls=[call]),
+        say("tool", "WINDOW " + "w" * int(budget * 0.6), id="tool-look", toolCallId="call-look"),
+        say(
+            "user",
+            [
+                {"type": "text", "text": f"{TOOL_PICTURE_MARK} The window:"},
+                {
+                    "type": "image",
+                    "source": {"type": "data", "value": "aGk=", "mimeType": "image/png"},
+                },
+            ],
+            id="tool-look-images",
+        ),
+    )
+
+    async def scenario():
+        adapter = XiongBaoClaudeAgentAdapter(name="test")
+        try:
+            await events(adapter, request)
+            prompt = json.dumps(sdk[-1].prompts[-1])
+            for kept in ("LATEST_QUESTION", "call-look", "WINDOW", TOOL_PICTURE_MARK):
+                assert kept in prompt
+            assert "OLD_ANSWER" not in prompt
+            assert "characters of this result" not in prompt
+        finally:
+            await adapter.shutdown()
+
+    asyncio.run(scenario())

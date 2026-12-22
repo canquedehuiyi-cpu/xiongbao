@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import type { BaseEvent } from "@ag-ui/client";
+import type { BaseEvent, Message } from "@ag-ui/client";
 import type { BuiltInAgentConfiguration } from "@copilotkit/runtime/v2";
+import { TOOL_PICTURE_MARK } from "@xiongbao/shared/run-notices";
+import { currentApprovalContext } from "../src/continuation";
 import { parametersFor } from "../src/granted-tool";
 import { HeadlessToolsMiddleware } from "../src/headless-tools";
+import { executeNativeApprovalTool } from "../src/native-approval";
 import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
 
 /*
@@ -73,7 +76,26 @@ function askingForever(choices: (string | undefined)[]) {
   };
 }
 
-function turn(wholeTurn: boolean, maxSegments: number) {
+/** After every tool result, a picture as the server adds one: a `user` message nobody said. */
+const withPictures = async (messages: Message[]) =>
+  messages.flatMap((message) =>
+    message.role === "tool"
+      ? [
+          message,
+          {
+            id: `${message.id}-images`,
+            role: "user",
+            content: [{ type: "text", text: `${TOOL_PICTURE_MARK} A window:` }],
+          } as Message,
+        ]
+      : [message],
+  );
+
+function turn(
+  wholeTurn: boolean,
+  maxSegments: number,
+  pictures?: (messages: Message[]) => Promise<Message[]>,
+) {
   const choices: (string | undefined)[] = [];
   const configuration = {
     model: askingForever(choices) as never,
@@ -91,6 +113,7 @@ function turn(wholeTurn: boolean, maxSegments: number) {
   const agent = new BuiltInAgentWithSaneHistory(configuration, {
     observe: (run) => run,
     ...(wholeTurn ? { wholeTurn: () => true } : {}),
+    ...(pictures ? { pictures } : {}),
   });
   let executed = 0;
   agent.use(
@@ -142,6 +165,14 @@ describe("a turn's steps across the rounds the host runs between", () => {
     expect(text).toBe("Out of steps.");
   });
 
+  test("stay one budget when the tools hand back pictures", async () => {
+    const { agent, choices, executed } = turn(true, 10, withPictures);
+    const { text } = await run(agent);
+    expect(choices).toEqual(["auto", "auto", "none"]);
+    expect(executed()).toBe(2);
+    expect(text).toBe("Out of steps.");
+  });
+
   test("without it each round starts counting again, and only the rounds cap stops the turn", async () => {
     const { agent, choices, executed } = turn(false, 4);
     const { types } = await run(agent);
@@ -150,4 +181,107 @@ describe("a turn's steps across the rounds the host runs between", () => {
     expect(executed()).toBe(4);
     expect(types).toContain("RUN_ERROR");
   });
+});
+
+test("a tool's picture is shown to the model, and the approval a tool asks for never holds it", async () => {
+  const prompts: string[] = [];
+  let held: readonly Message[] | undefined;
+  const parts = (last: boolean) => [
+    { type: "stream-start", warnings: [] },
+    ...(last
+      ? [
+          { type: "text-start", id: "text" },
+          { type: "text-delta", id: "text", delta: "Done." },
+          { type: "text-end", id: "text" },
+        ]
+      : [
+          {
+            type: "tool-call",
+            toolCallId: "call-note",
+            toolName: "note",
+            input: "{}",
+          },
+        ]),
+    {
+      type: "finish",
+      finishReason: last
+        ? { unified: "stop", raw: "stop" }
+        : { unified: "tool-calls", raw: "tool_calls" },
+      usage,
+    },
+  ];
+  const agent = new BuiltInAgentWithSaneHistory(
+    {
+      model: {
+        specificationVersion: "v3",
+        provider: "fake",
+        modelId: "fake",
+        supportedUrls: {},
+        doGenerate: async () => {
+          throw new Error("Only streamed here.");
+        },
+        doStream: async (options: { prompt: unknown }) => {
+          prompts.push(JSON.stringify(options.prompt));
+          const all = parts(prompts.length > 1);
+          return {
+            stream: new ReadableStream({
+              start(controller) {
+                for (const part of all) controller.enqueue(part);
+                controller.close();
+              },
+            }),
+          };
+        },
+      } as never,
+      prompt: "Work.",
+      maxSteps: 3,
+      tools: [
+        {
+          name: "note",
+          description: "Write a note.",
+          parameters: parametersFor({
+            type: "object",
+            properties: {},
+          } as never),
+          execute: (args: unknown, context?: { toolCallId?: string }) =>
+            executeNativeApprovalTool(
+              "note",
+              args,
+              context?.toolCallId,
+              undefined,
+              async () => {
+                held = currentApprovalContext()?.messages;
+                return "Noted.";
+              },
+            ),
+        },
+      ],
+    } as unknown as BuiltInAgentConfiguration,
+    { observe: (stream) => stream, pictures: withPictures },
+  );
+  agent.threadId = "thread";
+  agent.setMessages([
+    { id: "ask", role: "user", content: "Look, then write it down." },
+    {
+      id: "look",
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id: "call-look",
+          type: "function",
+          function: { name: "probe", arguments: "{}" },
+        },
+      ],
+    },
+    { id: "seen", role: "tool", toolCallId: "call-look", content: "{}" },
+  ]);
+  await run(agent);
+  expect(prompts[0]).toContain(TOOL_PICTURE_MARK);
+  expect(held?.map((message) => message.role)).toEqual([
+    "user",
+    "assistant",
+    "tool",
+    "assistant",
+  ]);
 });

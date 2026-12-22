@@ -186,6 +186,7 @@ import { modelSourceFor, type RunChoice } from "./model-catalogue";
 import { observeModelConnection } from "./model-connection";
 import { contextWindowOf } from "./models/context-window";
 import { speaksDeepSeek } from "./models/deepseek-thinking";
+import { acceptsImages } from "./models/image-input";
 import { ModelNotConnectedError } from "./models/model-not-connected";
 import { modelCredentialOf } from "./models/run-credential";
 import type { AgentModelResolver } from "./models/runtime-resolver";
@@ -253,7 +254,7 @@ import type { PostgresAgentRunner } from "./threads/postgres-runner";
 import { withoutServerOnlyEvents } from "./threads/run-side-events";
 import { keepStreamAlive } from "./threads/stream-keep-alive";
 import { asPersonChat, boardTurnNow } from "./threads/unattended-card";
-import { inlineToolImages } from "./tool-images";
+import { inlineToolImages, showingToolPictures } from "./tool-images";
 import { UNTRUSTED_GUIDANCE, withUntrustedNotice } from "./untrusted-content";
 import { holdsOwnWebSearch, webResearchGuidance } from "./web/guidance";
 
@@ -1814,6 +1815,37 @@ export type MarkAttachmentsSent = (
 ) => Promise<void>;
 
 /**
+ * Whether the model a built-in run speaks with takes images: the coworker's own binding when it has one
+ * (it outranks the pick, see `bindingFor`), otherwise the run's. A plan's harness takes them
+ * (`planMessages`), so a plan's model does unless the catalogue says otherwise. Undefined when the
+ * catalogue does not know the model.
+ */
+async function runTakesImages(
+  runModel: RuntimeModel,
+  bound: LanguageModel | undefined,
+): Promise<boolean | undefined> {
+  if (runModel.plan)
+    return (
+      (await acceptsImages(runModel.provider, runModel.defaultModel)) ?? true
+    );
+  if (typeof bound === "object")
+    return acceptsImages(
+      bound.provider.split(".")[0] ?? bound.provider,
+      bound.modelId,
+    );
+  if (typeof bound === "string") return acceptsImages("", bound);
+  return acceptsImages(
+    runModel.provider,
+    runModel.defaultModel,
+    process.env[
+      runModel.provider === "anthropic"
+        ? "ANTHROPIC_BASE_URL"
+        : "OPENAI_BASE_URL"
+    ],
+  );
+}
+
+/**
  * The same history with every attached file put in front of the model.
  *
  * USER MESSAGES ONLY. A stored reference gets into a thread by somebody attaching a file to what
@@ -2311,6 +2343,12 @@ async function buildAgent(
               model: choice.model,
               ...(choice.effort ? { reasoningEffort: choice.effort } : {}),
               ...(choice.label ? { label: choice.label } : {}),
+              // One of the deployment's own models, so on the deployment's own provider and address.
+              takesImages: () =>
+                runTakesImages(
+                  { ...model, defaultModel: choice.model },
+                  undefined,
+                ),
             };
           }
         : undefined,
@@ -2790,17 +2828,22 @@ async function buildAgent(
             ] as typeof attributed)
           : attributed;
       },
-      inline: async (messages: AgentRunInput["messages"], threadId: string) =>
-        inlineToolImages(
-          loadAttachment
-            ? await inlineAttachments(
+      ...(loadAttachment
+        ? {
+            inline: (messages: AgentRunInput["messages"], threadId: string) =>
+              inlineAttachments(
                 messages,
                 loadAttachment,
                 threadId,
                 markAttachmentsSent,
-              )
-            : messages,
-        ),
+              ),
+          }
+        : {}),
+      // The images a tool handed back. See `tool-images.ts`.
+      pictures: (messages: AgentRunInput["messages"]) =>
+        inlineToolImages(messages, {
+          acceptsImages: () => runTakesImages(runModel, runAgentModel),
+        }),
     };
     return variantFor
       ? new BuiltInAgentSearchingWithBrowser(configuration, variantFor, hooks)
@@ -3320,6 +3363,8 @@ function remoteAgentWithStandingRole(
         reasoningEffort?: string;
         /** What the composer's model picker calls it. Never sent on `xiongbaoModel`. */
         label?: string;
+        /** Whether it takes images, or undefined when nothing says. See `runTakesImages`. */
+        takesImages: () => Promise<boolean | undefined>;
       }
     | undefined
   >,
@@ -3494,13 +3539,19 @@ function remoteAgentWithStandingRole(
      *
      * ALONGSIDE THE SANITISER, NOT INSTEAD OF IT. One drops what the provider is going to refuse;
      * this puts in front of the model what the person actually attached.
-     *
-     * Then the images a tool handed back, for the same endpoint that cannot open a storage link
-     * either; see `tool-images.ts`.
      */
+    const choice = chooseModel?.(input);
+    /*
+     * And the images a tool handed back, for the same endpoint that cannot open a storage link
+     * either. On the way out only, and taken out of what comes back: see `showingToolPictures`.
+     */
+    const endpoint = showingToolPictures(next, {
+      // Known only where this deployment chose the harness's model.
+      acceptsImages: async () => (await choice)?.takesImages(),
+    });
     return from(
       Promise.all([
-        (loadAttachment
+        loadAttachment
           ? inlineAttachments(
               history,
               loadAttachment,
@@ -3508,9 +3559,8 @@ function remoteAgentWithStandingRole(
               input.threadId,
               markAttachmentsSent,
             )
-          : Promise.resolve(history)
-        ).then((inlined) => inlineToolImages(inlined)),
-        chooseModel?.(input),
+          : Promise.resolve(history),
+        choice,
       ]),
     ).pipe(
       switchMap(([messages, chosen]) => {
@@ -3616,7 +3666,7 @@ function remoteAgentWithStandingRole(
             ? { ...forwardedProps, xiongbaoModel: chosenModel }
             : forwardedProps,
         };
-        if (answeredHere.length === 0) return next.run(prepared);
+        if (answeredHere.length === 0) return endpoint.run(prepared);
         return new HeadlessToolsMiddleware(
           answeredHere.map((tool) => ({
             definition: {
@@ -3631,7 +3681,7 @@ function remoteAgentWithStandingRole(
             execute: (args, context) => tool.execute(args, context),
           })),
           initiator,
-        ).run(prepared, next);
+        ).run(prepared, endpoint);
       }),
     );
   };

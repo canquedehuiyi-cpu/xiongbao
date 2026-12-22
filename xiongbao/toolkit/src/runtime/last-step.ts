@@ -9,6 +9,7 @@ import {
   COMMAND_TOOL,
   checkpointHalfNotice,
   checkpointThreeQuartersNotice,
+  isToolPicture,
   LAST_STEP_NOTICE,
   type MadeCall,
   markEphemeralNotice,
@@ -223,7 +224,7 @@ function acceptedCriteria(prompt: Prompt): string | undefined {
   const delivering = new Set<string>();
   for (const message of prompt) {
     if (message.role === "user") {
-      if (card?.handedIn) card = undefined;
+      if (card?.handedIn && !isToolPicture(message)) card = undefined;
       continue;
     }
     if (!Array.isArray(message.content)) continue;
@@ -317,11 +318,21 @@ function turnsIn(prompt: Prompt): number {
 }
 
 /**
+ * Where the person's latest message is, or -1. A tool's picture is a `user` message too, and is passed
+ * over: taken for the person's, every picture would start the turn, and its step budget, again.
+ */
+function lastFromPerson(prompt: Prompt): number {
+  return prompt.findLastIndex(
+    (message) => message.role === "user" && !isToolPicture(message),
+  );
+}
+
+/**
  * The model turns the conversation held before the person's latest message: where a whole turn's
  * steps start, however many runs it took. A prompt with no person's message counts them all.
  */
 function turnsBeforeLastUser(prompt: Prompt): number {
-  const last = prompt.map((message) => message.role).lastIndexOf("user");
+  const last = lastFromPerson(prompt);
   return turnsIn(last < 0 ? prompt : prompt.slice(0, last));
 }
 
@@ -939,7 +950,8 @@ function endedByResult(
   prompt: Prompt,
   ends: (toolName: string, result: string) => boolean,
 ): boolean {
-  const last = prompt[prompt.length - 1];
+  // A picture one of the batch's tools handed back follows the results, as a message of its own.
+  const last = prompt.findLast((message) => !isToolPicture(message));
   if (last?.role !== "tool" || typeof last.content === "string") return false;
   return last.content.some(
     (part) =>
@@ -963,7 +975,7 @@ function stepsSinceHandIn(
   prompt: Prompt,
   ends: (toolName: string, result: string) => boolean,
 ): number | undefined {
-  const last = prompt.map((message) => message.role).lastIndexOf("user");
+  const last = lastFromPerson(prompt);
   let since: number | undefined;
   for (const message of prompt.slice(last + 1)) {
     if (message.role === "assistant" && since !== undefined) since += 1;
