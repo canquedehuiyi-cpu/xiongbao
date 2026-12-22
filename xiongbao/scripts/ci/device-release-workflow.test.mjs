@@ -1446,7 +1446,8 @@ function stubs(scripts) {
 /**
  * A registry with one release index (the image and its attestation) behind a stub crane. `copiedAs`
  * is what the target tag names after a copy (a registry that stored something else), `readBack` the
- * manifest read back from the target, `missing` what `crane digest` says for a tag it cannot resolve.
+ * manifest read back from the target, `missing` what `crane digest` says for a tag it cannot resolve,
+ * `hangs` how many copies never end.
  */
 function registry({
   index,
@@ -1454,8 +1455,10 @@ function registry({
   copiedAs,
   readBack,
   missing = "GET $2: MANIFEST_UNKNOWN: manifest unknown; unknown tag",
+  hangs = 0,
 } = {}) {
   const state = scratch();
+  writeFileSync(join(state, "hangs"), "h".repeat(hangs));
   writeFileSync(
     join(state, "index.json"),
     JSON.stringify(
@@ -1505,7 +1508,10 @@ function registry({
     esac ;;
   digest)
     if [ -f ${s}/existing ]; then cat ${s}/existing; echo; else echo "${missing}" >&2; exit 1; fi ;;
-  copy) printf '%s' ${copied} > ${s}/existing ;;
+  copy)
+    left="$(cat ${s}/hangs)"
+    if [ -n "$left" ]; then printf '%s' "\${left#h}" > ${s}/hangs; exec sleep 60; fi
+    printf '%s' ${copied} > ${s}/existing ;;
   *) exit 2 ;;
 esac`,
   });
@@ -1521,6 +1527,7 @@ function mirror(env = {}, crane = registry()) {
       REPOSITORY: "ghcr.io/o/r",
       DIGEST: INDEX,
       TAG: "v0.2.0",
+      COPY_LIMIT: "10m",
       RUNNER_TEMP: scratch(),
       GITHUB_STEP_SUMMARY: summary,
       ...OWN,
@@ -1625,6 +1632,25 @@ test("mirror copies only the platform manifest to our registry", () => {
   );
   expect(setup.uses).toMatch(/^imjasonh\/setup-crane@[0-9a-f]{40}$/);
   expect(setup.with.version).toMatch(/^v\d+\.\d+\.\d+$/);
+});
+
+test("a copy to our registry that hangs is stopped and tried again, three times in all", () => {
+  expect(step("mirror", "copy", containerRelease).env.COPY_LIMIT).toBe("10m");
+  const copies = (result) =>
+    result.calls.filter((c) => c.startsWith("crane copy")).length;
+  const second = mirror({ COPY_LIMIT: "0.5s" }, registry({ hangs: 1 }));
+  expect(second.status).toBe(0);
+  expect(copies(second)).toBe(2);
+  expect(second.outputs).toEqual({
+    repository: OWN_REPOSITORY,
+    digest: PLATFORM,
+  });
+  // Never copied: said so, and no digest is reported.
+  const never = mirror({ COPY_LIMIT: "0.5s" }, registry({ hangs: 9 }));
+  expect(never.status).not.toBe(0);
+  expect(copies(never)).toBe(3);
+  expect(never.log).toContain("could not copy the image");
+  expect(never.outputs).toEqual({});
 });
 
 test("release record carries only images.xiongbao", () => {

@@ -474,6 +474,7 @@ jobs:
     needs: [tag-check, image, promote]
     if: ${{ !inputs.dry_run && needs.promote.outputs.mirror == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     environment: release
     permissions:
       contents: read
@@ -697,6 +698,7 @@ jobs:
           REPOSITORY: ${{ needs.image.outputs.repository }}
           DIGEST: ${{ needs.image.outputs.digest }}
           TAG: ${{ needs.tag-check.outputs.tag }}
+          COPY_LIMIT: 10m
           XB_REGISTRY: ${{ vars.XB_REGISTRY }}
           XB_IMAGE_REPOSITORY: ${{ vars.XB_IMAGE_REPOSITORY }}
         run: |
@@ -728,7 +730,20 @@ jobs:
             echo "::error::could not tell whether $target:$TAG exists"
             exit 1
           fi
-          crane copy "$REPOSITORY@$PLATFORM_DIGEST" "$target:$TAG"
+          # This job usually takes 3 minutes; v0.2.24's copy hung for 40, twice, and said nothing. So each try
+          # is stopped after COPY_LIMIT. The next one sends only the layers that are not there yet.
+          copied=
+          for try in 1 2 3; do
+            if timeout --kill-after=10s "$COPY_LIMIT" crane copy "$REPOSITORY@$PLATFORM_DIGEST" "$target:$TAG"; then
+              copied=yes
+              break
+            fi
+            echo "::warning::copy $try of 3 to $target:$TAG failed or was stopped after $COPY_LIMIT"
+          done
+          if [ -z "$copied" ]; then
+            echo "::error::could not copy the image to $target:$TAG; run the failed job again"
+            exit 1
+          fi
           # Read it back: the tag names that one manifest, and it is an image, not an index.
           got="$(crane digest "$target:$TAG")"
           if [ "$got" != "$PLATFORM_DIGEST" ]; then

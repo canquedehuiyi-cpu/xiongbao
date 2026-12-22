@@ -7,7 +7,7 @@ version: 0.2.0
 # The XiongBao release this chart's default image tag points at. Kept equal to package.json's version
 # (the last version published), and CI refuses a tree where they have drifted
 # (scripts/ci/release-refs.test.mjs).
-appVersion: "0.2.24"
+appVersion: "0.2.25"
 home: https://github.com/canquedehuiyi-cpu/xiongbao
 sources:
   - https://github.com/canquedehuiyi-cpu/xiongbao

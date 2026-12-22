@@ -125,6 +125,11 @@ test("the sign-in, copy and logout steps are the same text as release.yml's mirr
   expect(here.env.TAG).toBe(expression("steps.record.outputs.tag"));
   expect(here.env.XB_REGISTRY).toBe(there.env.XB_REGISTRY);
   expect(here.env.XB_IMAGE_REPOSITORY).toBe(there.env.XB_IMAGE_REPOSITORY);
+  // Three tries of ten minutes fit in either job, with ten more for everything around them.
+  expect(here.env.COPY_LIMIT).toBe(there.env.COPY_LIMIT);
+  const tries = 3 * Number.parseInt(here.env.COPY_LIMIT, 10);
+  for (const each of [job, releaseDoc.jobs.mirror])
+    expect(each["timeout-minutes"]).toBeGreaterThanOrEqual(tries + 10);
   // And the sign-in step has the same job in release.yml: still gated by XB_REGISTRY there.
   expect(stepOf(releaseDoc, "login").if).toBe(
     expression("vars.XB_REGISTRY != ''"),
