@@ -53,6 +53,7 @@ import {
   selfAddressGuidance,
   standingRoleMessage,
 } from "../src/copilot";
+import { deepSeekLanguageModel } from "../src/models/deepseek-thinking";
 import { configureImageInputSource } from "../src/models/image-input";
 import { MODEL_NOT_CONNECTED_MESSAGE } from "../src/models/model-not-connected";
 import {
@@ -3837,6 +3838,71 @@ describe("each coworker runs on the model it was bound to", () => {
       if (originalBase === undefined) delete process.env.OPENAI_BASE_URL;
       else process.env.OPENAI_BASE_URL = originalBase;
       await recorder.stop();
+    }
+  });
+
+  test("a DeepSeek name bound at another address is not taken for DeepSeek's own model, which sees pictures", async () => {
+    const asked: string[] = [];
+    configureImageInputSource(async (provider, name) => {
+      asked.push(`${provider}/${name}`);
+      return false;
+    });
+    const offline = (async () => {
+      throw new Error("offline");
+    }) as unknown as typeof fetch;
+    const modelName = "deepseek-v4-flash";
+    const apiKey = "synthetic-binding-key";
+    try {
+      for (const bound of [
+        deepSeekLanguageModel({
+          baseURL: "https://api.deepseek.com/v1",
+          apiKey,
+          modelName,
+          fetch: offline,
+        }),
+        languageModelFor(
+          "deepseek",
+          "http://127.0.0.1:9/v1",
+          modelName,
+          apiKey,
+          {
+            allowPrivateHosts: true,
+          },
+        ),
+      ]) {
+        const agent = prepared(await build(async () => bound), developer.id);
+        agent.addMessage({
+          id: "looking",
+          role: "assistant",
+          content: "",
+          toolCalls: [
+            {
+              id: "look",
+              type: "function",
+              function: { name: "computer_desktop_snapshot", arguments: "{}" },
+            },
+          ],
+        });
+        agent.addMessage({
+          id: "looked",
+          role: "tool",
+          toolCallId: "look",
+          content: JSON.stringify({
+            ok: true,
+            image: {
+              base64: Buffer.concat([
+                Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+                Buffer.alloc(300, 7),
+              ]).toString("base64"),
+            },
+          }),
+        });
+        // Nothing answers: what is asked about the model comes before it is dialled.
+        await agent.runAgent().catch(() => undefined);
+      }
+      expect(asked).toEqual([`deepseek/${modelName}`, `/${modelName}`]);
+    } finally {
+      configureImageInputSource();
     }
   });
 

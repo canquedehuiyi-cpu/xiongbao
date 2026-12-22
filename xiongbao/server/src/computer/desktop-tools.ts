@@ -4,6 +4,7 @@ import {
   DESKTOP_KEYS,
   DESKTOP_LIMITS,
   DESKTOP_REF,
+  DESKTOP_SCROLL_DIRECTIONS,
   DESKTOP_SNAPSHOT_ID,
   DESKTOP_WINDOW_ID,
 } from "../../../shared/desktop-control";
@@ -18,7 +19,8 @@ import type { HeadlessTool } from "./headless-tools";
  * them. Four write tools (phase 2, plan docs/plans/2026-11-12-desktop-write.md, Task 23): click a
  * control, type into one, press a key combination, bring a window to the front. Task 25 adds a third
  * read, waiting in a window for a control to show up, and three more writes: start a program, read
- * the clipboard and put text on it. The writes are named as `DESKTOP_WRITE_TOOLS`
+ * the clipboard and put text on it. Since 2026-12-22 also three that use a place in a window's picture:
+ * click there, scroll (or scroll a control by its ref), and drag. The writes are named as `DESKTOP_WRITE_TOOLS`
  * (approvals/desktop-policy.ts) has them, so disabling 操作桌面 hides them all
  * (`createHeadlessComputerTools`) and the gateway refuses them anyway.
  *
@@ -53,6 +55,19 @@ export const DESKTOP_CLIPBOARD_READ_DESCRIPTION = `Read the text on the person's
 
 export const DESKTOP_CLIPBOARD_WRITE_DESCRIPTION = `Put text on the person's clipboard on their own paired computer, replacing what it held: at most ${DESKTOP_LIMITS.textMaxBytes} bytes of UTF-8. Pasting it is a separate step (computer_desktop_key with cmd+v or ctrl+v). ${DESKTOP_WRITE_TERMS}`;
 
+/** What the tools that take a place in the picture say about it. */
+const DESKTOP_PLACE_TERMS =
+  "Places are pixels of the picture you were shown, counted from its top left corner, with the snapshotId of that very read: call computer_desktop_snapshot with screenshot: true first, and again after every change. Windows computers only. The window must be in front (computer_desktop_focus) and not covered.";
+/** What a press there is asked about. Turning a wheel presses nothing. */
+const DESKTOP_PRESS_TERMS =
+  "The device reads what is there and asks the person when a name there reads like Send, Delete or Pay, or when it cannot tell what is there.";
+
+export const DESKTOP_CLICK_AT_DESCRIPTION = `Click a place in the picture of a window on the person's own paired computer, with the real mouse. Only for what has no ref in the control tree, such as a drawn canvas or an app whose controls are not listed: whenever the control has a ref, use computer_desktop_click. button right opens a menu; count 2 double-clicks. ${DESKTOP_PLACE_TERMS} ${DESKTOP_PRESS_TERMS} ${DESKTOP_WRITE_TERMS}`;
+
+export const DESKTOP_SCROLL_DESCRIPTION = `Scroll in a window on the person's own paired computer: give the ref of a scroll area (or a control in one) from the latest computer_desktop_snapshot, or else windowId, snapshotId, x and y to turn the real mouse wheel over a place in the picture. Prefer the ref. amount is in wheel steps, 1 to ${DESKTOP_LIMITS.scrollMax} (3 by default). Read the window again to see what came into view. ${DESKTOP_PLACE_TERMS} The device asks the person when the wheel is over a list box, a slider or a number box, whose value it would change. ${DESKTOP_WRITE_TERMS}`;
+
+export const DESKTOP_DRAG_DESCRIPTION = `Drag with the real mouse from one place to another in the picture of one window on the person's own paired computer: to move an item, select text or draw. ${DESKTOP_PLACE_TERMS} ${DESKTOP_PRESS_TERMS} ${DESKTOP_WRITE_TERMS}`;
+
 /** The factory of `headless-tools.ts`: parses the arguments and runs as the tool call. */
 export type DesktopToolFactory = <T extends z.ZodType>(
   name: string,
@@ -71,6 +86,13 @@ export function desktopTools(
   const { gateway, botId, actor } = deps;
   const ref = z.string().regex(DESKTOP_REF);
   const windowId = z.string().regex(DESKTOP_WINDOW_ID);
+  const snapshotId = z.string().regex(DESKTOP_SNAPSHOT_ID);
+  /** One coordinate in a window's picture, which is at most `screenshotMaxEdge` on its long side. */
+  const place = z
+    .number()
+    .int()
+    .min(0)
+    .max(DESKTOP_LIMITS.screenshotMaxEdge - 1);
   /** Text a write types or puts on the clipboard: not empty, at most `textMaxBytes` of UTF-8. */
   const textOnDesktop = z
     .string()
@@ -177,6 +199,64 @@ export function desktopTools(
       z.strictObject({ text: textOnDesktop }),
       async (input, { signal }) =>
         gateway.writeDesktopClipboard(botId, actor, input, signal),
+    ),
+    tool(
+      "computer_desktop_click_at",
+      DESKTOP_CLICK_AT_DESCRIPTION,
+      z.strictObject({
+        windowId,
+        snapshotId,
+        x: place,
+        y: place,
+        button: z.enum(["left", "right"]).default("left"),
+        count: z.number().int().min(1).max(2).default(1),
+      }),
+      async (input, { signal }) =>
+        gateway.clickDesktopAt(botId, actor, input, signal),
+    ),
+    tool(
+      "computer_desktop_scroll",
+      DESKTOP_SCROLL_DESCRIPTION,
+      z
+        .strictObject({
+          ref: ref.optional(),
+          windowId: windowId.optional(),
+          snapshotId: snapshotId.optional(),
+          x: place.optional(),
+          y: place.optional(),
+          direction: z.enum(DESKTOP_SCROLL_DIRECTIONS),
+          amount: z
+            .number()
+            .int()
+            .min(1)
+            .max(DESKTOP_LIMITS.scrollMax)
+            .default(3),
+        })
+        .refine(
+          (input) =>
+            input.ref !== undefined ||
+            (input.windowId !== undefined &&
+              input.snapshotId !== undefined &&
+              input.x !== undefined &&
+              input.y !== undefined),
+          { message: "Give a ref, or windowId, snapshotId, x and y." },
+        ),
+      async (input, { signal }) =>
+        gateway.scrollDesktop(botId, actor, input, signal),
+    ),
+    tool(
+      "computer_desktop_drag",
+      DESKTOP_DRAG_DESCRIPTION,
+      z.strictObject({
+        windowId,
+        snapshotId,
+        fromX: place,
+        fromY: place,
+        toX: place,
+        toY: place,
+      }),
+      async (input, { signal }) =>
+        gateway.dragDesktop(botId, actor, input, signal),
     ),
   ];
 }

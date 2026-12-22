@@ -1100,6 +1100,23 @@ test("the wait, launch and clipboard tools: the owner's only, with their terms; 
   await refusedBySchema("computer_desktop_clipboard_write", {
     text: "字".repeat(DESKTOP_LIMITS.textMaxBytes / 3 + 1),
   });
+  // The three that take a place in the picture (2026-12-22): a place, or for a scroll a ref instead.
+  const place = { windowId, snapshotId: "abcdef-1", x: 10, y: 20 };
+  await refusedBySchema("computer_desktop_click_at", { ...place, x: -1 });
+  await refusedBySchema("computer_desktop_click_at", { ...place, x: 1.5 });
+  await refusedBySchema("computer_desktop_click_at", { ...place, count: 3 });
+  await refusedBySchema("computer_desktop_click_at", {
+    ...place,
+    y: DESKTOP_LIMITS.screenshotMaxEdge,
+  });
+  await refusedBySchema("computer_desktop_click_at", { windowId, x: 1, y: 1 });
+  await refusedBySchema("computer_desktop_scroll", { direction: "down" });
+  await refusedBySchema("computer_desktop_scroll", {
+    ...place,
+    direction: "down",
+    amount: DESKTOP_LIMITS.scrollMax + 1,
+  });
+  await refusedBySchema("computer_desktop_drag", { ...place, toX: 1, toY: 1 });
   expect(device.adLog()).toEqual([]);
 
   // A teammate gets none of them.

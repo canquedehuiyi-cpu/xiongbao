@@ -3,8 +3,12 @@ import {
   DESKTOP_APP_NAME,
   DESKTOP_LIMITS,
   DESKTOP_REF,
+  DESKTOP_SCROLL_DIRECTIONS,
+  DESKTOP_SNAPSHOT_ID,
   DESKTOP_TEXT_ROLES,
   DESKTOP_WINDOW_ID,
+  type DesktopPoint,
+  type DesktopScrollDirection,
   type DesktopWindow,
   desktopActionWordsOf,
   desktopMessage,
@@ -95,6 +99,9 @@ import {
 /** A runner from before desktop writes answers "Nothing on this machine handles ...". */
 export const DESKTOP_WRITE_OLD_RUNNER =
   "设备端版本太旧，不支持操作桌面，请先更新设备端。";
+/** A device from before clicking by place, scrolling and dragging (2026-12-22). */
+export const DESKTOP_POINTER_OLD_DEVICE =
+  "设备端版本太旧，还不能滚动、拖动或按截图上的位置点击，请先更新设备端。";
 /** A gateway that let a write through with no approval: no session is opened without the owner. */
 export const DESKTOP_SESSION_UNAPPROVED =
   "开始操作桌面需要你批准，但这次没有经过审批，所以没有开始。";
@@ -138,6 +145,8 @@ export type DesktopWriteRow = {
   control?: { type: string; name: string };
   action: DesktopWriteAction;
   keys?: string;
+  /** Where in the window's picture: `x,y`, or a drag's `x,y → x,y`. */
+  at?: string;
   /**
    * How long the typed text was, in UTF-16 code units (`text.length`). The limit a write is refused
    * at is counted differently: `textMaxBytes`, in UTF-8 bytes.
@@ -248,6 +257,7 @@ function rowOf(
       : {}),
     action: facts.action,
     ...(facts.keys !== undefined ? { keys: facts.keys } : {}),
+    ...(facts.at !== undefined ? { at: facts.at } : {}),
     ...(textLength !== undefined ? { textLength } : {}),
   };
 }
@@ -681,6 +691,15 @@ const IN_A_WINDOW: ReadonlySet<DesktopWriteAction> = new Set([
   "type",
   "key",
   "focus",
+  "click_at",
+  "scroll",
+  "drag",
+]);
+/** The writes a device may be too old for: it answers that it does not know them. */
+const POINTER: ReadonlySet<DesktopWriteAction> = new Set([
+  "click_at",
+  "scroll",
+  "drag",
 ]);
 /** The model's text is longer than a desktop write may type. */
 export const DESKTOP_TEXT_TOO_LONG = `文字太长，最多 ${DESKTOP_LIMITS.textMaxBytes} 字节。`;
@@ -723,6 +742,33 @@ export type DesktopClipboardReadResult = {
   ok: true;
   text: string;
   truncated: boolean;
+};
+/** A place in the picture (PNG pixels) of a window's latest read, `snapshotId`. */
+export type DesktopClickAtInput = {
+  windowId: string;
+  snapshotId: string;
+  x: number;
+  y: number;
+  button: "left" | "right";
+  count: number;
+};
+/** Over a control (`ref`), or over a place in the picture (the other four). */
+export type DesktopScrollInput = {
+  ref?: string;
+  windowId?: string;
+  snapshotId?: string;
+  x?: number;
+  y?: number;
+  direction: DesktopScrollDirection;
+  amount: number;
+};
+export type DesktopDragInput = {
+  windowId: string;
+  snapshotId: string;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
 };
 /** Text put on the clipboard: how many UTF-8 bytes, never the text. */
 export type DesktopClipboardWriteResult = { ok: true; bytes: number };
@@ -960,6 +1006,8 @@ export function createDesktopWriteMethods(deps: {
     windowId?: string;
     ref?: string;
     keys?: string;
+    /** Where in the picture, for the row (`DesktopWriteRow.at`). */
+    at?: string;
     textLength?: number;
     /** More facts once the control is known (type), or a refusal (a password box). */
     facts?: (
@@ -1020,6 +1068,7 @@ export function createDesktopWriteMethods(deps: {
             }
           : {}),
         ...(plan.keys !== undefined ? { keys: plan.keys } : {}),
+        ...(plan.at !== undefined ? { at: plan.at } : {}),
         ...more,
       };
       // What the device found when this same write last went through approved (round 3).
@@ -1032,6 +1081,8 @@ export function createDesktopWriteMethods(deps: {
         facts.title ?? "",
         facts.control?.name ?? facts.keys ?? facts.process ?? "",
         plan.action,
+        // Another place is another write: what the device found there is not about this one.
+        ...(plan.at !== undefined ? [plan.at] : []),
       ]);
       remembered = reasons.recall(memoryKey)?.reasons ?? [];
       if (remembered.length > 0)
@@ -1141,7 +1192,20 @@ export function createDesktopWriteMethods(deps: {
         );
       const sent = await (approved && identity !== undefined
         ? computerActionIdentity.run(`${identity}${approvedSuffix}`, write)
-        : write());
+        : write()
+      ).catch((error: unknown) => {
+        // A device that does not know the action did nothing: a refusal that says what to do.
+        if (
+          POINTER.has(plan.action) &&
+          error instanceof Error &&
+          error.message === desktopMessage("unsupported")
+        )
+          throw new ActionRefusedError(
+            DESKTOP_POINTER_OLD_DEVICE,
+            DESKTOP_UNAVAILABLE_RULE,
+          );
+        throw error;
+      });
       // Gone through: whatever was kept for it is used up (round 3).
       if (memoryKey) reasons.forget(memoryKey);
       return sent;
@@ -1288,6 +1352,54 @@ export function createDesktopWriteMethods(deps: {
     typeof ref === "string" && DESKTOP_REF.test(ref);
   const validWindow = (windowId: unknown): windowId is string =>
     typeof windowId === "string" && DESKTOP_WINDOW_ID.test(windowId);
+  const validPoint = (point: DesktopPoint) =>
+    [point.x, point.y].every(
+      (value) =>
+        Number.isInteger(value) &&
+        value >= 0 &&
+        value < DESKTOP_LIMITS.screenshotMaxEdge,
+    );
+  const placeText = (point: DesktopPoint) => `${point.x},${point.y}`;
+
+  /** A write at places in the picture: what the arguments alone are refused for, or the write. */
+  const atPlaces = (
+    toolName: string,
+    action: "click_at" | "scroll" | "drag",
+    botId: string,
+    actor: ActionActor,
+    picture: { windowId?: unknown; snapshotId?: unknown },
+    points: DesktopPoint[],
+    payload: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+  ): Promise<DesktopWriteResult> => {
+    const { windowId, snapshotId } = picture;
+    const refusal = !validWindow(windowId)
+      ? desktopMessage("no_window")
+      : typeof snapshotId !== "string" || !DESKTOP_SNAPSHOT_ID.test(snapshotId)
+        ? desktopMessage("stale_picture")
+        : !points.every(validPoint)
+          ? desktopMessage("failed", "位置写得不对")
+          : undefined;
+    if (refusal !== undefined || !validWindow(windowId))
+      return refuse(
+        toolName,
+        botId,
+        actor,
+        refusal ?? desktopMessage("no_window"),
+        { action, ...(validWindow(windowId) ? { windowId } : {}) },
+        signal,
+      );
+    return carry({
+      toolName,
+      action,
+      botId,
+      actor,
+      signal,
+      windowId,
+      at: points.map(placeText).join(" → "),
+      payload: { windowId, snapshotId, ...payload },
+    });
+  };
 
   return {
     /** Click a control a snapshot showed. */
@@ -1449,6 +1561,105 @@ export function createDesktopWriteMethods(deps: {
         windowId,
         payload: { windowId },
       });
+    },
+
+    /**
+     * Click a place in the picture of a window. This server has the picture's window and no more: what
+     * is at the place is read by the device at that moment, and asked about in its words.
+     */
+    async clickDesktopAt(
+      botId: string,
+      actor: ActionActor,
+      input: DesktopClickAtInput,
+      signal?: AbortSignal,
+    ): Promise<DesktopWriteResult> {
+      const { x, y } = input;
+      return atPlaces(
+        "computer_desktop_click_at",
+        "click_at",
+        botId,
+        actor,
+        input,
+        [{ x, y }],
+        {
+          x,
+          y,
+          button: input.button === "right" ? "right" : "left",
+          count: input.count === 2 ? 2 : 1,
+        },
+        signal,
+      );
+    },
+
+    /** Turn the wheel over a control a snapshot showed, or over a place in the picture. */
+    async scrollDesktop(
+      botId: string,
+      actor: ActionActor,
+      input: DesktopScrollInput,
+      signal?: AbortSignal,
+    ): Promise<DesktopWriteResult> {
+      const toolName = "computer_desktop_scroll";
+      const { ref, direction, amount } = input;
+      const refusal =
+        !DESKTOP_SCROLL_DIRECTIONS.includes(direction) ||
+        !Number.isInteger(amount) ||
+        amount < 1 ||
+        amount > DESKTOP_LIMITS.scrollMax
+          ? desktopMessage("failed", "滚动的方向或格数不对")
+          : ref !== undefined && !validRef(ref)
+            ? desktopMessage("stale")
+            : undefined;
+      if (refusal !== undefined)
+        return refuse(
+          toolName,
+          botId,
+          actor,
+          refusal,
+          { action: "scroll" },
+          signal,
+        );
+      if (ref !== undefined)
+        return carry({
+          toolName,
+          action: "scroll",
+          botId,
+          actor,
+          signal,
+          ref,
+          payload: { ref, direction, amount },
+        });
+      const point = { x: input.x ?? -1, y: input.y ?? -1 };
+      return atPlaces(
+        toolName,
+        "scroll",
+        botId,
+        actor,
+        input,
+        [point],
+        { ...point, direction, amount },
+        signal,
+      );
+    },
+
+    /** Drag from one place in the picture to another, both in the same window. */
+    async dragDesktop(
+      botId: string,
+      actor: ActionActor,
+      input: DesktopDragInput,
+      signal?: AbortSignal,
+    ): Promise<DesktopWriteResult> {
+      const from = { x: input.fromX, y: input.fromY };
+      const to = { x: input.toX, y: input.toY };
+      return atPlaces(
+        "computer_desktop_drag",
+        "drag",
+        botId,
+        actor,
+        input,
+        [from, to],
+        { from, to },
+        signal,
+      );
     },
 
     /**

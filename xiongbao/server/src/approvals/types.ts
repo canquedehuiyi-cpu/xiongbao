@@ -247,6 +247,8 @@ export type ApprovalSubject = {
     /** null：没能确认要操作的控件。 */
     control?: { type: string; name: string } | null;
     keys?: string;
+    /** 截图上的位置（`x,y`，拖动是 `x,y → x,y`）：进记录，也用来分开不同位置的设备理由。 */
+    at?: string;
     newlineInSingleLine?: boolean;
     /** 输入的目标控件不是文本类 role（`DESKTOP_TEXT_ROLES`），由网关按控件缓存判断。 */
     notTextTarget?: boolean;
@@ -276,7 +278,11 @@ export type DesktopWriteAction =
   | "focus"
   | "launch"
   | "clipboard_read"
-  | "clipboard_write";
+  | "clipboard_write"
+  // 按截图上的位置点击、滚动、拖动（2026-12-22）。
+  | "click_at"
+  | "scroll"
+  | "drag";
 // --- end desktop control ---
 /**
  * One Bot handing work to another, as a rule names it (`rule-vocabulary.ts`).

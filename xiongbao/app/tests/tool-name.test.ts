@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  approvalDetails,
   approvalPhrase,
   approvalWords,
   readToolName,
@@ -227,6 +228,35 @@ describe("naming what an approval asks to do", () => {
     expect(
       approvalWords({ toolRef: "host/run_command", scope: "grant-1" }),
     ).toEqual({ action: "执行命令", place: "grant-1" });
+  });
+
+  test("an action on the person's own desktop is said in Chinese, on the program it is in", () => {
+    const cases: [string, string, string][] = [
+      ["computer_desktop_click", "desktop/notepad", "点击"],
+      ["computer_desktop_click_at", "desktop/notepad", "按截图位置点击"],
+      ["computer_desktop_scroll", "desktop/notepad", "滚动"],
+      ["computer_desktop_drag", "desktop/notepad", "拖动"],
+      ["computer_desktop_type", "desktop/notepad", "输入文字"],
+      ["computer_desktop_key", "desktop/notepad", "按键"],
+    ];
+    for (const [toolRef, scope, action] of cases)
+      expect(approvalWords({ toolRef, scope })).toEqual({
+        action,
+        place: "notepad",
+      });
+    expect(
+      approvalWords({
+        toolRef: "computer_desktop_clipboard_read",
+        scope: "desktop",
+      }),
+    ).toEqual({ action: "读取剪贴板", place: "你的电脑" });
+    // The window's handle names nothing a person could check.
+    expect(
+      approvalDetails({ windowId: "a0123456789abcdef", x: 12, y: 30 }),
+    ).toEqual([
+      { label: "X", value: "12" },
+      { label: "Y", value: "30" },
+    ]);
   });
 });
 

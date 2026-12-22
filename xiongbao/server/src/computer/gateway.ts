@@ -134,9 +134,12 @@ import {
   createDesktopStoppedHandler,
   createDesktopWriteGate,
   createDesktopWriteMethods,
+  type DesktopClickAtInput,
   type DesktopClipboardReadResult,
   type DesktopClipboardWriteResult,
+  type DesktopDragInput,
   type DesktopLaunchResult,
+  type DesktopScrollInput,
   type DesktopWriteGovern,
   type DesktopWriteResult,
   type DesktopWriteRow,
@@ -890,6 +893,27 @@ export interface ComputerGateway {
     input: { text: string },
     signal?: AbortSignal,
   ): Promise<DesktopClipboardWriteResult>;
+  /** Click a place in the picture a window's latest read took. */
+  clickDesktopAt(
+    botId: string,
+    actor: ActionActor,
+    input: DesktopClickAtInput,
+    signal?: AbortSignal,
+  ): Promise<DesktopWriteResult>;
+  /** Turn the wheel over a control, or over a place in the picture. */
+  scrollDesktop(
+    botId: string,
+    actor: ActionActor,
+    input: DesktopScrollInput,
+    signal?: AbortSignal,
+  ): Promise<DesktopWriteResult>;
+  /** Drag from one place in the picture to another. */
+  dragDesktop(
+    botId: string,
+    actor: ActionActor,
+    input: DesktopDragInput,
+    signal?: AbortSignal,
+  ): Promise<DesktopWriteResult>;
   /**
    * A runner's heartbeat says the owner stopped a desktop session on that machine: this replica
    * forgets it and records the stop. Wired to the runner socket (`runnerMessage`'s `onDesktopStopped`).
@@ -4540,11 +4564,14 @@ export function intentOf(
     case "computer_desktop_windows":
     case "computer_desktop_snapshot":
       return "read";
-    // Clicking, typing, pressing a key and switching windows on the owner's desktop.
+    // Clicking, typing, pressing a key, scrolling, dragging and switching windows on the owner's desktop.
     case "computer_desktop_click":
     case "computer_desktop_type":
     case "computer_desktop_key":
     case "computer_desktop_focus":
+    case "computer_desktop_click_at":
+    case "computer_desktop_scroll":
+    case "computer_desktop_drag":
       return "write";
     /*
      * Waiting for a control and reading the clipboard change nothing either (reading the clipboard

@@ -65,6 +65,7 @@ import {
   createDesktopWriteGate,
   DESKTOP_APPROVED_AGAIN,
   DESKTOP_BAD_APP,
+  DESKTOP_POINTER_OLD_DEVICE,
   DESKTOP_REASONS_KEPT,
   DESKTOP_REASONS_TTL_MS,
   DESKTOP_SESSION_UNAPPROVED,
@@ -351,7 +352,9 @@ function harness(
   const paths = () => posts.map((post) => post.path);
   const writesPosted = () =>
     posts.filter((post) =>
-      /^\/desktop\/(click|type|key|focus)$/.test(post.path),
+      /^\/desktop\/(click|type|key|focus|click_at|scroll|drag)$/.test(
+        post.path,
+      ),
     );
   const payloads = () =>
     rows.map((row) => row.payload as Record<string, unknown>);
@@ -758,6 +761,231 @@ describe("desktop writes through the gateway", () => {
     expect(h.posts).toHaveLength(sent);
     expect(h.cards).toHaveLength(0);
     expect(JSON.stringify(h.rows)).not.toContain("hunter2");
+  });
+});
+
+describe("clicking by place, scrolling and dragging (2026-12-22)", () => {
+  const PICTURE = { windowId: NOTEPAD.windowId, snapshotId: "abc123-1" };
+  const clickAt = {
+    ...PICTURE,
+    x: 120,
+    y: 340,
+    button: "left" as const,
+    count: 1,
+  };
+  const refusedWith = async (
+    call: Promise<unknown>,
+    message: string,
+  ): Promise<void> => {
+    const error = await call.then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(ActionRefusedError);
+    expect((error as Error).message).toBe(message);
+  };
+
+  test("in a session a place goes to the device unasked, with its window's title, and the row says where", async () => {
+    const h = harness({ session: true });
+    await h.gateway.clickDesktopAt("bot", ACTOR, clickAt);
+    await h.gateway.dragDesktop("bot", ACTOR, {
+      ...PICTURE,
+      fromX: 1,
+      fromY: 2,
+      toX: 3,
+      toY: 4,
+    });
+    await h.gateway.scrollDesktop("bot", ACTOR, {
+      ...PICTURE,
+      x: 5,
+      y: 6,
+      direction: "down",
+      amount: 3,
+    });
+    expect(h.cards).toEqual([]);
+    const common = {
+      session: h.token(),
+      botId: "bot",
+      actorId: OWNER,
+      approved: false,
+      actionWords: [...DEFAULT_DESKTOP_ACTION_WORDS],
+      approvedTitle: NOTEPAD.title,
+      selfWindowWords: ["熊宝数字员工", "熊宝", "XiongBao Work"],
+    };
+    expect(h.writesPosted()).toEqual([
+      { path: "/desktop/click_at", payload: { ...common, ...clickAt } },
+      {
+        path: "/desktop/drag",
+        payload: {
+          ...common,
+          ...PICTURE,
+          from: { x: 1, y: 2 },
+          to: { x: 3, y: 4 },
+        },
+      },
+      {
+        path: "/desktop/scroll",
+        payload: {
+          ...common,
+          ...PICTURE,
+          x: 5,
+          y: 6,
+          direction: "down",
+          amount: 3,
+        },
+      },
+    ]);
+    const rowOf = (action: string) =>
+      h.payloads().find((row) => row.action === `computer_desktop_${action}`)
+        ?.desktop;
+    const window = {
+      windowId: NOTEPAD.windowId,
+      title: NOTEPAD.title,
+      process: "notepad",
+    };
+    expect(rowOf("click_at")).toEqual({
+      ...window,
+      action: "click_at",
+      at: "120,340",
+    });
+    expect(rowOf("drag")).toEqual({
+      ...window,
+      action: "drag",
+      at: "1,2 → 3,4",
+    });
+    expect(rowOf("scroll")).toEqual({
+      ...window,
+      action: "scroll",
+      at: "5,6",
+    });
+    for (const action of ["click_at", "scroll", "drag"])
+      expect(intentOf(`computer_desktop_${action}`, undefined)).toBe("write");
+  });
+
+  test("what the device finds at the place is asked about in its words, once, and sent back with them", async () => {
+    const reason = "控件名含「发送」：「发送」";
+    const h = harness({
+      session: true,
+      write: (_path, _payload, call) => {
+        if (call === 1)
+          throw new DeviceActionError(desktopMessage("needs_approval", reason));
+        return {};
+      },
+    });
+    await h.gateway.clickDesktopAt("bot", ACTOR, clickAt);
+    expect(h.cards).toHaveLength(1);
+    expect(h.cards[0]?.outcome).toMatchObject({
+      behaviour: "ask",
+      source: "desktop_action",
+      reason: `设备端核对后认为这一步需要你批准：${reason}。`,
+    });
+    expect(
+      h.writesPosted().map(({ payload }) => ({
+        approved: payload.approved,
+        approvedReason: payload.approvedReason ?? null,
+        x: payload.x,
+      })),
+    ).toEqual([
+      { approved: false, approvedReason: null, x: 120 },
+      { approved: true, approvedReason: reason, x: 120 },
+    ]);
+  });
+
+  test("a bank's window asks before a place in it is clicked; the first write opens the session", async () => {
+    const bank = { ...NOTEPAD, title: "招商银行" };
+    const h = harness({ session: true, windows: [bank] });
+    await h.gateway.clickDesktopAt("bot", ACTOR, clickAt);
+    expect(h.cards[0]?.outcome.reason).toBe(
+      "窗口「招商银行」的标题含「银行」，在里面点击需要你批准。",
+    );
+    const first = harness();
+    await first.gateway.dragDesktop("bot", ACTOR, {
+      ...PICTURE,
+      fromX: 1,
+      fromY: 2,
+      toX: 3,
+      toY: 4,
+    });
+    expect(first.cards.map((card) => card.outcome.source)).toEqual([
+      "desktop_session",
+    ]);
+  });
+
+  test("a control is scrolled by its ref, and one this server never saw asks", async () => {
+    const h = harness({ session: true });
+    await h.read();
+    await h.gateway.scrollDesktop("bot", ACTOR, {
+      ref: "abc123-1:4",
+      direction: "up",
+      amount: 2,
+    });
+    // It has no name, and needs none.
+    expect(h.cards).toEqual([]);
+    expect(lastWrite(h)).toMatchObject({
+      ref: "abc123-1:4",
+      direction: "up",
+      amount: 2,
+      approved: false,
+    });
+    await h.gateway.scrollDesktop("bot", ACTOR, {
+      ref: "abc123-9:4",
+      direction: "up",
+      amount: 2,
+    });
+    expect(h.cards).toHaveLength(1);
+  });
+
+  test("arguments that name no place are refused with nothing sent", async () => {
+    const h = harness({ session: true });
+    const bad = desktopMessage("failed", "位置写得不对");
+    for (const place of [{ x: -1 }, { y: 1280 }, { x: 1.5 }])
+      await refusedWith(
+        h.gateway.clickDesktopAt("bot", ACTOR, { ...clickAt, ...place }),
+        bad,
+      );
+    await refusedWith(
+      h.gateway.clickDesktopAt("bot", ACTOR, { ...clickAt, snapshotId: "x" }),
+      desktopMessage("stale_picture"),
+    );
+    await refusedWith(
+      h.gateway.clickDesktopAt("bot", ACTOR, { ...clickAt, windowId: "x" }),
+      desktopMessage("no_window"),
+    );
+    await refusedWith(
+      h.gateway.scrollDesktop("bot", ACTOR, {
+        ...PICTURE,
+        direction: "down",
+        amount: 3,
+      }),
+      bad,
+    );
+    await refusedWith(
+      h.gateway.scrollDesktop("bot", ACTOR, {
+        ref: "abc123-1:4",
+        direction: "down",
+        amount: DESKTOP_LIMITS.scrollMax + 1,
+      }),
+      desktopMessage("failed", "滚动的方向或格数不对"),
+    );
+    expect(h.posts).toEqual([]);
+  });
+
+  test("a device from before says so in words that help, and only for these three", async () => {
+    const h = harness({
+      session: true,
+      write: () => {
+        throw new DeviceActionError(desktopMessage("unsupported"));
+      },
+    });
+    await refusedWith(
+      h.gateway.clickDesktopAt("bot", ACTOR, clickAt),
+      DESKTOP_POINTER_OLD_DEVICE,
+    );
+    await expect(
+      h.gateway.focusDesktopWindow("bot", ACTOR, {
+        windowId: NOTEPAD.windowId,
+      }),
+    ).rejects.toThrow(desktopMessage("unsupported"));
   });
 });
 

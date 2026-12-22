@@ -42,6 +42,9 @@ const toolOf: Record<string, string> = {
   launch: "computer_desktop_launch",
   clipboard_read: "computer_desktop_clipboard_read",
   clipboard_write: "computer_desktop_clipboard_write",
+  click_at: "computer_desktop_click_at",
+  scroll: "computer_desktop_scroll",
+  drag: "computer_desktop_drag",
 };
 const candidate = (
   over: Partial<NonNullable<ApprovalSubject["desktopWrite"]>> = {},
@@ -148,6 +151,9 @@ describe("desktop per-action approval", () => {
       ["focus", "切换窗口"],
       ["launch", "启动程序"],
       ["clipboard_write", "写入剪贴板"],
+      ["click_at", "点击"],
+      ["scroll", "滚动"],
+      ["drag", "拖动"],
     ];
     for (const [action, verb] of verbs) {
       const out = await decideAction({
@@ -674,7 +680,7 @@ describe("the permissions row 操作桌面 (plan Task 20)", () => {
     ).toBeUndefined();
   });
 
-  test("the desktop write tool set is the seven write tools, and a disabled session row hides them from the model", () => {
+  test("the desktop write tool set is the ten write tools, and a disabled session row hides them from the model", () => {
     expect([...DESKTOP_WRITE_TOOLS].sort()).toEqual(
       Object.values(toolOf).sort(),
     );

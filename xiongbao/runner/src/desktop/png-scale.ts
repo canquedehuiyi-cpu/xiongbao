@@ -283,6 +283,76 @@ function encode(
   return out;
 }
 
+/** How far above and below a place two pictures are compared, in pixels: about a list's row. */
+const BAND = 24;
+const PIXEL_DIFFERS = 48;
+/** A caret, the one thing that comes and goes on its own: a filled upright bar. */
+const CARET = { maxWidth: 4, minHeight: 10 };
+
+/**
+ * Whether two pictures of a window show the same thing at each of these places: a click is only as
+ * good as the picture it was chosen in. The whole width of the window is compared, not what is right
+ * around the place: a list that moved by whole rows has the same button there, or the same blank, and
+ * only the name at the row's other end tells. A blinking caret aside, nothing may differ. False too
+ * when either cannot be read, or their sizes differ.
+ */
+export function samePlaces(
+  before: Uint8Array,
+  now: Uint8Array,
+  places: readonly { x: number; y: number }[],
+): boolean {
+  // The same bytes, which is what a window that has not changed gives.
+  if (Buffer.compare(before, now) === 0) return true;
+  let a: Image;
+  let b: Image;
+  try {
+    a = decode(before);
+    b = decode(now);
+  } catch {
+    return false;
+  }
+  if (a.width !== b.width || a.height !== b.height) return false;
+  return places.every(({ y }) => {
+    const top = Math.max(0, Math.floor(y) - BAND);
+    const bottom = Math.min(a.height, Math.floor(y) + BAND);
+    return top < bottom && sameBand(a, b, top, bottom);
+  });
+}
+
+function sameBand(a: Image, b: Image, top: number, bottom: number): boolean {
+  let differ = 0;
+  let [left, right, first, last] = [a.width, -1, bottom, -1];
+  for (let y = top; y < bottom; y++)
+    for (let x = 0; x < a.width; x++) {
+      const [pa, pb] = [
+        (y * a.width + x) * a.channels,
+        (y * b.width + x) * b.channels,
+      ];
+      if (
+        ![0, 1, 2].some(
+          (c) =>
+            Math.abs(
+              (a.pixels[pa + c] as number) - (b.pixels[pb + c] as number),
+            ) > PIXEL_DIFFERS,
+        )
+      )
+        continue;
+      differ += 1;
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      first = Math.min(first, y);
+      last = Math.max(last, y);
+    }
+  if (differ === 0) return true;
+  const [width, height] = [right - left + 1, last - first + 1];
+  return (
+    width <= CARET.maxWidth &&
+    differ === width * height &&
+    // One cut off by the band's edge is as short as the edge leaves it.
+    (height >= CARET.minHeight || first === top || last === bottom - 1)
+  );
+}
+
 export function scalePngToMaxEdge(
   png: Uint8Array,
   maxEdge: number,

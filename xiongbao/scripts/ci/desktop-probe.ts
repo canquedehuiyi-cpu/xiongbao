@@ -12,7 +12,8 @@
  * agent-desktop engine (Task 28, `XIONGBAO_DESKTOP_ENGINE=agent-desktop`): Chinese put into Notepad
  * with `set-value` and read back, a write voiding the window's refs, ctrl+s with Notepad in front
  * landing on disk, 1 2 × 3 4 = clicked in Calculator reading 408, and an append going through
- * `--headed` inside the device's begin, ack and end. Each write is sent once and never again: a write
+ * `--headed` inside the device's begin, ack and end; then clicks, a drag and scrolls by a place in
+ * the window's picture (`desktop-places.ts`). Each write is sent once and never again: a write
  * that failed is reported as it came back, not retried, so nothing is typed twice. Linux and the
  * legacy Windows engine must refuse a write in their own words.
  *
@@ -70,6 +71,11 @@ import {
   desktopPlatformOf,
   isAgentWindowId,
 } from "../../shared/desktop-control.ts";
+import {
+  DESKTOP_PLACE_CHECKS,
+  PLACES_TEXT,
+  windowsPlaceChecks,
+} from "./desktop-places.ts";
 
 type Assert = (ok: unknown, label: string, seen?: unknown) => void;
 type Result = { ok: boolean; output?: unknown; error?: string };
@@ -131,6 +137,7 @@ export function probeChecksFor(platform: DesktopPlatform): string[] {
             writes.winCalculator,
             writes.winHeaded,
             writes.readOnly,
+            ...Object.values(DESKTOP_PLACE_CHECKS),
           ]
         : [writes.readOnly]),
   ];
@@ -528,6 +535,8 @@ export async function probeAgentDesktop(
     await writeChecks(assert, run, platform, read.windowId, control, {
       file: editorFile(root),
       headed: opts.headed ?? (() => []),
+      root,
+      opened,
     });
   } finally {
     if (!snapshotWorked) diagnose(helper, root);
@@ -925,6 +934,10 @@ async function saveDialogCheck(
 type WindowsWriteContext = {
   file: string;
   headed: () => string[];
+  /** The probe's own directory. */
+  root: string;
+  /** Told of every editor opened, so that it is ended with the others. */
+  opened: (pid: number | undefined) => void;
 };
 
 /** The control holding `text` in a read, as the read checks found it. */
@@ -1118,7 +1131,8 @@ async function calculatorCheck(
  * and read back, the same ref refused afterwards; Notepad brought to the front, checked to be there,
  * then ctrl+s, and the file on disk holding exactly that text; Calculator clicked to 408; and a few
  * words appended to Notepad's text (`desktop.type` append: headless `type` is refused on Windows, so
- * it goes through `--headed`), with the device seeing begin, ack and end in that order.
+ * it goes through `--headed`), with the device seeing begin, ack and end in that order. Last, the
+ * writes by place (`windowsPlaceChecks`).
  */
 async function windowsWriteChecks(
   assert: Assert,
@@ -1262,6 +1276,24 @@ async function windowsWriteChecks(
         fresh: current ? undefined : fresh,
       },
     );
+
+    // 5. By place in the window's picture, in a Notepad of its own.
+    const page = join(win.root, "places.txt");
+    writeFileSync(page, PLACES_TEXT);
+    win.opened(await openEditor("windows", page, true));
+    const found = await waitForWindow(run, (window) =>
+      window.title.includes("places"),
+    );
+    if (started.ok && found.window)
+      await windowsPlaceChecks({
+        assert,
+        run,
+        write,
+        editor: found.window,
+        pictures: `${win.root}-pictures`,
+        inFront: (id) => waitForFocus(run, id, true),
+      });
+    else console.log(JSON.stringify({ places: "not run", started, found }));
   } finally {
     await run("desktop.session_end", { token });
   }

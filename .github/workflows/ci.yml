@@ -1166,7 +1166,10 @@ jobs:
         if: always()
         with:
           name: desktop-probe-${{ matrix.os }}-log
-          path: ${{ runner.temp }}/desktop-probe.log
+          # The pictures the Windows checks pointed at, with places.
+          path: |
+            ${{ runner.temp }}/desktop-probe.log
+            ${{ runner.temp }}/desktop-probe-pictures
 
   # F2 stage 1: the device tray app (desktop-device/, 熊宝数字员工 设备端). The Rust supervisor,
   # process-tree and autostart tests run on both systems the stage targets; they need no runner

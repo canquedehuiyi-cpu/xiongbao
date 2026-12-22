@@ -366,6 +366,15 @@ function approvalParts(action: {
       };
     if (folder) return { action: words, place: folder, form: "in" };
   }
+  // The owner's own desktop: the program the window is of (`desktop/<process>`), or the computer.
+  if (action.toolRef.startsWith("computer_desktop_"))
+    return {
+      action: words,
+      place: action.scope
+        .replace(/^desktop\//, "")
+        .replace(/^desktop$/, "你的电脑"),
+      form: "at",
+    };
   // A file on the Bot's own computer by its path, as its step names it, not the folder it is in.
   const path = computerFile(action.target);
   if (path) return { action: words, place: path, form: "follows" };
@@ -373,7 +382,13 @@ function approvalParts(action: {
 }
 
 /** Handles the model cites and the run carries, which name nothing a person could check. */
-const INTERNAL_ARGS = new Set(["ref", "snapshotId", "toolCallId", "signal"]);
+const INTERNAL_ARGS = new Set([
+  "ref",
+  "snapshotId",
+  "windowId",
+  "toolCallId",
+  "signal",
+]);
 
 /**
  * What an approval would send, as labelled lines for its card: "Text: hello", "To: sam@example.test".
@@ -995,6 +1010,61 @@ const OWN_TOOLS: Record<string, OwnTool> = {
     running: "正在读取你电脑上的窗口",
     done: "读取了你电脑上的窗口",
     attempted: "读取你电脑上的窗口",
+  },
+  computer_desktop_wait: {
+    running: "正在等你电脑上的窗口",
+    done: "等了你电脑上的窗口",
+    attempted: "等你电脑上的窗口",
+  },
+  computer_desktop_click: {
+    running: "正在你电脑上点击",
+    done: "在你电脑上点击了",
+    attempted: "点击",
+  },
+  computer_desktop_click_at: {
+    running: "正在你电脑上点击",
+    done: "在你电脑上点击了",
+    attempted: "按截图位置点击",
+  },
+  computer_desktop_type: {
+    running: "正在你电脑上输入文字",
+    done: "在你电脑上输入了文字",
+    attempted: "输入文字",
+  },
+  computer_desktop_key: {
+    running: "正在你电脑上按键",
+    done: "在你电脑上按了键",
+    attempted: "按键",
+  },
+  computer_desktop_scroll: {
+    running: "正在你电脑上滚动",
+    done: "在你电脑上滚动了",
+    attempted: "滚动",
+  },
+  computer_desktop_drag: {
+    running: "正在你电脑上拖动",
+    done: "在你电脑上拖动了",
+    attempted: "拖动",
+  },
+  computer_desktop_focus: {
+    running: "正在切换你电脑上的窗口",
+    done: "切换了你电脑上的窗口",
+    attempted: "切到前台",
+  },
+  computer_desktop_launch: {
+    running: "正在启动你电脑上的程序",
+    done: "启动了你电脑上的程序",
+    attempted: "启动程序",
+  },
+  computer_desktop_clipboard_read: {
+    running: "正在读取你电脑的剪贴板",
+    done: "读取了你电脑的剪贴板",
+    attempted: "读取剪贴板",
+  },
+  computer_desktop_clipboard_write: {
+    running: "正在写入你电脑的剪贴板",
+    done: "写入了你电脑的剪贴板",
+    attempted: "写入剪贴板",
   },
 
   // Asking an admin for an app the Bot cannot use yet (migration 0153).

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { deflateSync, inflateSync } from "node:zlib";
-import { scalePngToMaxEdge } from "../src/desktop/png-scale";
+import { samePlaces, scalePngToMaxEdge } from "../src/desktop/png-scale";
 
 /*
  * The images here are built by hand with node:zlib and read back by hand, so the test checks the
@@ -350,5 +350,75 @@ describe("scalePngToMaxEdge", () => {
       }).not.toThrow();
       expect(result).toBe("unsupported");
     }
+  });
+});
+
+/** An 8-bit PNG, white with a black part, in RGBA or (as another tool may write it) RGB. */
+function page(
+  width: number,
+  height: number,
+  black?: { x: number; y: number; width: number; height: number },
+  channels: 3 | 4 = 4,
+): Uint8Array {
+  const line = 1 + width * channels;
+  const raw = new Uint8Array(line * height).fill(255);
+  for (let y = 0; y < height; y++) {
+    raw[y * line] = 0;
+    if (black && y >= black.y && y < black.y + black.height)
+      raw.fill(
+        0,
+        y * line + 1 + black.x * channels,
+        y * line + 1 + (black.x + black.width) * channels,
+      );
+  }
+  return concat([
+    new Uint8Array(SIGNATURE),
+    chunk("IHDR", ihdr(width, height, 8, channels === 4 ? 6 : 2)),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", new Uint8Array()),
+  ]);
+}
+
+describe("samePlaces", () => {
+  const HERE = { x: 200.5, y: 100.5 };
+  const before = page(400, 200);
+
+  test("nothing changed there: the same, whatever changed elsewhere", () => {
+    expect(samePlaces(before, page(400, 200), [HERE])).toBe(true);
+    // Written another way, it is the same picture.
+    expect(samePlaces(before, page(400, 200, undefined, 3), [HERE])).toBe(true);
+    const elsewhere = page(400, 200, { x: 0, y: 0, width: 400, height: 60 });
+    expect(samePlaces(before, elsewhere, [HERE])).toBe(true);
+    // Every place counts.
+    expect(samePlaces(before, elsewhere, [HERE, { x: 20, y: 20 }])).toBe(false);
+  });
+
+  test("a list that moved by whole rows: the same button there, another name at the row's other end", () => {
+    // One digit of it is enough.
+    const row = page(400, 200, { x: 12, y: 96, width: 5, height: 7 });
+    expect(samePlaces(before, row, [{ x: 380, y: 100 }])).toBe(false);
+    const stroke = page(400, 200, { x: 12, y: 96, width: 2, height: 4 });
+    expect(samePlaces(before, stroke, [{ x: 380, y: 100 }])).toBe(false);
+  });
+
+  test("a caret does not count, a line of text does", () => {
+    const caret = page(400, 200, { x: 200, y: 90, width: 2, height: 20 });
+    expect(samePlaces(before, caret, [HERE])).toBe(true);
+    // Half of one, at the edge of what is compared.
+    const cut = page(400, 200, { x: 30, y: 70, width: 2, height: 10 });
+    expect(samePlaces(before, cut, [HERE])).toBe(true);
+    const text = page(400, 200, { x: 170, y: 95, width: 60, height: 10 });
+    expect(samePlaces(before, text, [HERE])).toBe(false);
+  });
+
+  test("at an edge only what is in the picture is compared", () => {
+    const corner = page(400, 200, { x: 0, y: 0, width: 20, height: 10 });
+    expect(samePlaces(before, page(400, 200), [{ x: 0, y: 0 }])).toBe(true);
+    expect(samePlaces(before, corner, [{ x: 0, y: 0 }])).toBe(false);
+  });
+
+  test("another size, or bytes that are no picture: not the same", () => {
+    expect(samePlaces(before, page(400, 201), [HERE])).toBe(false);
+    expect(samePlaces(before, new Uint8Array(), [HERE])).toBe(false);
   });
 });

@@ -1828,11 +1828,12 @@ async function runTakesImages(
     return (
       (await acceptsImages(runModel.provider, runModel.defaultModel)) ?? true
     );
-  if (typeof bound === "object")
-    return acceptsImages(
-      bound.provider.split(".")[0] ?? bound.provider,
-      bound.modelId,
-    );
+  if (typeof bound === "object") {
+    const provider = bound.provider.split(".")[0] ?? bound.provider;
+    // Bound under DeepSeek's name but at another address: not known to be DeepSeek's own model.
+    const itself = provider !== "deepseek" || speaksDeepSeek(bound);
+    return acceptsImages(itself ? provider : "", bound.modelId);
+  }
   if (typeof bound === "string") return acceptsImages("", bound);
   return acceptsImages(
     runModel.provider,

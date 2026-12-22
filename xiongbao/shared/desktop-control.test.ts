@@ -68,11 +68,14 @@ describe("desktop-control protocol", () => {
   test("the read, session and write actions exist, nothing else", () => {
     expect([...DESKTOP_ACTIONS].sort()).toEqual([
       "desktop.click",
+      "desktop.click_at",
       "desktop.clipboard_read",
       "desktop.clipboard_write",
+      "desktop.drag",
       "desktop.focus",
       "desktop.key",
       "desktop.launch",
+      "desktop.scroll",
       "desktop.session_end",
       "desktop.session_start",
       "desktop.session_status",
@@ -83,7 +86,7 @@ describe("desktop-control protocol", () => {
     ]);
   });
 
-  test("DESKTOP_ACTIONS is exactly the thirteen actions: three reads, three session actions, seven writes", () => {
+  test("DESKTOP_ACTIONS is exactly the sixteen actions: three reads, three session actions, ten writes", () => {
     expect([...DESKTOP_ACTIONS]).toEqual([
       "desktop.windows",
       "desktop.snapshot",
@@ -98,6 +101,9 @@ describe("desktop-control protocol", () => {
       "desktop.launch",
       "desktop.clipboard_read",
       "desktop.clipboard_write",
+      "desktop.click_at",
+      "desktop.scroll",
+      "desktop.drag",
     ]);
   });
 
@@ -132,6 +138,9 @@ describe("desktop-control protocol", () => {
       textMaxBytes: 9_000,
       clipboardReadMaxChars: 8_000,
       waitMaxSec: 30,
+      scrollMax: 20,
+      picturesKept: 4,
+      pointTreeMaxDepth: 30,
     });
   });
 
