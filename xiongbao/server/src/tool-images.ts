@@ -1,4 +1,11 @@
-import type { Message } from "@ag-ui/client";
+import {
+  AbstractAgent,
+  type BaseEvent,
+  EventType,
+  type Message,
+  type MessagesSnapshotEvent,
+  type RunAgentInput,
+} from "@ag-ui/client";
 import { createSafeUrlDownload } from "@copilotkit/runtime/v2";
 import {
   ACCEPTED_IMAGE_MIME,
@@ -6,6 +13,7 @@ import {
   mediaTypeOf,
 } from "@xiongbao/shared/attachments";
 import { TOOL_PICTURE_MARK } from "@xiongbao/shared/run-notices";
+import { defer, from, map, type Observable, switchMap } from "rxjs";
 import { sniffMimeType } from "./channels/attachment-mime";
 
 /**
@@ -18,6 +26,11 @@ import { sniffMimeType } from "./channels/attachment-mime";
  * picture, because a user message is the one place every provider takes an image (a `tool` message
  * takes text only). It takes the shape a file the person attached takes after `inlineAttachments`:
  * an `image` part with `data`, which every Bot's history already turns into the provider's own part.
+ *
+ * ONLY IN THE COPY THAT GOES TO THE MODEL. A message of the role `user` is what the approval gates, the
+ * delivery gates and the stored thread read as the person's own words, and the latest one as where
+ * their turn starts. So it is added last, after all of them have been given the conversation: by the
+ * `pictures` hook of a built-in Bot, and by {@link showingToolPictures} for one at an endpoint.
  *
  * ON EVERY RUN, LIKE THE ATTACHMENTS. The loop runs one tool step per run and each run is sent the
  * whole history again, so the picture is in front of the model on the step after the tool returned
@@ -456,4 +469,70 @@ export async function inlineToolImages(
     message,
     ...(byAnchor.get(index) ?? []),
   ]);
+}
+
+/**
+ * An endpoint's transport that is sent the pictures tools handed back ({@link inlineToolImages}), and
+ * whose stream reads as though it had not been.
+ *
+ * A harness ends its turn with the conversation it was sent (`MESSAGES_SNAPSHOT`), and that is the
+ * history a reloaded conversation draws. Left as it came, the pictures would stand there as messages
+ * the person sent, and the screen's own screenshots would be gone: their bytes were replaced by a
+ * sentence on the way out. So the added messages are taken out, and each tool result this changed is
+ * put back as it was.
+ */
+export function showingToolPictures(
+  endpoint: AbstractAgent,
+  options: Parameters<typeof inlineToolImages>[1],
+): AbstractAgent {
+  return new ToolPictureTransport(endpoint, options);
+}
+
+class ToolPictureTransport extends AbstractAgent {
+  constructor(
+    private readonly endpoint: AbstractAgent,
+    private readonly options: Parameters<typeof inlineToolImages>[1],
+  ) {
+    super();
+  }
+
+  run(input: RunAgentInput): Observable<BaseEvent> {
+    return defer(() =>
+      from(inlineToolImages(input.messages, this.options)),
+    ).pipe(
+      switchMap((messages) => {
+        if (messages === input.messages) return this.endpoint.run(input);
+        const held = new Map(
+          input.messages.map((message) => [message.id, message]),
+        );
+        const added = new Set<string>();
+        const results = new Map<string, string>();
+        for (const message of messages) {
+          const before = held.get(message.id);
+          if (!before) added.add(message.id);
+          else if (before !== message && before.role === "tool")
+            results.set(before.toolCallId, before.content as string);
+        }
+        return this.endpoint.run({ ...input, messages }).pipe(
+          map((event) => {
+            if (event.type !== EventType.MESSAGES_SNAPSHOT) return event;
+            const snapshot = event as MessagesSnapshotEvent;
+            return {
+              ...snapshot,
+              messages: snapshot.messages.flatMap((message) => {
+                if (added.has(message.id)) return [];
+                const content =
+                  message.role === "tool"
+                    ? results.get(message.toolCallId)
+                    : undefined;
+                return content === undefined
+                  ? [message]
+                  : [{ ...message, content } as Message];
+              }),
+            } as BaseEvent;
+          }),
+        );
+      }),
+    );
+  }
 }

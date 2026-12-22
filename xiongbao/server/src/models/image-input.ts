@@ -8,6 +8,8 @@
 type Source = (
   providerId: string,
   modelName: string,
+  /** 部署把这个提供方指到的地址（中转、DeepSeek 自己的接口），知道时才有。 */
+  baseUrl?: string,
 ) => Promise<boolean | undefined>;
 
 let source: Source | undefined;
@@ -19,8 +21,7 @@ export function configureImageInputSource(next?: Source): void {
 
 /** 这个模型收不收图片；目录里没有就是空。 */
 export async function acceptsImages(
-  providerId: string,
-  modelName: string,
+  ...asked: Parameters<Source>
 ): Promise<boolean | undefined> {
-  return source?.(providerId, modelName);
+  return source?.(...asked);
 }

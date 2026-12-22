@@ -720,18 +720,25 @@ export function parseImageInputs(body: unknown): ImageInputs {
 }
 
 /**
- * Whether common models take images, from the vendors' own pages (read on 2026-12-22): DeepSeek
- * "Models & Pricing" and "Vision", Zhipu's GLM-4.6V-Flash page, Kimi's vision guide, and Alibaba Model
- * Studio's image understanding page. Asked before models.dev: the retired `deepseek-v4-flash` names are
- * answered by today's Flash model, which a listing by name would not know.
- * Keys are lower-case model names, matched whole: a host that lists `deepseek-ai/DeepSeek-V4-Flash` serves
- * the open weights of that model, which take text only, and is left to models.dev.
+ * Whether DeepSeek's own API takes images for a model name, from its "Models & Pricing" and "Vision"
+ * pages (read on 2026-12-22). Asked before models.dev: the retired `deepseek-v4-flash` names are answered
+ * there by today's Flash model, which a listing by name would not know. Only for DeepSeek's own API: any
+ * other host that lists `deepseek-v4-flash` serves the open weights of that model, which take text only.
  */
-export const KNOWN_IMAGE_INPUTS: Readonly<Record<string, boolean>> = {
+export const DEEPSEEK_IMAGE_INPUTS: Readonly<Record<string, boolean>> = {
   "deepseek-flash": true,
   "deepseek-v4-flash": true,
   "deepseek-v4-flash-vision-exp": true,
   "deepseek-v4-pro": false,
+};
+
+/**
+ * Whether other common models take images, from the vendors' own pages (read on 2026-12-22): Zhipu's
+ * GLM-4.6V-Flash page, Kimi's vision guide, and Alibaba Model Studio's image understanding page. Asked
+ * before models.dev, which a deployment in China often cannot reach. Keys are lower-case model names,
+ * matched whole.
+ */
+export const KNOWN_IMAGE_INPUTS: Readonly<Record<string, boolean>> = {
   "glm-4.6v": true,
   "glm-4.6v-flash": true,
   "kimi-k3": true,
@@ -879,7 +886,7 @@ export function lookupContextWindow(
 /**
  * Whether a model takes images, or undefined when nothing says. The vendors' own pages first, then the
  * vendor's entry in models.dev, then every entry of that name when they all agree, then the lines
- * known to take them. Undefined is not a yes: a provider refuses the whole request for a picture its
+ * known to take them, also when resellers' entries for one of those disagree. Undefined is not a yes: a provider refuses the whole request for a picture its
  * model cannot take, on this turn and every later one that carries it.
  */
 export function lookupImageInput(
@@ -890,10 +897,16 @@ export function lookupImageInput(
 ): boolean | undefined {
   const bare = (modelName.split("/").at(-1) ?? modelName).toLowerCase();
   const whole = modelName.toLowerCase();
+  const vendors = namedVendors(providerId, baseUrl);
+  if (
+    vendors.includes("deepseek") &&
+    Object.hasOwn(DEEPSEEK_IMAGE_INPUTS, whole)
+  )
+    return DEEPSEEK_IMAGE_INPUTS[whole];
   if (Object.hasOwn(KNOWN_IMAGE_INPUTS, whole))
     return KNOWN_IMAGE_INPUTS[whole];
   if (table) {
-    for (const vendor of namedVendors(providerId, baseUrl)) {
+    for (const vendor of vendors) {
       const hit =
         table.get(`${vendor}/${modelName}`) ?? table.get(`${vendor}/${bare}`);
       if (hit !== undefined) return hit;
@@ -904,11 +917,8 @@ export function lookupImageInput(
       if (id === bare || id.endsWith(`/${bare}`)) said.add(value);
     }
     if (said.size === 1) return said.has(true);
-    if (said.size > 1) return undefined;
   }
-  return IMAGE_INPUT_LINES.test(bare) && !TEXT_ONLY.test(bare)
-    ? true
-    : undefined;
+  return IMAGE_INPUT_LINES.test(bare) ? !TEXT_ONLY.test(bare) : undefined;
 }
 
 /** Reads models.dev's `api.json`. Anything malformed is skipped, never thrown. */

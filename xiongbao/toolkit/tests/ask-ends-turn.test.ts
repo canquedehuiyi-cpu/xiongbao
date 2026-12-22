@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { BuiltInAgentConfiguration } from "@copilotkit/runtime/v2";
-import { ASKED_PERSON_NOTICE } from "@xiongbao/shared/run-notices";
+import {
+  ASKED_PERSON_NOTICE,
+  TOOL_PICTURE_MARK,
+} from "@xiongbao/shared/run-notices";
 import { parametersFor } from "../src/granted-tool";
 import { answersOnLastStep } from "../src/runtime/last-step";
 
@@ -176,6 +179,25 @@ describe("问到人之后，这一步只许说话", () => {
       "your tools are now off",
     );
     expect(parts.some((part) => part.type === "text-delta")).toBe(true);
+  });
+
+  test("同一批里还有截图：结果后面跟着的图片不是人说的话，照样只许说话", async () => {
+    const asked: Asked[] = [];
+    await step(
+      asked,
+      [
+        user("帮我把报价更新成新价格"),
+        call("a1", "ask_person", { question: "用哪份价格？" }),
+        results(
+          ["s1", "computer_desktop_snapshot", "{}"],
+          ["a1", "ask_person", PUT],
+        ),
+        user(`${TOOL_PICTURE_MARK} The window as tool call s1 saw it:`),
+      ],
+      { answersAfter: askedPerson },
+    );
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.toolChoice).toEqual({ type: "none" });
   });
 
   test("问完说的话像要接着干、计划还没做完：也不追问，说完就结束", async () => {

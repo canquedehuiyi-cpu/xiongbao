@@ -950,7 +950,8 @@ function endedByResult(
   prompt: Prompt,
   ends: (toolName: string, result: string) => boolean,
 ): boolean {
-  const last = prompt[prompt.length - 1];
+  // A picture one of the batch's tools handed back follows the results, as a message of its own.
+  const last = prompt.findLast((message) => !isToolPicture(message));
   if (last?.role !== "tool" || typeof last.content === "string") return false;
   return last.content.some(
     (part) =>

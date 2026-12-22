@@ -2701,8 +2701,8 @@ await startupLifecycle.run(async (startup) => {
     modelCatalogue.contextWindowFor(provider, modelName, baseUrl),
   );
   // 桌面截图要不要当图片交给模型时读这里（`models/image-input.ts`）。
-  configureImageInputSource((provider, modelName) =>
-    modelCatalogue.acceptsImagesFor(provider, modelName),
+  configureImageInputSource((provider, modelName, baseUrl) =>
+    modelCatalogue.acceptsImagesFor(provider, modelName, baseUrl),
   );
 
   /** 期七：子代理指定了模型的线程（线程编号 → 模型名），只在那一次运行期间有。`createSubagents` 写，选模型时读。 */

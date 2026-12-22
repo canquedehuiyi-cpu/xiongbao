@@ -1,10 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
-import type { Message } from "@ag-ui/client";
+import {
+  AbstractAgent,
+  type BaseEvent,
+  EventType,
+  type Message,
+  type RunAgentInput,
+} from "@ag-ui/client";
 import { MAX_IMAGE_BYTES } from "@xiongbao/shared/attachments";
 import { isToolPicture } from "@xiongbao/shared/run-notices";
+import { lastValueFrom, of, toArray } from "rxjs";
 import {
   inlineToolImages,
+  showingToolPictures,
   type ToolImageDownload,
   toolImageLinks,
 } from "../src/tool-images";
@@ -380,6 +388,64 @@ describe("windows on the person's computer", () => {
       acceptsImages,
     });
     expect(asked).toBe(0);
+  });
+
+  /** A harness that ends its turn with the conversation it was sent, and its answer. */
+  class Echoing extends AbstractAgent {
+    readonly sent: Message[][] = [];
+    run(input: RunAgentInput) {
+      this.sent.push(input.messages);
+      return of(
+        { type: EventType.RUN_STARTED, threadId: "t", runId: "r" } as BaseEvent,
+        {
+          type: EventType.MESSAGES_SNAPSHOT,
+          messages: [
+            ...input.messages,
+            { id: "answer", role: "assistant", content: "看到了" },
+          ],
+        } as BaseEvent,
+      );
+    }
+  }
+  const runInput = (messages: Message[]): RunAgentInput => ({
+    threadId: "t",
+    runId: "r",
+    messages,
+    tools: [],
+    context: [],
+    state: {},
+    forwardedProps: {},
+  });
+
+  test("an endpoint is sent the picture, and the conversation it hands back holds none", async () => {
+    const endpoint = new Echoing();
+    const input = calls(SNAPSHOT, snapshot(picture(1)), '{"ok":true}');
+    const events = await lastValueFrom(
+      showingToolPictures(endpoint, { acceptsImages: sees })
+        .run(runInput(input))
+        .pipe(toArray()),
+    );
+    expect(endpoint.sent[0]?.filter(isToolPicture)).toHaveLength(1);
+    expect(JSON.stringify(endpoint.sent[0]?.[2])).not.toContain(picture(1));
+    // The screen draws its screenshot from the stored result, and a picture is nobody's message.
+    expect(events[1]).toEqual({
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: [
+        ...input,
+        { id: "answer", role: "assistant", content: "看到了" },
+      ],
+    } as BaseEvent);
+  });
+
+  test("an endpoint is sent a conversation with no pictures as it is", async () => {
+    const endpoint = new Echoing();
+    const input = calls(SNAPSHOT, '{"ok":true,"elements":[]}');
+    await lastValueFrom(
+      showingToolPictures(endpoint, { acceptsImages: sees }).run(
+        runInput(input),
+      ),
+    );
+    expect(endpoint.sent[0]).toBe(input);
   });
 
   test("a window's title cannot break out of its quotes", async () => {

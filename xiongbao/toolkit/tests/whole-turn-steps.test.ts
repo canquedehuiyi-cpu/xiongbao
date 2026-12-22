@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import type { BaseEvent, Message } from "@ag-ui/client";
 import type { BuiltInAgentConfiguration } from "@copilotkit/runtime/v2";
 import { TOOL_PICTURE_MARK } from "@xiongbao/shared/run-notices";
+import { currentApprovalContext } from "../src/continuation";
 import { parametersFor } from "../src/granted-tool";
 import { HeadlessToolsMiddleware } from "../src/headless-tools";
+import { executeNativeApprovalTool } from "../src/native-approval";
 import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
 
 /*
@@ -92,7 +94,7 @@ const withPictures = async (messages: Message[]) =>
 function turn(
   wholeTurn: boolean,
   maxSegments: number,
-  inline?: (messages: Message[]) => Promise<Message[]>,
+  pictures?: (messages: Message[]) => Promise<Message[]>,
 ) {
   const choices: (string | undefined)[] = [];
   const configuration = {
@@ -111,7 +113,7 @@ function turn(
   const agent = new BuiltInAgentWithSaneHistory(configuration, {
     observe: (run) => run,
     ...(wholeTurn ? { wholeTurn: () => true } : {}),
-    ...(inline ? { inline } : {}),
+    ...(pictures ? { pictures } : {}),
   });
   let executed = 0;
   agent.use(
@@ -179,4 +181,107 @@ describe("a turn's steps across the rounds the host runs between", () => {
     expect(executed()).toBe(4);
     expect(types).toContain("RUN_ERROR");
   });
+});
+
+test("a tool's picture is shown to the model, and the approval a tool asks for never holds it", async () => {
+  const prompts: string[] = [];
+  let held: readonly Message[] | undefined;
+  const parts = (last: boolean) => [
+    { type: "stream-start", warnings: [] },
+    ...(last
+      ? [
+          { type: "text-start", id: "text" },
+          { type: "text-delta", id: "text", delta: "Done." },
+          { type: "text-end", id: "text" },
+        ]
+      : [
+          {
+            type: "tool-call",
+            toolCallId: "call-note",
+            toolName: "note",
+            input: "{}",
+          },
+        ]),
+    {
+      type: "finish",
+      finishReason: last
+        ? { unified: "stop", raw: "stop" }
+        : { unified: "tool-calls", raw: "tool_calls" },
+      usage,
+    },
+  ];
+  const agent = new BuiltInAgentWithSaneHistory(
+    {
+      model: {
+        specificationVersion: "v3",
+        provider: "fake",
+        modelId: "fake",
+        supportedUrls: {},
+        doGenerate: async () => {
+          throw new Error("Only streamed here.");
+        },
+        doStream: async (options: { prompt: unknown }) => {
+          prompts.push(JSON.stringify(options.prompt));
+          const all = parts(prompts.length > 1);
+          return {
+            stream: new ReadableStream({
+              start(controller) {
+                for (const part of all) controller.enqueue(part);
+                controller.close();
+              },
+            }),
+          };
+        },
+      } as never,
+      prompt: "Work.",
+      maxSteps: 3,
+      tools: [
+        {
+          name: "note",
+          description: "Write a note.",
+          parameters: parametersFor({
+            type: "object",
+            properties: {},
+          } as never),
+          execute: (args: unknown, context?: { toolCallId?: string }) =>
+            executeNativeApprovalTool(
+              "note",
+              args,
+              context?.toolCallId,
+              undefined,
+              async () => {
+                held = currentApprovalContext()?.messages;
+                return "Noted.";
+              },
+            ),
+        },
+      ],
+    } as unknown as BuiltInAgentConfiguration,
+    { observe: (stream) => stream, pictures: withPictures },
+  );
+  agent.threadId = "thread";
+  agent.setMessages([
+    { id: "ask", role: "user", content: "Look, then write it down." },
+    {
+      id: "look",
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id: "call-look",
+          type: "function",
+          function: { name: "probe", arguments: "{}" },
+        },
+      ],
+    },
+    { id: "seen", role: "tool", toolCallId: "call-look", content: "{}" },
+  ]);
+  await run(agent);
+  expect(prompts[0]).toContain(TOOL_PICTURE_MARK);
+  expect(held?.map((message) => message.role)).toEqual([
+    "user",
+    "assistant",
+    "tool",
+    "assistant",
+  ]);
 });

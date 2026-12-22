@@ -254,7 +254,7 @@ import type { PostgresAgentRunner } from "./threads/postgres-runner";
 import { withoutServerOnlyEvents } from "./threads/run-side-events";
 import { keepStreamAlive } from "./threads/stream-keep-alive";
 import { asPersonChat, boardTurnNow } from "./threads/unattended-card";
-import { inlineToolImages } from "./tool-images";
+import { inlineToolImages, showingToolPictures } from "./tool-images";
 import { UNTRUSTED_GUIDANCE, withUntrustedNotice } from "./untrusted-content";
 import { holdsOwnWebSearch, webResearchGuidance } from "./web/guidance";
 
@@ -1817,20 +1817,32 @@ export type MarkAttachmentsSent = (
 /**
  * Whether the model a built-in run speaks with takes images: the coworker's own binding when it has one
  * (it outranks the pick, see `bindingFor`), otherwise the run's. A plan's harness takes them
- * (`planMessages`). Undefined when the catalogue does not know the model.
+ * (`planMessages`), so a plan's model does unless the catalogue says otherwise. Undefined when the
+ * catalogue does not know the model.
  */
 async function runTakesImages(
   runModel: RuntimeModel,
   bound: LanguageModel | undefined,
 ): Promise<boolean | undefined> {
-  if (runModel.plan) return true;
+  if (runModel.plan)
+    return (
+      (await acceptsImages(runModel.provider, runModel.defaultModel)) ?? true
+    );
   if (typeof bound === "object")
     return acceptsImages(
       bound.provider.split(".")[0] ?? bound.provider,
       bound.modelId,
     );
   if (typeof bound === "string") return acceptsImages("", bound);
-  return acceptsImages(runModel.provider, runModel.defaultModel);
+  return acceptsImages(
+    runModel.provider,
+    runModel.defaultModel,
+    process.env[
+      runModel.provider === "anthropic"
+        ? "ANTHROPIC_BASE_URL"
+        : "OPENAI_BASE_URL"
+    ],
+  );
 }
 
 /**
@@ -2810,18 +2822,22 @@ async function buildAgent(
             ] as typeof attributed)
           : attributed;
       },
-      inline: async (messages: AgentRunInput["messages"], threadId: string) =>
-        inlineToolImages(
-          loadAttachment
-            ? await inlineAttachments(
+      ...(loadAttachment
+        ? {
+            inline: (messages: AgentRunInput["messages"], threadId: string) =>
+              inlineAttachments(
                 messages,
                 loadAttachment,
                 threadId,
                 markAttachmentsSent,
-              )
-            : messages,
-          { acceptsImages: () => runTakesImages(runModel, runAgentModel) },
-        ),
+              ),
+          }
+        : {}),
+      // The images a tool handed back. See `tool-images.ts`.
+      pictures: (messages: AgentRunInput["messages"]) =>
+        inlineToolImages(messages, {
+          acceptsImages: () => runTakesImages(runModel, runAgentModel),
+        }),
     };
     return variantFor
       ? new BuiltInAgentSearchingWithBrowser(configuration, variantFor, hooks)
@@ -3515,14 +3531,22 @@ function remoteAgentWithStandingRole(
      *
      * ALONGSIDE THE SANITISER, NOT INSTEAD OF IT. One drops what the provider is going to refuse;
      * this puts in front of the model what the person actually attached.
-     *
-     * Then the images a tool handed back, for the same endpoint that cannot open a storage link
-     * either; see `tool-images.ts`.
      */
     const choice = chooseModel?.(input);
+    /*
+     * And the images a tool handed back, for the same endpoint that cannot open a storage link
+     * either. On the way out only, and taken out of what comes back: see `showingToolPictures`.
+     */
+    const endpoint = showingToolPictures(next, {
+      // Known only where this deployment chose the harness's model.
+      acceptsImages: async () => {
+        const spoken = (await choice)?.model;
+        return spoken ? acceptsImages("", spoken) : undefined;
+      },
+    });
     return from(
       Promise.all([
-        (loadAttachment
+        loadAttachment
           ? inlineAttachments(
               history,
               loadAttachment,
@@ -3530,16 +3554,7 @@ function remoteAgentWithStandingRole(
               input.threadId,
               markAttachmentsSent,
             )
-          : Promise.resolve(history)
-        ).then((inlined) =>
-          inlineToolImages(inlined, {
-            // Known only where this deployment chose the harness's model.
-            acceptsImages: async () => {
-              const spoken = (await choice)?.model;
-              return spoken ? acceptsImages("", spoken) : undefined;
-            },
-          }),
-        ),
+          : Promise.resolve(history),
         choice,
       ]),
     ).pipe(
@@ -3646,7 +3661,7 @@ function remoteAgentWithStandingRole(
             ? { ...forwardedProps, xiongbaoModel: chosenModel }
             : forwardedProps,
         };
-        if (answeredHere.length === 0) return next.run(prepared);
+        if (answeredHere.length === 0) return endpoint.run(prepared);
         return new HeadlessToolsMiddleware(
           answeredHere.map((tool) => ({
             definition: {
@@ -3661,7 +3676,7 @@ function remoteAgentWithStandingRole(
             execute: (args, context) => tool.execute(args, context),
           })),
           initiator,
-        ).run(prepared, next);
+        ).run(prepared, endpoint);
       }),
     );
   };

@@ -89,6 +89,14 @@ export type BuiltInAgentHooks = {
    */
   inline?: (messages: Message[], threadId: string) => Promise<Message[]>;
   /**
+   * Put the pictures a tool handed back in front of the model, as messages of their own. Only in the
+   * copy that goes to the model, after every pass that reads roles: a picture has to be a `user`
+   * message, and the approval continuation, the gates that read a turn from the person's latest
+   * message, and the stored thread must never hold one the person did not send. Absent, a tool's
+   * picture stays the text it came as.
+   */
+  pictures?: (messages: Message[]) => Promise<Message[]>;
+  /**
    * Watch the model connection, for a host that reports when it fails. Handed the run's input as
    * well, for a host that keys what it watches by the run (the server meters tokens per run).
    */
@@ -458,7 +466,7 @@ export class BuiltInAgentWithSaneHistory extends BuiltInAgent {
       this.hooks.wholeTurn?.(input) === true,
     );
     this.steps.runId = input.runId;
-    const { inline, observe, attribute } = this.hooks;
+    const { inline, observe, attribute, pictures } = this.hooks;
     /*
      * Last, after both passes that read roles, and only on the way to the model. The approval
      * continuation keeps the conversation as the thread holds it, and is attributed again when it
@@ -468,21 +476,25 @@ export class BuiltInAgentWithSaneHistory extends BuiltInAgent {
      * A tool result's picture data (a screenshot's `base64`) never goes to the model as text: the stored
      * conversation and the screen keep it, this copy says where it went. See `tool-result-blobs.ts`.
      */
-    const toModel = (messages: Message[]) =>
+    const send = (messages: Message[]) =>
       stampingTiming(
         sayingStepLimit(
           observe(
             super.run({
               ...input,
-              messages: checklist.toModel(
-                withoutToolBlobs(attribute ? attribute(messages) : messages),
-              ),
+              messages: checklist.toModel(withoutToolBlobs(messages)),
             }),
             input,
           ),
           this.steps,
         ),
       );
+    const toModel = (messages: Message[]) => {
+      const said = attribute ? attribute(messages) : messages;
+      return pictures
+        ? defer(() => from(pictures(said))).pipe(switchMap(send))
+        : send(said);
+    };
     /*
      * ALONGSIDE THE GUARD ABOVE, NOT INSTEAD OF IT. One drops a conversation the model provider is
      * going to refuse; this replaces the stored reference a person's attachment arrives as with the

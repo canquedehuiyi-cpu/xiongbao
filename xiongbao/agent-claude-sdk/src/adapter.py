@@ -894,6 +894,8 @@ class XiongBaoClaudeAgentAdapter(ClaudeAgentAdapter):
             # it; resuming the waiting query took only that result, so the Bot carried on as if
             # nothing had been said, and the turn's snapshot then dropped the person's words
             # from the thread. A continuation that carries only tool results still resumes.
+            # A picture a tool handed back comes last too, as a user message (`is_tool_picture`), and
+            # is answered the same way: resuming takes only the results and would leave it out.
             person_spoke = (
                 turn is not None
                 and bool(input_data.messages)

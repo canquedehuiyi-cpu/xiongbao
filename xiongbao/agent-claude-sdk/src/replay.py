@@ -196,8 +196,31 @@ def _first_request(messages):
     )
 
 
+# How a message carrying a picture a tool handed back starts: `TOOL_PICTURE_MARK` in
+# `shared/run-notices.ts`. A picture can only be sent in a user message, and the person did not write it.
+TOOL_PICTURE_MARK = "[Tool picture, not from the person]"
+
+
+def is_tool_picture(message):
+    """Whether this user message is a tool's picture put in front of the model."""
+    parts = getattr(message, "content", None)
+    if message.role != "user" or not isinstance(parts, list) or not parts:
+        return False
+    text = getattr(parts[0], "text", None)
+    return isinstance(text, str) and text.startswith(TOOL_PICTURE_MARK)
+
+
+def _requests(messages):
+    """Where the person's own messages are."""
+    return [
+        index
+        for index, message in enumerate(messages)
+        if message.role == "user" and not is_tool_picture(message)
+    ]
+
+
 def _latest_request(messages):
-    users = [index for index, message in enumerate(messages) if message.role == "user"]
+    users = _requests(messages)
     return users[-1] if users else len(messages)
 
 
@@ -264,7 +287,10 @@ def replay_start(messages, costs, budget=None, pinned=None):
             inside.add(index)
             if message.tool_call_id in called_at:
                 inside.update(range(called_at[message.tool_call_id] + 1, index + 1))
-    users = [index for index, message in enumerate(messages) if message.role == "user"]
+        elif is_tool_picture(message):
+            # It belongs to the result before it.
+            inside.add(index)
+    users = _requests(messages)
     start = users[-1] if users else len(messages) - 1
     while start > 0 and start in inside:
         start -= 1
