@@ -1,4 +1,5 @@
 import { deflateSync, inflateSync } from "node:zlib";
+import type { DesktopPoint } from "../../../shared/desktop-control";
 
 /**
  * Shrinks a window screenshot so its long edge is at most `maxEdge` (plan
@@ -285,69 +286,111 @@ function encode(
 
 /** How far above and below a place two pictures are compared, in pixels: about a list's row. */
 const BAND = 24;
+/** How far to each side nothing may move on its own. */
+const NEAR = 48;
 const PIXEL_DIFFERS = 48;
-/** A caret, the one thing that comes and goes on its own: a filled upright bar. */
+/** A caret, the one thing that comes and goes everywhere: a filled upright bar. */
 const CARET = { maxWidth: 4, minHeight: 10 };
+/** What moves on its own is left out with this much on each side, up to this part of the width. */
+const MOVING = { around: 32, most: 1 / 4 };
 
 /**
  * Whether two pictures of a window show the same thing at each of these places: a click is only as
  * good as the picture it was chosen in. The whole width of the window is compared, not what is right
  * around the place: a list that moved by whole rows has the same button there, or the same blank, and
  * only the name at the row's other end tells. A blinking caret aside, nothing may differ. False too
- * when either cannot be read, or their sizes differ.
+ * when any cannot be read, or their sizes differ.
+ *
+ * `later` is one more picture, taken a moment after `now`: what differs between those two moves on its
+ * own (a clock, a spinner), and is left out, unless it is next to the place or much of the width.
  */
 export function samePlaces(
   before: Uint8Array,
   now: Uint8Array,
-  places: readonly { x: number; y: number }[],
+  places: readonly DesktopPoint[],
+  later?: Uint8Array,
 ): boolean {
   // The same bytes, which is what a window that has not changed gives.
   if (Buffer.compare(before, now) === 0) return true;
-  let a: Image;
-  let b: Image;
+  let pictures: Image[];
   try {
-    a = decode(before);
-    b = decode(now);
+    pictures = [before, now, ...(later ? [later] : [])].map(decode);
   } catch {
     return false;
   }
-  if (a.width !== b.width || a.height !== b.height) return false;
-  return places.every(({ y }) => {
-    const top = Math.max(0, Math.floor(y) - BAND);
-    const bottom = Math.min(a.height, Math.floor(y) + BAND);
-    return top < bottom && sameBand(a, b, top, bottom);
+  const [a, b, c] = pictures as [Image, Image, Image?];
+  const { width, height } = a;
+  if (pictures.some((one) => one.width !== width || one.height !== height))
+    return false;
+  return places.every((place) => {
+    const [x, y] = [Math.floor(place.x), Math.floor(place.y)];
+    const band = {
+      top: Math.max(0, y - BAND),
+      bottom: Math.min(height, y + BAND),
+    };
+    if (band.top >= band.bottom) return false;
+    if (!c) return still(differing(a, b, band), band);
+    const own = differing(b, c, band);
+    if (
+      !still(
+        own.filter((at) => Math.abs(at.x - x) < NEAR),
+        band,
+      )
+    )
+      return false;
+    const moving = new Set<number>();
+    for (const at of new Set(own.map((one) => one.x)))
+      for (let near = at - MOVING.around; near <= at + MOVING.around; near++)
+        if (near >= 0 && near < width) moving.add(near);
+    return (
+      moving.size <= width * MOVING.most &&
+      still(
+        differing(a, b, band).filter((at) => !moving.has(at.x)),
+        band,
+      )
+    );
   });
 }
 
-function sameBand(a: Image, b: Image, top: number, bottom: number): boolean {
-  let differ = 0;
-  let [left, right, first, last] = [a.width, -1, bottom, -1];
+type Band = { top: number; bottom: number };
+
+/** The pixels in a band that are not the same in both pictures. */
+function differing(a: Image, b: Image, { top, bottom }: Band): DesktopPoint[] {
+  const found: DesktopPoint[] = [];
   for (let y = top; y < bottom; y++)
     for (let x = 0; x < a.width; x++) {
-      const [pa, pb] = [
-        (y * a.width + x) * a.channels,
-        (y * b.width + x) * b.channels,
-      ];
-      if (
-        ![0, 1, 2].some(
-          (c) =>
-            Math.abs(
-              (a.pixels[pa + c] as number) - (b.pixels[pb + c] as number),
-            ) > PIXEL_DIFFERS,
-        )
-      )
-        continue;
-      differ += 1;
-      left = Math.min(left, x);
-      right = Math.max(right, x);
-      first = Math.min(first, y);
-      last = Math.max(last, y);
+      const pa = (y * a.width + x) * a.channels;
+      const pb = (y * b.width + x) * b.channels;
+      for (let c = 0; c < 3; c++)
+        if (
+          Math.abs(
+            (a.pixels[pa + c] as number) - (b.pixels[pb + c] as number),
+          ) > PIXEL_DIFFERS
+        ) {
+          found.push({ x, y });
+          break;
+        }
     }
-  if (differ === 0) return true;
+  return found;
+}
+
+/** Nothing differs, or only a caret does. */
+function still(
+  differ: readonly DesktopPoint[],
+  { top, bottom }: Band,
+): boolean {
+  if (differ.length === 0) return true;
+  let [left, right, first, last] = [Infinity, -1, Infinity, -1];
+  for (const { x, y } of differ) {
+    left = Math.min(left, x);
+    right = Math.max(right, x);
+    first = Math.min(first, y);
+    last = Math.max(last, y);
+  }
   const [width, height] = [right - left + 1, last - first + 1];
   return (
     width <= CARET.maxWidth &&
-    differ === width * height &&
+    differ.length === width * height &&
     // One cut off by the band's edge is as short as the edge leaves it.
     (height >= CARET.minHeight || first === top || last === bottom - 1)
   );

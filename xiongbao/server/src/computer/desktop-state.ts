@@ -29,6 +29,12 @@ export type DesktopWindowCache = {
   remember(key: string, windows: DesktopWindow[]): void;
   /** The window with this id in `key`'s list, or undefined when the list is absent or expired. */
   find(key: string, windowId: string): DesktopWindow | undefined;
+  /**
+   * The title the device just gave for one window of `key`'s list (a read, a done write): a page or a
+   * chat changes it while the list is still good. What an approval card shows, and what the device is
+   * told the owner saw, comes from here. The list is no newer for it.
+   */
+  retitle(key: string, windowId: string, title: unknown): void;
 };
 
 export function createDesktopWindowCache(
@@ -57,6 +63,13 @@ export function createDesktopWindowCache(
         return undefined;
       }
       return entry.windows.find((window) => window.windowId === windowId);
+    },
+    retitle(key, windowId, title) {
+      const entry = lists.get(key);
+      if (!entry || typeof title !== "string") return;
+      entry.windows = entry.windows.map((window) =>
+        window.windowId === windowId ? { ...window, title } : window,
+      );
     },
   };
 }

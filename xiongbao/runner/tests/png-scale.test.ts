@@ -379,6 +379,24 @@ function page(
   ]);
 }
 
+/** Two of those pages, black where either is. */
+function overlaid(one: Uint8Array, other: Uint8Array): Uint8Array {
+  const [a, b] = [decode(one), decode(other)];
+  const line = 1 + a.width * 4;
+  const raw = new Uint8Array(line * a.height);
+  for (let y = 0; y < a.height; y++)
+    for (let i = 0; i < a.width * 4; i++) {
+      const at = y * a.width * 4 + i;
+      raw[y * line + 1 + i] = Math.min(a.pixels[at]!, b.pixels[at]!);
+    }
+  return concat([
+    new Uint8Array(SIGNATURE),
+    chunk("IHDR", ihdr(a.width, a.height, 8, 6)),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", new Uint8Array()),
+  ]);
+}
+
 describe("samePlaces", () => {
   const HERE = { x: 200.5, y: 100.5 };
   const before = page(400, 200);
@@ -409,6 +427,30 @@ describe("samePlaces", () => {
     expect(samePlaces(before, cut, [HERE])).toBe(true);
     const text = page(400, 200, { x: 170, y: 95, width: 60, height: 10 });
     expect(samePlaces(before, text, [HERE])).toBe(false);
+  });
+
+  test("a clock that ticks beside it is left out; a list that moved is not, nor what moves right there", () => {
+    const button = { x: 380, y: 100 };
+    const clock = (width: number, x = 40) =>
+      page(400, 200, { x, y: 95, width, height: 10 });
+    expect(samePlaces(before, clock(6), [button])).toBe(false);
+    expect(samePlaces(before, clock(6), [button], clock(9))).toBe(true);
+    // Nothing moves between the last two: the change is no clock.
+    expect(samePlaces(before, clock(6), [button], clock(6))).toBe(false);
+    // The clock ticks, and further along something else is not what it was.
+    const moved = (tick: number) => {
+      const both = clock(tick);
+      const other = page(400, 200, { x: 200, y: 95, width: 30, height: 10 });
+      return overlaid(both, other);
+    };
+    expect(samePlaces(before, moved(6), [button], moved(9))).toBe(false);
+    // Moving at the place itself, or over much of the row.
+    expect(samePlaces(before, clock(6, 370), [button], clock(20, 370))).toBe(
+      false,
+    );
+    expect(samePlaces(before, clock(6, 0), [button], clock(120, 0))).toBe(
+      false,
+    );
   });
 
   test("at an edge only what is in the picture is compared", () => {

@@ -159,6 +159,8 @@ const WHEEL_ROLES: ReadonlySet<string> = new Set([
   "datefield",
   "timefield",
 ]);
+/** How far apart two looks at a window are, to tell what in it moves on its own. */
+const MOVES_WITHIN_MS = 1_200;
 /** A drag's own time, and the whole of it with its pickup and drop. */
 const DRAG_MS = 500;
 const DRAG_BUDGET_MS = 8_000;
@@ -723,8 +725,13 @@ export function createAgentDesktopWriter(opts: {
         const named = (Array.isArray(listed) ? listed : [])
           .filter(isNode)
           .find((entry) => entry.id === adWindowId && entry.pid === target.pid);
-        // Whatever its title is now: the server's may be minutes old, and step 5 judges the live one.
-        if (named && named.is_focused !== true)
+        // Only as the owner saw it: a chat window that has gone on to another chat meanwhile is not
+        // what was approved. A place is held to its picture's title, which step 5 checks whole.
+        const same = places
+          ? text(named?.title) === places.picture.title
+          : clip(text(named?.title), DESKTOP_LIMITS.titleMax) ===
+            body.approvedTitle;
+        if (named && named.is_focused !== true && same)
           await run(["focus-window", "--window-id", adWindowId]);
       } catch (error) {
         return failure(error, false);
@@ -752,15 +759,20 @@ export function createAgentDesktopWriter(opts: {
           { timeoutMs: DESKTOP_LIMITS.adCommandTimeoutMs },
         );
         if (action !== "desktop.scroll") {
-          const shot = await run(["screenshot", "--window-id", adWindowId]);
           const { picture, points } = places;
-          samePicture = samePlaces(
-            picture.png,
-            new Uint8Array(
-              Buffer.from(isNode(shot) ? text(shot.data) : "", "base64"),
-            ),
-            points.map((point) => takenPoint(picture, point)),
-          );
+          const look = async () => {
+            const shot = await run(["screenshot", "--window-id", adWindowId]);
+            const data = isNode(shot) ? text(shot.data) : "";
+            return new Uint8Array(Buffer.from(data, "base64"));
+          };
+          const at = points.map((point) => takenPoint(picture, point));
+          const shown = await look();
+          samePicture = samePlaces(picture.png, shown, at);
+          if (!samePicture) {
+            // Once more, long enough for a clock to tick: what moves on its own is no other page.
+            await Bun.sleep(MOVES_WITHIN_MS);
+            samePicture = samePlaces(picture.png, shown, at, await look());
+          }
         }
       } catch (error) {
         return failureIn(error, false, windowId, true);

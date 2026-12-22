@@ -180,6 +180,8 @@ function harness(
     teamWords?: string[];
     /** What the device lists as its windows now (default: `windows`, or notepad and WeChat). */
     windowsList?: () => DesktopWindow[];
+    /** Notepad's title when it is read (default: as listed). */
+    titleRead?: string;
     /** The gateway's clock: its window and control lists age by it. */
     now?: () => number;
     /** Rows the audit store fails to write (thrown), after keeping nothing. */
@@ -266,7 +268,10 @@ function harness(
         const snapshot: DesktopSnapshot = {
           snapshotId:
             window.windowId === NOTEPAD.windowId ? "abc123-1" : "abc123-2",
-          window,
+          window:
+            options.titleRead !== undefined && window === NOTEPAD
+              ? { ...window, title: options.titleRead }
+              : window,
           truncated: false,
           elements: ELEMENTS[window.windowId] ?? [],
         };
@@ -889,6 +894,25 @@ describe("clicking by place, scrolling and dragging (2026-12-22)", () => {
       { approved: false, approvedReason: null, x: 120 },
       { approved: true, approvedReason: reason, x: 120 },
     ]);
+  });
+
+  test("the card and the device are given the title last seen, not the one from when the windows were listed", async () => {
+    const h = harness({
+      session: true,
+      titleRead: "李四",
+      write: () => ({
+        window: { windowId: NOTEPAD.windowId, title: "王五", process: "x" },
+      }),
+    });
+    await h.gateway.listDesktopWindows("bot", ACTOR);
+    await h.gateway.snapshotDesktop("bot", ACTOR, {
+      windowId: NOTEPAD.windowId,
+    });
+    await h.gateway.clickDesktopAt("bot", ACTOR, clickAt);
+    await h.gateway.clickDesktopAt("bot", ACTOR, clickAt);
+    expect(
+      h.writesPosted().map(({ payload }) => payload.approvedTitle),
+    ).toEqual(["李四", "王五"]);
   });
 
   test("a bank's window asks before a place in it is clicked; the first write opens the session", async () => {

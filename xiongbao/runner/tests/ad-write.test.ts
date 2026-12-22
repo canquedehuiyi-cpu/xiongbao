@@ -3265,6 +3265,37 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
     expect(t.writes()).toHaveLength(2);
   });
 
+  test("a clock ticking further along the row does not keep a place from being clicked", async () => {
+    const clock = (width: number) =>
+      shotOf(506, 353, { x: 300, y: 15, width, height: 10 });
+    // As the picture was taken, then at each of the two looks before the click.
+    const shown = [clock(5), clock(12), clock(20)];
+    const t = windowsSetup(
+      {},
+      {
+        wrapCli: (cli) => ({
+          ...cli,
+          run: (args, o) => {
+            if (args[0] === "screenshot") t.set("screenshot", shown.shift()!);
+            return cli.run(args, o);
+          },
+        }),
+      },
+    );
+    await t.start();
+    // The reader has the CLI itself, so its picture is set here.
+    t.set("screenshot", shown.shift()!);
+    const { windowId, snapshotId } = await pictured(t);
+    output(
+      await t.write(
+        "desktop.click_at",
+        click({ windowId, snapshotId, ...SAVE }),
+      ),
+    );
+    expect(shown).toEqual([]);
+    expect(t.writes()).toHaveLength(1);
+  });
+
   test("approved in another window: the one approved for comes back to the front first", async () => {
     const t = windowsSetup();
     await t.start();
@@ -3295,6 +3326,20 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
       }),
     ).toEqual(fail(desktopMessage("not_foreground")));
     expect(t.writes()).toEqual([focus, focus]);
+    // A chat window that has gone on to another chat is not what the owner approved a key for.
+    t.set(
+      "list-windows",
+      listing({ ...FORM, title: "李四", is_focused: false }),
+    );
+    expect(
+      await t.write("desktop.key", {
+        windowId,
+        keys: "enter",
+        approved: true,
+        approvedTitle: "表单",
+      }),
+    ).toEqual(fail(desktopMessage("not_foreground")));
+    expect(t.writes()).toHaveLength(2);
 
     const front = windowsSetup(
       {},
@@ -3316,7 +3361,7 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
     output(
       await front.write("desktop.click_at", {
         ...body,
-        // The title the server knew, from before the page changed.
+        // The title the server knew, from before the page changed: the picture's is what counts.
         approvedTitle: "上一页",
         windowId: seen.windowId,
         snapshotId: seen.snapshotId,

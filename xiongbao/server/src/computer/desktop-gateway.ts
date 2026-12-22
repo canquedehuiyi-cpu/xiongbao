@@ -385,6 +385,7 @@ export function createDesktopMethods(deps: {
           read.timeoutMs,
           runnerAddress(machine),
         );
+        deps.windows.retitle(key, windowId, snapshot?.window?.title);
         // The controls a write may name next, filed under the window asked for, not the one claimed.
         deps.controls?.rememberSnapshot(key, {
           ...snapshot,

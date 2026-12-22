@@ -271,6 +271,14 @@ describe("placeIn", () => {
       expect(found.control).toBeUndefined();
       expect(found.names).toContain("删除");
     }
+    // A bare group whose children were not read, or that can be pressed itself.
+    for (const more of [
+      { children_count: 3 },
+      { available_actions: ["Click"] },
+    ])
+      expect(
+        placeIn(tree([text, { role: "group", ...more }]), HERE).control,
+      ).toBeUndefined();
     // One in a part of the window the place is not in, or a bare group, puts nothing in doubt.
     expect(
       placeIn(

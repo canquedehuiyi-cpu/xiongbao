@@ -206,11 +206,7 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
     for (const child of children) if (walk(child, inner)) below = true;
     if (!here || below) return below;
     // The innermost here. With children it has but that were not read, something may be on it.
-    const cut =
-      children.length === 0 &&
-      typeof node.children_count === "number" &&
-      node.children_count > 0;
-    const control = cut ? undefined : namedControl(inner);
+    const control = unread(node) ? undefined : namedControl(inner);
     if (!control) doubt = true;
     else told ??= control;
     return true;
@@ -223,15 +219,35 @@ export function placeIn(data: unknown, point: DesktopPoint): PlaceFound {
 
 /**
  * The controls in this node, down to the first that say where they are, that do not. A bare holder
- * (no name, no ref) is nothing to click; what is in it counts.
+ * (no name, no ref, nothing to press, nothing in it left unread) is nothing to click; what is in it
+ * counts.
  */
 function unplaced(node: Node): Node[] {
   return childrenOf(node).flatMap((child) => {
     if (rectOf(child.bounds) || unseen(child)) return [];
-    const told =
-      textOf(child.name).trim() !== "" || typeof child.ref_id === "string";
-    return [...(told ? [child] : []), ...unplaced(child)];
+    const counts =
+      textOf(child.name).trim() !== "" ||
+      typeof child.ref_id === "string" ||
+      pressable(child) ||
+      unread(child);
+    return [...(counts ? [child] : []), ...unplaced(child)];
   });
+}
+
+/** It has children, and none of them was read. */
+function unread(node: Node): boolean {
+  return (
+    childrenOf(node).length === 0 &&
+    typeof node.children_count === "number" &&
+    node.children_count > 0
+  );
+}
+
+function pressable(node: Node): boolean {
+  const actions = node.available_actions;
+  return (
+    Array.isArray(actions) && actions.some((action) => PRESSED.has(action))
+  );
 }
 
 function unseen(node: Node): boolean {
@@ -273,9 +289,7 @@ function namedControl(path: Node[]): PlaceFound["control"] {
     // its icon buttons as a `group` often enough that the role does not tell.
     if (
       name.trim() === "" &&
-      (holder
-        ? actions.some((action) => PRESSED.has(action))
-        : typeof node.ref_id === "string")
+      (holder ? pressable(node) : typeof node.ref_id === "string")
     )
       return undefined;
   }

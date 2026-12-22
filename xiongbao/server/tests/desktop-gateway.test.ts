@@ -541,8 +541,22 @@ test("the window cache replaces a whole listing, ages entries out, and keeps a b
   expect(key).toBe("owner/dev-1/bot-1");
   cache.remember(key, [BANK, NOTEPAD]);
   expect(cache.find(key, NOTEPAD.windowId)).toEqual(NOTEPAD);
+  // The title a read or a write just gave, for a window that is listed; the list ages all the same.
+  clock = 50;
+  cache.retitle(key, NOTEPAD.windowId, "另一页");
+  cache.retitle(key, BANK.windowId, undefined);
+  cache.retitle(key, "gone", "x");
+  cache.retitle("no list", BANK.windowId, "x");
+  expect(cache.find(key, NOTEPAD.windowId)).toEqual({
+    ...NOTEPAD,
+    title: "另一页",
+  });
+  expect(cache.find(key, BANK.windowId)).toEqual(BANK);
+  expect(cache.find(key, "gone")).toBeUndefined();
+  clock = 0;
   cache.remember(key, [BANK]);
   expect(cache.find(key, NOTEPAD.windowId)).toBeUndefined();
+  cache.retitle(key, BANK.windowId, BANK.title);
   clock = 101;
   expect(cache.find(key, BANK.windowId)).toBeUndefined();
   cache.remember("a", [BANK]);
