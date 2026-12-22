@@ -643,6 +643,8 @@ async function readChecks(
 
   // 2. Its text, read back, with every ref in the runner's own form. The window can be listed before
   // the editor has loaded the file (TextEdit on a cold runner), so read again until the text is there.
+  // While it still opens and closes windows of its own, a read may also fail as `APP_UNRESPONSIVE`
+  // (its window list changed under the read): that is read again too, and any other failure is not.
   const textIn = (snapshot: DesktopSnapshot | undefined) =>
     snapshot?.elements.findIndex((element) =>
       (element.value ?? "").includes(TEXT),
@@ -650,7 +652,10 @@ async function readChecks(
   const textDeadline = Date.now() + TEXT_WAIT_MS;
   let one = await run("desktop.snapshot", { windowId: firstId });
   let first = one.ok ? (one.output as DesktopSnapshot) : undefined;
-  while (first && textIn(first) < 0 && Date.now() < textDeadline) {
+  while (
+    (first ? textIn(first) < 0 : one.error?.includes("APP_UNRESPONSIVE")) &&
+    Date.now() < textDeadline
+  ) {
     await Bun.sleep(500);
     one = await run("desktop.snapshot", { windowId: firstId });
     first = one.ok ? (one.output as DesktopSnapshot) : undefined;
