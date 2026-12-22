@@ -394,6 +394,10 @@ const proxy = Bun.serve({
     headers.delete("content-length");
     try {
       const upstream = await fetch(`${mockUrl}${url.pathname}${url.search}`, {
+        // A connection of its own. The mock drops an idle one after 6 s, and a request that meets the
+        // drop is lost (ECONNRESET): the server then rightly asks again 2 s later, and one step counts
+        // as two calls. Run 3's first call comes 66 s after run 2's held one (60 s held, 6 s idle).
+        keepalive: false,
         method: request.method,
         headers,
         body:
@@ -414,6 +418,8 @@ const proxy = Bun.serve({
       return new Response(answer, { status: upstream.status, headers: out });
     } catch (error) {
       call.cancelled = call.cancelled || request.signal.aborted;
+      if (!call.cancelled)
+        console.log(`   mock unreachable for a ${call.kind} call: ${error}`);
       return new Response(String(error), { status: 502 });
     }
   },
