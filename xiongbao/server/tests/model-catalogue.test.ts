@@ -1592,6 +1592,11 @@ describe("model context window", () => {
     // DeepSeek's own API answers the retired name with today's model; another host does not.
     expect(lookupImageInput(table, "deepseek", "deepseek-v4-flash")).toBe(true);
     expect(lookupImageInput(table, "custom", "deepseek-v4-flash")).toBe(false);
+    // The template named after it, pointed at a relay: whatever that relay serves.
+    const at = (address: string) =>
+      lookupImageInput(table, "deepseek", "deepseek-v4-flash", address);
+    expect(at("https://relay.test/v1")).toBe(false);
+    expect(at("https://api.deepseek.com/v1")).toBe(true);
     expect(lookupImageInput(table, "custom", "says-nothing")).toBeUndefined();
     expect(lookupImageInput(table, "custom", "nobody-knows")).toBeUndefined();
   });

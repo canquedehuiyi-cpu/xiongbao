@@ -886,8 +886,9 @@ export function lookupContextWindow(
 /**
  * Whether a model takes images, or undefined when nothing says. The vendors' own pages first, then the
  * vendor's entry in models.dev, then every entry of that name when they all agree, then the lines
- * known to take them, also when resellers' entries for one of those disagree. Undefined is not a yes: a provider refuses the whole request for a picture its
- * model cannot take, on this turn and every later one that carries it.
+ * known to take them, also when resellers' entries for one of those disagree. Undefined is not a yes:
+ * a provider refuses the whole request for a picture its model cannot take, on this turn and every
+ * later one that carries it.
  */
 export function lookupImageInput(
   table: ImageInputs | undefined,
@@ -897,11 +898,15 @@ export function lookupImageInput(
 ): boolean | undefined {
   const bare = (modelName.split("/").at(-1) ?? modelName).toLowerCase();
   const whole = modelName.toLowerCase();
-  const vendors = namedVendors(providerId, baseUrl);
-  if (
-    vendors.includes("deepseek") &&
-    Object.hasOwn(DEEPSEEK_IMAGE_INPUTS, whole)
-  )
+  // The template named after DeepSeek, pointed at another address, is whatever that address serves.
+  const deepSeekItself = namedVendors(
+    baseUrl ? "" : providerId,
+    baseUrl,
+  ).includes("deepseek");
+  const vendors = namedVendors(providerId, baseUrl).filter(
+    (vendor) => vendor !== "deepseek" || deepSeekItself,
+  );
+  if (deepSeekItself && Object.hasOwn(DEEPSEEK_IMAGE_INPUTS, whole))
     return DEEPSEEK_IMAGE_INPUTS[whole];
   if (Object.hasOwn(KNOWN_IMAGE_INPUTS, whole))
     return KNOWN_IMAGE_INPUTS[whole];
