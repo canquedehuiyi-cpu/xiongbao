@@ -474,6 +474,7 @@ jobs:
     needs: [tag-check, image, promote]
     if: ${{ !inputs.dry_run && needs.promote.outputs.mirror == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     environment: release
     permissions:
       contents: read
