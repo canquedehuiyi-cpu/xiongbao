@@ -3265,37 +3265,6 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
     expect(t.writes()).toHaveLength(2);
   });
 
-  test("a clock ticking further along the row does not keep a place from being clicked", async () => {
-    const clock = (width: number) =>
-      shotOf(506, 353, { x: 300, y: 15, width, height: 10 });
-    // As the picture was taken, then at each of the two looks before the click.
-    const shown = [clock(5), clock(12), clock(20)];
-    const t = windowsSetup(
-      {},
-      {
-        wrapCli: (cli) => ({
-          ...cli,
-          run: (args, o) => {
-            if (args[0] === "screenshot") t.set("screenshot", shown.shift()!);
-            return cli.run(args, o);
-          },
-        }),
-      },
-    );
-    await t.start();
-    // The reader has the CLI itself, so its picture is set here.
-    t.set("screenshot", shown.shift()!);
-    const { windowId, snapshotId } = await pictured(t);
-    output(
-      await t.write(
-        "desktop.click_at",
-        click({ windowId, snapshotId, ...SAVE }),
-      ),
-    );
-    expect(shown).toEqual([]);
-    expect(t.writes()).toHaveLength(1);
-  });
-
   test("approved in another window: the one approved for comes back to the front first", async () => {
     const t = windowsSetup();
     await t.start();
@@ -3338,7 +3307,11 @@ describe("desktop writes: by place in the picture (2026-12-22)", () => {
         approved: true,
         approvedTitle: "表单",
       }),
-    ).toEqual(fail(desktopMessage("not_foreground")));
+    ).toEqual(
+      fail(
+        desktopMessage("failed", "这个窗口的标题变了，请重新列出窗口再按键"),
+      ),
+    );
     expect(t.writes()).toHaveLength(2);
 
     const front = windowsSetup(

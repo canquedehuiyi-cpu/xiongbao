@@ -1328,12 +1328,6 @@ export function createDesktopWriteMethods(deps: {
     }
     const result = resultOf(output, facts, windowId);
     forget(windowId, result.window.windowId);
-    if (machine)
-      deps.windows.retitle(
-        desktopCacheKey(machine, plan.botId),
-        result.window.windowId,
-        result.window.title,
-      );
     return result as R;
   }
 

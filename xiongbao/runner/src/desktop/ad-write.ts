@@ -159,12 +159,11 @@ const WHEEL_ROLES: ReadonlySet<string> = new Set([
   "datefield",
   "timefield",
 ]);
-/** How far apart two looks at a window are, to tell what in it moves on its own. */
-const MOVES_WITHIN_MS = 1_200;
 /** A drag's own time, and the whole of it with its pickup and drop. */
 const DRAG_MS = 500;
 const DRAG_BUDGET_MS = 8_000;
 
+const TITLE_CHANGED = "这个窗口的标题变了，请重新列出窗口再按键";
 const BAD_APP = "应用名只能是应用的名字，不能带路径或参数";
 const CLIPBOARD_READ_REASON = "读取剪贴板，里面可能有刚复制的密码或验证码";
 /** I2: on a real keyboard a new line is Enter, which sends in a chat box and runs in a terminal. */
@@ -759,20 +758,15 @@ export function createAgentDesktopWriter(opts: {
           { timeoutMs: DESKTOP_LIMITS.adCommandTimeoutMs },
         );
         if (action !== "desktop.scroll") {
+          const shot = await run(["screenshot", "--window-id", adWindowId]);
           const { picture, points } = places;
-          const look = async () => {
-            const shot = await run(["screenshot", "--window-id", adWindowId]);
-            const data = isNode(shot) ? text(shot.data) : "";
-            return new Uint8Array(Buffer.from(data, "base64"));
-          };
-          const at = points.map((point) => takenPoint(picture, point));
-          const shown = await look();
-          samePicture = samePlaces(picture.png, shown, at);
-          if (!samePicture) {
-            // Once more, long enough for a clock to tick: what moves on its own is no other page.
-            await Bun.sleep(MOVES_WITHIN_MS);
-            samePicture = samePlaces(picture.png, shown, at, await look());
-          }
+          samePicture = samePlaces(
+            picture.png,
+            new Uint8Array(
+              Buffer.from(isNode(shot) ? text(shot.data) : "", "base64"),
+            ),
+            points.map((point) => takenPoint(picture, point)),
+          );
         }
       } catch (error) {
         return failureIn(error, false, windowId, true);
@@ -991,7 +985,12 @@ export function createAgentDesktopWriter(opts: {
     if (findings.length > 0) return needs(findings.join("；"));
     // A key press goes to the window in front, and only there.
     if (action === "desktop.key" && live.is_focused !== true)
-      return fail(desktopMessage("not_foreground"));
+      return fail(
+        // Left behind because it is not what the card showed: only a new list puts that right.
+        approved && title !== body.approvedTitle
+          ? desktopMessage("failed", TITLE_CHANGED)
+          : desktopMessage("not_foreground"),
+      );
 
     // 6. The action.
     let physical = false;
