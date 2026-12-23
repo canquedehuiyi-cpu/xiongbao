@@ -3,6 +3,7 @@ import {
   type DeviceChannel,
   DeviceOfflineError,
   type DispatchTarget,
+  isRunnerAddress,
   parseRunnerAddress,
 } from "../devices/channel";
 import {
@@ -75,8 +76,41 @@ const BROWSER_ACTIONS = new Set([
   "scroll",
 ]);
 
+/**
+ * One transport for a deployment that has both: its own computer over HTTP, and the paired machine of
+ * a Bot's owner over the runner's socket (`ComputerGatewayOptions.ownersMachine`).
+ *
+ * The address decides, and only the address: a `runner:` address is a paired machine's and nothing
+ * else's, so what is sent to one never reaches the other, and a computer's token never leaves with a
+ * frame for somebody's own machine.
+ */
+export function createSplitTransport(
+  own: ComputerTransport,
+  paired: ComputerTransport,
+): ComputerTransport {
+  const of = (endpoint: ComputerEndpoint) =>
+    isRunnerAddress(typeof endpoint === "string" ? endpoint : endpoint.url)
+      ? paired
+      : own;
+  return {
+    call: (endpoint, ...rest) => of(endpoint).call(endpoint, ...rest),
+    post: (endpoint, ...rest) => of(endpoint).post(endpoint, ...rest),
+    navigate: (endpoint, ...rest) => of(endpoint).navigate(endpoint, ...rest),
+    download: (endpoint, ...rest) => of(endpoint).download(endpoint, ...rest),
+  };
+}
+
 export function createRunnerTransport(
   channel: DeviceChannel,
+  options: {
+    /**
+     * Send only to a machine that is connected now, whatever the action, as the desktop always is:
+     * nothing is put in the device queue. For cloud mode, where the owner's machine is chosen as it
+     * is needed: a call left waiting for one computer would run there after the coworker had done it
+     * again on another.
+     */
+    connectedOnly?: boolean;
+  } = {},
 ): ComputerTransport {
   /*
    * What the gateway hands a transport since computers have seats: an endpoint that may carry its
@@ -181,7 +215,7 @@ export function createRunnerTransport(
      * DeviceOfflineError otherwise), never queued and never given a receipt. No employee identity is
      * stamped on it, because the desktop is the owner's one screen, not a per-employee profile.
      */
-    if (action.startsWith("desktop.")) {
+    if (options.connectedOnly || action.startsWith("desktop.")) {
       return channel.dispatch<T>(
         target,
         action,

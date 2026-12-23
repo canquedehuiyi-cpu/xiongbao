@@ -29,7 +29,7 @@ import { saveReturnPoint } from "./draft";
 
 /*
  * 发送区状态行（settings consolidation §5.7.3、§16.2）：输入框上方一行，写这条消息发给谁、它在哪儿执行、相关
- * 能力现在能不能用。执行环境只读，后面跟「去员工设置改」。能力是一排状态点，词照 `modelStatusLine` /
+ * 能力现在能不能用。执行环境只读，后面跟「去员工设置改」（云端部署下主人自己的员工改成去「电脑与设备」）。能力是一排状态点，词照 `modelStatusLine` /
  * `appStatusLine`；点开一个才展开它的数据范围、权限和下一步。
  *
  * 去连接、去申请授权的链接（状态点展开后的下一步），点之前都先记一个返回点（`saveReturnPoint`），输入框卸载时
@@ -45,6 +45,7 @@ import { saveReturnPoint } from "./draft";
  *   动作落在哪台机器，是部署的运行方式定的（`TENANT_RUNTIME=device` 时落在配对的电脑上，项目也只在这时才有），
  *   侧栏按运行时同一个判断（`machinesOf`）给出 `kind` 和电脑名。侧栏还在读、或者读不到时，调用方不画这一段
  *   （见 `ComposerStatusLine`）：设备部署下回落成云端就写错了地方。
+ *   云端部署下，主人自己的员工另外能用他配对的电脑（看窗口、操作桌面、用本机应用），读得到就接着写是哪台。
  * - 按地址接入的员工：和建员工对话框同一个说法，「连接的电脑」。
  *
  * 读得到电脑名就写上，电脑不在线也写明。
@@ -53,7 +54,7 @@ export function executionPlaceOf(
   agent: Pick<AgentProfile, "builtIn" | "external">,
   environment?: Pick<
     SidebarEnvironment,
-    "kind" | "deviceName" | "online"
+    "kind" | "deviceName" | "online" | "ownComputer"
   > | null,
 ): string {
   const paired = () => {
@@ -68,7 +69,10 @@ export function executionPlaceOf(
       ? "员工云端工作区"
       : paired();
   if (!agent.builtIn) return "连接的电脑";
-  return environment?.kind === "device" ? paired() : "员工云端工作区";
+  if (environment?.kind === "device") return paired();
+  const own = environment?.ownComputer;
+  if (!own) return "员工云端工作区";
+  return `员工云端工作区，可用你的电脑：${own.name}${own.online ? "" : "（不在线）"}`;
 }
 
 /** 一个状态点：模型，或者一个应用。 */
@@ -155,6 +159,14 @@ export function ComposerStatusLine({
   const placeUnknown =
     sidebar.isLoading ||
     (!agent.external && agent.builtIn && sidebar.isError && !sidebar.data);
+  /*
+   * 云端部署下主人自己的员工：能不能碰他的电脑，看的是他有没有配对电脑，员工设置里没有这一项，所以链接换成去
+   * 「电脑与设备」。其余情况（设备部署、外部员工、别人的员工）没有这个字段，照旧。
+   */
+  const ownComputer =
+    agent.builtIn && !agent.external && environment?.kind === "cloud"
+      ? environment.ownComputer
+      : undefined;
   const apps = useQuery(botAppsQueryOptions(agent.id));
   const status = useAppStatus([agent]);
   const [open, setOpen] = useState<string | null>(null);
@@ -247,7 +259,14 @@ export function ComposerStatusLine({
             {executionPlaceOf(agent, environment)}
           </span>
         )}
-        {agent.canManage ? (
+        {ownComputer !== undefined ? (
+          <Link
+            className="underline underline-offset-2 hover:text-foreground"
+            to="/settings/devices"
+          >
+            {ownComputer ? "管理电脑" : "连接你的电脑"}
+          </Link>
+        ) : agent.canManage ? (
           <Link
             className="underline underline-offset-2 hover:text-foreground"
             params={{ agentId: agent.id }}

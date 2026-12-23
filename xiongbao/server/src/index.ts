@@ -6,6 +6,7 @@ import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { hardModelOf } from "../../shared/hard-model";
 import { lightModelOf } from "../../shared/light-model";
+import { isOwnersMachineTool } from "../../shared/local-tools";
 import { workOwner } from "../../shared/work-owner";
 import { createActivityStore } from "./activity/activity";
 import {
@@ -252,7 +253,7 @@ import {
   computerKeyText,
   createComputerSeatResolver,
 } from "./computer/computer-key";
-import { createComputerGateway, localAppsAllowed } from "./computer/gateway";
+import { createComputerGateway } from "./computer/gateway";
 import {
   type GitComputer,
   gitTools,
@@ -392,7 +393,12 @@ import {
 } from "./devices/queued-results";
 import { createDeviceRoutes, createRunnerRoutes } from "./devices/routes";
 import { createDeviceScreens } from "./devices/screen";
-import { computerProviderFor, createDeviceSelector } from "./devices/selection";
+import {
+  computerProviderFor,
+  createDeviceSelector,
+  createLocalToolsRule,
+  createPersonDeviceSelector,
+} from "./devices/selection";
 import { createDeviceStore } from "./devices/store";
 import { createDeviceTakeovers } from "./devices/takeover";
 import { currentEdition, editionHasMemory, setEdition } from "./edition";
@@ -1551,8 +1557,8 @@ await startupLifecycle.run(async (startup) => {
       getThreadMessages: (input) =>
         routineIntelligence.getThreadMessages(input),
     },
-    approvalComputerTools: (ownerUserId, agentId, initiator) =>
-      approvalComputerTools(ownerUserId, agentId, initiator),
+    approvalComputerTools: (ownerUserId, agentId, initiator, toolName) =>
+      approvalComputerTools(ownerUserId, agentId, initiator, toolName),
     review: (prompt, signal) => reviewActions(prompt, signal),
     questions: approvalQuestions,
     /*
@@ -1623,14 +1629,17 @@ await startupLifecycle.run(async (startup) => {
    * container — a person who said "run on my machine" and got a browser on somebody else's server is not
    * a degraded mode but a wrong answer.
    */
-  const deviceSelector = createDeviceSelector({
+  const deviceSelection = {
     // The Bot's OWNER (G01-E): a team Bot is stamped `team`, which has no machines, so the stamp is
     // not the answer for it; its profile's owner is. Read as a narrow identity lookup in bot-owner.ts.
-    ownerOf: (botId) => ownerTenantOfBot(database, botId),
+    ownerOf: (botId: string) => ownerTenantOfBot(database, botId),
     // In the owner's own frame (device store), whoever's turn asked.
-    devicesOf: (tenantId) => deviceStore.list(tenantId),
-    isReachable: (target) => deviceChannel.isReachable(target),
-  });
+    devicesOf: (tenantId: string) => deviceStore.list(tenantId),
+    isReachable: (target: DispatchTarget) => deviceChannel.isReachable(target),
+  };
+  const deviceSelector = createDeviceSelector(deviceSelection);
+  // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
+  const personDevices = createPersonDeviceSelector(deviceSelection);
   async function deviceForBot(botId: string): Promise<DispatchTarget> {
     return await deviceSelector.forBot(botId);
   }
@@ -1706,18 +1715,21 @@ await startupLifecycle.run(async (startup) => {
     config.tenantRuntime === "device"
       ? ("device" as const)
       : ("workspace" as const);
-  /**
-   * Whether a coworker gets the local-app tools (device MCP bridge §4.1): device mode, and a run that
-   * is the Bot owner's own, since the apps are on the owner's paired machine. A teammate using a
-   * shared Bot, an admin, or a catalogue Bot (no owner) gets none; the gateway refuses them too.
-   */
-  const usesDeviceApps = async (agentId: string, actorId: string) =>
-    computerMachine === "device" &&
-    localAppsAllowed({
-      machine: computerMachine,
-      owner: await ownerTenantOfBot(database, agentId).catch(() => null),
-      actorId,
-    });
+  /** Whether a coworker gets the local-app and desktop tools: the owner's own runs alone. */
+  const usesDeviceApps = createLocalToolsRule({
+    onDevice: computerMachine === "device",
+    ownerOf: deviceSelection.ownerOf,
+    devicesOf: deviceSelection.devicesOf,
+    onReadFailure: (agentId, error) =>
+      console.error(
+        JSON.stringify({
+          type: "local-tools-unread",
+          agentId,
+          error: error instanceof Error ? error.message : String(error),
+          timestamp: new Date().toISOString(),
+        }),
+      ),
+  });
   /**
    * Whose computer a Bot runs on: the person it acts for, unless the Bot is isolated and its owner
    * still holds the switch (`runsIsolated`, agents/isolation.ts). A provider that cannot make a
@@ -1754,25 +1766,25 @@ await startupLifecycle.run(async (startup) => {
               )
             ).map((row) => [row.id, { name: row.name, email: row.email }]),
           ),
-        // Device mode carries the action to the tenant's own machine; cloud mode is untouched.
+        // Only `{ref, name}` per app, as the machine's heartbeat reported them (MCP bridge §3.4).
+        deviceApps: async (machine) =>
+          (await deviceStore.list(machine.tenantId)).find(
+            (device) => device.deviceId === machine.deviceId,
+          )?.apps ?? [],
+        // --- app discovery (sub-project 3) ---
+        deviceReachable: (machine) => deviceChannel.isReachable(machine),
+        rememberDeviceApp: (machine, app) =>
+          deviceStore.rememberApp(machine.tenantId, machine.deviceId, app),
+        // --- end app discovery ---
+        /*
+         * Device mode carries every action to the tenant's own machine. Cloud mode keeps the browser,
+         * the files and the shell on this deployment's computer, and reaches the owner's paired
+         * machine for its desktop and local apps alone.
+         */
         ...(config.tenantRuntime === "device"
           ? {
               transport: createRunnerTransport(deviceChannel),
               resolveDevice: deviceForBot,
-              // Only `{ref, name}` per app, as the machine's heartbeat reported them (MCP bridge §3.4).
-              deviceApps: async (machine) =>
-                (await deviceStore.list(machine.tenantId)).find(
-                  (device) => device.deviceId === machine.deviceId,
-                )?.apps ?? [],
-              // --- app discovery (sub-project 3) ---
-              deviceReachable: (machine) => deviceChannel.isReachable(machine),
-              rememberDeviceApp: (machine, app) =>
-                deviceStore.rememberApp(
-                  machine.tenantId,
-                  machine.deviceId,
-                  app,
-                ),
-              // --- end app discovery ---
               deviceTakeovers,
               // RES2: the frame's root is the coworker's current project, never the model's.
               projects: {
@@ -1786,7 +1798,14 @@ await startupLifecycle.run(async (startup) => {
                   ),
               },
             }
-          : {}),
+          : {
+              ownersMachine: {
+                resolve: personDevices.forBot,
+                transport: createRunnerTransport(deviceChannel, {
+                  connectedOnly: true,
+                }),
+              },
+            }),
         /*
          * Story F1, stage 2: a 分身's read-only folders on its person's own machines. Always the
          * runner's transport, even when coworkers otherwise use this deployment's container, because
@@ -4691,6 +4710,8 @@ await startupLifecycle.run(async (startup) => {
     ownerUserId: string,
     agentId: string,
     initiator: AuditInitiator,
+    /** The one tool these are read for, when it is one: an approved action, or the web chat's call. */
+    toolName?: string,
   ) => {
     const actor = await actorFor(ownerUserId);
     const profile = await agentProfileStore.get(actor, agentId);
@@ -4705,7 +4726,14 @@ await startupLifecycle.run(async (startup) => {
           auditStore: bootAuditStore,
           ...(signInService ? { signIn: signInService } : {}),
           machine: computerMachine,
-          apps: await usesDeviceApps(agentId, actor.id),
+          // Read for one of these very tools, a failed read is an error and not "no such tool".
+          apps: await usesDeviceApps(
+            agentId,
+            actor.id,
+            toolName !== undefined && isOwnersMachineTool(toolName)
+              ? "throw"
+              : "none",
+          ),
         })
       : [];
   };
@@ -7148,9 +7176,11 @@ await startupLifecycle.run(async (startup) => {
         await localThreadRunner.hydrate();
         return localThreadRunner.getThreadMessages(threadId);
       },
-      ...(config.tenantRuntime === "device"
+      // Read only: which of its owner's machines each Bot uses, without making a pick (`peek`). In
+      // cloud mode that is the one its desktop and local apps are on, and nothing is said without a
+      // computer gateway: no coworker holds a computer tool then, the owner's machine included.
+      ...(computerGateway
         ? {
-            // Read only: where each Bot's actions would go, without making a pick (`peek`).
             machinesOf: async (agentIds: readonly string[]) => {
               const owners = await ownerTenantsOfBots(database, [...agentIds]);
               const machinesByOwner = new Map<
@@ -7167,11 +7197,11 @@ await startupLifecycle.run(async (startup) => {
               for (const agentId of agentIds) {
                 const owner = owners.get(agentId);
                 if (!owner) continue;
-                const target = deviceSelector.peek(
-                  agentId,
-                  owner,
-                  machinesByOwner.get(owner) ?? [],
-                );
+                const machines = machinesByOwner.get(owner) ?? [];
+                const target =
+                  computerMachine === "device"
+                    ? deviceSelector.peek(agentId, owner, machines)
+                    : personDevices.among(owner, machines);
                 if (target) result.set(agentId, target);
               }
               return result;

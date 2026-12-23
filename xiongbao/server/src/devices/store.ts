@@ -36,6 +36,8 @@ export type DeviceRecord = {
   platform: string | null;
   lastSeenAt: Date | null;
   online: boolean;
+  /** When this machine was last paired: what orders a person's machines (`devices/selection.ts`). */
+  pairedAt: Date;
   /** Who minted the pair code that admitted this machine; null for a machine paired before this was recorded. */
   pairedByUserId: string | null;
   /** The read-only folders the machine offers (story F1, stage 2): a reference and a name, no path. */
@@ -309,13 +311,14 @@ const record = (row: {
   roots?: DeviceRoot[] | null;
   apps?: DeviceApp[] | null;
   trustedAppRefs?: string[] | null;
-  createdAt?: Date;
+  createdAt: Date;
 }): DeviceRecord => ({
   id: row.id,
   deviceId: row.deviceId,
   name: row.name,
   platform: row.platform,
   lastSeenAt: row.lastSeenAt,
+  pairedAt: row.createdAt,
   pairedByUserId: row.pairedByUserId ?? null,
   roots: reportedRoots(row.roots) ?? [],
   apps: withTrust(
@@ -463,6 +466,8 @@ export function createDeviceStore(
                 pairedByUserId: code.mintedByUserId,
                 tokenHash: hashDeviceToken(token),
                 lastSeenAt: new Date(),
+                // When it was paired: pairing a machine again is how its owner says "this one".
+                createdAt: new Date(),
                 updatedAt: new Date(),
               },
             })

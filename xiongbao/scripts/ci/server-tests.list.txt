@@ -626,6 +626,7 @@ tests/owner-grants-hardening.integration.test.ts
 tests/owner-grants-legacy.integration.test.ts
 tests/page-frame-retention.integration.test.ts
 tests/paging.test.ts
+tests/paired-computer-guidance.test.ts
 tests/parallel-tool-calls.test.ts
 tests/parallel-tool-results.test.ts
 tests/passwords-sign-in.test.ts

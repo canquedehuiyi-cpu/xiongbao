@@ -109,7 +109,8 @@ export type SidebarDeps = {
     agentIds: readonly string[],
   ) => Promise<Map<string, string | null>>;
   /**
-   * 设备模式下内置员工的动作会落在哪台电脑，只读（`deviceSelector.peek`，不留下选择）；云端模式不给。
+   * 内置员工主人的哪台电脑归这位员工用，只读（`deviceSelector.peek`，不留下选择）：设备模式下它的动作都落在
+   * 那里，云端模式下只有桌面和本机应用在那里。
    */
   machinesOf?: (
     agentIds: readonly string[],
@@ -557,8 +558,28 @@ export function createConversationSidebar(
     return row ?? null;
   }
 
+  /**
+   * 云端模式下员工另外能用的那台电脑，见 {@link SidebarEnvironment.ownComputer}。只对主人本人说：电脑是他的，
+   * 别人用这位员工时也用不了（`localAppsAllowed`）。
+   */
+  async function ownComputerOf(
+    viewer: AgentActor,
+    employee: Employee,
+  ): Promise<Pick<SidebarEnvironment, "ownComputer">> {
+    if (!deps.machinesOf || employee.owner !== viewer.id) return {};
+    const machines = await deps.machinesOf([employee.id]).catch(() => null);
+    if (!machines) return {};
+    const target = machines.get(employee.id);
+    if (!target) return { ownComputer: null };
+    const on = (await devices([target])).get(
+      deviceKey(target.tenantId, target.deviceId),
+    );
+    return { ownComputer: on ? { name: on.name, online: on.online } : null };
+  }
+
   /** 单聊的环境：一位员工在哪、项目或工作文件夹、模型。 */
   async function environmentFor(
+    viewer: AgentActor,
     employee: Employee | undefined,
     place: Place | undefined,
   ): Promise<SidebarEnvironment> {
@@ -586,7 +607,12 @@ export function createConversationSidebar(
     const label = await modelLabel(employee);
     const model = label ? { label } : null;
     if (deps.runtime !== "device")
-      return { kind: "cloud", project: null, model };
+      return {
+        kind: "cloud",
+        ...(await ownComputerOf(viewer, employee)),
+        project: null,
+        model,
+      };
     return {
       kind: "device",
       ...(on ? { deviceName: on.name, online: on.online } : {}),
@@ -1135,6 +1161,7 @@ export function createConversationSidebar(
     const refs = threadId ? [threadId, chat.channelId] : [chat.channelId];
     return {
       environment: await environmentFor(
+        viewer,
         people.get(agentId),
         places.get(agentId),
       ),

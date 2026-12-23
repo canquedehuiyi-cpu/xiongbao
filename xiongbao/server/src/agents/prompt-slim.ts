@@ -228,7 +228,7 @@ export const TOOL_BRIEFS: Readonly<
 > = {
   ask_person: {
     description:
-      "Ask only when you cannot go on without the person: a wrong guess would be hard to undo, the readings lead to materially different work, or only they know the answer. Otherwise decide, say what you assumed, and go on. State what you need and why, then stop and wait.",
+      "Ask only when you cannot go on without the person: a wrong guess would be hard to undo, the readings lead to materially different work, or only they know the answer. Otherwise decide, say what you assumed, go on. State what you need and why, then stop and wait.",
   },
   deliver_task: {
     description:

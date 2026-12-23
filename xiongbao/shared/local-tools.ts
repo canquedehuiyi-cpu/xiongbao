@@ -22,6 +22,10 @@ export const LOCAL_TOOL_NAMES = [
 
 export type LocalToolName = (typeof LOCAL_TOOL_NAMES)[number];
 
+/** A tool on the owner's own paired computer: the five above, and the desktop's waits and writes. */
+export const isOwnersMachineTool = (name: string): boolean =>
+  /^computer_(apps$|app_|desktop_)/.test(name);
+
 /** The reference of a discovered app, as the runner mints it (`server/src/computer/app-discovery.ts`). */
 export const CANDIDATE_REF: RegExp = /^cand_[0-9a-z]{1,10}_[A-Za-z0-9_-]{22}$/;
 

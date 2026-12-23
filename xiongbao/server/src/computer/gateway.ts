@@ -35,6 +35,7 @@ import {
   snapshotForStorage,
 } from "@xiongbao/shared/desktop-control";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { isOwnersMachineTool } from "../../../shared/local-tools";
 import { DEVICE_CHECK_READ_MAX_BYTES } from "../../../shared/runner-actions";
 import type { TurnArtifact } from "../../../shared/turn-artifacts";
 import { HEADER } from "../../../shared/wire-headers";
@@ -176,6 +177,7 @@ import type {
   ComputerTarget,
   ComputerUpdate,
 } from "./provider";
+import { createSplitTransport } from "./runner-transport";
 import type {
   ActionResult,
   ClickInput,
@@ -304,12 +306,26 @@ export type ComputerGatewayOptions = {
   resolveDevice?: (
     botId: string,
   ) => Promise<{ tenantId: string; deviceId: string } | null>;
+  /**
+   * The Bot owner's own paired machine, in a deployment whose coworkers otherwise act on its own
+   * computer (`TENANT_RUNTIME=cloud`). For the owner's desktop and local apps and nothing else: the
+   * browser, the files and the shell stay on the deployment's computer, so `resolveDevice` stays
+   * absent and everything that asks it keeps its cloud answer. Not given with `resolveDevice`, which
+   * already names the machine for every action, these included.
+   */
+  ownersMachine?: {
+    resolve: (
+      botId: string,
+    ) => Promise<{ tenantId: string; deviceId: string } | null>;
+    /** The runner's, whatever carries this deployment's own computer. */
+    transport: ComputerTransport;
+  };
   /** 一次记快照最多占多久（毫秒）；超出的记为失败。默认 {@link TURN_MARK_FLUSH_MS}，测试里调小。 */
   turnMarkFlushMs?: number;
   /**
    * The local apps a machine reported on its heartbeat, `{ref, name}` and nothing else (device MCP
-   * bridge §3.4). Asked for the machine `resolveDevice` answered; absent means no Bot here can use a
-   * local app, and both app tools refuse.
+   * bridge §3.4). Asked for the machine `resolveDevice` (or `ownersMachine`) answered; absent means no
+   * Bot here can use a local app, and both app tools refuse.
    */
   deviceApps?: (machine: {
     tenantId: string;
@@ -727,9 +743,10 @@ export interface ComputerGateway {
    */
   localToolsAllowed(botId: string, actor: ActionActor): Promise<boolean>;
   /**
-   * Where this deployment's computer tools act: `device` when commands land on a person's paired
-   * machine (the same condition as `TENANT_RUNTIME=device`, which is when `resolveDevice` is wired),
-   * else `workspace`. For what a surface tells the model; it decides nothing.
+   * Where this deployment's browser, file and shell tools act: `device` when commands land on a
+   * person's paired machine (the same condition as `TENANT_RUNTIME=device`, which is when
+   * `resolveDevice` is wired), else `workspace`, whether or not the owner's machine is there for the
+   * desktop. For what a surface tells the model; it decides nothing.
    */
   machine(): "workspace" | "device";
   control(seat: ComputerSeat, requestId?: string): Promise<ControlState>;
@@ -950,7 +967,7 @@ export function createComputerGateway(
    * No token of its own: every HTTP call names its computer's (`at`), because a computer made for one
    * person holds a token of its own and must never be sent the deployment's.
    */
-  const transport =
+  const ownTransport =
     options.transport ??
     createComputerTransport({
       ...(options.allowPrivateHosts !== undefined
@@ -958,6 +975,12 @@ export function createComputerGateway(
         : {}),
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     });
+  const transport = options.ownersMachine
+    ? createSplitTransport(ownTransport, options.ownersMachine.transport)
+    : ownTransport;
+  /** Where a Bot's local apps and desktop are: its owner's paired machine, in either kind of deployment. */
+  const resolveOwnersMachine =
+    options.resolveDevice ?? options.ownersMachine?.resolve;
   /**
    * Where the snapshot a ref is resolved against lives.
    *
@@ -1808,6 +1831,19 @@ export function createComputerGateway(
         if (refused) throw new ApprovalRefusedError(refused);
         app = { ...app, ...(await subject.resolveApp()) };
       }
+      /*
+       * In cloud mode the owner's machine is chosen as it is needed (`createPersonDeviceSelector`), so
+       * it can be another one by the time a card is answered. Which one is then part of the action: an
+       * approval given for one computer is not carried out on another. A standing answer (this
+       * conversation, always) is about the tool and its app on the person's computers, as in device
+       * mode, whose targets stay as they always were.
+       */
+      const onMachine =
+        !options.resolveDevice &&
+        subject.device &&
+        isOwnersMachineTool(toolName)
+          ? { machine: subject.device.deviceId }
+          : {};
       asked = {
         actorId: actor.id,
         botId: seat.botId,
@@ -1872,6 +1908,7 @@ export function createComputerGateway(
         // --- desktop control (sub-project 2): the window's title and process, never its contents ---
         target: subject.desktop
           ? {
+              ...onMachine,
               window: {
                 title: subject.desktop.title,
                 process: subject.desktop.process,
@@ -1885,6 +1922,7 @@ export function createComputerGateway(
                * action (opening a session, asked on its own) and is not carried out. Never the text.
                */
               {
+                ...onMachine,
                 ...(desktopWrite ? { session: desktopWrite.session } : {}),
                 window: {
                   windowId: subject.desktopWrite.row.windowId,
@@ -1909,8 +1947,9 @@ export function createComputerGateway(
               }
             : // --- end desktop control ---
               app
-              ? { app: app.name, tool: app.tool }
+              ? { ...onMachine, app: app.name, tool: app.tool }
               : {
+                  ...onMachine,
                   pageUrl,
                   ...(element ? { element, snapshotId } : {}),
                   ...(filePath ? { filePath } : {}),
@@ -1964,6 +2003,7 @@ export function createComputerGateway(
               scope: subject.enable.name,
               display: { description: subject.enable.source },
               target: {
+                ...onMachine,
                 candidate: subject.enable.candidate,
                 name: subject.enable.name,
               },
@@ -2412,10 +2452,10 @@ export function createComputerGateway(
    * apps on it. The tools are not offered to anyone else either; this is the second lock.
    */
   async function appsOf(botId: string, actor: ActionActor) {
-    if (!options.resolveDevice || !options.deviceApps) {
+    if (!resolveOwnersMachine || !options.deviceApps) {
       throw new ComputerUnavailableError(NO_LOCAL_APPS);
     }
-    const machine = await options.resolveDevice(botId);
+    const machine = await resolveOwnersMachine(botId);
     if (!machine) throw new ComputerUnavailableError(NO_LOCAL_APPS);
     if (machine.tenantId !== actor.id)
       throw new ActionRefusedError(OWNER_ONLY, APP_UNAVAILABLE_RULE);
@@ -2694,7 +2734,7 @@ export function createComputerGateway(
     read,
     // --- desktop control (sub-project 2) ---
     ...createDesktopMethods({
-      resolveDevice: options.resolveDevice,
+      resolveDevice: resolveOwnersMachine,
       approvalRefusal: options.approvalRefusal,
       hasApprovalGate: options.approvalGate !== undefined,
       govern: desktopGovern,
@@ -2705,7 +2745,7 @@ export function createComputerGateway(
     }),
     ...createDesktopWriteMethods({
       gate: createDesktopWriteGate({
-        resolveDevice: options.resolveDevice,
+        resolveDevice: resolveOwnersMachine,
         approvalRefusal: options.approvalRefusal,
         govern: desktopWriteGovern,
         post: desktopPost,
@@ -2731,14 +2771,14 @@ export function createComputerGateway(
     // --- end desktop control ---
 
     /*
-     * `appsOf`'s own preconditions, as a yes or no: device mode (a machine to resolve and its apps to
-     * read), and the machine this Bot resolves to is the asker's own. Anything that fails, a Bot with
+     * `appsOf`'s own preconditions, as a yes or no: an owner's machine to resolve and its apps to
+     * read, and the machine this Bot resolves to is the asker's own. Anything that fails, a Bot with
      * no paired machine included, is no.
      */
     async localToolsAllowed(botId: string, actor: ActionActor) {
-      if (!options.resolveDevice || !options.deviceApps) return false;
+      if (!resolveOwnersMachine || !options.deviceApps) return false;
       try {
-        const machine = await options.resolveDevice(botId);
+        const machine = await resolveOwnersMachine(botId);
         return !!machine && machine.tenantId === actor.id;
       } catch {
         return false;
@@ -4299,20 +4339,20 @@ export function createComputerGateway(
 }
 
 /**
- * Whether a run may use a Bot's local apps (device MCP bridge §4.1): on a device, and only when the
- * run is the Bot owner's own, since the apps are on the owner's computer and hold the owner's keys.
- * A teammate using a shared Bot, an admin, or a catalogue Bot (no owner) gets neither app tool, as a
- * 分身's local folders are the person's own (`folderFor` in avatar-sources.ts).
+ * Whether a run may use a Bot's local apps and desktop (device MCP bridge §4.1): only where the owner
+ * has a machine of their own to use them on, and only when the run is the Bot owner's own, since the
+ * apps are on the owner's computer and hold the owner's keys. A teammate using a shared Bot, an admin,
+ * or a catalogue Bot (no owner) gets none of these tools, as a 分身's local folders are the person's
+ * own (`folderFor` in avatar-sources.ts).
  */
 export function localAppsAllowed(input: {
-  machine: "device" | "workspace";
+  /** The owner's machine is there to use: the deployment acts on it, or the owner has paired one. */
+  ownersMachine: boolean;
   owner: string | null;
   actorId: string;
 }): boolean {
   return (
-    input.machine === "device" &&
-    input.owner !== null &&
-    input.owner === input.actorId
+    input.ownersMachine && input.owner !== null && input.owner === input.actorId
   );
 }
 
@@ -4320,7 +4360,7 @@ export function localAppsAllowed(input: {
 const OWNER_ONLY =
   "本机应用在员工主人自己的电脑上，只有员工的主人本人才能让员工使用。";
 
-/** Why a Bot has no local apps to use: not device mode, or no owner's machine to use them on. */
+/** Why a Bot has no local apps to use: no owner's machine to use them on. */
 const NO_LOCAL_APPS =
   "本机应用只能在员工主人自己配对的电脑上使用，这个员工现在用不了。";
 /** The device's tool lists are trusted for this long (device MCP bridge §3.4). */

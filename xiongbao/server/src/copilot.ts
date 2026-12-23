@@ -119,6 +119,7 @@ import {
 import { isUnattended, runModeOf } from "./agents/run-mode";
 import {
   omitsAnswerFormat,
+  pairedComputerGuidance,
   SLIM_NO_HANDOFF,
   SLIM_UNTRUSTED,
   slimAskingGuidance,
@@ -1366,6 +1367,11 @@ export function builtInAgentConfiguration(
             }),
           )
         : []),
+      // 主人自己配对的电脑：桌面在那里，不在员工的浏览器里。只给持有桌面工具的运行。
+      ...promptSection(
+        "paired_computer",
+        pairedComputerGuidance(heldToolNames),
+      ),
       /*
        * 生成图片、视频，和在电脑上生成文档（期五 C）：出图、出视频的工具在手上才说怎么用，这一轮能用电脑
        * 才说怎么生成和校验 Word、Excel、PPT、PDF、怎么用 markitdown 读文件。两样都没有就没有这一段。

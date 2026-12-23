@@ -80,6 +80,8 @@ function harness(
   options: {
     actor?: AuthenticatedActor;
     device?: boolean;
+    /** A cloud deployment whose owner has paired a machine: only the desktop and local apps are on it. */
+    cloud?: boolean;
     /** Whether the owner trusts Notes' read-only claims (on unless a test says otherwise). */
     trusted?: boolean;
   } = {},
@@ -158,11 +160,13 @@ function harness(
     provider: createDeviceComputerProvider(),
     auditStore: { insert: async (row) => void rows.push(row) },
     policy: () => ({ mode: "enforce", deny: [], allow: ["true"] }),
-    transport,
+    ...(options.cloud
+      ? { ownersMachine: { resolve: async () => MACHINE, transport } }
+      : { transport }),
     ...(options.device === false
       ? {}
       : {
-          resolveDevice: async () => MACHINE,
+          ...(options.cloud ? {} : { resolveDevice: async () => MACHINE }),
           deviceApps: async () => [
             {
               ref: "app-notes",
@@ -418,6 +422,31 @@ describe("whether the browser offers the five tools", () => {
       allowed: false,
       machine: "device",
     });
+  });
+
+  test("yes in a cloud deployment once the owner has paired a machine, and the shell is still the cloud's", async () => {
+    const h = harness({ cloud: true });
+    const response = await h.routes.request(
+      "http://xiongbao.test/bot-1/local-tools",
+    );
+    expect(await response.json()).toEqual({
+      allowed: true,
+      machine: "workspace",
+    });
+    const windows = await h.send("/desktop/windows", {});
+    expect(windows.status).toBe(200);
+    expect(h.paths()).toEqual(["/desktop/windows"]);
+
+    const other = harness({ cloud: true, actor: teammate });
+    const refused = await other.routes.request(
+      "http://xiongbao.test/bot-1/local-tools",
+    );
+    expect(await refused.json()).toEqual({
+      allowed: false,
+      machine: "workspace",
+    });
+    expect((await other.send("/desktop/windows", {})).status).toBe(403);
+    expect(other.posts).toEqual([]);
   });
 
   test("no where the deployment has no paired machines at all", async () => {

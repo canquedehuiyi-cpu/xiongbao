@@ -180,6 +180,8 @@ async function pairedDevice(
     platform?: "darwin" | "linux";
     /** More of the fake CLI's script, by command (the clipboard's answers, say). */
     commands?: Record<string, unknown>;
+    /** A cloud deployment: the paired machine is only for the desktop (`ownersMachine`). */
+    cloud?: boolean;
   } = {},
 ) {
   const platform = options.platform ?? "darwin";
@@ -299,13 +301,22 @@ async function pairedDevice(
       stop: async () => ({ wasRunning: false }),
       reset: async () => ({ cleared: false }),
     },
-    transport: createRunnerTransport(channel),
-    resolveDevice: (bot) => selector.forBot(bot),
+    ...(options.cloud
+      ? {
+          ownersMachine: {
+            resolve: (bot: string) => selector.forBot(bot),
+            transport: createRunnerTransport(channel),
+          },
+        }
+      : {
+          transport: createRunnerTransport(channel),
+          resolveDevice: (bot: string) => selector.forBot(bot),
+          deviceTakeovers: createDeviceTakeovers(),
+        }),
     auditStore,
     policy: () => ({ mode: "enforce", allow: ["true"], deny: [] }),
     approvalGate: service.gate,
     approvalRefusal: service.refusal,
-    deviceTakeovers: createDeviceTakeovers(),
   });
   const server = Bun.serve<RunnerSocketData>({
     port: 0,
@@ -386,9 +397,9 @@ async function pairedDevice(
       seat: personSeat(who.id, bot),
       actor: who,
       auditStore,
-      machine: "device",
+      machine: options.cloud ? "workspace" : "device",
       apps: localAppsAllowed({
-        machine: "device",
+        ownersMachine: true,
         owner: bot === botId ? tenant : null,
         actorId: who.id,
       }),
@@ -807,6 +818,28 @@ test("first click asks for a session; approve → session_start then click; the 
   expect(device.sent("desktop.session_start")).toHaveLength(1);
   expect(device.sent("desktop.click")).toHaveLength(2);
   expect(device.adWrites()).toHaveLength(2);
+}, 30_000);
+
+test("in a cloud deployment a click on the owner's machine asks first, then is carried out there once", async () => {
+  const device = await pairedDevice({ cloud: true });
+  const read = await device.read();
+  const args = { ref: read.ref("Single line") };
+  const toolCallId = randomUUID();
+  const held = await device
+    .call("computer_desktop_click", args, toolCallId)
+    .catch((error: unknown) => error);
+  expect(held).toBeInstanceOf(HeadlessToolSuspension);
+  expect((await device.requests())[0]?.action.policy).toMatchObject({
+    behaviour: "ask",
+    source: "desktop_session",
+  });
+  expect(device.adWrites()).toEqual([]);
+
+  await device.decide(toolCallId, "allow_once");
+  expect(
+    await device.call("computer_desktop_click", args, toolCallId),
+  ).toMatchObject({ ok: true, window: { title: read.window.title } });
+  expect(device.adWrites()).toHaveLength(1);
 }, 30_000);
 
 test("clicking 发送 in the session asks again, once only; reject → nothing reaches the fake binary", async () => {

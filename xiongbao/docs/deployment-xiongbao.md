@@ -20,7 +20,8 @@ Windows 命令块由人工验收。GHCR 包设为公开之前，未登录的拉�
 
 本机模板开启单用户体验，只绑定 loopback。对外部署改用登录配置（第 3 节），
 在反向代理后提供 HTTPS。员工执行位置 `TENANT_RUNTIME=device` 需要配对并在线的设备；
-云端浏览器模式为 `cloud`，共享浏览器不是每员工独立沙箱。
+云端浏览器模式为 `cloud`，共享浏览器不是每员工独立沙箱。`cloud` 下员工的主人配对了自己的电脑后，
+他自己的员工也能看、能操作那台电脑的桌面和用上面的本机应用，浏览器、文件和命令仍在云端。
 
 ## 2. Compose 形态
 
@@ -29,7 +30,7 @@ Release 附件 `container-images.json`，生成密钥，并把 `XIONGBAO_IMAGE` 
 需要 curl、OpenSSL 和 jq。不设置 `XIONGBAO_IMAGE` 时，Compose 使用只在源码构建后才存在的本机镜像，`up` 会失败。
 
 ```bash
-XIONGBAO_TAG=v0.2.25
+XIONGBAO_TAG=v0.2.26
 raw="https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbao/${XIONGBAO_TAG}/xiongbao/docker"
 mkdir -p docker
 curl --fail --silent --show-error --location -o docker/compose.delivery.yml "$raw/compose.delivery.yml"
@@ -675,7 +676,7 @@ COMMIT;
 部署和升级使用 digest，而不是可移动的标签；部署前可校验镜像由本仓库的发布流程构建。
 
 ```bash
-XIONGBAO_TAG=v0.2.25
+XIONGBAO_TAG=v0.2.26
 gh release download "$XIONGBAO_TAG" -R canquedehuiyi-cpu/xiongbao --pattern container-images.json
 XIONGBAO_IMAGE="$(jq -er '(.ghcr // .images.xiongbao).reference' container-images.json)"
 gh attestation verify "oci://$XIONGBAO_IMAGE" -R canquedehuiyi-cpu/xiongbao

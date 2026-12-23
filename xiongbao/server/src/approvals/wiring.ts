@@ -95,6 +95,8 @@ export function createServerApprovalService(deps: {
     ownerUserId: string,
     agentId: string,
     initiator: AuditInitiator,
+    /** The one tool these are read for. */
+    toolName: string,
   ) => Promise<HeadlessTool[]>;
   review: ReviewModel;
   /** The question store, built by the caller; absent, one is made here without a board. */
@@ -202,6 +204,7 @@ export function createServerApprovalService(deps: {
         ownerUserId,
         botId,
         PERSON_INITIATOR,
+        snapshot.toolName,
       );
       const tool = tools.find(
         (tool) => tool.definition.name === snapshot.toolName,
