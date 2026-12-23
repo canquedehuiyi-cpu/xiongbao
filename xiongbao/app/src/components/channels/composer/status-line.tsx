@@ -264,7 +264,7 @@ export function ComposerStatusLine({
             className="underline underline-offset-2 hover:text-foreground"
             to="/settings/devices"
           >
-            {ownComputer ? "管理电脑" : "连接我的电脑"}
+            {ownComputer ? "管理电脑" : "连接你的电脑"}
           </Link>
         ) : agent.canManage ? (
           <Link

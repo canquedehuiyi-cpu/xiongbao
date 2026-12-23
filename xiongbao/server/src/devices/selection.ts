@@ -1,4 +1,5 @@
 import { ComputerUnavailableError } from "../computer/client";
+import { localAppsAllowed } from "../computer/gateway";
 import type { ComputerProvider } from "../computer/provider";
 import type { DispatchTarget } from "./channel";
 
@@ -51,6 +52,11 @@ export type DeviceSelector = {
 
 const DEFAULT_PIN_TTL_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_MAX_PINS = 10_000;
+
+const noTenant = (botId: string) =>
+  `${botId} does not belong to a tenant with machines of its own.`;
+const NO_PAIRED_MACHINE =
+  "This workspace has no paired machine to carry out the work on. Pair one from the Devices page.";
 
 type Pin = { tenantId: string; deviceId: string; at: number };
 
@@ -105,9 +111,7 @@ export function createDeviceSelector(
   const pick = async (botId: string, taskRef: string) => {
     const tenantId = await options.ownerOf(botId);
     if (!tenantId) {
-      throw new ComputerUnavailableError(
-        `${botId} does not belong to a tenant with machines of its own.`,
-      );
+      throw new ComputerUnavailableError(noTenant(botId));
     }
     const key = `${tenantId}/${taskRef}`;
     const devices = await options.devicesOf(tenantId);
@@ -124,9 +128,7 @@ export function createDeviceSelector(
     pins.delete(key);
     const deviceId = choose(tenantId, devices);
     if (!deviceId) {
-      throw new ComputerUnavailableError(
-        "This workspace has no paired machine to carry out the work on. Pair one from the Devices page.",
-      );
+      throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
     }
     pins.set(key, { tenantId, deviceId, at: now() });
     prune();
@@ -164,6 +166,103 @@ export function createDeviceSelector(
       const deviceId = choose(tenantId, devices);
       return deviceId ? { tenantId, deviceId } : null;
     },
+  };
+}
+
+export type PersonDeviceSelector = {
+  /** The machine every coworker of this Bot's owner sees now, remembered as the owner's. */
+  forBot: (botId: string) => Promise<DispatchTarget>;
+  /** What {@link forBot} would answer for a Bot of `tenantId`, WITHOUT remembering it. */
+  peek: (tenantId: string, devices: DeviceCandidate[]) => DispatchTarget | null;
+};
+
+/**
+ * Which of a person's machines their coworkers look at and act on in cloud mode, where a paired
+ * machine is the person's own desktop and local apps and nothing else.
+ *
+ * Not the task selector above, which spreads work over machines and keeps it with one that is away,
+ * because the queue holds it there. "The window on my computer" is the same computer whichever
+ * coworker is asked, and nothing done to a desktop is ever queued. So there is one machine per
+ * PERSON: the one in use is kept while it is connected here or was heard from just now (a short drop
+ * must not move a task to another desk), and once it is gone the next one takes over: a connected
+ * machine first, then one the screen calls online, then the most recently seen.
+ */
+export function createPersonDeviceSelector(
+  options: Pick<DeviceSelectorOptions, "ownerOf" | "devicesOf" | "isReachable">,
+): PersonDeviceSelector {
+  const inUse = new Map<string, string>();
+
+  const choose = (tenantId: string, devices: DeviceCandidate[]) => {
+    const reachable = (device: DeviceCandidate) =>
+      options.isReachable({ tenantId, deviceId: device.deviceId });
+    const kept = devices.find(
+      (device) => device.deviceId === inUse.get(tenantId),
+    );
+    if (kept && (kept.online || reachable(kept))) return kept.deviceId;
+    return (
+      devices.find(reachable) ??
+      devices.find((device) => device.online) ??
+      devices[0]
+    )?.deviceId;
+  };
+
+  return {
+    async forBot(botId) {
+      const tenantId = await options.ownerOf(botId);
+      if (!tenantId) throw new ComputerUnavailableError(noTenant(botId));
+      const deviceId = choose(tenantId, await options.devicesOf(tenantId));
+      if (!deviceId) {
+        inUse.delete(tenantId);
+        throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
+      }
+      inUse.set(tenantId, deviceId);
+      return { tenantId, deviceId };
+    },
+    peek(tenantId, devices) {
+      const deviceId = choose(tenantId, devices);
+      return deviceId ? { tenantId, deviceId } : null;
+    },
+  };
+}
+
+/**
+ * Whether a run gets the local-app and desktop tools (device MCP bridge §4.1): it is the Bot owner's
+ * own, since the apps and the desktop are on the owner's paired machine. A teammate using a shared
+ * Bot, an admin, or a catalogue Bot (no owner) gets none; the gateway refuses them too. A cloud
+ * deployment offers them only once the owner has paired a machine: everything else a coworker does
+ * there needs none, so without one these tools could only ever be refused.
+ *
+ * A read that fails is not "no machine". Carrying out an approved action passes `throw`, so the
+ * approval is tried again instead of being refused for good; a turn goes on without the tools and
+ * the failure is reported.
+ */
+export function createLocalToolsRule(options: {
+  /** Device mode: every coworker already works on its owner's machine. */
+  onDevice: boolean;
+  ownerOf: (botId: string) => Promise<string | null>;
+  devicesOf: (tenantId: string) => Promise<readonly unknown[]>;
+  onReadFailure: (botId: string, error: unknown) => void;
+}) {
+  return async (
+    botId: string,
+    actorId: string,
+    readFailure: "none" | "throw" = "none",
+  ): Promise<boolean> => {
+    try {
+      const owner = await options.ownerOf(botId);
+      return localAppsAllowed({
+        ownersMachine:
+          options.onDevice ||
+          // Asked only of the owner's own run, so a stranger's never reads the owner's machines.
+          (owner === actorId && (await options.devicesOf(owner)).length > 0),
+        owner,
+        actorId,
+      });
+    } catch (error) {
+      if (readFailure === "throw") throw error;
+      options.onReadFailure(botId, error);
+      return false;
+    }
   };
 }
 

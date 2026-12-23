@@ -16,6 +16,8 @@ import type { DeviceQueue, QueuedAction } from "../src/devices/queue";
 import {
   computerProviderFor,
   createDeviceSelector,
+  createLocalToolsRule,
+  createPersonDeviceSelector,
   type DeviceCandidate,
 } from "../src/devices/selection";
 
@@ -283,5 +285,126 @@ describe("a machine that is away", () => {
       (frames[0]?.payload as { command?: string } | undefined)?.command,
     ).toBe("make report");
     expect(await queue.pending(target)).toBe(0);
+  });
+});
+
+describe("cloud mode: one machine per person, whichever coworker is asked", () => {
+  function person(devices: DeviceCandidate[], connected: Set<string>) {
+    return createPersonDeviceSelector({
+      ownerOf: async (botId) => (botId.startsWith("bot-") ? TENANT : null),
+      devicesOf: async (tenantId) => (tenantId === TENANT ? devices : []),
+      isReachable: ({ deviceId }) => connected.has(deviceId),
+    });
+  }
+
+  test("two connected machines: every coworker sees the same one, and the sidebar names it", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: true },
+    ];
+    const selector = person(devices, new Set(["laptop", "desktop"]));
+    expect(selector.peek(TENANT, devices)?.deviceId).toBe("laptop");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+    expect((await selector.forBot("bot-2")).deviceId).toBe("laptop");
+    // The store lists the most recently heard from first, so the order changes with every heartbeat.
+    devices.reverse();
+    expect((await selector.forBot("bot-3")).deviceId).toBe("laptop");
+    expect(selector.peek(TENANT, devices)?.deviceId).toBe("laptop");
+  });
+
+  test("the machine in use goes away: kept through a short drop, then the connected one takes over", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: false },
+    ];
+    const connected = new Set(["laptop"]);
+    const selector = person(devices, connected);
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+
+    // The socket dropped a moment ago: still the laptop, although the desktop is connected.
+    connected.delete("laptop");
+    connected.add("desktop");
+    devices[1] = { deviceId: "desktop", online: true };
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+
+    // Not heard from any more: the desktop, for every coworker, and it stays so once the laptop is back.
+    devices[0] = { deviceId: "laptop", online: false };
+    expect(selector.peek(TENANT, devices)?.deviceId).toBe("desktop");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    devices[0] = { deviceId: "laptop", online: true };
+    connected.add("laptop");
+    expect((await selector.forBot("bot-2")).deviceId).toBe("desktop");
+  });
+
+  test("looking picks nothing, an unpaired machine is dropped, and no machine is a refusal", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: true },
+    ];
+    const connected = new Set(["laptop", "desktop"]);
+    const selector = person(devices, connected);
+    selector.peek(TENANT, devices);
+    connected.delete("laptop");
+    // Had the look remembered the laptop, it would still be kept here: it was heard from just now.
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    devices.pop();
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+    devices.pop();
+    expect(selector.peek(TENANT, devices)).toBeNull();
+    await expect(selector.forBot("bot-1")).rejects.toThrow("no paired machine");
+    await expect(selector.forBot("someone-else")).rejects.toThrow(
+      "does not belong to a tenant",
+    );
+  });
+});
+
+describe("who is given the local-app and desktop tools", () => {
+  const OWNER = "owner-1";
+  function rule(
+    onDevice: boolean,
+    devicesOf: (tenantId: string) => Promise<readonly unknown[]>,
+    failures: string[] = [],
+  ) {
+    return createLocalToolsRule({
+      onDevice,
+      ownerOf: async (botId) => (botId === "shipped" ? null : OWNER),
+      devicesOf,
+      onReadFailure: (botId, error) =>
+        failures.push(`${botId}: ${(error as Error).message}`),
+    });
+  }
+
+  test("cloud mode: the owner's own runs, once a machine is paired; nobody else's machines are read", async () => {
+    const read: string[] = [];
+    const paired = rule(false, async (tenantId) => {
+      read.push(tenantId);
+      return [{}];
+    });
+    expect(await paired("bot-1", "teammate")).toBe(false);
+    expect(await paired("shipped", OWNER)).toBe(false);
+    expect(read).toEqual([]);
+    expect(await paired("bot-1", OWNER)).toBe(true);
+    expect(await rule(false, async () => [])("bot-1", OWNER)).toBe(false);
+  });
+
+  test("device mode asks no machine list", async () => {
+    const onDevice = rule(true, () => Promise.reject(new Error("not asked")));
+    expect(await onDevice("bot-1", OWNER)).toBe(true);
+    expect(await onDevice("bot-1", "teammate")).toBe(false);
+  });
+
+  test("a failed read: a turn goes on without the tools and says why; an approved action is tried again", async () => {
+    const failures: string[] = [];
+    const broken = rule(
+      false,
+      () => Promise.reject(new Error("connection lost")),
+      failures,
+    );
+    expect(await broken("bot-1", OWNER)).toBe(false);
+    expect(failures).toEqual(["bot-1: connection lost"]);
+    await expect(broken("bot-1", OWNER, "throw")).rejects.toThrow(
+      "connection lost",
+    );
+    expect(failures).toHaveLength(1);
   });
 });

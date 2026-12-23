@@ -495,7 +495,7 @@ describe("发送区状态行", () => {
       seededClient({ environment: { ...onCloud, ownComputer: null } }),
     ).view;
     const connect = await unpaired.findByRole("link", {
-      name: "连接我的电脑",
+      name: "连接你的电脑",
     });
     expect(connect.getAttribute("href")).toBe("/settings/devices");
   });
