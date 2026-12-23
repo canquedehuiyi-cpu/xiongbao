@@ -1707,17 +1707,24 @@ await startupLifecycle.run(async (startup) => {
       ? ("device" as const)
       : ("workspace" as const);
   /**
-   * Whether a coworker gets the local-app tools (device MCP bridge §4.1): device mode, and a run that
-   * is the Bot owner's own, since the apps are on the owner's paired machine. A teammate using a
-   * shared Bot, an admin, or a catalogue Bot (no owner) gets none; the gateway refuses them too.
+   * Whether a coworker gets the local-app and desktop tools (device MCP bridge §4.1): a run that is
+   * the Bot owner's own, since the apps and the desktop are on the owner's paired machine. A teammate
+   * using a shared Bot, an admin, or a catalogue Bot (no owner) gets none; the gateway refuses them
+   * too. A cloud deployment offers them only once the owner has paired a machine: everything else a
+   * coworker does there needs none, so without one these tools could only ever be refused.
    */
-  const usesDeviceApps = async (agentId: string, actorId: string) =>
-    computerMachine === "device" &&
-    localAppsAllowed({
-      machine: computerMachine,
-      owner: await ownerTenantOfBot(database, agentId).catch(() => null),
+  const usesDeviceApps = async (agentId: string, actorId: string) => {
+    const owner = await ownerTenantOfBot(database, agentId).catch(() => null);
+    return localAppsAllowed({
+      ownersMachine:
+        computerMachine === "device" ||
+        // Asked only of the owner's own run, so a stranger's never reads the owner's machines.
+        (owner === actorId &&
+          (await deviceStore.list(owner).catch(() => [])).length > 0),
+      owner,
       actorId,
     });
+  };
   /**
    * Whose computer a Bot runs on: the person it acts for, unless the Bot is isolated and its owner
    * still holds the switch (`runsIsolated`, agents/isolation.ts). A provider that cannot make a
@@ -1754,25 +1761,25 @@ await startupLifecycle.run(async (startup) => {
               )
             ).map((row) => [row.id, { name: row.name, email: row.email }]),
           ),
-        // Device mode carries the action to the tenant's own machine; cloud mode is untouched.
+        // Only `{ref, name}` per app, as the machine's heartbeat reported them (MCP bridge §3.4).
+        deviceApps: async (machine) =>
+          (await deviceStore.list(machine.tenantId)).find(
+            (device) => device.deviceId === machine.deviceId,
+          )?.apps ?? [],
+        // --- app discovery (sub-project 3) ---
+        deviceReachable: (machine) => deviceChannel.isReachable(machine),
+        rememberDeviceApp: (machine, app) =>
+          deviceStore.rememberApp(machine.tenantId, machine.deviceId, app),
+        // --- end app discovery ---
+        /*
+         * Device mode carries every action to the tenant's own machine. Cloud mode keeps the browser,
+         * the files and the shell on this deployment's computer, and reaches the owner's paired
+         * machine for its desktop and local apps alone.
+         */
         ...(config.tenantRuntime === "device"
           ? {
               transport: createRunnerTransport(deviceChannel),
               resolveDevice: deviceForBot,
-              // Only `{ref, name}` per app, as the machine's heartbeat reported them (MCP bridge §3.4).
-              deviceApps: async (machine) =>
-                (await deviceStore.list(machine.tenantId)).find(
-                  (device) => device.deviceId === machine.deviceId,
-                )?.apps ?? [],
-              // --- app discovery (sub-project 3) ---
-              deviceReachable: (machine) => deviceChannel.isReachable(machine),
-              rememberDeviceApp: (machine, app) =>
-                deviceStore.rememberApp(
-                  machine.tenantId,
-                  machine.deviceId,
-                  app,
-                ),
-              // --- end app discovery ---
               deviceTakeovers,
               // RES2: the frame's root is the coworker's current project, never the model's.
               projects: {
@@ -1786,7 +1793,12 @@ await startupLifecycle.run(async (startup) => {
                   ),
               },
             }
-          : {}),
+          : {
+              ownersMachine: {
+                resolve: deviceForBot,
+                transport: createRunnerTransport(deviceChannel),
+              },
+            }),
         /*
          * Story F1, stage 2: a 分身's read-only folders on its person's own machines. Always the
          * runner's transport, even when coworkers otherwise use this deployment's container, because
@@ -7148,36 +7160,32 @@ await startupLifecycle.run(async (startup) => {
         await localThreadRunner.hydrate();
         return localThreadRunner.getThreadMessages(threadId);
       },
-      ...(config.tenantRuntime === "device"
-        ? {
-            // Read only: where each Bot's actions would go, without making a pick (`peek`).
-            machinesOf: async (agentIds: readonly string[]) => {
-              const owners = await ownerTenantsOfBots(database, [...agentIds]);
-              const machinesByOwner = new Map<
-                string,
-                Awaited<ReturnType<typeof deviceStore.list>>
-              >();
-              for (const owner of new Set(owners.values()))
-                if (owner)
-                  machinesByOwner.set(owner, await deviceStore.list(owner));
-              const result = new Map<
-                string,
-                { tenantId: string; deviceId: string }
-              >();
-              for (const agentId of agentIds) {
-                const owner = owners.get(agentId);
-                if (!owner) continue;
-                const target = deviceSelector.peek(
-                  agentId,
-                  owner,
-                  machinesByOwner.get(owner) ?? [],
-                );
-                if (target) result.set(agentId, target);
-              }
-              return result;
-            },
-          }
-        : {}),
+      // Read only: which of its owner's machines each Bot uses, without making a pick (`peek`). In
+      // cloud mode that is the one its desktop and local apps are on.
+      machinesOf: async (agentIds: readonly string[]) => {
+        const owners = await ownerTenantsOfBots(database, [...agentIds]);
+        const machinesByOwner = new Map<
+          string,
+          Awaited<ReturnType<typeof deviceStore.list>>
+        >();
+        for (const owner of new Set(owners.values()))
+          if (owner) machinesByOwner.set(owner, await deviceStore.list(owner));
+        const result = new Map<
+          string,
+          { tenantId: string; deviceId: string }
+        >();
+        for (const agentId of agentIds) {
+          const owner = owners.get(agentId);
+          if (!owner) continue;
+          const target = deviceSelector.peek(
+            agentId,
+            owner,
+            machinesByOwner.get(owner) ?? [],
+          );
+          if (target) result.set(agentId, target);
+        }
+        return result;
+      },
     }),
     config.singleUser
       ? createDevRequireUser(config.singleUserAccess)

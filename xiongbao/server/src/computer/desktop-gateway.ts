@@ -92,7 +92,7 @@ export const DESKTOP_LIST_FAILED = desktopMessage(
 /** Why someone other than the Bot's owner cannot use the owner's desktop. */
 export const DESKTOP_OWNER_ONLY =
   "桌面操作在员工主人自己的电脑上，只有员工的主人本人才能让员工使用。";
-/** Why a Bot has no desktop to look at: not device mode, or no owner's machine. */
+/** Why a Bot has no desktop to look at: no owner's machine. */
 export const NO_DESKTOP =
   "桌面操作只能在员工主人自己配对的电脑上使用，这个员工现在用不了。";
 /** A sensitive title, and no approval gate in this deployment to ask the owner with. */

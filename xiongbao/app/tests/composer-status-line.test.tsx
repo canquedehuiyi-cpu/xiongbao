@@ -342,6 +342,20 @@ describe("发送区状态行", () => {
     expect(executionPlaceOf({ builtIn: true }, { kind: "cloud" })).toBe(
       "员工云端工作区",
     );
+    // 云端部署下主人自己的员工：另外能用他配对的那台电脑，接着写是哪台、在不在线；没配对就只写云端。
+    const own = (online: boolean): SidebarEnvironment => ({
+      ...onCloud,
+      ownComputer: { name: "演示笔记本", online },
+    });
+    expect(executionPlaceOf({ builtIn: true }, own(true))).toBe(
+      "员工云端工作区，可用你的电脑：演示笔记本",
+    );
+    expect(executionPlaceOf({ builtIn: true }, own(false))).toBe(
+      "员工云端工作区，可用你的电脑：演示笔记本（不在线）",
+    );
+    expect(
+      executionPlaceOf({ builtIn: true }, { ...onCloud, ownComputer: null }),
+    ).toBe("员工云端工作区");
     // 设备模式：内置员工的动作落在配对的电脑上，读得到电脑名就写上，不在线也写明。
     expect(executionPlaceOf({ builtIn: true }, onLaptop)).toBe(
       "已配对电脑：演示笔记本",
@@ -461,6 +475,29 @@ describe("发送区状态行", () => {
     );
     expect(await view.findByText("连接的电脑")).toBeTruthy();
     expect(view.queryByText("仅对话")).toBeNull();
+  });
+
+  test("云端部署下主人自己的员工：链接去「电脑与设备」，不再指去员工设置", async () => {
+    const paired = statusOnly(
+      seededClient({
+        environment: {
+          ...onCloud,
+          ownComputer: { name: "演示笔记本", online: true },
+        },
+      }),
+    ).view;
+    const manage = await paired.findByRole("link", { name: "管理电脑" });
+    expect(manage.getAttribute("href")).toBe("/settings/devices");
+    expect(paired.queryByRole("link", { name: "去员工设置改" })).toBeNull();
+    cleanup();
+
+    const unpaired = statusOnly(
+      seededClient({ environment: { ...onCloud, ownComputer: null } }),
+    ).view;
+    const connect = await unpaired.findByRole("link", {
+      name: "连接我的电脑",
+    });
+    expect(connect.getAttribute("href")).toBe("/settings/devices");
   });
 
   test("点「去员工设置改」不记返回点", async () => {

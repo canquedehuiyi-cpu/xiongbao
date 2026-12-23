@@ -5,12 +5,13 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { desktopMessage } from "../../shared/desktop-control";
 import { createDesktopActions } from "../../runner/src/desktop/actions";
 import { createDesktopHost } from "../../runner/src/desktop/host";
 import { createRunnerDispatcher } from "../../runner/src/dispatch";
 import { createRunnerExecutor } from "../../runner/src/execute";
 import { createActionJournal } from "../../runner/src/journal";
+import { WORKSPACE_RUN_COMMAND_DESCRIPTION } from "../../shared/computer-tool-words";
+import { desktopMessage } from "../../shared/desktop-control";
 import { TOOL_DISABLED } from "../src/approvals/policy";
 import {
   createApprovalService,
@@ -23,11 +24,11 @@ import {
   withApprovalContext,
 } from "../src/approvals/types";
 import { createAuditStore } from "../src/audit";
+import { personSeat } from "../src/computer/computer-key";
 import {
   DESKTOP_SNAPSHOT_DESCRIPTION,
   DESKTOP_WINDOWS_DESCRIPTION,
 } from "../src/computer/desktop-tools";
-import { personSeat } from "../src/computer/computer-key";
 import {
   createComputerGateway,
   localAppsAllowed,
@@ -99,6 +100,11 @@ async function pairedDevice(
     hostCommandsCap?: "allow" | "ask" | "never";
     /** The platform the runner's desktop actions believe they are on; Windows unless told. */
     platform?: string;
+    /**
+     * A cloud deployment (`TENANT_RUNTIME=cloud`): coworkers act on the deployment's own computer, a
+     * stand-in HTTP server here, and only the desktop and the local apps are on the paired machine.
+     */
+    cloud?: boolean;
   } = {},
 ) {
   const tenant = `ddesk-${suite}-${tenants.length}`;
@@ -234,11 +240,25 @@ async function pairedDevice(
     devicesOf: (t) => deviceStore.list(t),
     isReachable: (t) => channel.isReachable(t),
   });
+  /** What the deployment's own computer was asked for: its paths, in a cloud deployment. */
+  const cloudRequests: string[] = [];
+  const cloudComputer = options.cloud
+    ? Bun.serve({
+        port: 0,
+        fetch(request) {
+          cloudRequests.push(new URL(request.url).pathname);
+          return Response.json({ path: ".", entries: [], truncated: false });
+        },
+      })
+    : undefined;
+  const runner = createRunnerTransport(channel);
+  const resolveMachine = (bot: string) => selector.forBot(bot);
   const gateway = createComputerGateway({
     provider: {
-      name: "device",
+      name: options.cloud ? "shared" : "device",
       isolation: "per-person",
       locate: async () => {
+        if (cloudComputer) return `http://127.0.0.1:${cloudComputer.port}`;
         throw new Error(
           "A paired machine is never located through the provider.",
         );
@@ -248,13 +268,21 @@ async function pairedDevice(
       stop: async () => ({ wasRunning: false }),
       reset: async () => ({ cleared: false }),
     },
-    transport: createRunnerTransport(channel),
-    resolveDevice: (bot) => selector.forBot(bot),
+    ...(options.cloud
+      ? {
+          ownersMachine: { resolve: resolveMachine, transport: runner },
+          allowPrivateHosts: true,
+        }
+      : {
+          transport: runner,
+          resolveDevice: resolveMachine,
+          deviceTakeovers: createDeviceTakeovers(),
+        }),
+    deviceApps: async () => [],
     auditStore,
     policy: () => ({ mode: "enforce", allow: ["true"], deny: [] }),
     approvalGate: service.gate,
     approvalRefusal: service.refusal,
-    deviceTakeovers: createDeviceTakeovers(),
   });
   const actor = { id: tenant, userId: tenant };
   /** The tools a run gets, as index.ts builds them: apps only for the owner's own run on a device. */
@@ -267,9 +295,9 @@ async function pairedDevice(
       seat: personSeat(who.id, bot),
       actor: who,
       auditStore,
-      machine: "device",
+      machine: options.cloud ? "workspace" : "device",
       apps: localAppsAllowed({
-        machine: "device",
+        ownersMachine: true,
         owner: bot === botId ? tenant : null,
         actorId: who.id,
       }),
@@ -325,6 +353,7 @@ async function pairedDevice(
     await execute.closeDesktop();
     journal.close();
     server.stop(true);
+    cloudComputer?.stop(true);
     await rm(root, { recursive: true, force: true });
   });
   await connect();
@@ -345,6 +374,7 @@ async function pairedDevice(
     sent,
     requests,
     disconnect,
+    cloudRequests,
     /** The device-queue rows written for this machine, whatever the action. */
     queuedRows: () =>
       runAsTenant(
@@ -434,6 +464,81 @@ test("the owner's run gets both desktop tools; a teammate and a catalogue Bot ge
   expect(await device.requests()).toEqual([]);
 }, 20_000);
 
+test("in a cloud deployment the owner's run sees the desktop of their paired machine, and its files stay on the deployment's computer", async () => {
+  const device = await pairedDevice({ cloud: true });
+  const tools = await device.toolsFor();
+  const names = tools.map((tool) => tool.definition.name);
+  expect(names).toEqual(expect.arrayContaining(DESKTOP_TOOLS));
+  expect(names).toContain("computer_apps");
+  // The shell is still the cloud's, and says so.
+  expect(
+    tools.find((tool) => tool.definition.name === "computer_run_command")
+      ?.definition.description,
+  ).toBe(WORKSPACE_RUN_COMMAND_DESCRIPTION);
+  expect(device.gateway.machine()).toBe("workspace");
+  expect(
+    await device.gateway.localToolsAllowed(device.botId, device.actor),
+  ).toBeTrue();
+
+  // The desktop is read off the paired machine; the deployment's computer is never asked.
+  const listed = (await device.call("computer_desktop_windows", {})) as {
+    windows: { windowId: string }[];
+  };
+  expect(listed.windows.map((window) => window.windowId)).toEqual([
+    NOTEPAD,
+    BANK,
+  ]);
+  const read = (await device.call("computer_desktop_snapshot", {
+    windowId: NOTEPAD,
+  })) as { window: { title: string } };
+  expect(read.window.title).toBe("无标题 - 记事本");
+  expect(device.sent("desktop.snapshot")).toHaveLength(1);
+  expect(device.cloudRequests).toEqual([]);
+  // The row names the machine the desktop is on.
+  const row = (await device.computerAudit()).find(
+    (candidate) =>
+      (candidate.payload as { action?: string }).action ===
+      "computer_desktop_snapshot",
+  );
+  expect(JSON.stringify(row?.payload)).toContain("studio");
+
+  // A file listing goes to the deployment's computer and never to the person's.
+  await device.call("computer_list_files", {});
+  expect(device.cloudRequests).toContain("/files/list");
+  expect(device.sent("files.list")).toHaveLength(0);
+}, 20_000);
+
+test("in a cloud deployment a sensitive window still waits, and nobody but the owner reaches the machine", async () => {
+  const device = await pairedDevice({ cloud: true });
+  const held = await device
+    .call("computer_desktop_snapshot", { windowId: BANK }, "cloud-bank")
+    .catch((error: unknown) => error);
+  expect(held).toBeInstanceOf(HeadlessToolSuspension);
+  expect(device.trees()).toHaveLength(0);
+
+  const teammate = {
+    id: `${device.tenant}-teammate`,
+    userId: `${device.tenant}-teammate`,
+  };
+  const names = (await device.toolsFor(teammate)).map(
+    (tool) => tool.definition.name,
+  );
+  for (const name of [...DESKTOP_TOOLS, "computer_apps"])
+    expect(names).not.toContain(name);
+  expect(
+    await device.gateway.localToolsAllowed(device.botId, teammate),
+  ).toBeFalse();
+  expect(
+    await device.gateway.localToolsAllowed(device.catalogueBot, device.actor),
+  ).toBeFalse();
+  await expect(
+    device.gateway.listDesktopWindows(device.botId, teammate),
+  ).rejects.toThrow("只有员工的主人本人");
+  await expect(
+    device.gateway.listApps(device.botId, teammate, {}),
+  ).rejects.toThrow("只有员工的主人本人");
+}, 20_000);
+
 test("computer_desktop_windows lists the owner's windows, marked untrusted", async () => {
   const device = await pairedDevice();
   const listed = (await device.call("computer_desktop_windows", {})) as {
@@ -520,7 +625,12 @@ test("a window titled 招商银行 waits for approval; approve reads it once, re
   });
   expect(request?.action.policy?.reason).toContain("招商银行");
   await runAsTenant(device.tenant, () =>
-    device.service.decide(device.tenant, request?.id as string, "allow_once", "web"),
+    device.service.decide(
+      device.tenant,
+      request?.id as string,
+      "allow_once",
+      "web",
+    ),
   );
   const read = (await device.call(
     "computer_desktop_snapshot",

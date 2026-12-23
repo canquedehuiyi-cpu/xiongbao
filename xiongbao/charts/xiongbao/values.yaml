@@ -185,7 +185,8 @@ config:
   #           tenant has none. The default, because the server-side computer is a development and
   #           demo fallback.
   #   cloud   The computer `computers` below runs. Set this to keep Bots acting on it, as every
-  #           release of this chart before the default changed did.
+  #           release of this chart before the default changed did. A person's own Bots can still see
+  #           and operate the desktop of a machine that person paired, and use its local apps.
   #
   # Under `device` the computers below still answer lifecycle questions (status, stop, reset), but
   # no action is sent to them.

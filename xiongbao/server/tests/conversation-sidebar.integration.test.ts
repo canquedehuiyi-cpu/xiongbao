@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { ConversationSidebar } from "@xiongbao/shared/conversation-sidebar";
 import { SQL } from "bun";
-import { inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
@@ -548,6 +548,54 @@ describe("conversation sidebar", () => {
     }).channel(channelId);
     expect(byChannel.status).toBe(200);
     expect(byChannel.body).toEqual(body);
+  });
+
+  test("云端部署：主人看得到员工另外能用的那台电脑，没配对时是 null，读不到时不给", async () => {
+    const viewer = await person();
+    const agentId = await employee(viewer, "跟班");
+    const { threadId } = await directChat(viewer, agentId);
+    const environment = async (deps: Partial<SidebarDeps>) =>
+      (await routesFor(viewer, deps).thread(threadId)).body.environment;
+    const onDesk: SidebarDeps["machinesOf"] = async (ids) =>
+      new Map(ids.map((id) => [id, { tenantId: viewer, deviceId: "desk-1" }]));
+
+    // 还没有配对电脑。
+    expect(await environment({ machinesOf: async () => new Map() })).toEqual({
+      kind: "cloud",
+      ownComputer: null,
+      project: null,
+      model: { label: "openai/gpt-default" },
+    });
+    // 读不到就不说：不能把「读不到」写成「没有电脑」。
+    const unread = await environment({
+      machinesOf: async () => {
+        throw new Error("down");
+      },
+    });
+    expect(unread).not.toHaveProperty("ownComputer");
+
+    await runAsTenant(viewer, () =>
+      database.insert(registeredDevices).values({
+        deviceId: "desk-1",
+        name: "办公室 PC",
+        tokenHash: sha256Hex(randomUUID()),
+        lastSeenAt: new Date(),
+      }),
+    );
+    // 仍然是云端：浏览器、文件和命令不在这台电脑上。
+    expect(await environment({ machinesOf: onDesk })).toMatchObject({
+      kind: "cloud",
+      ownComputer: { name: "办公室 PC", online: true },
+    });
+    await runAsTenant(viewer, () =>
+      database
+        .update(registeredDevices)
+        .set({ lastSeenAt: new Date(Date.now() - 60 * 60 * 1000) })
+        .where(eq(registeredDevices.tenantId, viewer)),
+    );
+    expect(await environment({ machinesOf: onDesk })).toMatchObject({
+      ownComputer: { name: "办公室 PC", online: false },
+    });
   });
 
   test("a platform pool model the run cannot use is shown as the deployment's model", async () => {

@@ -803,15 +803,17 @@ test("a catalogue Bot (no owner) has no apps tools", async () => {
   expect(names).toContain("computer_run_command");
   expect(names).not.toContain("computer_apps");
   expect(names).not.toContain("computer_app_call");
-  // Not in cloud mode either, whatever the flag says.
-  expect(
+  // The flag alone decides, in a cloud deployment too (`localAppsAllowed`): the machine is the owner's.
+  const inCloud = (apps: boolean) =>
     createHeadlessComputerTools({
       gateway: device.gateway,
       seat: personSeat(device.actor.id, device.botId),
       actor: device.actor,
-      apps: true,
-    }).map((tool) => tool.definition.name),
-  ).not.toContain("computer_apps");
+      machine: "workspace",
+      apps,
+    }).map((tool) => tool.definition.name);
+  expect(inCloud(false)).not.toContain("computer_apps");
+  expect(inCloud(true)).toContain("computer_apps");
   // And a call that names the gateway anyway reaches no machine.
   await expect(
     device.gateway.listApps(device.catalogueBot, device.actor, {}),
@@ -1168,11 +1170,11 @@ test("with the team's cap at never, listing local apps is refused before any app
 
 test("only the Bot's owner may use the owner's local apps", async () => {
   const device = await pairedDevice();
-  // The tools are offered only to a run whose actor is the owner, and only on a device.
-  expect(localAppsAllowed({ machine: "device", owner: device.tenant, actorId: device.tenant })).toBeTrue();
-  expect(localAppsAllowed({ machine: "device", owner: device.tenant, actorId: "teammate" })).toBeFalse();
-  expect(localAppsAllowed({ machine: "device", owner: null, actorId: device.tenant })).toBeFalse();
-  expect(localAppsAllowed({ machine: "workspace", owner: device.tenant, actorId: device.tenant })).toBeFalse();
+  // The tools are offered only to a run whose actor is the owner, and only with a machine to use.
+  expect(localAppsAllowed({ ownersMachine: true, owner: device.tenant, actorId: device.tenant })).toBeTrue();
+  expect(localAppsAllowed({ ownersMachine: true, owner: device.tenant, actorId: "teammate" })).toBeFalse();
+  expect(localAppsAllowed({ ownersMachine: true, owner: null, actorId: device.tenant })).toBeFalse();
+  expect(localAppsAllowed({ ownersMachine: false, owner: device.tenant, actorId: device.tenant })).toBeFalse();
   // And the gateway refuses anyone else, before anything reaches the machine.
   const teammate = { id: `${device.tenant}-teammate`, userId: `${device.tenant}-teammate` };
   await expect(device.gateway.listApps(device.botId, teammate, {})).rejects.toThrow(

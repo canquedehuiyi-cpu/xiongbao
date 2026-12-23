@@ -133,9 +133,10 @@ export function createHeadlessComputerTools(options: {
    */
   waits?: ComputerWaiting | false;
   /**
-   * This run may use the local apps on the Bot owner's paired machine (device MCP bridge §4.1): the
-   * run is the owner's own (`localAppsAllowed`). Adds `computer_apps` and `computer_app_call` on a
-   * device. A catalogue Bot has no owner and a teammate is not the owner, so neither gets the app
+   * This run may use the local apps and the desktop on the Bot owner's paired machine (device MCP
+   * bridge §4.1): the run is the owner's own (`localAppsAllowed`). Says nothing about `machine`: a
+   * coworker whose files and shell are in the cloud has these tools too once its owner has paired a
+   * machine. A catalogue Bot has no owner and a teammate is not the owner, so neither gets the app
    * tools; the gateway refuses them as well.
    */
   apps?: boolean;
@@ -666,7 +667,7 @@ function headlessComputerTools(options: {
       },
     ),
   ];
-  if (onDevice && options.apps)
+  if (options.apps)
     tools.push(
       tool(
         "computer_apps",
@@ -710,7 +711,7 @@ function headlessComputerTools(options: {
   // --- desktop control (sub-project 2) ---
   // The two read tools and the four write tools, on the same terms as the local apps: the owner's
   // own run on their paired machine. With 操作桌面 disabled the writes are filtered out above.
-  if (onDevice && options.apps)
+  if (options.apps)
     tools.push(...desktopTools(tool, { gateway, botId, actor }));
   // --- end desktop control ---
   if (signIn)

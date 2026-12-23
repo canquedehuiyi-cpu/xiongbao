@@ -55,6 +55,11 @@ export type SidebarEnvironment = {
   /** 设备模式与外部员工：电脑名；看不到那台电脑时不给。 */
   deviceName?: string;
   online?: boolean;
+  /**
+   * 云端模式下，员工另外能用的那台电脑：主人自己配对的，只有主人本人看得到（员工的浏览器、文件和命令仍在云端，
+   * 桌面和本机应用在这台电脑上）。主人还没有配对电脑时为 null；不是主人在看、或读不到时不给。
+   */
+  ownComputer?: { name: string; online: boolean } | null;
   /** 设备模式下员工在这台电脑上的当前项目；没有时为 null。 */
   project?: { id: string; name: string } | null;
   /** 外部员工的工作文件夹名（设备上报的共享文件夹名）；对不上时为 null。 */
