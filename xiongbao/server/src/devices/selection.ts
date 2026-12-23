@@ -172,7 +172,7 @@ export function createDeviceSelector(
 export type PersonDeviceSelector = {
   /** The machine every coworker of this Bot's owner sees now. */
   forBot: (botId: string) => Promise<DispatchTarget>;
-  /** The same answer for a person whose machines are already read, null when they have none. */
+  /** What `forBot` would answer for a person whose machines are already read; null with none. */
   among: (tenantId: string, devices: PersonDevice[]) => DispatchTarget | null;
 };
 
@@ -184,12 +184,13 @@ export type PersonDevice = DeviceCandidate & { pairedAt: Date };
  *
  * Not the task selector above, which spreads work over machines and keeps it with one that is away,
  * because the queue holds it there. "The window on my computer" is the same computer whichever
- * coworker is asked, and nothing here is ever queued. So there is one machine per PERSON: of those
- * connected here or heard from just now, the one paired last; with none, the one heard from last.
+ * coworker is asked, and nothing here is ever queued. So there is one machine per PERSON: a connected
+ * one, the one paired last when several are; with none connected, one heard from just now, then the
+ * one heard from last, to be named as away.
  *
- * Worked out afresh from what is stored and remembered nowhere, so a restart, another replica and the
- * line above the input box all give the same answer. "Heard from just now" keeps a short drop from
- * moving a task to another desk.
+ * The connected machine last acted on is kept while it is connected or was heard from just now, so
+ * neither a short drop nor another computer waking up moves a task to another desk. That is all this
+ * process remembers: after a restart the same rule picks again from what is stored.
  */
 export function createPersonDeviceSelector(options: {
   ownerOf: DeviceSelectorOptions["ownerOf"];
@@ -197,19 +198,27 @@ export function createPersonDeviceSelector(options: {
   devicesOf: (tenantId: string) => Promise<PersonDevice[]>;
   isReachable: DeviceSelectorOptions["isReachable"];
 }): PersonDeviceSelector {
+  /** Person to the machine last acted on while it was connected here. */
+  const inUse = new Map<string, string>();
+
   const among: PersonDeviceSelector["among"] = (tenantId, devices) => {
-    const [latest] = devices
-      .filter(
-        (device) =>
-          device.online ||
-          options.isReachable({ tenantId, deviceId: device.deviceId }),
-      )
-      .sort(
+    const connected = (device: PersonDevice) =>
+      options.isReachable({ tenantId, deviceId: device.deviceId });
+    const pairedLast = (candidates: PersonDevice[]) =>
+      candidates.toSorted(
         (a, b) =>
           b.pairedAt.getTime() - a.pairedAt.getTime() ||
           a.deviceId.localeCompare(b.deviceId),
-      );
-    const device = latest ?? devices[0];
+      )[0];
+    const kept = devices.find(
+      (device) => device.deviceId === inUse.get(tenantId),
+    );
+    const device =
+      kept && (kept.online || connected(kept))
+        ? kept
+        : (pairedLast(devices.filter(connected)) ??
+          pairedLast(devices.filter((each) => each.online)) ??
+          devices[0]);
     return device ? { tenantId, deviceId: device.deviceId } : null;
   };
 
@@ -220,6 +229,7 @@ export function createPersonDeviceSelector(options: {
       if (!tenantId) throw new ComputerUnavailableError(noTenant(botId));
       const target = among(tenantId, await options.devicesOf(tenantId));
       if (!target) throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
+      if (options.isReachable(target)) inUse.set(tenantId, target.deviceId);
       return target;
     },
   };

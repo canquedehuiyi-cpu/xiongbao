@@ -36,7 +36,7 @@ export type DeviceRecord = {
   platform: string | null;
   lastSeenAt: Date | null;
   online: boolean;
-  /** When this machine was first paired: what orders a person's machines (`devices/selection.ts`). */
+  /** When this machine was last paired: what orders a person's machines (`devices/selection.ts`). */
   pairedAt: Date;
   /** Who minted the pair code that admitted this machine; null for a machine paired before this was recorded. */
   pairedByUserId: string | null;
@@ -466,6 +466,8 @@ export function createDeviceStore(
                 pairedByUserId: code.mintedByUserId,
                 tokenHash: hashDeviceToken(token),
                 lastSeenAt: new Date(),
+                // When it was paired: pairing a machine again is how its owner says "this one".
+                createdAt: new Date(),
                 updatedAt: new Date(),
               },
             })

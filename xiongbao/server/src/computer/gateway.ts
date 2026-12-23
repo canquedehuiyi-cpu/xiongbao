@@ -35,6 +35,7 @@ import {
   snapshotForStorage,
 } from "@xiongbao/shared/desktop-control";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { isOwnersMachineTool } from "../../../shared/local-tools";
 import { DEVICE_CHECK_READ_MAX_BYTES } from "../../../shared/runner-actions";
 import type { TurnArtifact } from "../../../shared/turn-artifacts";
 import { HEADER } from "../../../shared/wire-headers";
@@ -1833,11 +1834,14 @@ export function createComputerGateway(
       /*
        * In cloud mode the owner's machine is chosen as it is needed (`createPersonDeviceSelector`), so
        * it can be another one by the time a card is answered. Which one is then part of the action: an
-       * approval given for one computer is not carried out on another. Device mode keeps a task on
-       * its machine, and its approvals read as they always have.
+       * approval given for one computer is not carried out on another. A standing answer (this
+       * conversation, always) is about the tool and its app on the person's computers, as in device
+       * mode, whose targets stay as they always were.
        */
       const onMachine =
-        !options.resolveDevice && subject.device
+        !options.resolveDevice &&
+        subject.device &&
+        isOwnersMachineTool(toolName)
           ? { machine: subject.device.deviceId }
           : {};
       asked = {
@@ -1945,6 +1949,7 @@ export function createComputerGateway(
               app
               ? { ...onMachine, app: app.name, tool: app.tool }
               : {
+                  ...onMachine,
                   pageUrl,
                   ...(element ? { element, snapshotId } : {}),
                   ...(filePath ? { filePath } : {}),

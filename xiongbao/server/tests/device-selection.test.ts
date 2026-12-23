@@ -329,17 +329,39 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     ).toBe("laptop");
   });
 
-  test("a short drop moves nobody; a machine not heard from any more gives way to the connected one", async () => {
-    let devices = [machine("desktop", 1), machine("laptop", 9)];
+  test("the machine in use is kept through a short drop and while another wakes up, then gives way", async () => {
+    let devices = [machine("desktop", 1), machine("laptop", 9, false)];
     const connected = new Set(["desktop"]);
     const selector = person(() => devices, connected);
-    // The laptop's socket dropped a moment ago.
-    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
-    devices = [machine("desktop", 1), machine("laptop", 9, false)];
     expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
-    // All away: the one heard from last, to be named as away.
-    devices = [machine("desktop", 1, false), machine("laptop", 9, false)];
+    // The laptop, paired later, is opened while a coworker works on the desktop computer.
+    devices = [machine("laptop", 9), machine("desktop", 1)];
+    connected.add("laptop");
+    expect((await selector.forBot("bot-2")).deviceId).toBe("desktop");
+    // The desktop's socket drops for a moment: still the desktop.
+    connected.delete("desktop");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
+    // Not heard from any more: the laptop, and it stays so once the desktop is back.
+    devices = [machine("laptop", 9), machine("desktop", 1, false)];
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+    devices = [machine("desktop", 1), machine("laptop", 9)];
+    connected.add("desktop");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+  });
+
+  test("a connected machine comes before one only heard from; all away names the one heard from last", async () => {
+    let devices = [machine("laptop", 9), machine("desktop", 1)];
+    const connected = new Set(["desktop"]);
+    const selector = person(() => devices, connected);
+    expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
     connected.clear();
+    // Neither connected: an answer, but not one that is kept once a machine connects.
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+    connected.add("desktop");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    connected.clear();
+    devices = [machine("desktop", 1, false), machine("laptop", 9, false)];
     expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
   });
 
@@ -366,6 +388,25 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
       call(createRunnerTransport(channel, { connectedOnly: true })),
     ).rejects.toBeInstanceOf(DeviceOfflineError);
     expect([...items.values()].flat()).toEqual([]);
+    // Connected, it is sent straight there and takes no place in the queue either.
+    let receipts = 0;
+    const counting = createDeviceChannel({
+      queue: {
+        ...queue,
+        executeOnce: (_target, _item, execute) => {
+          receipts += 1;
+          return execute();
+        },
+      },
+    });
+    const frames: Record<string, unknown>[] = [];
+    counting.attach(
+      target,
+      answeringSocket(() => counting, target, frames),
+    );
+    await call(createRunnerTransport(counting, { connectedOnly: true }));
+    expect(frames.filter((frame) => frame.type === "action")).toHaveLength(1);
+    expect(receipts).toBe(0);
     // Device mode, as it always was: the same call waits for the machine.
     expect(await call(createRunnerTransport(channel))).toMatchObject({
       queued: true,
@@ -453,6 +494,9 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     expect(onDesktop?.target).toMatchObject({ machine: "desktop" });
     expect(digest(onDesktop)).not.toBe(digest(onLaptop));
     expect(digest(await callOn(true, "laptop"))).toBe(digest(onLaptop));
+    // So are the listings, which name neither an app nor a window.
+    await gatewayOn(true).listApps("bot-1", { id: TENANT }, {});
+    expect(asked.at(-1)?.target).toMatchObject({ machine: "laptop" });
     // Device mode binds what it always did, so approvals waiting there survive the upgrade.
     expect((await callOn(false, "laptop"))?.target).toEqual({
       app: "Files",

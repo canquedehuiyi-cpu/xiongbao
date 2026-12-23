@@ -1557,8 +1557,8 @@ await startupLifecycle.run(async (startup) => {
       getThreadMessages: (input) =>
         routineIntelligence.getThreadMessages(input),
     },
-    approvalComputerTools: (ownerUserId, agentId, initiator) =>
-      approvalComputerTools(ownerUserId, agentId, initiator),
+    approvalComputerTools: (ownerUserId, agentId, initiator, toolName) =>
+      approvalComputerTools(ownerUserId, agentId, initiator, toolName),
     review: (prompt, signal) => reviewActions(prompt, signal),
     questions: approvalQuestions,
     /*
@@ -4710,7 +4710,8 @@ await startupLifecycle.run(async (startup) => {
     ownerUserId: string,
     agentId: string,
     initiator: AuditInitiator,
-    localToolsReadFailure: "none" | "throw" = "none",
+    /** The one tool these are read for, when it is one: an approved action, or the web chat's call. */
+    toolName?: string,
   ) => {
     const actor = await actorFor(ownerUserId);
     const profile = await agentProfileStore.get(actor, agentId);
@@ -4725,20 +4726,21 @@ await startupLifecycle.run(async (startup) => {
           auditStore: bootAuditStore,
           ...(signInService ? { signIn: signInService } : {}),
           machine: computerMachine,
-          apps: await usesDeviceApps(agentId, actor.id, localToolsReadFailure),
+          // Read for one of these very tools, a failed read is an error and not "no such tool".
+          apps: await usesDeviceApps(
+            agentId,
+            actor.id,
+            toolName !== undefined && isOwnersMachineTool(toolName)
+              ? "throw"
+              : "none",
+          ),
         })
       : [];
   };
   const executeApprovedAction = createApprovedActionExecutor({
     sourceFor: sourceForCoordinationRun,
     gate: approvalService.gate,
-    computerTools: (actorId, botId, initiator, toolName) =>
-      approvalComputerTools(
-        actorId,
-        botId,
-        initiator,
-        isOwnersMachineTool(toolName) ? "throw" : "none",
-      ),
+    computerTools: approvalComputerTools,
     hostTools: ({ actorId, botId, initiator }) =>
       hostAccessTools({
         broker: hostAccessBroker,

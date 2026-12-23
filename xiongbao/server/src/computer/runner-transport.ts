@@ -104,9 +104,10 @@ export function createRunnerTransport(
   channel: DeviceChannel,
   options: {
     /**
-     * Send only to a machine that is connected now, whatever the action: nothing waits in the device
-     * queue. For cloud mode, where the owner's machine is chosen as it is needed: a call left waiting
-     * for one computer would run there after the coworker had done it again on another.
+     * Send only to a machine that is connected now, whatever the action, as the desktop always is:
+     * nothing is put in the device queue. For cloud mode, where the owner's machine is chosen as it
+     * is needed: a call left waiting for one computer would run there after the coworker had done it
+     * again on another.
      */
     connectedOnly?: boolean;
   } = {},
@@ -208,15 +209,13 @@ export function createRunnerTransport(
     idempotencyKey?: string,
     caller?: AbortSignal,
   ): Promise<T> {
-    if (options.connectedOnly && !channel.isReachable(target))
-      return Promise.reject(new DeviceOfflineError(target.deviceId));
     // --- desktop control (sub-project 2) ---
     /*
      * The desktop is read as it is on screen now: sent only to a connected machine (refused with
      * DeviceOfflineError otherwise), never queued and never given a receipt. No employee identity is
      * stamped on it, because the desktop is the owner's one screen, not a per-employee profile.
      */
-    if (action.startsWith("desktop.")) {
+    if (options.connectedOnly || action.startsWith("desktop.")) {
       return channel.dispatch<T>(
         target,
         action,
