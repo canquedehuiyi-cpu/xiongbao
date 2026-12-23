@@ -102,6 +102,14 @@ export function createSplitTransport(
 
 export function createRunnerTransport(
   channel: DeviceChannel,
+  options: {
+    /**
+     * Send only to a machine that is connected now, whatever the action: nothing waits in the device
+     * queue. For cloud mode, where the owner's machine is chosen as it is needed: a call left waiting
+     * for one computer would run there after the coworker had done it again on another.
+     */
+    connectedOnly?: boolean;
+  } = {},
 ): ComputerTransport {
   /*
    * What the gateway hands a transport since computers have seats: an endpoint that may carry its
@@ -200,6 +208,8 @@ export function createRunnerTransport(
     idempotencyKey?: string,
     caller?: AbortSignal,
   ): Promise<T> {
+    if (options.connectedOnly && !channel.isReachable(target))
+      return Promise.reject(new DeviceOfflineError(target.deviceId));
     // --- desktop control (sub-project 2) ---
     /*
      * The desktop is read as it is on screen now: sent only to a connected machine (refused with

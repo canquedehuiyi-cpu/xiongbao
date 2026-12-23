@@ -52,6 +52,7 @@ export function memoryDeviceStore() {
         name: input.name,
         platform: input.platform,
         lastSeenAt: null,
+        pairedAt: new Date(),
         online: false,
         pairedByUserId: minters.get(input.code) ?? null,
         // The read-only folders the machine offers (F1 stage 2); a fresh pairing offers none.

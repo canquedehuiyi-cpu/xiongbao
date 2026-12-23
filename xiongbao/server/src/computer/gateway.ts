@@ -1830,6 +1830,16 @@ export function createComputerGateway(
         if (refused) throw new ApprovalRefusedError(refused);
         app = { ...app, ...(await subject.resolveApp()) };
       }
+      /*
+       * In cloud mode the owner's machine is chosen as it is needed (`createPersonDeviceSelector`), so
+       * it can be another one by the time a card is answered. Which one is then part of the action: an
+       * approval given for one computer is not carried out on another. Device mode keeps a task on
+       * its machine, and its approvals read as they always have.
+       */
+      const onMachine =
+        !options.resolveDevice && subject.device
+          ? { machine: subject.device.deviceId }
+          : {};
       asked = {
         actorId: actor.id,
         botId: seat.botId,
@@ -1894,6 +1904,7 @@ export function createComputerGateway(
         // --- desktop control (sub-project 2): the window's title and process, never its contents ---
         target: subject.desktop
           ? {
+              ...onMachine,
               window: {
                 title: subject.desktop.title,
                 process: subject.desktop.process,
@@ -1907,6 +1918,7 @@ export function createComputerGateway(
                * action (opening a session, asked on its own) and is not carried out. Never the text.
                */
               {
+                ...onMachine,
                 ...(desktopWrite ? { session: desktopWrite.session } : {}),
                 window: {
                   windowId: subject.desktopWrite.row.windowId,
@@ -1931,7 +1943,7 @@ export function createComputerGateway(
               }
             : // --- end desktop control ---
               app
-              ? { app: app.name, tool: app.tool }
+              ? { ...onMachine, app: app.name, tool: app.tool }
               : {
                   pageUrl,
                   ...(element ? { element, snapshotId } : {}),
@@ -1986,6 +1998,7 @@ export function createComputerGateway(
               scope: subject.enable.name,
               display: { description: subject.enable.source },
               target: {
+                ...onMachine,
                 candidate: subject.enable.candidate,
                 name: subject.enable.name,
               },

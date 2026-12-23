@@ -1,4 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import {
+  isOwnersMachineTool,
+  LOCAL_TOOL_NAMES,
+} from "../../shared/local-tools";
+import { type ApprovalCandidate, approvalAction } from "../src/approvals/types";
 import type { AuditStore } from "../src/audit";
 import { personSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
@@ -15,10 +20,12 @@ import {
 import type { DeviceQueue, QueuedAction } from "../src/devices/queue";
 import {
   computerProviderFor,
+  createDeviceComputerProvider,
   createDeviceSelector,
   createLocalToolsRule,
   createPersonDeviceSelector,
   type DeviceCandidate,
+  type PersonDevice,
 } from "../src/devices/selection";
 
 /**
@@ -289,72 +296,168 @@ describe("a machine that is away", () => {
 });
 
 describe("cloud mode: one machine per person, whichever coworker is asked", () => {
-  function person(devices: DeviceCandidate[], connected: Set<string>) {
+  const machine = (
+    deviceId: string,
+    pairedDay: number,
+    online = true,
+  ): PersonDevice => ({
+    deviceId,
+    online,
+    pairedAt: new Date(Date.UTC(2026, 11, pairedDay)),
+  });
+  function person(devices: () => PersonDevice[], connected: Set<string>) {
     return createPersonDeviceSelector({
       ownerOf: async (botId) => (botId.startsWith("bot-") ? TENANT : null),
-      devicesOf: async (tenantId) => (tenantId === TENANT ? devices : []),
+      devicesOf: async (tenantId) => (tenantId === TENANT ? devices() : []),
       isReachable: ({ deviceId }) => connected.has(deviceId),
     });
   }
 
-  test("two connected machines: every coworker sees the same one, and the sidebar names it", async () => {
-    const devices = [
-      { deviceId: "laptop", online: true },
-      { deviceId: "desktop", online: true },
-    ];
-    const selector = person(devices, new Set(["laptop", "desktop"]));
-    expect(selector.peek(TENANT, devices)?.deviceId).toBe("laptop");
-    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
-    expect((await selector.forBot("bot-2")).deviceId).toBe("laptop");
-    // The store lists the most recently heard from first, so the order changes with every heartbeat.
-    devices.reverse();
-    expect((await selector.forBot("bot-3")).deviceId).toBe("laptop");
-    expect(selector.peek(TENANT, devices)?.deviceId).toBe("laptop");
-  });
-
-  test("the machine in use goes away: kept through a short drop, then the connected one takes over", async () => {
-    const devices = [
-      { deviceId: "laptop", online: true },
-      { deviceId: "desktop", online: false },
-    ];
-    const connected = new Set(["laptop"]);
-    const selector = person(devices, connected);
-    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
-
-    // The socket dropped a moment ago: still the laptop, although the desktop is connected.
-    connected.delete("laptop");
-    connected.add("desktop");
-    devices[1] = { deviceId: "desktop", online: true };
-    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
-
-    // Not heard from any more: the desktop, for every coworker, and it stays so once the laptop is back.
-    devices[0] = { deviceId: "laptop", online: false };
-    expect(selector.peek(TENANT, devices)?.deviceId).toBe("desktop");
-    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
-    devices[0] = { deviceId: "laptop", online: true };
-    connected.add("laptop");
-    expect((await selector.forBot("bot-2")).deviceId).toBe("desktop");
-  });
-
-  test("looking picks nothing, an unpaired machine is dropped, and no machine is a refusal", async () => {
-    const devices = [
-      { deviceId: "laptop", online: true },
-      { deviceId: "desktop", online: true },
-    ];
+  test("two connected machines: the one paired last, for every coworker, whatever heartbeat came last", async () => {
+    let devices = [machine("desktop", 1), machine("laptop", 9)];
     const connected = new Set(["laptop", "desktop"]);
-    const selector = person(devices, connected);
-    selector.peek(TENANT, devices);
-    connected.delete("laptop");
-    // Had the look remembered the laptop, it would still be kept here: it was heard from just now.
-    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
-    devices.pop();
+    const selector = person(() => devices, connected);
+    expect(selector.among(TENANT, devices)?.deviceId).toBe("laptop");
     expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
-    devices.pop();
-    expect(selector.peek(TENANT, devices)).toBeNull();
+    // The store lists the most recently heard from first, so its order changes all the time.
+    devices = devices.toReversed();
+    expect((await selector.forBot("bot-2")).deviceId).toBe("laptop");
+    expect(selector.among(TENANT, devices)?.deviceId).toBe("laptop");
+    // Nothing is remembered: a server that just started says the same.
+    expect(
+      (await person(() => devices, connected).forBot("bot-1")).deviceId,
+    ).toBe("laptop");
+  });
+
+  test("a short drop moves nobody; a machine not heard from any more gives way to the connected one", async () => {
+    let devices = [machine("desktop", 1), machine("laptop", 9)];
+    const connected = new Set(["desktop"]);
+    const selector = person(() => devices, connected);
+    // The laptop's socket dropped a moment ago.
+    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+    devices = [machine("desktop", 1), machine("laptop", 9, false)];
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    // All away: the one heard from last, to be named as away.
+    devices = [machine("desktop", 1, false), machine("laptop", 9, false)];
+    connected.clear();
+    expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
+  });
+
+  test("no machine, or a Bot of nobody's, is a refusal", async () => {
+    const selector = person(() => [], new Set());
+    expect(selector.among(TENANT, [])).toBeNull();
     await expect(selector.forBot("bot-1")).rejects.toThrow("no paired machine");
-    await expect(selector.forBot("someone-else")).rejects.toThrow(
+    await expect(selector.forBot("shipped")).rejects.toThrow(
       "does not belong to a tenant",
     );
+  });
+
+  test("nothing waits in the device queue for a machine that is away", async () => {
+    const { queue, items } = memoryQueue();
+    const channel = createDeviceChannel({ queue });
+    const target = { tenantId: TENANT, deviceId: "laptop" };
+    const call = (transport: ReturnType<typeof createRunnerTransport>) =>
+      transport.post(runnerAddress(target), "bot-1", "/apps/call", {
+        app: "app-1",
+        tool: "delete",
+        args: {},
+      });
+    await expect(
+      call(createRunnerTransport(channel, { connectedOnly: true })),
+    ).rejects.toBeInstanceOf(DeviceOfflineError);
+    expect([...items.values()].flat()).toEqual([]);
+    // Device mode, as it always was: the same call waits for the machine.
+    expect(await call(createRunnerTransport(channel))).toMatchObject({
+      queued: true,
+    });
+    expect([...items.values()].flat()).toHaveLength(1);
+  });
+
+  test("the same app call on another computer is another action, so an approval for one is not used on the other", async () => {
+    const channel = createDeviceChannel();
+    for (const deviceId of ["laptop", "desktop"]) {
+      const target = { tenantId: TENANT, deviceId };
+      channel.attach(target, {
+        send(value: string) {
+          const frame = JSON.parse(value) as Record<string, unknown>;
+          if (frame.type !== "action" || typeof frame.id !== "string") return;
+          const id = frame.id;
+          queueMicrotask(() =>
+            channel.settle(target, {
+              type: "result",
+              id,
+              ok: true,
+              output:
+                frame.action === "apps.tools"
+                  ? { tools: [{ name: "delete" }] }
+                  : { content: [{ type: "text", text: deviceId }] },
+            }),
+          );
+        },
+      });
+    }
+    const asked: ApprovalCandidate[] = [];
+    let current = "laptop";
+    const machineNow = async () => ({ tenantId: TENANT, deviceId: current });
+    const gatewayOn = (cloud: boolean) =>
+      createComputerGateway({
+        provider: createDeviceComputerProvider(),
+        auditStore: { insert: async () => undefined } as unknown as AuditStore,
+        policy: () => ENFORCE,
+        deviceApps: async () => [
+          { ref: "app-1", name: "Files", trustReadOnly: false },
+        ],
+        approvalGate: async (candidate) => {
+          asked.push(candidate);
+          return undefined;
+        },
+        ...(cloud
+          ? {
+              ownersMachine: {
+                resolve: machineNow,
+                transport: createRunnerTransport(channel, {
+                  connectedOnly: true,
+                }),
+              },
+            }
+          : {
+              resolveDevice: machineNow,
+              transport: createRunnerTransport(channel),
+            }),
+      });
+    const digest = (candidate: ApprovalCandidate | undefined) =>
+      approvalAction({
+        ...(candidate as ApprovalCandidate),
+        continuation: {
+          runId: "run-1",
+          threadId: "thread-1",
+          toolCallId: "call-1",
+          toolName: "computer_app_call",
+          args: {},
+          messages: [],
+        } as unknown as ApprovalCandidate["continuation"],
+      }).actionDigest;
+    const callOn = async (cloud: boolean, deviceId: string) => {
+      current = deviceId;
+      await gatewayOn(cloud).callApp(
+        "bot-1",
+        { id: TENANT },
+        { app: "Files", tool: "delete" },
+      );
+      return asked.at(-1);
+    };
+
+    const onLaptop = await callOn(true, "laptop");
+    const onDesktop = await callOn(true, "desktop");
+    expect(onLaptop?.target).toMatchObject({ machine: "laptop", app: "Files" });
+    expect(onDesktop?.target).toMatchObject({ machine: "desktop" });
+    expect(digest(onDesktop)).not.toBe(digest(onLaptop));
+    expect(digest(await callOn(true, "laptop"))).toBe(digest(onLaptop));
+    // Device mode binds what it always did, so approvals waiting there survive the upgrade.
+    expect((await callOn(false, "laptop"))?.target).toEqual({
+      app: "Files",
+      tool: "delete",
+    });
   });
 });
 
@@ -407,4 +510,11 @@ describe("who is given the local-app and desktop tools", () => {
     );
     expect(failures).toHaveLength(1);
   });
+});
+
+test("which tools are on the owner's own computer", () => {
+  for (const name of [...LOCAL_TOOL_NAMES, "computer_desktop_click"])
+    expect(isOwnersMachineTool(name)).toBe(true);
+  for (const name of ["computer_click", "computer_exec", "send_email"])
+    expect(isOwnersMachineTool(name)).toBe(false);
 });

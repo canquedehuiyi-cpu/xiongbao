@@ -6,6 +6,7 @@ import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { hardModelOf } from "../../shared/hard-model";
 import { lightModelOf } from "../../shared/light-model";
+import { isOwnersMachineTool } from "../../shared/local-tools";
 import { workOwner } from "../../shared/work-owner";
 import { createActivityStore } from "./activity/activity";
 import {
@@ -1800,7 +1801,9 @@ await startupLifecycle.run(async (startup) => {
           : {
               ownersMachine: {
                 resolve: personDevices.forBot,
-                transport: createRunnerTransport(deviceChannel),
+                transport: createRunnerTransport(deviceChannel, {
+                  connectedOnly: true,
+                }),
               },
             }),
         /*
@@ -4707,6 +4710,7 @@ await startupLifecycle.run(async (startup) => {
     ownerUserId: string,
     agentId: string,
     initiator: AuditInitiator,
+    localToolsReadFailure: "none" | "throw" = "none",
   ) => {
     const actor = await actorFor(ownerUserId);
     const profile = await agentProfileStore.get(actor, agentId);
@@ -4721,15 +4725,20 @@ await startupLifecycle.run(async (startup) => {
           auditStore: bootAuditStore,
           ...(signInService ? { signIn: signInService } : {}),
           machine: computerMachine,
-          // A failed read is tried again, never taken for "no machine", which would refuse for good.
-          apps: await usesDeviceApps(agentId, actor.id, "throw"),
+          apps: await usesDeviceApps(agentId, actor.id, localToolsReadFailure),
         })
       : [];
   };
   const executeApprovedAction = createApprovedActionExecutor({
     sourceFor: sourceForCoordinationRun,
     gate: approvalService.gate,
-    computerTools: approvalComputerTools,
+    computerTools: (actorId, botId, initiator, toolName) =>
+      approvalComputerTools(
+        actorId,
+        botId,
+        initiator,
+        isOwnersMachineTool(toolName) ? "throw" : "none",
+      ),
     hostTools: ({ actorId, botId, initiator }) =>
       hostAccessTools({
         broker: hostAccessBroker,
@@ -7190,7 +7199,7 @@ await startupLifecycle.run(async (startup) => {
                 const target =
                   computerMachine === "device"
                     ? deviceSelector.peek(agentId, owner, machines)
-                    : personDevices.peek(owner, machines);
+                    : personDevices.among(owner, machines);
                 if (target) result.set(agentId, target);
               }
               return result;

@@ -170,11 +170,13 @@ export function createDeviceSelector(
 }
 
 export type PersonDeviceSelector = {
-  /** The machine every coworker of this Bot's owner sees now, remembered as the owner's. */
+  /** The machine every coworker of this Bot's owner sees now. */
   forBot: (botId: string) => Promise<DispatchTarget>;
-  /** What {@link forBot} would answer for a Bot of `tenantId`, WITHOUT remembering it. */
-  peek: (tenantId: string, devices: DeviceCandidate[]) => DispatchTarget | null;
+  /** The same answer for a person whose machines are already read, null when they have none. */
+  among: (tenantId: string, devices: PersonDevice[]) => DispatchTarget | null;
 };
+
+export type PersonDevice = DeviceCandidate & { pairedAt: Date };
 
 /**
  * Which of a person's machines their coworkers look at and act on in cloud mode, where a paired
@@ -182,45 +184,43 @@ export type PersonDeviceSelector = {
  *
  * Not the task selector above, which spreads work over machines and keeps it with one that is away,
  * because the queue holds it there. "The window on my computer" is the same computer whichever
- * coworker is asked, and nothing done to a desktop is ever queued. So there is one machine per
- * PERSON: the one in use is kept while it is connected here or was heard from just now (a short drop
- * must not move a task to another desk), and once it is gone the next one takes over: a connected
- * machine first, then one the screen calls online, then the most recently seen.
+ * coworker is asked, and nothing here is ever queued. So there is one machine per PERSON: of those
+ * connected here or heard from just now, the one paired last; with none, the one heard from last.
+ *
+ * Worked out afresh from what is stored and remembered nowhere, so a restart, another replica and the
+ * line above the input box all give the same answer. "Heard from just now" keeps a short drop from
+ * moving a task to another desk.
  */
-export function createPersonDeviceSelector(
-  options: Pick<DeviceSelectorOptions, "ownerOf" | "devicesOf" | "isReachable">,
-): PersonDeviceSelector {
-  const inUse = new Map<string, string>();
-
-  const choose = (tenantId: string, devices: DeviceCandidate[]) => {
-    const reachable = (device: DeviceCandidate) =>
-      options.isReachable({ tenantId, deviceId: device.deviceId });
-    const kept = devices.find(
-      (device) => device.deviceId === inUse.get(tenantId),
-    );
-    if (kept && (kept.online || reachable(kept))) return kept.deviceId;
-    return (
-      devices.find(reachable) ??
-      devices.find((device) => device.online) ??
-      devices[0]
-    )?.deviceId;
+export function createPersonDeviceSelector(options: {
+  ownerOf: DeviceSelectorOptions["ownerOf"];
+  /** The person's registered machines, most recently seen first. */
+  devicesOf: (tenantId: string) => Promise<PersonDevice[]>;
+  isReachable: DeviceSelectorOptions["isReachable"];
+}): PersonDeviceSelector {
+  const among: PersonDeviceSelector["among"] = (tenantId, devices) => {
+    const [latest] = devices
+      .filter(
+        (device) =>
+          device.online ||
+          options.isReachable({ tenantId, deviceId: device.deviceId }),
+      )
+      .sort(
+        (a, b) =>
+          b.pairedAt.getTime() - a.pairedAt.getTime() ||
+          a.deviceId.localeCompare(b.deviceId),
+      );
+    const device = latest ?? devices[0];
+    return device ? { tenantId, deviceId: device.deviceId } : null;
   };
 
   return {
+    among,
     async forBot(botId) {
       const tenantId = await options.ownerOf(botId);
       if (!tenantId) throw new ComputerUnavailableError(noTenant(botId));
-      const deviceId = choose(tenantId, await options.devicesOf(tenantId));
-      if (!deviceId) {
-        inUse.delete(tenantId);
-        throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
-      }
-      inUse.set(tenantId, deviceId);
-      return { tenantId, deviceId };
-    },
-    peek(tenantId, devices) {
-      const deviceId = choose(tenantId, devices);
-      return deviceId ? { tenantId, deviceId } : null;
+      const target = among(tenantId, await options.devicesOf(tenantId));
+      if (!target) throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
+      return target;
     },
   };
 }
@@ -232,9 +232,10 @@ export function createPersonDeviceSelector(
  * deployment offers them only once the owner has paired a machine: everything else a coworker does
  * there needs none, so without one these tools could only ever be refused.
  *
- * A read that fails is not "no machine". Carrying out an approved action passes `throw`, so the
- * approval is tried again instead of being refused for good; a turn goes on without the tools and
- * the failure is reported.
+ * A read that fails is not "no machine". An ordinary turn goes on without the tools and the failure
+ * is reported. Carrying out an approved call of one of these tools passes `throw`: the re-check before
+ * the action is then tried again, instead of the approval being refused for good because the tool
+ * looked withdrawn.
  */
 export function createLocalToolsRule(options: {
   /** Device mode: every coworker already works on its owner's machine. */

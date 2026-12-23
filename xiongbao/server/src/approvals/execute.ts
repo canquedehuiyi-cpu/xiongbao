@@ -26,10 +26,12 @@ export type ApprovedActionDependencies = {
     initiator: AuditInitiator;
   }): Promise<unknown>;
   gate(candidate: ApprovalCandidate): Promise<unknown>;
+  /** `toolName`: the tool the approval is for. */
   computerTools(
     actorId: string,
     botId: string,
     initiator: AuditInitiator,
+    toolName: string,
   ): Promise<HeadlessTool[]>;
   hostTools(input: {
     actorId: string;
@@ -132,6 +134,7 @@ export function createApprovedActionExecutor(deps: ApprovedActionDependencies) {
       action.actorId,
       action.botId,
       initiator,
+      snapshot.toolName,
     );
     if (snapshot.toolName.startsWith("computer_")) {
       const tool = computer.find(
