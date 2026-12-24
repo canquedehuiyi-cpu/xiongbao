@@ -767,6 +767,8 @@ const TEXT_ONLY = /-spark\b/;
 export const KNOWN_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
   "deepseek-chat": 128_000,
   "deepseek-reasoner": 128_000,
+  // Today's Flash (V4.1), read on 2026-12-24. The v4-flash name is retired and answered by it.
+  "deepseek-flash": 1_000_000,
   "deepseek-v4-flash": 1_000_000,
   "deepseek-v4-pro": 1_000_000,
   "qwen-max": 131_072,
