@@ -1,5 +1,5 @@
 /**
- * The window's 「版本」 row (ui/update.js): what each updater state says and whether it offers a button.
+ * The window's 「设备端版本」 row (ui/update.js): what each updater state says and whether it offers a button.
  */
 import { expect, test } from "bun:test";
 import { describeUpdate, updateNow } from "../ui/update.js";

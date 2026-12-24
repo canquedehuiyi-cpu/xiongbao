@@ -1,5 +1,5 @@
 /**
- * The 「版本」 row and its button, from the shell's `update` status (src-tauri/src/update.rs), with
+ * The 「设备端版本」 row and its button, from the shell's `update` status (src-tauri/src/update.rs), with
  * nothing that needs a window, so `tests/update.test.ts` can check it under Bun. `main.js` wires it.
  */
 
