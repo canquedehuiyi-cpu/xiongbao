@@ -38,7 +38,7 @@ import {
   agentQueryOptions,
 } from "@/lib/agents/queries";
 import { firstMessagePreview, useStartChannel } from "@/lib/channels/start";
-import { modelCatalogueQueryOptions } from "@/lib/models/queries";
+import { useEveryModel } from "@/lib/models/choices";
 import { useDraftModel } from "@/lib/models/run-model";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
 import { searchTextEntry } from "@/lib/search-text";
@@ -367,11 +367,11 @@ function NewConversation({
     !group &&
     selected.length === 1 &&
     selected[0]?.runsOnXiongBaoModel === true;
-  const models = useQuery({
-    ...modelCatalogueQueryOptions(),
+  const models = useEveryModel({
     enabled: pickable,
+    library: selected[0]?.builtIn === true && !selected[0].endpoint,
   });
-  const draftModel = useDraftModel(pickable ? models.data : undefined);
+  const draftModel = useDraftModel(models);
   // A group's first message goes to all of its employees, so no one employee's commands are offered.
   const skillCommands = useSkillCommands(
     group ? "" : (recipients[0]?.id ?? ""),
@@ -595,7 +595,7 @@ function NewConversation({
           // 只有一位收件员工、它绑定了模型时只读显示绑定的那个；群组照旧让人选。
           <ComposerModel
             agent={group ? null : (selected[0] ?? null)}
-            catalogue={pickable ? models.data : undefined}
+            catalogue={models}
             onChange={draftModel.choose}
             value={draftModel.value}
           />

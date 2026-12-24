@@ -145,6 +145,7 @@ describe("模型状态", () => {
   test("来源五种", () => {
     expect(MODEL_SOURCE_LABEL).toEqual({
       deployment_default: "部署默认模型",
+      deployment_model: "员工设置里选的部署模型",
       model_library: "我的模型库",
       platform_pool: "平台体验模型",
       conversation: "随对话里选的模型；没选时用部署默认",

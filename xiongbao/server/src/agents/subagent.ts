@@ -48,6 +48,7 @@ import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import { createTurnRunner } from "@xiongbao/toolkit/run-turn";
 import { Observable } from "rxjs";
 import { z } from "zod";
+import { modelPickRef } from "../../../shared/model-pick";
 import { currentApprovalContext } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
 import { REFUSAL_MARKER } from "../plugins/tools";
@@ -374,6 +375,12 @@ export type SubagentModels = {
     ownerUserId: string,
     botId: string,
   ) => Promise<string | undefined>;
+  /** 难任务模型是模型库的一条或平台体验模型时，它叫什么；这位员工现在用不了是 null。不给就都用不了。 */
+  hardModelLabel?: (
+    ownerUserId: string,
+    botId: string,
+    value: string,
+  ) => Promise<string | null>;
   /** 让这条线程的这一次运行用这个模型；返回的函数撤销它（运行结束时调用）。 */
   pin: (threadId: string, model: string) => () => void;
 };
@@ -448,18 +455,30 @@ export function createSubagents(options: {
            * "hard" 退回平时的模型，在结果里说明。
            */
           let pinned: string | undefined;
+          // 结果里写给人和员工看的名字：模型库的一条不写编号。
+          let pinnedName: string | undefined;
           let modelNote: string | undefined;
           if (options.models && parsed.data.model?.trim()) {
+            const hardModel = await options.models.hardModelOf(
+              parent.actorId,
+              parent.botId,
+            );
             const chosen = resolveSubagentModel({
               requested: parsed.data.model,
-              hardModel: await options.models.hardModelOf(
-                parent.actorId,
-                parent.botId,
-              ),
+              hardModel,
               allowed: await options.models.allowed(parent.actorId),
+              hardModelLabel:
+                hardModel !== undefined && modelPickRef(hardModel) !== null
+                  ? await options.models.hardModelLabel?.(
+                      parent.actorId,
+                      parent.botId,
+                      hardModel,
+                    )
+                  : null,
             });
             if (chosen.refusal) return `${REFUSAL_MARKER} ${chosen.refusal}`;
             pinned = chosen.use;
+            pinnedName = chosen.label ?? chosen.use;
             modelNote = chosen.note;
           }
           /*
@@ -583,7 +602,7 @@ export function createSubagents(options: {
           const answer = (result: SubagentResult) =>
             JSON.stringify({
               ...result,
-              ...(pinned ? { model: pinned } : {}),
+              ...(pinnedName ? { model: pinnedName } : {}),
               ...(modelNote ? { modelNote } : {}),
             });
           /*

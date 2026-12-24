@@ -59,7 +59,11 @@ export type AgentModelResolver = (
    * 期七：`ignoreBinding` 不取员工在模型库里的绑定，只给 `deployment` 的计量版本（子代理指定了别的模型）。
    * 没给 `deployment` 时没有可给的，答 `null`。
    */
-  options?: { ignoreBinding?: boolean },
+  options?: {
+    ignoreBinding?: boolean;
+    /** 这一次运行指定用的模型库条目或平台体验模型，代替员工自己的绑定；用不了就当没有绑定。 */
+    pick?: BindingPick;
+  },
 ) => Promise<LanguageModel | null>;
 
 /**
@@ -209,9 +213,11 @@ async function bindingFor(
   database: Database,
   agentId: string,
   environment: PoolKeyEnvironment,
+  pick?: BindingPick,
 ): Promise<Binding | null> {
   return (
-    (await bindingsFor(database, [agentId], environment)).get(agentId) ?? null
+    (await bindingsFor(database, [agentId], environment, pick)).get(agentId) ??
+    null
   );
 }
 
@@ -225,20 +231,12 @@ async function bindingsFor(
   database: Database,
   agentIds: readonly string[],
   environment: PoolKeyEnvironment,
+  /** Judged in place of each coworker's own binding; see {@link BindingPick}. */
+  pick?: BindingPick,
 ): Promise<Map<string, Binding | null>> {
   const ids = [...new Set(agentIds)];
   const result = new Map<string, Binding | null>(ids.map((id) => [id, null]));
   if (ids.length === 0) return result;
-  const profiles = await database
-    .select({
-      agentId: agentProfiles.agentId,
-      tenantId: agentProfiles.tenantId,
-      ownerUserId: agentProfiles.ownerUserId,
-      modelRef: agentProfiles.modelRef,
-      platformModelRef: agentProfiles.platformModelRef,
-    })
-    .from(agentProfiles)
-    .where(inArray(agentProfiles.agentId, ids));
 
   /** What each coworker would be bound to, before the rows behind it are read. */
   const library: {
@@ -247,7 +245,39 @@ async function bindingsFor(
     expected: string | null;
   }[] = [];
   const pool: { agentId: string; payer: string; poolId: string }[] = [];
+  if (pick?.by === "person") {
+    // The person's own row and their own plan, whoever the coworker belongs to: nobody's frame, no model.
+    const person = currentTenant();
+    if (isPersonTenant(person))
+      for (const agentId of ids)
+        if (pick.kind === "library")
+          library.push({ agentId, modelRef: pick.modelRef, expected: person });
+        else pool.push({ agentId, payer: person, poolId: pick.poolId });
+  }
+  const profiles =
+    pick?.by === "person"
+      ? []
+      : await database
+          .select({
+            agentId: agentProfiles.agentId,
+            tenantId: agentProfiles.tenantId,
+            ownerUserId: agentProfiles.ownerUserId,
+            modelRef: agentProfiles.modelRef,
+            platformModelRef: agentProfiles.platformModelRef,
+          })
+          .from(agentProfiles)
+          .where(inArray(agentProfiles.agentId, ids));
   for (const profile of profiles) {
+    const modelRef = pick
+      ? pick.kind === "library"
+        ? pick.modelRef
+        : null
+      : profile.modelRef;
+    const platformModelRef = pick
+      ? pick.kind === "pool"
+        ? pick.poolId
+        : null
+      : profile.platformModelRef;
     /*
      * A TEAM Bot (G01-E, plan §2.4) is stamped `team`, which is nobody and cannot be billed. Its
      * owner's private library model is the owner's key, so it is used only when the owner is the one
@@ -260,8 +290,8 @@ async function bindingsFor(
     const owner = isPersonTenant(profile.ownerUserId)
       ? profile.ownerUserId
       : null;
-    if (!profile.modelRef) {
-      if (!profile.platformModelRef) continue;
+    if (!modelRef) {
+      if (!platformModelRef) continue;
       const payer = !team
         ? profile.tenantId
         : isPersonTenant(frame)
@@ -274,14 +304,14 @@ async function bindingsFor(
         pool.push({
           agentId: profile.agentId,
           payer,
-          poolId: profile.platformModelRef,
+          poolId: platformModelRef,
         });
       continue;
     }
     if (team && (!owner || frame !== owner)) continue;
     library.push({
       agentId: profile.agentId,
-      modelRef: profile.modelRef,
+      modelRef,
       expected: team ? owner : profile.tenantId,
     });
   }
@@ -442,6 +472,56 @@ export type BindingRef =
   | { kind: "pool"; poolId: string };
 
 /**
+ * A model named for one run in place of the coworker's own binding, and whose choice it is, which is
+ * what decides whose library row and whose plan it is judged by:
+ *  - `employee`: a setting on the coworker (its 难任务模型), judged exactly as its own binding is;
+ *  - `person`: the pick of the person asking, for one conversation: their own library and plan, whoever
+ *    the coworker belongs to.
+ */
+export type BindingPick = BindingRef & { by: "employee" | "person" };
+
+/** What a pick is called: `provider/model` as the allowlist and the usage row spell it, and its label. */
+export type PickedBinding = { name: string; label: string };
+
+/**
+ * Whether a run of this coworker could speak `pick` right now, and what to call it: null for every
+ * reason the run would not (switched off, somebody else's, a revoked key, a plan that does not reach
+ * it). Reads no key. `agentId` matters only to an `employee` pick.
+ */
+export async function pickedBinding(
+  database: Database,
+  agentId: string,
+  pick: BindingPick,
+  environment: PoolKeyEnvironment = process.env,
+): Promise<PickedBinding | null> {
+  const binding = await bindingFor(database, agentId, environment, pick);
+  if (!binding) return null;
+  const name = `${binding.provider}/${binding.modelName}`;
+  if (binding.kind === "pool") {
+    const [row] = await database
+      .select({ label: platformModelPool.label })
+      .from(platformModelPool)
+      .where(eq(platformModelPool.id, binding.poolId))
+      .limit(1);
+    return { name, label: row?.label?.trim() || binding.modelName };
+  }
+  const [row] = await database
+    .select({
+      label: modelRegistry.label,
+      revokedAt: credentialRows.revokedAt,
+    })
+    .from(modelRegistry)
+    .innerJoin(
+      credentialRows,
+      eq(credentialRows.id, modelRegistry.credentialId),
+    )
+    .where(eq(modelRegistry.id, binding.modelRef))
+    .limit(1);
+  if (!row || row.revokedAt) return null;
+  return { name, label: row.label?.trim() || binding.modelName };
+}
+
+/**
  * What each coworker's run will be bound to, by the same decision the runtime makes (`bindingsFor`,
  * with {@link poolBindingFrom}'s eligibility for a pool row: switched on, open to the payer's plan, a
  * key configured), read without touching any key. `null` means the run falls back to the deployment's
@@ -593,7 +673,11 @@ export async function meteringTenantsFor(
  * binding" from "could not read it" (the model preflight, 交付前审计 F03). A key that will not decrypt is
  * no binding either way.
  */
-export type AgentModelRead = { strict?: boolean };
+export type AgentModelRead = {
+  strict?: boolean;
+  /** Resolve this instead of the coworker's own binding. */
+  pick?: BindingPick;
+};
 
 /** The model a coworker's run will speak with, and its `provider/model` name, decided together. */
 export type ResolvedAgentModel = { model: LanguageModel; name: string };
@@ -631,12 +715,15 @@ export function createNamedAgentModelResolver(
   return async (agentId, read = {}) => {
     // A binding that will not read falls back to the deployment's model, but a missing tenant frame
     // is the caller's bug and must not pass as "unbound". A strict read lets the failure through.
-    const binding = await bindingFor(database, agentId, environment).catch(
-      (error) => {
-        if (error instanceof TenantContextError || read.strict) throw error;
-        return null;
-      },
-    );
+    const binding = await bindingFor(
+      database,
+      agentId,
+      environment,
+      read.pick,
+    ).catch((error) => {
+      if (error instanceof TenantContextError || read.strict) throw error;
+      return null;
+    });
     if (!binding) return null;
     if (binding.kind === "pool") {
       return poolModel(
@@ -859,14 +946,18 @@ export function createAgentModelResolver(
  * naming the deployment's model, as they always did.
  */
 export function modelOf(
-  resolve: (agentId: string) => Promise<ResolvedAgentModel | null>,
+  resolve: (
+    agentId: string,
+    read?: AgentModelRead,
+  ) => Promise<ResolvedAgentModel | null>,
   sink?: ModelTokenCallSink,
   budget?: TokenBudgetGate,
 ): AgentModelResolver {
   return async (agentId, deployment, options) => {
     const bound = options?.ignoreBinding
       ? undefined
-      : (await resolve(agentId))?.model;
+      : (await resolve(agentId, options?.pick ? { pick: options.pick } : {}))
+          ?.model;
     if (bound) return bound;
     if (!deployment || !sink) return null;
     return meteredDeploymentModel(deployment, agentId, sink, budget);

@@ -11,6 +11,7 @@ import { agentKeys } from "./queries";
 
 export type ReadinessModelSource =
   | "deployment_default"
+  | "deployment_model"
   | "model_library"
   | "platform_pool"
   | "conversation"

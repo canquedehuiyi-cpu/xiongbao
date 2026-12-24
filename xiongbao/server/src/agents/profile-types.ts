@@ -46,6 +46,11 @@ export type AgentProfile = {
    */
   platformModelRef: string | null;
   /**
+   * Which of the deployment's own models it runs on, by name, when its settings picked one
+   * (`shared/model-pick.ts`). Never set together with the two above; null or absent is the default.
+   */
+  deploymentModel?: string | null;
+  /**
    * Who this coworker is, as its owner wrote it.
    *
    * Null means nothing was ever written, which is not the same as three empty boxes: only the first
@@ -205,6 +210,11 @@ export type CreateAgentInput = Pick<
    * pool's enabled rows and the record tenant's plan, never trusted from the form.
    */
   platformModelRef?: string | null;
+  /**
+   * Which of the deployment's own models it runs on, by name, with the same three-way. The three
+   * clear one another, and naming two is refused. The route has checked it against the catalogue.
+   */
+  deploymentModel?: string | null;
   /**
    * The coworker's persona. Absent on an update leaves it where it is; an object writes it, and the
    * server decides which parts are worth sending to a model at all.

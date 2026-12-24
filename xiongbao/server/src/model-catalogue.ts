@@ -30,6 +30,7 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { type AppVariables, requireAdmin } from "./auth/guards";
 import type { RuntimeModel } from "./copilot";
 import { onModelRejected } from "./model-rejection";
+import type { ModelPick } from "./models/model-picks";
 
 export {
   isModelUnavailableMessage,
@@ -125,6 +126,11 @@ export type RunChoice = {
    * 服务器自己写的那条路（`index.ts` 的子代理模型）才带。见 `RuntimeModel.forced`。
    */
   forced?: boolean;
+  /**
+   * 选的是模型库的一条或平台体验模型（`models/model-picks.ts`），不是目录里的：运行用它，`model` 只是用不了它时
+   * 的退路。`choose` 从不说。
+   */
+  binding?: ModelPick;
 };
 
 /** One model as the listing and the capability data together describe it. */

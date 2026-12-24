@@ -1,8 +1,10 @@
 import { afterAll, expect, test } from "bun:test";
 import { generateText } from "ai";
 import { eq } from "drizzle-orm";
+import { libraryPick } from "../../shared/model-pick";
 import {
   createAgentProfileStore,
+  ModelBindingConflictError,
   ModelBindingNotApplicableError,
   ModelNotInLibraryError,
 } from "../src/agents/profile-store";
@@ -16,6 +18,7 @@ import {
   modelRegistry,
   users,
 } from "../src/db/schema";
+import { createModelPicks } from "../src/models/model-picks";
 import {
   boundModelName,
   createAgentModelResolver,
@@ -449,6 +452,145 @@ test("a model from another tenant's library is refused as a binding", async () =
         .where(eq(agentProfiles.agentId, coworker)),
     ),
   ).toEqual([{ modelRef: null }]);
+
+  await cleanup();
+});
+
+test("one of the deployment's own models by name: written, exclusive with a library model, and cleared", async () => {
+  const actor = await newPerson(tenantA);
+  const store = createAgentProfileStore(db, undefined);
+  const model = await connectModel(tenantA, "openai", "gpt-6");
+  const coworker = await newCoworker(
+    tenantA,
+    `${marker}-named`,
+    model,
+    "built_in",
+    actor.id,
+  );
+  let offered = ["deepseek-flash"];
+  const picks = createModelPicks({
+    database: db,
+    allowed: async () => offered,
+  });
+  const update = (input: Record<string, unknown>) =>
+    runAsTenant(tenantA, () =>
+      store.update(actor, coworker, { ...form, ...input }),
+    );
+  const speaks = () =>
+    runAsTenant(tenantA, () => picks.employeeModel(coworker));
+
+  const named = await update({ deploymentModel: "deepseek-flash" });
+  expect(named).toMatchObject({
+    deploymentModel: "deepseek-flash",
+    modelRef: null,
+    platformModelRef: null,
+  });
+  expect(await speaks()).toBe("deepseek-flash");
+  // Its library model no longer answers for it.
+  expect(await runAsTenant(tenantA, () => resolveModel(coworker))).toBeNull();
+  // A save that says nothing about the model leaves it.
+  expect((await update({ name: "开发者" })).deploymentModel).toBe(
+    "deepseek-flash",
+  );
+  // Withdrawn from the catalogue: the run takes the default, and the setting stays for its return.
+  offered = [];
+  expect(await speaks()).toBeUndefined();
+  offered = ["deepseek-flash"];
+
+  const bound = await update({ modelRef: model });
+  expect(bound).toMatchObject({ modelRef: model, deploymentModel: null });
+  expect(await speaks()).toBeUndefined();
+  // Clearing the library model does not bring the older name back.
+  expect((await update({ modelRef: null })).deploymentModel).toBeNull();
+
+  await update({ deploymentModel: "deepseek-flash" });
+  expect((await update({ deploymentModel: null })).deploymentModel).toBeNull();
+  expect(await speaks()).toBeUndefined();
+  await expect(
+    update({ modelRef: model, deploymentModel: "deepseek-flash" }),
+  ).rejects.toBeInstanceOf(ModelBindingConflictError);
+
+  const remote = await newCoworker(
+    tenantA,
+    `${marker}-named-remote`,
+    null,
+    "remote_ag_ui",
+    actor.id,
+  );
+  await expect(
+    runAsTenant(tenantA, () =>
+      store.update(actor, remote, {
+        ...form,
+        deploymentModel: "deepseek-flash",
+      }),
+    ),
+  ).rejects.toBeInstanceOf(ModelBindingNotApplicableError);
+
+  await cleanup();
+});
+
+test("a library model picked for one run: whose choice it is decides whose library it comes from", async () => {
+  const own = await connectModel(tenantA, "openai", "gpt-6");
+  const picked = await connectModel(tenantA, "zhipu", "glm-5.3");
+  const foreign = await connectModel(tenantB, "openai", "gpt-foreign");
+  const coworker = await newCoworker(tenantA, `${marker}-picked`, own);
+  const speak = (tenant: string, modelRef: string, by: "employee" | "person") =>
+    runAsTenant(tenant, () =>
+      resolveModel(coworker, undefined, {
+        pick: { kind: "library", modelRef, by },
+      }),
+    );
+
+  // In place of its own binding, which is gpt-6.
+  expect(modelId(await speak(tenantA, picked, "employee"))).toBe("glm-5.3");
+  expect(modelId(await speak(tenantA, picked, "person"))).toBe("glm-5.3");
+  // Somebody else's row is no model, whichever way it is named.
+  expect(await speak(tenantA, foreign, "employee")).toBeNull();
+  expect(await speak(tenantA, foreign, "person")).toBeNull();
+  // The person asking brings their own library, whoever the coworker belongs to.
+  expect(modelId(await speak(tenantB, foreign, "person"))).toBe("gpt-foreign");
+  expect(await speak(tenantB, picked, "person")).toBeNull();
+
+  let allowlist = { enabled: false, models: [] as string[] };
+  const picks = createModelPicks({
+    database: db,
+    allowed: async () => [],
+    allowlist: () => allowlist,
+  });
+  const says = () =>
+    runAsTenant(tenantA, () => picks.binding(libraryPick(picked), "person"));
+  expect(await says()).toMatchObject({
+    name: "zhipu/glm-5.3",
+    label: "glm-5.3",
+  });
+  // The administrator's list is not got around by picking from another shelf.
+  allowlist = { enabled: true, models: ["openai/gpt-6"] };
+  expect(await says()).toBeNull();
+  allowlist = { enabled: true, models: ["zhipu/glm-5.3"] };
+  expect(await says()).not.toBeNull();
+  // Switched off, then its key withdrawn: neither is offered.
+  await runAsTenant(tenantA, () =>
+    db
+      .update(modelRegistry)
+      .set({ enabled: false })
+      .where(eq(modelRegistry.id, picked)),
+  );
+  expect(await says()).toBeNull();
+  expect(await speak(tenantA, picked, "person")).toBeNull();
+  await runAsTenant(tenantA, () =>
+    db
+      .update(modelRegistry)
+      .set({ enabled: true })
+      .where(eq(modelRegistry.id, picked)),
+  );
+  await runAsTenant(tenantA, () =>
+    db.update(credentials).set({ revokedAt: new Date() }),
+  );
+  expect(await says()).toBeNull();
+  // A deployment model's name is the catalogue's to judge, not this one's.
+  expect(
+    await runAsTenant(tenantA, () => picks.binding("deepseek-flash", "person")),
+  ).toBeNull();
 
   await cleanup();
 });

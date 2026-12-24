@@ -12,6 +12,7 @@ import {
   deepSeekLanguageModel,
   isDeepSeekEndpoint,
 } from "./models/deepseek-thinking";
+import type { ModelPick } from "./models/model-picks";
 import type { DeploymentModel } from "./models/runtime-resolver";
 
 export type RuntimeModel = {
@@ -38,6 +39,8 @@ export type RuntimeModel = {
    * 模型前面：派活的人要的就是这一个。对话里的选择从不带它。见 {@link modelForRun}、`bindingFor`。
    */
   forced?: boolean;
+  /** 这一次运行选的是模型库的一条或平台体验模型，见 `RunChoice.binding`。 */
+  binding?: ModelPick;
 };
 
 /** Optional desktop environment values may be present but blank; SDKs treat them as URLs. */

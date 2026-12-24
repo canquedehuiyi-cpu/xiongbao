@@ -8,7 +8,8 @@
  * - `PUT /:agentId/hard-model`：写，body `{ hardModel: string | null }`，空或 null 是清掉。只有能编辑这位员工的人
  *   （它的主人，或管理员）能改，别人 403；找不到、看不到的员工 404。
  *
- * 能选的模型和对话里模型选择器是同一份目录（管理员的白名单已算在里面，`allowed`）：不在里面的名字 400，不存。
+ * 能选的和「模型」那一项一样：部署的模型目录（管理员的白名单已算在里面，`allowed`）、模型库和平台体验模型
+ * （`shared/model-pick.ts` 的写法，`usable`）。现在用不了的 400，不存。
  * 外部员工（`device_acp`）不派子代理，没有这个设置，读和写都是 400。
  */
 import { eq, sql } from "drizzle-orm";
@@ -16,6 +17,7 @@ import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
 import { HARD_MODEL_KEY, hardModelOf } from "../../../shared/hard-model";
+import { modelPickRef } from "../../../shared/model-pick";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import type { Database } from "../db/client";
@@ -80,6 +82,8 @@ export function createHardModelRoutes(deps: {
   };
   /** 本租户可用的模型名：对话里模型选择器那份目录。 */
   allowed: () => Promise<readonly string[]>;
+  /** 模型库的一条或平台体验模型，这位员工现在用得了吗。在调用方的租户帧里问。不给就都用不了。 */
+  usable?: (agentId: string, value: string) => Promise<boolean>;
   requireUser: MiddlewareHandler<Ctx>;
   auditStore?: AuditStore;
 }) {
@@ -120,10 +124,20 @@ export function createHardModelRoutes(deps: {
     if (saved.type === "device_acp")
       return context.json({ error: HARD_MODEL_EXTERNAL_REFUSAL }, 400);
     if (wanted !== null) {
-      const allowed = await deps.allowed();
-      if (!allowed.includes(wanted))
+      const picked = modelPickRef(wanted) !== null;
+      const offered = picked
+        ? await runAsTenant(
+            actor.id,
+            async () => (await deps.usable?.(agentId, wanted)) ?? false,
+          )
+        : (await deps.allowed()).includes(wanted);
+      if (!offered)
         return context.json(
-          { error: `模型「${wanted}」不在可用的模型里，请从列表里选一个。` },
+          {
+            error: picked
+              ? "这位员工现在用不了这个模型，请从列表里另选一个。"
+              : `模型「${wanted}」不在可用的模型里，请从列表里选一个。`,
+          },
           400,
         );
     }

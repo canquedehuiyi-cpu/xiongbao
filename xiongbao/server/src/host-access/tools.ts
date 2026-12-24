@@ -183,13 +183,33 @@ export function noFolders(): string {
     : "This Bot has no folders it can read right now. Folder access ends when the system stops. An admin gives a Bot a folder with Choose folder in Admin → Computers.";
 }
 
-export function hostAccessTools(options: {
+type HostAccessToolOptions = {
   broker: HostAccessBroker;
   botId: string;
   actorId: string;
   auditStore?: AuditStore;
   initiator?: AuditInitiator;
-}): GrantedTool[] {
+};
+
+/**
+ * The folder tools a run is offered: none where nobody can share a folder.
+ *
+ * A folder is shared through the desktop folder worker, which only answers a server that was given its
+ * token. On a server without one, `host_list_folders` could only ever refuse, and a model asked to look
+ * at 「我的电脑」 called it, read the refusal and told the person to find an administrator, while the
+ * desktop tools for their paired computer sat unused (真机验收 2026-12-24).
+ */
+export function offeredHostAccessTools(
+  options: HostAccessToolOptions & {
+    /** Whether this server was given the folder worker's token, so a folder can be shared at all. */
+    sharesFolders: boolean;
+  },
+): GrantedTool[] {
+  const { sharesFolders, ...rest } = options;
+  return sharesFolders ? hostAccessTools(rest) : [];
+}
+
+export function hostAccessTools(options: HostAccessToolOptions): GrantedTool[] {
   const { broker, botId, actorId } = options;
   const status = broker.statusFor(actorId);
   const grants = status.grants.filter(

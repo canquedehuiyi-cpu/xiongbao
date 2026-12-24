@@ -152,7 +152,7 @@ import {
   readThreadMessages,
   withCurrentA2uiVersions,
 } from "@/lib/copilot/thread-messages";
-import { modelCatalogueQueryOptions } from "@/lib/models/queries";
+import { useEveryModel } from "@/lib/models/choices";
 import { useConversationModel } from "@/lib/models/run-model";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
 import { reportIfQuotaError } from "@/lib/quota/guidance";
@@ -1133,14 +1133,11 @@ export function ChannelChat({
    * The model this conversation's Bot answers on. Only a Bot that runs inside XiongBao uses XiongBao's
    * model, so only it gets a picker; a Bot on its own framework picks its own model.
    */
-  const models = useQuery({
-    ...modelCatalogueQueryOptions(),
+  const models = useEveryModel({
     enabled: botProfile?.runsOnXiongBaoModel === true,
+    library: botProfile?.builtIn === true && !botProfile.endpoint,
   });
-  const runModel = useConversationModel(
-    channel.id,
-    botProfile?.runsOnXiongBaoModel ? models.data : undefined,
-  );
+  const runModel = useConversationModel(channel.id, models);
   /*
    * History is the snapshot, the stored thread AND the voice archive. The transcript shows none of
    * it until all three are in, so it lands once at the bottom instead of drawing the conversation
@@ -1796,7 +1793,11 @@ export function ChannelChat({
    */
   const boundEnvironment = useQuery({
     ...sidebarQueryOptions(sidebarSource),
-    enabled: Boolean(botProfile?.modelRef || botProfile?.platformModelRef),
+    enabled: Boolean(
+      botProfile?.modelRef ||
+        botProfile?.platformModelRef ||
+        botProfile?.deploymentModel,
+    ),
     refetchInterval: false,
   }).data?.environment;
 
@@ -2156,9 +2157,7 @@ export function ChannelChat({
               <ComposerModel
                 agent={botProfile ?? null}
                 boundLabel={boundEnvironment?.model?.label ?? null}
-                catalogue={
-                  botProfile?.runsOnXiongBaoModel ? models.data : undefined
-                }
+                catalogue={models}
                 disabled={!channel.active}
                 onChange={runModel.choose}
                 saving={runModel.saving}

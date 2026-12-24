@@ -25,6 +25,7 @@ import type { RuntimeModel } from "../copilot";
 import type { Database } from "../db/client";
 import { intelligenceChannelMappings } from "../db/schema";
 import type { ModelCatalogueReader, RunChoice } from "../model-catalogue";
+import type { ModelPick } from "../models/model-picks";
 
 export class ModelChoiceError extends Error {
   constructor(
@@ -49,6 +50,12 @@ export function createModelChoices(deps: {
   database: Database;
   model: RuntimeModel;
   catalogue: ModelCatalogueReader;
+  /**
+   * A pick of the person's own library or of a platform experience model (`models/model-picks.ts`):
+   * what it is while they may use it, null otherwise, which is then a pick no longer offered. Absent,
+   * only the catalogue's models can be picked.
+   */
+  binding?: (value: string) => Promise<ModelPick | null>;
   /** Injected so a test can flip it; the deployment reads the admin switch. */
   enabled?: () => boolean;
 }) {
@@ -67,6 +74,9 @@ export function createModelChoices(deps: {
   async function shown(saved: Saved | undefined): Promise<ConversationModel> {
     const pick = applicable(saved);
     if (!pick) return { model: null, effort: null };
+    // Its own endpoint's model: XiongBao does not know its efforts, so it has none to show.
+    if (pick.model && (await deps.binding?.(pick.model)))
+      return { model: pick.model, effort: null };
     const choice = await catalogue.choose(pick);
     const read = await catalogue.read();
     return {
@@ -120,12 +130,20 @@ export function createModelChoices(deps: {
         picked.model === null || picked.model === current.default
           ? null
           : picked.model;
-      if (nextModel !== null && !(await catalogue.allows(nextModel)))
+      const binding =
+        nextModel === null ? null : ((await deps.binding?.(nextModel)) ?? null);
+      if (
+        nextModel !== null &&
+        !binding &&
+        !(await catalogue.allows(nextModel))
+      )
         throw new ModelChoiceError(
           "That model isn't available. Pick another one.",
           400,
         );
-      const efforts = await catalogue.effortsFor(nextModel ?? current.default);
+      const efforts = binding
+        ? []
+        : await catalogue.effortsFor(nextModel ?? current.default);
       if (picked.effort !== null && !efforts.includes(picked.effort))
         throw new ModelChoiceError(
           "That model can't think at that level. Pick another one.",
@@ -182,10 +200,15 @@ export function createModelChoices(deps: {
             )
             .limit(1)
         : [];
-      return catalogue.choose(
-        applicable(row?.saved),
+      const pick = applicable(row?.saved);
+      const binding = pick?.model
+        ? ((await deps.binding?.(pick.model)) ?? null)
+        : null;
+      const choice = await catalogue.choose(
+        pick,
         options.unattended ? "high" : undefined,
       );
+      return binding ? { ...choice, binding } : choice;
     },
   };
 }

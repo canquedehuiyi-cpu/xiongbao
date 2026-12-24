@@ -888,6 +888,22 @@ describe("发送区的模型", () => {
     expect(await pool.view.findByText("glm-4.6")).toBeTruthy();
   });
 
+  test("员工设置里选了部署的某个模型：和绑定一样只读，写那个模型", async () => {
+    const { view } = drawModel(
+      seededClient({
+        readiness: readiness({
+          model: "deepseek/deepseek-flash",
+          source: "deployment_model",
+        }),
+      }),
+      agent({ deploymentModel: "deepseek-flash" }),
+    );
+    expect(await view.findByText("deepseek-flash")).toBeTruthy();
+    expect(
+      view.container.querySelector("[data-slot=composer-model]"),
+    ).toBeNull();
+  });
+
   test("哪里都找不到显示名时才写模型标识", () => {
     expect(boundModelLabel(boundLibrary, onLaptop)).toBe("DeepSeek 推理");
     expect(boundModelLabel(boundLibrary, { model: null })).toBeNull();

@@ -2435,6 +2435,38 @@ async function buildAgent(
     if (picked === model || !resolveAgentModel || model.plan)
       return { runModel: picked, runAgentModel: agentModel };
     /*
+     * 选的是模型库的一条或平台体验模型：和绑定的模型一样，按它自己的密钥和计量走，这一轮也和绑定时一样说成
+     * 部署的。对话里选的排在员工的绑定后面；服务器为这一次定的（难任务模型）排在前面。取不出来就当没选。
+     */
+    if (picked.binding) {
+      try {
+        const own = picked.forced ? null : await resolveAgentModel(agent.id);
+        const bound =
+          own ??
+          (await resolveAgentModel(agent.id, undefined, {
+            pick: picked.binding.pick,
+          }));
+        if (bound) return { runModel: model, runAgentModel: bound };
+      } catch {
+        // Never log the thrown value: database errors can contain connection details or row contents.
+        console.error({
+          error: "agent_model_binding_read_failed",
+          context: { operation: "resolveAgentModel", agentId: agent.id },
+          timestamp: new Date().toISOString(),
+        });
+      }
+      console.info(
+        JSON.stringify({
+          type: "forced-model-fallback",
+          agentId: agent.id,
+          requested: picked.binding.name,
+          reason: "binding_unusable",
+          usedBinding: false,
+        }),
+      );
+      return { runModel: model, runAgentModel: agentModel };
+    }
+    /*
      * 期七：服务器为这一次运行定的模型（子代理的 `model`）排在绑定前面：员工绑了模型库里的模型，
      * 派活的人要的还是这一个。仍然是部署的模型名，按这个人计量，只是不取员工的绑定。
      */
@@ -4061,6 +4093,9 @@ export async function modelForRun(
   // The deployment's own model still gets its name, so the Bot can say what it runs on.
   const label = choice.label ? { label: choice.label } : {};
   const forced = choice.forced ? { forced: true } : {};
+  // A plan's harness speaks only the plan's own models; see `bindingFor`.
+  if (choice.binding && !model.plan)
+    return { ...model, ...forced, binding: choice.binding };
   if (choice.model === model.defaultModel && !choice.effort && !model.plan)
     return { ...model, ...label, ...forced };
   return {

@@ -119,8 +119,12 @@ export type EnterpriseDeps = {
    */
   pickedModel?: (
     actorId: string,
-    threadId: string,
-  ) => Promise<string | undefined>;
+    /** Null where no conversation is asked about: only the Bot's own setting counts then. */
+    threadId: string | null,
+    /** The Bot, whose own setting may name one of the deployment's models and then comes first. */
+    agentId: string,
+    /** A string is one of the deployment's own models; `name` is a whole `provider/model`. */
+  ) => Promise<string | { name: string } | undefined>;
   /** Offboarding: ends sessions and deny-lists, and retires what a person granted. */
   people?: {
     revoke: (userId: string, by: string) => Promise<void>;
@@ -1256,18 +1260,23 @@ export function auditRoutineStore<T extends RoutineLike>(
 /* ------------------------------ headless turns ------------------------------ */
 
 /**
- * `provider/model` a built-in run in this thread answers on: the person's pick for the
- * conversation, or the deployment's own. Same spelling as `builtInModel`.
+ * `provider/model` an unbound built-in run in this thread answers on: the model the Bot's settings
+ * name, else the person's pick for the conversation, else the deployment's own. Same spelling as
+ * `builtInModel`.
  */
 export async function builtInModelFor(
   deps: Pick<EnterpriseDeps, "builtInModel" | "pickedModel">,
   actorId: string,
   threadId: string | null,
+  agentId: string,
 ): Promise<string | undefined> {
   const deployment = deps.builtInModel;
-  if (!deployment || !threadId) return deployment;
-  const picked = await deps.pickedModel?.(actorId, threadId);
-  return picked ? `${deployment.split("/")[0]}/${picked}` : deployment;
+  if (!deployment) return deployment;
+  const picked = await deps.pickedModel?.(actorId, threadId, agentId);
+  if (!picked) return deployment;
+  return typeof picked === "string"
+    ? `${deployment.split("/")[0]}/${picked}`
+    : picked.name;
 }
 
 /**
@@ -1340,6 +1349,7 @@ export async function headlessTurnRefusal(input: {
           controls.deps,
           input.ownerUserId,
           input.threadId ?? null,
+          input.agentId,
         )))
       : undefined;
     if (!model || allowlist.models.includes(model)) return null;
@@ -1515,6 +1525,7 @@ export async function recordHeadlessModelUsage(input: {
             controls.deps,
             input.ownerUserId,
             input.threadId,
+            input.agentId,
           )))
         : undefined;
       const model =

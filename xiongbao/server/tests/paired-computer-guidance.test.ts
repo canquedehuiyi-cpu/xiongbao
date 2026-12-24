@@ -43,6 +43,8 @@ describe("the <paired_computer> section", () => {
     expect(prompt).toContain("call computer_desktop_windows first");
     expect(prompt).toContain("screenshot: true");
     expect(prompt).toContain("only show your own browser");
+    // 早先在同一个对话里说过看不到，升级或重新连上以后要再看一次，不照着旧结论答。
+    expect(prompt).toContain("an earlier reply that you could not may be out");
   });
 
   test("a run without them is not told about a computer it cannot reach", () => {

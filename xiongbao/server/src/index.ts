@@ -7,6 +7,7 @@ import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { hardModelOf } from "../../shared/hard-model";
 import { lightModelOf } from "../../shared/light-model";
 import { isOwnersMachineTool } from "../../shared/local-tools";
+import { modelPickRef } from "../../shared/model-pick";
 import { workOwner } from "../../shared/work-owner";
 import { createActivityStore } from "./activity/activity";
 import {
@@ -414,7 +415,7 @@ import {
   createHostAccessBroker,
   HostAccessRefusedError,
 } from "./host-access/broker";
-import { hostAccessTools } from "./host-access/tools";
+import { hostAccessTools, offeredHostAccessTools } from "./host-access/tools";
 import { startHttpServer } from "./http-server";
 import { githubCallbackRoutes } from "./identity/github-callback";
 import { retireIdentityLinks, retireOwnedAccounts } from "./identity/retire";
@@ -455,6 +456,7 @@ import {
   installDeepSeekThinkingOff,
 } from "./models/deepseek-thinking";
 import { configureImageInputSource } from "./models/image-input";
+import { createModelPicks } from "./models/model-picks";
 import { createModelRoutes, createModelShelf } from "./models/routes";
 import {
   type DeploymentCredential,
@@ -2724,6 +2726,19 @@ await startupLifecycle.run(async (startup) => {
     modelCatalogue.acceptsImagesFor(provider, modelName, baseUrl),
   );
 
+  // 模型库和平台体验模型里的一条、员工设置里选的部署模型，这一次能不能用、叫什么（`models/model-picks.ts`）。
+  const modelPicks = createModelPicks({
+    database,
+    allowed: async () =>
+      (await modelCatalogue.read()).models.map((model) => model.id),
+    ...(config.singleUser
+      ? {}
+      : {
+          allowlist: () =>
+            enterpriseControls()?.snapshot()?.settings.modelAllowlist,
+        }),
+  });
+
   /** 期七：子代理指定了模型的线程（线程编号 → 模型名），只在那一次运行期间有。`createSubagents` 写，选模型时读。 */
   const subagentModelPins = new Map<string, string>();
 
@@ -2732,6 +2747,7 @@ await startupLifecycle.run(async (startup) => {
     database,
     model: runtimeModel,
     catalogue: modelCatalogue,
+    binding: (value) => modelPicks.binding(value, "person"),
   });
 
   const hostAccessBroker = createHostAccessBroker(Date.now, {
@@ -3301,7 +3317,8 @@ await startupLifecycle.run(async (startup) => {
       composioConfigured: Boolean(composioBroker),
       ...(composioBroker ? { directory: () => composioBroker.listApps() } : {}),
     }),
-    ...hostAccessTools({
+    ...offeredHostAccessTools({
+      sharesFolders: Boolean(process.env.XIONGBAO_DESKTOP_HOST_TOKEN),
       broker: hostAccessBroker,
       botId,
       actorId,
@@ -4012,7 +4029,12 @@ await startupLifecycle.run(async (startup) => {
       .from(agents)
       .where(eq(agents.id, agentId))
       .limit(1);
-    const hardModel = hardModelOf(row?.configuration);
+    const saved = hardModelOf(row?.configuration);
+    // 模型库或平台体验模型里的一条按名字说，用不了就当没设置（派过去也只会退回平时的模型）。
+    const hardModel =
+      saved && modelPickRef(saved)
+        ? (await modelPicks.binding(saved, "employee", agentId))?.label
+        : saved;
     const profiles = await agentProfileStore.list(await actorFor(person));
     return {
       ...(hardModel ? { hardModel } : {}),
@@ -4051,6 +4073,12 @@ await startupLifecycle.run(async (startup) => {
             .limit(1);
           return hardModelOf(row?.configuration);
         }),
+      hardModelLabel: (ownerUserId, botId, value) =>
+        runAsTenant(
+          ownerUserId,
+          async () =>
+            (await modelPicks.binding(value, "employee", botId))?.label ?? null,
+        ),
       pin: (threadId, model) => {
         subagentModelPins.set(threadId, model);
         return () => {
@@ -4412,12 +4440,20 @@ await startupLifecycle.run(async (startup) => {
     pickedModelForActor: (actorId, initiator) => async (input, agentId) => {
       // 期七：子代理指定了模型的那条线程，用指定的（排在员工绑定前面）；别的照旧。
       const pinned = subagentModelPins.get(input.threadId);
-      if (pinned)
+      const pinnedBinding =
+        pinned && agentId
+          ? await runAsTenant(actorId, () =>
+              modelPicks.binding(pinned, "employee", agentId),
+            )
+          : null;
+      // 模型库或平台体验模型里的一条，刚好在这会儿用不了：当没指定，用员工平时的模型。
+      if (pinned && (pinnedBinding || !modelPickRef(pinned)))
         return {
           ...(await modelCatalogue.choose(
             { model: pinned },
             isUnattended(runModeOf(initiator)) ? "high" : undefined,
           )),
+          ...(pinnedBinding ? { binding: pinnedBinding } : {}),
           forced: true,
         };
       /*
@@ -4446,6 +4482,15 @@ await startupLifecycle.run(async (startup) => {
           ...(await modelCatalogue.choose({ model: light }, undefined)),
           forced: true,
         };
+      // 员工设置里的「模型」选了部署目录里的一个：和绑定一样，排在对话里选的前面。
+      const own = agentId
+        ? await runAsTenant(actorId, () => modelPicks.employeeModel(agentId))
+        : undefined;
+      if (own)
+        return modelCatalogue.choose(
+          { model: own },
+          isUnattended(runModeOf(initiator)) ? "high" : undefined,
+        );
       return modelChoices.forRun(actorId, input.threadId, {
         unattended: isUnattended(runModeOf(initiator)),
       });
@@ -6557,10 +6602,16 @@ await startupLifecycle.run(async (startup) => {
         // model a run actually speaks — the deployment's, once a binding's key is revoked.
         agentModelName: async (agentId) =>
           (await resolveNamedAgentModel(agentId))?.name ?? null,
-        // The run gate records and judges the model a built-in run will use: the person's pick, or the
-        // default the catalogue chose.
-        pickedModel: async (actorId, threadId) =>
-          (await modelChoices.forRun(actorId, threadId)).model,
+        // The run gate records and judges the model a built-in run will use: the one its settings name,
+        // the person's pick, or the default the catalogue chose.
+        pickedModel: async (actorId, threadId, agentId) => {
+          const own = await runAsTenant(actorId, () =>
+            modelPicks.employeeModel(agentId),
+          );
+          if (own || !threadId) return own;
+          const choice = await modelChoices.forRun(actorId, threadId);
+          return choice.binding ? { name: choice.binding.name } : choice.model;
+        },
         people: peopleStore,
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
       }),
@@ -7165,6 +7216,12 @@ await startupLifecycle.run(async (startup) => {
       database,
       runtime: config.tenantRuntime,
       deploymentModelLabel: runtimeModel.label ?? runtimeModel.defaultModel,
+      employeeModelLabel: async (agentId) => {
+        const model = await modelPicks.employeeModel(agentId);
+        return model
+          ? ((await modelCatalogue.choose({ model })).label ?? model)
+          : null;
+      },
       contextWindowFor: (provider, modelName, baseUrl) =>
         modelCatalogue.contextWindowFor(provider, modelName, baseUrl),
       meteringTenants: (agentIds) => meteringTenantsFor(database, agentIds),
@@ -7460,6 +7517,8 @@ await startupLifecycle.run(async (startup) => {
       profiles: agentProfileStore,
       allowed: async () =>
         (await modelCatalogue.read()).models.map((model) => model.id),
+      usable: async (agentId, value) =>
+        (await modelPicks.binding(value, "employee", agentId)) !== null,
       requireUser: config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),

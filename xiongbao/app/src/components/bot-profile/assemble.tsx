@@ -99,6 +99,7 @@ export function AssembleSections({ profile }: { profile: AgentProfile }) {
             <ModelItem
               builtIn={profile.builtIn}
               canManage={profile.canManage}
+              deploymentModel={profile.deploymentModel ?? null}
               modelRef={profile.modelRef}
               onSave={(binding) => save(binding)}
               platformModelRef={profile.platformModelRef ?? null}

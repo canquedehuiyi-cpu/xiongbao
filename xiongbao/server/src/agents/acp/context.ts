@@ -1,8 +1,8 @@
-import { type Persona, personaGuidance } from "../../../../shared/persona";
 import { and, desc, eq, inArray } from "drizzle-orm";
+import { type Persona, personaGuidance } from "../../../../shared/persona";
+import { shortName } from "../../brand";
 import type { Database } from "../../db/client";
 import { tasks, threads } from "../../db/schema";
-import { shortName } from "../../brand";
 import { runAsTenant } from "../../tenant/context";
 
 /**

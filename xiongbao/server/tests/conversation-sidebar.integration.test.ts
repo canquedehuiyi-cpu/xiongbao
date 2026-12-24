@@ -619,6 +619,14 @@ describe("conversation sidebar", () => {
       );
       return body.environment.model?.label;
     };
+    // 没绑、设置里选了部署的某个模型：说它的名字；没选才是部署默认的。
+    const named = await employee(viewer, "选了模型的员工");
+    const { threadId } = await directChat(viewer, named);
+    const { body } = await routesFor(viewer, {
+      employeeModelLabel: async (id) =>
+        id === named ? "DeepSeek Flash" : null,
+    }).thread(threadId);
+    expect(body.environment.model?.label).toBe("DeepSeek Flash");
     const usable = await pool(true, "{free,pro}");
     // 能用（开着、对免费套餐开放、部署配了钥匙）：显示池模型的名字。
     expect(await label(usable, { [KEY]: "sk-test" })).toBe(

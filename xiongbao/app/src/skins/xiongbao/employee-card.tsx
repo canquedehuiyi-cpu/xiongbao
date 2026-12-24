@@ -117,7 +117,10 @@ export function joinedDay(
  * 员工绑的是别人的模型库），就不写，免得写错。
  */
 export function modelLabel(
-  agent: Pick<AgentProfile, "builtIn" | "modelRef" | "platformModelRef">,
+  agent: Pick<
+    AgentProfile,
+    "builtIn" | "modelRef" | "platformModelRef" | "deploymentModel"
+  >,
   library: ModelLibrary | undefined,
 ): string | null {
   if (!agent.builtIn) return "外部托管模型";
@@ -131,7 +134,7 @@ export function modelLabel(
     const row = library?.models.find((model) => model.id === agent.modelRef);
     return row ? modelChoiceName(row) : null;
   }
-  return "部署默认模型";
+  return agent.deploymentModel ?? "部署默认模型";
 }
 
 /**

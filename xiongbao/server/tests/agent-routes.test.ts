@@ -402,6 +402,7 @@ describe("agent lifecycle routes", () => {
           presetPortrait: null,
           summonedFrom: null,
           department: null,
+          deploymentModel: null,
           systemOwned: false,
           canManage: true,
           mine: true,
@@ -428,6 +429,7 @@ describe("agent lifecycle routes", () => {
           presetPortrait: null,
           summonedFrom: null,
           department: null,
+          deploymentModel: null,
           systemOwned: false,
           canManage: false,
           mine: false,
@@ -454,6 +456,7 @@ describe("agent lifecycle routes", () => {
           presetPortrait: null,
           summonedFrom: null,
           department: null,
+          deploymentModel: null,
           systemOwned: true,
           canManage: false,
           mine: false,
@@ -666,6 +669,69 @@ describe("agent lifecycle routes", () => {
 
     expect(response.status).toBe(status);
     expect(await json(response)).toEqual({ error: message });
+  });
+
+  test("one of the deployment's own models by name is saved only while the catalogue offers it", async () => {
+    const store = fakeStore();
+    const app = new Hono<{ Variables: AppVariables }>();
+    app.route(
+      "/",
+      createAgentRoutes(
+        store,
+        requireUser,
+        false,
+        undefined,
+        new Set(),
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        // offersModel：模型目录现在提供哪些。
+        async (model) => model === "deepseek-flash",
+      ),
+    );
+    const save = (to: Hono<{ Variables: AppVariables }>, body: object) =>
+      to.request("http://xiongbao.test/agent-1", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...validInput, ...body }),
+      });
+
+    expect(
+      (await save(app, { deploymentModel: "deepseek-flash" })).status,
+    ).toBe(200);
+    expect(store.calls.at(-1)?.[3]).toMatchObject({
+      deploymentModel: "deepseek-flash",
+    });
+    const saved = store.calls.length;
+    const unknown = await save(app, { deploymentModel: "someone-elses" });
+    expect(unknown.status).toBe(400);
+    expect(await json(unknown)).toEqual({
+      error: "模型「someone-elses」不在可用的模型里，请从列表里选一个。",
+    });
+    // Two models in one save, or a name that is not one: refused before the store hears of it.
+    for (const body of [
+      {
+        deploymentModel: "deepseek-flash",
+        modelRef: "11111111-1111-4111-8111-111111111111",
+      },
+      { deploymentModel: 7 },
+    ])
+      expect((await save(app, body)).status).toBe(400);
+    // Nobody to ask what is offered: no name is taken, and clearing one still is.
+    const unasked = appFor(store);
+    expect(
+      (await save(unasked, { deploymentModel: "deepseek-flash" })).status,
+    ).toBe(400);
+    expect(store.calls).toHaveLength(saved);
+    expect((await save(unasked, { deploymentModel: null })).status).toBe(200);
+    expect(store.calls.at(-1)?.[3]).toMatchObject({ deploymentModel: null });
   });
 
   test("rethrows unexpected errors to the outer Hono error handler", async () => {

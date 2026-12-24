@@ -12,6 +12,10 @@ import {
   acpRuntimeFrom,
   codexCannotRunInCloud,
 } from "../../../shared/acp";
+import {
+  EMPLOYEE_MODEL_KEY,
+  employeeModelOf,
+} from "../../../shared/model-pick";
 import { capabilityRefusal } from "../admin/capabilities";
 import { englishName } from "../brand";
 import type { CredentialStore } from "../credentials";
@@ -320,7 +324,7 @@ export class PlatformModelNotAvailableError extends Error {
 /** A library model and a pool model named in one save: a coworker speaks with exactly one. */
 export class ModelBindingConflictError extends Error {
   constructor() {
-    super("一个员工只能绑定一个模型：请在模型库与平台体验模型之间二选一。");
+    super("一个员工只能绑定一个模型，请只选一个。");
     this.name = "ModelBindingConflictError";
   }
 }
@@ -513,6 +517,11 @@ function mapProfile(
     endpoint: endpointOf(row.configuration),
     modelRef: row.modelRef,
     platformModelRef: row.platformModelRef,
+    // A row bound to a library or pool model runs on that one, so a name left beside it is not said.
+    deploymentModel:
+      row.type === "built_in" && !row.modelRef && !row.platformModelRef
+        ? (employeeModelOf(row.configuration) ?? null)
+        : null,
     persona: (row.persona as Persona | null) ?? null,
     bible: row.bible ?? null,
     roleTemplate:
@@ -1438,6 +1447,9 @@ export function createAgentProfileStore(
               ? { [starterInstructionsKey(row.type)]: input.instructions }
               : {}),
             ...(repointed ? { endpoint: input.endpoint } : {}),
+            ...(input.deploymentModel
+              ? { [EMPLOYEE_MODEL_KEY]: input.deploymentModel }
+              : {}),
             ...(input.auth && vault
               ? {
                   auth: await storeAgentAuth({
@@ -1466,6 +1478,14 @@ export function createAgentProfileStore(
             (input.external.runtime ?? acpRuntimeFrom(previous)) !== "cloud"
           )
             delete configuration.runtime;
+
+          // One model per coworker: clearing it, or binding another kind, leaves no name behind.
+          if (
+            input.deploymentModel === null ||
+            input.modelRef ||
+            input.platformModelRef
+          )
+            delete configuration[EMPLOYEE_MODEL_KEY];
 
           // A connection edited in the profile belongs to the person, not installer setup.
           if (
@@ -1504,8 +1524,17 @@ export function createAgentProfileStore(
            * connected and never holds a key for.
            */
           // One model per coworker; refused before either id is looked up.
-          if (input.modelRef && input.platformModelRef) {
+          if (
+            [
+              input.modelRef,
+              input.platformModelRef,
+              input.deploymentModel,
+            ].filter(Boolean).length > 1
+          ) {
             throw new ModelBindingConflictError();
+          }
+          if (input.deploymentModel && row?.type !== "built_in") {
+            throw new ModelBindingNotApplicableError(id);
           }
           if (input.modelRef) {
             if (row?.type !== "built_in") {
@@ -1558,6 +1587,9 @@ export function createAgentProfileStore(
               // Binding one clears the other, so the one-binding CHECK is never what refuses a save.
               ...(input.modelRef ? { platformModelRef: null } : {}),
               ...(input.platformModelRef ? { modelRef: null } : {}),
+              ...(input.deploymentModel
+                ? { modelRef: null, platformModelRef: null }
+                : {}),
               // Written whole rather than merged: a persona is read as one character, and a line the
               // person deleted should stop being said on the next turn.
               ...(input.persona === undefined

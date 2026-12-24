@@ -94,7 +94,7 @@ const provider: ComputerProvider = {
 };
 
 let controls: EnterpriseControls;
-const pickedModels = new Map<string, string>();
+const pickedModels = new Map<string, string | { name: string }>();
 
 /**
  * The deployment's settings, the identity rows, and every read or cleanup that spans tenants (an
@@ -156,7 +156,7 @@ beforeAll(async () => {
     provider,
     builtInModel: "openai/gpt-test",
     pickedModel: async (actorId, threadId) =>
-      actorId === member.id ? pickedModels.get(threadId) : undefined,
+      actorId === member.id ? pickedModels.get(threadId ?? "") : undefined,
     env: {},
   });
 });
@@ -672,6 +672,17 @@ describe("headless turns obey the same switches", () => {
         replyText: "Done.",
       });
       expect(turn.ran).toEqual([bot]);
+      // A pick from the person's own library is judged by its whole name, not the deployment's provider.
+      pickedModels.set(`thread-${suite}`, { name: "zhipu/gpt-picked" });
+      const foreign = headlessTurn(bot);
+      await expect(asMemberTenant(() => foreign.run())).rejects.toThrow(
+        /isn't an allowed model/,
+      );
+      pickedModels.set(`thread-${suite}`, { name: "openai/gpt-picked" });
+      const own = headlessTurn(bot);
+      await expect(asMemberTenant(() => own.run())).resolves.toMatchObject({
+        replyText: "Done.",
+      });
       pickedModels.delete(`thread-${suite}`);
       const unpicked = headlessTurn(bot);
       await expect(asMemberTenant(() => unpicked.run())).rejects.toThrow(

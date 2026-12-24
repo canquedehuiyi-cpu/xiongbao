@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Hono } from "hono";
+import { libraryPick, poolPick } from "../../shared/model-pick";
 import {
   createHardModelRoutes,
   HARD_MODEL_EXTERNAL_REFUSAL,
@@ -17,7 +18,10 @@ const ALLOWED = ["openai/gpt-6", "openai/gpt-6-mini"];
 
 type Row = { type: string; hardModel: string | null; owner: string | null };
 
-function fixture(rows: Record<string, Row>) {
+function fixture(
+  rows: Record<string, Row>,
+  usable?: (agentId: string, value: string) => Promise<boolean>,
+) {
   const writes: { agentId: string; hardModel: string | null }[] = [];
   const events: AuditEventInput[] = [];
   const store: HardModelStore = {
@@ -61,6 +65,7 @@ function fixture(rows: Record<string, Row>) {
         store,
         profiles,
         allowed: async () => ALLOWED,
+        ...(usable ? { usable } : {}),
         auditStore,
         requireUser: async (context, next) => {
           if (!actor) return context.json({ error: "Sign in" }, 401);
@@ -149,6 +154,40 @@ test("不在目录里的模型名一律 400，不存", async () => {
     "someone-else/secret-model",
   );
   expect(writes).toEqual([]);
+});
+
+test("模型库的一条和平台体验模型也能存：这位员工现在用得了才收", async () => {
+  const mine = libraryPick("11111111-1111-4111-8111-111111111111");
+  const other = poolPick("22222222-2222-4222-8222-222222222222");
+  const rows = () => ({
+    mine: { type: "built_in", hardModel: null, owner: "alice" },
+  });
+  const { appFor, writes } = fixture(
+    rows(),
+    async (agentId, value) => agentId === "mine" && value === mine,
+  );
+  const app = appFor(alice);
+  const saved = await app.request(
+    "/api/agents/mine/hard-model",
+    put({ hardModel: mine }),
+  );
+  expect(saved.status).toBe(200);
+  expect(await saved.json()).toEqual({ hardModel: mine });
+  const refused = await app.request(
+    "/api/agents/mine/hard-model",
+    put({ hardModel: other }),
+  );
+  expect(refused.status).toBe(400);
+  // 说人话，不把编号念给人听。
+  expect(((await refused.json()) as { error: string }).error).toBe(
+    "这位员工现在用不了这个模型，请从列表里另选一个。",
+  );
+  expect(writes).toEqual([{ agentId: "mine", hardModel: mine }]);
+  // 不知道怎么问的部署：一条也不收。
+  const unasked = await fixture(rows())
+    .appFor(alice)
+    .request("/api/agents/mine/hard-model", put({ hardModel: mine }));
+  expect(unasked.status).toBe(400);
 });
 
 test("形状不对的 body 400", async () => {

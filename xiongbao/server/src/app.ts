@@ -2113,6 +2113,10 @@ export function createApp(
         coworker?.summon,
         // 员工此刻: the status dots and 「此刻」 lines on the workbench, read for a batch at once.
         coworker?.presence,
+        // 员工设置里的「模型」也能选部署目录里的：只收目录现在提供的。
+        coworker?.models
+          ? (model) => coworker.models?.allows(model) ?? Promise.resolve(false)
+          : undefined,
       ),
     );
     // Choosing a coworker for an untagged message needs the same permission-filtered roster the

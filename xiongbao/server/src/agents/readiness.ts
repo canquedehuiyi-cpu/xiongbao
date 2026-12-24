@@ -49,6 +49,8 @@ import type { AgentActor } from "./profile-types";
 
 export type ReadinessModelSource =
   | "deployment_default"
+  /** 员工设置里选的部署目录里的模型（不是部署默认的那个设置）。 */
+  | "deployment_model"
   | "model_library"
   | "platform_pool"
   | "conversation"
@@ -166,11 +168,17 @@ export async function judgeReadiness(
       ? "model_library"
       : binding?.kind === "pool"
         ? "platform_pool"
-        : profile.modelRef || profile.platformModelRef
-          ? // Bound, but the binding no longer holds: the run falls back to the deployment's model.
-            "deployment_default"
-          : // Unbound: the conversation's pick, else the deployment's, which is what is judged here.
-            "conversation";
+        : profile.deploymentModel &&
+            judgment?.model?.endsWith(`/${profile.deploymentModel}`)
+          ? // Its own setting names one of the deployment's models, and the run will speak it.
+            "deployment_model"
+          : profile.modelRef ||
+              profile.platformModelRef ||
+              profile.deploymentModel
+            ? // Bound, but the binding no longer holds: the run falls back to the deployment's model.
+              "deployment_default"
+            : // Unbound: the conversation's pick, else the deployment's, which is what is judged here.
+              "conversation";
   const model = judgment
     ? (judgment.model ?? null)
     : binding
