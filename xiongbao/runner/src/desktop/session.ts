@@ -12,18 +12,29 @@ import { type ControlChannel, sessionLabel } from "./control";
  * ends it.
  *
  * NOT WRITABLE UNTIL THE DEVICE'S GUARD IS UP. `start` says `session-started` and waits up to
- * `sessionReadyMs` for the device to confirm its banner, stop key and mouse check; until then
- * `check` is `"none"`. Without that confirmation the session ends (`ended`) and `start` answers false.
+ * `sessionReadyMs` for the device to confirm its banner, stop key and mouse check, and that the mouse
+ * is at rest; until then `check` is `"none"`. Without that confirmation the session ends (`ended`)
+ * and `start` answers why.
  *
  * The token never leaves this module except to the server, through `status`: on stdout a session is
  * its label.
  */
 
+/**
+ * `started`, or why the session ended before it began, as the message code to refuse with: the
+ * person stopped it, the mouse never rested, or the guard did not come up (also: replaced, aborted).
+ */
+export type StartOutcome =
+  | "started"
+  | "stopped"
+  | "mouse_moving"
+  | "guard_unready";
+
 export type DesktopSessions = {
   /**
-   * 已有会话就先以 "replaced" 结束。Says `session-started` and waits for the device's guard: true once
-   * it is up, false (the session already ended) when it does not come up, this one was replaced, or
-   * `signal` (the action's own) was aborted while it waited.
+   * 已有会话就先以 "replaced" 结束。Says `session-started` and waits for the device's guard. Anything
+   * but `started` means the session has already ended, also when `signal` (the action's own) was
+   * aborted while it waited.
    */
   start(
     input: {
@@ -32,7 +43,7 @@ export type DesktopSessions = {
       actorId: string;
     },
     signal?: AbortSignal,
-  ): Promise<boolean>;
+  ): Promise<StartOutcome>;
   status(botId: string, actorId: string): { token: string } | undefined;
   /** ok 时续期闲置时间。 */
   check(
@@ -145,7 +156,7 @@ export function createDesktopSessions(opts: {
 
   return {
     async start(input, signal) {
-      if (signal?.aborted) return false;
+      if (signal?.aborted) return "guard_unready";
       if (current) finish(current, "replaced");
       const at = now();
       let cancel: () => void = () => {};
@@ -174,15 +185,17 @@ export function createDesktopSessions(opts: {
       } finally {
         signal?.removeEventListener("abort", onAbort);
       }
-      if (current !== session) return false;
+      if (current !== session)
+        // A session that never began does not expire: ended with a record, it was stopped.
+        return lastEnded?.token === input.token ? "stopped" : "guard_unready";
       if (outcome !== "ready") {
         finish(session, "ended");
-        return false;
+        return outcome === "mouse_moving" ? "mouse_moving" : "guard_unready";
       }
       session.ready = true;
       session.lastUsed = now();
       schedule();
-      return true;
+      return "started";
     },
     status(botId, actorId) {
       expire();

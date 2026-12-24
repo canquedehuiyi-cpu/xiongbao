@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +17,7 @@ import {
   CONTROL_LINE_PREFIX,
   createControlChannel,
   linesOf,
+  MOUSE_BUSY_REASON,
   NO_CONTROL,
 } from "../src/desktop/control";
 import { DesktopHelperError } from "../src/desktop/host";
@@ -76,8 +77,11 @@ function lineQueue() {
 }
 
 type DeviceOptions = {
-  /** How the device answers `session-started`: ready (default), failed, a wrong label, or nothing. */
-  ready?: "ready" | "failed" | "wrong-label" | "none";
+  /**
+   * How the device answers `session-started`: ready (default), failed, failed because the mouse
+   * never rested, a wrong label, or nothing.
+   */
+  ready?: "ready" | "failed" | "mouse-moving" | "wrong-label" | "none";
   /** Whether it answers `headed-begin` with an ack (default yes). */
   ack?: boolean;
   ackMs?: number;
@@ -110,6 +114,14 @@ function device(options: DeviceOptions = {}) {
               control: "session-failed",
               label: event.label,
               reason: "hotkey taken",
+            }),
+          );
+        if (ready === "mouse-moving")
+          queue.push(
+            JSON.stringify({
+              control: "session-failed",
+              label: event.label,
+              reason: MOUSE_BUSY_REASON,
             }),
           );
         if (ready === "wrong-label")
@@ -303,7 +315,7 @@ describe("desktop sessions (runner)", () => {
 
     expect(
       await sessions.start({ token: TOKEN, botId: "bot-1", actorId: "u-1" }),
-    ).toBe(true);
+    ).toBe("started");
     expect(sessions.status("bot-1", "u-1")).toEqual({ token: TOKEN });
     // Another bot or person does not see it, and cannot use it.
     expect(sessions.status("bot-2", "u-1")).toBeUndefined();
@@ -331,7 +343,7 @@ describe("desktop sessions (runner)", () => {
     now = 0;
     expect(
       await sessions.start({ token: OTHER, botId: "bot-1", actorId: "u-1" }),
-    ).toBe(true);
+    ).toBe("started");
     for (const m of [14, 28, 42, 56]) {
       now = min(m);
       expect(sessions.check(OTHER, "bot-1", "u-1")).toBe("ok");
@@ -350,7 +362,7 @@ describe("desktop sessions (runner)", () => {
     const sessions = createDesktopSessions({ control, now: () => now });
     expect(
       await sessions.start({ token: TOKEN, botId: "bot-1", actorId: "u-1" }),
-    ).toBe(true);
+    ).toBe("started");
     const signal = sessions.signal;
     expect(signal?.aborted).toBe(false);
     // The runner beats again at once: a listener added after the sessions' sees the stop recorded.
@@ -623,7 +635,7 @@ describe("the device confirms its guard before a session is writable (ruling C5)
     return { ...far, sessions, actions, start };
   }
 
-  test("a session-ready within 2 s makes the session writable", async () => {
+  test("a session-ready in time makes the session writable", async () => {
     const { start, sessions, events } = mac({ ready: "ready" });
     expect(await start()).toEqual({ ok: true, output: { started: true } });
     expect(sessions.check(TOKEN, "bot-1", "u-1")).toBe("ok");
@@ -632,8 +644,8 @@ describe("the device confirms its guard before a session is writable (ruling C5)
     ]);
   });
 
-  test("no session-ready in 2 s: guard_unready, the session is ended, and it checks none", async () => {
-    // The real wait is DESKTOP_LIMITS.sessionReadyMs (2 s); the test hook shortens it.
+  test("no session-ready in time: guard_unready, the session is ended, and it checks none", async () => {
+    // The real wait is DESKTOP_LIMITS.sessionReadyMs (20 s); the test hook shortens it.
     const { start, sessions, events, control } = mac({
       ready: "none",
       readyMs: 100,
@@ -646,7 +658,7 @@ describe("the device confirms its guard before a session is writable (ruling C5)
     const began = Date.now();
     const outcome = await pending;
     expect(Date.now() - began).toBeGreaterThan(50);
-    expect(DESKTOP_LIMITS.sessionReadyMs).toBe(2_000);
+    expect(DESKTOP_LIMITS.sessionReadyMs).toBe(20_000);
     expect(outcome).toEqual({
       ok: false,
       error: "设备端没能显示提示条或注册停止键，为安全起见没有开始操作。",
@@ -670,6 +682,55 @@ describe("the device confirms its guard before a session is writable (ruling C5)
     expect(events()).toEqual([
       { event: "session-started", label: labelOf(TOKEN) },
       { event: "session-ended", reason: "ended" },
+    ]);
+  });
+
+  test("the mouse never rested: the refusal says so, and no session is on", async () => {
+    const { start, sessions, events } = mac({ ready: "mouse-moving" });
+    expect(await start()).toEqual({
+      ok: false,
+      error: "鼠标一直在动，没有开始操作。请先松开鼠标，再让员工试一次。",
+    });
+    expect(sessions.check(TOKEN, "bot-1", "u-1")).toBe("none");
+    expect(events()).toEqual([
+      { event: "session-started", label: labelOf(TOKEN) },
+      { event: "session-ended", reason: "ended" },
+    ]);
+  });
+
+  test("the reason for a mouse that never rested is the device's own", () => {
+    const guard = readFileSync(
+      join(
+        import.meta.dir,
+        "../../desktop-device/src-tauri/src/desktop_guard.rs",
+      ),
+      "utf8",
+    );
+    expect(guard).toContain(
+      `pub const MOUSE_BUSY: &str = "${MOUSE_BUSY_REASON}";`,
+    );
+    // And the device gives up on the mouse before the runner gives up on the device.
+    const constant = (name: string) =>
+      Number(new RegExp(`const ${name}: u\\d+ = (\\d+);`).exec(guard)?.[1]);
+    expect(constant("SETTLE_LIMIT_POLLS") * constant("POLL_MS")).toBeLessThan(
+      DESKTOP_LIMITS.sessionReadyMs,
+    );
+  });
+
+  test("stopped while the device waits for the mouse: the refusal says stopped", async () => {
+    const { start, sessions, events, queue } = mac({
+      ready: "none",
+      readyMs: 1_000,
+    });
+    const pending = start();
+    await tick();
+    queue.push(JSON.stringify({ control: "stop", reason: "hotkey" }));
+    expect(await pending).toEqual(refused("stopped"));
+    expect(sessions.check(TOKEN, "bot-1", "u-1")).toBe("stopped");
+    expect(sessions.takeStopped()).toMatchObject({ reason: "hotkey" });
+    expect(events()).toEqual([
+      { event: "session-started", label: labelOf(TOKEN) },
+      { event: "session-ended", reason: "stopped" },
     ]);
   });
 

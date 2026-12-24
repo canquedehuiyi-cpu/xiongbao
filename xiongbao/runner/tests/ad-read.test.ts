@@ -699,6 +699,27 @@ describe("agent-desktop reader: snapshot", () => {
     expect(deniedSnap.imageError).toBe("没有屏幕录制权限，截不到图。");
     expect(deniedSnap.elements.length).toBeGreaterThan(0);
 
+    // A minimized window has no picture: the employee is told how to get one, and none is tried.
+    const mini = setup("windows", {
+      "list-windows": ok(
+        "list-windows",
+        sample("windows", "list-windows").data.map(
+          (window: Record<string, unknown>) => ({ ...window, minimized: true }),
+        ),
+      ),
+    });
+    const mw = await firstWindow(mini.reader);
+    const miniSnap = await mini.reader.snapshot({
+      windowId: mw.windowId,
+      screenshot: true,
+    });
+    expect(miniSnap.image).toBeUndefined();
+    expect(miniSnap.imageError).toBe(
+      "窗口最小化了，截不到图。先用 computer_desktop_focus 把它切到前台（会自动还原），再带截图读一次。",
+    );
+    expect(miniSnap.elements.length).toBeGreaterThan(0);
+    expect(mini.log().filter((a) => a[0] === "screenshot")).toEqual([]);
+
     // No picture is taken unless asked for.
     const none = setup("linux");
     const nw = await firstWindow(none.reader);

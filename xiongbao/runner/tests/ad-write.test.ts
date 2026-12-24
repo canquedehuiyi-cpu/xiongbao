@@ -237,7 +237,7 @@ function setup(
   const start = async () => {
     expect(
       await sessions.start({ token: TOKEN, botId: BOT, actorId: ACTOR }),
-    ).toBe(true);
+    ).toBe("started");
   };
   const write = (
     action: string,

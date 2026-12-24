@@ -211,8 +211,11 @@ export const DESKTOP_LIMITS = {
   sessionMaxMs: 3_600_000,
   /** How long the runner waits for the device to pause its mouse check before a `--headed` step. */
   headedAckMs: 1_000,
-  /** How long a new session waits for the device's banner, stop key and mouse check to be up. */
-  sessionReadyMs: 2_000,
+  /**
+   * How long a new session waits for the device: its banner, stop key and mouse check to be up, and
+   * the mouse to rest. The device gives up on the mouse first (`SETTLE_LIMIT_POLLS`, 15 seconds).
+   */
+  sessionReadyMs: 20_000,
   /** The longest text one desktop write may type, in UTF-8 bytes; longer is refused at the server. */
   textMaxBytes: 9_000,
   /** The most of the clipboard one `desktop.clipboard_read` returns, in characters. */
@@ -273,6 +276,7 @@ export type DesktopErrorCode =
   | "read_only_linux"
   | "read_only_windows"
   | "guard_unready"
+  | "mouse_moving"
   | "system_keys"
   | "needs_approval"
   | "password_field"
@@ -335,6 +339,8 @@ export function desktopMessage(
       return "这台 Windows 电脑暂时只能查看，操作界面的功能还在验收。";
     case "guard_unready":
       return "设备端没能显示提示条或注册停止键，为安全起见没有开始操作。";
+    case "mouse_moving":
+      return "鼠标一直在动，没有开始操作。请先松开鼠标，再让员工试一次。";
     case "system_keys":
       return `这个组合键（${detail ?? ""}）是系统级的，员工不能按。`;
     case "needs_approval":

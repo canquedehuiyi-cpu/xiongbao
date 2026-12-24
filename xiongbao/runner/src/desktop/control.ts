@@ -15,8 +15,9 @@ import { DesktopHelperError } from "./host";
  * the token's sha256, never by the token.
  *
  * The device answers on the runner's stdin, one JSON object per line: a stop (hotkey, mouse, tray
- * button), an ack that its mouse check is paused for a `--headed` step, and whether its banner, stop
- * key and mouse check came up for a new session. Anything else on stdin is ignored.
+ * button), an ack that its mouse check is paused for a `--headed` step, and whether a new session is
+ * ready: its banner, stop key and mouse check up, and the mouse at rest (the person has often just
+ * clicked 「允许」 with it). Anything else on stdin is ignored.
  *
  * A runner not started by the device app has no channel (`NO_CONTROL`): no banner and no stop key,
  * so no session can start and nothing physical can run.
@@ -38,12 +39,16 @@ export type ControlEvent =
 export type ControlInput =
   | { control: "stop"; reason: "hotkey" | "mouse" | "button" }
   | { control: "headed-ack"; seq: number }
-  /** The banner is up, the stop key registered and the mouse check running for this session. */
+  /** The banner is up, the stop key registered and the mouse at rest, watched for this session. */
   | { control: "session-ready"; label: string }
   /** The device could not bring its guard up for this session. */
   | { control: "session-failed"; label: string; reason: string };
 
-export type ReadyOutcome = "ready" | "failed" | "timeout";
+/** `mouse_moving`: the guard came up, but the mouse never rested. */
+export type ReadyOutcome = "ready" | "mouse_moving" | "failed" | "timeout";
+
+/** The device's `session-failed` reason for a mouse that never rested (`MOUSE_BUSY` there). */
+export const MOUSE_BUSY_REASON = "鼠标一直在动";
 
 export type ControlChannel = {
   readonly available: boolean;
@@ -207,7 +212,9 @@ export function createControlChannel(opts: {
         readies.get(input.label)?.("ready");
         return;
       case "session-failed":
-        readies.get(input.label)?.("failed");
+        readies.get(input.label)?.(
+          input.reason === MOUSE_BUSY_REASON ? "mouse_moving" : "failed",
+        );
         return;
     }
   };
