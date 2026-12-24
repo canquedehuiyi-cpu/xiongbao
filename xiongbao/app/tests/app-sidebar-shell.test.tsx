@@ -188,6 +188,7 @@ function renderSidebar(
     avatar = "avatar-user",
     signIn = true,
     groups = [],
+    version = null,
   }: {
     nextCursor?: string | null;
     agents?: unknown[];
@@ -198,6 +199,8 @@ function renderSidebar(
     signIn?: boolean;
     /** The groups the person made, as `/api/waker-groups` lists them. */
     groups?: WakerGroup[] | null;
+    /** The release the server says it runs. */
+    version?: string | null;
   } = {},
 ) {
   const queryClient = new QueryClient({
@@ -236,6 +239,7 @@ function renderSidebar(
     name: "熊宝用户",
     role,
     onboarding: null,
+    xiongbaoVersion: version,
   });
   queryClient.setQueryData(agentKeys.list(false), agents);
   // The 员工 badge polls on its own schedule; this test counts channel requests only.
@@ -464,6 +468,21 @@ test("the account menu: 我的分身, 套餐与用量 with the plan, 设置, 主
   );
   // 小管家 is in a workbench page's breadcrumb bar, not in the sidebar.
   expect(view.queryByRole("link", { name: "小管家" })).toBeNull();
+});
+
+test("the version by the name is said to be the server's: the desktop app has its own", async () => {
+  const shown = async (version: string | null) => {
+    const view = renderSidebar("/", undefined, { version });
+    await view.findByRole("button", { name: "账户：熊宝用户" });
+    const text = view.container.querySelector(
+      '[data-slot="xiongbao-version"]',
+    )?.textContent;
+    view.unmount();
+    return text;
+  };
+  expect(await shown("0.2.26")).toBe("服务器v0.2.26");
+  // No version to give, as in development: nothing at all.
+  expect(await shown(null)).toBeUndefined();
 });
 
 test("an administrator's menu is the same: no 管理 (管理后台解散, A32)", async () => {

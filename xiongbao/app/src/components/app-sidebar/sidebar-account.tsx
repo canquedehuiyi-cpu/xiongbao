@@ -112,7 +112,10 @@ export function SidebarAccount() {
                 </span>
               ) : null}
             </span>
-            <XiongBaoVersion className="text-right text-[10px] text-faint leading-3" />
+            <XiongBaoVersion
+              className="text-right text-[10px] text-faint leading-3"
+              stacked
+            />
           </span>
         </DropdownMenuTrigger>
         <DropdownMenuContent

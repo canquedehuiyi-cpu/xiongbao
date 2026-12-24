@@ -214,10 +214,10 @@ impl Status {
     /// The tray item's words.
     pub fn label(&self, current: &str) -> String {
         match self {
-            Status::Off => format!("版本 {current}"),
-            Status::Idle => format!("版本 {current} · 检查更新"),
+            Status::Off => format!("设备端版本 {current}"),
+            Status::Idle => format!("设备端版本 {current} · 检查更新"),
             Status::Checking => "正在检查更新…".into(),
-            Status::UpToDate => format!("版本 {current} · 已是最新，再次检查"),
+            Status::UpToDate => format!("设备端版本 {current} · 已是最新，再次检查"),
             Status::Downloading { version } => format!("正在下载新版本 {version}…"),
             Status::Ready { version } => format!("安装新版本 {version} 并重新打开"),
             Status::Installing { version } => format!("正在安装新版本 {version}…"),
@@ -473,6 +473,17 @@ mod tests {
         assert!(!installs_by_itself(false, true));
         assert!(!installs_by_itself(true, false));
         assert!(!installs_by_itself(true, true));
+    }
+
+    #[test]
+    fn the_tray_item_says_whose_version_it_is() {
+        // The server's version is on the page this app shows, and the two are released apart.
+        assert_eq!(Status::Off.label("0.2.25"), "设备端版本 0.2.25");
+        assert_eq!(Status::Idle.label("0.2.25"), "设备端版本 0.2.25 · 检查更新");
+        assert_eq!(
+            Status::UpToDate.label("0.2.25"),
+            "设备端版本 0.2.25 · 已是最新，再次检查"
+        );
     }
 
     #[test]
