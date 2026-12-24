@@ -9,7 +9,7 @@
 
 | 交付物 | 当前版本 | 获取方式 |
 | --- | --- | --- |
-| 服务端镜像 | `v0.2.26` | `ghcr.io/canquedehuiyi-cpu/xiongbao:v0.2.26`，每个 Release 附 `container-images.json` 记录镜像 digest |
+| 服务端镜像 | `v0.2.27` | `ghcr.io/canquedehuiyi-cpu/xiongbao:v0.2.27`，每个 Release 附 `container-images.json` 记录镜像 digest |
 | 设备端（Windows / Linux） | `device-v0.2.16`（未签名内测版） | 本仓库还没有发布设备端；暂时从旧仓库的 [Release `device-v0.2.16`](https://github.com/canquedehuiyi-cpu/xiongbaowork/releases/tag/device-v0.2.16) 下载，附 `SHA256SUMS` |
 
 ## 能做什么
@@ -66,7 +66,7 @@ WSL 使用 Docker Desktop 时先启用该发行版的 WSL Integration，并确�
 
 <!-- g7:linux:begin -->
 ```bash
-XIONGBAO_TAG=${XIONGBAO_TAG:-v0.2.26}
+XIONGBAO_TAG=${XIONGBAO_TAG:-v0.2.27}
 XIONGBAO_IMAGE=${XIONGBAO_IMAGE:-ghcr.io/canquedehuiyi-cpu/xiongbao:$XIONGBAO_TAG}
 docker pull "$XIONGBAO_IMAGE"
 if [ -e .env.delivery ]; then
@@ -108,7 +108,7 @@ echo
 
 <!-- g7:windows:begin -->
 ```powershell
-$XiongbaoTag = if ($env:XIONGBAO_TAG) { $env:XIONGBAO_TAG } else { 'v0.2.26' }
+$XiongbaoTag = if ($env:XIONGBAO_TAG) { $env:XIONGBAO_TAG } else { 'v0.2.27' }
 $XiongbaoImage = if ($env:XIONGBAO_IMAGE) { $env:XIONGBAO_IMAGE } else { "ghcr.io/canquedehuiyi-cpu/xiongbao:$XiongbaoTag" }
 docker pull $XiongbaoImage
 if ($LASTEXITCODE -ne 0) { throw '拉取镜像失败' }
