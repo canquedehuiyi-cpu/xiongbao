@@ -1,0 +1,678 @@
+import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
+import { eq, like } from "drizzle-orm";
+import { z } from "zod";
+import { createAuditStore } from "../src/audit";
+import { createAuth } from "../src/auth";
+import type { DeploymentConfig } from "../src/config";
+import { createDatabase } from "../src/db/client";
+import {
+  phoneTasks,
+  revokedAccess,
+  threads,
+  usageCounters,
+  users,
+  xiongbaoAccountLinks,
+} from "../src/db/schema";
+import { createPeopleStore } from "../src/people/store";
+import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
+import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
+import { createPhoneTaskStore } from "../src/phone-tasks/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import type { GrantedTool } from "../src/plugins/tools";
+import { createQuotaService } from "../src/quota/limits";
+import { isAccessRevoked } from "../src/tenant/access";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { createWorkQueue } from "../src/work/queue";
+import { createAccountClient } from "../src/xiongbao-account/client";
+import { createAccountRoutes } from "../src/xiongbao-account/routes";
+import { createAccountService } from "../src/xiongbao-account/service";
+import { createAccountSessions } from "../src/xiongbao-account/session";
+import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { bindTestRoleWriter } from "./support/role-writer";
+
+/*
+ * 熊宝账号登录和手机远程派任务，对着真数据库、假的 AIGC 账号服务和假的一轮跑：谁能进、停用多快生效、
+ * 重试会不会重复开工、次数和隔离、取消和清空。
+ */
+const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const auditStore = createAuditStore(database);
+const SERVICE_KEY = "s".repeat(40);
+const PHONE_KEY = "p".repeat(40);
+const APP = "https://work.example";
+const MINUTE = 60_000;
+
+/** 假的 AIGC 账号服务：按约定的接口答。 */
+const aigc = {
+  down: false,
+  accounts: new Map<string, { userName: string; disabled: boolean }>(),
+  tickets: new Map<string, string>(),
+  plans: new Map<string, { plan: string; expiresAt: number | null }>(),
+  calls: 0,
+};
+function newAccount(userName = "熊宝用户12345678") {
+  const id = randomUUID();
+  aigc.accounts.set(id, { userName, disabled: false });
+  return id;
+}
+function ticketFor(id: string) {
+  const ticket = randomUUID().replaceAll("-", "").repeat(2);
+  aigc.tickets.set(ticket, id);
+  return ticket;
+}
+async function aigcFetch(url: string, init: RequestInit): Promise<Response> {
+  aigc.calls += 1;
+  if (aigc.down) throw new Error("connect refused");
+  const headers = new Headers(init.headers);
+  if (headers.get("x-xiongbao-service-key") !== SERVICE_KEY)
+    return Response.json({ message: "服务密钥无效" }, { status: 401 });
+  const body = JSON.parse(String(init.body)) as Record<string, string>;
+  const path = new URL(url).pathname.split("/").at(-1);
+  let id = body.userId ?? "";
+  if (path === "exchange") {
+    id = aigc.tickets.get(body.ticket ?? "") ?? "";
+    aigc.tickets.delete(body.ticket ?? "");
+    if (!id) return Response.json({ message: "票据无效" }, { status: 401 });
+  }
+  const account = aigc.accounts.get(id);
+  if (!account) return Response.json({ message: "没有" }, { status: 404 });
+  if (account.disabled && path !== "user")
+    return Response.json({ message: "停用" }, { status: 403 });
+  if (path === "entitlement")
+    return Response.json({
+      data: aigc.plans.get(id) ?? { plan: "free", expiresAt: null },
+    });
+  return Response.json({ data: { id, ...account } });
+}
+
+let clock = 0;
+const now = () => new Date(Date.now() + clock);
+
+const config = {
+  auth: {
+    baseUrl: APP,
+    secret: "x".repeat(40),
+    trustedOrigins: [APP],
+    initialAdminEmails: ["boss@acme.test"],
+    allowedEmailDomains: ["acme.test"],
+  },
+  xiongbaoAccount: { only: true },
+  keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
+} as unknown as DeploymentConfig;
+const people = createPeopleStore(database, []);
+const auth = createAuth(
+  config,
+  database,
+  (email) => people.isRevoked(email),
+  auditStore,
+);
+const accountSessions = createAccountSessions(auth);
+const service = createAccountService({
+  database,
+  client: createAccountClient({
+    url: "https://aigc.example",
+    serviceKey: SERVICE_KEY,
+    fetch: aigcFetch,
+  }),
+  createUser: accountSessions.createUser,
+  auditStore,
+  plans: new Map([["vip", "pro"]]),
+  onDisabled: async (userId) => {
+    await runner.cancel(userId);
+  },
+  now,
+});
+const enterRoutes = createAccountRoutes({
+  service,
+  openSession: accountSessions.openSession,
+  loginUrl: "https://aigc.example/?open=employee",
+  appUrl: APP,
+});
+
+const limits = {
+  perDay: new Map([
+    ["default", 3],
+    ["pro", 5],
+  ]),
+  maxActive: 2,
+  retentionDays: 7,
+};
+const quota = createQuotaService(database);
+const store = createPhoneTaskStore({ database, quota, config: limits, now });
+
+/** 假的一轮：每个测试换成自己要的。 */
+let turn: TurnRunner = async () => ({ replyText: "好了" });
+const turns: Parameters<TurnRunner>[0][] = [];
+let search = async (_query: string) => "";
+const searchTool: GrantedTool = {
+  name: "web_search",
+  ref: "bot/web_search",
+  description: "搜",
+  parameters: z.object({ query: z.string() }),
+  execute: async (args) => search(String((args as { query: string }).query)),
+} as GrantedTool;
+const { phoneTaskToolsNow } = await import("../src/phone-tasks/turn-scope");
+const runner = createPhoneTaskRunner({
+  store,
+  queue: createWorkQueue(database),
+  owner: `test-${randomUUID()}`,
+  runTurn: async (input) => {
+    turns.push(input);
+    return turn(input);
+  },
+  webTools: async () => [searchTool],
+  isRevoked: (id) => isAccessRevoked(database, id),
+  config: { timeoutMs: 5_000, webCalls: 2 },
+  beatMs: 20,
+});
+const phone = createPhoneMcpRoutes({
+  key: PHONE_KEY,
+  accounts: service,
+  store,
+  runner,
+});
+
+const openClients: Client[] = [];
+async function clientFor(accountId: string, key = PHONE_KEY) {
+  const client = new Client({ name: "phone-server", version: "1" });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL("http://phone.test/"), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${key}`,
+          "x-xiongbao-user-id": accountId,
+        },
+      },
+      fetch: async (url, init) => phone.request(String(url), init),
+    }),
+  );
+  openClients.push(client);
+  return async (name: string, args: Record<string, unknown> = {}) =>
+    (await client.callTool({ name, arguments: args })).structuredContent as {
+      // biome-ignore lint/suspicious/noExplicitAny: 测试里直接读各工具的答复
+      [key: string]: any;
+    };
+}
+const rawCall = (headers: Record<string, string>) =>
+  phone.request("http://phone.test/", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...headers,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+const task = (request = "查一下明天北京的天气", kind = "research") => ({
+  requestId: randomUUID(),
+  kind,
+  request,
+});
+const linkOf = async (accountId: string) =>
+  asPlatform(async () => {
+    const [link] = await database
+      .select()
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.accountId, accountId));
+    return link;
+  });
+const userOf = async (accountId: string) => {
+  const link = await linkOf(accountId);
+  if (!link) throw new Error("no link");
+  return link.userId;
+};
+const enter = (ticket: string, query = "&redirect=/", cookie = "") =>
+  enterRoutes.request(`/enter?aigc_ticket=${ticket}${query}`, {
+    headers: { cookie },
+  });
+const cookieOf = (response: Response) =>
+  response.headers
+    .getSetCookie()
+    .filter((each) => !/Max-Age=0/i.test(each))
+    .map((each) => each.split(";")[0])
+    .join("; ");
+const whoIs = (cookie: string) =>
+  asPlatform(() => auth.api.getSession({ headers: new Headers({ cookie }) }));
+
+let releaseRoleWriter: (() => Promise<void>) | undefined;
+beforeAll(async () => {
+  releaseRoleWriter = await bindTestRoleWriter(database);
+});
+beforeEach(() => {
+  clock = 0;
+  aigc.down = false;
+  turns.length = 0;
+  turn = async () => ({ replyText: "好了" });
+  search = async () => "";
+});
+afterAll(async () => {
+  await runner.idle();
+  for (const client of openClients) await client.close();
+  await asPlatform(async () => {
+    for (const id of aigc.accounts.keys()) {
+      const email = `xb-${id}@account.xiongbao.invalid`;
+      await database.delete(users).where(eq(users.email, email));
+      await database
+        .delete(revokedAccess)
+        .where(eq(revokedAccess.email, email));
+    }
+  });
+  await releaseRoleWriter?.();
+  await database.$client.end({ timeout: 5 });
+});
+
+test("一张票据登录一次，第二次打不开；再来还是同一个人", async () => {
+  const id = newAccount("小王");
+  const ticket = ticketFor(id);
+  const first = await enter(ticket);
+  expect(first.status).toBe(302);
+  expect(first.headers.get("location")).toBe(`${APP}/`);
+  expect(first.headers.get("cache-control")).toBe("no-store");
+  expect(first.headers.get("referrer-policy")).toBe("no-referrer");
+  const session = await whoIs(cookieOf(first));
+  expect(session?.user.name).toBe("小王");
+  expect(session?.user.id).toBe(await userOf(id));
+
+  const again = await enter(ticket);
+  expect(again.headers.get("location")).toBe(`${APP}/sign?account=expired`);
+  expect(cookieOf(again)).toBe("");
+
+  const later = await whoIs(cookieOf(await enter(ticketFor(id))));
+  expect(later?.user.id).toBe(session?.user.id ?? "");
+});
+
+test("登录完回到原来那一页，但不会被带去别的网站", async () => {
+  const id = newAccount();
+  const start = await enterRoutes.request("/start?redirect=/tasks?x=1");
+  expect(start.headers.get("location")).toBe(
+    "https://aigc.example/?open=employee",
+  );
+  const back = await enter(ticketFor(id), "&redirect=/", cookieOf(start));
+  expect(back.headers.get("location")).toBe(`${APP}/tasks?x=1`);
+  for (const bad of [
+    "//evil.test",
+    "/\\evil.test",
+    "https://evil.test",
+    "/api/x",
+  ])
+    expect(
+      (
+        await enter(ticketFor(id), `&redirect=${encodeURIComponent(bad)}`)
+      ).headers.get("location"),
+    ).toBe(`${APP}/`);
+});
+
+test("同名邮箱不合并，也没人能用密码占熊宝账号的地址", async () => {
+  const id = newAccount();
+  const signUp = (email: string) =>
+    asPlatform(() =>
+      auth.handler(
+        new Request(`${APP}/api/auth/sign-up/email`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: APP },
+          body: JSON.stringify({
+            name: "占位",
+            email,
+            password: "a-passphrase-long-enough",
+          }),
+        }),
+      ),
+    );
+  const squat = await signUp(`xb-${id}@account.xiongbao.invalid`);
+  expect(squat.status).toBe(403);
+  // 只留熊宝账号登录时，普通注册也关着。
+  const stranger = await signUp("somebody@acme.test");
+  expect(stranger.status).toBe(403);
+  expect(await stranger.text()).toContain("请用熊宝账号登录");
+  expect((await enter(ticketFor(id))).headers.get("location")).toBe(`${APP}/`);
+});
+
+test("账号停用后几分钟内退出登录、停掉任务，重新启用后能再进", async () => {
+  const id = newAccount();
+  const cookie = cookieOf(await enter(ticketFor(id)));
+  const call = await clientFor(id);
+  let aborted = false;
+  turn = ({ signal }) =>
+    new Promise((_, reject) =>
+      signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error("aborted"));
+      }),
+    );
+  const { taskId } = await call("createTask", task());
+  const account = aigc.accounts.get(id);
+  if (!account) throw new Error("no account");
+  account.disabled = true;
+  await service.sweep();
+  expect(await whoIs(cookie)).not.toBeNull();
+  clock = 4 * MINUTE;
+  await service.sweep();
+  expect(await whoIs(cookie)).toBeNull();
+  await runner.idle();
+  expect(aborted).toBe(true);
+  expect((await store.get(await userOf(id), taskId))?.status).toBe("cancelled");
+  expect((await enter(ticketFor(id))).headers.get("location")).toBe(
+    `${APP}/sign?account=disabled`,
+  );
+  expect(
+    (
+      await rawCall({
+        authorization: `Bearer ${PHONE_KEY}`,
+        "x-xiongbao-user-id": id,
+      })
+    ).status,
+  ).toBe(403);
+
+  account.disabled = false;
+  expect(await whoIs(cookieOf(await enter(ticketFor(id))))).not.toBeNull();
+});
+
+test("管理员在本站停用的人，账号正常也进不来", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  const userId = await userOf(id);
+  const account = aigc.accounts.get(id);
+  if (!account) throw new Error("no account");
+  account.disabled = true;
+  clock = 4 * MINUTE;
+  await service.sweep();
+  await suspendTenant(database, userId, { id: "an-admin" });
+  account.disabled = false;
+  expect((await enter(ticketFor(id))).headers.get("location")).toBe(
+    `${APP}/sign?account=disabled`,
+  );
+  await restoreTenant(database, userId);
+  expect((await enter(ticketFor(id))).headers.get("location")).toBe(`${APP}/`);
+});
+
+test("账号服务连不上：登录着的照用，新登录和新任务等它恢复", async () => {
+  const id = newAccount();
+  const cookie = cookieOf(await enter(ticketFor(id)));
+  const call = await clientFor(id);
+  const { taskId } = await call("createTask", task());
+  await runner.idle();
+  aigc.down = true;
+  clock = 4 * MINUTE;
+  expect((await service.sweep()).unreachable).toBeGreaterThan(0);
+  expect(await whoIs(cookie)).not.toBeNull();
+  expect((await enter(ticketFor(id))).headers.get("location")).toBe(
+    `${APP}/sign?account=unavailable`,
+  );
+  expect((await call("getTask", { taskId })).status).toBe("succeeded");
+  expect((await call("createTask", task())).error.code).toBe(
+    "account_unavailable",
+  );
+  const stranger = await rawCall({
+    authorization: `Bearer ${PHONE_KEY}`,
+    "x-xiongbao-user-id": randomUUID(),
+  });
+  expect(stranger.status).toBe(503);
+});
+
+test("会员档位换套餐；问不到时到期就降回免费", async () => {
+  const id = newAccount();
+  aigc.plans.set(id, { plan: "vip", expiresAt: Date.now() + 10 * MINUTE });
+  await enter(ticketFor(id));
+  const userId = await userOf(id);
+  expect((await quota.planFor(userId)).id).toBe("pro");
+  aigc.plans.set(id, { plan: "something-new", expiresAt: null });
+  clock = 4 * MINUTE;
+  await service.resolve(id);
+  expect((await quota.planFor(userId)).id).toBe("free");
+
+  aigc.plans.set(id, { plan: "vip", expiresAt: Date.now() + 10 * MINUTE });
+  clock = 8 * MINUTE;
+  await service.resolve(id);
+  expect((await quota.planFor(userId)).id).toBe("pro");
+  aigc.down = true;
+  clock = 11 * MINUTE;
+  await service.sweep();
+  expect((await quota.planFor(userId)).id).toBe("free");
+});
+
+test("密钥不对、没写账号、没有这个账号，都进不来", async () => {
+  const account = { "x-xiongbao-user-id": newAccount() };
+  expect((await rawCall(account)).status).toBe(401);
+  expect(
+    (await rawCall({ ...account, authorization: `Bearer ${"q".repeat(40)}` }))
+      .status,
+  ).toBe(401);
+  const authorization = `Bearer ${PHONE_KEY}`;
+  expect((await rawCall({ authorization })).status).toBe(400);
+  expect(
+    (await rawCall({ authorization, "x-xiongbao-user-id": "aigc-super-admin" }))
+      .status,
+  ).toBe(400);
+  expect(
+    (await rawCall({ authorization, "x-xiongbao-user-id": randomUUID() }))
+      .status,
+  ).toBe(404);
+});
+
+test("查资料：来源只认真的查到过的网址，边查边说的话不给手机", async () => {
+  const id = newAccount();
+  const call = await clientFor(id);
+  search = async () => '{"results":[{"url":"https://real.example/a"}]}';
+  const outputs: unknown[] = [];
+  turn = async () => {
+    const [tool] = phoneTaskToolsNow();
+    for (let n = 0; n < 3; n += 1)
+      outputs.push(
+        await tool?.execute(
+          { query: "天气" },
+          { toolCallId: `${n}`, signal: new AbortController().signal },
+        ),
+      );
+    return {
+      replyText:
+        "我先查一下\n\n===答复===\n明天晴。见[天气网](https://real.example/a)和[编的](https://fake.example/b)。",
+    };
+  };
+  const created = await call("createTask", task());
+  expect(created.reused).toBe(false);
+  await runner.idle();
+  const done = await call("getTask", { taskId: created.taskId });
+  expect(done.status).toBe("succeeded");
+  expect(done.result.content.startsWith("明天晴。")).toBe(true);
+  expect(done.sources).toEqual([
+    { title: "天气网", url: "https://real.example/a" },
+  ]);
+  expect(outputs[2]).toContain("次数用完");
+  const userId = await userOf(id);
+  expect(turns[0]).toMatchObject({
+    ownerUserId: userId,
+    tenantId: userId,
+    agentId: `avatar-${userId}`,
+    cardOwnedByCaller: true,
+    initiator: { kind: "routine", id: `phone-task:${created.taskId}` },
+  });
+});
+
+test("写文档：没有工具，答标题和正文", async () => {
+  const call = await clientFor(newAccount());
+  let tools = -1;
+  turn = async () => {
+    tools = phoneTaskToolsNow().length;
+    return { replyText: "===答复===\n# 请假条\n\n尊敬的【待填：姓名】……" };
+  };
+  const { taskId } = await call("createTask", task("写张请假条", "document"));
+  await runner.idle();
+  const done = await call("getTask", { taskId });
+  expect(tools).toBe(0);
+  expect(done.title).toBe("请假条");
+  expect(done.result.format).toBe("markdown");
+});
+
+test("同一个请求重试十次只开工一次、只记一次；内容变了就拒绝", async () => {
+  const id = newAccount();
+  const call = await clientFor(id);
+  const input = task();
+  const answers = await Promise.all(
+    Array.from({ length: 10 }, () => call("createTask", input)),
+  );
+  await runner.idle();
+  expect(new Set(answers.map((each) => each.taskId)).size).toBe(1);
+  expect(answers.filter((each) => !each.reused)).toHaveLength(1);
+  expect(turns).toHaveLength(1);
+  const usage = await call("getQuota");
+  expect(usage.today).toMatchObject({ used: 1, limit: 3 });
+  expect(usage.month.used).toBe(1);
+  expect(
+    (await call("createTask", { ...input, request: "别的" })).error.code,
+  ).toBe("request_conflict");
+});
+
+test("每天、每月和同时进行的上限，几个一起来也不会超", async () => {
+  const id = newAccount();
+  const call = await clientFor(id);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  turn = async () => {
+    await held;
+    return { replyText: "好了" };
+  };
+  const burst = await Promise.all(
+    Array.from({ length: 6 }, () => call("createTask", task())),
+  );
+  expect(burst.filter((each) => each.taskId)).toHaveLength(2);
+  expect(
+    burst.filter((each) => each.error?.code === "too_many_active"),
+  ).toHaveLength(4);
+  release();
+  await runner.idle();
+  expect((await call("createTask", task())).taskId).toBeString();
+  await runner.idle();
+  expect((await call("createTask", task())).error.code).toBe("daily_limit");
+  clock = 24 * 60 * MINUTE;
+  const userId = await userOf(id);
+  await runAsTenant(userId, () =>
+    database
+      .update(usageCounters)
+      .set({ value: 50 })
+      .where(eq(usageCounters.tenantId, userId)),
+  );
+  expect((await call("createTask", task())).error.code).toBe("monthly_limit");
+});
+
+test("看不到、动不了别人的任务", async () => {
+  const mine = await clientFor(newAccount());
+  const theirs = await clientFor(newAccount());
+  const { taskId } = await mine("createTask", task());
+  await runner.idle();
+  expect((await theirs("getTask", { taskId })).error.code).toBe("not_found");
+  expect((await theirs("cancelTask", { taskId })).error.code).toBe("not_found");
+  await theirs("deleteTask", { taskId });
+  expect((await theirs("listTasks")).tasks).toEqual([]);
+  expect((await mine("getTask", { taskId })).status).toBe("succeeded");
+});
+
+test("取消正在跑的；迟到的结果不会把它改回完成", async () => {
+  const call = await clientFor(newAccount());
+  turn = async ({ signal }) => {
+    await new Promise<void>((resolve) =>
+      signal?.addEventListener("abort", () => resolve()),
+    );
+    return { replyText: "迟到的结果" };
+  };
+  const { taskId } = await call("createTask", task());
+  expect((await call("cancelTask", { taskId })).status).toBe("cancelled");
+  await runner.idle();
+  const after = await call("getTask", { taskId });
+  expect(after.status).toBe("cancelled");
+  expect(after.result).toBeNull();
+});
+
+test("失败说得出原因", async () => {
+  const call = await clientFor(newAccount());
+  turn = async () => {
+    throw new Error("model says no: secret detail");
+  };
+  const { taskId } = await call("createTask", task());
+  await runner.idle();
+  const failed = await call("getTask", { taskId });
+  expect(failed.status).toBe("failed");
+  expect(failed.error).toEqual({
+    code: "failed",
+    message: "没有做成，请稍后再试。",
+  });
+});
+
+test("删除和到期都清空内容和对话，同一编号不会再开工", async () => {
+  const id = newAccount();
+  const call = await clientFor(id);
+  const [first, second] = [task("第一件"), task("第二件")];
+  const a = await call("createTask", first);
+  await runner.idle();
+  const b = await call("createTask", second);
+  await runner.idle();
+  const userId = await userOf(id);
+  await runAsTenant(userId, () =>
+    database.insert(threads).values(
+      [a, b].map((each) => ({
+        id: `phone-task-${each.taskId}-1`,
+        agentId: `avatar-${userId}`,
+        messagesSnapshot: [{ role: "user", content: "第几件" }],
+      })),
+    ),
+  );
+  expect((await call("deleteTask", { taskId: a.taskId })).deleted).toBe(true);
+  expect((await call("getTask", { taskId: a.taskId })).error.code).toBe(
+    "not_found",
+  );
+  expect((await call("createTask", first)).error.code).toBe("not_found");
+  clock = 8 * 24 * 60 * MINUTE;
+  await runner.sweep();
+  const rows = await runAsTenant(userId, async () => ({
+    tasks: await database
+      .select()
+      .from(phoneTasks)
+      .where(eq(phoneTasks.ownerUserId, userId)),
+    threads: await database
+      .select()
+      .from(threads)
+      .where(like(threads.id, "phone-task-%")),
+  }));
+  expect(rows.threads).toEqual([]);
+  expect(rows.tasks).toHaveLength(2);
+  for (const row of rows.tasks)
+    expect(row).toMatchObject({ request: "", result: null, sources: [] });
+  expect(turns).toHaveLength(2);
+});
+
+test("服务断在排队之前，巡查会补上；没人管的收成失败", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  const userId = await userOf(id);
+  const { task: lost } = await store.create(userId, {
+    requestId: randomUUID(),
+    kind: "research",
+    request: "没排上队的",
+  });
+  await runAsTenant(userId, () =>
+    database
+      .update(phoneTasks)
+      .set({ updatedAt: new Date(Date.now() - 2 * MINUTE) })
+      .where(eq(phoneTasks.id, lost.id)),
+  );
+  await runner.sweep();
+  await runner.idle();
+  expect((await store.get(userId, lost.id))?.status).toBe("succeeded");
+  const { task: dead } = await store.create(userId, {
+    requestId: randomUUID(),
+    kind: "research",
+    request: "没人管的",
+  });
+  await runAsTenant(userId, () =>
+    database
+      .update(phoneTasks)
+      .set({ status: "running", updatedAt: new Date(Date.now() - 20 * MINUTE) })
+      .where(eq(phoneTasks.id, dead.id)),
+  );
+  await runner.sweep();
+  expect((await store.get(userId, dead.id))?.errorCode).toBe("interrupted");
+});

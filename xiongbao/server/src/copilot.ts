@@ -192,6 +192,7 @@ import { ModelNotConnectedError } from "./models/model-not-connected";
 import { modelCredentialOf } from "./models/run-credential";
 import type { AgentModelResolver } from "./models/runtime-resolver";
 import { withModelRun } from "./models/token-metering";
+import { isPhoneTaskInitiator } from "./phone-tasks/turn-scope";
 import {
   builtInSkillGuidanceFor,
   fastPathChecksIn,
@@ -2615,10 +2616,11 @@ async function buildAgent(
      * request is known, and the runtime's two.
      */
     /*
-     * 说明书的一轮（`project-wiki/turn-scope.ts`）只带名单上那几件工具，一件都不排到检索后面：模型拿到的
+     * 说明书的一轮（`project-wiki/turn-scope.ts`）和手机派来的一轮（`phone-tasks/turn-scope.ts`）只带名单上那几件工具，一件都不排到检索后面：模型拿到的
      * 就是名单，`search_tools` 不在名单上。
      */
-    const wikiTurn = isProjectWikiInitiator(initiator);
+    const wikiTurn =
+      isProjectWikiInitiator(initiator) || isPhoneTaskInitiator(initiator);
     const searchWaiting: ReadonlySet<string> = wikiTurn
       ? new Set<string>()
       : planToolSearch(tools, {

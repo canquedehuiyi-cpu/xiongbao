@@ -1,5 +1,4 @@
 import { MAX_IMAGE_BYTES } from "@xiongbao/shared/attachments";
-import { securityHeaders } from "./security-headers";
 import type { WhatIfVocabulary } from "@xiongbao/shared/what-if";
 import type { Context, Hono as HonoApp, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
@@ -202,6 +201,7 @@ import type { IntentRouter } from "./routing/classify";
 import type { ModelCompleter } from "./routing/model";
 import { createRoutingRoutes } from "./routing/routes";
 import { createCoworkerRoutingService } from "./routing/service";
+import { securityHeaders } from "./security-headers";
 import type { SelfHostBanner } from "./self-host-banner";
 import { createSetupRoutes, type SetupSources } from "./setup/checklist";
 import type { StaffingExecutor } from "./staffing/executor";
@@ -778,6 +778,10 @@ export function createApp(
        * that is the same condition `index.ts` builds Better Auth under — see `emailPasswordAvailable`.
        */
       emailPassword: emailPasswordAvailable(config),
+      /** 能不能用熊宝账号登录；`only` 是别的方式只留给管理员应急。 */
+      xiongbaoAccount: config.xiongbaoAccount
+        ? { only: config.xiongbaoAccount.only }
+        : null,
       /*
        * Whether a person's chat has its computer tools run by the server (期九): the page then only
        * draws them, and a turn goes on with the page closed. A deployment switch with nothing secret

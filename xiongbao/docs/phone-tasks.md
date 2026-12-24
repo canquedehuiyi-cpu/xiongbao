@@ -1,0 +1,84 @@
+# 熊宝账号与手机任务
+
+两件事，都默认关着，设了变量才有：
+
+- 用熊宝账号（由熊宝 AIGC 提供）登录数字员工。
+- 熊宝手机服务端通过 MCP 给数字员工派任务、查进度、取结果。
+
+## 配置
+
+| 变量 | 说明 |
+| --- | --- |
+| `XIONGBAO_ACCOUNT_URL` | 熊宝 AIGC 的地址。设了就有「用熊宝账号登录」。 |
+| `XIONGBAO_ACCOUNT_SERVICE_KEY` | 至少 32 个字符，和 AIGC 那边的 `XIONGBAO_EMPLOYEE_SERVICE_KEY` 是同一个值。 |
+| `XIONGBAO_ACCOUNT_LOGIN_URL` | 登录时把人送去哪里。默认 `XIONGBAO_ACCOUNT_URL` 后面加 `/?open=employee`。 |
+| `XIONGBAO_ACCOUNT_ONLY` | `true` 时关掉公开注册和别的登录方式，`INITIAL_ADMIN_EMAILS` 里的人仍可应急登录，每次都留痕。企业私有部署不要开。 |
+| `XIONGBAO_ACCOUNT_PLANS` | 会员档位对应哪个套餐，例如 `vip=pro`。没写到的档位和到期的都按 `free`。不设就不按会员换套餐，管理员手动换的保持不变。 |
+| `PHONE_MCP_KEY` | 熊宝手机服务端用的密钥，至少 32 个字符。设了才有 MCP 入口，要先配好上面的账号。 |
+| `PHONE_TASKS_PER_DAY` | 每人每天几次，默认 10，北京时间零点重算。可以按套餐分：`free=5,pro=30`。每月次数用套餐自己的任务上限。 |
+| `PHONE_TASKS_MAX_ACTIVE` | 每人同时最多几件，默认 2。 |
+| `PHONE_TASK_TIMEOUT_SECONDS` | 一件最多跑多久，默认 300。 |
+| `PHONE_TASK_WEB_CALLS` | 一件「查一下」最多搜索和读网页共几次，默认 12。 |
+| `PHONE_TASK_RETENTION_DAYS` | 内容保留几天，默认 7。 |
+
+AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
+
+第一版只限次数，不扣余额。
+
+## 登录
+
+1. 登录页的按钮打开 `/api/xiongbao-account/start`，送去 AIGC 登录。
+2. AIGC 把人送回 `/api/xiongbao-account/enter?aigc_ticket=…&redirect=/`。票据 60 秒有效、只能用一次，由服务端去换账号。
+3. 第一次来的人自动建好工作区。之后只按账号 id 认人，从不按邮箱合并。
+
+服务端每分钟核对一批账号。账号停用后，最多约五分钟退出登录、停掉任务和定时任务；重新启用后可以再登录，但停用时关掉的定时任务要自己重新打开。管理员在这里停用的人，账号正常也进不来。AIGC 连不上时，已登录的人照常用，新登录和手机新任务要等它恢复。
+
+## 手机任务的 MCP 入口
+
+`POST /api/phone/mcp`，Streamable HTTP，无状态，答普通 JSON。请求头：
+
+- `Authorization: Bearer <PHONE_MCP_KEY>`
+- `x-xiongbao-user-id: <熊宝账号 id>`
+
+这把密钥能代表任何熊宝账号，**只能放在熊宝手机服务端，不能放进手机应用**。手机服务端要先自己验证用户，再写这个请求头。
+
+| 工具 | 参数 | 答什么 |
+| --- | --- | --- |
+| `getQuota` | 无 | `plan`、`today { used, limit, resetsAt }`、`month { used, limit }` |
+| `createTask` | `requestId`（UUID）、`kind`、`request`（最多 2000 字） | 任务，加 `reused` |
+| `getTask` | `taskId` | 任务，加 `request`、`result { format: "markdown", content }`、`sources [{ title, url }]` |
+| `listTasks` | `limit`（1 到 50，默认 20） | `tasks`，新的在前，不含正文 |
+| `cancelTask` | `taskId` | 任务。用掉的次数不退 |
+| `deleteTask` | `taskId` | `{ taskId, deleted: true }`。没做完的先取消再删 |
+
+任务的字段：`taskId`、`requestId`、`kind`、`status`、`title`、`createdAt`、`finishedAt`、`expiresAt`、`error { code, message }`。
+
+- `kind`：`research` 上网查一件事，给结论和来源；`document` 写一份文档，给标题和 Markdown 正文，文件由手机端自己生成。
+- `status`：`queued`、`running`、`succeeded`、`failed`、`cancelled`。没结束时每隔 3 秒左右查一次。
+- 超时重试 `createTask` 时用同一个 `requestId` 和同样的内容，不会重复开工或多算次数。内容不同会被拒绝。
+
+工具答的错误是 `isError: true`，内容为 `{ error: { code, message } }`：
+
+| `code` | 意思 |
+| --- | --- |
+| `not_found` | 没有这件任务，不是这个账号的，或者内容已经清空 |
+| `request_conflict` | 同一个 `requestId`，内容不一样 |
+| `too_many_active` | 同时进行的太多 |
+| `daily_limit`、`monthly_limit` | 次数用完 |
+| `account_unavailable` | 暂时核对不了账号，稍后再派 |
+
+进不了门时是 HTTP 状态码，内容同样是 `{ error: { code, message } }`：401 密钥不对，400 没写账号，403 账号停用，404 没有这个账号，413 请求太大，503 暂时不可用。
+
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`failed`。
+
+## 员工能做什么
+
+任务由这个人自己的小管家来做，单独一轮，和他的对话隔开：
+
+- 「查一下」只有搜索和读公开网页，「写文档」一件工具都没有。电脑、浏览器、文件、已连接的应用、别的员工都用不到。小管家的工具权限里关掉的，这里也用不到。
+- 不带他的记忆、信息来源和当前项目，做完也不从里面学东西。
+- 来源只列这一轮真的搜到或读到过的网址。
+
+## 保留与删除
+
+要求、结果、来源和那一轮的对话保留 `PHONE_TASK_RETENTION_DAYS` 天，到期清空，`deleteTask` 立刻清空。之后留一行不含内容的记录，只用来防止同一个 `requestId` 再开工和计算次数。

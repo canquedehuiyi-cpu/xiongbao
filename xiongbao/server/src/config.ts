@@ -30,6 +30,12 @@ import {
 } from "./plugins/entra-access";
 import { type VoiceConfig, voiceConfig } from "./voice/config";
 import { type WebBotAuth, webBotAuthFromEnv } from "./web-bot-auth";
+import {
+  type PhoneTasksConfig,
+  phoneTasksConfig,
+  type XiongbaoAccountConfig,
+  xiongbaoAccountConfig,
+} from "./xiongbao-account/config";
 
 /**
  * Where a conversation's durable history lives: this deployment's own
@@ -243,6 +249,10 @@ export type DeploymentConfig = {
    * Switching either off stops new defaults and leaves every existing row as it is.
    */
   memoryDefaults: { sources: boolean; research: boolean };
+  /** 用熊宝账号登录（XIONGBAO_ACCOUNT_URL）。没设就没有这个登录方式。 */
+  xiongbaoAccount?: XiongbaoAccountConfig;
+  /** 熊宝手机端远程派任务（PHONE_MCP_KEY）。没设就没有那个接口。 */
+  phoneTasks?: PhoneTasksConfig;
   /** Audio configuration is independent of agent model providers. */
   transcription?: TranscriptionConfig;
   voice?: VoiceConfig;
@@ -1906,6 +1916,18 @@ export function loadConfig(
 
   const edition = parseEdition(optional(environment, "XIONGBAO_EDITION"));
 
+  const xiongbaoAccount = xiongbaoAccountConfig(environment);
+  const phoneTasks = phoneTasksConfig(environment);
+  // 熊宝账号的会话由本站自己发，所以本站得自己管登录。
+  if (xiongbaoAccount && (!auth || organizationAuthUrl))
+    throw new Error(
+      `${envName("ACCOUNT_URL")} needs this deployment to run its own sign-in: set BETTER_AUTH_URL and BETTER_AUTH_SECRET, and leave ${envName("ORGANIZATION_AUTH_URL")} unset.`,
+    );
+  if (phoneTasks && !xiongbaoAccount)
+    throw new Error(
+      `PHONE_MCP_KEY needs ${envName("ACCOUNT_URL")} and ${envName("ACCOUNT_SERVICE_KEY")}: phone tasks belong to a XiongBao account.`,
+    );
+
   // Built first and checked after, so every refusal the team edition gives keeps its order.
   const loaded = {
     port: serverPort(environment),
@@ -1915,6 +1937,8 @@ export function loadConfig(
     roleWriterDatabaseUrl: optional(environment, "ROLE_WRITER_DATABASE_URL"),
     keyEncryptionKey: deploymentKey,
     ...(webBotAuth ? { webBotAuth } : {}),
+    ...(xiongbaoAccount ? { xiongbaoAccount } : {}),
+    ...(phoneTasks ? { phoneTasks } : {}),
     ...(managedAgent ? { managedAgent } : {}),
     ...(githubApp ? { githubApp } : {}),
     agentEndpointAllowedHosts: agentEndpointAllowedHosts(environment),

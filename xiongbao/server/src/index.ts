@@ -481,6 +481,16 @@ import { createProfileStore } from "./people/profile";
 import { createPeopleStore } from "./people/store";
 import { createPersonaRoutes } from "./personas/routes";
 import { createPersonaTemplateStore } from "./personas/store";
+import {
+  createPhoneMcpRoutes,
+  PHONE_MCP_ROUTE,
+} from "./phone-tasks/mcp-routes";
+import {
+  createPhoneTaskRunner,
+  type PhoneTaskRunner,
+} from "./phone-tasks/runner";
+import { createPhoneTaskStore } from "./phone-tasks/store";
+import { phoneTaskToolsNow } from "./phone-tasks/turn-scope";
 import { createActionStepRunner } from "./pipeline/action-step";
 import { createPipelineRoutes } from "./pipeline/routes";
 import { createPipelineStore } from "./pipeline/store";
@@ -788,10 +798,14 @@ import {
 import { createWakerFlowStore, flowRunEventWriter } from "./wakerflows/store";
 import { resolveCrawlService } from "./web/crawl4ai";
 import { resolveSearchProvider } from "./web/search";
-import { webTools } from "./web/tools";
+import { WEB_FETCH_REF, WEB_SEARCH_REF, webTools } from "./web/tools";
 import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { repeatAfterEach } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
+import { createAccountClient } from "./xiongbao-account/client";
+import { ACCOUNT_ROUTE, createAccountRoutes } from "./xiongbao-account/routes";
+import { createAccountService } from "./xiongbao-account/service";
+import { createAccountSessions } from "./xiongbao-account/session";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -3966,6 +3980,20 @@ await startupLifecycle.run(async (startup) => {
   });
 
   /*
+   * 熊宝手机端派来的任务（`phone-tasks/`）：同一套无人值守的轮次，员工自己的工具一件都不带，只有这类任务的
+   * 工具，由那一轮的调用方放进范围里。
+   */
+  const phoneTaskTurnRunner = createTurnRunner({
+    turnTimeoutMs: turnTimeoutFor("unattended"),
+    maxToolSegments: toolSegmentsFor("unattended"),
+    intelligence: routineIntelligence,
+    runner: routineAgentRunner,
+    buildAgentFor: (input) =>
+      buildAgentFor({ ...input, toolAllowList: new Set<string>() }),
+    toolsForTurn: async () => [...phoneTaskToolsNow()],
+  });
+
+  /*
    * Generating and updating project wiki books (`project-wiki/runner.ts`): rounds of the Bot's own
    * unattended turn, on the project's own machine. Device mode only: a cloud deployment has no projects.
    */
@@ -5205,6 +5233,90 @@ await startupLifecycle.run(async (startup) => {
       }, 60_000),
     (resource) => resource.stop(),
   );
+
+  /*
+   * 熊宝账号（`xiongbao-account/`）和手机远程派任务（`phone-tasks/`），都只在配置了时才有。巡查一分钟一次：
+   * 重查账号是不是停用了，接上被重启打断的任务，清掉过了保留期的内容。
+   */
+  let phoneTaskRunner: PhoneTaskRunner | undefined;
+  const accountSessions =
+    config.xiongbaoAccount && betterAuth
+      ? createAccountSessions(betterAuth)
+      : undefined;
+  const accountService =
+    config.xiongbaoAccount && accountSessions
+      ? createAccountService({
+          database,
+          client: createAccountClient(config.xiongbaoAccount),
+          createUser: accountSessions.createUser,
+          auditStore: bootAuditStore,
+          ...(config.xiongbaoAccount.plans
+            ? { plans: config.xiongbaoAccount.plans }
+            : {}),
+          onDisabled: async (userId) => {
+            await phoneTaskRunner?.cancel(userId);
+          },
+        })
+      : undefined;
+  const phoneTaskStore = config.phoneTasks
+    ? createPhoneTaskStore({ database, quota, config: config.phoneTasks })
+    : undefined;
+  if (config.phoneTasks && phoneTaskStore)
+    phoneTaskRunner = createPhoneTaskRunner({
+      store: phoneTaskStore,
+      queue: createWorkQueue(database),
+      owner: workOwner("phone-tasks"),
+      runTurn: phoneTaskTurnRunner,
+      config: config.phoneTasks,
+      isRevoked: (ownerId) => isAccessRevoked(database, ownerId),
+      webTools: async (ownerId, agentId) => {
+        const disabled = await approvalService.disabledTools(ownerId, agentId);
+        return webTools({
+          search: webSearchSetup,
+          crawl: webCrawlSetup,
+          scope: `${ownerId}:phone`,
+        }).filter(
+          (tool) =>
+            [WEB_SEARCH_REF, WEB_FETCH_REF].includes(tool.ref) &&
+            !disabled(tool.ref),
+        );
+      },
+    });
+  if (accountService) {
+    const sweeps = [
+      async () => {
+        const { checked, unreachable } = await accountService.sweep();
+        if (unreachable > 0)
+          console.error(
+            JSON.stringify({
+              type: "xiongbao-account-unreachable",
+              checked,
+              unreachable,
+            }),
+          );
+      },
+      async () => phoneTaskRunner?.sweep(),
+    ];
+    startup.acquireSync(
+      () =>
+        repeatAfterEach(async () => {
+          for (const each of await Promise.allSettled(
+            sweeps.map((sweep) => sweep()),
+          ))
+            if (each.status === "rejected")
+              console.error(
+                JSON.stringify({
+                  type: "xiongbao-account-sweep-error",
+                  error:
+                    each.reason instanceof Error
+                      ? each.reason.message
+                      : String(each.reason),
+                }),
+              );
+        }, 60_000),
+      (resource) => resource.stop(),
+    );
+  }
 
   /*
    * Check-ins: a Bot reading its owner's apps quietly in the background, restricted to reads by its
@@ -7594,6 +7706,29 @@ await startupLifecycle.run(async (startup) => {
       directory: createAutomationHookDirectory(database),
     }),
   );
+
+  // 熊宝账号登录：没有会话，凭 AIGC 给的一次性票据进来。
+  if (config.xiongbaoAccount && accountService && accountSessions)
+    app.route(
+      ACCOUNT_ROUTE,
+      createAccountRoutes({
+        service: accountService,
+        openSession: accountSessions.openSession,
+        loginUrl: config.xiongbaoAccount.loginUrl,
+        appUrl: config.appUrl ?? config.publicUrl ?? "http://localhost:3010",
+      }),
+    );
+  // 熊宝手机服务端的 MCP 入口：没有会话，凭部署的服务密钥，替请求头里写明的熊宝账号来。
+  if (config.phoneTasks && accountService && phoneTaskStore && phoneTaskRunner)
+    app.route(
+      PHONE_MCP_ROUTE,
+      createPhoneMcpRoutes({
+        key: config.phoneTasks.key,
+        accounts: accountService,
+        store: phoneTaskStore,
+        runner: phoneTaskRunner,
+      }),
+    );
 
   // A person's automations (D06): per-route session guard, tenant from the session frame only.
   app.route(

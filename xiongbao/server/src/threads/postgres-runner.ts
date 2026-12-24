@@ -42,6 +42,7 @@ import {
   threads,
 } from "../db/schema";
 import { SYSTEM_TENANT } from "../db/schema/tenant";
+import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { RUN_STALE_MS } from "../recovery/interrupted-runs";
@@ -540,6 +541,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     if (!person) return;
     // A project wiki round reads a project's code for its handbook: nothing in it is about the person.
     if (isProjectWikiThread(turn.threadId)) return;
+    // 手机派来的一轮同样：要求里可能夹着别人的聊天内容，不从里面学东西。
+    if (isPhoneTaskThread(turn.threadId)) return;
     for (const observer of this.turnObservers) {
       try {
         void Promise.resolve(

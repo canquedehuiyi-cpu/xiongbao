@@ -63,6 +63,8 @@ export type SignInOptions = {
    * at all, `/api/auth/sign-up/email` is not there to be posted to.
    */
   emailPassword: boolean;
+  /** 能不能用熊宝账号登录；`only` 时别的方式只留给管理员应急。没有就是 null。 */
+  xiongbaoAccount: { only: boolean } | null;
 };
 
 async function signInOptions(): Promise<SignInOptions> {
@@ -76,6 +78,7 @@ async function signInOptions(): Promise<SignInOptions> {
     ssoConfigured?: boolean;
     ssoRequired?: boolean;
     emailPassword?: boolean;
+    xiongbaoAccount?: { only: boolean } | null;
   };
 
   return {
@@ -84,6 +87,7 @@ async function signInOptions(): Promise<SignInOptions> {
     ssoRequired: body.ssoRequired === true,
     // Absent means an older server, which never had the password routes.
     emailPassword: body.emailPassword === true,
+    xiongbaoAccount: body.xiongbaoAccount ?? null,
   };
 }
 

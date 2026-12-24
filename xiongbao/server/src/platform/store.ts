@@ -1,4 +1,4 @@
-import { desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   revokedAccess,
@@ -27,6 +27,12 @@ export type TenantRow = {
   createdAt: Date;
 };
 
+/**
+ * `revoked_access.revoked_by` 里的记号：这个人是因为熊宝账号停用而停的，不是管理员停的。账号重新启用时只
+ * 解除带这个记号的停用（`xiongbao-account/service.ts`）。
+ */
+export const ACCOUNT_REVOKER = "xiongbao-account";
+
 const normalize = (email: string) => email.toLowerCase();
 
 export async function listTenants(database: Database): Promise<TenantRow[]> {
@@ -48,7 +54,10 @@ export async function listTenants(database: Database): Promise<TenantRow[]> {
       })
       .from(users)
       .leftJoin(subscriptions, eq(subscriptions.tenantId, users.id))
-      .leftJoin(revokedAccess, eq(revokedAccess.email, sql`lower(${users.email})`))
+      .leftJoin(
+        revokedAccess,
+        eq(revokedAccess.email, sql`lower(${users.email})`),
+      )
       .orderBy(desc(users.createdAt));
     return rows.map((row) => ({ ...row, plan: row.plan ?? "free" }));
   });
@@ -57,7 +66,7 @@ export async function listTenants(database: Database): Promise<TenantRow[]> {
 export async function suspendTenant(
   database: Database,
   userId: string,
-  operator: { id: string; email: string },
+  operator: { id: string; email?: string },
 ): Promise<boolean> {
   return runAsTenant("platform", async () => {
     const [user] = await database
@@ -69,7 +78,12 @@ export async function suspendTenant(
     await database
       .insert(revokedAccess)
       .values({ email: normalize(user.email), revokedBy: operator.id })
-      .onConflictDoNothing();
+      // 管理员停用一个已因账号停用而停的人：改记成管理员停的，账号再启用也不会放他进来。
+      .onConflictDoUpdate({
+        target: revokedAccess.email,
+        set: { revokedBy: operator.id },
+        setWhere: eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
+      });
     await database.delete(sessions).where(eq(sessions.userId, userId));
     // Frozen here, not merely blocked at sign-in: a suspended tenant's
     // schedule must not keep spending model credit while nobody is watching.
@@ -84,6 +98,8 @@ export async function suspendTenant(
 export async function restoreTenant(
   database: Database,
   userId: string,
+  /** 只解除这一方停的；不传就不管是谁停的。 */
+  revokedBy?: string,
 ): Promise<boolean> {
   return runAsTenant("platform", async () => {
     const [user] = await database
@@ -94,7 +110,14 @@ export async function restoreTenant(
     if (!user) return false;
     await database
       .delete(revokedAccess)
-      .where(eq(revokedAccess.email, normalize(user.email)));
+      .where(
+        and(
+          eq(revokedAccess.email, normalize(user.email)),
+          revokedBy === undefined
+            ? undefined
+            : eq(revokedAccess.revokedBy, revokedBy),
+        ),
+      );
     return true;
   });
 }

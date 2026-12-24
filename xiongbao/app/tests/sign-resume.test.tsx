@@ -146,6 +146,7 @@ function renderSignScreen(options: {
   providers: string[];
   sso: boolean;
   ssoRequired: boolean;
+  xiongbaoAccount?: { only: boolean } | null;
   /** 打开的地址；不给是带着 `?flow_id=h1` 的那个。 */
   entry?: string;
 }) {
@@ -222,6 +223,20 @@ test("the company-account form gets the resume URL as its callbackURL", async ()
   await user.click(await view.findByText(/使用企业账户继续/));
   await waitFor(() => expect(asked).toHaveLength(1));
   expect(asked[0]).toBe(`${window.location.origin}${RESUME_URL}`);
+});
+
+test("熊宝账号登录带着要回去的地址", async () => {
+  const { view } = renderSignScreen({
+    providers: [],
+    sso: false,
+    ssoRequired: false,
+    xiongbaoAccount: { only: false },
+  });
+  const link = await view.findByRole("link", { name: "用熊宝账号登录" });
+  const href = new URL(link.getAttribute("href") ?? "", "http://x");
+  expect(href.pathname).toBe("/api/xiongbao-account/start");
+  // 先回登录页，由它的 `beforeLoad` 送去验证。
+  expect(href.searchParams.get("redirect")).toBe("/sign?flow_id=h1");
 });
 
 /*

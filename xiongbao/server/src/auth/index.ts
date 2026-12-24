@@ -29,6 +29,16 @@ import {
   verifications,
 } from "../db/schema";
 import { provisionTenant } from "../tenant/provisioning";
+import {
+  ACCOUNT_ONLY_MESSAGE,
+  ACCOUNT_RESERVED_MESSAGE,
+  isAccountEmail,
+  isAccountProvisioner,
+} from "../xiongbao-account/identity";
+import {
+  ACCOUNT_METHOD,
+  accountSignInPlugin,
+} from "../xiongbao-account/session";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
 import { applyConfiguredAdmin, isConfiguredAdmin, seedRole } from "./roles";
@@ -66,7 +76,8 @@ export async function decideSignInMethod(input: {
   ssoRequired: () => Promise<boolean>;
   initialAdminEmails: readonly string[];
 }): Promise<"allow" | "break_glass" | "refuse"> {
-  if (["sso-oidc", "sso-saml", "scim"].includes(input.method)) return "allow";
+  if (["sso-oidc", "sso-saml", "scim", ACCOUNT_METHOD].includes(input.method))
+    return "allow";
   let required: boolean;
   try {
     required = await input.ssoRequired();
@@ -238,6 +249,23 @@ export function createAuth(
   };
   const scimPluginOptions = scimOptions(scimDeps);
   const enterpriseStore = createEnterpriseStore(database);
+  /** 只留熊宝账号登录时，别的登录方式和「必须走 SSO」一样挡住，管理员应急登录也一样放行并留痕。 */
+  const accountOnly = config.xiongbaoAccount?.only === true;
+  const otherWaysClosed = async () =>
+    accountOnly || (await enterpriseStore.settings()).ssoRequired;
+  const closedMessage = accountOnly
+    ? ACCOUNT_ONLY_MESSAGE
+    : SSO_REQUIRED_MESSAGE;
+  const closedReason = accountOnly
+    ? "Only XiongBao accounts may sign in on this deployment"
+    : "SSO is required on this deployment";
+  const breakGlassReason = accountOnly
+    ? "Only XiongBao accounts may sign in"
+    : "SSO is required";
+  /** 熊宝账号的用户用的是保留域名的地址，不归邮箱域名名单管。 */
+  const domainAdmits = (email: string) =>
+    isAccountEmail(email) ||
+    emailDomainAllowed(email, authConfig.allowedEmailDomains);
 
   /**
    * Does this request come through the password form?
@@ -265,7 +293,7 @@ export function createAuth(
     const verdict = await decideSignInMethod({
       method: "password",
       email,
-      ssoRequired: async () => (await enterpriseStore.settings()).ssoRequired,
+      ssoRequired: otherWaysClosed,
       initialAdminEmails: authConfig.initialAdminEmails,
     });
     if (verdict === "allow") return;
@@ -278,8 +306,7 @@ export function createAuth(
           email,
           provider: "password",
           action,
-          reason:
-            "SSO is required, and this address is named in INITIAL_ADMIN_EMAILS, so it was let in with a password",
+          reason: `${breakGlassReason}, and this address is named in INITIAL_ADMIN_EMAILS, so it was let in with a password`,
         },
       });
       return;
@@ -292,10 +319,10 @@ export function createAuth(
         email,
         provider: "password",
         action,
-        reason: "SSO is required on this deployment",
+        reason: closedReason,
       },
     });
-    throw new APIError("FORBIDDEN", { message: SSO_REQUIRED_MESSAGE });
+    throw new APIError("FORBIDDEN", { message: closedMessage });
   };
 
   /*
@@ -311,6 +338,7 @@ export function createAuth(
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
     ...(scimPluginOptions ? [scim(scimPluginOptions)] : []),
+    ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
     ...(authConfig.okta
       ? [
@@ -394,8 +422,7 @@ export function createAuth(
         const verdict = await decideSignInMethod({
           method: source.method,
           email: typeof user.email === "string" ? user.email : undefined,
-          ssoRequired: async () =>
-            (await enterpriseStore.settings()).ssoRequired,
+          ssoRequired: otherWaysClosed,
           initialAdminEmails: authConfig.initialAdminEmails,
         });
         if (verdict === "allow") return;
@@ -408,8 +435,7 @@ export function createAuth(
               email: user.email,
               provider,
               action: source.action,
-              reason:
-                "SSO is required, and this address is named in INITIAL_ADMIN_EMAILS, so it was let in another way",
+              reason: `${breakGlassReason}, and this address is named in INITIAL_ADMIN_EMAILS, so it was let in another way`,
             },
           });
           return;
@@ -420,12 +446,12 @@ export function createAuth(
           payload: {
             email: user.email,
             provider,
-            reason: "SSO is required on this deployment",
+            reason: closedReason,
           },
         });
         return {
           error: "sso_required",
-          errorDescription: SSO_REQUIRED_MESSAGE,
+          errorDescription: closedMessage,
         };
       },
     },
@@ -585,9 +611,13 @@ export function createAuth(
              * Asked before the deny list because it needs no query, and before the account exists
              * because an address this deployment does not admit must not leave a user row behind.
              */
-            if (
-              !emailDomainAllowed(user.email, authConfig.allowedEmailDomains)
-            ) {
+            // 熊宝账号专用的地址，只有账号服务那条路能建（`xiongbao-account/service.ts`）。
+            if (isAccountEmail(user.email) && !isAccountProvisioner()) {
+              throw new APIError("FORBIDDEN", {
+                message: ACCOUNT_RESERVED_MESSAGE,
+              });
+            }
+            if (!domainAdmits(user.email)) {
               await record(auditStore, {
                 eventType: "session.refused",
                 targetType: "person",
@@ -664,10 +694,7 @@ export function createAuth(
              * twice: the user hook fires only for a new one, so a domain later removed from the
              * list would otherwise keep admitting everybody who had already signed in once.
              */
-            if (
-              user &&
-              !emailDomainAllowed(user.email, authConfig.allowedEmailDomains)
-            ) {
+            if (user && !domainAdmits(user.email)) {
               await record(
                 auditStore,
                 {
