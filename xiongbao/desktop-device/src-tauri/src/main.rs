@@ -333,7 +333,7 @@ fn menu_item<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
 fn create_banner(app: &AppHandle) -> tauri::Result<()> {
     let config = &desktop_guard::BANNER_WINDOW;
     WebviewWindowBuilder::new(app, config.label, WebviewUrl::App(config.page.into()))
-        .title(desktop_guard::banner_title(false))
+        .title(desktop_guard::banner_title(Banner::Watching))
         .inner_size(config.width, config.height)
         .always_on_top(config.always_on_top)
         .decorations(config.decorations)
