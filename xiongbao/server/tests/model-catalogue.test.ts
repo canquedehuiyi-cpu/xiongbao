@@ -1702,6 +1702,12 @@ describe("model context window", () => {
     ).toBeUndefined();
   });
 
+  test("DeepSeek's current Flash has its 1M window by its own name, with models.dev unread", () => {
+    expect(lookupContextWindow(undefined, "openai", "deepseek-flash")).toBe(
+      1_000_000,
+    );
+  });
+
   test("an OpenRouter model resolves to OpenRouter's own entry, not the namesake vendor's", () => {
     const table = new Map([
       ["openrouter/anthropic/claude-x", 1_000],
