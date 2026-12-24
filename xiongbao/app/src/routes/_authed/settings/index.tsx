@@ -137,7 +137,10 @@ function RouteComponent() {
               <IconInfoCircle />
             </ItemMedia>
             <ItemContent>
-              <ItemTitle>版本</ItemTitle>
+              <ItemTitle>服务器版本</ItemTitle>
+              <ItemDescription>
+                桌面应用的版本另算，在托盘的「设备设置…」里看。
+              </ItemDescription>
             </ItemContent>
             <ItemActions>
               <span className="text-muted-foreground text-sm">

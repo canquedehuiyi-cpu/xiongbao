@@ -95,7 +95,7 @@ test(
   async () => {
     const { container } = await renderAt("/settings", "team-member");
     const about = container.querySelector("section#about") as HTMLElement;
-    expect(about.textContent).toContain("版本");
+    expect(about.textContent).toContain("服务器版本");
     expect(about.textContent).toContain(APP_VERSION);
     expect(about.querySelector("[data-setting-key]")).toBeNull();
     const notices = within(about).getByRole("link", { name: /开源软件声明/ });
