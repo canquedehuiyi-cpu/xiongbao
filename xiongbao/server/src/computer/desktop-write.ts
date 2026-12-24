@@ -107,6 +107,9 @@ export const DESKTOP_SESSION_UNAPPROVED =
   "开始操作桌面需要你批准，但这次没有经过审批，所以没有开始。";
 /** The reason on the row a heartbeat's stop writes. */
 export const DESKTOP_STOPPED_REASON = "用户已停止桌面操作";
+/** Told with the device's own words when a write finds its session stopped: people stop it unawares. */
+export const DESKTOP_STOPPED_HINT =
+  "操作期间动一下鼠标、按停止键（Ctrl+Alt+Esc），或点托盘里的停止，都会停下。";
 /** The rule that row names. */
 export const DESKTOP_STOPPED_RULE = "desktop.stopped";
 
@@ -575,8 +578,11 @@ export function createDesktopWriteGate(deps: {
               return sent;
             } catch (error) {
               withoutToken(error, token);
-              if (error instanceof Error && SESSION_OVER.has(error.message))
+              if (error instanceof Error && SESSION_OVER.has(error.message)) {
                 deps.sessions.drop(key);
+                if (error.message === desktopMessage("stopped"))
+                  error.message += DESKTOP_STOPPED_HINT;
+              }
               throw error;
             }
           },

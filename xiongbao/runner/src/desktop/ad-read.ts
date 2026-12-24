@@ -141,6 +141,9 @@ export function waitTimedOut(seconds: number): string {
 
 const SCREENSHOT_UNSUPPORTED = "这张截图的格式无法缩小，没有附上。";
 const SCREENSHOT_NO_PERMISSION = "没有屏幕录制权限，截不到图。";
+/** No system draws a minimized window; focusing it restores it, which the employee can do itself. */
+const SCREENSHOT_MINIMIZED =
+  "窗口最小化了，截不到图。先用 computer_desktop_focus 把它切到前台（会自动还原），再带截图读一次。";
 
 function clip(value: unknown, max: number): string {
   const text = typeof value === "string" ? value : "";
@@ -775,7 +778,9 @@ export function createAgentDesktopReader(opts: {
       elements: flat.elements,
     };
     if (body.screenshot === true) {
-      const { taken, ...picture } = await screenshot(target.adWindowId, signal);
+      const { taken, ...picture } = window.minimized
+        ? { imageError: SCREENSHOT_MINIMIZED }
+        : await screenshot(target.adWindowId, signal);
       Object.assign(result, picture);
       // Kept with the read it belongs to, unless that was replaced or voided meanwhile.
       const kept = snaps.get(windowId);

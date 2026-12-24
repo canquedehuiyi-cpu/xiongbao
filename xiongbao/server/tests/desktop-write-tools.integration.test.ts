@@ -914,9 +914,9 @@ test("a stop on the device makes the next write 用户已停止桌面操作…",
     .call("computer_desktop_click", { ref: next.ref("Single line") })
     .catch((error: unknown) => error);
   expect(stopped).toBeInstanceOf(Error);
-  expect((stopped as Error).message).toBe(desktopMessage("stopped"));
-  expect((stopped as Error).message.startsWith("用户已停止桌面操作")).toBe(
-    true,
+  // The device's own words, and what stops a session: the person may not have meant to.
+  expect((stopped as Error).message).toBe(
+    "用户已停止桌面操作，需要重新获得授权。操作期间动一下鼠标、按停止键（Ctrl+Alt+Esc），或点托盘里的停止，都会停下。",
   );
   expect(device.adWrites()).toHaveLength(1);
 

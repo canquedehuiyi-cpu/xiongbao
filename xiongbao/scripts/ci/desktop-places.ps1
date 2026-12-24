@@ -1,7 +1,7 @@
 # What Windows itself says about the window in front, for scripts/ci/desktop-places.ts: a witness that
 # shares nothing with agent-desktop or the runner. One call answers one question, as one line of JSON.
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('frame', 'word', 'selection', 'maximize', 'cover')][string]$Op,
+  [Parameter(Mandatory = $true)][ValidateSet('frame', 'word', 'selection', 'maximize', 'minimize', 'cover')][string]$Op,
   [string]$Text = '',
   [int]$X = 0,
   [int]$Y = 0
@@ -20,6 +20,7 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect rect, int size);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
@@ -92,6 +93,12 @@ if ($Op -eq 'maximize') {
   [void][Win]::ShowWindow($window, 3)
   Start-Sleep -Milliseconds 800
   Say @{ zoomed = [Win]::IsZoomed($window) }
+  exit 0
+}
+if ($Op -eq 'minimize') {
+  [void][Win]::ShowWindow($window, 6)
+  Start-Sleep -Milliseconds 800
+  Say @{ iconic = [Win]::IsIconic($window) }
   exit 0
 }
 if ($Op -eq 'frame') {

@@ -42,13 +42,16 @@
   <body>
     <span class="pulse" aria-hidden="true"></span>
     <div role="status" aria-live="polite">
-      <span>熊宝员工正在操作你的电脑 · 按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）或移动鼠标即可停止</span><span id="headed" hidden> · 正在移动鼠标</span>
+      <span id="on">熊宝员工正在操作你的电脑 · 按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）或移动鼠标即可停止</span><span id="headed" hidden> · 正在移动鼠标</span><span id="settling" hidden>熊宝员工准备操作你的电脑 · 请先松开鼠标，停稳后开始 · 按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）取消</span>
     </div>
     <script>
-      // Only says whether the runner is using the real mouse and keyboard; the words are above.
+      // Only picks which words show: "settling" before a session starts, "headed" while the runner is
+      // using the real mouse and keyboard, and otherwise the words of a session that is on.
       window.__TAURI__.event.listen("desktop-banner", (event) => {
-        const payload = event.payload;
-        document.getElementById("headed").hidden = !(payload && payload.headed === true);
+        const state = event.payload?.state;
+        document.getElementById("settling").hidden = state !== "settling";
+        document.getElementById("on").hidden = state === "settling";
+        document.getElementById("headed").hidden = state !== "headed";
       });
     </script>
   </body>

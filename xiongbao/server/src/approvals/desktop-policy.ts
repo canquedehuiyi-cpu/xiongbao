@@ -82,7 +82,7 @@ export const DESKTOP_WRITE_TOOLS: ReadonlySet<string> = new Set(
   ).map((action) => `computer_desktop_${action}`),
 );
 export const DESKTOP_SESSION_REASON =
-  "员工要开始操作你的电脑（最长 60 分钟，15 分钟没有操作自动结束），必要时会移动你的鼠标。屏幕顶部会显示提示条，按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）或移动鼠标即可停止。";
+  "员工要开始操作你的电脑（最长 60 分钟，15 分钟没有操作自动结束），必要时会移动你的鼠标。点「允许」后请先松开鼠标，停稳后开始。屏幕顶部会显示提示条，按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）或移动鼠标即可停止。";
 
 /** A desktop write with no session on the device: asks to open one. */
 export function desktopSessionFloor(

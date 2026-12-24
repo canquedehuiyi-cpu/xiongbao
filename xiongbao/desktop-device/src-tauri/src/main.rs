@@ -27,7 +27,7 @@ mod supervise;
 mod update;
 mod workspace;
 
-use desktop_guard::{DesktopEvent, Effects, Guard, GuardAction, HotkeyError};
+use desktop_guard::{Banner, DesktopEvent, Effects, Guard, GuardAction, HotkeyError};
 use serde::Serialize;
 use sidecar::{ControlPipe, RunnerLauncher, Settings};
 use std::path::PathBuf;
@@ -180,21 +180,21 @@ impl Shell<'_> {
             .ok_or_else(|| "没有提示条窗口".to_string())
     }
 
-    /// The banner's words: its title for screen readers, and the page's 「正在移动鼠标」.
-    fn say(&self, window: &tauri::WebviewWindow, headed: bool) -> Result<(), String> {
-        let _ = window.set_title(&desktop_guard::banner_title(headed));
+    /// The banner's words: its title for screen readers, and which of its words the page shows.
+    fn say(&self, window: &tauri::WebviewWindow, banner: Banner) -> Result<(), String> {
+        let _ = window.set_title(&desktop_guard::banner_title(banner));
         self.0
             .emit_to(
                 desktop_guard::BANNER_LABEL,
                 desktop_guard::BANNER_EVENT,
-                desktop_guard::BannerView { headed },
+                desktop_guard::BannerView { state: banner },
             )
             .map_err(|error| error.to_string())
     }
 }
 
 impl Effects for Shell<'_> {
-    fn show_banner(&mut self, headed: bool) -> Result<(), String> {
+    fn show_banner(&mut self, banner: Banner) -> Result<(), String> {
         let window = self.banner()?;
         if let Ok(Some(monitor)) = window.primary_monitor() {
             let area = monitor.work_area();
@@ -210,7 +210,7 @@ impl Effects for Shell<'_> {
         window
             .set_ignore_cursor_events(true)
             .map_err(|error| error.to_string())?;
-        self.say(&window, headed)?;
+        self.say(&window, banner)?;
         if !window.is_visible().map_err(|error| error.to_string())? {
             return Err("提示条窗口没有显示".into());
         }
@@ -218,9 +218,9 @@ impl Effects for Shell<'_> {
         Ok(())
     }
 
-    fn update_banner(&mut self, headed: bool) -> Result<(), String> {
+    fn update_banner(&mut self, banner: Banner) -> Result<(), String> {
         let window = self.banner()?;
-        self.say(&window, headed)
+        self.say(&window, banner)
     }
 
     fn hide_banner(&mut self) {
@@ -333,7 +333,7 @@ fn menu_item<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
 fn create_banner(app: &AppHandle) -> tauri::Result<()> {
     let config = &desktop_guard::BANNER_WINDOW;
     WebviewWindowBuilder::new(app, config.label, WebviewUrl::App(config.page.into()))
-        .title(desktop_guard::banner_title(false))
+        .title(desktop_guard::banner_title(Banner::Watching))
         .inner_size(config.width, config.height)
         .always_on_top(config.always_on_top)
         .decorations(config.decorations)
@@ -349,8 +349,9 @@ fn create_banner(app: &AppHandle) -> tauri::Result<()> {
 
 /// The mouse check: every `POLL_MS`, while a session is on and no `--headed` step is under way, the
 /// cursor is compared with where it started; a move stops the session, and so does a cursor that
-/// keeps failing to be read. Until this thread has told the guard it runs, no session is ready, and
-/// once it leaves its loop (a panic) no session is again. Not on Linux, which has no write actions.
+/// keeps failing to be read. A session just approved first waits here for the mouse to rest. Until
+/// this thread has told the guard it runs, no session is ready, and once it leaves its loop (a
+/// panic) no session is again. Not on Linux, which has no write actions.
 fn watch_the_mouse(app: &AppHandle) {
     /// Dropped only when the loop is left: the guard then stops counting on the check.
     struct Ended(AppHandle);

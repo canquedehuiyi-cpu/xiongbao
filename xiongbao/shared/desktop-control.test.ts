@@ -134,7 +134,7 @@ describe("desktop-control protocol", () => {
       sessionIdleMs: 900_000,
       sessionMaxMs: 3_600_000,
       headedAckMs: 1_000,
-      sessionReadyMs: 2_000,
+      sessionReadyMs: 20_000,
       textMaxBytes: 9_000,
       clipboardReadMaxChars: 8_000,
       waitMaxSec: 30,
@@ -262,6 +262,10 @@ describe("desktop-control protocol", () => {
       [
         "guard_unready",
         "设备端没能显示提示条或注册停止键，为安全起见没有开始操作。",
+      ],
+      [
+        "mouse_moving",
+        "鼠标一直在动，没有开始操作。请先松开鼠标，再让员工试一次。",
       ],
     ];
     for (const [code, text] of copy) expect(desktopMessage(code)).toBe(text);

@@ -26,6 +26,7 @@ import {
 import {
   createDesktopStoppedHandler,
   createDesktopWriteGate,
+  DESKTOP_STOPPED_HINT,
   DESKTOP_WRITE_OLD_RUNNER,
   type DesktopWriteGovern,
   type DesktopWritePost,
@@ -571,12 +572,13 @@ describe("desktop write gate", () => {
     token = String(h.posts[1]?.payload.token);
     const key = desktopSessionKey(MACHINE, "bot", OWNER);
     expect(h.sessions.get(key)).toBe(token);
-    // The owner pressed stop; the device refuses the write with its own copy, passed on as it is.
+    // The owner pressed stop, or only touched the mouse: the device refuses the write with its own
+    // copy, passed on with what stops a session.
     const error = await h
       .click(new DeviceActionError(stopped))
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(DeviceActionError);
-    expect((error as Error).message).toBe(stopped);
+    expect((error as Error).message).toBe(`${stopped}${DESKTOP_STOPPED_HINT}`);
     expect((error as DeviceActionError).outcomeUnknown).toBe(false);
     expect(h.sessions.get(key)).toBeUndefined();
     // No new session was opened on the way.

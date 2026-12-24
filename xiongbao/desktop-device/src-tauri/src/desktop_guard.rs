@@ -20,7 +20,11 @@ pub const BANNER_TEXT: &str =
 /// Added to the banner while the runner uses the real mouse and keyboard (`--headed`).
 pub const BANNER_HEADED_SUFFIX: &str = " · 正在移动鼠标";
 
-/// The banner window's label, and the event that tells its page whether `--headed` is on.
+/// The banner's words between the approval and the start: the session waits for the mouse to rest.
+pub const BANNER_SETTLING_TEXT: &str =
+    "熊宝员工准备操作你的电脑 · 请先松开鼠标，停稳后开始 · 按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）取消";
+
+/// The banner window's label, and the event that tells its page which of the words to show.
 pub const BANNER_LABEL: &str = "desktop-banner";
 pub const BANNER_EVENT: &str = "desktop-banner";
 
@@ -28,12 +32,21 @@ pub const BANNER_EVENT: &str = "desktop-banner";
 pub const MOVE_THRESHOLD: f64 = 3.0;
 /// How often the cursor is read while a session is on.
 pub const POLL_MS: u64 = 250;
+/// Readings in a row without a move before a new session starts (a second and a half). The owner
+/// often approves with this very mouse: the hand that just clicked is not taking over.
+pub const SETTLE_POLLS: u32 = 6;
+/// Readings a new session waits for the mouse to rest before it is given up (15 seconds). Below the
+/// runner's `sessionReadyMs`, so the runner hears why.
+pub const SETTLE_LIMIT_POLLS: u32 = 60;
 
 /// The reasons a session could not be brought up, as `session-failed` carries them.
 pub const BANNER_FAILED: &str = "提示条没能显示";
 pub const HOTKEY_FAILED: &str = "停止键没能注册";
 /// The mouse check is not running, or the cursor cannot be read: moving the mouse would not stop.
 pub const MOUSE_FAILED: &str = "鼠标检测没能启动";
+/// The mouse never came to rest, so the session was not started. `MOUSE_BUSY_REASON` in the runner's
+/// `control.ts` is the same words.
+pub const MOUSE_BUSY: &str = "鼠标一直在动";
 /// Cursor reads that may fail in a row during a session before it is stopped (one second).
 pub const CURSOR_FAILURE_LIMIT: u32 = 4;
 /// The stop key as the banner names it (⌃⌥⎋ on a Mac: Control, not Command).
@@ -134,23 +147,34 @@ fn is_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Which words the banner shows. Serialized for its page as the `desktop-banner` event's `state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Banner {
+    /// Approved, and waiting for the mouse to rest.
+    Settling,
+    /// The session is on; moving the mouse stops it.
+    Watching,
+    /// The runner is using the real mouse and keyboard (`--headed`).
+    Headed,
+}
+
 /// What the device does next.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GuardAction {
-    ShowBanner {
-        headed: bool,
-    },
+    ShowBanner(Banner),
     HideBanner,
     SendAck(u64),
     /// `hotkey`, `mouse` or `button`.
     Stop(&'static str),
     RegisterHotkey,
     UnregisterHotkey,
-    /// The banner is up and the stop key registered for this session.
+    /// The banner is up, the stop key registered and the mouse at rest for this session.
     SendReady {
         label: String,
     },
-    /// The banner or the stop key did not come up; the session must not start.
+    /// The banner or the stop key did not come up, or the mouse never rested; the session must not
+    /// start.
     SendFailed {
         label: String,
         reason: &'static str,
@@ -170,7 +194,7 @@ pub fn control_line(action: &GuardAction) -> Option<String> {
             "label": label,
             "reason": reason,
         }),
-        GuardAction::ShowBanner { .. }
+        GuardAction::ShowBanner(_)
         | GuardAction::HideBanner
         | GuardAction::RegisterHotkey
         | GuardAction::UnregisterHotkey => return None,
@@ -181,13 +205,16 @@ pub fn control_line(action: &GuardAction) -> Option<String> {
 /// The desktop session as the device sees it.
 ///
 /// A session starts *being set up* when the runner says `session-started`: the banner is shown and
-/// the stop key registered, and [`Guard::on_setup`] is told whether both came up. Only then is it
-/// *active*, the mouse watched and `session-ready` sent (ruling C5); otherwise `session-failed` is
-/// sent and nothing is left on.
+/// the stop key registered, and [`Guard::on_setup`] is told whether both came up. It then *settles*:
+/// the mouse has to rest for `SETTLE_POLLS` readings, because the owner has often just clicked 「允许」
+/// with it. Only then is it *active*, the mouse watched and `session-ready` sent (ruling C5);
+/// otherwise `session-failed` is sent and nothing is left on. Once active, any move stops it.
 #[derive(Debug, Default)]
 pub struct Guard {
     /// The label of the session being set up.
     setting_up: Option<String>,
+    /// The session that came up and waits for the mouse to rest.
+    settling: Option<Settling>,
     active: bool,
     /// The `--headed` steps under way, by seq. The mouse is not watched while there is one.
     headed: Vec<u64>,
@@ -203,6 +230,21 @@ pub struct Guard {
     /// The tray says the stop key is taken, until a later session registers it. Kept across
     /// sessions.
     taken_notice: bool,
+}
+
+/// A session waiting for the mouse to rest.
+#[derive(Debug)]
+struct Settling {
+    label: String,
+    /// Readings in a row without a move.
+    still: u32,
+    /// Readings since it began to wait.
+    waited: u32,
+}
+
+/// Whether the cursor went `MOVE_THRESHOLD` or more from `from`, in either direction.
+fn moved(from: (f64, f64), to: (f64, f64)) -> bool {
+    (to.0 - from.0).abs() >= MOVE_THRESHOLD || (to.1 - from.1).abs() >= MOVE_THRESHOLD
 }
 
 impl Guard {
@@ -221,7 +263,7 @@ impl Guard {
             DesktopEvent::SessionStarted { label } => {
                 // The runner ends a session before it starts the next; if this one was missed, its
                 // stop key goes before the new one is registered.
-                let replacing = self.active || self.setting_up.is_some();
+                let replacing = self.in_session();
                 *self = Guard {
                     setting_up: Some(label.clone()),
                     baseline: cursor,
@@ -233,7 +275,7 @@ impl Guard {
                 if replacing {
                     actions.push(GuardAction::UnregisterHotkey);
                 }
-                actions.push(GuardAction::ShowBanner { headed: false });
+                actions.push(GuardAction::ShowBanner(Banner::Settling));
                 actions.push(GuardAction::RegisterHotkey);
                 actions
             }
@@ -247,7 +289,7 @@ impl Guard {
                     self.headed.push(*seq);
                 }
                 vec![
-                    GuardAction::ShowBanner { headed: true },
+                    GuardAction::ShowBanner(Banner::Headed),
                     GuardAction::SendAck(*seq),
                 ]
             }
@@ -261,29 +303,83 @@ impl Guard {
                 }
                 // The runner left the cursor where its step put it: that is the new start.
                 self.baseline = cursor;
-                vec![GuardAction::ShowBanner { headed: false }]
+                vec![GuardAction::ShowBanner(Banner::Watching)]
             }
             DesktopEvent::PermissionNeeded => Vec::new(),
         }
     }
 
     /// Whether the banner and the stop key came up for the session being set up (`Err` names what
-    /// did not). Only both make it active.
+    /// did not). With both, it waits for the mouse to rest ([`Guard::settle`]).
     pub fn on_setup(&mut self, outcome: Result<(), &'static str>) -> Vec<GuardAction> {
         let Some(label) = self.setting_up.take() else {
             return Vec::new();
         };
         match outcome {
             Ok(()) => {
-                self.active = true;
-                vec![GuardAction::SendReady { label }]
+                self.settling = Some(Settling {
+                    label,
+                    still: 0,
+                    waited: 0,
+                });
+                Vec::new()
             }
-            Err(reason) => {
-                let mut actions = self.reset();
-                actions.push(GuardAction::SendFailed { label, reason });
-                actions
+            Err(reason) => self.fail(label, reason),
+        }
+    }
+
+    /// The session could not start: nothing is left on, and the runner is told why.
+    fn fail(&mut self, label: String, reason: &'static str) -> Vec<GuardAction> {
+        let mut actions = self.reset();
+        actions.push(GuardAction::SendFailed { label, reason });
+        actions
+    }
+
+    /// One reading while the session waits for the mouse to rest. A move only starts the wait again:
+    /// nothing runs yet, so there is nothing to stop. At rest it is active, watched from there.
+    fn settle(&mut self, reading: Option<(f64, f64)>) -> Vec<GuardAction> {
+        let Some(mut settling) = self.settling.take() else {
+            return Vec::new();
+        };
+        settling.waited += 1;
+        match reading {
+            None => {
+                settling.still = 0;
+                self.cursor_failures += 1;
+                if self.cursor_failures >= CURSOR_FAILURE_LIMIT {
+                    return self.fail(settling.label, MOUSE_FAILED);
+                }
+            }
+            Some(position) => {
+                self.cursor_failures = 0;
+                if self.baseline.is_some_and(|from| !moved(from, position)) {
+                    settling.still += 1;
+                } else {
+                    self.baseline = Some(position);
+                    settling.still = 0;
+                }
+                if settling.still >= SETTLE_POLLS {
+                    self.baseline = Some(position);
+                    self.active = true;
+                    return vec![
+                        GuardAction::ShowBanner(Banner::Watching),
+                        GuardAction::SendReady {
+                            label: settling.label,
+                        },
+                    ];
+                }
             }
         }
+        if settling.waited >= SETTLE_LIMIT_POLLS {
+            return self.fail(settling.label, MOUSE_BUSY);
+        }
+        self.settling = Some(settling);
+        Vec::new()
+    }
+
+    /// Waiting for the mouse to rest, and not stopped meanwhile.
+    fn is_settling(&self) -> bool {
+        self.settling.is_some() && !self.stopped
     }
 
     /// A session is being set up: [`apply`] owes [`Guard::on_setup`] an answer.
@@ -307,9 +403,12 @@ impl Guard {
     }
 
     /// The mouse check's thread left its loop: no later session can be ready, and a session that
-    /// is on is no longer watched, so it is stopped.
+    /// is on is no longer watched, so it is stopped. One still waiting for the mouse does not start.
     pub fn mouse_check_ended(&mut self) -> Vec<GuardAction> {
         self.mouse_check = false;
+        if let Some(settling) = self.settling.take() {
+            return self.fail(settling.label, MOUSE_FAILED);
+        }
         if self.active && !self.stopped {
             self.stopped = true;
             vec![GuardAction::Stop("mouse")]
@@ -319,8 +418,11 @@ impl Guard {
     }
 
     /// One round of the mouse check: `read` reads the cursor, and is called only while the session
-    /// is watched (on, and no `--headed` step under way).
+    /// waits for the mouse to rest or is watched (on, and no `--headed` step under way).
     pub fn poll(&mut self, read: impl FnOnce() -> Option<(f64, f64)>) -> Vec<GuardAction> {
+        if self.is_settling() {
+            return self.settle(read());
+        }
         if !self.is_polling() {
             return Vec::new();
         }
@@ -358,11 +460,11 @@ impl Guard {
             return None;
         }
         self.cursor_failures = 0;
-        let Some((x, y)) = self.baseline else {
+        let Some(from) = self.baseline else {
             self.baseline = Some(pos);
             return None;
         };
-        if (pos.0 - x).abs() >= MOVE_THRESHOLD || (pos.1 - y).abs() >= MOVE_THRESHOLD {
+        if moved(from, pos) {
             self.stopped = true;
             Some(GuardAction::Stop("mouse"))
         } else {
@@ -389,7 +491,7 @@ impl Guard {
 
     /// A desktop session is being set up or is under way: no time to restart the app for an update.
     pub fn in_session(&self) -> bool {
-        self.active || self.setting_up.is_some()
+        self.active || self.setting_up.is_some() || self.settling.is_some()
     }
 
     /// 有会话且不在 headed 期间。
@@ -407,9 +509,9 @@ pub fn runner_gone(state: &crate::supervise::State) -> bool {
 
 /// What carries the guard's actions out.
 pub trait Effects {
-    fn show_banner(&mut self, headed: bool) -> Result<(), String>;
+    fn show_banner(&mut self, banner: Banner) -> Result<(), String>;
     /// The banner is already up: only its words change.
-    fn update_banner(&mut self, headed: bool) -> Result<(), String>;
+    fn update_banner(&mut self, banner: Banner) -> Result<(), String>;
     fn hide_banner(&mut self);
     fn register_hotkey(&mut self) -> Result<(), HotkeyError>;
     fn unregister_hotkey(&mut self);
@@ -433,12 +535,12 @@ pub fn apply(guard: &mut Guard, actions: Vec<GuardAction>, effects: &mut dyn Eff
     let first_show = guard.setting_up();
     for action in actions {
         match action {
-            GuardAction::ShowBanner { headed } => {
+            GuardAction::ShowBanner(banner) => {
                 if failed.is_none() {
                     let shown = if first_show {
-                        effects.show_banner(headed)
+                        effects.show_banner(banner)
                     } else {
-                        effects.update_banner(headed)
+                        effects.update_banner(banner)
                     };
                     if let Err(error) = shown {
                         eprintln!("[device] the desktop banner did not come up: {error}");
@@ -539,15 +641,18 @@ pub fn banner_origin(area: (i32, i32), area_width: u32, scale: f64) -> (i32, i32
 }
 
 /// The banner's words as its window title, for screen readers: the page shows the same.
-pub fn banner_title(headed: bool) -> String {
-    let suffix = if headed { BANNER_HEADED_SUFFIX } else { "" };
-    format!("{BANNER_TEXT}{suffix}")
+pub fn banner_title(banner: Banner) -> String {
+    match banner {
+        Banner::Settling => BANNER_SETTLING_TEXT.to_string(),
+        Banner::Watching => BANNER_TEXT.to_string(),
+        Banner::Headed => format!("{BANNER_TEXT}{BANNER_HEADED_SUFFIX}"),
+    }
 }
 
 /// The `desktop-banner` event's payload.
 #[derive(Clone, Debug, Serialize)]
 pub struct BannerView {
-    pub headed: bool,
+    pub state: Banner,
 }
 
 #[cfg(test)]
@@ -573,7 +678,26 @@ mod tests {
         guard.mouse_check_started();
         guard.on_event(&started("0123abcd"), Some(at));
         guard.on_setup(Ok(()));
+        rest(&mut guard, at);
         guard
+    }
+
+    /// The mouse stays at `at` for as long as a new session waits; what the last reading led to.
+    fn rest(guard: &mut Guard, at: (f64, f64)) -> Vec<GuardAction> {
+        for _ in 1..SETTLE_POLLS {
+            assert_eq!(guard.poll(|| Some(at)), vec![], "still waiting");
+        }
+        guard.poll(|| Some(at))
+    }
+
+    /// What a session at rest does: the banner says it is on, and the runner is told.
+    fn ready(label: &str) -> Vec<GuardAction> {
+        vec![
+            GuardAction::ShowBanner(Banner::Watching),
+            GuardAction::SendReady {
+                label: label.into(),
+            },
+        ]
     }
 
     #[test]
@@ -632,22 +756,19 @@ mod tests {
         assert_eq!(
             guard.on_event(&started("0123abcd"), Some((10.0, 10.0))),
             vec![
-                GuardAction::ShowBanner { headed: false },
+                GuardAction::ShowBanner(Banner::Settling),
                 GuardAction::RegisterHotkey
             ]
         );
         assert!(guard.setting_up());
+        assert_eq!(guard.on_setup(Ok(())), vec![], "not before the mouse rests");
+        assert!(!guard.setting_up());
+        assert!(guard.in_session());
         assert!(
             !guard.is_polling(),
             "not before the runner is told it is ready"
         );
-        assert_eq!(
-            guard.on_setup(Ok(())),
-            vec![GuardAction::SendReady {
-                label: "0123abcd".into()
-            }]
-        );
-        assert!(!guard.setting_up());
+        assert_eq!(rest(&mut guard, (10.0, 10.0)), ready("0123abcd"));
         assert!(guard.is_polling());
         assert_eq!(
             guard.on_event(&ended(), Some((10.0, 10.0))),
@@ -692,7 +813,7 @@ mod tests {
         assert_eq!(
             guard.on_event(&DesktopEvent::HeadedBegin { seq: 3 }, Some((100.0, 100.0))),
             vec![
-                GuardAction::ShowBanner { headed: true },
+                GuardAction::ShowBanner(Banner::Headed),
                 GuardAction::SendAck(3)
             ]
         );
@@ -704,7 +825,7 @@ mod tests {
         );
         assert_eq!(
             guard.on_event(&DesktopEvent::HeadedEnd { seq: 3 }, Some((400.0, 300.0))),
-            vec![GuardAction::ShowBanner { headed: false }]
+            vec![GuardAction::ShowBanner(Banner::Watching)]
         );
         assert!(guard.is_polling());
         assert_eq!(guard.on_cursor((400.0, 300.0)), None);
@@ -741,16 +862,16 @@ mod tests {
         assert!(!guard.is_polling());
         assert_eq!(
             guard.on_event(&DesktopEvent::HeadedEnd { seq: 2 }, Some((20.0, 20.0))),
-            vec![GuardAction::ShowBanner { headed: false }]
+            vec![GuardAction::ShowBanner(Banner::Watching)]
         );
         assert_eq!(guard.on_cursor((21.0, 21.0)), None);
     }
 
     #[test]
     fn an_unreadable_cursor_takes_the_first_reading_as_the_baseline() {
-        let mut guard = Guard::new();
-        guard.on_event(&started("0123abcd"), None);
-        guard.on_setup(Ok(()));
+        let mut guard = live((0.0, 0.0));
+        guard.on_event(&DesktopEvent::HeadedBegin { seq: 1 }, None);
+        guard.on_event(&DesktopEvent::HeadedEnd { seq: 1 }, None);
         assert_eq!(guard.on_cursor((300.0, 300.0)), None);
         assert_eq!(guard.on_cursor((301.0, 301.0)), None);
         assert_eq!(
@@ -809,16 +930,12 @@ mod tests {
             guard.on_event(&started("fedcba98"), Some((7.0, 7.0))),
             vec![
                 GuardAction::UnregisterHotkey,
-                GuardAction::ShowBanner { headed: false },
+                GuardAction::ShowBanner(Banner::Settling),
                 GuardAction::RegisterHotkey
             ]
         );
-        assert_eq!(
-            guard.on_setup(Ok(())),
-            vec![GuardAction::SendReady {
-                label: "fedcba98".into()
-            }]
-        );
+        guard.on_setup(Ok(()));
+        assert_eq!(rest(&mut guard, (7.0, 7.0)), ready("fedcba98"));
         assert_eq!(
             guard.on_cursor((9.0, 9.0)),
             None,
@@ -878,7 +995,7 @@ mod tests {
             Some(r#"{"control":"session-failed","label":"0123abcd","reason":"停止键没能注册"}"#)
         );
         for silent in [
-            GuardAction::ShowBanner { headed: true },
+            GuardAction::ShowBanner(Banner::Headed),
             GuardAction::HideBanner,
             GuardAction::RegisterHotkey,
             GuardAction::UnregisterHotkey,
@@ -900,24 +1017,39 @@ mod tests {
             "spec §5 changed"
         );
         assert!(spec.contains("追加「正在移动鼠标」"));
-        assert_eq!(banner_title(false), BANNER_TEXT);
+        assert!(
+            spec.contains(&format!("「{BANNER_SETTLING_TEXT}」")),
+            "spec §5 changed"
+        );
+        assert_eq!(banner_title(Banner::Settling), BANNER_SETTLING_TEXT);
+        assert_eq!(banner_title(Banner::Watching), BANNER_TEXT);
         assert_eq!(
-            banner_title(true),
+            banner_title(Banner::Headed),
             format!("{BANNER_TEXT}{BANNER_HEADED_SUFFIX}")
         );
-        // The page shows the same words; the event only says whether `--headed` is on.
+        // The page shows the same words; the event only says which.
         let page = include_str!("../../ui/banner.html");
         assert!(page.contains(BANNER_TEXT));
         assert!(page.contains(BANNER_HEADED_SUFFIX));
+        assert!(page.contains(BANNER_SETTLING_TEXT));
         assert!(page.contains(r#"listen("desktop-banner""#));
         assert!(
             !page.contains("invoke"),
             "the banner asks nothing of the app"
         );
-        assert_eq!(
-            serde_json::to_string(&BannerView { headed: true }).unwrap(),
-            r#"{"headed":true}"#
-        );
+        for (state, name) in [
+            (Banner::Settling, "settling"),
+            (Banner::Watching, "watching"),
+            (Banner::Headed, "headed"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&BannerView { state }).unwrap(),
+                format!(r#"{{"state":"{name}"}}"#)
+            );
+        }
+        // The two the page asks for by name; anything else is a session that is on.
+        assert!(page.contains(r#"state !== "settling""#));
+        assert!(page.contains(r#"state !== "headed""#));
     }
 
     #[test]
@@ -983,18 +1115,18 @@ mod tests {
     }
 
     impl Effects for Record {
-        fn show_banner(&mut self, headed: bool) -> Result<(), String> {
+        fn show_banner(&mut self, banner: Banner) -> Result<(), String> {
             if self.banner_fails {
                 return Err("no window".into());
             }
-            self.done.push(format!("show headed={headed}"));
+            self.done.push(format!("show {banner:?}"));
             Ok(())
         }
-        fn update_banner(&mut self, headed: bool) -> Result<(), String> {
+        fn update_banner(&mut self, banner: Banner) -> Result<(), String> {
             if self.banner_fails {
                 return Err("no window".into());
             }
-            self.done.push(format!("update headed={headed}"));
+            self.done.push(format!("update {banner:?}"));
             Ok(())
         }
         fn hide_banner(&mut self) {
@@ -1037,14 +1169,26 @@ mod tests {
         guard.mouse_check_started();
         let actions = guard.on_event(&started("0123abcd"), Some((0.0, 0.0)));
         apply(&mut guard, actions, effects);
+        settle(&mut guard, effects);
         guard
+    }
+
+    /// The mouse check's thread, with the mouse at rest, for as long as a new session waits.
+    fn settle(guard: &mut Guard, effects: &mut Record) {
+        for _ in 0..SETTLE_POLLS {
+            let actions = guard.poll(|| Some((0.0, 0.0)));
+            apply(guard, actions, effects);
+        }
     }
 
     #[test]
     fn a_session_is_ready_only_when_banner_and_stop_key_both_came_up() {
         let mut fine = Record::default();
         let guard = start(&mut fine);
-        assert_eq!(fine.done, vec!["show headed=false", "register"]);
+        assert_eq!(
+            fine.done,
+            vec!["show Settling", "register", "update Watching"]
+        );
         assert_eq!(
             fine.sent,
             vec![r#"{"control":"session-ready","label":"0123abcd"}"#]
@@ -1058,7 +1202,7 @@ mod tests {
         let guard = start(&mut no_key);
         assert_eq!(
             no_key.done,
-            vec!["show headed=false", "hide", "unregister"],
+            vec!["show Settling", "hide", "unregister"],
             "the banner is taken down again and no key is left registered"
         );
         assert_eq!(
@@ -1158,7 +1302,7 @@ mod tests {
         );
         assert_eq!(
             effects.done,
-            vec!["show headed=false", "register", "hide", "unregister"]
+            vec!["show Settling", "register", "hide", "unregister"]
         );
         assert!(!guard.is_polling());
 
@@ -1181,6 +1325,7 @@ mod tests {
         effects.sent.clear();
         let actions = guard.on_event(&started("89abcdef"), Some((0.0, 0.0)));
         apply(&mut guard, actions, &mut effects);
+        settle(&mut guard, &mut effects);
         assert_eq!(
             effects.sent,
             vec![r#"{"control":"session-ready","label":"89abcdef"}"#]
@@ -1240,6 +1385,10 @@ mod tests {
         guard.on_event(&started("0123abcd"), Some((0.0, 0.0)));
         assert_eq!(poll(&mut guard), vec![], "being set up: not yet");
         guard.on_setup(Ok(()));
+        for _ in 1..SETTLE_POLLS {
+            assert_eq!(poll(&mut guard), vec![], "waiting for the mouse to rest");
+        }
+        assert_eq!(poll(&mut guard), ready("0123abcd"), "1 px is not a move");
         assert_eq!(poll(&mut guard), vec![]);
         assert_eq!(poll(&mut guard), vec![]);
         guard.on_event(&DesktopEvent::HeadedBegin { seq: 1 }, None);
@@ -1249,7 +1398,11 @@ mod tests {
         guard.on_event(&ended(), None);
         assert_eq!(poll(&mut guard), vec![], "ended");
         drop(poll);
-        assert_eq!(reads, 3, "read only while the session was watched");
+        assert_eq!(
+            reads,
+            SETTLE_POLLS + 3,
+            "read only while the session waited or was watched"
+        );
 
         // A reading that moved stops it; after that the cursor is not read again.
         let mut guard = live((0.0, 0.0));
@@ -1266,11 +1419,132 @@ mod tests {
         assert_eq!(guard.poll(|| None), vec![GuardAction::Stop("mouse")]);
     }
 
+    /// A session that came up while the hand that clicked 「允许」 is still on the mouse.
+    fn settling(effects: &mut Record) -> Guard {
+        let mut guard = Guard::new();
+        guard.mouse_check_started();
+        let actions = guard.on_event(&started("0123abcd"), Some((0.0, 0.0)));
+        apply(&mut guard, actions, effects);
+        assert_eq!(effects.sent, Vec::<String>::new());
+        guard
+    }
+
+    #[test]
+    fn moving_the_mouse_after_the_approval_only_delays_the_start() {
+        let mut effects = Record::default();
+        let mut guard = settling(&mut effects);
+        // The hand leaves the button: each move starts the wait again, and none is a stop.
+        for x in [40.0, 90.0, 93.0] {
+            assert_eq!(guard.poll(|| Some((x, 0.0))), vec![]);
+            assert!(!guard.is_polling());
+        }
+        for _ in 1..SETTLE_POLLS {
+            assert_eq!(guard.poll(|| Some((93.0, 0.0))), vec![]);
+        }
+        assert_eq!(guard.poll(|| Some((96.0, 0.0))), vec![], "moved again");
+        assert_eq!(rest(&mut guard, (96.0, 0.0)), ready("0123abcd"));
+        assert!(guard.is_polling());
+        // From here on it is watched from where the mouse rested, and a move stops it as ever.
+        assert_eq!(guard.poll(|| Some((98.0, 0.0))), vec![]);
+        assert_eq!(
+            guard.poll(|| Some((99.0, 0.0))),
+            vec![GuardAction::Stop("mouse")]
+        );
+    }
+
+    #[test]
+    fn a_slow_drift_is_not_rest() {
+        let mut effects = Record::default();
+        let mut guard = settling(&mut effects);
+        // 1 px a reading: 3 px from where it was last at rest every third one.
+        for step in 1..SETTLE_LIMIT_POLLS {
+            assert_eq!(guard.poll(|| Some((f64::from(step), 0.0))), vec![]);
+        }
+        assert!(!guard.is_polling());
+    }
+
+    #[test]
+    fn a_mouse_that_never_rests_fails_the_session_and_says_why() {
+        let mut effects = Record::default();
+        let mut guard = settling(&mut effects);
+        effects.done.clear();
+        for step in 1..=SETTLE_LIMIT_POLLS {
+            assert!(guard.in_session());
+            let actions = guard.poll(|| Some((f64::from(step) * 10.0, 0.0)));
+            apply(&mut guard, actions, &mut effects);
+        }
+        assert_eq!(
+            effects.sent,
+            vec![r#"{"control":"session-failed","label":"0123abcd","reason":"鼠标一直在动"}"#]
+        );
+        assert_eq!(effects.done, vec!["hide", "unregister"]);
+        assert!(!guard.in_session());
+        assert_eq!(guard.poll(|| panic!("nothing to wait for")), vec![]);
+    }
+
+    #[test]
+    fn a_session_waiting_for_the_mouse_can_be_stopped_ended_or_lose_its_cursor() {
+        // The stop key: said to the runner, which ends the session. It is not started meanwhile.
+        let mut effects = Record::default();
+        let mut guard = settling(&mut effects);
+        let stop = guard.on_stop("hotkey");
+        apply(&mut guard, stop, &mut effects);
+        assert_eq!(
+            effects.sent,
+            vec![r#"{"control":"stop","reason":"hotkey"}"#]
+        );
+        assert_eq!(guard.poll(|| panic!("not read once stopped")), vec![]);
+        assert_eq!(
+            guard.on_event(&ended(), None),
+            vec![GuardAction::HideBanner, GuardAction::UnregisterHotkey]
+        );
+        assert!(!guard.in_session());
+
+        // Nothing physical is let through before it is on.
+        let mut effects = Record::default();
+        let mut guard = settling(&mut effects);
+        assert_eq!(
+            guard.on_event(&DesktopEvent::HeadedBegin { seq: 1 }, None),
+            vec![]
+        );
+
+        // A new session replaces the one that waits, and only the new one is ready.
+        let actions = guard.on_event(&started("89abcdef"), Some((0.0, 0.0)));
+        assert_eq!(actions[0], GuardAction::UnregisterHotkey);
+        apply(&mut guard, actions, &mut effects);
+        settle(&mut guard, &mut effects);
+        assert_eq!(
+            effects.sent,
+            vec![r#"{"control":"session-ready","label":"89abcdef"}"#]
+        );
+
+        // A cursor that keeps failing, or a mouse check that ends: it could not be watched.
+        let failed =
+            vec![r#"{"control":"session-failed","label":"0123abcd","reason":"鼠标检测没能启动"}"#];
+        let mut effects = Record::default();
+        let mut guard = settling(&mut effects);
+        for _ in 0..CURSOR_FAILURE_LIMIT {
+            let actions = guard.poll(|| None);
+            apply(&mut guard, actions, &mut effects);
+        }
+        assert_eq!(effects.sent, failed);
+        assert!(!guard.in_session());
+        let mut effects = Record::default();
+        let mut guard = settling(&mut effects);
+        let actions = guard.mouse_check_ended();
+        apply(&mut guard, actions, &mut effects);
+        assert_eq!(effects.sent, failed);
+        assert!(!guard.in_session());
+    }
+
     #[test]
     fn a_stop_key_that_registers_lets_the_session_be_ready() {
         let mut effects = Record::default();
         let guard = start(&mut effects);
-        assert_eq!(effects.done, vec!["show headed=false", "register"]);
+        assert_eq!(
+            effects.done,
+            vec!["show Settling", "register", "update Watching"]
+        );
         assert_eq!(
             effects.sent,
             vec![r#"{"control":"session-ready","label":"0123abcd"}"#]
@@ -1290,10 +1564,7 @@ mod tests {
             effects.sent,
             vec![r#"{"control":"session-failed","label":"0123abcd","reason":"停止键没能注册"}"#]
         );
-        assert_eq!(
-            effects.done,
-            vec!["show headed=false", "hide", "unregister"]
-        );
+        assert_eq!(effects.done, vec!["show Settling", "hide", "unregister"]);
         assert_eq!(effects.notices, vec![HOTKEY_TAKEN_NOTICE]);
         assert!(!guard.is_polling());
 
@@ -1412,9 +1683,6 @@ mod tests {
         apply(&mut guard, begin, &mut effects);
         let end = guard.on_event(&DesktopEvent::HeadedEnd { seq: 1 }, Some((0.0, 0.0)));
         apply(&mut guard, end, &mut effects);
-        assert_eq!(
-            effects.done,
-            vec!["update headed=true", "update headed=false"]
-        );
+        assert_eq!(effects.done, vec!["update Headed", "update Watching"]);
     }
 }

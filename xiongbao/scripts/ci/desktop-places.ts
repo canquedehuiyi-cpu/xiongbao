@@ -32,6 +32,8 @@ export const DESKTOP_PLACE_CHECKS = {
   maximised: "Windows: places are right in a maximised window too",
   stale: "Windows: a picture from before the window changed is refused",
   covered: "Windows: a place under another window is refused",
+  minimised:
+    "Windows: a minimised window has no picture, says how to get one, and focusing it restores it",
 } as const;
 
 const WORDS = ["ALPHA", "BRAVO", "CHARLIE", "DELTA"] as const;
@@ -323,6 +325,39 @@ export async function windowsPlaceChecks({
   } finally {
     cover.kill();
   }
+
+  // Minimised, as the person may have left it: controls and no picture; in front again, a picture.
+  await front();
+  const iconic = windowsSays("minimize");
+  const hidden = await run("desktop.snapshot", { windowId, screenshot: true });
+  const without = hidden.ok ? (hidden.output as DesktopSnapshot) : undefined;
+  const restored = await front();
+  const shownAgain = await look("restored");
+  assert(
+    iconic.iconic === true &&
+      without?.window.minimized === true &&
+      without.image === undefined &&
+      without.imageError?.includes("computer_desktop_focus") === true &&
+      without.elements.length > 0 &&
+      restored &&
+      "image" in shownAgain &&
+      shownAgain.image !== undefined &&
+      shownAgain.image.width === shownAgain.frame.width &&
+      shownAgain.image.height === shownAgain.frame.height,
+    checks.minimised,
+    {
+      iconic,
+      without: without
+        ? {
+            window: without.window,
+            imageError: without.imageError,
+            elements: without.elements.length,
+          }
+        : hidden,
+      restored,
+      look: shownAgain.seen,
+    },
+  );
 
   // The picture from before the window was maximised, then a new one.
   await front();
