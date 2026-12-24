@@ -816,7 +816,19 @@ describe("conversation compaction obeys the same switches", () => {
     });
     // 这一轮选的模型在白名单里，但总结用的是部署默认模型（员工没绑模型），它不在。
     pickedModels.set(`thread-${suite}`, "gpt-picked");
+    const refusal = () =>
+      asMemberTenant(() =>
+        summaryCallRefusal({
+          ownerUserId: member.id,
+          agentId: bot,
+          threadId: `thread-${suite}`,
+        }),
+      );
     try {
+      // 员工设置里选的（不问对话，线程是空的）就是总结用的：它在白名单里，放行。
+      pickedModels.set("", "gpt-picked");
+      expect(await refusal()).toBeNull();
+      pickedModels.delete("");
       expect(
         await asMemberTenant(() =>
           summaryCallRefusal({

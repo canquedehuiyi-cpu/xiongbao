@@ -82,6 +82,7 @@ const LIBRARY = {
 };
 
 let library: typeof LIBRARY | null = null;
+let source = CATALOGUE.source;
 let stored: string | null = null;
 let down = false;
 const writes: unknown[] = [];
@@ -90,7 +91,8 @@ function serving() {
   writes.length = 0;
   global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
-    if (path === "/api/model-catalogue") return Response.json(CATALOGUE);
+    if (path === "/api/model-catalogue")
+      return Response.json({ ...CATALOGUE, source });
     if (path === "/api/models")
       return Response.json(library ?? { models: [], templates: [], pool: [] });
     if (path === "/api/agents/reviewer/hard-model") {
@@ -110,6 +112,7 @@ function serving() {
 
 beforeEach(() => {
   library = null;
+  source = CATALOGUE.source;
   stored = null;
   down = false;
   queryClient.clear();
@@ -206,6 +209,20 @@ test("平台体验模型和自己的模型库也列出来，选了就按那一�
     await later.findByText("模型库里的一个模型（已不在可用的模型里）"),
   ).toBeTruthy();
   expect(later.baseElement.textContent).not.toContain(OWN_ID);
+});
+
+test("部署走订阅套餐时只列套餐自己的模型：别的选了也用不上", async () => {
+  library = LIBRARY;
+  source = "claude";
+  serving();
+  const view = await draw(<HardModelItem agentId="reviewer" canManage />);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  const trigger = await view.findByRole("combobox", { name: "难任务模型" });
+  await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+  await user.click(trigger);
+  expect(
+    (await view.findAllByRole("option")).map((option) => option.textContent),
+  ).toEqual(["默认模型", "GPT-6", "GPT-6 mini"]);
 });
 
 test("不归你管的员工只显示，不给下拉", async () => {

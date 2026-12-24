@@ -2737,7 +2737,21 @@ await startupLifecycle.run(async (startup) => {
           allowlist: () =>
             enterpriseControls()?.snapshot()?.settings.modelAllowlist,
         }),
+    plan: Boolean(runtimeModel.plan),
   });
+  /**
+   * 员工平时用的部署模型：它设置里选的那一个，没选就是部署默认的。不经过一次运行的调用（压缩、本地学习、
+   * 抽记忆）按它构建，免得员工设置里选了便宜的，背后还在用默认的。在员工主人的租户帧里问。
+   */
+  const deploymentModelFor = async (agentId: string) => {
+    const key = await resolveRuntimeModelApiKey();
+    if (!key) return undefined;
+    const own = await modelPicks.employeeModel(agentId);
+    return deploymentModel(
+      own ? { ...runtimeModel, defaultModel: own } : runtimeModel,
+      key,
+    );
+  };
 
   /** 期七：子代理指定了模型的线程（线程编号 → 模型名），只在那一次运行期间有。`createSubagents` 写，选模型时读。 */
   const subagentModelPins = new Map<string, string>();
@@ -3754,7 +3768,20 @@ await startupLifecycle.run(async (startup) => {
      * F03：内置员工这一轮没有模型可调（没绑定带密钥的模型，部署也没有密钥或套餐）时，在开卡、扣本月任务额度
      * 之前就拒绝，说同一句中文。和就绪检查同一个判断。
      */
-    (agentId) => modelNotConnected(database, agentId, deploymentCredential),
+    (agentId, run) =>
+      modelNotConnected(database, agentId, deploymentCredential, async () => {
+        const { binding } = await modelChoices.forRun(
+          run.ownerUserId,
+          run.threadId,
+        );
+        return (
+          binding !== undefined &&
+          (await resolveNamedAgentModel(agentId, {
+            strict: true,
+            pick: binding.pick,
+          })) !== null
+        );
+      }),
   );
   remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
   localThreadRunner.setRemoteStopPublisher((target) =>
@@ -4418,13 +4445,9 @@ await startupLifecycle.run(async (startup) => {
       await localThreadRunner.hydrate();
       return localThreadRunner.getThreadMessages(threadId);
     },
-    summarize: modelSummarizer(async (agentId) => {
-      const key = await resolveRuntimeModelApiKey();
-      return resolveAgentModel(
-        agentId,
-        key ? deploymentModel(runtimeModel, key) : undefined,
-      );
-    }),
+    summarize: modelSummarizer(async (agentId) =>
+      resolveAgentModel(agentId, await deploymentModelFor(agentId)),
+    ),
     lock: advisoryThreadLock(config.databaseUrl),
     // 总结调用和运行一样过企业管控：「使用员工」与总结实际用的模型是否在白名单里。
     admit: ({ tenantId, threadId, agentId }) =>
@@ -5252,16 +5275,12 @@ await startupLifecycle.run(async (startup) => {
    */
   const agentModelFor = createPurposeModel({
     resolve: resolveAgentModel,
-    deployment: async (modelName) => {
+    deployment: async (agentId, modelName) => {
       try {
+        if (!modelName) return await deploymentModelFor(agentId);
         const key = await resolveRuntimeModelApiKey();
         return key
-          ? deploymentModel(
-              modelName
-                ? { ...runtimeModel, defaultModel: modelName }
-                : runtimeModel,
-              key,
-            )
+          ? deploymentModel({ ...runtimeModel, defaultModel: modelName }, key)
           : undefined;
       } catch {
         return undefined;
@@ -5383,10 +5402,9 @@ await startupLifecycle.run(async (startup) => {
         quota,
         modelFor: async (agentId) => {
           try {
-            const key = await resolveRuntimeModelApiKey();
             return await resolveAgentModel(
               agentId,
-              key ? deploymentModel(runtimeModel, key) : undefined,
+              await deploymentModelFor(agentId),
             );
           } catch {
             return null;
@@ -6610,7 +6628,14 @@ await startupLifecycle.run(async (startup) => {
           );
           if (own || !threadId) return own;
           const choice = await modelChoices.forRun(actorId, threadId);
-          return choice.binding ? { name: choice.binding.name } : choice.model;
+          // Named only while the run could open its key: otherwise the run speaks the deployment's model.
+          const { binding } = choice;
+          const picked = binding
+            ? await runAsTenant(actorId, () =>
+                resolveNamedAgentModel(agentId, { pick: binding.pick }),
+              )
+            : null;
+          return picked ? { name: picked.name } : choice.model;
         },
         people: peopleStore,
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
@@ -7347,6 +7372,15 @@ await startupLifecycle.run(async (startup) => {
         outbound: modelOutbound,
         contextWindowFor: (provider, modelName, baseUrl) =>
           modelCatalogue.contextWindowFor(provider, modelName, baseUrl),
+        ...(config.singleUser
+          ? {}
+          : {
+              allows: (name: string) => {
+                const list =
+                  enterpriseControls()?.snapshot()?.settings.modelAllowlist;
+                return !list?.enabled || list.models.includes(name);
+              },
+            }),
       },
     ),
   );

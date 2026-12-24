@@ -359,6 +359,29 @@ test("the deployment's own models are listed too, and picking one saves it by na
   });
 });
 
+test("a model the administrator's allowlist holds back is listed, says so, and cannot be picked", async () => {
+  serve({
+    models: [{ ...ownModel, allowed: false }],
+    templates: [],
+    pool: [{ ...(pool[0] as PlatformPoolModel), allowed: false }],
+    customModels: true,
+  });
+  drawDialog();
+
+  await openPicker();
+  const options = within(document.body).getAllByRole("option");
+  expect(options.map((option) => option.textContent)).toEqual([
+    "部署默认模型",
+    "GLM-4.6 · 智谱 GLM（管理员未开放）",
+    "GPT-6 · OpenAI（管理员未开放）",
+  ]);
+  for (const option of options.slice(1))
+    expect(
+      option.getAttribute("aria-disabled") === "true" ||
+        option.hasAttribute("data-disabled"),
+    ).toBe(true);
+});
+
 test("picking a pool model saves it and clears the library binding", async () => {
   serve(
     { models: [ownModel], templates: [], pool, customModels: true },

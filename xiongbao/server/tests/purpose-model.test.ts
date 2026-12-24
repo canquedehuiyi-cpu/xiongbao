@@ -15,7 +15,10 @@ function harness(
   overrides: {
     lightModelOf?: (agentId: string) => Promise<string | undefined>;
     allowed?: () => Promise<readonly string[]>;
-    deployment?: (name?: string) => Promise<DeploymentModel | undefined>;
+    deployment?: (
+      agentId: string,
+      name?: string,
+    ) => Promise<DeploymentModel | undefined>;
   } = {},
 ) {
   const resolved: { deployment: string; ignoreBinding: boolean }[] = [];
@@ -28,8 +31,11 @@ function harness(
       });
       return name === "cheap" ? light : ordinary;
     },
-    deployment: async (name) =>
-      ({ modelName: name ?? "default" }) as unknown as DeploymentModel,
+    // What the employee's own setting picked, by its id; "default" for the one that picked none.
+    deployment: async (agentId, name) =>
+      ({
+        modelName: name ?? (agentId === "on-flash" ? "flash" : "default"),
+      }) as unknown as DeploymentModel,
     lightModelOf: async () => "cheap",
     allowed: async () => ["default", "cheap"],
     ...overrides,
@@ -71,7 +77,7 @@ describe("purpose: light", () => {
 
   test("a light model that cannot be built (no key) is the model it always uses, not nothing", async () => {
     const { modelFor } = harness({
-      deployment: async (name) =>
+      deployment: async (_agentId, name) =>
         name
           ? undefined
           : ({ modelName: "default" } as unknown as DeploymentModel),
@@ -81,6 +87,12 @@ describe("purpose: light", () => {
 });
 
 describe("purpose: work", () => {
+  test("the deployment model the employee's settings picked, not the default", async () => {
+    const { modelFor, resolved } = harness();
+    await modelFor("on-flash", "work");
+    expect(resolved).toEqual([{ deployment: "flash", ignoreBinding: false }]);
+  });
+
   test("never reads the light setting", async () => {
     let read = 0;
     const { modelFor, resolved } = harness({

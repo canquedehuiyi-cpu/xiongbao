@@ -148,11 +148,18 @@ export function createModelRoutes(
       modelName: string,
       baseUrl?: string | null,
     ) => Promise<number | undefined>;
+    /**
+     * Whether the administrator's model allowlist lets a run speak this `provider/model`, so a picker
+     * can say so instead of offering what a run would refuse. Absent: nothing is held back.
+     */
+    allows?: (name: string) => boolean;
   } = {},
 ) {
   const routes = new Hono<Ctx>();
   const environment = options.environment ?? process.env;
   const outbound = options.outbound ?? {};
+  const allowed = (row: { provider: string; modelName: string }) =>
+    options.allows?.(`${row.provider}/${row.modelName}`) ?? true;
 
   routes.get("/", requireUser, async (context) => {
     const rows = await database
@@ -229,6 +236,7 @@ export function createModelRoutes(
     const pool = (await poolFor(database, plan.id, environment)).map((row) => ({
       ...row,
       coworkers: poolCounts.get(row.id) ?? 0,
+      allowed: allowed(row),
     }));
     return context.json({
       models: rows.map(
@@ -241,6 +249,7 @@ export function createModelRoutes(
         }) => ({
           ...row,
           coworkers: counts.get(row.id) ?? 0,
+          allowed: allowed(row),
           lastTest:
             lastTestAt && lastTestOk !== null
               ? {

@@ -401,6 +401,13 @@ describe("指定的模型怎么真的用上", () => {
     const choose = async () => ({ model: "gpt-5.5", listed: true, binding });
     const picked = await modelForRun(model, input, choose);
     expect(picked).toEqual({ ...model, binding });
+    // 用不了它时的退路也带着：目录现在的默认模型，不一定是配置里写的那个。
+    const elsewhere = await modelForRun(model, input, async () => ({
+      model: "gpt-5.5-mini",
+      listed: true,
+      binding,
+    }));
+    expect(elsewhere).toMatchObject({ defaultModel: "gpt-5.5-mini", binding });
     const onPlan = await modelForRun(
       { ...model, plan: {} as never },
       input,

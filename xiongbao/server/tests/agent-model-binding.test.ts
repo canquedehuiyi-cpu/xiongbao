@@ -568,6 +568,16 @@ test("a library model picked for one run: whose choice it is decides whose libra
   expect(await says()).toBeNull();
   allowlist = { enabled: true, models: ["zhipu/glm-5.3"] };
   expect(await says()).not.toBeNull();
+  // On a subscription plan a run speaks only the plan's own models, so nothing else is offered.
+  expect(
+    await runAsTenant(tenantA, () =>
+      createModelPicks({
+        database: db,
+        allowed: async () => [],
+        plan: true,
+      }).binding(libraryPick(picked), "person"),
+    ),
+  ).toBeNull();
   // Switched off, then its key withdrawn: neither is offered.
   await runAsTenant(tenantA, () =>
     db

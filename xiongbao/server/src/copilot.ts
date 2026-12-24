@@ -2436,7 +2436,8 @@ async function buildAgent(
       return { runModel: picked, runAgentModel: agentModel };
     /*
      * 选的是模型库的一条或平台体验模型：和绑定的模型一样，按它自己的密钥和计量走，这一轮也和绑定时一样说成
-     * 部署的。对话里选的排在员工的绑定后面；服务器为这一次定的（难任务模型）排在前面。取不出来就当没选。
+     * 部署的。对话里选的排在员工的绑定后面；服务器为这一次定的（难任务模型）排在前面。取不出来就当没选，
+     * 用员工平时的模型：它的绑定，没绑定就是目录现在的默认模型。
      */
     if (picked.binding) {
       try {
@@ -2455,16 +2456,18 @@ async function buildAgent(
           timestamp: new Date().toISOString(),
         });
       }
+      const { binding, forced: _forced, ...usual } = picked;
+      const instead = await bindingFor(usual);
       console.info(
         JSON.stringify({
           type: "forced-model-fallback",
           agentId: agent.id,
-          requested: picked.binding.name,
+          requested: binding.name,
           reason: "binding_unusable",
-          usedBinding: false,
+          usedBinding: instead.runModel === model,
         }),
       );
-      return { runModel: model, runAgentModel: agentModel };
+      return instead;
     }
     /*
      * 期七：服务器为这一次运行定的模型（子代理的 `model`）排在绑定前面：员工绑了模型库里的模型，
@@ -4093,11 +4096,11 @@ export async function modelForRun(
   // The deployment's own model still gets its name, so the Bot can say what it runs on.
   const label = choice.label ? { label: choice.label } : {};
   const forced = choice.forced ? { forced: true } : {};
-  // A plan's harness speaks only the plan's own models; see `bindingFor`.
-  if (choice.binding && !model.plan)
-    return { ...model, ...forced, binding: choice.binding };
+  // Beside the deployment model it falls back to. A plan's harness speaks only the plan's own models.
+  const binding =
+    choice.binding && !model.plan ? { binding: choice.binding } : {};
   if (choice.model === model.defaultModel && !choice.effort && !model.plan)
-    return { ...model, ...label, ...forced };
+    return { ...model, ...label, ...forced, ...binding };
   return {
     ...model,
     defaultModel: choice.model,
@@ -4105,6 +4108,7 @@ export async function modelForRun(
     ...label,
     ...forced,
     ...(choice.effort ? { effort: choice.effort } : {}),
+    ...binding,
   };
 }
 

@@ -98,7 +98,11 @@ type Outcome = { events: BaseEvent[]; error: unknown };
 
 async function turn(
   agent: Answers,
-  options: { wrapped?: boolean; withPreflight?: boolean } = {},
+  options: {
+    wrapped?: boolean;
+    withPreflight?: boolean;
+    preflight?: ConstructorParameters<typeof PostgresAgentRunner>[5];
+  } = {},
 ): Promise<Outcome & { threadId: string }> {
   const threadId = `mnc-thread-${randomUUID()}`;
   const runner = new PostgresAgentRunner(
@@ -107,7 +111,9 @@ async function turn(
     quota,
     undefined,
     undefined,
-    options.withPreflight === false ? undefined : preflight,
+    options.withPreflight === false
+      ? undefined
+      : (options.preflight ?? preflight),
   );
   const target = options.wrapped ? withQuotaRunErrors(runner) : runner;
   const outcome = await runAsTenant(
@@ -228,6 +234,28 @@ describe("没有模型可调的一轮不开卡、不扣额度", () => {
     } finally {
       deploymentKey = null;
     }
+  });
+
+  test("对话里选了自带密钥的模型（自己模型库的一条）：没有部署密钥也放行，按谁的哪个对话问", async () => {
+    deploymentKey = null;
+    const usable = (answer: boolean) =>
+      runAsTenant(tenantId, () =>
+        modelNotConnected(database, builtIn, deployment, async () => answer),
+      );
+    expect(await usable(true)).toBeNull();
+    expect(await usable(false)).toBeInstanceOf(ModelNotConnectedError);
+
+    const asked: unknown[] = [];
+    const agent = new Answers(builtIn);
+    const { error, threadId } = await turn(agent, {
+      preflight: async (agentId, run) => {
+        asked.push([agentId, run]);
+        return null;
+      },
+    });
+    expect(error).toBeUndefined();
+    expect(agent.calls).toBe(1);
+    expect(asked).toEqual([[builtIn, { ownerUserId: tenantId, threadId }]]);
   });
 
   test("运行器直接拒绝：员工没被调用，tasks 和 usage_counters 都不增加", async () => {

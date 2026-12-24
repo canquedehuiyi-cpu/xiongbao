@@ -21,7 +21,20 @@ export type ModelGroup = {
   items: { value: string; name: string; disabled: boolean }[];
 };
 
-/** 分组列出的全部模型；一处一个也没有就没有那一组。停用的、部署没配钥匙的照样列出，标明，不能选。 */
+/** 管理员的白名单没放行的，选了运行也会被拒。 */
+const heldBack = (model: { allowed?: boolean }) =>
+  model.allowed === false ? "（管理员未开放）" : "";
+
+/**
+ * 部署走订阅套餐时，对话和子代理只认套餐自己的模型：模型库和平台体验模型选了也用不上，不列。
+ */
+export const takesOwnModels = (catalogue: ModelCatalogue | undefined) =>
+  catalogue?.source !== "claude" && catalogue?.source !== "chatgpt";
+
+/**
+ * 分组列出的全部模型；一处一个也没有就没有那一组。停用的、部署没配钥匙的、管理员没开放的照样列出，标明，
+ * 不能选。
+ */
 export function modelGroups(
   catalogue: ModelCatalogue | undefined,
   library: ModelLibrary | undefined,
@@ -39,20 +52,16 @@ export function modelGroups(
       label: "平台体验模型",
       items: (library?.pool ?? []).map((model) => ({
         value: poolPick(model.id),
-        name: model.available
-          ? poolChoiceName(model)
-          : `${poolChoiceName(model)}（暂不可用）`,
-        disabled: !model.available,
+        name: `${poolChoiceName(model)}${model.available ? heldBack(model) : "（暂不可用）"}`,
+        disabled: !model.available || model.allowed === false,
       })),
     },
     {
       label: "我的模型库",
       items: (library?.models ?? []).map((model) => ({
         value: libraryPick(model.id),
-        name: model.enabled
-          ? modelChoiceName(model)
-          : `${modelChoiceName(model)}（已停用）`,
-        disabled: !model.enabled,
+        name: `${modelChoiceName(model)}${model.enabled ? heldBack(model) : "（已停用）"}`,
+        disabled: !model.enabled || model.allowed === false,
       })),
     },
   ].filter((group) => group.items.length > 0);
@@ -65,14 +74,14 @@ export function everyModel(
 ): ModelCatalogue {
   const own: ModelOption[] = [
     ...(library?.pool ?? [])
-      .filter((model) => model.available)
+      .filter((model) => model.available && model.allowed !== false)
       .map((model) => ({
         id: poolPick(model.id),
         label: poolChoiceName(model),
         vendor: model.provider,
       })),
     ...(library?.models ?? [])
-      .filter((model) => model.enabled)
+      .filter((model) => model.enabled && model.allowed !== false)
       .map((model) => ({
         id: libraryPick(model.id),
         label: modelChoiceName(model),
@@ -105,7 +114,7 @@ export function useEveryModel(options: {
     enabled: options.enabled && options.library,
   });
   if (!options.enabled || !catalogue) return undefined;
-  if (!options.library) return catalogue;
+  if (!options.library || !takesOwnModels(catalogue)) return catalogue;
   if (library.isPending && library.failureCount === 0) return undefined;
   return everyModel(catalogue, library.data);
 }

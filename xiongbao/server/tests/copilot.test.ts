@@ -4023,12 +4023,13 @@ describe("each coworker runs on the model it was bound to", () => {
         own?: string;
         usable: boolean;
         forced?: boolean;
+        apiKey?: null;
       }) => {
         const before = requestedModels(recorder).length;
         const agents = await buildAgents(
           [developer],
           model,
-          "synthetic-deployment-key",
+          options.apiKey === null ? null : "synthetic-deployment-key",
           undefined,
           undefined,
           undefined,
@@ -4045,20 +4046,21 @@ describe("each coworker runs on the model it was bound to", () => {
           undefined,
           undefined,
           async () => ({
-            model: model.defaultModel,
+            // What the catalogue would run instead, which need not be the name in the configuration.
+            model: "gpt-current",
             listed: true,
             ...(options.forced ? { forced: true } : {}),
             binding: { name: "openai/gpt-picked", label: "Picked", pick },
           }),
           undefined,
-          async (_agentId, _deployment, asked) =>
+          async (_agentId, deployment, asked) =>
             asked?.pick
               ? options.usable
                 ? speaks("gpt-picked")
                 : null
               : options.own
                 ? speaks(options.own)
-                : null,
+                : (deployment?.model ?? null),
         );
         await prepared(agents, developer.id).runAgent();
         return requestedModels(recorder).slice(before);
@@ -4069,11 +4071,19 @@ describe("each coworker runs on the model it was bound to", () => {
       expect(await turn({ own: "gpt-6", usable: true, forced: true })).toEqual([
         "gpt-picked",
       ]);
+      // It brings its own key, so a deployment that has none runs it all the same.
+      expect(await turn({ usable: true, apiKey: null })).toEqual([
+        "gpt-picked",
+      ]);
       expect(
         logged.filter((line) => line.includes('"forced-model-fallback"')),
       ).toEqual([]);
-      // Gone between the pick and the run: the deployment's model answers, and the log says so.
-      expect(await turn({ usable: false })).toEqual([model.defaultModel]);
+      // Gone between the pick and the run: what the coworker usually runs on answers, its own model or
+      // else the catalogue's default, and the log says so.
+      expect(await turn({ usable: false })).toEqual(["gpt-current"]);
+      expect(await turn({ own: "gpt-6", usable: false, forced: true })).toEqual(
+        ["gpt-6"],
+      );
       expect(
         logged
           .filter((line) => line.includes('"forced-model-fallback"'))
@@ -4085,6 +4095,13 @@ describe("each coworker runs on the model it was bound to", () => {
           requested: "openai/gpt-picked",
           reason: "binding_unusable",
           usedBinding: false,
+        },
+        {
+          type: "forced-model-fallback",
+          agentId: developer.id,
+          requested: "openai/gpt-picked",
+          reason: "binding_unusable",
+          usedBinding: true,
         },
       ]);
     } finally {

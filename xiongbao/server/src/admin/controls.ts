@@ -1415,7 +1415,15 @@ export async function summaryCallRefusal(input: {
     const allowlist = controls.snapshot()?.settings.modelAllowlist;
     if (!allowlist?.enabled) return null;
     const bound = await modelBoundFor(controls, input.agentId);
-    const model = bound ?? controls.deps.builtInModel;
+    // No conversation is asked about: the summary speaks the Bot's own model, not the person's pick.
+    const model =
+      bound ??
+      (await builtInModelFor(
+        controls.deps,
+        input.ownerUserId,
+        null,
+        input.agentId,
+      ));
     if (!model || allowlist.models.includes(model)) return null;
     await controls.store
       .recordModelUsage({

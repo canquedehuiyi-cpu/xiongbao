@@ -56,6 +56,8 @@ const requireUser: MiddlewareHandler<{ Variables: AppVariables }> = async (
 };
 
 const catalogueWindows = new Map([["gpt-6", 400_000]]);
+/** The administrator's allowlist: null while it is off. */
+let allowlist: string[] | null = null;
 const routes = createModelRoutes(
   database,
   requireUser,
@@ -65,6 +67,7 @@ const routes = createModelRoutes(
   {
     contextWindowFor: async (_provider, modelName) =>
       catalogueWindows.get(modelName),
+    allows: (name) => allowlist?.includes(name) ?? true,
   },
 );
 
@@ -228,6 +231,30 @@ test("two tenants connect the same model, and neither key is named after it", as
   // Gone again, so the rest of the suite describes the library it set up.
   for (const { scope, id } of written) {
     expect((await call("DELETE", `/${id}`, undefined, scope)).status).toBe(200);
+  }
+});
+
+test("the library says which models the administrator's allowlist holds back", async () => {
+  const modelName = `held-${randomUUID()}`;
+  const created = await call<{ model: { id: string } }>("POST", "/", {
+    provider: `tpl-${suite}`,
+    modelName,
+    apiKey: "sk-secret-allow01",
+    baseUrl: "https://llm.internal/v1",
+  });
+  expect(created.status).toBe(201);
+  const allowed = async () =>
+    (
+      await call<{ models: { id: string; allowed: boolean }[] }>("GET", "/")
+    ).body.models.find((row) => row.id === created.body.model.id)?.allowed;
+  try {
+    expect(await allowed()).toBe(true);
+    allowlist = ["openai/gpt-6"];
+    expect(await allowed()).toBe(false);
+    allowlist = [`tpl-${suite}/${modelName}`];
+    expect(await allowed()).toBe(true);
+  } finally {
+    allowlist = null;
   }
 });
 

@@ -28,6 +28,8 @@ export function createModelPicks(deps: {
     | { enabled: boolean; models: readonly string[] }
     | null
     | undefined;
+  /** 部署走订阅套餐：运行只认套餐自己的模型，模型库和平台体验模型都用不上，一条也不算能用。 */
+  plan?: boolean;
 }) {
   const { database } = deps;
   return {
@@ -41,7 +43,7 @@ export function createModelPicks(deps: {
       agentId = "",
     ): Promise<ModelPick | null> {
       const ref = modelPickRef(value);
-      if (!ref) return null;
+      if (!ref || deps.plan) return null;
       const pick: BindingPick = { ...ref, by };
       const found = await pickedBinding(database, agentId, pick);
       if (!found) return null;

@@ -18,7 +18,7 @@ import {
   hardModelQueryOptions,
   saveHardModelMutationOptions,
 } from "@/lib/agents/hard-model";
-import { modelGroups } from "@/lib/models/choices";
+import { modelGroups, takesOwnModels } from "@/lib/models/choices";
 import {
   modelCatalogueQueryOptions,
   modelLibraryQueryOptions,
@@ -49,7 +49,10 @@ export function HardModelItem({
   const library = useQuery(modelLibraryQueryOptions());
   const save = useMutation(saveHardModelMutationOptions(queryClient, agentId));
 
-  const groups = modelGroups(catalogue.data, library.data);
+  const groups = modelGroups(
+    catalogue.data,
+    takesOwnModels(catalogue.data) ? library.data : undefined,
+  );
   const labels: Record<string, string> = { [DEFAULT]: DEFAULT_LABEL };
   for (const group of groups)
     for (const item of group.items) labels[item.value] = item.name;

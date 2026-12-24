@@ -351,12 +351,18 @@ test("a model of the person's own library is offered beside the deployment's, an
   library = {
     models: [
       own,
-      // Switched off: a run would not speak it, so it is not offered here.
+      // Switched off, or held back by the administrator: a run would not speak it, so it is not offered.
       {
         ...own,
         id: "44444444-4444-4444-8444-444444444444",
         label: "停用的",
         enabled: false,
+      },
+      {
+        ...own,
+        id: "55555555-5555-4555-8555-555555555555",
+        label: "停用的（管理员）",
+        allowed: false,
       },
     ],
     pool: [],
