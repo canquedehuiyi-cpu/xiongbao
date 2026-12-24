@@ -154,7 +154,6 @@ describe("runtime capabilities", () => {
       "mode",
       "durableHistory",
       "generativeUi",
-      "xiongbaoAccount",
       "wakerflowAutomations",
       "selfHostBanner",
       "localEvaluation",
