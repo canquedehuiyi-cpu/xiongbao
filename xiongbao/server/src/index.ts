@@ -456,7 +456,7 @@ import {
   installDeepSeekThinkingOff,
 } from "./models/deepseek-thinking";
 import { configureImageInputSource } from "./models/image-input";
-import { createModelPicks } from "./models/model-picks";
+import { createModelPicks, createUnboundModelOf } from "./models/model-picks";
 import { createModelRoutes, createModelShelf } from "./models/routes";
 import {
   type DeploymentCredential,
@@ -2764,6 +2764,14 @@ await startupLifecycle.run(async (startup) => {
     binding: (value) => modelPicks.binding(value, "person"),
   });
 
+  /** 没绑模型的员工在这个对话里用哪个模型：运行前的检查和开卡前的预检问同一个。 */
+  const unboundModelOf = createUnboundModelOf({
+    asActor: runAsTenant,
+    employeeModel: modelPicks.employeeModel,
+    forRun: modelChoices.forRun,
+    resolve: (agentId, options) => resolveNamedAgentModel(agentId, options),
+  });
+
   const hostAccessBroker = createHostAccessBroker(Date.now, {
     approvalGate: approvalService.gate,
     commandPolicy: (actorId) => approvalService.hostCommandPolicy(actorId),
@@ -3769,19 +3777,15 @@ await startupLifecycle.run(async (startup) => {
      * 之前就拒绝，说同一句中文。和就绪检查同一个判断。
      */
     (agentId, run) =>
-      modelNotConnected(database, agentId, deploymentCredential, async () => {
-        const { binding } = await modelChoices.forRun(
-          run.ownerUserId,
-          run.threadId,
-        );
-        return (
-          binding !== undefined &&
-          (await resolveNamedAgentModel(agentId, {
+      modelNotConnected(
+        database,
+        agentId,
+        deploymentCredential,
+        async () =>
+          typeof (await unboundModelOf(run.ownerUserId, run.threadId, agentId, {
             strict: true,
-            pick: binding.pick,
-          })) !== null
-        );
-      }),
+          })) === "object",
+      ),
   );
   remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
   localThreadRunner.setRemoteStopPublisher((target) =>
@@ -6622,21 +6626,7 @@ await startupLifecycle.run(async (startup) => {
           (await resolveNamedAgentModel(agentId))?.name ?? null,
         // The run gate records and judges the model a built-in run will use: the one its settings name,
         // the person's pick, or the default the catalogue chose.
-        pickedModel: async (actorId, threadId, agentId) => {
-          const own = await runAsTenant(actorId, () =>
-            modelPicks.employeeModel(agentId),
-          );
-          if (own || !threadId) return own;
-          const choice = await modelChoices.forRun(actorId, threadId);
-          // Named only while the run could open its key: otherwise the run speaks the deployment's model.
-          const { binding } = choice;
-          const picked = binding
-            ? await runAsTenant(actorId, () =>
-                resolveNamedAgentModel(agentId, { pick: binding.pick }),
-              )
-            : null;
-          return picked ? { name: picked.name } : choice.model;
-        },
+        pickedModel: unboundModelOf,
         people: peopleStore,
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
       }),

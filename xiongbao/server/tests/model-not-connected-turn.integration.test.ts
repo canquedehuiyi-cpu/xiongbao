@@ -22,6 +22,7 @@ import {
   users,
 } from "../src/db/schema";
 import { createThreadResultPoster } from "../src/devices/queued-results";
+import { createUnboundModelOf } from "../src/models/model-picks";
 import {
   type DeploymentCredential,
   MODEL_NOT_CONNECTED_CODE,
@@ -256,6 +257,42 @@ describe("没有模型可调的一轮不开卡、不扣额度", () => {
     expect(error).toBeUndefined();
     expect(agent.calls).toBe(1);
     expect(asked).toEqual([[builtIn, { ownerUserId: tenantId, threadId }]]);
+  });
+
+  test("员工设置里选了部署的模型、对话里又选了自带密钥的：按运行的顺序看员工设置里的，拒绝", async () => {
+    deploymentKey = null;
+    const ask = (state: { setting?: string; opens: boolean }) => {
+      const unboundModelOf = createUnboundModelOf({
+        asActor: (actorId, work) => runAsTenant(actorId, work),
+        employeeModel: async () => state.setting,
+        forRun: async () => ({
+          model: "deployment-default",
+          binding: {
+            pick: { kind: "library", modelRef: randomUUID(), by: "person" },
+          },
+        }),
+        resolve: async () =>
+          state.opens ? { name: "openai/own-cheap" } : null,
+      });
+      return runAsTenant(tenantId, () =>
+        modelNotConnected(
+          database,
+          builtIn,
+          deployment,
+          async () =>
+            typeof (await unboundModelOf(tenantId, "mnc-thread", builtIn, {
+              strict: true,
+            })) === "object",
+        ),
+      );
+    };
+    expect(await ask({ opens: true })).toBeNull();
+    // 运行只读员工设置里的，对话里选的那把密钥用不上。
+    expect(
+      await ask({ setting: "deepseek-flash", opens: true }),
+    ).toBeInstanceOf(ModelNotConnectedError);
+    // 选的那一条密钥取不出来：运行会退回部署的，同样没有密钥。
+    expect(await ask({ opens: false })).toBeInstanceOf(ModelNotConnectedError);
   });
 
   test("运行器直接拒绝：员工没被调用，tasks 和 usage_counters 都不增加", async () => {

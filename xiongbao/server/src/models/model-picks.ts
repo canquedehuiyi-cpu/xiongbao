@@ -72,3 +72,40 @@ export function createModelPicks(deps: {
 }
 
 export type ModelPicks = ReturnType<typeof createModelPicks>;
+
+/**
+ * 没绑模型的员工在这个对话里用哪个模型，顺序和运行选模型一样（`index.ts` 的 `pickedModelForActor`）：员工设置里
+ * 选的部署模型，再是对话里选的，再是目录的默认。字符串是部署的模型名；`{ name }` 是模型库的一条或平台体验模型，
+ * 自带密钥，而且密钥取得出来（取不出来时运行会退回部署的，这里也说部署的）。运行前的检查和开卡前的预检都问它，
+ * 免得预检按对话里选的放行，运行却用了员工设置里的。没有对话时只看员工设置里的。
+ */
+export function createUnboundModelOf(deps: {
+  /** 在这个人的租户帧里做。 */
+  asActor: <T>(actorId: string, work: () => Promise<T>) => Promise<T>;
+  employeeModel: ModelPicks["employeeModel"];
+  forRun: (
+    actorId: string,
+    threadId: string,
+  ) => Promise<{ model: string; binding?: { pick: BindingPick } }>;
+  resolve: (
+    agentId: string,
+    options: { strict?: boolean; pick: BindingPick },
+  ) => Promise<{ name: string } | null>;
+}) {
+  return async (
+    actorId: string,
+    threadId: string | null,
+    agentId: string,
+    /** `strict`：读的时候出错就抛出，不当成取不出来。 */
+    read: { strict?: boolean } = {},
+  ): Promise<string | { name: string } | undefined> => {
+    const own = await deps.asActor(actorId, () => deps.employeeModel(agentId));
+    if (own || !threadId) return own;
+    const { model, binding } = await deps.forRun(actorId, threadId);
+    if (!binding) return model;
+    const picked = await deps.asActor(actorId, () =>
+      deps.resolve(agentId, { ...read, pick: binding.pick }),
+    );
+    return picked ? { name: picked.name } : model;
+  };
+}
