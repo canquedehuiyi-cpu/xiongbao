@@ -16,6 +16,7 @@ import {
   boundModelName,
   createAgentModelResolver,
   type LanguageModelFactory,
+  pickedBinding,
 } from "../src/models/runtime-resolver";
 import {
   databaseTokenCallSink,
@@ -376,6 +377,39 @@ describe("platform model pool binding", () => {
     expect(
       await runAsTenant(freeTenant, () => resolveModel(coworker)),
     ).toBeNull();
+  });
+
+  test("a pool model picked for one run goes by the plan of whoever picked it", async () => {
+    const coworker = await newCoworker(freeTenant, "pool-picked", {});
+    const speak = (tenant: string, poolId: string, by: "employee" | "person") =>
+      runAsTenant(tenant, () =>
+        resolveModel(coworker, undefined, {
+          pick: { kind: "pool", poolId, by },
+        }),
+      );
+    // Its owner is on Free: the free row speaks, the Pro row does not.
+    expect(await speak(freeTenant, pool.freeTier, "employee")).not.toBeNull();
+    expect(await speak(freeTenant, pool.freeTier, "person")).not.toBeNull();
+    expect(await speak(freeTenant, pool.proOnly, "employee")).toBeNull();
+    expect(await speak(freeTenant, pool.proOnly, "person")).toBeNull();
+    // A person on Pro brings their own plan to the same coworker.
+    expect(await speak(proTenant, pool.proOnly, "person")).not.toBeNull();
+    // Switched off, or without a key here: no model for anybody.
+    expect(await speak(proTenant, pool.off, "person")).toBeNull();
+    expect(await speak(proTenant, pool.unset, "person")).toBeNull();
+    expect(
+      await runAsTenant(proTenant, () =>
+        pickedBinding(
+          db,
+          coworker,
+          { kind: "pool", poolId: pool.proOnly, by: "person" },
+          environment,
+        ),
+      ),
+    ).toEqual({
+      name: `openai/pro-only-${marker}`,
+      label: "体验模型 pro-only",
+    });
   });
 
   test("a coworker cannot be bound to a library model and a pool model at once", async () => {

@@ -7,7 +7,7 @@
  * and resetting it forgets what it knew about you. The Bot must be one the caller can reach, asked
  * of the profile store the way every other Bot route asks; a Bot they cannot see is "not found".
  */
-import { isDevActorEmail } from "../auth/dev-actor-email";
+
 import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import type { ActivityStore } from "../activity/activity";
@@ -18,13 +18,14 @@ import {
   recordAuditEvent,
 } from "../audit";
 import type { AdminScope } from "../auth/admin-scope";
+import { isDevActorEmail } from "../auth/dev-actor-email";
 import type { AppVariables } from "../auth/guards";
-import { capabilityFor } from "../tenant/context";
 import type {
   AttentionResponse,
   BotAttentionPayload,
   TaskService,
 } from "../proactive/contracts";
+import { capabilityFor } from "../tenant/context";
 import {
   type BotLifecycleStore,
   type BotNotify,

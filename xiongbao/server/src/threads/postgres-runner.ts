@@ -456,9 +456,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     /**
      * 开卡之前问一次这一轮能不能开始（F03）：给出一个错误就拒绝这一轮，什么都不写，不记任务、不扣本月任务额度，
      * 这个错误就是流的失败。生产里是 `models/run-credential.ts` 的 `modelNotConnected`：内置员工没有模型可调。
-     * 在调用方的租户帧里问。
+     * 在调用方的租户帧里问；`run` 说是谁的哪个对话，因为对话里选的模型可能自带密钥。
      */
-    private readonly preflight?: (agentId: string) => Promise<Error | null>,
+    private readonly preflight?: (
+      agentId: string,
+      run: { ownerUserId: string; threadId: string },
+    ) => Promise<Error | null>,
   ) {
     super({ onConcurrentRun: "supersede" });
     this.delivery = createDelivery(database);
@@ -875,7 +878,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         // A run that calls no model (a device result, a notice) is not asked: it needs none.
         const refused = isModelFree(request.agent)
           ? null
-          : await this.preflight?.(agentId);
+          : await this.preflight?.(agentId, {
+              ownerUserId: tenant,
+              threadId: request.threadId,
+            });
         if (refused) throw refused;
         const followed =
           this.board && !cardIsTaken

@@ -16,11 +16,15 @@ import userEvent from "@testing-library/user-event";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import { type AgentProfile, agentKeys } from "@/lib/agents/queries";
 import { type AgentChannel, channelQueryOptions } from "@/lib/channels/queries";
-import type { ConversationModel, ModelCatalogue } from "@/lib/models/queries";
+import type {
+  ConversationModel,
+  ModelCatalogue,
+  ModelLibrary,
+} from "@/lib/models/queries";
 import { queryClient } from "@/query-client";
 import { Route as ChannelNewRoute } from "@/routes/_authed/_app/channel/new";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * A MODEL AND A THINKING EFFORT PICKED BEFORE A CONVERSATION EXISTS, SAVED BEFORE ITS FIRST RUN.
@@ -98,6 +102,8 @@ const catalogue: ModelCatalogue = {
 /** Every model-related request and run, in the order they left the browser. */
 let trail: string[] = [];
 let saved: ConversationModel = { model: null, effort: null };
+/** The person's own library; null is a server that will not read it. */
+let library: Pick<ModelLibrary, "models" | "pool"> | null = null;
 let originalFetch: typeof fetch;
 
 function sse(events: unknown[]) {
@@ -128,13 +134,22 @@ beforeAll(() => {
       }
       if (url.pathname === "/api/model-catalogue")
         return NativeResponse.json(catalogue);
+      if (url.pathname === "/api/models")
+        return library
+          ? NativeResponse.json({ ...library, templates: [] })
+          : NativeResponse.json({ error: "库读不到" }, { status: 503 });
       if (url.pathname === `/api/channels/${channel.id}/model`) {
         if (method === "PUT") {
           const pick = JSON.parse(String(init?.body)) as ConversationModel;
           trail.push(`save ${pick.model} ${pick.effort}`);
-          const runs = catalogue.models.find(
-            (option) => option.id === (pick.model ?? catalogue.default),
-          );
+          const runs = [
+            ...catalogue.models,
+            ...(library?.models ?? []).map((model) => ({
+              id: `own:${model.id}`,
+              label: model.modelName,
+              efforts: undefined,
+            })),
+          ].find((option) => option.id === (pick.model ?? catalogue.default));
           if (!runs)
             return NativeResponse.json(
               { error: "That model isn't available. Pick another one." },
@@ -206,6 +221,7 @@ afterEach(() => {
   cleanup();
   queryClient.clear();
   trail = [];
+  library = null;
   saved = { model: null, effort: null };
 });
 
@@ -254,7 +270,8 @@ const routeTree = rootRoute.addChildren([
   ]),
 ]);
 
-test("a model and effort picked before the first message are both saved before it runs", async () => {
+/** The new-conversation screen, for a conversation with the fixture Bot. */
+function openNewConversation() {
   queryClient.setQueryData(agentKeys.list(false), [bot]);
   const router = createRouter({
     routeTree,
@@ -262,13 +279,18 @@ test("a model and effort picked before the first message are both saved before i
       initialEntries: [`/channel/new?agent=${BOT}`],
     }),
   });
-  const view = render(
+  return render(
     <QueryClientProvider client={queryClient}>
       <ChatRuntimeProvider runtimeUrl="http://localhost/api/runtime">
         <RouterProvider router={router} />
       </ChatRuntimeProvider>
     </QueryClientProvider>,
   );
+}
+
+test("a model and effort picked before the first message are both saved before it runs", async () => {
+  // Their library cannot be read: the deployment's models are offered without waiting for its retries.
+  const view = openNewConversation();
   const user = userEvent.setup({ document });
 
   // XiongBao's own model, at its own default effort, until the person picks.
@@ -312,4 +334,57 @@ test("a model and effort picked before the first message are both saved before i
     "run",
   ]);
   expect(saved).toEqual({ model: "gpt-6.1-terra", effort: "xhigh" });
+});
+
+test("a model of the person's own library is offered beside the deployment's, and saved as that entry", async () => {
+  const id = "33333333-3333-4333-8333-333333333333";
+  const own = {
+    id,
+    provider: "deepseek",
+    baseUrl: null,
+    modelName: "deepseek-flash",
+    label: "便宜的 Flash",
+    enabled: true,
+    updatedAt: "2026-11-01T00:00:00.000Z",
+    coworkers: 0,
+  };
+  library = {
+    models: [
+      own,
+      // Switched off, or held back by the administrator: a run would not speak it, so it is not offered.
+      {
+        ...own,
+        id: "44444444-4444-4444-8444-444444444444",
+        label: "停用的",
+        enabled: false,
+      },
+      {
+        ...own,
+        id: "55555555-5555-4555-8555-555555555555",
+        label: "停用的（管理员）",
+        allowed: false,
+      },
+    ],
+    pool: [],
+  };
+  const view = openNewConversation();
+  const user = userEvent.setup({ document });
+  await user.click(
+    await view.findByRole("combobox", {
+      name: "模型：GPT-5.5，思考强度：中",
+    }),
+  );
+  const popup = within(await view.findByRole("dialog"));
+  expect(popup.queryByRole("option", { name: /停用的/ })).toBeNull();
+  await user.click(popup.getByRole("option", { name: /便宜的 Flash/ }));
+  // Its thinking efforts are not known, so none is offered.
+  expect(
+    await view.findByRole("combobox", { name: /^模型：便宜的 Flash[^，]*$/ }),
+  ).toBeTruthy();
+
+  const editor = await view.findByRole("textbox", { name: "消息" });
+  await user.click(editor);
+  await user.keyboard("Summarise the quarter.{Enter}");
+  await waitFor(() => expect(trail).toContain("run"), { timeout: 5000 });
+  expect(trail.slice(0, 3)).toEqual(["create", `save own:${id} null`, "run"]);
 });

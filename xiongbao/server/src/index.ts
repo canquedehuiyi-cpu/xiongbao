@@ -7,6 +7,7 @@ import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { hardModelOf } from "../../shared/hard-model";
 import { lightModelOf } from "../../shared/light-model";
 import { isOwnersMachineTool } from "../../shared/local-tools";
+import { modelPickRef } from "../../shared/model-pick";
 import { workOwner } from "../../shared/work-owner";
 import { createActivityStore } from "./activity/activity";
 import {
@@ -414,7 +415,7 @@ import {
   createHostAccessBroker,
   HostAccessRefusedError,
 } from "./host-access/broker";
-import { hostAccessTools } from "./host-access/tools";
+import { hostAccessTools, offeredHostAccessTools } from "./host-access/tools";
 import { startHttpServer } from "./http-server";
 import { githubCallbackRoutes } from "./identity/github-callback";
 import { retireIdentityLinks, retireOwnedAccounts } from "./identity/retire";
@@ -455,6 +456,7 @@ import {
   installDeepSeekThinkingOff,
 } from "./models/deepseek-thinking";
 import { configureImageInputSource } from "./models/image-input";
+import { createModelPicks, createUnboundModelOf } from "./models/model-picks";
 import { createModelRoutes, createModelShelf } from "./models/routes";
 import {
   type DeploymentCredential,
@@ -2724,6 +2726,33 @@ await startupLifecycle.run(async (startup) => {
     modelCatalogue.acceptsImagesFor(provider, modelName, baseUrl),
   );
 
+  // 模型库和平台体验模型里的一条、员工设置里选的部署模型，这一次能不能用、叫什么（`models/model-picks.ts`）。
+  const modelPicks = createModelPicks({
+    database,
+    allowed: async () =>
+      (await modelCatalogue.read()).models.map((model) => model.id),
+    ...(config.singleUser
+      ? {}
+      : {
+          allowlist: () =>
+            enterpriseControls()?.snapshot()?.settings.modelAllowlist,
+        }),
+    plan: Boolean(runtimeModel.plan),
+  });
+  /**
+   * 员工平时用的部署模型：它设置里选的那一个，没选就是部署默认的。不经过一次运行的调用（压缩、本地学习、
+   * 抽记忆）按它构建，免得员工设置里选了便宜的，背后还在用默认的。在员工主人的租户帧里问。
+   */
+  const deploymentModelFor = async (agentId: string) => {
+    const key = await resolveRuntimeModelApiKey();
+    if (!key) return undefined;
+    const own = await modelPicks.employeeModel(agentId);
+    return deploymentModel(
+      own ? { ...runtimeModel, defaultModel: own } : runtimeModel,
+      key,
+    );
+  };
+
   /** 期七：子代理指定了模型的线程（线程编号 → 模型名），只在那一次运行期间有。`createSubagents` 写，选模型时读。 */
   const subagentModelPins = new Map<string, string>();
 
@@ -2732,6 +2761,15 @@ await startupLifecycle.run(async (startup) => {
     database,
     model: runtimeModel,
     catalogue: modelCatalogue,
+    binding: (value) => modelPicks.binding(value, "person"),
+  });
+
+  /** 没绑模型的员工在这个对话里用哪个模型：运行前的检查和开卡前的预检问同一个。 */
+  const unboundModelOf = createUnboundModelOf({
+    asActor: runAsTenant,
+    employeeModel: modelPicks.employeeModel,
+    forRun: modelChoices.forRun,
+    resolve: (agentId, options) => resolveNamedAgentModel(agentId, options),
   });
 
   const hostAccessBroker = createHostAccessBroker(Date.now, {
@@ -3301,7 +3339,8 @@ await startupLifecycle.run(async (startup) => {
       composioConfigured: Boolean(composioBroker),
       ...(composioBroker ? { directory: () => composioBroker.listApps() } : {}),
     }),
-    ...hostAccessTools({
+    ...offeredHostAccessTools({
+      sharesFolders: Boolean(process.env.XIONGBAO_DESKTOP_HOST_TOKEN),
       broker: hostAccessBroker,
       botId,
       actorId,
@@ -3737,7 +3776,16 @@ await startupLifecycle.run(async (startup) => {
      * F03：内置员工这一轮没有模型可调（没绑定带密钥的模型，部署也没有密钥或套餐）时，在开卡、扣本月任务额度
      * 之前就拒绝，说同一句中文。和就绪检查同一个判断。
      */
-    (agentId) => modelNotConnected(database, agentId, deploymentCredential),
+    (agentId, run) =>
+      modelNotConnected(
+        database,
+        agentId,
+        deploymentCredential,
+        async () =>
+          typeof (await unboundModelOf(run.ownerUserId, run.threadId, agentId, {
+            strict: true,
+          })) === "object",
+      ),
   );
   remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
   localThreadRunner.setRemoteStopPublisher((target) =>
@@ -4012,7 +4060,12 @@ await startupLifecycle.run(async (startup) => {
       .from(agents)
       .where(eq(agents.id, agentId))
       .limit(1);
-    const hardModel = hardModelOf(row?.configuration);
+    const saved = hardModelOf(row?.configuration);
+    // 模型库或平台体验模型里的一条按名字说，用不了就当没设置（派过去也只会退回平时的模型）。
+    const hardModel =
+      saved && modelPickRef(saved)
+        ? (await modelPicks.binding(saved, "employee", agentId))?.label
+        : saved;
     const profiles = await agentProfileStore.list(await actorFor(person));
     return {
       ...(hardModel ? { hardModel } : {}),
@@ -4051,6 +4104,12 @@ await startupLifecycle.run(async (startup) => {
             .limit(1);
           return hardModelOf(row?.configuration);
         }),
+      hardModelLabel: (ownerUserId, botId, value) =>
+        runAsTenant(
+          ownerUserId,
+          async () =>
+            (await modelPicks.binding(value, "employee", botId))?.label ?? null,
+        ),
       pin: (threadId, model) => {
         subagentModelPins.set(threadId, model);
         return () => {
@@ -4390,13 +4449,9 @@ await startupLifecycle.run(async (startup) => {
       await localThreadRunner.hydrate();
       return localThreadRunner.getThreadMessages(threadId);
     },
-    summarize: modelSummarizer(async (agentId) => {
-      const key = await resolveRuntimeModelApiKey();
-      return resolveAgentModel(
-        agentId,
-        key ? deploymentModel(runtimeModel, key) : undefined,
-      );
-    }),
+    summarize: modelSummarizer(async (agentId) =>
+      resolveAgentModel(agentId, await deploymentModelFor(agentId)),
+    ),
     lock: advisoryThreadLock(config.databaseUrl),
     // 总结调用和运行一样过企业管控：「使用员工」与总结实际用的模型是否在白名单里。
     admit: ({ tenantId, threadId, agentId }) =>
@@ -4412,12 +4467,20 @@ await startupLifecycle.run(async (startup) => {
     pickedModelForActor: (actorId, initiator) => async (input, agentId) => {
       // 期七：子代理指定了模型的那条线程，用指定的（排在员工绑定前面）；别的照旧。
       const pinned = subagentModelPins.get(input.threadId);
-      if (pinned)
+      const pinnedBinding =
+        pinned && agentId
+          ? await runAsTenant(actorId, () =>
+              modelPicks.binding(pinned, "employee", agentId),
+            )
+          : null;
+      // 模型库或平台体验模型里的一条，刚好在这会儿用不了：当没指定，用员工平时的模型。
+      if (pinned && (pinnedBinding || !modelPickRef(pinned)))
         return {
           ...(await modelCatalogue.choose(
             { model: pinned },
             isUnattended(runModeOf(initiator)) ? "high" : undefined,
           )),
+          ...(pinnedBinding ? { binding: pinnedBinding } : {}),
           forced: true,
         };
       /*
@@ -4446,6 +4509,15 @@ await startupLifecycle.run(async (startup) => {
           ...(await modelCatalogue.choose({ model: light }, undefined)),
           forced: true,
         };
+      // 员工设置里的「模型」选了部署目录里的一个：和绑定一样，排在对话里选的前面。
+      const own = agentId
+        ? await runAsTenant(actorId, () => modelPicks.employeeModel(agentId))
+        : undefined;
+      if (own)
+        return modelCatalogue.choose(
+          { model: own },
+          isUnattended(runModeOf(initiator)) ? "high" : undefined,
+        );
       return modelChoices.forRun(actorId, input.threadId, {
         unattended: isUnattended(runModeOf(initiator)),
       });
@@ -5207,16 +5279,12 @@ await startupLifecycle.run(async (startup) => {
    */
   const agentModelFor = createPurposeModel({
     resolve: resolveAgentModel,
-    deployment: async (modelName) => {
+    deployment: async (agentId, modelName) => {
       try {
+        if (!modelName) return await deploymentModelFor(agentId);
         const key = await resolveRuntimeModelApiKey();
         return key
-          ? deploymentModel(
-              modelName
-                ? { ...runtimeModel, defaultModel: modelName }
-                : runtimeModel,
-              key,
-            )
+          ? deploymentModel({ ...runtimeModel, defaultModel: modelName }, key)
           : undefined;
       } catch {
         return undefined;
@@ -5338,10 +5406,9 @@ await startupLifecycle.run(async (startup) => {
         quota,
         modelFor: async (agentId) => {
           try {
-            const key = await resolveRuntimeModelApiKey();
             return await resolveAgentModel(
               agentId,
-              key ? deploymentModel(runtimeModel, key) : undefined,
+              await deploymentModelFor(agentId),
             );
           } catch {
             return null;
@@ -6557,10 +6624,9 @@ await startupLifecycle.run(async (startup) => {
         // model a run actually speaks — the deployment's, once a binding's key is revoked.
         agentModelName: async (agentId) =>
           (await resolveNamedAgentModel(agentId))?.name ?? null,
-        // The run gate records and judges the model a built-in run will use: the person's pick, or the
-        // default the catalogue chose.
-        pickedModel: async (actorId, threadId) =>
-          (await modelChoices.forRun(actorId, threadId)).model,
+        // The run gate records and judges the model a built-in run will use: the one its settings name,
+        // the person's pick, or the default the catalogue chose.
+        pickedModel: unboundModelOf,
         people: peopleStore,
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
       }),
@@ -7165,6 +7231,12 @@ await startupLifecycle.run(async (startup) => {
       database,
       runtime: config.tenantRuntime,
       deploymentModelLabel: runtimeModel.label ?? runtimeModel.defaultModel,
+      employeeModelLabel: async (agentId) => {
+        const model = await modelPicks.employeeModel(agentId);
+        return model
+          ? ((await modelCatalogue.choose({ model })).label ?? model)
+          : null;
+      },
       contextWindowFor: (provider, modelName, baseUrl) =>
         modelCatalogue.contextWindowFor(provider, modelName, baseUrl),
       meteringTenants: (agentIds) => meteringTenantsFor(database, agentIds),
@@ -7290,6 +7362,15 @@ await startupLifecycle.run(async (startup) => {
         outbound: modelOutbound,
         contextWindowFor: (provider, modelName, baseUrl) =>
           modelCatalogue.contextWindowFor(provider, modelName, baseUrl),
+        ...(config.singleUser
+          ? {}
+          : {
+              allows: (name: string) => {
+                const list =
+                  enterpriseControls()?.snapshot()?.settings.modelAllowlist;
+                return !list?.enabled || list.models.includes(name);
+              },
+            }),
       },
     ),
   );
@@ -7460,6 +7541,8 @@ await startupLifecycle.run(async (startup) => {
       profiles: agentProfileStore,
       allowed: async () =>
         (await modelCatalogue.read()).models.map((model) => model.id),
+      usable: async (agentId, value) =>
+        (await modelPicks.binding(value, "employee", agentId)) !== null,
       requireUser: config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),

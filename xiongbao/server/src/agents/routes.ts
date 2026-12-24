@@ -55,6 +55,7 @@ type AgentInputObject = {
   auth?: unknown;
   modelRef?: unknown;
   platformModelRef?: unknown;
+  deploymentModel?: unknown;
   persona?: unknown;
   bible?: unknown;
   department?: unknown;
@@ -213,11 +214,18 @@ export function parseAgentInput(
   if (platformModelRef === INVALID_REFERENCE) {
     return { ok: false, error: "请从平台体验模型中选择一个模型。" };
   }
-  // One model per coworker: naming both is a form that does not know which one it meant.
-  if (modelRef && platformModelRef) {
+  // One of the deployment's own models, by name. Whether it is offered is the route's to ask.
+  const deploymentModel = parseDeploymentModel(input.deploymentModel);
+  if (deploymentModel === INVALID_REFERENCE) {
+    return { ok: false, error: "请从部署的模型中选择一个模型。" };
+  }
+  // One model per coworker: naming two is a form that does not know which one it meant.
+  if (
+    [modelRef, platformModelRef, deploymentModel].filter(Boolean).length > 1
+  ) {
     return {
       ok: false,
-      error: "一个员工只能绑定一个模型：请在模型库与平台体验模型之间二选一。",
+      error: "一个员工只能绑定一个模型，请只选一个。",
     };
   }
 
@@ -267,6 +275,7 @@ export function parseAgentInput(
       auth,
       modelRef,
       platformModelRef,
+      ...(deploymentModel === undefined ? {} : { deploymentModel }),
       // Only sent when the form knew about it, so a save that never touched the persona boxes leaves
       // the stored one where it is.
       ...(persona === undefined ? {} : { persona }),
@@ -302,6 +311,16 @@ function parseModelReference(
     return value;
   }
   return INVALID_REFERENCE;
+}
+
+/** The same three-way for a model of the deployment's own, which goes by its name. */
+function parseDeploymentModel(
+  value: unknown,
+): string | null | undefined | typeof INVALID_REFERENCE {
+  if (value === undefined) return undefined;
+  if (value === null || value === "") return null;
+  if (typeof value !== "string" || value.length > 200) return INVALID_REFERENCE;
+  return value.trim() || INVALID_REFERENCE;
 }
 
 /**
@@ -637,6 +656,11 @@ export function createAgentRoutes(
    * `GET /presence` answers 404 rather than falling through to the Bot read below.
    */
   presence?: AgentPresenceReader,
+  /**
+   * Whether the model catalogue offers this model to people here, the administrator's allowlist
+   * included. Absent, no coworker can be put on one of the deployment's own models by name.
+   */
+  offersModel?: (model: string) => Promise<boolean>,
 ) {
   const isolationAvailable = isolation?.available ?? false;
   /** The plan's refusal as a response, or null when there is room. A create and a duplicate answer alike. */
@@ -1155,6 +1179,12 @@ export function createAgentRoutes(
         parsed.value.name,
       );
     }
+    const wanted = parsed.value.deploymentModel;
+    if (wanted && !(await offersModel?.(wanted)))
+      return context.json(
+        { error: `模型「${wanted}」不在可用的模型里，请从列表里选一个。` },
+        400,
+      );
 
     try {
       const actor = context.var.actor;
@@ -1492,6 +1522,8 @@ function agentDto(actor: AgentActor, agent: AgentProfile) {
     modelRef: agent.modelRef,
     // Which platform pool model it answers on instead, if any. Never both.
     platformModelRef: agent.platformModelRef,
+    // Which of the deployment's own models, by name, if its settings picked one. Never with the above.
+    deploymentModel: agent.deploymentModel ?? null,
     persona: agent.persona,
     // ROLE1: the handbook, the template it came from, and whether a template may be applied at all.
     // The store always sets all three; a profile without them publishes none.

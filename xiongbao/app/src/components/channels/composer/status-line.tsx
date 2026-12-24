@@ -113,6 +113,7 @@ export function boundModelLabel(
   environment: Pick<SidebarEnvironment, "model"> | null | undefined,
 ): string | null {
   if (
+    readiness?.source !== "deployment_model" &&
     readiness?.source !== "model_library" &&
     readiness?.source !== "platform_pool"
   )

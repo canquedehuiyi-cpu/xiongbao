@@ -289,7 +289,8 @@ async function judge(
   // A built-in Bot answers on the model bound to it, else on the person's pick for this
   // conversation, else on the deployment's.
   const model = builtIn
-    ? (bound ?? (await builtInModelFor(controls.deps, actorId, threadId)))
+    ? (bound ??
+      (await builtInModelFor(controls.deps, actorId, threadId, agentId)))
     : undefined;
   const judgment: RunModelJudgment = {
     builtIn,

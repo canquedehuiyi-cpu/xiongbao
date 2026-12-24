@@ -373,14 +373,15 @@ function Picker({
 }
 
 /**
- * 员工绑定的模型：绑了模型库条目（或平台体验模型）时，服务器照用绑定的，不看这次对话选的（`server/src/copilot.ts`
- * 的 `bindingFor`）。读 readiness：来源是这两种、模型名读得到时就是绑定的那一个；其余为 null，照旧让人选。
+ * 员工绑定的模型：员工设置里选了部署的某个模型、绑了模型库条目或平台体验模型时，服务器照用绑定的，不看这次对话选的（`server/src/copilot.ts`
+ * 的 `bindingFor`）。读 readiness：来源是这三种、模型名读得到时就是绑定的那一个；其余为 null，照旧让人选。
  */
 export function boundModelOf(
   readiness: AgentReadiness | undefined,
 ): string | null {
   if (readiness?.kind !== "built_in" || !readiness.model) return null;
-  return readiness.source === "model_library" ||
+  return readiness.source === "deployment_model" ||
+    readiness.source === "model_library" ||
     readiness.source === "platform_pool"
     ? readiness.model
     : null;
@@ -388,7 +389,7 @@ export function boundModelOf(
 
 /**
  * 发送区的模型：员工绑定了模型时只读显示模型名，改要去员工设置（能管这位员工的人点它就去）；没绑定时是
- * {@link ModelPicker}。员工资料里写着绑了（`modelRef` / `platformModelRef`）才读 readiness 确认绑定还有效、拿模型名；
+ * {@link ModelPicker}。员工资料里写着绑了（`modelRef` / `platformModelRef` / `deploymentModel`）才读 readiness 确认绑定还有效、拿模型名；
  * 读的时候什么都不画，免得先画一个选了也不算数的选择器。读不到就照旧让人选。
  */
 export function ComposerModel({
@@ -399,7 +400,7 @@ export function ComposerModel({
   /** 收件员工；没有（群组、还没选人）就只是选择器。 */
   agent: Pick<
     AgentProfile,
-    "id" | "canManage" | "modelRef" | "platformModelRef"
+    "id" | "canManage" | "modelRef" | "platformModelRef" | "deploymentModel"
   > | null;
   /**
    * 绑定模型的显示名，调用方读得到时给（对话页读侧栏「环境」，见 `boundModelLabel`）。不给就到你的模型库里按
@@ -407,7 +408,9 @@ export function ComposerModel({
    */
   boundLabel?: string | null;
 } & ComponentProps<typeof ModelPicker>) {
-  const bindsModel = Boolean(agent?.modelRef || agent?.platformModelRef);
+  const bindsModel = Boolean(
+    agent?.modelRef || agent?.platformModelRef || agent?.deploymentModel,
+  );
   const readiness = useQuery({
     ...agentReadinessQueryOptions(agent?.id ?? ""),
     enabled: agent !== null && bindsModel,
@@ -430,11 +433,15 @@ export function ComposerModel({
   return <ModelPicker {...picker} />;
 }
 
-/** 你的模型库里员工绑定的那一行的显示名（`label`，空时用模型名）；库里没有（别人的员工）为 null。 */
+/** 员工设置里选的部署模型的名字，或你的模型库里它绑定的那一行的显示名（`label`，空时用模型名）；库里没有（别人的员工）为 null。 */
 function libraryLabel(
   library: ModelLibrary | undefined,
-  agent: Pick<AgentProfile, "modelRef" | "platformModelRef">,
+  agent: Pick<
+    AgentProfile,
+    "modelRef" | "platformModelRef" | "deploymentModel"
+  >,
 ): string | null {
+  if (agent.deploymentModel) return agent.deploymentModel;
   const row = agent.modelRef
     ? library?.models.find((model) => model.id === agent.modelRef)
     : agent.platformModelRef

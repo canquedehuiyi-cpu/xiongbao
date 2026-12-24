@@ -81,16 +81,18 @@ const gateway = {
   },
 } as unknown as ComputerGateway;
 
-const toolsForTurn = createComputerToolsForTurn({
-  gateway,
-  actorFor: async (id) => ({ id, role: "user" }),
-  profileOf: async () =>
-    ({ visibility: "public", ownerUserId: null, type: "built_in" }) as never,
-  auditStore: { insert: async () => undefined } as AuditStore,
-  machine: "workspace",
-  usesDeviceApps: async () => false,
-  disabledTools: async () => (toolRef) => denied.has(toolRef),
-});
+const turnTools = (usesDeviceApps: boolean) =>
+  createComputerToolsForTurn({
+    gateway,
+    actorFor: async (id) => ({ id, role: "user" }),
+    profileOf: async () =>
+      ({ visibility: "public", ownerUserId: null, type: "built_in" }) as never,
+    auditStore: { insert: async () => undefined } as AuditStore,
+    machine: "workspace",
+    usesDeviceApps: async () => usesDeviceApps,
+    disabledTools: async () => (toolRef) => denied.has(toolRef),
+  });
+const toolsForTurn = turnTools(false);
 
 /* ------------------------------------------------------------------------------------------------
  * The model: aimock, scripted per test.
@@ -163,6 +165,8 @@ let shortClock: ReturnType<typeof mount>;
 let fewRounds: ReturnType<typeof mount>;
 let holding: ReturnType<typeof mount>;
 let beating: ReturnType<typeof mount>;
+/** The owner's paired computer in reach. */
+let paired: ReturnType<typeof mount>;
 
 /** The tools a browser offers a Bot it may drive, and one that is not the computer's. */
 const browserTools = [
@@ -327,6 +331,9 @@ beforeAll(async () => {
     systemPrompt: "Do the work you are given.",
   });
   serving = mount(createChatServerTools({ toolsForTurn, holds: isAskedRun }));
+  paired = mount(
+    createChatServerTools({ toolsForTurn: turnTools(true), holds: isAskedRun }),
+  );
   notServing = mount();
   shortClock = mount(
     createChatServerTools({
@@ -444,6 +451,19 @@ describe("a chat that hands its computer tools to the server", () => {
     expect(offered).toContain("show_card");
     // The server holds a screenshot tool the browser never registered.
     expect(held).toContain("computer_screenshot");
+  });
+
+  test("with the owner's paired computer in reach, the model is offered its windows and told to look there", async () => {
+    script = () => ({ content: "done" });
+    await runToEnd(paired, true);
+    const first = modelRequests[0]!;
+    expect(toolNames(first)).toContain("computer_desktop_windows");
+    expect(JSON.stringify(first.messages)).toContain("<paired_computer>");
+    modelRequests.length = 0;
+    await runToEnd(serving, true);
+    expect(JSON.stringify(modelRequests[0]!.messages)).not.toContain(
+      "<paired_computer>",
+    );
   });
 
   test("leaves out a tool the employee's permissions switch off, even when the browser offers it", async () => {

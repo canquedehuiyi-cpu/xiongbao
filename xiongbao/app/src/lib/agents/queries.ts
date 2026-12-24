@@ -65,6 +65,11 @@ export type AgentProfile = {
    */
   platformModelRef?: string | null;
   /**
+   * Which of the deployment's own models its settings picked, by name. Never set together with the two
+   * above; null or absent is the deployment's default. Optional for a server that predates it.
+   */
+  deploymentModel?: string | null;
+  /**
    * Who this coworker is, as its owner wrote it (ticket 014).
    *
    * Null means nothing was ever written. It is not the same as three empty boxes: only the first

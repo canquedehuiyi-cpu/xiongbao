@@ -51,6 +51,38 @@ const CATALOGUE = {
   ],
 };
 
+const POOL_ID = "11111111-1111-4111-8111-111111111111";
+const OWN_ID = "33333333-3333-4333-8333-333333333333";
+/** 「我的模型库」和平台体验模型：和「模型」那一项列的是同一份。 */
+const LIBRARY = {
+  models: [
+    {
+      id: OWN_ID,
+      provider: "openai",
+      baseUrl: null,
+      modelName: "gpt-own",
+      label: "自己的 GPT",
+      enabled: true,
+      updatedAt: "2026-11-01T00:00:00.000Z",
+      coworkers: 0,
+    },
+  ],
+  templates: [],
+  pool: [
+    {
+      id: POOL_ID,
+      provider: "zhipu",
+      modelName: "glm-4.6",
+      label: "GLM-4.6",
+      coworkers: 0,
+      available: true,
+    },
+  ],
+  customModels: true,
+};
+
+let library: typeof LIBRARY | null = null;
+let source = CATALOGUE.source;
 let stored: string | null = null;
 let down = false;
 const writes: unknown[] = [];
@@ -59,7 +91,10 @@ function serving() {
   writes.length = 0;
   global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
-    if (path === "/api/model-catalogue") return Response.json(CATALOGUE);
+    if (path === "/api/model-catalogue")
+      return Response.json({ ...CATALOGUE, source });
+    if (path === "/api/models")
+      return Response.json(library ?? { models: [], templates: [], pool: [] });
     if (path === "/api/agents/reviewer/hard-model") {
       if (down) return Response.json({ error: "服务不可用" }, { status: 503 });
       if (init?.method === "PUT") {
@@ -76,6 +111,8 @@ function serving() {
 }
 
 beforeEach(() => {
+  library = null;
+  source = CATALOGUE.source;
   stored = null;
   down = false;
   queryClient.clear();
@@ -142,6 +179,50 @@ test("已经存着的模型打开就显示出来；它已不在目录里时照�
       "openai/retired（已不在可用的模型里）",
     ),
   );
+});
+
+test("平台体验模型和自己的模型库也列出来，选了就按那一条存；从库里删掉以后说明白，不显示编号", async () => {
+  library = LIBRARY;
+  serving();
+  const view = await draw(<HardModelItem agentId="reviewer" canManage />);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  const trigger = await view.findByRole("combobox", { name: "难任务模型" });
+  await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+  await user.click(trigger);
+  expect(
+    (await view.findAllByRole("option")).map((option) => option.textContent),
+  ).toEqual([
+    "默认模型",
+    "GPT-6",
+    "GPT-6 mini",
+    "GLM-4.6 · 智谱 GLM",
+    "自己的 GPT · OpenAI",
+  ]);
+  await user.click(view.getByRole("option", { name: "自己的 GPT · OpenAI" }));
+  await waitFor(() => expect(writes).toEqual([{ hardModel: `own:${OWN_ID}` }]));
+
+  cleanup();
+  queryClient.clear();
+  library = { ...LIBRARY, models: [] };
+  const later = await draw(<HardModelItem agentId="reviewer" canManage />);
+  expect(
+    await later.findByText("模型库里的一个模型（已不在可用的模型里）"),
+  ).toBeTruthy();
+  expect(later.baseElement.textContent).not.toContain(OWN_ID);
+});
+
+test("部署走订阅套餐时只列套餐自己的模型：别的选了也用不上", async () => {
+  library = LIBRARY;
+  source = "claude";
+  serving();
+  const view = await draw(<HardModelItem agentId="reviewer" canManage />);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  const trigger = await view.findByRole("combobox", { name: "难任务模型" });
+  await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+  await user.click(trigger);
+  expect(
+    (await view.findAllByRole("option")).map((option) => option.textContent),
+  ).toEqual(["默认模型", "GPT-6", "GPT-6 mini"]);
 });
 
 test("不归你管的员工只显示，不给下拉", async () => {

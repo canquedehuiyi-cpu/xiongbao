@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { AuditEventInput } from "../src/audit";
 import { createHostAccessBroker } from "../src/host-access/broker";
-import { DENIED_ON_DESKTOP, hostAccessTools } from "../src/host-access/tools";
+import {
+  DENIED_ON_DESKTOP,
+  hostAccessTools,
+  offeredHostAccessTools,
+} from "../src/host-access/tools";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 
 function auditRecorder() {
@@ -17,6 +21,23 @@ function auditRecorder() {
 }
 
 describe("host access tools", () => {
+  /*
+   * 真机验收 2026-12-24：没有文件夹程序的服务器上，员工问到「我的电脑」去叫 `host_list_folders`，永远被拦，
+   * 还让人去找管理员授权。没有地方能授权时，就不给这个工具。
+   */
+  test("are not offered where no folder can ever be shared", () => {
+    const broker = createHostAccessBroker();
+    const offered = (sharesFolders: boolean) =>
+      offeredHostAccessTools({
+        sharesFolders,
+        broker,
+        botId: "bot-a",
+        actorId: "user-a",
+      }).map((tool) => tool.name);
+    expect(offered(false)).toEqual([]);
+    expect(offered(true)).toEqual(["host_list_folders"]);
+  });
+
   test("offer folder discovery so the model does not need copied grant ids", async () => {
     const broker = createHostAccessBroker();
     broker.rememberGrant({

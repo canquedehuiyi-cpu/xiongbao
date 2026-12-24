@@ -100,6 +100,8 @@ export type SidebarDeps = {
   runtime: "cloud" | "device";
   /** 没绑模型的员工用的部署默认模型（`provider/model`）；没有时为 null。 */
   deploymentModelLabel: string | null;
+  /** 员工设置里的「模型」选了部署目录里的哪一个，叫什么；没选或现在用不了是 null。在员工主人的帧里读。 */
+  employeeModelLabel?: (agentId: string) => Promise<string | null>;
   contextWindowFor: ReadContextUsageDeps["contextWindowFor"];
   /**
    * 每位员工这一轮的模型调用记在哪个租户名下，在查看者的帧里一次问完（`meteringTenantsFor`）；不是个人
@@ -532,7 +534,10 @@ export function createConversationSidebar(
         .limit(1);
       if (row) return row.label;
     }
-    return deps.deploymentModelLabel;
+    return (
+      (await deps.employeeModelLabel?.(employee.id)) ??
+      deps.deploymentModelLabel
+    );
   }
 
   async function project(

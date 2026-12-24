@@ -15,8 +15,14 @@ import type {
  */
 export function createPurposeModel(deps: {
   resolve: AgentModelResolver;
-  /** 部署的模型，按模型名构建；不给名字是部署默认的。没有密钥等拿不到时是 undefined。 */
-  deployment: (modelName?: string) => Promise<DeploymentModel | undefined>;
+  /**
+   * 部署的模型，按模型名构建；不给名字是这位员工平时用的（它设置里选的，没选是部署默认的）。没有密钥等
+   * 拿不到时是 undefined。
+   */
+  deployment: (
+    agentId: string,
+    modelName?: string,
+  ) => Promise<DeploymentModel | undefined>;
   /** 这位员工设置里的轻量模型名。 */
   lightModelOf: (agentId: string) => Promise<string | undefined>;
   /** 本租户可用的模型名。 */
@@ -35,7 +41,7 @@ export function createPurposeModel(deps: {
           )
           .catch(() => undefined);
         if (light) {
-          const deployment = await deps.deployment(light);
+          const deployment = await deps.deployment(agentId, light);
           if (deployment) {
             const model = await deps.resolve(agentId, deployment, {
               ignoreBinding: true,
@@ -44,7 +50,7 @@ export function createPurposeModel(deps: {
           }
         }
       }
-      return await deps.resolve(agentId, await deps.deployment());
+      return await deps.resolve(agentId, await deps.deployment(agentId));
     } catch {
       return null;
     }

@@ -10,6 +10,11 @@ import {
 } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
+import {
+  libraryPick,
+  modelPickRef,
+  poolPick,
+} from "@xiongbao/shared/model-pick";
 import { readToolName } from "@xiongbao/shared/tool-name";
 import { useState } from "react";
 import type { ZodType } from "zod";
@@ -45,9 +50,7 @@ import {
 import {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -82,10 +85,10 @@ import {
 import { type AgentProfile, agentQueryOptions } from "@/lib/agents/queries";
 import { shortName } from "@/lib/brand";
 import { isComposing } from "@/lib/composing";
+import { modelGroups } from "@/lib/models/choices";
 import {
-  modelChoiceName,
+  modelCatalogueQueryOptions,
   modelLibraryQueryOptions,
-  poolChoiceName,
 } from "@/lib/models/queries";
 import {
   deletePersonaTemplateMutationOptions,
@@ -94,6 +97,7 @@ import {
 } from "@/lib/personas/queries";
 import { agentPluginsQueryOptions } from "@/lib/plugins/queries";
 import type { Persona } from "../../../../shared/persona";
+import { ModelGroupItems } from "./model-group-items";
 
 /**
  * A coworker, in a dialog with its own sidebar.
@@ -307,6 +311,7 @@ export function useProfileSave(agentId: string, profile: AgentProfile) {
   const updateAgent = useMutation(updateAgentMutationOptions(queryClient));
   const save = ({
     platformModelRef,
+    deploymentModel,
     bible,
     ...patch
   }: Partial<AgentFormValues> & {
@@ -318,6 +323,8 @@ export function useProfileSave(agentId: string, profile: AgentProfile) {
      * null clears it. Not a form field, so it rides beside the form's input rather than through it.
      */
     platformModelRef?: string | null;
+    /** One of the deployment's own models by name, with the same three-way, beside the form's input. */
+    deploymentModel?: string | null;
   }) =>
     updateAgent.mutateAsync({
       agentId,
@@ -337,6 +344,7 @@ export function useProfileSave(agentId: string, profile: AgentProfile) {
           ...patch,
         }),
         ...(platformModelRef === undefined ? {} : { platformModelRef }),
+        ...(deploymentModel === undefined ? {} : { deploymentModel }),
         ...(bible === undefined ? {} : { bible }),
       },
     });
@@ -389,6 +397,7 @@ function GeneralSection({
         <ModelItem
           builtIn={profile.builtIn}
           canManage={profile.canManage}
+          deploymentModel={profile.deploymentModel ?? null}
           modelRef={profile.modelRef}
           onSave={(binding) => save(binding)}
           platformModelRef={profile.platformModelRef ?? null}
@@ -1054,39 +1063,36 @@ export function PersonaSection({
   );
 }
 
-/** Where a coworker's model comes from: both null is the deployment's own. Never both set. */
+/** Where a coworker's model comes from: all null is the deployment's default. Never two set. */
 export type ModelBinding = {
   modelRef: string | null;
   platformModelRef: string | null;
+  /** One of the deployment's own models, by name. */
+  deploymentModel: string | null;
 };
 
-/** The picker's value for each shelf. Prefixed, so a pool id and a library id can never collide. */
-const POOL_PREFIX = "pool:";
-const LIBRARY_PREFIX = "own:";
-
 /**
- * What one picker value saves: a pool row clears the library binding, a library entry clears the
- * pool binding, and "none" clears both, so a coworker is never pointed at two models at once.
+ * What one picker value saves (`shared/model-pick.ts` spells them): the kind picked, with the other
+ * two cleared, and "none" clears all three, so a coworker is never pointed at two models at once.
  */
 export function modelBindingFor(value: string): ModelBinding {
-  if (value.startsWith(POOL_PREFIX)) {
-    return {
-      modelRef: null,
-      platformModelRef: value.slice(POOL_PREFIX.length),
-    };
-  }
-  if (value.startsWith(LIBRARY_PREFIX)) {
-    return {
-      modelRef: value.slice(LIBRARY_PREFIX.length),
-      platformModelRef: null,
-    };
-  }
-  return { modelRef: null, platformModelRef: null };
+  const none: ModelBinding = {
+    modelRef: null,
+    platformModelRef: null,
+    deploymentModel: null,
+  };
+  if (value === "none") return none;
+  const ref = modelPickRef(value);
+  if (!ref) return { ...none, deploymentModel: value };
+  return ref.kind === "library"
+    ? { ...none, modelRef: ref.modelRef }
+    : { ...none, platformModelRef: ref.poolId };
 }
 
 /**
- * Which model this coworker answers with — the deployment's own, one of the platform's experience
- * models (stories H1, K1), or one entry of this person's model library (H2).
+ * Which model this coworker answers with — the deployment's default, any other model the deployment
+ * offers, one of the platform's experience models (stories H1, K1), or one entry of this person's model
+ * library (H2): the same list as every other model picker ({@link modelGroups}).
  *
  * A coworker that runs somewhere else is named as such instead (H6). It answers on somebody else's
  * server, where the model was chosen long before this screen, and a picker that looked like it
@@ -1100,12 +1106,14 @@ export function modelBindingFor(value: string): ModelBinding {
 export function ModelItem({
   modelRef,
   platformModelRef,
+  deploymentModel,
   builtIn,
   canManage,
   onSave,
 }: {
   modelRef: string | null;
   platformModelRef: string | null;
+  deploymentModel: string | null;
   /** Whether this coworker runs on this deployment, which is what makes a binding mean anything. */
   builtIn: boolean;
   canManage: boolean;
@@ -1113,6 +1121,10 @@ export function ModelItem({
 }) {
   const models = useQuery({
     ...modelLibraryQueryOptions(),
+    enabled: builtIn,
+  });
+  const catalogue = useQuery({
+    ...modelCatalogueQueryOptions(),
     enabled: builtIn,
   });
   const [saving, setSaving] = useState(false);
@@ -1134,43 +1146,22 @@ export function ModelItem({
     );
   }
 
-  const connected = models.data?.models ?? [];
-  const pool = models.data?.pool ?? [];
-  const poolNames = pool.map(
-    (model) =>
-      [
-        `${POOL_PREFIX}${model.id}`,
-        model.available
-          ? poolChoiceName(model)
-          : `${poolChoiceName(model)}（暂不可用）`,
-      ] as const,
-  );
-  const libraryNames = connected.map(
-    (model) =>
-      [
-        `${LIBRARY_PREFIX}${model.id}`,
-        model.enabled
-          ? modelChoiceName(model)
-          : `${modelChoiceName(model)}（已停用）`,
-      ] as const,
-  );
+  const groups = modelGroups(catalogue.data, models.data);
   const items: Record<string, string> = {
     none: "部署默认模型",
-    ...Object.fromEntries(poolNames),
-    ...Object.fromEntries(libraryNames),
+    ...Object.fromEntries(
+      groups.flatMap((group) =>
+        group.items.map((item) => [item.value, item.name] as const),
+      ),
+    ),
   };
-  const unavailable = new Set(
-    pool
-      .filter((model) => !model.available)
-      .map((model) => `${POOL_PREFIX}${model.id}`),
-  );
-  // A binding to a model neither shelf lists any more is shown as what it has become: the run takes
+  // A binding to a model no list holds any more is shown as what it has become: the run takes
   // the deployment's model, and the trigger says so instead of holding a dead id.
   const stored = platformModelRef
-    ? `${POOL_PREFIX}${platformModelRef}`
+    ? poolPick(platformModelRef)
     : modelRef
-      ? `${LIBRARY_PREFIX}${modelRef}`
-      : "none";
+      ? libraryPick(modelRef)
+      : (deploymentModel ?? "none");
   const current = items[stored] ? stored : "none";
 
   return (
@@ -1178,7 +1169,7 @@ export function ModelItem({
       <ItemContent>
         <ItemTitle>模型</ItemTitle>
         <ItemDescription>
-          {connected.length === 0 && pool.length === 0
+          {groups.length === 0
             ? "还没有可选的模型，所以这位员工用部署默认模型回答。"
             : "可以给每位员工选不同的模型：开发用一个，审核用另一个。"}
         </ItemDescription>
@@ -1191,13 +1182,14 @@ export function ModelItem({
       <ItemActions>
         {canManage ? (
           <Select
-            disabled={saving || models.isPending}
+            disabled={saving || models.isPending || catalogue.isPending}
             items={items}
             onValueChange={async (next) => {
               const binding = modelBindingFor(next ?? "none");
               if (
                 binding.modelRef === modelRef &&
-                binding.platformModelRef === platformModelRef
+                binding.platformModelRef === platformModelRef &&
+                binding.deploymentModel === deploymentModel
               ) {
                 return;
               }
@@ -1220,30 +1212,7 @@ export function ModelItem({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="none">{items.none}</SelectItem>
-              {poolNames.length > 0 ? (
-                <SelectGroup>
-                  <SelectLabel>平台体验模型</SelectLabel>
-                  {poolNames.map(([value, name]) => (
-                    <SelectItem
-                      disabled={unavailable.has(value)}
-                      key={value}
-                      value={value}
-                    >
-                      {name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              ) : null}
-              {libraryNames.length > 0 ? (
-                <SelectGroup>
-                  <SelectLabel>我的模型库</SelectLabel>
-                  {libraryNames.map(([value, name]) => (
-                    <SelectItem key={value} value={value}>
-                      {name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              ) : null}
+              <ModelGroupItems groups={groups} />
             </SelectContent>
           </Select>
         ) : (

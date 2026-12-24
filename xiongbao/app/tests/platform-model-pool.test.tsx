@@ -112,6 +112,19 @@ const coworker: AgentProfile = {
   isolationOffReason: null,
 };
 
+/** What the deployment itself offers, in the shape `GET /api/model-catalogue` answers. */
+const catalogue = {
+  provider: "openai",
+  source: "openai",
+  exposure: "all",
+  default: "deepseek-v4-pro",
+  choosable: true,
+  models: [
+    { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro" },
+    { id: "deepseek-flash", label: "DeepSeek Flash" },
+  ],
+};
+
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -120,7 +133,11 @@ function json(body: unknown, status = 200) {
 }
 
 /** The API this screen talks to, held in memory. */
-function serve(library: ModelLibrary, agent: AgentProfile = coworker) {
+function serve(
+  library: ModelLibrary,
+  agent: AgentProfile = coworker,
+  offered: typeof catalogue | null = null,
+) {
   let profile = agent;
   globalThis.fetch = Object.assign(
     async (
@@ -137,6 +154,7 @@ function serve(library: ModelLibrary, agent: AgentProfile = coworker) {
         });
       }
       if (path === "/api/models" && method === "GET") return json(library);
+      if (path === "/api/model-catalogue" && offered) return json(offered);
       if (path === `/api/agents/${profile.id}`) {
         if (method === "PATCH") {
           const body = JSON.parse(String(init?.body)) as Partial<AgentProfile>;
@@ -147,6 +165,9 @@ function serve(library: ModelLibrary, agent: AgentProfile = coworker) {
             ...(body.platformModelRef === undefined
               ? {}
               : { platformModelRef: body.platformModelRef }),
+            ...(body.deploymentModel === undefined
+              ? {}
+              : { deploymentModel: body.deploymentModel }),
           };
         }
         return json({ agent: profile });
@@ -310,6 +331,57 @@ test("the picker offers the pool and the library as two groups, the unavailable 
   ).toBe(true);
 });
 
+test("the deployment's own models are listed too, and picking one saves it by name and clears both bindings", async () => {
+  serve(
+    { models: [ownModel], templates: [], pool, customModels: true },
+    { ...coworker, modelRef: OWN_GPT },
+    catalogue,
+  );
+  drawDialog();
+
+  const user = await openPicker();
+  const body = within(document.body);
+  const groups = body.getAllByRole("group");
+  expect(groups).toHaveLength(3);
+  expect(
+    within(groups[0] as HTMLElement)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["DeepSeek V4 Pro", "DeepSeek Flash"]);
+  expect(body.getByText("部署的模型")).toBeTruthy();
+
+  await user.click(body.getByRole("option", { name: "DeepSeek Flash" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]?.body).toMatchObject({
+    deploymentModel: "deepseek-flash",
+    modelRef: null,
+    platformModelRef: null,
+  });
+});
+
+test("a model the administrator's allowlist holds back is listed, says so, and cannot be picked", async () => {
+  serve({
+    models: [{ ...ownModel, allowed: false }],
+    templates: [],
+    pool: [{ ...(pool[0] as PlatformPoolModel), allowed: false }],
+    customModels: true,
+  });
+  drawDialog();
+
+  await openPicker();
+  const options = within(document.body).getAllByRole("option");
+  expect(options.map((option) => option.textContent)).toEqual([
+    "部署默认模型",
+    "GLM-4.6 · 智谱 GLM（管理员未开放）",
+    "GPT-6 · OpenAI（管理员未开放）",
+  ]);
+  for (const option of options.slice(1))
+    expect(
+      option.getAttribute("aria-disabled") === "true" ||
+        option.hasAttribute("data-disabled"),
+    ).toBe(true);
+});
+
 test("picking a pool model saves it and clears the library binding", async () => {
   serve(
     { models: [ownModel], templates: [], pool, customModels: true },
@@ -350,7 +422,7 @@ test("picking a library model saves it and clears the pool binding", async () =>
   });
 });
 
-test("the deployment's own model clears both bindings", async () => {
+test("the deployment's default clears whatever was picked", async () => {
   serve(
     { models: [ownModel], templates: [], pool, customModels: true },
     { ...coworker, platformModelRef: POOL_GLM },
@@ -366,6 +438,7 @@ test("the deployment's own model clears both bindings", async () => {
   expect(writes[0]?.body).toMatchObject({
     modelRef: null,
     platformModelRef: null,
+    deploymentModel: null,
   });
 });
 

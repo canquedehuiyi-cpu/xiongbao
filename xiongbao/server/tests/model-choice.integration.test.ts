@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
+import { libraryPick } from "../../shared/model-pick";
 import type { AppVariables } from "../src/auth/guards";
 import {
   createModelChoiceRoutes,
@@ -19,6 +20,7 @@ import {
   createModelCatalogue,
   createModelRoutes,
 } from "../src/model-catalogue";
+import type { ModelPick } from "../src/models/model-picks";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { LISTINGS_CAPTURED_AT } from "./support/model-listings-clock";
 import { afterAll, afterEach, test } from "./support/platform-frame";
@@ -79,6 +81,8 @@ function choices(
     allowed?: string[];
     provider?: "openai" | "anthropic";
     on?: () => boolean;
+    /** What a pick of the person's library or of the platform pool is; absent, there are none. */
+    binding?: (value: string) => Promise<ModelPick | null>;
   } = {},
 ) {
   const model = {
@@ -109,6 +113,7 @@ function choices(
     model,
     catalogue,
     enabled: options.on ?? (() => true),
+    ...(options.binding ? { binding: options.binding } : {}),
   });
 }
 
@@ -143,6 +148,53 @@ describe("a person's model pick for a conversation", () => {
       effort: "high",
       listed: true,
     });
+  });
+
+  test("a model of the person's own library is saved, run and forgotten like any other pick", async () => {
+    const userId = await person();
+    const { channelId, threadId } = await conversation(userId);
+    const modelRef = randomUUID();
+    const value = libraryPick(modelRef);
+    const mine: ModelPick = {
+      name: "zhipu/glm-5.3",
+      label: "GLM 5.3",
+      pick: { kind: "library", modelRef, by: "person" },
+    };
+    let usable = true;
+    const store = choices({
+      binding: async (asked) => (usable && asked === value ? mine : null),
+    });
+
+    expect(
+      await store.save(userId, channelId, { model: value, effort: null }),
+    ).toEqual({ model: value, effort: null });
+    expect(await store.read(userId, channelId)).toEqual({
+      model: value,
+      effort: null,
+    });
+    expect((await store.forRun(userId, threadId)).binding).toEqual(mine);
+    // Its efforts are not known here, so none is taken, and what was picked stays.
+    await expect(
+      store.save(userId, channelId, { model: value, effort: "high" }),
+    ).rejects.toMatchObject({ status: 400 });
+    // An entry that is not theirs, or not usable, is not offered.
+    await expect(
+      store.save(userId, channelId, {
+        model: libraryPick(randomUUID()),
+        effort: null,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(await store.read(userId, channelId)).toEqual({
+      model: value,
+      effort: null,
+    });
+
+    // Removed from the library: the conversation goes back to the default.
+    usable = false;
+    expect(await store.read(userId, channelId)).toEqual(NOTHING);
+    const later = await store.forRun(userId, threadId);
+    expect(later.binding).toBeUndefined();
+    expect(later.model).toBe("gpt-6.1-terra");
   });
 
   test("an effort alone, on the default model", async () => {

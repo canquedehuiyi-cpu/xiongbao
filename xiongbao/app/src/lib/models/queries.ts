@@ -34,6 +34,8 @@ export type ConnectedModel = {
   coworkers: number;
   /** 最近一次测试；旧服务器不带这个字段，从没测过是 null。打开页面不会自动测试。 */
   lastTest?: ModelLastTest | null;
+  /** 管理员的模型白名单允许用它吗；旧服务器不带这个字段，当作允许。 */
+  allowed?: boolean;
 };
 
 /** A provider shape this deployment offers to connect through: platform-owned, not the person's. */
@@ -62,6 +64,8 @@ export type PlatformPoolModel = {
    * deployment's model, so it is shown but cannot be picked.
    */
   available: boolean;
+  /** Whether the administrator's allowlist lets a run speak it; absent from an older server, meaning yes. */
+  allowed?: boolean;
 };
 
 /** Everything `GET /api/models` answers for one screen. */

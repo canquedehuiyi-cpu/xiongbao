@@ -305,7 +305,7 @@ export function ModelLine({ profile }: { profile: AgentProfile }) {
 
   let name: string;
   if (!profile.builtIn) name = "外部托管模型";
-  else if (!bound) name = "部署默认模型";
+  else if (!bound) name = profile.deploymentModel ?? "部署默认模型";
   else if (library.isPending) name = "正在读取…";
   else if (profile.platformModelRef) {
     const pooled = library.data?.pool.find(

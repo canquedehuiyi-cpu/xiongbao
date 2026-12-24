@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { modelPickRef } from "@xiongbao/shared/model-pick";
 import {
   Item,
   ItemActions,
@@ -17,7 +18,12 @@ import {
   hardModelQueryOptions,
   saveHardModelMutationOptions,
 } from "@/lib/agents/hard-model";
-import { modelCatalogueQueryOptions } from "@/lib/models/queries";
+import { modelGroups, takesOwnModels } from "@/lib/models/choices";
+import {
+  modelCatalogueQueryOptions,
+  modelLibraryQueryOptions,
+} from "@/lib/models/queries";
+import { ModelGroupItems } from "./model-group-items";
 
 /** 选择器里表示「没设置」的那一项（真正的模型名不会长这样）：子代理用员工平时的模型。 */
 const DEFAULT = "__default__";
@@ -26,8 +32,8 @@ const DEFAULT_LABEL = "默认模型";
 /**
  * 员工设置「模型」那一节里的「难任务模型」（期七）。
  *
- * 选项是对话里模型选择器用的那份目录（`/api/model-catalogue`，管理员的白名单已算在里面），第一项「默认模型」
- * 是留空。存下来的那个模型要是已经不在目录里了（管理员收回、换了提供方），照样列出来、标明，子代理遇到时会
+ * 选项和上面的「模型」一样（`modelGroups`）：部署的模型、平台体验模型、自己的模型库，第一项「默认模型」是留空。
+ * 存下来的那个模型要是已经不在里面了（管理员收回、换了提供方、从模型库删了），照样列出来、标明，子代理遇到时会
  * 退回默认模型。不归你管的员工只能看。读不到时只在这一行说一句话，不影响别的设置。
  */
 export function HardModelItem({
@@ -40,16 +46,24 @@ export function HardModelItem({
   const queryClient = useQueryClient();
   const saved = useQuery(hardModelQueryOptions(agentId));
   const catalogue = useQuery(modelCatalogueQueryOptions());
+  const library = useQuery(modelLibraryQueryOptions());
   const save = useMutation(saveHardModelMutationOptions(queryClient, agentId));
 
-  const models = catalogue.data?.models ?? [];
+  const groups = modelGroups(
+    catalogue.data,
+    takesOwnModels(catalogue.data) ? library.data : undefined,
+  );
   const labels: Record<string, string> = { [DEFAULT]: DEFAULT_LABEL };
-  for (const model of models) labels[model.id] = model.label || model.id;
+  for (const group of groups)
+    for (const item of group.items) labels[item.value] = item.name;
   const stored = saved.data ?? DEFAULT;
   // 按住的那一下在存的时候就先画出来；存好以后以服务器存的为准。
   const current = save.isPending ? (save.variables ?? DEFAULT) : stored;
-  if (current !== DEFAULT && !(current in labels))
-    labels[current] = `${current}（已不在可用的模型里）`;
+  const gone = current !== DEFAULT && !(current in labels);
+  if (gone)
+    labels[current] = modelPickRef(current)
+      ? "模型库里的一个模型（已不在可用的模型里）"
+      : `${current}（已不在可用的模型里）`;
 
   return (
     <Item>
@@ -76,6 +90,7 @@ export function HardModelItem({
               saved.isPending ||
               saved.isError ||
               catalogue.isPending ||
+              library.isPending ||
               save.isPending
             }
             items={labels}
@@ -91,13 +106,10 @@ export function HardModelItem({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={DEFAULT}>{DEFAULT_LABEL}</SelectItem>
-              {Object.entries(labels)
-                .filter(([value]) => value !== DEFAULT)
-                .map(([value, label]) => (
-                  <SelectItem key={value} value={value}>
-                    {label}
-                  </SelectItem>
-                ))}
+              <ModelGroupItems groups={groups} />
+              {gone ? (
+                <SelectItem value={current}>{labels[current]}</SelectItem>
+              ) : null}
             </SelectContent>
           </Select>
         ) : (

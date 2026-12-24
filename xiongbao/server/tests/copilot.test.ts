@@ -3993,6 +3993,125 @@ describe("each coworker runs on the model it was bound to", () => {
     }
   });
 
+  test("a library or platform model picked for the run: behind the coworker's own binding, ahead of it when the server names it", async () => {
+    const recorder = new LLMock();
+    const originalBase = process.env.OPENAI_BASE_URL;
+    const logged: string[] = [];
+    const consoleInfo = spyOn(console, "info").mockImplementation(
+      (line: unknown) => {
+        if (typeof line === "string") logged.push(line);
+      },
+    );
+    try {
+      process.env.OPENAI_BASE_URL = await recorder.start();
+      recorder.onMessage(/.*/, { content: "PICKED001 fixture completed." });
+      const speaks = (name: string) =>
+        languageModelFor(
+          "openai",
+          process.env.OPENAI_BASE_URL as string,
+          name,
+          "synthetic-binding-key",
+          { allowPrivateHosts: true },
+        );
+      const pick = {
+        kind: "library" as const,
+        modelRef: "11111111-1111-4111-8111-111111111111",
+        by: "person" as const,
+      };
+      /** One turn: what the coworker is bound to, whether the pick can be used, and who made it. */
+      const turn = async (options: {
+        own?: string;
+        usable: boolean;
+        forced?: boolean;
+        apiKey?: null;
+      }) => {
+        const before = requestedModels(recorder).length;
+        const agents = await buildAgents(
+          [developer],
+          model,
+          options.apiKey === null ? null : "synthetic-deployment-key",
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          async () => ({
+            // What the catalogue would run instead, which need not be the name in the configuration.
+            model: "gpt-current",
+            listed: true,
+            ...(options.forced ? { forced: true } : {}),
+            binding: { name: "openai/gpt-picked", label: "Picked", pick },
+          }),
+          undefined,
+          async (_agentId, deployment, asked) =>
+            asked?.pick
+              ? options.usable
+                ? speaks("gpt-picked")
+                : null
+              : options.own
+                ? speaks(options.own)
+                : (deployment?.model ?? null),
+        );
+        await prepared(agents, developer.id).runAgent();
+        return requestedModels(recorder).slice(before);
+      };
+
+      expect(await turn({ usable: true })).toEqual(["gpt-picked"]);
+      expect(await turn({ own: "gpt-6", usable: true })).toEqual(["gpt-6"]);
+      expect(await turn({ own: "gpt-6", usable: true, forced: true })).toEqual([
+        "gpt-picked",
+      ]);
+      // It brings its own key, so a deployment that has none runs it all the same.
+      expect(await turn({ usable: true, apiKey: null })).toEqual([
+        "gpt-picked",
+      ]);
+      expect(
+        logged.filter((line) => line.includes('"forced-model-fallback"')),
+      ).toEqual([]);
+      // Gone between the pick and the run: what the coworker usually runs on answers, its own model or
+      // else the catalogue's default, and the log says so.
+      expect(await turn({ usable: false })).toEqual(["gpt-current"]);
+      expect(await turn({ own: "gpt-6", usable: false, forced: true })).toEqual(
+        ["gpt-6"],
+      );
+      expect(
+        logged
+          .filter((line) => line.includes('"forced-model-fallback"'))
+          .map((line) => JSON.parse(line) as Record<string, unknown>),
+      ).toEqual([
+        {
+          type: "forced-model-fallback",
+          agentId: developer.id,
+          requested: "openai/gpt-picked",
+          reason: "binding_unusable",
+          usedBinding: false,
+        },
+        {
+          type: "forced-model-fallback",
+          agentId: developer.id,
+          requested: "openai/gpt-picked",
+          reason: "binding_unusable",
+          usedBinding: true,
+        },
+      ]);
+    } finally {
+      consoleInfo.mockRestore();
+      if (originalBase === undefined) delete process.env.OPENAI_BASE_URL;
+      else process.env.OPENAI_BASE_URL = originalBase;
+      await recorder.stop();
+    }
+  });
+
   test("every built-in coworker is asked for its binding, once", async () => {
     const asked: string[] = [];
     const originalBase = process.env.OPENAI_BASE_URL;

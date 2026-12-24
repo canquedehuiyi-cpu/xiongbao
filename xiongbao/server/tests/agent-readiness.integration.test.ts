@@ -104,12 +104,16 @@ async function lastTested(
   );
 }
 
+/** 员工设置里选的部署模型，目录现在还提供的那些。 */
+const settingModels = new Map<string, string>();
+
 let coworkers = 0;
 /** One coworker of `owner`'s, private, bound to `modelRef` or not. */
 async function newCoworker(
   owner: { id: string },
   options: {
     modelRef?: string | null;
+    deploymentModel?: string;
     type?: "built_in" | "remote_ag_ui" | "device_acp";
   } = {},
 ): Promise<string> {
@@ -124,7 +128,12 @@ async function newCoworker(
       type,
       configuration:
         type === "built_in"
-          ? { systemPrompt: "test" }
+          ? {
+              systemPrompt: "test",
+              ...(options.deploymentModel
+                ? { deploymentModel: options.deploymentModel }
+                : {}),
+            }
           : type === "device_acp"
             ? {
                 deviceId: `rdy-device-${suite}`,
@@ -292,6 +301,9 @@ beforeAll(async () => {
     databaseUrl: testDatabaseUrl(),
     auditStore,
     builtInModel: DEPLOYMENT_MODEL,
+    // As index.ts gives it: the Bot's own setting first, while the catalogue still offers it.
+    pickedModel: async (_actorId, _threadId, agentId) =>
+      settingModels.get(agentId),
     env: {},
     clock: {
       scheduleInterval: () => 0 as unknown as ReturnType<typeof setInterval>,
@@ -493,6 +505,31 @@ describe("GET /api/agents/:agentId/readiness", () => {
     } finally {
       await setAllowlist(null);
     }
+  });
+
+  test("员工设置里选了部署的某个模型：报那个模型，来源 deployment_model，白名单按它判", async () => {
+    const provider = DEPLOYMENT_MODEL.split("/")[0];
+    const agent = await newCoworker(member, { deploymentModel: "flash" });
+    settingModels.set(agent, "flash");
+    expect(await readiness(agent)).toMatchObject({
+      model: `${provider}/flash`,
+      source: "deployment_model",
+      verdict: "ready",
+      reason: null,
+    });
+    await setAllowlist([DEPLOYMENT_MODEL]);
+    try {
+      expect((await readiness(agent)).reason).toBe("not_allowed");
+      expect((await runViaGate(agent)).status).toBe(403);
+    } finally {
+      await setAllowlist(null);
+    }
+    // 目录不再提供它：运行用部署默认的，这里也这么说。
+    settingModels.delete(agent);
+    expect(await readiness(agent)).toMatchObject({
+      model: DEPLOYMENT_MODEL,
+      source: "deployment_default",
+    });
   });
 
   test("绑定的模型被停用或密钥被吊销：报回落后的部署默认模型，来源 deployment_default", async () => {

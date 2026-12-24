@@ -23,6 +23,7 @@ export type StatusLine = {
 
 export const MODEL_SOURCE_LABEL: Record<ReadinessModelSource, string> = {
   deployment_default: "部署默认模型",
+  deployment_model: "员工设置里选的部署模型",
   model_library: "我的模型库",
   platform_pool: "平台体验模型",
   // §16.1。「（当前：<名字>）」由读得到名字的页面补在后面。

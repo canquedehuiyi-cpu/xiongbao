@@ -10,6 +10,7 @@ import {
 import type { RunnerLike } from "@xiongbao/toolkit/run-turn";
 import { Observable } from "rxjs";
 import { hardModelOf } from "../../shared/hard-model";
+import { libraryPick } from "../../shared/model-pick";
 import { createActorAgentResolver } from "../src/agents/agent-resolver";
 import { createSubagents } from "../src/agents/subagent";
 import { resolveSubagentModel } from "../src/agents/subagent-model";
@@ -66,6 +67,26 @@ describe("model 怎么解析", () => {
     expect(chosen.note).toContain("不在可用的模型里");
   });
 
+  test("难任务模型是模型库或平台体验模型的一条：用得了就用，用不了说明原因、不念编号", () => {
+    const hardModel = libraryPick("11111111-1111-4111-8111-111111111111");
+    expect(
+      resolveSubagentModel({
+        ...base,
+        hardModel,
+        hardModelLabel: "GLM 5.3",
+        requested: "hard",
+      }),
+    ).toEqual({ use: hardModel, label: "GLM 5.3" });
+    const gone = resolveSubagentModel({
+      ...base,
+      hardModel,
+      requested: "hard",
+    });
+    expect(gone.use).toBeUndefined();
+    expect(gone.note).toContain("难任务模型现在用不了");
+    expect(gone.note).not.toContain("11111111");
+  });
+
   test("可用的模型名：用它", () => {
     expect(
       resolveSubagentModel({ ...base, requested: "gpt-5.5-mini" }),
@@ -110,6 +131,11 @@ describe("model 怎么解析", () => {
 async function fixture(models: {
   allowed: (owner: string) => Promise<readonly string[]>;
   hardModel?: string;
+  hardModelLabel?: (
+    owner: string,
+    botId: string,
+    value: string,
+  ) => Promise<string | null>;
 }) {
   const llm = new LLMock({ host: "127.0.0.1", port: 0 });
   let modelCalls = 0;
@@ -166,6 +192,9 @@ async function fixture(models: {
     models: {
       allowed: models.allowed,
       hardModelOf: async () => models.hardModel,
+      ...(models.hardModelLabel
+        ? { hardModelLabel: models.hardModelLabel }
+        : {}),
       pin: (threadId, model) => {
         pins.set(threadId, model);
         return () => pins.delete(threadId);
@@ -232,6 +261,28 @@ describe("run_subagent 的 model 参数", () => {
       // 子代理建出来的时候，它的线程上记着难任务模型；跑完就撤销了。
       expect(f.builtWith).toEqual(["claude-opus-5"]);
       expect(f.pins.size).toBe(0);
+    }));
+
+  test("难任务模型是模型库的一条：按派活的人和这位员工问能不能用，能用就记在线程上，结果里写它的名字", () =>
+    asOwner(async () => {
+      const hardModel = libraryPick("11111111-1111-4111-8111-111111111111");
+      const asked: string[][] = [];
+      await using f = await fixture({
+        allowed: async () => ALLOWED,
+        hardModel,
+        hardModelLabel: async (...args) => {
+          asked.push(args);
+          return "GLM 5.3";
+        },
+      });
+      const result = readSubagentResult(await ask(f.tool(), { model: "hard" }));
+      expect(result && "answer" in result && result.answer).toBe(
+        "子任务做完了。",
+      );
+      expect(asked).toEqual([["owner", "bot", hardModel]]);
+      // 结果里写名字，不写编号。
+      expect(result?.model).toBe("GLM 5.3");
+      expect(f.builtWith).toEqual([hardModel]);
     }));
 
   test("hard 但没配置难任务模型：退回默认模型，照常做完，结果里说明", () =>
@@ -335,6 +386,34 @@ describe("指定的模型怎么真的用上", () => {
     }));
     expect(picked.defaultModel).toBe("gpt-5.5-mini");
     expect("forced" in picked).toBe(false);
+  });
+
+  test("选的是模型库的一条：带着它一路到这一次运行，套餐通道只认部署的", async () => {
+    const binding = {
+      name: "zhipu/glm-5.3",
+      label: "GLM 5.3",
+      pick: {
+        kind: "library" as const,
+        modelRef: "11111111-1111-4111-8111-111111111111",
+        by: "person" as const,
+      },
+    };
+    const choose = async () => ({ model: "gpt-5.5", listed: true, binding });
+    const picked = await modelForRun(model, input, choose);
+    expect(picked).toEqual({ ...model, binding });
+    // 用不了它时的退路也带着：目录现在的默认模型，不一定是配置里写的那个。
+    const elsewhere = await modelForRun(model, input, async () => ({
+      model: "gpt-5.5-mini",
+      listed: true,
+      binding,
+    }));
+    expect(elsewhere).toMatchObject({ defaultModel: "gpt-5.5-mini", binding });
+    const onPlan = await modelForRun(
+      { ...model, plan: {} as never },
+      input,
+      choose,
+    );
+    expect(onPlan.binding).toBeUndefined();
   });
 
   test("ignoreBinding：员工绑了模型库里的模型也不取，给的是部署模型的计量版本", async () => {

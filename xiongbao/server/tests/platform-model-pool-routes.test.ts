@@ -297,6 +297,7 @@ describe("GET /api/models: the platform pool", () => {
     for (const entry of response.body.pool) {
       expect(Object.keys(entry).sort()).toEqual(
         [
+          "allowed",
           "available",
           "coworkers",
           "id",

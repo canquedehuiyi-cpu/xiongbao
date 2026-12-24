@@ -134,6 +134,11 @@ export function modelOf(
       name: connected ? modelChoiceName(connected) : "模型库中的模型",
     };
   }
+  if (profile.deploymentModel)
+    return {
+      key: `model:${profile.deploymentModel}`,
+      name: profile.deploymentModel,
+    };
   return { key: "default", name: "部署默认模型" };
 }
 

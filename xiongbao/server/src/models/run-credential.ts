@@ -84,6 +84,8 @@ export async function modelNotConnected(
   database: Database,
   agentId: string,
   deployment: DeploymentCredential,
+  /** 这个对话里选的模型自带密钥（自己模型库的一条或平台体验模型），而且取得出来吗。前两样都没有时才问。 */
+  picked?: () => Promise<boolean>,
 ): Promise<ModelNotConnectedError | null> {
   try {
     const [row] = await database
@@ -94,7 +96,8 @@ export async function modelNotConnected(
     if (row?.type !== "built_in") return null;
     if (deployment.plan()) return null;
     const bound = await hasUsableBinding(database, agentId, deployment);
-    return (await resolveModelCredential(deployment, bound))
+    return (await resolveModelCredential(deployment, bound)) ||
+      (await picked?.())
       ? null
       : new ModelNotConnectedError();
   } catch {
