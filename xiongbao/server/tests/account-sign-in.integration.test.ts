@@ -48,12 +48,11 @@ import {
 } from "../src/xiongbao-account/paused-work";
 import { createAccountSessions } from "../src/xiongbao-account/session";
 import {
-  type Arranged,
   arrangedNow,
   configureSignIn,
+  createSignInOfWork,
   pauseAccountWork,
   type SignedInWith,
-  signInOfWork,
   WORK_CUT_REASON,
   withRequestSignIn,
   withWorkSignIn,
@@ -461,8 +460,7 @@ test("刚好撞上断开、没来得及关掉的，到点也不开工；邮箱�
       during.push(await arrangedNow(who.id));
       return { replyText: "好了" };
     },
-    signInOf: (userId: string, work: Arranged) =>
-      signInOfWork(database, userId, work),
+    signInOf: createSignInOfWork({ database, abortRun: async () => {} }),
   } as never);
   const fire = async (id: string) => {
     const { runId } = await runAsTenant(who.id, () =>
@@ -476,13 +474,13 @@ test("刚好撞上断开、没来得及关掉的，到点也不开工；邮箱�
   };
   await disconnect(who);
   expect((await fire(theirs.id))?.error).toBe(WORK_CUT_REASON);
+  // 没来得及暂停的当场补上，免得换绑或恢复以后没经复核就又跑。
+  expect((await row(who, theirs.id)).enabled).toBe(false);
+  expect((await row(who, mine.id)).enabled).toBe(true);
   expect((await fire(mine.id))?.status).toBe("succeeded");
   expect(ran).toEqual([mine.id]);
   // 这件活自己再安排的，跟着它。
   expect(during).toEqual(["own"]);
-  // 恢复以后没关掉的可以再跑。
-  await disconnect(who, false);
-  expect((await fire(theirs.id))?.status).toBe("succeeded");
 });
 
 class Scripted extends AbstractAgent {
