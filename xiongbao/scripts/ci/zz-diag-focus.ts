@@ -38,40 +38,39 @@ const focus = async (label: string) => {
   for (const ms of [0, 300, 1000]) { await Bun.sleep(ms); const s = await window.state(); at.push(`${s.inFront ? "front" : s.front}${s.minimized ? " minimized" : ""}`); }
   console.log(`FOCUS ${label} | before: ${before.inFront ? "front" : before.front}${before.minimized ? " minimized" : ""} | ${done.ms} ms ok=${done.ok} ${JSON.stringify(done.error ?? (done.data as { focused: W }).focused.is_focused)} | after: ${at.join(" / ")}`);
 };
-console.log(native());
-console.log("LIST", JSON.stringify(list().map((w) => [w.app_name, w.title, w.is_focused, w.minimized, w.bounds])));
-await focus("already in front");
-await window.minimize();
-await focus("minimized, nothing else");
-
-const place = [40, 150, 700, 250];
-for (const kinds of ["topmost,noactivate", "topmost,noactivate,framed", "topmost,noactivate,tool", "topmost,noactivate,layered", "topmost,noactivate,layered,transparent", "topmost,noactivate,layered,transparent,clear", "topmost,noactivate,layered,transparent,tool", "topmost,noactivate,cloaked", "topmost,framed", "noactivate", "framed"])
-  for (const title of ["a cover", ""]) {
-    if (title === "" && !/^topmost,noactivate(,layered,transparent)?$/.test(kinds)) continue;
-    const child = await cover(kinds, place, title);
-    const all = list();
-    const mine = all.findIndex((w) => w.id === id);
-    const theirs = all.findIndex((w) => w.app_name.toLowerCase().startsWith("cover"));
-    console.log(`COVER ${kinds} title='${title}' | listed at ${theirs}, target at ${mine}, target focused=${all[mine]?.is_focused} | ${JSON.stringify(all[theirs] ?? null)}`);
-    await focus(`under ${kinds} '${title}'`);
-    const after = list();
-    console.log(`  then: cover at ${after.findIndex((w) => w.app_name.toLowerCase().startsWith("cover"))}, target at ${after.findIndex((w) => w.id === id)}, focused=${after.find((w) => w.id === id)?.is_focused}`);
-    await window.minimize();
-    await focus(`minimized, with ${kinds} '${title}'`);
-    child.kill();
-    await Bun.sleep(300);
-  }
-
-console.log(native("200000"));
-for (const minimized of [false, true])
-  for (const kinds of ["framed,click", "framed,click,typing", "framed,click,topmost"]) {
+const times = async (label: string) => {
+  const ms = [1, 2, 3].map(() => ad("list-windows").ms);
+  console.log(`LISTING ${label} | ${ms.join(" ")} ms, version alone ${ad("version").ms} ms, windows ${list().length}, processes ${spawnSync("powershell", ["-NoProfile", "-Command", "(Get-Process).Count"], { encoding: "utf8" }).stdout.trim()}`);
+  for (const minimized of [false, true]) {
     if (minimized) await window.minimize();
-    const child = await cover(kinds, [500, 300, 500, 400], "a person's window");
-    await focus(`${minimized ? "minimized" : "behind"}, foreground lock on, person in ${kinds}`);
-    await focus("the same, once more");
-    child.kill();
-    await Bun.sleep(300);
+    await focus(`${label}${minimized ? ", minimized" : ""}`);
   }
+};
+await times("plain");
+for (const kinds of ["framed,noactivate,hung", "framed,noactivate,hung,topmost"]) {
+  const child = await cover(kinds, [500, 300, 300, 200], "hung");
+  await Bun.sleep(6000);
+  await times(kinds);
+  child.kill();
+}
+const windows = [];
+for (const more of [20, 40, 80]) {
+  const child = spawn(join(out, "cover.exe"), ["framed,noactivate", "600", "400", "200", "100", "many", String(more)], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((r) => child.stdout.once("data", r));
+  windows.push(child);
+  await Bun.sleep(4000);
+  await times(`${more} more windows`);
+}
+const idle = [];
+for (const more of [100, 100]) {
+  for (let i = 0; i < more; i++) idle.push(spawn("waitfor.exe", [`never${idle.length}`, "/t", "900"], { stdio: "ignore", windowsHide: true }));
+  await Bun.sleep(8000);
+  await times(`and ${idle.length} more programs`);
+}
+for (const child of windows) child.kill();
+await Bun.sleep(1000);
+await times(`only the ${idle.length} programs`);
+for (const child of idle) child.kill();
 console.log(native());
 window.close();
 process.exit(0);

@@ -24,6 +24,7 @@ class Cover : Form {
         t.Start();
       }
       Console.WriteLine("shown");
+      if (Is("hung")) { Console.Out.Flush(); Thread.Sleep(600000); }
     };
   }
   protected override bool ShowWithoutActivation { get { return Is("noactivate"); } }
@@ -38,6 +39,8 @@ class Cover : Form {
     return p;
   } }
   [STAThread] static void Main(string[] a) {
+    int many = a.Length > 6 ? int.Parse(a[6]) : 1;
+    for (int i = 1; i < many; i++) new Cover(a[0], new Rectangle(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4])), a[5] + i).Show();
     Application.Run(new Cover(a[0], new Rectangle(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4])), a.Length > 5 ? a[5] : ""));
   }
 }
