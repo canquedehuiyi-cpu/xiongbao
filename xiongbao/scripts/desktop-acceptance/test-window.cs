@@ -32,6 +32,7 @@ static class Native {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder text, int size);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
   [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr window, int index);
   [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr window, out uint colour, out byte alpha, out uint flags);
   [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] public static extern bool SystemParametersInfo(uint action, uint extra, out uint value, uint flags);
@@ -99,12 +100,17 @@ class DrawnButton : Panel {
   protected override void OnMouseDown(MouseEventArgs e) { Presses++; }
 }
 
-/// One of many windows open at once, as on a busy desktop: it never comes to the front by itself.
+/// One of many windows open at once, as on a busy desktop: behind every other one, never in front.
 class Bystander : Form {
   public Bystander(Point at) {
     Text = "桌面验收陪衬窗口";
     StartPosition = FormStartPosition.Manual;
     Bounds = new Rectangle(at, new Size(200, 100));
+  }
+  protected override void OnShown(EventArgs e) {
+    base.OnShown(e);
+    // To the bottom (1), leaving its place, its size and what is in front as they are.
+    Native.SetWindowPos(Handle, new IntPtr(1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10);
   }
   protected override bool ShowWithoutActivation { get { return true; } }
   protected override CreateParams CreateParams { get {

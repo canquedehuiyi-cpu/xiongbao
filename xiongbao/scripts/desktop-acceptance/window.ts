@@ -67,7 +67,7 @@ export type Around = {
 export type TestWindow = {
   state(ask?: { word?: string; pageWord?: string }): Promise<WindowState>;
   around(): Promise<Around>;
-  /** Opens so many small windows more, which never come to the front. */
+  /** Opens so many small windows more, behind every other one. */
   crowd(count: number): Promise<void>;
   scene(scene: { text?: string; page?: string }): Promise<void>;
   minimize(): Promise<void>;
@@ -168,6 +168,8 @@ export async function openTestWindow(
     around: () => ask("around"),
     crowd: async (count) => {
       await ask("crowd", { count });
+      // They go to the back as they are drawn, a moment after the answer.
+      await Bun.sleep(1_500);
     },
     scene: async ({ text = "", page = "" }) => {
       await ask("scene", { text, page });
