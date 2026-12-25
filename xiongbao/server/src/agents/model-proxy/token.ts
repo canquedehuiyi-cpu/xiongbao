@@ -15,8 +15,8 @@ import { sign, verify } from "../../auth/signed-value";
  * assertion (`agents/callback-token.ts`), and a database dump holds no working pass.
  *
  * WHEN IT STOPS WORKING. At its expiry (12 hours), or at once when the proxy finds the employee gone
- * (deleted, no longer an external employee, or not that tenant's): the proxy asks for the employee on
- * every request, so deleting one takes its pass away without anybody having to remember to revoke it.
+ * (deleted, no longer an external employee, or not that tenant's) or its person banned: the proxy asks
+ * on every request, so either takes the pass away without anybody having to remember to revoke it.
  * `revoke` additionally cuts passes issued before a moment for one employee, in this process.
  *
  * ONE PASS PER PROCESS, NOT PER THREAD. An employee's agent is one process on the computer, shared by
