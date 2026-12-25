@@ -11,7 +11,7 @@ import {
 } from "../src/auth/guards";
 import { setRole } from "../src/auth/roles";
 import {
-  announceSignedOut,
+  announceSessionEnded,
   createChannelEventHub,
   notifyChannelActivity,
   startChannelActivityListener,
@@ -166,7 +166,7 @@ const service = createAccountService({
   ssoRequired: async () => ssoRequired,
   onDisabled: async (userId) => {
     cancelled.push(userId);
-    if (noticesSent) await announceSignedOut(database, userId);
+    if (noticesSent) await announceSessionEnded(database, userId);
     await store.cancel(userId);
   },
   now,

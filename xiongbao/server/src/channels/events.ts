@@ -108,10 +108,12 @@ export type ChannelActivityEvent = {
    */
   workAt?: string;
   /**
-   * 这些人的登录被收回了：把他们开着的连接都断开。连接打开以后不再看会话，不断开的话，已经退出登录的页面还会接着收
-   * 新消息的预览和正在写的回答、接着看着员工的屏幕。只给各个实例自己用，不发给页面。
+   * This person was just signed out everywhere: every live connection of theirs is closed rather than
+   * told: the page's socket, an answer being written, a Bot's screen or terminal. Each is checked only
+   * when it opens, so without this one stays up after its session is gone. Alone on its event
+   * ({@link announceSessionEnded}); the page finds out why by asking who it is.
    */
-  signedOut?: true;
+  sessionEnded?: true;
 };
 
 /**
@@ -246,8 +248,8 @@ export function notifyChannelActivity(
   }
 }
 
-/** 这个人的登录都被收回了：每个实例断开他开着的连接（{@link ChannelActivityEvent.signedOut}）。从不抛错。 */
-export function announceSignedOut(
+/** Close every live connection this person has open, on every instance. Call it once their sessions are gone. */
+export function announceSessionEnded(
   database: Pick<Database, "execute">,
   userId: string,
 ): Promise<void> {
@@ -258,7 +260,7 @@ export function announceSignedOut(
       lastMessage: null,
       lastMessageAt: null,
       lastMessageAgentId: null,
-      signedOut: true,
+      sessionEnded: true,
     }),
   );
 }
@@ -272,8 +274,8 @@ const RESYNC_PAYLOAD = JSON.stringify({
 
 type Send = (payload: string) => void;
 
-/** 一条连接是凭哪次登录开的（{@link signInOf}），以及登录没了怎么断开它。 */
-export type SignedInConnection = { signIn: Headers; close: () => void };
+/** 登录没了怎么断开它，以及它是凭哪次登录开的（{@link signInOf}）。没带登录的只听通知，不补查。 */
+type Closable = { close: () => void; signIn?: Headers };
 
 /** 开这条连接的请求里，认登录的那几个头。抄一份：连接升级以后，请求本身就不能再读了。 */
 export function signInOf(headers: Headers): Headers {
@@ -286,12 +288,24 @@ export function signInOf(headers: Headers): Headers {
 }
 
 export type ChannelEventHub = {
-  /** Attach a connection for a person. Returns the detach. `own` ends it when they are signed out. */
-  register(userId: string, send: Send, own?: SignedInConnection): () => void;
-  /** 别的连接（员工的屏幕和终端、正在写的回答）：不收消息，只在他的登录被收回时断开。答「不用管了」。 */
-  closeOnSignOut(userId: string, own: SignedInConnection): () => void;
   /**
-   * 逐条再问一遍登录还在不在，不在的断开。{@link announceSignedOut} 的通知只发一次，丢了不补（数据库断线、
+   * Attach a connection for a person, with how to close it when they are signed out and the sign-in it
+   * was opened by. Returns the detach.
+   */
+  register(
+    userId: string,
+    send: Send,
+    close?: () => void,
+    signIn?: Headers,
+  ): () => void;
+  /** 别的连接（员工的屏幕和终端、正在写的回答）：不收消息，只在他的登录被收回时断开。答「不用管了」。 */
+  closeOnSignOut(
+    userId: string,
+    close: () => void,
+    signIn?: Headers,
+  ): () => void;
+  /**
+   * 逐条再问一遍登录还在不在，不在的断开。{@link announceSessionEnded} 的通知只发一次，丢了不补（数据库断线、
    * 发的时候出错），所以每分钟和重新连上数据库时都问一遍。
    */
   recheckSignIns(): Promise<void>;
@@ -307,22 +321,28 @@ export function createChannelEventHub(
   signedIn?: (signIn: Headers, userId: string) => Promise<boolean>,
 ): ChannelEventHub {
   const connections = new Map<string, Set<Send>>();
-  const owned = new Map<string, Set<SignedInConnection>>();
+  const owned = new Map<string, Set<Closable>>();
   let rechecking: Promise<void> | undefined;
 
-  const end = ({ close }: SignedInConnection) => {
+  const end = ({ close }: Closable) => {
     try {
       close();
     } catch {
       // 正在关的，不耽误后面的。
     }
   };
-  const recheck = async (userId: string, own: SignedInConnection) => {
-    const still = await signedIn?.(own.signIn, userId).catch(() => true);
-    if (still === false && owned.get(userId)?.has(own)) end(own);
+  const recheck = async (userId: string, own: Closable) => {
+    if (!signedIn || !own.signIn) return;
+    const still = await signedIn(own.signIn, userId).catch(() => true);
+    if (!still && owned.get(userId)?.has(own)) end(own);
   };
 
-  const closeOnSignOut = (userId: string, own: SignedInConnection) => {
+  const closeOnSignOut = (
+    userId: string,
+    close: () => void,
+    signIn?: Headers,
+  ) => {
+    const own: Closable = { close, signIn };
     const all = owned.get(userId) ?? new Set();
     owned.set(userId, all.add(own));
     // 验过登录、还没登记上的这一会儿里登录被收回，通知就错过了，所以登记以后再问一次。
@@ -347,8 +367,8 @@ export function createChannelEventHub(
       return rechecking;
     },
 
-    register(userId, send, own) {
-      const kept = own && closeOnSignOut(userId, own);
+    register(userId, send, close, signIn) {
+      const kept = close && closeOnSignOut(userId, close, signIn);
       const existing = connections.get(userId) ?? new Set<Send>();
       existing.add(send);
       connections.set(userId, existing);
@@ -365,7 +385,7 @@ export function createChannelEventHub(
     },
 
     deliver(event) {
-      if (event.signedOut) {
+      if (event.sessionEnded) {
         for (const userId of event.memberIds)
           for (const own of [...(owned.get(userId) ?? [])]) end(own);
         return;

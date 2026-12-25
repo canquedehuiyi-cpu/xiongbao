@@ -551,7 +551,7 @@ test("登录被收回时正在写的回答：两个开着的页面都停在那�
       lastMessage: null,
       lastMessageAt: null,
       lastMessageAgentId: null,
-      signedOut: true,
+      sessionEnded: true,
     });
   signedOut(bob);
   await Bun.sleep(50);

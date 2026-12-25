@@ -206,7 +206,7 @@ test("登录被收回时，开着的终端马上断开，别人的不受影响",
       lastMessage: null,
       lastMessageAt: null,
       lastMessageAgentId: null,
-      signedOut: true,
+      sessionEnded: true,
     });
   signedOut("bo");
   await Bun.sleep(200);

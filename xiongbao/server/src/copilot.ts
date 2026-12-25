@@ -4718,7 +4718,7 @@ export function mountCopilotRuntime(
         );
         return signOuts
           ? endOnSignOut(answer, (close) =>
-              signOuts.closeOnSignOut(actor.id, { signIn, close }),
+              signOuts.closeOnSignOut(actor.id, close, signIn),
             )
           : answer;
       }),

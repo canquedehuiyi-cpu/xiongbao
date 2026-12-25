@@ -5,7 +5,7 @@ import { PgRaw } from "drizzle-orm/pg-core/query-builders/raw";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
-  announceSignedOut,
+  announceSessionEnded,
   announceTaskUpdate,
   CHANNEL_ACTIVITY_TOPIC,
   type ChannelActivityEvent,
@@ -60,6 +60,30 @@ describe("channel event hub", () => {
     expect(stranger).toEqual([]);
   });
 
+  test("a session that ended closes every connection of that person and nobody else's", () => {
+    const hub = createChannelEventHub();
+    const seen: string[] = [];
+    const open = (userId: string, name: string) => {
+      const detach = hub.register(
+        userId,
+        () => seen.push(`${name}:sent`),
+        () => {
+          seen.push(`${name}:closed`);
+          detach();
+        },
+      );
+    };
+    open("user-1", "tab-a");
+    open("user-1", "tab-b");
+    open("user-2", "stranger");
+
+    hub.deliver(event({ sessionEnded: true }));
+
+    expect(seen).toEqual(["tab-a:closed", "tab-b:closed"]);
+    expect(hub.connectionCount("user-1")).toBe(0);
+    expect(hub.connectionCount("user-2")).toBe(1);
+  });
+
   test("reaches every connection a person has open", () => {
     const hub = createChannelEventHub();
     const received: string[] = [];
@@ -72,23 +96,17 @@ describe("channel event hub", () => {
     expect(hub.connectionCount("user-1")).toBe(2);
   });
 
-  test("登录被收回：断开这个人的每条连接，不把这件事发给页面，别人的不动", () => {
+  test("登录被收回：屏幕和正在写的回答也断开，走掉的和别人的不动", () => {
     const hub = createChannelEventHub();
     const seen: string[] = [];
     const note = (name: string) => () => seen.push(name);
-    const own = (name: string) => ({
-      signIn: new Headers(),
-      close: note(name),
-    });
-    hub.register("user-1", note("收到"), own("断开甲"));
-    const detach = hub.register("user-1", note("收到"), own("断开乙"));
-    hub.closeOnSignOut("user-1", own("断开屏幕"));
-    hub.register("user-2", note("收到"), own("断开别人"));
-    detach();
+    hub.closeOnSignOut("user-1", note("断开屏幕"));
+    hub.closeOnSignOut("user-1", note("断开走掉的"))();
+    hub.closeOnSignOut("user-2", note("断开别人"));
 
-    hub.deliver(event({ channelId: "", signedOut: true }));
+    hub.deliver(event({ channelId: "", sessionEnded: true }));
 
-    expect(seen).toEqual(["断开甲", "断开屏幕"]);
+    expect(seen).toEqual(["断开屏幕"]);
   });
 
   test("没收到通知也查得出来：登录不在的断开，还在的和一时问不到的都留着", async () => {
@@ -101,13 +119,15 @@ describe("channel event hub", () => {
     });
     const closed: string[] = [];
     const open = (name: string) => {
-      const detach = hub.register("user-1", () => {}, {
-        signIn: new Headers({ cookie: encodeURIComponent(name) }),
-        close: () => {
+      const detach = hub.register(
+        "user-1",
+        () => {},
+        () => {
           closed.push(name);
           detach();
         },
-      });
+        new Headers({ cookie: encodeURIComponent(name) }),
+      );
       return detach;
     };
     open("甲");
@@ -463,13 +483,10 @@ describe("channel change delivery", () => {
     const hub = createChannelEventHub();
     const closed = Promise.withResolvers<void>();
     const id = `user-${randomUUID()}`;
-    hub.register(id, () => closed.reject(new Error("sent")), {
-      signIn: new Headers(),
-      close: closed.resolve,
-    });
+    hub.register(id, () => closed.reject(new Error("sent")), closed.resolve);
     const listener = await startChannelActivityListener(databaseUrl, hub);
     try {
-      await announceSignedOut(database, id);
+      await announceSessionEnded(database, id);
       await within5s(closed.promise);
     } finally {
       await listener.stop();
@@ -480,10 +497,7 @@ describe("channel change delivery", () => {
     let signedIn = true;
     const hub = createChannelEventHub(async () => signedIn);
     const closed = Promise.withResolvers<void>();
-    hub.register("user-1", () => {}, {
-      signIn: new Headers(),
-      close: closed.resolve,
-    });
+    hub.register("user-1", () => {}, closed.resolve, new Headers());
     const listener = await startChannelActivityListener(databaseUrl, hub, 50);
     try {
       signedIn = false;
@@ -738,12 +752,14 @@ describe("a server whose subscription dropped", () => {
     hub.register("user-1", (payload) => received.push(payload));
     // 另一个页面的登录，正好在订阅断着的时候被收回。
     let closed = false;
-    hub.register("user-2", () => {}, {
-      signIn: new Headers(),
-      close: () => {
+    hub.register(
+      "user-2",
+      () => {},
+      () => {
         closed = true;
       },
-    });
+      new Headers(),
+    );
 
     const before = new Set(await listenBackendPids());
     const listener = await startChannelActivityListener(databaseUrl, hub);
@@ -773,7 +789,7 @@ describe("a server whose subscription dropped", () => {
             event({ channelId: "channel_in_the_gap", deleted: true }),
           );
           signedIn = false;
-          await announceSignedOut(database, "user-2");
+          await announceSessionEnded(database, "user-2");
           published = true;
         }
       }

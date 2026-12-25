@@ -521,10 +521,11 @@ export function startHttpServer(deps: {
         if (signOuts && viewer)
           settled.set(
             ws.data,
-            signOuts.closeOnSignOut(viewer.id, {
-              signIn: viewer.signIn,
-              close: () => ws.close(),
-            }),
+            signOuts.closeOnSignOut(
+              viewer.id,
+              () => ws.close(4401, "signed out"),
+              viewer.signIn,
+            ),
           );
         if (devices && isDeviceScreen(ws.data)) {
           try {

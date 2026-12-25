@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useEffect } from "react";
-import { leaveIfSignedOut } from "@/lib/auth/leave-if-signed-out";
+import { checkSession } from "@/lib/auth/session-watch";
 import { noticeChannelEvent } from "@/lib/notifications/reply-notice";
 import { type RunNotice, showRunNotice } from "@/lib/notifications/run-notice";
 import { socketUrl as buildSocketUrl } from "@/lib/socket-url";
@@ -502,7 +502,8 @@ export function useChannelEvents() {
       // WebSocket needs explicit reconnect handling.
       socket.onclose = () => {
         if (stopped) return;
-        void leaveIfSignedOut(queryClient, router);
+        // The server closes it when the person is signed out, and refuses the next one.
+        void checkSession();
         retryTimer = window.setTimeout(connect, retryDelay);
         retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
       };
