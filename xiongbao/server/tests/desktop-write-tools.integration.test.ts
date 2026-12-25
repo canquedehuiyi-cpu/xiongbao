@@ -18,6 +18,7 @@ import { createActionJournal } from "../../runner/src/journal";
 import { DESKTOP_LIMITS, desktopMessage } from "../../shared/desktop-control";
 import {
   DESKTOP_CLIPBOARD_READ_REASON,
+  DESKTOP_REOPENS,
   DESKTOP_WRITE_TOOLS,
 } from "../src/approvals/desktop-policy";
 import { TOOL_DISABLED } from "../src/approvals/policy";
@@ -954,6 +955,68 @@ test("a stop on the device makes the next write 用户已停止桌面操作…",
   expect(device.adWrites()).toHaveLength(1);
 }, 40_000);
 
+/*
+ * The person answers on the computer being operated: moving the mouse to 「允许」 stops the session
+ * before the click lands. The device's own account of the stop, the approval's time from PostgreSQL
+ * and the server carrying the approval out are all the real ones here.
+ */
+test("the mouse stops the session on its way to 「允许」: approving starts it again; a stop after approving does not", async () => {
+  const device = await pairedDevice();
+  const opening = await device.read();
+  await device.approvedCall("computer_desktop_click", {
+    ref: opening.ref("Single line"),
+  });
+  const mouse = async () => {
+    device.stdin.push(JSON.stringify({ control: "stop", reason: "mouse" }));
+    await poll(() => device.sessions.signal === undefined);
+    // Its heartbeat too: the server knows of the stop before it carries anything out.
+    await device.beat();
+  };
+  const waiting = async () => {
+    const { ref } = await device.read();
+    const toolCallId = randomUUID();
+    const click = () =>
+      device.call("computer_desktop_click", { ref: ref("发送") }, toolCallId);
+    await expect(click()).rejects.toBeInstanceOf(HeadlessToolSuspension);
+    return { toolCallId, click };
+  };
+  /** What the resume sweep does with an answered request. */
+  const carryOut = async (id: string, click: () => Promise<unknown>) => {
+    await runAsTenant(device.tenant, () =>
+      device.service.resume(device.tenant, id, {
+        validate: (action) => device.service.validateReentry(action, click),
+        execute: click,
+        continue: async () => {},
+      }),
+    );
+    return (await device.requests()).find((request) => request.id === id)
+      ?.result;
+  };
+
+  const first = await waiting();
+  await mouse();
+  const yes = await device.decide(first.toolCallId, "allow_once");
+  expect(yes.action.policy?.reason).toContain(DESKTOP_REOPENS);
+  const done = await carryOut(yes.id, first.click);
+  expect(done?.error).toBeUndefined();
+  expect(JSON.parse(String(done?.content))).toMatchObject({
+    ok: true,
+    control: { type: "button", name: "发送" },
+  });
+  expect(device.sent("desktop.session_start")).toHaveLength(2);
+  expect(device.sent("desktop.click")).toHaveLength(2);
+  expect(device.adWrites()).toHaveLength(2);
+
+  // The session it opened is on; this time the stop comes after the approval.
+  const second = await waiting();
+  const late = await device.decide(second.toolCallId, "allow_once");
+  await mouse();
+  const refused = await carryOut(late.id, second.click);
+  expect(refused?.error).toContain("has changed");
+  expect(device.sent("desktop.session_start")).toHaveLength(2);
+  expect(device.adWrites()).toHaveLength(2);
+}, 40_000);
+
 test("a click only the device sees is sensitive is asked once, then carried out once", async () => {
   const device = await pairedDevice();
   const opening = await device.read();
@@ -1229,7 +1292,7 @@ test("the clipboard, a launch and a wait on the device: the read asked every tim
     expect(read.request.action.policy).toMatchObject({
       behaviour: "ask",
       source: "desktop_action",
-      reason: DESKTOP_CLIPBOARD_READ_REASON,
+      reason: `${DESKTOP_CLIPBOARD_READ_REASON}${DESKTOP_REOPENS}`,
     });
     expect(read.result).toEqual(
       withUntrustedNotice(

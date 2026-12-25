@@ -293,9 +293,10 @@ function withoutToken(error: unknown, token: string): unknown {
  * and an approval given AFTER that stop, on a card that said so (`reopensSession`), is the new one.
  *
  * Only for the re-check or run of that very approval, asked inside a session (the gate still
- * compares the whole action), and only when the device says how the session ended: ran out, or
- * stopped by the person before they decided. `heardAt` is when the device's answer arrived, so the
- * time on the way makes a stop look later than it was, never earlier.
+ * compares the whole action), and only when the device says the session was stopped by the person or
+ * ran out before they decided. A request a standing rule answered was decided while the session was
+ * on, so it never qualifies. `heardAt` is when the device's answer arrived, so the time on the way
+ * makes an end look later than it was, never earlier.
  */
 function reopens(
   toolName: string,
@@ -315,11 +316,10 @@ function reopens(
   )
     return false;
   if (!isRecord(ended)) return false;
-  if (ended.reason === "expired") return true;
-  const { agoMs } = ended;
+  const { reason, agoMs } = ended;
   return (
-    typeof ended.reason === "string" &&
-    STOP_METHODS.has(ended.reason) &&
+    typeof reason === "string" &&
+    (reason === "expired" || STOP_METHODS.has(reason)) &&
     typeof agoMs === "number" &&
     agoMs >= 0 &&
     heardAt - agoMs <= decision.decidedAt.getTime()

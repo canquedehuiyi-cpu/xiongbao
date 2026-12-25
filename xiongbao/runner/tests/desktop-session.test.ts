@@ -537,7 +537,11 @@ describe("desktop sessions (runner)", () => {
       ),
     ).toEqual({
       ok: true,
-      output: { writable: true, platform: "macos", session: { token: TOKEN, tellsEnd: true } },
+      output: {
+        writable: true,
+        platform: "macos",
+        session: { token: TOKEN, tellsEnd: true },
+      },
     });
     expect(await actions("desktop.session_end", { token: TOKEN })).toEqual({
       ok: true,

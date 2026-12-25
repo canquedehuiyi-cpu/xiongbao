@@ -193,7 +193,7 @@ function harness(
     journal?: boolean;
     /** The approval store keeps one request per tool call, as production's does (round 3). */
     onePerCall?: boolean;
-    /** The device says how a session ended (0.2.29 on); an older one only that there is none. */
+    /** The device says how a session ended (after 0.2.28); an older one only that there is none. */
     tellsEnd?: boolean;
     /** What `session_start` answers instead of starting: thrown in the device's words. */
     startFails?: () => Error;
@@ -467,8 +467,10 @@ function approvalFixture(options: { policy?: boolean } = {}) {
     },
     rules: async () => [],
     revoke: async () => {},
-    ...(options.policy ? { policy: PLAIN_POLICY } : {}),
-  } as unknown as ApprovalStore;
+    ...(options.policy
+      ? { policy: PLAIN_POLICY as unknown as ApprovalStore["policy"] }
+      : {}),
+  } as ApprovalStore;
   const service = createApprovalFixtureService(store);
   approvalFixtureModel(store);
   return { rows, store, service };
@@ -1620,9 +1622,9 @@ describe("round 1 of review", () => {
       });
     });
 
-    test("stopped after the approval: nothing is opened and nothing is sent", async () => {
+    test("over after the approval: nothing is opened and nothing is sent", async () => {
       await runAsTenant(OWNER, async () => {
-        for (const how of ["mouse", "hotkey", "button"]) {
+        for (const how of ["mouse", "hotkey", "button", "expired"]) {
           const { h, resume } = await waiting();
           h.endSession(how);
           refusedAsChanged(h, await resume(new Date(Date.now() - 1_000)));

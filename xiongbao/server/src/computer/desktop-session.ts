@@ -24,7 +24,7 @@ export type DesktopSessionStatus = {
   writable: boolean;
   reason?: string;
   platform?: DesktopPlatform;
-  /** `tellsEnd`: this device says how a session ended (`ended`), from 0.2.29 on. */
+  /** `tellsEnd`: this device says how a session ended (`ended`): newer than 0.2.28. */
   session?: { token: string; tellsEnd?: boolean };
   /**
    * With no session: how the last one for this Bot and person was stopped (`mouse`, `hotkey`,
