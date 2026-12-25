@@ -251,6 +251,7 @@ describe("closing an account", () => {
       database,
       createPeopleStore(database, [], async (userId, by) => {
         retired.push([userId, by]);
+        return { retired: 1 };
       }),
       async () => true,
     );

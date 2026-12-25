@@ -74,6 +74,8 @@ describe("server authorization", () => {
         role: "user",
         // No store was passed, so this deployment tracks no onboarding and the app gates nobody.
         onboarding: null,
+        // Nothing is published here, so there is nothing to agree to.
+        legalConsentDue: false,
       },
       // The release the server runs rides beside the person; this test config sets none.
       version: null,
