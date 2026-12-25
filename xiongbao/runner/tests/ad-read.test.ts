@@ -944,8 +944,11 @@ describe("agent-desktop reader: errors", () => {
     },
   ];
 
-  test("errors map to the Chinese copy", async () => {
-    for (const c of cases) {
+  // One test, and one time limit, per case: each starts the fake binary several times, and starting
+  // a process is slow on Windows, where all of them together ran past a single limit.
+  test.each(cases)(
+    "errors map to the Chinese copy: $name",
+    async (c) => {
       const { reader } = setup(c.platform, { snapshot: c.snapshot });
       const window = await firstWindow(reader);
       const error = await rejected(
@@ -962,23 +965,38 @@ describe("agent-desktop reader: errors", () => {
       });
       expect(error).toBeInstanceOf(DesktopHelperError);
       expect(readFailure(error)).toEqual({ ok: false, error: c.message });
-    }
-    // A listing fails the same way.
+    },
+    20_000,
+  );
+
+  test("errors map to the Chinese copy: a listing fails the same way", async () => {
     const { reader } = setup("windows", {
       "list-windows": { error: "POLICY_DENIED" },
     });
     expect((await rejected(reader.windows())).code).toBe("policy_denied");
   }, 20_000);
 
-  test("no read outcome is outcomeUnknown", async () => {
-    const failures: unknown[] = [];
-    for (const c of cases) {
+  const expectNotUnknown = (failure: unknown) => {
+    expect((failure as Failure).outcomeUnknown).toBeUndefined();
+    const outcome = readFailure(failure);
+    expect(outcome.ok).toBe(false);
+    expect("outcomeUnknown" in outcome).toBe(false);
+  };
+
+  test.each(cases)(
+    "no read outcome is outcomeUnknown: $name",
+    async (c) => {
       const { reader } = setup(c.platform, { snapshot: c.snapshot });
       const window = await firstWindow(reader);
-      failures.push(
+      expectNotUnknown(
         await rejected(reader.snapshot({ windowId: window.windowId })),
       );
-    }
+    },
+    20_000,
+  );
+
+  test("no read outcome is outcomeUnknown: a timeout, a stop, anything unexpected", async () => {
+    const failures: unknown[] = [];
     // The CLI timed out after it had started the command.
     const timeout = new DesktopHelperError(
       "timeout",
@@ -1018,12 +1036,7 @@ describe("agent-desktop reader: errors", () => {
     failures.push(await rejected(aborting.snapshot({ windowId: aw.windowId })));
     failures.push(new Error("something unexpected"));
 
-    for (const failure of failures) {
-      expect((failure as Failure).outcomeUnknown).toBeUndefined();
-      const outcome = readFailure(failure);
-      expect(outcome.ok).toBe(false);
-      expect("outcomeUnknown" in outcome).toBe(false);
-    }
+    for (const failure of failures) expectNotUnknown(failure);
     expect(readFailure(timeout)).toEqual({
       ok: false,
       error: desktopMessage("timeout", "10"),
