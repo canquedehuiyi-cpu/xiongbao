@@ -1527,7 +1527,7 @@ function mirror(env = {}, crane = registry()) {
       REPOSITORY: "ghcr.io/o/r",
       DIGEST: INDEX,
       TAG: "v0.2.0",
-      COPY_LIMIT: "10m",
+      COPY_LIMITS: "10m 30m 90m",
       RUNNER_TEMP: scratch(),
       GITHUB_STEP_SUMMARY: summary,
       ...OWN,
@@ -1635,10 +1635,14 @@ test("mirror copies only the platform manifest to our registry", () => {
 });
 
 test("a copy to our registry that hangs is stopped and tried again, three times in all", () => {
-  expect(step("mirror", "copy", containerRelease).env.COPY_LIMIT).toBe("10m");
+  // Each try is longer than the last: a slow line starts a large layer again from nothing every time.
+  expect(step("mirror", "copy", containerRelease).env.COPY_LIMITS).toBe(
+    "10m 30m 90m",
+  );
+  const short = { COPY_LIMITS: "0.5s 0.5s 0.5s" };
   const copies = (result) =>
     result.calls.filter((c) => c.startsWith("crane copy")).length;
-  const second = mirror({ COPY_LIMIT: "0.5s" }, registry({ hangs: 1 }));
+  const second = mirror(short, registry({ hangs: 1 }));
   expect(second.status).toBe(0);
   expect(copies(second)).toBe(2);
   expect(second.outputs).toEqual({
@@ -1646,7 +1650,7 @@ test("a copy to our registry that hangs is stopped and tried again, three times 
     digest: PLATFORM,
   });
   // Never copied: said so, and no digest is reported.
-  const never = mirror({ COPY_LIMIT: "0.5s" }, registry({ hangs: 9 }));
+  const never = mirror(short, registry({ hangs: 9 }));
   expect(never.status).not.toBe(0);
   expect(copies(never)).toBe(3);
   expect(never.log).toContain("could not copy the image");
