@@ -268,6 +268,26 @@ export async function pauseAccountWork(
   return { ...paused, runs: runs.length };
 }
 
+/**
+ * 开工前问的 {@link signInOfWork}。断开时服务刚好中断、没来得及暂停的，这里补上：不然换绑或恢复以后，它们没经
+ * 本人复核就又跑起来。
+ */
+export const createSignInOfWork =
+  (deps: Parameters<typeof pauseAccountWork>[0]): SignInOfWork =>
+  async (userId, work) => {
+    const answer = await signInOfWork(deps.database, userId, work);
+    if (answer.cut)
+      await pauseAccountWork(deps, userId).catch((error: unknown) =>
+        console.error(
+          JSON.stringify({
+            type: "account-work-not-paused",
+            error: error instanceof Error ? error.name : "UnknownError",
+          }),
+        ),
+      );
+    return answer;
+  };
+
 /** 改了长期目标的触发条件，目标的来源跟着降。 */
 export async function noteGoalEdit(
   database: Pick<Database, "update">,

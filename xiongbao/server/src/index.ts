@@ -821,8 +821,8 @@ import { createAccountService } from "./xiongbao-account/service";
 import { createAccountSessions } from "./xiongbao-account/session";
 import {
   configureSignIn,
+  createSignInOfWork,
   pauseAccountWork,
-  signInOfWork,
 } from "./xiongbao-account/sign-in";
 import {
   ACCOUNT_NOTICE_ROUTE,
@@ -1453,6 +1453,11 @@ await startupLifecycle.run(async (startup) => {
     (await asPlatform(() =>
       auth?.api.getSession({ headers, ...(query ? { query } : {}) }),
     )) ?? null;
+  const accountWork: Parameters<typeof pauseAccountWork>[0] = {
+    database,
+    abortRun: (input) => pipelineStore.abort(input),
+  };
+  const signInOf = createSignInOfWork(accountWork);
   configureSignIn({
     database,
     sessionOf: async (headers) => (await sessionFor(headers))?.session ?? null,
@@ -4114,7 +4119,7 @@ await startupLifecycle.run(async (startup) => {
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
-    signInOf: (userId, work) => signInOfWork(database, userId, work),
+    signInOf,
     // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
     modelNotConnected: (agentId) =>
       modelNotConnected(database, agentId, deploymentCredential),
@@ -4759,7 +4764,7 @@ await startupLifecycle.run(async (startup) => {
     quota,
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
-    signInOf: (userId, work) => signInOfWork(database, userId, work),
+    signInOf,
     machine: computerMachine,
     appsFor: usesDeviceApps,
     disabledFor: (actorId, agentId) =>
@@ -5287,8 +5292,7 @@ await startupLifecycle.run(async (startup) => {
    * 重查账号是不是停用了，接上被重启打断的任务，清掉过了保留期的内容。
    */
   let phoneTaskRunner: PhoneTaskRunner | undefined;
-  const pauseWork = (userId: string) =>
-    pauseAccountWork({ database, abortRun: pipelineStore.abort }, userId);
+  const pauseWork = (userId: string) => pauseAccountWork(accountWork, userId);
   const accountSessions =
     config.xiongbaoAccount && betterAuth
       ? createAccountSessions(betterAuth)
@@ -5632,7 +5636,7 @@ await startupLifecycle.run(async (startup) => {
     quota,
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
-    signInOf: (userId, work) => signInOfWork(database, userId, work),
+    signInOf,
     // AUT3: a WakerFlow target starts one run through the same path as the WakerFlow page's 运行.
     wakerflows: wakerFlowStore,
   });
