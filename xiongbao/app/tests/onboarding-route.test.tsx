@@ -25,11 +25,13 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { authKeys } from "@/lib/auth/queries";
+import type { AccountLink } from "@/lib/xiongbao-account/queries";
 import { queryClient } from "@/query-client";
 import type { RouterContext } from "@/router-context";
 import { Route as OnboardingRoute } from "@/routes/_authed/onboarding";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * Where somebody is in onboarding lives in the address: `?step=<id>`. A reload stays on the step,
@@ -82,6 +84,9 @@ let checklist: { audience: string; rows: unknown[] };
 /** Ask before making changes, as `GET /api/approvals` says it, and every change asked for. */
 let askFirst: boolean;
 let askFirstChanges: unknown[];
+/** Whether the deployment takes 熊宝 accounts, and how this person's link to one stands. */
+let xiongbaoAccount: { only: boolean } | null;
+let accountLink: AccountLink;
 const defaults = queryClient.getDefaultOptions();
 
 beforeEach(() => {
@@ -103,6 +108,14 @@ beforeEach(() => {
   };
   askFirst = false;
   askFirstChanges = [];
+  xiongbaoAccount = null;
+  accountLink = {
+    account: null,
+    native: false,
+    password: true,
+    pending: null,
+    ssoRequired: false,
+  };
   globalThis.fetch = Object.assign(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input);
@@ -154,6 +167,10 @@ beforeEach(() => {
         });
       if (path.startsWith("/api/agents"))
         return Response.json({ agents: [BOT] });
+      if (path === "/api/capabilities")
+        return Response.json({ xiongbaoAccount });
+      if (path === "/api/xiongbao-account/link")
+        return Response.json({ link: accountLink });
       if (path === "/api/setup") return Response.json({ checklist });
       if (path === "/api/approvals")
         return Response.json({ enabled: askFirst, rules: [], pending: [] });
@@ -189,6 +206,11 @@ function open(path: string, given?: ReturnType<typeof createMemoryHistory>) {
     getParentRoute: () => authedRoute,
     component: () => <p>Home</p>,
   });
+  const settingsRoute = createRoute({
+    path: "/settings",
+    getParentRoute: () => authedRoute,
+    component: () => <p>Settings</p>,
+  });
   const wired = editRoute(
     OnboardingRoute as unknown as {
       update: (options: unknown) => typeof OnboardingRoute;
@@ -202,7 +224,7 @@ function open(path: string, given?: ReturnType<typeof createMemoryHistory>) {
   const history = given ?? createMemoryHistory({ initialEntries: [path] });
   const router = createRouter({
     routeTree: rootRoute.addChildren([
-      authedRoute.addChildren([homeRoute, wired]),
+      authedRoute.addChildren([homeRoute, settingsRoute, wired]),
     ]),
     history,
     context: { queryClient },
@@ -662,6 +684,95 @@ test("a completion that fails on the last step says so, stays, and can be presse
   expect((await view.findByRole("alert")).textContent).toBe("down");
   expect(completed).toBe(false);
   expect(view.queryByText("Home")).toBeNull();
+
+  completeFail = false;
+  fireEvent.click(await skipSources(view));
+  await waitFor(() => expect(view.getByText("Home")).toBeTruthy(), {
+    timeout: 3000,
+  });
+});
+
+/*
+ * 原来用邮箱注册、引导没做完的人：设置打不开，绑定熊宝账号的地方就在设置里。引导页每一步都说明这件事，
+ * 也给一条直接过去的路。
+ */
+const LINK_WAY = "跳过引导，去绑定";
+
+test("还没绑熊宝账号的人，每一步都看得到怎么去绑，点了就结束引导、打开设置里那一节", async () => {
+  xiongbaoAccount = { only: false };
+  const view = open("/onboarding?step=welcome");
+  await heading(view, WELCOME);
+  const guide = within(
+    await view.findByRole("region", { name: "绑定熊宝账号" }),
+  );
+  expect(guide.getByText(/做完引导才能打开设置/)).toBeTruthy();
+  fireEvent.click(await continueButton(view));
+  await heading(view, SOURCES);
+  await ready(view, LINK_WAY);
+  fireEvent.click(await skipSources(view));
+  await heading(view, NAME);
+  expect(completed).toBe(false);
+
+  fireEvent.click(await ready(view, LINK_WAY));
+
+  await waitFor(() => expect(completed).toBe(true));
+  await waitFor(() => expect(view.getByText("Settings")).toBeTruthy(), {
+    timeout: 3000,
+  });
+  expect(view.router.state.location.pathname).toBe("/settings");
+  expect(view.router.state.location.hash).toBe("xiongbao-account");
+});
+
+test.each([
+  ["部署没有接熊宝账号", null, {}],
+  ["本来就是用熊宝账号建的", { only: false }, { native: true }],
+  [
+    "已经绑好了",
+    { only: false },
+    { account: { userName: "小王", disabled: false } },
+  ],
+  ["组织要求单点登录", { only: false }, { ssoRequired: true }],
+])("%s，引导页不提绑定", async (_label, offered, link) => {
+  xiongbaoAccount = offered;
+  accountLink = { ...accountLink, ...link };
+  const view = open("/onboarding?step=welcome");
+  await heading(view, WELCOME);
+  // 读到了才算数，不然没画出来也说明不了什么。
+  await waitFor(() => {
+    expect(
+      queryClient.getQueryData<{ xiongbaoAccount: unknown }>(
+        authKeys.providers(),
+      )?.xiongbaoAccount,
+    ).toEqual(offered);
+    expect(
+      queryClient.getQueryData<AccountLink>(["xiongbao-account", "link"]) ??
+        null,
+    ).toEqual(offered ? accountLink : null);
+  });
+  await settleReactWork();
+
+  expect(view.queryByText(/熊宝账号/)).toBeNull();
+  expect(view.queryByRole("button", { name: LINK_WAY })).toBeNull();
+});
+
+test("去绑定时引导没能结束，只说一遍，留在原处；之后照常做完引导，进的是首页", async () => {
+  named = "Maya";
+  xiongbaoAccount = { only: false };
+  completeFail = true;
+  const view = open("/onboarding?step=sources");
+  await heading(view, SOURCES);
+
+  fireEvent.click(await ready(view, LINK_WAY));
+
+  expect((await view.findByRole("alert")).textContent).toBe("down");
+  expect(completed).toBe(false);
+  expect(searchOf(view).step).toBe("sources");
+  // 换一步就不再挂着。
+  fireEvent.click(back(view));
+  await heading(view, WELCOME);
+  await waitFor(() => expect(view.queryByRole("alert")).toBeNull());
+  fireEvent.click(await continueButton(view));
+  await heading(view, SOURCES);
 
   completeFail = false;
   fireEvent.click(await skipSources(view));
