@@ -12,7 +12,7 @@ import {
 import { tenantId } from "./tenant";
 
 /**
- * Who has been invited to make an account (migration 0014).
+ * Who has been invited to make an account (migration 0018).
  *
  * Identity data of the deployment, like `users` and `revoked_access`: no tenant column and no
  * row-level security, read and written only by the sign-in hooks, the administrator's routes and the
@@ -60,7 +60,7 @@ export const signupInvitations = pgTable(
 const ownerOrPlatform = sql`tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = 'platform'`;
 
 /**
- * Which version of the terms and the privacy policy each person agreed to, and when (migration 0014).
+ * Which version of the terms and the privacy policy each person agreed to, and when (migration 0018).
  *
  * Evidence, so it is insert-only: there is no policy and no grant to change or delete a row.
  * `content_digest` is the digest of the two texts as they stood, which says what was agreed to even
