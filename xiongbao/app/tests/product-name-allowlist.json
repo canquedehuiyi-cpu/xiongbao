@@ -58,5 +58,20 @@
     "file": "server/src/approvals/reopen.ts",
     "text": "熊宝账号",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/tasks/account-cut.ts",
+    "text": "熊宝账号停用或注销了，先不催员工接着做",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/devices/queue.ts",
+    "text": "熊宝账号已停用或注销，这一步没有执行",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/devices/queued-results.ts",
+    "text": "熊宝账号就停用或注销了，已经作废，没有执行",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   }
 ]
