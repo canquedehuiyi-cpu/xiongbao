@@ -2,6 +2,13 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import {
+  BotPausedError,
+  checkRunningTurnsForTests,
+  configureBotLifecycle,
+  guardBotTurn,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
 import {
@@ -27,6 +34,7 @@ import {
   phoneTasks,
   pushDevices,
   revokedAccess,
+  routines,
   sessions,
   subscriptions,
   userInstructions,
@@ -37,12 +45,15 @@ import {
 import { createProfileStore } from "../src/people/profile";
 import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
+import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
 import { suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { avatarAgentId } from "../src/tenant/provisioning";
 import { createUserPreferencesStore } from "../src/user-preferences";
+import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
 import { asAccountProvisioner } from "../src/xiongbao-account/identity";
 import { createAccountLinking } from "../src/xiongbao-account/link";
@@ -157,6 +168,8 @@ const client = createAccountClient({
 });
 const accountSessions = createAccountSessions(auth);
 const cancelled: string[] = [];
+/** 要真的跑手机任务的那几个测试用。 */
+let tasks: ReturnType<typeof createPhoneTaskRunner> | undefined;
 const service = createAccountService({
   database,
   client,
@@ -167,7 +180,7 @@ const service = createAccountService({
   onDisabled: async (userId) => {
     cancelled.push(userId);
     if (noticesSent) await announceSessionEnded(database, userId);
-    await store.cancel(userId);
+    await (tasks ?? store).cancel(userId);
   },
   now,
 });
@@ -440,6 +453,7 @@ beforeEach(() => {
   noticesSent = true;
   aigc.down = false;
   cancelled.length = 0;
+  tasks = undefined;
 });
 afterAll(async () => {
   await site.stop(true);
@@ -1458,6 +1472,131 @@ test("绑定的老用户停用时撞上迟到的「正常」：只关熊宝账�
   expect(await user.whoAmI()).toBe(user.id);
   expect((await user.status()).account).toMatchObject({ disabled: true });
 });
+
+/** 手机任务走到哪一步时停用。 */
+const MOMENTS = [
+  ["刚问完能不能开工", "asked"],
+  ["已经开工，工具还没备好", "started"],
+  ["正在跑", "running"],
+] as const;
+test.each([
+  ...MOMENTS.map((each) => ["绑定的老用户", ...each, true] as const),
+  ...MOMENTS.map((each) => ["只有熊宝账号的人", ...each, false] as const),
+])(
+  "%s停用时有手机任务（%s）、有定时任务，几个通知一起来：该停的停一次，绑定的别的照常",
+  async (_who, _when, moment, bound) => {
+    const id = newAccount();
+    const user = bound ? await ready(id) : { ...browser(), email: "", id: "" };
+    if (bound) await user.confirm();
+    else {
+      await user.enter(ticketFor(id));
+      user.id = (await holderOf(id)) ?? "";
+    }
+    const agentId = avatarAgentId(user.id);
+    const [reached, stopped] = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ];
+    const pause = async (at: typeof moment) => {
+      if (at !== moment) return;
+      reached.resolve();
+      await stopped.promise;
+    };
+    /** 真的在跑、没被停下的轮数。 */
+    const turns = { ran: 0, stopped: 0 };
+    tasks = createPhoneTaskRunner({
+      store,
+      queue: createWorkQueue(database),
+      owner: `test-${randomUUID()}`,
+      isRevoked: async (ownerId) => {
+        const revoked = await service.closed(ownerId);
+        await pause("asked");
+        return revoked;
+      },
+      webTools: async () => {
+        await pause("started");
+        return [];
+      },
+      runTurn: async ({ signal }) => {
+        if (moment === "running") reached.resolve();
+        await until(() => signal?.aborted === true).catch(() => {});
+        if (signal?.aborted) turns.stopped += 1;
+        else turns.ran += 1;
+        signal?.throwIfAborted();
+        return { replyText: "不该写出来" };
+      },
+      config: { enabled: true, timeoutMs: MINUTE, webCalls: 2 },
+      beatMs: 20,
+    });
+    const routineId = randomUUID();
+    await runAsTenant(user.id, () =>
+      database.insert(routines).values({
+        id: routineId,
+        ownerUserId: user.id,
+        agentId,
+        channelId: randomUUID(),
+        instruction: "每天看一眼",
+        cron: "* * * * *",
+        nextRunAt: new Date(),
+      }),
+    );
+    const guard = () =>
+      runAsTenant(user.id, () =>
+        guardBotTurn({ ownerUserId: user.id, agentId }),
+      );
+    configureBotLifecycle({
+      database,
+      accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+    });
+    try {
+      const scheduled = await guard();
+      const task = await phoneTask(user.id);
+      await tasks.kick(user.id, task.id);
+      await reached.promise;
+
+      aigc.accounts.set(id, { userName: "小王", disabled: true });
+      expect(await Promise.all([1, 2, 3].map(() => service.check(id)))).toEqual(
+        ["closed", "closed", "closed"],
+      );
+      stopped.resolve();
+      await tasks.idle();
+      // 手机任务停了，也只停一次。
+      expect(turns).toEqual({ ran: 0, stopped: moment === "asked" ? 0 : 1 });
+      expect((await store.get(user.id, task.id))?.status).toBe("cancelled");
+
+      // 绑定的：定时任务和他自己的对话照跑，已经开始的不断，新的开得了。只有熊宝账号的：都停，也开不了新的。
+      await checkRunningTurnsForTests();
+      expect(scheduled.aborted).toBe(!bound);
+      if (bound) expect((await guard()).aborted).toBe(false);
+      else await expect(guard()).rejects.toBeInstanceOf(BotPausedError);
+      const [routine] = await runAsTenant(user.id, async () =>
+        database.select().from(routines).where(eq(routines.id, routineId)),
+      );
+      expect(routine?.enabled).toBe(bound);
+      expect(await isAccessRevoked(database, user.id)).toBe(!bound);
+
+      // 重新登录以后通知又来：不再把他退出去。
+      if (bound) {
+        expect(cancelled).toEqual([user.id]);
+        await user.signIn(user.email);
+      }
+      expect(await service.check(id)).toBe("closed");
+      expect(await user.whoAmI()).toBe(bound ? user.id : undefined);
+      if (bound) expect(cancelled).toEqual([user.id]);
+      // 恢复以后，停用时在跑的那件也不会自己接着跑。
+      aigc.accounts.set(id, { userName: "小王", disabled: false });
+      expect(await service.check(id)).toBe("active");
+      await tasks.sweep();
+      await tasks.idle();
+      expect((await store.get(user.id, task.id))?.status).toBe("cancelled");
+      expect(await user.whoAmI()).toBe(bound ? user.id : undefined);
+    } finally {
+      stopped.resolve();
+      resetBotLifecycleForTests();
+    }
+  },
+  SLOW_MS,
+);
 
 test("断开之前打开的员工网页认得出来：没断开、重新登录后打开的都不算", async () => {
   const id = newAccount();

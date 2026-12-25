@@ -577,6 +577,31 @@ const finished = (account: Account, taskId: string, seconds = 60) =>
     ({ status }) => !["queued", "running"].includes(status),
   );
 
+/** 一件一到点就跑的定时任务，在他自己的群组里。 */
+async function schedule(open: Browser, ownerId: string) {
+  await open("/api/waker-groups", { name: "定时" });
+  const id = randomUUID();
+  sql(`SET app.tenant_id = 'platform';
+INSERT INTO routines (id, tenant_id, owner_user_id, agent_id, channel_id, instruction, cron, next_run_at)
+SELECT '${id}', '${ownerId}', '${ownerId}', 'avatar-${ownerId}', c.id, '慢慢写一段日报', '0 0 1 1 *', now()
+FROM channels c WHERE c.tenant_id = '${ownerId}' AND c.name = '定时';`);
+  return {
+    due: () =>
+      sql(`SET app.tenant_id = 'platform';
+UPDATE routines SET next_run_at = now() WHERE id = '${id}';`),
+    /** 还开着吗，和每次跑成了什么（没跑完的是 running）。 */
+    now: () =>
+      sql(`SET app.tenant_id = 'platform';
+SELECT enabled FROM routines WHERE id = '${id}';
+SELECT coalesce(status::text, 'running') FROM routine_runs WHERE routine_id = '${id}' ORDER BY started_at;`).split(
+        "\n",
+      ),
+  };
+}
+const taskStatus = (taskId: string) =>
+  sql(`SET app.tenant_id = 'platform';
+SELECT status FROM phone_tasks WHERE id = '${taskId}';`);
+
 // ---- 开始 -------------------------------------------------------------------------------------------
 
 /** 新程序自己带的迁移，按先后。 */
@@ -906,11 +931,39 @@ async function rehearse() {
     (text) => text.includes("RUN_STARTED"),
   );
   same("回答还没写完，页面在等", [writing.status, writing.ended], [200, false]);
+  // 另一个只有熊宝账号的人。两个人手上都有一件手机任务和一次定时任务跑到一半。
+  const solo = newAccount("solo");
+  const alone = await byAccount(solo);
+  const daily = [
+    await schedule(li.open, li.id),
+    await schedule(alone.open, alone.user ?? ""),
+  ];
+  const errands: string[] = [];
+  for (const each of [late, solo])
+    errands.push(
+      (await phone(each, "createTask", job("document", "慢慢写一份"))).taskId,
+    );
+  await until(
+    "两件手机任务和两次定时任务都跑到一半",
+    180,
+    async () => [
+      ...errands.map(taskStatus),
+      ...daily.map((each) => each.now().join(" ")),
+    ],
+    (states) => states.join() === "running,running,t running,t running",
+  );
+  say("ok - 两件手机任务和两次定时任务都跑到一半");
   late.disabled = true;
+  solo.disabled = true;
   same(
-    "通知的密钥不对，不理；对了就去回查",
-    [await notice(late, hex()), await notice(late)],
-    [401, "closed"],
+    "通知的密钥不对，不理；对了就去回查，几个一起来答的都一样",
+    [
+      await notice(late, hex()),
+      await Promise.all(
+        [late, solo, late, solo, late, solo].map((each) => notice(each)),
+      ),
+    ],
+    [401, Array(6).fill("closed")],
   );
   const shut = await byAccount(late);
   same(
@@ -954,6 +1007,43 @@ async function rehearse() {
     [false, true],
   );
   await tab?.stayedOut();
+  same("两件手机任务都取消了", errands.map(taskStatus), [
+    "cancelled",
+    "cancelled",
+  ]);
+  const [mine, theirs] = daily;
+  await until(
+    "绑定的老用户，跑到一半的定时任务照样做完",
+    120,
+    async () => mine?.now().join(" "),
+    (state) => state === "t succeeded",
+  );
+  say("ok - 绑定的老用户，跑到一半的定时任务照样做完");
+  const cut = await until(
+    "只有熊宝账号的人，跑到一半的定时任务停下",
+    120,
+    async () => theirs?.now() ?? [],
+    (state) => state.length === 2 && !state.includes("running"),
+  );
+  same(
+    "只有熊宝账号的人，跑到一半的定时任务没做完，也关掉了",
+    [cut[0], cut[1] === "succeeded"],
+    ["f", false],
+  );
+  for (const each of daily) each.due();
+  await until(
+    "又到点了，绑定的老用户的定时任务照常跑",
+    180,
+    async () => mine?.now().join(" "),
+    (state) => state === "t succeeded succeeded",
+  );
+  say("ok - 又到点了，绑定的老用户的定时任务照常跑");
+  same("停用的人的没有再跑", theirs?.now(), cut);
+  same(
+    "他重新登录以后通知又来，不再把他退出去",
+    [await notice(late), await who(li.open)],
+    ["closed", li.id],
+  );
   const renewed = newAccount("li 新");
   same("只是停用，不能改绑", await bringBack(li, renewed), [
     409,

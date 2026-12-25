@@ -147,14 +147,22 @@ export function createAccountService(deps: {
   /**
    * 绑在原有账户上的只关熊宝账号这条路：标记和退出登录一起提交，之后 {@link closed} 拦住正在开的会话，建任务
    * 和跑任务时也看这个标记。分不清哪次登录走的是熊宝账号，所以都退出，他可以用原来的方式再登录。
+   * 几个通知一起来时只有一个去关，别的等它提交完就算了：再关一遍会把刚重新登录的人又退出去。
    */
   async function closeBound(userId: string): Promise<void> {
-    await asPlatform(() =>
+    const cut = await asPlatform(() =>
       database.transaction(async (transaction) => {
-        await transaction
+        const open = await transaction
           .update(xiongbaoAccountLinks)
           .set({ disabled: true, checkedAt: now() })
-          .where(eq(xiongbaoAccountLinks.userId, userId));
+          .where(
+            and(
+              eq(xiongbaoAccountLinks.userId, userId),
+              eq(xiongbaoAccountLinks.disabled, false),
+            ),
+          )
+          .returning({ userId: xiongbaoAccountLinks.userId });
+        if (open.length === 0) return false;
         await transaction.delete(sessions).where(eq(sessions.userId, userId));
         // 桌面端登录用的一次性码也作废：它只认人，不看发它的那次登录还在不在。
         await transaction
@@ -170,8 +178,10 @@ export function createAccountService(deps: {
           .update(pushDevices)
           .set({ enabled: false })
           .where(eq(pushDevices.ownerUserId, userId));
+        return true;
       }),
     );
+    if (!cut) return;
     await deps.onDisabled?.(userId);
     await audit("auth.sessions_revoked", userId);
   }
