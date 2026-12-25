@@ -37,7 +37,7 @@ export const FOCUS_FAIL = "DESKTOP_FOCUS_FAIL";
 const NOT_SETTLED = "Window focus did not settle on the requested window";
 /** Windows opened at a time, and in all, to make agent-desktop run out of time. */
 const CROWD_STEP = 80;
-const CROWD_MAX = 480;
+const CROWD_MAX = 800;
 /** How often a check that needs agent-desktop to run out of time is tried again when it did not. */
 const TRIES = 6;
 

@@ -130,7 +130,7 @@ test("--reproduce opens windows until agent-desktop runs out of time, or fails",
   const failed = await checkFocus({ ...never, reproduce: true });
   expect(failed.passed).toBe(false);
   expect(last(failed.text)).toBe(FOCUS_FAIL);
-  expect(never.crowd()).toBe(480);
+  expect(never.crowd()).toBe(800);
 });
 
 test("the window's own word counts, not the device's", async () => {

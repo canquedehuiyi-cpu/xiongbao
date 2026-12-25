@@ -2,7 +2,7 @@
 # The local desktop acceptance on a CI machine: the installed device app, already paired to the stand-in
 # server (the pairing form is not part of it), and nobody at the mouse (`--auto`).
 #
-#   installed-app.ps1 -InstallDir DIR -Out DIR [-Items 1,2] [-Crowd 240]
+#   installed-app.ps1 -InstallDir DIR -Out DIR [-Items 1,2] [-Crowd 400]
 #
 # For a clean machine only: it refuses to start over an existing pairing, and removes its own.
 [CmdletBinding()]

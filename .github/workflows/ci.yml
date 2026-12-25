@@ -1722,7 +1722,7 @@ jobs:
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           bun scripts/desktop-acceptance/focus-check.ts --reproduce --engine (Join-Path $env:INSTALL_DIR 'agent-desktop.exe') --out "$out/focus-check"
           if ($LASTEXITCODE -ne 0) { throw "the focus check exited $LASTEXITCODE" }
-          ./scripts/desktop-acceptance/installed-app.ps1 -InstallDir $env:INSTALL_DIR -Out "$out/desktop-acceptance-busy" -Items 1 -Crowd 240
+          ./scripts/desktop-acceptance/installed-app.ps1 -InstallDir $env:INSTALL_DIR -Out "$out/desktop-acceptance-busy" -Items 1 -Crowd 400
       - id: uninstall
         name: Silent uninstall (/S) removes the app and the runner
         shell: pwsh

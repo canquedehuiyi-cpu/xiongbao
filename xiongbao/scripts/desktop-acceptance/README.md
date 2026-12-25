@@ -51,7 +51,7 @@ bun scripts/desktop-acceptance/focus-check.ts
 
 桌面助手切换后只给自己 0.75 秒确认，窗口多或电脑慢时来不及，会报 `Window focus did not settle on the requested window`，其实窗口已经在前台。脚本先让桌面助手单独切换，写下它怎么说、用了多久；再用这份代码切换，核对窗口真的在前台、只切换了一次；最后在切换后把窗口最小化、按停止键，核对设备端照旧说「不确定」，没有放宽。
 
-最后一行是 `DESKTOP_FOCUS_PASS` 就是全部通过。加 `--reproduce` 会多开最多 480 个小窗口，让快的电脑也遇到这种情况，遇不到就算没通过。桌面助手不在默认位置时，用 `--engine` 写明 `agent-desktop.exe` 在哪里。
+最后一行是 `DESKTOP_FOCUS_PASS` 就是全部通过。加 `--reproduce` 会多开最多 800 个小窗口，让快的电脑也遇到这种情况，遇不到就算没通过。桌面助手不在默认位置时，用 `--engine` 写明 `agent-desktop.exe` 在哪里。
 
 ## 看结果
 

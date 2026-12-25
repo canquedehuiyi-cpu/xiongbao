@@ -147,8 +147,8 @@ function options(argv: string[]) {
     },
   });
   const crowd = Number(values.crowd);
-  if (!Number.isInteger(crowd) || crowd < 0 || crowd > 500)
-    throw new Error("--crowd 要是 0 到 500 的整数。");
+  if (!Number.isInteger(crowd) || crowd < 0 || crowd > 800)
+    throw new Error("--crowd 要是 0 到 800 的整数。");
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65_535)
     throw new Error("--port 要是 1 到 65535 的整数。");
