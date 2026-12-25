@@ -85,3 +85,15 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 ## 保留与删除
 
 要求、结果、来源和那一轮的对话保留 `PHONE_TASK_RETENTION_DAYS` 天，到期清空，`deleteTask` 立刻清空。之后留一行不含内容的记录，只用来防止同一个 `requestId` 再开工和计算次数。
+
+## 账号注销或停用后马上生效
+
+AIGC 在账号注销、停用、重新启用后来说一声，这边立刻回查，不等巡查：
+
+    POST /api/xiongbao-account/service/recheck
+    x-xiongbao-service-key: 和 XIONGBAO_ACCOUNT_SERVICE_KEY 同一个值
+    {"userId": "熊宝账号 id"}
+
+答 `200 {"status": "closed" | "active" | "unknown"}`，`unknown` 是这边没有他。通知只是叫这边去问，停不停人只看 `user` 接口答的：`disabled: true` 就停，带不带 `deleted: true` 一样处理；`userName` 不能为空。重复通知没有坏处。401 是密钥不对，400 是没写对 `userId`，429 是一分钟超过 120 次，503 是回查不到，都可以稍后重试；通知丢了由巡查补上。
+
+停用时：退出登录，停掉手机任务、定时任务和正在答的对话。**只停用，不删内容**，AIGC 那边恢复了，下次登录还是原来的工作区。

@@ -44,6 +44,9 @@ export type LinkedAccount = {
   verified: boolean;
 };
 
+/** 这个账号在本站还进不进得来。unknown 是这边没有他。 */
+export type AccountStatus = "active" | "closed" | "unknown";
+
 export type AccountService = ReturnType<typeof createAccountService>;
 
 export function createAccountService(deps: {
@@ -338,6 +341,21 @@ export function createAccountService(deps: {
         if (unreachable >= SWEEP_AT_ONCE) break;
       }
       return { checked: due.length, unreachable };
+    },
+
+    /**
+     * AIGC 说这个账号变了（注销、停用、重新启用）：现在就去问一遍，按问到的办，不等巡查。通知本身不作数。
+     * 这边没有这个人就答 unknown，不为他建。问不到时抛 {@link AccountUnreachableError}，巡查会再来。
+     */
+    async check(accountId: string): Promise<AccountStatus> {
+      if (!(await linkOf(accountId))) return "unknown";
+      try {
+        await recheck(accountId);
+        return "active";
+      } catch (error) {
+        if (error instanceof AccountRefusedError) return "closed";
+        throw error;
+      }
     },
   };
 }

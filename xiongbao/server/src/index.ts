@@ -806,6 +806,10 @@ import { createAccountClient } from "./xiongbao-account/client";
 import { ACCOUNT_ROUTE, createAccountRoutes } from "./xiongbao-account/routes";
 import { createAccountService } from "./xiongbao-account/service";
 import { createAccountSessions } from "./xiongbao-account/session";
+import {
+  ACCOUNT_NOTICE_ROUTE,
+  createAccountNoticeRoutes,
+} from "./xiongbao-account/status-routes";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -5256,6 +5260,9 @@ await startupLifecycle.run(async (startup) => {
             : {}),
           onDisabled: async (userId) => {
             await phoneTaskRunner?.cancel(userId);
+            // 人整个停了，正在答的对话也停；没停人的（只关掉熊宝账号这条路）照跑。
+            if (await isAccessRevoked(database, userId))
+              await localThreadRunner.stopTenant(userId);
           },
         })
       : undefined;
@@ -7729,6 +7736,15 @@ await startupLifecycle.run(async (startup) => {
         accounts: accountService,
         store: phoneTaskStore,
         runner: phoneTaskRunner,
+      }),
+    );
+  // AIGC 在账号注销、停用或重新启用后来说一声：没有会话，凭两边共用的服务密钥。
+  if (config.xiongbaoAccount && accountService)
+    app.route(
+      ACCOUNT_NOTICE_ROUTE,
+      createAccountNoticeRoutes({
+        key: config.xiongbaoAccount.serviceKey,
+        service: accountService,
       }),
     );
 
