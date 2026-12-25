@@ -1,0 +1,90 @@
+# Temporary: the local acceptance against the released 0.2.28 installer. Removed before review.
+name: zz diag acceptance
+on:
+  push:
+    branches: [claude/project-thread-4je0c4]
+permissions:
+  contents: read
+concurrency:
+  group: zz-diag-acceptance
+  cancel-in-progress: true
+jobs:
+  released:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: xiongbao
+    env:
+      XIONGBAO_DESKTOP_ENGINE: agent-desktop
+      OUT: ${{ github.workspace }}/acceptance-out
+      DATA: com.xiongbao.device
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Install the released 0.2.28
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'released'
+          gh release download device-v0.2.28-rc.1 --repo $env:GITHUB_REPOSITORY --pattern '*setup.exe' --pattern SHA256SUMS --dir $dir
+          $setup = Join-Path $dir 'xiongbao-device_0.2.28_x64-setup.exe'
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not (Select-String -LiteralPath (Join-Path $dir 'SHA256SUMS') -SimpleMatch $hash -Quiet)) { throw 'hash mismatch' }
+          $run = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "installer $($run.ExitCode)" }
+          Get-ChildItem (Join-Path $env:LOCALAPPDATA '熊宝数字员工 设备端') | Format-Table Name, Length
+      - name: A pairing that must survive
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force $env:OUT | Out-Null
+          $data = Join-Path $env:APPDATA $env:DATA
+          New-Item -ItemType Directory -Force (Join-Path $data 'runner') | Out-Null
+          '{"server": "http://127.0.0.1:4790", "name": "prod"}' | Set-Content (Join-Path $data 'device.json') -Encoding utf8NoBOM
+          '{"deviceId": "prod-device", "token": "prod-pairing-token", "server": "http://127.0.0.1:4790"}' | Set-Content (Join-Path $data 'runner/runner-state.json') -Encoding utf8NoBOM
+          Start-Process bun -ArgumentList 'scripts/ci/zz-diag-prod.ts', "$env:OUT/prod.log" -WindowStyle Hidden
+          & scripts/ci/zz-diag-app.ps1 -Start
+          Start-Sleep 15
+          & scripts/ci/zz-diag-app.ps1 -Stop
+          Get-Content "$env:OUT/prod.log"
+          Get-ChildItem $data -Recurse -File | ForEach-Object { "$($_.FullName) $($_.Length)" }
+          Rename-Item $data "$($env:DATA).prod"
+      - name: Pair through the window and run the acceptance
+        run: |
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9223'
+          & scripts/ci/zz-diag-app.ps1 -Start
+          Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+          Start-Process bun -ArgumentList 'scripts/ci/zz-diag-pair.ts', 'http://127.0.0.1:4780' -NoNewWindow -RedirectStandardOutput "$env:OUT/pair.log" -RedirectStandardError "$env:OUT/pair.err"
+          bun scripts/desktop-acceptance/run.ts --auto --out "$env:OUT/run"
+          $code = $LASTEXITCODE
+          Get-Content "$env:OUT/pair.log", "$env:OUT/pair.err"
+          & scripts/ci/zz-diag-app.ps1 -Shot "$env:OUT/screen.png"
+          if ($code -ne 0) { Get-Content (Join-Path $env:LOCALAPPDATA 'com.xiongbao.device\logs\runner.log') -Tail 60 -Encoding utf8; throw "acceptance exited $code" }
+      - name: The first pairing is still there after renaming back
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & scripts/ci/zz-diag-app.ps1 -Stop
+          $data = Join-Path $env:APPDATA $env:DATA
+          Remove-Item $data -Recurse -Force
+          Rename-Item "$data.prod" $env:DATA
+          Add-Content "$env:OUT/prod.log" '--- renamed back'
+          & scripts/ci/zz-diag-app.ps1 -Start
+          Start-Sleep 15
+          & scripts/ci/zz-diag-app.ps1 -Stop
+          Get-Content "$env:OUT/prod.log"
+          $after = (Get-Content "$env:OUT/prod.log" -Raw) -split '--- renamed back'
+          if ($after[1] -notmatch 'connected with prod-pairing-token') { throw 'the first pairing was lost' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: zz-acceptance
+          path: ${{ github.workspace }}/acceptance-out
