@@ -17,6 +17,7 @@ import { desktopActionWordsOf } from "../../../shared/desktop-control";
 import { PERSON_INITIATOR } from "../audit";
 import { entryCardRefOf } from "../tasks/turn-cards";
 import { currentTenant } from "../tenant/context";
+import { type ActionBecame, actionBecame } from "./action-became";
 import {
   DESKTOP_SESSION_TOOL,
   desktopActionFloor,
@@ -285,8 +286,13 @@ export type ApprovalResumeDependencies = {
    * Whether the deployment still lets this Bot run for this person (Use Bots, the model allowlist).
    * Asked before anything else, so a refused action is never carried out, and final: the Bot cannot
    * answer the result either, so the request ends with the refusal saved and no continuation.
+   * Asked again once the action has run, so it is told what became of the action: whoever reads the
+   * refusal must not be sent to do a second time what was done.
    */
-  refusal?(action: ApprovalAction): Promise<string | null>;
+  refusal?(
+    action: ApprovalAction,
+    became: ActionBecame,
+  ): Promise<string | null>;
   /** Resolve the target again and recheck current policy/grants; never trust approval as authority. */
   validate(action: ApprovalAction): Promise<ApprovalAction>;
   execute(action: ApprovalAction): Promise<unknown>;
@@ -405,7 +411,10 @@ export function createApprovalService(
   ) {
     // A Bot the deployment no longer lets run is not continued, even with an answer saved earlier.
     const refused = dependencies.refusal
-      ? await dependencies.refusal(request.action)
+      ? await dependencies.refusal(
+          request.action,
+          actionBecame({ ...request, result }),
+        )
       : null;
     const continuation = request.action.continuation;
     if (!refused && continuation)
@@ -1401,19 +1410,24 @@ export function createApprovalService(
       let result = request.result;
       const refused =
         (!result || databaseSettled) && dependencies.refusal
-          ? await dependencies.refusal(request.action)
+          ? await dependencies.refusal(request.action, actionBecame(request))
           : null;
       if (refused && databaseSettled) {
         /*
          * Final: the Bot cannot answer, so nothing is continued. An answer already saved is kept;
          * otherwise only the process that saves the refusal ends the request. A run that was
-         * started is not described as not done.
+         * started is not described as not done, nor is what the person did themselves.
          */
         const answer =
           request.status === "consumed" ? APPROVAL_OUTCOME_UNKNOWN : refused;
         if (
           !result &&
-          !(await saveFresh({ content: answer, error: answer }, "final"))
+          !(await saveFresh(
+            request.decision === "handled"
+              ? { content: HANDLED_BY_PERSON }
+              : { content: answer, error: answer },
+            "final",
+          ))
         )
           return;
         await store.finish(ownerUserId, id);
@@ -1540,7 +1554,12 @@ export function createApprovalService(
       if (databaseSettled) {
         if (!result) throw new ApprovalRecoveryBlockedError();
         // Saved before it is published: a retry after a crash here re-sends this answer, never the action.
-        await publishDatabase(request, ownerUserId, result, dependencies);
+        await publishDatabase(
+          executionClaimed ? { ...request, status: "consumed" } : request,
+          ownerUserId,
+          result,
+          dependencies,
+        );
         return;
       }
       const published = fresh

@@ -29,7 +29,7 @@ import {
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
-import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { ACTION_CUT_REASONS } from "../xiongbao-account/sign-in";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
@@ -675,7 +675,7 @@ export function createApprovalResumeTick(deps: {
               // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
               // Bot's model off the allowlist, nothing is carried out and the refusal is final rather
               // than retried.
-              refusal: async (action) => {
+              refusal: async (action, became) => {
                 if (await isAccessRevoked(database, action.actorId)) {
                   await endWaiters(
                     action.continuation?.initiator,
@@ -687,12 +687,14 @@ export function createApprovalResumeTick(deps: {
                 /*
                  * Decided before the person's 熊宝 account was cut and not gone on with since: denied, done
                  * by them, or carried out and not yet told. No turn may start to say so, so whatever
-                 * waited on it is closed here and its conversation is told.
+                 * waited on it is closed here and its conversation is told, with what became of the
+                 * action: told only that the work was not finished, they would ask for all of it again.
                  */
                 if (await stoppedInQueue(action.actorId)) {
+                  const reason = ACTION_CUT_REASONS[became];
                   const { inGroup } = await endWaiters(
                     action.continuation?.initiator,
-                    QUEUED_CUT_REASON,
+                    reason,
                   );
                   // A line that cannot be said does not keep the decision open.
                   if (!inGroup)
@@ -702,7 +704,7 @@ export function createApprovalResumeTick(deps: {
                         agentId: action.botId,
                         threadId: action.threadId,
                         id: `approval-cut-${input.approvalId}`,
-                        text: QUEUED_CUT_REASON,
+                        text: reason,
                       })
                       .catch((error: unknown) =>
                         console.error(
@@ -713,7 +715,7 @@ export function createApprovalResumeTick(deps: {
                           }),
                         ),
                       );
-                  return QUEUED_CUT_REASON;
+                  return reason;
                 }
                 return headlessTurnRefusal({
                   ownerUserId: action.actorId,

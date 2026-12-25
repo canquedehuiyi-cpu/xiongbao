@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
 import { WAKE_UP_KIND } from "../src/agents/wake-up";
+import type { ActionBecame } from "../src/approvals/action-became";
 import { reopenStoppedApproval, takeBackUndone } from "../src/approvals/reopen";
 import {
   APPROVAL_ACCESS_REVOKED,
@@ -10,6 +11,10 @@ import {
   GROUP_WAITING_ENDED,
   WAITING_ACCESS_REVOKED,
 } from "../src/approvals/resume-sweep";
+import {
+  APPROVAL_OUTCOME_UNKNOWN,
+  HANDLED_BY_PERSON,
+} from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import {
   type ApprovalAction,
@@ -22,6 +27,7 @@ import { automationFiringInitiator } from "../src/automations/waker-executor";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  approvalRequests,
   groupTaskRuns,
   heartbeatRuns,
   registeredDevices,
@@ -46,6 +52,7 @@ import {
 } from "../src/tenant/sign-in-frame";
 import type { WorkQueue } from "../src/work/queue";
 import {
+  ACTION_CUT_REASONS,
   configureSignIn,
   QUEUED_CUT_REASON,
   stopQueuedTurns,
@@ -193,6 +200,10 @@ const closed: unknown[][] = [];
 const saidIn: { threadId: string; text: string }[] = [];
 let waitsInGroup = false;
 
+/** What an approved action does here, past the gate. */
+const book = async (): Promise<string> => "created";
+let act = book;
+
 const FIRING = randomUUID();
 
 /** A routine's run and a goal's run, both stopped on this approval. */
@@ -338,7 +349,7 @@ async function resumeLoopTakes(
       await approvals.gate(action);
       carriedOut.push(id);
       carriedOutWith.push(await currentSignIn(tenant));
-      return "created";
+      return act();
     },
     database: database_,
     reopen: (approval: { id: string; ownerUserId: string }) =>
@@ -527,6 +538,124 @@ test("denied, then the 熊宝 account is cut before the loop gets to it: no turn
     }
   } finally {
     waitsInGroup = false;
+    configureSignIn({});
+  }
+});
+
+/*
+ * Told that the work was not finished and to ask for it again, a person does it again: a mail that was
+ * sent is sent twice. So an action that ran is said to have run, and one nothing vouches for is looked at
+ * first.
+ */
+const cutWhileActing: Record<
+  string,
+  [became: ActionBecame, act: () => Promise<string>]
+> = {
+  "the app answered": ["done", book],
+  "the command ran": ["done", async () => '{"ok":true,"exitCode":0}'],
+  "the command failed": ["unsure", async () => '{"ok":true,"exitCode":1}'],
+  "it waits for a computer that is away": [
+    "unsure",
+    async () => '{"ok":true,"queued":true,"key":"k"}',
+  ],
+  "the app failed": [
+    "unsure",
+    async () => {
+      throw new Error("The connection was lost.");
+    },
+  ],
+};
+for (const [name, [became, acts]] of Object.entries(cutWhileActing))
+  test(`the 熊宝 account is cut while an approved action runs, and ${name}: the person is told it is ${became}`, async () => {
+    await seed();
+    await liftBan();
+    configureSignIn({ database });
+    try {
+      await setCut(false);
+      const id = await askFirst();
+      const runs = await runsWaitingOn(id);
+      await approve(id);
+      closed.length = 0;
+      saidIn.length = 0;
+      act = async () => {
+        await setCut(true);
+        return acts();
+      };
+
+      expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+      expect(carriedOut.filter((each) => each === id)).toHaveLength(1);
+      expect(continued).not.toContain(id);
+      const said = ACTION_CUT_REASONS[became];
+      const ended = { status: "skipped", error: said, waiting: null };
+      expect(await runs()).toMatchObject({ routine: ended, goal: ended });
+      expect(closed[0]).toEqual(["group", id, said]);
+      expect(saidIn.map(({ text }) => text)).toEqual([said]);
+      expect((await approvalOf(id)).status).toBe("completed");
+    } finally {
+      act = book;
+      configureSignIn({});
+    }
+  });
+
+test("the 熊宝 account is cut after the person did it themselves, or after the server died doing it: neither is said to be left undone", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    const died = async (id: string) => {
+      await approve(id);
+      const { action } = await approvalOf(id);
+      await runAsTenant(tenant, () =>
+        approvals.store.consume(tenant, id, action.actionDigest),
+      );
+    };
+    const byHand = (id: string) =>
+      runAsTenant(tenant, () =>
+        database
+          .update(approvalRequests)
+          .set({
+            status: "approved",
+            decision: "handled",
+            decidedAt: new Date(),
+          })
+          .where(eq(approvalRequests.id, id)),
+      );
+    const cases = [
+      ["done", byHand, { content: HANDLED_BY_PERSON }],
+      [
+        "unsure",
+        died,
+        { content: APPROVAL_OUTCOME_UNKNOWN, error: APPROVAL_OUTCOME_UNKNOWN },
+      ],
+    ] as const;
+    for (const [became, decided, result] of cases) {
+      await setCut(false);
+      const id = await askFirst();
+      await decided(id);
+      await runAsTenant(tenant, () =>
+        database
+          .insert(workItems)
+          .values({
+            kind: "approval.resume",
+            key: id,
+            tenantId: tenant,
+            payload: { ownerUserId: tenant, approvalId: id },
+          })
+          .onConflictDoNothing(),
+      );
+      await setCut(true);
+      saidIn.length = 0;
+
+      expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+      expect(carriedOut).not.toContain(id);
+      expect(saidIn.map(({ text }) => text)).toEqual([
+        ACTION_CUT_REASONS[became],
+      ]);
+      expect((await approvalOf(id)).result).toEqual(result);
+    }
+  } finally {
     configureSignIn({});
   }
 });
