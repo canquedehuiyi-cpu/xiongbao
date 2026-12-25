@@ -66,6 +66,14 @@ test("the installer looks after the runner under the name it ships and the one i
   expect(hooks).toMatch(
     /\/R"[\s\S]*RunAsUser "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"[^\n]*\n\s*Quit\n/,
   );
+  // A version up to 0.2.28 does not remember the refusal: opened again each time, it would start this
+  // installer again every few minutes. Once only, and forgotten when an install works.
+  expect(hooks).toMatch(
+    /\$\{If\} \$\{FileExists\} "\$INSTDIR\\xiongbao-runner\.exe"\n\s*ReadRegStr \$R3 [^\n]*"UpdateRefused"\n\s*WriteRegStr [^\n]*"UpdateRefused" "1"\n\s*\$\{EndIf\}\n\s*\$\{If\} \$R3 == ""\n/,
+  );
+  expect(hooks).toMatch(
+    /!macro NSIS_HOOK_POSTINSTALL\n[\s\S]*?DeleteRegValue HKCU "\$\{MANUPRODUCTKEY\}" "UpdateRefused"\n!macroend/,
+  );
 });
 
 test("NSIS sidebar and header assets are valid uncompressed 24-bit BMPs with exact dimensions", () => {

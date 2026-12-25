@@ -59,13 +59,24 @@
     ; for it. Tauri's template opens the app only after an install that worked: here the version that is
     ; still installed is opened again, and no window waits for a click. The app sees at its start that the
     ; update did not take (update.rs, Attempt).
+    ;
+    ; A version up to 0.2.28 has no such memory: opened again, it would download and start this installer
+    ; again after 90 seconds, for as long as the file is held. It is opened again once. The next time this
+    ; stays, with the message below, until somebody restarts the computer.
     ${If} $PassiveMode = 1
     ${OrIf} ${Silent}
       ${GetOptions} $CMDLINE "/R" $R0
       ${IfNot} ${Errors}
-        ${GetOptions} $CMDLINE "/ARGS" $R0
-        nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
-        Quit
+        StrCpy $R3 ""
+        ${If} ${FileExists} "$INSTDIR\xiongbao-runner.exe"
+          ReadRegStr $R3 HKCU "${MANUPRODUCTKEY}" "UpdateRefused"
+          WriteRegStr HKCU "${MANUPRODUCTKEY}" "UpdateRefused" "1"
+        ${EndIf}
+        ${If} $R3 == ""
+          ${GetOptions} $CMDLINE "/ARGS" $R0
+          nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+          Quit
+        ${EndIf}
       ${EndIf}
     ${EndIf}
     Abort "设备端的程序文件还被占用，没有替换任何文件。请重启电脑后再安装。"
@@ -75,6 +86,7 @@
 ; The runner under its old name, left by a version up to 0.2.28 that this one replaced. Nothing starts it.
 !macro NSIS_HOOK_POSTINSTALL
   Delete "$INSTDIR\xiongbao-runner.exe"
+  DeleteRegValue HKCU "${MANUPRODUCTKEY}" "UpdateRefused"
 !macroend
 
 ; An older installer that asks first removes this version with this uninstaller. What it left behind would

@@ -15,7 +15,8 @@
 #   - the newer version uninstalled first, as the older installer does for a person unless they choose not to.
 # While another program holds the runner, the newer installer and its uninstaller have to refuse, with every
 # file as it was (installer/hooks.nsh). Run as the app's own update runs it, the newer installer has to open
-# the app again by itself: the new version after it worked, and the old one after it refused.
+# the app again by itself: the new version after it worked, and the old one after it refused. An old version
+# up to 0.2.28 is opened again once: refused a second time, the installer stays with its message instead.
 # -SelfUpdate (by hand, not in CI: it depends on GitHub's release list): the installed older version is left
 # running until its own updater has replaced it with the newest published release, before and after going back.
 #
@@ -211,6 +212,33 @@ function Install-AsUpdate([string]$Setup, [string]$From, [string]$What, [string]
     Say "PASS ${What}：安装包退出码 $($run.ExitCode)，它自己重新打开了 $to，已连上，原来的设置都在"
 }
 
+# The installer's note, in its own registry key, that an update over a version up to 0.2.28 was refused.
+function Test-RefusalNoted {
+    [bool](Get-Item -Path "HKCU:\Software\*\$product" -ErrorAction SilentlyContinue | Where-Object { $_.GetValueNames() -contains 'UpdateRefused' })
+}
+
+# The same once more over a version up to 0.2.28, which does not remember that it was refused: opened again, it
+# would start this installer again every few minutes. So the installer stays, with nothing opened and nothing
+# changed. Nobody is here to close it: this ends it, and opens the app as the person would.
+function Assert-UpdateStays([string]$Setup, [string]$From, [string]$What, [string]$Hold) {
+    $before = Get-Kept
+    $file = [IO.File]::Open($Hold, 'Open', 'Read', 'Read')
+    try {
+        $run = Start-Process -FilePath $Setup -ArgumentList '/P', '/UPDATE', '/R', '/ARGS', '--autostart' -PassThru
+        $null = $run.Handle
+        if (-not (Wait-Until 30 { if (-not (Get-Process -Name 'xiongbao-device' -ErrorAction SilentlyContinue)) { 'ended' } })) { throw "${What}: the installer did not end the app." }
+        # It waits 15 seconds for the file and would open the app right after.
+        $opened = Wait-Until 45 { Get-Process -Name 'xiongbao-device' -ErrorAction SilentlyContinue }
+        if ($opened) { throw "${What}: the installer opened $From again, which would go on for as long as the file is held." }
+        if ($run.HasExited) { throw "${What}: the installer ended ($($run.ExitCode)) with the app closed and no message left." }
+        $run | Stop-Process -Force
+        $run.WaitForExit()
+    } finally { $file.Dispose() }
+    Assert-Installed $From
+    Start-App $From $What $before
+    Say "PASS ${What}：安装包留在提示上，没有再打开 $From，什么都没换；手动打开后照常连上"
+}
+
 function Wait-SelfUpdate([string]$From, [string]$What) {
     $before = Get-Kept
     $since = Get-Now
@@ -261,7 +289,13 @@ try {
         Install-Over $Older '自动更新之后再装回旧版'
     }
     Install-AsUpdate $Newer $old '自动更新，旧版的 runner 一直被占用' -Hold (Get-Runner $old)
+    if ((Get-Runner $old) -cne (Get-Runner $new)) {
+        if (-not (Test-RefusalNoted)) { throw "The installer of $new did not note that it was refused." }
+        Assert-UpdateStays $Newer $old '自动更新，第二次还是被占用' (Get-Runner $old)
+    }
     Install-AsUpdate $Newer $old '自动更新'
+    # Forgotten once it worked, or a later refusal would leave the app closed at once.
+    if (Test-RefusalNoted) { throw "$new left the note of a refused update behind." }
     Install-Over $Older '自动更新之后回退'
     Assert-Refused $Newer '/S' (Get-Runner $old) $old '升级'
     Install-Over $Newer '升级（新安装包直接装在旧版上）'

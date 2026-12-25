@@ -1231,6 +1231,8 @@ fn install_update(app: &AppHandle) {
         // macOS and Linux: the new version is in place; start it.
         Ok(()) => app.restart(),
         Err(error) => {
+            // The installer never started: the next start has no refusal to report.
+            let _ = std::fs::remove_file(&device.paths.update_attempt);
             *updates.ready.lock().unwrap() = Some((found, bytes));
             *updates.install_failed.lock().unwrap() = Some(Instant::now());
             set_update_status(
@@ -1440,7 +1442,7 @@ fn main() {
                     _ if !updates_on => update::Status::Off,
                     Some((version, _)) => update::Status::Failed {
                         message: format!(
-                            "新版本 {version} 没有装上，设备端的文件当时被别的程序占用；现在用的还是原来的版本，稍后会再试"
+                            "新版本 {version} 没有装上，可能是设备端的文件当时被别的程序占用；现在用的还是原来的版本，稍后会再试"
                         ),
                     },
                     None => update::Status::Idle,
