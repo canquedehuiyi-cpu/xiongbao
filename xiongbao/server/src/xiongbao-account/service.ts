@@ -35,6 +35,8 @@ import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
 export const RECHECK_MS = 3 * 60_000;
 /** 没有登录着的人也要查（他可能有定时任务在跑），间隔长一些。 */
 const IDLE_RECHECK_MS = 60 * 60_000;
+/** 已经停用的每天也查一次：恢复和到期的通知丢了，靠它补上。 */
+const DISABLED_RECHECK_MS = 24 * 60 * 60_000;
 const SWEEP_BATCH = 200;
 const SWEEP_AT_ONCE = 10;
 const FREE = "free";
@@ -289,6 +291,8 @@ export function createAccountService(deps: {
       userName: account.userName,
       checkedAt: now(),
     });
+    // 核对和停用撞在一起时，可能标记是好的、人却还停着。账号既然正常，因它而停的都解开。
+    await restoreTenant(database, userId, ACCOUNT_REVOKER);
     // 管理员在本站停用的人，账号正常也不放行。
     if (await isAccessRevoked(database, userId))
       throw new AccountRefusedError("disabled");
@@ -345,7 +349,7 @@ export function createAccountService(deps: {
       }
     },
 
-    /** 巡查一批该重查的人：登录着的每几分钟，没登录的每小时。 */
+    /** 巡查一批该重查的人：登录着的每几分钟，没登录的每小时，已停用的每天。 */
     async sweep(): Promise<{ checked: number; unreachable: number }> {
       await lapsePlans();
       const at = now().getTime();
@@ -354,25 +358,37 @@ export function createAccountService(deps: {
           .select({ accountId: xiongbaoAccountLinks.accountId })
           .from(xiongbaoAccountLinks)
           .where(
-            and(
-              eq(xiongbaoAccountLinks.disabled, false),
-              or(
+            or(
+              and(
+                eq(xiongbaoAccountLinks.disabled, true),
                 lt(
                   xiongbaoAccountLinks.checkedAt,
-                  new Date(at - IDLE_RECHECK_MS),
+                  new Date(at - DISABLED_RECHECK_MS),
                 ),
-                and(
-                  lt(xiongbaoAccountLinks.checkedAt, new Date(at - RECHECK_MS)),
-                  exists(
-                    database
-                      .select({ id: sessions.id })
-                      .from(sessions)
-                      .where(
-                        and(
-                          eq(sessions.userId, xiongbaoAccountLinks.userId),
-                          gt(sessions.expiresAt, new Date(at)),
+              ),
+              and(
+                eq(xiongbaoAccountLinks.disabled, false),
+                or(
+                  lt(
+                    xiongbaoAccountLinks.checkedAt,
+                    new Date(at - IDLE_RECHECK_MS),
+                  ),
+                  and(
+                    lt(
+                      xiongbaoAccountLinks.checkedAt,
+                      new Date(at - RECHECK_MS),
+                    ),
+                    exists(
+                      database
+                        .select({ id: sessions.id })
+                        .from(sessions)
+                        .where(
+                          and(
+                            eq(sessions.userId, xiongbaoAccountLinks.userId),
+                            gt(sessions.expiresAt, new Date(at)),
+                          ),
                         ),
-                      ),
+                    ),
                   ),
                 ),
               ),

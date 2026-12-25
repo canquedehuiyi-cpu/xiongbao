@@ -2,7 +2,13 @@ import { z } from "zod";
 
 /** 向熊宝 AIGC 问账号的客户端。接口说明在 AIGC 仓库的 `docs/xiongbaoServiceApi.md`。 */
 
-export type AccountUser = { id: string; userName: string; disabled: boolean };
+export type AccountUser = {
+  id: string;
+  userName: string;
+  disabled: boolean;
+  /** 注销后过了可恢复的期限，再也不会回来。没过期限的注销和停用一样，只有 `disabled`。 */
+  expired?: boolean;
+};
 export type Entitlement = { plan: string; expiresAt: Date | null };
 
 /** 账号服务说了「不行」：票据无效、账号停用、没有这个人。 */
@@ -32,6 +38,7 @@ const accountUser = z.object({
   id: z.string().toLowerCase().regex(ACCOUNT_ID),
   userName: z.string().trim().min(1).max(200),
   disabled: z.boolean(),
+  expired: z.boolean().optional(),
 });
 const entitlement = z.object({
   plan: z.string().trim().min(1).max(64),
