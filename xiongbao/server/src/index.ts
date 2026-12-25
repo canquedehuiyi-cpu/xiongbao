@@ -5277,7 +5277,10 @@ await startupLifecycle.run(async (startup) => {
       owner: workOwner("phone-tasks"),
       runTurn: phoneTaskTurnRunner,
       config: config.phoneTasks,
-      isRevoked: (ownerId) => isAccessRevoked(database, ownerId),
+      isRevoked: async (ownerId) =>
+        accountService
+          ? accountService.closed(ownerId)
+          : isAccessRevoked(database, ownerId),
       webTools: async (ownerId, agentId) => {
         const disabled = await approvalService.disabledTools(ownerId, agentId);
         return webTools({

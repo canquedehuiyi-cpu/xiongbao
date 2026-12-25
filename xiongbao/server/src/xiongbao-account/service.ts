@@ -2,14 +2,12 @@ import { and, desc, eq, exists, gt, lt, lte, or } from "drizzle-orm";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
-  revokedAccess,
   sessions,
   subscriptions,
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
 import {
-  ACCOUNT_RELEASED,
   ACCOUNT_REVOKER,
   restoreTenant,
   suspendTenant,
@@ -112,18 +110,50 @@ export function createAccountService(deps: {
 
   /** 先停人、再记下已停：中途断了，下次巡查会再来一遍。 */
   async function disable({ userId, bound }: Link): Promise<void> {
-    // 分不清哪次登录走的是熊宝账号，所以都退出；绑定的人可以用原来的方式再登录。
-    if (bound)
-      await asPlatform(() =>
-        database.delete(sessions).where(eq(sessions.userId, userId)),
-      );
-    else await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
+    if (bound) return closeBound(userId);
+    await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
     await deps.onDisabled?.(userId);
-    await audit(
-      bound ? "auth.sessions_revoked" : "platform.tenant_suspended",
-      userId,
-    );
+    await audit("platform.tenant_suspended", userId);
     await mark(userId, { disabled: true, checkedAt: now() });
+  }
+
+  /**
+   * 绑在原有账户上的只关熊宝账号这条路：标记和退出登录一起提交，之后 {@link closed} 拦住正在开的会话，建任务
+   * 和跑任务时也看这个标记。分不清哪次登录走的是熊宝账号，所以都退出，他可以用原来的方式再登录。
+   */
+  async function closeBound(userId: string): Promise<void> {
+    await asPlatform(() =>
+      database.transaction(async (transaction) => {
+        await transaction
+          .update(xiongbaoAccountLinks)
+          .set({ disabled: true, checkedAt: now() })
+          .where(eq(xiongbaoAccountLinks.userId, userId));
+        await transaction.delete(sessions).where(eq(sessions.userId, userId));
+      }),
+    );
+    await deps.onDisabled?.(userId);
+    await audit("auth.sessions_revoked", userId);
+  }
+
+  /** 熊宝账号这条路现在通不通：对应没了、账号停用、人被停用都算关。等得到正在提交的那笔改动。 */
+  async function closed(userId: string): Promise<boolean> {
+    const [link] = await runAsTenant(userId, async () =>
+      database
+        .select({ disabled: xiongbaoAccountLinks.disabled })
+        .from(xiongbaoAccountLinks)
+        .where(eq(xiongbaoAccountLinks.userId, userId))
+        .for("share"),
+    );
+    return (
+      link?.disabled !== false || (await isAccessRevoked(database, userId))
+    );
+  }
+
+  /** 公司后来要求只走单点登录：先前绑上的这条路，网页和手机都关。 */
+  async function assertAllowed({ bound }: Link): Promise<void> {
+    const { ssoRequired } = deps;
+    if (bound && ssoRequired && (await asPlatform(ssoRequired)))
+      throw new AccountRefusedError("disabled");
   }
 
   async function linkFor(account: AccountUser): Promise<Link> {
@@ -152,29 +182,16 @@ export function createAccountService(deps: {
     }
     const id = userId;
     await runAsTenant(id, () =>
-      database.transaction(async (transaction) => {
-        const [linked] = await transaction
-          .insert(xiongbaoAccountLinks)
-          .values({
-            tenantId: id,
-            userId: id,
-            accountId: account.id,
-            userName: account.userName,
-            checkedAt: now(),
-          })
-          .onConflictDoNothing()
-          .returning({ userId: xiongbaoAccountLinks.userId });
-        // 以前让出过账号（`link.ts`），现在又对应回来。和上面一起提交，免得解除了之后那次让出。
-        if (linked)
-          await transaction
-            .delete(revokedAccess)
-            .where(
-              and(
-                eq(revokedAccess.email, email),
-                eq(revokedAccess.revokedBy, ACCOUNT_RELEASED),
-              ),
-            );
-      }),
+      database
+        .insert(xiongbaoAccountLinks)
+        .values({
+          tenantId: id,
+          userId: id,
+          accountId: account.id,
+          userName: account.userName,
+          checkedAt: now(),
+        })
+        .onConflictDoNothing(),
     );
     // 正好同时被绑到原有账户上的话，以那条为准。
     const link = await linkOf(account.id);
@@ -295,20 +312,18 @@ export function createAccountService(deps: {
   return {
     /** 用一次性票据换本站用户 id。 */
     async enter(ticket: string): Promise<string> {
-      const { userId, bound } = await settle(await client.exchange(ticket));
-      // 公司后来要求只走单点登录：先前绑上的这条路也一起关。
-      const { ssoRequired } = deps;
-      if (bound && ssoRequired && (await asPlatform(ssoRequired)))
-        throw new AccountRefusedError("disabled");
-      return userId;
+      const link = await settle(await client.exchange(ticket));
+      await assertAllowed(link);
+      return link.userId;
     },
 
-    /** 开好会话再问一次：同一刻账号被绑走、或被停用的，这个会话不能交给浏览器。 */
-    closed: (userId: string) => isAccessRevoked(database, userId),
+    /** 开好会话、跑任务之前再问一次：同一刻被绑走或停用的不算数。 */
+    closed,
 
     /** 手机服务端替这个账号来：答他在本站是谁，第一次来就建好。 */
     async resolve(accountId: string): Promise<LinkedAccount> {
       const link = await linkOf(accountId);
+      if (link) await assertAllowed(link);
       const fresh =
         link !== undefined &&
         link.checkedAt.getTime() > now().getTime() - RECHECK_MS;

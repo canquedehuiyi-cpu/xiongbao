@@ -9,6 +9,7 @@ import {
   createRequireUser,
   createRoleRepository,
 } from "../src/auth/guards";
+import { setRole } from "../src/auth/roles";
 import type { DeploymentConfig } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
@@ -54,6 +55,8 @@ const SERVICE_KEY = "s".repeat(40);
 const APP = "https://work.example";
 const PASSWORD = "a-passphrase-long-enough";
 const MINUTE = 60_000;
+/** 要来回很多轮的几个，机器慢时五秒不够。 */
+const SLOW_MS = 30_000;
 
 const aigc = {
   down: false,
@@ -129,6 +132,7 @@ const service = createAccountService({
   ssoRequired: async () => ssoRequired,
   onDisabled: async (userId) => {
     cancelled.push(userId);
+    await store.cancel(userId);
   },
   now,
 });
@@ -614,48 +618,63 @@ test("先用熊宝账号登录过、还没用的空工作区让出账号，人�
   expect(await back.whoAmI()).toBe(emptyId);
 });
 
-test("新工作区里已经有东西就不绑，那边照常能用", async () => {
-  const uses: ((userId: string) => Promise<unknown>)[] = [
-    (userId) => phoneTask(userId),
-    (userId) =>
-      asPlatform(() =>
-        database
-          .insert(userInstructions)
-          .values({ userId, instructions: "叫我老王" }),
-      ),
-    (userId) =>
-      runAsTenant(userId, () =>
-        database.execute(
-          sql`update agent_profiles set configured_at = now() where owner_user_id = ${userId}`,
+test(
+  "新工作区里已经有东西就不绑，那边照常能用",
+  async () => {
+    const uses: ((userId: string) => Promise<unknown>)[] = [
+      (userId) => phoneTask(userId),
+      (userId) =>
+        asPlatform(() =>
+          database
+            .insert(userInstructions)
+            .values({ userId, instructions: "叫我老王" }),
         ),
-      ),
-    // 给这个人另外设了登录方式。
-    (userId) =>
-      asPlatform(() =>
-        database.insert(accounts).values({
-          id: randomUUID(),
-          accountId: userId,
-          providerId: "google",
-          userId,
-        }),
-      ),
-  ];
-  for (const use of uses) {
-    const id = newAccount();
-    const other = browser();
-    await other.enter(ticketFor(id));
-    const otherId = (await other.whoAmI()) ?? "";
-    await use(otherId);
-    const user = await ready(id);
-    expect(await user.confirm()).toMatchObject({
-      status: 409,
-      code: "account_in_use",
-    });
-    expect((await user.status()).account).toBeNull();
-    expect(await holderOf(id)).toBe(otherId);
-    expect(await other.whoAmI()).toBe(otherId);
-  }
-});
+      // 只改过小管家的设定。
+      (userId) =>
+        runAsTenant(userId, () =>
+          database
+            .update(agents)
+            .set({ name: "老王的分身", updatedAt: new Date() })
+            .where(eq(agents.id, `avatar-${userId}`)),
+        ),
+      // 管理员给过权限，或换过套餐。
+      (userId) => asPlatform(() => setRole(database, userId, "admin")),
+      (userId) =>
+        asPlatform(() =>
+          database
+            .update(subscriptions)
+            .set({ planId: "pro" })
+            .where(eq(subscriptions.tenantId, userId)),
+        ),
+      // 给这个人另外设了登录方式。
+      (userId) =>
+        asPlatform(() =>
+          database.insert(accounts).values({
+            id: randomUUID(),
+            accountId: userId,
+            providerId: "google",
+            userId,
+          }),
+        ),
+    ];
+    for (const use of uses) {
+      const id = newAccount();
+      const other = browser();
+      await other.enter(ticketFor(id));
+      const otherId = (await other.whoAmI()) ?? "";
+      await use(otherId);
+      const user = await ready(id);
+      expect(await user.confirm()).toMatchObject({
+        status: 409,
+        code: "account_in_use",
+      });
+      expect((await user.status()).account).toBeNull();
+      expect(await holderOf(id)).toBe(otherId);
+      expect(await other.whoAmI()).toBe(otherId);
+    }
+  },
+  SLOW_MS,
+);
 
 test("管理员停用的新工作区不会借绑定绕过去", async () => {
   const id = newAccount();
@@ -685,62 +704,70 @@ test("重复点、几个请求一起确认，只绑一次，答的都一样", as
   expect(await linkedEvents(user.id)).toHaveLength(1);
 });
 
-test("两个人同时绑同一个账号，只有一个成", async () => {
-  for (let round = 0; round < 6; round += 1) {
-    const id = newAccount();
-    // 一半的回合里账号还占着一个空工作区。
-    if (round % 2 === 0) await browser().enter(ticketFor(id));
-    const rivals = await Promise.all([ready(id), ready(id), ready(id)]);
-    const answers = await Promise.all(rivals.map((each) => each.confirm()));
-    const won = answers.findIndex((each) => each.status === 200);
-    expect(answers.filter((each) => each.status === 200)).toHaveLength(1);
-    expect(
-      answers.filter((each) => each.code === "account_taken"),
-    ).toHaveLength(2);
-    expect(await holderOf(id)).toBe(rivals[won]?.id ?? "");
-  }
-});
+test(
+  "两个人同时绑同一个账号，只有一个成",
+  async () => {
+    for (let round = 0; round < 6; round += 1) {
+      const id = newAccount();
+      // 一半的回合里账号还占着一个空工作区。
+      if (round % 2 === 0) await browser().enter(ticketFor(id));
+      const rivals = await Promise.all([ready(id), ready(id), ready(id)]);
+      const answers = await Promise.all(rivals.map((each) => each.confirm()));
+      const won = answers.findIndex((each) => each.status === 200);
+      expect(answers.filter((each) => each.status === 200)).toHaveLength(1);
+      expect(
+        answers.filter((each) => each.code === "account_taken"),
+      ).toHaveLength(2);
+      expect(await holderOf(id)).toBe(rivals[won]?.id ?? "");
+    }
+  },
+  SLOW_MS,
+);
 
-test("绑定、第一次登录和手机派任务撞在一起：账号只归一个人，任务不会丢在没人进得去的地方", async () => {
-  const seen = new Set<string>();
-  for (let round = 0; round < 12; round += 1) {
-    const id = newAccount();
-    const user = await ready(id);
-    const visitor = browser();
-    const fromPhone = async () => {
-      const { userId } = await service.resolve(id);
-      return phoneTask(userId);
-    };
-    const [bound, , task] = await Promise.allSettled([
-      Bun.sleep(round % 4).then(() => user.confirm()),
-      visitor.enter(ticketFor(id)),
-      Bun.sleep(round % 3).then(fromPhone),
-    ]);
-    if (bound.status !== "fulfilled") throw bound.reason;
-    const holder = await holderOf(id);
-    const { status, code } = bound.value;
-    seen.add(code ?? "ok");
-    if (status === 200) expect(holder).toBe(user.id);
-    else expect(code).toBe("account_in_use");
-    // 派成了的任务一定在账号现在对应的人那里。
-    const auto = await autoUserOf(id);
-    const tasks = await asPlatform(async () =>
-      database
-        .select({ owner: phoneTasks.ownerUserId })
-        .from(phoneTasks)
-        .where(inArray(phoneTasks.ownerUserId, [user.id, auto ?? "none"])),
-    );
-    for (const { owner } of tasks) expect(owner).toBe(holder ?? "");
-    if (task.status === "fulfilled") expect(tasks).toHaveLength(1);
-    // 同时在登录的那个浏览器，要么进了账号现在对应的人，要么没进去，不会落在让出来的空工作区里。
-    expect([holder, undefined]).toContain(await visitor.whoAmI());
-    // 不管谁先谁后，再来一次都进同一个地方。
-    const later = browser();
-    await later.enter(ticketFor(id));
-    expect(await later.whoAmI()).toBe(holder ?? "");
-  }
-  expect(seen.has("ok")).toBe(true);
-});
+test(
+  "绑定、第一次登录和手机派任务撞在一起：账号只归一个人，任务不会丢在没人进得去的地方",
+  async () => {
+    const seen = new Set<string>();
+    for (let round = 0; round < 12; round += 1) {
+      const id = newAccount();
+      const user = await ready(id);
+      const visitor = browser();
+      const fromPhone = async () => {
+        const { userId } = await service.resolve(id);
+        return phoneTask(userId);
+      };
+      const [bound, , task] = await Promise.allSettled([
+        Bun.sleep(round % 4).then(() => user.confirm()),
+        visitor.enter(ticketFor(id)),
+        Bun.sleep(round % 3).then(fromPhone),
+      ]);
+      if (bound.status !== "fulfilled") throw bound.reason;
+      const holder = await holderOf(id);
+      const { status, code } = bound.value;
+      seen.add(code ?? "ok");
+      if (status === 200) expect(holder).toBe(user.id);
+      else expect(code).toBe("account_in_use");
+      // 派成了的任务一定在账号现在对应的人那里。
+      const auto = await autoUserOf(id);
+      const tasks = await asPlatform(async () =>
+        database
+          .select({ owner: phoneTasks.ownerUserId })
+          .from(phoneTasks)
+          .where(inArray(phoneTasks.ownerUserId, [user.id, auto ?? "none"])),
+      );
+      for (const { owner } of tasks) expect(owner).toBe(holder ?? "");
+      if (task.status === "fulfilled") expect(tasks).toHaveLength(1);
+      // 同时在登录的那个浏览器，要么进了账号现在对应的人，要么没进去，不会落在让出来的空工作区里。
+      expect([holder, undefined]).toContain(await visitor.whoAmI());
+      // 不管谁先谁后，再来一次都进同一个地方。
+      const later = browser();
+      await later.enter(ticketFor(id));
+      expect(await later.whoAmI()).toBe(holder ?? "");
+    }
+    expect(seen.has("ok")).toBe(true);
+  },
+  SLOW_MS,
+);
 
 test("绑定后熊宝账号停用：退出登录、停任务，但原来的登录照常；恢复后两边都能进", async () => {
   const id = newAccount();
@@ -786,4 +813,61 @@ test("公司要求单点登录时不能绑，先前绑的那条路也关上", as
     `${APP}/sign?account=disabled`,
   );
   expect(await visitor.whoAmI()).toBeUndefined();
+  // 手机那条路也一样。
+  await expect(service.resolve(bound)).rejects.toThrow("disabled");
+});
+
+test(
+  "停用正好撞上登录和手机派任务：停用之后没有留下会话和没做完的任务",
+  async () => {
+    for (let round = 0; round < 12; round += 1) {
+      const id = newAccount();
+      const user = await ready(id);
+      await user.confirm();
+      const account = aigc.accounts.get(id);
+      if (!account) throw new Error("no account");
+      const visitor = browser();
+      const ticket = ticketFor(id);
+      clock = 0;
+      const entering = visitor.enter(ticket);
+      const sending = Bun.sleep(round % 4).then(() => phoneTask(user.id));
+      await Bun.sleep(round % 6);
+      account.disabled = true;
+      clock = 4 * MINUTE;
+      await Promise.allSettled([entering, sending, service.sweep()]);
+      // 登录要是抢在后面记成了「刚核对过、没停用」，下一次巡查会改回来；巡查只看还没停用的。
+      clock = 8 * MINUTE;
+      await service.sweep();
+      expect(await service.closed(user.id)).toBe(true);
+      expect(await visitor.whoAmI()).toBeUndefined();
+      expect(await user.whoAmI()).toBeUndefined();
+      const tasks = await runAsTenant(user.id, async () =>
+        database
+          .select({ status: phoneTasks.status })
+          .from(phoneTasks)
+          .where(eq(phoneTasks.ownerUserId, user.id)),
+      );
+      for (const { status } of tasks) expect(status).toBe("cancelled");
+      await expect(phoneTask(user.id)).rejects.toThrow("account_unavailable");
+    }
+  },
+  SLOW_MS,
+);
+
+test("停用过又恢复的空工作区也能让出账号，以后还回得去", async () => {
+  const id = newAccount();
+  await browser().enter(ticketFor(id));
+  const emptyId = (await holderOf(id)) ?? "";
+  const account = aigc.accounts.get(id);
+  if (!account) throw new Error("no account");
+  account.disabled = true;
+  clock = 4 * MINUTE;
+  await service.sweep();
+  account.disabled = false;
+  const user = await ready(id);
+  expect((await user.confirm()).status).toBe(200);
+  await asPlatform(() => database.delete(users).where(eq(users.id, user.id)));
+  const back = browser();
+  expect(await back.enter(ticketFor(id))).toBe(`${APP}/`);
+  expect(await back.whoAmI()).toBe(emptyId);
 });

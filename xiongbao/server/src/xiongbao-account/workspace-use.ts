@@ -1,22 +1,28 @@
 import { sql } from "drizzle-orm";
 import type { Database } from "../db/client";
-import { avatarAgentId } from "../tenant/provisioning";
+import { avatarAgentId, STAFFING_DEFAULT_BY } from "../tenant/provisioning";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 /**
- * 开通、登录和随手翻看时程序自己写的表，有行也不算用过。其余的表一律算：漏列一张只会多拒绝一次绑定，
- * 不会丢下谁的内容。小管家那两张表另外看，见 {@link workspaceUsed}。
+ * 开通、登录和随手翻看时程序自己写的表，不能一有行就算用过。其余的表一律算：漏列一张只会多拒绝一次绑定，
+ * 不会丢下谁的内容。
  */
-const AUTOMATIC = [
-  "audit_events",
-  "plugin_grants",
-  "sessions",
-  "subscriptions",
-  "user_roles",
-  "xiongbao_account_links",
-];
-const AVATAR = ["agents", "agent_profiles"];
+const AUTOMATIC = ["audit_events", "sessions", "xiongbao_account_links"];
+
+/** 程序写了、人又能改的表：和开通时写的不一样才算。开通时 `created_at` 和 `updated_at` 是同一刻。 */
+const changedSinceProvisioned = (userId: string) => {
+  const avatar = avatarAgentId(userId);
+  return {
+    agents: sql`tenant_id = ${userId} and (id <> ${avatar} or updated_at <> created_at)`,
+    agent_profiles: sql`(tenant_id = ${userId} or owner_user_id = ${userId})
+      and (agent_id <> ${avatar} or tenant_id <> ${userId}
+        or updated_at <> created_at or configured_at is not null)`,
+    plugin_grants: sql`tenant_id = ${userId} and granted_by <> ${STAFFING_DEFAULT_BY}`,
+    subscriptions: sql`tenant_id = ${userId} and plan_id <> 'free'`,
+    user_roles: sql`user_id = ${userId} and role <> 'user'`,
+  };
+};
 
 /**
  * 这个人自己的工作区里有没有东西。在他自己的帧里问：有些表连 `platform` 也读不到。
@@ -41,24 +47,18 @@ export async function workspaceUsed(
             and f.confrelid = 'public.users'::regclass and a.attnum = any(f.conkey)))
       and format_type(a.atttypid, null) in ('text', 'character varying')
     order by 1, 2`)) as unknown as { table: string; column: string }[];
-  const columns = new Map<string, string[]>();
-  for (const { table, column } of listed)
-    if (!AUTOMATIC.includes(table) && !AVATAR.includes(table))
-      columns.set(table, [...(columns.get(table) ?? []), column]);
-
-  const avatar = avatarAgentId(userId);
-  const questions = [
-    sql`exists (select 1 from agents where tenant_id = ${userId} and id <> ${avatar})`,
-    sql`exists (select 1 from agent_profiles where (tenant_id = ${userId} or owner_user_id = ${userId})
-      and (agent_id <> ${avatar} or configured_at is not null))`,
-    ...[...columns].map(
-      ([table, names]) =>
-        sql`exists (select 1 from ${sql.identifier(table)} where ${sql.join(
-          names.map((name) => sql`${sql.identifier(name)} = ${userId}`),
-          sql` or `,
-        )})`,
-    ),
-  ];
+  const conditions = new Map(Object.entries(changedSinceProvisioned(userId)));
+  const special = new Set(conditions.keys());
+  for (const { table, column } of listed) {
+    if (AUTOMATIC.includes(table) || special.has(table)) continue;
+    const mine = sql`${sql.identifier(column)} = ${userId}`;
+    const before = conditions.get(table);
+    conditions.set(table, before ? sql`${before} or ${mine}` : mine);
+  }
+  const questions = [...conditions].map(
+    ([table, condition]) =>
+      sql`exists (select 1 from ${sql.identifier(table)} where ${condition})`,
+  );
   const [answer] = (await transaction.execute(
     sql`select (${sql.join(questions, sql` or `)}) as used`,
   )) as unknown as { used: boolean }[];

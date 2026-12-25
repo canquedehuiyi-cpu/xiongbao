@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -11,7 +11,7 @@ import {
   verifications,
   xiongbaoAccountLinks,
 } from "../db/schema";
-import { ACCOUNT_RELEASED, ACCOUNT_REVOKER } from "../platform/store";
+import { ACCOUNT_REVOKER } from "../platform/store";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountClient,
@@ -391,8 +391,7 @@ async function release(
     )
     .where(eq(users.id, userId));
   if (!holder || !isAccountEmail(holder.email)) return "account_taken";
-  const byAccount = [ACCOUNT_REVOKER, ACCOUNT_RELEASED];
-  if (holder.revokedBy && !byAccount.includes(holder.revokedBy))
+  if (holder.revokedBy && holder.revokedBy !== ACCOUNT_REVOKER)
     return "account_taken";
   await actAs(transaction, userId);
   const used = await workspaceUsed(transaction, userId);
@@ -401,14 +400,11 @@ async function release(
   await transaction
     .delete(xiongbaoAccountLinks)
     .where(eq(xiongbaoAccountLinks.userId, userId));
-  await transaction
-    .insert(revokedAccess)
-    .values({ email: holder.email.toLowerCase(), revokedBy: ACCOUNT_RELEASED })
-    .onConflictDoUpdate({
-      target: revokedAccess.email,
-      set: { revokedBy: ACCOUNT_RELEASED },
-      setWhere: inArray(revokedAccess.revokedBy, byAccount),
-    });
+  // 账号以前停用过、这边还没来得及恢复的：刚换到票据，说明它好着，别把旧的停用留在这里。
+  if (holder.revokedBy)
+    await transaction
+      .delete(revokedAccess)
+      .where(eq(revokedAccess.email, holder.email.toLowerCase()));
   await transaction.delete(sessions).where(eq(sessions.userId, userId));
   return undefined;
 }

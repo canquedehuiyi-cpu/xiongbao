@@ -171,13 +171,15 @@ export function createPhoneTaskStore(deps: {
       try {
         return await runAsTenant(ownerId, () =>
           database.transaction(async (transaction) => {
-            // 账号刚绑到别的账户上（`xiongbao-account/link.ts`）：别把任务留在让出来的空工作区里，重试会到新的那边。
-            const [linked] = await transaction
-              .select({ userId: xiongbaoAccountLinks.userId })
+            // 同一刻账号绑到了别的账户上（`xiongbao-account/link.ts`），或者停用了：别留下没人管的任务。前一种
+            // 重试会到新的那边。
+            const [link] = await transaction
+              .select({ disabled: xiongbaoAccountLinks.disabled })
               .from(xiongbaoAccountLinks)
               .where(eq(xiongbaoAccountLinks.userId, ownerId))
               .for("share");
-            if (!linked) throw new PhoneTaskRefusedError("account_unavailable");
+            if (link?.disabled !== false)
+              throw new PhoneTaskRefusedError("account_unavailable");
             await quota.assertCapacityWithin(
               transaction,
               ownerId,

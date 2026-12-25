@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   revokedAccess,
@@ -32,11 +32,6 @@ export type TenantRow = {
  * 解除带这个记号的停用（`xiongbao-account/service.ts`）。
  */
 export const ACCOUNT_REVOKER = "xiongbao-account";
-/**
- * 同一列里的另一个记号：熊宝账号自动建出来的空工作区，账号已经绑到这个人原来的账户上了
- * （`xiongbao-account/link.ts`）。账号再对应回它时解除。
- */
-export const ACCOUNT_RELEASED = "xiongbao-account-linked";
 
 const normalize = (email: string) => email.toLowerCase();
 
@@ -87,10 +82,7 @@ export async function suspendTenant(
       .onConflictDoUpdate({
         target: revokedAccess.email,
         set: { revokedBy: operator.id },
-        setWhere: inArray(revokedAccess.revokedBy, [
-          ACCOUNT_REVOKER,
-          ACCOUNT_RELEASED,
-        ]),
+        setWhere: eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
       });
     await database.delete(sessions).where(eq(sessions.userId, userId));
     // Frozen here, not merely blocked at sign-in: a suspended tenant's
