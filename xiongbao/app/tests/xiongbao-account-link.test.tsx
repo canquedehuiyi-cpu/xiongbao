@@ -8,13 +8,22 @@ import {
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { PausedWorkNotice } from "@/components/autonomous/paused-work-notice";
 import {
   linkProblem,
   XiongbaoAccountSection,
 } from "@/components/settings/xiongbao-account";
-import type { AccountLink } from "@/lib/xiongbao-account/queries";
+import type { AccountLink, PausedWork } from "@/lib/xiongbao-account/queries";
 import { queryClient } from "@/query-client";
 import { settleReactWork } from "./settle-react-work";
 
@@ -36,6 +45,7 @@ const NONE: AccountLink = {
 };
 let offered = true;
 let link = NONE;
+let paused: { items: PausedWork[]; canResume: boolean };
 /** 读绑定情况要等到什么时候才有答复。 */
 let held: Promise<void> | undefined;
 let posted: { path: string; body: unknown }[] = [];
@@ -45,6 +55,7 @@ beforeEach(() => {
   queryClient.clear();
   offered = true;
   link = NONE;
+  paused = { items: [], canResume: true };
   held = undefined;
   posted = [];
   answer = () => Response.json({});
@@ -59,6 +70,8 @@ beforeEach(() => {
         await held;
         return Response.json({ link });
       }
+      if (path === "/api/xiongbao-account/paused-work")
+        return Response.json(paused);
       posted.push({ path, body: JSON.parse(String(init?.body)) });
       return answer(path);
     },
@@ -220,4 +233,128 @@ test("没成的原因只认自己写的那几种", async () => {
   expect((await view.findByRole("alert")).textContent).toContain(
     "中途换了另一个熊宝账号",
   );
+});
+
+const BOUND_CLOSED: AccountLink = {
+  ...NONE,
+  account: { userName: "小王", disabled: true, closed: false },
+};
+const DAILY: PausedWork = {
+  kind: "routine",
+  id: "routine-1",
+  title: "日报",
+  instruction: "汇总昨天的进展",
+  schedule: { cron: "0 9 * * *", timezone: "Asia/Shanghai" },
+  reason: "xiongbao",
+  pausedAt: new Date(Date.now() - 3_600_000).toISOString(),
+};
+const OLD_GOAL: PausedWork = {
+  kind: "goal",
+  id: "goal-1",
+  title: "盯着竞品",
+  instruction: null,
+  schedule: null,
+  reason: "unknown",
+  pausedAt: null,
+};
+
+test("停用时暂停的任务：写明原因，一件一件恢复，服务端不肯就照它的话说", async () => {
+  link = BOUND_CLOSED;
+  paused = { items: [DAILY, OLD_GOAL], canResume: true };
+  const view = draw();
+  const list = within(await view.findByRole("region", { name: "暂停的任务" }));
+  list.getByText(/暂停期间错过的不会补做/);
+  list.getByText("汇总昨天的进展");
+  list.getByText(
+    "定时任务 · 0 9 * * *（Asia/Shanghai） · 用熊宝账号登录安排的 · 1小时前暂停",
+  );
+  list.getByText("长期职责 · 看不出是用哪种方式登录安排的");
+  answer = () => {
+    paused = { ...paused, items: [OLD_GOAL] };
+    return Response.json({
+      nextRunAt: new Date(Date.now() + 7_200_000).toISOString(),
+    });
+  };
+  await person().click(list.getByRole("button", { name: "恢复「日报」" }));
+  expect((await list.findByRole("status")).textContent).toBe(
+    "「日报」已恢复，下次 2小时后。",
+  );
+  expect(posted).toEqual([
+    {
+      path: "/api/xiongbao-account/paused-work/resume",
+      body: { kind: "routine", id: "routine-1" },
+    },
+  ]);
+  await waitFor(() =>
+    expect(list.queryByRole("button", { name: "恢复「日报」" })).toBeNull(),
+  );
+  answer = () =>
+    Response.json({ error: "长期职责最多 20 条。" }, { status: 409 });
+  await person().click(list.getByRole("button", { name: "恢复「盯着竞品」" }));
+  expect((await list.findByRole("alert")).textContent).toBe(
+    "长期职责最多 20 条。",
+  );
+  list.getByText("盯着竞品");
+});
+
+test("不是用原来的方式登录的，看得到原因但不能恢复；没有暂停的就不画", async () => {
+  link = BOUND_CLOSED;
+  paused = { items: [DAILY], canResume: false };
+  const view = draw();
+  await view.findByText(/要恢复请先退出，再用原来的方式登录/);
+  expect(view.queryByRole("button")).toBeNull();
+  cleanup();
+  queryClient.clear();
+  paused = { items: [], canResume: true };
+  const none = draw();
+  await none.findByText(/这个熊宝账号停用了/);
+  await settleReactWork();
+  expect(none.queryByRole("region", { name: "暂停的任务" })).toBeNull();
+});
+
+test("自主工作那一页说明有几件暂停了，指到设置里；没有就不画", async () => {
+  const root = createRootRoute({ component: Outlet });
+  const drawNotice = () => {
+    const page = createRoute({
+      getParentRoute: () => root,
+      path: "/",
+      component: PausedWorkNotice,
+    });
+    const settings = createRoute({
+      getParentRoute: () => root,
+      path: "/settings",
+      component: () => null,
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([page, settings]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    return render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router as never} />
+      </QueryClientProvider>,
+    );
+  };
+  paused = { items: [DAILY, OLD_GOAL], canResume: false };
+  const view = drawNotice();
+  expect((await view.findByRole("status")).textContent).toContain(
+    "有 2 件任务暂停了",
+  );
+  expect(
+    view.getByRole("link", { name: "查看原因和恢复" }).getAttribute("href"),
+  ).toBe("/settings#xiongbao-account");
+  cleanup();
+  queryClient.clear();
+  paused = { items: [], canResume: true };
+  const none = drawNotice();
+  await waitFor(() =>
+    expect(
+      queryClient.getQueryData<typeof paused>([
+        "xiongbao-account",
+        "paused-work",
+      ]),
+    ).toEqual(paused),
+  );
+  await settleReactWork();
+  expect(none.queryByRole("status")).toBeNull();
 });

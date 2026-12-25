@@ -14,11 +14,13 @@ on:
       - xiongbao/scripts/ci/account-rehearsal.ts
       - xiongbao/scripts/ci/test-program.sh
       - xiongbao/app/src/components/onboarding/**
+      - xiongbao/app/src/components/settings/paused-work.tsx
       - xiongbao/app/src/components/settings/xiongbao-account.tsx
       - xiongbao/app/src/lib/xiongbao-account/**
       - xiongbao/app/src/routes/_authed/onboarding.tsx
       - xiongbao/app/src/routes/sign.tsx
-      - xiongbao/server/drizzle/0014_phone_tasks.sql
+      - xiongbao/server/drizzle/**
+      - xiongbao/server/src/approvals/reopen.ts
       - xiongbao/server/src/auth/**
       - xiongbao/server/src/index.ts
       - xiongbao/server/src/phone-tasks/**

@@ -352,8 +352,17 @@ const tableNames = () =>
     "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1;",
   ).split("\n");
 
-/** 这几个人在每张表里的行：行数和内容校验值，没有行的不列。不分租户的表整张算。 */
-function rowsOf(people: Person[]): Record<string, string> {
+/** 每张表有哪些列，写成「表.列」。 */
+const columnNames = () =>
+  sql(
+    "SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1;",
+  ).split("\n");
+
+/** 这几个人在每张表里的行：行数和内容校验值，没有行的不列。不分租户的表整张算。`without` 里的列不算。 */
+function rowsOf(
+  people: Person[],
+  without: string[] = [],
+): Record<string, string> {
   const owned = new Set(
     sql(
       "SELECT table_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'tenant_id';",
@@ -363,7 +372,7 @@ function rowsOf(people: Person[]): Record<string, string> {
   const query = tableNames()
     .map(
       (name) =>
-        `SELECT '${name}', count(*), md5(string_agg(r::text, '|' ORDER BY r::text)) FROM public."${name}" r${owned.has(name) ? ` WHERE tenant_id IN (${ids})` : ""} HAVING count(*) > 0;`,
+        `SELECT '${name}', count(*), md5(string_agg(j, '|' ORDER BY j)) FROM (SELECT (to_jsonb(r) - '{${without.join()}}'::text[])::text AS j FROM public."${name}" r${owned.has(name) ? ` WHERE tenant_id IN (${ids})` : ""}) rows HAVING count(*) > 0;`,
     )
     .join("\n");
   return Object.fromEntries(
@@ -591,13 +600,17 @@ const finished = (account: Account, taskId: string, seconds = 60) =>
   );
 
 /** 他自己和自己的员工开一个对话，在里面设一件定时任务。 */
-async function schedule(open: Browser, ownerId: string) {
+async function schedule(
+  open: Browser,
+  ownerId: string,
+  instruction = "慢慢写一段日报",
+) {
   const agentId = `avatar-${ownerId}`;
   const made = await open("/api/channels", { agentIds: [agentId] });
   const set = await open("/api/routines", {
     agentId,
     channelId: made.json?.channel?.id,
-    instruction: "慢慢写一段日报",
+    instruction,
     cron: "0 0 1 1 *",
   });
   const id: string | undefined = set.json?.routine?.id;
@@ -606,6 +619,7 @@ async function schedule(open: Browser, ownerId: string) {
       `定时任务没建成：${made.status}、${set.status} ${JSON.stringify(set.json)}`,
     );
   return {
+    id,
     /** 改成刚到点。同一分钟只算一次，所以几次要错开。 */
     due: (minutesAgo: number) =>
       sql(`SET app.tenant_id = 'platform';
@@ -631,14 +645,24 @@ const journal = (
     entries: { tag: string }[];
   }
 ).entries;
-const LAST = "0014_phone_tasks";
-const UNDO_0014 = `SELECT set_config('app.tenant_id', 'platform', true);
+/** 熊宝账号和手机任务带来的迁移，和它们各自文件开头写的撤法。倒着撤。 */
+const OURS = [
+  "0014_phone_tasks",
+  "0015_work_signed_in_with",
+  "0016_account_paused_at",
+];
+const migrationFile = (tag: string) =>
+  readFileSync(`server/drizzle/${tag}.sql`, "utf8");
+const UNDO = `SELECT set_config('app.tenant_id', 'platform', true);
 DELETE FROM public.threads WHERE id LIKE 'phone-task-%';
-${
-  readFileSync(`server/drizzle/${LAST}.sql`, "utf8")
-    .match(/DROP TABLE [^;]+;/g)
-    ?.join("\n") ?? ""
-}`;
+${OURS.toReversed()
+  .flatMap((tag) => [
+    ...(migrationFile(tag).match(
+      /(?<=^ \* {3})(DROP TABLE|ALTER TABLE \S+ DROP COLUMN) [^;]+;/gm,
+    ) ?? []),
+    `DELETE FROM drizzle.__drizzle_migrations WHERE hash = '${new Bun.CryptoHasher("sha256").update(migrationFile(tag)).digest("hex")}';`,
+  ])
+  .join("\n")}`;
 const ledger = () =>
   Number(sql("SELECT count(*) FROM drizzle.__drizzle_migrations;"));
 
@@ -682,10 +706,12 @@ async function rehearse() {
     (await li.open("/api/me")).json.user.onboarding.completedAt,
     null,
   );
+  const oldDaily = await schedule(li.open, li.id, "慢慢写一段老日报");
   // 每次启动都会补记几样（例如哪些群组整理过），先让旧版自己补完，后面的差别才都是升级带来的。
   await start("旧", "旧版重启一次");
   const oldLedger = ledger();
   const oldTables = tableNames();
+  const oldColumns = columnNames();
   const everyone = [zhang, li, wang, zhao];
   const before = rowsOf(everyone);
 
@@ -693,20 +719,39 @@ async function rehearse() {
   await start("新", "新版接手旧版的卷");
   const added = tableNames().filter((name) => !oldTables.includes(name));
   same("迁移都跑了", ledger(), journal.length);
-  same(
-    "多了 0014 和它的两张表",
-    [
-      journal.slice(oldLedger).some(({ tag }) => tag === LAST),
-      ["phone_tasks", "xiongbao_account_links"].every((name) =>
-        added.includes(name),
-      ),
-    ],
-    [true, true],
+  const newTables = ["phone_tasks", "xiongbao_account_links"];
+  /** 给原来的表加的列。 */
+  const newColumns = columnNames().filter(
+    (name) =>
+      !oldColumns.includes(name) &&
+      oldTables.includes(name.split(".")[0] ?? ""),
   );
-  const after = rowsOf(everyone);
+  same(
+    "多了 0014 的两张表，0015、0016 加的列都是空的",
+    [
+      OURS.filter((tag) =>
+        journal.slice(oldLedger).every((entry) => entry.tag !== tag),
+      ),
+      newTables.filter((name) => !added.includes(name)),
+      newColumns.length > 0,
+      newColumns.filter((name) => {
+        const [table, column] = name.split(".");
+        return (
+          sql(
+            `SET app.tenant_id = 'platform'; SELECT count(*) FROM public."${table}" WHERE "${column}" IS NOT NULL;`,
+          ) !== "0"
+        );
+      }),
+    ],
+    [[], [], true, []],
+  );
+  const after = rowsOf(
+    everyone,
+    newColumns.map((name) => name.split(".")[1] ?? ""),
+  );
   say(`老用户有数据的表：${Object.keys(before).join("、")}`);
   same(
-    "升级前后，老用户在每张表里的行一个字没变",
+    "升级前后，老用户在每张表里的行一个字没变（不算新加的空列）",
     [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
       (name) => before[name] !== after[name],
     ),
@@ -958,6 +1003,8 @@ async function rehearse() {
   const daily = [
     await schedule(li.open, li.id),
     await schedule(alone.open, alone.user ?? ""),
+    // 同一个老用户，这一次是用熊宝账号登录着安排的。
+    await schedule(inUse, li.id, "慢慢写一段周报"),
   ];
   for (const each of daily) each.due(5);
   clock();
@@ -967,15 +1014,16 @@ async function rehearse() {
       (await phone(each, "createTask", job("document", "慢慢写一份"))).taskId,
     );
   await until(
-    "两件手机任务和两次定时任务都跑到一半",
+    "两件手机任务和三次定时任务都跑到一半",
     180,
     async () => [
       ...errands.map(taskStatus),
       ...daily.map((each) => each.now().join(" ")),
     ],
-    (states) => states.join() === "running,running,t running,t running",
+    (states) =>
+      states.join() === "running,running,t running,t running,t running",
   );
-  say("ok - 两件手机任务和两次定时任务都跑到一半");
+  say("ok - 两件手机任务和三次定时任务都跑到一半");
   late.disabled = true;
   solo.disabled = true;
   same(
@@ -1034,35 +1082,66 @@ async function rehearse() {
     "cancelled",
     "cancelled",
   ]);
-  const [mine, theirs] = daily;
+  const [mine, theirs, weekly] = daily;
   await until(
-    "绑定的老用户，跑到一半的定时任务照样做完",
+    "绑定的老用户，用邮箱安排的定时任务跑到一半，照样做完",
     120,
     async () => mine?.now().join(" "),
     (state) => state === "t succeeded",
   );
-  say("ok - 绑定的老用户，跑到一半的定时任务照样做完");
-  const cut = await until(
-    "只有熊宝账号的人，跑到一半的定时任务停下",
-    120,
-    async () => theirs?.now() ?? [],
-    (state) => state.length === 2 && !state.includes("running"),
-  );
-  same(
-    "只有熊宝账号的人，跑到一半的定时任务没做完，也关掉了",
-    [cut[0], cut[1] === "succeeded"],
-    ["f", false],
-  );
+  say("ok - 绑定的老用户，用邮箱安排的定时任务跑到一半，照样做完");
+  const stopped = async (whose: string, one: typeof theirs) => {
+    const state = await until(
+      `${whose}，跑到一半的定时任务停下`,
+      120,
+      async () => one?.now() ?? [],
+      (now) => now.length === 2 && !now.includes("running"),
+    );
+    same(
+      `${whose}，跑到一半的定时任务没做完，也关掉了`,
+      [state[0], state[1] === "succeeded"],
+      ["f", false],
+    );
+    return state;
+  };
+  const cut = await stopped("只有熊宝账号的人", theirs);
+  const cutWeekly = await stopped("绑定的老用户用熊宝账号安排的", weekly);
+  same("升级前就有、看不出是谁安排的，也关掉了", oldDaily.now(), ["f"]);
   for (const each of daily) each.due(0);
   clock();
   await until(
-    "又到点了，绑定的老用户的定时任务照常跑",
+    "又到点了，绑定的老用户用邮箱安排的照常跑",
     180,
     async () => mine?.now().join(" "),
     (state) => state === "t succeeded succeeded",
   );
-  say("ok - 又到点了，绑定的老用户的定时任务照常跑");
-  same("停用的人的没有再跑", theirs?.now(), cut);
+  say("ok - 又到点了，绑定的老用户用邮箱安排的照常跑");
+  same(
+    "停用的人的、暂停的都没有再跑",
+    [theirs?.now(), weekly?.now(), oldDaily.now()],
+    [cut, cutWeekly, ["f"]],
+  );
+  same("暂停了哪些、为什么，本人看得到", await pausedOf(li), [
+    "慢慢写一段周报 xiongbao",
+    "慢慢写一段老日报 unknown",
+  ]);
+  await reviewPaused(li, "慢慢写一段周报", weekly?.id ?? "");
+  clock();
+  await Bun.sleep(5_000);
+  same(
+    "复核后恢复了，停着时错过的没有补跑；没恢复的还停着",
+    [weekly?.now(), oldDaily.now(), await pausedOf(li)],
+    [["t", ...cutWeekly.slice(1)], ["f"], ["慢慢写一段老日报 unknown"]],
+  );
+  weekly?.due(0);
+  clock();
+  await until(
+    "恢复以后再到点，照常跑完",
+    180,
+    async () => weekly?.now().at(-1),
+    (state) => state === "succeeded",
+  );
+  say("ok - 恢复以后再到点，照常跑完");
   same(
     "他重新登录以后通知又来，不再把他退出去",
     [await notice(late), await who(li.open)],
@@ -1165,11 +1244,12 @@ async function rehearse() {
     "succeeded",
   );
 
-  say("# 十、退回旧版，连 0014 一起撤");
-  if (journal.at(-1)?.tag !== LAST) {
-    say(`0014 后面还有迁移，不能单独撤它，这一段不走：${journal.at(-1)?.tag}`);
-    return;
-  }
+  say("# 十、退回旧版，连迁移一起撤");
+  same(
+    "撤的正好是旧版没有的那几条迁移",
+    journal.slice(oldLedger).map(({ tag }) => tag),
+    OURS,
+  );
   const phoneThreads = () =>
     Number(
       sql(
@@ -1179,14 +1259,12 @@ async function rehearse() {
         .at(-1),
     );
   same("撤之前有手机任务的对话", phoneThreads() > 0, true);
-  sql(
-    `BEGIN;\n${UNDO_0014}\nDELETE FROM drizzle.__drizzle_migrations WHERE hash = '${new Bun.CryptoHasher("sha256").update(readFileSync(`server/drizzle/${LAST}.sql`)).digest("hex")}';\nCOMMIT;`,
-  );
-  await start("旧", "撤掉 0014 之后，旧版启动");
+  sql(`BEGIN;\n${UNDO}\nCOMMIT;`);
+  await start("旧", "撤掉迁移之后，旧版启动");
   same(
-    "账本和表都回到旧版",
-    [ledger(), tableNames().join()],
-    [oldLedger, oldTables.join()],
+    "账本、表和列都回到旧版",
+    [ledger(), tableNames().join(), columnNames().join()],
+    [oldLedger, oldTables.join(), oldColumns.join()],
   );
   same("手机任务的对话也没留下", phoneThreads(), 0);
   same(
@@ -1194,7 +1272,7 @@ async function rehearse() {
     [await byEmail(zhang), await byEmail(li)],
     [zhang.id, li.id],
   );
-  await start("新", "再升级，0014 重新跑", accountOn);
+  await start("新", "再升级，迁移重新跑", accountOn);
   same(
     "账本和表又齐了",
     [ledger(), tableNames().length],
@@ -1202,7 +1280,7 @@ async function rehearse() {
   );
   const unbound = await byAccount(main);
   same(
-    "撤掉 0014 会丢掉绑定：熊宝账号进的是新工作区",
+    "撤掉迁移会丢掉绑定：熊宝账号进的是新工作区",
     [unbound.at, unbound.user === zhang.id],
     ["/", false],
   );
@@ -1316,6 +1394,51 @@ async function openTab(person: Person) {
       await chrome.close();
     },
   };
+}
+
+const PAUSED = "/api/xiongbao-account/paused-work";
+/** 断开时替他暂停的任务，和各自的原因。 */
+const pausedOf = async (person: Person): Promise<string[]> =>
+  (await person.open(PAUSED)).json.items
+    .map((item: Json) => `${item.title} ${item.reason}`)
+    .sort();
+
+/** 本人看过暂停的任务以后恢复一件。没有浏览器时只走接口。 */
+async function reviewPaused(person: Person, title: string, id: string) {
+  const chrome = await launchChrome();
+  if (!chrome) {
+    say("没设 E2E_CHROME_PATH，恢复暂停的任务只走接口");
+    const answer = await person.open(`${PAUSED}/resume`, {
+      kind: "routine",
+      id,
+    });
+    same("用邮箱登录恢复一件", answer.status, 200);
+    return;
+  }
+  try {
+    const page = await signedInPage(chrome, person);
+    await page.goto(`${SITE}/autonomous`);
+    await page.getByRole("link", { name: "查看原因和恢复" }).click();
+    const list = page.getByRole("region", { name: "暂停的任务" });
+    await list.getByText("用熊宝账号登录安排的").waitFor();
+    same(
+      "从「自主工作」的提示点过去，到了设置",
+      new URL(page.url()).pathname,
+      "/settings",
+    );
+    await list.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(evidence, "paused-work.png") });
+    await list.getByRole("button", { name: `恢复「${title}」` }).click();
+    await list.getByText(`「${title}」已恢复`).waitFor();
+    await page.screenshot({ path: join(evidence, "paused-work-resumed.png") });
+    same(
+      "点了恢复，这一件就不在暂停的里面了",
+      await list.getByRole("button", { name: `恢复「${title}」` }).count(),
+      0,
+    );
+  } finally {
+    await chrome.close();
+  }
 }
 
 /** 没做完引导的人打不开设置，从引导页下方出去绑。没有浏览器时只走接口。 */

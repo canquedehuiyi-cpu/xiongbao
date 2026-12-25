@@ -17,6 +17,7 @@ import {
   threadRuns,
   threads,
   users,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import {
@@ -27,6 +28,7 @@ import {
 } from "../src/recovery/interrupted-runs";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import { type SignedInWith, withWorkSignIn } from "../src/tenant/sign-in-frame";
 import {
   PostgresAgentRunner,
   ThreadUnavailableError,
@@ -340,6 +342,96 @@ test("停的那一下没有通知到这个副本，正在跑的一轮自己也�
   expect(theirs.ended).toBe(false);
   await theirs.end();
   await restoreTenant(database, gone);
+}, 20_000);
+
+/** 绑过熊宝账号的老用户；`cut` 把这条登录断开，人不停。 */
+async function linked(label: string) {
+  const id = await person(label);
+  const set = (disabled: boolean) =>
+    runAsTenant(id, async () => {
+      await database
+        .insert(xiongbaoAccountLinks)
+        .values({ userId: id, accountId: id, userName: "小王", disabled })
+        .onConflictDoUpdate({
+          target: xiongbaoAccountLinks.userId,
+          set: { disabled },
+        });
+    });
+  await set(false);
+  return { id, cut: () => set(true) };
+}
+
+test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱来的照跑，熊宝的和说不清的都不跑；断开以后从聊天软件来的照常", async () => {
+  const who = await linked("linked");
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let asked = 0;
+  const runner = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      asked += 1;
+      await gates[asked <= 3 ? 0 : 1]?.promise;
+      return null;
+    },
+  );
+  const begin = (via: SignedInWith, label: string) =>
+    withWorkSignIn(who.id, via, () => {
+      const threadId = `thread-${label}-${who.id}`;
+      const turn = start(runner, who.id, threadId);
+      turn.push(textTurn(threadId, turn.runId, 2));
+      return turn;
+    });
+  const [mail, bear, unknown] = [
+    begin("own", "mail"),
+    begin("xiongbao", "bear"),
+    begin("unknown", "unknown"),
+  ];
+  await until(async () => asked === 3);
+  await who.cut();
+  await runner.stopTenant(who.id, { keepOwn: true });
+  gates[0]?.resolve();
+  await until(async () => mail.seen.length > 0);
+  await until(async () => (bear.refused && unknown.refused) !== undefined);
+  for (const turn of [bear, unknown]) {
+    expect(turn.refused).toBeInstanceOf(ThreadUnavailableError);
+    expect(turn.seen).toEqual([]);
+  }
+
+  const late = begin("unknown", "late");
+  gates[1]?.resolve();
+  await until(async () => late.seen.length > 0);
+  // 过一次心跳，照跑的还在。
+  await Bun.sleep(FLUSH_EVERY_MS + 500);
+  expect([mail.ended, late.ended]).toEqual([false, false]);
+  await mail.end();
+  await late.end();
+}, 20_000);
+
+test("断开的那一下没停到的熊宝那一轮，自己也会发现；凭邮箱跑着的留下", async () => {
+  const who = await linked("linked-unheard");
+  const runner = new PostgresAgentRunner(database);
+  const begin = (via: SignedInWith) =>
+    withWorkSignIn(who.id, via, () => {
+      const threadId = `thread-${via}-${who.id}`;
+      const turn = start(runner, who.id, threadId);
+      turn.push(textTurn(threadId, turn.runId, 2));
+      return turn;
+    });
+  const [mail, bear, unknown] = [
+    begin("own"),
+    begin("xiongbao"),
+    begin("unknown"),
+  ];
+  await until(async () =>
+    [mail, bear, unknown].every(({ seen }) => seen.length > 0),
+  );
+  await who.cut();
+  await until(async () => bear.ended && unknown.ended, FLUSH_EVERY_MS * 2);
+  expect(mail.ended).toBe(false);
+  await mail.end();
 }, 20_000);
 
 describe("a turn is written while it runs", () => {

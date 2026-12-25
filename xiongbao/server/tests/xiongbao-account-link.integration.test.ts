@@ -9,6 +9,10 @@ import {
   guardBotTurn,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
+import { reopenUnrunApprovals } from "../src/approvals/reopen";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import { type ApprovalDecision, approvalAction } from "../src/approvals/types";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
 import {
@@ -30,6 +34,9 @@ import { createDatabase } from "../src/db/client";
 import {
   accounts,
   agents,
+  approvalConversationGrants,
+  approvalRequests,
+  approvalRules,
   auditEvents,
   phoneTasks,
   pushDevices,
@@ -40,6 +47,7 @@ import {
   userInstructions,
   users,
   verifications,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createProfileStore } from "../src/people/profile";
@@ -68,6 +76,11 @@ import {
 } from "../src/xiongbao-account/routes";
 import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
+import {
+  configureSignIn,
+  pauseAccountWork,
+  signInOfWork,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
 
@@ -139,6 +152,8 @@ async function aigcFetch(url: string, init: RequestInit): Promise<Response> {
 let clock = 0;
 let ssoRequired = false;
 let plansFollowMembership = false;
+/** 设了的话，暂停任务那一步出错。 */
+let pauseBroken = false;
 /** 「登录被收回了」的通知发不发得出去。 */
 let noticesSent = true;
 const now = () => new Date(Date.now() + clock);
@@ -170,20 +185,29 @@ const accountSessions = createAccountSessions(auth);
 const cancelled: string[] = [];
 /** 要真的跑手机任务的那几个测试用。 */
 let tasks: ReturnType<typeof createPhoneTaskRunner> | undefined;
-const service = createAccountService({
-  database,
-  client,
-  createUser: accountSessions.createUser,
-  auditStore,
-  plans: new Map([["vip", "pro"]]),
-  ssoRequired: async () => ssoRequired,
-  onDisabled: async (userId) => {
-    cancelled.push(userId);
-    if (noticesSent) await announceSessionEnded(database, userId);
-    await (tasks ?? store).cancel(userId);
-  },
-  now,
-});
+/** 起一个服务，和程序刚启动时一样。 */
+const startService = () =>
+  createAccountService({
+    database,
+    client,
+    createUser: accountSessions.createUser,
+    auditStore,
+    plans: new Map([["vip", "pro"]]),
+    ssoRequired: async () => ssoRequired,
+    onDisabled: async (userId) => {
+      cancelled.push(userId);
+      if (noticesSent) await announceSessionEnded(database, userId);
+      await (tasks ?? store).cancel(userId);
+    },
+    pauseWork: async (userId) => {
+      if (pauseBroken) throw new Error("数据库忙");
+      await pauseAccountWork({ database, abortRun: async () => {} }, userId);
+    },
+    reopenApprovals: (transaction, userId) =>
+      reopenUnrunApprovals(transaction, userId),
+    now,
+  });
+const service = startService();
 const proof = createLinkProof(auth);
 const linking = createAccountLinking({
   database,
@@ -445,17 +469,25 @@ const belongingsOf = (userId: string) =>
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);
+  configureSignIn({
+    database,
+    sessionOf: async (headers) =>
+      (await asPlatform(() => auth.api.getSession({ headers })))?.session ??
+      null,
+  });
 });
 beforeEach(() => {
   clock = 0;
   ssoRequired = false;
   plansFollowMembership = false;
   noticesSent = true;
+  pauseBroken = false;
   aigc.down = false;
   cancelled.length = 0;
   tasks = undefined;
 });
 afterAll(async () => {
+  configureSignIn({});
   await site.stop(true);
   await asPlatform(async () => {
     const emails = [...aigc.accounts.keys()].map(
@@ -1473,6 +1505,285 @@ test("绑定的老用户停用时撞上迟到的「正常」：只关熊宝账�
   expect((await user.status()).account).toMatchObject({ disabled: true });
 });
 
+/** 一个每分钟跑的定时任务，记着是用哪种登录安排的。 */
+async function routineOf(userId: string, signedInWith: string | null) {
+  const id = randomUUID();
+  await runAsTenant(userId, () =>
+    database.insert(routines).values({
+      id,
+      ownerUserId: userId,
+      agentId: avatarAgentId(userId),
+      channelId: randomUUID(),
+      instruction: "每天看一眼",
+      cron: "* * * * *",
+      nextRunAt: new Date(),
+      signedInWith,
+    }),
+  );
+  return id;
+}
+const enabledOf = async (userId: string) =>
+  Object.fromEntries(
+    (
+      await runAsTenant(userId, async () =>
+        database
+          .select({ id: routines.id, enabled: routines.enabled })
+          .from(routines)
+          .where(eq(routines.ownerUserId, userId)),
+      )
+    ).map(({ id, enabled }) => [id, enabled]),
+  );
+
+test("断开时暂停任务那一步出错：通知再来会补上；一直没补上的，账号恢复之前也先暂停，不会自己又跑起来", async () => {
+  for (const next of ["通知再来", "账号恢复"]) {
+    const id = newAccount();
+    const user = await ready(id);
+    await user.confirm();
+    const byEmail = await routineOf(user.id, "own");
+    const byAccount = await routineOf(user.id, "xiongbao");
+    pauseBroken = true;
+    aigc.accounts.set(id, { userName: "小王", disabled: true });
+    await expect(service.check(id)).rejects.toThrow("数据库忙");
+    // 出错也不耽误断开。
+    expect(await user.whoAmI()).toBeUndefined();
+    expect(cancelled).toContain(user.id);
+    expect(await enabledOf(user.id)).toEqual({
+      [byEmail]: true,
+      [byAccount]: true,
+    });
+    pauseBroken = false;
+    if (next === "账号恢复")
+      aigc.accounts.set(id, { userName: "小王", disabled: false });
+    await service.check(id);
+    expect(await enabledOf(user.id)).toEqual({
+      [byEmail]: true,
+      [byAccount]: false,
+    });
+    // 本人复核以后重新打开的，恢复、再断开都不再动它。
+    await runAsTenant(user.id, () =>
+      database
+        .update(routines)
+        .set({ enabled: true, signedInWith: "own" })
+        .where(eq(routines.id, byAccount)),
+    );
+    for (const disabled of [false, true]) {
+      aigc.accounts.set(id, { userName: "小王", disabled });
+      await service.check(id);
+    }
+    expect(await enabledOf(user.id)).toEqual({
+      [byEmail]: true,
+      [byAccount]: true,
+    });
+  }
+});
+
+test("断开以后退回旧程序，那时新建的任务没记来源：再升级回来一启动就暂停，不用等每天的重查", async () => {
+  const account = newAccount();
+  const user = await ready(account);
+  await user.confirm();
+  const other = await ready(newAccount());
+  await other.confirm();
+  aigc.accounts.set(account, { userName: "小王", disabled: true });
+  expect(await service.check(account)).toBe("closed");
+  const byEmail = await routineOf(user.id, "own");
+  const byOldProgram = await routineOf(user.id, null);
+  const theirs = await routineOf(other.id, null);
+  // 启动时那一次没停成，不耽误巡查别人，下一趟再来。
+  const restarted = startService();
+  pauseBroken = true;
+  try {
+    await restarted.sweep();
+  } finally {
+    pauseBroken = false;
+  }
+  expect(await enabledOf(user.id)).toEqual({
+    [byEmail]: true,
+    [byOldProgram]: true,
+  });
+  await restarted.sweep();
+  expect(await enabledOf(user.id)).toEqual({
+    [byEmail]: true,
+    [byOldProgram]: false,
+  });
+  expect(await enabledOf(other.id)).toEqual({ [theirs]: true });
+});
+
+test("断开时已经批准、还没执行的动作退回重批：原动作和记录都在，写明原因，重新批准才执行；用不到这条的不动", async () => {
+  const approvals = createApprovalStore(database);
+  const words = createApprovalService(approvals);
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const other = await oldUser();
+  const ask = async (owner: string, toolRef: string) => {
+    const runId = randomUUID();
+    const args = { path: `${toolRef}.txt`, contents: "写" };
+    return runAsTenant(owner, () =>
+      approvals.open(
+        approvalAction({
+          actorId: owner,
+          botId: avatarAgentId(owner),
+          toolRef,
+          effect: "write",
+          scope: "project",
+          args,
+          target: { filePath: args.path },
+          continuation: {
+            runId,
+            threadId: `thread-${owner}`,
+            toolCallId: randomUUID(),
+            toolName: toolRef,
+            args,
+            messages: [],
+            state: {},
+            context: [],
+            forwardedProps: {},
+          },
+        }),
+      ),
+    );
+  };
+  const approve = async (
+    owner: string,
+    toolRef: string,
+    decision: ApprovalDecision,
+  ) => {
+    const request = await ask(owner, toolRef);
+    await runAsTenant(owner, () =>
+      approvals.decide(owner, request.id, decision, "web"),
+    );
+    return request;
+  };
+  const once = await approve(user.id, "write_once", "allow_once");
+  const talk = await approve(user.id, "write_talk", "allow_conversation");
+  const always = await approve(user.id, "write_always", "allow_always");
+  // 不该动的：已经开始执行的、拒绝的、还没决定的、以前就存着的规则、别人的。
+  const started = await approve(user.id, "write_started", "allow_once");
+  await runAsTenant(user.id, async () => {
+    expect(
+      await approvals.consume(user.id, started.id, started.action.actionDigest),
+    ).toBe(true);
+  });
+  const denied = await approve(user.id, "write_denied", "deny");
+  const waiting = await ask(user.id, "write_waiting");
+  const theirs = await approve(other.id, "write_once", "allow_once");
+  const earlier = randomUUID();
+  await runAsTenant(user.id, () =>
+    database.insert(approvalRules).values({
+      id: earlier,
+      ownerUserId: user.id,
+      botId: always.action.botId,
+      toolRef: "write_always",
+      effect: "write",
+      scope: "elsewhere",
+    }),
+  );
+  const statusOf = async (owner: string, request: { id: string }) =>
+    (await runAsTenant(owner, () => approvals.get(owner, request.id))).status;
+  const queued = (owner: string, request: { id: string }) =>
+    runAsTenant(owner, async () =>
+      database
+        .select({ attempts: workItems.attempts })
+        .from(workItems)
+        .where(
+          and(
+            eq(workItems.kind, "approval.resume"),
+            eq(workItems.key, request.id),
+          ),
+        ),
+    );
+
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+
+  for (const request of [once, talk, always]) {
+    const now = await runAsTenant(user.id, () =>
+      approvals.get(user.id, request.id),
+    );
+    expect(now).toMatchObject({ status: "pending", decision: null });
+    expect(now.action).toEqual(request.action);
+    expect(await queued(user.id, request)).toEqual([]);
+    // 正拿着它要执行的那个副本领不走。
+    expect(
+      await runAsTenant(user.id, () =>
+        approvals.consume(user.id, request.id, request.action.actionDigest),
+      ),
+    ).toBe(false);
+  }
+  expect(await statusOf(user.id, started)).toBe("consumed");
+  expect(await statusOf(user.id, denied)).toBe("denied");
+  expect(await statusOf(user.id, waiting)).toBe("pending");
+  expect(await statusOf(other.id, theirs)).toBe("approved");
+  expect(await queued(other.id, theirs)).toHaveLength(1);
+  // 那次「总是允许」「这次对话里都允许」一起收回，以前存的规则还在。
+  const standing = await runAsTenant(user.id, async () => ({
+    rules: await database
+      .select({ id: approvalRules.id })
+      .from(approvalRules)
+      .where(
+        and(
+          eq(approvalRules.ownerUserId, user.id),
+          sql`${approvalRules.revokedAt} is null`,
+        ),
+      ),
+    grants: await database
+      .select({ id: approvalConversationGrants.id })
+      .from(approvalConversationGrants)
+      .where(
+        and(
+          eq(approvalConversationGrants.ownerUserId, user.id),
+          sql`${approvalConversationGrants.revokedAt} is null`,
+        ),
+      ),
+  }));
+  expect(standing).toEqual({ rules: [{ id: earlier }], grants: [] });
+  // 原来那次批准和这次收回都在审计里。
+  const trail = await runAsTenant(user.id, async () =>
+    database
+      .select({ type: auditEvents.eventType, payload: auditEvents.payload })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, user.id),
+          eq(auditEvents.targetId, once.id),
+          inArray(auditEvents.eventType, [
+            "approval.person_decided",
+            "approval.withdrawn",
+          ]),
+        ),
+      ),
+  );
+  expect(trail.map(({ type }) => type).sort()).toEqual([
+    "approval.person_decided",
+    "approval.withdrawn",
+  ]);
+
+  // 用邮箱登录回来：看得到原因，重新批准才重新排队；通知再来不会又退回。
+  await user.signIn(user.email);
+  const card = async (request: { id: string }) =>
+    (await runAsTenant(user.id, () => words.request(user.id, request.id)))
+      .action.policy?.reason;
+  await runAsTenant(user.id, () =>
+    database
+      .update(approvalRequests)
+      .set({
+        action: sql`jsonb_set(${approvalRequests.action}, '{policy}', '{"behaviour":"ask","source":"default","reason":"要改文件。"}')`,
+      })
+      .where(inArray(approvalRequests.id, [once.id, waiting.id])),
+  );
+  expect(await card(once)).toBe(
+    "你之前批准过，但还没执行，熊宝账号就停用或注销了，那次批准已作废。看过没问题就重新批准，不会自己执行。要改文件。",
+  );
+  expect(await card(waiting)).toBe("要改文件。");
+  await runAsTenant(user.id, () =>
+    approvals.decide(user.id, once.id, "allow_once", "web"),
+  );
+  expect(await queued(user.id, once)).toEqual([{ attempts: 0 }]);
+  expect(await service.check(id)).toBe("closed");
+  expect(await statusOf(user.id, once)).toBe("approved");
+  expect(await card(once)).toBe("要改文件。");
+});
+
 /** 手机任务走到哪一步时停用。 */
 const MOMENTS = [
   ["刚问完能不能开工", "asked"],
@@ -1528,18 +1839,8 @@ test.each([
       config: { enabled: true, timeoutMs: MINUTE, webCalls: 2 },
       beatMs: 20,
     });
-    const routineId = randomUUID();
-    await runAsTenant(user.id, () =>
-      database.insert(routines).values({
-        id: routineId,
-        ownerUserId: user.id,
-        agentId,
-        channelId: randomUUID(),
-        instruction: "每天看一眼",
-        cron: "* * * * *",
-        nextRunAt: new Date(),
-      }),
-    );
+    const byEmail = await routineOf(user.id, "own");
+    const byAccount = await routineOf(user.id, "xiongbao");
     const guard = () =>
       runAsTenant(user.id, () =>
         guardBotTurn({ ownerUserId: user.id, agentId }),
@@ -1569,10 +1870,11 @@ test.each([
       expect(scheduled.aborted).toBe(!bound);
       if (bound) expect((await guard()).aborted).toBe(false);
       else await expect(guard()).rejects.toBeInstanceOf(BotPausedError);
-      const [routine] = await runAsTenant(user.id, async () =>
-        database.select().from(routines).where(eq(routines.id, routineId)),
-      );
-      expect(routine?.enabled).toBe(bound);
+      // 用熊宝账号安排的，两种人都停。
+      expect(await enabledOf(user.id)).toEqual({
+        [byEmail]: bound,
+        [byAccount]: false,
+      });
       expect(await isAccessRevoked(database, user.id)).toBe(!bound);
 
       // 重新登录以后通知又来：不再把他退出去。
@@ -1640,6 +1942,16 @@ test("绑着的熊宝账号注销了，能改绑新的，内容和手机任务�
   const user = await ready(old);
   await user.confirm();
   const task = await phoneTask(user.id);
+  // 绑着旧号时由旧程序建的，没记来源：改绑以后还是说不清，不能算成邮箱安排的。
+  const unrecorded = await routineOf(user.id, null);
+  const arranged = async () => {
+    const [row] = await runAsTenant(user.id, async () =>
+      database.select().from(routines).where(eq(routines.id, unrecorded)),
+    );
+    if (!row) throw new Error("no routine");
+    return (await signInOfWork(database, user.id, row)).via;
+  };
+  expect(await arranged()).toBe("unknown");
   await closeAccount(old, user);
   expect((await user.status()).account).toEqual({
     userName: "旧号",
@@ -1668,6 +1980,7 @@ test("绑着的熊宝账号注销了，能改绑新的，内容和手机任务�
     });
   expect(await holderOf(next)).toBe(user.id);
   expect(await holderOf(old)).toBeUndefined();
+  expect(await arranged()).toBe("unknown");
   const events = await linkedEvents(user.id);
   expect(events.map(({ payload }) => payload)).toContainEqual(
     expect.objectContaining({ replacedClosedAccount: old }),

@@ -1,0 +1,33 @@
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { WorkNote } from "@/components/autonomous/work-bits";
+import { authProvidersQueryOptions } from "@/lib/auth/queries";
+import { pausedWorkQueryOptions } from "@/lib/xiongbao-account/queries";
+
+/**
+ * 熊宝账号停用或注销时暂停的任务，在各处的列表里和自己关掉的长得一样。这一行说明白，并指到能看原因、能恢复的
+ * 地方。没有就不画；读不到也不画，不耽误这一页。
+ */
+export function PausedWorkNotice() {
+  const offered = useQuery(authProvidersQueryOptions()).data?.xiongbaoAccount;
+  const { data } = useQuery({
+    ...pausedWorkQueryOptions(),
+    enabled: !!offered,
+  });
+  if (!data?.items.length) return null;
+  return (
+    <div className="pb-[14px]" role="status">
+      <WorkNote>
+        熊宝账号停用或注销后，有 {data.items.length}{" "}
+        件任务暂停了，不会自己恢复。
+        <Link
+          className="underline underline-offset-4"
+          hash="xiongbao-account"
+          to="/settings"
+        >
+          查看原因和恢复
+        </Link>
+      </WorkNote>
+    </div>
+  );
+}

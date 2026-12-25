@@ -37,6 +37,7 @@ import {
   toolDisabled,
 } from "./policy";
 import type { ApprovalQuestions } from "./questions";
+import { REOPENED_REASON, wasReopened } from "./reopen";
 import {
   APPROVAL_DECISIONS,
   type ApprovalAction,
@@ -1626,7 +1627,9 @@ function publicApproval(request: ApprovalRecord) {
             policy: {
               behaviour: action.policy.behaviour,
               source: action.policy.source,
-              reason: action.policy.reason,
+              reason: wasReopened(request)
+                ? `${REOPENED_REASON}${action.policy.reason}`
+                : action.policy.reason,
               ...(action.policy.kind ? { kind: action.policy.kind } : {}),
               ...(action.policy.closed ? { closed: true } : {}),
             },

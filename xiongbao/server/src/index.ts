@@ -125,6 +125,7 @@ import {
   questionConversationBot,
   withQuestionParking,
 } from "./approvals/questions";
+import { reopenUnrunApprovals } from "./approvals/reopen";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import { createApprovalResumeTick } from "./approvals/resume-sweep";
 import { loadRuleVocabulary } from "./approvals/rule-vocabulary";
@@ -5309,15 +5310,13 @@ await startupLifecycle.run(async (startup) => {
             // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
             await announceSessionEnded(database, userId);
             await phoneTaskRunner?.cancel(userId);
-            if (await isAccessRevoked(database, userId)) {
-              // 人整个停了，正在答的对话也停。
-              await localThreadRunner.stopTenant(userId);
-              return;
-            }
-            // 只关掉熊宝账号这条路：凭原来的登录安排的照跑，其余的停。
-            await pauseWork(userId);
-            await localThreadRunner.stopTenant(userId, { keepOwn: true });
+            // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
+            const keepOwn = !(await isAccessRevoked(database, userId));
+            await localThreadRunner.stopTenant(userId, { keepOwn });
           },
+          pauseWork,
+          reopenApprovals: (transaction, userId) =>
+            reopenUnrunApprovals(transaction, userId, taskProjector),
         })
       : undefined;
   const phoneTaskStore = config.phoneTasks

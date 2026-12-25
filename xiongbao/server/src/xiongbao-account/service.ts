@@ -37,6 +37,7 @@ import {
   type AccountUser,
 } from "./client";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
+import { actAs } from "./link";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
@@ -80,6 +81,16 @@ export function createAccountService(deps: {
   ssoRequired?: () => Promise<boolean>;
   /** 一个人刚因账号停用而停：把他手上的手机任务也停掉。 */
   onDisabled?: (userId: string) => Promise<void>;
+  /**
+   * 绑在原有账户上的人断开时，把不是凭原来的登录安排的活都暂停。重复调用没有副作用：断开时没做成的，下次核对、
+   * 通知再来和账号恢复之前都会再做一遍，不然一恢复它们又自己跑起来。
+   */
+  pauseWork?: (userId: string) => Promise<unknown>;
+  /** 断开时还没执行的批准退回等本人重新批准，和断开在同一笔事务里。答提交以后要做的事。 */
+  reopenApprovals?: (
+    transaction: Parameters<Parameters<Database["transaction"]>[0]>[0],
+    userId: string,
+  ) => Promise<() => void>;
   now?: () => Date;
 }) {
   const { database, client } = deps;
@@ -166,7 +177,7 @@ export function createAccountService(deps: {
             ),
           )
           .returning({ userId: xiongbaoAccountLinks.userId });
-        if (open.length === 0) return false;
+        if (open.length === 0) return undefined;
         await transaction.delete(sessions).where(eq(sessions.userId, userId));
         // 桌面端登录用的一次性码也作废：它只认人，不看发它的那次登录还在不在。
         await transaction
@@ -182,11 +193,20 @@ export function createAccountService(deps: {
           .update(pushDevices)
           .set({ enabled: false })
           .where(eq(pushDevices.ownerUserId, userId));
-        return true;
+        if (!deps.reopenApprovals) return () => {};
+        await actAs(transaction, userId);
+        const after = await deps.reopenApprovals(transaction, userId);
+        await actAs(transaction, "platform");
+        return after;
       }),
     );
+    try {
+      await deps.pauseWork?.(userId);
+    } finally {
+      if (cut) await deps.onDisabled?.(userId);
+    }
     if (!cut) return;
-    await deps.onDisabled?.(userId);
+    cut();
     await audit("auth.sessions_revoked", userId);
   }
 
@@ -342,7 +362,10 @@ export function createAccountService(deps: {
     const known = await linkOf(account.id);
     if (account.disabled) {
       if (known && !known.disabled) await disable(known);
-      else if (known) await mark(known.userId, { checkedAt: now() });
+      else if (known) {
+        if (known.bound) await deps.pauseWork?.(known.userId);
+        await mark(known.userId, { checkedAt: now() });
+      }
       throw new AccountRefusedError("disabled");
     }
     if (known?.disabled && known.checkedAt > asked)
@@ -353,6 +376,7 @@ export function createAccountService(deps: {
       await restoreTenant(database, userId, ACCOUNT_REVOKER);
       await audit("platform.tenant_restored", userId);
     }
+    if (link.disabled && bound) await deps.pauseWork?.(userId);
     if (!bound) await syncPlan(userId, account.id);
     const marked = await mark(
       userId,
@@ -376,6 +400,37 @@ export function createAccountService(deps: {
     if (await isAccessRevoked(database, userId))
       throw new AccountRefusedError("disabled");
     return link;
+  }
+
+  let caughtUp = false;
+  /**
+   * 起来后先补停一遍已经断开的人：退回旧程序期间用邮箱新建的任务没有登录为证，旧程序也不知道要停，等每天一次的
+   * 重查太久，那之前页面上一直开着、到点却不跑。有人没停成就下一趟再来，不耽误巡查别人。
+   */
+  async function catchUp(): Promise<void> {
+    if (caughtUp || !deps.pauseWork) return;
+    const cut = await asPlatform(() =>
+      database
+        .select({ userId: xiongbaoAccountLinks.userId, email: users.email })
+        .from(xiongbaoAccountLinks)
+        .innerJoin(users, eq(users.id, xiongbaoAccountLinks.userId))
+        .where(eq(xiongbaoAccountLinks.disabled, true)),
+    );
+    let missed = 0;
+    for (const { userId, email } of cut) {
+      if (isAccountEmail(email)) continue;
+      await deps.pauseWork(userId).catch((error: unknown) => {
+        missed += 1;
+        console.error(
+          JSON.stringify({
+            type: "account-work-not-paused",
+            userId,
+            error: error instanceof Error ? error.name : "UnknownError",
+          }),
+        );
+      });
+    }
+    caughtUp = missed === 0;
   }
 
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
@@ -464,6 +519,7 @@ export function createAccountService(deps: {
     /** 巡查一批该重查的人：登录着的每几分钟，没登录的每小时，已停用的每天。 */
     async sweep(): Promise<{ checked: number; unreachable: number }> {
       await lapsePlans();
+      await catchUp();
       const at = now().getTime();
       const due = await asPlatform(() =>
         database

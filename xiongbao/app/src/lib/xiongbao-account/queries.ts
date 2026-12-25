@@ -3,7 +3,11 @@ import {
   type QueryClient,
   queryOptions,
 } from "@tanstack/react-query";
+import { automationKeys } from "@/lib/automations/queries";
+import { autonomousKeys } from "@/lib/autonomous/queries";
 import { client } from "@/lib/client";
+import { responsibilityKeys } from "@/lib/responsibilities";
+import { routineKeys } from "@/lib/routines/queries";
 
 /** 我的账户绑没绑熊宝账号。 */
 export type AccountLink = {
@@ -69,5 +73,56 @@ export function settleAccountLinkMutationOptions(queryClient: QueryClient) {
       });
     },
     onSettled: () => queryClient.invalidateQueries({ queryKey: linkKey }),
+  });
+}
+
+/** 熊宝账号停用或注销时替我暂停的一件任务（服务端 `paused-work.ts`）。 */
+export type PausedWork = {
+  kind: "routine" | "automation" | "goal";
+  id: string;
+  title: string;
+  instruction: string | null;
+  schedule: { cron: string; timezone: string } | null;
+  /** 用熊宝账号登录安排的，还是看不出是用哪种登录安排的。 */
+  reason: "xiongbao" | "unknown";
+  /** 空着的是刚好撞上停用、还没来得及关掉的，它到点也不会开工。 */
+  pausedAt: string | null;
+};
+
+const PAUSED_PATH = "/api/xiongbao-account/paused-work";
+const pausedKey = ["xiongbao-account", "paused-work"] as const;
+
+/** 暂停了哪些任务，和这次登录能不能恢复它们：只认原来的登录方式。 */
+export function pausedWorkQueryOptions() {
+  return queryOptions({
+    queryKey: pausedKey,
+    queryFn: async (): Promise<{ items: PausedWork[]; canResume: boolean }> =>
+      (
+        await client(PAUSED_PATH, {
+          fallback: "读不到暂停的任务，请刷新再试。",
+        })
+      ).json(),
+  });
+}
+
+/** 恢复一件，答它下一次什么时候跑；没有定时的是 null。 */
+export function resumePausedWorkMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: ({ kind, id }: PausedWork) =>
+      client<string | null>(`${PAUSED_PATH}/resume`, "nextRunAt", {
+        method: "POST",
+        body: { kind, id },
+        fallback: "没能恢复，请再试一次。",
+      }),
+    onSettled: () =>
+      Promise.all(
+        [
+          pausedKey,
+          routineKeys.all,
+          automationKeys.all,
+          responsibilityKeys.all,
+          autonomousKeys.all,
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+      ),
   });
 }

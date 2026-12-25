@@ -2,6 +2,7 @@ import { IconLink } from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { PageRows } from "@/components/layout/page-shell";
+import { PausedWorkList } from "@/components/settings/paused-work";
 import { SettingsSection } from "@/components/settings/settings-section";
 import { Button } from "@/components/ui/button";
 import {
@@ -143,6 +144,7 @@ export function XiongbaoAccountSection({
           ) : null}
         </Item>
       </PageRows>
+      {link?.account ? <PausedWorkList /> : null}
       <Dialog onOpenChange={setOpen} open={open}>
         <DialogContent>
           <DialogHeader>

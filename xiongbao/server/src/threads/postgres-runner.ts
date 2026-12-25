@@ -66,6 +66,7 @@ import {
 } from "../tenant/context";
 import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
 import { runErrorCode } from "../wire-codes";
+import { accountCut } from "../xiongbao-account/sign-in";
 import { isModelFree } from "./model-free";
 import {
   FLUSH_EVERY_EVENTS,
@@ -820,6 +821,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // Read in the same breath and for the same reason: unset for every turn a person sends.
     const lane = runnerLane.getStore();
     const signIn = currentSignIn(tenant).catch(() => "unknown" as const);
+    /*
+     * A person whose 熊宝 sign-in alone is cut keeps what they do through their own sign-in. Any other turn
+     * accepted while it was good (false here) ends with it, whether it has started or not. One that arrives
+     * after the cut from elsewhere (a chat app) is not the cut's to stop. Undefined is no such link.
+     */
+    const accountWasGood = signIn.then((via) =>
+      via === "own"
+        ? undefined
+        : accountCut(this.database, tenant).catch(() => false),
+    );
     // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
@@ -950,9 +961,15 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         // Refused before anything is written for it. From here on `stopIfRevoked` (in `stream`) watches.
         if (await isAccessRevoked(this.database, tenant))
           throw new ThreadUnavailableError();
-        return { followed, receiptAsked };
+        const endsWithAccount = (await accountWasGood) === false;
+        if (
+          (endsWithAccount || (await signIn) === "xiongbao") &&
+          (await accountCut(this.database, tenant))
+        )
+          throw new ThreadUnavailableError();
+        return { followed, receiptAsked, endsWithAccount };
       })().then(
-        ({ followed, receiptAsked }) => {
+        ({ followed, receiptAsked, endsWithAccount }) => {
           if (closed) {
             enter();
             return;
@@ -973,6 +990,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               idleOnly,
               personChat,
               settledStays,
+              endsWithAccount,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
@@ -1060,6 +1078,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     personChat = false,
     /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
     settledStays = false,
+    /** Accepted while the person's 熊宝 sign-in was good and not through their own: a cut ends it. */
+    endsWithAccount = false,
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1312,7 +1332,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const stopIfRevoked = async () => {
         try {
-          if (await isAccessRevoked(this.database, tenant))
+          if (
+            (await isAccessRevoked(this.database, tenant)) ||
+            (endsWithAccount && (await accountCut(this.database, tenant)))
+          )
             await super.stop({ threadId, runId, ...storeScope(threadId) });
         } catch (error) {
           console.error("access check of a running turn failed", error);

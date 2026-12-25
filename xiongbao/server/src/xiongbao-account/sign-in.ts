@@ -135,6 +135,12 @@ export async function signInOfWork(
   return { via, cut: link?.disabled === true && via !== "own" };
 }
 
+/** 绑着的熊宝账号现在是不是断开的；没绑过的答 undefined。 */
+export const accountCut = async (
+  database: Database,
+  userId: string,
+): Promise<boolean | undefined> => (await linkOf(database, userId))?.disabled;
+
 export const WORK_CUT_REASON =
   "熊宝账号已停用或注销，这个任务已暂停。用原来的登录复核后可以恢复。";
 
