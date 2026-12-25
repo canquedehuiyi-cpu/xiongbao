@@ -20,6 +20,7 @@ import {
   runHelpRequest,
   runNavigation,
 } from "@/lib/computers/handoff";
+import { appCallFailed, appCallText } from "@/lib/plugins/tool-result";
 import {
   COMMAND_TIMEOUT_DESCRIPTION,
   type ComputerMachine,
@@ -1407,19 +1408,28 @@ function LocalTools() {
       ),
     render: ({ args, result, status }) => {
       const outcome = outcomeOf(result) as LocalOutcome;
+      const failedInside = appCallFailed("computer_app_call", outcome);
       return (
         <ActionLine
           running={status !== "complete"}
           label="调用了本机应用"
           attempted="调用本机应用"
-          detail={localDetail(outcome, () =>
-            typeof args?.app === "string" && typeof args?.tool === "string"
-              ? `${args.app} · ${args.tool}`
-              : undefined,
+          detail={localDetail(
+            outcome,
+            () =>
+              [
+                typeof args?.app === "string" && typeof args?.tool === "string"
+                  ? `${args.app} · ${args.tool}`
+                  : undefined,
+                // 调用到了，是应用自己说没做成：把它的话写在后面。
+                failedInside ? appCallText(outcome) : undefined,
+              ]
+                .filter(Boolean)
+                .join(" · ") || undefined,
           )}
           declined={outcome.declined === true}
           refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
+          failed={didNotWork(outcome) || failedInside}
         />
       );
     },

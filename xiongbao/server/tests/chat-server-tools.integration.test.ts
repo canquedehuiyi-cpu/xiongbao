@@ -9,6 +9,7 @@ import {
 import { randomUUID } from "node:crypto";
 import type { RunAgentInput } from "@ag-ui/client";
 import { type ChatCompletionRequest, LLMock } from "@copilotkit/aimock";
+import { CUT_OFF_BY_TIME } from "@xiongbao/shared/approval-outcomes";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { eq, inArray, sql } from "drizzle-orm";
@@ -518,7 +519,8 @@ describe("a chat that hands its computer tools to the server", () => {
     const messages = await storedMessages(threadId);
     const answered = messages.filter((message) => message.role === "tool");
     expect(answered).toHaveLength(1);
-    expect(answered[0]?.content).toContain("没有执行");
+    // It was on its way to the computer: what it did there is not known, and is not said to be.
+    expect(answered[0]?.content).toContain(CUT_OFF_BY_TIME);
     expect(messages.at(-1)?.content).toContain("继续");
   });
 

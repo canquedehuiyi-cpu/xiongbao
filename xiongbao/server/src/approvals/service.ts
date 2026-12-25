@@ -6,6 +6,7 @@ import {
   DECLINED_BY_PERSON,
   HANDLED_BY_PERSON,
   NOT_DONE,
+  notCarriedOut,
   notDoneOnRecheck,
   OUTCOME_UNKNOWN,
   WITHDRAWN_APPROVALS_OFF,
@@ -1532,7 +1533,7 @@ export function createApprovalService(
           const content =
             request.status === "consumed"
               ? APPROVAL_OUTCOME_UNKNOWN
-              : `This action could not be carried out: ${reason.slice(0, 300)}. It was not run by this recovery attempt.`;
+              : notCarriedOut(reason);
           result = { content, error: content };
           if (!(await store.saveResult(ownerUserId, id, result))) return;
         }
@@ -1552,7 +1553,7 @@ export function createApprovalService(
         const content =
           request.status === "consumed"
             ? APPROVAL_OUTCOME_UNKNOWN
-            : `This action could not be carried out: ${reason}. It was not run by this recovery attempt.`;
+            : notCarriedOut(reason);
         if (
           !(await freshOperation(() =>
             prepared.commit({ content, error: content }),

@@ -30,6 +30,7 @@
  * one replica needs a thread to stay on one of them (session affinity); see docs/restart-recovery.md.
  */
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import { CUT_OFF_BY_RESTART } from "@xiongbao/shared/approval-outcomes";
 import { and, asc, eq, sql } from "drizzle-orm";
 import {
   INTERRUPTED_NOTICE,
@@ -55,8 +56,7 @@ export const INTERRUPT_SWEEP_MS = 15_000;
 export { INTERRUPTED_NOTICE, TURN_INTERRUPTED_EVENT };
 
 /** What a tool call that was running when the process stopped is answered with. */
-export const INTERRUPTED_CALL =
-  "服务重启时这一步正在执行，可能已经做了一部分，系统没有重新执行它。";
+export const INTERRUPTED_CALL = CUT_OFF_BY_RESTART;
 
 export type InterruptDeps = {
   database: Database;

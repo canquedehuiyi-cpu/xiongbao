@@ -408,7 +408,10 @@ export function resultFacts(result: string | undefined): {
     facts.elapsedMs = elapsedMs;
   if (typeof exitCode === "number" && Number.isInteger(exitCode))
     facts.exitCode = exitCode;
-  const reason = failureLine(error) ?? failureLine(stderr);
+  // 审批服务写给员工的那句话，换成给主人看的说法。
+  const reason =
+    failureLine(typeof error === "string" ? outcomeForPerson(error) : error) ??
+    failureLine(stderr);
   if (reason) facts.failure = reason;
   return facts;
 }

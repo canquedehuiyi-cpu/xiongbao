@@ -1,8 +1,12 @@
 import {
+  CUT_OFF_BY_RESTART,
+  CUT_OFF_BY_STOP,
+  CUT_OFF_BY_TIME,
   doneByPerson,
   NOT_DONE,
   OUTCOME_UNKNOWN,
   outcomeForPerson,
+  saysNotCarriedOut,
 } from "@xiongbao/shared/approval-outcomes";
 import { desktopMessage } from "@xiongbao/shared/desktop-control";
 
@@ -153,10 +157,11 @@ export function refusalOf(answer: string | undefined): Refusal | undefined {
   if (answer === undefined) return undefined;
   const marked = answer.startsWith(REFUSAL_MARKER);
   const reason = marked ? answer.slice(REFUSAL_MARKER.length).trim() : answer;
-  // 文件夹工具门把当场抛出的拒绝也包成「没能完成」，剥掉这层再认是不是主人拒绝的那句话。
+  // 文件夹工具门把当场抛出的拒绝也包成「没能完成」，电脑工具包成 `{ok:false, error}`（主人拒绝过以后，
+  // 员工又要做同样的事），剥掉这层再认是不是主人拒绝的那句话。
   const unwrapped = reason.startsWith(HOST_NOT_COMPLETED)
     ? reason.slice(HOST_NOT_COMPLETED.length)
-    : reason;
+    : (bareError(reason) ?? reason);
   if (unwrapped.trim() === DECLINED_BY_PERSON)
     return { reason: DECLINED_FOR_PERSON, declined: true };
   return marked ? { reason, declined: false } : undefined;
@@ -282,13 +287,62 @@ function objectIn(answer: string): Record<string, unknown> | undefined {
   }
 }
 
+/** 整条答复只是 `{ok:false, error}` 时的那句 error：我们自己的工具抛错时就这么答，没有别的内容。 */
+function bareError(answer: string): string | undefined {
+  const { ok, error, ...rest } = objectIn(answer) ?? {};
+  return ok === false &&
+    typeof error === "string" &&
+    error.trim() &&
+    Object.keys(rest).length === 0
+    ? error
+    : undefined;
+}
+
+/** 本机应用自己说这次调用失败了：服务器原样带回它的答复，外层仍是 `ok: true`。 */
+export function appCallFailed(name: string, result: unknown): boolean {
+  return (
+    name === "computer_app_call" &&
+    typeof result === "object" &&
+    result !== null &&
+    (result as { isError?: unknown }).isError === true
+  );
+}
+
+/** 本机应用的答复里的文字部分。 */
+export function appCallText(result: unknown): string | undefined {
+  const { content } = (result ?? {}) as { content?: unknown };
+  if (!Array.isArray(content)) return undefined;
+  const text = content
+    .map((part) => (part as { text?: unknown } | null)?.text)
+    .filter((part): part is string => typeof part === "string")
+    .join("\n")
+    .trim();
+  return text || undefined;
+}
+
 /**
- * 答复是不是在说「不知道做成没有」：审批服务的那一句、设备端的那一句，或者服务器和电脑断了线
- * （`server/src/devices/channel.ts` 的几句都以「outcome is unknown」收尾）。
+ * 主人按了停止、或者这一轮时间到了，这一步还没等到结果。它要是在那台电脑上动手、或者调用了别家的应用，
+ * 请求可能已经到了，说「没有成功」会让人再做一遍。
+ */
+function cutOffWhileActing(name: string, answer: string): boolean {
+  const error = bareError(answer);
+  return (
+    (error === CUT_OFF_BY_STOP || error === CUT_OFF_BY_TIME) &&
+    (isDesktopStep(name) ||
+      name === "computer_app_call" ||
+      name.startsWith("host_") ||
+      name.startsWith("mcp__"))
+  );
+}
+
+/**
+ * 答复是不是在说「不知道做成没有」：审批服务的那一句、设备端的那一句、服务重启时留下的那一句，或者服务器
+ * 和电脑断了线（`server/src/devices/channel.ts` 的几句都以「outcome is unknown」收尾）。
  */
 function saysUnknown(answer: string): boolean {
   return (
     answer.includes(OUTCOME_UNKNOWN) ||
+    answer.includes(CUT_OFF_BY_RESTART) ||
     answer.includes(desktopMessage("outcome_unknown")) ||
     answer.includes("outcome is unknown")
   );
@@ -297,9 +351,10 @@ function saysUnknown(answer: string): boolean {
 /**
  * 服务端的一步到底做成了没有。
  *
- * 在 {@link toolResultFailed} 之外再认三样，以前它们都画成打了勾的「在你电脑上点击了」：
- * - 自己的工具答 `ok: false`（连接器的答复是别人的格式，不在此列）；
+ * 在 {@link toolResultFailed} 之外再认这几样，以前它们都画成打了勾的「在你电脑上点击了」：
+ * - 自己的工具答 `ok: false`（连接器的答复是别人的格式，不在此列），或者本机应用说自己失败了；
  * - 审批服务说这一步没有执行（`Not done` / `Not run`），或者不知道结果；
+ * - 这一步还没等到结果，服务就重启了、主人按了停止、或者时间到了；
  * - 桌面上动手的一步，只有答了 `ok: true`、或者主人自己做了，才算做了。它没做成时的答复有好几种
  *   说法（批准作废、电脑关着、断线、设备拒绝），以后还会多，所以认「做了」，不去数「没做」。
  *
@@ -311,10 +366,18 @@ export function stepOutcome(
 ): StepOutcome {
   if (result === undefined) return "done";
   const answer = asText(result);
-  const { ok } = objectIn(answer) ?? {};
+  const own = objectIn(answer);
+  if (appCallFailed(name, own)) return "failed";
+  const { ok } = own ?? {};
   if (ok === true || doneByPerson(answer)) return "done";
+  if (
+    cutOffWhileActing(name, answer) ||
+    bareError(answer) === CUT_OFF_BY_RESTART
+  )
+    return "unknown";
   const notDone =
     toolResultFailed(result) ||
+    saysNotCarriedOut(answer) ||
     isDesktopStep(name) ||
     (ok === false && !name.startsWith("mcp__") && !name.startsWith("acp/")) ||
     answer.trim() === NOT_DONE ||
@@ -325,22 +388,28 @@ export function stepOutcome(
   return saysUnknown(answer) ? "unknown" : "failed";
 }
 
-/** 不知道做成没有的一步，展开后给主人看的话。 */
+/** 在主人电脑上、不知道做成没有的一步，展开后给主人看的话。 */
 export const UNKNOWN_FOR_PERSON =
   "没有收到结果，不确定这一步有没有做成，也没有再做一次。请在电脑上看一眼。";
 
 /**
- * 没做成的一步，展开后给主人看的话：审批服务那句话的中文版；桌面上的一步再把 `error` 那一句从
- * JSON 里取出来。别的答复原样返回，它可能还带着输出，不能只剩一句。
+ * 没做成的一步，展开后给主人看的话：审批服务那句话的中文版；桌面上的一步、或者整条答复只有 `error`
+ * 一句的，再把那一句从 JSON 里取出来；本机应用说的是它自己的话。别的答复原样返回，它可能还带着输出，
+ * 不能只剩一句。
  */
 export function outcomeWords(
   name: string,
   outcome: StepOutcome,
   answer: string,
 ): string {
-  if (outcome === "unknown") return UNKNOWN_FOR_PERSON;
-  const error = isDesktopStep(name) ? objectIn(answer)?.error : undefined;
-  return typeof error === "string" && error.trim()
-    ? error
-    : outcomeForPerson(answer);
+  if (outcome === "unknown")
+    return name.startsWith("computer_") || name.startsWith("host_")
+      ? UNKNOWN_FOR_PERSON
+      : outcomeForPerson(OUTCOME_UNKNOWN);
+  const own = objectIn(answer);
+  if (appCallFailed(name, own)) return appCallText(own) ?? answer;
+  const error = isDesktopStep(name) ? own?.error : bareError(answer);
+  return outcomeForPerson(
+    typeof error === "string" && error.trim() ? error : answer,
+  );
 }

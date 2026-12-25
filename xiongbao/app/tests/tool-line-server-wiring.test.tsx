@@ -2,6 +2,10 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
+import {
+  ALREADY_WAITING,
+  DECLINED_BY_PERSON,
+} from "@xiongbao/shared/approval-outcomes";
 import { ServerToolLine } from "@/components/channels/chat-transcript";
 import { resultFacts } from "@/components/channels/tool-activity";
 import { queryClient } from "@/query-client";
@@ -144,4 +148,17 @@ test("a click on the person's computer that was not done never reads as done", (
 
   const done = line(click, { x: 1, y: 2 }, JSON.stringify({ ok: true }));
   expect(done.getByText("在你电脑上点击了")).toBeTruthy();
+});
+
+test("a step the person said no to, or has yet to answer, is told in their own words", () => {
+  const args = { command: "rm -rf build" };
+  const envelope = (error: string) => JSON.stringify({ ok: false, error });
+  const declined = line("computer_exec", args, envelope(DECLINED_BY_PERSON));
+  expect(declined.container.textContent).toContain("拒绝");
+  expect(declined.container.textContent).not.toContain("The person");
+  cleanup();
+
+  const waiting = line("computer_exec", args, envelope(ALREADY_WAITING));
+  expect(waiting.container.textContent).toContain("这一步已经在等你答复了。");
+  expect(waiting.container.textContent).not.toContain("identical request");
 });

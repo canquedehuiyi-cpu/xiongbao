@@ -82,6 +82,25 @@ export function notCarriedOut(reason: string): string {
 }
 
 /*
+ * What a call still running is answered with when its turn ends under it: the process stopped, the
+ * person pressed Stop, or the turn's time ran out. In Chinese from the start, for the Bot and the person
+ * alike. The step may already have reached the computer or the app, so none of them says it did not run.
+ */
+export const CUT_OFF_BY_RESTART =
+  "服务重启时这一步正在执行，可能已经做了一部分，系统没有重新执行它。";
+export const CUT_OFF_BY_STOP = "已停止，这一步没有执行完。";
+export const CUT_OFF_BY_TIME = "本轮时间已到，没有等到这一步的结果。";
+
+/** What {@link notCarriedOut} said until 0.2.28; saved conversations still have it. */
+const NOT_CARRIED_OUT_BEFORE =
+  /^This action could not be carried out: (.*)\. It was not run by this recovery attempt\.$/s;
+
+/** Whether a step's answer says it was approved, and its work ran out of tries. */
+export function saysNotCarriedOut(text: string): boolean {
+  return NOT_CARRIED_OUT_BEFORE.test(text.trim());
+}
+
+/*
  * 下面是给人看的那一半：上面那些写给员工（模型）的英文句子保持原样，人读到的换成中文。
  */
 const FOR_PERSON = new Map<string, string>([
@@ -130,6 +149,8 @@ const WHY_FOR_PERSON = new Map<string, string>([
 export function outcomeForPerson(text: string): string {
   const known = FOR_PERSON.get(text.trim());
   if (known) return known;
+  const before = NOT_CARRIED_OUT_BEFORE.exec(text.trim());
+  if (before) return `${NOT_DONE_FOR_PERSON}这一步没能完成（${before[1]}）。`;
   if (!text.startsWith("Not done:") && !text.startsWith("Not run:"))
     return text;
   const end = firstSentenceEnd(text);

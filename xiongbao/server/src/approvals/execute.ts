@@ -247,7 +247,8 @@ export function createApprovedActionExecutor(deps: ApprovedActionDependencies) {
         throw new ApprovalRefusedError(error.message);
       throw error;
     }
-    if (result.isError) throw new Error(result.text);
+    // In the live call's words, so the step reads as the failure it was, and the vendor's text as theirs.
+    if (result.isError) throw new Error(deps.answer(result));
     return deps.answer(result);
   };
 }
