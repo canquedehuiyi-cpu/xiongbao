@@ -1,0 +1,129 @@
+# 熊宝账号、绑定原有账户和手机任务的组合回归，用真镜像跑：已发布的旧镜像建库、造老用户，本分支接手同一份数据，
+# 再退回、再升级（xiongbao/scripts/ci/account-rehearsal.ts 写着查哪些）。跑两遍：一遍是本分支的完整镜像；一遍是旧镜像
+# 盖上从本分支镜像里取出的程序包，和联调测试站的装法一样。
+#
+# 程序包由 xiongbao/scripts/ci/test-program.sh 做，这里做两次，内容必须一样。包、校验值和两遍的记录都放在这次运行的
+# 附件里。什么都不推送、不发布；旧镜像按它发布时记下的校验值从 GHCR 下载，不用登录。
+name: 熊宝账号组合回归（测试镜像）
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/account-rehearsal.yml
+      - xiongbao/Dockerfile
+      - xiongbao/scripts/ci/account-rehearsal.ts
+      - xiongbao/scripts/ci/test-program.sh
+      - xiongbao/server/drizzle/**
+      - xiongbao/server/src/phone-tasks/**
+      - xiongbao/server/src/xiongbao-account/**
+  workflow_dispatch:
+    inputs:
+      from_tag:
+        description: 从哪个已发布版本升级（它的镜像建库，也是程序包盖在上面的那个）
+        type: string
+        default: v0.2.28
+
+permissions:
+  contents: read
+
+concurrency:
+  group: account-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: xiongbao
+
+jobs:
+  rehearsal:
+    name: 从 ${{ inputs.from_tag || 'v0.2.28' }} 升级
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      FROM_TAG: ${{ inputs.from_tag || 'v0.2.28' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 分支自己的提交，不是和目标分支临时合出来的那个；要完整历史，才认得出程序最后是哪个提交改的。
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: 下载旧镜像（发布时记下的 GHCR 校验值）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$FROM_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::不是发布标签：'$FROM_TAG'"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/from" "$RUNNER_TEMP/test-program" "$RUNNER_TEMP/docker-config"
+          gh release download "$FROM_TAG" -R "$GITHUB_REPOSITORY" --pattern container-images.json --dir "$RUNNER_TEMP/from"
+          reference="$(jq -er '.ghcr.reference' "$RUNNER_TEMP/from/container-images.json")"
+          if [[ ! "$reference" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::$FROM_TAG 的 container-images.json 里没有 GHCR 校验值：'$reference'"
+            exit 1
+          fi
+          printf '{}\n' > "$RUNNER_TEMP/docker-config/config.json"
+          DOCKER_CONFIG="$RUNNER_TEMP/docker-config" docker pull -q "$reference"
+          echo "OLD_IMAGE=$reference" >> "$GITHUB_ENV"
+      - name: 做测试镜像和程序包
+        run: |
+          set -euo pipefail
+          bash scripts/ci/test-program.sh "$RUNNER_TEMP/test-program"
+          . <(sed -n 's/^程序提交=/program=/p' "$RUNNER_TEMP/test-program/PROGRAM")
+          echo "NEW_IMAGE=xiongbao-test:${program:0:8}" >> "$GITHUB_ENV"
+          echo "旧镜像=$OLD_IMAGE" >> "$RUNNER_TEMP/test-program/PROGRAM"
+          mkdir "$RUNNER_TEMP/program"
+          tar -xJf "$RUNNER_TEMP/test-program/overlay-${program:0:8}.tar.xz" -C "$RUNNER_TEMP/program"
+      # 依赖重新装、程序重新编译，不用上一步的缓存。
+      - name: 再做一次，内容要一样
+        env:
+          TEST_PROGRAM_BUILD_ARGS: --no-cache-filter deps,server-bundle,runtime-src,app-build
+        run: |
+          set -euo pipefail
+          bash scripts/ci/test-program.sh "$RUNNER_TEMP/again"
+          diff "$RUNNER_TEMP/test-program/FILES" "$RUNNER_TEMP/again/FILES"
+          diff "$RUNNER_TEMP/test-program/SHA256SUMS" "$RUNNER_TEMP/again/SHA256SUMS"
+      # 程序包只有七个目录。别处要是也变了，旧镜像盖上程序包就不等于本分支的镜像，联调测试站也就不能这样装。
+      - name: 除了这七个目录，两个镜像的程序和依赖一样
+        run: |
+          set -euo pipefail
+          for image in "$OLD_IMAGE" "$NEW_IMAGE"; do
+            docker run --rm --entrypoint sh "$image" -c '
+              cd / && find app licenses etc/s6-overlay usr/local/sbin -type f \
+                ! -path "app/server/dist/*" ! -path "app/server/drizzle/*" ! -path "app/server/scripts/*" \
+                ! -path "app/app/dist/*" ! -path "app/shared/*" ! -path "app/toolkit/*" ! -path "app/examples/*" \
+                -print0 | LC_ALL=C sort -z | xargs -0 sha256sum' > "$RUNNER_TEMP/rest-$([ "$image" = "$OLD_IMAGE" ] && echo old || echo new).txt"
+          done
+          wc -l "$RUNNER_TEMP"/rest-*.txt
+          diff "$RUNNER_TEMP/rest-old.txt" "$RUNNER_TEMP/rest-new.txt"
+      - name: 组合回归，本分支的完整镜像
+        run: |
+          export E2E_CHROME_PATH="$(command -v google-chrome-stable || command -v google-chrome)"
+          bun scripts/ci/account-rehearsal.ts "$OLD_IMAGE" "$NEW_IMAGE" "$RUNNER_TEMP/rehearsal/image"
+      - name: 组合回归，旧镜像盖上程序包
+        run: |
+          export E2E_CHROME_PATH="$(command -v google-chrome-stable || command -v google-chrome)"
+          bun scripts/ci/account-rehearsal.ts "$OLD_IMAGE" "$OLD_IMAGE" "$RUNNER_TEMP/rehearsal/program" "$RUNNER_TEMP/program"
+      - name: 失败时打印容器日志（遮住密钥）
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/rehearsal/*/*.log; do
+            [ -f "$f" ] && bash scripts/ci/print-diagnostics.sh "$f" || true
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: account-rehearsal-evidence
+          path: ${{ runner.temp }}/rehearsal/
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-program
+          path: ${{ runner.temp }}/test-program/
+          if-no-files-found: error

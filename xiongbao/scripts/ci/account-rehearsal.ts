@@ -1,0 +1,940 @@
+/**
+ * 熊宝账号、绑定原有账户、手机任务，连同升级和退回，在真镜像里从头走一遍。
+ *
+ *   bun scripts/ci/account-rehearsal.ts <旧镜像> <新镜像> <证据目录> [程序包目录]
+ *
+ * 旧镜像是线上在用的已发布版本，用它建库、造老用户。新镜像接手同一份数据。给了第四个参数时，新程序不来自
+ * 新镜像，而是把解开的程序包只读盖在它上面，和联调测试站的装法一样（熊宝 AIGC 仓库 deploy/labtest）。
+ *
+ * 熊宝 AIGC、模型和搜索都是这里起的假服务：不连外网，不发短信，不花钱。设了 E2E_CHROME_PATH 就多走一段真浏览器。
+ * 只碰名字以 xb-account- 开头的容器和卷，开始前和结束后都会删掉它们；占用本机 3772 端口。
+ */
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { startMockModel } from "../e2e/employee-eval/mock-model";
+
+const [oldImage, newImage, evidenceDir, programDir] = process.argv.slice(2);
+if (!oldImage || !newImage || !evidenceDir) {
+  console.error(
+    "用法：bun scripts/ci/account-rehearsal.ts <旧镜像> <新镜像> <证据目录> [程序包目录]",
+  );
+  process.exit(2);
+}
+const evidence = resolve(evidenceDir);
+mkdirSync(evidence, { recursive: true });
+const resultFile = join(evidence, "result.txt");
+writeFileSync(resultFile, "");
+
+const BOX = "xb-account-app";
+const VOLUME = "xb-account-db";
+const SITE = "http://localhost:3772";
+const API = "/api/xiongbao-account";
+const PROGRAM_PARTS = [
+  "server/dist",
+  "server/drizzle",
+  "server/scripts",
+  "app/dist",
+  "shared",
+  "toolkit",
+  "examples",
+];
+const hex = () => randomBytes(32).toString("hex");
+const serviceKey = hex();
+const phoneKey = hex();
+const password = `rehearsal-${randomBytes(12).toString("hex")}`;
+/** 不许出现在日志里的东西，票据发一张记一张。 */
+const secrets = new Set([serviceKey, phoneKey, password]);
+
+let failures = 0;
+function say(line: string) {
+  console.log(line);
+  appendFileSync(resultFile, `${line}\n`);
+}
+function same(what: string, got: unknown, want: unknown) {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (!ok) failures += 1;
+  say(
+    ok
+      ? `ok - ${what}`
+      : `FAIL: ${what}：得到 ${JSON.stringify(got)}，应为 ${JSON.stringify(want)}`,
+  );
+}
+async function until<T>(
+  what: string,
+  seconds: number,
+  read: () => Promise<T>,
+  done: (value: T) => boolean,
+): Promise<T> {
+  const deadline = Date.now() + seconds * 1000;
+  for (;;) {
+    const value = await read();
+    if (done(value)) return value;
+    if (Date.now() > deadline)
+      throw new Error(
+        `${what}：${seconds} 秒内没等到，最后是 ${JSON.stringify(value)}`,
+      );
+    await Bun.sleep(1000);
+  }
+}
+
+// ---- 假的熊宝 AIGC、模型和搜索 ----------------------------------------------------------------------
+
+type Account = { id: string; userName: string; disabled: boolean };
+const accounts = new Map<string, Account>();
+const tickets = new Map<string, string>();
+/** 浏览器那一段里，AIGC 页面上登录着的是谁。 */
+let atAigc: Account | undefined;
+const SOURCE = "https://news.example.com/rehearsal";
+/** 要求里带「慢慢写」的，等放行了才答。 */
+let release = () => {};
+let held = Promise.resolve();
+const hold = () => {
+  held = new Promise((done) => {
+    release = done;
+  });
+};
+
+function newAccount(userName: string): Account {
+  const account = { id: randomUUID(), userName, disabled: false };
+  accounts.set(account.id, account);
+  return account;
+}
+function ticketFor(account: Account): string {
+  const ticket = hex();
+  tickets.set(ticket, account.id);
+  secrets.add(ticket);
+  return ticket;
+}
+const model = startMockModel((request) => {
+  const search = request.offeredTools.find((name) =>
+    name.endsWith("web_search"),
+  );
+  if (search && request.toolResultsSinceUser === 0)
+    return { tools: [{ name: search, arguments: { query: "演练" } }] };
+  return {
+    text: `先想一想。\n===答复===\n# 演练文档\n\n写好了，见[演练新闻](${SOURCE})。`,
+  };
+});
+async function aigc(path: string, request: Request): Promise<Response> {
+  if (request.headers.get("x-xiongbao-service-key") !== serviceKey)
+    return Response.json({}, { status: 401 });
+  const body = (await request.json()) as { ticket?: string; userId?: string };
+  let id = body.userId ?? "";
+  if (path === "exchange") {
+    id = tickets.get(body.ticket ?? "") ?? "";
+    tickets.delete(body.ticket ?? "");
+    if (!id) return Response.json({}, { status: 401 });
+  }
+  const account = accounts.get(id);
+  if (!account) return Response.json({}, { status: 404 });
+  if (account.disabled && path !== "user")
+    return Response.json({}, { status: 403 });
+  return Response.json({
+    data: path === "entitlement" ? { plan: "free", expiresAt: null } : account,
+  });
+}
+const standIns = Bun.serve({
+  hostname: "0.0.0.0",
+  port: 0,
+  idleTimeout: 255,
+  async fetch(request) {
+    const url = new URL(request.url);
+    const service = /^\/api\/multiTenant\/service\/(\w+)$/.exec(
+      url.pathname,
+    )?.[1];
+    if (service) return aigc(service, request);
+    if (url.pathname.startsWith("/v1/")) {
+      const body = request.method === "POST" ? await request.text() : undefined;
+      if (body?.includes("慢慢写")) await held;
+      return fetch(`${model.url}${url.pathname}`, {
+        method: request.method,
+        ...(body === undefined ? {} : { body }),
+      });
+    }
+    if (url.pathname === "/search")
+      return Response.json({
+        results: [
+          { title: "演练新闻", url: SOURCE, content: "一条假的搜索结果" },
+        ],
+      });
+    if (url.searchParams.get("open") === "employee" && atAigc) {
+      const to = new URL(
+        `${SITE}${API}/enter?aigc_ticket=${ticketFor(atAigc)}&redirect=/`,
+      );
+      const state = url.searchParams.get("state");
+      if (state) to.searchParams.set("state", state);
+      return Response.redirect(to.href, 302);
+    }
+    return new Response("没有", { status: 404 });
+  },
+});
+const standInUrl = `http://host.docker.internal:${standIns.port}`;
+
+// ---- 容器和数据库 -----------------------------------------------------------------------------------
+
+function docker(
+  args: string[],
+  options: { input?: string; mayFail?: boolean } = {},
+): string {
+  const run = Bun.spawnSync(["docker", ...args], {
+    stdin: Buffer.from(options.input ?? ""),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (run.exitCode !== 0 && !options.mayFail)
+    throw new Error(
+      `docker ${args[0]} 失败：${run.stderr.toString().slice(-500)}`,
+    );
+  return run.stdout.toString().trim();
+}
+const removeAll = () => {
+  docker(["rm", "-f", BOX], { mayFail: true });
+  docker(["volume", "rm", "-f", VOLUME], { mayFail: true });
+};
+
+const fixed = {
+  EMBEDDED_POSTGRES: "on",
+  EMBEDDED_COMPUTER: "off",
+  DO_NOT_TRACK: "1",
+  TENANT_RUNTIME: "device",
+  XIONGBAO_SINGLE_USER: "false",
+  XIONGBAO_RLS_ENFORCE: "refuse",
+  XIONGBAO_PUBLIC_URL: SITE,
+  BETTER_AUTH_URL: SITE,
+  TRUSTED_ORIGINS: SITE,
+  INITIAL_ADMIN_EMAILS: "admin@example.test",
+  BETTER_AUTH_SECRET: hex(),
+  KEY_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
+  OPENAI_BASE_URL: `${standInUrl}/v1`,
+  OPENAI_API_KEY: "fake",
+  BOT_MODEL: "fake-model",
+  XIONGBAO_SEARCH_PROVIDER: "searxng",
+  XIONGBAO_SEARCH_URL: standInUrl,
+};
+const accountOn = {
+  XIONGBAO_ACCOUNT_URL: standInUrl,
+  XIONGBAO_ACCOUNT_LOGIN_URL: `http://localhost:${standIns.port}/?open=employee`,
+  XIONGBAO_ACCOUNT_SERVICE_KEY: serviceKey,
+  XIONGBAO_ACCOUNT_ONLY: "false",
+  PHONE_MCP_KEY: phoneKey,
+};
+
+let runs = 0;
+let running = "";
+/** 起一个容器接手同一份数据；上一个先留日志再删。 */
+async function start(
+  which: "旧" | "新",
+  what: string,
+  settings: Record<string, string> = {},
+) {
+  stop();
+  runs += 1;
+  running = `${String(runs).padStart(2, "0")}-${which === "旧" ? "old" : "new"}`;
+  const mounts =
+    which === "新" && programDir
+      ? PROGRAM_PARTS.flatMap((part) => [
+          "-v",
+          `${resolve(programDir, part)}:/app/${part}:ro`,
+        ])
+      : [];
+  const env = Object.entries({ ...fixed, ...settings }).flatMap(
+    ([name, value]) => ["-e", `${name}=${value}`],
+  );
+  docker([
+    "run",
+    "-d",
+    "--name",
+    BOX,
+    "-p",
+    "127.0.0.1:3772:3001",
+    "--add-host",
+    "host.docker.internal:host-gateway",
+    "-v",
+    `${VOLUME}:/var/lib/postgresql`,
+    ...mounts,
+    ...env,
+    which === "旧" ? oldImage : newImage,
+  ]);
+  await until(
+    what,
+    300,
+    async () =>
+      (
+        await fetch(`${SITE}/health`, {
+          signal: AbortSignal.timeout(3000),
+        }).catch(() => undefined)
+      )?.status,
+    (status) => status === 200,
+  );
+  say(`ok - ${what}`);
+}
+function stop() {
+  if (!running) return;
+  const logs = Bun.spawnSync(["docker", "logs", BOX], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const text = logs.stdout.toString() + logs.stderr.toString();
+  writeFileSync(join(evidence, `${running}.log`), text);
+  const leaked = [...secrets].filter((secret) => text.includes(secret)).length;
+  if (leaked) {
+    failures += 1;
+    say(`FAIL: ${running} 的日志里出现了 ${leaked} 个密钥、密码或票据`);
+  }
+  docker(["rm", "-f", BOX]);
+  running = "";
+}
+/** 用库主或应用的身份跑 SQL。 */
+const sql = (
+  statements: string,
+  as: "MIGRATION_DATABASE_URL" | "DATABASE_URL" = "MIGRATION_DATABASE_URL",
+) =>
+  docker(
+    [
+      "exec",
+      "-i",
+      BOX,
+      "sh",
+      "-c",
+      `u=$(cat /run/s6/container_environment/${as}); exec /usr/lib/postgresql/16/bin/psql "$u" -X -q -A -t -v ON_ERROR_STOP=1`,
+    ],
+    { input: statements },
+  );
+
+const tableNames = () =>
+  sql(
+    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1;",
+  ).split("\n");
+
+/** 这几个人在每张表里的行：行数和内容校验值，没有行的不列。不分租户的表整张算。 */
+function rowsOf(people: Person[]): Record<string, string> {
+  const owned = new Set(
+    sql(
+      "SELECT table_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'tenant_id';",
+    ).split("\n"),
+  );
+  const ids = people.map(({ id }) => `'${id}'`).join(", ");
+  const query = tableNames()
+    .map(
+      (name) =>
+        `SELECT '${name}', count(*), md5(string_agg(r::text, '|' ORDER BY r::text)) FROM public."${name}" r${owned.has(name) ? ` WHERE tenant_id IN (${ids})` : ""} HAVING count(*) > 0;`,
+    )
+    .join("\n");
+  return Object.fromEntries(
+    sql(query)
+      .split("\n")
+      .map((line) => {
+        const [name = "", rows, sum] = line.split("|");
+        return [name, `${rows} ${sum}`];
+      }),
+  );
+}
+
+// ---- 浏览器里的人，和手机服务端 ---------------------------------------------------------------------
+
+// biome-ignore lint/suspicious/noExplicitAny: 答复长什么样由每条检查自己认，认错了检查就不过。
+type Json = any;
+type Answer = { status: number; json: Json; to: string | null };
+type Browser = (
+  path: string,
+  body?: unknown,
+  method?: string,
+) => Promise<Answer>;
+/** 一个浏览器：自己记 cookie，不自动跳转。 */
+function browser(): Browser {
+  const jar = new Map<string, string>();
+  return async (path, body, method = body === undefined ? "GET" : "POST") => {
+    for (let tries = 0; ; tries += 1) {
+      const response = await fetch(SITE + path, {
+        method,
+        redirect: "manual",
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          origin: SITE,
+          cookie: [...jar].map((pair) => pair.join("=")).join("; "),
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      if (response.status === 429 && tries < 4) {
+        await Bun.sleep(16_000);
+        continue;
+      }
+      for (const line of response.headers.getSetCookie()) {
+        const [pair = ""] = line.split(";");
+        const at = pair.indexOf("=");
+        if (/max-age=0(;|$)/i.test(line)) jar.delete(pair.slice(0, at));
+        else jar.set(pair.slice(0, at), pair.slice(at + 1));
+      }
+      return {
+        status: response.status,
+        to: response.headers.get("location"),
+        json: await response.json().catch(() => null),
+      };
+    }
+  };
+}
+const who = async (open: Browser): Promise<string | undefined> =>
+  (await open("/api/auth/get-session")).json?.user?.id;
+const place = ({ to }: Answer) => {
+  const url = new URL(to ?? "/", SITE);
+  return url.origin === SITE ? url.pathname + url.search : "去熊宝登录";
+};
+
+type Person = { email: string; id: string; open: Browser };
+async function signUp(name: string): Promise<Person> {
+  const email = `${name}@example.test`;
+  const open = browser();
+  const made = await open("/api/auth/sign-up/email", { name, email, password });
+  if (made.status !== 200)
+    throw new Error(`建老用户 ${name} 失败：${made.status}`);
+  return { email, id: made.json.user.id, open };
+}
+/** 换一个新浏览器，用邮箱密码登录，答登录成了谁。 */
+async function byEmail(person: Person): Promise<string | undefined> {
+  person.open = browser();
+  await person.open("/api/auth/sign-in/email", {
+    email: person.email,
+    password,
+  });
+  return who(person.open);
+}
+const instructionsOf = async (open: Browser) =>
+  (await open("/api/settings/instructions")).json?.instructions;
+const write = (open: Browser, instructions: string) =>
+  open("/api/settings/instructions", { instructions }, "PUT");
+
+const enter = (open: Browser, account: Account, state?: string | null) =>
+  open(
+    `${API}/enter?aigc_ticket=${ticketFor(account)}&redirect=/${state ? `&state=${state}` : ""}`,
+  );
+const begin = async (open: Browser, link = false) =>
+  new URL(
+    (await open(`${API}/start${link ? "?link=1" : ""}`)).to ?? SITE,
+    SITE,
+  ).searchParams.get("state");
+/** 换一个新浏览器，用熊宝账号登录。 */
+async function byAccount(account: Account) {
+  const open = browser();
+  const back = await enter(open, account, await begin(open));
+  return { at: place(back), user: await who(open), open };
+}
+const said = ({ status, json }: Answer) => [status, json?.code ?? "ok"];
+const linkOf = async (person: Person) =>
+  (await person.open(`${API}/link`)).json?.link;
+const confirm = (person: Person, account: Account) =>
+  person.open(`${API}/link/confirm`, { account: account.id });
+/** 输密码、登录熊宝账号、带着票据回来，停在等确认。 */
+async function bringBack(person: Person, account: Account) {
+  const started = await person.open(`${API}/link/start`, { password });
+  if (started.status !== 200) return said(started);
+  return place(
+    await enter(person.open, account, await begin(person.open, true)),
+  );
+}
+
+async function phone(
+  account: Pick<Account, "id">,
+  name: string,
+  args: Record<string, unknown> = {},
+  key = phoneKey,
+) {
+  const response = await fetch(`${SITE}/api/phone/mcp`, {
+    method: "POST",
+    signal: AbortSignal.timeout(30_000),
+    headers: {
+      authorization: `Bearer ${key}`,
+      "x-xiongbao-user-id": account.id,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  const json: Json = await response.json().catch(() => ({}));
+  const text = json.result?.content?.[0]?.text;
+  return { http: response.status, ...(text ? JSON.parse(text) : json) };
+}
+const job = (kind: "document" | "research", request: string) => ({
+  requestId: randomUUID(),
+  kind,
+  request,
+});
+const finished = (account: Account, taskId: string, seconds = 60) =>
+  until(
+    "手机任务做完",
+    seconds,
+    () => phone(account, "getTask", { taskId }),
+    ({ status }) => !["queued", "running"].includes(status),
+  );
+
+// ---- 开始 -------------------------------------------------------------------------------------------
+
+/** 新程序自己带的迁移：编号对校验值，和迁移程序记的一样。 */
+const journal = (
+  JSON.parse(readFileSync("server/drizzle/meta/_journal.json", "utf8")) as {
+    entries: { tag: string }[];
+  }
+).entries;
+const LAST = "0014_phone_tasks";
+const UNDO_0014 =
+  readFileSync(`server/drizzle/${LAST}.sql`, "utf8")
+    .match(/DROP TABLE [^;]+;/g)
+    ?.join("\n") ?? "";
+const ledger = () =>
+  Number(sql("SELECT count(*) FROM drizzle.__drizzle_migrations;"));
+
+async function rehearse() {
+  say("# 一、旧版建库，造老用户");
+  await start("旧", "旧版在新卷上启动");
+  const [zhang, li, wang, zhao] = [
+    await signUp("zhang"),
+    await signUp("li"),
+    await signUp("wang"),
+    await signUp("zhao"),
+  ];
+  for (const person of [zhang, wang, zhao])
+    await person.open("/api/me/onboarding", { completed: true });
+  await write(zhang.open, "老内容：说话简短");
+  same(
+    "老用户建了群组",
+    (await zhang.open("/api/waker-groups", { name: "老群组" })).status,
+    201,
+  );
+  same(
+    "老用户建了员工",
+    (
+      await zhang.open("/api/agents", {
+        name: "老员工",
+        title: "演练",
+        roleDescription: "只用来演练。",
+        visibility: "private",
+      })
+    ).status,
+    201,
+  );
+  same(
+    "老用户 li 没做完引导",
+    (await li.open("/api/me")).json.user.onboarding.completedAt,
+    null,
+  );
+  // 每次启动都会补记几样（例如哪些群组整理过），先让旧版自己补完，后面的差别才都是升级带来的。
+  await start("旧", "旧版重启一次");
+  const oldLedger = ledger();
+  const oldTables = tableNames();
+  const everyone = [zhang, li, wang, zhao];
+  const before = rowsOf(everyone);
+
+  say("# 二、升级，熊宝账号不设（和线上现在一样）");
+  await start("新", "新版接手旧版的卷");
+  const added = tableNames().filter((name) => !oldTables.includes(name));
+  same(
+    "迁移只多了这一条",
+    [ledger() - oldLedger, journal.length - oldLedger, journal.at(-1)?.tag],
+    [1, 1, LAST],
+  );
+  same("多出来的表只有两张", added, ["phone_tasks", "xiongbao_account_links"]);
+  const after = rowsOf(everyone);
+  say(`老用户有数据的表：${Object.keys(before).join("、")}`);
+  same(
+    "升级前后，老用户在每张表里的行一个字没变",
+    [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
+      (name) => before[name] !== after[name],
+    ),
+    [],
+  );
+  same(
+    "应用身份仍受行级隔离",
+    sql(
+      "SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user;",
+      "DATABASE_URL",
+    ),
+    "xiongbao_app|f|f",
+  );
+  same("升级前的登录还有效", await who(zhang.open), zhang.id);
+  same(
+    "没设就没有熊宝登录，也没有手机入口",
+    [
+      (await zhang.open("/api/capabilities")).json.xiongbaoAccount ?? null,
+      (await browser()(`${API}/start`)).status,
+      (await phone({ id: randomUUID() }, "getQuota")).http,
+    ],
+    [null, 404, 404],
+  );
+
+  say("# 三、打开熊宝账号，不强制");
+  await start("新", "带着熊宝账号的设置重启", accountOn);
+  same(
+    "登录页有熊宝账号，不强制",
+    (await browser()("/api/capabilities")).json.xiongbaoAccount,
+    { only: false },
+  );
+  same(
+    "老用户用邮箱密码照常登录",
+    [
+      await byEmail(zhang),
+      await byEmail(li),
+      await byEmail(wang),
+      await byEmail(zhao),
+    ],
+    [zhang.id, li.id, wang.id, zhao.id],
+  );
+  const busy = newAccount("busy");
+  const first = await byAccount(busy);
+  same(
+    "熊宝账号第一次登录，建一个新工作区",
+    [first.at, typeof first.user],
+    ["/", "string"],
+  );
+  same("再登录还是同一个", (await byAccount(busy)).user, first.user);
+  const stranger = browser();
+  same(
+    "别人的链接不带 state：不登录，自己去走一趟",
+    [place(await enter(stranger, busy)), await who(stranger)],
+    ["去熊宝登录", undefined],
+  );
+  same(
+    "别人的链接带编的 state：不登录",
+    [place(await enter(stranger, busy, hex())), await who(stranger)],
+    ["/sign?account=expired", undefined],
+  );
+
+  say("# 四、老用户绑定");
+  const main = newAccount("zhang");
+  same(
+    "同名不会自动绑",
+    await linkOf(zhang).then((link) => [link?.account, link?.pending]),
+    [null, null],
+  );
+  same(
+    "密码不对，不让开始",
+    said(await zhang.open(`${API}/link/start`, { password: "wrong-password" })),
+    [403, "password"],
+  );
+  same(
+    "去熊宝登录回来，停在设置页等确认",
+    await bringBack(zhang, main),
+    "/settings",
+  );
+  same("还没确认，不算绑", (await linkOf(zhang)).account, null);
+  same(
+    "同时确认八次，都答绑好了",
+    (
+      await Promise.all(Array.from({ length: 8 }, () => confirm(zhang, main)))
+    ).map(({ status }) => status),
+    Array(8).fill(200),
+  );
+  same(
+    "只有一条对应",
+    sql(
+      `SELECT count(*), min(user_id) FROM xiongbao_account_links WHERE account_id = '${main.id}';`,
+    ),
+    `1|${zhang.id}`,
+  );
+  const entered = await byAccount(main);
+  same(
+    "用熊宝账号登录，进的是老工作区",
+    [entered.at, entered.user],
+    ["/", zhang.id],
+  );
+  same("老内容还在", await instructionsOf(entered.open), "老内容：说话简短");
+  same("邮箱密码也还能登录", await byEmail(zhang), zhang.id);
+  await bringBack(wang, main);
+  same("熊宝账号已属于别人：拒绝", said(await confirm(wang, main)), [
+    409,
+    "account_taken",
+  ]);
+  await write(first.open, "新工作区自己的内容");
+  await bringBack(wang, busy);
+  same(
+    "熊宝账号自己的工作区有内容：拒绝，不合并",
+    said(await confirm(wang, busy)),
+    [409, "account_in_use"],
+  );
+  same(
+    "它的内容没动",
+    await instructionsOf((await byAccount(busy)).open),
+    "新工作区自己的内容",
+  );
+  const wanted = newAccount("wanted");
+  await bringBack(wang, wanted);
+  await bringBack(zhao, wanted);
+  same(
+    "两个老用户同时抢一个熊宝账号：只有一个绑上",
+    (await Promise.all([confirm(wang, wanted), confirm(zhao, wanted)]))
+      .map(({ status }) => status)
+      .sort(),
+    [200, 409],
+  );
+
+  say("# 五、没做完引导的老用户");
+  const late = newAccount("li");
+  same(
+    "引导还没做完",
+    (await li.open("/api/me")).json.user.onboarding.completedAt,
+    null,
+  );
+  await bindUnfinished(li, late);
+  same(
+    "绑好了，用熊宝账号登录进的是老工作区",
+    (await byAccount(late)).user,
+    li.id,
+  );
+
+  say("# 六、手机任务");
+  same(
+    "密钥不对、没有这个账号",
+    [
+      (await phone(main, "getQuota", {}, hex())).http,
+      (await phone({ id: randomUUID() }, "getQuota")).http,
+    ],
+    [401, 404],
+  );
+  const paper = job("document", "写一份演练文档");
+  const made = await phone(main, "createTask", paper);
+  const again = await phone(main, "createTask", paper);
+  same(
+    "同一编号再派，还是同一件",
+    [typeof made.taskId, again.taskId === made.taskId, again.reused],
+    ["string", true, true],
+  );
+  same(
+    "同一编号换内容：拒绝",
+    (await phone(main, "createTask", { ...paper, request: "别的" })).error
+      ?.code,
+    "request_conflict",
+  );
+  const wrote = await finished(main, made.taskId);
+  same(
+    "写文档做完，边想边说的话不给手机",
+    [wrote.status, wrote.title, wrote.result?.content.startsWith("# 演练文档")],
+    ["succeeded", "演练文档", true],
+  );
+  const looked = await phone(
+    main,
+    "createTask",
+    job("research", "查一件演练的事"),
+  );
+  const found = await finished(main, looked.taskId);
+  same(
+    "查资料做完，来源是真搜到的网址",
+    [found.status, found.sources?.[0]?.title, found.sources?.[0]?.url],
+    ["succeeded", "演练新闻", SOURCE],
+  );
+  same("只算两次", (await phone(main, "getQuota")).today.used, 2);
+  same(
+    "任务归老用户",
+    sql(
+      `SELECT DISTINCT owner_user_id FROM phone_tasks WHERE request_id IN ('${paper.requestId}');`,
+    ),
+    zhang.id,
+  );
+  same(
+    "别的账号看不到",
+    (await phone(busy, "getTask", { taskId: made.taskId })).error?.code,
+    "not_found",
+  );
+  same(
+    "应用身份只看得到自己租户的行",
+    sql(
+      `SET app.tenant_id = '${li.id}'; SELECT count(*) FROM phone_tasks; SELECT count(*) FROM xiongbao_account_links;`,
+      "DATABASE_URL",
+    ),
+    "0\n1",
+  );
+  late.disabled = true;
+  const shut = await byAccount(late);
+  same(
+    "绑定的熊宝账号停用：马上不能再用它登录",
+    [shut.at, shut.user],
+    ["/sign?account=disabled", undefined],
+  );
+  same("原来的邮箱登录照常", await byEmail(li), li.id);
+
+  say("# 七、任务做到一半，容器被杀");
+  hold();
+  const slow = await phone(main, "createTask", job("document", "慢慢写一份"));
+  await until(
+    "任务开工",
+    60,
+    () => phone(main, "getTask", { taskId: slow.taskId }),
+    ({ status }) => status === "running",
+  );
+  docker(["kill", "--signal", "KILL", BOX]);
+  release();
+  await start("新", "被杀之后重新启动", accountOn);
+  same(
+    "没做完的接着做完",
+    (await finished(main, slow.taskId, 420)).status,
+    "succeeded",
+  );
+  same("只算一次", (await phone(main, "getQuota")).today.used, 3);
+  same("绑定还在", (await byAccount(main)).user, zhang.id);
+  // 手机入口隔几分钟才向账号服务重查一次，说好的是最多约五分钟。
+  await until(
+    "停用的账号，手机入口也关上",
+    300,
+    () => phone(late, "getQuota"),
+    ({ http, error }) => http === 403 && error?.code === "account_disabled",
+  );
+  say("ok - 停用的账号，手机入口也关上");
+
+  say("# 八、退回旧版，不动数据库");
+  await start("旧", "旧版直接接手新版用过的卷");
+  same(
+    "老用户都能登录，内容还在",
+    [await byEmail(zhang), await byEmail(li), await instructionsOf(zhang.open)],
+    [zhang.id, li.id, "老内容：说话简短"],
+  );
+  await write(zhang.open, "退回期间改的内容");
+  await start("新", "再升级回来", accountOn);
+  same("迁移没有重跑", ledger(), journal.length);
+  const back = await byAccount(main);
+  same(
+    "绑定、任务和退回期间改的内容都在",
+    [
+      back.user,
+      (await phone(main, "getTask", { taskId: made.taskId })).status,
+      await instructionsOf(back.open),
+    ],
+    [zhang.id, "succeeded", "退回期间改的内容"],
+  );
+
+  say("# 九、退回旧版，连 0014 一起撤");
+  sql(
+    `BEGIN;\n${UNDO_0014}\nDELETE FROM drizzle.__drizzle_migrations WHERE hash = '${new Bun.CryptoHasher("sha256").update(readFileSync(`server/drizzle/${LAST}.sql`)).digest("hex")}';\nCOMMIT;`,
+  );
+  await start("旧", "撤掉 0014 之后，旧版启动");
+  same(
+    "账本和表都回到旧版",
+    [ledger(), tableNames().join()],
+    [oldLedger, oldTables.join()],
+  );
+  same(
+    "老用户都能登录",
+    [await byEmail(zhang), await byEmail(li)],
+    [zhang.id, li.id],
+  );
+  await start("新", "再升级，0014 重新跑", accountOn);
+  same(
+    "账本和表又齐了",
+    [ledger(), tableNames().length],
+    [journal.length, oldTables.length + added.length],
+  );
+  const unbound = await byAccount(main);
+  same(
+    "撤掉 0014 会丢掉绑定：熊宝账号进的是新工作区",
+    [unbound.at, unbound.user === zhang.id],
+    ["/", false],
+  );
+  same(
+    "原来的内容还在",
+    [await byEmail(zhang), await instructionsOf(zhang.open)],
+    [zhang.id, "退回期间改的内容"],
+  );
+  await bringBack(zhang, main);
+  same(
+    "重新绑一次就回到老工作区",
+    [said(await confirm(zhang, main)), (await byAccount(main)).user],
+    [[200, "ok"], zhang.id],
+  );
+}
+
+/** 没做完引导的人打不开设置，从引导页下方出去绑。没有浏览器时只走接口。 */
+async function bindUnfinished(person: Person, account: Account) {
+  const executablePath = process.env.E2E_CHROME_PATH;
+  if (!executablePath) {
+    say("没设 E2E_CHROME_PATH，引导页那一段只走接口");
+    await person.open("/api/me/onboarding", { completed: true });
+    await bringBack(person, account);
+    await confirm(person, account);
+    return;
+  }
+  const { chromium } = await import("playwright-core");
+  const chrome = await chromium.launch({
+    executablePath,
+    args: ["--no-sandbox"],
+  });
+  try {
+    atAigc = account;
+    const page = await (
+      await chrome.newContext({
+        locale: "zh-CN",
+        viewport: { width: 1280, height: 720 },
+      })
+    ).newPage();
+    await page.goto(`${SITE}/sign`);
+    const signedIn = await page.evaluate(
+      async (body) =>
+        (
+          await fetch("/api/auth/sign-in/email", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          })
+        ).status,
+      { email: person.email, password },
+    );
+    same("浏览器里用邮箱密码登录", signedIn, 200);
+    await page.goto(`${SITE}/settings#xiongbao-account`);
+    const wayOut = page.getByRole("button", { name: "跳过引导，去绑定" });
+    await wayOut.waitFor();
+    same("打开设置，被引导页拦下", new URL(page.url()).pathname, "/onboarding");
+    await page.screenshot({ path: join(evidence, "onboarding.png") });
+    await wayOut.click();
+    await page.getByRole("button", { name: "绑定", exact: true }).click();
+    same(
+      "点「跳过引导，去绑定」，到了设置里的绑定",
+      new URL(page.url()).pathname,
+      "/settings",
+    );
+    await page.getByLabel("这个账户现在的密码").fill(password);
+    await page.getByRole("button", { name: "去登录熊宝账号" }).click();
+    await page.getByRole("button", { name: "确认绑定" }).click();
+    await page.getByText(/已绑定「/).waitFor();
+    await page.screenshot({ path: join(evidence, "linked.png") });
+    const fresh = await (
+      await chrome.newContext({ locale: "zh-CN" })
+    ).newPage();
+    await fresh.goto(`${SITE}/sign`);
+    await fresh.getByText("用熊宝账号登录").click();
+    await fresh.waitForURL(`${SITE}/`);
+    same(
+      "浏览器里用熊宝账号登录，进的是老用户",
+      await fresh.evaluate(
+        async () => (await (await fetch("/api/me")).json()).user.email,
+      ),
+      person.email,
+    );
+  } finally {
+    atAigc = undefined;
+    await chrome.close();
+  }
+}
+
+removeAll();
+try {
+  await rehearse();
+} catch (error) {
+  failures += 1;
+  say(
+    `FAIL: 中途停下：${error instanceof Error ? error.message : String(error)}`,
+  );
+} finally {
+  stop();
+  removeAll();
+  standIns.stop(true);
+  model.stop();
+}
+say(failures === 0 ? "全部通过" : `${failures} 项没通过`);
+process.exit(failures === 0 ? 0 : 1);
