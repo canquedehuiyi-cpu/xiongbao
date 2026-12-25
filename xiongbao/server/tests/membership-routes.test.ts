@@ -60,7 +60,7 @@ function invitationStore(
     revoke: async (id) => (id === INVITATION.id ? INVITATION : undefined),
     forCode: async () => undefined,
     forVerifiedAddress: async () => undefined,
-    accept: async () => {},
+    accept: async () => undefined,
   };
   return { store, asked };
 }
@@ -283,6 +283,7 @@ describe("closing an account", () => {
   function closureStore(overrides: Partial<ClosureStore> = {}) {
     const closed: string[] = [];
     const tried: string[] = [];
+    const retired: string[] = [];
     const store: ClosureStore = {
       status: async () => ({ refusal: null, needsPassword: true }),
       passwordMatches: async (_userId, password) => {
@@ -293,13 +294,16 @@ describe("closing an account", () => {
         closed.push(userId);
         return null;
       },
+      retire: async (userId) => {
+        retired.push(userId);
+      },
       ...overrides,
     };
-    return { store, closed, tried };
+    return { store, closed, tried, retired };
   }
 
   test("takes the person's own address and password, and closes only them", async () => {
-    const { store, closed } = closureStore();
+    const { store, closed, retired } = closureStore();
     const { request, audited } = appWith({ closure: store });
     expect(await (await request(PATH)).json()).toEqual({
       available: true,
@@ -330,7 +334,7 @@ describe("closing an account", () => {
         )
       ).status,
     ).toBe(200);
-    expect(closed).toEqual([ME.id]);
+    expect([closed, retired]).toEqual([[ME.id], [ME.id]]);
     expect(audited.map((event) => event.eventType)).toEqual([
       "person.closed_account",
     ]);
@@ -347,6 +351,37 @@ describe("closing an account", () => {
     expect(await attempt("right")).toBe(429);
     expect(tried).toHaveLength(5);
     expect(closed).toEqual([]);
+  });
+
+  test("counts wrong passwords sent all at once the same way", async () => {
+    const { store, closed, tried } = closureStore();
+    const { request } = appWith({ closure: store });
+    const answers = await Promise.all(
+      Array.from({ length: 30 }, (_, one) =>
+        request(
+          PATH,
+          json({ email: ME.email, password: one === 29 ? "right" : "wrong" }),
+        ),
+      ),
+    );
+    expect(tried).toHaveLength(5);
+    expect(answers.filter((one) => one.status === 429)).toHaveLength(25);
+    expect(closed).toEqual([]);
+  });
+
+  test("stands when something the person had connected cannot be disconnected", async () => {
+    const { store, closed } = closureStore({
+      retire: async () => {
+        throw new Error("the provider did not answer");
+      },
+    });
+    const { request, audited } = appWith({ closure: store });
+    expect(
+      (await request(PATH, json({ email: ME.email, password: "right" })))
+        .status,
+    ).toBe(200);
+    expect(closed).toEqual([ME.id]);
+    expect(audited).toHaveLength(1);
   });
 
   test.each(["configured_admin", "last_admin"] as const)(

@@ -9,7 +9,10 @@ import {
   invitationLink,
   SHELL_INVITER,
 } from "../src/auth/invitations";
-import { SIGN_UP_CLOSED_MESSAGE } from "../src/auth/sign-up-gate";
+import {
+  createSignUpGate,
+  SIGN_UP_CLOSED_MESSAGE,
+} from "../src/auth/sign-up-gate";
 import type { DeploymentConfig, SignUpMode } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
@@ -26,6 +29,11 @@ import {
   users,
 } from "../src/db/schema";
 import { createLegalConsent, type LegalConsent } from "../src/legal/consent";
+import {
+  CLOSED_ACCOUNT_MESSAGE,
+  SELF_CLOSURE,
+} from "../src/people/self-closure";
+import { createPeopleStore } from "../src/people/store";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
@@ -124,6 +132,7 @@ function authWith(
     allowedEmailDomains?: string[];
   } = {},
   legal?: LegalConsent,
+  isRevoked: (email: string) => Promise<boolean> = async () => false,
 ) {
   return createAuth(
     {
@@ -140,7 +149,7 @@ function authWith(
       keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
     } as unknown as DeploymentConfig,
     database,
-    async () => false,
+    isRevoked,
     createAuditStore(database),
     legal ? { legal } : {},
   );
@@ -282,6 +291,61 @@ describe("a password sign-up while public sign-up is closed", () => {
     expect(written).not.toContain(PASSWORD);
     expect(written).not.toContain("a-guessed-code");
   });
+
+  test("keeps no more of what was typed than an address can hold", async () => {
+    const typed = `${suite}${"x".repeat(100_000)}`;
+    expect((await signUp(closed, typed)).status).toBe(403);
+    const [row] = await asPlatform(() =>
+      database
+        .select({ kept: sql<number>`count(*)::int` })
+        .from(auditEvents)
+        .where(sql`${auditEvents.payload}::text like ${`%${suite}xxxxx%`}`),
+    );
+    expect(row?.kept).toBe(0);
+  });
+});
+
+describe("a closed account", () => {
+  test("is told so at sign-in once the password is right, and the trail blames nobody else", async () => {
+    const email = address("gone");
+    await signUp(authWith({ signUp: "open" }), email);
+    const people = createPeopleStore(database, []);
+    const auth = authWith({}, undefined, (each) => people.isRevoked(each));
+    const signIn = (password: string) =>
+      post(auth, "/sign-in/email", { email, password });
+    await asPlatform(() =>
+      database.insert(revokedAccess).values({ email, revokedBy: SELF_CLOSURE }),
+    );
+    const refused = await signIn(PASSWORD);
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { message: string }).message).toBe(
+      CLOSED_ACCOUNT_MESSAGE,
+    );
+    expect(await (await signIn("not-the-password")).text()).not.toContain(
+      "注销",
+    );
+    const id = (await person(email))?.id ?? "";
+    const reasons = await runAsTenant(id, () =>
+      database
+        .select({ reason: sql<string>`${auditEvents.payload} ->> 'reason'` })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.eventType, "session.refused"),
+            eq(auditEvents.targetId, id),
+          ),
+        ),
+    );
+    expect(reasons).toEqual([{ reason: "the person closed this account" }]);
+
+    await asPlatform(() =>
+      database
+        .update(revokedAccess)
+        .set({ revokedBy: "an-administrator" })
+        .where(eq(revokedAccess.email, email)),
+    );
+    expect(await (await signIn(PASSWORD)).text()).toContain("been removed");
+  });
 });
 
 describe("an invitation", () => {
@@ -370,6 +434,25 @@ describe("an invitation", () => {
         invitedBy: "admin",
       }),
     ).toEqual({ ok: false, reason: "has_account" });
+    // Removing or closing an account keeps its row, and "just sign in" would then be wrong.
+    await asPlatform(() =>
+      database.insert(revokedAccess).values({ email: here, revokedBy: "x" }),
+    );
+    expect(
+      await invitations.create({ email: here, role: "user", invitedBy: "x" }),
+    ).toEqual({ ok: false, reason: "access_removed" });
+  });
+
+  test("grants nothing when it is withdrawn while its sign-up is on the way", async () => {
+    const email = address("crossed");
+    const { code, invitation } = await invite(email, "admin");
+    expect((await invitations.forCode(email, code))?.role).toBe("admin");
+    await invitations.revoke(invitation.id);
+    expect(await invitations.accept(invitation.id, "somebody")).toBeUndefined();
+    const second = await invite(email, "admin");
+    expect(await invitations.accept(second.invitation.id, "somebody")).toBe(
+      "admin",
+    );
   });
 
   test("is stored as a digest, and its code travels in the part of a link no server sees", async () => {
@@ -394,6 +477,49 @@ describe("an invitation", () => {
       200,
     );
     expect((await person(email))?.role).toBe("admin");
+  });
+});
+
+describe("a directory's people", () => {
+  const gate = createSignUpGate({
+    mode: "invite",
+    initialAdminEmails: [],
+    allowedEmailDomains: [],
+    directoryProviders: ["microsoft", "okta"],
+    vouchingProviders: ["microsoft"],
+    invitations,
+  });
+
+  test("come in without an invitation, and use the one they have", async () => {
+    const email = address("directory");
+    const unverified = { email, emailVerified: false };
+    const arrivals = [
+      { method: "oauth", providerId: "microsoft" },
+      { method: "sso-oidc" },
+      { method: "sso-saml" },
+      { method: "scim" },
+    ];
+    for (const arrival of arrivals)
+      expect(await gate.admit({ ...arrival, ...unverified })).toEqual({
+        allowed: true,
+      });
+    const { invitation } = await invite(email, "admin");
+    for (const arrival of arrivals)
+      expect(await gate.admit({ ...arrival, ...unverified })).toEqual({
+        allowed: true,
+        invitation: { id: invitation.id, role: "admin" },
+      });
+    // Okta says whether an address is verified, so its silence is not taken for a yes.
+    expect(
+      await gate.admit({ method: "oauth", providerId: "okta", ...unverified }),
+    ).toEqual({ allowed: true });
+    expect(
+      await gate.admit({
+        method: "oauth",
+        providerId: "github",
+        ...unverified,
+      }),
+    ).toEqual({ allowed: false });
   });
 });
 

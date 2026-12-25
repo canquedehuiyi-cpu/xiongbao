@@ -51,6 +51,7 @@ import { alwaysOnHere } from "../plugins/personal-defaults";
 import type { ProactiveAdmin } from "../proactive/contracts";
 import { createOtelEventExporter, type EventExporter } from "../telemetry/otel";
 import { scrubCommand } from "../telemetry/scrub";
+import { isAccessRevoked } from "../tenant/access";
 import { isPersonTenant, runAsTenant } from "../tenant/context";
 import type { WebBotAuth } from "../web-bot-auth";
 import { lastUsedByComputer, runningComputers } from "../work/culler";
@@ -1587,8 +1588,13 @@ export const proactiveAdmin: ProactiveAdmin = {
   async proactiveAllowed(ownerUserId) {
     const controls = installed;
     if (!controls) return DEFAULT_CAPABILITIES.proactive;
-    return controls
-      .capabilityFor(ownerUserId, "proactive")
+    // A person whose access is gone has nobody to check in with. Asked here so that check-ins, pings and
+    // heartbeats all stop before they claim a card, not only when their turn is refused.
+    return isAccessRevoked(controls.deps.database, ownerUserId)
+      .then(
+        (revoked) =>
+          !revoked && controls.capabilityFor(ownerUserId, "proactive"),
+      )
       .catch((error: unknown) => {
         console.warn(
           JSON.stringify({

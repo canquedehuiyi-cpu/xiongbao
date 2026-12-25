@@ -706,6 +706,9 @@ export function createApp(
       webBotAuthDirectory(context.req.raw, webBotAuth),
     );
   }
+  const ssoRequired = () =>
+    enterpriseControls()?.snapshot()?.settings.ssoRequired === true;
+
   // Projected, never the raw runtime. config.runtime carries the Intelligence contract, including
   // INTELLIGENCE_API_KEY and the licence token, and this endpoint is reachable by anyone. Returning
   // the object wholesale would serve deployment secrets to the browser. Add fields here explicitly.
@@ -784,8 +787,7 @@ export function createApp(
        * Whether an administrator requires SSO. The screen then leads with SSO and keeps social
        * sign-in only as the administrators' audited break-glass; the server refuses everybody else.
        */
-      ssoRequired:
-        enterpriseControls()?.snapshot()?.settings.ssoRequired === true,
+      ssoRequired: ssoRequired(),
       /*
        * Whether this deployment answers the password form at all.
        *
@@ -1485,6 +1487,7 @@ export function createApp(
       invitations: membership.invitations,
       signUp: config.auth?.signUp ?? "invite",
       allowedEmailDomains: config.auth?.allowedEmailDomains ?? [],
+      ssoRequired,
       appUrl: config.appUrl ?? config.auth?.baseUrl ?? "",
       auditStore,
     }),

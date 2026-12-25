@@ -29,6 +29,7 @@ import {
   verifications,
 } from "../db/schema";
 import type { LegalConsent } from "../legal/consent";
+import { CLOSED_ACCOUNT_MESSAGE, closedBySelf } from "../people/self-closure";
 import { provisionTenant } from "../tenant/provisioning";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
@@ -410,6 +411,7 @@ export function createAuth(
     initialAdminEmails: authConfig.initialAdminEmails,
     allowedEmailDomains: authConfig.allowedEmailDomains,
     directoryProviders: [...addressVouchingProviders, "okta"],
+    vouchingProviders: addressVouchingProviders,
     invitations,
   });
   /**
@@ -424,7 +426,12 @@ export function createAuth(
       eventType: "session.refused",
       targetType: "person",
       payload: {
-        email: arrival.email,
+        // Typed by anybody, before anything has checked it: a row nobody can delete holds no more of it
+        // than an address can be long.
+        email:
+          arrival.email && arrival.email.length <= 254
+            ? arrival.email
+            : undefined,
         provider: arrival.providerId ?? arrival.method,
         reason:
           "public sign-up is closed, and this address was not invited or arrived without its invitation",
@@ -752,11 +759,11 @@ export function createAuth(
             // Every arrival path gets its tenant: a Free subscription and its 分身.
             await provisionTenant(database, user, { withStaffing: true });
             const invitation = context ? arrivingOn.get(context) : undefined;
-            if (invitation) {
-              await invitations.accept(invitation.id, user.id);
+            const role =
+              invitation && (await invitations.accept(invitation.id, user.id));
+            if (role) {
               // Only the server's own shell writes an administrator invitation (`grant-admin.ts`).
-              if (invitation.role === "admin")
-                await setRole(database, user.id, "admin");
+              if (role === "admin") await setRole(database, user.id, "admin");
               await record(
                 auditStore,
                 {
@@ -767,7 +774,7 @@ export function createAuth(
                   payload: {
                     email: user.email,
                     invitationId: invitation.id,
-                    role: invitation.role,
+                    role,
                   },
                 },
                 user.id,
@@ -821,6 +828,8 @@ export function createAuth(
               });
             }
             if (user && (await isRevoked?.(user.email))) {
+              // Whoever closed their own account is told so: nobody removed them.
+              const closed = await closedBySelf(database, user.email);
               await record(
                 auditStore,
                 {
@@ -830,13 +839,17 @@ export function createAuth(
                   actorUserId: session.userId,
                   payload: {
                     email: user.email,
-                    reason: "access removed by an administrator",
+                    reason: closed
+                      ? "the person closed this account"
+                      : "access removed by an administrator",
                   },
                 },
                 session.userId,
               );
               throw new APIError("FORBIDDEN", {
-                message: `Your access to ${englishName()} has been removed.`,
+                message: closed
+                  ? CLOSED_ACCOUNT_MESSAGE
+                  : `Your access to ${englishName()} has been removed.`,
               });
             }
             /*

@@ -149,6 +149,123 @@ describe("what counts as real material", () => {
     expect(problems.join("\n")).toContain(said);
   });
 
+  // Blanks as Chinese templates leave them, one to a line.
+  test.each([
+    "保存期限为 XX 天。",
+    "注册地址：XX省XX市XX区XX路XX号",
+    "由【　】负责处理。",
+    "本协议自【】年【】月【】日起生效。",
+    "争议由【●】人民法院管辖。",
+    "由（　　）负责处理。",
+    "联系人：【联系人】",
+    "公司地址：【公司所在地】",
+    "本协议由【公司名称】发布。",
+    "本协议由<公司名称>发布。",
+    "负责人：待定",
+    "【待补充】",
+    "【请填写联系电话】",
+    "[此处插入第三方清单]",
+  ])("a text that still says %s is refused", (line) => {
+    expect(problemsWith((f) => (f.terms += `\n\n${line}\n`)).join()).toContain(
+      "用户协议（terms.md）：正文里还有占位内容",
+    );
+  });
+
+  // Wording real policies use, which a check for blanks must leave alone.
+  test.each([
+    "**【请您注意】本条与您有重大利害关系。**",
+    "【请您务必审慎阅读、充分理解各条款内容】",
+    "注册时我们会收集您的【手机号码】、【电子邮箱】和【IP 地址】。",
+    "【生效日期】2027 年 3 月 1 日",
+    "见[联系地址][1]和[公司地址](https://fictional-operator.cn/a)。\n\n[1]: https://fictional-operator.cn/a",
+    "处于待确认状态的操作不会执行，会一直等待确认。",
+    "如您代表某公司或其他组织使用本服务，您保证已获授权。",
+    "我们会把手机号显示成 138××××0000。",
+    "- [ ] 不同意\n- [x] 同意",
+  ])("a text that says %s is not", (line) => {
+    expect(problemsWith((f) => (f.terms += `\n\n${line}\n`))).toEqual([]);
+  });
+
+  test.each([
+    ["address", "XX省XX市XX区XX路XX号"],
+    ["address", "待定"],
+    ["address", "暂无"],
+    ["address", "无"],
+    ["address", "-"],
+    ["address", "***"],
+    ["name", "XX科技有限公司"],
+    ["name", "【公司名称】"],
+  ])("an operator %s of %s is refused", (field, written) => {
+    expect(
+      problemsWith((f) => (f.settings.operator[field] = written)).join("\n"),
+    ).toContain(`「${written}」是占位内容`);
+  });
+
+  test.each([
+    "蜀ICP备2098018877号-1",
+    "川ICP备20980188号",
+    "黔ICP备2098018877号",
+    "滇ICP备2098018877号-1",
+    "陇ICP备2098018877号",
+    "京ICP证098877号",
+    "粤B2-20980188-18",
+    "浙B2-20980188",
+  ])("the filing number %s is one the register writes", (written) => {
+    expect(problemsWith((f) => (f.settings.icp_number = written))).toEqual([]);
+  });
+
+  test("so is a police number with the province's other character", () => {
+    expect(
+      problemsWith(
+        (f) => (f.settings.police_number = "滇公网安备53019902000188号"),
+      ),
+    ).toEqual([]);
+  });
+
+  test.each([
+    "010-50271836",
+    "（010）50271836",
+    "010－50271836",
+    "０１０–50271836",
+    "010-50271836 转 801",
+    "+86 138 0271 5836",
+    "95088",
+  ])("the phone number %s is one", (written) => {
+    expect(
+      problemsWith((f) => (f.settings.operator.contact_phone = written)),
+    ).toEqual([]);
+  });
+
+  test("a phone is found in the text however the text spaces it", () => {
+    const files = complete();
+    files.settings.operator.contact_email = "";
+    files.settings.operator.contact_phone = "010-50271836";
+    files.privacy = files.privacy.replace(EMAIL, "（010）5027 1836");
+    expect(checkLegalMaterials(files).problems).toEqual([]);
+    files.privacy = files.privacy.replace("5027 1836", "5027 1837");
+    expect(checkLegalMaterials(files).problems).toEqual([
+      "隐私政策（privacy.md）：正文里没有写明联系方式",
+    ]);
+  });
+
+  test("a value YAML has already turned into a number is refused, not guessed back", () => {
+    const { settings } = complete();
+    for (const [field, change] of [
+      ["版本号", { version: 1.1 }],
+      [
+        "联系电话",
+        { operator: { ...settings.operator, contact_phone: 1050271836 } },
+      ],
+      [
+        "统一社会信用代码",
+        { operator: { ...settings.operator, credit_code: 99e16 } },
+      ],
+    ])
+      expect(problemsWith((f) => Object.assign(f.settings, change))).toEqual([
+        expect.stringMatching(new RegExp(`${field}.*加上英文引号`)),
+      ]);
+  });
+
   test("a Markdown link and a rule across the page are not slots", () => {
     expect(
       problemsWith((f) => {
@@ -201,10 +318,11 @@ describe("the gate", () => {
   test("lets a commercial tag go on with a complete set, read from the files as a person writes them", () => {
     const { settings, privacy, terms } = complete();
     const directory = packageWith({
-      // Unquoted, as YAML invites: a number and a date.
-      "legal.yaml": Bun.YAML.stringify(settings, null, 2)
-        .replace(/version: .*/, "version: 1.0")
-        .replace(/effective_date: .*/, "effective_date: 2027-03-01"),
+      // Unquoted, as YAML invites, where nothing is lost by it.
+      "legal.yaml": Bun.YAML.stringify(settings, null, 2).replace(
+        /effective_date: .*/,
+        "effective_date: 2027-03-01",
+      ),
       "privacy.md": privacy,
       "terms.md": terms,
     });

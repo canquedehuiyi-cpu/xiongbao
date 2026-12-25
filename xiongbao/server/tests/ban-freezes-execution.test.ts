@@ -2,6 +2,13 @@ import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import {
+  BotPausedError,
+  checkRunningTurnsForTests,
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import { serverTurnAdmission } from "../src/agents/turn-admission";
+import {
   APPROVAL_ACCESS_REVOKED,
   createApprovalResumeTick,
   GROUP_WAITING_ENDED,
@@ -142,6 +149,35 @@ test("a banned workspace's device token stops being accepted, so its queue canno
   });
   const restored = await devices.deviceForToken(token);
   expect(restored?.deviceId).toBe(`dev-${suite}`);
+});
+
+test("no turn starts for a banned person, and one already let through is stopped", async () => {
+  // Heartbeats, a Bot's own follow-ups, handoffs: every turn nobody typed passes this guard.
+  await seed();
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+  });
+  const start = () =>
+    runAsTenant(tenant, () =>
+      serverTurnAdmission({
+        ownerUserId: tenant,
+        agentId: `agent-${suite}`,
+        threadId: `thread-${suite}`,
+      }),
+    );
+  try {
+    const running = await start();
+    await ban();
+    await expect(start()).rejects.toBeInstanceOf(BotPausedError);
+    await checkRunningTurnsForTests();
+    expect(running.aborted).toBe(true);
+    await liftBan();
+    expect((await start()).aborted).toBe(false);
+  } finally {
+    await liftBan();
+    resetBotLifecycleForTests();
+  }
 });
 
 test("an empty id is not a ban", async () => {

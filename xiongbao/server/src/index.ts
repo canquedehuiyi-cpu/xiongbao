@@ -904,7 +904,10 @@ await startupLifecycle.run(async (startup) => {
   // After the readiness gate: a deployment pointed at the owner or a BYPASSRLS role must be refused as
   // a tenant-isolation failure, not reported as a role-writer contract error.
   await startup.step(() => roleWriterLifecycle.start());
-  configureBotLifecycle({ database });
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+  });
   await startup.step(() => initializeDevActorUser(database, config.singleUser));
   // After the user row: its admin role in `user_roles`, which RLS and the admin capability read.
   await startup.step(() => seedDevActorRole(database, config.singleUser));

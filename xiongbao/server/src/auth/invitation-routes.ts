@@ -35,6 +35,8 @@ export function createInvitationRoutes(options: {
   invitations: InvitationStore | undefined;
   signUp: SignUpMode;
   allowedEmailDomains: readonly string[];
+  /** Whether everybody has to sign in through the company's identity provider, asked each time. */
+  ssoRequired: () => boolean;
   /** Where people open the app, which is where the link has to lead. */
   appUrl: string;
   auditStore?: AuditStore | undefined;
@@ -67,6 +69,7 @@ export function createInvitationRoutes(options: {
     return context.json({
       available: true,
       signUp: options.signUp,
+      ssoRequired: options.ssoRequired(),
       invitations: await invitations.listOpen(),
     });
   });
@@ -75,6 +78,15 @@ export function createInvitationRoutes(options: {
     const refused = options.denied(context);
     if (refused) return refused;
     if (!invitations) return context.json(unavailable, 409);
+    // The link leads to a password form, which nobody may use then. New people come from the directory.
+    if (options.ssoRequired())
+      return context.json(
+        {
+          error:
+            "这里要求单点登录，邀请链接用不了。请在公司的身份系统里添加对方。",
+        },
+        409,
+      );
     const body = (await context.req.json().catch(() => null)) as {
       email?: unknown;
     } | null;

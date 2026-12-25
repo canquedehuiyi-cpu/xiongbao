@@ -46,11 +46,17 @@ export function createSignUpGate(options: {
   allowedEmailDomains: readonly string[];
   /** OAuth providers that are one organization's own directory: Okta, and single-tenant Microsoft. */
   directoryProviders: readonly string[];
+  /** Of those, the ones whose word on an address is taken without a verified flag. */
+  vouchingProviders: readonly string[];
   invitations: Pick<InvitationStore, "forCode" | "forVerifiedAddress">;
 }) {
   /**
    * The invitation this arrival proves it holds: by the code, or by a provider verifying the invited
-   * address. A password sign-up on an invited address without the code proves nothing.
+   * address, or by a directory whoever runs this deployment connected, whose word on an address is
+   * theirs (the same rule `applyConfiguredAdmin` follows). A directory lets its people in without an
+   * invitation; asking still matters, because an administrator's invitation carries the role.
+   *
+   * A password sign-up on an invited address without the code proves nothing.
    */
   async function invitationOf(
     arrival: SignUpArrival,
@@ -58,8 +64,13 @@ export function createSignUpGate(options: {
     if (!arrival.email) return undefined;
     if (arrival.invitationCode)
       return options.invitations.forCode(arrival.email, arrival.invitationCode);
-    if (arrival.method === "oauth" && arrival.emailVerified)
-      return options.invitations.forVerifiedAddress(arrival.email);
+    const vouched =
+      DIRECTORY_METHODS.has(arrival.method) ||
+      (arrival.method === "oauth" &&
+        (arrival.emailVerified ||
+          (arrival.providerId !== undefined &&
+            options.vouchingProviders.includes(arrival.providerId))));
+    if (vouched) return options.invitations.forVerifiedAddress(arrival.email);
     return undefined;
   }
 

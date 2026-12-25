@@ -226,8 +226,8 @@ describe("closing an account", () => {
   });
 
   test("leaves at least one administrator, however many go at once", async () => {
-    const first = await account("admin-a", { admin: true });
-    const second = await account("admin-b", { admin: true });
+    const first = await account("admin-a", { admin: true, password: "p" });
+    const second = await account("admin-b", { admin: true, password: "p" });
     expect((await status(first.id)).refusal).toBeNull();
 
     const outcomes = await Promise.all([close(first.id), close(second.id)]);
@@ -238,6 +238,25 @@ describe("closing an account", () => {
     const stayed = outcomes[0] === null ? second : first;
     expect((await status(stayed.id)).refusal).toBe("last_admin");
     expect(await sessionsOf(stayed.id)).toHaveLength(2);
+    // What a deployment that began on one machine still has: an administrator with no way to sign in.
+    await account("leftover", { admin: true });
+    expect((await status(stayed.id)).refusal).toBe("last_admin");
+    expect(await close(stayed.id)).toBe("last_admin");
+  });
+
+  test("disconnects what the person had connected, under the closure's own mark", async () => {
+    const connected = await account("connected");
+    const retired: unknown[] = [];
+    const store = createClosureStore(
+      database,
+      createPeopleStore(database, [], async (userId, by) => {
+        retired.push([userId, by]);
+      }),
+      async () => true,
+    );
+    await runAsTenant(connected.id, () => store.close(connected.id));
+    await runAsTenant(connected.id, () => store.retire(connected.id));
+    expect(retired).toEqual([[connected.id, SELF_CLOSURE]]);
   });
 
   test("is refused for somebody the configuration names as an administrator", async () => {

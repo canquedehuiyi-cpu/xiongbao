@@ -1,10 +1,15 @@
 /**
  * Somebody closing their own account.
  *
- * It stops everything at once and deletes nothing. The account is refused at sign-in from then on, every
- * session ends, scheduled work is switched off, and whatever asks `revoked_access` before acting (the
- * task queue, devices, a Bot's callbacks) stops with it: the same freeze an administrator's suspension
- * is (`platform/store.ts`), under a mark of its own so the two can be told apart.
+ * It stops everything at once and erases no content. The account is refused at sign-in from then on,
+ * every session ends, scheduled work is switched off, and whatever asks `revoked_access` before acting
+ * (the task queue, devices, every turn nobody typed) stops with it: the same freeze an administrator's
+ * suspension is (`platform/store.ts`), under a mark of its own so the two can be told apart.
+ *
+ * WHAT RESTORING DOES NOT BRING BACK, as when an administrator removes somebody. The outside accounts
+ * they connected are disconnected, because nobody is left who could do it. And the database takes them
+ * out of the shared groups the moment the address is refused (`xiongbao_team_revoked_leaves`): a group
+ * they started goes to another member, and one with nobody else in it is put away. The screen says both.
  *
  * NO ERASURE HAPPENS HERE, and nothing here or on the screen says it does. How long data is kept and how it
  * is erased is the operator's to decide and to write in the privacy policy; until there is such a rule, a
@@ -44,11 +49,13 @@ export type ClosureStore = {
   passwordMatches(userId: string, password: string): Promise<boolean>;
   /** Close it. Answers the refusal instead when one came up in the meantime. */
   close(userId: string): Promise<ClosureRefusal | null>;
+  /** Disconnect what they had connected. After the closure, which stands whether or not this works. */
+  retire(userId: string): Promise<void>;
 };
 
 export function createClosureStore(
   database: Database,
-  people: Pick<PeopleStore, "find">,
+  people: Pick<PeopleStore, "find" | "retireOwned">,
   verify: (input: { hash: string; password: string }) => Promise<boolean>,
 ): ClosureStore {
   const passwordHash = async (userId: string) => {
@@ -62,13 +69,20 @@ export function createClosureStore(
     return row?.hash ?? undefined;
   };
 
-  /** An administrator can only go while another one who can still sign in stays. */
+  /**
+   * An administrator can only go while another one who can still sign in stays. One with no way to sign
+   * in is not one: `dev-local-user`, which a deployment that began on one machine still has, is an
+   * administrator with no password and no provider.
+   */
   const isLastAdmin = async (
     reader: Pick<Database, "select">,
     userId: string,
   ): Promise<boolean> => {
     const admins = await reader
-      .select({ id: users.id })
+      .select({
+        id: users.id,
+        signsIn: sql<boolean>`exists (select 1 from ${accounts} where ${accounts.userId} = ${users.id})`,
+      })
       .from(users)
       .innerJoin(
         userRoles,
@@ -79,7 +93,10 @@ export function createClosureStore(
         eq(revokedAccess.email, sql`lower(${users.email})`),
       )
       .where(isNull(revokedAccess.email));
-    return admins.length === 1 && admins[0]?.id === userId;
+    return (
+      admins.some((admin) => admin.id === userId) &&
+      !admins.some((admin) => admin.id !== userId && admin.signsIn)
+    );
   };
 
   /** Fixed while the server runs, so it is asked before the transaction and not again inside it. */
@@ -132,6 +149,8 @@ export function createClosureStore(
         return null;
       });
     },
+
+    retire: (userId) => people.retireOwned(userId, SELF_CLOSURE),
   };
 }
 
@@ -183,27 +202,39 @@ export function createClosureRoutes(
     if (refusal) return context.json({ error: REFUSALS[refusal] }, 409);
     if (needsPassword) {
       const missed = misses.get(actor.id);
-      if (missed && missed.until <= now()) misses.delete(actor.id);
-      else if (missed && missed.count >= PASSWORD_TRIES)
+      const count = missed && missed.until > now() ? missed.count : 0;
+      if (count >= PASSWORD_TRIES)
         return context.json(
           { error: "密码输错的次数太多，请过 15 分钟再试。" },
           429,
         );
+      // Counted before the check and taken back after a right one, so guesses sent all at once are
+      // counted as they start rather than all let through before the first has been checked.
+      misses.set(actor.id, {
+        count: count + 1,
+        until: now() + PASSWORD_WAIT_MS,
+      });
       if (
         typeof body.password !== "string" ||
         !(await store.passwordMatches(actor.id, body.password))
-      ) {
-        misses.set(actor.id, {
-          count: (misses.get(actor.id)?.count ?? 0) + 1,
-          until: now() + PASSWORD_WAIT_MS,
-        });
+      )
         return context.json({ error: "密码不对。" }, 403);
-      }
       misses.delete(actor.id);
     }
 
     const late = await store.close(actor.id);
     if (late) return context.json({ error: REFUSALS[late] }, 409);
+    // The account is closed by now, and its Bots no longer run. A provider that would not answer is
+    // logged for whoever runs this, and is no reason to tell the person that closing did not work.
+    await store.retire(actor.id).catch((error: unknown) =>
+      console.error(
+        JSON.stringify({
+          type: "closure-retire-failed",
+          userId: actor.id,
+          error: String(error),
+        }),
+      ),
+    );
     if (auditStore)
       await recordAuditEvent(auditStore, {
         eventType: "person.closed_account",

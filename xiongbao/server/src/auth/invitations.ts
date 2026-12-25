@@ -65,7 +65,11 @@ export type InvitationStore = {
    * for the mailbox, which is what the code stands in for, so no code is asked for.
    */
   forVerifiedAddress(email: string): Promise<InvitationGrant | undefined>;
-  accept(id: string, userId: string): Promise<void>;
+  /**
+   * Mark it used, and answer the role it grants. Undefined when it was withdrawn or replaced since it
+   * was looked up: then it grants nothing.
+   */
+  accept(id: string, userId: string): Promise<InvitationRole | undefined>;
 };
 
 export const normalizeAddress = (email: string): string =>
@@ -121,18 +125,19 @@ export function createInvitationStore(database: Database): InvitationStore {
         await tx.execute(
           sql`select pg_advisory_xact_lock(hashtextextended(${`xiongbao.invitation:${address}`}, 0))`,
         );
-        const [account] = await tx
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(sql`lower(${users.email})`, address))
-          .limit(1);
-        if (account) return { ok: false, reason: "has_account" } as const;
+        // First, because removing or closing an account keeps its row: "just sign in" would be wrong.
         const [removed] = await tx
           .select({ email: revokedAccess.email })
           .from(revokedAccess)
           .where(eq(revokedAccess.email, address))
           .limit(1);
         if (removed) return { ok: false, reason: "access_removed" } as const;
+        const [account] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(sql`lower(${users.email})`, address))
+          .limit(1);
+        if (account) return { ok: false, reason: "has_account" } as const;
         await tx
           .update(signupInvitations)
           .set({ revokedAt: new Date() })
@@ -198,10 +203,12 @@ export function createInvitationStore(database: Database): InvitationStore {
     },
 
     async accept(id, userId) {
-      await database
+      const [row] = await database
         .update(signupInvitations)
         .set({ acceptedAt: new Date(), acceptedUserId: userId })
-        .where(and(eq(signupInvitations.id, id), open));
+        .where(and(eq(signupInvitations.id, id), open))
+        .returning({ role: signupInvitations.role });
+      return row?.role;
     },
   };
 }

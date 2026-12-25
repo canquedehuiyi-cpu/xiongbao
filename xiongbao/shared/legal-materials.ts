@@ -50,17 +50,49 @@ export type LegalCheck =
 /** Shorter than this, a text is a stub: real ones run to thousands of characters. */
 const SHORTEST_TEXT = 500;
 
-/** What a template leaves behind when nobody filled it in. */
+/** A bracket's two ends, half-width, full-width and 【】, and not a Markdown link's text. */
+const OPEN = "[【［\\[]";
+const CLOSE = "[】］\\]](?!\\s*[(\\[:])";
+
+/**
+ * What a template leaves behind when nobody filled it in.
+ *
+ * SHAPES, NOT WORDS. A real policy puts 【】 round a notice (【请您注意】) or a kind of data (【手机号码】)
+ * and says 待确认 of a request, so none of those is a slot. What is one: a bracket with nothing in it, an
+ * instruction to fill something in, or the name of a thing about the company itself.
+ */
 const PLACEHOLDERS: readonly RegExp[] = [
-  /待(?:填写|补充|完善|确认|定稿)/,
   /\b(?:TODO|TBD|FIXME|lorem ipsum)\b/i,
-  /[xX×＊]{3,}/,
-  /某某|某公司|示例公司|XX\s*公司/i,
+  // Not the middle of a masked number: 138××××0000.
+  /(?<!\d)[xX×＊]{3,}(?!\d)/,
+  // XX 天, XX省XX市, XX科技有限公司.
+  /(?<![A-Za-z0-9])[xX×]{2}(?![A-Za-z0-9])\s*(?:省|市|区|县|镇|路|街|号|年|月|日|天|[^\s，。、；]{0,12}公司)/,
+  /某某|示例公司/,
   /\{\{|\$\{/,
   /example\.(?:com|org|net|cn)/i,
-  // 【公司名称】, [请填写…]: a slot, not a Markdown link, which has its address right behind it.
-  /[【[［](?:(?:请|此处|填写|插入)[^】\]］\n]{0,30}|[^】\]］\n]{0,10}(?:名称|全称|日期|邮箱|电话|地址|网址|姓名|号码))[】\]］](?!\()/,
+  // 待填写 standing where a value goes: a line of its own, after a colon, or in brackets.
+  /(?:^|[：:【［[（(])[ \t　]*(?:待(?:填写|填|补充|完善|确认|定稿|定)|暂无)[ \t　]*(?=$|[】］\]）)。；;，,])/m,
+  // 【　】, 【●】, （　　）. A task list's "- [ ]" is not one.
+  new RegExp(`(?<![-*+] )${OPEN}[\\s　●•○◯■□_＿.…·*]*${CLOSE}`),
+  /[（(][ \t　_＿]{2,}[）)]/,
+  // 【请填写…】, [此处插入…]
+  new RegExp(
+    `${OPEN}(?:请|在)?(?:此处|填写|填入|输入|插入|补充|替换)[^】］\\]\\n]{0,30}${CLOSE}`,
+  ),
+  // 【公司名称】, 【运营主体全称】, <公司名称>
+  new RegExp(
+    `${OPEN}(?:公司|运营主体|运营者|运营方|主体|平台|产品|软件|网站|应用|App)[^】］\\]\\n]{0,12}(?:名称|全称|简称|所在地|地址|邮箱|电话|网址|域名)${CLOSE}`,
+    "i",
+  ),
+  /[<＜](?:公司|运营|主体|平台|产品|软件|网站|应用|联系)[^>＞\n]{0,12}[>＞]/,
+  // 联系电话：【电话】: the slot of the value the colon announces.
+  new RegExp(
+    `[：:为是由][ \\t　]*${OPEN}(?:联系(?:人|电话|邮箱|地址|方式)|(?:电子)?邮箱|电话|地址|姓名|日期)${CLOSE}`,
+  ),
 ];
+
+/** The same for a single value, where a whole answer can also just be a way of not answering. */
+const NOT_AN_ANSWER = /^(?:无|没有|未知|不详|待.{0,4}|n\/?a|none|null)$/i;
 
 function placeholderIn(text: string): string | undefined {
   for (const pattern of PLACEHOLDERS) {
@@ -98,15 +130,28 @@ export function validCreditCode(code: string): boolean {
   return CREDIT_CODE_ALPHABET[(31 - (sum % 31)) % 31] === code[17];
 }
 
+// Four provinces go by two characters, and the two registers do not always pick the same one: 蜀 and 川,
+// 黔 and 贵, 滇 and 云, 陇 and 甘.
 const PROVINCES =
-  "京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼";
+  "京津沪渝冀豫云滇辽黑湘皖鲁新苏浙赣鄂桂甘陇晋蒙陕吉闽贵黔粤青藏川蜀宁琼";
+/** 京ICP备12345678号-1, or, where a telecom licence is what the site is listed under, 粤B2-20230101-1. */
 const ICP = new RegExp(
-  `^[${PROVINCES}]ICP(?:备|证)(\\d{6,12})号(?:-\\d{1,3}[A-Z]?)?$`,
+  `^[${PROVINCES}](?:ICP(?:备|证)(\\d{6,12})号|[AB]\\d(?:\\.[AB]\\d)*-(\\d{8}))(?:-\\d{1,4}[A-Z]?)?$`,
 );
 const POLICE = new RegExp(`^[${PROVINCES}]公网安备\\s?(\\d{14})号$`);
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@.]{2,}$/;
 const RESERVED_DOMAIN =
   /(?:^|\.)(?:example\.[a-z]+|example|test|invalid|localhost|local)$/i;
+
+/** A number as it is dialled: full-width characters, spaces, brackets and dashes taken out. */
+const dialled = (written: string): string =>
+  written.normalize("NFKC").replace(/[\s()+‐‑–—-]/g, "");
+
+/** A Chinese landline or mobile with an optional extension, an international one, or a 95xxx service number. */
+function realPhone(written: string): boolean {
+  const digits = dialled(written).replace(/(?:转|分机|ext\.?)\d{1,6}$/i, "");
+  return /^(?:\d{7,15}|9[56]\d{3,4})$/.test(digits) && !madeUpDigits(digits);
+}
 
 function realDate(value: string): boolean {
   const parsed = new Date(`${value}T00:00:00Z`);
@@ -125,12 +170,12 @@ export function checkLegalMaterials(files: LegalFiles): LegalCheck {
       : {};
   const settings = record(files.settings);
   const operator = record(settings.operator);
-  // An unquoted 2027-01-01 or 1.0 is not a string in YAML; what the person wrote is still what counts.
+  // An unquoted 2027-01-01 may be a date in YAML; the day the person wrote is what counts.
   const text = (value: unknown): string =>
     value instanceof Date
       ? value.toISOString().slice(0, 10)
-      : typeof value === "string" || typeof value === "number"
-        ? String(value).trim()
+      : typeof value === "string"
+        ? value.trim()
         : "";
   /** One value: said to be missing, a placeholder, or wrong, and never more than one of them. */
   const value = (
@@ -139,13 +184,26 @@ export function checkLegalMaterials(files: LegalFiles): LegalCheck {
     valid: (value: string) => boolean = () => true,
     wrong = "写得不对",
   ): string => {
+    // YAML has already made a number of it: a phone's leading 0, the end of 1.10 and the last digits of a
+    // company code are gone, and what is left is not what the person wrote.
+    if (typeof raw === "number") {
+      problems.push(`${label}：请给这个值加上英文引号，不加会丢掉数字`);
+      return "";
+    }
     const written = text(raw);
     if (!written) problems.push(`${label}：还没有填写`);
-    else if (placeholderIn(written))
+    else if (
+      placeholderIn(written) ||
+      NOT_AN_ANSWER.test(written) ||
+      !/[\p{L}\p{N}]/u.test(written)
+    )
       problems.push(`${label}：「${written}」是占位内容`);
     else if (!valid(written)) problems.push(`${label}：「${written}」${wrong}`);
     return written;
   };
+  /** One that may be left out, and is checked as strictly when it is not. */
+  const optional = (...given: Parameters<typeof value>): string =>
+    typeof given[0] === "number" || text(given[0]) ? value(...given) : "";
 
   const version = value(settings.version, "版本号（version）");
   const effectiveDate = value(
@@ -166,58 +224,55 @@ export function checkLegalMaterials(files: LegalFiles): LegalCheck {
     validCreditCode,
     "不是有效的统一社会信用代码（校验位不符）",
   );
-  const address = value(operator.address, "联系地址（operator.address）");
-  const contactEmail = text(operator.contact_email);
-  const contactPhone = text(operator.contact_phone);
-  if (!contactEmail && !contactPhone)
+  const address = value(
+    operator.address,
+    "联系地址（operator.address）",
+    (written) => written.length >= 6,
+    "太短，请写能收到信的完整地址",
+  );
+  const contactEmail = optional(
+    operator.contact_email,
+    "联系邮箱（operator.contact_email）",
+    (written) =>
+      EMAIL.test(written) &&
+      !RESERVED_DOMAIN.test(written.slice(written.lastIndexOf("@") + 1)),
+    "不是能收信的邮箱地址",
+  );
+  const contactPhone = optional(
+    operator.contact_phone,
+    "联系电话（operator.contact_phone）",
+    realPhone,
+    "不是有效的电话号码",
+  );
+  if (![operator.contact_email, operator.contact_phone].some((raw) => raw))
     problems.push(
       "联系方式（operator.contact_email 或 operator.contact_phone）：至少填一项",
-    );
-  if (contactEmail)
-    value(
-      contactEmail,
-      "联系邮箱（operator.contact_email）",
-      (written) =>
-        EMAIL.test(written) &&
-        !RESERVED_DOMAIN.test(written.slice(written.lastIndexOf("@") + 1)),
-      "不是能收信的邮箱地址",
-    );
-  if (contactPhone)
-    value(
-      contactPhone,
-      "联系电话（operator.contact_phone）",
-      (written) => {
-        const digits = written.replace(/[\s()+-]/g, "");
-        return /^\d{7,15}$/.test(digits) && !madeUpDigits(digits);
-      },
-      "不是有效的电话号码",
     );
   const icpNumber = value(
     settings.icp_number,
     "ICP 备案号（icp_number）",
     (written) => {
-      const digits = ICP.exec(written)?.[1];
+      const found = ICP.exec(written);
+      const digits = found?.[1] ?? found?.[2];
       return digits !== undefined && !madeUpDigits(digits);
     },
     "不是有效的备案号，应与工信部备案系统里的写法一致",
   );
-  const policeNumber = text(settings.police_number);
-  if (policeNumber)
-    value(
-      policeNumber,
-      "公安备案号（police_number）",
-      (written) => {
-        const digits = POLICE.exec(written)?.[1];
-        return digits !== undefined && !madeUpDigits(digits);
-      },
-      "不是有效的公安备案号",
-    );
+  const policeNumber = optional(
+    settings.police_number,
+    "公安备案号（police_number）",
+    (written) => {
+      const digits = POLICE.exec(written)?.[1];
+      return digits !== undefined && !madeUpDigits(digits);
+    },
+    "不是有效的公安备案号",
+  );
 
   /** One text: present, long enough to be one, free of slots, and about this company. */
   const document = (
     raw: string | undefined,
     label: string,
-    mentions: { what: string; any: readonly string[] }[],
+    mentions: { what: string; any: readonly string[]; phone?: string }[],
   ): string => {
     const written = raw?.trim() ?? "";
     if (!written) {
@@ -228,16 +283,20 @@ export function checkLegalMaterials(files: LegalFiles): LegalCheck {
       problems.push(`${label}：正文不足 ${SHORTEST_TEXT} 字，不像完整文本`);
     const slot = placeholderIn(written);
     if (slot) problems.push(`${label}：正文里还有占位内容「${slot}」`);
-    for (const { what, any } of mentions) {
+    for (const { what, any, phone } of mentions) {
       const wanted = any.filter(Boolean);
-      if (wanted.length > 0 && !wanted.some((each) => written.includes(each)))
+      const said =
+        wanted.some((each) => written.includes(each)) ||
+        // However the text spaces it: 010-5027 1836 is the number in legal.yaml too.
+        (!!phone && dialled(written).includes(dialled(phone)));
+      if ((wanted.length > 0 || phone) && !said)
         problems.push(`${label}：正文里没有写明${what}`);
     }
     return written;
   };
   const privacy = document(files.privacy, "隐私政策（privacy.md）", [
     { what: "运营主体全称", any: [name] },
-    { what: "联系方式", any: [contactEmail, contactPhone] },
+    { what: "联系方式", any: [contactEmail], phone: contactPhone },
     { what: "怎样注销账号", any: ["注销"] },
   ]);
   const terms = document(files.terms, "用户协议（terms.md）", [
