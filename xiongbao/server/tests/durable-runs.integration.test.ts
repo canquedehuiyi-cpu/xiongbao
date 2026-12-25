@@ -17,6 +17,7 @@ import {
   threads,
   users,
 } from "../src/db/schema";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import {
   INTERRUPTED_CALL,
   INTERRUPTED_NOTICE,
@@ -24,7 +25,10 @@ import {
   TURN_INTERRUPTED_EVENT,
 } from "../src/recovery/interrupted-runs";
 import { runAsTenant } from "../src/tenant/context";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  PostgresAgentRunner,
+  ThreadUnavailableError,
+} from "../src/threads/postgres-runner";
 import { compactRunEvents } from "../src/threads/run-event-compaction";
 import {
   FLUSH_EVERY_EVENTS,
@@ -165,6 +169,7 @@ function start(runner: PostgresAgentRunner, tenant: string, threadId: string) {
   agent.setMessages([user]);
   const seen: BaseEvent[] = [];
   let ended = false;
+  let refused: unknown;
   const finished = new Promise<void>((resolve) => {
     runAsTenant(tenant, () =>
       runner
@@ -187,7 +192,10 @@ function start(runner: PostgresAgentRunner, tenant: string, threadId: string) {
             ended = true;
             resolve();
           },
-          error: () => resolve(),
+          error: (error) => {
+            refused = error;
+            resolve();
+          },
         }),
     );
   });
@@ -208,6 +216,9 @@ function start(runner: PostgresAgentRunner, tenant: string, threadId: string) {
     },
     get ended() {
       return ended;
+    },
+    get refused() {
+      return refused;
     },
   };
 }
@@ -233,6 +244,43 @@ test("停下一个租户的全部轮次：他的两个对话都停，别人的�
   expect(theirs.ended).toBe(false);
   await theirs.end();
   expect(await runner.stopTenant(other)).toBe(0);
+});
+
+test("停用时已经收下、还没跑起来的一轮不会再跑：停的那一下还看不到它，别人的照跑", async () => {
+  const [gone, other] = [await person("late"), await person("late-other")];
+  const asked: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const runner = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_agentId, { ownerUserId }) => {
+      asked.push(ownerUserId);
+      await gate.promise;
+      return null;
+    },
+  );
+  const turns = [gone, other].map((owner) => {
+    const threadId = `thread-late-${owner}`;
+    const turn = start(runner, owner, threadId);
+    turn.push(textTurn(threadId, turn.runId, 2));
+    return turn;
+  });
+  await until(async () => asked.length === 2);
+
+  await suspendTenant(database, gone, { id: "account" });
+  await runner.stopTenant(gone);
+  gate.resolve();
+  const [stopped, theirs] = turns;
+  await until(async () => (theirs?.seen.length ?? 0) > 0);
+  await until(async () => stopped?.refused !== undefined);
+  expect(stopped?.refused).toBeInstanceOf(ThreadUnavailableError);
+  expect(stopped?.seen).toEqual([]);
+  expect(await headerOf(gone, stopped?.runId ?? "")).toBeUndefined();
+  await theirs?.end();
+  await restoreTenant(database, gone);
 });
 
 describe("a turn is written while it runs", () => {

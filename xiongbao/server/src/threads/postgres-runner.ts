@@ -57,6 +57,7 @@ import { turnFailedByStream } from "../tasks/delivery-stream";
 import { withReceiptAsked } from "../tasks/delivery-tools";
 import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
 import { beginTurn, endTurn } from "../tasks/turn-cards";
+import { isAccessRevoked } from "../tenant/access";
 import {
   currentTenant,
   isPersonTenant,
@@ -935,6 +936,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         if (idleOnly && (await this.isRemotelyRunning(threadId, runId))) {
           throw new ThreadBusyError();
         }
+        /*
+         * Asked last, with nothing left to wait for before the turn starts: {@link stopTenant} cannot see
+         * a turn still on its way in, so one accepted just before its person's access went would run on.
+         * The access goes before `stopTenant` looks, so a turn it missed is refused here.
+         */
+        if (await isAccessRevoked(this.database, tenant))
+          throw new ThreadUnavailableError();
         return { followed, receiptAsked };
       })().then(
         ({ followed, receiptAsked }) => {
@@ -1842,6 +1850,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * 停下一个租户正在跑的每一轮：聊天、看板和定时任务都经过这里。熊宝账号停用时用，对话留着，只是不再往下跑。
    *
    * 本副本的看内存（还没写下存活行的也算），别的副本的看 `thread_run_liveness`，再各走一遍 {@link stop}。
+   * 已经收下、还没跑起来的这里看不到，由 {@link run} 开跑前最后问的那一句拦下，所以要先停人、再来停这些。
    * 答停下了几轮。
    */
   async stopTenant(tenantId: string): Promise<number> {

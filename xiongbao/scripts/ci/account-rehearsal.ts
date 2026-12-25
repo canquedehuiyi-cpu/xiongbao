@@ -55,6 +55,7 @@ const hex = () => randomBytes(32).toString("hex");
 const serviceKey = hex();
 const phoneKey = hex();
 const authSecret = hex();
+const clockSecret = hex();
 const encryptionKey = randomBytes(32).toString("base64");
 const password = `rehearsal-${randomBytes(12).toString("hex")}`;
 /** 不许出现在日志里的东西，票据发一张记一张。 */
@@ -62,6 +63,7 @@ const secrets = new Set([
   serviceKey,
   phoneKey,
   authSecret,
+  clockSecret,
   encryptionKey,
   password,
 ]);
@@ -234,6 +236,7 @@ const fixed = {
   INITIAL_ADMIN_EMAILS: "admin@example.test",
   BETTER_AUTH_SECRET: authSecret,
   KEY_ENCRYPTION_KEY: encryptionKey,
+  WORKER_SHARED_SECRET: clockSecret,
   OPENAI_BASE_URL: `${standInUrl}/v1`,
   OPENAI_API_KEY: "fake",
   BOT_MODEL: "fake-model",
@@ -333,6 +336,16 @@ const sql = (
     ],
     { input: statements },
   );
+
+/** 到点的定时任务由容器外面定时来催，镜像自己不会跑（docs/deployment.md「The routines schedule」）。这里催一次。 */
+const clock = () =>
+  docker([
+    "exec",
+    BOX,
+    "sh",
+    "-c",
+    `export PATH="/command:$PATH"; cd /app/server; exec with-contenv sh -c 'unset MIGRATION_DATABASE_URL; HOME=/home/apiuser SERVER_INTERNAL_URL=http://127.0.0.1:3001 exec s6-setuidgid apiuser bun scripts/fire-routines.ts'`,
+  ]);
 
 const tableNames = () =>
   sql(
@@ -938,6 +951,7 @@ async function rehearse() {
     await schedule(li.open, li.id),
     await schedule(alone.open, alone.user ?? ""),
   ];
+  clock();
   const errands: string[] = [];
   for (const each of [late, solo])
     errands.push(
@@ -1031,6 +1045,7 @@ async function rehearse() {
     ["f", false],
   );
   for (const each of daily) each.due();
+  clock();
   await until(
     "又到点了，绑定的老用户的定时任务照常跑",
     180,
