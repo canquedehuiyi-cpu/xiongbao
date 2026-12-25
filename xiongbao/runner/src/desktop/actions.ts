@@ -48,7 +48,8 @@ import { createDesktopSessions, type DesktopSessions } from "./session";
  * nothing on the machine, so a call that timed out or was stopped must not pause the device.
  *
  * THE SESSION ACTIONS (Task 13). `desktop.session_status` says whether this device could be written
- * to now and, for that bot and person, which session is current; `desktop.session_start` takes the
+ * to now and, for that bot and person, which session is current or, with none, how their last one
+ * was stopped or ran out and how long ago (`ended`); `desktop.session_start` takes the
  * server's token and waits for the device app's guard (`session.ts`); `desktop.session_end` ends
  * it. They change nothing on the screen either, so they are never `outcomeUnknown`.
  *
@@ -568,12 +569,16 @@ export function createDesktopActions(
       const session = state.writable
         ? sessions.status(botId, actorId)
         : undefined;
+      const ended =
+        state.writable && !session ? sessions.ended(botId, actorId) : undefined;
       return {
         ok: true,
         output: {
           ...state,
           platform: desktopPlatform,
-          ...(session ? { session } : {}),
+          // `tellsEnd`: once this session is over, the status says how it ended and how long ago.
+          ...(session ? { session: { ...session, tellsEnd: true } } : {}),
+          ...(ended ? { ended } : {}),
         },
       };
     }

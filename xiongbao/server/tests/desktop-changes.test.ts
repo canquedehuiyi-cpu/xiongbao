@@ -13,6 +13,11 @@ import {
   DESKTOP_CHANGES_NOTE,
 } from "../src/computer/desktop-gateway";
 import {
+  desktopSessionKey,
+  desktopTaskOf,
+  mintDesktopSessionToken,
+} from "../src/computer/desktop-session";
+import {
   createDesktopTreeCache,
   diffDesktopTrees,
 } from "../src/computer/desktop-state";
@@ -296,7 +301,11 @@ function harness(reads: DesktopElement[][]) {
   const gated: ApprovalCandidate[] = [];
   const queue = [...reads];
   let current: DesktopElement[] = [];
-  const token = "ab".repeat(32);
+  // A session of the task these calls belong to: none names a conversation.
+  const token = mintDesktopSessionToken(
+    desktopSessionKey(MACHINE, "bot", OWNER),
+    desktopTaskOf(undefined),
+  );
   const transport: ComputerTransport = {
     async post<T>(
       _address: string,
