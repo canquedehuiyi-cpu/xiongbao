@@ -30,7 +30,7 @@ export type ControlEvent =
   | { event: "session-started"; label: string }
   | {
       event: "session-ended";
-      reason: "stopped" | "expired" | "ended" | "replaced";
+      reason: "stopped" | "expired" | "ended" | "replaced" | "disconnected";
     }
   | { event: "headed-begin"; seq: number }
   | { event: "headed-end"; seq: number }

@@ -82,7 +82,16 @@ export const DESKTOP_WRITE_TOOLS: ReadonlySet<string> = new Set(
   ).map((action) => `computer_desktop_${action}`),
 );
 export const DESKTOP_SESSION_REASON =
-  "员工要开始操作你的电脑（最长 60 分钟，15 分钟没有操作自动结束），必要时会移动你的鼠标。点「允许」后请先松开鼠标，停稳后开始。屏幕顶部会显示提示条，按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）或移动鼠标即可停止。";
+  "员工要开始操作你的电脑（只用于这个任务，最长 60 分钟，15 分钟没有操作或电脑断线就自动结束），必要时会移动你的鼠标。点「允许」后请先松开鼠标，停稳后开始。屏幕顶部会显示提示条，按 Ctrl+Alt+Esc（Mac 上 ⌃⌥⎋）或移动鼠标即可停止。";
+
+/**
+ * On a card that opens inside a session (2026-12-25). The person answers on the computer being
+ * operated: moving the mouse to 「允许」 stops the session before the click lands, and a card may wait
+ * past the session's time. So the card says what 「允许」 does then, and approving it is the new
+ * consent a stopped session needs (`reopensSession`).
+ */
+export const DESKTOP_REOPENS =
+  "如果你确认前桌面操作已经停了（移动鼠标就会停），点「允许」会重新开始，最长 60 分钟；点完请松开鼠标，停稳后继续。";
 
 /** A desktop write with no session on the device: asks to open one. */
 export function desktopSessionFloor(
@@ -240,6 +249,10 @@ export function desktopDeviceReasonsOf(candidate: ApprovalCandidate): string[] {
   return all.filter((reason, index) => all.indexOf(reason) === index);
 }
 
+/** `more` after a card's words, with a space after words that end in Latin script. */
+const withSentence = (words: string, more: string) =>
+  /[A-Za-z0-9.!?)]$/u.test(words) ? `${words} ${more}` : `${words}${more}`;
+
 /** Whether a card's words name the device's `reason` (its closing stop aside). */
 const cardNames = (words: string, reason: string) =>
   words.includes(reason.replace(/[。.\s]+$/u, ""));
@@ -261,9 +274,7 @@ export function desktopCardWithDeviceReasons(
   const write = candidate.subject?.desktopWrite;
   let words = outcome.reason;
   const after = (more: string) => {
-    words = /[A-Za-z0-9.!?)]$/u.test(words)
-      ? `${words} ${more}`
-      : `${words}${more}`;
+    words = withSentence(words, more);
   };
   const now =
     typeof write?.deviceReason === "string" && write.deviceReason.trim()
@@ -276,6 +287,31 @@ export function desktopCardWithDeviceReasons(
   );
   if (earlier.length > 0) after(desktopRememberedReason(earlier));
   return { ...outcome, reason: words, deviceReasons: reasons };
+}
+
+/**
+ * A desktop write's card as it is shown and kept with its request: the device's reasons
+ * ({@link desktopCardWithDeviceReasons}), and inside a session whose end the device can explain,
+ * that approving starts it again if it stopped meanwhile (`reopensSession`). A device that cannot
+ * explain it gets no such promise: the approval would not be carried out.
+ */
+export function desktopCard(
+  candidate: ApprovalCandidate,
+  outcome: ApprovalPolicyOutcome,
+): ApprovalPolicyOutcome {
+  const card = desktopCardWithDeviceReasons(candidate, outcome);
+  const write = candidate.subject?.desktopWrite;
+  if (
+    card.behaviour !== "ask" ||
+    write?.session !== "active" ||
+    write.tellsEnd !== true
+  )
+    return card;
+  return {
+    ...card,
+    reason: withSentence(card.reason, DESKTOP_REOPENS),
+    reopensSession: true,
+  };
 }
 
 function ownActionReason(

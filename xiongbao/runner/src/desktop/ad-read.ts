@@ -561,6 +561,12 @@ export function createAgentDesktopReader(opts: {
       if (isAbort(error)) throw error;
       if (error instanceof AgentDesktopError && error.code === "PERM_DENIED")
         return { imageError: SCREENSHOT_NO_PERMISSION };
+      // Minimized after the window list said it was not (the person put it away meanwhile).
+      if (
+        error instanceof AgentDesktopError &&
+        /\bminimized window\b/i.test(error.message)
+      )
+        return { imageError: SCREENSHOT_MINIMIZED };
       return { imageError: toReadError(error, platform).message };
     }
     // FACTS (e): data.data is the base64 PNG, with format, width, height and scale_factor beside it.

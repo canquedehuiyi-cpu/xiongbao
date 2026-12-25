@@ -51,6 +51,7 @@ import {
   type RunnerExecutor,
 } from "./execute";
 import { createActionJournal } from "./journal";
+import { createRedialWait, holdLink, linkTiming } from "./link";
 import { createRootRegistry, type RootMode, type RootRegistry } from "./roots";
 import { createRunnerScreens } from "./screencast";
 
@@ -954,22 +955,15 @@ export function sendHeartbeat(
 }
 
 /** The desktop session's part in the heartbeat: what to report, and a beat sent at once on a stop. */
-type DesktopBeat = {
-  sessions: Pick<DesktopSessions, "takeStopped" | "returnStopped">;
+export type DesktopBeat = {
+  sessions: Pick<DesktopSessions, "takeStopped" | "returnStopped" | "linkLost">;
   /** Set while a connection is up. */
   now?: () => void;
 };
 
-/**
- * One connection's life, resolved when the socket closes.
- *
- * Heartbeats on a timer, and a beat is also the way this finds out the socket has gone away quietly:
- * a write to a dead socket throws, and the throw closes the connection so the outer loop can dial
- * again. Reconnecting is the normal case, not the failure — a laptop sleeping does that to any
- * long-lived connection it owns.
- */
-function connect(
-  options: Options,
+/** One connection's life (link.ts), resolved when it is over with how long it was open. */
+export function connect(
+  options: Pick<Options, "server" | "intervalMs">,
   token: string,
   deviceId: string,
   dispatch: ReturnType<typeof createRunnerDispatcher>,
@@ -978,73 +972,45 @@ function connect(
   apps: ReturnType<typeof createAppRegistry>,
   desktop: DesktopBeat,
   acp: AcpHost,
-): Promise<void> {
-  return new Promise((resolve) => {
-    const url = `${options.server.replace(/^http/, "ws")}/api/runner/ws?token=${encodeURIComponent(token)}`;
-    const socket = new WebSocket(url);
-    let beat: ReturnType<typeof setInterval> | undefined;
-    let open = false;
-    /*
-     * The live screen, per connection: it rides this socket and dies with it. The server starts it
-     * again on the next connection for whoever is still watching, so nothing is cast to a socket that
-     * is gone.
-     */
-    const screens = createRunnerScreens({
-      source: browser,
-      send: (frame) => socket.send(JSON.stringify(frame)),
-      buffered: () => socket.bufferedAmount,
-    });
-
-    const stop = () => {
-      if (beat) clearInterval(beat);
-      desktop.now = undefined;
-      void screens.stopAll();
-      // The external agents keep working; what they say waits in the host for the next connection.
-      acp.detach();
-      // Said once per connection that was up. A desktop shell reads these lines for its tray
-      // (desktop-device/src-tauri/src/supervise.rs `classify`): without it, a dropped connection would
-      // look online until the next dial failed, which can be half a minute away.
-      if (open) {
-        open = false;
-        console.log("runner: disconnected");
-      }
-      try {
-        if (socket.readyState === WebSocket.OPEN) socket.close();
-      } catch {
-        // Already gone, which is what closing means.
-      }
-      resolve();
-    };
-
-    socket.addEventListener("open", () => {
-      open = true;
+): Promise<number> {
+  const url = `${options.server.replace(/^http/, "ws")}/api/runner/ws?token=${encodeURIComponent(token)}`;
+  /*
+   * The live screen, per connection: it rides this socket and dies with it. The server starts it
+   * again on the next connection for whoever is still watching, so nothing is cast to a socket that
+   * is gone.
+   */
+  let screens: ReturnType<typeof createRunnerScreens> | undefined;
+  return holdLink(url, linkTiming(options.intervalMs), {
+    opened(socket, beat) {
       console.log(`runner: connected as ${deviceId}`);
-      const sendBeat = () => {
-        try {
-          sendHeartbeat(
-            (frame) => socket.send(frame),
-            roots,
-            apps,
-            desktop.sessions,
-          );
-          // Its ack proves the external agents' frames sent before it arrived (acp/host.ts).
-          acp.heartbeatSent();
-        } catch {
-          stop();
-        }
-      };
-      sendBeat();
-      beat = setInterval(sendBeat, options.intervalMs);
-      desktop.now = sendBeat;
+      screens = createRunnerScreens({
+        source: browser,
+        send: (frame) => socket.send(JSON.stringify(frame)),
+        buffered: () => socket.bufferedAmount,
+      });
+      beat();
+      // That beat found the socket gone already: `ended` has run.
+      if (socket.readyState !== WebSocket.OPEN) return;
+      desktop.now = beat;
       // A throw keeps the frame in the host: a socket that is closing would drop it without one.
       acp.attach((frame) => {
         if (socket.readyState !== WebSocket.OPEN)
           throw new Error("The runner socket is not open.");
         socket.send(JSON.stringify(frame));
       });
-    });
-    socket.addEventListener("message", (event) => {
-      const text = String(event.data);
+    },
+    beat(socket) {
+      sendHeartbeat(
+        (frame) => socket.send(frame),
+        roots,
+        apps,
+        desktop.sessions,
+      );
+      // Its ack proves the external agents' frames sent before it arrived (acp/host.ts).
+      acp.heartbeatSent();
+    },
+    frame(socket, text) {
+      if (!screens) return;
       void handleFrame(
         socket,
         text,
@@ -1053,13 +1019,23 @@ function connect(
         screens,
         acp,
       );
-    });
-    socket.addEventListener("close", stop);
-    socket.addEventListener("error", () => {
-      // Reported as a closed connection rather than a stack: with no server to name, the useful part
-      // is that this run will try again.
-      console.log("runner: the connection failed; retrying in a moment");
-    });
+    },
+    ended(wasOpen) {
+      desktop.now = undefined;
+      // The desktop is given to the server for as long as it is there; back again, it asks again.
+      desktop.sessions.linkLost();
+      void screens?.stopAll();
+      // The external agents keep working; what they say waits in the host for the next connection.
+      acp.detach();
+      // Said once per connection. A desktop shell reads these lines for its tray
+      // (desktop-device/src-tauri/src/supervise.rs `classify`): without them, a dropped connection
+      // would look online until the next dial failed, which can be half a minute away.
+      console.log(
+        wasOpen
+          ? "runner: disconnected"
+          : "runner: the connection failed; retrying in a moment",
+      );
+    },
   });
 }
 
@@ -1203,13 +1179,11 @@ export async function main(
   });
   runningAcp = acpHost;
 
-  // Backoff between dials, capped: a deployment that is down should cost one request every half
-  // minute, not one per second for a day.
   const journal = createActionJournal(paths.journalFile);
   const dispatch = createRunnerDispatcher(journal, executor);
-  let delay = 1_000;
+  const redial = createRedialWait();
   for (;;) {
-    await connect(
+    const upMs = await connect(
       parsed,
       token,
       deviceId,
@@ -1220,8 +1194,8 @@ export async function main(
       desktopBeat,
       acpHost,
     );
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    delay = Math.min(delay * 2, 30_000);
+    const wait = redial.after(upMs);
+    await new Promise((resolve) => setTimeout(resolve, wait));
   }
 }
 

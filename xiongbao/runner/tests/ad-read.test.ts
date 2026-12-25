@@ -720,6 +720,20 @@ describe("agent-desktop reader: snapshot", () => {
     expect(miniSnap.elements.length).toBeGreaterThan(0);
     expect(mini.log().filter((a) => a[0] === "screenshot")).toEqual([]);
 
+    // Minimized between the list and the picture: agent-desktop's own refusal, in the same words.
+    const late = setup("windows", {
+      screenshot: err("screenshot", "ACTION_FAILED", {
+        message: "Cannot capture a minimized window",
+      }),
+    });
+    const lw = await firstWindow(late.reader);
+    const lateSnap = await late.reader.snapshot({
+      windowId: lw.windowId,
+      screenshot: true,
+    });
+    expect(lateSnap.imageError).toBe(miniSnap.imageError);
+    expect(lateSnap.elements.length).toBeGreaterThan(0);
+
     // No picture is taken unless asked for.
     const none = setup("linux");
     const nw = await firstWindow(none.reader);
