@@ -36,7 +36,31 @@ test("tauri.conf.json configures Simplified Chinese NSIS branding without langua
   // renamed macro would build an installer that replaces files the old version still has open.
   const hooks = join(tauri, nsis.installerHooks);
   expect(existsSync(hooks)).toBe(true);
-  expect(readFileSync(hooks, "utf8")).toMatch(/^!macro NSIS_HOOK_PREINSTALL$/m);
+  const macros = readFileSync(hooks, "utf8");
+  for (const hook of ["PREINSTALL", "POSTINSTALL", "PREUNINSTALL"])
+    expect(macros).toMatch(new RegExp(`^!macro NSIS_HOOK_${hook}$`, "m"));
+});
+
+test("the installer looks after the runner under the name it ships and the one it replaces", () => {
+  const read = (file: string) => readFileSync(join(tauri, file), "utf8");
+  const shipped = JSON.parse(read("tauri.windows-runner.conf.json")).bundle
+    .externalBin;
+  expect(shipped).toEqual([
+    "binaries/xiongbao-device-runner",
+    "binaries/agent-desktop",
+  ]);
+  expect(read("src/sidecar.rs")).toContain(
+    'if cfg!(windows) {\n    "xiongbao-device-runner"',
+  );
+  const hooks = read("installer/hooks.nsh");
+  // Installers up to 0.2.28 write xiongbao-runner.exe without waiting for it: no version since may run
+  // a file of that name.
+  for (const file of [
+    "xiongbao-device-runner.exe",
+    "xiongbao-runner.exe",
+    "agent-desktop.exe",
+  ])
+    expect(hooks).toContain(`!insertmacro XIONGBAO_COUNT_HELD "${file}"`);
 });
 
 test("NSIS sidebar and header assets are valid uncompressed 24-bit BMPs with exact dimensions", () => {

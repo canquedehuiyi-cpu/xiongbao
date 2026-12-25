@@ -451,7 +451,7 @@ jobs:
           UPDATER_CONFIG: ${{ steps.updater.outputs.config }}
         run: |
           set -euo pipefail
-          configs=(--config src-tauri/tauri.bundle.conf.json)
+          configs=(--config src-tauri/tauri.bundle.conf.json --config src-tauri/tauri.windows-runner.conf.json)
           if [ "$MODE" != none ]; then configs+=(--config src-tauri/tauri.windows-signing.conf.json); fi
           if [ -n "${UPDATER_CONFIG:-}" ]; then configs+=(--config "$UPDATER_CONFIG"); fi
           ../tools/tauri-cli/node_modules/.bin/tauri build --ci --bundles nsis "${configs[@]}"
@@ -1067,7 +1067,7 @@ jobs:
       # No server on this machine, so the app is given a pairing that cannot connect: the runner it
       # starts keeps retrying, which is enough to see whose child it is and that it dies with the app.
       - id: app
-        name: The installed app starts the installed runner, and no xiongbao-runner outlives it
+        name: The installed app starts the installed runner, and no runner outlives it
         shell: pwsh
         run: ./scripts/ci/device-clean-windows.ps1 -Phase app
       - id: uninstall
@@ -1086,14 +1086,62 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # The way back, on the installer being published: the last older release upgraded with it, put back over
+  # it and upgraded again, still paired (scripts/ci/device-upgrade-windows.ps1). ci.yml rehearses the same
+  # with its own unsigned installer; this one is signed, and is the file people get.
+  upgrade-windows:
+    needs: [tag-check, assemble]
+    if: ${{ !cancelled() && needs.tag-check.result == 'success' && needs.assemble.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: source/xiongbao
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: device-release-dist
+          path: release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - id: older
+        name: The last published installer of an older version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/ci/device-older-installer.ps1 -Directory "$env:RUNNER_TEMP/older"
+      - id: upgrade
+        name: Upgrade, way back, upgrade again
+        shell: pwsh
+        env:
+          OLDER: ${{ steps.older.outputs.setup }}
+          VERSION: ${{ needs.tag-check.outputs.version }}
+        run: ./scripts/ci/device-upgrade-windows.ps1 -Older $env:OLDER -Newer "$env:GITHUB_WORKSPACE/release/dist/xiongbao-device_$($env:VERSION)_x64-setup.exe" -Evidence "$env:GITHUB_WORKSPACE/device-upgrade/device-upgrade.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: device-upgrade-windows-evidence
+          path: ${{ github.workspace }}/device-upgrade/
+          if-no-files-found: warn
+          retention-days: 30
+
   publish:
-    needs: [tag-check, assemble, clean-linux, clean-windows]
+    needs: [tag-check, assemble, clean-linux, clean-windows, upgrade-windows]
     # Not the default success(): macOS may have been skipped upstream of assemble. Nothing is
-    # published unless both fresh-machine checks passed on the files being published.
+    # published unless both fresh-machine checks and the way back passed on the files being published.
     if: >-
       ${{ !cancelled() && !inputs.dry_run && needs.tag-check.result == 'success' &&
       needs.assemble.result == 'success' && needs.clean-linux.result == 'success' &&
-      needs.clean-windows.result == 'success' }}
+      needs.clean-windows.result == 'success' && needs.upgrade-windows.result == 'success' }}
     runs-on: ubuntu-latest
     environment: device-release
     permissions:

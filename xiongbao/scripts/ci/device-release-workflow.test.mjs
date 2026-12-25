@@ -856,7 +856,9 @@ test("nothing is published until a fresh Ubuntu and a fresh Windows machine chec
   expect(step("clean-windows", "install").run).toContain("-Phase install");
   expect(windowsPhase("install")).toContain("-ArgumentList '/S'");
   expect(step("clean-windows", "app").run).toContain("-Phase app");
-  expect(windowsPhase("app")).toContain("Get-Process -Name xiongbao-runner");
+  expect(windowsPhase("app")).toContain(
+    "Get-Process -Name xiongbao-device-runner",
+  );
   // The runner it watches is the supervised one, picked by the --server only that run is given, not
   // a one-shot command of the window's that happened to be up first.
   expect(windowsPhase("app")).toContain(
@@ -890,6 +892,87 @@ test("nothing is published until a fresh Ubuntu and a fresh Windows machine chec
 function publishNeeds() {
   return workflow.jobs.publish.needs;
 }
+
+// The way back is rehearsed on real installers, and nothing is published after a failed one: on every
+// pull request with CI's own installer, and in the release with the very file being published.
+test("nothing is published until the upgrade and the way back worked on the installer itself", () => {
+  const older =
+    './scripts/ci/device-older-installer.ps1 -Directory "$env:RUNNER_TEMP/older"';
+  const job = workflow.jobs["upgrade-windows"];
+  expect(job["runs-on"]).toBe("windows-latest");
+  expect(job.permissions).toEqual({ contents: "read" });
+  expect(job.environment).toBeUndefined();
+  expect(secretPaths(job)).toEqual([]);
+  expect(job.steps[0].with).toEqual({
+    name: "device-release-dist",
+    path: "release",
+  });
+  expect(job.steps[1].with.ref).toBe(expression("github.sha"));
+  expect(step("upgrade-windows", "older").run).toBe(older);
+  const upgrade = step("upgrade-windows", "upgrade");
+  expect(upgrade.run).toStartWith("./scripts/ci/device-upgrade-windows.ps1 ");
+  expect(upgrade.run).toContain(
+    '-Newer "$env:GITHUB_WORKSPACE/release/dist/xiongbao-device_$($env:VERSION)_x64-setup.exe"',
+  );
+  expect(publishNeeds()).toContain("upgrade-windows");
+  expect(workflow.jobs.publish.if).toContain(
+    "needs.upgrade-windows.result == 'success'",
+  );
+
+  const rehearsal = ci.jobs["device-upgrade-windows"];
+  expect(rehearsal.needs).toBe("device-bundle-windows");
+  expect(rehearsal.steps.find((s) => s.id === "older").run).toBe(older);
+  expect(rehearsal.steps.find((s) => s.id === "upgrade").run).toContain(
+    "./scripts/ci/device-upgrade-windows.ps1 ",
+  );
+  // No way for either to fail and be passed over.
+  for (const each of [job, rehearsal]) {
+    expect(each["continue-on-error"]).toBeUndefined();
+    for (const s of each.steps) expect(s["continue-on-error"]).toBeUndefined();
+  }
+  expect(rehearsal.if).toBeUndefined();
+});
+
+test("the rehearsal holds every program to the installer's own copy, and the pairing to what it was", () => {
+  const script = readFileSync(
+    join(productDir, "scripts", "ci", "device-upgrade-windows.ps1"),
+    "utf8",
+  );
+  // Out of the installer, not from whatever was on the disk first.
+  expect(script).toContain("& 7z x $Setup");
+  expect(script).toContain(
+    "if ($hash -ceq $holds[$Version].programs[$name]) { continue }",
+  );
+  for (const kept of [
+    "device.json",
+    "runner-state.json",
+    "runner-roots.json",
+    "runner-apps.json",
+  ])
+    expect(script).toContain(`'${kept}'`);
+  // The race of the way back, always lost: another program has the newer runner open all along.
+  expect(script).toContain("-Hold (Get-Runner $new)");
+  for (const refused of [
+    "Assert-Refused $Newer '/S' (Get-Runner $old) $old",
+    "Assert-Refused $Newer '/S' (Get-Runner $new) $new",
+    "Assert-Refused $uninstaller '/S'",
+  ])
+    expect(script).toContain(refused);
+});
+
+// The runner's file has a name of its own on Windows (sidecar.rs, SIDECAR); a build without the overlay
+// would look for a sidecar that build-sidecar.ts no longer makes.
+test("every Windows bundle carries the runner under its Windows name", () => {
+  const overlay = "--config src-tauri/tauri.windows-runner.conf.json";
+  const builds = [
+    ...ci.jobs["device-bundle-windows"].steps,
+    ...workflow.jobs.windows.steps,
+  ]
+    .map((s) => String(s.run ?? ""))
+    .filter((run) => run.includes("tauri build"));
+  expect(builds).toHaveLength(3);
+  for (const run of builds) expect(run).toContain(overlay);
+});
 
 /** The release's sums step as written, from xiongbao/ (its working directory), on a scratch dist. */
 function cleanSums(files, sums, env = { TAG: "device-v0.1.0" }) {

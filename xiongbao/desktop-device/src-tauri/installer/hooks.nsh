@@ -1,8 +1,14 @@
-; Before any file is replaced: the app, and then the programs it started, have to let go of their files.
+; Before any file is replaced or removed: the app, and then the programs it started, have to let go of
+; their files.
 ;
 ; Tauri's own check ends xiongbao-device.exe and waits half a second. The runner dies with the app, but not
-; that fast on a slow computer, and an antivirus scan can hold a file too. A silent installer skips a file it
-; cannot replace and still succeeds: Windows then says the new version is installed with the old runner in it.
+; that fast on a slow computer, and an antivirus scan can hold a file too. A silent installer leaves out a
+; file it cannot replace and still succeeds: Windows then says one version is installed with the runner of
+; another in it.
+;
+; THE RUNNER HAS TWO NAMES. Up to 0.2.28 it was xiongbao-runner.exe; since then it is
+; xiongbao-device-runner.exe (sidecar.rs, SIDECAR), so that an installer from before this check, put over a
+; newer version to go back, always writes its own runner: nothing has that file open.
 
 ; Adds one to $R1 when the file is there and cannot be written.
 !macro XIONGBAO_COUNT_HELD file
@@ -17,25 +23,46 @@
   ${EndIf}
 !macroend
 
-!macro NSIS_HOOK_PREINSTALL
+; Waits until no program has the app's files open. Five seconds to end by themselves, then the runner is
+; ended; ten more, then this stops with every file as it was.
+!macro XIONGBAO_WAIT_FOR_FILES refusal
   ; The app first, with Tauri's own macro (it asks when there is a person to ask): left running, it would
   ; start its runner again.
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   StrCpy $R2 0
   ${Do}
     StrCpy $R1 0
+    !insertmacro XIONGBAO_COUNT_HELD "${MAINBINARYNAME}.exe"
+    !insertmacro XIONGBAO_COUNT_HELD "xiongbao-device-runner.exe"
     !insertmacro XIONGBAO_COUNT_HELD "xiongbao-runner.exe"
     !insertmacro XIONGBAO_COUNT_HELD "agent-desktop.exe"
     ${IfThen} $R1 = 0 ${|} ${ExitDo} ${|}
-    ; Five seconds to end by itself, then the runner is ended; ten more, then nothing is installed.
     ${If} $R2 = 10
+      nsis_tauri_utils::KillProcessCurrentUser "xiongbao-device-runner.exe"
+      Pop $R0
       nsis_tauri_utils::KillProcessCurrentUser "xiongbao-runner.exe"
       Pop $R0
     ${ElseIf} $R2 >= 30
       SetErrorLevel 3
-      Abort "设备端的程序文件还被占用，没有替换任何文件。请重启电脑后再安装。"
+      Abort "${refusal}"
     ${EndIf}
     IntOp $R2 $R2 + 1
     Sleep 500
   ${Loop}
+!macroend
+
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro XIONGBAO_WAIT_FOR_FILES "设备端的程序文件还被占用，没有替换任何文件。请重启电脑后再安装。"
+!macroend
+
+; The runner under its old name, left by a version up to 0.2.28 that this one replaced. Nothing starts it.
+!macro NSIS_HOOK_POSTINSTALL
+  Delete "$INSTDIR\xiongbao-runner.exe"
+!macroend
+
+; An older installer that asks first removes this version with this uninstaller. What it left behind would
+; be mixed with the older version's files.
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro XIONGBAO_WAIT_FOR_FILES "设备端的程序文件还被占用，没有卸载。请重启电脑后再试。"
+  Delete "$INSTDIR\xiongbao-runner.exe"
 !macroend

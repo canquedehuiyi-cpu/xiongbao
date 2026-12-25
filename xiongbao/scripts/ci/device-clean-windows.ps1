@@ -16,7 +16,7 @@
 #               of its own whose failure NSIS ignores, and it exists only once installed;
 #               the install directory goes to $env:GITHUB_ENV as INSTALL_DIR for the later phases;
 #   selfcheck   the installed runner's own one-shot commands, with no network;
-#   app         the installed app starts the installed runner, and no xiongbao-runner outlives it;
+#   app         the installed app starts the installed runner, and no xiongbao-device-runner outlives it;
 #   uninstall   silent uninstall (/S) removes the files, the uninstall entry and every process;
 #   result      no FAIL line in the evidence, then `RESULT: PASS` as its last line.
 #
@@ -134,7 +134,7 @@ function Invoke-Install {
     if (-not $directory) { $directory = Split-Path -Parent ([string]$entry.UninstallString).Trim().Trim('"') }
     $uninstaller = Join-Path $directory 'uninstall.exe'
     $app = Join-Path $directory 'xiongbao-device.exe'
-    $sidecar = Join-Path $directory 'xiongbao-runner.exe'
+    $sidecar = Join-Path $directory 'xiongbao-device-runner.exe'
     $agentDesktop = Join-Path $directory 'agent-desktop.exe'
     $installed = @($app, $sidecar, $agentDesktop, $uninstaller)
     foreach ($file in $installed) {
@@ -155,14 +155,14 @@ function Invoke-Install {
     Add-Evidence (@(
             "安装方式：$scope，安装目录 $directory$(if ($directory -eq $default) { '（Tauri 默认的 %LOCALAPPDATA%\<产品名>）' })"
         ) + $files + @(
-            "PASS 静默安装（/S，退出码 0）：xiongbao-device.exe、xiongbao-runner.exe、agent-desktop.exe、uninstall.exe 都在安装目录，卸载项版本 $($entry.DisplayVersion)"
+            "PASS 静默安装（/S，退出码 0）：xiongbao-device.exe、xiongbao-device-runner.exe、agent-desktop.exe、uninstall.exe 都在安装目录，卸载项版本 $($entry.DisplayVersion)"
             "PASS 装好的这四个文件的签名状态与安装包一致：$(if ($ExpectedSigned -eq 'true') { "都是 $ExpectedPublisher 签的，带时间戳" } else { '都未签名' })"
         ))
 }
 
 function Invoke-Selfcheck {
     Assert-Value 'InstallDir' $InstallDir
-    $sidecar = Join-Path $InstallDir 'xiongbao-runner.exe'
+    $sidecar = Join-Path $InstallDir 'xiongbao-device-runner.exe'
     $temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
     $scratch = Join-Path $temp 'runner-selfcheck'
     New-Item -ItemType Directory -Path (Join-Path $scratch 'folder') -Force | Out-Null
@@ -177,9 +177,9 @@ function Invoke-Selfcheck {
     if (-not $listed.ok -or $listed.roots[0].name -cne 'selfcheck') { throw "--list-roots: $($listed | ConvertTo-Json -Compress)" }
     $removed = & $sidecar --data-dir $data --remove-root selfcheck | ConvertFrom-Json
     if (-not $removed.ok -or @($removed.roots).Count -ne 0) { throw "--remove-root: $($removed | ConvertTo-Json -Compress)" }
-    if (Get-Process -Name xiongbao-runner -ErrorAction SilentlyContinue) { throw 'xiongbao-runner is still running after the one-shot commands.' }
+    if (Get-Process -Name xiongbao-device-runner -ErrorAction SilentlyContinue) { throw 'xiongbao-device-runner is still running after the one-shot commands.' }
     Remove-Item -LiteralPath $scratch -Recurse -Force
-    Add-Evidence 'PASS 已安装的 xiongbao-runner.exe 自检：--help 退出码 2 并打印用法；--add-root / --list-roots / --remove-root 正常；之后没有残留进程'
+    Add-Evidence 'PASS 已安装的 xiongbao-device-runner.exe 自检：--help 退出码 2 并打印用法；--add-root / --list-roots / --remove-root 正常；之后没有残留进程'
 }
 
 # Written to the job log when the app phase fails, because the evidence file only says that it
@@ -198,8 +198,8 @@ function Write-AppDiagnostics($App, $Runner, [datetime]$Since) {
         Get-CimInstance Win32_Process -Filter "ParentProcessId = $($App.Id)" | ForEach-Object {
             Write-Host "  $($_.ProcessId) $($_.Name) started $($_.CreationDate.ToString('o')): $($_.CommandLine)"
         }
-        Write-Host 'every xiongbao-runner.exe:'
-        Get-CimInstance Win32_Process -Filter "Name = 'xiongbao-runner.exe'" | ForEach-Object {
+        Write-Host 'every xiongbao-device-runner.exe:'
+        Get-CimInstance Win32_Process -Filter "Name = 'xiongbao-device-runner.exe'" | ForEach-Object {
             Write-Host "  $($_.ProcessId) parent $($_.ParentProcessId) started $($_.CreationDate.ToString('o')): $($_.CommandLine)"
         }
         foreach ($root in @((Join-Path $env:LOCALAPPDATA 'com.xiongbao.device'), (Join-Path $env:APPDATA 'com.xiongbao.device'))) {
@@ -231,14 +231,14 @@ function Write-AppDiagnostics($App, $Runner, [datetime]$Since) {
 # starts keeps retrying, which is enough to see whose child it is and that it dies with the app.
 function Invoke-App {
     Assert-Value 'InstallDir' $InstallDir
-    $sidecar = Join-Path $InstallDir 'xiongbao-runner.exe'
+    $sidecar = Join-Path $InstallDir 'xiongbao-device-runner.exe'
     $data = Join-Path $env:APPDATA 'com.xiongbao.device'
     if (Test-Path -LiteralPath $data) { throw "$data already exists: this is not a clean machine." }
     New-Item -ItemType Directory -Path (Join-Path $data 'runner') -Force | Out-Null
     '{"server": "http://127.0.0.1:9", "name": "clean-windows"}' | Set-Content -LiteralPath (Join-Path $data 'device.json') -Encoding utf8NoBOM
     '{"deviceId": "clean-windows", "token": "not-a-device-token", "server": "http://127.0.0.1:9"}' |
         Set-Content -LiteralPath (Join-Path $data 'runner/runner-state.json') -Encoding utf8NoBOM
-    if (Get-Process -Name xiongbao-runner -ErrorAction SilentlyContinue) { throw 'An xiongbao-runner is already running.' }
+    if (Get-Process -Name xiongbao-device-runner -ErrorAction SilentlyContinue) { throw 'An xiongbao-device-runner is already running.' }
     $since = Get-Date
     $app = Start-Process -FilePath (Join-Path $InstallDir 'xiongbao-device.exe') -PassThru
     $child = $null
@@ -249,7 +249,7 @@ function Invoke-App {
         # never are. Naming them instead went stale when the window gained the apps sections, and
         # the first start now lists legacy runners before spawning (stop_legacy_runners), so the
         # one-shots can be up before the supervised runner is.
-        $child = Get-CimInstance Win32_Process -Filter "Name = 'xiongbao-runner.exe' AND ParentProcessId = $($app.Id)" |
+        $child = Get-CimInstance Win32_Process -Filter "Name = 'xiongbao-device-runner.exe' AND ParentProcessId = $($app.Id)" |
             Where-Object { $_.CommandLine -like '* --server *' } | Select-Object -First 1
         if ($child) { break }
         if ($app.HasExited) { throw "The app exited $($app.ExitCode) before starting the runner." }
@@ -257,7 +257,7 @@ function Invoke-App {
     }
     if (-not $child) {
         Write-AppDiagnostics $app $null $since
-        throw 'The app did not start xiongbao-runner within 60s.'
+        throw 'The app did not start xiongbao-device-runner within 60s.'
     }
     Write-Host "watching runner pid $($child.ProcessId), started $($child.CreationDate.ToString('o')): $($child.CommandLine)"
     # Held from here, so that if it exits its exit code can still be read for the diagnostics.
@@ -276,15 +276,15 @@ function Invoke-App {
     $app.WaitForExit(30000) | Out-Null
     $left = $null
     foreach ($second in 1..15) {
-        $left = Get-Process -Name xiongbao-runner -ErrorAction SilentlyContinue
+        $left = Get-Process -Name xiongbao-device-runner -ErrorAction SilentlyContinue
         if (-not $left) { break }
         Start-Sleep -Seconds 1
     }
-    if ($left) { throw "xiongbao-runner is still running after the app ended: $($left.Id -join ', ')" }
+    if ($left) { throw "xiongbao-device-runner is still running after the app ended: $($left.Id -join ', ')" }
     Remove-Item -LiteralPath $data -Recurse -Force
     Add-Evidence @(
-        "PASS 启动已安装的 xiongbao-device.exe：它拉起安装目录里的 xiongbao-runner.exe（PID $($child.ProcessId)，命令行不带 --pair）"
-        'PASS 结束应用进程（Stop-Process -Force，比托盘「退出」更粗暴）后 15 秒内没有任何 xiongbao-runner 进程（Get-Process）'
+        "PASS 启动已安装的 xiongbao-device.exe：它拉起安装目录里的 xiongbao-device-runner.exe（PID $($child.ProcessId)，命令行不带 --pair）"
+        'PASS 结束应用进程（Stop-Process -Force，比托盘「退出」更粗暴）后 15 秒内没有任何 xiongbao-device-runner 进程（Get-Process）'
     )
 }
 
@@ -294,7 +294,7 @@ function Invoke-Uninstall {
     $run = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
     if ($run.ExitCode -ne 0) { throw "The uninstaller exited $($run.ExitCode)." }
     # An NSIS uninstaller copies itself to %TEMP% and finishes from there.
-    $files = @('xiongbao-device.exe', 'xiongbao-runner.exe', 'uninstall.exe') | ForEach-Object { Join-Path $InstallDir $_ }
+    $files = @('xiongbao-device.exe', 'xiongbao-device-runner.exe', 'uninstall.exe') | ForEach-Object { Join-Path $InstallDir $_ }
     $remaining = @()
     foreach ($second in 1..60) {
         $remaining = @($files | Where-Object { Test-Path -LiteralPath $_ })
@@ -305,9 +305,9 @@ function Invoke-Uninstall {
     if (@(Get-ItemProperty -Path $UninstallRoots -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -ceq $Product }).Count -ne 0) {
         throw 'The uninstall entry is still registered.'
     }
-    if (Get-Process -Name xiongbao-runner, xiongbao-device -ErrorAction SilentlyContinue) { throw 'A device process is still running after uninstall.' }
+    if (Get-Process -Name xiongbao-device-runner, xiongbao-device -ErrorAction SilentlyContinue) { throw 'A device process is still running after uninstall.' }
     $folder = if (Test-Path -LiteralPath $InstallDir) { '安装目录仍在（只剩空目录或非安装文件）' } else { '安装目录已删除' }
-    Add-Evidence "PASS 静默卸载（uninstall.exe /S）：xiongbao-device.exe、xiongbao-runner.exe、uninstall.exe 与卸载项都已删除，$folder，没有残留进程"
+    Add-Evidence "PASS 静默卸载（uninstall.exe /S）：xiongbao-device.exe、xiongbao-device-runner.exe、uninstall.exe 与卸载项都已删除，$folder，没有残留进程"
 }
 
 # RESULT: PASS only when every check before it wrote its PASS and none wrote FAIL.

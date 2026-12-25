@@ -1,13 +1,19 @@
 #Requires -Version 7.0
 # The device app replaced in place on Windows, there and back: an older published release, the newer one over
 # it, the older one over that (the way back from a bad release), and the newer one again. After every step
-# the app that is installed has to be the one just installed, start its runner, and come online with the
-# pairing, the folders and the start-at-login entry it had before.
+# every program the installer holds has to be the one installed, byte for byte, the app has to start its own
+# runner, and it has to come online with the pairing, the folders and the start-at-login entry it had before.
 #
-#   device-upgrade-windows.ps1 -Older SETUP.exe -Newer SETUP.exe -Evidence FILE [-HeldFile] [-SelfUpdate]
+#   device-upgrade-windows.ps1 -Older SETUP.exe -Newer SETUP.exe -Evidence FILE [-Rounds N] [-SelfUpdate]
 #
-# -HeldFile: the newer installer also has to refuse, with every file as it was, while another program holds
-# the runner (installer/hooks.nsh). Releases up to 0.2.28 do not: they leave the old runner in the new app.
+# The ways back, each followed by the upgrade again:
+#   - the older installer straight over the running newer app, -Rounds times. Installers up to 0.2.28 end
+#     only the app, wait half a second and leave out a file still in use, and this went wrong or not by how
+#     fast the runner ended;
+#   - the same with the newer runner held open throughout, which is that race always lost;
+#   - the newer version uninstalled first, as the older installer does for a person unless they choose not to.
+# While another program holds the runner, the newer installer and its uninstaller have to refuse, with every
+# file as it was (installer/hooks.nsh).
 # -SelfUpdate (by hand, not in CI: it depends on GitHub's release list): the installed older version is left
 # running until its own updater has replaced it with the newest published release, before and after going back.
 #
@@ -18,7 +24,7 @@ param(
     [Parameter(Mandatory)][string]$Newer,
     [Parameter(Mandatory)][string]$Evidence,
     [int]$Port = 4790,
-    [switch]$HeldFile,
+    [ValidateRange(1, 20)][int]$Rounds = 3,
     [switch]$SelfUpdate
 )
 $ErrorActionPreference = 'Stop'
@@ -27,19 +33,22 @@ $ErrorActionPreference = 'Stop'
 $product = '熊宝数字员工 设备端'
 $installed = Join-Path $env:LOCALAPPDATA $product
 $exe = Join-Path $installed 'xiongbao-device.exe'
-$runner = Join-Path $installed 'xiongbao-runner.exe'
+$uninstaller = Join-Path $installed 'uninstall.exe'
 $data = Join-Path $env:APPDATA 'com.xiongbao.device'
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $token = 'device-upgrade-token'
-$runners = @{}
+# The runner's name up to 0.2.28 and since (sidecar.rs, SIDECAR).
+$runnerNames = 'xiongbao-runner', 'xiongbao-device-runner'
+# For each version, the programs its installer holds and the SHA-256 of each.
+$holds = @{}
 if (Test-Path -LiteralPath $data) { throw "$data already exists: this is not a clean machine." }
 if (Test-Path -LiteralPath $installed) { throw "$installed already exists: this is not a clean machine." }
 New-Item -ItemType Directory -Path (Split-Path $Evidence) -Force | Out-Null
 
 function Say([string]$Line) { $Line | Tee-Object -FilePath $Evidence -Append -Encoding utf8NoBOM | Write-Host }
 function Get-Version([string]$Setup) { (Get-Item -LiteralPath $Setup).VersionInfo.ProductVersion.Trim() }
-function Get-Running { @(Get-Process -Name xiongbao-device, xiongbao-runner, agent-desktop -ErrorAction SilentlyContinue) }
+function Get-Running { @(Get-Process -Name (@('xiongbao-device', 'agent-desktop') + $runnerNames) -ErrorAction SilentlyContinue) }
 # Invoke-RestMethod hands a JSON array on as one object; this hands on its entries.
 function Get-Seen { (Invoke-RestMethod -Uri "http://127.0.0.1:$Port/seen" -TimeoutSec 5) | ForEach-Object { $_ } }
 
@@ -63,17 +72,42 @@ function Get-Kept {
     } | ConvertTo-Json -Compress
 }
 
-# The version installed, as the uninstall entry, the app and (by its start) the runner have it.
+# Read out of the installer itself, so that nothing installed is ever taken for right because it was there first.
+function Read-Installer([string]$Setup) {
+    $version = Get-Version $Setup
+    $payload = Join-Path ([IO.Path]::GetTempPath()) "device-payload-$([Guid]::NewGuid())"
+    & 7z x $Setup "-o$payload" '-x!$PLUGINSDIR' -y | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$Setup could not be unpacked." }
+    $programs = @{}
+    Get-ChildItem -LiteralPath $payload -Filter *.exe -File | Where-Object Name -ne 'uninstall.exe' |
+        ForEach-Object { $programs[$_.Name] = (Get-FileHash -LiteralPath $_.FullName).Hash }
+    Remove-Item -LiteralPath $payload -Recurse -Force
+    $own = @($runnerNames | Where-Object { $programs["$_.exe"] })
+    if (-not $programs['xiongbao-device.exe'] -or $own.Count -ne 1) { throw "$Setup holds: $($programs.Keys -join ', ')" }
+    $holds[$version] = @{ programs = $programs; runner = $own[0] }
+    Say "INFO $version 的安装包里有：$(($programs.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value.Substring(0, 12))" }) -join '，')"
+}
+function Get-Runner([string]$Version) { Join-Path $installed "$($holds[$Version].runner).exe" }
+
+# What is wrong with the version installed: the uninstall entry, the app's own version, and every program
+# against the one in the installer. Nothing when it is exactly that version.
+function Get-Wrong([string]$Version) {
+    $entry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
+    if ($entry.DisplayVersion -cne $Version) { "the uninstall entry says '$($entry.DisplayVersion)'" }
+    foreach ($name in $holds[$Version].programs.Keys) {
+        $file = Join-Path $installed $name
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { "$name is missing"; continue }
+        $hash = (Get-FileHash -LiteralPath $file).Hash
+        if ($hash -ceq $holds[$Version].programs[$name]) { continue }
+        $from = $holds.Keys | Where-Object { $holds[$_].programs[$name] -ceq $hash }
+        "$name is $(if ($from) { "$($from -join ', ')'s" } else { "of no version here ($hash)" })"
+    }
+}
 function Assert-Installed([string]$Version) {
-    $entry = Get-ItemProperty -LiteralPath $uninstallKey
-    if ($entry.DisplayVersion -cne $Version) { throw "The uninstall entry says $($entry.DisplayVersion), expected $Version." }
+    $wrong = @(Get-Wrong $Version)
+    if ($wrong) { throw "Not $Version as its installer has it: $($wrong -join '; ')." }
     $actual = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
     if ($actual -cne $Version) { throw "xiongbao-device.exe says $actual, expected $Version." }
-    # The runner carries no version of its own: each version's is known by its hash, from its first install.
-    $hash = (Get-FileHash -LiteralPath $runner).Hash
-    if (-not $runners[$Version]) { $runners[$Version] = $hash }
-    if ($hash -cne $runners[$Version]) { throw "The runner installed is not $Version's." }
-    if (@($runners.Values | Sort-Object -Unique).Count -ne $runners.Count) { throw "Two versions have the same runner: $($runners | ConvertTo-Json -Compress)" }
 }
 
 function Assert-Online([string]$Version, [long]$Since) {
@@ -88,25 +122,57 @@ function Assert-Online([string]$Version, [long]$Since) {
     if (@($link.roots).Count -ne 1 -or $link.roots[0].name -cne 'work') { throw "The folders were not kept: $($link.roots | ConvertTo-Json -Compress)" }
     $apps = @(Get-Process -Name xiongbao-device)
     if ($apps.Count -ne 1 -or $apps[0].Path -ne $exe) { throw "Expected one running $exe, found: $($apps.Path -join ', ')" }
+    # The runner that came online is this version's own: another version's file may still lie beside it.
+    $started = @(Get-Process -Name $runnerNames -ErrorAction SilentlyContinue)
+    if (-not $started -or @($started | Where-Object Path -ne (Get-Runner $Version))) { throw "Expected $(Get-Runner $Version) running, found: $($started.Path -join ', ')" }
 }
 
 function Get-Now { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
 
-# Over a running app, as a person who double-clicks the installer has it. /S asks nothing.
-function Install-Over([string]$Setup, [string]$What) {
-    $version = Get-Version $Setup
-    $before = if (Test-Path -LiteralPath $data) { Get-Kept }
-    $run = Start-Process -FilePath $Setup -ArgumentList '/S' -Wait -PassThru
-    if ($run.ExitCode -ne 0) { throw "${What}: the installer exited $($run.ExitCode)." }
-    Assert-Installed $version
-    $left = Wait-Until 15 { if ((Get-Running).Count -eq 0) { 'none' } }
-    if (-not $left) { throw "${What}: still running after the install: $((Get-Running).Name -join ', ')" }
-    if ($before -and (Get-Kept) -cne $before) { throw "${What}: the installer changed what the person set up: $before -> $(Get-Kept)" }
+function Start-App([string]$Version, [string]$What, [string]$Before) {
     $since = Get-Now
     Start-Process -FilePath $exe | Out-Null
-    Assert-Online $version $since
-    if ($before -and (Get-Kept) -cne $before) { throw "${What}: $version changed what the person set up: $before -> $(Get-Kept)" }
-    Say "PASS ${What}：装的是 $version，原来的配对、文件夹、开机启动都在，已连上"
+    Assert-Online $Version $since
+    if ($Before -and (Get-Kept) -cne $Before) { throw "${What}: $Version changed what the person set up: $Before -> $(Get-Kept)" }
+}
+
+function Stop-App {
+    Get-Running | Stop-Process -Force -ErrorAction SilentlyContinue
+    if (-not (Wait-Until 15 { if ((Get-Running).Count -eq 0) { 'none' } })) { throw "Still running: $((Get-Running).Name -join ', ')" }
+}
+
+# Over a running app, as a person who double-clicks the installer has it. /S asks nothing. With -Hold, another
+# program has that file open for reading from before the installer starts until after it has ended.
+function Install-Over([string]$Setup, [string]$What, [string]$Hold) {
+    $version = Get-Version $Setup
+    $before = Get-Kept
+    # Held on to, so that Windows still says when each one ended after it has.
+    $running = @(Get-Running | ForEach-Object { $null = $_.Handle; $_ })
+    $from = Get-Date
+    $file = if ($Hold) { [IO.File]::Open($Hold, 'Open', 'Read', 'Read') }
+    try { $run = Start-Process -FilePath $Setup -ArgumentList '/S' -Wait -PassThru } finally { if ($file) { $file.Dispose() } }
+    $took = [math]::Round(((Get-Date) - $from).TotalMilliseconds)
+    $ended = $running | ForEach-Object { "$($_.Name) $(if ($_.HasExited) { "$([math]::Round(($_.ExitTime - $from).TotalMilliseconds)) ms" } else { '还在运行' })" }
+    Say "INFO ${What}：安装用了 $took ms；从开始安装算起，各程序结束于：$($ended -join '，')"
+    if ($run.ExitCode -ne 0) { throw "${What}: the installer exited $($run.ExitCode)." }
+    Assert-Installed $version
+    if (-not (Wait-Until 15 { if ((Get-Running).Count -eq 0) { 'none' } })) { throw "${What}: still running after the install: $((Get-Running).Name -join ', ')" }
+    if ((Get-Kept) -cne $before) { throw "${What}: the installer changed what the person set up: $before -> $(Get-Kept)" }
+    Start-App $version $What $before
+    Say "PASS ${What}：装的是 $version，每个程序都和安装包里的一致，原来的配对、文件夹、开机启动都在，已连上"
+}
+
+# -Setup has to refuse while another program holds -File, and leave $Version exactly as it was.
+function Assert-Refused([string]$Setup, [string[]]$Arguments, [string]$File, [string]$Version, [string]$What) {
+    $before = Get-Kept
+    Stop-App
+    $hold = [IO.File]::Open($File, 'Open', 'Read', 'Read')
+    try { $run = Start-Process -FilePath $Setup -ArgumentList $Arguments -Wait -PassThru } finally { $hold.Dispose() }
+    if ($run.ExitCode -eq 0) { throw "${What}: it reported success while another program held $(Split-Path -Leaf $File)." }
+    Assert-Installed $Version
+    if ((Get-Kept) -cne $before) { throw "${What}: what the person set up changed: $before -> $(Get-Kept)" }
+    Start-App $Version $What $before
+    Say "PASS ${What}：$(Split-Path -Leaf $File) 被别的程序占用时报错退出（$($run.ExitCode)），$Version 原样留着，照常连上"
 }
 
 function Wait-SelfUpdate([string]$From, [string]$What) {
@@ -126,10 +192,13 @@ function Wait-SelfUpdate([string]$From, [string]$What) {
 
 $old = Get-Version $Older
 $new = Get-Version $Newer
+if ($old -ceq $new) { throw "Both installers are $new." }
 $server = Start-Process -FilePath bun -ArgumentList (Join-Path $PSScriptRoot 'device-upgrade-server.ts'), $Port -PassThru -NoNewWindow
 try {
     if (-not (Wait-Until 20 { try { Get-Seen | Out-Null; $true } catch { $false } })) { throw 'The stand-in server did not start.' }
     Say "设备端原地升级与回退：旧 $old，新 $new"
+    Read-Installer $Older
+    Read-Installer $Newer
 
     New-Item -ItemType Directory -Path (Join-Path $data 'runner') -Force | Out-Null
     $folder = Join-Path ($env:RUNNER_TEMP ?? [IO.Path]::GetTempPath()) 'device-upgrade-work'
@@ -141,14 +210,12 @@ try {
     $run = Start-Process -FilePath $Older -ArgumentList '/S' -Wait -PassThru
     if ($run.ExitCode -ne 0) { throw "The older installer exited $($run.ExitCode)." }
     Assert-Installed $old
-    & $runner --data-dir (Join-Path $data 'runner') --add-root "work=$folder" | Write-Host
+    & (Get-Runner $old) --data-dir (Join-Path $data 'runner') --add-root "work=$folder" | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "--add-root exited $LASTEXITCODE" }
     '{ "apps": [] }' | Set-Content -LiteralPath (Join-Path $data 'runner/runner-apps.json') -Encoding utf8NoBOM
     if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
     New-ItemProperty -LiteralPath $runKey -Name 'xiongbao-device' -Value "`"$exe`" --autostart" -Force | Out-Null
-    $since = Get-Now
-    Start-Process -FilePath $exe | Out-Null
-    Assert-Online $old $since
+    Start-App $old '全新安装'
     Say "PASS 全新安装 $old：已连上"
 
     if ($SelfUpdate) {
@@ -156,26 +223,31 @@ try {
         Install-Over $Older '装回旧版（旧安装包直接装在新版上）'
         Wait-SelfUpdate $old '装回旧版之后什么都不做'
     }
-    if ($HeldFile) {
-        Get-Running | Stop-Process -Force
-        if (-not (Wait-Until 15 { if ((Get-Running).Count -eq 0) { 'none' } })) { throw 'The app did not end.' }
-        $hold = [System.IO.File]::Open($runner, 'Open', 'Read', 'Read')
-        try { $run = Start-Process -FilePath $Newer -ArgumentList '/S' -Wait -PassThru } finally { $hold.Dispose() }
-        if ($run.ExitCode -eq 0) { throw 'The installer reported success while another program held the runner.' }
-        Assert-Installed $old
-        Say "PASS 设备端服务的文件被别的程序占用时，新安装包报错退出（$($run.ExitCode)），旧版 $old 原样留着"
-    }
+    Assert-Refused $Newer '/S' (Get-Runner $old) $old '升级'
     Install-Over $Newer '升级（新安装包直接装在旧版上）'
-    Install-Over $Older '回退（旧安装包直接装在新版上）'
-    Install-Over $Newer '回退后再升级'
+    # The old name's file goes with the old version, or every upgrade would leave a runner nothing starts.
+    if ((Get-Runner $old) -cne (Get-Runner $new) -and (Test-Path -LiteralPath (Get-Runner $old))) { throw "$new left $(Get-Runner $old) behind." }
+    Assert-Refused $Newer '/S' (Get-Runner $new) $new '重装同一版'
 
-    # The way back when the older installer will not go over the newer one: uninstall, install, still paired.
+    foreach ($round in 1..$Rounds) {
+        Install-Over $Older "回退 $round/$Rounds（旧安装包直接装在运行着的新版上）"
+        Install-Over $Newer "回退后再升级 $round/$Rounds"
+    }
+    Install-Over $Older '回退，新版的 runner 一直被占用' -Hold (Get-Runner $new)
+    Install-Over $Newer '再升级'
+
+    # As the older installer does for a person, unless they choose not to: this version's uninstaller, in
+    # place (_?=), and then the older version. The pairing stays; the uninstaller only drops it when asked.
+    Assert-Refused $uninstaller '/S', "_?=$installed" (Get-Runner $new) $new '卸载'
     $before = Get-Kept
-    $run = Start-Process -FilePath (Join-Path $installed 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+    $run = Start-Process -FilePath $uninstaller -ArgumentList '/S', "_?=$installed" -Wait -PassThru
     if ($run.ExitCode -ne 0) { throw "The uninstaller exited $($run.ExitCode)." }
-    if (-not (Wait-Until 60 { -not (Test-Path -LiteralPath $exe) })) { throw 'xiongbao-device.exe is still there after the uninstall.' }
-    $kept = @('device.json', 'runner/runner-state.json', 'runner/runner-roots.json') | Where-Object { Test-Path -LiteralPath (Join-Path $data $_) }
-    Say "INFO 静默卸载 $new 之后，还在的设置：$($kept -join '、')；开机启动项：$((Get-ItemProperty -LiteralPath $runKey).'xiongbao-device' ?? '没有了')"
+    $left = @(Get-ChildItem -LiteralPath $installed -Filter *.exe -ErrorAction SilentlyContinue | Where-Object Name -ne 'uninstall.exe')
+    if ($left) { throw "The uninstaller of $new left: $($left.Name -join ', ')" }
+    if ((Get-Kept) -cne $before) { throw "The uninstaller of $new changed what the person set up: $before -> $(Get-Kept)" }
+    Say "PASS 正在运行时先卸载 ${new}：程序全部删除，配对、文件夹、开机启动都在"
+    Install-Over $Older '回退（先卸载新版，再装旧版）'
+    Install-Over $Newer '先卸载的回退之后再升级'
     Say 'RESULT: PASS'
 } catch {
     Say "FAIL $_"

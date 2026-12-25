@@ -15,7 +15,16 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// The sidecar's name, as `externalBin` places it next to this app's own executable.
-pub const SIDECAR: &str = "xiongbao-runner";
+///
+/// On Windows it has a name of its own (`tauri.windows-runner.conf.json`), because of the way back. The
+/// installers up to 0.2.28 end only the app, wait half a second, and leave out any file still in use:
+/// put over a newer version, they kept the newer runner under the older app. Their runner is
+/// `xiongbao-runner.exe`, a file no version since has open, so they always write it.
+pub const SIDECAR: &str = if cfg!(windows) {
+    "xiongbao-device-runner"
+} else {
+    "xiongbao-runner"
+};
 
 /// The desktop helper's name, shipped next to this app's own executable like the sidecar. The
 /// runner reads the desktop through it on macOS and Linux (and on Windows when asked for).
@@ -435,7 +444,10 @@ mod tests {
     }
 
     #[test]
-    fn the_sidecar_is_named_xiongbao_runner() {
+    fn the_sidecar_has_a_name_of_its_own_on_windows() {
+        #[cfg(windows)]
+        assert_eq!(SIDECAR, "xiongbao-device-runner");
+        #[cfg(not(windows))]
         assert_eq!(SIDECAR, "xiongbao-runner");
     }
 
