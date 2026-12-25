@@ -531,6 +531,8 @@ docker run -d --name "$r" --restart unless-stopped --env-file .env.delivery \
 c="$r"
 ( set -e
   case "$c" in xiongbao-restore-*) ;; *) echo "c= 要写第 1 步新起的容器" >&2; exit 1 ;; esac
+  port="$(docker inspect --format '{{(index (index .HostConfig.PortBindings "3001/tcp") 0).HostPort}}' "$c")"
+  [ "$port" = 3780 ] || { echo "$c 不在 3780 上，不是第 1 步新起的容器" >&2; exit 1; }
   image="$(docker inspect --format '{{.Image}}' "$c")"
   docker stop --time 30 "$c"
   docker run --rm -i --volumes-from "$c" --entrypoint sh "$image" -c '
@@ -594,7 +596,8 @@ c="$r"
 Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引用，再 `pull` 和 `up -d`；
 内嵌库每次启动自动迁移；外接库先用新 digest 执行第 4 节的迁移命令，再重建 API 容器。标签可以被移动，digest 不能。
 这一版可以从 v0.2.16 或之后的任何版本直接升级，还在 v0.2.15 或更早版本上的见 6.3；从 v0.2.16 升级的核对、回滚与清理见 6.4（回到 v0.2.16 不只是换回旧 digest）。
-停旧容器用 `docker stop`（单容器加 `--time 30`；Compose 的两个文件都已写明等 30 秒），
+停旧容器用 `docker stop`（单容器加 `--time 30`；Compose 从这一版的 `compose.delivery.yml` 起写明等 30 秒，之前下载的文件没有写，
+先换成新标签的文件，或先执行 `stop --timeout 30` 再 `up -d`），
 不要用 `docker rm -f`：它直接 SIGKILL，服务端来不及收尾。微信 ClawBot 的消息按「至多一次」处理：
 关停时在跑的那一轮最多再等 7 秒，被强杀或被中止的那一轮不会重来，用户要在微信里再发一次。
 

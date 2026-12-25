@@ -1457,13 +1457,16 @@ jobs:
           if (($changed | ConvertFrom-Json).version -cne $next) { throw "package.json still says $version." }
           Set-Content -LiteralPath package.json -Value $changed -NoNewline -Encoding utf8NoBOM
           # The runner does not hold the version: built from the same source it is the same file, and the
-          # rehearsal could not tell whether an installer replaced it. This line changes nothing it does.
-          Add-Content -LiteralPath runner/src/index.ts -Value "`nprocess.env.XIONGBAO_BUILD ??= '$next';" -Encoding utf8NoBOM
+          # rehearsal could not tell whether an installer replaced it. The line added changes nothing it does.
+          # Built first without it: the signing rehearsal above signed the one that was here in place.
           $runner = 'desktop-device/src-tauri/binaries/xiongbao-device-runner-x86_64-pc-windows-msvc.exe'
-          $before = (Get-FileHash -LiteralPath $runner).Hash
-          bun desktop-device/scripts/build-sidecar.ts
-          if ($LASTEXITCODE -ne 0) { throw "build-sidecar exited $LASTEXITCODE" }
-          if ((Get-FileHash -LiteralPath $runner).Hash -ceq $before) { throw 'The next version has the same runner.' }
+          $hashes = foreach ($line in '', "`nprocess.env.XIONGBAO_BUILD ??= '$next';") {
+            Add-Content -LiteralPath runner/src/index.ts -Value $line -Encoding utf8NoBOM
+            bun desktop-device/scripts/build-sidecar.ts | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "build-sidecar exited $LASTEXITCODE" }
+            (Get-FileHash -LiteralPath $runner).Hash
+          }
+          if ($hashes[0] -ceq $hashes[1]) { throw 'The next version has the same runner.' }
           Set-Location desktop-device
           Remove-Item src-tauri/target/release/bundle/nsis -Recurse -Force
           ../tools/tauri-cli/node_modules/.bin/tauri build --ci --bundles nsis --config src-tauri/tauri.bundle.conf.json --config src-tauri/tauri.windows-runner.conf.json
