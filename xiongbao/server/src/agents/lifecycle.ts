@@ -8,6 +8,10 @@
  * {@link guardBotTurn}, which also makes the turn stoppable) immediately before it starts. A queue
  * that was filled before the pause therefore drains into skips rather than into turns.
  *
+ * A person whose access was taken away counts as having paused every Bot. What starts work asks that
+ * itself, and earlier, to say why it skipped; asked again here it also reaches a turn that had passed
+ * that question and was not yet running when the access went, which nothing else would stop.
+ *
  * FAILS CLOSED. When the deployment has wired this module and the question cannot be answered, the
  * answer is "paused": a Bot that might have been stopped must not be started on a guess.
  *
@@ -90,6 +94,7 @@ const UNREADABLE_CHECKS_BEFORE_STOP = 3;
 
 const state: {
   database?: Database;
+  accessRevokedOf?: (userId: string) => Promise<boolean>;
   running: Map<string, Set<RunningTurn>>;
   /** Consecutive failed pause reads per pair, reset by the next read that answers. */
   unreadable: Map<string, number>;
@@ -100,8 +105,13 @@ const keyOf = (ownerUserId: string, agentId: string) =>
   JSON.stringify([ownerUserId, agentId]);
 
 /** Wire the pause switch to the deployment's database. Called once at start-up. */
-export function configureBotLifecycle(options: { database: Database }) {
+export function configureBotLifecycle(options: {
+  database: Database;
+  /** Whether this person's access was taken away (`tenant/access.ts`). */
+  accessRevokedOf?: (userId: string) => Promise<boolean>;
+}) {
   state.database = options.database;
+  state.accessRevokedOf = options.accessRevokedOf;
 }
 
 /** For tests: run the cross-replica check now instead of waiting for its interval. */
@@ -110,13 +120,14 @@ export const checkRunningTurnsForTests = () => checkRunningTurns();
 /** For tests: forget the wiring and every tracked turn. */
 export function resetBotLifecycleForTests() {
   state.database = undefined;
+  state.accessRevokedOf = undefined;
   state.running.clear();
   state.unreadable.clear();
   if (state.watcher) clearInterval(state.watcher);
   state.watcher = undefined;
 }
 
-/** Whether this person has paused this Bot, or `undefined` when the read failed (and is logged). */
+/** Whether this person has paused this Bot or lost their access, or `undefined` when the read failed (and is logged). */
 async function readPause(
   database: Database,
   ownerUserId: string,
@@ -133,7 +144,10 @@ async function readPause(
         ),
       )
       .limit(1);
-    return Boolean(row?.pausedAt);
+    return (
+      Boolean(row?.pausedAt) ||
+      (await state.accessRevokedOf?.(ownerUserId)) === true
+    );
   } catch (error) {
     console.error(
       JSON.stringify({

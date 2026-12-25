@@ -11,8 +11,10 @@ import type { DeploymentConfig } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
   accounts,
+  channels,
   phoneTasks,
   revokedAccess,
+  routines,
   threads,
   usageCounters,
   users,
@@ -31,6 +33,7 @@ import type { GrantedTool } from "../src/plugins/tools";
 import { createQuotaService } from "../src/quota/limits";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { avatarAgentId } from "../src/tenant/provisioning";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
 import { phoneTasksConfig } from "../src/xiongbao-account/config";
@@ -589,6 +592,79 @@ test("账号注销：收到通知马上退出登录、停掉任务，内容留�
   expect(await (await notify(id)).json()).toEqual({ status: "active" });
   const back = await whoIs(cookieOf(await enter(ticketFor(id))));
   expect(back?.user.id).toBe(userId);
+});
+
+test("停用时有任务在跑、有任务排着、有定时任务，几个通知一起来：都停下，各停一次，之后再来也不变", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  const userId = await userOf(id);
+  const agentId = avatarAgentId(userId);
+  const routine = { id: randomUUID(), channelId: randomUUID() };
+  await runAsTenant(userId, async () => {
+    await database
+      .insert(channels)
+      .values({ id: routine.channelId, name: "每天", description: "" });
+    await database.insert(routines).values({
+      id: routine.id,
+      ownerUserId: userId,
+      agentId,
+      channelId: routine.channelId,
+      instruction: "每天看一眼",
+      cron: "* * * * *",
+      nextRunAt: new Date(),
+    });
+  });
+  const scheduled = () =>
+    runAsTenant(userId, async () => {
+      const [row] = await database
+        .select({ enabled: routines.enabled })
+        .from(routines)
+        .where(eq(routines.id, routine.id));
+      return row?.enabled;
+    });
+  expect(await scheduled()).toBe(true);
+
+  const call = await clientFor(id);
+  let aborted = 0;
+  turn = ({ signal }) =>
+    new Promise((_, reject) =>
+      signal?.addEventListener("abort", () => {
+        aborted += 1;
+        reject(new Error("aborted"));
+      }),
+    );
+  const before = turns.length;
+  const { taskId: open } = await call("createTask", task());
+  while (turns.length === before) await Bun.sleep(5);
+  // 建好了、还没排进队列的：巡查补排时人已经停用了。
+  const { task: waiting } = await store.create(userId, {
+    requestId: randomUUID(),
+    kind: "research",
+    request: "排着的",
+  });
+
+  Object.assign(aigc.accounts.get(id) ?? {}, { disabled: true });
+  const answers = await Promise.all([notify(id), notify(id), notify(id)]);
+  for (const answer of answers)
+    expect(await answer.json()).toEqual({ status: "closed" });
+  await runner.idle();
+  await runner.kick(userId, waiting.id);
+  await runner.idle();
+  expect(aborted).toBe(1);
+  expect(turns.length).toBe(before + 1);
+  for (const taskId of [open, waiting.id])
+    expect((await store.get(userId, taskId))?.status).toBe("cancelled");
+  expect(await scheduled()).toBe(false);
+
+  expect(await (await notify(id)).json()).toEqual({ status: "closed" });
+  expect(await isAccessRevoked(database, userId)).toBe(true);
+
+  // 恢复以后通知再重复，不会又停一次；定时任务要本人自己重新打开。
+  Object.assign(aigc.accounts.get(id) ?? {}, { disabled: false });
+  for (const _ of [1, 2])
+    expect(await (await notify(id)).json()).toEqual({ status: "active" });
+  expect(await isAccessRevoked(database, userId)).toBe(false);
+  expect(await scheduled()).toBe(false);
 });
 
 test("注销后通知丢了也能补上：恢复和到期每天查一次，连不上时原样不动", async () => {
