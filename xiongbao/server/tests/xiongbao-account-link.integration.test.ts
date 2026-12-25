@@ -1429,6 +1429,36 @@ test("没绑定过、整个停用的人：迟到的「正常」也放不回来",
   expect(await isAccessRevoked(database, userId)).toBe(true);
 });
 
+test("绑定的老用户停用时撞上迟到的「正常」：只关熊宝账号这条路，人不停，邮箱照常登录", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  // 占着停用名单：核对已经写回「正常」、正要去名单里解开时，停在那里等。
+  const list = new Bun.SQL(testDatabaseUrl(), { max: 1 });
+  let asking: Promise<string> | undefined;
+  await list.begin(async (held) => {
+    await held`LOCK TABLE revoked_access IN EXCLUSIVE MODE`;
+    asking = service.check(id);
+    for (let round = 0; ; round += 1) {
+      if (round > 500) throw new Error("核对没有走到解开那一步");
+      const [{ waiting }] = await held`
+        SELECT count(*)::int AS waiting FROM pg_locks
+        WHERE relation = 'revoked_access'::regclass AND NOT granted`;
+      if (waiting > 0) break;
+      await Bun.sleep(5);
+    }
+    clock += 1000;
+    aigc.accounts.set(id, { userName: "小王", disabled: true });
+    expect(await service.check(id)).toBe("closed");
+  });
+  await list.close();
+  expect(await asking).toBe("closed");
+  expect(await isAccessRevoked(database, user.id)).toBe(false);
+  expect((await user.signIn(user.email)).status).toBe(200);
+  expect(await user.whoAmI()).toBe(user.id);
+  expect((await user.status()).account).toMatchObject({ disabled: true });
+});
+
 test("断开之前打开的员工网页认得出来：没断开、重新登录后打开的都不算", async () => {
   const id = newAccount();
   const user = await ready(id);

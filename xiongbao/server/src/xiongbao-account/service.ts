@@ -139,6 +139,9 @@ export function createAccountService(deps: {
     await deps.onDisabled?.(userId);
     await audit("platform.tenant_suspended", userId);
     await mark(userId, { disabled: true, checkedAt: now() });
+    // 停到一半时，迟到的「正常」可能又把人放开了（见 settle 末尾）：记下已停以后再补停一次。
+    if (!(await isAccessRevoked(database, userId)))
+      await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
   }
 
   /**
@@ -348,6 +351,14 @@ export function createAccountService(deps: {
     if (!marked) throw new AccountRefusedError("disabled");
     // 核对和停用撞在一起时，可能标记是好的、人却还停着。账号既然正常，因它而停的都解开。
     await restoreTenant(database, userId, ACCOUNT_REVOKER);
+    // 刚才这一下也可能解开了同时进行的停用：已经记下停用的，停回去；还没记下的，那边记完会自己补停。
+    // 绑在原有账户上的从不停人，只拒绝这一次。
+    const latest = await linkOf(account.id);
+    if (latest?.disabled) {
+      if (!latest.bound)
+        await suspendTenant(database, latest.userId, { id: ACCOUNT_REVOKER });
+      throw new AccountRefusedError("disabled");
+    }
     // 管理员在本站停用的人，账号正常也不放行。
     if (await isAccessRevoked(database, userId))
       throw new AccountRefusedError("disabled");

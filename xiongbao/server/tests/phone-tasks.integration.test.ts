@@ -10,6 +10,7 @@ import { createAuth } from "../src/auth";
 import type { DeploymentConfig } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
+  accounts,
   phoneTasks,
   revokedAccess,
   threads,
@@ -33,6 +34,10 @@ import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
 import { phoneTasksConfig } from "../src/xiongbao-account/config";
+import {
+  accountEmail,
+  asAccountProvisioner,
+} from "../src/xiongbao-account/identity";
 import { createAccountRoutes } from "../src/xiongbao-account/routes";
 import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
@@ -57,6 +62,8 @@ const MINUTE = 60_000;
 /** 假的 AIGC 账号服务：按约定的接口答。 */
 const aigc = {
   down: false,
+  /** 设了的话，下一个答复先算好、再等它放行才送到。 */
+  slow: undefined as Promise<void> | undefined,
   accounts: new Map<
     string,
     { userName: string; disabled: boolean; expired?: boolean }
@@ -91,7 +98,10 @@ async function aigcFetch(url: string, init: RequestInit): Promise<Response> {
     aigc.tickets.delete(body.ticket ?? "");
     if (!id) return Response.json({ message: "票据无效" }, { status: 401 });
   }
-  const account = aigc.accounts.get(id);
+  const account = structuredClone(aigc.accounts.get(id));
+  const slow = aigc.slow;
+  aigc.slow = undefined;
+  await slow;
   if (!account) return Response.json({ message: "没有" }, { status: 404 });
   if (account.disabled && path !== "user")
     return Response.json({ message: "停用" }, { status: 403 });
@@ -124,6 +134,8 @@ const auth = createAuth(
   auditStore,
 );
 const accountSessions = createAccountSessions(auth);
+/** 设了的话，停人停到一半时等它放行。 */
+let stopping: Promise<void> | undefined;
 const service = createAccountService({
   database,
   client: createAccountClient({
@@ -135,6 +147,7 @@ const service = createAccountService({
   auditStore,
   plans: new Map([["vip", "pro"]]),
   onDisabled: async (userId) => {
+    await stopping;
     await runner.cancel(userId);
   },
   now,
@@ -409,6 +422,76 @@ test("同名邮箱不合并，也没人能用密码占熊宝账号的地址", as
   expect(stranger.status).toBe(403);
   expect(await stranger.text()).toContain("请用熊宝账号登录");
   expect((await enter(ticketFor(id))).headers.get("location")).toBe(`${APP}/`);
+});
+
+test("专用地址早被别人注册过：本人不会登进他的账户", async () => {
+  const id = newAccount();
+  // 0.2.28 还不拦这种地址，别人可以拿它设密码注册。
+  const squatter = await asPlatform(() =>
+    asAccountProvisioner(() =>
+      accountSessions.createUser({ email: accountEmail(id), name: "占位" }),
+    ),
+  );
+  await asPlatform(() =>
+    database.insert(accounts).values({
+      id: randomUUID(),
+      accountId: squatter,
+      providerId: "credential",
+      userId: squatter,
+      password: "hash",
+    }),
+  );
+  const response = await enter(ticketFor(id));
+  expect(response.headers.get("location")).toBe(`${APP}/sign?account=disabled`);
+  await expect(service.resolve(id)).rejects.toThrow("disabled");
+  expect(await linkOf(id)).toBeUndefined();
+});
+
+test("停用前问的「正常」迟到了，不会盖掉停用；真恢复了再问就通", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  const userId = await userOf(id);
+  const late = Promise.withResolvers<void>();
+  aigc.slow = late.promise;
+  const asking = service.check(id);
+  while (aigc.slow) await Bun.sleep(1);
+  clock += 1000;
+  aigc.accounts.set(id, { userName: "小熊", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+  late.resolve();
+  expect(await asking).toBe("closed");
+  expect(await isAccessRevoked(database, userId)).toBe(true);
+  expect((await linkOf(id))?.disabled).toBe(true);
+
+  clock += 1000;
+  aigc.accounts.set(id, { userName: "小熊", disabled: false });
+  expect(await service.check(id)).toBe("active");
+  expect(await isAccessRevoked(database, userId)).toBe(false);
+});
+
+test("人停到一半时「正常」才到，停完还是停着", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  const userId = await userOf(id);
+  const late = Promise.withResolvers<void>();
+  aigc.slow = late.promise;
+  const asking = service.check(id);
+  while (aigc.slow) await Bun.sleep(1);
+  clock += 1000;
+  aigc.accounts.set(id, { userName: "小熊", disabled: true });
+  const rest = Promise.withResolvers<void>();
+  stopping = rest.promise;
+  const closing = service.check(id);
+  while (!(await isAccessRevoked(database, userId))) await Bun.sleep(1);
+  // 会员档位这一问答得出来，迟到的那次才走得到最后。
+  aigc.accounts.set(id, { userName: "小熊", disabled: false });
+  late.resolve();
+  await asking;
+  rest.resolve();
+  stopping = undefined;
+  expect(await closing).toBe("closed");
+  expect((await linkOf(id))?.disabled).toBe(true);
+  expect(await isAccessRevoked(database, userId)).toBe(true);
 });
 
 test("账号停用后几分钟内退出登录、停掉任务，重新启用后能再进", async () => {
