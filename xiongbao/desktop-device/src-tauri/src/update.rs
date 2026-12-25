@@ -11,12 +11,15 @@
 //! prereleases, which every unsigned device release is. So this asks GitHub's API for the recent
 //! releases, picks the newest device release of this build's channel that is newer than this app
 //! ([`pick`]), and hands its `latest.json` to the Tauri updater, which downloads the installer and
-//! refuses it unless its signature verifies against the baked-in key.
+//! refuses it unless its signature verifies against the baked-in key. The manifest itself is not
+//! signed, so the version it announces has to be the one in the signed file name ([`signed_for`]):
+//! an older installer, whose signature is genuine too, cannot be passed off as a new version.
 //!
 //! Channels: a build from a `device-vX.Y.Z-rc.N` tag is `beta` and takes every published device
 //! release, prereleases included. A build from a plain `device-vX.Y.Z` tag is `stable` and takes
-//! only full releases, which the workflow publishes only when every installer was code-signed, so a
-//! signed install is never replaced by an unsigned one.
+//! only full releases, which the workflow publishes only when every installer was code-signed. The app
+//! does not check the code signature itself: that a stable install is not replaced by an unsigned one
+//! rests on nobody editing a release by hand.
 //!
 //! Installing: on Windows and macOS a downloaded update is installed by itself as soon as no
 //! desktop session is under way; the runner is stopped first, as on Quit, and the app starts again
@@ -25,9 +28,11 @@
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
-/// A download that has not finished in this long (30 minutes) fails and is tried again later.
-pub const DOWNLOAD_TIMEOUT_SECS: u64 = 30 * 60;
+/// A download that has not finished in this long (2 hours) fails and is tried again later, from the
+/// start. The installers are 48 to 64 MB and come from GitHub, which some lines reach at 10 to 30 KB/s.
+pub const DOWNLOAD_TIMEOUT_SECS: u64 = 2 * 60 * 60;
 /// Releases per page of GitHub's list (its maximum).
 pub const PER_PAGE: usize = 100;
 /// Pages a check reads at most: five anonymous API calls, the newest 500 releases.
@@ -44,8 +49,10 @@ pub const CONFIG_KEY: &str = "xiongbao-device-update";
 pub const MANIFEST: &str = "latest.json";
 /// The first check waits this long after start, so it does not compete with pairing and the runner.
 pub const FIRST_CHECK_SECS: u64 = 90;
-/// Then once every this many seconds (6 hours): well inside GitHub's 60 anonymous API calls an hour.
+/// Then once every this many seconds (6 hours).
 pub const CHECK_EVERY_SECS: u64 = 6 * 60 * 60;
+/// The next check after one that failed.
+const RETRY_CHECK_SECS: u64 = 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -157,9 +164,14 @@ pub fn pick(
     releases
         .iter()
         .filter(|release| !release.draft)
-        .filter(|release| channel == Channel::Beta || !release.prerelease)
         .filter_map(|release| {
             let (full, built) = tag_version(&release.tag_name)?;
+            // The tag counts too: one wrong tick on GitHub's page must not send every signed
+            // install an unsigned candidate.
+            let candidate = release.prerelease || !full.pre.is_empty();
+            if channel == Channel::Stable && candidate {
+                return None;
+            }
             if built <= *current {
                 return None;
             }
@@ -184,6 +196,29 @@ pub fn pick(
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, picked)| picked)
+}
+
+/// Whether an updater signature (`latest.json`'s, base64 of a minisign `.sig`) is for this version's
+/// installer. The release workflow signs `xiongbao-device_<version>_<platform>`, and the signature's
+/// trusted comment carries that name; the download is refused unless the comment's own signature
+/// verifies, so nobody without the updater key can change it.
+pub fn signed_for(signature: &str, version: &str) -> bool {
+    signed_file(signature)
+        .is_some_and(|file| file.starts_with(&format!("xiongbao-device_{version}_")))
+}
+
+/// The `file:` in the trusted comment, minisign's third line.
+fn signed_file(signature: &str) -> Option<String> {
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(signature.trim())
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let comment = text.lines().nth(2)?.strip_prefix("trusted comment: ")?;
+    comment
+        .split('\t')
+        .find_map(|field| field.strip_prefix("file:"))
+        .map(str::to_owned)
 }
 
 /// Where the updater is, for the tray and the window.
@@ -234,10 +269,32 @@ impl Status {
     }
 }
 
+/// How long until the next check: sooner when this one failed. GitHub answers 60 anonymous requests an
+/// hour for one address on the internet, which the computers of an office share.
+pub fn next_check_secs(status: &Status) -> u64 {
+    match status {
+        Status::Failed { .. } => RETRY_CHECK_SECS,
+        _ => CHECK_EVERY_SECS,
+    }
+}
+
+/// Work that has gone on this long no longer holds an update back: a computer that is never idle, or
+/// a runner that lost count, still has to get its fixes.
+pub const WORK_HOLDS_SECS: u64 = 24 * 60 * 60;
+
 /// Whether a ready update is installed without asking: not on Linux (pkexec asks for a password),
-/// and never in the middle of a desktop session.
-pub fn installs_by_itself(linux: bool, in_session: bool) -> bool {
-    !linux && !in_session
+/// never in the middle of a desktop session, not while an employee works on this computer
+/// (`working`: for how long), and not again soon after Windows refused to install it (`failed`: how
+/// long ago), since every try stops the runner. A click installs at once.
+pub fn installs_by_itself(
+    linux: bool,
+    in_session: bool,
+    working: Option<Duration>,
+    failed: Option<Duration>,
+) -> bool {
+    let in_work = working.is_some_and(|time| time < Duration::from_secs(WORK_HOLDS_SECS));
+    let just_failed = failed.is_some_and(|ago| ago < Duration::from_secs(CHECK_EVERY_SECS));
+    !linux && !in_session && !in_work && !just_failed
 }
 
 /// An error and every cause under it, so "error sending request" says what actually went wrong
@@ -419,6 +476,47 @@ mod tests {
         assert_eq!(picked.tag, "device-v0.2.22");
     }
 
+    /// The signatures in device-v0.2.28-rc.1's latest.json, as published.
+    const PUBLISHED: [&str; 2] = [
+        "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTTU1mWTM3b0Q3WCtL\
+             MXVvV3lpeExqNVFpSmg5NFJjcVB0V1FrYUo3Zi82cnFqcXRuRU1kSEtaNXQwZVYzanlyZ21QUDR1eVplMDVuYmVL\
+             RTAvaEdOWElUU2FrWllwL0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTY0OTYyCWZpbGU6eGlv\
+             bmdiYW8tZGV2aWNlXzAuMi4yOF94NjQtc2V0dXAuZXhlCmlDWFhXVTJUTDVjc1ZteVdxYlRtcGJwV3dyYVY5aFZI\
+             UkdzMjZmd0VwWDh6WVIxeHUyWXkxbEg4M0o2OGZFRWo4RkpRN1piYmhCNU9lZmpQT0pHdURBPT0K",
+        "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTTU1mWTM3b0Q3WDVl\
+             Rzg3cVladWVmbVgvTmx4dEprRkl6YkpEd09kSVBjc3V0M0gvQWU4d3FGRG5ZblNxK1p0d2NWZVNOcy9YYmFrekFD\
+             TThnckZRSFRVQ3NicDAzQkF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTY0OTYzCWZpbGU6eGlv\
+             bmdiYW8tZGV2aWNlXzAuMi4yOF9hbWQ2NC5kZWIKRGNNUHJhb0FmSE1RdGZVZVY2V2o5K290MU1YZXBaZDRTTG95\
+             YlVINXV5ajFwd00waVlHcG5WZy9jVWU4bEN5b3dlWTZDRzYxanZZbC81NDl4ZlRIQlE9PQo=",
+    ];
+
+    #[test]
+    fn a_signature_is_only_for_the_version_in_the_signed_file_name() {
+        use base64::Engine as _;
+        for (signature, file) in PUBLISHED.iter().zip([
+            "xiongbao-device_0.2.28_x64-setup.exe",
+            "xiongbao-device_0.2.28_amd64.deb",
+        ]) {
+            assert_eq!(signed_file(signature).as_deref(), Some(file));
+            assert!(signed_for(signature, "0.2.28"));
+            // An old installer announced as something newer, and versions that only begin alike.
+            for other in ["9.9.9", "0.2.2", "0.2.280", "0.2.28-rc.1", ""] {
+                assert!(!signed_for(signature, other), "{other}");
+            }
+        }
+        let sig = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        for unnamed in [
+            "not base64".to_owned(),
+            sig(""),
+            sig("untrusted comment: x\nAAAA\ntrusted comment: timestamp:1\nAAAA\n"),
+            // The comment nobody signs does not count.
+            sig("untrusted comment: file:xiongbao-device_0.2.28_x64-setup.exe\nAAAA\ntrusted comment: timestamp:1\nAAAA\n"),
+            sig("untrusted comment: x\nAAAA\ntrusted comment: timestamp:1\tfile:other_0.2.28_x64.exe\nAAAA\n"),
+        ] {
+            assert!(!signed_for(&unnamed, "0.2.28"), "{unnamed}");
+        }
+    }
+
     #[test]
     fn settings_need_the_overlay_and_a_key() {
         let own = serde_json::json!({ "channel": "beta", "repository": REPO });
@@ -447,6 +545,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stable_install_takes_no_candidate_even_when_github_calls_it_a_full_release() {
+        let releases = vec![
+            release("device-v0.3.0-rc.1", false, true),
+            release("device-v0.2.22", false, true),
+        ];
+        let tag = |channel| pick(&releases, channel, &v("0.2.21"), REPO).unwrap().tag;
+        assert_eq!(tag(Channel::Stable), "device-v0.2.22");
+        assert_eq!(tag(Channel::Beta), "device-v0.3.0-rc.1");
+    }
+
+    #[test]
     fn the_releases_url_is_github_s_api() {
         let settings = Settings {
             channel: Channel::Stable,
@@ -468,11 +577,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_is_tried_again_sooner() {
+        let failed = Status::Failed {
+            message: "x".into(),
+        };
+        assert_eq!(next_check_secs(&failed), 60 * 60);
+        assert_eq!(next_check_secs(&Status::UpToDate), 6 * 60 * 60);
+    }
+
+    #[test]
     fn only_a_quiet_moment_off_linux_installs_by_itself() {
-        assert!(installs_by_itself(false, false));
-        assert!(!installs_by_itself(false, true));
-        assert!(!installs_by_itself(true, false));
-        assert!(!installs_by_itself(true, true));
+        let hours = |count: u64| Some(Duration::from_secs(count * 60 * 60));
+        assert!(installs_by_itself(false, false, None, None));
+        assert!(!installs_by_itself(false, true, None, None));
+        assert!(!installs_by_itself(true, false, None, None));
+        // Work holds it back, for a day at most; a desktop session for as long as it lasts.
+        assert!(!installs_by_itself(false, false, hours(0), None));
+        assert!(!installs_by_itself(false, false, hours(23), None));
+        assert!(installs_by_itself(false, false, hours(24), None));
+        assert!(!installs_by_itself(false, true, hours(24), None));
+        // Refused by Windows: not again until the next check.
+        assert!(!installs_by_itself(false, false, None, hours(5)));
+        assert!(installs_by_itself(false, false, None, hours(6)));
     }
 
     #[test]
