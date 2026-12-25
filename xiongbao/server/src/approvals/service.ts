@@ -793,6 +793,9 @@ export function createApprovalService(
         const deviceReasons = deviceReasonsOf(request.action);
         return {
           ...(deviceReasons ? { deviceReasons } : {}),
+          ...(request.decidedAt
+            ? { decidedAt: new Date(request.decidedAt) }
+            : {}),
           complete: async (output) => {
             const content =
               typeof output === "string" ? output : JSON.stringify(output);

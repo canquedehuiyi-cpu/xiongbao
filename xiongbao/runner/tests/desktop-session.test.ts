@@ -451,6 +451,51 @@ describe("desktop sessions (runner)", () => {
     expect(sessions.ended("bot-1", "u-1")).toBeUndefined();
   });
 
+  test("a session ends with the connection it was agreed on, and the banner with it", async () => {
+    let now = 5_000;
+    const { control, events } = device();
+    const sessions = createDesktopSessions({ control, now: () => now });
+    const start = (token: string) =>
+      sessions.start({ token, botId: "bot-1", actorId: "u-1" });
+    // Nothing to end: nothing is said.
+    sessions.linkLost();
+    expect(events()).toEqual([]);
+
+    expect(await start(TOKEN)).toBe("started");
+    const running = sessions.signal;
+    now = 6_000;
+    sessions.linkLost();
+    expect(running?.aborted).toBe(true);
+    expect(sessions.status("bot-1", "u-1")).toBeUndefined();
+    expect(events().at(-1)).toEqual({
+      event: "session-ended",
+      reason: "disconnected",
+    });
+    // A write that still carries its token finds no session; nobody stopped it, so none is reported.
+    expect(sessions.check(TOKEN, "bot-1", "u-1")).toBe("none");
+    expect(sessions.takeStopped()).toBeUndefined();
+    now = 8_000;
+    expect(sessions.ended("bot-1", "u-1")).toEqual({
+      reason: "disconnected",
+      agoMs: 2_000,
+    });
+
+    // Out of time before the line went: it ran out, and the line changes nothing about that.
+    expect(await start(OTHER)).toBe("started");
+    now = 8_000 + 16 * 60_000;
+    sessions.linkLost();
+    expect(sessions.ended("bot-1", "u-1")).toEqual({
+      reason: "expired",
+      agoMs: 60_000,
+    });
+
+    // Still waiting for the banner when the line goes: it never begins.
+    const beginning = start(TOKEN);
+    sessions.linkLost();
+    expect(await beginning).toBe("guard_unready");
+    expect(sessions.status("bot-1", "u-1")).toBeUndefined();
+  });
+
   test("the status says how the last session ended, and only while there is none", async () => {
     const { control, queue } = device();
     const actions = createDesktopActions({

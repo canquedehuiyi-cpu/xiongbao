@@ -45,6 +45,7 @@ import {
   DESKTOP_TYPE_DESCRIPTION,
   DESKTOP_WAIT_DESCRIPTION,
 } from "../src/computer/desktop-tools";
+import { DESKTOP_APPROVAL_NOT_CURRENT } from "../src/computer/desktop-write";
 import {
   createComputerGateway,
   localAppsAllowed,
@@ -318,6 +319,7 @@ async function pairedDevice(
     policy: () => ({ mode: "enforce", allow: ["true"], deny: [] }),
     approvalGate: service.gate,
     approvalRefusal: service.refusal,
+    deviceConnectedAt: (machine) => channel.connectedAt(machine),
   });
   const server = Bun.serve<RunnerSocketData>({
     port: 0,
@@ -414,6 +416,7 @@ async function pairedDevice(
     name: string,
     args: Record<string, unknown>,
     toolCallId: string = randomUUID(),
+    task: Partial<Pick<ApprovalContinuation, "threadId" | "initiator">> = {},
   ) {
     const tool = (await toolsFor()).find(
       (candidate) => candidate.definition.name === name,
@@ -430,6 +433,7 @@ async function pairedDevice(
       context: [],
       forwardedProps: {},
       initiator: { kind: "routine", id: `${tenant}-routine` },
+      ...task,
     };
     return runAsTenant(tenant, () =>
       withApprovalContext(continuation, () =>
@@ -501,6 +505,13 @@ async function pairedDevice(
     const result = await call(name, args, toolCallId);
     return { request, result, toolCallId };
   }
+  /** The line drops and the device dials again; `keeps`: one from before, that keeps its session. */
+  async function reconnect(keeps = false) {
+    socket?.close();
+    await poll(() => !channel.isReachable(target));
+    if (!keeps) sessions.linkLost();
+    await connect();
+  }
   cleanups.push(async () => {
     socket?.close();
     stdin.close();
@@ -531,6 +542,7 @@ async function pairedDevice(
     writeFrames,
     requests,
     beat,
+    reconnect,
     setBeforeAction(hook: typeof beforeAction) {
       beforeAction = hook;
     },
@@ -1016,6 +1028,79 @@ test("the mouse stops the session on its way to 「允许」: approving starts i
   expect(refused?.error).toContain("has changed");
   expect(device.sent("desktop.session_start")).toHaveLength(2);
   expect(device.adWrites()).toHaveLength(2);
+}, 40_000);
+
+/*
+ * What the owner agreed to stays with its task and its connection (2026-12-25): the device's session,
+ * the socket's own times and the approval's time from PostgreSQL are the real ones here.
+ */
+test("another conversation asks for itself; after a reconnect neither the session nor an approval from before it is used", async () => {
+  const device = await pairedDevice();
+  const opening = await device.read();
+  await device.approvedCall("computer_desktop_click", {
+    ref: opening.ref("Single line"),
+  });
+  expect(device.adWrites()).toHaveLength(1);
+  /** A plain click: held for the owner, or carried out unasked in its task's session. */
+  const click = async (
+    task: Parameters<typeof device.call>[3] = {},
+    toolCallId: string = randomUUID(),
+  ) => {
+    const { ref } = await device.read();
+    const args = { ref: ref("Single line") };
+    const run = () =>
+      device.call("computer_desktop_click", args, toolCallId, task);
+    return {
+      toolCallId,
+      run,
+      first: await run().catch((error: unknown) => error),
+    };
+  };
+  const cardOf = async (toolCallId: string) =>
+    (await device.requests()).find(
+      (request) => request.action.toolCallId === toolCallId,
+    );
+
+  // The same task goes on unasked; another conversation has no session, and nothing is sent for it.
+  expect((await click()).first).toMatchObject({ ok: true });
+  expect(device.adWrites()).toHaveLength(2);
+  const other = await click({ threadId: `${device.tenant}-other` });
+  expect(other.first).toBeInstanceOf(HeadlessToolSuspension);
+  expect((await cardOf(other.toolCallId))?.action.policy?.source).toBe(
+    "desktop_session",
+  );
+  expect(device.adWrites()).toHaveLength(2);
+
+  // The device keeps the session over a reconnect, as one from before does: the server asks anyway.
+  await device.reconnect(true);
+  expect(device.sessions.signal).toBeDefined();
+  const kept = await click();
+  expect(kept.first).toBeInstanceOf(HeadlessToolSuspension);
+
+  // Approved, then the line drops before it is carried out: that approval is used up for nothing.
+  const approved = await device.decide(kept.toolCallId, "allow_once");
+  await device.reconnect();
+  expect(device.sessions.signal).toBeUndefined();
+  const starts = device.sent("desktop.session_start").length;
+  await runAsTenant(device.tenant, () =>
+    device.service.resume(device.tenant, approved.id, {
+      validate: (action) => device.service.validateReentry(action, kept.run),
+      execute: kept.run,
+      continue: async () => {},
+    }),
+  );
+  expect((await cardOf(kept.toolCallId))?.result?.error).toBe(
+    DESKTOP_APPROVAL_NOT_CURRENT,
+  );
+  expect(device.sent("desktop.session_start")).toHaveLength(starts);
+  expect(device.adWrites()).toHaveLength(2);
+
+  // Asked and approved on the new connection, it goes on.
+  const again = await click();
+  expect(again.first).toBeInstanceOf(HeadlessToolSuspension);
+  await device.decide(again.toolCallId, "allow_once");
+  expect(await again.run()).toMatchObject({ ok: true });
+  expect(device.adWrites()).toHaveLength(3);
 }, 40_000);
 
 test("a click only the device sees is sensitive is asked once, then carried out once", async () => {

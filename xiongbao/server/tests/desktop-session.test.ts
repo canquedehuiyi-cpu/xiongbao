@@ -13,14 +13,21 @@ import type {
   ApprovalSubject,
   ApprovalTeamRule,
 } from "../src/approvals/types";
-import { ApprovalRefusedError } from "../src/approvals/types";
+import {
+  type ApprovalContinuation,
+  ApprovalRefusedError,
+  withApprovalContext,
+} from "../src/approvals/types";
 import type { AuditEventInput, AuditStore } from "../src/audit";
-import { DeviceActionError, runnerAddress } from "../src/devices/channel";
-import type { DeviceStore } from "../src/devices/store";
-import { runnerMessage } from "../src/devices/socket";
+import {
+  DESKTOP_OWNER_ONLY,
+  DESKTOP_UNAVAILABLE_RULE,
+} from "../src/computer/desktop-gateway";
 import {
   createDesktopSessionCache,
   desktopSessionKey,
+  desktopSessionMintedAt,
+  desktopTaskOf,
   mintDesktopSessionToken,
 } from "../src/computer/desktop-session";
 import {
@@ -31,11 +38,10 @@ import {
   type DesktopWriteGovern,
   type DesktopWritePost,
 } from "../src/computer/desktop-write";
-import {
-  DESKTOP_OWNER_ONLY,
-  DESKTOP_UNAVAILABLE_RULE,
-} from "../src/computer/desktop-gateway";
 import { ActionRefusedError } from "../src/computer/gateway";
+import { DeviceActionError, runnerAddress } from "../src/devices/channel";
+import { runnerMessage } from "../src/devices/socket";
+import type { DeviceStore } from "../src/devices/store";
 import { currentTenant } from "../src/tenant/context";
 
 /**
@@ -262,13 +268,74 @@ describe("desktop session cache", () => {
   });
 
   test("a minted token is 64 hex characters, new each time", () => {
-    const a = mintDesktopSessionToken();
-    const b = mintDesktopSessionToken();
+    const a = mintDesktopSessionToken("key", "task");
+    const b = mintDesktopSessionToken("key", "task");
     expect(a).toMatch(/^[0-9a-f]{64}$/);
     expect(b).toMatch(/^[0-9a-f]{64}$/);
     expect(a).not.toBe(b);
   });
+
+  test("a token says when it was minted, and only for its own machine, Bot, person and task", () => {
+    const at = Date.UTC(2026, 11, 25);
+    const token = mintDesktopSessionToken("key", "task", at);
+    expect(desktopSessionMintedAt(token, "key", "task")).toBe(at);
+    expect(desktopSessionMintedAt(token, "other", "task")).toBeUndefined();
+    expect(desktopSessionMintedAt(token, "key", "other")).toBeUndefined();
+    // Another time written into it, a token from before this version, and no token at all.
+    const later = `${(at + 1).toString(16).padStart(12, "0")}${token.slice(12)}`;
+    expect(later).toMatch(HEX64);
+    for (const other of [later, "ab".repeat(32), "", token.toUpperCase()])
+      expect(desktopSessionMintedAt(other, "key", "task")).toBeUndefined();
+  });
+
+  test("a task is its conversation and what started it, not the run", () => {
+    const task = (
+      threadId: string,
+      initiator?: ApprovalContinuation["initiator"],
+    ) => desktopTaskOf({ threadId, ...(initiator ? { initiator } : {}) });
+    const routine = { kind: "routine", id: "r-1" } as const;
+    expect(task("t-1")).toBe(task("t-1", { kind: "person" }));
+    expect(task("t-1", { kind: "person", audience: "im_group" })).toBe(
+      task("t-1"),
+    );
+    const all = [
+      desktopTaskOf(undefined),
+      task("t-1"),
+      task("t-2"),
+      task("t-1", routine),
+      task("t-1", { kind: "routine", id: "r-2" }),
+      task("t-1", { kind: "responsibility", id: "r-1" }),
+      task("t-1", { kind: "handoff", id: "h-1" }),
+      task("t-1", { kind: "handoff", id: "h-1", origin: routine }),
+      task("t-1", { kind: "deployment" }),
+    ];
+    expect(new Set(all).size).toBe(all.length);
+  });
 });
+
+/** A call from inside a turn of this conversation, as the tools make it. */
+const inThread = <T>(threadId: string, work: () => Promise<T>): Promise<T> =>
+  withApprovalContext(
+    {
+      runId: `${threadId}-run`,
+      threadId,
+      toolCallId: "call-1",
+      toolName: "computer_desktop_click",
+      args: {},
+      messages: [],
+      state: {},
+      context: [],
+      forwardedProps: {},
+    },
+    work,
+  );
+
+/** A session of the task these calls belong to: none names a conversation. */
+const tokenHere = () =>
+  mintDesktopSessionToken(
+    desktopSessionKey(MACHINE, "bot", OWNER),
+    desktopTaskOf(undefined),
+  );
 
 type Posted = { path: string; payload: Record<string, unknown> };
 
@@ -290,6 +357,7 @@ function harness(
     postError?: Error;
     refusal?: (candidate: ApprovalCandidate) => string | undefined;
     sessions?: ReturnType<typeof createDesktopSessionCache>;
+    connectedAt?: () => number | null;
   } = {},
 ) {
   const posts: Posted[] = [];
@@ -363,7 +431,7 @@ function harness(
     }
     rows.push({ action: toolName, attempt: true, outcome });
     try {
-      return await run(approved);
+      return await run(approved, [], new Date());
     } catch (error) {
       rows.push({
         action: toolName,
@@ -384,6 +452,7 @@ function harness(
     govern,
     post,
     sessions,
+    ...(options.connectedAt ? { connectedAt: options.connectedAt } : {}),
   });
   const sent: { session: string; approved: boolean }[] = [];
   const send =
@@ -497,7 +566,7 @@ describe("desktop write gate", () => {
   });
 
   test("a replica that does not know the session asks the device and uses its token", async () => {
-    const token = "ab".repeat(32);
+    const token = tokenHere();
     const h = harness({
       status: () => ({ writable: true, platform: "macos", session: { token } }),
     });
@@ -598,7 +667,7 @@ describe("desktop write gate", () => {
         status: () => ({
           writable: true,
           platform: "macos",
-          session: { token: "cd".repeat(32) },
+          session: { token: tokenHere() },
         }),
       });
       await expect(
@@ -685,6 +754,31 @@ describe("desktop write gate", () => {
       { session: token, approved: false },
     ]);
     expect(h.leaks()).not.toMatch(HEX64);
+  });
+
+  test("two tasks opening a session at once each ask, and neither uses the other's", async () => {
+    let release: () => void = () => undefined;
+    const approval = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h = harness({ approve: () => approval });
+    const first = inThread("thread-1", () => h.click());
+    const second = inThread("thread-2", () => h.click());
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(h.cards).toHaveLength(2);
+    release();
+    expect(await first).toEqual({ done: true });
+    expect(await second).toEqual({ done: true });
+    const tokens = h.posts
+      .filter((p) => p.path === "/desktop/session_start")
+      .map((p) => String(p.payload.token));
+    expect(new Set(tokens).size).toBe(2);
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent).toEqual(
+      expect.arrayContaining(
+        tokens.map((session) => ({ session, approved: true })),
+      ),
+    );
   });
 
   test("a waiting write whose session was refused asks for itself", async () => {
@@ -810,7 +904,7 @@ describe("desktop write gate", () => {
   test("a heartbeat's desktopStopped drops the session and writes one audit row", async () => {
     const sessions = createDesktopSessionCache();
     const key = desktopSessionKey(MACHINE, "bot", OWNER);
-    const token = mintDesktopSessionToken();
+    const token = tokenHere();
     sessions.set(key, token);
     const rows: AuditEventInput[] = [];
     const auditStore: AuditStore = {

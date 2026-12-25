@@ -39,6 +39,7 @@ import {
   type ApprovalStore,
   type ApprovalSubject,
   approvalAction,
+  currentApprovalContext,
   withApprovalContext,
 } from "../src/approvals/types";
 import type { AuditEventInput, AuditStore } from "../src/audit";
@@ -58,12 +59,15 @@ import {
 import {
   createDesktopSessionCache,
   desktopSessionKey,
+  desktopTaskOf,
+  mintDesktopSessionToken,
 } from "../src/computer/desktop-session";
 import { createDesktopControlCache } from "../src/computer/desktop-state";
 import { desktopTools } from "../src/computer/desktop-tools";
 import {
   createDesktopReasonMemory,
   createDesktopWriteGate,
+  DESKTOP_APPROVAL_NOT_CURRENT,
   DESKTOP_APPROVED_AGAIN,
   DESKTOP_BAD_APP,
   DESKTOP_POINTER_OLD_DEVICE,
@@ -195,6 +199,10 @@ function harness(
     onePerCall?: boolean;
     /** The device says how a session ended (after 0.2.28); an older one only that there is none. */
     tellsEnd?: boolean;
+    /** When the owner answers a card (default: at once). */
+    decidedAt?: () => Date;
+    /** When the machine's live connection opened, as the device channel says. */
+    connectedAt?: () => number | null;
     /** What `session_start` answers instead of starting: thrown in the device's words. */
     startFails?: () => Error;
   } = {},
@@ -210,7 +218,12 @@ function harness(
       rows.push(row);
     },
   };
-  let token: string | undefined = options.session ? "ab".repeat(32) : undefined;
+  /** The device's session. `session`: one opened already, by the task that asks first. */
+  let token: string | undefined;
+  let opened = options.session === true;
+  let task = "";
+  const mint = () =>
+    mintDesktopSessionToken(desktopSessionKey(MACHINE, "bot", OWNER), task);
   let ended: { reason: string; at: number } | undefined;
   let writes = 0;
   const keys: { path: string; key: string | undefined }[] = [];
@@ -278,7 +291,12 @@ function harness(
         };
         return snapshot as T;
       }
-      if (path === "/desktop/session_status")
+      if (path === "/desktop/session_status") {
+        if (opened) {
+          task = desktopTaskOf(currentApprovalContext());
+          token = mint();
+        }
+        opened = false;
         return {
           writable: true,
           platform: "macos",
@@ -299,6 +317,7 @@ function harness(
               }
             : {}),
         } as T;
+      }
       if (path === "/desktop/session_start") {
         if (options.startFails) throw options.startFails();
         token = String(body.token);
@@ -332,6 +351,9 @@ function harness(
         options.owner === undefined
           ? MACHINE
           : { tenantId: options.owner, deviceId: "dev-1" },
+      ...(options.connectedAt
+        ? { deviceConnectedAt: options.connectedAt }
+        : {}),
       ...(options.words ? { desktopActionWords: options.words } : {}),
       approvalGate: async (candidate: ApprovalCandidate) => {
         gated.push(candidate);
@@ -362,6 +384,7 @@ function harness(
         ).deviceReasons;
         return {
           complete: async () => undefined,
+          decidedAt: options.decidedAt?.() ?? new Date(),
           ...(kept ? { deviceReasons: kept } : {}),
         };
       },
@@ -402,7 +425,7 @@ function harness(
     timeouts,
     /** The device's session replaced by another (stopped, then opened again for another write). */
     renewSession: () => {
-      token = "ef".repeat(32);
+      token = mint();
     },
     /** The owner stopped the session on the device, or it expired there. */
     endSession: (reason = "mouse", at = Date.now()) => {
@@ -480,7 +503,7 @@ function approvalFixture(options: { policy?: boolean } = {}) {
 async function approveAndResume(
   fixture: ReturnType<typeof approvalFixture>,
   tool: () => Promise<unknown>,
-  decidedAt: Date | null = null,
+  decidedAt: Date | null = new Date(),
 ) {
   const row = fixture.rows.get("approval") as ApprovalRecord;
   row.status = "approved";
@@ -1084,7 +1107,7 @@ describe("carried over from the session gate (Task 16)", () => {
     let clock = 0;
     const sessions = createDesktopSessionCache({ now: () => clock });
     const key = desktopSessionKey(MACHINE, "bot", OWNER);
-    const token = "cd".repeat(32);
+    const token = mintDesktopSessionToken(key, desktopTaskOf(undefined));
     sessions.set(key, token);
     const gate = createDesktopWriteGate({
       resolveDevice: async () => MACHINE,
@@ -1122,7 +1145,7 @@ describe("carried over from the session gate (Task 16)", () => {
     ] as const) {
       const sessions = createDesktopSessionCache();
       const key = desktopSessionKey(MACHINE, "bot", OWNER);
-      const token = "cd".repeat(32);
+      const token = mintDesktopSessionToken(key, desktopTaskOf(undefined));
       const gate = createDesktopWriteGate({
         resolveDevice: async () => MACHINE,
         govern: (async (_tool, _bot, _actor, subject, run) => {
@@ -1180,7 +1203,7 @@ describe("carried over from the session gate (Task 16)", () => {
       resolveDevice: async () => MACHINE,
       govern: (async (_tool, _bot, _actor, subject, run) => {
         if (subject.refusal) throw new ActionRefusedError(subject.refusal, "x");
-        return run(true);
+        return run(true, [], new Date());
       }) as DesktopWriteGovern,
       post: async <T>(_bot: string, path: string, payload: unknown) => {
         if (path === "/desktop/session_status")
@@ -1244,7 +1267,9 @@ describe("carried over from the session gate (Task 16)", () => {
       ).rejects.toBeInstanceOf(HeadlessToolSuspension);
       expect(h.writesPosted()).toHaveLength(0);
       // Approved, and carried out by the server: the gate answers with no permit there.
-      (rows.get("approval") as ApprovalRecord).status = "approved";
+      const answered = rows.get("approval") as ApprovalRecord;
+      answered.status = "approved";
+      answered.decidedAt = new Date();
       const action = (rows.get("approval") as ApprovalRecord).action;
       let inside = false;
       await service.resume(OWNER, "approval", {
@@ -1344,7 +1369,8 @@ describe("the approved resend through the runner's journal", () => {
          * (the approval service), and so do the approval's re-check and its run, as they do there.
          */
         gate: async (candidate) => {
-          if (permitAll) return { complete: async () => undefined };
+          if (permitAll)
+            return { complete: async () => undefined, decidedAt: new Date() };
           return !candidate.subject?.desktopWrite?.deviceReason &&
             !isApprovalRecheck() &&
             !isApprovedExecution(candidate)
@@ -1612,19 +1638,27 @@ describe("round 1 of review", () => {
       });
     });
 
-    test("out of time while the card waited: a new session, then the write", async () => {
+    test("out of time or cut off while the card waited: a new session, then the write", async () => {
       await runAsTenant(OWNER, async () => {
-        const { h, resume } = await waiting();
-        h.endSession("expired", Date.now() - 60_000);
-        const answered = await resume(new Date());
-        expect(answered.result).toEqual({ content: expect.any(String) });
-        expect(h.writesPosted()).toHaveLength(1);
+        for (const how of ["expired", "disconnected"]) {
+          const { h, resume } = await waiting();
+          h.endSession(how, Date.now() - 60_000);
+          const answered = await resume(new Date());
+          expect(answered.result).toEqual({ content: expect.any(String) });
+          expect(h.writesPosted()).toHaveLength(1);
+        }
       });
     });
 
     test("over after the approval: nothing is opened and nothing is sent", async () => {
       await runAsTenant(OWNER, async () => {
-        for (const how of ["mouse", "hotkey", "button", "expired"]) {
+        for (const how of [
+          "mouse",
+          "hotkey",
+          "button",
+          "expired",
+          "disconnected",
+        ]) {
           const { h, resume } = await waiting();
           h.endSession(how);
           refusedAsChanged(h, await resume(new Date(Date.now() - 1_000)));
@@ -1671,6 +1705,138 @@ describe("round 1 of review", () => {
       await h.gateway.clickDesktop("bot", ACTOR, { ref: "abc123-2:0" });
       expect(h.cards[0]?.outcome.reason).toContain(DESKTOP_SESSION_REASON);
       expect(h.cards[0]?.outcome.reason).not.toContain(DESKTOP_REOPENS);
+    });
+  });
+
+  /*
+   * ONE TASK, ONE CONNECTION, FIFTEEN MINUTES (2026-12-25, the owner's rule): what the owner agreed to
+   * is not used by another task, after the computer connected again, or long after.
+   */
+  describe("an approval is not used again elsewhere or later", () => {
+    const starts = (h: ReturnType<typeof harness>) =>
+      h.paths().filter((path) => path === "/desktop/session_start").length;
+    const MINUTE = 60_000;
+
+    test("another conversation, or a routine in the same one, asks although the device holds a session", async () => {
+      const h = harness();
+      await h.read();
+      const clickIn = (
+        threadId: string,
+        over: Partial<ApprovalContinuation> = {},
+      ) =>
+        withApprovalContext(
+          { ...CONTINUATION({}), threadId, ...over },
+          async () => {
+            await h.gateway.clickDesktop("bot", ACTOR, { ref: "abc123-1:1" });
+            // The window was used: read again for the next click.
+            await h.read();
+          },
+        );
+      await clickIn("thread-1");
+      expect(h.cards).toHaveLength(1);
+      const first = h.token();
+      // The same task goes on, in the run that follows an approval too.
+      await clickIn("thread-1");
+      await clickIn("thread-1", { runId: "run-2" });
+      expect(h.cards).toHaveLength(1);
+      expect(h.token()).toBe(first);
+
+      await clickIn("thread-2");
+      expect(h.cards).toHaveLength(2);
+      expect(h.cards[1]?.candidate.subject?.desktopWrite?.session).toBe("none");
+      const second = h.token();
+      expect(second).not.toBe(first);
+      expect(lastWrite(h)).toMatchObject({ session: second, approved: true });
+
+      await clickIn("thread-2", {
+        initiator: { kind: "routine", id: "routine-1" },
+      });
+      expect(h.cards).toHaveLength(3);
+      // Its session was replaced: the first conversation is asked again as well.
+      await clickIn("thread-1");
+      expect(h.cards).toHaveLength(4);
+      expect(starts(h)).toBe(4);
+    });
+
+    test("a session from before the computer connected again is none, whatever the device still holds", async () => {
+      let connected = Date.now() - MINUTE;
+      const h = harness({ session: true, connectedAt: () => connected });
+      await h.read();
+      await h.gateway.clickDesktop("bot", ACTOR, { ref: "abc123-1:1" });
+      expect(h.cards).toHaveLength(0);
+      const before = h.token();
+      await Bun.sleep(5);
+      connected = Date.now();
+      await h.read();
+      await h.gateway.clickDesktop("bot", ACTOR, { ref: "abc123-1:1" });
+      expect(h.cards).toHaveLength(1);
+      expect(h.cards[0]?.candidate.subject?.desktopWrite?.session).toBe("none");
+      expect(starts(h)).toBe(1);
+      expect(h.token()).not.toBe(before);
+    });
+
+    test("approved, and used in the run only after a reconnect or fifteen minutes: nothing is opened or sent", async () => {
+      const now = Date.now();
+      for (const [decidedAt, connected, used] of [
+        [now - MINUTE, now - 2 * MINUTE, true],
+        [now - MINUTE, null, true],
+        [now - 2 * MINUTE, now - MINUTE, false],
+        [now - 16 * MINUTE, now - 60 * MINUTE, false],
+        [now - 16 * MINUTE, null, false],
+      ] as const) {
+        const h = harness({
+          decidedAt: () => new Date(decidedAt),
+          connectedAt: () => connected,
+        });
+        await h.read();
+        const answer = await h.gateway
+          .clickDesktop("bot", ACTOR, { ref: "abc123-1:1" })
+          .catch((e: unknown) => e);
+        expect(h.cards).toHaveLength(1);
+        expect(starts(h)).toBe(used ? 1 : 0);
+        expect(h.writesPosted()).toHaveLength(used ? 1 : 0);
+        if (used) expect(answer).toMatchObject({ ok: true });
+        else {
+          expect(answer).toBeInstanceOf(ActionRefusedError);
+          expect((answer as Error).message).toBe(DESKTOP_APPROVAL_NOT_CURRENT);
+        }
+      }
+    });
+
+    test("approved, and carried out by the server only after a reconnect or fifteen minutes: nothing is sent, once and for all", async () => {
+      await runAsTenant(OWNER, async () => {
+        const now = Date.now();
+        for (const [session, decidedAt, connected] of [
+          [false, now - 2 * MINUTE, now - MINUTE],
+          [false, now - 16 * MINUTE, now - 60 * MINUTE],
+          [true, now - 16 * MINUTE, now - 60 * MINUTE],
+        ] as const) {
+          const fixture = approvalFixture({ policy: true });
+          const h = harness({
+            session,
+            connectedAt: () => connected,
+            gate: (candidate) => fixture.service.gate(candidate),
+          });
+          await h.read(WECHAT.windowId);
+          const args = { ref: "abc123-2:0" };
+          const click = () =>
+            withApprovalContext(
+              { ...CONTINUATION(args), toolName: "computer_desktop_click" },
+              () => h.gateway.clickDesktop("bot", ACTOR, args),
+            );
+          await expect(click()).rejects.toBeInstanceOf(HeadlessToolSuspension);
+          const answered = await approveAndResume(
+            fixture,
+            click,
+            new Date(decidedAt),
+          );
+          expect(answered.result?.error).toBe(DESKTOP_APPROVAL_NOT_CURRENT);
+          // Used up: the same approval is not there for a later try either.
+          expect(answered.status).toBe("completed");
+          expect(starts(h)).toBe(0);
+          expect(h.writesPosted()).toHaveLength(0);
+        }
+      });
     });
   });
 
@@ -2299,7 +2465,7 @@ describe("waiting, launching and the clipboard (Task 25)", () => {
         });
         if (outcome.behaviour === "allow") return undefined;
         capped.push({ candidate, outcome });
-        return { complete: async () => undefined };
+        return { complete: async () => undefined, decidedAt: new Date() };
       },
     });
     const launched = await ask.gateway.launchDesktopApp("bot", ACTOR, {
@@ -3076,6 +3242,7 @@ describe("the final review, round 2", () => {
     const row = fixture.rows.get(id) as ApprovalRecord;
     expect(row.status).toBe("pending");
     row.status = approve ? "approved" : "denied";
+    row.decidedAt = new Date();
     (row as { decision: string }).decision = approve ? "allow_once" : "deny";
     await fixture.service.resume(OWNER, id, {
       validate: (action: ApprovalRecord["action"]) =>
@@ -3410,6 +3577,7 @@ describe("the final review, round 3", () => {
     const row = fixture.rows.get(id) as ApprovalRecord;
     expect(row.status).toBe("pending");
     row.status = approve ? "approved" : "denied";
+    row.decidedAt = new Date();
     (row as { decision: string }).decision = approve ? "allow_once" : "deny";
     await fixture.service.resume(OWNER, id, {
       validate: (action: ApprovalRecord["action"]) =>
@@ -3776,6 +3944,7 @@ describe("the final review, round 3", () => {
         const card = await cardWithoutTheReason(t);
         const row = t.fixture.rows.get(card.id) as ApprovalRecord;
         row.status = "approved";
+        row.decidedAt = new Date();
         (row as { decision: string }).decision = "allow_once";
         await t.h.read(WECHAT.windowId);
         const replayed = t.click("call-X")();

@@ -4,6 +4,12 @@ import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  CONTROL_LINE_PREFIX,
+  createControlChannel,
+} from "../src/desktop/control";
+import { createDesktopSessions } from "../src/desktop/session";
+import { connect as connectRunner, type DesktopBeat } from "../src/index";
+import {
   createLinkWatch,
   createRedialWait,
   holdLink,
@@ -282,6 +288,69 @@ describe("holding a connection", () => {
     );
     expect(upMs).toBeNumber();
     expect(ended).toEqual([true]);
+  });
+});
+
+test("the desktop session ends when the runner's connection does", async () => {
+  const far = await deployment();
+  // The device app's end of the control channel: its banner comes up at once.
+  const lines: string[] = [];
+  let wake: () => void = () => undefined;
+  const control = createControlChannel({
+    lines: (async function* () {
+      for (;;) {
+        while (lines.length > 0) yield lines.shift() as string;
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+    })(),
+    write: (line) => {
+      const event = JSON.parse(line.slice(CONTROL_LINE_PREFIX.length));
+      if (event.event !== "session-started") return;
+      lines.push(
+        JSON.stringify({ control: "session-ready", label: event.label }),
+      );
+      wake();
+    },
+  });
+  const sessions = createDesktopSessions({ control });
+  const desktop: DesktopBeat = { sessions };
+  const over = connectRunner(
+    { server: `http://127.0.0.1:${far.port}`, intervalMs: 5_000 },
+    "t",
+    "d",
+    async () => undefined,
+    {} as never,
+    { reported: () => [] } as never,
+    { reported: () => [] } as never,
+    desktop,
+    {
+      attach: () => undefined,
+      detach: () => undefined,
+      heartbeatSent: () => undefined,
+      acked: () => undefined,
+      handle: async () => true,
+    } as never,
+  );
+  const until = async (check: () => boolean) => {
+    for (let i = 0; i < 200 && !check(); i++) await Bun.sleep(10);
+    expect(check()).toBe(true);
+  };
+  await until(() => desktop.now !== undefined);
+  expect(
+    await sessions.start({
+      token: "ab".repeat(32),
+      botId: "bot-1",
+      actorId: "u-1",
+    }),
+  ).toBe("started");
+  far.hangUp();
+  await over;
+  expect(sessions.status("bot-1", "u-1")).toBeUndefined();
+  expect(sessions.ended("bot-1", "u-1")).toEqual({
+    reason: "disconnected",
+    agoMs: expect.any(Number),
   });
 });
 

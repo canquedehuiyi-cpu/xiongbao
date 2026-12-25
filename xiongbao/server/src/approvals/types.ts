@@ -665,6 +665,8 @@ export type ApprovalPermit = {
    * 桌面写动作只从这里取 `approvedReason`。没有就不发。
    */
   deviceReasons?: string[];
+  /** 所批准的请求是什么时候批准的：桌面写动作据此不接受断线前或太久以前的批准。 */
+  decidedAt?: Date;
 };
 export type ApprovalGate = (
   candidate: ApprovalCandidate,

@@ -46,10 +46,11 @@ import {
   windowsOf,
 } from "./desktop-gateway";
 import {
-  DESKTOP_SESSION_TOKEN,
   type DesktopSessionCache,
   type DesktopSessionStatus,
   desktopSessionKey,
+  desktopSessionMintedAt,
+  desktopTaskOf,
   mintDesktopSessionToken,
 } from "./desktop-session";
 import {
@@ -85,6 +86,8 @@ import {
  *     is refused in its own words before any card. Its answer also says which session is current:
  *     the device is authoritative, so a session it does not report is no session, whatever this
  *     replica remembers, and a replica that does not know the session uses the device's token.
+ *     Only a session of this very task, opened since the device last connected, is a session here:
+ *     the token says both (`desktopSessionMintedAt`). Any other is none, and the owner is asked.
  *  4. `govern` with `subject.desktopWrite`, whose `session` is that answer and never the model's.
  *     With no session the policy's session floor asks the owner, once only.
  *     The one exception (2026-12-25): an approved write, asked inside a session that stopped or ran
@@ -93,7 +96,8 @@ import {
  *     (`reopens` below). A stop after the approval, or one the device cannot explain, is not.
  *  5. Let through with no session: open one. Only after an approval (the gate handed a permit, or
  *     this is the approved action carried out by its approval): a write let through unasked (a rule,
- *     no approval gate) is refused rather than opening a session nobody agreed to. A
+ *     no approval gate) is refused rather than opening a session nobody agreed to. An approval given
+ *     before the device last connected, or too long ago, is refused as well (`notCurrent`). A
  *     fresh token is handed to the device with `desktop.session_start`; a device that refuses it
  *     (its banner or stop key not ready, `guard_unready`) is a refusal in its words, and the action
  *     is not sent.
@@ -112,6 +116,9 @@ export const DESKTOP_POINTER_OLD_DEVICE =
 /** A gateway that let a write through with no approval: no session is opened without the owner. */
 export const DESKTOP_SESSION_UNAPPROVED =
   "开始操作桌面需要你批准，但这次没有经过审批，所以没有开始。";
+/** An approval that was not used in time: nothing is opened or sent on it. */
+export const DESKTOP_APPROVAL_NOT_CURRENT =
+  "这次批准已经不算数了：批准之后电脑重新连接过服务器，或者过了 15 分钟还没开始。这一步没有执行；还需要的话请再调用一次，由主人重新确认。";
 /** The reason on the row a heartbeat's stop writes. */
 export const DESKTOP_STOPPED_REASON = "用户已停止桌面操作";
 /** Told with the device's own words when a write finds its session stopped: people stop it unawares. */
@@ -195,8 +202,13 @@ export type DesktopWriteGovern = <T>(
   /**
    * `approved`: the owner approved this very write. `deviceReasons`: the device's reasons the approved
    * request's own card named, kept with it (final review, round 4); empty when not approved.
+   * `decidedAt`: when they approved it, where the request says so.
    */
-  run: (approved: boolean, deviceReasons?: readonly string[]) => Promise<T>,
+  run: (
+    approved: boolean,
+    deviceReasons?: readonly string[],
+    decidedAt?: Date,
+  ) => Promise<T>,
 ) => Promise<T>;
 
 /** The gateway's post to a desktop path on the owner's machine: the reads' own `DesktopPost`. */
@@ -293,10 +305,10 @@ function withoutToken(error: unknown, token: string): unknown {
  * and an approval given AFTER that stop, on a card that said so (`reopensSession`), is the new one.
  *
  * Only for the re-check or run of that very approval, asked inside a session (the gate still
- * compares the whole action), and only when the device says the session was stopped by the person or
- * ran out before they decided. A request a standing rule answered was decided while the session was
- * on, so it never qualifies. `heardAt` is when the device's answer arrived, so the time on the way
- * makes an end look later than it was, never earlier.
+ * compares the whole action), and only when the device says the session was stopped by the person,
+ * ran out or was cut off before they decided. A request a standing rule answered was decided while the
+ * session was on, so it never qualifies. `heardAt` is when the device's answer arrived, so the time
+ * on the way makes an end look later than it was, never earlier.
  */
 function reopens(
   toolName: string,
@@ -319,7 +331,9 @@ function reopens(
   const { reason, agoMs } = ended;
   return (
     typeof reason === "string" &&
-    (reason === "expired" || STOP_METHODS.has(reason)) &&
+    (reason === "expired" ||
+      reason === "disconnected" ||
+      STOP_METHODS.has(reason)) &&
     typeof agoMs === "number" &&
     agoMs >= 0 &&
     heardAt - agoMs <= decision.decidedAt.getTime()
@@ -332,6 +346,8 @@ export function createDesktopWriteGate(deps: {
   govern: DesktopWriteGovern;
   post: DesktopWritePost;
   sessions: DesktopSessionCache;
+  /** When the machine's live connection opened (ms); null or absent when this process cannot tell. */
+  connectedAt?: ComputerGatewayOptions["deviceConnectedAt"];
 }): DesktopWriteGate {
   /** The owner's machine, or a refusal: the one lock the desktop reads use (desktop-gateway.ts). */
   const ownersMachine = (botId: string, actor: ActionActor) =>
@@ -399,12 +415,27 @@ export function createDesktopWriteGate(deps: {
     }
   }
 
+  /**
+   * Whether an approval is too old to act on: given before the device last connected (what the owner
+   * agreed to is this machine as it was then), or longer ago than an unused session would have
+   * lasted. The server may carry an approval out much later than it was given, when it was down or
+   * the machine was away. One that does not say when it was given is too old as well.
+   */
+  const notCurrent = (
+    machine: { tenantId: string; deviceId: string },
+    decidedAt: Date | undefined,
+  ): boolean =>
+    !decidedAt ||
+    decidedAt.getTime() < (deps.connectedAt?.(machine) ?? 0) ||
+    Date.now() - decidedAt.getTime() > DESKTOP_LIMITS.sessionIdleMs;
+
   /*
-   * Sessions being opened in this replica now, per key: approved or waiting for the owner, then
-   * `desktop.session_start`. A second write for the same key waits here and uses that session's
+   * Sessions being opened in this replica now, per key and task: approved or waiting for the owner,
+   * then `desktop.session_start`. A second write of the same task waits here and uses that session's
    * token instead of asking the owner again and minting a second token (which would replace the
-   * first on the device and fail the first write). Settles with undefined when the opening failed or
-   * was refused; the waiter then goes on as if it were first.
+   * first on the device and fail the first write). Another task's write never waits here: it asks.
+   * Settles with undefined when the opening failed or was refused; the waiter then goes on as if it
+   * were first.
    */
   const opening = new Map<string, Promise<string | undefined>>();
   /*
@@ -501,6 +532,8 @@ export function createDesktopWriteGate(deps: {
       // 3. Whether the device can be written to now, and which session it holds.
       const address = runnerAddress(machine);
       const key = desktopSessionKey(machine, botId, actor.id);
+      const task = desktopTaskOf(currentApprovalContext());
+      const openingKey = `${key}\n${task}`;
       let status: DesktopSessionStatus;
       let heardAt = 0;
       try {
@@ -534,31 +567,36 @@ export function createDesktopWriteGate(deps: {
         );
 
       const reported = status.session?.token;
+      // This task's own, and opened since the device last connected; anything else is not a session.
+      const mintedAt =
+        typeof reported === "string"
+          ? desktopSessionMintedAt(reported, key, task)
+          : undefined;
       let current =
-        typeof reported === "string" && DESKTOP_SESSION_TOKEN.test(reported)
+        mintedAt !== undefined && mintedAt >= (deps.connectedAt?.(machine) ?? 0)
           ? reported
           : undefined;
       // The device is authoritative: its session replaces whatever this replica remembered.
       if (!current) deps.sessions.drop(key);
       else if (deps.sessions.get(key) !== current)
         deps.sessions.set(key, current);
-      // No session on the device, but this replica is opening one for the same key: wait for it.
+      // None yet, but this replica is opening one for the same task: wait for it.
       for (
-        let pending = current ? undefined : opening.get(key);
+        let pending = current ? undefined : opening.get(openingKey);
         pending && !current;
-        pending = current ? undefined : opening.get(key)
+        pending = current ? undefined : opening.get(openingKey)
       ) {
         // Given up on its own, the waiter leaves: the opening it waited for goes on for the others.
         current = await untilAborted(pending, signal);
       }
-      // Still none: this write opens it, and any write for the same key from now on waits for it.
+      // Still none: this write opens it, and the task's other writes from now on wait for it.
       let settle: (token: string | undefined) => void = () => undefined;
       const mine = current
         ? undefined
         : new Promise<string | undefined>((resolve) => {
             settle = resolve;
           });
-      if (mine) opening.set(key, mine);
+      if (mine) opening.set(openingKey, mine);
       const session = current;
       const reopening =
         !session && reopens(toolName, input.action, status.ended, heardAt);
@@ -584,7 +622,12 @@ export function createDesktopWriteGate(deps: {
             ...(input.ref ? { ref: input.ref } : {}),
             ...(signal ? { signal } : {}),
           },
-          async (approved, deviceReasons) => {
+          async (approved, deviceReasons, decidedAt) => {
+            if (approved && notCurrent(machine, decidedAt))
+              throw new ActionRefusedError(
+                DESKTOP_APPROVAL_NOT_CURRENT,
+                DESKTOP_UNAVAILABLE_RULE,
+              );
             let token = session;
             if (token) deps.sessions.touch(key);
             else {
@@ -594,7 +637,7 @@ export function createDesktopWriteGate(deps: {
                   DESKTOP_SESSION_UNAPPROVED,
                   DESKTOP_UNAVAILABLE_RULE,
                 );
-              const minted = mintDesktopSessionToken();
+              const minted = mintDesktopSessionToken(key, task);
               try {
                 await post(
                   botId,
@@ -644,7 +687,8 @@ export function createDesktopWriteGate(deps: {
       } finally {
         // Refused, failed or done: whoever waits goes on (with the token, if the session opened).
         settle(undefined);
-        if (mine && opening.get(key) === mine) opening.delete(key);
+        if (mine && opening.get(openingKey) === mine)
+          opening.delete(openingKey);
       }
     },
   };

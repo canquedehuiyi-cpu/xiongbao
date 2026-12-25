@@ -955,15 +955,15 @@ export function sendHeartbeat(
 }
 
 /** The desktop session's part in the heartbeat: what to report, and a beat sent at once on a stop. */
-type DesktopBeat = {
-  sessions: Pick<DesktopSessions, "takeStopped" | "returnStopped">;
+export type DesktopBeat = {
+  sessions: Pick<DesktopSessions, "takeStopped" | "returnStopped" | "linkLost">;
   /** Set while a connection is up. */
   now?: () => void;
 };
 
 /** One connection's life (link.ts), resolved when it is over with how long it was open. */
-function connect(
-  options: Options,
+export function connect(
+  options: Pick<Options, "server" | "intervalMs">,
   token: string,
   deviceId: string,
   dispatch: ReturnType<typeof createRunnerDispatcher>,
@@ -1022,6 +1022,8 @@ function connect(
     },
     ended(wasOpen) {
       desktop.now = undefined;
+      // The desktop is given to the server for as long as it is there; back again, it asks again.
+      desktop.sessions.linkLost();
       void screens?.stopAll();
       // The external agents keep working; what they say waits in the host for the next connection.
       acp.detach();

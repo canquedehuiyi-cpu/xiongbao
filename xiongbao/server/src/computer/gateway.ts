@@ -43,6 +43,7 @@ import { HEADER } from "../../../shared/wire-headers";
 import { APP_ENABLE_TOOL, canonicalKeyName } from "../approvals/policy";
 import {
   approvedActionUnderway,
+  approvedDecisionUnderway,
   isApprovedExecution,
 } from "../approvals/service";
 import {
@@ -340,6 +341,14 @@ export type ComputerGatewayOptions = {
     tenantId: string;
     deviceId: string;
   }) => boolean;
+  /**
+   * When the machine's live connection to this process opened (ms), null when it has none. A desktop
+   * session or approval from before it is not used; absent, only the device ends a session then.
+   */
+  deviceConnectedAt?: (machine: {
+    tenantId: string;
+    deviceId: string;
+  }) => number | null;
   /** The app an enable just made, added to the machine's record until its next heartbeat. */
   rememberDeviceApp?: (
     machine: { tenantId: string; deviceId: string },
@@ -1550,11 +1559,13 @@ export function createComputerGateway(
     /**
      * `approved`: the person was asked about this very action and agreed (a desktop write's session).
      * `deviceReasons`: what the approved request's own card named of the device's reasons (round 4).
+     * `decidedAt`: when they agreed, where the request says so.
      */
     run: (
       address?: string,
       approved?: boolean,
       deviceReasons?: readonly string[],
+      decidedAt?: Date,
     ) => Promise<T>,
   ): Promise<T> {
     const { ref, filePath, snapshotId } = subject;
@@ -2068,6 +2079,12 @@ export function createComputerGateway(
         : approved
           ? (approvedActionUnderway()?.deviceReasons ?? [])
           : [];
+    const decidedAt =
+      approval !== undefined
+        ? approval.decidedAt
+        : approved
+          ? approvedDecisionUnderway()?.decidedAt
+          : undefined;
 
     /*
      * The attempt, written before acting: there is no path that acts without this row. An allowed
@@ -2098,9 +2115,9 @@ export function createComputerGateway(
     try {
       result = origin
         ? await computerActionOrigin.run(origin, () =>
-            run(address, approved, deviceReasons),
+            run(address, approved, deviceReasons, decidedAt),
           )
-        : await run(address, approved, deviceReasons);
+        : await run(address, approved, deviceReasons, decidedAt);
       await approval?.complete(
         toolName === "computer_desktop_snapshot"
           ? snapshotForStorage(result as { image?: unknown })
@@ -2708,8 +2725,8 @@ export function createComputerGateway(
             }
           : {}),
       },
-      (_address, approved, deviceReasons) =>
-        run(approved === true, deviceReasons ?? []),
+      (_address, approved, deviceReasons, decidedAt) =>
+        run(approved === true, deviceReasons ?? [], decidedAt),
     );
   /** The windows a read listed, shared with the writes, which name the same windows. */
   const desktopWindows = createDesktopWindowCache({ now });
@@ -2750,6 +2767,9 @@ export function createComputerGateway(
         govern: desktopWriteGovern,
         post: desktopPost,
         sessions: desktopSessions,
+        ...(options.deviceConnectedAt
+          ? { connectedAt: options.deviceConnectedAt }
+          : {}),
       }),
       windows: desktopWindows,
       controls: desktopControls,

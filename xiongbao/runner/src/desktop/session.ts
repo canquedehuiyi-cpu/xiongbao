@@ -46,10 +46,16 @@ export type DesktopSessions = {
   ): Promise<StartOutcome>;
   status(botId: string, actorId: string): { token: string } | undefined;
   /**
-   * How the last session came to its end, when it was this coworker's and person's and was stopped or
-   * ran out of time: the server decides from it whether an approval was given after that end.
+   * How the last session came to its end, when it was this coworker's and person's and was stopped,
+   * ran out of time or lost its connection: the server decides from it whether an approval was given
+   * after that end.
    */
   ended(botId: string, actorId: string): SessionEnd | undefined;
+  /**
+   * The connection to the server is gone, and the session with it: what the person agreed to was this
+   * server working now, not whenever the line comes back. The banner goes away too.
+   */
+  linkLost(): void;
   /** ok 时续期闲置时间。 */
   check(
     token: unknown,
@@ -65,7 +71,7 @@ export type DesktopSessions = {
   returnStopped(record: StopRecord): void;
 };
 
-/** `reason`: how the person stopped it (`mouse`, `hotkey`, `button`, ...), or `expired`. */
+/** `reason`: how the person stopped it (`mouse`, `hotkey`, ...), `expired`, or `disconnected`. */
 export type SessionEnd = { reason: string; agoMs: number };
 
 export type StopRecord = {
@@ -75,7 +81,7 @@ export type StopRecord = {
   at: number;
 };
 
-type EndReason = "stopped" | "expired" | "ended" | "replaced";
+type EndReason = "stopped" | "expired" | "disconnected" | "ended" | "replaced";
 
 type Session = {
   token: string;
@@ -101,12 +107,12 @@ export function createDesktopSessions(opts: {
   const maxMs = opts.maxMs ?? DESKTOP_LIMITS.sessionMaxMs;
 
   let current: Session | undefined;
-  /** The last session that was stopped or expired, so a late write (or the server) learns why. */
+  /** The last session that was stopped, expired or cut off: a late write (or the server) learns why. */
   let lastEnded:
     | {
         session: Session;
-        reason: "stopped" | "expired";
-        /** How it was stopped, or `expired`. */
+        reason: "stopped" | "expired" | "disconnected";
+        /** How it was stopped, or the reason itself. */
         how: string;
         at: number;
       }
@@ -125,7 +131,7 @@ export function createDesktopSessions(opts: {
     if (timer) clearTimeout(timer);
     timer = undefined;
     lastEnded =
-      reason === "stopped" || reason === "expired"
+      reason === "stopped" || reason === "expired" || reason === "disconnected"
         ? { session, reason, how, at }
         : undefined;
     control.emit({ event: "session-ended", reason });
@@ -210,7 +216,9 @@ export function createDesktopSessions(opts: {
       }
       if (current !== session)
         // A session that never began does not expire: ended with a record, it was stopped.
-        return lastEnded?.session === session ? "stopped" : "guard_unready";
+        return lastEnded?.session === session && lastEnded.reason === "stopped"
+          ? "stopped"
+          : "guard_unready";
       if (outcome !== "ready") {
         finish(session, "ended");
         return outcome === "mouse_moving" ? "mouse_moving" : "guard_unready";
@@ -249,11 +257,18 @@ export function createDesktopSessions(opts: {
         session.lastUsed = now();
         return "ok";
       }
-      if (lastEnded?.session.token === token) return lastEnded.reason;
+      if (
+        lastEnded?.session.token === token &&
+        lastEnded.reason !== "disconnected"
+      )
+        return lastEnded.reason;
       return "none";
     },
     end(token) {
       if (current?.token === token) finish(current, "ended");
+    },
+    linkLost() {
+      if (current && !expire()) finish(current, "disconnected");
     },
     get signal() {
       return current?.controller.signal;
