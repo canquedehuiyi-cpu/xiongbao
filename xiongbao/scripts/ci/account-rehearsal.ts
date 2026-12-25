@@ -358,6 +358,12 @@ const columnNames = () =>
     "SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1;",
   ).split("\n");
 
+/** 每条检查约束怎么写的。 */
+const checkRules = () =>
+  sql(
+    "SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND contype = 'c' ORDER BY 1;",
+  );
+
 /** 这几个人在每张表里的行：行数和内容校验值，没有行的不列。不分租户的表整张算。`without` 里的列不算。 */
 function rowsOf(
   people: Person[],
@@ -664,9 +670,10 @@ const UNDO = `SELECT set_config('app.tenant_id', 'platform', true);
 DELETE FROM public.threads WHERE id LIKE 'phone-task-%';
 ${OURS.toReversed()
   .flatMap((tag) => [
-    ...(migrationFile(tag).match(
-      /(?<=^ \* {3})(DROP TABLE|ALTER TABLE \S+ DROP COLUMN) [^;]+;/gm,
-    ) ?? []),
+    ...(migrationFile(tag)
+      .split("回滚：")[1]
+      ?.split("*/")[0]
+      ?.match(/(?<=^ \* {3})[A-Z].*;$/gm) ?? []),
     `DELETE FROM drizzle.__drizzle_migrations WHERE hash = '${new Bun.CryptoHasher("sha256").update(migrationFile(tag)).digest("hex")}';`,
   ])
   .join("\n")}`;
@@ -719,6 +726,7 @@ async function rehearse() {
   const oldLedger = ledger();
   const oldTables = tableNames();
   const oldColumns = columnNames();
+  const oldRules = checkRules();
   const everyone = [zhang, li, wang, zhao];
   const before = rowsOf(everyone);
 
@@ -1336,6 +1344,14 @@ async function rehearse() {
     DROP_ORIGINS.includes("sessions"),
     true,
   );
+  // 撤的时候还停着的一张卡。
+  const parked = () =>
+    sql(
+      `SET app.tenant_id = 'platform'; SELECT status || coalesce(' ' || (claimed_at > now()), '') FROM board_cards WHERE id = '${posted.json.card.id}';`,
+    );
+  sql(
+    `SET app.tenant_id = 'platform'; UPDATE board_cards SET status = 'paused', account_paused_at = now() WHERE id = '${posted.json.card.id}';`,
+  );
   sql(DROP_ORIGINS);
   same(
     "清完以后没有留下记在列以外的来源，也没有熊宝账号的登录",
@@ -1350,10 +1366,11 @@ SELECT (SELECT count(*) FROM agents WHERE configuration -> 'heartbeat' ?| array[
   sql(`BEGIN;\n${UNDO}\nCOMMIT;`);
   await start("旧", "撤掉迁移之后，旧版启动");
   same(
-    "账本、表和列都回到旧版",
-    [ledger(), tableNames().join(), columnNames().join()],
-    [oldLedger, oldTables.join(), oldColumns.join()],
+    "账本、表、列和检查约束都回到旧版",
+    [ledger(), tableNames().join(), columnNames().join(), checkRules()],
+    [oldLedger, oldTables.join(), oldColumns.join(), oldRules],
   );
+  same("停着的卡在旧版里算已领走，没有人能领", parked(), "claimed true");
   same("手机任务的对话也没留下", phoneThreads(), 0);
   same(
     "老用户都能登录",
@@ -1366,6 +1383,7 @@ SELECT (SELECT count(*) FROM agents WHERE configuration -> 'heartbeat' ?| array[
     [ledger(), tableNames().length],
     [journal.length, oldTables.length + added.length],
   );
+  same("那张卡照旧停着，等本人复核", parked(), "paused");
   const unbound = await byAccount(main);
   same(
     "撤掉迁移会丢掉绑定：熊宝账号进的是新工作区",
