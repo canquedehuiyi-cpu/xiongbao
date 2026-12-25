@@ -289,6 +289,37 @@ export function createApprovalResumeTick(deps: {
               }
             }
             /**
+             * A crew's step parked on this approval gets its answer, or why there is none, in its owner's
+             * frame; what follows in its plan is left for after this decision.
+             */
+            const answerCrew = async (
+              approvalId: string,
+              answer: { output: string } | { error: string },
+            ): Promise<void> => {
+              const parkedCrew = await pipeline?.runHoldingApproval({
+                approvalId,
+              });
+              const crewTenant = parkedCrew
+                ? ownedBy(
+                    parkedCrew,
+                    input.ownerUserId,
+                    "parked-crew-owner-mismatch",
+                    approvalId,
+                  )
+                : undefined;
+              if (!pipeline || !parkedCrew || !crewTenant) return;
+              const resumed = await runAsTenant(crewTenant, () =>
+                pipeline.resume({
+                  tenantId: crewTenant,
+                  runId: parkedCrew.runId,
+                  ...answer,
+                  drive: false,
+                }),
+              );
+              if (resumed.status === "running")
+                driveOn(crewTenant, parkedCrew.runId);
+            };
+            /**
              * The decision's answer, carried on into the conversation that asked. `turn.started` is
              * set once the carried-on turn's run is under way, which is where repeating it would
              * repeat what its tools did (see `continue` below).
@@ -515,32 +546,14 @@ export function createApprovalResumeTick(deps: {
                * step's output, so the sequence is handed the answer rather than asking again. A turn
                * that started and failed hands the step its failure instead, and the step fails.
                */
-              const parkedCrew = await pipeline?.runHoldingApproval({
-                approvalId,
-              });
-              const crewTenant = parkedCrew
-                ? ownedBy(
-                    parkedCrew,
-                    input.ownerUserId,
-                    "parked-crew-owner-mismatch",
-                    approvalId,
-                  )
-                : undefined;
-              if (pipeline && parkedCrew && crewTenant)
-                await tell("crew", async () => {
-                  const resumed = await runAsTenant(crewTenant, () =>
-                    pipeline.resume({
-                      tenantId: crewTenant,
-                      runId: parkedCrew.runId,
-                      ...(failure === undefined
-                        ? { output: outcome.replyText }
-                        : { error: failure }),
-                      drive: false,
-                    }),
-                  );
-                  if (resumed.status === "running")
-                    driveOn(crewTenant, parkedCrew.runId);
-                });
+              await tell("crew", () =>
+                answerCrew(
+                  approvalId,
+                  failure === undefined
+                    ? { output: outcome.replyText }
+                    : { error: failure },
+                ),
+              );
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.
               await tell("routine", async () => {
                 await database
@@ -615,23 +628,7 @@ export function createApprovalResumeTick(deps: {
                 approvalId,
                 GROUP_WAITING_ENDED,
               );
-              const crew = await pipeline?.runHoldingApproval({ approvalId });
-              const crewTenant = crew
-                ? ownedBy(
-                    crew,
-                    input.ownerUserId,
-                    "parked-crew-owner-mismatch",
-                    approvalId,
-                  )
-                : undefined;
-              if (pipeline && crew && crewTenant)
-                await runAsTenant(crewTenant, () =>
-                  pipeline.resume({
-                    tenantId: crewTenant,
-                    runId: crew.runId,
-                    error: WAITING_ACCESS_REVOKED,
-                  }),
-                );
+              await answerCrew(approvalId, { error: WAITING_ACCESS_REVOKED });
               const firing = firingOfInitiator(initiator);
               if (firing)
                 await deps.automations?.settleWaitingFiring(

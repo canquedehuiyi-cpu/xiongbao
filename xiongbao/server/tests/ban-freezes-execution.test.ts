@@ -394,7 +394,12 @@ test("what waited on an action the ban stopped is closed with the reason, not le
     ["group", id, GROUP_WAITING_ENDED],
     [
       "crew",
-      { tenantId: tenant, runId: "crew-run", error: WAITING_ACCESS_REVOKED },
+      {
+        tenantId: tenant,
+        runId: "crew-run",
+        error: WAITING_ACCESS_REVOKED,
+        drive: false,
+      },
     ],
     ["firing", FIRING, WAITING_ACCESS_REVOKED],
   ]);
