@@ -1703,6 +1703,26 @@ jobs:
         name: The installed app starts the installed runner, and no xiongbao-runner outlives it
         shell: pwsh
         run: ./scripts/ci/device-clean-windows.ps1 -Phase app
+      # The app's own banner, stop key and mouse check, which desktop-probe plays itself. No packages to
+      # install: the scripts import nothing from outside the repository.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - id: desktop
+        name: The installed app passes the local desktop acceptance (stand-in server, test window)
+        shell: pwsh
+        run: ./scripts/desktop-acceptance/installed-app.ps1 -InstallDir $env:INSTALL_DIR -Out "$env:GITHUB_WORKSPACE/device-clean-windows/desktop-acceptance"
+      # With many windows open agent-desktop has no time to confirm a focus, as on a slow computer: the
+      # code of this checkout on its own, then the installed app through item 1 of the acceptance.
+      - id: focus
+        name: Bringing a window to the front holds when agent-desktop runs out of time
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE/device-clean-windows"
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          bun scripts/desktop-acceptance/focus-check.ts --reproduce --engine (Join-Path $env:INSTALL_DIR 'agent-desktop.exe') --out "$out/focus-check"
+          if ($LASTEXITCODE -ne 0) { throw "the focus check exited $LASTEXITCODE" }
+          ./scripts/desktop-acceptance/installed-app.ps1 -InstallDir $env:INSTALL_DIR -Out "$out/desktop-acceptance-busy" -Items 1 -Crowd 400
       - id: uninstall
         name: Silent uninstall (/S) removes the app and the runner
         shell: pwsh

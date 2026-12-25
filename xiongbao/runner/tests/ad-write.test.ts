@@ -992,6 +992,216 @@ describe("desktop writes: key and focus", () => {
   });
 });
 
+/*
+ * agent-desktop 1.2.0 gives itself 0.75 s to see the window in front twice, looking at every window each
+ * time. On a slow computer, or with many windows, it cannot, and says ACTION_FAILED with an unknown
+ * delivery although the window is in front (FACTS (d)). Only then the device looks for itself.
+ */
+describe("desktop writes: a focus agent-desktop had no time to confirm", () => {
+  type Listed = Record<string, unknown>;
+  const NOT_SETTLED = sample("errors", "FOCUS_NOT_SETTLED");
+  const WINDOWS: Listed[] = sample("windows", "list-windows").data;
+  /** The second sample window as it was listed, behind the first. */
+  const BEHIND = WINDOWS[1] as Listed;
+  const FRONT = { ...BEHIND, is_focused: true };
+  const listing = (...windows: Listed[]) => ({
+    envelope: {
+      version: "2.6",
+      ok: true,
+      command: "list-windows",
+      data: windows,
+    },
+  });
+  const first = { ...WINDOWS[0], is_focused: false };
+
+  /**
+   * A writer whose `focus-window` answers `answer`, and whose listings after that answer `then` in
+   * turn (the last one from there on). `hook` runs as each of those listings is asked for.
+   */
+  async function focusing(
+    then: Command[],
+    answer: Command = { error: "FOCUS_NOT_SETTLED" },
+    hook: (t: Setup, nth: number) => void = () => {},
+  ) {
+    let after = -1;
+    const t: Setup = setup(
+      "windows",
+      { "focus-window": answer },
+      {
+        wrapCli: (cli) => ({
+          ...cli,
+          run: async (args, o) => {
+            if (args[0] === "list-windows" && after >= 0) {
+              t.set("list-windows", then[Math.min(after, then.length - 1)]!);
+              after += 1;
+              hook(t, after);
+            }
+            try {
+              return await cli.run(args, o);
+            } finally {
+              if (args[0] === "focus-window") after = 0;
+            }
+          },
+        }),
+      },
+    );
+    await t.start();
+    const { windows } = await read(t);
+    const windowId = windows[1]?.windowId as string;
+    const looks = () => Math.max(after, 0);
+    return { t, windowId, looks };
+  }
+  const FOCUS = ["focus-window", "--window-id", "w-524752"];
+  const front = listing(FRONT, first);
+
+  test("the very window seen in front twice: done, and focused only once", async () => {
+    const { t, windowId, looks } = await focusing([front]);
+    expect(await t.write("desktop.focus", { windowId })).toEqual({
+      ok: true,
+      output: {
+        physical: false,
+        durationMs: expect.any(Number),
+        delivery: "verified",
+        window: {
+          windowId,
+          title: "Administrator: Windows PowerShell",
+          process: "WindowsTerminal.exe",
+        },
+        note: NOTE,
+      },
+    });
+    expect(t.writes()).toEqual([FOCUS]);
+    expect(looks()).toBe(2);
+    expect(t.trace).toEqual([]);
+  });
+
+  test.each<[string, Listed[]]>([
+    ["another window is in front", [BEHIND, { ...first, is_focused: true }]],
+    ["nothing is in front", [BEHIND, first]],
+    ["it is minimized", [{ ...FRONT, minimized: true }]],
+    ["its title is another", [{ ...FRONT, title: "Something else" }]],
+    ["its title could not be read", [{ ...FRONT, title: null }]],
+    ["another process owns that id", [{ ...FRONT, pid: 1 }]],
+    [
+      "the process id was used again",
+      [{ ...FRONT, process_instance: "windows-proc-v1:1:1" }],
+    ],
+    ["another program", [{ ...FRONT, app_name: "other.exe" }]],
+    ["another window of that program", [{ ...FRONT, id: "w-1" }]],
+    ["it is gone", [first]],
+  ])("still uncertain when %s, at either look", async (_what, windows) => {
+    const wrong = listing(...windows);
+    for (const then of [[wrong], [front, wrong]]) {
+      const { t, windowId, looks } = await focusing(then);
+      expect(await t.write("desktop.focus", { windowId })).toEqual(unknown);
+      expect(t.writes()).toEqual([FOCUS]);
+      expect(looks()).toBe(then.length);
+    }
+  });
+
+  test("still uncertain when the listing fails", async () => {
+    for (const then of [
+      [{ error: "PERM_DENIED" }],
+      [front, { raw: "not json", exitCode: 1 }],
+    ]) {
+      const { t, windowId } = await focusing(then);
+      expect(await t.write("desktop.focus", { windowId })).toEqual(unknown);
+      expect(t.writes()).toEqual([FOCUS]);
+    }
+  });
+
+  test("no other failure is looked into, whatever is in front", async () => {
+    const other = (change: Record<string, unknown>) => ({
+      envelope: {
+        ...NOT_SETTLED,
+        error: { ...NOT_SETTLED.error, ...change },
+      },
+      exitCode: 1,
+    });
+    for (const answer of [
+      other({ message: "Window focus was refused" }),
+      other({ code: "INTERNAL" }),
+      other({ disposition: { delivery: "delivered_unverified" } }),
+      other({ disposition: undefined }),
+      { raw: "not json", exitCode: 1 },
+    ]) {
+      const { t, windowId, looks } = await focusing([front], answer);
+      expect(await t.write("desktop.focus", { windowId })).toEqual(unknown);
+      expect(t.writes()).toEqual([FOCUS]);
+      expect(looks()).toBe(0);
+    }
+  });
+
+  test.each<[string, (t: Setup) => void, "stopped" | "expired" | "none"]>([
+    [
+      "the stop key",
+      (t) =>
+        t.queue.push(JSON.stringify({ control: "stop", reason: "hotkey" })),
+      "stopped",
+    ],
+    [
+      "time running out",
+      (t) => t.advance(DESKTOP_LIMITS.sessionMaxMs),
+      "expired",
+    ],
+    ["the connection going", (t) => t.sessions.linkLost(), "none"],
+    ["the server ending it", (t) => t.sessions.end(TOKEN), "none"],
+  ])("%s while it looks: never done", async (_what, end, state) => {
+    for (const at of [1, 2]) {
+      const { t, windowId, looks } = await focusing(
+        [front],
+        undefined,
+        (s, n) => {
+          if (n === at) end(s);
+        },
+      );
+      expect(await t.write("desktop.focus", { windowId })).toEqual(unknown);
+      expect(t.writes()).toEqual([FOCUS]);
+      expect(looks()).toBe(at);
+      expect(t.sessions.check(TOKEN, BOT, ACTOR)).toBe(state);
+    }
+  });
+
+  test("through --headed it is looked into the same way", async () => {
+    const { t, windowId } = await focusing([front], { error: "POLICY_DENIED" });
+    t.set("--headed focus-window", { error: "FOCUS_NOT_SETTLED" });
+    // `focus-window` is the first argument only of the headless one: the headed one answers last.
+    const done = output(await t.write("desktop.focus", { windowId }));
+    expect(done).toMatchObject({ physical: true, delivery: "verified" });
+    expect(t.writes()).toEqual([FOCUS, ["--headed", ...FOCUS]]);
+  });
+
+  test("an approved key goes to the window the card named, only once it is seen in front", async () => {
+    const key = (windowId: string) => ({
+      windowId,
+      keys: "enter",
+      approved: true,
+      approvedTitle: "Administrator: Windows PowerShell",
+    });
+    const PRESS = ["press", "return", "--window-id", "w-524752"];
+    const yes = await focusing([front]);
+    output(await yes.t.write("desktop.key", key(yes.windowId)));
+    expect(yes.t.writes()).toEqual([FOCUS, PRESS]);
+    // Twice to be sure of the focus, and once more by the check every write has.
+    expect(yes.looks()).toBe(3);
+
+    const no = await focusing([front, listing(BEHIND, first)]);
+    expect(await no.t.write("desktop.key", key(no.windowId))).toEqual(
+      fail(desktopMessage("failed", "错误码 ACTION_FAILED")),
+    );
+    expect(no.t.writes()).toEqual([FOCUS]);
+
+    const stopped = await focusing([front], undefined, (t, n) => {
+      if (n === 1)
+        t.queue.push(JSON.stringify({ control: "stop", reason: "mouse" }));
+    });
+    expect(await stopped.t.write("desktop.key", key(stopped.windowId))).toEqual(
+      fail(desktopMessage("stopped")),
+    );
+    expect(stopped.t.writes()).toEqual([FOCUS]);
+  });
+});
+
 describe("desktop writes: stops, success and the queue", () => {
   test("a stop during the action aborts it and the outcome is unknown", async () => {
     const t = setup("windows", { click: { delayMs: 3_000 } });
