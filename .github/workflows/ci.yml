@@ -1351,33 +1351,9 @@ jobs:
       # The bundle ships THIRD-PARTY-NOTICES.md (tauri.bundle.conf.json); it is generated, never committed.
       - name: Write the third-party notices the bundle ships
         run: bun scripts/brand/third-party-notices.ts
-      # The bundler downloads NSIS and nsis_tauri_utils.dll itself, once per attempt, and GitHub's release
-      # downloads answered 504 for minutes at a time, outlasting the retry below. Seed the exact cache it
-      # checks first (%LOCALAPPDATA%\tauri\NSIS, the files and SHA-1s pinned by tauri-bundler 2.11.4)
-      # with curl retrying for up to ten minutes per file. If the layout ever stops matching, the
-      # bundler only logs "missing some files" and downloads them as before.
+      # So that a 504 from GitHub's release downloads does not fail the build; device-release.yml runs it too.
       - name: Seed Tauri's NSIS toolset (curl with retries, SHA-1 verified)
-        run: |
-          $tools = Join-Path $env:LOCALAPPDATA 'tauri'
-          $nsis = Join-Path $tools 'NSIS'
-          $dll = Join-Path $nsis 'Plugins\x86-unicode\additional\nsis_tauri_utils.dll'
-          function Fetch($url, $out, $sha1) {
-            curl.exe -fsSL --retry 40 --retry-all-errors --retry-delay 15 --retry-max-time 600 -o $out $url
-            if ($LASTEXITCODE -ne 0) { throw "download failed: $url" }
-            $got = (Get-FileHash -Algorithm SHA1 $out).Hash
-            if ($got -ne $sha1) { throw "SHA-1 mismatch for $url ($got)" }
-          }
-          if (-not (Test-Path (Join-Path $nsis 'Bin\makensis.exe'))) {
-            New-Item -ItemType Directory -Force $tools | Out-Null
-            $zip = Join-Path $tools 'nsis-3.11.zip'
-            Fetch 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip' $zip 'EF7FF767E5CBD9EDD22ADD3A32C9B8F4500BB10D'
-            if (Test-Path $nsis) { Remove-Item -Recurse -Force $nsis }
-            Expand-Archive -Force $zip $tools
-            Rename-Item (Join-Path $tools 'nsis-3.11') 'NSIS'
-            Remove-Item $zip
-          }
-          New-Item -ItemType Directory -Force (Split-Path $dll) | Out-Null
-          Fetch 'https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll' $dll '75197FEE3C6A814FE035788D1C34EAD39349B860'
+        run: ./desktop-device/scripts/seed-nsis.ps1
       - name: Bundle the unsigned NSIS installer
         working-directory: xiongbao/desktop-device
         # The bundler downloads NSIS from GitHub releases, which answered 504 intermittently and failed
@@ -1449,6 +1425,27 @@ jobs:
             if (-not $refused) { throw "The verifier accepted a signed build it should refuse ($($case.message))." }
           }
           Write-Host 'Rehearsal: signed build verified; wrong publisher, unsigned label and wrong version refused.'
+      # uninstall.exe is signed by a command of its own, whose failure NSIS ignores, and it exists only
+      # once installed: the release's install phase checks it, here on the rehearsal's signed installer.
+      - name: Signing rehearsal - install it, and all four installed files are signed
+        env:
+          PUBLISHER: ${{ steps.rehearsal-cert.outputs.publisher }}
+          DIST: ${{ runner.temp }}/device-rehearsal-dist
+          EVIDENCE: ${{ runner.temp }}/device-rehearsal-evidence/installed.txt
+        run: |
+          $env:VERSION = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Path $env:DIST -Force | Out-Null
+          Copy-Item desktop-device/src-tauri/target/release/bundle/nsis/*-setup.exe (Join-Path $env:DIST "xiongbao-device_$($env:VERSION)_x64-setup.exe")
+          ./scripts/ci/device-clean-windows.ps1 -Phase install -ExpectedSigned true -ExpectedPublisher $env:PUBLISHER
+          Get-Content -LiteralPath $env:EVIDENCE -Encoding utf8
+          $refused = $false
+          try {
+            ./scripts/ci/device-clean-windows.ps1 -Phase install -ExpectedSigned true -ExpectedPublisher "$env:PUBLISHER (someone else)"
+          } catch {
+            if ($_.Exception.Message -notlike '*is signed by*') { throw }
+            $refused = $true
+          }
+          if (-not $refused) { throw 'The install phase accepted the wrong publisher.' }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -1692,9 +1689,9 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/device-clean-windows.ps1 -Phase signature -ExpectedSigned false
       - id: install
-        name: Silent install (NSIS /S) and the installed files
+        name: Silent install (NSIS /S), the installed files and their signatures (none, a CI build)
         shell: pwsh
-        run: ./scripts/ci/device-clean-windows.ps1 -Phase install
+        run: ./scripts/ci/device-clean-windows.ps1 -Phase install -ExpectedSigned false
       - id: selfcheck
         name: The installed runner's own checks (no network)
         shell: pwsh
@@ -1744,6 +1741,67 @@ jobs:
   # upstream commit pinned in desktop-device/agent-desktop.lock.json and must match the committed
   # THIRD-PARTY.md byte for byte; cargo-about itself fails on any licence outside about.toml's
   # accepted list (no copyleft). Regenerate locally with the same command when the lock changes.
+  # The CI installer over the last published version, back, and over it again, with the pairing kept each
+  # time: what every computer that already has the app goes through.
+  device-upgrade-windows:
+    name: device upgrade and way back (windows-latest)
+    needs: device-bundle-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: xiongbao
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: xiongbao-device-unsigned-nsis
+          path: ${{ runner.temp }}/newer
+      # Older than this checkout's version, since two installers of one version cannot be told apart.
+      - id: older
+        name: The last published installer of an older version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [version](Get-Content -LiteralPath package.json -Raw -Encoding utf8 | ConvertFrom-Json).version
+          $tags = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.draft|not)|.tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'The releases could not be listed.' }
+          $tag = $tags | Where-Object { $_ -match '^device-v(\d+\.\d+\.\d+)(-rc\.\d+)?$' -and [version]$Matches[1] -lt $version } |
+            Sort-Object { $null = $_ -match '^device-v(\d+\.\d+\.\d+)'; [version]$Matches[1] } | Select-Object -Last 1
+          if (-not $tag) { throw "No published device release is older than $version." }
+          $dir = "$env:RUNNER_TEMP/older"
+          gh release download $tag -R $env:GITHUB_REPOSITORY --pattern '*_x64-setup.exe' --pattern SHA256SUMS --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "$tag could not be downloaded." }
+          $setup = Get-ChildItem -LiteralPath $dir -Filter '*_x64-setup.exe'
+          $line = "$((Get-FileHash -LiteralPath $setup.FullName).Hash.ToLowerInvariant())  $($setup.Name)"
+          if ((Get-Content -LiteralPath "$dir/SHA256SUMS") -cnotcontains $line) { throw "$tag's SHA256SUMS does not hold: $line" }
+          # Left running for a minute and a half, a published version updates itself: not here.
+          Add-Content -LiteralPath "$env:SystemRoot/System32/drivers/etc/hosts" -Value "`n127.0.0.1 api.github.com"
+          "Upgrading from $tag"
+          "setup=$($setup.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - id: upgrade
+        name: Upgrade, way back, upgrade again
+        env:
+          OLDER: ${{ steps.older.outputs.setup }}
+        run: |
+          $newer = (Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/newer" -Filter '*-setup.exe').FullName
+          ./scripts/ci/device-upgrade-windows.ps1 -Older $env:OLDER -Newer $newer -HeldFile -Evidence "$env:GITHUB_WORKSPACE/device-upgrade/device-upgrade.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: device-upgrade-windows
+          path: ${{ github.workspace }}/device-upgrade/
+          if-no-files-found: warn
+
   agent-desktop-licenses:
     name: agent-desktop licence notices
     runs-on: ubuntu-latest

@@ -7,8 +7,8 @@
 #   azure-key-vault or trusted-signing (and that mode's variables); verify-windows-signatures.ps1
 #   then has to pass on the installer, the app and the runner it installs.
 # - Without it every installer is built and checked as unsigned, and the release can only be a
-#   prerelease titled 「未签名内测版」 whose notes say what is unsigned. A full (non-pre) release is
-#   published only when every installer that can be signed was signed and verified.
+#   prerelease titled 「未签名内测版」 whose notes say what is unsigned, from an -rc tag. A tag without
+#   -rc is published only when every installer that can be signed was signed and verified.
 # - DEVICE_RELEASE_REQUIRE_SIGNED=true (repository variable) turns "publish unsigned as a
 #   prerelease" into "fail": the switch for D4 = "first release must be signed".
 # - macOS (Apple Silicon dmg) is built only when the repository variable DEVICE_RELEASE_MACOS is
@@ -133,6 +133,23 @@ jobs:
             echo "channel=$channel"
           } >> "$GITHUB_OUTPUT"
           echo "Device release $REF_NAME: version $base, rc=$rc"
+      # The app only knows itself as X.Y.Z and takes nothing but a higher one (update.rs), so devices
+      # on X.Y.Z-rc.N would never get X.Y.Z: they would say 已是最新 and stay on the (unsigned) candidate.
+      - id: same-version
+        name: Not a version that installed candidates already have
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          RC: ${{ steps.tag.outputs.rc }}
+        run: |
+          set -euo pipefail
+          others="$(git tag --list "device-v$VERSION" "device-v$VERSION-rc.*" | grep -vxF "$TAG" | sort -V | paste -sd ' ' - || true)"
+          if [ -z "$others" ]; then exit 0; fi
+          if [ "$RC" != true ]; then
+            echo "::error::$others already carry version $VERSION: a device on one of them would never update to $TAG. Raise version in package.json, merge, and tag that version instead."
+            exit 1
+          fi
+          echo "::warning::$others already carry version $VERSION: a device on one of them does not update to $TAG by itself."
 
   # The same CI that gates main, on the tagged tree, as release.yml runs it. Nothing is built unless
   # it passes. (CI's own unsigned device bundles run there too; the release builds its own below.)
@@ -187,7 +204,9 @@ jobs:
       - id: updater
         name: Updater config overlay (public key and channel)
         env:
-          PUBKEY: ${{ vars.DEVICE_UPDATER_PUBKEY }}
+          # DEVICE_UPDATER_NEXT_PUBKEY only while the key is being changed (docs/releasing.md): this
+          # build trusts the next key, and publish still signs it with the one installed apps trust.
+          PUBKEY: ${{ vars.DEVICE_UPDATER_NEXT_PUBKEY || vars.DEVICE_UPDATER_PUBKEY }}
           CHANNEL: ${{ needs.tag-check.outputs.channel }}
           REPOSITORY: ${{ github.repository }}
           OUT: ${{ runner.temp }}/updater.conf.json
@@ -289,6 +308,8 @@ jobs:
           persist-credentials: false
       - id: mode
         name: Windows signing mode (from the device-release Environment)
+        env:
+          RC: ${{ needs.tag-check.outputs.rc }}
         run: |
           set -euo pipefail
           require() {
@@ -302,6 +323,11 @@ jobs:
           case "${DEVICE_WINDOWS_SIGNING:-}" in
             "" | none)
               mode=none
+              # Here as well as in assemble, so that it does not take a whole build to find out.
+              if [ "${RC:-}" = false ]; then
+                echo "::error::No Windows signing configured, and a tag without -rc.N builds the stable channel, which only ever takes signed releases. Tag an -rc.N, or set up signing (docs/releasing.md)."
+                exit 1
+              fi
               echo "::warning::No Windows signing configured: the installer is built unsigned and the release can only be a prerelease (未签名内测版)."
               ;;
             azure-key-vault)
@@ -355,6 +381,10 @@ jobs:
           $dlib = Join-Path $directory 'bin/x64/Azure.CodeSigning.Dlib.dll'
           if (-not (Test-Path -LiteralPath $dlib -PathType Leaf)) { throw 'Azure.CodeSigning.Dlib.dll is missing from the package.' }
           "DEVICE_TRUSTED_SIGNING_DLIB=$dlib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # GitHub's login token lives five minutes and the first signature comes after the Rust build:
+          # ask for the signing token now, while the login is fresh, so that it is cached by then.
+          az account get-access-token --resource https://codesigning.azure.net --output none --only-show-errors
+          if ($LASTEXITCODE -ne 0) { throw 'Could not get an Artifact Signing token for this login.' }
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
@@ -378,7 +408,9 @@ jobs:
       - id: updater
         name: Updater config overlay (public key and channel)
         env:
-          PUBKEY: ${{ vars.DEVICE_UPDATER_PUBKEY }}
+          # DEVICE_UPDATER_NEXT_PUBKEY only while the key is being changed (docs/releasing.md): this
+          # build trusts the next key, and publish still signs it with the one installed apps trust.
+          PUBKEY: ${{ vars.DEVICE_UPDATER_NEXT_PUBKEY || vars.DEVICE_UPDATER_PUBKEY }}
           CHANNEL: ${{ needs.tag-check.outputs.channel }}
           REPOSITORY: ${{ github.repository }}
           OUT: ${{ runner.temp }}/updater.conf.json
@@ -408,6 +440,9 @@ jobs:
             echo "config=$OUT"
           } >> "$GITHUB_OUTPUT"
           echo "Updater on, channel $CHANNEL"
+      - name: Seed Tauri's NSIS toolset (curl with retries, SHA-1 verified)
+        shell: pwsh
+        run: ./desktop-device/scripts/seed-nsis.ps1
       # Signed: Tauri runs sign-windows.ps1 on the app, the runner sidecar and the installer.
       - name: Bundle the NSIS installer
         working-directory: xiongbao/desktop-device
@@ -731,6 +766,12 @@ jobs:
               echo "::error::DEVICE_RELEASE_REQUIRE_SIGNED=true, but these installers are unsigned: ${unsigned[*]}. Nothing is published."
               exit 1
             fi
+            # A build without -rc is on the stable channel (tag-check), which skips prereleases, and an
+            # unsigned release is one: beta devices would install it by themselves and get nothing after it.
+            if [ "$RC" != true ]; then
+              echo "::error::${unsigned[*]} unsigned, and a tag without -rc.N builds the stable channel, which only ever takes signed releases. Nothing is published: tag an -rc.N instead."
+              exit 1
+            fi
             signed=false
             prerelease=true
             title="熊宝数字员工 设备端 ${VERSION}（未签名内测版）"
@@ -819,6 +860,10 @@ jobs:
               if [ "$MACOS_SIGNED" = false ]; then
                 echo "> macOS 会提示无法验证开发者：在 Finder 里按住 Control 点按应用并选「打开」，或到「系统设置 → 隐私与安全性」点「仍要打开」。"
               fi
+              echo
+            fi
+            if [ "$WINDOWS_SIGNED" = true ]; then
+              echo "> Windows 安装包已签名。新的签名证书要用一段时间才有下载信誉，这期间 SmartScreen 仍可能提示「Windows 已保护你的电脑」：点「更多信息」，确认发布者是「${WINDOWS_PUBLISHER}」，再点「仍要运行」；发布者不是它就不要运行。"
               echo
             fi
             echo "| 文件 | 平台 | 签名 |"
@@ -1009,9 +1054,12 @@ jobs:
           WINDOWS_PUBLISHER: ${{ needs.windows.outputs.publisher }}
         run: ./scripts/ci/device-clean-windows.ps1 -Phase signature -ExpectedSigned $env:WINDOWS_SIGNED -ExpectedPublisher $env:WINDOWS_PUBLISHER
       - id: install
-        name: Silent install (NSIS /S) and the installed files
+        name: Silent install (NSIS /S), the installed files and their signatures
         shell: pwsh
-        run: ./scripts/ci/device-clean-windows.ps1 -Phase install
+        env:
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+          WINDOWS_PUBLISHER: ${{ needs.windows.outputs.publisher }}
+        run: ./scripts/ci/device-clean-windows.ps1 -Phase install -ExpectedSigned $env:WINDOWS_SIGNED -ExpectedPublisher $env:WINDOWS_PUBLISHER
       - id: selfcheck
         name: The installed runner's own checks (no network)
         shell: pwsh
@@ -1174,6 +1222,11 @@ jobs:
               echo "::error::$file was signed with key $got, but DEVICE_UPDATER_PUBKEY is key $want: the app would refuse the update."
               exit 1
             fi
+            # The app takes the version from the signed file name (update.rs, signed_file).
+            if ! base64 -d < "release/updater/$file.sig" | grep -Eq "^trusted comment: (.*[[:space:]])?file:$file([[:space:]]|$)"; then
+              echo "::error::the signature of $file does not name it in its trusted comment: the app would refuse the update."
+              exit 1
+            fi
           done
           jq -n --arg version "$VERSION" --arg notes "熊宝数字员工 设备端 $VERSION（$TAG）" \
             --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -1198,7 +1251,8 @@ jobs:
           set -euo pipefail
           case "$PRERELEASE/$SIGNED" in
             true/true | true/false) flags=(--prerelease) ;;
-            false/true) flags=() ;;
+            # GitHub's Latest is the server's release: it is where container-images.json is looked for.
+            false/true) flags=(--latest=false) ;;
             false/false) echo "::error::refusing to publish unsigned installers as a full release"; exit 1 ;;
             *) echo "::error::prerelease='$PRERELEASE' signed='$SIGNED'"; exit 1 ;;
           esac

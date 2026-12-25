@@ -11,7 +11,9 @@
 #               the evidence file with the machine's details;
 #   signature   Get-AuthenticodeSignature: Valid from exactly -ExpectedPublisher when -ExpectedSigned
 #               is true, NotSigned when it is false;
-#   install     silent install (NSIS /S), the uninstall entry, the installed files and their version;
+#   install     silent install (NSIS /S), the uninstall entry, the installed files and their version,
+#               and their Authenticode state as for the installer: uninstall.exe is signed by a command
+#               of its own whose failure NSIS ignores, and it exists only once installed;
 #               the install directory goes to $env:GITHUB_ENV as INSTALL_DIR for the later phases;
 #   selfcheck   the installed runner's own one-shot commands, with no network;
 #   app         the installed app starts the installed runner, and no xiongbao-runner outlives it;
@@ -19,7 +21,7 @@
 #   result      no FAIL line in the evidence, then `RESULT: PASS` as its last line.
 #
 #   device-clean-windows.ps1 -Phase sums [-Dist DIR] [-Version X.Y.Z] [-Evidence FILE] [-Tag T] [-Commit SHA]
-#   device-clean-windows.ps1 -Phase signature -ExpectedSigned true|false [-ExpectedPublisher CN]
+#   device-clean-windows.ps1 -Phase signature|install -ExpectedSigned true|false [-ExpectedPublisher CN]
 #
 # -Dist, -Version, -Evidence, -Product and -InstallDir default to $env:DIST, $env:VERSION,
 # $env:EVIDENCE, $env:PRODUCT (else 熊宝数字员工 设备端) and $env:INSTALL_DIR.
@@ -88,21 +90,32 @@ function Invoke-Sums {
     )
 }
 
-function Invoke-Signature {
-    $signature = Get-AuthenticodeSignature -LiteralPath (Get-InstallerPath)
+# The file's Authenticode state, which has to be what the release says of itself: Valid from exactly
+# -ExpectedPublisher, with a timestamp (else the signature dies with the certificate), or NotSigned.
+function Assert-Signature([string]$Path, [string]$Name) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
     $status = [string]$signature.Status
     if ($ExpectedSigned -eq 'true') {
-        if ($status -ne 'Valid') { throw "The release is signed, but the installer's Authenticode status is $status." }
+        if ($status -ne 'Valid') { throw "The release is signed, but $Name has the Authenticode status $status." }
         $publisher = $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-        if ($publisher -cne $ExpectedPublisher) { throw "Signed by '$publisher', expected '$ExpectedPublisher'." }
-        $line = "签名：Valid，发布者 $publisher，证书指纹 $($signature.SignerCertificate.Thumbprint)"
+        if ($publisher -cne $ExpectedPublisher) { throw "$Name is signed by '$publisher', expected '$ExpectedPublisher'." }
+        if ($null -eq $signature.TimeStamperCertificate) { throw "The signature of $Name has no timestamp." }
     } elseif ($ExpectedSigned -eq 'false') {
-        if ($status -ne 'NotSigned') { throw "The release is labelled unsigned, but the installer's Authenticode status is $status." }
-        $line = '签名：NotSigned（未签名内测版，SmartScreen 会提示）'
+        if ($status -ne 'NotSigned') { throw "The release is labelled unsigned, but $Name has the Authenticode status $status." }
     } else {
         throw "ExpectedSigned is '$ExpectedSigned', expected true or false."
     }
-    Add-Evidence @($line, "PASS Get-AuthenticodeSignature：$status")
+    $signature
+}
+
+function Invoke-Signature {
+    $signature = Assert-Signature (Get-InstallerPath) 'the installer'
+    $line = if ($ExpectedSigned -eq 'true') {
+        "签名：Valid，发布者 $ExpectedPublisher，证书指纹 $($signature.SignerCertificate.Thumbprint)"
+    } else {
+        '签名：NotSigned（未签名内测版，SmartScreen 会提示）'
+    }
+    Add-Evidence @($line, "PASS Get-AuthenticodeSignature：$($signature.Status)")
 }
 
 function Invoke-Install {
@@ -122,9 +135,16 @@ function Invoke-Install {
     $uninstaller = Join-Path $directory 'uninstall.exe'
     $app = Join-Path $directory 'xiongbao-device.exe'
     $sidecar = Join-Path $directory 'xiongbao-runner.exe'
-    foreach ($file in @($app, $sidecar, $uninstaller)) {
+    $agentDesktop = Join-Path $directory 'agent-desktop.exe'
+    $installed = @($app, $sidecar, $agentDesktop, $uninstaller)
+    foreach ($file in $installed) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "$file is missing after the install." }
     }
+    $files = @($installed | ForEach-Object {
+            $name = Split-Path -Leaf $_
+            $signature = Assert-Signature $_ $name
+            "已安装 $name，SHA256 $((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant())，签名 $($signature.Status)"
+        })
     $info = (Get-Item -LiteralPath $app).VersionInfo
     if ($info.ProductName -cne $Product -or $info.ProductVersion -cne $Version) {
         throw "The installed app says $($info.ProductName) $($info.ProductVersion)."
@@ -132,12 +152,12 @@ function Invoke-Install {
     $scope = if ($entry.PSPath -like '*HKEY_CURRENT_USER*') { '当前用户（HKCU）' } else { '本机所有用户（HKLM）' }
     $default = Join-Path $env:LOCALAPPDATA $Product
     if ($env:GITHUB_ENV) { "INSTALL_DIR=$directory" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
-    Add-Evidence @(
-        "安装方式：$scope，安装目录 $directory$(if ($directory -eq $default) { '（Tauri 默认的 %LOCALAPPDATA%\<产品名>）' })"
-        "已安装 xiongbao-device.exe，SHA256 $((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant())，签名 $([string](Get-AuthenticodeSignature -LiteralPath $app).Status)"
-        "已安装 xiongbao-runner.exe，SHA256 $((Get-FileHash -LiteralPath $sidecar -Algorithm SHA256).Hash.ToLowerInvariant())，签名 $([string](Get-AuthenticodeSignature -LiteralPath $sidecar).Status)"
-        "PASS 静默安装（/S，退出码 0）：xiongbao-device.exe、xiongbao-runner.exe、uninstall.exe 都在安装目录，卸载项版本 $($entry.DisplayVersion)"
-    )
+    Add-Evidence (@(
+            "安装方式：$scope，安装目录 $directory$(if ($directory -eq $default) { '（Tauri 默认的 %LOCALAPPDATA%\<产品名>）' })"
+        ) + $files + @(
+            "PASS 静默安装（/S，退出码 0）：xiongbao-device.exe、xiongbao-runner.exe、agent-desktop.exe、uninstall.exe 都在安装目录，卸载项版本 $($entry.DisplayVersion)"
+            "PASS 装好的这四个文件的签名状态与安装包一致：$(if ($ExpectedSigned -eq 'true') { "都是 $ExpectedPublisher 签的，带时间戳" } else { '都未签名' })"
+        ))
 }
 
 function Invoke-Selfcheck {
