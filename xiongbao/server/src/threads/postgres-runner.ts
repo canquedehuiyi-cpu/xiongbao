@@ -64,7 +64,11 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "../tenant/context";
-import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
+import {
+  currentSignIn,
+  type SignedInWith,
+  signInGone,
+} from "../tenant/sign-in-frame";
 import { runErrorCode } from "../wire-codes";
 import { accountCut } from "../xiongbao-account/sign-in";
 import { isModelFree } from "./model-free";
@@ -820,17 +824,21 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const forCard = targetedCard();
     // Read in the same breath and for the same reason: unset for every turn a person sends.
     const lane = runnerLane.getStore();
-    const signIn = currentSignIn(tenant).catch(() => "unknown" as const);
     /*
      * A person whose 熊宝 sign-in alone is cut keeps what they do through their own sign-in. Any other turn
      * accepted while it was good (false here) ends with it, whether it has started or not. One that arrives
      * after the cut from elsewhere (a chat app) is not the cut's to stop. Undefined is no such link.
+     *
+     * Asked before the sign-in is read: the cut takes the sessions and marks the queued work in one
+     * commit, so a turn that finds it cut here also finds what the cut made of its sign-in.
      */
-    const accountWasGood = signIn.then((via) =>
-      via === "own"
-        ? undefined
-        : accountCut(this.database, tenant).catch(() => false),
-    );
+    const cutOnArrival = accountCut(this.database, tenant).catch(() => false);
+    const signIn = cutOnArrival
+      .then(() => currentSignIn(tenant))
+      .catch(() => "unknown" as const);
+    const signInLost = cutOnArrival
+      .then((cut) => cut === true && signInGone(tenant))
+      .catch(() => true);
     // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
@@ -961,9 +969,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         // Refused before anything is written for it. From here on `stopIfRevoked` (in `stream`) watches.
         if (await isAccessRevoked(this.database, tenant))
           throw new ThreadUnavailableError();
-        const endsWithAccount = (await accountWasGood) === false;
+        const via = await signIn;
+        const endsWithAccount = via !== "own" && (await cutOnArrival) === false;
         if (
-          (endsWithAccount || (await signIn) === "xiongbao") &&
+          (endsWithAccount ||
+            via === "xiongbao" ||
+            (personChat && (await signInLost))) &&
           (await accountCut(this.database, tenant))
         )
           throw new ThreadUnavailableError();

@@ -7,7 +7,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { type Observable, ReplaySubject } from "rxjs";
 import { createDatabase } from "../src/db/client";
 import {
@@ -17,6 +17,7 @@ import {
   threadRuns,
   threads,
   users,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
@@ -27,8 +28,12 @@ import {
   TURN_INTERRUPTED_EVENT,
 } from "../src/recovery/interrupted-runs";
 import { createTaskProjector } from "../src/tasks/projector";
-import { runAsTenant } from "../src/tenant/context";
-import { type SignedInWith, withWorkSignIn } from "../src/tenant/sign-in-frame";
+import { runAsClaimedTenant, runAsTenant } from "../src/tenant/context";
+import {
+  type SignedInWith,
+  withSignInFrame,
+  withWorkSignIn,
+} from "../src/tenant/sign-in-frame";
 import {
   PostgresAgentRunner,
   ThreadUnavailableError,
@@ -39,6 +44,11 @@ import {
   FLUSH_EVERY_MS,
   RunEventWriter,
 } from "../src/threads/run-event-writer";
+import { asPersonChat } from "../src/threads/unattended-card";
+import {
+  configureSignIn,
+  stopQueuedTurns,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -408,6 +418,93 @@ test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱�
   expect([mail.ended, late.ended]).toEqual([false, false]);
   await mail.end();
   await late.end();
+}, 20_000);
+
+test("断开前就排着队的：断开以后轮到了不跑，重试也不跑；一项里还没轮到的员工也不跑；断开以后才排进来的照常", async () => {
+  const who = await linked("linked-queued");
+  const runner = new PostgresAgentRunner(database);
+  configureSignIn({ database });
+  const offer = async () => {
+    const item = { kind: "group.turn", key: randomUUID(), tenantId: who.id };
+    await runAsTenant(who.id, () =>
+      database.insert(workItems).values({ ...item, payload: { text: "看看" } }),
+    );
+    return item;
+  };
+  const turnOf = (item: Awaited<ReturnType<typeof offer>>) => {
+    const threadId = `thread-queued-${randomUUID()}`;
+    const turn = start(runner, who.id, threadId);
+    turn.push(textTurn(threadId, turn.runId, 2));
+    return { item, turn };
+  };
+  try {
+    const [waiting, underWay] = [await offer(), await offer()];
+    await runAsClaimedTenant(underWay, who.id, async () => {
+      const first = turnOf(underWay).turn;
+      await until(async () => first.seen.length > 0);
+      await runAsTenant(who.id, () =>
+        database.transaction(async (tx) => {
+          await tx
+            .update(xiongbaoAccountLinks)
+            .set({ disabled: true })
+            .where(eq(xiongbaoAccountLinks.userId, who.id));
+          await stopQueuedTurns(tx, who.id);
+        }),
+      );
+      await runner.stopTenant(who.id, { keepOwn: true });
+      await until(async () => first.ended);
+      const second = turnOf(underWay).turn;
+      await until(async () => second.refused !== undefined);
+      expect(second.refused).toBeInstanceOf(ThreadUnavailableError);
+      expect(second.seen).toEqual([]);
+    });
+    for (let tries = 0; tries < 2; tries += 1)
+      await runAsClaimedTenant(waiting, who.id, async () => {
+        const { turn } = turnOf(waiting);
+        await until(async () => turn.refused !== undefined);
+        expect(turn.refused).toBeInstanceOf(ThreadUnavailableError);
+        expect(turn.seen).toEqual([]);
+      });
+    await runAsClaimedTenant(await offer(), who.id, async () => {
+      const { turn } = turnOf(waiting);
+      await until(async () => turn.seen.length > 0);
+      await turn.end();
+      expect(turn.refused).toBeUndefined();
+    });
+  } finally {
+    configureSignIn({});
+    await runAsTenant(who.id, () =>
+      database
+        .delete(workItems)
+        .where(
+          and(eq(workItems.kind, "group.turn"), eq(workItems.tenantId, who.id)),
+        ),
+    );
+  }
+}, 20_000);
+
+test("网页上的对话赶在断开那一下，登录已经查不到了：不跑；断开以后用邮箱重新登录的照跑", async () => {
+  const who = await linked("linked-web");
+  const runner = new PostgresAgentRunner(database);
+  await who.cut();
+  const chat = (frame: { userId: string; via: SignedInWith }) =>
+    withSignInFrame(
+      async () => frame,
+      () =>
+        asPersonChat(() => {
+          const threadId = `thread-web-${randomUUID()}`;
+          const turn = start(runner, who.id, threadId);
+          turn.push(textTurn(threadId, turn.runId, 2));
+          return turn;
+        }),
+    );
+  const lost = chat({ userId: "", via: "unknown" });
+  await until(async () => lost.refused !== undefined);
+  expect(lost.refused).toBeInstanceOf(ThreadUnavailableError);
+  expect(lost.seen).toEqual([]);
+  const mail = chat({ userId: who.id, via: "own" });
+  await until(async () => mail.seen.length > 0);
+  await mail.end();
 }, 20_000);
 
 test("断开的那一下没停到的熊宝那一轮，自己也会发现；凭邮箱跑着的留下", async () => {

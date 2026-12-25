@@ -1427,7 +1427,7 @@ async function reviewPaused(person: Person, title: string, id: string) {
     await page.goto(`${SITE}/autonomous`);
     await page.getByRole("link", { name: "查看原因和恢复" }).click();
     const list = page.getByRole("region", { name: "暂停的任务" });
-    await list.getByText("用熊宝账号登录安排的").waitFor();
+    await list.getByText("用熊宝账号登录安排或改过").waitFor();
     same(
       "从「自主工作」的提示点过去，到了设置",
       new URL(page.url()).pathname,

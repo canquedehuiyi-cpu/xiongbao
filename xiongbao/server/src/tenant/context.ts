@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PLATFORM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
-import { withoutSignIn } from "./sign-in-frame";
+import { withQueuedSignIn } from "./sign-in-frame";
 
 /**
  * Which tenant the current operation belongs to.
@@ -121,7 +121,7 @@ export function assertPersonTenant(
  * stamped tenant.
  */
 export async function runAsClaimedTenant<T>(
-  item: { tenantId?: unknown },
+  item: { tenantId?: unknown; kind?: unknown; key?: unknown },
   owner: unknown,
   work: (tenant: string) => Promise<T>,
 ): Promise<{ ran: true; value: T } | { ran: false; reason: string }> {
@@ -137,7 +137,9 @@ export async function runAsClaimedTenant<T>(
   }
   return {
     ran: true,
-    value: await runAsTenant(tenant, () => withoutSignIn(() => work(tenant))),
+    value: await runAsTenant(tenant, () =>
+      withQueuedSignIn(item, tenant, () => work(tenant)),
+    ),
   };
 }
 

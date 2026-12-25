@@ -1,4 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { PageRows } from "@/components/layout/page-shell";
 import { Button } from "@/components/ui/button";
 import {
@@ -8,6 +9,7 @@ import {
   ItemDescription,
   ItemTitle,
 } from "@/components/ui/item";
+import { authProvidersQueryOptions } from "@/lib/auth/queries";
 import { relativeTime } from "@/lib/relative-time";
 import {
   type PausedWork,
@@ -22,8 +24,8 @@ const KINDS: Record<PausedWork["kind"], string> = {
   goal: "长期职责",
 };
 const REASONS: Record<PausedWork["reason"], string> = {
-  xiongbao: "用熊宝账号登录安排的",
-  unknown: "看不出是用哪种方式登录安排的",
+  xiongbao: "用熊宝账号登录安排或改过",
+  unknown: "看不出是用哪种方式登录安排或改的",
 };
 
 function describe({ kind, reason, pausedAt, schedule }: PausedWork): string {
@@ -35,17 +37,32 @@ function describe({ kind, reason, pausedAt, schedule }: PausedWork): string {
   ].join(" · ");
 }
 
+/** 恢复成了，下一次是什么时候。只有触发时间、又没有下一次的自动任务，多半是一次性的已经错过。 */
+function resumed({ kind, title }: PausedWork, nextRunAt: string | null) {
+  if (nextRunAt) return `「${title}」已恢复，下次 ${relativeTime(nextRunAt)}。`;
+  return kind === "automation"
+    ? `「${title}」已恢复，但没有排好的下一次。一次性的如果已经错过，要重新设时间。`
+    : `「${title}」已恢复。`;
+}
+
 /**
  * 熊宝账号停用或注销时替本人暂停的任务：写明为什么停、原来怎么安排的，本人看过以后一件一件恢复。
  * 一件都没有就不画。
  */
 export function PausedWorkList() {
+  const only = useQuery(authProvidersQueryOptions()).data?.xiongbaoAccount
+    ?.only;
   const { data, error } = useQuery(pausedWorkQueryOptions());
   const resume = useMutation(resumePausedWorkMutationOptions(queryClient));
-  const problem = resume.error?.message ?? (data ? null : error?.message);
   const done = resume.isSuccess ? resume.variables : null;
+  const status = useRef<HTMLParagraphElement>(null);
+  // 恢复的那一行会消失，按钮也跟着没了：把焦点交给写着结果的这一句，长的列表也会滚回来。
+  useEffect(() => {
+    if (done) status.current?.focus();
+  }, [done]);
   const items = data?.items ?? [];
-  if (items.length === 0 && !problem && !done) return null;
+  const unread = data ? undefined : error?.message;
+  if (items.length === 0 && !unread && !done) return null;
   return (
     <section aria-label="暂停的任务">
       <PageRows>
@@ -57,18 +74,24 @@ export function PausedWorkList() {
                 熊宝账号停用或注销后，没法证明是用原来的方式登录安排的任务都会暂停，内容和记录都还在。看过没问题的，可以一件一件恢复，暂停期间错过的不会补做。
                 {data?.canResume
                   ? null
-                  : "你这次不是用原来的方式登录的，要恢复请先退出，再用原来的方式登录。"}
+                  : only
+                    ? "恢复要用原来的方式登录，但这里现在只能用熊宝账号登录，请联系管理员。"
+                    : "你这次不是用原来的方式登录的，要恢复请先退出，再用原来的方式登录。"}
               </ItemDescription>
             ) : null}
             {done ? (
-              <p className="text-sm" role="status">
-                「{done.title}」已恢复
-                {resume.data ? `，下次 ${relativeTime(resume.data)}` : ""}。
+              <p
+                className="text-sm outline-none"
+                ref={status}
+                role="status"
+                tabIndex={-1}
+              >
+                {resumed(done, resume.data ?? null)}
               </p>
             ) : null}
-            {problem ? (
+            {unread ? (
               <p className="text-destructive text-sm" role="alert">
-                {problem}
+                {unread}
               </p>
             ) : null}
           </ItemContent>
@@ -85,6 +108,13 @@ export function PausedWorkList() {
               <ItemDescription className="line-clamp-none">
                 {describe(item)}
               </ItemDescription>
+              {resume.isError &&
+              resume.variables.kind === item.kind &&
+              resume.variables.id === item.id ? (
+                <p className="text-destructive text-sm" role="alert">
+                  没有恢复：{resume.error.message}
+                </p>
+              ) : null}
             </ItemContent>
             {data?.canResume ? (
               <ItemActions>

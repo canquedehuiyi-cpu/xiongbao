@@ -125,7 +125,7 @@ import {
   questionConversationBot,
   withQuestionParking,
 } from "./approvals/questions";
-import { reopenUnrunApprovals } from "./approvals/reopen";
+import { takeBackUndone } from "./approvals/reopen";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import { createApprovalResumeTick } from "./approvals/resume-sweep";
 import { loadRuleVocabulary } from "./approvals/rule-vocabulary";
@@ -5319,8 +5319,8 @@ await startupLifecycle.run(async (startup) => {
             await localThreadRunner.stopTenant(userId, { keepOwn });
           },
           pauseWork,
-          reopenApprovals: (transaction, userId) =>
-            reopenUnrunApprovals(transaction, userId, taskProjector),
+          takeBackUndone: (transaction, userId) =>
+            takeBackUndone(transaction, userId, taskProjector),
         })
       : undefined;
   const phoneTaskStore = config.phoneTasks

@@ -22,6 +22,8 @@ import { workItems } from "../db/schema/work";
 import { currentEdition } from "../edition";
 import type { TaskProjector } from "../tasks/projector";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import { currentSignIn } from "../tenant/sign-in-frame";
+import { refusedAtCut, SIGN_IN_AGAIN } from "../xiongbao-account/sign-in";
 import {
   requestColumns,
   ruleAccount,
@@ -305,7 +307,10 @@ export function createApprovalStore(
       });
     },
     async decide(owner, id, decision, via) {
+      const signedIn = via === "web" ? await currentSignIn(owner) : "own";
       return database.transaction(async (tx) => {
+        if (await refusedAtCut(tx, owner, signedIn))
+          throw new ApprovalRefusedError(SIGN_IN_AGAIN);
         const [request] = await tx
           .select()
           .from(approvalRequests)

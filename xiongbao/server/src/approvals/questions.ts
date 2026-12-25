@@ -6,6 +6,8 @@ import type { Database } from "../db/client";
 import { workItems } from "../db/schema/work";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { currentSignIn } from "../tenant/sign-in-frame";
+import { refusedAtCut, SIGN_IN_AGAIN } from "../xiongbao-account/sign-in";
 import { ApprovalNotFoundError, ApprovalRefusedError } from "./types";
 
 const questionSchema = z.object({
@@ -242,10 +244,15 @@ export function createApprovalQuestions(
         actorId: owner,
         botId: questionConversationBot(parsed.data),
       });
+      // 从聊天软件来答的查不到登录，照旧；凭熊宝登录的，断开以后不收。
+      const signedIn =
+        (await currentSignIn(owner)) === "xiongbao" ? "xiongbao" : "own";
       // The tenant of the row claimed and locked below, for the board after the commit.
       let claimedTenant: string | undefined;
       let question: PersonQuestion = parsed.data;
       const outcome = await database.transaction(async (tx) => {
+        if (await refusedAtCut(tx, owner, signedIn))
+          throw new ApprovalRefusedError(SIGN_IN_AGAIN);
         const [row] = await tx
           .select()
           .from(workItems)

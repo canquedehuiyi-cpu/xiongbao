@@ -86,8 +86,8 @@ export function createAccountService(deps: {
    * 通知再来和账号恢复之前都会再做一遍，不然一恢复它们又自己跑起来。
    */
   pauseWork?: (userId: string) => Promise<unknown>;
-  /** 断开时还没执行的批准退回等本人重新批准，和断开在同一笔事务里。答提交以后要做的事。 */
-  reopenApprovals?: (
+  /** 断开时还没执行的批准、还没处理的回答退回给本人，排着队的不再开工，和断开在同一笔事务里。答提交以后要做的事。 */
+  takeBackUndone?: (
     transaction: Parameters<Parameters<Database["transaction"]>[0]>[0],
     userId: string,
   ) => Promise<() => void>;
@@ -193,21 +193,23 @@ export function createAccountService(deps: {
           .update(pushDevices)
           .set({ enabled: false })
           .where(eq(pushDevices.ownerUserId, userId));
-        if (!deps.reopenApprovals) return () => {};
+        if (!deps.takeBackUndone) return () => {};
         await actAs(transaction, userId);
-        const after = await deps.reopenApprovals(transaction, userId);
+        const after = await deps.takeBackUndone(transaction, userId);
         await actAs(transaction, "platform");
         return after;
       }),
     );
+    // 只有这一次机会做的先做：后面哪一步出错，再来的通知只补暂停。
+    if (cut) {
+      cut();
+      await audit("auth.sessions_revoked", userId);
+    }
     try {
       await deps.pauseWork?.(userId);
     } finally {
       if (cut) await deps.onDisabled?.(userId);
     }
-    if (!cut) return;
-    cut();
-    await audit("auth.sessions_revoked", userId);
   }
 
   /** 熊宝账号这条路现在通不通：对应没了、账号停用、人被停用都算关。等得到正在提交的那笔改动。 */

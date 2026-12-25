@@ -1,13 +1,16 @@
-import { and, eq, exists, isNull, sql } from "drizzle-orm";
+import { and, eq, exists, isNull, or, sql } from "drizzle-orm";
 import { createAuditStore, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
+  acpTurns,
   approvalConversationGrants,
   approvalRequests,
   approvalRules,
   workItems,
 } from "../db/schema";
 import type { TaskProjector } from "../tasks/projector";
+import { stopQueuedTurns } from "../xiongbao-account/sign-in";
+import { personQuestionSchema, questionCardRef } from "./questions";
 import type { ApprovalRecord } from "./types";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -17,7 +20,7 @@ export const REOPENED_REASON =
   "你之前批准过，但还没执行，熊宝账号就停用或注销了，那次批准已作废。看过没问题就重新批准，不会自己执行。";
 
 /**
- * 这一条是退回重批的。还在等、却有决定过的时间，只有 {@link reopenUnrunApprovals} 会这样写。
+ * 这一条是退回重批的。还在等、却有决定过的时间，只有 {@link takeBackUndone} 会这样写。
  */
 export const wasReopened = (
   request: Pick<ApprovalRecord, "status" | "decidedAt">,
@@ -30,12 +33,13 @@ export const wasReopened = (
  * 都原样留着，原来那次批准在审计里；已经开始执行的不动。「总是允许」和「这次对话里都允许」连同那次存下的规则一起
  * 收回，不然员工再试一次就放行了。
  *
- * 只认还排着队要执行的（`approval.resume`）：外部员工的许可当场就答了，不经过这里。队列里的那一项删掉而不是标记
- * 做完：重新批准时用的是同一个编号，留着就排不进去了。正拿着它的那个副本去领取时会看到又在等，不会执行。
+ * 只认还排着队要执行的（`approval.resume`），和外部员工还在等答复的许可（批准时他的电脑不在线，没送到）。队列里的
+ * 那一项删掉而不是标记做完：重新批准时用的是同一个编号，留着就排不进去了。正拿着它的那个副本去领取时会看到又在等，
+ * 不会执行；没送到的许可再送之前也会重看一眼（`agents/acp/permissions.ts`）。
  *
  * 在这个人自己的帧里、和断开同一笔事务里调。答提交以后要做的事：把看板上的卡停回去。
  */
-export async function reopenUnrunApprovals(
+async function reopenUnrunApprovals(
   transaction: Transaction,
   ownerUserId: string,
   board?: TaskProjector,
@@ -54,8 +58,22 @@ export async function reopenUnrunApprovals(
         eq(approvalRequests.status, "approved"),
         isNull(approvalRequests.result),
         sql`${approvalRequests.decision} <> 'handled'`,
-        exists(
-          transaction.select({ one: sql`1` }).from(workItems).where(queued),
+        or(
+          exists(
+            transaction.select({ one: sql`1` }).from(workItems).where(queued),
+          ),
+          exists(
+            transaction
+              .select({ one: sql`1` })
+              .from(acpTurns)
+              .where(
+                and(
+                  sql`${approvalRequests.action}->>'toolRef' like 'acp/%'`,
+                  sql`${acpTurns.turnId} = ${approvalRequests.action}->'target'->'acp'->>'turnId'`,
+                  eq(acpTurns.status, "awaiting"),
+                ),
+              ),
+          ),
         ),
       ),
     )
@@ -116,5 +134,81 @@ export async function reopenUnrunApprovals(
             : {}),
         })
         .catch((error) => console.error("task projection failed", error));
+  };
+}
+
+/**
+ * 已经回答、还没轮到接着跑的问题，退回没回答。那次回答是凭哪种登录给的没记下来，由本人用原来的登录再答一次；
+ * 原来答的写在说明里，不用重想。已经领走在跑的不退，它的那一轮由断开停下。
+ */
+async function reopenUnrunAnswers(
+  transaction: Transaction,
+  ownerUserId: string,
+  board?: TaskProjector,
+): Promise<() => void> {
+  const answers = await transaction
+    .delete(workItems)
+    .where(
+      and(
+        eq(workItems.kind, "person.response"),
+        eq(workItems.tenantId, ownerUserId),
+        isNull(workItems.finishedAt),
+        eq(workItems.attempts, 0),
+      ),
+    )
+    .returning({ key: workItems.key, payload: workItems.payload });
+  const reopened: { key: string; runRef: string }[] = [];
+  for (const { key, payload } of answers) {
+    const { question, response } = payload as {
+      question: unknown;
+      response: string;
+    };
+    const parsed = personQuestionSchema.safeParse(question);
+    if (!parsed.success) continue;
+    const why = [
+      `你之前答过「${response.slice(0, 1000)}」，还没轮到处理，熊宝账号就停用或注销了。请再答一次，不会自己接着做。`,
+      parsed.data.why ?? "",
+    ]
+      .join("")
+      .slice(0, 6000);
+    await transaction
+      .update(workItems)
+      .set({
+        finishedAt: null,
+        payload: sql`${workItems.payload} || jsonb_build_object('why', ${why}::text)`,
+        updatedAt: sql`now()`,
+      })
+      .where(
+        and(
+          eq(workItems.kind, "person.question"),
+          eq(workItems.tenantId, ownerUserId),
+          eq(workItems.key, key),
+        ),
+      );
+    reopened.push({ key, runRef: questionCardRef(parsed.data) });
+  }
+  return () => {
+    for (const { key, runRef } of reopened)
+      void board
+        ?.needsAction({ tenantId: ownerUserId, runRef, approvalId: key })
+        .catch((error) => console.error("task projection failed", error));
+  };
+}
+
+/**
+ * 绑着的熊宝账号断开时，这个人已经定了、还没做的都收回来：批准和回答退回去等他本人再定，还排着队的不再开新的
+ * 一轮。都在断开的那一笔事务里，答提交以后要做的事。
+ */
+export async function takeBackUndone(
+  transaction: Transaction,
+  ownerUserId: string,
+  board?: TaskProjector,
+): Promise<() => void> {
+  const approvals = await reopenUnrunApprovals(transaction, ownerUserId, board);
+  const answers = await reopenUnrunAnswers(transaction, ownerUserId, board);
+  await stopQueuedTurns(transaction, ownerUserId);
+  return () => {
+    approvals();
+    answers();
   };
 }

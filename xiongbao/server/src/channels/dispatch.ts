@@ -47,6 +47,7 @@ import {
 import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
 import { runAsTenant } from "../tenant/context";
+import { withQueuedSignIn } from "../tenant/sign-in-frame";
 import type { WorkQueue } from "../work/queue";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
@@ -425,7 +426,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       });
       if (!item) return false;
       const tenantId = item.tenantId;
-      await runAsTenant(tenantId, async () => {
+      const turn = async () => {
         try {
           const parsed = payloadSchema.safeParse(item.payload);
           if (!parsed.success) {
@@ -451,7 +452,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             owner: deps.owner,
           });
         }
-      });
+      };
+      await runAsTenant(tenantId, () => withQueuedSignIn(item, tenantId, turn));
       return true;
     },
   };

@@ -1607,6 +1607,10 @@ function publicGrant(grant: ApprovalConversationGrant) {
 }
 function publicApproval(request: ApprovalRecord) {
   const { action, ...record } = request;
+  const reopened = wasReopened(request);
+  // 有的请求（私密内容的分享）没有策略：退回重批的也要写明原因。
+  const policy: Partial<ApprovalPolicyOutcome> | undefined =
+    action.policy ?? (reopened ? { behaviour: "ask", reason: "" } : undefined);
   return {
     ...record,
     result: request.result ? { error: request.result.error } : null,
@@ -1622,16 +1626,16 @@ function publicApproval(request: ApprovalRecord) {
       target: approvalPreview(action.target),
       // 卡片点名的账号：「send email（Gmail 账号 dana@work.example）」。
       ...(action.account ? { account: action.account } : {}),
-      ...(action.policy
+      ...(policy
         ? {
             policy: {
-              behaviour: action.policy.behaviour,
-              source: action.policy.source,
-              reason: wasReopened(request)
-                ? `${REOPENED_REASON}${action.policy.reason}`
-                : action.policy.reason,
-              ...(action.policy.kind ? { kind: action.policy.kind } : {}),
-              ...(action.policy.closed ? { closed: true } : {}),
+              behaviour: policy.behaviour,
+              source: policy.source ?? "",
+              reason: reopened
+                ? `${REOPENED_REASON}${policy.reason}`
+                : policy.reason,
+              ...(policy.kind ? { kind: policy.kind } : {}),
+              ...(policy.closed ? { closed: true } : {}),
             },
           }
         : {}),

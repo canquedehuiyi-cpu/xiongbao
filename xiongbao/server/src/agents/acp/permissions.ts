@@ -1327,10 +1327,43 @@ export function createAcpPermissionBridge(
     }
   }
 
+  /**
+   * An answer that may not have reached the device, sent again. The approval is read first: it goes back
+   * to waiting when its person's 熊宝 account is cut (`approvals/reopen.ts`), and then nothing is sent.
+   */
+  async function resend(entry: Entry) {
+    const { approvalId, state } = entry;
+    if (approvalId) {
+      const request = await inTenant(entry, () =>
+        deps.approvals.get(entry.request.ownerUserId, approvalId),
+      ).catch(() => null);
+      // Unread, or settled by something else meanwhile: the next pass asks again.
+      if (!request || entry.state !== state) return;
+      if (request.status === "pending") {
+        entry.state = "waiting";
+        entry.parked = true;
+        delete entry.answer;
+        await deps.board
+          .needsAction({
+            tenantId: entry.request.tenantId,
+            runRef: entry.request.runRef,
+            approvalId: request.id,
+          })
+          .catch((error: unknown) =>
+            log(
+              `acp permissions: the card of approval ${request.id} could not wait again: ${error instanceof Error ? error.message : String(error)}`,
+            ),
+          );
+        return;
+      }
+    }
+    answer(entry, entry.answer ?? null);
+  }
+
   /** A request reported again: the device reconnected while it still waits. */
   async function again(entry: Entry) {
     if (entry.state === "unsent" || entry.state === "answered") {
-      answer(entry, entry.answer ?? null);
+      await resend(entry);
       return;
     }
     if (entry.state === "retry") {
@@ -1389,7 +1422,7 @@ export function createAcpPermissionBridge(
     polling = true;
     try {
       for (const entry of [...entries.values()]) {
-        if (entry.state === "unsent") answer(entry, entry.answer ?? null);
+        if (entry.state === "unsent") await resend(entry);
         else if (entry.state === "retry") await decide(entry);
         else if (entry.state === "waiting" && entry.approvalId) {
           const approvalId = entry.approvalId;

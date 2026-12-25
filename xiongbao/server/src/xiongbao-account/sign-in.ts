@@ -1,4 +1,4 @@
-import { type AnyColumn, and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { type AnyColumn, and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   automations,
@@ -12,8 +12,10 @@ import {
 } from "../db/schema";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
+  configureQueuedSignIn,
   currentSignIn,
   NOBODY,
+  type QueuedItem,
   type SignedInWith,
   type SignInFrame,
   withSignInFrame,
@@ -55,6 +57,10 @@ const state: {
 export function configureSignIn(options: typeof state) {
   state.database = options.database;
   state.sessionOf = options.sessionOf;
+  const { database } = options;
+  configureQueuedSignIn({
+    stoppedAtCut: database && (async (item) => stoppedAtCut(database, item)),
+  });
 }
 
 const known = (value: string | null | undefined): SignedInWith | null =>
@@ -134,6 +140,67 @@ export async function signInOfWork(
   const via = known(work.signedInWith) ?? "unknown";
   return { via, cut: link?.disabled === true && via !== "own" };
 }
+
+const CUT_AT = "accountCut";
+
+/**
+ * 断开时还排着队、没做完的（群聊里等着的员工、派出去的活、转交、续跑），在它自己身上记一笔。没记过是哪种登录派的，
+ * 所以都算说不清的：断开以后轮到了也不开新的一轮，恢复以后也不接着重试。断开以后才排进来的不受影响。
+ * 自己记着来源的（例行任务、自动任务）照自己的来源，不看这一笔。和断开同一笔事务里调。
+ */
+export async function stopQueuedTurns(
+  transaction: Pick<Database, "update">,
+  userId: string,
+): Promise<void> {
+  await transaction
+    .update(workItems)
+    .set({
+      payload: sql`${workItems.payload} || jsonb_build_object(${CUT_AT}::text, true)`,
+    })
+    .where(
+      and(
+        eq(workItems.tenantId, userId),
+        isNull(workItems.finishedAt),
+        // 还没回答的问题：以后由本人来答，答了才排队。
+        ne(workItems.kind, "person.question"),
+      ),
+    );
+}
+
+async function stoppedAtCut(
+  database: Database,
+  { kind, key }: QueuedItem,
+): Promise<boolean> {
+  const [item] = await asPlatform(() =>
+    database
+      .select({ stopped: sql<boolean>`${workItems.payload} ? ${CUT_AT}` })
+      .from(workItems)
+      .where(and(eq(workItems.kind, kind), eq(workItems.key, key)))
+      .limit(1),
+  );
+  return item?.stopped === true;
+}
+
+/**
+ * 在网页上作决定的那笔事务，第一句先问：等得到正在提交的断开，断开以后只认原来的登录。断开先锁对应、再退回决定，
+ * 这里也先锁对应，所以要么赶在断开之前、被它退回，要么在它之后、被这里拦下。`via` 要在开事务之前问。
+ */
+export async function refusedAtCut(
+  transaction: Pick<Database, "select">,
+  userId: string,
+  via: SignedInWith,
+): Promise<boolean> {
+  if (via === "own") return false;
+  const [link] = await transaction
+    .select({ disabled: xiongbaoAccountLinks.disabled })
+    .from(xiongbaoAccountLinks)
+    .where(eq(xiongbaoAccountLinks.userId, userId))
+    .for("share");
+  return link?.disabled === true;
+}
+
+export const SIGN_IN_AGAIN =
+  "熊宝账号已停用或注销，请退出后用原来的登录再来决定。";
 
 /** 绑着的熊宝账号现在是不是断开的；没绑过的答 undefined。 */
 export const accountCut = async (

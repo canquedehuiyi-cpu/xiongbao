@@ -19,12 +19,14 @@ import {
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
+import { takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalRoutes } from "../src/approvals/routes";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
+  acpTurns,
   agentProfiles,
   agents,
   approvalRequests,
@@ -183,9 +185,11 @@ async function harness(
   const tenantId = hirer.id;
   const turns = createMemoryAcpTurnStore();
   const down: Frame[] = [];
+  let gone = false;
   const relay = createAcpRelay({
     channel: {
       notify: (_target, frame) => {
+        if (gone) return false;
         down.push(frame);
         return true;
       },
@@ -327,6 +331,11 @@ async function harness(
     request,
     answers,
     approvals,
+    turns,
+    /** The computer goes offline, or comes back. */
+    away: (value: boolean) => {
+      gone = value;
+    },
     card,
     settled,
     bridge,
@@ -402,6 +411,53 @@ describe("an external employee's permission requests", () => {
       status: "needs_action",
       pendingApprovalId: row.id,
     });
+  });
+
+  test("allowed while its computer was away, then the 熊宝 account was cut: not sent on reconnect, asked again", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, answers, card, turns, turnId, away } =
+      await harness(hirer);
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    // The approval's row reads the turn's own row, which the harness keeps in memory.
+    await runAsTenant(hirer.id, () =>
+      database.insert(acpTurns).values({
+        turnId,
+        agentId: row.action.botId,
+        threadId: row.action.threadId,
+        deviceId: "laptop",
+        status: "awaiting",
+        prompt: [],
+      }),
+    );
+    expect((await turns.get(hirer.id, turnId))?.status).toBe("awaiting");
+    away(true);
+    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(200);
+    expect(answers()).toHaveLength(0);
+    await until(
+      async () => (await card()).status === "running",
+      "the card back to running",
+    );
+
+    const after = await runAsTenant(hirer.id, () =>
+      database.transaction((tx) => takeBackUndone(tx, hirer.id, projector)),
+    );
+    after();
+    expect((await approvals())[0]).toMatchObject({
+      status: "pending",
+      decision: null,
+    });
+    away(false);
+    await request("req-1", "git push origin main");
+    expect(answers()).toHaveLength(0);
+    expect(await card()).toEqual({
+      status: "needs_action",
+      pendingApprovalId: row.id,
+    });
+    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(200);
+    await until(() => answers().length === 1, "the answer");
+    expect(answers()[0]).toMatchObject({ requestId: "req-1", optionId: "yes" });
   });
 
   test("a group member who is not the hirer cannot decide (not theirs: 404)", async () => {

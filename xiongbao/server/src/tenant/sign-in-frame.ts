@@ -27,12 +27,42 @@ export const withWorkSignIn = <T>(
   work: () => T,
 ): T => frames.run(async () => ({ userId, via }), work);
 
-/** 从队列里领来的活不算叫醒队列的那个人的。 */
-export const withoutSignIn = <T>(work: () => T): T =>
-  frames.run(async () => NOBODY, work);
+/** 队列里的一项。 */
+export type QueuedItem = { kind: string; key: string };
+
+const queue: { stoppedAtCut?: (item: QueuedItem) => Promise<boolean> } = {};
+
+/** 启动时接上怎么认出断开前就排着队的（`xiongbao-account/sign-in.ts`）。 */
+export function configureQueuedSignIn(options: typeof queue) {
+  queue.stoppedAtCut = options.stoppedAtCut;
+}
+
+/**
+ * 从队列里领来的活不算叫醒队列的那个人的。熊宝账号断开前就排着队的，断开以后算熊宝那条的，不能再开新的一轮。
+ * 每次都现查：一项里要跑几轮的，断开可能落在两轮中间。
+ */
+export const withQueuedSignIn = <T>(
+  { kind, key }: { kind?: unknown; key?: unknown },
+  userId: string,
+  work: () => T,
+): T =>
+  frames.run(
+    async () =>
+      typeof kind === "string" &&
+      typeof key === "string" &&
+      (await queue.stoppedAtCut?.({ kind, key }))
+        ? { userId, via: "xiongbao" }
+        : NOBODY,
+    work,
+  );
 
 /** 现在是凭哪种登录在做这个人的事。别人的登录不算。 */
 export async function currentSignIn(userId: string): Promise<SignedInWith> {
   const frame = (await frames.getStore()?.()) ?? NOBODY;
   return frame.userId === userId ? frame.via : "unknown";
+}
+
+/** 这次登录查不到了：网页请求进门时还在，断开的那一下删掉了。只问网页来的，别处来的本来就没有。 */
+export async function signInGone(userId: string): Promise<boolean> {
+  return ((await frames.getStore()?.()) ?? NOBODY).userId !== userId;
 }

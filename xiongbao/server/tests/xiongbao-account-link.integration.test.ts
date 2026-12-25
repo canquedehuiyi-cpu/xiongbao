@@ -9,7 +9,8 @@ import {
   guardBotTurn,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
-import { reopenUnrunApprovals } from "../src/approvals/reopen";
+import { createApprovalQuestions } from "../src/approvals/questions";
+import { REOPENED_REASON, takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import { type ApprovalDecision, approvalAction } from "../src/approvals/types";
@@ -57,9 +58,11 @@ import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
 import { suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
+import type { TaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { avatarAgentId } from "../src/tenant/provisioning";
+import { type SignedInWith, withWorkSignIn } from "../src/tenant/sign-in-frame";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
@@ -186,6 +189,15 @@ const client = createAccountClient({
 });
 const accountSessions = createAccountSessions(auth);
 const cancelled: string[] = [];
+/** 看板收到的「又在等本人了」。 */
+const parked: string[] = [];
+const board = {
+  needsAction: async ({ approvalId }: { approvalId: string }) => {
+    parked.push(approvalId);
+  },
+  resumed: async () => {},
+  finished: async () => {},
+} as unknown as TaskProjector;
 /** 要真的跑手机任务的那几个测试用。 */
 let tasks: ReturnType<typeof createPhoneTaskRunner> | undefined;
 const service = createAccountService({
@@ -201,8 +213,8 @@ const service = createAccountService({
     await (tasks ?? store).cancel(userId);
   },
   pauseWork,
-  reopenApprovals: (transaction, userId) =>
-    reopenUnrunApprovals(transaction, userId),
+  takeBackUndone: (transaction, userId) =>
+    takeBackUndone(transaction, userId, board),
   now,
 });
 const proof = createLinkProof(auth);
@@ -482,6 +494,7 @@ beforeEach(() => {
   pauseBroken = false;
   aigc.down = false;
   cancelled.length = 0;
+  parked.length = 0;
   tasks = undefined;
 });
 afterAll(async () => {
@@ -1322,9 +1335,9 @@ const reply = (memberIds: string[], lastMessage: string) =>
       lastMessageAgentId: "agent",
     }),
   );
-async function until(done: () => boolean) {
+async function until(done: () => boolean | Promise<boolean>) {
   const deadline = Date.now() + 5000;
-  while (!done()) {
+  while (!(await done())) {
     if (Date.now() > deadline) throw new Error("等不到");
     await Bun.sleep(10);
   }
@@ -1532,6 +1545,44 @@ const enabledOf = async (userId: string) =>
     ).map(({ id, enabled }) => [id, enabled]),
   );
 
+/** 一个等批准的动作；答它的编号。 */
+const openAction = async (owner: string) => {
+  const runId = randomUUID();
+  const args = { path: "说明.txt", contents: "写" };
+  const { id } = await runAsTenant(owner, () =>
+    createApprovalStore(database).open(
+      approvalAction({
+        actorId: owner,
+        botId: avatarAgentId(owner),
+        toolRef: "write_note",
+        effect: "write",
+        scope: "project",
+        args,
+        target: { filePath: args.path },
+        continuation: {
+          runId,
+          threadId: `thread-${owner}`,
+          toolCallId: randomUUID(),
+          toolName: "write_note",
+          args,
+          messages: [],
+          state: {},
+          context: [],
+          forwardedProps: {},
+        },
+      }),
+    ),
+  );
+  return id;
+};
+const approvedAction = async (owner: string) => {
+  const id = await openAction(owner);
+  await runAsTenant(owner, () =>
+    createApprovalStore(database).decide(owner, id, "allow_once", "web"),
+  );
+  return id;
+};
+
 test("断开时暂停任务那一步出错：通知再来会补上；一直没补上的，账号恢复之前也先暂停，不会自己又跑起来", async () => {
   for (const next of ["通知再来", "账号恢复"]) {
     const id = newAccount();
@@ -1539,12 +1590,28 @@ test("断开时暂停任务那一步出错：通知再来会补上；一直没�
     await user.confirm();
     const byEmail = await routineOf(user.id, "own");
     const byAccount = await routineOf(user.id, "xiongbao");
+    const allowed = await approvedAction(user.id);
     pauseBroken = true;
     aigc.accounts.set(id, { userName: "小王", disabled: true });
     await expect(service.check(id)).rejects.toThrow("数据库忙");
     // 出错也不耽误断开。
     expect(await user.whoAmI()).toBeUndefined();
     expect(cancelled).toContain(user.id);
+    // 看板上的卡回到等本人，退出登录也记了审计：以后的通知不会再补这两样。
+    expect(parked).toContain(allowed);
+    expect(
+      await runAsTenant(user.id, async () =>
+        database
+          .select({ type: auditEvents.eventType })
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.tenantId, user.id),
+              eq(auditEvents.eventType, "auth.sessions_revoked"),
+            ),
+          ),
+      ),
+    ).toHaveLength(1);
     expect(await enabledOf(user.id)).toEqual({
       [byEmail]: true,
       [byAccount]: true,
@@ -1730,6 +1797,9 @@ test("断开时已经批准、还没执行的动作退回重批：原动作和�
   const card = async (request: { id: string }) =>
     (await runAsTenant(user.id, () => words.request(user.id, request.id)))
       .action.policy?.reason;
+  // 没有策略的请求（私密内容的分享）也写原因。
+  expect(await card(talk)).toBe(REOPENED_REASON);
+  expect(await card(waiting)).toBeUndefined();
   await runAsTenant(user.id, () =>
     database
       .update(approvalRequests)
@@ -1742,13 +1812,171 @@ test("断开时已经批准、还没执行的动作退回重批：原动作和�
     "你之前批准过，但还没执行，熊宝账号就停用或注销了，那次批准已作废。看过没问题就重新批准，不会自己执行。要改文件。",
   );
   expect(await card(waiting)).toBe("要改文件。");
-  await runAsTenant(user.id, () =>
-    approvals.decide(user.id, once.id, "allow_once", "web"),
-  );
+  const again = (via: SignedInWith) =>
+    withWorkSignIn(user.id, via, () =>
+      runAsTenant(user.id, () =>
+        approvals.decide(user.id, once.id, "allow_once", "web"),
+      ),
+    );
+  // 断开那一下还没走完的熊宝登录批不了，要原来的登录。
+  for (const via of ["xiongbao", "unknown"] as const)
+    await expect(again(via)).rejects.toThrow("请退出后用原来的登录再来决定");
+  expect(await statusOf(user.id, once)).toBe("pending");
+  await again("own");
   expect(await queued(user.id, once)).toEqual([{ attempts: 0 }]);
   expect(await service.check(id)).toBe("closed");
   expect(await statusOf(user.id, once)).toBe("approved");
   expect(await card(once)).toBe("要改文件。");
+});
+
+test("和断开撞在一起的批准：不管谁先提交，断开以后都不会自己执行", async () => {
+  const approvals = createApprovalStore(database);
+  await using watch = {
+    database: createDatabase(testDatabaseUrl(), TEST_POOL),
+    [Symbol.asyncDispose]: () => watch.database.$client.end({ timeout: 5 }),
+  };
+  for (const first of ["批准", "断开"]) {
+    const id = newAccount();
+    const user = await ready(id);
+    await user.confirm();
+    const request = await openAction(user.id);
+    const [held, go] = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ];
+    // 先提交的那一边先拿住对应这一行，另一边等它。
+    const holder = runAsTenant(user.id, () =>
+      watch.database.transaction(async (tx) => {
+        await tx
+          .select()
+          .from(xiongbaoAccountLinks)
+          .where(eq(xiongbaoAccountLinks.userId, user.id))
+          .for("update");
+        held.resolve();
+        await go.promise;
+      }),
+    );
+    await held.promise;
+    const decide = () =>
+      withWorkSignIn(user.id, "xiongbao", () =>
+        runAsTenant(user.id, () =>
+          approvals.decide(user.id, request, "allow_once", "web"),
+        ),
+      ).then(
+        () => "approved",
+        (error: Error) => error.message,
+      );
+    const cut = () => {
+      aigc.accounts.set(id, { userName: "小王", disabled: true });
+      return service.check(id);
+    };
+    const waitingFor = (locks: number) =>
+      until(async () => {
+        const [row] = await asPlatform(() =>
+          watch.database.execute(
+            sql`select count(*)::int as n from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()`,
+          ),
+        );
+        return (row as { n: number }).n >= locks;
+      });
+    const pair = first === "批准" ? [decide, cut] : [cut, decide];
+    const running: Promise<unknown>[] = [];
+    for (const [at, start] of pair.entries()) {
+      running.push(start());
+      await waitingFor(at + 1);
+    }
+    go.resolve();
+    await holder;
+    await Promise.all(running);
+    const now = await runAsTenant(user.id, () =>
+      approvals.get(user.id, request),
+    );
+    expect(now).toMatchObject({ status: "pending", decision: null });
+    expect(
+      await runAsTenant(user.id, async () =>
+        database
+          .select({ key: workItems.key })
+          .from(workItems)
+          .where(
+            and(
+              eq(workItems.kind, "approval.resume"),
+              eq(workItems.key, request),
+            ),
+          ),
+      ),
+    ).toEqual([]);
+  }
+}, 20_000);
+
+test("断开时已经回答、还没轮到处理的问题退回再答：原来答的写在说明里；已经在处理的不退", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const questions = createApprovalQuestions(database, async () => {}, board);
+  const askThenAnswer = async () => {
+    const key = randomUUID();
+    await runAsTenant(user.id, async () => {
+      await database.insert(workItems).values({
+        kind: "person.question",
+        key,
+        payload: {
+          actorId: user.id,
+          botId: avatarAgentId(user.id),
+          threadId: `thread-${key}`,
+          runId: `run-${key}`,
+          question: "发给谁？",
+          why: "名单里有两位小李。",
+          mode: "completed_question",
+          initiator: { kind: "routine", id: "weekly" },
+        },
+      });
+      await questions.respond(user.id, key, "发给财务的小李");
+    });
+    return key;
+  };
+  const [answered, underWay] = [await askThenAnswer(), await askThenAnswer()];
+  await runAsTenant(user.id, () =>
+    database
+      .update(workItems)
+      .set({ attempts: 1, claimedBy: "这台" })
+      .where(
+        and(eq(workItems.kind, "person.response"), eq(workItems.key, underWay)),
+      ),
+  );
+  expect(
+    await runAsTenant(user.id, () => questions.list(user.id)),
+  ).toHaveLength(0);
+
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+
+  const open = await runAsTenant(user.id, () => questions.list(user.id));
+  expect(open.map((each) => [each.id, each.why])).toEqual([
+    [
+      answered,
+      "你之前答过「发给财务的小李」，还没轮到处理，熊宝账号就停用或注销了。请再答一次，不会自己接着做。名单里有两位小李。",
+    ],
+  ]);
+  expect(parked).toEqual([answered]);
+  const queued = () =>
+    runAsTenant(user.id, async () =>
+      database
+        .select({ key: workItems.key })
+        .from(workItems)
+        .where(
+          and(
+            eq(workItems.kind, "person.response"),
+            eq(workItems.tenantId, user.id),
+          ),
+        ),
+    );
+  expect(await queued()).toEqual([{ key: underWay }]);
+  await runAsTenant(user.id, () =>
+    questions.respond(user.id, answered, "发给行政的小李"),
+  );
+  expect((await queued()).map(({ key }) => key).sort()).toEqual(
+    [answered, underWay].sort(),
+  );
 });
 
 /** 手机任务走到哪一步时停用。 */

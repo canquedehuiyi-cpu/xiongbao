@@ -44,6 +44,8 @@ const NONE: AccountLink = {
   ssoRequired: false,
 };
 let offered = true;
+/** 部署只留熊宝账号这一种登录。 */
+let only = false;
 let link = NONE;
 let paused: { items: PausedWork[]; canResume: boolean };
 /** 读绑定情况要等到什么时候才有答复。 */
@@ -54,6 +56,7 @@ let answer: (path: string) => Response = () => Response.json({});
 beforeEach(() => {
   queryClient.clear();
   offered = true;
+  only = false;
   link = NONE;
   paused = { items: [], canResume: true };
   held = undefined;
@@ -64,7 +67,7 @@ beforeEach(() => {
       const path = String(input);
       if (path === "/api/capabilities")
         return Response.json({
-          xiongbaoAccount: offered ? { only: false } : null,
+          xiongbaoAccount: offered ? { only } : null,
         });
       if (path === "/api/xiongbao-account/link") {
         await held;
@@ -266,9 +269,9 @@ test("停用时暂停的任务：写明原因，一件一件恢复，服务端�
   list.getByText(/暂停期间错过的不会补做/);
   list.getByText("汇总昨天的进展");
   list.getByText(
-    "定时任务 · 0 9 * * *（Asia/Shanghai） · 用熊宝账号登录安排的 · 1小时前暂停",
+    "定时任务 · 0 9 * * *（Asia/Shanghai） · 用熊宝账号登录安排或改过 · 1小时前暂停",
   );
-  list.getByText("长期职责 · 看不出是用哪种方式登录安排的");
+  list.getByText("长期职责 · 看不出是用哪种方式登录安排或改的");
   answer = () => {
     paused = { ...paused, items: [OLD_GOAL] };
     return Response.json({
@@ -276,9 +279,10 @@ test("停用时暂停的任务：写明原因，一件一件恢复，服务端�
     });
   };
   await person().click(list.getByRole("button", { name: "恢复「日报」" }));
-  expect((await list.findByRole("status")).textContent).toBe(
-    "「日报」已恢复，下次 2小时后。",
-  );
+  const status = await list.findByRole("status");
+  expect(status.textContent).toBe("「日报」已恢复，下次 2小时后。");
+  // 按过的按钮没了，焦点落在结果上，不丢。
+  await waitFor(() => expect(document.activeElement).toBe(status));
   expect(posted).toEqual([
     {
       path: "/api/xiongbao-account/paused-work/resume",
@@ -292,7 +296,7 @@ test("停用时暂停的任务：写明原因，一件一件恢复，服务端�
     Response.json({ error: "长期职责最多 20 条。" }, { status: 409 });
   await person().click(list.getByRole("button", { name: "恢复「盯着竞品」" }));
   expect((await list.findByRole("alert")).textContent).toBe(
-    "长期职责最多 20 条。",
+    "没有恢复：长期职责最多 20 条。",
   );
   list.getByText("盯着竞品");
 });
@@ -305,11 +309,41 @@ test("不是用原来的方式登录的，看得到原因但不能恢复；没�
   expect(view.queryByRole("button")).toBeNull();
   cleanup();
   queryClient.clear();
+  only = true;
+  const locked = draw();
+  await locked.findByText(/这里现在只能用熊宝账号登录，请联系管理员/);
+  expect(locked.queryByText(/先退出/)).toBeNull();
+  cleanup();
+  queryClient.clear();
+  only = false;
   paused = { items: [], canResume: true };
   const none = draw();
   await none.findByText(/这个熊宝账号停用了/);
   await settleReactWork();
   expect(none.queryByRole("region", { name: "暂停的任务" })).toBeNull();
+});
+
+test("恢复了没有下一次的自动任务：说明一次性的可能已经错过", async () => {
+  link = BOUND_CLOSED;
+  const once: PausedWork = {
+    ...DAILY,
+    kind: "automation",
+    id: "automation-1",
+    title: "发一次公告",
+    schedule: null,
+  };
+  paused = { items: [once], canResume: true };
+  answer = () => {
+    paused = { ...paused, items: [] };
+    return Response.json({ nextRunAt: null });
+  };
+  const view = draw();
+  await person().click(
+    await view.findByRole("button", { name: "恢复「发一次公告」" }),
+  );
+  expect((await view.findByRole("status")).textContent).toContain(
+    "一次性的如果已经错过，要重新设时间",
+  );
 });
 
 test("自主工作那一页说明有几件暂停了，指到设置里；没有就不画", async () => {
@@ -335,6 +369,7 @@ test("自主工作那一页说明有几件暂停了，指到设置里；没有�
       </QueryClientProvider>,
     );
   };
+  link = BOUND_CLOSED;
   paused = { items: [DAILY, OLD_GOAL], canResume: false };
   const view = drawNotice();
   expect((await view.findByRole("status")).textContent).toContain(
@@ -343,6 +378,15 @@ test("自主工作那一页说明有几件暂停了，指到设置里；没有�
   expect(
     view.getByRole("link", { name: "查看原因和恢复" }).getAttribute("href"),
   ).toBe("/settings#xiongbao-account");
+  // 在这一页上打开或删掉一件，数字跟着变，不管是哪种任务的开关。
+  paused = { ...paused, items: [OLD_GOAL] };
+  await queryClient
+    .getMutationCache()
+    .build(queryClient, { mutationFn: async () => {} })
+    .execute(undefined);
+  await waitFor(() =>
+    expect(view.getByRole("status").textContent).toContain("有 1 件任务暂停了"),
+  );
   cleanup();
   queryClient.clear();
   paused = { items: [], canResume: true };
