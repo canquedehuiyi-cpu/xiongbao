@@ -86,6 +86,9 @@ let askFirst: boolean;
 let askFirstChanges: unknown[];
 /** Whether the deployment takes 熊宝 accounts, and how this person's link to one stands. */
 let xiongbaoAccount: { only: boolean } | null;
+/** What saving the name, and finishing onboarding, wait for. */
+let holdName: Promise<void> | undefined;
+let completions: number;
 let accountLink: AccountLink;
 const defaults = queryClient.getDefaultOptions();
 
@@ -109,6 +112,8 @@ beforeEach(() => {
   askFirst = false;
   askFirstChanges = [];
   xiongbaoAccount = null;
+  holdName = undefined;
+  completions = 0;
   accountLink = {
     account: null,
     native: false,
@@ -135,6 +140,7 @@ beforeEach(() => {
           },
         });
       if (path === "/api/me/profile" && method === "PATCH") {
+        await holdName;
         named = (JSON.parse(String(init?.body)) as { name: string }).name;
         return Response.json({ profile: { name: named, needsName: false } });
       }
@@ -144,6 +150,7 @@ beforeEach(() => {
           completed?: boolean;
         };
         if (body.completed) {
+          completions += 1;
           if (completeFail)
             return Response.json({ error: "down" }, { status: 503 });
           completed = true;
@@ -211,6 +218,11 @@ function open(path: string, given?: ReturnType<typeof createMemoryHistory>) {
     getParentRoute: () => authedRoute,
     component: () => <p>Settings</p>,
   });
+  const modelsRoute = createRoute({
+    path: "/settings/models",
+    getParentRoute: () => authedRoute,
+    component: () => <p>Models</p>,
+  });
   const wired = editRoute(
     OnboardingRoute as unknown as {
       update: (options: unknown) => typeof OnboardingRoute;
@@ -224,7 +236,7 @@ function open(path: string, given?: ReturnType<typeof createMemoryHistory>) {
   const history = given ?? createMemoryHistory({ initialEntries: [path] });
   const router = createRouter({
     routeTree: rootRoute.addChildren([
-      authedRoute.addChildren([homeRoute, settingsRoute, wired]),
+      authedRoute.addChildren([homeRoute, settingsRoute, modelsRoute, wired]),
     ]),
     history,
     context: { queryClient },
@@ -759,7 +771,9 @@ test("去绑定时引导没能结束，只说一遍，留在原处；之后照�
   named = "Maya";
   xiongbaoAccount = { only: false };
   completeFail = true;
-  const view = open("/onboarding?step=sources");
+  const view = open("/onboarding?step=welcome");
+  await heading(view, WELCOME);
+  fireEvent.click(await continueButton(view));
   await heading(view, SOURCES);
 
   fireEvent.click(await ready(view, LINK_WAY));
@@ -767,11 +781,11 @@ test("去绑定时引导没能结束，只说一遍，留在原处；之后照�
   expect((await view.findByRole("alert")).textContent).toBe("down");
   expect(completed).toBe(false);
   expect(searchOf(view).step).toBe("sources");
-  // 换一步就不再挂着。
-  fireEvent.click(back(view));
+  // 只说在点的那一步，用浏览器的后退换一步也不跟过去。
+  await act(async () => view.history.back());
   await heading(view, WELCOME);
   await waitFor(() => expect(view.queryByRole("alert")).toBeNull());
-  fireEvent.click(await continueButton(view));
+  await act(async () => view.history.forward());
   await heading(view, SOURCES);
 
   completeFail = false;
@@ -779,4 +793,71 @@ test("去绑定时引导没能结束，只说一遍，留在原处；之后照�
   await waitFor(() => expect(view.getByText("Home")).toBeTruthy(), {
     timeout: 3000,
   });
+});
+
+test("名字还在保存时点了去绑定，去的是设置，引导只结束一次", async () => {
+  xiongbaoAccount = { only: false };
+  const saving = Promise.withResolvers<void>();
+  holdName = saving.promise;
+  const view = open("/onboarding?step=name");
+  await heading(view, NAME);
+  const link = await ready(view, LINK_WAY);
+  await userEvent.setup({ document }).type(view.getByLabelText("名字"), "Maya");
+  fireEvent.click(view.getByRole("button", { name: "开始使用" }));
+  await view.findByRole("button", { name: "正在保存…" });
+
+  fireEvent.click(link);
+  await waitFor(() => expect(completed).toBe(true));
+  saving.resolve();
+
+  await waitFor(() => expect(named).toBe("Maya"));
+  await waitFor(() => expect(view.getByText("Settings")).toBeTruthy(), {
+    timeout: 3000,
+  });
+  expect(completions).toBe(1);
+});
+
+test("正在去绑定时再点继续，不会半路被带回首页", async () => {
+  xiongbaoAccount = { only: false };
+  const view = open("/onboarding?step=welcome");
+  await heading(view, WELCOME);
+  fireEvent.click(await ready(view, LINK_WAY));
+  await waitFor(() => expect(completed).toBe(true));
+  await view.findByRole("button", { name: "正在前往…" });
+
+  fireEvent.click(view.getByRole("button", { name: "继续" }));
+
+  await waitFor(() => expect(view.getByText("Settings")).toBeTruthy(), {
+    timeout: 3000,
+  });
+});
+
+test("名字那一步没能结束引导，再点去绑定也没成，还是只说一遍", async () => {
+  xiongbaoAccount = { only: false };
+  completeFail = true;
+  const view = open("/onboarding?step=name");
+  await heading(view, NAME);
+  await userEvent.setup({ document }).type(view.getByLabelText("名字"), "Maya");
+  fireEvent.click(view.getByRole("button", { name: "开始使用" }));
+  expect((await view.findByRole("alert")).textContent).toBe("down");
+
+  fireEvent.click(await ready(view, LINK_WAY));
+  await waitFor(() => expect(completions).toBe(2));
+  await ready(view, LINK_WAY);
+
+  expect((await view.findByRole("alert")).textContent).toBe("down");
+});
+
+test("去接入模型也是先结束引导，再打开模型库", async () => {
+  const view = open("/onboarding?step=welcome");
+  await heading(view, WELCOME);
+
+  fireEvent.click(await ready(view, "去员工与模型接入模型"));
+
+  await waitFor(() => expect(view.getByText("Models")).toBeTruthy(), {
+    timeout: 3000,
+  });
+  expect(completed).toBe(true);
+  expect(view.router.state.location.pathname).toBe("/settings/models");
+  expect(view.router.state.location.hash).toBe("model-library");
 });

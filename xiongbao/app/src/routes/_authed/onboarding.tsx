@@ -251,9 +251,8 @@ function RouteComponent() {
    */
   const cameFrom = (location.state as OnboardingEntry).onboardingFrom;
   const move = (to: string, way: "forward" | "back") => {
-    if (!isStepId(to)) return;
-    // A way out that failed was said where it was pressed, and does not follow to another step.
-    if (complete.isError) complete.reset();
+    // On the way out there is no other step to go to: a finished person's onboarding opens the app.
+    if (!isStepId(to) || leavingBy.current) return;
     if (way === "back" && cameFrom === to) {
       router.history.back();
       return;
@@ -271,16 +270,31 @@ function RouteComponent() {
   /*
    * THE WAY OUT IS THE LAST STEP'S BUTTON. On the name step, Get started saves the name first. Then
    * completion is saved, the orb or the button plays its finish, the page fades, and the app opens.
-   * A completion that fails is said on the step, and the button can be pressed again.
+   * A guide on a step can lead out too, to the screen it points at. A completion that fails is said
+   * once, above the buttons of the step it was pressed on, and any way out can be pressed again.
    */
   const reduced = useReducedMotion() === true;
   const [finished, setFinished] = React.useState(false);
   const [leaving, setLeaving] = React.useState(false);
-  // Where the fade lands: what the last press asked for, so a press that failed leaves nothing behind.
-  const [destination, setDestination] = React.useState<WayOut>("/");
+  const [wayOut, setWayOut] = React.useState<{ to: WayOut; from: StepId }>();
+  const destination = wayOut?.to ?? "/";
+  /*
+   * ONE WAY OUT AT A TIME, and the first one taken stays taken: a name or a step still being saved
+   * finishes by asking for the app, which must not turn round somebody already on their way to
+   * settings. A ref, because that save asks from the render it started in.
+   */
+  const leavingBy = React.useRef(false);
   const finish = async (to: WayOut = "/") => {
-    setDestination(to);
-    await complete.mutateAsync(undefined);
+    if (leavingBy.current) return;
+    leavingBy.current = true;
+    setWayOut({ to, from: current });
+    try {
+      await complete.mutateAsync(undefined);
+    } catch {
+      // `complete.error` holds it, and the step says it.
+      leavingBy.current = false;
+      return;
+    }
     setFinished(true);
     await new Promise((resolve) =>
       setTimeout(resolve, reduced ? 150 : FINISH_MS),
@@ -307,17 +321,15 @@ function RouteComponent() {
     checklist?.rows.find((row) => row.id === "computer")?.status ===
     "needs_setup";
 
-  const finishFailed = complete.error ? (
-    <p
-      className="text-sm text-center text-destructive lg:text-left"
-      role="alert"
-    >
-      {complete.error.message || "没能完成设置，请重试。"}
-    </p>
-  ) : undefined;
-  // A way out a guide offered can be pressed on any step, so its failure is said on any step.
-  const leavingByGuide = destination !== "/";
-  const lastStepNotice = leavingByGuide ? undefined : finishFailed;
+  const finishFailed =
+    complete.error && wayOut?.from === current ? (
+      <p
+        className="text-sm text-center text-destructive lg:text-left"
+        role="alert"
+      >
+        {complete.error.message || "没能完成设置，请重试。"}
+      </p>
+    ) : undefined;
 
   const after = (id: StepId): StepId | undefined => ids[ids.indexOf(id) + 1];
   const sourcesNext = after("sources");
@@ -328,7 +340,7 @@ function RouteComponent() {
         connecting={complete.isPending && destination === "/settings/models"}
         onConnect={() => {
           // Finishing comes first: every screen behind it sends somebody unfinished straight back.
-          void finish("/settings/models").catch(() => undefined);
+          void finish("/settings/models");
         }}
       />,
     ),
@@ -336,7 +348,7 @@ function RouteComponent() {
       sourcesNext ? STEP_NUMBER[sourcesNext] : STEP_NUMBER.sources,
       () => {
         if (sourcesNext) move(sourcesNext, "forward");
-        else void finish().catch(() => undefined);
+        else void finish();
       },
     ),
     name,
@@ -348,13 +360,9 @@ function RouteComponent() {
   const lastId = ids[ids.length - 1];
   const steps: OnboardingStep[] = ids.map((id) => {
     const step = byId[id];
-    // The sources step finishes from its own buttons; a completion that fails there is said too.
-    if (id === "sources")
-      return id === lastId
-        ? { ...step, notice: step.notice ?? lastStepNotice }
-        : step;
-    if (id !== lastId || id === "name") return step;
-    const out = () => void finish().catch(() => undefined);
+    // The sources and name steps finish from their own buttons.
+    if (id !== lastId || id === "sources" || id === "name") return step;
+    const out = () => void finish();
     return {
       ...step,
       primaryLabel: finished ? "都好了" : (step.primaryLabel ?? "开始使用"),
@@ -366,7 +374,6 @@ function RouteComponent() {
       secondary: step.secondary
         ? { label: step.secondary.label, onClick: out }
         : undefined,
-      notice: step.notice ?? lastStepNotice,
     };
   });
 
@@ -384,13 +391,13 @@ function RouteComponent() {
       <OnboardingWizard
         notice={
           <>
-            {leavingByGuide ? finishFailed : null}
+            {finishFailed}
             <AccountLinkGuide
               busy={complete.isPending || finished}
               leaving={
                 destination === "/settings" && (complete.isPending || finished)
               }
-              onLink={() => void finish("/settings").catch(() => undefined)}
+              onLink={() => void finish("/settings")}
             />
           </>
         }
