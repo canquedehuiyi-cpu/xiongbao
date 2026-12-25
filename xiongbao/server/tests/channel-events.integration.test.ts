@@ -115,7 +115,7 @@ describe("channel event hub", () => {
     open("丙")();
     // 刚验过登录、还没登记上就被收回的：一登记就断。
     open("丁");
-    await hub.recheckSignIns();
+    await Bun.sleep(1);
     expect(closed).toEqual(["丁"]);
 
     alive.clear();

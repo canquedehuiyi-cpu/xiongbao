@@ -629,9 +629,10 @@ describe("renewal and revocation", () => {
 
   test("an answer is remembered by the grant, not by the token text, refusals too", async () => {
     const { server, asked, state } = setup({ allowed: false });
-    // Two different tokens for the same grant (the birth differs) share one remembered answer.
+    // Two different tokens for the same grant (one a renewal of the other) share one remembered answer.
     const a = cookieFor(dirGrant({ born: T0 - 1 }));
-    const b = cookieFor(dirGrant({ born: T0 - 2 }));
+    const b = cookieFor(dirGrant({ born: T0 - 1, exp: T0 + 60_000 }));
+    expect(a).not.toBe(b);
     expect((await get(server, "http://c/", asCookie(a))).status).toBe(404);
     expect((await get(server, "http://c/", asCookie(b))).status).toBe(404);
     expect(asked.length).toBe(1);
@@ -654,6 +655,7 @@ describe("renewal and revocation", () => {
     ["task", { task: "t2" }],
     ["target path", { target: { kind: "dir", path: "other" } }],
     ["target kind", { target: { kind: "app", port: 4000, path: "site" } }],
+    ["time it was opened", { born: T0 - 2 }],
   ] as [string, Partial<ContentGrant>][])(
     "the remembered answer does not carry over when only the %s differs",
     async (_name, difference) => {

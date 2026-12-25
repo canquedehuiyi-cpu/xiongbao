@@ -357,7 +357,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "set_config('app.tenant_id', ${tenant}": 1,
   },
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/service.ts": { "asPlatform(": 7 },
+  "src/xiongbao-account/service.ts": { "asPlatform(": 8 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
 };
 

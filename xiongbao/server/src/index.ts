@@ -159,7 +159,7 @@ import {
   provisionDevActorTenant,
   seedDevActorRole,
 } from "./auth/dev-actor";
-import { createEntra, withEntraBearer } from "./auth/entra";
+import { bearerJwt, createEntra, withEntraBearer } from "./auth/entra";
 import type { AuthService } from "./auth/guards";
 import { createRequireUser, createRoleRepository } from "./auth/guards";
 import { createIdentityProviderStore } from "./auth/identity-provider-store";
@@ -1266,8 +1266,8 @@ await startupLifecycle.run(async (startup) => {
     },
   };
   const channelEvents = createChannelEventHub(async (signIn, userId) => {
-    // 只有自己发的登录会被收回；组织的登录、带 Entra 令牌来的，不归这里管。
-    if (!betterAuth || signIn.has("authorization")) return true;
+    // 只有自己发的登录会被收回；组织的登录、凭 Entra 令牌来的，不归这里管。
+    if (!betterAuth || (entra && bearerJwt(signIn))) return true;
     // 只是看一眼：开着的页面不该让登录一直续下去。
     const session = await sessionFor(signIn, {
       disableCookieCache: true,
@@ -6831,6 +6831,9 @@ await startupLifecycle.run(async (startup) => {
             computerGateway.seatFor(botId, personId),
           artifact: artifactAccessDeps,
           roleOf,
+          ...(accountService
+            ? { signedOutSince: accountService.signedOutSince }
+            : {}),
         })
       : undefined;
   const contentServer =

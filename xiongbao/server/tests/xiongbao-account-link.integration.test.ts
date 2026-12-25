@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { createAuditStore } from "../src/audit";
@@ -74,6 +74,8 @@ const SLOW_MS = 30_000;
 
 const aigc = {
   down: false,
+  /** 设了的话，下一个答复先算好、再等它放行才送到。 */
+  slow: undefined as Promise<void> | undefined,
   exchanges: 0,
   accounts: new Map<
     string,
@@ -108,7 +110,10 @@ async function aigcFetch(url: string, init: RequestInit): Promise<Response> {
     aigc.tickets.delete(body.ticket ?? "");
     if (!id) return Response.json({ message: "票据无效" }, { status: 401 });
   }
-  const account = aigc.accounts.get(id);
+  const account = structuredClone(aigc.accounts.get(id));
+  const slow = aigc.slow;
+  aigc.slow = undefined;
+  await slow;
   if (!account) return Response.json({ message: "没有" }, { status: 404 });
   if (account.disabled && path !== "user")
     return Response.json({ message: "停用" }, { status: 403 });
@@ -296,6 +301,7 @@ function browser() {
     jar,
     json,
     call,
+    auths,
     signUp: (email: string) =>
       auths("/sign-up/email", { name: "老用户", email, password: PASSWORD }),
     signIn: (email: string) =>
@@ -1344,6 +1350,85 @@ test.each([
   },
   SLOW_MS,
 );
+
+test("断开前拿到的桌面端登录码，断开后换不出新的登录；别人的照常", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const other = await oldUser();
+  const verifier = randomUUID() + randomUUID();
+  const code = async (own: typeof user) => {
+    const asked = new URLSearchParams({
+      client_id: "xiongbao-desktop",
+      state: "desktop",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    });
+    const answer = await own.auths(`/electron/transfer-user?${asked}`, {});
+    expect(answer.status).toBe(200);
+    return (await answer.json()).electron_authorization_code as string;
+  };
+  const redeem = async (token: string) => {
+    const desktop = browser();
+    const answer = await desktop.auths("/electron/token", {
+      token,
+      state: "desktop",
+      code_verifier: verifier,
+    });
+    return [answer.ok, await desktop.whoAmI()];
+  };
+  const [first, second, others] = [
+    await code(user),
+    await code(user),
+    await code(other),
+  ];
+  expect(await redeem(first)).toEqual([true, user.id]);
+
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+  expect(await redeem(second)).toEqual([false, undefined]);
+  expect(await redeem(others)).toEqual([true, other.id]);
+});
+
+test("停用前问的「正常」迟到了，不会盖掉停用，也不会把重新登录的人再断开一次", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const late = Promise.withResolvers<void>();
+  aigc.slow = late.promise;
+  const asking = service.check(id);
+  await until(() => aigc.slow === undefined);
+
+  clock += 1000;
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+  expect((await user.signIn(user.email)).status).toBe(200);
+  late.resolve();
+  expect(await asking).toBe("closed");
+
+  clock += 10 * MINUTE;
+  await service.sweep();
+  expect(await user.whoAmI()).toBe(user.id);
+  // 真的恢复了，再问就通。
+  aigc.accounts.set(id, { userName: "小王", disabled: false });
+  expect(await service.check(id)).toBe("active");
+});
+
+test("断开之前打开的员工网页认得出来：没断开、重新登录后打开的都不算", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const before = new Date();
+  expect(await service.signedOutSince(user.id, before)).toBe(false);
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  await service.check(id);
+  expect(await service.signedOutSince(user.id, before)).toBe(true);
+  await Bun.sleep(5);
+  await user.signIn(user.email);
+  expect(await service.signedOutSince(user.id, before)).toBe(true);
+  expect(await service.signedOutSince(user.id, new Date())).toBe(false);
+  const other = await oldUser();
+  expect(await service.signedOutSince(other.id, before)).toBe(false);
+});
 
 /** 本人在 AIGC 注销，恢复期限也过了，AIGC 说了一声；之后用原来的登录回来。 */
 async function closeAccount(

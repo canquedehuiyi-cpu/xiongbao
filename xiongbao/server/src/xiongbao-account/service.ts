@@ -1,4 +1,17 @@
-import { and, desc, eq, exists, gt, lt, lte, or } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  exists,
+  gt,
+  like,
+  lt,
+  lte,
+  notExists,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
@@ -7,6 +20,7 @@ import {
   sessions,
   subscriptions,
   users,
+  verifications,
   xiongbaoAccountLinks,
 } from "../db/schema";
 import {
@@ -106,13 +120,16 @@ export function createAccountService(deps: {
   async function mark(
     userId: string,
     set: Partial<typeof xiongbaoAccountLinks.$inferInsert>,
-  ) {
-    await runAsTenant(userId, () =>
+    onlyIf?: SQL,
+  ): Promise<boolean> {
+    const rows = await runAsTenant(userId, () =>
       database
         .update(xiongbaoAccountLinks)
         .set(set)
-        .where(eq(xiongbaoAccountLinks.userId, userId)),
+        .where(and(eq(xiongbaoAccountLinks.userId, userId), onlyIf))
+        .returning({ userId: xiongbaoAccountLinks.userId }),
     );
+    return rows.length > 0;
   }
 
   /** 先停人、再记下已停：中途断了，下次巡查会再来一遍。 */
@@ -136,6 +153,15 @@ export function createAccountService(deps: {
           .set({ disabled: true, checkedAt: now() })
           .where(eq(xiongbaoAccountLinks.userId, userId));
         await transaction.delete(sessions).where(eq(sessions.userId, userId));
+        // 桌面端登录用的一次性码也作废：它只认人，不看发它的那次登录还在不在。
+        await transaction
+          .delete(verifications)
+          .where(
+            and(
+              like(verifications.identifier, "electron:%"),
+              sql`position(${`"userId":${JSON.stringify(userId)}`} in ${verifications.value}) > 0`,
+            ),
+          );
         // 跟在那台手机上退出登录一样：不再往它推送回答的内容，重新登录后可以再开。
         await transaction
           .update(pushDevices)
@@ -291,14 +317,19 @@ export function createAccountService(deps: {
     }
   }
 
-  /** 把账号服务刚答的这个人落到本站：停用就停人并抛错，正常就建好或更新，答他的对应。 */
-  async function settle(account: AccountUser): Promise<Link> {
+  /**
+   * 把账号服务刚答的这个人落到本站：停用就停人并抛错，正常就建好或更新，答他的对应。`asked` 是什么时候问的：答复在
+   * 路上时账号停用了，以停用为准，不然迟到的「正常」会把它盖掉，过几分钟又把重新登录的人断开一次。
+   */
+  async function settle(account: AccountUser, asked: Date): Promise<Link> {
     const known = await linkOf(account.id);
     if (account.disabled) {
       if (known && !known.disabled) await disable(known);
       else if (known) await mark(known.userId, { checkedAt: now() });
       throw new AccountRefusedError("disabled");
     }
+    if (known?.disabled && known.checkedAt > asked)
+      throw new AccountRefusedError("disabled");
     const link = known ?? (await linkFor(account));
     const { userId, bound } = link;
     if (link.disabled && !bound) {
@@ -306,11 +337,15 @@ export function createAccountService(deps: {
       await audit("platform.tenant_restored", userId);
     }
     if (!bound) await syncPlan(userId, account.id);
-    await mark(userId, {
-      disabled: false,
-      userName: account.userName,
-      checkedAt: now(),
-    });
+    const marked = await mark(
+      userId,
+      { disabled: false, userName: account.userName, checkedAt: now() },
+      or(
+        eq(xiongbaoAccountLinks.disabled, false),
+        lte(xiongbaoAccountLinks.checkedAt, asked),
+      ),
+    );
+    if (!marked) throw new AccountRefusedError("disabled");
     // 核对和停用撞在一起时，可能标记是好的、人却还停着。账号既然正常，因它而停的都解开。
     await restoreTenant(database, userId, ACCOUNT_REVOKER);
     // 管理员在本站停用的人，账号正常也不放行。
@@ -321,6 +356,7 @@ export function createAccountService(deps: {
 
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
   async function recheck(accountId: string): Promise<Link> {
+    const asked = now();
     let account: AccountUser;
     try {
       account = await client.user(accountId);
@@ -333,19 +369,51 @@ export function createAccountService(deps: {
         account = { id: accountId, userName: "", disabled: true };
       else throw error;
     }
-    return settle(account);
+    return settle(account, asked);
   }
 
   return {
     /** 用一次性票据换本站用户 id。 */
     async enter(ticket: string): Promise<string> {
-      const link = await settle(await client.exchange(ticket));
+      const asked = now();
+      const link = await settle(await client.exchange(ticket), asked);
       await assertAllowed(link);
       return link.userId;
     },
 
     /** 开好会话、跑任务之前再问一次：同一刻被绑走或停用的不算数。 */
     closed,
+
+    /**
+     * 断开之前打开的员工网页，凭自己的票据能看十二小时，不看登录。账号停用着、那时的登录又一个都不在了，就不再给看；
+     * 重新登录后再打开的照常。
+     */
+    async signedOutSince(userId: string, openedAt: Date): Promise<boolean> {
+      const [cut] = await asPlatform(() =>
+        database
+          .select({ userId: xiongbaoAccountLinks.userId })
+          .from(xiongbaoAccountLinks)
+          .where(
+            and(
+              eq(xiongbaoAccountLinks.userId, userId),
+              eq(xiongbaoAccountLinks.disabled, true),
+              notExists(
+                database
+                  .select({ id: sessions.id })
+                  .from(sessions)
+                  .where(
+                    and(
+                      eq(sessions.userId, userId),
+                      lte(sessions.createdAt, openedAt),
+                      gt(sessions.expiresAt, now()),
+                    ),
+                  ),
+              ),
+            ),
+          ),
+      );
+      return cut !== undefined;
+    },
 
     /** 手机服务端替这个账号来：答他在本站是谁，第一次来就建好。 */
     async resolve(accountId: string): Promise<LinkedAccount> {
