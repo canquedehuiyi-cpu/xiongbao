@@ -7,7 +7,12 @@ import { client } from "@/lib/client";
 
 /** 我的账户绑没绑熊宝账号。 */
 export type AccountLink = {
-  account: { userName: string; disabled: boolean } | null;
+  account: {
+    userName: string;
+    disabled: boolean;
+    /** 这个熊宝账号注销了，也过了恢复期限，可以改绑新的。 */
+    closed: boolean;
+  } | null;
   /** 这个工作区本来就是用熊宝账号登录时建的，没有要绑的。 */
   native: boolean;
   /** 开始绑定前要不要再输一次密码。 */
@@ -17,6 +22,10 @@ export type AccountLink = {
   /** 已经从熊宝账号那边回来、等我确认的。 */
   pending: { id: string; userName: string } | null;
 };
+
+/** 现在能不能绑：还没绑，或者绑着的已经注销。 */
+export const canLink = (link: AccountLink) =>
+  !link.native && !link.ssoRequired && (!link.account || link.account.closed);
 
 const linkKey = ["xiongbao-account", "link"] as const;
 const PATH = "/api/xiongbao-account/link";

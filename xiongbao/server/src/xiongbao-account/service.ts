@@ -2,6 +2,7 @@ import { and, desc, eq, exists, gt, lt, lte, or } from "drizzle-orm";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
+  accounts,
   sessions,
   subscriptions,
   users,
@@ -163,14 +164,27 @@ export function createAccountService(deps: {
 
   async function linkFor(account: AccountUser): Promise<Link> {
     const email = accountEmail(account.id);
-    /** 专用地址只有这里能建，所以找到的一定是这个账号上次没建完的用户。 */
+    /**
+     * 这个账号上次没建完的用户。专用地址只有这里能建，这样建的人没有别的登录方式；有密码的，是 0.2.28 及更早的
+     * 版本还不拦这种地址时别人抢先注册的，不能让本人登进他的账户。
+     */
     const existing = () =>
       asPlatform(async () => {
         const [user] = await database
-          .select({ id: users.id })
+          .select({ id: users.id, otherSignIn: accounts.id })
           .from(users)
+          .leftJoin(accounts, eq(accounts.userId, users.id))
           .where(eq(users.email, email))
           .limit(1);
+        if (user?.otherSignIn) {
+          console.error(
+            JSON.stringify({
+              type: "xiongbao-account-address-taken",
+              userId: user.id,
+            }),
+          );
+          throw new AccountRefusedError("disabled");
+        }
         return user?.id;
       });
     let userId = await existing();

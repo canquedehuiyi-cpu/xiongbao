@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { reservePort } from "../../tests/support/reserved-port";
 import type { AgentProfileStore } from "../src/agents/profile-store";
 import type { AuditEventInput } from "../src/audit";
+import { createChannelEventHub } from "../src/channels/events";
 import type { ComputerSeat } from "../src/computer/computer-key";
 import {
   type ComputerGateway,
@@ -36,6 +37,7 @@ let serverPort = 0;
 let gateway: ComputerGateway;
 let seat: ComputerSeat;
 const audit: AuditEventInput[] = [];
+const hub = createChannelEventHub();
 const actor = { id: OWNER };
 
 /** A terminal socket, as the browser opens one, and everything it has been sent. */
@@ -149,6 +151,7 @@ beforeAll(async () => {
       get: async () => ({ visibility: "private", ownerUserId: OWNER }),
     } as unknown as AgentProfileStore,
     computerGateway: gateway,
+    signOuts: hub,
     app: { fetch: () => new Response("Not found.", { status: 404 }) },
   });
 }, 60_000);
@@ -191,6 +194,26 @@ describe("who opens a Bot's terminal", () => {
     expect(await wrong.opened).toBe(false);
   }, 30_000);
 });
+
+test("登录被收回时，开着的终端马上断开，别人的不受影响", async () => {
+  const owner = openTerminal(OWNER);
+  expect(await owner.opened).toBe(true);
+  await until(() => owner.messages.some((m) => m.type === "ready"));
+  const signedOut = (userId: string) =>
+    hub.deliver({
+      channelId: "",
+      memberIds: [userId],
+      lastMessage: null,
+      lastMessageAt: null,
+      lastMessageAgentId: null,
+      signedOut: true,
+    });
+  signedOut("bo");
+  await Bun.sleep(200);
+  expect(owner.socket.readyState).toBe(WebSocket.OPEN);
+  signedOut(OWNER);
+  await until(() => owner.socket.readyState === WebSocket.CLOSED);
+}, 30_000);
 
 describe("the Bot's commands and a person, in one shell", () => {
   test("the Bot's command appears typed in its terminal, with its output, and cd carries over", async () => {

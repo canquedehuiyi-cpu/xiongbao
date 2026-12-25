@@ -1,7 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { authProvidersQueryOptions } from "@/lib/auth/queries";
-import { accountLinkQueryOptions } from "@/lib/xiongbao-account/queries";
+import {
+  accountLinkQueryOptions,
+  canLink,
+} from "@/lib/xiongbao-account/queries";
 
 /**
  * 引导没做完时打不开设置，而绑定熊宝账号就在设置里。这一行说明白，也给一条直接过去的路。
@@ -25,7 +28,7 @@ export function AccountLinkGuide({
     ...accountLinkQueryOptions(),
     enabled: !!offered,
   });
-  if (!link || link.native || link.account || link.ssoRequired) return null;
+  if (!link || !canLink(link)) return null;
   return (
     <section
       aria-label="绑定熊宝账号"

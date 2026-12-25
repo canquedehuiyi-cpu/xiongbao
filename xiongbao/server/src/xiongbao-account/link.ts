@@ -31,8 +31,10 @@ import { workspaceUsed } from "./workspace-use";
  * 换到以后还要本人看清账号名、点一次确认。发起、换票、确认必须是同一次登录；换到票据时口令也换新的，只交给
  * 刚从 AIGC 回来的那个浏览器，所以登录熊宝账号的和点确认的一定是同一个浏览器。
  *
- * 绑定只加一条对应关系：不动原来的密码、数据和套餐。一边已经对应着别人就拒绝，不合并、不改绑。
- * 唯一的例外是用熊宝账号登录时自动建出来、还没用过的空工作区：它让出账号，本身留着不删。
+ * 绑定只加一条对应关系：不动原来的密码、数据和套餐。一边已经对应着别人就拒绝，不合并、不改绑。例外有两个：
+ * - 用熊宝账号登录时自动建出来、还没用过的空工作区：它让出账号，本身留着不删。
+ * - 原来绑着的熊宝账号注销后过了恢复期限：它再也用不了，不换掉的话这个人就永远绑不上新的。停用的和还在期限里的
+ *   不算，那还会恢复。
  */
 
 /** 从发起到确认最多多久。 */
@@ -102,7 +104,7 @@ export type AccountLinking = ReturnType<typeof createAccountLinking>;
 
 export function createAccountLinking(deps: {
   database: Database;
-  client: Pick<AccountClient, "exchange">;
+  client: Pick<AccountClient, "exchange" | "user">;
   /** 这个请求登录着的人，密码对不对。 */
   passwordMatches: (headers: Headers, password: string) => Promise<boolean>;
   /** 公司要求只走单点登录时不能绑：那会多出一条绕过它的登录。 */
@@ -130,6 +132,23 @@ export function createAccountLinking(deps: {
       .limit(1);
     return link;
   };
+
+  /** 绑着的这个账号是不是注销了、再也恢复不了。停用的才去问；问不到就当没有，照旧不让改绑。 */
+  async function closedForGood(
+    link: Awaited<ReturnType<typeof linkOf>>,
+  ): Promise<boolean> {
+    if (!link?.disabled) return false;
+    try {
+      return (await deps.client.user(link.accountId)).expired === true;
+    } catch (error) {
+      if (
+        error instanceof AccountUnreachableError ||
+        error instanceof AccountRefusedError
+      )
+        return false;
+      throw error;
+    }
+  }
 
   async function hasPassword(userId: string): Promise<boolean> {
     const [credential] = await database
@@ -170,6 +189,7 @@ export function createAccountLinking(deps: {
     status: (session: LinkSession, token: string | undefined) =>
       asPlatform(async () => {
         const link = await linkOf(session.userId);
+        const closed = await closedForGood(link);
         const [attempt] = token
           ? await database
               .select({ value: verifications.value })
@@ -180,14 +200,14 @@ export function createAccountLinking(deps: {
         const held = attempt && readAttempt(attempt.value);
         return {
           account: link
-            ? { userName: link.userName, disabled: link.disabled }
+            ? { userName: link.userName, disabled: link.disabled, closed }
             : null,
           /** 这个工作区本来就是用熊宝账号登录时建的，没有别的登录方式要绑。 */
           native: isAccountEmail(session.email),
           ssoRequired: await deps.ssoRequired(),
           password: await hasPassword(session.userId),
           pending:
-            !link && held?.account && held.sessionId === session.id
+            (!link || closed) && held?.account && held.sessionId === session.id
               ? held.account
               : null,
         };
@@ -197,7 +217,11 @@ export function createAccountLinking(deps: {
     start: (session: LinkSession, headers: Headers, password?: string) =>
       asPlatform(async () => {
         const { userId } = session;
-        if (isAccountEmail(session.email) || (await linkOf(userId)))
+        const link = await linkOf(userId);
+        if (
+          isAccountEmail(session.email) ||
+          (link && !(await closedForGood(link)))
+        )
           throw new LinkRefusedError("already_linked");
         if (await deps.ssoRequired())
           throw new LinkRefusedError("sso_required");
@@ -323,8 +347,14 @@ export function createAccountLinking(deps: {
       shown: string,
     ): Promise<{ userName: string }> {
       const { userId } = session;
-      if (await asPlatform(deps.ssoRequired))
-        throw new LinkRefusedError("sso_required");
+      const bound = await asPlatform(async () => {
+        if (await deps.ssoRequired())
+          throw new LinkRefusedError("sso_required");
+        return linkOf(userId);
+      });
+      const closed = (await closedForGood(bound))
+        ? bound?.accountId
+        : undefined;
       const outcome = await asPlatform(() =>
         commitWithAudit(database, async (audit, transaction) => {
           const [attempt] = token
@@ -339,7 +369,7 @@ export function createAccountLinking(deps: {
               .select()
               .from(xiongbaoAccountLinks)
               .where(eq(xiongbaoAccountLinks.userId, userId));
-            if (!done) return "expired" as const;
+            if (!done || done.accountId === closed) return "expired" as const;
             return done.accountId === shown
               ? { userName: done.userName }
               : ("already_linked" as const);
@@ -351,7 +381,10 @@ export function createAccountLinking(deps: {
             .delete(verifications)
             .where(eq(verifications.id, attemptId(userId)));
           if (!mine || !account) return "expired" as const;
-          return claim(audit, transaction, userId, account, deps);
+          return claim(audit, transaction, userId, account, {
+            ...deps,
+            closed,
+          });
         }),
       );
       if (typeof outcome === "string") throw new LinkRefusedError(outcome);
@@ -375,9 +408,14 @@ async function claim(
   transaction: Transaction,
   userId: string,
   account: { id: string; userName: string },
-  options: { plansFollowMembership?: boolean },
+  options: {
+    plansFollowMembership?: boolean;
+    /** 这个人原来绑着、已经注销的账号：换掉它。 */
+    closed?: string | undefined;
+  },
 ): Promise<{ userName: string } | LinkRefusal> {
   const { userName } = account;
+  let replaced = false;
   for (let round = 0; round < 5; round += 1) {
     const held = await transaction
       .select()
@@ -390,12 +428,19 @@ async function claim(
       )
       .for("update");
     const mine = held.find((link) => link.userId === userId);
-    if (mine)
-      return mine.accountId === account.id ? { userName } : "already_linked";
-    const [holder] = held;
+    if (mine?.accountId === account.id) return { userName };
+    if (mine && mine.accountId !== options.closed) return "already_linked";
+    const holder = held.find((link) => link !== mine);
     if (holder) {
       const refused = await release(transaction, holder.userId, options);
       if (refused) return refused;
+    }
+    // 上面都放行了才换，中途拒绝的话原来那条不动。
+    if (mine) {
+      await transaction
+        .delete(xiongbaoAccountLinks)
+        .where(eq(xiongbaoAccountLinks.userId, userId));
+      replaced = true;
     }
     const [linked] = await transaction
       .insert(xiongbaoAccountLinks)
@@ -413,6 +458,7 @@ async function claim(
         actor: userId,
         provider: "xiongbao-account",
         ...(holder ? { releasedEmptyWorkspace: holder.userId } : {}),
+        ...(replaced ? { replacedClosedAccount: options.closed } : {}),
       },
     });
     return { userName };

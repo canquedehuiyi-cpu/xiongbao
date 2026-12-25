@@ -741,7 +741,7 @@ test.each([
   [
     "已经绑好了",
     { only: false },
-    { account: { userName: "小王", disabled: false } },
+    { account: { userName: "小王", disabled: false, closed: false } },
   ],
   ["组织要求单点登录", { only: false }, { ssoRequired: true }],
 ])("%s，引导页不提绑定", async (_label, offered, link) => {

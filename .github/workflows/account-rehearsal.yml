@@ -13,7 +13,14 @@ on:
       - xiongbao/Dockerfile
       - xiongbao/scripts/ci/account-rehearsal.ts
       - xiongbao/scripts/ci/test-program.sh
-      - xiongbao/server/drizzle/**
+      - xiongbao/app/src/components/onboarding/**
+      - xiongbao/app/src/components/settings/xiongbao-account.tsx
+      - xiongbao/app/src/lib/xiongbao-account/**
+      - xiongbao/app/src/routes/_authed/onboarding.tsx
+      - xiongbao/app/src/routes/sign.tsx
+      - xiongbao/server/drizzle/0014_phone_tasks.sql
+      - xiongbao/server/src/auth/**
+      - xiongbao/server/src/index.ts
       - xiongbao/server/src/phone-tasks/**
       - xiongbao/server/src/xiongbao-account/**
   workflow_dispatch:
@@ -90,26 +97,39 @@ jobs:
           bash scripts/ci/test-program.sh "$RUNNER_TEMP/again"
           diff "$RUNNER_TEMP/test-program/FILES" "$RUNNER_TEMP/again/FILES"
           diff "$RUNNER_TEMP/test-program/SHA256SUMS" "$RUNNER_TEMP/again/SHA256SUMS"
-      # 程序包只有七个目录。别处要是也变了，旧镜像盖上程序包就不等于本分支的镜像，联调测试站也就不能这样装。
-      - name: 除了这七个目录，两个镜像的程序和依赖一样
+      # 程序包只有七个目录。别处要是也变了（依赖、默认设置），旧镜像盖上程序包就不等于本分支的镜像，联调测试站不能这样装，
+      # 要用完整镜像；那不是这次改动的错，所以只提醒，后面那一遍不跑。/app/package.json 里只有版本号会变，不比。
+      - name: 除了这七个目录，两个镜像的程序、依赖和默认设置一样
+        id: rest
         run: |
           set -euo pipefail
           for image in "$OLD_IMAGE" "$NEW_IMAGE"; do
             docker run --rm --entrypoint sh "$image" -c '
-              cd / && find app licenses etc/s6-overlay usr/local/sbin -type f \
+              cd / && find app licenses etc/s6-overlay etc/xiongbao opt/docs-toolchain usr/local/sbin -type f \
+                ! -path "app/package.json" \
                 ! -path "app/server/dist/*" ! -path "app/server/drizzle/*" ! -path "app/server/scripts/*" \
                 ! -path "app/app/dist/*" ! -path "app/shared/*" ! -path "app/toolkit/*" ! -path "app/examples/*" \
-                -print0 | LC_ALL=C sort -z | xargs -0 sha256sum' > "$RUNNER_TEMP/rest-$([ "$image" = "$OLD_IMAGE" ] && echo old || echo new).txt"
+                -print0 | LC_ALL=C sort -z | xargs -0 sha256sum' > "$RUNNER_TEMP/rest.txt"
+            # 构建信息（版本、提交）不影响怎么跑。
+            docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$image" | grep -v '^XIONGBAO_BUILD_' >> "$RUNNER_TEMP/rest.txt"
+            mv "$RUNNER_TEMP/rest.txt" "$RUNNER_TEMP/rest-$([ "$image" = "$OLD_IMAGE" ] && echo old || echo new).txt"
           done
           wc -l "$RUNNER_TEMP"/rest-*.txt
-          diff "$RUNNER_TEMP/rest-old.txt" "$RUNNER_TEMP/rest-new.txt"
+          if diff "$RUNNER_TEMP/rest-old.txt" "$RUNNER_TEMP/rest-new.txt"; then
+            echo "same=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::七个目录以外也变了：程序包不能盖在 $FROM_TAG 上，联调测试站要用完整镜像"
+          fi
       - name: 组合回归，本分支的完整镜像
         run: |
-          export E2E_CHROME_PATH="$(command -v google-chrome-stable || command -v google-chrome)"
+          E2E_CHROME_PATH="$(command -v google-chrome-stable || command -v google-chrome)"
+          export E2E_CHROME_PATH
           bun scripts/ci/account-rehearsal.ts "$OLD_IMAGE" "$NEW_IMAGE" "$RUNNER_TEMP/rehearsal/image"
       - name: 组合回归，旧镜像盖上程序包
+        if: steps.rest.outputs.same == 'true'
         run: |
-          export E2E_CHROME_PATH="$(command -v google-chrome-stable || command -v google-chrome)"
+          E2E_CHROME_PATH="$(command -v google-chrome-stable || command -v google-chrome)"
+          export E2E_CHROME_PATH
           bun scripts/ci/account-rehearsal.ts "$OLD_IMAGE" "$OLD_IMAGE" "$RUNNER_TEMP/rehearsal/program" "$RUNNER_TEMP/program"
       - name: 失败时打印容器日志（遮住密钥）
         if: failure()

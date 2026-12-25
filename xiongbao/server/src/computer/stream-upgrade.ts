@@ -7,6 +7,8 @@ import { computerSocketPath } from "./stream-path";
 /** What the proxied live-screen or terminal socket carries once upgraded: where to connect inward. */
 export type ComputerStreamSocketData = {
   upstream: string;
+  /** Who is watching: their sockets are closed when their sessions are taken away. */
+  viewer: string;
 };
 
 export type ComputerStreamUpgradeDeps = {
@@ -168,7 +170,7 @@ export async function handleComputerStreamUpgrade(
         { status: 502 },
       );
     }
-    if (server.upgrade(request, { data: { upstream } })) {
+    if (server.upgrade(request, { data: { upstream, viewer: actor.id } })) {
       return undefined;
     }
     return new Response("Expected a WebSocket upgrade.", { status: 400 });

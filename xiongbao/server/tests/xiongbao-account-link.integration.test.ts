@@ -18,6 +18,7 @@ import {
   auditEvents,
   phoneTasks,
   revokedAccess,
+  sessions,
   subscriptions,
   userInstructions,
   users,
@@ -33,6 +34,7 @@ import { createQuotaService } from "../src/quota/limits";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { createAccountClient } from "../src/xiongbao-account/client";
+import { asAccountProvisioner } from "../src/xiongbao-account/identity";
 import { createAccountLinking } from "../src/xiongbao-account/link";
 import {
   createLinkArrival,
@@ -64,7 +66,15 @@ const SLOW_MS = 30_000;
 const aigc = {
   down: false,
   exchanges: 0,
-  accounts: new Map<string, { userName: string; disabled: boolean }>(),
+  accounts: new Map<
+    string,
+    {
+      userName: string;
+      disabled: boolean;
+      deleted?: boolean;
+      expired?: boolean;
+    }
+  >(),
   tickets: new Map<string, string>(),
   members: new Set<string>(),
 };
@@ -337,6 +347,27 @@ const linkedEvents = (userId: string) =>
       ),
   );
 
+/** 他原来的账户里有什么：人、登录方式、员工、套餐、要求。 */
+const belongingsOf = (userId: string) =>
+  asPlatform(async () => ({
+    user: await database.select().from(users).where(eq(users.id, userId)),
+    login: await database
+      .select()
+      .from(accounts)
+      .where(eq(accounts.userId, userId)),
+    agents: await runAsTenant(userId, async () =>
+      database.select().from(agents).where(eq(agents.tenantId, userId)),
+    ),
+    plan: await database
+      .select()
+      .from(subscriptions)
+      .where(eq(subscriptions.tenantId, userId)),
+    instructions: await database
+      .select()
+      .from(userInstructions)
+      .where(eq(userInstructions.userId, userId)),
+  }));
+
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);
@@ -379,25 +410,7 @@ test("绑好后用熊宝账号进的就是原来的工作区，原来的数据�
       .insert(userInstructions)
       .values({ userId: user.id, instructions: "一直用中文" });
   });
-  const snapshot = () =>
-    asPlatform(async () => ({
-      user: await database.select().from(users).where(eq(users.id, user.id)),
-      login: await database
-        .select()
-        .from(accounts)
-        .where(eq(accounts.userId, user.id)),
-      agents: await runAsTenant(user.id, async () =>
-        database.select().from(agents).where(eq(agents.tenantId, user.id)),
-      ),
-      plan: await database
-        .select()
-        .from(subscriptions)
-        .where(eq(subscriptions.tenantId, user.id)),
-      instructions: await database
-        .select()
-        .from(userInstructions)
-        .where(eq(userInstructions.userId, user.id)),
-    }));
+  const snapshot = () => belongingsOf(user.id);
   const before = await snapshot();
   expect(await user.status()).toEqual({
     account: null,
@@ -1136,6 +1149,162 @@ test("绑定后熊宝账号停用：退出登录、停任务，但原来的登�
   expect((await user.status()).account).toMatchObject({ disabled: false });
 });
 
+test.each([
+  ["停用", {}],
+  ["注销，还能恢复", { deleted: true }],
+  ["注销，过了恢复期限", { deleted: true, expired: true }],
+])(
+  "绑着的熊宝账号断开（%s）：断开前的登录全部作废，原邮箱账户、密码和内容都在",
+  async (_how, state) => {
+    const id = newAccount();
+    const user = await ready(id);
+    await user.confirm();
+    await runAsTenant(user.id, async () =>
+      database
+        .insert(userInstructions)
+        .values({ userId: user.id, instructions: "一直用中文" }),
+    );
+    const task = await phoneTask(user.id);
+    // 断开前：两台用邮箱登录着，一台用熊宝账号登录着，还有一张没用的票据。
+    const [byEmail, byAccount] = [browser(), browser()];
+    await byEmail.signIn(user.email);
+    await byAccount.enter(ticketFor(id));
+    const unused = ticketFor(id);
+    const olds = [user, byEmail, byAccount];
+    for (const old of olds) expect(await old.whoAmI()).toBe(user.id);
+    const before = await belongingsOf(user.id);
+
+    aigc.accounts.set(id, { userName: "已注销", disabled: true, ...state });
+    expect(await service.check(id)).toBe("closed");
+
+    const rows = await asPlatform(async () =>
+      database.select().from(sessions).where(eq(sessions.userId, user.id)),
+    );
+    expect(rows).toEqual([]);
+    expect(await belongingsOf(user.id)).toEqual(before);
+    for (const old of olds) {
+      expect(await old.whoAmI()).toBeUndefined();
+      expect((await old.call("/link")).status).toBe(401);
+    }
+    const late = browser();
+    expect(await late.enter(unused)).toBe(`${APP}/sign?account=disabled`);
+    expect(await late.whoAmI()).toBeUndefined();
+    await expect(service.resolve(id)).rejects.toThrow("disabled");
+    expect((await store.get(user.id, task.id))?.status).toBe("cancelled");
+
+    // 原来的邮箱和密码照常登录，进的还是原来的账户；断开前的登录不会跟着活过来，再来的通知也不会把他踢出去。
+    const back = browser();
+    expect((await back.signIn(user.email)).status).toBe(200);
+    expect(await service.check(id)).toBe("closed");
+    expect(await back.whoAmI()).toBe(user.id);
+    for (const old of olds) expect(await old.whoAmI()).toBeUndefined();
+    // 登录会记一笔上次登录的时间，别的都没动。
+    const after = await belongingsOf(user.id);
+    expect({ ...after, user: [] }).toEqual({ ...before, user: [] });
+  },
+);
+
+/** 本人在 AIGC 注销，恢复期限也过了，AIGC 说了一声；之后用原来的登录回来。 */
+async function closeAccount(
+  id: string,
+  user: Awaited<ReturnType<typeof ready>>,
+) {
+  aigc.accounts.set(id, {
+    userName: "已注销",
+    disabled: true,
+    deleted: true,
+    expired: true,
+  });
+  expect(await service.check(id)).toBe("closed");
+  expect(await user.whoAmI()).toBeUndefined();
+  await user.signIn(user.email);
+}
+
+test("绑着的熊宝账号注销了，能改绑新的，内容和手机任务都跟着；绑不成时原来那条不动", async () => {
+  const [old, taken, next] = [
+    newAccount("旧号"),
+    newAccount(),
+    newAccount("新号"),
+  ];
+  const user = await ready(old);
+  await user.confirm();
+  const task = await phoneTask(user.id);
+  await closeAccount(old, user);
+  expect((await user.status()).account).toEqual({
+    userName: "旧号",
+    disabled: true,
+    closed: true,
+  });
+  // 新账号已经有人在用：照样拒绝。
+  const other = browser();
+  await other.enter(ticketFor(taken));
+  await phoneTask((await holderOf(taken)) ?? "");
+  expect((await user.start()).status).toBe(200);
+  expect(await user.enter(ticketFor(taken))).toBe(CONFIRM_PAGE);
+  expect((await user.confirm()).code).toBe("account_in_use");
+  expect(await holderOf(old)).toBe(user.id);
+
+  expect((await user.start()).status).toBe(200);
+  // 去了一趟还没确认，绑着的还是原来那条。
+  expect(await user.enter(ticketFor(next))).toBe(CONFIRM_PAGE);
+  expect((await user.status()).pending).toEqual({ id: next, userName: "新号" });
+  expect(await holderOf(old)).toBe(user.id);
+  const answers = await Promise.all([user.confirm(), user.confirm()]);
+  for (const answer of answers)
+    expect(answer).toMatchObject({
+      status: 200,
+      account: { userName: "新号" },
+    });
+  expect(await holderOf(next)).toBe(user.id);
+  expect(await holderOf(old)).toBeUndefined();
+  const events = await linkedEvents(user.id);
+  expect(events.map(({ payload }) => payload)).toContainEqual(
+    expect.objectContaining({ replacedClosedAccount: old }),
+  );
+  expect(events).toHaveLength(2);
+
+  // 旧号迟来的通知不碰新的；手机换新号登录，看得到以前的任务。
+  expect(await service.check(old)).toBe("unknown");
+  const visitor = browser();
+  expect(await visitor.enter(ticketFor(next))).toBe(`${APP}/`);
+  expect(await visitor.whoAmI()).toBe(user.id);
+  const { userId } = await service.resolve(next);
+  expect((await store.get(userId, task.id))?.id).toBe(task.id);
+});
+
+test("只是停用、注销了还能恢复，或问不到的，都不能改绑", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const account = aigc.accounts.get(id);
+  if (!account) throw new Error("no account");
+  account.disabled = true;
+  await service.check(id);
+  await user.signIn(user.email);
+  expect((await user.status()).account).toMatchObject({ closed: false });
+  expect((await user.start()).code).toBe("already_linked");
+
+  // 注销了，但还在能恢复的期限里。
+  account.deleted = true;
+  expect(await service.check(id)).toBe("closed");
+  expect((await user.status()).account).toMatchObject({ closed: false });
+  expect((await user.start()).code).toBe("already_linked");
+
+  account.expired = true;
+  aigc.down = true;
+  expect((await user.status()).account).toMatchObject({ closed: false });
+  expect((await user.start()).code).toBe("already_linked");
+  aigc.down = false;
+  // 开始时已经到期，确认时又问不到：不换，原来那条留着。
+  const next = newAccount();
+  expect((await user.start()).status).toBe(200);
+  expect(await user.enter(ticketFor(next))).toBe(CONFIRM_PAGE);
+  aigc.down = true;
+  expect((await user.confirm()).code).toBe("already_linked");
+  expect(await holderOf(id)).toBe(user.id);
+  expect(await holderOf(next)).toBeUndefined();
+});
+
 test("公司要求单点登录时不能绑，先前绑的那条路也关上", async () => {
   const [bound, fresh] = [newAccount(), newAccount()];
   const user = await ready(bound);
@@ -1212,6 +1381,52 @@ test(
   },
   SLOW_MS,
 );
+
+test("专用地址早被别人注册过：本人不会登进他的账户，仍能绑到自己原来的账户", async () => {
+  const id = newAccount();
+  const squatter = browser();
+  // 0.2.28 还不拦这种地址。
+  await asAccountProvisioner(() =>
+    squatter.signUp(`xb-${id}@account.xiongbao.invalid`),
+  );
+  const theirs = await squatter.whoAmI();
+  expect(theirs).toBe((await autoUserOf(id)) ?? "none");
+  const visitor = browser();
+  expect(await visitor.enter(ticketFor(id))).toBe(
+    `${APP}/sign?account=disabled`,
+  );
+  expect(await visitor.whoAmI()).toBeUndefined();
+  await expect(service.resolve(id)).rejects.toThrow("disabled");
+  expect(await holderOf(id)).toBeUndefined();
+  const user = await ready(id);
+  expect((await user.confirm()).status).toBe(200);
+  await visitor.enter(ticketFor(id));
+  expect(await visitor.whoAmI()).toBe(user.id);
+});
+
+test("停用以后对应丢了（撤过那张表）：账号恢复了还进得来，管理员停用的仍进不来", async () => {
+  for (const byAdmin of [false, true]) {
+    const id = newAccount();
+    await browser().enter(ticketFor(id));
+    const userId = (await holderOf(id)) ?? "";
+    const account = aigc.accounts.get(id);
+    if (!account) throw new Error("no account");
+    if (byAdmin) await suspendTenant(database, userId, { id: "boss" });
+    else {
+      account.disabled = true;
+      expect(await service.check(id)).toBe("closed");
+      account.disabled = false;
+    }
+    await asPlatform(() =>
+      database
+        .delete(xiongbaoAccountLinks)
+        .where(eq(xiongbaoAccountLinks.accountId, id)),
+    );
+    const visitor = browser();
+    await visitor.enter(ticketFor(id));
+    expect(await visitor.whoAmI()).toBe(byAdmin ? undefined : userId);
+  }
+});
 
 test("停用过又恢复的空工作区也能让出账号，以后还回得去", async () => {
   const id = newAccount();

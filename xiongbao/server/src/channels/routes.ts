@@ -1870,7 +1870,11 @@ export function createChannelRoutes(
         let detach = () => {};
         return {
           onOpen: (_event, ws) => {
-            detach = events.register(userId, (payload) => ws.send(payload));
+            detach = events.register(
+              userId,
+              (payload) => ws.send(payload),
+              () => ws.close(),
+            );
           },
           onClose: () => detach(),
           onError: () => detach(),

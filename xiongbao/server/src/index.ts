@@ -215,6 +215,7 @@ import {
 } from "./channels/dispatch";
 import {
   announceRunNotice,
+  announceSignedOut,
   announceTaskUpdate,
   createChannelEventHub,
   notifyChannelActivity,
@@ -5268,6 +5269,7 @@ await startupLifecycle.run(async (startup) => {
             : {}),
           ssoRequired: ssoOnly,
           onDisabled: async (userId) => {
+            await announceSignedOut(database, userId);
             await phoneTaskRunner?.cancel(userId);
             // 人整个停了，正在答的对话也停；没停人的（只关掉熊宝账号这条路）照跑。
             if (await isAccessRevoked(database, userId))
@@ -7958,6 +7960,7 @@ await startupLifecycle.run(async (startup) => {
         resolveRequestActor,
         agentProfileStore,
         computerGateway,
+        signOuts: channelEvents,
         devices: {
           store: deviceStore,
           channel: deviceChannel,

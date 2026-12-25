@@ -142,6 +142,7 @@ test("the owner of a private Bot gets its live screen", async () => {
   expect(server.upgraded).toEqual([
     {
       upstream: `ws://computer.example.test/${bot}/stream?bot=${encodeURIComponent(bot)}&token=t`,
+      viewer: owner,
     },
   ]);
 });

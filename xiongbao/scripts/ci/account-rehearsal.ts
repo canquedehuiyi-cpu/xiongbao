@@ -12,6 +12,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
@@ -44,12 +45,26 @@ const PROGRAM_PARTS = [
   "toolkit",
   "examples",
 ];
+if (programDir)
+  for (const part of PROGRAM_PARTS)
+    if (!existsSync(resolve(programDir, part))) {
+      console.error(`程序包目录里没有 ${part}：${programDir}`);
+      process.exit(2);
+    }
 const hex = () => randomBytes(32).toString("hex");
 const serviceKey = hex();
 const phoneKey = hex();
+const authSecret = hex();
+const encryptionKey = randomBytes(32).toString("base64");
 const password = `rehearsal-${randomBytes(12).toString("hex")}`;
 /** 不许出现在日志里的东西，票据发一张记一张。 */
-const secrets = new Set([serviceKey, phoneKey, password]);
+const secrets = new Set([
+  serviceKey,
+  phoneKey,
+  authSecret,
+  encryptionKey,
+  password,
+]);
 
 let failures = 0;
 function say(line: string) {
@@ -85,7 +100,15 @@ async function until<T>(
 
 // ---- 假的熊宝 AIGC、模型和搜索 ----------------------------------------------------------------------
 
-type Account = { id: string; userName: string; disabled: boolean };
+type Account = {
+  id: string;
+  userName: string;
+  disabled: boolean;
+  /** 本人注销了，期限内还能恢复。 */
+  deleted?: boolean;
+  /** 恢复期限过了，不会再回来。 */
+  expired?: boolean;
+};
 const accounts = new Map<string, Account>();
 const tickets = new Map<string, string>();
 /** 浏览器那一段里，AIGC 页面上登录着的是谁。 */
@@ -209,8 +232,8 @@ const fixed = {
   BETTER_AUTH_URL: SITE,
   TRUSTED_ORIGINS: SITE,
   INITIAL_ADMIN_EMAILS: "admin@example.test",
-  BETTER_AUTH_SECRET: hex(),
-  KEY_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
+  BETTER_AUTH_SECRET: authSecret,
+  KEY_ENCRYPTION_KEY: encryptionKey,
   OPENAI_BASE_URL: `${standInUrl}/v1`,
   OPENAI_API_KEY: "fake",
   BOT_MODEL: "fake-model",
@@ -282,6 +305,10 @@ function stop() {
   });
   const text = logs.stdout.toString() + logs.stderr.toString();
   writeFileSync(join(evidence, `${running}.log`), text);
+  if (!text.trim()) {
+    failures += 1;
+    say(`FAIL: ${running} 的日志是空的，查不了有没有泄露`);
+  }
   const leaked = [...secrets].filter((secret) => text.includes(secret)).length;
   if (leaked) {
     failures += 1;
@@ -341,15 +368,20 @@ function rowsOf(people: Person[]): Record<string, string> {
 // biome-ignore lint/suspicious/noExplicitAny: 答复长什么样由每条检查自己认，认错了检查就不过。
 type Json = any;
 type Answer = { status: number; json: Json; to: string | null };
-type Browser = (
-  path: string,
-  body?: unknown,
-  method?: string,
-) => Promise<Answer>;
+type Browser = {
+  (path: string, body?: unknown, method?: string): Promise<Answer>;
+  /** 手里的 cookie，开 WebSocket 时用。 */
+  cookie: () => string;
+};
 /** 一个浏览器：自己记 cookie，不自动跳转。 */
 function browser(): Browser {
   const jar = new Map<string, string>();
-  return async (path, body, method = body === undefined ? "GET" : "POST") => {
+  const cookie = () => [...jar].map((pair) => pair.join("=")).join("; ");
+  const open = async (
+    path: string,
+    body?: unknown,
+    method = body === undefined ? "GET" : "POST",
+  ) => {
     for (let tries = 0; ; tries += 1) {
       const response = await fetch(SITE + path, {
         method,
@@ -357,7 +389,7 @@ function browser(): Browser {
         signal: AbortSignal.timeout(30_000),
         headers: {
           origin: SITE,
-          cookie: [...jar].map((pair) => pair.join("=")).join("; "),
+          cookie: cookie(),
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -379,6 +411,21 @@ function browser(): Browser {
       };
     }
   };
+  return Object.assign(open, { cookie });
+}
+/** 开着的页面都有的那条连接：新消息的预览从这里来。 */
+async function openPage(open: Browser): Promise<WebSocket> {
+  const socket = new WebSocket(
+    `${SITE.replace("http", "ws")}/api/channels/events`,
+    { headers: { cookie: open.cookie(), origin: SITE } } as unknown as string[],
+  );
+  await until(
+    "页面的连接打开",
+    20,
+    async () => socket.readyState,
+    (state) => state !== WebSocket.CONNECTING,
+  );
+  return socket;
 }
 const who = async (open: Browser): Promise<string | undefined> =>
   (await open("/api/auth/get-session")).json?.user?.id;
@@ -388,8 +435,10 @@ const place = ({ to }: Answer) => {
 };
 
 type Person = { email: string; id: string; open: Browser };
-async function signUp(name: string): Promise<Person> {
-  const email = `${name}@example.test`;
+async function signUp(
+  name: string,
+  email = `${name}@example.test`,
+): Promise<Person> {
   const open = browser();
   const made = await open("/api/auth/sign-up/email", { name, email, password });
   if (made.status !== 200)
@@ -465,6 +514,20 @@ async function phone(
   const text = json.result?.content?.[0]?.text;
   return { http: response.status, ...(text ? JSON.parse(text) : json) };
 }
+/** AIGC 说这个账号变了，让这边去回查。 */
+async function notice(account: Account, key = serviceKey) {
+  const response = await fetch(`${SITE}${API}/service/recheck`, {
+    method: "POST",
+    signal: AbortSignal.timeout(30_000),
+    headers: {
+      "x-xiongbao-service-key": key,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ userId: account.id }),
+  });
+  const json: Json = await response.json().catch(() => null);
+  return json?.status ?? response.status;
+}
 const job = (kind: "document" | "research", request: string) => ({
   requestId: randomUUID(),
   kind,
@@ -480,17 +543,20 @@ const finished = (account: Account, taskId: string, seconds = 60) =>
 
 // ---- 开始 -------------------------------------------------------------------------------------------
 
-/** 新程序自己带的迁移：编号对校验值，和迁移程序记的一样。 */
+/** 新程序自己带的迁移，按先后。 */
 const journal = (
   JSON.parse(readFileSync("server/drizzle/meta/_journal.json", "utf8")) as {
     entries: { tag: string }[];
   }
 ).entries;
 const LAST = "0014_phone_tasks";
-const UNDO_0014 =
+const UNDO_0014 = `SELECT set_config('app.tenant_id', 'platform', true);
+DELETE FROM public.threads WHERE id LIKE 'phone-task-%';
+${
   readFileSync(`server/drizzle/${LAST}.sql`, "utf8")
     .match(/DROP TABLE [^;]+;/g)
-    ?.join("\n") ?? "";
+    ?.join("\n") ?? ""
+}`;
 const ledger = () =>
   Number(sql("SELECT count(*) FROM drizzle.__drizzle_migrations;"));
 
@@ -503,6 +569,12 @@ async function rehearse() {
     await signUp("wang"),
     await signUp("zhao"),
   ];
+  // 这个版本还不拦熊宝账号的专用地址，知道账号编号的人能抢先注册。
+  const claimed = newAccount("claimed");
+  const squatter = await signUp(
+    "squatter",
+    `xb-${claimed.id}@account.xiongbao.invalid`,
+  );
   for (const person of [zhang, wang, zhao])
     await person.open("/api/me/onboarding", { completed: true });
   await write(zhang.open, "老内容：说话简短");
@@ -538,12 +610,17 @@ async function rehearse() {
   say("# 二、升级，熊宝账号不设（和线上现在一样）");
   await start("新", "新版接手旧版的卷");
   const added = tableNames().filter((name) => !oldTables.includes(name));
+  same("迁移都跑了", ledger(), journal.length);
   same(
-    "迁移只多了这一条",
-    [ledger() - oldLedger, journal.length - oldLedger, journal.at(-1)?.tag],
-    [1, 1, LAST],
+    "多了 0014 和它的两张表",
+    [
+      journal.slice(oldLedger).some(({ tag }) => tag === LAST),
+      ["phone_tasks", "xiongbao_account_links"].every((name) =>
+        added.includes(name),
+      ),
+    ],
+    [true, true],
   );
-  same("多出来的表只有两张", added, ["phone_tasks", "xiongbao_account_links"]);
   const after = rowsOf(everyone);
   say(`老用户有数据的表：${Object.keys(before).join("、")}`);
   same(
@@ -608,6 +685,19 @@ async function rehearse() {
     [place(await enter(stranger, busy, hex())), await who(stranger)],
     ["/sign?account=expired", undefined],
   );
+  const mistaken = await byAccount(claimed);
+  same(
+    "专用地址升级前就被人注册了：本人不会登进他的账户，手机也不会",
+    [mistaken.at, mistaken.user, (await phone(claimed, "getQuota")).http],
+    ["/sign?account=disabled", undefined, 403],
+  );
+  same(
+    "说明里的查询找得出这种用户",
+    sql(
+      "SELECT u.id FROM users u JOIN accounts a ON a.user_id = u.id WHERE u.email LIKE 'xb-%@account.xiongbao.invalid';",
+    ),
+    squatter.id,
+  );
 
   say("# 四、老用户绑定");
   const main = newAccount("zhang");
@@ -649,7 +739,7 @@ async function rehearse() {
   );
   same("老内容还在", await instructionsOf(entered.open), "老内容：说话简短");
   same("邮箱密码也还能登录", await byEmail(zhang), zhang.id);
-  await bringBack(wang, main);
+  same("别的老用户也去绑它", await bringBack(wang, main), "/settings");
   same("熊宝账号已属于别人：拒绝", said(await confirm(wang, main)), [
     409,
     "account_taken",
@@ -667,14 +757,17 @@ async function rehearse() {
     "新工作区自己的内容",
   );
   const wanted = newAccount("wanted");
-  await bringBack(wang, wanted);
-  await bringBack(zhao, wanted);
   same(
-    "两个老用户同时抢一个熊宝账号：只有一个绑上",
+    "两个老用户都停在等确认",
+    [await bringBack(wang, wanted), await bringBack(zhao, wanted)],
+    ["/settings", "/settings"],
+  );
+  same(
+    "同时抢一个熊宝账号：只有一个绑上",
     (await Promise.all([confirm(wang, wanted), confirm(zhao, wanted)]))
-      .map(({ status }) => status)
+      .map((answer) => said(answer).join(" "))
       .sort(),
-    [200, 409],
+    ["200 ok", "409 account_taken"],
   );
 
   say("# 五、没做完引导的老用户");
@@ -731,7 +824,7 @@ async function rehearse() {
     [found.status, found.sources?.[0]?.title, found.sources?.[0]?.url],
     ["succeeded", "演练新闻", SOURCE],
   );
-  same("只算两次", (await phone(main, "getQuota")).today.used, 2);
+  same("只算两次", (await phone(main, "getQuota")).month.used, 2);
   same(
     "任务归老用户",
     sql(
@@ -752,16 +845,76 @@ async function rehearse() {
     ),
     "0\n1",
   );
+
+  say("# 七、熊宝账号停用、注销");
+  const inUse = (await byAccount(late)).open;
+  await byEmail(li);
+  const olds = [inUse, li.open];
+  const pages = [await openPage(inUse), await openPage(li.open)];
+  same(
+    "停用前，一处用熊宝账号、一处用邮箱登录着，页面都开着",
+    [
+      ...(await Promise.all(olds.map(who))),
+      ...pages.map(({ readyState }) => readyState),
+    ],
+    [li.id, li.id, WebSocket.OPEN, WebSocket.OPEN],
+  );
   late.disabled = true;
+  same(
+    "通知的密钥不对，不理；对了就去回查",
+    [await notice(late, hex()), await notice(late)],
+    [401, "closed"],
+  );
   const shut = await byAccount(late);
   same(
-    "绑定的熊宝账号停用：马上不能再用它登录",
-    [shut.at, shut.user],
-    ["/sign?account=disabled", undefined],
+    "登录着的都马上退出，网页和手机都不能再用它进",
+    [
+      await Promise.all(olds.map(who)).then((ids) => ids.every((id) => !id)),
+      shut.at,
+      shut.user,
+      (await phone(late, "getQuota")).error?.code,
+    ],
+    [true, "/sign?account=disabled", undefined, "account_disabled"],
   );
+  await until(
+    "早就开着的页面，连接也断开",
+    20,
+    async () => pages.map(({ readyState }) => readyState),
+    (states) => states.every((state) => state === WebSocket.CLOSED),
+  );
+  say("ok - 早就开着的页面，连接也断开");
   same("原来的邮箱登录照常", await byEmail(li), li.id);
+  same(
+    "断开前的登录没有跟着活过来",
+    await Promise.all(olds.map(who)).then((ids) => ids.some(Boolean)),
+    false,
+  );
+  const renewed = newAccount("li 新");
+  same("只是停用，不能改绑", await bringBack(li, renewed), [
+    409,
+    "already_linked",
+  ]);
+  late.deleted = true;
+  same("注销了但还能恢复，也不能改绑", await bringBack(li, renewed), [
+    409,
+    "already_linked",
+  ]);
+  late.expired = true;
+  same(
+    "恢复期限过了，去登录新的熊宝账号回来",
+    await bringBack(li, renewed),
+    "/settings",
+  );
+  same("确认改绑", said(await confirm(li, renewed)), [200, "ok"]);
+  same(
+    "用新的熊宝账号登录，进的是老工作区；旧的这边不认了",
+    [(await byAccount(renewed)).user, await notice(late)],
+    [li.id, "unknown"],
+  );
+  // 这一个不通知，看巡查。
+  busy.disabled = true;
 
-  say("# 七、任务做到一半，容器被杀");
+  say("# 八、任务做到一半，容器被杀");
   hold();
   const slow = await phone(main, "createTask", job("document", "慢慢写一份"));
   await until(
@@ -778,19 +931,37 @@ async function rehearse() {
     (await finished(main, slow.taskId, 420)).status,
     "succeeded",
   );
-  same("只算一次", (await phone(main, "getQuota")).today.used, 3);
+  same("只算一次", (await phone(main, "getQuota")).month.used, 3);
   same("绑定还在", (await byAccount(main)).user, zhang.id);
-  // 手机入口隔几分钟才向账号服务重查一次，说好的是最多约五分钟。
+  // 说好的是最多约五分钟。只看会话，不替他调别的接口：那会顺带触发回查。
   await until(
-    "停用的账号，手机入口也关上",
+    "没有通知的停用，巡查也会让他退出",
     300,
-    () => phone(late, "getQuota"),
-    ({ http, error }) => http === 403 && error?.code === "account_disabled",
+    () => who(first.open),
+    (id) => id === undefined,
   );
-  say("ok - 停用的账号，手机入口也关上");
+  say("ok - 没有通知的停用，巡查也会让他退出");
 
-  say("# 八、退回旧版，不动数据库");
-  await start("旧", "旧版直接接手新版用过的卷");
+  say("# 九、退回旧版，不动数据库");
+  hold();
+  const left = await phone(main, "createTask", job("document", "慢慢写两份"));
+  await until(
+    "退回前又有一件开工",
+    60,
+    () => phone(main, "getTask", { taskId: left.taskId }),
+    ({ status }) => status === "running",
+  );
+  // 设置照旧留着，旧版不认得它们。
+  await start("旧", "旧版直接接手新版用过的卷", accountOn);
+  release();
+  same(
+    "旧版没有熊宝登录，也没有手机入口",
+    [
+      (await browser()(`${API}/start`)).status,
+      (await phone(main, "getQuota")).http,
+    ],
+    [404, 404],
+  );
   same(
     "老用户都能登录，内容还在",
     [await byEmail(zhang), await byEmail(li), await instructionsOf(zhang.open)],
@@ -809,8 +980,26 @@ async function rehearse() {
     ],
     [zhang.id, "succeeded", "退回期间改的内容"],
   );
+  same(
+    "退回时没做完的那件，几分钟内回来就接着做完",
+    (await finished(main, left.taskId, 420)).status,
+    "succeeded",
+  );
 
-  say("# 九、退回旧版，连 0014 一起撤");
+  say("# 十、退回旧版，连 0014 一起撤");
+  if (journal.at(-1)?.tag !== LAST) {
+    say(`0014 后面还有迁移，不能单独撤它，这一段不走：${journal.at(-1)?.tag}`);
+    return;
+  }
+  const phoneThreads = () =>
+    Number(
+      sql(
+        "SELECT set_config('app.tenant_id', 'platform', false); SELECT count(*) FROM threads WHERE id LIKE 'phone-task-%';",
+      )
+        .split("\n")
+        .at(-1),
+    );
+  same("撤之前有手机任务的对话", phoneThreads() > 0, true);
   sql(
     `BEGIN;\n${UNDO_0014}\nDELETE FROM drizzle.__drizzle_migrations WHERE hash = '${new Bun.CryptoHasher("sha256").update(readFileSync(`server/drizzle/${LAST}.sql`)).digest("hex")}';\nCOMMIT;`,
   );
@@ -820,6 +1009,7 @@ async function rehearse() {
     [ledger(), tableNames().join()],
     [oldLedger, oldTables.join()],
   );
+  same("手机任务的对话也没留下", phoneThreads(), 0);
   same(
     "老用户都能登录",
     [await byEmail(zhang), await byEmail(li)],
@@ -847,6 +1037,12 @@ async function rehearse() {
     "重新绑一次就回到老工作区",
     [said(await confirm(zhang, main)), (await byAccount(main)).user],
     [[200, "ok"], zhang.id],
+  );
+  busy.disabled = false;
+  same(
+    "撤之前停用的账号恢复了，还进得了自己的工作区",
+    (await byAccount(busy)).user,
+    first.user,
   );
 }
 

@@ -118,7 +118,10 @@ test("回来后写明是哪个账号，点了确认才绑", async () => {
   );
   expect(posted).toEqual([]);
   answer = () => {
-    link = { ...NONE, account: { userName: "小王", disabled: false } };
+    link = {
+      ...NONE,
+      account: { userName: "小王", disabled: false, closed: false },
+    };
     return Response.json({ account: { userName: "小王" } });
   };
   await person().click(view.getByRole("button", { name: "确认绑定" }));
@@ -139,8 +142,36 @@ test("组织要求单点登录时，不给绑，也不说绑好的能用来登�
   expect(fresh.queryByRole("button")).toBeNull();
   cleanup();
   queryClient.clear();
-  link = { ...link, account: { userName: "小王", disabled: false } };
+  link = {
+    ...link,
+    account: { userName: "小王", disabled: false, closed: false },
+  };
   await draw().findByText(/已绑定「小王」，但你的组织要求使用单点登录/);
+});
+
+test("绑着的注销了：说明原来那个不能用了，可以绑新的；只是停用的不给", async () => {
+  link = {
+    ...NONE,
+    account: { userName: "小王", disabled: true, closed: true },
+  };
+  const view = draw();
+  await view.findByText(/原来绑定的「小王」已经注销/);
+  await view.findByRole("button", { name: "绑定" });
+  cleanup();
+  queryClient.clear();
+  link = { ...link, pending: { id: "new-account", userName: "小李" } };
+  const back = draw();
+  await back.findByText(/要绑定「小李」吗/);
+  await back.findByRole("button", { name: "确认绑定" });
+  cleanup();
+  queryClient.clear();
+  link = {
+    ...NONE,
+    account: { userName: "小王", disabled: true, closed: false },
+  };
+  const disabled = draw();
+  await disabled.findByText(/这个熊宝账号停用了/);
+  expect(disabled.queryByRole("button")).toBeNull();
 });
 
 test("冲突时照服务端的话说，回到没绑的样子", async () => {

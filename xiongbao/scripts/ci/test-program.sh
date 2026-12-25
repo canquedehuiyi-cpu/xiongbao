@@ -8,7 +8,8 @@
 #    它把这个包只读盖在依赖相同的已发布镜像上（熊宝 AIGC 仓库 deploy/labtest），所以包里就是镜像里的那些字节。
 # 3. 写下校验值：PROGRAM 是两个提交号和包内容的校验值，FILES 是每个文件的。
 #
-# 「程序提交」是最后一次改到程序的提交：只改测试、文档和 CI 的提交做出来的程序一样，号也不变。
+# 「程序提交」是最后一次改到程序的提交：只改服务端测试、文档和 CI 的提交做出来的程序一样，号也不变。界面的测试算程序：
+# 生成样式时会扫到它们，里面写的类名也会进样式文件。
 # 要在完整的 git 仓库里跑（不能是浅克隆），需要 Docker、git 和 xz。
 set -euo pipefail
 
@@ -20,7 +21,7 @@ from=$(git -C "$root" rev-parse --verify "${2:-HEAD}^{commit}")
 [ "$(git -C "$root" rev-parse --is-shallow-repository)" = false ] || { echo "浅克隆里认不出程序提交" >&2; exit 1; }
 commit=$(git -C "$root" log -1 --format=%H "$from" -- xiongbao \
   ':(exclude)xiongbao/docs' ':(exclude)xiongbao/CHANGELOG.md' ':(exclude)xiongbao/scripts/ci' \
-  ':(exclude,glob)xiongbao/*/tests/**')
+  ':(exclude)xiongbao/server/tests')
 short=${commit:0:8}
 image=xiongbao-test:$short
 # 联调安装包认的就是这几个目录，见 deploy/labtest/setup.sh。

@@ -107,6 +107,11 @@ export type ChannelActivityEvent = {
    * can arrive out of order across replicas, so a browser keeps the list with the latest stamp.
    */
   workAt?: string;
+  /**
+   * 这些人的登录被收回了：把他们开着的连接都断开。连接升级以后不再看会话，不断开的话，已经退出登录的页面还会接着收
+   * 新消息的预览、接着看着员工的屏幕。只给各个实例自己用，不发给页面。
+   */
+  signedOut?: true;
 };
 
 /**
@@ -241,6 +246,23 @@ export function notifyChannelActivity(
   }
 }
 
+/** 这个人的登录都被收回了：每个实例断开他开着的连接（{@link ChannelActivityEvent.signedOut}）。从不抛错。 */
+export function announceSignedOut(
+  database: Pick<Database, "execute">,
+  userId: string,
+): Promise<void> {
+  return runAsTenant(userId, () =>
+    notifyChannelActivity(database, {
+      channelId: "",
+      memberIds: [userId],
+      lastMessage: null,
+      lastMessageAt: null,
+      lastMessageAgentId: null,
+      signedOut: true,
+    }),
+  );
+}
+
 /** "The roster you hold may be wrong." Carries no delta, because what was lost is not recoverable. */
 export type ChannelResyncEvent = { resync: true };
 
@@ -251,8 +273,10 @@ const RESYNC_PAYLOAD = JSON.stringify({
 type Send = (payload: string) => void;
 
 export type ChannelEventHub = {
-  /** Attach a connection for a person. Returns the detach. */
-  register(userId: string, send: Send): () => void;
+  /** Attach a connection for a person. Returns the detach. `close` ends it when they are signed out. */
+  register(userId: string, send: Send, close?: () => void): () => void;
+  /** 别的连接（员工的屏幕和终端）：不收消息，只在他的登录被收回时断开。答「不用管了」。 */
+  closeOnSignOut(userId: string, close: () => void): () => void;
   /** Fan one event out to this instance's own connections. */
   deliver(event: ChannelActivityEvent): void;
   /** Tell every connection to refetch. Everybody, because the lost events named their own members. */
@@ -262,14 +286,28 @@ export type ChannelEventHub = {
 
 export function createChannelEventHub(): ChannelEventHub {
   const connections = new Map<string, Set<Send>>();
+  const closers = new Map<string, Set<() => void>>();
+
+  const closeOnSignOut = (userId: string, close: () => void) => {
+    const own = closers.get(userId) ?? new Set();
+    closers.set(userId, own.add(close));
+    return () => {
+      own.delete(close);
+      if (own.size === 0 && closers.get(userId) === own) closers.delete(userId);
+    };
+  };
 
   return {
-    register(userId, send) {
+    closeOnSignOut,
+
+    register(userId, send, close) {
+      const kept = close && closeOnSignOut(userId, close);
       const existing = connections.get(userId) ?? new Set<Send>();
       existing.add(send);
       connections.set(userId, existing);
 
       return () => {
+        kept?.();
         const remaining = connections.get(userId);
         if (!remaining) return;
         remaining.delete(send);
@@ -280,6 +318,17 @@ export function createChannelEventHub(): ChannelEventHub {
     },
 
     deliver(event) {
+      if (event.signedOut) {
+        for (const userId of event.memberIds)
+          for (const close of [...(closers.get(userId) ?? [])]) {
+            try {
+              close();
+            } catch {
+              // 正在关的，不耽误后面的。
+            }
+          }
+        return;
+      }
       for (const userId of event.memberIds) {
         for (const send of connections.get(userId) ?? []) {
           try {

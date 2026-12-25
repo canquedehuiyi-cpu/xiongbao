@@ -5,6 +5,7 @@ import { computerAccessCheck } from "./agents/computer-access";
 import type { AgentProfileStore } from "./agents/profile-store";
 import type { XiongBaoRole } from "./auth/roles";
 import { botBrowserRequestSeconds } from "./browser/bot-browser";
+import type { ChannelEventHub } from "./channels/events";
 import { websocket as channelSocket } from "./channels/socket";
 import type { ComputerGateway } from "./computer/gateway";
 import { computerSocketPath } from "./computer/stream-path";
@@ -52,6 +53,7 @@ import {
 /** What each proxied socket carries: where to connect inward, and the socket once opened. */
 type StreamData = {
   upstream: string;
+  viewer: string;
   inward?: WebSocket;
   /** Input that arrived before the socket to the computer had opened, sent once it does. */
   early?: string[];
@@ -238,6 +240,8 @@ export function startHttpServer(deps: {
   ) => Promise<{ id: string; name: string; role: XiongBaoRole }>;
   agentProfileStore: AgentProfileStore;
   computerGateway: ComputerGateway | undefined;
+  /** 看屏幕的人登录被收回时，断开他的连接。 */
+  signOuts?: Pick<ChannelEventHub, "closeOnSignOut">;
   /**
    * The tenant's own machines (devices/*): the runner sockets, and the live screens relayed from
    * them. Absent, `/api/runner/ws` is answered by the app like any other path.
@@ -279,7 +283,10 @@ export function startHttpServer(deps: {
     devices,
     app,
     content,
+    signOuts,
   } = deps;
+  /** 每条看屏幕的连接断开以后，不用再替它等「登录被收回」。 */
+  const settled = new WeakMap<object, () => void>();
   // Optional-chained: a test hands in a config of only what it exercises.
   const contentPort = config.content?.port;
   const contentDomain = config.content?.domain?.toLowerCase();
@@ -506,6 +513,16 @@ export function startHttpServer(deps: {
           ).catch(() => ws.close(1008, "Device access could not be verified."));
           return;
         }
+        const viewer = isProxiedStream(ws.data)
+          ? ws.data.viewer
+          : isDeviceScreen(ws.data)
+            ? ws.data.screen.userId
+            : undefined;
+        if (signOuts && viewer)
+          settled.set(
+            ws.data,
+            signOuts.closeOnSignOut(viewer, () => ws.close()),
+          );
         if (devices && isDeviceScreen(ws.data)) {
           try {
             devices.screens.subscribe(ws, ws.data.screen);
@@ -616,6 +633,7 @@ export function startHttpServer(deps: {
           content?.sockets?.close(ws as never, code, reason);
           return;
         }
+        settled.get(ws.data)?.();
         if (devices && isRunnerSocket(ws.data)) {
           // Nothing to record for presence: a device that stops being heard from is offline a minute
           // later. The dispatch channel is different — an entry left behind would accept actions that

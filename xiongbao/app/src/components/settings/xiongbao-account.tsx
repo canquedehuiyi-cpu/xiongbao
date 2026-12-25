@@ -25,6 +25,7 @@ import { authProvidersQueryOptions } from "@/lib/auth/queries";
 import {
   type AccountLink,
   accountLinkQueryOptions,
+  canLink,
   settleAccountLinkMutationOptions,
   startAccountLinkMutationOptions,
 } from "@/lib/xiongbao-account/queries";
@@ -46,15 +47,18 @@ export function linkProblem(value: unknown): LinkProblem | undefined {
 }
 
 function describe(link: AccountLink): string {
-  if (link.account?.disabled)
-    return `已绑定「${link.account.userName}」，但这个熊宝账号停用了。请用原来的方式登录。`;
-  if (link.account && link.ssoRequired)
-    return `已绑定「${link.account.userName}」，但你的组织要求使用单点登录，现在不能用它登录。`;
+  // 绑着的已经注销，就和没绑一样，只是要说一声原来那个怎么了。
+  const bound = link.account?.closed ? null : link.account;
+  if (bound?.disabled)
+    return `已绑定「${bound.userName}」，但这个熊宝账号停用了。请用原来的方式登录。`;
+  if (bound && link.ssoRequired)
+    return `已绑定「${bound.userName}」，但你的组织要求使用单点登录，现在不能用它登录。`;
   if (link.ssoRequired) return "你的组织要求使用单点登录，不能绑定熊宝账号。";
-  if (link.account)
-    return `已绑定「${link.account.userName}」。用它登录，进的就是这个账户。`;
+  if (bound) return `已绑定「${bound.userName}」。用它登录，进的就是这个账户。`;
   if (link.pending)
     return `要绑定「${link.pending.userName}」吗？以后能登录它的人，就能进这个账户。不是你自己的账号，请取消。`;
+  if (link.account)
+    return `原来绑定的「${link.account.userName}」已经注销，不能再用。可以绑定新的熊宝账号，这里的内容都还在。`;
   return "还没有绑定。绑好后，用熊宝账号登录也会进到这个账户；原来的登录方式和内容都不变。";
 }
 
@@ -80,7 +84,9 @@ export function XiongbaoAccountSection({
   const notice =
     settle.error?.message ??
     query.error?.message ??
-    (problem && !link?.account && !link?.pending ? PROBLEMS[problem] : null);
+    (problem && (!link || canLink(link)) && !link?.pending
+      ? PROBLEMS[problem]
+      : null);
   return (
     <SettingsSection id="xiongbao-account" title="熊宝账号">
       <PageRows>
@@ -99,7 +105,7 @@ export function XiongbaoAccountSection({
               </p>
             ) : null}
           </ItemContent>
-          {link && !link.account && !link.ssoRequired ? (
+          {link && canLink(link) ? (
             <ItemActions>
               {link.pending ? (
                 <>

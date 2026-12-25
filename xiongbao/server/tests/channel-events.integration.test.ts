@@ -5,6 +5,7 @@ import { PgRaw } from "drizzle-orm/pg-core/query-builders/raw";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
+  announceSignedOut,
   announceTaskUpdate,
   CHANNEL_ACTIVITY_TOPIC,
   type ChannelActivityEvent,
@@ -69,6 +70,21 @@ describe("channel event hub", () => {
 
     expect(received).toHaveLength(2);
     expect(hub.connectionCount("user-1")).toBe(2);
+  });
+
+  test("登录被收回：断开这个人的每条连接，不把这件事发给页面，别人的不动", () => {
+    const hub = createChannelEventHub();
+    const seen: string[] = [];
+    const note = (name: string) => () => seen.push(name);
+    hub.register("user-1", note("收到"), note("断开甲"));
+    const detach = hub.register("user-1", note("收到"), note("断开乙"));
+    hub.closeOnSignOut("user-1", note("断开屏幕"));
+    hub.register("user-2", note("收到"), note("断开别人"));
+    detach();
+
+    hub.deliver(event({ channelId: "", signedOut: true }));
+
+    expect(seen).toEqual(["断开甲", "断开屏幕"]);
   });
 
   test("a resync reaches every connection, whoever it belongs to", () => {
@@ -401,6 +417,20 @@ function within5s(arrived: Promise<void>) {
  * else would show them a pin they did not make.
  */
 describe("channel change delivery", () => {
+  test("收回登录的消息经数据库传到每个实例，断开这个人的连接", async () => {
+    const hub = createChannelEventHub();
+    const closed = Promise.withResolvers<void>();
+    const id = `user-${randomUUID()}`;
+    hub.register(id, () => closed.reject(new Error("sent")), closed.resolve);
+    const listener = await startChannelActivityListener(databaseUrl, hub);
+    try {
+      await announceSignedOut(database, id);
+      await within5s(closed.promise);
+    } finally {
+      await listener.stop();
+    }
+  });
+
   test("announces a deleted channel to every member, exactly once", async () => {
     const owner = await createTestUser("Deleting Member");
     const other = await createTestUser("Other Member");
