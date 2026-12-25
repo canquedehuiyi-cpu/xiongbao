@@ -13,6 +13,7 @@ import { shortName } from "../brand";
 import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
 import type { DeliveryScope } from "../delivery/types";
+import { isAccessRevoked } from "../tenant/access";
 import type { ReviewModel } from "./policy";
 import {
   type ApprovalQuestions,
@@ -218,6 +219,7 @@ export function createServerApprovalService(deps: {
     },
     {
       review: deps.review,
+      accessRevokedOf: (userId) => isAccessRevoked(database, userId),
       ...(deps.settlement ? { settlement: deps.settlement } : {}),
       ...(deps.externalAgentHirer
         ? { externalAgentHirer: deps.externalAgentHirer }

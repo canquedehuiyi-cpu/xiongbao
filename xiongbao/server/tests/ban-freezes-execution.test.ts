@@ -1,11 +1,24 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  createApprovalResumeTick,
+} from "../src/approvals/resume-sweep";
+import { createApprovalStore } from "../src/approvals/store";
+import { ApprovalRefusedError, approvalAction } from "../src/approvals/types";
+import { createServerApprovalService } from "../src/approvals/wiring";
 import { createDatabase } from "../src/db/client";
-import { registeredDevices, revokedAccess, users } from "../src/db/schema";
+import {
+  registeredDevices,
+  revokedAccess,
+  users,
+  workItems,
+} from "../src/db/schema";
 import { createDeviceStore } from "../src/devices/store";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
+import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -55,13 +68,25 @@ async function seed() {
   });
 }
 
-afterAll(async () => {
-  await runAsTenant("platform", async () => {
-    await database
+const ban = () =>
+  runAsTenant("platform", () =>
+    database
+      .insert(revokedAccess)
+      .values({ email: email.toLowerCase(), revokedBy: `admin-${suite}` })
+      .onConflictDoNothing(),
+  );
+const liftBan = () =>
+  runAsTenant("platform", () =>
+    database
       .delete(revokedAccess)
-      .where(eq(revokedAccess.email, email.toLowerCase()));
-  });
+      .where(eq(revokedAccess.email, email.toLowerCase())),
+  );
+
+afterAll(async () => {
+  await liftBan();
   await runAsTenant(tenant, async () => {
+    if (asked.length)
+      await database.delete(workItems).where(inArray(workItems.key, asked));
     await database
       .delete(registeredDevices)
       .where(eq(registeredDevices.tenantId, tenant));
@@ -110,4 +135,159 @@ test("an empty id is not a ban", async () => {
   // The callers pass whatever a token or a context resolved to. An empty string means nobody, and
   // reading it as "banned" would freeze the whole deployment rather than one workspace.
   expect(await isAccessRevoked(database, "")).toBe(false);
+});
+
+/*
+ * An action that waited for the person, approved, and carried out by the server's own loop: a cloud
+ * computer, git, or an app an administrator connected, none of which is behind the device token above.
+ */
+const approvals = createServerApprovalService({
+  storedApprovals: createApprovalStore(database),
+  config: { keyEncryptionKey: Buffer.alloc(32, 7).toString("base64") },
+  database,
+  settlement: "database",
+  // Telling the person's channel and resuming a call in the browser are not part of this.
+} as unknown as Parameters<typeof createServerApprovalService>[0]);
+/** Every approval opened here, whose work item the decision left on the shared queue. */
+const asked: string[] = [];
+/** The approvals whose action was carried out, and the ones whose conversation went on. */
+const carriedOut: string[] = [];
+const continued: string[] = [];
+
+async function askFirst(): Promise<string> {
+  const call = randomUUID();
+  const request = await runAsTenant(tenant, () =>
+    createApprovalStore(database).open(
+      approvalAction({
+        actorId: tenant,
+        botId: `bot-${suite}`,
+        toolRef: "calendar/create_event",
+        effect: "write",
+        scope: "Calendar",
+        args: { title: call },
+        continuation: {
+          runId: `run-${call}`,
+          threadId: `thread-${call}`,
+          toolCallId: call,
+          toolName: "create_event",
+          args: { title: call },
+          messages: [],
+          state: {},
+          context: [],
+          forwardedProps: {},
+        },
+      }),
+    ),
+  );
+  asked.push(request.id);
+  return request.id;
+}
+const approve = (id: string) =>
+  runAsTenant(tenant, () =>
+    approvals.decide(tenant, id, "allow_once", "wechat"),
+  );
+const approvalOf = (id: string) =>
+  runAsTenant(tenant, () => approvals.store.get(tenant, id));
+
+/** The server's loop taking up this one decision, off a queue that holds nothing else. */
+async function resumeLoopTakes(id: string): Promise<string[]> {
+  const calls: string[] = [];
+  let waiting = true;
+  await createApprovalResumeTick({
+    approvalQueue: {
+      claim: async () => {
+        if (!waiting) return [];
+        waiting = false;
+        return [
+          {
+            kind: "approval.resume",
+            key: id,
+            tenantId: tenant,
+            payload: {
+              ownerUserId: tenant,
+              approvalId: id,
+              threadId: `thread-${id}`,
+            },
+            attempts: 1,
+          },
+        ];
+      },
+      finish: async () => Boolean(calls.push("finish")),
+      release: async () => Boolean(calls.push("release")),
+    } as unknown as WorkQueue,
+    approvalOwner: `ban-${suite}`,
+    approvalService: approvals,
+    executeApprovedAction: async (action) => {
+      // As every tool does: the gate is asked first, and the check before the run stops there.
+      await approvals.gate(action);
+      carriedOut.push(id);
+      return "created";
+    },
+    database,
+    groupConversations: {
+      continueWaiting: async (approvalId: string) => {
+        continued.push(approvalId);
+        return { replyText: "" };
+      },
+    },
+  } as unknown as Parameters<typeof createApprovalResumeTick>[0])();
+  return calls;
+}
+
+test("an open account's approved action is carried out, and its conversation goes on", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await approve(id);
+
+  expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+  expect(carriedOut).toContain(id);
+  expect(continued).toContain(id);
+  expect((await approvalOf(id)).status).toBe("completed");
+});
+
+test("an action approved before the ban is not carried out after it, nor once the ban is lifted", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await approve(id);
+  await ban();
+
+  expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+  expect(carriedOut).not.toContain(id);
+  expect(continued).not.toContain(id);
+  // Kept, with the reason, for the person to read when they are let back in.
+  expect(await approvalOf(id)).toMatchObject({
+    status: "completed",
+    result: { error: APPROVAL_ACCESS_REVOKED },
+  });
+
+  // Nothing is made up for later: an approval this old may no longer be what they want.
+  await liftBan();
+  await resumeLoopTakes(id);
+  expect(carriedOut).not.toContain(id);
+  expect(continued).not.toContain(id);
+});
+
+test("a banned person's answer in a chat app decides nothing, and the request still waits for them", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await ban();
+
+  const refused = await approve(id).catch((error: unknown) => error);
+
+  expect(refused).toBeInstanceOf(ApprovalRefusedError);
+  // In Chinese, or the chat app says something vaguer in its place (`delivery/wechat/decisions.ts`).
+  expect((refused as Error).message).toMatch(/[\u4e00-\u9fff]/u);
+  expect(await approvalOf(id)).toMatchObject({
+    status: "pending",
+    decision: null,
+  });
+
+  await liftBan();
+  await approve(id);
+  expect((await approvalOf(id)).status).toBe("approved");
 });

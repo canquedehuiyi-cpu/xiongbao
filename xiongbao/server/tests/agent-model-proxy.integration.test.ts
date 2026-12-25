@@ -11,6 +11,7 @@ import {
   credentials,
   modelRegistry,
   modelTokenCalls,
+  revokedAccess,
   usageCounters,
   users,
 } from "../src/db/schema";
@@ -323,6 +324,28 @@ describe("the model proxy against the real tables", () => {
         .set({ revokedAt: null })
         .where(eq(credentials.id, library.credentialId)),
     );
+  });
+
+  test("a banned hirer's employee gets no more model, on a pass it already holds", async () => {
+    // Whatever is running on their computer keeps its pass for 12 hours, and the word to stop may
+    // never have reached it.
+    const claims = { tenantId: tenantA, agentId: ids.codex };
+    const email = `${tenantA}@example.test`;
+    const before = seen.length;
+    await runAsTenant("platform", () =>
+      database.insert(revokedAccess).values({ email, revokedBy: marker }),
+    );
+    try {
+      expect((await call(claims)).status).toBe(403);
+      expect((await call(claims, "messages")).status).toBe(403);
+      expect(seen.length).toBe(before);
+    } finally {
+      await runAsTenant("platform", () =>
+        database.delete(revokedAccess).where(eq(revokedAccess.email, email)),
+      );
+    }
+    // The ban, not a revoked pass.
+    expect((await call(claims)).status).toBe(200);
   });
 
   test("deleting the employee takes its pass away at once", async () => {

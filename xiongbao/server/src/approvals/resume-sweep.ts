@@ -17,6 +17,7 @@ import {
 import type { DeliveryScope } from "../delivery/types";
 import { APPROVAL_RESUME_GATED_REASON } from "../recovery/abandoned-work";
 import type { ResponsibilityStore } from "../responsibilities/types";
+import { isAccessRevoked } from "../tenant/access";
 import {
   assertPersonTenant,
   runAsClaimedTenant,
@@ -29,6 +30,10 @@ import {
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
+
+/** What the person reads on an approved action that was not carried out because their access was revoked. */
+export const APPROVAL_ACCESS_REVOKED =
+  "这个账号的访问权限已被收回，这一步没有执行。";
 
 /**
  * What a one-to-one conversation is told when the turn an approval carried on started and then failed.
@@ -497,14 +502,17 @@ export function createApprovalResumeTick(deps: {
               if (failedAfterStart !== undefined) throw failedAfterStart;
             };
             const resumeDependencies: ApprovalResumeDependencies = {
-              // Asked before the action runs: with Use Bots off, or the Bot's model off the allowlist,
-              // nothing is carried out and the refusal is final rather than retried.
-              refusal: (action) =>
-                headlessTurnRefusal({
-                  ownerUserId: action.actorId,
-                  agentId: action.botId,
-                  threadId: action.threadId,
-                }),
+              // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
+              // Bot's model off the allowlist, nothing is carried out and the refusal is final rather
+              // than retried.
+              refusal: async (action) =>
+                (await isAccessRevoked(database, action.actorId))
+                  ? APPROVAL_ACCESS_REVOKED
+                  : headlessTurnRefusal({
+                      ownerUserId: action.actorId,
+                      agentId: action.botId,
+                      threadId: action.threadId,
+                    }),
               validate: (action) =>
                 approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
