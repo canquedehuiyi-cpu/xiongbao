@@ -177,6 +177,9 @@ const store = createPhoneTaskStore({
   },
 });
 
+const stateOf = (response: Response) =>
+  new URL(response.headers.get("location") ?? "").searchParams.get("state");
+
 /** 一个浏览器：自己的 cookie，自己的登录。 */
 function browser() {
   const jar = new Map<string, string>();
@@ -221,6 +224,10 @@ function browser() {
     const text = await response.text();
     return { status: response.status, ...(text ? JSON.parse(text) : {}) };
   };
+  const arrive = async (ticket: string, query = "") =>
+    (await call(`/enter?aigc_ticket=${ticket}&redirect=/${query}`)).headers.get(
+      "location",
+    );
   return {
     jar,
     json,
@@ -236,11 +243,14 @@ function browser() {
           auth.api.getSession({ headers: new Headers(headers()) }),
         )
       )?.user.id,
-    /** 从 AIGC 带着票据回来，答落到哪一页。 */
-    enter: async (ticket: string) =>
-      (await call(`/enter?aigc_ticket=${ticket}&redirect=/`)).headers.get(
-        "location",
-      ),
+    /** 去 AIGC 登录一趟，带着票据和 `state` 回来，答落到哪一页。 */
+    enter: async (ticket: string) => {
+      const linking = jar.has("xiongbao_account_link") ? "?link=1" : "";
+      const state = stateOf(await call(`/start${linking}`));
+      return arrive(ticket, `&state=${state}`);
+    },
+    /** 直接打开一个带票据的地址，不管是谁给的。 */
+    arrive,
     start: (password: string | null = PASSWORD) =>
       json("/link/start", password === null ? {} : { password }),
     confirm: () => json("/link/confirm", {}),
@@ -378,8 +388,9 @@ test("绑好后用熊宝账号进的就是原来的工作区，原来的数据�
     status: 200,
     next: "/api/xiongbao-account/start?link=1",
   });
-  expect((await user.call("/start?link=1")).headers.get("location")).toBe(
-    "https://aigc.example/?open=employee",
+  const login = await user.call("/start?link=1");
+  expect(login.headers.get("location")).toBe(
+    `https://aigc.example/?open=employee&state=${stateOf(login)}`,
   );
   expect(await user.enter(ticketFor(id))).toBe(CONFIRM_PAGE);
   // 带票据回来只是记下账号：没有绑上，没有换人登录，也没有建新用户。
@@ -525,7 +536,7 @@ test("超时才回来或才确认的，不绑也不悄悄登录成新用户", as
   expect(await late.whoAmI()).toBe((await holderOf(id)) ?? "");
 });
 
-test("刷新回来那一页没事；中间塞进来另一个账号就整次作废", async () => {
+test("同一个账号再来一趟没事；中途换成另一个账号就整次作废", async () => {
   const [mine, theirs] = [newAccount("我的"), newAccount("别人的")];
   const user = await oldUser();
   await user.start();
@@ -537,6 +548,63 @@ test("刷新回来那一页没事；中间塞进来另一个账号就整次作�
   expect((await user.confirm()).code).toBe("expired");
   expect(await holderOf(mine)).toBeUndefined();
   expect(await holderOf(theirs)).toBeUndefined();
+});
+
+test("绑定途中打开别人带票据的链接，绑不上他的账号，也打不断自己的", async () => {
+  const [mine, theirs] = [newAccount("我的"), newAccount("别人的")];
+  const bait = ticketFor(theirs);
+  const foreign = stateOf(await browser().call("/start")) ?? "";
+  const user = await oldUser();
+  await user.start();
+  const state = stateOf(await user.call("/start?link=1"));
+
+  // 链接里没有 state：不用那张票据，自己再走一趟，还是在绑定。
+  const again = new URL((await user.arrive(bait)) ?? "");
+  expect(again.origin).toBe("https://aigc.example");
+  expect(again.searchParams.get("state")).not.toBe(state);
+  expect((await user.status()).pending).toBeNull();
+  const query = `&state=${again.searchParams.get("state")}`;
+  const ticket = ticketFor(mine);
+  expect(await user.arrive(ticket, query)).toBe(CONFIRM_PAGE);
+  // 刷新回来那一页，或者这时再点开那个链接：等确认的还是自己的账号。
+  for (const [each, with_] of [
+    [ticket, query],
+    [bait, `&state=${foreign}`],
+    [bait, "&state="],
+  ] as const) {
+    expect(await user.arrive(each, with_)).toBe(CONFIRM_PAGE);
+    expect((await user.status()).pending).toEqual({ userName: "我的" });
+  }
+  expect((await user.confirm()).account).toEqual({ userName: "我的" });
+  expect(await holderOf(mine)).toBe(user.id);
+
+  // 还没有记下账号时，带着别人的 state 来：不绑，也不登录成他。
+  const other = await oldUser();
+  await other.start();
+  await other.call("/start?link=1");
+  expect(await other.arrive(bait, `&state=${foreign}`)).toBe(
+    backWith("expired"),
+  );
+  expect(await other.whoAmI()).toBe(other.id);
+  expect(await holderOf(theirs)).toBeUndefined();
+  expect(await autoUserOf(theirs)).toBeUndefined();
+  // 那张票据从头到尾没有拿去换。
+  expect(aigc.tickets.has(bait)).toBe(true);
+});
+
+test("AIGC 没把 state 带回来：补走一趟还是没有，就回设置页说过期", async () => {
+  const id = newAccount();
+  const user = await oldUser();
+  await user.start();
+  await user.call("/start?link=1");
+  const ticket = ticketFor(id);
+  expect(new URL((await user.arrive(ticket)) ?? "").origin).toBe(
+    "https://aigc.example",
+  );
+  expect(await user.arrive(ticket)).toBe(backWith("expired"));
+  expect(await user.whoAmI()).toBe(user.id);
+  expect(aigc.tickets.has(ticket)).toBe(true);
+  expect(await autoUserOf(id)).toBeUndefined();
 });
 
 test("账号停用或 AIGC 连不上，回设置页说明原因，不绑", async () => {

@@ -219,9 +219,10 @@ export function createAccountLinking(deps: {
     /**
      * 从 AIGC 带着票据回来：换成账号，记在这次绑定上，等本人确认。不登录、不建用户。
      *
-     * 只认第一个账号。后来又来一个不同的，说明中间有人塞进了别的登录链接，整次作废。
+     * 只认第一个账号。后来又来一个不同的，分不清本人要绑哪一个，整次作废。没有可信的票据（undefined）就不去换：
+     * 账号已经记下的照常往下走，没有的算过期。
      */
-    arrive: (token: string, ticket: string): Promise<LinkArrival> =>
+    arrive: (token: string, ticket: string | undefined): Promise<LinkArrival> =>
       asPlatform(async () => {
         const [open] = await database
           .select({ id: verifications.id })
@@ -231,7 +232,7 @@ export function createAccountLinking(deps: {
         if (!open) return "expired";
         let account: AccountUser | undefined;
         try {
-          account = await deps.client.exchange(ticket);
+          if (ticket) account = await deps.client.exchange(ticket);
         } catch (error) {
           if (error instanceof AccountUnreachableError) return "unavailable";
           if (!(error instanceof AccountRefusedError)) throw error;

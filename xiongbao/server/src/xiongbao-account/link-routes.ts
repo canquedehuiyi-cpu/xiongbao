@@ -146,11 +146,14 @@ export function createLinkArrival(deps: {
     /** 平常的登录：放下没走完的绑定，免得把这次登录当成绑定。 */
     forget: (context: Context) =>
       deleteCookie(context, LINK_COOKIE, { path: ACCOUNT_ROUTE }),
-    /** 在绑定就记下账号、答去设置页；不在就答 undefined，照常登录。 */
+    /**
+     * 在绑定就记下账号、答去设置页；不在就答 undefined，照常登录。`state` 对不上的票据不给进来（undefined）：
+     * 那可能是别人发来的链接。
+     */
     async arrive(context: Context, ticket: string | undefined) {
       if (getCookie(context, LINK_COOKIE) === undefined) return undefined;
       const token = tokenOf(context);
-      if (!token || !ticket) return back(context, "expired");
+      if (!token) return back(context, "expired");
       return back(context, await deps.linking.arrive(token, ticket));
     },
   };

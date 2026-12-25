@@ -7762,6 +7762,7 @@ await startupLifecycle.run(async (startup) => {
       PHONE_MCP_ROUTE,
       createPhoneMcpRoutes({
         key: config.phoneTasks.key,
+        enabled: config.phoneTasks.enabled,
         accounts: accountService,
         store: phoneTaskStore,
         runner: phoneTaskRunner,

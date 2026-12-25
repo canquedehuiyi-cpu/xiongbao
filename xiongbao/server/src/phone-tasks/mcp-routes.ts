@@ -40,6 +40,7 @@ const MISSING = "没有这个熊宝账号。";
 const UNAVAILABLE = "暂时核对不了熊宝账号，请稍后再试。";
 
 const ERRORS = {
+  paused: "手机任务暂时关闭，请稍后再试。",
   not_found: "没有这件任务，或者内容已经清空。",
   request_conflict: "这个请求编号已经用过，内容不一样。请换一个编号。",
   too_many_active: "还有任务没做完，等它们结束再派新的。",
@@ -52,6 +53,7 @@ const FAILURES: Record<string, string> = {
   timeout: "时间到了还没做完，请把要求说得更具体再试。",
   budget: "可用的模型额度用完了。",
   no_answer: "没有写出内容，请换个说法再试。",
+  paused: "手机任务暂时关闭，这件没有做完。",
   interrupted: "服务中断，任务没有做完，请重新派一次。",
 };
 const FAILED = "没有做成，请稍后再试。";
@@ -71,6 +73,8 @@ const READ = { readOnlyHint: true, openWorldHint: false } as const;
 
 export type PhoneMcpDeps = {
   key: string;
+  /** 总开关：关着时不收新任务，别的照常。 */
+  enabled: boolean;
   accounts: Pick<AccountService, "resolve">;
   store: PhoneTaskStore;
   runner: Pick<PhoneTaskRunner, "kick" | "cancel">;
@@ -119,6 +123,7 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
     async () => {
       const usage = await store.usage(userId);
       return answer({
+        enabled: deps.enabled,
         plan: usage.plan,
         today: { ...usage.today, resetsAt: usage.today.resetsAt.toISOString() },
         month: usage.month,
@@ -144,6 +149,7 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
       },
     },
     async (input) => {
+      if (!deps.enabled) return refusal("paused");
       // 核对不了账号是不是停用了，就先不花钱。
       if (!account.verified) return refusal("account_unavailable");
       let created: Awaited<ReturnType<PhoneTaskStore["create"]>>;

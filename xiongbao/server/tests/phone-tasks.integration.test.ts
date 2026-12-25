@@ -28,6 +28,7 @@ import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
+import { phoneTasksConfig } from "../src/xiongbao-account/config";
 import { createAccountRoutes } from "../src/xiongbao-account/routes";
 import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
@@ -52,6 +53,7 @@ const aigc = {
   tickets: new Map<string, string>(),
   plans: new Map<string, { plan: string; expiresAt: number | null }>(),
   calls: 0,
+  paths: new Set<string>(),
 };
 function newAccount(userName = "熊宝用户12345678") {
   const id = randomUUID();
@@ -71,6 +73,7 @@ async function aigcFetch(url: string, init: RequestInit): Promise<Response> {
     return Response.json({ message: "服务密钥无效" }, { status: 401 });
   const body = JSON.parse(String(init.body)) as Record<string, string>;
   const path = new URL(url).pathname.split("/").at(-1);
+  aigc.paths.add(path ?? "");
   let id = body.userId ?? "";
   if (path === "exchange") {
     id = aigc.tickets.get(body.ticket ?? "") ?? "";
@@ -155,7 +158,7 @@ const searchTool: GrantedTool = {
   execute: async (args) => search(String((args as { query: string }).query)),
 } as GrantedTool;
 const { phoneTaskToolsNow } = await import("../src/phone-tasks/turn-scope");
-const runner = createPhoneTaskRunner({
+const runnerDeps: Parameters<typeof createPhoneTaskRunner>[0] = {
   store,
   queue: createWorkQueue(database),
   owner: `test-${randomUUID()}`,
@@ -165,18 +168,21 @@ const runner = createPhoneTaskRunner({
   },
   webTools: async () => [searchTool],
   isRevoked: (id) => isAccessRevoked(database, id),
-  config: { timeoutMs: 5_000, webCalls: 2 },
+  config: { enabled: true, timeoutMs: 5_000, webCalls: 2 },
   beatMs: 20,
-});
-const phone = createPhoneMcpRoutes({
+};
+const runner = createPhoneTaskRunner(runnerDeps);
+const phoneDeps = {
   key: PHONE_KEY,
+  enabled: true,
   accounts: service,
   store,
   runner,
-});
+};
+const phone = createPhoneMcpRoutes(phoneDeps);
 
 const openClients: Client[] = [];
-async function clientFor(accountId: string, key = PHONE_KEY) {
+async function clientFor(accountId: string, key = PHONE_KEY, routes = phone) {
   const client = new Client({ name: "phone-server", version: "1" });
   await client.connect(
     new StreamableHTTPClientTransport(new URL("http://phone.test/"), {
@@ -186,7 +192,7 @@ async function clientFor(accountId: string, key = PHONE_KEY) {
           "x-xiongbao-user-id": accountId,
         },
       },
-      fetch: async (url, init) => phone.request(String(url), init),
+      fetch: async (url, init) => routes.request(String(url), init),
     }),
   );
   openClients.push(client);
@@ -224,10 +230,28 @@ const userOf = async (accountId: string) => {
   if (!link) throw new Error("no link");
   return link.userId;
 };
-const enter = (ticket: string, query = "&redirect=/", cookie = "") =>
+/** 走完一次登录：先 `start` 拿 `state`，再带着票据回来。 */
+const begin = async (redirect = "") => {
+  const response = await enterRoutes.request(`/start${redirect}`);
+  const login = new URL(response.headers.get("location") ?? "");
+  return {
+    login,
+    state: login.searchParams.get("state") ?? "",
+    cookie: cookieOf(response),
+  };
+};
+const arrive = (ticket: string, query: string, cookie = "") =>
   enterRoutes.request(`/enter?aigc_ticket=${ticket}${query}`, {
     headers: { cookie },
   });
+const enter = async (
+  ticket: string,
+  query = "&redirect=/",
+  started = begin(),
+) => {
+  const { state, cookie } = await started;
+  return arrive(ticket, `${query}&state=${state}`, cookie);
+};
 const cookieOf = (response: Response) =>
   response.headers
     .getSetCookie()
@@ -286,11 +310,13 @@ test("一张票据登录一次，第二次打不开；再来还是同一个人",
 
 test("登录完回到原来那一页，但不会被带去别的网站", async () => {
   const id = newAccount();
-  const start = await enterRoutes.request("/start?redirect=/tasks?x=1");
-  expect(start.headers.get("location")).toBe(
-    "https://aigc.example/?open=employee",
+  const started = begin("?redirect=/tasks?x=1");
+  const { login, state } = await started;
+  expect(state).toMatch(/^[a-f0-9]{64}$/);
+  expect(login.toString()).toBe(
+    `https://aigc.example/?open=employee&state=${state}`,
   );
-  const back = await enter(ticketFor(id), "&redirect=/", cookieOf(start));
+  const back = await enter(ticketFor(id), "&redirect=/", started);
   expect(back.headers.get("location")).toBe(`${APP}/tasks?x=1`);
   for (const bad of [
     "//evil.test",
@@ -303,6 +329,50 @@ test("登录完回到原来那一页，但不会被带去别的网站", async ()
         await enter(ticketFor(id), `&redirect=${encodeURIComponent(bad)}`)
       ).headers.get("location"),
     ).toBe(`${APP}/`);
+});
+
+test("打开别人带票据的链接，不会登录成那个人", async () => {
+  const theirs = newAccount("别人");
+  const signedIn = (response: Response) =>
+    /session_token/.test(cookieOf(response));
+  const at = (response: Response) =>
+    new URL(response.headers.get("location") ?? "");
+  const ticket = ticketFor(theirs);
+
+  // 直接点开：不用这张票据，改走一趟自己的登录。
+  const opened = await arrive(ticket, "&redirect=/tasks");
+  expect(signedIn(opened)).toBe(false);
+  expect(at(opened).origin).toBe("https://aigc.example");
+  expect(aigc.tickets.has(ticket)).toBe(true);
+
+  // 链接里编一个 state，或者用别人自己那次登录的 state：对不上这个浏览器，都拒绝。
+  const { state } = await begin();
+  const mine = await begin();
+  for (const [query, cookie] of [
+    [`&state=${state}`, ""],
+    [`&state=${state}`, mine.cookie],
+    ["&state=", mine.cookie],
+    ["&state=x", "xiongbao_account_state=x"],
+  ] as const) {
+    const refused = await arrive(ticket, query, cookie);
+    expect(refused.headers.get("location")).toBe(`${APP}/sign?account=expired`);
+    expect(signedIn(refused)).toBe(false);
+  }
+  expect(aigc.tickets.has(ticket)).toBe(true);
+
+  // 从 AIGC 点进来的人走完补的那一趟，登录成自己，回到要去的那一页。
+  const me = newAccount("我");
+  const back = await arrive(
+    ticketFor(me),
+    `&redirect=/&state=${at(opened).searchParams.get("state")}`,
+    cookieOf(opened),
+  );
+  expect(back.headers.get("location")).toBe(`${APP}/tasks`);
+  expect((await whoIs(cookieOf(back)))?.user.name).toBe("我");
+
+  // AIGC 没把 state 带回来：补走一趟还是没有就停下，不来回跳。
+  const stuck = await arrive(ticketFor(me), "&redirect=/", cookieOf(opened));
+  expect(stuck.headers.get("location")).toBe(`${APP}/sign?account=expired`);
 });
 
 test("同名邮箱不合并，也没人能用密码占熊宝账号的地址", async () => {
@@ -675,4 +745,75 @@ test("服务断在排队之前，巡查会补上；没人管的收成失败", as
   );
   await runner.sweep();
   expect((await store.get(userId, dead.id))?.errorCode).toBe("interrupted");
+});
+
+test("总开关关着：不收新任务、不再开工，仍能查、取、取消和删除", async () => {
+  const id = newAccount();
+  const open = await clientFor(id);
+  const done = await open("createTask", task());
+  await runner.idle();
+  const userId = await userOf(id);
+  const { task: waiting } = await store.create(userId, {
+    requestId: randomUUID(),
+    kind: "research",
+    request: "关之前派的",
+  });
+  await runAsTenant(userId, () =>
+    database
+      .update(phoneTasks)
+      .set({ updatedAt: new Date(Date.now() - 2 * MINUTE) })
+      .where(eq(phoneTasks.id, waiting.id)),
+  );
+  const stopped = createPhoneTaskRunner({
+    ...runnerDeps,
+    config: { ...runnerDeps.config, enabled: false },
+  });
+  const call = await clientFor(
+    id,
+    PHONE_KEY,
+    createPhoneMcpRoutes({ ...phoneDeps, enabled: false, runner: stopped }),
+  );
+  turns.length = 0;
+  expect((await open("getQuota")).enabled).toBe(true);
+  const before = await call("getQuota");
+  expect(before.enabled).toBe(false);
+  expect((await call("createTask", task())).error.code).toBe("paused");
+  await stopped.sweep();
+  await stopped.idle();
+  expect(turns).toHaveLength(0);
+  expect((await call("getTask", { taskId: waiting.id })).error.code).toBe(
+    "paused",
+  );
+  expect((await call("getQuota")).today).toEqual(before.today);
+  expect((await call("getTask", { taskId: done.taskId })).result.content).toBe(
+    "好了",
+  );
+  expect((await call("cancelTask", { taskId: done.taskId })).status).toBe(
+    "succeeded",
+  );
+  expect((await call("deleteTask", { taskId: done.taskId })).deleted).toBe(
+    true,
+  );
+});
+
+test("默认每人每天 10 次、同时 2 件；总开关写错就不启动", () => {
+  const read = (extra: Record<string, string> = {}) =>
+    phoneTasksConfig({ PHONE_MCP_KEY: PHONE_KEY, ...extra });
+  expect(phoneTasksConfig({})).toBeUndefined();
+  expect(read()).toMatchObject({ enabled: true, maxActive: 2 });
+  expect([...(read()?.perDay ?? [])]).toEqual([["default", 10]]);
+  expect(read({ PHONE_TASKS_ENABLED: "false" })?.enabled).toBe(false);
+  expect(() => read({ PHONE_TASKS_ENABLED: "off" })).toThrow(
+    "PHONE_TASKS_ENABLED",
+  );
+});
+
+test("派任务不碰余额：只向账号服务问身份和会员档位", async () => {
+  aigc.paths.clear();
+  const id = newAccount();
+  const call = await clientFor(id);
+  await call("createTask", task());
+  await call("createTask", task("写一份请假条", "document"));
+  await runner.idle();
+  expect([...aigc.paths].sort()).toEqual(["entitlement", "user"]);
 });

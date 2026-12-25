@@ -47,7 +47,7 @@ export function createPhoneTaskRunner(deps: {
   /** 这个人的小管家能用的搜索和读网页；他关掉的不在里面。 */
   webTools: (ownerId: string, agentId: string) => Promise<GrantedTool[]>;
   isRevoked: (ownerId: string) => Promise<boolean>;
-  config: Pick<PhoneTasksConfig, "timeoutMs" | "webCalls">;
+  config: Pick<PhoneTasksConfig, "enabled" | "timeoutMs" | "webCalls">;
   beatMs?: number;
 }) {
   const { store, queue, config } = deps;
@@ -259,7 +259,13 @@ export function createPhoneTaskRunner(deps: {
     /** 一分钟一次：接上被打断的，收掉没人管的，清掉过期的。 */
     async sweep(): Promise<void> {
       for (const task of await store.quiet(QUIET_MS)) {
-        if (Date.now() - task.updatedAt.getTime() > LOST_MS)
+        // 总开关关着：关之前没做完的收成失败，不再花钱。
+        if (!config.enabled)
+          await store.finish(task.ownerId, task.id, {
+            status: "failed",
+            errorCode: "paused",
+          });
+        else if (Date.now() - task.updatedAt.getTime() > LOST_MS)
           await store.finish(task.ownerId, task.id, {
             status: "failed",
             errorCode: "interrupted",
@@ -267,7 +273,7 @@ export function createPhoneTaskRunner(deps: {
         // 建好任务、还没排队就断了的，这里补排；已经排着的不会重复。
         else await offer(task.ownerId, task.id);
       }
-      startSoon();
+      if (config.enabled) startSoon();
       await store.purgeExpired();
       await queue.purge({
         kind: PHONE_TASK_KIND,
