@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import { AGENT_MODEL_TOKEN_TTL_MS } from "../src/agents/model-proxy/token";
 import {
   APPROVAL_ACCESS_REVOKED,
   createApprovalResumeTick,
@@ -15,6 +16,7 @@ import {
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
 import { automationFiringInitiator } from "../src/automations/waker-executor";
+import { MAX_SESSION_AGE_MS } from "../src/content/token";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -28,8 +30,12 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { createDeliveryStore } from "../src/delivery/store";
 import { createDeviceStore } from "../src/devices/store";
-import { isAccessRevoked } from "../src/tenant/access";
+import { retireOwnedAccounts } from "../src/identity/retire";
+import { createPeopleStore } from "../src/people/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { isAccessRevoked, LONGEST_PASS_MS } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -142,6 +148,103 @@ test("a banned workspace's device token stops being accepted, so its queue canno
   });
   const restored = await devices.deviceForToken(token);
   expect(restored?.deviceId).toBe(`dev-${suite}`);
+});
+
+/*
+ * Which of the two it was decides what the return brings back. A suspension is a pause: the computer
+ * reconnects by itself. A removal is for good: whoever is let back in pairs the computer again, and
+ * finds it as it was.
+ */
+test("a suspended person's computer comes back with them, a removed person's has to be paired again", async () => {
+  await seed();
+  const people = createPeopleStore(database, [], async (userId) => {
+    const { retired } = await retireOwnedAccounts({
+      plugins: async () => ({ retired: 0 }),
+      identities: async () => 0,
+      devices: () => devices.unpairAll(userId),
+    });
+    return { retired };
+  });
+  const operator = { id: `operator-${suite}`, email: "operator@acme.test" };
+  const listed = async () => (await devices.list(tenant)).map((row) => row.id);
+  const before = await listed();
+
+  await suspendTenant(database, tenant, operator);
+  expect(await devices.deviceForToken(token)).toBeNull();
+  await restoreTenant(database, tenant);
+  expect((await devices.deviceForToken(token))?.deviceId).toBe(`dev-${suite}`);
+
+  await runAsTenant("platform", () => people.revoke(tenant, operator.id));
+  await people.retireOwned(tenant, operator.id);
+  await runAsTenant("platform", () => people.restore(tenant));
+  expect(await isAccessRevoked(database, tenant)).toBe(false);
+  expect(await devices.deviceForToken(token)).toBeNull();
+  expect(await listed()).toEqual(before);
+
+  const { code } = await devices.mintPairCode(tenant, tenant);
+  const paired = await devices.redeemPairCode({
+    code,
+    deviceId: `dev-${suite}`,
+    name: "Studio desktop",
+    platform: null,
+  });
+  expect(paired?.device.id).toBe(before[0]);
+  expect((await devices.deviceForToken(paired?.token ?? ""))?.deviceId).toBe(
+    `dev-${suite}`,
+  );
+  // Back to the token the cases below hold.
+  await runAsTenant(tenant, () =>
+    database
+      .update(registeredDevices)
+      .set({ tokenHash: createHash("sha256").update(token).digest("hex") })
+      .where(eq(registeredDevices.tenantId, tenant)),
+  );
+});
+
+test("a pairing code from before a suspension pairs nothing after it", async () => {
+  await seed();
+  const pair = (code: string) =>
+    devices.redeemPairCode({
+      code,
+      deviceId: `other-${suite}`,
+      name: "Somebody's laptop",
+      platform: null,
+    });
+  const { code } = await devices.mintPairCode(tenant, tenant);
+  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await restoreTenant(database, tenant);
+  expect(await pair(code)).toBeNull();
+  const fresh = await devices.mintPairCode(tenant, tenant);
+  expect(await pair(fresh.code)).not.toBeNull();
+});
+
+test("a phone signed in before a suspension is sent nothing until it signs in again", async () => {
+  await seed();
+  const deliveries = createDeliveryStore(database);
+  const register = () =>
+    runAsTenant(tenant, () =>
+      deliveries.registerDevice({
+        id: `phone-${suite}`,
+        ownerUserId: tenant,
+        token: `ExponentPushToken[${suite}]`,
+        projectId: suite,
+        platform: "ios",
+      }),
+    );
+  const phones = async () =>
+    (await runAsTenant(tenant, () => deliveries.devices(tenant))).length;
+  await register();
+  expect(await phones()).toBe(1);
+  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await restoreTenant(database, tenant);
+  expect(await phones()).toBe(0);
+  await register();
+  expect(await phones()).toBe(1);
+});
+
+test("the moment of a return outlives everything handed out before it", () => {
+  expect(LONGEST_PASS_MS).toBeGreaterThanOrEqual(AGENT_MODEL_TOKEN_TTL_MS);
+  expect(LONGEST_PASS_MS).toBeGreaterThanOrEqual(MAX_SESSION_AGE_MS);
 });
 
 test("an empty id is not a ban", async () => {

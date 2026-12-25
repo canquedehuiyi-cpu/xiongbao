@@ -22,6 +22,7 @@ import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { revokedAccess, userRoles, users } from "../db/schema";
+import { endEarlierAccess } from "../tenant/access";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { roleForEmail } from "./roles";
 
@@ -119,6 +120,8 @@ export async function reconcileDirectoryState(
     .limit(1);
   // An administrator's removal stands until an administrator lifts it.
   if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
+    // Before the ban goes, so that nothing it had stopped starts again by itself.
+    await endEarlierAccess(deps.database, state.userId);
     await deps.database
       .delete(revokedAccess)
       .where(eq(revokedAccess.email, normalized));

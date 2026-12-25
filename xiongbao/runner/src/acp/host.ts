@@ -105,8 +105,9 @@ import { permissionFacts } from "./paths";
  * temporary folder that is deleted when its process goes away, never the owner's `~/.codex`. The
  * pass lives in the process's environment, so a process is kept only while it is still good: one that
  * has run to within `MODEL_REFRESH_MS` of its pass's expiry, and is idle, is replaced by the next open
- * that brings a new one. An open with no `model` (an older server, an employee with no model of its
- * own) starts the agent on the owner's own settings, as before.
+ * that brings a new one, and so is an idle one whose pass that open says is void (`voidBefore`). An
+ * open with no `model` (an older server, an employee with no model of its own) starts the agent on the
+ * owner's own settings, as before.
  *
  * SESSIONS. Each employee's session id for a thread is remembered for the life of the runner. When a new process
  * starts for a thread and the agent can load sessions, the remembered id (else the server's
@@ -243,6 +244,8 @@ type Proc = {
   /** The pass the process was started with, and when it stops working (its environment is fixed). */
   modelToken?: string;
   modelExpiresAt?: number;
+  /** The `voidBefore` its open named: a later one means the pass it holds is void. */
+  modelVoidBefore?: number;
   /** Removes what was made for the process alone (Codex's temporary home). */
   cleanup?: () => void;
   workdir: string;
@@ -314,16 +317,17 @@ function modelOf(harness: AcpHarness, value: unknown): AcpOpenModel | null {
   if (!baseUrl || !token || !model) return null;
   if (!/^https?:\/\//i.test(baseUrl)) return null;
   if (value.wire !== WIRE_OF[harness]) return null;
-  const expiresAt =
-    typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt)
-      ? value.expiresAt
-      : undefined;
+  const moment = (at: unknown) =>
+    typeof at === "number" && Number.isFinite(at) ? at : undefined;
+  const expiresAt = moment(value.expiresAt);
+  const voidBefore = moment(value.voidBefore);
   return {
     baseUrl,
     token,
     model,
     wire: value.wire as AcpModelWire,
     ...(expiresAt === undefined ? {} : { expiresAt }),
+    ...(voidBefore === undefined ? {} : { voidBefore }),
   };
 }
 
@@ -873,6 +877,8 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
     if (model) {
       proc.modelToken = model.token;
       if (model.expiresAt !== undefined) proc.modelExpiresAt = model.expiresAt;
+      if (model.voidBefore !== undefined)
+        proc.modelVoidBefore = model.voidBefore;
     }
     proc.ready = (async () => {
       // Made inside the process's own start, so a process that is retired meanwhile still removes it.
@@ -949,15 +955,16 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
     ]);
     let proc = procs.get(thread.open.agentId);
     // The pass is in the process's environment and cannot be renewed there: an idle process whose pass
-    // is nearly spent is replaced when the open brings a new one.
+    // is nearly spent, or void, is replaced when the open brings a new one.
     const model = thread.open.model;
     const spent =
       proc !== undefined &&
       proc.busy === 0 &&
       model !== undefined &&
       proc.modelToken !== model.token &&
-      proc.modelExpiresAt !== undefined &&
-      (deps.now ?? Date.now)() > proc.modelExpiresAt - MODEL_REFRESH_MS;
+      ((proc.modelExpiresAt !== undefined &&
+        (deps.now ?? Date.now)() > proc.modelExpiresAt - MODEL_REFRESH_MS) ||
+        (model.voidBefore ?? 0) > (proc.modelVoidBefore ?? 0));
     if (
       proc &&
       (proc.key !== key || spent || (proc.client && !proc.client.alive))

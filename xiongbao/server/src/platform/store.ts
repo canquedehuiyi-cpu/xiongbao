@@ -7,6 +7,7 @@ import {
   subscriptions,
   users,
 } from "../db/schema";
+import { endEarlierAccess } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 
 /**
@@ -92,6 +93,8 @@ export async function restoreTenant(
       .where(eq(users.id, userId))
       .limit(1);
     if (!user) return false;
+    // Before the ban goes, so that nothing it had stopped starts again by itself.
+    await endEarlierAccess(database, userId);
     await database
       .delete(revokedAccess)
       .where(eq(revokedAccess.email, normalize(user.email)));

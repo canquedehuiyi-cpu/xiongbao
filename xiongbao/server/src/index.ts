@@ -713,7 +713,7 @@ import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
 import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
-import { isAccessRevoked } from "./tenant/access";
+import { accessHeldSince, isAccessRevoked } from "./tenant/access";
 import {
   asPlatform,
   capabilityFor,
@@ -1304,8 +1304,8 @@ await startupLifecycle.run(async (startup) => {
     /*
      * Removing somebody retires what they connected: their plugin credentials and connections, and
      * their linked outside accounts (which keep resolving to them, now refused; the tokens are revoked
-     * and every link needs reconnecting). Both halves run whichever fails, and the failure is rethrown
-     * after (see retireOwnedAccounts).
+     * and every link needs reconnecting), and their paired computers, which have to be paired again.
+     * Every part runs whichever fails, and the failure is rethrown after (see retireOwnedAccounts).
      *
      * A closure, because `pluginStore` is built further down: this has to exist before `auth` does,
      * and that one needs the vault and the policy. `pluginStore` is read only when the closure runs —
@@ -1327,6 +1327,7 @@ await startupLifecycle.run(async (startup) => {
               by,
             ),
           ),
+        devices: () => deviceStore.unpairAll(userId),
       }),
   );
   const identityProviderStore = createIdentityProviderStore(database);
@@ -6690,6 +6691,8 @@ await startupLifecycle.run(async (startup) => {
           canUseBot: computerAccessCheck(agentProfileStore),
           seatFor: (botId, personId) =>
             computerGateway.seatFor(botId, personId),
+          accessHeldSince: (personId, at) =>
+            accessHeldSince(database, personId, at),
           artifact: artifactAccessDeps,
           roleOf,
         })

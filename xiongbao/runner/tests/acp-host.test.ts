@@ -2084,6 +2084,36 @@ test.each([
   20_000,
 );
 
+test("a process whose pass was made void is replaced once by the next open, however long that pass had left", async () => {
+  const at = Date.now();
+  const t = setup(
+    { modes: ASK_MODES },
+    { tempRoot: tempRootFor("codex-home-void"), idleMs: 60_000 },
+  );
+  t.host.attach(t.send);
+  const expiresAt = at + 12 * 60 * 60 * 1000;
+  const openWith = async (thread: string, model: Frame, sessions: number) => {
+    await t.host.handle(codexOpen(thread, codexModel({ expiresAt, ...model })));
+    await waitFor(
+      () => ofType(t.frames, "acp.session").length === sessions,
+      15_000,
+    );
+  };
+  await openWith("th_1", {}, 1);
+  expect(t.spawns).toHaveLength(1);
+  // The account was disabled and restored in between: the server says from when passes count.
+  await openWith("th_2", { token: "xbm_pass-two", voidBefore: at + 1 }, 2);
+  expect(t.spawns).toHaveLength(2);
+  expect(t.spawns[1]?.env.XIONGBAO_AGENT_MODEL_TOKEN).toBe("xbm_pass-two");
+  // Every later open repeats the moment, which is no reason to start again.
+  await openWith("th_3", { token: "xbm_pass-three", voidBefore: at + 1 }, 3);
+  // Nor is an open that no longer names it.
+  await openWith("th_4", { token: "xbm_pass-four" }, 4);
+  expect(t.spawns).toHaveLength(2);
+  await openWith("th_5", { token: "xbm_pass-five", voidBefore: at + 2 }, 5);
+  expect(t.spawns).toHaveLength(3);
+}, 30_000);
+
 test("a process whose pass is nearly spent is replaced by the next open that brings a new one; a fresh one is kept", async () => {
   const clock = { at: 1_800_000_000_000 };
   const tempRoot = tempRootFor("codex-home-refresh");

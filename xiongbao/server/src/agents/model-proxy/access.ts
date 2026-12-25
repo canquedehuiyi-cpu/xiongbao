@@ -44,6 +44,8 @@ export function createAcpModelAccess(options: {
   computerBaseUrl?: string | undefined;
   /** The model this employee is bound to (its name alone), null when it has none of its own. */
   boundModel: (tenantId: string, agentId: string) => Promise<string | null>;
+  /** When this person was let back in after a ban: passes issued up to then are void. */
+  voidBefore?: (tenantId: string) => Promise<number | undefined>;
 }): AcpModelAccess {
   return {
     async issue({ tenantId, agentId, threadId, harness, runtime }) {
@@ -56,12 +58,20 @@ export function createAcpModelAccess(options: {
       try {
         const model = await options.boundModel(tenantId, agentId);
         if (!model) return null;
+        const voidBefore = await options.voidBefore?.(tenantId);
         const { token, expiresAt } = options.tokens.issue({
           tenantId,
           agentId,
           threadId,
         });
-        return { baseUrl, token, model, wire, expiresAt };
+        return {
+          baseUrl,
+          token,
+          model,
+          wire,
+          expiresAt,
+          ...(voidBefore === undefined ? {} : { voidBefore }),
+        };
       } catch {
         return null;
       }

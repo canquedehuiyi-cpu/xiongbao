@@ -1,6 +1,21 @@
-import { type AnyColumn, eq, type SQL, sql } from "drizzle-orm";
+import {
+  type AnyColumn,
+  and,
+  eq,
+  isNull,
+  like,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../db/client";
-import { revokedAccess, users } from "../db/schema";
+import {
+  devicePairCodes,
+  pushDevices,
+  revokedAccess,
+  sessions,
+  users,
+  verifications,
+} from "../db/schema";
 import { runAsTenant } from "./context";
 
 /**
@@ -51,3 +66,105 @@ export const accessNotRevoked = (userId: AnyColumn): SQL =>
     inner join ${revokedAccess} on ${revokedAccess.email} = lower(${users.email})
     where ${users.id} = ${userId}
   )`;
+
+/*
+ * GIVING ACCESS BACK OPENS THE DOOR, AND NOTHING ELSE.
+ *
+ * A ban is a row, and lifting it deletes the row, so on its own everything the ban had stopped would
+ * start working again: the pass an external employee's agent still holds, the page of an employee's
+ * work left open in a browser, a desktop sign-in code not used yet. Whoever holds one of those from
+ * before the ban has proved nothing since. So the moment access was given back is kept, and what was
+ * handed out before it is refused from then on; the person signs in again, and their employees are
+ * given new passes by the next conversation.
+ *
+ * This is the same for every way of taking a whole account away, temporary or for good. What differs
+ * between those is what else is lost: a suspension leaves connections, paired computers and schedules
+ * where they were; a removal and a directory's deactivation retire what the person had connected, and
+ * their computers have to be paired again (`retireOwnedAccounts`, identity/retire.ts).
+ */
+
+/**
+ * The longest anything handed out without a row of its own stays good: a model pass and a chain of
+ * page renewals, both twelve hours. The moment of a return is of no use after that.
+ */
+export const LONGEST_PASS_MS = 12 * 60 * 60 * 1000;
+
+/** The row the moment is kept in, one per person: a value with an expiry, which this table is for. */
+const returnedKey = (userId: string) => `access-returned:${userId}`;
+
+/**
+ * End what is left from before a ban, about to be lifted. Called by everything that lifts one, just
+ * before it does: in that order a failure leaves the person banned rather than half let in. Nothing
+ * happens for somebody who is not banned, whose sign-ins and passes are none of this one's business.
+ */
+export async function endEarlierAccess(
+  database: Database,
+  userId: string,
+): Promise<void> {
+  if (!(await isAccessRevoked(database, userId))) return;
+  await runAsTenant("platform", () =>
+    database.transaction(async (transaction) => {
+      // Deleted by the ban too; one written at the same instant, by a sign-in it raced, was not.
+      await transaction.delete(sessions).where(eq(sessions.userId, userId));
+      // A desktop app's one-time code names the person alone, not the sign-in that made it.
+      await transaction
+        .delete(verifications)
+        .where(
+          and(
+            like(verifications.identifier, "electron:%"),
+            sql`position(${`"userId":${JSON.stringify(userId)}`} in ${verifications.value}) > 0`,
+          ),
+        );
+      // Nor does a code that pairs a computer: whoever types it holds the computer's end from then on.
+      await transaction
+        .delete(devicePairCodes)
+        .where(
+          and(
+            eq(devicePairCodes.tenantId, userId),
+            isNull(devicePairCodes.usedAt),
+          ),
+        );
+      // A phone signed in back then is signed out: it is sent no more answers until it signs in again.
+      await transaction
+        .update(pushDevices)
+        .set({ enabled: false })
+        .where(eq(pushDevices.ownerUserId, userId));
+      const at = Date.now();
+      const kept = {
+        value: String(at),
+        expiresAt: new Date(at + LONGEST_PASS_MS),
+      };
+      const key = returnedKey(userId);
+      await transaction
+        .insert(verifications)
+        .values({ id: key, identifier: key, ...kept })
+        .onConflictDoUpdate({ target: verifications.id, set: kept });
+    }),
+  );
+}
+
+/** When this person was last let back in, or undefined when nothing handed out can predate it. */
+export async function accessReturnedAt(
+  database: Database,
+  userId: string,
+): Promise<number | undefined> {
+  const [row] = await runAsTenant("platform", () =>
+    database
+      .select({ value: verifications.value })
+      .from(verifications)
+      .where(eq(verifications.id, returnedKey(userId)))
+      .limit(1),
+  );
+  return row ? Number(row.value) : undefined;
+}
+
+/** Whether this person has had access without a break since `at`: not banned now, nor in between. */
+export async function accessHeldSince(
+  database: Database,
+  userId: string,
+  at: number,
+): Promise<boolean> {
+  if (await isAccessRevoked(database, userId)) return false;
+  const returned = await accessReturnedAt(database, userId);
+  return returned === undefined || at > returned;
+}

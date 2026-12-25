@@ -14,6 +14,7 @@ import {
   userRoles,
   users,
 } from "../db/schema";
+import { endEarlierAccess } from "../tenant/access";
 
 /**
  * Everybody who has signed in, and what an administrator may do about them.
@@ -357,6 +358,8 @@ export function createPeopleStore(
         .limit(1);
       if (!user) return;
 
+      // Before the ban goes, so that nothing it had stopped starts again by itself.
+      await endEarlierAccess(database, userId);
       await database
         .delete(revokedAccess)
         .where(eq(revokedAccess.email, normalize(user.email)));

@@ -8,7 +8,7 @@ import {
 } from "../computer/artifact-access";
 import { type ComputerSeat, computerKeyText } from "../computer/computer-key";
 import { isPersonTenant, runAsTenant } from "../tenant/context";
-import type { ContentGrant } from "./token";
+import { bornOf, type ContentGrant } from "./token";
 
 /**
  * Who may open which folder of an employee's workspace as a web page, asked the same way every time:
@@ -40,6 +40,12 @@ export type ContentAccess = {
 export function createContentAccess(deps: {
   canUseBot: BotAccessCheck;
   seatFor(botId: string, personId: string): Promise<ComputerSeat>;
+  /**
+   * Whether the person has had access without a break since then. A page is opened on a cookie of its
+   * own, which ending somebody's sign-ins does not reach: this is what closes it, and what keeps it
+   * closed when they are let back in. Absent where nobody can be banned.
+   */
+  accessHeldSince?(personId: string, at: number): Promise<boolean>;
   artifact: ArtifactAccessDeps;
   /** The person's role, or null when they are gone. Roles are read fresh, never taken from a grant. */
   roleOf(personId: string): Promise<AgentActor["role"] | null>;
@@ -114,9 +120,9 @@ export function createContentAccess(deps: {
      * `person` is the user id the server signed it for, which is that person's tenant. A grant that
      * names nobody who can be acted as (an empty, shared or platform id) is not a grant to honour.
      */
-    stillAllowed: (grant) =>
-      isPersonTenant(grant.person)
-        ? runAsTenant(grant.person, () => stillAllowedAsPerson(grant))
-        : Promise.resolve(false),
+    stillAllowed: async (grant) =>
+      isPersonTenant(grant.person) &&
+      (await (deps.accessHeldSince?.(grant.person, bornOf(grant)) ?? true)) &&
+      (await runAsTenant(grant.person, () => stillAllowedAsPerson(grant))),
   };
 }

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { eq, like } from "drizzle-orm";
 import { createAuth, LINK_REFUSAL_MESSAGE } from "../src/auth";
 import type { DeploymentConfig } from "../src/config";
 import { createDatabase } from "../src/db/client";
@@ -11,7 +11,10 @@ import {
   sessions,
   subscriptions,
   users,
+  verifications,
 } from "../src/db/schema";
+import { createPeopleStore } from "../src/people/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
@@ -49,6 +52,7 @@ afterAll(async () => {
 const suite = randomUUID().slice(0, 8);
 const email = `signup-${suite}@acme.test`;
 const PASSWORD = "a-passphrase-long-enough";
+const people = createPeopleStore(database, []);
 
 const auth = createAuth(
   {
@@ -62,14 +66,14 @@ const auth = createAuth(
     keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
   } as unknown as DeploymentConfig,
   database,
-  async () => false,
+  (address) => people.isRevoked(address),
 );
 
 /**
  * POST one of Better Auth's own endpoints, the way the browser's client does, and as `app.ts` runs
  * the handler: as the identity layer (`platform`), whose hooks name the new person themselves.
  */
-async function post(path: string, body: unknown) {
+async function post(path: string, body: unknown, cookie = "") {
   return runAsTenant("platform", () =>
     auth.handler(
       new Request(`http://127.0.0.1:3000/api/auth${path}`, {
@@ -78,6 +82,7 @@ async function post(path: string, body: unknown) {
           "content-type": "application/json",
           // The origin Better Auth trusts, which is the deployment's own address.
           origin: "http://127.0.0.1:3000",
+          ...(cookie ? { cookie } : {}),
         },
         body: JSON.stringify(body),
       }),
@@ -106,6 +111,9 @@ describe("email and password registration", () => {
       await runAsTenant("platform", async () => {
         await database.delete(accounts).where(eq(accounts.userId, userId));
         await database.delete(sessions).where(eq(sessions.userId, userId));
+        await database
+          .delete(verifications)
+          .where(like(verifications.id, `%${userId}`));
         await database.delete(users).where(eq(users.id, userId));
       });
     }
@@ -199,6 +207,104 @@ describe("email and password registration", () => {
      */
     expect(body.token).toBeString();
   });
+
+  /*
+   * Suspended and let back in: nothing from before the suspension may bring a sign-in back. The
+   * cookie, the one-time code a desktop app was handed and has not used yet (it names the person
+   * alone, so it does not go with the sign-in that made it), and a session written just as the
+   * suspension landed.
+   */
+  const signIn = async () => {
+    const response = await post("/sign-in/email", {
+      email,
+      password: PASSWORD,
+    });
+    const cookie = response.headers
+      .getSetCookie()
+      .map((value) => value.split(";")[0])
+      .join("; ");
+    return { status: response.status, cookie };
+  };
+  const whoIs = (cookie: string) =>
+    runAsTenant("platform", () =>
+      auth.api.getSession({
+        headers: new Headers({ cookie }),
+        query: { disableCookieCache: true },
+      }),
+    );
+  const verifier = "a".repeat(43);
+  const desktopCode = async (cookie: string) => {
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const response = await post(
+      `/electron/transfer-user?client_id=xiongbao-desktop&state=s-${suite}&code_challenge=${challenge}`,
+      {},
+      cookie,
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    return body.electron_authorization_code as string;
+  };
+  const exchange = (code: string) =>
+    post("/electron/token", {
+      token: code,
+      state: `s-${suite}`,
+      code_verifier: verifier,
+    });
+
+  test.each([
+    {
+      name: "suspended by the operator",
+      take: () => suspendTenant(database, userId, { id: suite, email }),
+      give: () => restoreTenant(database, userId),
+    },
+    {
+      name: "removed on the People screen",
+      take: () => runAsTenant("platform", () => people.revoke(userId, suite)),
+      give: () => runAsTenant("platform", () => people.restore(userId)),
+    },
+  ])(
+    "somebody $name and let back in has to sign in again",
+    async ({ take, give }) => {
+      const { cookie } = await signIn();
+      expect((await whoIs(cookie))?.user.id).toBe(userId);
+      // A code works while nothing happened, so the refusal below is not the fixture's.
+      expect((await exchange(await desktopCode(cookie))).status).toBe(200);
+      const code = await desktopCode(cookie);
+
+      await take();
+      const late = `late-${randomUUID()}`;
+      try {
+        expect(await whoIs(cookie)).toBeNull();
+        expect((await signIn()).status).not.toBe(200);
+        await runAsTenant("platform", () =>
+          database.insert(sessions).values({
+            id: late,
+            userId,
+            token: late,
+            expiresAt: new Date(Date.now() + 3_600_000),
+          }),
+        );
+      } finally {
+        await give();
+      }
+
+      expect(await whoIs(cookie)).toBeNull();
+      expect((await exchange(code)).status).not.toBe(200);
+      const left = await runAsTenant("platform", () =>
+        database
+          .select({ id: sessions.id })
+          .from(sessions)
+          .where(eq(sessions.userId, userId)),
+      );
+      expect(left).toEqual([]);
+      const again = await signIn();
+      expect(again.status).toBe(200);
+      expect((await whoIs(again.cookie))?.user.id).toBe(userId);
+      expect((await exchange(await desktopCode(again.cookie))).status).toBe(
+        200,
+      );
+    },
+  );
 
   /*
    * A provider reporting this address must not join the unverified password row: whoever registered

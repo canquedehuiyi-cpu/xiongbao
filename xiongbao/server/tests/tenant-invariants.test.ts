@@ -317,7 +317,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("platform"': 3,
     'runAsTenant("system"': 2,
   },
-  "src/tenant/access.ts": { 'runAsTenant("platform"': 1 },
+  "src/tenant/access.ts": { 'runAsTenant("platform"': 3 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
   // 群组挂接（设计稿 group-unify 3.1、4.5）：`facts()` 以 `platform` 读一行频道的 tenant_id、
