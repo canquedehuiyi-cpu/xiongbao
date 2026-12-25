@@ -56,7 +56,8 @@ const ingestion = createMemoryIngestion({ store, plugins });
 beforeAll(async () => {
   await runAsTenant("platform", () =>
     database.insert(users).values([
-      { id: owner, email: `${owner}@example.test` },
+      // As the person typed it: a ban is written against the lower-case address.
+      { id: owner, email: `${owner}@Example.test` },
       { id: other, email: `${other}@example.test` },
     ]),
   );
@@ -354,18 +355,33 @@ test("a banned person's source is not read when it falls due, and keeps its sett
       .where(eq(memorySources.id, created.id));
     return store.getSource(owner, created.id);
   });
-  /** What the timer would take up of this person's. */
+  // Somebody else's, due as well: one person's ban is nobody else's.
+  const others = await asOther(async () => {
+    const [row] = await database
+      .insert(memorySources)
+      .values({
+        id: randomUUID(),
+        ownerUserId: other,
+        agentId: otherBot,
+        title: "Other roadmap",
+        toolRef: ref,
+        nextSyncAt: new Date(0),
+      })
+      .returning();
+    return row?.id;
+  });
+  /** What the timer would take up of these two people's. */
   const due = async () =>
-    (await runAsTenant("platform", () => store.dueSources(10))).filter(
-      (row) => row.ownerUserId === owner,
-    );
-  const email = `${owner}@example.test`;
+    (await runAsTenant("platform", () => store.dueSources(10)))
+      .filter((row) => [owner, other].includes(row.ownerUserId))
+      .map((row) => row.id);
+  const email = `${owner}@Example.test`.toLowerCase();
   const reads = calls.length;
   await runAsTenant("platform", () =>
     database.insert(revokedAccess).values({ email, revokedBy: prefix }),
   );
   try {
-    expect(await due()).toEqual([]);
+    expect(await due()).toEqual([others as string]);
     // Banned while the pass was reading somebody else's: the claim just before the app is asked says no.
     expect(await asOwner(() => store.claimSync(owner, value.id))).toBeNull();
     await expect(
@@ -381,7 +397,7 @@ test("a banned person's source is not read when it falls due, and keeps its sett
     );
   }
 
-  expect((await due()).map((row) => row.id)).toContain(value.id);
+  expect(await due()).toContain(value.id);
   await asOwner(() => ingestion.sync(owner, value.id));
   expect(calls.length).toBe(reads + 1);
 });

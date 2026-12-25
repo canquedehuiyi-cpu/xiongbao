@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
-import { PERSON_INITIATOR } from "../audit";
+import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
 import { firingOfInitiator } from "../automations/waker-executor";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
@@ -34,6 +34,11 @@ import {
 /** What the person reads on an approved action that was not carried out because their access was revoked. */
 export const APPROVAL_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，这一步没有执行。";
+/** What the person reads on the run that waited on such an action. */
+export const WAITING_ACCESS_REVOKED =
+  "这个账号的访问权限已被收回，没有接着做。";
+/** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
+export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
 
 /**
  * What a one-to-one conversation is told when the turn an approval carried on started and then failed.
@@ -92,7 +97,8 @@ export function createApprovalResumeTick(deps: {
   executeApprovedAction: ApprovalResumeDependencies["execute"];
   database: Database;
   responsibilityStore: ResponsibilityStore;
-  groupConversations: Pick<GroupConversations, "continueWaiting">;
+  groupConversations: Pick<GroupConversations, "continueWaiting"> &
+    Partial<Pick<GroupConversations, "endWaiting">>;
   approvalContinuationRunner: TurnRunner;
   channelStore: ChannelStore;
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
@@ -501,18 +507,83 @@ export function createApprovalResumeTick(deps: {
               // Thrown on to `continue`, which logs it and finishes the request: not retried.
               if (failedAfterStart !== undefined) throw failedAfterStart;
             };
+            /*
+             * A banned person's decision is closed without its turn, so what waited on it is closed
+             * here, with the reason: nothing sweeps a finished approval's waiters later, and once the
+             * ban is lifted they would still ask for an answer that was given. Before the request is
+             * closed, so a failure here is retried with it, and closing one twice changes nothing.
+             */
+            const endWaiters = async (
+              initiator: AuditInitiator | undefined,
+            ): Promise<void> => {
+              const { approvalId } = input;
+              const ended = {
+                status: "skipped" as const,
+                error: WAITING_ACCESS_REVOKED,
+                waiting: null,
+                finishedAt: new Date(),
+              };
+              await database
+                .update(responsibilityRuns)
+                .set(ended)
+                .where(
+                  and(
+                    eq(responsibilityRuns.status, "waiting"),
+                    sql`${responsibilityRuns.waiting}->>'approvalId' = ${approvalId}`,
+                  ),
+                );
+              await database
+                .update(routineRuns)
+                .set(ended)
+                .where(
+                  and(
+                    eq(routineRuns.status, "waiting"),
+                    sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
+                  ),
+                );
+              await groupConversations.endWaiting?.(
+                approvalId,
+                GROUP_WAITING_ENDED,
+              );
+              const crew = await pipeline?.runHoldingApproval({ approvalId });
+              const crewTenant = crew
+                ? ownedBy(
+                    crew,
+                    input.ownerUserId,
+                    "parked-crew-owner-mismatch",
+                    approvalId,
+                  )
+                : undefined;
+              if (pipeline && crew && crewTenant)
+                await runAsTenant(crewTenant, () =>
+                  pipeline.resume({
+                    tenantId: crewTenant,
+                    runId: crew.runId,
+                    error: WAITING_ACCESS_REVOKED,
+                  }),
+                );
+              const firing = firingOfInitiator(initiator);
+              if (firing)
+                await deps.automations?.settleWaitingFiring(
+                  firing,
+                  WAITING_ACCESS_REVOKED,
+                );
+            };
             const resumeDependencies: ApprovalResumeDependencies = {
               // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
               // Bot's model off the allowlist, nothing is carried out and the refusal is final rather
               // than retried.
-              refusal: async (action) =>
-                (await isAccessRevoked(database, action.actorId))
-                  ? APPROVAL_ACCESS_REVOKED
-                  : headlessTurnRefusal({
-                      ownerUserId: action.actorId,
-                      agentId: action.botId,
-                      threadId: action.threadId,
-                    }),
+              refusal: async (action) => {
+                if (await isAccessRevoked(database, action.actorId)) {
+                  await endWaiters(action.continuation?.initiator);
+                  return APPROVAL_ACCESS_REVOKED;
+                }
+                return headlessTurnRefusal({
+                  ownerUserId: action.actorId,
+                  agentId: action.botId,
+                  threadId: action.threadId,
+                });
+              },
               validate: (action) =>
                 approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),

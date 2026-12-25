@@ -4,6 +4,8 @@ import { eq, inArray } from "drizzle-orm";
 import {
   APPROVAL_ACCESS_REVOKED,
   createApprovalResumeTick,
+  GROUP_WAITING_ENDED,
+  WAITING_ACCESS_REVOKED,
 } from "../src/approvals/resume-sweep";
 import { createApprovalStore } from "../src/approvals/store";
 import {
@@ -12,10 +14,17 @@ import {
   approvalAction,
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
+import { automationFiringInitiator } from "../src/automations/waker-executor";
 import { createDatabase } from "../src/db/client";
 import {
+  agents,
   registeredDevices,
+  responsibilities,
+  responsibilityEvents,
+  responsibilityRuns,
   revokedAccess,
+  routineRuns,
+  routines,
   users,
   workItems,
 } from "../src/db/schema";
@@ -157,6 +166,76 @@ const asked: string[] = [];
 /** The approvals whose action was carried out, and the ones whose conversation went on. */
 const carriedOut: string[] = [];
 const continued: string[] = [];
+/** What a group's row, a crew's step and an automation's firing were told when they were closed. */
+const closed: unknown[][] = [];
+
+const FIRING = randomUUID();
+
+/** A routine's run and a goal's run, both stopped on this approval. */
+async function runsWaitingOn(approvalId: string) {
+  const id = randomUUID();
+  const waiting = { kind: "approval" as const, approvalId };
+  await runAsTenant(tenant, async () => {
+    await database
+      .insert(agents)
+      .values({
+        id: `bot-${suite}`,
+        name: "Ada",
+        type: "built_in",
+        configuration: {},
+      })
+      .onConflictDoNothing();
+    await database.insert(routines).values({
+      id,
+      ownerUserId: tenant,
+      agentId: `bot-${suite}`,
+      channelId: id,
+      instruction: "Book the room",
+      cron: "0 9 * * *",
+      nextRunAt: new Date(Date.now() + 86_400_000),
+    });
+    await database
+      .insert(routineRuns)
+      .values({ id, routineId: id, status: "waiting", waiting });
+    await database.insert(responsibilities).values({
+      id,
+      ownerUserId: tenant,
+      agentId: `bot-${suite}`,
+      channelId: id,
+      threadId: id,
+      title: "Rooms",
+      instruction: "Book the room",
+      successCriteria: "Booked",
+    });
+    await database.insert(responsibilityEvents).values({
+      id,
+      ownerUserId: tenant,
+      source: "manual",
+      externalId: id,
+      type: "manual",
+      payload: {},
+    });
+    await database.insert(responsibilityRuns).values({
+      id,
+      responsibilityId: id,
+      eventId: id,
+      status: "waiting",
+      waiting,
+    });
+  });
+  return () =>
+    runAsTenant(tenant, async () => {
+      const [routine] = await database
+        .select()
+        .from(routineRuns)
+        .where(eq(routineRuns.id, id));
+      const [goal] = await database
+        .select()
+        .from(responsibilityRuns)
+        .where(eq(responsibilityRuns.id, id));
+      return { routine, goal };
+    });
+}
 
 async function askFirst(): Promise<string> {
   const call = randomUUID();
@@ -179,6 +258,7 @@ async function askFirst(): Promise<string> {
           state: {},
           context: [],
           forwardedProps: {},
+          initiator: automationFiringInitiator(FIRING),
         },
       }),
     ),
@@ -233,6 +313,20 @@ async function resumeLoopTakes(id: string): Promise<string[]> {
         continued.push(approvalId);
         return { replyText: "" };
       },
+      endWaiting: async (...told: unknown[]) => {
+        closed.push(["group", ...told]);
+      },
+    },
+    pipeline: {
+      actionHoldingApproval: async () => null,
+      runHoldingApproval: async () => ({ runId: "crew-run", tenantId: tenant }),
+      resume: async (told: unknown) => {
+        closed.push(["crew", told]);
+      },
+    },
+    automations: {
+      settleWaitingFiring: async (...told: unknown[]) =>
+        Boolean(closed.push(["firing", ...told])),
     },
   } as unknown as Parameters<typeof createApprovalResumeTick>[0])();
   return calls;
@@ -273,6 +367,42 @@ test("an action approved before the ban is not carried out after it, nor once th
   await resumeLoopTakes(id);
   expect(carriedOut).not.toContain(id);
   expect(continued).not.toContain(id);
+});
+
+test("what waited on an action the ban stopped is closed with the reason, not left waiting", async () => {
+  await seed();
+  await liftBan();
+  const other = await runsWaitingOn(randomUUID());
+  const id = await askFirst();
+  const runs = await runsWaitingOn(id);
+  await approve(id);
+  await ban();
+  closed.length = 0;
+
+  await resumeLoopTakes(id);
+
+  const ended = {
+    status: "skipped",
+    error: WAITING_ACCESS_REVOKED,
+    waiting: null,
+    finishedAt: expect.any(Date),
+  };
+  expect(await runs()).toMatchObject({ routine: ended, goal: ended });
+  expect(closed).toEqual([
+    // Everybody in the group reads this one: it does not say whose access was revoked.
+    ["group", id, GROUP_WAITING_ENDED],
+    [
+      "crew",
+      { tenantId: tenant, runId: "crew-run", error: WAITING_ACCESS_REVOKED },
+    ],
+    ["firing", FIRING, WAITING_ACCESS_REVOKED],
+  ]);
+  // One that waits on another request still waits: that request is still theirs to answer.
+  expect(await other()).toMatchObject({
+    routine: { status: "waiting" },
+    goal: { status: "waiting" },
+  });
+  await liftBan();
 });
 
 test("a banned person's answer in a chat app decides nothing, and the request still waits for them", async () => {
