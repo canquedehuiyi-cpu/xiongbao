@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { claimInLine, linesOf, nameLines } from "../src/approvals/lines";
@@ -16,6 +16,7 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const queue = createWorkQueue(database);
 const owner = `lines-${randomUUID()}`;
 const keys: string[] = [];
+const people = [owner];
 const asOwner = <T>(work: () => T) => runAsTenant(owner, work);
 const asPlatform = <T>(work: () => T) => runAsTenant("platform", work);
 
@@ -29,7 +30,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await asPlatform(async () => {
     await database.delete(workItems).where(inArray(workItems.key, keys));
-    await database.delete(users).where(eq(users.id, owner));
+    await database.delete(users).where(inArray(users.id, people));
   });
   await database.$client.close();
 });
@@ -59,13 +60,6 @@ async function take(kind: Kind) {
 }
 const done = (kind: Kind, key: string) =>
   asPlatform(() => queue.finish({ kind, key, owner }));
-const payloadOf = async (key: string) =>
-  (
-    await asOwner(() =>
-      database.select().from(workItems).where(eq(workItems.key, key)),
-    )
-  )[0]?.payload;
-
 test("one person's two decisions about their computer are carried on one after the other, whatever the conversation", async () => {
   const asked = (threadId: string, toolRef: string) =>
     linesOf(owner, { threadId, toolRef });
@@ -106,49 +100,217 @@ test("a decision and an answer in one conversation are carried on one after the 
   await done("person.response", answer);
 });
 
-test("work an older version left waiting is given its lines, and nothing else is changed", async () => {
-  const legacy = async (toolRef: string, ago: number) => {
-    const approvalId = randomUUID();
-    await asOwner(() =>
+describe("work an older version left waiting is given its lines at start-up", () => {
+  /** A person whose approval and unfinished work were written before items named their lines. */
+  async function person(name: string) {
+    const id = `lines-${name}-${randomUUID()}`;
+    people.push(id);
+    await asPlatform(() =>
+      database.insert(users).values({ id, email: `${id}@example.test` }),
+    );
+    return id;
+  }
+  async function approval(of: string, toolRef: string, threadId: string) {
+    const id = randomUUID();
+    await runAsTenant(of, () =>
       database.insert(approvalRequests).values({
-        id: approvalId,
-        ownerUserId: owner,
+        id,
+        ownerUserId: of,
         runId: "run",
-        toolCallId: approvalId,
-        actionDigest: approvalId,
-        action: { threadId: `old-${owner}`, toolRef } as ApprovalAction,
+        toolCallId: id,
+        actionDigest: id,
+        action: { threadId, toolRef } as ApprovalAction,
         status: "approved",
       }),
     );
-    return waiting("approval.resume", { approvalId }, ago);
-  };
-  const click = await legacy("computer_desktop_click", 50);
-  const mail = await legacy("mcp/gmail/send", 40);
-  const question = { threadId: `old-${owner}`, id: "q" };
-  const answer = await waiting(
-    "person.response",
-    { question, response: "Yes." },
-    30,
-  );
-  const gone = await waiting("approval.resume", { approvalId: "gone" }, 20);
-  const before = await payloadOf(click);
+    return id;
+  }
+  /** An item as it lies in the table: `stamped` is whose row it is, whatever its payload says. */
+  async function item(
+    kind: Kind,
+    stamped: string,
+    payload: object,
+    over: Partial<typeof workItems.$inferInsert> = {},
+  ) {
+    const key = randomUUID();
+    keys.push(key);
+    await asPlatform(() =>
+      database
+        .insert(workItems)
+        .values({ kind, key, payload, tenantId: stamped, ...over }),
+    );
+    return key;
+  }
+  /** The whole row, so that a change to anything in it is seen. */
+  const row = async (key: string) =>
+    (
+      await asPlatform(() =>
+        database.select().from(workItems).where(eq(workItems.key, key)),
+      )
+    )[0];
+  const payload = async (key: string) => (await row(key))?.payload;
 
-  await nameLines(database);
-  await nameLines(database);
+  test("each person's work is given that person's own conversation and computer", async () => {
+    const both = [await person("one"), await person("two")];
+    const left = await Promise.all(
+      both.map(async (id) => {
+        const thread = `old-${id}`;
+        const decided = async (toolRef: string) => {
+          const approvalId = await approval(id, toolRef, thread);
+          const before = { ownerUserId: id, approvalId };
+          return { before, key: await item("approval.resume", id, before) };
+        };
+        const answered = {
+          ownerUserId: id,
+          question: { threadId: thread, id: "q" },
+          response: "Yes.",
+        };
+        return {
+          id,
+          thread,
+          click: await decided("computer_desktop_click"),
+          command: await decided("host/run_command"),
+          mail: await decided("mcp/gmail/send"),
+          answer: {
+            before: answered,
+            key: await item("person.response", id, answered),
+          },
+        };
+      }),
+    );
 
-  expect(await payloadOf(click)).toEqual({
-    ...(before as object),
-    threadId: `old-${owner}`,
-    computer: owner,
+    await nameLines(database);
+
+    for (const { id, thread, click, command, mail, answer } of left) {
+      for (const { key, before } of [click, command])
+        expect(await payload(key)).toEqual({
+          ...before,
+          threadId: thread,
+          computer: id,
+        });
+      for (const { key, before } of [mail, answer])
+        expect(await payload(key)).toEqual({ ...before, threadId: thread });
+    }
   });
-  expect(await payloadOf(mail)).toMatchObject({ threadId: `old-${owner}` });
-  expect(await payloadOf(mail)).not.toHaveProperty("computer");
-  expect(await payloadOf(answer)).toEqual({
-    ownerUserId: owner,
-    question,
-    response: "Yes.",
-    threadId: `old-${owner}`,
+
+  test("a row that is one person's and names another, or is nobody's, is given nothing", async () => {
+    const one = await person("mine");
+    const two = await person("theirs");
+    const mine = await approval(one, "computer_desktop_click", "mine");
+    const theirs = await approval(two, "computer_desktop_click", "theirs");
+    const question = { threadId: "theirs", id: "q" };
+    const wrong = [
+      // One person's row whose payload says it is another's.
+      await item("approval.resume", one, {
+        ownerUserId: two,
+        approvalId: theirs,
+      }),
+      await item("person.response", one, { ownerUserId: two, question }),
+      // Their own by both, about somebody else's approval.
+      await item("approval.resume", one, {
+        ownerUserId: one,
+        approvalId: theirs,
+      }),
+      // Nobody's rows, naming a person.
+      await item("approval.resume", "platform", {
+        ownerUserId: one,
+        approvalId: mine,
+      }),
+      await item("person.response", "system", { ownerUserId: two, question }),
+      await item("approval.resume", "team", {
+        ownerUserId: one,
+        approvalId: mine,
+      }),
+      // Names nobody, and an approval that is gone.
+      await item("approval.resume", one, { approvalId: mine }),
+      await item("approval.resume", one, {
+        ownerUserId: one,
+        approvalId: "gone",
+      }),
+    ];
+    const before = await Promise.all(wrong.map(row));
+    // Right beside them, so that these were passed over and not the person.
+    const right = await item("approval.resume", one, {
+      ownerUserId: one,
+      approvalId: mine,
+    });
+
+    await nameLines(database);
+
+    expect(await Promise.all(wrong.map(row))).toEqual(before);
+    expect(await payload(right)).toMatchObject({
+      threadId: "mine",
+      computer: one,
+    });
   });
-  // Nothing to read a line from: it is claimed as before, and ends for its own reason.
-  expect(await payloadOf(gone)).not.toHaveProperty("threadId");
+
+  test("finished work, work that already names its lines and other kinds are left as they are", async () => {
+    const id = await person("done");
+    const approvalId = await approval(id, "computer_desktop_click", "asked");
+    const question = { threadId: "asked", id: "q" };
+    const legacy = { ownerUserId: id, approvalId };
+    const finishedAt = new Date(Date.now() - 60_000);
+    const settled = [
+      await item("approval.resume", id, legacy, { finishedAt }),
+      await item(
+        "person.response",
+        id,
+        { ownerUserId: id, question },
+        { finishedAt },
+      ),
+      await item("approval.resume", id, { ...legacy, threadId: "named" }),
+      await item("person.response", id, {
+        ownerUserId: id,
+        question,
+        threadId: "named",
+      }),
+      await item("computer.suspend" as Kind, id, legacy),
+    ];
+    const before = await Promise.all(settled.map(row));
+
+    await nameLines(database);
+
+    expect(await Promise.all(settled.map(row))).toEqual(before);
+  });
+
+  test("a second start, and two servers starting at once, change nothing more", async () => {
+    const id = await person("again");
+    const approvalId = await approval(id, "host/run_command", "asked");
+    // Held by a server that is still at it: its lease and tries are not touched.
+    const held = {
+      claimedBy: "older-server",
+      leaseUntil: new Date(Date.now() + 60_000),
+      attempts: 2,
+    };
+    const key = await item(
+      "approval.resume",
+      id,
+      { ownerUserId: id, approvalId },
+      held,
+    );
+
+    await Promise.all([nameLines(database), nameLines(database)]);
+    const once = await row(key);
+    expect(once).toMatchObject({
+      ...held,
+      payload: {
+        ownerUserId: id,
+        approvalId,
+        threadId: "asked",
+        computer: id,
+      },
+    });
+
+    // Not read again either: what it was named the first time stands.
+    await runAsTenant(id, () =>
+      database
+        .update(approvalRequests)
+        .set({
+          action: { threadId: "moved", toolRef: "x" } as ApprovalAction,
+        })
+        .where(eq(approvalRequests.id, approvalId)),
+    );
+    await nameLines(database);
+    expect(await row(key)).toEqual(once);
+  });
 });

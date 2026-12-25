@@ -174,6 +174,12 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "asAdminPlatform(": 4,
     'runAsTenant("platform"': 4,
   },
+  // Boot only, before the loops that carry decisions and answers on start; no request reaches it.
+  // It asks one thing across tenants, whose unfinished decisions and answers the version before left
+  // without naming what they wait behind: only the tenants stamped on those rows leave. Nothing is
+  // written as `platform`: each person's rows are named in that person's own frame, from their own
+  // approvals (`approval-lines.integration.test.ts` holds it to that).
+  "src/approvals/lines.ts": { 'runAsTenant("platform"': 1 },
   // M3: the second is prune of everybody's check-in ledger and pings (housekeeping).
   "src/audit-retention.ts": {
     'runAsTenant("platform"': 2,
