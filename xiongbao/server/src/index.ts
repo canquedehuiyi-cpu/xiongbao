@@ -118,6 +118,7 @@ import {
 import { createApp } from "./app";
 import { createDecisionWaits } from "./approvals/decision-waits";
 import { createApprovedActionExecutor } from "./approvals/execute";
+import { nameLines } from "./approvals/lines";
 import { createPersonResponseTick } from "./approvals/person-response-sweep";
 import {
   createApprovalQuestions,
@@ -4782,6 +4783,7 @@ await startupLifecycle.run(async (startup) => {
 
   const approvalQueue = createWorkQueue(database);
   const approvalOwner = workOwner("approval");
+  await startup.step(() => nameLines(database));
   const approvalComputerTools = async (
     ownerUserId: string,
     agentId: string,

@@ -160,9 +160,15 @@ export type WorkQueue = {
      * The payload field whose value names a line the items of this kind must keep in order (a group
      * conversation's id). An item is not handed out while another of the same line is held, or while an
      * earlier one of the line is still unfinished, so several workers, in one process or in many, drain
-     * different lines at once and each line one item at a time.
+     * different lines at once and each line one item at a time. Several fields name several lines, and
+     * an item waits while any of its own is taken; a line an item does not name does not hold it.
      */
-    oneAtATimeBy?: string;
+    oneAtATimeBy?: string | readonly string[];
+    /**
+     * Other kinds whose items stand in the same lines, each with its own attempt cap (an item that has
+     * used its tries up is over, and holds nobody back). Every kind of a line names the others.
+     */
+    inLineWith?: Readonly<Record<string, number>>;
   }) => Promise<WorkItem[]>;
   /** Keep a claim alive while the work runs. False means it was already taken away. */
   renew: (input: {
@@ -324,7 +330,12 @@ export function createWorkQueue(database: Database): WorkQueue {
       limit = 1,
       maxAttempts = DEFAULT_MAX_ATTEMPTS,
       oneAtATimeBy,
+      inLineWith = {},
     }) {
+      const lineFields = [oneAtATimeBy ?? []].flat();
+      const caps = Object.entries({ ...inLineWith, [kind]: maxAttempts }).sort(
+        ([a], [b]) => (a < b ? -1 : 1),
+      );
       /*
        * As `platform`, because a claim is not anybody's tenant's question. It asks "what of this
        * kind is due and unheld", and the answer has to include rows offered from inside a person's
@@ -342,13 +353,13 @@ export function createWorkQueue(database: Database): WorkQueue {
           /*
            * A line is kept in order by looking at what is committed, so two claims must not look at the
            * same moment: each would see the line free and take a different item of it. One claim of
-           * this kind at a time, for the length of this short transaction.
+           * these kinds at a time, for the length of this short transaction.
            */
-          if (oneAtATimeBy) {
+          if (lineFields.length) {
             // Not waited for: a claim stuck holding it would otherwise queue every worker's claim
             // behind it. A worker that does not get it claims nothing this time and asks again soon.
             const got = await transaction.execute(
-              sql`select pg_try_advisory_xact_lock(hashtext(${`claim:${kind}`})) as "got"`,
+              sql`select pg_try_advisory_xact_lock(hashtext(${`claim:${caps.map(([name]) => name).join("+")}`})) as "got"`,
             );
             const gotRows = (
               Array.isArray(got)
@@ -357,18 +368,34 @@ export function createWorkQueue(database: Database): WorkQueue {
             ) as { got?: boolean }[];
             if (gotRows[0]?.got !== true) return [];
           }
-          const inLine = oneAtATimeBy
+          const inLine = lineFields.length
             ? sql`
             and not exists (
               select 1 from "work_items" as "other"
-              where "other"."kind" = "work_items"."kind"
-                and "other"."key" <> "work_items"."key"
+              where ("other"."kind", "other"."key") <> ("work_items"."kind", "work_items"."key")
                 and "other"."finished_at" is null
-                and "other"."payload" ->> ${oneAtATimeBy} = "work_items"."payload" ->> ${oneAtATimeBy}
-                and (
-                  ("other"."lease_until" is not null and "other"."lease_until" > now())
-                  or ("other"."attempts" < ${maxAttempts} and "other"."created_at" < "work_items"."created_at")
-                )
+                and "other"."kind" in (${sql.join(
+                  caps.map(([name]) => sql`${name}`),
+                  sql`, `,
+                )})
+                and (${sql.join(
+                  lineFields.map(
+                    (field) =>
+                      sql`"other"."payload" ->> ${field} = "work_items"."payload" ->> ${field}`,
+                  ),
+                  sql` or `,
+                )})
+                and (${sql.join(
+                  caps.map(
+                    ([name, tries]) => sql`(
+                      "other"."kind" = ${name} and (
+                        ("other"."lease_until" is not null and "other"."lease_until" > now())
+                        or ("other"."attempts" < ${tries} and "other"."created_at" < "work_items"."created_at")
+                      )
+                    )`,
+                  ),
+                  sql` or `,
+                )})
             )`
             : sql``;
           const due = await transaction.execute(sql`

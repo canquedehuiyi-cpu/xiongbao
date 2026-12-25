@@ -12,6 +12,7 @@ import {
   createDeviceQueue,
   DEVICE_BUSY,
   DEVICE_PAUSED,
+  DEVICE_STOPPED,
 } from "../src/devices/queue";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -364,6 +365,79 @@ test("an action refused because the device paused while it waited is not carried
       note: "看过了，已经跑完。",
     }),
   ).toBe(true);
+  pc.connect();
+  await pc.channel.flush(pc.target);
+  expect(pc.commands()).toEqual(["build"]);
+});
+
+test("an action whose server went away while it waited its turn is not carried out later", async () => {
+  // As a process killed mid-wait leaves it: held for a caller that never comes back.
+  const pc = heldMachine();
+  await pc.queue.enqueue(
+    pc.target,
+    { key: "delete", action: "exec", payload: { command: "delete" } },
+    { owner: "a process that is gone", untilMs: 50 },
+  );
+  await Bun.sleep(100);
+  pc.connect();
+  await pc.channel.flush(pc.target);
+  expect(pc.commands()).toEqual([]);
+  expect(await pc.queue.receipt(pc.target, "delete")).toEqual({
+    state: "failed",
+  });
+  expect(await pc.queue.pending(pc.target)).toBe(0);
+  expect(await pc.queue.uncertain(pc.target)).toBe(0);
+});
+
+test("an action whose wait the database broke off is not carried out later", async () => {
+  const pc = heldMachine();
+  const connection = pc.connect();
+  const build = pc.run("build");
+  await poll(async () => pc.commands().length === 1);
+  const waiting = pc.run("delete").then(
+    () => "carried out",
+    (error: Error) => error.message,
+  );
+  await poll(async () => (await pc.queue.pending(pc.target)) === 2);
+  const { receipt } = pc.queue;
+  pc.queue.receipt = () => Promise.reject(new Error("connection terminated"));
+  expect(await waiting).toBe("connection terminated");
+  pc.queue.receipt = receipt;
+  expect(await pc.queue.receipt(pc.target, "delete")).toEqual({
+    state: "failed",
+  });
+  pc.answer("build", { ok: true, output: { exitCode: 0 } });
+  await build;
+  pc.channel.detach(connection);
+  pc.connect();
+  await pc.channel.flush(pc.target);
+  expect(pc.commands()).toEqual(["build"]);
+});
+
+test("an action stopped while it waits its turn is withdrawn at once, and not carried out later", async () => {
+  const pc = heldMachine();
+  const connection = pc.connect();
+  const build = pc.run("build");
+  await poll(async () => pc.commands().length === 1);
+  const stop = new AbortController();
+  const stopped = pc.run("delete", undefined, stop.signal).then(
+    () => "carried out",
+    (error: Error) => error,
+  );
+  await poll(async () => (await pc.queue.pending(pc.target)) === 2);
+  stop.abort();
+  expect(await stopped).toMatchObject({
+    message: DEVICE_STOPPED,
+    outcomeUnknown: false,
+  });
+  expect(await pc.queue.receipt(pc.target, "delete")).toEqual({
+    state: "failed",
+  });
+  // The one under way is nobody's to stop here.
+  expect(pc.cancelled()).toBe(false);
+  pc.answer("build", { ok: true, output: { exitCode: 0 } });
+  await build;
+  pc.channel.detach(connection);
   pc.connect();
   await pc.channel.flush(pc.target);
   expect(pc.commands()).toEqual(["build"]);

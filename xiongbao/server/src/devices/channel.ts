@@ -545,6 +545,7 @@ export function createDeviceChannel(options?: {
                     true,
                   ),
                 timeoutMs,
+                caller,
               )
               .catch((error: unknown) => {
                 throw settledRead(action, error);

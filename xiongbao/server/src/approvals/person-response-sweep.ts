@@ -10,6 +10,7 @@ import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
+import { claimInLine } from "./lines";
 import { resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
@@ -73,12 +74,10 @@ export function createPersonResponseTick(deps: {
     let release: (() => void) | undefined;
     try {
       const [item] = await approvalQueue.claim({
-        kind: "person.response",
+        ...claimInLine("person.response"),
         owner: personResponseOwner,
         leaseMs,
         limit: 1,
-        maxAttempts: 1,
-        oneAtATimeBy: "threadId",
       });
       if (!item) return;
       release = holdWhileWorking(approvalQueue, {

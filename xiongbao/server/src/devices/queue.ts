@@ -116,6 +116,9 @@ function originOf(value: unknown): QueuedOrigin | null {
 /** An action that waited behind another until its caller's time ran out: withdrawn, never sent. */
 export const DEVICE_BUSY =
   "这台设备一直在做别的操作，等到时间用完也没轮到这一步，所以没有执行，之后也不会自动执行。需要的话请重新发起。";
+/** An action stopped while it waited behind another: withdrawn, never sent. */
+export const DEVICE_STOPPED =
+  "还没轮到这一步就停下了，所以没有执行，之后也不会自动执行。需要的话请重新发起。";
 /** What a paused device answers every new action with until its owner has checked and resumed it. */
 export const DEVICE_PAUSED =
   "这台设备已暂停：有一项操作可能已经执行，但没有收到结果。请设备的主人先在「设置 › 电脑与设备」里核查并恢复，再让员工继续操作这台设备。";
@@ -147,9 +150,9 @@ export type DeviceQueue = {
     target: DispatchTarget,
     item: QueuedAction,
     /**
-     * A caller that will claim and send this action itself right now. The row is held for it until
-     * `untilMs` from now, so the backlog drain does not take it in the meantime; if the caller goes
-     * away, the hold lapses and the drain may run it like any other waiting action.
+     * A caller that will claim and send this action itself right now. Only that caller may send it: the
+     * backlog drain never takes it. If the caller goes away, the hold lapses `untilMs` from now and the
+     * action is over, failed: its caller was told so or is gone, and it must not run by itself later.
      */
     heldFor?: { owner: string; untilMs: number },
   ) => Promise<"queued" | "already" | "refused">;
@@ -173,6 +176,8 @@ export type DeviceQueue = {
     item: QueuedAction,
     execute: () => Promise<T>,
     timeoutMs?: number,
+    /** The caller's Stop: an action still waiting for its turn is withdrawn at once, never sent. */
+    caller?: AbortSignal,
   ) => Promise<T>;
   drain: (
     target: DispatchTarget,
@@ -253,13 +258,14 @@ export function createDeviceQueue(
             claimedBy: null,
             leaseUntil: null,
             updatedAt: sql`now()`,
-            lastError: sql`case when ${inArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS])} then ${FAILED} else ${UNKNOWN} end`,
+            // Never sent (a live call's, whose hold lapsed): nothing happened, so nothing is unknown.
+            lastError: sql`case when ${workItems.attempts} = 0 or ${inArray(rowAction, [...READ_ONLY_RUNNER_ACTIONS])} then ${FAILED} else ${UNKNOWN} end`,
           })
           .where(
             and(
               deviceMatch(target),
               isNull(workItems.finishedAt),
-              sql`${workItems.attempts} > 0`,
+              sql`(${workItems.attempts} > 0 or ${workItems.claimedBy} is not null)`,
               sql`(${workItems.leaseUntil} is null or ${workItems.leaseUntil} <= now())`,
             ),
           );
@@ -530,6 +536,7 @@ export function createDeviceQueue(
       item: QueuedAction,
       execute: () => Promise<T>,
       timeoutMs = 60_000,
+      caller?: AbortSignal,
     ) {
       const owner = randomUUID();
       const deadline = Date.now() + timeoutMs;
@@ -537,11 +544,17 @@ export function createDeviceQueue(
        * Held for this call while it waits to claim it. A connect starts a drain of the backlog
        * (`attach` → `flush` → `drain`), and without the hold that drain could take the action between
        * this write and the claim below, run it as backlog, and conclude a plain failure as "outcome
-       * unknown" — pausing the device over, say, a missing file.
+       * unknown" — pausing the device over, say, a missing file. Held past this call's own deadline, so
+       * that while it lives it is the one that says how its wait ended.
        */
-      await self.enqueue(target, item, { owner, untilMs: timeoutMs });
+      await self.enqueue(target, item, { owner, untilMs: timeoutMs + leaseMs });
+      // The caller hears an error, so the action must not be carried out once the device is free.
+      const withdrawn = async (error: unknown): Promise<never> => {
+        await withdraw(target, item.key, owner).catch(() => undefined);
+        throw error;
+      };
       for (;;) {
-        const receipt = await self.receipt(target, item.key);
+        const receipt = await self.receipt(target, item.key).catch(withdrawn);
         if (
           receipt &&
           receipt.state !== "running" &&
@@ -575,17 +588,12 @@ export function createDeviceQueue(
                 match(target, item.key),
                 isNull(workItems.finishedAt),
                 eq(workItems.attempts, 0),
-                // Ours, nobody's, or held by a caller whose hold has lapsed.
-                sql`(${workItems.claimedBy} is null or ${workItems.claimedBy} = ${owner} or ${workItems.leaseUntil} <= now())`,
+                sql`(${workItems.claimedBy} is null or ${workItems.claimedBy} = ${owner})`,
               ),
             )
             .returning({ key: workItems.key });
           return !!row;
-        }).catch(async (error: unknown) => {
-          // The caller hears a refusal, so this must not be carried out once the device resumes.
-          await withdraw(target, item.key, owner).catch(() => undefined);
-          throw error;
-        });
+        }).catch(withdrawn);
         if (claimed) {
           let output: T;
           try {
@@ -620,13 +628,16 @@ export function createDeviceQueue(
           }
           return output;
         }
-        if (Date.now() >= deadline) {
+        if (caller?.aborted || Date.now() >= deadline) {
           /*
            * Left waiting, it would run by itself later, hours after its caller was told it did not
            * happen and may have done something else instead.
            */
           if (await withdraw(target, item.key, owner))
-            throw new DeviceDeliveryError(DEVICE_BUSY, false);
+            throw new DeviceDeliveryError(
+              caller?.aborted ? DEVICE_STOPPED : DEVICE_BUSY,
+              false,
+            );
           throw new DeviceDeliveryError(
             "This action is already in flight; its result is not confirmed. It will not be replayed.",
           );
@@ -655,8 +666,8 @@ export function createDeviceQueue(
                 isNull(workItems.finishedAt),
                 eq(workItems.attempts, 0),
                 sql`${workItems.runAt} <= now()`,
-                // Not one a live call is about to send itself (see `executeOnce`).
-                sql`(${workItems.claimedBy} is null or ${workItems.leaseUntil} <= now())`,
+                // Not a live call's: only that call sends it (see `enqueue`).
+                isNull(workItems.claimedBy),
               ),
             )
             .orderBy(workItems.createdAt, workItems.key)

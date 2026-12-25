@@ -26,6 +26,7 @@ import {
 } from "../tenant/context";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
+import { claimInLine } from "./lines";
 import {
   ApprovalRecoveryBlockedError,
   type ApprovalResumeDependencies,
@@ -43,8 +44,8 @@ export const CONTINUATION_FAILED = "这一轮没能做完。发一条消息，�
  * How many decisions, and how many answers to a Bot's question (`person-response-sweep.ts`), one
  * server process carries on at the same time. A carried-on turn can take 25 minutes, and with one
  * worker everybody else's waited behind it, long enough for a desktop action they allowed to be too
- * old to run. One conversation still gets one at a time, in the order the person decided
- * (`oneAtATimeBy`), however many workers and replicas there are.
+ * old to run. One conversation, and one person's computer, still get one at a time, in the order the
+ * person decided or answered (`lines.ts`), however many workers and replicas there are.
  */
 export const RESUME_WORKERS = 8;
 
@@ -175,11 +176,10 @@ export function createApprovalResumeTick(deps: {
     let release: (() => void) | undefined;
     try {
       const [item] = await approvalQueue.claim({
-        kind: "approval.resume",
+        ...claimInLine("approval.resume"),
         owner: approvalOwner,
         leaseMs,
         limit: 1,
-        oneAtATimeBy: "threadId",
       });
       if (!item) return;
       release = holdWhileWorking(approvalQueue, {

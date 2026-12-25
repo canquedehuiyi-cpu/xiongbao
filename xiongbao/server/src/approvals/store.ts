@@ -34,6 +34,7 @@ import {
   teamReviewerGuidance,
   teamSettingsColumns,
 } from "./extra-columns";
+import { linesOf } from "./lines";
 import {
   type ApprovalAction,
   ApprovalNotFoundError,
@@ -424,8 +425,7 @@ export function createApprovalStore(
               payload: {
                 ownerUserId: owner,
                 approvalId: id,
-                // One conversation's decisions are carried out one at a time (`resume-sweep.ts`).
-                threadId: request.action.threadId,
+                ...linesOf(owner, request.action),
               },
             })
             .onConflictDoNothing();
@@ -1060,7 +1060,7 @@ function createPolicyStore(
               payload: {
                 ownerUserId: owner,
                 approvalId: request.id,
-                threadId: request.action.threadId,
+                ...linesOf(owner, request.action),
               },
             })
             .onConflictDoNothing();
