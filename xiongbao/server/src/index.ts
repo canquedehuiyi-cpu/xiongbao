@@ -5386,6 +5386,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const proactiveEngine = createProactiveEngine({
     store: proactiveStore,
+    signInOf,
     quietUntil,
     // A check-in forms memories only where there is memory.
     ...(editionHasMemory(config.edition)
@@ -5722,6 +5723,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const wakeUpQueue = createWorkQueue(database);
   const wakeUpRunner = createWakeUpRunner({
+    signInOf,
     quietUntil,
     queue: wakeUpQueue,
     store: wakeUpStore,
@@ -5822,6 +5824,7 @@ await startupLifecycle.run(async (startup) => {
   let cardAutonomy: ReturnType<typeof createCardAutonomy> | undefined;
   if (process.env.XIONGBAO_HEARTBEAT?.trim().toLowerCase() !== "off") {
     const heartbeatRunner = createHeartbeatRunner({
+      signInOf,
       queue: createWorkQueue(database),
       store: heartbeatStore,
       owner: workOwner("heartbeat"),
@@ -7799,6 +7802,8 @@ await startupLifecycle.run(async (startup) => {
           routines: routineStore,
           automations: automationStore,
           goals: responsibilityStore,
+          checkIns: proactiveStore,
+          heartbeats: heartbeatStore,
           pause: pauseWork,
         }),
         requireUser: config.singleUser

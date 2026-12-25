@@ -1,6 +1,16 @@
-import { and, asc, eq, isNotNull, isNull, or, type SQL } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  isNotNull,
+  isNull,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
+import { HEARTBEAT_KEY, heartbeatOf } from "../../../shared/heartbeat";
 import type { AppVariables } from "../auth/guards";
 import type { AutomationStore } from "../automations/store";
 import {
@@ -9,11 +19,19 @@ import {
 } from "../automations/types";
 import type { Database } from "../db/client";
 import {
+  agents,
   automations,
   automationTriggers,
+  proactiveSettings,
   responsibilities,
   routines,
 } from "../db/schema";
+import type { HeartbeatStore } from "../heartbeat/store";
+import type { ProactiveStore } from "../proactive/store";
+import {
+  ProactiveNotFoundError,
+  ProactiveRefusedError,
+} from "../proactive/types";
 import {
   ResponsibilityNotFoundError,
   ResponsibilityRefusedError,
@@ -37,7 +55,14 @@ import { linkOf, notOwn } from "./sign-in";
  */
 export const PAUSED_WORK_ROUTE = "/api/xiongbao-account/paused-work";
 
-export type PausedKind = "routine" | "automation" | "goal";
+export type PausedKind =
+  | "routine"
+  | "automation"
+  | "goal"
+  /** 主动巡检，按一个个设置算。 */
+  | "check_in"
+  /** 员工心跳，id 就是员工的 id。 */
+  | "heartbeat";
 export type PausedWork = {
   kind: PausedKind;
   id: string;
@@ -45,6 +70,8 @@ export type PausedWork = {
   instruction: string | null;
   agentId: string | null;
   schedule: { cron: string; timezone: string } | null;
+  /** 主动巡检和员工心跳隔多少分钟一次；别的没有。 */
+  intervalMinutes: number | null;
   /** 熊宝登录安排的，还是看不出是谁安排的。 */
   reason: "xiongbao" | "unknown";
   /** 空着的是刚好撞上断开、还没来得及关掉的：它到点也不会开工。 */
@@ -62,6 +89,8 @@ export function createPausedWork(deps: {
   routines: Pick<RoutineStore, "setEnabled">;
   automations: Pick<AutomationStore, "setEnabled">;
   goals: Pick<ResponsibilityStore, "transition">;
+  checkIns: Pick<ProactiveStore, "update">;
+  heartbeats: Pick<HeartbeatStore, "apply">;
   /** 把断开以后还开着的停掉，见 {@link pauseAccountWork}。 */
   pause: (userId: string) => Promise<unknown>;
 }) {
@@ -125,6 +154,37 @@ export function createPausedWork(deps: {
           ),
         )
         .orderBy(asc(responsibilities.createdAt), asc(responsibilities.id));
+      const checkInRows = await database
+        .select()
+        .from(proactiveSettings)
+        .where(
+          and(
+            eq(proactiveSettings.ownerUserId, userId),
+            held(
+              and(
+                eq(proactiveSettings.enabled, false),
+                isNotNull(proactiveSettings.accountPausedAt),
+              ),
+              eq(proactiveSettings.enabled, true),
+              notOwn(proactiveSettings),
+            ),
+          ),
+        )
+        .orderBy(asc(proactiveSettings.createdAt), asc(proactiveSettings.id));
+      const agentRows = await database
+        .select({
+          id: agents.id,
+          name: agents.name,
+          configuration: agents.configuration,
+        })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.tenantId, userId),
+            sql`${agents.configuration} -> ${HEARTBEAT_KEY}::text is not null`,
+          ),
+        )
+        .orderBy(asc(agents.id));
       const items: PausedWork[] = routineRows.map((row) => ({
         kind: "routine",
         id: row.id,
@@ -133,6 +193,7 @@ export function createPausedWork(deps: {
         instruction: row.instruction,
         agentId: row.agentId,
         schedule: { cron: row.cron, timezone: row.timezone },
+        intervalMinutes: null,
         reason: reasonOf(row.signedInWith),
         pausedAt: row.enabled ? null : row.accountPausedAt,
       }));
@@ -163,6 +224,7 @@ export function createPausedWork(deps: {
           schedule: timed
             ? { cron: String(timed.cron), timezone: String(timed.timezone) }
             : null,
+          intervalMinutes: null,
           reason: reasonOf(row.signedInWith),
           pausedAt: row.enabled ? null : row.accountPausedAt,
         });
@@ -175,14 +237,48 @@ export function createPausedWork(deps: {
           instruction: row.instruction,
           agentId: row.agentId,
           schedule: null,
+          intervalMinutes: null,
           reason: reasonOf(row.signedInWith),
           pausedAt: row.status === "active" ? null : row.accountPausedAt,
         });
+      for (const row of checkInRows)
+        items.push({
+          kind: "check_in",
+          id: row.id,
+          title: row.subject || "主动巡检",
+          instruction: row.focus || null,
+          agentId: row.agentId,
+          schedule: null,
+          intervalMinutes: row.intervalMinutes,
+          reason: reasonOf(row.signedInWith),
+          pausedAt: row.enabled ? null : row.accountPausedAt,
+        });
+      for (const row of agentRows) {
+        const beat = heartbeatOf(row.configuration);
+        if (!beat) continue;
+        const stopped = !beat.enabled && beat.accountPausedAt;
+        const stillOn = cut && beat.enabled && beat.signedInWith !== "own";
+        if (!stopped && !stillOn) continue;
+        items.push({
+          kind: "heartbeat",
+          id: row.id,
+          title: `${row.name}的心跳`,
+          instruction: beat.checklist || null,
+          agentId: row.id,
+          schedule: null,
+          intervalMinutes: beat.intervalMinutes,
+          reason: reasonOf(beat.signedInWith ?? null),
+          pausedAt: stopped ? new Date(stopped) : null,
+        });
+      }
       return items;
     });
   }
 
-  async function nextRunOf(kind: PausedKind, id: string): Promise<Date | null> {
+  async function nextRunOf(
+    kind: "routine" | "automation" | "goal",
+    id: string,
+  ): Promise<Date | null> {
     if (kind === "goal") return null;
     const [row] =
       kind === "routine"
@@ -226,7 +322,20 @@ export function createPausedWork(deps: {
           await deps.routines.setEnabled(userId, id, true);
         else if (kind === "automation")
           await deps.automations.setEnabled(id, true);
-        else await deps.goals.transition(userId, id, "active");
+        else if (kind === "goal")
+          await deps.goals.transition(userId, id, "active");
+        else if (kind === "check_in") {
+          const opened = await deps.checkIns.update(userId, id, {
+            enabled: true,
+          });
+          return { nextRunAt: opened.nextRunAt };
+        } else {
+          const opened = await deps.heartbeats.apply(userId, id, {
+            enabled: true,
+          });
+          if (!opened.ok) throw new NotPausedError();
+          return { nextRunAt: opened.scheduledFor };
+        }
         return { nextRunAt: await nextRunOf(kind, id) };
       });
     },
@@ -236,7 +345,7 @@ export function createPausedWork(deps: {
 export type PausedWorkService = ReturnType<typeof createPausedWork>;
 
 const resumeBody = z.object({
-  kind: z.enum(["routine", "automation", "goal"]),
+  kind: z.enum(["routine", "automation", "goal", "check_in", "heartbeat"]),
   id: z.string().min(1).max(200),
 });
 
@@ -283,7 +392,8 @@ export function createPausedWorkRoutes(deps: {
         error instanceof NotPausedError ||
         error instanceof RoutineNotFoundError ||
         error instanceof AutomationNotFoundError ||
-        error instanceof ResponsibilityNotFoundError
+        error instanceof ResponsibilityNotFoundError ||
+        error instanceof ProactiveNotFoundError
       )
         return context.json(
           { error: "这件任务已经不在暂停的列表里了。", code: "not_paused" },
@@ -293,7 +403,8 @@ export function createPausedWorkRoutes(deps: {
         error instanceof RoutineLimitError ||
         error instanceof RoutineRefusedError ||
         error instanceof AutomationRefusedError ||
-        error instanceof ResponsibilityRefusedError
+        error instanceof ResponsibilityRefusedError ||
+        error instanceof ProactiveRefusedError
       )
         return context.json({ error: error.message, code: "refused" }, 409);
       throw error;

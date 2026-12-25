@@ -218,6 +218,8 @@ export type ProactiveSetting = {
   lastRunAt: Date | null;
   lastStatus: ProactiveRunStatus;
   lastError: string | null;
+  signedInWith: string | null;
+  accountPausedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 };

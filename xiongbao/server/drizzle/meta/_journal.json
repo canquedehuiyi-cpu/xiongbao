@@ -120,6 +120,13 @@
       "when": 1798227600000,
       "tag": "0016_account_paused_at",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1798229400000,
+      "tag": "0017_standing_work_signed_in_with",
+      "breakpoints": true
     }
   ]
 }

@@ -390,6 +390,7 @@ type RunRow = {
   parentRunId: string | null;
   parentStepId: string | null;
   signedInWith: string | null;
+  accountPausedAt: Date | null;
   /** What this process last wrote, so the next change is compared with it and not with the read. */
   written?: { status: string; steps: StepRecord[] };
 };
@@ -477,6 +478,7 @@ export function createPipelineStore(options: {
         parentRunId: groupTaskRuns.parentRunId,
         parentStepId: groupTaskRuns.parentStepId,
         signedInWith: groupTaskRuns.signedInWith,
+        accountPausedAt: groupTaskRuns.accountPausedAt,
       })
       .from(groupTaskRuns)
       .where(
@@ -523,6 +525,7 @@ export function createPipelineStore(options: {
       parentRunId: row.parentRunId ?? null,
       parentStepId: row.parentStepId ?? null,
       signedInWith: row.signedInWith,
+      accountPausedAt: row.accountPausedAt,
     };
   }
 
@@ -701,6 +704,10 @@ export function createPipelineStore(options: {
     }
     return true;
   }
+
+  /** 停着的时候断开过、还没经本人用原来的登录复核的。恢复或换绑以后也算。 */
+  const needsReview = (run: RunRow) =>
+    run.accountPausedAt !== null && run.signedInWith !== "own";
 
   const outcome = (run: RunRow): RunOutcome => ({
     status: run.status as RunOutcome["status"],
@@ -1266,7 +1273,8 @@ export function createPipelineStore(options: {
       }
       // 重启后由巡查接着跑的，也按这次运行自己的来源算，不算巡查的。
       const signIn = await signInOfWork(database, input.tenantId, run);
-      if (signIn.cut) return store.abort({ ...input, reason: FLOW_CUT_REASON });
+      if (signIn.cut || needsReview(run))
+        return store.abort({ ...input, reason: FLOW_CUT_REASON });
       const runAsRun = <T>(work: () => T): T =>
         runAsTenant(input.tenantId, () =>
           withWorkSignIn(input.tenantId, signIn.via, work),
@@ -2049,7 +2057,7 @@ export function createPipelineStore(options: {
     },
 
     /**
-     * 本人来答一个停着的运行之前问。熊宝账号断开后，来源不是原来登录的运行不能接着跑；本人用原来的登录来答，
+     * 本人来答一个停着的运行之前问。熊宝账号断开过，来源不是原来登录的运行不能接着跑；本人用原来的登录来答，
      * 就是复核过了：这次运行和等着它的上级都改记成 `own`。不是的话抛 {@link PipelineReviewNeededError}，
      * 什么都不动，运行照样停着等。
      */
@@ -2061,7 +2069,11 @@ export function createPipelineStore(options: {
         const run = await readRun(tenantId, next);
         if (run?.status !== "awaiting_action") break;
         // 上级和下级不一定同一个来源：每个都问，断开的才改。
-        if ((await signInOfWork(database, tenantId, run)).cut) cut.push(run.id);
+        if (
+          needsReview(run) ||
+          (await signInOfWork(database, tenantId, run)).cut
+        )
+          cut.push(run.id);
         next = run.parentRunId;
       }
       if (cut.length === 0) return;
@@ -2070,7 +2082,7 @@ export function createPipelineStore(options: {
       await runAsTenant(tenantId, async () =>
         database
           .update(groupTaskRuns)
-          .set({ signedInWith: "own" })
+          .set({ signedInWith: "own", accountPausedAt: null })
           .where(
             and(
               eq(groupTaskRuns.tenantId, tenantId),

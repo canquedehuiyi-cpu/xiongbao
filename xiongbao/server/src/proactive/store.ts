@@ -26,6 +26,12 @@ import {
 import { botTasks } from "../db/schema/tasks";
 import { workItems } from "../db/schema/work";
 import { lockDefaults, recordOptOut } from "../memory/defaults";
+import {
+  afterEdit,
+  arrangedNow,
+  mayReopen,
+  REOPEN_NEEDS_REVIEW,
+} from "../xiongbao-account/sign-in";
 import type {
   ProactiveRunOutcome,
   ProactiveRunTrigger,
@@ -350,9 +356,23 @@ export function createProactiveStore(database: Database) {
     owner: string,
     id: string,
     input: unknown,
-    executor: Pick<Database, "update"> = database,
+    executor: Pick<Database, "update" | "select"> = database,
   ) {
     const patch = parseWith(proactiveSettingPatchSchema, input);
+    const via = await arrangedNow(owner);
+    const [existing] = await executor
+      .select({
+        enabled: proactiveSettings.enabled,
+        signedInWith: proactiveSettings.signedInWith,
+        accountPausedAt: proactiveSettings.accountPausedAt,
+      })
+      .from(proactiveSettings)
+      .where(owned(owner, id))
+      .limit(1);
+    if (!existing) throw new ProactiveNotFoundError();
+    const opening = patch.enabled === true && !existing.enabled;
+    if (opening && !mayReopen(existing, via))
+      throw new ProactiveRefusedError(REOPEN_NEEDS_REVIEW);
     const minutes =
       patch.intervalMinutes ?? sql`${proactiveSettings.intervalMinutes}`;
     const oneIntervalOut = sql`${fromServerClock()} + make_interval(mins => ${minutes}::int)`;
@@ -364,6 +384,9 @@ export function createProactiveStore(database: Database) {
       .update(proactiveSettings)
       .set({
         ...patch,
+        ...(opening
+          ? { signedInWith: via, accountPausedAt: null }
+          : afterEdit(existing, via)),
         nextRunAt:
           patch.enabled === true
             ? sql`case when ${proactiveSettings.enabled} then ${kept} else ${oneIntervalOut} end`
@@ -462,6 +485,7 @@ export function createProactiveStore(database: Database) {
       const sourceLink = parsed.sourceLink ?? null;
       // Proactive work runs with nobody asking: not for an external employee (spec 「不做」).
       await refuseExternalEmployeeWork(database, owner, parsed.agentId);
+      const via = await arrangedNow(owner);
       return database.transaction(async (transaction) => {
         await lockDefaults(transaction, owner, parsed.agentId);
         const same = (
@@ -499,6 +523,7 @@ export function createProactiveStore(database: Database) {
             threadId,
             ...parsed,
             sourceLink,
+            signedInWith: via,
             nextRunAt: new Date(Date.now() + parsed.intervalMinutes * 60_000),
           })
           .returning();

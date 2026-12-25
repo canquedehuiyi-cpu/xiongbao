@@ -1,12 +1,16 @@
 import { type AnyColumn, and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
 import type { Database } from "../db/client";
 import {
+  agents,
   automations,
   groupTaskRuns,
+  proactiveSettings,
   responsibilities,
   responsibilityRuns,
   routines,
   sessions,
+  users,
   workItems,
   xiongbaoAccountLinks,
 } from "../db/schema";
@@ -19,6 +23,7 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
+import { isAccountEmail } from "./identity";
 
 /**
  * 一件活是凭哪种登录安排的（0015）。
@@ -146,8 +151,22 @@ export const FLOW_CUT_REASON =
 export const FLOW_REVIEW_NEEDED =
   "熊宝账号已停用或注销，这次运行要本人复核。请在网页上用原来的登录（邮箱或公司账号）重新登录后再决定。";
 
+/** 员工给自己安排的一次性跟进，断开后作废：它只跑一次，没有可恢复的配置。 */
+export const FOLLOW_UP_CUT_REASON =
+  "熊宝账号已停用或注销，这次跟进没有执行。需要的话请再安排一次。";
+
+/** 断开时替本人停下的，用别的登录打开。 */
+export const REOPEN_NEEDS_REVIEW =
+  "这个任务是熊宝账号断开时暂停的，要本人复核。请用原来的登录（邮箱或公司账号）在网页上重新登录后再打开。";
+
+/** 断开时停下的，恢复或换绑以后也只认原来的登录来打开；别的谁来打开都行。 */
+export const mayReopen = (
+  work: { accountPausedAt?: Date | string | null },
+  via: SignedInWith | null,
+): boolean => !work.accountPausedAt || via === "own";
+
 /**
- * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标关掉，
+ * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
  * 正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
  *
@@ -163,11 +182,29 @@ export async function pauseAccountWork(
   routines: number;
   automations: number;
   goals: number;
+  checkIns: number;
+  heartbeats: number;
   runs: number;
 }> {
   const { database } = deps;
   const link = await linkOf(database, userId);
-  if (!link) return { routines: 0, automations: 0, goals: 0, runs: 0 };
+  const [person] = await asPlatform(() =>
+    database
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1),
+  );
+  // 只有熊宝账号这一种登录的人，整个人都停了，恢复后自己打开；替他记成要复核，他就再也打不开了。
+  if (!link || !person || isAccountEmail(person.email))
+    return {
+      routines: 0,
+      automations: 0,
+      goals: 0,
+      checkIns: 0,
+      heartbeats: 0,
+      runs: 0,
+    };
   const { runs, ...paused } = await runAsTenant(userId, () =>
     database.transaction(async (tx) => {
       const now = new Date();
@@ -204,9 +241,54 @@ export async function pauseAccountWork(
           ),
         )
         .returning({ id: responsibilities.id });
+      const stoppedCheckIns = await tx
+        .update(proactiveSettings)
+        .set({ enabled: false, accountPausedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(proactiveSettings.ownerUserId, userId),
+            eq(proactiveSettings.enabled, true),
+            notOwn(proactiveSettings),
+          ),
+        )
+        .returning({ id: proactiveSettings.id });
+      // 心跳的设置在员工的配置里；排着的那一次醒来时看到关了，自己收掉。
+      const heartbeat = sql`${agents.configuration} -> ${HEARTBEAT_KEY}::text`;
+      const stoppedHeartbeats = await tx
+        .update(agents)
+        .set({
+          configuration: sql`${agents.configuration} || jsonb_build_object(${HEARTBEAT_KEY}::text, (${heartbeat}) || jsonb_build_object('enabled', false, 'accountPausedAt', ${now.toISOString()}::text))`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(agents.tenantId, userId),
+            sql`(${heartbeat}) ->> 'enabled' = 'true'`,
+            sql`(${heartbeat}) ->> 'signedInWith' is distinct from 'own'`,
+          ),
+        )
+        .returning({ id: agents.id });
+      // 员工给自己安排的跟进只跑一次，还没到点的作废，写明原因。
+      await tx
+        .update(workItems)
+        .set({
+          finishedAt: now,
+          lastError: FOLLOW_UP_CUT_REASON,
+          payload: sql`${workItems.payload} || ${{ outcome: { status: "skipped", at: now.toISOString(), detail: FOLLOW_UP_CUT_REASON } }}::jsonb`,
+        })
+        .where(
+          and(
+            eq(workItems.kind, "bot.wakeup"),
+            isNull(workItems.finishedAt),
+            isNull(workItems.claimedBy),
+            sql`${workItems.payload} ->> 'ownerUserId' = ${userId}`,
+            sql`${workItems.payload} ->> 'signedInWith' is distinct from 'own'`,
+          ),
+        );
       const dropped = [
         ["routine.fire", "routineId", stoppedRoutines],
         ["automation.fire", "automationId", stoppedAutomations],
+        ["proactive.run", "settingId", stoppedCheckIns],
       ] as const;
       for (const [kind, field, stopped] of dropped)
         if (stopped.length > 0)
@@ -236,13 +318,24 @@ export async function pauseAccountWork(
               ),
             ),
           );
+      // 停在等本人决定的不动，只记下断开过：之后要本人用原来的登录来决定，恢复或换绑了也一样。
+      await tx
+        .update(groupTaskRuns)
+        .set({ accountPausedAt: now })
+        .where(
+          and(
+            eq(groupTaskRuns.tenantId, userId),
+            eq(groupTaskRuns.status, "awaiting_action"),
+            isNull(groupTaskRuns.accountPausedAt),
+            notOwn(groupTaskRuns),
+          ),
+        );
       const live = await tx
         .select({ id: groupTaskRuns.id })
         .from(groupTaskRuns)
         .where(
           and(
             eq(groupTaskRuns.tenantId, userId),
-            // 停在等本人决定的不动：要本人重新登录来决定，那时就是原来的登录。
             eq(groupTaskRuns.status, "running"),
             notOwn(groupTaskRuns),
           ),
@@ -251,6 +344,8 @@ export async function pauseAccountWork(
         routines: stoppedRoutines.length,
         automations: stoppedAutomations.length,
         goals: stoppedGoals.length,
+        checkIns: stoppedCheckIns.length,
+        heartbeats: stoppedHeartbeats.length,
         runs: live,
       };
     }),

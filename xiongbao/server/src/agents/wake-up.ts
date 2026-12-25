@@ -35,6 +35,12 @@ import { fileRunnerCardAs } from "../threads/postgres-runner";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
 import {
+  arrangedNow,
+  FOLLOW_UP_CUT_REASON,
+  type SignInOfWork,
+  withWorkSignIn,
+} from "../xiongbao-account/sign-in";
+import {
   EXTERNAL_UNATTENDED_REFUSAL,
   isExternalEmployee,
 } from "./acp/external";
@@ -58,6 +64,8 @@ export type WakeUpPayload = {
   channelId?: string;
   dueAt: string;
   scheduledAt: string;
+  /** 安排它的那一轮凭的是哪种登录（`xiongbao-account/sign-in.ts`）；没有的看不出。 */
+  signedInWith?: string;
   /**
    * Not held for the person's quiet hours. Only set by code that knows the follow-up is urgent; the
    * Bot's own `schedule_follow_up` never sets it, so a Bot cannot talk its way past someone's night.
@@ -240,6 +248,7 @@ export function createWakeUpStore(
         ...(input.channelId ? { channelId: input.channelId } : {}),
         dueAt: input.dueAt.toISOString(),
         scheduledAt: now().toISOString(),
+        signedInWith: await arrangedNow(input.ownerUserId),
       };
       await database.transaction(async (transaction) => {
         await transaction.execute(
@@ -498,6 +507,8 @@ export function createWakeUpRunner(options: {
     ): Promise<void>;
   };
   runTurn: WakeUpTurn;
+  /** 这次跟进是不是因为熊宝账号断开了不能跑。 */
+  signInOf?: SignInOfWork;
   /** Tell the person off the web (push, Slack, SMS), subject to their routing. Best effort. */
   notify?: (
     scope: {
@@ -603,6 +614,15 @@ export function createWakeUpRunner(options: {
         }
         await runAsTenant(tenant, async () => {
           try {
+            const signIn = await options.signInOf?.(
+              payload.ownerUserId,
+              payload,
+            );
+            if (signIn?.cut) {
+              await done("skipped", FOLLOW_UP_CUT_REASON);
+              report.skipped.push(item.key);
+              return;
+            }
             const actor = await actorFor(payload.ownerUserId);
             const channel =
               (payload.channelId
@@ -618,18 +638,22 @@ export function createWakeUpRunner(options: {
                * and charges the one card, as it does for every entry that opens none, but on the
                * `routine` lane with trigger `wake_up` rather than as a person's `chat`.
                */
+              const turn = () =>
+                runTurn({
+                  ownerUserId: payload.ownerUserId,
+                  tenantId: tenant,
+                  routineId: `follow-up:${item.key}`,
+                  agentId: payload.agentId,
+                  threadId: channel.threadId,
+                  instruction: wakeUpInstruction(payload),
+                  initiator,
+                });
               const { replyText } = await fileRunnerCardAs(
                 { source: "routine", triggerSource: "wake_up" },
                 () =>
-                  runTurn({
-                    ownerUserId: payload.ownerUserId,
-                    tenantId: tenant,
-                    routineId: `follow-up:${item.key}`,
-                    agentId: payload.agentId,
-                    threadId: channel.threadId,
-                    instruction: wakeUpInstruction(payload),
-                    initiator,
-                  }),
+                  signIn
+                    ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
+                    : turn(),
               );
               await channels.recordActivity(
                 actor,

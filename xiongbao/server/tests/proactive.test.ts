@@ -591,6 +591,8 @@ describe("G01: whose check-in a sweep is running", () => {
     lastRunAt: null,
     lastStatus: "idle",
     lastError: null,
+    signedInWith: null,
+    accountPausedAt: null,
     createdAt: new Date(0),
     updatedAt: new Date(0),
   });

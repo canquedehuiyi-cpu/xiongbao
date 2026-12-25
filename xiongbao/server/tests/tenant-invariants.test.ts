@@ -355,7 +355,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 4 },
+  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 5 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
 };
 

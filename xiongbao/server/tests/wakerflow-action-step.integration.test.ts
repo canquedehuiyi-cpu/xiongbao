@@ -48,6 +48,7 @@ import {
 } from "../src/wakerflows/store";
 import {
   FLOW_CUT_REASON,
+  pauseAccountWork,
   type SignedInWith,
   withWorkSignIn,
 } from "../src/xiongbao-account/sign-in";
@@ -630,6 +631,33 @@ test("停着等批准时熊宝账号断开：只有本人用原来的登录批�
     expect(f.vendor).toHaveLength(1);
     expect(await arrangedWith(f.tenantId)).toEqual(["own"]);
   }
+});
+
+test("停着等批准时断开过，恢复以后用熊宝登录批准也不行，要本人用原来的登录", async () => {
+  const f = await fixture();
+  const flow = await f.save();
+  await runAsTenant(f.tenantId, () =>
+    f.approvalStore.setEnabled(f.tenantId, true),
+  );
+  const runId = await f.run(flow);
+  await cutOff(f.tenantId);
+  await pauseAccountWork({ database, abortRun: async () => {} }, f.tenantId);
+  await runAsTenant(f.tenantId, () =>
+    database.update(xiongbaoAccountLinks).set({ disabled: false }),
+  );
+  const approvalId = (await f.detail(flow.id, runId)).steps[1]?.approvalId;
+  if (!approvalId) throw new Error("No approval id.");
+  const approve = () =>
+    f.approvals.decide(f.tenantId, approvalId, "allow_once", "web");
+  await expect(
+    signedIn(f.tenantId, "xiongbao", approve),
+  ).rejects.toBeInstanceOf(ApprovalRefusedError);
+  await signedIn(f.tenantId, "own", approve);
+  await runAsTenant(f.tenantId, () =>
+    f.pipeline.resumeAction({ tenantId: f.tenantId, runId, approvalId }),
+  );
+  expect((await f.detail(flow.id, runId)).status).toBe("done");
+  expect(f.vendor).toHaveLength(1);
 });
 
 test("没经复核就接着跑的，工具不执行，写明原因，本人可以从那一步重试；拒绝不用复核", async () => {

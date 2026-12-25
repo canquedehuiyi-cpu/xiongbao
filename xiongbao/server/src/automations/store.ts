@@ -49,6 +49,8 @@ import { currentTenant, runAsTenant } from "../tenant/context";
 import {
   afterEdit,
   arrangedNow,
+  mayReopen,
+  REOPEN_NEEDS_REVIEW,
   type SignedInWith,
 } from "../xiongbao-account/sign-in";
 import {
@@ -961,6 +963,8 @@ export function createAutomationStore(
           }
         }
         if (current.enabled === enabled) return current;
+        if (enabled && !mayReopen(current, via))
+          throw new AutomationRefusedError(REOPEN_NEEDS_REVIEW);
         if (enabled) {
           /*
            * Switched back on: the breaker's marker is retired, so a later pause by hand is not read

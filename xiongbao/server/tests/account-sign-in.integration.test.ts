@@ -9,6 +9,7 @@ import {
 } from "@ag-ui/client";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { type Observable, ReplaySubject } from "rxjs";
+import { createWakeUpRunner, createWakeUpStore } from "../src/agents/wake-up";
 import { createAuth } from "../src/auth";
 import { createAutomationStore } from "../src/automations/store";
 import type { DeploymentConfig } from "../src/config";
@@ -32,6 +33,9 @@ import {
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createHeartbeatRunner } from "../src/heartbeat/runner";
+import { createHeartbeatStore } from "../src/heartbeat/store";
+import { createProactiveStore } from "../src/proactive/store";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
@@ -42,6 +46,7 @@ import {
 } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
+import { accountEmail } from "../src/xiongbao-account/identity";
 import {
   createPausedWork,
   createPausedWorkRoutes,
@@ -51,7 +56,9 @@ import {
   arrangedNow,
   configureSignIn,
   createSignInOfWork,
+  FOLLOW_UP_CUT_REASON,
   pauseAccountWork,
+  REOPEN_NEEDS_REVIEW,
   type SignedInWith,
   WORK_CUT_REASON,
   withRequestSignIn,
@@ -84,6 +91,11 @@ const auth = createAuth(
 const accountSessions = createAccountSessions(auth);
 const automationStore = createAutomationStore(database);
 const routineStore = createRoutineStore(database);
+const checkInStore = createProactiveStore(database);
+const heartbeatStore = createHeartbeatStore(database, {
+  queue: createWorkQueue(database),
+});
+const wakeUpStore = createWakeUpStore(database);
 const goalStore = createResponsibilityStore(database, {
   resolveTarget: async (_owner, _bot, channel) => ({
     threadId: `${channel}-thread`,
@@ -103,6 +115,10 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   configureSignIn({});
+  // 排着队的不跟着人删：留下来会被别的测试领走。
+  await asPlatform(() =>
+    database.delete(workItems).where(inArray(workItems.tenantId, people)),
+  );
   for (const id of people)
     await asPlatform(() => database.delete(users).where(eq(users.id, id)));
   await release?.();
@@ -359,6 +375,8 @@ test("断开熊宝账号：邮箱的照跑，熊宝的和看不出的停；重�
     routines: 4,
     automations: 2,
     goals: 2,
+    checkIns: 0,
+    heartbeats: 0,
     runs: 1,
   });
   expect(aborted).toEqual([bearRun]);
@@ -394,6 +412,8 @@ test("断开熊宝账号：邮箱的照跑，熊宝的和看不出的停；重�
     routines: 0,
     automations: 0,
     goals: 0,
+    checkIns: 0,
+    heartbeats: 0,
     runs: 1,
   });
   expect((await row(who, made.xiongbao.routine)).enabled).toBe(true);
@@ -561,6 +581,8 @@ const paused = createPausedWork({
   routines: routineStore,
   automations: automationStore,
   goals: goalStore,
+  checkIns: checkInStore,
+  heartbeats: heartbeatStore,
   pause: (userId) =>
     pauseAccountWork({ database, abortRun: async () => {} }, userId),
 });
@@ -577,7 +599,13 @@ const look = (who: Person, cookie = who.mail) =>
     const answer = await entry(who).request("/");
     expect(answer.status).toBe(200);
     return (await answer.json()) as {
-      items: { kind: string; id: string; reason: string; pausedAt: string }[];
+      items: {
+        kind: string;
+        id: string;
+        reason: string;
+        pausedAt: string;
+        intervalMinutes: number | null;
+      }[];
       canResume: boolean;
     };
   });
@@ -832,4 +860,262 @@ test("撞上断开还开着的，也在恢复入口里，恢复后算邮箱的",
     signedInWith: "own",
   });
   expect((await look(who)).items).toEqual([]);
+});
+
+const checkInFor = (who: Person, subject: string) =>
+  checkInStore.create(
+    who.id,
+    { agentId: who.agentId, channelId: who.channelId, subject },
+    randomUUID(),
+  );
+const beatOf = async (who: Person) =>
+  (await runAsTenant(who.id, () => heartbeatStore.read(who.agentId)))
+    ?.heartbeat;
+/** 领走到点的心跳，答有没有真的开一轮，以及那一轮算哪种登录的。 */
+async function beat(who: Person) {
+  const turns: SignedInWith[] = [];
+  await asPlatform(() =>
+    database
+      .update(workItems)
+      .set({ runAt: new Date(0) })
+      .where(
+        and(
+          eq(workItems.kind, "heartbeat.run"),
+          eq(workItems.tenantId, who.id),
+          isNull(workItems.finishedAt),
+        ),
+      ),
+  );
+  const runner = createHeartbeatRunner({
+    queue: createWorkQueue(database),
+    store: heartbeatStore,
+    owner: "test",
+    runTurn: async () => {
+      turns.push(await arrangedNow(who.id));
+      return { replyText: "HEARTBEAT_OK" } as never;
+    },
+    mintThreadId: randomUUID,
+    actorFor: async () => ({ id: who.id }) as never,
+    channels: {} as never,
+    dailyRuns: async () => 24,
+    signInOf: createSignInOfWork({ database, abortRun: async () => {} }),
+  });
+  const { skipped } = await asPlatform(() => runner.sweep());
+  return { turns, skipped: skipped.map(({ reason }) => reason) };
+}
+
+test("主动巡检和员工心跳也按来源停，在恢复入口里能一件一件恢复", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const kept = await asRequest(who, who.mail, () => checkInFor(who, "邮箱的"));
+  const bears = await asRequest(who, bear, () => checkInFor(who, "熊宝的"));
+  await asRequest(who, bear, () =>
+    heartbeatStore.apply(who.id, who.agentId, {
+      enabled: true,
+      intervalMinutes: 30,
+      checklist: "看看新卡",
+    }),
+  );
+  expect((await beatOf(who))?.signedInWith).toBe("xiongbao");
+  await runAsTenant(who.id, () =>
+    createWorkQueue(database).offer({
+      kind: "proactive.run",
+      key: `${bears.id}:t`,
+      payload: { settingId: bears.id },
+    }),
+  );
+
+  await disconnect(who);
+  // 还没来得及关，就到点了：不开工，顺手关掉。
+  expect(await beat(who)).toEqual({ turns: [], skipped: ["dropped"] });
+  expect(await beatOf(who)).toMatchObject({
+    enabled: false,
+    checklist: "看看新卡",
+  });
+  const setting = (id: string) =>
+    runAsTenant(who.id, () => checkInStore.get(who.id, id));
+  expect((await setting(kept.id)).enabled).toBe(true);
+  expect((await setting(bears.id)).enabled).toBe(false);
+  expect(
+    await runAsTenant(who.id, () => checkInStore.runQueued(bears.id)),
+  ).toBe(false);
+  expect(
+    (await look(who)).items.map((item) => [
+      item.kind,
+      item.id,
+      item.reason,
+      item.intervalMinutes,
+    ]),
+  ).toEqual([
+    ["check_in", bears.id, "xiongbao", bears.intervalMinutes],
+    ["heartbeat", who.agentId, "xiongbao", 30],
+  ]);
+
+  for (const [kind, id] of [
+    ["check_in", bears.id],
+    ["heartbeat", who.agentId],
+  ] as const) {
+    const back = await resume(who, kind, id);
+    expect(back.status).toBe(200);
+    expect(new Date(back.body.nextRunAt).getTime()).toBeGreaterThan(Date.now());
+  }
+  expect((await look(who)).items).toEqual([]);
+  expect(await setting(bears.id)).toMatchObject({
+    enabled: true,
+    signedInWith: "own",
+    accountPausedAt: null,
+  });
+  // 还断开着，复核过的照样醒来，那一轮算邮箱的。
+  expect(await beat(who)).toEqual({ turns: ["own"], skipped: [] });
+});
+
+test("恢复或换绑以后，断开时停下的只有原来的登录能打开；别的登录改了内容也还停着", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const made = await asRequest(who, bear, async () => ({
+    routine: (await routineFor(who)).id,
+    automation: (await automationFor(who)).id,
+    goal: (await goalFor(who)).id,
+    checkIn: (await checkInFor(who, "收件箱")).id,
+    beat: await heartbeatStore.apply(who.id, who.agentId, { enabled: true }),
+  }));
+  await disconnect(who);
+  await pause(who);
+  await disconnect(who, false);
+  const again = await bearSession(who);
+  const opened = () => [
+    () => routineStore.setEnabled(who.id, made.routine, true),
+    () => routineStore.update(who.id, made.routine, { enabled: true }),
+    () => automationStore.setEnabled(made.automation, true),
+    () => goalStore.transition(who.id, made.goal, "active"),
+    () => checkInStore.update(who.id, made.checkIn, { enabled: true }),
+    // 再答应一次同样的巡检，会把原来那个打开。
+    () => checkInFor(who, "收件箱"),
+  ];
+  // 熊宝登录，和聊天软件里没有登录的，都不行。
+  for (const cookie of [again, ""]) {
+    for (const open of opened())
+      await expect(
+        asRequest(who, cookie, open as () => Promise<unknown>),
+      ).rejects.toThrow(REOPEN_NEEDS_REVIEW);
+    expect(
+      await asRequest(who, cookie, () =>
+        heartbeatStore.apply(who.id, who.agentId, { enabled: true }),
+      ),
+    ).toEqual({ ok: false, why: "needs_review" });
+  }
+  await asRequest(who, again, async () => {
+    await routineStore.update(who.id, made.routine, { cron: "0 8 * * *" });
+    await automationStore.update(made.automation, { name: "改名" });
+    await goalStore.update(who.id, made.goal, { title: "改名" });
+    await checkInStore.update(who.id, made.checkIn, { intervalMinutes: 120 });
+    await heartbeatStore.apply(who.id, who.agentId, { intervalMinutes: 45 });
+  });
+  expect((await look(who)).items.map(({ kind }) => kind)).toEqual([
+    "routine",
+    "automation",
+    "goal",
+    "check_in",
+    "heartbeat",
+  ]);
+  // 原来的登录用普通开关打开，也算复核。
+  await asRequest(who, who.mail, async () => {
+    for (const open of opened().slice(0, 5)) await open();
+    await heartbeatStore.apply(who.id, who.agentId, { enabled: true });
+  });
+  expect((await look(who)).items).toEqual([]);
+});
+
+test("员工给自己安排的跟进：邮箱那轮安排的照跑，熊宝的和看不出的作废，写明原因", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const later = (reason: string) => () =>
+    wakeUpStore.schedule({
+      ownerUserId: who.id,
+      agentId: who.agentId,
+      reason,
+      dueAt: new Date(Date.now() + 3_600_000),
+    });
+  await asRequest(who, who.mail, later("邮箱的"));
+  await asRequest(who, bear, later("熊宝的"));
+  await asRequest(who, "", later("看不出的"));
+  await disconnect(who);
+  await pause(who);
+  const all = async () =>
+    Object.fromEntries(
+      (
+        await runAsTenant(who.id, () => wakeUpStore.list(who.id, who.agentId))
+      ).map(({ reason, state, outcome }) => [
+        reason,
+        outcome?.detail ?? outcome?.status ?? state,
+      ]),
+    );
+  expect(await all()).toEqual({
+    邮箱的: "scheduled",
+    熊宝的: FOLLOW_UP_CUT_REASON,
+    看不出的: FOLLOW_UP_CUT_REASON,
+  });
+
+  // 停完以后才冒出来的，到点也不开工。
+  await asRequest(who, "", later("刚好撞上的"));
+  await asPlatform(() =>
+    database
+      .update(workItems)
+      .set({ runAt: new Date(0) })
+      .where(
+        and(eq(workItems.kind, "bot.wakeup"), eq(workItems.tenantId, who.id)),
+      ),
+  );
+  const turns: SignedInWith[] = [];
+  const runner = createWakeUpRunner({
+    queue: createWorkQueue(database),
+    store: wakeUpStore,
+    owner: "test",
+    actorFor: async () => ({ id: who.id }) as never,
+    channels: {
+      get: async () => null,
+      direct: async () =>
+        ({ id: who.channelId, threadId: `${who.channelId}-thread` }) as never,
+      recordActivity: async () => {},
+    },
+    runTurn: async () => {
+      turns.push(await arrangedNow(who.id));
+      return { replyText: "看过了" };
+    },
+    signInOf: createSignInOfWork({ database, abortRun: async () => {} }),
+  });
+  await asPlatform(() => runner.sweep());
+  await asPlatform(() => runner.sweep());
+  expect(turns).toEqual(["own"]);
+  expect(await all()).toMatchObject({
+    邮箱的: "succeeded",
+    刚好撞上的: FOLLOW_UP_CUT_REASON,
+  });
+});
+
+test("只有熊宝账号的人整个停用时不记成要复核：恢复后自己就能打开", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const { id } = await asRequest(who, bear, () => routineFor(who));
+  await asPlatform(() =>
+    database
+      .update(users)
+      .set({ email: accountEmail(randomUUID()) })
+      .where(eq(users.id, who.id)),
+  );
+  await disconnect(who);
+  await pause(who);
+  expect(await row(who, id)).toMatchObject({ accountPausedAt: null });
+});
+
+test("例行任务开满时，提示是中文", async () => {
+  const who = await person();
+  await runAsTenant(who.id, async () => {
+    for (let at = 0; at < 20; at += 1) await routineFor(who);
+    await expect(routineFor(who)).rejects.toThrow("最多同时开着 20 个");
+  });
 });

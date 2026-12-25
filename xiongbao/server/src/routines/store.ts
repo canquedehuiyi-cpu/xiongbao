@@ -56,7 +56,12 @@ import {
   routines,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
-import { afterEdit, arrangedNow } from "../xiongbao-account/sign-in";
+import {
+  afterEdit,
+  arrangedNow,
+  mayReopen,
+  REOPEN_NEEDS_REVIEW,
+} from "../xiongbao-account/sign-in";
 import { describeCron, nextOccurrence, ScheduleRefusedError } from "./schedule";
 
 const SWEEP_ID = "routines";
@@ -116,7 +121,7 @@ const NO_CHANNEL_AT_ALL =
 const INSTRUCTION_EMPTY = "A routine needs an instruction to carry out.";
 const INSTRUCTION_TOO_LONG = `An instruction can be at most ${MAX_INSTRUCTION_CODE_POINTS} characters.`;
 const TITLE_TOO_LONG = `A routine's title can be at most ${MAX_TITLE_CODE_POINTS} characters.`;
-const TOO_MANY_ENABLED = `You already have ${MAX_ENABLED_ROUTINES} routines switched on. Switch one off before adding another.`;
+const TOO_MANY_ENABLED = `最多同时开着 ${MAX_ENABLED_ROUTINES} 个例行任务。请先关掉一个，再来打开或新建。`;
 
 /** How many conversations a refusal reads out before it gives up and says "and others". */
 const MAX_NAMED_CHANNELS = 5;
@@ -865,6 +870,8 @@ export function createRoutineStore(database: Database): RoutineStore {
       if (patch.enabled !== undefined) values.enabled = patch.enabled;
 
       const enabling = patch.enabled === true && !existing.enabled;
+      if (enabling && !mayReopen(existing, via))
+        throw new RoutineRefusedError(REOPEN_NEEDS_REVIEW);
       if (via && enabling) values.signedInWith = via;
       else if (via && edited) Object.assign(values, afterEdit(existing, via));
 
