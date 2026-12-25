@@ -1,6 +1,8 @@
 /**
  * The SQL that undoes every migration after the baseline, newest first: what to run before putting a
- * database back onto v0.2.16 (see `docs/development.md`, "Migrations").
+ * database back onto v0.2.16 (see `docs/development.md`, "Migrations"). Never for going back one release:
+ * it deletes every table and column added since v0.2.17 with what is in them. The image of the release
+ * before runs on a newer database as it is (deployment manual, section 6), or a backup is restored.
  *
  *   bun scripts/rollback-after-baseline.ts            # from server/, prints the statements
  *
@@ -88,7 +90,11 @@ export function rollbackScript(
 ): string {
   if (undo.length === 0) return "-- 基线之后没有迁移，无需撤销。\n";
   const ledger = `"${MIGRATIONS_JOURNAL.migrationsSchema}"."${MIGRATIONS_JOURNAL.migrationsTable}"`;
-  const lines = ["BEGIN;"];
+  const lines = [
+    `-- 撤掉 v0.2.17 基线之后的全部 ${undo.length} 条迁移，它们加的表和列连同里面的数据一起删除。`,
+    "-- 只用于回到 v0.2.16。退回上一个版本不要用它，见部署手册第 6 节「退回上一个版本」。",
+    "BEGIN;",
+  ];
   for (const { tag, hash, statements } of undo) {
     lines.push(`-- 撤销 ${tag}`, ...statements);
     if (!/^[0-9a-f]{64}$/.test(hash))

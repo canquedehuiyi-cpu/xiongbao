@@ -6,6 +6,11 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import {
+  CUT_OFF_BEFORE_START,
+  CUT_OFF_BY_STOP,
+  CUT_OFF_BY_TIME,
+} from "@xiongbao/shared/approval-outcomes";
+import {
   HeadlessToolsMiddleware,
   SEGMENT_LIMIT_MESSAGE,
 } from "@xiongbao/toolkit/headless-tools";
@@ -59,9 +64,7 @@ export function declaresServerComputerTools(forwardedProps: unknown): boolean {
 const isComputerToolName = (name: string) =>
   name.startsWith("computer_") || name === "report_refusal";
 
-const NOT_RUN_TIME = "本轮时间已到，这一步没有执行。";
 const NOT_RUN_SEGMENTS = "本轮调用工具的次数已到上限，这一步没有执行。";
-const NOT_RUN_STOPPED = "已停止，这一步没有执行完。";
 
 /** The event a limit leaves in the conversation, for whatever tells the person a turn stopped. */
 export { TURN_LIMIT_EVENT };
@@ -237,9 +240,9 @@ export function createChatServerTools(options: {
         const run = { threadId: input.threadId, runId: input.runId };
         if (!seen.started)
           emit({ type: EventType.RUN_STARTED, ...run } as BaseEvent);
-        for (const event of seen.closing(
-          why === "time" ? NOT_RUN_TIME : NOT_RUN_SEGMENTS,
-        ))
+        for (const event of why === "time"
+          ? seen.closing(CUT_OFF_BY_TIME, CUT_OFF_BEFORE_START)
+          : seen.closing(NOT_RUN_SEGMENTS))
           emit(event);
         const messageId = crypto.randomUUID();
         for (const event of [
@@ -271,7 +274,8 @@ export function createChatServerTools(options: {
       const stop = () => {
         if (ended) return;
         inner?.unsubscribe();
-        for (const event of seen.closing(NOT_RUN_STOPPED)) emit(event);
+        for (const event of seen.closing(CUT_OFF_BY_STOP, CUT_OFF_BEFORE_START))
+          emit(event);
         end();
       };
       stops.set(input.runId, stop);

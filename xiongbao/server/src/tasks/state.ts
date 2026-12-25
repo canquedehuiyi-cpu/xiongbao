@@ -2,6 +2,7 @@ import { runStopReasonOf } from "@xiongbao/shared/run-stop";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
 import { and, desc, eq, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
 import { DECISION_KIND } from "../approvals/decision-waits";
+import { ATTEMPTS } from "../approvals/lines";
 import { channelUserGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
@@ -494,7 +495,8 @@ export async function readTaskStates(
               isNull(workItems.finishedAt),
               sql`${payload("ownerUserId")} = ${owner}`,
               inThreads(answeredThread),
-              sql`(${workItems.attempts} < ${DEFAULT_MAX_ATTEMPTS} or ${workItems.leaseUntil} > now())`,
+              // An answer has one try: used up, it is not going to be carried on any more.
+              sql`(${workItems.attempts} < ${ATTEMPTS["person.response"]} or ${workItems.leaseUntil} > now())`,
             ),
           ),
       ]).then(([resuming, answering]) => [...resuming, ...answering]),

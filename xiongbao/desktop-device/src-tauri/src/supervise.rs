@@ -154,6 +154,8 @@ pub enum Signal {
     Paired,
     Connected,
     ConnectionLost,
+    /// Work started on this computer (true), or none has run for a while (`runner/src/busy.ts`).
+    Working(bool),
     /// A desktop action needs a macOS grant this app does not have yet.
     DesktopPermission,
     /// The desktop session's other news, for its guard (`desktop_guard`). Not a connection state.
@@ -183,6 +185,10 @@ pub fn classify(line: &str) -> Option<Signal> {
         Some(Signal::Connected)
     } else if line.starts_with("runner: the connection failed") || line == "runner: disconnected" {
         Some(Signal::ConnectionLost)
+    } else if line == "runner: busy" {
+        Some(Signal::Working(true))
+    } else if line == "runner: idle" {
+        Some(Signal::Working(false))
     } else {
         None
     }
@@ -216,6 +222,8 @@ pub trait Observer: Send + Sync {
     fn desktop_permission(&self) {}
     /// The runner said something about its desktop session (any event but `permission-needed`).
     fn desktop(&self, _event: DesktopEvent) {}
+    /// The runner said that work started, or that none has run for a while.
+    fn working(&self, _working: bool) {}
 }
 
 pub trait Running: Send {
@@ -316,6 +324,18 @@ pub struct Output {
 }
 
 impl Output {
+    /// Tell the observer, unless this output's run has ended: a late line is no longer true.
+    fn if_current(&self, tell: impl FnOnce(&dyn Observer)) {
+        let current = self
+            .shared
+            .current_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current == self.run {
+            tell(self.shared.observer.as_ref());
+        }
+    }
+
     pub fn stdout(&self, line: &str) {
         match signal(line) {
             Some(Signal::Paired) => {
@@ -330,16 +350,10 @@ impl Output {
             Some(Signal::Connected) => self.shared.set(State::Online),
             Some(Signal::ConnectionLost) => self.shared.set(State::Offline),
             Some(Signal::DesktopPermission) => self.shared.observer.desktop_permission(),
-            Some(Signal::Desktop(event)) => {
-                let current = self
-                    .shared
-                    .current_run
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *current == self.run {
-                    self.shared.observer.desktop(event);
-                }
+            Some(Signal::Working(working)) => {
+                self.if_current(|observer| observer.working(working));
             }
+            Some(Signal::Desktop(event)) => self.if_current(|observer| observer.desktop(event)),
             None => {}
         }
     }
@@ -607,6 +621,9 @@ pub(crate) mod tests {
             Some(Signal::ConnectionLost)
         );
         assert_eq!(classify("runner: closing any open browser"), None);
+        // runner/src/busy.ts says these two.
+        assert_eq!(classify("runner: busy"), Some(Signal::Working(true)));
+        assert_eq!(classify("runner: idle"), Some(Signal::Working(false)));
     }
 
     #[test]
@@ -714,6 +731,7 @@ pub(crate) mod tests {
         paired: u32,
         permission: u32,
         desktop: Vec<DesktopEvent>,
+        working: Vec<bool>,
         /// Each launch's output, so a test can speak for a runner after it has ended.
         outputs: Vec<Output>,
     }
@@ -786,6 +804,9 @@ pub(crate) mod tests {
         }
         fn desktop(&self, event: DesktopEvent) {
             self.0.lock().unwrap().desktop.push(event);
+        }
+        fn working(&self, working: bool) {
+            self.0.lock().unwrap().working.push(working);
         }
     }
 
@@ -1061,6 +1082,11 @@ pub(crate) mod tests {
         // banner for it would never be taken down.
         old.stdout(line);
         assert_eq!(record.lock().unwrap().desktop, vec![]);
+        // Nor would a late "busy" ever be followed by its "idle".
+        old.stdout("runner: busy");
+        new.stdout("runner: busy");
+        new.stdout("runner: idle");
+        assert_eq!(record.lock().unwrap().working, vec![true, false]);
         new.stdout(line);
         assert_eq!(record.lock().unwrap().desktop.len(), 1);
         supervisor.stop();

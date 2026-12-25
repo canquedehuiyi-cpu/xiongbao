@@ -3,6 +3,10 @@ import { CopilotKitContext as ChatRuntimeContext } from "@copilotkit/react-core/
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, renderHook } from "@testing-library/react";
+import {
+  ALREADY_WAITING,
+  DECLINED_BY_PERSON,
+} from "@xiongbao/shared/approval-outcomes";
 import type { ReactNode } from "react";
 import type { VisibleChatItem } from "../src/components/channels/chat-messages";
 import {
@@ -353,6 +357,63 @@ test("a refusal and a failure each count as an issue on the folded line", () => 
   expect(view.getByText("2 个问题")).toBeDefined();
   expect(view.getByText("已拦下")).toBeDefined();
   expect(view.getByText("没成功")).toBeDefined();
+});
+
+test("clicks on the person's computer that failed or may not have happened count as issues", () => {
+  const click = (id: string, result: string) =>
+    call(id, "computer_desktop_click_at", { x: 1, y: 2 }, result);
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ToolActivity
+        group={{
+          kind: "tools",
+          id: "a",
+          steps: [
+            click("a", JSON.stringify({ ok: true })),
+            click(
+              "b",
+              JSON.stringify({ ok: false, error: "用户已停止桌面操作。" }),
+            ),
+            click(
+              "c",
+              "The connection to the machine went away; the action outcome is unknown.",
+            ),
+          ],
+        }}
+        active={false}
+      />
+    </QueryClientProvider>,
+  );
+  expect(view.getByText("2 个问题")).toBeDefined();
+  expect(view.getAllByText("在你电脑上点击了")).toHaveLength(1);
+  expect(view.getAllByText("按截图位置点击")).toHaveLength(2);
+  expect(view.getByText("没成功")).toBeDefined();
+  expect(view.getByText("不确定是否成功")).toBeDefined();
+});
+
+test("a grouped step answered with a sentence for the Bot says the person's", () => {
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ToolActivity
+        group={{
+          kind: "tools",
+          id: "a",
+          steps: [DECLINED_BY_PERSON, ALREADY_WAITING].map((error) =>
+            call(
+              error.slice(0, 8),
+              "computer_run_command",
+              { command: "rm -rf build" },
+              JSON.stringify({ ok: false, error }),
+            ),
+          ),
+        }}
+        active={false}
+      />
+    </QueryClientProvider>,
+  );
+  const drawn = view.container.textContent ?? "";
+  expect(drawn).toContain("这一步已经在等你答复了。");
+  expect(drawn).not.toMatch(/The person|identical request/);
 });
 
 test("the computer asking the Bot to look again after a handback never reaches the transcript", () => {

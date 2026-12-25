@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, sql } from "drizzle-orm";
@@ -10,6 +11,7 @@ import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
 import {
+  approvalRequests,
   intelligenceChannelMappings,
   responsibilityRuns,
   routineRuns,
@@ -24,7 +26,9 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
+import { claimInLine, linesOf, putInLine } from "./lines";
 import {
   ApprovalRecoveryBlockedError,
   type ApprovalResumeDependencies,
@@ -47,6 +51,18 @@ export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
  */
 export const CONTINUATION_FAILED = "这一轮没能做完。发一条消息，让它接着做。";
 
+/**
+ * How many decisions, and how many answers to a Bot's question (`person-response-sweep.ts`), one
+ * server process carries on at the same time. A carried-on turn can take 25 minutes, and with one
+ * worker everybody else's waited behind it, long enough for a desktop action they allowed to be too
+ * old to run. One conversation, and one person's computer, still get one at a time, in the order the
+ * person decided or answered (`lines.ts`), however many workers and replicas there are.
+ */
+export const RESUME_WORKERS = 8;
+
+/** How long a claimed decision is held without a word; renewed while it is being carried out. */
+const APPROVAL_LEASE_MS = 15 * 60_000;
+
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -62,6 +78,8 @@ export type ResumablePipeline = {
     tenantId: string;
     runId: string;
     approvalId: string;
+    /** false: the action is carried out, and the rest of the plan is left to {@link advance}. */
+    drive?: boolean;
   }): Promise<unknown>;
   runHoldingApproval(input: {
     approvalId: string;
@@ -72,7 +90,10 @@ export type ResumablePipeline = {
     /** What the resumed turn answered; absent with `error` when it started and failed. */
     output?: string;
     error?: string;
-  }): Promise<unknown>;
+    /** false: the answer is recorded, and the rest of the plan is left to {@link advance}. */
+    drive?: boolean;
+  }): Promise<{ status: string }>;
+  advance(input: { tenantId: string; runId: string }): Promise<unknown>;
 };
 
 /**
@@ -92,7 +113,10 @@ export type ResumablePipeline = {
  */
 export function createApprovalResumeTick(deps: {
   approvalQueue: WorkQueue;
+  /** This process, as the queue names it; each claim adds an id of its own. */
   approvalOwner: string;
+  /** Only for tests. */
+  leaseMs?: number;
   approvalService: ApprovalService;
   executeApprovedAction: ApprovalResumeDependencies["execute"];
   database: Database;
@@ -130,7 +154,6 @@ export function createApprovalResumeTick(deps: {
 }): () => Promise<void> {
   const {
     approvalQueue,
-    approvalOwner,
     approvalService,
     executeApprovedAction,
     database,
@@ -161,15 +184,38 @@ export function createApprovalResumeTick(deps: {
     }
   };
 
-  return async () => {
+  const leaseMs = deps.leaseMs ?? APPROVAL_LEASE_MS;
+
+  /** One decision, if one is due. True when it was put back with its line, and the next may be. */
+  const carryOne = async (): Promise<boolean> => {
+    let putBack = false;
+    // An owner per claim: workers share this process, and one whose hold lapsed must not be able to
+    // finish or release what another has claimed since.
+    const approvalOwner = `${deps.approvalOwner}:${randomUUID()}`;
+    let release: (() => void) | undefined;
+    // The rest of a plan, driven once this decision is off the queue: it can run for hours, and neither
+    // the decision's lines (the person's computer, for one) nor its worker are anything it needs.
+    let planGoesOn: (() => Promise<unknown>) | undefined;
+    const driveOn = (tenantId: string, runId: string) => {
+      planGoesOn = () =>
+        runAsTenant(tenantId, async () =>
+          pipeline?.advance({ tenantId, runId }),
+        );
+    };
     try {
       const [item] = await approvalQueue.claim({
-        kind: "approval.resume",
+        ...claimInLine("approval.resume"),
         owner: approvalOwner,
-        leaseMs: 15 * 60_000,
+        leaseMs,
         limit: 1,
       });
-      if (!item) return;
+      if (!item) return putBack;
+      release = holdWhileWorking(approvalQueue, {
+        kind: item.kind,
+        key: item.key,
+        owner: approvalOwner,
+        leaseMs,
+      });
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
@@ -183,6 +229,25 @@ export function createApprovalResumeTick(deps: {
                 approvalId: z.string().min(1),
               })
               .parse(item.payload);
+            if (item.payload.threadId === undefined) {
+              const [asked] = await database
+                .select({ action: approvalRequests.action })
+                .from(approvalRequests)
+                .where(
+                  and(
+                    eq(approvalRequests.id, input.approvalId),
+                    eq(approvalRequests.ownerUserId, input.ownerUserId),
+                  ),
+                )
+                .limit(1);
+              putBack = await putInLine(
+                approvalQueue,
+                item,
+                approvalOwner,
+                asked && linesOf(input.ownerUserId, asked.action),
+              );
+              if (putBack) return;
+            }
             /*
              * WF7: an action step of a crew run parked on this approval is carried on by the
              * pipeline itself, which calls the tool again with the identity it asked with, so the
@@ -205,9 +270,11 @@ export function createApprovalResumeTick(deps: {
                   tenantId: actionTenant,
                   runId: parkedAction.runId,
                   approvalId: input.approvalId,
+                  drive: false,
                 }),
               );
               if (resumed) {
+                driveOn(actionTenant, parkedAction.runId);
                 if (
                   !(await approvalQueue.finish({
                     kind: item.kind,
@@ -460,17 +527,20 @@ export function createApprovalResumeTick(deps: {
                   )
                 : undefined;
               if (pipeline && parkedCrew && crewTenant)
-                await tell("crew", () =>
-                  runAsTenant(crewTenant, () =>
+                await tell("crew", async () => {
+                  const resumed = await runAsTenant(crewTenant, () =>
                     pipeline.resume({
                       tenantId: crewTenant,
                       runId: parkedCrew.runId,
                       ...(failure === undefined
                         ? { output: outcome.replyText }
                         : { error: failure }),
+                      drive: false,
                     }),
-                  ),
-                );
+                  );
+                  if (resumed.status === "running")
+                    driveOn(crewTenant, parkedCrew.runId);
+                });
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.
               await tell("routine", async () => {
                 await database
@@ -600,12 +670,12 @@ export function createApprovalResumeTick(deps: {
                * finished, and what the turn did stays done. Only a failure before the turn started,
                * when nothing ran, is thrown on for the queue to try again.
                *
-               * Two ways it can still run again, both known limits, neither fixed here: the item's
-               * lease (15 minutes, never renewed) running out under a continuation on the working
-               * turn's 25-minute clock, when another replica may claim it after this one releases
-               * the thread; and `store.finish` failing after this returns, when the retry finds the
-               * answer saved and carries the conversation on once more. Either needs a durable
-               * "started" mark on the approval.
+               * Two ways it can still run again, both known limits, neither fixed here: this process
+               * ending, or cut off from the database for the whole lease (15 minutes, renewed while
+               * the turn runs), after the turn started, when another worker claims the item; and
+               * `store.finish` failing after this returns, when the retry finds the answer saved and
+               * carries the conversation on once more. Either needs a durable "started" mark on the
+               * approval.
                */
               continue: async (answer) => {
                 const turn = { started: false };
@@ -718,7 +788,7 @@ export function createApprovalResumeTick(deps: {
             timestamp: new Date().toISOString(),
           }),
         );
-        return;
+        return putBack;
       }
       console.error(
         JSON.stringify({
@@ -727,6 +797,25 @@ export function createApprovalResumeTick(deps: {
           timestamp: new Date().toISOString(),
         }),
       );
+    } finally {
+      release?.();
+      // Not waited for, so this worker takes the next decision. A plan cut off by a restart is closed by
+      // the pipeline's own recovery, as one a person started is.
+      void planGoesOn?.().catch((error: unknown) =>
+        console.error(
+          JSON.stringify({
+            type: "pipeline-drive-failed",
+            reason: error instanceof Error ? error.message : String(error),
+            timestamp: new Date().toISOString(),
+          }),
+        ),
+      );
+    }
+    return putBack;
+  };
+  return async () => {
+    while (await carryOne()) {
+      // The next one due.
     }
   };
 }

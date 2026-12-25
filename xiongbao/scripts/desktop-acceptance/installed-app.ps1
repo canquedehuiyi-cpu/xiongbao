@@ -39,7 +39,7 @@ if ($code -ne 0) {
     throw "the desktop acceptance exited $code"
 }
 foreach ($second in 1..15) {
-    if (-not (Get-Process -Name xiongbao-runner -ErrorAction SilentlyContinue)) { break }
+    if (-not (Get-Process -Name xiongbao-runner, xiongbao-device-runner -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Seconds 1
 }
 Remove-Item -LiteralPath $data -Recurse -Force

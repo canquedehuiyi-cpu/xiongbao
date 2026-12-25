@@ -10,7 +10,7 @@
 | 交付物 | 当前版本 | 获取方式 |
 | --- | --- | --- |
 | 服务端镜像 | `v0.2.28` | `ghcr.io/canquedehuiyi-cpu/xiongbao:v0.2.28`，每个 Release 附 `container-images.json` 记录镜像 digest |
-| 设备端（Windows / Linux） | `device-v0.2.16`（未签名内测版） | 本仓库还没有发布设备端；暂时从旧仓库的 [Release `device-v0.2.16`](https://github.com/canquedehuiyi-cpu/xiongbaowork/releases/tag/device-v0.2.16) 下载，附 `SHA256SUMS` |
+| 设备端（Windows / Linux） | `device-v0.2.28-rc.1`（未签名内测版） | 从 [Release `device-v0.2.28-rc.1`](https://github.com/canquedehuiyi-cpu/xiongbao/releases/tag/device-v0.2.28-rc.1) 下载，附 `SHA256SUMS`；装好以后会自己更新 |
 
 ## 能做什么
 
@@ -77,7 +77,7 @@ else
   chmod 600 .env.delivery
   printf '\nKEY_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> .env.delivery
 fi
-docker run -d --name xiongbao-local --env-file .env.delivery \
+docker run -d --name xiongbao-local --restart unless-stopped --env-file .env.delivery \
   -p 127.0.0.1:3772:3001 \
   -v xiongbao-local-db:/var/lib/postgresql \
   -v xiongbao-local-workspace:/workspace \
@@ -94,7 +94,7 @@ echo
 
 浏览器打开 [本机入口](http://localhost:3772)。第一次启动会初始化数据库、运行迁移。
 `.env.delivery` 中的 `KEY_ENCRYPTION_KEY` 必须与数据卷一起保留；重复执行上面的命令不会覆盖它；
-重复执行前先 `docker rm -f xiongbao-local`（命名卷保留）。
+重复执行前先 `docker stop --time 30 xiongbao-local && docker rm xiongbao-local`（命名卷保留）。
 
 能打开页面不等于能对话：还要接入模型。在 `.env.delivery` 里填上 `BOT_MODEL`、`OPENAI_BASE_URL` 和密钥，
 重建容器即可，详见[部署手册](xiongbao/docs/deployment-xiongbao.md)第 5 节。
@@ -123,7 +123,7 @@ if (Test-Path .env.delivery) {
   $keyGenerator.Dispose()
   Add-Content .env.delivery ('KEY_ENCRYPTION_KEY=' + [Convert]::ToBase64String($keyBytes)) -Encoding ascii
 }
-docker run -d --name xiongbao-local --env-file .env.delivery `
+docker run -d --name xiongbao-local --restart unless-stopped --env-file .env.delivery `
   -p 127.0.0.1:3772:3001 `
   -v xiongbao-local-db:/var/lib/postgresql `
   -v xiongbao-local-workspace:/workspace `
@@ -151,8 +151,9 @@ Git Bash 若使用 `docker -v/-w` 的绝对路径，先设置 `MSYS_NO_PATHCONV=
 ## 安装设备端
 
 1. 下载「熊宝数字员工 设备端」：Windows 用 `.exe` 安装包，Linux 用 `.deb`；用 `SHA256SUMS` 核对下载的文件。
-   本仓库还没有发布设备端，目前最新的是旧仓库的
-   [`device-v0.2.16`](https://github.com/canquedehuiyi-cpu/xiongbaowork/releases/tag/device-v0.2.16)，可以配合上面的服务端使用。
+   目前最新的是
+   [`device-v0.2.28-rc.1`](https://github.com/canquedehuiyi-cpu/xiongbao/releases/tag/device-v0.2.28-rc.1)，配合上面的服务端使用。
+   装好以后它会自己检查并安装新版本；`device-v0.2.21-rc.1` 和更早的版本没有自动更新，要先手动装一次新版本。
 2. 目前是未签名的内测版，Windows 可能弹出 SmartScreen 提示，选「仍要运行」。
    减少误报的做法（签名等人工步骤）在私有运维仓库，不随本仓库发布。
 3. 在网页「设置 › 我的设备」里生成配对码，把服务器地址和配对码分别填进设备端。显示「在线」即可。
@@ -189,7 +190,7 @@ Windows 上不能直接用 `bun` 跑服务端，用镜像或 Linux/WSL。
 | 换品牌包后页面还是旧品牌 | 品牌在构建期写进网页，按附录从源码构建并换镜像 |
 | 端口 3772 被占用 | 改宿主映射和 `XIONGBAO_PUBLIC_URL`，容器内端口仍是 3001 |
 
-停止体验容器：`docker rm -f xiongbao-local`（命名卷保留）。升级不要用 `docker compose down -v`，
+停止体验容器：`docker stop --time 30 xiongbao-local`，再 `docker rm xiongbao-local`（命名卷保留）。升级不要用 `docker compose down -v`，
 备份前不要删数据库卷；备份、恢复与升级步骤见部署手册第 6 节。
 
 ## 文档

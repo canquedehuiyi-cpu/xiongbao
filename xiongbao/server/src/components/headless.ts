@@ -2,6 +2,7 @@ import { NOT_SHOWN, NOT_SHOWN_TAIL } from "@xiongbao/shared/component-markers";
 import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import type { ComponentCatalog } from "@xiongbao/toolkit/ports";
 import { z } from "zod";
+import { toolParameters } from "../agents/tool-parameters";
 import type { AuditInitiator, AuditSink } from "../audit";
 import { functionRefusal } from "./functions";
 import type { ComponentStore } from "./store";
@@ -490,7 +491,7 @@ export async function createHeadlessComponentTools(options: {
       definition: {
         name: spec.name,
         description: description ?? spec.title,
-        parameters: z.toJSONSchema(spec.parameters) as Record<string, unknown>,
+        parameters: toolParameters(spec.parameters),
       },
       ...(description === undefined ? { hidden: true } : {}),
       async execute(args) {

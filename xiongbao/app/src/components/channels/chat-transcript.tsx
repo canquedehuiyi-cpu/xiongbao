@@ -110,8 +110,10 @@ import {
 import {
   asText,
   forDisplay,
+  isDesktopStep,
+  outcomeWords,
   refusalOf,
-  toolResultFailed,
+  stepOutcome,
   UNOFFERED_TOOL_SENTENCE,
   unofferedTool,
 } from "@/lib/plugins/tool-result";
@@ -2061,7 +2063,8 @@ export function ServerToolLine({
   const reason = refusal?.reason;
   // Asked for a tool it was never offered: it didn't work, and what the runtime said was for the model.
   const unoffered = unofferedTool(result);
-  const failed = !refused && (unoffered || toolResultFailed(result));
+  const ended = refused ? "done" : stepOutcome(name, result);
+  const failed = !refused && (unoffered || ended === "failed");
   /*
    * 结果自己带的那两个事实：这一步跑了多久，失败那一步的退出码或原因（WP-3.2 S0）。与分组步骤行
    * 共用同一份 `resultFacts`——结果没写就一个字也不说，不造 `0.0s` 或 `退出码 0`。退出码与原因
@@ -2118,7 +2121,12 @@ export function ServerToolLine({
               ? foundToolsInWords(answer)
               : undefined
             : // A folder step's answer for the model (JSON, grant ids) is said in words or left out.
-              folderStepBody(name, body);
+              folderStepBody(
+                name,
+                body !== undefined && ended !== "done"
+                  ? outcomeWords(name, ended, body)
+                  : body,
+              );
   /*
    * A web search or a page read opens to the pages it found, not to the provider's JSON. The list
    * bounds itself (a few results, each cut to a few lines), so the line does not scroll around it.
@@ -2147,10 +2155,16 @@ export function ServerToolLine({
         : {})}
       // A blocked step did not happen: "Blocked: Save a file", never "Blocked: Saved a file".
       {...(refused ? { attempted: ownToolAttempt(name) ?? undefined } : {})}
-      label={label}
+      // 桌面上没做成的一步同样不能写成「点击了」。
+      label={
+        ended !== "done" && isDesktopStep(name)
+          ? (ownToolAttempt(name) ?? label)
+          : label
+      }
       refused={refused}
       declined={refusal?.declined ?? false}
       failed={failed}
+      unknown={ended === "unknown"}
       elapsed={facts.elapsedMs}
       exitCode={facts.exitCode}
       failure={facts.failure}

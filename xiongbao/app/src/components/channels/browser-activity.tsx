@@ -16,18 +16,15 @@ const BROWSER_STEPS: ReadonlySet<string> = new Set([
   "computer_scroll",
 ]);
 
+/** The ones that only look at the page: with no answer they saw nothing, and changed nothing. */
+const LOOKS: ReadonlySet<string> = new Set([
+  "computer_read",
+  "computer_snapshot",
+]);
+
 /** Whether a tool call is one of the browser steps a tool group draws with its page link. */
 export function isBrowserStep(item: BrowserStep): boolean {
   return BROWSER_STEPS.has(item.toolCall.function.name);
-}
-
-function isJson(value: string): boolean {
-  try {
-    JSON.parse(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function objectOf(value: string | undefined): Record<string, unknown> {
@@ -78,21 +75,15 @@ export function browserStepDetails(step: BrowserStep) {
     /* A partial streaming URL is not a link yet. */
   }
   /*
-   * A sentence rather than the computer's JSON is the approval's answer for a step the Bot did not
-   * carry out: the person declined it, or the turn stopped before it to wait for them. Read as the
-   * Computer panel reads it (`readOutcome`), so the transcript does not draw it as done.
+   * Read as the Computer panel reads it (`readOutcome`): a step the person declined, one the turn
+   * stopped before, and one nobody knows the end of are not drawn as done, nor as a plain failure.
    */
-  const sentence =
-    step.result !== undefined &&
-    !isJson(step.result) &&
-    !step.result.startsWith("Error:")
-      ? readOutcome(step.result)
-      : null;
-  const failed =
-    result.ok === false ||
-    result.refused === true ||
-    step.result?.startsWith("Error:") === true ||
-    sentence?.ok === false;
+  const outcome = readOutcome(step.result);
+  const notDone = outcome?.ok === false || result.refused === true;
+  const unknown =
+    notDone &&
+    outcome?.unknown === true &&
+    !LOOKS.has(step.toolCall.function.name);
   return {
     label: ownToolLabel(step.toolCall.function.name) ?? undefined,
     href: url?.href,
@@ -100,13 +91,13 @@ export function browserStepDetails(step: BrowserStep) {
       navigation && typeof result.title === "string" && result.title.trim()
         ? result.title
         : url?.hostname,
-    failed,
+    failed: notDone && !unknown,
+    unknown,
+    // The SDK's own `Error: <message>` is about the page's code, not something a person can act on.
     reason:
-      typeof result.reason === "string"
-        ? result.reason
-        : sentence?.ok === false && typeof sentence.reason === "string"
-          ? outcomeForPerson(sentence.reason)
-          : undefined,
+      typeof outcome?.reason === "string" && !step.result?.startsWith("Error:")
+        ? outcomeForPerson(outcome.reason)
+        : undefined,
     visited: navigation && result.ok === true,
     pending: step.result === undefined,
   };

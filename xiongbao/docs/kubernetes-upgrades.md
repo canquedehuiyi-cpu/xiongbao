@@ -1,5 +1,8 @@
 # Kubernetes release promotion
 
+> **Not published yet.** Our GitHub releases attach `container-images.json` only, not the `release-manifest.json` this tool
+> reads. Until they do, upgrade by digest as [the deployment manual](deployment-xiongbao.md) (section 6) describes.
+
 `bun scripts/update.ts kubernetes plan|apply|gitops` is operator tooling around the existing Helm chart. The running application receives no cluster deployment permission. Promotion uses the manifest's exact monolithic image digest as GHCR holds it (`images.ghcr`, from the release record's `ghcr`), chart archive checksum, independent distribution policy and explicit customer values files.
 
 The release pipeline packages the existing chart and records its version, release-asset URL and SHA-256 in `release-manifest.json`. Download the approved package; this command checks its checksum before invoking Helm. The separate desktop `server` image cannot substitute for the monolithic image used by chart server/computer workloads.

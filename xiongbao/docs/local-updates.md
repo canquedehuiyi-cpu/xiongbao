@@ -1,5 +1,8 @@
 # Explicit local updates
 
+> **Not published yet.** Our GitHub releases attach `container-images.json` only, not the `release-manifest.json` this tool
+> reads. Until they do, upgrade by digest as [the deployment manual](deployment-xiongbao.md) (section 6) describes.
+
 `bun scripts/update.ts local check|plan|apply` updates a known source checkout at an explicit maintenance boundary. It preserves the checkout root, customer files, Compose project and volume identities. Regular startup does not discover or install a newer release.
 
 The first supported layout is a clean Git checkout whose exact HEAD matches its accepted `.xiongbao-release.json`. Fetch and accept the candidate source commit before applying it. An unknown/non-Git installation, dirty tracked source, committed divergence from the accepted distribution, non-fast-forward target, or target changes to customer paths is refused. Build and review a new release of the distribution first. The updater never merges arbitrary upstream changes into production.

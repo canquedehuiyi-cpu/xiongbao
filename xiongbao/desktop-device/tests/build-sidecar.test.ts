@@ -19,7 +19,7 @@ test("each platform's sidecar has the name externalBin looks for", () => {
     "xiongbao-runner-x86_64-unknown-linux-gnu",
   );
   expect(sidecarFile("x86_64-pc-windows-msvc")).toBe(
-    "xiongbao-runner-x86_64-pc-windows-msvc.exe",
+    "xiongbao-device-runner-x86_64-pc-windows-msvc.exe",
   );
   expect(sidecarFile("aarch64-apple-darwin")).toBe(
     "xiongbao-runner-aarch64-apple-darwin",

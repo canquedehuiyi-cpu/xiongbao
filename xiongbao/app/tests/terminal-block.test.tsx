@@ -1,12 +1,25 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act, cleanup, render } from "@testing-library/react";
+import {
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  CUT_OFF_BY_RESTART,
+  CUT_OFF_BY_STOP,
+  CUT_OFF_BY_TIME,
+  DECLINED_BY_PERSON,
+  UNKNOWN_FOR_PERSON,
+} from "@xiongbao/shared/approval-outcomes";
 import { ActivityLog } from "@/components/computer/activity-log";
 import {
   commandStatus,
   TerminalBlock,
 } from "@/components/computer/terminal-block";
-import { recordActivity } from "@/lib/computers/activity";
+import {
+  detailsOf,
+  readOutcome,
+  recordActivity,
+} from "@/lib/computers/activity";
 import { onComputerViewRequest } from "@/lib/computers/panel-view";
 
 /**
@@ -128,4 +141,58 @@ test("the Activity pane draws a command as the same terminal block", () => {
       .querySelector('[style*="background"]')
       ?.getAttribute("style"),
   ).toContain("#0b0a10");
+});
+
+test("the Activity pane never draws a step that did not run, or may have run, as one that worked", () => {
+  const answered = (error: string, more: object = {}) =>
+    JSON.stringify({ ok: false, error, ...more });
+  const lost =
+    "The connection to the machine went away; the action outcome is unknown.";
+  const cases: [string, string, string][] = [
+    [
+      answered("This deployment's policy does not allow that: no deleting."),
+      "没有运行",
+      "no deleting",
+    ],
+    [answered(DECLINED_BY_PERSON), "已拒绝", "你拒绝了这一步。"],
+    [DECLINED_BY_PERSON, "已拒绝", "你拒绝了这一步。"],
+    [answered(ALREADY_WAITING), "没有运行", "这一步已经在等你答复了。"],
+    [answered(CUT_OFF_BEFORE_START), "没有运行", CUT_OFF_BEFORE_START],
+    [answered(CUT_OFF_BY_STOP), "不确定是否成功", CUT_OFF_BY_STOP],
+    [answered(CUT_OFF_BY_TIME), "不确定是否成功", CUT_OFF_BY_TIME],
+    [answered(CUT_OFF_BY_RESTART), "不确定是否成功", CUT_OFF_BY_RESTART],
+    [answered(lost), "不确定是否成功", UNKNOWN_FOR_PERSON],
+    [lost, "不确定是否成功", UNKNOWN_FOR_PERSON],
+    [
+      answered("在 60 秒内没有返回。", { outcomeUnknown: true }),
+      "不确定是否成功",
+      "在 60 秒内没有返回。",
+    ],
+  ];
+  for (const [index, [content, badge, why]] of cases.entries()) {
+    const outcome = readOutcome(content);
+    if (!outcome) throw new Error(`no outcome: ${content}`);
+    const computer = `not-run-${index}`;
+    recordActivity(computer, [
+      {
+        id: `run-${index}`,
+        did: detailsOf("command", { command: "rm -rf build" }, outcome),
+      },
+      {
+        id: `save-${index}`,
+        did: detailsOf("write_file", { path: "a.txt" }, outcome),
+      },
+    ]);
+    const drawn = render(<ActivityLog computerId={computer} />).container;
+    const command = drawn.querySelector("section")?.textContent;
+    expect([content, command]).toEqual([
+      content,
+      expect.stringContaining(badge),
+    ]);
+    const text = drawn.textContent ?? "";
+    expect(text).toContain(why);
+    expect(text).not.toMatch(/退出码|没有输出|没有任何输出|保存了|执行了/);
+    expect(text).not.toMatch(/The person|identical request|went away/);
+    cleanup();
+  }
 });
