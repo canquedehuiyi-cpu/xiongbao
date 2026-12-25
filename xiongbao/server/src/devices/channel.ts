@@ -96,6 +96,8 @@ export type DeviceChannel = {
    * connection a frame written now goes out on (an external agent's inventory is per connection).
    */
   connectionOf: (target: DispatchTarget) => string | null;
+  /** When the device's live connection to this process opened (ms), null when there is none. */
+  connectedAt: (target: DispatchTarget) => number | null;
   /**
    * Write one frame that is not an action — the live screen's start, stop and input — to the device's
    * current socket. Nothing is waited for and nothing is queued: a screen frame for a machine that is
@@ -174,7 +176,7 @@ export function createDeviceChannel(options?: {
   const sockets = new Map<string, RunnerSocketLike>();
   const identities = new Map<
     string,
-    { target: DispatchTarget; credentialVersion?: string }
+    { target: DispatchTarget; credentialVersion?: string; openedAt: number }
   >();
   let validationTimer: ReturnType<typeof setInterval> | undefined;
   let validating: Promise<void> | undefined;
@@ -304,7 +306,11 @@ export function createDeviceChannel(options?: {
       self.revoke(target);
       const connectionId = randomUUID();
       sockets.set(connectionId, socket);
-      identities.set(connectionId, { target, credentialVersion });
+      identities.set(connectionId, {
+        target,
+        credentialVersion,
+        openedAt: Date.now(),
+      });
       byDevice.set(keyOf(target), connectionId);
       if (options?.authorize && !validationTimer)
         validationTimer = setInterval(() => {
@@ -398,6 +404,13 @@ export function createDeviceChannel(options?: {
       const connectionId = byDevice.get(keyOf(target));
       return connectionId !== undefined && sockets.has(connectionId)
         ? connectionId
+        : null;
+    },
+
+    connectedAt(target) {
+      const connectionId = self.connectionOf(target);
+      return connectionId
+        ? (identities.get(connectionId)?.openedAt ?? null)
         : null;
     },
 

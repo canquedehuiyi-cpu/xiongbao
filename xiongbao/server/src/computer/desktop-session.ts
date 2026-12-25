@@ -1,8 +1,10 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
 import {
   DESKTOP_LIMITS,
   type DesktopPlatform,
 } from "../../../shared/desktop-control";
+import type { ApprovalContinuation } from "../approvals/types";
 
 /**
  * The desktop session as this server replica knows it (desktop write, phase 2; plan design
@@ -15,6 +17,12 @@ import {
  * has none asks the device (`desktop.session_status`), and a device that has none means asking the
  * owner again. Nothing here is written to the database, a row or an approval.
  *
+ * ONE TASK, ONE CONNECTION (2026-12-25, the owner's rule). A session is what the owner agreed to in
+ * one task: another conversation, or a routine in the same one, has none and asks, although the
+ * device holds one for the same Bot and person. Nor does a session outlive the device's connection.
+ * The token itself says which task it was minted for and when (`mintDesktopSessionToken`), so any
+ * replica, and one that restarted, can tell without remembering anything.
+ *
  * The token is a credential for the owner's screen: never logged, never put in an audit row, an
  * approval request or an error message.
  */
@@ -24,7 +32,14 @@ export type DesktopSessionStatus = {
   writable: boolean;
   reason?: string;
   platform?: DesktopPlatform;
-  session?: { token: string };
+  /** `tellsEnd`: this device says how a session ended (`ended`): newer than 0.2.28. */
+  session?: { token: string; tellsEnd?: boolean };
+  /**
+   * With no session: how the last one for this Bot and person was stopped (`mouse`, `hotkey`,
+   * `button`), that it ran out (`expired`) or lost its connection (`disconnected`), and how long ago
+   * by the device's own clock.
+   */
+  ended?: { reason: string; agoMs: number };
 };
 
 /**
@@ -103,7 +118,62 @@ export function createDesktopSessionCache(
   };
 }
 
-/** A new session token: 32 random bytes, in hex. */
-export function mintDesktopSessionToken(): string {
-  return randomBytes(32).toString("hex");
+const startedBy = (initiator: AuditInitiator | undefined): string => {
+  // No initiator means a person, as on an audit row.
+  if (!initiator || initiator.kind === "person") return "person";
+  const { kind } = initiator;
+  const id = "id" in initiator ? initiator.id : "";
+  return initiator.kind === "handoff"
+    ? `${kind}:${id}<${startedBy(initiator.origin)}`
+    : `${kind}:${id}`;
+};
+
+/**
+ * The task a call belongs to: its conversation and what started it (a person's own turns, or one
+ * routine's firing in the same conversation). Not the run: the turn that goes on after an approval is
+ * another run of the same task.
+ */
+export function desktopTaskOf(
+  context: Pick<ApprovalContinuation, "threadId" | "initiator"> | undefined,
+): string {
+  return JSON.stringify([
+    context?.threadId ?? "",
+    startedBy(context?.initiator),
+  ]);
+}
+
+/** Token layout, in hex digits: when it was minted (ms), randomness, what it is bound to. */
+const TIME = 12;
+const RANDOM = 24;
+const boundTo = (head: string, key: string, task: string) =>
+  createHash("sha256")
+    .update(JSON.stringify([head, key, task]))
+    .digest("hex")
+    .slice(0, 64 - TIME - RANDOM);
+
+/**
+ * A new session token for one task on one machine: 32 bytes in hex, 12 of them random, which is what
+ * keeps it from being guessed. The rest only says when and for which task it was minted. It needs no
+ * secret: the device is the one that accepts a token, and it accepts only the one it was handed.
+ */
+export function mintDesktopSessionToken(
+  key: string,
+  task: string,
+  at: number = Date.now(),
+): string {
+  const head = `${Math.max(0, at).toString(16).padStart(TIME, "0")}${randomBytes(RANDOM / 2).toString("hex")}`;
+  return `${head}${boundTo(head, key, task)}`;
+}
+
+/** When the token was minted, if it was minted for this task on this machine; else undefined. */
+export function desktopSessionMintedAt(
+  token: string,
+  key: string,
+  task: string,
+): number | undefined {
+  if (!DESKTOP_SESSION_TOKEN.test(token)) return undefined;
+  const head = token.slice(0, TIME + RANDOM);
+  return token.slice(TIME + RANDOM) === boundTo(head, key, task)
+    ? Number.parseInt(token.slice(0, TIME), 16)
+    : undefined;
 }

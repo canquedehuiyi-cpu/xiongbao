@@ -125,11 +125,17 @@ test("the sign-in, copy and logout steps are the same text as release.yml's mirr
   expect(here.env.TAG).toBe(expression("steps.record.outputs.tag"));
   expect(here.env.XB_REGISTRY).toBe(there.env.XB_REGISTRY);
   expect(here.env.XB_IMAGE_REPOSITORY).toBe(there.env.XB_IMAGE_REPOSITORY);
-  // Three tries of ten minutes fit in either job, with ten more for everything around them.
-  expect(here.env.COPY_LIMIT).toBe(there.env.COPY_LIMIT);
-  const tries = 3 * Number.parseInt(here.env.COPY_LIMIT, 10);
+  // Every try fits in either job, with ten minutes more for everything around them.
+  expect(here.env.COPY_LIMITS).toBe(there.env.COPY_LIMITS);
+  const minutes = here.env.COPY_LIMITS.split(" ").map((limit) => {
+    expect(limit).toMatch(/^\d+m$/);
+    return Number.parseInt(limit, 10);
+  });
+  const tries = minutes.reduce((sum, each) => sum + each, 0);
   for (const each of [job, releaseDoc.jobs.mirror])
     expect(each["timeout-minutes"]).toBeGreaterThanOrEqual(tries + 10);
+  // The registry token of the sign-in step lasts six hours; the job must end before it does.
+  expect(job["timeout-minutes"]).toBeLessThan(6 * 60);
   // And the sign-in step has the same job in release.yml: still gated by XB_REGISTRY there.
   expect(stepOf(releaseDoc, "login").if).toBe(
     expression("vars.XB_REGISTRY != ''"),
@@ -757,4 +763,72 @@ echo ${digestOnGhcr}
   const moved = verify(`sha256:${"b".repeat(64)}`);
   expect(moved.status).not.toBe(0);
   expect(moved.log).toContain("::error::");
+});
+
+/**
+ * Runs the copy step with a stub `crane` and a stub `timeout`. `need` is how many minutes the largest
+ * layer takes: a try with a shorter limit is stopped, and what it sent of that layer is lost.
+ */
+function copy(need) {
+  const temp = scratch();
+  const bin = join(temp, "bin");
+  mkdirSync(bin);
+  const limits = join(temp, "limits");
+  const copied = join(temp, "copied");
+  writeFileSync(limits, "");
+  const scripts = {
+    timeout: `echo "$2" >> ${JSON.stringify(limits)}
+[ "\${2%m}" -ge ${need} ] || exit 124
+shift 2
+exec "$@"`,
+    crane: `case "$1 $2" in
+  "manifest ghcr.io/"*) echo '{"manifests":[{"digest":"${DIGEST}","mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"os":"linux","architecture":"amd64"}}]}' ;;
+  "manifest "*) echo '{"mediaType":"application/vnd.oci.image.manifest.v1+json"}' ;;
+  "digest "*) if [ -f ${JSON.stringify(copied)} ]; then echo ${DIGEST}; else echo MANIFEST_UNKNOWN >&2; exit 1; fi ;;
+  "copy "*) touch ${JSON.stringify(copied)} ;;
+esac`,
+  };
+  for (const [name, body] of Object.entries(scripts)) {
+    writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  const result = run(
+    mirrorDoc,
+    "copy",
+    {
+      REPOSITORY: "ghcr.io/o/r",
+      DIGEST,
+      TAG: "v0.2.28",
+      XB_REGISTRY: "registry.example.com",
+      XB_IMAGE_REPOSITORY: "xiongbao",
+      COPY_LIMITS: stepOf(mirrorDoc, "copy").env.COPY_LIMITS,
+      RUNNER_TEMP: temp,
+      GITHUB_STEP_SUMMARY: join(temp, "summary"),
+    },
+    { path: `${bin}:${process.env.PATH}` },
+  );
+  return {
+    ...result,
+    limits: readFileSync(limits, "utf8").trim().split("\n"),
+  };
+}
+
+test("a slow line gets longer tries, so a large layer that needs 45 minutes still arrives", () => {
+  // v0.2.28: a layer of 390 MB at about 150 KB/s. Three equal tries of ten minutes each started it
+  // again from nothing and could never finish it.
+  const slow = copy(45);
+  expect([slow.status, slow.log]).toEqual([0, expect.any(String)]);
+  expect(slow.limits.length).toBeGreaterThan(1);
+  expect(slow.outputs.digest).toBe(DIGEST);
+  // A copy that hangs (v0.2.24) is still stopped early the first time.
+  expect(slow.limits[0]).toBe("10m");
+  expect(slow.log).toContain("::warning::");
+
+  const normal = copy(3);
+  expect(normal.status).toBe(0);
+  expect(normal.limits).toEqual(["10m"]);
+
+  const never = copy(100_000);
+  expect(never.status).not.toBe(0);
+  expect(never.log).toContain("::error::could not copy the image");
 });

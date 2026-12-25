@@ -131,6 +131,27 @@ test("an error answer rejects, and a dead socket rejects everything in flight", 
   await expect(pending).rejects.toThrow("went away");
 });
 
+test("a connection says since when it is there; a new one starts again, and none says nothing", async () => {
+  const channel = createDeviceChannel();
+  expect(channel.connectedAt(tenant)).toBeNull();
+  const before = Date.now();
+  const first = channel.attach(tenant, fakeSocket([]));
+  const since = channel.connectedAt(tenant);
+  expect(since).toBeGreaterThanOrEqual(before);
+  expect(since).toBeLessThanOrEqual(Date.now());
+  expect(
+    channel.connectedAt({ tenantId: "t-1", deviceId: "other" }),
+  ).toBeNull();
+  await Bun.sleep(5);
+  // It dials again before its old socket is known to be gone, and the old one closes late.
+  channel.attach(tenant, fakeSocket([]));
+  expect(channel.connectedAt(tenant)).toBeGreaterThan(since as number);
+  channel.detach(first);
+  expect(channel.connectedAt(tenant)).toBeGreaterThan(since as number);
+  channel.revoke(tenant);
+  expect(channel.connectedAt(tenant)).toBeNull();
+});
+
 test("nobody connected is said as an offline device, not as a failed action", async () => {
   const channel = createDeviceChannel();
   await expect(channel.dispatch(tenant, "exec", {})).rejects.toBeInstanceOf(

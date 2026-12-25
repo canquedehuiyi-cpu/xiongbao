@@ -1795,6 +1795,7 @@ await startupLifecycle.run(async (startup) => {
           )?.apps ?? [],
         // --- app discovery (sub-project 3) ---
         deviceReachable: (machine) => deviceChannel.isReachable(machine),
+        deviceConnectedAt: (machine) => deviceChannel.connectedAt(machine),
         rememberDeviceApp: (machine, app) =>
           deviceStore.rememberApp(machine.tenantId, machine.deviceId, app),
         // --- end app discovery ---
