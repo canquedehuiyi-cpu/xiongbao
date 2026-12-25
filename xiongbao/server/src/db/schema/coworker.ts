@@ -392,8 +392,10 @@ export const routines = pgTable(
       .defaultNow(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
-    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的按时间认。 */
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的看不出。 */
     signedInWith: text("signed_in_with"),
+    /** 熊宝账号断开时替本人停的（0016）；重新打开就清空。 */
+    accountPausedAt: timestamp("account_paused_at", { withTimezone: true }),
   },
   (table) => [
     index("routines_due_idx").on(table.enabled, table.nextRunAt),

@@ -810,6 +810,11 @@ import {
   createLinkProof,
   createLinkRoutes,
 } from "./xiongbao-account/link-routes";
+import {
+  createPausedWork,
+  createPausedWorkRoutes,
+  PAUSED_WORK_ROUTE,
+} from "./xiongbao-account/paused-work";
 import { ACCOUNT_ROUTE, createAccountRoutes } from "./xiongbao-account/routes";
 import { createAccountService } from "./xiongbao-account/service";
 import { createAccountSessions } from "./xiongbao-account/session";
@@ -5281,6 +5286,8 @@ await startupLifecycle.run(async (startup) => {
    * 重查账号是不是停用了，接上被重启打断的任务，清掉过了保留期的内容。
    */
   let phoneTaskRunner: PhoneTaskRunner | undefined;
+  const pauseWork = (userId: string) =>
+    pauseAccountWork({ database, abortRun: pipelineStore.abort }, userId);
   const accountSessions =
     config.xiongbaoAccount && betterAuth
       ? createAccountSessions(betterAuth)
@@ -5308,10 +5315,7 @@ await startupLifecycle.run(async (startup) => {
               return;
             }
             // 只关掉熊宝账号这条路：凭原来的登录安排的照跑，其余的停。
-            await pauseAccountWork(
-              { database, abortRun: pipelineStore.abort },
-              userId,
-            );
+            await pauseWork(userId);
             await localThreadRunner.stopTenant(userId, { keepOwn: true });
           },
         })
@@ -7823,6 +7827,23 @@ await startupLifecycle.run(async (startup) => {
         accounts: accountService,
         store: phoneTaskStore,
         runner: phoneTaskRunner,
+      }),
+    );
+  // 熊宝账号断开时停下的任务，本人用原来的登录看过再恢复。
+  if (config.xiongbaoAccount)
+    app.route(
+      PAUSED_WORK_ROUTE,
+      createPausedWorkRoutes({
+        work: createPausedWork({
+          database,
+          routines: routineStore,
+          automations: automationStore,
+          goals: responsibilityStore,
+          pause: pauseWork,
+        }),
+        requireUser: config.singleUser
+          ? createDevRequireUser(config.singleUserAccess)
+          : createRequireUser(auth as AuthService, roleRepository),
       }),
     );
   // AIGC 在账号注销、停用或重新启用后来说一声：没有会话，凭两边共用的服务密钥。

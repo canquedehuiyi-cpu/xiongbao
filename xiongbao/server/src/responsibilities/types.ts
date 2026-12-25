@@ -149,6 +149,8 @@ export type Responsibility = ResponsibilityInput & {
   status: ResponsibilityStatus;
   progress: string;
   lastResult: string | null;
+  /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
+  signedInWith?: string | null;
   createdAt: Date;
   updatedAt: Date;
   completedAt: Date | null;
@@ -319,7 +321,6 @@ export type ResponsibilityRunContext = {
   repeats?: GoalRepeats | null;
   /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
   signedInWith?: string | null;
-  createdAt?: Date;
   /** The goal is on trial: this run only reads and lists what it would have done. Absent is false. */
   trial?: boolean;
 };

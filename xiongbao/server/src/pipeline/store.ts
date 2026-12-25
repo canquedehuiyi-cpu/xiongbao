@@ -380,7 +380,6 @@ type RunRow = {
   parentRunId: string | null;
   parentStepId: string | null;
   signedInWith: string | null;
-  createdAt: Date;
   /** What this process last wrote, so the next change is compared with it and not with the read. */
   written?: { status: string; steps: StepRecord[] };
 };
@@ -468,7 +467,6 @@ export function createPipelineStore(options: {
         parentRunId: groupTaskRuns.parentRunId,
         parentStepId: groupTaskRuns.parentStepId,
         signedInWith: groupTaskRuns.signedInWith,
-        createdAt: groupTaskRuns.createdAt,
       })
       .from(groupTaskRuns)
       .where(
@@ -515,7 +513,6 @@ export function createPipelineStore(options: {
       parentRunId: row.parentRunId ?? null,
       parentStepId: row.parentStepId ?? null,
       signedInWith: row.signedInWith,
-      createdAt: row.createdAt,
     };
   }
 
@@ -1170,7 +1167,7 @@ export function createPipelineStore(options: {
         flowId: input.flowId ?? null,
         parentRunId: input.parent?.runId ?? null,
         parentStepId: input.parent?.stepId ?? null,
-        signedInWith: await arrangedNow(database, input.tenantId),
+        signedInWith: await arrangedNow(input.tenantId),
       };
       const { events } = options;
       const flowId = input.flowId;

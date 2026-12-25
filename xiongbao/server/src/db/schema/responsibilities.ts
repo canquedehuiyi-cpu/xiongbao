@@ -73,8 +73,10 @@ export const responsibilities = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
-    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的按时间认。 */
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的看不出。 */
     signedInWith: text("signed_in_with"),
+    /** 熊宝账号断开时替本人停的（0016）；重新打开就清空。 */
+    accountPausedAt: timestamp("account_paused_at", { withTimezone: true }),
   },
   (table) => [
     index("responsibilities_owner_status_idx").on(

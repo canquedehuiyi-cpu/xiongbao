@@ -231,7 +231,7 @@ export const groupTaskRuns = pgTable(
     parentStepId: text("parent_step_id"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
-    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的按时间认。 */
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的看不出。 */
     signedInWith: text("signed_in_with"),
   },
   (table) => [

@@ -7,7 +7,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { type Observable, ReplaySubject } from "rxjs";
 import { createAuth } from "../src/auth";
 import { createAutomationStore } from "../src/automations/store";
@@ -17,16 +17,19 @@ import {
   agentProfiles,
   agents,
   automations,
+  automationTriggers,
   channelAgents,
   channelMemberships,
   channels,
   groupTaskRuns,
   intelligenceChannelMappings,
   responsibilities,
+  responsibilityRuns,
   routines,
   sessions,
   users,
   wakerGroups,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createResponsibilityStore } from "../src/responsibilities/store";
@@ -38,6 +41,11 @@ import {
   runAsTenant,
 } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { createWorkQueue } from "../src/work/queue";
+import {
+  createPausedWork,
+  createPausedWorkRoutes,
+} from "../src/xiongbao-account/paused-work";
 import { createAccountSessions } from "../src/xiongbao-account/session";
 import {
   type Arranged,
@@ -187,7 +195,7 @@ const bearSession = async (who: Person) =>
 const asRequest = <T>(who: Person, cookie: string, work: () => Promise<T>) =>
   withRequestSignIn(new Headers({ cookie }), () => runAsTenant(who.id, work));
 const viaOf = (who: Person, cookie: string) =>
-  asRequest(who, cookie, () => arrangedNow(database, who.id));
+  asRequest(who, cookie, () => arrangedNow(who.id));
 
 const routineFor = (who: Person, instruction = "看一眼") =>
   routineStore.create({
@@ -262,18 +270,17 @@ test("会话认得出是邮箱还是熊宝登录，桌面端跟着授权它的�
   expect(await viaOf(who, await desktop(who.mail))).toBe("own");
   expect(await viaOf(who, await desktop(bear))).toBe("xiongbao");
 
-  // 旧程序开的会话没记：绑定以前的算邮箱，绑定以后的看不出。
-  const forget = (createdAt: Date) =>
-    asPlatform(() =>
+  // 旧程序开的会话没记：绑了熊宝的看不出，开得再早也一样；没绑过的只能是邮箱。
+  const plain = await person();
+  for (const each of [who, plain])
+    await asPlatform(() =>
       database
         .update(sessions)
-        .set({ signedInWith: null, createdAt })
-        .where(eq(sessions.userId, who.id)),
+        .set({ signedInWith: null, createdAt: new Date(0) })
+        .where(eq(sessions.userId, each.id)),
     );
-  await forget(new Date(Date.now() - 60_000));
-  expect(await viaOf(who, bear)).toBe("own");
-  await forget(new Date(Date.now() + 1_000));
   expect(await viaOf(who, who.mail)).toBe("unknown");
+  expect(await viaOf(plain, plain.mail)).toBe("own");
 });
 
 test("别人的登录、没有登录、从队列领来的，都不冒充这个人的邮箱登录", async () => {
@@ -284,17 +291,17 @@ test("别人的登录、没有登录、从队列领来的，都不冒充这个�
   const claimed = await asRequest(who, who.mail, () =>
     asPlatform(() =>
       runAsClaimedTenant({ tenantId: who.id }, who.id, () =>
-        arrangedNow(database, who.id),
+        arrangedNow(who.id),
       ),
     ),
   );
   expect(claimed).toEqual({ ran: true, value: "unknown" });
   // 一件活带出来的，跟着那件活。
-  expect(
-    await withWorkSignIn(who.id, "own", () => arrangedNow(database, who.id)),
-  ).toBe("own");
-  // 没绑定过熊宝账号的人，只有原来的登录。
-  expect(await arrangedNow(database, other.id)).toBe("own");
+  expect(await withWorkSignIn(who.id, "own", () => arrangedNow(who.id))).toBe(
+    "own",
+  );
+  // 没绑过熊宝账号的人也一样：没有登录为证的，以后绑了再断开就看不出。
+  expect(await arrangedNow(other.id)).toBe("unknown");
 });
 
 test("断开熊宝账号：邮箱的照跑，熊宝的和看不出的停；重复通知不再动本人重新打开的", async () => {
@@ -350,13 +357,14 @@ test("断开熊宝账号：邮箱的照跑，熊宝的和看不出的停；重�
   await disconnect(who);
   const aborted: string[] = [];
   expect(await pause(who, aborted)).toEqual({
-    routines: 3,
+    routines: 4,
     automations: 2,
     goals: 2,
     runs: 1,
   });
   expect(aborted).toEqual([bearRun]);
-  expect((await row(who, old.id)).enabled).toBe(true);
+  // 绑定以前建的，没有记下来源也停：建得早不算证据。
+  expect((await row(who, old.id)).enabled).toBe(false);
   expect((await row(who, unrecorded.id)).enabled).toBe(false);
   for (const [via, ids] of Object.entries(made)) {
     const on = via === "own";
@@ -450,7 +458,7 @@ test("刚好撞上断开、没来得及关掉的，到点也不开工；邮箱�
     } as never,
     runTurn: async (input: { routineId: string }) => {
       ran.push(input.routineId);
-      during.push(await arrangedNow(database, who.id));
+      during.push(await arrangedNow(who.id));
       return { replyText: "好了" };
     },
     signInOf: (userId: string, work: Arranged) =>
@@ -547,4 +555,283 @@ test("正在答的：凭邮箱登录的留下，熊宝的和看不出的停", as
   expect(turns.mail.ended).toBe(false);
   expect(await runner.stopTenant(who.id)).toBe(1);
   await until(() => turns.mail.ended);
+});
+
+/** 恢复入口，和网页请求走同一条路。 */
+const paused = createPausedWork({
+  database,
+  routines: routineStore,
+  automations: automationStore,
+  goals: goalStore,
+  pause: (userId) =>
+    pauseAccountWork({ database, abortRun: async () => {} }, userId),
+});
+const entry = (who: Person) =>
+  createPausedWorkRoutes({
+    work: paused,
+    requireUser: async (context, next) => {
+      context.set("actor", { id: who.id } as never);
+      await next();
+    },
+  });
+const look = (who: Person, cookie = who.mail) =>
+  asRequest(who, cookie, async () => {
+    const answer = await entry(who).request("/");
+    expect(answer.status).toBe(200);
+    return (await answer.json()) as {
+      items: { kind: string; id: string; reason: string; pausedAt: string }[];
+      canResume: boolean;
+    };
+  });
+const resume = (who: Person, kind: string, id: string, cookie = who.mail) =>
+  asRequest(who, cookie, async () => {
+    const answer = await entry(who).request("/resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind, id }),
+    });
+    return { status: answer.status, body: await answer.json() };
+  });
+
+test("恢复入口：只列断开时停的，只认原来的登录，一件一件恢复，配置和历史都在", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const kept = await asRequest(who, who.mail, () => routineFor(who, "邮箱的"));
+  const byHand = await asRequest(who, bear, () => routineFor(who, "自己关的"));
+  await asRequest(who, bear, () =>
+    routineStore.setEnabled(who.id, byHand.id, false),
+  );
+  const made = await asRequest(who, bear, async () => ({
+    routine: (await routineFor(who, "熊宝的")).id,
+    automation: (await automationFor(who)).id,
+    goal: (await goalFor(who)).id,
+  }));
+  const chat = await asRequest(who, "", () => routineFor(who, "聊天里建的"));
+  const { runId } = await runAsTenant(who.id, () =>
+    routineStore.insertRun(made.routine),
+  );
+  await asPlatform(() => routineStore.finishRun(runId, "succeeded"));
+  const before = await row(who, made.routine);
+  await disconnect(who);
+  await pause(who);
+
+  const { items, canResume } = await look(who);
+  expect(canResume).toBe(true);
+  expect(items.map(({ kind, id, reason }) => [kind, id, reason])).toEqual([
+    ["routine", made.routine, "xiongbao"],
+    ["routine", chat.id, "unknown"],
+    ["automation", made.automation, "xiongbao"],
+    ["goal", made.goal, "xiongbao"],
+  ]);
+  expect(items.every(({ pausedAt }) => pausedAt)).toBe(true);
+  expect(
+    await runAsTenant(who.id, () =>
+      routineStore.listRuns(who.id, made.routine, 5),
+    ),
+  ).toHaveLength(1);
+
+  // 熊宝登录、没有登录的都不行。
+  for (const cookie of [bear, ""]) {
+    expect((await look(who, cookie)).canResume).toBe(false);
+    const refused = await resume(who, "routine", made.routine, cookie);
+    expect([refused.status, refused.body.code]).toEqual([403, "own_sign_in"]);
+  }
+  // 别人的、自己关的、没停的、种类不对的，都当不在列表里。
+  const other = await person();
+  expect((await look(other)).items).toEqual([]);
+  expect((await resume(other, "routine", made.routine)).status).toBe(404);
+  for (const [kind, id] of [
+    ["routine", byHand.id],
+    ["routine", kept.id],
+    ["goal", made.routine],
+  ] as const)
+    expect((await resume(who, kind, id)).body.code).toBe("not_paused");
+  expect((await resume(who, "all", made.routine)).status).toBe(400);
+
+  const back = await resume(who, "routine", made.routine);
+  expect(back.status).toBe(200);
+  expect(new Date(back.body.nextRunAt).getTime()).toBeGreaterThan(Date.now());
+  const after = await row(who, made.routine);
+  expect(after).toMatchObject({
+    enabled: true,
+    signedInWith: "own",
+    accountPausedAt: null,
+    instruction: before.instruction,
+    cron: before.cron,
+    channelId: before.channelId,
+  });
+  expect((await row(who, chat.id)).enabled).toBe(false);
+  expect((await resume(who, "automation", made.automation)).status).toBe(200);
+  expect((await resume(who, "goal", made.goal)).body).toEqual({
+    nextRunAt: null,
+  });
+  expect((await look(who)).items.map(({ id }) => id)).toEqual([chat.id]);
+  expect((await resume(who, "routine", made.routine)).status).toBe(404);
+});
+
+test("恢复以后再断开、换绑新账号再断开都照跑；中间用熊宝登录改排过的又停", async () => {
+  const who = await person();
+  const legacy = await runAsTenant(who.id, () => routineFor(who, "旧任务"));
+  await link(who);
+  const [stays, moved] = await asRequest(who, who.mail, async () => [
+    await routineFor(who, "一直是邮箱的"),
+    await routineFor(who, "被改排的"),
+  ]);
+  const on = async () =>
+    Promise.all(
+      [legacy, stays, moved].map(async (each) =>
+        Boolean(each && (await row(who, each.id)).enabled),
+      ),
+    );
+  await disconnect(who);
+  await pause(who);
+  expect(await on()).toEqual([false, true, true]);
+  expect((await resume(who, "routine", legacy.id)).status).toBe(200);
+
+  // 账号恢复，用熊宝登录改了时间；邮箱再改回去也不算证据。
+  await disconnect(who, false);
+  const bear = await bearSession(who);
+  await asRequest(who, bear, () =>
+    routineStore.update(who.id, moved?.id ?? "", { cron: "0 10 * * *" }),
+  );
+  await asRequest(who, who.mail, () =>
+    routineStore.update(who.id, moved?.id ?? "", { cron: "0 9 * * *" }),
+  );
+  await disconnect(who);
+  await pause(who);
+  expect(await on()).toEqual([true, true, false]);
+
+  // 换绑：旧的那行删掉，新的一行建得更晚。没有记来源的不会因为建得早就算邮箱的。
+  await asPlatform(() =>
+    database
+      .delete(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, who.id)),
+  );
+  const between = await runAsTenant(who.id, () => routineFor(who, "两次之间"));
+  await link(who);
+  expect((await look(who)).items.map(({ id }) => id)).toEqual([
+    moved?.id ?? "",
+  ]);
+  await disconnect(who);
+  await pause(who);
+  expect(await on()).toEqual([true, true, false]);
+  expect((await row(who, between.id)).enabled).toBe(false);
+});
+
+test("恢复不补跑：排着队的作废，停着时错过的定时和一次性都不再开工", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const queue = createWorkQueue(database);
+  const { routine, automation, goal } = await asRequest(
+    who,
+    bear,
+    async () => ({
+      routine: await routineFor(who),
+      automation: await automationFor(who),
+      goal: await goalFor(who),
+    }),
+  );
+  const daily = await asRequest(who, bear, () =>
+    automationStore.addTrigger(automation.id, {
+      kind: "schedule",
+      cron: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+    }),
+  );
+  const once = await asRequest(who, bear, () =>
+    automationStore.addTrigger(automation.id, {
+      kind: "once",
+      at: new Date(Date.now() + 60_000).toISOString(),
+    }),
+  );
+  await runAsTenant(who.id, async () => {
+    await queue.offer({
+      kind: "routine.fire",
+      key: `${routine.id}:t`,
+      payload: { routineId: routine.id },
+    });
+    await queue.offer({
+      kind: "automation.fire",
+      key: `${daily.trigger.id}:t`,
+      payload: { automationId: automation.id },
+    });
+    await goalStore.ingestEvent({
+      ownerUserId: who.id,
+      responsibilityId: goal.id,
+      source: "manual",
+      externalId: randomUUID(),
+      type: "requested",
+      payload: {},
+    });
+  });
+  await disconnect(who);
+  await pause(who);
+  const waiting = await runAsTenant(who.id, () =>
+    database
+      .select({ key: workItems.key })
+      .from(workItems)
+      .where(
+        and(
+          isNull(workItems.finishedAt),
+          inArray(workItems.kind, ["routine.fire", "automation.fire"]),
+        ),
+      ),
+  );
+  expect(waiting).toEqual([]);
+  const runs = await runAsTenant(who.id, () =>
+    database
+      .select({ status: responsibilityRuns.status })
+      .from(responsibilityRuns)
+      .where(eq(responsibilityRuns.responsibilityId, goal.id)),
+  );
+  expect(runs).toEqual([{ status: "skipped" }]);
+
+  // 停着的时候都到了点，离现在很近，巡查本来会补。
+  const missed = new Date(Date.now() - 60_000);
+  await runAsTenant(who.id, async () => {
+    await database
+      .update(routines)
+      .set({ nextRunAt: missed })
+      .where(eq(routines.id, routine.id));
+    await database
+      .update(automationTriggers)
+      .set({ nextRunAt: missed })
+      .where(eq(automationTriggers.automationId, automation.id));
+  });
+  for (const [kind, id] of [
+    ["routine", routine.id],
+    ["automation", automation.id],
+  ] as const) {
+    const back = await resume(who, kind, id);
+    expect(back.status).toBe(200);
+    expect(new Date(back.body.nextRunAt).getTime()).toBeGreaterThan(Date.now());
+  }
+  const [left] = await runAsTenant(who.id, () =>
+    database
+      .select()
+      .from(automationTriggers)
+      .where(eq(automationTriggers.id, once.trigger.id)),
+  );
+  expect(left).toMatchObject({ enabled: false, nextRunAt: null });
+  expect(left?.lastError).toBeTruthy();
+});
+
+test("撞上断开还开着的，也在恢复入口里，恢复后算邮箱的", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const { id } = await asRequest(who, bear, () => routineFor(who));
+  await disconnect(who);
+  const { items } = await look(who);
+  expect(items.map((item) => [item.id, item.pausedAt])).toEqual([
+    [id, null],
+  ] as never);
+  expect((await resume(who, "routine", id)).status).toBe(200);
+  expect(await row(who, id)).toMatchObject({
+    enabled: true,
+    signedInWith: "own",
+  });
+  expect((await look(who)).items).toEqual([]);
 });

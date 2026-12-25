@@ -124,12 +124,26 @@ AIGC 在账号注销、停用、重新启用后来说一声，这边立刻回查
 
 | 任务是怎么来的 | 断开以后 |
 | --- | --- |
-| 用原来的登录新建或重新打开的；绑定熊宝账号以前就有的 | 照跑 |
+| 用原来的登录新建或重新打开的，有当时的登录为证 | 照跑 |
 | 用熊宝账号登录新建或重新打开的，或者之后用它改过内容的 | 暂停，正在跑的停下 |
-| 看不出的：绑定以后在聊天软件里建的，或者 0015 以前的旧程序建的 | 暂停，正在跑的停下 |
+| 看不出的：在聊天软件里建的，或者 0015 以前的旧程序建的，不管建得多早 | 暂停，正在跑的停下 |
 | 手机派来的 | 取消 |
 
-例行任务、自动任务、长期目标和正在跑的流程都按这个来。停在等本人决定的流程不动。暂停的不会自己恢复，本人用原来的登录重新打开，就算原来的登录安排的，以后不再受熊宝账号影响。桌面端的登录和授权它的那次浏览器登录算同一种。
+例行任务、自动任务、长期目标和正在跑的流程都按这个来。停在等本人决定的流程不动。暂停时配置和历史都留着，排着队还没开工的作废。桌面端的登录和授权它的那次浏览器登录算同一种。
+
+暂停的不会自己恢复，由本人复核后一件一件恢复（`server/src/xiongbao-account/paused-work.ts`，要登录）：
+
+- `GET /api/xiongbao-account/paused-work` 答 `{ items, canResume }`。每件有 `kind`（`routine`、`automation`、`goal`）、`id`、`title`、`instruction`、`agentId`、`schedule`（`{ cron, timezone }` 或 `null`）、`reason`（`xiongbao` 或 `unknown`）和 `pausedAt`。本人自己关的不在里面。`pausedAt` 是 `null` 的刚好撞上断开、还没关掉，到点也不会开工。
+- `POST /api/xiongbao-account/paused-work/resume`，正文 `{ kind, id }`，答 `{ nextRunAt }`，没有定时的是 `null`。只认原来的登录，否则 403 `own_sign_in`；已经不在列表里 404 `not_paused`；超过数量上限、已过截止日期等 409 `refused`，`error` 可以直接给人看；正文不对 400。
+
+恢复就是补上原来登录的授权，以后熊宝账号再断开、换绑都不停它，除非又用熊宝账号改过。恢复后只等下一次，停着时错过的不补，错过的一次性触发记成错过。
+
+退回 0015 以前的旧程序期间，旧程序不会记是谁改的。再升级回来前，把已有的来源清空，当成看不出，免得旧程序里用熊宝账号改过的还算邮箱的：
+
+    UPDATE routines SET signed_in_with = NULL;
+    UPDATE automations SET signed_in_with = NULL;
+    UPDATE responsibilities SET signed_in_with = NULL;
+    UPDATE group_task_runs SET signed_in_with = NULL;
 
 注销有可恢复的期限，长短由 AIGC 定。期限内 `user` 答 `disabled: true, deleted: true`；恢复了就答正常账号；到期后一直答 `disabled: true, deleted: true, expired: true`，不会改成 404。已停用的账号每天回查一次，恢复或到期的通知丢了，最多晚一天补上。连不上 AIGC 时什么都不改。
 
