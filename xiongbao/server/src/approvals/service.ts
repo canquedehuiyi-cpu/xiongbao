@@ -977,7 +977,7 @@ export function createApprovalService(
       ownerUserId: string,
       id: string,
       response: string,
-      options?: { inConversation?: boolean },
+      options?: { inConversation?: boolean; via?: ApprovalVia },
     ) {
       if (!questions)
         throw new ApprovalRefusedError(

@@ -6,9 +6,17 @@ import type { Database } from "../db/client";
 import { workItems } from "../db/schema/work";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
-import { currentSignIn } from "../tenant/sign-in-frame";
-import { refusedAtCut, SIGN_IN_AGAIN } from "../xiongbao-account/sign-in";
-import { ApprovalNotFoundError, ApprovalRefusedError } from "./types";
+import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
+import {
+  DECISION_REVIEW_NEEDED,
+  refusedAtCut,
+  SIGN_IN_AGAIN,
+} from "../xiongbao-account/sign-in";
+import {
+  ApprovalNotFoundError,
+  ApprovalRefusedError,
+  type ApprovalVia,
+} from "./types";
 
 const questionSchema = z.object({
   actorId: z.string().min(1),
@@ -222,7 +230,10 @@ export function createApprovalQuestions(
       owner: string,
       id: string,
       response: string,
-      { inConversation = false }: { inConversation?: boolean } = {},
+      {
+        inConversation = false,
+        via,
+      }: { inConversation?: boolean; via?: ApprovalVia } = {},
     ): Promise<
       { id: string; queued: true } | { id: string; continueHere: true }
     > {
@@ -244,9 +255,10 @@ export function createApprovalQuestions(
         actorId: owner,
         botId: questionConversationBot(parsed.data),
       });
-      // 从聊天软件来答的查不到登录，照旧；凭熊宝登录的，断开以后不收。
-      const signedIn =
-        (await currentSignIn(owner)) === "xiongbao" ? "xiongbao" : "own";
+      // 从聊天软件来答的查不到登录，照旧；网页上的，断开以后只收原来的登录。
+      const found = await currentSignIn(owner);
+      const signedIn = via === "web" || found === "xiongbao" ? found : "own";
+      const reviewed = await presentWithOwn(owner);
       // The tenant of the row claimed and locked below, for the board after the commit.
       let claimedTenant: string | undefined;
       let question: PersonQuestion = parsed.data;
@@ -262,6 +274,8 @@ export function createApprovalQuestions(
         if (!row) throw new ApprovalNotFoundError();
         if (row.finishedAt)
           throw new ApprovalRefusedError("You already answered this question.");
+        if (!reviewed && (row.payload as { reopened?: unknown }).reopened)
+          throw new ApprovalRefusedError(DECISION_REVIEW_NEEDED);
         claimedTenant = row.tenantId;
         // The question as locked: a park that landed since the read above wrote the card it waits on.
         const lockedQuestion = questionSchema.safeParse(row.payload);

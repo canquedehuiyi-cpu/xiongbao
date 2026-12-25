@@ -8,6 +8,7 @@ import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
+import { stoppedInQueue } from "../tenant/sign-in-frame";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { claimInLine, putInLine } from "./lines";
@@ -56,6 +57,12 @@ export function createPersonResponseTick(deps: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   board?: Pick<TaskProjector, "finished">;
+  /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
+  reopen?: (item: {
+    key: string;
+    tenantId: string;
+    claimedBy: string;
+  }) => Promise<void>;
 }): () => Promise<void> {
   const {
     approvalQueue,
@@ -112,6 +119,14 @@ export function createPersonResponseTick(deps: {
               { threadId: payload.question.threadId },
             );
             if (putBack) return;
+            if (deps.reopen && (await stoppedInQueue(tenantId))) {
+              await deps.reopen({
+                key: item.key,
+                tenantId,
+                claimedBy: personResponseOwner,
+              });
+              return;
+            }
             await authoriseQuestion(payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,

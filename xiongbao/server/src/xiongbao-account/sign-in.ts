@@ -78,9 +78,15 @@ export function configureSignIn(options: typeof state) {
   state.accountOnly = options.accountOnly;
   const { database } = options;
   configureQueuedSignIn({
-    stoppedAtCut: database && (async (item) => stoppedAtCut(database, item)),
+    stoppedAtCut:
+      database &&
+      (async (item, via) =>
+        (via !== "own" || ownAlsoEnds()) && stoppedAtCut(database, item)),
   });
 }
+
+/** 断开时，凭原来的登录在做的也一起停。 */
+export const ownAlsoEnds = (): boolean => state.accountOnly === true;
 
 const known = (value: string | null | undefined): SignedInWith | null =>
   value === "own" || value === "xiongbao" || value === "unknown" ? value : null;
@@ -159,8 +165,7 @@ export async function signInOfWork(
   const via = known(work.signedInWith) ?? "unknown";
   return {
     via,
-    cut:
-      link?.disabled === true && (state.accountOnly === true || via !== "own"),
+    cut: link?.disabled === true && (ownAlsoEnds() || via !== "own"),
   };
 }
 
@@ -231,17 +236,16 @@ export const accountCut = async (
   userId: string,
 ): Promise<boolean | undefined> => (await linkOf(database, userId))?.disabled;
 
-/** 这次凭的是熊宝账号的登录，而它已经断开了。 */
-export const signInCut = async (
-  userId: string,
-  via: SignedInWith,
-): Promise<boolean> =>
-  via === "xiongbao" &&
-  state.database !== undefined &&
-  (await accountCut(state.database, userId)) === true;
-
 export const WORK_CUT_REASON =
   "熊宝账号已停用或注销，这个任务已暂停。用原来的登录复核后可以恢复。";
+
+/** 断开时正在做、或者还排着队的一件活，写在它自己的对话里。 */
+export const QUEUED_CUT_REASON =
+  "熊宝账号停用或注销了，这件活停在这里，没有做完，也不会自己接着做。需要的话请重新交代一次。";
+
+/** 断开时退回来的批准和提问，不是本人用原来的登录来答的。 */
+export const DECISION_REVIEW_NEEDED =
+  "这一项是熊宝账号断开时退回来的，要本人复核。请在网页上用原来的登录（邮箱或公司账号）重新登录后再决定。";
 
 /** 流程的一次运行因此停下时，写在停下的那一步上。 */
 export const FLOW_CUT_REASON =
@@ -310,7 +314,7 @@ export async function pauseAccountWork(
       heartbeats: 0,
       runs: 0,
     };
-  const unproven = state.accountOnly ? () => sql`true` : notOwn;
+  const unproven = ownAlsoEnds() ? () => sql`true` : notOwn;
   const { runs, ...paused } = await runAsTenant(userId, () =>
     database.transaction(async (tx) => {
       const now = new Date();

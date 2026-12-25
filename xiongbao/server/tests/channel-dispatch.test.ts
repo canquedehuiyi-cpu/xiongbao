@@ -19,6 +19,7 @@ import { QuotaExceeded } from "../src/quota/limits";
 import type { TurnRunner } from "../src/routines/runner";
 import { DISPATCH_LEDGER_KIND } from "../src/tasks/reclaim";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
+import { configureQueuedSignIn } from "../src/tenant/sign-in-frame";
 import type { WorkItem } from "../src/work/queue";
 
 /**
@@ -373,6 +374,45 @@ test("a failed turn closes the card as failed and says so in the channel", async
     "阿审 没有完成这次任务：模型不可用",
   ]);
   expect(items.get(runId)?.finished).toBe(true);
+});
+
+test("queued before the 熊宝 account was cut: no turn, a failed card, and the channel is told; a cut while it runs says the same", async () => {
+  let cut = true;
+  configureQueuedSignIn({ stoppedAtCut: async () => cut });
+  try {
+    const { service, cards, said, turns } = harness({
+      runTurn: async () => {
+        cut = true;
+        throw new Error("This conversation is not available.");
+      },
+    });
+    const told = ["阿审：熊宝账号停用或注销了"];
+    const waiting = await submit(service, {
+      id: "m1",
+      agentId: "reviewer",
+      text: "@阿审 看看",
+    });
+    await service.sweep();
+    expect(turns).toHaveLength(0);
+    expect(cards.get(waiting.taskId)?.status).toBe("failed");
+    expect(said.map((line) => line.text.split("，")[0])).toEqual(told);
+
+    cut = false;
+    const underWay = await submit(service, {
+      id: "m2",
+      agentId: "reviewer",
+      text: "@阿审 再看看",
+    });
+    await service.sweep();
+    expect(turns).toHaveLength(1);
+    expect(cards.get(underWay.taskId)?.status).toBe("failed");
+    expect(said.map((line) => line.text.split("，")[0])).toEqual([
+      ...told,
+      ...told,
+    ]);
+  } finally {
+    configureQueuedSignIn({});
+  }
 });
 
 test("an item whose payload names somebody other than its own tenant is not run", async () => {

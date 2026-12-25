@@ -21,6 +21,7 @@ import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import type { SignedInWith } from "../tenant/sign-in-frame";
+import { refusedAtCut } from "../xiongbao-account/sign-in";
 import type { DispatchTarget } from "./channel";
 
 export function runnerQueueKind(target: DispatchTarget): string {
@@ -217,15 +218,17 @@ export type DeviceQueue = {
 };
 
 /**
- * 绑着的熊宝账号断开时，还等着电脑上线的操作作废：批准早就记成执行过了，不拦的话，电脑一连上就会执行。凭原来的登录
- * 要做的照做，看不出的不做；对话里会写没有执行，要做就重新发起。已经发给电脑的不动，正有人等着结果的由它自己收尾。
+ * 熊宝账号断开或停用时，还等着电脑上线的操作作废：批准早就记成执行过了，不拦的话，电脑一连上就会执行。`keepOwn`：
+ * 凭原来的登录要做的照做，看不出的不做；对话里会写没有执行，要做就重新发起。已经发给电脑的不动，正有人等着结果的
+ * 由它自己收尾。
  *
- * 在这个人自己的帧里、和断开同一笔事务里调，而且要在改队列里别的行之前：发之前先拿每台电脑的锁，才不会和刚连上、
- * 正在领活的撞上。
+ * 在这个人自己的帧里、在一笔事务里调，而且要在改队列里别的行之前：发之前先拿每台电脑的锁，才不会和刚连上、正在
+ * 领活的撞上。
  */
 export async function dropWaitingActions(
   transaction: Pick<Database, "selectDistinct" | "update" | "execute">,
   userId: string,
+  { keepOwn }: { keepOwn: boolean },
 ): Promise<void> {
   const waiting = and(
     eq(workItems.tenantId, userId),
@@ -233,7 +236,9 @@ export async function dropWaitingActions(
     isNull(workItems.finishedAt),
     eq(workItems.attempts, 0),
     isNull(workItems.claimedBy),
-    sql`${workItems.payload}->>'signedInWith' is distinct from 'own'`,
+    ...(keepOwn
+      ? [sql`${workItems.payload}->>'signedInWith' is distinct from 'own'`]
+      : []),
   );
   const devices = await transaction
     .selectDistinct({ kind: workItems.kind })
@@ -293,9 +298,11 @@ export function createDeviceQueue(
   const withDevice = <T>(
     target: DispatchTarget,
     body: (tx: Transaction) => Promise<T>,
+    first?: (tx: Transaction) => Promise<void>,
   ) =>
     runAsTenant(target.tenantId, () =>
       database.transaction(async (tx) => {
+        await first?.(tx);
         await tx.execute(deviceLock(runnerQueueKind(target)));
         await tx
           .update(workItems)
@@ -459,50 +466,66 @@ export function createDeviceQueue(
   const self: DeviceQueue = {
     async enqueue(target, item, heldFor) {
       const fingerprint = actionFingerprint(item.action, item.payload);
-      return withDevice(target, async (tx) => {
-        const [row] = await tx
-          .select()
-          .from(workItems)
-          .where(match(target, item.key))
-          .limit(1);
-        if (row) {
-          const body = row.payload as Record<string, unknown>;
-          if (
-            (body.fingerprint ??
-              actionFingerprint(String(body.action ?? ""), body.payload)) !==
-            fingerprint
-          )
-            throw new DeviceDeliveryError(
-              "This action id already belongs to a different request.",
-              false,
-            );
-          return "already";
-        }
-        await assertUnpaused(tx, target);
-        const origin = originOf(item.origin);
-        await tx.insert(workItems).values({
-          tenantId: target.tenantId,
-          kind: runnerQueueKind(target),
-          key: keyOf(target, item.key),
-          payload: {
+      const { signedInWith } = item;
+      /*
+       * 凭熊宝登录要做的，先等得到正在提交的断开，再拿电脑的锁：断开时也是这个顺序。断开以后排进来的，就没有谁再来
+       * 作废它了。
+       */
+      const refused =
+        signedInWith === "xiongbao"
+          ? async (tx: Transaction) => {
+              if (await refusedAtCut(tx, target.tenantId, signedInWith))
+                throw new DeviceDeliveryError(ACTION_CUT, false);
+            }
+          : undefined;
+      return withDevice(
+        target,
+        async (tx) => {
+          const [row] = await tx
+            .select()
+            .from(workItems)
+            .where(match(target, item.key))
+            .limit(1);
+          if (row) {
+            const body = row.payload as Record<string, unknown>;
+            if (
+              (body.fingerprint ??
+                actionFingerprint(String(body.action ?? ""), body.payload)) !==
+              fingerprint
+            )
+              throw new DeviceDeliveryError(
+                "This action id already belongs to a different request.",
+                false,
+              );
+            return "already";
+          }
+          await assertUnpaused(tx, target);
+          const origin = originOf(item.origin);
+          await tx.insert(workItems).values({
             tenantId: target.tenantId,
-            deviceId: target.deviceId,
-            action: item.action,
-            payload: item.payload ?? null,
-            fingerprint,
-            ...(origin ? { origin } : {}),
-            ...(item.signedInWith ? { signedInWith: item.signedInWith } : {}),
-            ...(item.timeoutMs ? { timeoutMs: item.timeoutMs } : {}),
-          },
-          ...(heldFor
-            ? {
-                claimedBy: heldFor.owner,
-                leaseUntil: sql`now() + make_interval(secs => ${heldFor.untilMs / 1000})`,
-              }
-            : {}),
-        });
-        return "queued";
-      });
+            kind: runnerQueueKind(target),
+            key: keyOf(target, item.key),
+            payload: {
+              tenantId: target.tenantId,
+              deviceId: target.deviceId,
+              action: item.action,
+              payload: item.payload ?? null,
+              fingerprint,
+              ...(origin ? { origin } : {}),
+              ...(item.signedInWith ? { signedInWith: item.signedInWith } : {}),
+              ...(item.timeoutMs ? { timeoutMs: item.timeoutMs } : {}),
+            },
+            ...(heldFor
+              ? {
+                  claimedBy: heldFor.owner,
+                  leaseUntil: sql`now() + make_interval(secs => ${heldFor.untilMs / 1000})`,
+                }
+              : {}),
+          });
+          return "queued";
+        },
+        refused,
+      );
     },
     async receipt(target, key) {
       await withDevice(target, async () => undefined);

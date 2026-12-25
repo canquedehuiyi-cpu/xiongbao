@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PLATFORM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
-import { withQueuedSignIn } from "./sign-in-frame";
+import { type SignedInWith, withQueuedSignIn } from "./sign-in-frame";
 
 /**
  * Which tenant the current operation belongs to.
@@ -124,6 +124,8 @@ export async function runAsClaimedTenant<T>(
   item: { tenantId?: unknown; kind?: unknown; key?: unknown },
   owner: unknown,
   work: (tenant: string) => Promise<T>,
+  /** 它接着做的是哪种登录安排的活（`withQueuedSignIn`）。 */
+  via?: (tenant: string) => Promise<SignedInWith | undefined>,
 ): Promise<{ ran: true; value: T } | { ran: false; reason: string }> {
   let tenant: string;
   try {
@@ -137,8 +139,8 @@ export async function runAsClaimedTenant<T>(
   }
   return {
     ran: true,
-    value: await runAsTenant(tenant, () =>
-      withQueuedSignIn(item, tenant, () => work(tenant)),
+    value: await runAsTenant(tenant, async () =>
+      withQueuedSignIn(item, tenant, () => work(tenant), await via?.(tenant)),
     ),
   };
 }

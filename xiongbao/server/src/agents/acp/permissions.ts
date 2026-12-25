@@ -884,6 +884,11 @@ export type AcpPermissionBridgeDeps = {
   policy: (
     candidate: ApprovalCandidate,
   ) => Promise<ApprovalPolicyOutcome | undefined>;
+  /**
+   * The device reports a request again though its answer was sent: the answer was lost. Answers the
+   * approval put back to waiting when its person's 熊宝 account is cut (`reopenLostAnswer`), else null.
+   */
+  reopenLost?: (request: ApprovalRecord) => Promise<ApprovalRecord | null>;
   board: Pick<TaskProjector, "needsAction" | "resumed">;
   /** The employee as its hirer's tenant has it, or null when it is gone. */
   employee: (
@@ -1022,6 +1027,20 @@ export function createAcpPermissionBridge(
       byApproval.delete(entry.approvalId);
   }
 
+  /**
+   * The answer of this approval is with the device: a cut of its person's 熊宝 account no longer calls it
+   * undone. After the send, so one that never left is not counted.
+   */
+  const answerSent = (ownerUserId: string, approvalId: string) =>
+    void runAsTenant(
+      ownerUserId,
+      async () => await deps.approvals.answerSent?.(ownerUserId, approvalId),
+    ).catch((error: unknown) =>
+      log(
+        `acp permissions: the answer of approval ${approvalId} could not be marked sent: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+
   /** Writes the answer to the device; kept to send again while it is away. */
   function answer(entry: Entry, optionId: string | null) {
     if (entry.state === "over") return;
@@ -1037,6 +1056,8 @@ export function createAcpPermissionBridge(
       },
     );
     entry.state = sent ? "answered" : "unsent";
+    if (sent && entry.approvalId)
+      answerSent(request.ownerUserId, entry.approvalId);
     const turn = watched.get(request.turnId);
     if (turn && sent) turn.lastAnswered = entry;
   }
@@ -1070,12 +1091,12 @@ export function createAcpPermissionBridge(
   }
 
   /**
-   * The turn is over: its approval, if still open, expires (only a pending one is touched), and its
-   * card does not stay parked.
+   * The turn is over: its approval, if still open, expires (only a pending one is touched; one already
+   * answered may be open again, `approvals/reopen.ts`), and its card does not stay parked.
    */
   async function expire(entry: Entry) {
     forget(entry);
-    if (!entry.approvalId || entry.answer !== undefined) return;
+    if (!entry.approvalId) return;
     const { toolCallId, runId } = entry;
     const approvalId = entry.approvalId;
     await inTenant(entry, async () => {
@@ -1286,7 +1307,7 @@ export function createAcpPermissionBridge(
     };
     entry.runId = runId;
     entry.toolCallId = toolCallId;
-    const opened = await deps.approvals.open(action);
+    const opened = await stillStands(await deps.approvals.open(action));
     /*
      * A turn asked in a group: the group sees a line saying who it waits on, nothing more. Written
      * before the entry can be settled, so the line's ending never lands before its start.
@@ -1335,7 +1356,9 @@ export function createAcpPermissionBridge(
     const { approvalId, state } = entry;
     if (approvalId) {
       const request = await inTenant(entry, () =>
-        deps.approvals.get(entry.request.ownerUserId, approvalId),
+        deps.approvals
+          .get(entry.request.ownerUserId, approvalId)
+          .then(state === "answered" ? stillStands : (found) => found),
       ).catch(() => null);
       // Unread, or settled by something else meanwhile: the next pass asks again.
       if (!request || entry.state !== state) return;
@@ -1360,6 +1383,13 @@ export function createAcpPermissionBridge(
     answer(entry, entry.answer ?? null);
   }
 
+  /** An approval whose answer was sent and lost, as it may still be used. */
+  const stillStands = async (request: ApprovalRecord) =>
+    (request.status === "approved" &&
+      request.consumedAt &&
+      (await deps.reopenLost?.(request))) ||
+    request;
+
   /** A request reported again: the device reconnected while it still waits. */
   async function again(entry: Entry) {
     if (entry.state === "unsent" || entry.state === "answered") {
@@ -1373,7 +1403,9 @@ export function createAcpPermissionBridge(
     if (entry.state === "waiting" && entry.approvalId) {
       const approvalId = entry.approvalId;
       const request = await inTenant(entry, () =>
-        deps.approvals.get(entry.request.ownerUserId, approvalId),
+        deps.approvals
+          .get(entry.request.ownerUserId, approvalId)
+          .then(stillStands),
       ).catch(() => null);
       if (request) await settle(entry, request);
     }
@@ -1384,7 +1416,7 @@ export function createAcpPermissionBridge(
     const card = acpCardOf(request.action);
     const wanted = answerOf(request);
     if (!card || !wanted || !card.deviceId || !card.requestId) return;
-    deps.relay.send(
+    const sent = deps.relay.send(
       { tenantId: request.ownerUserId, deviceId: card.deviceId },
       {
         type: "acp.permission.answer",
@@ -1393,6 +1425,7 @@ export function createAcpPermissionBridge(
         optionId: optionFor(parseOptions(card.options), wanted),
       },
     );
+    if (sent) answerSent(request.ownerUserId, request.id);
   }
 
   const stopListening = deps.onDecided((request) => {

@@ -22,6 +22,11 @@ import {
 } from "./admin/controls";
 import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
+  createDroppedTurnNotices,
+  DROPPED_TURN,
+  takeBackAcpTurns,
+} from "./agents/acp/account-cut";
+import {
   type AcpTurnStarter,
   acpPermissionRequestOf,
   createAcpGroupTurn,
@@ -126,7 +131,11 @@ import {
   questionConversationBot,
   withQuestionParking,
 } from "./approvals/questions";
-import { takeBackUndone } from "./approvals/reopen";
+import {
+  reopenLostAnswer,
+  reopenStoppedAnswer,
+  takeBackUndone,
+} from "./approvals/reopen";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import {
   createApprovalResumeTick,
@@ -393,7 +402,7 @@ import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
-import { createDeviceQueue } from "./devices/queue";
+import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -830,7 +839,9 @@ import {
   configureSignIn,
   createSignInOfWork,
   FLOW_CUT_REASON,
+  ownAlsoEnds,
   pauseAccountWork,
+  withWorkSignIn,
 } from "./xiongbao-account/sign-in";
 import {
   ACCOUNT_NOTICE_ROUTE,
@@ -983,6 +994,8 @@ await startupLifecycle.run(async (startup) => {
    * conversation that queued it. Assigned once the thread runner exists, further down.
    */
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
+  /** An external employee's turns that never started and were cancelled by a cut, told the same way. */
+  let tellDroppedTurns: ReturnType<typeof createDroppedTurnNotices> | undefined;
   /*
    * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
    * only). Built once the turn runner exists, further down.
@@ -993,6 +1006,7 @@ await startupLifecycle.run(async (startup) => {
     authorize: (target, version) => deviceStore.isRegistered(target, version),
     afterFlush: async (target) => {
       await queuedResults?.announce(target).catch(() => undefined);
+      await tellDroppedTurns?.(target.tenantId).catch(() => undefined);
       await projectWikiRunner?.resume(target);
     },
   });
@@ -1013,7 +1027,12 @@ await startupLifecycle.run(async (startup) => {
    * it, as a run of its own posted into its thread (`createAcpTurnStarter`), through the thread
    * runner built further down; until that exists, a claimed turn goes back to the queue.
    */
-  const acpTurnStore = createAcpTurnStore(database);
+  const acpTurnStore = createAcpTurnStore(database, {
+    onDropped: (tenantId) =>
+      void tellDroppedTurns?.(tenantId).catch((error: unknown) =>
+        console.error("a cancelled turn could not be told", error),
+      ),
+  });
   /*
    * An employee that runs in the cloud is its own "device" for the relay (`cloud:<agentId>`), and its
    * frames go to its computer through the computer gateway (agents/acp/cloud-link.ts); every other
@@ -1696,6 +1715,7 @@ await startupLifecycle.run(async (startup) => {
         approvals: approvalService.store,
         onDecided: (listener) => approvalService.onDecided(listener),
         policy: (candidate) => approvalService.policyOutcome(candidate),
+        reopenLost: (request) => reopenLostAnswer(database, request),
         board: taskProjector,
         employee: createAcpEmployeeLoader(database, deviceStore),
         // A turn asked in a group: a status-only line in its transcript (Task 12). Bound late: the
@@ -3908,27 +3928,75 @@ await startupLifecycle.run(async (startup) => {
    * this same runner so it is an ordinary turn of that conversation. The roster is bumped the way a
    * relayed handoff answer bumps it.
    */
+  const postThreadResult = createThreadResultPoster({
+    database,
+    runner: localThreadRunner,
+    announce: async ({ origin, text }) => {
+      const [mapped] = await database
+        .select({ channelId: intelligenceChannelMappings.channelId })
+        .from(intelligenceChannelMappings)
+        .where(eq(intelligenceChannelMappings.threadId, origin.threadId))
+        .limit(1);
+      if (!mapped) return;
+      const actor = await actorFor(origin.actorId).catch(() => null);
+      if (!actor) return;
+      await channelStore.recordActivity(actor, mapped.channelId, {
+        text,
+        agentId: origin.botId,
+        at: new Date(),
+      });
+    },
+  });
   queuedResults = createQueuedResultNotices({
     queue: deviceQueue,
-    post: createThreadResultPoster({
-      database,
-      runner: localThreadRunner,
-      announce: async ({ origin, text }) => {
-        const [mapped] = await database
-          .select({ channelId: intelligenceChannelMappings.channelId })
-          .from(intelligenceChannelMappings)
-          .where(eq(intelligenceChannelMappings.threadId, origin.threadId))
-          .limit(1);
-        if (!mapped) return;
-        const actor = await actorFor(origin.actorId).catch(() => null);
-        if (!actor) return;
-        await channelStore.recordActivity(actor, mapped.channelId, {
-          text,
-          agentId: origin.botId,
-          at: new Date(),
-        });
-      },
-    }),
+    post: postThreadResult,
+  });
+  /** One line of a Bot in its own conversation, no model asked. False: the conversation is mid-run. */
+  const sayAsBot = async (input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) =>
+    // Not the turn it speaks about: said from a queue item that may start no turn any more.
+    (await withWorkSignIn(input.tenantId, "unknown", () =>
+      postThreadResult({
+        tenantId: input.tenantId,
+        origin: {
+          botId: input.agentId,
+          actorId: input.tenantId,
+          threadId: input.threadId,
+        },
+        runId: input.id,
+        text: input.text,
+      }),
+    )) !== "busy";
+  tellDroppedTurns = createDroppedTurnNotices({
+    database,
+    closeCard: (tenantId, runRef) =>
+      taskProjector.finished({
+        tenantId,
+        runRef,
+        failed: true,
+        onlyUnsettled: true,
+      }),
+    // A turn asked in a group is told there; its own thread is not one anybody reads.
+    tell: async ({ tenantId, agentId, threadId, turnId }) =>
+      (await runAsTenant(tenantId, () =>
+        groupConversations.announceExternal({
+          threadId,
+          agentId,
+          text: DROPPED_TURN,
+        }),
+      )) ||
+      (await sayAsBot({
+        tenantId,
+        agentId,
+        threadId,
+        id: `acp-dropped-${turnId}`,
+        text: DROPPED_TURN,
+      })),
   });
 
   /*
@@ -5025,7 +5093,10 @@ await startupLifecycle.run(async (startup) => {
           groupConversations: {
             continueWaiting: (approvalId, run) =>
               groupConversations.continueWaiting(approvalId, run),
+            endWaiting: (approvalId, reason) =>
+              groupConversations.endWaiting(approvalId, reason),
           },
+          say: sayAsBot,
           approvalContinuationRunner: continuationRunner,
           channelStore,
           actorFor,
@@ -5365,8 +5436,17 @@ await startupLifecycle.run(async (startup) => {
             await announceSessionEnded(database, userId);
             await phoneTaskRunner?.cancel(userId);
             // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
-            const keepOwn = !(await isAccessRevoked(database, userId));
+            const keepOwn =
+              !ownAlsoEnds() && !(await isAccessRevoked(database, userId));
             await localThreadRunner.stopTenant(userId, { keepOwn });
+            // 停下之前的那一刻又排给电脑的，也收回来。
+            await runAsTenant(userId, () =>
+              database.transaction(async (transaction) => {
+                await dropWaitingActions(transaction, userId, { keepOwn });
+                await takeBackAcpTurns(transaction, userId, { keepOwn });
+              }),
+            );
+            await tellDroppedTurns?.(userId);
           },
           pauseWork,
           takeBackUndone: (transaction, userId) =>
@@ -6656,6 +6736,7 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,
       ),

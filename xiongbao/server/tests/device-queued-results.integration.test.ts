@@ -516,7 +516,7 @@ test("熊宝账号断开时还等着电脑上线的命令作废：一连上也�
 
   await runAsTenant(tenant, () =>
     database.transaction((transaction) =>
-      dropWaitingActions(transaction, tenant),
+      dropWaitingActions(transaction, tenant, { keepOwn: true }),
     ),
   );
   const answer = { ok: true, result: { exitCode: 0, stdout: "做了" } };
@@ -570,7 +570,7 @@ test("断开和电脑刚连上撞在一起：要么作废，要么照常执行�
     const cut = () =>
       runAsTenant(tenant, () =>
         database.transaction((transaction) =>
-          dropWaitingActions(transaction, tenant),
+          dropWaitingActions(transaction, tenant, { keepOwn: true }),
         ),
       );
     if (round % 2) {

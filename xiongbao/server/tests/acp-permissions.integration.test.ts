@@ -19,7 +19,7 @@ import {
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
-import { takeBackUndone } from "../src/approvals/reopen";
+import { reopenLostAnswer, takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalRoutes } from "../src/approvals/routes";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
@@ -33,10 +33,15 @@ import {
   tasks,
   users,
   workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { approvalConversationGrants } from "../src/db/schema/approval-conversation-grants";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import {
+  type SignedInWith,
+  withSignInFrame,
+} from "../src/tenant/sign-in-frame";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -207,6 +212,7 @@ async function harness(
     approvals: service.store,
     onDecided: (listener) => service.onDecided(listener),
     policy: (candidate) => service.policyOutcome(candidate),
+    reopenLost: (request) => reopenLostAnswer(database, request),
     board: projector,
     employee: createAcpEmployeeLoader(database, {
       list: async () => [{ deviceId: "laptop", name: "何总的 MacBook Pro" }],
@@ -356,6 +362,18 @@ async function until(
 const decide = async (actorId: string, id: string, decision: string) =>
   call(actorId, `${id}/decision`, { decision });
 
+/** The person on the web, signed in this way. */
+const decideWith = (
+  via: SignedInWith,
+  actorId: string,
+  id: string,
+  decision: string,
+) =>
+  withSignInFrame(
+    async () => ({ userId: actorId, via }),
+    () => decide(actorId, id, decision),
+  );
+
 describe("an external employee's permission requests", () => {
   test("same requestId reported twice opens one approval", async () => {
     const hirer = await person("hirer");
@@ -455,9 +473,70 @@ describe("an external employee's permission requests", () => {
       status: "needs_action",
       pendingApprovalId: row.id,
     });
-    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(200);
+    // Only the person themselves, by their original sign-in, takes it up again.
+    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(400);
+    expect(answers()).toHaveLength(0);
+    expect(
+      (await decideWith("own", hirer.id, row.id, "allow_once")).status,
+    ).toBe(200);
     await until(() => answers().length === 1, "the answer");
     expect(answers()[0]).toMatchObject({ requestId: "req-1", optionId: "yes" });
+  });
+
+  test("answered before the 熊宝 account was cut: a delivered answer stands, a lost one is asked again", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, answers, card, turnId } = await harness(hirer);
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    await runAsTenant(hirer.id, () =>
+      database.insert(acpTurns).values({
+        turnId,
+        agentId: row.action.botId,
+        threadId: row.action.threadId,
+        deviceId: "laptop",
+        status: "awaiting",
+        prompt: [],
+      }),
+    );
+    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(200);
+    expect(answers()).toHaveLength(1);
+    const now = async () => (await approvals())[0];
+    await until(
+      async () => Boolean((await now())?.consumedAt),
+      "the answer marked sent",
+    );
+
+    await runAsTenant(hirer.id, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        accountId: randomUUID(),
+        userId: hirer.id,
+        userName: "小王",
+        disabled: true,
+        checkedAt: new Date(),
+      }),
+    );
+    await runAsTenant(hirer.id, () =>
+      database.transaction((tx) => takeBackUndone(tx, hirer.id, projector)),
+    );
+    // On its way to the computer already: the cut leaves it.
+    expect(await now()).toMatchObject({ status: "approved" });
+    // The computer asks again, so it never got there: not sent a second time.
+    await request("req-1", "git push origin main");
+    expect(answers()).toHaveLength(1);
+    expect(await now()).toMatchObject({
+      status: "pending",
+      decision: null,
+      consumedAt: null,
+    });
+    expect(await card()).toEqual({
+      status: "needs_action",
+      pendingApprovalId: row.id,
+    });
+    expect(
+      (await decideWith("own", hirer.id, row.id, "allow_once")).status,
+    ).toBe(200);
+    await until(() => answers().length === 2, "the second answer");
   });
 
   test("a group member who is not the hirer cannot decide (not theirs: 404)", async () => {

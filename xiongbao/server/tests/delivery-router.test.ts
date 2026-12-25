@@ -8,6 +8,11 @@ import {
   type PushDevice,
 } from "../src/delivery/types";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
+import {
+  configureQueuedSignIn,
+  type QueuedItem,
+  stoppedInQueue,
+} from "../src/tenant/sign-in-frame";
 
 type RouterStore = Parameters<typeof createDeliveryRouter>[0]["store"];
 /**
@@ -518,6 +523,24 @@ describe("whose delivery it is (G01)", () => {
     await runAsTenant("platform", () => f.router.sweep("delivery.inbound"));
     await runAsTenant("platform", () => f.router.sweep("delivery.outbound"));
     expect(frames).toEqual(["turn:owner", "reply:owner", "send:owner"]);
+  });
+
+  test("a message queued before the 熊宝 account was cut runs as such, so its turn is refused", async () => {
+    const asked: QueuedItem[] = [];
+    configureQueuedSignIn({
+      stoppedAtCut: async (item) => asked.push(item) > 0,
+    });
+    try {
+      let stopped = false;
+      const f = fixture({}, async () => {
+        stopped = await stoppedInQueue("owner");
+      });
+      await runAsTenant("platform", () => f.router.sweep("delivery.inbound"));
+      expect(stopped).toBe(true);
+      expect(asked[0]).toEqual({ kind: "delivery.inbound", key: "in" });
+    } finally {
+      configureQueuedSignIn({});
+    }
   });
 
   test("work stamped as nobody's is ended without a turn, a write or a send", async () => {

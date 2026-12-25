@@ -68,9 +68,14 @@ import {
   currentSignIn,
   type SignedInWith,
   signInGone,
+  stoppedInQueue,
 } from "../tenant/sign-in-frame";
 import { runErrorCode } from "../wire-codes";
-import { accountCut } from "../xiongbao-account/sign-in";
+import {
+  accountCut,
+  ownAlsoEnds,
+  QUEUED_CUT_REASON,
+} from "../xiongbao-account/sign-in";
 import { isModelFree } from "./model-free";
 import {
   FLUSH_EVERY_EVENTS,
@@ -164,8 +169,8 @@ function asStoreOwner<T extends { threadId: string; ownerId?: string }>(
  */
 export class ThreadUnavailableError extends Error {
   override readonly name = "ThreadUnavailableError";
-  constructor() {
-    super("This conversation is not available.");
+  constructor(message = "This conversation is not available.") {
+    super(message);
   }
 }
 
@@ -839,6 +844,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const signInLost = cutOnArrival
       .then((cut) => cut === true && signInGone(tenant))
       .catch(() => true);
+    // Queued before a cut: it never starts another turn, whatever became of the link since.
+    const stopped = cutOnArrival
+      .then(() => stoppedInQueue(tenant))
+      .catch(() => false);
     // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
@@ -970,14 +979,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         if (await isAccessRevoked(this.database, tenant))
           throw new ThreadUnavailableError();
         const via = await signIn;
-        const endsWithAccount = via !== "own" && (await cutOnArrival) === false;
+        const endsWithAccount =
+          (via !== "own" || ownAlsoEnds()) && (await cutOnArrival) === false;
         if (
-          (endsWithAccount ||
+          (await stopped) ||
+          ((endsWithAccount ||
             via === "xiongbao" ||
             (personChat && (await signInLost))) &&
-          (await accountCut(this.database, tenant))
+            (await accountCut(this.database, tenant)))
         )
-          throw new ThreadUnavailableError();
+          throw new ThreadUnavailableError(QUEUED_CUT_REASON);
         return { followed, receiptAsked, endsWithAccount };
       })().then(
         ({ followed, receiptAsked, endsWithAccount }) => {

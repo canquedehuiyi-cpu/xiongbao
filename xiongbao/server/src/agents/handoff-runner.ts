@@ -21,8 +21,9 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
-import { withQueuedSignIn } from "../tenant/sign-in-frame";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
 import { ThreadBusyError } from "./handoff-delivery";
@@ -466,6 +467,12 @@ export function createHandoffRunner(options: {
             if (await isBotPaused(work.actorId, work.toBotId)) {
               ours.delete(item.key);
               await notDelivered(report, work, item, BOT_PAUSED_REASON);
+              return;
+            }
+            // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.
+            if (await stoppedInQueue(tenant)) {
+              ours.delete(item.key);
+              await notDelivered(report, work, item, QUEUED_CUT_REASON);
               return;
             }
 

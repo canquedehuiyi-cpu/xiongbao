@@ -12,7 +12,12 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
-import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
+import {
+  type AuditStore,
+  commitWithAudit,
+  createAuditStore,
+  recordAuditEvent,
+} from "../audit";
 import type { Database } from "../db/client";
 import {
   accounts,
@@ -109,23 +114,28 @@ export function createAccountService(deps: {
     });
   type Link = NonNullable<Awaited<ReturnType<typeof linkOf>>>;
 
-  async function audit(
+  const accountEvent = (
     eventType:
       | "platform.tenant_suspended"
       | "platform.tenant_restored"
       | "auth.sessions_revoked",
     userId: string,
+  ) => ({
+    eventType,
+    targetType: "person" as const,
+    targetId: userId,
+    initiator: { kind: "deployment" as const },
+    payload: { reason: "xiongbao_account" },
+  });
+
+  async function audit(
+    eventType: Parameters<typeof accountEvent>[0],
+    userId: string,
   ) {
     const store = deps.auditStore;
     if (!store) return;
     await runAsTenant(userId, () =>
-      recordAuditEvent(store, {
-        eventType,
-        targetType: "person",
-        targetId: userId,
-        initiator: { kind: "deployment" },
-        payload: { reason: "xiongbao_account" },
-      }),
+      recordAuditEvent(store, accountEvent(eventType, userId)),
     );
   }
 
@@ -194,18 +204,20 @@ export function createAccountService(deps: {
           .update(pushDevices)
           .set({ enabled: false })
           .where(eq(pushDevices.ownerUserId, userId));
-        if (!deps.takeBackUndone) return () => {};
         await actAs(transaction, userId);
-        const after = await deps.takeBackUndone(transaction, userId);
+        // 和断开一起记下：写在后面的话，写不成就连暂停和停下也不做了。
+        if (deps.auditStore)
+          await recordAuditEvent(
+            createAuditStore(transaction as unknown as Database),
+            accountEvent("auth.sessions_revoked", userId),
+          );
+        const after = await deps.takeBackUndone?.(transaction, userId);
         await actAs(transaction, "platform");
-        return after;
+        return after ?? (() => {});
       }),
     );
     // 只有这一次机会做的先做：后面哪一步出错，再来的通知只补暂停。
-    if (cut) {
-      cut();
-      await audit("auth.sessions_revoked", userId);
-    }
+    cut?.();
     try {
       await deps.pauseWork?.(userId);
     } finally {
@@ -436,8 +448,8 @@ export function createAccountService(deps: {
     closed,
 
     /**
-     * 断开之前打开的员工网页，凭自己的票据能看十二小时，不看登录。账号停用着、那时的登录又一个都不在了，就不再给看；
-     * 重新登录后再打开的照常。
+     * 断开之前打开的员工网页，凭自己的票据能看十二小时，不看登录。有熊宝账号这条路的人，那时的登录一个都不在了，就不再
+     * 给看，账号很快又恢复了也一样；重新登录后再打开的照常。
      */
     async signedOutSince(userId: string, openedAt: Date): Promise<boolean> {
       const [cut] = await asPlatform(() =>
@@ -447,7 +459,6 @@ export function createAccountService(deps: {
           .where(
             and(
               eq(xiongbaoAccountLinks.userId, userId),
-              eq(xiongbaoAccountLinks.disabled, true),
               notExists(
                 database
                   .select({ id: sessions.id })

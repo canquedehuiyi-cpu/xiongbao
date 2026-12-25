@@ -10,7 +10,11 @@ import {
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
 import { createApprovalQuestions } from "../src/approvals/questions";
-import { REOPENED_REASON, takeBackUndone } from "../src/approvals/reopen";
+import {
+  REOPENED_REASON,
+  reopenStoppedAnswer,
+  takeBackUndone,
+} from "../src/approvals/reopen";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import { type ApprovalDecision, approvalAction } from "../src/approvals/types";
@@ -66,7 +70,11 @@ import type { TaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { avatarAgentId } from "../src/tenant/provisioning";
-import { type SignedInWith, withWorkSignIn } from "../src/tenant/sign-in-frame";
+import {
+  type SignedInWith,
+  withSignInFrame,
+  withWorkSignIn,
+} from "../src/tenant/sign-in-frame";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
@@ -204,7 +212,7 @@ const board = {
 } as unknown as TaskProjector;
 /** 要真的跑手机任务的那几个测试用。 */
 let tasks: ReturnType<typeof createPhoneTaskRunner> | undefined;
-const service = createAccountService({
+const serviceDeps: Parameters<typeof createAccountService>[0] = {
   database,
   client,
   createUser: accountSessions.createUser,
@@ -220,7 +228,8 @@ const service = createAccountService({
   takeBackUndone: (transaction, userId) =>
     takeBackUndone(transaction, userId, board),
   now,
-});
+};
+const service = createAccountService(serviceDeps);
 const proof = createLinkProof(auth);
 const linking = createAccountLinking({
   database,
@@ -294,6 +303,17 @@ const stateOf = (response: Response) =>
   new URL(response.headers.get("location") ?? "").searchParams.get("state");
 
 const preferences = createUserPreferencesStore(database);
+
+/** 本人在网页上，用这种登录在操作。 */
+const present = <T>(
+  userId: string,
+  via: SignedInWith,
+  work: () => Promise<T>,
+): Promise<T> =>
+  withSignInFrame(
+    async () => ({ userId, via }),
+    () => runAsTenant(userId, work),
+  );
 
 /** 一个浏览器：自己的 cookie，自己的登录。 */
 function browser() {
@@ -481,14 +501,14 @@ const belongingsOf = (userId: string) =>
   }));
 
 let releaseRoleWriter: (() => Promise<void>) | undefined;
+const signInDeps: Parameters<typeof configureSignIn>[0] = {
+  database,
+  sessionOf: async (headers) =>
+    (await asPlatform(() => auth.api.getSession({ headers })))?.session ?? null,
+};
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);
-  configureSignIn({
-    database,
-    sessionOf: async (headers) =>
-      (await asPlatform(() => auth.api.getSession({ headers })))?.session ??
-      null,
-  });
+  configureSignIn(signInDeps);
 });
 beforeEach(() => {
   clock = 0;
@@ -1817,15 +1837,42 @@ test("断开时已经批准、还没执行的动作退回重批：原动作和�
   );
   expect(await card(waiting)).toBe("要改文件。");
   const again = (via: SignedInWith) =>
-    withWorkSignIn(user.id, via, () =>
-      runAsTenant(user.id, () =>
-        approvals.decide(user.id, once.id, "allow_once", "web"),
-      ),
+    present(user.id, via, () =>
+      approvals.decide(user.id, once.id, "allow_once", "web"),
     );
   // 断开那一下还没走完的熊宝登录批不了，要原来的登录。
   for (const via of ["xiongbao", "unknown"] as const)
     await expect(again(via)).rejects.toThrow("请退出后用原来的登录再来决定");
-  expect(await statusOf(user.id, once)).toBe("pending");
+  // 聊天软件里点的、他原来的登录安排的活替他点的，都不算本人复核。
+  for (const via of ["feishu", "wechat"] as const)
+    await expect(
+      runAsTenant(user.id, () =>
+        approvals.decide(user.id, once.id, "allow_once", via),
+      ),
+    ).rejects.toThrow("要本人复核");
+  await expect(
+    withWorkSignIn(user.id, "own", () =>
+      runAsTenant(user.id, () =>
+        approvals.decide(user.id, once.id, "allow_once", "web"),
+      ),
+    ),
+  ).rejects.toThrow("要本人复核");
+  // 账号恢复了也一样。拒绝不用复核。
+  aigc.accounts.set(id, { userName: "小王", disabled: false });
+  expect(await service.check(id)).toBe("active");
+  await expect(again("xiongbao")).rejects.toThrow("要本人复核");
+  await runAsTenant(user.id, () =>
+    approvals.decide(user.id, talk.id, "deny", "feishu"),
+  );
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+  // 断开前领走它的那一次跑完了，也不能替本人结掉。
+  await runAsTenant(user.id, () =>
+    approvals.saveResult(user.id, once.id, { content: "做完了" }),
+  );
+  expect(
+    await runAsTenant(user.id, () => approvals.get(user.id, once.id)),
+  ).toMatchObject({ status: "pending", result: null });
   await again("own");
   expect(await queued(user.id, once)).toEqual([{ attempts: 0 }]);
   expect(await service.check(id)).toBe("closed");
@@ -1958,7 +2005,7 @@ test("断开时已经回答、还没轮到处理的问题退回再答：原来�
   expect(open.map((each) => [each.id, each.why])).toEqual([
     [
       answered,
-      "你之前答过「发给财务的小李」，还没轮到处理，熊宝账号就停用或注销了。请再答一次，不会自己接着做。名单里有两位小李。",
+      "你之前答过「发给财务的小李」，还没处理完，熊宝账号就停用或注销了。请再答一次，不会自己接着做。名单里有两位小李。",
     ],
   ]);
   expect(parked).toEqual([answered]);
@@ -1975,12 +2022,37 @@ test("断开时已经回答、还没轮到处理的问题退回再答：原来�
         ),
     );
   expect(await queued()).toEqual([{ key: underWay }]);
-  await runAsTenant(user.id, () =>
-    questions.respond(user.id, answered, "发给行政的小李"),
+  // 聊天软件里答的不算本人复核。
+  await expect(
+    runAsTenant(user.id, () =>
+      questions.respond(user.id, answered, "发给行政的小李"),
+    ),
+  ).rejects.toThrow("要本人复核");
+  await present(user.id, "own", () =>
+    questions.respond(user.id, answered, "发给行政的小李", { via: "web" }),
   );
   expect((await queued()).map(({ key }) => key).sort()).toEqual(
     [answered, underWay].sort(),
   );
+
+  // 断开时正在处理的被停下了，再轮到它时也退回去；只有还拿着它的那个副本能退。
+  const giveBack = (claimedBy: string) =>
+    reopenStoppedAnswer(
+      database,
+      { key: underWay, tenantId: user.id, claimedBy },
+      board,
+    );
+  await giveBack("别台");
+  expect(await queued()).toHaveLength(2);
+  await giveBack("这台");
+  expect(await queued()).toEqual([{ key: answered }]);
+  expect(
+    (await runAsTenant(user.id, () => questions.list(user.id))).map((each) => [
+      each.id,
+      each.why?.includes("你之前答过「发给财务的小李」"),
+    ]),
+  ).toEqual([[underWay, true]]);
+  expect(parked).toEqual([answered, underWay]);
 });
 
 /** 手机任务走到哪一步时停用。 */
@@ -2218,8 +2290,146 @@ test("断开之前打开的员工网页认得出来：没断开、重新登录�
   await user.signIn(user.email);
   expect(await service.signedOutSince(user.id, before)).toBe(true);
   expect(await service.signedOutSince(user.id, new Date())).toBe(false);
+  // 账号很快又恢复了，断开之前打开的也不再给看。
+  aigc.accounts.set(id, { userName: "小王", disabled: false });
+  expect(await service.check(id)).toBe("active");
+  expect(await service.signedOutSince(user.id, before)).toBe(true);
+  expect(await service.signedOutSince(user.id, new Date())).toBe(false);
   const other = await oldUser();
   expect(await service.signedOutSince(other.id, before)).toBe(false);
+});
+
+test("升级前登的、没记来源的登录：绑定时记成原来的登录，绑好以后安排的照样算本人的；换绑时不补记", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  const sourcesOf = async () =>
+    (
+      await asPlatform(() =>
+        database
+          .select({ via: sessions.signedInWith })
+          .from(sessions)
+          .where(eq(sessions.userId, user.id)),
+      )
+    ).map(({ via }) => via);
+  const forget = () =>
+    asPlatform(() =>
+      database
+        .update(sessions)
+        .set({ signedInWith: null })
+        .where(eq(sessions.userId, user.id)),
+    );
+  await forget();
+  await user.confirm();
+  expect(await holderOf(id)).toBe(user.id);
+  expect(await sourcesOf()).toEqual(["own"]);
+
+  await closeAccount(id, user);
+  await forget();
+  const next = newAccount();
+  expect((await user.start()).status).toBe(200);
+  expect(await user.enter(ticketFor(next))).toBe(CONFIRM_PAGE);
+  expect((await user.confirm()).status).toBe(200);
+  expect(await sourcesOf()).toEqual([null]);
+});
+
+test("断开时记审计的地方出了错，任务照样暂停、手上的活照样停", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const byAccount = await routineOf(user.id, "xiongbao");
+  const broken = createAccountService({
+    ...serviceDeps,
+    auditStore: {
+      ...auditStore,
+      insert: async () => {
+        throw new Error("审计写不进去");
+      },
+    } as typeof auditStore,
+  });
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await broken.check(id)).toBe("closed");
+  expect(await enabledOf(user.id)).toEqual({ [byAccount]: false });
+  expect(cancelled).toEqual([user.id]);
+  // 这一条和断开一起记下了，也只记一次。
+  await service.check(id);
+  const ended = await runAsTenant(user.id, async () =>
+    database
+      .select({ id: auditEvents.id })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.targetId, user.id),
+          eq(auditEvents.eventType, "auth.sessions_revoked"),
+        ),
+      ),
+  );
+  expect(ended).toHaveLength(1);
+});
+
+test("断开正在提交时才要排的操作：等它提交，然后排不进去", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const target = { tenantId: user.id, deviceId: randomUUID() };
+  const queue = createDeviceQueue(database);
+  const [held, go] = [
+    Promise.withResolvers<void>(),
+    Promise.withResolvers<void>(),
+  ];
+  const cutting = runAsTenant(user.id, () =>
+    database.transaction(async (tx) => {
+      await tx
+        .update(xiongbaoAccountLinks)
+        .set({ disabled: true })
+        .where(eq(xiongbaoAccountLinks.userId, user.id));
+      held.resolve();
+      await go.promise;
+    }),
+  );
+  await held.promise;
+  let settled = false;
+  const late = queue
+    .enqueue(target, {
+      key: randomUUID(),
+      action: "exec",
+      payload: { command: "echo late" },
+      signedInWith: "xiongbao",
+    })
+    .then(
+      () => "queued",
+      (error: Error) => error.message,
+    )
+    .finally(() => {
+      settled = true;
+    });
+  await Bun.sleep(100);
+  expect(settled).toBe(false);
+  go.resolve();
+  await cutting;
+  expect(await late).toContain("熊宝账号已停用或注销，这一步没有执行");
+  expect(await queue.pending(target)).toBe(0);
+});
+
+test("只留熊宝账号一种登录时，断开后凭原来的登录要做的也作废", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const target = { tenantId: user.id, deviceId: randomUUID() };
+  const queue = createDeviceQueue(database);
+  await queue.enqueue(target, {
+    key: randomUUID(),
+    action: "exec",
+    payload: { command: "echo own" },
+    signedInWith: "own",
+  });
+  configureSignIn({ database, accountOnly: true });
+  try {
+    aigc.accounts.set(id, { userName: "小王", disabled: true });
+    expect(await service.check(id)).toBe("closed");
+  } finally {
+    configureSignIn(signInDeps);
+  }
+  expect(await queue.pending(target)).toBe(0);
 });
 
 /** 本人在 AIGC 注销，恢复期限也过了，AIGC 说了一声；之后用原来的登录回来。 */

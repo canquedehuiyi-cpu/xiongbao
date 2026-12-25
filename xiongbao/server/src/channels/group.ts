@@ -85,12 +85,14 @@ import {
   runAsClaimedTenant,
   runAsTenant,
 } from "../tenant/context";
+import { stoppedInQueue } from "../tenant/sign-in-frame";
 import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
 } from "../threads/compaction";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import type { ChannelActivityEvent } from "./events";
 import {
   GROUP_PERSON_SPEAKER,
@@ -1996,6 +1998,11 @@ export function createGroupConversations(deps: {
       );
       return;
     }
+    // Before a card is touched: a round written on a followed card would count as the work going on.
+    if (await stoppedInQueue(turn.ownerUserId)) {
+      await deps.store.finish(id, QUEUED_CUT_REASON, "failed");
+      return;
+    }
     const names = new Map(
       bots.map((candidate) => [candidate.id, candidate.name]),
     );
@@ -2386,9 +2393,10 @@ export function createGroupConversations(deps: {
           await closeCard(cardTurn, agentId, runId, false, round());
       } else {
         // An error with no message must still be a text: the share check lets an empty one through.
-        const message =
-          (error instanceof Error ? error.message : String(error)) ||
-          "这一轮没能完成。";
+        const message = (await stoppedInQueue(turn.ownerUserId))
+          ? QUEUED_CUT_REASON
+          : (error instanceof Error ? error.message : String(error)) ||
+            "这一轮没能完成。";
         const failedDetails = {
           ...withMarks(ownMarks()),
           ...withPlan(ownPlan()),
@@ -2975,11 +2983,11 @@ export function createGroupConversations(deps: {
     /**
      * The approval a group turn waited on is closed without carrying the turn on (its person's access
      * was revoked): the row ends as not done, with `reason`, which every member reads. A reply that was
-     * held for its owner's permission is not shown.
+     * held for its owner's permission is not shown. Answers whether a group's row waited on it.
      */
-    async endWaiting(approvalId: string, reason: string): Promise<void> {
+    async endWaiting(approvalId: string, reason: string): Promise<boolean> {
       const row = await deps.store.waitingFor(approvalId);
-      if (!row?.agentId) return;
+      if (!row?.agentId) return false;
       const { details } = row;
       await deps.store.finish(row.id, reason, "failed", {
         ...withMarks(marksOf(details)),
@@ -2997,6 +3005,7 @@ export function createGroupConversations(deps: {
         true,
       );
       await announceTranscript(row.channelId).catch(() => undefined);
+      return true;
     },
     announceHandoff,
     /**

@@ -47,6 +47,7 @@ import {
 import { asPersonChat } from "../src/threads/unattended-card";
 import {
   configureSignIn,
+  QUEUED_CUT_REASON,
   stopQueuedTurns,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -368,7 +369,7 @@ async function linked(label: string) {
         });
     });
   await set(false);
-  return { id, cut: () => set(true) };
+  return { id, cut: () => set(true), restore: () => set(false) };
 }
 
 test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱来的照跑，熊宝的和说不清的都不跑；断开以后从聊天软件来的照常", async () => {
@@ -420,7 +421,7 @@ test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱�
   await late.end();
 }, 20_000);
 
-test("断开前就排着队的：断开以后轮到了不跑，重试也不跑；一项里还没轮到的员工也不跑；断开以后才排进来的照常", async () => {
+test("断开前就排着队的：断开以后轮到了不跑，账号恢复了也不跑；一项里还没轮到的员工也不跑；断开以后才排进来的照常", async () => {
   const who = await linked("linked-queued");
   const runner = new PostgresAgentRunner(database);
   configureSignIn({ database });
@@ -458,13 +459,17 @@ test("断开前就排着队的：断开以后轮到了不跑，重试也不跑�
       expect(second.refused).toBeInstanceOf(ThreadUnavailableError);
       expect(second.seen).toEqual([]);
     });
-    for (let tries = 0; tries < 2; tries += 1)
+    // 账号恢复以后再轮到，也不接着做。
+    for (const restored of [false, true]) {
+      if (restored) await who.restore();
       await runAsClaimedTenant(waiting, who.id, async () => {
         const { turn } = turnOf(waiting);
         await until(async () => turn.refused !== undefined);
         expect(turn.refused).toBeInstanceOf(ThreadUnavailableError);
+        expect((turn.refused as Error).message).toBe(QUEUED_CUT_REASON);
         expect(turn.seen).toEqual([]);
       });
+    }
     await runAsClaimedTenant(await offer(), who.id, async () => {
       const { turn } = turnOf(waiting);
       await until(async () => turn.seen.length > 0);
@@ -529,6 +534,25 @@ test("断开的那一下没停到的熊宝那一轮，自己也会发现；凭�
   await until(async () => bear.ended && unknown.ended, FLUSH_EVERY_MS * 2);
   expect(mail.ended).toBe(false);
   await mail.end();
+}, 20_000);
+
+test("只留熊宝账号一种登录时，断开后凭原来的登录在跑的也停", async () => {
+  const who = await linked("linked-only");
+  const runner = new PostgresAgentRunner(database);
+  configureSignIn({ database, accountOnly: true });
+  try {
+    const mail = withWorkSignIn(who.id, "own", () => {
+      const threadId = `thread-only-${who.id}`;
+      const turn = start(runner, who.id, threadId);
+      turn.push(textTurn(threadId, turn.runId, 2));
+      return turn;
+    });
+    await until(async () => mail.seen.length > 0);
+    await who.cut();
+    await until(async () => mail.ended, FLUSH_EVERY_MS * 2);
+  } finally {
+    configureSignIn({});
+  }
 }, 20_000);
 
 describe("a turn is written while it runs", () => {

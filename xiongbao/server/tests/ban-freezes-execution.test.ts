@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import { takeBackUndone } from "../src/approvals/reopen";
 import {
   APPROVAL_ACCESS_REVOKED,
   createApprovalResumeTick,
@@ -14,6 +15,7 @@ import {
   approvalAction,
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
+import type { AuditInitiator } from "../src/audit";
 import { automationFiringInitiator } from "../src/automations/waker-executor";
 import { createDatabase } from "../src/db/client";
 import {
@@ -27,11 +29,16 @@ import {
   routines,
   users,
   workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createDeviceStore } from "../src/devices/store";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import type { WorkQueue } from "../src/work/queue";
+import {
+  configureSignIn,
+  QUEUED_CUT_REASON,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -168,6 +175,9 @@ const carriedOut: string[] = [];
 const continued: string[] = [];
 /** What a group's row, a crew's step and an automation's firing were told when they were closed. */
 const closed: unknown[][] = [];
+/** What the loop said in a Bot's own conversation, and whether a group's row waits. */
+const saidIn: { threadId: string; text: string }[] = [];
+let waitsInGroup = false;
 
 const FIRING = randomUUID();
 
@@ -237,7 +247,9 @@ async function runsWaitingOn(approvalId: string) {
     });
 }
 
-async function askFirst(): Promise<string> {
+async function askFirst(
+  initiator: AuditInitiator = automationFiringInitiator(FIRING),
+): Promise<string> {
   const call = randomUUID();
   const request = await runAsTenant(tenant, () =>
     createApprovalStore(database).open(
@@ -258,7 +270,7 @@ async function askFirst(): Promise<string> {
           state: {},
           context: [],
           forwardedProps: {},
-          initiator: automationFiringInitiator(FIRING),
+          initiator,
         },
       }),
     ),
@@ -270,6 +282,8 @@ const approve = (id: string) =>
   runAsTenant(tenant, () =>
     approvals.decide(tenant, id, "allow_once", "wechat"),
   );
+const deny = (id: string) =>
+  runAsTenant(tenant, () => approvals.decide(tenant, id, "deny", "wechat"));
 const approvalOf = (id: string) =>
   runAsTenant(tenant, () => approvals.store.get(tenant, id));
 
@@ -315,8 +329,11 @@ async function resumeLoopTakes(id: string): Promise<string[]> {
       },
       endWaiting: async (...told: unknown[]) => {
         closed.push(["group", ...told]);
+        return waitsInGroup;
       },
     },
+    say: async ({ threadId, text }: { threadId: string; text: string }) =>
+      saidIn.push({ threadId, text }),
     pipeline: {
       actionHoldingApproval: async () => null,
       runHoldingApproval: async () => ({ runId: "crew-run", tenantId: tenant }),
@@ -430,4 +447,95 @@ test("a banned person's answer in a chat app decides nothing, and the request st
   await liftBan();
   await approve(id);
   expect((await approvalOf(id)).status).toBe("approved");
+});
+
+/** The person's 熊宝 account, linked to their original one, is cut; or it is restored. */
+const setCut = (disabled: boolean) =>
+  runAsTenant(tenant, () =>
+    database.transaction(async (tx) => {
+      await tx
+        .insert(xiongbaoAccountLinks)
+        .values({
+          userId: tenant,
+          accountId: tenant,
+          userName: "小王",
+          disabled,
+        })
+        .onConflictDoUpdate({
+          target: xiongbaoAccountLinks.userId,
+          set: { disabled },
+        });
+      if (disabled) (await takeBackUndone(tx, tenant))();
+    }),
+  );
+
+test("denied, then the 熊宝 account is cut before the loop gets to it: no turn starts, what waited is closed, the conversation is told", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    for (const inGroup of [false, true]) {
+      await setCut(false);
+      const id = await askFirst();
+      const runs = await runsWaitingOn(id);
+      await deny(id);
+      await setCut(true);
+      // Restored before its turn comes: still not gone on with.
+      if (inGroup) await setCut(false);
+      closed.length = 0;
+      saidIn.length = 0;
+      waitsInGroup = inGroup;
+
+      expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+      expect(continued).not.toContain(id);
+      const ended = {
+        status: "skipped",
+        error: QUEUED_CUT_REASON,
+        waiting: null,
+      };
+      expect(await runs()).toMatchObject({ routine: ended, goal: ended });
+      expect(closed.map(([who]) => who)).toEqual(["group", "crew", "firing"]);
+      expect(closed[0]).toEqual(["group", id, QUEUED_CUT_REASON]);
+      // A group reads it on its own row; anywhere else it is said once.
+      expect(saidIn.map(({ text }) => text)).toEqual(
+        inGroup ? [] : [QUEUED_CUT_REASON],
+      );
+      expect((await approvalOf(id)).decision).toBe("deny");
+    }
+  } finally {
+    waitsInGroup = false;
+    configureSignIn({});
+  }
+});
+
+test("what a routine arranged with the original sign-in asked goes on after the cut", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    for (const signedInWith of ["own", "xiongbao"] as const) {
+      await setCut(false);
+      const routineId = randomUUID();
+      await runAsTenant(tenant, () =>
+        database.insert(routines).values({
+          id: routineId,
+          ownerUserId: tenant,
+          agentId: `bot-${suite}`,
+          channelId: routineId,
+          instruction: "Book the room",
+          cron: "0 9 * * *",
+          nextRunAt: new Date(Date.now() + 86_400_000),
+          signedInWith,
+        }),
+      );
+      const id = await askFirst({ kind: "routine", id: routineId });
+      await deny(id);
+      await setCut(true);
+      await resumeLoopTakes(id);
+      expect(continued.includes(id)).toBe(signedInWith === "own");
+    }
+  } finally {
+    configureSignIn({});
+  }
 });

@@ -18,6 +18,7 @@ import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
+import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import { clearPersonChat } from "../../threads/unattended-card";
@@ -191,6 +192,7 @@ export function createAcpGroupTurn(options: {
       prompt: {
         content: [{ type: "text", text }],
         ...(input.runId ? { runRef: input.runId } : {}),
+        signedInWith: await currentSignIn(tenantId),
       },
     });
     /*
@@ -667,6 +669,7 @@ class AcpRun {
           content: this.prompt,
           runRef: input.runId,
           ...(config.unattended?.trial ? { trial: true } : {}),
+          signedInWith: await currentSignIn(config.tenantId),
         },
       };
       /*
@@ -1446,10 +1449,23 @@ export function createAcpTurnStarter(options: {
         claimed: row,
         adopted,
       }));
+  /** Whatever wakes the queue, the turn is the sign-in's that asked for it, and a cut since stops it. */
+  const inItsSignIn = <T>(row: AcpTurnRow, work: () => Promise<T>) =>
+    withWorkSignIn(
+      row.tenantId,
+      acpPromptOf(row).signedInWith ?? "unknown",
+      () => runAsTenant(row.tenantId, work),
+      async () => {
+        const stored = await turns.get(row.tenantId, row.turnId);
+        return stored !== null && acpPromptOf(stored).accountCut === true;
+      },
+    );
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
-    runAsTenant(row.tenantId, async () => {
-      const { runRef } = acpPromptOf(row);
+    inItsSignIn(row, async () => {
+      const { runRef, accountCut } = acpPromptOf(row);
+      // Cut while the computer had it and no run followed it: not gone on with.
+      if (adopted && accountCut) return false;
       const employee = await options.employeeFor(row);
       const [thread] = await database
         .select({ agentId: threads.agentId, tenantId: threads.tenantId })

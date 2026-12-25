@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -452,6 +452,12 @@ async function claim(
       .onConflictDoNothing()
       .returning({ userId: xiongbaoAccountLinks.userId });
     if (!linked) continue;
+    // 绑定以前他没有熊宝这条路，没记来源的登录（升级前登的）就只能是原来的；绑上以后就分不清了，趁现在记下。
+    if (!replaced)
+      await transaction
+        .update(sessions)
+        .set({ signedInWith: "own" })
+        .where(and(eq(sessions.userId, userId), isNull(sessions.signedInWith)));
     await actAs(transaction, userId);
     await recordAuditEvent(audit, {
       eventType: "identity.linked",

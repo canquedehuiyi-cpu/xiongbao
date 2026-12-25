@@ -60,6 +60,11 @@ import {
   withRunSideEvents,
 } from "../src/threads/run-side-events";
 import { createWorkQueue } from "../src/work/queue";
+import {
+  configureSignIn,
+  QUEUED_CUT_REASON,
+  stopQueuedTurns,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
 
@@ -3296,6 +3301,49 @@ describe("group conversations in PostgreSQL", () => {
     });
   });
 
+  test("the 熊宝 account is cut while a queued turn's first Bot answers: its row says so, the Bots after it never start", async () => {
+    const owner = await person();
+    configureSignIn({ database });
+    try {
+      await as(owner, async () => {
+        const ada = await bot(owner, "Ada");
+        const grace = await bot(owner, "Grace");
+        const channel = await channelStore.create(owner, [ada, grace]);
+        createdChannels.push(channel.id);
+        const { conversations, calls } = service({
+          replies: {
+            [ada]: async () => {
+              await database.transaction((tx) => stopQueuedTurns(tx, owner.id));
+              throw new Error("This conversation is not available.");
+            },
+            [grace]: () => "I will take it from here.",
+          },
+        });
+        await conversations.send(owner.id, channel.id, {
+          id: `${prefix}-cut-midway`,
+          text: "Build it",
+        });
+        while (await conversations.sweep().catch(() => false)) {}
+
+        expect(calls.map(({ agentId }) => agentId)).toEqual([ada]);
+        const { messages } = await conversations.list(owner.id, channel.id);
+        expect(
+          messages
+            .filter((message) => message.agentId)
+            .map(({ agentId, status, text }) => ({ agentId, status, text })),
+        ).toEqual(
+          [ada, grace].map((agentId) => ({
+            agentId,
+            status: "failed" as const,
+            text: QUEUED_CUT_REASON,
+          })),
+        );
+      });
+    } finally {
+      configureSignIn({});
+    }
+  });
+
   test("a queued turn whose payload names somebody other than its stamp is ended, never run", async () => {
     const owner = await person();
     const teammate = await person();
@@ -4072,10 +4120,14 @@ describe("a group turn carried on after an approval, with nothing said", () => {
         await as(owner, () => conversations.list(owner.id, channel.id))
       ).messages.at(-1);
 
-    await as(stranger, () => conversations.endWaiting(approvalId, "停了"));
+    expect(
+      await as(stranger, () => conversations.endWaiting(approvalId, "停了")),
+    ).toBe(false);
     expect((await last())?.status).toBe("waiting");
 
-    await as(owner, () => conversations.endWaiting(approvalId, "停了"));
+    expect(
+      await as(owner, () => conversations.endWaiting(approvalId, "停了")),
+    ).toBe(true);
     expect(await last()).toMatchObject({
       agentId: grace,
       status: "failed",

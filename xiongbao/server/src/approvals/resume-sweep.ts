@@ -26,8 +26,11 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { stoppedInQueue } from "../tenant/sign-in-frame";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
   ApprovalRecoveryBlockedError,
@@ -123,6 +126,14 @@ export function createApprovalResumeTick(deps: {
   responsibilityStore: ResponsibilityStore;
   groupConversations: Pick<GroupConversations, "continueWaiting"> &
     Partial<Pick<GroupConversations, "endWaiting">>;
+  /** Says one line in a Bot's own conversation, for a decision that is not gone on with. */
+  say?: (input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) => Promise<unknown>;
   approvalContinuationRunner: TurnRunner;
   channelStore: ChannelStore;
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
@@ -598,11 +609,13 @@ export function createApprovalResumeTick(deps: {
              */
             const endWaiters = async (
               initiator: AuditInitiator | undefined,
-            ): Promise<void> => {
+              reason: string,
+              groupReason = reason,
+            ): Promise<{ inGroup: boolean }> => {
               const { approvalId } = input;
               const ended = {
                 status: "skipped" as const,
-                error: WAITING_ACCESS_REVOKED,
+                error: reason,
                 waiting: null,
                 finishedAt: new Date(),
               };
@@ -624,17 +637,15 @@ export function createApprovalResumeTick(deps: {
                     sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                   ),
                 );
-              await groupConversations.endWaiting?.(
+              const inGroup = await groupConversations.endWaiting?.(
                 approvalId,
-                GROUP_WAITING_ENDED,
+                groupReason,
               );
-              await answerCrew(approvalId, { error: WAITING_ACCESS_REVOKED });
+              await answerCrew(approvalId, { error: reason });
               const firing = firingOfInitiator(initiator);
               if (firing)
-                await deps.automations?.settleWaitingFiring(
-                  firing,
-                  WAITING_ACCESS_REVOKED,
-                );
+                await deps.automations?.settleWaitingFiring(firing, reason);
+              return { inGroup: inGroup === true };
             };
             const resumeDependencies: ApprovalResumeDependencies = {
               // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
@@ -642,8 +653,43 @@ export function createApprovalResumeTick(deps: {
               // than retried.
               refusal: async (action) => {
                 if (await isAccessRevoked(database, action.actorId)) {
-                  await endWaiters(action.continuation?.initiator);
+                  await endWaiters(
+                    action.continuation?.initiator,
+                    WAITING_ACCESS_REVOKED,
+                    GROUP_WAITING_ENDED,
+                  );
                   return APPROVAL_ACCESS_REVOKED;
+                }
+                /*
+                 * Decided before the person's 熊宝 account was cut and not gone on with since: denied, done
+                 * by them, or carried out and not yet told. No turn may start to say so, so whatever
+                 * waited on it is closed here and its conversation is told.
+                 */
+                if (await stoppedInQueue(action.actorId)) {
+                  const { inGroup } = await endWaiters(
+                    action.continuation?.initiator,
+                    QUEUED_CUT_REASON,
+                  );
+                  // A line that cannot be said does not keep the decision open.
+                  if (!inGroup)
+                    await deps
+                      .say?.({
+                        tenantId: action.actorId,
+                        agentId: action.botId,
+                        threadId: action.threadId,
+                        id: `approval-cut-${input.approvalId}`,
+                        text: QUEUED_CUT_REASON,
+                      })
+                      .catch((error: unknown) =>
+                        console.error(
+                          JSON.stringify({
+                            type: "approval-cut-untold",
+                            approvalId: input.approvalId,
+                            error: messageOf(error),
+                          }),
+                        ),
+                      );
+                  return QUEUED_CUT_REASON;
                 }
                 return headlessTurnRefusal({
                   ownerUserId: action.actorId,
@@ -750,6 +796,7 @@ export function createApprovalResumeTick(deps: {
             throw error;
           }
         },
+        (tenantId) => arrangedWithOwn(database, tenantId, item.key),
       );
       if (!claimed.ran) {
         await approvalQueue.finish({

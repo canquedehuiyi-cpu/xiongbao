@@ -24,6 +24,7 @@ import type { ResponsibilityStore } from "../src/responsibilities/types";
 import { runAsTenant, tenantFrame } from "../src/tenant/context";
 import { holdWhileWorking, leaveHeld } from "../src/work/loop";
 import { createWorkQueue } from "../src/work/queue";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /** What a decision and an answer wait behind before they are carried on (`approvals/lines.ts`). */
@@ -171,6 +172,7 @@ test("a decision and an answer in one conversation are carried on one after the 
  */
 describe("work that names no line is named and put back the first time it is claimed", () => {
   const ran: { by: string; what: string }[] = [];
+  const reopened: string[] = [];
   let inOneConversation = 0;
   let most = 0;
   const work = async (by: string, what: string) => {
@@ -228,6 +230,13 @@ describe("work that names no line is named and put back the first time it is cla
           throw new Error("no responsibility asked these");
         },
         sourceForCoordinationRun: async () => null,
+        reopen: async ({ key, tenantId }) => {
+          expect(tenantFrame()).toBe(tenantId);
+          reopened.push(key);
+          await asPlatform(() =>
+            database.delete(workItems).where(eq(workItems.key, key)),
+          );
+        },
       }),
     };
   };
@@ -376,6 +385,31 @@ describe("work that names no line is named and put back the first time it is cla
         ],
       );
       expect((await row(answer.key))?.finishedAt).not.toBeNull();
+    }
+  });
+
+  test("an answer its person's 熊宝 account was cut on is given back to them, not carried on", async () => {
+    const id = await person("cut");
+    configureSignIn({ database });
+    try {
+      const cut = await item("person.response", id, {
+        ...answerTo(id, `cut-${id}`),
+        threadId: `cut-${id}`,
+        accountCut: true,
+      });
+      const since = await item("person.response", id, {
+        ...answerTo(id, `since-${id}`),
+        threadId: `since-${id}`,
+      });
+      for (let pass = 0; pass < 3; pass++) {
+        await due();
+        await passes(one);
+      }
+      expect(reopened).toEqual([cut]);
+      expect(ran).toEqual([{ by: id, what: `since-${id}` }]);
+      expect((await row(since))?.finishedAt).not.toBeNull();
+    } finally {
+      configureSignIn({});
     }
   });
 

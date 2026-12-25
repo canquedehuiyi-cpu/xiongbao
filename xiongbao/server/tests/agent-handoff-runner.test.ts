@@ -19,6 +19,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../src/tenant/context";
+import { configureQueuedSignIn } from "../src/tenant/sign-in-frame";
 import type { WorkItem, WorkQueue } from "../src/work/queue";
 
 /**
@@ -482,6 +483,24 @@ describe("a hop that failed for good", () => {
     expect(offered[0]?.task).toContain("Use Bots is turned off");
     // A refusal can be about the asking Bot's own person: it is not blamed on the other Bot (F03 复核).
     expect(offered[0]?.task).not.toContain("not with you");
+  });
+
+  test("a hop queued before the 熊宝 account was cut is ended with the reason, not delivered or retried", async () => {
+    configureQueuedSignIn({ stoppedAtCut: async () => true });
+    try {
+      const { runner: sweeper, delivered, calls, written } = runner();
+      await sweeper.sweep();
+      expect(delivered).toEqual([]);
+      expect(calls.filter((call) => call.verb === "release")).toEqual([]);
+      expect(calls).toContainEqual({
+        verb: "finish",
+        key: "run-1:abc",
+        owner: "replica-a",
+      });
+      expect(JSON.stringify(written)).toContain("熊宝账号停用或注销了");
+    } finally {
+      configureQueuedSignIn({});
+    }
   });
 
   test("F03 审查后修复：被转交的员工没有模型可调，第一次就结束并告诉对方，不再隔一分钟重试", async () => {

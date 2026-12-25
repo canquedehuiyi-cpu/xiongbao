@@ -14,6 +14,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { withQueuedSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
 import {
@@ -1389,7 +1390,9 @@ export function createDeliveryRouter(deps: {
         schedule();
         try {
           await runAsTenant(tenant, () =>
-            deliver(item, tenant, controller.signal, owns),
+            withQueuedSignIn(item, tenant, () =>
+              deliver(item, tenant, controller.signal, owns),
+            ),
           );
           if (!lost)
             await deps.queue.finish({ kind, key: item.key, owner: deps.owner });
