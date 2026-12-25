@@ -427,6 +427,42 @@ async function openPage(open: Browser): Promise<WebSocket> {
   );
   return socket;
 }
+/** 问员工一句，跟着看它写回答；答这个页面收到了什么、断了没有。 */
+async function ask(open: Browser, threadId: string, content: string) {
+  const agents = (await open("/api/runtime/info")).json?.agents ?? {};
+  const response = await fetch(
+    `${SITE}/api/runtime/agent/${encodeURIComponent(Object.keys(agents)[0] ?? "")}/run`,
+    {
+      method: "POST",
+      headers: {
+        cookie: open.cookie(),
+        origin: SITE,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        threadId,
+        runId: randomUUID(),
+        state: {},
+        messages: [{ id: randomUUID(), role: "user", content }],
+        tools: [],
+        context: [],
+        forwardedProps: {},
+      }),
+    },
+  );
+  const page = { status: response.status, text: "", ended: false };
+  void (async () => {
+    const decoder = new TextDecoder();
+    try {
+      for await (const chunk of response.body as ReadableStream<Uint8Array>)
+        page.text += decoder.decode(chunk, { stream: true });
+    } catch {
+      // 连接断了，跟写完一样算停下。
+    }
+    page.ended = true;
+  })();
+  return page;
+}
 const who = async (open: Browser): Promise<string | undefined> =>
   (await open("/api/auth/get-session")).json?.user?.id;
 const place = ({ to }: Answer) => {
@@ -859,6 +895,16 @@ async function rehearse() {
     ],
     [li.id, li.id, WebSocket.OPEN, WebSocket.OPEN],
   );
+  hold();
+  const chat = randomUUID();
+  const writing = await ask(li.open, chat, "慢慢写一段话");
+  await until(
+    "员工开始写回答",
+    30,
+    async () => writing.text,
+    (text) => text.includes("RUN_STARTED"),
+  );
+  same("回答还没写完，页面在等", [writing.status, writing.ended], [200, false]);
   late.disabled = true;
   same(
     "通知的密钥不对，不理；对了就去回查",
@@ -883,11 +929,27 @@ async function rehearse() {
     (states) => states.every((state) => state === WebSocket.CLOSED),
   );
   say("ok - 早就开着的页面，连接也断开");
+  await until("正在等回答的页面也停下", 20, async () => writing.ended, Boolean);
+  release();
   same("原来的邮箱登录照常", await byEmail(li), li.id);
   same(
     "断开前的登录没有跟着活过来",
     await Promise.all(olds.map(who)).then((ids) => ids.some(Boolean)),
     false,
+  );
+  const kept = await until(
+    "回答照样写完、存下",
+    60,
+    async () =>
+      JSON.stringify(
+        (await li.open(`/api/runtime/threads/${chat}/messages`)).json,
+      ),
+    (messages) => messages.includes("演练文档"),
+  );
+  same(
+    "断开时正在写的回答：旧页面没收到，重新登录后看得到",
+    [writing.text.includes("演练文档"), kept.includes("演练文档")],
+    [false, true],
   );
   const renewed = newAccount("li 新");
   same("只是停用，不能改绑", await bringBack(li, renewed), [

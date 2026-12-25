@@ -18,7 +18,7 @@ export type AuthService = {
   api: {
     getSession: (input: {
       headers: Headers;
-      query?: { disableCookieCache: boolean };
+      query?: { disableCookieCache: boolean; disableRefresh?: boolean };
     }) => Promise<{
       user: {
         id: string;

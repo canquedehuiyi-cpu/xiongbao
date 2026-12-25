@@ -8,6 +8,10 @@ import { createActorAgentResolver } from "../src/agents/agent-resolver";
 import { createRuntimeAgentLoader } from "../src/agents/runtime-agents";
 import { createApp } from "../src/app";
 import { createAuditStore } from "../src/audit";
+import {
+  type ChannelEventHub,
+  createChannelEventHub,
+} from "../src/channels/events";
 import { createStallGuard } from "../src/channels/stall-guard";
 import { loadConfig } from "../src/config";
 import { type IdentifyActor, mountCopilotRuntime } from "../src/copilot";
@@ -58,11 +62,52 @@ const bots = {
   team: `rtf-team-${suite}`,
   // The deployment's catalogue: everybody, signed in or not.
   catalogue: `rtf-catalogue-${suite}`,
+  // Alice's own, whose answer stops half way until the test lets it go on.
+  aliceSlow: `rtf-alice-slow-${suite}`,
 };
 const ANONYMOUS = { id: "", role: "user" } as const;
 const PERSON_HEADER = "x-rtf-person";
 
 const remote = new AGUIMock();
+let finishSlowAnswer = () => {};
+const slowRemote = Bun.serve({
+  port: 0,
+  async fetch(request) {
+    const { threadId, runId } = (await request.json()) as Record<
+      string,
+      string
+    >;
+    const event = (body: Record<string, unknown>) =>
+      `data: ${JSON.stringify(body)}\n\n`;
+    const said = (delta: string) =>
+      event({ type: "TEXT_MESSAGE_CONTENT", messageId: "slow", delta });
+    return new Response(
+      new ReadableStream({
+        async start(controller) {
+          const write = (text: string) =>
+            controller.enqueue(new TextEncoder().encode(text));
+          write(event({ type: "RUN_STARTED", threadId, runId }));
+          write(
+            event({
+              type: "TEXT_MESSAGE_START",
+              messageId: "slow",
+              role: "assistant",
+            }),
+          );
+          write(said("first half, "));
+          await new Promise<void>((resolve) => {
+            finishSlowAnswer = resolve;
+          });
+          write(said("second half"));
+          write(event({ type: "TEXT_MESSAGE_END", messageId: "slow" }));
+          write(event({ type: "RUN_FINISHED", threadId, runId }));
+          controller.close();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  },
+});
 let remoteUrl = "";
 let app: ReturnType<typeof createApp>;
 /** The runner the boot-time app is mounted over; the restart below replaces it with a fresh one. */
@@ -83,6 +128,7 @@ async function seedBot(input: {
   owner: string | null;
   visibility: "public" | "private";
   type: "built_in" | "remote_ag_ui";
+  endpoint?: string;
 }) {
   const write = async () => {
     await database.insert(agents).values({
@@ -93,7 +139,7 @@ async function seedBot(input: {
       configuration:
         input.type === "built_in"
           ? { systemPrompt: "You help." }
-          : { endpoint: remoteUrl },
+          : { endpoint: input.endpoint ?? remoteUrl },
     });
     await database.insert(agentProfiles).values({
       agentId: input.id,
@@ -132,6 +178,14 @@ beforeAll(async () => {
     type: "remote_ag_ui",
   });
   await seedBot({
+    id: bots.aliceSlow,
+    tenant: alice,
+    owner: alice,
+    visibility: "private",
+    type: "remote_ag_ui",
+    endpoint: slowRemote.url.href,
+  });
+  await seedBot({
     id: bots.aliceBuiltIn,
     tenant: alice,
     owner: alice,
@@ -167,7 +221,10 @@ beforeAll(async () => {
  * `createApp` with the runtime mounted over `runner`, as `index.ts` mounts it. Called once per process
  * lifetime the file models: at boot, and again over a fresh runner to model a restart (G01-E P18).
  */
-function mountApp(runner: PostgresAgentRunner): ReturnType<typeof createApp> {
+function mountApp(
+  runner: PostgresAgentRunner,
+  signOuts?: ChannelEventHub,
+): ReturnType<typeof createApp> {
   const config = loadConfig(testEnvironment());
   const auditStore = createAuditStore(database);
   const credentialStore = createCredentialStore(database);
@@ -204,7 +261,7 @@ function mountApp(runner: PostgresAgentRunner): ReturnType<typeof createApp> {
       return { id: actor.id, name: actor.id };
     },
     identifyActor,
-    { localRunner: runner },
+    { localRunner: runner, ...(signOuts ? { signOuts } : {}) },
   );
   const args: Parameters<typeof createApp> = [
     config,
@@ -228,6 +285,7 @@ afterAll(async () => {
     await database.delete(users).where(inArray(users.id, [alice, bob]));
   });
   await remote.stop();
+  await slowRemote.stop(true);
   await database.$client.close();
 });
 
@@ -450,6 +508,73 @@ describe("the runtime answers in the frame of the person asking (G01-E P16f)", (
       ).status,
     ).toBe(404);
   });
+});
+
+test("登录被收回时正在写的回答：两个开着的页面都停在那里，这一轮照样跑完、存下", async () => {
+  const hub = createChannelEventHub();
+  const slowApp = mountApp(bootRunner, hub);
+  const threadId = `rtf-slow-${suite}`;
+  threadIds.push(threadId);
+  const open = async (route: "run" | "connect") => {
+    const response = await slowApp.request(
+      `http://xiongbao.local/api/runtime/agent/${bots.aliceSlow}/${route}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", ...as(alice) },
+        body: JSON.stringify(runInput(threadId)),
+      },
+    );
+    expect(response.status).toBe(200);
+    const page = { text: "", ended: false, all: Promise.resolve() };
+    page.all = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of response.body as ReadableStream<Uint8Array>)
+        page.text += decoder.decode(chunk, { stream: true });
+      page.ended = true;
+    })();
+    return page;
+  };
+  const wrote = (page: { text: string }) =>
+    eventually(async () => (page.text.includes("first half") ? [page] : []));
+  const asker = await open("run");
+  await wrote(asker);
+  // 另一个页面打开同一个对话，跟着看这一轮。
+  const watcher = await open("connect");
+  await wrote(watcher);
+  const pages = [asker, watcher];
+  expect(pages.map(({ ended }) => ended)).toEqual([false, false]);
+
+  const signedOut = (userId: string) =>
+    hub.deliver({
+      channelId: "",
+      memberIds: [userId],
+      lastMessage: null,
+      lastMessageAt: null,
+      lastMessageAgentId: null,
+      signedOut: true,
+    });
+  signedOut(bob);
+  await Bun.sleep(50);
+  expect(pages.map(({ ended }) => ended)).toEqual([false, false]);
+  signedOut(alice);
+  await Promise.all(pages.map(({ all }) => all));
+  finishSlowAnswer();
+
+  const stored = await eventually(async () => {
+    const { body } = await get(
+      `/api/runtime/threads/${threadId}/messages`,
+      alice,
+    );
+    return ((body?.messages ?? []) as { content?: string }[]).filter(
+      ({ content }) => content === "first half, second half",
+    );
+  });
+  expect(stored).toHaveLength(1);
+  for (const { text } of pages) {
+    expect(text).toContain("first half");
+    expect(text).not.toContain("second half");
+    expect(text).not.toContain("RUN_FINISHED");
+  }
 });
 
 /*

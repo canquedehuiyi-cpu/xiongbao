@@ -142,7 +142,7 @@ test("the owner of a private Bot gets its live screen", async () => {
   expect(server.upgraded).toEqual([
     {
       upstream: `ws://computer.example.test/${bot}/stream?bot=${encodeURIComponent(bot)}&token=t`,
-      viewer: owner,
+      viewer: { id: owner, signIn: expect.any(Headers) },
     },
   ]);
 });
@@ -201,6 +201,7 @@ test("the owner of a device-backed Bot is admitted to that device's screen, and 
         target: { tenantId: owner, deviceId: "laptop-1" },
         botId: bot,
       },
+      viewer: { id: owner, signIn: expect.any(Headers) },
     },
   ]);
 });

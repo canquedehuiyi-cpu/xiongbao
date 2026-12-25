@@ -161,6 +161,7 @@ import {
   resolveAttachmentParts,
   type StoredAttachment,
 } from "./channels/attachment-parts";
+import { type ChannelEventHub, signInOf } from "./channels/events";
 import type { AgentFetch, StallGuard } from "./channels/stall-guard";
 import {
   continuesTurn,
@@ -255,6 +256,7 @@ import type { RecordContextBreakdown } from "./threads/context-usage";
 import type { PostgresAgentRunner } from "./threads/postgres-runner";
 import { withoutServerOnlyEvents } from "./threads/run-side-events";
 import { keepStreamAlive } from "./threads/stream-keep-alive";
+import { endOnSignOut } from "./threads/stream-sign-out";
 import { asPersonChat, boardTurnNow } from "./threads/unattended-card";
 import { inlineToolImages, showingToolPictures } from "./tool-images";
 import { UNTRUSTED_GUIDANCE, withUntrustedNotice } from "./untrusted-content";
@@ -4458,6 +4460,8 @@ export function mountCopilotRuntime(
      * shorten it; 0 turns it off.
      */
     streamKeepAliveMs?: number;
+    /** 本人的登录被收回时，断开正在往页面写的回答（`threads/stream-sign-out.ts`）。 */
+    signOuts?: Pick<ChannelEventHub, "closeOnSignOut">;
     /**
      * Runs a browser chat's computer tools on the server for a run that asks for it, and carries a
      * Stop to the tool in flight. Absent, the switch is off and the browser runs them all.
@@ -4472,6 +4476,7 @@ export function mountCopilotRuntime(
     onRunBusy,
     localRunner,
     streamKeepAliveMs,
+    signOuts,
   } = options;
   /*
    * Who one request is, asked once. The frame below and the agent factory inside it both need it,
@@ -4678,6 +4683,7 @@ export function mountCopilotRuntime(
     // A preflight carries no session and reads nothing: the runtime's CORS answer, unframed.
     if (request.method === "OPTIONS") return runtimeRoutes.fetch(request);
     const actor = await actorOf(request);
+    const signIn = signInOf(request.headers);
     const describesItself =
       request.method === "GET" &&
       new URL(request.url).pathname === `${basePath}/info`;
@@ -4706,10 +4712,15 @@ export function mountCopilotRuntime(
          * has gone quiet gets a comment line. Applied here, to whatever stream the runtime answers
          * with, so `/run` and `/connect` are kept the same way.
          */
-        return keepStreamAlive(
+        const answer = keepStreamAlive(
           await runtimeRoutes.fetch(request),
           streamKeepAliveMs,
         );
+        return signOuts
+          ? endOnSignOut(answer, (close) =>
+              signOuts.closeOnSignOut(actor.id, { signIn, close }),
+            )
+          : answer;
       }),
     );
   });

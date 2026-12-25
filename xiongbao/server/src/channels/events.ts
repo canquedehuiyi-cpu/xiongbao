@@ -108,8 +108,8 @@ export type ChannelActivityEvent = {
    */
   workAt?: string;
   /**
-   * 这些人的登录被收回了：把他们开着的连接都断开。连接升级以后不再看会话，不断开的话，已经退出登录的页面还会接着收
-   * 新消息的预览、接着看着员工的屏幕。只给各个实例自己用，不发给页面。
+   * 这些人的登录被收回了：把他们开着的连接都断开。连接打开以后不再看会话，不断开的话，已经退出登录的页面还会接着收
+   * 新消息的预览和正在写的回答、接着看着员工的屏幕。只给各个实例自己用，不发给页面。
    */
   signedOut?: true;
 };
@@ -272,11 +272,29 @@ const RESYNC_PAYLOAD = JSON.stringify({
 
 type Send = (payload: string) => void;
 
+/** 一条连接是凭哪次登录开的（{@link signInOf}），以及登录没了怎么断开它。 */
+export type SignedInConnection = { signIn: Headers; close: () => void };
+
+/** 开这条连接的请求里，认登录的那几个头。抄一份：连接升级以后，请求本身就不能再读了。 */
+export function signInOf(headers: Headers): Headers {
+  const kept = new Headers();
+  for (const name of ["cookie", "authorization"]) {
+    const value = headers.get(name);
+    if (value !== null) kept.set(name, value);
+  }
+  return kept;
+}
+
 export type ChannelEventHub = {
-  /** Attach a connection for a person. Returns the detach. `close` ends it when they are signed out. */
-  register(userId: string, send: Send, close?: () => void): () => void;
-  /** 别的连接（员工的屏幕和终端）：不收消息，只在他的登录被收回时断开。答「不用管了」。 */
-  closeOnSignOut(userId: string, close: () => void): () => void;
+  /** Attach a connection for a person. Returns the detach. `own` ends it when they are signed out. */
+  register(userId: string, send: Send, own?: SignedInConnection): () => void;
+  /** 别的连接（员工的屏幕和终端、正在写的回答）：不收消息，只在他的登录被收回时断开。答「不用管了」。 */
+  closeOnSignOut(userId: string, own: SignedInConnection): () => void;
+  /**
+   * 逐条再问一遍登录还在不在，不在的断开。{@link announceSignedOut} 的通知只发一次，丢了不补（数据库断线、
+   * 发的时候出错），所以每分钟和重新连上数据库时都问一遍。
+   */
+  recheckSignIns(): Promise<void>;
   /** Fan one event out to this instance's own connections. */
   deliver(event: ChannelActivityEvent): void;
   /** Tell every connection to refetch. Everybody, because the lost events named their own members. */
@@ -284,24 +302,53 @@ export type ChannelEventHub = {
   connectionCount(userId: string): number;
 };
 
-export function createChannelEventHub(): ChannelEventHub {
+export function createChannelEventHub(
+  /** 这次登录还在不在、是不是这个人。没给就只听通知；抛错当作不知道，连接留着，下一遍再问。 */
+  signedIn?: (signIn: Headers, userId: string) => Promise<boolean>,
+): ChannelEventHub {
   const connections = new Map<string, Set<Send>>();
-  const closers = new Map<string, Set<() => void>>();
+  const owned = new Map<string, Set<SignedInConnection>>();
+  let rechecking: Promise<void> | undefined;
 
-  const closeOnSignOut = (userId: string, close: () => void) => {
-    const own = closers.get(userId) ?? new Set();
-    closers.set(userId, own.add(close));
+  const end = ({ close }: SignedInConnection) => {
+    try {
+      close();
+    } catch {
+      // 正在关的，不耽误后面的。
+    }
+  };
+  const recheck = async (userId: string, own: SignedInConnection) => {
+    const still = await signedIn?.(own.signIn, userId).catch(() => true);
+    if (still === false && owned.get(userId)?.has(own)) end(own);
+  };
+
+  const closeOnSignOut = (userId: string, own: SignedInConnection) => {
+    const all = owned.get(userId) ?? new Set();
+    owned.set(userId, all.add(own));
+    // 验过登录、还没登记上的这一会儿里登录被收回，通知就错过了，所以登记以后再问一次。
+    void recheck(userId, own);
     return () => {
-      own.delete(close);
-      if (own.size === 0 && closers.get(userId) === own) closers.delete(userId);
+      all.delete(own);
+      if (all.size === 0 && owned.get(userId) === all) owned.delete(userId);
     };
   };
 
   return {
     closeOnSignOut,
 
-    register(userId, send, close) {
-      const kept = close && closeOnSignOut(userId, close);
+    recheckSignIns() {
+      // 一条一条问，不跟正经请求抢连接；上一遍没问完就等它。
+      rechecking ??= (async () => {
+        for (const [userId, all] of [...owned])
+          for (const own of [...all]) await recheck(userId, own);
+      })().finally(() => {
+        rechecking = undefined;
+      });
+      return rechecking;
+    },
+
+    register(userId, send, own) {
+      const kept = own && closeOnSignOut(userId, own);
       const existing = connections.get(userId) ?? new Set<Send>();
       existing.add(send);
       connections.set(userId, existing);
@@ -320,13 +367,7 @@ export function createChannelEventHub(): ChannelEventHub {
     deliver(event) {
       if (event.signedOut) {
         for (const userId of event.memberIds)
-          for (const close of [...(closers.get(userId) ?? [])]) {
-            try {
-              close();
-            } catch {
-              // 正在关的，不耽误后面的。
-            }
-          }
+          for (const own of [...(owned.get(userId) ?? [])]) end(own);
         return;
       }
       for (const userId of event.memberIds) {
@@ -361,6 +402,9 @@ export function createChannelEventHub(): ChannelEventHub {
 
 export type ChannelActivityListener = { stop: () => Promise<void> };
 
+/** 多久把开着的连接都再问一遍登录还在不在。通知都收到时用不上它。 */
+export const SIGN_IN_RECHECK_MS = 60_000;
+
 /**
  * Listen for activity announced by any instance, including this one.
  *
@@ -370,6 +414,7 @@ export type ChannelActivityListener = { stop: () => Promise<void> };
 export async function startChannelActivityListener(
   databaseUrl: string,
   hub: ChannelEventHub,
+  recheckMs = SIGN_IN_RECHECK_MS,
 ): Promise<ChannelActivityListener> {
   const connection = postgres(databaseUrl, { max: 1 });
 
@@ -388,6 +433,7 @@ export async function startChannelActivityListener(
       subscribed = true;
       return;
     }
+    void hub.recheckSignIns();
     hub.resyncAll();
   };
 
@@ -404,8 +450,12 @@ export async function startChannelActivityListener(
     resync,
   );
 
+  const recheck = setInterval(() => void hub.recheckSignIns(), recheckMs);
+  recheck.unref?.();
+
   return {
     stop: async () => {
+      clearInterval(recheck);
       await connection.end();
     },
   };

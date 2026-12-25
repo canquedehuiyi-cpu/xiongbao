@@ -10,6 +10,14 @@ import {
   createRoleRepository,
 } from "../src/auth/guards";
 import { setRole } from "../src/auth/roles";
+import {
+  announceSignedOut,
+  createChannelEventHub,
+  notifyChannelActivity,
+  startChannelActivityListener,
+} from "../src/channels/events";
+import { type ChannelStore, createChannelRoutes } from "../src/channels/routes";
+import { websocket } from "../src/channels/socket";
 import type { DeploymentConfig } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
@@ -17,6 +25,7 @@ import {
   agents,
   auditEvents,
   phoneTasks,
+  pushDevices,
   revokedAccess,
   sessions,
   subscriptions,
@@ -113,6 +122,8 @@ async function aigcFetch(url: string, init: RequestInit): Promise<Response> {
 let clock = 0;
 let ssoRequired = false;
 let plansFollowMembership = false;
+/** 「登录被收回了」的通知发不发得出去。 */
+let noticesSent = true;
 const now = () => new Date(Date.now() + clock);
 
 const config = {
@@ -149,6 +160,7 @@ const service = createAccountService({
   ssoRequired: async () => ssoRequired,
   onDisabled: async (userId) => {
     cancelled.push(userId);
+    if (noticesSent) await announceSignedOut(database, userId);
     await store.cancel(userId);
   },
   now,
@@ -183,14 +195,34 @@ const app = new Hono()
     `${ACCOUNT_ROUTE}/link`,
     createLinkRoutes({
       linking,
-      requireUser: createRequireUser(
-        auth as unknown as AuthService,
-        createRoleRepository(database),
-      ),
+      requireUser: (context, next) => requireUser(context, next),
       sessionOf: proof.sessionOf,
       appUrl: APP,
     }),
   );
+const requireUser = createRequireUser(
+  auth as unknown as AuthService,
+  createRoleRepository(database),
+);
+/** 开着的页面，照 `index.ts` 的接法：真的登录、真的数据库通知。 */
+const hub = createChannelEventHub(async (signIn, userId) => {
+  const session = await asPlatform(() =>
+    auth.api.getSession({
+      headers: signIn,
+      query: { disableCookieCache: true, disableRefresh: true },
+    }),
+  );
+  return session?.user.id === userId;
+});
+const pages = new Hono<{ Bindings: { server: unknown } }>().route(
+  "/api/channels",
+  createChannelRoutes({} as ChannelStore, requireUser, hub),
+);
+const site = Bun.serve({
+  port: 0,
+  fetch: (request, server) => pages.fetch(request, { server }),
+  websocket,
+});
 const store = createPhoneTaskStore({
   database,
   quota: createQuotaService(database),
@@ -283,6 +315,28 @@ function browser() {
     },
     /** 直接打开一个带票据的地址，不管是谁给的。 */
     arrive,
+    /** 打开一个页面，一直收新消息；答它现在的样子。 */
+    open: async () => {
+      const page = { got: [] as string[], open: false };
+      const socket = new WebSocket(
+        `ws://localhost:${site.port}/api/channels/events`,
+        { headers: headers() } as unknown as string[],
+      );
+      const settled = Promise.withResolvers<void>();
+      socket.onopen = () => {
+        page.open = true;
+        settled.resolve();
+      };
+      socket.onmessage = ({ data }) => {
+        page.got.push(JSON.parse(String(data)).lastMessage);
+      };
+      socket.onclose = () => {
+        page.open = false;
+        settled.resolve();
+      };
+      await settled.promise;
+      return page;
+    },
     start: (password: string | null = PASSWORD) =>
       json("/link/start", password === null ? {} : { password }),
     confirm: (account = shown) => json("/link/confirm", { account }),
@@ -376,10 +430,12 @@ beforeEach(() => {
   clock = 0;
   ssoRequired = false;
   plansFollowMembership = false;
+  noticesSent = true;
   aigc.down = false;
   cancelled.length = 0;
 });
 afterAll(async () => {
+  await site.stop(true);
   await asPlatform(async () => {
     const emails = [...aigc.accounts.keys()].map(
       (id) => `xb-${id}@account.xiongbao.invalid`,
@@ -1202,6 +1258,91 @@ test.each([
     const after = await belongingsOf(user.id);
     expect({ ...after, user: [] }).toEqual({ ...before, user: [] });
   },
+);
+
+/** 员工回了一句，像 `recordActivity` 那样告诉这些人开着的页面。 */
+const reply = (memberIds: string[], lastMessage: string) =>
+  asPlatform(() =>
+    notifyChannelActivity(database, {
+      channelId: "channel",
+      memberIds,
+      lastMessage,
+      lastMessageAt: new Date().toISOString(),
+      lastMessageAgentId: "agent",
+    }),
+  );
+async function until(done: () => boolean) {
+  const deadline = Date.now() + 5000;
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error("等不到");
+    await Bun.sleep(10);
+  }
+}
+
+test.each([
+  ["通知送到了", true],
+  ["通知丢了，靠自己再查一遍", false],
+])(
+  "断开前就开着的页面，断开后一条新消息也收不到（%s）",
+  async (_how, sent) => {
+    const id = newAccount();
+    const user = await ready(id);
+    await user.confirm();
+    await runAsTenant(user.id, async () =>
+      database.insert(pushDevices).values({
+        id: randomUUID(),
+        ownerUserId: user.id,
+        token: `ExponentPushToken[${randomUUID()}]`,
+        projectId: randomUUID(),
+        platform: "android",
+      }),
+    );
+    const byAccount = browser();
+    await byAccount.enter(ticketFor(id));
+    const other = await oldUser();
+    const listener = await startChannelActivityListener(testDatabaseUrl(), hub);
+    try {
+      const olds = [await user.open(), await byAccount.open()];
+      const others = await other.open();
+      expect(olds.map(({ open }) => open)).toEqual([true, true]);
+      await reply([user.id, other.id], "断开前");
+      await until(() => [...olds, others].every(({ got }) => got.length === 1));
+
+      noticesSent = sent;
+      aigc.accounts.set(id, { userName: "小王", disabled: true });
+      expect(await service.check(id)).toBe("closed");
+      if (!sent) await hub.recheckSignIns();
+      await until(() => olds.every(({ open }) => !open));
+
+      // 旧页面自己会重连：凭原来的登录连不上。
+      expect((await user.open()).open).toBe(false);
+      expect((await byAccount.open()).open).toBe(false);
+      // 用邮箱重新登录的页面照常收，别人的页面一直没断。
+      const back = browser();
+      await back.signIn(user.email);
+      const fresh = await back.open();
+      await reply([user.id, other.id], "断开后");
+      await until(() =>
+        [fresh, others].every(({ got }) => got.at(-1) === "断开后"),
+      );
+      await hub.recheckSignIns();
+      expect([fresh.open, others.open]).toEqual([true, true]);
+      expect(others.got).toEqual(["断开前", "断开后"]);
+      expect(olds.map(({ got }) => got)).toEqual([["断开前"], ["断开前"]]);
+      // 手机上的推送也停了，跟在手机上退出登录一样。
+      expect(
+        await runAsTenant(user.id, async () =>
+          database
+            .select({ enabled: pushDevices.enabled })
+            .from(pushDevices)
+            .where(eq(pushDevices.ownerUserId, user.id)),
+        ),
+      ).toEqual([{ enabled: false }]);
+    } finally {
+      await listener.stop();
+    }
+  },
+  SLOW_MS,
 );
 
 /** 本人在 AIGC 注销，恢复期限也过了，AIGC 说了一声；之后用原来的登录回来。 */

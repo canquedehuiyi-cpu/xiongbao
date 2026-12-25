@@ -12,6 +12,7 @@ import { computerSocketPath } from "./computer/stream-path";
 import {
   type DeviceScreenSocketData,
   handleComputerStreamUpgrade,
+  type StreamViewer,
 } from "./computer/stream-upgrade";
 import type { DeploymentConfig } from "./config";
 import type {
@@ -53,7 +54,7 @@ import {
 /** What each proxied socket carries: where to connect inward, and the socket once opened. */
 type StreamData = {
   upstream: string;
-  viewer: string;
+  viewer: StreamViewer;
   inward?: WebSocket;
   /** Input that arrived before the socket to the computer had opened, sent once it does. */
   early?: string[];
@@ -513,15 +514,17 @@ export function startHttpServer(deps: {
           ).catch(() => ws.close(1008, "Device access could not be verified."));
           return;
         }
-        const viewer = isProxiedStream(ws.data)
-          ? ws.data.viewer
-          : isDeviceScreen(ws.data)
-            ? ws.data.screen.userId
+        const viewer =
+          isProxiedStream(ws.data) || isDeviceScreen(ws.data)
+            ? ws.data.viewer
             : undefined;
         if (signOuts && viewer)
           settled.set(
             ws.data,
-            signOuts.closeOnSignOut(viewer, () => ws.close()),
+            signOuts.closeOnSignOut(viewer.id, {
+              signIn: viewer.signIn,
+              close: () => ws.close(),
+            }),
           );
         if (devices && isDeviceScreen(ws.data)) {
           try {

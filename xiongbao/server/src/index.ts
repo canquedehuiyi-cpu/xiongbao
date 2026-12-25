@@ -1265,7 +1265,16 @@ await startupLifecycle.run(async (startup) => {
       if (activity.agentId === null) personSpoke?.(actor.id, channelId);
     },
   };
-  const channelEvents = createChannelEventHub();
+  const channelEvents = createChannelEventHub(async (signIn, userId) => {
+    // 只有自己发的登录会被收回；组织的登录、带 Entra 令牌来的，不归这里管。
+    if (!betterAuth || signIn.has("authorization")) return true;
+    // 只是看一眼：开着的页面不该让登录一直续下去。
+    const session = await sessionFor(signIn, {
+      disableCookieCache: true,
+      disableRefresh: true,
+    });
+    return session?.user.id === userId;
+  });
   /**
    * Which components each Bot may answer with.
    *
@@ -1423,11 +1432,17 @@ await startupLifecycle.run(async (startup) => {
    * `/info` in the catalogue frame (`system`), where no person's row and no team row is visible, and
    * refuses this actor every other runtime route, because a thread must belong to somebody (G01-E P16f).
    */
+  const sessionFor = async (
+    headers: Headers,
+    query?: Parameters<AuthService["api"]["getSession"]>[0]["query"],
+  ) =>
+    (await asPlatform(() =>
+      auth?.api.getSession({ headers, ...(query ? { query } : {}) }),
+    )) ?? null;
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({
       singleUser: config.singleUser,
-      getSession: async (headers) =>
-        (await asPlatform(() => auth?.api.getSession({ headers }))) ?? null,
+      getSession: (headers) => sessionFor(headers),
       rolesForUser: (id) => asPlatform(() => roleRepository.rolesForUser(id)),
     });
   // Each computer is pushed its network policy on the way to the action that woke it, because a
@@ -4676,6 +4691,7 @@ await startupLifecycle.run(async (startup) => {
           .signalBusy(input.threadId, input.busy)
           .catch(() => {});
       },
+      signOuts: channelEvents,
       // The thread store, and the runtime's runner: one object, `threads/postgres-runner.ts`.
       localRunner: localThreadRunner,
       // A turn added in the browser to a Feishu group thread's own conversation gets no private context.

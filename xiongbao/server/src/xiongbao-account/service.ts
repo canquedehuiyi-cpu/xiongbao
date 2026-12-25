@@ -3,6 +3,7 @@ import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
   accounts,
+  pushDevices,
   sessions,
   subscriptions,
   users,
@@ -135,6 +136,11 @@ export function createAccountService(deps: {
           .set({ disabled: true, checkedAt: now() })
           .where(eq(xiongbaoAccountLinks.userId, userId));
         await transaction.delete(sessions).where(eq(sessions.userId, userId));
+        // 跟在那台手机上退出登录一样：不再往它推送回答的内容，重新登录后可以再开。
+        await transaction
+          .update(pushDevices)
+          .set({ enabled: false })
+          .where(eq(pushDevices.ownerUserId, userId));
       }),
     );
     await deps.onDisabled?.(userId);
