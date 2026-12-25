@@ -541,6 +541,7 @@ tests/sign-in-card.test.tsx
 tests/sign-in-code-after-password.test.tsx
 tests/sign-out-unfinished.test.tsx
 tests/sign-resume.test.tsx
+tests/signed-out-elsewhere.test.tsx
 tests/skill-creator-slug.test.ts
 tests/skill-form.test.ts
 tests/skill-group-grant.test.tsx

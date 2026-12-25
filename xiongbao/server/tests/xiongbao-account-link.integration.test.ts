@@ -40,6 +40,7 @@ import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
 import { suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
+import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { createAccountClient } from "../src/xiongbao-account/client";
@@ -1411,6 +1412,21 @@ test("停用前问的「正常」迟到了，不会盖掉停用，也不会把�
   // 真的恢复了，再问就通。
   aigc.accounts.set(id, { userName: "小王", disabled: false });
   expect(await service.check(id)).toBe("active");
+});
+
+test("没绑定过、整个停用的人：迟到的「正常」也放不回来", async () => {
+  const id = newAccount();
+  const userId = await service.enter(ticketFor(id));
+  const late = Promise.withResolvers<void>();
+  aigc.slow = late.promise;
+  const asking = service.check(id);
+  await until(() => aigc.slow === undefined);
+  clock += 1000;
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+  late.resolve();
+  expect(await asking).toBe("closed");
+  expect(await isAccessRevoked(database, userId)).toBe(true);
 });
 
 test("断开之前打开的员工网页认得出来：没断开、重新登录后打开的都不算", async () => {
