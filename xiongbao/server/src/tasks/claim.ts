@@ -11,7 +11,18 @@
  *
  * 在本人的租户帧里做，别人的卡看不到；不开新的跨租户的门。
  */
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { acceptWithReadsOn } from "../agents/step-hints";
 import type { Database } from "../db/client";
 import { type BoardCardStatus, boardCards } from "../db/schema/board-cards";
@@ -194,6 +205,8 @@ export function createBoardCards(
               eq(boardCards.ownerUserId, owner),
               eq(boardCards.status, "open"),
               eq(boardCards.role, profile.title),
+              // 旧程序放回来的会是 `open` 又记着断开，照样要先复核。
+              isNull(boardCards.accountPausedAt),
               ...(onlyOwn ? [eq(boardCards.signedInWith, "own")] : []),
               ...(claim.onlyUrgent ? [eq(boardCards.urgent, true)] : []),
             ),
@@ -225,7 +238,8 @@ export function createBoardCards(
           and(
             eq(boardCards.id, id),
             eq(boardCards.ownerUserId, currentTenant()),
-            eq(boardCards.status, "paused"),
+            ne(boardCards.status, "claimed"),
+            isNotNull(boardCards.accountPausedAt),
           ),
         )
         .returning({ id: boardCards.id });

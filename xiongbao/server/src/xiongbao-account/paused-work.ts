@@ -4,6 +4,7 @@ import {
   eq,
   isNotNull,
   isNull,
+  ne,
   or,
   type SQL,
   sql,
@@ -114,8 +115,11 @@ export function createPausedWork(deps: {
     const ownEnds = cut && (await ownAlsoEnds(userId));
     const unproven = ownEnds ? () => sql`true` : notOwn;
     /** 停下的，加上断开了却还开着的。 */
-    const held = (stopped: SQL | undefined, on: SQL, unproven: SQL) =>
-      or(stopped, cut ? and(on, unproven) : undefined);
+    const held = (
+      stopped: SQL | undefined,
+      on: SQL | undefined,
+      unproven: SQL,
+    ) => or(stopped, cut ? and(on, unproven) : undefined);
     return runAsTenant(userId, async () => {
       const routineRows = await database
         .select()
@@ -193,8 +197,14 @@ export function createPausedWork(deps: {
           and(
             eq(boardCards.ownerUserId, userId),
             held(
-              eq(boardCards.status, "paused"),
-              eq(boardCards.status, "open"),
+              and(
+                isNotNull(boardCards.accountPausedAt),
+                ne(boardCards.status, "claimed"),
+              ),
+              and(
+                isNull(boardCards.accountPausedAt),
+                eq(boardCards.status, "open"),
+              ),
               unproven(boardCards),
             ),
           ),

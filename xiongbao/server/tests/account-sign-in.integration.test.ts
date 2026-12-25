@@ -1644,3 +1644,35 @@ test("停着的卡在旧程序眼里不是等人领的，页面上照样列着�
   expect(listed[0]?.accountPausedAt).not.toBeNull();
   expect(await runAsTenant(who.id, () => cardStore.cancelOpen(id))).toBe(true);
 });
+
+test("领走以后断开、旧程序又把卡放回来：升级回来照样停着，不经复核领不走，复核过的不再停", async () => {
+  const who = await person();
+  await link(who);
+  const { id } = await asRequest(who, await bearSession(who), () =>
+    cardFor("旧程序放回来的"),
+  );
+  await claim(who);
+  await disconnect(who);
+  await pause(who);
+  // 旧程序的 recoverStale：只认 `open`，不看记着的断开。
+  await runAsTenant(who.id, () =>
+    database
+      .update(boardCards)
+      .set({ status: "open", claimedBy: null, claimedAt: null })
+      .where(eq(boardCards.id, id)),
+  );
+  // 账号先恢复、还没巡查到，也领不走，列表里看得到。
+  await disconnect(who, false);
+  expect(await claim(who)).toBeNull();
+  expect((await look(who)).items).toMatchObject([{ kind: "board_card", id }]);
+  await disconnect(who);
+  await pause(who);
+  expect((await cardOf(who, id)).status).toBe("paused");
+  expect((await resume(who, "board_card", id)).status).toBe(200);
+  await pause(who);
+  expect(await cardOf(who, id)).toMatchObject({
+    status: "open",
+    accountPausedAt: null,
+  });
+  expect((await claim(who))?.id).toBe(id);
+});
