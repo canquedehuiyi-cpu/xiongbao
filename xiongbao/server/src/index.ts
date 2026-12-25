@@ -1,7 +1,6 @@
 import type { AbstractAgent } from "@ag-ui/client";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { z } from "zod";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { hardModelOf } from "../../shared/hard-model";
@@ -108,6 +107,7 @@ import {
 import { slimComputerGuidance } from "./agents/slim-guidance";
 import { createSubagents, SUBAGENT_HANDED_BACK } from "./agents/subagent";
 import { toolLimitRecorder } from "./agents/tool-limit";
+import { toolParameters } from "./agents/tool-parameters";
 import { serverTurnAdmission } from "./agents/turn-admission";
 import { updatePlanTools } from "./agents/update-plan";
 import {
@@ -4742,7 +4742,7 @@ await startupLifecycle.run(async (startup) => {
           definition: {
             name: tool.name,
             description: tool.description,
-            parameters: z.toJSONSchema(tool.parameters),
+            parameters: toolParameters(tool.parameters),
           },
           execute: (args: unknown) => tool.execute(args),
         })),
