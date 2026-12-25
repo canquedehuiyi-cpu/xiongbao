@@ -29,8 +29,14 @@ test("tauri.conf.json configures Simplified Chinese NSIS branding without langua
     headerImage: "installer/header.bmp",
     sidebarImage: "installer/sidebar.bmp",
     installMode: "currentUser",
+    installerHooks: "installer/hooks.nsh",
   });
   expect(existsSync(join(tauri, nsis.installerIcon))).toBe(true);
+  // Tauri finds a hook by its name and says nothing about one it does not find: a missing file or a
+  // renamed macro would build an installer that replaces files the old version still has open.
+  const hooks = join(tauri, nsis.installerHooks);
+  expect(existsSync(hooks)).toBe(true);
+  expect(readFileSync(hooks, "utf8")).toMatch(/^!macro NSIS_HOOK_PREINSTALL$/m);
 });
 
 test("NSIS sidebar and header assets are valid uncompressed 24-bit BMPs with exact dimensions", () => {
