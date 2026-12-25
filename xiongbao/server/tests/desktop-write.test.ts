@@ -11,6 +11,7 @@ import {
 } from "../../shared/desktop-control";
 import {
   DESKTOP_CLIPBOARD_READ_REASON,
+  DESKTOP_REOPENS,
   DESKTOP_SESSION_REASON,
   desktopActionReason,
   desktopCardWithDeviceReasons,
@@ -192,6 +193,10 @@ function harness(
     journal?: boolean;
     /** The approval store keeps one request per tool call, as production's does (round 3). */
     onePerCall?: boolean;
+    /** The device says how a session ended (0.2.29 on); an older one only that there is none. */
+    tellsEnd?: boolean;
+    /** What `session_start` answers instead of starting: thrown in the device's words. */
+    startFails?: () => Error;
   } = {},
 ) {
   const posts: Posted[] = [];
@@ -206,6 +211,7 @@ function harness(
     },
   };
   let token: string | undefined = options.session ? "ab".repeat(32) : undefined;
+  let ended: { reason: string; at: number } | undefined;
   let writes = 0;
   const keys: { path: string; key: string | undefined }[] = [];
   const timeouts: { path: string; timeoutMs: number | undefined }[] = [];
@@ -276,9 +282,25 @@ function harness(
         return {
           writable: true,
           platform: "macos",
-          ...(token ? { session: { token } } : {}),
+          ...(token
+            ? {
+                session: {
+                  token,
+                  ...(options.tellsEnd ? { tellsEnd: true } : {}),
+                },
+              }
+            : {}),
+          ...(!token && ended && options.tellsEnd
+            ? {
+                ended: {
+                  reason: ended.reason,
+                  agoMs: Math.max(0, Date.now() - ended.at),
+                },
+              }
+            : {}),
         } as T;
       if (path === "/desktop/session_start") {
+        if (options.startFails) throw options.startFails();
         token = String(body.token);
         return { started: true } as T;
       }
@@ -383,14 +405,26 @@ function harness(
       token = "ef".repeat(32);
     },
     /** The owner stopped the session on the device, or it expired there. */
-    endSession: () => {
+    endSession: (reason = "mouse", at = Date.now()) => {
       token = undefined;
+      ended = { reason, at };
     },
   };
 }
 
+/** Nobody has any rules of their own: the built-in ones decide, and a card keeps its reason. */
+const PLAIN_POLICY = {
+  preferences: async () => ({ enabled: true, autoReview: false }),
+  teamSettings: async () => ({ customRulesEnabled: true }),
+  teamRules: async () => [],
+  recordDecision: async () => {},
+  findEquivalent: async () => undefined,
+  conversationGrants: async () => [],
+  withdrawPending: async () => [],
+};
+
 /** An approval service over an in-memory store whose one request starts pending (see approval-fresh-producer.test.ts). */
-function approvalFixture() {
+function approvalFixture(options: { policy?: boolean } = {}) {
   const rows = new Map<string, ApprovalRecord>();
   const store: ApprovalStore = {
     enabled: async () => true,
@@ -433,7 +467,8 @@ function approvalFixture() {
     },
     rules: async () => [],
     revoke: async () => {},
-  } as ApprovalStore;
+    ...(options.policy ? { policy: PLAIN_POLICY } : {}),
+  } as unknown as ApprovalStore;
   const service = createApprovalFixtureService(store);
   approvalFixtureModel(store);
   return { rows, store, service };
@@ -443,9 +478,11 @@ function approvalFixture() {
 async function approveAndResume(
   fixture: ReturnType<typeof approvalFixture>,
   tool: () => Promise<unknown>,
+  decidedAt: Date | null = null,
 ) {
   const row = fixture.rows.get("approval") as ApprovalRecord;
   row.status = "approved";
+  row.decidedAt = decidedAt;
   await fixture.service.resume(OWNER, "approval", {
     validate: (action: ApprovalRecord["action"]) =>
       fixture.service.validateReentry(action, tool),
@@ -1501,6 +1538,137 @@ describe("round 1 of review", () => {
       expect(answered.result?.error).toContain(
         "The approved action or resolved target has changed.",
       );
+    });
+  });
+
+  /*
+   * THE CLICK THAT APPROVES MOVES THE MOUSE (2026-12-25). A card that opens inside a session is
+   * answered on the same computer: moving the mouse to 「允许」 stops the session before the click
+   * lands. The card says that approving starts it again, so an approval given after the stop is the
+   * new consent the owner's rule asks for; one given before a stop is not.
+   */
+  describe("an approval given after the session stopped opens it again", () => {
+    /** A click on 发送 inside a session, waiting for the owner; `resume` carries it out. */
+    async function waiting(options: Parameters<typeof harness>[0] = {}) {
+      const fixture = approvalFixture({ policy: true });
+      const h: ReturnType<typeof harness> = harness({
+        session: true,
+        tellsEnd: true,
+        gate: (candidate) => fixture.service.gate(candidate),
+        write: (_path, payload) => {
+          if (payload.session !== h.token())
+            throw new DeviceActionError(desktopMessage("no_session"));
+          return { physical: false, durationMs: 3, delivery: "verified" };
+        },
+        ...options,
+      });
+      await h.read(WECHAT.windowId);
+      const args = { ref: "abc123-2:0" };
+      const click = () =>
+        withApprovalContext(
+          { ...CONTINUATION(args), toolName: "computer_desktop_click" },
+          () => h.gateway.clickDesktop("bot", ACTOR, args),
+        );
+      await expect(click()).rejects.toBeInstanceOf(HeadlessToolSuspension);
+      return {
+        h,
+        card: (fixture.rows.get("approval") as ApprovalRecord).action,
+        resume: (decidedAt: Date | null) =>
+          approveAndResume(fixture, click, decidedAt),
+      };
+    }
+    const refusedAsChanged = (
+      h: ReturnType<typeof harness>,
+      answered: ApprovalRecord,
+    ) => {
+      expect(h.paths()).not.toContain("/desktop/session_start");
+      expect(h.writesPosted()).toHaveLength(0);
+      expect(answered.result?.error).toContain(
+        "The approved action or resolved target has changed.",
+      );
+    };
+
+    test("stopped by the mouse on its way to 「允许」: a new session, then the write", async () => {
+      await runAsTenant(OWNER, async () => {
+        const { h, card, resume } = await waiting();
+        expect(card.policy?.reason).toContain(DESKTOP_REOPENS);
+        expect(card.policy?.reopensSession).toBe(true);
+        const before = h.token();
+        h.endSession("mouse", Date.now() - 1_000);
+        const answered = await resume(new Date());
+        expect(answered.result).toEqual({ content: expect.any(String) });
+        expect(
+          h.paths().filter((path) => path === "/desktop/session_start"),
+        ).toHaveLength(1);
+        expect(h.token()).not.toBe(before);
+        expect(h.writesPosted()).toHaveLength(1);
+        expect(lastWrite(h)).toMatchObject({
+          session: h.token(),
+          approved: true,
+          ref: "abc123-2:0",
+        });
+      });
+    });
+
+    test("out of time while the card waited: a new session, then the write", async () => {
+      await runAsTenant(OWNER, async () => {
+        const { h, resume } = await waiting();
+        h.endSession("expired", Date.now() - 60_000);
+        const answered = await resume(new Date());
+        expect(answered.result).toEqual({ content: expect.any(String) });
+        expect(h.writesPosted()).toHaveLength(1);
+      });
+    });
+
+    test("stopped after the approval: nothing is opened and nothing is sent", async () => {
+      await runAsTenant(OWNER, async () => {
+        for (const how of ["mouse", "hotkey", "button"]) {
+          const { h, resume } = await waiting();
+          h.endSession(how);
+          refusedAsChanged(h, await resume(new Date(Date.now() - 1_000)));
+        }
+      });
+    });
+
+    test("an end the device does not explain, or a decision with no time: as before", async () => {
+      await runAsTenant(OWNER, async () => {
+        const strange = await waiting();
+        strange.h.endSession("closed", Date.now() - 1_000);
+        refusedAsChanged(strange.h, await strange.resume(new Date()));
+        const undated = await waiting();
+        undated.h.endSession("mouse", Date.now() - 1_000);
+        refusedAsChanged(undated.h, await undated.resume(null));
+      });
+    });
+
+    test("a device that cannot say how a session ended: the card promises nothing, and nothing opens", async () => {
+      await runAsTenant(OWNER, async () => {
+        const { h, card, resume } = await waiting({ tellsEnd: false });
+        expect(card.policy?.reason).not.toContain(DESKTOP_REOPENS);
+        expect(card.policy).not.toHaveProperty("reopensSession");
+        h.endSession("mouse", Date.now() - 1_000);
+        refusedAsChanged(h, await resume(new Date()));
+      });
+    });
+
+    test("the device refuses to start again: its own words, and the write is not sent", async () => {
+      await runAsTenant(OWNER, async () => {
+        const { h, resume } = await waiting({
+          startFails: () => new DeviceActionError(desktopMessage("stopped")),
+        });
+        h.endSession("mouse", Date.now() - 1_000);
+        const answered = await resume(new Date());
+        expect(h.writesPosted()).toHaveLength(0);
+        expect(answered.result?.error).toContain(desktopMessage("stopped"));
+      });
+    });
+
+    test("a card that opens the session itself says so once, in its own words", async () => {
+      const h = harness();
+      await h.read(WECHAT.windowId);
+      await h.gateway.clickDesktop("bot", ACTOR, { ref: "abc123-2:0" });
+      expect(h.cards[0]?.outcome.reason).toContain(DESKTOP_SESSION_REASON);
+      expect(h.cards[0]?.outcome.reason).not.toContain(DESKTOP_REOPENS);
     });
   });
 
@@ -3224,15 +3392,7 @@ describe("the final review, round 3", () => {
       },
       rules: async () => [],
       revoke: async () => {},
-      policy: {
-        preferences: async () => ({ enabled: true, autoReview: false }),
-        teamSettings: async () => ({ customRulesEnabled: true }),
-        teamRules: async () => [],
-        recordDecision: async () => {},
-        findEquivalent: async () => undefined,
-        conversationGrants: async () => [],
-        withdrawPending: async () => [],
-      },
+      policy: PLAIN_POLICY,
     } as unknown as ApprovalStore;
     const service = createApprovalFixtureService(store);
     approvalFixtureModel(store);

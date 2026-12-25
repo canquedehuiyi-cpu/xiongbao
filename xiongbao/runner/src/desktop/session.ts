@@ -45,6 +45,11 @@ export type DesktopSessions = {
     signal?: AbortSignal,
   ): Promise<StartOutcome>;
   status(botId: string, actorId: string): { token: string } | undefined;
+  /**
+   * How the last session came to its end, when it was this coworker's and person's and was stopped or
+   * ran out of time: the server decides from it whether an approval was given after that end.
+   */
+  ended(botId: string, actorId: string): SessionEnd | undefined;
   /** ok 时续期闲置时间。 */
   check(
     token: unknown,
@@ -59,6 +64,9 @@ export type DesktopSessions = {
   /** A heartbeat that took the record but could not be sent hands it back; a newer stop wins. */
   returnStopped(record: StopRecord): void;
 };
+
+/** `reason`: how the person stopped it (`mouse`, `hotkey`, `button`, ...), or `expired`. */
+export type SessionEnd = { reason: string; agoMs: number };
 
 export type StopRecord = {
   botId: string;
@@ -93,19 +101,32 @@ export function createDesktopSessions(opts: {
   const maxMs = opts.maxMs ?? DESKTOP_LIMITS.sessionMaxMs;
 
   let current: Session | undefined;
-  /** The last session that was stopped or expired, so a late write learns why. */
-  let lastEnded: { token: string; reason: "stopped" | "expired" } | undefined;
+  /** The last session that was stopped or expired, so a late write (or the server) learns why. */
+  let lastEnded:
+    | {
+        session: Session;
+        reason: "stopped" | "expired";
+        /** How it was stopped, or `expired`. */
+        how: string;
+        at: number;
+      }
+    | undefined;
   let stopped: StopRecord | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const finish = (session: Session, reason: EndReason) => {
+  const finish = (
+    session: Session,
+    reason: EndReason,
+    how: string = reason,
+    at = now(),
+  ) => {
     if (current !== session) return;
     current = undefined;
     if (timer) clearTimeout(timer);
     timer = undefined;
     lastEnded =
       reason === "stopped" || reason === "expired"
-        ? { token: session.token, reason }
+        ? { session, reason, how, at }
         : undefined;
     control.emit({ event: "session-ended", reason });
     session.controller.abort();
@@ -119,8 +140,9 @@ export function createDesktopSessions(opts: {
   const expire = (): boolean => {
     const session = current;
     if (!session?.ready) return false;
-    if (now() < deadline(session)) return false;
-    finish(session, "expired");
+    const due = deadline(session);
+    if (now() < due) return false;
+    finish(session, "expired", "expired", due);
     return true;
   };
 
@@ -145,13 +167,14 @@ export function createDesktopSessions(opts: {
   control.onStop((reason) => {
     const session = current;
     if (!session) return;
+    const at = now();
     stopped = {
       botId: session.botId,
       actorId: session.actorId,
       reason,
-      at: now(),
+      at,
     };
-    finish(session, "stopped");
+    finish(session, "stopped", reason, at);
   });
 
   return {
@@ -187,7 +210,7 @@ export function createDesktopSessions(opts: {
       }
       if (current !== session)
         // A session that never began does not expire: ended with a record, it was stopped.
-        return lastEnded?.token === input.token ? "stopped" : "guard_unready";
+        return lastEnded?.session === session ? "stopped" : "guard_unready";
       if (outcome !== "ready") {
         finish(session, "ended");
         return outcome === "mouse_moving" ? "mouse_moving" : "guard_unready";
@@ -205,6 +228,14 @@ export function createDesktopSessions(opts: {
         return undefined;
       return { token: session.token };
     },
+    ended(botId, actorId) {
+      expire();
+      if (current || !lastEnded) return undefined;
+      const { session, how, at } = lastEnded;
+      if (session.botId !== botId || session.actorId !== actorId)
+        return undefined;
+      return { reason: how, agoMs: Math.max(0, now() - at) };
+    },
     check(token, botId, actorId) {
       if (typeof token !== "string") return "none";
       expire();
@@ -218,7 +249,7 @@ export function createDesktopSessions(opts: {
         session.lastUsed = now();
         return "ok";
       }
-      if (lastEnded?.token === token) return lastEnded.reason;
+      if (lastEnded?.session.token === token) return lastEnded.reason;
       return "none";
     },
     end(token) {

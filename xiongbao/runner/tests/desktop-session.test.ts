@@ -414,6 +414,76 @@ describe("desktop sessions (runner)", () => {
     expect(beats).toHaveLength(2);
   });
 
+  test("how a session came to its end is told to the coworker and person it was for, with how long ago", async () => {
+    let now = 5_000;
+    const { control, queue } = device();
+    const sessions = createDesktopSessions({ control, now: () => now });
+    const start = (token: string, botId = "bot-1") =>
+      sessions.start({ token, botId, actorId: "u-1" });
+    expect(sessions.ended("bot-1", "u-1")).toBeUndefined();
+
+    expect(await start(TOKEN)).toBe("started");
+    expect(sessions.ended("bot-1", "u-1")).toBeUndefined();
+    now = 7_000;
+    queue.push(JSON.stringify({ control: "stop", reason: "mouse" }));
+    await tick();
+    now = 9_500;
+    expect(sessions.ended("bot-1", "u-1")).toEqual({
+      reason: "mouse",
+      agoMs: 2_500,
+    });
+    // Nobody else's: another coworker or person hears nothing.
+    expect(sessions.ended("bot-2", "u-1")).toBeUndefined();
+    expect(sessions.ended("bot-1", "u-2")).toBeUndefined();
+
+    // Out of time, from when its time was up and not from when somebody asked.
+    expect(await start(OTHER)).toBe("started");
+    expect(sessions.ended("bot-1", "u-1")).toBeUndefined();
+    now = 9_500 + 16 * 60_000;
+    expect(sessions.ended("bot-1", "u-1")).toEqual({
+      reason: "expired",
+      agoMs: 60_000,
+    });
+
+    // Another coworker's session took its place: no end of its own is left to tell.
+    expect(await start(TOKEN)).toBe("started");
+    expect(await start(OTHER, "bot-2")).toBe("started");
+    expect(sessions.ended("bot-1", "u-1")).toBeUndefined();
+  });
+
+  test("the status says how the last session ended, and only while there is none", async () => {
+    const { control, queue } = device();
+    const actions = createDesktopActions({
+      platform: "win32",
+      engine: "agent-desktop",
+      reader: fakeReader(),
+      control,
+      sessions: createDesktopSessions({ control }),
+    });
+    const act = async (action: string, body: Record<string, unknown> = {}) => {
+      const out: Out = await actions(
+        action,
+        { actorId: "u-1", ...body },
+        undefined,
+        BOT,
+      );
+      return out.output;
+    };
+    await act("desktop.session_start", { token: TOKEN });
+    expect(await act("desktop.session_status")).toEqual({
+      writable: true,
+      platform: "windows",
+      session: { token: TOKEN, tellsEnd: true },
+    });
+    queue.push(JSON.stringify({ control: "stop", reason: "mouse" }));
+    await tick();
+    expect(await act("desktop.session_status")).toEqual({
+      writable: true,
+      platform: "windows",
+      ended: { reason: "mouse", agoMs: expect.any(Number) },
+    });
+  });
+
   test('a second start replaces the first, which then checks "none"', async () => {
     const { control, events } = device();
     const sessions = createDesktopSessions({ control });
@@ -467,7 +537,7 @@ describe("desktop sessions (runner)", () => {
       ),
     ).toEqual({
       ok: true,
-      output: { writable: true, platform: "macos", session: { token: TOKEN } },
+      output: { writable: true, platform: "macos", session: { token: TOKEN, tellsEnd: true } },
     });
     expect(await actions("desktop.session_end", { token: TOKEN })).toEqual({
       ok: true,
@@ -945,7 +1015,7 @@ describe("the control channel's plumbing", () => {
         output: {
           writable: true,
           platform: "macos",
-          session: { token: TOKEN },
+          session: { token: TOKEN, tellsEnd: true },
         },
       });
       // The stored row does not: a replay has no session, so the server asks again.
@@ -1025,7 +1095,7 @@ describe("the control channel's plumbing", () => {
         output: {
           writable: true,
           platform: "macos",
-          session: { token: TOKEN },
+          session: { token: TOKEN, tellsEnd: true },
         },
       });
       // Another coworker on the same device does not see it.

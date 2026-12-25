@@ -183,6 +183,11 @@ export type ApprovalPolicyOutcome = {
    * 续跑（`resume`）和运行内重放（gate 的 approved 加 consume）都一样，从不读服务器内存。
    */
   deviceReasons?: string[];
+  /**
+   * 桌面写动作（2026-12-25）：这张卡是在会话进行中弹的，并且写明了「确认前操作停了，点允许就重新开始」。
+   * 随请求保存，不进摘要。只有带着它的批准，才能在会话已停止或到时间后重新开一个会话（`desktop-write.ts`）。
+   */
+  reopensSession?: true;
   review?: {
     verdict: "proceed" | "needs_approval" | "hand_off";
     preApproved: boolean;
@@ -241,6 +246,11 @@ export type ApprovalSubject = {
   /** 桌面写动作（第 2 期），只来自网关。session 为服务器所知的会话状态，从不来自模型参数。 */
   desktopWrite?: {
     session: "active" | "none";
+    /**
+     * 设备端说得出会话是怎么停的、停了多久（0.2.29 起）。只在会话进行中时出现，决定卡片上要不要写
+     * 「点允许会重新开始」；不进摘要。
+     */
+    tellsEnd?: true;
     action: DesktopWriteAction;
     title?: string;
     process?: string;

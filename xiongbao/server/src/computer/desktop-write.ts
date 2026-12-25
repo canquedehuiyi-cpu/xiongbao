@@ -18,7 +18,10 @@ import {
   DESKTOP_SESSION_TOOL,
   desktopSelfWindowWords,
 } from "../approvals/desktop-policy";
-import { approvedActionUnderway } from "../approvals/service";
+import {
+  approvedActionUnderway,
+  approvedDecisionUnderway,
+} from "../approvals/service";
 import {
   type ApprovalCandidate,
   ApprovalRefusedError,
@@ -84,6 +87,10 @@ import {
  *     replica remembers, and a replica that does not know the session uses the device's token.
  *  4. `govern` with `subject.desktopWrite`, whose `session` is that answer and never the model's.
  *     With no session the policy's session floor asks the owner, once only.
+ *     The one exception (2026-12-25): an approved write, asked inside a session that stopped or ran
+ *     out BEFORE the owner approved it, on a card that said approving starts it again. It is still
+ *     the action approved (its `session` stays `active`), and it opens a session in step 5
+ *     (`reopens` below). A stop after the approval, or one the device cannot explain, is not.
  *  5. Let through with no session: open one. Only after an approval (the gate handed a permit, or
  *     this is the approved action carried out by its approval): a write let through unasked (a rule,
  *     no approval gate) is refused rather than opening a session nobody agreed to. A
@@ -279,6 +286,46 @@ function withoutToken(error: unknown, token: string): unknown {
   return error;
 }
 
+/**
+ * Whether the approved write under way may open the desktop session again (2026-12-25). The person
+ * answers the card on the computer being operated, and moving the mouse to 「允许」 stops the session
+ * before the click lands; "a mouse move stops it, and it takes a new approval" is the owner's rule,
+ * and an approval given AFTER that stop, on a card that said so (`reopensSession`), is the new one.
+ *
+ * Only for the re-check or run of that very approval, asked inside a session (the gate still
+ * compares the whole action), and only when the device says how the session ended: ran out, or
+ * stopped by the person before they decided. `heardAt` is when the device's answer arrived, so the
+ * time on the way makes a stop look later than it was, never earlier.
+ */
+function reopens(
+  toolName: string,
+  action: DesktopWriteAction,
+  ended: DesktopSessionStatus["ended"],
+  heardAt: number,
+): boolean {
+  const bound = approvedActionUnderway();
+  const decision = approvedDecisionUnderway();
+  if (!bound || !decision?.reopensSession || bound.toolRef !== toolName)
+    return false;
+  const { target } = bound;
+  if (
+    !isRecord(target) ||
+    target.action !== action ||
+    target.session !== "active"
+  )
+    return false;
+  if (!isRecord(ended)) return false;
+  if (ended.reason === "expired") return true;
+  const { agoMs } = ended;
+  return (
+    typeof ended.reason === "string" &&
+    STOP_METHODS.has(ended.reason) &&
+    typeof agoMs === "number" &&
+    agoMs >= 0 &&
+    heardAt - agoMs <= decision.decidedAt.getTime()
+  );
+}
+
 export function createDesktopWriteGate(deps: {
   resolveDevice?: ComputerGatewayOptions["resolveDevice"];
   approvalRefusal?: ComputerGatewayOptions["approvalRefusal"];
@@ -455,6 +502,7 @@ export function createDesktopWriteGate(deps: {
       const address = runnerAddress(machine);
       const key = desktopSessionKey(machine, botId, actor.id);
       let status: DesktopSessionStatus;
+      let heardAt = 0;
       try {
         for (;;) {
           const before = opened.get(key) ?? 0;
@@ -466,6 +514,7 @@ export function createDesktopWriteGate(deps: {
             DESKTOP_BACKSTOP_MS,
             address,
           );
+          heardAt = Date.now();
           if (
             status?.writable !== true ||
             status.session?.token ||
@@ -511,6 +560,8 @@ export function createDesktopWriteGate(deps: {
           });
       if (mine) opening.set(key, mine);
       const session = current;
+      const reopening =
+        !session && reopens(toolName, input.action, status.ended, heardAt);
 
       // 4. Decided, recorded and, with no session, asked about (the session floor).
       try {
@@ -523,7 +574,10 @@ export function createDesktopWriteGate(deps: {
             desktopWrite: {
               ...facts,
               // Last, so nothing the caller passed can claim a session the device did not report.
-              session: session ? "active" : "none",
+              session: session || reopening ? "active" : "none",
+              ...(session && status.session?.tellsEnd === true
+                ? { tellsEnd: true as const }
+                : {}),
             },
             row,
             ...(windowId ? { windowId } : {}),

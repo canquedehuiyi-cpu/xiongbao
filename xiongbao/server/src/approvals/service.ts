@@ -19,7 +19,7 @@ import { currentTenant } from "../tenant/context";
 import {
   DESKTOP_SESSION_TOOL,
   desktopActionFloor,
-  desktopCardWithDeviceReasons,
+  desktopCard,
   desktopFloor,
 } from "./desktop-policy";
 import {
@@ -181,6 +181,27 @@ const validationProbe = new AsyncLocalStorage<{
   action?: ApprovalAction;
   bound?: ApprovedActionBinding;
 }>();
+/** When the person answered the request `resume` is carrying out, and what its card promised. */
+export type ApprovedDecision = {
+  decidedAt: Date;
+  /** The card said that approving starts a stopped desktop session again (`policy.reopensSession`). */
+  reopensSession: boolean;
+};
+const approvedDecision = new AsyncLocalStorage<ApprovedDecision | undefined>();
+/**
+ * The person's answer behind the approved action this call is the re-check or the run of, from the
+ * saved request: when it was given and what its card said. Undefined anywhere else, and for a
+ * request with no time of decision.
+ */
+export const approvedDecisionUnderway = (): ApprovedDecision | undefined =>
+  approvedActionUnderway() ? approvedDecision.getStore() : undefined;
+const decisionOf = (request: ApprovalRecord): ApprovedDecision | undefined =>
+  request.decidedAt
+    ? {
+        decidedAt: new Date(request.decidedAt),
+        reopensSession: request.action.policy?.reopensSession === true,
+      }
+    : undefined;
 /**
  * Whether this call is an approved action's re-check, which only asks the gate what it would decide.
  * Anything with a side effect of its own (spending a one-time consent) must wait for the real run.
@@ -721,7 +742,7 @@ export function createApprovalService(
        */
       const outcome =
         decided && candidate.subject?.desktopWrite
-          ? desktopCardWithDeviceReasons(candidate, decided)
+          ? desktopCard(candidate, decided)
           : decided;
       if (outcome) {
         if (outcome.behaviour === "allow") return;
@@ -1404,7 +1425,9 @@ export function createApprovalService(
           let current: ApprovalAction | undefined;
           let refusal: string | undefined;
           try {
-            current = await dependencies.validate(request.action);
+            current = await approvedDecision.run(decisionOf(request), () =>
+              dependencies.validate(request.action),
+            );
             if (
               current.actorId !== ownerUserId ||
               current.actionDigest !== request.action.actionDigest
@@ -1452,7 +1475,10 @@ export function createApprovalService(
                         : {}),
                     }),
                   },
-                  () => dependencies.execute(approved),
+                  () =>
+                    approvedDecision.run(decisionOf(request), () =>
+                      dependencies.execute(approved),
+                    ),
                 ),
               );
               const content =
