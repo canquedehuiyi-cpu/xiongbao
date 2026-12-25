@@ -368,34 +368,55 @@ export function createWorkQueue(database: Database): WorkQueue {
             ) as { got?: boolean }[];
             if (gotRows[0]?.got !== true) return [];
           }
+          /*
+           * Each line's holder and its oldest live item, worked out for all the lines in one pass over
+           * what is unfinished: asked item by item, a backlog of a few thousand took a claim seconds.
+           */
+          const named = (index: number) => sql.raw(`"line_${index}"`);
           const inLine = lineFields.length
             ? sql`
-            and not exists (
-              select 1 from "work_items" as "other"
-              where ("other"."kind", "other"."key") <> ("work_items"."kind", "work_items"."key")
-                and "other"."finished_at" is null
-                and "other"."kind" in (${sql.join(
-                  caps.map(([name]) => sql`${name}`),
-                  sql`, `,
-                )})
-                and (${sql.join(
+            and ("kind", "key") in (
+              select "kind", "key" from (
+                select "kind", "key", ${sql.join(
                   lineFields.map(
-                    (field) =>
-                      sql`"other"."payload" ->> ${field} = "work_items"."payload" ->> ${field}`,
-                  ),
-                  sql` or `,
-                )})
-                and (${sql.join(
-                  caps.map(
-                    ([name, tries]) => sql`(
-                      "other"."kind" = ${name} and (
-                        ("other"."lease_until" is not null and "other"."lease_until" > now())
-                        or ("other"."attempts" < ${tries} and "other"."created_at" < "work_items"."created_at")
+                    (_, index) => sql`(
+                      ${named(index)} is null or not (
+                        bool_or("held") over (partition by ${named(index)})
+                        or coalesce(
+                          min("created_at") filter (where "live") over (partition by ${named(index)}) < "created_at",
+                          false
+                        )
                       )
                     )`,
                   ),
-                  sql` or `,
-                )})
+                  sql` and `,
+                )} as "free"
+                from (
+                  select "kind", "key", "created_at",
+                    ${sql.join(
+                      lineFields.map(
+                        (field, index) =>
+                          sql`"payload" ->> ${field} as ${named(index)}`,
+                      ),
+                      sql`, `,
+                    )},
+                    coalesce("lease_until" > now(), false) as "held",
+                    (${sql.join(
+                      caps.map(
+                        ([name, tries]) =>
+                          sql`("kind" = ${name} and "attempts" < ${tries})`,
+                      ),
+                      sql` or `,
+                    )}) as "live"
+                  from "work_items"
+                  where "finished_at" is null
+                    and "kind" in (${sql.join(
+                      caps.map(([name]) => sql`${name}`),
+                      sql`, `,
+                    )})
+                ) as "unfinished"
+              ) as "lines"
+              where "free"
             )`
             : sql``;
           const due = await transaction.execute(sql`

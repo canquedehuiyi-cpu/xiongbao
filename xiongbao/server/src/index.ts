@@ -118,7 +118,7 @@ import {
 import { createApp } from "./app";
 import { createDecisionWaits } from "./approvals/decision-waits";
 import { createApprovedActionExecutor } from "./approvals/execute";
-import { nameLines } from "./approvals/lines";
+import { LEAVE_WITHIN_MS } from "./approvals/lines";
 import { createPersonResponseTick } from "./approvals/person-response-sweep";
 import {
   createApprovalQuestions,
@@ -794,7 +794,7 @@ import { resolveCrawlService } from "./web/crawl4ai";
 import { resolveSearchProvider } from "./web/search";
 import { webTools } from "./web/tools";
 import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
-import { repeatAfterEach, repeatWithWorkers } from "./work/loop";
+import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 
 const config = loadConfig();
@@ -4783,7 +4783,6 @@ await startupLifecycle.run(async (startup) => {
 
   const approvalQueue = createWorkQueue(database);
   const approvalOwner = workOwner("approval");
-  await startup.step(() => nameLines(database));
   const approvalComputerTools = async (
     ownerUserId: string,
     agentId: string,
@@ -4925,7 +4924,11 @@ await startupLifecycle.run(async (startup) => {
         }),
         2_000,
       ),
-    (resource) => resource.stop(),
+    (resource) => {
+      resource.stop();
+      // The answers' loop below claims from the same queue: what it holds is left here too.
+      return leaveHeld(approvalQueue, LEAVE_WITHIN_MS);
+    },
   );
   const deliveryStore = createDeliveryStore(database);
   /*

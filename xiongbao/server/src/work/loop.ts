@@ -99,17 +99,43 @@ export function repeatWithWorkers(
   };
 }
 
+type Held = { kind: string; key: string; owner: string; leaseMs: number };
+/** What this process is working on, by the queue it was claimed from. */
+const holds = new WeakMap<object, Map<Held, NodeJS.Timeout>>();
+
 /**
  * Keep a claimed item held while it is worked on, until the returned function is called. A renewal
  * that fails is tried again at the next; a hold that was lost shows when the item is finished.
  */
 export function holdWhileWorking(
   queue: Pick<WorkQueue, "renew">,
-  held: { kind: string; key: string; owner: string; leaseMs: number },
+  held: Held,
 ): () => void {
   const timer = setInterval(() => {
     void queue.renew(held).catch(() => undefined);
   }, held.leaseMs / 3);
   timer.unref?.();
-  return () => clearInterval(timer);
+  const here = holds.get(queue) ?? new Map<Held, NodeJS.Timeout>();
+  holds.set(queue, here.set(held, timer));
+  return () => {
+    clearInterval(timer);
+    here.delete(held);
+  };
+}
+
+/**
+ * This process is stopping, and the work it holds from `queue` ends with it: held for `withinMs` more,
+ * not for the rest of a lease nobody will renew. Still its own until then, so work that ends in its
+ * last moments is finished as usual.
+ */
+export async function leaveHeld(
+  queue: Pick<WorkQueue, "renew">,
+  withinMs: number,
+): Promise<void> {
+  await Promise.all(
+    [...(holds.get(queue) ?? [])].map(([held, timer]) => {
+      clearInterval(timer);
+      return queue.renew({ ...held, leaseMs: withinMs }).catch(() => undefined);
+    }),
+  );
 }

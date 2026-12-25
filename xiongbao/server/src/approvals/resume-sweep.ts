@@ -11,6 +11,7 @@ import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
 import {
+  approvalRequests,
   intelligenceChannelMappings,
   responsibilityRuns,
   routineRuns,
@@ -26,7 +27,7 @@ import {
 } from "../tenant/context";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
-import { claimInLine } from "./lines";
+import { claimInLine, linesOf, putInLine } from "./lines";
 import {
   ApprovalRecoveryBlockedError,
   type ApprovalResumeDependencies,
@@ -77,7 +78,10 @@ export type ResumablePipeline = {
     /** What the resumed turn answered; absent with `error` when it started and failed. */
     output?: string;
     error?: string;
-  }): Promise<unknown>;
+    /** false: the answer is recorded, and the rest of the plan is left to {@link advance}. */
+    drive?: boolean;
+  }): Promise<{ status: string }>;
+  advance(input: { tenantId: string; runId: string }): Promise<unknown>;
 };
 
 /**
@@ -169,11 +173,16 @@ export function createApprovalResumeTick(deps: {
 
   const leaseMs = deps.leaseMs ?? APPROVAL_LEASE_MS;
 
-  return async () => {
+  /** One decision, if one is due. True when it was put back with its line, and the next may be. */
+  const carryOne = async (): Promise<boolean> => {
+    let putBack = false;
     // An owner per claim: workers share this process, and one whose hold lapsed must not be able to
     // finish or release what another has claimed since.
     const approvalOwner = `${deps.approvalOwner}:${randomUUID()}`;
     let release: (() => void) | undefined;
+    // The rest of a crew's plan, driven once this decision is off the queue: it can run for hours, and
+    // the decision's lines (the person's computer, for one) are nothing it needs.
+    let crewGoesOn: (() => Promise<unknown>) | undefined;
     try {
       const [item] = await approvalQueue.claim({
         ...claimInLine("approval.resume"),
@@ -181,7 +190,7 @@ export function createApprovalResumeTick(deps: {
         leaseMs,
         limit: 1,
       });
-      if (!item) return;
+      if (!item) return putBack;
       release = holdWhileWorking(approvalQueue, {
         kind: item.kind,
         key: item.key,
@@ -201,6 +210,25 @@ export function createApprovalResumeTick(deps: {
                 approvalId: z.string().min(1),
               })
               .parse(item.payload);
+            if (item.payload.threadId === undefined) {
+              const [asked] = await database
+                .select({ action: approvalRequests.action })
+                .from(approvalRequests)
+                .where(
+                  and(
+                    eq(approvalRequests.id, input.approvalId),
+                    eq(approvalRequests.ownerUserId, input.ownerUserId),
+                  ),
+                )
+                .limit(1);
+              putBack = await putInLine(
+                approvalQueue,
+                item,
+                approvalOwner,
+                asked && linesOf(input.ownerUserId, asked.action),
+              );
+              if (putBack) return;
+            }
             /*
              * WF7: an action step of a crew run parked on this approval is carried on by the
              * pipeline itself, which calls the tool again with the identity it asked with, so the
@@ -478,17 +506,26 @@ export function createApprovalResumeTick(deps: {
                   )
                 : undefined;
               if (pipeline && parkedCrew && crewTenant)
-                await tell("crew", () =>
-                  runAsTenant(crewTenant, () =>
+                await tell("crew", async () => {
+                  const resumed = await runAsTenant(crewTenant, () =>
                     pipeline.resume({
                       tenantId: crewTenant,
                       runId: parkedCrew.runId,
                       ...(failure === undefined
                         ? { output: outcome.replyText }
                         : { error: failure }),
+                      drive: false,
                     }),
-                  ),
-                );
+                  );
+                  if (resumed.status === "running")
+                    crewGoesOn = () =>
+                      runAsTenant(crewTenant, () =>
+                        pipeline.advance({
+                          tenantId: crewTenant,
+                          runId: parkedCrew.runId,
+                        }),
+                      );
+                });
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.
               await tell("routine", async () => {
                 await database
@@ -668,7 +705,7 @@ export function createApprovalResumeTick(deps: {
             timestamp: new Date().toISOString(),
           }),
         );
-        return;
+        return putBack;
       }
       console.error(
         JSON.stringify({
@@ -679,6 +716,23 @@ export function createApprovalResumeTick(deps: {
       );
     } finally {
       release?.();
+      // Not waited for, so this worker takes the next decision. A plan cut off by a restart is closed by
+      // the pipeline's own recovery, as one a person started is.
+      void crewGoesOn?.().catch((error: unknown) =>
+        console.error(
+          JSON.stringify({
+            type: "pipeline-drive-failed",
+            reason: error instanceof Error ? error.message : String(error),
+            timestamp: new Date().toISOString(),
+          }),
+        ),
+      );
+    }
+    return putBack;
+  };
+  return async () => {
+    while (await carryOne()) {
+      // The next one due.
     }
   };
 }

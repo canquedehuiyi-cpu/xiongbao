@@ -1,8 +1,9 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import type { Database } from "../db/client";
-import { workItems } from "../db/schema/work";
-import { isPersonTenant, runAsTenant } from "../tenant/context";
-import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
+import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
+import {
+  DEFAULT_MAX_ATTEMPTS,
+  type WorkItem,
+  type WorkQueue,
+} from "../work/queue";
 import { OWN_COMPUTER_TOOLS } from "./policy";
 import type { ApprovalAction } from "./types";
 
@@ -15,7 +16,7 @@ import type { ApprovalAction } from "./types";
  * about something on a computer also stands in that person's computer's line: two turns there at once
  * end each other's desktop session, and a command that waits a minute behind another is given up.
  */
-const ATTEMPTS = {
+export const ATTEMPTS = {
   "approval.resume": DEFAULT_MAX_ATTEMPTS,
   "person.response": 1,
 };
@@ -28,7 +29,18 @@ export const claimInLine = (kind: keyof typeof ATTEMPTS) => ({
   inLineWith: ATTEMPTS,
 });
 
-/** The lines a decision stands in, kept in its work item's payload. */
+/**
+ * How long a server that stops goes on holding what it was carrying on. For the rest of a 10 or 15
+ * minute lease, its lines would stay closed until a desktop action allowed meanwhile is too old to run.
+ * A little longer than the dead turn's hold on its conversation: sooner, the retries, ten seconds apart,
+ * would use themselves up against it.
+ */
+export const LEAVE_WITHIN_MS = (TURN_LIMITS.lockTtlSeconds + 10) * 1000;
+
+/**
+ * The lines a decision stands in, kept in its work item's payload. The computer's is named after the
+ * person: a decision for a Bot with a computer of its own waits behind their own computer too.
+ */
 export const linesOf = (
   owner: string,
   action: Pick<ApprovalAction, "threadId" | "toolRef">,
@@ -38,61 +50,28 @@ export const linesOf = (
 });
 
 /**
- * Work left by the version before 0.2.29 names no line, so an upgrade with several of one
- * conversation waiting would start them together. Named here, once, before the loops start.
+ * Work a server before 0.2.29 saved names no line, and in a rolling upgrade one may still be saving it
+ * beside this one. The first claim names it and puts it back, for the next claim to keep in line. The
+ * queue hands out what has been due longest, so whatever else is unnamed is named before anything put
+ * back here, due a second later, is run.
  *
- * WHOSE WORK IS WAITING IS ALL THAT IS ASKED AS `platform`: nobody is signed in at start-up, and a
- * person's frame sees no rows but their own. Each person's work is then named in their own frame,
- * from their own approvals, and only where the payload agrees with the stamp, the same test the loops
- * put a claimed item to (`runInStampedTenant`). A row that names somebody else, or is nobody's, is
- * left for them to end.
+ * NOBODY'S WORK IS LOOKED FOR ACROSS PEOPLE. The queue's own claim hands the item out, and the loops
+ * call this in the frame of the person stamped on the row, after the same checks that let them run it.
  */
-export async function nameLines(database: Database): Promise<void> {
-  const unnamed = and(
-    isNull(workItems.finishedAt),
-    sql`not (${workItems.payload} ? 'threadId')`,
-  );
-  const waiting = await runAsTenant("platform", () =>
-    database
-      .selectDistinct({ tenantId: workItems.tenantId })
-      .from(workItems)
-      .where(and(inArray(workItems.kind, Object.keys(ATTEMPTS)), unnamed)),
-  );
-  for (const { tenantId } of waiting) {
-    if (!isPersonTenant(tenantId)) continue;
-    const theirs = (kind: keyof typeof ATTEMPTS) =>
-      and(
-        eq(workItems.kind, kind),
-        eq(workItems.tenantId, tenantId),
-        sql`${workItems.payload}->>'ownerUserId' = ${tenantId}`,
-        unnamed,
-      );
-    await runAsTenant(tenantId, async () => {
-      await database
-        .update(workItems)
-        .set({
-          payload: sql`${workItems.payload} || jsonb_build_object('threadId', ${workItems.payload}->'question'->'threadId')`,
-        })
-        .where(
-          and(
-            theirs("person.response"),
-            sql`${workItems.payload}->'question' ? 'threadId'`,
-          ),
-        );
-      await database.execute(sql`
-        update "work_items"
-        set "payload" = "work_items"."payload"
-          || jsonb_build_object('threadId', "asked"."action"->'threadId')
-          || case when "asked"."action"->>'toolRef' ~ ${OWN_COMPUTER_TOOLS.source}
-            then jsonb_build_object('computer', "work_items"."payload"->'ownerUserId')
-            else '{}'::jsonb end
-        from "approval_requests" as "asked"
-        where ${theirs("approval.resume")}
-          and "asked"."tenant_id" = ${tenantId}
-          and "asked"."owner_user_id" = ${tenantId}
-          and "asked"."id" = "work_items"."payload"->>'approvalId'
-          and "asked"."action" ? 'threadId'
-      `);
-    });
-  }
+export async function putInLine(
+  queue: Pick<WorkQueue, "release">,
+  item: Pick<WorkItem, "kind" | "key" | "payload">,
+  claimedBy: string,
+  lines: { threadId: string; computer?: string } | undefined,
+): Promise<boolean> {
+  if (item.payload.threadId !== undefined || !lines?.threadId) return false;
+  await queue.release({
+    kind: item.kind,
+    key: item.key,
+    owner: claimedBy,
+    delayMs: 1_000,
+    uncounted: true,
+    payload: lines,
+  });
+  return true;
 }

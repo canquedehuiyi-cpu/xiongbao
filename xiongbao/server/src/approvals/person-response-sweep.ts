@@ -10,7 +10,7 @@ import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
-import { claimInLine } from "./lines";
+import { claimInLine, putInLine } from "./lines";
 import { resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
@@ -68,7 +68,9 @@ export function createPersonResponseTick(deps: {
     actorFor,
   } = deps;
   const leaseMs = 10 * 60_000;
-  return async () => {
+  /** One answer, if one is due. True when it was put back with its line, and the next may be. */
+  const carryOne = async (): Promise<boolean> => {
+    let putBack = false;
     // An owner per claim, as the approval resume loop's: several workers share this process.
     const personResponseOwner = `${deps.personResponseOwner}:${randomUUID()}`;
     let release: (() => void) | undefined;
@@ -79,7 +81,7 @@ export function createPersonResponseTick(deps: {
         leaseMs,
         limit: 1,
       });
-      if (!item) return;
+      if (!item) return putBack;
       release = holdWhileWorking(approvalQueue, {
         kind: item.kind,
         key: item.key,
@@ -103,6 +105,13 @@ export function createPersonResponseTick(deps: {
               throw new ApprovalRefusedError(
                 "The saved question owner does not match.",
               );
+            putBack = await putInLine(
+              approvalQueue,
+              item,
+              personResponseOwner,
+              { threadId: payload.question.threadId },
+            );
+            if (putBack) return;
             await authoriseQuestion(payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,
@@ -213,6 +222,12 @@ export function createPersonResponseTick(deps: {
       );
     } finally {
       release?.();
+    }
+    return putBack;
+  };
+  return async () => {
+    while (await carryOne()) {
+      // The next one due.
     }
   };
 }
