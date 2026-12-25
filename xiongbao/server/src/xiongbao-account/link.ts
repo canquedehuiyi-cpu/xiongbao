@@ -1,0 +1,414 @@
+import { createHash, randomBytes } from "node:crypto";
+import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
+import { z } from "zod";
+import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
+import type { Database } from "../db/client";
+import {
+  accounts,
+  revokedAccess,
+  sessions,
+  users,
+  verifications,
+  xiongbaoAccountLinks,
+} from "../db/schema";
+import { ACCOUNT_RELEASED, ACCOUNT_REVOKER } from "../platform/store";
+import { asPlatform } from "../tenant/context";
+import {
+  type AccountClient,
+  AccountRefusedError,
+  AccountUnreachableError,
+  type AccountUser,
+} from "./client";
+import { isAccountEmail } from "./identity";
+import { workspaceUsed } from "./workspace-use";
+
+/**
+ * 给原来用邮箱注册的人绑定熊宝账号：绑好以后，用熊宝账号登录就进他原来的工作区。
+ *
+ * 两边都要证明是本人，缺一不可，从不看邮箱像不像：
+ * - 原来的账户：登录着，并且再输一次密码。没有密码的（第三方登录），要刚刚登录过。
+ * - 熊宝账号：去 AIGC 登录一次，带回一次性票据，由服务端去换。
+ * 换到以后还要本人看清账号名、点一次确认。发起、换票、确认必须是同一次登录。
+ *
+ * 绑定只加一条对应关系：不动原来的密码、数据和套餐。一边已经对应着别人就拒绝，不合并、不改绑。
+ * 唯一的例外是用熊宝账号登录时自动建出来、还没用过的空工作区：它让出账号，本身留着不删。
+ */
+
+/** 从发起到确认最多多久。 */
+export const LINK_MS = 15 * 60_000;
+/** 没有密码的人，登录多久以内算刚刚登录过。 */
+export const FRESH_SIGN_IN_MS = 10 * 60_000;
+const PASSWORD_TRIES = 5;
+
+export type LinkRefusal =
+  | "password"
+  | "too_many_tries"
+  | "sign_in_again"
+  | "sso_required"
+  | "expired"
+  | "already_linked"
+  | "account_taken"
+  | "account_in_use";
+
+export class LinkRefusedError extends Error {
+  override name = "LinkRefusedError";
+  constructor(readonly code: LinkRefusal) {
+    super(`account link refused: ${code}`);
+  }
+}
+
+/** 从 AIGC 回来时的结果；`confirm` 是等本人确认，其余是没成的原因。 */
+export type LinkArrival =
+  | "confirm"
+  | "expired"
+  | "mismatch"
+  | "disabled"
+  | "unavailable";
+
+export type LinkSession = {
+  id: string;
+  userId: string;
+  email: string;
+  createdAt: Date;
+};
+
+const attemptValue = z.object({
+  sessionId: z.string(),
+  account: z.object({ id: z.string(), userName: z.string() }).optional(),
+});
+type Attempt = z.infer<typeof attemptValue>;
+
+/*
+ * 没走完的绑定记在 Better Auth 的 `verifications` 里，每人最多一条，新的顶掉旧的。只存口令的摘要，
+ * 口令本身在浏览器的 HttpOnly cookie 里。
+ */
+const attemptId = (userId: string) => `xiongbao-link:${userId}`;
+const triesId = (userId: string) => `xiongbao-link-tries:${userId}`;
+const identifierOf = (token: string) =>
+  `xiongbao-link:${createHash("sha256").update(token).digest("hex")}`;
+
+export type AccountLinking = ReturnType<typeof createAccountLinking>;
+
+export function createAccountLinking(deps: {
+  database: Database;
+  client: Pick<AccountClient, "exchange">;
+  /** 这个请求登录着的人，密码对不对。 */
+  passwordMatches: (headers: Headers, password: string) => Promise<boolean>;
+  /** 公司要求只走单点登录时不能绑：那会多出一条绕过它的登录。 */
+  ssoRequired: () => Promise<boolean>;
+  now?: () => Date;
+}) {
+  const { database } = deps;
+  const now = () => deps.now?.() ?? new Date();
+
+  /** 这一条绑定，还没过期的。 */
+  const live = (token: string) =>
+    and(
+      eq(verifications.identifier, identifierOf(token)),
+      gt(verifications.expiresAt, now()),
+    );
+
+  const linkOf = async (userId: string) => {
+    const [link] = await database
+      .select()
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, userId))
+      .limit(1);
+    return link;
+  };
+
+  async function hasPassword(userId: string): Promise<boolean> {
+    const [credential] = await database
+      .select({ password: accounts.password })
+      .from(accounts)
+      .where(
+        and(eq(accounts.userId, userId), eq(accounts.providerId, "credential")),
+      )
+      .limit(1);
+    return !!credential?.password;
+  }
+
+  /** 先记一次再核对，同时猜很多个也只算得到几次。 */
+  async function countTry(userId: string): Promise<void> {
+    const expired = sql`${verifications.expiresAt} <= ${now()}`;
+    const [tries] = await database
+      .insert(verifications)
+      .values({
+        id: triesId(userId),
+        identifier: triesId(userId),
+        value: "1",
+        expiresAt: new Date(now().getTime() + LINK_MS),
+      })
+      .onConflictDoUpdate({
+        target: verifications.id,
+        set: {
+          value: sql`case when ${expired} then '1' else (${verifications.value}::int + 1)::text end`,
+          expiresAt: sql`case when ${expired} then excluded.expires_at else ${verifications.expiresAt} end`,
+        },
+      })
+      .returning({ value: verifications.value });
+    if (Number(tries?.value) > PASSWORD_TRIES)
+      throw new LinkRefusedError("too_many_tries");
+  }
+
+  return {
+    /** 设置页要画的：绑着哪个账号、要不要输密码、有没有等确认的。 */
+    status: (session: LinkSession, token: string | undefined) =>
+      asPlatform(async () => {
+        const link = await linkOf(session.userId);
+        const [attempt] = token
+          ? await database
+              .select({ value: verifications.value })
+              .from(verifications)
+              .where(
+                and(
+                  eq(verifications.id, attemptId(session.userId)),
+                  live(token),
+                ),
+              )
+              .limit(1)
+          : [];
+        const held = attempt && attemptValue.parse(JSON.parse(attempt.value));
+        return {
+          account: link
+            ? { userName: link.userName, disabled: link.disabled }
+            : null,
+          /** 这个工作区本来就是用熊宝账号登录时建的，没有别的登录方式要绑。 */
+          native: isAccountEmail(session.email),
+          password: await hasPassword(session.userId),
+          pending:
+            !link && held?.account && held.sessionId === session.id
+              ? { userName: held.account.userName }
+              : null,
+        };
+      }),
+
+    /** 证明原来的账户是本人，答这次绑定的口令。 */
+    start: (session: LinkSession, headers: Headers, password?: string) =>
+      asPlatform(async () => {
+        const { userId } = session;
+        if (isAccountEmail(session.email) || (await linkOf(userId)))
+          throw new LinkRefusedError("already_linked");
+        if (await deps.ssoRequired())
+          throw new LinkRefusedError("sso_required");
+        if (await hasPassword(userId)) {
+          await countTry(userId);
+          if (!password || !(await deps.passwordMatches(headers, password)))
+            throw new LinkRefusedError("password");
+        } else if (
+          session.createdAt.getTime() <
+          now().getTime() - FRESH_SIGN_IN_MS
+        )
+          throw new LinkRefusedError("sign_in_again");
+        const token = randomBytes(32).toString("hex");
+        const attempt = {
+          identifier: identifierOf(token),
+          value: JSON.stringify({ sessionId: session.id } satisfies Attempt),
+          expiresAt: new Date(now().getTime() + LINK_MS),
+        };
+        await database
+          .insert(verifications)
+          .values({ id: attemptId(userId), ...attempt })
+          .onConflictDoUpdate({ target: verifications.id, set: attempt });
+        await database
+          .delete(verifications)
+          .where(eq(verifications.id, triesId(userId)));
+        return token;
+      }),
+
+    /**
+     * 从 AIGC 带着票据回来：换成账号，记在这次绑定上，等本人确认。不登录、不建用户。
+     *
+     * 只认第一个账号。后来又来一个不同的，说明中间有人塞进了别的登录链接，整次作废。
+     */
+    arrive: (token: string, ticket: string): Promise<LinkArrival> =>
+      asPlatform(async () => {
+        const [open] = await database
+          .select({ id: verifications.id })
+          .from(verifications)
+          .where(live(token))
+          .limit(1);
+        if (!open) return "expired";
+        let account: AccountUser | undefined;
+        try {
+          account = await deps.client.exchange(ticket);
+        } catch (error) {
+          if (error instanceof AccountUnreachableError) return "unavailable";
+          if (!(error instanceof AccountRefusedError)) throw error;
+          if (error.reason === "disabled") return "disabled";
+          // 刷新了带着旧票据的那一页：账号已经记下的话照常往下走。
+        }
+        if (account?.disabled) return "disabled";
+        return database.transaction(async (transaction) => {
+          const [attempt] = await transaction
+            .select()
+            .from(verifications)
+            .where(live(token))
+            .for("update");
+          if (!attempt) return "expired";
+          const value = attemptValue.parse(JSON.parse(attempt.value));
+          if (!account) return value.account ? "confirm" : "expired";
+          if (value.account && value.account.id !== account.id) {
+            await transaction
+              .delete(verifications)
+              .where(eq(verifications.id, attempt.id));
+            return "mismatch";
+          }
+          const { id, userName } = account;
+          await transaction
+            .update(verifications)
+            .set({
+              value: JSON.stringify({
+                ...value,
+                account: { id, userName },
+              } satisfies Attempt),
+            })
+            .where(eq(verifications.id, attempt.id));
+          return "confirm";
+        });
+      }),
+
+    async cancel(session: LinkSession): Promise<void> {
+      await asPlatform(() =>
+        database
+          .delete(verifications)
+          .where(eq(verifications.id, attemptId(session.userId))),
+      );
+    },
+
+    /**
+     * 本人确认，绑上。整件事在一笔事务里，这次绑定用掉就没了；重复点、几个标签页一起点，答的都是同一个结果。
+     */
+    async confirm(
+      session: LinkSession,
+      token: string | undefined,
+    ): Promise<{ userName: string }> {
+      const { userId } = session;
+      if (await asPlatform(deps.ssoRequired))
+        throw new LinkRefusedError("sso_required");
+      const outcome = await asPlatform(() =>
+        commitWithAudit(database, async (audit, transaction) => {
+          const [attempt] = token
+            ? await transaction
+                .delete(verifications)
+                .where(
+                  and(eq(verifications.id, attemptId(userId)), live(token)),
+                )
+                .returning({ value: verifications.value })
+            : [];
+          const { sessionId, account } = attempt
+            ? attemptValue.parse(JSON.parse(attempt.value))
+            : {};
+          if (!account || sessionId !== session.id) {
+            const [done] = await transaction
+              .select({ userName: xiongbaoAccountLinks.userName })
+              .from(xiongbaoAccountLinks)
+              .where(eq(xiongbaoAccountLinks.userId, userId));
+            return done ?? ("expired" as const);
+          }
+          return claim(audit, transaction, userId, account);
+        }),
+      );
+      if (typeof outcome === "string") throw new LinkRefusedError(outcome);
+      return outcome;
+    },
+  };
+}
+
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+/** 接下来这笔事务里的语句换到谁的帧里跑。事务一结束就失效。 */
+const actAs = (transaction: Transaction, tenant: string) =>
+  transaction.execute(sql`select set_config('app.tenant_id', ${tenant}, true)`);
+
+/**
+ * 把账号对应到这个人。每个人、每个账号都只能有一条对应，由表上的主键和唯一约束把关；抢输了就重看一遍
+ * 是谁占着，再决定是同一件事还是冲突。
+ */
+async function claim(
+  audit: AuditStore,
+  transaction: Transaction,
+  userId: string,
+  account: { id: string; userName: string },
+): Promise<{ userName: string } | LinkRefusal> {
+  const { userName } = account;
+  for (let round = 0; round < 5; round += 1) {
+    const held = await transaction
+      .select()
+      .from(xiongbaoAccountLinks)
+      .where(
+        or(
+          eq(xiongbaoAccountLinks.userId, userId),
+          eq(xiongbaoAccountLinks.accountId, account.id),
+        ),
+      )
+      .for("update");
+    const mine = held.find((link) => link.userId === userId);
+    if (mine)
+      return mine.accountId === account.id ? { userName } : "already_linked";
+    const [holder] = held;
+    if (holder) {
+      const refused = await release(transaction, holder.userId);
+      if (refused) return refused;
+    }
+    const [linked] = await transaction
+      .insert(xiongbaoAccountLinks)
+      .values({ tenantId: userId, userId, accountId: account.id, userName })
+      .onConflictDoNothing()
+      .returning({ userId: xiongbaoAccountLinks.userId });
+    if (!linked) continue;
+    await actAs(transaction, userId);
+    await recordAuditEvent(audit, {
+      eventType: "identity.linked",
+      targetType: "identity_link",
+      targetId: userId,
+      actorUserId: userId,
+      payload: {
+        actor: userId,
+        provider: "xiongbao-account",
+        ...(holder ? { releasedEmptyWorkspace: holder.userId } : {}),
+      },
+    });
+    return { userName };
+  }
+  throw new Error("account link kept changing hands");
+}
+
+/**
+ * 让一个自动建出来、还没用过的工作区把账号让出来。它的用户和内容都留着，只是登录不了；这个账号以后没了
+ * 对应，会再回到它。别人的、用过的、管理员停用的都不动，答拒绝的原因。
+ */
+async function release(
+  transaction: Transaction,
+  userId: string,
+): Promise<LinkRefusal | undefined> {
+  const [holder] = await transaction
+    .select({ email: users.email, revokedBy: revokedAccess.revokedBy })
+    .from(users)
+    .leftJoin(
+      revokedAccess,
+      eq(revokedAccess.email, sql`lower(${users.email})`),
+    )
+    .where(eq(users.id, userId));
+  if (!holder || !isAccountEmail(holder.email)) return "account_taken";
+  const byAccount = [ACCOUNT_REVOKER, ACCOUNT_RELEASED];
+  if (holder.revokedBy && !byAccount.includes(holder.revokedBy))
+    return "account_taken";
+  await actAs(transaction, userId);
+  const used = await workspaceUsed(transaction, userId);
+  await actAs(transaction, "platform");
+  if (used) return "account_in_use";
+  await transaction
+    .delete(xiongbaoAccountLinks)
+    .where(eq(xiongbaoAccountLinks.userId, userId));
+  await transaction
+    .insert(revokedAccess)
+    .values({ email: holder.email.toLowerCase(), revokedBy: ACCOUNT_RELEASED })
+    .onConflictDoUpdate({
+      target: revokedAccess.email,
+      set: { revokedBy: ACCOUNT_RELEASED },
+      setWhere: inArray(revokedAccess.revokedBy, byAccount),
+    });
+  await transaction.delete(sessions).where(eq(sessions.userId, userId));
+  return undefined;
+}

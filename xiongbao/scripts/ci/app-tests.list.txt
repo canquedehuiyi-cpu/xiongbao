@@ -695,4 +695,5 @@ tests/workbench-tokens.test.ts
 tests/working-now.test.tsx
 tests/working-spinner.test.tsx
 tests/wp32-status-shots.test.tsx
+tests/xiongbao-account-link.test.tsx
 vite-listen-port.test.ts

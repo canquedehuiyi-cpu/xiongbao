@@ -632,6 +632,13 @@ function SignScreen() {
                 size="lg"
               />
             ) : null}
+            {options?.xiongbaoAccount &&
+            options.emailPassword &&
+            !accountOnly ? (
+              <p className="mt-2 text-center text-muted-foreground text-xs">
+                以前用邮箱注册过？先用邮箱登录，再到「设置」里绑定。
+              </p>
+            ) : null}
             {options?.xiongbaoAccount && !accountOnly ? (
               <div className="mt-3">{orDivider}</div>
             ) : null}

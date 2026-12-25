@@ -1042,5 +1042,6 @@ tests/work-queue.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
+tests/xiongbao-account-link.integration.test.ts
 tests/xiongbao-package-skill-copy.test.ts
 tests/xiongbao-package.test.ts

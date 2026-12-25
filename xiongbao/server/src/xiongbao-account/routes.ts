@@ -1,6 +1,7 @@
 import { type Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { AccountRefusedError, AccountUnreachableError } from "./client";
+import type { createLinkArrival } from "./link-routes";
 import type { AccountService } from "./service";
 
 /**
@@ -30,12 +31,14 @@ export function pagePath(value: string | undefined): string | undefined {
 }
 
 export function createAccountRoutes(deps: {
-  service: Pick<AccountService, "enter">;
+  service: Pick<AccountService, "enter" | "closed">;
   /** 给这个用户开一个会话，答要写进响应的 `Set-Cookie`。 */
   openSession: (userId: string, request: Request) => Promise<string[]>;
   loginUrl: string;
   /** 页面所在的地址。 */
   appUrl: string;
+  /** 从 AIGC 回来的可能是在绑定现有账户，不是登录（`link-routes.ts`）。 */
+  linking?: ReturnType<typeof createLinkArrival>;
 }) {
   const routes = new Hono();
   const page = (path: string) => new URL(path, `${deps.appUrl}/`).toString();
@@ -50,6 +53,7 @@ export function createAccountRoutes(deps: {
   });
 
   routes.get("/start", (context) => {
+    if (context.req.query("link") === undefined) deps.linking?.forget(context);
     const back = pagePath(context.req.query("redirect"));
     if (back)
       setCookie(context, RETURN_COOKIE, back, {
@@ -67,10 +71,18 @@ export function createAccountRoutes(deps: {
     const ticket = context.req.query("aigc_ticket") ?? "";
     const asked = pagePath(context.req.query("redirect"));
     const remembered = pagePath(getCookie(context, RETURN_COOKIE));
+    const linked = await deps.linking?.arrive(
+      context,
+      TICKET.test(ticket) ? ticket : undefined,
+    );
+    if (linked) return linked;
     if (!TICKET.test(ticket)) return refuse(context, "expired");
     try {
       const userId = await deps.service.enter(ticket);
-      for (const cookie of await deps.openSession(userId, context.req.raw))
+      const cookies = await deps.openSession(userId, context.req.raw);
+      if (await deps.service.closed(userId))
+        return refuse(context, "unavailable");
+      for (const cookie of cookies)
         context.header("set-cookie", cookie, { append: true });
     } catch (error) {
       if (error instanceof AccountRefusedError)

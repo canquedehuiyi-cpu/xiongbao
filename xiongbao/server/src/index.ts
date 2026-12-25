@@ -21,7 +21,7 @@ import {
   proactiveAdmin,
   summaryCallRefusal,
 } from "./admin/controls";
-import { fixSettings } from "./admin/settings-store";
+import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   type AcpTurnStarter,
   acpPermissionRequestOf,
@@ -803,6 +803,12 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { repeatAfterEach } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
+import { createAccountLinking } from "./xiongbao-account/link";
+import {
+  createLinkArrival,
+  createLinkProof,
+  createLinkRoutes,
+} from "./xiongbao-account/link-routes";
 import { ACCOUNT_ROUTE, createAccountRoutes } from "./xiongbao-account/routes";
 import { createAccountService } from "./xiongbao-account/service";
 import { createAccountSessions } from "./xiongbao-account/session";
@@ -5243,6 +5249,8 @@ await startupLifecycle.run(async (startup) => {
     config.xiongbaoAccount && betterAuth
       ? createAccountSessions(betterAuth)
       : undefined;
+  const ssoOnly = async () =>
+    (await createEnterpriseStore(database).settings()).ssoRequired;
   const accountService =
     config.xiongbaoAccount && accountSessions
       ? createAccountService({
@@ -5253,6 +5261,7 @@ await startupLifecycle.run(async (startup) => {
           ...(config.xiongbaoAccount.plans
             ? { plans: config.xiongbaoAccount.plans }
             : {}),
+          ssoRequired: ssoOnly,
           onDisabled: async (userId) => {
             await phoneTaskRunner?.cancel(userId);
           },
@@ -7708,16 +7717,41 @@ await startupLifecycle.run(async (startup) => {
   );
 
   // 熊宝账号登录：没有会话，凭 AIGC 给的一次性票据进来。
-  if (config.xiongbaoAccount && accountService && accountSessions)
+  if (
+    config.xiongbaoAccount &&
+    betterAuth &&
+    accountService &&
+    accountSessions
+  ) {
+    const appUrl = config.appUrl ?? config.publicUrl ?? "http://localhost:3010";
+    // 原来用邮箱注册的人，在设置里把熊宝账号绑到自己现有的账户上。
+    const proof = createLinkProof(betterAuth);
+    const linking = createAccountLinking({
+      database,
+      client: createAccountClient(config.xiongbaoAccount),
+      passwordMatches: proof.passwordMatches,
+      ssoRequired: ssoOnly,
+    });
     app.route(
       ACCOUNT_ROUTE,
       createAccountRoutes({
         service: accountService,
         openSession: accountSessions.openSession,
         loginUrl: config.xiongbaoAccount.loginUrl,
-        appUrl: config.appUrl ?? config.publicUrl ?? "http://localhost:3010",
+        appUrl,
+        linking: createLinkArrival({ linking, appUrl }),
       }),
     );
+    app.route(
+      `${ACCOUNT_ROUTE}/link`,
+      createLinkRoutes({
+        linking,
+        requireUser: createRequireUser(auth as AuthService, roleRepository),
+        sessionOf: proof.sessionOf,
+        appUrl,
+      }),
+    );
+  }
   // 熊宝手机服务端的 MCP 入口：没有会话，凭部署的服务密钥，替请求头里写明的熊宝账号来。
   if (config.phoneTasks && accountService && phoneTaskStore && phoneTaskRunner)
     app.route(

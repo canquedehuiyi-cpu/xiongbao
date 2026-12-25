@@ -13,5 +13,20 @@
     "file": "server/src/phone-tasks/mcp-routes.ts",
     "text": "熊宝账号",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/settings/xiongbao-account.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/lib/xiongbao-account/queries.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/xiongbao-account/link-routes.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   }
 ]

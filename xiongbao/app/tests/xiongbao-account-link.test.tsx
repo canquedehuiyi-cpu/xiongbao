@@ -1,0 +1,163 @@
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  test,
+} from "bun:test";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  linkProblem,
+  XiongbaoAccountSection,
+} from "@/components/settings/xiongbao-account";
+import type { AccountLink } from "@/lib/xiongbao-account/queries";
+import { queryClient } from "@/query-client";
+import { settleReactWork } from "./settle-react-work";
+
+/** 设置里的「熊宝账号」一节：先证明原来的账户，回来后看清是哪个账号再确认。 */
+
+beforeAll(() => GlobalRegistrator.register());
+afterAll(async () => {
+  await settleReactWork();
+  GlobalRegistrator.unregister();
+});
+
+const originalFetch = global.fetch;
+const NONE: AccountLink = {
+  account: null,
+  native: false,
+  password: true,
+  pending: null,
+};
+let offered = true;
+let link = NONE;
+let posted: { path: string; body: unknown }[] = [];
+let answer: (path: string) => Response = () => Response.json({});
+
+beforeEach(() => {
+  queryClient.clear();
+  offered = true;
+  link = NONE;
+  posted = [];
+  answer = () => Response.json({});
+  global.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/capabilities")
+        return Response.json({
+          xiongbaoAccount: offered ? { only: false } : null,
+        });
+      if (path === "/api/xiongbao-account/link") return Response.json({ link });
+      posted.push({ path, body: JSON.parse(String(init?.body)) });
+      return answer(path);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+});
+afterEach(() => {
+  cleanup();
+  global.fetch = originalFetch;
+});
+
+const left: string[] = [];
+const draw = (
+  problem?: Parameters<typeof XiongbaoAccountSection>[0]["problem"],
+) =>
+  render(
+    <QueryClientProvider client={queryClient}>
+      <XiongbaoAccountSection
+        onLeave={(address) => left.push(address)}
+        problem={problem}
+      />
+    </QueryClientProvider>,
+  );
+const person = () => userEvent.setup({ document });
+
+test("输了密码才去熊宝账号那边登录；密码不对就说明，不离开", async () => {
+  const view = draw();
+  await person().click(await view.findByRole("button", { name: "绑定" }));
+  const dialog = within(await view.findByRole("dialog"));
+  const go = dialog.getByRole("button", { name: "去登录熊宝账号" });
+  expect((go as HTMLButtonElement).disabled).toBe(true);
+  answer = () =>
+    Response.json({ error: "密码不对，请再试一次。" }, { status: 403 });
+  await person().type(dialog.getByLabelText("这个账户现在的密码"), "wrong");
+  await person().click(go);
+  expect((await dialog.findByRole("alert")).textContent).toBe(
+    "密码不对，请再试一次。",
+  );
+  expect(left).toEqual([]);
+
+  answer = () => Response.json({ next: "/api/xiongbao-account/start?link=1" });
+  await person().click(go);
+  await waitFor(() =>
+    expect(left).toEqual(["/api/xiongbao-account/start?link=1"]),
+  );
+  expect(posted.at(-1)).toEqual({
+    path: "/api/xiongbao-account/link/start",
+    body: { password: "wrong" },
+  });
+});
+
+test("回来后写明是哪个账号，点了确认才绑", async () => {
+  link = { ...NONE, pending: { userName: "小王" } };
+  const view = draw();
+  expect((await view.findByText(/要绑定「小王」吗/)).textContent).toContain(
+    "不是你自己的账号，请取消",
+  );
+  expect(posted).toEqual([]);
+  answer = () => {
+    link = { ...NONE, account: { userName: "小王", disabled: false } };
+    return Response.json({ account: { userName: "小王" } });
+  };
+  await person().click(view.getByRole("button", { name: "确认绑定" }));
+  await view.findByText(/已绑定「小王」/);
+  expect(posted).toEqual([
+    { path: "/api/xiongbao-account/link/confirm", body: {} },
+  ]);
+  expect(view.queryByRole("button")).toBeNull();
+});
+
+test("冲突时照服务端的话说，回到没绑的样子", async () => {
+  link = { ...NONE, pending: { userName: "小王" } };
+  const view = draw();
+  answer = () => {
+    link = NONE;
+    return Response.json(
+      { error: "这个熊宝账号已经属于另一个账户，不能再绑定到这里。" },
+      { status: 409 },
+    );
+  };
+  await person().click(await view.findByRole("button", { name: "确认绑定" }));
+  expect((await view.findByRole("alert")).textContent).toContain(
+    "已经属于另一个账户",
+  );
+  await view.findByRole("button", { name: "绑定" });
+});
+
+test("没接熊宝账号的部署、本来就用熊宝账号建的工作区，不画这一节", async () => {
+  offered = false;
+  const without = draw();
+  await settleReactWork();
+  expect(without.container.textContent).toBe("");
+  cleanup();
+  queryClient.clear();
+  offered = true;
+  link = { ...NONE, native: true };
+  const native = draw();
+  await waitFor(() => expect(native.container.textContent).toBe(""));
+});
+
+test("没成的原因只认自己写的那几种", async () => {
+  expect(linkProblem("mismatch")).toBe("mismatch");
+  for (const other of ["toString", "<b>", "", undefined, 1])
+    expect(linkProblem(other)).toBeUndefined();
+  const view = draw("mismatch");
+  expect((await view.findByRole("alert")).textContent).toContain(
+    "中途换了另一个熊宝账号",
+  );
+});

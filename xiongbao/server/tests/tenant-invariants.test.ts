@@ -350,7 +350,14 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/work/queue.ts": { 'runAsTenant("platform"': 6 },
   // 熊宝账号：来的人还没有会话，凭一次性票据或部署的服务密钥，所以按账号 id 找对应用户、建用户、开会话和
   // 巡查该核对谁都在 `platform` 帧；换套餐、留痕和更新对应关系在这个人自己的帧里。
-  "src/xiongbao-account/service.ts": { "asPlatform(": 5 },
+  // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
+  // `set_config` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
+  "src/xiongbao-account/link.ts": {
+    "asPlatform(": 6,
+    "set_config('app.tenant_id', ${tenant}": 1,
+  },
+  "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
+  "src/xiongbao-account/service.ts": { "asPlatform(": 7 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
 };
 

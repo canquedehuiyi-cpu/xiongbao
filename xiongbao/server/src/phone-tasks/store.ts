@@ -17,6 +17,7 @@ import {
   type PhoneTaskSource,
   phoneTasks,
   threads,
+  xiongbaoAccountLinks,
 } from "../db/schema";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import { asPlatform, runAsTenant } from "../tenant/context";
@@ -30,7 +31,8 @@ export type PhoneTaskRefusal =
   | "request_conflict"
   | "too_many_active"
   | "daily_limit"
-  | "monthly_limit";
+  | "monthly_limit"
+  | "account_unavailable";
 
 export class PhoneTaskRefusedError extends Error {
   override name = "PhoneTaskRefusedError";
@@ -169,6 +171,13 @@ export function createPhoneTaskStore(deps: {
       try {
         return await runAsTenant(ownerId, () =>
           database.transaction(async (transaction) => {
+            // 账号刚绑到别的账户上（`xiongbao-account/link.ts`）：别把任务留在让出来的空工作区里，重试会到新的那边。
+            const [linked] = await transaction
+              .select({ userId: xiongbaoAccountLinks.userId })
+              .from(xiongbaoAccountLinks)
+              .where(eq(xiongbaoAccountLinks.userId, ownerId))
+              .for("share");
+            if (!linked) throw new PhoneTaskRefusedError("account_unavailable");
             await quota.assertCapacityWithin(
               transaction,
               ownerId,

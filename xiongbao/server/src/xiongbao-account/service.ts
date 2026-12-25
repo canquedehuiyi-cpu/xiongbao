@@ -2,12 +2,14 @@ import { and, desc, eq, exists, gt, lt, lte, or } from "drizzle-orm";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
+  revokedAccess,
   sessions,
   subscriptions,
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
 import {
+  ACCOUNT_RELEASED,
   ACCOUNT_REVOKER,
   restoreTenant,
   suspendTenant,
@@ -20,12 +22,13 @@ import {
   AccountUnreachableError,
   type AccountUser,
 } from "./client";
-import { accountEmail, asAccountProvisioner } from "./identity";
+import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
  *
- * - 从不按邮箱合并：本站注册不验证邮箱，按邮箱认人等于让别人占号。
+ * - 从不按邮箱合并：本站注册不验证邮箱，按邮箱认人等于让别人占号。原来就有账户的人自己来绑（`link.ts`）。
+ * - 绑在原有账户上的（`bound`）只多一条登录的路：账号停用就关这条路，原来的登录、数据和套餐都不动。
  * - 停用以账号服务为准。每分钟重查一批（{@link AccountService.sweep}），停用后几分钟内退出登录、停掉任务。
  * - 账号服务连不上时，已登录的人照常用；新登录和手机新任务要等它恢复。
  */
@@ -54,6 +57,8 @@ export function createAccountService(deps: {
   auditStore?: AuditStore;
   /** 会员档位对应的套餐；没有就不动套餐。 */
   plans?: ReadonlyMap<string, string>;
+  /** 公司是不是要求只走单点登录；只管绑在原有账户上的人。 */
+  ssoRequired?: () => Promise<boolean>;
   /** 一个人刚因账号停用而停：把他手上的手机任务也停掉。 */
   onDisabled?: (userId: string) => Promise<void>;
   now?: () => Date;
@@ -63,16 +68,21 @@ export function createAccountService(deps: {
 
   const linkOf = (accountId: string) =>
     asPlatform(async () => {
-      const [link] = await database
-        .select()
+      const [row] = await database
+        .select({ link: xiongbaoAccountLinks, email: users.email })
         .from(xiongbaoAccountLinks)
+        .innerJoin(users, eq(users.id, xiongbaoAccountLinks.userId))
         .where(eq(xiongbaoAccountLinks.accountId, accountId))
         .limit(1);
-      return link;
+      return row && { ...row.link, bound: !isAccountEmail(row.email) };
     });
+  type Link = NonNullable<Awaited<ReturnType<typeof linkOf>>>;
 
   async function audit(
-    eventType: "platform.tenant_suspended" | "platform.tenant_restored",
+    eventType:
+      | "platform.tenant_suspended"
+      | "platform.tenant_restored"
+      | "auth.sessions_revoked",
     userId: string,
   ) {
     const store = deps.auditStore;
@@ -101,14 +111,22 @@ export function createAccountService(deps: {
   }
 
   /** 先停人、再记下已停：中途断了，下次巡查会再来一遍。 */
-  async function disable(userId: string): Promise<void> {
-    await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
+  async function disable({ userId, bound }: Link): Promise<void> {
+    // 分不清哪次登录走的是熊宝账号，所以都退出；绑定的人可以用原来的方式再登录。
+    if (bound)
+      await asPlatform(() =>
+        database.delete(sessions).where(eq(sessions.userId, userId)),
+      );
+    else await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
     await deps.onDisabled?.(userId);
-    await audit("platform.tenant_suspended", userId);
+    await audit(
+      bound ? "auth.sessions_revoked" : "platform.tenant_suspended",
+      userId,
+    );
     await mark(userId, { disabled: true, checkedAt: now() });
   }
 
-  async function userFor(account: AccountUser): Promise<string> {
+  async function linkFor(account: AccountUser): Promise<Link> {
     const email = accountEmail(account.id);
     /** 专用地址只有这里能建，所以找到的一定是这个账号上次没建完的用户。 */
     const existing = () =>
@@ -134,18 +152,34 @@ export function createAccountService(deps: {
     }
     const id = userId;
     await runAsTenant(id, () =>
-      database
-        .insert(xiongbaoAccountLinks)
-        .values({
-          tenantId: id,
-          userId: id,
-          accountId: account.id,
-          userName: account.userName,
-          checkedAt: now(),
-        })
-        .onConflictDoNothing(),
+      database.transaction(async (transaction) => {
+        const [linked] = await transaction
+          .insert(xiongbaoAccountLinks)
+          .values({
+            tenantId: id,
+            userId: id,
+            accountId: account.id,
+            userName: account.userName,
+            checkedAt: now(),
+          })
+          .onConflictDoNothing()
+          .returning({ userId: xiongbaoAccountLinks.userId });
+        // 以前让出过账号（`link.ts`），现在又对应回来。和上面一起提交，免得解除了之后那次让出。
+        if (linked)
+          await transaction
+            .delete(revokedAccess)
+            .where(
+              and(
+                eq(revokedAccess.email, email),
+                eq(revokedAccess.revokedBy, ACCOUNT_RELEASED),
+              ),
+            );
+      }),
     );
-    return id;
+    // 正好同时被绑到原有账户上的话，以那条为准。
+    const link = await linkOf(account.id);
+    if (!link) throw new Error("account link was not written");
+    return link;
   }
 
   async function setPlan(userId: string, planId: string): Promise<void> {
@@ -215,20 +249,21 @@ export function createAccountService(deps: {
     }
   }
 
-  /** 把账号服务刚答的这个人落到本站：停用就停人并抛错，正常就建好或更新，答本站用户 id。 */
-  async function settle(account: AccountUser): Promise<string> {
-    const link = await linkOf(account.id);
+  /** 把账号服务刚答的这个人落到本站：停用就停人并抛错，正常就建好或更新，答他的对应。 */
+  async function settle(account: AccountUser): Promise<Link> {
+    const known = await linkOf(account.id);
     if (account.disabled) {
-      if (link && !link.disabled) await disable(link.userId);
-      else if (link) await mark(link.userId, { checkedAt: now() });
+      if (known && !known.disabled) await disable(known);
+      else if (known) await mark(known.userId, { checkedAt: now() });
       throw new AccountRefusedError("disabled");
     }
-    const userId = link?.userId ?? (await userFor(account));
-    if (link?.disabled) {
+    const link = known ?? (await linkFor(account));
+    const { userId, bound } = link;
+    if (link.disabled && !bound) {
       await restoreTenant(database, userId, ACCOUNT_REVOKER);
       await audit("platform.tenant_restored", userId);
     }
-    await syncPlan(userId, account.id);
+    if (!bound) await syncPlan(userId, account.id);
     await mark(userId, {
       disabled: false,
       userName: account.userName,
@@ -237,11 +272,11 @@ export function createAccountService(deps: {
     // 管理员在本站停用的人，账号正常也不放行。
     if (await isAccessRevoked(database, userId))
       throw new AccountRefusedError("disabled");
-    return userId;
+    return link;
   }
 
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
-  async function recheck(accountId: string): Promise<string> {
+  async function recheck(accountId: string): Promise<Link> {
     let account: AccountUser;
     try {
       account = await client.user(accountId);
@@ -260,8 +295,16 @@ export function createAccountService(deps: {
   return {
     /** 用一次性票据换本站用户 id。 */
     async enter(ticket: string): Promise<string> {
-      return settle(await client.exchange(ticket));
+      const { userId, bound } = await settle(await client.exchange(ticket));
+      // 公司后来要求只走单点登录：先前绑上的这条路也一起关。
+      const { ssoRequired } = deps;
+      if (bound && ssoRequired && (await asPlatform(ssoRequired)))
+        throw new AccountRefusedError("disabled");
+      return userId;
     },
+
+    /** 开好会话再问一次：同一刻账号被绑走、或被停用的，这个会话不能交给浏览器。 */
+    closed: (userId: string) => isAccessRevoked(database, userId),
 
     /** 手机服务端替这个账号来：答他在本站是谁，第一次来就建好。 */
     async resolve(accountId: string): Promise<LinkedAccount> {
@@ -275,7 +318,7 @@ export function createAccountService(deps: {
         return { userId: link.userId, verified: true };
       }
       try {
-        return { userId: await recheck(accountId), verified: true };
+        return { userId: (await recheck(accountId)).userId, verified: true };
       } catch (error) {
         if (!(error instanceof AccountUnreachableError) || !link) throw error;
         if (link.disabled || (await isAccessRevoked(database, link.userId)))
