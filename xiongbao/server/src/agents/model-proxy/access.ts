@@ -3,7 +3,7 @@ import type {
   AcpOpenModel,
   AcpRuntime,
 } from "../../../../shared/acp";
-import type { AgentModelTokens } from "./token";
+import { AGENT_MODEL_TOKEN_TTL_MS, type AgentModelTokens } from "./token";
 import type { ModelWire } from "./upstream";
 
 /**
@@ -71,7 +71,10 @@ export function createAcpModelAccess(options: {
           model,
           wire,
           expiresAt,
-          ...(voidBefore === undefined ? {} : { voidBefore }),
+          // Every pass lasts as long as every other, so the void ones expire by then.
+          ...(voidBefore === undefined
+            ? {}
+            : { voidExpiringBy: voidBefore + AGENT_MODEL_TOKEN_TTL_MS }),
         };
       } catch {
         return null;

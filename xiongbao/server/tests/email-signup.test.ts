@@ -238,9 +238,10 @@ describe("email and password registration", () => {
         query: { disableCookieCache: true },
       }),
     );
+  const roles = createRoleRepository(database);
   const guard = new Hono().get(
     "/",
-    createRequireUser(auth as AuthService, createRoleRepository(database)),
+    createRequireUser(auth as AuthService, roles),
     (context) => context.text("in"),
   );
   const guarded = (cookie: string) =>
@@ -300,6 +301,11 @@ describe("email and password registration", () => {
         );
         expect((await whoIs(cookie))?.user.id).toBe(userId);
         expect((await guarded(cookie)).status).toBe(403);
+        // Who they are is still known to what works for them unattended: a goal's or an automation's
+        // run asks, then finds the ban and ends as skipped. Finding nobody, it would count as failed.
+        expect(
+          await runAsTenant("platform", () => roles.rolesForUser(userId)),
+        ).toEqual(["user"]);
         await runAsTenant("platform", () =>
           database.insert(sessions).values({
             id: late,

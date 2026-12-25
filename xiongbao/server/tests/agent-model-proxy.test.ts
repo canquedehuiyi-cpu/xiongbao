@@ -12,6 +12,7 @@ import {
 } from "../src/agents/model-proxy/proxy";
 import {
   AGENT_MODEL_TOKEN_PREFIX,
+  AGENT_MODEL_TOKEN_TTL_MS,
   createAgentModelTokens,
 } from "../src/agents/model-proxy/token";
 import type { AgentUpstream } from "../src/models/runtime-resolver";
@@ -782,7 +783,9 @@ describe("what acp.open carries", () => {
     });
     const issuedAt = async () => {
       const open = await access.issue({ ...who, harness: "codex" });
-      expect(open?.voidBefore).toBe(returned.at);
+      // What the device goes by: every pass void since the return expires by then, this one later.
+      expect(open?.voidExpiringBy).toBe(returned.at + AGENT_MODEL_TOKEN_TTL_MS);
+      expect(open?.expiresAt).toBeGreaterThan(open?.voidExpiringBy ?? 0);
       return passes.verify(open?.token)?.issuedAt ?? 0;
     };
     expect(await issuedAt()).toBeGreaterThan(returned.at);

@@ -67,6 +67,7 @@ import {
   createRequireUser,
   type RoleRepository,
   requireAdmin,
+  rolesForRequest,
 } from "./auth/guards";
 import type { IdentityProviderStore } from "./auth/identity-provider-store";
 import { desktopAuthPage } from "./auth/native-browser";
@@ -863,8 +864,10 @@ export function createApp(
         }),
       );
       const roles = session?.user
-        ? ((await asIdentityLayer(() =>
-            roleRepository?.rolesForUser(session.user.id),
+        ? ((await asIdentityLayer(
+            () =>
+              roleRepository &&
+              rolesForRequest(roleRepository, session.user.id),
           )) ?? [])
         : [];
       if (!roles.includes("admin")) {

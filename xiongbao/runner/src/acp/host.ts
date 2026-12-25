@@ -105,9 +105,9 @@ import { permissionFacts } from "./paths";
  * temporary folder that is deleted when its process goes away, never the owner's `~/.codex`. The
  * pass lives in the process's environment, so a process is kept only while it is still good: one that
  * has run to within `MODEL_REFRESH_MS` of its pass's expiry, and is idle, is replaced by the next open
- * that brings a new one, and one whose pass that open says is void (`voidBefore`) is replaced even in
- * the middle of a turn. An open with no `model` (an older server, an employee with no model of its own)
- * starts the agent on the owner's own settings, as before.
+ * that brings a new one, and one whose pass that open says is void (`voidExpiringBy`) is replaced even
+ * in the middle of a turn. An open with no `model` (an older server, an employee with no model of its
+ * own) starts the agent on the owner's own settings, as before.
  *
  * SESSIONS. Each employee's session id for a thread is remembered for the life of the runner. When a new process
  * starts for a thread and the agent can load sessions, the remembered id (else the server's
@@ -244,8 +244,6 @@ type Proc = {
   /** The pass the process was started with, and when it stops working (its environment is fixed). */
   modelToken?: string;
   modelExpiresAt?: number;
-  /** The `voidBefore` its open named: a later one means the pass it holds is void. */
-  modelVoidBefore?: number;
   /** Removes what was made for the process alone (Codex's temporary home). */
   cleanup?: () => void;
   workdir: string;
@@ -320,14 +318,14 @@ function modelOf(harness: AcpHarness, value: unknown): AcpOpenModel | null {
   const moment = (at: unknown) =>
     typeof at === "number" && Number.isFinite(at) ? at : undefined;
   const expiresAt = moment(value.expiresAt);
-  const voidBefore = moment(value.voidBefore);
+  const voidExpiringBy = moment(value.voidExpiringBy);
   return {
     baseUrl,
     token,
     model,
     wire: value.wire as AcpModelWire,
     ...(expiresAt === undefined ? {} : { expiresAt }),
-    ...(voidBefore === undefined ? {} : { voidBefore }),
+    ...(voidExpiringBy === undefined ? {} : { voidExpiringBy }),
   };
 }
 
@@ -877,8 +875,6 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
     if (model) {
       proc.modelToken = model.token;
       if (model.expiresAt !== undefined) proc.modelExpiresAt = model.expiresAt;
-      if (model.voidBefore !== undefined)
-        proc.modelVoidBefore = model.voidBefore;
     }
     proc.ready = (async () => {
       // Made inside the process's own start, so a process that is retired meanwhile still removes it.
@@ -965,7 +961,10 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
       proc.modelToken !== model.token &&
       proc.modelExpiresAt !== undefined &&
       (deps.now ?? Date.now)() > proc.modelExpiresAt - MODEL_REFRESH_MS;
-    const voided = (model?.voidBefore ?? 0) > (proc?.modelVoidBefore ?? 0);
+    const voided =
+      proc !== undefined &&
+      model?.voidExpiringBy !== undefined &&
+      (proc.modelExpiresAt ?? 0) <= model.voidExpiringBy;
     if (
       proc &&
       (proc.key !== key ||

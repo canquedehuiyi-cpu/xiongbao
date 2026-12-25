@@ -165,7 +165,11 @@ import {
 } from "./auth/dev-actor";
 import { createEntra, withEntraBearer } from "./auth/entra";
 import type { AuthService } from "./auth/guards";
-import { createRequireUser, createRoleRepository } from "./auth/guards";
+import {
+  createRequireUser,
+  createRoleRepository,
+  rolesForRequest,
+} from "./auth/guards";
 import { createIdentityProviderStore } from "./auth/identity-provider-store";
 import { createOrganizationAuth } from "./auth/organization";
 import { organizationUserStore } from "./auth/organization-store";
@@ -1413,7 +1417,8 @@ await startupLifecycle.run(async (startup) => {
       singleUser: config.singleUser,
       getSession: async (headers) =>
         (await asPlatform(() => auth?.api.getSession({ headers }))) ?? null,
-      rolesForUser: (id) => asPlatform(() => roleRepository.rolesForUser(id)),
+      rolesForUser: (id) =>
+        asPlatform(() => rolesForRequest(roleRepository, id)),
     });
   // Each computer is pushed its network policy on the way to the action that woke it, because a
   // computer refuses every connection until one arrives (see `withPolicyPushOnWake`).

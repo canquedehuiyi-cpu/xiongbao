@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray, like } from "drizzle-orm";
 import { AGENT_MODEL_ROUTE } from "../src/agents/model-proxy/proxy";
+import { AGENT_MODEL_TOKEN_TTL_MS } from "../src/agents/model-proxy/token";
 import { createAgentModelService } from "../src/agents/model-proxy/wiring";
 import { reconcileDirectoryState } from "../src/auth/scim";
 import { createCredentialStore, encryptSecret } from "../src/credentials";
@@ -430,8 +431,9 @@ describe("the model proxy against the real tables", () => {
     const from = Date.now();
     await restoreTenant(database, tenantA);
     const model = await issue();
-    expect(model?.voidBefore).toBeGreaterThanOrEqual(from);
-    expect(model?.voidBefore).toBeLessThanOrEqual(Date.now());
+    const voidBy = model?.voidExpiringBy ?? 0;
+    expect(voidBy).toBeGreaterThanOrEqual(from + AGENT_MODEL_TOKEN_TTL_MS);
+    expect(voidBy).toBeLessThan(model?.expiresAt ?? 0);
   });
 
   test("deleting the employee takes its pass away at once", async () => {

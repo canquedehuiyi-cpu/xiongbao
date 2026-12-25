@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, type SQL } from "drizzle-orm";
 import type { Context, MiddlewareHandler } from "hono";
 import type { Database } from "../db/client";
 import { userRoles } from "../db/schema";
@@ -34,29 +34,38 @@ export type AuthService = {
 };
 
 export type RoleRepository = {
+  /** The roles somebody holds, whether or not their account is off. */
   rolesForUser: (userId: string) => Promise<XiongBaoRole[]>;
+  /**
+   * What a request signed in as this person may do: nothing while their account is off. A ban deletes
+   * the sign-ins there are, but not one written at that very moment, and this is what that one runs
+   * into. Only for requests: work that runs by itself asks about the ban on its own, to end as skipped
+   * and not as failed. Absent where nobody can be banned, and `rolesForUser` answers.
+   */
+  rolesForRequest?: (userId: string) => Promise<XiongBaoRole[]>;
 };
+
+/** {@link RoleRepository.rolesForRequest}, or its stand-in. */
+export const rolesForRequest = (repository: RoleRepository, userId: string) =>
+  (repository.rolesForRequest ?? repository.rolesForUser)(userId);
 
 export type AppVariables = {
   actor: AuthenticatedActor;
 };
 
 export function createRoleRepository(database: Database): RoleRepository {
-  return {
-    rolesForUser: async (userId) => {
-      const records = await database
-        .select({ role: userRoles.role })
-        .from(userRoles)
-        /*
-         * Nobody has a role while their account is off. A ban deletes the sign-ins there are; one
-         * being written at that very moment is not among them, and this is what it runs into.
-         */
-        .where(
-          and(eq(userRoles.userId, userId), accessNotRevoked(userRoles.userId)),
-        );
+  const roles = async (userId: string, condition?: SQL) => {
+    const records = await database
+      .select({ role: userRoles.role })
+      .from(userRoles)
+      .where(and(eq(userRoles.userId, userId), condition));
 
-      return records.map((record) => record.role);
-    },
+    return records.map((record) => record.role);
+  };
+  return {
+    rolesForUser: (userId) => roles(userId),
+    rolesForRequest: (userId) =>
+      roles(userId, accessNotRevoked(userRoles.userId)),
   };
 }
 
@@ -84,7 +93,7 @@ export function createRequireUser(
     const roles = session.user.role
       ? [session.user.role]
       : await runAsTenant("platform", () =>
-          roleRepository.rolesForUser(session.user.id),
+          rolesForRequest(roleRepository, session.user.id),
         );
     const role = roles.includes("admin")
       ? "admin"
