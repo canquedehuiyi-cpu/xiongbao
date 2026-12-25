@@ -360,9 +360,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
   "src/xiongbao-account/service.ts": { "asPlatform(": 8 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
-  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。
+  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 5 },
+  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 6 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
   "src/xiongbao-account/only.ts": { "asPlatform(": 4 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
