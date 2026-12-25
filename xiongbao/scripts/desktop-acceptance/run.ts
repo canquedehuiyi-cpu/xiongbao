@@ -3,9 +3,10 @@
  * app, a stand-in server on 127.0.0.1 and a test window. No model, no real server, and no picture leaves
  * the machine. How to use it, and what it leaves out: README.md in this directory.
  *
- *   bun scripts/desktop-acceptance/run.ts [--port 4780] [--out DIR] [--items 1,2,6] [--auto]
+ *   bun scripts/desktop-acceptance/run.ts [--port 4780] [--out DIR] [--items 1,2,6] [--auto] [--crowd 200]
  *
  * `--auto`: the script presses the stop key and moves the mouse itself (CI, or nobody at the machine).
+ * `--crowd`: with so many more windows open, as on a slow computer (see focus-check.ts).
  *
  * `DESKTOP_ACCEPTANCE_PASS` is the last line only when every item asked for passed.
  */
@@ -14,6 +15,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { aroundLines, overLines } from "./around.ts";
 import {
   ACTOR,
   BOT,
@@ -27,15 +29,27 @@ import {
   waitFor,
 } from "./items.ts";
 import { type DeviceResult, startStandIn } from "./stand-in.ts";
-import { openTestWindow, type TestWindow } from "./window.ts";
+import { type Around, openTestWindow, type TestWindow } from "./window.ts";
 
 export const PASS = "DESKTOP_ACCEPTANCE_PASS";
 export const FAIL = "DESKTOP_ACCEPTANCE_FAIL";
 
+/** A step the device did not do, and what was around the test window right after. */
+export type Trouble = {
+  action: string;
+  error: string;
+  ms: number;
+  around: Around;
+};
+
 /** The report's text: every item, every check, and what a run on one machine did not show. */
 export function report(
   version: string | null,
-  results: readonly { item: Item; checks: readonly Check[] }[],
+  results: readonly {
+    item: Item;
+    checks: readonly Check[];
+    troubles?: readonly Trouble[];
+  }[],
 ): { text: string; passed: boolean } {
   const good = (checks: readonly Check[]) =>
     checks.length > 0 && checks.every((check) => check.ok);
@@ -43,7 +57,7 @@ export function report(
     results.length > 0 && results.every(({ checks }) => good(checks));
   const lines = [
     `熊宝设备端本机验收，设备端版本 ${version ?? "没有读到"}`,
-    ...results.flatMap(({ item, checks }) => [
+    ...results.flatMap(({ item, checks, troubles = [] }) => [
       "",
       `第 ${item.number} 项 ${item.title}：${good(checks) ? "通过" : "没通过"}`,
       ...checks.flatMap((check) => [
@@ -52,6 +66,13 @@ export function report(
           ? []
           : [`      实际看到：${JSON.stringify(check.seen)}`]),
       ]),
+      // Steps are refused on purpose too: worth reading only in an item that did not pass.
+      ...(good(checks)
+        ? []
+        : troubles.flatMap(({ action, error, ms, around }) => [
+            `  没做成的一步：${action}，${ms} 毫秒，${error}`,
+            ...aroundLines(around).map((line) => `      ${line}`),
+          ])),
       `  本机测不到：${item.leftOut}`,
     ]),
     "",
@@ -122,8 +143,12 @@ function options(argv: string[]) {
       out: { type: "string" },
       items: { type: "string" },
       auto: { type: "boolean", default: false },
+      crowd: { type: "string", default: "0" },
     },
   });
+  const crowd = Number(values.crowd);
+  if (!Number.isInteger(crowd) || crowd < 0 || crowd > 500)
+    throw new Error("--crowd 要是 0 到 500 的整数。");
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65_535)
     throw new Error("--port 要是 1 到 65535 的整数。");
@@ -137,6 +162,7 @@ function options(argv: string[]) {
   return {
     port,
     items,
+    crowd,
     auto: values.auto,
     out: resolve(values.out ?? join(tmpdir(), `xiongbao-acceptance-${stamp}`)),
   };
@@ -147,7 +173,7 @@ async function main(): Promise<number> {
     say("本机验收只能在 Windows 上跑。");
     return 2;
   }
-  const { port, items, auto, out } = options(process.argv.slice(2));
+  const { port, items, crowd, auto, out } = options(process.argv.slice(2));
   mkdirSync(out, { recursive: true });
   const log = join(out, "details.jsonl");
   const standIn = startStandIn({ port });
@@ -178,6 +204,9 @@ async function main(): Promise<number> {
     const savedTo = join(out, "保存的文字.txt");
     window = await openTestWindow(out, savedTo);
     const version = await window.deviceVersion();
+    if (crowd > 0) await window.crowd(crowd);
+    const witness = window;
+    let troubles: Trouble[] = [];
     const hands = createHands({
       stops: standIn.stops,
       window,
@@ -185,12 +214,17 @@ async function main(): Promise<number> {
       pictures: join(out, "图片"),
       savedTo,
       async act(action, payload) {
+        const started = Date.now();
         const result = await standIn.act(action, payload);
+        const ms = Date.now() - started;
+        const around = result.ok ? undefined : await witness.around();
+        if (around)
+          troubles.push({ action, error: result.error ?? "", ms, around });
         // The session's token is only good in this run, but a log is for sending on.
         const { session: _session, token: _token, ...asked } = payload;
         appendFileSync(
           log,
-          `${JSON.stringify({ action, asked, result: forLog(result) })}\n`,
+          `${JSON.stringify({ action, asked, ms, result: forLog(result), ...(around ? { around } : {}) })}\n`,
         );
         return result;
       },
@@ -200,10 +234,16 @@ async function main(): Promise<number> {
         ? "设备端已连上，开始验收。"
         : "设备端已连上，开始验收。除非我让你动，请不要碰鼠标和键盘。",
     );
-    const results: { item: Item; checks: Check[] }[] = [];
+    const covered = overLines(await witness.around());
+    if (covered.length > 0) {
+      say("注意：有别的窗口压在测试窗口上，盖住的地方设备端会拒绝点击。");
+      for (const line of covered) say(`  ${line}`);
+    }
+    const results: { item: Item; checks: Check[]; troubles: Trouble[] }[] = [];
     for (const item of items) {
       say(`第 ${item.number} 项 ${item.title}……`);
-      results.push({ item, checks: await runItem(item, hands) });
+      troubles = [];
+      results.push({ item, checks: await runItem(item, hands), troubles });
     }
     await hands.end();
 

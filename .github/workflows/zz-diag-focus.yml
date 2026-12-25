@@ -26,4 +26,8 @@ jobs:
       - run: bun desktop-device/scripts/fetch-agent-desktop.ts --triple x86_64-pc-windows-msvc --out "$env:RUNNER_TEMP/ad"
       - run: |
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-          bun scripts/ci/zz-diag-focus.ts (Get-ChildItem "$env:RUNNER_TEMP/ad" -Filter '*.exe' | Select-Object -First 1).FullName "$env:RUNNER_TEMP/out"
+          $helper = (Get-ChildItem "$env:RUNNER_TEMP/ad" -Filter '*.exe' | Select-Object -First 1).FullName
+          bun scripts/desktop-acceptance/focus-check.ts --engine $helper --out "$env:RUNNER_TEMP/plain"
+          "exit $LASTEXITCODE"
+          bun scripts/desktop-acceptance/focus-check.ts --engine $helper --out "$env:RUNNER_TEMP/busy" --reproduce
+          exit $LASTEXITCODE

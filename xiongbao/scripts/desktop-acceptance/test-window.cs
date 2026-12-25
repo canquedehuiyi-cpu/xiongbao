@@ -29,13 +29,25 @@ static class Native {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EachWindow each, IntPtr extra);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder text, int size);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder text, int size);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr window, int index);
+  [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr window, out uint colour, out byte alpha, out uint flags);
+  [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] public static extern bool SystemParametersInfo(uint action, uint extra, out uint value, uint flags);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect rect, int size);
+  [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] public static extern int DwmGetWindowNumber(IntPtr window, int attribute, out int value, int size);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 
   public static string Title(IntPtr window) {
     var text = new StringBuilder(512);
     GetWindowTextW(window, text, text.Capacity);
+    return text.ToString();
+  }
+  public static string ClassName(IntPtr window) {
+    var text = new StringBuilder(256);
+    GetClassNameW(window, text, text.Capacity);
     return text.ToString();
   }
 }
@@ -87,6 +99,21 @@ class DrawnButton : Panel {
   protected override void OnMouseDown(MouseEventArgs e) { Presses++; }
 }
 
+/// One of many windows open at once, as on a busy desktop: it never comes to the front by itself.
+class Bystander : Form {
+  public Bystander(Point at) {
+    Text = "桌面验收陪衬窗口";
+    StartPosition = FormStartPosition.Manual;
+    Bounds = new Rectangle(at, new Size(200, 100));
+  }
+  protected override bool ShowWithoutActivation { get { return true; } }
+  protected override CreateParams CreateParams { get {
+    var its = base.CreateParams;
+    its.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE: not in the taskbar either.
+    return its;
+  } }
+}
+
 class TestWindow : Form {
   public const string WindowTitle = "桌面验收测试窗口";
   readonly string savedTo;
@@ -104,9 +131,11 @@ class TestWindow : Form {
     // In pixels: the same layout at every display scale.
     Font = new Font("Microsoft YaHei", 18, GraphicsUnit.Pixel);
     StartPosition = FormStartPosition.Manual;
-    // Below the device's banner, which is at the top of the screen, and inside a 1024 x 768 one.
-    Location = new Point(12, 96);
     ClientSize = new Size(960, 560);
+    // At the bottom of the desktop, in the middle: below the device's banner, which is at the top, also on
+    // a 1024 x 768 screen, and away from the corners, where other programs like to float.
+    Rectangle desktop = Screen.PrimaryScreen.WorkingArea;
+    Location = new Point(Math.Max(desktop.Left, desktop.Left + (desktop.Width - Width) / 2), Math.Max(desktop.Top, desktop.Bottom - Height));
     KeyPreview = true;
 
     Controls.Add(new Label {
@@ -168,6 +197,71 @@ class TestWindow : Form {
     catch (Exception) { return ""; }
   }
 
+  /// What bears on bringing this window to the front and on pointing at it: the windows above it that lie
+  /// over it, top first, and how busy the desktop is. Programs, window classes and places only. This is for
+  /// sending on: never a title, never a picture.
+  Dictionary<string, object> Around() {
+    Native.Rect own;
+    Native.DwmGetWindowAttribute(Handle, 9, out own, 16);
+    Rectangle mine = Rectangle.FromLTRB(own.Left, own.Top, own.Right, own.Bottom);
+    var over = new List<object>();
+    int windows = 0;
+    bool above = true;
+    Native.EnumWindows(delegate(IntPtr window, IntPtr extra) { // front to back
+      if (Native.IsWindowVisible(window)) windows++;
+      if (window == Handle) above = false;
+      Native.Rect its;
+      if (!above || !Native.IsWindowVisible(window) || Native.IsIconic(window) || !Native.GetWindowRect(window, out its)) return true;
+      Rectangle place = Rectangle.FromLTRB(its.Left, its.Top, its.Right, its.Bottom);
+      if (Rectangle.Intersect(place, mine).IsEmpty) return true;
+      over.Add(Above(window, place));
+      return true;
+    }, IntPtr.Zero);
+    IntPtr front = Native.GetForegroundWindow();
+    uint wait;
+    Native.SystemParametersInfo(0x2000, 0, out wait, 0); // SPI_GETFOREGROUNDLOCKTIMEOUT
+    float dpi;
+    using (Graphics graphics = CreateGraphics()) dpi = graphics.DpiX;
+    int processes = 0;
+    foreach (Process process in Process.GetProcesses()) { processes++; process.Dispose(); }
+    return new Dictionary<string, object> {
+      { "frame", Place(mine) }, { "over", over },
+      { "front", new Dictionary<string, object> {
+        { "program", ProcessName(front) }, { "kind", Native.ClassName(front) }, { "testWindow", front == Handle },
+      } },
+      { "minimized", Native.IsIconic(Handle) },
+      { "windows", windows }, { "processes", processes },
+      { "desktop", Place(Screen.PrimaryScreen.WorkingArea) }, { "screens", Screen.AllScreens.Length },
+      { "scale", Math.Round(dpi / 96 * 100) }, { "foregroundLockMs", wait },
+    };
+  }
+
+  Dictionary<string, object> Above(IntPtr window, Rectangle place) {
+    var covers = new List<string>();
+    var parts = new Dictionary<string, Control> {
+      { "文字", editor }, { "画布", sheet }, { "长文", page }, { "消息", message }, { "发送", send }, { "画的发送", drawn },
+    };
+    foreach (var part in parts)
+      if (part.Value.RectangleToScreen(part.Value.ClientRectangle).IntersectsWith(place)) covers.Add(part.Key);
+    int style = Native.GetWindowLongW(window, -20), cloaked;
+    var traits = new List<string>();
+    if ((style & 0x8) != 0) traits.Add("置顶");
+    if ((style & 0x20) != 0) traits.Add("点击穿透");
+    if ((style & 0x80) != 0) traits.Add("工具窗口");
+    if ((style & 0x08000000) != 0) traits.Add("不抢焦点");
+    // 14: DWMWA_CLOAKED, there but not drawn, as a window on another virtual desktop is.
+    if (Native.DwmGetWindowNumber(window, 14, out cloaked, 4) == 0 && cloaked != 0) traits.Add("被系统隐藏");
+    if ((style & 0x80000) != 0) {
+      uint colour, flags; byte alpha;
+      bool told = Native.GetLayeredWindowAttributes(window, out colour, out alpha, out flags) && (flags & 2) != 0;
+      traits.Add(!told ? "分层" : alpha == 0 ? "全透明" : "不透明度 " + alpha * 100 / 255 + "%");
+    }
+    return new Dictionary<string, object> {
+      { "program", ProcessName(window) }, { "kind", Native.ClassName(window) }, { "place", Place(place) },
+      { "traits", traits }, { "covers", covers },
+    };
+  }
+
   /// The words of the device app's banner while it shows, or null.
   static string Banner(string starts) {
     string found = null;
@@ -208,7 +302,7 @@ class TestWindow : Form {
     return new Dictionary<string, object> {
       { "frame", Place(Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom)) },
       { "inFront", front == Handle },
-      { "front", ProcessName(front) + ": " + Native.Title(front) },
+      { "front", ProcessName(front) },
       { "minimized", WindowState == FormWindowState.Minimized },
       { "text", editor.Text },
       { "selected", editor.SelectedText },
@@ -242,6 +336,12 @@ class TestWindow : Form {
       message.Text = "";
       sheet.Lines.Clear();
       sheet.Invalidate();
+      return true;
+    }
+    if (verb == "around") return Around();
+    if (verb == "crowd") {
+      for (int i = 0, count = Number(command, "count"); i < count; i++)
+        new Bystander(new Point(4 * (i % 20), 4 * (i % 20))).Show();
       return true;
     }
     if (verb == "minimize") { WindowState = FormWindowState.Minimized; return true; }

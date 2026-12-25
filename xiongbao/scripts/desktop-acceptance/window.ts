@@ -12,7 +12,7 @@ export type WindowState = {
   /** The window as it is seen, which is what its picture shows. */
   frame: Rect;
   inFront: boolean;
-  /** What is in front, for whoever reads a failed run. */
+  /** The program in front, for whoever reads a failed run. */
   front: string;
   minimized: boolean;
   text: string;
@@ -36,8 +36,39 @@ export type WindowState = {
   banner: string | null;
 };
 
+/**
+ * What bears on bringing the test window to the front and on pointing at it. Programs, window classes
+ * and places only: it is for sending on, so no title and no picture is ever in it.
+ */
+export type Around = {
+  frame: Rect;
+  /** The windows above it that lie over it, top first. */
+  over: {
+    program: string;
+    /** The window's class. */
+    kind: string;
+    place: Rect;
+    traits: string[];
+    /** The parts of the test window it lies over. */
+    covers: string[];
+  }[];
+  front: { program: string; kind: string; testWindow: boolean };
+  minimized: boolean;
+  /** Visible windows on the whole desktop: agent-desktop goes through each of them at every look. */
+  windows: number;
+  processes: number;
+  desktop: Rect;
+  screens: number;
+  /** In percent. */
+  scale: number;
+  foregroundLockMs: number;
+};
+
 export type TestWindow = {
   state(ask?: { word?: string; pageWord?: string }): Promise<WindowState>;
+  around(): Promise<Around>;
+  /** Opens so many small windows more, which never come to the front. */
+  crowd(count: number): Promise<void>;
   scene(scene: { text?: string; page?: string }): Promise<void>;
   minimize(): Promise<void>;
   restore(): Promise<void>;
@@ -134,6 +165,10 @@ export async function openTestWindow(
 
   return {
     state: (more) => ask("state", more),
+    around: () => ask("around"),
+    crowd: async (count) => {
+      await ask("crowd", { count });
+    },
     scene: async ({ text = "", page = "" }) => {
       await ask("scene", { text, page });
     },

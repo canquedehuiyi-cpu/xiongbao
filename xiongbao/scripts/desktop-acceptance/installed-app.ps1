@@ -2,13 +2,15 @@
 # The local desktop acceptance on a CI machine: the installed device app, already paired to the stand-in
 # server (the pairing form is not part of it), and nobody at the mouse (`--auto`).
 #
-#   installed-app.ps1 -InstallDir DIR -Out DIR
+#   installed-app.ps1 -InstallDir DIR -Out DIR [-Items 1,2] [-Crowd 240]
 #
 # For a clean machine only: it refuses to start over an existing pairing, and removes its own.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$InstallDir,
-    [Parameter(Mandatory)][string]$Out
+    [Parameter(Mandatory)][string]$Out,
+    [int[]]$Items = 1..8,
+    [int]$Crowd = 0
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -25,7 +27,7 @@ $pairing | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $data 'device.js
 $env:XIONGBAO_DESKTOP_ENGINE = 'agent-desktop'
 $app = Start-Process -FilePath (Join-Path $InstallDir 'xiongbao-device.exe') -PassThru
 try {
-    bun (Join-Path $PSScriptRoot 'run.ts') --auto --port $port --out $Out
+    bun (Join-Path $PSScriptRoot 'run.ts') --auto --port $port --out $Out --items ($Items -join ',') --crowd $Crowd
     $code = $LASTEXITCODE
 } finally {
     Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue

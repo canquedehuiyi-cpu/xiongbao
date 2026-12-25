@@ -126,6 +126,50 @@ test("the log keeps neither pictures nor the titles of other windows", () => {
   expect(listed.output).toEqual({ windows: 2, testWindow: 1 });
 });
 
+test("an item that did not pass says what was over the test window; one that passed does not", () => {
+  const item = ITEMS[2]!;
+  const trouble = {
+    action: "desktop.click_at",
+    error: desktopMessage("covered"),
+    ms: 1234,
+    around: {
+      frame: { x: 24, y: 121, width: 976, height: 599 },
+      over: [
+        {
+          program: "floatbar",
+          kind: "FloatWnd",
+          place: { x: 0, y: 0, width: 300, height: 400 },
+          traits: ["置顶", "不透明度 50%"],
+          covers: ["文字"],
+        },
+      ],
+      front: { program: "floatbar", kind: "FloatWnd", testWindow: false },
+      minimized: false,
+      windows: 90,
+      processes: 300,
+      desktop: { x: 0, y: 0, width: 1920, height: 1040 },
+      screens: 2,
+      scale: 125,
+      foregroundLockMs: 200_000,
+    },
+  };
+  const told = (ok: boolean) =>
+    report("0.2.28", [
+      { item, checks: [{ label: "x", ok }], troubles: [trouble] },
+    ]).text;
+  for (const part of [
+    "desktop.click_at，1234 毫秒",
+    desktopMessage("covered"),
+    "前台：floatbar（FloatWnd）",
+    "压在测试窗口上：floatbar（FloatWnd），位置 (0, 0) 300×400，置顶、不透明度 50%，盖住了 文字",
+    "90 个可见窗口，300 个进程",
+    "2 块屏幕，缩放 125%",
+  ]) {
+    expect(told(false)).toContain(part);
+    expect(told(true)).not.toContain(part);
+  }
+});
+
 const RECT = { x: 100, y: 100, width: 200, height: 40 };
 const BUTTON = "0-1";
 const BOX = "0-2";
