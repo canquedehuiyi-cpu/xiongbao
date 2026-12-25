@@ -26,6 +26,7 @@ export function runnerQueueKind(target: DispatchTarget): string {
   return `runner.action/${target.tenantId}/${target.deviceId}`;
 }
 export const QUEUE_ATTENTION_THRESHOLD = 20;
+/** How long a sent action counts as under way without a word from the process that sent it. */
 const LEASE_MS = 120_000;
 const UNKNOWN = "outcome_unknown";
 /** A concluded action the device answered as failed, or that never reached it: nothing to check. */
@@ -79,6 +80,8 @@ export type QueuedAction = {
   action: string;
   payload: unknown;
   origin?: QueuedOrigin;
+  /** How long its caller would wait for the answer, kept for when the backlog sends it later. */
+  timeoutMs?: number;
 };
 /** A concluded queued action whose outcome is owed to the conversation that asked for it. */
 export type QueuedNotice = {
@@ -110,6 +113,9 @@ function originOf(value: unknown): QueuedOrigin | null {
   const toolCallId = field("toolCallId");
   return { botId, actorId, threadId, ...(toolCallId ? { toolCallId } : {}) };
 }
+/** An action that waited behind another until its caller's time ran out: withdrawn, never sent. */
+export const DEVICE_BUSY =
+  "这台设备一直在做别的操作，等到时间用完也没轮到这一步，所以没有执行，之后也不会自动执行。需要的话请重新发起。";
 /** What a paused device answers every new action with until its owner has checked and resumed it. */
 export const DEVICE_PAUSED =
   "这台设备已暂停：有一项操作可能已经执行，但没有收到结果。请设备的主人先在「设置 › 电脑与设备」里核查并恢复，再让员工继续操作这台设备。";
@@ -199,7 +205,12 @@ export type DeviceQueue = {
  * another owner. Losing a reply or a process leaves an explicit unknown receipt, not fresh work.
  * Device kinds have no purge job: completed identities continue to fence late retries.
  */
-export function createDeviceQueue(database: Database): DeviceQueue {
+export function createDeviceQueue(
+  database: Database,
+  /** Only for tests. */
+  options: { leaseMs?: number } = {},
+): DeviceQueue {
+  const leaseMs = options.leaseMs ?? LEASE_MS;
   type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
   const keyOf = (target: DispatchTarget, key: string) =>
     `${runnerQueueKind(target)}:${key}`;
@@ -255,6 +266,64 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         return body(tx);
       }),
     );
+  /**
+   * Send a claimed action, holding its lease until the answer. A command may take ten minutes; not
+   * renewed, its lease ran out first, and a command that went well was recorded as lost and paused the
+   * device. Only this process going away, or losing the database for the whole lease, lets it lapse.
+   */
+  const whileHeld = async <T>(
+    target: DispatchTarget,
+    key: string,
+    owner: string,
+    send: () => Promise<T>,
+  ): Promise<T> => {
+    const timer = setInterval(() => {
+      void runAsTenant(target.tenantId, () =>
+        database
+          .update(workItems)
+          .set({
+            leaseUntil: sql`now() + make_interval(secs => ${leaseMs / 1000})`,
+          })
+          .where(
+            and(
+              match(target, key),
+              eq(workItems.claimedBy, owner),
+              isNull(workItems.finishedAt),
+              sql`${workItems.leaseUntil} > now()`,
+            ),
+          ),
+      ).catch(() => undefined);
+    }, leaseMs / 3);
+    timer.unref?.();
+    try {
+      return await send();
+    } finally {
+      clearInterval(timer);
+    }
+  };
+  /** Take back an action this call queued and never sent. False when it was sent after all. */
+  const withdraw = (target: DispatchTarget, key: string, owner: string) =>
+    withDevice(target, async (tx) => {
+      const [row] = await tx
+        .update(workItems)
+        .set({
+          finishedAt: sql`now()`,
+          claimedBy: null,
+          leaseUntil: null,
+          updatedAt: sql`now()`,
+          lastError: FAILED,
+        })
+        .where(
+          and(
+            match(target, key),
+            eq(workItems.claimedBy, owner),
+            eq(workItems.attempts, 0),
+            isNull(workItems.finishedAt),
+          ),
+        )
+        .returning({ key: workItems.key });
+      return !!row;
+    });
   const assertUnpaused = async (tx: Transaction, target: DispatchTarget) => {
     const [unknown] = await tx
       .select({ key: workItems.key })
@@ -369,6 +438,7 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             payload: item.payload ?? null,
             fingerprint,
             ...(origin ? { origin } : {}),
+            ...(item.timeoutMs ? { timeoutMs: item.timeoutMs } : {}),
           },
           ...(heldFor
             ? {
@@ -496,7 +566,7 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             .update(workItems)
             .set({
               claimedBy: owner,
-              leaseUntil: sql`now() + make_interval(secs => ${LEASE_MS / 1000})`,
+              leaseUntil: sql`now() + make_interval(secs => ${leaseMs / 1000})`,
               attempts: 1,
               updatedAt: sql`now()`,
             })
@@ -511,11 +581,15 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             )
             .returning({ key: workItems.key });
           return !!row;
+        }).catch(async (error: unknown) => {
+          // The caller hears a refusal, so this must not be carried out once the device resumes.
+          await withdraw(target, item.key, owner).catch(() => undefined);
+          throw error;
         });
         if (claimed) {
           let output: T;
           try {
-            output = await execute();
+            output = await whileHeld(target, item.key, owner, execute);
           } catch (error) {
             /*
              * A failure the device reported, or one before anything was sent, is concluded as failed:
@@ -546,10 +620,17 @@ export function createDeviceQueue(database: Database): DeviceQueue {
           }
           return output;
         }
-        if (Date.now() >= deadline)
+        if (Date.now() >= deadline) {
+          /*
+           * Left waiting, it would run by itself later, hours after its caller was told it did not
+           * happen and may have done something else instead.
+           */
+          if (await withdraw(target, item.key, owner))
+            throw new DeviceDeliveryError(DEVICE_BUSY, false);
           throw new DeviceDeliveryError(
             "This action is already in flight; its result is not confirmed. It will not be replayed.",
           );
+        }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
     },
@@ -586,7 +667,7 @@ export function createDeviceQueue(database: Database): DeviceQueue {
             .set({
               claimedBy: owner,
               attempts: 1,
-              leaseUntil: sql`now() + make_interval(secs => ${LEASE_MS / 1000})`,
+              leaseUntil: sql`now() + make_interval(secs => ${leaseMs / 1000})`,
               updatedAt: sql`now()`,
             })
             .where(
@@ -600,18 +681,27 @@ export function createDeviceQueue(database: Database): DeviceQueue {
         });
         if (!item) return done;
         const key = item.key.slice(`${runnerQueueKind(target)}:`.length);
-        const body = item.payload as { action?: string; payload?: unknown };
+        const body = item.payload as {
+          action?: string;
+          payload?: unknown;
+          timeoutMs?: number;
+        };
         const lost = lostOutcome(String(body.action ?? ""));
         if (item.attempts !== 1) {
           await conclude(target, key, owner, null, lost);
           return done;
         }
         try {
-          const output = await execute({
-            key,
-            action: String(body.action ?? ""),
-            payload: body.payload,
-          });
+          const output = await whileHeld(target, key, owner, () =>
+            execute({
+              key,
+              action: String(body.action ?? ""),
+              payload: body.payload,
+              ...(typeof body.timeoutMs === "number"
+                ? { timeoutMs: body.timeoutMs }
+                : {}),
+            }),
+          );
           await conclude(target, key, owner, output);
         } catch {
           // Stops the drain either way: what waited after it may depend on it.

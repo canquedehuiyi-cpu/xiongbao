@@ -141,6 +141,12 @@ export type DeviceChannel = {
  * carries its own timeout.
  */
 const DEFAULT_DISPATCH_TIMEOUT_MS = 60_000;
+/**
+ * How long a stopped action's own answer is still waited for. A machine told to cancel says within a
+ * moment whether the command was stopped or had already finished; only one that says nothing leaves an
+ * unknown outcome, which pauses it for its owner to check.
+ */
+const STOP_ANSWER_MS = 5_000;
 
 type Pending = {
   /** The request's own device key: a reply is accepted only from the machine it went to. */
@@ -167,6 +173,8 @@ export function createDeviceChannel(options?: {
     credentialVersion?: string,
   ) => Promise<boolean>;
   validationIntervalMs?: number;
+  /** Only for tests: {@link STOP_ANSWER_MS}. */
+  stopAnswerMs?: number;
   /**
    * Called after every flush, drained or not, so the outcome of each action that waited for this
    * machine is told to the conversation that queued it. Its own failures never fail the flush.
@@ -208,6 +216,8 @@ export function createDeviceChannel(options?: {
     timeoutMs: number | undefined,
     actionId: string,
     caller?: AbortSignal,
+    /** The action has a receipt, so an unknown outcome would pause the device. */
+    receipted = false,
   ): Promise<T> => {
     if (caller?.aborted)
       throw new DeviceActionError(
@@ -249,13 +259,18 @@ export function createDeviceChannel(options?: {
       };
       const abort = () => {
         cancel();
-        drop(
-          id,
-          new DeviceActionError(
-            "The device action was stopped after dispatch; its outcome is unknown.",
-            true,
-          ),
-        );
+        const lost = () =>
+          drop(
+            id,
+            new DeviceActionError(
+              "The device action was stopped after dispatch; its outcome is unknown.",
+              true,
+            ),
+          );
+        const entry = pending.get(id);
+        if (!receipted || changesNothing(action) || !entry) return lost();
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(lost, options?.stopAnswerMs ?? STOP_ANSWER_MS);
       };
       caller?.addEventListener("abort", abort, { once: true });
       pending.set(id, {
@@ -332,7 +347,15 @@ export function createDeviceChannel(options?: {
       if (!queue || !connectionId) return 0;
       try {
         return await queue.drain(target, connectionId, (item) =>
-          sendDirect(target, item.action, item.payload, undefined, item.key),
+          sendDirect(
+            target,
+            item.action,
+            item.payload,
+            item.timeoutMs,
+            item.key,
+            undefined,
+            true,
+          ),
         );
       } finally {
         await options?.afterFlush?.(target).catch(() => undefined);
@@ -477,6 +500,7 @@ export function createDeviceChannel(options?: {
               action,
               payload,
               ...(origin ? { origin } : {}),
+              ...(timeoutMs ? { timeoutMs } : {}),
             });
             const receipt = await queue.receipt(target, key);
             if (receipt?.state === "completed") return receipt.output as T;
@@ -518,6 +542,7 @@ export function createDeviceChannel(options?: {
                     timeoutMs,
                     key,
                     caller,
+                    true,
                   ),
                 timeoutMs,
               )

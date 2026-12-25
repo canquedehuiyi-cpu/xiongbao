@@ -8,7 +8,11 @@ import {
   DeviceActionError,
   DeviceOfflineError,
 } from "../src/devices/channel";
-import { createDeviceQueue, DEVICE_PAUSED } from "../src/devices/queue";
+import {
+  createDeviceQueue,
+  DEVICE_BUSY,
+  DEVICE_PAUSED,
+} from "../src/devices/queue";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -215,6 +219,163 @@ test("a failure nobody classified still pauses the device", async () => {
     ),
   ).rejects.toThrow("socket hang up");
   expect(await queue.uncertain(target)).toBe(1);
+});
+
+/** A machine that answers only when the test says so, and what it was sent. */
+function heldMachine(
+  options: { leaseMs?: number; stopAnswerMs?: number } = {},
+) {
+  const target = {
+    tenantId: tenant,
+    deviceId: `pc-${randomUUID().slice(0, 8)}`,
+  };
+  const own = createDeviceQueue(database, { leaseMs: options.leaseMs });
+  const channel = createDeviceChannel({
+    queue: own,
+    stopAnswerMs: options.stopAnswerMs,
+  });
+  const frames: Record<string, unknown>[] = [];
+  const socket = {
+    send(value: string) {
+      frames.push(JSON.parse(value) as Record<string, unknown>);
+    },
+  };
+  const connect = () => channel.attach(target, socket);
+  return {
+    target,
+    channel,
+    queue: own,
+    connect,
+    commands: () =>
+      frames
+        .filter((frame) => frame.type === "action")
+        .map((frame) => (frame.payload as { command: string }).command),
+    cancelled: () => frames.some((frame) => frame.type === "cancel"),
+    answer: (command: string, reply: Exclude<Answer, "silent">) =>
+      channel.settle(target, {
+        type: "result",
+        id: frames.find(
+          (frame) =>
+            (frame.payload as { command?: string } | undefined)?.command ===
+            command,
+        )?.id,
+        ...reply,
+      }),
+    run: (command: string, timeoutMs?: number, caller?: AbortSignal) =>
+      channel.dispatch(target, "exec", { command }, timeoutMs, command, caller),
+  };
+}
+
+test("a command that outlasts its lease is still under way, and its answer is recorded as what happened", async () => {
+  const pc = heldMachine({ leaseMs: 300 });
+  pc.connect();
+  const build = pc.run("build");
+  await poll(async () => pc.commands().length === 1);
+  await Bun.sleep(800);
+  expect(await pc.queue.receipt(pc.target, "build")).toEqual({
+    state: "running",
+  });
+  pc.answer("build", { ok: true, output: { exitCode: 0 } });
+  expect(await build).toEqual({ exitCode: 0 });
+  expect(await pc.queue.receipt(pc.target, "build")).toMatchObject({
+    state: "completed",
+  });
+  expect(await pc.queue.uncertain(pc.target)).toBe(0);
+});
+
+test("a stopped command whose machine says what became of it does not pause the device", async () => {
+  for (const reply of [
+    { ok: false, error: "The command was stopped on the device." },
+    { ok: true, output: { exitCode: 0 } },
+  ] as const) {
+    const pc = heldMachine();
+    pc.connect();
+    const stop = new AbortController();
+    const run = pc.run("sleep", undefined, stop.signal);
+    await poll(async () => pc.commands().length === 1);
+    stop.abort();
+    expect(pc.cancelled()).toBe(true);
+    pc.answer("sleep", reply);
+    if (reply.ok) expect(await run).toEqual(reply.output);
+    else
+      await expect(run).rejects.toMatchObject({
+        message: reply.error,
+        outcomeUnknown: false,
+      });
+    expect(await pc.queue.receipt(pc.target, "sleep")).toMatchObject({
+      state: reply.ok ? "completed" : "failed",
+    });
+    expect(await pc.queue.uncertain(pc.target)).toBe(0);
+  }
+});
+
+test("a stopped command the machine never answers for still pauses the device", async () => {
+  const pc = heldMachine({ stopAnswerMs: 50 });
+  pc.connect();
+  const stop = new AbortController();
+  const run = pc.run("sleep", undefined, stop.signal);
+  await poll(async () => pc.commands().length === 1);
+  stop.abort();
+  await expect(run).rejects.toMatchObject({ outcomeUnknown: true });
+  expect(await pc.queue.uncertain(pc.target)).toBe(1);
+});
+
+test("an action whose turn never came is not carried out later", async () => {
+  const pc = heldMachine();
+  const connection = pc.connect();
+  const build = pc.run("build");
+  await poll(async () => pc.commands().length === 1);
+  await expect(pc.run("delete", 200)).rejects.toMatchObject({
+    message: DEVICE_BUSY,
+    outcomeUnknown: false,
+  });
+  pc.answer("build", { ok: true, output: { exitCode: 0 } });
+  await build;
+  expect(await pc.queue.receipt(pc.target, "delete")).toEqual({
+    state: "failed",
+  });
+  // Nor when the machine comes back: a connect sends whatever still waits.
+  pc.channel.detach(connection);
+  pc.connect();
+  await pc.channel.flush(pc.target);
+  expect(pc.commands()).toEqual(["build"]);
+});
+
+test("an action refused because the device paused while it waited is not carried out when it resumes", async () => {
+  const pc = heldMachine();
+  const connection = pc.connect();
+  const build = pc.run("build");
+  await poll(async () => pc.commands().length === 1);
+  const refused = pc.run("delete").then(
+    () => "carried out",
+    (error: Error) => error.message,
+  );
+  await poll(async () => (await pc.queue.pending(pc.target)) === 2);
+  pc.channel.detach(connection);
+  await expect(build).rejects.toMatchObject({ outcomeUnknown: true });
+  expect(await refused).toBe(DEVICE_PAUSED);
+  expect(await pc.queue.receipt(pc.target, "delete")).toEqual({
+    state: "failed",
+  });
+
+  expect(
+    await pc.queue.review(pc.target, "build", {
+      resolution: "checked_executed",
+      note: "看过了，已经跑完。",
+    }),
+  ).toBe(true);
+  pc.connect();
+  await pc.channel.flush(pc.target);
+  expect(pc.commands()).toEqual(["build"]);
+});
+
+test("a command that waited for the machine to come back gets the time its caller gave it", async () => {
+  const pc = heldMachine();
+  expect(await pc.run("build", 40)).toMatchObject({ queued: true });
+  pc.connect();
+  // Forty milliseconds, not the minute an action without a time of its own gets.
+  await poll(async () => (await pc.queue.uncertain(pc.target)) === 1);
+  expect(pc.commands()).toEqual(["build"]);
 });
 
 async function poll(check: () => Promise<boolean>, timeoutMs = 5000) {
