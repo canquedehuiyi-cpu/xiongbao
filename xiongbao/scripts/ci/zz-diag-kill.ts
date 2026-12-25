@@ -50,64 +50,28 @@ const acl = (dir: string) => {
     { env: { ...process.env, D: dir } });
   return p.stdout.toString().trim() + p.stderr.toString().trim().slice(0, 300);
 };
-for (const base of [tmpdir(), process.env.RUNNER_TEMP ?? tmpdir()]) {
-  const parent = mkdtempSync(join(base, "acl-"));
-  say({ aclOf: "mkdtemp", base, acl: acl(parent) });
-  const plain = join(parent, "plain");
-  mkdirSync(plain);
-  say({ aclOf: "mkdir", acl: acl(plain) });
-  const strict = join(parent, "strict");
-  mkdirSync(strict, { mode: 0o700 });
-  say({ aclOf: "mkdir 0700", acl: acl(strict) });
-  await secureWindowsStateDir(strict);
-  say({ aclOf: "mkdir 0700, secured", acl: acl(strict) });
-  await secureWindowsStateDir(plain);
-  say({ aclOf: "mkdir, secured", acl: acl(plain) });
+import { realpathSync } from "node:fs";
+const me = Bun.spawnSync(["whoami", "/user", "/fo", "csv", "/nh"]).stdout.toString().match(/S-1-[0-9-]+/)?.[0];
+const icacls = (...a: string[]) => {
+  const p = Bun.spawnSync(["icacls", ...a]);
+  return `${p.exitCode} ${p.stdout.toString().trim()}${p.stderr.toString().trim()}`;
+};
+const long = realpathSync.native(tmpdir());
+for (const [name, base] of [["short temp", tmpdir()], ["long temp", long], ["LocalAppData", process.env.LOCALAPPDATA ?? long], ["home", process.env.USERPROFILE ?? long], ["D", process.env.RUNNER_TEMP ?? long]]) {
+  const parent = mkdtempSync(join(base ?? long, "acl-"));
+  const at = (n: string) => { const d = join(parent, n); mkdirSync(d); return d; };
+  const one = at("one");
+  await secureWindowsStateDir(one);
+  const only = at("only-inheritance");
+  const o1 = icacls(only, "/inheritance:r");
+  const two = at("two-calls");
+  icacls(two, "/inheritance:r");
+  icacls(two, "/grant:r", `*${me}:(OI)(CI)F`);
+  const swapped = at("grant-first");
+  icacls(swapped, "/grant:r", `*${me}:(OI)(CI)F`, "/inheritance:r");
+  const twice = at("twice");
+  await secureWindowsStateDir(twice);
+  await secureWindowsStateDir(twice);
+  say({ name, parent, before: acl(parent), client: acl(one), onlyInheritance: acl(only), o1, twoCalls: acl(two), grantFirst: acl(swapped), twice: acl(twice) });
 }
-
-// 2. The real binary: killed by a timeout and by an abort while it waits.
-const cli = createAgentDesktopCli({ binary: helper, stateDir: join(root, "state"), spawn });
-Bun.spawn(["notepad.exe"]);
-await Bun.sleep(3000);
-const windows = (await cli.run(["list-windows"])) as { id: string; title: string; app_name: string }[];
-say({ windows: windows.map((w) => `${w.id} ${w.app_name} ${w.title}`) });
-const w = windows.find((x) => /notepad/i.test(`${x.app_name} ${x.title}`)) ?? windows[0];
-const wait = ["snapshot", "--window-id", w?.id ?? "", "--compact", "--max-depth", "20", "--wait-for", ":no such text zz", "--wait-timeout", "25000"];
-for (const how of ["timeout", "abort", "timeout", "abort"]) {
-  const controller = new AbortController();
-  const p = cli
-    .run(wait, how === "timeout" ? { timeoutMs: 6000 } : { signal: controller.signal, timeoutMs: 60_000 })
-    .then(() => "answered", (e: Error & { code?: string }) => `${e.name} ${e.code ?? ""} ${e.message}`);
-  await Bun.sleep(3000);
-  const pid = pids.at(-1) ?? 0;
-  const children = under(procs(), pid);
-  const before = alive(pid);
-  if (how === "abort") controller.abort();
-  const result = await p;
-  say({ real: how, result, pid, aliveBefore: before, children, goneAfterMs: await goneAfter(pid) });
-}
-// Ordinary commands: what is left under any agent-desktop after it exited?
-const timed: Record<string, string> = {};
-for (const [name, args] of Object.entries({
-  "list-displays": ["list-displays"],
-  snapshot: ["snapshot", "--window-id", w?.id ?? "", "--compact", "--max-depth", "20"],
-  focus: ["focus-window", "--window-id", w?.id ?? ""],
-  "launch charmap": ["launch", "charmap.exe"],
-  "launch mspaint": ["launch", "mspaint.exe"],
-  "launch write": ["launch", "wordpad.exe"],
-  "clipboard-get": ["clipboard-get"],
-})) {
-  const from = performance.now();
-  const r = await cli.run(args, { timeoutMs: 20_000 }).then(() => "ok", (e: Error & { code?: string }) => `${e.code} ${e.message}`);
-  timed[name] = `${r} ${Math.round(performance.now() - from)} ms`;
-}
-await Bun.sleep(1000);
-say({ commands: timed, leftUnderAgentDesktop: procs().filter((p) => pids.includes(p.ParentProcessId)).map((p) => p.Name) });
-const t = performance.now();
-await cli.run(["list-windows"]);
-say({ nextCommandAfterKill: Math.round(performance.now() - t) });
-await cli.close();
-const left = procs().filter((p) => /agent-desktop/i.test(p.Name));
-say({ agentDesktopLeft: left });
-
 process.exit(0);

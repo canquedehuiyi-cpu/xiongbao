@@ -27,17 +27,6 @@ jobs:
         if: always()
         timeout-minutes: 5
         run: bun scripts/ci/zz-diag-kill.ts "$RUNNER_TEMP/agent-desktop/agent-desktop-x86_64-pc-windows-msvc.exe"
-      - name: npm's bun on PATH, no Git tools, as on a person's machine
-        if: always()
-        shell: pwsh
-        run: |
-          npm install -g --prefix "$env:RUNNER_TEMP\npm" bun@1.4.4
-          $env:PATH = "$env:RUNNER_TEMP\npm;C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Program Files\nodejs"
-          Get-Command bun -All | Format-Table -AutoSize CommandType, Source
-          cmd /c "where bun"
-          Write-Output '===== NEW, npm bun'
-          bun test ./runner/tests/agent-desktop-cli.test.ts 2>&1 | Out-String -Stream
-          exit 0
       - name: The three files now
         if: always()
-        run: bun test ./runner/tests/agent-desktop-cli.test.ts ./runner/tests/ad-read.test.ts ./runner/tests/ad-write.test.ts 2>&1
+        run: bun test ./runner/tests/agent-desktop-cli.test.ts 2>&1

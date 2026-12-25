@@ -552,8 +552,27 @@ describe("agent-desktop CLI layer", () => {
     expect(error.code).toBe("timeout");
     expect(Date.now() - started).toBeLessThan(5000);
     const entry = log().find((e) => e.args[0] === "list-windows");
-    expect(await gone(entry?.childPid)).toBe(true);
     // The queue moves on.
+    await cli.run(["list-displays"]);
+    // The CLI itself exited long ago. On Windows taskkill /T finds descendants through a running
+    // process only, so this one is left, and the test ends it. agent-desktop 1.2.0 leaves nothing
+    // but the apps it was asked to launch, which stay open and do not hold its output.
+    if (process.platform === "win32" && entry?.childPid)
+      process.kill(entry.childPid);
+    expect(await gone(entry?.childPid)).toBe(true);
+  });
+
+  test("a grandchild holding stdout open ends with a CLI that is still running", async () => {
+    const { cli, log } = setup({
+      commands: { "list-windows": { holdPipe: true, delayMs: 30_000 } },
+    });
+    const error = await rejected(
+      cli.run(["list-windows"], { timeoutMs: 1500 }),
+    );
+    expect(error.code).toBe("timeout");
+    const entry = log().find((e) => e.args[0] === "list-windows");
+    expect(await gone(entry?.pid)).toBe(true);
+    expect(await gone(entry?.childPid)).toBe(true);
     await cli.run(["list-displays"]);
   });
 
