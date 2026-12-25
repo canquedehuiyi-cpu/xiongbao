@@ -1,11 +1,37 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  createApprovalResumeTick,
+  GROUP_WAITING_ENDED,
+  WAITING_ACCESS_REVOKED,
+} from "../src/approvals/resume-sweep";
+import { createApprovalStore } from "../src/approvals/store";
+import {
+  type ApprovalAction,
+  ApprovalRefusedError,
+  approvalAction,
+} from "../src/approvals/types";
+import { createServerApprovalService } from "../src/approvals/wiring";
+import { automationFiringInitiator } from "../src/automations/waker-executor";
 import { createDatabase } from "../src/db/client";
-import { registeredDevices, revokedAccess, users } from "../src/db/schema";
+import {
+  agents,
+  registeredDevices,
+  responsibilities,
+  responsibilityEvents,
+  responsibilityRuns,
+  revokedAccess,
+  routineRuns,
+  routines,
+  users,
+  workItems,
+} from "../src/db/schema";
 import { createDeviceStore } from "../src/devices/store";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
+import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -55,13 +81,25 @@ async function seed() {
   });
 }
 
-afterAll(async () => {
-  await runAsTenant("platform", async () => {
-    await database
+const ban = () =>
+  runAsTenant("platform", () =>
+    database
+      .insert(revokedAccess)
+      .values({ email: email.toLowerCase(), revokedBy: `admin-${suite}` })
+      .onConflictDoNothing(),
+  );
+const liftBan = () =>
+  runAsTenant("platform", () =>
+    database
       .delete(revokedAccess)
-      .where(eq(revokedAccess.email, email.toLowerCase()));
-  });
+      .where(eq(revokedAccess.email, email.toLowerCase())),
+  );
+
+afterAll(async () => {
+  await liftBan();
   await runAsTenant(tenant, async () => {
+    if (asked.length)
+      await database.delete(workItems).where(inArray(workItems.key, asked));
     await database
       .delete(registeredDevices)
       .where(eq(registeredDevices.tenantId, tenant));
@@ -110,4 +148,286 @@ test("an empty id is not a ban", async () => {
   // The callers pass whatever a token or a context resolved to. An empty string means nobody, and
   // reading it as "banned" would freeze the whole deployment rather than one workspace.
   expect(await isAccessRevoked(database, "")).toBe(false);
+});
+
+/*
+ * An action that waited for the person, approved, and carried out by the server's own loop: a cloud
+ * computer, git, or an app an administrator connected, none of which is behind the device token above.
+ */
+const approvals = createServerApprovalService({
+  storedApprovals: createApprovalStore(database),
+  config: { keyEncryptionKey: Buffer.alloc(32, 7).toString("base64") },
+  database,
+  settlement: "database",
+  // Telling the person's channel and resuming a call in the browser are not part of this.
+} as unknown as Parameters<typeof createServerApprovalService>[0]);
+/** Every approval opened here, whose work item the decision left on the shared queue. */
+const asked: string[] = [];
+/** The approvals whose action was carried out, and the ones whose conversation went on. */
+const carriedOut: string[] = [];
+const continued: string[] = [];
+/** What a group's row, a crew's step and an automation's firing were told when they were closed. */
+const closed: unknown[][] = [];
+
+const FIRING = randomUUID();
+
+/** A routine's run and a goal's run, both stopped on this approval. */
+async function runsWaitingOn(approvalId: string) {
+  const id = randomUUID();
+  const waiting = { kind: "approval" as const, approvalId };
+  await runAsTenant(tenant, async () => {
+    await database
+      .insert(agents)
+      .values({
+        id: `bot-${suite}`,
+        name: "Ada",
+        type: "built_in",
+        configuration: {},
+      })
+      .onConflictDoNothing();
+    await database.insert(routines).values({
+      id,
+      ownerUserId: tenant,
+      agentId: `bot-${suite}`,
+      channelId: id,
+      instruction: "Book the room",
+      cron: "0 9 * * *",
+      nextRunAt: new Date(Date.now() + 86_400_000),
+    });
+    await database
+      .insert(routineRuns)
+      .values({ id, routineId: id, status: "waiting", waiting });
+    await database.insert(responsibilities).values({
+      id,
+      ownerUserId: tenant,
+      agentId: `bot-${suite}`,
+      channelId: id,
+      threadId: id,
+      title: "Rooms",
+      instruction: "Book the room",
+      successCriteria: "Booked",
+    });
+    await database.insert(responsibilityEvents).values({
+      id,
+      ownerUserId: tenant,
+      source: "manual",
+      externalId: id,
+      type: "manual",
+      payload: {},
+    });
+    await database.insert(responsibilityRuns).values({
+      id,
+      responsibilityId: id,
+      eventId: id,
+      status: "waiting",
+      waiting,
+    });
+  });
+  return () =>
+    runAsTenant(tenant, async () => {
+      const [routine] = await database
+        .select()
+        .from(routineRuns)
+        .where(eq(routineRuns.id, id));
+      const [goal] = await database
+        .select()
+        .from(responsibilityRuns)
+        .where(eq(responsibilityRuns.id, id));
+      return { routine, goal };
+    });
+}
+
+async function askFirst(): Promise<string> {
+  const call = randomUUID();
+  const request = await runAsTenant(tenant, () =>
+    createApprovalStore(database).open(
+      approvalAction({
+        actorId: tenant,
+        botId: `bot-${suite}`,
+        toolRef: "calendar/create_event",
+        effect: "write",
+        scope: "Calendar",
+        args: { title: call },
+        continuation: {
+          runId: `run-${call}`,
+          threadId: `thread-${call}`,
+          toolCallId: call,
+          toolName: "create_event",
+          args: { title: call },
+          messages: [],
+          state: {},
+          context: [],
+          forwardedProps: {},
+          initiator: automationFiringInitiator(FIRING),
+        },
+      }),
+    ),
+  );
+  asked.push(request.id);
+  return request.id;
+}
+const approve = (id: string) =>
+  runAsTenant(tenant, () =>
+    approvals.decide(tenant, id, "allow_once", "wechat"),
+  );
+const approvalOf = (id: string) =>
+  runAsTenant(tenant, () => approvals.store.get(tenant, id));
+
+/** The server's loop taking up this one decision, off a queue that holds nothing else. */
+async function resumeLoopTakes(id: string): Promise<string[]> {
+  const calls: string[] = [];
+  let waiting = true;
+  await createApprovalResumeTick({
+    approvalQueue: {
+      claim: async () => {
+        if (!waiting) return [];
+        waiting = false;
+        return [
+          {
+            kind: "approval.resume",
+            key: id,
+            tenantId: tenant,
+            payload: {
+              ownerUserId: tenant,
+              approvalId: id,
+              threadId: `thread-${id}`,
+            },
+            attempts: 1,
+          },
+        ];
+      },
+      finish: async () => Boolean(calls.push("finish")),
+      release: async () => Boolean(calls.push("release")),
+    } as unknown as WorkQueue,
+    approvalOwner: `ban-${suite}`,
+    approvalService: approvals,
+    executeApprovedAction: async (action: ApprovalAction) => {
+      // As every tool does: the gate is asked first, and the check before the run stops there.
+      await approvals.gate(action);
+      carriedOut.push(id);
+      return "created";
+    },
+    database,
+    groupConversations: {
+      continueWaiting: async (approvalId: string) => {
+        continued.push(approvalId);
+        return { replyText: "" };
+      },
+      endWaiting: async (...told: unknown[]) => {
+        closed.push(["group", ...told]);
+      },
+    },
+    pipeline: {
+      actionHoldingApproval: async () => null,
+      runHoldingApproval: async () => ({ runId: "crew-run", tenantId: tenant }),
+      resume: async (told: unknown) => {
+        closed.push(["crew", told]);
+        return { status: "completed" };
+      },
+    },
+    automations: {
+      settleWaitingFiring: async (...told: unknown[]) =>
+        Boolean(closed.push(["firing", ...told])),
+    },
+  } as unknown as Parameters<typeof createApprovalResumeTick>[0])();
+  return calls;
+}
+
+test("an open account's approved action is carried out, and its conversation goes on", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await approve(id);
+
+  expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+  expect(carriedOut).toContain(id);
+  expect(continued).toContain(id);
+  expect((await approvalOf(id)).status).toBe("completed");
+});
+
+test("an action approved before the ban is not carried out after it, nor once the ban is lifted", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await approve(id);
+  await ban();
+
+  expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+  expect(carriedOut).not.toContain(id);
+  expect(continued).not.toContain(id);
+  // Kept, with the reason, for the person to read when they are let back in.
+  expect(await approvalOf(id)).toMatchObject({
+    status: "completed",
+    result: { error: APPROVAL_ACCESS_REVOKED },
+  });
+
+  // Nothing is made up for later: an approval this old may no longer be what they want.
+  await liftBan();
+  await resumeLoopTakes(id);
+  expect(carriedOut).not.toContain(id);
+  expect(continued).not.toContain(id);
+});
+
+test("what waited on an action the ban stopped is closed with the reason, not left waiting", async () => {
+  await seed();
+  await liftBan();
+  const other = await runsWaitingOn(randomUUID());
+  const id = await askFirst();
+  const runs = await runsWaitingOn(id);
+  await approve(id);
+  await ban();
+  closed.length = 0;
+
+  await resumeLoopTakes(id);
+
+  const ended = {
+    status: "skipped",
+    error: WAITING_ACCESS_REVOKED,
+    waiting: null,
+    finishedAt: expect.any(Date),
+  };
+  expect(await runs()).toMatchObject({ routine: ended, goal: ended });
+  expect(closed).toEqual([
+    // Everybody in the group reads this one: it does not say whose access was revoked.
+    ["group", id, GROUP_WAITING_ENDED],
+    [
+      "crew",
+      {
+        tenantId: tenant,
+        runId: "crew-run",
+        error: WAITING_ACCESS_REVOKED,
+        drive: false,
+      },
+    ],
+    ["firing", FIRING, WAITING_ACCESS_REVOKED],
+  ]);
+  // One that waits on another request still waits: that request is still theirs to answer.
+  expect(await other()).toMatchObject({
+    routine: { status: "waiting" },
+    goal: { status: "waiting" },
+  });
+  await liftBan();
+});
+
+test("a banned person's answer in a chat app decides nothing, and the request still waits for them", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await ban();
+
+  const refused = await approve(id).catch((error: unknown) => error);
+
+  expect(refused).toBeInstanceOf(ApprovalRefusedError);
+  // In Chinese, or the chat app says something vaguer in its place (`delivery/wechat/decisions.ts`).
+  expect((refused as Error).message).toMatch(/[\u4e00-\u9fff]/u);
+  expect(await approvalOf(id)).toMatchObject({
+    status: "pending",
+    decision: null,
+  });
+
+  await liftBan();
+  await approve(id);
+  expect((await approvalOf(id)).status).toBe("approved");
 });
