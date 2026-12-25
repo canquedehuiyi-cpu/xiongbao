@@ -1703,6 +1703,15 @@ jobs:
         name: The installed app starts the installed runner, and no xiongbao-runner outlives it
         shell: pwsh
         run: ./scripts/ci/device-clean-windows.ps1 -Phase app
+      # The app's own banner, stop key and mouse check, which desktop-probe plays itself. No packages to
+      # install: the scripts import nothing from outside the repository.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - id: desktop
+        name: The installed app passes the local desktop acceptance (stand-in server, test window)
+        shell: pwsh
+        run: ./scripts/desktop-acceptance/installed-app.ps1 -InstallDir $env:INSTALL_DIR -Out "$env:GITHUB_WORKSPACE/device-clean-windows/desktop-acceptance"
       - id: uninstall
         name: Silent uninstall (/S) removes the app and the runner
         shell: pwsh

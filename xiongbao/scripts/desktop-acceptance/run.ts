@@ -108,9 +108,9 @@ function nobody(window: TestWindow): Person {
   return {
     pressStopKey: window.pressStopKey,
     moveMouse: () => window.moveMouse(1),
-    shakeMouse: () => window.moveMouse(30),
-    // The thirty moves end by themselves after three seconds.
-    restMouse: async () => {},
+    // Ten seconds unless told to rest: the device waits fifteen for the mouse, then gives up.
+    shakeMouse: () => window.moveMouse(100),
+    restMouse: window.restMouse,
   };
 }
 

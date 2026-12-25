@@ -95,6 +95,7 @@ class TestWindow : Form {
   readonly Button send;
   readonly DrawnButton drawn;
   int saves, presses;
+  volatile bool moving;
 
   public TestWindow(string savedTo) {
     this.savedTo = savedTo;
@@ -268,14 +269,16 @@ class TestWindow : Form {
     }
     if (verb == "moveMouse") {
       int times = Number(command, "times");
+      moving = true;
       ThreadPool.QueueUserWorkItem(delegate {
-        for (int i = 0; i < times; i++) {
+        for (int i = 0; i < times && moving; i++) {
           Native.mouse_event(1, i % 2 == 0 ? 40 : -40, i % 2 == 0 ? 25 : -25, 0, UIntPtr.Zero);
           Thread.Sleep(100);
         }
       });
       return true;
     }
+    if (verb == "restMouse") { moving = false; return true; }
     throw new ArgumentException("unknown command: " + verb);
   }
 }

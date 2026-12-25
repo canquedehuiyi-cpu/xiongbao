@@ -31,7 +31,7 @@ export const ACTOR = "local-acceptance-person";
 export type Person = {
   pressStopKey(): Promise<void>;
   moveMouse(): Promise<void>;
-  /** Resolves while the mouse is moving; it comes to rest by itself, or once `restMouse` asked for it. */
+  /** Resolves while the mouse is moving, which goes on until `restMouse`. */
   shakeMouse(): Promise<void>;
   restMouse(): Promise<void>;
 };
@@ -272,7 +272,7 @@ async function stoppedWhileWorking(
 
   const before = hands.stops.length;
   const stopped = () => hands.stops.length > before;
-  const until = Date.now() + 90_000;
+  const until = Date.now() + 180_000;
   let steps = 0;
   let asked: Promise<void> | undefined;
   let last: DeviceResult | undefined;

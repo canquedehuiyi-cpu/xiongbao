@@ -46,8 +46,9 @@ export type TestWindow = {
   /** The version of the device app that runs, if one does. */
   deviceVersion(): Promise<string | null>;
   pressStopKey(): Promise<void>;
-  /** Moves the mouse back and forth, ten times a second; answers at once. */
+  /** Moves the mouse back and forth, ten times a second, until `restMouse`; answers at once. */
   moveMouse(times: number): Promise<void>;
+  restMouse(): Promise<void>;
   close(): void;
 };
 
@@ -151,6 +152,9 @@ export async function openTestWindow(
     },
     moveMouse: async (times) => {
       await ask("moveMouse", { times });
+    },
+    restMouse: async () => {
+      await ask("restMouse");
     },
     close: () => child.stdin.end(),
   };
