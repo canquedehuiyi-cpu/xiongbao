@@ -474,7 +474,7 @@ jobs:
     needs: [tag-check, image, promote]
     if: ${{ !inputs.dry_run && needs.promote.outputs.mirror == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 150
     environment: release
     permissions:
       contents: read
@@ -698,7 +698,7 @@ jobs:
           REPOSITORY: ${{ needs.image.outputs.repository }}
           DIGEST: ${{ needs.image.outputs.digest }}
           TAG: ${{ needs.tag-check.outputs.tag }}
-          COPY_LIMIT: 10m
+          COPY_LIMITS: 10m 30m 90m
           XB_REGISTRY: ${{ vars.XB_REGISTRY }}
           XB_IMAGE_REPOSITORY: ${{ vars.XB_IMAGE_REPOSITORY }}
         run: |
@@ -731,14 +731,16 @@ jobs:
             exit 1
           fi
           # This job usually takes 3 minutes; v0.2.24's copy hung for 40, twice, and said nothing. So each try
-          # is stopped after COPY_LIMIT. The next one sends only the layers that are not there yet.
+          # is stopped after its limit. The next one sends only the layers that are not there yet, but a layer
+          # that was cut off starts again from nothing: on a slow line (v0.2.28: about 0.1 MB/s, layers of up
+          # to 390 MB) equal tries never finish it. So each try gets longer than the one before.
           copied=
-          for try in 1 2 3; do
-            if timeout --kill-after=10s "$COPY_LIMIT" crane copy "$REPOSITORY@$PLATFORM_DIGEST" "$target:$TAG"; then
+          for limit in $COPY_LIMITS; do
+            if timeout --kill-after=10s "$limit" crane copy "$REPOSITORY@$PLATFORM_DIGEST" "$target:$TAG"; then
               copied=yes
               break
             fi
-            echo "::warning::copy $try of 3 to $target:$TAG failed or was stopped after $COPY_LIMIT"
+            echo "::warning::a copy to $target:$TAG failed or was stopped after $limit"
           done
           if [ -z "$copied" ]; then
             echo "::error::could not copy the image to $target:$TAG; run the failed job again"
