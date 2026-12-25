@@ -251,10 +251,13 @@ describe("协议和隐私政策", () => {
         Response.json({
           version: "测试版本 1",
           effectiveDate: "2026-12-01",
-          text: "## 第一节\n\n测试正文。",
+          text: "# 隐私政策\n\n## 第一节\n\n测试正文。",
         }),
     });
     await view.findByText("测试正文。");
+    // 正文自带的标题和页面标题相同，只留一个。
+    expect(view.getAllByText("隐私政策")).toHaveLength(1);
+    expect(view.getByText("第一节")).toBeTruthy();
     expect(view.getByText(/测试用运营主体 · 版本 测试版本 1/)).toBeTruthy();
   });
 

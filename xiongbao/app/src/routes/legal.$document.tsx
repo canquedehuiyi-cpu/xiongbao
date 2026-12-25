@@ -18,6 +18,10 @@ export const Route = createFileRoute("/legal/$document")({
   component: LegalDocumentPage,
 });
 
+/** 正文通常以自己的标题开头，页面已经写了标题，同一句不重复。 */
+const withoutTitle = (text: string, title: string) =>
+  text.replace(new RegExp(`^\\s*#\\s+${title}\\s*(?:\\n|$)`), "");
+
 function LegalDocumentPage() {
   const document = Route.useParams().document as LegalDocument;
   const summary = useQuery(legalSummaryQueryOptions());
@@ -47,9 +51,11 @@ function LegalDocumentPage() {
             这里还没有公布{LEGAL_TITLES[document]}。需要了解请联系管理员。
           </p>
         ) : text.data ? (
-          <GalleryMarkdown className="text-sm leading-relaxed">
-            {text.data.text}
-          </GalleryMarkdown>
+          <div>
+            <GalleryMarkdown className="text-sm leading-relaxed">
+              {withoutTitle(text.data.text, LEGAL_TITLES[document])}
+            </GalleryMarkdown>
+          </div>
         ) : null}
       </PageShell>
     </main>
