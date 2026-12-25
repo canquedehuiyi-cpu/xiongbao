@@ -1,0 +1,38 @@
+# TEMPORARY diagnostic, removed before merge.
+name: zz diag windows
+on:
+  push:
+    branches: [claude/project-thread-4je0c4]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: xiongbao
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun desktop-device/scripts/fetch-agent-desktop.ts --triple x86_64-pc-windows-msvc --out "$RUNNER_TEMP/agent-desktop"
+      - name: Kill measurements
+        if: always()
+        timeout-minutes: 5
+        run: bun scripts/ci/zz-diag-kill.ts "$RUNNER_TEMP/agent-desktop/agent-desktop-x86_64-pc-windows-msvc.exe"
+      - name: The CLI tests as in 50cbb549
+        if: always()
+        run: |
+          git show 50cbb549:xiongbao/runner/tests/agent-desktop-cli.test.ts > runner/tests/zz-old-cli.test.ts
+          bun test ./runner/tests/zz-old-cli.test.ts 2>&1 || true
+          rm runner/tests/zz-old-cli.test.ts
+      - name: The three files now
+        if: always()
+        run: bun test ./runner/tests/agent-desktop-cli.test.ts ./runner/tests/ad-read.test.ts ./runner/tests/ad-write.test.ts 2>&1
