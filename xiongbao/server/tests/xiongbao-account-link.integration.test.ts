@@ -26,6 +26,7 @@ import {
 } from "../src/db/schema";
 import { createProfileStore } from "../src/people/profile";
 import { createPeopleStore } from "../src/people/store";
+import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
 import { suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
@@ -1149,7 +1150,30 @@ test("公司要求单点登录时不能绑，先前绑的那条路也关上", as
   expect((await user.status()).ssoRequired).toBe(true);
   expect(await visitor.whoAmI()).toBeUndefined();
   // 手机那条路也一样。
-  await expect(service.resolve(bound)).rejects.toThrow("sso");
+  const phone = createPhoneMcpRoutes({
+    key: "phone-key-phone-key-phone-key-123",
+    enabled: true,
+    accounts: service,
+    store,
+    runner: { kick: async () => {}, cancel: async () => {} },
+  });
+  const refused = await phone.request("/", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer phone-key-phone-key-phone-key-123",
+      "x-xiongbao-user-id": bound,
+    },
+  });
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toMatchObject({
+    error: { code: "sso_required" },
+  });
+  // 只管绑在原有账户上的；本来就用熊宝账号建的人没有别的登录。
+  const native = newAccount();
+  expect(await browser().enter(ticketFor(native))).toBe(`${APP}/`);
+  expect((await service.resolve(native)).userId).toBe(
+    (await holderOf(native)) ?? "",
+  );
 });
 
 test(

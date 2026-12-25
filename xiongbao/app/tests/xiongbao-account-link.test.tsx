@@ -36,6 +36,8 @@ const NONE: AccountLink = {
 };
 let offered = true;
 let link = NONE;
+/** 读绑定情况要等到什么时候才有答复。 */
+let held: Promise<void> | undefined;
 let posted: { path: string; body: unknown }[] = [];
 let answer: (path: string) => Response = () => Response.json({});
 
@@ -43,6 +45,7 @@ beforeEach(() => {
   queryClient.clear();
   offered = true;
   link = NONE;
+  held = undefined;
   posted = [];
   answer = () => Response.json({});
   global.fetch = Object.assign(
@@ -52,7 +55,10 @@ beforeEach(() => {
         return Response.json({
           xiongbaoAccount: offered ? { only: false } : null,
         });
-      if (path === "/api/xiongbao-account/link") return Response.json({ link });
+      if (path === "/api/xiongbao-account/link") {
+        await held;
+        return Response.json({ link });
+      }
       posted.push({ path, body: JSON.parse(String(init?.body)) });
       return answer(path);
     },
@@ -163,9 +169,15 @@ test("没接熊宝账号的部署、本来就用熊宝账号建的工作区，�
   queryClient.clear();
   offered = true;
   link = { ...NONE, native: true };
+  const answered = Promise.withResolvers<void>();
+  held = answered.promise;
   const native = draw();
-  // 读到之前也不闪一下。
+  // 读到之前只留个位置，不闪一下；读到以后整节都没有。
+  await waitFor(() =>
+    expect(native.container.querySelector("#xiongbao-account")).not.toBeNull(),
+  );
   expect(native.container.textContent).toBe("");
+  answered.resolve();
   await waitFor(() => expect(native.container.innerHTML).toBe(""));
 });
 

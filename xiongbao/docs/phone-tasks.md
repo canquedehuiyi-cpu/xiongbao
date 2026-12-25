@@ -90,7 +90,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | `account_unavailable` | 暂时核对不了账号，稍后再派 |
 | `paused` | 总开关关着，不收新任务 |
 
-进不了门时是 HTTP 状态码，内容同样是 `{ error: { code, message } }`：401 密钥不对，400 没写账号，403 账号停用，404 没有这个账号，413 请求太大，503 暂时不可用。
+进不了门时是 HTTP 状态码，内容同样是 `{ error: { code, message } }`：401 密钥不对，400 没写账号，403 账号停用（`account_disabled`）或组织要求单点登录（`sso_required`），404 没有这个账号，413 请求太大，503 暂时不可用。
 
 `failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`failed`。
 
