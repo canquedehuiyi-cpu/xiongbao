@@ -15,10 +15,16 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { hostname, platform, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
-import { APP_REF, type AppEntry, type AppInput, createAppRegistry } from "./apps";
+import {
+  APP_REF,
+  type AppEntry,
+  type AppInput,
+  createAppRegistry,
+} from "./apps";
 import { type AcpHost, createAcpHost } from "./acp/host";
 import { createAppHost } from "./app-host";
 import { createRunnerBrowser, type RunnerBrowser } from "./browser";
+import { createBusyReport } from "./busy";
 import {
   type CredentialStore,
   createFileCredentialStore,
@@ -678,7 +684,11 @@ export function parseAppCommand(
   } else {
     if (!value) return `--${flag} needs the app's name or reference.`;
     command = {
-      kind: flag.replace("-app", "") as "remove" | "test" | "enable" | "disable",
+      kind: flag.replace("-app", "") as
+        | "remove"
+        | "test"
+        | "enable"
+        | "disable",
       target: value,
     };
   }
@@ -1172,15 +1182,17 @@ export async function main(
    * connection, so a turn keeps going while the network is away. Working folders are the shared
    * folders the heartbeat reports; a custom agent is a registered app.
    */
+  const beginWork = createBusyReport();
   const acpHost = createAcpHost({
     roots: (ref) => roots.list().find((root) => root.ref === ref)?.path ?? null,
     apps: (ref) => apps.byRef(ref) ?? null,
     adapterDir: acpAdapterDir(parsed.paths.dataDir),
+    beginWork,
   });
   runningAcp = acpHost;
 
   const journal = createActionJournal(paths.journalFile);
-  const dispatch = createRunnerDispatcher(journal, executor);
+  const dispatch = createRunnerDispatcher(journal, executor, beginWork);
   const redial = createRedialWait();
   for (;;) {
     const upMs = await connect(

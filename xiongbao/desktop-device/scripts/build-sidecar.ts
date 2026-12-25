@@ -5,7 +5,9 @@
  *   bun desktop-device/scripts/build-sidecar.ts [--triple <rust target triple>]
  *
  * Writes `src-tauri/binaries/xiongbao-runner-<triple>[.exe]`, the name Tauri's `externalBin` looks
- * for (`tauri.bundle.conf.json`); the bundle installs it next to the app as `xiongbao-runner`.
+ * for (`tauri.bundle.conf.json`); the bundle installs it next to the app as `xiongbao-runner`. For
+ * Windows both names are `xiongbao-device-runner` (`tauri.windows-runner.conf.json`; why: `SIDECAR` in
+ * `src-tauri/src/sidecar.rs`).
  *
  * The flags are the ones the stage 0 package test proves (`runner/tests/runner-package.test.ts`):
  * `chromium-bidi` stays external because `playwright-core` only requires it for WebDriver BiDi
@@ -45,9 +47,11 @@ export function bunTargetFor(triple: string): string {
   return target;
 }
 
-/** The file name `externalBin: ["binaries/xiongbao-runner"]` expects for `triple`. */
+/** The file name the runner's `externalBin` entry expects for `triple`. */
 export function sidecarFile(triple: string): string {
-  return `xiongbao-runner-${triple}${triple.includes("windows") ? ".exe" : ""}`;
+  return triple.includes("windows")
+    ? `xiongbao-device-runner-${triple}.exe`
+    : `xiongbao-runner-${triple}`;
 }
 
 /**

@@ -1,7 +1,6 @@
 import type { AbstractAgent } from "@ag-ui/client";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { z } from "zod";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { hardModelOf } from "../../shared/hard-model";
@@ -108,6 +107,7 @@ import {
 import { slimComputerGuidance } from "./agents/slim-guidance";
 import { createSubagents, SUBAGENT_HANDED_BACK } from "./agents/subagent";
 import { toolLimitRecorder } from "./agents/tool-limit";
+import { toolParameters } from "./agents/tool-parameters";
 import { serverTurnAdmission } from "./agents/turn-admission";
 import { updatePlanTools } from "./agents/update-plan";
 import {
@@ -118,6 +118,7 @@ import {
 import { createApp } from "./app";
 import { createDecisionWaits } from "./approvals/decision-waits";
 import { createApprovedActionExecutor } from "./approvals/execute";
+import { LEAVE_WITHIN_MS } from "./approvals/lines";
 import { createPersonResponseTick } from "./approvals/person-response-sweep";
 import {
   createApprovalQuestions,
@@ -126,7 +127,10 @@ import {
   withQuestionParking,
 } from "./approvals/questions";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
-import { createApprovalResumeTick } from "./approvals/resume-sweep";
+import {
+  createApprovalResumeTick,
+  RESUME_WORKERS,
+} from "./approvals/resume-sweep";
 import { loadRuleVocabulary } from "./approvals/rule-vocabulary";
 import { outsideRecheck, withoutAsking } from "./approvals/service";
 import { createApprovalStore } from "./approvals/store";
@@ -802,7 +806,7 @@ import { resolveCrawlService } from "./web/crawl4ai";
 import { resolveSearchProvider } from "./web/search";
 import { WEB_FETCH_REF, WEB_SEARCH_REF, webTools } from "./web/tools";
 import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
-import { repeatAfterEach } from "./work/loop";
+import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
 import {
@@ -4803,7 +4807,7 @@ await startupLifecycle.run(async (startup) => {
           definition: {
             name: tool.name,
             description: tool.description,
-            parameters: z.toJSONSchema(tool.parameters),
+            parameters: toolParameters(tool.parameters),
           },
           execute: (args: unknown) => tool.execute(args),
         })),
@@ -4951,7 +4955,8 @@ await startupLifecycle.run(async (startup) => {
    */
   startup.acquireSync(
     () =>
-      repeatAfterEach(
+      repeatWithWorkers(
+        RESUME_WORKERS,
         createApprovalResumeTick({
           approvalQueue,
           approvalOwner,
@@ -4983,7 +4988,11 @@ await startupLifecycle.run(async (startup) => {
         }),
         2_000,
       ),
-    (resource) => resource.stop(),
+    (resource) => {
+      resource.stop();
+      // The answers' loop below claims from the same queue: what it holds is left here too.
+      return leaveHeld(approvalQueue, LEAVE_WITHIN_MS);
+    },
   );
   const deliveryStore = createDeliveryStore(database);
   /*
@@ -6569,7 +6578,8 @@ await startupLifecycle.run(async (startup) => {
    */
   startup.acquireSync(
     () =>
-      repeatAfterEach(
+      repeatWithWorkers(
+        RESUME_WORKERS,
         createPersonResponseTick({
           approvalQueue,
           personResponseOwner,

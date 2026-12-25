@@ -1,3 +1,4 @@
+import type { BeginWork } from "./busy";
 import type { ActionOutcome, RunnerAction } from "./execute";
 import type { createActionJournal } from "./journal";
 
@@ -12,6 +13,8 @@ const EPHEMERAL_PROBE_ACTIONS = new Set(["files.stat", "files.read_bytes"]);
 export function createRunnerDispatcher(
   journal: ReturnType<typeof createActionJournal>,
   execute: (action: RunnerAction) => Promise<ActionOutcome>,
+  /** Told when an action starts, and by what it returns when that action is over (busy.ts). */
+  beginWork?: BeginWork,
 ) {
   const controllers = new Map<string, AbortController>();
   return async (
@@ -33,6 +36,7 @@ export function createRunnerDispatcher(
     const existing = controllers.get(controllerKey);
     const controller = existing ?? new AbortController();
     if (!existing) controllers.set(controllerKey, controller);
+    const endWork = beginWork?.();
     try {
       let outcome: ActionOutcome;
       if (isProbe) {
@@ -61,6 +65,7 @@ export function createRunnerDispatcher(
       }
       send({ type: "result", id: frame.id, ...outcome });
     } finally {
+      endWork?.();
       if (!existing && controllers.get(controllerKey) === controller)
         controllers.delete(controllerKey);
     }

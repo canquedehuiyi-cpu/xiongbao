@@ -54,6 +54,8 @@
 - 窗口对象字段：`accessible`、`app_name`、`bounds`、`id`、`is_focused`、`minimized`（macOS 没有此字段，见 (j)）、`pid`、`process_instance`、`title`、`visible`。
 - 关窗之后再 `focus-window` 回 `WINDOW_NOT_FOUND`，message 为 `No matching window found`（注意与 `snapshot` 的 `No window with id …` 措辞不同）。
 
+- **窗口多或电脑慢时会误报失败**（2026-12-25 补）：窗口已经在前台，仍回 `ACTION_FAILED`，message `Window focus did not settle on the requested window`，`disposition` 为 `unknown` / `unknown`，样本 `errors.FOCUS_NOT_SETTLED`。切换之后它只等 0.75 秒，要连续两次看到窗口在前台，每看一次都把所有窗口列一遍（0.75 秒和两次来自对 1.2.0 程序的反汇编）。实测 `windows-latest`：63 个窗口时列一遍约 0.4～0.8 秒，成功；143 个窗口时约 0.8～1.4 秒，6 次失败 5 次，每次失败后测试窗口自己都报告在前台。
+
 证据：第 2 轮日志 `windows-focus-window`、`windows-focus-window-headed`；第 3 轮日志 `macos-focus-window`、`macos-focus-window-headed`；第 2 轮日志 `linux-focus-window`、`linux-focus-window-headed`。样本未单独收录 focus-window 信封。
 
 ## (e) `screenshot --window-id X` 不给路径的返回

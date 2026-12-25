@@ -30,6 +30,7 @@ import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import { EmptyTurnError, type TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import { recordHeadlessUsage } from "../admin/controls";
+import { toolParameters } from "../agents/tool-parameters";
 import type { AuditInitiator } from "../audit";
 import type { MemoryStore } from "../memory/store";
 import { toolNameFor } from "../plugins/store";
@@ -385,7 +386,7 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
       definition: {
         name,
         description,
-        parameters: z.toJSONSchema(schema) as Record<string, unknown>,
+        parameters: toolParameters(schema),
       },
       async execute(args) {
         const parsed = schema.safeParse(args);

@@ -1,4 +1,10 @@
-# The upgrade from the last release to this tree, rehearsed before the release: the published v0.2.16 image
+# Two rehearsals of an upgrade to this tree with real published images.
+#
+# `last-release`: from the last release, the way back to it, and the restore of a backup, with the commands
+# the deployment manual gives (xiongbao/scripts/ci/release-rollback-rehearsal.sh). release.yml runs the
+# same script on the image it is about to publish.
+#
+# `rehearsal`: from v0.2.16, the oldest version that can be upgraded directly. The published v0.2.16 image
 # builds a database volume (its whole migration history and its superuser), then this tree's image
 # takes it over (xiongbao/scripts/ci/upgrade-rehearsal.sh): the ledger taken onto the baseline the history
 # was squashed into, a second start doing nothing, the way back to v0.2.16, and a volume whose structure
@@ -7,7 +13,7 @@
 # Runs on pull requests that touch what the upgrade runs, and by hand (Actions → this workflow → Run
 # workflow) with the release to upgrade from. That release's image is pulled from GHCR by the digest its
 # release recorded, without logging in: the package is public.
-name: 熊宝升级演练（v0.2.16 → 本分支）
+name: 熊宝升级演练（上一个发布版、v0.2.16 → 本分支）
 
 on:
   pull_request:
@@ -15,6 +21,11 @@ on:
       - .github/workflows/upgrade-rehearsal.yml
       - xiongbao/Dockerfile
       - xiongbao/docker/s6/**
+      - xiongbao/docs/deployment-xiongbao.md
+      - xiongbao/release-policy.json
+      - xiongbao/scripts/ci/last-release-image.sh
+      - xiongbao/scripts/ci/release-rollback-data.mjs
+      - xiongbao/scripts/ci/release-rollback-rehearsal.sh
       - xiongbao/scripts/ci/upgrade-rehearsal.sh
       - xiongbao/server/drizzle/**
       - xiongbao/server/scripts/migrate.ts
@@ -44,6 +55,41 @@ defaults:
     working-directory: xiongbao
 
 jobs:
+  last-release:
+    name: upgrade from the last release, the way back and the restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: The last release's image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reference="$(bash scripts/ci/last-release-image.sh)"
+          docker pull "$reference"
+          echo "OLD_IMAGE=$reference" >> "$GITHUB_ENV"
+      - name: Build this tree's image
+        run: docker build -f Dockerfile -t xiongbao:rehearsal .
+      - name: Rehearse
+        run: bash scripts/ci/release-rollback-rehearsal.sh "$OLD_IMAGE" xiongbao:rehearsal "$RUNNER_TEMP/rehearsal"
+      - name: Print container logs (credentials masked)
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/rehearsal/*.log; do
+            [ -f "$f" ] && bash scripts/ci/print-diagnostics.sh "$f" || true
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: last-release-rehearsal-evidence
+          path: ${{ runner.temp }}/rehearsal/
+          if-no-files-found: error
+
   rehearsal:
     name: upgrade from ${{ inputs.from_tag || 'v0.2.16' }}
     runs-on: ubuntu-latest

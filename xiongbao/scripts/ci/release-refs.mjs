@@ -57,3 +57,43 @@ export function staleReleaseRefs(root) {
   }
   return stale;
 }
+
+const DEVICE_TAG = /device-v\d+\.\d+\.\d+(?:-rc\.\d+)?/g;
+const REPOSITORY = "canquedehuiyi-cpu/xiongbao";
+
+/**
+ * Where README sends a customer for the device app, when it is not the release the changelog names as the
+ * one that goes with the newest server version (every section's opening says which: a server release often
+ * keeps the device app of the one before). README said 「本仓库还没有发布设备端」 and linked an old
+ * repository's device-v0.2.16 while this one had published nine.
+ */
+export function staleDeviceRefs(root) {
+  const changelog = readFileSync(
+    join(root, "xiongbao", "CHANGELOG.md"),
+    "utf8",
+  );
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  const [current] = changelog.match(DEVICE_TAG) ?? [];
+  if (!current) return ["xiongbao/CHANGELOG.md names no device release"];
+  const link = `https://github.com/${REPOSITORY}/releases/tag/${current}`;
+  const stale = [];
+  // The table of deliverables, and the instructions to install it.
+  for (const line of [/^\| 设备端（/, /^ +\[`device-v/]) {
+    const at = readme.split(/\r?\n/).findIndex((text) => line.test(text));
+    const text = readme.split(/\r?\n/)[at];
+    if (text === undefined) {
+      stale.push(
+        `README.md: no line matches ${line}; update staleDeviceRefs in scripts/ci/release-refs.mjs`,
+      );
+      continue;
+    }
+    if (
+      !text.includes(link) ||
+      text.match(DEVICE_TAG).some((tag) => tag !== current)
+    )
+      stale.push(
+        `README.md:${at + 1} does not link ${link}, the device release CHANGELOG names`,
+      );
+  }
+  return stale;
+}

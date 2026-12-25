@@ -16,6 +16,7 @@ import {
   todayGuidance,
   workingGuidance,
 } from "@xiongbao/shared/bot-prompt";
+import { toolParameters } from "./agents/tool-parameters";
 import { IM_GROUP_INITIATOR, type IsImThread } from "./delivery/im-group";
 
 export {
@@ -57,7 +58,6 @@ import { UNATTENDED_STEPS } from "@xiongbao/toolkit/runtime/last-step";
 import type { LanguageModel } from "ai";
 import { Hono } from "hono";
 import { defer, from, type Observable, switchMap } from "rxjs";
-import { z } from "zod";
 import {
   ACP_CLOUD_WORKDIR_REF,
   ACP_CODEX_CLOUD_REFUSAL,
@@ -3686,10 +3686,7 @@ function remoteAgentWithStandingRole(
             ...tools.map((tool) => ({
               name: tool.name,
               description: tool.description,
-              parameters: z.toJSONSchema(tool.parameters) as Record<
-                string,
-                unknown
-              >,
+              parameters: toolParameters(tool.parameters),
             })),
           ],
           context:
@@ -3716,10 +3713,7 @@ function remoteAgentWithStandingRole(
             definition: {
               name: tool.name,
               description: tool.description,
-              parameters: z.toJSONSchema(tool.parameters) as Record<
-                string,
-                unknown
-              >,
+              parameters: toolParameters(tool.parameters),
             },
             ...(tool.concurrent ? { concurrent: true } : {}),
             execute: (args, context) => tool.execute(args, context),

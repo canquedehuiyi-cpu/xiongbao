@@ -5,6 +5,8 @@ services:
   app:
     image: ${XIONGBAO_IMAGE:-xiongbao-digital-employee:local}
     restart: unless-stopped
+    # 停服时等它收尾：内嵌数据库也在里面。
+    stop_grace_period: 30s
     env_file:
       - ../.env.delivery
     environment:

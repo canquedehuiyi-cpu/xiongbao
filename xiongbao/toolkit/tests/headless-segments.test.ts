@@ -153,3 +153,47 @@ test("a working turn goes on past the 31st round and stops only at 80", async ()
     requests: 81,
   });
 }, 20_000);
+
+test("a tool that stops with its outcome unknown says so in a field, and an ordinary failure does not", async () => {
+  const answer = async (failure: Error) => {
+    const { agent } = botAsking(1);
+    agent.use(
+      new HeadlessToolsMiddleware([
+        {
+          definition: {
+            name: "probe",
+            description: "Act once.",
+            parameters: { type: "object", properties: {} },
+          },
+          execute: async () => {
+            throw failure;
+          },
+        },
+      ]),
+    );
+    agent.threadId = "thread";
+    const results: string[] = [];
+    await agent.runAgent(
+      { runId: "run", tools: [] },
+      {
+        onEvent: ({ event }) => {
+          if (event.type === EventType.TOOL_CALL_RESULT)
+            results.push(String((event as { content?: unknown }).content));
+        },
+      },
+    );
+    return results.map((content) => JSON.parse(content));
+  };
+  expect(await answer(new Error("no such file"))).toEqual([
+    { ok: false, error: "no such file" },
+  ]);
+  expect(
+    await answer(
+      Object.assign(new Error("the computer went away"), {
+        outcomeUnknown: true,
+      }),
+    ),
+  ).toEqual([
+    { ok: false, error: "the computer went away", outcomeUnknown: true },
+  ]);
+});

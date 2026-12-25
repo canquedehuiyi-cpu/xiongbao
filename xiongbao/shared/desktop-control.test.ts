@@ -616,6 +616,7 @@ describe("desktop-control: the final review's fixes", () => {
     expect([...DESKTOP_SELF_PROCESSES]).toEqual([
       "xiongbao-device",
       "熊宝数字员工 设备端",
+      "xiongbao-device-runner",
       "xiongbao-runner",
     ]);
     expect([...DESKTOP_TERMINAL_PROCESSES]).toEqual([
@@ -655,6 +656,7 @@ describe("desktop-control: the final review's fixes", () => {
       ...DESKTOP_TERMINAL_PROCESSES,
       "xiongbao-device.exe",
       "XIONGBAO-RUNNER.EXE",
+      "xiongbao-device-runner.exe",
       "C:\\Program Files\\Xiongbao Device\\xiongbao-device.exe",
       "/opt/xiongbao-device/xiongbao-runner",
       "POWERSHELL.EXE",
@@ -873,13 +875,18 @@ describe("desktop-control: the product's own processes are its packaged names", 
       read("desktop-device/src-tauri/tauri.linux.conf.json"),
     );
     const sidecar = read("desktop-device/src-tauri/src/sidecar.rs");
-    const constant = (name: string) =>
-      new RegExp(`pub const ${name}: &str = "([^"]+)";`).exec(sidecar)?.[1];
+    // One name on Windows, another elsewhere.
+    const names = [
+      ...(
+        /pub const SIDECAR: &str = ([^;]+);/.exec(sidecar)?.[1] ?? ""
+      ).matchAll(/"([^"]+)"/g),
+    ].map((match) => match[1]);
+    expect(names).toHaveLength(2);
     for (const name of [
       device.mainBinaryName,
       device.productName,
       deviceLinux.productName,
-      constant("SIDECAR"),
+      ...names,
     ])
       expect({
         name,

@@ -1,6 +1,7 @@
 import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import { z } from "zod";
 import { PROJECT_WIKI_MAX_PAGES } from "../../../shared/project-wiki";
+import { toolParameters } from "../agents/tool-parameters";
 import { KnowledgeConflictError } from "../knowledge/store";
 import type { PlannedPage, ProjectWikiJob, ProjectWikiPlan } from "./jobs";
 import { normalizeCites, scrubLine } from "./sanitize";
@@ -173,7 +174,7 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
         name: PLAN_TOOL,
         description:
           "Save the plan of this project's wiki: which pages to write and which files each one covers. Call it once, before writing any page.",
-        parameters: z.toJSONSchema(planSchema),
+        parameters: toolParameters(planSchema),
       },
       execute: async (args) => {
         const parsed = planSchema.safeParse(args);
@@ -215,7 +216,7 @@ export function projectWikiWriteTools(ctx: WriteToolsContext): HeadlessTool[] {
         name: WRITE_TOOL,
         description:
           "Write one page of the plan into the project's wiki. Its title and the files it covers come from the plan.",
-        parameters: z.toJSONSchema(writeSchema),
+        parameters: toolParameters(writeSchema),
       },
       execute: async (args) => {
         const parsed = writeSchema.safeParse(args);

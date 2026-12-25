@@ -90,9 +90,15 @@ let currentService = createApprovalService(realStore, undefined, undefined, {
 });
 /** The same composition over a store whose methods a test may wrap. */
 const serviceOver = (store: ApprovalStore) =>
-  createApprovalService(store, undefined, undefined, { settlement: "database" });
+  createApprovalService(store, undefined, undefined, {
+    settlement: "database",
+  });
 
-const runTool = (snapshot: ApprovalContinuation, actorId: string, bot: string) => {
+const runTool = (
+  snapshot: ApprovalContinuation,
+  actorId: string,
+  bot: string,
+) => {
   const tool = createHeadlessComputerTools({
     gateway,
     seat: personSeat(actorId, bot),
@@ -193,7 +199,10 @@ afterAll(async () => {
       database
         .delete(workItems)
         .where(
-          and(eq(workItems.kind, "approval.resume"), inArray(workItems.key, ids)),
+          and(
+            eq(workItems.kind, "approval.resume"),
+            inArray(workItems.key, ids),
+          ),
         ),
     );
   await runAsTenant("platform", () =>
@@ -231,6 +240,39 @@ test("approve runs the held command exactly once, through the gateway, and the c
   await asOwner(() => runTool(call, owner, botId));
   expect(commands).toEqual([DANGEROUS]);
   expect(continued).toHaveLength(1);
+});
+
+test("an approved command that fails, or may have run, answers as the same command does unasked", async () => {
+  const cases: [Error, object][] = [
+    [
+      new Error("The Bot's computer isn't running."),
+      { ok: false, error: "The Bot's computer isn't running." },
+    ],
+    [
+      Object.assign(new Error("No answer in 60 s."), { outcomeUnknown: true }),
+      { ok: false, error: "No answer in 60 s.", outcomeUnknown: true },
+    ],
+  ];
+  for (const [failure, content] of cases) {
+    const id = await ask();
+    await asOwner(() => currentService.decide(owner, id, "allow_once", "web"));
+    const continued: Continued[] = [];
+    await asOwner(() =>
+      currentService.resume(
+        owner,
+        id,
+        worker(continued, {
+          execute: async () => {
+            throw failure;
+          },
+        }),
+      ),
+    );
+    // A bare sentence would read as "a rule stopped it", about a step the person had allowed.
+    expect(continued.map(({ result }) => result)).toEqual([
+      { content: JSON.stringify(content), error: failure.message },
+    ]);
+  }
 });
 
 test("reject never runs the command and tells the conversation it was the person's decision", async () => {

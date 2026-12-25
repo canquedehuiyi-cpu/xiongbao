@@ -235,6 +235,10 @@ function resumeLoop(
     conversation?: boolean;
     /** Writing a line into the conversation fails, as for a Bot taken out of it. */
     lineFails?: boolean;
+    /** Settles when the rest of the crew's plan has run. */
+    crewWorks?: Promise<void>;
+    /** The approval is an action step's, which the pipeline carries out itself. */
+    action?: boolean;
   } = {},
 ) {
   const { row, store } = approvalRow();
@@ -245,6 +249,8 @@ function resumeLoop(
   const lines: { text: string; id: string | undefined }[] = [];
   const notified: { id: string; text: string }[] = [];
   const crew: unknown[] = [];
+  /** The rest of the crew's plan being driven, and how often the decision had been finished by then. */
+  const droveOn: { run: unknown; finished: number }[] = [];
   const firings: unknown[][] = [];
   const tick = createApprovalResumeTick({
     approvalQueue: queue,
@@ -275,11 +281,20 @@ function resumeLoop(
       notified.push({ id: input.id, text: input.text });
     },
     pipeline: {
-      actionHoldingApproval: async () => null,
-      resumeAction: async () => undefined,
+      actionHoldingApproval: async () =>
+        options.action ? { runId: "flow-run", tenantId: OWNER } : null,
+      resumeAction: async (input) => {
+        crew.push(input);
+        return true;
+      },
       runHoldingApproval: async () => ({ runId: "crew-run", tenantId: OWNER }),
       resume: async (input) => {
         crew.push(input);
+        return { status: "running" };
+      },
+      advance: async (run) => {
+        droveOn.push({ run, finished: calls.finish });
+        await options.crewWorks;
       },
     },
     automations: {
@@ -301,6 +316,7 @@ function resumeLoop(
     lines,
     notified,
     crew,
+    droveOn,
     firings,
     routineUpdates,
   };
@@ -336,7 +352,7 @@ test("续跑以被接受的交付结束、没说话：只跑一次，队列项�
   ]);
   expect(loop.firings).toEqual([[FIRING_ID]]);
   expect(loop.crew).toEqual([
-    { tenantId: OWNER, runId: "crew-run", output: "" },
+    { tenantId: OWNER, runId: "crew-run", output: "", drive: false },
   ]);
 });
 
@@ -365,6 +381,45 @@ test("被挡回的交付不算交付；续跑已经开始，空轮也不再从�
   expect(loggedTypes()).not.toContain("approval-resume-error");
 });
 
+test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {
+  const { runner } = continuation({
+    messages: handedIn,
+    handedIn: acceptedDelivery,
+  });
+  // The rest of the plan never ends here: the tick still does.
+  const loop = resumeLoop(runner, { crewWorks: new Promise(() => {}) });
+  await loop.tick();
+
+  expect(loop.calls).toEqual({ finish: 1, release: 0 });
+  expect(loop.droveOn).toEqual([
+    { run: { tenantId: OWNER, runId: "crew-run" }, finished: 1 },
+  ]);
+});
+
+test("流程里的动作获批：只做这一步，后续步骤在这次决定收尾之后才接着做", async () => {
+  const { runner, ran } = continuation({ messages: [] });
+  // The steps after the action never end here: the worker still takes the next decision.
+  const loop = resumeLoop(runner, {
+    action: true,
+    crewWorks: new Promise(() => {}),
+  });
+  await loop.tick();
+
+  expect(ran).toEqual([]);
+  expect(loop.crew).toEqual([
+    {
+      tenantId: OWNER,
+      runId: "flow-run",
+      approvalId: APPROVAL,
+      drive: false,
+    },
+  ]);
+  expect(loop.calls).toEqual({ finish: 1, release: 0 });
+  expect(loop.droveOn).toEqual([
+    { run: { tenantId: OWNER, runId: "flow-run" }, finished: 1 },
+  ]);
+});
+
 test("开始之后才失败的续跑不重跑：单聊里写一条失败说明并通知，例行任务、自动任务和团队步骤都以失败收尾", async () => {
   const ran: unknown[] = [];
   const runner: TurnRunner = async (turn) => {
@@ -388,7 +443,9 @@ test("开始之后才失败的续跑不重跑：单聊里写一条失败说明�
   const error = "The model provider is having problems right now.";
   expect(loop.routineUpdates()).toMatchObject([{ status: "failed", error }]);
   expect(loop.firings).toEqual([[FIRING_ID, error]]);
-  expect(loop.crew).toEqual([{ tenantId: OWNER, runId: "crew-run", error }]);
+  expect(loop.crew).toEqual([
+    { tenantId: OWNER, runId: "crew-run", error, drive: false },
+  ]);
   expect(loggedTypes()).toContain("approval-continuation-ended");
 });
 
@@ -420,6 +477,7 @@ test("续跑答完之后写会话出错：照样收尾，例行任务、自动�
       tenantId: OWNER,
       runId: "crew-run",
       output: "I ran the check and handed the card in.",
+      drive: false,
     },
   ]);
   expect(loggedTypes()).toContain("approval-continuation-step-failed");
