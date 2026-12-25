@@ -1323,17 +1323,24 @@ async function signedInPage(
     })
   ).newPage();
   await page.goto(`${SITE}/sign`);
-  const signedIn = await page.evaluate(
-    async (body) =>
-      (
-        await fetch("/api/auth/sign-in/email", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        })
-      ).status,
-    { email: person.email, password },
-  );
+  const signIn = () =>
+    page.evaluate(
+      async (body) =>
+        (
+          await fetch("/api/auth/sign-in/email", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          })
+        ).status,
+      { email: person.email, password },
+    );
+  let signedIn = await signIn();
+  // 演练里登录得太密，撞上限流就等一等，和 `browser` 一样。
+  for (let tries = 0; signedIn === 429 && tries < 4; tries += 1) {
+    await Bun.sleep(16_000);
+    signedIn = await signIn();
+  }
   same("浏览器里用邮箱密码登录", signedIn, 200);
   return page;
 }
