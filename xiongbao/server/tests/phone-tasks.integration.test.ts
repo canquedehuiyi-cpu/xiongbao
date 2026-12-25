@@ -139,6 +139,8 @@ const auth = createAuth(
 const accountSessions = createAccountSessions(auth);
 /** 设了的话，停人停到一半时等它放行。 */
 let stopping: Promise<void> | undefined;
+/** 每次去停正在跑的东西时，人是不是停着：没停着的话，正在答的对话不会停。 */
+const cuts: boolean[] = [];
 const service = createAccountService({
   database,
   client: createAccountClient({
@@ -151,6 +153,7 @@ const service = createAccountService({
   plans: new Map([["vip", "pro"]]),
   onDisabled: async (userId) => {
     await stopping;
+    cuts.push(await isAccessRevoked(database, userId));
     await runner.cancel(userId);
   },
   now,
@@ -490,11 +493,40 @@ test("人停到一半时「正常」才到，停完还是停着", async () => {
   aigc.accounts.set(id, { userName: "小熊", disabled: false });
   late.resolve();
   await asking;
+  cuts.length = 0;
   rest.resolve();
   stopping = undefined;
   expect(await closing).toBe("closed");
   expect((await linkOf(id))?.disabled).toBe(true);
   expect(await isAccessRevoked(database, userId)).toBe(true);
+  // 第一次去停时人被放开了，补停以后还要再停一次正在跑的。
+  expect(cuts).toEqual([false, true]);
+});
+
+test("停用时没取消成的手机任务，跑着也会自己发现，取消掉", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  const call = await clientFor(id);
+  const [running, aborted] = [
+    Promise.withResolvers<void>(),
+    Promise.withResolvers<void>(),
+  ];
+  turn = ({ signal }) =>
+    new Promise((_, reject) => {
+      signal?.addEventListener("abort", () => {
+        aborted.resolve();
+        reject(new Error("aborted"));
+      });
+      running.resolve();
+    });
+  const { taskId } = await call("createTask", task());
+  await running.promise;
+  const userId = await userOf(id);
+  await suspendTenant(database, userId, { id: "admin" });
+  await Promise.race([aborted.promise, Bun.sleep(2_000)]);
+  expect((await store.get(userId, taskId))?.status).toBe("cancelled");
+  await runner.idle();
+  await restoreTenant(database, userId);
 });
 
 test("账号停用后几分钟内退出登录、停掉任务，重新启用后能再进", async () => {

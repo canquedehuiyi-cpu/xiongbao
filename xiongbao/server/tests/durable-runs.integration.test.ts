@@ -11,6 +11,7 @@ import { asc, eq, sql } from "drizzle-orm";
 import { type Observable, ReplaySubject } from "rxjs";
 import { createDatabase } from "../src/db/client";
 import {
+  tasks,
   threadRunEvents,
   threadRunLiveness,
   threadRuns,
@@ -24,6 +25,7 @@ import {
   interruptStaleRuns,
   TURN_INTERRUPTED_EVENT,
 } from "../src/recovery/interrupted-runs";
+import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import {
   PostgresAgentRunner,
@@ -32,6 +34,7 @@ import {
 import { compactRunEvents } from "../src/threads/run-event-compaction";
 import {
   FLUSH_EVERY_EVENTS,
+  FLUSH_EVERY_MS,
   RunEventWriter,
 } from "../src/threads/run-event-writer";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -282,6 +285,59 @@ test("停用时已经收下、还没跑起来的一轮不会再跑：停的那�
   await theirs?.end();
   await restoreTenant(database, gone);
 });
+
+test("停用时正在登记任务卡的一轮：停的那一下抓不到，一跑起来就停，卡也收尾", async () => {
+  const gone = await person("carding");
+  const board = createTaskProjector(database);
+  const [reached, gate] = [
+    Promise.withResolvers<void>(),
+    Promise.withResolvers<void>(),
+  ];
+  const runner = new PostgresAgentRunner(database, {
+    ...board,
+    opened: async (input) => {
+      reached.resolve();
+      await gate.promise;
+      return board.opened(input);
+    },
+  });
+  const threadId = `thread-carding-${suite}`;
+  const turn = start(runner, gone, threadId);
+  turn.push(textTurn(threadId, turn.runId, 2));
+  await reached.promise;
+
+  await suspendTenant(database, gone, { id: "account" });
+  expect(await runner.stopTenant(gone)).toBe(0);
+  gate.resolve();
+  await until(async () => turn.ended, 2_000);
+  const cards = () =>
+    runAsTenant(gone, () =>
+      database
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(eq(tasks.runRef, turn.runId)),
+    );
+  await until(async () => (await cards())[0]?.status !== "running");
+  expect(await cards()).toHaveLength(1);
+  await restoreTenant(database, gone);
+});
+
+test("停的那一下没有通知到这个副本，正在跑的一轮自己也会发现，别人的照跑", async () => {
+  const [gone, other] = [await person("unheard"), await person("unheard-2")];
+  const runner = new PostgresAgentRunner(database);
+  const [stopped, theirs] = [gone, other].map((owner) => {
+    const threadId = `thread-unheard-${owner}`;
+    const turn = start(runner, owner, threadId);
+    turn.push(textTurn(threadId, turn.runId, 2));
+    return turn;
+  });
+  await until(async () => (stopped?.seen.length ?? 0) > 0);
+  await suspendTenant(database, gone, { id: "account" });
+  await until(async () => stopped?.ended === true, FLUSH_EVERY_MS * 2);
+  expect(theirs?.ended).toBe(false);
+  await theirs?.end();
+  await restoreTenant(database, gone);
+}, 20_000);
 
 describe("a turn is written while it runs", () => {
   test("its events are in the database before it ends, and the end adds only the rest", async () => {

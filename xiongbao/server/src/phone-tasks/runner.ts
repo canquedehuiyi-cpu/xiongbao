@@ -89,14 +89,13 @@ export function createPhoneTaskRunner(deps: {
     const cancelled = new AbortController();
     const timeout = AbortSignal.timeout(config.timeoutMs);
     running.set(id, cancelled);
-    // 取消可能发生在别的进程里，所以也看数据库。
+    // 取消可能发生在别的进程里，停用时的取消也可能没做成，所以都看数据库。
+    const look = async () => {
+      if (await deps.isRevoked(ownerUserId)) await store.cancel(ownerUserId);
+      if (!(await store.beat(ownerUserId, id))) cancelled.abort();
+    };
     const beat = setInterval(() => {
-      void store.beat(ownerUserId, id).then(
-        (live) => {
-          if (!live) cancelled.abort();
-        },
-        () => {},
-      );
+      void look().catch(() => {});
     }, deps.beatMs ?? BEAT_MS);
     beat.unref?.();
     const seen = new Set<string>();

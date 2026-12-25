@@ -132,16 +132,20 @@ export function createAccountService(deps: {
     return rows.length > 0;
   }
 
+  /** 停人，再停他正在跑的东西。 */
+  async function halt(userId: string): Promise<void> {
+    await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
+    await deps.onDisabled?.(userId);
+  }
+
   /** 先停人、再记下已停：中途断了，下次巡查会再来一遍。 */
   async function disable({ userId, bound }: Link): Promise<void> {
     if (bound) return closeBound(userId);
-    await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
-    await deps.onDisabled?.(userId);
+    await halt(userId);
     await audit("platform.tenant_suspended", userId);
     await mark(userId, { disabled: true, checkedAt: now() });
     // 停到一半时，迟到的「正常」可能又把人放开了（见 settle 末尾）：记下已停以后再补停一次。
-    if (!(await isAccessRevoked(database, userId)))
-      await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
+    if (!(await isAccessRevoked(database, userId))) await halt(userId);
   }
 
   /**
@@ -365,8 +369,7 @@ export function createAccountService(deps: {
     // 绑在原有账户上的从不停人，只拒绝这一次。
     const latest = await linkOf(account.id);
     if (latest?.disabled) {
-      if (!latest.bound)
-        await suspendTenant(database, latest.userId, { id: ACCOUNT_REVOKER });
+      if (!latest.bound) await halt(latest.userId);
       throw new AccountRefusedError("disabled");
     }
     // 管理员在本站停用的人，账号正常也不放行。

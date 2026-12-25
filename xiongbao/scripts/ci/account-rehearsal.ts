@@ -590,18 +590,26 @@ const finished = (account: Account, taskId: string, seconds = 60) =>
     ({ status }) => !["queued", "running"].includes(status),
   );
 
-/** 一件一到点就跑的定时任务，在他自己的群组里。 */
+/** 他自己和自己的员工开一个对话，在里面设一件定时任务。 */
 async function schedule(open: Browser, ownerId: string) {
-  await open("/api/waker-groups", { name: "定时" });
-  const id = randomUUID();
-  sql(`SET app.tenant_id = 'platform';
-INSERT INTO routines (id, tenant_id, owner_user_id, agent_id, channel_id, instruction, cron, next_run_at)
-SELECT '${id}', '${ownerId}', '${ownerId}', 'avatar-${ownerId}', c.id, '慢慢写一段日报', '0 0 1 1 *', now()
-FROM channels c WHERE c.tenant_id = '${ownerId}' AND c.name = '定时';`);
+  const agentId = `avatar-${ownerId}`;
+  const made = await open("/api/channels", { agentIds: [agentId] });
+  const set = await open("/api/routines", {
+    agentId,
+    channelId: made.json?.channel?.id,
+    instruction: "慢慢写一段日报",
+    cron: "0 0 1 1 *",
+  });
+  const id: string | undefined = set.json?.routine?.id;
+  if (!id)
+    throw new Error(
+      `定时任务没建成：${made.status}、${set.status} ${JSON.stringify(set.json)}`,
+    );
   return {
-    due: () =>
+    /** 改成刚到点。同一分钟只算一次，所以几次要错开。 */
+    due: (minutesAgo: number) =>
       sql(`SET app.tenant_id = 'platform';
-UPDATE routines SET next_run_at = now() WHERE id = '${id}';`),
+UPDATE routines SET next_run_at = now() - interval '${minutesAgo} minutes' WHERE id = '${id}';`),
     /** 还开着吗，和每次跑成了什么（没跑完的是 running）。 */
     now: () =>
       sql(`SET app.tenant_id = 'platform';
@@ -951,6 +959,7 @@ async function rehearse() {
     await schedule(li.open, li.id),
     await schedule(alone.open, alone.user ?? ""),
   ];
+  for (const each of daily) each.due(5);
   clock();
   const errands: string[] = [];
   for (const each of [late, solo])
@@ -1044,7 +1053,7 @@ async function rehearse() {
     [cut[0], cut[1] === "succeeded"],
     ["f", false],
   );
-  for (const each of daily) each.due();
+  for (const each of daily) each.due(0);
   clock();
   await until(
     "又到点了，绑定的老用户的定时任务照常跑",
