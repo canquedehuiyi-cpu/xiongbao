@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# The upgrade from the last release to this tree and the way back, with the last release's published image and
+# a volume it built, the way a one-container server takes them.
+#
+#   bash scripts/ci/release-rollback-rehearsal.sh <last release's image> <image under test> <evidence dir>
+#
+# Run from xiongbao/, with Docker and bun. It removes the containers and volumes it names (all prefixed
+# xb-rollback-) before it starts and when it ends: never on a machine that runs anything under those names.
+#
+# The story:
+#   1. The last release on new volumes. A person signs up and makes a group; an employee's file and a browser
+#      login are there. The backup is taken with the deployment manual's own commands.
+#   2. This tree's image on the same volume: every migration has run, the person signs in, the group is there,
+#      and they make a second one.
+#   3. The way back is the old image on the same volume and nothing else: it starts, the person signs in and
+#      both groups are there.
+#   4. This tree's image again: it starts and runs no migration twice.
+#      Steps 3 and 4 are left out when release-policy.json says `rollbackCompatible: false`: that release's way
+#      back is the backup, which is step 5, and its notes have to say so.
+#   5. The backup of step 1, restored with the manual's own commands into new volumes under the old image: the
+#      person signs in, the first group is there and the second is not, and the files are back. This tree's
+#      image then upgrades it.
+set -euo pipefail
+
+if [ "$#" -ne 3 ]; then
+  echo "usage: bash scripts/ci/release-rollback-rehearsal.sh <last release's image> <image under test> <evidence dir>" >&2
+  exit 2
+fi
+OLD_IMAGE=$1
+NEW_IMAGE=$2
+EVIDENCE=$3
+NAME=xb-rollback
+VOLUMES=("$NAME"-{db,workspace,profiles} "$NAME-restored"-{db,workspace,profiles})
+WORK=$(mktemp -d)
+KEY=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+REHEARSAL_PASSWORD=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+export REHEARSAL_PASSWORD
+EMAIL=rollback@example.test
+mkdir -p "$EVIDENCE"
+: >"$EVIDENCE/result.txt"
+FAILS=0
+RUN=0
+
+pass() { echo "ok - $1" | tee -a "$EVIDENCE/result.txt"; }
+fail() {
+  echo "FAIL: $1" | tee -a "$EVIDENCE/result.txt" >&2
+  FAILS=$((FAILS + 1))
+}
+expect() { # what expected actual
+  if [ "$2" = "$3" ]; then pass "$1"; else fail "$1: expected '$2', got '$3'"; fi
+}
+die() {
+  echo "FAIL: $1" | tee -a "$EVIDENCE/result.txt" >&2
+  exit 1
+}
+remove_all() {
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker volume rm -f "${VOLUMES[@]}" >/dev/null 2>&1 || true
+}
+cleanup() {
+  remove_all
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+remove_all
+
+healthy() { curl -fsS --max-time 3 http://127.0.0.1:3772/health >/dev/null 2>&1; }
+# start <volume prefix> <image> <what>: a container with the embedded database and accounts, as a server runs one.
+start() {
+  RUN=$((RUN + 1))
+  docker run -d --name "$NAME" -p 127.0.0.1:3772:3001 \
+    -v "$1-db:/var/lib/postgresql" -v "$1-workspace:/workspace" -v "$1-profiles:/profiles" \
+    -e EMBEDDED_POSTGRES=on -e EMBEDDED_COMPUTER=off -e DO_NOT_TRACK=1 \
+    -e XIONGBAO_SINGLE_USER=false -e XIONGBAO_PUBLIC_URL=http://127.0.0.1:3772 \
+    -e BETTER_AUTH_URL=http://127.0.0.1:3772 -e BETTER_AUTH_SECRET="$SECRET" \
+    -e INITIAL_ADMIN_EMAILS="$EMAIL" -e KEY_ENCRYPTION_KEY="$KEY" "$2" >/dev/null
+  wait_healthy "$3"
+}
+wait_healthy() { # what
+  local deadline=$((SECONDS + 180))
+  until healthy; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      docker logs "$NAME" >"$EVIDENCE/$(printf '%02d' "$RUN").log" 2>&1 || true
+      die "$1: not healthy within 180 seconds"
+    fi
+    sleep 2
+  done
+  pass "$1"
+}
+# As the manual stops a container: SIGTERM and 30 seconds, never a kill.
+stop() {
+  docker stop --time 30 "$NAME" >/dev/null
+  docker logs "$NAME" >"$EVIDENCE/$(printf '%02d' "$RUN").log" 2>&1 || true
+  docker rm "$NAME" >/dev/null
+}
+owner_sql() {
+  docker exec -i "$NAME" sh -c 'u=$(cat /run/s6/container_environment/MIGRATION_DATABASE_URL); exec /usr/lib/postgresql/16/bin/psql "$u" -X -q -A -t -v ON_ERROR_STOP=1'
+}
+ledger() { echo "SELECT count(*) || ' ' || coalesce(string_agg(hash, ',' ORDER BY created_at), '') FROM drizzle.__drizzle_migrations;" | owner_sql; }
+# Every right on every table and function, whoever holds it: a restore must neither widen nor narrow them.
+rights() {
+  owner_sql <<'SQL' | sha256sum | cut -d' ' -f1
+SELECT 'table', c.oid::regclass::text, a.grantee::regrole::text, a.privilege_type
+  FROM pg_class c, aclexplode(c.relacl) a WHERE c.relnamespace IN ('public'::regnamespace, 'drizzle'::regnamespace)
+UNION ALL
+SELECT 'function', p.oid::regprocedure::text, a.grantee::regrole::text, a.privilege_type
+  FROM pg_proc p, aclexplode(p.proacl) a WHERE p.pronamespace = 'public'::regnamespace
+ORDER BY 1, 2, 3, 4;
+SQL
+}
+person() { bun scripts/ci/release-rollback-data.mjs "$@"; }
+# The manual's own block between two markers, run as written but for the container's name.
+manual() { # marker
+  local block
+  block=$(awk -v start="<!-- $1:start -->" -v end="<!-- $1:end -->" '$0 == start {on = 1; next} $0 == end {on = 0} on' docs/deployment-xiongbao.md | sed '/^```/d')
+  [ -n "$block" ] || die "docs/deployment-xiongbao.md has no $1 block"
+  printf '%s\n' "$block" | sed "s/xiongbao-local/$NAME/g" >"$WORK/$1.sh"
+  (cd "$WORK" && bash -euo pipefail "$1.sh")
+}
+
+SWAP_BACK=$(bun -p 'require("./release-policy.json").compatibility.database.rollbackCompatible === true')
+# The ledger this tree's folder leaves, as ledger() prints it.
+FOLDER_LEDGER=$(bun -e '
+  const { readFileSync } = require("fs");
+  const { createHash } = require("crypto");
+  const entries = JSON.parse(readFileSync("server/drizzle/meta/_journal.json", "utf8")).entries;
+  const hashes = entries.map((e) => createHash("sha256").update(readFileSync(`server/drizzle/${e.tag}.sql`)).digest("hex"));
+  console.log(`${hashes.length} ${hashes.join(",")}`);')
+
+# 1. ------------------------------------------------------------------------------------------------
+start "$NAME" "$OLD_IMAGE" "the last release starts on a new volume"
+person sign-up "$EMAIL"
+person add "$EMAIL" before-upgrade
+expect "the group is there" before-upgrade "$(person list "$EMAIL")"
+OLD_LEDGER=$(ledger)
+OLD_RIGHTS=$(rights)
+manual backup
+[ -s "$WORK/backup/database.dump" ] && pass "the manual's backup commands leave a dump" || die "no dump"
+docker exec "$NAME" sh -c 'umask 077; mkdir /workspace/rehearsal; echo kept >/workspace/rehearsal/note.txt; echo login >/profiles/rehearsal.txt; chown -R 1234:1234 /workspace/rehearsal'
+docker stop --time 30 "$NAME" >/dev/null
+manual backup-files
+stop
+
+# 2. ------------------------------------------------------------------------------------------------
+start "$NAME" "$NEW_IMAGE" "this tree starts on the last release's volume"
+expect "every migration has run" "$FOLDER_LEDGER" "$(ledger)"
+expect "the person signs in and finds the group" before-upgrade "$(person list "$EMAIL")"
+person add "$EMAIL" after-upgrade
+printf 'last_release=%s\nthis_tree=%s\nnew_migrations=%s\n' "$OLD_IMAGE" "$NEW_IMAGE" "$((${FOLDER_LEDGER%% *} - ${OLD_LEDGER%% *}))" | tee "$EVIDENCE/images.txt"
+stop
+
+# 3. ------------------------------------------------------------------------------------------------
+if [ "$SWAP_BACK" = true ]; then
+  start "$NAME" "$OLD_IMAGE" "the way back: the last release starts on the upgraded volume, nothing undone"
+  expect "the person signs in and finds both groups" after-upgrade,before-upgrade "$(person list "$EMAIL")"
+  expect "the ledger still holds this tree's migrations" "$FOLDER_LEDGER" "$(ledger)"
+  stop
+
+  # 4. ------------------------------------------------------------------------------------------------
+  start "$NAME" "$NEW_IMAGE" "after the way back, this tree starts again"
+  expect "no migration ran twice" "$FOLDER_LEDGER" "$(ledger)"
+  expect "both groups are there" after-upgrade,before-upgrade "$(person list "$EMAIL")"
+  stop
+else
+  echo "release-policy.json: rollbackCompatible is false, so the way back is the backup" | tee -a "$EVIDENCE/result.txt"
+fi
+
+# 5. ------------------------------------------------------------------------------------------------
+start "$NAME-restored" "$OLD_IMAGE" "the last release starts on a second new volume"
+manual restore
+wait_healthy "after the restore it starts again"
+expect "the restored ledger is the last release's" "$OLD_LEDGER" "$(ledger)"
+expect "nobody has other rights in the database than before" "$OLD_RIGHTS" "$(rights)"
+expect "the person signs in and finds only the group from before the backup" before-upgrade "$(person list "$EMAIL")"
+expect "the employee's file is back, its owner and mode too, and so is the browser's" "1234:1234 600 kept login" \
+  "$(docker exec "$NAME" sh -c 'echo "$(stat -c "%u:%g %a" /workspace/rehearsal/note.txt) $(cat /workspace/rehearsal/note.txt /profiles/rehearsal.txt | tr "\n" " ")"' | sed 's/ *$//')"
+stop
+start "$NAME-restored" "$NEW_IMAGE" "this tree starts on the restored volume"
+expect "every migration has run there too" "$FOLDER_LEDGER" "$(ledger)"
+expect "and the group is there" before-upgrade "$(person list "$EMAIL")"
+stop
+
+if [ "$FAILS" -ne 0 ]; then
+  echo "$FAILS check(s) failed; see $EVIDENCE/result.txt" >&2
+  exit 1
+fi
+echo "all checks passed" | tee -a "$EVIDENCE/result.txt"
