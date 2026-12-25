@@ -244,7 +244,7 @@ export function createResponsibilityStore(
           ownerUserId,
           threadId: target.threadId,
           ...value,
-          signedInWith: await arrangedNow(database, ownerUserId),
+          signedInWith: await arrangedNow(ownerUserId),
         })
         .returning();
       if (!row) throw new Error("Responsibility creation returned no row.");
@@ -260,7 +260,7 @@ export function createResponsibilityStore(
     get: (ownerUserId, id) => owned(database, ownerUserId, id),
     async update(ownerUserId, id, input) {
       const patch = parseResponsibilityPatch(input);
-      const via = await arrangedNow(database, ownerUserId);
+      const via = await arrangedNow(ownerUserId);
       return database.transaction(async (transaction) => {
         const existing = await owned(transaction, ownerUserId, id, true);
         // An external employee's goal stays on trial (agents/acp/external.ts).
@@ -283,8 +283,7 @@ export function createResponsibilityStore(
         throw new ResponsibilityRefusedError(
           "Choose active, paused or completed.",
         );
-      const via =
-        status === "active" ? await arrangedNow(database, ownerUserId) : null;
+      const via = status === "active" ? await arrangedNow(ownerUserId) : null;
       return database.transaction(async (transaction) => {
         const existing = await owned(transaction, ownerUserId, id, true);
         if (existing.status === "completed" && status !== "completed")
@@ -296,7 +295,7 @@ export function createResponsibilityStore(
           .set({
             status,
             ...(via && existing.status !== "active"
-              ? { signedInWith: via }
+              ? { signedInWith: via, accountPausedAt: null }
               : {}),
             completedAt:
               status === "completed"
@@ -636,7 +635,6 @@ export function createResponsibilityStore(
           repeats,
           trial: goal.trial,
           signedInWith: goal.signedInWith,
-          createdAt: goal.createdAt,
         };
       });
     },

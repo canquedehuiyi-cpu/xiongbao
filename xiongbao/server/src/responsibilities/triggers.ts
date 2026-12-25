@@ -644,7 +644,7 @@ export function createTriggerStore(
       await ownedGoal(ownerUserId, responsibilityId);
       await checkSlack(ownerUserId, config);
       const id = randomUUID();
-      const via = await arrangedNow(database, ownerUserId);
+      const via = await arrangedNow(ownerUserId);
       const secret = GENERATED_SECRET.has(config.kind)
         ? generateWebhookSecret()
         : SECRET_KINDS.has(config.kind) && input.secret
@@ -694,7 +694,7 @@ export function createTriggerStore(
       await noteGoalEdit(
         database,
         existing.responsibilityId,
-        await arrangedNow(database, ownerUserId),
+        await arrangedNow(ownerUserId),
       );
       const [row] = await database
         .update(responsibilityTriggers)
@@ -710,7 +710,7 @@ export function createTriggerStore(
         await noteGoalEdit(
           database,
           existing.responsibilityId,
-          await arrangedNow(database, ownerUserId),
+          await arrangedNow(ownerUserId),
         );
       const [row] = await database
         .update(responsibilityTriggers)

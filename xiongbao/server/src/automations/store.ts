@@ -603,6 +603,47 @@ export function createAutomationStore(
     }
   }
 
+  /**
+   * 熊宝账号断开期间停过的，重新打开时错过的那几次不补：定时的从现在往后算，一次性的记成错过。
+   * 不这么做，停了不到补跑时限就打开的，下一趟巡查会把错过的那次补上。
+   */
+  async function skipMissed(
+    tx: Transaction,
+    automation: AutomationRow,
+    now: Date,
+  ): Promise<void> {
+    const rows = await tx
+      .select()
+      .from(automationTriggers)
+      .where(
+        and(
+          eq(automationTriggers.automationId, automation.id),
+          eq(automationTriggers.tenantId, automation.tenantId),
+          eq(automationTriggers.enabled, true),
+          lte(automationTriggers.nextRunAt, now),
+        ),
+      )
+      .for("update");
+    for (const row of rows) {
+      const config = automationTriggerConfigSchema.safeParse(row.config);
+      // 读不懂的留给巡查，它会关掉并写明原因。
+      if (!config.success) continue;
+      await tx
+        .update(automationTriggers)
+        .set(
+          config.data.kind === "once"
+            ? { enabled: false, nextRunAt: null, lastError: ONCE_MISSED }
+            : { nextRunAt: firstRun(config.data, now, automation.endDate) },
+        )
+        .where(
+          and(
+            eq(automationTriggers.id, row.id),
+            eq(automationTriggers.tenantId, automation.tenantId),
+          ),
+        );
+    }
+  }
+
   async function activeTriggers(
     tx: Transaction,
     automation: AutomationRow,
@@ -678,7 +719,7 @@ export function createAutomationStore(
           target: { ...parsed.target },
           maxRuns: parsed.maxRuns ?? null,
           endDate,
-          signedInWith: await arrangedNow(database, tenant),
+          signedInWith: await arrangedNow(tenant),
         })
         .returning();
       if (!row) throw new Error("The automation was not written.");
@@ -855,7 +896,7 @@ export function createAutomationStore(
         throw new AutomationRefusedError(END_DATE_IN_PAST);
       }
       if (parsed.target) await verifyTarget(parsed.target, tenant);
-      const via = await arrangedNow(database, tenant);
+      const via = await arrangedNow(tenant);
       const row = await database.transaction(async (tx) => {
         const current = await lockAutomation(tx, tenant, id);
         if (
@@ -907,7 +948,7 @@ export function createAutomationStore(
 
     async setEnabled(id, enabled, now = new Date()) {
       const tenant = callerTenant();
-      const via = enabled ? await arrangedNow(database, tenant) : null;
+      const via = enabled ? await arrangedNow(tenant) : null;
       const row = await database.transaction(async (tx) => {
         const current = await lockAutomation(tx, tenant, id);
         if (enabled) {
@@ -936,9 +977,14 @@ export function createAutomationStore(
               ),
             );
         }
+        if (enabled && current.accountPausedAt)
+          await skipMissed(tx, current, now);
         const [updated] = await tx
           .update(automations)
-          .set({ enabled, ...(via ? { signedInWith: via } : {}) })
+          .set({
+            enabled,
+            ...(via ? { signedInWith: via, accountPausedAt: null } : {}),
+          })
           .where(
             and(
               eq(automations.id, current.id),
@@ -1024,7 +1070,7 @@ export function createAutomationStore(
         "触发条件只能是定期、一次性或事件入口。",
       );
       const secret = config.kind === "webhook" ? newSecret() : null;
-      const via = await arrangedNow(database, tenant);
+      const via = await arrangedNow(tenant);
       const row = await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
         const nextRunAt = firstRun(config, now, automation.endDate);
@@ -1058,7 +1104,7 @@ export function createAutomationStore(
       now = new Date(),
     ) {
       const tenant = callerTenant();
-      const via = enabled ? await arrangedNow(database, tenant) : null;
+      const via = enabled ? await arrangedNow(tenant) : null;
       const row = await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
         const trigger = await lockTrigger(tx, automation, triggerId);
