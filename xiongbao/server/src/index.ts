@@ -745,6 +745,7 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "./tenant/context";
+import { withWorkSignIn } from "./tenant/sign-in-frame";
 import {
   createPackageStatusReader,
   deploymentNameOf,
@@ -843,7 +844,6 @@ import {
   markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
-  withWorkSignIn,
 } from "./xiongbao-account/sign-in";
 import {
   ACCOUNT_NOTICE_ROUTE,

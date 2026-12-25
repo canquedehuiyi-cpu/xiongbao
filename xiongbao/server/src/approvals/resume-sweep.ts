@@ -47,6 +47,14 @@ export const WAITING_ACCESS_REVOKED =
 /** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
 export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
 
+/** A conversation that is mid-run is told nothing now: the decision is put back, to say it a little later. */
+class ConversationBusyError extends Error {
+  override readonly name = "ConversationBusyError";
+  constructor() {
+    super("The conversation is mid-run.");
+  }
+}
+
 /**
  * What a one-to-one conversation is told when the turn an approval carried on started and then failed.
  * The decision was made, allowed or declined, and what the turn did before it failed stays done; it is
@@ -126,7 +134,10 @@ export function createApprovalResumeTick(deps: {
   responsibilityStore: ResponsibilityStore;
   groupConversations: Pick<GroupConversations, "continueWaiting"> &
     Partial<Pick<GroupConversations, "endWaiting">>;
-  /** Says one line in a Bot's own conversation, for a decision that is not gone on with. */
+  /**
+   * Says one line in a Bot's own conversation, for a decision that is not gone on with. False: the
+   * conversation is mid-run, and it is said later.
+   */
   say?: (input: {
     tenantId: string;
     agentId: string;
@@ -354,6 +365,20 @@ export function createApprovalResumeTick(deps: {
               if (resumed.status === "running")
                 driveOn(crewTenant, parkedCrew.runId);
             };
+            /** The person's own conversation this thread is, where their channels are told. */
+            const channelOf = async (threadId: string) => {
+              const [mapped] = await database
+                .select({ channelId: intelligenceChannelMappings.channelId })
+                .from(intelligenceChannelMappings)
+                .where(
+                  and(
+                    eq(intelligenceChannelMappings.userId, input.ownerUserId),
+                    eq(intelligenceChannelMappings.threadId, threadId),
+                  ),
+                )
+                .limit(1);
+              return mapped;
+            };
             /**
              * The decision's answer, carried on into the conversation that asked. `turn.started` is
              * set once the carried-on turn's run is under way, which is where repeating it would
@@ -481,19 +506,7 @@ export function createApprovalResumeTick(deps: {
               };
               let source: { channelId: string } | undefined;
               await tell("conversation", async () => {
-                [source] = await database
-                  .select({ channelId: intelligenceChannelMappings.channelId })
-                  .from(intelligenceChannelMappings)
-                  .where(
-                    and(
-                      eq(intelligenceChannelMappings.userId, input.ownerUserId),
-                      eq(
-                        intelligenceChannelMappings.threadId,
-                        snapshot.threadId,
-                      ),
-                    ),
-                  )
-                  .limit(1);
+                source = await channelOf(snapshot.threadId);
               });
               const scope = (channelId: string) => ({
                 ownerUserId: input.ownerUserId,
@@ -696,25 +709,44 @@ export function createApprovalResumeTick(deps: {
                     action.continuation?.initiator,
                     reason,
                   );
+                  if (inGroup) return reason;
+                  const line = {
+                    id: `approval-cut-${input.approvalId}`,
+                    text: reason,
+                  };
                   // A line that cannot be said does not keep the decision open.
-                  if (!inGroup)
-                    await deps
-                      .say?.({
-                        tenantId: action.actorId,
-                        agentId: action.botId,
-                        threadId: action.threadId,
-                        id: `approval-cut-${input.approvalId}`,
-                        text: reason,
-                      })
-                      .catch((error: unknown) =>
-                        console.error(
-                          JSON.stringify({
-                            type: "approval-cut-untold",
-                            approvalId: input.approvalId,
-                            error: messageOf(error),
-                          }),
-                        ),
+                  const untold = (error: unknown) =>
+                    console.error(
+                      JSON.stringify({
+                        type: "approval-cut-untold",
+                        approvalId: input.approvalId,
+                        error: messageOf(error),
+                      }),
+                    );
+                  const said = await deps
+                    .say?.({
+                      tenantId: action.actorId,
+                      agentId: action.botId,
+                      threadId: action.threadId,
+                      ...line,
+                    })
+                    .catch(untold);
+                  if (said === false) throw new ConversationBusyError();
+                  // Decided in WeChat or on the phone: they read there what became of it.
+                  const told = async () => {
+                    const source = await channelOf(action.threadId);
+                    if (source)
+                      await deps.notify(
+                        {
+                          ownerUserId: input.ownerUserId,
+                          channelId: source.channelId,
+                          agentId: action.botId,
+                          threadId: action.threadId,
+                        },
+                        { ...line, kind: "reply" },
                       );
+                  };
+                  await told().catch(untold);
                   return reason;
                 }
                 return headlessTurnRefusal({
@@ -787,6 +819,17 @@ export function createApprovalResumeTick(deps: {
                 "The approval work lease was lost before completion.",
               );
           } catch (error) {
+            if (error instanceof ConversationBusyError) {
+              await approvalQueue.release({
+                kind: item.kind,
+                key: item.key,
+                owner: approvalOwner,
+                delayMs: 10_000,
+                reason: error.message,
+                uncounted: true,
+              });
+              return;
+            }
             const reason =
               error instanceof Error ? error.message : String(error);
             // The queue will not hand this item out again, so the conversation hears now or never.

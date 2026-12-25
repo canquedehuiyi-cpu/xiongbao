@@ -21,6 +21,7 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { CARD_CUT_REASON } from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
 import { appendTaskEvent, type TaskEventActor } from "./events";
 import { failureHandoffOf, renderFailureHandoff } from "./failure-handoff";
@@ -1316,6 +1317,8 @@ export function createDelivery(database: Database): Delivery {
             .set({
               status: "cancelled",
               activeRunRef: null,
+              // 断开时留的「点再催就接着做」，取消了就不再作数。
+              lastError: sql`nullif(${tasks.lastError}, ${CARD_CUT_REASON})`,
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));

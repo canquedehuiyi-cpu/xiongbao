@@ -92,11 +92,15 @@ export function createCardAutonomy(deps: {
       throw error;
     }
     // 领走以后熊宝账号断开了：不开工，也不留一张会一直催的看板卡，卡放回去停着，等本人复核。
-    if (await deps.cards.cutSinceClaim(card)) {
+    const cut = () =>
+      runAsTenant(ownerUserId, () => deps.cards.cutSinceClaim(card));
+    const putBackIfCut = async () => {
+      if (!(await cut())) return false;
       await deps.delivery.cancelTask(ownerUserId, taskId, "system");
       await deps.cards.release(card.id, { clearTask: true, paused: true });
-      return false;
-    }
+      return true;
+    };
+    if (await putBackIfCut()) return false;
     try {
       // 卡是谁放的、员工是谁叫醒的，两样都是原来的登录，这一轮才算它的。
       const via =
@@ -105,10 +109,15 @@ export function createCardAutonomy(deps: {
           : card.signedInWith === "xiongbao"
             ? "xiongbao"
             : "unknown";
-      await withWorkSignIn(ownerUserId, via, () =>
-        deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card)),
+      // 准备开工的那一会儿里断开的，断开找不到还没开始的它：这一轮进门时和跑着时自己再问。
+      await withWorkSignIn(
+        ownerUserId,
+        via,
+        () => deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card)),
+        cut,
       );
     } catch (error) {
+      if (await putBackIfCut()) return false;
       logged("board-card-round-not-started", {
         cardId: card.id,
         reason: error instanceof Error ? error.name : "UnknownError",

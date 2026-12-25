@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { actionBecame } from "../src/approvals/action-became";
 import type { ApprovalRecord } from "../src/approvals/types";
+import { HOST_OPERATION_FAILED } from "../src/host-access/tools";
 import { PRIVATE_SHARE_EFFECT } from "../src/proactive/private-share";
 
 const became = (
@@ -48,10 +49,19 @@ test("one that started and nothing vouches for is neither", () => {
     { ok: true, queued: true, key: "k" },
     { ok: true, exitCode: 2 },
     { ok: true, timedOut: true },
+    // An app on their own computer said it failed; a click on the desktop changed nothing to be seen.
+    { ok: true, isError: true, content: "No such calendar." },
+    { ok: true, delivery: "unverified" },
   ])
     expect(became({ result: { content: JSON.stringify(step) } })).toBe(
       "unsure",
     );
+});
+
+test("an operation on a shared folder that failed on its way is said to have failed", () => {
+  const became_ = (content: string) => became({ result: { content } });
+  expect(became_(`${HOST_OPERATION_FAILED} the socket closed`)).toBe("unsure");
+  expect(became_("Wrote 12 bytes to notes.txt.")).toBe("done");
 });
 
 test("allowing a hand-off or a private share does not do what it was for", () => {

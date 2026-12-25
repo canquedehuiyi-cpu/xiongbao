@@ -28,8 +28,10 @@ import { createDatabase } from "../src/db/client";
 import {
   agents,
   approvalRequests,
+  channels,
   groupTaskRuns,
   heartbeatRuns,
+  intelligenceChannelMappings,
   registeredDevices,
   responsibilities,
   responsibilityEvents,
@@ -198,7 +200,10 @@ const continuedWith: SignedInWith[] = [];
 const closed: unknown[][] = [];
 /** What the loop said in a Bot's own conversation, and whether a group's row waits. */
 const saidIn: { threadId: string; text: string }[] = [];
+let midRun = false;
 let waitsInGroup = false;
+/** What was sent on to the channel the person writes from, such as WeChat. */
+const sentOn: unknown[] = [];
 
 /** What an approved action does here, past the gate. */
 const book = async (): Promise<string> => "created";
@@ -366,7 +371,10 @@ async function resumeLoopTakes(
       },
     },
     say: async ({ threadId, text }: { threadId: string; text: string }) =>
-      saidIn.push({ threadId, text }),
+      !midRun && Boolean(saidIn.push({ threadId, text })),
+    notify: async (...told: unknown[]) => {
+      sentOn.push(told);
+    },
     pipeline: {
       actionHoldingApproval: async () => null,
       runHoldingApproval: async () => ({ runId: "crew-run", tenantId: tenant }),
@@ -656,6 +664,62 @@ test("the 熊宝 account is cut after the person did it themselves, or after the
       expect((await approvalOf(id)).result).toEqual(result);
     }
   } finally {
+    configureSignIn({});
+  }
+});
+
+test("the 熊宝 account is cut while an approved action runs: said once the conversation is free, and where the person writes from", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    await setCut(false);
+    const id = await askFirst();
+    const { action } = await approvalOf(id);
+    const channelId = randomUUID();
+    await runAsTenant(tenant, async () => {
+      await database
+        .insert(channels)
+        .values({ id: channelId, name: "Ada", description: "" });
+      await database.insert(intelligenceChannelMappings).values({
+        userId: tenant,
+        channelId,
+        threadId: action.threadId,
+      });
+    });
+    await approve(id);
+    saidIn.length = 0;
+    sentOn.length = 0;
+    act = async () => {
+      await setCut(true);
+      return book();
+    };
+    midRun = true;
+
+    // Mid-run, the line would be lost. It is put back to be said later, and costs no try.
+    expect(await resumeLoopTakes(id)).toEqual(["release uncounted"]);
+    expect([saidIn, sentOn]).toEqual([[], []]);
+    expect((await approvalOf(id)).status).not.toBe("completed");
+
+    midRun = false;
+    expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+    expect(carriedOut.filter((each) => each === id)).toHaveLength(1);
+    const text = ACTION_CUT_REASONS.done;
+    expect(saidIn).toEqual([{ threadId: action.threadId, text }]);
+    expect(sentOn).toEqual([
+      [
+        {
+          ownerUserId: tenant,
+          channelId,
+          agentId: action.botId,
+          threadId: action.threadId,
+        },
+        { id: `approval-cut-${id}`, text, kind: "reply" },
+      ],
+    ]);
+  } finally {
+    act = book;
+    midRun = false;
     configureSignIn({});
   }
 });

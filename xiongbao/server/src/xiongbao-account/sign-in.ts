@@ -42,7 +42,7 @@ import {
   signInFrame,
   stoppedInQueue,
   withSignInFrame,
-  withWorkSignIn,
+  withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
 import type { WorkQueue } from "../work/queue";
 import { isAccountEmail } from "./identity";
@@ -60,7 +60,7 @@ import { isAccountEmail } from "./identity";
  * 记的是新建和重新打开那一刻的登录；之后的改动只会从 `own` 降下去，不会升上来。建得早不算证据：绑定可以换，
  * 早先建的也可能后来用别的登录改过。
  */
-export { type SignedInWith, withWorkSignIn };
+export type { SignedInWith };
 
 /** 一行活自己记的来源。空着的是 0015 以前的，或者退回旧程序时写的。 */
 export type Arranged = { signedInWith?: string | null };
@@ -208,6 +208,23 @@ export async function signInOfWork(
       link?.disabled === true && (via !== "own" || (await ownAlsoEnds(userId))),
   };
 }
+
+/**
+ * 一件安排好的活（例行任务、自动任务这些）跑起来以后做的事，都算它自己的来源。准备开工的那一会儿里断开的，断开找不到
+ * 还没开始的它，它进门时又像是断开以后才来的；所以它自己每次现查该不该停。
+ */
+export const withWorkSignIn = <T>(
+  userId: string,
+  via: SignedInWith,
+  work: () => T,
+): T =>
+  withSignInOf(userId, via, work, async () => {
+    const { database } = state;
+    return (
+      database !== undefined &&
+      (await signInOfWork(database, userId, { signedInWith: via })).cut
+    );
+  });
 
 const CUT_AT = "accountCut";
 

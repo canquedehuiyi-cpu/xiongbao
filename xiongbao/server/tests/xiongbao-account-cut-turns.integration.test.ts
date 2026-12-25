@@ -12,17 +12,29 @@ import {
 import { eq, inArray } from "drizzle-orm";
 import { EMPTY } from "rxjs";
 import { sayWhereHopWasAsked } from "../src/agents/handoff-wiring";
+import { takeBackUndone } from "../src/approvals/reopen";
 import { createGroupStore, GROUP_TURN_KIND } from "../src/channels/group";
 import { createDatabase } from "../src/db/client";
 import {
+  agentProfiles,
   agents,
+  boardCards,
+  channelAgents,
+  channelMemberships,
   channels,
+  intelligenceChannelMappings,
+  tasks,
   threads,
   users,
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { createCardAutonomy } from "../src/tasks/card-autonomy";
+import { createBoardCards } from "../src/tasks/claim";
+import { createDelivery } from "../src/tasks/delivery";
+import { createNudgeRuns } from "../src/tasks/nudge-run";
+import { createTaskProjector } from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import {
   NOBODY,
@@ -39,8 +51,10 @@ import {
   endedAtCut,
   markedAtCut,
   noteRunEndsWithAccount,
+  pauseAccountWork,
   QUEUED_CUT_REASON,
   stopQueuedTurns,
+  withWorkSignIn as withArrangedSignIn,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -94,6 +108,7 @@ const setCut = (userId: string, disabled = true) =>
 
 /** 说了半句就等着的员工：停下它才收尾，和真的一样照常收尾。 */
 class HalfSaid extends AbstractAgent {
+  ran = false;
   readonly said = Promise.withResolvers<void>();
   readonly #finish = Promise.withResolvers<void>();
   finish = () => this.#finish.resolve();
@@ -101,6 +116,7 @@ class HalfSaid extends AbstractAgent {
     parameters?: RunAgentParameters,
     subscriber?: AgentSubscriber,
   ): Promise<RunAgentResult> {
+    this.ran = true;
     const { threadId, runId } = parameters as RunAgentInput;
     const messageId = `reply-${runId}`;
     const emit = (event: object) =>
@@ -132,14 +148,13 @@ class HalfSaid extends AbstractAgent {
   }
 }
 
-/** 开一轮，等它说了半句。 */
-async function halfSaid(
-  { id, agentId }: { id: string; agentId: string },
-  within: <T>(work: () => T) => T = (work) => work(),
+/** 开一轮要的东西，`preparing`：准备员工的那一会儿里发生的事。 */
+function turnsOf(
+  { agentId }: { agentId: string },
+  preparing: () => Promise<void> = async () => undefined,
 ) {
   const runner = new PostgresAgentRunner(database);
   const agent = new HalfSaid({ agentId });
-  const runId = randomUUID();
   const turn = createTurnRunner({
     admission: async ({ signal }) => signal ?? new AbortController().signal,
     intelligence: {
@@ -156,8 +171,23 @@ async function halfSaid(
       ɵcleanupThreadLock: async () => undefined,
     } as never,
     runner: runner as never,
-    buildAgentFor: async () => agent,
+    buildAgentFor: async () => {
+      await preparing();
+      return agent;
+    },
   });
+  return { runner, agent, turn };
+}
+
+/** 开一轮。 */
+function startTurn(
+  who: { id: string; agentId: string },
+  within: <T>(work: () => T) => T = (work) => work(),
+  preparing?: () => Promise<void>,
+) {
+  const { id, agentId } = who;
+  const { runner, agent, turn } = turnsOf(who, preparing);
+  const runId = randomUUID();
   const ended = runAsTenant(id, () =>
     within(() =>
       turn({
@@ -173,8 +203,14 @@ async function halfSaid(
     ({ replyText }) => replyText,
     (error: Error) => error,
   );
-  await agent.said.promise;
   return { runner, agent, runId, ended };
+}
+
+/** 开一轮，等它说了半句。 */
+async function halfSaid(...started: Parameters<typeof startTurn>) {
+  const turn = startTurn(...started);
+  await turn.agent.said.promise;
+  return turn;
 }
 
 test.each([
@@ -357,4 +393,136 @@ test("网页上的群里刚好撞着断开发出去的一句：不再开始；�
     mail: await send("own"),
     chat: await send(undefined, false),
   }).toEqual({ gone: true, bear: true, mail: false, chat: false });
+});
+
+test.each(["unknown", "xiongbao", "own"] as const)(
+  "安排好的活正在准备开工时断开（来源：%s）：断开找不到还没开始的它，它自己不开工；原来的登录安排的照做",
+  async (via) => {
+    const who = await person();
+    let found = -1;
+    const { runner, agent, ended } = startTurn(
+      who,
+      (work) => withArrangedSignIn(who.id, via, work),
+      async () => {
+        await setCut(who.id);
+        found = await runner.stopTenant(who.id, { keepOwn: true });
+      },
+    );
+    if (via === "own") agent.finish();
+    const outcome = await ended;
+    expect(found).toBe(0);
+    if (via === "own") expect(outcome).toBe("我先看看");
+    else expect((outcome as Error).message).toBe(QUEUED_CUT_REASON);
+  },
+);
+
+/** 和真的断开一样的次序：对应、退回没做的，再停下安排好的活。 */
+async function disconnect(userId: string) {
+  await runAsTenant(userId, () =>
+    database.transaction(async (transaction) => {
+      await transaction
+        .update(xiongbaoAccountLinks)
+        .set({ disabled: true })
+        .where(eq(xiongbaoAccountLinks.userId, userId));
+      await takeBackUndone(transaction, userId);
+    }),
+  );
+  await pauseAccountWork({ database, abortRun: async () => undefined }, userId);
+}
+
+/** 员工领走一张来源是 `via` 的卡，准备开工时断开。 */
+async function cutWhilePreparing(via: SignedInWith | null) {
+  const who = await person();
+  const channelId = `channel-${who.id}`;
+  const threadId = `${channelId}-thread`;
+  const cards = createBoardCards(database, { maxParallel: () => 9 });
+  const cardId = await runAsTenant(who.id, async () => {
+    await database.insert(agentProfiles).values({
+      agentId: who.agentId,
+      ownerUserId: who.id,
+      title: "助理",
+      roleDescription: "帮忙",
+      avatarSeed: "a",
+      visibility: "private",
+    });
+    await database
+      .insert(channels)
+      .values({ id: channelId, name: "对话", description: "" });
+    await database
+      .insert(channelMemberships)
+      .values({ channelId, userId: who.id });
+    await database
+      .insert(channelAgents)
+      .values({ channelId, agentId: who.agentId });
+    await database
+      .insert(intelligenceChannelMappings)
+      .values({ userId: who.id, channelId, threadId });
+    const { id } = await cards.create({
+      title: "整理报价",
+      role: "助理",
+      createdBy: "test",
+    });
+    await database
+      .update(boardCards)
+      .set({ signedInWith: via })
+      .where(eq(boardCards.id, id));
+    return id;
+  });
+  const { runner, agent, turn } = turnsOf(who, () => disconnect(who.id));
+  const delivery = createDelivery(database);
+  const started = await createCardAutonomy({
+    cards,
+    board: createTaskProjector(database),
+    delivery,
+    rounds: createNudgeRuns({
+      database,
+      delivery,
+      runTurn: turn,
+      runner: runner as never,
+    } as unknown as Parameters<typeof createNudgeRuns>[0]),
+    actorFor: async () => ({ id: who.id }) as never,
+    channels: {
+      direct: async () => ({ id: channelId, threadId }) as never,
+    },
+    enabled: () => true,
+    maxParallel: () => 1,
+  }).claimAndStart(who.id, who.agentId);
+  agent.finish();
+  const read = () =>
+    runAsTenant(who.id, async () => {
+      const [card] = await database
+        .select({ status: boardCards.status, taskId: boardCards.taskId })
+        .from(boardCards)
+        .where(eq(boardCards.id, cardId));
+      const [task] = await database
+        .select({ status: tasks.status, lastError: tasks.lastError })
+        .from(tasks);
+      return { card, task };
+    });
+  return { started, ran: agent.ran, ...(await read()) };
+}
+
+test.each([
+  ["说不清", "unknown"],
+  ["没记过", null],
+  ["熊宝登录", "xiongbao"],
+] as const)(
+  "刚领走的卡正在准备开工时断开（来源：%s）：不开工，卡停着等复核，看板卡取消，不再叫人点「再催」",
+  async (_, via) => {
+    expect(await cutWhilePreparing(via)).toEqual({
+      started: 0,
+      ran: false,
+      card: { status: "paused", taskId: null },
+      task: { status: "cancelled", lastError: null },
+    });
+  },
+);
+
+test("邮箱放的卡正在准备开工时断开：照常开工", async () => {
+  expect(await cutWhilePreparing("own")).toMatchObject({
+    started: 1,
+    ran: true,
+    card: { status: "claimed", taskId: expect.any(String) },
+    task: { status: "running" },
+  });
 });

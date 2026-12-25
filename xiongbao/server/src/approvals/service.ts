@@ -1590,7 +1590,10 @@ export function createApprovalService(
             request.status === "consumed"
               ? APPROVAL_OUTCOME_UNKNOWN
               : notCarriedOut(reason);
-          result = { content, error: content };
+          result =
+            request.decision === "handled"
+              ? { content: HANDLED_BY_PERSON }
+              : { content, error: content };
           if (!(await store.saveResult(ownerUserId, id, result))) return;
         }
         await publishDatabase(request, ownerUserId, result, dependencies);
