@@ -11,7 +11,17 @@
  *
  * 在本人的租户帧里做，别人的卡看不到；不开新的跨租户的门。
  */
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  or,
+  sql,
+} from "drizzle-orm";
 import { acceptWithReadsOn } from "../agents/step-hints";
 import type { Database } from "../db/client";
 import { boardCards } from "../db/schema/board-cards";
@@ -19,6 +29,7 @@ import { agents } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
 import { tasks } from "../db/schema/tasks";
 import { currentTenant } from "../tenant/context";
+import { arrangedNow, signInOfWork } from "../xiongbao-account/sign-in";
 
 export type BoardCard = typeof boardCards.$inferSelect;
 
@@ -68,6 +79,7 @@ export function createBoardCards(
   return {
     async create(input: NewBoardCard): Promise<BoardCard> {
       const owner = currentTenant();
+      const signedInWith = await arrangedNow(owner);
       const [row] = await database
         .insert(boardCards)
         .values({
@@ -78,6 +90,7 @@ export function createBoardCards(
           priority: input.priority ?? 0,
           urgent: input.urgent ?? false,
           createdBy: input.createdBy,
+          signedInWith,
         })
         .returning();
       if (!row) throw new Error("The card could not be saved.");
@@ -100,6 +113,8 @@ export function createBoardCards(
           taskId: boardCards.taskId,
           taskStatus: tasks.status,
           createdAt: boardCards.createdAt,
+          /** 熊宝账号断开时停下的，本人复核以前没人来领。 */
+          accountPausedAt: boardCards.accountPausedAt,
         })
         .from(boardCards)
         .leftJoin(tasks, eq(tasks.id, boardCards.taskId))
@@ -121,6 +136,7 @@ export function createBoardCards(
      * 在做的卡已经到并行上限就不领。一步做完：
      *  - 按员工加一把事务锁，同一位员工同时来领，数「在做几张」不会都看到旧数；
      *  - 挑卡用 `for update skip locked`，别的员工同时在领，各领各的，绝不领到同一张。
+     * 熊宝账号断开时停下的不领；断开着的时候，只领凭原来的登录放的。
      * 没有可领的、到上限、员工没有岗位，答 null。`onlyUrgent` 只在安静时段里用：只领紧急的。
      */
     async claimNextCard(
@@ -128,6 +144,10 @@ export function createBoardCards(
       claim: { onlyUrgent?: boolean } = {},
     ): Promise<BoardCard | null> {
       const owner = currentTenant();
+      const cut = async (signedInWith: string) =>
+        (await signInOfWork(database, owner, { signedInWith })).cut;
+      if (await cut("own")) return null;
+      const onlyOwn = await cut("unknown");
       return database.transaction(async (transaction) => {
         await transaction.execute(
           sql`select pg_advisory_xact_lock(hashtextextended(${`board-claim\u001f${owner}\u001f${employeeId}`}, 0))`,
@@ -168,6 +188,8 @@ export function createBoardCards(
               eq(boardCards.ownerUserId, owner),
               eq(boardCards.status, "open"),
               eq(boardCards.role, profile.title),
+              isNull(boardCards.accountPausedAt),
+              ...(onlyOwn ? [eq(boardCards.signedInWith, "own")] : []),
               ...(claim.onlyUrgent ? [eq(boardCards.urgent, true)] : []),
             ),
           )
@@ -187,6 +209,23 @@ export function createBoardCards(
           .returning();
         return claimed ?? null;
       });
+    },
+
+    /** 断开时停下、还没人领的一张，本人复核过了：算原来的登录放的，等员工下次来领。答有没有这一张。 */
+    async reopen(id: string): Promise<boolean> {
+      const rows = await database
+        .update(boardCards)
+        .set({ signedInWith: "own", accountPausedAt: null })
+        .where(
+          and(
+            eq(boardCards.id, id),
+            eq(boardCards.ownerUserId, currentTenant()),
+            eq(boardCards.status, "open"),
+            isNotNull(boardCards.accountPausedAt),
+          ),
+        )
+        .returning({ id: boardCards.id });
+      return rows.length > 0;
     },
 
     /** 领到之后开出的看板卡记在这张卡上。 */

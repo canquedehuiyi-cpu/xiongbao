@@ -19,6 +19,7 @@ import {
   agents,
   automations,
   automationTriggers,
+  boardCards,
   channelAgents,
   channelMemberships,
   channels,
@@ -36,7 +37,10 @@ import {
 } from "../src/db/schema";
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { createHeartbeatStore } from "../src/heartbeat/store";
+import { moveToTeam } from "../src/agents/profile-store";
 import { createProactiveStore } from "../src/proactive/store";
+import { createCardAutonomy } from "../src/tasks/card-autonomy";
+import { createBoardCards } from "../src/tasks/claim";
 import { requireOpenGoal } from "../src/responsibilities/paused-goal";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineRunner } from "../src/routines/runner";
@@ -55,6 +59,7 @@ import {
 import { accountEmail } from "../src/xiongbao-account/identity";
 import {
   accountOnlyBlockers,
+  forgetAccountOnly,
   settleAccountOnly,
 } from "../src/xiongbao-account/only";
 import {
@@ -67,8 +72,11 @@ import {
   configureSignIn,
   createSignInOfWork,
   FOLLOW_UP_CUT_REASON,
+  hasLiveWork,
+  ownAlsoEnds,
   pauseAccountWork,
   REOPEN_NEEDS_REVIEW,
+  REVIEW_CLOSED,
   type SignedInWith,
   WORK_CUT_REASON,
   withRequestSignIn,
@@ -105,6 +113,7 @@ const checkInStore = createProactiveStore(database);
 const heartbeatStore = createHeartbeatStore(database, {
   queue: createWorkQueue(database),
 });
+const cardStore = createBoardCards(database, { maxParallel: () => 9 });
 const wakeUpStore = createWakeUpStore(database);
 const goalStore = createResponsibilityStore(database, {
   resolveTarget: async (_owner, _bot, channel) => ({
@@ -113,10 +122,11 @@ const goalStore = createResponsibilityStore(database, {
 });
 const people: string[] = [];
 
-const signIns = (accountOnly: boolean) =>
+const signIns = (accountOnly: boolean, initialAdminEmails: string[] = []) =>
   configureSignIn({
     database,
     accountOnly,
+    initialAdminEmails,
     sessionOf: async (headers) =>
       (await asPlatform(() => auth.api.getSession({ headers })))?.session ??
       null,
@@ -132,6 +142,14 @@ afterAll(async () => {
   // 排着队的不跟着人删：留下来会被别的测试领走。
   await asPlatform(() =>
     database.delete(workItems).where(inArray(workItems.tenantId, people)),
+  );
+  await asPlatform(() =>
+    database.delete(agents).where(
+      inArray(
+        agents.id,
+        people.map((id) => `bot-${id}`),
+      ),
+    ),
   );
   for (const id of people)
     await asPlatform(() => database.delete(users).where(eq(users.id, id)));
@@ -391,6 +409,7 @@ test("断开熊宝账号：邮箱的照跑，熊宝的和看不出的停；重�
     goals: 2,
     checkIns: 0,
     heartbeats: 0,
+    cards: 0,
     runs: 1,
   });
   expect(aborted).toEqual([bearRun]);
@@ -428,6 +447,7 @@ test("断开熊宝账号：邮箱的照跑，熊宝的和看不出的停；重�
     goals: 0,
     checkIns: 0,
     heartbeats: 0,
+    cards: 0,
     runs: 1,
   });
   expect((await row(who, made.xiongbao.routine)).enabled).toBe(true);
@@ -597,6 +617,7 @@ const paused = createPausedWork({
   goals: goalStore,
   checkIns: checkInStore,
   heartbeats: heartbeatStore,
+  cards: cardStore,
   pause: (userId) =>
     pauseAccountWork({ database, abortRun: async () => {} }, userId),
 });
@@ -1216,7 +1237,7 @@ test("长期目标因断开停着时，等着它的批准和提问先不能处�
   for (const waits of both) await requireOpenGoal(database, who.id, waits);
 });
 
-test("只留熊宝账号登录：有人会进不来就不切换；切换以后重启不再查，关掉就是退回", async () => {
+test("只留熊宝账号登录：有人会进不来就不切换；切换以后重启不再问 AIGC，但有没绑的人就不算；关掉就是退回", async () => {
   const [bound, unbound, boss] = [
     await person(),
     await person(),
@@ -1269,7 +1290,35 @@ test("只留熊宝账号登录：有人会进不来就不切换；切换以后�
   // 切换以后有人注销，重启也不会把原来的登录又打开。
   state = "停用";
   expect((await settleAccountOnly(deps, true)).only).toBe(true);
+  // 中途退回过旧版，有人用邮箱注册了：再升级回来不算切换过，也不用等 AIGC 答。
+  const late = await person();
+  let asked = 0;
+  const counting = {
+    ...deps,
+    client: {
+      user: async (id: string) => {
+        asked += 1;
+        return client.user(id);
+      },
+    },
+  };
+  expect(await settleAccountOnly(counting, true)).toEqual({
+    only: false,
+    blockers: [{ userId: late.id, reason: "unlinked" }],
+  });
+  expect(asked).toBe(0);
+  await link(late);
+  expect((await settleAccountOnly(deps, true)).only).toBe(false);
+  state = "正常";
+  expect((await settleAccountOnly(deps, true)).only).toBe(true);
+  // 整个不配熊宝账号启动过一次，也一样。
+  await forgetAccountOnly(database);
+  state = "停用";
+  expect((await settleAccountOnly(deps, true)).only).toBe(false);
+  state = "正常";
+  expect((await settleAccountOnly(deps, true)).only).toBe(true);
   // 退回，再切换要重新查。
+  state = "停用";
   expect((await settleAccountOnly(deps, false)).only).toBe(false);
   expect((await settleAccountOnly(deps, true)).only).toBe(false);
 });
@@ -1289,6 +1338,13 @@ test("只留熊宝账号登录时断开：邮箱安排的也停；退回以后�
     const stopped = await row(who, id);
     expect(stopped.enabled).toBe(false);
     expect(stopped.accountPausedAt).not.toBeNull();
+    // 恢复入口照实说是原来的登录安排的；打不开时说清要找管理员，不叫他去走一条关着的路。
+    expect((await look(who)).items).toMatchObject([{ id, reason: "own" }]);
+    const refused = await resume(who, "routine", id, "");
+    expect(refused.body).toEqual({ error: REVIEW_CLOSED, code: "own_sign_in" });
+    await expect(
+      asRequest(who, "", () => routineStore.setEnabled(who.id, id, true)),
+    ).rejects.toThrow(REVIEW_CLOSED);
   } finally {
     signIns(false);
   }
@@ -1299,5 +1355,169 @@ test("只留熊宝账号登录时断开：邮箱安排的也停；退回以后�
   expect(await row(who, id)).toMatchObject({
     enabled: true,
     accountPausedAt: null,
+  });
+});
+
+test("只留熊宝账号登录时，能应急登录的管理员断开后邮箱安排的照跑", async () => {
+  const boss = await person();
+  await link(boss);
+  const bear = await bearSession(boss);
+  const mine = await asRequest(boss, boss.mail, () => routineFor(boss));
+  const bears = await asRequest(boss, bear, () => routineFor(boss));
+  try {
+    signIns(true, [boss.email]);
+    await disconnect(boss);
+    expect(await ownAlsoEnds(boss.id)).toBe(false);
+    await pause(boss);
+    expect((await row(boss, mine.id)).enabled).toBe(true);
+    expect((await row(boss, bears.id)).enabled).toBe(false);
+    signIns(true);
+    expect(await ownAlsoEnds(boss.id)).toBe(true);
+  } finally {
+    signIns(false);
+  }
+  expect(await ownAlsoEnds(boss.id)).toBe(false);
+});
+
+const cardFor = (title: string) =>
+  cardStore.create({ title, role: "助理", createdBy: "test" });
+const cardOf = async (who: Person, id: string) => {
+  const [found] = await runAsTenant(who.id, () =>
+    database.select().from(boardCards).where(eq(boardCards.id, id)),
+  );
+  if (!found) throw new Error("no card");
+  return found;
+};
+const claim = (who: Person) =>
+  runAsTenant(who.id, () => cardStore.claimNextCard(who.agentId));
+
+test("看板卡按来源停：熊宝的和看不出的没人领，放回来的也不领；本人复核后才能领", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const doing = await asRequest(who, bear, () => cardFor("领走了的"));
+  expect((await claim(who))?.id).toBe(doing.id);
+  const bears = await asRequest(who, bear, () => cardFor("熊宝的"));
+  const unknown = await asRequest(who, "", () => cardFor("看不出的"));
+  const mine = await asRequest(who, who.mail, () => cardFor("邮箱的"));
+  expect(mine.signedInWith).toBe("own");
+
+  await disconnect(who);
+  // 还没来得及停，就有员工来领：只领得到邮箱的。
+  expect((await claim(who))?.id).toBe(mine.id);
+  expect(await claim(who)).toBeNull();
+  expect((await look(who)).items.map(({ id }) => id)).toEqual([
+    bears.id,
+    unknown.id,
+  ]);
+  expect((await pause(who)).cards).toBe(2);
+  expect((await pause(who)).cards).toBe(0);
+  await runAsTenant(who.id, () => cardStore.release(doing.id));
+  expect((await cardOf(who, mine.id)).accountPausedAt).toBeNull();
+
+  // 熊宝账号恢复了，也不自己接着领。
+  await disconnect(who, false);
+  expect(await claim(who)).toBeNull();
+  expect(
+    (await look(who)).items.map((item) => [item.kind, item.id, item.reason]),
+  ).toEqual([
+    ["board_card", doing.id, "xiongbao"],
+    ["board_card", bears.id, "xiongbao"],
+    ["board_card", unknown.id, "unknown"],
+  ]);
+  expect((await resume(who, "board_card", bears.id, bear)).status).toBe(403);
+  expect(await resume(who, "board_card", bears.id)).toEqual({
+    status: 200,
+    body: { nextRunAt: null },
+  });
+  expect((await resume(who, "board_card", bears.id)).status).toBe(404);
+  await disconnect(who);
+  await pause(who);
+  expect((await claim(who))?.id).toBe(bears.id);
+  expect(await claim(who)).toBeNull();
+});
+
+test("领了卡开的那一轮：卡和叫醒员工的都是原来的登录，才算原来的登录", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const rounds: [string, SignedInWith][] = [];
+  const autonomy = createCardAutonomy({
+    cards: { ...cardStore, markStarted: async () => {} },
+    board: { opened: async () => randomUUID() },
+    delivery: { track: async () => {} } as never,
+    rounds: {
+      startNudgeRun: async (_owner: string, _task: string, ask: string) => {
+        rounds.push([
+          ask.match(/标题：(.*)/)?.[1] ?? "",
+          await arrangedNow(who.id),
+        ]);
+      },
+    } as never,
+    actorFor: async () => ({ id: who.id }) as never,
+    channels: { direct: async () => ({ id: who.channelId }) as never },
+    enabled: () => true,
+    maxParallel: () => 9,
+  });
+  const go = (via: SignedInWith) =>
+    withWorkSignIn(who.id, via, () =>
+      autonomy.claimAndStart(who.id, who.agentId),
+    );
+  await asRequest(who, who.mail, () => cardFor("邮箱的"));
+  await asRequest(who, bear, () => cardFor("熊宝的"));
+  expect(await go("own")).toBe(2);
+  await asRequest(who, who.mail, () => cardFor("熊宝叫醒的"));
+  expect(await go("xiongbao")).toBe(1);
+  expect(rounds).toEqual([
+    ["邮箱的", "own"],
+    ["熊宝的", "xiongbao"],
+    ["熊宝叫醒的", "xiongbao"],
+  ]);
+});
+
+test("发布给团队的员工：断开时心跳也停，恢复以后不自己接着跑，本人复核才打开", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  await asRequest(who, bear, () =>
+    heartbeatStore.apply(who.id, who.agentId, {
+      enabled: true,
+      intervalMinutes: 30,
+      checklist: "看看新卡",
+    }),
+  );
+  await runAsTenant(who.id, () =>
+    database.transaction((tx) => moveToTeam(tx, who.agentId)),
+  );
+  const live = async () =>
+    (
+      await asPlatform(() =>
+        database
+          .select({ id: xiongbaoAccountLinks.userId })
+          .from(xiongbaoAccountLinks)
+          .where(
+            and(
+              eq(xiongbaoAccountLinks.userId, who.id),
+              hasLiveWork(database, xiongbaoAccountLinks.userId),
+            ),
+          ),
+      )
+    ).length;
+  expect(await live()).toBe(1);
+  await disconnect(who);
+  expect((await pause(who)).heartbeats).toBe(1);
+  expect(await live()).toBe(0);
+  await disconnect(who, false);
+  expect((await beat(who)).turns).toEqual([]);
+  expect((await beatOf(who))?.enabled).toBe(false);
+  // 别人看得到这位员工，也不在他的列表里。
+  expect((await look(await person())).items).toEqual([]);
+  expect((await look(who)).items).toMatchObject([
+    { kind: "heartbeat", id: who.agentId, reason: "xiongbao" },
+  ]);
+  expect((await resume(who, "heartbeat", who.agentId)).status).toBe(200);
+  expect(await beatOf(who)).toMatchObject({
+    enabled: true,
+    signedInWith: "own",
   });
 });

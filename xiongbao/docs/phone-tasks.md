@@ -105,16 +105,17 @@ AIGC 在账号注销、停用、重新启用后来说一声，这边立刻回查
 | 用原来的登录新建或重新打开的，有当时的登录为证 | 照跑 |
 | 用熊宝账号登录新建或重新打开的，或者之后用它改过内容的，包括改它的触发条件、换触发密钥、改它跑的流程 | 暂停，正在跑的停下 |
 | 看不出的：在聊天软件里建的，或者 0015 以前的旧程序建的，不管建得多早 | 暂停，正在跑的停下 |
+| 排着队的活做到一半自己新建的，哪怕那件活是原来的登录安排的 | 当成看不出，暂停 |
 | 手机派来的 | 取消 |
 
-例行任务、自动任务、长期目标、主动巡检、员工心跳和正在跑的流程都按这个来。正在跑的流程停在当时那一步，写明原因，可以用原来的登录重试。员工给自己安排的一次性跟进作废，写明原因。
+例行任务、自动任务、长期目标、主动巡检、员工心跳（包括发布给团队的员工）、看板上派给岗位的卡和正在跑的流程都按这个来。停下的卡没有员工来领；已经领走的，没做成放回来以后也不再被领走。正在跑的流程停在当时那一步，写明原因，可以用原来的登录重试。员工给自己安排的一次性跟进作废，写明原因。
 
 停在等本人决定的流程不动，继续等：只有本人用原来的登录回答或批准才接着跑，熊宝账号恢复或换绑以后也一样。拒绝不用复核。等着的是一个因此暂停的长期目标时，要先恢复那个目标，才能批准、拒绝或回答。暂停时配置和历史都留着，排着队还没开工的作废。桌面端的登录和授权它的那次浏览器登录算同一种。
 
 暂停的不会自己恢复，由本人复核后一件一件恢复（`server/src/xiongbao-account/paused-work.ts`，要登录）：
 
-- `GET /api/xiongbao-account/paused-work` 答 `{ items, canResume }`。每件有 `kind`（`routine`、`automation`、`goal`、主动巡检 `check_in`、员工心跳 `heartbeat`，心跳的 `id` 就是员工的 id）、`id`、`title`、`instruction`、`agentId`、`schedule`（`{ cron, timezone }` 或 `null`）、`intervalMinutes`（巡检和心跳隔多少分钟，别的是 `null`）、`reason`（`xiongbao` 或 `unknown`）和 `pausedAt`。本人自己关的不在里面。`pausedAt` 是 `null` 的刚好撞上断开、还没关掉，到点也不会开工。
-- `POST /api/xiongbao-account/paused-work/resume`，正文 `{ kind, id }`，答 `{ nextRunAt }`，没有定时的是 `null`。只认原来的登录，否则 403 `own_sign_in`；已经不在列表里 404 `not_paused`；超过数量上限、已过截止日期等 409 `refused`，`error` 可以直接给人看；正文不对 400。
+- `GET /api/xiongbao-account/paused-work` 答 `{ items, canResume }`。每件有 `kind`（`routine`、`automation`、`goal`、主动巡检 `check_in`、员工心跳 `heartbeat`，心跳的 `id` 就是员工的 id，还没人领的看板卡 `board_card`）、`id`、`title`、`instruction`、`agentId`、`schedule`（`{ cron, timezone }` 或 `null`）、`intervalMinutes`（巡检和心跳隔多少分钟，别的是 `null`）、`reason`（`xiongbao`、`unknown`，或 `own`：原来的登录安排的，因为只留了熊宝账号登录才一起停）和 `pausedAt`。本人自己关的不在里面。`pausedAt` 是 `null` 的刚好撞上断开、还没关掉，到点也不会开工。
+- `POST /api/xiongbao-account/paused-work/resume`，正文 `{ kind, id }`，答 `{ nextRunAt }`，没有定时的是 `null`，看板卡等岗位上的员工下次醒来领。只认原来的登录，否则 403 `own_sign_in`；已经不在列表里 404 `not_paused`；超过数量上限、已过截止日期等 409 `refused`，`error` 可以直接给人看；正文不对 400。
 
 在各自的页面上用普通开关打开，也只认本人在场、用原来的登录，熊宝账号恢复或换绑以后也一样；员工在自己跑的任务里替你打开不算；改内容、改时间不会把它打开。
 
@@ -131,21 +132,41 @@ UPDATE automations SET signed_in_with = NULL;
 UPDATE responsibilities SET signed_in_with = NULL;
 UPDATE group_task_runs SET signed_in_with = NULL;
 UPDATE proactive_settings SET signed_in_with = NULL;
+UPDATE board_cards SET signed_in_with = NULL;
 UPDATE agents SET configuration = configuration #- '{heartbeat,signedInWith}' WHERE configuration -> 'heartbeat' IS NOT NULL;
 UPDATE work_items SET payload = payload - 'signedInWith' WHERE kind = 'bot.wakeup' AND finished_at IS NULL;
 COMMIT;
 ```
 <!-- clear-origins:end -->
 
-执行完用同样的 `BEGIN` 和 `set_config` 查一次 `SELECT count(*) FROM routines WHERE signed_in_with IS NOT NULL`，应该是 0。
+执行完用同样的 `BEGIN` 和 `set_config` 查一次 `SELECT count(*) FROM routines WHERE signed_in_with IS NOT NULL`，应该是 0。`board_cards` 那一行要 0018，更早的数据库里没有这一列，去掉那一行再执行。
+
+退回期间还有两件事旧程序管不了：已经断开的老用户，他在跟的看板任务到期会照样催员工接着做；他自己关掉的任务，升级回来还列在暂停的里面，要用原来的登录才能打开。介意前一件的，退回之前先在看板上取消那些任务。
+
+连迁移 0014 到 0018 一起撤的，平常不要做。要撤，先备份、停掉服务，在撤列**之前**执行下面这段：员工和队列里另外记着的来源不在那些列里，不清会留下来；熊宝账号的登录也要退出，不然撤掉以后就认不出它是熊宝的，再升级回来会当成原来的登录。撤完再升级不用再执行上面那段，列已经是新的。
+
+<!-- drop-origins:start -->
+```sql
+BEGIN;
+SELECT set_config('app.tenant_id', 'platform', true);
+UPDATE agents SET configuration = configuration #- '{heartbeat,signedInWith}' #- '{heartbeat,accountPausedAt}' WHERE configuration -> 'heartbeat' IS NOT NULL;
+UPDATE work_items SET payload = payload - 'signedInWith' WHERE payload ? 'signedInWith';
+DELETE FROM sessions WHERE signed_in_with IS DISTINCT FROM 'own';
+COMMIT;
+```
+<!-- drop-origins:end -->
 
 ## 只留熊宝账号登录
 
 `XIONGBAO_ACCOUNT_ONLY` 默认关，一直关着就行。打开以后原来的登录全关，没绑好熊宝账号的人再也进不来，他的定时任务却没有人管得了，所以有一个这样的人就不切换。
 
-1. 切换前在服务端的环境里跑 `bun scripts/check-account-only.ts`（容器里先 `cd /app/server`）。它只读，逐个列出会进不来的人：`unlinked` 还没绑，`closed` 绑着的账号停用或注销了，`unverified` 是 AIGC 连不上、没法确认。`INITIAL_ADMIN_EMAILS` 里的人不用绑。退出码 0 才可以切换。
-2. 设成 `true` 重启。服务端会自己再查一遍，没过就**不生效**：原来的登录照旧开着，日志里有一行 `xiongbao-account-only-refused`，写明是谁。查过、切换了，以后重启不再查。
-3. 切换以后，原来有别的登录、又绑了熊宝账号的人，熊宝账号一停用或注销，他所有的任务都停，邮箱安排的也停，因为他两头都进不来了。
+1. 切换前在服务端的环境里跑 `bun scripts/check-account-only.ts`（自带数据库的容器用下面那条命令）。它只读，逐个列出会进不来的人：`unlinked` 还没绑，`closed` 绑着的账号停用或注销了，`unverified` 是 AIGC 连不上、没法确认。`INITIAL_ADMIN_EMAILS` 里的人不用绑。退出码 0 才可以切换。
+
+   ```bash
+   docker exec <容器名> sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)"; cd /app/server && bun scripts/check-account-only.ts'
+   ```
+2. 设成 `true` 重启。服务端会自己再查一遍，没过就**不生效**：原来的登录照旧开着，日志里有一行 `xiongbao-account-only-refused`，写明是谁。查过、切换了，以后重启不再问 AIGC，但还会看有没有没绑的人：有就不算切换过，原来的登录重新打开。中途退回过旧版、或去掉过 `XIONGBAO_ACCOUNT_*` 的，期间可能有人用邮箱注册，再升级或加回来**之前**先设成 `false`，查过再切换。
+3. 切换以后，原来有别的登录、又绑了熊宝账号的人，熊宝账号一停用或注销，他所有的任务都停，邮箱安排的也停，因为他两头都进不来了。`INITIAL_ADMIN_EMAILS` 里的管理员还能应急登录，邮箱安排的照跑。
 4. 退回：设回 `false` 重启。原来的登录马上能用，内容都在；因此停下的任务，本人用原来的登录登录后在恢复入口里一件一件恢复。下次再切换要重新查。
 
 切换以后停下的任务，即使熊宝账号恢复了，也要先退回、用原来的登录才能恢复。

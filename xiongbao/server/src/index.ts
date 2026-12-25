@@ -810,7 +810,7 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
-import { settleAccountOnly } from "./xiongbao-account/only";
+import { forgetAccountOnly, settleAccountOnly } from "./xiongbao-account/only";
 import {
   createPausedWork,
   createPausedWorkRoutes,
@@ -823,6 +823,7 @@ import {
   configureSignIn,
   createSignInOfWork,
   FLOW_CUT_REASON,
+  ownAlsoEnds,
   pauseAccountWork,
 } from "./xiongbao-account/sign-in";
 import {
@@ -1397,7 +1398,7 @@ await startupLifecycle.run(async (startup) => {
         }),
       );
     config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
-  }
+  } else await forgetAccountOnly(database);
   const betterAuth =
     !organizationAuth && config.auth
       ? createAuth(
@@ -1468,6 +1469,7 @@ await startupLifecycle.run(async (startup) => {
   configureSignIn({
     database,
     accountOnly: config.xiongbaoAccount?.only === true,
+    initialAdminEmails: config.auth?.initialAdminEmails ?? [],
     sessionOf: async (headers) =>
       (await asPlatform(() => auth?.api.getSession({ headers })))?.session ??
       null,
@@ -5347,7 +5349,9 @@ await startupLifecycle.run(async (startup) => {
             }
             // 只关掉熊宝账号这条路：凭原来的登录安排的照跑，其余的停。
             await pauseWork(userId);
-            await localThreadRunner.stopTenant(userId, { keepOwn: true });
+            await localThreadRunner.stopTenant(userId, {
+              keepOwn: !(await ownAlsoEnds(userId)),
+            });
           },
         })
       : undefined;
@@ -7840,6 +7844,7 @@ await startupLifecycle.run(async (startup) => {
           goals: responsibilityStore,
           checkIns: proactiveStore,
           heartbeats: heartbeatStore,
+          cards: boardCardStore,
           pause: pauseWork,
         }),
         requireUser: config.singleUser

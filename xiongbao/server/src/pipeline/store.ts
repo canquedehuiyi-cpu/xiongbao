@@ -25,6 +25,7 @@ import {
   arrangedNow,
   FLOW_CUT_REASON,
   FLOW_REVIEW_NEEDED,
+  reviewNeeded,
   signInOfWork,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
@@ -135,7 +136,7 @@ export class PipelineValidationError extends Error {
 /** 熊宝账号断开后，停着等本人决定的运行，这次来答的不是本人原来的登录。 */
 export class PipelineReviewNeededError extends Error {
   constructor() {
-    super(FLOW_REVIEW_NEEDED);
+    super(reviewNeeded(FLOW_REVIEW_NEEDED));
     this.name = "PipelineReviewNeededError";
   }
 }

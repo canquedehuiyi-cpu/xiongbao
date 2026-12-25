@@ -31,6 +31,7 @@ import {
   arrangedNow,
   mayReopen,
   REOPEN_NEEDS_REVIEW,
+  reviewNeeded,
 } from "../xiongbao-account/sign-in";
 import type {
   ProactiveRunOutcome,
@@ -372,7 +373,7 @@ export function createProactiveStore(database: Database) {
     if (!existing) throw new ProactiveNotFoundError();
     const opening = patch.enabled === true && !existing.enabled;
     if (opening && !(await mayReopen(owner))(existing))
-      throw new ProactiveRefusedError(REOPEN_NEEDS_REVIEW);
+      throw new ProactiveRefusedError(reviewNeeded(REOPEN_NEEDS_REVIEW));
     const minutes =
       patch.intervalMinutes ?? sql`${proactiveSettings.intervalMinutes}`;
     const oneIntervalOut = sql`${fromServerClock()} + make_interval(mins => ${minutes}::int)`;
