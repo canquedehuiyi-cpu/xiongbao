@@ -8,6 +8,7 @@ import {
   declinedByPerson,
   doneByPerson,
   outcomeForPerson,
+  saysOutcomeUnknown,
 } from "@xiongbao/shared/approval-outcomes";
 import type { DecisionToolName } from "@xiongbao/shared/decision-tools";
 import { useEffect } from "react";
@@ -67,6 +68,10 @@ export type ComputerActivity = {
    * nothing ran on the computer for it, so not drawn as a command that printed nothing either.
    */
   doneByPerson?: boolean;
+  /** It did not work, or was given up before it ran: nothing was printed and there is no exit code. */
+  failed?: boolean;
+  /** It may have run: its answer never came. Drawn as neither done nor failed. */
+  unknown?: boolean;
   /** The far side cut the output short, or stopped the command. Said out loud rather than implied. */
   truncated?: boolean;
   timedOut?: boolean;
@@ -149,6 +154,8 @@ function sameDetails(entry: ComputerActivity, details: ActivityDetails) {
     entry.refused === details.refused &&
     entry.declined === details.declined &&
     entry.doneByPerson === details.doneByPerson &&
+    entry.failed === details.failed &&
+    entry.unknown === details.unknown &&
     entry.truncated === details.truncated &&
     entry.timedOut === details.timedOut
   );
@@ -376,6 +383,10 @@ const FORWARDED_TO_CLIENT = "Forwarded to client";
  * printed nothing. The one exception is the person having done it: that was done, so it is read as
  * done, by them, and still with its sentence.
  *
+ * A step that failed also comes as the server's `{ ok: false, error }`, whose `error` is one of the
+ * same sentences or the computer's own words. It is read as they are, so that "declined" and "nobody
+ * knows whether it happened" are the same answer whichever way they arrive.
+ *
  * One reader for both, because two drifted: the transcript read a sentence as an empty success, and
  * said "It printed nothing" about a command the person had just declined, beside a pane that said so.
  */
@@ -392,14 +403,37 @@ export function readOutcome(content: unknown): ToolOutcome | null {
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const outcome = parsed as Record<string, unknown>;
     if (outcome.waiting === true) return null;
-    return { ...outcome, ok: outcome.ok !== false };
+    if (outcome.ok !== false) return { ...outcome, ok: true };
+    const said = outcome.reason ?? outcome.error;
+    return {
+      ...outcome,
+      ok: false,
+      ...(typeof said === "string"
+        ? notDone(said, outcome.outcomeUnknown === true)
+        : {}),
+    };
   }
   if (doneByPerson(text)) return { ok: true, doneByPerson: true, reason: text };
-  if (declinedByPerson(text))
-    return { ok: false, refused: true, declined: true, reason: text };
-  return text.startsWith("Error:")
-    ? { ok: false, reason: text.slice("Error:".length).trim() }
-    : { ok: false, refused: true, reason: text };
+  if (text.startsWith("Error:"))
+    return { ok: false, ...notDone(text.slice("Error:".length).trim()) };
+  // A bare sentence is the server saying it did not carry the step out, unless it says it may have.
+  return {
+    ok: false,
+    ...(saysOutcomeUnknown(text) ? {} : { refused: true }),
+    ...notDone(text),
+  };
+}
+
+/** What a step that was not done says about itself: declined, or not known to have failed. */
+function notDone(
+  said: string,
+  unknown = false,
+): Omit<ToolOutcome, "ok"> & { reason: string } {
+  return {
+    reason: said,
+    ...(declinedByPerson(said) ? { refused: true, declined: true } : {}),
+    ...(unknown || saysOutcomeUnknown(said) ? { unknown: true } : {}),
+  };
 }
 
 /**
@@ -530,11 +564,18 @@ export function detailsOf(
   args: Record<string, unknown>,
   result: ToolOutcome,
 ): ActivityDetails {
-  // Who did it, when the Bot did not: refused, or done by the person.
+  // Who did it, when the Bot did not (refused, or done by the person), and what did not work. A read
+  // whose answer never came changed nothing, so it failed.
+  const changes = kind === "command" || kind === "write_file";
   const notTheBot = {
     ...(result.refused === true ? { refused: true } : {}),
     ...(result.declined === true ? { declined: true } : {}),
     ...(result.doneByPerson === true ? { doneByPerson: true } : {}),
+    ...(result.ok === false && result.refused !== true
+      ? changes && result.unknown === true
+        ? { unknown: true }
+        : { failed: true }
+      : {}),
   };
   const path = typeof args.path === "string" ? args.path : "";
   if (kind === "command")

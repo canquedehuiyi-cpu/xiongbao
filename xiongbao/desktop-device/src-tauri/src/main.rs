@@ -55,6 +55,8 @@ struct Paths {
     probe: PathBuf,
     /// Left by `restart_app` so the restarted app shows its window even if it was started at login.
     show_once: PathBuf,
+    /// The version last handed to an installer (`update::Attempt`).
+    update_attempt: PathBuf,
 }
 
 struct Device {
@@ -74,6 +76,8 @@ struct Device {
     /// The desktop session's guard. Never locked on the main thread: carrying its actions out waits
     /// for the main thread (window and menu calls), so a main-thread caller would deadlock.
     guard: Mutex<Guard>,
+    /// Since when an employee has been working on this computer; None while nothing runs.
+    working_since: Mutex<Option<Instant>>,
     /// The running runner's stdin, for the control channel's answers.
     control: ControlPipe,
     /// The tray's 「停止桌面操作」, enabled while the banner is up.
@@ -97,7 +101,13 @@ impl Observer for Tray {
         // A new runner has no session: no banner, no stop key.
         if desktop_guard::runner_gone(state) {
             guard_do(&self.0, Guard::reset);
+            self.working(false);
         }
+    }
+
+    fn working(&self, working: bool) {
+        let device = self.0.state::<Device>();
+        *device.working_since.lock().unwrap() = working.then(Instant::now);
     }
 
     fn desktop(&self, event: DesktopEvent) {
@@ -1025,6 +1035,8 @@ struct Updates {
     status: Mutex<update::Status>,
     /// Downloaded and verified, waiting to be installed.
     ready: Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>,
+    /// When installing it last failed, in this process or in the one the installer ended.
+    install_failed: Mutex<Option<Instant>>,
     /// A check or download is under way.
     busy: AtomicBool,
     item: Mutex<Option<MenuItem<Wry>>>,
@@ -1118,6 +1130,12 @@ async fn find_and_download(
             picked.tag, found.version
         ));
     }
+    if !update::signed_for(&found.signature, &found.version) {
+        return Err(format!(
+            "{} 的签名不是版本 {} 安装包的，没有下载",
+            picked.tag, found.version
+        ));
+    }
     let version = found.version.clone();
     // The whole download, body included: generous for a slow line, but it does end.
     found.timeout = Some(std::time::Duration::from_secs(
@@ -1168,13 +1186,18 @@ fn check_for_updates(app: &AppHandle, clicked: bool) {
 
 /// Install a ready update now if a person asked, or by itself at a quiet moment (not on Linux).
 fn install_when_quiet(app: &AppHandle, clicked: bool) {
-    let in_session = app
-        .state::<Device>()
+    let device = app.state::<Device>();
+    let in_session = device
         .guard
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .in_session();
-    if clicked || update::installs_by_itself(cfg!(target_os = "linux"), in_session) {
+    let since = |at: &Mutex<Option<Instant>>| at.lock().unwrap().map(|at| at.elapsed());
+    let working = since(&device.working_since);
+    let failed = since(&app.state::<Updates>().install_failed);
+    if clicked
+        || update::installs_by_itself(cfg!(target_os = "linux"), in_session, working, failed)
+    {
         install_update(app);
     }
 }
@@ -1203,11 +1226,15 @@ fn install_update(app: &AppHandle) {
     }
     stop(app);
     device.stopped.store(true, Ordering::SeqCst);
+    update::Attempt::save(&device.paths.update_attempt, &version, update::unix_now());
     match found.install(&bytes) {
         // macOS and Linux: the new version is in place; start it.
         Ok(()) => app.restart(),
         Err(error) => {
+            // The installer never started: the next start has no refusal to report.
+            let _ = std::fs::remove_file(&device.paths.update_attempt);
             *updates.ready.lock().unwrap() = Some((found, bytes));
+            *updates.install_failed.lock().unwrap() = Some(Instant::now());
             set_update_status(
                 app,
                 update::Status::Failed {
@@ -1243,7 +1270,7 @@ fn update_now(app: AppHandle) {
     update_clicked(&app);
 }
 
-/// The first check soon after start, then every few hours; a ready update that waits for a quiet
+/// The first check soon after start, then every few hours, sooner after one that failed; a ready update that waits for a quiet
 /// moment is tried again every few minutes.
 fn watch_for_updates(app: &AppHandle) {
     let app = app.clone();
@@ -1254,8 +1281,10 @@ fn watch_for_updates(app: &AppHandle) {
             std::thread::sleep(std::time::Duration::from_secs(update::FIRST_CHECK_SECS));
             loop {
                 check_for_updates(&app, false);
+                let status = app.state::<Updates>().status.lock().unwrap().clone();
+                let next = update::next_check_secs(&status);
                 let mut waited = 0;
-                while waited < update::CHECK_EVERY_SECS {
+                while waited < next {
                     std::thread::sleep(step);
                     waited += step.as_secs();
                     if app.state::<Updates>().ready.lock().unwrap().is_some() {
@@ -1386,6 +1415,7 @@ fn main() {
                     log,
                     probe: data.join("agent-desktop-probe"),
                     show_once: data.join("show-window-once"),
+                    update_attempt: data.join("update-attempt.json"),
                 },
                 browser,
                 supervisor: Mutex::new(None),
@@ -1397,18 +1427,32 @@ fn main() {
                 stopped: AtomicBool::new(false),
                 desktop_raised: Mutex::new(None),
                 guard: Mutex::new(Guard::new()),
+                working_since: Mutex::new(None),
                 control: ControlPipe::default(),
                 stop_desktop_item: Mutex::new(None),
             });
             let updates_on = update_settings.is_some();
+            let refused = update::Attempt::refused(
+                &app.state::<Device>().paths.update_attempt,
+                &app.package_info().version,
+                update::unix_now(),
+            );
             app.manage(Updates {
-                status: Mutex::new(if updates_on {
-                    update::Status::Idle
-                } else {
-                    update::Status::Off
+                status: Mutex::new(match &refused {
+                    _ if !updates_on => update::Status::Off,
+                    Some((version, _)) => update::Status::Failed {
+                        message: format!(
+                            "新版本 {version} 没有装上，可能是设备端的文件当时被别的程序占用；现在用的还是原来的版本，稍后会再试"
+                        ),
+                    },
+                    None => update::Status::Idle,
                 }),
                 settings: update_settings,
                 ready: Mutex::new(None),
+                install_failed: Mutex::new(refused.map(|(_, ago)| {
+                    let now = Instant::now();
+                    now.checked_sub(ago).unwrap_or(now)
+                })),
                 busy: AtomicBool::new(false),
                 item: Mutex::new(None),
             });

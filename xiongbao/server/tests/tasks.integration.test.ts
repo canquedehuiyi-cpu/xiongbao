@@ -1263,6 +1263,78 @@ describe("carried on after the person decides", () => {
   });
 
   /*
+   * One loop carried everybody's decisions on, one after another: a turn can take 25 minutes, and the
+   * next person's Allow once waited behind it until the desktop action it allowed was too old to run.
+   */
+  test("one person's long carried-on turn holds up nobody else's decision, and one conversation still gets one at a time", async () => {
+    const slow = await waitingOnApproval("I sent your reply.");
+    const quick = await waitingOnApproval("I sent your reply.");
+    for (const { owner, request } of [slow, quick])
+      await asOwner(owner, () =>
+        approvalService.decide(owner.id, request.id, "allow_once", "web"),
+      );
+    // A second decision of the slow conversation, made while its first is being carried out.
+    const secondKey = `${slow.request.id}-second`;
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    // Shorter than the turn is held for, so the item stays held only if the claim is renewed.
+    const worker = resumeTick({
+      leaseMs: 600,
+      approvalContinuationRunner: async (input) => {
+        if (input.threadId === slow.threadId) {
+          entered.resolve();
+          await gate.promise;
+        }
+        return runTurn(input);
+      },
+    });
+    const item = async (key: string) =>
+      (
+        await database
+          .select()
+          .from(workItems)
+          .where(
+            and(eq(workItems.kind, "approval.resume"), eq(workItems.key, key)),
+          )
+      )[0];
+
+    const first = worker();
+    await entered.promise;
+    await runAsTenant(slow.owner.id, () =>
+      database.insert(workItems).values({
+        kind: "approval.resume",
+        key: secondKey,
+        payload: {
+          ownerUserId: slow.owner.id,
+          approvalId: secondKey,
+          threadId: slow.threadId,
+        },
+      }),
+    );
+    try {
+      await worker();
+      expect((await item(quick.request.id))?.finishedAt).not.toBeNull();
+      expect(
+        (await approvalStore.get(quick.owner.id, quick.request.id)).status,
+      ).toBe("completed");
+
+      await Bun.sleep(900);
+      await worker();
+      // Still the first worker's, on its first try; the second decision waits for it, untried.
+      expect((await item(slow.request.id))?.attempts).toBe(1);
+      expect((await item(slow.request.id))?.finishedAt).toBeNull();
+      expect((await item(secondKey))?.attempts).toBe(0);
+    } finally {
+      gate.resolve();
+      await first;
+    }
+    expect((await item(slow.request.id))?.finishedAt).not.toBeNull();
+    // The conversation is free again, so its next decision is picked up.
+    await worker();
+    expect((await item(secondKey))?.attempts).toBe(1);
+  });
+
+  /*
    * 线上（prod-anomalies 2.3 ①）：批准之后续跑的这一段以被接受的 `deliver_task` 结束，「交付即收尾」不再让它说话。
    * 续跑循环把没有文字的一轮当成失败：每 10 秒把同一个续跑从同一处再跑一遍，同一张卡交付 5～6 次，审批停在
    * `consumed`，聊天里那个动作一直「正在运行」。

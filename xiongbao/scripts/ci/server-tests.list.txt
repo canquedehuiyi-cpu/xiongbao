@@ -80,6 +80,7 @@ tests/approval-exact-object-crypto.test.ts
 tests/approval-exact-object-header.test.ts
 tests/approval-exact-object-wire.test.ts
 tests/approval-fresh-producer.test.ts
+tests/approval-lines.integration.test.ts
 tests/approval-needs-conversation.test.ts
 tests/approval-open-transaction.integration.test.ts
 tests/approval-outcomes-for-person.test.ts

@@ -98,17 +98,13 @@ test("every computer step that can be refused also says when the person declined
     new URL("../src/lib/copilot/computer-tools.tsx", import.meta.url),
     "utf8",
   );
-  const refusals = [
-    ...source.matchAll(
-      /refused=\{(outcomeOf\(result\)|outcome)\.refused === true\}/g,
-    ),
-  ];
-  expect(refusals.length).toBeGreaterThan(0);
-  for (const refusal of refusals) {
-    const at = refusal.index ?? 0;
-    const near = source.slice(Math.max(0, at - 200), at);
-    expect(near).toContain(`declined={${refusal[1]}.declined === true}`);
-  }
+  // Each line takes all its flags from one reading of the result, so none can carry half of them.
+  const lines = [...source.matchAll(/<ActionLine\b[\s\S]*?\/>/g)];
+  expect(lines.length).toBeGreaterThan(0);
+  for (const [line] of lines)
+    expect(line).toMatch(/\{\.\.\.(stateOf|readState)\(|\{\.\.\.state\}/);
+  expect(source).toContain("declined: outcome.declined === true,");
+  expect(source).toContain("refused: outcome.refused === true,");
 });
 
 test("a declined line says the person declined it, not that it was blocked", () => {

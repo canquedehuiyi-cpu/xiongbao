@@ -1,11 +1,11 @@
 import { buildResponsibilityTurn } from "@xiongbao/shared/responsibility-turn";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { ComponentCatalog } from "@xiongbao/toolkit/ports";
-import { z } from "zod";
 import { isExternalEmployee } from "../agents/acp/external";
 import { canUseComputer } from "../agents/computer-access";
 import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
+import { toolParameters } from "../agents/tool-parameters";
 import { serverTurnAdmission } from "../agents/turn-admission";
 import {
   parseApprovalContinuation,
@@ -187,7 +187,7 @@ export function createServerResponsibilityEngine(deps: {
                 definition: {
                   name: tool.name,
                   description: tool.description,
-                  parameters: z.toJSONSchema(tool.parameters),
+                  parameters: toolParameters(tool.parameters),
                 },
                 execute: (args: unknown) => tool.execute(args),
               })),

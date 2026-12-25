@@ -2,7 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { RELEASE_REFS, staleReleaseRefs } from "./release-refs.mjs";
+import {
+  RELEASE_REFS,
+  staleDeviceRefs,
+  staleReleaseRefs,
+} from "./release-refs.mjs";
 
 /*
  * The version a customer copies is the version that was released (online audit 2026-12-11, P0-1).
@@ -106,4 +110,32 @@ test("the rules cover the quick start, the manual, the env example and the chart
     "xiongbao/docker/delivery.env.example",
     "xiongbao/charts/xiongbao/Chart.yaml",
   ]);
+});
+
+test("README sends customers to the device release that goes with this version", () => {
+  expect(staleDeviceRefs(repo)).toEqual([]);
+  const files = (row, step) => ({
+    "xiongbao/CHANGELOG.md": [
+      "## 0.2.28\n\n配套的是 `device-v0.2.28-rc.1`。",
+      "## 0.2.27\n\n照旧用 `device-v0.2.25-rc.1`。",
+    ].join("\n\n"),
+    "README.md": [
+      `| 设备端（Windows / Linux） | \`${row}\` | https://github.com/canquedehuiyi-cpu/xiongbao/releases/tag/${row} |`,
+      `   [\`${step}\`](https://github.com/canquedehuiyi-cpu/xiongbao/releases/tag/${step})，配合服务端使用。`,
+    ].join("\n"),
+  });
+  const now = "device-v0.2.28-rc.1";
+  expect(staleDeviceRefs(tree(files(now, now)))).toEqual([]);
+  expect(staleDeviceRefs(tree(files(now, "device-v0.2.25-rc.1")))).toEqual([
+    `README.md:2 does not link https://github.com/canquedehuiyi-cpu/xiongbao/releases/tag/${now}, the device release CHANGELOG names`,
+  ]);
+  const elsewhere = files(now, now);
+  elsewhere["README.md"] = elsewhere["README.md"].replaceAll(
+    "/xiongbao/releases/",
+    "/xiongbaowork/releases/",
+  );
+  expect(staleDeviceRefs(tree(elsewhere))).toHaveLength(2);
+  expect(
+    staleDeviceRefs(tree({ ...files(now, now), "README.md": "无" })),
+  ).toHaveLength(2);
 });

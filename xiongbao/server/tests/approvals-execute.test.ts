@@ -9,6 +9,7 @@ import {
 } from "../src/approvals/execute";
 import { createApprovalService } from "../src/approvals/service";
 import { approvalAction } from "../src/approvals/types";
+import { PluginRefusedError } from "../src/plugins/store";
 
 // How index.ts reads a stored run for an approved action.
 const APPROVED_RUN_READER = (key: string) => (value: unknown) =>
@@ -158,6 +159,54 @@ test("a connector refusal during an approved action's re-check is a refusal the 
     },
   });
   await expect(execute(action)).rejects.toBeInstanceOf(ApprovalRefusedError);
+});
+
+test("an approved connector call the vendor failed says so in the live call's words", async () => {
+  const args = { to: "a@example.test" };
+  const action = approvalAction({
+    actorId: "person",
+    botId: "bot",
+    toolRef: "gmail/send_email",
+    effect: "write",
+    scope: "gmail",
+    args,
+    continuation: continuation("gmail_send_email", args),
+  });
+  const { execute } = harness({
+    callTool: async () => ({ text: "Quota exceeded.", isError: true }),
+    answer: ({ text, isError }) =>
+      isError ? `The vendor reported an error:\n${text}` : text,
+  });
+  // As the bare vendor text, the transcript drew the step as done.
+  await expect(execute(action)).rejects.toThrow(
+    "The vendor reported an error:\nQuota exceeded.",
+  );
+});
+
+test("an approved connector call that throws says so in the live call's words", async () => {
+  const args = { to: "a@example.test" };
+  const action = approvalAction({
+    actorId: "person",
+    botId: "bot",
+    toolRef: "gmail/send_email",
+    effect: "write",
+    scope: "gmail",
+    args,
+    continuation: continuation("gmail_send_email", args),
+  });
+  const throwing = (error: Error) =>
+    harness({
+      callTool: async () => {
+        throw error;
+      },
+    }).execute(action);
+  // Bare, neither read as a failure: the transcript drew the step as done.
+  await expect(throwing(new Error("Request timed out"))).rejects.toThrow(
+    "That tool could not be called: Request timed out",
+  );
+  await expect(
+    throwing(new PluginRefusedError("你的 Gmail 授权已经过期。", null)),
+  ).rejects.toThrow("Refused. 你的 Gmail 授权已经过期。");
 });
 
 test("re-checking an approved Team Bot call does not spend the teammate's one-time consent", async () => {

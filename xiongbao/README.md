@@ -195,12 +195,14 @@ One image carries the app, the API, the browser the Bots drive, and optionally P
 # The published image. Nothing to clone and nothing to build.
 docker run -p 3001:3001 --env-file .env \
   -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql \
+  -v xiongbao-workspace:/workspace -v xiongbao-profiles:/profiles \
   ghcr.io/canquedehuiyi-cpu/xiongbao:latest
 
 # Or the tree you have in front of you.
 docker build -t xiongbao .
 docker run -p 3001:3001 --env-file .env \
-  -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql xiongbao
+  -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql \
+  -v xiongbao-workspace:/workspace -v xiongbao-profiles:/profiles xiongbao
 ```
 
 Everything is on 3001 here, the app included, rather than the 3010 the clone uses. `latest` is the

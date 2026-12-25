@@ -13,6 +13,7 @@ import {
 } from "@xiongbao/toolkit/headless-tools";
 import { z } from "zod";
 import { parallelToolsOn } from "../agents/parallel-tools";
+import { toolParameters } from "../agents/tool-parameters";
 import {
   DESKTOP_SESSION_TOOL,
   DESKTOP_SNAPSHOT_TOOL,
@@ -233,7 +234,7 @@ function headlessComputerTools(options: {
     ) => Promise<unknown>,
   ): HeadlessTool {
     return {
-      definition: { name, description, parameters: z.toJSONSchema(schema) },
+      definition: { name, description, parameters: toolParameters(schema) },
       /*
        * 只读的工具和同一步的其他调用一起开始，结果仍按顺序取（`HeadlessTool.concurrent`）：一步里发出的几个
        * 读取、搜索不必排队。写文件、改文件、命令、浏览器动作互相依赖，仍然一个接一个。

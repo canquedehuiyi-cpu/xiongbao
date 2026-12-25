@@ -103,6 +103,32 @@ describe("compacting a run's events before they are stored", () => {
     expect(first.timestamp).toBe(at(0));
   });
 
+  test("openTracker.closing tells a call the Bot was still writing from one already asked for", () => {
+    const tracker = openTracker();
+    for (const toolCallId of ["asked", "unwritten"])
+      tracker.see({
+        type: EventType.TOOL_CALL_START,
+        toolCallId,
+        toolCallName: "computer_run_command",
+      } as BaseEvent);
+    tracker.see({
+      type: EventType.TOOL_CALL_END,
+      toolCallId: "asked",
+    } as BaseEvent);
+    const answers = tracker
+      .closing("may have run", "never started")
+      .filter((event) => event.type === EventType.TOOL_CALL_RESULT)
+      .map((event) => event as unknown as Record<string, unknown>)
+      .map(({ toolCallId, content }) => [
+        toolCallId,
+        JSON.parse(String(content)).error,
+      ]);
+    expect(answers).toEqual([
+      ["asked", "may have run"],
+      ["unwritten", "never started"],
+    ]);
+  });
+
   test("openTracker.closing stamps synthetic reasoning and tool-call boundaries", () => {
     const tracker = openTracker();
     tracker.see({

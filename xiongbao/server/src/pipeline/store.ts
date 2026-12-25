@@ -1200,6 +1200,8 @@ export function createPipelineStore(options: {
     async advance(input: {
       tenantId: string;
       runId: string;
+      /** Stop once a step has finished its work, with the run left `running` for the caller to drive on. */
+      oneStep?: boolean;
     }): Promise<RunOutcome> {
       const run = await readRun(input.tenantId, input.runId);
       if (!run) throw new PipelineNotFoundError("这个工作区里没有这次运行。");
@@ -1740,6 +1742,8 @@ export function createPipelineStore(options: {
               return currentOutcome(input.tenantId, input.runId);
             }
             await closeCard(input.tenantId, runRef, false, input.runId);
+            if (input.oneStep && cursor < records.length)
+              return { status: "running", cursor, steps: records };
             continue;
           }
 
@@ -2163,6 +2167,11 @@ export function createPipelineStore(options: {
       tenantId: string;
       runId: string;
       approvalId: string;
+      /**
+       * false carries out this step only, and leaves the rest of the plan to the caller's `advance`, as
+       * in {@link resume}: the decision is not held open for hours of steps it has nothing to do with.
+       */
+      drive?: boolean;
     }): Promise<boolean> {
       const run = await readRun(input.tenantId, input.runId);
       if (!run) return false;
@@ -2182,7 +2191,11 @@ export function createPipelineStore(options: {
         ))
       )
         return false;
-      await store.advance({ tenantId: input.tenantId, runId: input.runId });
+      await store.advance({
+        tenantId: input.tenantId,
+        runId: input.runId,
+        oneStep: input.drive === false,
+      });
       return true;
     },
 

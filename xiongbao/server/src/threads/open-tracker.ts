@@ -61,8 +61,14 @@ export function openTracker() {
           break;
       }
     },
-    /** The events that close what is open, then answer every call nobody answered. */
-    closing(unansweredText: string): BaseEvent[] {
+    /**
+     * The events that close what is open, then answer every call nobody answered. `unwrittenText`
+     * answers one the Bot was still writing: nothing had been asked of anything yet.
+     */
+    closing(
+      unansweredText: string,
+      unwrittenText = unansweredText,
+    ): BaseEvent[] {
       const timestamp = Date.now();
       const events: unknown[] = [];
       for (const messageId of texts)
@@ -85,7 +91,10 @@ export function openTracker() {
           messageId: crypto.randomUUID(),
           toolCallId,
           role: "tool",
-          content: JSON.stringify({ ok: false, error: unansweredText }),
+          content: JSON.stringify({
+            ok: false,
+            error: calls.has(toolCallId) ? unwrittenText : unansweredText,
+          }),
           timestamp,
         });
       texts.clear();

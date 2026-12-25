@@ -13,6 +13,7 @@ import type {
   AcpTurnEndFrame,
 } from "../../../shared/acp";
 import type { AppEntry } from "../apps";
+import type { BeginWork } from "../busy";
 import { IDLE_MS } from "../idle";
 import {
   AcpAskModeLostError,
@@ -161,6 +162,8 @@ export type AcpHostDeps = {
   spawn?: typeof createAcpClient;
   idleMs?: number;
   bufferLimit?: { count: number; bytes: number };
+  /** Told when a turn starts running, and by what it returns when that turn is over (busy.ts). */
+  beginWork?: BeginWork;
   /** Told each time a turn's kept updates are compacted (tests). */
   onCompact?: (turnId: string) => void;
   /** At most this many ended turns, and bytes of them, wait for proof of delivery. */
@@ -229,6 +232,8 @@ type Turn = {
   end?: AcpTurnEndFrame;
   /** After a `session/cancel`: stops the adapter if the turn has not ended by then. */
   backstop?: ReturnType<typeof setTimeout>;
+  /** Says the turn is over (`beginWork`). */
+  endWork?: () => void;
 };
 
 type Proc = {
@@ -720,6 +725,7 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
     // A replay needs only the turn's frames and its end: the person's words go with the turn.
     turn.content = [];
     if (turn.backstop) clearTimeout(turn.backstop);
+    turn.endWork?.();
     turn.end = {
       type: "acp.turn.end",
       agentId: turn.agentId,
@@ -1056,6 +1062,7 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
   async function runTurn(thread: Thread, turn: Turn) {
     if (turn.state === "ended") return;
     turn.state = "running";
+    turn.endWork = deps.beginWork?.();
     let opened: Awaited<ReturnType<typeof session>>;
     try {
       opened = await session(thread, false);

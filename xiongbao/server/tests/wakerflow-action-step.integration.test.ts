@@ -452,6 +452,64 @@ test("an action that needs approval parks with the approval's id; approved, the 
   expect(f.vendor).toHaveLength(1);
 });
 
+test("asked not to drive on, an approved action is carried out alone and the steps after it are left for `advance`", async () => {
+  const f = await fixture();
+  const base = f.plan();
+  const flow = await f.save({
+    ...base,
+    steps: [
+      ...base.steps,
+      {
+        id: "report",
+        agentId: f.writer,
+        instruction: "写报告",
+        inputKeys: ["note"],
+        outputKey: "report",
+      },
+    ],
+  });
+  await runAsTenant(f.tenantId, () =>
+    f.approvalStore.setEnabled(f.tenantId, true),
+  );
+  const runId = await f.run(flow);
+  const approvalId = (await f.detail(flow.id, runId)).steps.find(
+    (step) => step.id === "record",
+  )?.approvalId;
+  if (!approvalId) throw new Error("No approval id.");
+  await runAsTenant(f.tenantId, () =>
+    f.approvals.decide(f.tenantId, approvalId, "allow_once", "web"),
+  );
+  const carryOut = () =>
+    runAsTenant(f.tenantId, () =>
+      f.pipeline.resumeAction({
+        tenantId: f.tenantId,
+        runId,
+        approvalId,
+        drive: false,
+      }),
+    );
+  expect(await carryOut()).toBe(true);
+  const states = async () => {
+    const run = await f.detail(flow.id, runId);
+    return [run.status, ...run.steps.map((step) => step.state)];
+  };
+  expect(await states()).toEqual(["running", "done", "done", "pending"]);
+  expect(f.vendor).toHaveLength(1);
+  expect(f.turns).toHaveLength(1);
+  // Delivered again, there is nothing left for the decision to do.
+  expect(await carryOut()).toBe(false);
+
+  await runAsTenant(f.tenantId, () =>
+    f.pipeline.advance({ tenantId: f.tenantId, runId }),
+  );
+  expect(await states()).toEqual(["done", "done", "done", "done"]);
+  expect(f.vendor).toHaveLength(1);
+  expect(f.turns.map((turn) => turn.instruction.includes("写报告"))).toEqual([
+    false,
+    true,
+  ]);
+});
+
 test("an action whose approval is declined fails, and the tool never runs", async () => {
   const f = await fixture();
   const flow = await f.save();

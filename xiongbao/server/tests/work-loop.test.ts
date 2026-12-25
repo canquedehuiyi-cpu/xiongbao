@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { repeatAfterEach } from "../src/work/loop";
+import {
+  holdWhileWorking,
+  repeatAfterEach,
+  repeatWithWorkers,
+} from "../src/work/loop";
 
 /**
  * Running something over and over without ever running two at once.
@@ -118,5 +122,54 @@ describe("repeating something one at a time", () => {
     loop.stop();
     await clock.advance(1_000);
     expect(started).toBe(1);
+  });
+});
+
+describe("several workers over one queue", () => {
+  test("one that is still working holds up none of the others, and stop stops them all", async () => {
+    const items = ["slow", "one", "two", "three"];
+    const done: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const workers = repeatWithWorkers(
+      2,
+      async () => {
+        const item = items.shift();
+        if (item === "slow") await gate.promise;
+        if (item) done.push(item);
+      },
+      1,
+    );
+    try {
+      while (done.length < 3) await Bun.sleep(1);
+      expect(done).toEqual(["one", "two", "three"]);
+    } finally {
+      gate.resolve();
+      workers.stop();
+    }
+    await Bun.sleep(10);
+    items.push("late");
+    await Bun.sleep(10);
+    expect(done).not.toContain("late");
+  });
+
+  test("a claimed item is held for as long as it is worked on, through a renewal that failed", async () => {
+    const renewed: unknown[] = [];
+    const held = { kind: "k", key: "1", owner: "worker", leaseMs: 6 };
+    const release = holdWhileWorking(
+      {
+        renew: async (input) => {
+          renewed.push(input);
+          if (renewed.length === 1) throw new Error("connection lost");
+          return true;
+        },
+      },
+      held,
+    );
+    while (renewed.length < 3) await Bun.sleep(1);
+    release();
+    expect(renewed[0]).toEqual(held);
+    const count = renewed.length;
+    await Bun.sleep(10);
+    expect(renewed).toHaveLength(count);
   });
 });
