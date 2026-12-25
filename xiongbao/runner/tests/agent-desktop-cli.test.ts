@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, stat } from "node:fs/promises";
+import { chmod, mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +13,10 @@ import {
   FORBIDDEN_AD_ARGS,
 } from "../src/desktop/agent-desktop";
 import { DesktopHelperError } from "../src/desktop/host";
+
+// Every command starts the fake binary as a process of its own. That is slow on Windows, where many
+// of these tests need more than Bun's default of 5 seconds.
+setDefaultTimeout(60_000);
 
 const FAKE = join(import.meta.dir, "fixtures", "fake-agent-desktop.ts");
 const ERRORS = JSON.parse(
@@ -40,9 +44,9 @@ function setup(
   const stateDir = join(root, "state");
   const logPath = join(root, "log.jsonl");
   writeFileSync(logPath, "");
-  // The fake runs under `bun`; the CLI's own env allow-list does not pass FAKE_AD_*, so they ride in here.
+  // The fake runs under this same bun (by path: on Windows the one on PATH may be npm's bun.cmd); the CLI's own env allow-list does not pass FAKE_AD_*, so they ride in here.
   const spawn = ((cmd: string[], options: { env?: Record<string, string> }) =>
-    Bun.spawn(["bun", FAKE, ...cmd.slice(1)], {
+    Bun.spawn([process.execPath, FAKE, ...cmd.slice(1)], {
       ...options,
       env: {
         ...options.env,
@@ -108,6 +112,51 @@ const alive = (pid: number) => {
   } catch {
     return true;
   }
+};
+
+/** Waits for a killed process to be gone: on Windows the kill is a taskkill.exe of its own. */
+const gone = async (pid: number | undefined) => {
+  if (!pid) throw new Error("the fake logged no such process");
+  for (const until = Date.now() + 10_000; alive(pid); await Bun.sleep(20))
+    if (Date.now() > until) return false;
+  return true;
+};
+
+/**
+ * Only this user can open `dir`: mode 0700, or on Windows a protected list with one entry, theirs.
+ * The entries are compared by SID and by number, never by name: icacls and whoami print names in the
+ * console's code page, which garbles a computer name such as 峰哥工作站.
+ */
+const expectPrivate = async (dir: string) => {
+  if (process.platform !== "win32") {
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    return;
+  }
+  const script = `
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = [System.IO.Directory]::GetAccessControl($env:PRIVATE_DIR)
+    "protected=$($acl.AreAccessRulesProtected)"
+    foreach ($r in $acl.GetAccessRules($true, $true, $sid)) {
+      "mine=$($r.IdentityReference.Value -eq $me) allow=$([int]$r.AccessControlType -eq 0) rights=$([int]$r.FileSystemRights) inherit=$([int]$r.InheritanceFlags) propagate=$([int]$r.PropagationFlags) inherited=$($r.IsInherited)"
+    }`;
+  const root = process.env.SystemRoot ?? "C:\\Windows";
+  const child = Bun.spawn(
+    [
+      join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      script,
+    ],
+    { env: { ...process.env, PRIVATE_DIR: dir }, stdout: "pipe" },
+  );
+  const text = await new Response(child.stdout).text();
+  expect(text.trim().split(/\r?\n/)).toEqual([
+    "protected=True",
+    // 2032127 is FullControl; 3 is this directory's files and subdirectories too.
+    "mine=True allow=True rights=2032127 inherit=3 propagate=0 inherited=False",
+  ]);
 };
 
 describe("agent-desktop CLI layer", () => {
@@ -187,7 +236,7 @@ describe("agent-desktop CLI layer", () => {
       expect(keys).toEqual(["AGENT_DESKTOP_HOME"]);
       expect(entry.env.AGENT_DESKTOP_HOME).toBe(stateDir);
     }
-    expect((await stat(stateDir)).mode & 0o777).toBe(0o700);
+    await expectPrivate(stateDir);
     expect(
       agentDesktopEnv(
         { PATH: "/bin", AGENT_DESKTOP_X: "1", SECRET: "s" },
@@ -236,9 +285,9 @@ describe("agent-desktop CLI layer", () => {
     const { cli, stateDir } = setup();
     await mkdir(join(stateDir, "snapshots"), { recursive: true, mode: 0o755 });
     writeFileSync(join(stateDir, "snapshots", "old"), "secret");
-    await Bun.$`chmod 755 ${stateDir}`;
+    await chmod(stateDir, 0o755);
     await cli.ensureReady();
-    expect((await stat(stateDir)).mode & 0o777).toBe(0o700);
+    await expectPrivate(stateDir);
     expect(await Bun.file(join(stateDir, "snapshots", "old")).exists()).toBe(
       false,
     );
@@ -362,9 +411,8 @@ describe("agent-desktop CLI layer", () => {
     expect(error.sent).toBe(true);
     const entry = log().find((e) => e.args[0] === "list-windows");
     expect(entry?.childPid).toBeNumber();
-    await Bun.sleep(200);
-    expect(alive(entry?.pid ?? 0)).toBe(false);
-    expect(alive(entry?.childPid ?? 0)).toBe(false);
+    expect(await gone(entry?.pid)).toBe(true);
+    expect(await gone(entry?.childPid)).toBe(true);
   });
 
   test("an abort rejects with AbortError and ends the child", async () => {
@@ -375,14 +423,15 @@ describe("agent-desktop CLI layer", () => {
     const pending = rejected(
       cli.run(["list-windows"], { signal: controller.signal }),
     );
-    await Bun.sleep(1200);
+    // Abort once the command is running, however long the starts before it took.
+    while (!log().some((e) => e.args[0] === "list-windows"))
+      await Bun.sleep(20);
     controller.abort();
     const error = await pending;
     expect(error.name).toBe("AbortError");
     expect(error.sent).toBe(true);
-    await Bun.sleep(200);
     const entry = log().find((e) => e.args[0] === "list-windows");
-    expect(alive(entry?.pid ?? 0)).toBe(false);
+    expect(await gone(entry?.pid)).toBe(true);
   });
 
   test("idle wipes the state directory and calls onIdleWipe", async () => {
@@ -467,7 +516,7 @@ describe("agent-desktop CLI layer", () => {
 
     const b = setup(slow);
     const timedOut = await rejected(
-      b.cli.run(["list-windows"], { timeoutMs: 800 }),
+      b.cli.run(["list-windows"], { timeoutMs: 1500 }),
     );
     expect(timedOut.code).toBe("timeout");
     expect(timedOut.sent).toBe(false);
@@ -503,9 +552,27 @@ describe("agent-desktop CLI layer", () => {
     expect(error.code).toBe("timeout");
     expect(Date.now() - started).toBeLessThan(5000);
     const entry = log().find((e) => e.args[0] === "list-windows");
-    await Bun.sleep(200);
-    expect(alive(entry?.childPid ?? 0)).toBe(false);
     // The queue moves on.
+    await cli.run(["list-displays"]);
+    // The CLI itself exited long ago. On Windows taskkill /T finds descendants through a running
+    // process only, so this one is left, and the test ends it. agent-desktop 1.2.0 leaves nothing
+    // but the apps it was asked to launch, which stay open and do not hold its output.
+    if (process.platform === "win32" && entry?.childPid)
+      process.kill(entry.childPid);
+    expect(await gone(entry?.childPid)).toBe(true);
+  });
+
+  test("a grandchild holding stdout open ends with a CLI that is still running", async () => {
+    const { cli, log } = setup({
+      commands: { "list-windows": { holdPipe: true, delayMs: 30_000 } },
+    });
+    const error = await rejected(
+      cli.run(["list-windows"], { timeoutMs: 1500 }),
+    );
+    expect(error.code).toBe("timeout");
+    const entry = log().find((e) => e.args[0] === "list-windows");
+    expect(await gone(entry?.pid)).toBe(true);
+    expect(await gone(entry?.childPid)).toBe(true);
     await cli.run(["list-displays"]);
   });
 
@@ -535,7 +602,7 @@ describe("agent-desktop CLI layer", () => {
       exitWaitMs: 300,
       spawn: ((cmd: string[], options: Record<string, unknown>) => {
         starts++;
-        const child = Bun.spawn(["bun", FAKE, ...cmd.slice(1)], {
+        const child = Bun.spawn([process.execPath, FAKE, ...cmd.slice(1)], {
           ...options,
           env: {
             ...(options.env as object),
@@ -557,6 +624,9 @@ describe("agent-desktop CLI layer", () => {
     cleanup.push(() => {
       rmSync(root, { recursive: true, force: true });
     });
+    // The version check comes first and on its own: the click is then the second start, and a slow
+    // start of the check cannot use up the click's 500 ms.
+    await cli.ensureReady();
     const first = await rejected(cli.run(["click"], { timeoutMs: 500 }));
     expect(first.code).toBe("timeout");
     const second = await rejected(cli.run(["list-windows"]));

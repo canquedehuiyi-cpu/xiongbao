@@ -1162,6 +1162,15 @@ jobs:
           if ($code -ne 0) { throw "desktop-probe exited $code" }
           if (-not (Select-String -LiteralPath $log -Quiet -Pattern '^DESKTOP_PROBE_PASS$')) { throw 'DESKTOP_PROBE_PASS missing.' }
           if (Select-String -LiteralPath $log -SimpleMatch -Quiet -Pattern '"passed":false') { throw 'a probe check failed ("passed":false).' }
+      # The rest of CI runs these on Linux only. They start and kill real processes and protect a
+      # directory, which Windows does its own way. TEMP is on the work drive: under C:\Users of this
+      # image icacls /inheritance:r keeps the entries of SYSTEM and Administrators.
+      - name: Desktop tests over the fake agent-desktop
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: bun test ./runner/tests/agent-desktop-cli.test.ts ./runner/tests/ad-read.test.ts ./runner/tests/ad-write.test.ts
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

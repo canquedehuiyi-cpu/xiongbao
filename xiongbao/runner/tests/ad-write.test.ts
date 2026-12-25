@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,6 +34,11 @@ import { createActionJournal } from "../src/journal";
 /* The four desktop writes on agent-desktop (plan docs/plans/2026-11-12-desktop-write.md, Task 21):
    the real CLI layer and reader over the fake binary, a real session over an in-memory channel whose
    far end behaves like the device app. */
+
+// Every command starts the fake binary as a process of its own. That is slow on Windows, where many
+// of these tests need more than Bun's default of 5 seconds and the longest starts over 40 in a row.
+// A limit on a test itself replaces this one, so give a test its own only to make it longer.
+setDefaultTimeout(60_000);
 
 const FAKE = join(import.meta.dir, "fixtures", "fake-agent-desktop.ts");
 const SAMPLES = join(import.meta.dir, "fixtures", "agent-desktop");
@@ -157,7 +162,7 @@ function setup(
     },
   };
   const spawn = ((cmd: string[], opts: { env?: Record<string, string> }) =>
-    Bun.spawn(["bun", FAKE, ...cmd.slice(1)], {
+    Bun.spawn([process.execPath, FAKE, ...cmd.slice(1)], {
       ...opts,
       env: {
         ...opts.env,
@@ -1012,7 +1017,7 @@ describe("desktop writes: stops, success and the queue", () => {
     controller.abort();
     expect(await second).toEqual(unknown);
     expect(clicks()).toBe(2);
-  }, 20_000);
+  });
 
   test("success invalidates that window's refs", async () => {
     const t = setup("windows");
@@ -1070,7 +1075,7 @@ describe("desktop writes: stops, success and the queue", () => {
     const entries = t.entries();
     expect(entries.filter((e) => WRITES.has(e.args[0] ?? ""))).toHaveLength(2);
     for (const entry of entries) expect(entry.prevAlive).toEqual([]);
-  }, 20_000);
+  });
 
   test("the actions route the four writes to the writer with the transport's coworker", async () => {
     const t = setup("windows");
@@ -1526,7 +1531,7 @@ describe("desktop writes: review fixes", () => {
         .map((args) => args[0])
         .slice(-2),
     ).toEqual(["list-windows", "click"]);
-  }, 20_000);
+  });
 
   test("a write stopped while it waits for the one before runs nothing", async () => {
     const t = setup("windows", { click: { delayMs: 500 } });
@@ -1545,7 +1550,7 @@ describe("desktop writes: review fixes", () => {
     expect(await second).toEqual(fail("已在设备上停止。"));
     expect(await first).toMatchObject({ ok: true });
     expect(t.writes()).toEqual([["click", target]]);
-  }, 20_000);
+  });
 
   test("action words are checked against the whole control name, not the 120 characters shown", async () => {
     const name = `${"x".repeat(120)}删除`;

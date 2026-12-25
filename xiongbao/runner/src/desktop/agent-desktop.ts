@@ -183,7 +183,10 @@ function systemRoot(): string {
   return process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows";
 }
 
-/** Ends the child and everything it started (`taskkill /T /F` on Windows, the process group elsewhere). */
+/**
+ * Ends the child and everything it started (`taskkill /T /F` on Windows, the process group elsewhere).
+ * On Windows that takes a child that still runs: once it has exited, what it left behind stays.
+ */
 function killTree(child: Child, platform: string): void {
   const { pid } = child;
   if (platform === "win32") {
