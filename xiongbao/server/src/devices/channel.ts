@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
+import { arrangedNow, signInCut } from "../xiongbao-account/sign-in";
 import {
+  ACTION_CUT,
   actionFingerprint,
   DEVICE_PAUSED,
   DeviceDeliveryError,
@@ -495,10 +497,15 @@ export function createDeviceChannel(options?: {
             return Promise.reject(new DeviceOfflineError(target.deviceId));
           return (async () => {
             const origin = computerActionOrigin.getStore();
+            const signedInWith = await arrangedNow(target.tenantId);
+            // 断开的那一刻正在执行的批准：现在排进去，就没有谁再来作废它了。
+            if (await signInCut(target.tenantId, signedInWith))
+              throw new DeviceDeliveryError(ACTION_CUT, false);
             await queue.enqueue(target, {
               key,
               action,
               payload,
+              signedInWith,
               ...(origin ? { origin } : {}),
               ...(timeoutMs ? { timeoutMs } : {}),
             });

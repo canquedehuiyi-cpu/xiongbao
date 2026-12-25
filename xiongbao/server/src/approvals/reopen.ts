@@ -8,6 +8,8 @@ import {
   approvalRules,
   workItems,
 } from "../db/schema";
+import { dropWaitingActions } from "../devices/queue";
+import { holdCards } from "../tasks/account-cut";
 import type { TaskProjector } from "../tasks/projector";
 import { stopQueuedTurns } from "../xiongbao-account/sign-in";
 import { personQuestionSchema, questionCardRef } from "./questions";
@@ -197,13 +199,15 @@ async function reopenUnrunAnswers(
 
 /**
  * 绑着的熊宝账号断开时，这个人已经定了、还没做的都收回来：批准和回答退回去等他本人再定，还排着队的不再开新的
- * 一轮。都在断开的那一笔事务里，答提交以后要做的事。
+ * 一轮，等着电脑上线的操作作废，在跟的活不再自动催。都在断开的那一笔事务里，答提交以后要做的事。
  */
 export async function takeBackUndone(
   transaction: Transaction,
   ownerUserId: string,
   board?: TaskProjector,
 ): Promise<() => void> {
+  await dropWaitingActions(transaction, ownerUserId);
+  await holdCards(transaction, ownerUserId);
   const approvals = await reopenUnrunApprovals(transaction, ownerUserId, board);
   const answers = await reopenUnrunAnswers(transaction, ownerUserId, board);
   await stopQueuedTurns(transaction, ownerUserId);

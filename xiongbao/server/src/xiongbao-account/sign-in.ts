@@ -213,6 +213,15 @@ export const accountCut = async (
   userId: string,
 ): Promise<boolean | undefined> => (await linkOf(database, userId))?.disabled;
 
+/** 这次凭的是熊宝账号的登录，而它已经断开了。 */
+export const signInCut = async (
+  userId: string,
+  via: SignedInWith,
+): Promise<boolean> =>
+  via === "xiongbao" &&
+  state.database !== undefined &&
+  (await accountCut(state.database, userId)) === true;
+
 export const WORK_CUT_REASON =
   "熊宝账号已停用或注销，这个任务已暂停。用原来的登录复核后可以恢复。";
 

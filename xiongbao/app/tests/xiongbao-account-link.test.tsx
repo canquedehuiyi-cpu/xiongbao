@@ -248,6 +248,7 @@ const DAILY: PausedWork = {
   title: "日报",
   instruction: "汇总昨天的进展",
   schedule: { cron: "0 9 * * *", timezone: "Asia/Shanghai" },
+  intervalMinutes: null,
   reason: "xiongbao",
   pausedAt: new Date(Date.now() - 3_600_000).toISOString(),
 };
@@ -257,6 +258,7 @@ const OLD_GOAL: PausedWork = {
   title: "盯着竞品",
   instruction: null,
   schedule: null,
+  intervalMinutes: null,
   reason: "unknown",
   pausedAt: null,
 };
@@ -299,6 +301,41 @@ test("停用时暂停的任务：写明原因，一件一件恢复，服务端�
     "没有恢复：长期职责最多 20 条。",
   );
   list.getByText("盯着竞品");
+});
+
+test("主动巡检和员工心跳写明隔多久一次；不认识的种类也列出来、也能恢复", async () => {
+  link = BOUND_CLOSED;
+  const kinds: [kind: string, title: string, every: number | null][] = [
+    ["check_in", "主动巡检", 60],
+    ["heartbeat", "小财的心跳", 30],
+    ["something_new", "以后才有的", null],
+  ];
+  paused = {
+    items: kinds.map(([kind, title, intervalMinutes]) => ({
+      ...OLD_GOAL,
+      kind,
+      id: `${kind}-1`,
+      title,
+      intervalMinutes,
+    })),
+    canResume: true,
+  };
+  const view = draw();
+  const list = within(await view.findByRole("region", { name: "暂停的任务" }));
+  const why = "看不出是用哪种方式登录安排或改的";
+  list.getByText(`主动巡检 · 每隔 60 分钟 · ${why}`);
+  list.getByText(`员工心跳 · 每隔 30 分钟 · ${why}`);
+  list.getByText(`任务 · ${why}`);
+  answer = () => Response.json({ nextRunAt: null });
+  for (const [kind, title] of kinds) {
+    await person().click(
+      list.getByRole("button", { name: `恢复「${title}」` }),
+    );
+    await waitFor(() =>
+      expect(posted.at(-1)?.body).toEqual({ kind, id: `${kind}-1` }),
+    );
+    await list.findByText(`「${title}」已恢复。`);
+  }
 });
 
 test("不是用原来的方式登录的，看得到原因但不能恢复；没有暂停的就不画", async () => {

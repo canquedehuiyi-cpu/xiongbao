@@ -18,20 +18,24 @@ import {
 } from "@/lib/xiongbao-account/queries";
 import { queryClient } from "@/query-client";
 
-const KINDS: Record<PausedWork["kind"], string> = {
+const KINDS: Partial<Record<PausedWork["kind"], string>> = {
   routine: "定时任务",
   automation: "自动任务",
   goal: "长期职责",
+  check_in: "主动巡检",
+  heartbeat: "员工心跳",
 };
 const REASONS: Record<PausedWork["reason"], string> = {
   xiongbao: "用熊宝账号登录安排或改过",
   unknown: "看不出是用哪种方式登录安排或改的",
 };
 
-function describe({ kind, reason, pausedAt, schedule }: PausedWork): string {
+function describe(item: PausedWork): string {
+  const { kind, reason, pausedAt, schedule, intervalMinutes } = item;
   return [
-    KINDS[kind],
+    KINDS[kind] ?? "任务",
     ...(schedule ? [`${schedule.cron}（${schedule.timezone}）`] : []),
+    ...(intervalMinutes ? [`每隔 ${intervalMinutes} 分钟`] : []),
     REASONS[reason],
     ...(pausedAt ? [`${relativeTime(pausedAt)}暂停`] : []),
   ].join(" · ");

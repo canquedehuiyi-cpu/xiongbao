@@ -13,10 +13,12 @@ on:
       - xiongbao/Dockerfile
       - xiongbao/scripts/ci/account-rehearsal.ts
       - xiongbao/scripts/ci/test-program.sh
+      - xiongbao/app/src/components/autonomous/paused-work-notice.tsx
       - xiongbao/app/src/components/onboarding/**
       - xiongbao/app/src/components/settings/paused-work.tsx
       - xiongbao/app/src/components/settings/xiongbao-account.tsx
       - xiongbao/app/src/lib/xiongbao-account/**
+      - xiongbao/app/src/routes/_authed/_app/autonomous.tsx
       - xiongbao/app/src/routes/_authed/onboarding.tsx
       - xiongbao/app/src/routes/sign.tsx
       - xiongbao/server/drizzle/**
@@ -24,6 +26,10 @@ on:
       - xiongbao/server/src/auth/**
       - xiongbao/server/src/index.ts
       - xiongbao/server/src/phone-tasks/**
+      - xiongbao/server/src/routines/**
+      - xiongbao/server/src/tasks/account-cut.ts
+      - xiongbao/server/src/tenant/sign-in-frame.ts
+      - xiongbao/server/src/threads/postgres-runner.ts
       - xiongbao/server/src/xiongbao-account/**
   workflow_dispatch:
     inputs:

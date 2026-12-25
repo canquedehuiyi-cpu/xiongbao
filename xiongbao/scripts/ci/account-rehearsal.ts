@@ -650,6 +650,7 @@ const OURS = [
   "0014_phone_tasks",
   "0015_work_signed_in_with",
   "0016_account_paused_at",
+  "0017_standing_work_signed_in_with",
 ];
 const migrationFile = (tag: string) =>
   readFileSync(`server/drizzle/${tag}.sql`, "utf8");
@@ -727,7 +728,7 @@ async function rehearse() {
       oldTables.includes(name.split(".")[0] ?? ""),
   );
   same(
-    "多了 0014 的两张表，0015、0016 加的列都是空的",
+    "多了 0014 的两张表，0015 到 0017 加的列都是空的",
     [
       OURS.filter((tag) =>
         journal.slice(oldLedger).every((entry) => entry.tag !== tag),
@@ -1006,6 +1007,18 @@ async function rehearse() {
     // 同一个老用户，这一次是用熊宝账号登录着安排的。
     await schedule(inUse, li.id, "慢慢写一段周报"),
   ];
+  // 还有一位员工的心跳，也是用熊宝账号登录着打开的。一小时后才到点，演练里不会真的醒来。
+  const beat = `/api/agents/avatar-${li.id}/heartbeat`;
+  const wakes = async () => (await li.open(beat)).json.heartbeat.enabled;
+  same(
+    "用熊宝账号登录着打开员工心跳",
+    (await inUse(beat, { enabled: true, checklist: "看一眼邮件" }, "PUT"))
+      .status,
+    200,
+  );
+  const beating = `${sql(
+    `SET app.tenant_id = 'platform'; SELECT name FROM agents WHERE id = 'avatar-${li.id}';`,
+  )}的心跳`;
   for (const each of daily) each.due(5);
   clock();
   const errands: string[] = [];
@@ -1121,17 +1134,19 @@ async function rehearse() {
     [theirs?.now(), weekly?.now(), oldDaily.now()],
     [cut, cutWeekly, ["f"]],
   );
-  same("暂停了哪些、为什么，本人看得到", await pausedOf(li), [
-    "慢慢写一段周报 xiongbao",
-    "慢慢写一段老日报 unknown",
-  ]);
+  const stillPaused = [`${beating} xiongbao`, "慢慢写一段老日报 unknown"];
+  same(
+    "暂停了哪些、为什么，本人看得到",
+    [await pausedOf(li), await wakes()],
+    [[...stillPaused, "慢慢写一段周报 xiongbao"].sort(), false],
+  );
   await reviewPaused(li, "慢慢写一段周报", weekly?.id ?? "");
   clock();
   await Bun.sleep(5_000);
   same(
     "复核后恢复了，停着时错过的没有补跑；没恢复的还停着",
     [weekly?.now(), oldDaily.now(), await pausedOf(li)],
-    [["t", ...cutWeekly.slice(1)], ["f"], ["慢慢写一段老日报 unknown"]],
+    [["t", ...cutWeekly.slice(1)], ["f"], stillPaused.sort()],
   );
   weekly?.due(0);
   clock();
@@ -1168,6 +1183,41 @@ async function rehearse() {
     "用新的熊宝账号登录，进的是老工作区；旧的这边不认了",
     [(await byAccount(renewed)).user, await notice(late)],
     [li.id, "unknown"],
+  );
+  same(
+    "改绑以后，断开前的登录也没有活过来",
+    await Promise.all(olds.slice(0, 1).map(who)),
+    [undefined],
+  );
+  const viaNew = (await byAccount(renewed)).open;
+  same(
+    "改绑了也不会自己恢复，用新的熊宝账号登录也恢复不了、打不开",
+    [
+      await pausedOf(li),
+      (
+        await viaNew(`${PAUSED}/resume`, {
+          kind: "heartbeat",
+          id: `avatar-${li.id}`,
+        })
+      ).status,
+      (await viaNew(beat, { enabled: true }, "PUT")).status,
+      await wakes(),
+    ],
+    [stillPaused, 403, 403, false],
+  );
+  same(
+    "用原来的邮箱登录，能恢复",
+    [
+      (
+        await li.open(`${PAUSED}/resume`, {
+          kind: "heartbeat",
+          id: `avatar-${li.id}`,
+        })
+      ).status,
+      await wakes(),
+      await pausedOf(li),
+    ],
+    [200, true, ["慢慢写一段老日报 unknown"]],
   );
   // 这一个不通知，看巡查。
   busy.disabled = true;

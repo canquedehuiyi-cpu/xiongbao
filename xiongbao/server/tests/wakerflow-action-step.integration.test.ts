@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
 import { BotPausedError } from "../src/agents/lifecycle";
+import { takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import {
@@ -26,6 +27,7 @@ import {
   wakerFlowRequests,
   wakerFlows,
   wakerGroups,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import {
@@ -658,6 +660,64 @@ test("停着等批准时断开过，恢复以后用熊宝登录批准也不行�
   );
   expect((await f.detail(flow.id, runId)).status).toBe("done");
   expect(f.vendor).toHaveLength(1);
+});
+
+test("批准了还没执行就断开：批准退回，流程照样停着；没改绑、改绑了新账号，都要本人用原来的登录再批准，才接着跑完，只做一次", async () => {
+  for (const relinked of [false, true]) {
+    const f = await fixture();
+    const flow = await f.save();
+    await runAsTenant(f.tenantId, () =>
+      f.approvalStore.setEnabled(f.tenantId, true),
+    );
+    const runId = await f.run(flow);
+    const approvalId = (await f.detail(flow.id, runId)).steps[1]?.approvalId;
+    if (!approvalId) throw new Error("No approval id.");
+    const approve = () =>
+      f.approvals.decide(f.tenantId, approvalId, "allow_once", "web");
+    const carryOut = () =>
+      runAsTenant(f.tenantId, () =>
+        f.pipeline.resumeAction({ tenantId: f.tenantId, runId, approvalId }),
+      );
+    await signedIn(f.tenantId, "xiongbao", approve);
+
+    // 断开：和 `xiongbao-account/service.ts` 一样，先收回，再暂停。
+    await cutOff(f.tenantId);
+    await runAsTenant(f.tenantId, () =>
+      database.transaction((transaction) =>
+        takeBackUndone(transaction, f.tenantId),
+      ),
+    );
+    await pauseAccountWork({ database, abortRun: async () => {} }, f.tenantId);
+    if (relinked)
+      await runAsTenant(f.tenantId, () =>
+        database
+          .update(xiongbaoAccountLinks)
+          .set({ accountId: randomUUID(), disabled: false }),
+      );
+    // 队列里已经没有它，后台巡查不会来执行；流程也没有被中止。
+    expect(
+      await runAsTenant(f.tenantId, () =>
+        database
+          .select({ key: workItems.key })
+          .from(workItems)
+          .where(eq(workItems.key, approvalId)),
+      ),
+    ).toEqual([]);
+    expect((await f.detail(flow.id, runId)).status).toBe("awaiting_action");
+    await expect(
+      signedIn(f.tenantId, "xiongbao", approve),
+    ).rejects.toBeInstanceOf(ApprovalRefusedError);
+    expect(f.vendor).toHaveLength(0);
+
+    await signedIn(f.tenantId, "own", approve);
+    expect(await carryOut()).toBe(true);
+    expect((await f.detail(flow.id, runId)).status).toBe("done");
+    await carryOut();
+    expect(f.vendor).toHaveLength(1);
+    // 停下之前做完的那一步没有重做。
+    expect(f.turns).toHaveLength(1);
+    expect(await arrangedWith(f.tenantId)).toEqual(["own"]);
+  }
 });
 
 test("没经复核就接着跑的，工具不执行，写明原因，本人可以从那一步重试；拒绝不用复核", async () => {

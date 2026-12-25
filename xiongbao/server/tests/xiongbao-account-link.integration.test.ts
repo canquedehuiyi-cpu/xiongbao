@@ -45,12 +45,15 @@ import {
   routines,
   sessions,
   subscriptions,
+  tasks as taskCards,
   userInstructions,
   users,
   verifications,
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createDeviceChannel } from "../src/devices/channel";
+import { createDeviceQueue } from "../src/devices/queue";
 import { createProfileStore } from "../src/people/profile";
 import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
@@ -58,6 +61,7 @@ import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
 import { suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
+import { heldSinceCut } from "../src/tasks/account-cut";
 import type { TaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
@@ -2094,6 +2098,112 @@ test.each([
   },
   SLOW_MS,
 );
+
+test("断开时还没发给电脑的操作作废，还在做的活不再自动催；断开那一刻才要排的也排不进去", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const target = { tenantId: user.id, deviceId: randomUUID() };
+  const channel = createDeviceChannel({ queue: createDeviceQueue(database) });
+  const command = (via: "own" | "xiongbao" | "unknown", key: string) =>
+    runAsTenant(user.id, () =>
+      withWorkSignIn(user.id, via, () =>
+        channel.dispatch(
+          target,
+          "exec",
+          { command: `echo ${key}` },
+          undefined,
+          key,
+        ),
+      ),
+    );
+  // 账号好好的时候，电脑不在线就排着，和以前一样。
+  for (const via of ["own", "xiongbao", "unknown"] as const)
+    expect(await command(via, via)).toMatchObject({ queued: true });
+  const [card] = await runAsTenant(user.id, () =>
+    database
+      .insert(taskCards)
+      .values({
+        title: "核对发票",
+        source: "chat",
+        status: "running",
+        tracked: true,
+        executorAgentId: avatarAgentId(user.id),
+        threadRef: `thread-${user.id}`,
+      })
+      .returning({ id: taskCards.id }),
+  );
+  if (!card) throw new Error("no card");
+  const held = () =>
+    runAsTenant(user.id, () => heldSinceCut(database, user.id, card.id));
+  expect(await held()).toBe(false);
+
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  await service.check(id);
+  await expect(command("xiongbao", "late")).rejects.toThrow(
+    "熊宝账号已停用或注销，这一步没有执行",
+  );
+  // 本人用原来的登录要的，照常排着。
+  expect(await command("own", "after")).toMatchObject({ queued: true });
+  const ran: string[] = [];
+  channel.attach(target, {
+    send(raw) {
+      const { type, id: frame, payload } = JSON.parse(raw);
+      if (type !== "action") return;
+      ran.push(payload.command);
+      queueMicrotask(() =>
+        channel.settle(target, { id: frame, ok: true, result: {} }),
+      );
+    },
+  });
+  await until(() => ran.length === 2);
+  await Bun.sleep(100);
+  expect(ran).toEqual(["echo own", "echo after"]);
+  expect(await held()).toBe(true);
+  // 账号恢复了也不自己接上。
+  aigc.accounts.set(id, { userName: "小王", disabled: false });
+  await service.check(id);
+  expect(await held()).toBe(true);
+});
+
+test("断开前的登录不会复活：账号恢复、注销后改绑新的，旧的登录都进不来，要重新登录", async () => {
+  for (const next of ["恢复", "改绑"]) {
+    const [id, other] = [newAccount(), newAccount()];
+    const user = await ready(id);
+    await user.confirm();
+    const page = browser();
+    await page.enter(ticketFor(id));
+    const phone = browser();
+    await phone.signIn(user.email);
+    for (const open of [user, page, phone])
+      expect(await open.whoAmI()).toBe(user.id);
+    if (next === "恢复") {
+      aigc.accounts.set(id, { userName: "小王", disabled: true });
+      await service.check(id);
+      aigc.accounts.set(id, { userName: "小王", disabled: false });
+      expect(await service.check(id)).toBe("active");
+    } else {
+      const back = browser();
+      aigc.accounts.set(id, {
+        userName: "已注销",
+        disabled: true,
+        deleted: true,
+        expired: true,
+      });
+      await service.check(id);
+      await back.signIn(user.email);
+      expect((await back.start()).status).toBe(200);
+      expect(await back.enter(ticketFor(other))).toBe(CONFIRM_PAGE);
+      expect((await back.confirm()).status).toBe(200);
+      expect(await holderOf(other)).toBe(user.id);
+    }
+    // 三种登录都是断开前的：绑定时那次、熊宝账号进的、邮箱在别处登的。
+    for (const old of [user, page, phone])
+      expect(await old.whoAmI()).toBeUndefined();
+    await phone.signIn(user.email);
+    expect(await phone.whoAmI()).toBe(user.id);
+  }
+});
 
 test("断开之前打开的员工网页认得出来：没断开、重新登录后打开的都不算", async () => {
   const id = newAccount();

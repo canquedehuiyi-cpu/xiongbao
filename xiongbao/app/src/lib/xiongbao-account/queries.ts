@@ -6,6 +6,8 @@ import {
 import { automationKeys } from "@/lib/automations/queries";
 import { autonomousKeys } from "@/lib/autonomous/queries";
 import { client } from "@/lib/client";
+import { heartbeatKeys } from "@/lib/heartbeat/queries";
+import { proactiveKeys } from "@/lib/proactive";
 import { responsibilityKeys } from "@/lib/responsibilities";
 import { routineKeys } from "@/lib/routines/queries";
 
@@ -78,11 +80,20 @@ export function settleAccountLinkMutationOptions(queryClient: QueryClient) {
 
 /** 熊宝账号停用或注销时替我暂停的一件任务（服务端 `paused-work.ts`）。 */
 export type PausedWork = {
-  kind: "routine" | "automation" | "goal";
+  /** 服务端以后可能多出别的种类：照样列出来，也照样能恢复。 */
+  kind:
+    | "routine"
+    | "automation"
+    | "goal"
+    | "check_in"
+    | "heartbeat"
+    | (string & {});
   id: string;
   title: string;
   instruction: string | null;
   schedule: { cron: string; timezone: string } | null;
+  /** 巡检和心跳隔多少分钟一次，别的没有。 */
+  intervalMinutes: number | null;
   /** 用熊宝账号登录安排的，还是看不出是用哪种登录安排的。 */
   reason: "xiongbao" | "unknown";
   /** 空着的是刚好撞上停用、还没来得及关掉的，它到点也不会开工。 */
@@ -122,6 +133,8 @@ export function resumePausedWorkMutationOptions(queryClient: QueryClient) {
           automationKeys.all,
           responsibilityKeys.all,
           autonomousKeys.all,
+          proactiveKeys.settings,
+          heartbeatKeys.all,
         ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
       ),
   });
