@@ -7735,6 +7735,7 @@ await startupLifecycle.run(async (startup) => {
       client: createAccountClient(config.xiongbaoAccount),
       passwordMatches: proof.passwordMatches,
       ssoRequired: ssoOnly,
+      plansFollowMembership: config.xiongbaoAccount.plans !== undefined,
     });
     app.route(
       ACCOUNT_ROUTE,
@@ -7743,7 +7744,11 @@ await startupLifecycle.run(async (startup) => {
         openSession: accountSessions.openSession,
         loginUrl: config.xiongbaoAccount.loginUrl,
         appUrl,
-        linking: createLinkArrival({ linking, appUrl }),
+        linking: createLinkArrival({
+          linking,
+          sessionOf: proof.sessionOf,
+          appUrl,
+        }),
       }),
     );
     app.route(

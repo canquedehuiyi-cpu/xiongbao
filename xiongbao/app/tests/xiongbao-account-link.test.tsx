@@ -32,6 +32,7 @@ const NONE: AccountLink = {
   native: false,
   password: true,
   pending: null,
+  ssoRequired: false,
 };
 let offered = true;
 let link = NONE;
@@ -104,7 +105,7 @@ test("输了密码才去熊宝账号那边登录；密码不对就说明，不�
 });
 
 test("回来后写明是哪个账号，点了确认才绑", async () => {
-  link = { ...NONE, pending: { userName: "小王" } };
+  link = { ...NONE, pending: { id: "an-account", userName: "小王" } };
   const view = draw();
   expect((await view.findByText(/要绑定「小王」吗/)).textContent).toContain(
     "不是你自己的账号，请取消",
@@ -117,13 +118,27 @@ test("回来后写明是哪个账号，点了确认才绑", async () => {
   await person().click(view.getByRole("button", { name: "确认绑定" }));
   await view.findByText(/已绑定「小王」/);
   expect(posted).toEqual([
-    { path: "/api/xiongbao-account/link/confirm", body: {} },
+    {
+      path: "/api/xiongbao-account/link/confirm",
+      body: { account: "an-account" },
+    },
   ]);
   expect(view.queryByRole("button")).toBeNull();
 });
 
+test("组织要求单点登录时，不给绑，也不说绑好的能用来登录", async () => {
+  link = { ...NONE, ssoRequired: true };
+  const fresh = draw();
+  await fresh.findByText(/使用单点登录，不能绑定熊宝账号/);
+  expect(fresh.queryByRole("button")).toBeNull();
+  cleanup();
+  queryClient.clear();
+  link = { ...link, account: { userName: "小王", disabled: false } };
+  await draw().findByText(/已绑定「小王」，但你的组织要求使用单点登录/);
+});
+
 test("冲突时照服务端的话说，回到没绑的样子", async () => {
-  link = { ...NONE, pending: { userName: "小王" } };
+  link = { ...NONE, pending: { id: "an-account", userName: "小王" } };
   const view = draw();
   answer = () => {
     link = NONE;
@@ -149,7 +164,9 @@ test("没接熊宝账号的部署、本来就用熊宝账号建的工作区，�
   offered = true;
   link = { ...NONE, native: true };
   const native = draw();
-  await waitFor(() => expect(native.container.textContent).toBe(""));
+  // 读到之前也不闪一下。
+  expect(native.container.textContent).toBe("");
+  await waitFor(() => expect(native.container.innerHTML).toBe(""));
 });
 
 test("没成的原因只认自己写的那几种", async () => {

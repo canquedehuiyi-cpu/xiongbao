@@ -153,7 +153,7 @@ export function createAccountService(deps: {
   async function assertAllowed({ bound }: Link): Promise<void> {
     const { ssoRequired } = deps;
     if (bound && ssoRequired && (await asPlatform(ssoRequired)))
-      throw new AccountRefusedError("disabled");
+      throw new AccountRefusedError("sso");
   }
 
   async function linkFor(account: AccountUser): Promise<Link> {

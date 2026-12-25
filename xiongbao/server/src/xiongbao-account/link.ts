@@ -28,7 +28,8 @@ import { workspaceUsed } from "./workspace-use";
  * 两边都要证明是本人，缺一不可，从不看邮箱像不像：
  * - 原来的账户：登录着，并且再输一次密码。没有密码的（第三方登录），要刚刚登录过。
  * - 熊宝账号：去 AIGC 登录一次，带回一次性票据，由服务端去换。
- * 换到以后还要本人看清账号名、点一次确认。发起、换票、确认必须是同一次登录。
+ * 换到以后还要本人看清账号名、点一次确认。发起、换票、确认必须是同一次登录；换到票据时口令也换新的，只交给
+ * 刚从 AIGC 回来的那个浏览器，所以登录熊宝账号的和点确认的一定是同一个浏览器。
  *
  * 绑定只加一条对应关系：不动原来的密码、数据和套餐。一边已经对应着别人就拒绝，不合并、不改绑。
  * 唯一的例外是用熊宝账号登录时自动建出来、还没用过的空工作区：它让出账号，本身留着不删。
@@ -46,6 +47,7 @@ export type LinkRefusal =
   | "sign_in_again"
   | "sso_required"
   | "expired"
+  | "account_changed"
   | "already_linked"
   | "account_taken"
   | "account_in_use";
@@ -64,6 +66,8 @@ export type LinkArrival =
   | "mismatch"
   | "disabled"
   | "unavailable";
+/** `token` 是记下账号后换的新口令，要交给这个浏览器。 */
+type Arrived = { result: LinkArrival; token?: string };
 
 export type LinkSession = {
   id: string;
@@ -77,6 +81,7 @@ const attemptValue = z.object({
   account: z.object({ id: z.string(), userName: z.string() }).optional(),
 });
 type Attempt = z.infer<typeof attemptValue>;
+const readAttempt = (value: string) => attemptValue.parse(JSON.parse(value));
 
 /*
  * 没走完的绑定记在 Better Auth 的 `verifications` 里，每人最多一条，新的顶掉旧的。只存口令的摘要，
@@ -96,14 +101,17 @@ export function createAccountLinking(deps: {
   passwordMatches: (headers: Headers, password: string) => Promise<boolean>;
   /** 公司要求只走单点登录时不能绑：那会多出一条绕过它的登录。 */
   ssoRequired: () => Promise<boolean>;
+  /** 套餐是不是跟着会员档位走（{@link workspaceUsed}）。 */
+  plansFollowMembership?: boolean;
   now?: () => Date;
 }) {
   const { database } = deps;
   const now = () => deps.now?.() ?? new Date();
 
-  /** 这一条绑定，还没过期的。 */
-  const live = (token: string) =>
+  /** 这个人拿着这个口令的那一次绑定，还没过期的。 */
+  const live = (userId: string, token: string) =>
     and(
+      eq(verifications.id, attemptId(userId)),
       eq(verifications.identifier, identifierOf(token)),
       gt(verifications.expiresAt, now()),
     );
@@ -152,7 +160,7 @@ export function createAccountLinking(deps: {
   }
 
   return {
-    /** 设置页要画的：绑着哪个账号、要不要输密码、有没有等确认的。 */
+    /** 设置页要画的：绑着哪个账号、现在能不能绑、要不要输密码、有没有等确认的。 */
     status: (session: LinkSession, token: string | undefined) =>
       asPlatform(async () => {
         const link = await linkOf(session.userId);
@@ -160,25 +168,21 @@ export function createAccountLinking(deps: {
           ? await database
               .select({ value: verifications.value })
               .from(verifications)
-              .where(
-                and(
-                  eq(verifications.id, attemptId(session.userId)),
-                  live(token),
-                ),
-              )
+              .where(live(session.userId, token))
               .limit(1)
           : [];
-        const held = attempt && attemptValue.parse(JSON.parse(attempt.value));
+        const held = attempt && readAttempt(attempt.value);
         return {
           account: link
             ? { userName: link.userName, disabled: link.disabled }
             : null,
           /** 这个工作区本来就是用熊宝账号登录时建的，没有别的登录方式要绑。 */
           native: isAccountEmail(session.email),
+          ssoRequired: await deps.ssoRequired(),
           password: await hasPassword(session.userId),
           pending:
             !link && held?.account && held.sessionId === session.id
-              ? { userName: held.account.userName }
+              ? held.account
               : null,
         };
       }),
@@ -219,53 +223,65 @@ export function createAccountLinking(deps: {
     /**
      * 从 AIGC 带着票据回来：换成账号，记在这次绑定上，等本人确认。不登录、不建用户。
      *
+     * 这个浏览器要登录着发起绑定的那一次，不然不去换：不能让别人的熊宝账号记到自己发起的绑定上。记下以后
+     * 答一个新口令，旧的作废。
+     *
      * 只认第一个账号。后来又来一个不同的，分不清本人要绑哪一个，整次作废。没有可信的票据（undefined）就不去换：
      * 账号已经记下的照常往下走，没有的算过期。
      */
-    arrive: (token: string, ticket: string | undefined): Promise<LinkArrival> =>
-      asPlatform(async () => {
+    arrive: (
+      session: LinkSession,
+      token: string,
+      ticket: string | undefined,
+    ): Promise<Arrived> =>
+      asPlatform(async (): Promise<Arrived> => {
         const [open] = await database
-          .select({ id: verifications.id })
+          .select({ value: verifications.value })
           .from(verifications)
-          .where(live(token))
+          .where(live(session.userId, token))
           .limit(1);
-        if (!open) return "expired";
+        if (!open || readAttempt(open.value).sessionId !== session.id)
+          return { result: "expired" };
         let account: AccountUser | undefined;
         try {
           if (ticket) account = await deps.client.exchange(ticket);
         } catch (error) {
-          if (error instanceof AccountUnreachableError) return "unavailable";
+          if (error instanceof AccountUnreachableError)
+            return { result: "unavailable" };
           if (!(error instanceof AccountRefusedError)) throw error;
-          if (error.reason === "disabled") return "disabled";
+          if (error.reason === "disabled") return { result: "disabled" };
           // 刷新了带着旧票据的那一页：账号已经记下的话照常往下走。
         }
-        if (account?.disabled) return "disabled";
+        if (account?.disabled) return { result: "disabled" };
         return database.transaction(async (transaction) => {
           const [attempt] = await transaction
             .select()
             .from(verifications)
-            .where(live(token))
+            .where(live(session.userId, token))
             .for("update");
-          if (!attempt) return "expired";
-          const value = attemptValue.parse(JSON.parse(attempt.value));
-          if (!account) return value.account ? "confirm" : "expired";
+          if (!attempt) return { result: "expired" };
+          const value = readAttempt(attempt.value);
+          if (!account)
+            return { result: value.account ? "confirm" : "expired" };
           if (value.account && value.account.id !== account.id) {
             await transaction
               .delete(verifications)
               .where(eq(verifications.id, attempt.id));
-            return "mismatch";
+            return { result: "mismatch" };
           }
           const { id, userName } = account;
+          const next = randomBytes(32).toString("hex");
           await transaction
             .update(verifications)
             .set({
+              identifier: identifierOf(next),
               value: JSON.stringify({
                 ...value,
                 account: { id, userName },
               } satisfies Attempt),
             })
             .where(eq(verifications.id, attempt.id));
-          return "confirm";
+          return { result: "confirm", token: next };
         });
       }),
 
@@ -278,11 +294,13 @@ export function createAccountLinking(deps: {
     },
 
     /**
-     * 本人确认，绑上。整件事在一笔事务里，这次绑定用掉就没了；重复点、几个标签页一起点，答的都是同一个结果。
+     * 本人确认，绑上。`shown` 是他在页面上看到的那个账号：几个标签页可能停在不同的账号上，对不上就不绑，这次
+     * 绑定也留着让他重看。整件事在一笔事务里；重复点、几个标签页一起点，答的都是同一个结果。
      */
     async confirm(
       session: LinkSession,
       token: string | undefined,
+      shown: string,
     ): Promise<{ userName: string }> {
       const { userId } = session;
       if (await asPlatform(deps.ssoRequired))
@@ -291,23 +309,29 @@ export function createAccountLinking(deps: {
         commitWithAudit(database, async (audit, transaction) => {
           const [attempt] = token
             ? await transaction
-                .delete(verifications)
-                .where(
-                  and(eq(verifications.id, attemptId(userId)), live(token)),
-                )
-                .returning({ value: verifications.value })
+                .select({ value: verifications.value })
+                .from(verifications)
+                .where(live(userId, token))
+                .for("update")
             : [];
-          const { sessionId, account } = attempt
-            ? attemptValue.parse(JSON.parse(attempt.value))
-            : {};
-          if (!account || sessionId !== session.id) {
+          if (!attempt) {
             const [done] = await transaction
-              .select({ userName: xiongbaoAccountLinks.userName })
+              .select()
               .from(xiongbaoAccountLinks)
               .where(eq(xiongbaoAccountLinks.userId, userId));
-            return done ?? ("expired" as const);
+            if (!done) return "expired" as const;
+            return done.accountId === shown
+              ? { userName: done.userName }
+              : ("already_linked" as const);
           }
-          return claim(audit, transaction, userId, account);
+          const { sessionId, account } = readAttempt(attempt.value);
+          const mine = sessionId === session.id;
+          if (mine && account?.id !== shown) return "account_changed" as const;
+          await transaction
+            .delete(verifications)
+            .where(eq(verifications.id, attemptId(userId)));
+          if (!mine || !account) return "expired" as const;
+          return claim(audit, transaction, userId, account, deps);
         }),
       );
       if (typeof outcome === "string") throw new LinkRefusedError(outcome);
@@ -331,6 +355,7 @@ async function claim(
   transaction: Transaction,
   userId: string,
   account: { id: string; userName: string },
+  options: { plansFollowMembership?: boolean },
 ): Promise<{ userName: string } | LinkRefusal> {
   const { userName } = account;
   for (let round = 0; round < 5; round += 1) {
@@ -349,7 +374,7 @@ async function claim(
       return mine.accountId === account.id ? { userName } : "already_linked";
     const [holder] = held;
     if (holder) {
-      const refused = await release(transaction, holder.userId);
+      const refused = await release(transaction, holder.userId, options);
       if (refused) return refused;
     }
     const [linked] = await transaction
@@ -378,10 +403,14 @@ async function claim(
 /**
  * 让一个自动建出来、还没用过的工作区把账号让出来。它的用户和内容都留着，只是登录不了；这个账号以后没了
  * 对应，会再回到它。别人的、用过的、管理员停用的都不动，答拒绝的原因。
+ *
+ * 先锁住那个用户：正在写的内容多半有外键指着他，等它写完再看用没用过。没有外键的表等不到，同一刻在另一个
+ * 浏览器里写的可能漏看；内容不会丢，审计里的 `releasedEmptyWorkspace` 记着在哪个工作区。
  */
 async function release(
   transaction: Transaction,
   userId: string,
+  options: { plansFollowMembership?: boolean },
 ): Promise<LinkRefusal | undefined> {
   const [holder] = await transaction
     .select({ email: users.email, revokedBy: revokedAccess.revokedBy })
@@ -390,12 +419,13 @@ async function release(
       revokedAccess,
       eq(revokedAccess.email, sql`lower(${users.email})`),
     )
-    .where(eq(users.id, userId));
+    .where(eq(users.id, userId))
+    .for("update", { of: users });
   if (!holder || !isAccountEmail(holder.email)) return "account_taken";
   if (holder.revokedBy && holder.revokedBy !== ACCOUNT_REVOKER)
     return "account_taken";
   await actAs(transaction, userId);
-  const used = await workspaceUsed(transaction, userId);
+  const used = await workspaceUsed(transaction, userId, options);
   await actAs(transaction, "platform");
   if (used) return "account_in_use";
   await transaction
@@ -405,7 +435,12 @@ async function release(
   if (holder.revokedBy)
     await transaction
       .delete(revokedAccess)
-      .where(eq(revokedAccess.email, holder.email.toLowerCase()));
+      .where(
+        and(
+          eq(revokedAccess.email, holder.email.toLowerCase()),
+          eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
+        ),
+      );
   await transaction.delete(sessions).where(eq(sessions.userId, userId));
   return undefined;
 }

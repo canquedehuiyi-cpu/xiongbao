@@ -24,11 +24,13 @@ import {
   verifications,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createProfileStore } from "../src/people/profile";
 import { createPeopleStore } from "../src/people/store";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
 import { suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { createUserPreferencesStore } from "../src/user-preferences";
 import { createAccountClient } from "../src/xiongbao-account/client";
 import { createAccountLinking } from "../src/xiongbao-account/link";
 import {
@@ -63,6 +65,7 @@ const aigc = {
   exchanges: 0,
   accounts: new Map<string, { userName: string; disabled: boolean }>(),
   tickets: new Map<string, string>(),
+  members: new Set<string>(),
 };
 function newAccount(userName = "熊宝用户12345678") {
   const id = randomUUID();
@@ -90,12 +93,15 @@ async function aigcFetch(url: string, init: RequestInit): Promise<Response> {
   if (account.disabled && path !== "user")
     return Response.json({ message: "停用" }, { status: 403 });
   if (path === "entitlement")
-    return Response.json({ data: { plan: "free", expiresAt: null } });
+    return Response.json({
+      data: { plan: aigc.members.has(id) ? "vip" : "free", expiresAt: null },
+    });
   return Response.json({ data: { id, ...account } });
 }
 
 let clock = 0;
 let ssoRequired = false;
+let plansFollowMembership = false;
 const now = () => new Date(Date.now() + clock);
 
 const config = {
@@ -142,6 +148,9 @@ const linking = createAccountLinking({
   client,
   passwordMatches: proof.passwordMatches,
   ssoRequired: async () => ssoRequired,
+  get plansFollowMembership() {
+    return plansFollowMembership;
+  },
   now,
 });
 const app = new Hono()
@@ -152,7 +161,11 @@ const app = new Hono()
       openSession: accountSessions.openSession,
       loginUrl: "https://aigc.example/?open=employee",
       appUrl: APP,
-      linking: createLinkArrival({ linking, appUrl: APP }),
+      linking: createLinkArrival({
+        linking,
+        sessionOf: proof.sessionOf,
+        appUrl: APP,
+      }),
     }),
   )
   .route(
@@ -180,9 +193,13 @@ const store = createPhoneTaskStore({
 const stateOf = (response: Response) =>
   new URL(response.headers.get("location") ?? "").searchParams.get("state");
 
+const preferences = createUserPreferencesStore(database);
+
 /** 一个浏览器：自己的 cookie，自己的登录。 */
 function browser() {
   const jar = new Map<string, string>();
+  /** 页面上写着要绑的那个账号。 */
+  let shown = "none";
   const keep = (response: Response) => {
     for (const each of response.headers.getSetCookie()) {
       const [pair = "", ...rest] = each.split(";");
@@ -224,10 +241,14 @@ function browser() {
     const text = await response.text();
     return { status: response.status, ...(text ? JSON.parse(text) : {}) };
   };
-  const arrive = async (ticket: string, query = "") =>
-    (await call(`/enter?aigc_ticket=${ticket}&redirect=/${query}`)).headers.get(
-      "location",
+  const arrive = async (ticket: string, query = "") => {
+    const account = aigc.tickets.get(ticket) ?? shown;
+    const response = await call(
+      `/enter?aigc_ticket=${ticket}&redirect=/${query}`,
     );
+    if (!aigc.tickets.has(ticket)) shown = account;
+    return response.headers.get("location");
+  };
   return {
     jar,
     json,
@@ -253,7 +274,7 @@ function browser() {
     arrive,
     start: (password: string | null = PASSWORD) =>
       json("/link/start", password === null ? {} : { password }),
-    confirm: () => json("/link/confirm", {}),
+    confirm: (account = shown) => json("/link/confirm", { account }),
     status: async () => (await json("/link")).link,
   };
 }
@@ -322,6 +343,7 @@ beforeAll(async () => {
 beforeEach(() => {
   clock = 0;
   ssoRequired = false;
+  plansFollowMembership = false;
   aigc.down = false;
   cancelled.length = 0;
 });
@@ -381,6 +403,7 @@ test("绑好后用熊宝账号进的就是原来的工作区，原来的数据�
     native: false,
     password: true,
     pending: null,
+    ssoRequired: false,
   });
 
   const started = await user.start();
@@ -394,7 +417,7 @@ test("绑好后用熊宝账号进的就是原来的工作区，原来的数据�
   );
   expect(await user.enter(ticketFor(id))).toBe(CONFIRM_PAGE);
   // 带票据回来只是记下账号：没有绑上，没有换人登录，也没有建新用户。
-  expect((await user.status()).pending).toEqual({ userName: "小王" });
+  expect((await user.status()).pending).toEqual({ id, userName: "小王" });
   expect(await user.whoAmI()).toBe(user.id);
   expect(await holderOf(id)).toBeUndefined();
   expect(await autoUserOf(id)).toBeUndefined();
@@ -478,7 +501,10 @@ test("没有密码的人要刚刚登录过", async () => {
 test("没去 AIGC 证明熊宝账号的，确认不了", async () => {
   const user = await oldUser();
   await user.start();
-  expect(await user.confirm()).toMatchObject({ status: 409, code: "expired" });
+  expect(await user.confirm()).toMatchObject({
+    status: 409,
+    code: "account_changed",
+  });
   // 编的、用过的票据一样不算。
   await user.start();
   expect(await user.enter("f".repeat(64))).toBe(backWith("expired"));
@@ -504,6 +530,10 @@ test("发起、换票、确认必须是同一次登录，别人拿到口令也�
   await second.signIn(user.email);
   second.jar.set("xiongbao_account_link", token);
   expect((await second.status()).pending).toBeNull();
+  const ticket = ticketFor(id);
+  expect(await second.enter(ticket)).toBe(backWith("expired"));
+  expect(aigc.tickets.has(ticket)).toBe(true);
+  second.jar.set("xiongbao_account_link", token);
   expect((await second.confirm()).code).toBe("expired");
   expect((await user.confirm()).code).toBe("expired");
 
@@ -513,6 +543,112 @@ test("发起、换票、确认必须是同一次登录，别人拿到口令也�
   await left.signIn(left.email);
   expect((await left.confirm()).code).toBe("expired");
   expect(await holderOf(id)).toBeUndefined();
+});
+
+test("把自己的绑定口令放进别人的浏览器，得不到别人的熊宝账号", async () => {
+  const id = newAccount("受害者");
+  const attacker = await oldUser();
+  await attacker.start();
+  const token = attacker.jar.get("xiongbao_account_link") ?? "";
+  const untouched = async (ticket: string) => {
+    expect(aigc.tickets.has(ticket)).toBe(true);
+    expect((await attacker.status()).pending).toBeNull();
+    expect((await attacker.confirm(id)).status).toBe(409);
+    expect(await holderOf(id)).toBeUndefined();
+  };
+
+  // 没登录的，点开绑定那一步：回登录页，不去 AIGC。
+  const visitor = browser();
+  visitor.jar.set("xiongbao_account_link", token);
+  expect((await visitor.call("/start?link=1")).headers.get("location")).toBe(
+    `${APP}/sign?account=link`,
+  );
+  // 登录着别的账户的：走完一趟也不换票。从 AIGC 直接点进来的一样。
+  for (const direct of [false, true]) {
+    const victim = await oldUser();
+    victim.jar.set("xiongbao_account_link", token);
+    const ticket = ticketFor(id);
+    const state = direct
+      ? new URL((await victim.arrive(ticket)) ?? "").searchParams.get("state")
+      : stateOf(await victim.call("/start?link=1"));
+    expect(await victim.arrive(ticket, `&state=${state}`)).toBe(
+      backWith("expired"),
+    );
+    expect(await victim.whoAmI()).toBe(victim.id);
+    await untouched(ticket);
+  }
+
+  // 连登录也一起放进去：账号记下了，但新口令只在登录过熊宝账号的那个浏览器里，别处确认不了。
+  const planted = browser();
+  for (const [name, value] of attacker.jar) planted.jar.set(name, value);
+  expect(await planted.enter(ticketFor(id))).toBe(CONFIRM_PAGE);
+  expect((await attacker.status()).pending).toBeNull();
+  expect((await attacker.confirm(id)).code).toBe("expired");
+  expect(await holderOf(id)).toBeUndefined();
+});
+
+test("两个标签页停在不同的账号上：点哪个页面，就只认那个页面写着的账号", async () => {
+  const [first, second] = [newAccount("甲"), newAccount("乙")];
+  const user = await ready(first);
+  await user.start();
+  // 另一个标签页刚重新开始，还没回来。
+  expect((await user.confirm(first)).code).toBe("account_changed");
+  expect(await user.enter(ticketFor(second))).toBe(CONFIRM_PAGE);
+  expect((await user.confirm(first)).code).toBe("account_changed");
+  expect(await user.json("/link/confirm", {})).toMatchObject({
+    code: "account_changed",
+  });
+  expect(await holderOf(first)).toBeUndefined();
+  expect(await holderOf(second)).toBeUndefined();
+  // 没有作废，看清以后还能确认。
+  expect((await user.status()).pending).toEqual({ id: second, userName: "乙" });
+  expect((await user.confirm(second)).status).toBe(200);
+  expect(await holderOf(second)).toBe(user.id);
+  expect((await user.confirm(first)).code).toBe("already_linked");
+});
+
+test("去绑定的那一趟回来，绑不成也不会登录成别的用户", async () => {
+  const id = newAccount();
+  const user = await ready(newAccount("选错的"));
+  // 一个标签页重新开始、去了 AIGC，另一个标签页点了取消。
+  await user.start();
+  const state = stateOf(await user.call("/start?link=1"));
+  await user.call("/link/cancel", {});
+  expect(await user.arrive(ticketFor(id), `&state=${state}`)).toBe(
+    backWith("expired"),
+  );
+  expect(await user.whoAmI()).toBe(user.id);
+  // 没有发起过的，也不当成登录。
+  expect((await user.call("/start?link=1")).headers.get("location")).toBe(
+    backWith("expired"),
+  );
+
+  // 去了 AIGC，原来的账户在别处退出了。
+  await user.start();
+  const other = stateOf(await user.call("/start?link=1"));
+  await user.signOut();
+  expect(await user.arrive(ticketFor(id), `&state=${other}`)).toBe(
+    `${APP}/sign?account=link`,
+  );
+  expect(await user.whoAmI()).toBeUndefined();
+  expect(await autoUserOf(id)).toBeUndefined();
+});
+
+test("绑到一半不要了、也退出了登录，再从 AIGC 点进来就是平常登录", async () => {
+  const id = newAccount();
+  const user = await oldUser();
+  await user.start();
+  await user.call("/start?link=1");
+  await user.signOut();
+  const login = new URL((await user.arrive(ticketFor(id))) ?? "");
+  expect(
+    await user.arrive(
+      ticketFor(id),
+      `&state=${login.searchParams.get("state")}`,
+    ),
+  ).toBe(`${APP}/`);
+  expect(await user.whoAmI()).toBe((await holderOf(id)) ?? "");
+  expect(await user.whoAmI()).not.toBe(user.id);
 });
 
 test("超时才回来或才确认的，不绑也不悄悄登录成新用户", async () => {
@@ -573,7 +709,7 @@ test("绑定途中打开别人带票据的链接，绑不上他的账号，也�
     [bait, "&state="],
   ] as const) {
     expect(await user.arrive(each, with_)).toBe(CONFIRM_PAGE);
-    expect((await user.status()).pending).toEqual({ userName: "我的" });
+    expect((await user.status()).pending).toMatchObject({ id: mine });
   }
   expect((await user.confirm()).account).toEqual({ userName: "我的" });
   expect(await holderOf(mine)).toBe(user.id);
@@ -714,6 +850,15 @@ test(
             .set({ planId: "pro" })
             .where(eq(subscriptions.tenantId, userId)),
         ),
+      // 改过个人设置。
+      (userId) =>
+        runAsTenant(userId, () =>
+          preferences.patch(userId, { proactive: "off" }),
+        ),
+      (userId) =>
+        runAsTenant(userId, () =>
+          preferences.patch(userId, { workHours: { start: "10:00" } }),
+        ),
       // 给这个人另外设了登录方式。
       (userId) =>
         asPlatform(() =>
@@ -743,6 +888,57 @@ test(
   },
   SLOW_MS,
 );
+
+test("程序自己记的不算用过：时区、名字、引导，跟着会员换的套餐", async () => {
+  plansFollowMembership = true;
+  const id = newAccount();
+  aigc.members.add(id);
+  const other = browser();
+  await other.enter(ticketFor(id));
+  const otherId = (await other.whoAmI()) ?? "";
+  await asPlatform(async () => {
+    await preferences.patch(otherId, { browserTimeZone: "Asia/Shanghai" });
+    await preferences.claimStarterTour(otherId, "a-channel");
+    await createProfileStore(database).save(otherId, "小王");
+  });
+  const [plan] = await runAsTenant(otherId, async () =>
+    database
+      .select({ id: subscriptions.planId })
+      .from(subscriptions)
+      .where(eq(subscriptions.tenantId, otherId)),
+  );
+  expect(plan?.id).toBe("pro");
+  const user = await ready(id);
+  expect((await user.confirm()).status).toBe(200);
+  expect(await holderOf(id)).toBe(user.id);
+});
+
+test("那边正在写的内容，等它写完再看，不会丢在进不去的工作区里", async () => {
+  const id = newAccount();
+  const other = browser();
+  await other.enter(ticketFor(id));
+  const otherId = (await other.whoAmI()) ?? "";
+  const user = await ready(id);
+  const written = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const writing = asPlatform(() =>
+    database.transaction(async (transaction) => {
+      await transaction
+        .insert(userInstructions)
+        .values({ userId: otherId, instructions: "叫我老王" });
+      written.resolve();
+      await finish.promise;
+    }),
+  );
+  await written.promise;
+  const confirming = user.confirm();
+  await Bun.sleep(150);
+  finish.resolve();
+  await writing;
+  expect((await confirming).code).toBe("account_in_use");
+  expect(await holderOf(id)).toBe(otherId);
+  expect(await other.whoAmI()).toBe(otherId);
+});
 
 test("管理员停用的新工作区不会借绑定绕过去", async () => {
   const id = newAccount();
@@ -877,12 +1073,12 @@ test("公司要求单点登录时不能绑，先前绑的那条路也关上", as
   expect((await waiting.confirm()).code).toBe("sso_required");
   expect((await waiting.start()).code).toBe("sso_required");
   const visitor = browser();
-  expect(await visitor.enter(ticketFor(bound))).toBe(
-    `${APP}/sign?account=disabled`,
-  );
+  expect(await visitor.enter(ticketFor(bound))).toBe(`${APP}/sign?account=sso`);
+  expect(await user.whoAmI()).toBe(user.id);
+  expect((await user.status()).ssoRequired).toBe(true);
   expect(await visitor.whoAmI()).toBeUndefined();
   // 手机那条路也一样。
-  await expect(service.resolve(bound)).rejects.toThrow("disabled");
+  await expect(service.resolve(bound)).rejects.toThrow("sso");
 });
 
 test(

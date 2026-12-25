@@ -5,7 +5,6 @@ import type { AppVariables } from "../auth/guards";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountLinking,
-  type LinkArrival,
   type LinkRefusal,
   LinkRefusedError,
   type LinkSession,
@@ -16,10 +15,10 @@ import { ACCOUNT_ROUTE } from "./routes";
  * 「绑定熊宝账号」的网页入口，挂在 {@link ACCOUNT_ROUTE} 的 `/link` 下，都要先登录原来的账户。
  *
  * `POST /link/start` 验过密码后发一个 cookie，浏览器接着走平常的 `/start?link=1` 去 AIGC 登录。从 AIGC 回到
- * `/enter` 时带着这个 cookie，就只记下账号、回设置页等确认（{@link arrival}），不会拿这个账号登录。
+ * `/enter` 时只记下账号、回设置页等确认（{@link createLinkArrival}），不会拿这个账号登录。
  */
 const LINK_COOKIE = "xiongbao_account_link";
-/** 比一次绑定的时限长：超时才回来的人看到「已过期」，而不是悄悄登录进一个新工作区。 */
+/** 比一次绑定的时限长：超时才回来的人还认得出是在绑定，看到的是「已过期」。 */
 const COOKIE_SECONDS = 60 * 60;
 const TOKEN = /^[0-9a-f]{64}$/;
 
@@ -38,6 +37,10 @@ const REFUSALS: Record<
     error: "你的组织要求使用单点登录，不能绑定熊宝账号。",
   },
   expired: { status: 409, error: "这次绑定已经过期，请重新开始。" },
+  account_changed: {
+    status: 409,
+    error: "要绑定的熊宝账号和刚才显示的不一样了，没有绑定。请看清楚再确认。",
+  },
   already_linked: { status: 409, error: "这个账户已经绑定了熊宝账号。" },
   account_taken: {
     status: 409,
@@ -66,6 +69,15 @@ const cookieOptions = (appUrl: string) =>
     secure: appUrl.startsWith("https:"),
   }) as const;
 
+const forget = (context: Context) =>
+  deleteCookie(context, LINK_COOKIE, { path: ACCOUNT_ROUTE });
+
+const keep = (context: Context, token: string, appUrl: string) =>
+  setCookie(context, LINK_COOKIE, token, {
+    ...cookieOptions(appUrl),
+    maxAge: COOKIE_SECONDS,
+  });
+
 const tokenOf = (context: Context) => {
   const token = getCookie(context, LINK_COOKIE);
   return token !== undefined && TOKEN.test(token) ? token : undefined;
@@ -76,8 +88,6 @@ export function createLinkRoutes(deps: LinkRoutesDeps) {
   const routes = new Hono<{
     Variables: AppVariables & { login: LinkSession };
   }>();
-  const forget = (context: Context) =>
-    deleteCookie(context, LINK_COOKIE, { path: ACCOUNT_ROUTE });
 
   routes.use("*", deps.requireUser);
   routes.use("*", async (context, next) => {
@@ -109,17 +119,21 @@ export function createLinkRoutes(deps: LinkRoutesDeps) {
       context.req.raw.headers,
       body.data.password,
     );
-    setCookie(context, LINK_COOKIE, token, {
-      ...cookieOptions(deps.appUrl),
-      maxAge: COOKIE_SECONDS,
-    });
+    keep(context, token, deps.appUrl);
     return context.json({ next: `${ACCOUNT_ROUTE}/start?link=1` });
   });
   routes.post("/confirm", async (context) => {
+    const body = z
+      .object({ account: z.string().max(100) })
+      .safeParse(await context.req.json().catch(() => ({})));
+    if (!body.success) throw new LinkRefusedError("account_changed");
+    const account = await linking.confirm(
+      context.var.login,
+      tokenOf(context),
+      body.data.account,
+    );
     forget(context);
-    return context.json({
-      account: await linking.confirm(context.var.login, tokenOf(context)),
-    });
+    return context.json({ account });
   });
   routes.post("/cancel", async (context) => {
     forget(context);
@@ -129,32 +143,45 @@ export function createLinkRoutes(deps: LinkRoutesDeps) {
   return routes;
 }
 
-/** `/start` 和 `/enter` 用的那一半：认出是在绑定，还是平常登录。 */
-export function createLinkArrival(deps: {
-  linking: Pick<AccountLinking, "arrive">;
-  appUrl: string;
-}) {
-  const back = (context: Context, result: LinkArrival) => {
-    if (result !== "confirm")
-      deleteCookie(context, LINK_COOKIE, { path: ACCOUNT_ROUTE });
-    const page = new URL("/settings", deps.appUrl);
-    if (result !== "confirm") page.searchParams.set("link", result);
-    page.hash = "xiongbao-account";
-    return context.redirect(page.toString(), 302);
-  };
+/** `/start` 和 `/enter` 用的那一半。 */
+export function createLinkArrival(
+  deps: Pick<LinkRoutesDeps, "sessionOf" | "appUrl"> & {
+    linking: Pick<AccountLinking, "arrive">;
+  },
+) {
+  const sessionOf = (context: Context) =>
+    deps.sessionOf(context.req.raw.headers);
+  const go = (context: Context, address: string) =>
+    context.redirect(new URL(address, deps.appUrl).toString(), 302);
   return {
     /** 平常的登录：放下没走完的绑定，免得把这次登录当成绑定。 */
-    forget: (context: Context) =>
-      deleteCookie(context, LINK_COOKIE, { path: ACCOUNT_ROUTE }),
+    forget,
+    held: (context: Context) => getCookie(context, LINK_COOKIE) !== undefined,
+    /** 正在绑定：发起过，也还登录着。退出了登录的那次再也确认不了，不算。 */
+    open: async (context: Context) =>
+      tokenOf(context) !== undefined &&
+      (await sessionOf(context)) !== undefined,
     /**
-     * 在绑定就记下账号、答去设置页；不在就答 undefined，照常登录。`state` 对不上的票据不给进来（undefined）：
-     * 那可能是别人发来的链接。
+     * 为绑定走的一趟回来了：记下账号，答去设置页。`state` 对不上的票据不给进来（undefined）：那可能是别人发来的
+     * 链接。
      */
-    async arrive(context: Context, ticket: string | undefined) {
-      if (getCookie(context, LINK_COOKIE) === undefined) return undefined;
+    async arrive(
+      context: Context,
+      ticket: string | undefined,
+    ): Promise<Response> {
+      const session = await sessionOf(context);
+      if (!session) {
+        forget(context);
+        return go(context, "/sign?account=link");
+      }
       const token = tokenOf(context);
-      if (!token) return back(context, "expired");
-      return back(context, await deps.linking.arrive(token, ticket));
+      const { result, token: next } = token
+        ? await deps.linking.arrive(session, token, ticket)
+        : { result: "expired" as const };
+      if (next) keep(context, next, deps.appUrl);
+      else if (result !== "confirm") forget(context);
+      const problem = result === "confirm" ? "" : `?link=${result}`;
+      return go(context, `/settings${problem}#xiongbao-account`);
     },
   };
 }

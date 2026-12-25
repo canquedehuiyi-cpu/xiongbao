@@ -12,8 +12,10 @@ export type AccountLink = {
   native: boolean;
   /** 开始绑定前要不要再输一次密码。 */
   password: boolean;
+  /** 组织要求只用单点登录：不能绑，绑好的也暂时不能用来登录。 */
+  ssoRequired: boolean;
   /** 已经从熊宝账号那边回来、等我确认的。 */
-  pending: { userName: string } | null;
+  pending: { id: string; userName: string } | null;
 };
 
 const linkKey = ["xiongbao-account", "link"] as const;
@@ -47,13 +49,13 @@ export function startAccountLinkMutationOptions() {
   });
 }
 
-/** 确认绑上，或放下这一次。不管成不成都重读，页面画的是服务端说的。 */
+/** 确认绑上页面上写着的那个账号，或放下这一次。不管成不成都重读，页面画的是服务端说的。 */
 export function settleAccountLinkMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (answer: "confirm" | "cancel") => {
-      await client(`${PATH}/${answer}`, {
+    mutationFn: async (confirmed: string | null) => {
+      await client(`${PATH}/${confirmed ? "confirm" : "cancel"}`, {
         method: "POST",
-        body: {},
+        body: confirmed ? { account: confirmed } : {},
         fallback: "没有办成，请再试一次。",
       });
     },

@@ -48,6 +48,9 @@ export function linkProblem(value: unknown): LinkProblem | undefined {
 function describe(link: AccountLink): string {
   if (link.account?.disabled)
     return `已绑定「${link.account.userName}」，但这个熊宝账号停用了。请用原来的方式登录。`;
+  if (link.account && link.ssoRequired)
+    return `已绑定「${link.account.userName}」，但你的组织要求使用单点登录，现在不能用它登录。`;
+  if (link.ssoRequired) return "你的组织要求使用单点登录，不能绑定熊宝账号。";
   if (link.account)
     return `已绑定「${link.account.userName}」。用它登录，进的就是这个账户。`;
   if (link.pending)
@@ -72,6 +75,8 @@ export function XiongbaoAccountSection({
   const [open, setOpen] = useState(false);
   const link = query.data;
   if (!offered || link?.native) return null;
+  // 还不知道要不要画：只留个位置，地址里带着 `#xiongbao-account` 的找得到。
+  if (!link && !query.isError) return <div id="xiongbao-account" />;
   const notice =
     settle.error?.message ??
     query.error?.message ??
@@ -86,7 +91,7 @@ export function XiongbaoAccountSection({
           <ItemContent>
             <ItemTitle>绑定熊宝账号</ItemTitle>
             <ItemDescription className="line-clamp-none">
-              {link ? describe(link) : query.isError ? "" : "正在读取…"}
+              {link ? describe(link) : null}
             </ItemDescription>
             {notice ? (
               <p className="text-destructive text-sm" role="alert">
@@ -94,13 +99,13 @@ export function XiongbaoAccountSection({
               </p>
             ) : null}
           </ItemContent>
-          {link && !link.account ? (
+          {link && !link.account && !link.ssoRequired ? (
             <ItemActions>
               {link.pending ? (
                 <>
                   <Button
                     disabled={settle.isPending}
-                    onClick={() => settle.mutate("cancel")}
+                    onClick={() => settle.mutate(null)}
                     size="sm"
                     variant="outline"
                   >
@@ -108,7 +113,9 @@ export function XiongbaoAccountSection({
                   </Button>
                   <Button
                     disabled={settle.isPending}
-                    onClick={() => settle.mutate("confirm")}
+                    onClick={() =>
+                      link.pending && settle.mutate(link.pending.id)
+                    }
                     size="sm"
                   >
                     {settle.isPending ? "请稍候…" : "确认绑定"}
