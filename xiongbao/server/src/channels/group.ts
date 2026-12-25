@@ -2972,6 +2972,32 @@ export function createGroupConversations(deps: {
         throw error;
       }
     },
+    /**
+     * The approval a group turn waited on is closed without carrying the turn on (its person's access
+     * was revoked): the row ends as not done, with `reason`, which every member reads. A reply that was
+     * held for its owner's permission is not shown.
+     */
+    async endWaiting(approvalId: string, reason: string): Promise<void> {
+      const row = await deps.store.waitingFor(approvalId);
+      if (!row?.agentId) return;
+      const { details } = row;
+      await deps.store.finish(row.id, reason, "failed", {
+        ...withMarks(marksOf(details)),
+        ...(details.privateShare
+          ? {}
+          : {
+              ...withPlan(readPlan({ items: details.plan }) ?? null),
+              ...withReasoning(readStoredReasoning(details.reasoning)),
+            }),
+      });
+      await closeCard(
+        { ownerUserId: row.ownerUserId, channelId: row.channelId },
+        row.agentId,
+        runIdFor(row.id),
+        true,
+      );
+      await announceTranscript(row.channelId).catch(() => undefined);
+    },
     announceHandoff,
     /**
      * An external employee's own answer, from a turn its group did not wait for

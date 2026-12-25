@@ -363,6 +363,8 @@ export function createApprovalService(
       approvalId: string,
       decision: ApprovalDecision,
     ) => Promise<void>;
+    /** Whether this person's access was taken away (`tenant/access.ts`): then they decide nothing. */
+    accessRevokedOf?: (userId: string) => Promise<boolean>;
   } = {},
 ) {
   const fresh = options.freshProducer
@@ -911,6 +913,12 @@ export function createApprovalService(
       if (!(APPROVAL_DECISIONS as readonly string[]).includes(decision))
         throw new ApprovalRefusedError(
           "Choose allow once, allow for this conversation, always allow, deny, or done.",
+        );
+      // A page cannot be opened after a ban, but a chat app still brings the answer here (spec J5).
+      // The request stays as it was, for them to decide when they are let back in.
+      if (await options.accessRevokedOf?.(ownerUserId))
+        throw new ApprovalRefusedError(
+          "这个账号的访问权限已被收回，不能处理审批。",
         );
       /*
        * AN EXTERNAL EMPLOYEE'S PERMISSION IS ITS HIRER'S TO GIVE (spec §1, §6): in a group, the

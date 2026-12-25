@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { type AnyColumn, eq, type SQL, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { revokedAccess, users } from "../db/schema";
 import { runAsTenant } from "./context";
@@ -38,3 +38,16 @@ export async function isAccessRevoked(
   );
   return rows.length > 0;
 }
+
+/**
+ * The same question inside a query over many people's rows: true for a row whose person, named by
+ * this column, still has access. For the platform's own sweeps, and for a person's own frame, which
+ * sees their own `users` row; in anybody else's, row-level security hides that row and nobody is found
+ * banned.
+ */
+export const accessNotRevoked = (userId: AnyColumn): SQL =>
+  sql`not exists (
+    select 1 from ${users}
+    inner join ${revokedAccess} on ${revokedAccess.email} = lower(${users.email})
+    where ${users.id} = ${userId}
+  )`;

@@ -1735,6 +1735,54 @@ describe("group conversations in PostgreSQL", () => {
     );
     expect(left).toEqual({ n: 0 });
   });
+  test("a held reply closed without being carried on is shown to nobody", async () => {
+    const owner = await person();
+    const teammate = await person();
+    const ada = await as(owner, () => bot(owner, "Ada"));
+    const grace = await as(owner, () => bot(owner, "Grace"));
+    let decision: "pending" | "approved" = "pending";
+    const { conversations } = service({
+      replies: { [ada]: () => "From your notes: the launch slipped." },
+      privateShare: createPrivateShareCheck({
+        approvals: {
+          open: async () =>
+            ({ id: `${prefix}-share-closed`, status: decision }) as never,
+          list: async () => [],
+          rules: async () => [],
+        },
+      }),
+    });
+    const channel = await as(owner, () =>
+      conversations.create(owner.id, { agentIds: [ada, grace] }),
+    );
+    await as(owner, async () => {
+      await conversations.addMember(owner.id, channel.id, {
+        email: await emailOf(teammate),
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-share-closed-ask`,
+        text: "status for everyone?",
+        agentId: ada,
+      });
+      await drain(conversations);
+    });
+    const last = async () =>
+      (
+        await as(teammate, () => conversations.list(teammate.id, channel.id))
+      ).messages.at(-1);
+    expect((await last())?.status).toBe("waiting");
+
+    // Allowed, and then not carried on: the words stay the owner's.
+    decision = "approved";
+    await as(owner, () =>
+      conversations.endWaiting(`${prefix}-share-closed`, "停了"),
+    );
+
+    expect(await last()).toMatchObject({ status: "failed", text: "停了" });
+    expect(await rawTranscript(teammate, channel.id)).not.toContain(
+      "launch slipped",
+    );
+  });
   test("the files of a held or refused reply are not shown; an allowed one brings them with it", async () => {
     const owner = await person();
     const teammate = await person();
@@ -4012,6 +4060,32 @@ describe("a group turn carried on after an approval, with nothing said", () => {
       }));
       expect((await graceCard())?.status).toBe("failed");
     });
+  });
+
+  test("closed without being carried on: the row ends with the reason, and only its own person's", async () => {
+    const owner = await person();
+    const stranger = await person();
+    const { grace, channel, conversations, approvalId, said, announced } =
+      await as(owner, () => waitingGroup(owner, "not-carried-on"));
+    const last = async () =>
+      (
+        await as(owner, () => conversations.list(owner.id, channel.id))
+      ).messages.at(-1);
+
+    await as(stranger, () => conversations.endWaiting(approvalId, "停了"));
+    expect((await last())?.status).toBe("waiting");
+
+    await as(owner, () => conversations.endWaiting(approvalId, "停了"));
+    expect(await last()).toMatchObject({
+      agentId: grace,
+      status: "failed",
+      text: "停了",
+    });
+    expect(said).toEqual([]);
+    expect(announced).toHaveLength(1);
+    // Asked again, as a retry would: nothing waits any more.
+    await as(owner, () => conversations.endWaiting(approvalId, "又一次"));
+    expect((await last())?.text).toBe("停了");
   });
 
   test("started and failed: the row fails and the group is told to read it again", async () => {
