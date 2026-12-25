@@ -126,6 +126,8 @@ export const sessions = pgTable("sessions", {
   userAgent: text("user_agent"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
+  /** 哪种登录开的（0015，`xiongbao-account/sign-in.ts`）。 */
+  signedInWith: text("signed_in_with"),
 });
 
 export const accounts = pgTable(

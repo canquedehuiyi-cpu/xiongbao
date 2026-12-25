@@ -231,6 +231,8 @@ export const groupTaskRuns = pgTable(
     parentStepId: text("parent_step_id"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的按时间认。 */
+    signedInWith: text("signed_in_with"),
   },
   (table) => [
     index("group_task_runs_tenant_status_idx").on(table.tenantId, table.status),

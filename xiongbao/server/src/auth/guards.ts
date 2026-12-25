@@ -28,6 +28,8 @@ export type AuthService = {
         /** Set only by a server-verified organization authority. */
         role?: XiongBaoRole;
       };
+      /** 会话自己的行；不是会话登录（比如 Entra 的令牌）就没有。 */
+      session?: { id: string; userId: string };
     } | null>;
   };
 };

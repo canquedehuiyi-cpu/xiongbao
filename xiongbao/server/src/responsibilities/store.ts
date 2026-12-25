@@ -14,6 +14,7 @@ import {
   responsibilityTriggers,
 } from "../db/schema/responsibilities";
 import { workItems } from "../db/schema/work";
+import { afterEdit, arrangedNow } from "../xiongbao-account/sign-in";
 import { NEVER_STARTED, RESPONSIBILITY_RUN_KIND } from "./engine";
 import {
   eventSubject,
@@ -243,6 +244,7 @@ export function createResponsibilityStore(
           ownerUserId,
           threadId: target.threadId,
           ...value,
+          signedInWith: await arrangedNow(database, ownerUserId),
         })
         .returning();
       if (!row) throw new Error("Responsibility creation returned no row.");
@@ -258,6 +260,7 @@ export function createResponsibilityStore(
     get: (ownerUserId, id) => owned(database, ownerUserId, id),
     async update(ownerUserId, id, input) {
       const patch = parseResponsibilityPatch(input);
+      const via = await arrangedNow(database, ownerUserId);
       return database.transaction(async (transaction) => {
         const existing = await owned(transaction, ownerUserId, id, true);
         // An external employee's goal stays on trial (agents/acp/external.ts).
@@ -268,7 +271,7 @@ export function createResponsibilityStore(
           throw new ExternalEmployeeWorkRefusedError(EXTERNAL_GOAL_TRIAL_ONLY);
         const [row] = await transaction
           .update(responsibilities)
-          .set({ ...patch, updatedAt: new Date() })
+          .set({ ...patch, ...afterEdit(existing, via), updatedAt: new Date() })
           .where(eq(responsibilities.id, id))
           .returning();
         if (!row) throw new ResponsibilityNotFoundError();
@@ -280,6 +283,8 @@ export function createResponsibilityStore(
         throw new ResponsibilityRefusedError(
           "Choose active, paused or completed.",
         );
+      const via =
+        status === "active" ? await arrangedNow(database, ownerUserId) : null;
       return database.transaction(async (transaction) => {
         const existing = await owned(transaction, ownerUserId, id, true);
         if (existing.status === "completed" && status !== "completed")
@@ -290,6 +295,9 @@ export function createResponsibilityStore(
           .update(responsibilities)
           .set({
             status,
+            ...(via && existing.status !== "active"
+              ? { signedInWith: via }
+              : {}),
             completedAt:
               status === "completed"
                 ? (existing.completedAt ?? new Date())
@@ -627,6 +635,8 @@ export function createResponsibilityStore(
           continuation: run.continuation,
           repeats,
           trial: goal.trial,
+          signedInWith: goal.signedInWith,
+          createdAt: goal.createdAt,
         };
       });
     },

@@ -20,6 +20,11 @@ import {
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import {
+  arrangedNow,
+  signInOfWork,
+  withWorkSignIn,
+} from "../xiongbao-account/sign-in";
 import type { ActionStepRunner } from "./action-step";
 import { decide, routeAfter, stepBudget } from "./decision";
 import { reapAbandonedPipelineRuns } from "./reap";
@@ -374,6 +379,8 @@ type RunRow = {
   /** WF7: the run and step that started this one, when it is a nested Flow's run. */
   parentRunId: string | null;
   parentStepId: string | null;
+  signedInWith: string | null;
+  createdAt: Date;
   /** What this process last wrote, so the next change is compared with it and not with the read. */
   written?: { status: string; steps: StepRecord[] };
 };
@@ -460,6 +467,8 @@ export function createPipelineStore(options: {
         flowId: groupTaskRuns.flowId,
         parentRunId: groupTaskRuns.parentRunId,
         parentStepId: groupTaskRuns.parentStepId,
+        signedInWith: groupTaskRuns.signedInWith,
+        createdAt: groupTaskRuns.createdAt,
       })
       .from(groupTaskRuns)
       .where(
@@ -505,6 +514,8 @@ export function createPipelineStore(options: {
       flowId: row.flowId ?? null,
       parentRunId: row.parentRunId ?? null,
       parentStepId: row.parentStepId ?? null,
+      signedInWith: row.signedInWith,
+      createdAt: row.createdAt,
     };
   }
 
@@ -1159,6 +1170,7 @@ export function createPipelineStore(options: {
         flowId: input.flowId ?? null,
         parentRunId: input.parent?.runId ?? null,
         parentStepId: input.parent?.stepId ?? null,
+        signedInWith: await arrangedNow(database, input.tenantId),
       };
       const { events } = options;
       const flowId = input.flowId;
@@ -1243,6 +1255,13 @@ export function createPipelineStore(options: {
           steps: records,
         };
       }
+      // 重启后由巡查接着跑的，也按这次运行自己的来源算，不算巡查的。
+      const signIn = await signInOfWork(database, input.tenantId, run);
+      if (signIn.cut) return store.abort(input);
+      const runAsRun = <T>(work: () => T): T =>
+        runAsTenant(input.tenantId, () =>
+          withWorkSignIn(input.tenantId, signIn.via, work),
+        );
       const owner = randomUUID();
       const [claimed] = await runAsTenant(input.tenantId, async () =>
         database
@@ -1666,7 +1685,7 @@ export function createPipelineStore(options: {
               ? actions
                 ? // In the run's own tenant frame: the grant, the policy and the approval gate are
                   // the run's initiator's, read under row security as a turn reads them.
-                  await runAsTenant(input.tenantId, () =>
+                  await runAsRun(() =>
                     actions({
                       tenantId: input.tenantId,
                       runId: input.runId,
@@ -1690,27 +1709,30 @@ export function createPipelineStore(options: {
                     status: "failed" as const,
                     error: `第 ${cursor + 1} 步是动作，但这里不能运行动作，没有执行。`,
                   }
-              : await executeStep({
-                  tenantId: input.tenantId,
-                  agentId: record.agentId,
-                  instruction: stepInstruction({
-                    record,
-                    task: run.instruction,
-                    inputs: run.inputs,
-                    earlier,
-                    prior,
-                    missing,
-                  }),
-                  prior: record.inputKeys
-                    ? record.inputKeys.map((key) =>
-                        readKey(key, run.inputs, earlier),
-                      )
-                    : prior,
-                  initiatedBy: initiator,
-                  runId: input.runId,
-                  stepRunRef: runRef,
-                  signal: controller.signal,
-                });
+              : await runAsRun(
+                  async () =>
+                    await executeStep({
+                      tenantId: input.tenantId,
+                      agentId: record.agentId,
+                      instruction: stepInstruction({
+                        record,
+                        task: run.instruction,
+                        inputs: run.inputs,
+                        earlier,
+                        prior,
+                        missing,
+                      }),
+                      prior: record.inputKeys
+                        ? record.inputKeys.map((key) =>
+                            readKey(key, run.inputs, earlier),
+                          )
+                        : prior,
+                      initiatedBy: initiator,
+                      runId: input.runId,
+                      stepRunRef: runRef,
+                      signal: controller.signal,
+                    }),
+                );
 
           if (result.status === "done") {
             records[cursor] = {

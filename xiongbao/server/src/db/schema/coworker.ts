@@ -26,8 +26,8 @@ import { jsonb } from "./json";
 import { knowledgeNotebooks } from "./knowledge-foundations";
 import { modelRegistry, platformModelPool } from "./model";
 import { mcpServers } from "./plugins";
-import { tenantId } from "./tenant";
 import { responsibilities } from "./responsibilities";
+import { tenantId } from "./tenant";
 
 const createdAt = () =>
   timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
@@ -392,6 +392,8 @@ export const routines = pgTable(
       .defaultNow(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的按时间认。 */
+    signedInWith: text("signed_in_with"),
   },
   (table) => [
     index("routines_due_idx").on(table.enabled, table.nextRunAt),

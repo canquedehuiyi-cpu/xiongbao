@@ -30,15 +30,21 @@ import {
 } from "../db/schema";
 import { provisionTenant } from "../tenant/provisioning";
 import {
+  carryDesktopSignIn,
+  desktopSignIn,
+} from "../xiongbao-account/desktop-sign-in";
+import {
   ACCOUNT_ONLY_MESSAGE,
   ACCOUNT_RESERVED_MESSAGE,
   isAccountEmail,
   isAccountProvisioner,
+  isAccountSignIn,
 } from "../xiongbao-account/identity";
 import {
   ACCOUNT_METHOD,
   accountSignInPlugin,
 } from "../xiongbao-account/session";
+import { markSession } from "../xiongbao-account/sign-in";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
 import { applyConfiguredAdmin, isConfiguredAdmin, seedRole } from "./roles";
@@ -546,6 +552,12 @@ export function createAuth(
       ...(authConfig.github ? { github: authConfig.github } : {}),
     },
     databaseHooks: {
+      verification: {
+        create: {
+          after: (verification, context) =>
+            carryDesktopSignIn(database, verification, context),
+        },
+      },
       account: {
         create: {
           /*
@@ -744,8 +756,15 @@ export function createAuth(
             }
             return { data: session };
           },
-          after: async (session) => {
+          after: async (session, context) => {
             await stampSignIn(database, session.userId, session.createdAt);
+            await markSession(
+              database,
+              session,
+              isAccountSignIn()
+                ? "xiongbao"
+                : await desktopSignIn(database, context),
+            );
 
             /*
              * The configured floor, re-applied on every sign-in. Editing the list has to mean

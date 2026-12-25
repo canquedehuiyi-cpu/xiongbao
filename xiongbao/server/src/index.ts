@@ -814,6 +814,11 @@ import { ACCOUNT_ROUTE, createAccountRoutes } from "./xiongbao-account/routes";
 import { createAccountService } from "./xiongbao-account/service";
 import { createAccountSessions } from "./xiongbao-account/session";
 import {
+  configureSignIn,
+  pauseAccountWork,
+  signInOfWork,
+} from "./xiongbao-account/sign-in";
+import {
   ACCOUNT_NOTICE_ROUTE,
   createAccountNoticeRoutes,
 } from "./xiongbao-account/status-routes";
@@ -1442,6 +1447,10 @@ await startupLifecycle.run(async (startup) => {
     (await asPlatform(() =>
       auth?.api.getSession({ headers, ...(query ? { query } : {}) }),
     )) ?? null;
+  configureSignIn({
+    database,
+    sessionOf: async (headers) => (await sessionFor(headers))?.session ?? null,
+  });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({
       singleUser: config.singleUser,
@@ -4099,6 +4108,7 @@ await startupLifecycle.run(async (startup) => {
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    signInOf: (userId, work) => signInOfWork(database, userId, work),
     // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
     modelNotConnected: (agentId) =>
       modelNotConnected(database, agentId, deploymentCredential),
@@ -4743,6 +4753,7 @@ await startupLifecycle.run(async (startup) => {
     quota,
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    signInOf: (userId, work) => signInOfWork(database, userId, work),
     machine: computerMachine,
     appsFor: usesDeviceApps,
     disabledFor: (actorId, agentId) =>
@@ -5291,9 +5302,17 @@ await startupLifecycle.run(async (startup) => {
             // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
             await announceSessionEnded(database, userId);
             await phoneTaskRunner?.cancel(userId);
-            // 人整个停了，正在答的对话也停；没停人的（只关掉熊宝账号这条路）照跑。
-            if (await isAccessRevoked(database, userId))
+            if (await isAccessRevoked(database, userId)) {
+              // 人整个停了，正在答的对话也停。
               await localThreadRunner.stopTenant(userId);
+              return;
+            }
+            // 只关掉熊宝账号这条路：凭原来的登录安排的照跑，其余的停。
+            await pauseAccountWork(
+              { database, abortRun: pipelineStore.abort },
+              userId,
+            );
+            await localThreadRunner.stopTenant(userId, { keepOwn: true });
           },
         })
       : undefined;
@@ -5610,6 +5629,7 @@ await startupLifecycle.run(async (startup) => {
     quota,
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    signInOf: (userId, work) => signInOfWork(database, userId, work),
     // AUT3: a WakerFlow target starts one run through the same path as the WakerFlow page's 运行.
     wakerflows: wakerFlowStore,
   });

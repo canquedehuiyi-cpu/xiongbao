@@ -3,6 +3,7 @@ import { APIError, createAuthEndpoint } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
 import { z } from "zod";
 import { asPlatform } from "../tenant/context";
+import { asAccountSignIn } from "./identity";
 
 /** `decideSignInMethod` 认得的登录方式名。 */
 export const ACCOUNT_METHOD = "xiongbao-account";
@@ -65,11 +66,13 @@ export function createAccountSessions(auth: { api: unknown }) {
     /** 给这个用户开一个会话，答要写进响应的 `Set-Cookie`。 */
     openSession: async (userId: string, request: Request) => {
       const { headers } = await asPlatform(() =>
-        api.openXiongbaoAccountSession({
-          body: { userId },
-          headers: request.headers,
-          returnHeaders: true,
-        }),
+        asAccountSignIn(() =>
+          api.openXiongbaoAccountSession({
+            body: { userId },
+            headers: request.headers,
+            returnHeaders: true,
+          }),
+        ),
       );
       return headers.getSetCookie();
     },
