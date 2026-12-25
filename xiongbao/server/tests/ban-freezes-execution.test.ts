@@ -6,7 +6,11 @@ import {
   createApprovalResumeTick,
 } from "../src/approvals/resume-sweep";
 import { createApprovalStore } from "../src/approvals/store";
-import { ApprovalRefusedError, approvalAction } from "../src/approvals/types";
+import {
+  type ApprovalAction,
+  ApprovalRefusedError,
+  approvalAction,
+} from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
 import { createDatabase } from "../src/db/client";
 import {
@@ -217,7 +221,7 @@ async function resumeLoopTakes(id: string): Promise<string[]> {
     } as unknown as WorkQueue,
     approvalOwner: `ban-${suite}`,
     approvalService: approvals,
-    executeApprovedAction: async (action) => {
+    executeApprovedAction: async (action: ApprovalAction) => {
       // As every tool does: the gate is asked first, and the check before the run stops there.
       await approvals.gate(action);
       carriedOut.push(id);
