@@ -5,6 +5,7 @@ import { QuotaExceeded } from "../quota/limits";
 import {
   PipelineNameTakenError,
   PipelineNotFoundError,
+  PipelineReviewNeededError,
   type PipelineStep,
   PipelineStepForbiddenError,
   type PipelineStore,
@@ -170,6 +171,10 @@ export function createPipelineRoutes(
       );
     }
     try {
+      await store.review({
+        tenantId: context.var.actor.id,
+        runId: context.req.param("runId"),
+      });
       return context.json(
         await store.resume({
           tenantId: context.var.actor.id,
@@ -206,6 +211,10 @@ export function createPipelineRoutes(
       .json<Record<string, unknown>>()
       .catch((): Record<string, unknown> => ({}));
     try {
+      await store.review({
+        tenantId: context.var.actor.id,
+        runId: context.req.param("runId"),
+      });
       return context.json(
         await store.skip({
           tenantId: context.var.actor.id,
@@ -290,6 +299,9 @@ function refuse(context: Context<Ctx>, error: unknown) {
   }
   if (error instanceof PipelineValidationError) {
     return context.json({ error: message }, 400);
+  }
+  if (error instanceof PipelineReviewNeededError) {
+    return context.json({ error: message }, 403);
   }
   if (error instanceof PipelineNameTakenError) {
     return context.json({ error: message }, 409);

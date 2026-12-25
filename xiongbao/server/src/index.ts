@@ -493,6 +493,7 @@ import {
 import { createPhoneTaskStore } from "./phone-tasks/store";
 import { phoneTaskToolsNow } from "./phone-tasks/turn-scope";
 import { createActionStepRunner } from "./pipeline/action-step";
+import { createDecisionReview } from "./pipeline/decision-review";
 import { createPipelineRoutes } from "./pipeline/routes";
 import { createPipelineStore } from "./pipeline/store";
 import { createPipelineStepRunner } from "./pipeline/turn-channel";
@@ -815,6 +816,7 @@ import { createAccountSessions } from "./xiongbao-account/session";
 import {
   configureSignIn,
   createSignInOfWork,
+  FLOW_CUT_REASON,
   pauseAccountWork,
 } from "./xiongbao-account/sign-in";
 import {
@@ -1432,7 +1434,8 @@ await startupLifecycle.run(async (startup) => {
    */
   const accountWork: Parameters<typeof pauseAccountWork>[0] = {
     database,
-    abortRun: (input) => pipelineStore.abort(input),
+    abortRun: (input) =>
+      pipelineStore.abort({ ...input, reason: FLOW_CUT_REASON }),
   };
   const signInOf = createSignInOfWork(accountWork);
   configureSignIn({
@@ -1615,6 +1618,8 @@ await startupLifecycle.run(async (startup) => {
     settlement: "database",
     // An external employee's permission is answered by its hirer only (agents/acp/permissions.ts).
     externalAgentHirer: createAcpApprovalHirer(database),
+    beforeDecision: (ownerUserId, approvalId, decision) =>
+      createDecisionReview(pipelineStore)(ownerUserId, approvalId, decision),
     // Assigned further down, once delivery is wired.
     notify: (scope, input) => deliveryNotifications(scope, input),
   });
