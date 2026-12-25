@@ -32,8 +32,9 @@ Release 附件 `container-images.json`，生成密钥，并把 `XIONGBAO_IMAGE` 
 ```bash
 XIONGBAO_TAG=v0.2.28
 raw="https://raw.githubusercontent.com/canquedehuiyi-cpu/xiongbao/${XIONGBAO_TAG}/xiongbao/docker"
-mkdir -p docker
+mkdir -p docker/searxng
 curl --fail --silent --show-error --location -o docker/compose.delivery.yml "$raw/compose.delivery.yml"
+curl --fail --silent --show-error --location -o docker/searxng/settings.yml "$raw/searxng/settings.yml"
 curl --fail --silent --show-error --location -o .env.delivery "$raw/delivery.env.example"
 chmod 600 .env.delivery
 printf '\nKEY_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> .env.delivery
@@ -44,6 +45,7 @@ XIONGBAO_IMAGE="$(jq -er '(.ghcr // .images.xiongbao).reference' container-image
 grep -E '^XIONGBAO_IMAGE=ghcr\.io/.+@sha256:[0-9a-f]{64}$' .env.delivery
 ```
 
+`docker/searxng/settings.yml` 是联网搜索的设置，少了它 Docker 会在那里建一个空目录，搜索起不来。
 Compose 文件按 `docker/` 目录相对读取上一级的 `.env.delivery`；最后一行应打印 digest 形式的镜像引用。
 
 ```bash
@@ -202,7 +204,7 @@ ROLE_WRITER_DATABASE_URL=postgres://xiongbao_role_writer:<URL编码口令>@db.ex
 
 **API 运行期必须是非超级用户、无 BYPASSRLS 的角色。owner 串只用于迁移。**
 
-这一版只能从 v0.2.16 升级上来。还没经过 v0.2.16 数据结构迁移的外接库（迁移记录里没有 `0240`、`0241`，应用角色还是 v0.2.16 之前的名字，
+这一版可以从 v0.2.16 或之后的任何版本直接升级。还没经过 v0.2.16 数据结构迁移的外接库（迁移记录里没有 `0240`、`0241`，应用角色还是 v0.2.16 之前的名字，
 或者 `credentials` 表里还有 v0.2.16 之前格式、`kid` 为 `k1` 的凭据），迁移命令在动任何数据之前拒绝执行，报错列出查到的每一项，
 库保持原样。先按 v0.2.16 标签下这份手册第 4 节的「从 v0.2.15 升级的外接库」升级到 v0.2.16，再升级到这一版。
 
@@ -459,10 +461,11 @@ http://xiongbao-searxng:8080/healthz` 和 `…/xiongbao-crawl4ai:11235/health` �
 
 ## 6. 备份、恢复与升级
 
-至少备份数据库、两个同卷口令文件、workspace、profiles，以及原有 KEY_ENCRYPTION_KEY 和登录 secret。
+至少备份三样：数据库、员工的文件和浏览器登录（`/workspace`、`/profiles` 两个卷）、env-file（里面有 KEY_ENCRYPTION_KEY 和登录 secret）。
 密钥丢失或更换会使已有凭据无法解密；不要每次升级重新生成。
 内嵌库可以在容器运行时用 pg_dump 作一致性逻辑备份。以下在 Linux shell 执行，输出是数据库内容，请私密保存：
 
+<!-- backup:start -->
 ```bash
 mkdir -p backup
 chmod 700 backup
@@ -470,23 +473,81 @@ docker exec xiongbao-local sh -c \
   'url=$(cat /run/s6/container_environment/MIGRATION_DATABASE_URL); exec /usr/lib/postgresql/16/bin/pg_dump "$url" -Fc' \
   > backup/database.dump
 ```
+<!-- backup:end -->
 
 PowerShell 通过管道重定向二进制可能改变内容；使用 `docker exec ... pg_dump -f /tmp/database.dump`
 再 `docker cp xiongbao-local:/tmp/database.dump backup/database.dump`，避免在 Windows shell 转码。
-不复制正在写入的 PGDATA。需要卷级快照时先正常停服，然后整体备份三个卷和密钥。
-恢复先在隔离新卷、新项目、新端口验证（3772 的 B 线测试不能与体验容器同时占用），确认健康、
-原数据可读、原凭据可解密，再切换。外接库使用数据库服务方的一致性备份和恢复流程。
+不复制正在写入的 PGDATA。需要卷级快照时先正常停服，然后整体备份三个卷和密钥；数据库卷里还有三个口令文件
+（`pgpassword`、`pgpassword-app`、`pgpassword-role-writer`），和它一起走，只有整卷搬走时才用得到。
+
+文件和浏览器登录要在停服之后备份（升级时本来就要停）：先 `docker stop --time 30 xiongbao-local`，容器先别删，再执行：
+
+<!-- backup-files:start -->
+```bash
+docker run --rm --volumes-from xiongbao-local:ro --entrypoint tar \
+  "$(docker inspect --format '{{.Image}}' xiongbao-local)" \
+  -C / -czf - workspace profiles > backup/files.tar.gz
+```
+<!-- backup-files:end -->
+
+外接库使用数据库服务方的一致性备份和恢复流程。
+
+**恢复。** 用备份时那个版本的镜像、原来的 env-file 和三个**新的**卷起一个容器，等 `/health` 正常（这一步建好数据库账号和口令，
+库是空的），再执行下面的命令：停下容器，删掉空库、建一个同名的库、装回备份，放回文件，再启动。先在隔离的新卷、新端口上做一遍，
+确认健康、原数据可读、原凭据可解密，再切换。这一段会**删掉它所在容器的整个数据库**，动手前看清容器名，不要对着正在用的容器执行。
+
+<!-- restore:start -->
+```bash
+docker stop --time 30 xiongbao-local
+docker run --rm -i --volumes-from xiongbao-local --entrypoint sh \
+  "$(docker inspect --format '{{.Image}}' xiongbao-local)" -c '
+  set -e
+  bin=/usr/lib/postgresql/16/bin
+  home=/var/lib/postgresql
+  cat > /tmp/database.dump
+  export PGPASSWORD="$(cat $home/pgpassword)" PGHOST=127.0.0.1 PGUSER=xiongbao
+  runuser -u postgres -- $bin/pg_ctl -D $home/data -o "-c listen_addresses=127.0.0.1" -l /tmp/postgres.log -w start
+  $bin/dropdb --maintenance-db=postgres xiongbao
+  $bin/createdb --maintenance-db=postgres xiongbao
+  $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
+  runuser -u postgres -- $bin/pg_ctl -D $home/data -m fast -w stop
+' < backup/database.dump
+docker run --rm -i --volumes-from xiongbao-local --entrypoint tar \
+  "$(docker inspect --format '{{.Image}}' xiongbao-local)" -C / -xzpf - < backup/files.tar.gz
+docker start xiongbao-local
+```
+<!-- restore:end -->
+
+一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
+盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
+中途出错时容器还停着，从 `dropdb` 那一步再来一次即可（库已经不在时去掉这一行）。
+
+换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
+每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，
+命令就取自这一节。
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
-单容器重建时使用原命名卷和原 env-file，镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
+单容器重建时使用原命名卷和原 env-file，并带上 `--restart unless-stopped`（服务端出错退出时整个容器会停下，没有它就要等人来启动），镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
 按 5.4 接了 SearXNG、Crawl4AI 的单容器，重建时还要带 `--network xiongbao-web`（或起完再 `docker network connect`），否则员工的搜索和渲染会退回「未配置」。
 Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引用，再 `pull` 和 `up -d`；
-内嵌库每次启动自动迁移；外接库先用新 digest 执行第 4 节的迁移命令，再重建 API 容器。标签可以被移动，digest 不能；回滚就是换回上一个版本的 digest。
-这一版只能从 v0.2.16 升级上来，还在 v0.2.15 或更早版本上的见 6.3；从 v0.2.16 升级的核对、回滚与清理见 6.4（回到 v0.2.16 不只是换回旧 digest）。
+内嵌库每次启动自动迁移；外接库先用新 digest 执行第 4 节的迁移命令，再重建 API 容器。标签可以被移动，digest 不能。
+这一版可以从 v0.2.16 或之后的任何版本直接升级，还在 v0.2.15 或更早版本上的见 6.3；从 v0.2.16 升级的核对、回滚与清理见 6.4（回到 v0.2.16 不只是换回旧 digest）。
 停旧容器用 `docker stop`（单容器加 `--time 30`；Compose 的开发文件已给 server 设 `stop_grace_period: 30s`），
 不要用 `docker rm -f`：它直接 SIGKILL，服务端来不及收尾。微信 ClawBot 的消息按「至多一次」处理：
 关停时在跑的那一轮最多再等 7 秒，被强杀或被中止的那一轮不会重来，用户要在微信里再发一次。
-一旦有 schema 迁移，回滚镜像不一定足够，必要时恢复备份；不要把只回滚代码当成数据库回滚。
+
+升级、退回或恢复之后，`/health` 正常只说明服务端起来了，它不查数据库。还要登录一次，打开一个原来的对话，再让一位员工回一句话
+（这一步会用到加密保存的模型密钥；`KEY_ENCRYPTION_KEY` 不是原来那把时，服务照常启动，到用密钥时才出错）。
+
+**退回上一个版本。** 先看 CHANGELOG 里现在这个版本开头写的退回方法，再选下面一种：
+
+- **没有数据库迁移的版本**：停掉新容器，用原来的卷和 env-file 起回上一个版本的 digest（或留着的旧容器）。升级后新产生的数据都在。
+- **有数据库迁移、CHANGELOG 写明可以直接换回的版本**：做法一样。新加的表和列留在库里，旧版本不读它们，之后再升级也不会重跑迁移。
+  **不要撤销迁移**：撤销会连同数据删掉新表和新列；源码里的 `scripts/rollback-after-baseline.ts` 更是撤掉 v0.2.17 以来的全部迁移，只用于回到 v0.2.16。
+- **其余的**：按上面「恢复」用升级前的备份恢复，再用上一个版本的镜像启动。备份之后产生的数据会丢。
+
+从 v0.2.25 到 v0.2.28 退回 v0.2.24：v0.2.24 能照常启动，但不认识长期职责的「试运行」，还在试运行的职责会真的去发消息、改东西。
+退回之前先把它们暂停，或者恢复备份。
 
 ### 6.1 群组合一升级须知
 
@@ -647,11 +708,20 @@ SELECT count(*),
 
 **核对不通过。** 日志写「这个数据库的结构和 v0.2.17 的基线不一致（共 N 处）」并逐项列出差异（`-` 是基线里的样子，`+` 是库里的样子），整个事务回滚，数据库没有任何改动，服务不启动。换回 v0.2.16 的镜像、用原来的卷就能照常启动。差异若是手工改过库，改回 v0.2.16 的样子再升级；说不清来历的交给维护者，不要手工改迁移记录表。基线的结构按 PostgreSQL 16 与 17 记录。
 
-**回到 v0.2.16（已经接管成功之后）。** 不需要备份还原。在 v0.2.17 还在运行时，用迁移 owner 的连接在一个事务里撤掉基线之后的迁移、放回接管前的迁移记录，成功后再停掉 v0.2.17、用原来的卷起 v0.2.16。运行镜像里没有源码的 `scripts/`，所以 SQL 直接写在这里（基线之后每一条迁移的撤销语句在它头注释的「回滚：」下，倒序执行；源码 `server/` 下 `bun scripts/rollback-after-baseline.ts` 会打印出来）。这一版只有 `0001_memory_corrections`：
+**回到 v0.2.16（已经接管成功之后，而且现在运行的正是 v0.2.17）。** v0.2.18 起又加了别的迁移，已经升级到那之后的，只能恢复 v0.2.16 时的备份；下面的 SQL 开头会核对，不是 v0.2.17 就报错退出、什么都不改。
+
+还在 v0.2.17 上时不需要备份还原：在 v0.2.17 还在运行时，用迁移 owner 的连接在一个事务里撤掉基线之后的迁移、放回接管前的迁移记录，成功后再停掉 v0.2.17、用原来的卷起 v0.2.16。运行镜像里没有源码的 `scripts/`，所以 SQL 直接写在这里（基线之后每一条迁移的撤销语句在它头注释的「回滚：」下，倒序执行；源码 `server/` 下 `bun scripts/rollback-after-baseline.ts` 会打印出来）。这一版只有 `0001_memory_corrections`：
 
 ```sql
 BEGIN;
 SET LOCAL lock_timeout = '10s';
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM drizzle.__drizzle_migrations) <> 2 THEN
+    RAISE EXCEPTION '迁移记录不是 2 行：这个库运行的不是 v0.2.17，不能用这段 SQL 回到 v0.2.16';
+  END IF;
+END
+$$;
 ALTER TABLE "public"."personal_memories" DROP COLUMN "replaces_id";
 ALTER TABLE "public"."personal_memories" DROP COLUMN "correction_count";
 ALTER TABLE "public"."personal_memories" DROP COLUMN "from_correction";
@@ -660,7 +730,7 @@ INSERT INTO drizzle.__drizzle_migrations (id, hash, created_at) SELECT id, hash,
 COMMIT;
 ```
 
-执行前先确认 `SELECT count(*) FROM drizzle.__drizzle_migrations_before_baseline;` 是 222（接管时留下的 v0.2.16 迁移记录）。锁等待超时（`canceling statement due to lock timeout`）时整个事务回滚、什么都没改，等正在进行的对话或任务结束后再执行一次。撤掉三列会丢掉记忆上的「纠正」标记，其余数据都在。
+执行时让 psql 遇错就停（`-v ON_ERROR_STOP=1`）。执行前先确认 `SELECT count(*) FROM drizzle.__drizzle_migrations_before_baseline;` 是 222（接管时留下的 v0.2.16 迁移记录）。锁等待超时（`canceling statement due to lock timeout`）时整个事务回滚、什么都没改，等正在进行的对话或任务结束后再执行一次。撤掉三列会丢掉记忆上的「纠正」标记，其余数据都在。
 
 只放回记录、不撤三列，v0.2.16 能启动，但下次升级时结构对不上会被拒；什么都不做就换回 v0.2.16，v0.2.16 的迁移器会拒绝启动（库不动）。同样的撤销与放回（演练里分两个事务跑）已在升级演练（`upgrade-rehearsal.yml`）里用 v0.2.16 的真实镜像跑过。
 
