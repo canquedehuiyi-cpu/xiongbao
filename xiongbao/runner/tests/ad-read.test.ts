@@ -61,7 +61,7 @@ function setup(
     },
   };
   const spawn = ((cmd: string[], options: { env?: Record<string, string> }) =>
-    Bun.spawn(["bun", FAKE, ...cmd.slice(1)], {
+    Bun.spawn([process.execPath, FAKE, ...cmd.slice(1)], {
       ...options,
       env: {
         ...options.env,

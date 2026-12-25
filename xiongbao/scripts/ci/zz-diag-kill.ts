@@ -69,12 +69,12 @@ await Bun.sleep(3000);
 const windows = (await cli.run(["list-windows"])) as { id: string; title: string; app_name: string }[];
 say({ windows: windows.map((w) => `${w.id} ${w.app_name} ${w.title}`) });
 const w = windows.find((x) => /notepad/i.test(`${x.app_name} ${x.title}`)) ?? windows[0];
-const wait = ["snapshot", "--window-id", w?.id ?? "", "--compact", "--wait-for", "no such text zz", "--wait-timeout", "60000"];
+const wait = ["snapshot", "--window-id", w?.id ?? "", "--compact", "--max-depth", "20", "--wait-for", ":no such text zz", "--wait-timeout", "25000"];
 for (const how of ["timeout", "abort", "timeout", "abort"]) {
   const controller = new AbortController();
   const p = cli
     .run(wait, how === "timeout" ? { timeoutMs: 6000 } : { signal: controller.signal, timeoutMs: 60_000 })
-    .then(() => "answered", (e: Error & { code?: string }) => `${e.name} ${e.code ?? ""}`);
+    .then(() => "answered", (e: Error & { code?: string }) => `${e.name} ${e.code ?? ""} ${e.message}`);
   await Bun.sleep(3000);
   const pid = pids.at(-1) ?? 0;
   const children = under(procs(), pid);
@@ -97,12 +97,12 @@ say({ agentDesktopLeft: left });
 
 // 4. A child of the child: killed with it, and when its parent has already gone.
 const HOLD = "setTimeout(() => {}, 60000)";
-for (const parentExits of [false, true]) {
-  const code = `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(HOLD)}], { stdio: ["ignore", "inherit", "ignore"] }); require("node:fs").writeFileSync(process.env.PIDFILE, String(c.pid)); ${parentExits ? "c.unref();" : ""}`;
-  const pidfile = join(root, `pid-${parentExits}`);
+for (const [parentExits, detached] of [[false, false], [true, false], [true, true]] as const) {
+  const code = `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(HOLD)}], { stdio: ["ignore", "inherit", "ignore"], detached: ${detached} }); require("node:fs").writeFileSync(process.env.PIDFILE, String(c.pid)); ${parentExits ? "c.unref();" : ""}`;
+  const pidfile = join(root, `pid-${parentExits}-${detached}`);
   const made: number[] = [];
   const c2 = createAgentDesktopCli({
-    binary: "x", stateDir: join(root, `s-${parentExits}`),
+    binary: "x", stateDir: join(root, `s-${parentExits}-${detached}`),
     spawn: ((cmd: string[], o: { env: object }) => {
       const real = cmd[1] === "version"
         ? [process.execPath, FAKE, "version"]
@@ -115,7 +115,7 @@ for (const parentExits of [false, true]) {
   const r = await c2.run(["list-windows"], { timeoutMs: 4000 }).then(() => "answered", (e: Error & { code?: string }) => `${e.code}`);
   const parent = made.at(-1) ?? 0;
   const grandchild = Number(readFileSync(pidfile, "utf8"));
-  say({ tree: parentExits ? "parent already exited, grandchild holds the pipe" : "parent running", result: r,
+  say({ tree: parentExits ? "parent already exited, grandchild holds the pipe" : "parent running", detached, result: r,
     parentGoneAfterMs: await goneAfter(parent, 5000), grandchildGoneAfterMs: await goneAfter(grandchild, 8000) });
 }
 process.exit(0);

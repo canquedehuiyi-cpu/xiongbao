@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, stat } from "node:fs/promises";
+import { chmod, mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -44,9 +44,9 @@ function setup(
   const stateDir = join(root, "state");
   const logPath = join(root, "log.jsonl");
   writeFileSync(logPath, "");
-  // The fake runs under `bun`; the CLI's own env allow-list does not pass FAKE_AD_*, so they ride in here.
+  // The fake runs under this same bun (by path: on Windows the one on PATH may be npm's bun.cmd); the CLI's own env allow-list does not pass FAKE_AD_*, so they ride in here.
   const spawn = ((cmd: string[], options: { env?: Record<string, string> }) =>
-    Bun.spawn(["bun", FAKE, ...cmd.slice(1)], {
+    Bun.spawn([process.execPath, FAKE, ...cmd.slice(1)], {
       ...options,
       env: {
         ...options.env,
@@ -112,6 +112,32 @@ const alive = (pid: number) => {
   } catch {
     return true;
   }
+};
+
+/** Waits for a killed process to be gone: on Windows the kill is a taskkill.exe of its own. */
+const gone = async (pid: number | undefined) => {
+  if (!pid) throw new Error("the fake logged no such process");
+  for (const until = Date.now() + 10_000; alive(pid); await Bun.sleep(20))
+    if (Date.now() > until) return false;
+  return true;
+};
+
+/** Only this user can open `dir`: mode 0700, or on Windows a single entry, theirs, not inherited. */
+const expectPrivate = async (dir: string) => {
+  if (process.platform !== "win32") {
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    return;
+  }
+  const tool = async (name: string, ...args: string[]) => {
+    const root = process.env.SystemRoot ?? "C:\\Windows";
+    const child = Bun.spawn([join(root, "System32", name), ...args], {
+      stdout: "pipe",
+    });
+    return (await new Response(child.stdout).text()).trim().toLowerCase();
+  };
+  const acl = await tool("icacls.exe", dir);
+  expect(acl.match(/:(\([a-z,]+\))+/g)).toEqual([":(oi)(ci)(f)"]);
+  expect(acl).toContain(`${await tool("whoami.exe")}:(oi)(ci)(f)`);
 };
 
 describe("agent-desktop CLI layer", () => {
@@ -191,7 +217,7 @@ describe("agent-desktop CLI layer", () => {
       expect(keys).toEqual(["AGENT_DESKTOP_HOME"]);
       expect(entry.env.AGENT_DESKTOP_HOME).toBe(stateDir);
     }
-    expect((await stat(stateDir)).mode & 0o777).toBe(0o700);
+    await expectPrivate(stateDir);
     expect(
       agentDesktopEnv(
         { PATH: "/bin", AGENT_DESKTOP_X: "1", SECRET: "s" },
@@ -240,9 +266,9 @@ describe("agent-desktop CLI layer", () => {
     const { cli, stateDir } = setup();
     await mkdir(join(stateDir, "snapshots"), { recursive: true, mode: 0o755 });
     writeFileSync(join(stateDir, "snapshots", "old"), "secret");
-    await Bun.$`chmod 755 ${stateDir}`;
+    await chmod(stateDir, 0o755);
     await cli.ensureReady();
-    expect((await stat(stateDir)).mode & 0o777).toBe(0o700);
+    await expectPrivate(stateDir);
     expect(await Bun.file(join(stateDir, "snapshots", "old")).exists()).toBe(
       false,
     );
@@ -366,9 +392,8 @@ describe("agent-desktop CLI layer", () => {
     expect(error.sent).toBe(true);
     const entry = log().find((e) => e.args[0] === "list-windows");
     expect(entry?.childPid).toBeNumber();
-    await Bun.sleep(200);
-    expect(alive(entry?.pid ?? 0)).toBe(false);
-    expect(alive(entry?.childPid ?? 0)).toBe(false);
+    expect(await gone(entry?.pid)).toBe(true);
+    expect(await gone(entry?.childPid)).toBe(true);
   });
 
   test("an abort rejects with AbortError and ends the child", async () => {
@@ -386,9 +411,8 @@ describe("agent-desktop CLI layer", () => {
     const error = await pending;
     expect(error.name).toBe("AbortError");
     expect(error.sent).toBe(true);
-    await Bun.sleep(200);
     const entry = log().find((e) => e.args[0] === "list-windows");
-    expect(alive(entry?.pid ?? 0)).toBe(false);
+    expect(await gone(entry?.pid)).toBe(true);
   });
 
   test("idle wipes the state directory and calls onIdleWipe", async () => {
@@ -509,8 +533,7 @@ describe("agent-desktop CLI layer", () => {
     expect(error.code).toBe("timeout");
     expect(Date.now() - started).toBeLessThan(5000);
     const entry = log().find((e) => e.args[0] === "list-windows");
-    await Bun.sleep(200);
-    expect(alive(entry?.childPid ?? 0)).toBe(false);
+    expect(await gone(entry?.childPid)).toBe(true);
     // The queue moves on.
     await cli.run(["list-displays"]);
   });
@@ -541,7 +564,7 @@ describe("agent-desktop CLI layer", () => {
       exitWaitMs: 300,
       spawn: ((cmd: string[], options: Record<string, unknown>) => {
         starts++;
-        const child = Bun.spawn(["bun", FAKE, ...cmd.slice(1)], {
+        const child = Bun.spawn([process.execPath, FAKE, ...cmd.slice(1)], {
           ...options,
           env: {
             ...(options.env as object),

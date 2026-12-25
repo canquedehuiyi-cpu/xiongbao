@@ -46,15 +46,18 @@ if (args.includes("--stdin")) {
 }
 
 let childPid: number | undefined;
+// `process.execPath`, not "bun": on Windows the one on PATH may be npm's bun.cmd, which spawn cannot run.
 if (entry.holdPipe) {
-  const child = spawn("bun", ["-e", "setTimeout(() => {}, 60000)"], {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
     stdio: ["ignore", "inherit", "ignore"],
+    // On Windows a child ends with its parent unless it is detached.
+    detached: process.platform === "win32",
   });
   childPid = child.pid;
   child.unref();
 }
 if (entry.spawnChild) {
-  const child = spawn("bun", ["-e", "setTimeout(() => {}, 60000)"], {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
     stdio: "ignore",
   });
   childPid = child.pid;

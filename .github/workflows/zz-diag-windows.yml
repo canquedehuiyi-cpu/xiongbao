@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 10
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
@@ -27,12 +27,23 @@ jobs:
         if: always()
         timeout-minutes: 5
         run: bun scripts/ci/zz-diag-kill.ts "$RUNNER_TEMP/agent-desktop/agent-desktop-x86_64-pc-windows-msvc.exe"
-      - name: The CLI tests as in 50cbb549
+      - name: npm's bun on PATH, no Git tools, as on a person's machine
         if: always()
+        shell: pwsh
         run: |
-          git show 50cbb549:xiongbao/runner/tests/agent-desktop-cli.test.ts > runner/tests/zz-old-cli.test.ts
-          bun test ./runner/tests/zz-old-cli.test.ts 2>&1 || true
-          rm runner/tests/zz-old-cli.test.ts
+          npm install -g --prefix "$env:RUNNER_TEMP\npm" bun@1.4.4
+          $env:PATH = "$env:RUNNER_TEMP\npm;C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Program Files\nodejs"
+          Get-Command bun -All | Format-Table -AutoSize CommandType, Source
+          cmd /c "where bun"
+          & 'C:\Program Files\Git\cmd\git.exe' show 50cbb549:xiongbao/runner/tests/agent-desktop-cli.test.ts | Out-File -Encoding utf8 runner\tests\zz-old-cli.test.ts
+          & 'C:\Program Files\Git\cmd\git.exe' show 50cbb549:xiongbao/runner/tests/fixtures/fake-agent-desktop.ts | Out-File -Encoding utf8 runner\tests\fixtures\zz-old-fake.ts
+          (Get-Content -Raw -Encoding utf8 runner\tests\zz-old-cli.test.ts).Replace('"fake-agent-desktop.ts"','"zz-old-fake.ts"') | Set-Content -Encoding utf8 runner\tests\zz-old-cli.test.ts
+          Write-Output '===== OLD, npm bun'
+          bun test ./runner/tests/zz-old-cli.test.ts 2>&1 | Out-String -Stream
+          Remove-Item runner\tests\zz-old-cli.test.ts, runner\tests\fixtures\zz-old-fake.ts
+          Write-Output '===== NEW, npm bun'
+          bun test ./runner/tests/agent-desktop-cli.test.ts 2>&1 | Out-String -Stream
+          exit 0
       - name: The three files now
         if: always()
         run: bun test ./runner/tests/agent-desktop-cli.test.ts ./runner/tests/ad-read.test.ts ./runner/tests/ad-write.test.ts 2>&1
