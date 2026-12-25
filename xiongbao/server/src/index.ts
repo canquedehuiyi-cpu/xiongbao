@@ -215,6 +215,7 @@ import {
 } from "./channels/dispatch";
 import {
   announceRunNotice,
+  announceSessionEnded,
   announceTaskUpdate,
   createChannelEventHub,
   notifyChannelActivity,
@@ -5259,6 +5260,8 @@ await startupLifecycle.run(async (startup) => {
             ? { plans: config.xiongbaoAccount.plans }
             : {}),
           onDisabled: async (userId) => {
+            // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
+            await announceSessionEnded(database, userId);
             await phoneTaskRunner?.cancel(userId);
             // 人整个停了，正在答的对话也停；没停人的（只关掉熊宝账号这条路）照跑。
             if (await isAccessRevoked(database, userId))

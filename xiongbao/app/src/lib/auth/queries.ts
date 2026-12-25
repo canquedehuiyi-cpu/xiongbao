@@ -106,7 +106,7 @@ export function authProvidersQueryOptions() {
   });
 }
 
-async function currentUser(): Promise<AuthenticatedUser | null> {
+export async function currentUser(): Promise<AuthenticatedUser | null> {
   /*
    * `tryClient` rather than `client`: not being signed in is an answer here, not a failure, and it
    * arrives as a 401 that has to be read before anything decides the request went wrong.
