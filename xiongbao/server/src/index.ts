@@ -7795,6 +7795,7 @@ await startupLifecycle.run(async (startup) => {
       passwordMatches: proof.passwordMatches,
       ssoRequired: ssoOnly,
       plansFollowMembership: config.xiongbaoAccount.plans !== undefined,
+      pauseWork,
     });
     app.route(
       ACCOUNT_ROUTE,

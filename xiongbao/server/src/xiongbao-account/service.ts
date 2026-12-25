@@ -402,37 +402,6 @@ export function createAccountService(deps: {
     return link;
   }
 
-  let caughtUp = false;
-  /**
-   * 起来后先补停一遍已经断开的人：退回旧程序期间用邮箱新建的任务没有登录为证，旧程序也不知道要停，等每天一次的
-   * 重查太久，那之前页面上一直开着、到点却不跑。有人没停成就下一趟再来，不耽误巡查别人。
-   */
-  async function catchUp(): Promise<void> {
-    if (caughtUp || !deps.pauseWork) return;
-    const cut = await asPlatform(() =>
-      database
-        .select({ userId: xiongbaoAccountLinks.userId, email: users.email })
-        .from(xiongbaoAccountLinks)
-        .innerJoin(users, eq(users.id, xiongbaoAccountLinks.userId))
-        .where(eq(xiongbaoAccountLinks.disabled, true)),
-    );
-    let missed = 0;
-    for (const { userId, email } of cut) {
-      if (isAccountEmail(email)) continue;
-      await deps.pauseWork(userId).catch((error: unknown) => {
-        missed += 1;
-        console.error(
-          JSON.stringify({
-            type: "account-work-not-paused",
-            userId,
-            error: error instanceof Error ? error.name : "UnknownError",
-          }),
-        );
-      });
-    }
-    caughtUp = missed === 0;
-  }
-
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
   async function recheck(accountId: string): Promise<Link> {
     const asked = now();
@@ -519,7 +488,6 @@ export function createAccountService(deps: {
     /** 巡查一批该重查的人：登录着的每几分钟，没登录的每小时，已停用的每天。 */
     async sweep(): Promise<{ checked: number; unreachable: number }> {
       await lapsePlans();
-      await catchUp();
       const at = now().getTime();
       const due = await asPlatform(() =>
         database

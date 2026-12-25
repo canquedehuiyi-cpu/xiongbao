@@ -111,6 +111,8 @@ export function createAccountLinking(deps: {
   ssoRequired: () => Promise<boolean>;
   /** 套餐是不是跟着会员档位走（{@link workspaceUsed}）。 */
   plansFollowMembership?: boolean;
+  /** 把没有原来的登录为证的任务都停下（`pauseAccountWork`）。 */
+  pauseWork?: (userId: string) => Promise<unknown>;
   now?: () => Date;
 }) {
   const { database } = deps;
@@ -355,6 +357,8 @@ export function createAccountLinking(deps: {
       const closed = (await closedForGood(bound))
         ? bound?.accountId
         : undefined;
+      // 改绑以后，断开那时该暂停却还开着的又会跑起来：先补停。
+      if (closed) await deps.pauseWork?.(userId);
       const outcome = await asPlatform(() =>
         commitWithAudit(database, async (audit, transaction) => {
           const [attempt] = token

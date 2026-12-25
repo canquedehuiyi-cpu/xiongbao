@@ -79,7 +79,6 @@ import { createAccountSessions } from "../src/xiongbao-account/session";
 import {
   configureSignIn,
   pauseAccountWork,
-  signInOfWork,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
@@ -157,6 +156,10 @@ let pauseBroken = false;
 /** 「登录被收回了」的通知发不发得出去。 */
 let noticesSent = true;
 const now = () => new Date(Date.now() + clock);
+const pauseWork = async (userId: string) => {
+  if (pauseBroken) throw new Error("数据库忙");
+  await pauseAccountWork({ database, abortRun: async () => {} }, userId);
+};
 
 const config = {
   auth: {
@@ -185,29 +188,23 @@ const accountSessions = createAccountSessions(auth);
 const cancelled: string[] = [];
 /** 要真的跑手机任务的那几个测试用。 */
 let tasks: ReturnType<typeof createPhoneTaskRunner> | undefined;
-/** 起一个服务，和程序刚启动时一样。 */
-const startService = () =>
-  createAccountService({
-    database,
-    client,
-    createUser: accountSessions.createUser,
-    auditStore,
-    plans: new Map([["vip", "pro"]]),
-    ssoRequired: async () => ssoRequired,
-    onDisabled: async (userId) => {
-      cancelled.push(userId);
-      if (noticesSent) await announceSessionEnded(database, userId);
-      await (tasks ?? store).cancel(userId);
-    },
-    pauseWork: async (userId) => {
-      if (pauseBroken) throw new Error("数据库忙");
-      await pauseAccountWork({ database, abortRun: async () => {} }, userId);
-    },
-    reopenApprovals: (transaction, userId) =>
-      reopenUnrunApprovals(transaction, userId),
-    now,
-  });
-const service = startService();
+const service = createAccountService({
+  database,
+  client,
+  createUser: accountSessions.createUser,
+  auditStore,
+  plans: new Map([["vip", "pro"]]),
+  ssoRequired: async () => ssoRequired,
+  onDisabled: async (userId) => {
+    cancelled.push(userId);
+    if (noticesSent) await announceSessionEnded(database, userId);
+    await (tasks ?? store).cancel(userId);
+  },
+  pauseWork,
+  reopenApprovals: (transaction, userId) =>
+    reopenUnrunApprovals(transaction, userId),
+  now,
+});
 const proof = createLinkProof(auth);
 const linking = createAccountLinking({
   database,
@@ -217,6 +214,7 @@ const linking = createAccountLinking({
   get plansFollowMembership() {
     return plansFollowMembership;
   },
+  pauseWork,
   now,
 });
 const app = new Hono()
@@ -1577,37 +1575,6 @@ test("断开时暂停任务那一步出错：通知再来会补上；一直没�
   }
 });
 
-test("断开以后退回旧程序，那时新建的任务没记来源：再升级回来一启动就暂停，不用等每天的重查", async () => {
-  const account = newAccount();
-  const user = await ready(account);
-  await user.confirm();
-  const other = await ready(newAccount());
-  await other.confirm();
-  aigc.accounts.set(account, { userName: "小王", disabled: true });
-  expect(await service.check(account)).toBe("closed");
-  const byEmail = await routineOf(user.id, "own");
-  const byOldProgram = await routineOf(user.id, null);
-  const theirs = await routineOf(other.id, null);
-  // 启动时那一次没停成，不耽误巡查别人，下一趟再来。
-  const restarted = startService();
-  pauseBroken = true;
-  try {
-    await restarted.sweep();
-  } finally {
-    pauseBroken = false;
-  }
-  expect(await enabledOf(user.id)).toEqual({
-    [byEmail]: true,
-    [byOldProgram]: true,
-  });
-  await restarted.sweep();
-  expect(await enabledOf(user.id)).toEqual({
-    [byEmail]: true,
-    [byOldProgram]: false,
-  });
-  expect(await enabledOf(other.id)).toEqual({ [theirs]: true });
-});
-
 test("断开时已经批准、还没执行的动作退回重批：原动作和记录都在，写明原因，重新批准才执行；用不到这条的不动", async () => {
   const approvals = createApprovalStore(database);
   const words = createApprovalService(approvals);
@@ -1942,17 +1909,10 @@ test("绑着的熊宝账号注销了，能改绑新的，内容和手机任务�
   const user = await ready(old);
   await user.confirm();
   const task = await phoneTask(user.id);
-  // 绑着旧号时由旧程序建的，没记来源：改绑以后还是说不清，不能算成邮箱安排的。
-  const unrecorded = await routineOf(user.id, null);
-  const arranged = async () => {
-    const [row] = await runAsTenant(user.id, async () =>
-      database.select().from(routines).where(eq(routines.id, unrecorded)),
-    );
-    if (!row) throw new Error("no routine");
-    return (await signInOfWork(database, user.id, row)).via;
-  };
-  expect(await arranged()).toBe("unknown");
   await closeAccount(old, user);
+  // 断开以后退回过旧程序，那时建的没记来源，也还开着：改绑时停下，不会跟着新账号又跑起来。
+  const byEmail = await routineOf(user.id, "own");
+  const unrecorded = await routineOf(user.id, null);
   expect((await user.status()).account).toEqual({
     userName: "旧号",
     disabled: true,
@@ -1980,7 +1940,10 @@ test("绑着的熊宝账号注销了，能改绑新的，内容和手机任务�
     });
   expect(await holderOf(next)).toBe(user.id);
   expect(await holderOf(old)).toBeUndefined();
-  expect(await arranged()).toBe("unknown");
+  expect(await enabledOf(user.id)).toEqual({
+    [byEmail]: true,
+    [unrecorded]: false,
+  });
   const events = await linkedEvents(user.id);
   expect(events.map(({ payload }) => payload)).toContainEqual(
     expect.objectContaining({ replacedClosedAccount: old }),
