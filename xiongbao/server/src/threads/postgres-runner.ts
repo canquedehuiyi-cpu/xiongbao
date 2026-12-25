@@ -981,7 +981,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           throw new ThreadUnavailableError();
         const via = await signIn;
         const endsWithAccount =
-          (via !== "own" || ownAlsoEnds()) && (await cutOnArrival) === false;
+          (await cutOnArrival) === false &&
+          (via !== "own" || (await ownAlsoEnds(tenant)));
         if (
           (await stopped) ||
           ((endsWithAccount ||

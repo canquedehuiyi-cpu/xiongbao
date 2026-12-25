@@ -24,10 +24,12 @@ const KINDS: Partial<Record<PausedWork["kind"], string>> = {
   goal: "长期职责",
   check_in: "主动巡检",
   heartbeat: "员工心跳",
+  board_card: "派给岗位的卡",
 };
 const REASONS: Record<PausedWork["reason"], string> = {
   xiongbao: "用熊宝账号登录安排或改过",
   unknown: "看不出是用哪种方式登录安排或改的",
+  own: "用原来的方式登录安排的，当时只能用熊宝账号登录，所以一起暂停",
 };
 
 function describe(item: PausedWork): string {
@@ -44,6 +46,7 @@ function describe(item: PausedWork): string {
 /** 恢复成了，下一次是什么时候。只有触发时间、又没有下一次的自动任务，多半是一次性的已经错过。 */
 function resumed({ kind, title }: PausedWork, nextRunAt: string | null) {
   if (nextRunAt) return `「${title}」已恢复，下次 ${relativeTime(nextRunAt)}。`;
+  if (kind === "board_card") return `「${title}」已恢复，等岗位上的员工来领。`;
   return kind === "automation"
     ? `「${title}」已恢复，但没有排好的下一次。一次性的如果已经错过，要重新设时间。`
     : `「${title}」已恢复。`;

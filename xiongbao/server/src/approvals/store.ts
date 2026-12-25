@@ -26,6 +26,7 @@ import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
 import {
   DECISION_REVIEW_NEEDED,
   refusedAtCut,
+  reviewNeeded,
   SIGN_IN_AGAIN,
 } from "../xiongbao-account/sign-in";
 import {
@@ -317,7 +318,7 @@ export function createApprovalStore(
       const reviewed = await presentWithOwn(owner);
       return database.transaction(async (tx) => {
         if (await refusedAtCut(tx, owner, signedIn))
-          throw new ApprovalRefusedError(SIGN_IN_AGAIN);
+          throw new ApprovalRefusedError(reviewNeeded(SIGN_IN_AGAIN));
         const [request] = await tx
           .select()
           .from(approvalRequests)
@@ -328,7 +329,7 @@ export function createApprovalStore(
         if (request.status !== "pending")
           throw new ApprovalRefusedError("This request was already decided.");
         if (decision !== "deny" && wasReopened(request) && !reviewed)
-          throw new ApprovalRefusedError(DECISION_REVIEW_NEEDED);
+          throw new ApprovalRefusedError(reviewNeeded(DECISION_REVIEW_NEEDED));
         const handOff = request.action.policy?.behaviour === "hand_off";
         if (handOff && decision !== "handled" && decision !== "deny")
           throw new ApprovalRefusedError(

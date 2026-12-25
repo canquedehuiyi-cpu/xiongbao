@@ -392,7 +392,7 @@ export async function takeBackUndone(
   ownerUserId: string,
   board?: TaskProjector,
 ): Promise<() => void> {
-  const keepOwn = !ownAlsoEnds();
+  const keepOwn = !(await ownAlsoEnds(ownerUserId, transaction));
   await dropWaitingActions(transaction, ownerUserId, { keepOwn });
   await takeBackAcpTurns(transaction, ownerUserId, { keepOwn });
   await holdCards(transaction, ownerUserId);

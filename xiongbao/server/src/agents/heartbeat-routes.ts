@@ -20,7 +20,7 @@ import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import type { HeartbeatStore } from "../heartbeat/store";
 import { runAsTenant } from "../tenant/context";
-import { REOPEN_NEEDS_REVIEW } from "../xiongbao-account/sign-in";
+import { REOPEN_NEEDS_REVIEW, reviewNeeded } from "../xiongbao-account/sign-in";
 import { canManageAgent } from "./profile-policy";
 import type { AgentActor, AgentProfile } from "./profile-types";
 
@@ -78,7 +78,7 @@ export function createHeartbeatRoutes(deps: {
       if (applied.why === "external")
         return context.json({ error: HEARTBEAT_EXTERNAL_REFUSAL }, 400);
       if (applied.why === "needs_review")
-        return context.json({ error: REOPEN_NEEDS_REVIEW }, 403);
+        return context.json({ error: reviewNeeded(REOPEN_NEEDS_REVIEW) }, 403);
       if (applied.why === "not_yours")
         return context.json(
           { error: "这位员工归别人所有，要改请到它主人那里。" },

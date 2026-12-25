@@ -210,7 +210,8 @@ export type GroupStore = {
     agentId: string,
   ): Promise<string>;
   /** A person's message, and its turn. Refuses an id a person may not choose (PERSON_MESSAGE_ID). */
-  submit(turn: GroupTurn): Promise<void>;
+  /** `fromPage`: said on a web page, so a sign-in that cannot be found was taken away by the cut. */
+  submit(turn: GroupTurn, options?: { fromPage?: boolean }): Promise<void>;
   /**
    * The Bot's reply row for this turn, or what became of it: `taken` when the id is held by a row
    * that is not this turn's, so nothing about this Bot's answer is known or can be written.
@@ -871,15 +872,15 @@ export function createGroupStore(
         throw new Error("The Bot's group conversation could not be created.");
       return row.threadId;
     },
-    async submit(turn) {
+    async submit(turn, { fromPage = false } = {}) {
       if (!PERSON_MESSAGE_ID.test(turn.messageId))
         throw new GroupRefusedError(PERSON_MESSAGE_ID_REFUSED);
       const via = await currentSignIn(turn.ownerUserId);
       await database.transaction(async (tx) => {
         await submitGroupTurn(tx, turn);
-        // Said as the person's 熊宝 account was cut. Words about a card may come from a chat app, which
-        // has no sign-in to ask and is not the cut's to stop.
-        if (via !== "unknown" || !turn.taskId)
+        // Said as the person's 熊宝 account was cut. A chat app has no sign-in to ask, and what comes
+        // from one after the cut is not the cut's to stop.
+        if (via !== "unknown" || fromPage)
           await markIfCut(tx, turn.ownerUserId, via, {
             kind: GROUP_TURN_KIND,
             key: turn.messageId,
@@ -3240,8 +3241,11 @@ export function createGroupConversations(deps: {
       owner: string,
       channel: string,
       input: unknown,
-      /** Server code only: the followed card this message is about (`GroupTurn.taskId`). */
-      options?: { taskId?: string },
+      /**
+       * Server code only. `taskId`: the followed card this message is about (`GroupTurn.taskId`).
+       * `fromPage`: see `GroupStore.submit`.
+       */
+      options?: { taskId?: string; fromPage?: boolean },
     ) {
       const body = z
         .strictObject({
@@ -3274,7 +3278,7 @@ export function createGroupConversations(deps: {
           : (named.length ? named : bots).map((bot) => bot.id),
         ...(options?.taskId ? { taskId: options.taskId } : {}),
       };
-      await deps.store.submit(turn);
+      await deps.store.submit(turn, { fromPage: options?.fromPage });
       await deps.activity?.(turn, null, turn.text, `group:${turn.messageId}`);
       return { id: turn.messageId, queued: true };
     },
@@ -3499,6 +3503,7 @@ export function createGroupRoutes(
         context.var.actor.id,
         context.req.param("channelId"),
         await context.req.json(),
+        { fromPage: true },
       ),
       202,
     ),

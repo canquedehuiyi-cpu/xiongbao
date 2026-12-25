@@ -243,6 +243,18 @@ test("聊天软件里来的一轮、别处运行的员工回来转交的，断�
     found[key] = await cutOf(who.id, { kind, key });
   }
   expect(found).toEqual({ before: true, after: false, unknown: false });
+  // 它要求过的转交，本人在断开以后才批准：在做的是那次批准，没有被收回。
+  const approval = { kind: `${kind}.approval`, key: "approved" };
+  await runAsTenant(who.id, () => createWorkQueue(database).offer(approval));
+  const handOn = (key: string) =>
+    runAsTenant(who.id, () =>
+      withQueuedSignIn(approval, who.id, () =>
+        queue.offer({ kind, key, payload: { runId: before.runId } }),
+      ),
+    ).then(() => cutOf(who.id, { kind, key }));
+  expect(await handOn("approved")).toBe(false);
+  await runAsTenant(who.id, () => stopQueuedTurns(database, who.id));
+  expect(await handOn("taken-back")).toBe(true);
   expect(await endedAtCut(who.id, before.runId)).toBe(true);
   expect(await endedAtCut(who.id, after.runId)).toBe(false);
   before.agent.finish();
@@ -309,7 +321,7 @@ test("转交了两层的停下时，话由那个对话自己的员工说", async
   ]);
 });
 
-test("群里刚好撞着断开发出去的一句：不再开始；对着卡片说的可能来自聊天软件，查不到登录的照做", async () => {
+test("网页上的群里刚好撞着断开发出去的一句：不再开始；断开以后从聊天软件里来的照做", async () => {
   const who = await person();
   const channelId = randomUUID();
   await runAsTenant(who.id, () =>
@@ -319,35 +331,30 @@ test("群里刚好撞着断开发出去的一句：不再开始；对着卡片�
   );
   await setCut(who.id);
   const store = createGroupStore(database, randomUUID);
-  const send = async (via: SignedInWith | undefined, taskId?: string) => {
+  const send = async (via?: SignedInWith, fromPage = true) => {
     const messageId = randomUUID();
     await runAsTenant(who.id, () =>
       withSignInFrame(
         async () => (via ? { userId: who.id, via } : NOBODY),
         () =>
-          store.submit({
-            ownerUserId: who.id,
-            channelId,
-            messageId,
-            agentIds: [who.agentId],
-            text: "查一下订单",
-            ...(taskId ? { taskId } : {}),
-          }),
+          store.submit(
+            {
+              ownerUserId: who.id,
+              channelId,
+              messageId,
+              agentIds: [who.agentId],
+              text: "查一下订单",
+            },
+            { fromPage },
+          ),
       ),
     );
     return cutOf(who.id, { kind: GROUP_TURN_KIND, key: messageId });
   };
   expect({
-    gone: await send(undefined),
+    gone: await send(),
     bear: await send("xiongbao"),
     mail: await send("own"),
-    bearOnCard: await send("xiongbao", randomUUID()),
-    chatOnCard: await send(undefined, randomUUID()),
-  }).toEqual({
-    gone: true,
-    bear: true,
-    mail: false,
-    bearOnCard: true,
-    chatOnCard: false,
-  });
+    chat: await send(undefined, false),
+  }).toEqual({ gone: true, bear: true, mail: false, chat: false });
 });

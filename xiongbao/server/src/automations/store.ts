@@ -51,6 +51,7 @@ import {
   arrangedNow,
   mayReopen,
   REOPEN_NEEDS_REVIEW,
+  reviewNeeded,
   type SignedInWith,
 } from "../xiongbao-account/sign-in";
 import {
@@ -965,7 +966,7 @@ export function createAutomationStore(
         }
         if (current.enabled === enabled) return current;
         if (enabled && !reopen(current))
-          throw new AutomationRefusedError(REOPEN_NEEDS_REVIEW);
+          throw new AutomationRefusedError(reviewNeeded(REOPEN_NEEDS_REVIEW));
         if (enabled) {
           /*
            * Switched back on: the breaker's marker is retired, so a later pause by hand is not read

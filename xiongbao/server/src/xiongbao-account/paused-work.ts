@@ -22,6 +22,7 @@ import {
   agents,
   automations,
   automationTriggers,
+  boardCards,
   proactiveSettings,
   responsibilities,
   routines,
@@ -43,9 +44,16 @@ import {
   RoutineRefusedError,
   type RoutineStore,
 } from "../routines/store";
+import type { BoardCardsStore } from "../tasks/claim";
 import { runAsTenant } from "../tenant/context";
 import { presentWithOwn } from "../tenant/sign-in-frame";
-import { linkOf, notOwn } from "./sign-in";
+import {
+  linkOf,
+  notOwn,
+  ownAlsoEnds,
+  ownedAgent,
+  reviewNeeded,
+} from "./sign-in";
 
 /**
  * 熊宝账号断开时停下的任务（{@link pauseAccountWork}），由本人看过以后一件一件恢复。
@@ -62,7 +70,9 @@ export type PausedKind =
   /** 主动巡检，按一个个设置算。 */
   | "check_in"
   /** 员工心跳，id 就是员工的 id。 */
-  | "heartbeat";
+  | "heartbeat"
+  /** 看板上派给岗位、还没人领的卡。 */
+  | "board_card";
 export type PausedWork = {
   kind: PausedKind;
   id: string;
@@ -72,8 +82,8 @@ export type PausedWork = {
   schedule: { cron: string; timezone: string } | null;
   /** 主动巡检和员工心跳隔多少分钟一次；别的没有。 */
   intervalMinutes: number | null;
-  /** 熊宝登录安排的，还是看不出是谁安排的。 */
-  reason: "xiongbao" | "unknown";
+  /** 熊宝登录安排的、看不出是谁安排的，还是原来的登录安排、因为只留了熊宝账号登录才一起停的。 */
+  reason: "xiongbao" | "unknown" | "own";
   /** 空着的是刚好撞上断开、还没来得及关掉的：它到点也不会开工。 */
   pausedAt: Date | null;
 };
@@ -82,7 +92,9 @@ export class NotPausedError extends Error {}
 
 const TITLE_LENGTH = 60;
 const reasonOf = (signedInWith: string | null) =>
-  signedInWith === "xiongbao" ? "xiongbao" : "unknown";
+  signedInWith === "xiongbao" || signedInWith === "own"
+    ? signedInWith
+    : "unknown";
 
 export function createPausedWork(deps: {
   database: Database;
@@ -91,6 +103,7 @@ export function createPausedWork(deps: {
   goals: Pick<ResponsibilityStore, "transition">;
   checkIns: Pick<ProactiveStore, "update">;
   heartbeats: Pick<HeartbeatStore, "apply">;
+  cards: Pick<BoardCardsStore, "reopen">;
   /** 把断开以后还开着的停掉，见 {@link pauseAccountWork}。 */
   pause: (userId: string) => Promise<unknown>;
 }) {
@@ -98,6 +111,8 @@ export function createPausedWork(deps: {
 
   async function list(userId: string): Promise<PausedWork[]> {
     const cut = (await linkOf(database, userId))?.disabled === true;
+    const ownEnds = cut && (await ownAlsoEnds(userId));
+    const unproven = ownEnds ? () => sql`true` : notOwn;
     /** 停下的，加上断开了却还开着的。 */
     const held = (stopped: SQL | undefined, on: SQL, unproven: SQL) =>
       or(stopped, cut ? and(on, unproven) : undefined);
@@ -114,7 +129,7 @@ export function createPausedWork(deps: {
                 isNotNull(routines.accountPausedAt),
               ),
               eq(routines.enabled, true),
-              notOwn(routines),
+              unproven(routines),
             ),
           ),
         )
@@ -132,7 +147,7 @@ export function createPausedWork(deps: {
                 isNotNull(automations.accountPausedAt),
               ),
               eq(automations.enabled, true),
-              notOwn(automations),
+              unproven(automations),
             ),
           ),
         )
@@ -149,7 +164,7 @@ export function createPausedWork(deps: {
                 isNotNull(responsibilities.accountPausedAt),
               ),
               eq(responsibilities.status, "active"),
-              notOwn(responsibilities),
+              unproven(responsibilities),
             ),
           ),
         )
@@ -166,11 +181,26 @@ export function createPausedWork(deps: {
                 isNotNull(proactiveSettings.accountPausedAt),
               ),
               eq(proactiveSettings.enabled, true),
-              notOwn(proactiveSettings),
+              unproven(proactiveSettings),
             ),
           ),
         )
         .orderBy(asc(proactiveSettings.createdAt), asc(proactiveSettings.id));
+      const cardRows = await database
+        .select()
+        .from(boardCards)
+        .where(
+          and(
+            eq(boardCards.ownerUserId, userId),
+            eq(boardCards.status, "open"),
+            held(
+              isNotNull(boardCards.accountPausedAt),
+              isNull(boardCards.accountPausedAt),
+              unproven(boardCards),
+            ),
+          ),
+        )
+        .orderBy(asc(boardCards.createdAt), asc(boardCards.id));
       const agentRows = await database
         .select({
           id: agents.id,
@@ -180,7 +210,7 @@ export function createPausedWork(deps: {
         .from(agents)
         .where(
           and(
-            eq(agents.tenantId, userId),
+            ownedAgent(database, userId),
             sql`${agents.configuration} -> ${HEARTBEAT_KEY}::text is not null`,
           ),
         )
@@ -257,7 +287,8 @@ export function createPausedWork(deps: {
         const beat = heartbeatOf(row.configuration);
         if (!beat) continue;
         const stopped = !beat.enabled && beat.accountPausedAt;
-        const stillOn = cut && beat.enabled && beat.signedInWith !== "own";
+        const stillOn =
+          cut && beat.enabled && (ownEnds || beat.signedInWith !== "own");
         if (!stopped && !stillOn) continue;
         items.push({
           kind: "heartbeat",
@@ -271,6 +302,18 @@ export function createPausedWork(deps: {
           pausedAt: stopped ? new Date(stopped) : null,
         });
       }
+      for (const row of cardRows)
+        items.push({
+          kind: "board_card",
+          id: row.id,
+          title: row.title,
+          instruction: row.detail || null,
+          agentId: null,
+          schedule: null,
+          intervalMinutes: null,
+          reason: reasonOf(row.signedInWith),
+          pausedAt: row.accountPausedAt,
+        });
       return items;
     });
   }
@@ -323,7 +366,11 @@ export function createPausedWork(deps: {
           await deps.automations.setEnabled(id, true);
         else if (kind === "goal")
           await deps.goals.transition(userId, id, "active");
-        else if (kind === "check_in") {
+        else if (kind === "board_card") {
+          // 等岗位上的员工下次醒来领，不马上开工。
+          if (!(await deps.cards.reopen(id))) throw new NotPausedError();
+          return { nextRunAt: null };
+        } else if (kind === "check_in") {
           const opened = await deps.checkIns.update(userId, id, {
             enabled: true,
           });
@@ -344,7 +391,14 @@ export function createPausedWork(deps: {
 export type PausedWorkService = ReturnType<typeof createPausedWork>;
 
 const resumeBody = z.object({
-  kind: z.enum(["routine", "automation", "goal", "check_in", "heartbeat"]),
+  kind: z.enum([
+    "routine",
+    "automation",
+    "goal",
+    "check_in",
+    "heartbeat",
+    "board_card",
+  ]),
   id: z.string().min(1).max(200),
 });
 
@@ -377,7 +431,7 @@ export function createPausedWorkRoutes(deps: {
     if (!(await deps.work.canResume(userId)))
       return context.json(
         {
-          error: "请先退出，用原来的方式重新登录，再来恢复。",
+          error: reviewNeeded("请先退出，用原来的方式重新登录，再来恢复。"),
           code: "own_sign_in",
         },
         403,

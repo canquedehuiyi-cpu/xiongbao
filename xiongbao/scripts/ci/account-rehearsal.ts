@@ -651,9 +651,15 @@ const OURS = [
   "0015_work_signed_in_with",
   "0016_account_paused_at",
   "0017_standing_work_signed_in_with",
+  "0018_board_cards_signed_in_with",
 ];
 const migrationFile = (tag: string) =>
   readFileSync(`server/drizzle/${tag}.sql`, "utf8");
+/** 说明里写的、撤列之前要执行的那一段：清掉记在列以外的来源，退出熊宝账号的登录。 */
+const DROP_ORIGINS =
+  readFileSync("docs/phone-tasks.md", "utf8").match(
+    /<!-- drop-origins:start -->\n```sql\n([\s\S]*?)```/,
+  )?.[1] ?? "";
 const UNDO = `SELECT set_config('app.tenant_id', 'platform', true);
 DELETE FROM public.threads WHERE id LIKE 'phone-task-%';
 ${OURS.toReversed()
@@ -728,7 +734,7 @@ async function rehearse() {
       oldTables.includes(name.split(".")[0] ?? ""),
   );
   same(
-    "多了 0014 的两张表，0015 到 0017 加的列都是空的",
+    "多了 0014 的两张表，0015 到 0018 加的列都是空的",
     [
       OURS.filter((tag) =>
         journal.slice(oldLedger).every((entry) => entry.tag !== tag),
@@ -1016,6 +1022,12 @@ async function rehearse() {
       .status,
     200,
   );
+  // 看板上派给岗位的一张卡，也是用熊宝账号登录着放的；没有到点的心跳，不会有员工来领。
+  const posted = await inUse("/api/board-cards", {
+    title: "整理发票",
+    role: "演练岗位",
+  });
+  same("用熊宝账号登录着往看板上放一张卡", posted.status, 201);
   const beating = `${sql(
     `SET app.tenant_id = 'platform'; SELECT name FROM agents WHERE id = 'avatar-${li.id}';`,
   )}的心跳`;
@@ -1134,7 +1146,11 @@ async function rehearse() {
     [theirs?.now(), weekly?.now(), oldDaily.now()],
     [cut, cutWeekly, ["f"]],
   );
-  const stillPaused = [`${beating} xiongbao`, "慢慢写一段老日报 unknown"];
+  const stillPaused = [
+    `${beating} xiongbao`,
+    "慢慢写一段老日报 unknown",
+    "整理发票 xiongbao",
+  ].sort();
   same(
     "暂停了哪些、为什么，本人看得到",
     [await pausedOf(li), await wakes()],
@@ -1215,9 +1231,15 @@ async function rehearse() {
         })
       ).status,
       await wakes(),
+      (
+        await li.open(`${PAUSED}/resume`, {
+          kind: "board_card",
+          id: posted.json.card.id,
+        })
+      ).json,
       await pausedOf(li),
     ],
-    [200, true, ["慢慢写一段老日报 unknown"]],
+    [200, true, { nextRunAt: null }, ["慢慢写一段老日报 unknown"]],
   );
   // 这一个不通知，看巡查。
   busy.disabled = true;
@@ -1309,6 +1331,22 @@ async function rehearse() {
         .at(-1),
     );
   same("撤之前有手机任务的对话", phoneThreads() > 0, true);
+  same(
+    "说明里有撤列之前要执行的那一段",
+    DROP_ORIGINS.includes("sessions"),
+    true,
+  );
+  sql(DROP_ORIGINS);
+  same(
+    "清完以后没有留下记在列以外的来源，也没有熊宝账号的登录",
+    sql(
+      `SET app.tenant_id = 'platform';
+SELECT (SELECT count(*) FROM agents WHERE configuration -> 'heartbeat' ?| array['signedInWith', 'accountPausedAt'])
+  + (SELECT count(*) FROM work_items WHERE payload ? 'signedInWith')
+  + (SELECT count(*) FROM sessions WHERE signed_in_with IS DISTINCT FROM 'own');`,
+    ),
+    "0",
+  );
   sql(`BEGIN;\n${UNDO}\nCOMMIT;`);
   await start("旧", "撤掉迁移之后，旧版启动");
   same(

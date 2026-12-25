@@ -303,6 +303,27 @@ test("停用时暂停的任务：写明原因，一件一件恢复，服务端�
   list.getByText("盯着竞品");
 });
 
+test("派给岗位的卡也列出来；原来的登录安排的，写明为什么也停了", async () => {
+  link = BOUND_CLOSED;
+  paused = {
+    items: [
+      { ...OLD_GOAL, kind: "board_card", id: "card-1", title: "整理发票" },
+      { ...OLD_GOAL, reason: "own" },
+    ],
+    canResume: true,
+  };
+  const view = draw();
+  const list = within(await view.findByRole("region", { name: "暂停的任务" }));
+  list.getByText("派给岗位的卡 · 看不出是用哪种方式登录安排或改的");
+  list.getByText(
+    "长期职责 · 用原来的方式登录安排的，当时只能用熊宝账号登录，所以一起暂停",
+  );
+  answer = () => Response.json({ nextRunAt: null });
+  await person().click(list.getByRole("button", { name: "恢复「整理发票」" }));
+  await list.findByText("「整理发票」已恢复，等岗位上的员工来领。");
+  expect(posted.at(-1)?.body).toEqual({ kind: "board_card", id: "card-1" });
+});
+
 test("主动巡检和员工心跳写明隔多久一次；不认识的种类也列出来、也能恢复", async () => {
   link = BOUND_CLOSED;
   const kinds: [kind: string, title: string, every: number | null][] = [

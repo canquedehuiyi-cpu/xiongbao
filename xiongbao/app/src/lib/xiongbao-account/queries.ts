@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { automationKeys } from "@/lib/automations/queries";
 import { autonomousKeys } from "@/lib/autonomous/queries";
+import { boardCardKeys } from "@/lib/board-cards/queries";
 import { client } from "@/lib/client";
 import { heartbeatKeys } from "@/lib/heartbeat/queries";
 import { proactiveKeys } from "@/lib/proactive";
@@ -87,6 +88,7 @@ export type PausedWork = {
     | "goal"
     | "check_in"
     | "heartbeat"
+    | "board_card"
     | (string & {});
   id: string;
   title: string;
@@ -94,8 +96,8 @@ export type PausedWork = {
   schedule: { cron: string; timezone: string } | null;
   /** 巡检和心跳隔多少分钟一次，别的没有。 */
   intervalMinutes: number | null;
-  /** 用熊宝账号登录安排的，还是看不出是用哪种登录安排的。 */
-  reason: "xiongbao" | "unknown";
+  /** 用熊宝账号登录安排的、看不出的，还是原来的登录安排、当时只留熊宝账号登录才一起停的。 */
+  reason: "xiongbao" | "unknown" | "own";
   /** 空着的是刚好撞上停用、还没来得及关掉的，它到点也不会开工。 */
   pausedAt: string | null;
 };
@@ -135,6 +137,7 @@ export function resumePausedWorkMutationOptions(queryClient: QueryClient) {
           autonomousKeys.all,
           proactiveKeys.settings,
           heartbeatKeys.all,
+          boardCardKeys.all,
         ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
       ),
   });

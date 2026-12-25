@@ -61,6 +61,7 @@ import {
   arrangedNow,
   mayReopen,
   REOPEN_NEEDS_REVIEW,
+  reviewNeeded,
 } from "../xiongbao-account/sign-in";
 import { describeCron, nextOccurrence, ScheduleRefusedError } from "./schedule";
 
@@ -872,7 +873,7 @@ export function createRoutineStore(database: Database): RoutineStore {
 
       const enabling = patch.enabled === true && !existing.enabled;
       if (enabling && !reopen(existing))
-        throw new RoutineRefusedError(REOPEN_NEEDS_REVIEW);
+        throw new RoutineRefusedError(reviewNeeded(REOPEN_NEEDS_REVIEW));
       if (via && enabling) values.signedInWith = via;
       else if (via && edited) Object.assign(values, afterEdit(existing, via));
 

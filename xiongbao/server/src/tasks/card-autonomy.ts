@@ -13,6 +13,7 @@
  */
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { currentSignIn, withWorkSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
 import type { Delivery } from "./delivery";
 import type { NudgeRuns } from "./nudge-run";
@@ -85,11 +86,22 @@ export function createCardAutonomy(deps: {
       await deps.delivery.track(ownerUserId, taskId, "system");
     } catch (error) {
       // 看板卡开出来了却没跟起来：这张卡放回去，别卡在「已领」。
-      await deps.cards.release(card.id, { clearTask: true }).catch(() => undefined);
+      await deps.cards
+        .release(card.id, { clearTask: true })
+        .catch(() => undefined);
       throw error;
     }
     try {
-      await deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card));
+      // 卡是谁放的、员工是谁叫醒的，两样都是原来的登录，这一轮才算它的。
+      const via =
+        card.signedInWith === "own"
+          ? await currentSignIn(ownerUserId)
+          : card.signedInWith === "xiongbao"
+            ? "xiongbao"
+            : "unknown";
+      await withWorkSignIn(ownerUserId, via, () =>
+        deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card)),
+      );
     } catch (error) {
       logged("board-card-round-not-started", {
         cardId: card.id,

@@ -10,6 +10,7 @@ import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
 import {
   DECISION_REVIEW_NEEDED,
   refusedAtCut,
+  reviewNeeded,
   SIGN_IN_AGAIN,
 } from "../xiongbao-account/sign-in";
 import {
@@ -282,7 +283,7 @@ export function createApprovalQuestions(
       let question: PersonQuestion = parsed.data;
       const outcome = await database.transaction(async (tx) => {
         if (await refusedAtCut(tx, owner, signedIn))
-          throw new ApprovalRefusedError(SIGN_IN_AGAIN);
+          throw new ApprovalRefusedError(reviewNeeded(SIGN_IN_AGAIN));
         const [row] = await tx
           .select()
           .from(workItems)
@@ -293,7 +294,7 @@ export function createApprovalQuestions(
         if (row.finishedAt)
           throw new ApprovalRefusedError("You already answered this question.");
         if (!reviewed && wasReopened(row.payload))
-          throw new ApprovalRefusedError(DECISION_REVIEW_NEEDED);
+          throw new ApprovalRefusedError(reviewNeeded(DECISION_REVIEW_NEEDED));
         claimedTenant = row.tenantId;
         // The question as locked: a park that landed since the read above wrote the card it waits on.
         const lockedQuestion = questionSchema.safeParse(row.payload);

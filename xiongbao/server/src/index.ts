@@ -827,7 +827,7 @@ import {
   createLinkProof,
   createLinkRoutes,
 } from "./xiongbao-account/link-routes";
-import { settleAccountOnly } from "./xiongbao-account/only";
+import { forgetAccountOnly, settleAccountOnly } from "./xiongbao-account/only";
 import {
   createPausedWork,
   createPausedWorkRoutes,
@@ -1436,7 +1436,7 @@ await startupLifecycle.run(async (startup) => {
         }),
       );
     config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
-  }
+  } else await forgetAccountOnly(database);
   const betterAuth =
     !organizationAuth && config.auth
       ? createAuth(
@@ -1514,6 +1514,7 @@ await startupLifecycle.run(async (startup) => {
   configureSignIn({
     database,
     accountOnly: config.xiongbaoAccount?.only === true,
+    initialAdminEmails: config.auth?.initialAdminEmails ?? [],
     sessionOf: async (headers) => (await sessionFor(headers))?.session ?? null,
   });
   const { resolveRequestActor, identifyUser, identifyActor } =
@@ -5441,7 +5442,8 @@ await startupLifecycle.run(async (startup) => {
             await phoneTaskRunner?.cancel(userId);
             // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
             const keepOwn =
-              !ownAlsoEnds() && !(await isAccessRevoked(database, userId));
+              !(await isAccessRevoked(database, userId)) &&
+              !(await ownAlsoEnds(userId));
             await localThreadRunner.stopTenant(userId, { keepOwn });
             // 停下之前的那一刻又排给电脑的，也收回来。
             await runAsTenant(userId, () =>
@@ -7989,6 +7991,7 @@ await startupLifecycle.run(async (startup) => {
           goals: responsibilityStore,
           checkIns: proactiveStore,
           heartbeats: heartbeatStore,
+          cards: boardCardStore,
           pause: pauseWork,
         }),
         requireUser: config.singleUser

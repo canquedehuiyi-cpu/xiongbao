@@ -20,8 +20,9 @@ import { isAccountEmail } from "./identity";
  *
  * 切换以后原来的登录全关，没绑好熊宝账号的人就再也进不来，他的定时任务却还会跑，没有人管得了。所以有一个这样的
  * 人就不切换：原来的登录照旧开着，日志里写明卡在哪里。查过一次、真的切换了，就记在 `enterprise_settings`，之后
- * 重启不再查：那时有人注销是平常事，不能因此又把原来的登录打开。关掉这个设置重启就是退回，记录跟着清掉，下次再
- * 切换要重新查。
+ * 重启不再问 AIGC：那时有人注销是平常事，不能因此又把原来的登录打开。但每次都看有没有没绑的人：切换着的时候注册
+ * 不了，有就是中途退回过旧版或关过这个功能，那期间用邮箱注册的，这时不算切换过，要重新查。关掉这个设置，或者整个
+ * 不配熊宝账号，重启就是退回，记录跟着清掉。
  */
 export const ACCOUNT_ONLY_SETTING = "xiongbao_account_only";
 const AT_ONCE = 10;
@@ -43,12 +44,11 @@ type Deps = {
   initialAdminEmails: readonly string[];
 };
 
-/** 切换以后会进不来的人。空的才可以切换。 */
-export async function accountOnlyBlockers({
+/** 切换前靠原来的登录进来的人，和他们绑的熊宝账号。 */
+async function affectedPeople({
   database,
-  client,
   initialAdminEmails,
-}: Deps): Promise<AccountOnlyBlocker[]> {
+}: Pick<Deps, "database" | "initialAdminEmails">) {
   const people = await asPlatform(() =>
     database
       .select({
@@ -66,14 +66,32 @@ export async function accountOnlyBlockers({
       .orderBy(asc(users.id)),
   );
   // 本来就只有熊宝账号一种登录的人，切不切换对他没有区别。
-  const affected = people.filter(
+  return people.filter(
     ({ email }) =>
       !isAccountEmail(email) && !isConfiguredAdmin(email, initialAdminEmails),
   );
+}
+
+const unlinkedOf = (
+  people: Awaited<ReturnType<typeof affectedPeople>>,
+): AccountOnlyBlocker[] =>
+  people
+    .filter(({ accountId }) => !accountId)
+    .map(({ userId }) => ({ userId, reason: "unlinked" }));
+
+/**
+ * 切换以后会进不来的人。空的才可以切换。
+ *
+ * 一批里有 AIGC 没答上来的，后面的就不再问了，都算不知道：启动时不能一个个等到超时。
+ */
+export async function accountOnlyBlockers(
+  deps: Deps,
+): Promise<AccountOnlyBlocker[]> {
+  const { client } = deps;
+  const affected = await affectedPeople(deps);
   const reasonFor = async (
-    accountId: string | null,
+    accountId: string,
   ): Promise<AccountOnlyBlocker["reason"] | null> => {
-    if (!accountId) return "unlinked";
     try {
       return (await client.user(accountId)).disabled ? "closed" : null;
     } catch (error) {
@@ -82,19 +100,32 @@ export async function accountOnlyBlockers({
       throw error;
     }
   };
-  const blockers: AccountOnlyBlocker[] = [];
-  for (let from = 0; from < affected.length; from += AT_ONCE)
-    for (const found of await Promise.all(
-      affected
-        .slice(from, from + AT_ONCE)
-        .map(async ({ userId, accountId }) => ({
-          userId,
-          reason: await reasonFor(accountId),
-        })),
-    ))
-      if (found.reason)
-        blockers.push({ userId: found.userId, reason: found.reason });
+  const blockers = unlinkedOf(affected);
+  const linked = affected.flatMap(({ userId, accountId }) =>
+    accountId ? [{ userId, accountId }] : [],
+  );
+  let silent = false;
+  for (let from = 0; from < linked.length; from += AT_ONCE) {
+    const batch = await Promise.all(
+      linked.slice(from, from + AT_ONCE).map(async ({ userId, accountId }) => ({
+        userId,
+        reason: silent ? ("unverified" as const) : await reasonFor(accountId),
+      })),
+    );
+    for (const { userId, reason } of batch)
+      if (reason) blockers.push({ userId, reason });
+    silent ||= batch.some(({ reason }) => reason === "unverified");
+  }
   return blockers;
+}
+
+/** 当作没有切换过。没有配熊宝账号的部署，启动时也清一次。 */
+export async function forgetAccountOnly(database: Database): Promise<void> {
+  await asPlatform(() =>
+    database
+      .delete(enterpriseSettings)
+      .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
+  );
 }
 
 /** 启动时问一次：这次能不能只留熊宝账号登录。`requested` 是部署设的。 */
@@ -103,13 +134,21 @@ export async function settleAccountOnly(
   requested: boolean,
 ): Promise<{ only: boolean; blockers: AccountOnlyBlocker[] }> {
   const { database } = deps;
-  const row = eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING);
   if (!requested) {
-    await asPlatform(() => database.delete(enterpriseSettings).where(row));
+    await forgetAccountOnly(database);
     return { only: false, blockers: [] };
   }
+  // 有没绑的人就一定不切换，不用再等 AIGC 答别的人。
+  const unlinked = unlinkedOf(await affectedPeople(deps));
+  if (unlinked.length > 0) {
+    await forgetAccountOnly(database);
+    return { only: false, blockers: unlinked };
+  }
   const [switched] = await asPlatform(() =>
-    database.select({ one: sql`1` }).from(enterpriseSettings).where(row),
+    database
+      .select({ one: sql`1` })
+      .from(enterpriseSettings)
+      .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
   );
   if (switched) return { only: true, blockers: [] };
   const blockers = await accountOnlyBlockers(deps);

@@ -19,6 +19,7 @@ import {
   arrangedNow,
   mayReopen,
   REOPEN_NEEDS_REVIEW,
+  reviewNeeded,
 } from "../xiongbao-account/sign-in";
 import { NEVER_STARTED, RESPONSIBILITY_RUN_KIND } from "./engine";
 import {
@@ -297,7 +298,9 @@ export function createResponsibilityStore(
             "A completed goal can't be resumed. Create a new goal.",
           );
         if (status === "active" && !reopen(existing))
-          throw new ResponsibilityRefusedError(REOPEN_NEEDS_REVIEW);
+          throw new ResponsibilityRefusedError(
+            reviewNeeded(REOPEN_NEEDS_REVIEW),
+          );
         const [row] = await transaction
           .update(responsibilities)
           .set({

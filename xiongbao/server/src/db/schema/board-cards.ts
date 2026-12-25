@@ -42,10 +42,16 @@ export const boardCards = pgTable(
       onDelete: "set null",
     }),
     claimedAt: timestamp("claimed_at", { withTimezone: true }),
-    taskId: uuid("task_id").references(() => tasks.id, { onDelete: "set null" }),
+    taskId: uuid("task_id").references(() => tasks.id, {
+      onDelete: "set null",
+    }),
     /** 被领过几次：领了却做失败的卡放回去重领，有上限。 */
     claimCount: integer("claim_count").notNull().default(0),
     createdBy: text("created_by").notNull(),
+    /** 凭哪种登录放的（0018，`xiongbao-account/sign-in.ts`）；空着的看不出。 */
+    signedInWith: text("signed_in_with"),
+    /** 熊宝账号断开时替本人停的时间；停着的没人来领，复核过就清空。 */
+    accountPausedAt: timestamp("account_paused_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

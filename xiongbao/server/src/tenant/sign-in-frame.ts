@@ -10,6 +10,8 @@ export type SignInFrame = {
   unattended?: true;
   /** 熊宝账号断开时已经收回的：以后都不再开新的一轮，账号恢复或换绑了也一样。 */
   stopped?: true;
+  /** 在做队列里的一项：断开时该不该收回，那一项自己记着，不用再看是哪一轮要做的。 */
+  queued?: true;
 };
 
 export const NOBODY: SignInFrame = { userId: "", via: "unknown" };
@@ -48,7 +50,11 @@ export const withWorkSignIn = <T>(
 export type QueuedItem = { kind: string; key: string };
 
 const queue: {
-  stoppedAtCut?: (item: QueuedItem, via?: SignedInWith) => Promise<boolean>;
+  stoppedAtCut?: (
+    item: QueuedItem,
+    userId: string,
+    via?: SignedInWith,
+  ) => Promise<boolean>;
 } = {};
 
 /** 启动时接上怎么认出断开前就排着队的（`xiongbao-account/sign-in.ts`）。 */
@@ -70,11 +76,11 @@ export const withQueuedSignIn = <T>(
     async () =>
       typeof kind === "string" &&
       typeof key === "string" &&
-      (await queue.stoppedAtCut?.({ kind, key }, via))
+      (await queue.stoppedAtCut?.({ kind, key }, userId, via))
         ? { userId, via: "xiongbao", stopped: true }
         : via
           ? { userId, via, unattended: true }
-          : NOBODY,
+          : { ...NOBODY, queued: true },
     work,
   );
 

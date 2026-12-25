@@ -288,12 +288,18 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       return skipped("capped");
 
     // 认领看板上派给自己岗位的卡（不用模型）；清单是空的又没有卡可领，这一次就什么都不做、什么都不留。
-    const claimed = deps.claimCards
-      ? await deps
-          .claimCards({
-            ownerUserId: payload.ownerUserId,
-            agentId: payload.agentId,
-          })
+    const { claimCards } = deps;
+    const claim = async () =>
+      claimCards?.({
+        ownerUserId: payload.ownerUserId,
+        agentId: payload.agentId,
+      });
+    const claimed = claimCards
+      ? await (signIn
+          ? withWorkSignIn(payload.ownerUserId, signIn.via, claim)
+          : claim()
+        )
+          .then((count) => count ?? 0)
           .catch((error: unknown) => {
             logged("heartbeat-claim-failed", {
               reason: error instanceof Error ? error.name : "UnknownError",
