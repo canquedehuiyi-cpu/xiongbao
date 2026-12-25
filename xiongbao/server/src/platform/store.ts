@@ -93,7 +93,7 @@ export async function restoreTenant(
       .where(eq(users.id, userId))
       .limit(1);
     if (!user) return false;
-    // Before the ban goes, so that nothing it had stopped starts again by itself.
+    // Before the ban goes, so that nothing handed out before it works again.
     await endEarlierAccess(database, userId);
     await database
       .delete(revokedAccess)

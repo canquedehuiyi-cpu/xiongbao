@@ -63,6 +63,7 @@ export function createAcpModelAccess(options: {
           tenantId,
           agentId,
           threadId,
+          after: voidBefore,
         });
         return {
           baseUrl,

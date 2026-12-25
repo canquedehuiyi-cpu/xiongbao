@@ -713,7 +713,11 @@ import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
 import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
-import { accessHeldSince, isAccessRevoked } from "./tenant/access";
+import {
+  accessHeldSince,
+  isAccessRevoked,
+  unpairComputers,
+} from "./tenant/access";
 import {
   asPlatform,
   capabilityFor,
@@ -1327,7 +1331,8 @@ await startupLifecycle.run(async (startup) => {
               by,
             ),
           ),
-        devices: () => deviceStore.unpairAll(userId),
+        devices: () =>
+          runAsTenant(userId, () => unpairComputers(database, userId)),
       }),
   );
   const identityProviderStore = createIdentityProviderStore(database);

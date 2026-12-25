@@ -16,10 +16,12 @@ import {
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
 import { automationFiringInitiator } from "../src/automations/waker-executor";
+import { reconcileDirectoryState } from "../src/auth/scim";
 import { MAX_SESSION_AGE_MS } from "../src/content/token";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  channels,
   registeredDevices,
   responsibilities,
   responsibilityEvents,
@@ -35,7 +37,11 @@ import { createDeviceStore } from "../src/devices/store";
 import { retireOwnedAccounts } from "../src/identity/retire";
 import { createPeopleStore } from "../src/people/store";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
-import { isAccessRevoked, LONGEST_PASS_MS } from "../src/tenant/access";
+import {
+  isAccessRevoked,
+  LONGEST_PASS_MS,
+  unpairComputers,
+} from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -150,6 +156,15 @@ test("a banned workspace's device token stops being accepted, so its queue canno
   expect(restored?.deviceId).toBe(`dev-${suite}`);
 });
 
+/** Back to the token the cases below hold. */
+const pairedAgain = () =>
+  runAsTenant(tenant, () =>
+    database
+      .update(registeredDevices)
+      .set({ tokenHash: createHash("sha256").update(token).digest("hex") })
+      .where(eq(registeredDevices.tenantId, tenant)),
+  );
+
 /*
  * Which of the two it was decides what the return brings back. A suspension is a pause: the computer
  * reconnects by itself. A removal is for good: whoever is let back in pairs the computer again, and
@@ -161,7 +176,8 @@ test("a suspended person's computer comes back with them, a removed person's has
     const { retired } = await retireOwnedAccounts({
       plugins: async () => ({ retired: 0 }),
       identities: async () => 0,
-      devices: () => devices.unpairAll(userId),
+      devices: () =>
+        runAsTenant(userId, () => unpairComputers(database, userId)),
     });
     return { retired };
   });
@@ -192,16 +208,39 @@ test("a suspended person's computer comes back with them, a removed person's has
   expect((await devices.deviceForToken(paired?.token ?? ""))?.deviceId).toBe(
     `dev-${suite}`,
   );
-  // Back to the token the cases below hold.
-  await runAsTenant(tenant, () =>
-    database
-      .update(registeredDevices)
-      .set({ tokenHash: createHash("sha256").update(token).digest("hex") })
-      .where(eq(registeredDevices.tenantId, tenant)),
-  );
+  await pairedAgain();
 });
 
-test("a pairing code from before a suspension pairs nothing after it", async () => {
+test("a computer of somebody the directory deactivated stays unpaired, even if nothing after the ban ran", async () => {
+  await seed();
+  const [row] = await runAsTenant(tenant, () =>
+    database
+      .select({
+        deviceId: registeredDevices.deviceId,
+        name: registeredDevices.name,
+      })
+      .from(registeredDevices)
+      .where(eq(registeredDevices.tenantId, tenant)),
+  );
+  // No enterprise controls here, as after a restart between the two: the ban is all there is.
+  const directory = (active: boolean) =>
+    runAsTenant("platform", () =>
+      reconcileDirectoryState(
+        { database, initialAdminEmails: [] },
+        { userId: tenant, active },
+      ),
+    );
+  await directory(false);
+  expect(await isAccessRevoked(database, tenant)).toBe(true);
+  await directory(true);
+  expect(await isAccessRevoked(database, tenant)).toBe(false);
+  expect(await devices.deviceForToken(token)).toBeNull();
+  // Still listed as it was, for the pairing that brings it back.
+  expect(await devices.list(tenant)).toMatchObject([row ?? {}]);
+  await pairedAgain();
+});
+
+test("a pairing code from before a suspension pairs nothing during it nor after it", async () => {
   await seed();
   const pair = (code: string) =>
     devices.redeemPairCode({
@@ -211,14 +250,50 @@ test("a pairing code from before a suspension pairs nothing after it", async () 
       platform: null,
     });
   const { code } = await devices.mintPairCode(tenant, tenant);
+  const tried = await devices.mintPairCode(tenant, tenant);
   await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  // Typed while the account is off: a computer let in then would come alive with the restore.
+  expect(await pair(tried.code)).toBeNull();
   await restoreTenant(database, tenant);
+  expect(await pair(tried.code)).toBeNull();
   expect(await pair(code)).toBeNull();
   const fresh = await devices.mintPairCode(tenant, tenant);
   expect(await pair(fresh.code)).not.toBeNull();
 });
 
-test("a phone signed in before a suspension is sent nothing until it signs in again", async () => {
+test("a chat account's linking code from before a suspension links nothing after it", async () => {
+  await seed();
+  const deliveries = createDeliveryStore(database);
+  const [agentId, channelId] = [`bot-${suite}`, `chat-${suite}`];
+  await runAsTenant(tenant, async () => {
+    await database.insert(agents).values({
+      id: agentId,
+      name: "Linked",
+      type: "built_in",
+      configuration: {},
+    });
+    await database
+      .insert(channels)
+      .values({ id: channelId, name: "Linked", description: "" });
+  });
+  const code = () =>
+    runAsTenant(tenant, () =>
+      deliveries.challenge(
+        { ownerUserId: tenant, channelId, agentId, threadId: `th-${suite}` },
+        "slack",
+        null,
+      ),
+    );
+  const consume = (id: string) =>
+    runAsTenant(tenant, () => deliveries.consumeChallenge(id, tenant));
+  const before = await code();
+  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await restoreTenant(database, tenant);
+  expect(await consume(before)).toBe(false);
+  expect(await consume(await code())).toBe(true);
+});
+
+test("a phone signed in before a suspension is sent nothing until its notifications are switched on again", async () => {
   await seed();
   const deliveries = createDeliveryStore(database);
   const register = () =>

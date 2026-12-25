@@ -10,7 +10,7 @@ import {
   users,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
-import { isAccessRevoked } from "../tenant/access";
+import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 
 /**
@@ -223,13 +223,6 @@ export type DeviceStore = {
     trusted: boolean,
   ) => Promise<AppTrustResult>;
   remove: (tenantId: string, id: string) => Promise<boolean>;
-  /**
-   * Every machine of a person removed for good stops being theirs to reach: none of the tokens handed
-   * out opens anything again, also not once they are let back in. The machines stay listed, with the
-   * folders and the employees tied to them, and pairing one again carries on where it was. Returns how
-   * many there were.
-   */
-  unpairAll: (tenantId: string) => Promise<number>;
 };
 
 function mintCode(): string {
@@ -420,6 +413,8 @@ export function createDeviceStore(
                 eq(devicePairCodes.code, input.code.trim().toUpperCase()),
                 isNull(devicePairCodes.usedAt),
                 gt(devicePairCodes.expiresAt, new Date()),
+                // A computer let in during a ban would come alive the moment it is lifted.
+                accessNotRevoked(devicePairCodes.tenantId),
               ),
             )
             .returning({
@@ -671,22 +666,6 @@ export function createDeviceStore(
       );
       if (removed) revoke({ tenantId, deviceId: removed.deviceId });
       return Boolean(removed);
-    },
-
-    async unpairAll(tenantId) {
-      const unpaired = await runAsTenant(tenantId, () =>
-        database
-          .update(registeredDevices)
-          // The hash of a token nobody was ever given.
-          .set({
-            tokenHash: hashDeviceToken(mintDeviceToken()),
-            updatedAt: new Date(),
-          })
-          .where(eq(registeredDevices.tenantId, tenantId))
-          .returning({ deviceId: registeredDevices.deviceId }),
-      );
-      for (const { deviceId } of unpaired) revoke({ tenantId, deviceId });
-      return unpaired.length;
     },
   };
 }

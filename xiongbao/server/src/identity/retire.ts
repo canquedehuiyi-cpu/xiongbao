@@ -152,6 +152,12 @@ export async function retireOwnedAccounts(retirers: {
 }): Promise<{ retired: number }> {
   const failures: Array<{ part: string; error: unknown }> = [];
   let retired = 0;
+  // First, since the others can wait on a vendor: a computer paired anew by then would be unpaired too.
+  try {
+    await retirers.devices?.();
+  } catch (error) {
+    failures.push({ part: "paired computers", error });
+  }
   try {
     retired += (await retirers.plugins()).retired;
   } catch (error) {
@@ -161,11 +167,6 @@ export async function retireOwnedAccounts(retirers: {
     retired += await retirers.identities();
   } catch (error) {
     failures.push({ part: "linked accounts", error });
-  }
-  try {
-    await retirers.devices?.();
-  } catch (error) {
-    failures.push({ part: "paired computers", error });
   }
   if (failures.length === 1) throw failures[0]?.error;
   if (failures.length > 1)

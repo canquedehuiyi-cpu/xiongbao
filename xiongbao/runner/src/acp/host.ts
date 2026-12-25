@@ -105,9 +105,9 @@ import { permissionFacts } from "./paths";
  * temporary folder that is deleted when its process goes away, never the owner's `~/.codex`. The
  * pass lives in the process's environment, so a process is kept only while it is still good: one that
  * has run to within `MODEL_REFRESH_MS` of its pass's expiry, and is idle, is replaced by the next open
- * that brings a new one, and so is an idle one whose pass that open says is void (`voidBefore`). An
- * open with no `model` (an older server, an employee with no model of its own) starts the agent on the
- * owner's own settings, as before.
+ * that brings a new one, and one whose pass that open says is void (`voidBefore`) is replaced even in
+ * the middle of a turn. An open with no `model` (an older server, an employee with no model of its own)
+ * starts the agent on the owner's own settings, as before.
  *
  * SESSIONS. Each employee's session id for a thread is remembered for the life of the runner. When a new process
  * starts for a thread and the agent can load sessions, the remembered id (else the server's
@@ -955,19 +955,23 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
     ]);
     let proc = procs.get(thread.open.agentId);
     // The pass is in the process's environment and cannot be renewed there: an idle process whose pass
-    // is nearly spent, or void, is replaced when the open brings a new one.
+    // is nearly spent is replaced when the open brings a new one. One whose pass is void is replaced
+    // at once, whatever it is doing: nothing in it reaches the model again.
     const model = thread.open.model;
     const spent =
       proc !== undefined &&
       proc.busy === 0 &&
       model !== undefined &&
       proc.modelToken !== model.token &&
-      ((proc.modelExpiresAt !== undefined &&
-        (deps.now ?? Date.now)() > proc.modelExpiresAt - MODEL_REFRESH_MS) ||
-        (model.voidBefore ?? 0) > (proc.modelVoidBefore ?? 0));
+      proc.modelExpiresAt !== undefined &&
+      (deps.now ?? Date.now)() > proc.modelExpiresAt - MODEL_REFRESH_MS;
+    const voided = (model?.voidBefore ?? 0) > (proc?.modelVoidBefore ?? 0);
     if (
       proc &&
-      (proc.key !== key || spent || (proc.client && !proc.client.alive))
+      (proc.key !== key ||
+        spent ||
+        voided ||
+        (proc.client && !proc.client.alive))
     ) {
       void retire(proc);
       proc = undefined;

@@ -1,7 +1,8 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Context, MiddlewareHandler } from "hono";
 import type { Database } from "../db/client";
 import { userRoles } from "../db/schema";
+import { accessNotRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 import type { XiongBaoRole } from "./roles";
 
@@ -46,7 +47,13 @@ export function createRoleRepository(database: Database): RoleRepository {
       const records = await database
         .select({ role: userRoles.role })
         .from(userRoles)
-        .where(eq(userRoles.userId, userId));
+        /*
+         * Nobody has a role while their account is off. A ban deletes the sign-ins there are; one
+         * being written at that very moment is not among them, and this is what it runs into.
+         */
+        .where(
+          and(eq(userRoles.userId, userId), accessNotRevoked(userRoles.userId)),
+        );
 
       return records.map((record) => record.role);
     },

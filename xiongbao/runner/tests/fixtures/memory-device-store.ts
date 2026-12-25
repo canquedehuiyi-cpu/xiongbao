@@ -104,13 +104,6 @@ export function memoryDeviceStore() {
       }
       return false;
     },
-    async unpairAll(tenantId) {
-      const mine = [...devices.values()].filter(
-        (device) => device.tenantId === tenantId,
-      );
-      for (const device of mine) device.tokenHash = hash(crypto.randomUUID());
-      return mine.length;
-    },
   };
   return { store, devices };
 }

@@ -767,6 +767,29 @@ describe("what acp.open carries", () => {
     expect(claude?.wire).toBe("messages");
   });
 
+  test("a pass given after a return is never void itself, also from a server whose clock is behind", async () => {
+    const clock = { at: 1_800_000_000_000 };
+    const passes = createAgentModelTokens({
+      encryptionKey: KEY,
+      now: () => clock.at,
+    });
+    const returned = { at: clock.at + 5_000 };
+    const access = createAcpModelAccess({
+      tokens: passes,
+      baseUrl: "https://xiongbao.test/api/agent-model",
+      boundModel: async () => "deepseek-chat",
+      voidBefore: async () => returned.at,
+    });
+    const issuedAt = async () => {
+      const open = await access.issue({ ...who, harness: "codex" });
+      expect(open?.voidBefore).toBe(returned.at);
+      return passes.verify(open?.token)?.issuedAt ?? 0;
+    };
+    expect(await issuedAt()).toBeGreaterThan(returned.at);
+    clock.at = returned.at + 60_000;
+    expect(await issuedAt()).toBe(clock.at);
+  });
+
   test("nothing for Hermes or the owner's own agent, an employee with no model, or a server nobody can reach", async () => {
     const base = "https://xiongbao.test/api/agent-model";
     expect(

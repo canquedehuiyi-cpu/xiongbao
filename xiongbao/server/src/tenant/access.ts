@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   type AnyColumn,
   and,
@@ -9,8 +10,12 @@ import {
 } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
+  chatLinkCodes,
+  deliveryChallenges,
   devicePairCodes,
+  identityLinkChallenges,
   pushDevices,
+  registeredDevices,
   revokedAccess,
   sessions,
   users,
@@ -70,22 +75,25 @@ export const accessNotRevoked = (userId: AnyColumn): SQL =>
 /*
  * GIVING ACCESS BACK OPENS THE DOOR, AND NOTHING ELSE.
  *
- * A ban is a row, and lifting it deletes the row, so on its own everything the ban had stopped would
- * start working again: the pass an external employee's agent still holds, the page of an employee's
- * work left open in a browser, a desktop sign-in code not used yet. Whoever holds one of those from
- * before the ban has proved nothing since. So the moment access was given back is kept, and what was
- * handed out before it is refused from then on; the person signs in again, and their employees are
- * given new passes by the next conversation.
+ * A ban is a row, and lifting it deletes the row, so on its own everything handed out before the ban
+ * would work again: the pass an external employee's agent still holds, the page of an employee's work
+ * left open in a browser, a code nobody has used yet. Whoever holds one of those has proved nothing
+ * since. So the codes and sign-ins there are end with the ban, the moment access was given back is
+ * kept, and a pass or a page from before it is refused from then on. The person signs in again, and
+ * their employees get new passes with the next turn that starts. Work that was already waiting is not
+ * dropped: once its computer is connected again it goes on, on a new pass.
  *
  * This is the same for every way of taking a whole account away, temporary or for good. What differs
- * between those is what else is lost: a suspension leaves connections, paired computers and schedules
- * where they were; a removal and a directory's deactivation retire what the person had connected, and
- * their computers have to be paired again (`retireOwnedAccounts`, identity/retire.ts).
+ * between those is what else is lost. A suspension leaves connections and paired computers where they
+ * were, and switches the person's routines off for them to switch on again (`suspendTenant`). A removal
+ * and a directory's deactivation retire the apps and outside accounts the person had connected, and
+ * their computers have to be paired again (`retireOwnedAccounts`, identity/retire.ts); a chat account
+ * they had bound to dispatch from stays bound, and is refused only while they are out.
  */
 
 /**
- * The longest anything handed out without a row of its own stays good: a model pass and a chain of
- * page renewals, both twelve hours. The moment of a return is of no use after that.
+ * How long the moment of a return is kept: as long as the two things compared with it can last, a model
+ * pass and a chain of page renewals, both twelve hours.
  */
 export const LONGEST_PASS_MS = 12 * 60 * 60 * 1000;
 
@@ -115,7 +123,8 @@ export async function endEarlierAccess(
             sql`position(${`"userId":${JSON.stringify(userId)}`} in ${verifications.value}) > 0`,
           ),
         );
-      // Nor does a code that pairs a computer: whoever types it holds the computer's end from then on.
+      // Nor do the codes that pair a computer or bind a chat account: whoever sends one is the other end
+      // of it from then on.
       await transaction
         .delete(devicePairCodes)
         .where(
@@ -124,7 +133,27 @@ export async function endEarlierAccess(
             isNull(devicePairCodes.usedAt),
           ),
         );
-      // A phone signed in back then is signed out: it is sent no more answers until it signs in again.
+      await transaction
+        .delete(chatLinkCodes)
+        .where(
+          and(
+            eq(chatLinkCodes.userId, userId),
+            isNull(chatLinkCodes.consumedAt),
+          ),
+        );
+      await transaction
+        .delete(deliveryChallenges)
+        .where(
+          and(
+            eq(deliveryChallenges.ownerUserId, userId),
+            isNull(deliveryChallenges.consumedAt),
+          ),
+        );
+      await transaction
+        .delete(identityLinkChallenges)
+        .where(eq(identityLinkChallenges.userId, userId));
+      // A phone signed in back then is signed out, and is sent nothing until its notifications are
+      // switched on again there.
       await transaction
         .update(pushDevices)
         .set({ enabled: false })
@@ -141,6 +170,23 @@ export async function endEarlierAccess(
         .onConflictDoUpdate({ target: verifications.id, set: kept });
     }),
   );
+}
+
+/**
+ * Unpair every computer of somebody removed for good: none of the tokens handed out opens anything
+ * again, also not once they are let back in, and an open connection is closed by the check it is asked
+ * within the second (`validateConnections`, devices/channel.ts). The computers stay listed, with their
+ * folders and the employees tied to them, and pairing one again carries on where it was.
+ */
+export async function unpairComputers(
+  database: Pick<Database, "update">,
+  userId: string,
+): Promise<void> {
+  await database
+    .update(registeredDevices)
+    // Not the hash of any token.
+    .set({ tokenHash: `unpaired:${randomUUID()}`, updatedAt: new Date() })
+    .where(eq(registeredDevices.tenantId, userId));
 }
 
 /** When this person was last let back in, or undefined when nothing handed out can predate it. */

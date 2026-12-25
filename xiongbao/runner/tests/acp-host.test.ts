@@ -2114,6 +2114,40 @@ test("a process whose pass was made void is replaced once by the next open, howe
   expect(t.spawns).toHaveLength(3);
 }, 30_000);
 
+test("a process whose pass was made void is replaced even while a turn of it is waiting", async () => {
+  const at = Date.now();
+  const t = setup(
+    {
+      modes: ASK_MODES,
+      turns: [{ steps: [{ update: chunk("busy") }, { waitForCancel: true }] }],
+    },
+    { tempRoot: tempRootFor("codex-home-void-busy"), idleMs: 60_000 },
+  );
+  t.host.attach(t.send);
+  const expiresAt = at + 12 * 60 * 60 * 1000;
+  await t.host.handle(codexOpen("th_1", codexModel({ expiresAt })));
+  await t.host.handle(prompt("th_1", "turn_1"));
+  await waitFor(() => ofType(t.frames, "acp.update").length === 1, 15_000);
+  // A new pass alone is no reason to cut it off: the one it holds still works.
+  await t.host.handle(
+    codexOpen("th_2", codexModel({ expiresAt, token: "xbm_pass-two" })),
+  );
+  await waitFor(() => ofType(t.frames, "acp.session").length === 2, 15_000);
+  expect(t.spawns).toHaveLength(1);
+  expect(ended(t.frames, "turn_1")).toBe(false);
+  // The account was disabled and restored: nothing in that process reaches the model again.
+  await t.host.handle(
+    codexOpen(
+      "th_3",
+      codexModel({ expiresAt, token: "xbm_pass-three", voidBefore: at + 1 }),
+    ),
+  );
+  await waitFor(() => ofType(t.frames, "acp.session").length === 3, 15_000);
+  expect(t.spawns).toHaveLength(2);
+  expect(t.spawns[1]?.env.XIONGBAO_AGENT_MODEL_TOKEN).toBe("xbm_pass-three");
+  await waitFor(() => ended(t.frames, "turn_1"));
+}, 30_000);
+
 test("a process whose pass is nearly spent is replaced by the next open that brings a new one; a fresh one is kept", async () => {
   const clock = { at: 1_800_000_000_000 };
   const tempRoot = tempRootFor("codex-home-refresh");

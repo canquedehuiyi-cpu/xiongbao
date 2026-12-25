@@ -43,7 +43,13 @@ export type AgentModelClaims = {
 };
 
 export type AgentModelTokens = {
-  issue(claims: { tenantId: string; agentId: string; threadId: string }): {
+  issue(claims: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    /** Passes issued up to this moment are void, so this one is later, whatever this clock says. */
+    after?: number | undefined;
+  }): {
     token: string;
     expiresAt: number;
   };
@@ -93,8 +99,8 @@ export function createAgentModelTokens(options: {
   };
 
   return {
-    issue({ tenantId, agentId, threadId }) {
-      const issuedAt = now();
+    issue({ tenantId, agentId, threadId, after }) {
+      const issuedAt = Math.max(now(), after === undefined ? 0 : after + 1);
       const expiresAt = issuedAt + ttlMs;
       const payload = Buffer.from(
         JSON.stringify({

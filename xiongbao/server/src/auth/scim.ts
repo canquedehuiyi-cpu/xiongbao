@@ -10,8 +10,9 @@
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
- *   deny-lists the address, retires every connector credential they granted, and stops their Bots'
- *   computers. Reactivating them lifts a deny-list entry SCIM wrote, never one an administrator did.
+ *   deny-lists the address, unpairs their own computers, retires every connector credential they
+ *   granted, and stops their Bots' computers. Reactivating them lifts a deny-list entry SCIM wrote,
+ *   never one an administrator did.
  *
  * `SCIM_BEARER_TOKEN_NEXT` is accepted alongside the current token for rotation. Off entirely when
  * `SCIM_BEARER_TOKEN` is unset.
@@ -22,7 +23,7 @@ import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { revokedAccess, userRoles, users } from "../db/schema";
-import { endEarlierAccess } from "../tenant/access";
+import { endEarlierAccess, unpairComputers } from "../tenant/access";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { roleForEmail } from "./roles";
 
@@ -86,6 +87,8 @@ export async function reconcileDirectoryState(
       .values({ email: normalized, revokedBy: by })
       .onConflictDoNothing()
       .returning({ email: revokedAccess.email });
+    // Not left to the part below, which a restart loses: a reactivation would find them as they were.
+    await runAsTenant(tenant, () => unpairComputers(deps.database, tenant));
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         await enterpriseControls()?.offboard(tenant, by);
@@ -120,7 +123,7 @@ export async function reconcileDirectoryState(
     .limit(1);
   // An administrator's removal stands until an administrator lifts it.
   if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
-    // Before the ban goes, so that nothing it had stopped starts again by itself.
+    // Before the ban goes, so that nothing handed out before it works again.
     await endEarlierAccess(deps.database, state.userId);
     await deps.database
       .delete(revokedAccess)

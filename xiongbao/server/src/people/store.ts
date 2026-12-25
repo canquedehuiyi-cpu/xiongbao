@@ -358,7 +358,7 @@ export function createPeopleStore(
         .limit(1);
       if (!user) return;
 
-      // Before the ban goes, so that nothing it had stopped starts again by itself.
+      // Before the ban goes, so that nothing handed out before it works again.
       await endEarlierAccess(database, userId);
       await database
         .delete(revokedAccess)

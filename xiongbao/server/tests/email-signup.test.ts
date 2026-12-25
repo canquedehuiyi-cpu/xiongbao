@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, like } from "drizzle-orm";
+import { Hono } from "hono";
 import { createAuth, LINK_REFUSAL_MESSAGE } from "../src/auth";
+import {
+  type AuthService,
+  createRequireUser,
+  createRoleRepository,
+} from "../src/auth/guards";
 import type { DeploymentConfig } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
@@ -232,6 +238,13 @@ describe("email and password registration", () => {
         query: { disableCookieCache: true },
       }),
     );
+  const guard = new Hono().get(
+    "/",
+    createRequireUser(auth as AuthService, createRoleRepository(database)),
+    (context) => context.text("in"),
+  );
+  const guarded = (cookie: string) =>
+    guard.request("/", { headers: { cookie } });
   const verifier = "a".repeat(43);
   const desktopCode = async (cookie: string) => {
     const challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -270,12 +283,23 @@ describe("email and password registration", () => {
       // A code works while nothing happened, so the refusal below is not the fixture's.
       expect((await exchange(await desktopCode(cookie))).status).toBe(200);
       const code = await desktopCode(cookie);
+      expect((await guarded(cookie)).status).toBe(200);
+      const before = await runAsTenant("platform", () =>
+        database.select().from(sessions).where(eq(sessions.userId, userId)),
+      );
 
       await take();
       const late = `late-${randomUUID()}`;
       try {
         expect(await whoIs(cookie)).toBeNull();
         expect((await signIn()).status).not.toBe(200);
+        // A sign-in the ban raced: its row written just after the ban had deleted the others. It opens
+        // nothing while the ban stands either.
+        await runAsTenant("platform", () =>
+          database.insert(sessions).values(before),
+        );
+        expect((await whoIs(cookie))?.user.id).toBe(userId);
+        expect((await guarded(cookie)).status).toBe(403);
         await runAsTenant("platform", () =>
           database.insert(sessions).values({
             id: late,
