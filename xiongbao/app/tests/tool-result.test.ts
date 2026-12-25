@@ -1,4 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import {
+  HANDLED_BY_PERSON,
+  notCarriedOut,
+  OUTCOME_UNKNOWN,
+} from "@xiongbao/shared/approval-outcomes";
+import { desktopMessage } from "@xiongbao/shared/desktop-control";
 import { HANDED_OVER, PUT_TO } from "../src/lib/copilot/markers";
 import {
   asText,
@@ -7,9 +13,12 @@ import {
   DECLINED_FOR_PERSON,
   flaggedFailure,
   forDisplay,
+  outcomeWords,
   refusalOf,
   saidItWentAhead,
+  stepOutcome,
   toolResultFailed,
+  UNKNOWN_FOR_PERSON,
   unofferedTool,
 } from "../src/lib/plugins/tool-result";
 
@@ -157,6 +166,72 @@ describe("telling a failed tool from a successful one", () => {
     expect(toolResultFailed("Found 12 results.")).toBe(false);
     expect(toolResultFailed("Refused. The rule says no.")).toBe(false);
     expect(toolResultFailed(undefined)).toBe(false);
+  });
+});
+
+/*
+ * 一步到底做成了没有。桌面上动手的一步以前没做成也画成打了勾的「在你电脑上点击了」：
+ * 下面四种没做成的答复，都是服务端和设备端真实的说法。
+ */
+describe("whether a step was done", () => {
+  const CLICK = "computer_desktop_click_at";
+  const voided =
+    "这次批准已经不算数了：批准之后电脑重新连接过服务器，或者过了 15 分钟还没开始。这一步没有执行；还需要的话请重新发起。";
+  const cut =
+    "The connection to the machine went away; the action outcome is unknown.";
+
+  test("a click whose approval no longer counted was not done", () => {
+    expect(stepOutcome(CLICK, JSON.stringify(voided))).toBe("failed");
+    expect(outcomeWords(CLICK, "failed", voided)).toBe(voided);
+  });
+
+  test("a click on a computer that was off was not done", () => {
+    const off = notCarriedOut("The machine is not connected.");
+    expect(stepOutcome(CLICK, JSON.stringify(off))).toBe("failed");
+    expect(outcomeWords(CLICK, "failed", off)).toStartWith("没有执行：");
+  });
+
+  test("a click whose answer was lost is unknown, neither done nor failed", () => {
+    for (const said of [
+      cut,
+      OUTCOME_UNKNOWN,
+      JSON.stringify({ ok: false, error: desktopMessage("outcome_unknown") }),
+    ]) {
+      expect(stepOutcome(CLICK, said)).toBe("unknown");
+      expect(outcomeWords(CLICK, "unknown", said)).toBe(UNKNOWN_FOR_PERSON);
+    }
+  });
+
+  test("a click the computer refused was not done, and says why", () => {
+    const refused = JSON.stringify({
+      ok: false,
+      error: desktopMessage("stopped"),
+    });
+    expect(stepOutcome(CLICK, refused)).toBe("failed");
+    expect(outcomeWords(CLICK, "failed", refused)).toBe(
+      desktopMessage("stopped"),
+    );
+  });
+
+  test("a click that went through, or that the person did, was done", () => {
+    const done = JSON.stringify({ ok: true, physical: true, note: "x" });
+    expect(stepOutcome(CLICK, done)).toBe("done");
+    expect(stepOutcome(CLICK, JSON.stringify(done))).toBe("done");
+    expect(stepOutcome(CLICK, HANDLED_BY_PERSON)).toBe("done");
+    // Still running: nothing to say yet.
+    expect(stepOutcome(CLICK, undefined)).toBe("done");
+  });
+
+  test("any own tool that answers ok:false failed; a connector's own format is left alone", () => {
+    const no = JSON.stringify({ ok: false, error: "no such branch" });
+    expect(stepOutcome("git_push", no)).toBe("failed");
+    // Not cut down to the one sentence: another tool's answer may carry its output too.
+    expect(outcomeWords("git_push", "failed", no)).toBe(no);
+    expect(stepOutcome("mcp__chat__post", no)).toBe("done");
+    expect(stepOutcome("git_push", "Pushed.")).toBe("done");
+    expect(
+      stepOutcome("mcp__chat__post", "The vendor reported an error: x"),
+    ).toBe("failed");
   });
 });
 

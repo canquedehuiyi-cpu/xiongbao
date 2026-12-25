@@ -101,7 +101,9 @@ test("a failed step with nothing measured adds no exit code and no placeholder",
 
   // 接线的数据路本身是通的：结果写了三样，resultFacts 就原样搬三样（单行与分组行共用这一份）。
   expect(
-    resultFacts(JSON.stringify({ elapsedMs: 2400, exitCode: 2, error: "boom" })),
+    resultFacts(
+      JSON.stringify({ elapsedMs: 2400, exitCode: 2, error: "boom" }),
+    ),
   ).toEqual({ elapsedMs: 2400, exitCode: 2, failure: "boom" });
 });
 
@@ -116,4 +118,30 @@ test("a single tool result with nothing measured adds no duration and no placeho
   expect(view.queryByText("—")).toBeNull();
   // 行还是那条行：没测量只是少说一件事，不是不画。
   expect(view.container.textContent).toBeTruthy();
+});
+
+test("a click on the person's computer that was not done never reads as done", () => {
+  const click = "computer_desktop_click_at";
+  const stopped = line(
+    click,
+    { x: 1, y: 2 },
+    JSON.stringify({ ok: false, error: "用户已停止桌面操作。" }),
+  );
+  expect(stopped.getByText("按截图位置点击，没有成功")).toBeTruthy();
+  expect(stopped.container.textContent).not.toContain("点击了");
+  expect(stopped.container.textContent).not.toContain('"ok"');
+  cleanup();
+
+  const lost = line(
+    click,
+    { x: 1, y: 2 },
+    "The connection to the machine went away; the action outcome is unknown.",
+  );
+  expect(lost.getByText("按截图位置点击，不确定是否成功")).toBeTruthy();
+  expect(lost.container.textContent).toContain("不确定这一步有没有做成");
+  expect(lost.container.textContent).not.toContain("outcome is unknown");
+  cleanup();
+
+  const done = line(click, { x: 1, y: 2 }, JSON.stringify({ ok: true }));
+  expect(done.getByText("在你电脑上点击了")).toBeTruthy();
 });

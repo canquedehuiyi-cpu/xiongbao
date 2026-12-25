@@ -1,3 +1,11 @@
+import {
+  doneByPerson,
+  NOT_DONE,
+  OUTCOME_UNKNOWN,
+  outcomeForPerson,
+} from "@xiongbao/shared/approval-outcomes";
+import { desktopMessage } from "@xiongbao/shared/desktop-control";
+
 /**
  * What the server puts in front of a refused call's reason.
  *
@@ -245,4 +253,94 @@ export function toolResultFailed(result: string | undefined): boolean {
     answer.startsWith("That tool could not be called") ||
     answer.startsWith(HOST_NOT_COMPLETED)
   );
+}
+
+/** 一步的结局：做成了、没做成，或者没人知道做成没有。 */
+export type StepOutcome = "done" | "failed" | "unknown";
+
+/** 只看不动的两个桌面工具，画法在 `computer-tools.tsx`；其余的桌面工具都会动那台电脑。 */
+const DESKTOP_READS: ReadonlySet<string> = new Set([
+  "computer_desktop_windows",
+  "computer_desktop_snapshot",
+]);
+
+/** 在主人电脑桌面上动手的一步：点击、输入、按键、滚动、拖动、切换、启动、剪贴板。 */
+export function isDesktopStep(name: string): boolean {
+  return name.startsWith("computer_desktop_") && !DESKTOP_READS.has(name);
+}
+
+/** 整条答复就是一个 JSON 对象时的那个对象。 */
+function objectIn(answer: string): Record<string, unknown> | undefined {
+  if (!answer.trimStart().startsWith("{")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(answer);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 答复是不是在说「不知道做成没有」：审批服务的那一句、设备端的那一句，或者服务器和电脑断了线
+ * （`server/src/devices/channel.ts` 的几句都以「outcome is unknown」收尾）。
+ */
+function saysUnknown(answer: string): boolean {
+  return (
+    answer.includes(OUTCOME_UNKNOWN) ||
+    answer.includes(desktopMessage("outcome_unknown")) ||
+    answer.includes("outcome is unknown")
+  );
+}
+
+/**
+ * 服务端的一步到底做成了没有。
+ *
+ * 在 {@link toolResultFailed} 之外再认三样，以前它们都画成打了勾的「在你电脑上点击了」：
+ * - 自己的工具答 `ok: false`（连接器的答复是别人的格式，不在此列）；
+ * - 审批服务说这一步没有执行（`Not done` / `Not run`），或者不知道结果；
+ * - 桌面上动手的一步，只有答了 `ok: true`、或者主人自己做了，才算做了。它没做成时的答复有好几种
+ *   说法（批准作废、电脑关着、断线、设备拒绝），以后还会多，所以认「做了」，不去数「没做」。
+ *
+ * 拒绝和 {@link toolResultFailed} 一样由 {@link refusalOf} 先认走。
+ */
+export function stepOutcome(
+  name: string,
+  result: string | undefined,
+): StepOutcome {
+  if (result === undefined) return "done";
+  const answer = asText(result);
+  const { ok } = objectIn(answer) ?? {};
+  if (ok === true || doneByPerson(answer)) return "done";
+  const notDone =
+    toolResultFailed(result) ||
+    isDesktopStep(name) ||
+    (ok === false && !name.startsWith("mcp__") && !name.startsWith("acp/")) ||
+    answer.trim() === NOT_DONE ||
+    answer.trim() === OUTCOME_UNKNOWN ||
+    answer.startsWith("Not done: ") ||
+    answer.startsWith("Not run: ");
+  if (!notDone) return "done";
+  return saysUnknown(answer) ? "unknown" : "failed";
+}
+
+/** 不知道做成没有的一步，展开后给主人看的话。 */
+export const UNKNOWN_FOR_PERSON =
+  "没有收到结果，不确定这一步有没有做成，也没有再做一次。请在电脑上看一眼。";
+
+/**
+ * 没做成的一步，展开后给主人看的话：审批服务那句话的中文版；桌面上的一步再把 `error` 那一句从
+ * JSON 里取出来。别的答复原样返回，它可能还带着输出，不能只剩一句。
+ */
+export function outcomeWords(
+  name: string,
+  outcome: StepOutcome,
+  answer: string,
+): string {
+  if (outcome === "unknown") return UNKNOWN_FOR_PERSON;
+  const error = isDesktopStep(name) ? objectIn(answer)?.error : undefined;
+  return typeof error === "string" && error.trim()
+    ? error
+    : outcomeForPerson(answer);
 }

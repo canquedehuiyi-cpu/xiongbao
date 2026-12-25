@@ -82,6 +82,7 @@ export function ToolLine({
   refused,
   declined,
   failed,
+  unknown,
   notYet,
   byYou,
   bare,
@@ -134,6 +135,8 @@ export function ToolLine({
   declined?: boolean;
   /** It was permitted and did not work. A different request might. */
   failed?: boolean;
+  /** 动过手，但没人知道做成没有。和失败同色，说法不同：说「没有成功」主人会再做一次。 */
+  unknown?: boolean;
   /**
    * Nothing was done yet, for an ordinary reason: a computer still starting turned the call away
    * before it reached anything. Muted like a success, because nothing went wrong, and labelled so it
@@ -156,7 +159,7 @@ export function ToolLine({
 }) {
   const tone = refused
     ? "text-signal-ink"
-    : failed
+    : failed || unknown
       ? "text-amber-600 dark:text-amber-500"
       : running
         ? "text-foreground/85"
@@ -168,7 +171,7 @@ export function ToolLine({
    */
   const shownIcon = refused ? (
     <IconBan aria-hidden className="size-[14px] shrink-0 text-signal" />
-  ) : failed ? (
+  ) : failed || unknown ? (
     <IconAlertTriangle
       aria-hidden
       className="size-[14px] shrink-0 text-amber-600 dark:text-amber-500"
@@ -239,11 +242,13 @@ export function ToolLine({
           ? `${declined ? "已拒绝" : "已拦截"}：${attempted ?? label}`
           : failed
             ? `${label}，没有成功`
-            : notYet
-              ? `${label}，还没做`
-              : byYou
-                ? `${label}，由你完成`
-                : label}
+            : unknown
+              ? `${label}，不确定是否成功`
+              : notYet
+                ? `${label}，还没做`
+                : byYou
+                  ? `${label}，由你完成`
+                  : label}
       </span>
       {detailNode}
       {spent ? (
