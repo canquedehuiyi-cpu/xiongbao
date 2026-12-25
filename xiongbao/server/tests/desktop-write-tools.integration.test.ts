@@ -998,7 +998,8 @@ test("the mouse stops the session on its way to 「允许」: approving starts i
   const yes = await device.decide(first.toolCallId, "allow_once");
   expect(yes.action.policy?.reason).toContain(DESKTOP_REOPENS);
   const done = await carryOut(yes.id, first.click);
-  expect(done?.error).toBeUndefined();
+  // An answer with content and no error.
+  expect(done).toEqual({ content: expect.any(String) });
   expect(JSON.parse(String(done?.content))).toMatchObject({
     ok: true,
     control: { type: "button", name: "发送" },
