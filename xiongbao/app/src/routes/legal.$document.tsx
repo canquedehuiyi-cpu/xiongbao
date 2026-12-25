@@ -55,26 +55,28 @@ function LegalDocumentPage() {
         }
         title={LEGAL_TITLES[document]}
       >
-        {failure ? (
-          <p className="text-destructive text-sm" role="alert">
-            {failure.message}
-          </p>
-        ) : summary.isPending ? null : !published ? (
-          <p className="text-muted-foreground text-sm">
-            这里还没有公布{LEGAL_TITLES[document]}。需要了解请联系管理员。
-          </p>
-        ) : text.data ? (
-          <div>
+        {/* `prose` puts nothing between the heading and what follows it. */}
+        <div className="mt-8">
+          {failure ? (
+            <p className="text-destructive text-sm" role="alert">
+              {failure.message}
+            </p>
+          ) : summary.isPending ? null : !published ? (
+            <p className="text-muted-foreground text-sm">
+              这里还没有公布{LEGAL_TITLES[document]}。需要了解请联系管理员。
+            </p>
+          ) : text.data ? (
             <Streamdown
-              className="break-words text-sm leading-relaxed"
+              // A section's heading stays under the page's own title in size.
+              className="break-words text-sm leading-relaxed [&_h1]:text-lg [&_h2]:text-lg [&_h3]:text-base"
               components={markdownComponents}
               mode="static"
               plugins={markdownPlugins}
             >
               {forPage(text.data.text, LEGAL_TITLES[document])}
             </Streamdown>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </PageShell>
     </main>
   );
