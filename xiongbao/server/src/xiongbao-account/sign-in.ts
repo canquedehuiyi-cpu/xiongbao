@@ -576,13 +576,17 @@ export async function pauseAccountWork(
       const stoppedCards = await tx
         .update(boardCards)
         .set({
-          accountPausedAt: now,
+          accountPausedAt: sql`coalesce(${boardCards.accountPausedAt}, ${now.toISOString()}::timestamptz)`,
           status: sql`case ${boardCards.status} when 'open' then 'paused' else ${boardCards.status} end`,
         })
         .where(
           and(
             eq(boardCards.ownerUserId, userId),
-            isNull(boardCards.accountPausedAt),
+            // 退回旧程序期间放回来的是 `open`，还记着断开，也停回去。
+            or(
+              isNull(boardCards.accountPausedAt),
+              eq(boardCards.status, "open"),
+            ),
             unproven(boardCards),
           ),
         )
