@@ -3319,9 +3319,11 @@ describe("the final review, round 2", () => {
       // The first card approved and carried out: the device asks, and the call waits on a second card.
       await h.read(WECHAT.windowId);
       const first = await answer(fixture, "approval-1", true, click);
+      // The words a live call that failed carries, so the page does not draw the step as done.
+      const waiting = "This action is waiting for your approval.";
       expect(first.result).toEqual({
-        content: "This action is waiting for your approval.",
-        error: "This action is waiting for your approval.",
+        content: JSON.stringify({ ok: false, error: waiting }),
+        error: waiting,
       });
       expect(carriedOut()).toBe(0);
       const second = fixture.rows.get("approval-2") as ApprovalRecord;
@@ -3664,7 +3666,10 @@ describe("the final review, round 3", () => {
     await runAsTenant(OWNER, async () => {
       const t = scenario();
       const first = await firstCall(t);
-      expect(first.result).toEqual({ content: CALL_AGAIN, error: CALL_AGAIN });
+      expect(first.result).toEqual({
+        content: JSON.stringify({ ok: false, error: CALL_AGAIN }),
+        error: CALL_AGAIN,
+      });
       expect(t.carriedOut()).toBe(0);
       // No second request was tried in this call.
       expect(t.fixture.rows.size).toBe(1);
@@ -3824,7 +3829,10 @@ describe("the final review, round 3", () => {
       const t = scenario({ onePerCall: false });
       const first = await firstCall(t);
       // A second request was tried, refused by the store: told as above, in Chinese.
-      expect(first.result).toEqual({ content: CALL_AGAIN, error: CALL_AGAIN });
+      expect(first.result).toEqual({
+        content: JSON.stringify({ ok: false, error: CALL_AGAIN }),
+        error: CALL_AGAIN,
+      });
       expect(t.carriedOut()).toBe(0);
       expect(t.fixture.rows.size).toBe(1);
       // And kept for the next call all the same.
