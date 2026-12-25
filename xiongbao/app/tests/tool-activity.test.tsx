@@ -401,7 +401,7 @@ test("a grouped step answered with a sentence for the Bot says the person's", ()
           steps: [DECLINED_BY_PERSON, ALREADY_WAITING].map((error) =>
             call(
               error.slice(0, 8),
-              "computer_exec",
+              "computer_run_command",
               { command: "rm -rf build" },
               JSON.stringify({ ok: false, error }),
             ),

@@ -262,6 +262,16 @@ export const NOT_ASKED =
  */
 export const withoutAsking = <T>(work: () => Promise<T>): Promise<T> =>
   askingNobody.run(true, work);
+/** How a step run without asking answers when its tool throws (`toolkit/src/headless-tools.ts`). */
+const failedStep = (error: unknown, reason: string) =>
+  JSON.stringify({
+    ok: false,
+    error: reason,
+    ...((error as { outcomeUnknown?: unknown } | null)?.outcomeUnknown === true
+      ? { outcomeUnknown: true }
+      : {}),
+  });
+
 class ApprovalValidated extends HeadlessToolSuspension {
   constructor() {
     super("The action was checked before execution.", {
@@ -1493,7 +1503,14 @@ export function createApprovalService(
             } catch (error) {
               const reason =
                 error instanceof Error ? error.message : String(error);
-              result = { content: reason, error: reason };
+              result = {
+                // In the shape the same step answers in when nobody had to be asked: a bare sentence
+                // from a computer's tool reads as "a rule stopped it", and this one was let through.
+                content: approved.toolRef.startsWith("computer_")
+                  ? failedStep(error, reason)
+                  : reason,
+                error: reason,
+              };
             }
           }
         }

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  CUT_OFF_BY_STOP,
   DECLINED_BY_PERSON,
   HANDLED_BY_PERSON,
   NOT_RUN_WHILE_WAITING,
@@ -126,4 +127,15 @@ test("a step the person declined, or one the turn stopped before, is not drawn a
     browserStepDetails(step("broke", "computer_click", "Error: socket closed"))
       .reason,
   ).toBeUndefined();
+});
+
+test("a browser step cut off before its answer came may have happened, unless it only looked", () => {
+  const cut = JSON.stringify({ ok: false, error: CUT_OFF_BY_STOP });
+  expect(
+    browserStepDetails(step("click", "computer_click", cut)),
+  ).toMatchObject({ failed: false, unknown: true, reason: CUT_OFF_BY_STOP });
+  expect(browserStepDetails(step("read", "computer_read", cut))).toMatchObject({
+    failed: true,
+    unknown: false,
+  });
 });

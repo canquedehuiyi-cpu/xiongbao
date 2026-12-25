@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
   ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
   CUT_OFF_BY_RESTART,
   CUT_OFF_BY_STOP,
   CUT_OFF_BY_TIME,
   HANDLED_BY_PERSON,
   notCarriedOut,
   OUTCOME_UNKNOWN,
+  UNKNOWN_FOR_PERSON,
 } from "@xiongbao/shared/approval-outcomes";
 import { desktopMessage } from "@xiongbao/shared/desktop-control";
 import { HANDED_OVER, PUT_TO } from "../src/lib/copilot/markers";
@@ -22,7 +24,6 @@ import {
   saidItWentAhead,
   stepOutcome,
   toolResultFailed,
-  UNKNOWN_FOR_PERSON,
   unofferedTool,
 } from "../src/lib/plugins/tool-result";
 
@@ -244,7 +245,16 @@ describe("whether a step was done", () => {
     const answered = (error: string) => JSON.stringify({ ok: false, error });
     const send = "mcp__composio-gmail__GMAIL_SEND_EMAIL";
     for (const cutOff of [CUT_OFF_BY_STOP, CUT_OFF_BY_TIME])
-      for (const name of [CLICK, "computer_app_call", "host_exec", send])
+      for (const name of [
+        CLICK,
+        "computer_app_call",
+        "computer_run_command",
+        "computer_write_file",
+        "computer_click",
+        "git_commit",
+        "host_exec",
+        send,
+      ])
         expect([name, stepOutcome(name, answered(cutOff))]).toEqual([
           name,
           "unknown",
@@ -253,13 +263,32 @@ describe("whether a step was done", () => {
     expect(stepOutcome("git_push", answered(CUT_OFF_BY_RESTART))).toBe(
       "unknown",
     );
-    // Looking a page up changes nothing: it just did not come back.
-    expect(stepOutcome("web_search", answered(CUT_OFF_BY_STOP))).toBe("failed");
+    // Looking something up changes nothing: it just did not come back.
+    for (const name of ["web_search", "host_read_file", "computer_read_file"])
+      expect([name, stepOutcome(name, answered(CUT_OFF_BY_STOP))]).toEqual([
+        name,
+        "failed",
+      ]);
+    // Nor does a call the Bot was still writing when the turn stopped, whatever it was for.
+    for (const name of [CLICK, "computer_run_command", send])
+      expect([name, stepOutcome(name, answered(CUT_OFF_BEFORE_START))]).toEqual(
+        [name, "failed"],
+      );
     // Only a step on the person's computer sends them there to look.
     expect(outcomeWords(CLICK, "unknown", "")).toContain("请在电脑上看一眼");
     expect(outcomeWords(send, "unknown", "")).toBe(
       "已经开始执行，但熊宝无法确定它是否完成，没有再执行一次。",
     );
+  });
+
+  test("a step whose tool says it may have happened is unknown, whatever its words", () => {
+    const said = JSON.stringify({
+      ok: false,
+      error: "「Notes」在 60 秒内没有返回。",
+      outcomeUnknown: true,
+    });
+    expect(stepOutcome("computer_app_call", said)).toBe("unknown");
+    expect(stepOutcome("computer_apps", said)).toBe("failed");
   });
 
   test("an approved step whose work ran out of tries was not done, as it says now and as it said up to 0.2.28", () => {
@@ -292,8 +321,8 @@ describe("whether a step was done", () => {
 
   test("the approval service's sentences are the person's own, also inside a tool's envelope", () => {
     const waiting = JSON.stringify({ ok: false, error: ALREADY_WAITING });
-    expect(stepOutcome("computer_exec", waiting)).toBe("failed");
-    expect(outcomeWords("computer_exec", "failed", waiting)).toBe(
+    expect(stepOutcome("computer_run_command", waiting)).toBe("failed");
+    expect(outcomeWords("computer_run_command", "failed", waiting)).toBe(
       "这一步已经在等你答复了。",
     );
   });

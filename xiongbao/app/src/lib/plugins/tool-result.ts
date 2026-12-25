@@ -1,4 +1,5 @@
 import {
+  CUT_OFF_BEFORE_START,
   CUT_OFF_BY_RESTART,
   CUT_OFF_BY_STOP,
   CUT_OFF_BY_TIME,
@@ -7,8 +8,9 @@ import {
   OUTCOME_UNKNOWN,
   outcomeForPerson,
   saysNotCarriedOut,
+  saysOutcomeUnknown,
+  UNKNOWN_FOR_PERSON,
 } from "@xiongbao/shared/approval-outcomes";
-import { desktopMessage } from "@xiongbao/shared/desktop-control";
 
 /**
  * What the server puts in front of a refused call's reason.
@@ -287,9 +289,12 @@ function objectIn(answer: string): Record<string, unknown> | undefined {
   }
 }
 
-/** 整条答复只是 `{ok:false, error}` 时的那句 error：我们自己的工具抛错时就这么答，没有别的内容。 */
+/**
+ * 整条答复只是 `{ok:false, error}` 时的那句 error：我们自己的工具抛错时就这么答，没有别的内容。
+ * 工具说了不知道做成没有的，再带一个 `outcomeUnknown`。
+ */
 function bareError(answer: string): string | undefined {
-  const { ok, error, ...rest } = objectIn(answer) ?? {};
+  const { ok, error, outcomeUnknown: _, ...rest } = objectIn(answer) ?? {};
   return ok === false &&
     typeof error === "string" &&
     error.trim() &&
@@ -320,33 +325,27 @@ export function appCallText(result: unknown): string | undefined {
   return text || undefined;
 }
 
-/**
- * 主人按了停止、或者这一轮时间到了，这一步还没等到结果。它要是在那台电脑上动手、或者调用了别家的应用，
- * 请求可能已经到了，说「没有成功」会让人再做一遍。
- */
-function cutOffWhileActing(name: string, answer: string): boolean {
-  const error = bareError(answer);
-  return (
-    (error === CUT_OFF_BY_STOP || error === CUT_OFF_BY_TIME) &&
-    (isDesktopStep(name) ||
-      name === "computer_app_call" ||
-      name.startsWith("host_") ||
-      name.startsWith("mcp__"))
-  );
-}
+/** 只看不动的几步：没等到结果就是没看成，再看一次也没有坏处，不说「不确定」。 */
+const ONLY_LOOKS: ReadonlySet<string> = new Set([
+  ...DESKTOP_READS,
+  "computer_desktop_wait",
+  "computer_desktop_clipboard_read",
+  "computer_read",
+  "computer_snapshot",
+  "computer_screenshot",
+  "computer_list_files",
+  "computer_read_file",
+  "computer_grep",
+  "computer_glob",
+  "computer_apps",
+  "host_list_folders",
+  "host_list_files",
+  "host_read_file",
+  "git_diff_summary",
+]);
 
-/**
- * 答复是不是在说「不知道做成没有」：审批服务的那一句、设备端的那一句、服务重启时留下的那一句，或者服务器
- * 和电脑断了线（`server/src/devices/channel.ts` 的几句都以「outcome is unknown」收尾）。
- */
-function saysUnknown(answer: string): boolean {
-  return (
-    answer.includes(OUTCOME_UNKNOWN) ||
-    answer.includes(CUT_OFF_BY_RESTART) ||
-    answer.includes(desktopMessage("outcome_unknown")) ||
-    answer.includes("outcome is unknown")
-  );
-}
+/** 在电脑、文件夹、仓库上动手，或者调用别家应用的一步：停下时请求可能已经到了那边。 */
+const ACTS_ELSEWHERE = /^(computer_|host_|git_|mcp__|open_pull_request$)/;
 
 /**
  * 服务端的一步到底做成了没有。
@@ -354,7 +353,8 @@ function saysUnknown(answer: string): boolean {
  * 在 {@link toolResultFailed} 之外再认这几样，以前它们都画成打了勾的「在你电脑上点击了」：
  * - 自己的工具答 `ok: false`（连接器的答复是别人的格式，不在此列），或者本机应用说自己失败了；
  * - 审批服务说这一步没有执行（`Not done` / `Not run`），或者不知道结果；
- * - 这一步还没等到结果，服务就重启了、主人按了停止、或者时间到了；
+ * - 这一步还没等到结果，服务就重启了、主人按了停止、或者时间到了。会改东西的，请求可能已经到了，说
+ *   「没有成功」会让人再做一遍，所以算不知道；
  * - 桌面上动手的一步，只有答了 `ok: true`、或者主人自己做了，才算做了。它没做成时的答复有好几种
  *   说法（批准作废、电脑关着、断线、设备拒绝），以后还会多，所以认「做了」，不去数「没做」。
  *
@@ -368,13 +368,18 @@ export function stepOutcome(
   const answer = asText(result);
   const own = objectIn(answer);
   if (appCallFailed(name, own)) return "failed";
-  const { ok } = own ?? {};
+  const { ok, outcomeUnknown } = own ?? {};
   if (ok === true || doneByPerson(answer)) return "done";
+  const error = bareError(answer);
+  const mayHaveActed = !ONLY_LOOKS.has(name);
+  if (error === CUT_OFF_BEFORE_START) return "failed";
+  if (error === CUT_OFF_BY_STOP || error === CUT_OFF_BY_TIME)
+    return mayHaveActed && ACTS_ELSEWHERE.test(name) ? "unknown" : "failed";
   if (
-    cutOffWhileActing(name, answer) ||
-    bareError(answer) === CUT_OFF_BY_RESTART
+    error === CUT_OFF_BY_RESTART ||
+    (error !== undefined && outcomeUnknown === true)
   )
-    return "unknown";
+    return mayHaveActed ? "unknown" : "failed";
   const notDone =
     toolResultFailed(result) ||
     saysNotCarriedOut(answer) ||
@@ -385,12 +390,8 @@ export function stepOutcome(
     answer.startsWith("Not done: ") ||
     answer.startsWith("Not run: ");
   if (!notDone) return "done";
-  return saysUnknown(answer) ? "unknown" : "failed";
+  return mayHaveActed && saysOutcomeUnknown(answer) ? "unknown" : "failed";
 }
-
-/** 在主人电脑上、不知道做成没有的一步，展开后给主人看的话。 */
-export const UNKNOWN_FOR_PERSON =
-  "没有收到结果，不确定这一步有没有做成，也没有再做一次。请在电脑上看一眼。";
 
 /**
  * 没做成的一步，展开后给主人看的话：审批服务那句话的中文版；桌面上的一步、或者整条答复只有 `error`

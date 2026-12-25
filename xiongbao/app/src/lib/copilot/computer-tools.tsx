@@ -99,6 +99,8 @@ type ComputerOutcome = {
   doneByPerson?: boolean;
   /** The person said no to it. */
   declined?: boolean;
+  /** Nobody knows whether it happened: its answer never came. */
+  unknown?: boolean;
   reason?: string;
   staleRefs?: boolean;
   /** The computer was still starting and the call was not performed. */
@@ -159,6 +161,7 @@ function ActionLine({
   running,
   refused,
   failed,
+  unknown,
   notYet,
   byYou,
   declined,
@@ -176,6 +179,8 @@ function ActionLine({
   refused?: boolean;
   /** It was permitted and did not work. A different request might. */
   failed?: boolean;
+  /** 动过手，但没人知道做成没有，见 `ToolLine` 的同名属性。 */
+  unknown?: boolean;
   /** The computer was still starting, so nothing was done yet. See `stillStarting`. */
   notYet?: boolean;
   /** It was handed to the person, who did it themselves. See `ToolLine`. */
@@ -196,6 +201,7 @@ function ActionLine({
       onLinkClick={onLinkClick}
       refused={refused}
       running={running}
+      unknown={unknown}
     />
   );
 }
@@ -224,23 +230,20 @@ function FileStepLine({
     edited?: unknown;
     error?: unknown;
   };
-  const notDone =
-    didNotWork(outcome) ||
+  const state =
+    name === "computer_edit_file" ? stateOf(outcome) : readState(outcome);
+  const failed =
+    state.failed ||
     answered.edited === false ||
-    typeof answered.error === "string";
+    (typeof answered.error === "string" && !state.unknown);
   return (
     <ActionLine
       running={status !== "complete"}
       label={ownToolLabel(name) ?? name}
       attempted={ownToolAttempt(name) ?? undefined}
-      detail={
-        outcome.refused === true ? refusedDetail(subject, outcome) : subject
-      }
-      declined={outcome.declined === true}
-      refused={outcome.refused === true}
-      failed={notDone}
-      notYet={stillStarting(outcome)}
-      byYou={byPerson(outcome)}
+      detail={saysWhy(outcome) ? refusedDetail(subject, outcome) : subject}
+      {...state}
+      failed={failed}
     />
   );
 }
@@ -255,6 +258,11 @@ function refusedDetail(target: string | undefined, outcome: ComputerOutcome) {
   return [target, reason].filter(Boolean).join(" · ");
 }
 
+/** Whether the line says why after its words: turned away, or not known to have happened. */
+function saysWhy(outcome: ComputerOutcome): boolean {
+  return outcome.refused === true || outcome.unknown === true;
+}
+
 /** Whether a result is an ordinary failure rather than a refusal, so the two can render differently. */
 function didNotWork(outcome: ComputerOutcome): boolean {
   return (
@@ -262,6 +270,24 @@ function didNotWork(outcome: ComputerOutcome): boolean {
     outcome.refused !== true &&
     outcome.starting !== true
   );
+}
+
+/** How a step that changes something ended, as its line's flags. */
+function stateOf(outcome: ComputerOutcome) {
+  const notDone = didNotWork(outcome);
+  return {
+    declined: outcome.declined === true,
+    refused: outcome.refused === true,
+    failed: notDone && outcome.unknown !== true,
+    unknown: notDone && outcome.unknown === true,
+    notYet: stillStarting(outcome),
+    byYou: byPerson(outcome),
+  };
+}
+
+/** The same for a step that only looks: with no answer it saw nothing, and looking again does no harm. */
+function readState(outcome: ComputerOutcome) {
+  return { ...stateOf(outcome), failed: didNotWork(outcome), unknown: false };
 }
 
 /**
@@ -351,11 +377,7 @@ function NavigationStep({
          * and a boundary's reason is the sentence written for the model, rule and all.
          */
         detail={siteOf(url)}
-        declined={outcome.declined === true}
-        refused={outcome.refused === true}
-        failed={didNotWork(outcome)}
-        notYet={stillStarting(outcome)}
-        byYou={byPerson(outcome)}
+        {...stateOf(outcome)}
       />
     );
   }
@@ -485,8 +507,13 @@ export function ComputerTools() {
           label="读取了页面"
           attempted="读取页面"
           detail={
-            elements.length ? `${elements.length} 个可操作的元素` : undefined
+            outcome.refused === true || didNotWork(outcome)
+              ? outcomeForPerson(String(outcome.reason ?? ""))
+              : elements.length
+                ? `${elements.length} 个可操作的元素`
+                : undefined
           }
+          {...readState(outcome)}
         />
       );
     },
@@ -537,15 +564,11 @@ export function ComputerTools() {
           const field =
             labelOf(result) ??
             (typeof args?.ref === "string" ? args.ref : undefined);
-          return outcomeOf(result).refused === true
+          return saysWhy(outcomeOf(result))
             ? refusedDetail(field, outcomeOf(result))
             : field;
         })()}
-        declined={outcomeOf(result).declined === true}
-        refused={outcomeOf(result).refused === true}
-        failed={didNotWork(outcomeOf(result))}
-        notYet={stillStarting(outcomeOf(result))}
-        byYou={byPerson(outcomeOf(result))}
+        {...stateOf(outcomeOf(result))}
       />
     ),
   });
@@ -585,16 +608,12 @@ export function ComputerTools() {
           attempted="点击"
           detail={
             // A refusal names the element only by the label the server resolved, never its ref.
-            outcome.refused === true
+            saysWhy(outcome)
               ? refusedDetail(labelOf(result), outcome)
               : (labelOf(result) ??
                 (typeof args?.ref === "string" ? args.ref : undefined))
           }
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
-          notYet={stillStarting(outcome)}
-          byYou={byPerson(outcome)}
+          {...stateOf(outcome)}
         />
       );
     },
@@ -636,7 +655,7 @@ export function ComputerTools() {
         label="按下了"
         attempted="按键"
         detail={
-          outcomeOf(result).refused === true
+          saysWhy(outcomeOf(result))
             ? refusedDetail(
                 typeof args?.key === "string" ? args.key : undefined,
                 outcomeOf(result),
@@ -645,11 +664,7 @@ export function ComputerTools() {
               ? args.key
               : undefined
         }
-        declined={outcomeOf(result).declined === true}
-        refused={outcomeOf(result).refused === true}
-        failed={didNotWork(outcomeOf(result))}
-        notYet={stillStarting(outcomeOf(result))}
-        byYou={byPerson(outcomeOf(result))}
+        {...stateOf(outcomeOf(result))}
       />
     ),
   });
@@ -821,11 +836,7 @@ export function ComputerTools() {
                   ? `${entries.length} item${entries.length === 1 ? "" : "s"} in the workspace`
                   : "nothing saved yet"
           }
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
-          notYet={stillStarting(outcome)}
-          byYou={byPerson(outcome)}
+          {...readState(outcome)}
         />
       );
     },
@@ -873,7 +884,7 @@ export function ComputerTools() {
           label="读取了文件"
           attempted="读取文件"
           detail={
-            outcome.refused === true
+            saysWhy(outcome)
               ? refusedDetail(
                   typeof args?.path === "string" ? args.path : undefined,
                   outcome,
@@ -882,11 +893,7 @@ export function ComputerTools() {
                 ? args.path
                 : undefined
           }
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
-          notYet={stillStarting(outcome)}
-          byYou={byPerson(outcome)}
+          {...readState(outcome)}
         />
       );
     },
@@ -972,6 +979,7 @@ export function ComputerTools() {
               : {}),
             timedOut: outcome.timedOut === true,
             failed: didNotWork(outcome),
+            unknown: outcome.unknown === true,
           })}
           truncated={outcome.truncated === true}
         />
@@ -1183,11 +1191,7 @@ export function ComputerTools() {
         running={status !== "complete"}
         label="滚动了"
         attempted="滚动"
-        declined={outcomeOf(result).declined === true}
-        refused={outcomeOf(result).refused === true}
-        failed={didNotWork(outcomeOf(result))}
-        notYet={stillStarting(outcomeOf(result))}
-        byYou={byPerson(outcomeOf(result))}
+        {...stateOf(outcomeOf(result))}
       />
     ),
   });
@@ -1251,7 +1255,7 @@ function FileSavedLine({
         attempted={args?.append === true ? "追加到文件" : "保存文件"}
         // Show the path, never file contents.
         detail={
-          outcome.refused === true
+          saysWhy(outcome)
             ? refusedDetail(
                 typeof args?.path === "string" ? args.path : undefined,
                 outcome,
@@ -1262,11 +1266,7 @@ function FileSavedLine({
         }
         link={savedFile}
         onLinkClick={versioned.onClick}
-        declined={outcome.declined === true}
-        refused={outcome.refused === true}
-        failed={didNotWork(outcome)}
-        notYet={stillStarting(outcome)}
-        byYou={byPerson(outcome)}
+        {...stateOf(outcome)}
       />
       {versioned.notice}
     </>
@@ -1330,7 +1330,7 @@ function localDetail(
   detail: () => string | undefined,
 ): string | undefined {
   return outcome.refused === true || didNotWork(outcome)
-    ? String(outcome.reason ?? "")
+    ? outcomeForPerson(String(outcome.reason ?? ""))
     : detail();
 }
 
@@ -1375,9 +1375,7 @@ function LocalTools() {
               .filter((name): name is string => typeof name === "string");
             return names.length ? names.join("、") : "还没有本机应用";
           })}
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
+          {...readState(outcome)}
         />
       );
     },
@@ -1427,9 +1425,8 @@ function LocalTools() {
                 .filter(Boolean)
                 .join(" · ") || undefined,
           )}
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome) || failedInside}
+          {...stateOf(outcome)}
+          failed={stateOf(outcome).failed || failedInside}
         />
       );
     },
@@ -1461,9 +1458,7 @@ function LocalTools() {
               ? outcome.enabled.name
               : undefined,
           )}
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
+          {...stateOf(outcome)}
         />
       );
     },
@@ -1495,9 +1490,7 @@ function LocalTools() {
               ? `${outcome.windows.length} 个窗口`
               : undefined,
           )}
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
+          {...readState(outcome)}
         />
       );
     },
@@ -1541,9 +1534,7 @@ function LocalTools() {
                 ? args.windowId
                 : undefined,
           )}
-          declined={outcome.declined === true}
-          refused={outcome.refused === true}
-          failed={didNotWork(outcome)}
+          {...readState(outcome)}
         />
       );
     },

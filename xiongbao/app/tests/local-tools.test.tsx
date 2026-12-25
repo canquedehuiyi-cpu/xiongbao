@@ -2,7 +2,14 @@ import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
+import type { ComponentType } from "react";
 import { z } from "zod";
+import {
+  ALREADY_WAITING,
+  CUT_OFF_BY_STOP,
+  DECLINED_BY_PERSON,
+  OUTCOME_UNKNOWN,
+} from "../../shared/approval-outcomes";
 import {
   computerToolPlace,
   DEVICE_RUN_COMMAND_DESCRIPTION,
@@ -358,4 +365,69 @@ test("until the server answers, the cloud words stand", async () => {
   expect(registered.get("computer_run_command")?.description).toContain(
     "bun add",
   );
+});
+
+test("a computer step that was not done, or may have been, is told in the person's words", async () => {
+  await mount(true, "device");
+  const lost =
+    "The connection to the machine went away; the action outcome is unknown.";
+  const args = {
+    computer_run_command: { command: "rm -rf build" },
+    computer_write_file: { path: "a.txt", contents: "x" },
+    computer_click: { ref: "e1", snapshotId: 1 },
+    computer_app_call: { app: "notes", tool: "add" },
+    computer_app_enable: { candidate: "c" },
+    computer_desktop_snapshot: { windowId: "w" },
+  };
+  const line = (name: string, result: string) => {
+    const tool = registered.get(name);
+    if (!tool?.render) throw new Error(`${name} draws nothing`);
+    const Line = tool.render as unknown as ComponentType<
+      Record<string, unknown>
+    >;
+    const view = render(
+      <QueryClientProvider client={queries}>
+        <Line
+          args={args[name as keyof typeof args]}
+          name={name}
+          result={result}
+          status="complete"
+          toolCallId={`${name}-1`}
+        />
+      </QueryClientProvider>,
+    );
+    const text = view.container.textContent ?? "";
+    view.unmount();
+    return text;
+  };
+  for (const name of Object.keys(args)) {
+    const looks = name === "computer_desktop_snapshot";
+    for (const said of [DECLINED_BY_PERSON, ALREADY_WAITING, OUTCOME_UNKNOWN])
+      for (const result of [said, JSON.stringify({ ok: false, error: said })]) {
+        const text = line(name, result);
+        // Nothing written to the Bot reaches the person.
+        expect([name, text]).toEqual([
+          name,
+          expect.not.stringMatching(/The person|request is|This action/),
+        ]);
+        if (said === DECLINED_BY_PERSON)
+          expect([name, text]).toEqual([
+            name,
+            expect.stringContaining("已拒绝"),
+          ]);
+        if (said === OUTCOME_UNKNOWN && !looks)
+          expect([name, text]).toEqual([
+            name,
+            expect.stringContaining("不确定是否成功"),
+          ]);
+      }
+    for (const cut of [CUT_OFF_BY_STOP, lost]) {
+      const text = line(name, JSON.stringify({ ok: false, error: cut }));
+      expect([name, cut, text]).toEqual([
+        name,
+        cut,
+        expect.stringContaining(looks ? "没有成功" : "不确定是否成功"),
+      ]);
+    }
+  }
 });

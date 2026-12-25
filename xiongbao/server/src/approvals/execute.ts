@@ -1,10 +1,14 @@
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
-import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
+import {
+  type HeadlessTool,
+  HeadlessToolSuspension,
+} from "@xiongbao/toolkit/headless-tools";
 import { z } from "zod";
 import { GIT_LOCAL_TOOLS } from "../../../shared/git-tools";
 import { type RunAssertion, runAssertionIn } from "../agents/callback-token";
 import type { AuditInitiator } from "../audit";
 import { PluginRefusedError } from "../plugins/store";
+import { failedCall } from "../plugins/tools";
 import { isApprovalRecheck } from "./service";
 import {
   type ApprovalAction,
@@ -243,11 +247,18 @@ export function createApprovedActionExecutor(deps: ApprovedActionDependencies) {
         threadId: action.threadId,
       });
     } catch (error) {
-      if (error instanceof PluginRefusedError)
-        throw new ApprovalRefusedError(error.message);
-      throw error;
+      // The gate's own answers: the re-check stopping before the call, or a call that has to be asked about.
+      if (error instanceof HeadlessToolSuspension) throw error;
+      const refused =
+        error instanceof PluginRefusedError ||
+        error instanceof ApprovalRefusedError;
+      if (isApprovalRecheck())
+        throw refused ? new ApprovalRefusedError(error.message) : error;
+      // In the live call's words, so the step reads as the refusal or the failure it was.
+      const said = failedCall(error);
+      throw refused ? new ApprovalRefusedError(said) : new Error(said);
     }
-    // In the live call's words, so the step reads as the failure it was, and the vendor's text as theirs.
+    // The same for a call the vendor answered with an error, and the vendor's text as theirs.
     if (result.isError) throw new Error(deps.answer(result));
     return deps.answer(result);
   };

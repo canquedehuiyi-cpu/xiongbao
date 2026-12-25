@@ -153,12 +153,16 @@ test("a click on the person's computer that was not done never reads as done", (
 test("a step the person said no to, or has yet to answer, is told in their own words", () => {
   const args = { command: "rm -rf build" };
   const envelope = (error: string) => JSON.stringify({ ok: false, error });
-  const declined = line("computer_exec", args, envelope(DECLINED_BY_PERSON));
+  const declined = line(
+    "computer_run_command",
+    args,
+    envelope(DECLINED_BY_PERSON),
+  );
   expect(declined.container.textContent).toContain("拒绝");
   expect(declined.container.textContent).not.toContain("The person");
   cleanup();
 
-  const waiting = line("computer_exec", args, envelope(ALREADY_WAITING));
+  const waiting = line("computer_run_command", args, envelope(ALREADY_WAITING));
   expect(waiting.container.textContent).toContain("这一步已经在等你答复了。");
   expect(waiting.container.textContent).not.toContain("identical request");
 });

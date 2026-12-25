@@ -37,6 +37,14 @@ const LABELS = {
   list_files: "列出了",
 } as const;
 
+/** What the line says instead when it was not done, or nobody knows whether it was. */
+function labelOf(entry: ComputerActivity): string {
+  if (entry.declined === true) return "已拒绝";
+  if (entry.unknown === true) return "不确定是否成功";
+  if (entry.failed === true) return "没有成功";
+  return LABELS[entry.kind];
+}
+
 function timeOf(at: number): string {
   return new Date(at).toLocaleTimeString(undefined, {
     hour: "2-digit",
@@ -71,7 +79,7 @@ function CommandEntry({
         }
         command={entry.subject}
         computerId={computerId}
-        label={entry.declined === true ? "已拒绝" : "执行了"}
+        label={labelOf(entry)}
         output={entry.output}
         status={commandStatus({
           running: false,
@@ -80,6 +88,8 @@ function CommandEntry({
           byYou: entry.doneByPerson === true,
           ...(entry.exitCode !== undefined ? { exitCode: entry.exitCode } : {}),
           timedOut: entry.timedOut === true,
+          failed: entry.failed === true,
+          unknown: entry.unknown === true,
         })}
         truncated={entry.truncated === true}
       />
@@ -91,6 +101,8 @@ function Entry({ entry }: { entry: ComputerActivity }) {
   const Icon = ICONS[entry.kind];
   const failed =
     entry.refused === true ||
+    entry.failed === true ||
+    entry.unknown === true ||
     (typeof entry.exitCode === "number" && entry.exitCode !== 0);
 
   return (
@@ -103,7 +115,7 @@ function Entry({ entry }: { entry: ComputerActivity }) {
           }`}
         />
         <span className="shrink-0 text-muted-foreground text-xs">
-          {entry.declined === true ? "已拒绝" : LABELS[entry.kind]}
+          {labelOf(entry)}
         </span>
         {/*
           The command wraps rather than truncating. In the transcript one line per call is what keeps
@@ -127,6 +139,10 @@ function Entry({ entry }: { entry: ComputerActivity }) {
         <p className="mt-1 pl-5 text-destructive text-xs">
           {entry.output || "被边界规则拒绝了。"}
         </p>
+      ) : entry.failed === true || entry.unknown === true ? (
+        entry.output ? (
+          <p className="mt-1 pl-5 text-destructive text-xs">{entry.output}</p>
+        ) : null
       ) : entry.doneByPerson === true ? (
         <p className="mt-1 pl-5 text-muted-foreground text-xs">
           {entry.output || "这是你自己操作的。"}

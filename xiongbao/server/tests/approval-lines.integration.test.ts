@@ -129,7 +129,7 @@ describe("work an older version left waiting is given its lines at start-up", ()
   async function item(
     kind: Kind,
     stamped: string,
-    payload: object,
+    payload: Record<string, unknown>,
     over: Partial<typeof workItems.$inferInsert> = {},
   ) {
     const key = randomUUID();

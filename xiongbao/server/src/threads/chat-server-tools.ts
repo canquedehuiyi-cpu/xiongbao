@@ -6,6 +6,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import {
+  CUT_OFF_BEFORE_START,
   CUT_OFF_BY_STOP,
   CUT_OFF_BY_TIME,
 } from "@xiongbao/shared/approval-outcomes";
@@ -239,9 +240,9 @@ export function createChatServerTools(options: {
         const run = { threadId: input.threadId, runId: input.runId };
         if (!seen.started)
           emit({ type: EventType.RUN_STARTED, ...run } as BaseEvent);
-        for (const event of seen.closing(
-          why === "time" ? CUT_OFF_BY_TIME : NOT_RUN_SEGMENTS,
-        ))
+        for (const event of why === "time"
+          ? seen.closing(CUT_OFF_BY_TIME, CUT_OFF_BEFORE_START)
+          : seen.closing(NOT_RUN_SEGMENTS))
           emit(event);
         const messageId = crypto.randomUUID();
         for (const event of [
@@ -273,7 +274,8 @@ export function createChatServerTools(options: {
       const stop = () => {
         if (ended) return;
         inner?.unsubscribe();
-        for (const event of seen.closing(CUT_OFF_BY_STOP)) emit(event);
+        for (const event of seen.closing(CUT_OFF_BY_STOP, CUT_OFF_BEFORE_START))
+          emit(event);
         end();
       };
       stops.set(input.runId, stop);

@@ -15,6 +15,8 @@
  * the words written for the Bot, so a sentence added later cannot leak by being forgotten here.
  */
 
+import { desktopMessage } from "./desktop-control";
+
 /**
  * What the Bot is told when the person says no. Plain, and distinct from a policy or boundary
  * refusal, so the model reports it truthfully and does not go looking for another way round it.
@@ -91,6 +93,10 @@ export const CUT_OFF_BY_RESTART =
 export const CUT_OFF_BY_STOP = "已停止，这一步没有执行完。";
 export const CUT_OFF_BY_TIME = "本轮时间已到，没有等到这一步的结果。";
 
+/** A call the turn ended on while the Bot was still writing it: nothing was asked of anything yet. */
+export const CUT_OFF_BEFORE_START =
+  "本轮停下时这一步还没有开始，所以没有执行。";
+
 /** What {@link notCarriedOut} said until 0.2.28; saved conversations still have it. */
 const NOT_CARRIED_OUT_BEFORE =
   /^This action could not be carried out: (.*)\. It was not run by this recovery attempt\.$/s;
@@ -149,6 +155,7 @@ const WHY_FOR_PERSON = new Map<string, string>([
 export function outcomeForPerson(text: string): string {
   const known = FOR_PERSON.get(text.trim());
   if (known) return known;
+  if (UNKNOWN_IN_ENGLISH.test(text)) return UNKNOWN_FOR_PERSON;
   const before = NOT_CARRIED_OUT_BEFORE.exec(text.trim());
   if (before) return `${NOT_DONE_FOR_PERSON}这一步没能完成（${before[1]}）。`;
   if (!text.startsWith("Not done:") && !text.startsWith("Not run:"))
@@ -163,6 +170,29 @@ export function outcomeForPerson(text: string): string {
   );
   if (carried) return `${NOT_DONE_FOR_PERSON}这一步没能完成（${carried[1]}）。`;
   return `${NOT_DONE_FOR_PERSON}${WHY_FOR_PERSON.get(why) ?? why}`;
+}
+
+/** 不知道做成没有的一步，那句话又是英文的，给主人看的说法。 */
+export const UNKNOWN_FOR_PERSON =
+  "没有收到结果，不确定这一步有没有做成，也没有再做一次。请在电脑上看一眼。";
+
+/** 设备那几句说「不知道做成没有」的英文（`server/src/devices`、`runner/src/journal.ts`）。 */
+const UNKNOWN_IN_ENGLISH =
+  /outcome is unknown|its result is not confirmed|This action may already have run/;
+const UNKNOWN_IN_CHINESE: readonly string[] = [
+  CUT_OFF_BY_RESTART,
+  CUT_OFF_BY_STOP,
+  CUT_OFF_BY_TIME,
+  "这项操作可能已经执行，但没有收到结果。",
+  desktopMessage("outcome_unknown"),
+];
+
+/** 答复是不是在说：动过手，但没人知道做成没有。说「没有成功」会让人再做一遍。 */
+export function saysOutcomeUnknown(text: string): boolean {
+  return (
+    UNKNOWN_IN_ENGLISH.test(text) ||
+    UNKNOWN_IN_CHINESE.some((said) => text.includes(said))
+  );
 }
 
 /**

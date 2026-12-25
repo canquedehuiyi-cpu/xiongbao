@@ -314,7 +314,15 @@ export class HeadlessToolsMiddleware extends Middleware {
               }
               error =
                 failure instanceof Error ? failure.message : String(failure);
-              content = JSON.stringify({ ok: false, error });
+              // Said as a field, so the page need not guess it from the words: it may have happened.
+              const mayHaveRun =
+                (failure as { outcomeUnknown?: unknown } | null)
+                  ?.outcomeUnknown === true;
+              content = JSON.stringify({
+                ok: false,
+                error,
+                ...(mayHaveRun ? { outcomeUnknown: true } : {}),
+              });
             }
             if (subscriber.closed) return;
             const message: Message = {

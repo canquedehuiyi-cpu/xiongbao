@@ -336,7 +336,8 @@ export function createDeviceQueue(
       .from(workItems)
       .where(unresolved(target))
       .limit(1);
-    if (unknown) throw new DeviceDeliveryError(DEVICE_PAUSED);
+    // About an earlier action: this one was never sent.
+    if (unknown) throw new DeviceDeliveryError(DEVICE_PAUSED, false);
   };
   const read = (target: DispatchTarget, key: string) =>
     runAsTenant(

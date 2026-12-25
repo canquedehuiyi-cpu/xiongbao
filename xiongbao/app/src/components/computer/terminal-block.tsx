@@ -30,7 +30,10 @@ export type TerminalBlockStatus =
   | { state: "running" }
   | { state: "starting" }
   | { state: "exited"; exitCode: number; timedOut?: boolean }
-  | { state: "blocked" | "declined" | "by-you" | "failed"; reason?: string };
+  | {
+      state: "blocked" | "declined" | "by-you" | "failed" | "unknown";
+      reason?: string;
+    };
 
 function linesOf(text: string): string[] {
   const trimmed = text.replace(/\s+$/, "");
@@ -60,7 +63,9 @@ function StatusBadge({ status }: { status: TerminalBlockStatus }) {
               ? ["neutral", "已拒绝", null]
               : status.state === "by-you"
                 ? ["neutral", "你自己做了", null]
-                : ["negative", "没有运行", null];
+                : status.state === "unknown"
+                  ? ["caution", "不确定是否成功", null]
+                  : ["negative", "没有运行", null];
   return (
     <span
       className={cn(
@@ -231,6 +236,8 @@ export function commandStatus(input: {
   exitCode?: number;
   timedOut?: boolean;
   failed?: boolean;
+  /** It may have run: its answer never came. */
+  unknown?: boolean;
 }): TerminalBlockStatus {
   if (input.running) return { state: "running" };
   if (input.starting) return { state: "starting" };
@@ -243,5 +250,6 @@ export function commandStatus(input: {
       exitCode: input.exitCode,
       ...(input.timedOut ? { timedOut: true } : {}),
     };
+  if (input.unknown) return { state: "unknown" };
   return input.failed ? { state: "failed" } : { state: "exited", exitCode: 0 };
 }

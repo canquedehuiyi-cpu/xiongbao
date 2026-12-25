@@ -480,6 +480,7 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
       ...(browser.href ? { href: browser.href } : {}),
       pending: browser.pending,
       failed: browser.failed,
+      ...(browser.unknown ? { unknown: true } : {}),
       refused: false,
       ...(browser.reason ? { reason: browser.reason } : {}),
       pages: browser.visited ? 1 : 0,
