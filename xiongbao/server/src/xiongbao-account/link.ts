@@ -1,5 +1,5 @@
-import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gt, or, sql } from "drizzle-orm";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -91,6 +91,12 @@ const attemptId = (userId: string) => `xiongbao-link:${userId}`;
 const triesId = (userId: string) => `xiongbao-link-tries:${userId}`;
 const identifierOf = (token: string) =>
   `xiongbao-link:${createHash("sha256").update(token).digest("hex")}`;
+/**
+ * 记下账号后换的新口令。从票据算出来：同一次回来重复几遍，答的都一样；票据只到过登录熊宝账号的那个浏览器，光有
+ * 旧口令的人算不出来。
+ */
+const nextToken = (token: string, ticket: string) =>
+  createHmac("sha256", token).update(ticket).digest("hex");
 
 export type AccountLinking = ReturnType<typeof createAccountLinking>;
 
@@ -108,11 +114,11 @@ export function createAccountLinking(deps: {
   const { database } = deps;
   const now = () => deps.now?.() ?? new Date();
 
-  /** 这个人拿着这个口令的那一次绑定，还没过期的。 */
-  const live = (userId: string, token: string) =>
+  /** 这个人拿着这个口令（几个里的一个）的那一次绑定，还没过期的。 */
+  const live = (userId: string, ...tokens: string[]) =>
     and(
       eq(verifications.id, attemptId(userId)),
-      eq(verifications.identifier, identifierOf(token)),
+      inArray(verifications.identifier, tokens.map(identifierOf)),
       gt(verifications.expiresAt, now()),
     );
 
@@ -220,6 +226,17 @@ export function createAccountLinking(deps: {
         return token;
       }),
 
+    /** 这个浏览器手里有没有一次还走得下去的绑定：是这次登录发起的，也没过期。 */
+    open: (session: LinkSession, token: string): Promise<boolean> =>
+      asPlatform(async () => {
+        const [attempt] = await database
+          .select({ value: verifications.value })
+          .from(verifications)
+          .where(live(session.userId, token))
+          .limit(1);
+        return !!attempt && readAttempt(attempt.value).sessionId === session.id;
+      }),
+
     /**
      * 从 AIGC 带着票据回来：换成账号，记在这次绑定上，等本人确认。不登录、不建用户。
      *
@@ -235,10 +252,11 @@ export function createAccountLinking(deps: {
       ticket: string | undefined,
     ): Promise<Arrived> =>
       asPlatform(async (): Promise<Arrived> => {
+        const next = ticket ? nextToken(token, ticket) : token;
         const [open] = await database
           .select({ value: verifications.value })
           .from(verifications)
-          .where(live(session.userId, token))
+          .where(live(session.userId, token, next))
           .limit(1);
         if (!open || readAttempt(open.value).sessionId !== session.id)
           return { result: "expired" };
@@ -250,19 +268,22 @@ export function createAccountLinking(deps: {
             return { result: "unavailable" };
           if (!(error instanceof AccountRefusedError)) throw error;
           if (error.reason === "disabled") return { result: "disabled" };
-          // 刷新了带着旧票据的那一页：账号已经记下的话照常往下走。
+          // 同一次回来又走了一遍（刷新、响应丢了重来）：票据用过了，账号已经记下的话照常往下走。
         }
         if (account?.disabled) return { result: "disabled" };
         return database.transaction(async (transaction) => {
           const [attempt] = await transaction
             .select()
             .from(verifications)
-            .where(live(session.userId, token))
+            .where(live(session.userId, token, next))
             .for("update");
           if (!attempt) return { result: "expired" };
           const value = readAttempt(attempt.value);
-          if (!account)
-            return { result: value.account ? "confirm" : "expired" };
+          if (!account) {
+            if (!value.account) return { result: "expired" };
+            const moved = attempt.identifier === identifierOf(next);
+            return { result: "confirm", token: moved ? next : token };
+          }
           if (value.account && value.account.id !== account.id) {
             await transaction
               .delete(verifications)
@@ -270,7 +291,6 @@ export function createAccountLinking(deps: {
             return { result: "mismatch" };
           }
           const { id, userName } = account;
-          const next = randomBytes(32).toString("hex");
           await transaction
             .update(verifications)
             .set({

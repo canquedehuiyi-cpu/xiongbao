@@ -353,7 +353,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
   // `set_config` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
   "src/xiongbao-account/link.ts": {
-    "asPlatform(": 6,
+    "asPlatform(": 7,
     "set_config('app.tenant_id', ${tenant}": 1,
   },
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },

@@ -563,20 +563,21 @@ test("把自己的绑定口令放进别人的浏览器，得不到别人的熊�
   expect((await visitor.call("/start?link=1")).headers.get("location")).toBe(
     `${APP}/sign?account=link`,
   );
-  // 登录着别的账户的：走完一趟也不换票。从 AIGC 直接点进来的一样。
-  for (const direct of [false, true]) {
-    const victim = await oldUser();
-    victim.jar.set("xiongbao_account_link", token);
-    const ticket = ticketFor(id);
-    const state = direct
-      ? new URL((await victim.arrive(ticket)) ?? "").searchParams.get("state")
-      : stateOf(await victim.call("/start?link=1"));
-    expect(await victim.arrive(ticket, `&state=${state}`)).toBe(
-      backWith("expired"),
-    );
-    expect(await victim.whoAmI()).toBe(victim.id);
-    await untouched(ticket);
-  }
+  // 登录着别的账户的，点开绑定那一步：说已经过期，也不去 AIGC。
+  const victim = await oldUser();
+  victim.jar.set("xiongbao_account_link", token);
+  expect((await victim.call("/start?link=1")).headers.get("location")).toBe(
+    backWith("expired"),
+  );
+  // 去绑定的 cookie 也一起放：带着对得上的 state 回来，还是不换票。
+  const state = "a".repeat(64);
+  victim.jar.set("xiongbao_account_state", `link.${state}`);
+  const ticket = ticketFor(id);
+  expect(await victim.arrive(ticket, `&state=${state}`)).toBe(
+    backWith("expired"),
+  );
+  expect(await victim.whoAmI()).toBe(victim.id);
+  await untouched(ticket);
 
   // 连登录也一起放进去：账号记下了，但新口令只在登录过熊宝账号的那个浏览器里，别处确认不了。
   const planted = browser();
@@ -634,6 +635,71 @@ test("去绑定的那一趟回来，绑不成也不会登录成别的用户", as
   expect(await autoUserOf(id)).toBeUndefined();
 });
 
+test("回来那一步重复几遍、响应丢了重来，都还等着确认", async () => {
+  const id = newAccount("小王");
+  const user = await oldUser();
+  await user.start();
+  const query = `&state=${stateOf(await user.call("/start?link=1"))}`;
+  const cookies = new Map(user.jar);
+  const ticket = ticketFor(id);
+  const again = async () => {
+    for (const [name, value] of cookies) user.jar.set(name, value);
+    return user.arrive(ticket, query);
+  };
+  expect(await again()).toBe(CONFIRM_PAGE);
+  const token = user.jar.get("xiongbao_account_link");
+  expect(token).not.toBe(cookies.get("xiongbao_account_link"));
+  // 响应没收到，浏览器手里还是原来的 cookie。
+  expect(await again()).toBe(CONFIRM_PAGE);
+  expect(user.jar.get("xiongbao_account_link")).toBe(token);
+  expect((await user.confirm(id)).status).toBe(200);
+
+  // 同时回来好几个：不管哪个最后答，都还能确认。
+  for (let round = 0; round < 6; round += 1) {
+    const account = newAccount();
+    const each = await oldUser();
+    await each.start();
+    const own = `&state=${stateOf(await each.call("/start?link=1"))}`;
+    const one = ticketFor(account);
+    await Promise.all([1, 2, 3].map(() => each.arrive(one, own)));
+    expect((await each.status()).pending).toMatchObject({ id: account });
+    expect((await each.confirm(account)).status).toBe(200);
+  }
+});
+
+test("没绑成以后留下的 cookie，不耽误再从 AIGC 点进来登录", async () => {
+  /** 从 AIGC 直接点进来：没有 state，自己补走一趟。 */
+  const direct = async (user: ReturnType<typeof browser>, account: string) => {
+    const login = new URL((await user.arrive(ticketFor(account))) ?? "");
+    return user.arrive(
+      ticketFor(account),
+      `&state=${login.searchParams.get("state")}`,
+    );
+  };
+  // 被拒绝以后，去那个账号自己的工作区。
+  const taken = newAccount();
+  const other = browser();
+  await other.enter(ticketFor(taken));
+  const otherId = (await other.whoAmI()) ?? "";
+  await phoneTask(otherId);
+  const refused = await ready(taken);
+  expect((await refused.confirm()).code).toBe("account_in_use");
+  expect(refused.jar.has("xiongbao_account_link")).toBe(false);
+  expect(await direct(refused, taken)).toBe(`${APP}/`);
+  expect(await refused.whoAmI()).toBe(otherId);
+
+  // 绑到一半退出，又用邮箱登录；或者换了另一个人登录。
+  for (const same of [true, false]) {
+    const user = await oldUser();
+    await user.start();
+    await user.signOut();
+    await user.signIn(same ? user.email : (await oldUser()).email);
+    const id = newAccount();
+    expect(await direct(user, id)).toBe(`${APP}/`);
+    expect(await user.whoAmI()).toBe((await holderOf(id)) ?? "");
+  }
+});
+
 test("绑到一半不要了、也退出了登录，再从 AIGC 点进来就是平常登录", async () => {
   const id = newAccount();
   const user = await oldUser();
@@ -667,7 +733,8 @@ test("超时才回来或才确认的，不绑也不悄悄登录成新用户", as
   expect(await late.whoAmI()).toBe(late.id);
   expect(await holderOf(id)).toBeUndefined();
   expect(await autoUserOf(id)).toBeUndefined();
-  // 下一次就是平常登录了。
+  // 从登录页再来，就是平常登录了。
+  await late.call("/start");
   await late.enter(ticketFor(id));
   expect(await late.whoAmI()).toBe((await holderOf(id)) ?? "");
 });
@@ -752,10 +819,14 @@ test("账号停用或 AIGC 连不上，回设置页说明原因，不绑", async
   account.disabled = true;
   expect(await user.enter(ticketFor(id))).toBe(backWith("disabled"));
   account.disabled = false;
+  // 退回 AIGC 那一页换个账号再来：还是说绑定的事，不说登录的事。
+  expect(await user.arrive(ticketFor(id), `&state=${"a".repeat(64)}`)).toBe(
+    backWith("expired"),
+  );
   await user.start();
   aigc.down = true;
   expect(await user.enter(ticketFor(id))).toBe(backWith("unavailable"));
-  expect((await user.confirm()).code).toBe("expired");
+  expect((await user.confirm()).status).toBe(409);
   expect(await holderOf(id)).toBeUndefined();
 });
 

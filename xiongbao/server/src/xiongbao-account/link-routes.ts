@@ -53,6 +53,14 @@ const REFUSALS: Record<
   },
 };
 
+/** 答了这几种，手里的这次绑定就走到头了。 */
+const ENDED: ReadonlySet<LinkRefusal> = new Set([
+  "expired",
+  "already_linked",
+  "account_taken",
+  "account_in_use",
+]);
+
 export type LinkRoutesDeps = {
   linking: AccountLinking;
   requireUser: MiddlewareHandler<{ Variables: AppVariables }>;
@@ -100,6 +108,7 @@ export function createLinkRoutes(deps: LinkRoutesDeps) {
   });
   routes.onError((error, context) => {
     if (!(error instanceof LinkRefusedError)) throw error;
+    if (ENDED.has(error.code)) forget(context);
     const { status, error: message } = REFUSALS[error.code];
     return context.json({ error: message, code: error.code }, status);
   });
@@ -146,7 +155,7 @@ export function createLinkRoutes(deps: LinkRoutesDeps) {
 /** `/start` 和 `/enter` 用的那一半。 */
 export function createLinkArrival(
   deps: Pick<LinkRoutesDeps, "sessionOf" | "appUrl"> & {
-    linking: Pick<AccountLinking, "arrive">;
+    linking: Pick<AccountLinking, "arrive" | "open">;
   },
 ) {
   const sessionOf = (context: Context) =>
@@ -157,13 +166,17 @@ export function createLinkArrival(
     /** 平常的登录：放下没走完的绑定，免得把这次登录当成绑定。 */
     forget,
     held: (context: Context) => getCookie(context, LINK_COOKIE) !== undefined,
-    /** 正在绑定：发起过，也还登录着。退出了登录的那次再也确认不了，不算。 */
-    open: async (context: Context) =>
-      tokenOf(context) !== undefined &&
-      (await sessionOf(context)) !== undefined,
+    /** 正在绑定，而且还走得下去：过期的、退出过登录的都不算。 */
+    async open(context: Context): Promise<boolean> {
+      const token = tokenOf(context);
+      const session = token && (await sessionOf(context));
+      return !!session && deps.linking.open(session, token);
+    },
     /**
      * 为绑定走的一趟回来了：记下账号，答去设置页。`state` 对不上的票据不给进来（undefined）：那可能是别人发来的
      * 链接。
+     *
+     * 没成也留着 cookie：同时回来的另一个请求可能已经记下了账号；退回去再来一次的，也还认得出是在绑定。
      */
     async arrive(
       context: Context,
@@ -179,7 +192,6 @@ export function createLinkArrival(
         ? await deps.linking.arrive(session, token, ticket)
         : { result: "expired" as const };
       if (next) keep(context, next, deps.appUrl);
-      else if (result !== "confirm") forget(context);
       const problem = result === "confirm" ? "" : `?link=${result}`;
       return go(context, `/settings${problem}#xiongbao-account`);
     },
