@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, sql } from "drizzle-orm";
@@ -23,6 +24,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import {
   ApprovalRecoveryBlockedError,
@@ -36,6 +38,18 @@ import {
  * not run again, so the person is told to ask for the rest.
  */
 export const CONTINUATION_FAILED = "这一轮没能做完。发一条消息，让它接着做。";
+
+/**
+ * How many decisions, and how many answers to a Bot's question (`person-response-sweep.ts`), one
+ * server process carries on at the same time. A carried-on turn can take 25 minutes, and with one
+ * worker everybody else's waited behind it, long enough for a desktop action they allowed to be too
+ * old to run. One conversation still gets one at a time, in the order the person decided
+ * (`oneAtATimeBy`), however many workers and replicas there are.
+ */
+export const RESUME_WORKERS = 8;
+
+/** How long a claimed decision is held without a word; renewed while it is being carried out. */
+const APPROVAL_LEASE_MS = 15 * 60_000;
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -82,7 +96,10 @@ export type ResumablePipeline = {
  */
 export function createApprovalResumeTick(deps: {
   approvalQueue: WorkQueue;
+  /** This process, as the queue names it; each claim adds an id of its own. */
   approvalOwner: string;
+  /** Only for tests. */
+  leaseMs?: number;
   approvalService: ApprovalService;
   executeApprovedAction: ApprovalResumeDependencies["execute"];
   database: Database;
@@ -119,7 +136,6 @@ export function createApprovalResumeTick(deps: {
 }): () => Promise<void> {
   const {
     approvalQueue,
-    approvalOwner,
     approvalService,
     executeApprovedAction,
     database,
@@ -150,15 +166,28 @@ export function createApprovalResumeTick(deps: {
     }
   };
 
+  const leaseMs = deps.leaseMs ?? APPROVAL_LEASE_MS;
+
   return async () => {
+    // An owner per claim: workers share this process, and one whose hold lapsed must not be able to
+    // finish or release what another has claimed since.
+    const approvalOwner = `${deps.approvalOwner}:${randomUUID()}`;
+    let release: (() => void) | undefined;
     try {
       const [item] = await approvalQueue.claim({
         kind: "approval.resume",
         owner: approvalOwner,
-        leaseMs: 15 * 60_000,
+        leaseMs,
         limit: 1,
+        oneAtATimeBy: "threadId",
       });
       if (!item) return;
+      release = holdWhileWorking(approvalQueue, {
+        kind: item.kind,
+        key: item.key,
+        owner: approvalOwner,
+        leaseMs,
+      });
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
@@ -521,12 +550,12 @@ export function createApprovalResumeTick(deps: {
                * finished, and what the turn did stays done. Only a failure before the turn started,
                * when nothing ran, is thrown on for the queue to try again.
                *
-               * Two ways it can still run again, both known limits, neither fixed here: the item's
-               * lease (15 minutes, never renewed) running out under a continuation on the working
-               * turn's 25-minute clock, when another replica may claim it after this one releases
-               * the thread; and `store.finish` failing after this returns, when the retry finds the
-               * answer saved and carries the conversation on once more. Either needs a durable
-               * "started" mark on the approval.
+               * Two ways it can still run again, both known limits, neither fixed here: this process
+               * ending, or cut off from the database for the whole lease (15 minutes, renewed while
+               * the turn runs), after the turn started, when another worker claims the item; and
+               * `store.finish` failing after this returns, when the retry finds the answer saved and
+               * carries the conversation on once more. Either needs a durable "started" mark on the
+               * approval.
                */
               continue: async (answer) => {
                 const turn = { started: false };
@@ -648,6 +677,8 @@ export function createApprovalResumeTick(deps: {
           timestamp: new Date().toISOString(),
         }),
       );
+    } finally {
+      release?.();
     }
   };
 }

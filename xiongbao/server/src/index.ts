@@ -126,7 +126,10 @@ import {
   withQuestionParking,
 } from "./approvals/questions";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
-import { createApprovalResumeTick } from "./approvals/resume-sweep";
+import {
+  createApprovalResumeTick,
+  RESUME_WORKERS,
+} from "./approvals/resume-sweep";
 import { loadRuleVocabulary } from "./approvals/rule-vocabulary";
 import { outsideRecheck, withoutAsking } from "./approvals/service";
 import { createApprovalStore } from "./approvals/store";
@@ -790,7 +793,7 @@ import { resolveCrawlService } from "./web/crawl4ai";
 import { resolveSearchProvider } from "./web/search";
 import { webTools } from "./web/tools";
 import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
-import { repeatAfterEach } from "./work/loop";
+import { repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 
 const config = loadConfig();
@@ -4887,7 +4890,8 @@ await startupLifecycle.run(async (startup) => {
    */
   startup.acquireSync(
     () =>
-      repeatAfterEach(
+      repeatWithWorkers(
+        RESUME_WORKERS,
         createApprovalResumeTick({
           approvalQueue,
           approvalOwner,
@@ -6409,7 +6413,8 @@ await startupLifecycle.run(async (startup) => {
    */
   startup.acquireSync(
     () =>
-      repeatAfterEach(
+      repeatWithWorkers(
+        RESUME_WORKERS,
         createPersonResponseTick({
           approvalQueue,
           personResponseOwner,

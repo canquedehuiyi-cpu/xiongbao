@@ -27,6 +27,7 @@
  * that narrows per item loses nothing.
  */
 import { runAsTenant } from "../tenant/context";
+import type { WorkQueue } from "./queue";
 export type Repeating = {
   /** Stop scheduling. A run already in flight is left to finish. */
   stop: () => void;
@@ -76,4 +77,39 @@ export function repeatAfterEach(
       stopped = true;
     },
   };
+}
+
+/**
+ * Several of the same loop side by side, for work whose one item can take a whole turn: with one, a
+ * person's slow turn holds up everybody else's item behind it. `work` claims from the queue, which
+ * hands each item to one worker.
+ */
+export function repeatWithWorkers(
+  count: number,
+  work: () => Promise<void>,
+  everyMs: number,
+): Repeating {
+  const workers = Array.from({ length: count }, () =>
+    repeatAfterEach(work, everyMs),
+  );
+  return {
+    stop: () => {
+      for (const worker of workers) worker.stop();
+    },
+  };
+}
+
+/**
+ * Keep a claimed item held while it is worked on, until the returned function is called. A renewal
+ * that fails is tried again at the next; a hold that was lost shows when the item is finished.
+ */
+export function holdWhileWorking(
+  queue: Pick<WorkQueue, "renew">,
+  held: { kind: string; key: string; owner: string; leaseMs: number },
+): () => void {
+  const timer = setInterval(() => {
+    void queue.renew(held).catch(() => undefined);
+  }, held.leaseMs / 3);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }

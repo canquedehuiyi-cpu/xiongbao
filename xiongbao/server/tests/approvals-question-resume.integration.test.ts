@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, inArray } from "drizzle-orm";
+import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
 import {
   PERSON_QUESTION_WAITING,
   resumePersonQuestion,
@@ -11,6 +12,7 @@ import {
   type PersonQuestion,
   personQuestionSchema,
 } from "../src/approvals/questions";
+import type { ChannelStore } from "../src/channels/routes";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
@@ -21,6 +23,7 @@ import type {
 } from "../src/responsibilities/types";
 import { ResponsibilityNotFoundError } from "../src/responsibilities/types";
 import { runAsTenant } from "../src/tenant/context";
+import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -35,6 +38,8 @@ const questions = createApprovalQuestions(database, async () => undefined);
 const keys: string[] = [];
 /** The owner's questions and answers are read and written as the owner. */
 const asOwner = <T>(work: () => T) => runAsTenant(owner, work);
+/** As the server's loops run (`work/loop.ts`). */
+const platform = <T>(work: () => T) => runAsTenant("platform", work);
 
 beforeAll(async () => {
   // The account is a deployment row.
@@ -316,4 +321,71 @@ test("other questions keep the initiator they were asked under", async () => {
     { kind: "person" },
     { kind: "routine", id: "routine-1" },
   ]);
+});
+
+/*
+ * One loop carried every person's answers on, one after another, so a conversation whose turn took
+ * minutes held up everybody else's answer. An answer has one try, so two of one conversation must
+ * still not start together: the second would find the conversation busy and be lost.
+ */
+test("one conversation's long turn holds up no other answer, and its own next answer waits for it", async () => {
+  const answered = async (threadId: string) => {
+    const key = randomUUID();
+    keys.push(key);
+    await asOwner(() =>
+      database.insert(workItems).values({
+        kind: "person.question",
+        key,
+        payload: question({ threadId, initiator: { kind: "deployment" } }),
+      }),
+    );
+    await asOwner(() => questions.respond(owner, key, "Yes."));
+    return key;
+  };
+  const slowThread = `${prefix}-slow`;
+  await answered(slowThread);
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const ran: string[] = [];
+  const worker = createPersonResponseTick({
+    approvalQueue: createWorkQueue(database),
+    personResponseOwner: prefix,
+    authoriseQuestion: async () => undefined,
+    approvalContinuationRunner: async ({ threadId }) => {
+      if (threadId.startsWith(prefix)) ran.push(threadId);
+      if (threadId === slowThread && ran.length === 1) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return { replyText: "" };
+    },
+    responsibilityStore: {} as ResponsibilityStore,
+    responsibilityAnswerTurn: () => {
+      throw new Error("no responsibility asked these");
+    },
+    sourceForCoordinationRun: async () => null,
+    channelStore: {} as ChannelStore,
+    actorFor: async (id) => ({ id, role: "user" }),
+    notify: async () => undefined,
+  });
+
+  /** Passes of the loop, until ours has run: an answer another test left behind may come first. */
+  const passes = async (ours: number) => {
+    for (let pass = 0; pass < 50 && ran.length < ours; pass++)
+      await platform(worker);
+  };
+  const first = passes(1);
+  await Promise.race([entered.promise, first]);
+  await answered(slowThread);
+  await answered(`${prefix}-quick`);
+  try {
+    await passes(2);
+    await platform(worker);
+    expect(ran).toEqual([slowThread, `${prefix}-quick`]);
+  } finally {
+    gate.resolve();
+    await first;
+  }
+  await passes(3);
+  expect(ran).toEqual([slowThread, `${prefix}-quick`, slowThread]);
 });

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
@@ -7,6 +8,7 @@ import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
+import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { resumePersonQuestion } from "./question-resume";
 import {
@@ -35,6 +37,7 @@ import { ApprovalRefusedError } from "./types";
  */
 export function createPersonResponseTick(deps: {
   approvalQueue: WorkQueue;
+  /** This process, as the queue names it; each claim adds an id of its own. */
   personResponseOwner: string;
   authoriseQuestion: (question: PersonQuestion) => Promise<unknown>;
   approvalContinuationRunner: TurnRunner;
@@ -55,7 +58,6 @@ export function createPersonResponseTick(deps: {
 }): () => Promise<void> {
   const {
     approvalQueue,
-    personResponseOwner,
     authoriseQuestion,
     approvalContinuationRunner,
     responsibilityStore,
@@ -64,16 +66,27 @@ export function createPersonResponseTick(deps: {
     channelStore,
     actorFor,
   } = deps;
+  const leaseMs = 10 * 60_000;
   return async () => {
+    // An owner per claim, as the approval resume loop's: several workers share this process.
+    const personResponseOwner = `${deps.personResponseOwner}:${randomUUID()}`;
+    let release: (() => void) | undefined;
     try {
       const [item] = await approvalQueue.claim({
         kind: "person.response",
         owner: personResponseOwner,
-        leaseMs: 10 * 60_000,
+        leaseMs,
         limit: 1,
         maxAttempts: 1,
+        oneAtATimeBy: "threadId",
       });
       if (!item) return;
+      release = holdWhileWorking(approvalQueue, {
+        kind: item.kind,
+        key: item.key,
+        owner: personResponseOwner,
+        leaseMs,
+      });
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
@@ -199,6 +212,8 @@ export function createPersonResponseTick(deps: {
           timestamp: new Date().toISOString(),
         }),
       );
+    } finally {
+      release?.();
     }
   };
 }

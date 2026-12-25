@@ -421,7 +421,12 @@ export function createApprovalStore(
             .values({
               kind: "approval.resume",
               key: id,
-              payload: { ownerUserId: owner, approvalId: id },
+              payload: {
+                ownerUserId: owner,
+                approvalId: id,
+                // One conversation's decisions are carried out one at a time (`resume-sweep.ts`).
+                threadId: request.action.threadId,
+              },
             })
             .onConflictDoNothing();
           await tx.execute(
@@ -1052,7 +1057,11 @@ function createPolicyStore(
             .values({
               kind: "approval.resume",
               key: request.id,
-              payload: { ownerUserId: owner, approvalId: request.id },
+              payload: {
+                ownerUserId: owner,
+                approvalId: request.id,
+                threadId: request.action.threadId,
+              },
             })
             .onConflictDoNothing();
           await tx.execute(
