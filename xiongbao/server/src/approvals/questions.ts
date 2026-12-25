@@ -89,6 +89,9 @@ export const questionResponseMessage = (
   role: "user" as const,
   content: `In response to your question: ${question.question}\n\n${response}`,
 });
+/** Answered once, and given back when the person's 熊宝 account was cut (`reopen.ts`). */
+const wasReopened = (payload: unknown): boolean =>
+  (payload as { reopened?: unknown } | null)?.reopened === true;
 /**
  * A waiting question as the person's inbox lists it, or null for a row that is not one.
  *
@@ -114,6 +117,7 @@ export function listedQuestion(row: {
         why: value.data.why,
         parts: value.data.parts,
         createdAt: row.createdAt,
+        ...(wasReopened(row.payload) ? { reopened: true as const } : {}),
       }
     : null;
 }
@@ -274,7 +278,7 @@ export function createApprovalQuestions(
         if (!row) throw new ApprovalNotFoundError();
         if (row.finishedAt)
           throw new ApprovalRefusedError("You already answered this question.");
-        if (!reviewed && (row.payload as { reopened?: unknown }).reopened)
+        if (!reviewed && wasReopened(row.payload))
           throw new ApprovalRefusedError(DECISION_REVIEW_NEEDED);
         claimedTenant = row.tenantId;
         // The question as locked: a park that landed since the read above wrote the card it waits on.

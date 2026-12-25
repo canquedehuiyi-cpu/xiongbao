@@ -1,5 +1,17 @@
-import { and, eq, exists, isNotNull, isNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  exists,
+  isNotNull,
+  isNull,
+  lt,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { takeBackAcpTurns } from "../agents/acp/account-cut";
+import { FINAL_ACP_TURN_STATUSES } from "../agents/acp/turns";
 import { createAuditStore, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
@@ -13,11 +25,8 @@ import { dropWaitingActions } from "../devices/queue";
 import { holdCards } from "../tasks/account-cut";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
-import {
-  accountCut,
-  ownAlsoEnds,
-  stopQueuedTurns,
-} from "../xiongbao-account/sign-in";
+import { ownAlsoEnds, stopQueuedTurns } from "../xiongbao-account/sign-in";
+import { ATTEMPTS } from "./lines";
 import { personQuestionSchema, questionCardRef } from "./questions";
 import type { ApprovalRecord } from "./types";
 
@@ -33,6 +42,24 @@ export const REOPENED_REASON =
 export const wasReopened = (
   request: Pick<ApprovalRecord, "status" | "decidedAt">,
 ): boolean => request.status === "pending" && request.decidedAt !== null;
+
+/** 外部员工要的许可，它那一轮还在等什么状态。 */
+const ofAcpTurn = (transaction: Transaction, status: SQL | undefined) =>
+  exists(
+    transaction
+      .select({ one: sql`1` })
+      .from(acpTurns)
+      .where(
+        and(
+          sql`${approvalRequests.action}->>'toolRef' like 'acp/%'`,
+          sql`${acpTurns.turnId} = ${approvalRequests.action}->'target'->'acp'->>'turnId'`,
+          status,
+        ),
+      ),
+  );
+
+/** 答复已经写给电脑、还不知道到没到的许可，断开时在动作上记的一笔（{@link reopenLostAnswer}）。 */
+const SENT_BEFORE_CUT = "accountCut";
 
 /**
  * 绑着的熊宝账号断开时，把这个人已经批准、还没执行的动作退回「等本人批准」。
@@ -72,18 +99,7 @@ async function reopenUnrunApprovals(
           ),
           and(
             isNull(approvalRequests.consumedAt),
-            exists(
-              transaction
-                .select({ one: sql`1` })
-                .from(acpTurns)
-                .where(
-                  and(
-                    sql`${approvalRequests.action}->>'toolRef' like 'acp/%'`,
-                    sql`${acpTurns.turnId} = ${approvalRequests.action}->'target'->'acp'->>'turnId'`,
-                    eq(acpTurns.status, "awaiting"),
-                  ),
-                ),
-            ),
+            ofAcpTurn(transaction, eq(acpTurns.status, "awaiting")),
           ),
         ),
       ),
@@ -91,20 +107,47 @@ async function reopenUnrunApprovals(
     .for("update");
   for (const request of waiting)
     await withdrawDecision(transaction, ownerUserId, request);
+  await transaction
+    .update(approvalRequests)
+    .set({
+      action: sql`${approvalRequests.action} || jsonb_build_object(${SENT_BEFORE_CUT}::text, true)`,
+    })
+    .where(
+      and(
+        eq(approvalRequests.ownerUserId, ownerUserId),
+        eq(approvalRequests.status, "approved"),
+        isNull(approvalRequests.result),
+        isNotNull(approvalRequests.consumedAt),
+        ofAcpTurn(
+          transaction,
+          notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+        ),
+      ),
+    );
   return () => {
-    for (const { id, runId, action } of waiting)
-      void board
-        ?.needsAction({
-          tenantId: ownerUserId,
-          runRef: runId,
-          approvalId: id,
-          ...(action.continuation?.cardRef
-            ? { cardRef: action.continuation.cardRef }
-            : {}),
-        })
-        .catch((error) => console.error("task projection failed", error));
+    for (const request of waiting) waitAgain(request, board);
   };
 }
+
+/** 退回以后，看板上的卡停回去等本人。 */
+const waitAgain = (
+  {
+    id,
+    ownerUserId,
+    action,
+  }: Pick<ApprovalRecord, "id" | "ownerUserId" | "action">,
+  board?: TaskProjector,
+) =>
+  void board
+    ?.needsAction({
+      tenantId: ownerUserId,
+      runRef: action.runId,
+      approvalId: id,
+      ...(action.continuation?.cardRef
+        ? { cardRef: action.continuation.cardRef }
+        : {}),
+    })
+    .catch((error) => console.error("task projection failed", error));
 
 type Withdrawn = Pick<typeof approvalRequests.$inferSelect, "id" | "action">;
 
@@ -142,7 +185,12 @@ async function withdrawDecision(
     .where(and(eq(workItems.kind, "approval.resume"), eq(workItems.key, id)));
   await transaction
     .update(approvalRequests)
-    .set({ status: "pending", decision: null, consumedAt: null })
+    .set({
+      status: "pending",
+      decision: null,
+      consumedAt: null,
+      action: sql`${approvalRequests.action} - ${SENT_BEFORE_CUT}::text`,
+    })
     .where(eq(approvalRequests.id, id));
   await recordAuditEvent(createAuditStore(transaction as unknown as Database), {
     eventType: "approval.withdrawn",
@@ -157,16 +205,13 @@ async function withdrawDecision(
   });
 }
 
-/**
- * 外部员工的电脑又报了同一个许可：上次的答复写出去了却没到。绑着的熊宝账号断开着，就不再用那次批准，退回等本人再批。
- * 答退回后的那一条；没断开的，或者那次批准已经不在了的，答 null。
- */
-export async function reopenLostAnswer(
+/** 一条还算数的批准单独退回；已经不在了、已经执行了的答 null。`more` 是还要满足的。 */
+const withdrawOne = (
   database: Database,
   { id, ownerUserId }: Pick<ApprovalRecord, "id" | "ownerUserId">,
-): Promise<ApprovalRecord | null> {
-  if ((await accountCut(database, ownerUserId)) !== true) return null;
-  return runAsTenant(ownerUserId, () =>
+  more: SQL | undefined,
+): Promise<ApprovalRecord | null> =>
+  runAsTenant(ownerUserId, () =>
     database.transaction(async (transaction) => {
       const [request] = await transaction
         .select()
@@ -176,8 +221,8 @@ export async function reopenLostAnswer(
             eq(approvalRequests.id, id),
             eq(approvalRequests.ownerUserId, ownerUserId),
             eq(approvalRequests.status, "approved"),
-            isNotNull(approvalRequests.consumedAt),
             isNull(approvalRequests.result),
+            more,
           ),
         )
         .for("update");
@@ -191,6 +236,40 @@ export async function reopenLostAnswer(
       };
     }),
   );
+
+/**
+ * 外部员工的电脑又报了同一个许可：上次的答复写出去了却没到。那次批准是熊宝账号断开以前点的，就不再用，退回等本人再批，
+ * 账号恢复或换绑了也一样；断开以后才点的照旧再送一遍。答退回后的那一条，不用退的答 null。
+ */
+export const reopenLostAnswer = (
+  database: Database,
+  request: Pick<ApprovalRecord, "id" | "ownerUserId">,
+): Promise<ApprovalRecord | null> =>
+  withdrawOne(
+    database,
+    request,
+    sql`${approvalRequests.action} ? ${SENT_BEFORE_CUT}`,
+  );
+
+/**
+ * 和断开撞在同一刻提交的批准：断开没看见它，它排的队却记上了断开。轮到它时还没执行的，一样退回去，不当作结束。
+ * 答退了没有。
+ */
+export async function reopenStoppedApproval(
+  database: Database,
+  request: Pick<ApprovalRecord, "id" | "ownerUserId">,
+  board?: TaskProjector,
+): Promise<boolean> {
+  const reopened = await withdrawOne(
+    database,
+    request,
+    and(
+      isNull(approvalRequests.consumedAt),
+      sql`${approvalRequests.decision} <> 'handled'`,
+    ),
+  );
+  if (reopened) waitAgain(reopened, board);
+  return reopened !== null;
 }
 
 /** 一次回答退回没回答，原来答的写在说明里，不用重想。答提交以后要做的事：把看板上的卡停回去。 */
@@ -235,7 +314,7 @@ async function reopenAnswer(
 
 /**
  * 已经回答、还没轮到接着跑的问题，退回没回答。那次回答是凭哪种登录给的没记下来，由本人用原来的登录再答一次。
- * 正在跑的由断开停下，轮到重试时再退（{@link reopenStoppedAnswer}）。
+ * 正在跑的由断开停下，停下以后由拿着它的那一边退（{@link reopenStoppedAnswer}）。
  */
 async function reopenUnrunAnswers(
   transaction: Transaction,
@@ -250,6 +329,8 @@ async function reopenUnrunAnswers(
         eq(workItems.tenantId, ownerUserId),
         isNull(workItems.finishedAt),
         isNull(workItems.claimedBy),
+        // 早先试过、没成的不会再接着跑，和这次断开无关，不动。
+        lt(workItems.attempts, ATTEMPTS["person.response"]),
       ),
     )
     .returning({ key: workItems.key, payload: workItems.payload });
@@ -261,7 +342,7 @@ async function reopenUnrunAnswers(
   };
 }
 
-/** 断开时正在处理、被停下的那次回答，再轮到它时退回去。只有还拿着它的（`claimedBy`）才能退。 */
+/** 断开时正在处理、被停下的那次回答，退回去。只有还拿着它的（`claimedBy`）才能退。 */
 export async function reopenStoppedAnswer(
   database: Database,
   item: { key: string; tenantId: string; claimedBy: string },

@@ -14,9 +14,10 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
-import { withQueuedSignIn } from "../tenant/sign-in-frame";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   isPersonImTransport,
   PERSON_IM_TRANSPORTS,
@@ -165,6 +166,14 @@ export function createDeliveryRouter(deps: {
     components?: DrawnComponent[];
     waiting?: boolean;
   }>;
+  /** Says one line in a Bot's own conversation, no model asked. */
+  say?(input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }): Promise<unknown>;
   providers: {
     /** Slack and Teams both reach people through the OpenTag pairing's proactive delivery. */
     slack?: TextTransport;
@@ -1019,6 +1028,27 @@ export function createDeliveryRouter(deps: {
         );
         return;
       }
+      // Queued before the person's 熊宝 account was cut, or being answered as it was: it is not gone
+      // on with, and they are told so where they wrote.
+      const cut = async (): Promise<boolean> => {
+        if (!(await stoppedInQueue(tenant))) return false;
+        await deps.store.setInbox(row.id, "failed", QUEUED_CUT_REASON);
+        const line = { id: `inbound-cut-${row.id}`, text: QUEUED_CUT_REASON };
+        const untold = (error: unknown) =>
+          console.error(
+            JSON.stringify({
+              type: "delivery-cut-untold",
+              id: row.id,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        const { agentId, threadId } = row;
+        await deps
+          .say?.({ tenantId: tenant, agentId, threadId, ...line })
+          .catch(untold);
+        await notify(row, { ...line, kind: "reply" }).catch(untold);
+        return true;
+      };
       if (!(await deps.authoriseScope(row))) {
         await deps.store.setInbox(
           row.id,
@@ -1044,6 +1074,7 @@ export function createDeliveryRouter(deps: {
           return;
         }
       }
+      if (await cut()) return;
       await deps.store.setInbox(row.id, "running");
       try {
         const result = await deps.runTurn({
@@ -1074,6 +1105,7 @@ export function createDeliveryRouter(deps: {
         });
       } catch (error) {
         if (!(await owns())) return;
+        if (await cut().catch(() => false)) return;
         await deps.store.setInbox(
           row.id,
           "failed",

@@ -26,7 +26,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
-import { stoppedInQueue } from "../tenant/sign-in-frame";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
@@ -157,6 +157,11 @@ export function createApprovalResumeTick(deps: {
   }) => Promise<void>;
   /** A crew's pipeline, carried on when one of its steps was waiting on this decision. */
   pipeline?: ResumablePipeline;
+  /**
+   * A decision that was being saved as its person's 熊宝 account was cut goes back to them
+   * (`reopenStoppedApproval`). Answers whether it did: one already carried out does not.
+   */
+  reopen?: (approval: { id: string; ownerUserId: string }) => Promise<boolean>;
   /** An automation firing that stopped for this approval (D06), settled once the turn continued. */
   automations?: {
     /** With `failure`, the carried-on turn started and failed: the firing fails with it. */
@@ -166,7 +171,6 @@ export function createApprovalResumeTick(deps: {
   const {
     approvalQueue,
     approvalService,
-    executeApprovedAction,
     database,
     responsibilityStore,
     groupConversations,
@@ -230,7 +234,18 @@ export function createApprovalResumeTick(deps: {
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
-        async () => {
+        async (tenantId) => {
+          /*
+           * The turn that goes on after the decision is the work's that asked, so it goes on where that
+           * work does. The decision itself is not: how its person was signed in was not written down, so
+           * what it allows is carried out as nobody's, and an action still waiting for their computer
+           * when the 熊宝 account is cut is void like any other.
+           */
+          const asDecided = <T>(work: () => T): T =>
+            withQueuedSignIn(item, tenantId, work);
+          const executeApprovedAction: typeof deps.executeApprovedAction = (
+            action,
+          ) => asDecided(() => deps.executeApprovedAction(action));
           // Set once the item is understood, so its last failed try can still tell the Bot.
           let abandon: ((reason: string) => Promise<void>) | undefined;
           try {
@@ -240,6 +255,15 @@ export function createApprovalResumeTick(deps: {
                 approvalId: z.string().min(1),
               })
               .parse(item.payload);
+            if (
+              deps.reopen &&
+              (await asDecided(() => stoppedInQueue(tenantId))) &&
+              (await deps.reopen({
+                id: input.approvalId,
+                ownerUserId: tenantId,
+              }))
+            )
+              return;
             if (item.payload.threadId === undefined) {
               const [asked] = await database
                 .select({ action: approvalRequests.action })
@@ -796,7 +820,21 @@ export function createApprovalResumeTick(deps: {
             throw error;
           }
         },
-        (tenantId) => arrangedWithOwn(database, tenantId, item.key),
+        (tenantId) =>
+          arrangedWithOwn(database, tenantId, item.key).catch(
+            async (error: unknown) => {
+              // Nothing was started, so it is only put back: held, it would keep its lines for the lease.
+              await approvalQueue.release({
+                kind: item.kind,
+                key: item.key,
+                owner: approvalOwner,
+                delayMs: 10_000,
+                reason: messageOf(error),
+                uncounted: true,
+              });
+              throw error;
+            },
+          ),
       );
       if (!claimed.ran) {
         await approvalQueue.finish({

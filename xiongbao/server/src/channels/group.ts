@@ -2522,6 +2522,8 @@ export function createGroupConversations(deps: {
      * did not wait for (`createAcpGroupTurn`), posted from its own group thread whoever asked in it.
      */
     via?: "device_acp";
+    /** This server's own fixed words, under this id: nothing of anybody's to ask before sharing. */
+    fixed?: string;
   }): Promise<boolean> {
     const thread = await deps.store.threadRow(input.threadId);
     if (
@@ -2557,23 +2559,28 @@ export function createGroupConversations(deps: {
       agentId: string;
       text: string;
       via?: "device_acp";
+      fixed?: string;
     },
     thread: { channelId: string; agentId: string },
     owner: string,
   ): Promise<boolean> {
-    const id = `handoff:${createHash("sha256")
-      .update(`${input.threadId}\n${input.agentId}\n${input.text}`)
-      .digest("hex")
-      .slice(0, 32)}`;
-    const gate = await shareGate({
-      ownerUserId: owner,
-      channelId: thread.channelId,
-      agentId: thread.agentId,
-      threadId: input.threadId,
-      rowId: id,
-      runId: runIdFor(id),
-      text: input.text,
-    });
+    const id =
+      input.fixed ??
+      `handoff:${createHash("sha256")
+        .update(`${input.threadId}\n${input.agentId}\n${input.text}`)
+        .digest("hex")
+        .slice(0, 32)}`;
+    const gate = input.fixed
+      ? ({ status: "allowed" } as const)
+      : await shareGate({
+          ownerUserId: owner,
+          channelId: thread.channelId,
+          agentId: thread.agentId,
+          threadId: input.threadId,
+          rowId: id,
+          runId: runIdFor(id),
+          text: input.text,
+        });
     const relayed = {
       via: input.via ?? "message_bot",
       answeredBy: input.agentId,
@@ -3027,6 +3034,28 @@ export function createGroupConversations(deps: {
           ...input,
           actorId: thread.ownerUserId,
           via: "device_acp",
+        }),
+      );
+    },
+    /**
+     * One fixed line of this server's, in a Bot's voice, in the group whose thread this is: why work
+     * asked there stopped. False for a thread that is not that Bot's in a group.
+     */
+    async sayFixed(input: {
+      threadId: string;
+      agentId: string;
+      id: string;
+      text: string;
+    }): Promise<boolean> {
+      const { id, ...line } = input;
+      const thread = await deps.store.threadRow(input.threadId);
+      if (!thread || thread.agentId !== input.agentId) return false;
+      return runAsTenant(thread.ownerUserId, () =>
+        announceHandoff({
+          ...line,
+          actorId: thread.ownerUserId,
+          via: "device_acp",
+          fixed: id,
         }),
       );
     },

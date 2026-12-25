@@ -537,6 +537,82 @@ describe("an external employee's permission requests", () => {
       (await decideWith("own", hirer.id, row.id, "allow_once")).status,
     ).toBe(200);
     await until(() => answers().length === 2, "the second answer");
+    await until(
+      async () => Boolean((await now())?.consumedAt),
+      "the second answer marked sent",
+    );
+    // Given after the cut: lost on its way, it is sent again and nobody is asked twice.
+    await request("req-1", "git push origin main");
+    await until(() => answers().length === 3, "the second answer again");
+    expect(await now()).toMatchObject({ status: "approved" });
+  });
+
+  test("answered before the cut and lost, then the account is restored: the old answer is still not used", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, answers, turnId } = await harness(hirer);
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    await runAsTenant(hirer.id, () =>
+      database.insert(acpTurns).values({
+        turnId,
+        agentId: row.action.botId,
+        threadId: row.action.threadId,
+        deviceId: "laptop",
+        status: "running",
+        prompt: { content: [], signedInWith: "own" },
+      }),
+    );
+    await decide(hirer.id, row.id, "allow_once");
+    const now = async () => (await approvals())[0];
+    await until(
+      async () => Boolean((await now())?.consumedAt),
+      "the answer marked sent",
+    );
+    // Cut and restored while the computer was away: no link is closed any more.
+    await runAsTenant(hirer.id, () =>
+      database.transaction((tx) => takeBackUndone(tx, hirer.id, projector)),
+    );
+    await request("req-1", "git push origin main");
+    expect(answers()).toHaveLength(1);
+    expect(await now()).toMatchObject({ status: "pending", decision: null });
+  });
+
+  test("held here for a computer that was away, sent by another server and lost, then cut: asked again", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, answers, turnId, away } = await harness(hirer);
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    await runAsTenant(hirer.id, () =>
+      database.insert(acpTurns).values({
+        turnId,
+        agentId: row.action.botId,
+        threadId: row.action.threadId,
+        deviceId: "laptop",
+        status: "running",
+        prompt: { content: [], signedInWith: "own" },
+      }),
+    );
+    away(true);
+    await decide(hirer.id, row.id, "allow_once");
+    await runAsTenant(hirer.id, async () => {
+      // As the other server marks what it sent.
+      await database
+        .update(approvalRequests)
+        .set({ consumedAt: new Date() })
+        .where(eq(approvalRequests.id, row.id));
+      await database.transaction((tx) =>
+        takeBackUndone(tx, hirer.id, projector),
+      );
+    });
+    away(false);
+    await request("req-1", "git push origin main");
+    expect(answers()).toHaveLength(0);
+    expect((await approvals())[0]).toMatchObject({
+      status: "pending",
+      decision: null,
+    });
   });
 
   test("a group member who is not the hirer cannot decide (not theirs: 404)", async () => {

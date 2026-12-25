@@ -134,6 +134,7 @@ import {
 import {
   reopenLostAnswer,
   reopenStoppedAnswer,
+  reopenStoppedApproval,
   takeBackUndone,
 } from "./approvals/reopen";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
@@ -839,6 +840,7 @@ import {
   configureSignIn,
   createSignInOfWork,
   FLOW_CUT_REASON,
+  markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
   withWorkSignIn,
@@ -1052,6 +1054,8 @@ await startupLifecycle.run(async (startup) => {
       addressOf: (seat) => computersNow().addressOf(seat),
     },
     relay: () => acpRelay,
+    beat: (tenantId) =>
+      void tellDroppedTurns?.(tenantId).catch(() => undefined),
     enabled: config.computer !== undefined,
   });
   const acpChannel = cloudLink.withCloudDevices(deviceChannel);
@@ -2525,7 +2529,7 @@ await startupLifecycle.run(async (startup) => {
    * addressed it, and a hop held in memory is lost the moment either is rescheduled.
    */
   const handoffDesk = createHandoffDesk({
-    queue: createWorkQueue(database),
+    queue: markedAtCut(database, createWorkQueue(database)),
     profiles: agentProfileStore,
     // Read per hop and never held, so revoking a grant applies to the next hop rather than after a
     // restart.
@@ -3972,6 +3976,11 @@ await startupLifecycle.run(async (startup) => {
         text: input.text,
       }),
     )) !== "busy";
+  /** The same, in the group when that is where it was asked: a Bot's thread there is read by nobody. */
+  const sayWhereAsked = async (line: Parameters<typeof sayAsBot>[0]) =>
+    (await runAsTenant(line.tenantId, () =>
+      groupConversations.sayFixed(line),
+    )) || (await sayAsBot(line));
   tellDroppedTurns = createDroppedTurnNotices({
     database,
     closeCard: (tenantId, runRef) =>
@@ -3981,22 +3990,14 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    // A turn asked in a group is told there; its own thread is not one anybody reads.
-    tell: async ({ tenantId, agentId, threadId, turnId }) =>
-      (await runAsTenant(tenantId, () =>
-        groupConversations.announceExternal({
-          threadId,
-          agentId,
-          text: DROPPED_TURN,
-        }),
-      )) ||
-      (await sayAsBot({
+    tell: ({ tenantId, agentId, threadId, turnId }) =>
+      sayWhereAsked({
         tenantId,
         agentId,
         threadId,
         id: `acp-dropped-${turnId}`,
         text: DROPPED_TURN,
-      })),
+      }),
   });
 
   /*
@@ -5097,6 +5098,8 @@ await startupLifecycle.run(async (startup) => {
               groupConversations.endWaiting(approvalId, reason),
           },
           say: sayAsBot,
+          reopen: (approval) =>
+            reopenStoppedApproval(database, approval, taskProjector),
           approvalContinuationRunner: continuationRunner,
           channelStore,
           actorFor,
@@ -5280,6 +5283,7 @@ await startupLifecycle.run(async (startup) => {
     });
   const deliveryRouter = createDeliveryRouter({
     store: deliveryStore,
+    say: (line) => sayAsBot(line),
     quietUntil,
     // 飞书、钉钉、企业微信里同一会话连发的几条消息合成一轮（delivery/coalesce.ts）。
     coalesce: IM_COALESCE,
@@ -6089,7 +6093,7 @@ await startupLifecycle.run(async (startup) => {
   const groupStore = createGroupStore(database, () => threadIdentity.mint());
   const baseGroupConversations = createGroupConversations({
     store: groupStore,
-    queue: createWorkQueue(database),
+    queue: markedAtCut(database, createWorkQueue(database)),
     owner: workOwner("group"),
     /*
      * The Bots the asker may use, and an external employee its hirer put in the group for every
@@ -6784,6 +6788,7 @@ await startupLifecycle.run(async (startup) => {
       quota,
       modelNotConnected: (agentId) =>
         modelNotConnected(database, agentId, deploymentCredential),
+      say: sayWhereAsked,
       startup,
     });
   }

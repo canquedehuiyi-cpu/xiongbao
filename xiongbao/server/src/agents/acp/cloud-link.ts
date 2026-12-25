@@ -67,6 +67,8 @@ export type CloudLinkOptions = {
   relay: () =>
     | Pick<AcpRelay, "fromRunner" | "drain" | "resumeQueued">
     | undefined;
+  /** Told on every beat, whoever's computer it was. */
+  beat?: (tenantId: string) => void;
   /** False where this deployment has no computers: a cloud employee is then not reachable. */
   enabled?: boolean;
   fetchImpl?: typeof fetch;
@@ -312,6 +314,7 @@ export function createCloudLink(options: CloudLinkOptions): CloudLink {
       }).catch(() => undefined);
     }
     void relay.resumeQueued(link.target).catch(() => undefined);
+    options.beat?.(link.target.tenantId);
     if (link.inflight.size === 0 && !wanted(link)) stop(link);
   }
 

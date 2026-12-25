@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   BotPausedError,
@@ -9,6 +9,7 @@ import {
   guardBotTurn,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
+import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
 import { createApprovalQuestions } from "../src/approvals/questions";
 import {
   REOPENED_REASON,
@@ -68,10 +69,15 @@ import { createQuotaService } from "../src/quota/limits";
 import { heldSinceCut } from "../src/tasks/account-cut";
 import type { TaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
-import { asPlatform, runAsTenant } from "../src/tenant/context";
+import {
+  asPlatform,
+  runAsClaimedTenant,
+  runAsTenant,
+} from "../src/tenant/context";
 import { avatarAgentId } from "../src/tenant/provisioning";
 import {
   type SignedInWith,
+  stoppedInQueue,
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
@@ -93,6 +99,7 @@ import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
 import {
   configureSignIn,
+  markedAtCut,
   pauseAccountWork,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -1959,41 +1966,53 @@ test("和断开撞在一起的批准：不管谁先提交，断开以后都不�
   }
 }, 20_000);
 
+const questions = createApprovalQuestions(database, async () => {}, board);
+
+/** 员工问了一句，本人答了，还没轮到接着做。 */
+async function answerQuestion(userId: string): Promise<string> {
+  const key = randomUUID();
+  await runAsTenant(userId, async () => {
+    await database.insert(workItems).values({
+      kind: "person.question",
+      key,
+      payload: {
+        actorId: userId,
+        botId: avatarAgentId(userId),
+        threadId: `thread-${key}`,
+        runId: `run-${key}`,
+        question: "发给谁？",
+        why: "名单里有两位小李。",
+        mode: "completed_question",
+        initiator: { kind: "routine", id: "weekly" },
+      },
+    });
+    await questions.respond(userId, key, "发给财务的小李");
+  });
+  return key;
+}
+const answerRow = (
+  userId: string,
+  key: string,
+  set: Partial<typeof workItems.$inferInsert>,
+) =>
+  runAsTenant(userId, () =>
+    database
+      .update(workItems)
+      .set(set)
+      .where(and(eq(workItems.kind, "person.response"), eq(workItems.key, key)))
+      .returning(),
+  );
+
 test("断开时已经回答、还没轮到处理的问题退回再答：原来答的写在说明里；已经在处理的不退", async () => {
   const id = newAccount();
   const user = await ready(id);
   await user.confirm();
-  const questions = createApprovalQuestions(database, async () => {}, board);
-  const askThenAnswer = async () => {
-    const key = randomUUID();
-    await runAsTenant(user.id, async () => {
-      await database.insert(workItems).values({
-        kind: "person.question",
-        key,
-        payload: {
-          actorId: user.id,
-          botId: avatarAgentId(user.id),
-          threadId: `thread-${key}`,
-          runId: `run-${key}`,
-          question: "发给谁？",
-          why: "名单里有两位小李。",
-          mode: "completed_question",
-          initiator: { kind: "routine", id: "weekly" },
-        },
-      });
-      await questions.respond(user.id, key, "发给财务的小李");
-    });
-    return key;
-  };
-  const [answered, underWay] = [await askThenAnswer(), await askThenAnswer()];
-  await runAsTenant(user.id, () =>
-    database
-      .update(workItems)
-      .set({ attempts: 1, claimedBy: "这台" })
-      .where(
-        and(eq(workItems.kind, "person.response"), eq(workItems.key, underWay)),
-      ),
-  );
+  const answered = await answerQuestion(user.id);
+  const underWay = await answerQuestion(user.id);
+  await answerRow(user.id, underWay, { attempts: 1, claimedBy: "这台" });
+  // 早先试过、没成的，和这次断开无关：不翻出来再问一遍。
+  const failed = await answerQuestion(user.id);
+  await answerRow(user.id, failed, { attempts: 1 });
   expect(
     await runAsTenant(user.id, () => questions.list(user.id)),
   ).toHaveLength(0);
@@ -2018,10 +2037,14 @@ test("断开时已经回答、还没轮到处理的问题退回再答：原来�
           and(
             eq(workItems.kind, "person.response"),
             eq(workItems.tenantId, user.id),
+            isNull(workItems.finishedAt),
           ),
         ),
     );
-  expect(await queued()).toEqual([{ key: underWay }]);
+  expect((await queued()).map(({ key }) => key).sort()).toEqual(
+    [underWay, failed].sort(),
+  );
+  await answerRow(user.id, failed, { finishedAt: new Date() });
   // 聊天软件里答的不算本人复核。
   await expect(
     runAsTenant(user.id, () =>
@@ -2053,6 +2076,123 @@ test("断开时已经回答、还没轮到处理的问题退回再答：原来�
     ]),
   ).toEqual([[underWay, true]]);
   expect(parked).toEqual([answered, underWay]);
+});
+
+test("正在处理一次回答时断开：停下以后退回再答，说了一半的不当作处理完", async () => {
+  for (const ending of ["一句没说", "说了一半", "没断开"]) {
+    const id = newAccount();
+    const user = await ready(id);
+    await user.confirm();
+    const key = await answerQuestion(user.id);
+    const [said, finishedCards]: string[][] = [[], []];
+    const queue = createWorkQueue(database);
+    let claimed = false;
+    await createPersonResponseTick({
+      approvalQueue: {
+        ...queue,
+        // 只领这一条，不碰别的测试排着的。
+        claim: async ({ owner }) => {
+          if (claimed) return [];
+          claimed = true;
+          const [row] = await answerRow(user.id, key, {
+            attempts: 1,
+            claimedBy: owner,
+            leaseUntil: new Date(Date.now() + MINUTE),
+          });
+          return row ? [row] : [];
+        },
+      },
+      personResponseOwner: "test",
+      authoriseQuestion: async () => {},
+      approvalContinuationRunner: async () => {
+        if (ending !== "没断开") {
+          aigc.accounts.set(id, { userName: "小王", disabled: true });
+          expect(await service.check(id)).toBe("closed");
+        }
+        if (ending === "一句没说") throw new Error("这一轮没有说话");
+        return { replyText: "我先看看" };
+      },
+      sourceForCoordinationRun: async () => ({ channelId: "channel" }),
+      channelStore: { recordActivity: async () => {} } as never,
+      actorFor: async () => ({ id: user.id, role: "user" }),
+      notify: async (_scope, { text }) => void said.push(text),
+      board: {
+        finished: async ({ runRef }: { runRef: string }) =>
+          void finishedCards.push(runRef),
+      } as never,
+      reopen: (item) => reopenStoppedAnswer(database, item, board),
+    } as Partial<Parameters<typeof createPersonResponseTick>[0]> as Parameters<
+      typeof createPersonResponseTick
+    >[0])();
+    const open = (
+      await runAsTenant(user.id, () => questions.list(user.id))
+    ).map((each) => each.id);
+    const [row] = await answerRow(user.id, key, { updatedAt: new Date() });
+    if (ending === "没断开") {
+      expect(said).toEqual(["我先看看"]);
+      expect(open).toEqual([]);
+      expect(row?.finishedAt).toBeInstanceOf(Date);
+    } else {
+      expect([said, finishedCards]).toEqual([[], []]);
+      expect(open).toEqual([key]);
+      expect(parked).toContain(key);
+      expect(row).toBeUndefined();
+    }
+  }
+});
+
+test("断开那一刻还在跑的那一轮又转交出去的，也算断开前的；断开以后本人交代的不算", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const queue = markedAtCut(database, createWorkQueue(database));
+  const kind = `test.${randomUUID()}`;
+  const offer = (
+    key: string,
+    via?: SignedInWith,
+    stopped?: () => Promise<boolean>,
+  ) =>
+    runAsTenant(user.id, () => {
+      const work = () => queue.offer({ kind, key, payload: { key } });
+      return via ? withWorkSignIn(user.id, via, work, stopped) : work();
+    });
+  await offer("before", "xiongbao");
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+  await offer("late", "xiongbao");
+  await offer("unsure", "unknown");
+  await offer("next in the group", "unknown", async () => true);
+  await offer("own", "own");
+  // 断开以后从聊天软件里来的，没有登录可查。
+  await offer("chat app");
+  aigc.accounts.set(id, { userName: "小王", disabled: false });
+  await service.check(id);
+  await offer("restored", "xiongbao");
+
+  const stopped = async (key: string) =>
+    runAsClaimedTenant({ tenantId: user.id, kind, key }, user.id, (tenant) =>
+      stoppedInQueue(tenant),
+    ).then((claimed) => claimed.ran && claimed.value);
+  const found: Record<string, boolean> = {};
+  for (const key of [
+    "before",
+    "late",
+    "unsure",
+    "next in the group",
+    "own",
+    "chat app",
+    "restored",
+  ])
+    found[key] = await stopped(key);
+  expect(found).toEqual({
+    before: true,
+    late: true,
+    unsure: true,
+    "next in the group": true,
+    own: false,
+    "chat app": false,
+    restored: false,
+  });
 });
 
 /** 手机任务走到哪一步时停用。 */

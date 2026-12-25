@@ -73,5 +73,15 @@
     "file": "server/src/devices/queued-results.ts",
     "text": "熊宝账号就停用或注销了，已经作废，没有执行",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/agents/acp/account-cut.ts",
+    "text": "熊宝账号就停用或注销了，已经作废，不会自己开始",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/agents/acp/turns.ts",
+    "text": "the 熊宝 account that asked for this turn is cut",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   }
 ]

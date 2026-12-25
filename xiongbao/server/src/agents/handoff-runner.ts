@@ -21,7 +21,11 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
-import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import {
+  stoppedInQueue,
+  withQueuedSignIn,
+  withWorkSignIn,
+} from "../tenant/sign-in-frame";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
@@ -168,6 +172,16 @@ export function createHandoffRunner(options: {
    * the hop is in flight, so it cannot be the one that says it is over. Best-effort: never thrown.
    */
   onSettled?: (work: HandoffWork) => Promise<void>;
+  /**
+   * Says in the conversation that asked that a hop queued before its person's 熊宝 account was cut
+   * was given up. False: that conversation is mid-run, and the hop waits to be given up until it is not.
+   */
+  sayStopped?: (line: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+  }) => Promise<boolean>;
 }) {
   const {
     queue,
@@ -182,6 +196,7 @@ export function createHandoffRunner(options: {
     busyRetryFirstMs = BUSY_RETRY_FIRST_MS,
     answerGone,
     onSettled,
+    sayStopped,
   } = options;
 
   /**
@@ -195,7 +210,8 @@ export function createHandoffRunner(options: {
     reason: string,
     startedAt?: number,
   ) => {
-    await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner });
+    // Kept on the row, which is how the Bot's activity tells it from one that was delivered.
+    await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner, reason });
     report.skipped.push({ key: item.key, reason });
     await settled(work);
     await recordAuditEvent(auditStore, {
@@ -472,6 +488,30 @@ export function createHandoffRunner(options: {
             // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.
             if (await stoppedInQueue(tenant)) {
               ours.delete(item.key);
+              const said = await sayStopped?.({
+                tenantId: tenant,
+                threadId: work.threadId,
+                // A notice is the asking Bot's to say already; a hop is said by the Bot that asked.
+                agentId: work.answerIn ? work.toBotId : work.fromBotId,
+                id: `handoff-cut-${item.key}`,
+              }).catch((error: unknown) =>
+                console.warn("Could not say that a hop was stopped.", error),
+              );
+              if (said === false) {
+                await queue.release({
+                  kind: HANDOFF_KIND,
+                  key: item.key,
+                  owner,
+                  delayMs: busyRetryFirstMs,
+                  reason: QUEUED_CUT_REASON,
+                  uncounted: true,
+                });
+                report.skipped.push({
+                  key: item.key,
+                  reason: QUEUED_CUT_REASON,
+                });
+                return;
+              }
               await notDelivered(report, work, item, QUEUED_CUT_REASON);
               return;
             }
@@ -735,7 +775,11 @@ export function createHandoffRunner(options: {
             }
           };
           await runAsTenant(tenant, () =>
-            withQueuedSignIn(item, tenant, deliverHop),
+            // An answer already given is only carried home, word for word: no model runs, so a cut that
+            // came while it waited does not hold it back.
+            work.answerIn && work.answer
+              ? withWorkSignIn(tenant, "unknown", deliverHop)
+              : withQueuedSignIn(item, tenant, deliverHop),
           );
         }
       } finally {

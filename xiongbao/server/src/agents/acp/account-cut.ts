@@ -52,16 +52,21 @@ export type DroppedTurn = {
   turnId: string;
 };
 
+/** 没说成的隔多久再说、最多再试几次。 */
+const TELL_AGAIN_MS = 60_000;
+const TELL_AGAIN_TIMES = 30;
+
 /**
- * 没开始就作废的，关掉它开着的卡，再在原来的对话里说一声。对话正忙或者没说成的，留到下次（电脑再连上时）。
+ * 没开始就作废的，关掉它开着的卡，再在原来的对话里说一声。对话正忙或者没说成的，过一会再说，电脑再连上时也会说。
  */
 export function createDroppedTurnNotices(deps: {
   database: Database;
   closeCard: (tenantId: string, runRef: string) => Promise<void>;
   /** 答说没说成。 */
   tell: (turn: DroppedTurn) => Promise<boolean>;
+  tellAgainMs?: number;
 }): (tenantId: string) => Promise<void> {
-  const { database } = deps;
+  const { database, tellAgainMs = TELL_AGAIN_MS } = deps;
   const move = (
     tenantId: string,
     from: CutMark,
@@ -82,7 +87,19 @@ export function createDroppedTurnNotices(deps: {
         )
         .returning(),
     );
-  return async (tenantId) => {
+  const waiting = new Set<string>();
+  const again = (tenantId: string, times: number) => {
+    if (times === 0 || waiting.has(tenantId)) return;
+    waiting.add(tenantId);
+    setTimeout(() => {
+      waiting.delete(tenantId);
+      void tellAll(tenantId, times - 1).catch((error: unknown) =>
+        console.error("a cancelled turn could not be told", error),
+      );
+    }, tellAgainMs).unref?.();
+  };
+  const tellAll = async (tenantId: string, times: number) => {
+    let left = false;
     for (const row of await move(tenantId, untold, told)) {
       const { runRef } = acpPromptOf(row);
       try {
@@ -98,6 +115,9 @@ export function createDroppedTurnNotices(deps: {
         );
       }
       await move(tenantId, told, untold, row.turnId);
+      left = true;
     }
+    if (left) again(tenantId, times);
   };
+  return (tenantId) => tellAll(tenantId, TELL_AGAIN_TIMES);
 }

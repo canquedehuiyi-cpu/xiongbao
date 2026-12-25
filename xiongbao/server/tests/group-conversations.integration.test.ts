@@ -3321,7 +3321,8 @@ describe("group conversations in PostgreSQL", () => {
         });
         await conversations.send(owner.id, channel.id, {
           id: `${prefix}-cut-midway`,
-          text: "Build it",
+          // Named, so Ada goes first.
+          text: "@Ada @Grace Build it",
         });
         while (await conversations.sweep().catch(() => false)) {}
 
@@ -3342,6 +3343,59 @@ describe("group conversations in PostgreSQL", () => {
     } finally {
       configureSignIn({});
     }
+  });
+
+  test("this server's own line in a group is posted once for each thing it is about, with nothing asked about sharing it", async () => {
+    const owner = await person();
+    await as(owner, async () => {
+      const ada = await bot(owner, "Ada");
+      const channel = await channelStore.create(owner, [
+        ada,
+        await bot(owner, "Grace"),
+      ]);
+      createdChannels.push(channel.id);
+      const { state, privateShare } = askingShare(`${prefix}-fixed-share`);
+      let threadId = "";
+      const { conversations } = service({
+        replies: {
+          [ada]: (input) => {
+            threadId = input.threadId;
+            return "";
+          },
+        },
+        privateShare,
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-fixed`,
+        text: "Find it",
+        agentId: ada,
+      });
+      await drain(conversations);
+
+      const say = (id: string, agentId = ada) =>
+        conversations.sayFixed({
+          threadId,
+          agentId,
+          id: `${prefix}-${id}`,
+          text: QUEUED_CUT_REASON,
+        });
+      for (const id of ["one", "two", "one"]) expect(await say(id)).toBe(true);
+      const { messages } = await conversations.list(owner.id, channel.id);
+      expect(
+        messages
+          .filter(({ text }) => text === QUEUED_CUT_REASON)
+          .map(({ id, agentId, status }) => ({ id, agentId, status })),
+      ).toEqual(
+        ["one", "two"].map((id) => ({
+          id: `${prefix}-${id}`,
+          agentId: ada,
+          status: "completed" as const,
+        })),
+      );
+      expect(state.asked).toBe(0);
+      // Not that Bot's thread, or not a group's: somebody else says it.
+      expect(await say("three", "someone-else")).toBe(false);
+    });
   });
 
   test("a queued turn whose payload names somebody other than its stamp is ended, never run", async () => {

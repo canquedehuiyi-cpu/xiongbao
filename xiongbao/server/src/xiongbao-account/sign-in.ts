@@ -7,6 +7,7 @@ import {
   isNull,
   ne,
   or,
+  type SQL,
   sql,
 } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
@@ -33,9 +34,11 @@ import {
   type QueuedItem,
   type SignedInWith,
   type SignInFrame,
+  signInFrame,
   withSignInFrame,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
+import type { WorkQueue } from "../work/queue";
 import { isAccountEmail } from "./identity";
 
 /**
@@ -180,20 +183,53 @@ export async function stopQueuedTurns(
   transaction: Pick<Database, "update">,
   userId: string,
 ): Promise<void> {
-  await transaction
+  // 还没回答的问题：以后由本人来答，答了才排队。
+  await markCut(transaction, userId, ne(workItems.kind, "person.question"));
+}
+
+const markCut = (
+  database: Pick<Database, "update">,
+  userId: string,
+  which: SQL | undefined,
+) =>
+  database
     .update(workItems)
     .set({
       payload: sql`${workItems.payload} || jsonb_build_object(${CUT_AT}::text, true)`,
     })
     .where(
-      and(
-        eq(workItems.tenantId, userId),
-        isNull(workItems.finishedAt),
-        // 还没回答的问题：以后由本人来答，答了才排队。
-        ne(workItems.kind, "person.question"),
-      ),
+      and(eq(workItems.tenantId, userId), isNull(workItems.finishedAt), which),
     );
-}
+
+/**
+ * 断开提交以后、在跑的那一轮真正停下之前，它还可能把活再转交出去。用这个队列排进去的，发起它的那一轮要是断开时该停的，
+ * 就和断开前排着的一样记一笔。先排进去再问，问的时候等得到正在提交的断开，所以两边总有一边记得上。
+ */
+export const markedAtCut = (
+  database: Database,
+  queue: WorkQueue,
+): WorkQueue => ({
+  ...queue,
+  async offer(item) {
+    const offered = await queue.offer(item);
+    if (offered !== "queued") return offered;
+    const frame = await signInFrame();
+    const { userId, stopped } = frame;
+    const via = ownAlsoEnds() ? "unknown" : frame.via;
+    if (!userId || (via === "own" && !stopped)) return offered;
+    await runAsTenant(userId, () =>
+      database.transaction(async (transaction) => {
+        if (stopped || (await refusedAtCut(transaction, userId, via)))
+          await markCut(
+            transaction,
+            userId,
+            and(eq(workItems.kind, item.kind), eq(workItems.key, item.key)),
+          );
+      }),
+    );
+    return offered;
+  },
+});
 
 async function stoppedAtCut(
   database: Database,

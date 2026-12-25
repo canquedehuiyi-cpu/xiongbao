@@ -1358,7 +1358,7 @@ export function createAcpPermissionBridge(
       const request = await inTenant(entry, () =>
         deps.approvals
           .get(entry.request.ownerUserId, approvalId)
-          .then(state === "answered" ? stillStands : (found) => found),
+          .then(stillStands),
       ).catch(() => null);
       // Unread, or settled by something else meanwhile: the next pass asks again.
       if (!request || entry.state !== state) return;
@@ -1460,7 +1460,9 @@ export function createAcpPermissionBridge(
         else if (entry.state === "waiting" && entry.approvalId) {
           const approvalId = entry.approvalId;
           const request = await inTenant(entry, () =>
-            deps.approvals.get(entry.request.ownerUserId, approvalId),
+            deps.approvals
+              .get(entry.request.ownerUserId, approvalId)
+              .then(stillStands),
           ).catch(() => null);
           if (request) await settle(entry, request);
         }

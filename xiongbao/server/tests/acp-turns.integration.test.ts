@@ -230,6 +230,32 @@ describe("the 熊宝 account is cut", () => {
     expect(told).toEqual([second, first]);
     expect(new Set(closed)).toEqual(new Set([`run-${first}`, `run-${second}`]));
   });
+
+  test("没说成的，不用等电脑再连上，过一会自己再说", async () => {
+    const owner = await person();
+    const turn = await asked(owner, "xiongbao");
+    await cut(owner);
+    const told: string[] = [];
+    let tries = 0;
+    const tell = createDroppedTurnNotices({
+      database,
+      closeCard: async () => undefined,
+      tell: async ({ turnId: id }) => {
+        // 对话正忙两次，第三次才说成。
+        if (++tries < 3) return false;
+        told.push(id);
+        return true;
+      },
+      tellAgainMs: 5,
+    });
+    await tell(owner);
+    expect(told).toEqual([]);
+    for (let i = 0; i < 200 && told.length === 0; i++) await Bun.sleep(10);
+    expect(told).toEqual([turn]);
+    // 说成了就不再说。
+    await Bun.sleep(50);
+    expect(tries).toBe(3);
+  });
 });
 
 describe("acp turn store", () => {

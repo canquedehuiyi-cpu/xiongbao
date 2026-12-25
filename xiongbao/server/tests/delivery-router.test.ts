@@ -11,8 +11,8 @@ import { currentTenant, runAsTenant } from "../src/tenant/context";
 import {
   configureQueuedSignIn,
   type QueuedItem,
-  stoppedInQueue,
 } from "../src/tenant/sign-in-frame";
+import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 
 type RouterStore = Parameters<typeof createDeliveryRouter>[0]["store"];
 /**
@@ -75,6 +75,7 @@ function fixture(
   const offered: unknown[] = [];
   const statuses: unknown[] = [];
   const calls: unknown[] = [];
+  const said: unknown[] = [];
   let live = true;
   const store = {
     findBinding: async (
@@ -172,6 +173,7 @@ function fixture(
       await turnHook?.(router);
       return { replyText: "Reply" };
     },
+    say: async (line) => said.push(line),
     providers: {
       slack: {
         send: async (input) => {
@@ -183,6 +185,7 @@ function fixture(
   });
   return {
     router,
+    said,
     store,
     queue,
     inbox,
@@ -525,19 +528,63 @@ describe("whose delivery it is (G01)", () => {
     expect(frames).toEqual(["turn:owner", "reply:owner", "send:owner"]);
   });
 
-  test("a message queued before the 熊宝 account was cut runs as such, so its turn is refused", async () => {
+  /** What a message the cut stopped leaves: said where the Bot keeps the talk, and sent back once. */
+  const toldOfCut = (f: ReturnType<typeof fixture>) => {
+    expect(f.statuses.at(-1)).toEqual({
+      state: "failed",
+      error: QUEUED_CUT_REASON,
+    });
+    expect(f.said).toEqual([
+      {
+        tenantId: "owner",
+        agentId: "bot",
+        threadId: "canonical",
+        id: "inbound-cut-in",
+        text: QUEUED_CUT_REASON,
+      },
+    ]);
+    expect(f.offered).toHaveLength(1);
+    expect(f.offered[0]).toMatchObject({
+      ...scope,
+      transport: "slack",
+      kind: "reply",
+      text: QUEUED_CUT_REASON,
+    });
+  };
+
+  test("a message queued before the 熊宝 account was cut starts no turn, and its sender is told", async () => {
     const asked: QueuedItem[] = [];
     configureQueuedSignIn({
       stoppedAtCut: async (item) => asked.push(item) > 0,
     });
     try {
-      let stopped = false;
-      const f = fixture({}, async () => {
-        stopped = await stoppedInQueue("owner");
-      });
+      const f = fixture();
+      const released: unknown[] = [];
+      f.queue.release = async (...input: unknown[]) => released.push(input) > 0;
       await runAsTenant("platform", () => f.router.sweep("delivery.inbound"));
-      expect(stopped).toBe(true);
+      expect(f.calls).toEqual([]);
       expect(asked[0]).toEqual({ kind: "delivery.inbound", key: "in" });
+      toldOfCut(f);
+      expect(released).toEqual([]);
+    } finally {
+      configureQueuedSignIn({});
+    }
+  });
+
+  test("a message being answered as the 熊宝 account is cut is not tried again, and its sender is told", async () => {
+    let cut = false;
+    configureQueuedSignIn({ stoppedAtCut: async () => cut });
+    try {
+      const f = fixture({}, async () => {
+        cut = true;
+        throw new Error("the turn was stopped");
+      });
+      const released: unknown[] = [];
+      f.queue.release = async (...input: unknown[]) => released.push(input) > 0;
+      await runAsTenant("platform", () => f.router.sweep("delivery.inbound"));
+      expect(f.calls).toHaveLength(1);
+      toldOfCut(f);
+      expect(released).toEqual([]);
     } finally {
       configureQueuedSignIn({});
     }

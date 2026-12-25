@@ -24,6 +24,7 @@ import {
   startWorkOfferedListener,
   type WorkOfferedListener,
 } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { HANDOFF_KIND } from "./handoff";
 import { createHandoffDelivery } from "./handoff-delivery";
 import { createHandoffRunner, type HandoffWork } from "./handoff-runner";
@@ -118,6 +119,14 @@ export async function startHandoffDelivery(deps: {
   quota?: QuotaService;
   /** F03：员工有没有模型可调，见 `createHandoffDelivery` 的同名选项。 */
   modelNotConnected?: (agentId: string) => Promise<Error | null>;
+  /** Says a line where the hop was asked. False: that conversation is mid-run. */
+  say?: (line: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) => Promise<boolean>;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -129,6 +138,7 @@ export async function startHandoffDelivery(deps: {
     threadIdentity,
     groupConversations,
     channelStore,
+    say,
   } = deps;
   const runner = createHandoffRunner({
     queue: createWorkQueue(database),
@@ -143,6 +153,9 @@ export async function startHandoffDelivery(deps: {
     // The asking conversation, told what it is waiting on once the queue has moved for a hop.
     onSettled: (work) => channelStore.signalWork(work.threadId),
     answerGone: answerGoneFrom(database),
+    ...(say
+      ? { sayStopped: (line) => say({ ...line, text: QUEUED_CUT_REASON }) }
+      : {}),
     delivery: createHandoffDelivery({
       admission: serverTurnAdmission,
       // The hop is board work under the run that asked for it (ticket 020)...

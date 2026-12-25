@@ -1,7 +1,9 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
-import { takeBackUndone } from "../src/approvals/reopen";
+import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
+import { WAKE_UP_KIND } from "../src/agents/wake-up";
+import { reopenStoppedApproval, takeBackUndone } from "../src/approvals/reopen";
 import {
   APPROVAL_ACCESS_REVOKED,
   createApprovalResumeTick,
@@ -15,11 +17,13 @@ import {
   approvalAction,
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
-import type { AuditInitiator } from "../src/audit";
+import { type AuditInitiator, PERSON_INITIATOR } from "../src/audit";
 import { automationFiringInitiator } from "../src/automations/waker-executor";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  groupTaskRuns,
+  heartbeatRuns,
   registeredDevices,
   responsibilities,
   responsibilityEvents,
@@ -28,16 +32,23 @@ import {
   routineRuns,
   routines,
   users,
+  wakerGroups,
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createDeviceStore } from "../src/devices/store";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
+import {
+  currentSignIn,
+  type SignedInWith,
+  withSignInFrame,
+} from "../src/tenant/sign-in-frame";
 import type { WorkQueue } from "../src/work/queue";
 import {
   configureSignIn,
   QUEUED_CUT_REASON,
+  stopQueuedTurns,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -173,6 +184,9 @@ const asked: string[] = [];
 /** The approvals whose action was carried out, and the ones whose conversation went on. */
 const carriedOut: string[] = [];
 const continued: string[] = [];
+/** Whose sign-in each action was carried out on, and each conversation went on with. */
+const carriedOutWith: SignedInWith[] = [];
+const continuedWith: SignedInWith[] = [];
 /** What a group's row, a crew's step and an automation's firing were told when they were closed. */
 const closed: unknown[][] = [];
 /** What the loop said in a Bot's own conversation, and whether a group's row waits. */
@@ -288,7 +302,10 @@ const approvalOf = (id: string) =>
   runAsTenant(tenant, () => approvals.store.get(tenant, id));
 
 /** The server's loop taking up this one decision, off a queue that holds nothing else. */
-async function resumeLoopTakes(id: string): Promise<string[]> {
+async function resumeLoopTakes(
+  id: string,
+  database_ = database,
+): Promise<string[]> {
   const calls: string[] = [];
   let waiting = true;
   await createApprovalResumeTick({
@@ -311,7 +328,8 @@ async function resumeLoopTakes(id: string): Promise<string[]> {
         ];
       },
       finish: async () => Boolean(calls.push("finish")),
-      release: async () => Boolean(calls.push("release")),
+      release: async ({ uncounted }: { uncounted?: boolean }) =>
+        Boolean(calls.push(uncounted ? "release uncounted" : "release")),
     } as unknown as WorkQueue,
     approvalOwner: `ban-${suite}`,
     approvalService: approvals,
@@ -319,12 +337,16 @@ async function resumeLoopTakes(id: string): Promise<string[]> {
       // As every tool does: the gate is asked first, and the check before the run stops there.
       await approvals.gate(action);
       carriedOut.push(id);
+      carriedOutWith.push(await currentSignIn(tenant));
       return "created";
     },
-    database,
+    database: database_,
+    reopen: (approval: { id: string; ownerUserId: string }) =>
+      reopenStoppedApproval(database, approval),
     groupConversations: {
       continueWaiting: async (approvalId: string) => {
         continued.push(approvalId);
+        continuedWith.push(await currentSignIn(tenant));
         return { replyText: "" };
       },
       endWaiting: async (...told: unknown[]) => {
@@ -509,33 +531,200 @@ test("denied, then the 熊宝 account is cut before the loop gets to it: no turn
   }
 });
 
-test("what a routine arranged with the original sign-in asked goes on after the cut", async () => {
+/** Each kind of arranged work: writes one with this source, and answers what its turns are started by. */
+const arranged: Record<
+  string,
+  (id: string, signedInWith: SignedInWith) => Promise<AuditInitiator>
+> = {
+  routine: async (id, signedInWith) => {
+    await database.insert(routines).values({
+      id,
+      ownerUserId: tenant,
+      agentId: `bot-${suite}`,
+      channelId: id,
+      instruction: "Book the room",
+      cron: "0 9 * * *",
+      nextRunAt: new Date(Date.now() + 86_400_000),
+      signedInWith,
+    });
+    return { kind: "routine", id };
+  },
+  goal: async (id, signedInWith) => {
+    await database.insert(responsibilities).values({
+      id,
+      ownerUserId: tenant,
+      agentId: `bot-${suite}`,
+      channelId: id,
+      threadId: id,
+      title: "Rooms",
+      instruction: "Book the room",
+      successCriteria: "Booked",
+      signedInWith,
+    });
+    return { kind: "responsibility", id };
+  },
+  heartbeat: async (id, signedInWith) => {
+    await database
+      .update(agents)
+      .set({ configuration: { heartbeat: { signedInWith } } })
+      .where(eq(agents.id, `bot-${suite}`));
+    await database.insert(heartbeatRuns).values({
+      id,
+      ownerUserId: tenant,
+      agentId: `bot-${suite}`,
+      scheduledFor: new Date(),
+    });
+    return { kind: "routine", id: `${HEARTBEAT_PREFIX}${id}` };
+  },
+  "follow-up": async (id, signedInWith) => {
+    await database.insert(workItems).values({
+      kind: WAKE_UP_KIND,
+      key: id,
+      payload: { ownerUserId: tenant, signedInWith },
+    });
+    return { kind: "routine", id: `${FOLLOW_UP_PREFIX}${id}` };
+  },
+  "handed on by a routine": async (id, signedInWith) => ({
+    kind: "handoff",
+    id: `bot-${suite}`,
+    origin: await arranged.routine!(id, signedInWith),
+  }),
+};
+
+test("what the person's own work asked, with the original sign-in, goes on after the cut", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    for (const [kind, arrange] of Object.entries(arranged))
+      for (const signedInWith of ["own", "xiongbao"] as const) {
+        await setCut(false);
+        const id = await askFirst(
+          await runAsTenant(tenant, () => arrange(randomUUID(), signedInWith)),
+        );
+        await deny(id);
+        await setCut(true);
+        continuedWith.length = 0;
+        await resumeLoopTakes(id);
+        expect([kind, signedInWith, continuedWith]).toEqual([
+          kind,
+          signedInWith,
+          signedInWith === "own" ? ["own"] : [],
+        ]);
+      }
+  } finally {
+    configureSignIn({});
+  }
+});
+
+test("a crew's step that waited goes on when its run was started with the original sign-in", async () => {
   await seed();
   await liftBan();
   configureSignIn({ database });
   try {
     for (const signedInWith of ["own", "xiongbao"] as const) {
       await setCut(false);
-      const routineId = randomUUID();
-      await runAsTenant(tenant, () =>
-        database.insert(routines).values({
-          id: routineId,
-          ownerUserId: tenant,
-          agentId: `bot-${suite}`,
-          channelId: routineId,
-          instruction: "Book the room",
-          cron: "0 9 * * *",
-          nextRunAt: new Date(Date.now() + 86_400_000),
+      const id = await askFirst(PERSON_INITIATOR);
+      await runAsTenant(tenant, async () => {
+        const [group] = await database
+          .insert(wakerGroups)
+          .values({ name: `Crew ${id}` })
+          .returning({ id: wakerGroups.id });
+        await database.insert(groupTaskRuns).values({
+          groupId: group!.id,
+          status: "awaiting_action",
           signedInWith,
-        }),
-      );
-      const id = await askFirst({ kind: "routine", id: routineId });
+          steps: [{ id: "one", approvalId: id }],
+        } as unknown as typeof groupTaskRuns.$inferInsert);
+      });
       await deny(id);
       await setCut(true);
+      continuedWith.length = 0;
       await resumeLoopTakes(id);
-      expect(continued.includes(id)).toBe(signedInWith === "own");
+      expect(continuedWith).toEqual(signedInWith === "own" ? ["own"] : []);
     }
   } finally {
     configureSignIn({});
   }
+});
+
+test("an approved action is carried out as nobody's, and the turn goes on as the work's that asked", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    await setCut(false);
+    const id = await askFirst(
+      await runAsTenant(tenant, () => arranged.routine!(randomUUID(), "own")),
+    );
+    await approve(id);
+    carriedOutWith.length = 0;
+    continuedWith.length = 0;
+    await resumeLoopTakes(id);
+    expect(carriedOutWith).toEqual(["unknown"]);
+    expect(continuedWith).toEqual(["own"]);
+  } finally {
+    configureSignIn({});
+  }
+});
+
+test("a decision saved as the 熊宝 account was cut goes back to its person, who approves it again", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    await setCut(false);
+    const id = await askFirst();
+    await setCut(true);
+    // The cut saw an undecided request; the decision was committed right after, and its line was marked.
+    await approve(id);
+    await runAsTenant(tenant, () => stopQueuedTurns(database, tenant));
+    closed.length = 0;
+    saidIn.length = 0;
+
+    // Its line on the queue is gone with the decision, so there is none to finish.
+    expect(await resumeLoopTakes(id)).toEqual([]);
+    expect(
+      await runAsTenant(tenant, () =>
+        database.select().from(workItems).where(eq(workItems.key, id)),
+      ),
+    ).toEqual([]);
+    expect(carriedOut).not.toContain(id);
+    expect(continued).not.toContain(id);
+    // Nothing that waits on it is closed: it is still to be decided.
+    expect([closed, saidIn]).toEqual([[], []]);
+    expect(await approvalOf(id)).toMatchObject({
+      status: "pending",
+      decision: null,
+    });
+
+    await expect(approve(id)).rejects.toBeInstanceOf(ApprovalRefusedError);
+    await withSignInFrame(
+      async () => ({ userId: tenant, via: "own" }),
+      () => approve(id),
+    );
+    await resumeLoopTakes(id);
+    expect(carriedOut).toContain(id);
+  } finally {
+    configureSignIn({});
+  }
+});
+
+test("a decision whose source cannot be read is put back at once, and costs no try", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await deny(id);
+  const down = new Proxy(database, {
+    get: (target, key) =>
+      key === "select"
+        ? () => {
+            throw new Error("the database is not answering");
+          }
+        : Reflect.get(target, key),
+  });
+  expect(await resumeLoopTakes(id, down)).toEqual(["release uncounted"]);
+  expect(continued).not.toContain(id);
+  expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+  expect(continued).toContain(id);
 });

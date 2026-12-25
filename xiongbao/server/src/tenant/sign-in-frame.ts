@@ -78,25 +78,29 @@ export const withQueuedSignIn = <T>(
     work,
   );
 
+/** 现在这一帧，原样。没有的（聊天软件里直接来的、服务自己做的）答 {@link NOBODY}。 */
+export const signInFrame = async (): Promise<SignInFrame> =>
+  (await frames.getStore()?.()) ?? NOBODY;
+
 /** 现在是凭哪种登录在做这个人的事。别人的登录不算。 */
 export async function currentSignIn(userId: string): Promise<SignedInWith> {
-  const frame = (await frames.getStore()?.()) ?? NOBODY;
+  const frame = await signInFrame();
   return frame.userId === userId ? frame.via : "unknown";
 }
 
 /** 正在做的这一件是熊宝账号断开时已经收回的，不该再开新的一轮。 */
 export async function stoppedInQueue(userId: string): Promise<boolean> {
-  const frame = (await frames.getStore()?.()) ?? NOBODY;
+  const frame = await signInFrame();
   return frame.userId === userId && frame.stopped === true;
 }
 
 /** 这次登录查不到了：网页请求进门时还在，断开的那一下删掉了。只问网页来的，别处来的本来就没有。 */
 export async function signInGone(userId: string): Promise<boolean> {
-  return ((await frames.getStore()?.()) ?? NOBODY).userId !== userId;
+  return (await signInFrame()).userId !== userId;
 }
 
 /** 本人现在是不是用原来的登录在场。自己跑起来的活不算，哪怕它是原来的登录安排的。 */
 export async function presentWithOwn(userId: string): Promise<boolean> {
-  const frame = (await frames.getStore()?.()) ?? NOBODY;
+  const frame = await signInFrame();
   return frame.userId === userId && frame.via === "own" && !frame.unattended;
 }
