@@ -32,6 +32,10 @@ import { phoneTasksConfig } from "../src/xiongbao-account/config";
 import { createAccountRoutes } from "../src/xiongbao-account/routes";
 import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
+import {
+  createAccountNoticeRoutes,
+  NOTICES_PER_MINUTE,
+} from "../src/xiongbao-account/status-routes";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
 
@@ -438,6 +442,109 @@ test("账号停用后几分钟内退出登录、停掉任务，重新启用后�
 
   account.disabled = false;
   expect(await whoIs(cookieOf(await enter(ticketFor(id))))).not.toBeNull();
+});
+
+const notices = createAccountNoticeRoutes({ key: SERVICE_KEY, service });
+const notify = (
+  userId: unknown,
+  { key = SERVICE_KEY, routes = notices } = {},
+) =>
+  routes.request("/recheck", {
+    method: "POST",
+    headers: {
+      "x-xiongbao-service-key": key,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ userId }),
+  });
+
+test("账号注销：收到通知马上退出登录、停掉任务，内容留着；恢复后还是原来的人", async () => {
+  const id = newAccount();
+  const cookie = cookieOf(await enter(ticketFor(id)));
+  const userId = await userOf(id);
+  const call = await clientFor(id);
+  const { taskId: done } = await call("createTask", task());
+  await runner.idle();
+  turn = ({ signal }) =>
+    new Promise((_, reject) =>
+      signal?.addEventListener("abort", () => reject(new Error("aborted"))),
+    );
+  const { taskId: open } = await call("createTask", task());
+
+  const account = aigc.accounts.get(id);
+  if (!account) throw new Error("no account");
+  Object.assign(account, { userName: "已注销", disabled: true, deleted: true });
+  const answer = await notify(id.toUpperCase());
+  expect(answer.status).toBe(200);
+  expect(await answer.json()).toEqual({ status: "closed" });
+  expect(await whoIs(cookie)).toBeNull();
+  await runner.idle();
+  expect((await store.get(userId, open))?.status).toBe("cancelled");
+  expect((await enter(ticketFor(id))).headers.get("location")).toBe(
+    `${APP}/sign?account=disabled`,
+  );
+  expect(
+    (
+      await rawCall({
+        authorization: `Bearer ${PHONE_KEY}`,
+        "x-xiongbao-user-id": id,
+      })
+    ).status,
+  ).toBe(403);
+  // 重复通知，结果一样；做完的内容没有删。
+  expect(await (await notify(id)).json()).toEqual({ status: "closed" });
+  expect((await store.get(userId, done))?.status).toBe("succeeded");
+
+  aigc.accounts.set(id, { userName: "熊宝用户12345678", disabled: false });
+  expect(await (await notify(id)).json()).toEqual({ status: "active" });
+  const back = await whoIs(cookieOf(await enter(ticketFor(id))));
+  expect(back?.user.id).toBe(userId);
+});
+
+test("通知只是叫这边去回查：账号好好的不停人，没来过的不建人，问不到就答 503", async () => {
+  const id = newAccount();
+  const cookie = cookieOf(await enter(ticketFor(id)));
+  expect(await (await notify(id)).json()).toEqual({ status: "active" });
+  const stranger = newAccount();
+  const calls = aigc.calls;
+  expect(await (await notify(stranger)).json()).toEqual({ status: "unknown" });
+  expect(aigc.calls).toBe(calls);
+  aigc.down = true;
+  const unreachable = await notify(id);
+  expect(unreachable.status).toBe(503);
+  expect((await unreachable.json()).error.code).toBe("account_unavailable");
+  expect(await whoIs(cookie)).not.toBeNull();
+});
+
+test("通知入口只认服务密钥，编号不对不查，太频繁就缓一缓", async () => {
+  const checked: string[] = [];
+  let at = 1_000_000;
+  const routes = createAccountNoticeRoutes({
+    key: SERVICE_KEY,
+    service: {
+      check: async (id) => {
+        checked.push(id);
+        return "active";
+      },
+    },
+    now: () => at,
+  });
+  const id = randomUUID();
+  expect((await notify(id, { key: PHONE_KEY, routes })).status).toBe(401);
+  expect((await routes.request("/recheck", { method: "POST" })).status).toBe(
+    401,
+  );
+  expect((await notify("1", { routes })).status).toBe(400);
+  expect((await notify(undefined, { routes })).status).toBe(400);
+  expect((await notify("x".repeat(5000), { routes })).status).toBe(413);
+  expect(checked).toEqual([]);
+  for (let n = 0; n < NOTICES_PER_MINUTE; n += 1)
+    expect((await notify(id, { routes })).status).toBe(200);
+  const over = await notify(id, { routes });
+  expect(over.status).toBe(429);
+  expect(over.headers.get("retry-after")).toBe("60");
+  at += MINUTE;
+  expect((await notify(id, { routes })).status).toBe(200);
 });
 
 test("管理员在本站停用的人，账号正常也进不来", async () => {

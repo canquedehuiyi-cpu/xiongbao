@@ -1837,6 +1837,45 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       ),
     );
   }
+
+  /**
+   * 停下一个租户正在跑的每一轮：聊天、看板和定时任务都经过这里。熊宝账号停用时用，对话留着，只是不再往下跑。
+   *
+   * 本副本的看内存（还没写下存活行的也算），别的副本的看 `thread_run_liveness`，再各走一遍 {@link stop}。
+   * 答停下了几轮。
+   */
+  async stopTenant(tenantId: string): Promise<number> {
+    return runAsTenant(tenantId, async () => {
+      const running = new Set<string>();
+      for (const [threadId, owner] of threadOwners)
+        if (
+          owner === tenantId &&
+          (storeRunning(threadId) || entering(threadId))
+        )
+          running.add(threadId);
+      const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
+      const rows = await this.database
+        .selectDistinct({ threadId: threadRuns.threadId })
+        .from(threadRunLiveness)
+        .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
+        .where(
+          and(
+            eq(threadRunLiveness.tenantId, tenantId),
+            eq(threadRunLiveness.status, "running"),
+            gt(
+              threadRunLiveness.heartbeatAt,
+              sql`now() - make_interval(secs => ${staleSecs})`,
+            ),
+          ),
+        );
+      for (const { threadId } of rows) running.add(threadId);
+      const stopped = await Promise.all(
+        [...running].map((threadId) => this.stop({ threadId })),
+      );
+      return stopped.filter(Boolean).length;
+    });
+  }
+
   /**
    * `/threads/clear`: the caller's own conversations out of the in-memory store, and nobody else's.
    *
