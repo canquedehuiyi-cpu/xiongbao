@@ -6,7 +6,7 @@ import { createBotReset } from "../src/agents/lifecycle-reset";
 import { createAuditStore } from "../src/audit";
 import { createCredentialStore } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
-import { agents, users } from "../src/db/schema/core";
+import { agents, revokedAccess, users } from "../src/db/schema/core";
 import { agentProfiles } from "../src/db/schema/coworker";
 import { memorySources, personalMemories } from "../src/db/schema/memory";
 import { mcpServers, mcpTools } from "../src/db/schema/plugins";
@@ -56,7 +56,8 @@ const ingestion = createMemoryIngestion({ store, plugins });
 beforeAll(async () => {
   await runAsTenant("platform", () =>
     database.insert(users).values([
-      { id: owner, email: `${owner}@example.test` },
+      // As the person typed it: a ban is written against the lower-case address.
+      { id: owner, email: `${owner}@Example.test` },
       { id: other, email: `${other}@example.test` },
     ]),
   );
@@ -345,6 +346,61 @@ test("source leases prevent competing connector calls", () =>
     expect(results.filter(Boolean)).toHaveLength(1);
     await store.failSync(owner, value.id, "Test lease released");
   }));
+test("a banned person's source is not read when it falls due, and keeps its settings for when they are back", async () => {
+  const value = await asOwner(async () => {
+    const created = await source();
+    await database
+      .update(memorySources)
+      .set({ nextSyncAt: new Date(0) })
+      .where(eq(memorySources.id, created.id));
+    return store.getSource(owner, created.id);
+  });
+  // Somebody else's, due as well: one person's ban is nobody else's.
+  const others = await asOther(async () => {
+    const [row] = await database
+      .insert(memorySources)
+      .values({
+        id: randomUUID(),
+        ownerUserId: other,
+        agentId: otherBot,
+        title: "Other roadmap",
+        toolRef: ref,
+        nextSyncAt: new Date(0),
+      })
+      .returning();
+    return row?.id;
+  });
+  /** What the timer would take up of these two people's. */
+  const due = async () =>
+    (await runAsTenant("platform", () => store.dueSources(10)))
+      .filter((row) => [owner, other].includes(row.ownerUserId))
+      .map((row) => row.id);
+  const email = `${owner}@Example.test`.toLowerCase();
+  const reads = calls.length;
+  await runAsTenant("platform", () =>
+    database.insert(revokedAccess).values({ email, revokedBy: prefix }),
+  );
+  try {
+    expect(await due()).toEqual([others as string]);
+    // Banned while the pass was reading somebody else's: the claim just before the app is asked says no.
+    expect(await asOwner(() => store.claimSync(owner, value.id))).toBeNull();
+    await expect(
+      asOwner(() => ingestion.sync(owner, value.id)),
+    ).rejects.toBeInstanceOf(MemoryRefusedError);
+    expect(calls.length).toBe(reads);
+    expect(await asOwner(() => store.getSource(owner, value.id))).toEqual(
+      value,
+    );
+  } finally {
+    await runAsTenant("platform", () =>
+      database.delete(revokedAccess).where(eq(revokedAccess.email, email)),
+    );
+  }
+
+  expect(await due()).toContain(value.id);
+  await asOwner(() => ingestion.sync(owner, value.id));
+  expect(calls.length).toBe(reads + 1);
+});
 test("removing a source deletes its imported records", () =>
   asOwner(async () => {
     const value = await source();

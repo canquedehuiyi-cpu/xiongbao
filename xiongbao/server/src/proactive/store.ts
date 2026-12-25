@@ -371,7 +371,7 @@ export function createProactiveStore(database: Database) {
       .limit(1);
     if (!existing) throw new ProactiveNotFoundError();
     const opening = patch.enabled === true && !existing.enabled;
-    if (opening && !mayReopen(existing, via))
+    if (opening && !(await mayReopen(owner))(existing))
       throw new ProactiveRefusedError(REOPEN_NEEDS_REVIEW);
     const minutes =
       patch.intervalMinutes ?? sql`${proactiveSettings.intervalMinutes}`;

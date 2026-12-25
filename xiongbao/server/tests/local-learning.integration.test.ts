@@ -12,6 +12,7 @@ import {
   localLearningRuns,
   localLearningState,
   localSkillCandidates,
+  revokedAccess,
   skills,
   threadRunEvents,
   threadRuns,
@@ -34,14 +35,17 @@ const B = `local-learning-b-${suite}`;
 const AGENT_A = `ll-agent-a-${suite}`;
 const AGENT_B = `ll-agent-b-${suite}`;
 const C = `local-learning-c-${suite}`;
-const tenants = [A, B, C];
+const D = `local-learning-d-${suite}`;
+const AGENTS_D = [`ll-agent-d1-${suite}`, `ll-agent-d2-${suite}`];
+const tenants = [A, B, C, D];
 
 /** 模型的提示词，按人记下；回答由测试决定。 */
 const prompts: { tenant: string; prompt: string }[] = [];
-let answer: (prompt: string) => string = () => '{"skills":[]}';
+let answer: (prompt: string) => string | Promise<string> = () =>
+  '{"skills":[]}';
 const call: ProposalCall = async ({ prompt }) => {
   prompts.push({ tenant: currentTenantOf(prompt), prompt });
-  return { text: answer(prompt) };
+  return { text: await answer(prompt) };
 };
 function currentTenantOf(prompt: string): string {
   return prompt.includes("Bot: 写周报的员工") ? A : B;
@@ -128,6 +132,7 @@ beforeAll(async () => {
     { id: A, email: `${A}@example.test` },
     { id: B, email: `${B}@example.test` },
     { id: C, email: `${C}@example.test` },
+    { id: D, email: `${D}@example.test` },
   ]);
   await runAsTenant(A, () =>
     database.insert(agents).values({
@@ -186,7 +191,7 @@ afterAll(async () => {
       }
       await database
         .delete(agents)
-        .where(inArray(agents.id, [AGENT_A, AGENT_B]));
+        .where(inArray(agents.id, [AGENT_A, AGENT_B, ...AGENTS_D]));
     });
   await database.delete(users).where(inArray(users.id, tenants));
   await database.$client.end({ timeout: 5 });
@@ -451,6 +456,90 @@ describe("the sweep", () => {
       outcome: "skipped",
       reason: "off",
     });
+  });
+});
+
+describe("a banned person", () => {
+  const ban = () =>
+    database
+      .insert(revokedAccess)
+      .values({ email: `${D}@example.test`, revokedBy: suite })
+      .onConflictDoNothing();
+  const liftBan = () =>
+    database
+      .delete(revokedAccess)
+      .where(eq(revokedAccess.email, `${D}@example.test`));
+  /** 这个人的员工各有两段新对话，学习到时间了。 */
+  const due = async () => {
+    for (const agentId of AGENTS_D)
+      for (const person of ["帮我对一下账", "再对一次账"])
+        await conversation({ tenant: D, agentId, name: "对账", person });
+    await runAsTenant(D, () =>
+      database.update(localLearningState).set({ nextRunAt: new Date(0) }),
+    );
+  };
+  const asked = () =>
+    prompts.filter(({ prompt }) => prompt.includes("Bot: 对账员工")).length;
+  const runs = () =>
+    runAsTenant(D, () => database.select().from(localLearningRuns));
+
+  beforeAll(async () => {
+    await runAsTenant(D, () =>
+      database.insert(agents).values(
+        AGENTS_D.map((id) => ({
+          id,
+          name: "对账员工",
+          type: "built_in" as const,
+          configuration: { systemPrompt: "test" },
+        })),
+      ),
+    );
+  });
+  afterAll(liftBan);
+
+  test("is not learned from while banned, and is again once let back in", async () => {
+    answer = () => '{"skills":[]}';
+    await due();
+    await ban();
+
+    await engine.sweep();
+
+    expect(asked()).toBe(0);
+    expect(await runs()).toEqual([]);
+
+    await liftBan();
+    await runAsTenant(D, () =>
+      database.update(localLearningState).set({ nextRunAt: new Date(0) }),
+    );
+    await engine.sweep();
+    expect(asked()).toBe(AGENTS_D.length);
+  });
+
+  test("banned halfway: no further model is asked, and what was not finished is read again later", async () => {
+    await due();
+    const [before] = await runAsTenant(D, () =>
+      database.select().from(localLearningState),
+    );
+    const already = asked();
+    answer = async (prompt) => {
+      if (prompt.includes("Bot: 对账员工")) await runAsTenant("platform", ban);
+      return '{"skills":[]}';
+    };
+    try {
+      await engine.sweep();
+    } finally {
+      answer = () => '{"skills":[]}';
+    }
+
+    expect(asked()).toBe(already + 1);
+    expect((await runs()).at(-1)).toMatchObject({
+      outcome: "skipped",
+      skipReason: null,
+    });
+    const [after] = await runAsTenant(D, () =>
+      database.select().from(localLearningState),
+    );
+    expect(after?.evidenceCursor).toEqual(before?.evidenceCursor as Date);
   });
 });
 

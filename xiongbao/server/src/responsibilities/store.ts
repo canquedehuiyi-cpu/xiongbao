@@ -289,13 +289,14 @@ export function createResponsibilityStore(
           "Choose active, paused or completed.",
         );
       const via = status === "active" ? await arrangedNow(ownerUserId) : null;
+      const reopen = await mayReopen(ownerUserId);
       return database.transaction(async (transaction) => {
         const existing = await owned(transaction, ownerUserId, id, true);
         if (existing.status === "completed" && status !== "completed")
           throw new ResponsibilityRefusedError(
             "A completed goal can't be resumed. Create a new goal.",
           );
-        if (status === "active" && !mayReopen(existing, via))
+        if (status === "active" && !reopen(existing))
           throw new ResponsibilityRefusedError(REOPEN_NEEDS_REVIEW);
         const [row] = await transaction
           .update(responsibilities)

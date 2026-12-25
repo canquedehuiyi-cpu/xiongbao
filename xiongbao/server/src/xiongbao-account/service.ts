@@ -22,6 +22,7 @@ import {
   type AccountUser,
 } from "./client";
 import { accountEmail, asAccountProvisioner } from "./identity";
+import { hasLiveWork } from "./sign-in";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
@@ -327,7 +328,7 @@ export function createAccountService(deps: {
       }
     },
 
-    /** 巡查一批该重查的人：登录着的每几分钟，没登录的每小时，已停用的每天。 */
+    /** 巡查一批该重查的人：登录着的、手上还有活会自己跑的每几分钟，别的每小时，已停用的每天。 */
     async sweep(): Promise<{ checked: number; unreachable: number }> {
       await lapsePlans();
       const at = now().getTime();
@@ -356,16 +357,19 @@ export function createAccountService(deps: {
                       xiongbaoAccountLinks.checkedAt,
                       new Date(at - RECHECK_MS),
                     ),
-                    exists(
-                      database
-                        .select({ id: sessions.id })
-                        .from(sessions)
-                        .where(
-                          and(
-                            eq(sessions.userId, xiongbaoAccountLinks.userId),
-                            gt(sessions.expiresAt, new Date(at)),
+                    or(
+                      hasLiveWork(database, xiongbaoAccountLinks.userId),
+                      exists(
+                        database
+                          .select({ id: sessions.id })
+                          .from(sessions)
+                          .where(
+                            and(
+                              eq(sessions.userId, xiongbaoAccountLinks.userId),
+                              gt(sessions.expiresAt, new Date(at)),
+                            ),
                           ),
-                        ),
+                      ),
                     ),
                   ),
                 ),

@@ -25,6 +25,7 @@ import {
   groupTaskRuns,
   intelligenceChannelMappings,
   responsibilities,
+  responsibilityEvents,
   responsibilityRuns,
   routines,
   sessions,
@@ -36,6 +37,7 @@ import {
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { createHeartbeatStore } from "../src/heartbeat/store";
 import { createProactiveStore } from "../src/proactive/store";
+import { requireOpenGoal } from "../src/responsibilities/paused-goal";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
@@ -46,7 +48,15 @@ import {
 } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
+import {
+  AccountRefusedError,
+  AccountUnreachableError,
+} from "../src/xiongbao-account/client";
 import { accountEmail } from "../src/xiongbao-account/identity";
+import {
+  accountOnlyBlockers,
+  settleAccountOnly,
+} from "../src/xiongbao-account/only";
 import {
   createPausedWork,
   createPausedWorkRoutes,
@@ -103,15 +113,19 @@ const goalStore = createResponsibilityStore(database, {
 });
 const people: string[] = [];
 
-let release: (() => Promise<void>) | undefined;
-beforeAll(async () => {
-  release = await bindTestRoleWriter(database);
+const signIns = (accountOnly: boolean) =>
   configureSignIn({
     database,
+    accountOnly,
     sessionOf: async (headers) =>
       (await asPlatform(() => auth.api.getSession({ headers })))?.session ??
       null,
   });
+
+let release: (() => Promise<void>) | undefined;
+beforeAll(async () => {
+  release = await bindTestRoleWriter(database);
+  signIns(false);
 });
 afterAll(async () => {
   configureSignIn({});
@@ -1117,5 +1131,173 @@ test("例行任务开满时，提示是中文", async () => {
   await runAsTenant(who.id, async () => {
     for (let at = 0; at < 20; at += 1) await routineFor(who);
     await expect(routineFor(who)).rejects.toThrow("最多同时开着 20 个");
+  });
+});
+
+test("员工自己跑着的时候不能替本人打开断开时停下的，哪怕那一轮是邮箱安排的", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const { id } = await asRequest(who, bear, () => routineFor(who));
+  await disconnect(who);
+  await pause(who);
+  const reopen = () => routineStore.setEnabled(who.id, id, true);
+  await expect(
+    withWorkSignIn(who.id, "own", () => runAsTenant(who.id, reopen)),
+  ).rejects.toThrow(REOPEN_NEEDS_REVIEW);
+  expect(await row(who, id)).toMatchObject({ enabled: false });
+  await asRequest(who, who.mail, reopen);
+  expect(await row(who, id)).toMatchObject({
+    enabled: true,
+    signedInWith: "own",
+  });
+});
+
+test("用熊宝登录换触发密钥，任务的来源跟着降", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const { id, triggerId } = await asRequest(who, who.mail, async () => {
+    const created = await automationFor(who);
+    const { trigger } = await automationStore.addTrigger(created.id, {
+      kind: "webhook",
+    } as never);
+    return { id: created.id, triggerId: trigger.id };
+  });
+  const origin = async () => {
+    const [found] = await runAsTenant(who.id, () =>
+      database.select().from(automations).where(eq(automations.id, id)),
+    );
+    return found?.signedInWith;
+  };
+  const rotate = () => automationStore.rotateTriggerSecret(id, triggerId);
+  await asRequest(who, who.mail, rotate);
+  expect(await origin()).toBe("own");
+  await asRequest(who, bear, rotate);
+  expect(await origin()).toBe("xiongbao");
+});
+
+test("长期目标因断开停着时，等着它的批准和提问先不能处理；恢复目标以后可以", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const goal = await asRequest(who, bear, () => goalFor(who));
+  const approvalId = randomUUID();
+  const eventId = randomUUID();
+  await runAsTenant(who.id, async () => {
+    await database.insert(responsibilityEvents).values({
+      id: eventId,
+      ownerUserId: who.id,
+      source: "manual",
+      externalId: eventId,
+      type: "manual",
+      payload: {},
+    });
+    await database.insert(responsibilityRuns).values({
+      id: randomUUID(),
+      responsibilityId: goal.id,
+      eventId,
+      status: "waiting",
+      waiting: { kind: "approval", approvalId },
+    });
+  });
+  const both = [{ approvalId }, { goalId: goal.id }];
+  for (const waits of both) await requireOpenGoal(database, who.id, waits);
+  await disconnect(who);
+  await pause(who);
+  for (const waits of both)
+    await expect(requireOpenGoal(database, who.id, waits)).rejects.toThrow(
+      "请先用原来的登录恢复这个目标",
+    );
+  await requireOpenGoal(database, who.id, { approvalId: randomUUID() });
+  await asRequest(who, who.mail, () =>
+    goalStore.transition(who.id, goal.id, "active"),
+  );
+  for (const waits of both) await requireOpenGoal(database, who.id, waits);
+});
+
+test("只留熊宝账号登录：有人会进不来就不切换；切换以后重启不再查，关掉就是退回", async () => {
+  const [bound, unbound, boss] = [
+    await person(),
+    await person(),
+    await person(),
+  ];
+  await link(bound);
+  let state: "正常" | "停用" | "没有" | "连不上" = "停用";
+  const client = {
+    user: async (id: string) => {
+      if (state === "没有") throw new AccountRefusedError("missing");
+      if (state === "连不上") throw new AccountUnreachableError();
+      return { id, userName: "熊宝用户", disabled: state === "停用" };
+    },
+  };
+  // 库里别的测试留下的人不算。
+  const others = (
+    await asPlatform(() =>
+      database.select({ id: users.id, email: users.email }).from(users),
+    )
+  )
+    .filter(({ id }) => id !== bound.id && id !== unbound.id)
+    .map(({ email }) => email.toLowerCase());
+  const deps = { database, client, initialAdminEmails: others };
+  const of = async () =>
+    Object.fromEntries(
+      (await accountOnlyBlockers(deps)).map(({ userId, reason }) => [
+        userId,
+        reason,
+      ]),
+    );
+  expect(others).toContain(boss.email);
+  expect(await of()).toEqual({
+    [bound.id]: "closed",
+    [unbound.id]: "unlinked",
+  });
+  await link(unbound);
+  for (const [next, reason] of [
+    ["没有", "closed"],
+    ["连不上", "unverified"],
+  ] as const) {
+    state = next;
+    expect((await of())[bound.id]).toBe(reason);
+    expect((await settleAccountOnly(deps, true)).only).toBe(false);
+  }
+  state = "正常";
+  expect(await settleAccountOnly(deps, true)).toEqual({
+    only: true,
+    blockers: [],
+  });
+  // 切换以后有人注销，重启也不会把原来的登录又打开。
+  state = "停用";
+  expect((await settleAccountOnly(deps, true)).only).toBe(true);
+  // 退回，再切换要重新查。
+  expect((await settleAccountOnly(deps, false)).only).toBe(false);
+  expect((await settleAccountOnly(deps, true)).only).toBe(false);
+});
+
+test("只留熊宝账号登录时断开：邮箱安排的也停；退回以后本人用邮箱一件一件恢复", async () => {
+  const who = await person();
+  await link(who);
+  const { id } = await asRequest(who, who.mail, () => routineFor(who));
+  const signInOf = createSignInOfWork({ database, abortRun: async () => {} });
+  try {
+    signIns(true);
+    await disconnect(who);
+    expect(await signInOf(who.id, { signedInWith: "own" })).toEqual({
+      via: "own",
+      cut: true,
+    });
+    const stopped = await row(who, id);
+    expect(stopped.enabled).toBe(false);
+    expect(stopped.accountPausedAt).not.toBeNull();
+  } finally {
+    signIns(false);
+  }
+  expect((await signInOf(who.id, { signedInWith: "own" })).cut).toBe(false);
+  await asRequest(who, who.mail, () =>
+    routineStore.setEnabled(who.id, id, true),
+  );
+  expect(await row(who, id)).toMatchObject({
+    enabled: true,
+    accountPausedAt: null,
   });
 });

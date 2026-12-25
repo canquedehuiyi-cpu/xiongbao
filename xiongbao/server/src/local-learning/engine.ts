@@ -11,6 +11,7 @@ import {
   skills,
 } from "../db/schema";
 import { QuotaExceeded } from "../quota/limits";
+import { isAccessRevoked } from "../tenant/access";
 import { asPlatform, isPersonTenant, runAsTenant } from "../tenant/context";
 import {
   collectEvidence,
@@ -36,7 +37,8 @@ const ACTIVE_DAYS = 14;
 
 export type LocalLearningResult =
   | { outcome: "busy" }
-  | { outcome: "skipped"; reason: LocalLearningSkipReason }
+  /** `reason` 为 null：这个人的访问权限被收回了，没有学，也不算设置里能改的原因。 */
+  | { outcome: "skipped"; reason: LocalLearningSkipReason | null }
   | { outcome: "proposed" | "nothing"; candidates: number }
   | { outcome: "failed" };
 
@@ -123,6 +125,9 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
 
   /** 在这个人的帧里学一次。调用方负责进帧。 */
   async function learn(tenantId: string): Promise<LocalLearningResult> {
+    // 访问权限被收回的人（spec J5）：对话不读，记录也不留。恢复后到下一次再学。
+    if (await isAccessRevoked(database, tenantId))
+      return { outcome: "skipped", reason: null };
     const runId = randomUUID();
     try {
       await database
@@ -137,7 +142,10 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
         .update(localLearningRuns)
         .set({ finishedAt: now(), ...values })
         .where(eq(localLearningRuns.id, runId));
-    const skip = async (reason: LocalLearningSkipReason, runsRead = 0) => {
+    const skip = async (
+      reason: LocalLearningSkipReason | null,
+      runsRead = 0,
+    ) => {
       await finish({ outcome: "skipped", skipReason: reason, runsRead });
       return { outcome: "skipped" as const, reason };
     };
@@ -225,6 +233,10 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
         if (!agentName) continue;
         const model = await deps.modelFor(group.agentId);
         if (!model) continue;
+        // 每问一次模型前都再看一眼：上一位员工的模型可能答了几分钟，这中间账号可能被停用。
+        // 游标不推进，这些对话恢复后还会再看；已经存下的草案留着。
+        if (await isAccessRevoked(database, tenantId))
+          return await skip(null, evidence.runsRead);
         modelled += 1;
         const proposals = await proposeSkills({
           model,

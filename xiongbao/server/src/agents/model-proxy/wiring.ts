@@ -9,6 +9,7 @@ import type { ModelTokenCallSink } from "../../models/token-metering";
 import type { OutboundPolicy } from "../../net/outbound-guard";
 import type { QuotaService } from "../../quota/limits";
 import type { TokenBudgetService } from "../../quota/token-budget";
+import { isAccessRevoked } from "../../tenant/access";
 import { runAsTenant } from "../../tenant/context";
 import { loadDeviceAcpEmployee } from "../runtime-agents";
 import {
@@ -116,8 +117,11 @@ export function createAgentModelService(options: {
   const proxy = createAgentModelProxy({
     tokens,
     // Asked in the tenant's own frame (the proxy opens it): a deleted employee, one that is not an
-    // external employee any more, or another tenant's is not found.
+    // external employee any more, or another tenant's is not found. A banned person's gets the same
+    // answer (spec J5): their computer may be offline when it is told to stop, and its pass outlives
+    // that by hours.
     employeeActive: async (claims) => {
+      if (await isAccessRevoked(database, claims.tenantId)) return false;
       const employee = await loadDeviceAcpEmployee(database, claims.agentId);
       return employee?.ownerUserId === claims.tenantId;
     },

@@ -837,6 +837,7 @@ export function createRoutineStore(database: Database): RoutineStore {
     const edited = Object.values(content).some((value) => value !== undefined);
     const via =
       edited || patch.enabled === true ? await arrangedNow(ownerUserId) : null;
+    const reopen = await mayReopen(ownerUserId);
     const [row] = await withEnabledCapLock(ownerUserId, async (transaction) => {
       // A waiting update must derive its transition and schedule from the row that now holds the lock.
       const existing = await loadOwned(ownerUserId, id, transaction);
@@ -870,7 +871,7 @@ export function createRoutineStore(database: Database): RoutineStore {
       if (patch.enabled !== undefined) values.enabled = patch.enabled;
 
       const enabling = patch.enabled === true && !existing.enabled;
-      if (enabling && !mayReopen(existing, via))
+      if (enabling && !reopen(existing))
         throw new RoutineRefusedError(REOPEN_NEEDS_REVIEW);
       if (via && enabling) values.signedInWith = via;
       else if (via && edited) Object.assign(values, afterEdit(existing, via));

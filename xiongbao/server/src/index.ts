@@ -634,6 +634,7 @@ import {
   fetchText as fetchSnsText,
   inboundEmailConfigFromEnv,
 } from "./responsibilities/email";
+import { requireOpenGoal } from "./responsibilities/paused-goal";
 import {
   createSlackTriggerIngest,
   slackAccessFrom,
@@ -809,6 +810,7 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
+import { settleAccountOnly } from "./xiongbao-account/only";
 import {
   createPausedWork,
   createPausedWorkRoutes,
@@ -1375,6 +1377,27 @@ await startupLifecycle.run(async (startup) => {
         materializeUser: organizationUserStore(database),
       })
     : undefined;
+  // 先定下来再建登录：原来的登录关不关，要看有没有人会因此进不来。
+  if (config.xiongbaoAccount) {
+    const { only, blockers } = await settleAccountOnly(
+      {
+        database,
+        client: createAccountClient(config.xiongbaoAccount),
+        initialAdminEmails: config.auth?.initialAdminEmails ?? [],
+      },
+      config.xiongbaoAccount.only,
+    );
+    if (config.xiongbaoAccount.only && !only)
+      console.error(
+        JSON.stringify({
+          type: "xiongbao-account-only-refused",
+          note: "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：这些人切换以后会进不来。",
+          count: blockers.length,
+          blockers: blockers.slice(0, 20),
+        }),
+      );
+    config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
+  }
   const betterAuth =
     !organizationAuth && config.auth
       ? createAuth(
@@ -1444,6 +1467,7 @@ await startupLifecycle.run(async (startup) => {
   const signInOf = createSignInOfWork(accountWork);
   configureSignIn({
     database,
+    accountOnly: config.xiongbaoAccount?.only === true,
     sessionOf: async (headers) =>
       (await asPlatform(() => auth?.api.getSession({ headers })))?.session ??
       null,
@@ -1580,7 +1604,13 @@ await startupLifecycle.run(async (startup) => {
    */
   const approvalQuestions = createApprovalQuestions(
     database,
-    authoriseQuestion,
+    async (question) => {
+      await authoriseQuestion(question);
+      if (question.initiator?.kind === "responsibility")
+        await requireOpenGoal(database, question.actorId, {
+          goalId: question.initiator.id,
+        });
+    },
     boardProjector,
   );
   const taskProjector = withQuestionParking(boardProjector, approvalQuestions);
@@ -1622,8 +1652,14 @@ await startupLifecycle.run(async (startup) => {
     settlement: "database",
     // An external employee's permission is answered by its hirer only (agents/acp/permissions.ts).
     externalAgentHirer: createAcpApprovalHirer(database),
-    beforeDecision: (ownerUserId, approvalId, decision) =>
-      createDecisionReview(pipelineStore)(ownerUserId, approvalId, decision),
+    beforeDecision: async (ownerUserId, approvalId, decision) => {
+      await requireOpenGoal(database, ownerUserId, { approvalId });
+      await createDecisionReview(pipelineStore)(
+        ownerUserId,
+        approvalId,
+        decision,
+      );
+    },
     // Assigned further down, once delivery is wired.
     notify: (scope, input) => deliveryNotifications(scope, input),
   });

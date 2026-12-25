@@ -29,6 +29,7 @@ describe("server shims", () => {
   test("every path the chart, compose file and manual name has a shim", () => {
     expect(shims.sort()).toEqual([
       "scripts/composio-smoke.ts",
+      "server/scripts/check-account-only.ts",
       "server/scripts/cull-idle-computers.ts",
       "server/scripts/cull-staged-attachments.ts",
       "server/scripts/fire-routines.ts",
