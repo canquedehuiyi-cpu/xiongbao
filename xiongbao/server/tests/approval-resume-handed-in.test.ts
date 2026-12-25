@@ -237,6 +237,8 @@ function resumeLoop(
     lineFails?: boolean;
     /** Settles when the rest of the crew's plan has run. */
     crewWorks?: Promise<void>;
+    /** The approval is an action step's, which the pipeline carries out itself. */
+    action?: boolean;
   } = {},
 ) {
   const { row, store } = approvalRow();
@@ -279,8 +281,12 @@ function resumeLoop(
       notified.push({ id: input.id, text: input.text });
     },
     pipeline: {
-      actionHoldingApproval: async () => null,
-      resumeAction: async () => undefined,
+      actionHoldingApproval: async () =>
+        options.action ? { runId: "flow-run", tenantId: OWNER } : null,
+      resumeAction: async (input) => {
+        crew.push(input);
+        return true;
+      },
       runHoldingApproval: async () => ({ runId: "crew-run", tenantId: OWNER }),
       resume: async (input) => {
         crew.push(input);
@@ -387,6 +393,30 @@ test("团队的后续步骤在这次决定收尾之后才接着做，做多久�
   expect(loop.calls).toEqual({ finish: 1, release: 0 });
   expect(loop.droveOn).toEqual([
     { run: { tenantId: OWNER, runId: "crew-run" }, finished: 1 },
+  ]);
+});
+
+test("流程里的动作获批：只做这一步，后续步骤在这次决定收尾之后才接着做", async () => {
+  const { runner, ran } = continuation({ messages: [] });
+  // The steps after the action never end here: the worker still takes the next decision.
+  const loop = resumeLoop(runner, {
+    action: true,
+    crewWorks: new Promise(() => {}),
+  });
+  await loop.tick();
+
+  expect(ran).toEqual([]);
+  expect(loop.crew).toEqual([
+    {
+      tenantId: OWNER,
+      runId: "flow-run",
+      approvalId: APPROVAL,
+      drive: false,
+    },
+  ]);
+  expect(loop.calls).toEqual({ finish: 1, release: 0 });
+  expect(loop.droveOn).toEqual([
+    { run: { tenantId: OWNER, runId: "flow-run" }, finished: 1 },
   ]);
 });
 

@@ -580,10 +580,11 @@ describe("a parked crew run, answered", () => {
       /runAsTenant\(crewTenant, \(\) =>\s*pipeline\.resume\(\{\s*tenantId: crewTenant,/,
     );
     // The rest of its plan, driven once the decision is finished, runs in that frame too.
-    expect(window).toMatch(
-      /runAsTenant\(crewTenant, \(\) =>\s*pipeline\.advance\(\{\s*tenantId: crewTenant,/,
+    expect(window).toContain("driveOn(crewTenant, parkedCrew.runId)");
+    expect(source).toMatch(
+      /const driveOn = \(tenantId: string, runId: string\) => \{\s*planGoesOn = \(\) =>\s*runAsTenant\(tenantId, async \(\) =>\s*pipeline\?\.advance\(\{ tenantId, runId \}\)/,
     );
-    expect(source.match(/pipeline\.advance\(/g)?.length).toBe(1);
+    expect(source.match(/pipeline\??\.advance\(/g)?.length).toBe(1);
     // The only resume of a parked crew in the worker is the framed one, and index.ts has none.
     expect(source.match(/pipeline\.resume\(/g)?.length).toBe(1);
     const index = await Bun.file(

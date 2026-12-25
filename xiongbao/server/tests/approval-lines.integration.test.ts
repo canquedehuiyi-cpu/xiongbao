@@ -424,7 +424,8 @@ describe("work that names no line is named and put back the first time it is cla
       approvalId: mine,
     });
 
-    for (let pass = 0; pass < 14; pass++) {
+    // A decision a pass, and up to five tries for each of these: enough for every one to be used up.
+    for (let pass = 0; pass < 5 * (wrong.length + 1); pass++) {
       await passes(one);
       await due();
     }

@@ -55,6 +55,9 @@ export const linesOf = (
  * queue hands out what has been due longest, so whatever else is unnamed is named before anything put
  * back here, due a second later, is run.
  *
+ * KNOWN LIMIT: what an older server is carrying on right now stays unnamed until it lets go, so while the
+ * two run side by side, another decision of the same conversation or computer can start beside it.
+ *
  * NOBODY'S WORK IS LOOKED FOR ACROSS PEOPLE. The queue's own claim hands the item out, and the loops
  * call this in the frame of the person stamped on the row, after the same checks that let them run it.
  */

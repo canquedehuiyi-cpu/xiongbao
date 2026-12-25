@@ -68,6 +68,8 @@ export type ResumablePipeline = {
     tenantId: string;
     runId: string;
     approvalId: string;
+    /** false: the action is carried out, and the rest of the plan is left to {@link advance}. */
+    drive?: boolean;
   }): Promise<unknown>;
   runHoldingApproval(input: {
     approvalId: string;
@@ -180,9 +182,15 @@ export function createApprovalResumeTick(deps: {
     // finish or release what another has claimed since.
     const approvalOwner = `${deps.approvalOwner}:${randomUUID()}`;
     let release: (() => void) | undefined;
-    // The rest of a crew's plan, driven once this decision is off the queue: it can run for hours, and
-    // the decision's lines (the person's computer, for one) are nothing it needs.
-    let crewGoesOn: (() => Promise<unknown>) | undefined;
+    // The rest of a plan, driven once this decision is off the queue: it can run for hours, and neither
+    // the decision's lines (the person's computer, for one) nor its worker are anything it needs.
+    let planGoesOn: (() => Promise<unknown>) | undefined;
+    const driveOn = (tenantId: string, runId: string) => {
+      planGoesOn = () =>
+        runAsTenant(tenantId, async () =>
+          pipeline?.advance({ tenantId, runId }),
+        );
+    };
     try {
       const [item] = await approvalQueue.claim({
         ...claimInLine("approval.resume"),
@@ -251,9 +259,11 @@ export function createApprovalResumeTick(deps: {
                   tenantId: actionTenant,
                   runId: parkedAction.runId,
                   approvalId: input.approvalId,
+                  drive: false,
                 }),
               );
               if (resumed) {
+                driveOn(actionTenant, parkedAction.runId);
                 if (
                   !(await approvalQueue.finish({
                     kind: item.kind,
@@ -518,13 +528,7 @@ export function createApprovalResumeTick(deps: {
                     }),
                   );
                   if (resumed.status === "running")
-                    crewGoesOn = () =>
-                      runAsTenant(crewTenant, () =>
-                        pipeline.advance({
-                          tenantId: crewTenant,
-                          runId: parkedCrew.runId,
-                        }),
-                      );
+                    driveOn(crewTenant, parkedCrew.runId);
                 });
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.
               await tell("routine", async () => {
@@ -718,7 +722,7 @@ export function createApprovalResumeTick(deps: {
       release?.();
       // Not waited for, so this worker takes the next decision. A plan cut off by a restart is closed by
       // the pipeline's own recovery, as one a person started is.
-      void crewGoesOn?.().catch((error: unknown) =>
+      void planGoesOn?.().catch((error: unknown) =>
         console.error(
           JSON.stringify({
             type: "pipeline-drive-failed",
