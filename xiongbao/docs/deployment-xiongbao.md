@@ -463,13 +463,15 @@ http://xiongbao-searxng:8080/healthz` 和 `…/xiongbao-crawl4ai:11235/health` �
 
 至少备份三样：数据库、员工的文件和浏览器登录（`/workspace`、`/profiles` 两个卷）、env-file（里面有 KEY_ENCRYPTION_KEY 和登录 secret）。
 密钥丢失或更换会使已有凭据无法解密；不要每次升级重新生成。
+下面几段命令第一行的 `c=` 是容器名：单容器是 `xiongbao-local`，用第 2 节的 Compose 起的改成 `xiongbao-local-app-1`。
 内嵌库可以在容器运行时用 pg_dump 作一致性逻辑备份。以下在 Linux shell 执行，输出是数据库内容，请私密保存：
 
 <!-- backup:start -->
 ```bash
+c=xiongbao-local
 mkdir -p backup
 chmod 700 backup
-docker exec xiongbao-local sh -c \
+docker exec "$c" sh -c \
   'url=$(cat /run/s6/container_environment/MIGRATION_DATABASE_URL); exec /usr/lib/postgresql/16/bin/pg_dump "$url" -Fc' \
   > backup/database.dump
 ```
@@ -484,43 +486,65 @@ PowerShell 通过管道重定向二进制可能改变内容；使用 `docker exe
 
 <!-- backup-files:start -->
 ```bash
-docker run --rm --volumes-from xiongbao-local:ro --entrypoint tar \
-  "$(docker inspect --format '{{.Image}}' xiongbao-local)" \
+c=xiongbao-local
+docker run --rm --volumes-from "$c:ro" --entrypoint tar \
+  "$(docker inspect --format '{{.Image}}' "$c")" \
   -C / -czf - workspace profiles > backup/files.tar.gz
 ```
 <!-- backup-files:end -->
 
 外接库使用数据库服务方的一致性备份和恢复流程。
 
-**恢复。** 用备份时那个版本的镜像、原来的 env-file 和三个**新的**卷起一个容器，等 `/health` 正常（这一步建好数据库账号和口令，
-库是空的），再执行下面的命令：停下容器，删掉空库、建一个同名的库、装回备份，放回文件，再启动。先在隔离的新卷、新端口上做一遍，
-确认健康、原数据可读、原凭据可解密，再切换。这一段会**删掉它所在容器的整个数据库**，动手前看清容器名，不要对着正在用的容器执行。
+**恢复。** 不在原来的容器上恢复，另起一个：
+
+1. 用**备份时那个版本**的镜像、原来的 env-file 和三个**新的**卷起一个容器，等 `/health` 正常。这一步建好数据库账号和口令，库是空的。
+
+   ```bash
+   docker run -d --name xiongbao-restore --restart unless-stopped --env-file .env.delivery \
+     -p 127.0.0.1:3780:3001 \
+     -v xiongbao-restore-db:/var/lib/postgresql \
+     -v xiongbao-restore-workspace:/workspace \
+     -v xiongbao-restore-profiles:/profiles \
+     ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<备份时那个版本的 digest>
+   curl --fail http://127.0.0.1:3780/health
+   ```
+
+   用 Compose 的：照第 2 节的 `up -d` 另起一套，`--project-name` 写 `xiongbao-restore`，命令前面加
+   `XIONGBAO_PORT=3780 XIONGBAO_CONTENT_HOST_PORT=3781 XIONGBAO_IMAGE=<备份时的 digest 引用>`；下面的 `c=` 改成 `xiongbao-restore-app-1`。
+2. 停掉原来的容器。恢复出来的是一份完整的服务，启动后会照常跑定时任务、收发消息，两份同时开着，同一件事会做两遍。
+3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，放回文件，再启动。它会**删掉 `c=` 那个容器的整个数据库**，
+   执行前看清容器名。最后一行打印出容器名，才算恢复完。
+4. 确认健康、原数据可读、原凭据可解密，再把入口切过来：删掉这个容器（卷保留），用平时的名字、端口和这三个新卷重建；
+   Compose 继续用 `xiongbao-restore` 这个 project，去掉前面加的两个端口再 `up -d`。
 
 <!-- restore:start -->
 ```bash
-docker stop --time 30 xiongbao-local
-docker run --rm -i --volumes-from xiongbao-local --entrypoint sh \
-  "$(docker inspect --format '{{.Image}}' xiongbao-local)" -c '
-  set -e
-  bin=/usr/lib/postgresql/16/bin
-  home=/var/lib/postgresql
-  cat > /tmp/database.dump
-  export PGPASSWORD="$(cat $home/pgpassword)" PGHOST=127.0.0.1 PGUSER=xiongbao
-  runuser -u postgres -- $bin/pg_ctl -D $home/data -o "-c listen_addresses=127.0.0.1" -l /tmp/postgres.log -w start
-  $bin/dropdb --maintenance-db=postgres xiongbao
-  $bin/createdb --maintenance-db=postgres xiongbao
-  $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
-  runuser -u postgres -- $bin/pg_ctl -D $home/data -m fast -w stop
-' < backup/database.dump
-docker run --rm -i --volumes-from xiongbao-local --entrypoint tar \
-  "$(docker inspect --format '{{.Image}}' xiongbao-local)" -C / -xzpf - < backup/files.tar.gz
-docker start xiongbao-local
+c=xiongbao-restore
+( set -e
+  image="$(docker inspect --format '{{.Image}}' "$c")"
+  docker stop --time 30 "$c"
+  docker run --rm -i --volumes-from "$c" --entrypoint sh "$image" -c '
+    set -e
+    bin=/usr/lib/postgresql/16/bin
+    home=/var/lib/postgresql
+    cat > /tmp/database.dump
+    export PGPASSWORD="$(cat $home/pgpassword)" PGHOST=127.0.0.1 PGUSER=xiongbao
+    postgres() { runuser -u postgres -- $bin/pg_ctl -D $home/data -l /tmp/postgres.log -w "$@"; }
+    postgres start -o "-c listen_addresses=127.0.0.1"
+    trap "postgres stop -m fast" EXIT
+    $bin/dropdb --if-exists --maintenance-db=postgres xiongbao
+    $bin/createdb --maintenance-db=postgres xiongbao
+    $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
+  ' < backup/database.dump
+  docker run --rm -i --volumes-from "$c" --entrypoint tar "$image" -C / -xzpf - < backup/files.tar.gz
+  docker start "$c"
+)
 ```
 <!-- restore:end -->
 
 一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
 盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
-中途出错时容器还停着，从 `dropdb` 那一步再来一次即可（库已经不在时去掉这一行）。
+中途出错时后面的步骤都不做，容器停着、没有启动；查清原因后把这一段**整个**再执行一遍，它会从删库重新开始。
 
 换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
 每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，

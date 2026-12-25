@@ -78,14 +78,17 @@ has to say that going back means restoring the backup.
 版本标签不能改，也不要删：已经装了的人还要靠它核对。
 
 1. 编辑那个版本的 GitHub Release：勾上 pre-release，在说明开头写清问题和退回方法（换回上一个版本的 digest，还是恢复备份）。
-2. 把 `latest` 指回上一个好版本。README 的命令写的是固定版本号，也要在 `main` 上改回去：
+2. 把 `latest` 指回上一个好版本：
 
    ```sh
    docker buildx imagetools create --tag ghcr.io/canquedehuiyi-cpu/xiongbao:latest \
      ghcr.io/canquedehuiyi-cpu/xiongbao:v<上一个好版本>
    ```
 
-3. 修好后发更高的版本号。
+3. README、部署手册和 chart 里写的仍是有问题的那个版本号，单独改回去过不了 CI（它们必须和 `package.json` 一致）。
+   在 README 的部署命令上方单独加一行：「这个版本已撤回，请先装 v<上一个好版本>」。这一行里不要写 `XIONGBAO_TAG`，
+   检查会把它当成部署命令。
+4. 尽快发更高的版本号，发布时去掉那一句。拿不准哪个改动有问题，就先把 `main` 上的可疑改动撤掉再发。
 
 ## Our own registry: JD Cloud JCR
 
@@ -286,9 +289,11 @@ Key Vault Crypto User）；再加一条联合凭据，签发者是 `https://toke
 旧安装包写的是它自己的 `xiongbao-runner.exe`，不会撞上；安装和卸载之前都先等文件放开（`installer/hooks.nsh`），
 等不到就什么都不动、报错退出。退回以后目录里会多留一个用不到的 `xiongbao-device-runner.exe`，再升级时会被换掉。
 
+自动更新时没有人在旁边：文件一直放不开，安装包就重新打开原来的版本再退出，设备端 6 小时后才再试（`update.rs`，`Attempt`）。
+
 升级、退回、再升级由 `scripts/ci/device-upgrade-windows.ps1` 在 GitHub 的 Windows 上演练：每次都逐个核对装好的程序和安装包里的
-一致、启动的是这一版自己的 runner、配对没有变。每个 PR 用 CI 的安装包跑一遍，发布时再用要发布的那个安装包跑一遍，
-没通过就不会发布。
+一致、启动的是这一版自己的 runner、配对没有变；也照自动更新的方式装一遍，成功和被占用两种情况都要自己重新打开。
+每个 PR 跑两遍：从上一个发布版到这一版，再从这一版到下一个版本号。发布时再用要发布的那个安装包跑一遍，没通过就不会发布。
 
 #### 装过的设备认的是这个仓库
 

@@ -19,7 +19,8 @@
 #      back is the backup, which is step 5, and its notes have to say so.
 #   5. The backup of step 1, restored with the manual's own commands into new volumes under the old image: the
 #      person signs in, the first group is there and the second is not, and the files are back. This tree's
-#      image then upgrades it.
+#      image then upgrades it. A damaged backup first: the commands stop there and leave the server stopped,
+#      and run again with the whole one they restore it.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -110,13 +111,14 @@ ORDER BY 1, 2, 3, 4;
 SQL
 }
 person() { bun scripts/ci/release-rollback-data.mjs "$@"; }
-# The manual's own block between two markers, run as written but for the container's name.
+# The manual's own block between two markers, run as a person pastes it: as written but for the container's
+# name, in a shell that goes on after an error unless the block itself says otherwise.
 manual() { # marker
   local block
   block=$(awk -v start="<!-- $1:start -->" -v end="<!-- $1:end -->" '$0 == start {on = 1; next} $0 == end {on = 0} on' docs/deployment-xiongbao.md | sed '/^```/d')
   [ -n "$block" ] || die "docs/deployment-xiongbao.md has no $1 block"
-  printf '%s\n' "$block" | sed "s/xiongbao-local/$NAME/g" >"$WORK/$1.sh"
-  (cd "$WORK" && bash -euo pipefail "$1.sh")
+  printf '%s\n' "$block" | sed "s/xiongbao-local/$NAME/g; s/xiongbao-restore/$NAME/g" >"$WORK/$1.sh"
+  (cd "$WORK" && bash "$1.sh")
 }
 
 SWAP_BACK=$(bun -p 'require("./release-policy.json").compatibility.database.rollbackCompatible === true')
@@ -168,6 +170,11 @@ fi
 
 # 5. ------------------------------------------------------------------------------------------------
 start "$NAME-restored" "$OLD_IMAGE" "the last release starts on a second new volume"
+mv "$WORK/backup/database.dump" "$WORK/whole.dump"
+head -c "$(($(stat -c %s "$WORK/whole.dump") / 2))" "$WORK/whole.dump" >"$WORK/backup/database.dump"
+if manual restore >"$EVIDENCE/damaged-backup.txt" 2>&1; then fail "the manual's restore commands took a damaged backup"; fi
+expect "after a damaged backup the server stays stopped" false "$(docker inspect --format '{{.State.Running}}' "$NAME")"
+mv "$WORK/whole.dump" "$WORK/backup/database.dump"
 manual restore
 wait_healthy "after the restore it starts again"
 expect "the restored ledger is the last release's" "$OLD_LEDGER" "$(ledger)"
