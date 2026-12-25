@@ -379,7 +379,9 @@ describe("agent-desktop CLI layer", () => {
     const pending = rejected(
       cli.run(["list-windows"], { signal: controller.signal }),
     );
-    await Bun.sleep(1200);
+    // Abort once the command is running, however long the starts before it took.
+    while (!log().some((e) => e.args[0] === "list-windows"))
+      await Bun.sleep(20);
     controller.abort();
     const error = await pending;
     expect(error.name).toBe("AbortError");
@@ -471,7 +473,7 @@ describe("agent-desktop CLI layer", () => {
 
     const b = setup(slow);
     const timedOut = await rejected(
-      b.cli.run(["list-windows"], { timeoutMs: 800 }),
+      b.cli.run(["list-windows"], { timeoutMs: 1500 }),
     );
     expect(timedOut.code).toBe("timeout");
     expect(timedOut.sent).toBe(false);
@@ -561,6 +563,9 @@ describe("agent-desktop CLI layer", () => {
     cleanup.push(() => {
       rmSync(root, { recursive: true, force: true });
     });
+    // The version check comes first and on its own: the click is then the second start, and a slow
+    // start of the check cannot use up the click's 500 ms.
+    await cli.ensureReady();
     const first = await rejected(cli.run(["click"], { timeoutMs: 500 }));
     expect(first.code).toBe("timeout");
     const second = await rejected(cli.run(["list-windows"]));

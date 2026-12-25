@@ -22,7 +22,8 @@ import {
 import { DesktopHelperError } from "../src/desktop/host";
 
 // Every command starts the fake binary as a process of its own. That is slow on Windows, where many
-// of these tests need more than Bun's default of 5 seconds. A test with its own limit keeps it.
+// of these tests need more than Bun's default of 5 seconds and the longest starts over 50 in a row.
+// A limit on a test itself replaces this one, so give a test its own only to make it longer.
 setDefaultTimeout(60_000);
 
 const FAKE = join(import.meta.dir, "fixtures", "fake-agent-desktop.ts");
@@ -539,7 +540,7 @@ describe("agent-desktop reader: snapshot", () => {
     expect(reader.resolveRef(refs[0]!)).toBe("stale");
     for (const ref of refs.slice(1))
       expect(typeof reader.resolveRef(ref)).toBe("object");
-  }, 20_000);
+  });
 
   test("a title that turned sensitive is refused before any snapshot command runs", async () => {
     const { reader, log, set } = setup("macos");
@@ -950,35 +951,31 @@ describe("agent-desktop reader: errors", () => {
 
   // One test, and one time limit, per case: each starts the fake binary several times, and starting
   // a process is slow on Windows, where all of them together ran past a single limit.
-  test.each(cases)(
-    "errors map to the Chinese copy: $name",
-    async (c) => {
-      const { reader } = setup(c.platform, { snapshot: c.snapshot });
-      const window = await firstWindow(reader);
-      const error = await rejected(
-        reader.snapshot({ windowId: window.windowId }),
-      );
-      expect({
-        name: c.name,
-        code: error.code,
-        message: error.message,
-      }).toEqual({
-        name: c.name,
-        code: c.code,
-        message: c.message,
-      });
-      expect(error).toBeInstanceOf(DesktopHelperError);
-      expect(readFailure(error)).toEqual({ ok: false, error: c.message });
-    },
-    20_000,
-  );
+  test.each(cases)("errors map to the Chinese copy: $name", async (c) => {
+    const { reader } = setup(c.platform, { snapshot: c.snapshot });
+    const window = await firstWindow(reader);
+    const error = await rejected(
+      reader.snapshot({ windowId: window.windowId }),
+    );
+    expect({
+      name: c.name,
+      code: error.code,
+      message: error.message,
+    }).toEqual({
+      name: c.name,
+      code: c.code,
+      message: c.message,
+    });
+    expect(error).toBeInstanceOf(DesktopHelperError);
+    expect(readFailure(error)).toEqual({ ok: false, error: c.message });
+  });
 
   test("errors map to the Chinese copy: a listing fails the same way", async () => {
     const { reader } = setup("windows", {
       "list-windows": { error: "POLICY_DENIED" },
     });
     expect((await rejected(reader.windows())).code).toBe("policy_denied");
-  }, 20_000);
+  });
 
   const expectNotUnknown = (failure: unknown) => {
     expect((failure as Failure).outcomeUnknown).toBeUndefined();
@@ -987,17 +984,13 @@ describe("agent-desktop reader: errors", () => {
     expect("outcomeUnknown" in outcome).toBe(false);
   };
 
-  test.each(cases)(
-    "no read outcome is outcomeUnknown: $name",
-    async (c) => {
-      const { reader } = setup(c.platform, { snapshot: c.snapshot });
-      const window = await firstWindow(reader);
-      expectNotUnknown(
-        await rejected(reader.snapshot({ windowId: window.windowId })),
-      );
-    },
-    20_000,
-  );
+  test.each(cases)("no read outcome is outcomeUnknown: $name", async (c) => {
+    const { reader } = setup(c.platform, { snapshot: c.snapshot });
+    const window = await firstWindow(reader);
+    expectNotUnknown(
+      await rejected(reader.snapshot({ windowId: window.windowId })),
+    );
+  });
 
   test("no read outcome is outcomeUnknown: a timeout, a stop, anything unexpected", async () => {
     const failures: unknown[] = [];
@@ -1053,7 +1046,7 @@ describe("agent-desktop reader: errors", () => {
       ok: false,
       error: desktopMessage("failed"),
     });
-  }, 20_000);
+  });
 });
 
 /** An 8-bit RGBA PNG of one colour, for the screenshot path. */
