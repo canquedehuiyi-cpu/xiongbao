@@ -1,4 +1,5 @@
 tests/account-argument.test.ts
+tests/account-sign-in.integration.test.ts
 tests/acp-agent.test.ts
 tests/acp-cloud.test.ts
 tests/acp-delivery.integration.test.ts
