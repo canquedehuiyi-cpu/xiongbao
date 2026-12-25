@@ -21,7 +21,11 @@ import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
+import {
+  ACCOUNT_REVOKER,
+  restoreTenant,
+  suspendTenant,
+} from "../src/platform/store";
 import type { GrantedTool } from "../src/plugins/tools";
 import { createQuotaService } from "../src/quota/limits";
 import { isAccessRevoked } from "../src/tenant/access";
@@ -53,7 +57,10 @@ const MINUTE = 60_000;
 /** 假的 AIGC 账号服务：按约定的接口答。 */
 const aigc = {
   down: false,
-  accounts: new Map<string, { userName: string; disabled: boolean }>(),
+  accounts: new Map<
+    string,
+    { userName: string; disabled: boolean; expired?: boolean }
+  >(),
   tickets: new Map<string, string>(),
   plans: new Map<string, { plan: string; expiresAt: number | null }>(),
   calls: 0,
@@ -499,6 +506,48 @@ test("账号注销：收到通知马上退出登录、停掉任务，内容留�
   expect(await (await notify(id)).json()).toEqual({ status: "active" });
   const back = await whoIs(cookieOf(await enter(ticketFor(id))));
   expect(back?.user.id).toBe(userId);
+});
+
+test("注销后通知丢了也能补上：恢复和到期每天查一次，连不上时原样不动", async () => {
+  const DAY = 24 * 60 * MINUTE;
+  const [back, gone] = [newAccount(), newAccount()];
+  for (const id of [back, gone]) {
+    await enter(ticketFor(id));
+    aigc.accounts.set(id, { userName: "已注销", disabled: true });
+    expect(await (await notify(id)).json()).toEqual({ status: "closed" });
+  }
+  const closed = async (id: string) =>
+    isAccessRevoked(database, await userOf(id));
+  // 一个恢复了，一个过了期限，两条通知都没到。
+  aigc.accounts.set(back, { userName: "熊宝用户12345678", disabled: false });
+  aigc.accounts.set(gone, {
+    userName: "已注销",
+    disabled: true,
+    expired: true,
+  });
+  clock = DAY - MINUTE;
+  await service.sweep();
+  expect(await closed(back)).toBe(true);
+  clock = DAY + MINUTE;
+  aigc.down = true;
+  await service.sweep();
+  expect(await closed(back)).toBe(true);
+  aigc.down = false;
+  await service.sweep();
+  expect(await closed(back)).toBe(false);
+  expect(await closed(gone)).toBe(true);
+  // 到期的只是一直停着，人和内容都在；重复通知也一样。
+  const userId = await userOf(gone);
+  expect(await (await notify(gone)).json()).toEqual({ status: "closed" });
+  expect(await userOf(gone)).toBe(userId);
+});
+
+test("停用和核对撞在一起，标记被盖成好的，恢复后也进得来", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  await suspendTenant(database, await userOf(id), { id: ACCOUNT_REVOKER });
+  expect(await (await notify(id)).json()).toEqual({ status: "active" });
+  expect((await enter(ticketFor(id))).headers.get("location")).toBe(`${APP}/`);
 });
 
 test("通知只是叫这边去回查：账号好好的不停人，没来过的不建人，问不到就答 503", async () => {
