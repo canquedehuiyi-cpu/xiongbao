@@ -473,54 +473,64 @@ mkdir -p backup
 chmod 700 backup
 docker exec "$c" sh -c \
   'url=$(cat /run/s6/container_environment/MIGRATION_DATABASE_URL); exec /usr/lib/postgresql/16/bin/pg_dump "$url" -Fc' \
-  > backup/database.dump
+  > backup/database.dump.new &&
+  mv backup/database.dump.new backup/database.dump
 ```
 <!-- backup:end -->
+
+中途出错时，上一份 `database.dump` 原样留着。
 
 PowerShell 通过管道重定向二进制可能改变内容；使用 `docker exec ... pg_dump -f /tmp/database.dump`
 再 `docker cp xiongbao-local:/tmp/database.dump backup/database.dump`，避免在 Windows shell 转码。
 不复制正在写入的 PGDATA。需要卷级快照时先正常停服，然后整体备份三个卷和密钥；数据库卷里还有三个口令文件
 （`pgpassword`、`pgpassword-app`、`pgpassword-role-writer`），和它一起走，只有整卷搬走时才用得到。
 
-文件和浏览器登录要在停服之后备份（升级时本来就要停）：先 `docker stop --time 30 xiongbao-local`，容器先别删，再执行：
+文件和浏览器登录要在停服之后备份（升级时本来就要停）。这一段会先把服务停下，备份完也不会自己启动，容器先别删：
 
 <!-- backup-files:start -->
 ```bash
 c=xiongbao-local
-docker run --rm --volumes-from "$c:ro" --entrypoint tar \
-  "$(docker inspect --format '{{.Image}}' "$c")" \
-  -C / -czf - workspace profiles > backup/files.tar.gz
+docker stop --time 30 "$c" &&
+  docker run --rm --volumes-from "$c:ro" --entrypoint tar \
+    "$(docker inspect --format '{{.Image}}' "$c")" \
+    -C / -czf - workspace profiles > backup/files.tar.gz.new &&
+  mv backup/files.tar.gz.new backup/files.tar.gz
 ```
 <!-- backup-files:end -->
 
 外接库使用数据库服务方的一致性备份和恢复流程。
 
-**恢复。** 不在原来的容器上恢复，另起一个：
+**恢复。** 不在原来的容器上恢复，另起一个，每次都用新名字。第 1 步按时间取一个名字 `r`，容器、三个卷、Compose 的 project 都用它；
+切换之后，这组名字就是正在用的数据，下次恢复或演练要重新取名。几步在同一个终端里做，换了终端就先执行 `r=<第 1 步打印的名字>`。
 
-1. 用**备份时那个版本**的镜像、原来的 env-file 和三个**新的**卷起一个容器，等 `/health` 正常。这一步建好数据库账号和口令，库是空的。
+1. 用**备份时那个版本**的镜像、原来的 env-file 和三个**新的**卷起一个容器，等 `curl --fail http://127.0.0.1:3780/health` 成功。
+   这一步建好数据库账号和口令，库是空的。
 
-   ```bash
-   docker run -d --name xiongbao-restore --restart unless-stopped --env-file .env.delivery \
-     -p 127.0.0.1:3780:3001 \
-     -v xiongbao-restore-db:/var/lib/postgresql \
-     -v xiongbao-restore-workspace:/workspace \
-     -v xiongbao-restore-profiles:/profiles \
-     ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<备份时那个版本的 digest>
-   curl --fail http://127.0.0.1:3780/health
-   ```
+<!-- restore-new:start -->
+```bash
+r="xiongbao-restore-$(date +%Y%m%d%H%M%S)"
+echo "$r"
+docker run -d --name "$r" --restart unless-stopped --env-file .env.delivery \
+  -p 127.0.0.1:3780:3001 \
+  -v "$r-db:/var/lib/postgresql" \
+  -v "$r-workspace:/workspace" \
+  -v "$r-profiles:/profiles" \
+  ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<备份时那个版本的 digest>
+```
+<!-- restore-new:end -->
 
-   用 Compose 的：照第 2 节的 `up -d` 另起一套，`--project-name` 写 `xiongbao-restore`，命令前面加
-   `XIONGBAO_PORT=3780 XIONGBAO_CONTENT_HOST_PORT=3781 XIONGBAO_IMAGE=<备份时的 digest 引用>`；下面的 `c=` 改成 `xiongbao-restore-app-1`。
-2. 停掉原来的容器。恢复出来的是一份完整的服务，启动后会照常跑定时任务、收发消息，两份同时开着，同一件事会做两遍。
+   用 Compose 的：前两行照做，再照第 2 节的 `up -d` 另起一套，`--project-name` 写 `"$r"`，命令前面加
+   `XIONGBAO_PORT=3780 XIONGBAO_CONTENT_HOST_PORT=3781 XIONGBAO_IMAGE=<备份时的 digest 引用>`。
+2. 停掉原来的服务：`docker stop --time 30 xiongbao-local`，Compose 用原来的 project 名执行 `stop`。
+   恢复出来的是一份完整的服务，启动后会照常跑定时任务、收发消息，两份同时开着，同一件事会做两遍。
 3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，放回文件，再启动。它会**删掉 `c=` 那个容器的整个数据库**，
-   执行前看清容器名。最后一行打印出容器名，才算恢复完。
-4. 确认健康、原数据可读、原凭据可解密，再把入口切过来：删掉这个容器（卷保留），用平时的名字、端口和这三个新卷重建；
-   Compose 继续用 `xiongbao-restore` 这个 project，去掉前面加的两个端口再 `up -d`。
+   只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行打印出容器名，才算恢复完。
 
 <!-- restore:start -->
 ```bash
-c=xiongbao-restore
+c="$r"
 ( set -e
+  case "$c" in xiongbao-restore-*) ;; *) echo "c= 要写第 1 步新起的容器" >&2; exit 1 ;; esac
   image="$(docker inspect --format '{{.Image}}' "$c")"
   docker stop --time 30 "$c"
   docker run --rm -i --volumes-from "$c" --entrypoint sh "$image" -c '
@@ -542,6 +552,34 @@ c=xiongbao-restore
 ```
 <!-- restore:end -->
 
+4. 3780 上的 `/health` 正常之后，把入口切过来：用平时的名字、端口和这三个新卷重建，镜像还是第 1 步那个。
+   原来的容器改名留着。原来的 `docker run` 带过别的参数（如 `--network`、内容源端口），这里也要带上。
+   以后升级重建，挂的也是这三个新卷，不再是 `xiongbao-local-` 开头的那三个；把名字记下来。
+
+<!-- restore-switch:start -->
+```bash
+( set -e
+  docker stop --time 30 "$r"
+  docker rm "$r"
+  docker rename xiongbao-local "$r-before"
+  docker run -d --name xiongbao-local --restart unless-stopped --env-file .env.delivery \
+    -p 127.0.0.1:3772:3001 \
+    -v "$r-db:/var/lib/postgresql" \
+    -v "$r-workspace:/workspace" \
+    -v "$r-profiles:/profiles" \
+    ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<备份时那个版本的 digest>
+)
+```
+<!-- restore-switch:end -->
+
+   用 Compose 的：先把 `.env.delivery` 里的 `XIONGBAO_IMAGE` 改成备份时的 digest 引用（不改的话，下一次 `up -d` 会换回要离开的那个版本），
+   再用 `--project-name "$r"` 执行 `up -d`，不带第 1 步加的前缀。以后每条 Compose 命令的 `--project-name` 都写它，
+   备份的 `c=` 写它加 `-app-1`。
+5. 从平时的地址登录一次，打开一个原来的对话，再让一位员工回一句话。开了登录的部署只能在切换之后这样核对：从 3780 登录会被拒
+   （地址和配置的不一致），不表示备份坏了。
+   不对就退回：`docker stop --time 30 xiongbao-local`，把它改名放一边，再 `docker rename "$r-before" xiongbao-local`、
+   `docker start xiongbao-local`；Compose 是停掉新的 project，把 `XIONGBAO_IMAGE` 改回来，用原来的 project 名 `up -d`。
+
 一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
 盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
 中途出错时后面的步骤都不做，容器停着、没有启动；查清原因后把这一段**整个**再执行一遍，它会从删库重新开始。
@@ -556,7 +594,7 @@ c=xiongbao-restore
 Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引用，再 `pull` 和 `up -d`；
 内嵌库每次启动自动迁移；外接库先用新 digest 执行第 4 节的迁移命令，再重建 API 容器。标签可以被移动，digest 不能。
 这一版可以从 v0.2.16 或之后的任何版本直接升级，还在 v0.2.15 或更早版本上的见 6.3；从 v0.2.16 升级的核对、回滚与清理见 6.4（回到 v0.2.16 不只是换回旧 digest）。
-停旧容器用 `docker stop`（单容器加 `--time 30`；Compose 的开发文件已给 server 设 `stop_grace_period: 30s`），
+停旧容器用 `docker stop`（单容器加 `--time 30`；Compose 的两个文件都已写明等 30 秒），
 不要用 `docker rm -f`：它直接 SIGKILL，服务端来不及收尾。微信 ClawBot 的消息按「至多一次」处理：
 关停时在跑的那一轮最多再等 7 秒，被强杀或被中止的那一轮不会重来，用户要在微信里再发一次。
 

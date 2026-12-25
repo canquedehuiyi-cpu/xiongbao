@@ -17,10 +17,11 @@
 #   4. This tree's image again: it starts and runs no migration twice.
 #      Steps 3 and 4 are left out when release-policy.json says `rollbackCompatible: false`: that release's way
 #      back is the backup, which is step 5, and its notes have to say so.
-#   5. The backup of step 1, restored with the manual's own commands into new volumes under the old image: the
-#      person signs in, the first group is there and the second is not, and the files are back. This tree's
-#      image then upgrades it. A damaged backup first: the commands stop there and leave the server stopped,
-#      and run again with the whole one they restore it.
+#   5. The backup of step 1, restored with the manual's own commands while this tree serves: a second server
+#      from the old image on new volumes, the restore, and the switch to the usual name and port. The person
+#      signs in, the first group is there and the second is not, and the files are back. This tree's image then
+#      upgrades it. A damaged backup first: the commands stop there and leave the server stopped, and run again
+#      with the whole one they restore it.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -31,7 +32,6 @@ OLD_IMAGE=$1
 NEW_IMAGE=$2
 EVIDENCE=$3
 NAME=xb-rollback
-VOLUMES=("$NAME"-{db,workspace,profiles} "$NAME-restored"-{db,workspace,profiles})
 WORK=$(mktemp -d)
 KEY=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
 SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -56,8 +56,8 @@ die() {
   exit 1
 }
 remove_all() {
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
-  docker volume rm -f "${VOLUMES[@]}" >/dev/null 2>&1 || true
+  docker ps -aq --filter "name=^$NAME" | xargs -r docker rm -f >/dev/null
+  docker volume ls -q | { grep "^$NAME-" || true; } | xargs -r docker volume rm -f >/dev/null
 }
 cleanup() {
   remove_all
@@ -65,24 +65,32 @@ cleanup() {
 }
 trap cleanup EXIT
 remove_all
+# The settings a server keeps in its env file.
+cat >"$WORK/.env.delivery" <<ENV
+EMBEDDED_POSTGRES=on
+EMBEDDED_COMPUTER=off
+DO_NOT_TRACK=1
+XIONGBAO_SINGLE_USER=false
+XIONGBAO_PUBLIC_URL=http://127.0.0.1:3772
+BETTER_AUTH_URL=http://127.0.0.1:3772
+BETTER_AUTH_SECRET=$SECRET
+INITIAL_ADMIN_EMAILS=$EMAIL
+KEY_ENCRYPTION_KEY=$KEY
+ENV
 
-healthy() { curl -fsS --max-time 3 http://127.0.0.1:3772/health >/dev/null 2>&1; }
 # start <volume prefix> <image> <what>: a container with the embedded database and accounts, as a server runs one.
 start() {
   RUN=$((RUN + 1))
   docker run -d --name "$NAME" -p 127.0.0.1:3772:3001 \
     -v "$1-db:/var/lib/postgresql" -v "$1-workspace:/workspace" -v "$1-profiles:/profiles" \
-    -e EMBEDDED_POSTGRES=on -e EMBEDDED_COMPUTER=off -e DO_NOT_TRACK=1 \
-    -e XIONGBAO_SINGLE_USER=false -e XIONGBAO_PUBLIC_URL=http://127.0.0.1:3772 \
-    -e BETTER_AUTH_URL=http://127.0.0.1:3772 -e BETTER_AUTH_SECRET="$SECRET" \
-    -e INITIAL_ADMIN_EMAILS="$EMAIL" -e KEY_ENCRYPTION_KEY="$KEY" "$2" >/dev/null
+    --env-file "$WORK/.env.delivery" "$2" >/dev/null
   wait_healthy "$3"
 }
-wait_healthy() { # what
+wait_healthy() { # what [container and port, when it is not the usual one]
   local deadline=$((SECONDS + 180))
-  until healthy; do
+  until curl -fsS --max-time 3 "http://127.0.0.1:${3:-3772}/health" >/dev/null 2>&1; do
     if [ "$SECONDS" -ge "$deadline" ]; then
-      docker logs "$NAME" >"$EVIDENCE/$(printf '%02d' "$RUN").log" 2>&1 || true
+      docker logs "${2:-$NAME}" >"$EVIDENCE/$(printf '%02d' "$RUN").log" 2>&1 || true
       die "$1: not healthy within 180 seconds"
     fi
     sleep 2
@@ -95,6 +103,7 @@ stop() {
   docker logs "$NAME" >"$EVIDENCE/$(printf '%02d' "$RUN").log" 2>&1 || true
   docker rm "$NAME" >/dev/null
 }
+running() { docker inspect --format '{{.State.Running}}' "$1"; }
 owner_sql() {
   docker exec -i "$NAME" sh -c 'u=$(cat /run/s6/container_environment/MIGRATION_DATABASE_URL); exec /usr/lib/postgresql/16/bin/psql "$u" -X -q -A -t -v ON_ERROR_STOP=1'
 }
@@ -111,14 +120,25 @@ ORDER BY 1, 2, 3, 4;
 SQL
 }
 person() { bun scripts/ci/release-rollback-data.mjs "$@"; }
-# The manual's own block between two markers, run as a person pastes it: as written but for the container's
-# name, in a shell that goes on after an error unless the block itself says otherwise.
+# The manual's own block between two markers, run as a person pastes it: as written but for the names, the
+# image and nothing else, in a shell that goes on after an error unless the block itself says otherwise. `r`,
+# the restored server's name, is what the first restore block made it, as in that person's terminal.
+R=
 manual() { # marker
   local block
   block=$(awk -v start="<!-- $1:start -->" -v end="<!-- $1:end -->" '$0 == start {on = 1; next} $0 == end {on = 0} on' docs/deployment-xiongbao.md | sed '/^```/d')
-  [ -n "$block" ] || die "docs/deployment-xiongbao.md has no $1 block"
-  printf '%s\n' "$block" | sed "s/xiongbao-local/$NAME/g; s/xiongbao-restore/$NAME/g" >"$WORK/$1.sh"
-  (cd "$WORK" && bash "$1.sh")
+  # The restore drops a whole database: only the switch may name the server in use.
+  case "$1:$block" in
+    *:) die "docs/deployment-xiongbao.md has no $1 block" ;;
+    backup:*xiongbao-restore* | backup-files:*xiongbao-restore*) die "the $1 block names a restored server" ;;
+    restore-new:*xiongbao-local* | restore:*xiongbao-local*) die "the $1 block names the server in use" ;;
+  esac
+  block=${block//xiongbao-local/$NAME}
+  block=${block//xiongbao-restore-/$NAME-restored-}
+  block=${block//"ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<备份时那个版本的 digest>"/$OLD_IMAGE}
+  printf '%s\n' "$block" 'status=$?; printf %s "$r" >r; exit $status' >"$WORK/$1.sh"
+  (cd "$WORK" && r="$R" bash "$1.sh") || return
+  R=$(cat "$WORK/r")
 }
 
 SWAP_BACK=$(bun -p 'require("./release-policy.json").compatibility.database.rollbackCompatible === true')
@@ -140,8 +160,8 @@ OLD_RIGHTS=$(rights)
 manual backup
 [ -s "$WORK/backup/database.dump" ] && pass "the manual's backup commands leave a dump" || die "no dump"
 docker exec "$NAME" sh -c 'umask 077; mkdir /workspace/rehearsal; echo kept >/workspace/rehearsal/note.txt; echo login >/profiles/rehearsal.txt; chown -R 1234:1234 /workspace/rehearsal'
-docker stop --time 30 "$NAME" >/dev/null
 manual backup-files
+expect "the manual's file backup stopped the server first" false "$(running "$NAME")"
 stop
 
 # 2. ------------------------------------------------------------------------------------------------
@@ -169,21 +189,27 @@ else
 fi
 
 # 5. ------------------------------------------------------------------------------------------------
-start "$NAME-restored" "$OLD_IMAGE" "the last release starts on a second new volume"
+start "$NAME" "$NEW_IMAGE" "this tree serves while a second server is made ready"
+manual restore-new
+wait_healthy "the last release starts on new volumes beside it" "$R" 3780
+docker stop --time 30 "$NAME" >/dev/null
 mv "$WORK/backup/database.dump" "$WORK/whole.dump"
 head -c "$(($(stat -c %s "$WORK/whole.dump") / 2))" "$WORK/whole.dump" >"$WORK/backup/database.dump"
 if manual restore >"$EVIDENCE/damaged-backup.txt" 2>&1; then fail "the manual's restore commands took a damaged backup"; fi
-expect "after a damaged backup the server stays stopped" false "$(docker inspect --format '{{.State.Running}}' "$NAME")"
+expect "after a damaged backup the server stays stopped" false "$(running "$R")"
 mv "$WORK/whole.dump" "$WORK/backup/database.dump"
 manual restore
-wait_healthy "after the restore it starts again"
+wait_healthy "after the restore it starts again" "$R" 3780
+manual restore-switch
+wait_healthy "it takes the usual name and port"
+expect "the server from before the restore is kept, stopped" false "$(running "$R-before")"
 expect "the restored ledger is the last release's" "$OLD_LEDGER" "$(ledger)"
 expect "nobody has other rights in the database than before" "$OLD_RIGHTS" "$(rights)"
 expect "the person signs in and finds only the group from before the backup" before-upgrade "$(person list "$EMAIL")"
 expect "the employee's file is back, its owner and mode too, and so is the browser's" "1234:1234 600 kept login" \
   "$(docker exec "$NAME" sh -c 'echo "$(stat -c "%u:%g %a" /workspace/rehearsal/note.txt) $(cat /workspace/rehearsal/note.txt /profiles/rehearsal.txt | tr "\n" " ")"' | sed 's/ *$//')"
 stop
-start "$NAME-restored" "$NEW_IMAGE" "this tree starts on the restored volume"
+start "$R" "$NEW_IMAGE" "this tree starts on the restored volume"
 expect "every migration has run there too" "$FOLDER_LEDGER" "$(ledger)"
 expect "and the group is there" before-upgrade "$(person list "$EMAIL")"
 stop
