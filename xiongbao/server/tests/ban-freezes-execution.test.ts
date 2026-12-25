@@ -322,6 +322,7 @@ async function resumeLoopTakes(id: string): Promise<string[]> {
       runHoldingApproval: async () => ({ runId: "crew-run", tenantId: tenant }),
       resume: async (told: unknown) => {
         closed.push(["crew", told]);
+        return { status: "completed" };
       },
     },
     automations: {
