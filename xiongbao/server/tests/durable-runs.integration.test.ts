@@ -265,24 +265,26 @@ test("停用时已经收下、还没跑起来的一轮不会再跑：停的那�
       return null;
     },
   );
-  const turns = [gone, other].map((owner) => {
+  const begin = (owner: string) => {
     const threadId = `thread-late-${owner}`;
     const turn = start(runner, owner, threadId);
     turn.push(textTurn(threadId, turn.runId, 2));
     return turn;
-  });
+  };
+  const [stopped, theirs] = [begin(gone), begin(other)] as const;
   await until(async () => asked.length === 2);
 
   await suspendTenant(database, gone, { id: "account" });
   await runner.stopTenant(gone);
   gate.resolve();
-  const [stopped, theirs] = turns;
-  await until(async () => (theirs?.seen.length ?? 0) > 0);
-  await until(async () => stopped?.refused !== undefined);
-  expect(stopped?.refused).toBeInstanceOf(ThreadUnavailableError);
-  expect(stopped?.seen).toEqual([]);
-  expect(await headerOf(gone, stopped?.runId ?? "")).toBeUndefined();
-  await theirs?.end();
+  await until(async () => theirs.seen.length > 0);
+  await until(async () => stopped.refused !== undefined);
+  expect(stopped.refused).toBeInstanceOf(ThreadUnavailableError);
+  expect(stopped.seen).toEqual([]);
+  await theirs.end();
+  // 什么都没为它写下；照跑的那一轮写了，说明查得到。
+  await until(async () => (await rowsOf(other, theirs.runId)).length > 0);
+  expect(await rowsOf(gone, stopped.runId)).toEqual([]);
   await restoreTenant(database, gone);
 });
 
@@ -325,17 +327,18 @@ test("停用时正在登记任务卡的一轮：停的那一下抓不到，一�
 test("停的那一下没有通知到这个副本，正在跑的一轮自己也会发现，别人的照跑", async () => {
   const [gone, other] = [await person("unheard"), await person("unheard-2")];
   const runner = new PostgresAgentRunner(database);
-  const [stopped, theirs] = [gone, other].map((owner) => {
+  const begin = (owner: string) => {
     const threadId = `thread-unheard-${owner}`;
     const turn = start(runner, owner, threadId);
     turn.push(textTurn(threadId, turn.runId, 2));
     return turn;
-  });
-  await until(async () => (stopped?.seen.length ?? 0) > 0);
+  };
+  const [stopped, theirs] = [begin(gone), begin(other)] as const;
+  await until(async () => stopped.seen.length > 0);
   await suspendTenant(database, gone, { id: "account" });
-  await until(async () => stopped?.ended === true, FLUSH_EVERY_MS * 2);
-  expect(theirs?.ended).toBe(false);
-  await theirs?.end();
+  await until(async () => stopped.ended, FLUSH_EVERY_MS * 2);
+  expect(theirs.ended).toBe(false);
+  await theirs.end();
   await restoreTenant(database, gone);
 }, 20_000);
 
