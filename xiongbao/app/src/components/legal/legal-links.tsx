@@ -50,16 +50,29 @@ export function LegalConsentCheckbox({
 export const ICP_LOOKUP = "https://beian.miit.gov.cn/";
 export const POLICE_LOOKUP = "https://beian.mps.gov.cn/";
 
-/** Under the sign-in card, for anybody: the two texts, who runs this, and the filing numbers. */
+/**
+ * Under the sign-in card, for anybody: the two texts, who runs this, and the filing numbers. The texts open in
+ * a new tab, as {@link LegalLink} does, so the form and the invitation in this address stay where they are.
+ */
 export function LegalFooter() {
   const { data: legal } = useQuery(legalSummaryQueryOptions());
   if (!legal?.published) return null;
   return (
     <footer className="mt-6 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-center text-[12px] text-muted-foreground">
-      <Link params={{ document: "terms" }} to="/legal/$document">
+      <Link
+        params={{ document: "terms" }}
+        rel="noopener"
+        target="_blank"
+        to="/legal/$document"
+      >
         用户协议
       </Link>
-      <Link params={{ document: "privacy" }} to="/legal/$document">
+      <Link
+        params={{ document: "privacy" }}
+        rel="noopener"
+        target="_blank"
+        to="/legal/$document"
+      >
         隐私政策
       </Link>
       <span>{legal.operator.name}</span>

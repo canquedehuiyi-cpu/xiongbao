@@ -103,6 +103,9 @@ export function CloseAccountDialog({
             </DialogHeader>
             <DialogBody className="mt-4 flex flex-col gap-3 overflow-y-auto">
               <p className="text-muted-foreground text-sm">
+                你连接的外部账号会断开。你会退出所有群组，由你创建的交给其他成员，没有其他成员的会关闭。以后就算管理员恢复了账号，这些也不会恢复。
+              </p>
+              <p className="text-muted-foreground text-sm">
                 注销不会自动删除你的对话、文件和任务记录。要删除它们，请按《隐私政策》里的联系方式提出；没有公布《隐私政策》时，请联系管理员。
               </p>
               {status.isPending ? null : status.error ? (

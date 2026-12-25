@@ -49,13 +49,16 @@ export function InvitationsSection() {
       ? invite.data
       : null;
   const failure = list.error ?? invite.error ?? revoke.error;
+  const ssoRequired = list.data?.ssoRequired === true;
 
   return (
     <PageSection
       description={
-        list.data?.signUp === "open"
-          ? "现在任何人都能自己注册（SIGNUP_MODE=open）。你也可以给指定的人发邀请链接。"
-          : "没有公开注册，新成员要用你发的邀请链接注册。链接 7 天内有效，只能用一次。"
+        ssoRequired
+          ? "已经要求单点登录，新成员从公司的身份系统进来，不用邀请链接。请在身份系统里添加对方。"
+          : list.data?.signUp === "open"
+            ? "现在任何人都能自己注册（SIGNUP_MODE=open）。你也可以给指定的人发邀请链接。"
+            : "没有公开注册，新成员要用你发的邀请链接注册。链接 7 天内有效，只能用一次。"
       }
       title="邀请新成员"
     >
@@ -64,30 +67,32 @@ export function InvitationsSection() {
           {failure.message}
         </p>
       ) : null}
-      <form
-        className="mt-4 flex flex-wrap gap-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!email.trim() || invite.isPending) return;
-          setCopied(false);
-          setCopyFailed(false);
-          revoke.reset();
-          invite.mutate(email.trim(), { onSuccess: () => setEmail("") });
-        }}
-      >
-        <Input
-          aria-label="新成员的邮箱"
-          autoComplete="off"
-          className="min-w-0 flex-1"
-          onChange={(event) => setEmail(event.target.value)}
-          placeholder="对方的邮箱"
-          type="email"
-          value={email}
-        />
-        <Button disabled={!email.trim() || invite.isPending} type="submit">
-          {invite.isPending ? "正在生成…" : "生成邀请链接"}
-        </Button>
-      </form>
+      {ssoRequired ? null : (
+        <form
+          className="mt-4 flex flex-wrap gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!email.trim() || invite.isPending) return;
+            setCopied(false);
+            setCopyFailed(false);
+            revoke.reset();
+            invite.mutate(email.trim(), { onSuccess: () => setEmail("") });
+          }}
+        >
+          <Input
+            aria-label="新成员的邮箱"
+            autoComplete="off"
+            className="min-w-0 flex-1"
+            onChange={(event) => setEmail(event.target.value)}
+            placeholder="对方的邮箱"
+            type="email"
+            value={email}
+          />
+          <Button disabled={!email.trim() || invite.isPending} type="submit">
+            {invite.isPending ? "正在生成…" : "生成邀请链接"}
+          </Button>
+        </form>
+      )}
       {made ? (
         <div className="mt-3 flex flex-col gap-2" role="status">
           <p className="text-muted-foreground text-sm">

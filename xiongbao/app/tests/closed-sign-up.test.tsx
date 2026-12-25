@@ -18,7 +18,11 @@ import {
 import { cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { SignUpInput } from "@/lib/auth/client";
-import { invitationFrom } from "@/lib/auth/invitation";
+import {
+  invitationFrom,
+  keepInvitation,
+  keptInvitation,
+} from "@/lib/auth/invitation";
 import { signInRefusal } from "@/lib/auth/sign-in-refusal";
 import { queryClient } from "@/query-client";
 import { OfflineWebSocket, renderAt } from "./settings-audience-kit";
@@ -31,11 +35,21 @@ import { settleReactWork } from "./settle-react-work";
 
 const realAuthClient = { ...(await import("@/lib/auth/client")) };
 let signedUp: SignUpInput[] = [];
+/** 每次交给第三方登录的两个回跳地址：成功的和被拒的。 */
+let sentAway: (string | undefined)[][] = [];
 mock.module("@/lib/auth/client", () => ({
   ...realAuthClient,
   signUpWithEmail: async (input: SignUpInput) => {
     signedUp.push(input);
     throw new Error("测试里不真的注册");
+  },
+  signInWith: async (
+    _provider: string,
+    _start: unknown,
+    callbackURL?: string,
+    errorCallbackURL?: string,
+  ) => {
+    sentAway.push([callbackURL, errorCallbackURL]);
   },
 }));
 const { routeTree } = await import("@/routeTree.gen");
@@ -63,6 +77,8 @@ beforeAll(() => {
 });
 beforeEach(() => {
   signedUp = [];
+  sentAway = [];
+  sessionStorage.clear();
 });
 afterEach(async () => {
   cleanup();
@@ -179,6 +195,64 @@ describe("登录页", () => {
     });
   });
 
+  test("在登录那一半填过别的邮箱，注册用的还是邀请的那个", async () => {
+    const view = open(INVITED, signedOut());
+    await view.user.click(await view.findByRole("button", { name: "登录" }));
+    const email = view.getByLabelText("邮箱") as HTMLInputElement;
+    expect(email.readOnly).toBe(false);
+    await view.user.clear(email);
+    await view.user.type(email, "other@team.test");
+    await view.user.click(view.getByRole("button", { name: "注册" }));
+    expect((view.getByLabelText("邮箱") as HTMLInputElement).value).toBe(
+      "new@team.test",
+    );
+    await view.user.type(view.getByLabelText("你的名字"), "小王");
+    await view.user.type(view.getByLabelText("密码"), "long-enough");
+    await view.user.click(view.getByRole("button", { name: "创建我的账户" }));
+    await waitFor(() => expect(signedUp).toHaveLength(1));
+    expect(signedUp[0]?.email).toBe("new@team.test");
+  });
+
+  test("带着邀请去第三方登录被拒，回来邀请还在，写明该用哪个邮箱", async () => {
+    const github = { authProviders: ["github"] };
+    const view = open(
+      "/sign?redirect=%2Ftasks%2F1&invited=new%40team.test#invitation=the-code",
+      signedOut(github),
+    );
+    await view.user.click(await view.findByRole("button", { name: /GitHub/ }));
+    await waitFor(() => expect(sentAway).toHaveLength(1));
+    const refusedTo = new URL(sentAway[0]?.[1] ?? "");
+    // 邀请码不进地址，只留在这个标签页里。
+    expect(refusedTo.href).not.toContain("the-code");
+    expect(refusedTo.searchParams.get("redirect")).toBe("/tasks/1");
+    cleanup();
+    queryClient.clear();
+
+    const back = open(
+      `${refusedTo.pathname}${refusedTo.search}&error=signup_closed`,
+      signedOut(github),
+    );
+    await back.findByText(/请改用 new@team.test 登录/);
+    await back.user.type(back.getByLabelText("你的名字"), "小王");
+    await back.user.type(back.getByLabelText("密码"), "long-enough");
+    await back.user.click(back.getByRole("button", { name: "创建我的账户" }));
+    await waitFor(() => expect(signedUp).toHaveLength(1));
+    expect(signedUp[0]).toMatchObject({
+      email: "new@team.test",
+      invitation: "the-code",
+    });
+  });
+
+  test("没带邀请去第三方登录，不会捡起以前留下的邀请", async () => {
+    keepInvitation({ email: "old@team.test", code: "old-code" });
+    const view = open("/sign", signedOut({ authProviders: ["github"] }));
+    await view.user.click(await view.findByRole("button", { name: /GitHub/ }));
+    await waitFor(() => expect(sentAway).toHaveLength(1));
+    expect(keptInvitation()).toBeNull();
+    sessionStorage.setItem("xiongbao.invitation", "不是 JSON");
+    expect(keptInvitation()).toBeNull();
+  });
+
   test("只有邮箱没有邀请码的链接，不算邀请", () => {
     expect(invitationFrom("new@team.test", "")).toBeNull();
     expect(invitationFrom(undefined, "invitation=the-code")).toBeNull();
@@ -251,7 +325,7 @@ describe("协议和隐私政策", () => {
         Response.json({
           version: "测试版本 1",
           effectiveDate: "2026-12-01",
-          text: "# 隐私政策\n\n## 第一节\n\n测试正文。",
+          text: "# 隐私政策\n\n## 第一节\n\n测试正文。\n\n一句话写成\n两行，另见[用户协议](terms.md)和[联系我们](mailto:a@team.test)。",
         }),
     });
     await view.findByText("测试正文。");
@@ -259,6 +333,15 @@ describe("协议和隐私政策", () => {
     expect(view.getAllByText("隐私政策")).toHaveLength(1);
     expect(view.getByText("第一节")).toBeTruthy();
     expect(view.getByText(/测试用运营主体 · 版本 测试版本 1/)).toBeTruthy();
+    // 折行是同一段；两份文本互相引用的链接指到网页上的那一页。
+    expect(view.container.querySelector("br")).toBeNull();
+    expect(view.container.textContent).not.toContain("blocked");
+    expect(
+      view.getByRole("link", { name: "用户协议" }).getAttribute("href"),
+    ).toBe("/legal/terms");
+    expect(
+      view.getByRole("button", { name: "登录" }).getAttribute("href"),
+    ).toBe("/sign");
   });
 
   test("没有公布时直说，不去读正文", async () => {
@@ -326,6 +409,7 @@ describe("注销账号", () => {
     );
     const dialog = within(await within(document.body).findByRole("dialog"));
     await dialog.findByText(/注销不会自动删除你的对话、文件和任务记录/);
+    dialog.getByText(/外部账号会断开。你会退出所有群组/);
     const confirm = dialog.getByRole("button", {
       name: "注销账号",
     }) as HTMLButtonElement;
@@ -381,6 +465,16 @@ describe("注销账号", () => {
       within(container).queryByRole("button", { name: /注销账号/ }),
     ).toBeNull();
     expect(container.textContent).toContain("还没有公布");
+    expect(container.textContent).not.toContain("运营主体");
+  });
+
+  test("公布以后，关于里写明运营主体和怎样联系", async () => {
+    const { container } = await renderAt("/settings", "team-member", {
+      reads: settings,
+    });
+    expect(container.textContent).toContain(
+      "测试用运营主体 · 测试用地址 · 测试用电话",
+    );
   });
 });
 
@@ -434,6 +528,28 @@ describe("邀请新成员", () => {
       page.getByRole("button", { name: "撤回给 new@team.test 的邀请" }),
     );
     await waitFor(() => expect(page.queryByLabelText("邀请链接")).toBeNull());
+  });
+
+  test("要求单点登录时不给生成链接的表单，写明去哪里添加人", async () => {
+    const { container } = await renderAt(
+      "/settings/team/people",
+      "team-admin",
+      {
+        reads: {
+          "/api/admin/people/invitations": {
+            available: true,
+            signUp: "invite",
+            ssoRequired: true,
+            invitations: [invitation],
+          },
+        },
+      },
+    );
+    const page = within(container);
+    await page.findByText(/请在身份系统里添加对方/);
+    expect(page.queryByLabelText("新成员的邮箱")).toBeNull();
+    // 还没用掉的邀请照样能撤回。
+    page.getByRole("button", { name: "撤回给 new@team.test 的邀请" });
   });
 
   test("服务器拒绝时照说原因", async () => {

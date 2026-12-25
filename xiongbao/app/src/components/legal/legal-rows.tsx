@@ -1,4 +1,5 @@
 import {
+  IconBuilding,
   IconCertificate,
   IconChevronRight,
   IconFileText,
@@ -82,6 +83,29 @@ export function LegalRows() {
           </Item>
         </Fragment>
       ))}
+      {legal.published ? (
+        <>
+          <Separator />
+          <Item size="sm">
+            <ItemMedia variant="icon">
+              <IconBuilding />
+            </ItemMedia>
+            <ItemContent>
+              <ItemTitle>运营主体</ItemTitle>
+              <ItemDescription className="line-clamp-none">
+                {[
+                  legal.operator.name,
+                  legal.operator.address,
+                  legal.operator.contactEmail,
+                  legal.operator.contactPhone,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </ItemDescription>
+            </ItemContent>
+          </Item>
+        </>
+      ) : null}
       {filings.map(({ number, title, href }) => (
         <Fragment key={href}>
           <Separator />

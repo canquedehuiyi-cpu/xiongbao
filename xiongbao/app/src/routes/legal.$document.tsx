@@ -1,13 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, redirect } from "@tanstack/react-router";
-import { GalleryMarkdown } from "@/components/gallery/markdown";
+import { Streamdown } from "streamdown";
 import { PageShell } from "@/components/layout/page-shell";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import {
   LEGAL_TITLES,
   type LegalDocument,
   legalSummaryQueryOptions,
   legalTextQueryOptions,
 } from "@/lib/legal/queries";
+import { markdownComponents, markdownPlugins } from "@/lib/markdown";
 
 /** 隐私政策和用户协议：不用登录就能看，注册前要先读得到。正文由部署方提供，见 docs/legal-materials.md。 */
 export const Route = createFileRoute("/legal/$document")({
@@ -18,9 +20,14 @@ export const Route = createFileRoute("/legal/$document")({
   component: LegalDocumentPage,
 });
 
-/** 正文通常以自己的标题开头，页面已经写了标题，同一句不重复。 */
-const withoutTitle = (text: string, title: string) =>
-  text.replace(new RegExp(`^\\s*#\\s+${title}\\s*(?:\\n|$)`), "");
+/**
+ * 正文通常以自己的标题开头，页面已经写了标题，同一句不重复。两份文本按文件名互相引用（`privacy.md`、`terms.md`），
+ * 在网页上指到对应的页面。
+ */
+const forPage = (text: string, title: string) =>
+  text
+    .replace(new RegExp(`^\\s*#\\s+${title}\\s*(?:\\n|$)`), "")
+    .replace(/\]\((?:\.\/)?(privacy|terms)\.md(?=[)#])/g, "](/legal/$1");
 
 function LegalDocumentPage() {
   const document = Route.useParams().document as LegalDocument;
@@ -30,11 +37,17 @@ function LegalDocumentPage() {
     ...legalTextQueryOptions(document),
     enabled: published !== null,
   });
+  const { data: user } = useQuery(currentUserQueryOptions());
   const failure = summary.error ?? text.error;
 
   return (
     <main className="min-h-dvh bg-background">
       <PageShell
+        backButton={
+          user
+            ? { label: "设置", linkProps: { to: "/settings" } }
+            : { label: "登录", linkProps: { to: "/sign" } }
+        }
         description={
           published
             ? `${published.operator.name} · 版本 ${published.version} · ${published.effectiveDate} 起生效`
@@ -52,9 +65,14 @@ function LegalDocumentPage() {
           </p>
         ) : text.data ? (
           <div>
-            <GalleryMarkdown className="text-sm leading-relaxed">
-              {withoutTitle(text.data.text, LEGAL_TITLES[document])}
-            </GalleryMarkdown>
+            <Streamdown
+              className="break-words text-sm leading-relaxed"
+              components={markdownComponents}
+              mode="static"
+              plugins={markdownPlugins}
+            >
+              {forPage(text.data.text, LEGAL_TITLES[document])}
+            </Streamdown>
           </div>
         ) : null}
       </PageShell>

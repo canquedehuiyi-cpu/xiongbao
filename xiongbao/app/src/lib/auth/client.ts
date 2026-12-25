@@ -42,14 +42,11 @@ export async function signInWith(
   // somewhere particular to resume has always got. Same origin as the app, so Better Auth's
   // trusted-origin check treats it as it treated the bare origin.
   callbackURL: string = window.location.origin,
+  // A refusal comes back to the sign-in screen, which says it in words (`sign-in-refusal.ts`).
+  // Without this it lands on Better Auth's own error page.
+  errorCallbackURL: string = new URL("/sign", callbackURL).toString(),
 ) {
-  const result = await start({
-    provider,
-    callbackURL,
-    // A refusal comes back to the sign-in screen, which says it in words (`sign-in-refusal.ts`).
-    // Without this it lands on Better Auth's own error page.
-    errorCallbackURL: new URL("/sign", callbackURL).toString(),
-  });
+  const result = await start({ provider, callbackURL, errorCallbackURL });
 
   if (result.error) {
     // Naming the provider matters more with three buttons than it did with one: "Could not start

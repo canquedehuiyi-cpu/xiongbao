@@ -49,6 +49,8 @@ export type InvitationList =
       available: true;
       /** `open` when anybody may register here without an invitation. */
       signUp: "invite" | "open";
+      /** Whether everybody must arrive through the company's identity system, where a link admits nobody. */
+      ssoRequired?: boolean;
       invitations: Invitation[];
     };
 

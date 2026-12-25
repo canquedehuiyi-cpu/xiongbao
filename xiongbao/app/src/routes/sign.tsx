@@ -30,7 +30,11 @@ import {
   signInWithEmailDomain,
   signUpWithEmail,
 } from "@/lib/auth/client";
-import { invitationFrom } from "@/lib/auth/invitation";
+import {
+  invitationFrom,
+  keepInvitation,
+  keptInvitation,
+} from "@/lib/auth/invitation";
 import { resumeUrlFor, verifierPathFor } from "@/lib/auth/resume";
 import { safeReturnPath } from "@/lib/auth/return-to";
 import { signInRefusal } from "@/lib/auth/sign-in-refusal";
@@ -137,20 +141,32 @@ function SignScreen() {
     invited,
     error: refusedWith,
   } = Route.useSearch();
-  const invitation = invitationFrom(
-    invited,
-    useLocation({ select: (location) => location.hash }),
-  );
+  /** The one this tab left for a provider with, when the provider's sign-in came back refused. */
+  const [kept] = useState(() => (refusedWith ? keptInvitation() : null));
+  const invitation =
+    invitationFrom(
+      invited,
+      useLocation({ select: (location) => location.hash }),
+    ) ?? kept;
   /** 登录后回到哪里：带着的站内地址，没有就首页（交给身份提供方回跳时是完整网址）。 */
   const back = safeReturnPath(returnTo);
   const callbackFor = (origin: string) =>
     verifierPathFor(flowId) || !back
       ? resumeUrlFor(origin, flowId)
       : `${origin}${back}`;
+  /** Where a refusal comes back to: this screen, still knowing where the person was going. */
+  const refusedTo = (origin: string) => {
+    const screen = new URL("/sign", origin);
+    if (flowId) screen.searchParams.set("flow_id", flowId);
+    if (back) screen.searchParams.set("redirect", back);
+    return screen.toString();
+  };
   // Which provider is being opened, rather than whether one is: with three buttons, a single
   // boolean would put "Opening…" on all of them.
   const [opening, setOpening] = useState<AuthProviderId | "sso" | null>(null);
-  const [error, setError] = useState<string | null>(signInRefusal(refusedWith));
+  const [error, setError] = useState<string | null>(
+    signInRefusal(refusedWith, invitation?.email),
+  );
   const { data: options } = useQuery(authProvidersQueryOptions());
   const { data: legal } = useQuery(legalSummaryQueryOptions());
   /** The texts a new account agrees to, where this deployment has published them. */
@@ -175,6 +191,9 @@ function SignScreen() {
   const [accountName, setAccountName] = useState("");
   const [passwordEmail, setPasswordEmail] = useState(invitation?.email ?? "");
   const [password, setPassword] = useState("");
+  /** An invitation is for one address: whatever was typed under 登录 is not what it registers. */
+  const invitedEmail = mode === "sign-up" ? invitation?.email : undefined;
+  const address = invitedEmail ?? passwordEmail;
   const [submitting, setSubmitting] = useState(false);
 
   /**
@@ -207,12 +226,14 @@ function SignScreen() {
   async function handleSignIn(provider: AuthProviderId) {
     setError(null);
     setOpening(provider);
+    keepInvitation(invitation);
 
     try {
       await signInWith(
         provider,
         undefined,
         callbackFor(window.location.origin),
+        refusedTo(window.location.origin),
       );
     } catch (caughtError) {
       setError(
@@ -246,14 +267,15 @@ function SignScreen() {
       if (mode === "sign-up") {
         await signUpWithEmail({
           name: accountName.trim(),
-          email: passwordEmail.trim(),
+          email: address.trim(),
           password,
           ...(invitation ? { invitation: invitation.code } : {}),
           ...(legalVersion ? { legalVersion } : {}),
         });
       } else {
-        await signInWithEmail(passwordEmail.trim(), password);
+        await signInWithEmail(address.trim(), password);
       }
+      keepInvitation(null);
       queryClient.removeQueries({ queryKey: authKeys.all });
       await (back ? navigate({ href: back }) : navigate({ to: "/" }));
     } catch (caughtError) {
@@ -271,7 +293,7 @@ function SignScreen() {
   /** The card is submit-worthy once the fields its own mode asks for are filled in. */
   const passwordReady =
     password.length >= MIN_PASSWORD_LENGTH &&
-    passwordEmail.trim().length > 0 &&
+    address.trim().length > 0 &&
     (mode === "sign-in" ||
       (accountName.trim().length > 0 &&
         (legalVersion === undefined || agreed)));
@@ -338,10 +360,10 @@ function SignScreen() {
         onFocus={() => setMascotMood("typing")}
         placeholder="you@example.com"
         // The invitation is for this address and no other, so there is nothing to change it to.
-        readOnly={mode === "sign-up" && invitation !== null}
+        readOnly={invitedEmail !== undefined}
         required
         type="email"
-        value={passwordEmail}
+        value={address}
       />
       <Input
         // `new-password` rather than `current-password` on the registration half, which is what tells

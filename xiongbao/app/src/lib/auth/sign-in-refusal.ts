@@ -13,8 +13,14 @@ const REFUSALS: Record<string, string> = {
   access_denied: "你取消了授权，没有登录。",
 };
 
-export function signInRefusal(code: string | undefined): string | null {
+/** `invited` is the address an invitation in hand is for: its holder needs that address, not another link. */
+export function signInRefusal(
+  code: string | undefined,
+  invited?: string,
+): string | null {
   if (!code) return null;
+  if (code === "signup_closed" && invited)
+    return `这次登录用的邮箱和邀请的不一样，或者还没有验证。请改用 ${invited} 登录，也可以在这里用它注册。`;
   return Object.hasOwn(REFUSALS, code)
     ? (REFUSALS[code] ?? null)
     : "没能登录。请再试一次，还是不行就联系管理员。";
