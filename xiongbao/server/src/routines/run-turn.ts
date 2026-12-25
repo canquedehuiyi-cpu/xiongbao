@@ -46,6 +46,7 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
+import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -74,6 +75,9 @@ export const serverTurnAnswered: TurnAnswered = async ({
     runId: runRef ?? runId,
     ...(observedModel ? { observedModel } : {}),
   });
+  // Stopped by the cut of its person's 熊宝 account, it ends like one that answered, with whatever it
+  // had said so far. Every caller hears it did not finish, rather than sending half an answer on.
+  if (await endedAtCut(ownerUserId, runId)) throw new AccountCutError();
   return { attachments: producedAttachments(added) };
 };
 

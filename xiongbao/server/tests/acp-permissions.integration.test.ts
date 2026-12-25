@@ -206,6 +206,7 @@ async function harness(
     log: () => undefined,
   });
   const pending: Promise<void>[] = [];
+  let lookAgain = () => {};
   const bridge = createAcpPermissionBridge({
     relay,
     turns,
@@ -217,7 +218,10 @@ async function harness(
     employee: createAcpEmployeeLoader(database, {
       list: async () => [{ deviceId: "laptop", name: "何总的 MacBook Pro" }],
     }),
-    every: () => () => undefined,
+    every: (_ms, tick) => {
+      lookAgain = tick;
+      return () => undefined;
+    },
     log: () => undefined,
   });
   cleanups.push(() => bridge.dispose());
@@ -341,6 +345,11 @@ async function harness(
     /** The computer goes offline, or comes back. */
     away: (value: boolean) => {
       gone = value;
+    },
+    /** What the bridge does every few seconds, and time for it to be done. */
+    poll: async () => {
+      lookAgain();
+      await Bun.sleep(100);
     },
     card,
     settled,
@@ -578,42 +587,58 @@ describe("an external employee's permission requests", () => {
     expect(await now()).toMatchObject({ status: "pending", decision: null });
   });
 
-  test("held here for a computer that was away, sent by another server and lost, then cut: asked again", async () => {
-    const hirer = await person("hirer");
-    const { request, approvals, answers, turnId, away } = await harness(hirer);
-    await request("req-1", "git push origin main");
-    const [row] = await approvals();
-    if (!row) throw new Error("expected an approval");
-    await runAsTenant(hirer.id, () =>
-      database.insert(acpTurns).values({
-        turnId,
-        agentId: row.action.botId,
-        threadId: row.action.threadId,
-        deviceId: "laptop",
-        status: "running",
-        prompt: { content: [], signedInWith: "own" },
-      }),
-    );
-    away(true);
-    await decide(hirer.id, row.id, "allow_once");
-    await runAsTenant(hirer.id, async () => {
-      // As the other server marks what it sent.
-      await database
-        .update(approvalRequests)
-        .set({ consumedAt: new Date() })
-        .where(eq(approvalRequests.id, row.id));
-      await database.transaction((tx) =>
-        takeBackUndone(tx, hirer.id, projector),
+  test.each([
+    ["answered here while its computer was away", true],
+    ["still waiting here", false],
+  ])(
+    "%s, sent by another server, then cut: asked again only once the computer reports it lost",
+    async (_, here) => {
+      const hirer = await person("hirer");
+      const { request, approvals, answers, turnId, away, poll } =
+        await harness(hirer);
+      await request("req-1", "git push origin main");
+      const [row] = await approvals();
+      if (!row) throw new Error("expected an approval");
+      await runAsTenant(hirer.id, () =>
+        database.insert(acpTurns).values({
+          turnId,
+          agentId: row.action.botId,
+          threadId: row.action.threadId,
+          deviceId: "laptop",
+          status: "running",
+          prompt: { content: [], signedInWith: "own" },
+        }),
       );
-    });
-    away(false);
-    await request("req-1", "git push origin main");
-    expect(answers()).toHaveLength(0);
-    expect((await approvals())[0]).toMatchObject({
-      status: "pending",
-      decision: null,
-    });
-  });
+      away(true);
+      if (here) await decide(hirer.id, row.id, "allow_once");
+      await runAsTenant(hirer.id, async () => {
+        // As the other server decides and marks what it sent.
+        await database
+          .update(approvalRequests)
+          .set({
+            status: "approved",
+            decision: "allow_once",
+            decidedAt: new Date(),
+            consumedAt: new Date(),
+          })
+          .where(eq(approvalRequests.id, row.id));
+        await database.transaction((tx) =>
+          takeBackUndone(tx, hirer.id, projector),
+        );
+      });
+      away(false);
+      // It may well have arrived: only the computer can say, so nothing is sent or taken back yet.
+      await poll();
+      expect(answers()).toHaveLength(0);
+      expect((await approvals())[0]).toMatchObject({ status: "approved" });
+      await request("req-1", "git push origin main");
+      expect(answers()).toHaveLength(0);
+      expect((await approvals())[0]).toMatchObject({
+        status: "pending",
+        decision: null,
+      });
+    },
+  );
 
   test("a group member who is not the hirer cannot decide (not theirs: 404)", async () => {
     const hirer = await person("hirer");

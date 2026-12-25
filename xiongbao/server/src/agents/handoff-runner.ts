@@ -233,6 +233,41 @@ export function createHandoffRunner(options: {
     });
   };
 
+  /**
+   * A hop its person's 熊宝 account was cut on, waiting or being answered: said where it was asked, and
+   * over. While that conversation is mid-run it waits to be said. False: it was not cut.
+   */
+  const givenUpAtCut = async (
+    report: HandoffRunReport,
+    work: HandoffWork,
+    item: { key: string; attempts: number },
+    tenant: string,
+    startedAt?: number,
+  ): Promise<boolean> => {
+    if (!(await stoppedInQueue(tenant))) return false;
+    const said = await sayStopped?.({
+      tenantId: tenant,
+      threadId: work.threadId,
+      // A notice is the asking Bot's to say already; a hop is said by the Bot that asked.
+      agentId: work.answerIn ? work.toBotId : work.fromBotId,
+      id: `handoff-cut-${item.key}`,
+    }).catch((error: unknown) =>
+      console.warn("Could not say that a hop was stopped.", error),
+    );
+    if (said === false) {
+      await queue.release({
+        kind: HANDOFF_KIND,
+        key: item.key,
+        owner,
+        delayMs: busyRetryFirstMs,
+        reason: QUEUED_CUT_REASON,
+        uncounted: true,
+      });
+      report.skipped.push({ key: item.key, reason: QUEUED_CUT_REASON });
+    } else await notDelivered(report, work, item, QUEUED_CUT_REASON, startedAt);
+    return true;
+  };
+
   const settled = async (work: HandoffWork) => {
     try {
       await onSettled?.(work);
@@ -486,33 +521,8 @@ export function createHandoffRunner(options: {
               return;
             }
             // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.
-            if (await stoppedInQueue(tenant)) {
+            if (await givenUpAtCut(report, work, item, tenant)) {
               ours.delete(item.key);
-              const said = await sayStopped?.({
-                tenantId: tenant,
-                threadId: work.threadId,
-                // A notice is the asking Bot's to say already; a hop is said by the Bot that asked.
-                agentId: work.answerIn ? work.toBotId : work.fromBotId,
-                id: `handoff-cut-${item.key}`,
-              }).catch((error: unknown) =>
-                console.warn("Could not say that a hop was stopped.", error),
-              );
-              if (said === false) {
-                await queue.release({
-                  kind: HANDOFF_KIND,
-                  key: item.key,
-                  owner,
-                  delayMs: busyRetryFirstMs,
-                  reason: QUEUED_CUT_REASON,
-                  uncounted: true,
-                });
-                report.skipped.push({
-                  key: item.key,
-                  reason: QUEUED_CUT_REASON,
-                });
-                return;
-              }
-              await notDelivered(report, work, item, QUEUED_CUT_REASON);
               return;
             }
 
@@ -657,6 +667,11 @@ export function createHandoffRunner(options: {
                 },
               });
             } catch (error) {
+              // Being answered as it was cut: not tried again, and said where it was asked.
+              if (await givenUpAtCut(report, work, item, tenant, startedAt)) {
+                ours.delete(item.key);
+                return;
+              }
               const reason =
                 error instanceof Error
                   ? error.message

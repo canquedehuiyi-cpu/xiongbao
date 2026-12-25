@@ -20,6 +20,7 @@ import {
   sameToken,
 } from "./agents/callback-token";
 import { computerAccessCheck } from "./agents/computer-access";
+import { HANDOFF_KIND } from "./agents/handoff";
 import { deploymentCanIsolate } from "./agents/isolation";
 import {
   type BotLifecycleServices,
@@ -216,6 +217,7 @@ import type { TaskStore } from "./tasks/store";
 import { createTeamBotRoutes } from "./team-bots/routes";
 import type { TeamBots } from "./team-bots/team-bots";
 import { capabilityFor, currentTenant, runAsTenant } from "./tenant/context";
+import { withQueuedSignIn } from "./tenant/sign-in-frame";
 import type { PackageStatusReader } from "./tenant-package";
 import {
   INSTRUCTIONS_LIMIT,
@@ -2701,14 +2703,24 @@ export function createApp(
         return context.json({ error: "Not authorised." }, 403);
       return runAsTenant(frame, async () => {
         try {
-          const deploymentResult = await deploymentToolCaller?.({
-            name: parsedCall.value.ref,
-            args: parsedCall.value.args,
-            botId: verdict.botId,
-            actorId: verdict.actorId,
-            initiator: verdict.initiator,
-            run: verdict.run,
-          });
+          const call = () =>
+            deploymentToolCaller?.({
+              name: parsedCall.value.ref,
+              args: parsedCall.value.args,
+              botId: verdict.botId,
+              actorId: verdict.actorId,
+              initiator: verdict.initiator,
+              run: verdict.run,
+            });
+          // A Bot answering a hop: what it hands on is that hop's doing, as in its in-process turn.
+          const { handoff } = verdict.run;
+          const deploymentResult = await (handoff
+            ? withQueuedSignIn(
+                { kind: HANDOFF_KIND, key: handoff.key },
+                verdict.actorId,
+                call,
+              )
+            : call());
           if (deploymentResult) return context.json(deploymentResult);
 
           if (!pluginStore) {

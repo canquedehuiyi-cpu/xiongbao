@@ -6669,7 +6669,11 @@ await startupLifecycle.run(async (startup) => {
    * refusals and the audit trail are the ones that already have suites. See channels/dispatch.ts.
    */
   const channelDispatch = createChannelDispatch({
-    queue: createWorkQueue(database),
+    queue: markedAtCut(
+      database,
+      createWorkQueue(database),
+      ({ ownerUserId }) => ownerUserId,
+    ),
     owner: workOwner("channel-dispatch"),
     board: taskProjector,
     channel: (actor, channelId) => channelStore.get(actor, channelId),

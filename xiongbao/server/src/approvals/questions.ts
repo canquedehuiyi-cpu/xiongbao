@@ -33,6 +33,11 @@ const questionSchema = z.object({
    * an approval works on the first turn's card (审计 F04). Server-written by `parkRun`, never asked for.
    */
   cardRef: z.string().min(1).optional(),
+  /**
+   * The id its answer is stored under in the conversation, when that is not the first one's: set when
+   * an answer was given back (`reopen.ts`). Server-written, never asked for.
+   */
+  answerId: z.string().min(1).optional(),
   sourceBotId: z.string().min(1).optional(),
   channelId: z.string().min(1).optional(),
   /**
@@ -64,6 +69,14 @@ export type PersonQuestion = z.infer<typeof questionSchema>;
 /** The key of the board card a question waits on. */
 export const questionCardRef = (question: PersonQuestion) =>
   question.cardRef ?? question.runId;
+/**
+ * The id a question's answer is stored under in the conversation. A conversation keeps the first
+ * message it holds under an id, so an answer given again after the first was given back needs its own.
+ */
+export const questionAnswerId = (
+  key: string,
+  question?: Pick<PersonQuestion, "answerId">,
+) => question?.answerId ?? `person-response:${key}`;
 export const questionConversationBot = (question: PersonQuestion) =>
   question.sourceBotId ?? question.botId;
 /**
@@ -117,6 +130,7 @@ export function listedQuestion(row: {
         why: value.data.why,
         parts: value.data.parts,
         createdAt: row.createdAt,
+        ...(value.data.answerId ? { answerId: value.data.answerId } : {}),
         ...(wasReopened(row.payload) ? { reopened: true as const } : {}),
       }
     : null;
@@ -292,7 +306,7 @@ export function createApprovalQuestions(
           await submitGroupTurn(tx, {
             ownerUserId: owner,
             channelId: group.channelId,
-            messageId: `person-response:${id}`,
+            messageId: questionAnswerId(id, parsed.data),
             agentIds: [group.botId],
             text: answer,
             inResponseTo: parsed.data.question,

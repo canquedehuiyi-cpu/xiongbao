@@ -16,6 +16,7 @@ import { resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
   personQuestionSchema,
+  questionAnswerId,
   questionCardRef,
   questionConversationBot,
 } from "./questions";
@@ -131,11 +132,12 @@ export function createPersonResponseTick(deps: {
             if (putBack) return;
             if (await givenBack(tenantId)) return;
             await authoriseQuestion(payload.question);
+            const answerId = questionAnswerId(item.key, payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,
               question: payload.question,
               response: payload.response,
-              messageId: `person-response:${item.key}`,
+              messageId: answerId,
               runTurn: (turn) =>
                 approvalContinuationRunner({ ...turn, tenantId }),
               responsibilities: responsibilityStore,
@@ -175,7 +177,7 @@ export function createPersonResponseTick(deps: {
                   agentId: questionConversationBot(payload.question),
                   at: new Date(),
                 },
-                { id: `person-response:${item.key}` },
+                { id: answerId },
               );
             if (source && outcome.replyText)
               await deps.notify(
@@ -186,7 +188,7 @@ export function createPersonResponseTick(deps: {
                   threadId: payload.question.threadId,
                 },
                 {
-                  id: `person-response:${item.key}`,
+                  id: answerId,
                   text: outcome.replyText,
                   kind: "reply",
                 },

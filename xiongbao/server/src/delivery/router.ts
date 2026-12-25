@@ -17,7 +17,7 @@ import {
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
-import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { endedAtCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   isPersonImTransport,
   PERSON_IM_TRANSPORTS,
@@ -981,7 +981,9 @@ export function createDeliveryRouter(deps: {
       const message =
         error instanceof DeliveryRefusedError
           ? error.message
-          : "The agent turn failed. Inspect the conversation before retrying.";
+          : (await endedAtCut(binding.ownerUserId, row.id))
+            ? QUEUED_CUT_REASON
+            : "The agent turn failed. Inspect the conversation before retrying.";
       await settle("failed", message);
       await deps.audit?.({
         ...scope,

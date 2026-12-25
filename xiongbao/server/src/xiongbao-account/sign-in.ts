@@ -35,6 +35,7 @@ import {
   type SignedInWith,
   type SignInFrame,
   signInFrame,
+  stoppedInQueue,
   withSignInFrame,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
@@ -202,30 +203,104 @@ const markCut = (
     );
 
 /**
+ * 熊宝账号断开就该停的那些轮次：run id 对着是谁的。没有哪一帧说得出来历的（聊天软件里来的一轮、别处运行的员工
+ * 回来叫工具），靠它认。结束以后还留一天，回来得晚的也认得出。
+ */
+const endingRuns = new Map<string, { userId: string; until: number }>();
+const ENDING_RUN_KEPT_MS = 24 * 60 * 60_000;
+
+/** `PostgresAgentRunner` 接下一轮时，这一轮断开就该停的，记下来。 */
+export function noteRunEndsWithAccount(runId: string, userId: string): void {
+  const now = Date.now();
+  // 先记的先到期。
+  for (const [id, { until }] of endingRuns) {
+    if (until > now) break;
+    endingRuns.delete(id);
+  }
+  endingRuns.set(runId, { userId, until: now + ENDING_RUN_KEPT_MS });
+}
+
+/**
+ * 一轮结束时问：它是不是断开时停下的。停下的一轮也照常收尾，交出来的可能只有半句，不能当作答完了。查不到的照旧
+ * 算答完。
+ */
+export async function endedAtCut(
+  userId: string,
+  runId: string,
+): Promise<boolean> {
+  try {
+    if (await stoppedInQueue(userId)) return true;
+    const { database } = state;
+    return (
+      database !== undefined &&
+      endingRuns.get(runId)?.userId === userId &&
+      (await accountCut(database, userId)) === true
+    );
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "account-cut-unread",
+        error: error instanceof Error ? error.name : "UnknownError",
+      }),
+    );
+    return false;
+  }
+}
+
+/**
+ * 和断开撞在同一刻排进去的一项，断开没看见它，在这里记上同一笔。排它的那笔事务里、排好以后调；`via` 要在开事务
+ * 之前问。
+ */
+export async function markIfCut(
+  transaction: Pick<Database, "select" | "update">,
+  userId: string,
+  via: SignedInWith,
+  { kind, key }: QueuedItem,
+): Promise<void> {
+  if (await refusedAtCut(transaction, userId, via))
+    await markCut(
+      transaction,
+      userId,
+      and(eq(workItems.kind, kind), eq(workItems.key, key)),
+    );
+}
+
+/**
  * 断开提交以后、在跑的那一轮真正停下之前，它还可能把活再转交出去。用这个队列排进去的，发起它的那一轮要是断开时该停的，
  * 就和断开前排着的一样记一笔。先排进去再问，问的时候等得到正在提交的断开，所以两边总有一边记得上。
+ *
+ * `fromPage`：只有网页上会排的，答它是谁的。那一刻登录查不到了，就是被断开删掉的。
  */
 export const markedAtCut = (
   database: Database,
   queue: WorkQueue,
+  fromPage?: (payload: Record<string, unknown>) => unknown,
 ): WorkQueue => ({
   ...queue,
   async offer(item) {
     const offered = await queue.offer(item);
     if (offered !== "queued") return offered;
     const frame = await signInFrame();
-    const { userId, stopped } = frame;
-    const via = ownAlsoEnds() ? "unknown" : frame.via;
-    if (!userId || (via === "own" && !stopped)) return offered;
+    const { stopped } = frame;
+    const payload = item.payload ?? {};
+    const asker =
+      typeof payload.runId === "string"
+        ? endingRuns.get(payload.runId)?.userId
+        : undefined;
+    const userId = frame.userId || asker || fromPage?.(payload);
+    if (typeof userId !== "string" || !userId) return offered;
+    const via = asker || ownAlsoEnds() ? "unknown" : frame.via;
+    if (via === "own" && !stopped) return offered;
     await runAsTenant(userId, () =>
-      database.transaction(async (transaction) => {
-        if (stopped || (await refusedAtCut(transaction, userId, via)))
-          await markCut(
-            transaction,
-            userId,
-            and(eq(workItems.kind, item.kind), eq(workItems.key, item.key)),
-          );
-      }),
+      database.transaction((transaction) =>
+        stopped
+          ? markCut(
+              transaction,
+              userId,
+              and(eq(workItems.kind, item.kind), eq(workItems.key, item.key)),
+            )
+          : markIfCut(transaction, userId, via, item),
+      ),
     );
     return offered;
   },
@@ -278,6 +353,14 @@ export const WORK_CUT_REASON =
 /** 断开时正在做、或者还排着队的一件活，写在它自己的对话里。 */
 export const QUEUED_CUT_REASON =
   "熊宝账号停用或注销了，这件活停在这里，没有做完，也不会自己接着做。需要的话请重新交代一次。";
+
+/** 一轮是断开时停下的，没有答完。 */
+export class AccountCutError extends Error {
+  override readonly name = "AccountCutError";
+  constructor() {
+    super(QUEUED_CUT_REASON);
+  }
+}
 
 /** 断开时退回来的批准和提问，不是本人用原来的登录来答的。 */
 export const DECISION_REVIEW_NEEDED =

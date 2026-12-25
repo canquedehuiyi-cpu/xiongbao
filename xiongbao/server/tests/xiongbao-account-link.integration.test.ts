@@ -2087,7 +2087,10 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
     const [said, finishedCards]: string[][] = [[], []];
     const queue = createWorkQueue(database);
     let claimed = false;
-    await createPersonResponseTick({
+    let cuts = ending !== "没断开";
+    /** 每一轮交给员工的那条回答：消息 id 和文字。 */
+    const heard: [string, string][] = [];
+    const tick = createPersonResponseTick({
       approvalQueue: {
         ...queue,
         // 只领这一条，不碰别的测试排着的。
@@ -2104,12 +2107,14 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
       },
       personResponseOwner: "test",
       authoriseQuestion: async () => {},
-      approvalContinuationRunner: async () => {
-        if (ending !== "没断开") {
+      approvalContinuationRunner: async ({ userMessage }) => {
+        heard.push([userMessage?.id ?? "", String(userMessage?.content)]);
+        if (cuts) {
+          cuts = false;
           aigc.accounts.set(id, { userName: "小王", disabled: true });
           expect(await service.check(id)).toBe("closed");
+          if (ending === "一句没说") throw new Error("这一轮没有说话");
         }
-        if (ending === "一句没说") throw new Error("这一轮没有说话");
         return { replyText: "我先看看" };
       },
       sourceForCoordinationRun: async () => ({ channelId: "channel" }),
@@ -2123,7 +2128,8 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
       reopen: (item) => reopenStoppedAnswer(database, item, board),
     } as Partial<Parameters<typeof createPersonResponseTick>[0]> as Parameters<
       typeof createPersonResponseTick
-    >[0])();
+    >[0]);
+    await tick();
     const open = (
       await runAsTenant(user.id, () => questions.list(user.id))
     ).map((each) => each.id);
@@ -2137,6 +2143,20 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
       expect(open).toEqual([key]);
       expect(parked).toContain(key);
       expect(row).toBeUndefined();
+      // 再答的另记一条：停下的那一轮可能已经把旧的回答记进对话，同一个 id 只认先记的那条。
+      await present(user.id, "own", () =>
+        questions.respond(user.id, key, "发给行政的小李", { via: "web" }),
+      );
+      claimed = false;
+      await tick();
+      expect(said).toEqual(["我先看看"]);
+      expect(heard.map(([, text]) => text.split("\n\n").at(-1))).toEqual([
+        "发给财务的小李",
+        "发给行政的小李",
+      ]);
+      const [first, again] = heard.map(([messageId]) => messageId);
+      expect(first).toBe(`person-response:${key}`);
+      expect(again).toStartWith(`person-response:${key}:`);
     }
   }
 });

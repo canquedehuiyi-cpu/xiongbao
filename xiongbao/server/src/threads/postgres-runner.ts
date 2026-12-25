@@ -73,6 +73,7 @@ import {
 import { runErrorCode } from "../wire-codes";
 import {
   accountCut,
+  noteRunEndsWithAccount,
   ownAlsoEnds,
   QUEUED_CUT_REASON,
 } from "../xiongbao-account/sign-in";
@@ -989,9 +990,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             (await accountCut(this.database, tenant)))
         )
           throw new ThreadUnavailableError(QUEUED_CUT_REASON);
-        return { followed, receiptAsked, endsWithAccount };
+        if (endsWithAccount) noteRunEndsWithAccount(runId, tenant);
+        const linked = (await cutOnArrival) !== undefined;
+        /** Whether a cut that came since ends this turn too. */
+        const cutSince = async () =>
+          (endsWithAccount && (await accountCut(this.database, tenant))) ||
+          // Queued as the cut came, taken here before it was marked, and marked since.
+          (linked && (await stoppedInQueue(tenant)));
+        return { followed, receiptAsked, cutSince };
       })().then(
-        ({ followed, receiptAsked, endsWithAccount }) => {
+        ({ followed, receiptAsked, cutSince }) => {
           if (closed) {
             enter();
             return;
@@ -1012,7 +1020,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               idleOnly,
               personChat,
               settledStays,
-              endsWithAccount,
+              cutSince,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
@@ -1100,8 +1108,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     personChat = false,
     /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
     settledStays = false,
-    /** Accepted while the person's 熊宝 sign-in was good and not through their own: a cut ends it. */
-    endsWithAccount = false,
+    /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
+    cutSince: () => Promise<boolean | undefined> = async () => false,
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1356,7 +1364,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         try {
           if (
             (await isAccessRevoked(this.database, tenant)) ||
-            (endsWithAccount && (await accountCut(this.database, tenant)))
+            (await cutSince())
           )
             await super.stop({ threadId, runId, ...storeScope(threadId) });
         } catch (error) {

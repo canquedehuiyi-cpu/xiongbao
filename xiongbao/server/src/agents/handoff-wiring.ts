@@ -15,9 +15,11 @@ import {
   channels,
   groupBotThreads,
   intelligenceChannelMappings,
+  threads,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
+import { runAsTenant } from "../tenant/context";
 import { repeatAfterEach } from "../work/loop";
 import {
   createWorkQueue,
@@ -73,6 +75,35 @@ export function answerGoneFrom(database: Database) {
   };
 }
 
+type Line = {
+  tenantId: string;
+  agentId: string;
+  threadId: string;
+  id: string;
+  text: string;
+};
+
+/**
+ * Says where a hop was asked that it was given up, as the Bot that conversation is with: only that one
+ * can speak there, and a hop two Bots deep was handed on by another.
+ */
+export const sayWhereHopWasAsked =
+  (database: Database, say: (line: Line) => Promise<boolean>) =>
+  async (line: Omit<Line, "text">): Promise<boolean> => {
+    const [thread] = await runAsTenant(line.tenantId, () =>
+      database
+        .select({ agentId: threads.agentId })
+        .from(threads)
+        .where(eq(threads.id, line.threadId))
+        .limit(1),
+    );
+    return say({
+      ...line,
+      ...(thread ? { agentId: thread.agentId } : {}),
+      text: QUEUED_CUT_REASON,
+    });
+  };
+
 /**
  * The display names of these Bots, by id, read from this deployment's own rows. A Bot that is gone
  * is left out, and the caller says "another Bot" for it.
@@ -120,13 +151,7 @@ export async function startHandoffDelivery(deps: {
   /** F03：员工有没有模型可调，见 `createHandoffDelivery` 的同名选项。 */
   modelNotConnected?: (agentId: string) => Promise<Error | null>;
   /** Says a line where the hop was asked. False: that conversation is mid-run. */
-  say?: (line: {
-    tenantId: string;
-    agentId: string;
-    threadId: string;
-    id: string;
-    text: string;
-  }) => Promise<boolean>;
+  say?: (line: Line) => Promise<boolean>;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -153,9 +178,7 @@ export async function startHandoffDelivery(deps: {
     // The asking conversation, told what it is waiting on once the queue has moved for a hop.
     onSettled: (work) => channelStore.signalWork(work.threadId),
     answerGone: answerGoneFrom(database),
-    ...(say
-      ? { sayStopped: (line) => say({ ...line, text: QUEUED_CUT_REASON }) }
-      : {}),
+    ...(say ? { sayStopped: sayWhereHopWasAsked(database, say) } : {}),
     delivery: createHandoffDelivery({
       admission: serverTurnAdmission,
       // The hop is board work under the run that asked for it (ticket 020)...

@@ -542,6 +542,37 @@ describe("a hop that failed for good", () => {
     }
   });
 
+  test("a hop being answered as the 熊宝 account is cut is over with the reason, not tried again", async () => {
+    let cut = false;
+    configureQueuedSignIn({ stoppedAtCut: async () => cut });
+    try {
+      const {
+        runner: sweeper,
+        delivered,
+        calls,
+        reasons,
+        offered,
+        said,
+      } = runner({
+        deliver: async () => {
+          cut = true;
+          throw new Error("The run was stopped.");
+        },
+      });
+      await sweeper.sweep();
+      expect(delivered).toHaveLength(1);
+      expect(calls).toEqual([
+        { verb: "finish", key: "run-1:abc", owner: "replica-a" },
+      ]);
+      expect(reasons).toEqual([QUEUED_CUT_REASON]);
+      // No notice for the asking Bot to answer: a line, said where it was asked.
+      expect(offered).toEqual([]);
+      expect(said).toHaveLength(1);
+    } finally {
+      configureQueuedSignIn({});
+    }
+  });
+
   test("a stopped hop waits while the asking conversation is mid-run, and costs no try", async () => {
     configureQueuedSignIn({ stoppedAtCut: async () => true });
     try {

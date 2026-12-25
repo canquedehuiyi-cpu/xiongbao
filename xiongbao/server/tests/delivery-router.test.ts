@@ -11,6 +11,7 @@ import { currentTenant, runAsTenant } from "../src/tenant/context";
 import {
   configureQueuedSignIn,
   type QueuedItem,
+  withQueuedSignIn,
 } from "../src/tenant/sign-in-frame";
 import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 
@@ -400,6 +401,47 @@ test("a suspended governed turn reports its pending approval", async () => {
     }),
   ).toMatchObject({ kind: "waiting", extras: { approvals: ["a9"] } });
   expect(f.statuses.at(-1)).toMatchObject({ state: "accepted" });
+});
+test("a turn stopped as the person's 熊宝 account was cut says why, whether or not it had said anything", async () => {
+  const f = fixture();
+  let cut = true;
+  configureQueuedSignIn({ stoppedAtCut: async () => cut });
+  const router = createDeliveryRouter({
+    store: routerStore(f.store),
+    queue: f.queue,
+    owner: "w",
+    authoriseScope: async () => true,
+    scopeFor: async () => null,
+    // As a turn that was stopped before its first word.
+    runTurn: async () => {
+      throw new Error("The agent said nothing.");
+    },
+    providers: {},
+  });
+  const say = (externalId: string) =>
+    withQueuedSignIn({ kind: "test", key: externalId }, "owner", () =>
+      router.converse({
+        transport: "slack",
+        realm: "T",
+        identity: "U",
+        externalId,
+        text: "go",
+        signal: new AbortController().signal,
+      }),
+    );
+  try {
+    expect(await say("m4")).toMatchObject({
+      kind: "failed",
+      message: QUEUED_CUT_REASON,
+    });
+    expect(f.statuses.at(-1)).toMatchObject({ state: "failed" });
+    cut = false;
+    const other = await say("m5");
+    expect(other).toMatchObject({ kind: "failed" });
+    expect(other).not.toMatchObject({ message: QUEUED_CUT_REASON });
+  } finally {
+    configureQueuedSignIn({});
+  }
 });
 test("chat sends carry the Bot's identity; SMS after STOP is recorded opted out, not sent", async () => {
   const f = fixture();

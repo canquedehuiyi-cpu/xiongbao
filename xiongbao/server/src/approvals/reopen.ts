@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   and,
   eq,
@@ -27,7 +28,11 @@ import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { ownAlsoEnds, stopQueuedTurns } from "../xiongbao-account/sign-in";
 import { ATTEMPTS } from "./lines";
-import { personQuestionSchema, questionCardRef } from "./questions";
+import {
+  personQuestionSchema,
+  questionAnswerId,
+  questionCardRef,
+} from "./questions";
 import type { ApprovalRecord } from "./types";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -60,6 +65,12 @@ const ofAcpTurn = (transaction: Transaction, status: SQL | undefined) =>
 
 /** 答复已经写给电脑、还不知道到没到的许可，断开时在动作上记的一笔（{@link reopenLostAnswer}）。 */
 const SENT_BEFORE_CUT = "accountCut";
+export const sentBeforeCut = ({
+  status,
+  consumedAt,
+  action,
+}: Pick<ApprovalRecord, "status" | "consumedAt" | "action">): boolean =>
+  status === "approved" && consumedAt !== null && SENT_BEFORE_CUT in action;
 
 /**
  * 绑着的熊宝账号断开时，把这个人已经批准、还没执行的动作退回「等本人批准」。
@@ -272,7 +283,12 @@ export async function reopenStoppedApproval(
   return reopened !== null;
 }
 
-/** 一次回答退回没回答，原来答的写在说明里，不用重想。答提交以后要做的事：把看板上的卡停回去。 */
+/**
+ * 一次回答退回没回答，原来答的写在说明里，不用重想。答提交以后要做的事：把看板上的卡停回去。
+ *
+ * 再答的那次换一个消息 id：停下的那一轮可能已经把原来的回答记进对话，同一个 id 只认先记的那条，员工会照旧
+ * 的回答做。
+ */
 async function reopenAnswer(
   transaction: Transaction,
   ownerUserId: string,
@@ -295,7 +311,7 @@ async function reopenAnswer(
     .update(workItems)
     .set({
       finishedAt: null,
-      payload: sql`${workItems.payload} || jsonb_build_object('why', ${why}::text, 'reopened', true)`,
+      payload: sql`${workItems.payload} || jsonb_build_object('why', ${why}::text, 'reopened', true, 'answerId', ${questionAnswerId(`${key}:${randomUUID()}`)}::text)`,
       updatedAt: sql`now()`,
     })
     .where(

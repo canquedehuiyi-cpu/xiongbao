@@ -85,14 +85,14 @@ import {
   runAsClaimedTenant,
   runAsTenant,
 } from "../tenant/context";
-import { stoppedInQueue } from "../tenant/sign-in-frame";
+import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
 import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
 } from "../threads/compaction";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
-import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { markIfCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import type { ChannelActivityEvent } from "./events";
 import {
   GROUP_PERSON_SPEAKER,
@@ -874,7 +874,17 @@ export function createGroupStore(
     async submit(turn) {
       if (!PERSON_MESSAGE_ID.test(turn.messageId))
         throw new GroupRefusedError(PERSON_MESSAGE_ID_REFUSED);
-      await database.transaction((tx) => submitGroupTurn(tx, turn));
+      const via = await currentSignIn(turn.ownerUserId);
+      await database.transaction(async (tx) => {
+        await submitGroupTurn(tx, turn);
+        // Said as the person's 熊宝 account was cut. Words about a card may come from a chat app, which
+        // has no sign-in to ask and is not the cut's to stop.
+        if (via !== "unknown" || !turn.taskId)
+          await markIfCut(tx, turn.ownerUserId, via, {
+            kind: GROUP_TURN_KIND,
+            key: turn.messageId,
+          });
+      });
     },
     async start(turn, agentId, threadId) {
       const id = `${turn.messageId}:${agentId}`;

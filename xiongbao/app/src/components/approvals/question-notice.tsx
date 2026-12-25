@@ -73,7 +73,8 @@ export function askedSinceLastMessage(messages: readonly Message[]): boolean {
 /**
  * The id the server stores an answer under, and the message it is stored as: see
  * `person-response-sweep.ts` and `questionResponseMessage` in server/src/approvals/questions.ts.
- * Drawn here under the same id, so the stored copy read back later replaces this one.
+ * Drawn here under the same id, so the stored copy read back later replaces this one. A question
+ * given back after it was answered names a new one (`answerId`).
  */
 const ANSWER_PREFIX = "person-response:";
 const ANSWER_LEAD = "In response to your question: ";
@@ -83,7 +84,7 @@ export function answerMessage(
   response: string,
 ): Message {
   return {
-    id: `${ANSWER_PREFIX}${question.id}`,
+    id: question.answerId ?? `${ANSWER_PREFIX}${question.id}`,
     role: "user",
     content: `${ANSWER_LEAD}${question.question}\n\n${response}`,
   };
