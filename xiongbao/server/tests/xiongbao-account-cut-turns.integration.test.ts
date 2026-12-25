@@ -30,6 +30,7 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { CARD_CUT_REASON, heldSinceCut } from "../src/tasks/account-cut";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
@@ -109,6 +110,8 @@ const setCut = (userId: string, disabled = true) =>
 /** 说了半句就等着的员工：停下它才收尾，和真的一样照常收尾。 */
 class HalfSaid extends AbstractAgent {
   ran = false;
+  /** 一个字还没说：还在用工具。 */
+  silent = false;
   readonly said = Promise.withResolvers<void>();
   readonly #finish = Promise.withResolvers<void>();
   finish = () => this.#finish.resolve();
@@ -124,17 +127,23 @@ class HalfSaid extends AbstractAgent {
         NonNullable<AgentSubscriber["onEvent"]>
       >[0]);
     emit({ type: EventType.RUN_STARTED, threadId, runId });
-    emit({ type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" });
-    emit({
-      type: EventType.TEXT_MESSAGE_CONTENT,
-      messageId,
-      delta: "我先看看",
-    });
-    emit({ type: EventType.TEXT_MESSAGE_END, messageId });
-    this.messages = [
-      ...this.messages,
-      { id: messageId, role: "assistant", content: "我先看看" },
-    ] as typeof this.messages;
+    if (!this.silent) {
+      emit({
+        type: EventType.TEXT_MESSAGE_START,
+        messageId,
+        role: "assistant",
+      });
+      emit({
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId,
+        delta: "我先看看",
+      });
+      emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+      this.messages = [
+        ...this.messages,
+        { id: messageId, role: "assistant", content: "我先看看" },
+      ] as typeof this.messages;
+    }
     this.said.resolve();
     await this.#finish.promise;
     emit({ type: EventType.RUN_FINISHED, threadId, runId });
@@ -152,8 +161,8 @@ class HalfSaid extends AbstractAgent {
 function turnsOf(
   { agentId }: { agentId: string },
   preparing: () => Promise<void> = async () => undefined,
+  runner = new PostgresAgentRunner(database),
 ) {
-  const runner = new PostgresAgentRunner(database);
   const agent = new HalfSaid({ agentId });
   const turn = createTurnRunner({
     admission: async ({ signal }) => signal ?? new AbortController().signal,
@@ -236,6 +245,22 @@ test.each([
     } else expect(outcome).toBe("我先看看");
   },
 );
+
+test("断开时一个字还没说的一轮：说成停下了，不说成看过了、没什么要说", async () => {
+  for (const cut of [true, false]) {
+    const who = await person();
+    const { runner, agent, ended } = startTurn(who);
+    agent.silent = true;
+    await agent.said.promise;
+    if (cut) {
+      await setCut(who.id);
+      await runner.stopTenant(who.id, { keepOwn: true });
+    } else agent.finish();
+    expect(((await ended) as Error).name).toBe(
+      cut ? "AccountCutError" : "EmptyTurnError",
+    );
+  }
+});
 
 test("没断开的一轮照常答完", async () => {
   const { agent, ended } = await halfSaid(await person());
@@ -430,8 +455,43 @@ async function disconnect(userId: string) {
   await pauseAccountWork({ database, abortRun: async () => undefined }, userId);
 }
 
-/** 员工领走一张来源是 `via` 的卡，准备开工时断开。 */
-async function cutWhilePreparing(via: SignedInWith | null) {
+test("原来的登录安排的活，有一次没查到断没断开：还是原来的登录安排的，断开以后照做", async () => {
+  const who = await person();
+  let failing = 1;
+  configureSignIn({
+    database: new Proxy(database, {
+      get: (target, key) => {
+        if (key === "select" && failing > 0) {
+          failing -= 1;
+          throw new Error("the connection was lost");
+        }
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  });
+  try {
+    const { runner, agent, ended } = await halfSaid(who, (work) =>
+      withArrangedSignIn(who.id, "own", work),
+    );
+    expect(failing).toBe(0);
+    await setCut(who.id);
+    expect(await runner.stopTenant(who.id, { keepOwn: true })).toBe(0);
+    agent.finish();
+    expect(await ended).toBe("我先看看");
+  } finally {
+    configureSignIn({ database });
+  }
+});
+
+/**
+ * 员工领走一张来源是 `via` 的卡，断开落在：准备开工时；这一轮正要挂到看板卡上，进门时的那次检查已经过了；或者已经
+ * 说了半句。
+ */
+async function cutOnCard(
+  via: SignedInWith | null,
+  when: "preparing" | "hanging" | "running" = "preparing",
+) {
   const who = await person();
   const channelId = `channel-${who.id}`;
   const threadId = `${channelId}-thread`;
@@ -468,11 +528,28 @@ async function cutWhilePreparing(via: SignedInWith | null) {
       .where(eq(boardCards.id, id));
     return id;
   });
-  const { runner, agent, turn } = turnsOf(who, () => disconnect(who.id));
+  const board = createTaskProjector(database);
+  const { runner, agent, turn } = turnsOf(
+    who,
+    async () => {
+      if (when === "preparing") await disconnect(who.id);
+    },
+    new PostgresAgentRunner(database, board),
+  );
   const delivery = createDelivery(database);
+  if (when === "hanging") {
+    const { delivery: runnerDelivery } = runner as unknown as {
+      delivery: typeof delivery;
+    };
+    const attachRun = runnerDelivery.attachRun;
+    runnerDelivery.attachRun = async (...round) => {
+      await disconnect(who.id);
+      return attachRun(...round);
+    };
+  }
   const started = await createCardAutonomy({
     cards,
-    board: createTaskProjector(database),
+    board,
     delivery,
     rounds: createNudgeRuns({
       database,
@@ -487,19 +564,44 @@ async function cutWhilePreparing(via: SignedInWith | null) {
     enabled: () => true,
     maxParallel: () => 1,
   }).claimAndStart(who.id, who.agentId);
-  agent.finish();
-  const read = () =>
-    runAsTenant(who.id, async () => {
-      const [card] = await database
-        .select({ status: boardCards.status, taskId: boardCards.taskId })
-        .from(boardCards)
-        .where(eq(boardCards.id, cardId));
+  if (when === "running") {
+    await agent.said.promise;
+    await disconnect(who.id);
+    await runner.stopTenant(who.id, { keepOwn: true });
+  }
+  // 断开时该停的自己会停，不用等它做完。
+  if (when === "preparing") agent.finish();
+  return runAsTenant(who.id, async () => {
+    const taskOf = async () => {
       const [task] = await database
-        .select({ status: tasks.status, lastError: tasks.lastError })
+        .select({
+          id: tasks.id,
+          status: tasks.status,
+          lastError: tasks.lastError,
+          round: tasks.activeRunRef,
+        })
         .from(tasks);
-      return { card, task };
-    });
-  return { started, ran: agent.ran, ...(await read()) };
+      if (!task) throw new Error("没有看板卡");
+      return task;
+    };
+    for (let tries = 0; started && tries < 100; tries += 1) {
+      if (agent.ran && (await taskOf()).round === null) break;
+      await Bun.sleep(50);
+    }
+    const [card] = await database
+      .select({ status: boardCards.status, taskId: boardCards.taskId })
+      .from(boardCards)
+      .where(eq(boardCards.id, cardId));
+    const { id, round, ...task } = await taskOf();
+    return {
+      started,
+      ran: agent.ran,
+      card,
+      task,
+      round,
+      held: await heldSinceCut(database, who.id, id),
+    };
+  });
 }
 
 test.each([
@@ -509,7 +611,7 @@ test.each([
 ] as const)(
   "刚领走的卡正在准备开工时断开（来源：%s）：不开工，卡停着等复核，看板卡取消，不再叫人点「再催」",
   async (_, via) => {
-    expect(await cutWhilePreparing(via)).toEqual({
+    expect(await cutOnCard(via)).toMatchObject({
       started: 0,
       ran: false,
       card: { status: "paused", taskId: null },
@@ -519,10 +621,23 @@ test.each([
 );
 
 test("邮箱放的卡正在准备开工时断开：照常开工", async () => {
-  expect(await cutWhilePreparing("own")).toMatchObject({
+  expect(await cutOnCard("own")).toMatchObject({
     started: 1,
     ran: true,
     card: { status: "claimed", taskId: expect.any(String) },
     task: { status: "running" },
   });
 });
+
+test.each(["hanging", "running"] as const)(
+  "卡上的一轮已经开跑才断开（%s）：停下，不自己催员工接着做，卡上写着为什么",
+  async (when) => {
+    expect(await cutOnCard("unknown", when)).toMatchObject({
+      ran: true,
+      task: { status: "running", lastError: CARD_CUT_REASON },
+      round: null,
+      held: true,
+    });
+  },
+  15_000,
+);

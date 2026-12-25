@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
 import { WAKE_UP_KIND } from "../src/agents/wake-up";
 import type { ActionBecame } from "../src/approvals/action-became";
@@ -52,7 +52,7 @@ import {
   type SignedInWith,
   withSignInFrame,
 } from "../src/tenant/sign-in-frame";
-import type { WorkQueue } from "../src/work/queue";
+import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../src/work/queue";
 import {
   ACTION_CUT_REASONS,
   configureSignIn,
@@ -125,8 +125,8 @@ const liftBan = () =>
 afterAll(async () => {
   await liftBan();
   await runAsTenant(tenant, async () => {
-    if (asked.length)
-      await database.delete(workItems).where(inArray(workItems.key, asked));
+    // What decisions and follow-ups left on the shared queue.
+    await database.delete(workItems).where(eq(workItems.tenantId, tenant));
     await database
       .delete(registeredDevices)
       .where(eq(registeredDevices.tenantId, tenant));
@@ -188,8 +188,6 @@ const approvals = createServerApprovalService({
   settlement: "database",
   // Telling the person's channel and resuming a call in the browser are not part of this.
 } as unknown as Parameters<typeof createServerApprovalService>[0]);
-/** Every approval opened here, whose work item the decision left on the shared queue. */
-const asked: string[] = [];
 /** The approvals whose action was carried out, and the ones whose conversation went on. */
 const carriedOut: string[] = [];
 const continued: string[] = [];
@@ -208,6 +206,11 @@ const sentOn: unknown[] = [];
 /** What an approved action does here, past the gate. */
 const book = async (): Promise<string> => "created";
 let act = book;
+/** What happens when the turn that asked is carried on. */
+const goOn = async (): Promise<void> => undefined;
+let carryOn = goOn;
+/** What an item was put back with. */
+const putBackWith: unknown[] = [];
 
 const FIRING = randomUUID();
 
@@ -305,7 +308,6 @@ async function askFirst(
       }),
     ),
   );
-  asked.push(request.id);
   return request.id;
 }
 const approve = (id: string) =>
@@ -321,6 +323,7 @@ const approvalOf = (id: string) =>
 async function resumeLoopTakes(
   id: string,
   database_ = database,
+  attempts = 1,
 ): Promise<string[]> {
   const calls: string[] = [];
   let waiting = true;
@@ -339,13 +342,21 @@ async function resumeLoopTakes(
               approvalId: id,
               threadId: `thread-${id}`,
             },
-            attempts: 1,
+            attempts,
           },
         ];
       },
       finish: async () => Boolean(calls.push("finish")),
-      release: async ({ uncounted }: { uncounted?: boolean }) =>
-        Boolean(calls.push(uncounted ? "release uncounted" : "release")),
+      release: async ({
+        uncounted,
+        payload,
+      }: {
+        uncounted?: boolean;
+        payload?: unknown;
+      }) => {
+        putBackWith.push(payload);
+        return Boolean(calls.push(uncounted ? "release uncounted" : "release"));
+      },
     } as unknown as WorkQueue,
     approvalOwner: `ban-${suite}`,
     approvalService: approvals,
@@ -361,6 +372,7 @@ async function resumeLoopTakes(
       reopenStoppedApproval(database, approval),
     groupConversations: {
       continueWaiting: async (approvalId: string) => {
+        await carryOn();
         continued.push(approvalId);
         continuedWith.push(await currentSignIn(tenant));
         return { replyText: "" };
@@ -695,9 +707,12 @@ test("the 熊宝 account is cut while an approved action runs: said once the con
       return book();
     };
     midRun = true;
+    putBackWith.length = 0;
 
     // Mid-run, the line would be lost. It is put back to be said later, and costs no try.
     expect(await resumeLoopTakes(id)).toEqual(["release uncounted"]);
+    // It has nothing left to do on a computer, so it holds up nobody's there.
+    expect(putBackWith).toEqual([{ computer: null }]);
     expect([saidIn, sentOn]).toEqual([[], []]);
     expect((await approvalOf(id)).status).not.toBe("completed");
 
@@ -719,6 +734,39 @@ test("the 熊宝 account is cut while an approved action runs: said once the con
     ]);
   } finally {
     act = book;
+    midRun = false;
+    configureSignIn({});
+  }
+});
+
+test("the 熊宝 account is cut on the last try, while the conversation is mid-run: still said once it is free", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    await setCut(false);
+    const id = await askFirst();
+    await approve(id);
+    saidIn.length = 0;
+    carryOn = async () => {
+      await setCut(true);
+      throw new Error("The model provider is unreachable.");
+    };
+    midRun = true;
+    expect(await resumeLoopTakes(id, database, DEFAULT_MAX_ATTEMPTS)).toEqual([
+      "release uncounted",
+    ]);
+    expect(saidIn).toEqual([]);
+
+    midRun = false;
+    expect(await resumeLoopTakes(id, database, DEFAULT_MAX_ATTEMPTS)).toEqual([
+      "finish",
+    ]);
+    expect(carriedOut.filter((each) => each === id)).toHaveLength(1);
+    expect(saidIn.map(({ text }) => text)).toEqual([ACTION_CUT_REASONS.done]);
+    expect((await approvalOf(id)).status).toBe("completed");
+  } finally {
+    carryOn = goOn;
     midRun = false;
     configureSignIn({});
   }

@@ -21,7 +21,13 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
-import { CARD_CUT_REASON } from "./account-cut";
+import { endedAtCut } from "../xiongbao-account/sign-in";
+import {
+  ACCOUNT_CUT,
+  CARD_CUT_REASON,
+  heldSinceCut,
+  ROUND_CUT,
+} from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
 import { appendTaskEvent, type TaskEventActor } from "./events";
 import { failureHandoffOf, renderFailureHandoff } from "./failure-handoff";
@@ -929,12 +935,18 @@ export function createDelivery(database: Database): Delivery {
           );
       }),
 
-    runEnded: (tenantId, taskId, round) =>
-      runAsTenant(tenantId, () =>
+    runEnded: async (tenantId, taskId, round) => {
+      const endedByCut = await endedAtCut(tenantId, round.runId);
+      return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          const error = round.failed
-            ? (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS)
-            : null;
+          // 断开时停下的一轮照常收尾，看着像做完了。卡上还是写断开的原因，也不算断开以后又跑过一轮。
+          const cut =
+            endedByCut && (await heldSinceCut(transaction, tenantId, taskId));
+          const error = cut
+            ? CARD_CUT_REASON
+            : round.failed
+              ? (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS)
+              : null;
           /*
            * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
            * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
@@ -988,7 +1000,16 @@ export function createDelivery(database: Database): Delivery {
             detail:
               error === null
                 ? { runId: round.runId }
-                : { runId: round.runId, error },
+                : {
+                    runId: round.runId,
+                    ...(cut
+                      ? {
+                          reason: ACCOUNT_CUT,
+                          round: round.runId,
+                          error: ROUND_CUT,
+                        }
+                      : { error }),
+                  },
           });
           if (error === null) return;
           /*
@@ -1001,7 +1022,7 @@ export function createDelivery(database: Database): Delivery {
           try {
             await transaction.transaction(async (savepoint) => {
               const handoff = failureHandoffOf({
-                error: round.error?.trim() || error,
+                error: cut ? ROUND_CUT : round.error?.trim() || error,
                 events:
                   round.events ??
                   (await storedRunEvents(savepoint, tenantId, round.runId)),
@@ -1031,7 +1052,8 @@ export function createDelivery(database: Database): Delivery {
             );
           }
         }),
-      ),
+      );
+    },
 
     takeFailureHandoff: (tenantId, taskId) =>
       runAsTenant(tenantId, () =>

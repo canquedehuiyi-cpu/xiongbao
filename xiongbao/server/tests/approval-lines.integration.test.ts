@@ -115,6 +115,30 @@ test("one person's two decisions about their computer are carried on one after t
   await done("approval.resume", command);
 });
 
+test("a decision put back only to be told what became of it holds nobody up at the computer", async () => {
+  const click = (threadId: string, ago: number) =>
+    waiting(
+      "approval.resume",
+      linesOf(owner, { threadId, toolRef: "computer_desktop_click" }),
+      ago,
+    );
+  const first = await click("told-later", 40);
+  const second = await click("goes-on", 30);
+  expect(await take("approval.resume")).toBe(first);
+  await asPlatform(() =>
+    queue.release({
+      kind: "approval.resume",
+      key: first,
+      owner,
+      delayMs: 60_000,
+      uncounted: true,
+      payload: { computer: null },
+    }),
+  );
+  expect(await take("approval.resume")).toBe(second);
+  await done("approval.resume", second);
+});
+
 test("a server that stops holds its lines a little longer than its dead turn holds the conversation, and another server's stay held", async () => {
   const other = createWorkQueue(database);
   const leaseMs = 900_000;

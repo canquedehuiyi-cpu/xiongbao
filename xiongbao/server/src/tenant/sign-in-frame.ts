@@ -29,6 +29,21 @@ export function withSignInFrame<T>(
   }, work);
 }
 
+/** 一次没查到，不改变这件活是谁安排的，也不当作收回了：下次再问。 */
+async function takenBack(stopped: () => Promise<boolean>): Promise<boolean> {
+  try {
+    return await stopped();
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "account-cut-unread",
+        error: error instanceof Error ? error.name : "UnknownError",
+      }),
+    );
+    return false;
+  }
+}
+
 /**
  * 一件活跑起来以后做的事，都算它自己的来源。`stopped`：断开时它是不是已经被收回了，每次现查。安排好的活（例行任务、
  * 自动任务这些）用 `xiongbao-account/sign-in.ts` 里同名的那个，自己会看有没有断开。
@@ -44,7 +59,7 @@ export const withWorkSignIn = <T>(
       userId,
       via,
       unattended: true,
-      ...((await stopped?.()) ? { stopped: true } : {}),
+      ...(stopped && (await takenBack(stopped)) ? { stopped: true } : {}),
     }),
     work,
   );

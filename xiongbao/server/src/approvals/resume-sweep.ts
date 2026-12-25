@@ -819,15 +819,19 @@ export function createApprovalResumeTick(deps: {
                 "The approval work lease was lost before completion.",
               );
           } catch (error) {
-            if (error instanceof ConversationBusyError) {
-              await approvalQueue.release({
+            /** Put back to be told what became of it, and nothing else: it holds no computer up. */
+            const sayLater = (busy: ConversationBusyError) =>
+              approvalQueue.release({
                 kind: item.kind,
                 key: item.key,
                 owner: approvalOwner,
                 delayMs: 10_000,
-                reason: error.message,
+                reason: busy.message,
                 uncounted: true,
+                payload: { computer: null },
               });
+            if (error instanceof ConversationBusyError) {
+              await sayLater(error);
               return;
             }
             const reason =
@@ -843,6 +847,10 @@ export function createApprovalResumeTick(deps: {
                 });
                 return;
               } catch (failure) {
+                if (failure instanceof ConversationBusyError) {
+                  await sayLater(failure);
+                  return;
+                }
                 console.error(
                   JSON.stringify({
                     type: "approval-abandon-error",

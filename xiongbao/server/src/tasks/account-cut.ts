@@ -7,6 +7,8 @@ import { appendTaskEvent } from "./events";
 export const ACCOUNT_CUT = "account_cut";
 export const CARD_CUT_REASON =
   "熊宝账号停用或注销了，先不催员工接着做。用原来的登录跟员工说一声，或者点「再催」，就会接着做。";
+/** 断开时正跑着的那一轮收尾时，记在卡的经过里。 */
+export const ROUND_CUT = "正在做的这一轮停下了，没有做完。";
 
 /**
  * 绑着的熊宝账号断开时，还在员工手上的在跟的活都记一笔。活是凭哪种登录派的没记，看不出就停：卡和内容都不动，
@@ -40,8 +42,8 @@ export async function holdCards(
 }
 
 /**
- * 断开以后，这件活还没人接着做过。断开时正跑着的那一轮随后收尾不算；本人在卡上做了什么，或者又跑完一轮，就照常
- * 检查交付。账号恢复或换绑了也一样，不自己接上。
+ * 断开以后，这件活还没人接着做过。断开时正跑着的那一轮随后收尾不算（它收尾也记这个 `reason`，从最后一笔算起）；
+ * 本人在卡上做了什么，或者又跑完一轮，就照常检查交付。账号恢复或换绑了也一样，不自己接上。
  */
 export async function heldSinceCut(
   database: Pick<Database, "select">,
