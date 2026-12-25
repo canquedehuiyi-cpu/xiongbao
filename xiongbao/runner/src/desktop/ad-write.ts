@@ -103,6 +103,13 @@ import type { DesktopSessions } from "./session";
  * `outcomeUnknown: true`, never retried, and the window's refs voided. INVALID_ARGS counts as not
  * delivered only while the envelope says `not_delivered` or nothing at all.
  *
+ * A FOCUS AGENT-DESKTOP HAD NO TIME TO CONFIRM (FACTS (d)). After bringing a window forward it wants to
+ * see it in front twice within 0.75 s, listing every window each time; on a slow computer, or with many
+ * windows, it cannot, and answers ACTION_FAILED with an unknown delivery. For that one answer the device
+ * looks for itself, only reading: `list-windows` twice, and both times this very window (id, process,
+ * whole title) in front and not minimized, the session still the one the owner agreed to and nothing
+ * stopped. Anything else leaves the failure as it was. The focus is never sent again.
+ *
  * THREE WRITES WITH NO WINDOW (Task 24): `desktop.launch`, `desktop.clipboard_read` and
  * `desktop.clipboard_write` take the same lock, platform and session steps and the same stops, then:
  *  - launch: only a name (`DESKTOP_APP_NAME`: no path, no flag) is ever passed, as `launch <app>`
@@ -162,6 +169,19 @@ const WHEEL_ROLES: ReadonlySet<string> = new Set([
 /** A drag's own time, and the whole of it with its pickup and drop. */
 const DRAG_MS = 500;
 const DRAG_BUDGET_MS = 8_000;
+
+/** What agent-desktop says when it ran out of its own time to see the window in front. */
+const FOCUS_NOT_SETTLED = "Window focus did not settle on the requested window";
+/** How often in a row the device then has to see it there: as often as agent-desktop itself wants to. */
+const FOCUS_LOOKS = 2;
+/** What makes a listed window the one that was checked, still showing what it showed. */
+const SAME_WINDOW = [
+  "id",
+  "pid",
+  "process_instance",
+  "app_name",
+  "title",
+] as const;
 
 const TITLE_CHANGED = "这个窗口的标题变了，请重新列出窗口再按键";
 const BAD_APP = "应用名只能是应用的名字，不能带路径或参数";
@@ -283,11 +303,21 @@ function isAbort(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-/** An abort before anything was sent, as the CLI layer reports one. */
-function abortError(): Error & { sent: boolean } {
+/** An abort as the CLI layer reports one; `sent` when something was sent before it. */
+function abortError(sent = false): Error & { sent: boolean } {
   const error = new Error("The desktop request was aborted.");
   error.name = "AbortError";
-  return Object.assign(error, { sent: false });
+  return Object.assign(error, { sent });
+}
+
+/** The one failed focus that says nothing about the window, only that the time was too short. */
+function focusNotSettled(error: unknown): boolean {
+  return (
+    error instanceof AgentDesktopError &&
+    error.code === "ACTION_FAILED" &&
+    error.delivery === "unknown" &&
+    error.message === FOCUS_NOT_SETTLED
+  );
 }
 
 /**
@@ -505,6 +535,45 @@ export function createAgentDesktopWriter(opts: {
         });
       } catch (error) {
         throw o.stdin === undefined ? error : withoutInput(error);
+      }
+    };
+
+    /**
+     * `focus`, which brings `window` (as it was listed and checked) to the front, sent once. When
+     * agent-desktop had no time to see it there, the device looks for itself (see the top).
+     */
+    const seenInFront = async (
+      window: Node,
+      focus: () => Promise<unknown>,
+    ): Promise<unknown> => {
+      try {
+        return await focus();
+      } catch (error) {
+        if (!focusNotSettled(error)) throw error;
+        let focused: Node | undefined;
+        for (let look = 0; look < FOCUS_LOOKS; look++) {
+          let listed: unknown;
+          try {
+            listed = await run(["list-windows"]);
+          } catch (failed) {
+            throw isAbort(failed) ? abortError(true) : error;
+          }
+          if (
+            runSignal?.aborted ||
+            sessions.check(token, botId, actorId) !== "ok"
+          )
+            throw abortError(true);
+          focused = (Array.isArray(listed) ? listed : [])
+            .filter(isNode)
+            .find(
+              (entry) =>
+                entry.is_focused === true &&
+                entry.minimized !== true &&
+                SAME_WINDOW.every((key) => entry[key] === window[key]),
+            );
+          if (!focused) throw error;
+        }
+        return { focused };
       }
     };
 
@@ -731,7 +800,9 @@ export function createAgentDesktopWriter(opts: {
           : clip(text(named?.title), DESKTOP_LIMITS.titleMax) ===
             body.approvedTitle;
         if (named && named.is_focused !== true && same)
-          await run(["focus-window", "--window-id", adWindowId]);
+          await seenInFront(named, () =>
+            run(["focus-window", "--window-id", adWindowId]),
+          );
       } catch (error) {
         return failure(error, false);
       }
@@ -1121,8 +1192,10 @@ export function createAgentDesktopWriter(opts: {
         default: {
           // desktop.focus. FACTS (d): headless works; `--headed` only if it is ever refused.
           const args = ["focus-window", "--window-id", adWindowId];
-          data = await semantic(args);
-          if (data === FALL_BACK) data = await headed(args);
+          data = await seenInFront(live, async () => {
+            const done = await semantic(args);
+            return done === FALL_BACK ? headed(args) : done;
+          });
         }
       }
     } catch (error) {
