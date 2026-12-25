@@ -1,0 +1,300 @@
+import { and, eq, sql } from "drizzle-orm";
+import type { Database } from "../db/client";
+import {
+  automations,
+  groupTaskRuns,
+  responsibilities,
+  routines,
+  sessions,
+  xiongbaoAccountLinks,
+} from "../db/schema";
+import { asPlatform, runAsTenant } from "../tenant/context";
+import {
+  currentSignIn,
+  NOBODY,
+  type SignedInWith,
+  type SignInFrame,
+  withSignInFrame,
+  withWorkSignIn,
+} from "../tenant/sign-in-frame";
+
+/**
+ * 一件活是凭哪种登录安排的（0015）。
+ *
+ * 绑了熊宝账号的老用户有两条登录的路。熊宝账号停用或注销时只断开熊宝这条：凭原来的登录（邮箱、公司账号）
+ * 安排的活照跑；凭熊宝登录安排的停；看不出来的也停，本人用原来的登录重新打开就行。
+ *
+ * - `own`：原来的登录。没绑定过熊宝账号的人，安排的都是它。
+ * - `xiongbao`：熊宝账号的登录。
+ * - `unknown`：绑定以后安排的，但不是在哪次登录里做的（聊天软件里、别的活带出来的）。
+ *
+ * 记的是新建和重新打开那一刻的登录；之后的改动只会从 `own` 降下去，不会升上来。
+ */
+export { type SignedInWith, withWorkSignIn };
+
+/** 一行活自己记的来源。空着的是 0015 以前的，或者退回旧程序时写的。 */
+export type Arranged = { signedInWith?: string | null; createdAt?: Date };
+
+/** 给各个开工的地方用的 {@link signInOfWork}。 */
+export type SignInOfWork = (
+  userId: string,
+  work: Arranged,
+) => Promise<{ via: SignedInWith; cut: boolean }>;
+
+const state: {
+  database?: Database;
+  sessionOf?: (
+    headers: Headers,
+  ) => Promise<{ id: string; userId: string } | null>;
+} = {};
+
+/** 启动时接上一次。没接的（测试里）一律答 `unknown`。 */
+export function configureSignIn(options: typeof state) {
+  state.database = options.database;
+  state.sessionOf = options.sessionOf;
+}
+
+const known = (value: string | null | undefined): SignedInWith | null =>
+  value === "own" || value === "xiongbao" || value === "unknown" ? value : null;
+
+async function linkOf(database: Database, userId: string) {
+  const [link] = await asPlatform(() =>
+    database
+      .select({
+        createdAt: xiongbaoAccountLinks.createdAt,
+        disabled: xiongbaoAccountLinks.disabled,
+      })
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, userId))
+      .limit(1),
+  );
+  return link;
+}
+
+/** 没记来源的：绑定以前就有的，那时还没有熊宝这条路，只能是原来的登录。 */
+const read = (
+  { signedInWith, createdAt }: Arranged,
+  linkedAt: Date | undefined,
+): SignedInWith =>
+  known(signedInWith) ??
+  (!linkedAt || (createdAt && createdAt < linkedAt) ? "own" : "unknown");
+
+async function frameOf(headers: Headers): Promise<SignInFrame> {
+  const { database, sessionOf } = state;
+  if (!database || !sessionOf) return NOBODY;
+  try {
+    const session = await sessionOf(headers);
+    if (!session) return NOBODY;
+    const [row] = await asPlatform(() =>
+      database
+        .select({
+          signedInWith: sessions.signedInWith,
+          createdAt: sessions.createdAt,
+        })
+        .from(sessions)
+        .where(eq(sessions.id, session.id))
+        .limit(1),
+    );
+    if (!row) return NOBODY;
+    const link = await linkOf(database, session.userId);
+    return { userId: session.userId, via: read(row, link?.createdAt) };
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "sign-in-unread",
+        error: error instanceof Error ? error.name : "UnknownError",
+      }),
+    );
+    return NOBODY;
+  }
+}
+
+/** 一个网页请求里做的事，都算这次登录的。 */
+export const withRequestSignIn = <T>(headers: Headers, work: () => T): T =>
+  withSignInFrame(() => frameOf(headers), work);
+
+/** 新建或重新打开一件活时记下的来源。要在开事务之前问。 */
+export async function arrangedNow(
+  database: Database,
+  userId: string,
+): Promise<SignedInWith> {
+  const via = await currentSignIn(userId);
+  if (via !== "unknown") return via;
+  return (await linkOf(database, userId)) ? "unknown" : "own";
+}
+
+/** 改动一件活以后的来源：只降不升。 */
+export const afterEdit = (
+  before: Arranged,
+  now: SignedInWith,
+): { signedInWith?: SignedInWith } =>
+  now === "own" || (known(before.signedInWith) ?? "own") !== "own"
+    ? {}
+    : { signedInWith: now };
+
+/** 这件活的来源，以及它是不是因为熊宝账号断开了而不能跑。 */
+export async function signInOfWork(
+  database: Database,
+  userId: string,
+  work: Arranged,
+): Promise<{ via: SignedInWith; cut: boolean }> {
+  const link = await linkOf(database, userId);
+  const via = read(work, link?.createdAt);
+  return { via, cut: link?.disabled === true && via !== "own" };
+}
+
+export const WORK_CUT_REASON =
+  "熊宝账号已停用或注销，这个任务已暂停。用原来的登录重新打开就能继续。";
+
+/**
+ * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标关掉，
+ * 正在跑的流程中止。重复调用没有副作用：本人用原来的登录重新打开的，已经是 `own`。
+ *
+ * 正在跑的对话和单轮任务由 `PostgresAgentRunner.stopTenant` 停。
+ */
+export async function pauseAccountWork(
+  deps: {
+    database: Database;
+    abortRun: (input: { tenantId: string; runId: string }) => Promise<unknown>;
+  },
+  userId: string,
+): Promise<{
+  routines: number;
+  automations: number;
+  goals: number;
+  runs: number;
+}> {
+  const { database } = deps;
+  const link = await linkOf(database, userId);
+  if (!link) return { routines: 0, automations: 0, goals: 0, runs: 0 };
+  /** 和 {@link read} 同一条规矩，写成 SQL。 */
+  const notOwn = (table: {
+    signedInWith: typeof routines.signedInWith;
+    createdAt: typeof routines.createdAt;
+  }) =>
+    sql`(${table.signedInWith} in ('xiongbao', 'unknown') or (${table.signedInWith} is null and ${table.createdAt} >= (select created_at from xiongbao_account_links where user_id = ${userId})))`;
+  const { runs, ...paused } = await runAsTenant(userId, () =>
+    database.transaction(async (tx) => {
+      const now = new Date();
+      const stoppedRoutines = await tx
+        .update(routines)
+        .set({ enabled: false, updatedAt: now })
+        .where(
+          and(
+            eq(routines.ownerUserId, userId),
+            eq(routines.enabled, true),
+            notOwn(routines),
+          ),
+        )
+        .returning({ id: routines.id });
+      const stoppedAutomations = await tx
+        .update(automations)
+        .set({ enabled: false })
+        .where(
+          and(
+            eq(automations.tenantId, userId),
+            eq(automations.enabled, true),
+            notOwn(automations as never),
+          ),
+        )
+        .returning({ id: automations.id });
+      const stoppedGoals = await tx
+        .update(responsibilities)
+        .set({ status: "paused", updatedAt: now })
+        .where(
+          and(
+            eq(responsibilities.ownerUserId, userId),
+            eq(responsibilities.status, "active"),
+            notOwn(responsibilities as never),
+          ),
+        )
+        .returning({ id: responsibilities.id });
+      const live = await tx
+        .select({ id: groupTaskRuns.id })
+        .from(groupTaskRuns)
+        .where(
+          and(
+            eq(groupTaskRuns.tenantId, userId),
+            // 停在等本人决定的不动：要本人重新登录来决定，那时就是原来的登录。
+            eq(groupTaskRuns.status, "running"),
+            notOwn(groupTaskRuns as never),
+          ),
+        );
+      return {
+        routines: stoppedRoutines.length,
+        automations: stoppedAutomations.length,
+        goals: stoppedGoals.length,
+        runs: live,
+      };
+    }),
+  );
+  for (const { id } of runs)
+    await deps
+      .abortRun({ tenantId: userId, runId: id })
+      .catch((error: unknown) =>
+        console.error(
+          JSON.stringify({
+            type: "account-run-not-stopped",
+            runId: id,
+            error: error instanceof Error ? error.name : "UnknownError",
+          }),
+        ),
+      );
+  return { ...paused, runs: runs.length };
+}
+
+/** 改了长期目标的触发条件，目标的来源跟着降。 */
+export async function noteGoalEdit(
+  database: Pick<Database, "update">,
+  goalId: string,
+  via: SignedInWith,
+): Promise<void> {
+  if (via === "own") return;
+  await database
+    .update(responsibilities)
+    .set({ signedInWith: via })
+    .where(
+      and(
+        eq(responsibilities.id, goalId),
+        sql`coalesce(${responsibilities.signedInWith}, 'own') = 'own'`,
+      ),
+    );
+}
+
+/** 会话开好以后记下是哪种登录开的。桌面端的会话跟着授权它的那次浏览器登录。 */
+export async function markSession(
+  database: Database,
+  session: { id: string; userId: string },
+  via: SignedInWith,
+): Promise<void> {
+  const stored =
+    via === "unknown" && !(await linkOf(database, session.userId))
+      ? "own"
+      : via;
+  await asPlatform(() =>
+    database
+      .update(sessions)
+      .set({ signedInWith: stored })
+      .where(eq(sessions.id, session.id)),
+  );
+}
+
+/** 一次浏览器登录现在算哪种。 */
+export async function sessionSignIn(
+  database: Database,
+  sessionId: string,
+): Promise<SignedInWith> {
+  const [row] = await asPlatform(() =>
+    database
+      .select({
+        signedInWith: sessions.signedInWith,
+        createdAt: sessions.createdAt,
+        userId: sessions.userId,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .limit(1),
+  );
+  if (!row) return "unknown";
+  return read(row, (await linkOf(database, row.userId))?.createdAt);
+}

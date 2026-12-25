@@ -30,6 +30,8 @@ export const automations = pgTable(
       .defaultNow(),
     /** 0005: this automation's own conversation; null until its first Waker firing makes one. */
     channelId: text("channel_id"),
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的按时间认。 */
+    signedInWith: text("signed_in_with"),
   },
   (table) => [
     index("automations_tenant_idx").on(table.tenantId.asc().nullsLast()),

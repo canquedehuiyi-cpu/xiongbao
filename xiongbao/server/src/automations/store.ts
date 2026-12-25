@@ -21,6 +21,7 @@
  * date however it was started, and `beginFiring` is where a firing is counted exactly once: the
  * firing's identity (trigger + due minute) is a unique key, so a redelivered work item does nothing.
  */
+
 import { createHash, randomBytes } from "node:crypto";
 import {
   and,
@@ -45,6 +46,11 @@ import {
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import {
+  afterEdit,
+  arrangedNow,
+  type SignedInWith,
+} from "../xiongbao-account/sign-in";
 import {
   type Automation,
   type AutomationCreateInput,
@@ -379,6 +385,7 @@ function toAutomation(row: AutomationRow): Automation {
     endDate: row.endDate,
     runCount: row.runCount,
     createdAt: row.createdAt,
+    signedInWith: row.signedInWith,
   };
 }
 
@@ -503,6 +510,25 @@ export function createAutomationStore(
       .for("update");
     if (!row) throw new AutomationNotFoundError();
     return row;
+  }
+
+  /** 触发条件是自动任务的一部分：换一种登录来加或打开，整个任务的来源跟着降。 */
+  async function noteEdit(
+    tx: Transaction,
+    automation: AutomationRow,
+    via: SignedInWith,
+  ): Promise<void> {
+    const change = afterEdit(automation, via);
+    if (!change.signedInWith) return;
+    await tx
+      .update(automations)
+      .set(change)
+      .where(
+        and(
+          eq(automations.id, automation.id),
+          eq(automations.tenantId, automation.tenantId),
+        ),
+      );
   }
 
   async function lockTrigger(
@@ -652,6 +678,7 @@ export function createAutomationStore(
           target: { ...parsed.target },
           maxRuns: parsed.maxRuns ?? null,
           endDate,
+          signedInWith: await arrangedNow(database, tenant),
         })
         .returning();
       if (!row) throw new Error("The automation was not written.");
@@ -828,6 +855,7 @@ export function createAutomationStore(
         throw new AutomationRefusedError(END_DATE_IN_PAST);
       }
       if (parsed.target) await verifyTarget(parsed.target, tenant);
+      const via = await arrangedNow(database, tenant);
       const row = await database.transaction(async (tx) => {
         const current = await lockAutomation(tx, tenant, id);
         if (
@@ -845,6 +873,7 @@ export function createAutomationStore(
         if (parsed.maxRuns !== undefined) changes.maxRuns = parsed.maxRuns;
         if (parsed.endDate !== undefined) changes.endDate = parsed.endDate;
         if (Object.keys(changes).length === 0) return current;
+        Object.assign(changes, afterEdit(current, via));
         // 到期停止 (AUT4): a cap lowered to exactly the runs already made leaves nothing to run, so the
         // automation switches off now rather than showing as on until its next claim finds it spent.
         const limits = {
@@ -878,6 +907,7 @@ export function createAutomationStore(
 
     async setEnabled(id, enabled, now = new Date()) {
       const tenant = callerTenant();
+      const via = enabled ? await arrangedNow(database, tenant) : null;
       const row = await database.transaction(async (tx) => {
         const current = await lockAutomation(tx, tenant, id);
         if (enabled) {
@@ -908,7 +938,7 @@ export function createAutomationStore(
         }
         const [updated] = await tx
           .update(automations)
-          .set({ enabled })
+          .set({ enabled, ...(via ? { signedInWith: via } : {}) })
           .where(
             and(
               eq(automations.id, current.id),
@@ -994,9 +1024,11 @@ export function createAutomationStore(
         "触发条件只能是定期、一次性或事件入口。",
       );
       const secret = config.kind === "webhook" ? newSecret() : null;
+      const via = await arrangedNow(database, tenant);
       const row = await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
         const nextRunAt = firstRun(config, now, automation.endDate);
+        await noteEdit(tx, automation, via);
         if ((await activeTriggers(tx, automation)) >= MAX_ACTIVE_TRIGGERS) {
           throw new AutomationRefusedError(TOO_MANY_TRIGGERS);
         }
@@ -1026,10 +1058,12 @@ export function createAutomationStore(
       now = new Date(),
     ) {
       const tenant = callerTenant();
+      const via = enabled ? await arrangedNow(database, tenant) : null;
       const row = await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
         const trigger = await lockTrigger(tx, automation, triggerId);
         if (trigger.enabled === enabled) return trigger;
+        if (via) await noteEdit(tx, automation, via);
         /*
          * Switched off by a person, a one-off keeps its stamp. A one-off the scheduler consumed is
          * switched off with NO stamp (`advanceTrigger`), and that difference is how `beginFiring`

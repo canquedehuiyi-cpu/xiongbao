@@ -56,6 +56,7 @@ import {
   routines,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { afterEdit, arrangedNow } from "../xiongbao-account/sign-in";
 import { describeCron, nextOccurrence, ScheduleRefusedError } from "./schedule";
 
 const SWEEP_ID = "routines";
@@ -231,6 +232,9 @@ export type RoutineRunContext = {
    * Run now that raced a pause) is closed as skipped instead of run. Paused never runs.
    */
   enabled?: boolean;
+  /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
+  signedInWith?: string | null;
+  createdAt?: Date;
   /**
    * The run row's own outcome, null while it is open. A run that already has one has been run (or
    * closed without running) and is never run again: the id is all the internal endpoint takes, so
@@ -825,6 +829,12 @@ export function createRoutineStore(database: Database): RoutineStore {
     id: string,
     patch: RoutinePatch,
   ): Promise<Routine> {
+    const { enabled: _enabled, title: _title, ...content } = patch;
+    const edited = Object.values(content).some((value) => value !== undefined);
+    const via =
+      edited || patch.enabled === true
+        ? await arrangedNow(database, ownerUserId)
+        : null;
     const [row] = await withEnabledCapLock(ownerUserId, async (transaction) => {
       // A waiting update must derive its transition and schedule from the row that now holds the lock.
       const existing = await loadOwned(ownerUserId, id, transaction);
@@ -858,6 +868,8 @@ export function createRoutineStore(database: Database): RoutineStore {
       if (patch.enabled !== undefined) values.enabled = patch.enabled;
 
       const enabling = patch.enabled === true && !existing.enabled;
+      if (via && enabling) values.signedInWith = via;
+      else if (via && edited) Object.assign(values, afterEdit(existing, via));
 
       const cron = patch.cron ?? existing.cron;
       const timezone = patch.timezone ?? existing.timezone;
@@ -943,6 +955,7 @@ export function createRoutineStore(database: Database): RoutineStore {
         threadId: input.threadId,
       });
       const nextRunAt = nextRunFor(input.cron, timezone, new Date());
+      const signedInWith = await arrangedNow(database, input.ownerUserId);
 
       // Counted and inserted under the owner's cap lock, so two creates racing at 19 cannot both
       // count 19 and hand the person 21: the second waits, counts 20, and gets the refusal.
@@ -968,6 +981,7 @@ export function createRoutineStore(database: Database): RoutineStore {
               cron: input.cron,
               timezone,
               nextRunAt,
+              signedInWith,
             })
             .returning();
         },
@@ -1301,6 +1315,8 @@ export function createRoutineStore(database: Database): RoutineStore {
             channelId: routines.channelId,
             instruction: routines.instruction,
             enabled: routines.enabled,
+            signedInWith: routines.signedInWith,
+            createdAt: routines.createdAt,
             status: routineRuns.status,
           })
           .from(routineRuns)

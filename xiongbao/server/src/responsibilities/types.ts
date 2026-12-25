@@ -317,6 +317,9 @@ export type ResponsibilityRunContext = {
   continuation: ResponsibilityContinuation | null;
   /** Why this goal runs again, or null when this run may complete it. Absent is null. */
   repeats?: GoalRepeats | null;
+  /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
+  signedInWith?: string | null;
+  createdAt?: Date;
   /** The goal is on trial: this run only reads and lists what it would have done. Absent is false. */
   trial?: boolean;
 };

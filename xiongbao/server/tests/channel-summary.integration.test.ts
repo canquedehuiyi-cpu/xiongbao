@@ -30,6 +30,7 @@ import {
   workItems,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -386,6 +387,26 @@ describe("naming a claimed conversation", () => {
     const row = await summaryOf(channel.id);
     expect(row?.summary).toBe("Travel receipt rules");
     expect(row?.summaryAt).toBeInstanceOf(Date);
+  });
+
+  test("停用了的人的对话不花模型起名", async () => {
+    const owner = await createUser();
+    const channel = await createUsedChannel(owner);
+    await offer(channel.id);
+    await suspendTenant(database, owner.id, { id: "test" });
+    let asked = 0;
+    const report = await summariseClaimedChannels(
+      options({
+        transcript: transcriptOf("Which of these receipts count as travel?"),
+        title: async () => {
+          asked += 1;
+          return "Travel receipt rules";
+        },
+      }),
+    );
+    await restoreTenant(database, owner.id);
+    expect(asked).toBe(0);
+    expect(report.written).not.toContain(channel.id);
   });
 
   test("titles a routine-opened channel from the instruction, not the firing frame", async () => {

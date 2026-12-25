@@ -73,6 +73,8 @@ export const responsibilities = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的按时间认。 */
+    signedInWith: text("signed_in_with"),
   },
   (table) => [
     index("responsibilities_owner_status_idx").on(

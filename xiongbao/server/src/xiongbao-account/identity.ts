@@ -29,3 +29,11 @@ export const asAccountProvisioner = <T>(work: () => Promise<T>): Promise<T> =>
   provisioning.run(true, work);
 
 export const isAccountProvisioner = () => provisioning.getStore() === true;
+
+const signingIn = new AsyncLocalStorage<true>();
+
+/** 用熊宝账号开会话时用，好让这个会话记成熊宝的（`sign-in.ts`）；只有 `session.ts` 该调。 */
+export const asAccountSignIn = <T>(work: () => Promise<T>): Promise<T> =>
+  signingIn.run(true, work);
+
+export const isAccountSignIn = () => signingIn.getStore() === true;

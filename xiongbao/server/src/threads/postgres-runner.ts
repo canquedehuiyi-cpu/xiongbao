@@ -63,6 +63,7 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "../tenant/context";
+import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
 import { runErrorCode } from "../wire-codes";
 import { isModelFree } from "./model-free";
 import {
@@ -95,6 +96,9 @@ import {
  * over one store need one ownership table.
  */
 const threadOwners = new Map<string, string>();
+/** 本副本上每个对话最近一轮是凭哪种登录跑的（`xiongbao-account/sign-in.ts`）。还没问出来的不在里面。 */
+const threadSignIns = new Map<string, SignedInWith>();
+const latestRuns = new Map<string, string>();
 
 /**
  * Per tenant, the one load of that tenant's stored threads into the store (G01-E P18).
@@ -814,6 +818,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const forCard = targetedCard();
     // Read in the same breath and for the same reason: unset for every turn a person sends.
     const lane = runnerLane.getStore();
+    const signIn = currentSignIn(tenant).catch(() => "unknown" as const);
     // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
@@ -861,6 +866,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         subscriber.error(new ThreadBusyError());
         return;
       }
+      threadSignIns.delete(threadId);
+      latestRuns.set(threadId, runId);
+      void signIn.then((via) => {
+        if (latestRuns.get(threadId) === runId)
+          threadSignIns.set(threadId, via);
+      });
       const runs = enteringRuns.get(threadId) ?? new Set<string>();
       runs.add(runId);
       enteringRuns.set(threadId, runs);
@@ -1843,8 +1854,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    *
    * 本副本的看内存（还没写下存活行的也算），别的副本的看 `thread_run_liveness`，再各走一遍 {@link stop}。
    * 答停下了几轮。
+   *
+   * `keepOwn`：只断开熊宝账号这条登录的路时用，凭原来的登录跑着的（{@link threadSignIns}）留下；
+   * 看不出来的，包括在别的副本上跑的，一样停。
    */
-  async stopTenant(tenantId: string): Promise<number> {
+  async stopTenant(
+    tenantId: string,
+    { keepOwn = false }: { keepOwn?: boolean } = {},
+  ): Promise<number> {
     return runAsTenant(tenantId, async () => {
       const running = new Set<string>();
       for (const [threadId, owner] of threadOwners)
@@ -1870,7 +1887,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         );
       for (const { threadId } of rows) running.add(threadId);
       const stopped = await Promise.all(
-        [...running].map((threadId) => this.stop({ threadId })),
+        [...running]
+          .filter((id) => !keepOwn || threadSignIns.get(id) !== "own")
+          .map((threadId) => this.stop({ threadId })),
       );
       return stopped.filter(Boolean).length;
     });
