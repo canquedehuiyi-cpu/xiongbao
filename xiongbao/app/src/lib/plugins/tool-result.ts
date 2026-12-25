@@ -1,3 +1,17 @@
+import {
+  CUT_OFF_BEFORE_START,
+  CUT_OFF_BY_RESTART,
+  CUT_OFF_BY_STOP,
+  CUT_OFF_BY_TIME,
+  doneByPerson,
+  NOT_DONE,
+  OUTCOME_UNKNOWN,
+  outcomeForPerson,
+  saysNotCarriedOut,
+  saysOutcomeUnknown,
+  UNKNOWN_FOR_PERSON,
+} from "@xiongbao/shared/approval-outcomes";
+
 /**
  * What the server puts in front of a refused call's reason.
  *
@@ -145,10 +159,11 @@ export function refusalOf(answer: string | undefined): Refusal | undefined {
   if (answer === undefined) return undefined;
   const marked = answer.startsWith(REFUSAL_MARKER);
   const reason = marked ? answer.slice(REFUSAL_MARKER.length).trim() : answer;
-  // 文件夹工具门把当场抛出的拒绝也包成「没能完成」，剥掉这层再认是不是主人拒绝的那句话。
+  // 文件夹工具门把当场抛出的拒绝也包成「没能完成」，电脑工具包成 `{ok:false, error}`（主人拒绝过以后，
+  // 员工又要做同样的事），剥掉这层再认是不是主人拒绝的那句话。
   const unwrapped = reason.startsWith(HOST_NOT_COMPLETED)
     ? reason.slice(HOST_NOT_COMPLETED.length)
-    : reason;
+    : (bareError(reason) ?? reason);
   if (unwrapped.trim() === DECLINED_BY_PERSON)
     return { reason: DECLINED_FOR_PERSON, declined: true };
   return marked ? { reason, declined: false } : undefined;
@@ -244,5 +259,158 @@ export function toolResultFailed(result: string | undefined): boolean {
     answer.startsWith("The vendor reported an error:") ||
     answer.startsWith("That tool could not be called") ||
     answer.startsWith(HOST_NOT_COMPLETED)
+  );
+}
+
+/** 一步的结局：做成了、没做成，或者没人知道做成没有。 */
+export type StepOutcome = "done" | "failed" | "unknown";
+
+/** 只看不动的两个桌面工具，画法在 `computer-tools.tsx`；其余的桌面工具都会动那台电脑。 */
+const DESKTOP_READS: ReadonlySet<string> = new Set([
+  "computer_desktop_windows",
+  "computer_desktop_snapshot",
+]);
+
+/** 在主人电脑桌面上动手的一步：点击、输入、按键、滚动、拖动、切换、启动、剪贴板。 */
+export function isDesktopStep(name: string): boolean {
+  return name.startsWith("computer_desktop_") && !DESKTOP_READS.has(name);
+}
+
+/** 整条答复就是一个 JSON 对象时的那个对象。 */
+function objectIn(answer: string): Record<string, unknown> | undefined {
+  if (!answer.trimStart().startsWith("{")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(answer);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 整条答复只是 `{ok:false, error}` 时的那句 error：我们自己的工具抛错时就这么答，没有别的内容。
+ * 工具说了不知道做成没有的，再带一个 `outcomeUnknown`。
+ */
+function bareError(answer: string): string | undefined {
+  const { ok, error, outcomeUnknown: _, ...rest } = objectIn(answer) ?? {};
+  return ok === false &&
+    typeof error === "string" &&
+    error.trim() &&
+    Object.keys(rest).length === 0
+    ? error
+    : undefined;
+}
+
+/** 本机应用自己说这次调用失败了：服务器原样带回它的答复，外层仍是 `ok: true`。 */
+export function appCallFailed(name: string, result: unknown): boolean {
+  return (
+    name === "computer_app_call" &&
+    typeof result === "object" &&
+    result !== null &&
+    (result as { isError?: unknown }).isError === true
+  );
+}
+
+/** 本机应用的答复里的文字部分。 */
+export function appCallText(result: unknown): string | undefined {
+  const { content } = (result ?? {}) as { content?: unknown };
+  if (!Array.isArray(content)) return undefined;
+  const text = content
+    .map((part) => (part as { text?: unknown } | null)?.text)
+    .filter((part): part is string => typeof part === "string")
+    .join("\n")
+    .trim();
+  return text || undefined;
+}
+
+/** 只看不动的几步：没等到结果就是没看成，再看一次也没有坏处，不说「不确定」。 */
+const ONLY_LOOKS: ReadonlySet<string> = new Set([
+  ...DESKTOP_READS,
+  "computer_desktop_wait",
+  "computer_desktop_clipboard_read",
+  "computer_read",
+  "computer_snapshot",
+  "computer_screenshot",
+  "computer_list_files",
+  "computer_read_file",
+  "computer_grep",
+  "computer_glob",
+  "computer_apps",
+  "host_list_folders",
+  "host_list_files",
+  "host_read_file",
+  "git_diff_summary",
+]);
+
+/** 在电脑、文件夹、仓库上动手，或者调用别家应用的一步：停下时请求可能已经到了那边。 */
+const ACTS_ELSEWHERE = /^(computer_|host_|git_|mcp__|open_pull_request$)/;
+
+/**
+ * 服务端的一步到底做成了没有。
+ *
+ * 在 {@link toolResultFailed} 之外再认这几样，以前它们都画成打了勾的「在你电脑上点击了」：
+ * - 自己的工具答 `ok: false`（连接器的答复是别人的格式，不在此列），或者本机应用说自己失败了；
+ * - 审批服务说这一步没有执行（`Not done` / `Not run`），或者不知道结果；
+ * - 这一步还没等到结果，服务就重启了、主人按了停止、或者时间到了。会改东西的，请求可能已经到了，说
+ *   「没有成功」会让人再做一遍，所以算不知道；
+ * - 桌面上动手的一步，只有答了 `ok: true`、或者主人自己做了，才算做了。它没做成时的答复有好几种
+ *   说法（批准作废、电脑关着、断线、设备拒绝），以后还会多，所以认「做了」，不去数「没做」。
+ *
+ * 拒绝和 {@link toolResultFailed} 一样由 {@link refusalOf} 先认走。
+ */
+export function stepOutcome(
+  name: string,
+  result: string | undefined,
+): StepOutcome {
+  if (result === undefined) return "done";
+  const answer = asText(result);
+  const own = objectIn(answer);
+  if (appCallFailed(name, own)) return "failed";
+  const { ok, outcomeUnknown } = own ?? {};
+  if (ok === true || doneByPerson(answer)) return "done";
+  const error = bareError(answer);
+  const mayHaveActed = !ONLY_LOOKS.has(name);
+  if (error === CUT_OFF_BEFORE_START) return "failed";
+  if (error === CUT_OFF_BY_STOP || error === CUT_OFF_BY_TIME)
+    return mayHaveActed && ACTS_ELSEWHERE.test(name) ? "unknown" : "failed";
+  if (
+    error === CUT_OFF_BY_RESTART ||
+    (error !== undefined && outcomeUnknown === true)
+  )
+    return mayHaveActed ? "unknown" : "failed";
+  const notDone =
+    toolResultFailed(result) ||
+    saysNotCarriedOut(answer) ||
+    isDesktopStep(name) ||
+    (ok === false && !name.startsWith("mcp__") && !name.startsWith("acp/")) ||
+    answer.trim() === NOT_DONE ||
+    answer.trim() === OUTCOME_UNKNOWN ||
+    answer.startsWith("Not done: ") ||
+    answer.startsWith("Not run: ");
+  if (!notDone) return "done";
+  return mayHaveActed && saysOutcomeUnknown(answer) ? "unknown" : "failed";
+}
+
+/**
+ * 没做成的一步，展开后给主人看的话：审批服务那句话的中文版；桌面上的一步、或者整条答复只有 `error`
+ * 一句的，再把那一句从 JSON 里取出来；本机应用说的是它自己的话。别的答复原样返回，它可能还带着输出，
+ * 不能只剩一句。
+ */
+export function outcomeWords(
+  name: string,
+  outcome: StepOutcome,
+  answer: string,
+): string {
+  if (outcome === "unknown")
+    return name.startsWith("computer_") || name.startsWith("host_")
+      ? UNKNOWN_FOR_PERSON
+      : outcomeForPerson(OUTCOME_UNKNOWN);
+  const own = objectIn(answer);
+  if (appCallFailed(name, own)) return appCallText(own) ?? answer;
+  const error = isDesktopStep(name) ? own?.error : bareError(answer);
+  return outcomeForPerson(
+    typeof error === "string" && error.trim() ? error : answer,
   );
 }

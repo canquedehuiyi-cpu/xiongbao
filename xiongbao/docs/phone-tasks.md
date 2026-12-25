@@ -129,14 +129,18 @@ AIGC 在账号注销、停用、重新启用后来说一声，这边立刻回查
 | 看不出的：在聊天软件里建的，或者 0015 以前的旧程序建的，不管建得多早 | 暂停，正在跑的停下 |
 | 手机派来的 | 取消 |
 
-例行任务、自动任务、长期目标和正在跑的流程都按这个来。停在等本人决定的流程不动。暂停时配置和历史都留着，排着队还没开工的作废。桌面端的登录和授权它的那次浏览器登录算同一种。
+例行任务、自动任务、长期目标、主动巡检、员工心跳和正在跑的流程都按这个来。正在跑的流程停在当时那一步，写明原因，可以用原来的登录重试。员工给自己安排的一次性跟进作废，写明原因。
+
+停在等本人决定的流程不动，继续等：只有本人用原来的登录回答或批准才接着跑，熊宝账号恢复或换绑以后也一样。拒绝不用复核。暂停时配置和历史都留着，排着队还没开工的作废。桌面端的登录和授权它的那次浏览器登录算同一种。
 
 断开那一刻已经批准、还没执行的动作，退回等本人重新批准，卡片上写明原因，动作和记录都留着（`server/src/approvals/reopen.ts`）；因那次批准立下的「以后都允许」一起作废。
 
 暂停的不会自己恢复，由本人复核后一件一件恢复：网页在「设置 › 账户与外观」的「熊宝账号」里列出来，写明原因，「自主工作」顶上也有提示。用的是这两个接口（`server/src/xiongbao-account/paused-work.ts`，要登录）：
 
-- `GET /api/xiongbao-account/paused-work` 答 `{ items, canResume }`。每件有 `kind`（`routine`、`automation`、`goal`）、`id`、`title`、`instruction`、`agentId`、`schedule`（`{ cron, timezone }` 或 `null`）、`reason`（`xiongbao` 或 `unknown`）和 `pausedAt`。本人自己关的不在里面。`pausedAt` 是 `null` 的刚好撞上断开、还没关掉，到点也不会开工。
+- `GET /api/xiongbao-account/paused-work` 答 `{ items, canResume }`。每件有 `kind`（`routine`、`automation`、`goal`、主动巡检 `check_in`、员工心跳 `heartbeat`，心跳的 `id` 就是员工的 id）、`id`、`title`、`instruction`、`agentId`、`schedule`（`{ cron, timezone }` 或 `null`）、`intervalMinutes`（巡检和心跳隔多少分钟，别的是 `null`）、`reason`（`xiongbao` 或 `unknown`）和 `pausedAt`。本人自己关的不在里面。`pausedAt` 是 `null` 的刚好撞上断开、还没关掉，到点也不会开工。
 - `POST /api/xiongbao-account/paused-work/resume`，正文 `{ kind, id }`，答 `{ nextRunAt }`，没有定时的是 `null`。只认原来的登录，否则 403 `own_sign_in`；已经不在列表里 404 `not_paused`；超过数量上限、已过截止日期等 409 `refused`，`error` 可以直接给人看；正文不对 400。
+
+在各自的页面上用普通开关打开，也只认原来的登录，熊宝账号恢复或换绑以后也一样；改内容、改时间不会把它打开。
 
 恢复就是补上原来登录的授权，以后熊宝账号再断开、换绑都不停它，除非又用熊宝账号改过。恢复后只等下一次，停着时错过的不补，错过的一次性触发记成错过。
 
@@ -146,6 +150,9 @@ AIGC 在账号注销、停用、重新启用后来说一声，这边立刻回查
     UPDATE automations SET signed_in_with = NULL;
     UPDATE responsibilities SET signed_in_with = NULL;
     UPDATE group_task_runs SET signed_in_with = NULL;
+    UPDATE proactive_settings SET signed_in_with = NULL;
+    UPDATE agents SET configuration = configuration #- '{heartbeat,signedInWith}' WHERE configuration -> 'heartbeat' IS NOT NULL;
+    UPDATE work_items SET payload = payload - 'signedInWith' WHERE kind = 'bot.wakeup' AND finished_at IS NULL;
 
 注销有可恢复的期限，长短由 AIGC 定。期限内 `user` 答 `disabled: true, deleted: true`；恢复了就答正常账号；到期后一直答 `disabled: true, deleted: true, expired: true`，不会改成 404。已停用的账号每天回查一次，恢复或到期的通知丢了，最多晚一天补上。连不上 AIGC 时什么都不改。
 

@@ -1554,7 +1554,7 @@ const OUTBOUND_VERB_SCAN = new RegExp(
  * 不管它们。只按前缀认不够：管理员可以把自定义 MCP 服务器叫做 `host`，所以经插件调用路径来的
  * 工具由调用处标明（`subject.connector`），不看名字。
  */
-const OWN_COMPUTER_TOOLS = /^(computer_|host\/)/;
+export const OWN_COMPUTER_TOOLS = /^(computer_|host\/)/;
 
 /**
  * 工具名拆成小写单词，分隔符是 `_`、`-`、`.`、`/`、空白或大小写边界：

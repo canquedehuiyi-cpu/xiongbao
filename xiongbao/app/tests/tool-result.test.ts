@@ -1,4 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import {
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  CUT_OFF_BY_RESTART,
+  CUT_OFF_BY_STOP,
+  CUT_OFF_BY_TIME,
+  HANDLED_BY_PERSON,
+  notCarriedOut,
+  OUTCOME_UNKNOWN,
+  UNKNOWN_FOR_PERSON,
+} from "@xiongbao/shared/approval-outcomes";
+import { desktopMessage } from "@xiongbao/shared/desktop-control";
 import { HANDED_OVER, PUT_TO } from "../src/lib/copilot/markers";
 import {
   asText,
@@ -7,8 +19,10 @@ import {
   DECLINED_FOR_PERSON,
   flaggedFailure,
   forDisplay,
+  outcomeWords,
   refusalOf,
   saidItWentAhead,
+  stepOutcome,
   toolResultFailed,
   unofferedTool,
 } from "../src/lib/plugins/tool-result";
@@ -161,6 +175,160 @@ describe("telling a failed tool from a successful one", () => {
 });
 
 /*
+ * 一步到底做成了没有。桌面上动手的一步以前没做成也画成打了勾的「在你电脑上点击了」：
+ * 下面四种没做成的答复，都是服务端和设备端真实的说法。
+ */
+describe("whether a step was done", () => {
+  const CLICK = "computer_desktop_click_at";
+  const voided =
+    "这次批准已经不算数了：批准之后电脑重新连接过服务器，或者过了 15 分钟还没开始。这一步没有执行；还需要的话请重新发起。";
+  const cut =
+    "The connection to the machine went away; the action outcome is unknown.";
+
+  test("a click whose approval no longer counted was not done", () => {
+    expect(stepOutcome(CLICK, JSON.stringify(voided))).toBe("failed");
+    expect(outcomeWords(CLICK, "failed", voided)).toBe(voided);
+  });
+
+  test("a click on a computer that was off was not done", () => {
+    const off = notCarriedOut("The machine is not connected.");
+    expect(stepOutcome(CLICK, JSON.stringify(off))).toBe("failed");
+    expect(outcomeWords(CLICK, "failed", off)).toStartWith("没有执行：");
+  });
+
+  test("a click whose answer was lost is unknown, neither done nor failed", () => {
+    for (const said of [
+      cut,
+      OUTCOME_UNKNOWN,
+      JSON.stringify({ ok: false, error: desktopMessage("outcome_unknown") }),
+    ]) {
+      expect(stepOutcome(CLICK, said)).toBe("unknown");
+      expect(outcomeWords(CLICK, "unknown", said)).toBe(UNKNOWN_FOR_PERSON);
+    }
+  });
+
+  test("a click the computer refused was not done, and says why", () => {
+    const refused = JSON.stringify({
+      ok: false,
+      error: desktopMessage("stopped"),
+    });
+    expect(stepOutcome(CLICK, refused)).toBe("failed");
+    expect(outcomeWords(CLICK, "failed", refused)).toBe(
+      desktopMessage("stopped"),
+    );
+  });
+
+  test("a click that went through, or that the person did, was done", () => {
+    const done = JSON.stringify({ ok: true, physical: true, note: "x" });
+    expect(stepOutcome(CLICK, done)).toBe("done");
+    expect(stepOutcome(CLICK, JSON.stringify(done))).toBe("done");
+    expect(stepOutcome(CLICK, HANDLED_BY_PERSON)).toBe("done");
+    // Still running: nothing to say yet.
+    expect(stepOutcome(CLICK, undefined)).toBe("done");
+  });
+
+  test("any own tool that answers ok:false failed; a connector's own format is left alone", () => {
+    const no = JSON.stringify({ ok: false, error: "no such branch" });
+    expect(stepOutcome("git_push", no)).toBe("failed");
+    expect(outcomeWords("git_push", "failed", no)).toBe("no such branch");
+    // Not cut down to the one sentence when the answer carries its output too.
+    const more = JSON.stringify({ ok: false, error: "exit 1", stdout: "3 ok" });
+    expect(outcomeWords("git_push", "failed", more)).toBe(more);
+    expect(stepOutcome("mcp__chat__post", no)).toBe("done");
+    expect(stepOutcome("git_push", "Pushed.")).toBe("done");
+    expect(
+      stepOutcome("mcp__chat__post", "The vendor reported an error: x"),
+    ).toBe("failed");
+  });
+
+  test("a step cut off by a restart, a Stop or the turn's time may have happened when it reached a computer or an app", () => {
+    const answered = (error: string) => JSON.stringify({ ok: false, error });
+    const send = "mcp__composio-gmail__GMAIL_SEND_EMAIL";
+    for (const cutOff of [CUT_OFF_BY_STOP, CUT_OFF_BY_TIME])
+      for (const name of [
+        CLICK,
+        "computer_app_call",
+        "computer_run_command",
+        "computer_write_file",
+        "computer_click",
+        "git_commit",
+        "host_exec",
+        send,
+      ])
+        expect([name, stepOutcome(name, answered(cutOff))]).toEqual([
+          name,
+          "unknown",
+        ]);
+    expect(stepOutcome(send, answered(CUT_OFF_BY_RESTART))).toBe("unknown");
+    expect(stepOutcome("git_push", answered(CUT_OFF_BY_RESTART))).toBe(
+      "unknown",
+    );
+    // Looking something up changes nothing: it just did not come back.
+    for (const name of ["web_search", "host_read_file", "computer_read_file"])
+      expect([name, stepOutcome(name, answered(CUT_OFF_BY_STOP))]).toEqual([
+        name,
+        "failed",
+      ]);
+    // Nor does a call the Bot was still writing when the turn stopped, whatever it was for.
+    for (const name of [CLICK, "computer_run_command", send])
+      expect([name, stepOutcome(name, answered(CUT_OFF_BEFORE_START))]).toEqual(
+        [name, "failed"],
+      );
+    // Only a step on the person's computer sends them there to look.
+    expect(outcomeWords(CLICK, "unknown", "")).toContain("请在电脑上看一眼");
+    expect(outcomeWords(send, "unknown", "")).toBe(
+      "已经开始执行，但熊宝无法确定它是否完成，没有再执行一次。",
+    );
+  });
+
+  test("a step whose tool says it may have happened is unknown, whatever its words", () => {
+    const said = JSON.stringify({
+      ok: false,
+      error: "「Notes」在 60 秒内没有返回。",
+      outcomeUnknown: true,
+    });
+    expect(stepOutcome("computer_app_call", said)).toBe("unknown");
+    expect(stepOutcome("computer_apps", said)).toBe("failed");
+  });
+
+  test("an approved step whose work ran out of tries was not done, as it says now and as it said up to 0.2.28", () => {
+    const send = "mcp__composio-gmail__GMAIL_SEND_EMAIL";
+    for (const said of [
+      notCarriedOut("the disk is full"),
+      "This action could not be carried out: the disk is full. It was not run by this recovery attempt.",
+    ]) {
+      expect(stepOutcome(send, said)).toBe("failed");
+      expect(outcomeWords(send, "failed", said)).toBe(
+        "没有执行：这一步没能完成（the disk is full）。",
+      );
+    }
+  });
+
+  test("a local app that says its own call failed failed, in the app's words", () => {
+    const answer = JSON.stringify({
+      ok: true,
+      isError: true,
+      content: [{ type: "text", text: "No such note." }],
+    });
+    expect(stepOutcome("computer_app_call", answer)).toBe("failed");
+    expect(outcomeWords("computer_app_call", "failed", answer)).toBe(
+      "No such note.",
+    );
+    expect(stepOutcome("computer_app_call", JSON.stringify({ ok: true }))).toBe(
+      "done",
+    );
+  });
+
+  test("the approval service's sentences are the person's own, also inside a tool's envelope", () => {
+    const waiting = JSON.stringify({ ok: false, error: ALREADY_WAITING });
+    expect(stepOutcome("computer_run_command", waiting)).toBe("failed");
+    expect(outcomeWords("computer_run_command", "failed", waiting)).toBe(
+      "这一步已经在等你答复了。",
+    );
+  });
+});
+
+/*
  * 调用了自己没有的工具。只认运行时自己的两种原话：AI SDK 的 NoSuchToolError
  * （本仓库 node_modules 里的 ai 包可查到原文），以及 LangGraph 预置 ToolNode 的报错。
  */
@@ -228,6 +396,10 @@ describe("a step that was refused or declined", () => {
       refusalOf(
         `That host operation could not be completed: ${DECLINED_BY_PERSON}`,
       ),
+    ).toEqual({ reason: DECLINED_FOR_PERSON, declined: true });
+    // The computer tools' own envelope, for a repeat of what the person said no to.
+    expect(
+      refusalOf(JSON.stringify({ ok: false, error: DECLINED_BY_PERSON })),
     ).toEqual({ reason: DECLINED_FOR_PERSON, declined: true });
     // Any other folder failure is a failure, not a refusal.
     expect(

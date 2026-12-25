@@ -449,10 +449,7 @@ test("promote still never moves an immutable tag to another digest", () => {
     const tools = stubs({
       docker: `case "$3" in
   inspect)
-    case "$4" in
-      *:latest) echo "ERROR: $4: not found" >&2; exit 1 ;;
-      *) ${existingDigest ? `echo ${existingDigest}` : `echo "ERROR: $4: not found" >&2; exit 1`} ;;
-    esac ;;
+    ${existingDigest ? `echo ${existingDigest}` : `echo "ERROR: $4: not found" >&2; exit 1`} ;;
   create) exit 0 ;;
   *) exit 2 ;;
 esac`,
@@ -473,7 +470,6 @@ esac`,
           REPOSITORY,
           DIGEST: D1,
           TAG: "v0.2.17",
-          PRERELEASE: "true",
           GITHUB_SHA: SHA,
         },
       },
@@ -492,6 +488,116 @@ esac`,
   expect(moved.status).not.toBe(0);
   expect(moved.log).toContain("refusing to move it");
   expect(moved.created).toBe(false);
+});
+
+test("latest moves last, after Gate 7, and never back to an older release", () => {
+  const job = release.jobs.latest;
+  expect(job.needs).toEqual(["tag-check", "image", "g7-linux"]);
+  expect(job.if).toContain("needs.g7-linux.result == 'success'");
+  expect(job.if).toContain("needs.tag-check.outputs.prerelease == 'false'");
+  expect(job.if).toContain("!inputs.dry_run");
+  expect(job.permissions).toEqual({ contents: "read", packages: "write" });
+  // Nothing else writes it.
+  for (const [name, other] of Object.entries(release.jobs))
+    if (name !== "latest")
+      expect([name, JSON.stringify(other).includes(":latest")]).toEqual([
+        name,
+        false,
+      ]);
+  const latest = (tag, published) => {
+    const tools = stubs({
+      gh: `printf '%s\\n' ${published.join(" ")}`,
+      docker: `case "$3" in inspect) echo ${D1} ;; esac`,
+    });
+    const result = run(
+      release,
+      "latest",
+      "latest",
+      {
+        GH_TOKEN: "t",
+        GITHUB_REPOSITORY: "o/r",
+        REPOSITORY,
+        DIGEST: D1,
+        TAG: tag,
+      },
+      tools.path,
+    );
+    return {
+      status: result.status,
+      log: result.log,
+      created: tools.calls().filter((c) => c.includes("imagetools create")),
+    };
+  };
+  const published = ["v0.2.10", "v0.2.9", "v0.2.2"];
+  const newest = latest("v0.2.10", published);
+  expect(newest.status).toBe(0);
+  expect(newest.created).toEqual([
+    `docker buildx imagetools create --tag ${REPOSITORY}:latest ${REPOSITORY}@${D1}`,
+  ]);
+  const old = latest("v0.2.9", published);
+  expect(old.status).toBe(0);
+  expect(old.created).toEqual([]);
+  expect(old.log).toContain("v0.2.10 is the newest release");
+});
+
+test("no version gets its tag before the upgrade, the way back and the restore were rehearsed on it", () => {
+  const { steps } = release.jobs["verify-digest"];
+  const rehearsal = steps.find((s) =>
+    s.run?.includes("release-rollback-rehearsal.sh"),
+  );
+  expect(rehearsal.if).toBeUndefined();
+  expect(rehearsal["continue-on-error"]).toBeUndefined();
+  expect(rehearsal.run).toContain("last-release-image.sh");
+  expect(rehearsal.run).toContain('"$REFERENCE"');
+  expect(release.jobs.promote.needs).toContain("verify-digest");
+});
+
+test("the last release is the newest published one, or the newest older than the version named", () => {
+  const releases = ["v0.2.10", "v0.2.9", "device-v0.2.11", "v0.2.11-rc.1"];
+  const last = (version, reference = `${REPOSITORY}@${D1}`) => {
+    // gh's own --jq drops drafts, candidates and device releases; jq stands in for it here.
+    const list = join(scratch(), "releases.json");
+    writeFileSync(
+      list,
+      JSON.stringify(
+        releases.map((tag_name) => ({
+          tag_name,
+          draft: false,
+          prerelease: tag_name.includes("-rc"),
+        })),
+      ),
+    );
+    const tools = stubs({
+      gh: `if [ "$1" = api ]; then jq -r "$4" ${list}; else echo "$3" >&2; echo '{"ghcr":{"reference":"${reference}"}}' > "\${@: -1}/container-images.json"; fi`,
+    });
+    return spawnSync(
+      "bash",
+      [
+        join(root, "xiongbao/scripts/ci/last-release-image.sh"),
+        ...(version ? [version] : []),
+      ],
+      {
+        encoding: "utf8",
+        env: { PATH: tools.path, GITHUB_REPOSITORY: "o/r", GH_TOKEN: "t" },
+      },
+    );
+  };
+  for (const [version, tag] of [
+    [undefined, "v0.2.10"],
+    ["0.2.11", "v0.2.10"],
+    ["v0.2.10", "v0.2.9"],
+    ["0.2.11-rc.2", "v0.2.10"],
+  ]) {
+    const found = last(version);
+    expect([version, found.status, found.stdout.trim()]).toEqual([
+      version,
+      0,
+      `${REPOSITORY}@${D1}`,
+    ]);
+    expect(found.stderr).toContain(`last release: ${tag}\n`);
+  }
+  expect(last("0.2.9").status).not.toBe(0);
+  expect(last(undefined, "docker.io/other@sha256:x").status).not.toBe(0);
 });
 
 // ---- G7 installs the public GHCR image ----
@@ -569,6 +675,7 @@ const device = load("device-release.yml");
 const DEVICE_REPO_LEVEL_VARS = [
   "DEVICE_RELEASE_MACOS",
   "DEVICE_RELEASE_REQUIRE_SIGNED",
+  "DEVICE_UPDATER_NEXT_PUBKEY",
   "DEVICE_UPDATER_PUBKEY",
 ];
 

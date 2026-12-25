@@ -36,6 +36,7 @@ import {
   teamReviewerGuidance,
   teamSettingsColumns,
 } from "./extra-columns";
+import { linesOf } from "./lines";
 import {
   type ApprovalAction,
   ApprovalNotFoundError,
@@ -426,7 +427,11 @@ export function createApprovalStore(
             .values({
               kind: "approval.resume",
               key: id,
-              payload: { ownerUserId: owner, approvalId: id },
+              payload: {
+                ownerUserId: owner,
+                approvalId: id,
+                ...linesOf(owner, request.action),
+              },
             })
             .onConflictDoNothing();
           await tx.execute(
@@ -1057,7 +1062,11 @@ function createPolicyStore(
             .values({
               kind: "approval.resume",
               key: request.id,
-              payload: { ownerUserId: owner, approvalId: request.id },
+              payload: {
+                ownerUserId: owner,
+                approvalId: request.id,
+                ...linesOf(owner, request.action),
+              },
             })
             .onConflictDoNothing();
           await tx.execute(

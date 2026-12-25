@@ -73,6 +73,14 @@ test("any other step not done keeps why, and loses the Bot's next step", () => {
   );
 });
 
+test("what an approved step that ran out of tries said until 0.2.28 still reads in the person's words", () => {
+  expect(
+    outcomeForPerson(
+      "This action could not be carried out: disk full. try later. It was not run by this recovery attempt.",
+    ),
+  ).toBe("没有执行：这一步没能完成（disk full. try later）。");
+});
+
 test("a boundary's or the computer's own sentence is already for a person, and is left as it is", () => {
   const boundary = "Commands that delete files are not allowed here.";
   expect(outcomeForPerson(boundary)).toBe(boundary);

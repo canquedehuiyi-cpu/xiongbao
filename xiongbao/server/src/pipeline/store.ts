@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   WAKERFLOW_MAX_NESTING,
   WAKERFLOW_MAX_STEPS,
@@ -22,6 +22,8 @@ import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import {
   arrangedNow,
+  FLOW_CUT_REASON,
+  FLOW_REVIEW_NEEDED,
   signInOfWork,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
@@ -126,6 +128,14 @@ export class PipelineValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "PipelineValidationError";
+  }
+}
+
+/** 熊宝账号断开后，停着等本人决定的运行，这次来答的不是本人原来的登录。 */
+export class PipelineReviewNeededError extends Error {
+  constructor() {
+    super(FLOW_REVIEW_NEEDED);
+    this.name = "PipelineReviewNeededError";
   }
 }
 
@@ -380,6 +390,7 @@ type RunRow = {
   parentRunId: string | null;
   parentStepId: string | null;
   signedInWith: string | null;
+  accountPausedAt: Date | null;
   /** What this process last wrote, so the next change is compared with it and not with the read. */
   written?: { status: string; steps: StepRecord[] };
 };
@@ -467,6 +478,7 @@ export function createPipelineStore(options: {
         parentRunId: groupTaskRuns.parentRunId,
         parentStepId: groupTaskRuns.parentStepId,
         signedInWith: groupTaskRuns.signedInWith,
+        accountPausedAt: groupTaskRuns.accountPausedAt,
       })
       .from(groupTaskRuns)
       .where(
@@ -513,6 +525,7 @@ export function createPipelineStore(options: {
       parentRunId: row.parentRunId ?? null,
       parentStepId: row.parentStepId ?? null,
       signedInWith: row.signedInWith,
+      accountPausedAt: row.accountPausedAt,
     };
   }
 
@@ -691,6 +704,10 @@ export function createPipelineStore(options: {
     }
     return true;
   }
+
+  /** 停着的时候断开过、还没经本人用原来的登录复核的。恢复或换绑以后也算。 */
+  const needsReview = (run: RunRow) =>
+    run.accountPausedAt !== null && run.signedInWith !== "own";
 
   const outcome = (run: RunRow): RunOutcome => ({
     status: run.status as RunOutcome["status"],
@@ -1209,6 +1226,8 @@ export function createPipelineStore(options: {
     async advance(input: {
       tenantId: string;
       runId: string;
+      /** Stop once a step has finished its work, with the run left `running` for the caller to drive on. */
+      oneStep?: boolean;
     }): Promise<RunOutcome> {
       const run = await readRun(input.tenantId, input.runId);
       if (!run) throw new PipelineNotFoundError("这个工作区里没有这次运行。");
@@ -1254,7 +1273,8 @@ export function createPipelineStore(options: {
       }
       // 重启后由巡查接着跑的，也按这次运行自己的来源算，不算巡查的。
       const signIn = await signInOfWork(database, input.tenantId, run);
-      if (signIn.cut) return store.abort(input);
+      if (signIn.cut || needsReview(run))
+        return store.abort({ ...input, reason: FLOW_CUT_REASON });
       const runAsRun = <T>(work: () => T): T =>
         runAsTenant(input.tenantId, () =>
           withWorkSignIn(input.tenantId, signIn.via, work),
@@ -1759,6 +1779,8 @@ export function createPipelineStore(options: {
               return currentOutcome(input.tenantId, input.runId);
             }
             await closeCard(input.tenantId, runRef, false, input.runId);
+            if (input.oneStep && cursor < records.length)
+              return { status: "running", cursor, steps: records };
             continue;
           }
 
@@ -1970,15 +1992,31 @@ export function createPipelineStore(options: {
     async abort(input: {
       tenantId: string;
       runId: string;
+      /**
+       * 不是本人按的停，是系统替他停的：写在停下的那一步上，整次算失败而不算中止，本人才看得到原因，
+       * 也才能从这一步重试。
+       */
+      reason?: string;
     }): Promise<RunOutcome> {
       const run = await readRun(input.tenantId, input.runId);
       if (!run) throw new PipelineNotFoundError("这个工作区里没有这次运行。");
       if (terminal(run)) return outcome(run);
-      const records = run.steps.map((record) =>
-        stepIsSettled(record.state)
-          ? record
-          : { ...record, state: "aborted" as const },
-      );
+      const { reason } = input;
+      const records = run.steps.map((record, at): StepRecord => {
+        if (stepIsSettled(record.state)) return record;
+        if (reason === undefined) return { ...record, state: "aborted" };
+        return at === run.cursor
+          ? {
+              ...record,
+              state: "failed",
+              error: reason,
+              approvalId: undefined,
+              question: undefined,
+            }
+          : record;
+      });
+      const status = reason === undefined ? "aborted" : "failed";
+      const cursor = reason === undefined ? records.length : run.cursor;
       /*
        * Anything still open is closed, and "still open" includes the step parked on an approval: the
        * person has just said the run is over, so a card asking them to decide something they have
@@ -1989,11 +2027,7 @@ export function createPipelineStore(options: {
         !(await writeRun(
           input.tenantId,
           input.runId,
-          {
-            cursor: records.length,
-            status: "aborted",
-            steps: records,
-          },
+          { cursor, status, steps: records },
           run,
         ))
       ) {
@@ -2003,7 +2037,7 @@ export function createPipelineStore(options: {
       for (const record of run.steps) {
         if (record.childRunId && !stepIsSettled(record.state))
           await store
-            .abort({ tenantId: input.tenantId, runId: record.childRunId })
+            .abort({ ...input, runId: record.childRunId })
             .catch(() => undefined);
       }
       for (const record of run.steps) {
@@ -2019,7 +2053,43 @@ export function createPipelineStore(options: {
         }
       }
       await closeParent(run, input.tenantId, true);
-      return { status: "aborted", cursor: records.length, steps: records };
+      return { status, cursor, steps: records };
+    },
+
+    /**
+     * 本人来答一个停着的运行之前问。熊宝账号断开过，来源不是原来登录的运行不能接着跑；本人用原来的登录来答，
+     * 就是复核过了：这次运行和等着它的上级都改记成 `own`。不是的话抛 {@link PipelineReviewNeededError}，
+     * 什么都不动，运行照样停着等。
+     */
+    async review(input: { tenantId: string; runId: string }): Promise<void> {
+      const { tenantId } = input;
+      const cut: string[] = [];
+      let next: string | null = input.runId;
+      for (let level = 0; next && level <= WAKERFLOW_MAX_NESTING; level += 1) {
+        const run = await readRun(tenantId, next);
+        if (run?.status !== "awaiting_action") break;
+        // 上级和下级不一定同一个来源：每个都问，断开的才改。
+        if (
+          needsReview(run) ||
+          (await signInOfWork(database, tenantId, run)).cut
+        )
+          cut.push(run.id);
+        next = run.parentRunId;
+      }
+      if (cut.length === 0) return;
+      if ((await arrangedNow(tenantId)) !== "own")
+        throw new PipelineReviewNeededError();
+      await runAsTenant(tenantId, async () =>
+        database
+          .update(groupTaskRuns)
+          .set({ signedInWith: "own", accountPausedAt: null })
+          .where(
+            and(
+              eq(groupTaskRuns.tenantId, tenantId),
+              inArray(groupTaskRuns.id, cut),
+            ),
+          ),
+      );
     },
 
     async inspect(input: { tenantId: string; runId: string }) {
@@ -2182,6 +2252,11 @@ export function createPipelineStore(options: {
       tenantId: string;
       runId: string;
       approvalId: string;
+      /**
+       * false carries out this step only, and leaves the rest of the plan to the caller's `advance`, as
+       * in {@link resume}: the decision is not held open for hours of steps it has nothing to do with.
+       */
+      drive?: boolean;
     }): Promise<boolean> {
       const run = await readRun(input.tenantId, input.runId);
       if (!run) return false;
@@ -2201,7 +2276,11 @@ export function createPipelineStore(options: {
         ))
       )
         return false;
-      await store.advance({ tenantId: input.tenantId, runId: input.runId });
+      await store.advance({
+        tenantId: input.tenantId,
+        runId: input.runId,
+        oneStep: input.drive === false,
+      });
       return true;
     },
 

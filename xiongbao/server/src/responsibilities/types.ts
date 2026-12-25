@@ -151,6 +151,8 @@ export type Responsibility = ResponsibilityInput & {
   lastResult: string | null;
   /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
   signedInWith?: string | null;
+  /** 熊宝账号断开时替本人停的时间。 */
+  accountPausedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
   completedAt: Date | null;

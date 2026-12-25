@@ -110,5 +110,19 @@
         "retry": "safe"
       }
     }
+  },
+  "FOCUS_NOT_SETTLED": {
+    "version": "2.6",
+    "ok": false,
+    "command": "focus-window",
+    "error": {
+      "code": "ACTION_FAILED",
+      "message": "Window focus did not settle on the requested window",
+      "suggestion": "Run 'list-windows' to refresh window IDs, then retry.",
+      "disposition": {
+        "delivery": "unknown",
+        "retry": "unknown"
+      }
+    }
   }
 }

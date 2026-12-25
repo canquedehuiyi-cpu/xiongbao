@@ -615,9 +615,12 @@ test("the owner's run gets the four write tools; a teammate's and a catalogue Bo
       tool.definition.parameters as {
         properties?: Record<string, { pattern?: string; default?: unknown }>;
         additionalProperties?: boolean;
+        required?: string[];
       },
     ]),
   );
+  const requiredOf = (name: string) =>
+    [...(params[name]?.required ?? [])].sort();
   const keysOf = (name: string) =>
     Object.keys(params[name]?.properties ?? {}).sort();
   expect(keysOf("computer_desktop_click")).toEqual(["ref"]);
@@ -629,6 +632,15 @@ test("the owner's run gets the four write tools; a teammate's and a catalogue Bo
   expect(params.computer_desktop_type?.properties?.mode?.default).toBe(
     "replace",
   );
+  // 有默认值的参数不算必填：运行时按这份 schema 核对调用，写成必填，照描述省略它的调用就进不了工具。
+  expect(requiredOf("computer_desktop_type")).toEqual(["ref", "text"]);
+  expect(requiredOf("computer_desktop_click_at")).toEqual([
+    "snapshotId",
+    "windowId",
+    "x",
+    "y",
+  ]);
+  expect(requiredOf("computer_desktop_scroll")).toEqual(["direction"]);
 
   // Arguments the schema refuses never leave the tool: the parse fails before the gateway is asked.
   const refusedBySchema = async (

@@ -24,6 +24,7 @@ import { proactiveCheckInRuns } from "../db/schema/proactive";
 import { lockDefaults } from "../memory/defaults";
 import { runAsTenant } from "../tenant/context";
 import type { WorkQueue } from "../work/queue";
+import { afterEdit, arrangedNow, mayReopen } from "../xiongbao-account/sign-in";
 import {
   HEARTBEAT_KIND,
   type HeartbeatPayload,
@@ -42,7 +43,10 @@ export type HeartbeatRead = {
 
 export type HeartbeatApplied =
   | { ok: true; settings: HeartbeatSettings; scheduledFor: Date | null }
-  | { ok: false; why: "not_found" | "external" | "not_yours" };
+  | {
+      ok: false;
+      why: "not_found" | "external" | "not_yours" | "needs_review";
+    };
 
 export type HeartbeatStore = ReturnType<typeof createHeartbeatStore>;
 
@@ -110,6 +114,9 @@ export function createHeartbeatStore(
       const before = current.heartbeat;
       const enabled = patch.enabled ?? before?.enabled ?? false;
       const opened = enabled && !before?.enabled;
+      const via = await arrangedNow(ownerUserId);
+      if (opened && !mayReopen(before ?? {}, via))
+        return { ok: false, why: "needs_review" };
       const retimed =
         enabled &&
         patch.intervalMinutes !== undefined &&
@@ -120,6 +127,11 @@ export function createHeartbeatStore(
       const merged: Record<string, unknown> = {
         ...patch,
         ...(enabled ? { chain } : {}),
+        ...(opened
+          ? { signedInWith: via, accountPausedAt: null }
+          : before
+            ? afterEdit(before, via)
+            : {}),
       };
       const rows = await database
         .update(agents)

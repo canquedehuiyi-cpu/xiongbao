@@ -74,6 +74,10 @@ export const proactiveSettings = pgTable(
       .notNull()
       .default("idle"),
     lastError: text("last_error"),
+    /** 凭哪种登录打开的（0017，`xiongbao-account/sign-in.ts`）；空着的看不出。 */
+    signedInWith: text("signed_in_with"),
+    /** 熊宝账号断开时替本人停的时间；重新打开就清空。 */
+    accountPausedAt: timestamp("account_paused_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

@@ -14,7 +14,12 @@ import {
   responsibilityTriggers,
 } from "../db/schema/responsibilities";
 import { workItems } from "../db/schema/work";
-import { afterEdit, arrangedNow } from "../xiongbao-account/sign-in";
+import {
+  afterEdit,
+  arrangedNow,
+  mayReopen,
+  REOPEN_NEEDS_REVIEW,
+} from "../xiongbao-account/sign-in";
 import { NEVER_STARTED, RESPONSIBILITY_RUN_KIND } from "./engine";
 import {
   eventSubject,
@@ -290,6 +295,8 @@ export function createResponsibilityStore(
           throw new ResponsibilityRefusedError(
             "A completed goal can't be resumed. Create a new goal.",
           );
+        if (status === "active" && !mayReopen(existing, via))
+          throw new ResponsibilityRefusedError(REOPEN_NEEDS_REVIEW);
         const [row] = await transaction
           .update(responsibilities)
           .set({

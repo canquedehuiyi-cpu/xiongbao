@@ -1,7 +1,6 @@
 import type { AbstractAgent } from "@ag-ui/client";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { z } from "zod";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { hardModelOf } from "../../shared/hard-model";
@@ -108,6 +107,7 @@ import {
 import { slimComputerGuidance } from "./agents/slim-guidance";
 import { createSubagents, SUBAGENT_HANDED_BACK } from "./agents/subagent";
 import { toolLimitRecorder } from "./agents/tool-limit";
+import { toolParameters } from "./agents/tool-parameters";
 import { serverTurnAdmission } from "./agents/turn-admission";
 import { updatePlanTools } from "./agents/update-plan";
 import {
@@ -118,6 +118,7 @@ import {
 import { createApp } from "./app";
 import { createDecisionWaits } from "./approvals/decision-waits";
 import { createApprovedActionExecutor } from "./approvals/execute";
+import { LEAVE_WITHIN_MS } from "./approvals/lines";
 import { createPersonResponseTick } from "./approvals/person-response-sweep";
 import {
   createApprovalQuestions,
@@ -127,7 +128,10 @@ import {
 } from "./approvals/questions";
 import { takeBackUndone } from "./approvals/reopen";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
-import { createApprovalResumeTick } from "./approvals/resume-sweep";
+import {
+  createApprovalResumeTick,
+  RESUME_WORKERS,
+} from "./approvals/resume-sweep";
 import { loadRuleVocabulary } from "./approvals/rule-vocabulary";
 import { outsideRecheck, withoutAsking } from "./approvals/service";
 import { createApprovalStore } from "./approvals/store";
@@ -494,6 +498,7 @@ import {
 import { createPhoneTaskStore } from "./phone-tasks/store";
 import { phoneTaskToolsNow } from "./phone-tasks/turn-scope";
 import { createActionStepRunner } from "./pipeline/action-step";
+import { createDecisionReview } from "./pipeline/decision-review";
 import { createPipelineRoutes } from "./pipeline/routes";
 import { createPipelineStore } from "./pipeline/store";
 import { createPipelineStepRunner } from "./pipeline/turn-channel";
@@ -802,7 +807,7 @@ import { resolveCrawlService } from "./web/crawl4ai";
 import { resolveSearchProvider } from "./web/search";
 import { WEB_FETCH_REF, WEB_SEARCH_REF, webTools } from "./web/tools";
 import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
-import { repeatAfterEach } from "./work/loop";
+import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
 import { createAccountLinking } from "./xiongbao-account/link";
@@ -822,6 +827,7 @@ import { createAccountSessions } from "./xiongbao-account/session";
 import {
   configureSignIn,
   createSignInOfWork,
+  FLOW_CUT_REASON,
   pauseAccountWork,
 } from "./xiongbao-account/sign-in";
 import {
@@ -1455,7 +1461,8 @@ await startupLifecycle.run(async (startup) => {
     )) ?? null;
   const accountWork: Parameters<typeof pauseAccountWork>[0] = {
     database,
-    abortRun: (input) => pipelineStore.abort(input),
+    abortRun: (input) =>
+      pipelineStore.abort({ ...input, reason: FLOW_CUT_REASON }),
   };
   const signInOf = createSignInOfWork(accountWork);
   configureSignIn({
@@ -1635,6 +1642,8 @@ await startupLifecycle.run(async (startup) => {
     settlement: "database",
     // An external employee's permission is answered by its hirer only (agents/acp/permissions.ts).
     externalAgentHirer: createAcpApprovalHirer(database),
+    beforeDecision: (ownerUserId, approvalId, decision) =>
+      createDecisionReview(pipelineStore)(ownerUserId, approvalId, decision),
     // Assigned further down, once delivery is wired.
     notify: (scope, input) => deliveryNotifications(scope, input),
   });
@@ -4819,7 +4828,7 @@ await startupLifecycle.run(async (startup) => {
           definition: {
             name: tool.name,
             description: tool.description,
-            parameters: z.toJSONSchema(tool.parameters),
+            parameters: toolParameters(tool.parameters),
           },
           execute: (args: unknown) => tool.execute(args),
         })),
@@ -4967,7 +4976,8 @@ await startupLifecycle.run(async (startup) => {
    */
   startup.acquireSync(
     () =>
-      repeatAfterEach(
+      repeatWithWorkers(
+        RESUME_WORKERS,
         createApprovalResumeTick({
           approvalQueue,
           approvalOwner,
@@ -4999,7 +5009,11 @@ await startupLifecycle.run(async (startup) => {
         }),
         2_000,
       ),
-    (resource) => resource.stop(),
+    (resource) => {
+      resource.stop();
+      // The answers' loop below claims from the same queue: what it holds is left here too.
+      return leaveHeld(approvalQueue, LEAVE_WITHIN_MS);
+    },
   );
   const deliveryStore = createDeliveryStore(database);
   /*
@@ -5397,6 +5411,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const proactiveEngine = createProactiveEngine({
     store: proactiveStore,
+    signInOf,
     quietUntil,
     // A check-in forms memories only where there is memory.
     ...(editionHasMemory(config.edition)
@@ -5733,6 +5748,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const wakeUpQueue = createWorkQueue(database);
   const wakeUpRunner = createWakeUpRunner({
+    signInOf,
     quietUntil,
     queue: wakeUpQueue,
     store: wakeUpStore,
@@ -5833,6 +5849,7 @@ await startupLifecycle.run(async (startup) => {
   let cardAutonomy: ReturnType<typeof createCardAutonomy> | undefined;
   if (process.env.XIONGBAO_HEARTBEAT?.trim().toLowerCase() !== "off") {
     const heartbeatRunner = createHeartbeatRunner({
+      signInOf,
       queue: createWorkQueue(database),
       store: heartbeatStore,
       owner: workOwner("heartbeat"),
@@ -6589,7 +6606,8 @@ await startupLifecycle.run(async (startup) => {
    */
   startup.acquireSync(
     () =>
-      repeatAfterEach(
+      repeatWithWorkers(
+        RESUME_WORKERS,
         createPersonResponseTick({
           approvalQueue,
           personResponseOwner,
@@ -7843,6 +7861,8 @@ await startupLifecycle.run(async (startup) => {
           routines: routineStore,
           automations: automationStore,
           goals: responsibilityStore,
+          checkIns: proactiveStore,
+          heartbeats: heartbeatStore,
           pause: pauseWork,
         }),
         requireUser: config.singleUser

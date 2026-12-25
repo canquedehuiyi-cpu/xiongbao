@@ -53,9 +53,11 @@ import {
 import {
   asText,
   forDisplay,
+  isDesktopStep,
+  outcomeWords,
   REFUSAL_MARKER,
   refusalOf,
-  toolResultFailed,
+  stepOutcome,
   UNOFFERED_TOOL_SENTENCE,
   unofferedTool,
 } from "@/lib/plugins/tool-result";
@@ -301,6 +303,8 @@ export type StepDetails = {
   href?: string;
   pending: boolean;
   failed: boolean;
+  /** 动过手，但没人知道做成没有（断线、超时）：既不画勾，也不说「没成功」。 */
+  unknown?: boolean;
   refused: boolean;
   reason?: string;
   /** Pages a browser step opened, or a fetch read; zero for anything else. */
@@ -404,7 +408,10 @@ export function resultFacts(result: string | undefined): {
     facts.elapsedMs = elapsedMs;
   if (typeof exitCode === "number" && Number.isInteger(exitCode))
     facts.exitCode = exitCode;
-  const reason = failureLine(error) ?? failureLine(stderr);
+  // 审批服务写给员工的那句话，换成给主人看的说法。
+  const reason =
+    failureLine(typeof error === "string" ? outcomeForPerson(error) : error) ??
+    failureLine(stderr);
   if (reason) facts.failure = reason;
   return facts;
 }
@@ -473,6 +480,7 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
       ...(browser.href ? { href: browser.href } : {}),
       pending: browser.pending,
       failed: browser.failed,
+      ...(browser.unknown ? { unknown: true } : {}),
       refused: false,
       ...(browser.reason ? { reason: browser.reason } : {}),
       pages: browser.visited ? 1 : 0,
@@ -507,7 +515,12 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
   const reason = refusalOf(answer);
   const refused = reason !== undefined;
   // A refusal is said in the person's words, never in the sentence written for the Bot.
-  const body = refused ? outcomeForPerson(reason.reason) : answer;
+  const ended = refused ? "done" : stepOutcome(name, step.result);
+  const body = refused
+    ? outcomeForPerson(reason.reason)
+    : answer !== undefined && ended !== "done"
+      ? outcomeWords(name, ended, answer)
+      : answer;
   // A tool whose answer is for the model, not the person; see `ServerToolLine`.
   const own = answersTheModel(name);
   // A tool the Bot was never offered: the runtime's answer lists every tool it has, for the model.
@@ -516,7 +529,8 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
     ...facts,
     id: step.id,
     pending: step.result === undefined,
-    failed: !refused && (unoffered || toolResultFailed(step.result)),
+    failed: !refused && (unoffered || ended === "failed"),
+    ...(ended === "unknown" ? { unknown: true } : {}),
     refused,
     // Neither what it was given nor what it said: both were for the model (a tool search's query
     // and limit), so the line says what it did and does not open.
@@ -546,8 +560,9 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
       kind: "tool",
       // Beside "Blocked", what was tried: "Save a file", not "Saved a file", which did not happen.
       label:
-        (refused ? ownToolAttempt(name) : null) ??
-        readToolName(name, outcome.pending).label,
+        (refused || (ended !== "done" && isDesktopStep(name))
+          ? ownToolAttempt(name)
+          : null) ?? readToolName(name, outcome.pending).label,
       ...(subject ? { detail: subject } : {}),
       pages: 0,
     };
@@ -861,6 +876,12 @@ export function StepStatus({
         没成功
       </span>
     );
+  if (step.unknown)
+    return (
+      <span className="shrink-0 text-amber-600 dark:text-amber-500">
+        不确定是否成功
+      </span>
+    );
   return null;
 }
 
@@ -1104,7 +1125,9 @@ export function ToolActivity({
   const working = subtasks.filter((step) => step.pending).length;
   const running = active && steps.some((step) => step.pending);
   const current = steps.find((step) => step.pending);
-  const issues = steps.filter((step) => step.failed || step.refused).length;
+  const issues = steps.filter(
+    (step) => step.failed || step.unknown || step.refused,
+  ).length;
   const kinds = [...new Set(steps.map((step) => step.kind))];
   const stageLine = active && stage === "tool" ? stageWords(stage) : undefined;
   // 工具一跑就是几十秒，等模型那一格这时不画（见 chat-transcript.tsx 的 waitingOnTheModel），

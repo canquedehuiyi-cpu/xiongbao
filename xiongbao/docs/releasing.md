@@ -50,10 +50,11 @@ jobs, in order:
   `ghcr.io/<owner>/<repository>` by digest only, with SBOM and a build provenance attestation. A
   re-run for the same commit reuses the digest already built, once its provenance shows
   `release.yml` built it from that commit
-- `verify-digest`: that digest is pulled and Gate 1 runs on exactly it
-- `promote`: only then does the digest get its tags: the version, `sha-<commit>`, and `latest` for a
-  release that is not a candidate. A version or `sha-` tag that already names another digest is
-  never moved
+- `verify-digest`: that digest is pulled and Gate 1 runs on exactly it. Then the upgrade from the last
+  release, the way back to it and the restore of a backup are rehearsed with it
+  (`scripts/ci/release-rollback-rehearsal.sh`), with the commands the deployment manual gives
+- `promote`: only then does the digest get its tags: the version and `sha-<commit>`. A tag that already
+  names another digest is never moved
 - `mirror`: when the `release` Environment sets `XB_REGISTRY`, the image is copied to our own
   registry (see below); otherwise this job is skipped
 - `github-release`: writes `container-images.json` (the version, the commit, the GHCR image as
@@ -65,6 +66,29 @@ jobs, in order:
 - `g7-linux`: Gate 7 (`clean-deploy.yml`) installs the release the way a customer does, from the
   public GHCR image, with the embedded database and with a separate one. It fails until the GHCR
   package has been made public, which a person does once
+- `latest`: the `latest` tag moves to this release, unless it is a candidate or a newer release is
+  already published (an old tag that is run again leaves it alone)
+
+A migration that the last release's image cannot run on needs `rollbackCompatible: false` in
+`release-policy.json`: the rehearsal then leaves the direct way back out, and the changelog section
+has to say that going back means restoring the backup.
+
+### 撤回一个有问题的服务器版本
+
+版本标签不能改，也不要删：已经装了的人还要靠它核对。
+
+1. 编辑那个版本的 GitHub Release：勾上 pre-release，在说明开头写清问题和退回方法（换回上一个版本的 digest，还是恢复备份）。
+2. 把 `latest` 指回上一个好版本：
+
+   ```sh
+   docker buildx imagetools create --tag ghcr.io/canquedehuiyi-cpu/xiongbao:latest \
+     ghcr.io/canquedehuiyi-cpu/xiongbao:v<上一个好版本>
+   ```
+
+3. README、部署手册和 chart 里写的仍是有问题的那个版本号，单独改回去过不了 CI（它们必须和 `package.json` 一致）。
+   在 README 的部署命令上方单独加一行：「这个版本已撤回，请先装 v<上一个好版本>」。这一行里不要写 `XIONGBAO_TAG`，
+   检查会把它当成部署命令。
+4. 尽快发更高的版本号，发布时去掉那一句。拿不准哪个改动有问题，就先把 `main` 上的可疑改动撤掉再发。
 
 ## Our own registry: JD Cloud JCR
 
@@ -151,7 +175,7 @@ Environment 的 job（比如 G7 的 `clean-deploy.yml`）读到的是空串。v0
   job 输出交给 `download-page`。所以 `XB_DOWNLOAD_BUCKET` 不需要仓库级的一份，但设备端要上传下载页，这三个变量和
   `XB_DOWNLOAD_ACCESS_KEY_ID`、`XB_DOWNLOAD_SECRET_ACCESS_KEY` 两个 secret 要设在 `device-release` Environment
   （它看不到 `release` Environment 里的值）。设备端仍要求仓库级的只有 `DEVICE_RELEASE_MACOS`、`DEVICE_UPDATER_PUBKEY`、
-  `DEVICE_RELEASE_REQUIRE_SIGNED`（job 级 `if:` 和没有 Environment 的 `assemble` 读它们，见人工步骤清单：运维仓库
+  `DEVICE_RELEASE_REQUIRE_SIGNED`，以及只在换更新密钥时才设的 `DEVICE_UPDATER_NEXT_PUBKEY`（job 级 `if:` 和没有 Environment 的 `assemble` 读它们，见人工步骤清单：运维仓库
   `canquedehuiyi-cpu/xiongbao-ops` 的 `human-steps/HUMAN-STEPS.md`）。
 
 ### 设备端自动更新（device-release.yml）
@@ -173,17 +197,124 @@ Environment 的 job（比如 G7 的 `clean-deploy.yml`）读到的是空串。v0
 - Windows、Linux 构建把公钥和更新通道写进应用：`device-vX.Y.Z-rc.N` 标签是**内测通道**（接收之后所有已发布的设备端
   版本，包括预发布），`device-vX.Y.Z` 是**正式通道**（只接收正式版；正式版只有安装包都签过名才会发布，所以已签名的
   安装不会被换成未签名的）。没有 Windows 代码签名之前，请继续用 `-rc` 标签发版。
+- 不带 `-rc` 的标签必须签过名才发得出去：没配 Windows 签名时，发布在构建之前就报错。内测通道的机器装上一个更高的正式版之后就
+  **转到正式通道**，不再收 `-rc` 版；要在它上面试下一个 `-rc`，手动装一次。
+- 应用只认 X.Y.Z，装着 `0.2.28-rc.1` 的机器不会再装 `0.2.28`。所以同一个版本号发过 `-rc` 之后不能再发正式版（发布会报错），
+  第一个正式版要用更高的版本号。
 - `publish` 在 `device-release` Environment 里用私钥给每个安装包签名，核对签名的密钥就是 `DEVICE_UPDATER_PUBKEY`，
   再生成 `latest.json`，和 `.sig` 一起上传到 Release（`SHA256SUMS` 仍只列安装包）。公钥设了、私钥或密码没设，
   `publish` 在发布任何东西之前报错。
-- 应用启动约 90 秒后、之后每 6 小时查一次 GitHub 上最新的设备端 Release（`api.github.com`，匿名，每台机器每小时
-  远低于 60 次的限额），有更新就下载并校验签名。Windows 在没有桌面操作会话时自动安装并重新打开；Linux 安装 deb 要
-  管理员密码，所以在托盘或窗口里点「安装新版本」。托盘与窗口「设备端版本」一行都能手动检查。
+- 应用启动约 90 秒后、之后每 6 小时查一次 GitHub 上最新的设备端 Release（`api.github.com`，匿名），没查成就一小时后再试。
+  GitHub 的限额是每个**出口 IP** 每小时 60 次，几十台电脑共用一个出口的办公室可能有几台要多等一轮。
+- 有更新就下载并校验签名：清单写的版本必须和签名里的文件名一致，旧安装包冒充不了新版本。下载最长等 2 小时。
+- Windows 自动安装并重新打开，但员工正在用这台电脑时（桌面操作、命令、浏览器步骤、本机智能体的一轮）先等着，空下来 2 分钟后再装；
+  一直不空最多等 24 小时。Windows 没装成时，6 小时后才再试（0.2.28 及更早的版本没有这个记忆，见下面「撤回一个有问题的设备端版本」）。Linux 安装 deb 要管理员密码，所以在托盘或窗口里点
+  「安装新版本」。托盘与窗口「设备端版本」一行都能手动检查，点了就立即装。
 - 同一基础版本的不同 rc（如 0.2.22-rc.1 与 rc.2）对应用来说是同一个版本号，不会互相更新：要推送更新就提升
   `package.json` 的版本。
 - macOS 版暂不自动更新（需要额外的 `.app.tar.gz`，D5 决定发 macOS 时再加）。
 - 没设 `DEVICE_UPDATER_PUBKEY` 时一切照旧：应用里没有更新器，Release 里没有 `latest.json`，说明里写「没有自动更新」。
 - 第一个带自动更新的版本需要手动安装一次；之后的版本才会自动推送。
+- CHANGELOG 里配套的设备端版本变了，README 里两处下载链接要一起改（`scripts/ci/release-refs.test.mjs` 会查）。
+
+#### 设备端发布前先把这道门关好
+
+`device-release` Environment 里有更新私钥，以后还有代码签名身份。能推标签的人（或令牌）推一个 `device-v*` 标签，
+就能让所有内测机器自动装上新程序，所以在 Settings → Environments → `device-release` 里要有：
+
+- **Required reviewers**：至少一个人，每次发布都要他点批准。
+- **Deployment branches and tags**：只允许标签 `device-v*`。不设的话，任何推上来的分支都能写一个工作流来读这些密钥。
+
+设好以后，每次推 `device-v*` 标签（`-rc` 也一样，它会在 6 小时内到达所有内测机器），流程会停两次等你批准：
+构建 Windows 安装包之前一次（那一步能用到签名身份），发布之前一次。第二次停下时安装包已经做好，在那次运行的附件
+`device-release-dist` 里：先在一台真机上装它、跑一遍，再点批准。
+
+`release` Environment 同样要有审批人。2026-12-25 查过最近几次发布：没有一次留下审批记录，任务也没有停下来等人，
+说明当时没有设审批人。
+
+#### 给 Windows 安装包做代码签名
+
+没有签名就只能发「未签名内测版」。发布流程支持两种方式，都在微软 Azure 全球版（不是世纪互联运营的中国版）：
+
+| `DEVICE_WINDOWS_SIGNING` | 说明 |
+| --- | --- |
+| `azure-key-vault` | 向证书机构买代码签名证书，签发到自己的 Azure Key Vault 里。**国内公司和个人走这一条。** |
+| `trusted-signing` | 微软自己的签名服务（Artifact Signing）。2026-12 时不对中国大陆和香港的公司、个人开放。 |
+
+**下单前先书面问清证书机构**：能不能给中国的申请人签发，证书能不能签发到 **Azure Key Vault Premium 的 RSA-HSM 密钥**
+（RSA 3072 位以上，由 Azure 提供密钥证明）。寄 U 盾的证书、要在手机或桌面软件上点确认的云签名、只能用证书机构自家签名服务的证书，
+这套流程都用不了。普通 OV 证书就够：EV 现在也不能免掉 SmartScreen 提示，不必为此多花钱。代码签名证书最长 460 天，每年都要续。
+
+拿到证书以后，在 `device-release` Environment 里设这些**变量**（没有任何密码要存，登录用 GitHub 的 OIDC）：
+
+| 变量 | 值 |
+| --- | --- |
+| `DEVICE_WINDOWS_SIGNING` | `azure-key-vault` |
+| `DEVICE_WINDOWS_PUBLISHER` | 证书主题里的 CN，一个字、一个空格都不能差；续证书后名字变了要跟着改 |
+| `DEVICE_AZURE_CLIENT_ID`、`DEVICE_AZURE_TENANT_ID` | Azure 里那个应用注册的 ID 和租户 ID |
+| `DEVICE_AZURE_KEY_VAULT_URL` | 形如 `https://<名字>.vault.azure.net` |
+| `DEVICE_AZURE_KEY_VAULT_CERTIFICATE` | Key Vault 里证书的名字 |
+
+Azure 那边：给这个应用注册在该 Key Vault 上两种权限，读证书和用密钥签名（RBAC 角色是 Key Vault Certificate User 与
+Key Vault Crypto User）；再加一条联合凭据，签发者是 `https://token.actions.githubusercontent.com`，受众是
+`api://AzureADTokenExchange`。本仓库建得晚，GitHub 给的主题带数字 ID，应该是
+`repo:canquedehuiyi-cpu@331543640/xiongbao@1470209035:environment:device-release`；登录步骤的日志会印出实际的
+`subject claim`，对不上就按日志里的填。
+
+然后按这个顺序打开：
+
+1. 推一个新版本的 `-rc.1` 标签之前，先对已有的标签手动运行「熊宝设备端发布」，`dry_run` 保持勾选：它会真的签名、校验、
+   在全新的 Windows 上装一遍，但不发布。
+2. 设仓库级变量 `DEVICE_RELEASE_REQUIRE_SIGNED=true`：从此没签上名就直接失败，不会悄悄退回未签名。
+3. 先发一个签过名的 `-rc.1`，在真机上确认能从未签名的版本自动更新过来，再用更高的版本号发正式版。
+
+头几周 SmartScreen 仍可能提示，发布说明里会写让用户核对发布者名字再继续。
+
+#### 撤回一个有问题的设备端版本
+
+设备端只会往更高的版本更新，不会自己退回。发现新版本有问题时：
+
+1. **先断供**：打开那个版本的 GitHub Release，点编辑，删掉附件 `latest.json`，保存。之后检查更新的机器不会再装它，
+   会改找比自己新的上一个版本。已经下载好、正在等空闲的机器仍会装上。只删这一个附件：改标题、改说明、勾 pre-release、
+   只删安装包都拦不住；把 Release 改成草稿或删掉虽然也拦得住，但重跑那次发布会把它又发出来。
+2. **发修好的版本**：提升 `package.json` 的版本号，照常发布。已经装了问题版本的机器会自己更新上去。标签必须打在 `main` 的提交上，
+   所以 `main` 上还没准备好的设备端改动要先撤掉；版本号和服务器共用，`README`、部署手册和 chart 也会跟着指向这个号，服务器要一起发。
+3. **等不了的机器手动退回**：先在托盘里退出设备端，等 10 秒，再双击旧版本的安装包。向导会先问要不要卸载现在的版本，
+   照默认的「卸载」走，不要勾「删除应用程序数据」：配对、授权的文件夹和开机启动都保留。
+   一定要先做第 1 步：没断供的话，旧版本启动约 90 秒后又会自己更新回去。
+4. 新版本**一打开就崩**的机器收不到更新，只能手动装一次旧版本或修好的版本。
+
+为什么要先退出：0.2.28 及更早的安装包只结束应用本身，等半秒就开始换文件。静默安装（`/S`）遇到还被占用的文件会跳过，
+照样报告成功，结果是旧版应用配着新版的 runner。之后的版本从两头防住：runner 改叫 `xiongbao-device-runner.exe`，
+旧安装包写的是它自己的 `xiongbao-runner.exe`，不会撞上；安装和卸载之前都先等文件放开（`installer/hooks.nsh`），
+等不到就什么都不动、报错退出。退回以后目录里会多留一个用不到的 `xiongbao-device-runner.exe`，再升级时会被换掉。
+
+自动更新时没有人在旁边：文件一直放不开，安装包就重新打开原来的版本再退出，设备端 6 小时后才再试（`update.rs`，`Attempt`）。
+0.2.28 及更早的版本不记得上次没装成，重新打开 90 秒后又会来装一次，所以只替它重新打开一次；第二次还装不上，安装窗口就停在提示上，
+设备端不再打开；重启电脑、打开设备端后会自己再更新。
+
+升级、退回、再升级由 `scripts/ci/device-upgrade-windows.ps1` 在 GitHub 的 Windows 上演练：每次都逐个核对装好的程序和安装包里的
+一致、启动的是这一版自己的 runner、配对没有变；也照自动更新的方式装一遍，成功和被占用两种情况都要自己重新打开。
+每个 PR 跑两遍：从上一个发布版到这一版，再从这一版到下一个版本号。发布时再用要发布的那个安装包跑一遍，没通过就不会发布。
+
+#### 装过的设备认的是这个仓库
+
+更新地址在打包时写进了应用：`canquedehuiyi-cpu/xiongbao` 的公开 Release。仓库改名、转到公司组织名下或改成私有以后，
+已经装好的设备就**再也收不到更新**，改名和转移时界面还会显示「已是最新」。要搬家，先从旧地址发一个指向新地址的版本，
+等设备都装上，再搬。客户的网络要能访问 `api.github.com`、`github.com` 和 `*.githubusercontent.com`。
+
+#### 换更新密钥
+
+更新密钥是应用唯一认的钥匙。私钥和密码至少离线存两份：丢了，已安装的机器再也收不到更新，只能逐台手动重装。
+
+私钥可能泄露，或者想定期更换时，旧密钥还在就能平稳换掉：
+
+1. 照上面第 1 步生成新密钥，把新公钥设成仓库级变量 `DEVICE_UPDATER_NEXT_PUBKEY`，其他都不动。
+2. 用更高的版本号发一个版本：它仍用旧密钥签名，所以现有机器会装；装上以后它只认新密钥。
+3. 等所有机器都装上这个版本。没赶上的机器以后更新会一直报校验失败，要手动重装一次。
+4. `DEVICE_UPDATER_PUBKEY` 和两个 secret 换成新密钥的，删掉 `DEVICE_UPDATER_NEXT_PUBKEY`，以后照常发布。
+
+泄露的私钥本身还不够让别人推送更新：安装包必须出现在本仓库的 Release 里。所以同时要查谁有仓库写权限。
 
 **重跑。** 后面的 job 失败后重跑（Re-run all jobs，或对同一标签手动运行），`image` 先查 GHCR 上的
 `sha-<commit>` 和版本标签：已经有了，就用 `gh attestation verify` 核对它的 provenance（本仓库 `release.yml`、
@@ -194,6 +325,7 @@ Release 上已有的 `container-images.json`（如果有）是这个提交、同
 标签指向别的提交或记录对不上就报错，不动那个 Release。
 对同一标签手动运行时，`dry_run` 默认是勾选的（true），要真的重跑发布，记得取消勾选、改成 false；
 保持勾选只会构建镜像、跑 G1，不推送、不打标签、不发布。
+`mirror` 失败时重跑同一次运行里失败的 job，不要改用 `mirror-release.yml`：它要读 Release，而 `github-release` 还在等 `mirror`。
 
 **G7 只测 GHCR。** `clean-deploy.yml` 按 README 原样匿名拉取公开的 GHCR 镜像，核对的是 `container-images.json`
 里的 `ghcr`。JCR 是私有的，匿名拉取只会失败，客户从 JCR 拉取本来就要先登录（部署手册 7.1）；JCR 那份由

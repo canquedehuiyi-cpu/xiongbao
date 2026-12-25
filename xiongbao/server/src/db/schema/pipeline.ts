@@ -233,6 +233,8 @@ export const groupTaskRuns = pgTable(
     updatedAt: updatedAt(),
     /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的看不出。 */
     signedInWith: text("signed_in_with"),
+    /** 停着等本人决定时熊宝账号断开了（0017）：要本人用原来的登录来决定，决定了就清空。 */
+    accountPausedAt: timestamp("account_paused_at", { withTimezone: true }),
   },
   (table) => [
     index("group_task_runs_tenant_status_idx").on(table.tenantId, table.status),

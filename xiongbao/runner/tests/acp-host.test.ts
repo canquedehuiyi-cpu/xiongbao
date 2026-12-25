@@ -78,6 +78,7 @@ function setup(
     frameLimit?: number;
     tempRoot?: string;
     now?: () => number;
+    beginWork?: () => () => void;
   } = {},
 ): Setup {
   const frames: Frame[] = [];
@@ -96,6 +97,7 @@ function setup(
     ...(opts.frameLimit === undefined ? {} : { frameLimit: opts.frameLimit }),
     ...(opts.tempRoot === undefined ? {} : { tempRoot: opts.tempRoot }),
     ...(opts.now === undefined ? {} : { now: opts.now }),
+    ...(opts.beginWork === undefined ? {} : { beginWork: opts.beginWork }),
     spawn: (spec, handlers, clientOpts) => {
       spawns.push(spec);
       const log = join(scratch, `log-${++logs}.jsonl`);
@@ -553,10 +555,19 @@ test("pending permission is re-sent after reattach with the same requestId", asy
 });
 
 test("child dies mid-turn → acp.turn.end interrupted: true", async () => {
-  const t = setup((spawn) =>
-    spawn === 1
-      ? { turns: [{ steps: [{ update: chunk("working") }, { exit: 3 }] }] }
-      : { turns: [{ steps: [{ update: chunk("again") }] }] },
+  // What the device app holds an update back for: one piece of work a turn, over with the turn.
+  const work: string[] = [];
+  const t = setup(
+    (spawn) =>
+      spawn === 1
+        ? { turns: [{ steps: [{ update: chunk("working") }, { exit: 3 }] }] }
+        : { turns: [{ steps: [{ update: chunk("again") }] }] },
+    {
+      beginWork: () => {
+        work.push("begin");
+        return () => work.push("end");
+      },
+    },
   );
   t.host.attach(t.send);
   await t.host.handle(open("th_1"));
@@ -579,6 +590,7 @@ test("child dies mid-turn → acp.turn.end interrupted: true", async () => {
     stopReason: "end_turn",
     interrupted: false,
   });
+  expect(work).toEqual(["begin", "end", "begin", "end"]);
 });
 
 test("idle adapter closes after idleMs and next open loads the session when supported", async () => {

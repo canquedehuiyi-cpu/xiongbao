@@ -6,7 +6,10 @@ import type { WakerFlowPlan } from "../../shared/wakerflows";
 import { BotPausedError } from "../src/agents/lifecycle";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
-import { currentApprovalContext } from "../src/approvals/types";
+import {
+  ApprovalRefusedError,
+  currentApprovalContext,
+} from "../src/approvals/types";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -15,6 +18,7 @@ import {
   approvalRules,
   flowConfirmations,
   flowRunEvents,
+  flowRunRetries,
   groupTaskRuns,
   groupTaskTemplates,
   tasks,
@@ -22,14 +26,17 @@ import {
   wakerFlowRequests,
   wakerFlows,
   wakerGroups,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import {
   type ActionStepDependencies,
   createActionStepRunner,
   isMcpToolRef,
 } from "../src/pipeline/action-step";
+import { createDecisionReview } from "../src/pipeline/decision-review";
 import {
   createPipelineStore,
+  PipelineReviewNeededError,
   type PipelineStepRunner,
 } from "../src/pipeline/store";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -39,6 +46,12 @@ import {
   flowRunEventWriter,
   WakerFlowValidationError,
 } from "../src/wakerflows/store";
+import {
+  FLOW_CUT_REASON,
+  pauseAccountWork,
+  type SignedInWith,
+  withWorkSignIn,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -59,6 +72,9 @@ afterAll(async () => {
         .delete(flowRunEvents)
         .where(eq(flowRunEvents.tenantId, tenantId));
       await database.delete(tasks).where(eq(tasks.tenantId, tenantId));
+      await database
+        .delete(flowRunRetries)
+        .where(eq(flowRunRetries.tenantId, tenantId));
       await database
         .delete(groupTaskRuns)
         .where(eq(groupTaskRuns.tenantId, tenantId));
@@ -114,7 +130,10 @@ async function fixture() {
     }),
   );
   const approvalStore = createApprovalStore(database);
-  const approvals = createApprovalService(approvalStore);
+  const approvals = createApprovalService(approvalStore, undefined, undefined, {
+    // Late-bound, as `index.ts` wires it: the pipeline is built further down.
+    beforeDecision: (...asked) => createDecisionReview(pipeline)(...asked),
+  });
   const state = {
     paused: false,
     useBots: true,
@@ -240,6 +259,10 @@ async function fixture() {
     await Promise.all(drives);
     return request.runId;
   };
+  /** Until no drive is left, the ones a drive started included. */
+  const settle = async () => {
+    while (drives.length > 0) await drives.shift();
+  };
   const detail = (flowId: string, runId: string) =>
     store.run(tenantId, flowId, runId);
   return {
@@ -258,6 +281,7 @@ async function fixture() {
     plan,
     run,
     detail,
+    settle,
     drives,
   };
 }
@@ -452,6 +476,64 @@ test("an action that needs approval parks with the approval's id; approved, the 
   expect(f.vendor).toHaveLength(1);
 });
 
+test("asked not to drive on, an approved action is carried out alone and the steps after it are left for `advance`", async () => {
+  const f = await fixture();
+  const base = f.plan();
+  const flow = await f.save({
+    ...base,
+    steps: [
+      ...base.steps,
+      {
+        id: "report",
+        agentId: f.writer,
+        instruction: "写报告",
+        inputKeys: ["note"],
+        outputKey: "report",
+      },
+    ],
+  });
+  await runAsTenant(f.tenantId, () =>
+    f.approvalStore.setEnabled(f.tenantId, true),
+  );
+  const runId = await f.run(flow);
+  const approvalId = (await f.detail(flow.id, runId)).steps.find(
+    (step) => step.id === "record",
+  )?.approvalId;
+  if (!approvalId) throw new Error("No approval id.");
+  await runAsTenant(f.tenantId, () =>
+    f.approvals.decide(f.tenantId, approvalId, "allow_once", "web"),
+  );
+  const carryOut = () =>
+    runAsTenant(f.tenantId, () =>
+      f.pipeline.resumeAction({
+        tenantId: f.tenantId,
+        runId,
+        approvalId,
+        drive: false,
+      }),
+    );
+  expect(await carryOut()).toBe(true);
+  const states = async () => {
+    const run = await f.detail(flow.id, runId);
+    return [run.status, ...run.steps.map((step) => step.state)];
+  };
+  expect(await states()).toEqual(["running", "done", "done", "pending"]);
+  expect(f.vendor).toHaveLength(1);
+  expect(f.turns).toHaveLength(1);
+  // Delivered again, there is nothing left for the decision to do.
+  expect(await carryOut()).toBe(false);
+
+  await runAsTenant(f.tenantId, () =>
+    f.pipeline.advance({ tenantId: f.tenantId, runId }),
+  );
+  expect(await states()).toEqual(["done", "done", "done", "done"]);
+  expect(f.vendor).toHaveLength(1);
+  expect(f.turns.map((turn) => turn.instruction.includes("写报告"))).toEqual([
+    false,
+    true,
+  ]);
+});
+
 test("an action whose approval is declined fails, and the tool never runs", async () => {
   const f = await fixture();
   const flow = await f.save();
@@ -473,6 +555,225 @@ test("an action whose approval is declined fails, and the tool never runs", asyn
   expect(run.status).toBe("failed");
   expect(run.steps.find((step) => step.id === "record")?.state).toBe("failed");
   expect(f.vendor).toHaveLength(0);
+});
+
+/** 绑过熊宝账号、又断开了的人；`via` 是来做这件事的登录。 */
+const cutOff = (tenantId: string) =>
+  runAsTenant(tenantId, () =>
+    database.insert(xiongbaoAccountLinks).values({
+      userId: tenantId,
+      accountId: randomUUID(),
+      userName: "熊宝用户",
+      disabled: true,
+    }),
+  );
+const signedIn = <T>(
+  tenantId: string,
+  via: SignedInWith,
+  work: () => Promise<T>,
+) => withWorkSignIn(tenantId, via, () => runAsTenant(tenantId, work));
+const arrangedWith = async (tenantId: string) =>
+  (
+    await runAsTenant(tenantId, () =>
+      database
+        .select({ via: groupTaskRuns.signedInWith })
+        .from(groupTaskRuns)
+        .where(eq(groupTaskRuns.tenantId, tenantId)),
+    )
+  ).map(({ via }) => via);
+
+test("停着等批准时熊宝账号断开：只有本人用原来的登录批准才接着跑，别的登录点的批准还留着等", async () => {
+  // 来源空着的（升级以前、退回期间停下的）和凭熊宝登录开的，一样处理。
+  for (const before of [null, "xiongbao"] as const) {
+    const f = await fixture();
+    const flow = await f.save();
+    await runAsTenant(f.tenantId, () =>
+      f.approvalStore.setEnabled(f.tenantId, true),
+    );
+    const runId = await f.run(flow);
+    await runAsTenant(f.tenantId, () =>
+      database.update(groupTaskRuns).set({ signedInWith: before }),
+    );
+    await cutOff(f.tenantId);
+    const approvalId = (await f.detail(flow.id, runId)).steps[1]?.approvalId;
+    if (!approvalId) throw new Error("No approval id.");
+    const approve = (via: "web" | "wechat") => () =>
+      f.approvals.decide(f.tenantId, approvalId, "allow_once", via);
+
+    for (const attempt of [
+      () => signedIn(f.tenantId, "xiongbao", approve("web")),
+      () => runAsTenant(f.tenantId, approve("wechat")),
+      // 别人用自己原来的登录，替不了本人。
+      () =>
+        withWorkSignIn("someone-else", "own", () =>
+          runAsTenant(f.tenantId, approve("web")),
+        ),
+    ])
+      await expect(attempt()).rejects.toBeInstanceOf(ApprovalRefusedError);
+    expect((await f.detail(flow.id, runId)).status).toBe("awaiting_action");
+    expect(
+      (
+        await runAsTenant(f.tenantId, () =>
+          f.approvals.request(f.tenantId, approvalId),
+        )
+      ).status,
+    ).toBe("pending");
+    expect(await arrangedWith(f.tenantId)).toEqual([before]);
+
+    await signedIn(f.tenantId, "own", approve("web"));
+    // 执行批准的是后台巡查，没有谁的登录。
+    expect(
+      await runAsTenant(f.tenantId, () =>
+        f.pipeline.resumeAction({ tenantId: f.tenantId, runId, approvalId }),
+      ),
+    ).toBe(true);
+    expect((await f.detail(flow.id, runId)).status).toBe("done");
+    expect(f.vendor).toHaveLength(1);
+    expect(await arrangedWith(f.tenantId)).toEqual(["own"]);
+  }
+});
+
+test("停着等批准时断开过，恢复以后用熊宝登录批准也不行，要本人用原来的登录", async () => {
+  const f = await fixture();
+  const flow = await f.save();
+  await runAsTenant(f.tenantId, () =>
+    f.approvalStore.setEnabled(f.tenantId, true),
+  );
+  const runId = await f.run(flow);
+  await cutOff(f.tenantId);
+  await pauseAccountWork({ database, abortRun: async () => {} }, f.tenantId);
+  await runAsTenant(f.tenantId, () =>
+    database.update(xiongbaoAccountLinks).set({ disabled: false }),
+  );
+  const approvalId = (await f.detail(flow.id, runId)).steps[1]?.approvalId;
+  if (!approvalId) throw new Error("No approval id.");
+  const approve = () =>
+    f.approvals.decide(f.tenantId, approvalId, "allow_once", "web");
+  await expect(
+    signedIn(f.tenantId, "xiongbao", approve),
+  ).rejects.toBeInstanceOf(ApprovalRefusedError);
+  await signedIn(f.tenantId, "own", approve);
+  await runAsTenant(f.tenantId, () =>
+    f.pipeline.resumeAction({ tenantId: f.tenantId, runId, approvalId }),
+  );
+  expect((await f.detail(flow.id, runId)).status).toBe("done");
+  expect(f.vendor).toHaveLength(1);
+});
+
+test("没经复核就接着跑的，工具不执行，写明原因，本人可以从那一步重试；拒绝不用复核", async () => {
+  const f = await fixture();
+  const flow = await f.save();
+  await runAsTenant(f.tenantId, () =>
+    f.approvalStore.setEnabled(f.tenantId, true),
+  );
+  const approvalOf = async (runId: string) =>
+    (await f.detail(flow.id, runId)).steps[1]?.approvalId ?? "";
+  const first = await f.run(flow);
+  const firstApproval = await approvalOf(first);
+  // 批准以后、执行之前断开的。
+  await runAsTenant(f.tenantId, () =>
+    f.approvals.decide(f.tenantId, firstApproval, "allow_once", "web"),
+  );
+  await cutOff(f.tenantId);
+  await runAsTenant(f.tenantId, () =>
+    f.pipeline.resumeAction({
+      tenantId: f.tenantId,
+      runId: first,
+      approvalId: firstApproval,
+    }),
+  );
+  const stopped = await f.detail(flow.id, first);
+  expect(stopped.status).toBe("failed");
+  expect(stopped.steps.map(({ state }) => state)).toEqual(["done", "failed"]);
+  expect(stopped.steps[1]?.error).toBe(FLOW_CUT_REASON);
+  expect(f.vendor).toHaveLength(0);
+
+  const retried = await signedIn(f.tenantId, "own", () =>
+    f.store.retry(f.tenantId, f.tenantId, flow.id, first, {
+      requestId: randomUUID(),
+    }),
+  );
+  await f.settle();
+  const again = retried.newRunId ?? "";
+  // 又停下来问一次，前面那一步不重做。
+  expect((await f.detail(flow.id, again)).status).toBe("awaiting_action");
+  expect(f.turns).toHaveLength(1);
+
+  await runAsTenant(f.tenantId, () =>
+    database.update(groupTaskRuns).set({ signedInWith: null }),
+  );
+  await runAsTenant(f.tenantId, async () =>
+    f.approvals.decide(f.tenantId, await approvalOf(again), "deny", "wechat"),
+  );
+  expect(f.vendor).toHaveLength(0);
+});
+
+test("嵌套的流程停着等本人回答时断开：用原来的登录回答，下级和上级都接着跑", async () => {
+  const f = await fixture();
+  const child = await f.save({
+    name: "问一句",
+    description: "",
+    members: [{ agentId: f.writer, role: "记录员" }],
+    inputs: [{ key: "notes", label: "材料", required: true }],
+    steps: [
+      {
+        id: "ask",
+        kind: "confirm",
+        question: "{{notes}}，用哪个标题？",
+        inputKeys: ["notes"],
+        outputKey: "title",
+      },
+    ],
+  });
+  const parent = await f.save({
+    name: "发布",
+    description: "",
+    members: [{ agentId: f.writer, role: "记录员" }],
+    inputs: [{ key: "customer", label: "客户", required: true }],
+    steps: [
+      {
+        id: "nest",
+        kind: "flow",
+        targetFlowId: child.id,
+        targetRevision: child.revision,
+        inputMap: { notes: "customer" },
+        outputKey: "chosen",
+        resultKey: "title",
+      },
+      {
+        id: "finish",
+        agentId: f.writer,
+        instruction: "收尾",
+        inputKeys: ["chosen"],
+        outputKey: "final",
+      },
+    ],
+  });
+  const runId = await f.run(parent);
+  await f.settle();
+  const childRunId = (await f.detail(parent.id, runId)).steps[0]?.childRunId;
+  if (!childRunId) throw new Error("No child run.");
+  await cutOff(f.tenantId);
+  const [asked] = await f.store.confirmations(f.tenantId, child.id, childRunId);
+  const answer = () =>
+    f.store.answer(f.tenantId, child.id, childRunId, asked?.id ?? "", {
+      requestId: randomUUID(),
+      answer: "春季发布",
+    });
+
+  await expect(signedIn(f.tenantId, "xiongbao", answer)).rejects.toBeInstanceOf(
+    PipelineReviewNeededError,
+  );
+  const [still] = await f.store.confirmations(f.tenantId, child.id, childRunId);
+  expect(still?.status).toBe("pending");
+  expect((await f.detail(child.id, childRunId)).status).toBe("awaiting_action");
+
+  await signedIn(f.tenantId, "own", answer);
+  await f.settle();
+  expect((await f.detail(child.id, childRunId)).status).toBe("done");
+  expect((await f.detail(parent.id, runId)).status).toBe("done");
+  expect(f.turns).toHaveLength(1);
+  expect(await arrangedWith(f.tenantId)).toEqual(["own", "own"]);
 });
 
 test("ADR-0001 lock: the deployment runs worker steps only through createPipelineStepRunner", () => {

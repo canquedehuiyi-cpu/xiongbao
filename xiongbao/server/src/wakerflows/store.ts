@@ -1111,6 +1111,8 @@ export function createWakerFlowStore(options: {
       eq(flowConfirmations.runId, runId),
       eq(flowConfirmations.flowId, id),
     );
+    // 在动这个问题之前问：不能由这次登录来答的，问题还留着。
+    await options.pipeline.review({ tenantId, runId });
     const [won] = await runAsTenant(tenantId, async () =>
       database
         .update(flowConfirmations)

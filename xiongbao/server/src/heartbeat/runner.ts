@@ -34,6 +34,7 @@ import {
 } from "../tenant/context";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
+import { type SignInOfWork, withWorkSignIn } from "../xiongbao-account/sign-in";
 import {
   HEARTBEAT_KIND,
   type HeartbeatPayload,
@@ -98,6 +99,8 @@ export type HeartbeatRunnerDeps = {
     HeartbeatSkip,
     "dropped" | "quiet_hours" | "capped" | "unreachable" | "empty"
   > | null>;
+  /** 这串心跳凭哪种登录打开的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
+  signInOf?: SignInOfWork;
   /** 每天最多几次：和巡检共用的那个上限（管理员可调）。 */
   dailyRuns: (agentId: string) => Promise<number>;
   /**
@@ -254,6 +257,12 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       chain.settled = true;
       return skipped("dropped");
     }
+    // 断开了还开着的，问的时候就关掉了：这一串到此为止，恢复时从新的一串排起。
+    const signIn = await deps.signInOf?.(payload.ownerUserId, settings);
+    if (signIn?.cut) {
+      chain.settled = true;
+      return skipped("dropped");
+    }
 
     const resting = deps.quietUntil
       ? await deps.quietUntil(payload.ownerUserId).catch(() => null)
@@ -314,26 +323,30 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       if (checklist) {
         let reply = "";
         try {
-          ({ replyText: reply } = await deps.runTurn({
-            ownerUserId: payload.ownerUserId,
-            // 本人的租户：领队列的那一边没有自己的租户（见 `TurnRunner`）。
-            tenantId: tenant,
-            routineId: `heartbeat:${payload.agentId}`,
-            agentId: payload.agentId,
-            // 不挂在任何对话上的新线程：醒来一次一条，不拖着之前的历史。
-            threadId: threadId ?? deps.mintThreadId(),
-            instruction: heartbeatInstruction({ checklist, now: now() }),
-            userMessage: {
-              id: `heartbeat:${runId}`,
-              role: "user",
-              content: heartbeatInstruction({ checklist, now: now() }),
-            },
-            initiator: heartbeatInitiator(runId),
-            runId,
-            signal,
-            // 看板上的卡由这里决定开不开：没事的这一次不开。
-            cardOwnedByCaller: true,
-          }));
+          const turn = () =>
+            deps.runTurn({
+              ownerUserId: payload.ownerUserId,
+              // 本人的租户：领队列的那一边没有自己的租户（见 `TurnRunner`）。
+              tenantId: tenant,
+              routineId: `heartbeat:${payload.agentId}`,
+              agentId: payload.agentId,
+              // 不挂在任何对话上的新线程：醒来一次一条，不拖着之前的历史。
+              threadId: threadId ?? deps.mintThreadId(),
+              instruction: heartbeatInstruction({ checklist, now: now() }),
+              userMessage: {
+                id: `heartbeat:${runId}`,
+                role: "user",
+                content: heartbeatInstruction({ checklist, now: now() }),
+              },
+              initiator: heartbeatInitiator(runId),
+              runId,
+              signal,
+              // 看板上的卡由这里决定开不开：没事的这一次不开。
+              cardOwnedByCaller: true,
+            });
+          ({ replyText: reply } = await (signIn
+            ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
+            : turn()));
         } catch (cause) {
           if (!(cause instanceof EmptyTurnError)) throw cause;
           // 什么也没说就收工，和只回 HEARTBEAT_OK 一样是没事。

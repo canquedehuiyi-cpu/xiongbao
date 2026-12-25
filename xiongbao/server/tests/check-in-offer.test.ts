@@ -28,6 +28,8 @@ function setting(overrides: Partial<ProactiveSetting>): ProactiveSetting {
     lastRunAt: null,
     lastStatus: "idle",
     lastError: null,
+    signedInWith: null,
+    accountPausedAt: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,

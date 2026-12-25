@@ -1,0 +1,6 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": ["binaries/xiongbao-device-runner", "binaries/agent-desktop"]
+  }
+}

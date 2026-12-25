@@ -310,8 +310,9 @@ describe("通用交互卡片与不透明动作令牌安全约束", () => {
     expect(
       signer.open(token, { connectionId: "conn-2", ownerUserId: "user-alice" }),
     ).toBeNull();
-    // 篡改密文失败
-    const tampered = `${token.slice(0, -2)}AA`;
+    // 篡改密文失败。改中间一个字符：末尾字符有几位不进解码，改了也可能解出同样的字节。
+    const middle = Math.floor(token.length / 2);
+    const tampered = `${token.slice(0, middle)}${token[middle] === "A" ? "B" : "A"}${token.slice(middle + 1)}`;
     expect(
       signer.open(tampered, {
         connectionId: "conn-1",

@@ -575,7 +575,8 @@ export const DESKTOP_SELF_PROCESSES: readonly string[] = [
   // and productName, what a Mac names the app.
   "xiongbao-device",
   "熊宝数字员工 设备端",
-  // desktop-device/src-tauri/src/sidecar.rs: SIDECAR.
+  // desktop-device/src-tauri/src/sidecar.rs: SIDECAR, on Windows (after 0.2.28) and elsewhere.
+  "xiongbao-device-runner",
   "xiongbao-runner",
 ];
 /** Terminals: what is typed or pasted there runs as a command. */

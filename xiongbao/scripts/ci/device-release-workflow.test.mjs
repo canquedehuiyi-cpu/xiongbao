@@ -246,13 +246,63 @@ test("every run step runs in the shell it is written for, never PowerShell by de
   expect(workflow.jobs.windows.defaults.run.shell).toBe("bash");
 });
 
+test("a stable tag is refused when candidates of the same version are out", () => {
+  const cwd = scratch();
+  const git = (...args) => {
+    const done = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+    expect([args[0], done.status]).toEqual([args[0], 0]);
+  };
+  git("init", "-q");
+  git(
+    ...["-c", "user.name=t", "-c", "user.email=t@example.test"],
+    ...["commit", "-q", "--allow-empty", "-m", "x"],
+  );
+  const check = (tag, rc, VERSION = "0.2.28") =>
+    run("tag-check", "same-version", { TAG: tag, VERSION, RC: rc }, cwd);
+  for (const tag of [
+    "v0.2.28",
+    "device-v0.2.2-rc.1",
+    "device-v0.2.280-rc.1",
+    "device-v0.2.28",
+  ])
+    git("tag", tag);
+  // Its own tag, the server's and other versions' do not count.
+  const alone = check("device-v0.2.28", "false");
+  expect([alone.status, alone.log]).toEqual([0, ""]);
+  git("tag", "device-v0.2.28-rc.1");
+  const stranded = check("device-v0.2.28", "false");
+  expect(stranded.status).not.toBe(0);
+  expect(stranded.log).toContain("::error::device-v0.2.28-rc.1 already carry");
+  // Another candidate is for whoever installs it by hand: said, not refused.
+  git("tag", "-d", "device-v0.2.28");
+  expect(check("device-v0.2.28-rc.1", "true").log).toBe("");
+  git("tag", "device-v0.2.28-rc.2");
+  const again = check("device-v0.2.28-rc.2", "true");
+  expect(again.status).toBe(0);
+  expect(again.log).toContain("::warning::device-v0.2.28-rc.1 already carry");
+  expect(step("tag-check", "same-version").env).toEqual({
+    TAG: expression("steps.tag.outputs.tag"),
+    VERSION: expression("steps.tag.outputs.version"),
+    RC: expression("steps.tag.outputs.rc"),
+  });
+});
+
 test("the Windows signing mode comes from configuration and a half-set one fails", () => {
-  const none = run("windows", "mode", { DEVICE_WINDOWS_SIGNING: "" });
-  expect(none.status).toBe(0);
-  expect(none.outputs.mode).toBe("none");
-  expect(
-    run("windows", "mode", { DEVICE_WINDOWS_SIGNING: "none" }).outputs.mode,
-  ).toBe("none");
+  for (const DEVICE_WINDOWS_SIGNING of ["", "none"]) {
+    const none = run("windows", "mode", { DEVICE_WINDOWS_SIGNING, RC: "true" });
+    expect(none.status).toBe(0);
+    expect(none.outputs.mode).toBe("none");
+    // The stable channel takes only signed releases, so an unsigned one is not even built.
+    const stable = run("windows", "mode", {
+      DEVICE_WINDOWS_SIGNING,
+      RC: "false",
+    });
+    expect(stable.status).not.toBe(0);
+    expect(stable.outputs).toEqual({});
+  }
+  expect(step("windows", "mode").env.RC).toBe(
+    expression("needs.tag-check.outputs.rc"),
+  );
   const vault = {
     DEVICE_WINDOWS_SIGNING: "azure-key-vault",
     DEVICE_WINDOWS_PUBLISHER: "Example Ltd",
@@ -261,7 +311,10 @@ test("the Windows signing mode comes from configuration and a half-set one fails
     DEVICE_AZURE_KEY_VAULT_URL: "https://example.vault.azure.net",
     DEVICE_AZURE_KEY_VAULT_CERTIFICATE: "device",
   };
-  expect(run("windows", "mode", vault).outputs.mode).toBe("azure-key-vault");
+  for (const RC of ["true", "false"])
+    expect(run("windows", "mode", { ...vault, RC }).outputs.mode).toBe(
+      "azure-key-vault",
+    );
   for (const missing of Object.keys(vault).slice(1)) {
     const refused = run("windows", "mode", { ...vault, [missing]: "" });
     expect(refused.status).not.toBe(0);
@@ -319,15 +372,23 @@ function kind(env) {
 }
 
 test("unsigned output is always a prerelease titled 未签名内测版", () => {
-  for (const RC of ["true", "false"]) {
-    const unsigned = kind({ RC, WINDOWS_SIGNED: "false" });
-    expect(unsigned.status).toBe(0);
-    expect(unsigned.outputs.prerelease).toBe("true");
-    expect(unsigned.outputs.signed).toBe("false");
-    expect(unsigned.outputs.title).toBe(
-      "熊宝数字员工 设备端 0.1.0（未签名内测版）",
-    );
-    expect(unsigned.outputs.unsigned).toBe("Windows");
+  const unsigned = kind({ RC: "true", WINDOWS_SIGNED: "false" });
+  expect(unsigned.status).toBe(0);
+  expect(unsigned.outputs.prerelease).toBe("true");
+  expect(unsigned.outputs.signed).toBe("false");
+  expect(unsigned.outputs.title).toBe(
+    "熊宝数字员工 设备端 0.1.0（未签名内测版）",
+  );
+  expect(unsigned.outputs.unsigned).toBe("Windows");
+  // Without -rc the build is on the stable channel, which skips prereleases: a beta device that took an
+  // unsigned one would never be offered anything again.
+  for (const env of [
+    { WINDOWS_SIGNED: "false" },
+    { WINDOWS_SIGNED: "true", MACOS_SIGNED: "false" },
+  ]) {
+    const stable = kind({ RC: "false", ...env });
+    expect(stable.status).not.toBe(0);
+    expect(stable.outputs).toEqual({});
   }
   const rc = kind({ RC: "true", WINDOWS_SIGNED: "true" });
   expect(rc.outputs).toMatchObject({ prerelease: "true", signed: "true" });
@@ -340,7 +401,7 @@ test("unsigned output is always a prerelease titled 未签名内测版", () => {
   });
   // D4 = "must be signed": the same unsigned build fails instead of publishing.
   const required = kind({
-    RC: "false",
+    RC: "true",
     WINDOWS_SIGNED: "false",
     REQUIRE_SIGNED: "true",
   });
@@ -357,7 +418,7 @@ test("unsigned output is always a prerelease titled 未签名内测版", () => {
   }
   // An unsigned macOS build makes the release unsigned even when Windows is signed.
   const mac = kind({
-    RC: "false",
+    RC: "true",
     WINDOWS_SIGNED: "true",
     MACOS_SIGNED: "false",
   });
@@ -482,9 +543,11 @@ test("publish passes --prerelease for anything unsigned and refuses an unsigned 
   expect(release({ PRERELEASE: "true", SIGNED: "true" }).args).toContain(
     "--prerelease",
   );
-  expect(release({ PRERELEASE: "false", SIGNED: "true" }).args).not.toContain(
-    "--prerelease",
-  );
+  expect(unsigned.args).not.toContain("--latest=false");
+  // GitHub makes a full release its Latest unless told not to; that place is the server release's.
+  const full = release({ PRERELEASE: "false", SIGNED: "true" });
+  expect(full.args).not.toContain("--prerelease");
+  expect(full.args).toContain("--latest=false");
   for (const [PRERELEASE, SIGNED] of [
     ["false", "false"],
     ["", "false"],
@@ -499,6 +562,10 @@ test("publish passes --prerelease for anything unsigned and refuses an unsigned 
     for (const WINDOWS_SIGNED of ["true", "false"]) {
       for (const MACOS_SIGNED of ["true", "false", "skipped"]) {
         const decided = kind({ RC, WINDOWS_SIGNED, MACOS_SIGNED });
+        if (decided.status !== 0) {
+          expect(RC).toBe("false");
+          continue;
+        }
         const published = release({
           PRERELEASE: decided.outputs.prerelease,
           SIGNED: decided.outputs.signed,
@@ -591,6 +658,9 @@ test("the release carries exactly the installers and their SHA256SUMS", () => {
   const signedNotes = readFileSync(join(cwd, "notes.md"), "utf8");
   expect(signedNotes).not.toContain("未签名内测版");
   expect(signedNotes).toContain("已签名（Example Ltd）");
+  // A new certificate has no reputation yet: SmartScreen may still ask, and what to check is said.
+  expect(signedNotes).toContain("确认发布者是「Example Ltd」");
+  expect(notes).not.toContain("确认发布者是");
 
   rmSync(join(cwd, "dist", "SHA256SUMS"));
   writeFileSync(join(cwd, "dist", "stray.txt"), "?");
@@ -770,7 +840,10 @@ test("nothing is published until a fresh Ubuntu and a fresh Windows machine chec
   expect(signature.run).toContain("-Phase signature");
   expect(signature.run).toContain("-ExpectedSigned $env:WINDOWS_SIGNED");
   expect(signature.run).toContain("-ExpectedPublisher $env:WINDOWS_PUBLISHER");
-  const authenticode = windowsPhase("signature");
+  expect(windowsPhase("signature")).toContain("Assert-Signature");
+  const authenticode = windowsScript.match(
+    /^function Assert-Signature\([\s\S]*?\n\}$/m,
+  )[0];
   expect(authenticode).toContain("Get-AuthenticodeSignature");
   expect(authenticode).toContain("'Valid'");
   expect(authenticode).toContain("'NotSigned'");
@@ -783,13 +856,19 @@ test("nothing is published until a fresh Ubuntu and a fresh Windows machine chec
   expect(step("clean-windows", "install").run).toContain("-Phase install");
   expect(windowsPhase("install")).toContain("-ArgumentList '/S'");
   expect(step("clean-windows", "app").run).toContain("-Phase app");
-  expect(windowsPhase("app")).toContain("Get-Process -Name xiongbao-runner");
+  expect(windowsPhase("app")).toContain(
+    "Get-Process -Name xiongbao-device-runner",
+  );
   // The runner it watches is the supervised one, picked by the --server only that run is given, not
   // a one-shot command of the window's that happened to be up first.
   expect(windowsPhase("app")).toContain(
     "Where-Object { $_.CommandLine -like '* --server *' }",
   );
   expect(windowsPhase("app")).not.toContain("-notlike '*--list-roots*'");
+  // Windows cannot say in a process's first moments which file it runs: asked again, never let through.
+  expect(windowsPhase("app")).toContain("$file = Get-RunningFile $child");
+  expect(windowsPhase("app")).toContain("if ($file -ne $sidecar) {");
+  expect(windowsPhase("app")).toContain("SHA256 $hash，");
   expect(step("clean-windows", "uninstall").run).toContain("-Phase uninstall");
   expect(windowsPhase("uninstall")).toContain("uninstall.exe");
   expect(windowsPhase("uninstall")).toContain("-ArgumentList '/S'");
@@ -817,6 +896,105 @@ test("nothing is published until a fresh Ubuntu and a fresh Windows machine chec
 function publishNeeds() {
   return workflow.jobs.publish.needs;
 }
+
+// The way back is rehearsed on real installers, and nothing is published after a failed one: on every
+// pull request with CI's own installer, and in the release with the very file being published.
+test("nothing is published until the upgrade and the way back worked on the installer itself", () => {
+  const older =
+    './scripts/ci/device-older-installer.ps1 -Directory "$env:RUNNER_TEMP/older"';
+  const job = workflow.jobs["upgrade-windows"];
+  expect(job["runs-on"]).toBe("windows-latest");
+  expect(job.permissions).toEqual({ contents: "read" });
+  expect(job.environment).toBeUndefined();
+  expect(secretPaths(job)).toEqual([]);
+  expect(job.steps[0].with).toEqual({
+    name: "device-release-dist",
+    path: "release",
+  });
+  expect(job.steps[1].with.ref).toBe(expression("github.sha"));
+  expect(step("upgrade-windows", "older").run).toBe(older);
+  const upgrade = step("upgrade-windows", "upgrade");
+  expect(upgrade.run).toStartWith("./scripts/ci/device-upgrade-windows.ps1 ");
+  expect(upgrade.run).toContain(
+    '-Newer "$env:GITHUB_WORKSPACE/release/dist/xiongbao-device_$($env:VERSION)_x64-setup.exe"',
+  );
+  expect(publishNeeds()).toContain("upgrade-windows");
+  expect(workflow.jobs.publish.if).toContain(
+    "needs.upgrade-windows.result == 'success'",
+  );
+
+  // On a pull request twice: from the last published version, and to the next one, whose way back is what
+  // the release after this one needs.
+  const published = ci.jobs["device-upgrade-windows"];
+  expect(published.steps.find((s) => s.id === "older").run).toBe(older);
+  const next = ci.jobs["device-upgrade-windows-next"];
+  expect(
+    next.steps
+      .map((s) => s.with?.name)
+      .filter((name) => name?.includes("nsis")),
+  ).toEqual(["xiongbao-device-unsigned-nsis", "xiongbao-device-next-nsis"]);
+  for (const rehearsal of [published, next]) {
+    expect(rehearsal.needs).toBe("device-bundle-windows");
+    expect(rehearsal.steps.find((s) => s.id === "upgrade").run).toContain(
+      "./scripts/ci/device-upgrade-windows.ps1 ",
+    );
+    expect(rehearsal.if).toBeUndefined();
+  }
+  // No way for any to fail and be passed over.
+  for (const each of [job, published, next]) {
+    expect(each["continue-on-error"]).toBeUndefined();
+    for (const s of each.steps) expect(s["continue-on-error"]).toBeUndefined();
+  }
+});
+
+test("the rehearsal holds every program to the installer's own copy, and the pairing to what it was", () => {
+  const script = readFileSync(
+    join(productDir, "scripts", "ci", "device-upgrade-windows.ps1"),
+    "utf8",
+  );
+  // Out of the installer, not from whatever was on the disk first.
+  expect(script).toContain("& 7z x $Setup");
+  expect(script).toContain(
+    "if ($hash -ceq $holds[$Version].programs[$name]) { continue }",
+  );
+  for (const kept of [
+    "device.json",
+    "runner-state.json",
+    "runner-roots.json",
+    "runner-apps.json",
+  ])
+    expect(script).toContain(`'${kept}'`);
+  // The race of the way back, always lost: another program has the newer runner open all along. An older
+  // installer that names its runner the same refuses instead.
+  expect(script).toContain("-Hold (Get-Runner $new)");
+  // As the app's own update runs it, with nobody there: it opens the app again, whether it worked or not.
+  expect(script).toContain("'/P', '/UPDATE', '/R', '/ARGS', '--autostart'");
+  expect(script).toContain("Install-AsUpdate $Newer $old '自动更新'");
+  expect(script).toMatch(
+    /Install-AsUpdate \$Newer \$old '[^']+' -Hold \(Get-Runner \$old\)/,
+  );
+  for (const refused of [
+    "Assert-Refused $Older '/S' (Get-Runner $new) $new",
+    "Assert-Refused $Newer '/S' (Get-Runner $old) $old",
+    "Assert-Refused $Newer '/S' (Get-Runner $new) $new",
+    "Assert-Refused $uninstaller '/S'",
+  ])
+    expect(script).toContain(refused);
+});
+
+// The runner's file has a name of its own on Windows (sidecar.rs, SIDECAR); a build without the overlay
+// would look for a sidecar that build-sidecar.ts no longer makes.
+test("every Windows bundle carries the runner under its Windows name", () => {
+  const overlay = "--config src-tauri/tauri.windows-runner.conf.json";
+  const builds = [
+    ...ci.jobs["device-bundle-windows"].steps,
+    ...workflow.jobs.windows.steps,
+  ]
+    .map((s) => String(s.run ?? ""))
+    .filter((run) => run.includes("tauri build"));
+  expect(builds).toHaveLength(4);
+  for (const run of builds) expect(run).toContain(overlay);
+});
 
 /** The release's sums step as written, from xiongbao/ (its working directory), on a scratch dist. */
 function cleanSums(files, sums, env = { TAG: "device-v0.1.0" }) {
@@ -976,8 +1154,25 @@ test("every pull request runs the same clean-machine phases on the unsigned CI i
     }
   }
   // A CI build is never signed, so NotSigned is what the signature phase must see.
-  expect(step("device-clean-windows", "signature", ci).run).toBe(
-    "./scripts/ci/device-clean-windows.ps1 -Phase signature -ExpectedSigned false",
+  for (const phase of ["signature", "install"])
+    expect(step("device-clean-windows", phase, ci).run).toBe(
+      `./scripts/ci/device-clean-windows.ps1 -Phase ${phase} -ExpectedSigned false`,
+    );
+  // uninstall.exe is signed by a command whose failure NSIS ignores, and exists only once installed: the
+  // release checks the installed files as it does the installer.
+  for (const phase of ["signature", "install"]) {
+    const s = step("clean-windows", phase);
+    expect(s.env).toEqual({
+      WINDOWS_SIGNED: expression("needs.windows.outputs.signed"),
+      WINDOWS_PUBLISHER: expression("needs.windows.outputs.publisher"),
+    });
+    expect(s.run).toBe(
+      `./scripts/ci/device-clean-windows.ps1 -Phase ${phase} -ExpectedSigned $env:WINDOWS_SIGNED -ExpectedPublisher $env:WINDOWS_PUBLISHER`,
+    );
+  }
+  expect(windowsPhase("install")).toContain("Assert-Signature $_ $name");
+  expect(windowsPhase("install")).toContain(
+    "$installed = @($app, $sidecar, $agentDesktop, $uninstaller)",
   );
   // Linux pairs the installed runner with the same server and database recipe as the release job.
   const linux = ci.jobs["device-clean-linux"];
@@ -2607,15 +2802,15 @@ function updaterPubkey(id) {
   ).toString("base64");
 }
 
-/** A `.sig` as `tauri signer sign` writes it, by key id `id`. */
-function updaterSignature(id) {
+/** A `.sig` as `tauri signer sign` writes it, by key id `id`, for the file it names. */
+function updaterSignature(id, file) {
   const line = Buffer.concat([
     Buffer.from("ED"),
     Buffer.from(id, "hex"),
     Buffer.alloc(64),
   ]).toString("base64");
   return Buffer.from(
-    `untrusted comment: signature from tauri secret key\n${line}\ntrusted comment: timestamp:1\tfile:x\n${Buffer.alloc(64).toString("base64")}\n`,
+    `untrusted comment: signature from tauri secret key\n${line}\ntrusted comment: timestamp:1\tfile:${file}\n${Buffer.alloc(64).toString("base64")}\n`,
   ).toString("base64");
 }
 
@@ -2626,7 +2821,15 @@ test("auto-update: the Windows and Linux builds bake in the public key and chann
   const windows = step("windows", "updater");
   expect(windows.run).toBe(linux.run);
   expect(linux.env).toEqual(windows.env);
-  expect(linux.env.PUBKEY).toBe(expression("vars.DEVICE_UPDATER_PUBKEY"));
+  // The next key while the key is being changed; what publish signs with and checks against stays the
+  // one the installed apps trust.
+  expect(linux.env.PUBKEY).toBe(
+    expression("vars.DEVICE_UPDATER_NEXT_PUBKEY || vars.DEVICE_UPDATER_PUBKEY"),
+  );
+  for (const id of ["updater-key", "updater"])
+    expect(step("publish", id).env.PUBKEY).toBe(
+      expression("vars.DEVICE_UPDATER_PUBKEY"),
+    );
   expect(linux.env.CHANNEL).toBe(expression("needs.tag-check.outputs.channel"));
   expect(workflow.jobs.linux.outputs.updater).toBe(
     expression("steps.updater.outputs.enabled"),
@@ -2793,7 +2996,12 @@ test("auto-update: publish refuses a half-set updater key before anything is pub
 });
 
 /** Runs publish's signing step over two installers, with a stub `tauri` that signs as key `signedBy`. */
-function signUpdates(signedBy, pubkeyId = KEY_ID, files = ["exe", "deb"]) {
+function signUpdates(
+  signedBy,
+  pubkeyId = KEY_ID,
+  files = ["exe", "deb"],
+  signedName = (file) => file,
+) {
   const cwd = scratch();
   const dist = join(cwd, "release", "dist");
   mkdirSync(dist, { recursive: true });
@@ -2811,13 +3019,18 @@ function signUpdates(signedBy, pubkeyId = KEY_ID, files = ["exe", "deb"]) {
     },
   );
   writeFileSync(join(dist, "SHA256SUMS"), sums.stdout);
-  const sig = join(cwd, "stub.sig");
-  writeFileSync(sig, updaterSignature(signedBy));
+  const sigs = join(cwd, "sigs");
+  mkdirSync(sigs);
+  for (const name of Object.values(names))
+    writeFileSync(
+      join(sigs, `${name}.sig`),
+      updaterSignature(signedBy, signedName(name)),
+    );
   const tauri = join(cwd, "tauri");
   const calls = join(cwd, "tauri-calls");
   writeFileSync(
     tauri,
-    `#!/usr/bin/env bash\nprintf '%s|%s\\n' "$*" "$TAURI_SIGNING_PRIVATE_KEY" >> ${JSON.stringify(calls)}\ncp ${JSON.stringify(sig)} "$3.sig"\n`,
+    `#!/usr/bin/env bash\nprintf '%s|%s\\n' "$*" "$TAURI_SIGNING_PRIVATE_KEY" >> ${JSON.stringify(calls)}\ncp ${JSON.stringify(sigs)}/"\${3##*/}.sig" "$3.sig"\n`,
   );
   chmodSync(tauri, 0o755);
   const result = run(
@@ -2834,7 +3047,8 @@ function signUpdates(signedBy, pubkeyId = KEY_ID, files = ["exe", "deb"]) {
     },
     cwd,
   );
-  return { ...result, cwd, sig: readFileSync(sig, "utf8"), calls };
+  const sig = (file) => readFileSync(join(sigs, `${file}.sig`), "utf8");
+  return { ...result, cwd, sig, calls };
 }
 
 test("auto-update: publish signs both installers with the key the app trusts and writes latest.json", () => {
@@ -2850,11 +3064,11 @@ test("auto-update: publish signs both installers with the key the app trusts and
     platforms: {
       "windows-x86_64": {
         url: `${base}/xiongbao-device_0.2.22_x64-setup.exe`,
-        signature: signed.sig,
+        signature: signed.sig("xiongbao-device_0.2.22_x64-setup.exe"),
       },
       "linux-x86_64-deb": {
         url: `${base}/xiongbao-device_0.2.22_amd64.deb`,
-        signature: signed.sig,
+        signature: signed.sig("xiongbao-device_0.2.22_amd64.deb"),
       },
     },
   });
@@ -2889,6 +3103,17 @@ test("auto-update: publish signs both installers with the key the app trusts and
   expect(existsSync(join(wrong.cwd, "release", "updater", "latest.json"))).toBe(
     false,
   );
+  // The app reads the version from the file name inside the signature: one that names no file, or
+  // another, would be refused by every device, so it is not published.
+  for (const signedName of [
+    () => "x",
+    (file) => file.replace("0.2.22", "0.2.21"),
+    (file) => `${file}.bak`,
+  ]) {
+    const unnamed = signUpdates(KEY_ID, KEY_ID, ["exe", "deb"], signedName);
+    expect(unnamed.status).not.toBe(0);
+    expect(unnamed.log).toContain("does not name it in its trusted comment");
+  }
   // An installer missing from dist: no manifest.
   const missing = signUpdates(KEY_ID, KEY_ID, ["exe"]);
   expect(missing.status).not.toBe(0);

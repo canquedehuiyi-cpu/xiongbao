@@ -297,6 +297,8 @@ export function createApprovalQuestions(
               ownerUserId: owner,
               question,
               response: answer,
+              // One conversation's answers are carried on one at a time (`person-response-sweep.ts`).
+              threadId: question.threadId,
             },
           })
           .onConflictDoNothing();

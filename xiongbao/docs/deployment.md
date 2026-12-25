@@ -13,7 +13,8 @@ docker run -p 3001:3001 --env-file .env "$image"
 
 # Or one inside the container. Nothing else to provision.
 docker run -p 3001:3001 --env-file .env \
-  -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql "$image"
+  -e EMBEDDED_POSTGRES=on -v xiongbao-data:/var/lib/postgresql \
+  -v xiongbao-workspace:/workspace -v xiongbao-profiles:/profiles "$image"
 ```
 
 `docker build -t xiongbao .` from a clone produces the same thing, for anyone deploying a tree of

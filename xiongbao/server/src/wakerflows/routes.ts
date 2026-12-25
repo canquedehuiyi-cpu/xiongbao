@@ -7,6 +7,7 @@ import type {
 import type { AppVariables } from "../auth/guards";
 import {
   PipelineNotFoundError,
+  PipelineReviewNeededError,
   PipelineValidationError,
 } from "../pipeline/store";
 import { QuotaExceeded } from "../quota/limits";
@@ -631,6 +632,8 @@ function refuse(context: Context<Ctx>, error: unknown) {
     return context.json({ error: error.message }, error.status);
   if (error instanceof PipelineNotFoundError)
     return context.json({ error: error.message }, 404);
+  if (error instanceof PipelineReviewNeededError)
+    return context.json({ error: error.message }, 403);
   if (error instanceof PipelineValidationError)
     return context.json({ error: error.message }, 400);
   throw error;

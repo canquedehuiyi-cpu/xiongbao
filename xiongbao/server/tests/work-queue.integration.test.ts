@@ -614,6 +614,84 @@ describe("items of one line, claimed one at a time", () => {
     expect(await claim("replica-2")).toEqual([]);
   });
 
+  test("an item in two lines waits for both, and one that names a single line only for that", async () => {
+    const past = (ms: number) => new Date(Date.now() - ms);
+    const offer = (key: string, payload: Record<string, unknown>, ms: number) =>
+      asPlatform(() => queue.offer({ kind, key, payload, runAt: past(ms) }));
+    const take = (owner: string) =>
+      asPlatform(() =>
+        queue.claim({
+          kind,
+          owner,
+          leaseMs: 30_000,
+          oneAtATimeBy: ["threadId", "computer"],
+        }),
+      );
+    await offer("f-1", { threadId: "f-one", computer: "f-pc" }, 4_000);
+    await offer("f-2", { threadId: "f-two", computer: "f-pc" }, 3_000);
+    await offer("f-3", { threadId: "f-one" }, 2_000);
+    await offer("f-4", { threadId: "f-four" }, 1_000);
+
+    expect((await take("one")).map((item) => item.key)).toEqual(["f-1"]);
+    expect((await take("two")).map((item) => item.key)).toEqual(["f-4"]);
+    expect(await take("three")).toEqual([]);
+    await asPlatform(() => queue.finish({ kind, key: "f-1", owner: "one" }));
+    expect((await take("three")).map((item) => item.key)).toEqual(["f-2"]);
+    expect((await take("four")).map((item) => item.key)).toEqual(["f-3"]);
+  });
+
+  test("two kinds stand in one line, and an item of the other kind with no tries left holds nobody back", async () => {
+    const other = `${kind}-other`;
+    const past = (ms: number) => new Date(Date.now() - ms);
+    const caps = { [kind]: 5, [other]: 1 };
+    const take = (of: string, owner: string) =>
+      asPlatform(() =>
+        queue.claim({
+          kind: of,
+          owner,
+          leaseMs: 30_000,
+          maxAttempts: caps[of],
+          oneAtATimeBy: "threadId",
+          inLineWith: caps,
+        }),
+      );
+    const offer = (of: string, key: string, ms: number) =>
+      asPlatform(() =>
+        queue.offer({
+          kind: of,
+          key,
+          payload: { threadId: "g" },
+          runAt: past(ms),
+        }),
+      );
+    await offer(kind, "g-1", 2_000);
+    await offer(other, "g-1", 1_000);
+    try {
+      expect((await take(kind, "one")).map((item) => item.key)).toEqual([
+        "g-1",
+      ]);
+      expect(await take(other, "two")).toEqual([]);
+      await asPlatform(() => queue.finish({ kind, key: "g-1", owner: "one" }));
+      expect((await take(other, "two")).map((item) => item.key)).toEqual([
+        "g-1",
+      ]);
+
+      // Its one try is over and its worker is gone: the line goes on.
+      await offer(kind, "g-2", 500);
+      expect(await take(kind, "three")).toEqual([]);
+      await asPlatform(() =>
+        queue.release({ kind: other, key: "g-1", owner: "two", delayMs: 0 }),
+      );
+      expect((await take(kind, "three")).map((item) => item.key)).toEqual([
+        "g-2",
+      ]);
+    } finally {
+      await asPlatform(() =>
+        database.delete(workItems).where(eq(workItems.kind, other)),
+      );
+    }
+  });
+
   test("without the option, a queue hands out items of one line side by side as before", async () => {
     await offerIn("d-1", "line-d");
     await offerIn("d-2", "line-d");
