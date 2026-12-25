@@ -30,6 +30,7 @@ import {
   responsibilityRuns,
   routines,
   sessions,
+  tasks,
   users,
   wakerGroups,
   workItems,
@@ -41,6 +42,7 @@ import { moveToTeam } from "../src/agents/profile-store";
 import { createProactiveStore } from "../src/proactive/store";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
+import { createDelivery } from "../src/tasks/delivery";
 import { requireOpenGoal } from "../src/responsibilities/paused-goal";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineRunner } from "../src/routines/runner";
@@ -1520,4 +1522,125 @@ test("发布给团队的员工：断开时心跳也停，恢复以后不自己�
     enabled: true,
     signedInWith: "own",
   });
+});
+
+/**
+ * 员工领走一张卡，在 `at` 那一步断开，答那张卡、看板卡和有没有开工。`opened` 是看板卡还没开出来；`tracked` 是
+ * 刚跟起来、还没告诉员工，断开的那笔事务先锁了对应、还没提交。
+ */
+async function cutWhileStarting(
+  who: Person,
+  cookie: string,
+  at: "opened" | "tracked",
+) {
+  const card = await asRequest(who, cookie, () => cardFor("刚被领走的"));
+  const delivery = createDelivery(database);
+  let rounds = 0;
+  let cutting: Promise<void> | undefined;
+  const autonomy = createCardAutonomy({
+    cards: cardStore,
+    board: {
+      opened: async (input) => {
+        if (at === "opened") {
+          await disconnect(who);
+          await pause(who);
+        }
+        const [task] = await database
+          .insert(tasks)
+          .values({
+            title: input.title,
+            executorAgentId: who.agentId,
+            status: "running",
+            source: "routine",
+            tracked: true,
+          } as never)
+          .returning({ id: tasks.id });
+        return task?.id ?? "";
+      },
+    },
+    delivery: {
+      cancelTask: delivery.cancelTask,
+      track: async () => {
+        if (at === "tracked") {
+          const locked = Promise.withResolvers<void>();
+          cutting = asPlatform(() =>
+            database.transaction(async (tx) => {
+              await tx
+                .update(xiongbaoAccountLinks)
+                .set({ disabled: true })
+                .where(eq(xiongbaoAccountLinks.userId, who.id));
+              locked.resolve();
+              await Bun.sleep(200);
+            }),
+          );
+          await locked.promise;
+        }
+      },
+    } as never,
+    rounds: {
+      startNudgeRun: async () => {
+        rounds += 1;
+      },
+    } as never,
+    actorFor: async () => ({ id: who.id }) as never,
+    channels: { direct: async () => ({ id: who.channelId }) as never },
+    enabled: () => true,
+    maxParallel: () => 1,
+  });
+  const started = await autonomy.claimAndStart(who.id, who.agentId);
+  await cutting;
+  await pause(who);
+  const [task] = await runAsTenant(who.id, () =>
+    database.select({ status: tasks.status }).from(tasks),
+  );
+  return { card, started, rounds, task: task?.status };
+}
+
+test.each(["opened", "tracked"] as const)(
+  "刚领走熊宝放的卡就断开（%s）：不开工，看板卡取消，卡停着等复核",
+  async (at) => {
+    const who = await person();
+    await link(who);
+    const { card, ...after } = await cutWhileStarting(
+      who,
+      await bearSession(who),
+      at,
+    );
+    expect(after).toEqual({ started: 0, rounds: 0, task: "cancelled" });
+    expect(await cardOf(who, card.id)).toMatchObject({
+      status: "paused",
+      claimedBy: null,
+      taskId: null,
+    });
+    expect((await look(who)).items).toMatchObject([
+      { kind: "board_card", id: card.id, reason: "xiongbao" },
+    ]);
+    await disconnect(who, false);
+    expect(await claim(who)).toBeNull();
+    expect((await resume(who, "board_card", card.id)).status).toBe(200);
+    expect((await claim(who))?.id).toBe(card.id);
+  },
+);
+
+test("刚领走邮箱放的卡就断开：照常开工", async () => {
+  const who = await person();
+  await link(who);
+  const { card, ...after } = await cutWhileStarting(who, who.mail, "tracked");
+  expect(after).toEqual({ started: 1, rounds: 1, task: "running" });
+  expect((await cardOf(who, card.id)).status).toBe("claimed");
+});
+
+test("停着的卡在旧程序眼里不是等人领的，页面上照样列着、能撤掉", async () => {
+  const who = await person();
+  await link(who);
+  const bear = await bearSession(who);
+  const { id } = await asRequest(who, bear, () => cardFor("熊宝的"));
+  await disconnect(who);
+  await pause(who);
+  // 旧程序领的是 `status = 'open'` 的。
+  expect((await cardOf(who, id)).status).toBe("paused");
+  const listed = await runAsTenant(who.id, () => cardStore.list());
+  expect(listed).toMatchObject([{ id, status: "open" }]);
+  expect(listed[0]?.accountPausedAt).not.toBeNull();
+  expect(await runAsTenant(who.id, () => cardStore.cancelOpen(id))).toBe(true);
 });

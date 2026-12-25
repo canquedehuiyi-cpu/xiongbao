@@ -11,25 +11,20 @@
  *
  * 在本人的租户帧里做，别人的卡看不到；不开新的跨租户的门。
  */
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  inArray,
-  isNotNull,
-  isNull,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { acceptWithReadsOn } from "../agents/step-hints";
 import type { Database } from "../db/client";
-import { boardCards } from "../db/schema/board-cards";
+import { type BoardCardStatus, boardCards } from "../db/schema/board-cards";
 import { agents } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
 import { tasks } from "../db/schema/tasks";
+import { xiongbaoAccountLinks } from "../db/schema/phone-tasks";
 import { currentTenant } from "../tenant/context";
-import { arrangedNow, signInOfWork } from "../xiongbao-account/sign-in";
+import {
+  arrangedNow,
+  ownAlsoEnds,
+  signInOfWork,
+} from "../xiongbao-account/sign-in";
 
 export type BoardCard = typeof boardCards.$inferSelect;
 
@@ -66,6 +61,14 @@ export type NewBoardCard = {
   priority?: number;
   urgent?: boolean;
   createdBy: string;
+};
+
+/** 领走的卡放回来：断开时记过的停着，别的等人领。 */
+const putBack = {
+  status: sql<BoardCardStatus>`case when ${boardCards.accountPausedAt} is null then 'open' else 'paused' end`,
+  claimedBy: null,
+  claimedAt: null,
+  taskId: null,
 };
 
 export type BoardCardsStore = ReturnType<typeof createBoardCards>;
@@ -107,7 +110,10 @@ export function createBoardCards(
           role: boardCards.role,
           priority: boardCards.priority,
           urgent: boardCards.urgent,
-          status: boardCards.status,
+          /** 停着的也还在等人领，只是要本人先复核（`accountPausedAt`）。 */
+          status: sql<
+            "open" | "claimed"
+          >`case ${boardCards.status} when 'claimed' then 'claimed' else 'open' end`,
           claimedBy: boardCards.claimedBy,
           claimedAt: boardCards.claimedAt,
           taskId: boardCards.taskId,
@@ -126,7 +132,7 @@ export function createBoardCards(
     async cancelOpen(id: string): Promise<boolean> {
       const rows = await database
         .delete(boardCards)
-        .where(and(eq(boardCards.id, id), eq(boardCards.status, "open")))
+        .where(and(eq(boardCards.id, id), ne(boardCards.status, "claimed")))
         .returning({ id: boardCards.id });
       return rows.length > 0;
     },
@@ -188,7 +194,6 @@ export function createBoardCards(
               eq(boardCards.ownerUserId, owner),
               eq(boardCards.status, "open"),
               eq(boardCards.role, profile.title),
-              isNull(boardCards.accountPausedAt),
               ...(onlyOwn ? [eq(boardCards.signedInWith, "own")] : []),
               ...(claim.onlyUrgent ? [eq(boardCards.urgent, true)] : []),
             ),
@@ -215,17 +220,42 @@ export function createBoardCards(
     async reopen(id: string): Promise<boolean> {
       const rows = await database
         .update(boardCards)
-        .set({ signedInWith: "own", accountPausedAt: null })
+        .set({ status: "open", signedInWith: "own", accountPausedAt: null })
         .where(
           and(
             eq(boardCards.id, id),
             eq(boardCards.ownerUserId, currentTenant()),
-            eq(boardCards.status, "open"),
-            isNotNull(boardCards.accountPausedAt),
+            eq(boardCards.status, "paused"),
           ),
         )
         .returning({ id: boardCards.id });
       return rows.length > 0;
+    },
+
+    /**
+     * 这张卡领走以后，熊宝账号是不是断开了，它又该停。看板卡跟起来以后问：断开先锁对应再收在跟的活，这里等得到正在
+     * 提交的断开，所以要么这里看见，要么那边收得到。
+     */
+    async cutSinceClaim({
+      id,
+      signedInWith,
+    }: Pick<BoardCard, "id" | "signedInWith">): Promise<boolean> {
+      const owner = currentTenant();
+      const ends = signedInWith !== "own" || (await ownAlsoEnds(owner));
+      return database.transaction(async (transaction) => {
+        const [link] = await transaction
+          .select({ disabled: xiongbaoAccountLinks.disabled })
+          .from(xiongbaoAccountLinks)
+          .where(eq(xiongbaoAccountLinks.userId, owner))
+          .for("share");
+        if (ends && link?.disabled) return true;
+        // 断开又恢复了，也要本人先复核。
+        const [card] = await transaction
+          .select({ pausedAt: boardCards.accountPausedAt })
+          .from(boardCards)
+          .where(eq(boardCards.id, id));
+        return Boolean(card?.pausedAt);
+      });
     },
 
     /** 领到之后开出的看板卡记在这张卡上。 */
@@ -238,15 +268,23 @@ export function createBoardCards(
 
     /**
      * 领了却没能开出、或没能跟起来看板卡（比如超了本月额度）：放回去，让别人、或下一次再领。`clearTask` 是连已经记下的
-     * 看板卡一起丢掉（开出来了却没跟起来）；不带时只放回还没记看板卡的。
+     * 看板卡一起丢掉（开出来了却没跟起来）；不带时只放回还没记看板卡的。`paused` 是断开了，放回来就停着。
      */
     async release(
       id: string,
-      options: { clearTask?: boolean } = {},
+      options: { clearTask?: boolean; paused?: boolean } = {},
     ): Promise<void> {
       await database
         .update(boardCards)
-        .set({ status: "open", claimedBy: null, claimedAt: null, taskId: null })
+        .set({
+          ...putBack,
+          ...(options.paused
+            ? {
+                status: "paused" as const,
+                accountPausedAt: sql`coalesce(${boardCards.accountPausedAt}, now())`,
+              }
+            : {}),
+        })
         .where(
           and(
             eq(boardCards.id, id),
@@ -264,7 +302,7 @@ export function createBoardCards(
     async recoverStale(staleMs = STALE_CLAIM_MS): Promise<number> {
       const rows = await database
         .update(boardCards)
-        .set({ status: "open", claimedBy: null, claimedAt: null, taskId: null })
+        .set(putBack)
         .where(
           and(
             eq(boardCards.ownerUserId, currentTenant()),

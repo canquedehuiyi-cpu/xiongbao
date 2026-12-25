@@ -555,10 +555,13 @@ export async function pauseAccountWork(
           ),
         )
         .returning({ id: agents.id });
-      // 已经领走的也记：没做成、放回来以后不会又被领走。
+      // 已经领走的也记：没做成、放回来就停着，不会又被领走。
       const stoppedCards = await tx
         .update(boardCards)
-        .set({ accountPausedAt: now })
+        .set({
+          accountPausedAt: now,
+          status: sql`case ${boardCards.status} when 'open' then 'paused' else ${boardCards.status} end`,
+        })
         .where(
           and(
             eq(boardCards.ownerUserId, userId),
@@ -647,7 +650,7 @@ export async function pauseAccountWork(
         goals: stoppedGoals.length,
         checkIns: stoppedCheckIns.length,
         heartbeats: stoppedHeartbeats.length,
-        cards: stoppedCards.filter(({ status }) => status === "open").length,
+        cards: stoppedCards.filter(({ status }) => status === "paused").length,
         runs: live,
       };
     }),
