@@ -192,10 +192,9 @@ export function createPausedWork(deps: {
         .where(
           and(
             eq(boardCards.ownerUserId, userId),
-            eq(boardCards.status, "open"),
             held(
-              isNotNull(boardCards.accountPausedAt),
-              isNull(boardCards.accountPausedAt),
+              eq(boardCards.status, "paused"),
+              eq(boardCards.status, "open"),
               unproven(boardCards),
             ),
           ),

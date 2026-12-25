@@ -30,6 +30,7 @@ function fixture(
     canClaim?: boolean;
     quiet?: boolean;
     trackFails?: boolean;
+    cut?: boolean;
     enabled?: boolean;
     employees?: string[];
     gate?: string | null;
@@ -41,6 +42,7 @@ function fixture(
     tracked: [] as string[],
     rounds: [] as string[],
     released: [] as string[],
+    cancelled: [] as string[],
     recovered: 0,
     started: [] as string[],
     claims: [] as { agent: string; onlyUrgent?: boolean | undefined }[],
@@ -56,9 +58,12 @@ function fixture(
     markStarted: async (id: string) => {
       log.started.push(id);
     },
-    release: async (id: string, release?: { clearTask?: boolean }) => {
-      log.released.push(release?.clearTask ? `${id}:clear` : id);
+    release: async (id: string, release?: { clearTask?: boolean; paused?: boolean }) => {
+      log.released.push(
+        `${id}${release?.clearTask ? ":clear" : ""}${release?.paused ? ":paused" : ""}`,
+      );
     },
+    cutSinceClaim: async () => options.cut ?? false,
     recoverStale: async () => {
       log.recovered += 1;
       return 0;
@@ -79,6 +84,10 @@ function fixture(
         if (options.trackFails) throw new Error("db down");
         log.tracked.push(taskId);
         return { ok: true, threadRef: "thread" };
+      },
+      cancelTask: async (_t: string, taskId: string) => {
+        log.cancelled.push(taskId);
+        return null;
       },
     },
     rounds: {
@@ -144,6 +153,15 @@ describe("领到之后", () => {
     const { autonomy, log } = fixture({ trackFails: true });
     expect(await autonomy.claimAndStart("alice", "bot")).toBe(0);
     expect(log.released).toEqual(["card-1:clear"]);
+  });
+
+  test("领走以后账号断开了：看板卡取消、卡放回去停着，不开工，也不接着领", async () => {
+    const { autonomy, log } = fixture({ cut: true });
+    expect(await autonomy.claimAndStart("alice", "bot")).toBe(0);
+    expect(log.cancelled).toEqual(["task-1"]);
+    expect(log.released).toEqual(["card-1:clear:paused"]);
+    expect(log.rounds).toEqual([]);
+    expect(log.claims).toHaveLength(1);
   });
 
   test("每次领之前先回收卡死在「已领」的卡", async () => {

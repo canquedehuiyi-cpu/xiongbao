@@ -35,7 +35,7 @@ const logged = (type: string, detail: Record<string, unknown> = {}) =>
 export function createCardAutonomy(deps: {
   cards: BoardCardsStore;
   board: Pick<TaskProjector, "opened">;
-  delivery: Pick<Delivery, "track">;
+  delivery: Pick<Delivery, "track" | "cancelTask">;
   rounds: Pick<NudgeRuns, "startNudgeRun">;
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
   channels: {
@@ -59,10 +59,10 @@ export function createCardAutonomy(deps: {
   const enabled = deps.enabled ?? (() => cardAutoclaimOn());
   const maxParallel = deps.maxParallel ?? (() => maxParallelCards());
 
-  /** 一张领到的卡：开卡、跟着走、起一轮。开不出卡就放回去。 */
-  async function start(ownerUserId: string, card: BoardCard): Promise<void> {
+  /** 一张领到的卡：开卡、跟着走、起一轮。开不出卡就放回去。答有没有开工。 */
+  async function start(ownerUserId: string, card: BoardCard): Promise<boolean> {
     const agentId = card.claimedBy;
-    if (!agentId) return;
+    if (!agentId) return false;
     let taskId: string;
     try {
       const actor = await deps.actorFor(ownerUserId);
@@ -91,6 +91,12 @@ export function createCardAutonomy(deps: {
         .catch(() => undefined);
       throw error;
     }
+    // 领走以后熊宝账号断开了：不开工，也不留一张会一直催的看板卡，卡放回去停着，等本人复核。
+    if (await deps.cards.cutSinceClaim(card)) {
+      await deps.delivery.cancelTask(ownerUserId, taskId, "system");
+      await deps.cards.release(card.id, { clearTask: true, paused: true });
+      return false;
+    }
     try {
       // 卡是谁放的、员工是谁叫醒的，两样都是原来的登录，这一轮才算它的。
       const via =
@@ -108,6 +114,7 @@ export function createCardAutonomy(deps: {
         reason: error instanceof Error ? error.name : "UnknownError",
       });
     }
+    return true;
   }
 
   return {
@@ -134,7 +141,7 @@ export function createCardAutonomy(deps: {
           const card = await deps.cards.claimNextCard(agentId, options);
           if (!card) break;
           try {
-            await start(ownerUserId, card);
+            if (!(await start(ownerUserId, card))) break;
             started += 1;
           } catch (error) {
             logged("board-card-start-failed", {
