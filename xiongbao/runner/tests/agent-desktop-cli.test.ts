@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +13,10 @@ import {
   FORBIDDEN_AD_ARGS,
 } from "../src/desktop/agent-desktop";
 import { DesktopHelperError } from "../src/desktop/host";
+
+// Every command starts the fake binary as a process of its own. That is slow on Windows, where many
+// of these tests need more than Bun's default of 5 seconds. A test with its own limit keeps it.
+setDefaultTimeout(60_000);
 
 const FAKE = join(import.meta.dir, "fixtures", "fake-agent-desktop.ts");
 const ERRORS = JSON.parse(
