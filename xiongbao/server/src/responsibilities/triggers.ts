@@ -759,7 +759,9 @@ export function createTriggerStore(
       const secret = generated
         ? generateWebhookSecret()
         : checkSecret(pasted ?? "");
+      const via = await arrangedNow(ownerUserId);
       return database.transaction(async (transaction) => {
+        await noteGoalEdit(transaction, existing.responsibilityId, via);
         const value = {
           kind: "connector" as const,
           provider: `${existing.kind}-trigger`,

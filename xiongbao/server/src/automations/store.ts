@@ -950,6 +950,7 @@ export function createAutomationStore(
 
     async setEnabled(id, enabled, now = new Date()) {
       const tenant = callerTenant();
+      const reopen = await mayReopen(tenant);
       const via = enabled ? await arrangedNow(tenant) : null;
       const row = await database.transaction(async (tx) => {
         const current = await lockAutomation(tx, tenant, id);
@@ -963,7 +964,7 @@ export function createAutomationStore(
           }
         }
         if (current.enabled === enabled) return current;
-        if (enabled && !mayReopen(current, via))
+        if (enabled && !reopen(current))
           throw new AutomationRefusedError(REOPEN_NEEDS_REVIEW);
         if (enabled) {
           /*
@@ -1193,8 +1194,10 @@ export function createAutomationStore(
     async rotateTriggerSecret(automationId, triggerId) {
       const tenant = callerTenant();
       const secret = newSecret();
+      const via = await arrangedNow(tenant);
       await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
+        await noteEdit(tx, automation, via);
         const trigger = await lockTrigger(tx, automation, triggerId);
         if (toTrigger(trigger).config.kind !== "webhook") {
           throw new AutomationRefusedError("只有事件入口触发条件才有密钥。");

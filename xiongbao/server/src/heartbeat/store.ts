@@ -115,7 +115,7 @@ export function createHeartbeatStore(
       const enabled = patch.enabled ?? before?.enabled ?? false;
       const opened = enabled && !before?.enabled;
       const via = await arrangedNow(ownerUserId);
-      if (opened && !mayReopen(before ?? {}, via))
+      if (opened && !(await mayReopen(ownerUserId))(before ?? {}))
         return { ok: false, why: "needs_review" };
       const retimed =
         enabled &&

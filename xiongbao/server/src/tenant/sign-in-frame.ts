@@ -3,7 +3,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 /** 见 `xiongbao-account/sign-in.ts`。单独一个文件，因为 `context.ts` 也要用，不能连着数据库一起引进来。 */
 export type SignedInWith = "own" | "xiongbao" | "unknown";
 
-export type SignInFrame = { userId: string; via: SignedInWith };
+export type SignInFrame = {
+  userId: string;
+  via: SignedInWith;
+  /** 本人不在场：是一件自己跑起来的活在做，来源算它的，但不能替本人复核。 */
+  unattended?: true;
+};
 
 export const NOBODY: SignInFrame = { userId: "", via: "unknown" };
 const frames = new AsyncLocalStorage<() => Promise<SignInFrame>>();
@@ -25,7 +30,7 @@ export const withWorkSignIn = <T>(
   userId: string,
   via: SignedInWith,
   work: () => T,
-): T => frames.run(async () => ({ userId, via }), work);
+): T => frames.run(async () => ({ userId, via, unattended: true }), work);
 
 /** 队列里的一项。 */
 export type QueuedItem = { kind: string; key: string };
@@ -65,4 +70,10 @@ export async function currentSignIn(userId: string): Promise<SignedInWith> {
 /** 这次登录查不到了：网页请求进门时还在，断开的那一下删掉了。只问网页来的，别处来的本来就没有。 */
 export async function signInGone(userId: string): Promise<boolean> {
   return ((await frames.getStore()?.()) ?? NOBODY).userId !== userId;
+}
+
+/** 本人现在是不是用原来的登录在场。自己跑起来的活不算，哪怕它是原来的登录安排的。 */
+export async function presentWithOwn(userId: string): Promise<boolean> {
+  const frame = (await frames.getStore()?.()) ?? NOBODY;
+  return frame.userId === userId && frame.via === "own" && !frame.unattended;
 }

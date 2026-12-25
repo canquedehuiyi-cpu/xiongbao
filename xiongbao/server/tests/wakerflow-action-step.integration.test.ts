@@ -43,6 +43,7 @@ import {
 } from "../src/pipeline/store";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import { withSignInFrame, withWorkSignIn } from "../src/tenant/sign-in-frame";
 import {
   createWakerFlowStore,
   flowRunEventWriter,
@@ -52,7 +53,6 @@ import {
   FLOW_CUT_REASON,
   pauseAccountWork,
   type SignedInWith,
-  withWorkSignIn,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -573,7 +573,11 @@ const signedIn = <T>(
   tenantId: string,
   via: SignedInWith,
   work: () => Promise<T>,
-) => withWorkSignIn(tenantId, via, () => runAsTenant(tenantId, work));
+) =>
+  withSignInFrame(
+    async () => ({ userId: tenantId, via }),
+    () => runAsTenant(tenantId, work),
+  );
 const arrangedWith = async (tenantId: string) =>
   (
     await runAsTenant(tenantId, () =>
@@ -607,7 +611,13 @@ test("停着等批准时熊宝账号断开：只有本人用原来的登录批�
       () => runAsTenant(f.tenantId, approve("wechat")),
       // 别人用自己原来的登录，替不了本人。
       () =>
-        withWorkSignIn("someone-else", "own", () =>
+        withSignInFrame(
+          async () => ({ userId: "someone-else", via: "own" }),
+          () => runAsTenant(f.tenantId, approve("web")),
+        ),
+      // 一件自己跑着的活，哪怕是原来的登录安排的，也不能替本人批准。
+      () =>
+        withWorkSignIn(f.tenantId, "own", () =>
           runAsTenant(f.tenantId, approve("web")),
         ),
     ])

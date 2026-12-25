@@ -43,6 +43,7 @@ import {
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { arrangedNow, noteFlowEdit } from "../xiongbao-account/sign-in";
 import {
   FlowGenerationCancelledError,
   FlowGenerationRefusedError,
@@ -1288,6 +1289,7 @@ export function createWakerFlowStore(options: {
       const children = await nestedChildren(tenantId, id, plan);
       // WF7: each member's role and prompt goes ahead of that coworker's steps (D2).
       const steps = compiledSteps(plan, children);
+      const via = await arrangedNow(tenantId);
 
       const row = await runAsTenant(tenantId, () =>
         database.transaction(async (tx) => {
@@ -1401,6 +1403,8 @@ export function createWakerFlowStore(options: {
               templateId: saved.templateId,
               createdBy: actor,
             });
+          // 自动任务每次跑的都是流程的最新一版：改了流程就是改了那些任务做的事。嵌在别的流程里的钉住了版本，不受影响。
+          await noteFlowEdit(tx, tenantId, id, via);
           return saved;
         }),
       );

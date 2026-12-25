@@ -44,7 +44,7 @@ import {
   type RoutineStore,
 } from "../routines/store";
 import { runAsTenant } from "../tenant/context";
-import { currentSignIn } from "../tenant/sign-in-frame";
+import { presentWithOwn } from "../tenant/sign-in-frame";
 import { linkOf, notOwn } from "./sign-in";
 
 /**
@@ -304,8 +304,7 @@ export function createPausedWork(deps: {
   return {
     list,
     /** 这次登录能不能恢复。 */
-    canResume: async (userId: string) =>
-      (await currentSignIn(userId)) === "own",
+    canResume: presentWithOwn,
     async resume(
       userId: string,
       kind: PausedKind,

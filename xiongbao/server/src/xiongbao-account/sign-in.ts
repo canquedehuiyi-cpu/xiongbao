@@ -1,4 +1,14 @@
-import { type AnyColumn, and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import {
+  type AnyColumn,
+  and,
+  eq,
+  exists,
+  inArray,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
 import type { Database } from "../db/client";
 import {
@@ -19,6 +29,7 @@ import {
   configureQueuedSignIn,
   currentSignIn,
   NOBODY,
+  presentWithOwn,
   type QueuedItem,
   type SignedInWith,
   type SignInFrame,
@@ -56,12 +67,15 @@ const state: {
   sessionOf?: (
     headers: Headers,
   ) => Promise<{ id: string; userId: string } | null>;
+  /** 只留了熊宝账号一种登录（`only.ts`）：断开就谁也进不来，凭原来的登录安排的也停。 */
+  accountOnly?: boolean;
 } = {};
 
 /** 启动时接上一次。没接的（测试里）一律答 `unknown`。 */
 export function configureSignIn(options: typeof state) {
   state.database = options.database;
   state.sessionOf = options.sessionOf;
+  state.accountOnly = options.accountOnly;
   const { database } = options;
   configureQueuedSignIn({
     stoppedAtCut: database && (async (item) => stoppedAtCut(database, item)),
@@ -143,7 +157,11 @@ export async function signInOfWork(
 ): Promise<{ via: SignedInWith; cut: boolean }> {
   const link = await linkOf(database, userId);
   const via = known(work.signedInWith) ?? "unknown";
-  return { via, cut: link?.disabled === true && via !== "own" };
+  return {
+    via,
+    cut:
+      link?.disabled === true && (state.accountOnly === true || via !== "own"),
+  };
 }
 
 const CUT_AT = "accountCut";
@@ -241,11 +259,16 @@ export const FOLLOW_UP_CUT_REASON =
 export const REOPEN_NEEDS_REVIEW =
   "这个任务是熊宝账号断开时暂停的，要本人复核。请用原来的登录（邮箱或公司账号）在网页上重新登录后再打开。";
 
-/** 断开时停下的，恢复或换绑以后也只认原来的登录来打开；别的谁来打开都行。 */
-export const mayReopen = (
-  work: { accountPausedAt?: Date | string | null },
-  via: SignedInWith | null,
-): boolean => !work.accountPausedAt || via === "own";
+/**
+ * 断开时停下的，恢复或换绑以后也只认本人用原来的登录来打开；别的谁来打开都行。自己跑着的员工替他打开不算。
+ * 要在开事务之前问。
+ */
+export const mayReopen = async (
+  userId: string,
+): Promise<(work: { accountPausedAt?: Date | string | null }) => boolean> => {
+  const reviewed = await presentWithOwn(userId);
+  return (work) => !work.accountPausedAt || reviewed;
+};
 
 /**
  * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
@@ -287,6 +310,7 @@ export async function pauseAccountWork(
       heartbeats: 0,
       runs: 0,
     };
+  const unproven = state.accountOnly ? () => sql`true` : notOwn;
   const { runs, ...paused } = await runAsTenant(userId, () =>
     database.transaction(async (tx) => {
       const now = new Date();
@@ -297,7 +321,7 @@ export async function pauseAccountWork(
           and(
             eq(routines.ownerUserId, userId),
             eq(routines.enabled, true),
-            notOwn(routines),
+            unproven(routines),
           ),
         )
         .returning({ id: routines.id });
@@ -308,7 +332,7 @@ export async function pauseAccountWork(
           and(
             eq(automations.tenantId, userId),
             eq(automations.enabled, true),
-            notOwn(automations),
+            unproven(automations),
           ),
         )
         .returning({ id: automations.id });
@@ -319,7 +343,7 @@ export async function pauseAccountWork(
           and(
             eq(responsibilities.ownerUserId, userId),
             eq(responsibilities.status, "active"),
-            notOwn(responsibilities),
+            unproven(responsibilities),
           ),
         )
         .returning({ id: responsibilities.id });
@@ -330,7 +354,7 @@ export async function pauseAccountWork(
           and(
             eq(proactiveSettings.ownerUserId, userId),
             eq(proactiveSettings.enabled, true),
-            notOwn(proactiveSettings),
+            unproven(proactiveSettings),
           ),
         )
         .returning({ id: proactiveSettings.id });
@@ -346,7 +370,9 @@ export async function pauseAccountWork(
           and(
             eq(agents.tenantId, userId),
             sql`(${heartbeat}) ->> 'enabled' = 'true'`,
-            sql`(${heartbeat}) ->> 'signedInWith' is distinct from 'own'`,
+            state.accountOnly
+              ? undefined
+              : sql`(${heartbeat}) ->> 'signedInWith' is distinct from 'own'`,
           ),
         )
         .returning({ id: agents.id });
@@ -364,7 +390,9 @@ export async function pauseAccountWork(
             isNull(workItems.finishedAt),
             isNull(workItems.claimedBy),
             sql`${workItems.payload} ->> 'ownerUserId' = ${userId}`,
-            sql`${workItems.payload} ->> 'signedInWith' is distinct from 'own'`,
+            state.accountOnly
+              ? undefined
+              : sql`${workItems.payload} ->> 'signedInWith' is distinct from 'own'`,
           ),
         );
       const dropped = [
@@ -409,7 +437,7 @@ export async function pauseAccountWork(
             eq(groupTaskRuns.tenantId, userId),
             eq(groupTaskRuns.status, "awaiting_action"),
             isNull(groupTaskRuns.accountPausedAt),
-            notOwn(groupTaskRuns),
+            unproven(groupTaskRuns),
           ),
         );
       const live = await tx
@@ -419,7 +447,7 @@ export async function pauseAccountWork(
           and(
             eq(groupTaskRuns.tenantId, userId),
             eq(groupTaskRuns.status, "running"),
-            notOwn(groupTaskRuns),
+            unproven(groupTaskRuns),
           ),
         );
       return {
@@ -485,6 +513,27 @@ export async function noteGoalEdit(
     );
 }
 
+/** 改了流程，跑它的自动任务的来源跟着降。 */
+export async function noteFlowEdit(
+  database: Pick<Database, "update">,
+  tenantId: string,
+  flowId: string,
+  via: SignedInWith,
+): Promise<void> {
+  if (via === "own") return;
+  await database
+    .update(automations)
+    .set({ signedInWith: via })
+    .where(
+      and(
+        eq(automations.tenantId, tenantId),
+        sql`${automations.target} ->> 'kind' = 'wakerflow'`,
+        sql`${automations.target} ->> 'flowId' = ${flowId}`,
+        sql`coalesce(${automations.signedInWith}, 'own') = 'own'`,
+      ),
+    );
+}
+
 /** 没有原来的登录为证的。 */
 export const notOwn = (table: { signedInWith: AnyColumn }) =>
   sql`${table.signedInWith} is distinct from 'own'`;
@@ -528,3 +577,41 @@ export async function sessionSignIn(
     (await linkOf(database, row.userId)) !== undefined,
   );
 }
+
+/** 手上还有会自己跑的活。这样的人没登录也要勤核对，不然账号停用后最长一小时才停。 */
+export const hasLiveWork = (database: Database, userId: AnyColumn) =>
+  or(
+    ...(
+      [
+        [routines, routines.ownerUserId, eq(routines.enabled, true)],
+        [automations, automations.tenantId, eq(automations.enabled, true)],
+        [
+          responsibilities,
+          responsibilities.ownerUserId,
+          eq(responsibilities.status, "active"),
+        ],
+        [
+          proactiveSettings,
+          proactiveSettings.ownerUserId,
+          eq(proactiveSettings.enabled, true),
+        ],
+        [
+          groupTaskRuns,
+          groupTaskRuns.tenantId,
+          eq(groupTaskRuns.status, "running"),
+        ],
+        [
+          agents,
+          agents.tenantId,
+          sql`${agents.configuration} -> ${HEARTBEAT_KEY}::text ->> 'enabled' = 'true'`,
+        ],
+      ] as const
+    ).map(([table, owner, live]) =>
+      exists(
+        database
+          .select({ one: sql`1` })
+          .from(table)
+          .where(and(eq(owner, userId), live)),
+      ),
+    ),
+  );

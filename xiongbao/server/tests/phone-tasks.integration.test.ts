@@ -15,6 +15,7 @@ import {
   phoneTasks,
   revokedAccess,
   routines,
+  sessions,
   threads,
   usageCounters,
   users,
@@ -697,6 +698,42 @@ test("停用时有任务在跑、有任务排着、有定时任务，几个通�
     expect(await (await notify(id)).json()).toEqual({ status: "active" });
   expect(await isAccessRevoked(database, userId)).toBe(false);
   expect(await scheduled()).toBe(false);
+});
+
+test("没登录、但手上还有定时任务的人，停用的通知丢了也几分钟内停", async () => {
+  const [busy, idle] = [newAccount(), newAccount()];
+  for (const id of [busy, idle]) {
+    await enter(ticketFor(id));
+    const userId = await userOf(id);
+    await asPlatform(() =>
+      database.delete(sessions).where(eq(sessions.userId, userId)),
+    );
+  }
+  const userId = await userOf(busy);
+  const channelId = randomUUID();
+  await runAsTenant(userId, async () => {
+    await database
+      .insert(channels)
+      .values({ id: channelId, name: "每天", description: "" });
+    await database.insert(routines).values({
+      id: randomUUID(),
+      ownerUserId: userId,
+      agentId: avatarAgentId(userId),
+      channelId,
+      instruction: "每天看一眼",
+      cron: "0 9 * * *",
+      nextRunAt: new Date(),
+    });
+  });
+  for (const id of [busy, idle])
+    aigc.accounts.set(id, { userName: "已注销", disabled: true });
+  clock = 4 * MINUTE;
+  await service.sweep();
+  expect((await linkOf(busy))?.disabled).toBe(true);
+  expect((await linkOf(idle))?.disabled).toBe(false);
+  clock = 61 * MINUTE;
+  await service.sweep();
+  expect((await linkOf(idle))?.disabled).toBe(true);
 });
 
 test("注销后通知丢了也能补上：恢复和到期每天查一次，连不上时原样不动", async () => {

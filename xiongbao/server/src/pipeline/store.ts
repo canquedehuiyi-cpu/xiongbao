@@ -20,6 +20,7 @@ import {
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { presentWithOwn } from "../tenant/sign-in-frame";
 import {
   arrangedNow,
   FLOW_CUT_REASON,
@@ -2077,7 +2078,7 @@ export function createPipelineStore(options: {
         next = run.parentRunId;
       }
       if (cut.length === 0) return;
-      if ((await arrangedNow(tenantId)) !== "own")
+      if (!(await presentWithOwn(tenantId)))
         throw new PipelineReviewNeededError();
       await runAsTenant(tenantId, async () =>
         database
