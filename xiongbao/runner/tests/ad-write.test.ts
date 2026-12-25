@@ -1979,10 +1979,13 @@ describe("desktop writes: review fixes 3", () => {
 describe("desktop writes: review fixes 4", () => {
   test("a clipboard read is journaled as its length only; a replay says it was not kept", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ad-write-journal-"));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     const file = join(dir, "actions.sqlite");
     const journal = createActionJournal(file);
-    cleanup.push(() => journal.close());
+    // Closed first: Windows does not delete a database that is still open (EBUSY).
+    cleanup.push(() => {
+      journal.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
     const secret = "验证码 123456 😀";
     const action = {
       action: "desktop.clipboard_read",
