@@ -59,14 +59,14 @@ jobs:
       - name: Pair through the window and run the acceptance
         run: |
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9223'
           & scripts/ci/zz-diag-app.ps1 -Start
-          Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
-          Start-Process bun -ArgumentList 'scripts/ci/zz-diag-pair.ts', 'http://127.0.0.1:4780' -NoNewWindow -RedirectStandardOutput "$env:OUT/pair.log" -RedirectStandardError "$env:OUT/pair.err"
+          Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'scripts/ci/zz-diag-pair.ps1', '-Server', 'http://127.0.0.1:4780' -NoNewWindow -RedirectStandardOutput "$env:OUT/pair.log" -RedirectStandardError "$env:OUT/pair.err"
+          Start-Process pwsh -ArgumentList '-File', 'scripts/ci/zz-diag-app.ps1', '-Shots', $env:OUT -WindowStyle Hidden
           bun scripts/desktop-acceptance/run.ts --auto --out "$env:OUT/run"
           $code = $LASTEXITCODE
           Get-Content "$env:OUT/pair.log", "$env:OUT/pair.err"
-          & scripts/ci/zz-diag-app.ps1 -Shot "$env:OUT/screen.png"
+          foreach ($shot in Get-ChildItem "$env:OUT/shot-*.jpg" | Select-Object -Last 8) { "SHOT $($shot.Name) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($shot.FullName)))" }
+          Get-Content "$env:OUT/run/details.jsonl" -Encoding utf8 | ForEach-Object { $_.Substring(0, [Math]::Min(1500, $_.Length)) }
           if ($code -ne 0) { Get-Content (Join-Path $env:LOCALAPPDATA 'com.xiongbao.device\logs\runner.log') -Tail 60 -Encoding utf8; throw "acceptance exited $code" }
       - name: The first pairing is still there after renaming back
         if: always()
