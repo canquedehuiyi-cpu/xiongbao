@@ -887,6 +887,7 @@ async function rehearse() {
   await byEmail(li);
   const olds = [inUse, li.open];
   const pages = [await openPage(inUse), await openPage(li.open)];
+  const tab = await openTab(li);
   same(
     "停用前，一处用熊宝账号、一处用邮箱登录着，页面都开着",
     [
@@ -929,6 +930,7 @@ async function rehearse() {
     (states) => states.every((state) => state === WebSocket.CLOSED),
   );
   say("ok - 早就开着的页面，连接也断开");
+  await tab?.left();
   await until("正在等回答的页面也停下", 20, async () => writing.ended, Boolean);
   release();
   same("原来的邮箱登录照常", await byEmail(li), li.id);
@@ -951,6 +953,7 @@ async function rehearse() {
     [writing.text.includes("演练文档"), kept.includes("演练文档")],
     [false, true],
   );
+  await tab?.stayedOut();
   const renewed = newAccount("li 新");
   same("只是停用，不能改绑", await bringBack(li, renewed), [
     409,
@@ -1108,42 +1111,112 @@ async function rehearse() {
   );
 }
 
+/** 真的浏览器。没设 `E2E_CHROME_PATH` 时没有，要用它的那几段各自说明。 */
+async function launchChrome() {
+  const executablePath = process.env.E2E_CHROME_PATH;
+  if (!executablePath) return;
+  const { chromium } = await import("playwright-core");
+  return chromium.launch({ executablePath, args: ["--no-sandbox"] });
+}
+
+/** 新开一个干净的浏览器窗口，用邮箱密码登录。 */
+async function signedInPage(
+  chrome: NonNullable<Awaited<ReturnType<typeof launchChrome>>>,
+  person: Person,
+) {
+  const page = await (
+    await chrome.newContext({
+      locale: "zh-CN",
+      viewport: { width: 1280, height: 720 },
+    })
+  ).newPage();
+  await page.goto(`${SITE}/sign`);
+  const signedIn = await page.evaluate(
+    async (body) =>
+      (
+        await fetch("/api/auth/sign-in/email", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      ).status,
+    { email: person.email, password },
+  );
+  same("浏览器里用邮箱密码登录", signedIn, 200);
+  return page;
+}
+
+/** 断开以前就开着的标签页：断开后自己回到登录页，之后不再收到东西。 */
+async function openTab(person: Person) {
+  const chrome = await launchChrome();
+  if (!chrome) {
+    say("没设 E2E_CHROME_PATH，不看旧标签页会不会自己离开");
+    return undefined;
+  }
+  const page = await signedInPage(chrome, person);
+  const sockets: { open: boolean; received: number }[] = [];
+  page.on("websocket", (socket) => {
+    if (!socket.url().endsWith("/api/channels/events")) return;
+    const seen = { open: true, received: 0 };
+    sockets.push(seen);
+    socket.on("framereceived", () => {
+      seen.received += 1;
+    });
+    socket.on("close", () => {
+      seen.open = false;
+    });
+  });
+  await page.goto(`${SITE}/`);
+  await until(
+    "旧标签页连上实时消息",
+    30,
+    async () => sockets.some(({ open }) => open),
+    Boolean,
+  );
+  let before = 0;
+  return {
+    async left() {
+      await page.waitForURL(/\/sign(\?|$)/, { timeout: 15_000 });
+      await page.getByText("用熊宝账号登录").waitFor();
+      await page.screenshot({ path: join(evidence, "old-tab-left.png") });
+      same(
+        "浏览器里的旧标签页没人碰，自己回到登录页，连接都断了",
+        [
+          await page.evaluate(async () => (await fetch("/api/me")).status),
+          sockets.filter(({ open }) => open).length,
+        ],
+        [401, 0],
+      );
+      before = sockets.reduce((sum, { received }) => sum + received, 0);
+    },
+    async stayedOut() {
+      same(
+        "他重新登录、收到新回答时，旧标签页什么都没收到",
+        [
+          new URL(page.url()).pathname,
+          sockets.filter(({ open }) => open).length,
+          sockets.reduce((sum, { received }) => sum + received, 0) - before,
+        ],
+        ["/sign", 0, 0],
+      );
+      await chrome.close();
+    },
+  };
+}
+
 /** 没做完引导的人打不开设置，从引导页下方出去绑。没有浏览器时只走接口。 */
 async function bindUnfinished(person: Person, account: Account) {
-  const executablePath = process.env.E2E_CHROME_PATH;
-  if (!executablePath) {
+  const chrome = await launchChrome();
+  if (!chrome) {
     say("没设 E2E_CHROME_PATH，引导页那一段只走接口");
     await person.open("/api/me/onboarding", { completed: true });
     await bringBack(person, account);
     await confirm(person, account);
     return;
   }
-  const { chromium } = await import("playwright-core");
-  const chrome = await chromium.launch({
-    executablePath,
-    args: ["--no-sandbox"],
-  });
   try {
     atAigc = account;
-    const page = await (
-      await chrome.newContext({
-        locale: "zh-CN",
-        viewport: { width: 1280, height: 720 },
-      })
-    ).newPage();
-    await page.goto(`${SITE}/sign`);
-    const signedIn = await page.evaluate(
-      async (body) =>
-        (
-          await fetch("/api/auth/sign-in/email", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(body),
-          })
-        ).status,
-      { email: person.email, password },
-    );
-    same("浏览器里用邮箱密码登录", signedIn, 200);
+    const page = await signedInPage(chrome, person);
     await page.goto(`${SITE}/settings#xiongbao-account`);
     const wayOut = page.getByRole("button", { name: "跳过引导，去绑定" });
     await wayOut.waitFor();
