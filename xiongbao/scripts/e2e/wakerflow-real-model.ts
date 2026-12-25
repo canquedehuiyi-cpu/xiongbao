@@ -49,6 +49,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Subprocess } from "bun";
+import { agreedTerms } from "../ci/sign-up-terms.mjs";
 import { runFailureLines } from "./wakerflow-failure";
 
 // ---------------------------------------------------------------------------------------------
@@ -306,6 +307,8 @@ const serverEnv: Record<string, string> = {
   BETTER_AUTH_URL: ORIGIN,
   XIONGBAO_PUBLIC_URL: ORIGIN,
   INITIAL_ADMIN_EMAILS: ADMIN_EMAIL,
+  // People register here without being invited.
+  SIGNUP_MODE: "open",
   INTELLIGENCE_MODE: "local",
   TENANT_PACKAGE_DIR: "../examples/xiongbao",
   // The deployment's model is the stub: nothing may reach it (asserted at the end).
@@ -558,6 +561,7 @@ try {
       name: "G4 真实模型测试员",
       email: ADMIN_EMAIL,
       password: `pw-${randomUUID()}`,
+      ...(await agreedTerms(ORIGIN)),
     });
     expectStatus(signUp, 200, "the password sign-up succeeds");
     const me = await api<{ user?: { id?: string } }>("GET", "/api/me");

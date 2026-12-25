@@ -1,0 +1,102 @@
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import { useState } from "react";
+import { PageShell } from "@/components/layout/page-shell";
+import { CloseAccountDialog } from "@/components/legal/close-account-dialog";
+import { LegalConsentCheckbox } from "@/components/legal/legal-links";
+import { Button } from "@/components/ui/button";
+import { signOutMutationOptions } from "@/lib/auth/mutations";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
+import { safeReturnPath } from "@/lib/auth/return-to";
+import { acceptLegalMutationOptions } from "@/lib/legal/mutations";
+import { legalSummaryQueryOptions } from "@/lib/legal/queries";
+import { searchTextEntry } from "@/lib/search-text";
+import { queryClient } from "@/query-client";
+
+/**
+ * 新公布或更新过的《用户协议》和《隐私政策》：登录后先到这里，同意了才进应用（`_authed.tsx` 的守卫）。
+ * 不同意的人可以退出登录，也可以在这里注销账号。
+ */
+export const Route = createFileRoute("/_authed/legal-consent")({
+  validateSearch: (search: Record<string, unknown>): { redirect?: string } => {
+    const back = safeReturnPath(
+      searchTextEntry("redirect", search.redirect).redirect,
+    );
+    return back ? { redirect: back } : {};
+  },
+  beforeLoad: async ({ context }) => {
+    const user = await context.queryClient.ensureQueryData(
+      currentUserQueryOptions(),
+    );
+    if (!user?.legalConsentDue) throw redirect({ to: "/" });
+  },
+  component: LegalConsentPage,
+});
+
+function LegalConsentPage() {
+  const back = safeReturnPath(Route.useSearch().redirect);
+  const navigate = useNavigate();
+  const legal = useQuery(legalSummaryQueryOptions());
+  const accept = useMutation(acceptLegalMutationOptions(queryClient));
+  const signOut = useMutation(signOutMutationOptions(queryClient));
+  const [agreed, setAgreed] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const version = legal.data?.published ? legal.data.version : undefined;
+  const failure = accept.error ?? signOut.error ?? legal.error;
+
+  return (
+    <main className="min-h-dvh bg-background">
+      <PageShell
+        description="继续使用前，请先阅读《用户协议》和《隐私政策》。"
+        title="请确认协议和隐私政策"
+      >
+        <div className="flex flex-col gap-4">
+          {legal.data?.published ? (
+            <p className="text-muted-foreground text-sm">
+              由{legal.data.operator.name}公布，版本 {legal.data.version}，
+              {legal.data.effectiveDate} 起生效。
+            </p>
+          ) : null}
+          <LegalConsentCheckbox checked={agreed} onCheckedChange={setAgreed} />
+          {failure ? (
+            <p className="text-destructive text-sm" role="alert">
+              {failure.message}
+            </p>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              disabled={!agreed || version === undefined || accept.isPending}
+              onClick={() => {
+                if (version === undefined) return;
+                accept.mutate(version, {
+                  onSuccess: () =>
+                    back ? navigate({ href: back }) : navigate({ to: "/" }),
+                  onError: () => setAgreed(false),
+                });
+              }}
+              size="lg"
+            >
+              {accept.isPending ? "请稍候…" : "同意并继续"}
+            </Button>
+            <Button
+              disabled={signOut.isPending}
+              onClick={() =>
+                signOut.mutate(undefined, {
+                  onSuccess: () => navigate({ to: "/sign" }),
+                })
+              }
+              size="lg"
+              variant="outline"
+            >
+              退出登录
+            </Button>
+            <Button onClick={() => setClosing(true)} size="lg" variant="ghost">
+              不同意，注销账号
+            </Button>
+          </div>
+        </div>
+        <CloseAccountDialog onOpenChange={setClosing} open={closing} />
+      </PageShell>
+    </main>
+  );
+}

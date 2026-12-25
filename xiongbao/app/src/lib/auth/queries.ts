@@ -21,6 +21,8 @@ export type AuthenticatedUser = {
   role: "admin" | "user";
   /** Null means this deployment does not track onboarding, which reads as nothing to finish. */
   onboarding: OnboardingStatus | null;
+  /** The published terms and privacy policy are waiting for this person's agreement. */
+  legalConsentDue?: boolean;
   /**
    * The XiongBao release the server runs, such as "v0.3.1", drawn small under this person's name.
    * Not the person's: /api/me carries it beside them, and it rides here so the request the
@@ -63,6 +65,8 @@ export type SignInOptions = {
    * at all, `/api/auth/sign-up/email` is not there to be posted to.
    */
   emailPassword: boolean;
+  /** Whether anybody may register, or only somebody holding an invitation link. */
+  openSignUp: boolean;
 };
 
 async function signInOptions(): Promise<SignInOptions> {
@@ -76,6 +80,7 @@ async function signInOptions(): Promise<SignInOptions> {
     ssoConfigured?: boolean;
     ssoRequired?: boolean;
     emailPassword?: boolean;
+    openSignUp?: boolean;
   };
 
   return {
@@ -84,6 +89,7 @@ async function signInOptions(): Promise<SignInOptions> {
     ssoRequired: body.ssoRequired === true,
     // Absent means an older server, which never had the password routes.
     emailPassword: body.emailPassword === true,
+    openSignUp: body.openSignUp === true,
   };
 }
 

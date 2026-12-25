@@ -1,5 +1,5 @@
 /**
- * Grant the administrator role to one existing account, from the server's own shell.
+ * Name an administrator from the server's own shell: an existing account, or somebody still to register.
  *
  * `INITIAL_ADMIN_EMAILS` only promotes an address something has verified: an identity provider, or
  * an SSO connection an administrator registered. A password sign-up is verified by nobody, so a
@@ -10,17 +10,34 @@
  *
  *   bun scripts/grant-admin.ts admin@example.com
  *
+ * An address that has an account is promoted. One that has none gets a link to register with, printed
+ * here once: with public sign-up closed (`SIGNUP_MODE`) that is how the first account comes to exist.
+ * The link is good for a day and one account, and whoever holds it becomes an administrator, so it goes to
+ * that person and nowhere else. Run the script again for a new one; the old one stops working.
+ *
  * Needs DATABASE_URL (the application role) and ROLE_WRITER_DATABASE_URL (the only role allowed to
- * write identity roles), exactly as the server does. Writes an audit row saying who was promoted and
+ * write identity roles), exactly as the server does; for a link, the address the app is served at too
+ * (XIONGBAO_PUBLIC_URL or BETTER_AUTH_URL, which a deployment has set already). Writes an audit row saying who was promoted and
  * that the deployment, not a person in the product, did it.
  */
 import { eq, sql } from "drizzle-orm";
-import { createAuditStore, recordPersonAuditEvent } from "../src/audit";
+import {
+  createAuditStore,
+  recordAuditEvent,
+  recordPersonAuditEvent,
+} from "../src/audit";
+import {
+  ADMIN_INVITATION_DAYS,
+  createInvitationStore,
+  invitationLink,
+  SHELL_INVITER,
+} from "../src/auth/invitations";
 import {
   initializeRoleWriter,
   setRole,
   stopRoleWriter,
 } from "../src/auth/roles";
+import { appUrlFrom } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
@@ -28,7 +45,7 @@ import { runAsTenant } from "../src/tenant/context";
 const given = process.argv[2]?.trim().toLowerCase();
 if (!given?.includes("@")) {
   console.error(
-    "Usage: bun scripts/grant-admin.ts <email of an existing account>",
+    "Usage: bun scripts/grant-admin.ts <the administrator's email address>",
   );
   process.exit(2);
 }
@@ -59,12 +76,7 @@ async function grantAdmin(): Promise<number> {
     .from(users)
     .where(eq(sql`lower(${users.email})`, email))
     .limit(1);
-  if (!user) {
-    console.error(
-      `No account has the address ${email}. Sign up first, then run this again.`,
-    );
-    return 1;
-  }
+  if (!user) return inviteAdmin();
   await initializeRoleWriter(application, writer);
   try {
     await setRole(application, user.id, "admin");
@@ -83,5 +95,51 @@ async function grantAdmin(): Promise<number> {
     },
   });
   console.info(JSON.stringify({ type: "admin-granted", userId: user.id }));
+  return 0;
+}
+
+async function inviteAdmin(): Promise<number> {
+  const appUrl = appUrlFrom(process.env, process.env.BETTER_AUTH_URL?.trim());
+  if (!appUrl) {
+    console.error(
+      `No account has the address ${email}, and the link to register with needs the address the app is served at. Set XIONGBAO_PUBLIC_URL or BETTER_AUTH_URL.`,
+    );
+    return 2;
+  }
+  const made = await createInvitationStore(application).create({
+    email,
+    role: "admin",
+    invitedBy: SHELL_INVITER,
+    days: ADMIN_INVITATION_DAYS,
+  });
+  if (!made.ok) {
+    console.error(
+      made.reason === "access_removed"
+        ? `${email} had access and it was removed. An administrator has to restore it first.`
+        : `${email} has just registered. Run this again to make them an administrator.`,
+    );
+    return 1;
+  }
+  // Without the code: the log is read by more people than may become an administrator.
+  await recordAuditEvent(createAuditStore(application), {
+    eventType: "person.invited",
+    targetType: "invitation",
+    targetId: made.invitation.id,
+    initiator: { kind: "deployment" },
+    payload: {
+      email,
+      role: "admin",
+      expiresAt: made.invitation.expiresAt,
+      reason: "invited from the server shell with scripts/grant-admin.ts",
+    },
+  });
+  console.info(
+    JSON.stringify({
+      type: "admin-invited",
+      email,
+      expiresAt: made.invitation.expiresAt,
+      link: invitationLink(appUrl, made.invitation, made.code),
+    }),
+  );
   return 0;
 }

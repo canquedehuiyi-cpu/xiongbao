@@ -133,6 +133,30 @@ describe("setup rows", () => {
     });
   });
 
+  test("a team deployment tells its admin which legal materials are missing, and a member only that the admin sets them up", () => {
+    const missing = { ...READY, legal: ["版本号（version）：还没有填写"] };
+    const admin = row(
+      setupRows(missing, { productName: PRODUCT, audience: "admin" }),
+      "legal",
+    );
+    expect(admin).toMatchObject({ ready: false, required: false, fix: null });
+    expect(admin.detail).toContain("版本号（version）：还没有填写");
+    const member = row(
+      setupRows(missing, { productName: PRODUCT, audience: "member" }),
+      "legal",
+    );
+    expect(member.detail).not.toContain("version");
+    expect(
+      row(
+        setupRows(
+          { ...READY, legal: [] },
+          { productName: PRODUCT, audience: "admin" },
+        ),
+        "legal",
+      ).ready,
+    ).toBe(true);
+  });
+
   test("an Anthropic deployment names Anthropic's key", () => {
     const rows = setupRows(
       { ...UNSET, model: { ...UNSET.model, provider: "anthropic" } },

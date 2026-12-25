@@ -1,5 +1,6 @@
 import type { AbstractAgent } from "@ag-ui/client";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
+import { verifyPassword } from "better-auth/crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
@@ -167,6 +168,7 @@ import { createEntra, withEntraBearer } from "./auth/entra";
 import type { AuthService } from "./auth/guards";
 import { createRequireUser, createRoleRepository } from "./auth/guards";
 import { createIdentityProviderStore } from "./auth/identity-provider-store";
+import { createInvitationStore } from "./auth/invitations";
 import { createOrganizationAuth } from "./auth/organization";
 import { organizationUserStore } from "./auth/organization-store";
 import { createRoleOf } from "./auth/role-of";
@@ -438,6 +440,8 @@ import {
   markInjectedSkillsUsed,
   markPickedSkillUsed,
 } from "./learning/retrospect";
+import { createLegalConsent } from "./legal/consent";
+import { loadLegalMaterials } from "./legal/materials";
 import { createLocalLearningEngine } from "./local-learning/engine";
 import { readMediaConfig } from "./media/config";
 import { createMediaRoutes } from "./media/routes";
@@ -480,6 +484,7 @@ import {
 } from "./passwords/resume";
 import { createSignInService } from "./passwords/service";
 import { createPasswordStore } from "./passwords/store";
+import { createClosureStore } from "./people/closure";
 import { createOnboardingStore } from "./people/onboarding";
 import { createProfileStore } from "./people/profile";
 import { createPeopleStore } from "./people/store";
@@ -1335,6 +1340,27 @@ await startupLifecycle.run(async (startup) => {
    * store that receives those rows has to exist before anything can sign in.
    */
   const signInAuditStore = createAuditStore(database);
+  /*
+   * The privacy policy and the terms, from the tenant package. Published only once every material is there;
+   * until then the pages say so and this line says what is missing. Not a refusal: a trial or an internal
+   * deployment runs without them, and what must not happen is a commercial release, which is stopped where
+   * it is built (`scripts/ci/legal-materials.mjs`).
+   */
+  const legal = loadLegalMaterials(config.tenantPackageDirectory);
+  // Only where people sign in: one person on their own machine agrees to nothing with themselves.
+  const signsPeopleIn = !config.singleUser && config.edition === "team";
+  if (signsPeopleIn && !legal.published)
+    console.warn(
+      JSON.stringify({
+        type: "legal-materials-incomplete",
+        note: "The privacy policy and the terms are not published. See docs/legal-materials.md.",
+        missing: legal.problems,
+      }),
+    );
+  const legalConsent =
+    signsPeopleIn && legal.published
+      ? createLegalConsent(database, legal.published)
+      : undefined;
   const organizationAuth = config.organizationAuthUrl
     ? createOrganizationAuth({
         authorityUrl: config.organizationAuthUrl,
@@ -1352,6 +1378,7 @@ await startupLifecycle.run(async (startup) => {
             // Read when somebody signs in, by which time `entra` below exists.
             vouchesForMicrosoftToken: (token: string): boolean =>
               entra?.vouches(token) ?? false,
+            ...(legalConsent ? { legal: legalConsent } : {}),
           },
         )
       : undefined;
@@ -7151,6 +7178,7 @@ await startupLifecycle.run(async (startup) => {
             brokerWiring.provider ?? config.brokerProvider ?? "composio",
         },
         chat: Boolean(deliveryProviders.slack),
+        ...(signsPeopleIn ? { legal: legal.problems } : {}),
       }),
     },
     // "Is this conversation still here", answered from this deployment's own `threads` table.
@@ -7162,6 +7190,17 @@ await startupLifecycle.run(async (startup) => {
     identityStore,
     identityGithubCallback,
     profileStore,
+    {
+      legal: legal.published,
+      ...(legalConsent ? { consent: legalConsent } : {}),
+      // An external authority owns who exists where it signs people in; the two below are ours otherwise.
+      ...(betterAuth
+        ? {
+            invitations: createInvitationStore(database),
+            closure: createClosureStore(database, peopleStore, verifyPassword),
+          }
+        : {}),
+    },
   );
 
   /*

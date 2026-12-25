@@ -1,4 +1,5 @@
 tests/account-argument.test.ts
+tests/account-closure.integration.test.ts
 tests/acp-agent.test.ts
 tests/acp-cloud.test.ts
 tests/acp-delivery.integration.test.ts
@@ -556,6 +557,7 @@ tests/mcp-result.test.ts
 tests/mcp-server-removal-every-person.integration.test.ts
 tests/media-group-computer.test.ts
 tests/media-tools.test.ts
+tests/membership-routes.test.ts
 tests/memory-default-source-tool.test.ts
 tests/memory-defaults.integration.test.ts
 tests/memory-embed.test.ts
@@ -859,6 +861,7 @@ tests/shared-use-store.integration.test.ts
 tests/shared-use-unconfigured.test.ts
 tests/shared-use.test.ts
 tests/shipped-bot-instructions.test.ts
+tests/sign-up-closed.integration.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts
 tests/single-user.test.ts

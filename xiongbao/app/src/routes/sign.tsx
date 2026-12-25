@@ -1,5 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
-import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import {
+  createFileRoute,
+  redirect,
+  useLocation,
+  useNavigate,
+} from "@tanstack/react-router";
 import { motion, useReducedMotion } from "motion/react";
 import { useState } from "react";
 import coolIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/cool-idle.mp4";
@@ -11,6 +16,10 @@ import {
 import { ProviderLogo } from "@/components/auth/provider-logo";
 import { BrandLogo } from "@/components/layout/brand-logo";
 import { CloudFiligree, IP_LOGIN_MEDIA } from "@/components/layout/ip-motifs";
+import {
+  LegalConsentCheckbox,
+  LegalFooter,
+} from "@/components/legal/legal-links";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
@@ -21,9 +30,12 @@ import {
   signInWithEmailDomain,
   signUpWithEmail,
 } from "@/lib/auth/client";
+import { invitationFrom } from "@/lib/auth/invitation";
 import { resumeUrlFor, verifierPathFor } from "@/lib/auth/resume";
 import { safeReturnPath } from "@/lib/auth/return-to";
+import { signInRefusal } from "@/lib/auth/sign-in-refusal";
 import { appConfig } from "@/lib/generated/application-config";
+import { legalSummaryQueryOptions } from "@/lib/legal/queries";
 import { searchTextEntry } from "@/lib/search-text";
 import { queryClient } from "@/query-client";
 import {
@@ -58,10 +70,18 @@ export const Route = createFileRoute("/sign")({
    * The key is omitted rather than set to undefined, for the reason the connected-accounts screen
    * gives for `?connected=`: present-but-undefined makes `search` a required prop on every Link to
    * this route, which is a lot of ripple for a parameter only the verifier sets.
+   *
+   * `?invited=` is who an invitation link is for (`invitationFrom`), and `?error=` the reason a provider's
+   * sign-in was refused (`signInRefusal`).
    */
   validateSearch: (
     search: Record<string, unknown>,
-  ): { flow_id?: string; redirect?: string } => {
+  ): {
+    flow_id?: string;
+    redirect?: string;
+    invited?: string;
+    error?: string;
+  } => {
     // 登录完回去的那一页：只留本站的相对路径（`safeReturnPath`），别的当没有。
     const back = safeReturnPath(
       searchTextEntry("redirect", search.redirect).redirect,
@@ -69,6 +89,8 @@ export const Route = createFileRoute("/sign")({
     return {
       ...searchTextEntry("flow_id", search.flow_id),
       ...(back ? { redirect: back } : {}),
+      ...searchTextEntry("invited", search.invited),
+      ...searchTextEntry("error", search.error),
     };
   },
   beforeLoad: async ({ context, search }) => {
@@ -99,13 +121,26 @@ export const Route = createFileRoute("/sign")({
     }
     // Loaded here so the screen paints with its buttons rather than painting empty and then
     // growing them, which reads as "no providers" for exactly as long as the request takes.
-    await context.queryClient.ensureQueryData(authProvidersQueryOptions());
+    await Promise.all([
+      context.queryClient.ensureQueryData(authProvidersQueryOptions()),
+      // `prefetch`, which never throws: signing in does not wait on these texts being readable.
+      context.queryClient.prefetchQuery(legalSummaryQueryOptions()),
+    ]);
   },
   component: SignScreen,
 });
 
 function SignScreen() {
-  const { flow_id: flowId, redirect: returnTo } = Route.useSearch();
+  const {
+    flow_id: flowId,
+    redirect: returnTo,
+    invited,
+    error: refusedWith,
+  } = Route.useSearch();
+  const invitation = invitationFrom(
+    invited,
+    useLocation({ select: (location) => location.hash }),
+  );
   /** 登录后回到哪里：带着的站内地址，没有就首页（交给身份提供方回跳时是完整网址）。 */
   const back = safeReturnPath(returnTo);
   const callbackFor = (origin: string) =>
@@ -115,8 +150,14 @@ function SignScreen() {
   // Which provider is being opened, rather than whether one is: with three buttons, a single
   // boolean would put "Opening…" on all of them.
   const [opening, setOpening] = useState<AuthProviderId | "sso" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(signInRefusal(refusedWith));
   const { data: options } = useQuery(authProvidersQueryOptions());
+  const { data: legal } = useQuery(legalSummaryQueryOptions());
+  /** The texts a new account agrees to, where this deployment has published them. */
+  const legalVersion = legal?.published ? legal.version : undefined;
+  const [agreed, setAgreed] = useState(false);
+  /** Registering is offered to anybody only where it is open, and otherwise to whoever holds a link. */
+  const maySignUp = options?.openSignUp === true || invitation !== null;
   const providers = options?.providers ?? [];
   const [email, setEmail] = useState("");
   const navigate = useNavigate();
@@ -128,9 +169,11 @@ function SignScreen() {
    * account — and sharing a field would mean either typing it twice for the wrong reason or watching
    * what somebody typed into one form appear in the other.
    */
-  const [mode, setMode] = useState<PasswordMode>("sign-in");
+  const [mode, setMode] = useState<PasswordMode>(
+    invitation ? "sign-up" : "sign-in",
+  );
   const [accountName, setAccountName] = useState("");
-  const [passwordEmail, setPasswordEmail] = useState("");
+  const [passwordEmail, setPasswordEmail] = useState(invitation?.email ?? "");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -205,6 +248,8 @@ function SignScreen() {
           name: accountName.trim(),
           email: passwordEmail.trim(),
           password,
+          ...(invitation ? { invitation: invitation.code } : {}),
+          ...(legalVersion ? { legalVersion } : {}),
         });
       } else {
         await signInWithEmail(passwordEmail.trim(), password);
@@ -227,7 +272,9 @@ function SignScreen() {
   const passwordReady =
     password.length >= MIN_PASSWORD_LENGTH &&
     passwordEmail.trim().length > 0 &&
-    (mode === "sign-in" || accountName.trim().length > 0);
+    (mode === "sign-in" ||
+      (accountName.trim().length > 0 &&
+        (legalVersion === undefined || agreed)));
 
   const [mascotMood, setMascotMood] = useState<PeekingMascotMood>("idle");
 
@@ -238,30 +285,37 @@ function SignScreen() {
        * a sunken track, the chosen half raised. `aria-pressed` says which half is on, since the two
        * are buttons rather than tabs over separate panels.
        */}
-      <div className="flex gap-[3px] rounded-[11px] border border-border bg-background/60 p-[3px]">
-        {(["sign-in", "sign-up"] as const).map((each) => (
-          <Button
-            aria-pressed={mode === each}
-            className={
-              mode === each
-                ? "h-[30px] flex-1 rounded-[8px] bg-accent font-medium tracking-tight shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] hover:bg-accent"
-                : "h-[30px] flex-1 rounded-[8px] text-muted-foreground tracking-tight"
-            }
-            // Toggling is how a person gets out of a refusal they caused on the other half, so the
-            // message goes with the mode rather than lingering over a different form.
-            key={each}
-            onClick={() => {
-              setMode(each);
-              setError(null);
-            }}
-            size="sm"
-            type="button"
-            variant="ghost"
-          >
-            {each === "sign-in" ? "登录" : "注册"}
-          </Button>
-        ))}
-      </div>
+      {maySignUp ? (
+        <div className="flex gap-[3px] rounded-[11px] border border-border bg-background/60 p-[3px]">
+          {(["sign-in", "sign-up"] as const).map((each) => (
+            <Button
+              aria-pressed={mode === each}
+              className={
+                mode === each
+                  ? "h-[30px] flex-1 rounded-[8px] bg-accent font-medium tracking-tight shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] hover:bg-accent"
+                  : "h-[30px] flex-1 rounded-[8px] text-muted-foreground tracking-tight"
+              }
+              // Toggling is how a person gets out of a refusal they caused on the other half, so the
+              // message goes with the mode rather than lingering over a different form.
+              key={each}
+              onClick={() => {
+                setMode(each);
+                setError(null);
+              }}
+              size="sm"
+              type="button"
+              variant="ghost"
+            >
+              {each === "sign-in" ? "登录" : "注册"}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+      {mode === "sign-up" && invitation ? (
+        <p className="px-1 text-[13px] text-muted-foreground">
+          你收到了邀请。填上名字、设一个密码，就能用这个邮箱注册。
+        </p>
+      ) : null}
       {mode === "sign-up" ? (
         <Input
           aria-label="你的名字"
@@ -283,6 +337,8 @@ function SignScreen() {
         onChange={(event) => setPasswordEmail(event.target.value)}
         onFocus={() => setMascotMood("typing")}
         placeholder="you@example.com"
+        // The invitation is for this address and no other, so there is nothing to change it to.
+        readOnly={mode === "sign-up" && invitation !== null}
         required
         type="email"
         value={passwordEmail}
@@ -308,6 +364,9 @@ function SignScreen() {
           密码至少 {MIN_PASSWORD_LENGTH} 位。
         </p>
       ) : null}
+      {mode === "sign-up" && legalVersion ? (
+        <LegalConsentCheckbox checked={agreed} onCheckedChange={setAgreed} />
+      ) : null}
       {/*
        * Primary crimson CTA when password form is the sole sign-in option; alongside OAuth
        * providers it stays outlined for parity with Google's sign-in guidelines.
@@ -325,6 +384,11 @@ function SignScreen() {
       >
         {submitting ? "请稍候…" : mode === "sign-up" ? "创建我的账户" : "登录"}
       </Button>
+      {maySignUp ? null : (
+        <p className="px-1 text-center text-[12px] text-muted-foreground">
+          还没有账号？请向管理员要一个邀请链接。
+        </p>
+      )}
     </div>
   );
 
@@ -656,6 +720,7 @@ function SignScreen() {
               </p>
             ) : null}
           </motion.div>
+          <LegalFooter />
         </motion.div>
       </div>
     </div>

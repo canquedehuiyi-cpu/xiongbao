@@ -70,13 +70,23 @@ PowerShell 可把命令写在一行，或用反引号续行。修改宿主端口
 
 `INITIAL_ADMIN_EMAILS` 只对经过验证的地址生效，也就是通过身份提供方（Google、Microsoft、Okta 或已登记的 SSO）登录的账号。
 用邮箱密码注册的账号无人验证过，所以即使地址在名单里也不会自动成为管理员：否则谁先抢注这个地址，谁就拿到平台管理员。
-只用邮箱密码登录的部署，请先用该地址注册，再在服务器容器里执行一次：
+只用邮箱密码登录的部署，请在服务器容器里执行一次：
 
 ```bash
 docker exec <容器名> sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts admin@example.com'
 ```
 
+- 这个邮箱还没有账号时，输出里的 `link` 是一条注册链接，打开它注册，注册好就是管理员。链接 1 天内有效，只能用一次，
+  谁拿到谁就能成为管理员，只发给本人。丢了或过期了就再执行一次，旧链接随之作废。
+- 这个邮箱已经有账号时，那个账号直接成为管理员。
+
 能在容器里执行命令的人已经掌握数据库和全部密钥，所以由他指定首位管理员。这条命令会写一条审计记录。
+
+**公开注册默认关闭。** 能打开登录页的人不会因此就能注册，直接调接口也一样。之后加人用「设置 › 团队管理 › 成员」里的邀请，
+每条邀请只给一个邮箱，7 天内有效，只能用一次。已经注册的人照常登录，不受影响。
+想让任何人都能注册，在 `.env.delivery` 里写 `SIGNUP_MODE=open`；各种登录方式下谁能成为新账号，见[配置参考](configuration.md)。
+
+隐私政策、用户协议和备案号怎样填写、填好以后显示在哪里，见[法律材料](legal-materials.md)。
 
 ```dotenv
 XIONGBAO_SINGLE_USER=false

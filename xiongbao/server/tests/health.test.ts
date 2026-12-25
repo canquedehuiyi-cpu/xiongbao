@@ -130,6 +130,8 @@ describe("runtime capabilities", () => {
       ssoRequired: false,
       // Whether the password form has an endpoint behind it. On whenever Better Auth is built here.
       emailPassword: true,
+      // Closed unless SIGNUP_MODE says otherwise: the form then registers nobody without an invitation.
+      openSignUp: false,
       // 期九·六: on unless the operator switched server-run computer tools off for a person's chat.
       chatServerComputerTools: true,
       // Both editions have memory (the personal one unless XIONGBAO_PERSONAL_MEMORY=off).
@@ -163,6 +165,7 @@ describe("runtime capabilities", () => {
       "ssoConfigured",
       "ssoRequired",
       "emailPassword",
+      "openSignUp",
       "chatServerComputerTools",
       "memory",
     ]);

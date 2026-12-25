@@ -1,0 +1,89 @@
+/**
+ * Who may become a new account. Existing accounts never pass through here: signing in is not signing up.
+ *
+ * Asked at the one seam every account goes through, Better Auth's `createUser` (`validateUserInfo` with
+ * `action: "create-user"`), so a route called directly answers the same as the screen, and a way in
+ * that a later version adds is refused until somebody decides about it here.
+ *
+ * With `SIGNUP_MODE=invite`, the default, a new account needs one of:
+ *  - an invitation (`invitations.ts`);
+ *  - a directory whoever runs this deployment connected: SCIM, a registered SAML or OIDC provider,
+ *    Okta, or Microsoft limited to one directory. Who is in it is their decision already;
+ *  - an address the provider verified that INITIAL_ADMIN_EMAILS names, or whose domain
+ *    SIGNIN_ALLOWED_EMAIL_DOMAINS names. Verified by the provider, because a password sign-up only
+ *    types an address, and a list checked against typed text admits anybody who can read it.
+ */
+import type { SignUpMode } from "../config";
+import { emailDomainAllowed } from "./email-domain";
+import type { InvitationGrant, InvitationStore } from "./invitations";
+import { isConfiguredAdmin } from "./roles";
+
+export const SIGN_UP_CLOSED_MESSAGE =
+  "这里不开放自行注册。请向管理员要一个邀请链接，用链接里的邮箱注册；已经有账号就直接登录。";
+
+export type SignUpArrival = {
+  /** Better Auth's `source.method`: `email-password`, `oauth`, `sso-oidc`, `sso-saml`, `scim`… */
+  method: string;
+  /** The OAuth provider, when `method` is `oauth`. */
+  providerId?: string | undefined;
+  email: string | undefined;
+  /** What the provider said about the address. Always false for a password sign-up. */
+  emailVerified: boolean;
+  /** The code from the invitation link, as the request carried it. */
+  invitationCode?: string | undefined;
+};
+
+export type SignUpVerdict =
+  | { allowed: true; invitation?: InvitationGrant }
+  | { allowed: false };
+
+/** Methods where a directory an administrator connected decides who exists. */
+const DIRECTORY_METHODS = new Set(["scim", "sso-oidc", "sso-saml"]);
+
+export function createSignUpGate(options: {
+  mode: SignUpMode;
+  initialAdminEmails: readonly string[];
+  allowedEmailDomains: readonly string[];
+  /** OAuth providers that are one organization's own directory: Okta, and single-tenant Microsoft. */
+  directoryProviders: readonly string[];
+  invitations: Pick<InvitationStore, "forCode" | "forVerifiedAddress">;
+}) {
+  /**
+   * The invitation this arrival proves it holds: by the code, or by a provider verifying the invited
+   * address. A password sign-up on an invited address without the code proves nothing.
+   */
+  async function invitationOf(
+    arrival: SignUpArrival,
+  ): Promise<InvitationGrant | undefined> {
+    if (!arrival.email) return undefined;
+    if (arrival.invitationCode)
+      return options.invitations.forCode(arrival.email, arrival.invitationCode);
+    if (arrival.method === "oauth" && arrival.emailVerified)
+      return options.invitations.forVerifiedAddress(arrival.email);
+    return undefined;
+  }
+
+  return {
+    async admit(arrival: SignUpArrival): Promise<SignUpVerdict> {
+      const invitation = await invitationOf(arrival);
+      if (invitation) return { allowed: true, invitation };
+      if (options.mode === "open") return { allowed: true };
+      if (DIRECTORY_METHODS.has(arrival.method)) return { allowed: true };
+      if (arrival.method !== "oauth") return { allowed: false };
+      if (
+        arrival.providerId &&
+        options.directoryProviders.includes(arrival.providerId)
+      )
+        return { allowed: true };
+      const named =
+        arrival.emailVerified &&
+        arrival.email !== undefined &&
+        (isConfiguredAdmin(arrival.email, options.initialAdminEmails) ||
+          (options.allowedEmailDomains.length > 0 &&
+            emailDomainAllowed(arrival.email, options.allowedEmailDomains)));
+      return { allowed: named };
+    },
+  };
+}
+
+export type SignUpGate = ReturnType<typeof createSignUpGate>;

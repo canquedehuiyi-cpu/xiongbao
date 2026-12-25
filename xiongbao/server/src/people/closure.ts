@@ -1,0 +1,219 @@
+/**
+ * Somebody closing their own account.
+ *
+ * It stops everything at once and deletes nothing. The account is refused at sign-in from then on, every
+ * session ends, scheduled work is switched off, and whatever asks `revoked_access` before acting (the
+ * task queue, devices, a Bot's callbacks) stops with it: the same freeze an administrator's suspension
+ * is (`platform/store.ts`), under a mark of its own so the two can be told apart.
+ *
+ * NO ERASURE HAPPENS HERE, and nothing here or on the screen says it does. How long data is kept and how it
+ * is erased is the operator's to decide and to write in the privacy policy; until there is such a rule, a
+ * closed account is a request an administrator can see on the People screen, act on, or undo.
+ */
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { Hono, type MiddlewareHandler } from "hono";
+import { type AuditStore, recordAuditEvent } from "../audit";
+import type { AppVariables } from "../auth/guards";
+import type { Database } from "../db/client";
+import {
+  accounts,
+  revokedAccess,
+  routines,
+  sessions,
+  userRoles,
+  users,
+} from "../db/schema";
+import { SELF_CLOSURE } from "./self-closure";
+import type { PeopleStore } from "./store";
+
+/** Why an account cannot be closed by its own person. */
+export type ClosureRefusal = "configured_admin" | "last_admin";
+
+const REFUSALS: Record<ClosureRefusal, string> = {
+  configured_admin:
+    "你的邮箱写在部署配置的管理员名单（INITIAL_ADMIN_EMAILS）里，不能在这里注销。请先从名单里去掉它。",
+  last_admin:
+    "你是这里唯一的管理员。请先在「团队管理 › 成员」里把另一个人设为管理员，再注销。",
+};
+
+export type ClosureStore = {
+  /** What stands in the way, and whether a password has to be typed to go on. */
+  status(
+    userId: string,
+  ): Promise<{ refusal: ClosureRefusal | null; needsPassword: boolean }>;
+  passwordMatches(userId: string, password: string): Promise<boolean>;
+  /** Close it. Answers the refusal instead when one came up in the meantime. */
+  close(userId: string): Promise<ClosureRefusal | null>;
+};
+
+export function createClosureStore(
+  database: Database,
+  people: Pick<PeopleStore, "find">,
+  verify: (input: { hash: string; password: string }) => Promise<boolean>,
+): ClosureStore {
+  const passwordHash = async (userId: string) => {
+    const [row] = await database
+      .select({ hash: accounts.password })
+      .from(accounts)
+      .where(
+        and(eq(accounts.userId, userId), eq(accounts.providerId, "credential")),
+      )
+      .limit(1);
+    return row?.hash ?? undefined;
+  };
+
+  /** An administrator can only go while another one who can still sign in stays. */
+  const isLastAdmin = async (
+    reader: Pick<Database, "select">,
+    userId: string,
+  ): Promise<boolean> => {
+    const admins = await reader
+      .select({ id: users.id })
+      .from(users)
+      .innerJoin(
+        userRoles,
+        and(eq(userRoles.userId, users.id), eq(userRoles.role, "admin")),
+      )
+      .leftJoin(
+        revokedAccess,
+        eq(revokedAccess.email, sql`lower(${users.email})`),
+      )
+      .where(isNull(revokedAccess.email));
+    return admins.length === 1 && admins[0]?.id === userId;
+  };
+
+  /** Fixed while the server runs, so it is asked before the transaction and not again inside it. */
+  const isConfigured = async (userId: string): Promise<boolean> =>
+    (await people.find(userId))?.configuredAdmin === true;
+
+  return {
+    async status(userId) {
+      return {
+        refusal: (await isConfigured(userId))
+          ? "configured_admin"
+          : (await isLastAdmin(database, userId))
+            ? "last_admin"
+            : null,
+        needsPassword: (await passwordHash(userId)) !== undefined,
+      };
+    },
+
+    async passwordMatches(userId, password) {
+      const hash = await passwordHash(userId);
+      return hash !== undefined && (await verify({ hash, password }));
+    },
+
+    async close(userId) {
+      if (await isConfigured(userId)) return "configured_admin";
+      return database.transaction(async (tx) => {
+        // One at a time, so the last two administrators cannot both leave at once.
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended('xiongbao.account-closure', 0))`,
+        );
+        if (await isLastAdmin(tx, userId)) return "last_admin";
+        const [user] = await tx
+          .select({ email: users.email })
+          .from(users)
+          .where(eq(users.id, userId))
+          .limit(1);
+        if (!user) return null;
+        await tx
+          .insert(revokedAccess)
+          .values({
+            email: user.email.trim().toLowerCase(),
+            revokedBy: SELF_CLOSURE,
+          })
+          .onConflictDoNothing();
+        await tx.delete(sessions).where(eq(sessions.userId, userId));
+        await tx
+          .update(routines)
+          .set({ enabled: false, updatedAt: new Date() })
+          .where(eq(routines.tenantId, userId));
+        return null;
+      });
+    },
+  };
+}
+
+/** Wrong passwords somebody may type here before they have to wait. */
+const PASSWORD_TRIES = 5;
+const PASSWORD_WAIT_MS = 15 * 60_000;
+
+export function createClosureRoutes(
+  requireUser: MiddlewareHandler<{ Variables: AppVariables }>,
+  store: ClosureStore | undefined,
+  auditStore?: AuditStore,
+  now: () => number = Date.now,
+) {
+  const routes = new Hono<{ Variables: AppVariables }>();
+  /*
+   * A signed-in browser somebody else sits down at must not become a place to guess the password, which
+   * the sign-in form limits and this route is not behind. In this process only: a deployment with
+   * several gets a few more tries, which changes nothing about guessing.
+   */
+  const misses = new Map<string, { count: number; until: number }>();
+  const unavailable = {
+    error: "这里的账号由你的组织统一管理，请联系管理员注销。",
+  };
+
+  routes.get("/", requireUser, async (context) => {
+    if (!store) return context.json({ available: false });
+    const { refusal, needsPassword } = await store.status(context.var.actor.id);
+    return context.json({
+      available: true,
+      needsPassword,
+      refusal: refusal && REFUSALS[refusal],
+    });
+  });
+
+  routes.post("/", requireUser, async (context) => {
+    if (!store) return context.json(unavailable, 409);
+    const { actor } = context.var;
+    const body = (await context.req.json().catch(() => null)) as {
+      email?: unknown;
+      password?: unknown;
+    } | null;
+    if (
+      typeof body?.email !== "string" ||
+      body.email.trim().toLowerCase() !== actor.email.trim().toLowerCase()
+    )
+      return context.json({ error: "请输入你登录用的邮箱来确认。" }, 400);
+
+    const { refusal, needsPassword } = await store.status(actor.id);
+    if (refusal) return context.json({ error: REFUSALS[refusal] }, 409);
+    if (needsPassword) {
+      const missed = misses.get(actor.id);
+      if (missed && missed.until <= now()) misses.delete(actor.id);
+      else if (missed && missed.count >= PASSWORD_TRIES)
+        return context.json(
+          { error: "密码输错的次数太多，请过 15 分钟再试。" },
+          429,
+        );
+      if (
+        typeof body.password !== "string" ||
+        !(await store.passwordMatches(actor.id, body.password))
+      ) {
+        misses.set(actor.id, {
+          count: (misses.get(actor.id)?.count ?? 0) + 1,
+          until: now() + PASSWORD_WAIT_MS,
+        });
+        return context.json({ error: "密码不对。" }, 403);
+      }
+      misses.delete(actor.id);
+    }
+
+    const late = await store.close(actor.id);
+    if (late) return context.json({ error: REFUSALS[late] }, 409);
+    if (auditStore)
+      await recordAuditEvent(auditStore, {
+        eventType: "person.closed_account",
+        targetType: "person",
+        targetId: actor.id,
+        actorUserId: actor.id,
+        payload: { email: actor.email },
+      });
+    return context.json({ ok: true });
+  });
+
+  return routes;
+}

@@ -1,0 +1,207 @@
+/**
+ * Invitations: how somebody new gets an account once public sign-up is closed (`SIGNUP_MODE`).
+ *
+ * An invitation is for one address. Its link carries a random code, and the code is the proof: a
+ * password sign-up verifies no mailbox, so without it anybody who guessed an invited address could take
+ * it. Only the code's digest is stored, so reading the table does not let anybody in.
+ *
+ * USED ONCE, without a claim step. The account is created for the invited address and nothing else, and
+ * `users.email` is unique, so two sign-ups racing on one link cannot both succeed. The row is marked
+ * after the account exists, which leaves a sign-up that failed half-way free to try again.
+ */
+import { createHash, randomBytes } from "node:crypto";
+import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import type { Database } from "../db/client";
+import { revokedAccess, signupInvitations, users } from "../db/schema";
+
+/** Who invited, for an invitation made in the server's own shell rather than by a person. */
+export const SHELL_INVITER = "server-shell";
+
+/** How long a link works. A week from the screen; a day for the shell's administrator link. */
+export const INVITATION_DAYS = 7;
+export const ADMIN_INVITATION_DAYS = 1;
+
+/** The most open invitations the screen lists. Far past what one deployment has waiting at once. */
+const LIST_LIMIT = 200;
+
+export type InvitationRole = "user" | "admin";
+
+export type OpenInvitation = {
+  id: string;
+  email: string;
+  role: InvitationRole;
+  createdAt: string;
+  expiresAt: string;
+};
+
+export type InvitationGrant = { id: string; role: InvitationRole };
+
+/** Why an address could not be invited. */
+export type InvitationRefusal = "has_account" | "access_removed";
+
+export type InvitationStore = {
+  /**
+   * Invite an address, and answer the code for its link. The one moment the code is known.
+   *
+   * An address invited before gets a new link and the old one stops working.
+   */
+  create(input: {
+    email: string;
+    role: InvitationRole;
+    invitedBy: string;
+    days?: number;
+  }): Promise<
+    | { ok: true; invitation: OpenInvitation; code: string }
+    | { ok: false; reason: InvitationRefusal }
+  >;
+  /** Invitations nobody has used and that still work, newest first. */
+  listOpen(): Promise<OpenInvitation[]>;
+  /** Withdraw one. False when it is unknown, used or already withdrawn. */
+  revoke(id: string): Promise<OpenInvitation | undefined>;
+  /** The open invitation this code opens for this address. */
+  forCode(email: string, code: string): Promise<InvitationGrant | undefined>;
+  /**
+   * The open invitation for an address an identity provider has just verified. The provider vouches
+   * for the mailbox, which is what the code stands in for, so no code is asked for.
+   */
+  forVerifiedAddress(email: string): Promise<InvitationGrant | undefined>;
+  accept(id: string, userId: string): Promise<void>;
+};
+
+export const normalizeAddress = (email: string): string =>
+  email.trim().toLowerCase();
+
+export const invitationDigest = (code: string): string =>
+  createHash("sha256").update(code).digest("hex");
+
+/** The link an invited person opens. The code rides in the fragment, which no server or log is sent. */
+export function invitationLink(
+  baseUrl: string,
+  invitation: { email: string },
+  code: string,
+): string {
+  const link = new URL("/sign", baseUrl);
+  link.searchParams.set("invited", invitation.email);
+  link.hash = `invitation=${code}`;
+  return link.toString();
+}
+
+export function createInvitationStore(database: Database): InvitationStore {
+  const open = and(
+    isNull(signupInvitations.acceptedAt),
+    isNull(signupInvitations.revokedAt),
+  );
+  const working = and(open, gt(signupInvitations.expiresAt, sql`now()`));
+
+  const columns = {
+    id: signupInvitations.id,
+    email: signupInvitations.email,
+    role: signupInvitations.role,
+    createdAt: signupInvitations.createdAt,
+    expiresAt: signupInvitations.expiresAt,
+  };
+  const shown = (row: {
+    id: string;
+    email: string;
+    role: InvitationRole;
+    createdAt: Date;
+    expiresAt: Date;
+  }): OpenInvitation => ({
+    ...row,
+    createdAt: row.createdAt.toISOString(),
+    expiresAt: row.expiresAt.toISOString(),
+  });
+
+  return {
+    async create({ email, role, invitedBy, days = INVITATION_DAYS }) {
+      const address = normalizeAddress(email);
+      const code = randomBytes(32).toString("base64url");
+      return database.transaction(async (tx) => {
+        // Two administrators inviting one address at once: the second waits and replaces the first.
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`xiongbao.invitation:${address}`}, 0))`,
+        );
+        const [account] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(sql`lower(${users.email})`, address))
+          .limit(1);
+        if (account) return { ok: false, reason: "has_account" } as const;
+        const [removed] = await tx
+          .select({ email: revokedAccess.email })
+          .from(revokedAccess)
+          .where(eq(revokedAccess.email, address))
+          .limit(1);
+        if (removed) return { ok: false, reason: "access_removed" } as const;
+        await tx
+          .update(signupInvitations)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(signupInvitations.email, address), open));
+        const [row] = await tx
+          .insert(signupInvitations)
+          .values({
+            email: address,
+            role,
+            tokenHash: invitationDigest(code),
+            invitedBy,
+            expiresAt: sql`now() + make_interval(days => ${days}::int)`,
+          })
+          .returning(columns);
+        if (!row) throw new Error("The invitation was not written.");
+        return { ok: true, invitation: shown(row), code } as const;
+      });
+    },
+
+    async listOpen() {
+      const rows = await database
+        .select(columns)
+        .from(signupInvitations)
+        .where(working)
+        .orderBy(desc(signupInvitations.createdAt))
+        .limit(LIST_LIMIT);
+      return rows.map(shown);
+    },
+
+    async revoke(id) {
+      const [row] = await database
+        .update(signupInvitations)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(signupInvitations.id, id), open))
+        .returning(columns);
+      return row && shown(row);
+    },
+
+    async forCode(email, code) {
+      const [row] = await database
+        .select({ id: signupInvitations.id, role: signupInvitations.role })
+        .from(signupInvitations)
+        .where(
+          and(
+            eq(signupInvitations.tokenHash, invitationDigest(code)),
+            eq(signupInvitations.email, normalizeAddress(email)),
+            working,
+          ),
+        )
+        .limit(1);
+      return row;
+    },
+
+    async forVerifiedAddress(email) {
+      const [row] = await database
+        .select({ id: signupInvitations.id, role: signupInvitations.role })
+        .from(signupInvitations)
+        .where(
+          and(eq(signupInvitations.email, normalizeAddress(email)), working),
+        )
+        .limit(1);
+      return row;
+    },
+
+    async accept(id, userId) {
+      await database
+        .update(signupInvitations)
+        .set({ acceptedAt: new Date(), acceptedUserId: userId })
+        .where(and(eq(signupInvitations.id, id), open));
+    },
+  };
+}

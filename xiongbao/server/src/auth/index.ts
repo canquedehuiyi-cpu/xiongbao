@@ -5,7 +5,7 @@ import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
 import { LEGACY_NATIVE_APP_SCHEME } from "@xiongbao/shared/legacy-names";
 import { betterAuth } from "better-auth";
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { genericOAuth, okta } from "better-auth/plugins";
 import { and, eq, sql } from "drizzle-orm";
 import { createEnterpriseStore } from "../admin/settings-store";
@@ -28,11 +28,23 @@ import {
   users,
   verifications,
 } from "../db/schema";
+import type { LegalConsent } from "../legal/consent";
 import { provisionTenant } from "../tenant/provisioning";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
-import { applyConfiguredAdmin, isConfiguredAdmin, seedRole } from "./roles";
+import { createInvitationStore, type InvitationGrant } from "./invitations";
+import {
+  applyConfiguredAdmin,
+  isConfiguredAdmin,
+  seedRole,
+  setRole,
+} from "./roles";
 import { recordProvisioned, scimOptions } from "./scim";
+import {
+  createSignUpGate,
+  SIGN_UP_CLOSED_MESSAGE,
+  type SignUpArrival,
+} from "./sign-up-gate";
 
 /** Answered when a provider sign-in would join an unverified password account with the same address. */
 export const LINK_REFUSAL_MESSAGE =
@@ -111,6 +123,21 @@ async function record(
       }),
     );
   }
+}
+
+/** A password sign-up as the request typed it: an address nobody verified, and perhaps a code. */
+function passwordArrival(body: unknown): SignUpArrival {
+  const { email, invitation } = (body ?? {}) as {
+    email?: unknown;
+    invitation?: unknown;
+  };
+  return {
+    method: "email-password",
+    email: typeof email === "string" ? email : undefined,
+    emailVerified: false,
+    invitationCode:
+      typeof invitation === "string" && invitation ? invitation : undefined,
+  };
 }
 
 export async function stampSignIn(
@@ -213,6 +240,12 @@ export function createAuth(
      * as it always has been.
      */
     vouchesForMicrosoftToken?: (token: string) => boolean;
+    /**
+     * The terms and the privacy policy this deployment has published, when it has: a password
+     * sign-up then has to say which version it agrees to, and the agreement is kept. Absent, there is
+     * nothing to agree to.
+     */
+    legal?: LegalConsent;
   } = {},
 ) {
   const authConfig = config.auth;
@@ -371,7 +404,61 @@ export function createAuth(
       ? ["microsoft"]
       : [];
 
+  const invitations = createInvitationStore(database);
+  const signUpGate = createSignUpGate({
+    mode: authConfig.signUp,
+    initialAdminEmails: authConfig.initialAdminEmails,
+    allowedEmailDomains: authConfig.allowedEmailDomains,
+    directoryProviders: [...addressVouchingProviders, "okta"],
+    invitations,
+  });
+  /**
+   * The invitation an account being created came in on, from the check before it exists to the hook
+   * after. Keyed on the endpoint context, which is one object from one to the other.
+   */
+  const arrivingOn = new WeakMap<object, InvitationGrant>();
+
+  /** The one refusal for a sign-up nobody let in, said the same whether or not the address has an account. */
+  const recordSignUpRefusal = (arrival: SignUpArrival) =>
+    record(auditStore, {
+      eventType: "session.refused",
+      targetType: "person",
+      payload: {
+        email: arrival.email,
+        provider: arrival.providerId ?? arrival.method,
+        reason:
+          "public sign-up is closed, and this address was not invited or arrived without its invitation",
+      },
+    });
+
   return betterAuth({
+    hooks: {
+      /*
+       * A password sign-up is answered before Better Auth looks the address up. Its own answer to a
+       * taken address differs from its answer to a free one, so refused only at creation, a closed
+       * sign-up would still tell anybody which addresses have accounts here.
+       */
+      before: createAuthMiddleware(async (context) => {
+        if (context.path !== "/sign-up/email") return;
+        const arrival = passwordArrival(context.body);
+        if (!(await signUpGate.admit(arrival)).allowed) {
+          await recordSignUpRefusal(arrival);
+          throw new APIError("FORBIDDEN", {
+            code: "signup_closed",
+            message: SIGN_UP_CLOSED_MESSAGE,
+          });
+        }
+        const refusal = options.legal?.refusalOf(
+          (context.body as { legalVersion?: unknown } | undefined)
+            ?.legalVersion,
+        );
+        if (refusal)
+          throw new APIError("BAD_REQUEST", {
+            code: "legal_consent_required",
+            message: refusal,
+          });
+      }),
+    },
     user: {
       additionalFields: {
         preferences: {
@@ -390,7 +477,29 @@ export function createAuth(
           input: false,
         },
       },
-      validateUserInfo: async ({ user, source }) => {
+      validateUserInfo: async ({ user, source }, context) => {
+        if (source.action === "create-user") {
+          arrivingOn.delete(context);
+          const arrival: SignUpArrival =
+            source.method === "email-password"
+              ? passwordArrival(context.body)
+              : {
+                  method: source.method,
+                  providerId: source.oauth?.providerId,
+                  email:
+                    typeof user.email === "string" ? user.email : undefined,
+                  emailVerified: user.emailVerified === true,
+                };
+          const admitted = await signUpGate.admit(arrival);
+          if (!admitted.allowed) {
+            await recordSignUpRefusal(arrival);
+            return {
+              error: "signup_closed",
+              errorDescription: SIGN_UP_CLOSED_MESSAGE,
+            };
+          }
+          if (admitted.invitation) arrivingOn.set(context, admitted.invitation);
+        }
         const verdict = await decideSignInMethod({
           method: source.method,
           email: typeof user.email === "string" ? user.email : undefined,
@@ -481,8 +590,9 @@ export function createAuth(
     /*
      * Email and password, on top of whatever providers this deployment has.
      *
-     * This product's own front door (ticket 004): a self-serve tenant arrives with nothing but an address
-     * and a password, and the `user.create` hook below gives them a Free subscription and a 分身 the
+     * This product's own front door (ticket 004): a person arrives with nothing but an address and a
+     * password — and, unless SIGNUP_MODE is `open`, an invitation (`sign-up-gate.ts`, asked in the
+     * hook above) — and the `user.create` hook below gives them a Free subscription and a 分身 the
      * same way an OAuth arrival does. This path came late, which is why everything
      * here assumes a provider vouched for the address first — see the SSO-required refusal inside the
      * create hook, which is what keeps `ssoRequired` a wall rather than a suggestion once this is on.
@@ -641,6 +751,30 @@ export function createAuth(
             );
             // Every arrival path gets its tenant: a Free subscription and its 分身.
             await provisionTenant(database, user, { withStaffing: true });
+            const invitation = context ? arrivingOn.get(context) : undefined;
+            if (invitation) {
+              await invitations.accept(invitation.id, user.id);
+              // Only the server's own shell writes an administrator invitation (`grant-admin.ts`).
+              if (invitation.role === "admin")
+                await setRole(database, user.id, "admin");
+              await record(
+                auditStore,
+                {
+                  eventType: "person.invitation_accepted",
+                  targetType: "person",
+                  targetId: user.id,
+                  actorUserId: user.id,
+                  payload: {
+                    email: user.email,
+                    invitationId: invitation.id,
+                    role: invitation.role,
+                  },
+                },
+                user.id,
+              );
+            }
+            // Checked before the account existed, by the hook at the top.
+            if (isPasswordPath(context)) await options.legal?.accept(user.id);
             if (context?.path?.startsWith("/scim")) {
               await recordProvisioned(scimDeps, user);
             }

@@ -27,6 +27,19 @@ export const Route = createFileRoute("/_authed")({
       });
     }
     /*
+     * The published terms and privacy policy come before everything else in the app, onboarding
+     * included. The server says whether they are due; it keeps answering its API either way, so work
+     * already under way is not stopped by a text that changed.
+     */
+    if (user.legalConsentDue) {
+      if (location.pathname === "/legal-consent") return;
+      const back = safeReturnPath(location.href);
+      throw redirect({
+        to: "/legal-consent",
+        ...(back && back !== "/" ? { search: { redirect: back } } : {}),
+      });
+    }
+    /*
      * Somebody who has not finished onboarding goes there and nowhere else. Here rather than in
      * `_app`, so admin and settings are behind the same gate; checked against the destination so
      * the onboarding route itself stays reachable.
