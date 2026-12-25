@@ -19,6 +19,8 @@ export type XiongbaoAccountConfig = {
 
 export type PhoneTasksConfig = {
   key: string;
+  /** 总开关。关着时不收新任务、不再开工，仍能查进度、取结果、取消和删除。 */
+  enabled: boolean;
   /** 每人每天几次，按本站套餐 id；`default` 管没写到的套餐。 */
   perDay: ReadonlyMap<string, number>;
   /** 每人同时最多几件没做完的。 */
@@ -123,6 +125,15 @@ export function xiongbaoAccountConfig(
   };
 }
 
+/** 写错了就拒绝启动：以为关了其实没关，会一直花钱。 */
+function enabled(environment: Environment): boolean {
+  const name = "PHONE_TASKS_ENABLED";
+  const raw = read(environment, name)?.toLowerCase();
+  if (raw === undefined || raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new Error(`${name} must be true or false`);
+}
+
 const DEFAULT_PER_DAY = 10;
 
 function perDay(environment: Environment): ReadonlyMap<string, number> {
@@ -145,6 +156,7 @@ export function phoneTasksConfig(
   if (!phoneKey) return undefined;
   return {
     key: phoneKey,
+    enabled: enabled(environment),
     perDay: perDay(environment),
     maxActive: whole(environment, "PHONE_TASKS_MAX_ACTIVE", 2, 20),
     timeoutMs:

@@ -15,6 +15,7 @@
 | `XIONGBAO_ACCOUNT_ONLY` | `true` 时关掉公开注册和别的登录方式，`INITIAL_ADMIN_EMAILS` 里的人仍可应急登录，每次都留痕。企业私有部署不要开。 |
 | `XIONGBAO_ACCOUNT_PLANS` | 会员档位对应哪个套餐，例如 `vip=pro`。没写到的档位和到期的都按 `free`。不设就不按会员换套餐，管理员手动换的保持不变。 |
 | `PHONE_MCP_KEY` | 熊宝手机服务端用的密钥，至少 32 个字符。设了才有 MCP 入口，要先配好上面的账号。 |
+| `PHONE_TASKS_ENABLED` | 总开关，默认 `true`。设成 `false` 并重启后不收新任务，没做完的一两分钟内收成失败，已有的仍能查、取、取消和删除。写别的值服务起不来。 |
 | `PHONE_TASKS_PER_DAY` | 每人每天几次，默认 10，北京时间零点重算。可以按套餐分：`free=5,pro=30`。每月次数用套餐自己的任务上限。 |
 | `PHONE_TASKS_MAX_ACTIVE` | 每人同时最多几件，默认 2。 |
 | `PHONE_TASK_TIMEOUT_SECONDS` | 一件最多跑多久，默认 300。 |
@@ -23,12 +24,13 @@
 
 AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 
-第一版只限次数，不扣余额。
+内测期间每人每天 10 次、同时 2 件，不扣用户余额，模型费用由平台承担；正式收费另定。每月上限按人算，免费版 50 次、专业版 1000 次，和这个人在网页上派的任务合在一起计。没有全平台合计的上限，要停就用总开关。
 
 ## 登录
 
-1. 登录页的按钮打开 `/api/xiongbao-account/start`，送去 AIGC 登录。
-2. AIGC 把人送回 `/api/xiongbao-account/enter?aigc_ticket=…&redirect=/`。票据 60 秒有效、只能用一次，由服务端去换账号。
+1. 登录页的按钮打开 `/api/xiongbao-account/start`，在这个浏览器里记一个随机的 `state`，送去 AIGC 登录，地址后面带着 `state`。
+2. AIGC 把人送回 `/api/xiongbao-account/enter?aigc_ticket=…&redirect=/&state=…`，`state` 原样带回。对得上才由服务端拿票据换账号。票据 60 秒有效、只能用一次。
+   对不上就拒绝，所以打开别人发来的带票据的链接，不会登录成那个人。从 AIGC 直接点进来的没有 `state`，会自动从第 1 步再走一趟。
 3. 第一次来的人自动建好工作区。之后只按账号 id 认人，从不按邮箱合并。
 
 服务端每分钟核对一批账号。账号停用后，最多约五分钟退出登录、停掉任务和定时任务；重新启用后可以再登录，但停用时关掉的定时任务要自己重新打开。管理员在这里停用的人，账号正常也进不来。AIGC 连不上时，已登录的人照常用，新登录和手机新任务要等它恢复。
@@ -44,7 +46,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 
 | 工具 | 参数 | 答什么 |
 | --- | --- | --- |
-| `getQuota` | 无 | `plan`、`today { used, limit, resetsAt }`、`month { used, limit }` |
+| `getQuota` | 无 | `enabled`（总开关）、`plan`、`today { used, limit, resetsAt }`、`month { used, limit }` |
 | `createTask` | `requestId`（UUID）、`kind`、`request`（最多 2000 字） | 任务，加 `reused` |
 | `getTask` | `taskId` | 任务，加 `request`、`result { format: "markdown", content }`、`sources [{ title, url }]` |
 | `listTasks` | `limit`（1 到 50，默认 20） | `tasks`，新的在前，不含正文 |
@@ -66,10 +68,11 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | `too_many_active` | 同时进行的太多 |
 | `daily_limit`、`monthly_limit` | 次数用完 |
 | `account_unavailable` | 暂时核对不了账号，稍后再派 |
+| `paused` | 总开关关着，不收新任务 |
 
 进不了门时是 HTTP 状态码，内容同样是 `{ error: { code, message } }`：401 密钥不对，400 没写账号，403 账号停用，404 没有这个账号，413 请求太大，503 暂时不可用。
 
-`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`failed`。
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`failed`。
 
 ## 员工能做什么
 
