@@ -122,22 +122,41 @@ const gone = async (pid: number | undefined) => {
   return true;
 };
 
-/** Only this user can open `dir`: mode 0700, or on Windows a single entry, theirs, not inherited. */
+/**
+ * Only this user can open `dir`: mode 0700, or on Windows a protected list with one entry, theirs.
+ * The entries are compared by SID and by number, never by name: icacls and whoami print names in the
+ * console's code page, which garbles a computer name such as 峰哥工作站.
+ */
 const expectPrivate = async (dir: string) => {
   if (process.platform !== "win32") {
     expect((await stat(dir)).mode & 0o777).toBe(0o700);
     return;
   }
-  const tool = async (name: string, ...args: string[]) => {
-    const root = process.env.SystemRoot ?? "C:\\Windows";
-    const child = Bun.spawn([join(root, "System32", name), ...args], {
-      stdout: "pipe",
-    });
-    return (await new Response(child.stdout).text()).trim().toLowerCase();
-  };
-  const acl = await tool("icacls.exe", dir);
-  expect(acl.match(/:(\([a-z,]+\))+/g)).toEqual([":(oi)(ci)(f)"]);
-  expect(acl).toContain(`${await tool("whoami.exe")}:(oi)(ci)(f)`);
+  const script = `
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = [System.IO.Directory]::GetAccessControl($env:PRIVATE_DIR)
+    "protected=$($acl.AreAccessRulesProtected)"
+    foreach ($r in $acl.GetAccessRules($true, $true, $sid)) {
+      "mine=$($r.IdentityReference.Value -eq $me) allow=$([int]$r.AccessControlType -eq 0) rights=$([int]$r.FileSystemRights) inherit=$([int]$r.InheritanceFlags) propagate=$([int]$r.PropagationFlags) inherited=$($r.IsInherited)"
+    }`;
+  const root = process.env.SystemRoot ?? "C:\\Windows";
+  const child = Bun.spawn(
+    [
+      join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      script,
+    ],
+    { env: { ...process.env, PRIVATE_DIR: dir }, stdout: "pipe" },
+  );
+  const text = await new Response(child.stdout).text();
+  expect(text.trim().split(/\r?\n/)).toEqual([
+    "protected=True",
+    // 2032127 is FullControl; 3 is this directory's files and subdirectories too.
+    "mine=True allow=True rights=2032127 inherit=3 propagate=0 inherited=False",
+  ]);
 };
 
 describe("agent-desktop CLI layer", () => {

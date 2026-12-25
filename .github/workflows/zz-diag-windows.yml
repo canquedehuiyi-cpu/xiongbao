@@ -35,12 +35,6 @@ jobs:
           $env:PATH = "$env:RUNNER_TEMP\npm;C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Program Files\nodejs"
           Get-Command bun -All | Format-Table -AutoSize CommandType, Source
           cmd /c "where bun"
-          & 'C:\Program Files\Git\cmd\git.exe' show 50cbb549:xiongbao/runner/tests/agent-desktop-cli.test.ts | Out-File -Encoding utf8 runner\tests\zz-old-cli.test.ts
-          & 'C:\Program Files\Git\cmd\git.exe' show 50cbb549:xiongbao/runner/tests/fixtures/fake-agent-desktop.ts | Out-File -Encoding utf8 runner\tests\fixtures\zz-old-fake.ts
-          (Get-Content -Raw -Encoding utf8 runner\tests\zz-old-cli.test.ts).Replace('"fake-agent-desktop.ts"','"zz-old-fake.ts"') | Set-Content -Encoding utf8 runner\tests\zz-old-cli.test.ts
-          Write-Output '===== OLD, npm bun'
-          bun test ./runner/tests/zz-old-cli.test.ts 2>&1 | Out-String -Stream
-          Remove-Item runner\tests\zz-old-cli.test.ts, runner\tests\fixtures\zz-old-fake.ts
           Write-Output '===== NEW, npm bun'
           bun test ./runner/tests/agent-desktop-cli.test.ts 2>&1 | Out-String -Stream
           exit 0
