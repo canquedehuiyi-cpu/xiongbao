@@ -865,6 +865,10 @@ test("nothing is published until a fresh Ubuntu and a fresh Windows machine chec
     "Where-Object { $_.CommandLine -like '* --server *' }",
   );
   expect(windowsPhase("app")).not.toContain("-notlike '*--list-roots*'");
+  // Windows cannot say in a process's first moments which file it runs: asked again, never let through.
+  expect(windowsPhase("app")).toContain("$file = Get-RunningFile $child");
+  expect(windowsPhase("app")).toContain("if ($file -ne $sidecar) {");
+  expect(windowsPhase("app")).toContain("SHA256 $hash，");
   expect(step("clean-windows", "uninstall").run).toContain("-Phase uninstall");
   expect(windowsPhase("uninstall")).toContain("uninstall.exe");
   expect(windowsPhase("uninstall")).toContain("-ArgumentList '/S'");
@@ -919,18 +923,28 @@ test("nothing is published until the upgrade and the way back worked on the inst
     "needs.upgrade-windows.result == 'success'",
   );
 
-  const rehearsal = ci.jobs["device-upgrade-windows"];
-  expect(rehearsal.needs).toBe("device-bundle-windows");
-  expect(rehearsal.steps.find((s) => s.id === "older").run).toBe(older);
-  expect(rehearsal.steps.find((s) => s.id === "upgrade").run).toContain(
-    "./scripts/ci/device-upgrade-windows.ps1 ",
-  );
-  // No way for either to fail and be passed over.
-  for (const each of [job, rehearsal]) {
+  // On a pull request twice: from the last published version, and to the next one, whose way back is what
+  // the release after this one needs.
+  const published = ci.jobs["device-upgrade-windows"];
+  expect(published.steps.find((s) => s.id === "older").run).toBe(older);
+  const next = ci.jobs["device-upgrade-windows-next"];
+  expect(
+    next.steps
+      .map((s) => s.with?.name)
+      .filter((name) => name?.includes("nsis")),
+  ).toEqual(["xiongbao-device-unsigned-nsis", "xiongbao-device-next-nsis"]);
+  for (const rehearsal of [published, next]) {
+    expect(rehearsal.needs).toBe("device-bundle-windows");
+    expect(rehearsal.steps.find((s) => s.id === "upgrade").run).toContain(
+      "./scripts/ci/device-upgrade-windows.ps1 ",
+    );
+    expect(rehearsal.if).toBeUndefined();
+  }
+  // No way for any to fail and be passed over.
+  for (const each of [job, published, next]) {
     expect(each["continue-on-error"]).toBeUndefined();
     for (const s of each.steps) expect(s["continue-on-error"]).toBeUndefined();
   }
-  expect(rehearsal.if).toBeUndefined();
 });
 
 test("the rehearsal holds every program to the installer's own copy, and the pairing to what it was", () => {
@@ -950,9 +964,17 @@ test("the rehearsal holds every program to the installer's own copy, and the pai
     "runner-apps.json",
   ])
     expect(script).toContain(`'${kept}'`);
-  // The race of the way back, always lost: another program has the newer runner open all along.
+  // The race of the way back, always lost: another program has the newer runner open all along. An older
+  // installer that names its runner the same refuses instead.
   expect(script).toContain("-Hold (Get-Runner $new)");
+  // As the app's own update runs it, with nobody there: it opens the app again, whether it worked or not.
+  expect(script).toContain("'/P', '/UPDATE', '/R', '/ARGS', '--autostart'");
+  expect(script).toContain("Install-AsUpdate $Newer $old '自动更新'");
+  expect(script).toMatch(
+    /Install-AsUpdate \$Newer \$old '[^']+' -Hold \(Get-Runner \$old\)/,
+  );
   for (const refused of [
+    "Assert-Refused $Older '/S' (Get-Runner $new) $new",
     "Assert-Refused $Newer '/S' (Get-Runner $old) $old",
     "Assert-Refused $Newer '/S' (Get-Runner $new) $new",
     "Assert-Refused $uninstaller '/S'",
@@ -970,7 +992,7 @@ test("every Windows bundle carries the runner under its Windows name", () => {
   ]
     .map((s) => String(s.run ?? ""))
     .filter((run) => run.includes("tauri build"));
-  expect(builds).toHaveLength(3);
+  expect(builds).toHaveLength(4);
   for (const run of builds) expect(run).toContain(overlay);
 });
 

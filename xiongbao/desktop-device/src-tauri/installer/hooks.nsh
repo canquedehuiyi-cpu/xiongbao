@@ -24,8 +24,8 @@
 !macroend
 
 ; Waits until no program has the app's files open. Five seconds to end by themselves, then the runner is
-; ended; ten more, then this stops with every file as it was.
-!macro XIONGBAO_WAIT_FOR_FILES refusal
+; ended; ten more, then this gives up: $R1 is 0 when every file is free. Nothing has been changed yet.
+!macro XIONGBAO_WAIT_FOR_FILES
   ; The app first, with Tauri's own macro (it asks when there is a person to ask): left running, it would
   ; start its runner again.
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
@@ -36,15 +36,15 @@
     !insertmacro XIONGBAO_COUNT_HELD "xiongbao-device-runner.exe"
     !insertmacro XIONGBAO_COUNT_HELD "xiongbao-runner.exe"
     !insertmacro XIONGBAO_COUNT_HELD "agent-desktop.exe"
-    ${IfThen} $R1 = 0 ${|} ${ExitDo} ${|}
+    ${If} $R1 = 0
+    ${OrIf} $R2 >= 30
+      ${ExitDo}
+    ${EndIf}
     ${If} $R2 = 10
       nsis_tauri_utils::KillProcessCurrentUser "xiongbao-device-runner.exe"
       Pop $R0
       nsis_tauri_utils::KillProcessCurrentUser "xiongbao-runner.exe"
       Pop $R0
-    ${ElseIf} $R2 >= 30
-      SetErrorLevel 3
-      Abort "${refusal}"
     ${EndIf}
     IntOp $R2 $R2 + 1
     Sleep 500
@@ -52,7 +52,24 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro XIONGBAO_WAIT_FOR_FILES "设备端的程序文件还被占用，没有替换任何文件。请重启电脑后再安装。"
+  !insertmacro XIONGBAO_WAIT_FOR_FILES
+  ${If} $R1 <> 0
+    SetErrorLevel 3
+    ; The app's own update (/R: open the app afterwards) runs when nobody is there, and the app ended itself
+    ; for it. Tauri's template opens the app only after an install that worked: here the version that is
+    ; still installed is opened again, and no window waits for a click. The app sees at its start that the
+    ; update did not take (update.rs, Attempt).
+    ${If} $PassiveMode = 1
+    ${OrIf} ${Silent}
+      ${GetOptions} $CMDLINE "/R" $R0
+      ${IfNot} ${Errors}
+        ${GetOptions} $CMDLINE "/ARGS" $R0
+        nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+        Quit
+      ${EndIf}
+    ${EndIf}
+    Abort "设备端的程序文件还被占用，没有替换任何文件。请重启电脑后再安装。"
+  ${EndIf}
 !macroend
 
 ; The runner under its old name, left by a version up to 0.2.28 that this one replaced. Nothing starts it.
@@ -63,6 +80,10 @@
 ; An older installer that asks first removes this version with this uninstaller. What it left behind would
 ; be mixed with the older version's files.
 !macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro XIONGBAO_WAIT_FOR_FILES "设备端的程序文件还被占用，没有卸载。请重启电脑后再试。"
+  !insertmacro XIONGBAO_WAIT_FOR_FILES
+  ${If} $R1 <> 0
+    SetErrorLevel 3
+    Abort "设备端的程序文件还被占用，没有卸载。请重启电脑后再试。"
+  ${EndIf}
   Delete "$INSTDIR\xiongbao-runner.exe"
 !macroend

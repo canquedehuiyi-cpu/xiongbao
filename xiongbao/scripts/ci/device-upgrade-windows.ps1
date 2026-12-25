@@ -10,10 +10,12 @@
 #   - the older installer straight over the running newer app, -Rounds times. Installers up to 0.2.28 end
 #     only the app, wait half a second and leave out a file still in use, and this went wrong or not by how
 #     fast the runner ended;
-#   - the same with the newer runner held open throughout, which is that race always lost;
+#   - the same with the newer runner held open throughout, which is that race always lost. An older installer
+#     that names its runner the same has to refuse instead: it is from after 0.2.28 and waits for the files;
 #   - the newer version uninstalled first, as the older installer does for a person unless they choose not to.
 # While another program holds the runner, the newer installer and its uninstaller have to refuse, with every
-# file as it was (installer/hooks.nsh).
+# file as it was (installer/hooks.nsh). Run as the app's own update runs it, the newer installer has to open
+# the app again by itself: the new version after it worked, and the old one after it refused.
 # -SelfUpdate (by hand, not in CI: it depends on GitHub's release list): the installed older version is left
 # running until its own updater has replaced it with the newest published release, before and after going back.
 #
@@ -120,11 +122,24 @@ function Assert-Online([string]$Version, [long]$Since) {
     }
     if ($link.token -cne $token) { throw 'The device came online with another token: the pairing was not kept.' }
     if (@($link.roots).Count -ne 1 -or $link.roots[0].name -cne 'work') { throw "The folders were not kept: $($link.roots | ConvertTo-Json -Compress)" }
-    $apps = @(Get-Process -Name xiongbao-device)
-    if ($apps.Count -ne 1 -or $apps[0].Path -ne $exe) { throw "Expected one running $exe, found: $($apps.Path -join ', ')" }
+    $apps = @(Get-RunningFiles 'xiongbao-device')
+    if ($apps.Count -ne 1 -or $apps[0] -ne $exe) { throw "Expected one running $exe, found: $($apps -join ', ')" }
     # The runner that came online is this version's own: another version's file may still lie beside it.
-    $started = @(Get-Process -Name $runnerNames -ErrorAction SilentlyContinue)
-    if (-not $started -or @($started | Where-Object Path -ne (Get-Runner $Version))) { throw "Expected $(Get-Runner $Version) running, found: $($started.Path -join ', ')" }
+    $started = @(Get-RunningFiles $runnerNames)
+    if (-not $started -or @($started -ne (Get-Runner $Version)).Count) { throw "Expected $(Get-Runner $Version) running, found: $($started -join ', ')" }
+}
+
+# The file each of these programs runs. The window starts short runner commands of its own, and Windows cannot
+# say in a process's first moments, or after its last, which file it runs: asked again until it can for every
+# one there is. One it never says for is in the answer as an empty path, which is no path anyone expects.
+function Get-RunningFiles([string[]]$Name) {
+    $until = (Get-Date).AddSeconds(15)
+    do {
+        $files = @(Get-Process -Name $Name -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Path })
+        if ($files -and $files -notcontains '') { return $files }
+        Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $until)
+    $files
 }
 
 function Get-Now { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
@@ -175,6 +190,27 @@ function Assert-Refused([string]$Setup, [string[]]$Arguments, [string]$File, [st
     Say "PASS ${What}：$(Split-Path -Leaf $File) 被别的程序占用时报错退出（$($run.ExitCode)），$Version 原样留着，照常连上"
 }
 
+# As the app's own update runs the installer (tauri-plugin-updater, passive): it opens the app again by itself,
+# with what comes after /ARGS. With -Hold, another program has that file open until the installer has ended, so
+# it has to refuse and open the version that is still there. Nothing here opens the app.
+function Install-AsUpdate([string]$Setup, [string]$From, [string]$What, [string]$Hold) {
+    $to = if ($Hold) { $From } else { Get-Version $Setup }
+    $before = Get-Kept
+    $since = Get-Now
+    $file = if ($Hold) { [IO.File]::Open($Hold, 'Open', 'Read', 'Read') }
+    try {
+        # Not -Wait, which also waits for the app the installer opens.
+        $run = Start-Process -FilePath $Setup -ArgumentList '/P', '/UPDATE', '/R', '/ARGS', '--autostart' -PassThru
+        $null = $run.Handle
+        if (-not $run.WaitForExit(180000)) { throw "${What}: the installer was still there after 3 minutes, waiting for somebody." }
+    } finally { if ($file) { $file.Dispose() } }
+    if ([bool]$Hold -ne ($run.ExitCode -ne 0)) { throw "${What}: the installer exited $($run.ExitCode)." }
+    Assert-Online $to $since
+    Assert-Installed $to
+    if ((Get-Kept) -cne $before) { throw "${What}: what the person set up changed: $before -> $(Get-Kept)" }
+    Say "PASS ${What}：安装包退出码 $($run.ExitCode)，它自己重新打开了 $to，已连上，原来的设置都在"
+}
+
 function Wait-SelfUpdate([string]$From, [string]$What) {
     $before = Get-Kept
     $since = Get-Now
@@ -222,7 +258,11 @@ try {
         Wait-SelfUpdate $old '自动更新'
         Install-Over $Older '装回旧版（旧安装包直接装在新版上）'
         Wait-SelfUpdate $old '装回旧版之后什么都不做'
+        Install-Over $Older '自动更新之后再装回旧版'
     }
+    Install-AsUpdate $Newer $old '自动更新，旧版的 runner 一直被占用' -Hold (Get-Runner $old)
+    Install-AsUpdate $Newer $old '自动更新'
+    Install-Over $Older '自动更新之后回退'
     Assert-Refused $Newer '/S' (Get-Runner $old) $old '升级'
     Install-Over $Newer '升级（新安装包直接装在旧版上）'
     # The old name's file goes with the old version, or every upgrade would leave a runner nothing starts.
@@ -233,8 +273,12 @@ try {
         Install-Over $Older "回退 $round/$Rounds（旧安装包直接装在运行着的新版上）"
         Install-Over $Newer "回退后再升级 $round/$Rounds"
     }
-    Install-Over $Older '回退，新版的 runner 一直被占用' -Hold (Get-Runner $new)
-    Install-Over $Newer '再升级'
+    if ((Get-Runner $old) -ceq (Get-Runner $new)) {
+        Assert-Refused $Older '/S' (Get-Runner $new) $new '回退'
+    } else {
+        Install-Over $Older '回退，新版的 runner 一直被占用' -Hold (Get-Runner $new)
+        Install-Over $Newer '再升级'
+    }
 
     # As the older installer does for a person, unless they choose not to: this version's uninstaller, in
     # place (_?=), and then the older version. The pairing stays; the uninstaller only drops it when asked.

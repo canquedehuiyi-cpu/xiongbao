@@ -61,6 +61,11 @@ test("the installer looks after the runner under the name it ships and the one i
     "agent-desktop.exe",
   ])
     expect(hooks).toContain(`!insertmacro XIONGBAO_COUNT_HELD "${file}"`);
+  // Refused during the app's own update, which nobody watches: the app is opened again and the installer
+  // ends. After Abort it would stay open, waiting for a click.
+  expect(hooks).toMatch(
+    /\/R"[\s\S]*RunAsUser "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"[^\n]*\n\s*Quit\n/,
+  );
 });
 
 test("NSIS sidebar and header assets are valid uncompressed 24-bit BMPs with exact dimensions", () => {

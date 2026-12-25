@@ -28,6 +28,7 @@
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::Duration;
 
 /// A download that has not finished in this long (2 hours) fails and is tried again later, from the
@@ -295,6 +296,47 @@ pub fn installs_by_itself(
     let in_work = working.is_some_and(|time| time < Duration::from_secs(WORK_HOLDS_SECS));
     let just_failed = failed.is_some_and(|ago| ago < Duration::from_secs(CHECK_EVERY_SECS));
     !linux && !in_session && !in_work && !just_failed
+}
+
+/// The version last handed to an installer, and when (seconds since 1970). On Windows the installer ends
+/// this app, so whether it worked is for the next start to see: an installer that found a file in use
+/// replaces nothing and opens the same version again (installer/hooks.nsh).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Attempt {
+    version: String,
+    at: u64,
+}
+
+impl Attempt {
+    /// Written before the installer starts. Not being able to is no reason not to install.
+    pub fn save(file: &Path, version: &str, now: u64) {
+        let attempt = Attempt {
+            version: version.to_owned(),
+            at: now,
+        };
+        if let Ok(text) = serde_json::to_string(&attempt) {
+            let _ = std::fs::write(file, text);
+        }
+    }
+
+    /// At start: the version that was to be installed and was not, and how long ago, unless that was so
+    /// long ago that it is due again. One that was installed is forgotten.
+    pub fn refused(file: &Path, current: &Version, now: u64) -> Option<(String, Duration)> {
+        let attempt: Attempt = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        if !Version::parse(&attempt.version).is_ok_and(|version| version > *current) {
+            let _ = std::fs::remove_file(file);
+            return None;
+        }
+        let ago = Duration::from_secs(now.saturating_sub(attempt.at));
+        (ago < Duration::from_secs(CHECK_EVERY_SECS)).then_some((attempt.version, ago))
+    }
+}
+
+/// Now, in seconds since 1970, for [`Attempt`]: a time that outlives this process.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// An error and every cause under it, so "error sending request" says what actually went wrong
@@ -599,6 +641,41 @@ mod tests {
         // Refused by Windows: not again until the next check.
         assert!(!installs_by_itself(false, false, None, hours(5)));
         assert!(installs_by_itself(false, false, None, hours(6)));
+    }
+
+    #[test]
+    fn a_start_knows_whether_the_last_install_took() {
+        let folder = std::env::temp_dir().join(format!("update-attempt-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("update-attempt.json");
+        let version = |text| Version::parse(text).unwrap();
+        let hour = 60 * 60;
+
+        assert_eq!(Attempt::refused(&file, &version("0.2.28"), 0), None);
+        Attempt::save(&file, "0.2.29", 100 * hour);
+        // The same version opened again: nothing was replaced, and it is not tried again at once.
+        assert_eq!(
+            Attempt::refused(&file, &version("0.2.28"), 101 * hour),
+            Some(("0.2.29".into(), Duration::from_secs(hour)))
+        );
+        // A clock that was set back does not make it long ago.
+        assert_eq!(
+            Attempt::refused(&file, &version("0.2.28"), 99 * hour),
+            Some(("0.2.29".into(), Duration::ZERO))
+        );
+        // Due again.
+        assert_eq!(
+            Attempt::refused(&file, &version("0.2.28"), 106 * hour),
+            None
+        );
+        assert!(file.exists());
+        // Installed: forgotten, so going back to an older version later is not taken for a refusal.
+        assert_eq!(
+            Attempt::refused(&file, &version("0.2.29"), 101 * hour),
+            None
+        );
+        assert!(!file.exists());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -1446,6 +1446,30 @@ jobs:
             $refused = $true
           }
           if (-not $refused) { throw 'The install phase accepted the wrong publisher.' }
+      # Last, because it changes the version in this checkout: for device-upgrade-windows-next.
+      - name: Bundle the next patch version, unsigned, for the rehearsal of the release after this one
+        run: |
+          $package = Get-Content -LiteralPath package.json -Raw -Encoding utf8
+          $version = ($package | ConvertFrom-Json).version
+          $number = [version]$version
+          $next = "$($number.Major).$($number.Minor).$($number.Build + 1)"
+          $changed = $package.Replace("`"version`": `"$version`"", "`"version`": `"$next`"")
+          if (($changed | ConvertFrom-Json).version -cne $next) { throw "package.json still says $version." }
+          Set-Content -LiteralPath package.json -Value $changed -NoNewline -Encoding utf8NoBOM
+          bun desktop-device/scripts/build-sidecar.ts
+          if ($LASTEXITCODE -ne 0) { throw "build-sidecar exited $LASTEXITCODE" }
+          Set-Location desktop-device
+          Remove-Item src-tauri/target/release/bundle/nsis -Recurse -Force
+          ../tools/tauri-cli/node_modules/.bin/tauri build --ci --bundles nsis --config src-tauri/tauri.bundle.conf.json --config src-tauri/tauri.windows-runner.conf.json
+          if ($LASTEXITCODE -ne 0) { throw "tauri build exited $LASTEXITCODE" }
+          $built = (Get-Item src-tauri/target/release/bundle/nsis/*-setup.exe).VersionInfo.ProductVersion.Trim()
+          if ($built -cne $next) { throw "The installer says $built, expected $next." }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: xiongbao-device-next-nsis
+          path: xiongbao/desktop-device/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -1781,6 +1805,50 @@ jobs:
         if: always()
         with:
           name: device-upgrade-windows
+          path: ${{ github.workspace }}/device-upgrade/
+          if-no-files-found: warn
+
+  # The same from this tree's version to the next one. The job above goes back to a published version, whose
+  # installer may be from before installer/hooks.nsh; here both have it and name the runner the same, as every
+  # release after this one will find it.
+  device-upgrade-windows-next:
+    name: device upgrade and way back, next version (windows-latest)
+    needs: device-bundle-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: xiongbao
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: xiongbao-device-unsigned-nsis
+          path: ${{ runner.temp }}/older
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: xiongbao-device-next-nsis
+          path: ${{ runner.temp }}/newer
+      - id: upgrade
+        name: Upgrade, way back, upgrade again
+        run: |
+          # As device-older-installer.ps1 does: no version here updates itself in the middle of it.
+          Add-Content -LiteralPath "$env:SystemRoot/System32/drivers/etc/hosts" -Value "`n127.0.0.1 api.github.com"
+          $older = (Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/older" -Filter '*-setup.exe').FullName
+          $newer = (Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/newer" -Filter '*-setup.exe').FullName
+          ./scripts/ci/device-upgrade-windows.ps1 -Older $older -Newer $newer -Evidence "$env:GITHUB_WORKSPACE/device-upgrade/device-upgrade-next.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: device-upgrade-windows-next
           path: ${{ github.workspace }}/device-upgrade/
           if-no-files-found: warn
 

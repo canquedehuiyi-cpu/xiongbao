@@ -55,6 +55,8 @@ struct Paths {
     probe: PathBuf,
     /// Left by `restart_app` so the restarted app shows its window even if it was started at login.
     show_once: PathBuf,
+    /// The version last handed to an installer (`update::Attempt`).
+    update_attempt: PathBuf,
 }
 
 struct Device {
@@ -1033,7 +1035,7 @@ struct Updates {
     status: Mutex<update::Status>,
     /// Downloaded and verified, waiting to be installed.
     ready: Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>,
-    /// When installing it last failed.
+    /// When installing it last failed, in this process or in the one the installer ended.
     install_failed: Mutex<Option<Instant>>,
     /// A check or download is under way.
     busy: AtomicBool,
@@ -1224,6 +1226,7 @@ fn install_update(app: &AppHandle) {
     }
     stop(app);
     device.stopped.store(true, Ordering::SeqCst);
+    update::Attempt::save(&device.paths.update_attempt, &version, update::unix_now());
     match found.install(&bytes) {
         // macOS and Linux: the new version is in place; start it.
         Ok(()) => app.restart(),
@@ -1410,6 +1413,7 @@ fn main() {
                     log,
                     probe: data.join("agent-desktop-probe"),
                     show_once: data.join("show-window-once"),
+                    update_attempt: data.join("update-attempt.json"),
                 },
                 browser,
                 supervisor: Mutex::new(None),
@@ -1426,15 +1430,27 @@ fn main() {
                 stop_desktop_item: Mutex::new(None),
             });
             let updates_on = update_settings.is_some();
+            let refused = update::Attempt::refused(
+                &app.state::<Device>().paths.update_attempt,
+                &app.package_info().version,
+                update::unix_now(),
+            );
             app.manage(Updates {
-                status: Mutex::new(if updates_on {
-                    update::Status::Idle
-                } else {
-                    update::Status::Off
+                status: Mutex::new(match &refused {
+                    _ if !updates_on => update::Status::Off,
+                    Some((version, _)) => update::Status::Failed {
+                        message: format!(
+                            "新版本 {version} 没有装上，设备端的文件当时被别的程序占用；现在用的还是原来的版本，稍后会再试"
+                        ),
+                    },
+                    None => update::Status::Idle,
                 }),
                 settings: update_settings,
                 ready: Mutex::new(None),
-                install_failed: Mutex::new(None),
+                install_failed: Mutex::new(refused.map(|(_, ago)| {
+                    let now = Instant::now();
+                    now.checked_sub(ago).unwrap_or(now)
+                })),
                 busy: AtomicBool::new(false),
                 item: Mutex::new(None),
             });

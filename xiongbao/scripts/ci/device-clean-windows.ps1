@@ -227,6 +227,22 @@ function Write-AppDiagnostics($App, $Runner, [datetime]$Since) {
     Write-Host '::endgroup::'
 }
 
+# The file a process runs, which is asked of Windows until it says. In a process's first moments Win32_Process
+# already has the command line, which the parent wrote, and no ExecutablePath, which it reads from what the
+# process itself has loaded so far. Only the same process (same pid, same start) is asked again, and when it is
+# gone or never says, the answer is empty, which is no path anyone expects.
+function Get-RunningFile($Process, [int]$Seconds = 15) {
+    $asked = [System.Diagnostics.Stopwatch]::StartNew()
+    $now = $Process
+    while ($now -and -not $now.ExecutablePath -and $asked.Elapsed.TotalSeconds -lt $Seconds) {
+        Start-Sleep -Milliseconds 100
+        $now = Get-CimInstance Win32_Process -Filter "ProcessId = $($Process.ProcessId)" |
+            Where-Object { $_.CreationDate -eq $Process.CreationDate }
+    }
+    if ($now -ne $Process) { Write-Host "pid $($Process.ProcessId) had no ExecutablePath at first; $($asked.ElapsedMilliseconds) ms later it was '$($now.ExecutablePath)'" }
+    $now.ExecutablePath
+}
+
 # No server on this machine, so the app is given a pairing that cannot connect: the runner it
 # starts keeps retrying, which is enough to see whose child it is and that it dies with the app.
 function Invoke-App {
@@ -263,7 +279,16 @@ function Invoke-App {
     # Held from here, so that if it exits its exit code can still be read for the diagnostics.
     $runner = Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue
     if ($runner) { $null = $runner.Handle }
-    if ($child.ExecutablePath -ne $sidecar) { throw "The app started $($child.ExecutablePath), not the installed $sidecar." }
+    $file = Get-RunningFile $child
+    if ($file -ne $sidecar) {
+        Write-AppDiagnostics $app $runner $since
+        throw "The app started '$file', not the installed $sidecar."
+    }
+    # And that file is still the one the install phase wrote down.
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (-not (Select-String -LiteralPath $Evidence -SimpleMatch "已安装 xiongbao-device-runner.exe，SHA256 $hash，" -Quiet)) {
+        throw "$file is no longer the file that was installed: its SHA-256 is $hash."
+    }
     if ($child.CommandLine -match '--pair') { throw 'The app passed --pair without a pairing code.' }
     Start-Sleep -Seconds 5
     if (-not $runner -or $runner.HasExited -or -not (Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue)) {
@@ -283,7 +308,7 @@ function Invoke-App {
     if ($left) { throw "xiongbao-device-runner is still running after the app ended: $($left.Id -join ', ')" }
     Remove-Item -LiteralPath $data -Recurse -Force
     Add-Evidence @(
-        "PASS 启动已安装的 xiongbao-device.exe：它拉起安装目录里的 xiongbao-device-runner.exe（PID $($child.ProcessId)，命令行不带 --pair）"
+        "PASS 启动已安装的 xiongbao-device.exe：它拉起安装目录里的 xiongbao-device-runner.exe（PID $($child.ProcessId)，SHA256 与安装时一致，命令行不带 --pair）"
         'PASS 结束应用进程（Stop-Process -Force，比托盘「退出」更粗暴）后 15 秒内没有任何 xiongbao-device-runner 进程（Get-Process）'
     )
 }
