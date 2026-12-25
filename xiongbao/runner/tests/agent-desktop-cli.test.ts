@@ -15,7 +15,7 @@ import {
 import { DesktopHelperError } from "../src/desktop/host";
 
 // Every command starts the fake binary as a process of its own. That is slow on Windows, where many
-// of these tests need more than Bun's default of 5 seconds. A test with its own limit keeps it.
+// of these tests need more than Bun's default of 5 seconds.
 setDefaultTimeout(60_000);
 
 const FAKE = join(import.meta.dir, "fixtures", "fake-agent-desktop.ts");
