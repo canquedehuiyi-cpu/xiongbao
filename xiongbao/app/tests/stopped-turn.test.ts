@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { stoppedReason } from "../src/lib/copilot/stopped-turn";
 
 /**
@@ -15,6 +16,14 @@ describe("the reason a turn ended", () => {
         "Risk Analyst stopped responding. Nothing arrived from it for 2 minutes, so this turn was ended. Ask again, or check that the Bot is running.",
       ),
     ).toContain("Risk Analyst stopped responding");
+  });
+
+  test("a turn that broke off never says to just try again, whichever version wrote it", () => {
+    for (const said of [
+      RUN_ENDED_EARLY,
+      "The Bot stopped before it finished answering. Try again.",
+    ])
+      expect(stoppedReason(new Error(said))).toBe(RUN_ENDED_EARLY);
   });
 
   test("reads an Error the same way, because a failed run carries one", () => {

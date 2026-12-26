@@ -16,6 +16,10 @@ import { createAcpClient } from "../../runner/src/acp/client";
 import { type AcpHost, createAcpHost } from "../../runner/src/acp/host";
 import type { FakeAcpScript } from "../../runner/tests/fixtures/fake-acp-agent";
 import {
+  createDroppedTurnNotices,
+  takeBackAcpTurns,
+} from "../src/agents/acp/account-cut";
+import {
   type AcpTurnStarter,
   acpPermissionRequestOf,
   createAcpSessionHints,
@@ -33,7 +37,7 @@ import {
 } from "../src/agents/acp/permissions";
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { createExternalAgentRoutes } from "../src/agents/acp/routes";
-import { createAcpTurnStore } from "../src/agents/acp/turns";
+import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
 import {
   type AgentPresence,
   type PresenceDeviceReachable,
@@ -78,6 +82,7 @@ import { createQuotaService } from "../src/quota/limits";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { provisionTenant } from "../src/tenant/provisioning";
+import { withWorkSignIn } from "../src/tenant/sign-in-frame";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -684,9 +689,20 @@ async function deployment(
   const stop = (threadId: string) =>
     runAsTenant(hirer.id, () => runner.stop({ threadId }));
 
+  const closeCard = (tenantId: string, runRef: string) =>
+    projector.finished({
+      tenantId,
+      runRef,
+      failed: true,
+      onlyUnsettled: true,
+    });
+
   return {
     target,
     call,
+    closeCard,
+    turns,
+    startTurn: async (row: AcpTurnRow) => startAcpTurn?.(row),
     connect,
     beat,
     disconnect,
@@ -1055,6 +1071,86 @@ describe("an external employee, end to end", () => {
     );
   }, 60_000);
 
+  test("the server restarts mid-turn and the 熊宝 account is cut before the computer is back: not gone on with, cancelled there", async () => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const before = await deployment(hirer, device, {
+      script: {
+        ...SCRIPT,
+        turns: [
+          {
+            steps: [
+              { update: chunk("我先看看代码。") },
+              { sleepMs: 1_500 },
+              { update: chunk("不该出现。") },
+            ],
+          },
+        ],
+      },
+    });
+    const agentId = await hire(before, device);
+    await before.connect();
+    await before.beat();
+    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const first = await withWorkSignIn(hirer.id, "xiongbao", () =>
+      before.sayDirect(agentId, threadId, "修一下登录页"),
+    );
+    await until(
+      () => texts(first.events).includes("我先看看代码。"),
+      "the first words",
+    );
+    before.disconnect();
+    first.subscription.unsubscribe();
+    before.bridge.dispose();
+    await runAsTenant(hirer.id, () =>
+      database.transaction((tx) =>
+        takeBackAcpTurns(tx, hirer.id, { keepOwn: true }),
+      ),
+    );
+
+    const after = await deployment(hirer, device, {
+      computer: before.computer,
+    });
+    await after.connect();
+    await after.beat();
+    await until(
+      async () => (await after.turnRows(agentId))[0]?.status === "interrupted",
+      "the turn to be ended here",
+    );
+    expect(after.down.some((frame) => frame.type === "acp.cancel")).toBe(true);
+    expect(after.announced).toEqual([]);
+  }, 60_000);
+
+  test("taken off the queue at the moment the 熊宝 account is cut: not started, and not queued again", async () => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const d = await deployment(hirer, device, { script: SCRIPT });
+    const agentId = await hire(d, device);
+    await runAsTenant(hirer.id, () =>
+      database
+        .update(registeredDevices)
+        .set({ lastSeenAt: new Date(Date.now() - OFFLINE_AFTER_MS - 1_000) })
+        .where(eq(registeredDevices.id, device.id)),
+    );
+    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const said = await withWorkSignIn(hirer.id, "xiongbao", () =>
+      d.say(agentId, threadId, "熊宝登录派的活"),
+    );
+    await until(() => said.state.done, "the queued answer");
+    const [queued] = await d.turnRows(agentId);
+    const claimed = queued && (await d.turns.claim(hirer.id, queued.turnId));
+    if (!claimed) throw new Error("nothing queued");
+    await runAsTenant(hirer.id, () =>
+      database.transaction((tx) =>
+        takeBackAcpTurns(tx, hirer.id, { keepOwn: true }),
+      ),
+    );
+    await expect(d.startTurn(claimed)).rejects.toThrow("熊宝账号停用或注销了");
+    await d.turns.unclaim(hirer.id, claimed.turnId);
+    expect((await d.turnRows(agentId))[0]?.status).toBe("cancelled");
+    expect(d.down.filter((frame) => frame.type === "acp.prompt")).toEqual([]);
+  }, 60_000);
+
   test("a permission asked while the server restarts reaches its hirer, is answered, and the turn completes", async () => {
     const hirer = await person();
     const device = await computer(hirer);
@@ -1314,6 +1410,61 @@ describe("an external employee, end to end", () => {
         (await d.card(running.runId))[0]?.status !== "running" &&
         (await d.card(running.runId))[0]?.status !== undefined,
       "the card to close",
+    );
+  }, 60_000);
+
+  test("queued while its computer was away, then the 熊宝 account was cut: that one never starts, the one asked by the original sign-in does", async () => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const d = await deployment(hirer, device, {
+      script: {
+        ...SCRIPT,
+        turns: [{ steps: [{ update: chunk("做完了。") }] }],
+      },
+    });
+    const agentId = await hire(d, device);
+    await runAsTenant(hirer.id, () =>
+      database
+        .update(registeredDevices)
+        .set({ lastSeenAt: new Date(Date.now() - OFFLINE_AFTER_MS - 1_000) })
+        .where(eq(registeredDevices.id, device.id)),
+    );
+    const ask = async (via: "own" | "xiongbao", text: string) => {
+      const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+      const said = await withWorkSignIn(hirer.id, via, () =>
+        d.say(agentId, threadId, text),
+      );
+      await until(() => said.state.done, "the queued answer");
+      return { ...said, threadId };
+    };
+    const bear = await ask("xiongbao", "熊宝登录派的活");
+    const mail = await ask("own", "邮箱登录派的活");
+    await runAsTenant(hirer.id, () =>
+      database.transaction((tx) =>
+        takeBackAcpTurns(tx, hirer.id, { keepOwn: true }),
+      ),
+    );
+    const told: string[] = [];
+    await createDroppedTurnNotices({
+      database,
+      closeCard: d.closeCard,
+      tell: async ({ threadId }) => told.push(threadId) > 0,
+    })(hirer.id);
+    expect(told).toEqual([bear.threadId]);
+    expect((await d.card(bear.runId))[0]?.status).toBe("failed");
+
+    await d.connect();
+    await d.beat();
+    await until(
+      async () => (await d.card(mail.runId))[0]?.status === "awaiting_review",
+      "the other turn's card to close",
+    );
+    await d.beat();
+    const prompts = d.down.filter((frame) => frame.type === "acp.prompt");
+    expect(prompts).toHaveLength(1);
+    expect(JSON.stringify(prompts)).toContain("邮箱登录派的活");
+    expect((await d.turnRows(agentId)).map((row) => row.status).sort()).toEqual(
+      ["cancelled", "done"],
     );
   }, 60_000);
 });

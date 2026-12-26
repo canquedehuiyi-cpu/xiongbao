@@ -252,12 +252,12 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // M5: one `asPlatform` is `adminRead`, the reads behind admin drafting
   // routes (audit questions, what-if, grant decisions), taken only while the capability is held.
   // 又一个 `asPlatform`：`configureSignIn` 按请求头问是哪次登录，和旁边的 `getSession` 一样。
-  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 11 },
+  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 10 },
   "src/memory/ingestion.ts": { 'runAsTenant("platform"': 2 },
   // 手机派来的任务：领活的循环在 `platform` 帧领队列，每件都在自己那行的 tenant 里跑（`runAsClaimedTenant`）；
-  // 巡查跨所有人找没动静的和过期的，只读编号和主人，改动都在各自主人的帧里。
+  // 巡查跨所有人找没动静的、过期的、删了以后又留下对话的，只读编号和主人，改动都在各自主人的帧里。
   "src/phone-tasks/runner.ts": { "asPlatform(": 1 },
-  "src/phone-tasks/store.ts": { "asPlatform(": 2 },
+  "src/phone-tasks/store.ts": { "asPlatform(": 3 },
   "src/pipeline/reap.ts": { 'runAsTenant("platform"': 1 },
   // Which run holds an approval (I3), and WF7's restart sweep for parents waiting on an ended child;
   // each run found is then settled in the tenant on its own row.
@@ -360,11 +360,18 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/work/queue.ts": { 'runAsTenant("platform"': 6 },
   // 熊宝账号：来的人还没有会话，凭一次性票据或部署的服务密钥，所以按账号 id 找对应用户、建用户、开会话和
   // 巡查该核对谁都在 `platform` 帧；换套餐、留痕和更新对应关系在这个人自己的帧里。
-  "src/xiongbao-account/service.ts": { "asPlatform(": 5 },
+  // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
+  // `set_config` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
+  "src/xiongbao-account/link.ts": {
+    "asPlatform(": 7,
+    "set_config('app.tenant_id', ${tenant}": 1,
+  },
+  "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
+  "src/xiongbao-account/service.ts": { "asPlatform(": 8 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
-  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。
+  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 5 },
+  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 6 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
   "src/xiongbao-account/only.ts": { "asPlatform(": 6 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },

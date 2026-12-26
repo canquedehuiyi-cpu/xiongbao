@@ -23,6 +23,7 @@ import { createLocalLearningEngine } from "../src/local-learning/engine";
 import { MAX_RUNS_PER_PASS } from "../src/local-learning/evidence";
 import type { ProposalCall } from "../src/local-learning/propose";
 import { createLocalLearningRoutes } from "../src/local-learning/routes";
+import { phoneTaskThread } from "../src/phone-tasks/turn-scope";
 import { QuotaExceeded } from "../src/quota/limits";
 import { liftBan as liftForReal } from "../src/tenant/bans";
 import { runAsTenant } from "../src/tenant/context";
@@ -75,8 +76,12 @@ async function conversation(input: {
   name: string;
   person: string;
   failed?: boolean;
+  /** 手机派来的任务。 */
+  phone?: boolean;
 }): Promise<{ threadId: string; runId: string }> {
-  const threadId = `ll-thread-${randomUUID()}`;
+  const threadId = input.phone
+    ? phoneTaskThread(randomUUID(), 1)
+    : `ll-thread-${randomUUID()}`;
   const runId = `ll-run-${randomUUID()}`;
   at += 60_000;
   await runAsTenant(input.tenant, async () => {
@@ -164,6 +169,13 @@ beforeAll(async () => {
     person: "这一段运行失败了，不该被读到",
     failed: true,
   });
+  await conversation({
+    tenant: A,
+    agentId: AGENT_A,
+    name: "手机任务",
+    person: "手机上派来的，说好不从里面学",
+    phone: true,
+  });
   second = await conversation({
     tenant: A,
     agentId: AGENT_A,
@@ -231,6 +243,7 @@ describe("learning once, in the person's own frame", () => {
     expect(prompt).toContain("(Bot used tools: read_sheet)");
     // 失败的运行、工具的参数和返回、邮箱和电话都不进模型。
     expect(prompt).not.toContain("这一段运行失败了");
+    expect(prompt).not.toContain("手机上派来的");
     expect(prompt).not.toContain("工具原文不该出现");
     expect(prompt).not.toContain("secret");
     expect(prompt).not.toContain("boss@example.com");
@@ -391,6 +404,20 @@ test("a full window with too little to learn from still moves on, so the next pa
 });
 
 describe("the sweep", () => {
+  test("a person with nothing but tasks sent from the phone is not claimed", async () => {
+    await conversation({
+      tenant: B,
+      agentId: AGENT_B,
+      name: "手机任务",
+      person: "手机上派来的",
+      phone: true,
+    });
+    await engine.sweep();
+    expect(
+      await runAsTenant(B, () => database.select().from(localLearningState)),
+    ).toEqual([]);
+  });
+
   test("claims a person with conversations and learns in that person's frame only", async () => {
     await conversation({
       tenant: B,

@@ -1,12 +1,17 @@
 import type { XiongBaoRole } from "../auth/roles";
+import { signInOf } from "../channels/events";
 import { parseRunnerAddress } from "../devices/channel";
 import type { ScreenWatch } from "../devices/screen";
 import { currentTenant, runAsTenant } from "../tenant/context";
 import { computerSocketPath } from "./stream-path";
 
+/** Who is watching, by which sign-in: their sockets are closed when it is taken away. */
+export type StreamViewer = { id: string; signIn: Headers };
+
 /** What the proxied live-screen or terminal socket carries once upgraded: where to connect inward. */
 export type ComputerStreamSocketData = {
   upstream: string;
+  viewer: StreamViewer;
 };
 
 export type ComputerStreamUpgradeDeps = {
@@ -47,7 +52,10 @@ export type ComputerStreamUpgradeDeps = {
  * them, so this is only who is watching which Bot on which device, fixed here and never re-read from
  * anything the socket later says.
  */
-export type DeviceScreenSocketData = { screen: ScreenWatch };
+export type DeviceScreenSocketData = {
+  screen: ScreenWatch;
+  viewer: StreamViewer;
+};
 
 /** The one call this needs of Bun's server. */
 export type ComputerStreamServer = {
@@ -90,6 +98,10 @@ export async function handleComputerStreamUpgrade(
   if (!actor) {
     return new Response("Sign in first.", { status: 401 });
   }
+  const viewer: StreamViewer = {
+    id: actor.id,
+    signIn: signInOf(request.headers),
+  };
   return runAsTenant(actor.id, async () => {
     // And which Bot, which the guard above does not answer. This socket carries that Bot's screen,
     // so signing in is not enough: without this, anybody signed in watches anybody's Bot work. And
@@ -147,6 +159,7 @@ export async function handleComputerStreamUpgrade(
             target: device,
             botId: streamBotId,
           },
+          viewer,
         };
         return server.upgrade(request, { data })
           ? undefined
@@ -168,7 +181,7 @@ export async function handleComputerStreamUpgrade(
         { status: 502 },
       );
     }
-    if (server.upgrade(request, { data: { upstream } })) {
+    if (server.upgrade(request, { data: { upstream, viewer } })) {
       return undefined;
     }
     return new Response("Expected a WebSocket upgrade.", { status: 400 });

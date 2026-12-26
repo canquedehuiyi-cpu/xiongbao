@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PLATFORM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
-import { withoutSignIn } from "./sign-in-frame";
+import { type SignedInWith, withQueuedSignIn } from "./sign-in-frame";
 import { workingFrom } from "./working-since";
 
 /**
@@ -122,9 +122,16 @@ export function assertPersonTenant(
  * stamped tenant, and knows since when the item has been waiting (`workingFrom`).
  */
 export async function runAsClaimedTenant<T>(
-  item: { tenantId?: unknown; createdAt?: unknown },
+  item: {
+    tenantId?: unknown;
+    createdAt?: unknown;
+    kind?: unknown;
+    key?: unknown;
+  },
   owner: unknown,
   work: (tenant: string) => Promise<T>,
+  /** 它接着做的是哪种登录安排的活（`withQueuedSignIn`）。 */
+  via?: (tenant: string) => Promise<SignedInWith | undefined>,
 ): Promise<{ ran: true; value: T } | { ran: false; reason: string }> {
   let tenant: string;
   try {
@@ -139,8 +146,8 @@ export async function runAsClaimedTenant<T>(
   return {
     ran: true,
     value: await runAsTenant(tenant, () =>
-      withoutSignIn(() =>
-        workingFrom(tenant, item.createdAt, () => work(tenant)),
+      workingFrom(tenant, item.createdAt, async () =>
+        withQueuedSignIn(item, tenant, () => work(tenant), await via?.(tenant)),
       ),
     ),
   };

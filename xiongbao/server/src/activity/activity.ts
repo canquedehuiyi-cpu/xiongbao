@@ -22,6 +22,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { HANDOFF_KIND } from "../agents/handoff";
+import { BOT_PAUSED_REASON } from "../agents/lifecycle";
 import { readWakeUpPayload, wakeUpsOwnedBy } from "../agents/wake-up";
 import {
   DECISION_KIND,
@@ -52,6 +53,7 @@ import { describeCron } from "../routines/schedule";
 import { listedTask } from "../tasks/store";
 import { VOIDED_REASON } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
 export type ActivityKind =
   | "routine"
@@ -110,6 +112,8 @@ const STOPPED_BY_PERSON = "Stopped by the person";
 const NOT_DELIVERED = new Set<string | null>([
   STOPPED_BY_PERSON,
   VOIDED_REASON,
+  BOT_PAUSED_REASON,
+  QUEUED_CUT_REASON,
 ]);
 
 /**

@@ -133,7 +133,7 @@ export function taskEventSentence(
       // Closed by the server rather than failed: handed to another coworker, or replaced by a later round.
       if (detail.reason === "reassigned") return "换人接手，原来那一轮停下了";
       if (detail.reason === "superseded") return "这一轮被后来的一轮接替了";
-      // Held because its person's account was disabled: the line is its own sentence, and no error.
+      // Not a round's own failure: its person's account was disabled or disconnected, and this says it all.
       if (detail.reason === "account_cut") return text("error");
       {
         // Stopped rather than broken (ended early, out of steps, out of time): say so, and why.

@@ -49,6 +49,8 @@ export function createContentAccess(deps: {
   artifact: ArtifactAccessDeps;
   /** The person's role, or null when they are gone. Roles are read fresh, never taken from a grant. */
   roleOf(personId: string): Promise<AgentActor["role"] | null>;
+  /** 这个人在那以后被断开过登录、那时的登录一个都不在了：那时打开的网页不再给看。 */
+  signedOutSince?(personId: string, openedAt: Date): Promise<boolean>;
 }): ContentAccess {
   const authorize: ContentAccess["authorize"] = async (actor, input) => {
     if (input.scope) {
@@ -85,6 +87,8 @@ export function createContentAccess(deps: {
   async function stillAllowedAsPerson(grant: ContentGrant): Promise<boolean> {
     const role = await deps.roleOf(grant.person);
     if (role === null) return false;
+    if (await deps.signedOutSince?.(grant.person, new Date(bornOf(grant))))
+      return false;
     const scope: ArtifactScope | null =
       grant.channel !== undefined ||
       grant.run !== undefined ||

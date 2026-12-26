@@ -34,6 +34,7 @@ import {
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
 import type { Database } from "../db/client";
+import { loggable } from "../db/query-failure";
 import {
   tasks,
   threadRunEvents,
@@ -57,14 +58,27 @@ import { turnFailedByStream } from "../tasks/delivery-stream";
 import { withReceiptAsked } from "../tasks/delivery-tools";
 import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
 import { beginTurn, endTurn } from "../tasks/turn-cards";
+import { accessLost } from "../tenant/access";
 import {
   currentTenant,
   isPersonTenant,
   isTenantFramed,
   runAsTenant,
 } from "../tenant/context";
-import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
+import {
+  currentSignIn,
+  type SignedInWith,
+  signInGone,
+  stoppedInQueue,
+} from "../tenant/sign-in-frame";
+import { workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
+import {
+  accountCut,
+  noteRunEndsWithAccount,
+  ownAlsoEnds,
+  QUEUED_CUT_REASON,
+} from "../xiongbao-account/sign-in";
 import { isModelFree } from "./model-free";
 import {
   FLUSH_EVERY_EVENTS,
@@ -158,8 +172,8 @@ function asStoreOwner<T extends { threadId: string; ownerId?: string }>(
  */
 export class ThreadUnavailableError extends Error {
   override readonly name = "ThreadUnavailableError";
-  constructor() {
-    super("This conversation is not available.");
+  constructor(message = "This conversation is not available.") {
+    super(message);
   }
 }
 
@@ -184,6 +198,12 @@ export class ThreadBusyError extends Error {
  * sees it, and a turn on its way in cannot be overtaken by one that asked a moment before.
  */
 const enteringRuns = new Map<string, Set<string>>();
+
+/**
+ * The threads whose turn was given up while it was still on its way in ({@link PostgresAgentRunner.windDown}):
+ * a stop reaches only a turn the runtime has taken, so this one is refused when it gets there.
+ */
+const givenUp = new Set<string>();
 
 /**
  * The runs whose last write of events is still on its way, by run id: noted when the turn's stream ends
@@ -269,6 +289,20 @@ function storeOf(threadId: string) {
         | undefined;
     }
   ).peek?.(threadId);
+}
+
+/**
+ * One thread out of the runtime's store. The store's own removal, so its byte accounting stays right.
+ * Private in its typings; a runtime without it clears nothing rather than everything.
+ */
+function dropFromStore(threadId: string): void {
+  const store = ɵGLOBAL_STORE as unknown as {
+    peek(threadId: string): object | undefined;
+    removeThread?: (threadId: string, entry: object) => void;
+  };
+  if (typeof store.removeThread !== "function") return;
+  const entry = store.peek(threadId);
+  if (entry) store.removeThread(threadId, entry);
 }
 
 /** Whether the turn `runId` is running on the thread here, or on its way in. */
@@ -818,7 +852,25 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const forCard = targetedCard();
     // Read in the same breath and for the same reason: unset for every turn a person sends.
     const lane = runnerLane.getStore();
-    const signIn = currentSignIn(tenant).catch(() => "unknown" as const);
+    /*
+     * A person whose 熊宝 sign-in alone is cut keeps what they do through their own sign-in. Any other turn
+     * accepted while it was good (false here) ends with it, whether it has started or not. One that arrives
+     * after the cut from elsewhere (a chat app) is not the cut's to stop. Undefined is no such link.
+     *
+     * Asked before the sign-in is read: the cut takes the sessions and marks the queued work in one
+     * commit, so a turn that finds it cut here also finds what the cut made of its sign-in.
+     */
+    const cutOnArrival = accountCut(this.database, tenant).catch(() => false);
+    const signIn = cutOnArrival
+      .then(() => currentSignIn(tenant))
+      .catch(() => "unknown" as const);
+    const signInLost = cutOnArrival
+      .then((cut) => cut === true && signInGone(tenant))
+      .catch(() => true);
+    // Queued before a cut: it never starts another turn, whatever became of the link since.
+    const stopped = cutOnArrival
+      .then(() => stoppedInQueue(tenant))
+      .catch(() => false);
     // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
@@ -880,8 +932,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         if (entered) return;
         entered = true;
         runs.delete(runId);
-        if (runs.size === 0 && enteringRuns.get(threadId) === runs)
+        if (runs.size === 0 && enteringRuns.get(threadId) === runs) {
           enteringRuns.delete(threadId);
+          givenUp.delete(threadId);
+        }
       };
       let inner: Subscription | undefined;
       let closed = false;
@@ -946,9 +1000,32 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         if (idleOnly && (await this.isRemotelyRunning(threadId, runId))) {
           throw new ThreadBusyError();
         }
-        return { followed, receiptAsked };
+        // Refused before anything is written for it. From here on `stopIfRevoked` (in `stream`) watches.
+        if (await accessLost(this.database, tenant))
+          throw new ThreadUnavailableError();
+        const via = await signIn;
+        const endsWithAccount =
+          (await cutOnArrival) === false &&
+          (via !== "own" || (await ownAlsoEnds(tenant)));
+        if (
+          (await stopped) ||
+          ((endsWithAccount ||
+            via === "xiongbao" ||
+            (personChat && (await signInLost))) &&
+            (await accountCut(this.database, tenant)))
+        )
+          throw new ThreadUnavailableError(QUEUED_CUT_REASON);
+        if (endsWithAccount) noteRunEndsWithAccount(runId, tenant);
+        const linked = (await cutOnArrival) !== undefined;
+        if (givenUp.has(threadId)) throw new ThreadUnavailableError();
+        /** Whether a cut that came since ends this turn too. */
+        const cutSince = async () =>
+          (endsWithAccount && (await accountCut(this.database, tenant))) ||
+          // Queued as the cut came, taken here before it was marked, and marked since.
+          (linked && (await stoppedInQueue(tenant)));
+        return { followed, receiptAsked, cutSince };
       })().then(
-        ({ followed, receiptAsked }) => {
+        ({ followed, receiptAsked, cutSince }) => {
           if (closed) {
             enter();
             return;
@@ -969,6 +1046,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               idleOnly,
               personChat,
               settledStays,
+              cutSince,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
@@ -1056,6 +1134,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     personChat = false,
     /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
     settledStays = false,
+    /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
+    cutSince: () => Promise<boolean | undefined> = async () => false,
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1301,7 +1381,28 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       } finally {
         entered();
       }
-      heartbeat = setInterval(() => writer.flushSoon(), FLUSH_EVERY_MS);
+      /*
+       * {@link stopTenant} cannot stop a turn that is still on its way in, nor see one on another replica
+       * that has stored nothing yet. So the turn asks for itself: now that it can be stopped, for an access
+       * that went while its card was being written, and with every heartbeat for whatever was missed.
+       */
+      const since = workingSince(tenant) ?? startedAt;
+      const stopIfRevoked = async () => {
+        try {
+          if (
+            (await accessLost(this.database, tenant, since)) ||
+            (await cutSince())
+          )
+            await super.stop({ threadId, runId, ...storeScope(threadId) });
+        } catch (error) {
+          console.error("access check of a running turn failed", error);
+        }
+      };
+      void stopIfRevoked();
+      heartbeat = setInterval(() => {
+        writer.flushSoon();
+        void stopIfRevoked();
+      }, FLUSH_EVERY_MS);
       heartbeat.unref?.();
       let persisted = false;
       const persistOnce = () => {
@@ -1454,7 +1555,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     try {
       snapshot = this.peekMessages(threadId);
     } catch (error) {
-      console.error("thread persistence failed", threadId, error);
+      console.error("thread persistence failed", threadId, loggable(error));
     }
     const out =
       writer ??
@@ -1503,7 +1604,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       this.loadStored(tenant),
     ).catch((error: unknown) => {
       if (tenantLoads.get(tenant) === load) tenantLoads.delete(tenant);
-      console.error("thread hydration failed", error);
+      console.error("thread hydration failed", loggable(error));
     });
     tenantLoads.set(tenant, load);
     return load;
@@ -1797,6 +1898,50 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   }
 
   /**
+   * For a caller that is done with its own thread, whatever became of the turn on it: ends a turn still
+   * going there, and resolves once none is and what the last one said is written. True then, false when
+   * `waitMs` passed first; a turn still on its way in is refused on arrival even after that.
+   *
+   * A stop answers at once and the stopped turn still writes the thread as it ends, and a stop asked while
+   * the turn was on its way in stopped nothing. Whoever deletes the thread waits for this first. Turns on
+   * another replica are not reached.
+   */
+  async windDown(threadId: string, waitMs = 30_000): Promise<boolean> {
+    const end = Date.now() + waitMs;
+    const theirs = () => {
+      const owner = threadOwners.get(threadId);
+      return owner !== undefined && owner !== currentTenant();
+    };
+    while (!theirs() && (entering(threadId) || storeRunning(threadId))) {
+      if (entering(threadId)) givenUp.add(threadId);
+      else await super.stop({ threadId, ...storeScope(threadId) });
+      if (Date.now() >= end) return false;
+      await Bun.sleep(100);
+    }
+    await whenThreadPersisted(threadId);
+    return true;
+  }
+
+  /**
+   * Takes the caller's own thread out of this process's memory, for whoever has deleted its row: the
+   * runtime answers reads and replays from here. Left alone while a turn is on it. As in
+   * {@link clearThreads} the ownership entry stays, so nobody else can take the id.
+   *
+   * Again once the caller's first load is through: it may have read the row before it was deleted.
+   */
+  forget(threadId: string): void {
+    if (!isTenantFramed()) return;
+    const tenant = currentTenant();
+    const drop = () => {
+      if (threadOwners.get(threadId) !== tenant) return;
+      if (entering(threadId) || storeRunning(threadId)) return;
+      dropFromStore(threadId);
+    };
+    drop();
+    void tenantLoads.get(tenant)?.then(drop);
+  }
+
+  /**
    * Stopping a turn is a write on the thread, so it takes the write scope: a thread the index gives
    * another tenant (`system` included), or asked outside any frame, answers "no active run", as an
    * unknown one does. A thread the index does not know yet is left to the parent, which is what a
@@ -1853,6 +1998,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * 停下一个租户正在跑的每一轮：聊天、看板和定时任务都经过这里。熊宝账号停用时用，对话留着，只是不再往下跑。
    *
    * 本副本的看内存（还没写下存活行的也算），别的副本的看 `thread_run_liveness`，再各走一遍 {@link stop}。
+   * 已经收下、还没跑起来的，和别的副本上还没写下存活行的，这里停不到；每一轮开跑时和跑着时会自己问（`stream`
+   * 里的 `stopIfRevoked`），所以要先停人、再来停这些。
    * 答停下了几轮。
    *
    * `keepOwn`：只断开熊宝账号这条登录的路时用，凭原来的登录跑着的（{@link threadSignIns}）留下；
@@ -1907,17 +2054,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   override clearThreads(): void {
     if (!isTenantFramed()) return;
     const tenant = currentTenant();
-    // The store's own removal, so its byte accounting stays right. Private in its typings; a
-    // runtime without it clears nothing rather than everything.
-    const store = ɵGLOBAL_STORE as unknown as {
-      peek(threadId: string): object | undefined;
-      removeThread?: (threadId: string, entry: object) => void;
-    };
-    if (typeof store.removeThread !== "function") return;
-    for (const [threadId, owner] of threadOwners) {
-      if (owner !== tenant) continue;
-      const entry = store.peek(threadId);
-      if (entry) store.removeThread(threadId, entry);
-    }
+    for (const [threadId, owner] of threadOwners)
+      if (owner === tenant) dropFromStore(threadId);
   }
 }

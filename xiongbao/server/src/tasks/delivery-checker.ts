@@ -686,7 +686,7 @@ async function checkCard(
       await waitingSinceOf(transaction, tenantId, card),
     );
     const due = dueOn(card, schedule, now, { inHours, today, startBriefing });
-    // Its person's account was disabled under it: they are still reminded, but no round starts by itself.
+    // Its person's account was disabled or disconnected under it: they are still reminded, but no round starts by itself.
     if (queued || (await heldSinceCut(transaction, tenantId, taskId)))
       due.nudge = false;
     if (!due.nudge && !due.overdue && !due.notify) return null;

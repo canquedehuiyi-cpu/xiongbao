@@ -69,6 +69,15 @@ export function reasonWithoutStatement(error: unknown): string {
 }
 
 /**
+ * What a caught failure may be handed to `console.error` as: itself, stack and all, unless it is a query
+ * failure. Those go in as the driver's complaint, because a server log is an audience too, and along
+ * the path that writes a conversation the bound values are the conversation.
+ */
+export function loggable(error: unknown): unknown {
+  return isQueryFailure(error) ? databaseComplaint(error) : error;
+}
+
+/**
  * The driver's own complaint about a query, without the query.
  *
  * CRITERION. What this returns never contains the statement or the values bound to it.

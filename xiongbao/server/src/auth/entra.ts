@@ -103,7 +103,7 @@ function resourceOf(scope: string): string {
 }
 
 /** A bearer token shaped like a JWT, or nothing. Other bearer tokens here are not Entra's to read. */
-function bearerJwt(headers: Headers): string | null {
+export function bearerJwt(headers: Headers): string | null {
   const match = headers
     .get("authorization")
     ?.match(/^Bearer\s+([\w-]+\.[\w-]+\.[\w-]+)$/i);

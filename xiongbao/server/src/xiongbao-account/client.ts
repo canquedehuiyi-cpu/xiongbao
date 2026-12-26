@@ -14,7 +14,7 @@ export type Entitlement = { plan: string; expiresAt: Date | null };
 /** 账号服务说了「不行」：票据无效、账号停用、没有这个人。 */
 export class AccountRefusedError extends Error {
   override name = "AccountRefusedError";
-  constructor(readonly reason: "ticket" | "disabled" | "missing") {
+  constructor(readonly reason: "ticket" | "disabled" | "missing" | "sso") {
     super(`account refused: ${reason}`);
   }
 }

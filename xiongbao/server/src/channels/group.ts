@@ -95,6 +95,7 @@ import {
   runAsClaimedTenant,
   runAsTenant,
 } from "../tenant/context";
+import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
 import { VOIDED_IN_GROUP } from "../tenant/voided";
 import {
   COMPACTION_DONE_EVENT,
@@ -102,6 +103,7 @@ import {
 } from "../threads/compaction";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
+import { markIfCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import type { ChannelActivityEvent } from "./events";
 import {
   GROUP_PERSON_SPEAKER,
@@ -219,7 +221,8 @@ export type GroupStore = {
     agentId: string,
   ): Promise<string>;
   /** A person's message, and its turn. Refuses an id a person may not choose (PERSON_MESSAGE_ID). */
-  submit(turn: GroupTurn): Promise<void>;
+  /** `fromPage`: said on a web page, so a sign-in that cannot be found was taken away by the cut. */
+  submit(turn: GroupTurn, options?: { fromPage?: boolean }): Promise<void>;
   /**
    * The Bot's reply row for this turn, or what became of it: `taken` when the id is held by a row
    * that is not this turn's, so nothing about this Bot's answer is known or can be written.
@@ -880,10 +883,20 @@ export function createGroupStore(
         throw new Error("The Bot's group conversation could not be created.");
       return row.threadId;
     },
-    async submit(turn) {
+    async submit(turn, { fromPage = false } = {}) {
       if (!PERSON_MESSAGE_ID.test(turn.messageId))
         throw new GroupRefusedError(PERSON_MESSAGE_ID_REFUSED);
-      await database.transaction((tx) => submitGroupTurn(tx, turn));
+      const via = await currentSignIn(turn.ownerUserId);
+      await database.transaction(async (tx) => {
+        await submitGroupTurn(tx, turn);
+        // Said as the person's 熊宝 account was cut. A chat app has no sign-in to ask, and what comes
+        // from one after the cut is not the cut's to stop.
+        if (via !== "unknown" || fromPage)
+          await markIfCut(tx, turn.ownerUserId, via, {
+            kind: GROUP_TURN_KIND,
+            key: turn.messageId,
+          });
+      });
     },
     async start(turn, agentId, threadId) {
       const id = `${turn.messageId}:${agentId}`;
@@ -2016,6 +2029,11 @@ export function createGroupConversations(deps: {
       );
       return;
     }
+    // Before a card is touched: a round written on a followed card would count as the work going on.
+    if (await stoppedInQueue(turn.ownerUserId)) {
+      await deps.store.finish(id, QUEUED_CUT_REASON, "failed");
+      return;
+    }
     const names = new Map(
       bots.map((candidate) => [candidate.id, candidate.name]),
     );
@@ -2406,9 +2424,10 @@ export function createGroupConversations(deps: {
           await closeCard(cardTurn, agentId, runId, false, round());
       } else {
         // An error with no message must still be a text: the share check lets an empty one through.
-        const message =
-          (error instanceof Error ? error.message : String(error)) ||
-          "这一轮没能完成。";
+        const message = (await stoppedInQueue(turn.ownerUserId))
+          ? QUEUED_CUT_REASON
+          : (error instanceof Error ? error.message : String(error)) ||
+            "这一轮没能完成。";
         const failedDetails = {
           ...withMarks(ownMarks()),
           ...withPlan(ownPlan()),
@@ -2534,6 +2553,8 @@ export function createGroupConversations(deps: {
      * did not wait for (`createAcpGroupTurn`), posted from its own group thread whoever asked in it.
      */
     via?: "device_acp";
+    /** This server's own fixed words, under this id: nothing of anybody's to ask before sharing. */
+    fixed?: string;
   }): Promise<boolean> {
     const thread = await deps.store.threadRow(input.threadId);
     if (
@@ -2569,23 +2590,28 @@ export function createGroupConversations(deps: {
       agentId: string;
       text: string;
       via?: "device_acp";
+      fixed?: string;
     },
     thread: { channelId: string; agentId: string },
     owner: string,
   ): Promise<boolean> {
-    const id = `handoff:${createHash("sha256")
-      .update(`${input.threadId}\n${input.agentId}\n${input.text}`)
-      .digest("hex")
-      .slice(0, 32)}`;
-    const gate = await shareGate({
-      ownerUserId: owner,
-      channelId: thread.channelId,
-      agentId: thread.agentId,
-      threadId: input.threadId,
-      rowId: id,
-      runId: runIdFor(id),
-      text: input.text,
-    });
+    const id =
+      input.fixed ??
+      `handoff:${createHash("sha256")
+        .update(`${input.threadId}\n${input.agentId}\n${input.text}`)
+        .digest("hex")
+        .slice(0, 32)}`;
+    const gate = input.fixed
+      ? ({ status: "allowed" } as const)
+      : await shareGate({
+          ownerUserId: owner,
+          channelId: thread.channelId,
+          agentId: thread.agentId,
+          threadId: input.threadId,
+          rowId: id,
+          runId: runIdFor(id),
+          text: input.text,
+        });
     const relayed = {
       via: input.via ?? "message_bot",
       answeredBy: input.agentId,
@@ -2995,11 +3021,11 @@ export function createGroupConversations(deps: {
     /**
      * The approval a group turn waited on is closed without carrying the turn on (its person's access
      * was revoked): the row ends as not done, with `reason`, which every member reads. A reply that was
-     * held for its owner's permission is not shown.
+     * held for its owner's permission is not shown. Answers whether a group's row waited on it.
      */
-    async endWaiting(approvalId: string, reason: string): Promise<void> {
+    async endWaiting(approvalId: string, reason: string): Promise<boolean> {
       const row = await deps.store.waitingFor(approvalId);
-      if (!row?.agentId) return;
+      if (!row?.agentId) return false;
       const { details } = row;
       await deps.store.finish(row.id, reason, "failed", {
         ...withMarks(marksOf(details)),
@@ -3017,6 +3043,7 @@ export function createGroupConversations(deps: {
         true,
       );
       await announceTranscript(row.channelId).catch(() => undefined);
+      return true;
     },
     announceHandoff,
     /**
@@ -3038,6 +3065,28 @@ export function createGroupConversations(deps: {
           ...input,
           actorId: thread.ownerUserId,
           via: "device_acp",
+        }),
+      );
+    },
+    /**
+     * One fixed line of this server's, in a Bot's voice, in the group whose thread this is: why work
+     * asked there stopped. False for a thread that is not that Bot's in a group.
+     */
+    async sayFixed(input: {
+      threadId: string;
+      agentId: string;
+      id: string;
+      text: string;
+    }): Promise<boolean> {
+      const { id, ...line } = input;
+      const thread = await deps.store.threadRow(input.threadId);
+      if (!thread || thread.agentId !== input.agentId) return false;
+      return runAsTenant(thread.ownerUserId, () =>
+        announceHandoff({
+          ...line,
+          actorId: thread.ownerUserId,
+          via: "device_acp",
+          fixed: id,
         }),
       );
     },
@@ -3212,8 +3261,11 @@ export function createGroupConversations(deps: {
       owner: string,
       channel: string,
       input: unknown,
-      /** Server code only: the followed card this message is about (`GroupTurn.taskId`). */
-      options?: { taskId?: string },
+      /**
+       * Server code only. `taskId`: the followed card this message is about (`GroupTurn.taskId`).
+       * `fromPage`: see `GroupStore.submit`.
+       */
+      options?: { taskId?: string; fromPage?: boolean },
     ) {
       const body = z
         .strictObject({
@@ -3246,7 +3298,7 @@ export function createGroupConversations(deps: {
           : (named.length ? named : bots).map((bot) => bot.id),
         ...(options?.taskId ? { taskId: options.taskId } : {}),
       };
-      await deps.store.submit(turn);
+      await deps.store.submit(turn, { fromPage: options?.fromPage });
       await deps.activity?.(turn, null, turn.text, `group:${turn.messageId}`);
       return { id: turn.messageId, queued: true };
     },
@@ -3471,6 +3523,7 @@ export function createGroupRoutes(
         context.var.actor.id,
         context.req.param("channelId"),
         await context.req.json(),
+        { fromPage: true },
       ),
       202,
     ),

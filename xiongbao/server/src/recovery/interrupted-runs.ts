@@ -37,6 +37,7 @@ import {
   TURN_INTERRUPTED_EVENT,
 } from "../../../shared/turn-notices";
 import type { Database } from "../db/client";
+import { loggable } from "../db/query-failure";
 import {
   threadRunEvents,
   threadRunLiveness,
@@ -302,14 +303,18 @@ export async function interruptStaleRuns(deps: InterruptDeps): Promise<number> {
         threadId: run.threadId,
       };
       await Promise.resolve(deps.closeCard?.(ref)).catch((error) =>
-        console.error("interrupted turn's card not closed", run.id, error),
+        console.error(
+          "interrupted turn's card not closed",
+          run.id,
+          loggable(error),
+        ),
       );
       await Promise.resolve(deps.closed?.(ref)).catch((error) =>
-        console.error("interrupted turn not adopted", run.id, error),
+        console.error("interrupted turn not adopted", run.id, loggable(error)),
       );
     } catch (error) {
       // One turn that cannot be closed must not keep the others from it; the next pass tries again.
-      console.error("interrupted turn not closed", run.id, error);
+      console.error("interrupted turn not closed", run.id, loggable(error));
     }
   }
   return closed;

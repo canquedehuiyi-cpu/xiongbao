@@ -68,6 +68,7 @@ import {
   HeadlessToolsMiddleware,
   type HeadlessWaiting,
   isHeadlessWaitingEvent,
+  stopSignal,
 } from "./headless-tools";
 import { sanitizeSeededHistory } from "./history-sanitize";
 import type { AuditInitiator } from "./initiator";
@@ -994,6 +995,7 @@ export function createTurnRunner(options: {
     agent.threadId = threadId;
     agent.setMessages(messages);
     if (continuation) agent.setState(continuation.snapshot.state);
+    const stoppedAgent = stopSignal(agent);
     const computerTools =
       (await toolsForTurn?.({
         ownerUserId,
@@ -1026,6 +1028,7 @@ export function createTurnRunner(options: {
       agent.use(
         new HeadlessToolsMiddleware(headlessTools, initiator, {
           maxSegments: maxToolSegments,
+          stopped: stoppedAgent,
         }),
       );
     }

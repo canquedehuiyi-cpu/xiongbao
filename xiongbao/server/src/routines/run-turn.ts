@@ -16,6 +16,7 @@ import type { TurnAnswered, TurnScope } from "@xiongbao/toolkit/ports";
 import {
   createTurnRunner as createToolkitTurnRunner,
   type DrawnComponent,
+  EmptyTurnError,
   frameFiring,
   type IntelligenceLike,
   type RunnerLike,
@@ -46,6 +47,7 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
+import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -74,6 +76,9 @@ export const serverTurnAnswered: TurnAnswered = async ({
     runId: runRef ?? runId,
     ...(observedModel ? { observedModel } : {}),
   });
+  // Stopped by the cut of its person's 熊宝 account, it ends like one that answered, with whatever it
+  // had said so far. Every caller hears it did not finish, rather than sending half an answer on.
+  if (await endedAtCut(ownerUserId, runId)) throw new AccountCutError();
   return { attachments: producedAttachments(added) };
 };
 
@@ -141,7 +146,7 @@ export function createTurnRunner(
     admission?: ToolkitOptions["admission"];
   },
 ): TurnRunner {
-  return createToolkitTurnRunner({
+  const run = createToolkitTurnRunner({
     admission: serverTurnAdmission,
     modelNamedIn,
     answered: serverTurnAnswered,
@@ -151,6 +156,20 @@ export function createTurnRunner(
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,
   });
+  return async (input) => {
+    const runId = input.runId ?? crypto.randomUUID();
+    try {
+      return await run({ ...input, runId });
+    } catch (error) {
+      // Stopped by the cut before it said a word: not a turn that looked and had nothing to say.
+      if (
+        error instanceof EmptyTurnError &&
+        (await endedAtCut(input.ownerUserId, runId))
+      )
+        throw new AccountCutError();
+      throw error;
+    }
+  };
 }
 
 /**

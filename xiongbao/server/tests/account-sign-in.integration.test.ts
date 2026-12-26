@@ -44,9 +44,11 @@ import { requireOpenGoal } from "../src/responsibilities/paused-goal";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
+import { heldSinceCut } from "../src/tasks/account-cut";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
+import { appendTaskEvent } from "../src/tasks/events";
 import { NotNudgeable } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { accessHeldSince } from "../src/tenant/access";
@@ -1712,14 +1714,20 @@ test("领走以后断开、旧程序又把卡放回来：升级回来照样停�
 });
 
 /** 领一张卡到开工，看板任务和交付都是真的，只有起一轮是假的：和真的一样，结束了的任务不给起。 */
-async function claimAndStart(who: Person, whileOpening?: () => Promise<void>) {
+async function claimAndStart(
+  who: Person,
+  whileOpening?: () => Promise<void>,
+  whileStarting?: (taskId: string) => Promise<void>,
+  cards = cardStore,
+) {
   const rounds: string[] = [];
   const autonomy = createCardAutonomy({
-    cards: cardStore,
+    cards,
     board: createTaskProjector(database),
     delivery: createDelivery(database),
     rounds: {
       startNudgeRun: async (_owner: string, taskId: string) => {
+        await whileStarting?.(taskId);
         const [task] = await database
           .select({ status: tasks.status, tracked: tasks.tracked })
           .from(tasks)
@@ -1766,15 +1774,78 @@ test("刚领走就断开的卡，复核恢复后员工再领，真的开工", as
   expect((await cardOf(who, id)).taskId).toBe(rounds[0] ?? null);
 });
 
-test("只有熊宝账号的人，刚领走就停用：卡放回去，停用时领不走，恢复后照常开工", async () => {
+test("员工正要开工，本人把看板任务取消了，紧接着断开：听本人的，恢复以后也不再放出来领", async () => {
   const who = await person();
   await link(who);
-  await asPlatform(() =>
+  const { id } = await asRequest(who, await bearSession(who), () =>
+    cardFor("本人刚取消的"),
+  );
+  let cancelled = "";
+  const { started } = await claimAndStart(who, undefined, async (taskId) => {
+    cancelled = taskId;
+    await createDelivery(database).cancelTask(who.id, taskId, `user:${who.id}`);
+    await cut(who);
+  });
+  expect(started).toBe(0);
+  const kept = { status: "claimed", taskId: cancelled } as const;
+  expect(await cardOf(who, id)).toMatchObject(kept);
+  await disconnect(who, false);
+  expect((await look(who)).items).toEqual([]);
+  expect(await claimAndStart(who)).toEqual({ started: 0, rounds: [] });
+  expect(await cardOf(who, id)).toMatchObject(kept);
+});
+
+test("断开时看板任务取消了、卡还没放回去，服务就停了：两样要么都做，要么都没做；没做成的也不自己催", async () => {
+  const who = await person();
+  await link(who);
+  const { id } = await asRequest(who, await bearSession(who), () =>
+    cardFor("放到一半的"),
+  );
+  await claimAndStart(who, () => cut(who), undefined, {
+    ...cardStore,
+    putBackAtCut: async () => async () => {
+      throw new Error("服务停了");
+    },
+  });
+  const { status, taskId } = await cardOf(who, id);
+  const [task] = await runAsTenant(who.id, () =>
+    database
+      .select({ status: tasks.status })
+      .from(tasks)
+      .where(eq(tasks.id, taskId ?? "")),
+  );
+  expect({ card: status, task: task?.status }).toEqual({
+    card: "claimed",
+    task: "running",
+  });
+  // 断开时它还没跟起来，自己身上没有记号。本人点「再催」以后才接着做。
+  const held = () =>
+    runAsTenant(who.id, () => heldSinceCut(database, who.id, taskId ?? ""));
+  expect(await held()).toBe(true);
+  await runAsTenant(who.id, () =>
+    appendTaskEvent(database, {
+      tenantId: who.id,
+      taskId: taskId ?? "",
+      kind: "nudged",
+      actor: `user:${who.id}`,
+    }),
+  );
+  expect(await held()).toBe(false);
+});
+
+/** 没有原来的登录，只有熊宝账号的人。 */
+const onlyBear = (who: Person) =>
+  asPlatform(() =>
     database
       .update(users)
       .set({ email: accountEmail(randomUUID()) })
       .where(eq(users.id, who.id)),
   );
+
+test("只有熊宝账号的人，刚领走就停用：卡放回去，停用时领不走，恢复后照常开工", async () => {
+  const who = await person();
+  await link(who);
+  await onlyBear(who);
   const { id } = await asRequest(who, await bearSession(who), () =>
     cardFor("只有熊宝账号的"),
   );
@@ -1790,6 +1861,29 @@ test("只有熊宝账号的人，刚领走就停用：卡放回去，停用时�
   expect(await claimAndStart(who)).toEqual({ started: 0, rounds: [] });
   await disconnect(who, false);
   expect((await claimAndStart(who)).started).toBe(1);
+});
+
+test("只有熊宝账号的人，刚领走就停用，服务又停在放回去之前：看板任务不记着断开，恢复后照常检查", async () => {
+  const who = await person();
+  await link(who);
+  await onlyBear(who);
+  const { id } = await asRequest(who, await bearSession(who), () =>
+    cardFor("放到一半的"),
+  );
+  await claimAndStart(who, () => cut(who), undefined, {
+    ...cardStore,
+    putBackAtCut: async () => async () => {
+      throw new Error("服务停了");
+    },
+  });
+  await disconnect(who, false);
+  const { taskId } = await cardOf(who, id);
+  expect(taskId).toBeTruthy();
+  expect(
+    await runAsTenant(who.id, () =>
+      heldSinceCut(database, who.id, taskId ?? ""),
+    ),
+  ).toBe(false);
 });
 
 test("领卡时遇到旧的看板任务：失败的另开一张，还开着的接着用，本人取消的不再开工", async () => {

@@ -15,9 +15,11 @@ import {
   runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { VOIDED_REASON } from "../tenant/voided";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
+import { endedAtCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   isPersonImTransport,
   PERSON_IM_TRANSPORTS,
@@ -170,6 +172,14 @@ export function createDeliveryRouter(deps: {
     components?: DrawnComponent[];
     waiting?: boolean;
   }>;
+  /** Says one line in a Bot's own conversation, no model asked. */
+  say?(input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }): Promise<unknown>;
   providers: {
     /** Slack and Teams both reach people through the OpenTag pairing's proactive delivery. */
     slack?: TextTransport;
@@ -985,7 +995,9 @@ export function createDeliveryRouter(deps: {
       const message =
         error instanceof DeliveryRefusedError
           ? error.message
-          : "The agent turn failed. Inspect the conversation before retrying.";
+          : (await endedAtCut(binding.ownerUserId, row.id))
+            ? QUEUED_CUT_REASON
+            : "The agent turn failed. Inspect the conversation before retrying.";
       await settle("failed", message);
       await deps.audit?.({
         ...scope,
@@ -1032,6 +1044,27 @@ export function createDeliveryRouter(deps: {
         );
         return;
       }
+      // Queued before the person's 熊宝 account was cut, or being answered as it was: it is not gone
+      // on with, and they are told so where they wrote.
+      const cut = async (): Promise<boolean> => {
+        if (!(await stoppedInQueue(tenant))) return false;
+        await deps.store.setInbox(row.id, "failed", QUEUED_CUT_REASON);
+        const line = { id: `inbound-cut-${row.id}`, text: QUEUED_CUT_REASON };
+        const untold = (error: unknown) =>
+          console.error(
+            JSON.stringify({
+              type: "delivery-cut-untold",
+              id: row.id,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        const { agentId, threadId } = row;
+        await deps
+          .say?.({ tenantId: tenant, agentId, threadId, ...line })
+          .catch(untold);
+        await notify(row, { ...line, kind: "reply" }).catch(untold);
+        return true;
+      };
       if (!(await deps.authoriseScope(row))) {
         await deps.store.moveInbox(row, "failed", await refusedBecause(row));
         return;
@@ -1053,6 +1086,7 @@ export function createDeliveryRouter(deps: {
           return;
         }
       }
+      if (await cut()) return;
       if (!(await deps.store.moveInbox(row, "running"))) return;
       try {
         const result = await deps.runTurn({
@@ -1083,6 +1117,7 @@ export function createDeliveryRouter(deps: {
         });
       } catch (error) {
         if (!(await owns())) return;
+        if (await cut().catch(() => false)) return;
         await deps.store.setInbox(
           row.id,
           "failed",
@@ -1395,7 +1430,9 @@ export function createDeliveryRouter(deps: {
         schedule();
         try {
           await runWaitingAsTenant(tenant, item.createdAt, () =>
-            deliver(item, tenant, controller.signal, owns),
+            withQueuedSignIn(item, tenant, () =>
+              deliver(item, tenant, controller.signal, owns),
+            ),
           );
           if (!lost)
             await deps.queue.finish({ kind, key: item.key, owner: deps.owner });

@@ -83,7 +83,7 @@ export type PausedWork = {
   schedule: { cron: string; timezone: string } | null;
   /** 主动巡检和员工心跳隔多少分钟一次；别的没有。 */
   intervalMinutes: number | null;
-  /** 熊宝登录安排的、看不出是谁安排的，还是原来的登录安排、因为只留了熊宝账号登录才一起停的。 */
+  /** 熊宝登录安排的、看不出是谁安排的，还是原来的登录安排、因为整个账号停用（或者只留了熊宝账号登录）才一起停的。 */
   reason: "xiongbao" | "unknown" | "own";
   /** 空着的是刚好撞上断开、还没来得及关掉的：它到点也不会开工。 */
   pausedAt: Date | null;

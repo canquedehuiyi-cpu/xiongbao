@@ -8,6 +8,7 @@ import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
+import { stoppedInQueue } from "../tenant/sign-in-frame";
 import { VOIDED_REASON } from "../tenant/voided";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
@@ -16,6 +17,7 @@ import { resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
   personQuestionSchema,
+  questionAnswerId,
   questionCardRef,
   questionConversationBot,
 } from "./questions";
@@ -59,6 +61,12 @@ export function createPersonResponseTick(deps: {
   board?: Pick<TaskProjector, "finished">;
   /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
   accessLost?: (ownerUserId: string) => Promise<boolean>;
+  /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
+  reopen?: (item: {
+    key: string;
+    tenantId: string;
+    claimedBy: string;
+  }) => Promise<void>;
 }): () => Promise<void> {
   const {
     approvalQueue,
@@ -91,6 +99,16 @@ export function createPersonResponseTick(deps: {
         owner: personResponseOwner,
         leaseMs,
       });
+      /** The person's 熊宝 account was cut on this answer, now or while its turn ran. */
+      const givenBack = async (tenantId: string): Promise<boolean> => {
+        if (!deps.reopen || !(await stoppedInQueue(tenantId))) return false;
+        await deps.reopen({
+          key: item.key,
+          tenantId,
+          claimedBy: personResponseOwner,
+        });
+        return true;
+      };
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
@@ -131,12 +149,14 @@ export function createPersonResponseTick(deps: {
             );
             if (putBack) return;
             if (await voided()) return;
+            if (await givenBack(tenantId)) return;
             await authoriseQuestion(payload.question);
+            const answerId = questionAnswerId(item.key, payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,
               question: payload.question,
               response: payload.response,
-              messageId: `person-response:${item.key}`,
+              messageId: answerId,
               runTurn: (turn) =>
                 approvalContinuationRunner({ ...turn, tenantId }),
               responsibilities: responsibilityStore,
@@ -145,6 +165,8 @@ export function createPersonResponseTick(deps: {
                 return (turn) => run({ ...turn, tenantId });
               },
             });
+            // Stopped by the cut: what it had said is in the conversation, the rest is not gone on with.
+            if (await givenBack(tenantId)) return;
             /*
              * Spec I3: the card that asked was moved back to 进行中 when the person answered; the turn
              * the answer started has now replied, so the card goes on to the review lane. A
@@ -174,7 +196,7 @@ export function createPersonResponseTick(deps: {
                   agentId: questionConversationBot(payload.question),
                   at: new Date(),
                 },
-                { id: `person-response:${item.key}` },
+                { id: answerId },
               );
             if (source && outcome.replyText)
               await deps.notify(
@@ -185,7 +207,7 @@ export function createPersonResponseTick(deps: {
                   threadId: payload.question.threadId,
                 },
                 {
-                  id: `person-response:${item.key}`,
+                  id: answerId,
                   text: outcome.replyText,
                   kind: "reply",
                 },
@@ -202,6 +224,8 @@ export function createPersonResponseTick(deps: {
               );
           } catch (error) {
             if (await voided().catch(() => false)) return;
+            // This was its only try, so it goes back now or never.
+            if (await givenBack(tenantId).catch(() => false)) return;
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,

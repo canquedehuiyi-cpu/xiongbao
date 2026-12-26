@@ -9,6 +9,11 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import {
+  authoriseAgentCall,
+  mintRunAssertion,
+} from "../src/agents/callback-token";
+import { createRunSigner } from "../src/agents/run-signing";
 import { createApp } from "../src/app";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
@@ -23,6 +28,7 @@ import {
   registeredDevices,
   revokedAccess,
   scimUsers,
+  tasks,
   users,
   workItems,
   xiongbaoAccountLinks,
@@ -31,6 +37,8 @@ import { createDeviceStore } from "../src/devices/store";
 import { createPeopleStore } from "../src/people/store";
 import { createPlatformRoutes } from "../src/platform/routes";
 import { sealConnectState } from "../src/plugins/oauth";
+import { createDelivery } from "../src/tasks/delivery";
+import { appendTaskEvent } from "../src/tasks/events";
 import {
   accessHeldSince,
   accessNotRevoked,
@@ -39,6 +47,7 @@ import {
 } from "../src/tenant/access";
 import { recordBan } from "../src/tenant/bans";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   type AccountClient,
   AccountRefusedError,
@@ -1166,5 +1175,185 @@ describe("停用以前排着的、等本人批准的旧活，恢复时作废", (
     await account(accountId, true);
     await account(accountId, false);
     expect(stillOpen(await readWork(database, id))).toEqual([]);
+  });
+});
+
+/*
+ * 绑在原有账户上的老用户：熊宝账号停用只断开这条登录，不停人。通知重复来、和「正常」撞在一起、管理员恢复过，都一样。
+ */
+describe("绑在原有账户上的老用户，熊宝账号停用不停人", () => {
+  async function bound(name: string) {
+    const id = await mailPerson(name);
+    const accountId = randomUUID();
+    aigc.set(accountId, false);
+    await runAsTenant(id, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        tenantId: id,
+        userId: id,
+        accountId,
+        userName: "熊宝",
+      }),
+    );
+    const connects = await computerOf(id);
+    const before = Date.now();
+    await Bun.sleep(2);
+    /** 名单里没有他，电脑连得上，早先发出去的照常用，审计里也没有停用、恢复。 */
+    const untouched = async () => {
+      expect(await banned(id)).toBe(false);
+      const rows = await asPlatform(() =>
+        database
+          .select({ by: revokedAccess.revokedBy })
+          .from(revokedAccess)
+          .where(eq(revokedAccess.email, `${id}@acme.test`)),
+      );
+      expect(rows).toEqual([]);
+      expect(await connects()).toBe(true);
+      expect(await accessHeldSince(database, id, before)).toBe(true);
+      expect((await eventsOf(id)).map(({ type }) => type)).not.toContain(
+        "platform.tenant_suspended",
+      );
+      expect((await eventsOf(id)).map(({ type }) => type)).not.toContain(
+        "platform.tenant_restored",
+      );
+    };
+    return { id, accountId, untouched };
+  }
+
+  test("停用、重复停用、启用", async () => {
+    const { accountId, untouched } = await bound("bound-plain");
+    for (const disabled of [true, true, false, true]) {
+      await account(accountId, disabled);
+      await untouched();
+    }
+  });
+
+  test("「正常」还没办完又停用：拒绝这一次，不停人", async () => {
+    const { accountId, untouched } = await bound("bound-late");
+    await account(accountId, true);
+    let raced = 0;
+    const slow = createAccountService({
+      database,
+      client: { exchange: answer, user: answer } as unknown as AccountClient,
+      createUser: async () => {
+        throw new Error("nobody new here");
+      },
+      auditStore,
+      // 恢复之前要做的事，这时又停用了，而且先核对完。
+      pauseWork: async () => {
+        raced += 1;
+        await account(accountId, true);
+      },
+    });
+    aigc.set(accountId, false);
+    await expect(slow.enter(accountId)).rejects.toThrow(AccountRefusedError);
+    expect(raced).toBe(1);
+    await untouched();
+  });
+
+  test("管理员停过又恢复的，熊宝账号停着也回得来", async () => {
+    const { id, accountId } = await bound("bound-admin");
+    await account(accountId, true);
+    await access(id, true);
+    expect(await access(id, false)).toMatchObject({ revoked: false });
+    await account(accountId, true);
+    expect(await banned(id)).toBe(false);
+  });
+});
+
+/*
+ * 这几条要两边都在才有：熊宝断开时停下的办法（`xiongbao-account/sign-in.ts`）和整个账号停用时作废的办法
+ * （`tenant/void-waiting.ts`）用的是同几处。
+ */
+describe("和熊宝断开的办法合在一起", () => {
+  const key = "x".repeat(44);
+  /** 停用前签好的转交凭证，恢复以后员工才开始答：重签的还算停用前的。 */
+  const calls = (run: string, botId: string) =>
+    authoriseAgentCall({
+      presented: "deployment-token",
+      legacyToken: "deployment-token",
+      run,
+      encryptionKey: key,
+      lookup: async () => null,
+      accessHeldSince: (person, at) => accessHeldSince(database, person, at),
+    }).then(
+      (verdict) => (verdict.ok ? 200 : verdict.status),
+      () => botId,
+    );
+
+  test("停用前签的转交凭证，恢复以后重签，还是停用前的；恢复以后新签的能用", async () => {
+    const id = await mailPerson("hop");
+    const botId = `bot-${suite}`;
+    const hop = {
+      botId,
+      actorId: id,
+      runId: "asked-in",
+      threadId: "asked-in",
+      depth: 1,
+      handoff: { key: "hop", owner: "worker" },
+    };
+    const again = (previous: string) =>
+      createRunSigner(key)(id)(botId, randomUUID(), "asked-in", previous);
+    const before = mintRunAssertion(hop, key);
+    expect(await calls(again(before), botId)).toBe(200);
+    await Bun.sleep(2);
+    await access(id, true);
+    expect(await calls(again(before), botId)).toBe(401);
+    await access(id, false);
+    await Bun.sleep(2);
+    expect(await calls(before, botId)).toBe(401);
+    expect(await calls(again(before), botId)).toBe(401);
+    expect(await calls(again(mintRunAssertion(hop, key)), botId)).toBe(200);
+  });
+
+  test("整个账号停用时正做着的一轮，恢复后才收尾：卡上还写作废的原因，本人说过话以后的照常记", async () => {
+    const id = await mailPerson("round");
+    const delivery = createDelivery(database);
+    const taskId = randomUUID();
+    const runId = randomUUID();
+    const asPerson = <T>(work: () => Promise<T>) => runAsTenant(id, work);
+    await asPerson(() =>
+      database.insert(tasks).values({
+        id: taskId,
+        tenantId: id,
+        title: "周报",
+        source: "chat",
+        status: "running",
+        tracked: true,
+        runRef: taskId,
+        activeRunRef: runId,
+      }),
+    );
+    const card = async () =>
+      (
+        await asPerson(() =>
+          database
+            .select({ status: tasks.status, lastError: tasks.lastError })
+            .from(tasks)
+            .where(eq(tasks.id, taskId)),
+        )
+      )[0];
+    await access(id, true);
+    await access(id, false);
+    expect(await card()).toEqual({
+      status: "running",
+      lastError: VOIDED_REASON,
+    });
+    // 停得慢了一步，收尾时看着像做完了。
+    await delivery.runEnded(id, taskId, { runId, failed: false });
+    expect(await card()).toEqual({
+      status: "running",
+      lastError: VOIDED_REASON,
+    });
+    await asPerson(() =>
+      appendTaskEvent(database, {
+        tenantId: id,
+        taskId,
+        kind: "nudged",
+        actor: `user:${id}`,
+        detail: {},
+      }),
+    );
+    await delivery.runEnded(id, taskId, { runId: randomUUID(), failed: false });
+    expect(await card()).toEqual({ status: "running", lastError: null });
   });
 });

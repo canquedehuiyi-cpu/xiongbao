@@ -19,22 +19,29 @@ import {
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
+import { reopenLostAnswer, takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalRoutes } from "../src/approvals/routes";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
+  acpTurns,
   agentProfiles,
   agents,
   approvalRequests,
   tasks,
   users,
   workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { approvalConversationGrants } from "../src/db/schema/approval-conversation-grants";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import {
+  type SignedInWith,
+  withSignInFrame,
+} from "../src/tenant/sign-in-frame";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -199,17 +206,22 @@ async function harness(
     log: () => undefined,
   });
   const pending: Promise<void>[] = [];
+  let lookAgain = () => {};
   const bridge = createAcpPermissionBridge({
     relay,
     turns,
     approvals: service.store,
     onDecided: (listener) => service.onDecided(listener),
     policy: (candidate) => service.policyOutcome(candidate),
+    reopenLost: (request) => reopenLostAnswer(database, request),
     board: projector,
     employee: createAcpEmployeeLoader(database, {
       list: async () => [{ deviceId: "laptop", name: "何总的 MacBook Pro" }],
     }),
-    every: () => () => undefined,
+    every: (_ms, tick) => {
+      lookAgain = tick;
+      return () => undefined;
+    },
     log: () => undefined,
   });
   cleanups.push(() => bridge.dispose());
@@ -334,6 +346,11 @@ async function harness(
     away: (value: boolean) => {
       gone = value;
     },
+    /** What the bridge does every few seconds, and time for it to be done. */
+    poll: async () => {
+      lookAgain();
+      await Bun.sleep(100);
+    },
     card,
     settled,
     bridge,
@@ -353,6 +370,18 @@ async function until(
 
 const decide = async (actorId: string, id: string, decision: string) =>
   call(actorId, `${id}/decision`, { decision });
+
+/** The person on the web, signed in this way. */
+const decideWith = (
+  via: SignedInWith,
+  actorId: string,
+  id: string,
+  decision: string,
+) =>
+  withSignInFrame(
+    async () => ({ userId: actorId, via }),
+    () => decide(actorId, id, decision),
+  );
 
 describe("an external employee's permission requests", () => {
   test("same requestId reported twice opens one approval", async () => {
@@ -410,6 +439,206 @@ describe("an external employee's permission requests", () => {
       pendingApprovalId: row.id,
     });
   });
+
+  test("allowed while its computer was away, then the 熊宝 account was cut: not sent on reconnect, asked again", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, answers, card, turns, turnId, away } =
+      await harness(hirer);
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    // The approval's row reads the turn's own row, which the harness keeps in memory.
+    await runAsTenant(hirer.id, () =>
+      database.insert(acpTurns).values({
+        turnId,
+        agentId: row.action.botId,
+        threadId: row.action.threadId,
+        deviceId: "laptop",
+        status: "awaiting",
+        prompt: [],
+      }),
+    );
+    expect((await turns.get(hirer.id, turnId))?.status).toBe("awaiting");
+    away(true);
+    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(200);
+    expect(answers()).toHaveLength(0);
+    await until(
+      async () => (await card()).status === "running",
+      "the card back to running",
+    );
+
+    const after = await runAsTenant(hirer.id, () =>
+      database.transaction((tx) => takeBackUndone(tx, hirer.id, projector)),
+    );
+    after();
+    expect((await approvals())[0]).toMatchObject({
+      status: "pending",
+      decision: null,
+    });
+    away(false);
+    await request("req-1", "git push origin main");
+    expect(answers()).toHaveLength(0);
+    expect(await card()).toEqual({
+      status: "needs_action",
+      pendingApprovalId: row.id,
+    });
+    // Only the person themselves, by their original sign-in, takes it up again.
+    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(400);
+    expect(answers()).toHaveLength(0);
+    expect(
+      (await decideWith("own", hirer.id, row.id, "allow_once")).status,
+    ).toBe(200);
+    await until(() => answers().length === 1, "the answer");
+    expect(answers()[0]).toMatchObject({ requestId: "req-1", optionId: "yes" });
+  });
+
+  test("answered before the 熊宝 account was cut: a delivered answer stands, a lost one is asked again", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, answers, card, turnId } = await harness(hirer);
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    await runAsTenant(hirer.id, () =>
+      database.insert(acpTurns).values({
+        turnId,
+        agentId: row.action.botId,
+        threadId: row.action.threadId,
+        deviceId: "laptop",
+        status: "awaiting",
+        prompt: [],
+      }),
+    );
+    expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(200);
+    expect(answers()).toHaveLength(1);
+    const now = async () => (await approvals())[0];
+    await until(
+      async () => Boolean((await now())?.consumedAt),
+      "the answer marked sent",
+    );
+
+    await runAsTenant(hirer.id, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        accountId: randomUUID(),
+        userId: hirer.id,
+        userName: "小王",
+        disabled: true,
+        checkedAt: new Date(),
+      }),
+    );
+    await runAsTenant(hirer.id, () =>
+      database.transaction((tx) => takeBackUndone(tx, hirer.id, projector)),
+    );
+    // On its way to the computer already: the cut leaves it.
+    expect(await now()).toMatchObject({ status: "approved" });
+    // The computer asks again, so it never got there: not sent a second time.
+    await request("req-1", "git push origin main");
+    expect(answers()).toHaveLength(1);
+    expect(await now()).toMatchObject({
+      status: "pending",
+      decision: null,
+      consumedAt: null,
+    });
+    expect(await card()).toEqual({
+      status: "needs_action",
+      pendingApprovalId: row.id,
+    });
+    expect(
+      (await decideWith("own", hirer.id, row.id, "allow_once")).status,
+    ).toBe(200);
+    await until(() => answers().length === 2, "the second answer");
+    await until(
+      async () => Boolean((await now())?.consumedAt),
+      "the second answer marked sent",
+    );
+    // Given after the cut: lost on its way, it is sent again and nobody is asked twice.
+    await request("req-1", "git push origin main");
+    await until(() => answers().length === 3, "the second answer again");
+    expect(await now()).toMatchObject({ status: "approved" });
+  });
+
+  test("answered before the cut and lost, then the account is restored: the old answer is still not used", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, answers, turnId } = await harness(hirer);
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    await runAsTenant(hirer.id, () =>
+      database.insert(acpTurns).values({
+        turnId,
+        agentId: row.action.botId,
+        threadId: row.action.threadId,
+        deviceId: "laptop",
+        status: "running",
+        prompt: { content: [], signedInWith: "own" },
+      }),
+    );
+    await decide(hirer.id, row.id, "allow_once");
+    const now = async () => (await approvals())[0];
+    await until(
+      async () => Boolean((await now())?.consumedAt),
+      "the answer marked sent",
+    );
+    // Cut and restored while the computer was away: no link is closed any more.
+    await runAsTenant(hirer.id, () =>
+      database.transaction((tx) => takeBackUndone(tx, hirer.id, projector)),
+    );
+    await request("req-1", "git push origin main");
+    expect(answers()).toHaveLength(1);
+    expect(await now()).toMatchObject({ status: "pending", decision: null });
+  });
+
+  test.each([
+    ["answered here while its computer was away", true],
+    ["still waiting here", false],
+  ])(
+    "%s, sent by another server, then cut: asked again only once the computer reports it lost",
+    async (_, here) => {
+      const hirer = await person("hirer");
+      const { request, approvals, answers, turnId, away, poll } =
+        await harness(hirer);
+      await request("req-1", "git push origin main");
+      const [row] = await approvals();
+      if (!row) throw new Error("expected an approval");
+      await runAsTenant(hirer.id, () =>
+        database.insert(acpTurns).values({
+          turnId,
+          agentId: row.action.botId,
+          threadId: row.action.threadId,
+          deviceId: "laptop",
+          status: "running",
+          prompt: { content: [], signedInWith: "own" },
+        }),
+      );
+      away(true);
+      if (here) await decide(hirer.id, row.id, "allow_once");
+      await runAsTenant(hirer.id, async () => {
+        // As the other server decides and marks what it sent.
+        await database
+          .update(approvalRequests)
+          .set({
+            status: "approved",
+            decision: "allow_once",
+            decidedAt: new Date(),
+            consumedAt: new Date(),
+          })
+          .where(eq(approvalRequests.id, row.id));
+        await database.transaction((tx) =>
+          takeBackUndone(tx, hirer.id, projector),
+        );
+      });
+      away(false);
+      // It may well have arrived: only the computer can say, so nothing is sent or taken back yet.
+      await poll();
+      expect(answers()).toHaveLength(0);
+      expect((await approvals())[0]).toMatchObject({ status: "approved" });
+      await request("req-1", "git push origin main");
+      expect(answers()).toHaveLength(0);
+      expect((await approvals())[0]).toMatchObject({
+        status: "pending",
+        decision: null,
+      });
+    },
+  );
 
   test("a group member who is not the hirer cannot decide (not theirs: 404)", async () => {
     const hirer = await person("hirer");

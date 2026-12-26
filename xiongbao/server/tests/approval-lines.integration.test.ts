@@ -24,6 +24,7 @@ import type { ResponsibilityStore } from "../src/responsibilities/types";
 import { runAsTenant, tenantFrame } from "../src/tenant/context";
 import { holdWhileWorking, leaveHeld } from "../src/work/loop";
 import { createWorkQueue } from "../src/work/queue";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /** What a decision and an answer wait behind before they are carried on (`approvals/lines.ts`). */
@@ -114,6 +115,33 @@ test("one person's two decisions about their computer are carried on one after t
   await done("approval.resume", command);
 });
 
+test("a decision put back only to be told what became of it holds nobody up at the computer", async () => {
+  const click = (threadId: string, ago: number) =>
+    waiting(
+      "approval.resume",
+      linesOf(owner, { threadId, toolRef: "computer_desktop_click" }),
+      ago,
+    );
+  const first = await click("told-later", 40);
+  const second = await click("goes-on", 30);
+  expect(await take("approval.resume")).toBe(first);
+  await asPlatform(() =>
+    queue.release({
+      kind: "approval.resume",
+      key: first,
+      owner,
+      delayMs: 0,
+      uncounted: true,
+      payload: { computer: null },
+    }),
+  );
+  // Both at once: the later one does not wait for it to have been told.
+  expect(await take("approval.resume")).toBe(second);
+  expect(await take("approval.resume")).toBe(first);
+  await done("approval.resume", first);
+  await done("approval.resume", second);
+});
+
 test("a server that stops holds its lines a little longer than its dead turn holds the conversation, and another server's stay held", async () => {
   const other = createWorkQueue(database);
   const leaseMs = 900_000;
@@ -171,6 +199,7 @@ test("a decision and an answer in one conversation are carried on one after the 
  */
 describe("work that names no line is named and put back the first time it is claimed", () => {
   const ran: { by: string; what: string }[] = [];
+  const reopened: string[] = [];
   let inOneConversation = 0;
   let most = 0;
   const work = async (by: string, what: string) => {
@@ -228,6 +257,13 @@ describe("work that names no line is named and put back the first time it is cla
           throw new Error("no responsibility asked these");
         },
         sourceForCoordinationRun: async () => null,
+        reopen: async ({ key, tenantId }) => {
+          expect(tenantFrame()).toBe(tenantId);
+          reopened.push(key);
+          await asPlatform(() =>
+            database.delete(workItems).where(eq(workItems.key, key)),
+          );
+        },
       }),
     };
   };
@@ -376,6 +412,31 @@ describe("work that names no line is named and put back the first time it is cla
         ],
       );
       expect((await row(answer.key))?.finishedAt).not.toBeNull();
+    }
+  });
+
+  test("an answer its person's 熊宝 account was cut on is given back to them, not carried on", async () => {
+    const id = await person("cut");
+    configureSignIn({ database });
+    try {
+      const cut = await item("person.response", id, {
+        ...answerTo(id, `cut-${id}`),
+        threadId: `cut-${id}`,
+        accountCut: true,
+      });
+      const since = await item("person.response", id, {
+        ...answerTo(id, `since-${id}`),
+        threadId: `since-${id}`,
+      });
+      for (let pass = 0; pass < 3; pass++) {
+        await due();
+        await passes(one);
+      }
+      expect(reopened).toEqual([cut]);
+      expect(ran).toEqual([{ by: id, what: `since-${id}` }]);
+      expect((await row(since))?.finishedAt).not.toBeNull();
+    } finally {
+      configureSignIn({});
     }
   });
 
