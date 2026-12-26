@@ -64,7 +64,7 @@ function fixture(
     putBackAtCut: async (id: string) => async () => {
       log.released.push(`${id}:cut`);
     },
-    cutSinceClaim: async () => options.cut ?? false,
+    cutSinceClaim: async () => async () => options.cut ?? false,
     recoverStale: async () => {
       log.recovered += 1;
       return 0;

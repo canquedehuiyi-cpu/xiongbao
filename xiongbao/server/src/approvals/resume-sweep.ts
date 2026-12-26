@@ -32,7 +32,7 @@ import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import {
   ACTION_CUT_REASONS,
   AccountCutError,
-  STARTED_TURN_CUT_REASON,
+  STARTED_TURN_CUT_REASONS,
 } from "../xiongbao-account/sign-in";
 import { actionBecame } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
@@ -447,9 +447,9 @@ export function createApprovalResumeTick(deps: {
                   return error;
                 const became = actionBecame({ ...request, result });
                 return new AccountCutError(
-                  became === "done" && turn.started
-                    ? STARTED_TURN_CUT_REASON
-                    : ACTION_CUT_REASONS[became],
+                  (turn.started
+                    ? STARTED_TURN_CUT_REASONS
+                    : ACTION_CUT_REASONS)[became],
                 );
               };
               try {
@@ -581,11 +581,24 @@ export function createApprovalResumeTick(deps: {
                */
               if (failure !== undefined && source) {
                 const failedLine = `${messageId}:failed`;
-                const text =
-                  failedAfterStart instanceof AccountCutError
-                    ? failure
-                    : CONTINUATION_FAILED;
-                await tell("failed", line(text, failedLine));
+                const cut = failedAfterStart instanceof AccountCutError;
+                const text = cut ? failure : CONTINUATION_FAILED;
+                /*
+                 * What became of the action is said in the conversation itself, as it is when the cut
+                 * comes before the turn: the roster keeps one line, and the next message replaces it.
+                 */
+                let said: unknown;
+                if (cut)
+                  await tell("say", async () => {
+                    said = await deps.say?.({
+                      tenantId: input.ownerUserId,
+                      agentId: request.action.botId,
+                      threadId: snapshot.threadId,
+                      id: failedLine,
+                      text,
+                    });
+                  });
+                if (!said) await tell("failed", line(text, failedLine));
                 await tell("notify", async () => {
                   if (source)
                     await deps.notify(scope(source.channelId), {

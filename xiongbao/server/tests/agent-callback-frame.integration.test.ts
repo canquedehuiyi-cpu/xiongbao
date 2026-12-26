@@ -5,6 +5,7 @@ import {
   mintCallbackToken,
   mintRunAssertion,
 } from "../src/agents/callback-token";
+import { HANDOFF_KIND } from "../src/agents/handoff";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { createApp } from "../src/app";
@@ -18,6 +19,7 @@ import {
   mcpServers,
   mcpTools,
   users,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
@@ -32,6 +34,7 @@ import {
   configureSignIn,
   endRunsAtCut,
   noteRunEndsWithAccount,
+  stopQueuedTurns,
 } from "../src/xiongbao-account/sign-in";
 import { seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -182,6 +185,7 @@ async function callBack(
   actorId: string,
   via = app,
   runId = `${suite}-${randomUUID()}`,
+  handoff?: { key: string; owner: string },
 ) {
   const response = await via.request(
     "http://xiongbao.local/api/agent-tools/call",
@@ -194,7 +198,10 @@ async function callBack(
       body: JSON.stringify({
         name: toolName,
         args: {},
-        run: mintRunAssertion({ botId, actorId, runId }, KEY),
+        run: mintRunAssertion(
+          { botId, actorId, runId, ...(handoff ? { handoff } : {}) },
+          KEY,
+        ),
       }),
     },
   );
@@ -352,6 +359,47 @@ describe("a callback with a Bot's own token", () => {
       expect([await use(ended), await use(own)]).toEqual([401, 200]);
     } finally {
       configureSignIn({});
+    }
+  });
+
+  test("for a hop the cut stopped, is refused by the hop's own mark: its credential names no run anybody noted", async () => {
+    const { botId, token } = await createBot("private");
+    const [stopped, goesOn] = [`${suite}-stopped`, `${suite}-goes-on`];
+    const use = async (key: string) =>
+      (
+        await callBack(token, botId, owner.id, app, undefined, {
+          key,
+          owner: "handoff-worker",
+        })
+      ).status;
+    configureSignIn({ database });
+    try {
+      await as(owner, () =>
+        database.insert(workItems).values(
+          [stopped, goesOn].map((key) => ({
+            kind: HANDOFF_KIND,
+            key,
+            tenantId: owner.id,
+            payload: {},
+          })),
+        ),
+      );
+      expect([await use(stopped), await use(goesOn)]).toEqual([200, 200]);
+      await as(owner, () =>
+        database
+          .update(workItems)
+          .set({ finishedAt: new Date() })
+          .where(eq(workItems.key, goesOn)),
+      );
+      await as(owner, () => stopQueuedTurns(database, owner.id));
+      expect([await use(stopped), await use(goesOn)]).toEqual([401, 200]);
+    } finally {
+      configureSignIn({});
+      await as(owner, () =>
+        database
+          .delete(workItems)
+          .where(inArray(workItems.key, [stopped, goesOn])),
+      );
     }
   });
 

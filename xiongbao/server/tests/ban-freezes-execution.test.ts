@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
 import { WAKE_UP_KIND } from "../src/agents/wake-up";
 import type { ActionBecame } from "../src/approvals/action-became";
@@ -45,6 +45,7 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createDeviceStore } from "../src/devices/store";
+import { PRIVATE_SHARE_EFFECT } from "../src/proactive/private-share";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import {
@@ -57,7 +58,7 @@ import {
   ACTION_CUT_REASONS,
   configureSignIn,
   QUEUED_CUT_REASON,
-  STARTED_TURN_CUT_REASON,
+  STARTED_TURN_CUT_REASONS,
   stopQueuedTurns,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -803,6 +804,7 @@ test.each([
   ["before", "group"],
   ["after", "group"],
   ["after", "chat"],
+  ["after", "busy chat"],
 ] as const)(
   "the 熊宝 account is cut once the action is done, just %s the %s's turn goes on from it: the person is told the action was done",
   async (when, where) => {
@@ -813,9 +815,9 @@ test.each([
       await setCut(false);
       const id = await askFirst();
       const { action } = await approvalOf(id);
-      if (where === "chat")
+      const channelId = randomUUID();
+      if (where !== "group")
         await runAsTenant(tenant, async () => {
-          const channelId = randomUUID();
           await database
             .insert(channels)
             .values({ id: channelId, name: "Ada", description: "" });
@@ -831,6 +833,7 @@ test.each([
       });
       turnGoesOn = async (turn) => {
         if (when === "after") turn.onStarted?.();
+        midRun = where === "busy chat";
         await setCut(true);
         throw new Error(QUEUED_CUT_REASON);
       };
@@ -840,14 +843,74 @@ test.each([
       ]);
 
       const said =
-        when === "after" ? STARTED_TURN_CUT_REASON : ACTION_CUT_REASONS.done;
+        when === "after"
+          ? STARTED_TURN_CUT_REASONS.done
+          : ACTION_CUT_REASONS.done;
       expect(carriedOut.filter((each) => each === id)).toHaveLength(1);
       if (where === "group") expect(closed[0]).toEqual(["group", id, said]);
-      if (where === "chat") {
-        expect(saidIn.map(({ text }) => text)).toEqual([said]);
+      else {
+        // In the conversation itself. One that is mid-run would lose it, so it is said on the roster.
+        const threadId = where === "chat" ? action.threadId : channelId;
+        expect(saidIn).toEqual([{ threadId, text: said }]);
         expect(sentOn).toMatchObject([[{}, { text: said }]]);
       }
     } finally {
+      midRun = false;
+      turnGoesOn = undefined;
+      configureSignIn({});
+    }
+  },
+);
+
+/*
+ * The answer says little about the turn that went on from it: allowed to share something private, it sends
+ * the message itself, and after an action nobody can vouch for it may have done more.
+ */
+test.each([
+  ["not_done", PRIVATE_SHARE_EFFECT, book],
+  [
+    "unsure",
+    undefined,
+    async () => {
+      throw new Error("The connection was lost.");
+    },
+  ],
+] as const)(
+  "the 熊宝 account is cut in the middle of the turn that goes on, with the action %s: the person is told to look how far it got",
+  async (became, effect, acts) => {
+    await seed();
+    await liftBan();
+    configureSignIn({ database });
+    try {
+      await setCut(false);
+      const id = await askFirst();
+      if (effect)
+        await runAsTenant(tenant, () =>
+          database
+            .update(approvalRequests)
+            .set({
+              action: sql`jsonb_set(${approvalRequests.action}, '{effect}', to_jsonb(${effect}::text))`,
+            })
+            .where(eq(approvalRequests.id, id)),
+        );
+      await approve(id);
+      closed.length = 0;
+      act = acts;
+      turnGoesOn = async (turn) => {
+        turn.onStarted?.();
+        await setCut(true);
+        throw new Error(QUEUED_CUT_REASON);
+      };
+
+      expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+
+      expect(closed[0]).toEqual([
+        "group",
+        id,
+        STARTED_TURN_CUT_REASONS[became],
+      ]);
+    } finally {
+      act = book;
       turnGoesOn = undefined;
       configureSignIn({});
     }

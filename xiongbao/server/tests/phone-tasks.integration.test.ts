@@ -33,7 +33,7 @@ import {
 import type { GrantedTool } from "../src/plugins/tools";
 import { createQuotaService } from "../src/quota/limits";
 import { isAccessRevoked } from "../src/tenant/access";
-import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { asPlatform, currentTenant, runAsTenant } from "../src/tenant/context";
 import { avatarAgentId } from "../src/tenant/provisioning";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
@@ -1324,6 +1324,66 @@ test("三天前就删了的任务，之后才存回对话：不重启，下一�
     expect(await swept()).toEqual([first.thread]);
   stuck.clear();
   expect(await swept()).toEqual([]);
+});
+
+test("到期的两件里一件清不掉：另一件照样清，错误照样报，好了以后下一次巡查就补清", async () => {
+  const owners = [newAccount(), newAccount()];
+  const users: string[] = [];
+  for (const id of owners) {
+    await enter(ticketFor(id));
+    users.push(await userOf(id));
+  }
+  let stuck: string | undefined;
+  const steady = createPhoneTaskRunner({
+    ...runnerDeps,
+    store: createPhoneTaskStore({
+      database: new Proxy(database, {
+        get: (target, key) =>
+          key === "transaction" && stuck && currentTenant() === stuck
+            ? async () => {
+                throw new Error("not now");
+              }
+            : Reflect.get(target, key, target),
+      }),
+      quota,
+      config: { perDay: new Map(), maxActive: 9, retentionDays: 7 },
+      forget: () => undefined,
+    }),
+  });
+  // 先遇到哪一件说不准，所以两个人各卡一次。
+  for (const owner of users) {
+    const expired = await Promise.all(
+      users.map(async (userId) => {
+        const { task: made } = await store.create(userId, writing("到期的"));
+        await store.cancel(userId, made.id);
+        await saveThread(userId, `phone-task-${made.id}-1`);
+        await runAsTenant(userId, () =>
+          database
+            .update(phoneTasks)
+            .set({ createdAt: new Date(Date.now() - 9 * 24 * 60 * MINUTE) })
+            .where(eq(phoneTasks.id, made.id)),
+        );
+        return { userId, id: made.id };
+      }),
+    );
+    const left = async () => {
+      const kept: string[] = [];
+      for (const { userId, id } of expired) {
+        const threads = await threadsLeft(userId);
+        const task = await store.get(userId, id);
+        expect(threads.length > 0).toBe(task !== undefined);
+        if (threads.length > 0) kept.push(userId);
+      }
+      return kept;
+    };
+    expect(await left()).toEqual(users);
+    stuck = owner;
+    await expect(steady.sweep()).rejects.toThrow("not now");
+    expect(await left()).toEqual([owner]);
+    stuck = undefined;
+    await steady.sweep();
+    expect(await left()).toEqual([]);
+  }
 });
 
 test("巡查前面一步出错，删了又存回来的照样清，错误也照样报", async () => {

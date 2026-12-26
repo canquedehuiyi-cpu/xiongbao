@@ -248,16 +248,18 @@ export function createBoardCards(
     },
 
     /**
-     * 这张卡领走以后，熊宝账号是不是断开了，它又该停。看板卡跟起来以后问：断开先锁对应再收在跟的活，这里等得到正在
-     * 提交的断开，所以要么这里看见，要么那边收得到。
+     * 这张卡领走以后，熊宝账号是不是断开了，它又该停。答的那一步不给事务就自己开一笔。看板卡跟起来的那笔事务里、和跟起来以后
+     * 都问：断开先锁对应再收在跟的活，这里等得到正在提交的断开，所以要么这里看见，要么那边收得到。
      */
     async cutSinceClaim({
       id,
       signedInWith,
-    }: Pick<BoardCard, "id" | "signedInWith">): Promise<boolean> {
+    }: Pick<BoardCard, "id" | "signedInWith">): Promise<
+      (transaction?: Pick<Database, "select">) => Promise<boolean>
+    > {
       const owner = currentTenant();
       const ends = signedInWith !== "own" || (await ownAlsoEnds(owner));
-      return database.transaction(async (transaction) => {
+      const ask = async (transaction: Pick<Database, "select">) => {
         const [link] = await transaction
           .select({ disabled: xiongbaoAccountLinks.disabled })
           .from(xiongbaoAccountLinks)
@@ -270,7 +272,9 @@ export function createBoardCards(
           .from(boardCards)
           .where(eq(boardCards.id, id));
         return Boolean(card?.pausedAt);
-      });
+      };
+      return (transaction) =>
+        transaction ? ask(transaction) : database.transaction(ask);
     },
 
     /** 领到之后开出的看板卡记在这张卡上。 */

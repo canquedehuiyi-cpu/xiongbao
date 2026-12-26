@@ -26,6 +26,7 @@ import {
   ACCOUNT_CUT,
   CARD_CUT_REASON,
   heldSinceCut,
+  holdCards,
   ROUND_CUT,
 } from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
@@ -345,6 +346,11 @@ export type Delivery = {
     tenantId: string,
     taskId: string,
     actor: TaskEventActor,
+    /**
+     * 这件活是不是断开以前安排的、断开以后才跟起来：断开没看见它，在这里记上同一笔（`holdCards`）。在事务里第一个问，
+     * 先锁对应、再锁卡，和断开同一个先后。
+     */
+    cut?: (transaction: Pick<Database, "select">) => Promise<boolean>,
   ): Promise<
     | { ok: true; threadRef: string | null }
     | { ok: false; why: "followed" | "ended" | "no_coworker" }
@@ -1153,9 +1159,10 @@ export function createDelivery(database: Database): Delivery {
         return Boolean(row);
       }),
 
-    track: (tenantId, taskId, actor) =>
+    track: (tenantId, taskId, actor, cut) =>
       runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
+          const held = await cut?.(transaction);
           const [card] = await transaction
             .select({
               tracked: tasks.tracked,
@@ -1209,6 +1216,7 @@ export function createDelivery(database: Database): Delivery {
             actor,
             detail: { via: "track", ...(threadRef ? { threadRef } : {}) },
           });
+          if (held) await holdCards(transaction, tenantId, taskId);
           return { ok: true, threadRef } as const;
         }),
       ),

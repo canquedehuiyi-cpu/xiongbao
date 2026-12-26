@@ -2701,15 +2701,26 @@ export function createApp(
       const frame = callbackFrameFor(verdict);
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
+      // A Bot answering a hop: what it does is that hop's doing, as in its in-process turn.
+      const { handoff } = verdict.run;
+      const inHop = <T>(work: () => T): T =>
+        handoff
+          ? withQueuedSignIn(
+              { kind: HANDOFF_KIND, key: handoff.key },
+              verdict.actorId,
+              work,
+            )
+          : work();
       /*
        * A turn that ended when its person's 熊宝 sign-in was cut, while they still have their own: an
        * agent on another server may be the last to hear. As good as expired, and answered the same.
+       * A hop's credential names a run nobody noted, so a hop is known by its own mark in the queue.
        */
-      if (await endedAtCut(verdict.actorId, verdict.run.runId))
+      if (await inHop(() => endedAtCut(verdict.actorId, verdict.run.runId)))
         return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {
         try {
-          const call = () =>
+          const deploymentResult = await inHop(() =>
             deploymentToolCaller?.({
               name: parsedCall.value.ref,
               args: parsedCall.value.args,
@@ -2717,16 +2728,8 @@ export function createApp(
               actorId: verdict.actorId,
               initiator: verdict.initiator,
               run: verdict.run,
-            });
-          // A Bot answering a hop: what it hands on is that hop's doing, as in its in-process turn.
-          const { handoff } = verdict.run;
-          const deploymentResult = await (handoff
-            ? withQueuedSignIn(
-                { kind: HANDOFF_KIND, key: handoff.key },
-                verdict.actorId,
-                call,
-              )
-            : call());
+            }),
+          );
           if (deploymentResult) return context.json(deploymentResult);
 
           if (!pluginStore) {

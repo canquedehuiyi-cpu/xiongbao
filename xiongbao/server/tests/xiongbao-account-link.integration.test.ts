@@ -2549,6 +2549,20 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
   }
 });
 
+test("只有熊宝账号的人，停用时跑着的一轮，账号恢复后也不算又能用", async () => {
+  const id = newAccount();
+  const userId = await service.enter(ticketFor(id));
+  const run = randomUUID();
+  noteRunEndsWithAccount(run, userId);
+  expect(await endedAtCut(userId, run)).toBe(false);
+  // 停着的那会儿没有人问过它。
+  for (const disabled of [true, false]) {
+    aigc.accounts.set(id, { userName: "小王", disabled });
+    expect(await service.check(id)).toBe(disabled ? "closed" : "active");
+  }
+  expect(await endedAtCut(userId, run)).toBe(true);
+});
+
 test("断开之前打开的员工网页认得出来：没断开、重新登录后打开的都不算", async () => {
   const id = newAccount();
   const user = await ready(id);

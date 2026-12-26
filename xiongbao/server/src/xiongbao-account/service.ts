@@ -155,6 +155,7 @@ export function createAccountService(deps: {
   /** 停人，再停他正在跑的东西。 */
   async function halt(userId: string): Promise<void> {
     await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
+    endRunsAtCut(userId);
     await deps.onDisabled?.(userId);
   }
 

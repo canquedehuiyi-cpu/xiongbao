@@ -11,6 +11,7 @@
  * 两处会调它：心跳醒来时（`heartbeat/runner.ts` 的 `claimCards`），和一张新卡放进来时（踢一下同岗位开了心跳的员工）。
  * 受安静时段管：安静时段里只领紧急的卡，别的留到心跳在时段结束后醒来再领。
  */
+import type { Database } from "../db/client";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../tenant/sign-in-frame";
@@ -63,8 +64,10 @@ export function createCardAutonomy(deps: {
   async function start(ownerUserId: string, card: BoardCard): Promise<boolean> {
     const agentId = card.claimedBy;
     if (!agentId) return false;
+    let sinceClaim: Awaited<ReturnType<BoardCardsStore["cutSinceClaim"]>>;
     let taskId: string;
     try {
+      sinceClaim = await deps.cards.cutSinceClaim(card);
       const actor = await deps.actorFor(ownerUserId);
       const channel = await deps.channels.direct(actor, agentId);
       taskId = await deps.board.opened({
@@ -83,9 +86,13 @@ export function createCardAutonomy(deps: {
       await deps.cards.release(card.id);
       throw error;
     }
+    // 领走以后熊宝账号断开了没有。
+    const cut = (transaction?: Pick<Database, "select">) =>
+      runAsTenant(ownerUserId, () => sinceClaim(transaction));
     try {
       await deps.cards.markStarted(card.id, taskId);
-      await deps.delivery.track(ownerUserId, taskId, "system");
+      // 断开了还是先跟起来，身上记着断开：服务停在下面放回去之前，也没有人会自己去催它。
+      await deps.delivery.track(ownerUserId, taskId, "system", cut);
     } catch (error) {
       // 看板卡开出来了却没跟起来：这张卡放回去，别卡在「已领」。
       await deps.cards
@@ -93,9 +100,7 @@ export function createCardAutonomy(deps: {
         .catch(() => undefined);
       throw error;
     }
-    // 领走以后熊宝账号断开了：不开工，也不留一张会一直催的看板卡，卡放回去停着，等本人复核。
-    const cut = () =>
-      runAsTenant(ownerUserId, () => deps.cards.cutSinceClaim(card));
+    // 断开了：不开工，也不留一张会一直催的看板卡，卡放回去停着，等本人复核。
     const putBackIfCut = async () => {
       if (!(await cut())) return false;
       // 和取消一起提交，服务停在中间也不会剩下一张没人做的「已领」。本人刚取消了的取消不到，卡也就不放回去：听本人的。
@@ -121,7 +126,7 @@ export function createCardAutonomy(deps: {
         ownerUserId,
         via,
         () => deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card)),
-        cut,
+        () => cut(),
       );
     } catch (error) {
       if (await putBackIfCut()) return false;

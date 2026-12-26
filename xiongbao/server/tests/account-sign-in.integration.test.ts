@@ -44,9 +44,11 @@ import { requireOpenGoal } from "../src/responsibilities/paused-goal";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
+import { heldSinceCut } from "../src/tasks/account-cut";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
+import { appendTaskEvent } from "../src/tasks/events";
 import { NotNudgeable } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import {
@@ -1761,7 +1763,7 @@ test("员工正要开工，本人把看板任务取消了，紧接着断开：�
   expect(await cardOf(who, id)).toMatchObject(kept);
 });
 
-test("断开时看板任务取消了、卡还没放回去，服务就停了：两样要么都做，要么都没做", async () => {
+test("断开时看板任务取消了、卡还没放回去，服务就停了：两样要么都做，要么都没做；没做成的也不自己催", async () => {
   const who = await person();
   await link(who);
   const { id } = await asRequest(who, await bearSession(who), () =>
@@ -1784,6 +1786,19 @@ test("断开时看板任务取消了、卡还没放回去，服务就停了：�
     card: "claimed",
     task: "running",
   });
+  // 断开时它还没跟起来，自己身上没有记号。本人点「再催」以后才接着做。
+  const held = () =>
+    runAsTenant(who.id, () => heldSinceCut(database, who.id, taskId ?? ""));
+  expect(await held()).toBe(true);
+  await runAsTenant(who.id, () =>
+    appendTaskEvent(database, {
+      tenantId: who.id,
+      taskId: taskId ?? "",
+      kind: "nudged",
+      actor: `user:${who.id}`,
+    }),
+  );
+  expect(await held()).toBe(false);
 });
 
 test("只有熊宝账号的人，刚领走就停用：卡放回去，停用时领不走，恢复后照常开工", async () => {
