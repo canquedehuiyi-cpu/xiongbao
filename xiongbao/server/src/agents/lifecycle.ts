@@ -202,6 +202,19 @@ export async function isBotPaused(
 }
 
 /**
+ * 这个人的整个账号是不是停用了，或者从手上这件活开始以后停过（管理员、公司目录或熊宝账号停的）。
+ *
+ * 对话运行器自己也会停下停用的人正在跑的一轮，那样停下的一轮照常收尾，不带错误；调用的人拿到的半句话不能当成答案，
+ * 中间又恢复了也一样。没接上时答 false。读不出来就抛错：说不清有没有做完，不能记成做完。
+ */
+export const personStopped = async (ownerUserId: string): Promise<boolean> =>
+  (await state.accessRevokedOf?.(ownerUserId, workingSince(ownerUserId))) ===
+  true;
+
+/** 停用时正跑着的一轮停下来的说法，和 lifecycle 自己取消的一样。 */
+export const TURN_CANCELLED = "The headless turn was cancelled.";
+
+/**
  * The guard at the top of a headless turn: refuse if paused, otherwise hand back a signal that
  * aborts when this person pauses the Bot, on this replica at once and on any other within seconds.
  */

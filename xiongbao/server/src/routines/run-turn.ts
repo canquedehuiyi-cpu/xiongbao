@@ -27,7 +27,11 @@ import {
   modelNamedIn,
   recordHeadlessModelUsage,
 } from "../admin/controls";
-import { guardBotTurn } from "../agents/lifecycle";
+import {
+  guardBotTurn,
+  personStopped,
+  TURN_CANCELLED,
+} from "../agents/lifecycle";
 import { serverTurnAdmission } from "../agents/turn-admission";
 import { createLocalContinuationTarget } from "../approvals/continuation-target-local";
 import {
@@ -40,6 +44,7 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
+import { workingFrom, workingSince } from "../tenant/working-since";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -79,6 +84,8 @@ export const serverTurnAnswered: TurnAnswered = async ({
   // Stopped by the cut of its person's 熊宝 account, it ends like one that answered, with whatever it
   // had said so far. Every caller hears it did not finish, rather than sending half an answer on.
   if (await endedAtCut(ownerUserId, runId)) throw new AccountCutError();
+  // The same for a person whose whole account was disabled meanwhile, whichever check saw it first.
+  if (await personStopped(ownerUserId)) throw new Error(TURN_CANCELLED);
   return { attachments: producedAttachments(added) };
 };
 
@@ -156,20 +163,29 @@ export function createTurnRunner(
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,
   });
-  return async (input) => {
+  const turn: TurnRunner = async (input) => {
     const runId = input.runId ?? crypto.randomUUID();
     try {
       return await run({ ...input, runId });
     } catch (error) {
       // Stopped by the cut before it said a word: not a turn that looked and had nothing to say.
-      if (
-        error instanceof EmptyTurnError &&
-        (await endedAtCut(input.ownerUserId, runId))
-      )
-        throw new AccountCutError();
+      if (error instanceof EmptyTurnError) {
+        if (await endedAtCut(input.ownerUserId, runId))
+          throw new AccountCutError();
+        if (await personStopped(input.ownerUserId))
+          throw new Error(TURN_CANCELLED);
+      }
       throw error;
     }
   };
+  // Without a moment its caller named, from now: a disable already lifted again when the turn has
+  // stopped still stopped it.
+  return (input) =>
+    workingFrom(
+      input.ownerUserId,
+      workingSince(input.ownerUserId) ?? Date.now(),
+      () => turn(input),
+    );
 }
 
 /**
