@@ -10,7 +10,11 @@ const REFUSALS: Record<string, string> = {
   sso_required: "你的组织要求使用单点登录。",
   account_only: "这里只能用熊宝账号登录。",
   account_not_linked:
-    "这个邮箱已经有账号了，但不是用这种方式登录的。请用原来的方式登录。",
+    "这个邮箱已经有账号了，但不是用这种方式登录的。请用原来的方式登录；如果从没登录过，请联系管理员。",
+  directory_person_inactive:
+    "公司目录里你的账号已停用或已删除，不能登录。需要恢复请联系管理员。",
+  directory_person_not_matched:
+    "这个邮箱由公司目录管理，但这次登录对不上目录里的这个人。请用公司的登录方式；如果用的就是它，请联系管理员。",
   address_not_accepted:
     "这个邮箱不能这样开账号。有邀请链接的，打开链接用邮箱注册；没有的请联系管理员。",
   access_denied: "你取消了授权，没有登录。",

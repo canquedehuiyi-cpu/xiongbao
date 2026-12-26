@@ -800,7 +800,8 @@ refused.
 | SAML                                             | The `NameID`. In Entra, set the unique user identifier to `user.objectid` as well.        |
 
 Change these before the directory sends its first people, or have it send them again afterwards. The same
-id stops somebody the directory deactivates, whichever address they arrive with. Google,
+id stops somebody the directory deactivates, whichever address they arrive with, and with a Microsoft token
+from another app too. Google,
 GitHub and Microsoft open to every tenant (`common`, `organizations`, `consumers`) are nobody's
 directory, and do not let its people in.
 
@@ -810,7 +811,24 @@ through the sign-in `SCIM_SIGN_IN_PROVIDER` names, and it carried the `externalI
 then on deactivating them there stops them here, and their XiongBao Work groups are the directory's: groups
 an administrator had set by hand are replaced. Their address stays the one they have, and somebody an
 administrator removed stays out. Whoever left and comes back under the same id gets their account back the
-same way.
+same way. Somebody deleted there whom an administrator restores here signs in again with the id the
+directory had for them, also if they never had before.
+
+Set `SCIM_SIGN_IN_PROVIDER` before the directory is connected. Until it is set the directory recognises
+nobody, and makes a second person of whoever has an account here under another address. Once it is set, what
+the directory next says of that person holds for both: deactivating or deleting them ends the sessions of
+the account they use and deny-lists its address too. After a deletion an administrator has to restore both
+addresses. These are left for an administrator:
+
+- Somebody deactivated or deleted there before the setting cannot sign in again, but stays signed in where
+  they were. Remove them here to end that.
+- If the directory gives that person another `externalId`, or the setting is changed, while they are
+  deactivated, reactivating them restores only the directory's own person. Restore the other address here.
+- With Microsoft Entra registered by OIDC, a deactivation or reactivation finds the account they use only
+  while its address is one the directory has for them. A deletion finds it by the id.
+
+Somebody who came back under a new id and signs in to one account with both is stopped by the directory
+when it has neither id active.
 
 Where nothing shows that, the directory is answered with `409`, the account is left as it is, and
 `person.provision_refused` is on the audit trail (once a day for an address, because directories keep
@@ -857,11 +875,11 @@ the older entry is deleted there. Each answer is on the audit trail with the
 administrator's name, how they checked and their note, as `person.directory_confirmed`,
 `person.directory_declined` or `person.directory_reopened`, and `person.provisioned` names who confirmed it.
 
-A sign-in that uses an address the directory manages without proving to be that person is refused with
-`directory_person_not_matched`, and one for somebody deactivated or deleted there with
-`directory_person_inactive`. With Okta or Microsoft set in the environment the first can also read
-`account_not_linked`. Each is on the audit trail as `session.refused`, with what did not match. With
-SCIM on, a registered OIDC provider also has to return an ID token.
+A company sign-in that uses an address the directory manages without proving to be that person is refused
+with `directory_person_not_matched`, and one for somebody deactivated or deleted there with
+`directory_person_inactive`. Each is on the audit trail as `session.refused`, with what did not match. With
+GitHub or Google the first usually reads `account_not_linked`, and is not on the trail. With SCIM on, a
+registered OIDC provider also has to return an ID token.
 
 **The address somebody had before** opens no new account, whether that person is still here or not.
 Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would

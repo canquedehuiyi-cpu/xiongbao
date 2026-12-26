@@ -353,6 +353,28 @@ export function scimOptions(
           state,
           await takeover.entryOf(state.userId, database),
         );
+        const { active } = state;
+        // Whoever the directory means is stopped, whatever a sign-in set up wrongly does to the rest.
+        const others = await takeover
+          .alsoTheirs(state, database)
+          .catch((error): [] => {
+            console.error(
+              JSON.stringify({
+                type: "scim-second-account-not-looked-up",
+                error: String(error),
+              }),
+            );
+            return [];
+          });
+        for (const { userId, onFile } of others) {
+          await reconcileDirectoryState(deps, { userId, active }, onFile);
+          // The plugin ends the sessions of the person it is about, and knows of no other.
+          if (!active)
+            await database.deleteMany({
+              model: "session",
+              where: [{ field: "userId", value: userId }],
+            });
+        }
       },
     },
     /*

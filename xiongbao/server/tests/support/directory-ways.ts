@@ -7,22 +7,29 @@ import {
   TENANT,
 } from "./directory-deployment";
 
-type Who = { email: string; id: string };
+/** `verified`: Microsoft says the address was, which it leaves out as a rule. */
+type Who = { email: string; id: string; verified?: boolean };
 type App = ReturnType<typeof deployment>;
 
-/** Each company sign-in: a deployment whose directory uses it, and somebody signing in there. */
+/**
+ * Each company sign-in: a deployment whose directory uses it, and somebody signing in there. `named` is
+ * whether SCIM_SIGN_IN_PROVIDER says so yet.
+ */
 export const ways = {
-  okta: async () => {
-    const app = deployment({ okta: true, signInProvider: "okta" });
+  okta: async (named = true) => {
+    const app = deployment({
+      okta: true,
+      ...(named ? { signInProvider: "okta" } : {}),
+    });
     return {
       app,
       arrive: (who: Who) => app.social("okta", okta, claimsOf(who)),
     };
   },
-  microsoft: async () => {
+  microsoft: async (named = true) => {
     const app = deployment({
       microsoft: TENANT,
-      signInProvider: "microsoft",
+      ...(named ? { signInProvider: "microsoft" } : {}),
     });
     return {
       app,
@@ -32,17 +39,18 @@ export const ways = {
           oid: who.id,
           tid: TENANT,
           email: who.email,
+          ...(who.verified ? { email_verified: true } : {}),
           name: "Regular",
         }),
     };
   },
-  acme: async () => {
-    const app = deployment({ signInProvider: "acme" });
+  acme: async (named = true) => {
+    const app = deployment(named ? { signInProvider: "acme" } : {});
     await app.registers(acme, "acme");
     return { app, arrive: (who: Who) => app.sso("acme", acme, claimsOf(who)) };
   },
-  entra: async () => {
-    const app = deployment({ signInProvider: "entra" });
+  entra: async (named = true) => {
+    const app = deployment(named ? { signInProvider: "entra" } : {});
     await app.registers(entra, "entra");
     return {
       app,
@@ -55,8 +63,8 @@ export const ways = {
         }),
     };
   },
-  saml: async () => {
-    const app = deployment({ signInProvider: "acme-saml" });
+  saml: async (named = true) => {
+    const app = deployment(named ? { signInProvider: "acme-saml" } : {});
     await app.registersSaml("acme-saml");
     return {
       app,
@@ -66,7 +74,7 @@ export const ways = {
   },
 } satisfies Record<
   string,
-  () => Promise<{
+  (named?: boolean) => Promise<{
     app: App;
     arrive: (
       who: Who,

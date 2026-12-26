@@ -19,6 +19,7 @@ import { acquireActiveSCIMUserLink } from "@better-auth/scim";
 import type { SSOOptions } from "@better-auth/sso";
 import type { DBTransactionAdapter } from "better-auth";
 import { decodeJwt } from "jose";
+import { removedAt } from "./deny-list";
 import type { DirectoryClaims } from "./directory-claims";
 
 /** Shown when the sign-in is for somebody the directory has deactivated or deleted. */
@@ -216,10 +217,48 @@ export function createDirectorySignIn(options: {
     return false;
   }
 
+  /** Whom the directory had under this very id when it deleted them. */
+  const deletedUnder = async (
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<string | undefined> =>
+    (await standing(arrival, database)) === "deleted"
+      ? (
+          await database.findOne<{ userId: string }>({
+            model: "scimIdentityTombstone",
+            where: [
+              { field: "connectionId", value: connectionId },
+              { field: "externalId", value: arrival.personId ?? "" },
+            ],
+          })
+        )?.userId
+      : undefined;
+
   /**
-   * The person the directory made whom this sign-in is, or undefined. Only somebody active there: the
+   * Whoever was deleted under this id, once an administrator has let them back in: they are the
+   * administrator's to stop from then on, and have no other way in to come back by. Not somebody the
+   * directory has under another id. That one is theirs now, and this one is given up.
+   */
+  async function letBackIn(
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<string | undefined> {
+    const userId = await deletedUnder(arrival, database);
+    if (!userId) return undefined;
+    const anew = await database.findOne({
+      model: "scimUser",
+      where: [
+        { field: "connectionId", value: connectionId },
+        { field: "userId", value: userId },
+      ],
+    });
+    return anew || (await removedAt(userId, database)) ? undefined : userId;
+  }
+
+  /**
+   * The person the directory made whom this sign-in is, or undefined. Somebody active there: the
    * plugin's own lookup, by the exact connection and id, which a change to the same person at that
-   * moment makes fail rather than miss.
+   * moment makes fail rather than miss. Or somebody it deleted who may be here all the same.
    */
   async function personOf(
     arrival: DirectoryArrival,
@@ -231,9 +270,10 @@ export function createDirectorySignIn(options: {
       { connectionId, externalId },
       { database },
     );
-    if (!link) return undefined;
+    const found = link?.userId ?? (await letBackIn(arrival, database));
+    if (!found) return undefined;
     const { notTheirs } = await claims.settled(externalId);
-    return notTheirs.includes(link.userId) ? undefined : link.userId;
+    return notTheirs.includes(found) ? undefined : found;
   }
 
   const inactive: DirectoryRefusal = {
@@ -321,13 +361,17 @@ export function createDirectorySignIn(options: {
   }
 
   /**
-   * Why somebody with an account on file may not use it: the directory has them deactivated. By their
-   * id, because the deny list is by address, and the directory can change that, or know them here
-   * under another one than they first signed in with. Somebody deleted there is on the deny list and
-   * no longer the directory's to stop: an administrator may let them back in. Unless they came back
-   * under another id: that one is theirs then, and the deny list is lifted for it, not for the old one.
+   * Why somebody with an account on file may not use it: the directory has stopped them. By their id,
+   * because the deny list is by address, and the directory can change that, or know them here under
+   * another one than they first signed in with.
    *
-   * Nor one that an administrator found to be somebody else's, however they came to be joined to it.
+   * Somebody deleted there is no longer the directory's to stop, and an administrator may let them back
+   * in. Until one does they are out of every account their sign-in opens, whichever of them the
+   * directory had: it has nothing more to say about a deleted id, so nothing would put them out later.
+   * Nor is an id it deleted good for somebody who came back under another: that one is theirs then, and the
+   * deny list is lifted for it, not for the old one.
+   *
+   * Nor an account that an administrator found to be somebody else's, however they came to be joined to it.
    */
   async function stopped(
     arrival: DirectoryArrival,
@@ -344,24 +388,26 @@ export function createDirectorySignIn(options: {
     )
       return notTheirs;
     if (isTheirs(arrival) !== true) return undefined;
-    const known = await standing(arrival, database);
-    if (known === "inactive") return inactive;
-    if (known !== "deleted") return undefined;
-    const ours = { field: "connectionId", value: connectionId };
-    const old = await database.findOne<{ userId: string }>({
-      model: "scimIdentityTombstone",
-      where: [ours, { field: "externalId", value: arrival.personId ?? "" }],
+    if ((await standing(arrival, database)) === "inactive") return inactive;
+    const old = await deletedUnder(arrival, database);
+    if (!old) return undefined;
+    const anew = await database.findOne({
+      model: "scimUser",
+      where: [
+        { field: "connectionId", value: connectionId },
+        { field: "userId", value: old },
+      ],
     });
-    const anew =
-      old &&
-      (await database.findOne({
-        model: "scimUser",
-        where: [ours, { field: "userId", value: old.userId }],
-      }));
-    return anew
+    if (anew)
+      return {
+        ...inactive,
+        reason: "the directory deleted this id, and has them under another",
+      };
+    const address = await removedAt(old, database);
+    return address
       ? {
           ...inactive,
-          reason: "the directory deleted this id, and has them under another",
+          reason: `the directory deleted this person, and nobody has restored ${address} since`,
         }
       : undefined;
   }
