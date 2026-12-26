@@ -892,6 +892,7 @@ tests/staffing-store.integration.test.ts
 tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
+tests/stopped-turns.integration.test.ts
 tests/stream-keep-alive.test.ts
 tests/stream-sign-out.test.ts
 tests/subagent-budget.test.ts

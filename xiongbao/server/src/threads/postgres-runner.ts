@@ -12,6 +12,7 @@ import {
   ɵGLOBAL_STORE,
   ɵSERVER_THREAD_OWNER,
 } from "@copilotkit/runtime/v2";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { stampTimingEvent } from "@xiongbao/toolkit/runtime/agents";
 import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import {
@@ -84,6 +85,7 @@ import {
   FLUSH_EVERY_MS,
   RunEventWriter,
 } from "./run-event-writer";
+import { stoppingForLostAccess, watchForStop } from "./stopped-runs";
 import { watched } from "./thread-viewers";
 import {
   carriedOnCardRef,
@@ -1234,6 +1236,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             return true;
           })
       : undefined;
+    /** Stopped before it got to its end (`stopped-runs.ts`); known once its stream is over. */
+    let stopped = false;
     /*
      * A round of a followed card ends here, for the card this turn hangs on or for the card it opened
      * and followed while it ran (`accept_task`): its status stays, and the card records the round and
@@ -1252,7 +1256,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           ? {
               error:
                 runErrorOf(events) ??
-                (thrown instanceof Error ? thrown.message : undefined),
+                (thrown instanceof Error ? thrown.message : undefined) ??
+                (stopped ? RUN_ENDED_EARLY : undefined),
               // Its own events, for the failure hand-over: the last of them are not stored yet.
               events,
             }
@@ -1373,6 +1378,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * queued external employee's run left open (`adoptRunnerCard`).
        */
       beginTurn(runId, entryCardRef ?? adopted);
+      const stoppedShort = watchForStop(request.agent, runId, events);
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
       try {
@@ -1391,7 +1397,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             (await isAccessRevoked(this.database, tenant)) ||
             (await cutSince())
           )
-            await super.stop({ threadId, runId, ...storeScope(threadId) });
+            await stoppingForLostAccess(() =>
+              super.stop({ threadId, runId, ...storeScope(threadId) }),
+            );
         } catch (error) {
           console.error("access check of a running turn failed", error);
         }
@@ -1438,7 +1446,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
              * deliverable that was never produced.
              */
             stopHeartbeat();
-            finish(carriedFailure(events));
+            /*
+             * Nor does it say whether the turn got to say what it had to: one that is stopped is closed as
+             * a finished one (`stopped-runs.ts`), and half an answer is not work to review either.
+             */
+            stopped = stoppedShort();
+            const failed = stopped || carriedFailure(events);
+            finish(failed);
             this.turnEnded({
               tenant,
               threadId,
@@ -1446,7 +1460,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               agentId,
               messages: request.input.messages,
               events,
-              failed: carriedFailure(events),
+              failed,
               // Explicit, not inferred from the card: a person's chat is a turn that arrived as one, and
               // an entry's own turn (a group's, a routine's, a hop to another employee) is never one.
               kind:
@@ -2000,8 +2014,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * 里的 `stopIfRevoked`），所以要先停人、再来停这些。
    * 答停下了几轮。
    *
-   * `keepOwn`：只断开熊宝账号这条登录的路时用，凭原来的登录跑着的（{@link threadSignIns}）留下；
-   * 看不出来的，包括在别的副本上跑的，一样停。
+   * `keepOwn`：只断开熊宝账号这条登录的路时用，凭原来的登录跑着的（{@link threadSignIns}）留下，看不出来的一样停。
+   * 别的副本上的，这里看不出是凭哪种登录跑的，不代它停：该停的，它那边几秒里自己会停。
    */
   async stopTenant(
     tenantId: string,
@@ -2016,7 +2030,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         )
           running.add(threadId);
       const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
-      const rows = await this.database
+      const elsewhere = this.database
         .selectDistinct({ threadId: threadRuns.threadId })
         .from(threadRunLiveness)
         .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
@@ -2030,11 +2044,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             ),
           ),
         );
-      for (const { threadId } of rows) running.add(threadId);
+      if (!keepOwn)
+        for (const { threadId } of await elsewhere) running.add(threadId);
       const stopped = await Promise.all(
         [...running]
           .filter((id) => !keepOwn || threadSignIns.get(id) !== "own")
-          .map((threadId) => this.stop({ threadId })),
+          .map((threadId) =>
+            stoppingForLostAccess(() => this.stop({ threadId })),
+          ),
       );
       return stopped.filter(Boolean).length;
     });

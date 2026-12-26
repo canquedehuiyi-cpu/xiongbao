@@ -1,4 +1,14 @@
-import { and, desc, eq, gt, isNotNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  not,
+  or,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import { appendTaskEvent } from "./events";
@@ -9,10 +19,12 @@ export const CARD_CUT_REASON =
   "熊宝账号停用或注销了，先不催员工接着做。用原来的登录跟员工说一声，或者点「再催」，就会接着做。";
 /** 断开时正跑着的那一轮收尾时，记在卡的经过里。 */
 export const ROUND_CUT = "正在做的这一轮停下了，没有做完。";
+const isCut = sql<boolean>`coalesce(${taskEvents.detail}->>'reason' = ${ACCOUNT_CUT}, false)`;
 
 /**
- * 绑着的熊宝账号断开时，还在员工手上的在跟的活都记一笔。活是凭哪种登录派的没记，看不出就停：卡和内容都不动，
- * 只是检查交付的不再自己开新的一轮催它，到点照样提醒本人（{@link heldSinceCut}）。
+ * 绑着的熊宝账号断开时，还在员工手上的在跟的活都记一笔，停在等本人许可的也算：那一轮停下以后，它又回到员工手上。活是凭
+ * 哪种登录派的没记，看不出就停：卡和内容都不动，只是检查交付的不再自己开新的一轮催它，到点照样提醒本人
+ * （{@link heldSinceCut}）。
  *
  * 在这个人自己的帧里、和断开同一笔事务里调。`only`：只记这一件，断开以后才跟起来的（`Delivery.track`）。
  */
@@ -28,7 +40,7 @@ export async function holdCards(
       and(
         eq(tasks.tenantId, tenantId),
         eq(tasks.tracked, true),
-        eq(tasks.status, "running"),
+        inArray(tasks.status, ["running", "needs_action"]),
         only === undefined ? undefined : eq(tasks.id, only),
       ),
     )
@@ -44,8 +56,46 @@ export async function holdCards(
 }
 
 /**
- * 断开以后，这件活还没人接着做过。断开时正跑着的那一轮随后收尾不算（它收尾也记这个 `reason`，从最后一笔算起）；
- * 本人在卡上做了什么，或者又跑完一轮，就照常检查交付。账号恢复或换绑了也一样，不自己接上。
+ * 断开停下的那一轮收尾时问：断开记过以后、它停下以前，才接过来的活，断开没看见，在这里补记。断开看见过的（接下或派出以后
+ * 已经记过一笔）不再记：本人可能又动过了。本人派的、别的一轮接下的，也不归这一轮记。
+ */
+export async function holdUnseen(
+  transaction: Pick<Database, "select" | "update" | "insert">,
+  tenantId: string,
+  taskId: string,
+  runId: string,
+): Promise<boolean> {
+  const [last] = await transaction
+    .select({ kind: taskEvents.kind })
+    .from(taskEvents)
+    .where(
+      and(
+        eq(taskEvents.tenantId, tenantId),
+        eq(taskEvents.taskId, taskId),
+        or(
+          and(
+            eq(taskEvents.kind, "accepted"),
+            sql`${taskEvents.detail}->>'runId' = ${runId}`,
+          ),
+          and(
+            eq(taskEvents.kind, "dispatched"),
+            sql`${taskEvents.actor} not like 'user:%'`,
+          ),
+          and(eq(taskEvents.kind, "run_failed"), isCut),
+        ),
+      ),
+    )
+    .orderBy(desc(taskEvents.createdAt))
+    .limit(1);
+  if (!last || last.kind === "run_failed") return false;
+  await holdCards(transaction, tenantId, taskId);
+  return await heldSinceCut(transaction, tenantId, taskId);
+}
+
+/**
+ * 断开以后，这件活还没人接着做过。断开时正跑着的那一轮被停下，随后收尾不算（它收尾也记这个 `reason`，从最后一笔算起）；
+ * 它没被停下、照常跑完了，是原来的登录安排的，这件活也就是，照常检查交付。本人在卡上做了什么，或者又跑完一轮，也照常检查。
+ * 账号恢复或换绑了也一样，不自己接上。
  */
 export async function heldSinceCut(
   database: Pick<Database, "select">,
@@ -59,13 +109,7 @@ export async function heldSinceCut(
   const [cut] = await database
     .select({ at: taskEvents.createdAt, detail: taskEvents.detail })
     .from(taskEvents)
-    .where(
-      and(
-        line,
-        eq(taskEvents.kind, "run_failed"),
-        sql`${taskEvents.detail}->>'reason' = ${ACCOUNT_CUT}`,
-      ),
-    )
+    .where(and(line, eq(taskEvents.kind, "run_failed"), isCut))
     .orderBy(desc(taskEvents.createdAt))
     .limit(1);
   if (!cut) return false;
@@ -81,7 +125,10 @@ export async function heldSinceCut(
           sql`${taskEvents.actor} like 'user:%'`,
           and(
             isNotNull(runId),
-            sql`${runId} is distinct from ${cut.detail.round ?? null}::text`,
+            or(
+              sql`${runId} is distinct from ${cut.detail.round ?? null}::text`,
+              and(eq(taskEvents.kind, "run_ended"), not(isCut)),
+            ),
           ),
         ),
       ),

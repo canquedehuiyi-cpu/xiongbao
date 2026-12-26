@@ -183,6 +183,26 @@ test("跨副本 isRunning、onlyOnIdleThread 准入与跨租户 RLS 隔离", asy
   expect(rejected).toBeInstanceOf(ThreadBusyError);
 });
 
+test("停下一个人的每一轮：整个停用时，别的副本上的也去停；只断开熊宝账号时不代它停，它是凭哪种登录跑的只有它那边知道", async () => {
+  const asked: { tenantId: string; threadId: string }[] = [];
+  const runnerB = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    {
+      publishRemoteStop: async (target) => {
+        asked.push(target);
+        return true;
+      },
+    },
+  );
+  expect(await runnerB.stopTenant(tenantA, { keepOwn: true })).toBe(0);
+  expect(asked).toEqual([]);
+  expect(await runnerB.stopTenant(tenantA)).toBe(1);
+  expect(asked).toEqual([{ tenantId: tenantA, threadId: threadLive }]);
+});
+
 test("本进程刚结束的轮次，最后一笔写入还在路上时，isRunning 等它落库再答：落库后线程空闲", async () => {
   /*
    * 外部员工排队的那一句回答跑完，电脑一回来就要接着开排队的轮次（`createAcpTurnStarter` 先问

@@ -518,8 +518,7 @@ const belongingsOf = (userId: string) =>
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 const signInDeps: Parameters<typeof configureSignIn>[0] = {
   database,
-  sessionOf: async (headers) =>
-    (await asPlatform(() => auth.api.getSession({ headers })))?.session ?? null,
+  signedIn: (headers) => asPlatform(() => auth.api.getSession({ headers })),
 };
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);

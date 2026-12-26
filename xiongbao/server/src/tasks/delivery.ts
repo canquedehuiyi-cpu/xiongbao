@@ -27,6 +27,7 @@ import {
   CARD_CUT_REASON,
   heldSinceCut,
   holdCards,
+  holdUnseen,
   ROUND_CUT,
 } from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
@@ -947,14 +948,16 @@ export function createDelivery(database: Database): Delivery {
       const endedByCut = await endedAtCut(tenantId, round.runId);
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          // 断开时停下的一轮照常收尾，看着像做完了。卡上还是写断开的原因，也不算断开以后又跑过一轮。
+          // 断开时停下的：卡上写断开的原因，等本人看过再接着做。赶在停下以前自己说完的，照实记说完了，卡一样等着。
           const cut =
-            endedByCut && (await heldSinceCut(transaction, tenantId, taskId));
-          const error = cut
-            ? CARD_CUT_REASON
-            : round.failed
-              ? (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS)
-              : null;
+            endedByCut &&
+            ((await heldSinceCut(transaction, tenantId, taskId)) ||
+              (await holdUnseen(transaction, tenantId, taskId, round.runId)));
+          const error = !round.failed
+            ? null
+            : cut
+              ? CARD_CUT_REASON
+              : (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS);
           /*
            * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
            * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
@@ -970,7 +973,11 @@ export function createDelivery(database: Database): Delivery {
           const [card] = await transaction
             .update(tasks)
             .set({
-              lastError: error,
+              lastError:
+                cut && error === null
+                  ? // Handed in, it waits for the person as any other does; not yet, it waits to be looked at.
+                    sql`case when ${tasks.status} = 'awaiting_review' then null else ${CARD_CUT_REASON} end`
+                  : error,
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),
@@ -1007,7 +1014,10 @@ export function createDelivery(database: Database): Delivery {
             actor: "system",
             detail:
               error === null
-                ? { runId: round.runId }
+                ? {
+                    runId: round.runId,
+                    ...(cut ? { reason: ACCOUNT_CUT } : {}),
+                  }
                 : {
                     runId: round.runId,
                     ...(cut

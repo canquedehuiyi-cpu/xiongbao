@@ -40,6 +40,7 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
+import { assertSaidAll } from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -47,7 +48,6 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
-import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -76,9 +76,9 @@ export const serverTurnAnswered: TurnAnswered = async ({
     runId: runRef ?? runId,
     ...(observedModel ? { observedModel } : {}),
   });
-  // Stopped by the cut of its person's 熊宝 account, it ends like one that answered, with whatever it
-  // had said so far. Every caller hears it did not finish, rather than sending half an answer on.
-  if (await endedAtCut(ownerUserId, runId)) throw new AccountCutError();
+  // Stopped because its person's access went, it ends like one that answered, with whatever it had said
+  // so far. Every caller hears it did not finish, rather than sending half an answer on.
+  await assertSaidAll({ runId, ownerUserId, agentId });
   return { attachments: producedAttachments(added) };
 };
 
@@ -161,12 +161,13 @@ export function createTurnRunner(
     try {
       return await run({ ...input, runId });
     } catch (error) {
-      // Stopped by the cut before it said a word: not a turn that looked and had nothing to say.
-      if (
-        error instanceof EmptyTurnError &&
-        (await endedAtCut(input.ownerUserId, runId))
-      )
-        throw new AccountCutError();
+      // Stopped before it said a word: not a turn that looked and had nothing to say.
+      if (error instanceof EmptyTurnError)
+        await assertSaidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        });
       throw error;
     }
   };

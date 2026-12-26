@@ -1515,7 +1515,7 @@ await startupLifecycle.run(async (startup) => {
     database,
     accountOnly: config.xiongbaoAccount?.only === true,
     initialAdminEmails: config.auth?.initialAdminEmails ?? [],
-    sessionOf: async (headers) => (await sessionFor(headers))?.session ?? null,
+    signedIn: (headers) => sessionFor(headers),
   });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({

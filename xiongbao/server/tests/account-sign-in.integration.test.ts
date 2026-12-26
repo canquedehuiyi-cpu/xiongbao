@@ -8,10 +8,11 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { type Observable, ReplaySubject } from "rxjs";
+import { firstValueFrom, type Observable, ReplaySubject, toArray } from "rxjs";
 import { moveToTeam } from "../src/agents/profile-store";
 import { createWakeUpRunner, createWakeUpStore } from "../src/agents/wake-up";
 import { createAuth } from "../src/auth";
+import { withEntraBearer } from "../src/auth/entra";
 import { createAutomationStore } from "../src/automations/store";
 import type { DeploymentConfig } from "../src/config";
 import { createDatabase } from "../src/db/client";
@@ -57,6 +58,7 @@ import {
   runAsTenant,
 } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { asPersonChat } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
 import {
   AccountRefusedError,
@@ -112,6 +114,15 @@ const auth = createAuth(
   } as unknown as DeploymentConfig,
   database,
 );
+/** 凭公司账号的令牌来的（`auth/entra.ts`）：令牌真假由那边的测试管，这里令牌就是这个人的 id。 */
+const withCompanyTokens = withEntraBearer(auth, {
+  sessionFrom: async (headers) => {
+    const id = headers.get("authorization");
+    return id
+      ? { user: { id, email: `${id}@signin.test`, name: "", image: null } }
+      : null;
+  },
+});
 const accountSessions = createAccountSessions(auth);
 const automationStore = createAutomationStore(database);
 const routineStore = createRoutineStore(database);
@@ -133,9 +144,8 @@ const signIns = (accountOnly: boolean, initialAdminEmails: string[] = []) =>
     database,
     accountOnly,
     initialAdminEmails,
-    sessionOf: async (headers) =>
-      (await asPlatform(() => auth.api.getSession({ headers })))?.session ??
-      null,
+    signedIn: (headers) =>
+      asPlatform(() => withCompanyTokens.api.getSession({ headers })),
   });
 
 let release: (() => Promise<void>) | undefined;
@@ -613,6 +623,62 @@ test("正在答的：凭邮箱登录的留下，熊宝的和看不出的停", as
   expect(turns.mail.ended).toBe(false);
   expect(await runner.stopTenant(who.id)).toBe(1);
   await until(() => turns.mail.ended);
+});
+
+test("凭公司账号的令牌来的人：算原来的登录，熊宝账号断开以后照常对话", async () => {
+  const who = await person();
+  await link(who);
+  await disconnect(who);
+  const runner = new PostgresAgentRunner(database);
+  const chat = (headers: Record<string, string>) => {
+    const threadId = `token-${randomUUID()}`;
+    const runId = randomUUID();
+    const agent = new Scripted();
+    agent.agentId = "worker";
+    agent.threadId = threadId;
+    const message = { id: runId, role: "user", content: "说" } as Message;
+    agent.setMessages([message]);
+    agent.stream.next({
+      type: EventType.RUN_STARTED,
+      threadId,
+      runId,
+    } as BaseEvent);
+    agent.stream.complete();
+    return withRequestSignIn(new Headers(headers), () =>
+      runAsTenant(who.id, async () => {
+        const via = await arrangedNow(who.id);
+        const events = await asPersonChat(() =>
+          firstValueFrom(
+            runner
+              .run({
+                threadId,
+                agent,
+                input: {
+                  runId,
+                  threadId,
+                  state: {},
+                  tools: [],
+                  context: [],
+                  forwardedProps: {},
+                  messages: [message],
+                } as unknown as RunAgentInput,
+              })
+              .pipe(toArray()),
+          ),
+        ).catch((error: Error) => error.message);
+        return { via, ran: Array.isArray(events) };
+      }),
+    );
+  };
+  expect(await chat({ authorization: who.id })).toEqual({
+    via: "own",
+    ran: true,
+  });
+  // 登录已经在断开时删掉的，照样不开始。
+  expect(await chat({ cookie: "gone" })).toEqual({
+    via: "unknown",
+    ran: false,
+  });
 });
 
 /** 恢复入口，和网页请求走同一条路。 */
