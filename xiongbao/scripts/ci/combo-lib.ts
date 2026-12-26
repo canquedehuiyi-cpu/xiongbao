@@ -118,10 +118,11 @@ async function aigc(path: string, request: Request): Promise<Response> {
     data: path === "entitlement" ? { plan: "free", expiresAt: null } : account,
   });
 }
-/** 假的员工电脑：屏幕和终端两种连接，隔一秒发一条，记着现在连着几条。 */
+/** 假的员工电脑：屏幕和终端两种连接，隔一秒发一条，记着现在连着几条、收到过什么。 */
 export const computerToken = hex();
 type Inward = { path: string; timer?: Timer };
 export const inward = new Set<Inward>();
+export const typed: string[] = [];
 export const standIns = Bun.serve<Inward>({
   hostname: "0.0.0.0",
   port: 0,
@@ -134,7 +135,7 @@ export const standIns = Bun.serve<Inward>({
       tell();
       ws.data.timer = setInterval(tell, 1000);
     },
-    message() {},
+    message: (_ws, said) => void typed.push(String(said)),
     close(ws) {
       clearInterval(ws.data.timer);
       inward.delete(ws.data);
