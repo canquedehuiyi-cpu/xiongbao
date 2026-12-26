@@ -193,7 +193,7 @@ describe("the trial", () => {
     const { describeStanding } = await import(join(out, "ui", "start.js"));
     for (const standing of ["other", "unsure"]) {
       const { warning } = describeStanding(standing, { state: "online" });
-      expect(warning).toContain("以前在这里添加过的文件夹都还留着");
+      expect(warning).toContain("别的账号在这里添加过的文件夹不会给这个账号用");
       expect(warning).not.toContain("应用");
     }
   });
