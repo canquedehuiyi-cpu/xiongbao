@@ -18,7 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4, 5, 6]
+        disk: [busy, quiet]
+        fsync: ["on", "off"]
+        copy: [1, 2]
     services:
       postgres:
         image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
@@ -69,6 +71,7 @@ jobs:
             "log_autovacuum_min_duration = 0" "log_checkpoints = on" "log_connections = on"; do
             $P -q -c "ALTER SYSTEM SET $set"
           done
+          if [ "${{ matrix.fsync }}" = off ]; then $P -c 'ALTER SYSTEM SET fsync = off' -c 'ALTER SYSTEM SET synchronous_commit = off' -c 'ALTER SYSTEM SET full_page_writes = off'; fi
           $P -c 'select pg_reload_conf()' -c 'show jit' -c 'select pg_jit_available()' -c 'show fsync'
       - name: Shard 2, with a sample of what the database is doing twice a second
         env:
@@ -78,12 +81,18 @@ jobs:
             psql -h 127.0.0.1 -U xiongbao -d postgres -Atc "select clock_timestamp()::time(1), pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), round(extract(epoch from clock_timestamp()-xact_start)::numeric,1), left(regexp_replace(query,'\s+',' ','g'),160) from pg_stat_activity where backend_type='client backend' and pid<>pg_backend_pid() and xact_start < clock_timestamp()-interval '400 milliseconds'"
             sleep 0.5
           done) > "$RUNNER_TEMP/activity.log" 2>&1 &
+          if [ "${{ matrix.disk }}" = busy ]; then
+            # What a slow runner still has to write when the tests start: the dependencies just installed.
+            (n=0; while :; do n=$((n+1)); cp -r node_modules "$RUNNER_TEMP/again-$((n % 3))-$n"; rm -rf "$RUNNER_TEMP/again-$(((n + 1) % 3))-"*; done) > /dev/null 2>&1 &
+            busy=$!; (sleep 45; kill $busy) &
+          fi
           vmstat -t 1 > "$RUNNER_TEMP/vmstat.log" 2>&1 &
           bash scripts/ci/run-tests.sh "$PWD" server "$RUNNER_TEMP/head.log" 2 "$PWD" || echo "tests failed"
       - name: What was slow
         if: always()
         run: |
           echo "--- tests over 700 ms"; sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/head.log" | grep -E '^\((pass|fail)\).*\[([7-9][0-9]{2}|[0-9]{4,})\.[0-9]+ms\]|^\(fail\)|^Ran ' | cut -c1-220
+          echo "--- commits"; docker logs ${{ job.services.postgres.id }} 2>&1 | grep -a 'statement: COMMIT' | grep -aoE '^.{23}|duration: [0-9]+' | paste - - | sort -k4 -n -r | awk 'NR<=12{print} {n+=1} END{print n+0, "commits over 150 ms"}'
           echo "--- open for over 400 ms"; cut -c1-300 "$RUNNER_TEMP/activity.log" | head -400
-          echo "--- machine"; awk 'NR<3 || $14>20 || $16>5 || $17>5' "$RUNNER_TEMP/vmstat.log" 2>/dev/null | head -150
+          echo "--- machine"; awk 'NR<3 || $10>60000 || $16>5' "$RUNNER_TEMP/vmstat.log" 2>/dev/null | head -150
           echo "--- database"; docker logs ${{ job.services.postgres.id }} 2>&1 | grep -aE -A25 'duration: |still waiting|acquired .*Lock|checkpoint' | cut -c1-260 | head -900
