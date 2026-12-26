@@ -18,6 +18,7 @@
  * THE TENANT comes from the claimed automation row (D12: tenant = owner), never from a default.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
@@ -276,11 +277,7 @@ export function createWakerAutomationExecutor(
     }
 
     async function closeCard(
-      input: {
-        failed?: boolean;
-        stopped?: boolean;
-        deliverableRef?: unknown;
-      } = {},
+      input: { failed?: boolean; deliverableRef?: unknown } = {},
     ) {
       if (!carded || !board) return;
       try {
@@ -528,6 +525,8 @@ export function createWakerAutomationExecutor(
       ({ replyText, ...produced } = await (signIn
         ? withWorkSignIn(ownerUserId, signIn.via, turn)
         : turn()));
+      // Stopped half-way by its person: what it had said is not this firing's result.
+      if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         await store.finishFiring(firing.id, "waiting", error.message);
@@ -542,10 +541,7 @@ export function createWakerAutomationExecutor(
     await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
-    await closeCard({
-      ...(deliverableRef ? { deliverableRef } : {}),
-      stopped: produced.stopped,
-    });
+    await closeCard(deliverableRef ? { deliverableRef } : {});
   }
 
   /*

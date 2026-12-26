@@ -22,6 +22,7 @@
  * within a firing never sees the routine that fails cleanly, once, every single night.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
@@ -418,6 +419,8 @@ export function createRoutineRunner(options: {
         ({ replyText, ...produced } = await (signIn
           ? withWorkSignIn(ownerUserId, signIn.via, turn)
           : turn()));
+        // Stopped half-way by its person: what it had said is not this firing's result.
+        if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
       } catch (error) {
         if (error instanceof HeadlessToolSuspension) {
           await routineStore.finishRun(
@@ -540,8 +543,6 @@ export function createRoutineRunner(options: {
             runRef: routineRunId,
             // What the firing drew or handed over, for the person who opens 查收结果 (spec A9).
             deliverableRef: deliverableRefOf(produced),
-            // Stopped by its person half-way: their own doing, so no failed firing, but nothing to review.
-            stopped: produced.stopped,
           })
           .catch((boardError) =>
             console.error(

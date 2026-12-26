@@ -29,6 +29,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
@@ -222,18 +223,15 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     tenantId: string,
     runId: string,
     failed: boolean,
-    stopped = false,
   ) => {
     try {
-      const deliverableRef =
-        failed || stopped
-          ? undefined
-          : await autoDeliverable(deps, tenantId, runId, log);
+      const deliverableRef = failed
+        ? undefined
+        : await autoDeliverable(deps, tenantId, runId, log);
       await deps.board.finished({
         tenantId,
         runRef: runId,
         failed,
-        stopped,
         onlyUnsettled: true,
         ...(deliverableRef ? { deliverableRef } : {}),
       });
@@ -331,7 +329,9 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         // A round of the card the person handed over: no page is drawing for it (`asBoardTurn`).
         boardCard: true,
       });
-      if (carded) await closeCard(tenantId, runId, false, result.stopped);
+      // Stopped half-way by its person: not finished, and half a reply is not said as one.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
+      if (carded) await closeCard(tenantId, runId, false);
       await say(actor, channel, runId, `${bot.name}：${result.replyText}`);
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {

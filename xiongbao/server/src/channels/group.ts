@@ -1896,8 +1896,7 @@ export function createGroupConversations(deps: {
     turn: Pick<GroupTurn, "ownerUserId" | "channelId">,
     agentId: string,
     runId: string,
-    /** `stopped`: its person stopped it half-way, so there is nothing to review (`TaskProjector.finished`). */
-    ended: boolean | "stopped",
+    failed: boolean,
     /**
      * The card this turn is a round of, and what the round said (its reply, or why it failed). A
      * followed card -- one this turn hung on, or the card it opened and followed while it ran -- keeps
@@ -1911,8 +1910,6 @@ export function createGroupConversations(deps: {
     afterDecision = false,
   ): Promise<void> {
     if (!deps.board) return;
-    const stopped = ended === "stopped";
-    const failed = ended !== false;
     const logged = (error: unknown) =>
       console.error(
         JSON.stringify({
@@ -1946,7 +1943,7 @@ export function createGroupConversations(deps: {
       await deps.board.finished({
         tenantId: turn.ownerUserId,
         runRef: runId,
-        ...(stopped ? { stopped } : { failed }),
+        failed,
         ...(deliverableRef ? { deliverableRef } : {}),
         ...(afterDecision ? { keepFailed: true } : {}),
       });
@@ -1959,7 +1956,7 @@ export function createGroupConversations(deps: {
         runId,
         failed,
         ...(failed
-          ? { error: stopped ? RUN_ENDED_EARLY : round.said }
+          ? { error: round.said }
           : { firstSentence: firstSentenceOf(round.said ?? "") }),
       });
     } catch (error) {
@@ -2254,6 +2251,8 @@ export function createGroupConversations(deps: {
         }),
       );
       await writing;
+      // Its person stopped it half-way: a failure on its row and card, and no Bot it named is started.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       /*
        * A detached turn (an external employee's, `createAcpGroupTurn`) answers only this server's own
        * notice that it started: nothing of anyone's to hold back. Its real answer is gated when it is
@@ -2327,7 +2326,7 @@ export function createGroupConversations(deps: {
           cardTurn,
           agentId,
           runId,
-          result.stopped ? "stopped" : false,
+          false,
           round(result.replyText),
         );
       saved = true;
@@ -2878,6 +2877,17 @@ export function createGroupConversations(deps: {
             : earlierThought,
         ),
       });
+      const endUnfinished = async (reason: string) => {
+        await deps.store.finish(row.id, reason, "failed", allMarks());
+        await closeCard(
+          { ownerUserId: row.ownerUserId, channelId: row.channelId },
+          agentId,
+          runIdFor(row.id),
+          true,
+        );
+        // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
+        await announceTranscript(row.channelId).catch(() => undefined);
+      };
       try {
         const outcome = await run({
           onToolCall: ({ name, args }) => {
@@ -2892,6 +2902,12 @@ export function createGroupConversations(deps: {
             if (mark) resumedMarks.push(mark);
           },
         });
+        // Stopped half-way by its person, as in `runBot`. Not thrown: whoever carries turns on would
+        // take it for one to try again.
+        if (outcome.stopped) {
+          await endUnfinished(RUN_ENDED_EARLY);
+          return { replyText: "", stopped: true };
+        }
         /*
          * The resumed reply is a reply like any other: with other people in the group, it waits on
          * the owner's permission before they read it, exactly as `runBot` holds one. Its words come
@@ -2935,7 +2951,7 @@ export function createGroupConversations(deps: {
           { ownerUserId: row.ownerUserId, channelId: row.channelId },
           agentId,
           runIdFor(row.id),
-          outcome.stopped ? "stopped" : false,
+          false,
           undefined,
           true,
         );
@@ -2983,22 +2999,10 @@ export function createGroupConversations(deps: {
             ...allMarks(),
           });
         // Suspended again: the new ask parked the card, and it stays there until that is answered.
-        else {
-          await deps.store.finish(
-            row.id,
+        else
+          await endUnfinished(
             error instanceof Error ? error.message : String(error),
-            "failed",
-            allMarks(),
           );
-          await closeCard(
-            { ownerUserId: row.ownerUserId, channelId: row.channelId },
-            agentId,
-            runIdFor(row.id),
-            true,
-          );
-          // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
-          await announceTranscript(row.channelId).catch(() => undefined);
-        }
         throw error;
       }
     },

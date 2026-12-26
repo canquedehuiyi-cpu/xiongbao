@@ -959,6 +959,53 @@ describe("where a task stands", () => {
     );
   });
 
+  test("a turn its person stopped half-way is not run again and reads failed, not ready for review; Try again runs it", async () => {
+    const { owner, item } = await seed();
+    let runs = 0;
+    const stopped = createTaskRunner({
+      database,
+      store: taskStore,
+      channels: channelStore,
+      actorFor,
+      queue,
+      owner: `${prefix}-stopped`,
+      scopeFor,
+      runTask: createTaskTurn({
+        channels: channelStore,
+        actorFor,
+        runTurn: async () => {
+          runs += 1;
+          return { replyText: "Let me look first.", stopped: true };
+        },
+      }),
+      retryMs: 0,
+    });
+    const task = await runAsTenant(owner.id, async () =>
+      stopped.startFromItem({
+        ownerUserId: owner.id,
+        item: await proactive.resolveSuggestion(owner.id, item.id, "started"),
+      }),
+    );
+    await stopped.idle();
+    await stopped.sweep();
+    await stopped.idle();
+    expect(runs).toBe(1);
+    expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+      status: "failed",
+      failure: "the run was stopped",
+    });
+
+    script = (input) => reply(input, "The reply to Sam is drafted.");
+    expect((await call(owner.id, `/${task.id}/again`, "POST")).status).toBe(
+      200,
+    );
+    await tasks.idle();
+    expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+      status: "ready_for_review",
+      failure: null,
+    });
+  });
+
   test("marked done reads resolved, and a turn accepted after it reopens it", async () => {
     const { owner, item } = await seed();
     script = providerDown;

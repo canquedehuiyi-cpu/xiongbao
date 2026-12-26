@@ -6,7 +6,12 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { CUT_OFF_BEFORE_START } from "@xiongbao/shared/approval-outcomes";
-import { HeadlessToolsMiddleware, stopSignal } from "../src/headless-tools";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import {
+  type HeadlessToolContext,
+  HeadlessToolsMiddleware,
+  stopSignal,
+} from "../src/headless-tools";
 import { TURN_LIMITS, toolSegmentsFor } from "../src/limits";
 
 /*
@@ -201,6 +206,7 @@ test("a tool that stops with its outcome unknown says so in a field, and an ordi
 
 test("a stop that lands while a tool runs is kept: that tool's answer stands, nothing starts after it", async () => {
   const run: string[] = [];
+  const heard: unknown[] = [];
   let requests = 0;
   const agent = new HttpAgent({
     agentId: "bot",
@@ -234,9 +240,13 @@ test("a stop that lands while a tool runs is kept: that tool's answer stands, no
       description: name,
       parameters: { type: "object", properties: {} },
     },
-    execute: async () => {
+    execute: async (
+      _args: unknown,
+      { signal, stopped }: HeadlessToolContext,
+    ) => {
       run.push(name);
       then?.();
+      heard.push([signal.aborted, stopped?.aborted]);
       return `${name} done`;
     },
   });
@@ -257,6 +267,8 @@ test("a stop that lands while a tool runs is kept: that tool's answer stands, no
     .catch(() => undefined);
 
   expect(run).toEqual(["first"]);
+  // It hears of the stop, for one that only waits, and its result is still wanted, for one that acts.
+  expect(heard).toEqual([[false, true]]);
   expect(requests).toBe(1);
   expect(
     events.flatMap((event) =>
@@ -266,6 +278,8 @@ test("a stop that lands while a tool runs is kept: that tool's answer stands, no
     "first done",
     JSON.stringify({ ok: false, error: CUT_OFF_BEFORE_START }),
   ]);
-  // No error of its own: whoever runs the turn stopped it, and would try a failed one again.
-  expect(events.at(-1)?.type).toBe(EventType.TOOL_CALL_RESULT);
+  expect(events.at(-1)).toMatchObject({
+    type: EventType.RUN_ERROR,
+    message: RUN_ENDED_EARLY,
+  });
 });

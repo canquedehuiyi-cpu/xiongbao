@@ -12,6 +12,7 @@
  */
 
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { TurnAnswered, TurnScope } from "@xiongbao/toolkit/ports";
 import {
@@ -49,6 +50,7 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
+import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -176,6 +178,14 @@ export function createTurnRunner(
         }))
       )
         return { replyText: RUN_ENDED_EARLY, stopped: true };
+      // Parked for its person just as the cut ended that wait (`computer/account-cut.ts`): recorded as
+      // waiting, it would wait for good, since nothing answers a wait that is over.
+      if (
+        error instanceof HeadlessToolSuspension &&
+        (error.waiting.waitId || error.waiting.signInRequestId) &&
+        (await endedAtCut(input.ownerUserId, runId))
+      )
+        throw new AccountCutError();
       throw error;
     }
   };

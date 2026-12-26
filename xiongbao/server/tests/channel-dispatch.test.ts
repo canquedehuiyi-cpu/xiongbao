@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { Hono } from "hono";
 import type { AgentActor } from "../src/agents/profile-types";
 import type { AppVariables } from "../src/auth/guards";
@@ -308,7 +309,7 @@ test("the worker runs the coworker named, on the channel's thread, in the claime
   expect(await service.sweep()).toBe(false);
 });
 
-test("a turn its person stopped half-way leaves nothing to review, and what it said is still said", async () => {
+test("a turn its person stopped half-way is said not to be finished, and its half reply is not passed on", async () => {
   const { service, cards, said } = harness({
     runTurn: async () => ({ replyText: "先看了第三条", stopped: true }),
   });
@@ -319,7 +320,9 @@ test("a turn its person stopped half-way leaves nothing to review, and what it s
   });
   await service.sweep();
   expect(cards.get(taskId)?.status).toBe("failed");
-  expect(said.map(({ text }) => text)).toEqual(["阿审：先看了第三条"]);
+  expect(said.map(({ text }) => text)).toEqual([
+    `阿审 没有完成这次任务：${RUN_ENDED_EARLY}`,
+  ]);
 });
 
 test("a turn that stops for an approval parks the card in 需要操作", async () => {

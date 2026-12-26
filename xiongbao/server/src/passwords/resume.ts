@@ -1,3 +1,4 @@
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, sql } from "drizzle-orm";
 import { arrangedBy } from "../approvals/arranged-by";
@@ -61,7 +62,7 @@ export function createWaitResumer(deps: {
     messageId: string;
     /** What the turn waited on, for a group to find the row that waits. */
     waitKey: string;
-  }): Promise<{ replyText?: string }>;
+  }): Promise<{ replyText?: string; stopped?: true }>;
   recordReply(input: {
     ownerUserId: string;
     channelId: string;
@@ -119,7 +120,7 @@ export function createWaitResumer(deps: {
         throw new AccountCutError(STARTED_TURN_CUT_REASONS.not_done);
       }
     };
-    let outcome: { replyText?: string } = {};
+    let outcome: { replyText?: string; stopped?: true } = {};
     let stoppedAgain: HeadlessToolSuspension | undefined;
     // The person's 熊宝 account was cut while the turn was carried on: it is not tried again.
     let cut: string | undefined;
@@ -166,6 +167,8 @@ export function createWaitResumer(deps: {
         text: cut,
         messageId: `${messageId}:cut`,
       });
+    // Cut, or stopped half-way by its person.
+    const undone = cut ?? (outcome.stopped ? RUN_ENDED_EARLY : undefined);
     // A routine firing that was waiting on this is finished now, as after an approval, or waits on.
     await deps.database
       .update(routineRuns)
@@ -173,9 +176,9 @@ export function createWaitResumer(deps: {
         stoppedAgain
           ? { waiting: stoppedAgain.waiting, error: stoppedAgain.message }
           : {
-              status: cut ? "failed" : "succeeded",
+              status: undone ? "failed" : "succeeded",
               finishedAt: new Date(),
-              error: cut ?? null,
+              error: undone ?? null,
               waiting: null,
             },
       )

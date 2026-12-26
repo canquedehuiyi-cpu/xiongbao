@@ -58,7 +58,10 @@ import { EventType } from "@ag-ui/client";
 import { NOT_RUN_WHILE_WAITING } from "@xiongbao/shared/approval-outcomes";
 import { NOT_SHOWN } from "@xiongbao/shared/component-markers";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
-import { routineTimeoutMessage } from "@xiongbao/shared/run-stop";
+import {
+  routineTimeoutMessage,
+  runStopReasonOf,
+} from "@xiongbao/shared/run-stop";
 import { waitingIn } from "@xiongbao/shared/waiting";
 import type { Observable } from "rxjs";
 import type { ApprovalContinuation } from "./continuation";
@@ -184,8 +187,9 @@ export type TurnRunner = (input: {
   /** Attachment ids the Bot's own messages carried in this turn. */
   attachments?: string[];
   /**
-   * Its person stopped the turn before it was finished: `replyText` is as far as it had got. Not a
-   * failure to try again -- they stopped it -- but not work to review either.
+   * Its person stopped the turn before it was finished: `replyText` is as far as it had got. Whoever
+   * asked for the turn records it as not finished and passes no half answer on; not thrown, because it
+   * is not a failure to try again -- they stopped it.
    */
   stopped?: true;
 }>;
@@ -1214,6 +1218,14 @@ export function createTurnRunner(options: {
                 "message" in event && typeof event.message === "string"
                   ? event.message
                   : "The routine's turn failed.";
+              // Stopped from this end, a Bot that holds tools ends this way. Not a failure to try again:
+              // the host says in `answered` that it did not finish.
+              if (
+                answered &&
+                stoppedAgent.aborted &&
+                runStopReasonOf(message)?.reason === "ended_early"
+              )
+                return;
               terminal = new Error(message);
               terminal.name = "RoutineTurnRunError";
               // The sender's code, so a reader can tell whose refusal this was (`wire-codes.ts`).

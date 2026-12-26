@@ -87,7 +87,11 @@ import {
   FLUSH_EVERY_MS,
   RunEventWriter,
 } from "./run-event-writer";
-import { stoppingForLostAccess, watchForStop } from "./stopped-runs";
+import {
+  onlyStopped,
+  stoppingForLostAccess,
+  watchForStop,
+} from "./stopped-runs";
 import { watched } from "./thread-viewers";
 import {
   carriedOnCardRef,
@@ -1262,11 +1266,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             }
           : { firstSentence: firstSentenceOf(replyTextOf(events)) }),
       });
+    /** Whether it broke, rather than was stopped: a stop leaves an error of its own in some streams. */
+    const broke = () =>
+      carriedFailure(events) && !onlyStopped(runId, runErrorOf(events) ?? "");
     /** Stopped, not broken: a question or an approval it left open is still waited on. */
     const closed = (failed: boolean) =>
-      failed && stopped && !carriedFailure(events)
-        ? { stopped: true }
-        : { failed };
+      failed && stopped && !broke() ? { stopped: true } : { failed };
     const finish = (failed: boolean, thrown?: unknown) => {
       /*
        * The cards taken on during this turn (`accept_task`, `tasks/turn-cards.ts`): above all the card
@@ -1455,7 +1460,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
              * a finished one (`stopped-runs.ts`), and half an answer is not work to review either.
              */
             stopped = watch.short();
-            const failed = stopped || carriedFailure(events);
+            const failed = stopped || broke();
             finish(failed);
             this.turnEnded({
               tenant,

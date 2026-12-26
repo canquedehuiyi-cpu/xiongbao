@@ -18,7 +18,11 @@ import {
 } from "@ag-ui/client";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
-import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
+import {
+  type HeadlessTool,
+  HeadlessToolsMiddleware,
+  stopSignal,
+} from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray } from "drizzle-orm";
 import { EMPTY, Observable, of } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
@@ -48,6 +52,7 @@ import { createTurnRunner } from "../src/routines/run-turn";
 import { DELIVER_TASK } from "../src/tasks/delivery-tools";
 import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRunner } from "../src/tasks/runner";
+import { STOPPED_BY_PERSON } from "../src/tasks/state";
 import { createTaskTurn } from "../src/tasks/turn";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
@@ -337,9 +342,12 @@ async function halfWay(
 }
 
 /** 转交给另一个员工的一跳，他说了半句。 */
-async function halfWayHop(who: Person, onBoard = false): Promise<Started> {
+async function halfWayHop(
+  who: Person,
+  onBoard = false,
+  agent = new HalfSaid({ agentId: who.agentId }),
+): Promise<Started> {
   const runner = new PostgresAgentRunner(database);
-  const agent = new HalfSaid({ agentId: who.agentId });
   const runId = randomUUID();
   const threadId = `thread-${runId}`;
   const hop = createHandoffDelivery({
@@ -541,9 +549,13 @@ test.each(AGENTS)(
   },
 );
 
-test.each(AGENTS)(
-  "今日待办里开始的活，员工%s，一个字还没说本人就点了停止：只开工一次",
-  async (_, Agent) => {
+test.each(
+  AGENTS.flatMap(([name, Agent]) =>
+    [true, false].map((silent) => [name, silent, Agent] as const),
+  ),
+)(
+  "今日待办里开始的活，员工%s，本人点了停止（一个字还没说：%p）：只开工一次，记成没做完",
+  async (_, silent, Agent) => {
     const who = await person("mail");
     const runner = new PostgresAgentRunner(database, board);
     const threadId = `thread-${randomUUID()}`;
@@ -569,6 +581,7 @@ test.each(AGENTS)(
       attempts: 0,
       free: true,
       done: false,
+      reason: undefined as string | undefined,
     };
     const task = {
       id: randomUUID(),
@@ -595,8 +608,9 @@ test.each(AGENTS)(
           item.attempts += 1;
           return [{ ...item }];
         },
-        finish: async () => {
+        finish: async ({ reason }: { reason?: string }) => {
           item.done = true;
+          item.reason = reason;
           return true;
         },
         release: async () => {
@@ -623,7 +637,7 @@ test.each(AGENTS)(
           runner: runner as never,
           buildAgentFor: async () => {
             const agent = new Agent({ agentId: who.agentId });
-            agent.silent = true;
+            agent.silent = silent;
             started.push(agent);
             return agent;
           },
@@ -651,17 +665,33 @@ test.each(AGENTS)(
     await work.idle();
     expect(started).toHaveLength(1);
     expect(item.done).toBe(true);
-    expect(lines.at(-1)).toContain(RUN_ENDED_EARLY);
+    expect(item.reason).toBe(STOPPED_BY_PERSON);
+    expect(lines.at(-1)).toContain(silent ? RUN_ENDED_EARLY : "我先看看");
   },
 );
 
-test("转交出去的一跳，自己开的看板卡，本人点了停止：没做完", async () => {
-  const hop = await halfWayHop(await person("mail"), true);
-  await byHand(hop);
-  expect((await cardOf(hop)).status).toBe("failed");
-  // 已经说的照样带回去，这一跳不会过一会儿又自己重来。
-  expect(await hop.ended).toBe("做完了：我先看看");
-});
+test.each(AGENTS)(
+  "转交出去的一跳，自己开的看板卡，本人点了停止，员工%s：没做完",
+  async (_, Agent) => {
+    const who = await person("mail");
+    const agent = new Agent({ agentId: who.agentId });
+    if (agent.tools.length > 0)
+      agent.use(
+        new HeadlessToolsMiddleware(
+          agent.tools,
+          { kind: "person" },
+          {
+            stopped: stopSignal(agent),
+          },
+        ),
+      );
+    const hop = await halfWayHop(who, true, agent);
+    await byHand(hop);
+    expect((await cardOf(hop)).status).toBe("failed");
+    // 已经说的照样带回去，这一跳不会过一会儿又自己重来。
+    expect(await hop.ended).toBe("做完了：我先看看");
+  },
+);
 
 test("看板卡，取消", async () => {
   const cancel = new AbortController();

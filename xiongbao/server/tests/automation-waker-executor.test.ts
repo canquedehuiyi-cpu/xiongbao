@@ -7,6 +7,7 @@ import {
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
 import {
@@ -268,14 +269,17 @@ describe("a firing that runs (AUT3, C2)", () => {
     expect(cards[0]?.title).toBe(automation.name);
   });
 
-  test("a turn its person stopped half-way leaves nothing to review, and is no failed firing", async () => {
+  test("a turn its person stopped half-way is a failed firing, and its half reply is not said", async () => {
     const { automation, trigger } = await newAutomation();
     const firing = await begin(automation.id, trigger.id);
     turnOutcome = async () => ({ replyText: "先看了", stopped: true });
     await fire(firing);
     expect((await cardFor(firing.id))[0]?.status).toBe("failed");
-    expect((await firingRow(firing.id))?.status).toBe("succeeded");
-    expect(said).toEqual(["先看了"]);
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "failed",
+      error: RUN_ENDED_EARLY,
+    });
+    expect(said.join()).not.toContain("先看了");
   });
 
   test("a turn waiting on a person is recorded as waiting and goes to review", async () => {

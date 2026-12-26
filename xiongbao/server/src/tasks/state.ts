@@ -61,6 +61,8 @@ export function taskStatus(state: {
 const STARTING_MS = 60_000;
 /** A turn whose last run a crash or restart cut off. */
 const CUT_OFF = "the run was cut off partway through";
+/** Kept on the row of a turn its person stopped half-way: over, not to be run again, and not done. */
+export const STOPPED_BY_PERSON = "cancelled by its person";
 /** A task whose turn never reached the queue. */
 const NEVER_STARTED = "it never started";
 
@@ -586,9 +588,10 @@ export async function readTaskStates(
       }
       continue;
     }
-    if (turn.finished) continue;
+    const stopped = turn.finished && turn.lastError === STOPPED_BY_PERSON;
+    if (turn.finished && !stopped) continue;
     // Working while queued, running, or below the attempt cap after a throw or restart.
-    if (turn.live || turn.attempts < TASK_RUNS) {
+    if (!stopped && (turn.live || turn.attempts < TASK_RUNS)) {
       entry.working = true;
       continue;
     }

@@ -27,7 +27,7 @@ import type { AuditInitiator } from "../audit";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { markModelFree } from "../threads/model-free";
-import { saidAll } from "../threads/stopped-runs";
+import { onlyStopped, saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
@@ -602,6 +602,7 @@ export function createHandoffDelivery(options: {
                     ? "and never reached its model"
                     : `after ${seen.count} events, the last ${seen.last}`
                 }`,
+              (error) => onlyStopped(runId, error),
             ),
           );
           // Stopped because its person's access went, it ends like one that answered, with half of it said.
@@ -932,6 +933,8 @@ function settled(
   stop: () => Promise<unknown> | undefined,
   /** Written when the deadline passes, so it can say how far the run had got by then. */
   timedOut: () => string,
+  /** Whether the run's error only says that it was stopped, which is not a failure to try again. */
+  wasStopped: (error: string) => boolean,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     let failure: Error | undefined;
@@ -978,10 +981,10 @@ function settled(
     subscription = events.subscribe({
       next: (event) => {
         if (event.type === EventType.RUN_ERROR) {
-          failure = new Error(
+          const message =
             (event as { message?: string }).message ??
-              "the run ended in an error",
-          );
+            "the run ended in an error";
+          if (!wasStopped(message)) failure = new Error(message);
         }
       },
       // A run that ends because it was stopped is the pause's outcome, not an answer.

@@ -42,10 +42,19 @@ export type HeadlessTool = {
    * a time, in order, because a browser's clicks and typing depend on the page the last one left.
    */
   concurrent?: boolean;
-  execute(
-    args: unknown,
-    context: { toolCallId: string; signal: AbortSignal },
-  ): Promise<unknown>;
+  execute(args: unknown, context: HeadlessToolContext): Promise<unknown>;
+};
+
+/** What a call is told about the turn it runs in. */
+export type HeadlessToolContext = {
+  toolCallId: string;
+  /** Nobody reads this call's result any more: the run was torn down. */
+  signal: AbortSignal;
+  /**
+   * The turn was stopped. Its result is still taken, so a call that acts finishes what it began; one
+   * that only waits for a person listens to this and stops waiting.
+   */
+  stopped?: AbortSignal;
 };
 
 /** Where a suspended run's waiting details ride on its AG-UI interrupt. Shared with the browser. */
@@ -113,9 +122,10 @@ export class HeadlessToolsMiddleware extends Middleware {
      * `maxSegments`: how many rounds of these tools one turn may take; 30 when not said (期五).
      *
      * `stopped`: the turn's stop ({@link stopSignal}). A tool already running is left to finish and its
-     * result is kept, since it may have acted; nothing is started after it, neither tool nor model. The
-     * stream then ends as a stopped turn without tools ends, with no terminal event of its own: whoever
-     * runs the turn knows it was stopped, and an error here would have it tried again.
+     * result is kept, since it may have acted (it is told, so one that only waits can stop waiting);
+     * nothing is started after it, neither tool nor model. The
+     * stream ends with {@link RUN_ENDED_EARLY}, which the person reads; whoever stopped the turn does not
+     * take it for a failure.
      */
     options: { maxSegments?: number; stopped?: AbortSignal } = {},
   ) {
@@ -157,7 +167,7 @@ export class HeadlessToolsMiddleware extends Middleware {
         };
         for (let segment = 0; segment <= this.maxSegments; segment += 1) {
           if (subscriber.closed) return;
-          if (this.stopped?.aborted) return;
+          if (this.stopped?.aborted) throw new Error(RUN_ENDED_EARLY);
           const historical = new Set(
             request.messages.flatMap((message) =>
               message.role === "assistant"
@@ -208,10 +218,7 @@ export class HeadlessToolsMiddleware extends Middleware {
             });
           });
           if (subscriber.closed || failed) return;
-          if (!terminal) {
-            if (this.stopped?.aborted) return;
-            throw new Error(RUN_ENDED_EARLY);
-          }
+          if (!terminal) throw new Error(RUN_ENDED_EARLY);
           const answered = new Set(
             messages.flatMap((message) =>
               message.role === "tool" ? [message.toolCallId] : [],
@@ -268,6 +275,7 @@ export class HeadlessToolsMiddleware extends Middleware {
                 tool.execute(args, {
                   toolCallId: call.id,
                   signal: controller.signal,
+                  ...(this.stopped ? { stopped: this.stopped } : {}),
                 }),
               );
             } finally {

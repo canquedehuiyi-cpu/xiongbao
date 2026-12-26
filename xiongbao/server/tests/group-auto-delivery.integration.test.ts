@@ -18,6 +18,7 @@ import {
   agentProfiles,
   agents,
   channels,
+  groupMessages,
   intelligenceChannelMappings,
   tasks,
   threadRunEvents,
@@ -139,7 +140,13 @@ async function setup(label: string) {
 function conversations(
   who: Awaited<ReturnType<typeof setup>>,
   work: (input: Parameters<TurnRunner>[0]) => Promise<unknown>,
-  options: { wait?: boolean } = {},
+  options: {
+    wait?: boolean;
+    /** 员工这一轮说的话；默认谁也不叫。 */
+    reply?: string;
+    /** 群里的员工可以互相叫。 */
+    relays?: boolean;
+  } = {},
 ) {
   let landed: Promise<void> = Promise.resolve();
   const service = createGroupConversations({
@@ -152,11 +159,11 @@ function conversations(
     ],
     runTurn: async (input) => {
       return (await work(input)) === "stopped"
-        ? { replyText: "先看了", stopped: true }
-        : { replyText: "好了。" };
+        ? { replyText: options.reply ?? "先看了", stopped: true }
+        : { replyText: options.reply ?? "好了。" };
     },
-    caps: { maxDepth: 0, maxPerRun: 2 },
-    mayAddress: async () => false,
+    caps: { maxDepth: options.relays ? 1 : 0, maxPerRun: 2 },
+    mayAddress: async () => options.relays === true,
     auditStore: { insert: async () => undefined },
     progressEveryMs: 0,
     board: projector,
@@ -186,6 +193,25 @@ function conversations(
     },
   };
 }
+
+/** 群里看到的，这个员工说的那一行。 */
+const saidBy = async (
+  { ownerId, channel }: Awaited<ReturnType<typeof setup>>,
+  agentId: string,
+) => {
+  const [row] = await runAsTenant(ownerId, () =>
+    database
+      .select({ text: groupMessages.text, status: groupMessages.status })
+      .from(groupMessages)
+      .where(
+        and(
+          eq(groupMessages.channelId, channel.id),
+          eq(groupMessages.agentId, agentId),
+        ),
+      ),
+  );
+  return row;
+};
 
 const cardsOf = (ownerId: string, executor: string) =>
   runAsTenant(ownerId, () =>
@@ -337,6 +363,81 @@ describe("群聊：漏交付时自动进等验收，带上这一轮写过的工�
       expect(card?.status).toBe(stopped ? "failed" : "awaiting_review");
     }
   });
+
+  test.each([true, false])(
+    "说到一半、已经叫了别的员工时本人点了停止（%p）：停下的不再叫别人开工，群里写明没说完",
+    async (stopped) => {
+      const who = await setup(`relay-${stopped}`);
+      const ran: string[] = [];
+      const group = conversations(
+        who,
+        async ({ agentId }) => {
+          ran.push(agentId);
+          return stopped ? "stopped" : undefined;
+        },
+        { reply: "提纲拟好了。@Grace 你来核对数字。", relays: true },
+      );
+      await runAsTenant(who.ownerId, () =>
+        group.service.send(who.ownerId, who.channel.id, {
+          id: `${prefix}-m-relay-${stopped}`,
+          text: "@Ada 整理会议纪要",
+        }),
+      );
+      await runAsTenant("platform", () => group.drain());
+      expect(ran.slice(0, 2)).toEqual(
+        stopped ? [who.ada] : [who.ada, who.grace],
+      );
+      expect(await saidBy(who, who.ada)).toEqual(
+        stopped
+          ? { text: RUN_ENDED_EARLY, status: "failed" }
+          : { text: "提纲拟好了。@Grace 你来核对数字。", status: "completed" },
+      );
+    },
+  );
+
+  test.each([true, false])(
+    "等批准的一轮，批准后说到一半、已经叫了别的员工时本人点了停止（%p）：也一样，也不当成出错再来一次",
+    async (stopped) => {
+      const who = await setup(`carried-relay-${stopped}`);
+      const approvalId = `${prefix}-approval-relay-${stopped}`;
+      const ran: string[] = [];
+      const group = conversations(
+        who,
+        async ({ agentId }) => {
+          ran.push(agentId);
+          if (agentId === who.ada)
+            throw new HeadlessToolSuspension("等你批准", {
+              kind: "approval",
+              approvalId,
+            });
+        },
+        { relays: true },
+      );
+      await runAsTenant(who.ownerId, () =>
+        group.service.send(who.ownerId, who.channel.id, {
+          id: `${prefix}-m-carried-relay-${stopped}`,
+          text: "@Ada 整理会议纪要",
+        }),
+      );
+      await runAsTenant("platform", () => group.drain());
+      const replyText = "提纲拟好了。@Grace 你来核对数字。";
+      expect(
+        await runAsTenant(who.ownerId, () =>
+          group.service.continueWaiting(approvalId, async () => ({
+            replyText,
+            ...(stopped ? { stopped: true as const } : {}),
+          })),
+        ),
+      ).toEqual(stopped ? { replyText: "", stopped } : { replyText });
+      await runAsTenant("platform", () => group.drain());
+      expect(ran).toEqual(stopped ? [who.ada] : [who.ada, who.grace]);
+      expect(await saidBy(who, who.ada)).toEqual(
+        stopped
+          ? { text: RUN_ENDED_EARLY, status: "failed" }
+          : { text: replyText, status: "completed" },
+      );
+    },
+  );
 
   test("在跟的卡，本人在它说到一半时点了停止：这一轮记没做完", async () => {
     const who = await setup("stopped-tracked");

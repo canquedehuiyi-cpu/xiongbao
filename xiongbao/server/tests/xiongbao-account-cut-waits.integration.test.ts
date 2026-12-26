@@ -14,9 +14,10 @@ import {
   type RunAgentParameters,
   type RunAgentResult,
 } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { eq, inArray } from "drizzle-orm";
-import { EMPTY } from "rxjs";
+import { EMPTY, type Observable, of } from "rxjs";
 import { HEARTBEAT_KEY } from "../../shared/heartbeat";
 import {
   configureBotLifecycle,
@@ -30,6 +31,7 @@ import type { AuditInitiator } from "../src/audit";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import { type EndedWait, sayWhenFree } from "../src/computer/account-cut";
 import { personSeat } from "../src/computer/computer-key";
+import { createHeadlessComputerTools } from "../src/computer/headless-tools";
 import {
   createComputerWaitStore,
   createComputerWaitSweep,
@@ -71,6 +73,7 @@ import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import type { AccountClient } from "../src/xiongbao-account/client";
 import { createAccountService } from "../src/xiongbao-account/service";
 import {
+  AccountCutError,
   configureSignIn,
   pauseAccountWork,
   QUEUED_CUT_REASON,
@@ -249,8 +252,9 @@ async function world() {
     } as Parameters<typeof store.open>[0]),
   );
   const agent = new Speaks({ agentId: bot });
-  const turn = createTurnRunner({
-    admission: async ({ signal }) => signal ?? new AbortController().signal,
+  const ports = {
+    admission: async ({ signal }: { signal?: AbortSignal }) =>
+      signal ?? new AbortController().signal,
     intelligence: {
       getOrCreateThread: async ({ threadId }: { threadId: string }) => ({
         thread: { id: threadId },
@@ -265,8 +269,8 @@ async function world() {
       ɵcleanupThreadLock: async () => undefined,
     } as never,
     runner: runner as never,
-    buildAgentFor: async () => agent,
-  });
+  } satisfies Partial<Parameters<typeof createTurnRunner>[0]>;
+  const turn = createTurnRunner({ ...ports, buildAgentFor: async () => agent });
   const replies: string[] = [];
   const logs: unknown[] = [];
   const resumeDeps: Parameters<typeof createWaitResumer>[0] = {
@@ -330,6 +334,8 @@ async function world() {
     bot,
     waitId: wait.id,
     continuation: wait.continuation,
+    ports,
+    store,
     resumeDeps,
     agent,
     replies,
@@ -682,6 +688,135 @@ test("正接着做的时候断开，这一次又因为别的出了错：不重�
   expect(await w.row()).toBe("done");
 });
 
+/** 一开口就请本人到电脑前来的员工。 */
+class AsksForHelp extends AbstractAgent {
+  ran = 0;
+  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+    this.ran += 1;
+    const toolCallId = `help-${runId}`;
+    return of(
+      { type: EventType.RUN_STARTED, threadId, runId },
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId,
+        toolCallName: "computer_request_help",
+      },
+      {
+        type: EventType.TOOL_CALL_ARGS,
+        toolCallId,
+        delta: JSON.stringify({ reason: "请登录" }),
+      },
+      { type: EventType.TOOL_CALL_END, toolCallId },
+      { type: EventType.RUN_FINISHED, threadId, runId },
+    ) as Observable<BaseEvent>;
+  }
+}
+
+/**
+ * 正在工具里等本人到电脑前来的一轮。`looked`：每看一次电脑叫一下，`parked` 是这时等人的那一行写下了没有。答这一轮、
+ * 它写下的等人的行，以及交还电脑以后再巡查一遍。
+ */
+async function askingForHelp(
+  w: Awaited<ReturnType<typeof world>>,
+  { maxMs, looked }: { maxMs: number; looked?: (parked: boolean) => unknown },
+) {
+  const handoff = { id: `help-${w.id}`, status: "waiting", reason: "请登录" };
+  const waiting = Promise.withResolvers<void>();
+  let parked = false;
+  const open = w.store.open.bind(w.store);
+  const store = {
+    ...w.store,
+    open: async (input: Parameters<typeof open>[0]) => {
+      const wait = await open(input);
+      parked = true;
+      return wait;
+    },
+  };
+  const agent = new AsksForHelp({ agentId: w.bot });
+  const threadId = `thread-help-${w.id}`;
+  const turn = createTurnRunner({
+    ...w.ports,
+    buildAgentFor: async () => agent,
+    toolsForTurn: async () =>
+      createHeadlessComputerTools({
+        gateway: {
+          requestHelp: async () => ({ request: handoff }),
+          control: async () => {
+            waiting.resolve();
+            await looked?.(parked);
+            return { request: handoff };
+          },
+          cancelControl: async () => ({ request: handoff }),
+        } as never,
+        seat: personSeat(w.id, w.bot),
+        actor: { id: w.id, userId: w.id, initiator: { kind: "person" } },
+        waits: { store, maxMs, pollMs: 10 },
+      }),
+  });
+  const ended = runAsTenant(w.id, () =>
+    turn({
+      ownerUserId: w.id,
+      routineId: "help",
+      agentId: w.bot,
+      threadId,
+      instruction: "登录商城，把订单提交了",
+    }),
+  ).catch((error: unknown) => error);
+  await waiting.promise;
+  return {
+    agent,
+    threadId,
+    ended,
+    left: () =>
+      runAsTenant(w.id, () =>
+        database
+          .select({ status: computerWaits.status })
+          .from(computerWaits)
+          .where(eq(computerWaits.threadId, threadId)),
+      ),
+  };
+}
+
+test("工具里正等着本人到电脑前来时断开：马上停，不留下以后会接着做的", async () => {
+  const w = await world();
+  const asking = await askingForHelp(w, { maxMs: 60_000 });
+  const began = Date.now();
+  await w.cut(true);
+  expect(await asking.ended).toBeInstanceOf(AccountCutError);
+  expect(Date.now() - began).toBeLessThan(10_000);
+  expect(await asking.left()).toEqual([]);
+  expect(asking.agent.ran).toBe(1);
+}, 30_000);
+
+test("工具里正等着本人到电脑前来时他自己点了停止：也马上停，不留下以后会接着做的", async () => {
+  const w = await world();
+  const asking = await askingForHelp(w, { maxMs: 60_000 });
+  const began = Date.now();
+  await runAsTenant(w.id, () => runner.stop({ threadId: asking.threadId }));
+  expect(await asking.ended).toEqual({
+    replyText: RUN_ENDED_EARLY,
+    stopped: true,
+  });
+  expect(Date.now() - began).toBeLessThan(10_000);
+  expect(await asking.left()).toEqual([]);
+}, 30_000);
+
+test("等人的那一行刚写下、这一轮还在收尾时断开：说断开了，不说在等本人", async () => {
+  const w = await world();
+  let cut = false;
+  const asking = await askingForHelp(w, {
+    maxMs: 0,
+    looked: async (parked) => {
+      if (!parked || cut) return;
+      cut = true;
+      await w.cut(true);
+    },
+  });
+  expect(await asking.ended).toBeInstanceOf(AccountCutError);
+  expect(cut).toBe(true);
+  expect(await asking.left()).toEqual([{ status: "done" }]);
+}, 30_000);
+
 test("请人登录网站时断开：请求作废，说明原因；以后过期、打开看一眼都不接着做", async () => {
   const w = await world();
   const signIns = createSignInService({
@@ -733,6 +868,27 @@ test("请人登录网站时断开：请求作废，说明原因；以后过期�
     outcome: QUEUED_CUT_REASON,
   });
   expect(w.agent.ran).toBe(0);
+}, 30_000);
+
+test("例行任务接着做到一半，本人点了停止：那一次记没做完，不再来一次", async () => {
+  const w = await world();
+  const read = await firing(
+    w,
+    { kind: "computer_handoff", waitId: w.waitId },
+    "own",
+  );
+  w.handoff.status = "completed";
+  const said = w.agent.half();
+  const ticking = w.tick();
+  await said;
+  await runAsTenant(w.id, () => runner.stop({ threadId: `thread-${w.id}` }));
+  await ticking;
+  expect(await read()).toMatchObject({
+    status: "failed",
+    error: RUN_ENDED_EARLY,
+  });
+  await w.tick();
+  expect(w.agent.ran).toBe(1);
 }, 30_000);
 
 test("例行任务接着做时又要他到电脑前：那一次改成等新的，不记做完", async () => {

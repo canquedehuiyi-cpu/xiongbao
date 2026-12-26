@@ -1,12 +1,13 @@
 /**
  * 没说完就被停下的轮次。
  *
- * 停下的一轮照常收尾（`RUN_FINISHED`，不带错误），流里看不出它没说完：定时任务、长期目标、转交会把说了一半的话当成答案
+ * 停下的一轮多半照常收尾（`RUN_FINISHED`，不带错误；带着工具的员工带一句「没说完」），从流里判断不了：定时任务、长期目标、转交会把说了一半的话当成答案
  * 交回去，看板会当成做完了等人查收。停的人又不止一个：本人点停止、管理员停用、熊宝账号断开、到时、员工被暂停，谁先停到
  * 不一定。所以由对话运行器在它停下的那一刻记，收尾的各处来问这里，不靠事后去猜。
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type AbstractAgent, type BaseEvent, EventType } from "@ag-ui/client";
+import { runStopReasonOf } from "@xiongbao/shared/run-stop";
 import { isHeadlessWaitingEvent } from "@xiongbao/toolkit/headless-tools";
 import { isBotPaused } from "../agents/lifecycle";
 import { ownDeliveryAccepted, ownQuestionPut } from "../tasks/delivery-stream";
@@ -55,6 +56,11 @@ export function stoppedOnItsOwn(runId: string): void {
   const run = running.get(runId);
   if (run && !reachedEnd(run)) run.stopped ??= { accessLost: false };
 }
+
+/** 流里的这句错误只是这一轮被停下时带出来的（带着工具的员工停下时，流这样收尾），不是它真出了错。 */
+export const onlyStopped = (runId: string, error: string): boolean =>
+  running.get(runId)?.stopped !== undefined &&
+  runStopReasonOf(error)?.reason === "ended_early";
 
 /** 一轮怎么收的尾：没说完就被停下的，记着为什么停；没被打断的是 `whole`。`asked`：停下以前已经问了本人，等着他答。 */
 type Ending = "whole" | { accessLost: boolean; asked: boolean };
@@ -125,9 +131,8 @@ export function watchForStop(
  * 没人看着的一轮收了尾，问它说完了没有。因为它的人不能再用了、没说完就停下的，抛出来，不把说了一半的话当成答案：
  * 整个人停用的，和生命周期检查（`agents/lifecycle.ts`）先停到它时说的一样；只断开熊宝账号的，说是断开了。
  *
- * 本人自己点了停止的不抛，答 `false`：他知道停在哪，说成没做成，排队的活会过一会儿自己又开始做一遍。已经说的照样收下，
- * 看板上的卡由开它的人记成没做完（`TaskProjector.finished` 的 `stopped`）。别的副本传过来的停止可能没带原因，所以再问
- * 一次这个人此刻还能不能用。
+ * 本人自己点了停止的不抛，答 `false`：抛出来，排队的活会过一会儿自己又开始做一遍。由叫它起来的那一处记成没做完，
+ * 不把说了一半的话当成答复。别的副本传过来的停止可能没带原因，所以再问一次这个人此刻还能不能用。
  */
 export async function saidAll(run: {
   runId: string;

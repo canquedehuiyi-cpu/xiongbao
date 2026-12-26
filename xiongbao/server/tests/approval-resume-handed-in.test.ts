@@ -383,7 +383,7 @@ test("被挡回的交付不算交付；续跑已经开始，空轮也不再从�
   expect(loggedTypes()).not.toContain("approval-resume-error");
 });
 
-test("续跑到一半被本人停下：协作流程的这一步算没做成，后面的不拿说了一半的话接着做", async () => {
+test("续跑到一半被本人停下：协作流程的这一步、例行任务的那一次、自动任务的那一次都算没做成，后面的不拿说了一半的话接着做", async () => {
   const loop = resumeLoop(async (turn) => {
     turn.onStarted?.();
     return { replyText: "我先看看", stopped: true };
@@ -397,6 +397,10 @@ test("续跑到一半被本人停下：协作流程的这一步算没做成，�
       drive: false,
     },
   ]);
+  expect(loop.routineUpdates()).toEqual([
+    expect.objectContaining({ status: "failed", error: RUN_ENDED_EARLY }),
+  ]);
+  expect(loop.firings).toEqual([[FIRING_ID, RUN_ENDED_EARLY]]);
 });
 
 test("批准以后接着做，又停下来等本人到电脑前：例行任务那一次改成等这个，他的回答才找得到它", async () => {

@@ -450,13 +450,13 @@ describe("an unattended firing's card", () => {
     expect(card.deliverableRef).toBeUndefined();
   });
 
-  test("a routine firing its person stopped half-way says so to the board, and is no failed firing", async () => {
+  test("a routine firing its person stopped half-way closes its card as failed", async () => {
     const finished = await fireRoutine(async () => ({
       replyText: "先看了",
       stopped: true,
     }));
     expect(finished).toEqual([
-      { tenantId: "user_owner", runRef: "routine_run_1", stopped: true },
+      expect.objectContaining({ runRef: "routine_run_1", failed: true }),
     ]);
   });
 
@@ -524,17 +524,10 @@ describe("an unattended firing's card", () => {
     return finished;
   };
 
-  test("a goal's run its person stopped half-way says so to the board", async () => {
+  test("a goal's run its person stopped half-way closes its card as failed", async () => {
     expect(
       await fireGoal(async () => ({ replyText: "先看了", stopped: true })),
-    ).toEqual([
-      {
-        tenantId: "person-1",
-        runRef: "run-1",
-        failed: false,
-        stopped: true,
-      },
-    ]);
+    ).toEqual([{ tenantId: "person-1", runRef: "run-1", failed: true }]);
   });
 
   test("a responsibility run files what it drew with its card", async () => {

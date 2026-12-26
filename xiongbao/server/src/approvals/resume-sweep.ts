@@ -512,6 +512,9 @@ export function createApprovalResumeTick(deps: {
                 failedAfterStart === undefined
                   ? undefined
                   : messageOf(failedAfterStart);
+              // For what waited on the turn: stopped half-way by its person, it did not finish either.
+              const undone =
+                failure ?? (outcome.stopped ? RUN_ENDED_EARLY : undefined);
               /*
                * ONE STEP FAILING NEVER STOPS THE NEXT. Once the turn started, the decision is not run
                * again (see `continue`), so a routine run, a firing or a crew step left waiting here is
@@ -657,9 +660,9 @@ export function createApprovalResumeTick(deps: {
               await tell("crew", () =>
                 answerCrew(
                   approvalId,
-                  failure === undefined && !outcome.stopped
+                  undone === undefined
                     ? { output: outcome.replyText }
-                    : { error: failure ?? RUN_ENDED_EARLY },
+                    : { error: undone },
                 ),
               );
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.
@@ -667,9 +670,9 @@ export function createApprovalResumeTick(deps: {
                 await database
                   .update(routineRuns)
                   .set({
-                    status: failure === undefined ? "succeeded" : "failed",
+                    status: undone === undefined ? "succeeded" : "failed",
                     finishedAt: new Date(),
-                    error: failure ?? null,
+                    error: undone ?? null,
                     waiting: null,
                   })
                   .where(
@@ -692,7 +695,7 @@ export function createApprovalResumeTick(deps: {
                 await tell("firing", () =>
                   automations.settleWaitingFiring(
                     waitingFiring,
-                    ...(failure === undefined ? [] : [failure]),
+                    ...(undone === undefined ? [] : [undone]),
                   ),
                 );
               // Thrown on to `continue`, which logs it and finishes the request: not retried.

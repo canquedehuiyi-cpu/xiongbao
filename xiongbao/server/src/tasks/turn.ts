@@ -35,10 +35,11 @@ export type TaskTurnInput = {
   tenantId?: string;
 };
 
+/** `stopped`: its person stopped it half-way. Not thrown, or the queue would do the work over again. */
 export type TaskTurn = (
   scope: TaskScope,
   input: TaskTurnInput,
-) => Promise<void>;
+) => Promise<{ stopped?: true }>;
 
 /**
  * A task's turn: the person's ask as their message in the task's conversation, a person-started turn
@@ -61,6 +62,9 @@ export type TaskTurn = (
  * with the request waiting on them; answering it carries the turn on (approvals/resume-sweep.ts). So
  * it is recorded as the Bot's line and the turn is done, not thrown as an error the queue would log
  * and retry.
+ *
+ * STOPPED BY ITS PERSON is neither done nor to be retried. What it had said is recorded, and the
+ * caller ends the turn as one that couldn't finish (`STOPPED_BY_PERSON` in state.ts).
  *
  * FAILING ON ITS LAST RUN IS SAID. A turn that throws is thrown on, for the queue to hold and retry.
  * On its last run (`final`) the Bot's line says it couldn't finish and why, in plain words, so the
@@ -105,6 +109,7 @@ export function createTaskTurn(deps: {
           scope.agentId,
           `${input.runId}:reply`,
         );
+      return result.stopped ? { stopped: true } : {};
     } catch (error) {
       if (!(error instanceof HeadlessToolSuspension)) {
         if (input.final)
@@ -116,6 +121,7 @@ export function createTaskTurn(deps: {
         throw error;
       }
       await record(error.message, scope.agentId, `${input.runId}:waiting`);
+      return {};
     } finally {
       await deps.channels.signalBusy(scope.threadId, false).catch(() => {});
     }
