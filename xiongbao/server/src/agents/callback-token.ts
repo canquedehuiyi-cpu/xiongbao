@@ -145,6 +145,12 @@ export type RunAssertion = {
    * them, and the Bot's call may be answered by another, or by this one after a restart.
    */
   endsWithAccount?: string;
+  /**
+   * When that run was accepted. A Bot can take seconds to get ready before its assertion is signed, and
+   * a cut in between ended the run all the same: judged by when it was signed, the assertion would work
+   * again once the account is back. One signed before this existed is judged by that.
+   */
+  acceptedAt?: number;
 };
 
 type SignedRun = RunAssertion & { exp: number };
@@ -235,6 +241,9 @@ export function readRunAssertion(
       ...(payload.handoff ? { handoff: payload.handoff } : {}),
       ...(typeof payload.endsWithAccount === "string" && payload.endsWithAccount
         ? { endsWithAccount: payload.endsWithAccount }
+        : {}),
+      ...(typeof payload.acceptedAt === "number"
+        ? { acceptedAt: payload.acceptedAt }
         : {}),
     };
   } catch {

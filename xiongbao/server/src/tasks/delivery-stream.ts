@@ -80,12 +80,26 @@ const ASKS_PERSON_OVER: ReadonlySet<string> = new Set([
   "computer_request_sign_in",
 ]);
 
+/** 这个工具是不是请本人到电脑前或登录网站。 */
+export const asksPersonOver = (tool: string): boolean =>
+  ASKS_PERSON_OVER.has(tool);
+
 /** 这一轮里请本人到电脑前或登录网站，他当场来做了。 */
 export const personCame = (events: readonly BaseEvent[]): boolean =>
   resultIndexes(
     events,
     (tool, result) => ASKS_PERSON_OVER.has(tool) && !answerFailed(result),
   ).length > 0;
+
+/** 这一轮里做成了的工具，照模型看到的名字。没认出名字的是空的。 */
+export function toolsDone(events: readonly BaseEvent[]): ReadonlySet<string> {
+  const done = new Set<string>();
+  resultIndexes(events, (tool, result) => {
+    if (!answerFailed(result)) done.add(tool);
+    return false;
+  });
+  return done;
+}
 
 /** 模型的输出或工具调用：说明这一轮在错误之后还继续了。 */
 const CONTENT_EVENTS: ReadonlySet<string> = new Set([

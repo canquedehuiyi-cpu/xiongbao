@@ -1403,7 +1403,7 @@ test("只留熊宝账号登录时断开：邮箱安排的也停；退回以后�
   try {
     signIns(true);
     await disconnect(who);
-    expect(await signInOf(who.id, { signedInWith: "own" })).toEqual({
+    expect(await signInOf(who.id, { signedInWith: "own" })).toMatchObject({
       via: "own",
       cut: true,
     });

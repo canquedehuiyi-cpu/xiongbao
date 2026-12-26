@@ -504,9 +504,7 @@ export function createResponsibilityEngine(options: {
               cardOwnedByCaller: carded,
             });
           const result = await runAsTenant(context.tenantId, () =>
-            signIn
-              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
-              : turn(),
+            signIn ? withWorkSignIn(context.ownerUserId, signIn, turn) : turn(),
           );
           if (lostLease) throw lostLease;
           // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.

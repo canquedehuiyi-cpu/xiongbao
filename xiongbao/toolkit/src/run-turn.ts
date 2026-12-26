@@ -1331,21 +1331,23 @@ export function createTurnRunner(options: {
       componentNames: components?.names ?? new Set(),
       ...(handedIn ? { handedIn, conversation: [...agent.messages] } : {}),
     });
-    if (
-      outcome.kind === "failed" &&
-      typeof outcome.error === "object" &&
-      outcome.error !== null
-    )
-      toolsBeforeFailure.set(
-        outcome.error,
-        added.some(
-          (message) =>
-            message.role === "tool" ||
-            (message.role === "assistant" &&
-              (message.toolCalls?.length ?? 0) > 0),
-        ),
-      );
-    const reply = await conclude(outcome, stopPromise, turnTimeoutMs);
+    const askedForATool = added.some(
+      (message) =>
+        message.role === "tool" ||
+        (message.role === "assistant" && (message.toolCalls?.length ?? 0) > 0),
+    );
+    const reply = await conclude(outcome, stopPromise, turnTimeoutMs).catch(
+      (error: unknown) => {
+        // One that ended without a word or ran out of time is only recorded for having asked.
+        if (
+          typeof error === "object" &&
+          error !== null &&
+          (askedForATool || outcome.kind === "failed")
+        )
+          toolsBeforeFailure.set(error, askedForATool);
+        throw error;
+      },
+    );
     /*
      * Only here, once the turn has answered: a refused, failed or waiting turn did not finish on any
      * model and handed nothing over, so the host hears of none of them.

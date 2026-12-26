@@ -115,7 +115,13 @@ export type TurnScope = <T>(
     runRef?: string;
     boardCard?: boolean;
     continuation?: {
-      snapshot: { runId: string; cardRef?: string; initiator?: AuditInitiator };
+      snapshot: {
+        runId: string;
+        /** The tool the turn stopped at. */
+        toolName: string;
+        cardRef?: string;
+        initiator?: AuditInitiator;
+      };
       result: { content: string; error?: string };
     };
   },

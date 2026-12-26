@@ -44,6 +44,7 @@ import {
   stoppedInQueue,
   withSignInFrame,
   withWorkSignIn as withSignInOf,
+  workSince,
 } from "../tenant/sign-in-frame";
 import type { WorkQueue } from "../work/queue";
 import { isAccountEmail } from "./identity";
@@ -71,7 +72,10 @@ export type Arranged = { signedInWith?: string | null };
 export type SignInOfWork = (
   userId: string,
   work: Arranged,
-) => Promise<{ via: SignedInWith; cut: boolean }>;
+) => Promise<WorkSignIn & { cut: boolean }>;
+
+/** 一件活凭哪种登录在做。`since`：这一次是什么时候收下的，断开得比它晚的，这一次到此为止（{@link workSince}）。 */
+export type WorkSignIn = { via: SignedInWith; since?: number };
 
 const state: {
   database?: Database;
@@ -206,11 +210,13 @@ export async function signInOfWork(
   database: Database,
   userId: string,
   work: Arranged,
-): Promise<{ via: SignedInWith; cut: boolean }> {
+): Promise<WorkSignIn & { cut: boolean }> {
+  const since = workSince();
   const link = await linkOf(database, userId);
   const via = known(work.signedInWith) ?? "unknown";
   return {
     via,
+    since,
     cut:
       link?.disabled === true && (via !== "own" || (await ownAlsoEnds(userId))),
   };
@@ -222,18 +228,21 @@ export async function signInOfWork(
  */
 export const withWorkSignIn = <T>(
   userId: string,
-  via: SignedInWith,
+  by: SignedInWith | WorkSignIn,
   work: () => T,
   alsoStopped?: () => Promise<boolean>,
-): T =>
-  withSignInOf(userId, via, work, async () => {
+): T => {
+  const { via, since }: WorkSignIn = typeof by === "string" ? { via: by } : by;
+  const stopped = async () => {
     const { database } = state;
     return (
       (database !== undefined &&
         (await signInOfWork(database, userId, { signedInWith: via })).cut) ||
       (await alsoStopped?.()) === true
     );
-  });
+  };
+  return withSignInOf(userId, via, work, stopped, since);
+};
 
 const CUT_AT = "accountCut";
 
@@ -270,12 +279,19 @@ const markCut = (
  */
 const endingRuns = new Map<
   string,
-  { userId: string; until: number; cut?: true }
+  { userId: string; since: number; until: number; cut?: true }
 >();
 const ENDING_RUN_KEPT_MS = 24 * 60 * 60_000;
 
-/** `PostgresAgentRunner` 接下一轮时，这一轮断开就该停的，记下来。 */
-export function noteRunEndsWithAccount(runId: string, userId: string): void {
+/**
+ * `PostgresAgentRunner` 接下一轮时，这一轮断开就该停的，记下来。`since`：收下它的时刻，要在问断没断开之前取，这个时刻
+ * 以后断开的都算它的。
+ */
+export function noteRunEndsWithAccount(
+  runId: string,
+  userId: string,
+  since = Date.now(),
+): void {
   const now = Date.now();
   // 先记的先到期。
   for (const [id, { until }] of endingRuns) {
@@ -284,12 +300,17 @@ export function noteRunEndsWithAccount(runId: string, userId: string): void {
   }
   // 同一个 id 又跑一次的，排到最后去，照记的先后到期。
   endingRuns.delete(runId);
-  endingRuns.set(runId, { userId, until: now + ENDING_RUN_KEPT_MS });
+  endingRuns.set(runId, { userId, since, until: now + ENDING_RUN_KEPT_MS });
 }
 
-/** 这一轮断开就该停，写进交给别处运行的员工的凭证里（`agents/run-signing.ts`）。 */
-export const runEndsWithAccount = (runId: string, userId: string): boolean =>
-  endingRuns.get(runId)?.userId === userId;
+/** 这一轮断开就该停的，答收下它的时刻，写进交给别处运行的员工的凭证里（`agents/run-signing.ts`）。 */
+export function runEndsWithAccount(
+  runId: string,
+  userId: string,
+): number | undefined {
+  const run = endingRuns.get(runId);
+  return run?.userId === userId ? run.since : undefined;
+}
 
 /** 这个人的熊宝账号断开了：记着的这些轮次都到此为止，账号很快又恢复了也一样。 */
 export function endRunsAtCut(userId: string): void {
@@ -300,25 +321,32 @@ export function endRunsAtCut(userId: string): void {
 /** 最近一次断开的时刻，每人一行，存在 Better Auth 放临时口令的表里。 */
 const cutAtKey = (userId: string) => `xiongbao-account-cut:${userId}`;
 
-/** 断开那笔事务的最后一句：记下时刻。{@link endingRuns} 只在内存里，账号恢复以后才启动的进程靠它。 */
+/**
+ * 断开那笔事务的最后一句：记下时刻。{@link endingRuns} 只在内存里，账号恢复以后才启动的进程靠它。用本进程的钟，和收下
+ * 一轮、签凭证用的是同一个，不和数据库的钟比。只往后改，不往前改。
+ */
 export async function noteCutAt(
   transaction: Pick<Database, "insert">,
   userId: string,
+  at = Date.now(),
 ): Promise<void> {
   const id = cutAtKey(userId);
-  const kept = {
-    value: sql`floor(extract(epoch from clock_timestamp()) * 1000)::text`,
-    expiresAt: new Date(Date.now() + ENDING_RUN_KEPT_MS),
-  };
+  const expiresAt = new Date(Date.now() + ENDING_RUN_KEPT_MS);
   await transaction
     .insert(verifications)
-    .values({ id, identifier: id, ...kept })
-    .onConflictDoUpdate({ target: verifications.id, set: kept });
+    .values({ id, identifier: id, value: String(at), expiresAt })
+    .onConflictDoUpdate({
+      target: verifications.id,
+      set: {
+        value: sql`greatest(${verifications.value}::bigint, excluded.value::bigint)::text`,
+        expiresAt,
+      },
+    });
 }
 
 /** 这个时刻以后断开过没有，后来又恢复了的也算。 */
 async function cutSince(
-  database: Database,
+  database: Pick<Database, "select">,
   userId: string,
   at: number,
 ): Promise<boolean> {
@@ -331,15 +359,23 @@ async function cutSince(
   return last !== undefined && Number(last.at) >= at;
 }
 
-/** 记着的这一轮断开过没有。断开过一次就一直算，账号很快又恢复了也一样；没记着的不算。 */
+/**
+ * 记着的这一轮断开过没有。断开过一次就一直算，账号很快又恢复了也一样，是别的进程断开的也一样；没记着的不算。
+ */
 export async function cutSinceNoted(
   userId: string,
   runId: string,
   cutNow: () => Promise<boolean | undefined>,
+  database: Pick<Database, "select"> | undefined = state.database,
 ): Promise<boolean> {
   const run = endingRuns.get(runId);
   if (run?.userId !== userId) return false;
-  if (!run.cut && (await cutNow())) run.cut = true;
+  if (
+    !run.cut &&
+    ((await cutNow()) ||
+      (database && (await cutSince(database, userId, run.since))))
+  )
+    run.cut = true;
   return run.cut === true;
 }
 
@@ -353,36 +389,30 @@ export async function untilCut(
   runId: string,
 ): Promise<() => Promise<boolean>> {
   const cutNow = () => accountCut(database, userId);
+  const since = workSince();
   if (endingRuns.get(runId)?.userId !== userId && (await cutNow()) === false)
-    noteRunEndsWithAccount(runId, userId);
-  return () => cutSinceNoted(userId, runId, cutNow);
+    noteRunEndsWithAccount(runId, userId, since);
+  return () => cutSinceNoted(userId, runId, cutNow, database);
 }
 
 /**
  * 一轮结束时问：它是不是断开时停下的。停下的一轮也照常收尾，交出来的可能只有半句，不能当作答完了。查不到的照旧
- * 算答完。`signedAt`：凭证上写着它断开就该停，是这个时刻签的。在别的进程里跑的、重启以前跑的，这里没记过，照凭证
- * 补记。
+ * 算答完。`since`：别处运行的员工拿着凭证回来叫工具，凭证上写着这一轮断开就该停、是什么时候收下的。在别的进程里跑的、
+ * 重启以前跑的，这里没记过，照凭证补记；这时查不到的不放行。
  */
 export async function endedAtCut(
   userId: string,
   runId: string,
-  signedAt?: number,
+  since?: number,
 ): Promise<boolean> {
   try {
     if (await stoppedInQueue(userId)) return true;
     const { database } = state;
-    if (signedAt !== undefined && !endingRuns.has(runId))
-      noteRunEndsWithAccount(runId, userId);
+    if (since !== undefined && !endingRuns.has(runId))
+      noteRunEndsWithAccount(runId, userId, since);
     return (
       database !== undefined &&
-      (await cutSinceNoted(
-        userId,
-        runId,
-        async () =>
-          (await accountCut(database, userId)) ||
-          (signedAt !== undefined &&
-            (await cutSince(database, userId, signedAt))),
-      ))
+      (await cutSinceNoted(userId, runId, () => accountCut(database, userId)))
     );
   } catch (error) {
     console.error(
@@ -391,7 +421,7 @@ export async function endedAtCut(
         error: error instanceof Error ? error.name : "UnknownError",
       }),
     );
-    return false;
+    return since !== undefined;
   }
 }
 

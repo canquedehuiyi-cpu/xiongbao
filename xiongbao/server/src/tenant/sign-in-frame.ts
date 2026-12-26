@@ -17,7 +17,16 @@ export type SignInFrame = {
 };
 
 export const NOBODY: SignInFrame = { userId: "", via: "unknown" };
-const frames = new AsyncLocalStorage<() => Promise<SignInFrame>>();
+const frames = new AsyncLocalStorage<{
+  read: () => Promise<SignInFrame>;
+  since: number;
+}>();
+
+/**
+ * 正在做的这件事是什么时候收下的：网页请求进门、从队列里领到、一件安排好的活开始跑。准备开工的那一会儿里熊宝账号断开又
+ * 恢复了，光看现在断没断看不出来，要拿这个时刻去比。哪一帧都不在的，就是现在。
+ */
+export const workSince = (): number => frames.getStore()?.since ?? Date.now();
 
 /** 一个网页请求里做的事，都算这次登录的。用到时才查，一个请求最多查一次。 */
 export function withSignInFrame<T>(
@@ -25,10 +34,16 @@ export function withSignInFrame<T>(
   work: () => T,
 ): T {
   let frame: Promise<SignInFrame> | undefined;
-  return frames.run(() => {
-    frame ??= read();
-    return frame;
-  }, work);
+  return frames.run(
+    {
+      read: () => {
+        frame ??= read();
+        return frame;
+      },
+      since: Date.now(),
+    },
+    work,
+  );
 }
 
 /** 一次没查到，不改变这件活是谁安排的，也不当作收回了：下次再问。 */
@@ -55,14 +70,18 @@ export const withWorkSignIn = <T>(
   via: SignedInWith,
   work: () => T,
   stopped?: () => Promise<boolean>,
+  since = Date.now(),
 ): T =>
   frames.run(
-    async () => ({
-      userId,
-      via,
-      unattended: true,
-      ...(stopped && (await takenBack(stopped)) ? { stopped: true } : {}),
-    }),
+    {
+      read: async () => ({
+        userId,
+        via,
+        unattended: true,
+        ...(stopped && (await takenBack(stopped)) ? { stopped: true } : {}),
+      }),
+      since,
+    },
     work,
   );
 
@@ -85,28 +104,36 @@ export function configureQueuedSignIn(options: typeof queue) {
 /**
  * 从队列里领来的活不算叫醒队列的那个人的。熊宝账号断开前就排着队的，不能再开新的一轮（{@link stoppedInQueue}）。
  * 每次都现查：一项里要跑几轮的，断开可能落在两轮中间。`via`：它是替哪件活接着做的，那件活有登录为证的话。
+ *
+ * 不是队列里的一行（例行任务的一次运行）的，从叫起它的那一处算起；队列里的从领到时算起，和谁叫醒队列的无关。
  */
 export const withQueuedSignIn = <T>(
   { kind, key }: { kind?: unknown; key?: unknown },
   userId: string,
   work: () => T,
   via?: SignedInWith,
-): T =>
-  frames.run(
-    async () =>
-      typeof kind === "string" &&
-      typeof key === "string" &&
-      (await queue.stoppedAtCut?.({ kind, key }, userId, via))
-        ? { userId, via: "xiongbao", stopped: true }
-        : via
-          ? { userId, via, unattended: true }
-          : { ...NOBODY, queued: true },
+): T => {
+  const item =
+    typeof kind === "string" && typeof key === "string"
+      ? { kind, key }
+      : undefined;
+  return frames.run(
+    {
+      read: async () =>
+        item && (await queue.stoppedAtCut?.(item, userId, via))
+          ? { userId, via: "xiongbao", stopped: true }
+          : via
+            ? { userId, via, unattended: true }
+            : { ...NOBODY, queued: true },
+      since: item ? Date.now() : workSince(),
+    },
     work,
   );
+};
 
 /** 现在这一帧，原样。没有的（聊天软件里直接来的、服务自己做的）答 {@link NOBODY}。 */
 export const signInFrame = async (): Promise<SignInFrame> =>
-  (await frames.getStore()?.()) ?? NOBODY;
+  (await frames.getStore()?.read()) ?? NOBODY;
 
 /** 现在是凭哪种登录在做这个人的事。别人的登录不算。 */
 export async function currentSignIn(userId: string): Promise<SignedInWith> {
@@ -122,9 +149,9 @@ export async function stoppedInQueue(userId: string): Promise<boolean> {
 
 /** 现在这一帧里做的事收回了没有。答以后随时能问的：接着做的那一轮自己另有一帧，也要问得到叫起它的这一处。 */
 export function stoppedFromHere(userId: string): () => Promise<boolean> {
-  const read = frames.getStore();
+  const here = frames.getStore();
   return async () => {
-    const frame = await read?.();
+    const frame = await here?.read();
     return frame?.userId === userId && frame.stopped === true;
   };
 }

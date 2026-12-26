@@ -19,6 +19,22 @@ export const NOBODY_CAME =
 export const NOT_COMING_BACK =
   "员工要本人到电脑前处理一下。处理好以后，员工不会自己回来做这一步：点「我处理完了」会把这一步当成做完，直接做下一步；要让员工做，请重新开一次。";
 
+const SAID_CHARS = 300;
+
+/**
+ * On a crew's step that stays parked after its Bot went on: without its person, or after they came but
+ * stopping before it said anything. It may have done the work, and nothing but this shows what it said:
+ * told only to start the run again, they would have it done twice.
+ */
+export function wentOnNote(said: string): string {
+  const words = Array.from(said.replace(/\s+/g, " ").trim());
+  const last =
+    words.length === 0
+      ? "，没说做成没有"
+      : `，最后说：「${words.slice(0, SAID_CHARS).join("")}${words.length > SAID_CHARS ? "…" : ""}」`;
+  return `员工自己接着往下做了${last}。做成了就点「我处理完了」，直接做下一步；没做成，请先看看做到哪了，再重新开一次，免得做两遍。`;
+}
+
 const AT_THE_COMPUTER = new Set([
   "computer_handoff",
   "computer_secret",

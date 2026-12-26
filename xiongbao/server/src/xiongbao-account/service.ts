@@ -392,7 +392,13 @@ export function createAccountService(deps: {
       await restoreTenant(database, userId, ACCOUNT_REVOKER);
       await audit("platform.tenant_restored", userId);
     }
-    if (link.disabled && bound) await deps.pauseWork?.(userId);
+    if (link.disabled && bound) {
+      await deps.pauseWork?.(userId);
+      // 断开它的那个版本还不记时刻的，恢复以前补上：最近一次核对时还断开着，那以前收下的都到此为止。
+      await runAsTenant(userId, () =>
+        noteCutAt(database, userId, link.checkedAt.getTime()),
+      );
+    }
     if (!bound) await syncPlan(userId, account.id);
     const marked = await mark(
       userId,

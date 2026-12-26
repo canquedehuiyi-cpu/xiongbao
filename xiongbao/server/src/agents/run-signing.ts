@@ -27,9 +27,9 @@ export const createRunSigner =
     previousAssertion?: unknown,
   ): string => {
     // The runner has noted it by now: a run is signed as the Bot is started.
-    const ends = runEndsWithAccount(runId, actorId)
-      ? { endsWithAccount: runId }
-      : {};
+    const since = runEndsWithAccount(runId, actorId);
+    const ends =
+      since === undefined ? {} : { endsWithAccount: runId, acceptedAt: since };
     const previous = readRunAssertion(previousAssertion, encryptionKey);
     if (previous?.handoff) {
       if (previous.botId !== botId || previous.actorId !== actorId)
@@ -37,7 +37,7 @@ export const createRunSigner =
           "The delegated run identity does not match this Bot and owner.",
         );
       // The hop's own statement, except whether the run answering it now ends with the account.
-      const { endsWithAccount: _of, ...hop } = previous;
+      const { endsWithAccount: _of, acceptedAt: _at, ...hop } = previous;
       return mintRunAssertion({ ...hop, ...ends }, encryptionKey);
     }
     return mintRunAssertion(
