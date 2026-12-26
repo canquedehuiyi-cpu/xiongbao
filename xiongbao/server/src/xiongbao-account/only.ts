@@ -1,4 +1,5 @@
 import { asc, eq, isNull, sql } from "drizzle-orm";
+import { z } from "zod";
 import { isConfiguredAdmin } from "../auth/roles";
 import type { Database } from "../db/client";
 import {
@@ -7,6 +8,7 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { endHandedOut } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountClient,
@@ -119,12 +121,64 @@ export async function accountOnlyBlockers(
   return blockers;
 }
 
-/** 当作没有切换过。没有配熊宝账号的部署，启动时也清一次。 */
-export async function forgetAccountOnly(database: Database): Promise<void> {
-  await asPlatform(() =>
+/**
+ * 切换时记下的：什么时候切换的，和这次启动时哪些管理员能应急登录。名单要留着，才知道停着的人里谁一直进得来、
+ * 谁是刚加进去的。以前的版本没记，就当和现在一样。
+ */
+const switchedRecord = z.object({
+  switchedAt: z.string().optional(),
+  admins: z.array(z.string()).optional(),
+});
+type Switched = z.infer<typeof switchedRecord>;
+
+async function readSwitched(database: Database): Promise<Switched | null> {
+  const [row] = await asPlatform(() =>
     database
-      .delete(enterpriseSettings)
+      .select({ value: enterpriseSettings.value })
+      .from(enterpriseSettings)
       .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
+  );
+  if (!row) return null;
+  return switchedRecord.safeParse(row.value).data ?? {};
+}
+
+/** 熊宝账号停着、又绑在原来账户上的人。 */
+const boundAndDisabled = (database: Database) =>
+  asPlatform(async () =>
+    (
+      await database
+        .select({ userId: users.id, email: users.email })
+        .from(users)
+        .innerJoin(
+          xiongbaoAccountLinks,
+          eq(xiongbaoAccountLinks.userId, users.id),
+        )
+        .where(eq(xiongbaoAccountLinks.disabled, true))
+    ).filter(({ email }) => !isAccountEmail(email)),
+  );
+
+/**
+ * 当作没有切换过。没有配熊宝账号的部署，启动时也清一次。
+ *
+ * 切换着的时候熊宝账号停着的人，原来的登录一开就又进得来了：停用前发出去的一起作废，和解除停用一样。
+ */
+export async function forgetAccountOnly(
+  database: Database,
+  initialAdminEmails: readonly string[] = [],
+): Promise<void> {
+  const switched = await readSwitched(database);
+  if (!switched) return;
+  const admins = switched.admins ?? initialAdminEmails;
+  const back = (await boundAndDisabled(database)).filter(
+    ({ email }) => !isConfiguredAdmin(email, admins),
+  );
+  await asPlatform(() =>
+    database.transaction(async (transaction) => {
+      for (const { userId } of back) await endHandedOut(transaction, userId);
+      await transaction
+        .delete(enterpriseSettings)
+        .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING));
+    }),
   );
 }
 
@@ -134,33 +188,51 @@ export async function settleAccountOnly(
   requested: boolean,
 ): Promise<{ only: boolean; blockers: AccountOnlyBlocker[] }> {
   const { database } = deps;
+  const admins = [...deps.initialAdminEmails];
   if (!requested) {
-    await forgetAccountOnly(database);
+    await forgetAccountOnly(database, deps.initialAdminEmails);
     return { only: false, blockers: [] };
   }
   // 有没绑的人就一定不切换，不用再等 AIGC 答别的人。
   const unlinked = unlinkedOf(await affectedPeople(deps));
   if (unlinked.length > 0) {
-    await forgetAccountOnly(database);
+    await forgetAccountOnly(database, deps.initialAdminEmails);
     return { only: false, blockers: unlinked };
   }
-  const [switched] = await asPlatform(() =>
-    database
-      .select({ one: sql`1` })
-      .from(enterpriseSettings)
-      .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
-  );
-  if (switched) return { only: true, blockers: [] };
+  const switched = await readSwitched(database);
+  if (switched) {
+    // 停着的时候才加进应急名单的人，这次启动起就进得来了：停用前发出去的先作废。
+    const before = switched.admins ?? admins;
+    const back = (await boundAndDisabled(database)).filter(
+      ({ email }) =>
+        isConfiguredAdmin(email, admins) && !isConfiguredAdmin(email, before),
+    );
+    await asPlatform(() =>
+      database.transaction(async (transaction) => {
+        for (const { userId } of back) await endHandedOut(transaction, userId);
+        await transaction
+          .update(enterpriseSettings)
+          .set({ value: { ...switched, admins } })
+          .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING));
+      }),
+    );
+    return { only: true, blockers: [] };
+  }
   const blockers = await accountOnlyBlockers(deps);
   if (blockers.length > 0) return { only: false, blockers };
-  await asPlatform(() =>
-    database
+  await asPlatform(async () => {
+    // 刚问过都正常，这边却还记着停用的，是启用的通知丢了：切换以后这就算整个停着，让巡查马上重查，不等一天。
+    await database
+      .update(xiongbaoAccountLinks)
+      .set({ checkedAt: new Date(0) })
+      .where(eq(xiongbaoAccountLinks.disabled, true));
+    await database
       .insert(enterpriseSettings)
       .values({
         key: ACCOUNT_ONLY_SETTING,
-        value: { switchedAt: new Date().toISOString() },
+        value: { switchedAt: new Date().toISOString(), admins },
       })
-      .onConflictDoNothing(),
-  );
+      .onConflictDoNothing();
+  });
   return { only: true, blockers: [] };
 }

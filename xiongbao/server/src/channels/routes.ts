@@ -48,6 +48,7 @@ import {
   CHANNEL_ACTIVITY_TOPIC,
   type ChannelActivityEvent,
   type ChannelEventHub,
+  signInOf,
 } from "./events";
 import { upgradeWebSocket } from "./socket";
 import {
@@ -1867,6 +1868,7 @@ export function createChannelRoutes(
         // Resolved at upgrade, not per message: the connection belongs to whoever authenticated it,
         // and nothing it later sends can change that.
         const { id: userId } = context.var.actor;
+        const signIn = signInOf(context.req.raw.headers);
         let detach = () => {};
         return {
           onOpen: (_event, ws) => {
@@ -1874,6 +1876,7 @@ export function createChannelRoutes(
               userId,
               (payload) => ws.send(payload),
               () => ws.close(4401, "signed out"),
+              signIn,
             );
           },
           onClose: () => detach(),

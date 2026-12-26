@@ -19,14 +19,15 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { AgentProfile } from "@/lib/agents/queries";
 import { agentKeys } from "@/lib/agents/queries";
+import { authKeys } from "@/lib/auth/queries";
 import {
   type AutonomousSummary,
   autonomousKeys,
 } from "@/lib/autonomous/queries";
 import { routineKeys } from "@/lib/routines/queries";
 import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * Ticket 020 acceptance at the screen that answers "what has it been doing" (spec C1).
@@ -146,6 +147,11 @@ function draw(over: Partial<AutonomousSummary> = {}) {
     ...over,
   });
   queryClient.setQueryData(routineKeys.list(), []);
+  // No 熊宝账号 on this deployment, so the page asks for no paused work.
+  queryClient.setQueryData(authKeys.providers(), {
+    providers: [],
+    xiongbaoAccount: null,
+  });
   const root = createRootRoute({ component: () => <Outlet /> });
   const router = createRouter({
     context: {},

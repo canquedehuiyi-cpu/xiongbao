@@ -14,6 +14,13 @@ import {
   userRoles,
   users,
 } from "../db/schema";
+import {
+  banPerson,
+  heldOutside,
+  type Lifted,
+  liftBan,
+  type OutsideSide,
+} from "../tenant/bans";
 
 /**
  * Everybody who has signed in, and what an administrator may do about them.
@@ -35,6 +42,8 @@ export type Person = {
   lastSignedInAt: string | null;
   /** Whether an administrator has removed them. A revoked person keeps their row and their history. */
   revoked: boolean;
+  /** Who has them out when it is not this deployment, so restoring them here would do nothing. */
+  heldBy?: OutsideSide;
   /**
    * Whether this person's role is fixed by `INITIAL_ADMIN_EMAILS`.
    *
@@ -77,9 +86,10 @@ export type PeopleStore = {
    */
   list: (query?: PeopleQuery) => Promise<PeoplePage>;
   setRole: (userId: string, role: XiongBaoRole) => Promise<void>;
-  revoke: (userId: string, revokedBy: string) => Promise<void>;
+  /** Whether it is news: false for somebody an administrator had already removed. */
+  revoke: (userId: string, revokedBy: string) => Promise<boolean>;
   retireOwned: (userId: string, revokedBy: string) => Promise<void>;
-  restore: (userId: string) => Promise<void>;
+  restore: (userId: string) => Promise<Lifted | null>;
   find: (userId: string) => Promise<Person | undefined>;
   isRevoked: (email: string) => Promise<boolean>;
 };
@@ -249,6 +259,10 @@ export function createPeopleStore(
 
     const page = rows.slice(0, limit);
     const last = page.at(-1);
+    const held = await heldOutside(
+      database,
+      page.filter((row) => row.revoked).map((row) => row.id),
+    );
 
     return {
       people: page.map((row) => ({
@@ -263,6 +277,7 @@ export function createPeopleStore(
           ? new Date(row.lastSignedInAt).toISOString()
           : null,
         revoked: row.revoked === true,
+        ...(held.has(row.id) ? { heldBy: held.get(row.id) } : {}),
         /*
          * The same test the sign-in floor applies, so the 409s on demote and remove guard only the
          * rows it will actually promote again. An unverified or password-held row carrying a listed
@@ -316,19 +331,11 @@ export function createPeopleStore(
      * expire, which can be days.
      */
     async revoke(userId, revokedBy) {
-      const [user] = await database
-        .select({ email: users.email })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-      if (!user) return;
-
-      await database.transaction(async (tx) => {
-        await tx
-          .insert(revokedAccess)
-          .values({ email: normalize(user.email), revokedBy })
-          .onConflictDoNothing();
+      return database.transaction(async (tx) => {
+        const recorded = await banPerson(tx, userId, revokedBy);
+        if (recorded === null) return false;
         await tx.delete(sessions).where(eq(sessions.userId, userId));
+        return recorded;
       });
     },
 
@@ -349,18 +356,7 @@ export function createPeopleStore(
       await retireOwnedCredentials?.(userId, revokedBy);
     },
 
-    async restore(userId) {
-      const [user] = await database
-        .select({ email: users.email })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-      if (!user) return;
-
-      await database
-        .delete(revokedAccess)
-        .where(eq(revokedAccess.email, normalize(user.email)));
-    },
+    restore: (userId) => liftBan(database, userId, "here"),
 
     async isRevoked(email) {
       const rows = await database

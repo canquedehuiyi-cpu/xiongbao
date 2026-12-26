@@ -8,6 +8,8 @@ import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
+import { stoppedInQueue } from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { claimInLine, putInLine } from "./lines";
@@ -15,6 +17,7 @@ import { resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
   personQuestionSchema,
+  questionAnswerId,
   questionCardRef,
   questionConversationBot,
 } from "./questions";
@@ -56,6 +59,14 @@ export function createPersonResponseTick(deps: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   board?: Pick<TaskProjector, "finished">;
+  /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
+  accessLost?: (ownerUserId: string) => Promise<boolean>;
+  /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
+  reopen?: (item: {
+    key: string;
+    tenantId: string;
+    claimedBy: string;
+  }) => Promise<void>;
 }): () => Promise<void> {
   const {
     approvalQueue,
@@ -92,6 +103,35 @@ export function createPersonResponseTick(deps: {
         item,
         item.payload.ownerUserId,
         async (tenantId) => {
+          /**
+           * The person's account is disabled, or was while the answer's turn ran: the answer is ended with
+           * that reason. Put back, it would only use up its one try, and once they are back nothing would
+           * say why it was never given (`readTaskStates`, tasks/state.ts).
+           */
+          const voided = async (): Promise<boolean> => {
+            if (!(await deps.accessLost?.(tenantId))) return false;
+            await approvalQueue.finish({
+              kind: item.kind,
+              key: item.key,
+              owner: personResponseOwner,
+              reason: VOIDED_REASON,
+            });
+            return true;
+          };
+          /**
+           * The person's 熊宝 account was cut on this answer, now or while its turn ran: theirs to answer
+           * again. Not with the whole account disabled, which comes first.
+           */
+          const givenBack = async (): Promise<boolean> => {
+            if (!deps.reopen || !(await stoppedInQueue(tenantId))) return false;
+            if (await voided()) return true;
+            await deps.reopen({
+              key: item.key,
+              tenantId,
+              claimedBy: personResponseOwner,
+            });
+            return true;
+          };
           try {
             const payload = z
               .object({
@@ -112,12 +152,15 @@ export function createPersonResponseTick(deps: {
               { threadId: payload.question.threadId },
             );
             if (putBack) return;
+            if (await voided()) return;
+            if (await givenBack()) return;
             await authoriseQuestion(payload.question);
+            const answerId = questionAnswerId(item.key, payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,
               question: payload.question,
               response: payload.response,
-              messageId: `person-response:${item.key}`,
+              messageId: answerId,
               runTurn: (turn) =>
                 approvalContinuationRunner({ ...turn, tenantId }),
               responsibilities: responsibilityStore,
@@ -126,6 +169,8 @@ export function createPersonResponseTick(deps: {
                 return (turn) => run({ ...turn, tenantId });
               },
             });
+            // Stopped by the cut: what it had said is in the conversation, the rest is not gone on with.
+            if (await givenBack()) return;
             /*
              * Spec I3: the card that asked was moved back to 进行中 when the person answered; the turn
              * the answer started has now replied, so the card goes on to the review lane. A
@@ -155,7 +200,7 @@ export function createPersonResponseTick(deps: {
                   agentId: questionConversationBot(payload.question),
                   at: new Date(),
                 },
-                { id: `person-response:${item.key}` },
+                { id: answerId },
               );
             if (source && outcome.replyText)
               await deps.notify(
@@ -166,7 +211,7 @@ export function createPersonResponseTick(deps: {
                   threadId: payload.question.threadId,
                 },
                 {
-                  id: `person-response:${item.key}`,
+                  id: answerId,
                   text: outcome.replyText,
                   kind: "reply",
                 },
@@ -182,6 +227,9 @@ export function createPersonResponseTick(deps: {
                 "The question response lease was lost before completion.",
               );
           } catch (error) {
+            if (await voided().catch(() => false)) return;
+            // This was its only try, so it goes back now or never.
+            if (await givenBack().catch(() => false)) return;
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,

@@ -21,6 +21,16 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
+import { endedAtCut } from "../xiongbao-account/sign-in";
+import {
+  ACCOUNT_CUT,
+  CARD_CUT_REASON,
+  heldSinceCut,
+  holdCards,
+  ROUND_CUT,
+  voidedRound,
+} from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
 import { appendTaskEvent, type TaskEventActor } from "./events";
 import { failureHandoffOf, renderFailureHandoff } from "./failure-handoff";
@@ -89,6 +99,7 @@ export type Delivery = {
    * or a question raised in the round (filed under the run id) parks this card. The round's own
    * history line is written by {@link Delivery.runEnded}, with its run id. A round the column still
    * names, which never reported its end, is replaced and logged `run_failed {reason: "superseded"}`.
+   * A card held since its person's account was disabled says so no longer: somebody is at it again.
    * False when nothing was hung: the card is not followed and open, or `keepIfRunning` kept the round
    * it names.
    */
@@ -106,7 +117,8 @@ export type Delivery = {
   ): Promise<boolean>;
   /**
    * Take back an `attachRun` of a round that then did not start: `active_run_ref` is cleared while it
-   * still names `runId`. Nothing is written to the history; the round never ran.
+   * still names `runId`. Nothing is written to the history; the round never ran. A card that was held
+   * says so again.
    */
   detachRun(tenantId: string, taskId: string, runId: string): Promise<void>;
   /**
@@ -338,6 +350,11 @@ export type Delivery = {
     tenantId: string,
     taskId: string,
     actor: TaskEventActor,
+    /**
+     * 这件活是不是断开以前安排的、断开以后才跟起来：断开没看见它，在这里记上同一笔（`holdCards`）。在事务里第一个问，
+     * 先锁对应、再锁卡，和断开同一个先后。
+     */
+    holds?: (transaction: Pick<Database, "select">) => Promise<boolean>,
   ): Promise<
     | { ok: true; threadRef: string | null }
     | { ok: false; why: "followed" | "ended" | "no_coworker" }
@@ -390,6 +407,8 @@ export type Delivery = {
     tenantId: string,
     taskId: string,
     actor: TaskEventActor,
+    /** What is committed with the cancelling, when there was something to cancel. */
+    alongside?: (transaction: Pick<Database, "update">) => Promise<void>,
   ): Promise<{
     threadRef: string | null;
     agentId: string | null;
@@ -709,6 +728,8 @@ export function createDelivery(database: Database): Delivery {
                 ) then ${tasks.criteria} else ${input.criteria} end`,
               ...(input.title ? { title: input.title.slice(0, 200) } : {}),
               activeRunRef: input.runId,
+              // An external employee's round reaches the card here and nowhere else: as in `attachRun`.
+              lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
               updatedAt: now,
             })
             .where(
@@ -895,7 +916,11 @@ export function createDelivery(database: Database): Delivery {
             return false;
           await transaction
             .update(tasks)
-            .set({ activeRunRef: runId, updatedAt: new Date() })
+            .set({
+              activeRunRef: runId,
+              lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
+              updatedAt: new Date(),
+            })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
           /*
            * A round still named here never reported its end -- its process died, or a newer turn on the
@@ -916,9 +941,18 @@ export function createDelivery(database: Database): Delivery {
 
     detachRun: (tenantId, taskId, runId) =>
       runAsTenant(tenantId, async () => {
+        const held = await heldSinceCut(database, tenantId, taskId);
         await database
           .update(tasks)
-          .set({ activeRunRef: null, updatedAt: new Date() })
+          .set({
+            activeRunRef: null,
+            ...(held
+              ? {
+                  lastError: sql`coalesce(${tasks.lastError}, ${VOIDED_REASON})`,
+                }
+              : {}),
+            updatedAt: new Date(),
+          })
           .where(
             and(
               eq(tasks.tenantId, tenantId),
@@ -928,12 +962,27 @@ export function createDelivery(database: Database): Delivery {
           );
       }),
 
-    runEnded: (tenantId, taskId, round) =>
-      runAsTenant(tenantId, () =>
+    runEnded: async (tenantId, taskId, round) => {
+      const endedByCut = await endedAtCut(tenantId, round.runId);
+      return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          const error = round.failed
-            ? (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS)
-            : null;
+          // 断开时停下的一轮照常收尾，看着像做完了。卡上还是写断开的原因，也不算断开以后又跑过一轮。
+          const voided = await voidedRound(
+            transaction,
+            tenantId,
+            taskId,
+            round.runId,
+          );
+          const cut =
+            voided ||
+            (endedByCut && (await heldSinceCut(transaction, tenantId, taskId)));
+          const error = cut
+            ? voided
+              ? VOIDED_REASON
+              : CARD_CUT_REASON
+            : round.failed
+              ? (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS)
+              : null;
           /*
            * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
            * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
@@ -987,7 +1036,16 @@ export function createDelivery(database: Database): Delivery {
             detail:
               error === null
                 ? { runId: round.runId }
-                : { runId: round.runId, error },
+                : {
+                    runId: round.runId,
+                    ...(cut
+                      ? {
+                          reason: ACCOUNT_CUT,
+                          round: round.runId,
+                          error: ROUND_CUT,
+                        }
+                      : { error }),
+                  },
           });
           if (error === null) return;
           /*
@@ -1000,7 +1058,7 @@ export function createDelivery(database: Database): Delivery {
           try {
             await transaction.transaction(async (savepoint) => {
               const handoff = failureHandoffOf({
-                error: round.error?.trim() || error,
+                error: cut ? ROUND_CUT : round.error?.trim() || error,
                 events:
                   round.events ??
                   (await storedRunEvents(savepoint, tenantId, round.runId)),
@@ -1030,7 +1088,8 @@ export function createDelivery(database: Database): Delivery {
             );
           }
         }),
-      ),
+      );
+    },
 
     takeFailureHandoff: (tenantId, taskId) =>
       runAsTenant(tenantId, () =>
@@ -1128,9 +1187,10 @@ export function createDelivery(database: Database): Delivery {
         return Boolean(row);
       }),
 
-    track: (tenantId, taskId, actor) =>
+    track: (tenantId, taskId, actor, holds) =>
       runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
+          const held = await holds?.(transaction);
           const [card] = await transaction
             .select({
               tracked: tasks.tracked,
@@ -1184,6 +1244,8 @@ export function createDelivery(database: Database): Delivery {
             actor,
             detail: { via: "track", ...(threadRef ? { threadRef } : {}) },
           });
+          if (held)
+            await holdCards(transaction, tenantId, { onlyTask: taskId });
           return { ok: true, threadRef } as const;
         }),
       ),
@@ -1297,7 +1359,7 @@ export function createDelivery(database: Database): Delivery {
           );
       }),
 
-    cancelTask: (tenantId, taskId, actor) =>
+    cancelTask: (tenantId, taskId, actor, alongside) =>
       runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
           const [card] = await transaction
@@ -1316,6 +1378,8 @@ export function createDelivery(database: Database): Delivery {
             .set({
               status: "cancelled",
               activeRunRef: null,
+              // 断开时留的「点再催就接着做」，取消了就不再作数。
+              lastError: sql`nullif(${tasks.lastError}, ${CARD_CUT_REASON})`,
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
@@ -1326,6 +1390,7 @@ export function createDelivery(database: Database): Delivery {
             actor,
             detail: card.runId ? { runId: card.runId } : {},
           });
+          await alongside?.(transaction);
           return card;
         }),
       ),

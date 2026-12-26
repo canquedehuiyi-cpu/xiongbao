@@ -1,10 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   mintCallbackToken,
   mintRunAssertion,
+  type RunAssertion,
 } from "../src/agents/callback-token";
+import { HANDOFF_KIND } from "../src/agents/handoff";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { createApp } from "../src/app";
@@ -18,15 +20,25 @@ import {
   mcpServers,
   mcpTools,
   users,
+  workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createPluginStore } from "../src/plugins/store";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 import {
   createTeamBots,
   TEAM_BOT_CONSENT_MARKER,
 } from "../src/team-bots/team-bots";
+import { accessHeldSince } from "../src/tenant/access";
 import { asPlatform, currentTenant, runAsTenant } from "../src/tenant/context";
+import {
+  configureSignIn,
+  endRunsAtCut,
+  noteRunEndsWithAccount,
+  stopQueuedTurns,
+} from "../src/xiongbao-account/sign-in";
 import { seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
@@ -89,7 +101,11 @@ const KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const LEGACY_TOKEN = `legacy-${randomUUID()}`;
 
 /** The real route, with the real stores in the positions `createApp` takes them. */
-function appWith(environment: Record<string, string>) {
+function appWith(
+  environment: Record<string, string>,
+  held = (personId: string, at: number) =>
+    accessHeldSince(database, personId, at),
+) {
   return createApp(
     loadConfig(testEnvironment({ KEY_ENCRYPTION_KEY: KEY, ...environment })),
     undefined,
@@ -124,7 +140,7 @@ function appWith(environment: Record<string, string>) {
     undefined,
     undefined,
     undefined,
-    { teamBots },
+    { teamBots, accessHeldSince: held },
   );
 }
 const app = appWith({});
@@ -175,6 +191,8 @@ async function callBack(
   botId: string,
   actorId: string,
   via = app,
+  runId = `${suite}-${randomUUID()}`,
+  signed: Partial<RunAssertion> = {},
 ) {
   const response = await via.request(
     "http://xiongbao.local/api/agent-tools/call",
@@ -187,10 +205,7 @@ async function callBack(
       body: JSON.stringify({
         name: toolName,
         args: {},
-        run: mintRunAssertion(
-          { botId, actorId, runId: `${suite}-${randomUUID()}` },
-          KEY,
-        ),
+        run: mintRunAssertion({ botId, actorId, runId, ...signed }, KEY),
       }),
     },
   );
@@ -309,6 +324,118 @@ describe("a callback with a Bot's own token", () => {
     expect(await callRows(botId)).toEqual([
       { eventType: "mcp.call_succeeded", tenantId: owner.id },
     ]);
+  });
+
+  test("for the turn the cut of its person's 熊宝 account ended, is refused from then on; their other turns go on", async () => {
+    const { botId, token } = await createBot("private");
+    // Run here, run elsewhere (by another process, or before this one started), and one that goes on.
+    const [here, asked, silent] = ["here", "asked", "silent"].map(
+      (name) => `${suite}-${name}`,
+    ) as [string, string, string];
+    const use = async (runId?: string) =>
+      (
+        await callBack(
+          token,
+          botId,
+          owner.id,
+          app,
+          runId,
+          runId ? { endsWithAccount: runId } : {},
+        )
+      ).status;
+    const link = (disabled: boolean) =>
+      as(owner, () =>
+        database
+          .insert(xiongbaoAccountLinks)
+          .values({
+            userId: owner.id,
+            accountId: suite,
+            userName: "熊宝",
+            disabled,
+          })
+          .onConflictDoUpdate({
+            target: xiongbaoAccountLinks.userId,
+            set: { disabled },
+          }),
+      );
+    configureSignIn({ database });
+    try {
+      await link(false);
+      noteRunEndsWithAccount(here, owner.id);
+      expect([await use(here), await use(asked), await use()]).toEqual([
+        200, 200, 200,
+      ]);
+
+      // Another process heard of the cut: nobody here was told yet.
+      await link(true);
+      vendorFrames.length = 0;
+      expect([await use(asked), await use(silent), await use()]).toEqual([
+        401, 401, 200,
+      ]);
+      expect(vendorFrames).toEqual([owner.id]);
+      endRunsAtCut(owner.id);
+
+      // Let back in within the credential's ten minutes: the turn is over all the same.
+      await link(false);
+      expect([await use(here), await use(silent), await use()]).toEqual([
+        401, 401, 200,
+      ]);
+    } finally {
+      configureSignIn({});
+    }
+  });
+
+  test("for a hop, is refused once the hop or the run answering it was cut; a turn the person let go on since is not", async () => {
+    const { botId, token } = await createBot("private");
+    const [stopped, goesOn] = [`${suite}-stopped`, `${suite}-goes-on`];
+    // The credential's own run id is the hop's, which nobody noted: it says which run answers it.
+    const run = `${suite}-answers`;
+    const use = async (key: string, endsWithAccount?: string) =>
+      (
+        await callBack(token, botId, owner.id, app, undefined, {
+          handoff: { key, owner: "handoff-worker" },
+          ...(endsWithAccount ? { endsWithAccount } : {}),
+        })
+      ).status;
+    configureSignIn({ database });
+    try {
+      await as(owner, () =>
+        database.insert(workItems).values(
+          [stopped, goesOn].map((key) => ({
+            kind: HANDOFF_KIND,
+            key,
+            tenantId: owner.id,
+            payload: {},
+          })),
+        ),
+      );
+      expect([await use(stopped, run), await use(goesOn, run)]).toEqual([
+        200, 200,
+      ]);
+      await as(owner, () =>
+        database
+          .update(workItems)
+          .set({ finishedAt: new Date() })
+          .where(eq(workItems.key, goesOn)),
+      );
+      await as(owner, () => stopQueuedTurns(database, owner.id));
+      // Known by its own mark in the queue, wherever it ran. The other was answered before the cut.
+      expect([await use(stopped, run), await use(goesOn, run)]).toEqual([
+        401, 200,
+      ]);
+      // Its run is told too, and that is all there is for a hop the queue holds no mark of.
+      endRunsAtCut(owner.id);
+      expect(await use(goesOn, run)).toBe(401);
+      // Approved by the person since: the turn still holds the hop, and does not end with the account.
+      expect(await use(stopped)).toBe(200);
+    } finally {
+      configureSignIn({});
+      await as(owner, () =>
+        database
+          .delete(workItems)
+          .where(inArray(workItems.key, [stopped, goesOn])),
+      );
+    }
   });
 
   test("for a `team` Bot, a teammate's run succeeds and is recorded in the teammate's tenant", async () => {
@@ -537,5 +664,102 @@ describe("a `team` Bot's callback reaches the account its in-process turn would 
       false,
     ]);
     expect(vendorAccounts).toEqual([owner.id, teammate.id]);
+  });
+});
+
+describe("a callback for somebody whose account was suspended", () => {
+  /** One run's assertion, sent as often as asked: the agent's server keeps it for the whole run. */
+  async function startRun(botId: string, actorId: string) {
+    const run = mintRunAssertion(
+      { botId, actorId, runId: `${suite}-${randomUUID()}` },
+      KEY,
+    );
+    return async (token: string, via = app) => {
+      const response = await via.request(
+        "http://xiongbao.local/api/agent-tools/call",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-xiongbao-agent-token": token,
+          },
+          body: JSON.stringify({ name: toolName, args: {}, run }),
+        },
+      );
+      return response.status;
+    };
+  }
+
+  test("is refused during the suspension and after it, and the next run's is not", async () => {
+    const { botId, token } = await createBot("private");
+    const call = await startRun(botId, owner.id);
+    expect(await call(token)).toBe(200);
+    vendorFrames.length = 0;
+
+    await suspendTenant(database, owner.id, { id: "operator" });
+    try {
+      expect(await call(token)).toBe(401);
+      expect(await call(LEGACY_TOKEN, legacyApp)).toBe(401);
+    } finally {
+      await restoreTenant(database, owner.id);
+    }
+    expect(await call(token)).toBe(401);
+    expect(await call(LEGACY_TOKEN, legacyApp)).toBe(401);
+    expect(vendorFrames).toEqual([]);
+
+    await Bun.sleep(2);
+    expect(await (await startRun(botId, owner.id))(token)).toBe(200);
+  });
+
+  test("is refused by a server that never saw the run: another process, or this one after a restart", async () => {
+    const { botId, token } = await createBot("private");
+    const call = await startRun(botId, owner.id);
+    // Nothing in memory and a connection of its own: all it has is the database and the signing key.
+    const elsewhere = createDatabase(testDatabaseUrl(), TEST_POOL);
+    const fresh = () =>
+      appWith({ AGENT_TOOL_TOKEN: LEGACY_TOKEN }, (personId, at) =>
+        accessHeldSince(elsewhere, personId, at),
+      );
+    try {
+      expect(await call(token, fresh())).toBe(200);
+      vendorFrames.length = 0;
+      await suspendTenant(database, owner.id, { id: "operator" });
+      try {
+        for (const credential of [token, LEGACY_TOKEN])
+          expect(await call(credential, fresh())).toBe(401);
+      } finally {
+        await restoreTenant(database, owner.id);
+      }
+      for (const credential of [token, LEGACY_TOKEN])
+        expect(await call(credential, fresh())).toBe(401);
+      expect(vendorFrames).toEqual([]);
+    } finally {
+      await elsewhere.$client.close();
+    }
+  });
+
+  test("is refused when the deny-list cannot be read", async () => {
+    const { botId, token } = await createBot("private");
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    vendorFrames.length = 0;
+    try {
+      const unread = appWith({}, () => Promise.reject(new Error("secret dsn")));
+      expect(await (await startRun(botId, owner.id))(token, unread)).toBe(401);
+      expect(logged.mock.calls.flat().join("\n")).not.toContain("secret dsn");
+      expect(logged).toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
+    }
+    expect(vendorFrames).toEqual([]);
+  });
+
+  test("is refused for a teammate on a team Bot too", async () => {
+    const { botId, token } = await createTeamBot();
+    const call = await startRun(botId, teammate.id);
+    expect(await call(token)).toBe(200);
+    await suspendTenant(database, teammate.id, { id: "operator" });
+    const during = await call(token);
+    await restoreTenant(database, teammate.id);
+    expect(during).toBe(401);
   });
 });

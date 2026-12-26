@@ -274,7 +274,7 @@ export function createRoutineRunner(options: {
      * Spec J5, asked first: an administrator's ban freezes this workspace's work, and a clock is the
      * one thing that would otherwise ignore it. Like the ceiling and a paused Bot, the firing is
      * `skipped` rather than `failed` — the routine is fine and the integration is not broken; the
-     * person is barred, and the next ban lift should resume the same routine rather than a repaired one.
+     * person is barred. This firing is not made up once they are back; the routine goes on with its next.
      */
     if (await accessRevokedOf?.(ownerUserId)) {
       await routineStore.finishRun(

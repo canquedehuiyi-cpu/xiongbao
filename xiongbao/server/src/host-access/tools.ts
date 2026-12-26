@@ -17,6 +17,10 @@ import { currentEdition } from "../edition";
 import { REFUSAL_MARKER } from "../plugins/tools";
 import { type HostAccessBroker, HostAccessRefusedError } from "./broker";
 
+/** How an operation that failed on its way answers: it may have run, or not. */
+export const HOST_OPERATION_FAILED =
+  "That host operation could not be completed:";
+
 const empty = z.object({});
 
 const grantPath = z.object({
@@ -166,7 +170,7 @@ async function answer(
     if (error instanceof HostAccessRefusedError) {
       return `${REFUSAL_MARKER} ${error.message}`;
     }
-    return `That host operation could not be completed: ${reason}`;
+    return `${HOST_OPERATION_FAILED} ${reason}`;
   }
 }
 

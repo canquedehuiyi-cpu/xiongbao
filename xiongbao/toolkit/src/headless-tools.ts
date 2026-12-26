@@ -9,6 +9,7 @@ import {
   type Tool,
   type ToolCall,
 } from "@ag-ui/client";
+import { CUT_OFF_BEFORE_START } from "@xiongbao/shared/approval-outcomes";
 import {
   RUN_ENDED_EARLY,
   SEGMENT_LIMIT_MESSAGE,
@@ -78,6 +79,22 @@ export class HeadlessToolSuspension extends Error {
   }
 }
 
+/**
+ * Raised once `agent` is told to stop, and it stays raised: for an agent built or cloned for one turn.
+ *
+ * `abortRun` reaches the model call in flight and nothing else. Between two calls, while a tool runs,
+ * there is none, so on its own a stop that lands there is lost and the turn goes on to its end.
+ */
+export function stopSignal(agent: AbstractAgent): AbortSignal {
+  const stopped = new AbortController();
+  const abortRun = agent.abortRun;
+  agent.abortRun = () => {
+    stopped.abort();
+    abortRun.call(agent);
+  };
+  return stopped.signal;
+}
+
 /** The light turn's ceiling, unless the turn says otherwise (`TURN_LIMITS.toolSegments`). */
 const MAX_TOOL_SEGMENTS = TURN_LIMITS.toolSegments;
 
@@ -87,15 +104,22 @@ const MAX_TOOL_SEGMENTS = TURN_LIMITS.toolSegments;
  */
 export class HeadlessToolsMiddleware extends Middleware {
   private readonly maxSegments: number;
+  private readonly stopped: AbortSignal | undefined;
 
   constructor(
     private readonly tools: HeadlessTool[],
     private readonly initiator?: AuditInitiator,
-    /** `maxSegments`: how many rounds of these tools one turn may take; 30 when not said (期五). */
-    options: { maxSegments?: number } = {},
+    /**
+     * `maxSegments`: how many rounds of these tools one turn may take; 30 when not said (期五).
+     *
+     * `stopped`: the turn's stop ({@link stopSignal}). A tool already running is left to finish and its
+     * result is kept, since it may have acted; nothing is started after it, neither tool nor model.
+     */
+    options: { maxSegments?: number; stopped?: AbortSignal } = {},
   ) {
     super();
     this.maxSegments = options.maxSegments ?? MAX_TOOL_SEGMENTS;
+    this.stopped = options.stopped;
     const names = tools.map((tool) => tool.definition.name);
     if (new Set(names).size !== names.length)
       throw new Error("Headless tool names must be unique.");
@@ -131,6 +155,7 @@ export class HeadlessToolsMiddleware extends Middleware {
         };
         for (let segment = 0; segment <= this.maxSegments; segment += 1) {
           if (subscriber.closed) return;
+          if (this.stopped?.aborted) throw new Error(RUN_ENDED_EARLY);
           const historical = new Set(
             request.messages.flatMap((message) =>
               message.role === "assistant"
@@ -263,7 +288,10 @@ export class HeadlessToolsMiddleware extends Middleware {
             let content: string;
             let error: string | undefined;
             try {
-              const result = await (early.get(call.id) ?? run(call, messages));
+              const begun = early.get(call.id);
+              if (!begun && this.stopped?.aborted)
+                throw new Error(CUT_OFF_BEFORE_START);
+              const result = await (begun ?? run(call, messages));
               content =
                 typeof result === "string" ? result : JSON.stringify(result);
               if (content === undefined)

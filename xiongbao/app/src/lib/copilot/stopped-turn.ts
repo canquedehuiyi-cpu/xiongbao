@@ -1,4 +1,9 @@
 import { type AbstractAgent, useAgent } from "@copilotkit/react-core/v2";
+import {
+  isBareRunStop,
+  RUN_ENDED_EARLY,
+  runStopReasonOf,
+} from "@xiongbao/shared/run-stop";
 import { useEffect, useState } from "react";
 import { productName, shortName } from "@/lib/brand";
 import { reportIfQuotaRunError } from "@/lib/quota/guidance";
@@ -33,6 +38,9 @@ export function stoppedReason(reported: unknown): string {
         : "";
   const unreachable = backEndUnreachable(said);
   if (unreachable) return unreachable;
+  // One sentence for a turn that broke off, whichever version wrote it: the older one said to try again.
+  if (isBareRunStop(said) && runStopReasonOf(said)?.reason === "ended_early")
+    return RUN_ENDED_EARLY;
   return said.trim() || "员工停下了，没有说原因。";
 }
 

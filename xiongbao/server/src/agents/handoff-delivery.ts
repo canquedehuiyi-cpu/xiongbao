@@ -28,6 +28,7 @@ import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { markModelFree } from "../threads/model-free";
 import { suppressRunnerCard } from "../threads/unattended-card";
+import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
 import { textOf } from "./message-text";
@@ -601,6 +602,10 @@ export function createHandoffDelivery(options: {
                 }`,
             ),
           );
+          // Stopped by the cut of its person's 熊宝 account, it ends like one that answered, with half of
+          // it said. An answer carried home is whole already, whatever was cut since.
+          if (!spoken && (await endedAtCut(work.actorId, runId)))
+            throw new AccountCutError();
           answered = true;
           /*
            * The model the hop ran on, on the row its card reads (story H4) — the gate never saw it.

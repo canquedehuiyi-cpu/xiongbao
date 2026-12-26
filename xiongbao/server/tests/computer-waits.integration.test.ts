@@ -3,12 +3,17 @@ import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq } from "drizzle-orm";
 import {
+  configureBotLifecycle,
+  guardBotTurn,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import {
   type ApprovalContinuation,
   parseApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
 import { PERSON_INITIATOR } from "../src/audit";
-import { personSeat } from "../src/computer/computer-key";
+import { type ComputerSeat, personSeat } from "../src/computer/computer-key";
 import {
   type ComputerGateway,
   HumanHasControlError,
@@ -25,6 +30,8 @@ import { createWaitResumer } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -702,6 +709,53 @@ describe("the sweep", () => {
     const [row] = await w.rows();
     expect(row?.status).toBe("waiting");
     expect(row?.attempts).toBe(0);
+  });
+
+  test("a wait in hand while its person is let back in is not carried on: it is from before the disable", async () => {
+    configureBotLifecycle({
+      database,
+      accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    });
+    try {
+      const w = await world("sweep-restored", { maxMs: 100, pollMs: 10 });
+      await suspension(
+        w.call("computer_request_help", { reason: "Sign in" }, "w5"),
+      );
+      w.computer.handBack("req-w5");
+      const started: string[] = [];
+      let restore = true;
+      const sweep = createComputerWaitSweep({
+        store: w.store,
+        gateway: {
+          ...w.computer.gateway,
+          control: async (seat: ComputerSeat, requestId?: string) => {
+            if (restore) await restoreTenant(database, w.tenant);
+            restore = false;
+            return w.computer.gateway.control(seat, requestId);
+          },
+        } as never,
+        // As every headless turn does before it starts (routines/run-turn.ts).
+        resume: async (wait) => {
+          await guardBotTurn({ ownerUserId: w.tenant, agentId: BOT });
+          started.push(wait.id);
+        },
+        log: () => undefined,
+      });
+      await suspendTenant(database, w.tenant, { id: "admin" });
+      await Promise.all(await sweep.tick());
+      expect(started).toEqual([]);
+      expect((await w.rows())[0]?.status).toBe("done");
+
+      // What the person asks for after that is carried on as ever.
+      await suspension(
+        w.call("computer_request_help", { reason: "Again" }, "w6"),
+      );
+      w.computer.handBack("req-w6");
+      await Promise.all(await sweep.tick());
+      expect(started).toHaveLength(1);
+    } finally {
+      resetBotLifecycleForTests();
+    }
   });
 
   test("a wait is only found in the frame of its own tenant", async () => {

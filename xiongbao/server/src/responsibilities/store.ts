@@ -482,6 +482,8 @@ export function createResponsibilityStore(
                 : []),
             ),
           )
+          // In one order, as whoever else takes several of a person's goals (tenant/void-waiting.ts).
+          .orderBy(responsibilities.id)
           .for("update");
         const matching = candidates.filter(
           (goal) =>

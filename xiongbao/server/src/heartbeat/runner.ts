@@ -29,7 +29,7 @@ import type { AgentChannel } from "../channels/routes";
 import type { TaskProjector } from "../tasks/projector";
 import {
   assertPersonTenant,
-  runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
 import type { QuietUntil } from "../user-preferences";
@@ -446,7 +446,8 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       }, leaseMs / 3);
       renew.unref?.();
       try {
-        await runAsTenant(tenant, () =>
+        // 停用期间到点的不补做：从它该醒的那一刻起，本人的账号一直没停过才做；下一次照样排上。
+        await runWaitingAsTenant(tenant, new Date(payload.scheduledFor), () =>
           beat(
             tenant,
             payload as HeartbeatPayload,

@@ -2,6 +2,7 @@ import { IconCheck, IconLoader2, IconShieldCheck } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { offersStandingRule } from "@xiongbao/shared/standing-rule";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
+import { isVoided, VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useState } from "react";
 import {
@@ -254,7 +255,9 @@ export function InlineApproval({
           {/*
            * 被拒的不画：工具行本身已经写着没做成（「你拒绝了这一步」），再来一行「已拒绝」是重复。
            */}
-          {request?.decision && request.decision !== "deny" ? (
+          {request && isVoided(request) ? (
+            <VoidedApproval title={title} />
+          ) : request?.decision && request.decision !== "deny" ? (
             <ApprovalOutcome
               decision={request.decision}
               /*
@@ -272,6 +275,21 @@ export function InlineApproval({
         </>
       )}
     </>
+  );
+}
+
+/** 账号停用时还没办的审批：不管之前怎么答的，都没有做，也不会再做。 */
+function VoidedApproval({ title }: { title: string }) {
+  return (
+    <div
+      className="flex min-w-0 max-w-full flex-col gap-0.5 self-start rounded-[10px] border border-border bg-card px-[10px] py-[5px] text-muted-foreground text-sm"
+      data-approval-outcome="voided"
+    >
+      <span className="min-w-0 truncate">
+        {title ? `已作废：${title}` : "已作废"}
+      </span>
+      <span>{VOIDED_REASON}</span>
+    </div>
   );
 }
 

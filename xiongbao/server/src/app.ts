@@ -20,6 +20,7 @@ import {
   sameToken,
 } from "./agents/callback-token";
 import { computerAccessCheck } from "./agents/computer-access";
+import { HANDOFF_KIND } from "./agents/handoff";
 import { deploymentCanIsolate } from "./agents/isolation";
 import {
   type BotLifecycleServices,
@@ -66,6 +67,7 @@ import {
   createRequireUser,
   type RoleRepository,
   requireAdmin,
+  rolesForRequest,
 } from "./auth/guards";
 import type { IdentityProviderStore } from "./auth/identity-provider-store";
 import { desktopAuthPage } from "./auth/native-browser";
@@ -216,6 +218,7 @@ import type { TaskStore } from "./tasks/store";
 import { createTeamBotRoutes } from "./team-bots/routes";
 import type { TeamBots } from "./team-bots/team-bots";
 import { capabilityFor, currentTenant, runAsTenant } from "./tenant/context";
+import { withQueuedSignIn } from "./tenant/sign-in-frame";
 import type { PackageStatusReader } from "./tenant-package";
 import {
   INSTRUCTIONS_LIMIT,
@@ -233,7 +236,7 @@ import {
 } from "./web-bot-auth";
 import { createWhatIfRoutes } from "./what-if";
 import type { GovernanceReaders } from "./what-if-check";
-import { withRequestSignIn } from "./xiongbao-account/sign-in";
+import { endedAtCut, withRequestSignIn } from "./xiongbao-account/sign-in";
 
 /**
  * How much of a multipart body is boundary, headers and other fields rather than file.
@@ -492,6 +495,8 @@ export function createApp(
   userPreferences?: UserPreferencesStore,
   voiceSessions?: VoiceSessionServices,
   coworker?: {
+    /** Whether a person has had access without a break since then (`tenant/access.ts`). */
+    accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
     /** AUT3: whether an automation may target a WakerFlow (its executor is registered). */
     wakerflowAutomations?: boolean;
     approvals?: ApprovalService;
@@ -872,8 +877,10 @@ export function createApp(
         }),
       );
       const roles = session?.user
-        ? ((await asIdentityLayer(() =>
-            roleRepository?.rolesForUser(session.user.id),
+        ? ((await asIdentityLayer(
+            () =>
+              roleRepository &&
+              rolesForRequest(roleRepository, session.user.id),
           )) ?? [])
         : [];
       if (!roles.includes("admin")) {
@@ -1633,19 +1640,27 @@ export function createApp(
         return context.json({ error: "不能移除你自己的访问权限。" }, 409);
       }
 
-      if (person.revoked !== revoked) {
-        if (revoked) {
-          await peopleStore.revoke(userId, context.var.actor.id);
-        } else {
-          await peopleStore.restore(userId);
-        }
-        await recordPersonEvent(
-          auditStore,
-          context,
-          revoked ? "person.access_revoked" : "person.access_restored",
-          person,
-          {},
-        );
+      if (revoked) {
+        // Also for somebody their 熊宝 account or the directory has out already: without the
+        // administrator's own ban they would be back the moment that one ends.
+        if (await peopleStore.revoke(userId, context.var.actor.id))
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_revoked",
+            person,
+            {},
+          );
+      } else if (person.revoked) {
+        const restored = await peopleStore.restore(userId);
+        if (restored?.lifted)
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_restored",
+            person,
+            restored.heldBy ? { stillHeldBy: restored.heldBy } : {},
+          );
       }
 
       if (revoked && adminScope) {
@@ -2572,10 +2587,11 @@ export function createApp(
            * than assuming yes. It also cannot remove anybody, which is exactly why guessing here
            * would be a hole nothing else closes.
            */
-          personHasAccess: async (userId) => {
+          personHasAccess: async (userId, since) => {
             if (!peopleStore) return false;
             const person = await peopleStore.find(userId);
-            return person !== undefined && !person.revoked;
+            if (!person || person.revoked) return false;
+            return (await coworker?.accessHeldSince?.(userId, since)) ?? true;
           },
           // The deployment-wide fallback a Bot may present, as a yes or no. The secret itself stays
           // in config and is checked in `/api/agent-tools/call`; the surface only needs to know
@@ -2635,6 +2651,9 @@ export function createApp(
         legacyToken,
         lookup: async (hash) =>
           (await agentProfileStore?.agentForCallbackToken(hash)) ?? null,
+        ...(coworker?.accessHeldSince
+          ? { accessHeldSince: coworker.accessHeldSince }
+          : {}),
       });
       if (!verdict.ok) {
         /*
@@ -2699,16 +2718,39 @@ export function createApp(
       const frame = callbackFrameFor(verdict);
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
+      // A Bot answering a hop: what it does is that hop's doing, as in its in-process turn.
+      const { handoff, endsWithAccount } = verdict.run;
+      const inHop = <T>(work: () => T): T =>
+        handoff
+          ? withQueuedSignIn(
+              { kind: HANDOFF_KIND, key: handoff.key },
+              verdict.actorId,
+              work,
+            )
+          : work();
+      /*
+       * A turn that ended when its person's 熊宝 sign-in was cut, while they still have their own: an
+       * agent on another server may be the last to hear. As good as expired, and answered the same.
+       * The credential says which run that is. A hop is known by its mark in the queue as well, unless
+       * the person let its Bot go on since: that turn does not end with the account.
+       */
+      if (
+        endsWithAccount &&
+        (await inHop(() => endedAtCut(verdict.actorId, endsWithAccount, true)))
+      )
+        return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {
         try {
-          const deploymentResult = await deploymentToolCaller?.({
-            name: parsedCall.value.ref,
-            args: parsedCall.value.args,
-            botId: verdict.botId,
-            actorId: verdict.actorId,
-            initiator: verdict.initiator,
-            run: verdict.run,
-          });
+          const deploymentResult = await inHop(() =>
+            deploymentToolCaller?.({
+              name: parsedCall.value.ref,
+              args: parsedCall.value.args,
+              botId: verdict.botId,
+              actorId: verdict.actorId,
+              initiator: verdict.initiator,
+              run: verdict.run,
+            }),
+          );
           if (deploymentResult) return context.json(deploymentResult);
 
           if (!pluginStore) {

@@ -11,9 +11,9 @@ import type { AuditInitiator } from "../audit";
 import { isProactiveInitiator } from "../proactive/initiator";
 
 /** 跟进（`wake-up.ts`）开的那一轮，发起者 id 的前缀。 */
-const FOLLOW_UP_PREFIX = "follow-up:";
+export const FOLLOW_UP_PREFIX = "follow-up:";
 /** 心跳（`heartbeat/runner.ts`）醒来的那一轮，发起者 id 的前缀。 */
-const HEARTBEAT_PREFIX = "heartbeat:";
+export const HEARTBEAT_PREFIX = "heartbeat:";
 /** 项目说明书的一轮（`project-wiki/turn-scope.ts` 的 `PROJECT_WIKI_INITIATOR_PREFIX`）。 */
 const PROJECT_WIKI_PREFIX = "project-wiki:";
 

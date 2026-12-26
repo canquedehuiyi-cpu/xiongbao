@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
+import { reasonWithoutStatement } from "../db/query-failure";
 import type { GrantedTool } from "../plugins/tools";
 import { QuotaExceeded, TokenBudgetExceeded } from "../quota/limits";
 import { asPlatform, runAsClaimedTenant, runAsTenant } from "../tenant/context";
@@ -29,6 +30,7 @@ const BEAT_MS = 5_000;
 const QUIET_MS = 60_000;
 /** 这么久没动静，就是没人会再管它了。 */
 const LOST_MS = 15 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
 /** 一个进程同时跑几件。 */
 const AT_ONCE = 4;
 
@@ -47,6 +49,8 @@ export function createPhoneTaskRunner(deps: {
   /** 这个人的小管家能用的搜索和读网页；他关掉的不在里面。 */
   webTools: (ownerId: string, agentId: string) => Promise<GrantedTool[]>;
   isRevoked: (ownerId: string) => Promise<boolean>;
+  /** 这个对话用不着了：还在跑的停下，等它停稳、最后那次存档也写完。等太久就不等了。 */
+  windDown?: (threadId: string) => Promise<unknown>;
   config: Pick<PhoneTasksConfig, "enabled" | "timeoutMs" | "webCalls">;
   beatMs?: number;
 }) {
@@ -84,21 +88,44 @@ export function createPhoneTaskRunner(deps: {
     );
   }
 
+  const leftoverFailed = (taskId: string) => (error: unknown) =>
+    console.error(
+      JSON.stringify({
+        type: "phone-task-leftover",
+        taskId,
+        error: error instanceof Error ? error.name : "UnknownError",
+      }),
+    );
+  /** 删过的任务又存回来的对话，再删一次。删不成的记一行，下次巡查再来。 */
+  const clearLeftover = (ownerUserId: string, taskId: string) =>
+    store.clearLeftover(ownerUserId, taskId).catch(leftoverFailed(taskId));
+  /** 每次巡查都看所有删过的：删了很久才存回来的、一直没删成的，也不用等服务重启。 */
+  async function clearLeftovers() {
+    for (const task of await store.leftovers())
+      await clearLeftover(task.ownerId, task.id);
+  }
+
   async function run(task: PhoneTask, attempt: number, lost: AbortSignal) {
     const { id, ownerUserId } = task;
+    const thread = phoneTaskThread(id, attempt);
     const cancelled = new AbortController();
     const timeout = AbortSignal.timeout(config.timeoutMs);
     running.set(id, cancelled);
-    // 取消可能发生在别的进程里，所以也看数据库。
+    // 取消可能发生在别的进程里，停用时的取消也可能没做成，所以都看数据库。
+    const look = async () => {
+      if (await deps.isRevoked(ownerUserId)) await store.cancel(ownerUserId);
+      if (!(await store.beat(ownerUserId, id))) cancelled.abort();
+    };
     const beat = setInterval(() => {
-      void store.beat(ownerUserId, id).then(
-        (live) => {
-          if (!live) cancelled.abort();
-        },
-        () => {},
-      );
+      void look().catch(() => {});
     }, deps.beatMs ?? BEAT_MS);
     beat.unref?.();
+    /** 停用时对话自己先停下的，还没轮到取消：是停用取消的，不是没做成，也不是做成了。查不到的不算停用。 */
+    const endedByDisable = async () => {
+      if (!(await deps.isRevoked(ownerUserId).catch(() => false))) return false;
+      await store.cancel(ownerUserId);
+      return true;
+    };
     const seen = new Set<string>();
     try {
       const tools = await toolsFor(task, seen);
@@ -108,7 +135,7 @@ export function createPhoneTaskRunner(deps: {
           tenantId: ownerUserId,
           routineId: `phone-task:${id}`,
           agentId: avatarAgentId(ownerUserId),
-          threadId: phoneTaskThread(id, attempt),
+          threadId: thread,
           instruction: phoneTaskInstruction(task),
           initiator: phoneTaskInitiator(id),
           // 建任务时已经记过次数，也不进任务看板。
@@ -116,6 +143,8 @@ export function createPhoneTaskRunner(deps: {
           signal: AbortSignal.any([cancelled.signal, timeout, lost]),
         }),
       );
+      // 停用时对话也可能好好地停下，只写了一半：不能当成做成了。
+      if (await endedByDisable()) return;
       const reply = readReply(task, replyText, seen);
       await store.finish(
         ownerUserId,
@@ -128,6 +157,7 @@ export function createPhoneTaskRunner(deps: {
       // 租约没了：别的进程会接手，这里什么都不写。
       if (lost.aborted) throw error;
       if (cancelled.signal.aborted) return;
+      if (await endedByDisable()) return;
       const errorCode = timeout.aborted
         ? "timeout"
         : error instanceof QuotaExceeded || error instanceof TokenBudgetExceeded
@@ -146,6 +176,12 @@ export function createPhoneTaskRunner(deps: {
     } finally {
       clearInterval(beat);
       running.delete(id);
+      // 取消是马上答的，对话要过一会儿才停稳，停稳时整段存一遍。这中间删掉的任务，再删一次；没删到的由巡查补。
+      // 在别的进程里删的，这边不一定知道，所以每次都看。
+      await runAsTenant(ownerUserId, async () => deps.windDown?.(thread)).catch(
+        leftoverFailed(id),
+      );
+      await clearLeftover(ownerUserId, id);
     }
   }
 
@@ -224,7 +260,7 @@ export function createPhoneTaskRunner(deps: {
         console.error(
           JSON.stringify({
             type: "phone-task-drain-error",
-            error: error instanceof Error ? error.message : String(error),
+            error: reasonWithoutStatement(error),
           }),
         ),
       )
@@ -244,6 +280,26 @@ export function createPhoneTaskRunner(deps: {
       }),
     );
 
+  /** 没动静的：被打断的接着跑，等太久的收成失败。 */
+  async function takeOver(): Promise<void> {
+    for (const task of await store.quiet(QUIET_MS)) {
+      // 总开关关着：关之前没做完的收成失败，不再花钱。
+      if (!config.enabled)
+        await store.finish(task.ownerId, task.id, {
+          status: "failed",
+          errorCode: "paused",
+        });
+      else if (Date.now() - task.updatedAt.getTime() > LOST_MS)
+        await store.finish(task.ownerId, task.id, {
+          status: "failed",
+          errorCode: "interrupted",
+        });
+      // 建好任务、还没排队就断了的，这里补排；已经排着的不会重复。
+      else await offer(task.ownerId, task.id);
+    }
+    if (config.enabled) startSoon();
+  }
+
   return {
     async kick(ownerUserId: string, taskId: string): Promise<void> {
       await offer(ownerUserId, taskId);
@@ -256,30 +312,32 @@ export function createPhoneTaskRunner(deps: {
         running.get(id)?.abort();
     },
 
-    /** 一分钟一次：接上被打断的，收掉没人管的，清掉过期的。 */
+    /** 一分钟一次：接上被打断的，收掉没人管的，清掉过期的和删了又存回来的。 */
     async sweep(): Promise<void> {
-      for (const task of await store.quiet(QUIET_MS)) {
-        // 总开关关着：关之前没做完的收成失败，不再花钱。
-        if (!config.enabled)
-          await store.finish(task.ownerId, task.id, {
-            status: "failed",
-            errorCode: "paused",
-          });
-        else if (Date.now() - task.updatedAt.getTime() > LOST_MS)
-          await store.finish(task.ownerId, task.id, {
-            status: "failed",
-            errorCode: "interrupted",
-          });
-        // 建好任务、还没排队就断了的，这里补排；已经排着的不会重复。
-        else await offer(task.ownerId, task.id);
-      }
-      if (config.enabled) startSoon();
-      await store.purgeExpired();
-      await queue.purge({
-        kind: PHONE_TASK_KIND,
-        olderThanMs: 24 * 60 * 60_000,
-        maxAttempts: PHONE_TASK_RUNS,
-      });
+      const steps = [
+        takeOver,
+        () => store.purgeExpired(),
+        clearLeftovers,
+        () =>
+          queue.purge({
+            kind: PHONE_TASK_KIND,
+            olderThanMs: DAY_MS,
+            maxAttempts: PHONE_TASK_RUNS,
+          }),
+      ];
+      // 一步出错不挡后面的：不然前面一直出错，内容就一直清不掉。
+      const failures: unknown[] = [];
+      for (const step of steps)
+        try {
+          await step();
+        } catch (error) {
+          failures.push(error);
+        }
+      if (failures.length > 0)
+        throw new AggregateError(
+          failures,
+          failures.map(reasonWithoutStatement).join("；"),
+        );
     },
 
     /** 都跑完之后答（测试和退出时用）。 */

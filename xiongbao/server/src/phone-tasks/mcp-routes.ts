@@ -36,6 +36,7 @@ export const REQUEST_CHARS = 2000;
 const KEY_REFUSED = "服务密钥无效。";
 const NO_ACCOUNT = `缺少有效的 ${ACCOUNT_HEADER}。`;
 const DISABLED = "这个熊宝账号不可用。";
+const SSO_REQUIRED = "你的组织要求使用单点登录，不能用这个熊宝账号派手机任务。";
 const MISSING = "没有这个熊宝账号。";
 const UNAVAILABLE = "暂时核对不了熊宝账号，请稍后再试。";
 
@@ -55,6 +56,7 @@ const FAILURES: Record<string, string> = {
   no_answer: "没有写出内容，请换个说法再试。",
   paused: "手机任务暂时关闭，这件没有做完。",
   interrupted: "服务中断，任务没有做完，请重新派一次。",
+  account_disabled: "账号停用过，这件任务已经作废。需要的话，请重新派一次。",
 };
 const FAILED = "没有做成，请稍后再试。";
 
@@ -274,10 +276,13 @@ export function createPhoneMcpRoutes(deps: PhoneMcpDeps) {
     try {
       account = await deps.accounts.resolve(accountId);
     } catch (error) {
-      if (error instanceof AccountRefusedError)
-        return error.reason === "missing"
-          ? refuse(context, 404, "account_missing", MISSING)
+      if (error instanceof AccountRefusedError) {
+        if (error.reason === "missing")
+          return refuse(context, 404, "account_missing", MISSING);
+        return error.reason === "sso"
+          ? refuse(context, 403, "sso_required", SSO_REQUIRED)
           : refuse(context, 403, "account_disabled", DISABLED);
+      }
       if (error instanceof AccountUnreachableError)
         return refuse(context, 503, "account_unavailable", UNAVAILABLE);
       throw error;

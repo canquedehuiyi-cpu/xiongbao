@@ -5,6 +5,7 @@ import {
   replyEnding,
   taskStatus,
 } from "../src/tasks/state";
+import { VOIDED_REASON } from "../src/tenant/voided";
 
 /*
  * The rules a task's state is read by, on their own. Ported as they are from OpenDuet, whose task
@@ -12,6 +13,10 @@ import {
  */
 
 describe("plainFailure", () => {
+  test("says work a disabled account left behind is void, and what to do", () => {
+    expect(plainFailure(VOIDED_REASON)).toBe(VOIDED_REASON);
+  });
+
   test("says why a run couldn't finish without the error itself", () => {
     expect(plainFailure("The routine's turn was stopped after 300s.")).toBe(
       "the run took longer than 5 minutes",

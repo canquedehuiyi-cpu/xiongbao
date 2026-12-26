@@ -20,7 +20,12 @@ import {
   proactiveAdmin,
   summaryCallRefusal,
 } from "./admin/controls";
-import { fixSettings } from "./admin/settings-store";
+import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
+import {
+  createDroppedTurnNotices,
+  DROPPED_TURN,
+  takeBackAcpTurns,
+} from "./agents/acp/account-cut";
 import {
   type AcpTurnStarter,
   acpPermissionRequestOf,
@@ -59,10 +64,8 @@ import {
 } from "./agents/agent-resolver";
 import { ownerTenantOfBot, ownerTenantsOfBots } from "./agents/bot-owner";
 import {
-  mintRunAssertion,
   type RunAssertion,
   readApprovedRunAssertion,
-  readRunAssertion,
 } from "./agents/callback-token";
 import { canUseComputer, computerAccessCheck } from "./agents/computer-access";
 import { wireCoordination } from "./agents/coordination-wiring";
@@ -100,6 +103,7 @@ import type { AgentActor } from "./agents/profile-types";
 import { promptSlimOn } from "./agents/prompt-slim";
 import { createPurposeModel } from "./agents/purpose-model";
 import { isUnattended, runModeOf } from "./agents/run-mode";
+import { createRunSigner } from "./agents/run-signing";
 import {
   createRuntimeAgentLoader,
   loadDeviceAcpEmployee,
@@ -126,6 +130,12 @@ import {
   questionConversationBot,
   withQuestionParking,
 } from "./approvals/questions";
+import {
+  reopenLostAnswer,
+  reopenStoppedAnswer,
+  reopenStoppedApproval,
+  takeBackUndone,
+} from "./approvals/reopen";
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import {
   createApprovalResumeTick,
@@ -163,9 +173,13 @@ import {
   provisionDevActorTenant,
   seedDevActorRole,
 } from "./auth/dev-actor";
-import { createEntra, withEntraBearer } from "./auth/entra";
+import { bearerJwt, createEntra, withEntraBearer } from "./auth/entra";
 import type { AuthService } from "./auth/guards";
-import { createRequireUser, createRoleRepository } from "./auth/guards";
+import {
+  createRequireUser,
+  createRoleRepository,
+  rolesForRequest,
+} from "./auth/guards";
 import { createIdentityProviderStore } from "./auth/identity-provider-store";
 import { createOrganizationAuth } from "./auth/organization";
 import { organizationUserStore } from "./auth/organization-store";
@@ -309,6 +323,7 @@ import {
   resolveModelApiKey,
 } from "./credentials";
 import { createDatabase } from "./db/client";
+import { reasonWithoutStatement } from "./db/query-failure";
 import { ROLE_FACTS_SQL } from "./db/rls-role";
 import {
   agents,
@@ -392,7 +407,7 @@ import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
-import { createDeviceQueue } from "./devices/queue";
+import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -726,7 +741,12 @@ import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
 import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
-import { isAccessRevoked } from "./tenant/access";
+import {
+  accessHeldSince,
+  accessLost,
+  isAccessRevoked,
+  unpairComputers,
+} from "./tenant/access";
 import {
   asPlatform,
   capabilityFor,
@@ -734,6 +754,7 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "./tenant/context";
+import { withWorkSignIn } from "./tenant/sign-in-frame";
 import {
   createPackageStatusReader,
   deploymentNameOf,
@@ -810,6 +831,12 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
+import { createAccountLinking } from "./xiongbao-account/link";
+import {
+  createLinkArrival,
+  createLinkProof,
+  createLinkRoutes,
+} from "./xiongbao-account/link-routes";
 import { forgetAccountOnly, settleAccountOnly } from "./xiongbao-account/only";
 import {
   createPausedWork,
@@ -823,6 +850,7 @@ import {
   configureSignIn,
   createSignInOfWork,
   FLOW_CUT_REASON,
+  markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
 } from "./xiongbao-account/sign-in";
@@ -935,7 +963,7 @@ await startupLifecycle.run(async (startup) => {
   await startup.step(() => roleWriterLifecycle.start());
   configureBotLifecycle({
     database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
   });
   await startup.step(() => initializeDevActorUser(database, config.singleUser));
   // After the user row: its admin role in `user_roles`, which RLS and the admin capability read.
@@ -977,6 +1005,8 @@ await startupLifecycle.run(async (startup) => {
    * conversation that queued it. Assigned once the thread runner exists, further down.
    */
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
+  /** An external employee's turns that never started and were cancelled by a cut, told the same way. */
+  let tellDroppedTurns: ReturnType<typeof createDroppedTurnNotices> | undefined;
   /*
    * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
    * only). Built once the turn runner exists, further down.
@@ -987,6 +1017,7 @@ await startupLifecycle.run(async (startup) => {
     authorize: (target, version) => deviceStore.isRegistered(target, version),
     afterFlush: async (target) => {
       await queuedResults?.announce(target).catch(() => undefined);
+      await tellDroppedTurns?.(target.tenantId).catch(() => undefined);
       await projectWikiRunner?.resume(target);
     },
   });
@@ -1007,7 +1038,12 @@ await startupLifecycle.run(async (startup) => {
    * it, as a run of its own posted into its thread (`createAcpTurnStarter`), through the thread
    * runner built further down; until that exists, a claimed turn goes back to the queue.
    */
-  const acpTurnStore = createAcpTurnStore(database);
+  const acpTurnStore = createAcpTurnStore(database, {
+    onDropped: (tenantId) =>
+      void tellDroppedTurns?.(tenantId).catch((error: unknown) =>
+        console.error("a cancelled turn could not be told", error),
+      ),
+  });
   /*
    * An employee that runs in the cloud is its own "device" for the relay (`cloud:<agentId>`), and its
    * frames go to its computer through the computer gateway (agents/acp/cloud-link.ts); every other
@@ -1027,6 +1063,8 @@ await startupLifecycle.run(async (startup) => {
       addressOf: (seat) => computersNow().addressOf(seat),
     },
     relay: () => acpRelay,
+    beat: (tenantId) =>
+      void tellDroppedTurns?.(tenantId).catch(() => undefined),
     enabled: config.computer !== undefined,
   });
   const acpChannel = cloudLink.withCloudDevices(deviceChannel);
@@ -1101,6 +1139,7 @@ await startupLifecycle.run(async (startup) => {
     sessions: createAcpSessionHints(),
     context: createAcpContextLoader(database),
     onlineElsewhere: deviceOnlineElsewhere,
+    accessHeldSince: (personId, at) => accessHeldSince(database, personId, at),
   });
   /*
    * Who holds the wheel of a coworker's browser on one of those machines. The gateway asks it before
@@ -1281,7 +1320,16 @@ await startupLifecycle.run(async (startup) => {
       if (activity.agentId === null) personSpoke?.(actor.id, channelId);
     },
   };
-  const channelEvents = createChannelEventHub();
+  const channelEvents = createChannelEventHub(async (signIn, userId) => {
+    // 只有自己发的登录会被收回；组织的登录、凭 Entra 令牌来的，不归这里管。
+    if (!betterAuth || (entra && bearerJwt(signIn))) return true;
+    // 只是看一眼：开着的页面不该让登录一直续下去。
+    const session = await sessionFor(signIn, {
+      disableCookieCache: true,
+      disableRefresh: true,
+    });
+    return session?.user.id === userId;
+  });
   /**
    * Which components each Bot may answer with.
    *
@@ -1341,8 +1389,8 @@ await startupLifecycle.run(async (startup) => {
     /*
      * Removing somebody retires what they connected: their plugin credentials and connections, and
      * their linked outside accounts (which keep resolving to them, now refused; the tokens are revoked
-     * and every link needs reconnecting). Both halves run whichever fails, and the failure is rethrown
-     * after (see retireOwnedAccounts).
+     * and every link needs reconnecting), and their paired computers, which have to be paired again.
+     * Every part runs whichever fails, and the failure is rethrown after (see retireOwnedAccounts).
      *
      * A closure, because `pluginStore` is built further down: this has to exist before `auth` does,
      * and that one needs the vault and the policy. `pluginStore` is read only when the closure runs —
@@ -1364,6 +1412,8 @@ await startupLifecycle.run(async (startup) => {
               by,
             ),
           ),
+        devices: () =>
+          runAsTenant(userId, () => unpairComputers(database, userId)),
       }),
   );
   const identityProviderStore = createIdentityProviderStore(database);
@@ -1398,7 +1448,8 @@ await startupLifecycle.run(async (startup) => {
         }),
       );
     config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
-  } else await forgetAccountOnly(database);
+  } else
+    await forgetAccountOnly(database, config.auth?.initialAdminEmails ?? []);
   const betterAuth =
     !organizationAuth && config.auth
       ? createAuth(
@@ -1460,6 +1511,13 @@ await startupLifecycle.run(async (startup) => {
    * `/info` in the catalogue frame (`system`), where no person's row and no team row is visible, and
    * refuses this actor every other runtime route, because a thread must belong to somebody (G01-E P16f).
    */
+  const sessionFor = async (
+    headers: Headers,
+    query?: Parameters<AuthService["api"]["getSession"]>[0]["query"],
+  ) =>
+    (await asPlatform(() =>
+      auth?.api.getSession({ headers, ...(query ? { query } : {}) }),
+    )) ?? null;
   const accountWork: Parameters<typeof pauseAccountWork>[0] = {
     database,
     abortRun: (input) =>
@@ -1470,16 +1528,14 @@ await startupLifecycle.run(async (startup) => {
     database,
     accountOnly: config.xiongbaoAccount?.only === true,
     initialAdminEmails: config.auth?.initialAdminEmails ?? [],
-    sessionOf: async (headers) =>
-      (await asPlatform(() => auth?.api.getSession({ headers })))?.session ??
-      null,
+    sessionOf: async (headers) => (await sessionFor(headers))?.session ?? null,
   });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({
       singleUser: config.singleUser,
-      getSession: async (headers) =>
-        (await asPlatform(() => auth?.api.getSession({ headers }))) ?? null,
-      rolesForUser: (id) => asPlatform(() => roleRepository.rolesForUser(id)),
+      getSession: (headers) => sessionFor(headers),
+      rolesForUser: (id) =>
+        asPlatform(() => rolesForRequest(roleRepository, id)),
     });
   // Each computer is pushed its network policy on the way to the action that woke it, because a
   // computer refuses every connection until one arrives (see `withPolicyPushOnWake`).
@@ -1678,6 +1734,7 @@ await startupLifecycle.run(async (startup) => {
         approvals: approvalService.store,
         onDecided: (listener) => approvalService.onDecided(listener),
         policy: (candidate) => approvalService.policyOutcome(candidate),
+        reopenLost: (request) => reopenLostAnswer(database, request),
         board: taskProjector,
         employee: createAcpEmployeeLoader(database, deviceStore),
         // A turn asked in a group: a status-only line in its transcript (Task 12). Bound late: the
@@ -2487,7 +2544,7 @@ await startupLifecycle.run(async (startup) => {
    * addressed it, and a hop held in memory is lost the moment either is rescheduled.
    */
   const handoffDesk = createHandoffDesk({
-    queue: createWorkQueue(database),
+    queue: markedAtCut(database, createWorkQueue(database)),
     profiles: agentProfileStore,
     // Read per hop and never held, so revoking a grant applies to the next hop rather than after a
     // restart.
@@ -3546,50 +3603,7 @@ await startupLifecycle.run(async (startup) => {
     (actorId: string) => (ids: readonly string[], threadId: string) =>
       markAttachmentsSent(database, { actorId, threadId }, ids);
 
-  /*
-   * What the deployment tells a remote Bot about the run it is starting.
-   *
-   * Signed here, where the encryption key lives, so the runtime module never holds a secret. The Bot
-   * hands this back when it calls a tool, and it is where the Bot id and the person's name come
-   * from: its own token proves which agent is calling, this proves who it is calling for, and
-   * neither is read out of the request body any more.
-   */
-  const signRunForActor =
-    (
-      actorId: string,
-      initiator: AuditInitiator = PERSON_INITIATOR,
-      // How deep in a Bot-to-Bot chain a headless turn already is; see createGroupConversations.
-      depth?: number,
-    ) =>
-    (
-      botId: string,
-      runId: string,
-      threadId?: string,
-      previousAssertion?: unknown,
-    ) => {
-      const previous = readRunAssertion(
-        previousAssertion,
-        config.keyEncryptionKey,
-      );
-      if (previous?.handoff) {
-        if (previous.botId !== botId || previous.actorId !== actorId)
-          throw new Error(
-            "The delegated run identity does not match this Bot and owner.",
-          );
-        return previousAssertion as string;
-      }
-      return mintRunAssertion(
-        {
-          botId,
-          actorId,
-          runId,
-          threadId,
-          initiator,
-          ...(depth ? { depth } : {}),
-        },
-        config.keyEncryptionKey,
-      );
-    };
+  const signRunForActor = createRunSigner(config.keyEncryptionKey);
 
   /*
    * Which vendors this deployment connects to, held by a Bot or not.
@@ -3890,27 +3904,72 @@ await startupLifecycle.run(async (startup) => {
    * this same runner so it is an ordinary turn of that conversation. The roster is bumped the way a
    * relayed handoff answer bumps it.
    */
+  const postThreadResult = createThreadResultPoster({
+    database,
+    runner: localThreadRunner,
+    announce: async ({ origin, text }) => {
+      const [mapped] = await database
+        .select({ channelId: intelligenceChannelMappings.channelId })
+        .from(intelligenceChannelMappings)
+        .where(eq(intelligenceChannelMappings.threadId, origin.threadId))
+        .limit(1);
+      if (!mapped) return;
+      const actor = await actorFor(origin.actorId).catch(() => null);
+      if (!actor) return;
+      await channelStore.recordActivity(actor, mapped.channelId, {
+        text,
+        agentId: origin.botId,
+        at: new Date(),
+      });
+    },
+  });
   queuedResults = createQueuedResultNotices({
     queue: deviceQueue,
-    post: createThreadResultPoster({
-      database,
-      runner: localThreadRunner,
-      announce: async ({ origin, text }) => {
-        const [mapped] = await database
-          .select({ channelId: intelligenceChannelMappings.channelId })
-          .from(intelligenceChannelMappings)
-          .where(eq(intelligenceChannelMappings.threadId, origin.threadId))
-          .limit(1);
-        if (!mapped) return;
-        const actor = await actorFor(origin.actorId).catch(() => null);
-        if (!actor) return;
-        await channelStore.recordActivity(actor, mapped.channelId, {
-          text,
-          agentId: origin.botId,
-          at: new Date(),
-        });
-      },
-    }),
+    post: postThreadResult,
+  });
+  /** One line of a Bot in its own conversation, no model asked. False: the conversation is mid-run. */
+  const sayAsBot = async (input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) =>
+    // Not the turn it speaks about: said from a queue item that may start no turn any more.
+    (await withWorkSignIn(input.tenantId, "unknown", () =>
+      postThreadResult({
+        tenantId: input.tenantId,
+        origin: {
+          botId: input.agentId,
+          actorId: input.tenantId,
+          threadId: input.threadId,
+        },
+        runId: input.id,
+        text: input.text,
+      }),
+    )) !== "busy";
+  /** The same, in the group when that is where it was asked: a Bot's thread there is read by nobody. */
+  const sayWhereAsked = async (line: Parameters<typeof sayAsBot>[0]) =>
+    (await runAsTenant(line.tenantId, () =>
+      groupConversations.sayFixed(line),
+    )) || (await sayAsBot(line));
+  tellDroppedTurns = createDroppedTurnNotices({
+    database,
+    closeCard: (tenantId, runRef) =>
+      taskProjector.finished({
+        tenantId,
+        runRef,
+        failed: true,
+        onlyUnsettled: true,
+      }),
+    tell: ({ tenantId, agentId, threadId, turnId }) =>
+      sayWhereAsked({
+        tenantId,
+        agentId,
+        threadId,
+        id: `acp-dropped-${turnId}`,
+        text: DROPPED_TURN,
+      }),
   });
 
   /*
@@ -4145,7 +4204,8 @@ await startupLifecycle.run(async (startup) => {
     deviceIdOf: deviceIdForBot,
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
     modelNotConnected: (agentId) =>
@@ -4742,6 +4802,7 @@ await startupLifecycle.run(async (startup) => {
           .signalBusy(input.threadId, input.busy)
           .catch(() => {});
       },
+      signOuts: channelEvents,
       // The thread store, and the runtime's runner: one object, `threads/postgres-runner.ts`.
       localRunner: localThreadRunner,
       // A turn added in the browser to a Feishu group thread's own conversation gets no private context.
@@ -4789,7 +4850,8 @@ await startupLifecycle.run(async (startup) => {
     board: taskProjector,
     quota,
     deviceIdOf: deviceIdForBot,
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     machine: computerMachine,
     appsFor: usesDeviceApps,
@@ -5006,7 +5068,12 @@ await startupLifecycle.run(async (startup) => {
           groupConversations: {
             continueWaiting: (approvalId, run) =>
               groupConversations.continueWaiting(approvalId, run),
+            endWaiting: (approvalId, reason) =>
+              groupConversations.endWaiting(approvalId, reason),
           },
+          say: sayAsBot,
+          reopen: (approval) =>
+            reopenStoppedApproval(database, approval, taskProjector),
           approvalContinuationRunner: continuationRunner,
           channelStore,
           actorFor,
@@ -5190,6 +5257,7 @@ await startupLifecycle.run(async (startup) => {
     });
   const deliveryRouter = createDeliveryRouter({
     store: deliveryStore,
+    say: (line) => sayAsBot(line),
     quietUntil,
     // 飞书、钉钉、企业微信里同一会话连发的几条消息合成一轮（delivery/coalesce.ts）。
     coalesce: IM_COALESCE,
@@ -5200,6 +5268,7 @@ await startupLifecycle.run(async (startup) => {
       ? { wechatWindow: createWechatWindow({ wechat: wechatStore }) }
       : {}),
     authoriseScope: authoriseDeliveryScope,
+    accessLost: (userId) => accessLost(database, userId),
     scopeFor: deliveryScopeFor,
     notifyEvent: (event) => responsibilityEngine.ingest(event),
     runTurn: async (input) => {
@@ -5328,6 +5397,8 @@ await startupLifecycle.run(async (startup) => {
     config.xiongbaoAccount && betterAuth
       ? createAccountSessions(betterAuth)
       : undefined;
+  const ssoOnly = async () =>
+    (await createEnterpriseStore(database).settings()).ssoRequired;
   const accountService =
     config.xiongbaoAccount && accountSessions
       ? createAccountService({
@@ -5338,25 +5409,37 @@ await startupLifecycle.run(async (startup) => {
           ...(config.xiongbaoAccount.plans
             ? { plans: config.xiongbaoAccount.plans }
             : {}),
+          ssoRequired: ssoOnly,
           onDisabled: async (userId) => {
             // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
             await announceSessionEnded(database, userId);
             await phoneTaskRunner?.cancel(userId);
-            if (await isAccessRevoked(database, userId)) {
-              // 人整个停了，正在答的对话也停。
-              await localThreadRunner.stopTenant(userId);
-              return;
-            }
-            // 只关掉熊宝账号这条路：凭原来的登录安排的照跑，其余的停。
-            await pauseWork(userId);
-            await localThreadRunner.stopTenant(userId, {
-              keepOwn: !(await ownAlsoEnds(userId)),
-            });
+            // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
+            const keepOwn =
+              !(await isAccessRevoked(database, userId)) &&
+              !(await ownAlsoEnds(userId));
+            await localThreadRunner.stopTenant(userId, { keepOwn });
+            // 停下之前的那一刻又排给电脑的，也收回来。
+            await runAsTenant(userId, () =>
+              database.transaction(async (transaction) => {
+                await dropWaitingActions(transaction, userId, { keepOwn });
+                await takeBackAcpTurns(transaction, userId, { keepOwn });
+              }),
+            );
+            await tellDroppedTurns?.(userId);
           },
+          pauseWork,
+          takeBackUndone: (transaction, userId) =>
+            takeBackUndone(transaction, userId, taskProjector),
         })
       : undefined;
   const phoneTaskStore = config.phoneTasks
-    ? createPhoneTaskStore({ database, quota, config: config.phoneTasks })
+    ? createPhoneTaskStore({
+        database,
+        quota,
+        config: config.phoneTasks,
+        forget: (threadId) => localThreadRunner.forget(threadId),
+      })
     : undefined;
   if (config.phoneTasks && phoneTaskStore)
     phoneTaskRunner = createPhoneTaskRunner({
@@ -5364,8 +5447,12 @@ await startupLifecycle.run(async (startup) => {
       queue: createWorkQueue(database),
       owner: workOwner("phone-tasks"),
       runTurn: phoneTaskTurnRunner,
+      windDown: (threadId) => localThreadRunner.windDown(threadId),
       config: config.phoneTasks,
-      isRevoked: (ownerId) => isAccessRevoked(database, ownerId),
+      isRevoked: async (ownerId) =>
+        accountService
+          ? accountService.closed(ownerId)
+          : isAccessRevoked(database, ownerId),
       webTools: async (ownerId, agentId) => {
         const disabled = await approvalService.disabledTools(ownerId, agentId);
         return webTools({
@@ -5404,10 +5491,7 @@ await startupLifecycle.run(async (startup) => {
               console.error(
                 JSON.stringify({
                   type: "xiongbao-account-sweep-error",
-                  error:
-                    each.reason instanceof Error
-                      ? each.reason.message
-                      : String(each.reason),
+                  error: reasonWithoutStatement(each.reason),
                 }),
               );
         }, 60_000),
@@ -5665,7 +5749,8 @@ await startupLifecycle.run(async (startup) => {
     board: taskProjector,
     quota,
     deviceIdOf: deviceIdForBot,
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     // AUT3: a WakerFlow target starts one run through the same path as the WakerFlow page's 运行.
     wakerflows: wakerFlowStore,
@@ -5848,6 +5933,7 @@ await startupLifecycle.run(async (startup) => {
   }) => {
     if (await proactiveStore.personOff(ownerUserId))
       return "off_person" as const;
+    if (await accessLost(database, ownerUserId)) return "paused" as const;
     if (await proactiveStore.paused(ownerUserId, agentId))
       return "paused" as const;
     if (!(await proactiveEngine.allowed(ownerUserId)))
@@ -5988,7 +6074,7 @@ await startupLifecycle.run(async (startup) => {
   const groupStore = createGroupStore(database, () => threadIdentity.mint());
   const baseGroupConversations = createGroupConversations({
     store: groupStore,
-    queue: createWorkQueue(database),
+    queue: markedAtCut(database, createWorkQueue(database)),
     owner: workOwner("group"),
     /*
      * The Bots the asker may use, and an external employee its hirer put in the group for every
@@ -6564,7 +6650,11 @@ await startupLifecycle.run(async (startup) => {
    * refusals and the audit trail are the ones that already have suites. See channels/dispatch.ts.
    */
   const channelDispatch = createChannelDispatch({
-    queue: createWorkQueue(database),
+    queue: markedAtCut(
+      database,
+      createWorkQueue(database),
+      ({ ownerUserId }) => ownerUserId,
+    ),
     owner: workOwner("channel-dispatch"),
     board: taskProjector,
     channel: (actor, channelId) => channelStore.get(actor, channelId),
@@ -6635,6 +6725,8 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          accessLost: (userId) => accessLost(database, userId),
+          reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,
       ),
@@ -6682,6 +6774,7 @@ await startupLifecycle.run(async (startup) => {
       quota,
       modelNotConnected: (agentId) =>
         modelNotConnected(database, agentId, deploymentCredential),
+      say: sayWhereAsked,
       startup,
     });
   }
@@ -6866,9 +6959,13 @@ await startupLifecycle.run(async (startup) => {
           appUrl: config.appUrl,
           encryptionKey: config.keyEncryptionKey,
           // The people table is the deployment's: read as `platform`, as the request guard does (G01).
-          personIsActive: async (userId) => {
+          personIsActive: async (userId, since) => {
             const person = await asPlatform(() => peopleStore.find(userId));
-            return person !== undefined && !person.revoked;
+            return (
+              person !== undefined &&
+              !person.revoked &&
+              (await accessHeldSince(database, userId, since))
+            );
           },
           credentials: credentialStore,
           identity: identityStore,
@@ -6893,8 +6990,13 @@ await startupLifecycle.run(async (startup) => {
           canUseBot: computerAccessCheck(agentProfileStore),
           seatFor: (botId, personId) =>
             computerGateway.seatFor(botId, personId),
+          accessHeldSince: (personId, at) =>
+            accessHeldSince(database, personId, at),
           artifact: artifactAccessDeps,
           roleOf,
+          ...(accountService
+            ? { signedOutSince: accountService.signedOutSince }
+            : {}),
         })
       : undefined;
   const contentServer =
@@ -7310,6 +7412,8 @@ await startupLifecycle.run(async (startup) => {
       },
       // AUT3: the WakerFlow target is registered above, so the form may offer it.
       wakerflowAutomations: true,
+      accessHeldSince: (personId, at) =>
+        accessHeldSince(database, personId, at),
       lifecycle: {
         lifecycle: createBotLifecycleStore(database),
         reset: createBotReset({
@@ -7810,16 +7914,47 @@ await startupLifecycle.run(async (startup) => {
   );
 
   // 熊宝账号登录：没有会话，凭 AIGC 给的一次性票据进来。
-  if (config.xiongbaoAccount && accountService && accountSessions)
+  if (
+    config.xiongbaoAccount &&
+    betterAuth &&
+    accountService &&
+    accountSessions
+  ) {
+    const appUrl = config.appUrl ?? config.publicUrl ?? "http://localhost:3010";
+    // 原来用邮箱注册的人，在设置里把熊宝账号绑到自己现有的账户上。
+    const proof = createLinkProof(betterAuth);
+    const linking = createAccountLinking({
+      database,
+      client: createAccountClient(config.xiongbaoAccount),
+      passwordMatches: proof.passwordMatches,
+      ssoRequired: ssoOnly,
+      plansFollowMembership: config.xiongbaoAccount.plans !== undefined,
+      pauseWork,
+    });
     app.route(
       ACCOUNT_ROUTE,
       createAccountRoutes({
         service: accountService,
         openSession: accountSessions.openSession,
         loginUrl: config.xiongbaoAccount.loginUrl,
-        appUrl: config.appUrl ?? config.publicUrl ?? "http://localhost:3010",
+        appUrl,
+        linking: createLinkArrival({
+          linking,
+          sessionOf: proof.sessionOf,
+          appUrl,
+        }),
       }),
     );
+    app.route(
+      `${ACCOUNT_ROUTE}/link`,
+      createLinkRoutes({
+        linking,
+        requireUser: createRequireUser(auth as AuthService, roleRepository),
+        sessionOf: proof.sessionOf,
+        appUrl,
+      }),
+    );
+  }
   // 熊宝手机服务端的 MCP 入口：没有会话，凭部署的服务密钥，替请求头里写明的熊宝账号来。
   if (config.phoneTasks && accountService && phoneTaskStore && phoneTaskRunner)
     app.route(
@@ -8030,6 +8165,7 @@ await startupLifecycle.run(async (startup) => {
         resolveRequestActor,
         agentProfileStore,
         computerGateway,
+        signOuts: channelEvents,
         devices: {
           store: deviceStore,
           channel: deviceChannel,

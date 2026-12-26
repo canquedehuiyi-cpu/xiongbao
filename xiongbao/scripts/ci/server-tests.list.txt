@@ -12,6 +12,7 @@ tests/acp-permissions.test.ts
 tests/acp-relay.test.ts
 tests/acp-translate.test.ts
 tests/acp-turns.integration.test.ts
+tests/action-became.test.ts
 tests/activity-folder-actions.integration.test.ts
 tests/activity-plumbing-rows.integration.test.ts
 tests/activity-report-counts.integration.test.ts
@@ -212,6 +213,7 @@ tests/avatar-notebook-connector.integration.test.ts
 tests/avatar-sources.test.ts
 tests/baidu-netdisk-rest.test.ts
 tests/ban-freezes-execution.test.ts
+tests/ban-sources.integration.test.ts
 tests/batch-grants-shared-use.integration.test.ts
 tests/board-card-claim.integration.test.ts
 tests/board-turn-marker.test.ts
@@ -263,6 +265,7 @@ tests/chat-turn-notice.integration.test.ts
 tests/check-in-offer.test.ts
 tests/codex-parity-prompt.test.ts
 tests/coding-tools.test.ts
+tests/combo-seams.integration.test.ts
 tests/command-timeout.test.ts
 tests/comments-say-the-reason.test.ts
 tests/compaction.integration.test.ts
@@ -892,6 +895,7 @@ tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
 tests/stream-keep-alive.test.ts
+tests/stream-sign-out.test.ts
 tests/subagent-budget.test.ts
 tests/subagent-folding.test.ts
 tests/subagent-model.test.ts
@@ -997,6 +1001,7 @@ tests/voice-session-routes.test.ts
 tests/voice-session-store.integration.test.ts
 tests/voice-sessions.test.ts
 tests/voice-summary-model.test.ts
+tests/void-waiting.integration.test.ts
 tests/wake-up-settle.integration.test.ts
 tests/waker-group-channel-link-migration.integration.test.ts
 tests/waker-group-channel-link.integration.test.ts
@@ -1044,5 +1049,7 @@ tests/work-queue.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
+tests/xiongbao-account-cut-turns.integration.test.ts
+tests/xiongbao-account-link.integration.test.ts
 tests/xiongbao-package-skill-copy.test.ts
 tests/xiongbao-package.test.ts

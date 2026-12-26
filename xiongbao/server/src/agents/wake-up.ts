@@ -29,8 +29,10 @@ import {
   assertPersonTenant,
   requireTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
@@ -352,7 +354,7 @@ export function createWakeUpStore(
       return cancelled.length;
     },
 
-    /** Record how a follow-up ended, on its own row. */
+    /** Record how a follow-up ended, on its own row. One that was made void meanwhile keeps what it says. */
     async settle(id: string, outcome: NonNullable<WakeUpPayload["outcome"]>) {
       await database
         .update(workItems)
@@ -366,7 +368,13 @@ export function createWakeUpStore(
           payload: sql`${payloadObject} || ${{ outcome }}::jsonb`,
           updatedAt: sql`now()`,
         })
-        .where(and(eq(workItems.kind, WAKE_UP_KIND), eq(workItems.key, id)));
+        .where(
+          and(
+            eq(workItems.kind, WAKE_UP_KIND),
+            eq(workItems.key, id),
+            sql`${workItems.lastError} is distinct from ${VOIDED_REASON}`,
+          ),
+        );
     },
   };
 }
@@ -612,7 +620,7 @@ export function createWakeUpRunner(options: {
             }
           }
         }
-        await runAsTenant(tenant, async () => {
+        await runWaitingAsTenant(tenant, item.createdAt, async () => {
           try {
             const signIn = await options.signInOf?.(
               payload.ownerUserId,

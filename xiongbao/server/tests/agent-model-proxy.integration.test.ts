@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, like } from "drizzle-orm";
 import { AGENT_MODEL_ROUTE } from "../src/agents/model-proxy/proxy";
+import { AGENT_MODEL_TOKEN_TTL_MS } from "../src/agents/model-proxy/token";
 import { createAgentModelService } from "../src/agents/model-proxy/wiring";
+import { reconcileDirectoryState } from "../src/auth/scim";
 import { createCredentialStore, encryptSecret } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
 import {
@@ -11,16 +13,22 @@ import {
   credentials,
   modelRegistry,
   modelTokenCalls,
-  revokedAccess,
   usageCounters,
   users,
+  verifications,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import {
   databaseTokenCallSink,
   type ModelTokenCallRow,
 } from "../src/models/token-metering";
+import { createPeopleStore } from "../src/people/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { billingPeriod, createQuotaService } from "../src/quota/limits";
 import { runAsTenant } from "../src/tenant/context";
+import type { AccountClient } from "../src/xiongbao-account/client";
+import { createAccountService } from "../src/xiongbao-account/service";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
@@ -188,6 +196,9 @@ afterAll(async () => {
     await database
       .delete(credentials)
       .where(inArray(credentials.tenantId, [tenantA, tenantB]));
+    await database
+      .delete(verifications)
+      .where(like(verifications.id, `%${tenantA}`));
     await database.delete(users).where(inArray(users.id, [tenantA, tenantB]));
   });
   await database.$client.end();
@@ -326,26 +337,137 @@ describe("the model proxy against the real tables", () => {
     );
   });
 
-  test("a banned hirer's employee gets no more model, on a pass it already holds", async () => {
-    // Whatever is running on their computer keeps its pass for 12 hours, and the word to stop may
-    // never have reached it.
-    const claims = { tenantId: tenantA, agentId: ids.codex };
-    const email = `${tenantA}@example.test`;
-    const before = seen.length;
-    await runAsTenant("platform", () =>
-      database.insert(revokedAccess).values({ email, revokedBy: marker }),
+  /** One call on a pass already in the agent's hands. */
+  const askWith = (token: string, wire: "responses" | "messages") =>
+    service.proxy.forward(
+      new Request(`http://xiongbao.test${AGENT_MODEL_ROUTE}/v1/${wire}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "whatever", input: "hi" }),
+      }),
+      wire,
     );
-    try {
-      expect((await call(claims)).status).toBe(403);
-      expect((await call(claims, "messages")).status).toBe(403);
+  const passOf = () =>
+    service.tokens.issue({
+      tenantId: tenantA,
+      agentId: ids.codex,
+      threadId: THREAD,
+    }).token;
+
+  /*
+   * The three ways a whole account is taken away and given back. The operator's suspension is the
+   * temporary one; removing somebody on the People screen, and the directory's deactivation, also
+   * retire what they had connected. None of them may leave an old pass working after the return.
+   */
+  const people = createPeopleStore(database, []);
+  const platform = <T>(work: () => Promise<T>) => runAsTenant("platform", work);
+  const operator = { id: marker, email: `${marker}@example.test` };
+  const directory = (active: boolean) =>
+    platform(() =>
+      reconcileDirectoryState(
+        { database, initialAdminEmails: [] },
+        { userId: tenantA, active },
+      ),
+    );
+  const accounts = createAccountService({
+    database,
+    client: {
+      user: async (id: string) => ({ id, userName: "熊宝", disabled: false }),
+    } as unknown as AccountClient,
+    createUser: async () => tenantA,
+  });
+  const disabledAccount = async () => {
+    configureSignIn({ database, accountOnly: true });
+    await runAsTenant(tenantA, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        tenantId: tenantA,
+        userId: tenantA,
+        accountId: tenantA,
+        userName: "熊宝",
+        disabled: true,
+        // Before the account is asked about again.
+        checkedAt: new Date(Date.now() - 1_000),
+      }),
+    );
+  };
+  const routes = [
+    {
+      name: "an operator's suspension",
+      take: () => suspendTenant(database, tenantA, operator),
+      give: () => restoreTenant(database, tenantA),
+    },
+    {
+      name: "a removal on the People screen",
+      take: () => platform(() => people.revoke(tenantA, marker)),
+      give: () => platform(() => people.restore(tenantA)),
+    },
+    {
+      name: "the directory's deactivation",
+      take: () => directory(false),
+      give: () => directory(true),
+    },
+    {
+      // Where only 熊宝 accounts sign in, the one they bound is their only way in.
+      name: "a disabled 熊宝 account, where nothing else signs in,",
+      take: disabledAccount,
+      give: async () => {
+        await accounts.check(tenantA);
+        configureSignIn({});
+      },
+    },
+  ];
+
+  test.each(routes)(
+    "$name takes the model from an employee at once, and giving access back does not revive its old pass",
+    async ({ take, give }) => {
+      const old = passOf();
+      expect((await askWith(old, "responses")).status).toBe(200);
+      const before = seen.length;
+      await take();
+      try {
+        // Whatever is running on their computer keeps its pass for 12 hours, and the word to stop
+        // may never have reached it.
+        expect((await askWith(old, "responses")).status).toBe(403);
+        expect((await askWith(old, "messages")).status).toBe(403);
+      } finally {
+        await give();
+      }
+      const refused = await askWith(old, "responses");
+      expect(refused.status).toBe(401);
+      expect(JSON.stringify(await refused.json())).toContain("停用之前");
+      expect((await askWith(old, "messages")).status).toBe(401);
       expect(seen.length).toBe(before);
-    } finally {
-      await runAsTenant("platform", () =>
-        database.delete(revokedAccess).where(eq(revokedAccess.email, email)),
-      );
-    }
-    // The ban, not a revoked pass.
-    expect((await call(claims)).status).toBe(200);
+      // Restored is restored: the pass of the next conversation works.
+      await Bun.sleep(2);
+      expect((await askWith(passOf(), "responses")).status).toBe(200);
+    },
+  );
+
+  test("restoring somebody who was never suspended leaves their passes alone", async () => {
+    const held = passOf();
+    await restoreTenant(database, tenantA);
+    await platform(() => people.restore(tenantA));
+    expect((await askWith(held, "responses")).status).toBe(200);
+  });
+
+  test("the open after a return tells the computer that earlier passes are void", async () => {
+    const issue = () =>
+      service.access.issue({
+        tenantId: tenantA,
+        agentId: ids.codex,
+        threadId: THREAD,
+        harness: "codex",
+      });
+    await suspendTenant(database, tenantA, operator);
+    const from = Date.now();
+    await restoreTenant(database, tenantA);
+    const model = await issue();
+    const voidBy = model?.voidExpiringBy ?? 0;
+    expect(voidBy).toBeGreaterThanOrEqual(from + AGENT_MODEL_TOKEN_TTL_MS);
+    expect(voidBy).toBeLessThan(model?.expiresAt ?? 0);
   });
 
   test("deleting the employee takes its pass away at once", async () => {

@@ -40,6 +40,7 @@ import type { TaskProjector } from "../tasks/projector";
 import {
   assertPersonTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
 import type { QuietUntil } from "../user-preferences";
@@ -906,7 +907,7 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     renew.unref?.();
     try {
       // The whole chain — turn, items, memories, ping, ledger row, card — in that tenant.
-      await runAsTenant(tenant, () =>
+      await runWaitingAsTenant(tenant, item.createdAt, () =>
         work(tenant, item.payload, controller.signal),
       );
       await deps.queue.finish({ kind, key: item.key, owner: deps.owner });

@@ -18,6 +18,7 @@ import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
+import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import { clearPersonChat } from "../../threads/unattended-card";
@@ -67,7 +68,9 @@ export { acpPromptOf };
  * `stopReason: "error"` → `RUN_ERROR` with the device's own sentence (`acp.error`); interrupted (the
  * adapter's process went away, or reconciliation found the turn gone) → "电脑关机，这件活中断了。"
  * and `CUSTOM acp.interrupted {turnId, prompt}` (what the person asked, to send again as a new turn)
- * before `RUN_FINISHED`. One cancel can end several turns of one employee at once: each run ends
+ * before `RUN_FINISHED`. Where the owner's account was suspended since the turn began, that is what cut
+ * it (its pass to the model is void, `tenant/access.ts`): the sentence says so, and the event carries
+ * `reason: "suspended"`. One cancel can end several turns of one employee at once: each run ends
  * on its own turn's end. `ask_mode_lost` also drops the lane's remembered session, so the next
  * turn starts a fresh one.
  *
@@ -191,6 +194,7 @@ export function createAcpGroupTurn(options: {
       prompt: {
         content: [{ type: "text", text }],
         ...(input.runId ? { runRef: input.runId } : {}),
+        signedInWith: await currentSignIn(tenantId),
       },
     });
     /*
@@ -371,6 +375,8 @@ export type DeviceAcpAgentConfig = {
    * this process). Absent: it is not.
    */
   onlineElsewhere?: () => Promise<boolean>;
+  /** Whether a person has had access without a break since then (`tenant/access.ts`). Absent: they have. */
+  accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
   /** Calls `tick` every `ms` until the returned function is called. Injected for a test's clock. */
   every?: (ms: number, tick: () => void) => () => void;
   newTurnId?: () => string;
@@ -457,6 +463,8 @@ class AcpRun {
   private unsubscribe: (() => void) | null = null;
   private notes = 0;
   private aborted = false;
+  /** When this turn's work began, at the latest: a turn followed after a restart is older than the run. */
+  private readonly since: number;
   /** The board card this run answers for: its own, or the one the run that queued it left open. */
   private readonly cardRef: string;
   /** The heartbeat before found the turn over with no end told to this run. */
@@ -497,6 +505,11 @@ class AcpRun {
       threadId: input.threadId,
     };
     this.target = { tenantId: config.tenantId, deviceId: config.deviceId };
+    // A turn followed after a restart is as old as its row, queued time included. A suspension while it
+    // still waited is blamed then for a cut that came later: that late, it is the likelier reason.
+    this.since =
+      (config.adopted ? config.claimed?.createdAt.getTime() : undefined) ??
+      Date.now();
     this.cardRef =
       (config.claimed ? acpPromptOf(config.claimed).runRef : undefined) ??
       input.runId;
@@ -667,6 +680,7 @@ class AcpRun {
           content: this.prompt,
           runRef: input.runId,
           ...(config.unattended?.trial ? { trial: true } : {}),
+          signedInWith: await currentSignIn(config.tenantId),
         },
       };
       /*
@@ -812,7 +826,8 @@ class AcpRun {
     // The card's first round is told the rules first (once per card, whatever the session).
     const rules = await config.delivery?.opening(this.deliveryTurn);
     if (rules) content = [{ type: "text", text: rules }, ...content];
-    if (this.phase !== "opening") return;
+    // Ended meanwhile, or its end is being said: a computer that lost the turn is not handed it again.
+    if (this.phase !== "opening" || this.ending) return;
     const sent = relay.send(this.target, {
       type: "acp.prompt",
       agentId: config.agentId,
@@ -1028,19 +1043,47 @@ class AcpRun {
     );
   }
 
+  /** Whether the owner's account was suspended since the turn began. Not known: no. */
+  private async suspendedSince(): Promise<boolean> {
+    const { accessHeldSince, ownerUserId } = this.config;
+    if (!accessHeldSince) return false;
+    try {
+      // The run ends without the reason rather than waiting for a database that does not answer.
+      return await within(
+        accessHeldSince(ownerUserId, this.since).then((held) => !held),
+        this.config.deliverySettleMs ?? ACP_DELIVERY_SETTLE_MS,
+        false,
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private end(frame: Record<string, unknown>) {
     // Over before its prompt was written (reconciled away): there is nothing to put back.
     this.handle.resolve();
     if (frame.interrupted === true) {
-      this.finish([
-        ...this.note("电脑关机，这件活中断了。"),
-        {
-          type: EventType.CUSTOM,
-          name: "acp.interrupted",
-          value: { turnId: this.turnId, prompt: promptText(this.prompt) },
-        } as BaseEvent,
-        this.finished(),
-      ]);
+      // Nothing more of the turn while its reason is asked for.
+      this.ending = true;
+      void this.suspendedSince().then((suspended) =>
+        this.finish([
+          ...this.note(
+            suspended
+              ? "账号停用过，这件活中断了。"
+              : "电脑关机，这件活中断了。",
+          ),
+          {
+            type: EventType.CUSTOM,
+            name: "acp.interrupted",
+            value: {
+              turnId: this.turnId,
+              prompt: promptText(this.prompt),
+              ...(suspended ? { reason: "suspended" } : {}),
+            },
+          } as BaseEvent,
+          this.finished(),
+        ]),
+      );
       return;
     }
     if (frame.stopReason === "error") {
@@ -1258,6 +1301,8 @@ export type DeviceAcpRuntime = {
     tenantId: string;
     deviceId: string;
   }) => Promise<boolean>;
+  /** Whether a person has had access without a break since then (`tenant/access.ts`). */
+  accessHeldSince?: DeviceAcpAgentConfig["accessHeldSince"];
   /** Set by the permission bridge; read on every request, so it can be attached after boot. */
   onPermission?: AcpPermissionHook;
   /** The delivery loop's part (delivery.ts), attached once the loop exists; read when an agent is built. */
@@ -1361,6 +1406,9 @@ export function deviceAcpAgentFor(
         harness: employee.harness,
         ...(employee.runtime === "cloud" ? { runtime: "cloud" as const } : {}),
       })) ?? null,
+    ...(runtime.accessHeldSince
+      ? { accessHeldSince: runtime.accessHeldSince }
+      : {}),
     onPermission: (request) => runtime.onPermission?.(request),
     ...(runtime.delivery ? { delivery: runtime.delivery } : {}),
     ...(options.claimed ? { claimed: options.claimed } : {}),
@@ -1446,10 +1494,23 @@ export function createAcpTurnStarter(options: {
         claimed: row,
         adopted,
       }));
+  /** Whatever wakes the queue, the turn is the sign-in's that asked for it, and a cut since stops it. */
+  const inItsSignIn = <T>(row: AcpTurnRow, work: () => Promise<T>) =>
+    withWorkSignIn(
+      row.tenantId,
+      acpPromptOf(row).signedInWith ?? "unknown",
+      () => runAsTenant(row.tenantId, work),
+      async () => {
+        const stored = await turns.get(row.tenantId, row.turnId);
+        return stored !== null && acpPromptOf(stored).accountCut === true;
+      },
+    );
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
-    runAsTenant(row.tenantId, async () => {
-      const { runRef } = acpPromptOf(row);
+    inItsSignIn(row, async () => {
+      const { runRef, accountCut } = acpPromptOf(row);
+      // Cut while the computer had it and no run followed it: not gone on with.
+      if (adopted && accountCut) return false;
       const employee = await options.employeeFor(row);
       const [thread] = await database
         .select({ agentId: threads.agentId, tenantId: threads.tenantId })

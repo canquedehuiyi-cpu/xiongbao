@@ -8,6 +8,12 @@ import {
   type PushDevice,
 } from "../src/delivery/types";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
+import {
+  configureQueuedSignIn,
+  type QueuedItem,
+  withQueuedSignIn,
+} from "../src/tenant/sign-in-frame";
+import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 
 type RouterStore = Parameters<typeof createDeliveryRouter>[0]["store"];
 /**
@@ -70,6 +76,7 @@ function fixture(
   const offered: unknown[] = [];
   const statuses: unknown[] = [];
   const calls: unknown[] = [];
+  const said: unknown[] = [];
   let live = true;
   const store = {
     findBinding: async (
@@ -105,6 +112,10 @@ function fixture(
     setInbox: async (_id: string, state: string, error?: string | null) => {
       statuses.push({ state, error });
     },
+    moveInbox: async (_read: unknown, state: string, error?: string | null) => {
+      statuses.push({ state, error });
+      return true;
+    },
     offerOutbox: async (input: unknown) => {
       offered.push(input);
       return outbound;
@@ -121,6 +132,9 @@ function fixture(
       providerId?: string,
     ) => {
       statuses.push({ state, error, providerId });
+    },
+    refuseOutbox: async (_id: string, error: string) => {
+      statuses.push({ state: "failed", error });
     },
     offerReceipt: async () => {},
     removeDevice: async () => {},
@@ -167,6 +181,7 @@ function fixture(
       await turnHook?.(router);
       return { replyText: "Reply" };
     },
+    say: async (line) => said.push(line),
     providers: {
       slack: {
         send: async (input) => {
@@ -178,6 +193,7 @@ function fixture(
   });
   return {
     router,
+    said,
     store,
     queue,
     inbox,
@@ -393,6 +409,47 @@ test("a suspended governed turn reports its pending approval", async () => {
   ).toMatchObject({ kind: "waiting", extras: { approvals: ["a9"] } });
   expect(f.statuses.at(-1)).toMatchObject({ state: "accepted" });
 });
+test("a turn stopped as the person's 熊宝 account was cut says why, whether or not it had said anything", async () => {
+  const f = fixture();
+  let cut = true;
+  configureQueuedSignIn({ stoppedAtCut: async () => cut });
+  const router = createDeliveryRouter({
+    store: routerStore(f.store),
+    queue: f.queue,
+    owner: "w",
+    authoriseScope: async () => true,
+    scopeFor: async () => null,
+    // As a turn that was stopped before its first word.
+    runTurn: async () => {
+      throw new Error("The agent said nothing.");
+    },
+    providers: {},
+  });
+  const say = (externalId: string) =>
+    withQueuedSignIn({ kind: "test", key: externalId }, "owner", () =>
+      router.converse({
+        transport: "slack",
+        realm: "T",
+        identity: "U",
+        externalId,
+        text: "go",
+        signal: new AbortController().signal,
+      }),
+    );
+  try {
+    expect(await say("m4")).toMatchObject({
+      kind: "failed",
+      message: QUEUED_CUT_REASON,
+    });
+    expect(f.statuses.at(-1)).toMatchObject({ state: "failed" });
+    cut = false;
+    const other = await say("m5");
+    expect(other).toMatchObject({ kind: "failed" });
+    expect(other).not.toMatchObject({ message: QUEUED_CUT_REASON });
+  } finally {
+    configureQueuedSignIn({});
+  }
+});
 test("chat sends carry the Bot's identity; SMS after STOP is recorded opted out, not sent", async () => {
   const f = fixture();
   await f.router.sweep("delivery.outbound");
@@ -518,6 +575,68 @@ describe("whose delivery it is (G01)", () => {
     await runAsTenant("platform", () => f.router.sweep("delivery.inbound"));
     await runAsTenant("platform", () => f.router.sweep("delivery.outbound"));
     expect(frames).toEqual(["turn:owner", "reply:owner", "send:owner"]);
+  });
+
+  /** What a message the cut stopped leaves: said where the Bot keeps the talk, and sent back once. */
+  const toldOfCut = (f: ReturnType<typeof fixture>) => {
+    expect(f.statuses.at(-1)).toEqual({
+      state: "failed",
+      error: QUEUED_CUT_REASON,
+    });
+    expect(f.said).toEqual([
+      {
+        tenantId: "owner",
+        agentId: "bot",
+        threadId: "canonical",
+        id: "inbound-cut-in",
+        text: QUEUED_CUT_REASON,
+      },
+    ]);
+    expect(f.offered).toHaveLength(1);
+    expect(f.offered[0]).toMatchObject({
+      ...scope,
+      transport: "slack",
+      kind: "reply",
+      text: QUEUED_CUT_REASON,
+    });
+  };
+
+  test("a message queued before the 熊宝 account was cut starts no turn, and its sender is told", async () => {
+    const asked: QueuedItem[] = [];
+    configureQueuedSignIn({
+      stoppedAtCut: async (item) => asked.push(item) > 0,
+    });
+    try {
+      const f = fixture();
+      const released: unknown[] = [];
+      f.queue.release = async (...input: unknown[]) => released.push(input) > 0;
+      await runAsTenant("platform", () => f.router.sweep("delivery.inbound"));
+      expect(f.calls).toEqual([]);
+      expect(asked[0]).toEqual({ kind: "delivery.inbound", key: "in" });
+      toldOfCut(f);
+      expect(released).toEqual([]);
+    } finally {
+      configureQueuedSignIn({});
+    }
+  });
+
+  test("a message being answered as the 熊宝 account is cut is not tried again, and its sender is told", async () => {
+    let cut = false;
+    configureQueuedSignIn({ stoppedAtCut: async () => cut });
+    try {
+      const f = fixture({}, async () => {
+        cut = true;
+        throw new Error("the turn was stopped");
+      });
+      const released: unknown[] = [];
+      f.queue.release = async (...input: unknown[]) => released.push(input) > 0;
+      await runAsTenant("platform", () => f.router.sweep("delivery.inbound"));
+      expect(f.calls).toHaveLength(1);
+      toldOfCut(f);
+      expect(released).toEqual([]);
+    } finally {
+      configureQueuedSignIn({});
+    }
   });
 
   test("work stamped as nobody's is ended without a turn, a write or a send", async () => {

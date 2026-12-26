@@ -101,6 +101,11 @@ export type WorkItem = {
   tenantId: string;
   payload: Record<string, unknown>;
   /**
+   * When it was offered. What the person asked for before their access was taken away is void once they
+   * are back, and a worker that holds the item by then can tell only from this (`tenant/working-since.ts`).
+   */
+  createdAt?: Date;
+  /**
    * How many times this has been handed out, including now.
    *
    * ONE MEANS IT HAS CERTAINLY NOT RUN. More than one means a previous owner stopped renewing, and
@@ -462,6 +467,7 @@ export function createWorkQueue(database: Database): WorkQueue {
                 key: workItems.key,
                 tenantId: workItems.tenantId,
                 payload: workItems.payload,
+                createdAt: workItems.createdAt,
                 attempts: workItems.attempts,
               });
             if (updated) {
@@ -470,6 +476,7 @@ export function createWorkQueue(database: Database): WorkQueue {
                 key: updated.key,
                 tenantId: updated.tenantId,
                 payload: (updated.payload ?? {}) as Record<string, unknown>,
+                createdAt: updated.createdAt,
                 attempts: updated.attempts,
               });
             }

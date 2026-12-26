@@ -133,6 +133,17 @@ const TENANTS = [
     suspended: true,
     createdAt: "2026-10-21T09:12:00.000Z",
   },
+  {
+    id: "tenant-left",
+    email: "left@retail.example.com",
+    name: "已离职的同事",
+    plan: "团队版",
+    wakers: 1,
+    activeRoutines: 0,
+    suspended: true,
+    heldBy: "directory",
+    createdAt: "2026-06-02T03:00:00.000Z",
+  },
 ];
 
 const TENANT_USAGE = [
@@ -222,6 +233,18 @@ const PEOPLE: Person[] = [
     providers: ["google"],
     lastSignedInAt: "2026-09-30T03:20:00.000Z",
     revoked: true,
+    configuredAdmin: false,
+  },
+  {
+    id: "user-xiongbao",
+    email: "xb-0f3c@account.xiongbao.invalid",
+    name: "熊宝用户",
+    image: null,
+    role: "user",
+    providers: [],
+    lastSignedInAt: "2026-10-12T05:00:00.000Z",
+    revoked: true,
+    heldBy: "account",
     configuredAdmin: false,
   },
 ];

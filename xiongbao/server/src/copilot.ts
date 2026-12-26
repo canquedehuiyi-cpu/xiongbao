@@ -41,7 +41,10 @@ import type {
   ToolExecution,
 } from "@xiongbao/toolkit/granted-tool";
 import { parametersFor } from "@xiongbao/toolkit/granted-tool";
-import { HeadlessToolsMiddleware } from "@xiongbao/toolkit/headless-tools";
+import {
+  HeadlessToolsMiddleware,
+  stopSignal,
+} from "@xiongbao/toolkit/headless-tools";
 import { sanitizeSeededHistory } from "@xiongbao/toolkit/history-sanitize";
 import { executeNativeApprovalTool } from "@xiongbao/toolkit/native-approval";
 import type { ThreadLock } from "@xiongbao/toolkit/ports";
@@ -161,6 +164,7 @@ import {
   resolveAttachmentParts,
   type StoredAttachment,
 } from "./channels/attachment-parts";
+import { type ChannelEventHub, signInOf } from "./channels/events";
 import type { AgentFetch, StallGuard } from "./channels/stall-guard";
 import {
   continuesTurn,
@@ -255,6 +259,7 @@ import type { RecordContextBreakdown } from "./threads/context-usage";
 import type { PostgresAgentRunner } from "./threads/postgres-runner";
 import { withoutServerOnlyEvents } from "./threads/run-side-events";
 import { keepStreamAlive } from "./threads/stream-keep-alive";
+import { endOnSignOut } from "./threads/stream-sign-out";
 import { asPersonChat, boardTurnNow } from "./threads/unattended-card";
 import { inlineToolImages, showingToolPictures } from "./tool-images";
 import { UNTRUSTED_GUIDANCE, withUntrustedNotice } from "./untrusted-content";
@@ -3472,6 +3477,7 @@ function remoteAgentWithStandingRole(
     tools: GrantedTool[],
     input: RunAgentInput,
     next: AbstractAgent,
+    stopped: AbortSignal,
   ) => {
     const holdingsMessage = holdingsMessageFor(tools);
     /*
@@ -3719,6 +3725,7 @@ function remoteAgentWithStandingRole(
             execute: (args, context) => tool.execute(args, context),
           })),
           initiator,
+          { stopped },
         ).run(prepared, endpoint);
       }),
     );
@@ -3741,6 +3748,7 @@ function remoteAgentWithStandingRole(
    * begins, so nothing happens until somebody is listening and a retried run chooses again.
    */
   return new CloningRemoteAgent(remote, (target) => {
+    const stopped = stopSignal(target);
     target.use((input, next) => {
       // First, so the endpoint is never dialled for it. The middleware the runtime adds after this
       // one serves the endpoint's run and is skipped with it.
@@ -3774,7 +3782,7 @@ function remoteAgentWithStandingRole(
               )
             : // A run the runtime makes for itself is offered none of them. See `isAskedRun`.
               Promise.resolve([]),
-        ).pipe(switchMap((offered) => runWith(offered, input, next))),
+        ).pipe(switchMap((offered) => runWith(offered, input, next, stopped))),
       );
       const owned =
         !!process.env.MANAGED_AGENT_TOKEN &&
@@ -4452,6 +4460,8 @@ export function mountCopilotRuntime(
      * shorten it; 0 turns it off.
      */
     streamKeepAliveMs?: number;
+    /** 本人的登录被收回时，断开正在往页面写的回答（`threads/stream-sign-out.ts`）。 */
+    signOuts?: Pick<ChannelEventHub, "closeOnSignOut">;
     /**
      * Runs a browser chat's computer tools on the server for a run that asks for it, and carries a
      * Stop to the tool in flight. Absent, the switch is off and the browser runs them all.
@@ -4466,6 +4476,7 @@ export function mountCopilotRuntime(
     onRunBusy,
     localRunner,
     streamKeepAliveMs,
+    signOuts,
   } = options;
   /*
    * Who one request is, asked once. The frame below and the agent factory inside it both need it,
@@ -4672,6 +4683,7 @@ export function mountCopilotRuntime(
     // A preflight carries no session and reads nothing: the runtime's CORS answer, unframed.
     if (request.method === "OPTIONS") return runtimeRoutes.fetch(request);
     const actor = await actorOf(request);
+    const signIn = signInOf(request.headers);
     const describesItself =
       request.method === "GET" &&
       new URL(request.url).pathname === `${basePath}/info`;
@@ -4700,10 +4712,15 @@ export function mountCopilotRuntime(
          * has gone quiet gets a comment line. Applied here, to whatever stream the runtime answers
          * with, so `/run` and `/connect` are kept the same way.
          */
-        return keepStreamAlive(
+        const answer = keepStreamAlive(
           await runtimeRoutes.fetch(request),
           streamKeepAliveMs,
         );
+        return signOuts
+          ? endOnSignOut(answer, (close) =>
+              signOuts.closeOnSignOut(actor.id, close, signIn),
+            )
+          : answer;
       }),
     );
   });

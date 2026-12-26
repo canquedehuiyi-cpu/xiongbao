@@ -60,6 +60,11 @@ import {
   withRunSideEvents,
 } from "../src/threads/run-side-events";
 import { createWorkQueue } from "../src/work/queue";
+import {
+  configureSignIn,
+  QUEUED_CUT_REASON,
+  stopQueuedTurns,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
 
@@ -3296,6 +3301,103 @@ describe("group conversations in PostgreSQL", () => {
     });
   });
 
+  test("the 熊宝 account is cut while a queued turn's first Bot answers: its row says so, the Bots after it never start", async () => {
+    const owner = await person();
+    configureSignIn({ database });
+    try {
+      await as(owner, async () => {
+        const ada = await bot(owner, "Ada");
+        const grace = await bot(owner, "Grace");
+        const channel = await channelStore.create(owner, [ada, grace]);
+        createdChannels.push(channel.id);
+        const { conversations, calls } = service({
+          replies: {
+            [ada]: async () => {
+              await database.transaction((tx) => stopQueuedTurns(tx, owner.id));
+              throw new Error("This conversation is not available.");
+            },
+            [grace]: () => "I will take it from here.",
+          },
+        });
+        await conversations.send(owner.id, channel.id, {
+          id: `${prefix}-cut-midway`,
+          // Named, so Ada goes first.
+          text: "@Ada @Grace Build it",
+        });
+        while (await conversations.sweep().catch(() => false)) {}
+
+        expect(calls.map(({ agentId }) => agentId)).toEqual([ada]);
+        const { messages } = await conversations.list(owner.id, channel.id);
+        expect(
+          messages
+            .filter((message) => message.agentId)
+            .map(({ agentId, status, text }) => ({ agentId, status, text })),
+        ).toEqual(
+          [ada, grace].map((agentId) => ({
+            agentId,
+            status: "failed" as const,
+            text: QUEUED_CUT_REASON,
+          })),
+        );
+      });
+    } finally {
+      configureSignIn({});
+    }
+  });
+
+  test("this server's own line in a group is posted once for each thing it is about, with nothing asked about sharing it", async () => {
+    const owner = await person();
+    await as(owner, async () => {
+      const ada = await bot(owner, "Ada");
+      const channel = await channelStore.create(owner, [
+        ada,
+        await bot(owner, "Grace"),
+      ]);
+      createdChannels.push(channel.id);
+      const { state, privateShare } = askingShare(`${prefix}-fixed-share`);
+      let threadId = "";
+      const { conversations } = service({
+        replies: {
+          [ada]: (input) => {
+            threadId = input.threadId;
+            return "";
+          },
+        },
+        privateShare,
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-fixed`,
+        text: "Find it",
+        agentId: ada,
+      });
+      await drain(conversations);
+
+      const say = (id: string, agentId = ada) =>
+        conversations.sayFixed({
+          threadId,
+          agentId,
+          id: `${prefix}-${id}`,
+          text: QUEUED_CUT_REASON,
+        });
+      for (const id of ["one", "two", "one"]) expect(await say(id)).toBe(true);
+      const { messages } = await conversations.list(owner.id, channel.id);
+      expect(
+        messages
+          .filter(({ text }) => text === QUEUED_CUT_REASON)
+          .map(({ id, agentId, status }) => ({ id, agentId, status })),
+      ).toEqual(
+        ["one", "two"].map((id) => ({
+          id: `${prefix}-${id}`,
+          agentId: ada,
+          status: "completed" as const,
+        })),
+      );
+      expect(state.asked).toBe(0);
+      // Not that Bot's thread, or not a group's: somebody else says it.
+      expect(await say("three", "someone-else")).toBe(false);
+    });
+  });
+
   test("a queued turn whose payload names somebody other than its stamp is ended, never run", async () => {
     const owner = await person();
     const teammate = await person();
@@ -4072,10 +4174,14 @@ describe("a group turn carried on after an approval, with nothing said", () => {
         await as(owner, () => conversations.list(owner.id, channel.id))
       ).messages.at(-1);
 
-    await as(stranger, () => conversations.endWaiting(approvalId, "停了"));
+    expect(
+      await as(stranger, () => conversations.endWaiting(approvalId, "停了")),
+    ).toBe(false);
     expect((await last())?.status).toBe("waiting");
 
-    await as(owner, () => conversations.endWaiting(approvalId, "停了"));
+    expect(
+      await as(owner, () => conversations.endWaiting(approvalId, "停了")),
+    ).toBe(true);
     expect(await last()).toMatchObject({
       agentId: grace,
       status: "failed",

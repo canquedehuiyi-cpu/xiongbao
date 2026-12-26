@@ -247,6 +247,11 @@ export type RoutineRunContext = {
    * liked by presenting one finished id.
    */
   status?: RoutineRunOutcome | null;
+  /**
+   * When the run was opened. The runner takes the owner's tenant with it (`runAsClaimedTenant`), so a
+   * firing from before their account was disabled is refused also once they are back.
+   */
+  createdAt?: Date;
 };
 
 /** One row of a routine's run history. `status: null` is a run still in flight. */
@@ -1323,6 +1328,7 @@ export function createRoutineStore(database: Database): RoutineStore {
             enabled: routines.enabled,
             signedInWith: routines.signedInWith,
             status: routineRuns.status,
+            createdAt: routineRuns.startedAt,
           })
           .from(routineRuns)
           .innerJoin(routines, eq(routines.id, routineRuns.routineId))

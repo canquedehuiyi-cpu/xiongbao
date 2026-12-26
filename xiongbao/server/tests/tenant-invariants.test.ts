@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { sql } from "drizzle-orm";
 import ts from "typescript";
 import { createDatabase } from "../src/db/client";
@@ -252,12 +252,12 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // M5: one `asPlatform` is `adminRead`, the reads behind admin drafting
   // routes (audit questions, what-if, grant decisions), taken only while the capability is held.
   // 又一个 `asPlatform`：`configureSignIn` 按请求头问是哪次登录，和旁边的 `getSession` 一样。
-  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 11 },
+  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 10 },
   "src/memory/ingestion.ts": { 'runAsTenant("platform"': 2 },
   // 手机派来的任务：领活的循环在 `platform` 帧领队列，每件都在自己那行的 tenant 里跑（`runAsClaimedTenant`）；
-  // 巡查跨所有人找没动静的和过期的，只读编号和主人，改动都在各自主人的帧里。
+  // 巡查跨所有人找没动静的、过期的、删了以后又留下对话的，只读编号和主人，改动都在各自主人的帧里。
   "src/phone-tasks/runner.ts": { "asPlatform(": 1 },
-  "src/phone-tasks/store.ts": { "asPlatform(": 2 },
+  "src/phone-tasks/store.ts": { "asPlatform(": 3 },
   "src/pipeline/reap.ts": { 'runAsTenant("platform"': 1 },
   // Which run holds an approval (I3), and WF7's restart sweep for parents waiting on an ended child;
   // each run found is then settled in the tenant on its own row.
@@ -266,7 +266,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // the tenant list and one tenant's audit trail as `platform`, and each listed tenant's model tokens
   // in that tenant's own frame (`model_token_calls` is owner-only), through the audited owner door.
   "src/platform/routes.ts": { "adminActAsOwner(": 1, "asAdminPlatform(": 2 },
-  "src/platform/store.ts": { 'runAsTenant("platform"': 3 },
+  "src/platform/store.ts": { 'runAsTenant("platform"': 2 },
   "src/plugins/logos.ts": { 'runAsTenant("platform"': 2 },
   // 授予时进入 Bot 主人的帧（asBotOwner），以及申请访问的收件箱（迁移 0153）：持有 capability 的管理员
   // 在 platform 帧里列出所有人的 pending 申请、按 id 读一条，处理结果经 adminActAsOwner 写回申请人的帧。
@@ -322,9 +322,18 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("platform"': 3,
     'runAsTenant("system"': 2,
   },
-  "src/tenant/access.ts": { 'runAsTenant("platform"': 1 },
+  "src/tenant/access.ts": { 'runAsTenant("platform"': 4 },
+  // Whose ban it is, and whether another side still has the person out: read and written for them.
+  "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
+  // Letting somebody back in ends what they had waiting, in the `platform` transaction that lifts the ban.
+  // A table only its owner can see answers `platform` with no rows, so for those the same transaction
+  // becomes the person's frame and then what it was before (`asThePerson`).
+  "src/tenant/void-waiting.ts": {
+    "set_config('app.tenant_id', ${userId}": 1,
+    "set_config('app.tenant_id', ${was?.tenant ?? \"\"}": 1,
+  },
   // 群组挂接（设计稿 group-unify 3.1、4.5）：`facts()` 以 `platform` 读一行频道的 tenant_id、
   // created_by、title、name、waker_group_id、是否软删，用来定所有者。共享群的所有者是创建者，不一定是
   // 调用者的帧（开机任务、自愈），所以这一读不能在调用者帧里做。读到之后，建群组、写镜像、挂接、改名
@@ -351,13 +360,20 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/work/queue.ts": { 'runAsTenant("platform"': 6 },
   // 熊宝账号：来的人还没有会话，凭一次性票据或部署的服务密钥，所以按账号 id 找对应用户、建用户、开会话和
   // 巡查该核对谁都在 `platform` 帧；换套餐、留痕和更新对应关系在这个人自己的帧里。
-  "src/xiongbao-account/service.ts": { "asPlatform(": 5 },
+  // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
+  // `set_config` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
+  "src/xiongbao-account/link.ts": {
+    "asPlatform(": 7,
+    "set_config('app.tenant_id', ${tenant}": 1,
+  },
+  "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
+  "src/xiongbao-account/service.ts": { "asPlatform(": 8 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
-  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。
+  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 5 },
+  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 6 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
-  "src/xiongbao-account/only.ts": { "asPlatform(": 4 },
+  "src/xiongbao-account/only.ts": { "asPlatform(": 6 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
 };
 
@@ -444,6 +460,47 @@ describe("no silent fallback (I7)", () => {
         if (system) fallbacks.push(lineOf(parsed, node));
       });
     expect(fallbacks).toEqual([]);
+  });
+});
+
+describe("who may come in is asked by everything, and loads nothing that asks it", () => {
+  test("src/tenant/access.ts is not in a ring of imports", () => {
+    // A ring works or fails by which file is loaded first: the server starts, and a script that loads
+    // another of its files first stops with "Cannot access … before initialization". So what lifting a
+    // ban ends (`void-waiting.ts`, which reaches the queue and most of its workers) is loaded when it is
+    // called.
+    const transpiler = new Bun.Transpiler({ loader: "ts" });
+    const loads = new Map(
+      src.map(({ file, text }) => [
+        file,
+        transpiler
+          .scanImports(text)
+          .filter(
+            ({ kind, path }) =>
+              kind === "import-statement" && path.startsWith("."),
+          )
+          .map(({ path }) => join(dirname(file), path)),
+      ]),
+    );
+    const start = "src/tenant/access.ts";
+    const from = new Map<string, string>();
+    const next = [start];
+    for (let file = next.pop(); file !== undefined; file = next.pop())
+      for (const path of loads.get(file) ?? []) {
+        const to = [`${path}.ts`, `${path}/index.ts`, path].find((name) =>
+          loads.has(name),
+        );
+        if (!to || from.has(to)) continue;
+        from.set(to, file);
+        next.push(to);
+      }
+    expect(from.size).toBeGreaterThan(5);
+    const ring: string[] = [];
+    if (from.has(start))
+      for (let at = from.get(start); at && at !== start; at = from.get(at))
+        ring.unshift(at);
+    expect(ring).toEqual([]);
+    expect([...from.keys()]).not.toContain("src/tenant/void-waiting.ts");
   });
 });
 

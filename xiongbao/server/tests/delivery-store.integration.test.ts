@@ -11,8 +11,13 @@ import {
   pushDevices,
 } from "../src/db/schema/delivery";
 import { workItems } from "../src/db/schema/work";
+import { createDeliveryRouter } from "../src/delivery/router";
 import { createDeliveryStore } from "../src/delivery/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
+import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const db = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -428,6 +433,117 @@ test("closing a binding's waiting rounds closes every row still waiting, and not
     });
   });
 });
+/** The queue, handing out this message and no other: the queue is every test's. */
+const only = (key: string) => ({
+  ...createWorkQueue(db),
+  claim: async ({
+    kind,
+    owner: worker,
+    leaseMs,
+  }: {
+    kind: string;
+    owner: string;
+    leaseMs: number;
+  }) => {
+    const [item] = await asPlatform(() =>
+      db
+        .update(workItems)
+        .set({
+          claimedBy: worker,
+          leaseUntil: new Date(Date.now() + leaseMs),
+          attempts: 1,
+        })
+        .where(and(eq(workItems.kind, kind), eq(workItems.key, key)))
+        .returning(),
+    );
+    return item ? [{ ...item, payload: {} }] : [];
+  },
+});
+test.each([
+  ["let on afterwards", true],
+  ["refused, asked while they were out", false],
+])(
+  "a message in hand when its person is out and back in keeps the reason it was voided for (%s)",
+  async (_how, allowed) => {
+    const { id } = await asOwner(() =>
+      store.offerInbox({
+        ...scope,
+        bindingId: null,
+        source: "native",
+        realm: owner,
+        externalId: randomUUID(),
+        text: "Hi",
+      }),
+    );
+    if (!id) throw new Error("not queued");
+    workKeys.push(id);
+    let ran = false;
+    const router = createDeliveryRouter({
+      store,
+      queue: only(id),
+      owner: `worker-${id}`,
+      authoriseScope: async () => {
+        await suspendTenant(db, owner, { id: "admin" });
+        await restoreTenant(db, owner);
+        return allowed;
+      },
+      scopeFor: async () => null,
+      runTurn: async () => {
+        ran = true;
+        return { replyText: "Reply" };
+      },
+      providers: {},
+    });
+    await asPlatform(() => router.sweep("delivery.inbound"));
+    expect(ran).toBe(false);
+    expect(await asOwner(() => store.inbox(id))).toMatchObject({
+      state: "failed",
+      error: VOIDED_REASON,
+    });
+  },
+);
+test.each([
+  ["refused while they were out", "out"],
+  ["asked while they were out, written once they were back", "back"],
+])(
+  "a reply waiting to go out to somebody disabled says it was voided (%s)",
+  async (_how, by) => {
+    const row = await asOwner(() =>
+      store.offerOutbox({
+        ...scope,
+        dedupeKey: `${prefix}:${randomUUID()}`,
+        bindingId: null,
+        deviceId: null,
+        transport: "slack",
+        text: "Reply",
+        kind: "reply",
+        requestId: null,
+      }),
+    );
+    if (!row) throw new Error("not queued");
+    workKeys.push(row.id);
+    const router = createDeliveryRouter({
+      store,
+      queue: only(row.id),
+      owner: `worker-${row.id}`,
+      authoriseScope: async () => {
+        await suspendTenant(db, owner, { id: "admin" });
+        if (by === "back") await restoreTenant(db, owner);
+        return false;
+      },
+      accessLost: (userId) => accessLost(db, userId),
+      scopeFor: async () => null,
+      runTurn: async () => ({ replyText: "" }),
+      providers: {},
+    });
+    await asPlatform(() => router.sweep("delivery.outbound"));
+    if (by === "out") await restoreTenant(db, owner);
+    expect(await asOwner(() => store.outbox(row.id))).toMatchObject({
+      state: "failed",
+      error: VOIDED_REASON,
+    });
+  },
+);
 test("SMS STOP keeps the binding connected but marked; START clears it", async () => {
   await asOwner(() =>
     store.bind({
