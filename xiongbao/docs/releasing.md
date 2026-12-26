@@ -43,7 +43,8 @@ jobs, in order:
 
 - `tag-check`: the tag is `vX.Y.Z` or `vX.Y.Z-rc.N`, it names the commit being built, `package.json`
   is at `X.Y.Z`, `CHANGELOG.md` has a non-empty `## X.Y.Z` section (it becomes the release notes),
-  and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`)
+  the migrations in `server/drizzle` skip no number (a database that ran a later one refuses the
+  skipped one afterwards), and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`)
 - `checks`: the whole of `ci.yml` on the tagged commit, less its own image build. Nothing is built
   unless it passes
 - `image`: one `linux/amd64` image is built from `xiongbao/` and pushed to

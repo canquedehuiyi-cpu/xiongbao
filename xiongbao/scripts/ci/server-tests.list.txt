@@ -465,6 +465,7 @@ tests/feishu-store.integration.test.ts
 tests/file-evidence.test.ts
 tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts
+tests/former-address.integration.test.ts
 tests/generated-media-group.integration.test.ts
 tests/generated-media.integration.test.ts
 tests/git-tools-approval-real.test.ts
