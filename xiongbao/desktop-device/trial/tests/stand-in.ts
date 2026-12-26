@@ -8,18 +8,24 @@
  *
  * It writes down every request, so a check can say what reached it and what did not. `POST /__ask` sends
  * the connected runner one frame and answers with the runner's frames for it; `GET /__seen` is the list.
- * `POST /__as/<id>` has another account signed in from then on.
+ * `POST /__as/<id>` has another account signed in from then on. Each account's pairing has a token of its
+ * own and stays when another account pairs the same computer, as on the real server.
  */
 import type { Server, ServerWebSocket } from "bun";
 
 export type Seen = { method: string; path: string; agent: string };
 type Frame = Record<string, unknown>;
-type Socket = ServerWebSocket<{ token: string }>;
+type Socket = ServerWebSocket<{ of: string }>;
 
 const CODE = "TRIAL-CODE";
 const TOKEN = "stand-in-token";
 const COOKIE = "trial_session=signed-in";
 const ACCOUNT = { id: "u1", name: "试用者", email: "trial@example.com" };
+const OTHER = { id: "u2", name: "另一个人", email: "other@example.com" };
+const TOKENS: Record<string, string> = {
+  [TOKEN]: ACCOUNT.id,
+  [`${TOKEN}-of-the-other`]: OTHER.id,
+};
 
 const PAGE = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>试用服务</title>
 <h1>试用服务</h1><p id="note"></p><a id="connect" href="/__xiongbao-device/connect" target="_blank">连接这台电脑</a>
@@ -33,7 +39,8 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
   const frames: Frame[] = [];
   let runner: Socket | undefined;
   let account = ACCOUNT;
-  let paired: { by: string; deviceId?: string } | undefined;
+  /** By account, the computer it paired. */
+  const paired = new Map<string, string | undefined>();
   let waiting: { of: (frame: Frame) => boolean; tell: () => void } | undefined;
 
   /** Sends one frame and waits for the runner's answers: `count` frames that are not heartbeats. */
@@ -58,7 +65,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
   };
 
   const json = (body: unknown, status = 200) => Response.json(body, { status });
-  const server: Server<{ token: string }> = Bun.serve({
+  const server: Server<{ of: string }> = Bun.serve({
     port: options.port ?? 0,
     hostname: options.hostname ?? "127.0.0.1",
     async fetch(request, server) {
@@ -90,10 +97,14 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
         case "GET /api/devices":
           return signedIn
             ? json({
-                devices:
-                  paired?.by === account.id
-                    ? [{ deviceId: paired.deviceId, online: !!runner }]
-                    : [],
+                devices: paired.has(account.id)
+                  ? [
+                      {
+                        deviceId: paired.get(account.id),
+                        online: runner?.data.of === account.id,
+                      },
+                    ]
+                  : [],
               })
             : json({ error: "Unauthorized" }, 401);
         case "POST /api/devices/pair":
@@ -107,18 +118,24 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
           };
           if (body.code !== CODE)
             return json({ error: "The code is wrong." }, 400);
-          paired = { by: account.id, deviceId: body.deviceId };
-          return json({ token: TOKEN });
+          paired.set(account.id, body.deviceId);
+          const [token] =
+            Object.entries(TOKENS).find(([, of]) => of === account.id) ?? [];
+          return json({ token });
         }
-        case "GET /api/runner/ws":
-          if (url.searchParams.get("token") !== TOKEN)
-            return json({ error: "Unauthorized" }, 401);
-          return server.upgrade(request, { data: { token: TOKEN } })
+        case "GET /api/runner/ws": {
+          const of = TOKENS[url.searchParams.get("token") ?? ""];
+          if (!of) return json({ error: "Unauthorized" }, 401);
+          return server.upgrade(request, { data: { of } })
             ? undefined
             : json({ error: "A websocket was expected." }, 400);
+        }
         // The check's own side of it.
         case "GET /__seen":
-          return json({ seen, connected: runner !== undefined, frames });
+          return json({
+            ...{ seen, frames, connected: runner !== undefined },
+            as: runner?.data.of,
+          });
         case "POST /__ask": {
           const { frame, count } = (await request.json()) as {
             frame: Frame;
@@ -128,10 +145,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
         }
         case "POST /__as/u1":
         case "POST /__as/u2":
-          account =
-            url.pathname === "/__as/u1"
-              ? ACCOUNT
-              : { id: "u2", name: "另一个人", email: "other@example.com" };
+          account = url.pathname === "/__as/u1" ? ACCOUNT : OTHER;
           return json({});
         default:
           return json({ error: "Not found" }, 404);
@@ -144,7 +158,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
       },
       message(socket, text) {
         const frame = JSON.parse(String(text)) as Frame;
-        frames.push(frame);
+        frames.push({ ...frame, of: socket.data.of });
         if (frame.type === "heartbeat")
           socket.send(JSON.stringify({ type: "ack" }));
         if (waiting?.of(frame)) waiting.tell();

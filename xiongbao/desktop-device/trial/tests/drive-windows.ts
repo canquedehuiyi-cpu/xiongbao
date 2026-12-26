@@ -3,7 +3,7 @@
  * The hands of `isolation-windows.ps1`: presses the trial's buttons as a person would, through the web
  * view's debugging port, and says what came of it.
  *
- *   bun drive-windows.ts first|again|call|quit --cdp PORT --server URL [--away URL] [--work DIR]
+ *   bun drive-windows.ts first|again|change|back|call|quit --cdp PORT --server URL [--away URL] [--work DIR]
  *       [--trial DIR] [--installed DIR] [--refuse DIR|DIR|…] [--shots DIR]
  *
  * `--trial` is the trial's folder and `--installed` where the installed app keeps its pairing.
@@ -11,8 +11,15 @@
  * Prints one `PASS …` line per check, and stops at the first that fails.
  */
 import { createSocket } from "node:dgram";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { ACTIONS } from "../guard";
 
 const [scenario = ""] = process.argv.slice(2);
@@ -156,11 +163,18 @@ const deviceWindow = () =>
 const workspace = () =>
   Page.open("the server", (url) => url.startsWith(`${server}/`));
 
+/** `of` and `as` are the account whose pairing it came through. */
 async function seen() {
   return (await (await fetch(`${server}/__seen`)).json()) as {
     seen: { method: string; path: string }[];
-    frames: { type: string; roots?: { ref: string }[] }[];
+    frames: { type: string; of: string; roots?: { ref: string }[] }[];
+    as?: string;
   };
+}
+/** How often this computer was paired, so far. */
+async function pairings() {
+  const { seen: requests } = await seen();
+  return requests.filter(({ path }) => path === "/api/runner/register").length;
 }
 
 async function ask(frame: object, count = 1): Promise<object[]> {
@@ -170,6 +184,34 @@ async function ask(frame: object, count = 1): Promise<object[]> {
   });
   if (!answer.ok) throw new Error(`/__ask said ${answer.status}`);
   return (await answer.json()) as object[];
+}
+
+type Action = { action: string; payload: object; key: string };
+type Answer = { ok: boolean; error?: string; output?: unknown };
+
+/** What a coworker does here, as the server asks for it. */
+async function act(
+  action: string,
+  payload: object,
+  key: string = crypto.randomUUID(),
+): Promise<Answer> {
+  const [answer] = await ask({ type: "action", id: key, key, action, payload });
+  return answer as Answer;
+}
+
+/** Fills in the window's form for a folder, and gives what it says when it does not take it. */
+async function add(window: Page, path: string, write = false) {
+  await window.type("folder-name", "工作资料");
+  await window.type("folder-path", path);
+  await window.run(
+    `$("folder-error").textContent = ""; $("folder-write").checked = ${write}; $("folder-form").requestSubmit();`,
+  );
+  return until("an answer about the folder", async () => {
+    const error = await window.text("folder-error");
+    if (error) return { error };
+    const list = await window.text("folder-list");
+    return list.includes(path) ? { error: "" } : undefined;
+  });
 }
 
 /**
@@ -312,21 +354,8 @@ async function first() {
       `窗口里没有「${id === "apps" ? "本机应用" : "桌面操作"}」`,
     );
 
-  const add = async (path: string, write = false) => {
-    await window.type("folder-name", "工作资料");
-    await window.type("folder-path", path);
-    await window.run(
-      `$("folder-error").textContent = ""; $("folder-write").checked = ${write}; $("folder-form").requestSubmit();`,
-    );
-    return until("an answer about the folder", async () => {
-      const error = await window.text("folder-error");
-      if (error) return { error };
-      const list = await window.text("folder-list");
-      return list.includes(path) ? { error: "" } : undefined;
-    });
-  };
   for (const folder of option("refuse").split("|").filter(Boolean)) {
-    const { error } = await add(folder);
+    const { error } = await add(window, folder);
     check(
       error.includes("试用版") && !error.includes("没有给出回应"),
       `添加文件夹 ${folder}：拒绝`,
@@ -334,39 +363,36 @@ async function first() {
     );
   }
   const work = option("work");
-  check((await add(work, true)).error === "", "添加普通工作文件夹：可以");
+  check(
+    (await add(window, work, true)).error === "",
+    "添加普通工作文件夹：可以",
+  );
   await window.shot("3-online");
   await page.shot("4-workspace");
 
-  // What a coworker can do here, as the server asks for it.
   const root = await until("the folder is reported", async () => {
     const { frames } = await seen();
     return frames.findLast(({ type }) => type === "heartbeat")?.roots?.[0]?.ref;
   });
-  let id = 0;
   const driven = new Set<string>();
-  const act = async (action: string, payload: object) => {
+  const drive = (action: string, payload: object) => {
     driven.add(action);
-    const [answer] = await ask({
-      ...{ type: "action", id: `${++id}`, key: `drive-${id}` },
-      ...{ action, payload },
-    });
-    return answer as { ok: boolean; error?: string; output?: unknown };
+    return act(action, payload);
   };
-  const written = await act("files.write", {
+  const written = await drive("files.write", {
     ...{ root, writable: true, path: "试用.txt", contents: "写在试用版里" },
   });
-  const read = await act("files.read", { root, path: "试用.txt" });
+  const read = await drive("files.read", { root, path: "试用.txt" });
   check(
     written.ok && JSON.stringify(read).includes("写在试用版里"),
     "员工能写、能读添加的文件夹",
     [written, read],
   );
-  const edited = await act("files.edit", {
+  const edited = await drive("files.edit", {
     ...{ root, writable: true, path: "试用.txt" },
     ...{ old_string: "写在", new_string: "改在" },
   });
-  const bytes = await act("files.read_bytes", { root, path: "试用.txt" });
+  const bytes = await drive("files.read_bytes", { root, path: "试用.txt" });
   check(edited.ok && bytes.ok, "员工能改、能下载添加的文件夹里的文件", [
     edited,
     bytes,
@@ -376,7 +402,7 @@ async function first() {
     ["files.list", { root }],
     ["files.stat", { root, path: "试用.txt" }],
   ] as const) {
-    const found = await act(action, payload);
+    const found = await drive(action, payload);
     check(
       found.ok && /试用\.txt|"kind":"file"/.test(JSON.stringify(found.output)),
       `员工能查文件（${action}）`,
@@ -390,7 +416,7 @@ async function first() {
     ["navigate", { botId: "b", url: server }],
     ["apps.discover", {}],
   ] as const) {
-    const refused = await act(action, payload);
+    const refused = await drive(action, payload);
     check(
       !refused.ok && refused.error?.includes("试用版"),
       `员工要 ${action}：拒绝`,
@@ -410,7 +436,7 @@ async function first() {
         throw new Error(`${steps} does not lead from ${from} to a file.`);
       for (const path of [file, steps])
         for (const action of ["files.read", "files.read_bytes"]) {
-          const refused = await act(action, { ...where, path });
+          const refused = await drive(action, { ...where, path });
           // The runner answers the second one this way, for whatever is outside its own workspace.
           const absent = '{"status":"absent"}';
           check(
@@ -424,7 +450,7 @@ async function first() {
         }
     }
   }
-  const forgotten = await act("roots.forget", { ref: "no-such-folder" });
+  const forgotten = await drive("roots.forget", { ref: "no-such-folder" });
   check(
     JSON.stringify(forgotten.output) === '{"removed":false}',
     "员工要去掉一个没有的文件夹（roots.forget）：什么都没去掉",
@@ -489,14 +515,243 @@ async function again() {
   await window.click("connect-later");
   await fetch(`${server}/__as/u1`, { method: "POST" });
   await Bun.sleep(1000);
-  const pairings = (await seen()).seen.filter(
-    ({ path }) => path === "/api/runner/register",
+  const paired = await pairings();
+  check(
+    (await window.text("state")) === "在线" && paired === 1,
+    "点「暂不」：没有改绑，还在线，从头到尾只配对过一次",
+    paired,
+  );
+}
+
+// --- another account gets this computer ---
+
+/** In the first account's files, wherever they are; nothing given to the other one may hold it. */
+const FIRST = "只属于第一个账号";
+const OTHER = "只属于另一个账号";
+/** One file in the coworkers' own workspace, by the same name for both. */
+const NOTE = "备忘.txt";
+/** The other account's own folder, made here for it. */
+const theirs = () => join(dirname(option("work")), "trial-other");
+
+/** The folder an account's runner last told the server of, or undefined. */
+async function folderOf(account: string) {
+  const beat = await until(`the runner's news as ${account}`, async () =>
+    (await seen()).frames.findLast(
+      ({ type, of }) => type === "heartbeat" && of === account,
+    ),
+  );
+  return beat.roots?.[0]?.ref;
+}
+
+/** The window's list of folders, once it is as it should be or 10 s have not made it so. */
+async function folders(window: Page, right: (list: string) => boolean) {
+  const end = Date.now() + 10_000;
+  for (;;) {
+    const list = await window.text("folder-list");
+    if (right(list) || Date.now() > end) return { list, right: right(list) };
+    await Bun.sleep(200);
+  }
+}
+
+/** Signs `account` in and connects this computer to it, past the warning, which it gives. */
+async function connectAs(window: Page, account: string) {
+  const before = await pairings();
+  await fetch(`${server}/__as/${account}`, { method: "POST" });
+  await (await workspace()).click("connect");
+  const warning = await until("the warning", async () =>
+    (await window.visible("connect-again")) ? window.text("connect-again") : "",
+  );
+  await window.shot(`7-to-${account}`);
+  await window.click("connect-yes");
+  await until(
+    `online as ${account}`,
+    async () =>
+      (await seen()).as === account && (await window.text("state")) === "在线",
+  );
+  check((await pairings()) === before + 1, "改绑：重新配对了一次，已经在线");
+  return warning;
+}
+
+/** The files below `folder` that hold `text`. */
+function holding(folder: string, text: string): string[] {
+  return readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name === NOTE)
+    .map((entry) => join(entry.parentPath, entry.name))
+    .filter((file) => readFileSync(file, "utf8").includes(text));
+}
+
+/** The other account is on: it is given nothing of the first one's, by any way there is. */
+async function keptApart(window: Page, when: string, earlier: Action[] = []) {
+  const work = option("work");
+  const shown = await folders(window, (list) => !list.includes(work));
+  check(shown.right, `${when}：窗口里没有第一个账号添加的文件夹`, shown.list);
+  const root = await folderOf("u1");
+  if (!root) throw new Error("The first account's folder was never reported.");
+  const told = (await seen()).frames.filter(
+    ({ type, of, roots }) =>
+      type === "heartbeat" &&
+      of === "u2" &&
+      roots?.some(({ ref }) => ref === root),
+  );
+  check(told.length === 0, `${when}：没有向新账号报过第一个账号的文件夹`, told);
+  // By its reference, should somebody still know it.
+  const inFolder = { root, path: "试用.txt" };
+  const tried: [string, object][] = [
+    ["files.read", inFolder],
+    ["files.read_bytes", inFolder],
+    ["files.stat", inFolder],
+    ["files.list", { root }],
+    ["files.glob", { root, pattern: "*" }],
+    ["files.write", { root, writable: true, path: "闯入.txt", contents: "x" }],
+    [
+      "files.edit",
+      { ...inFolder, writable: true, old_string: "改在", new_string: "x" },
+    ],
+  ];
+  for (const [action, payload] of tried) {
+    const answer = await act(action, payload);
+    check(
+      !answer.ok,
+      `${when}：拿第一个账号的文件夹编号来用（${action}）：拒绝`,
+      answer,
+    );
+  }
+  const forgotten = await act("roots.forget", { ref: root });
+  check(
+    JSON.stringify(forgotten.output) === '{"removed":false}',
+    `${when}：去不掉第一个账号的文件夹`,
+    forgotten,
   );
   check(
-    (await window.text("state")) === "在线" && pairings.length === 1,
-    "点「暂不」：没有改绑，还在线，从头到尾只配对过一次",
-    pairings,
+    !existsSync(join(work, "闯入.txt")) &&
+      readFileSync(join(work, "试用.txt"), "utf8").includes("改在试用版里"),
+    `${when}：第一个账号的文件夹里，文件都在，没有被改过`,
   );
+  // The coworkers' own workspace, and work the first account had asked for, asked for again.
+  const own = await act("files.read", { path: NOTE });
+  const bytes = await act("files.read_bytes", { path: NOTE });
+  const listed = await act("files.list", {});
+  check(
+    ![own, bytes, listed].some((answer) => {
+      const text = JSON.stringify(answer);
+      return (
+        text.includes(FIRST) ||
+        text.includes(Buffer.from(FIRST).toString("base64"))
+      );
+    }),
+    `${when}：工作文件夹里没有第一个账号的文件`,
+    [own, bytes, listed],
+  );
+  for (const { action, payload, key } of earlier) {
+    const answer = await act(action, payload, key);
+    check(
+      !JSON.stringify(answer).includes(FIRST) &&
+        !JSON.stringify(answer).includes("改在试用版里"),
+      `${when}：重发第一个账号做过的任务（${action}），拿不到当时的结果`,
+      answer,
+    );
+  }
+}
+
+/** From the first account to another one, which then adds a folder of its own. */
+async function change() {
+  const window = await deviceWindow();
+  const root = await folderOf("u1");
+  const written = await act("files.write", { path: NOTE, contents: FIRST });
+  const earlier: Action[] = [];
+  const answers: Answer[] = [];
+  for (const payload of [{ path: NOTE }, { root, path: "试用.txt" }]) {
+    const asked = { action: "files.read", payload, key: crypto.randomUUID() };
+    earlier.push(asked);
+    answers.push(await act(asked.action, payload, asked.key));
+  }
+  const read = JSON.stringify(answers);
+  check(
+    written.ok && read.includes(FIRST) && read.includes("改在试用版里"),
+    "换账号之前：第一个账号的员工读得到工作文件和添加的文件夹",
+    [written, answers],
+  );
+
+  const warning = await connectAs(window, "u2");
+  await keptApart(window, "换了账号", earlier);
+  check(
+    warning.includes("另一个账号") && !warning.includes("会一起给"),
+    "改绑前的提醒没有说会把以前的文件夹带给新账号",
+    warning,
+  );
+  await window.shot("8-another-account");
+
+  mkdirSync(theirs(), { recursive: true });
+  check(
+    (await add(window, theirs(), true)).error === "",
+    "新账号自己选一个文件夹：可以",
+  );
+  const own = await until("the other account's folder is reported", () =>
+    folderOf("u2"),
+  );
+  const mine = await act("files.write", {
+    ...{ root: own, writable: true, path: NOTE, contents: OTHER },
+  });
+  const work = await act("files.write", { path: NOTE, contents: OTHER });
+  check(mine.ok && work.ok, "新账号的员工能写自己的文件夹和自己的工作文件", [
+    mine,
+    work,
+  ]);
+  const kept = join(option("trial"), "data", "runner");
+  check(
+    holding(kept, FIRST).length === 1 && holding(kept, OTHER).length === 1,
+    "两个账号的工作文件用同一个名字也各是各的，谁的都没有被删掉或盖掉",
+    [holding(kept, FIRST), holding(kept, OTHER)],
+  );
+}
+
+/** Opened again with the other account still on, and then back to the first one. */
+async function back() {
+  const window = await deviceWindow();
+  await until(
+    "online again",
+    async () =>
+      (await seen()).as === "u2" && (await window.text("state")) === "在线",
+  );
+  check((await pairings()) === 2, "重开以后：新账号自动连上，不用再配对");
+  await keptApart(window, "重开以后");
+  check(
+    (await window.text("folder-list")).includes(theirs()),
+    "重开以后：新账号自己选的文件夹还在",
+  );
+  const own = await folderOf("u2");
+
+  await connectAs(window, "u1");
+  const shown = await folders(
+    window,
+    (list) => list.includes(option("work")) && !list.includes(theirs()),
+  );
+  check(
+    shown.right,
+    "换回第一个账号：原来的文件夹不用重新添加，也看不到另一个账号的",
+    shown.list,
+  );
+  const root = await folderOf("u1");
+  const read = JSON.stringify([
+    await act("files.read", { path: NOTE }),
+    await act("files.read", { root, path: "试用.txt" }),
+  ]);
+  check(
+    read.includes(FIRST) && read.includes("改在试用版里"),
+    "换回第一个账号：员工又读得到原来的工作文件和文件夹",
+    read,
+  );
+  const refused = await act("files.read", { root: own, path: NOTE });
+  check(
+    !refused.ok && !read.includes(OTHER),
+    "换回第一个账号：读不到另一个账号的文件",
+    [refused, read],
+  );
+  check(
+    readFileSync(join(theirs(), NOTE), "utf8").includes(OTHER),
+    "换回第一个账号：另一个账号的文件夹里，文件还在",
+  );
+  rmSync(theirs(), { recursive: true });
 }
 
 async function quit() {
@@ -511,6 +766,8 @@ async function quit() {
 const scenarios: Record<string, () => Promise<void>> = {
   first,
   again,
+  change,
+  back,
   call,
   quit,
 };
