@@ -688,9 +688,10 @@ test("正接着做的时候断开，这一次又因为别的出了错：不重�
   expect(await w.row()).toBe("done");
 });
 
-/** 一开口就请本人到电脑前来的员工。 */
+/** 一开口就请本人到电脑前来的员工。`opens`：改成打开一个网页。 */
 class AsksForHelp extends AbstractAgent {
   ran = 0;
+  opens?: string;
   override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
     this.ran += 1;
     const toolCallId = `help-${runId}`;
@@ -699,12 +700,16 @@ class AsksForHelp extends AbstractAgent {
       {
         type: EventType.TOOL_CALL_START,
         toolCallId,
-        toolCallName: "computer_request_help",
+        toolCallName: this.opens
+          ? "computer_navigate"
+          : "computer_request_help",
       },
       {
         type: EventType.TOOL_CALL_ARGS,
         toolCallId,
-        delta: JSON.stringify({ reason: "请登录" }),
+        delta: JSON.stringify(
+          this.opens ? { url: this.opens } : { reason: "请登录" },
+        ),
       },
       { type: EventType.TOOL_CALL_END, toolCallId },
       { type: EventType.RUN_FINISHED, threadId, runId },
@@ -713,12 +718,22 @@ class AsksForHelp extends AbstractAgent {
 }
 
 /**
- * 正在工具里等本人到电脑前来的一轮。`looked`：每看一次电脑叫一下，`parked` 是这时等人的那一行写下了没有。答这一轮、
- * 它写下的等人的行，以及交还电脑以后再巡查一遍。
+ * 正在工具里等本人到电脑前来的一轮。`looked`：每看一次电脑叫一下，`parked` 是这时等人的那一行写下了没有。`opens`：
+ * 打开的网页要本人来过一道验证，`looked` 在打开的时候叫。答这一轮和它写下的等人的行。
  */
 async function askingForHelp(
   w: Awaited<ReturnType<typeof world>>,
-  { maxMs, looked }: { maxMs: number; looked?: (parked: boolean) => unknown },
+  {
+    maxMs,
+    looked,
+    turnTimeoutMs,
+    opens,
+  }: {
+    maxMs: number;
+    looked?: (parked: boolean) => unknown;
+    turnTimeoutMs?: number;
+    opens?: string;
+  },
 ) {
   const handoff = { id: `help-${w.id}`, status: "waiting", reason: "请登录" };
   const waiting = Promise.withResolvers<void>();
@@ -733,9 +748,13 @@ async function askingForHelp(
     },
   };
   const agent = new AsksForHelp({ agentId: w.bot });
+  if (opens) agent.opens = opens;
   const threadId = `thread-help-${w.id}`;
   const turn = createTurnRunner({
     ...w.ports,
+    ...(turnTimeoutMs
+      ? { workLimits: { turnTimeoutMs, maxToolSegments: 30 } }
+      : {}),
     buildAgentFor: async () => agent,
     toolsForTurn: async () =>
       createHeadlessComputerTools({
@@ -747,6 +766,17 @@ async function askingForHelp(
             return { request: handoff };
           },
           cancelControl: async () => ({ request: handoff }),
+          navigate: async () => {
+            waiting.resolve();
+            await looked?.(false);
+            return {
+              challenge: {
+                kind: "captcha",
+                requestId: handoff.id,
+                reason: "请过一下验证",
+              },
+            };
+          },
         } as never,
         seat: personSeat(w.id, w.bot),
         actor: { id: w.id, userId: w.id, initiator: { kind: "person" } },
@@ -799,6 +829,50 @@ test("工具里正等着本人到电脑前来时他自己点了停止：也马�
   });
   expect(Date.now() - began).toBeLessThan(10_000);
   expect(await asking.left()).toEqual([]);
+}, 30_000);
+
+test("工具里还等着本人，这一轮自己先到了时限：照样等他，他交还以后接着做", async () => {
+  const w = await world();
+  const asking = await askingForHelp(w, { maxMs: 1_500, turnTimeoutMs: 200 });
+  expect(await asking.ended).toBeInstanceOf(Error);
+  // 这一轮已经算超时了，等人的那一行等工具等够了才写。
+  while ((await asking.left()).length === 0) await Bun.sleep(50);
+  expect(await asking.left()).toEqual([{ status: "waiting" }]);
+}, 30_000);
+
+test("刚要停下来等本人的那一刻，他自己点了停止：记没做完，交还以后也不接着做", async () => {
+  const w = await world();
+  const threadId = `thread-help-${w.id}`;
+  const stop = () => runAsTenant(w.id, () => runner.stop({ threadId }));
+  const wrote = await askingForHelp(w, {
+    maxMs: 0,
+    looked: (parked) => (parked ? stop() : undefined),
+  });
+  expect(await wrote.ended).toEqual({
+    replyText: RUN_ENDED_EARLY,
+    stopped: true,
+  });
+  expect(await wrote.left()).toEqual([{ status: "done" }]);
+  // 打开的网页要他来过验证，还在打开时就停了。
+  const opened = await askingForHelp(w, {
+    maxMs: 0,
+    opens: "https://shop.example.test",
+    looked: stop,
+  });
+  expect(await opened.ended).toEqual({
+    replyText: RUN_ENDED_EARLY,
+    stopped: true,
+  });
+}, 30_000);
+
+test("打开的网页要本人来过验证，还在打开时断开：说断开了，不说在等本人", async () => {
+  const w = await world();
+  const asking = await askingForHelp(w, {
+    maxMs: 0,
+    opens: "https://shop.example.test",
+    looked: () => w.cut(true),
+  });
+  expect(await asking.ended).toBeInstanceOf(AccountCutError);
 }, 30_000);
 
 test("等人的那一行刚写下、这一轮还在收尾时断开：说断开了，不说在等本人", async () => {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
@@ -198,7 +199,7 @@ export function createPersonResponseTick(deps: {
                 await actorFor(payload.ownerUserId),
                 source.channelId,
                 {
-                  text: outcome.replyText,
+                  text: replyShown(outcome),
                   agentId: questionConversationBot(payload.question),
                   at: new Date(),
                 },
@@ -214,7 +215,7 @@ export function createPersonResponseTick(deps: {
                 },
                 {
                   id: answerId,
-                  text: outcome.replyText,
+                  text: replyShown(outcome),
                   kind: "reply",
                 },
               );

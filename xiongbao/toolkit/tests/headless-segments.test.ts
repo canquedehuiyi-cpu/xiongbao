@@ -242,19 +242,20 @@ test("a stop that lands while a tool runs is kept: that tool's answer stands, no
     },
     execute: async (
       _args: unknown,
-      { signal, stopped }: HeadlessToolContext,
+      { signal, stopped: calledOff }: HeadlessToolContext,
     ) => {
       run.push(name);
       then?.();
-      heard.push([signal.aborted, stopped?.aborted]);
+      heard.push([signal.aborted, calledOff?.aborted]);
       return `${name} done`;
     },
   });
+  const stopped = stopSignal(agent);
   agent.use(
     new HeadlessToolsMiddleware(
       [tool("first", () => agent.abortRun()), tool("second")],
       undefined,
-      { stopped: stopSignal(agent) },
+      { stopped, calledOff: stopped },
     ),
   );
   agent.threadId = "thread";

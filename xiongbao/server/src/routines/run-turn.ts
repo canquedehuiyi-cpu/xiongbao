@@ -50,7 +50,6 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
-import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -178,14 +177,25 @@ export function createTurnRunner(
         }))
       )
         return { replyText: RUN_ENDED_EARLY, stopped: true };
-      // Parked for its person just as the cut ended that wait (`computer/account-cut.ts`): recorded as
-      // waiting, it would wait for good, since nothing answers a wait that is over.
+      /*
+       * Stopped just as it parked at the computer for its person. Cut, that wait is over already
+       * (`computer/account-cut.ts`): recorded as waiting, it would wait for good. So would a page that asks
+       * for them and is on no record to carry on from, once they stopped the turn themselves.
+       */
       if (
         error instanceof HeadlessToolSuspension &&
-        (error.waiting.waitId || error.waiting.signInRequestId) &&
-        (await endedAtCut(input.ownerUserId, runId))
+        (error.waiting.kind === "computer_handoff" ||
+          error.waiting.waitId ||
+          error.waiting.signInRequestId) &&
+        !(await saidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        })) &&
+        !error.waiting.waitId &&
+        !error.waiting.signInRequestId
       )
-        throw new AccountCutError();
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
       throw error;
     }
   };

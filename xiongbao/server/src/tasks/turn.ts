@@ -3,7 +3,13 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { ChannelStore } from "../channels/routes";
-import { ASK_LINE, FAILED_LINE, plainFailure, replyTail } from "./state";
+import {
+  ASK_LINE,
+  FAILED_LINE,
+  plainFailure,
+  replyTail,
+  STOPPED_LINE,
+} from "./state";
 
 /** A task's conversation, as its turn runs in it. */
 export type TaskScope = {
@@ -103,12 +109,15 @@ export function createTaskTurn(deps: {
        * first 200 characters, which for a long reply would be its opening, not where it leaves
        * things.
        */
-      if (result.replyText)
-        await record(
+      if (result.replyText) {
+        const saved = record(
           replyTail(result.replyText) ?? result.replyText,
           scope.agentId,
-          `${input.runId}:reply`,
+          `${input.runId}${result.stopped ? STOPPED_LINE : ":reply"}`,
         );
+        // A line that cannot be saved does not have a stopped turn run again.
+        await (result.stopped ? saved.catch(() => {}) : saved);
+      }
       return result.stopped ? { stopped: true } : {};
     } catch (error) {
       if (!(error instanceof HeadlessToolSuspension)) {

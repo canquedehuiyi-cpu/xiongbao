@@ -1,4 +1,4 @@
-import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { replyShown } from "@xiongbao/shared/run-stop";
 import type { DrawnComponent } from "@xiongbao/toolkit/run-turn";
 import {
   resolveUpdateRoute,
@@ -946,7 +946,7 @@ export function createDeliveryRouter(deps: {
         kind: extras.approvals.length || result.waiting ? "waiting" : "replied",
         binding,
         inboxId: row.id,
-        replyText: replySent(result),
+        replyText: replyShown(result),
         ...(result.components?.length ? { components: result.components } : {}),
         extras,
       };
@@ -1097,7 +1097,7 @@ export function createDeliveryRouter(deps: {
         if (result.replyText)
           await notify(row, {
             id: row.id,
-            text: replySent(result),
+            text: replyShown(result),
             kind: "reply",
           });
         await deps.store.setInbox(row.id, "sent");
@@ -1455,11 +1455,6 @@ export function createDeliveryRouter(deps: {
     },
   };
 }
-/** What the chat app is sent. Half a reply says that it is one: nothing else there shows the stop. */
-const replySent = (result: { replyText: string; stopped?: true }): string =>
-  result.stopped && result.replyText !== RUN_ENDED_EARLY
-    ? `${result.replyText}\n\n${RUN_ENDED_EARLY}`
-    : result.replyText;
 /** A ping's push row: its title on the first line, its body after it. */
 function headedText(text: string): [title: string, body: string] {
   const end = text.indexOf("\n");

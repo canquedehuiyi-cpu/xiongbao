@@ -1005,6 +1005,20 @@ export function createTurnRunner(options: {
     agent.setMessages(messages);
     if (continuation) agent.setState(continuation.snapshot.state);
     const stoppedAgent = stopSignal(agent);
+    /** Whether the deadline stopped this turn. See `settle`. */
+    let stopped = false;
+    /*
+     * Stopped by somebody, or because this turn may not go on: what a tool waiting for a person hears. Not
+     * the turn's own deadline: that wait outlives it, and the turn is carried on from there when they answer.
+     */
+    const calledOff = new AbortController();
+    stoppedAgent.addEventListener(
+      "abort",
+      () => {
+        if (!stopped) calledOff.abort();
+      },
+      { once: true },
+    );
     const computerTools =
       (await toolsForTurn?.({
         ownerUserId,
@@ -1038,6 +1052,7 @@ export function createTurnRunner(options: {
         new HeadlessToolsMiddleware(headlessTools, initiator, {
           maxSegments: maxToolSegments,
           stopped: stoppedAgent,
+          calledOff: calledOff.signal,
         }),
       );
     }
@@ -1113,8 +1128,6 @@ export function createTurnRunner(options: {
     let waiting: HeadlessToolSuspension | undefined;
     /** The first model the stream named — what a remote Bot, which chooses its own, is recorded as. */
     let observedModel: string | undefined;
-    /** Whether the deadline stopped this turn. See `settle`. */
-    let stopped = false;
     /** Set when the run's promise rejected, so it can be reported after the lock is released. */
     let failed: { error: unknown } | undefined;
     /**

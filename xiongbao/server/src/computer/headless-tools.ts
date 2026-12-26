@@ -334,13 +334,15 @@ function headlessComputerTools(options: {
       threadId: continuation.threadId,
       continuation,
     });
-    // Stopped while this was written down: whoever stopped the turn may already have looked for what
-    // it left waiting, so it leaves nothing that would carry it on later.
-    if (input.signal.aborted) {
+    // Stopped while this was written down, or during the last look: whoever stopped the turn may
+    // already have looked for what it left waiting, so it leaves nothing that would carry it on later.
+    const over = async () => {
       await waits.store.finish(wait.id);
       return { ok: false, stopped: true, reason: "Stopped waiting." };
-    }
+    };
+    if (input.signal.aborted) return over();
     const again = await input.read().catch((): Reading => ({ open: true }));
+    if (input.signal.aborted) return over();
     if (!again.open && (await waits.store.claim(wait.id))) {
       await waits.store.finish(wait.id);
       return again.result;

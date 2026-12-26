@@ -51,8 +51,8 @@ export type HeadlessToolContext = {
   /** Nobody reads this call's result any more: the run was torn down. */
   signal: AbortSignal;
   /**
-   * The turn was stopped. Its result is still taken, so a call that acts finishes what it began; one
-   * that only waits for a person listens to this and stops waiting.
+   * The turn was stopped, by anything but its own time limit. Its result is still taken, so a call that
+   * acts finishes what it began; one that only waits for a person listens to this and stops waiting.
    */
   stopped?: AbortSignal;
 };
@@ -114,6 +114,7 @@ const MAX_TOOL_SEGMENTS = TURN_LIMITS.toolSegments;
 export class HeadlessToolsMiddleware extends Middleware {
   private readonly maxSegments: number;
   private readonly stopped: AbortSignal | undefined;
+  private readonly calledOff: AbortSignal | undefined;
 
   constructor(
     private readonly tools: HeadlessTool[],
@@ -122,16 +123,22 @@ export class HeadlessToolsMiddleware extends Middleware {
      * `maxSegments`: how many rounds of these tools one turn may take; 30 when not said (期五).
      *
      * `stopped`: the turn's stop ({@link stopSignal}). A tool already running is left to finish and its
-     * result is kept, since it may have acted (it is told, so one that only waits can stop waiting);
-     * nothing is started after it, neither tool nor model. The
+     * result is kept, since it may have acted; nothing is started after it, neither tool nor model. The
      * stream ends with {@link RUN_ENDED_EARLY}, which the person reads; whoever stopped the turn does not
      * take it for a failure.
+     *
+     * `calledOff`: the same without the turn's own time limit ({@link HeadlessToolContext.stopped}).
      */
-    options: { maxSegments?: number; stopped?: AbortSignal } = {},
+    options: {
+      maxSegments?: number;
+      stopped?: AbortSignal;
+      calledOff?: AbortSignal;
+    } = {},
   ) {
     super();
     this.maxSegments = options.maxSegments ?? MAX_TOOL_SEGMENTS;
     this.stopped = options.stopped;
+    this.calledOff = options.calledOff;
     const names = tools.map((tool) => tool.definition.name);
     if (new Set(names).size !== names.length)
       throw new Error("Headless tool names must be unique.");
@@ -275,7 +282,7 @@ export class HeadlessToolsMiddleware extends Middleware {
                 tool.execute(args, {
                   toolCallId: call.id,
                   signal: controller.signal,
-                  ...(this.stopped ? { stopped: this.stopped } : {}),
+                  ...(this.calledOff ? { stopped: this.calledOff } : {}),
                 }),
               );
             } finally {

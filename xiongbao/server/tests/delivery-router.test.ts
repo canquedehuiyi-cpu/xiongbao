@@ -244,7 +244,7 @@ test("queue invokes selected Bot and original conversation, emits durable async 
 });
 test("half a reply of a turn its person stopped says so in the chat app, queued or not", async () => {
   for (const [replyText, sent] of [
-    ["我先看看", `我先看看\n\n${RUN_ENDED_EARLY}`],
+    ["我先看看", `${RUN_ENDED_EARLY}\n\n我先看看`],
     [RUN_ENDED_EARLY, RUN_ENDED_EARLY],
   ] as const) {
     const turn = { replyText, stopped: true } as const;

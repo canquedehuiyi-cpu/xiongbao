@@ -1332,13 +1332,15 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         }
       };
       const deliverableRef = failed ? undefined : produced();
+      // Read now: whether it was only stopped is forgotten once this run is over.
+      const end = closed(failed);
       void card
         .then(async () => {
           // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
           await this.board!.finished({
             tenantId: tenant,
             runRef: cardRef,
-            ...closed(failed),
+            ...end,
             deliverableRef,
             // A card the person's denial ended stays failed (`carryOnRunnerCard`).
             ...(settledStays ? { keepFailed: true } : {}),

@@ -1,4 +1,4 @@
-import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, sql } from "drizzle-orm";
 import { arrangedBy } from "../approvals/arranged-by";
@@ -147,7 +147,7 @@ export function createWaitResumer(deps: {
         ownerUserId: answer.ownerUserId,
         channelId,
         botId: answer.botId,
-        text: outcome.replyText,
+        text: replyShown({ ...outcome, replyText: outcome.replyText }),
         messageId,
       });
     // The conversation's last line says what it waits on now.

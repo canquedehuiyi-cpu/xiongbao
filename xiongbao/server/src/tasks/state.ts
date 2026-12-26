@@ -246,6 +246,8 @@ export function waitingLine(
 
 /** The suffix of the line a task's turn records when it fails on its last run. */
 export const FAILED_LINE = ":failed";
+/** The same for what a turn its person stopped had said: its own last line, not something said after it. */
+export const STOPPED_LINE = ":stopped";
 /** The suffix of the person's ask, recorded as their line when a task's turn starts. */
 export const ASK_LINE = ":input";
 
@@ -610,7 +612,7 @@ export async function readTaskStates(
     const saidSince =
       said?.lastMessageAt != null &&
       said.lastMessageAt > failedAt &&
-      !(said.sourceId?.endsWith(FAILED_LINE) ?? false);
+      ![FAILED_LINE, STOPPED_LINE].some((end) => said.sourceId?.endsWith(end));
     if (saidSince) continue;
     entry.failure = plainFailure(cutOff ? null : turn.lastError);
     entry.failedAt = failedAt;

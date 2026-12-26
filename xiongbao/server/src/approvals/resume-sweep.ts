@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import {
   HeadlessToolSuspension,
   type HeadlessWaiting,
@@ -565,20 +565,21 @@ export function createApprovalResumeTick(deps: {
               };
               if (outcome.replyText) {
                 const replyText = outcome.replyText;
+                const shown = replyShown(outcome);
                 await tell("reply", async () => {
                   await deps.transcriptHolds?.({
                     ownerUserId: input.ownerUserId,
                     threadId: snapshot.threadId,
                     replyText,
                   });
-                  await line(replyText, messageId)();
+                  await line(shown, messageId)();
                 });
                 // A decision made in Slack, SMS or the phone gets its result back there too.
                 await tell("notify", async () => {
                   if (source)
                     await deps.notify(scope(source.channelId), {
                       id: messageId,
-                      text: replyText,
+                      text: shown,
                       kind: "reply",
                     });
                 });

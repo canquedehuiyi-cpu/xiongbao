@@ -688,8 +688,8 @@ test.each(AGENTS)(
     const hop = await halfWayHop(who, true, agent);
     await byHand(hop);
     expect((await cardOf(hop)).status).toBe("failed");
-    // 已经说的照样带回去，这一跳不会过一会儿又自己重来。
-    expect(await hop.ended).toBe("做完了：我先看看");
+    // 已经说的照样带回去，写明没说完；这一跳不会过一会儿又自己重来。
+    expect(await hop.ended).toBe(`做完了：${RUN_ENDED_EARLY}\n\n我先看看`);
   },
 );
 
@@ -862,14 +862,19 @@ test("在跟的卡，问了本人以后被停下：停在等本人回答，不�
 });
 
 test.each([
-  ["没有在跟的卡", false],
-  ["在跟的卡", true],
-])(
+  ["没有在跟的卡", false, HalfSaid],
+  ["在跟的卡", true, HalfSaid],
+  ["自己开的卡，员工带着工具", false, HalfSaidWithTools],
+  ["在跟的卡，员工带着工具", true, HalfSaidWithTools],
+] as const)(
   "等本人许可时被停下，%s：还等着许可，许可以后照常接着做",
-  async (_, isFollowed) => {
+  async (_, isFollowed, Agent) => {
     const who = await person("mail");
     const taskId = isFollowed ? await followed(who) : undefined;
-    const turn = await halfWay(who, taskId ? { taskId } : {});
+    const turn = await halfWay(who, {
+      agent: new Agent({ agentId: who.agentId }),
+      ...(taskId ? { taskId } : {}),
+    });
     const runRef = taskId ? `first-${who.id}` : turn.runId;
     const approvalId = randomUUID();
     await runAsTenant(who.id, async () => {

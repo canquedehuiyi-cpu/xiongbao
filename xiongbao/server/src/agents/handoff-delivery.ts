@@ -18,6 +18,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { answeredBy, answerMessageId } from "@xiongbao/shared/handoff-markers";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { keepLease } from "@xiongbao/toolkit/lease";
 import type { ThreadLock, TurnAdmission } from "@xiongbao/toolkit/ports";
 import { THREAD_LOCK_TTL_SECONDS } from "@xiongbao/toolkit/runtime/thread-lock";
@@ -613,6 +614,8 @@ export function createHandoffDelivery(options: {
               ownerUserId: work.actorId,
               agentId: work.toBotId,
             }));
+          // What it had said is carried back, marked as half of an answer.
+          if (stopped && said.length > 0) said.unshift(RUN_ENDED_EARLY);
           answered = true;
           /*
            * The model the hop ran on, on the row its card reads (story H4) — the gate never saw it.

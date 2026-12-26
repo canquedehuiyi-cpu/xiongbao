@@ -384,10 +384,13 @@ test("被挡回的交付不算交付；续跑已经开始，空轮也不再从�
 });
 
 test("续跑到一半被本人停下：协作流程的这一步、例行任务的那一次、自动任务的那一次都算没做成，后面的不拿说了一半的话接着做", async () => {
-  const loop = resumeLoop(async (turn) => {
-    turn.onStarted?.();
-    return { replyText: "我先看看", stopped: true };
-  });
+  const loop = resumeLoop(
+    async (turn) => {
+      turn.onStarted?.();
+      return { replyText: "我先看看", stopped: true };
+    },
+    { conversation: true },
+  );
   await loop.tick();
   expect(loop.crew).toEqual([
     {
@@ -401,6 +404,10 @@ test("续跑到一半被本人停下：协作流程的这一步、例行任务�
     expect.objectContaining({ status: "failed", error: RUN_ENDED_EARLY }),
   ]);
   expect(loop.firings).toEqual([[FIRING_ID, RUN_ENDED_EARLY]]);
+  // 会话列表的那一行和聊天软件里，都写明没说完。
+  const shown = `${RUN_ENDED_EARLY}\n\n我先看看`;
+  expect(loop.lines.map(({ text }) => text)).toEqual([shown]);
+  expect(loop.notified.map(({ text }) => text)).toEqual([shown]);
 });
 
 test("批准以后接着做，又停下来等本人到电脑前：例行任务那一次改成等这个，他的回答才找得到它", async () => {
