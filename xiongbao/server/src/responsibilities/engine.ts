@@ -12,6 +12,11 @@ import {
 import { runAsTenant } from "../tenant/context";
 import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
+import {
+  type SignInOfWork,
+  WORK_CUT_REASON,
+  withWorkSignIn,
+} from "../xiongbao-account/sign-in";
 import type { ResponsibilityRunContext, ResponsibilityStore } from "./types";
 
 export const RESPONSIBILITY_RUN_KIND = "responsibility.run";
@@ -137,6 +142,8 @@ export function createResponsibilityEngine(options: {
    * an event that arrives for a banned account must not be spent on that account's models.
    */
   accessRevokedOf?: (userId: string) => Promise<boolean>;
+  /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
+  signInOf?: SignInOfWork;
   onReply?: (
     context: ResponsibilityRunContext,
     replyText: string,
@@ -155,6 +162,7 @@ export function createResponsibilityEngine(options: {
     quota,
     deviceIdOf,
     accessRevokedOf,
+    signInOf,
   } = options;
   const busyRetry = options.busyRetry ?? BUSY_RETRY;
   const failedRetry = options.failedRetry ?? FAILED_RETRY;
@@ -225,6 +233,16 @@ export function createResponsibilityEngine(options: {
           await store.settleRun(runId, {
             status: "skipped",
             error: "access to this workspace has been revoked",
+          });
+          await finish(item.key);
+          report.skipped.push(runId);
+          continue;
+        }
+        const signIn = await signInOf?.(context.ownerUserId, context);
+        if (signIn?.cut) {
+          await store.settleRun(runId, {
+            status: "skipped",
+            error: WORK_CUT_REASON,
           });
           await finish(item.key);
           report.skipped.push(runId);
@@ -394,14 +412,18 @@ export function createResponsibilityEngine(options: {
            * they would be filed where no subscriber can read them, which is an event that woke a
            * coworker with nothing anywhere to show for it.
            */
-          const result = await runAsTenant(context.tenantId, () =>
+          const turn = () =>
             runTurn({
               ...context,
               signal: controller.signal,
               // The card opened for this firing above is the run's record; when that write failed the
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
-            }),
+            });
+          const result = await runAsTenant(context.tenantId, () =>
+            signIn
+              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
+              : turn(),
           );
           if (lostLease) throw lostLease;
           await store.settleRun(runId, {

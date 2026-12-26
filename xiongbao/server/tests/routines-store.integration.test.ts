@@ -1726,6 +1726,8 @@ describe("the runner's read of one firing", () => {
         // Read at dispatch so a routine paused after it was queued still does not run.
         enabled: true,
         instruction: "Post the standup summary.",
+        // 凭哪种登录安排的，到点时要看（xiongbao-account/sign-in.ts）。
+        signedInWith: "unknown",
         // Still open: a run with an outcome is never run again.
         status: null,
       };

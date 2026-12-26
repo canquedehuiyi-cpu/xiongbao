@@ -59,6 +59,30 @@ describe("channel event hub", () => {
     expect(stranger).toEqual([]);
   });
 
+  test("a session that ended closes every connection of that person and nobody else's", () => {
+    const hub = createChannelEventHub();
+    const seen: string[] = [];
+    const open = (userId: string, name: string) => {
+      const detach = hub.register(
+        userId,
+        () => seen.push(`${name}:sent`),
+        () => {
+          seen.push(`${name}:closed`);
+          detach();
+        },
+      );
+    };
+    open("user-1", "tab-a");
+    open("user-1", "tab-b");
+    open("user-2", "stranger");
+
+    hub.deliver(event({ sessionEnded: true }));
+
+    expect(seen).toEqual(["tab-a:closed", "tab-b:closed"]);
+    expect(hub.connectionCount("user-1")).toBe(0);
+    expect(hub.connectionCount("user-2")).toBe(1);
+  });
+
   test("reaches every connection a person has open", () => {
     const hub = createChannelEventHub();
     const received: string[] = [];

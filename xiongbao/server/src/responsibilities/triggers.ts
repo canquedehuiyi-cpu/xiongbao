@@ -10,6 +10,7 @@
  * Paused and completed responsibilities never run: ingress refuses to queue for them, and
  * `beginRun` re-checks at dispatch and marks any run that slipped through as skipped.
  */
+
 import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -25,6 +26,7 @@ import {
   responsibilities,
   responsibilityTriggers,
 } from "../db/schema/responsibilities";
+import { arrangedNow, noteGoalEdit } from "../xiongbao-account/sign-in";
 import {
   ResponsibilityNotFoundError,
   ResponsibilityRefusedError,
@@ -642,6 +644,7 @@ export function createTriggerStore(
       await ownedGoal(ownerUserId, responsibilityId);
       await checkSlack(ownerUserId, config);
       const id = randomUUID();
+      const via = await arrangedNow(ownerUserId);
       const secret = GENERATED_SECRET.has(config.kind)
         ? generateWebhookSecret()
         : SECRET_KINDS.has(config.kind) && input.secret
@@ -673,6 +676,7 @@ export function createTriggerStore(
           })
           .returning(columns);
         if (!row) throw new Error("Trigger creation returned no row.");
+        await noteGoalEdit(transaction, responsibilityId, via);
         return {
           trigger: record(row),
           secret: GENERATED_SECRET.has(config.kind) ? secret : null,
@@ -687,6 +691,11 @@ export function createTriggerStore(
           "A trigger cannot change kind. Add a new trigger.",
         );
       await checkSlack(ownerUserId, config);
+      await noteGoalEdit(
+        database,
+        existing.responsibilityId,
+        await arrangedNow(ownerUserId),
+      );
       const [row] = await database
         .update(responsibilityTriggers)
         .set({ config, updatedAt: new Date() })
@@ -696,7 +705,13 @@ export function createTriggerStore(
       return record(row);
     },
     async setEnabled(ownerUserId: string, id: string, enabled: boolean) {
-      await ownedTrigger(ownerUserId, id);
+      const existing = await ownedTrigger(ownerUserId, id);
+      if (enabled && !existing.enabled)
+        await noteGoalEdit(
+          database,
+          existing.responsibilityId,
+          await arrangedNow(ownerUserId),
+        );
       const [row] = await database
         .update(responsibilityTriggers)
         .set({ enabled, updatedAt: new Date() })
@@ -744,7 +759,9 @@ export function createTriggerStore(
       const secret = generated
         ? generateWebhookSecret()
         : checkSecret(pasted ?? "");
+      const via = await arrangedNow(ownerUserId);
       return database.transaction(async (transaction) => {
+        await noteGoalEdit(transaction, existing.responsibilityId, via);
         const value = {
           kind: "connector" as const,
           provider: `${existing.kind}-trigger`,

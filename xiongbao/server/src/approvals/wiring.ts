@@ -21,7 +21,12 @@ import {
   type PersonQuestion,
 } from "./questions";
 import { createApprovalService } from "./service";
-import { ApprovalRefusedError, type ApprovalStore, wantsTo } from "./types";
+import {
+  type ApprovalDecision,
+  ApprovalRefusedError,
+  type ApprovalStore,
+  wantsTo,
+} from "./types";
 
 type ThreadHistory = Awaited<
   ReturnType<Pick<IntelligenceLike, "getThreadMessages">["getThreadMessages"]>
@@ -109,6 +114,12 @@ export function createServerApprovalService(deps: {
     approvalId: string,
     deciderId: string,
   ) => Promise<string | null | undefined>;
+  /** Asked before a decision is saved; see `createApprovalService`. */
+  beforeDecision?: (
+    ownerUserId: string,
+    approvalId: string,
+    decision: ApprovalDecision,
+  ) => Promise<void>;
   notify: (
     scope: DeliveryScope,
     input: { id: string; kind: "approval"; requestId: string; text: string },
@@ -224,6 +235,7 @@ export function createServerApprovalService(deps: {
       ...(deps.externalAgentHirer
         ? { externalAgentHirer: deps.externalAgentHirer }
         : {}),
+      ...(deps.beforeDecision ? { beforeDecision: deps.beforeDecision } : {}),
     },
   );
 }

@@ -1,5 +1,4 @@
 import { MAX_IMAGE_BYTES } from "@xiongbao/shared/attachments";
-import { securityHeaders } from "./security-headers";
 import type { WhatIfVocabulary } from "@xiongbao/shared/what-if";
 import type { Context, Hono as HonoApp, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
@@ -202,6 +201,7 @@ import type { IntentRouter } from "./routing/classify";
 import type { ModelCompleter } from "./routing/model";
 import { createRoutingRoutes } from "./routing/routes";
 import { createCoworkerRoutingService } from "./routing/service";
+import { securityHeaders } from "./security-headers";
 import type { SelfHostBanner } from "./self-host-banner";
 import { createSetupRoutes, type SetupSources } from "./setup/checklist";
 import type { StaffingExecutor } from "./staffing/executor";
@@ -233,6 +233,7 @@ import {
 } from "./web-bot-auth";
 import { createWhatIfRoutes } from "./what-if";
 import type { GovernanceReaders } from "./what-if-check";
+import { withRequestSignIn } from "./xiongbao-account/sign-in";
 
 /**
  * How much of a multipart body is boundary, headers and other fields rather than file.
@@ -676,6 +677,10 @@ export function createApp(
   // First, in every auth mode: a page from another website changes nothing here and opens no socket.
   // See request-trust.ts for what passes and why.
   app.use("/api/*", createOriginGuard(config));
+  // 这次请求里安排的活记得住是凭哪种登录（xiongbao-account/sign-in.ts）。用到时才查。
+  app.use("/api/*", (context, next) =>
+    withRequestSignIn(context.req.raw.headers, next),
+  );
   mountProviderOAuthProxy(app, modelProviderProxy);
   mountAgentModelProxy(app, coworker?.agentModel);
 
@@ -778,6 +783,10 @@ export function createApp(
        * that is the same condition `index.ts` builds Better Auth under — see `emailPasswordAvailable`.
        */
       emailPassword: emailPasswordAvailable(config),
+      /** 能不能用熊宝账号登录；`only` 是别的方式只留给管理员应急。 */
+      xiongbaoAccount: config.xiongbaoAccount
+        ? { only: config.xiongbaoAccount.only }
+        : null,
       /*
        * Whether a person's chat has its computer tools run by the server (期九): the page then only
        * draws them, and a turn goes on with the page closed. A deployment switch with nothing secret

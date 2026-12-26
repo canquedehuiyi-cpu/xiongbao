@@ -93,6 +93,12 @@ export type ChannelActivityEvent = {
    */
   groupTranscript?: true;
   /**
+   * This person was just signed out everywhere: every live connection of theirs is closed rather than
+   * told. A socket is checked only when it opens, so without this one stays up after its session is
+   * gone. Alone on its event ({@link announceSessionEnded}); the page finds out why by asking who it is.
+   */
+  sessionEnded?: true;
+  /**
    * Everything this channel is waiting on right now: a Bot it asked, a routine firing into it.
    * Absent on an ordinary activity event.
    *
@@ -205,6 +211,23 @@ export function announceRunNotice(
   );
 }
 
+/** Close every live connection this person has open, on every instance. Call it once their sessions are gone. */
+export function announceSessionEnded(
+  database: Pick<Database, "execute">,
+  userId: string,
+): Promise<void> {
+  return runAsTenant(userId, () =>
+    notifyChannelActivity(database, {
+      channelId: "",
+      memberIds: [userId],
+      lastMessage: null,
+      lastMessageAt: null,
+      lastMessageAgentId: null,
+      sessionEnded: true,
+    }),
+  );
+}
+
 /**
  * Announce one event as it is, in the caller's frame (`pg_notify` reads no table; the recipients are
  * its `memberIds`). Never rejects: a lost announcement only leaves a screen stale until its next read.
@@ -249,10 +272,11 @@ const RESYNC_PAYLOAD = JSON.stringify({
 } satisfies ChannelResyncEvent);
 
 type Send = (payload: string) => void;
+type Connection = { send: Send; close?: () => void };
 
 export type ChannelEventHub = {
-  /** Attach a connection for a person. Returns the detach. */
-  register(userId: string, send: Send): () => void;
+  /** Attach a connection for a person, with how to close it when they are signed out. Returns the detach. */
+  register(userId: string, send: Send, close?: () => void): () => void;
   /** Fan one event out to this instance's own connections. */
   deliver(event: ChannelActivityEvent): void;
   /** Tell every connection to refetch. Everybody, because the lost events named their own members. */
@@ -261,18 +285,19 @@ export type ChannelEventHub = {
 };
 
 export function createChannelEventHub(): ChannelEventHub {
-  const connections = new Map<string, Set<Send>>();
+  const connections = new Map<string, Set<Connection>>();
 
   return {
-    register(userId, send) {
-      const existing = connections.get(userId) ?? new Set<Send>();
-      existing.add(send);
+    register(userId, send, close) {
+      const connection: Connection = { send, close };
+      const existing = connections.get(userId) ?? new Set<Connection>();
+      existing.add(connection);
       connections.set(userId, existing);
 
       return () => {
         const remaining = connections.get(userId);
         if (!remaining) return;
-        remaining.delete(send);
+        remaining.delete(connection);
         // Dropped entirely rather than left empty, so a long-lived process does not accumulate a
         // set per person who ever connected.
         if (remaining.size === 0) connections.delete(userId);
@@ -281,9 +306,11 @@ export function createChannelEventHub(): ChannelEventHub {
 
     deliver(event) {
       for (const userId of event.memberIds) {
-        for (const send of connections.get(userId) ?? []) {
+        // Copied: closing one detaches it from the set being walked.
+        for (const { send, close } of [...(connections.get(userId) ?? [])]) {
           try {
-            send(JSON.stringify(event));
+            if (event.sessionEnded) close?.();
+            else send(JSON.stringify(event));
           } catch {
             // A connection that cannot be written to is one that is closing. Its own close handler
             // detaches it; failing here would deny the event to everybody after it in the set.
@@ -294,7 +321,7 @@ export function createChannelEventHub(): ChannelEventHub {
 
     resyncAll() {
       for (const sends of connections.values()) {
-        for (const send of sends) {
+        for (const { send } of sends) {
           try {
             send(RESYNC_PAYLOAD);
           } catch {

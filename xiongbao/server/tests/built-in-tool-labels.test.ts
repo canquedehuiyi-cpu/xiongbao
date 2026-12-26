@@ -34,6 +34,8 @@ const DECIDED_AT_RUN_TIME: Record<string, string> = {
     "A responsibility run's tools handed to the headless runner. Each is registered, and checked, where it is made.",
   "server/src/responsibilities/wiring.ts: tool.name":
     "A responsibility run's tools handed to the headless runner. Each is registered, and checked, where it is made.",
+  "server/src/phone-tasks/runner.ts: tool.name":
+    "A phone task's web search and page reading, handed to the headless runner. Each is registered, and checked, where it is made.",
   "server/src/agents/plan-model.ts: tool.name":
     "The tools of the run it plans for, handed through unchanged.",
   "server/src/proactive/restriction.ts: name":

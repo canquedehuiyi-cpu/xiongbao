@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PLATFORM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
+import { withoutSignIn } from "./sign-in-frame";
 
 /**
  * Which tenant the current operation belongs to.
@@ -134,7 +135,10 @@ export async function runAsClaimedTenant<T>(
       return { ran: false, reason: error.message };
     throw error;
   }
-  return { ran: true, value: await runAsTenant(tenant, () => work(tenant)) };
+  return {
+    ran: true,
+    value: await runAsTenant(tenant, () => withoutSignIn(() => work(tenant))),
+  };
 }
 
 export function runAsTenant<T>(tenantId: string, fn: () => T): T {

@@ -499,6 +499,8 @@ policies apply. See [OpenAI WebRTC](https://developers.openai.com/api/docs/guide
 | `SIGNIN_ALLOWED_EMAIL_DOMAINS` | Comma-separated email domains admitted at sign-in. Empty means no opinion. Exact, no wildcards. |
 | `XIONGBAO_ORGANIZATION_AUTH_URL` | A XiongBao Work deployment that verifies employee identity and roles. Decides sign-in ahead of `XIONGBAO_SINGLE_USER`. |
 
+用熊宝账号登录和手机远程派任务的变量见[熊宝账号与手机任务](phone-tasks.md)。
+
 **Some variables belong to the desktop app, not to you.** A desktop installation runs the
 [personal edition](personal-edition.md#xiongbao-work-desktop), so it writes `XIONGBAO_EDITION=personal`,
 `TENANT_PACKAGE_DIR=../examples/personal` and `COMPUTER_PERSON_ID=personal`, and writes
