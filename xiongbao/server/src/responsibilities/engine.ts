@@ -167,6 +167,11 @@ export function createResponsibilityEngine(options: {
     context: ResponsibilityRunContext,
     replyText: string,
   ) => Promise<void>;
+  /**
+   * What a run says that went on from what it had stopped for, and is void: whether the action it had
+   * stopped for was done (`approvals/voided-after.ts`).
+   */
+  voidedReasonOf?: (context: ResponsibilityRunContext) => Promise<string>;
   busyRetry?: BusyRetry;
   failedRetry?: BusyRetry;
   /** Whether a failed turn is tried again later. Defaults to {@link passedBeforeAnyTool}. */
@@ -260,8 +265,11 @@ export function createResponsibilityEngine(options: {
          * month's count.
          */
         const endVoid = async (carded: boolean, started: boolean) => {
+          const voidedReason =
+            (goesOn && (await options.voidedReasonOf?.(context))) ||
+            VOIDED_REASON;
           await store
-            .settleRun(runId, { status: "skipped", error: VOIDED_REASON })
+            .settleRun(runId, { status: "skipped", error: voidedReason })
             .catch((error) => {
               if (!(error instanceof ResponsibilityRefusedError)) throw error;
             });
@@ -275,6 +283,7 @@ export function createResponsibilityEngine(options: {
                   started || goesOn || item.payload.failedRetries !== undefined
                     ? "begun"
                     : "not begun",
+                ...(goesOn ? { voidedReason } : {}),
               })
               .catch((error) =>
                 console.error(
@@ -289,7 +298,7 @@ export function createResponsibilityEngine(options: {
             kind: RESPONSIBILITY_RUN_KIND,
             key: item.key,
             owner: input.owner,
-            reason: VOIDED_REASON,
+            reason: voidedReason,
           });
           report.skipped.push(runId);
         };

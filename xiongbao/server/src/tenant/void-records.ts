@@ -3,6 +3,8 @@
  * waiting (`./void-waiting.ts`), or a worker that had taken it up while its person was out.
  */
 import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
+import type { ApprovalRecord } from "../approvals/types";
+import { firingOfInitiator } from "../automations/firing-initiator";
 import type { Database } from "../db/client";
 import {
   automationFirings,
@@ -16,7 +18,12 @@ import {
   usageCounters,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
+import {
+  GROUP_WAITING_ENDED,
+  VOIDED_ACTION_REASONS,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -73,27 +80,46 @@ export async function sayTurnsVoid(
  * What had stopped for the person's decision about an action, and was not gone on with: its run and its
  * card say what became of the action (`VOIDED_ACTION_REASONS`), so that they do not ask for it again. The
  * card of a followed one stays open and says why it is held, as every other (`voidCards`).
+ *
+ * Whoever closed them before this was known said less, only that they are void or that it is to be looked
+ * at first: this says it instead.
  */
 export async function voidAfterAction(
   tx: Pick<Database, "update">,
   userId: string,
-  approval: { id: string; runId: string; firingId: string | null },
+  approval: Pick<ApprovalRecord, "id" | "action">,
   reason: string,
 ): Promise<void> {
+  const { continuation } = approval.action;
+  const cardRef = continuation?.cardRef;
+  const firingId = firingOfInitiator(continuation?.initiator);
+  const saidLess = [VOIDED_REASON, VOIDED_ACTION_REASONS.unsure];
   const ended = {
     status: "skipped" as const,
     error: reason,
     waiting: null,
     finishedAt: now,
   };
+  // An unattended turn's run and its card go by one id.
   const goals = await tx
     .update(responsibilityRuns)
     .set({ ...ended, continuation: null })
     .where(
       and(
         eq(responsibilityRuns.tenantId, userId),
-        eq(responsibilityRuns.status, "waiting"),
-        sql`${responsibilityRuns.waiting}->>'approvalId' = ${approval.id}`,
+        or(
+          and(
+            eq(responsibilityRuns.status, "waiting"),
+            sql`${responsibilityRuns.waiting}->>'approvalId' = ${approval.id}`,
+          ),
+          cardRef
+            ? and(
+                eq(responsibilityRuns.id, cardRef),
+                eq(responsibilityRuns.status, "skipped"),
+                inArray(responsibilityRuns.error, saidLess),
+              )
+            : undefined,
+        ),
       ),
     )
     .returning({ id: responsibilityRuns.id });
@@ -103,12 +129,23 @@ export async function voidAfterAction(
     .where(
       and(
         eq(routineRuns.tenantId, userId),
-        eq(routineRuns.status, "waiting"),
-        sql`${routineRuns.waiting}->>'approvalId' = ${approval.id}`,
+        or(
+          and(
+            eq(routineRuns.status, "waiting"),
+            sql`${routineRuns.waiting}->>'approvalId' = ${approval.id}`,
+          ),
+          cardRef
+            ? and(
+                eq(routineRuns.id, cardRef),
+                eq(routineRuns.status, "skipped"),
+                inArray(routineRuns.error, saidLess),
+              )
+            : undefined,
+        ),
       ),
     )
     .returning({ id: routineRuns.id });
-  if (approval.firingId)
+  if (firingId)
     await tx
       .update(automationFirings)
       .set({
@@ -120,10 +157,47 @@ export async function voidAfterAction(
       .where(
         and(
           eq(automationFirings.tenantId, userId),
-          eq(automationFirings.status, "waiting"),
-          sql`${automationFirings.id}::text = ${approval.firingId}`,
+          sql`${automationFirings.id}::text = ${firingId}`,
+          or(
+            eq(automationFirings.status, "waiting"),
+            and(
+              eq(automationFirings.status, "skipped"),
+              inArray(automationFirings.error, saidLess),
+            ),
+          ),
         ),
       );
+  await closeCardsVoid(
+    tx,
+    userId,
+    [
+      ...(continuation ? [continuation.runId] : []),
+      ...(cardRef ? [cardRef] : []),
+      ...(firingId ? [firingId] : []),
+    ],
+    reason,
+  );
+  await closeCardsVoid(
+    tx,
+    userId,
+    [...goals, ...firings].map(({ id }) => id),
+    reason,
+    { waited: true },
+  );
+}
+
+/**
+ * The open cards of this work, and those that said less of why it is void: void, and `reason` why.
+ * `waited`: its run was waiting, or was to go on from that, and its card may read as one to look at.
+ */
+export async function closeCardsVoid(
+  tx: Pick<Database, "update">,
+  userId: string,
+  refs: readonly string[],
+  reason: string,
+  { waited = false } = {},
+): Promise<void> {
+  if (refs.length === 0) return;
   await tx
     .update(tasks)
     .set({
@@ -136,14 +210,60 @@ export async function voidAfterAction(
       and(
         eq(tasks.tenantId, userId),
         eq(tasks.tracked, false),
-        inArray(tasks.status, ["running", "needs_action"]),
-        inArray(tasks.runRef, [
-          approval.runId,
-          ...(approval.firingId ? [approval.firingId] : []),
-          ...[...goals, ...firings].map(({ id }) => id),
-        ]),
+        inArray(tasks.runRef, [...refs]),
+        or(
+          inArray(tasks.status, [
+            "running",
+            "needs_action",
+            ...(waited ? (["awaiting_review"] as const) : []),
+          ]),
+          and(
+            eq(tasks.status, "failed"),
+            inArray(tasks.lastError, [
+              VOIDED_REASON,
+              VOIDED_ACTION_REASONS.unsure,
+            ]),
+          ),
+        ),
       ),
     );
+}
+
+/**
+ * A round in a group whose approved action may have been done: over, without asking anybody to say it
+ * again. What was held back for its owner to allow is not shown to anybody.
+ */
+export async function endGroupWaiting(
+  database: Pick<Database, "select" | "update" | "delete">,
+  userId: string,
+  approvalId: string,
+): Promise<void> {
+  const rows = await database
+    .select({ id: groupMessages.id })
+    .from(groupMessages)
+    .innerJoin(
+      groupMessagePrivate,
+      and(
+        eq(groupMessagePrivate.messageId, groupMessages.id),
+        eq(groupMessagePrivate.ownerUserId, groupMessages.ownerUserId),
+      ),
+    )
+    .where(
+      and(
+        eq(groupMessages.ownerUserId, userId),
+        eq(groupMessages.status, "waiting"),
+        sql`${groupMessagePrivate.details}->>'approvalId' = ${approvalId}`,
+      ),
+    );
+  if (rows.length === 0) return;
+  const ids = rows.map(({ id }) => id);
+  await database
+    .update(groupMessages)
+    .set({ status: "failed", text: GROUP_WAITING_ENDED })
+    .where(inArray(groupMessages.id, ids));
+  await database
+    .delete(groupMessagePrivate)
+    .where(inArray(groupMessagePrivate.messageId, ids));
 }
 
 /** The card of a queued turn, where the run that queued it left none of its own. */

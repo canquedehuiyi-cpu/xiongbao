@@ -1,5 +1,5 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { and, count, eq, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, count, eq, inArray, lt, notInArray, or, sql } from "drizzle-orm";
 import { NOT_SHOWN } from "../../../shared/component-markers";
 import { attachmentIdsIn } from "../channels/attachment-parts";
 import { HEADLESS_COMPONENTS } from "../components/headless";
@@ -9,7 +9,7 @@ import { taskArchives } from "../db/schema/task-archives";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
 import { giveBackQuota } from "../tenant/void-records";
-import { VOIDED_REASON } from "../tenant/voided";
+import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../tenant/voided";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
 
@@ -127,6 +127,8 @@ export type TaskProjector = {
      * so (`VOIDED_REASON`). One nobody had begun is given back to the month's count.
      */
     voided?: "begun" | "not begun";
+    /** What the void card says, when that is more than that it is void (`VOIDED_ACTION_REASONS`). */
+    voidedReason?: string;
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
      * left open parks the card too (`withQuestionParking`).
@@ -644,7 +646,15 @@ export function createTaskProjector(
             status: input.failed
               ? "failed"
               : sql`case when ${waiting} is not null then 'needs_action'::task_status else 'awaiting_review'::task_status end`,
-            ...(input.voided ? { lastError: VOIDED_REASON } : {}),
+            ...(input.voided
+              ? {
+                  // Whoever knows what became of the action it had stopped for may have been here first.
+                  lastError:
+                    input.voidedReason ??
+                    sql`case when ${inArray(tasks.lastError, Object.values(VOIDED_ACTION_REASONS))}
+                      then ${tasks.lastError} else ${VOIDED_REASON} end`,
+                }
+              : {}),
             deliverableRef: input.deliverableRef ?? null,
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),

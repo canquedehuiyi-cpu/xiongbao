@@ -9,7 +9,6 @@ import { APPROVAL_ACCESS_REVOKED } from "../src/approvals/lines";
 import { reopenStoppedApproval, takeBackUndone } from "../src/approvals/reopen";
 import {
   createApprovalResumeTick,
-  GROUP_WAITING_ENDED,
   WAITING_ACCESS_REVOKED,
 } from "../src/approvals/resume-sweep";
 import {
@@ -70,7 +69,7 @@ import {
   type SignedInWith,
   withSignInFrame,
 } from "../src/tenant/sign-in-frame";
-import { VOIDED_REASON } from "../src/tenant/voided";
+import { GROUP_WAITING_ENDED, VOIDED_REASON } from "../src/tenant/voided";
 import { workingFrom } from "../src/tenant/working-since";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../src/work/queue";
 import {

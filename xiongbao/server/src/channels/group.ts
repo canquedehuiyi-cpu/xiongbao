@@ -98,7 +98,11 @@ import {
 } from "../tenant/context";
 import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
 import { voidGroupTurn } from "../tenant/void-records";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "../tenant/voided";
+import {
+  GROUP_WAITING_ENDED,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "../tenant/voided";
 import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
@@ -961,7 +965,7 @@ export function createGroupStore(
        */
       const { shared, held } = splitDetails(details);
       const waiting = status === "waiting";
-      const voided = sql`(${groupMessages.status} = 'failed' and ${groupMessages.text} = ${VOIDED_IN_GROUP})`;
+      const voided = sql`(${groupMessages.status} = 'failed' and ${inArray(groupMessages.text, [VOIDED_IN_GROUP, GROUP_WAITING_ENDED])})`;
       return database.transaction(async (tx) => {
         const [row] = await tx
           .update(groupMessages)
@@ -3080,7 +3084,8 @@ export function createGroupConversations(deps: {
         if (off || (await workVoided(row.ownerUserId))) {
           await deps.store.finish(
             row.id,
-            VOIDED_IN_GROUP,
+            // Going on from an action that was allowed, and may be done: nobody is asked to say it again.
+            row.details.approvalId ? GROUP_WAITING_ENDED : VOIDED_IN_GROUP,
             "failed",
             allMarks(),
           );

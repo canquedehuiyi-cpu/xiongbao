@@ -40,9 +40,9 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
-import { actionBecame } from "../approvals/action-became";
 import { ATTEMPTS } from "../approvals/lines";
-import { firingOfInitiator } from "../automations/firing-initiator";
+import type { ApprovalRecord } from "../approvals/types";
+import { voidedReasonAfter, voidedReasonOf } from "../approvals/voided-after";
 import { skipMissedTriggers } from "../automations/store";
 import type { Database } from "../db/client";
 import {
@@ -90,17 +90,15 @@ import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import {
   cardOfTurn,
+  closeCardsVoid,
+  endGroupWaiting,
   giveBackQuota,
   sayTurnsVoid,
   uncount,
   voidAfterAction,
   voidGroupTurn,
 } from "./void-records";
-import {
-  VOIDED_ACTION_REASONS,
-  VOIDED_IN_GROUP,
-  VOIDED_REASON,
-} from "./voided";
+import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -194,6 +192,7 @@ export async function voidWaitingWork(
     .for("update");
   // Before the queue rows and the turns they are looked up by.
   await voidAfterActions(tx, userId);
+  await voidGoalsAfterActions(tx, userId);
   await voidDecisions(tx, userId);
   const unstarted = await voidTurns(tx, userId);
   await skipMissedOccurrences(tx, userId);
@@ -261,7 +260,6 @@ async function voidAfterActions(
   const begun = await tx
     .select({
       id: approvalRequests.id,
-      runId: approvalRequests.runId,
       action: approvalRequests.action,
       status: approvalRequests.status,
       decision: approvalRequests.decision,
@@ -289,19 +287,14 @@ async function voidAfterActions(
         ),
       ),
     );
-  for (const request of begun) {
-    const became = actionBecame(request as Parameters<typeof actionBecame>[0]);
-    if (became !== "not_done")
-      await voidAfterAction(
-        tx,
-        userId,
-        {
-          id: request.id,
-          runId: request.runId,
-          firingId: firingOfInitiator(request.action.continuation?.initiator),
-        },
-        VOIDED_ACTION_REASONS[became],
-      );
+  for (const request of begun as Pick<
+    ApprovalRecord,
+    "id" | "action" | "status" | "decision" | "result"
+  >[]) {
+    const reason = voidedReasonOf(request);
+    if (reason === VOIDED_REASON) continue;
+    await voidAfterAction(tx, userId, request, reason);
+    await endGroupWaiting(tx, userId, request.id);
   }
   if (begun.length > 0)
     await tx
@@ -317,6 +310,48 @@ async function voidAfterActions(
           isNull(workItems.finishedAt),
         ),
       );
+}
+
+/**
+ * Runs of goals that were going on from an action they had stopped for: the request is over by then, and
+ * what became of the action is only said here. What was done is not to be asked for again.
+ */
+async function voidGoalsAfterActions(
+  tx: Transaction,
+  userId: string,
+): Promise<void> {
+  const goingOn = await tx
+    .select({
+      id: responsibilityRuns.id,
+      continuation: responsibilityRuns.continuation,
+    })
+    .from(responsibilityRuns)
+    .where(
+      and(
+        eq(responsibilityRuns.tenantId, userId),
+        inArray(responsibilityRuns.status, ["queued", "running"]),
+        isNotNull(responsibilityRuns.continuation),
+      ),
+    );
+  for (const { id, continuation } of goingOn) {
+    const reason = await voidedReasonAfter(
+      tx,
+      userId,
+      continuation?.waiting.approvalId,
+    );
+    if (reason === VOIDED_REASON) continue;
+    await tx
+      .update(responsibilityRuns)
+      .set({
+        status: "skipped",
+        error: reason,
+        waiting: null,
+        continuation: null,
+        finishedAt: now,
+      })
+      .where(eq(responsibilityRuns.id, id));
+    await closeCardsVoid(tx, userId, [id], reason, { waited: true });
+  }
 }
 
 /**
@@ -751,12 +786,18 @@ async function voidPipelines(tx: Transaction, userId: string): Promise<void> {
     const before: PipelineStepStateRow[] = Array.isArray(run.steps)
       ? run.steps
       : [];
+    // The step it stopped at may have had its action done: trying again from there would do it twice.
+    const reason = await voidedReasonAfter(
+      tx,
+      userId,
+      before[run.cursor]?.approvalId,
+    );
     const steps = before.map((step, at): PipelineStepStateRow => {
       if (at !== run.cursor || stepIsSettled(step.state)) return step;
       const { approvalId, question, ...left } = step as PipelineStepStateRow & {
         question?: string;
       };
-      return { ...left, state: "failed", error: VOIDED_REASON };
+      return { ...left, state: "failed", error: reason };
     });
     const [closed] = await tx
       .update(groupTaskRuns)
@@ -769,6 +810,8 @@ async function voidPipelines(tx: Transaction, userId: string): Promise<void> {
       })
       .where(eq(groupTaskRuns.id, run.id))
       .returning({ revision: groupTaskRuns.revision });
+    if (reason !== VOIDED_REASON)
+      await closeCardsVoid(tx, userId, [run.id], reason);
     if (run.flowId && closed)
       await flowRunEventWriter(tx, {
         tenantId: userId,
