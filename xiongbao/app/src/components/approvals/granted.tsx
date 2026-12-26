@@ -16,7 +16,7 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { connectorName, ruleTitle } from "@xiongbao/shared/tool-name";
+import { connectorName } from "@xiongbao/shared/tool-name";
 import { Fragment, type ReactNode, useState } from "react";
 import { PageRows } from "@/components/layout/page-shell";
 import { SettingsSection } from "@/components/settings/settings-section";
@@ -46,7 +46,7 @@ import {
   type RegisteredDevice,
 } from "@/lib/devices/queries";
 import { useSettingsAudience } from "@/lib/settings/audience";
-import { type StillAllowed, stillAllowed } from "@/lib/settings/still-allowed";
+import { stillAllowed } from "@/lib/settings/still-allowed";
 import {
   revokeAppConsentsMutationOptions,
   revokeTeamBotConsentMutationOptions,
@@ -54,8 +54,8 @@ import {
   teamBotConsentsQueryOptions,
 } from "@/lib/team-bots";
 import { queryClient } from "@/query-client";
-import { allowedWords } from "./conversation-allowances";
-import { useRuleWords } from "./rules";
+import { useAllowedWords } from "./conversation-allowances";
+import { useRuleNames, useRuleWords, useStillWords } from "./rules";
 
 /**
  * 刚撤销了什么。那一行撤销后就不在了，所以结果写在清单上面；「还有没有别的授权」按刷新后的清单现算，不记下
@@ -83,40 +83,6 @@ function useRevoke<Data, Input>(
       if (!settled[1]) onTaken(taken);
     },
   });
-}
-
-/** 说清还剩哪几条授权在管同样的事；没有就是 null。「撤销之前」和「撤销之后」用的是同一句。 */
-function useStillWords(): (left: StillAllowed) => string | null {
-  const botName = useBotNames();
-  const label = (rule: ApprovalRuleRow) => {
-    const name = botName(rule.botId);
-    const who =
-      rule.botId === "*"
-        ? "所有员工"
-        : rule.botId.includes("*")
-          ? "部分员工"
-          : name
-            ? `员工 ${name}`
-            : "一位员工";
-    return `「${ruleTitle(rule).title}」（${who}）`;
-  };
-  return (left) => {
-    const rules = [
-      ...left.rules.map(label),
-      ...left.teamRules.map((rule) => `管理员的团队规则${label(rule)}`),
-    ];
-    const said = [
-      rules.length === 0
-        ? null
-        : left.whole
-          ? `${rules.join("、")}也允许同样的事，仍然有效`
-          : `${rules.join("、")}允许的那部分仍然有效`,
-      left.conversations > 0
-        ? `你在 ${left.conversations} 段对话里单独允许过，在那里仍然有效`
-        : null,
-    ].filter(Boolean);
-    return said.length ? `${said.join("；")}。` : null;
-  };
 }
 
 /** 一位共享员工怎么称呼。名字还没读到时不拿编号顶上。 */
@@ -171,7 +137,7 @@ function TakenLine({
   inbox: ApprovalInboxData | undefined;
   consents: TeamBotConsents | undefined;
 }) {
-  const stillWords = useStillWords();
+  const stillWords = useStillWords(inbox);
   const sharedStillWords = useSharedStillWords();
   const sharedName = useSharedName();
   const text = (() => {
@@ -281,8 +247,9 @@ function RuleGrant({
   paused: boolean;
   onTaken: OnTaken;
 }) {
-  const { title, match } = useRuleWords(rule);
-  const stillWords = useStillWords();
+  const { beside } = useRuleWords(rule);
+  const title = useRuleNames([rule])(rule);
+  const stillWords = useStillWords(inbox);
   const revoke = useRevoke(
     revokeApprovalRuleMutationOptions(queryClient),
     { kind: "rule", rule, title },
@@ -291,7 +258,7 @@ function RuleGrant({
   return (
     <GrantRow
       description={[
-        match || (rule.botId === "*" ? "所有员工" : null),
+        beside || (rule.botId === "*" ? "所有员工" : null),
         paused ? "管理员关闭了个人规则，暂不生效" : "一直有效，直到你撤销",
       ]
         .filter(Boolean)
@@ -320,8 +287,8 @@ function ConversationGrantRow({
   channelId?: string;
   onTaken: OnTaken;
 }) {
-  const title = allowedWords(grant);
-  const stillWords = useStillWords();
+  const title = useAllowedWords([grant])(grant);
+  const stillWords = useStillWords(inbox);
   const revoke = useRevoke(
     revokeConversationGrantMutationOptions(queryClient),
     { kind: "conversation", grant, title },

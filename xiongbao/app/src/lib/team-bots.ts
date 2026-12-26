@@ -114,8 +114,7 @@ export function assignTeamBotMutationOptions(queryClient: QueryClient) {
 export type TeamBotConsentDecision =
   | "allow_once"
   | "allow_always"
-  | "allow_all_team_bots"
-  | "skip";
+  | "allow_all_team_bots";
 
 export function teamBotConsentMutationOptions() {
   return mutationOptions({

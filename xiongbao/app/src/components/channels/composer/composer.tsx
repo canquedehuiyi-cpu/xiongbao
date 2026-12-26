@@ -60,7 +60,6 @@ import {
   canSendDraft,
   clearStashedDraft,
   enforceSingleAgent,
-  peekReturnPoint,
   readStashedDraft,
   stashDraft,
   takeReturnPoint,
@@ -688,7 +687,8 @@ export function Composer({
 
   /*
    * 回到了这段对话：存下的草稿已经读进来了，清掉；带回来的附件的服务器行记进 `uploadedRows`，取下时照样还给
-   * 服务器，发出时照样交给消息。返回点也取走，连接页不再提醒回来。
+   * 服务器，发出时照样交给消息。返回点也取走，设置页不再提醒回来；打开的是另一段对话时也一样，人已经不是从
+   * 原来那段过去的了（那段的草稿另存着，不受影响）。
    */
   useEffect(() => {
     if (!channelId) return;
@@ -699,7 +699,7 @@ export function Composer({
         if (rowId !== undefined) uploadedRows.current.add(rowId);
       }
     }
-    if (peekReturnPoint()?.channelId === channelId) takeReturnPoint();
+    takeReturnPoint();
   }, [channelId, restored]);
 
   /**
