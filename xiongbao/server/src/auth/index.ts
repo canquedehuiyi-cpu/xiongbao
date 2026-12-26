@@ -43,6 +43,7 @@ import {
   isAccountProvisioner,
   isAccountSignIn,
 } from "../xiongbao-account/identity";
+import { noteEmergencySignIn } from "../xiongbao-account/only";
 import {
   ACCOUNT_METHOD,
   accountSignInPlugin,
@@ -71,7 +72,7 @@ export const LINK_REFUSAL_MESSAGE =
  * the phone. Such a build is installed on somebody's phone and cannot be changed from here, so its
  * sign-in return stays accepted for good rather than until a release (shared/legacy-names.ts).
  */
-/** How long one uninvited 熊宝 account stays quiet in the audit after a row about it. */
+/** How long one uninvited account stays quiet in the audit after a row about it, where a program may keep asking. */
 const REFUSAL_AGAIN_MS = 3_600_000;
 const NATIVE_APP_ORIGINS = ["xiongbao://", LEGACY_NATIVE_APP_SCHEME];
 
@@ -447,6 +448,7 @@ export function createAuth(
     allowedEmailDomains: authConfig.allowedEmailDomains,
     directoryProviders: [...addressVouchingProviders, "okta"],
     vouchingProviders: addressVouchingProviders,
+    directoryConnected: Boolean(scimPluginOptions),
     invitations,
   });
   /**
@@ -459,12 +461,18 @@ export function createAuth(
   >();
 
   /**
-   * When a 熊宝 account nobody invited was last recorded as refused. The phone service asks again on every
-   * call it makes for that account, and one row an hour says as much as a hundred would.
+   * When an account nobody invited was last recorded as refused, for the two that a program brings: a
+   * 熊宝 account through the phone service, and a Microsoft one through a company app's token. Both ask
+   * again on every call, and one row an hour says as much as a hundred would.
    */
   const refusedAccounts = new Map<string, number>();
-  const refusedLately = ({ method, email }: SignUpArrival): boolean => {
-    if (method !== ACCOUNT_METHOD || !email) return false;
+  const refusedLately = ({
+    method,
+    providerId,
+    email,
+  }: SignUpArrival): boolean => {
+    if (method !== ACCOUNT_METHOD && providerId !== "microsoft") return false;
+    if (!email) return false;
     const last = refusedAccounts.get(email) ?? 0;
     if (Date.now() - last < REFUSAL_AGAIN_MS) return true;
     if (refusedAccounts.size >= 10_000) refusedAccounts.clear();
@@ -539,7 +547,15 @@ export function createAuth(
         },
       },
       validateUserInfo: async ({ user, source }, context) => {
-        if (source.action === "create-user") {
+        const verdict = await decideSignInMethod({
+          method: source.method,
+          email: typeof user.email === "string" ? user.email : undefined,
+          accountOnly,
+          ssoRequired,
+          initialAdminEmails: authConfig.initialAdminEmails,
+        });
+        // A way in that is closed to everybody is said first: an invitation would not open it.
+        if (source.action === "create-user" && verdict !== "refuse") {
           arrivingOn.delete(context);
           const arrival: SignUpArrival =
             source.method === "email-password"
@@ -565,13 +581,6 @@ export function createAuth(
               arrival,
             });
         }
-        const verdict = await decideSignInMethod({
-          method: source.method,
-          email: typeof user.email === "string" ? user.email : undefined,
-          accountOnly,
-          ssoRequired,
-          initialAdminEmails: authConfig.initialAdminEmails,
-        });
         if (verdict === "allow") return;
         const provider = source.oauth?.providerId ?? source.method;
         if (verdict === "break_glass") {
@@ -947,14 +956,15 @@ export function createAuth(
             return { data: session };
           },
           after: async (session, context) => {
+            const by = isAccountSignIn()
+              ? "xiongbao"
+              : await desktopSignIn(database, context);
+            // While only 熊宝 accounts sign in, whoever still comes in another way does so as an
+            // emergency. The desktop app's exchange is as the browser it came from was.
+            if (accountOnly && by !== "xiongbao")
+              await noteEmergencySignIn(database, session.createdAt);
             await stampSignIn(database, session.userId, session.createdAt);
-            await markSession(
-              database,
-              session,
-              isAccountSignIn()
-                ? "xiongbao"
-                : await desktopSignIn(database, context),
-            );
+            await markSession(database, session, by);
 
             /*
              * The configured floor, re-applied on every sign-in. Editing the list has to mean

@@ -91,7 +91,7 @@ export function createInvitationRoutes(options: {
       return context.json(
         {
           error:
-            "这里要求单点登录，邀请链接用不了。请在公司的身份系统里添加对方。",
+            "这里要求单点登录，邀请链接用不了。请在公司的身份系统里添加对方，接了公司目录的也要加进目录。",
         },
         409,
       );

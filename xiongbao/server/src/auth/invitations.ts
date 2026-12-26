@@ -19,6 +19,8 @@ import {
   userRoles,
   users,
 } from "../db/schema";
+import { accessNotRevoked } from "../tenant/access";
+import { asPlatform } from "../tenant/context";
 import { accountIdOf } from "../xiongbao-account/identity";
 
 /**
@@ -118,24 +120,22 @@ export function createInvitationStore(database: Database): InvitationStore {
    * Somebody removed, suspended or no longer an administrator lets nobody in any more, by an invitation
    * they sent earlier either: it could be for an address of their own. The database withdraws those as
    * they leave (`xiongbao_invitations_leave_with_inviter`, migration 0019), so that coming back does not
-   * bring them back. Asked here as well, for one written while its sender was leaving.
+   * bring them back. Asked here as well, for one written while its sender was leaving, and by the rule
+   * everything else stops by, so that nobody who is out by it still lets people in. Written out for each
+   * question: what that rule goes by is settled after this store is made.
    */
-  const inviterStands = or(
-    eq(signupInvitations.invitedBy, SHELL_INVITER),
-    sql`exists (
+  const inviterStands = () =>
+    or(
+      eq(signupInvitations.invitedBy, SHELL_INVITER),
+      sql`exists (
       select 1 from ${users}
       join ${userRoles} on ${userRoles.userId} = ${users.id} and ${userRoles.role} = 'admin'
       where ${users.id} = ${signupInvitations.invitedBy}
-        and not exists (
-          select 1 from ${revokedAccess} where ${revokedAccess.email} = lower(${users.email})
-        )
+        and ${accessNotRevoked(signupInvitations.invitedBy)}
     )`,
-  );
-  const working = and(
-    open,
-    gt(signupInvitations.expiresAt, sql`now()`),
-    inviterStands,
-  );
+    );
+  const working = () =>
+    and(open, gt(signupInvitations.expiresAt, sql`now()`), inviterStands());
 
   const columns = {
     id: signupInvitations.id,
@@ -208,13 +208,16 @@ export function createInvitationStore(database: Database): InvitationStore {
     },
 
     async listOpen() {
-      const rows = await database
-        .select({ row: columns, inviter: users.name, address: users.email })
-        .from(signupInvitations)
-        .leftJoin(users, eq(users.id, signupInvitations.invitedBy))
-        .where(working)
-        .orderBy(desc(signupInvitations.createdAt))
-        .limit(LIST_LIMIT);
+      // Whether each sender still has access is not the reading administrator's own row to see.
+      const rows = await asPlatform(() =>
+        database
+          .select({ row: columns, inviter: users.name, address: users.email })
+          .from(signupInvitations)
+          .leftJoin(users, eq(users.id, signupInvitations.invitedBy))
+          .where(working())
+          .orderBy(desc(signupInvitations.createdAt))
+          .limit(LIST_LIMIT),
+      );
       return rows.map(({ row, inviter, address }) => ({
         ...shown(row),
         invitedBy: inviter?.trim() || address,
@@ -238,7 +241,7 @@ export function createInvitationStore(database: Database): InvitationStore {
           and(
             eq(signupInvitations.tokenHash, invitationDigest(code)),
             eq(signupInvitations.email, normalizeAddress(email)),
-            working,
+            working(),
           ),
         )
         .limit(1);
@@ -250,7 +253,7 @@ export function createInvitationStore(database: Database): InvitationStore {
         .select({ id: signupInvitations.id, role: signupInvitations.role })
         .from(signupInvitations)
         .where(
-          and(eq(signupInvitations.email, normalizeAddress(email)), working),
+          and(eq(signupInvitations.email, normalizeAddress(email)), working()),
         )
         .limit(1);
       return row;
@@ -260,7 +263,7 @@ export function createInvitationStore(database: Database): InvitationStore {
       const taken = await database
         .update(signupInvitations)
         .set({ acceptedAt: sql`now()` })
-        .where(and(eq(signupInvitations.id, id), working))
+        .where(and(eq(signupInvitations.id, id), working()))
         .returning({ id: signupInvitations.id });
       return taken.length > 0;
     },

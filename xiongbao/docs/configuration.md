@@ -599,12 +599,19 @@ new account is created only for:
   one address, works once and lasts seven days. A password sign-up has to present its code, and a
   provider sign-in has to arrive with that address verified;
 - somebody a provider you run names: a registered OIDC or SAML connection, Okta, or Microsoft with
-  `MICROSOFT_OAUTH_TENANT_ID` set to one directory. You decide there who has an account;
+  `MICROSOFT_OAUTH_TENANT_ID` set to one directory. You decide there who has an account. Not where a
+  directory is connected over SCIM; see below;
 - an address the provider says is verified and that `SIGNIN_ALLOWED_EMAIL_DOMAINS` or
-  `INITIAL_ADMIN_EMAILS` names;
+  `INITIAL_ADMIN_EMAILS` names, with the same exception for the domains;
 - a 熊宝 account an administrator invited by its number. The account service names the number at
   sign-in, so another account holding the same link gets nowhere. A first 熊宝 sign-in without an
   invitation opens no account, in the browser or from the phone.
+
+Where a directory is connected (`SCIM_BEARER_TOKEN` is set), it is the list of who belongs here, and
+it creates their accounts itself. Somebody it does not have needs an invitation, even when they arrive
+through the company's own sign-in or from an allowed domain. `INITIAL_ADMIN_EMAILS` still lets the first
+administrator in, on an address the provider vouches for. Connecting a directory changes nothing for
+people who already have an account.
 
 An invitation is withdrawn for good when whoever sent it is suspended, removed or no longer an
 administrator. Restoring that person does not bring it back.
@@ -765,6 +772,11 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
 | `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
+
+Under `SIGNUP_MODE=invite`, connecting a directory also closes the company sign-in to people the
+directory does not have, unless an administrator invited them. While single sign-on is required there
+are no invitations, so the directory is the only way in. Give it everybody who should get in before you
+set the token.
 
 A person the directory creates gets the `user` role, or `admin` when their address is in
 `INITIAL_ADMIN_EMAILS`, and still signs in through the company's identity provider: SCIM creates no

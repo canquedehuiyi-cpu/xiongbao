@@ -22,6 +22,7 @@ import {
   AUTOMATION_FLOW_INPUTS_CHANGED,
   AUTOMATION_FLOW_NOT_READY,
   AUTOMATION_FLOW_UNAVAILABLE,
+  AUTOMATION_ONCE_CONSENT_DUE,
   AUTOMATION_SKIPPED_ACCESS_REVOKED,
   AUTOMATION_SKIPPED_BOT_PAUSED,
   automationFiringInitiator,
@@ -39,6 +40,7 @@ import {
   agents,
   automationFirings,
   automations,
+  automationTriggers,
   tasks,
 } from "../src/db/schema";
 import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
@@ -972,6 +974,28 @@ describe("a WakerFlow target (AUT3)", () => {
     });
     expect(starts).toHaveLength(0);
     expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
+    const once = (
+      await as(() =>
+        store.addTrigger(automation.id, {
+          kind: "once",
+          at: new Date(Date.now() + 3_600_000).toISOString(),
+        }),
+      )
+    ).trigger;
+    const at = once.nextRunAt ?? new Date(0);
+    const only = await begin(automation.id, once.id);
+    await as(() => store.advanceTrigger(once.id, at));
+    await fireFlow(only);
+    expect(
+      await as(() =>
+        database
+          .select()
+          .from(automationTriggers)
+          .where(eq(automationTriggers.id, once.id)),
+      ),
+    ).toMatchObject([
+      { enabled: false, lastError: AUTOMATION_ONCE_CONSENT_DUE },
+    ]);
 
     agree();
     const next = await begin(automation.id, trigger.id);

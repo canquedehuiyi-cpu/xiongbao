@@ -158,8 +158,9 @@ config:
   # `evil-example.com`. Name every domain your staff use.
   allowedEmailDomains: ""
   # Who may become a new account. `invite`: somebody an administrator invited, whoever a connected
-  # directory names, and a verified address in the two lists above. `open`: anybody who can reach the
-  # sign-in page. Accounts that exist already sign in either way.
+  # directory names, and a verified address in the two lists above. With `config.scim.enabled`,
+  # somebody the directory does not have needs an invitation, whatever their domain. `open`: anybody
+  # who can reach the sign-in page. Accounts that exist already sign in either way.
   signUpMode: invite
   # Every request is one fixed administrator. Local trials only; the deployment refuses to start
   # with no identity provider unless this says somebody meant it.

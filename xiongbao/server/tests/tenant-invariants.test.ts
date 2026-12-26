@@ -188,6 +188,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/admin-scope.ts": { "asPlatform(": 3, "withCapability(": 1 },
   "src/auth/dev-actor.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/guards.ts": { 'runAsTenant("platform"': 2 },
+  // 管理员看没用过的邀请：发邀请的人还进不进得来，要看别人的停用和绑定，管理员自己那一帧里看不见。只读，入口已验过管理员。
+  "src/auth/invitations.ts": { "asPlatform(": 1 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
   // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
   "src/channels/group.ts": { "asPlatform(": 1 },
@@ -364,7 +366,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
   "src/xiongbao-account/sign-in.ts": { "asPlatform(": 5 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
-  "src/xiongbao-account/only.ts": { "asPlatform(": 4 },
+  "src/xiongbao-account/only.ts": { "asPlatform(": 5 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
 };
 

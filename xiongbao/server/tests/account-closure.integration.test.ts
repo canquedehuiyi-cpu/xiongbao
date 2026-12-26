@@ -27,6 +27,7 @@ import {
 } from "../src/platform/store";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { ACCOUNT_METHOD, accountEmail } from "../src/xiongbao-account/identity";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
 
@@ -355,6 +356,123 @@ describe("closing an account", () => {
         })),
       );
     });
+  });
+
+  test("does not count an administrator whose address or way in is no longer let in", async () => {
+    const stays = await account("domain-stays", { admin: true, password: "p" });
+    const outside = await account("outside", { admin: true, password: "p" });
+    const provider = await account("by-github", { admin: true });
+    const bear = await account("bear-only", { admin: true });
+    const bearAt = { email: accountEmail(randomUUID()) };
+    const moved = { email: `outside-${suite}@elsewhere.test` };
+    await asPlatform(async () => {
+      await database
+        .update(users)
+        .set({ email: moved.email })
+        .where(eq(users.id, outside.id));
+      await database
+        .update(users)
+        .set({ email: bearAt.email })
+        .where(eq(users.id, bear.id));
+      await database.insert(accounts).values({
+        id: `github-${provider.id}`,
+        accountId: provider.id,
+        providerId: "github",
+        userId: provider.id,
+      });
+    });
+    await runAsTenant(bear.id, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        userId: bear.id,
+        accountId: randomUUID(),
+        userName: "熊宝",
+      }),
+    );
+    const refusal = async (
+      ways: Parameters<typeof createClosureStore>[3],
+      away: { email: string }[],
+    ) => {
+      const emails = away.map(({ email }) => email);
+      await asPlatform(() =>
+        database
+          .insert(revokedAccess)
+          .values(
+            emails.map((email) => ({ email, revokedBy: `test ${suite}` })),
+          ),
+      );
+      try {
+        return (
+          await runAsTenant(stays.id, () =>
+            createClosureStore(database, people, async () => true, ways).status(
+              stays.id,
+            ),
+          )
+        ).refusal;
+      } finally {
+        await asPlatform(() =>
+          database
+            .delete(revokedAccess)
+            .where(inArray(revokedAccess.email, emails)),
+        );
+      }
+    };
+
+    // Only the one at another domain is left beside them.
+    const others = [provider, bearAt];
+    expect(await refusal({}, others)).toBeNull();
+    expect(
+      await refusal({ allowedEmailDomains: ["closure.test"] }, others),
+    ).toBe("last_admin");
+    // Named in the configuration or not: a domain that is not let in is not.
+    expect(
+      await refusal(
+        {
+          allowedEmailDomains: ["closure.test"],
+          initialAdminEmails: [moved.email],
+        },
+        others,
+      ),
+    ).toBe("last_admin");
+
+    // Only somebody who signed in with a provider this deployment has since given up.
+    expect(
+      await refusal({ providers: ["github"] }, [moved, bearAt]),
+    ).toBeNull();
+    expect(await refusal({ providers: [] }, [moved, bearAt])).toBe(
+      "last_admin",
+    );
+
+    // Only a 熊宝 account, whose dedicated address is of no company's domain; and where those accounts
+    // are no longer connected.
+    expect(
+      await refusal(
+        {
+          allowedEmailDomains: ["closure.test"],
+          providers: [ACCOUNT_METHOD],
+        },
+        [moved, provider],
+      ),
+    ).toBeNull();
+    expect(await refusal({ providers: ["github"] }, [moved, provider])).toBe(
+      "last_admin",
+    );
+    // The company's own sign-in being required does not close a 熊宝 account that is its own person.
+    expect(
+      await refusal(
+        { providers: [ACCOUNT_METHOD], ssoRequired: async () => true },
+        [moved, provider],
+      ),
+    ).toBeNull();
+
+    // Out of the way of the next test, which counts administrators too.
+    await asPlatform(() =>
+      database.insert(revokedAccess).values(
+        [stays, moved, provider, bearAt].map(({ email }) => ({
+          email,
+          revokedBy: `test ${suite}`,
+        })),
+      ),
+    );
   });
 
   test("leaves at least one administrator, however many go at once", async () => {
