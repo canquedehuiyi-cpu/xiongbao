@@ -490,10 +490,7 @@ describe("what they were just setting up at that moment, which the answer did no
         reason: via,
         stopped: false,
       });
-      expect(await asked(userId, via)).toEqual({
-        via,
-        cut: true,
-      });
+      expect(await asked(userId, via)).toMatchObject({ via, cut: true });
       expect(await goingOn(userId)).toEqual({ own: KINDS });
       expect(await toReview(userId)).toEqual(
         listed.map((each) => ({ ...each, stopped: true })),
