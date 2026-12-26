@@ -191,6 +191,7 @@ async function world() {
       }) as never,
     } as Parameters<typeof store.open>[0]),
   );
+  if (!wait) throw new Error("没有记下这次等待");
   const agent = new Speaks({ agentId: bot });
   const turn = createTurnRunner({
     admission: async ({ signal }) => signal ?? new AbortController().signal,

@@ -55,7 +55,17 @@ export type HeadlessToolContext = {
    * acts finishes what it began; one that only waits for a person listens to this and stops waiting.
    */
   stopped?: AbortSignal;
+  /**
+   * Run around a call that only waits for a person. The turn's own time limit does not stop it: `timeUp`
+   * aborts instead, and the call puts the wait on record and suspends, so the turn ends as waiting for
+   * them and is carried on from there once they answer, whenever that is.
+   */
+  forPerson?: ForPerson;
 };
+
+export type ForPerson = <T>(
+  wait: (timeUp: AbortSignal) => Promise<T>,
+) => Promise<T>;
 
 /** Where a suspended run's waiting details ride on its AG-UI interrupt. Shared with the browser. */
 export { XIONGBAO_WAITING_METADATA };
@@ -115,6 +125,7 @@ export class HeadlessToolsMiddleware extends Middleware {
   private readonly maxSegments: number;
   private readonly stopped: AbortSignal | undefined;
   private readonly calledOff: AbortSignal | undefined;
+  private readonly forPerson: ForPerson | undefined;
 
   constructor(
     private readonly tools: HeadlessTool[],
@@ -128,17 +139,21 @@ export class HeadlessToolsMiddleware extends Middleware {
      * take it for a failure.
      *
      * `calledOff`: the same without the turn's own time limit ({@link HeadlessToolContext.stopped}).
+     *
+     * `forPerson`: handed to the tools as it is ({@link HeadlessToolContext.forPerson}).
      */
     options: {
       maxSegments?: number;
       stopped?: AbortSignal;
       calledOff?: AbortSignal;
+      forPerson?: ForPerson;
     } = {},
   ) {
     super();
     this.maxSegments = options.maxSegments ?? MAX_TOOL_SEGMENTS;
     this.stopped = options.stopped;
     this.calledOff = options.calledOff;
+    this.forPerson = options.forPerson;
     const names = tools.map((tool) => tool.definition.name);
     if (new Set(names).size !== names.length)
       throw new Error("Headless tool names must be unique.");
@@ -283,6 +298,7 @@ export class HeadlessToolsMiddleware extends Middleware {
                   toolCallId: call.id,
                   signal: controller.signal,
                   ...(this.calledOff ? { stopped: this.calledOff } : {}),
+                  ...(this.forPerson ? { forPerson: this.forPerson } : {}),
                 }),
               );
             } finally {

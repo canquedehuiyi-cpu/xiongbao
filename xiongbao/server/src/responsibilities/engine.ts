@@ -158,7 +158,7 @@ export function createResponsibilityEngine(options: {
     ResponsibilityStore,
     "ingestEvent" | "beginRun" | "settleRun" | "requeueRun"
   > &
-    Partial<Pick<ResponsibilityStore, "pauseAfterFailures">>;
+    Partial<Pick<ResponsibilityStore, "pauseAfterFailures" | "cutReason">>;
   queue: Pick<WorkQueue, "claim" | "renew" | "finish" | "release">;
   runTurn: RunResponsibilityTurn;
   /**
@@ -359,8 +359,11 @@ export function createResponsibilityEngine(options: {
         if (signIn?.cut) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: WORK_CUT_REASON,
+            error:
+              (await store.cutReason?.(context.continuation)) ??
+              WORK_CUT_REASON,
           });
+          // Carried on after an answer: its card has been open since the turn that asked.
           await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);

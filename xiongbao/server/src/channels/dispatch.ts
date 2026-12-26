@@ -66,7 +66,7 @@ import {
 } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
-import { forEveryone, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
 export const CHANNEL_DISPATCH_KIND = DISPATCH_LEDGER_KIND;
@@ -354,12 +354,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     }
     if (await stoppedInQueue(tenantId)) {
       await closeCard(tenantId, runId, true);
-      await say(
-        actor,
-        channel,
-        runId,
-        `${bot.name}：${forEveryone(QUEUED_CUT_REASON)}`,
-      );
+      await say(actor, channel, runId, `${bot.name}：${QUEUED_CUT_REASON}`);
       return;
     }
     let carded = false;
@@ -490,8 +485,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         channel,
         runId,
         !voided && (await stoppedInQueue(tenantId))
-          ? `${bot.name}：${forEveryone(QUEUED_CUT_REASON)}`
-          : `${bot.name} 没有完成这次任务：${voided ? VOIDED_IN_GROUP : forEveryone(reasonOf(error))}`,
+          ? `${bot.name}：${QUEUED_CUT_REASON}`
+          : `${bot.name} 没有完成这次任务：${voided ? VOIDED_IN_GROUP : reasonOf(error)}`,
       );
       if (voided) return VOIDED_REASON;
     } finally {

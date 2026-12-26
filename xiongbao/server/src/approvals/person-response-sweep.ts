@@ -195,8 +195,12 @@ export function createPersonResponseTick(deps: {
                 return (turn) => run({ ...turn, tenantId });
               },
             });
-            // Stopped by the cut: what it had said is in the conversation, the rest is not gone on with.
-            if (await givenBack()) return;
+            /*
+             * Stopped by the cut: what it had said is in the conversation, the rest is not gone on with. A
+             * turn that had said everything before the cut is not asked about: the answer was carried out,
+             * and giving it back would have the person answer it a second time.
+             */
+            if (outcome.stopped && (await givenBack())) return;
             /*
              * Spec I3: the card that asked was moved back to 进行中 when the person answered; the turn
              * the answer started has now replied, so the card goes on to the review lane. A

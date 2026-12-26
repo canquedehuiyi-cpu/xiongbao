@@ -7,7 +7,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type AbstractAgent, type BaseEvent, EventType } from "@ag-ui/client";
-import { runStopReasonOf } from "@xiongbao/shared/run-stop";
+import { onlyEndedEarly } from "@xiongbao/shared/run-stop";
 import { isHeadlessWaitingEvent } from "@xiongbao/toolkit/headless-tools";
 import { isBotPaused } from "../agents/lifecycle";
 import { ownDeliveryAccepted, ownQuestionPut } from "../tasks/delivery-stream";
@@ -57,10 +57,12 @@ export function stoppedOnItsOwn(runId: string): void {
   if (run && !reachedEnd(run)) run.stopped ??= { accessLost: false };
 }
 
-/** 流里的这句错误只是这一轮被停下时带出来的（带着工具的员工停下时，流这样收尾），不是它真出了错。 */
-export const onlyStopped = (runId: string, error: string): boolean =>
-  running.get(runId)?.stopped !== undefined &&
-  runStopReasonOf(error)?.reason === "ended_early";
+/** 流里的这个错误只是这一轮被停下时带出来的，不是它真出了错。 */
+export const onlyStopped = (
+  runId: string,
+  error: Parameters<typeof onlyEndedEarly>[0] | undefined,
+): boolean =>
+  running.get(runId)?.stopped !== undefined && onlyEndedEarly(error ?? {});
 
 /** 一轮怎么收的尾：没说完就被停下的，记着为什么停；没被打断的是 `whole`。`asked`：停下以前已经问了本人，等着他答。 */
 type Ending = "whole" | { accessLost: boolean; asked: boolean };
@@ -79,9 +81,61 @@ function noteEnding(runId: string, ending: Ending): void {
   endings.set(runId, { ending, until: now + KEPT_MS });
 }
 
+/** 本人停下它的时候，它已经把问题交给了本人，只是还没开口说别的：该做的做了，剩下的等他答。 */
+export const askedThenStopped = (runId: string): boolean => {
+  const ending = endings.get(runId)?.ending;
+  return (
+    ending !== undefined &&
+    ending !== "whole" &&
+    ending.asked &&
+    !ending.accessLost
+  );
+};
+
 /** 看板要当成没做完的：没说完就停下的，除非它已经把问题交给了本人，卡接着等他答。 */
 const leftShort = (ending: Ending): boolean =>
   ending !== "whole" && !ending.asked;
+
+/** 等过本人、正接着做的那些轮次，按各自等的那一项记着说完了没有。 */
+const carriedWait = new AsyncLocalStorage<string>();
+const carrying = new Map<string, () => boolean>();
+
+/**
+ * 本人答了，接着做等着 `waitId` 那一项的一轮。没做成、以后还要再来的，不留下什么；做成了的，{@link carryOnSaid} 一直
+ * 答得出它说完了没有，到 {@link carriedOn} 为止。
+ */
+export async function carryingOn<T>(
+  waitId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  carrying.delete(waitId);
+  try {
+    return await carriedWait.run(waitId, work);
+  } catch (error) {
+    carrying.delete(waitId);
+    throw error;
+  }
+}
+
+/** 那一项的结果都记好了。 */
+export const carriedOn = (waitId: string): boolean => carrying.delete(waitId);
+
+/** 接着做的那一轮已经说完，只剩收尾和记下结果：这时断开，照它的结果记做完。 */
+export const carryOnSaid = (waitId: string): boolean =>
+  carrying.get(waitId)?.() === true;
+
+/** 从头到尾说完了：没有人停它，没有出错，也没有又停下来等本人。 */
+function saidWhole({ events, said = -1, stopped }: Running): boolean {
+  const started = events.findLastIndex(
+    (event) => event.type === EventType.RUN_STARTED,
+  );
+  const ended = events.slice(started + 1).filter(ends);
+  return (
+    !stopped &&
+    (ended.length > 0 || said > started) &&
+    ended.every((event) => event.type === EventType.RUN_FINISHED)
+  );
+}
 
 /**
  * 看着这一轮有没有被停下。从这边停它，每一种停法最后都落在 `agent.abortRun` 上，在它动手以前看一眼：还没到头的，就是没说完。
@@ -96,6 +150,10 @@ export function watchForStop(
 ): { short: () => boolean; release: () => void } {
   const run: Running = { events };
   running.set(runId, run);
+  // 只认接着做的那一轮：它自己又叫起来的（转交、子任务），在它后面才来。
+  const waitId = carriedWait.getStore();
+  const carried = waitId !== undefined && !carrying.has(waitId);
+  if (carried) carrying.set(waitId, () => saidWhole(run));
   const abort = agent.abortRun;
   agent.abortRun = () => {
     const before = run.stopped;
@@ -123,6 +181,11 @@ export function watchForStop(
     },
     release: () => {
       if (running.get(runId) === run) running.delete(runId);
+      if (carried && carrying.has(waitId)) {
+        // 只留答案，这一轮的事件不跟着留。
+        const said = saidWhole(run);
+        carrying.set(waitId, () => said);
+      }
     },
   };
 }

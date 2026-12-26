@@ -38,6 +38,7 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { isVoided, VOIDED_REASON } from "../tenant/voided";
+import { forEveryone } from "../xiongbao-account/sign-in";
 import {
   agUiStream,
   approvalFields,
@@ -414,7 +415,10 @@ async function answerAsBinding(
   // Slack、Teams 不做连发合并（每条都在等自己的回答）；`merged` 只为类型完整，答法同重复消息。
   if (result.kind === "duplicate" || result.kind === "merged")
     return { text: "这条消息已经转给你的员工了。" };
-  if (result.kind === "failed") return { text: `${result.message}` };
+  if (result.kind === "failed")
+    return {
+      text: sender.private ? result.message : forEveryone(result.message),
+    };
 
   if (!sender.private) return answerPrivately(deps, result);
 

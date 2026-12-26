@@ -5,6 +5,8 @@ import type { Database } from "../db/client";
 import { knowledgeNotebooks, projectWikiJobs } from "../db/schema";
 import { inActorTenant, KnowledgeNotFoundError } from "../knowledge/store";
 import type { Project, SyncChange } from "../projects/store";
+import { currentSignIn } from "../tenant/sign-in-frame";
+import { AccountCutError, refusedAtCut } from "../xiongbao-account/sign-in";
 import { reportedChangedPaths } from "./sanitize";
 import type { ProjectWikiStore } from "./store";
 
@@ -411,9 +413,14 @@ export function createProjectWikiJobStore(
   }
 
   return {
-    enqueue: (personId, input) =>
-      inActorTenant(personId, () =>
+    enqueue: async (personId, input) => {
+      // 要在开事务之前问。
+      const via = await currentSignIn(personId);
+      return inActorTenant(personId, () =>
         atomically(async (tx) => {
+          // 点它的那次登录刚刚随熊宝账号断开了：断开已经把排着的收走，这里不能再排一个进去。
+          if (await refusedAtCut(tx, personId, via))
+            throw new AccountCutError();
           await assertBookOfProject(
             tx,
             personId,
@@ -457,7 +464,8 @@ export function createProjectWikiJobStore(
           if (!row) throw new Error("A queued job wrote nothing.");
           return jobOf(row);
         }),
-      ),
+      );
+    },
 
     active: (personId, notebookId) =>
       inActorTenant(personId, async () => {

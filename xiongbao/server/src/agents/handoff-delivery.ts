@@ -940,7 +940,7 @@ function settled(
   /** Written when the deadline passes, so it can say how far the run had got by then. */
   timedOut: () => string,
   /** Whether the run's error only says that it was stopped, which is not a failure to try again. */
-  wasStopped: (error: string) => boolean,
+  wasStopped: (error: BaseEvent) => boolean,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     let failure: Error | undefined;
@@ -990,7 +990,7 @@ function settled(
           const message =
             (event as { message?: string }).message ??
             "the run ended in an error";
-          if (!wasStopped(message)) failure = new Error(message);
+          if (!wasStopped(event)) failure = new Error(message);
         }
       },
       // A run that ends because it was stopped is the pause's outcome, not an answer.

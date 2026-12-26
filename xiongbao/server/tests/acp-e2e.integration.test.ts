@@ -1379,10 +1379,12 @@ describe("an external employee, end to end", () => {
     );
     await d.stopTenant();
     await expired();
-    expect(await card()).toEqual({
-      status: "running",
-      lastError: CARD_CUT_REASON,
-    });
+    // The board lets go of the request after it has expired, not with it.
+    await until(
+      async () => (await card())?.status === "running",
+      "the card to stop waiting",
+    );
+    expect((await card())?.lastError).toBe(CARD_CUT_REASON);
   }, 60_000);
 
   test("the hirer cancels a queued turn: it never runs, its card closes; a running one is cancelled on the computer", async () => {

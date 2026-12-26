@@ -420,8 +420,8 @@ test("queued before the 熊宝 account was cut: no turn, a failed card, and the 
         throw new Error("This conversation is not available.");
       },
     });
-    // 会话列表的预览，一起用这个对话的人都读得到：不写是谁的账号停用了。
-    const told = ["阿审：这件活停在这里"];
+    // 对话里有别人时不写是谁的账号停用了，由会话预览那一处改口（channels/routes.ts）。
+    const told = ["阿审：熊宝账号停用或注销了"];
     const waiting = await submit(service, {
       id: "m1",
       agentId: "reviewer",

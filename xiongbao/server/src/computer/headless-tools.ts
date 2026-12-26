@@ -304,11 +304,17 @@ function headlessComputerTools(options: {
   /** Waiting ends with the turn, not only once nobody reads the result: a wait acts on nothing. */
   const untilStopped = ({ signal, stopped }: HeadlessToolContext) =>
     stopped ? AbortSignal.any([signal, stopped]) : signal;
+  /** The wait itself, up to where it is answered or on record: the turn's own time limit ends it early. */
+  const askPerson = <T>(
+    { forPerson }: HeadlessToolContext,
+    wait: (timeUp?: AbortSignal) => Promise<T>,
+  ) => (forPerson ? forPerson(wait) : wait());
   /**
    * A wait that used its time with the person still not done. The turn ends as 「需要你」, and the wait is
    * written down so the server carries the turn on when they answer. One last look is taken once it is
    * on record: an answer that came in between is returned as the tool's result, unless the sweep has
-   * already taken it, and then the sweep carries the turn on and this one only stops.
+   * already taken it, and then the sweep carries the turn on and this one only stops. Not when the turn
+   * itself is out of time (`timeUp`): whatever they answered, the sweep carries it on.
    */
   async function park(input: {
     kind: "help" | "secret";
@@ -319,6 +325,9 @@ function headlessComputerTools(options: {
     suspension: HeadlessWaiting;
     read: () => Promise<Reading>;
     signal: AbortSignal;
+    timeUp?: AbortSignal;
+    /** The person is not asked any more: the request is taken off their screen. */
+    withdraw?: () => Promise<unknown>;
   }): Promise<Record<string, unknown>> {
     const continuation = currentApprovalContext();
     // Nothing to carry the turn on from: it stops, with the request open, as before.
@@ -337,13 +346,18 @@ function headlessComputerTools(options: {
     // Stopped while this was written down, or during the last look: whoever stopped the turn may
     // already have looked for what it left waiting, so it leaves nothing that would carry it on later.
     const over = async () => {
-      await waits.store.finish(wait.id);
+      if (wait) await waits.store.finish(wait.id);
+      await input.withdraw?.();
       return { ok: false, stopped: true, reason: "Stopped waiting." };
     };
-    if (input.signal.aborted) return over();
+    if (!wait || input.signal.aborted) return over();
     const again = await input.read().catch((): Reading => ({ open: true }));
     if (input.signal.aborted) return over();
-    if (!again.open && (await waits.store.claim(wait.id))) {
+    if (
+      !again.open &&
+      !input.timeUp?.aborted &&
+      (await waits.store.claim(wait.id))
+    ) {
       await waits.store.finish(wait.id);
       return again.result;
     }
@@ -604,48 +618,56 @@ function headlessComputerTools(options: {
         if (!waits || !request) return waiting(state, reason);
         const read = () =>
           readHandoff(gateway, seat, { id: request.id, reason }, signal);
-        const waited = await waitForPerson({
-          maxMs: waits.maxMs,
-          pollMs: waits.pollMs,
-          signal,
-          read,
-        });
-        if (waited.kind === "answered") return waited.result;
-        if (waited.kind === "stopped") {
+        return askPerson(context, async (timeUp) => {
+          const waited = await waitForPerson({
+            maxMs: waits.maxMs,
+            pollMs: waits.pollMs,
+            signal,
+            timeUp,
+            read,
+          });
+          if (waited.kind === "answered") return waited.result;
           // Stop detaches nobody who already has the wheel: only a request still waiting is withdrawn.
-          const current = await gateway
-            .control(seat, request.id)
-            .catch(() => null);
-          if (
-            current?.request?.id === request.id &&
-            current.request.status === "waiting"
-          )
-            await gateway
-              .cancelControl(seat, actor, request.id)
+          const withdraw = async () => {
+            const current = await gateway
+              .control(seat, request.id)
               .catch(() => null);
-          return {
-            ok: false,
-            stopped: true,
-            requestId: request.id,
-            reason:
-              "Stopped waiting. A person who has control keeps it until they hand back.",
+            if (
+              current?.request?.id === request.id &&
+              current.request.status === "waiting"
+            )
+              await gateway
+                .cancelControl(seat, actor, request.id)
+                .catch(() => null);
           };
-        }
-        return park({
-          kind: "help",
-          requestId: request.id,
-          label: reason,
-          toolCallId,
-          message: reason,
-          suspension: {
-            kind: "computer_handoff",
-            botId,
+          if (waited.kind === "stopped") {
+            await withdraw();
+            return {
+              ok: false,
+              stopped: true,
+              requestId: request.id,
+              reason:
+                "Stopped waiting. A person who has control keeps it until they hand back.",
+            };
+          }
+          return park({
+            kind: "help",
             requestId: request.id,
-            handoff: request,
-          },
-          // Read late: the computer is asked once more, for a request that may have ended just now.
-          read: () => readHandoff(gateway, seat, { id: request.id, reason }),
-          signal,
+            label: reason,
+            toolCallId,
+            message: reason,
+            suspension: {
+              kind: "computer_handoff",
+              botId,
+              requestId: request.id,
+              handoff: request,
+            },
+            // Read late: the computer is asked once more, for a request that may have ended just now.
+            read: () => readHandoff(gateway, seat, { id: request.id, reason }),
+            signal,
+            timeUp,
+            withdraw,
+          });
         });
       },
     ),
@@ -665,24 +687,28 @@ function headlessComputerTools(options: {
             `The person must enter ${input.label} directly into the page.`,
             "computer_secret",
           );
-        // Completion is the computer clearing its request; the value never comes back to the model.
-        const waited = await waitForPerson({
-          maxMs: waits.maxMs,
-          pollMs: waits.pollMs,
-          signal,
-          read: () => readSecret(gateway, seat, input.label),
-        });
-        if (waited.kind === "answered") return waited.result;
-        if (waited.kind === "stopped")
-          return { ok: true, result: "The request was cancelled." };
-        return park({
-          kind: "secret",
-          label: input.label,
-          toolCallId,
-          message: `The person must enter ${input.label} directly into the page.`,
-          suspension: { kind: "computer_secret", botId },
-          read: () => readSecret(gateway, seat, input.label, true),
-          signal,
+        return askPerson(context, async (timeUp) => {
+          // Completion is the computer clearing its request; the value never comes back to the model.
+          const waited = await waitForPerson({
+            maxMs: waits.maxMs,
+            pollMs: waits.pollMs,
+            signal,
+            timeUp,
+            read: () => readSecret(gateway, seat, input.label),
+          });
+          if (waited.kind === "answered") return waited.result;
+          if (waited.kind === "stopped")
+            return { ok: true, result: "The request was cancelled." };
+          return park({
+            kind: "secret",
+            label: input.label,
+            toolCallId,
+            message: `The person must enter ${input.label} directly into the page.`,
+            suspension: { kind: "computer_secret", botId },
+            read: () => readSecret(gateway, seat, input.label, true),
+            signal,
+            timeUp,
+          });
         });
       },
     ),
@@ -800,34 +826,38 @@ function headlessComputerTools(options: {
                 }
               : { open: true };
           };
-          const waited = await waitForPerson({
-            maxMs: here.waits.maxMs,
-            pollMs: here.waits.pollMs,
-            signal,
-            read,
-          });
-          if (waited.kind === "answered") return waited.result;
-          // Stopped just as the time ran out: the turn is not hung on the request either.
-          if (waited.kind === "stopped" || signal.aborted)
-            return {
+          return askPerson(context, async (timeUp) => {
+            const waited = await waitForPerson({
+              maxMs: here.waits.maxMs,
+              pollMs: here.waits.pollMs,
+              signal,
+              timeUp,
+              read,
+            });
+            if (waited.kind === "answered") return waited.result;
+            const over = {
               ok: false,
               stopped: true,
               site: request.origin,
               result: `Stopped waiting for the sign-in to ${request.origin}.`,
             };
-          const hung = await here.attach(
-            owner,
-            request.id,
-            continuation as unknown as Record<string, unknown>,
-            BACKGROUND_SIGN_IN_OPEN_MS,
-          );
-          // Answered between the last look and now: nothing is left to carry the turn on, so the answer
-          // is this call's. (An answer after this point finds the turn on the request and resumes it.)
-          if (!hung) {
-            const reading = await read();
-            if (!reading.open) return reading.result;
-          }
-          throw new HeadlessToolSuspension(message, suspension);
+            // Stopped just as the time ran out: the turn is not hung on the request either.
+            if (waited.kind === "stopped" || signal.aborted) return over;
+            const hung = await here.attach(
+              owner,
+              request.id,
+              continuation as unknown as Record<string, unknown>,
+              BACKGROUND_SIGN_IN_OPEN_MS,
+            );
+            // Answered between the last look and now: nothing is left to carry the turn on, so the answer
+            // is this call's. (An answer after this point finds the turn on the request and resumes it.)
+            // Still open: the turn was ended in the meantime, and nothing may carry it on.
+            if (!hung) {
+              const reading = await read();
+              return reading.open ? over : reading.result;
+            }
+            throw new HeadlessToolSuspension(message, suspension);
+          });
         },
       ),
     );

@@ -25,6 +25,7 @@ import {
   workItems,
 } from "../db/schema";
 import { dropWaitingActions } from "../devices/queue";
+import { endCarriedOnGoals } from "../responsibilities/account-cut";
 import { holdCards } from "../tasks/account-cut";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
@@ -387,7 +388,7 @@ export async function reopenStoppedAnswer(
 
 /**
  * 绑着的熊宝账号断开时，这个人已经定了、还没做的都收回来：批准和回答退回去等他本人再定，还排着队的不再开新的
- * 一轮，等着电脑上线的操作作废，停在电脑前等他的到此为止，在跟的活不再自动催，对共享员工点过、还没用掉的「允许
+ * 一轮，正要接着做的长期目标写明停在哪，等着电脑上线的操作作废，停在电脑前等他的到此为止，在跟的活不再自动催，对共享员工点过、还没用掉的「允许
  * 一次」重新问。都在断开的那一笔事务里，答提交以后要做的事。`tell`：停在电脑前等他的那一轮，在原来的对话里说一声。
  */
 export async function takeBackUndone(
@@ -405,6 +406,11 @@ export async function takeBackUndone(
     board,
     tell,
   });
+  const goals = await endCarriedOnGoals(transaction, ownerUserId, {
+    keepOwn,
+    board,
+    tell,
+  });
   const approvals = await reopenUnrunApprovals(transaction, ownerUserId, board);
   const answers = await reopenUnrunAnswers(transaction, ownerUserId, board);
   await stopQueuedTurns(transaction, ownerUserId);
@@ -418,6 +424,7 @@ export async function takeBackUndone(
     );
   return () => {
     waits();
+    goals();
     approvals();
     answers();
   };
