@@ -7,6 +7,7 @@ import { createDirectoryClaims } from "../src/auth/directory-claims";
 import { createDirectorySignIn } from "../src/auth/directory-sign-in";
 import { setRole } from "../src/auth/roles";
 import {
+  accounts,
   auditEvents,
   directoryClaims,
   directoryStops,
@@ -287,6 +288,7 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
       app.directoryResends(scimId, {
         ...sent(who),
         displayName: "Somebody Else",
+        title: "Night porter",
         active: true,
       });
     expect((await renamed()).status).toBe(409);
@@ -298,9 +300,15 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
       claim = await asked(who);
     }
     expect(claim).toMatchObject({
-      directory: { displayName: "Somebody Else" },
+      directory: {
+        displayName: "Somebody Else",
+        details: { title: "Night porter" },
+      },
       decision: { lapsed: "changed" },
     });
+    expect(
+      (await eventsAt(who.email, "person.provision_refused")).join(),
+    ).toMatch(/confirmed .* and that no longer counts/);
     await settle(who);
     expect((await renamed()).status).toBe(200);
     expect(await arrive(who)).toEqual({ userId, error: null });
@@ -375,20 +383,21 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
     expect(await bannedBy(email)).toBe("scim:directory");
   });
 
-  test("has it without being asked about when their company sign-in on it shows that it is theirs", async () => {
-    const { app, arrive } = await ways.okta();
-    const who = person("remapped");
-    const { userId } = await arrive(who);
-    const { scimId } = await app.directoryCreates(sent(who));
-    await app.directorySends(scimId, {
-      ...sent({ ...who, id: randomUUID() }),
-      active: true,
+  for (const [way, open] of Object.entries(ways))
+    test(`has it without being asked about when their company sign-in on it shows that it is theirs, ${way}`, async () => {
+      const { app, arrive } = await open();
+      const who = person("remapped");
+      const { userId } = await arrive(who);
+      const { scimId } = await app.directoryCreates(sent(who));
+      await app.directorySends(scimId, {
+        ...sent({ ...who, id: randomUUID() }),
+        active: true,
+      });
+      await app.directorySetsActive(scimId, false);
+      await app.directorySends(scimId, { ...sent(who), active: true });
+      expect(await arrive(who)).toEqual({ userId, error: null });
+      expect(await desk.find(admin, who)).toBeUndefined();
     });
-    await app.directorySetsActive(scimId, false);
-    await app.directorySends(scimId, { ...sent(who), active: true });
-    expect(await arrive(who)).toEqual({ userId, error: null });
-    expect(await desk.find(admin, who)).toBeUndefined();
-  });
 
   test("nor when that sign-in shows that they have an account of their own", async () => {
     const { app, arrive, old, scimId } = await replaced();
@@ -695,8 +704,8 @@ describe("whom the directory stopped is not forgotten", () => {
     expect(await arrive(who)).toEqual({ userId, error: null });
   });
 
-  test("but one it gave up on another connection is no stop", async () => {
-    const { app, userId, scimId } = await working();
+  /** The same person as another connection has them, which this deployment had before. */
+  const alsoGivenUp = async (scimId: string, active: boolean) => {
     const [entry] = await database
       .select()
       .from(scimUsers)
@@ -712,8 +721,14 @@ describe("whom the directory stopped is not forgotten", () => {
       externalId: "another",
       externalIdKey: old,
       orderKey: old,
-      active: false,
+      active,
     });
+    return old;
+  };
+
+  test("but one it gave up on another connection is no stop", async () => {
+    const { app, userId, scimId } = await working();
+    const old = await alsoGivenUp(scimId, false);
     await database.delete(scimUsers).where(eq(scimUsers.id, old));
     expect(await stopsOf(userId)).toEqual([]);
     await app.directorySetsActive(scimId, false);
@@ -742,6 +757,19 @@ describe("whom the directory stopped is not forgotten", () => {
     expect(await stopsOf(stopped.userId)).toEqual([stopped.old.id]);
     expect(await stopsOf(unmapped.userId)).toEqual([""]);
     expect(await stopsOf(active.userId)).toEqual([]);
+  });
+
+  test("nor by a start, whatever another connection said of them", async () => {
+    const { app, arrive, old, scimId } = await working();
+    await app.directorySetsActive(scimId, false);
+    const starts = async () => {
+      await (await ways.okta()).app.auth.$context;
+      expect(await bannedBy(old.email)).toBe("scim:directory");
+      expect((await arrive(old)).userId).toBeNull();
+    };
+    await starts();
+    await alsoGivenUp(scimId, true);
+    await starts();
   });
 
   describe("when an older version let the directory pass the entry on and call it active", () => {
@@ -776,6 +804,9 @@ describe("whom the directory stopped is not forgotten", () => {
       expect((await refusalsAt(who.email)).at(-1)).toMatch(
         /an administrator has yet to confirm that they are one person/,
       );
+      // Nor as somebody new, by arriving with an address that is free.
+      const { email } = person("free");
+      expect((await arrive({ ...who, email })).userId).toBeNull();
     });
 
     test("the next start stops the account again, and puts them to an administrator", async () => {
@@ -794,6 +825,23 @@ describe("whom the directory stopped is not forgotten", () => {
       await settle(who);
       expect((await s.passedOn()).status).toBe(200);
       expect(await arrive(who)).toEqual({ userId, error: null });
+    });
+
+    test("each of them, and a start that cannot do it is a start all the same", async () => {
+      const first = await passedOnThen();
+      const second = await passedOnThen();
+      await database
+        .insert(directoryStops)
+        .values({ id: first.userId, externalId: first.old.id });
+      const starts = async () => (await ways.okta()).app.auth.$context;
+      await whileWritesFail("revoked_access", async () => {
+        await starts();
+      });
+      for (const { arrive, who } of [first, second])
+        expect((await arrive(who)).userId).toBeNull();
+      await starts();
+      for (const { who } of [first, second])
+        expect(await bannedBy(who.email)).toBe("scim:directory");
     });
 
     test("once: whoever an administrator lets back in after that is not stopped by every start", async () => {
@@ -1188,6 +1236,35 @@ describe("somebody who is not the one with the account", () => {
       .where(eq(directoryClaims.externalId, who.id));
     expect((await arrive(who)).userId).toBeNull();
     expect(await accountsOf(userId)).toEqual([]);
+  });
+
+  test("nor by a company sign-in that is on it all the same", async () => {
+    const { app, arrive } = await ways.okta();
+    const who = person("namesake");
+    const userId = await app.signsUp(who.email);
+    await app.directoryTries(sent(who));
+    await settle(who, "different");
+    // As one leaves it that was being joined to the account at that very moment.
+    await database.insert(accounts).values({
+      id: randomUUID(),
+      userId,
+      accountId: who.id,
+      providerId: "okta",
+      issuer: okta.issuer,
+    });
+    expect(await arrive(who)).toEqual({
+      userId: null,
+      error: "directory_person_not_matched",
+    });
+    expect((await app.directoryTries(sent(who))).status).toBe(409);
+    // Nor is the owner stopped with them.
+    const { scimId, ...theirs } = await app.directoryCreates({
+      email: person("elsewhere").email,
+      externalId: who.id,
+    });
+    expect(theirs.userId).not.toBe(userId);
+    await app.directorySetsActive(scimId, false);
+    expect(await bannedBy(who.email)).toBeUndefined();
   });
 
   test("and nobody else's sign-in is taken off the account", async () => {
@@ -2009,6 +2086,19 @@ describe("the trail", () => {
         ),
       );
     expect(taken?.payload).toMatchObject({ via: "SCIM", confirmedBy: admin });
+  });
+
+  test("says it was whoever is signed in, not whom the request names", async () => {
+    const { app } = await ways.okta();
+    const who = person("typed");
+    await app.signsUp(who.email);
+    await app.directoryTries(sent(who));
+    const by = await colleague("admin");
+    const answer = { ...CHECKED, by, actor: { id: by } };
+    await desk.decide(admin, await claimOf(who), "same", answer);
+    expect(await trailOf(who, "person.directory_confirmed")).toMatchObject([
+      { actor: admin, tenant: admin },
+    ]);
   });
 
   test("says when an administrator settled their own account", async () => {

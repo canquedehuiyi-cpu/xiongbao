@@ -514,6 +514,7 @@ export function deployment(
         email: string;
         externalId?: string;
         displayName?: string;
+        title?: string;
         active: boolean;
       },
     ) {
@@ -522,6 +523,7 @@ export function deployment(
         userName: person.email,
         ...(person.externalId ? { externalId: person.externalId } : {}),
         ...(person.displayName ? { displayName: person.displayName } : {}),
+        ...(person.title ? { title: person.title } : {}),
         emails: [{ value: person.email, primary: true, type: "work" }],
         active: person.active,
       });
