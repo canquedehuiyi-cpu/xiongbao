@@ -8,7 +8,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 
 /**
  * The programs that would go on in one account's folders after the computer moved to another.
@@ -79,7 +79,7 @@ const real = (path: string) => {
 };
 const isWithin = (folder: string, path: string) => {
   const way = relative(folder, path);
-  return way !== ".." && !way.startsWith("../") && !isAbsolute(way);
+  return way !== ".." && !way.startsWith(`..${sep}`) && !isAbsolute(way);
 };
 /** Whether this path, or one below it, stands in what a program was started with. */
 const names = (args: string, folder: string) => {

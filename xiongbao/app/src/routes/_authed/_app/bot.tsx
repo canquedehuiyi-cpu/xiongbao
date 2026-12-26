@@ -1,7 +1,4 @@
-import {
-  CopilotChat,
-  useCopilotKit as useChatRuntime,
-} from "@copilotkit/react-core/v2";
+import { CopilotChat } from "@copilotkit/react-core/v2";
 import { IconPlus } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
@@ -27,6 +24,7 @@ import { useOpenComputerOnRequest } from "@/lib/computers/panel-view";
 import { useActiveBot } from "@/lib/copilot/active-bot";
 import { useBotActivity } from "@/lib/copilot/bot-activity";
 import { useBotThread } from "@/lib/copilot/bot-thread";
+import { useChatCore } from "@/lib/copilot/chat-core";
 import { useStoppedTurn } from "@/lib/copilot/stopped-turn";
 import { searchTextEntry } from "@/lib/search-text";
 
@@ -229,7 +227,7 @@ function BotChat({ agentId, name }: { agentId: string; name: string }) {
    * a provider this app does not mount.
    */
   const stopped = useStoppedTurn(agentId);
-  const { copilotkit: copilotCore } = useChatRuntime();
+  const copilotCore = useChatCore();
   // Given one, the packaged chat leaves the whole of Stop to it: ending the turn, and what it left waiting.
   const stop = () => {
     if (threadId) giveUpWaiting(threadId);

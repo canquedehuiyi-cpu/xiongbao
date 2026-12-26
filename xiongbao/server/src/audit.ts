@@ -943,7 +943,7 @@ export const auditEventTypes = [
 
 export type AuditEventType = (typeof auditEventTypes)[number];
 
-export type { AuditInitiator };
+export type { AuditInitiator, Resumed };
 
 export const PERSON_INITIATOR: AuditInitiator = { kind: "person" };
 
@@ -951,15 +951,27 @@ export const PERSON_INITIATOR: AuditInitiator = { kind: "person" };
 export const DEPLOYMENT_INITIATOR: AuditInitiator = { kind: "deployment" };
 
 /**
- * The initiator of a turn that is carried on: the one it had, and how its person came back to it. Nothing
- * where nobody did, as when the time they were given ran out or they said no.
+ * How a turn goes on after a wait. Its person came back to it (`cameBack`): from then on they want what it
+ * does. Nobody did: it is still the turn it was, and what they have taken back since that one began stays
+ * taken back.
  */
+export function goesOn(
+  waited: { initiator?: AuditInitiator | undefined; runId?: string },
+  cameBack: { at?: string; said?: true } | undefined,
+): Resumed | undefined {
+  if (cameBack) return cameBack;
+  return (
+    waited.initiator?.resumed ??
+    (waited.runId ? { turn: waited.runId } : undefined)
+  );
+}
+
+/** The initiator of a turn that is carried on: the one it had, and how it goes on ({@link goesOn}). */
 export function carriedOnBy(
   source: AuditInitiator | undefined,
   resumed: Resumed | undefined,
 ): AuditInitiator {
-  const { resumed: _earlier, ...initiator } = source ?? PERSON_INITIATOR;
-  return { ...initiator, ...(resumed ? { resumed } : {}) } as AuditInitiator;
+  return { ...(source ?? PERSON_INITIATOR), ...(resumed ? { resumed } : {}) };
 }
 
 /**

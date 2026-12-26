@@ -21,6 +21,8 @@ export type HandoffRequest = {
   updatedAt: string;
   expiresAt?: string;
   finishedAt?: string;
+  /** Completed by itself: the person's screen closed, and they never said they were done. */
+  leftOpen?: true;
   interruption?: string;
   /**
    * The page the request was raised on, so a browser that comes back blank can be sent there again

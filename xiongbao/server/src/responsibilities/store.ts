@@ -286,7 +286,7 @@ export function createResponsibilityStore(
         return row;
       });
     },
-    async transition(ownerUserId, id, status, { byItself = false } = {}) {
+    async transition(ownerUserId, id, status, { byItself, before } = {}) {
       if (!["active", "paused", "completed"].includes(status))
         throw new ResponsibilityRefusedError(
           "Choose active, paused or completed.",
@@ -307,6 +307,7 @@ export function createResponsibilityStore(
         if (status === "paused" && !byItself)
           await writeTakenBack(transaction, ownerUserId, `goal:${id}`, {
             why: "goal",
+            ...(before ? { before } : {}),
           });
         if (status === "active")
           await switchedOnAgain(transaction, ownerUserId, `goal:${id}`);
@@ -763,7 +764,7 @@ export function createResponsibilityStore(
         return { failures, paused: true };
       });
     },
-    async resumeWaiting(ownerUserId, runId, response) {
+    async resumeWaiting(ownerUserId, runId, response, resumed) {
       if (JSON.stringify(response)?.length > 32_768)
         throw new ResponsibilityRefusedError(
           "Continuation response exceeds 32 KiB.",
@@ -795,7 +796,11 @@ export function createResponsibilityStore(
           .update(responsibilityRuns)
           .set({
             status: "queued",
-            continuation: { waiting: run.waiting, response },
+            continuation: {
+              waiting: run.waiting,
+              response,
+              ...(resumed ? { resumed } : {}),
+            },
             error: null,
           })
           .where(eq(responsibilityRuns.id, runId));

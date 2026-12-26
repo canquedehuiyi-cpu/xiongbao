@@ -23,7 +23,11 @@ import { automationFiringInitiator } from "../src/automations/initiator";
 import type { ChannelStore } from "../src/channels/routes";
 import { NOBODY_CAME } from "../src/computer/nobody-came";
 import type { Database } from "../src/db/client";
-import { intelligenceChannelMappings, routineRuns } from "../src/db/schema";
+import {
+  intelligenceChannelMappings,
+  responsibilityRuns,
+  routineRuns,
+} from "../src/db/schema";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
 import { acceptedDelivery } from "../src/tasks/delivery-end";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../src/work/queue";
@@ -147,7 +151,7 @@ function approvalQueue() {
  * The database as the loop reads it: no goal run waits on this, and the thread is a one-to-one
  * conversation's (`channel-1`) only when `conversation` says so. Every update is kept, by table.
  */
-function fakeDatabase(conversation: boolean) {
+function fakeDatabase(conversation: boolean, goalRun?: string) {
   const updates: { table: unknown; values: Record<string, unknown> }[] = [];
   const query = (rows: unknown[]): unknown => {
     const chain: unknown = new Proxy(() => undefined, {
@@ -164,7 +168,9 @@ function fakeDatabase(conversation: boolean) {
         query(
           table === intelligenceChannelMappings && conversation
             ? [{ channelId: "channel-1" }]
-            : [],
+            : table === responsibilityRuns && goalRun
+              ? [{ id: goalRun }]
+              : [],
         ),
     }),
     // Nobody took the work back since they decided (`threads/called-off.ts`).
@@ -246,13 +252,17 @@ function resumeLoop(
     crewWorks?: Promise<void>;
     /** The approval is an action step's, which the pipeline carries out itself. */
     action?: boolean;
+    /** The goal's run that waits on the approval. */
+    goalRun?: string;
   } = {},
 ) {
   const { row, store } = approvalRow();
   const { queue, calls } = approvalQueue();
   const { database, routineUpdates } = fakeDatabase(
     options.conversation ?? false,
+    options.goalRun,
   );
+  const goals: unknown[][] = [];
   const lines: { text: string; id: string | undefined }[] = [];
   const notified: { id: string; text: string }[] = [];
   const crew: unknown[] = [];
@@ -269,7 +279,9 @@ function resumeLoop(
       throw new Error("the approved action already ran");
     },
     database,
-    responsibilityStore: {} as ResponsibilityStore,
+    responsibilityStore: {
+      resumeWaiting: async (...answer: unknown[]) => goals.push(answer) > 0,
+    } as unknown as ResponsibilityStore,
     groupConversations: { continueWaiting: (_approvalId, run) => run() },
     approvalContinuationRunner: runner,
     channelStore: {
@@ -316,6 +328,7 @@ function resumeLoop(
     for (let i = 0; i <= DEFAULT_MAX_ATTEMPTS; i++) await tick();
   };
   return {
+    goals,
     row,
     calls,
     tick,
@@ -365,8 +378,8 @@ test("续跑以被接受的交付结束、没说话：只跑一次，队列项�
 
 test.each([
   ["批准", "allow_once", { at: new Date(0).toISOString() }],
-  // 说了不行的，没有谁要它接着做后面的。
-  ["不批准", "deny", undefined],
+  // 说了不行的，没有谁要它接着做后面的：还算原来那一轮。
+  ["不批准", "deny", { turn: "original-run" }],
 ] as const)(
   "本人%s以后接着做的那一轮，记着本人是什么时候要它接着做的",
   async (_what, decision, resumed) => {
@@ -378,10 +391,15 @@ test.each([
     loop.row.decision = decision;
     await loop.runOut();
     expect(initiators).toEqual([
-      {
-        ...automationFiringInitiator(FIRING_ID),
-        ...(resumed ? { resumed } : {}),
-      },
+      { ...automationFiringInitiator(FIRING_ID), resumed },
+    ]);
+
+    // 长期目标的那一次交回给目标自己接着做，也带着这一句。
+    const goal = resumeLoop(runner, { goalRun: "goal-run" });
+    goal.row.decision = decision;
+    await goal.runOut();
+    expect(goal.goals).toEqual([
+      [OWNER, "goal-run", expect.anything(), resumed],
     ]);
   },
 );

@@ -125,9 +125,11 @@ export function createServerResponsibilityEngine(deps: {
             id: context.responsibilityId,
             ...(context.trial ? { trial: true as const } : {}),
           },
-          context.continuation?.waiting.kind === PERSON_QUESTION_WAITING
-            ? { said: true }
-            : undefined,
+          context.continuation?.resumed ??
+            // Answered under a version that did not say when.
+            (context.continuation?.waiting.kind === PERSON_QUESTION_WAITING
+              ? { said: true }
+              : undefined),
         );
         const tools = responsibilityTools({
           store: responsibilityStore,
