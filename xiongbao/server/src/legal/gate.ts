@@ -21,7 +21,9 @@ import type { LegalConsent } from "./consent";
  */
 export const CONSENT_DUE_CODE = "legal_consent_required";
 export const CONSENT_DUE_MESSAGE =
-  "请先同意《用户协议》和《隐私政策》：登录网页就能看到，同意以后再试。";
+  "请先同意《用户协议》和《隐私政策》：打开网页或手机应用就能看到，同意以后再试。";
+export const CONSENT_UNREAD_MESSAGE =
+  "暂时没能确认你是否同意了《用户协议》和《隐私政策》，请稍后再试。";
 
 export class LegalConsentRequiredError extends Error {
   readonly code = CONSENT_DUE_CODE;

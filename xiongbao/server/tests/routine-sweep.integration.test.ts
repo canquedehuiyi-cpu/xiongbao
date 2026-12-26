@@ -10,6 +10,10 @@ import {
 } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, like, sql } from "drizzle-orm";
+import {
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
@@ -31,8 +35,10 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
-import { createRoutineRunner } from "../src/routines/runner";
 import { SYSTEM_TENANT, TEAM_TENANT } from "../src/db/schema/tenant";
+import { createLegalConsent } from "../src/legal/consent";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
+import { createRoutineRunner } from "../src/routines/runner";
 import { MINIMUM_INTERVAL_MS } from "../src/routines/schedule";
 import { createRoutineStore } from "../src/routines/store";
 import {
@@ -1115,6 +1121,59 @@ describe("consuming a claimed firing", () => {
     expect(second.considered).toBe(0);
     expect(dispatched).toHaveLength(1);
     expect(await runsFor(routine.id)).toHaveLength(1);
+  });
+
+  test("a firing while its owner has yet to agree to the terms is skipped, not failed, and the next one after they agree runs", async () => {
+    const { owner, routine } = await makeRoutine();
+    let turns = 0;
+    const runner = createRoutineRunner({
+      routineStore: store,
+      channelStore,
+      runTurn: async () => {
+        turns += 1;
+        return { replyText: "Three receipts are waiting." };
+      },
+    });
+    const fire = async (day: string) => {
+      const now = new Date(`${day}T09:01:00Z`);
+      await offerFiring(routine.id, new Date(`${day}T09:00:00Z`), now);
+      await dispatchClaimedRoutines(
+        sweepOptions({
+          now: () => now,
+          dispatch: (routineRunId: string) => runner.run(routineRunId),
+        }),
+      );
+    };
+    const consent = createLegalConsent(database, {
+      version: `routine-${randomUUID()}`,
+      contentDigest: "test",
+    });
+
+    configureBotLifecycle({ database });
+    configureConsentGate(consent);
+    try {
+      await fire("2001-01-01");
+      expect(turns).toBe(0);
+      expect(await runsFor(routine.id)).toMatchObject([
+        { status: "skipped", error: CONSENT_DUE_MESSAGE },
+      ]);
+      expect(
+        await asRoutineOwner(routine, () =>
+          store.consecutiveFailures(routine.id),
+        ),
+      ).toBe(0);
+      expect((await readRoutine(routine.id))?.enabled).toBe(true);
+
+      await consent.accept(owner.id);
+      await fire("2001-01-02");
+      expect(turns).toBe(1);
+      expect(
+        (await runsFor(routine.id)).map((run) => run.status).sort(),
+      ).toEqual(["skipped", "succeeded"]);
+    } finally {
+      configureConsentGate(undefined);
+      resetBotLifecycleForTests();
+    }
   });
 
   test("a dispatch that throws pushes the firing out, and it comes back with its attempts grown", async () => {

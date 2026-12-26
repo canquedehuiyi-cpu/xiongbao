@@ -19,8 +19,11 @@ export type LegalConsent = {
   refusalOf(version: unknown): string | undefined;
   /** Whether this person still has to agree to the version in force. */
   due(userId: string): Promise<boolean>;
-  accept(userId: string, via?: "web" | "phone"): Promise<void>;
+  accept(userId: string, via?: ConsentVia): Promise<void>;
 };
+
+/** Where they agreed: the web page, this product's own phone app, or 熊宝接话, whose server reports it. */
+export type ConsentVia = "web" | "app" | "phone";
 
 export const CONSENT_REQUIRED_MESSAGE =
   "请先阅读并同意《用户协议》和《隐私政策》。";

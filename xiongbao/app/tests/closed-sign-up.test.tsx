@@ -24,6 +24,8 @@ import {
   keptInvitation,
 } from "@/lib/auth/invitation";
 import { signInRefusal } from "@/lib/auth/sign-in-refusal";
+import { RequestError } from "@/lib/client";
+import { askConsentIfRefused } from "@/lib/legal/consent-watch";
 import { queryClient } from "@/query-client";
 import { OfflineWebSocket, renderAt } from "./settings-audience-kit";
 import { settleReactWork } from "./settle-react-work";
@@ -291,6 +293,54 @@ describe("登录页", () => {
     expect(without.queryByRole("contentinfo")).toBeNull();
   });
 
+  test("没受到邀请的熊宝账号：给出自己的编号，也写明老用户怎么进来", async () => {
+    const id = "0b0f1c1e-7f0a-4a43-9b57-8d8a4a3f6c11";
+    // biome-ignore lint/suspicious/noDocumentCookie: 照服务端设的那样放好
+    document.cookie = `xiongbao_account_uninvited=${id}`;
+    const account = { xiongbaoAccount: { only: false } };
+    const view = open("/sign?account=uninvited", signedOut(account));
+    await view.findByText(/这个熊宝账号还没有受到邀请/);
+    expect(
+      (view.getByLabelText("你的熊宝账号编号") as HTMLInputElement).value,
+    ).toBe(id);
+    await view.findByText(/先用原来的方式登录，再到「设置」里绑定熊宝账号/);
+    cleanup();
+    queryClient.clear();
+
+    // 只能用熊宝账号登录的部署没有「原来的方式」。
+    const only = open(
+      "/sign?account=uninvited",
+      signedOut({ xiongbaoAccount: { only: true }, emailPassword: false }),
+    );
+    await only.findByLabelText("你的熊宝账号编号");
+    await waitFor(() =>
+      expect(only.queryByText(/先用原来的方式登录/)).toBeNull(),
+    );
+    cleanup();
+    queryClient.clear();
+
+    // 编号只认 cookie：地址里写的别人的编号不显示。
+    // biome-ignore lint/suspicious/noDocumentCookie: 同上
+    document.cookie = "xiongbao_account_uninvited=; max-age=0";
+    const lured = open(
+      `/sign?account=uninvited&xiongbao_account_uninvited=${id}`,
+      signedOut(account),
+    );
+    await lured.findByText(/新成员请联系管理员/);
+    expect(lured.queryByLabelText("你的熊宝账号编号")).toBeNull();
+  });
+
+  test("邮箱邀请的页面上没有熊宝账号按钮，平常的登录页上有", async () => {
+    const account = { xiongbaoAccount: { only: false } };
+    const invited = open(INVITED, signedOut(account));
+    await invited.findByLabelText("你的名字");
+    expect(invited.queryByText("用熊宝账号登录")).toBeNull();
+    cleanup();
+    queryClient.clear();
+    const plain = open("/sign", signedOut(account));
+    await plain.findByText("用熊宝账号登录");
+  });
+
   test("第三方登录被拒时说中文原因，不照念地址里带的说明", async () => {
     const view = open(
       "/sign?error=signup_closed&error_description=打这个电话领奖",
@@ -375,6 +425,38 @@ describe("协议和隐私政策", () => {
     expect(
       view.calls.find((call) => call.at === "POST /api/me/legal-consent")?.body,
     ).toEqual({ version: "测试版本 1" });
+  });
+
+  test("页面开着时协议换了版本：下一次被拒就带去确认页", async () => {
+    let due = false;
+    const view = open("/settings/account", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(due)),
+    });
+    await waitFor(() => expect(view.at()).toStartWith("/settings"));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    due = true;
+    askConsentIfRefused(
+      new RequestError("请先同意", 403, { code: "legal_consent_required" }),
+    );
+    await view.findByRole("button", { name: "同意并继续" });
+    expect(view.at()).toStartWith("/legal-consent");
+  });
+
+  test("别的拒绝不会去问协议", async () => {
+    const view = open("/settings/account", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(false)),
+    });
+    await waitFor(() => expect(view.at()).toStartWith("/settings"));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    const asked = () =>
+      view.calls.filter((call) => call.at === "GET /api/me").length;
+    const before = asked();
+    askConsentIfRefused(new RequestError("没有权限", 403, {}));
+    askConsentIfRefused(new Error("断网"));
+    await settleReactWork();
+    expect(asked()).toBe(before);
   });
 
   test("已经同意的人打开确认页，被送回去", async () => {
@@ -517,10 +599,7 @@ describe("邀请新成员", () => {
     );
     const page = within(container);
     const user = userEvent.setup({ document });
-    await user.type(
-      await page.findByLabelText("新成员的邮箱"),
-      "new@team.test",
-    );
+    await user.type(await page.findByLabelText("对方的邮箱"), "new@team.test");
     await user.click(page.getByRole("button", { name: "生成邀请链接" }));
     const shown = (await page.findByLabelText("邀请链接")) as HTMLInputElement;
     expect(shown.value).toBe(link);
@@ -528,6 +607,61 @@ describe("邀请新成员", () => {
       page.getByRole("button", { name: "撤回给 new@team.test 的邀请" }),
     );
     await waitFor(() => expect(page.queryByLabelText("邀请链接")).toBeNull());
+  });
+
+  test("也能按编号邀请熊宝账号：写明是谁，好让管理员核对", async () => {
+    const id = "0b0f1c1e-7f0a-4a43-9b57-8d8a4a3f6c11";
+    const account = {
+      ...invitation,
+      email: `xb-${id}@account.xiongbao.invalid`,
+      account: { id, name: "小王" },
+    };
+    let waiting: object[] = [];
+    const sent: unknown[] = [];
+    const { container } = await renderAt(
+      "/settings/team/people",
+      "team-admin",
+      {
+        reads: {
+          "/api/admin/people/invitations": () =>
+            Response.json({
+              available: true,
+              signUp: "invite",
+              byAccount: true,
+              invitations: waiting,
+            }),
+        },
+        writes: {
+          "POST /api/admin/people/invitations": () => {
+            waiting = [account];
+            return Response.json(
+              { invitation: account, link: "https://employees.test/sign" },
+              { status: 201 },
+            );
+          },
+        },
+      },
+    );
+    const answer = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "POST") sent.push(JSON.parse(String(init.body)));
+        return answer(input, init);
+      },
+      { preconnect: originalFetch.preconnect },
+    ) as typeof fetch;
+    const page = within(container);
+    const user = userEvent.setup({ document });
+    await user.type(
+      await page.findByLabelText("对方的邮箱或熊宝账号编号"),
+      ` ${id} `,
+    );
+    await user.click(page.getByRole("button", { name: "生成邀请链接" }));
+    await page.findByText(/已邀请熊宝账号「小王」。请核对名字/);
+    page.getByRole("button", { name: "撤回给 熊宝账号「小王」 的邀请" });
+    expect(container.textContent).toContain(`编号 ${id}`);
+    expect(container.textContent).not.toContain("account.xiongbao.invalid");
+    expect(sent).toContainEqual({ accountId: id });
   });
 
   test("要求单点登录时不给生成链接的表单，写明去哪里添加人", async () => {
@@ -547,7 +681,7 @@ describe("邀请新成员", () => {
     );
     const page = within(container);
     await page.findByText(/请在身份系统里添加对方/);
-    expect(page.queryByLabelText("新成员的邮箱")).toBeNull();
+    expect(page.queryByLabelText("对方的邮箱")).toBeNull();
     // 还没用掉的邀请照样能撤回。
     page.getByRole("button", { name: "撤回给 new@team.test 的邀请" });
   });
@@ -572,10 +706,7 @@ describe("邀请新成员", () => {
     );
     const page = within(container);
     const user = userEvent.setup({ document });
-    await user.type(
-      await page.findByLabelText("新成员的邮箱"),
-      "old@team.test",
-    );
+    await user.type(await page.findByLabelText("对方的邮箱"), "old@team.test");
     await user.click(page.getByRole("button", { name: "生成邀请链接" }));
     await page.findByText("这个邮箱已经有账号了。");
   });

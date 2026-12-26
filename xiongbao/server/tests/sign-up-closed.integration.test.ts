@@ -27,6 +27,7 @@ import {
   users,
 } from "../src/db/schema";
 import { createLegalConsent, type LegalConsent } from "../src/legal/consent";
+import { createConsentRoutes } from "../src/legal/routes";
 import {
   CLOSED_ACCOUNT_MESSAGE,
   SELF_CLOSURE,
@@ -614,6 +615,28 @@ describe("agreeing to the published texts", () => {
     await legal.accept(id);
     await legal.accept(id);
     expect(await legal.due(id)).toBe(false);
+  });
+
+  test("agreeing over HTTP takes the version shown, and keeps where it was done", async () => {
+    const email = address("over-http");
+    await signUp(authWith({ signUp: "open" }), email);
+    const id = (await person(email))?.id ?? "";
+    const routes = createConsentRoutes(async (context, next) => {
+      context.set("actor", { id } as never);
+      await next();
+    }, legal);
+    const agree = (body: unknown) =>
+      routes.request("/", { method: "POST", body: JSON.stringify(body) });
+    expect((await agree({ version: "old", via: "app" })).status).toBe(409);
+    expect((await agree({})).status).toBe(409);
+    expect(await legal.due(id)).toBe(true);
+    expect((await agree({ version: `v-${suite}`, via: "app" })).status).toBe(
+      200,
+    );
+    const kept = await runAsTenant(id, () =>
+      database.select().from(legalAcceptances),
+    );
+    expect(kept).toMatchObject([{ version: `v-${suite}`, acceptedVia: "app" }]);
   });
 
   test("an agreement cannot be changed or taken back by the application itself", async () => {

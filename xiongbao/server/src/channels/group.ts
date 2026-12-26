@@ -3241,6 +3241,8 @@ export function createGroupConversations(deps: {
         maxAttempts: 2,
         // A group answers one message after another; different groups may be answered at once.
         oneAtATimeBy: "channelId",
+        // Sent before the terms changed, and asked for once.
+        keepUntilAgreed: true,
       });
       if (!item) return false;
       const turn = turnSchema.parse(item.payload);

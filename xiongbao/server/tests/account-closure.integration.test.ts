@@ -13,6 +13,7 @@ import {
   signupInvitations,
   userRoles,
   users,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createClosureStore } from "../src/people/closure";
 import { SELF_CLOSURE } from "../src/people/self-closure";
@@ -225,6 +226,43 @@ describe("closing an account", () => {
     ).toBe(false);
   });
 
+  test("counts an administrator who signs in with a 熊宝 account, and only one who still can", async () => {
+    const mail = await account("mail-admin", { admin: true, password: "p" });
+    const bear = await account("bear-admin", { admin: true });
+    const accountId = randomUUID();
+    await runAsTenant(bear.id, async () => {
+      await database
+        .insert(xiongbaoAccountLinks)
+        .values({ userId: bear.id, accountId, userName: "熊宝" });
+    });
+    const refusal = async (who: string, using = store) =>
+      (await runAsTenant(who, () => using.status(who))).refusal;
+    expect(await refusal(mail.id)).toBeNull();
+    // Where only 熊宝 accounts sign in, a password is no way in, and an address the configuration names is.
+    const only = (except: string[]) =>
+      createClosureStore(database, people, async () => true, { except });
+    expect(await refusal(bear.id, only([]))).toBe("last_admin");
+    expect(await refusal(bear.id, only([mail.email]))).toBeNull();
+
+    await runAsTenant(bear.id, async () => {
+      await database
+        .update(xiongbaoAccountLinks)
+        .set({ disabled: true })
+        .where(eq(xiongbaoAccountLinks.userId, bear.id));
+    });
+    expect(await refusal(mail.id)).toBe("last_admin");
+    expect(await close(mail.id)).toBe("last_admin");
+    // Out of the way of the next test, which counts administrators too.
+    await asPlatform(() =>
+      database.insert(revokedAccess).values(
+        [mail, bear].map(({ email }) => ({
+          email,
+          revokedBy: `test ${suite}`,
+        })),
+      ),
+    );
+  });
+
   test("leaves at least one administrator, however many go at once", async () => {
     const first = await account("admin-a", { admin: true, password: "p" });
     const second = await account("admin-b", { admin: true, password: "p" });
@@ -323,6 +361,52 @@ describe("scripts/grant-admin.ts", () => {
     const written = JSON.stringify(rows);
     expect(written).toContain(email);
     expect(written).not.toContain(code);
+  });
+
+  test("takes a 熊宝 account's number: promotes whom it signs in, invites anybody else", async () => {
+    const accounts = { XIONGBAO_ACCOUNT_URL: "https://aigc.example" };
+    const bound = await account("bound");
+    const boundId = randomUUID();
+    await runAsTenant(bound.id, async () => {
+      await database
+        .insert(xiongbaoAccountLinks)
+        .values({ userId: bound.id, accountId: boundId, userName: "熊宝" });
+    });
+    expect(await run(boundId, accounts)).toEqual({
+      code: 0,
+      said: { type: "admin-granted", userId: bound.id },
+    });
+
+    const fresh = randomUUID();
+    const invited = await run(fresh, {
+      ...accounts,
+      XIONGBAO_ACCOUNT_ONLY: "true",
+    });
+    expect(invited.said).toMatchObject({
+      type: "admin-invited",
+      link: "https://employees.test/sign",
+    });
+    const [row] = await asPlatform(() =>
+      database
+        .select({ role: signupInvitations.role })
+        .from(signupInvitations)
+        .where(
+          eq(signupInvitations.email, `xb-${fresh}@account.xiongbao.invalid`),
+        ),
+    );
+    expect(row?.role).toBe("admin");
+    expect(await run(randomUUID())).toEqual({ code: 2, said: null });
+  });
+
+  test("prints no password link nobody could use, except for an address the configuration names", async () => {
+    const only = {
+      XIONGBAO_ACCOUNT_URL: "https://aigc.example",
+      XIONGBAO_ACCOUNT_ONLY: "true",
+    };
+    const email = `password-${suite}@closure.test`;
+    expect(await run(email, only)).toEqual({ code: 2, said: null });
+    const named = await run(email, { ...only, INITIAL_ADMIN_EMAILS: email });
+    expect(named.said.type).toBe("admin-invited");
   });
 
   test("does not print a link that leads nowhere", async () => {

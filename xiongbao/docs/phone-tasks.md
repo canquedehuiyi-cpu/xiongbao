@@ -31,7 +31,13 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 1. 登录页的按钮打开 `/api/xiongbao-account/start`，在这个浏览器里记一个随机的 `state`，送去 AIGC 登录，地址后面带着 `state`。
 2. AIGC 把人送回 `/api/xiongbao-account/enter?aigc_ticket=…&redirect=/&state=…`，`state` 原样带回。对得上才由服务端拿票据换账号。票据 60 秒有效、只能用一次。
    对不上就拒绝，所以打开别人发来的带票据的链接，不会登录成那个人。从 AIGC 直接点进来的没有 `state`，会自动从第 1 步再走一趟。
-3. 第一次来的人自动建好工作区。之后只按账号 id 认人，从不按邮箱合并。
+3. 之后只按账号 id 认人，从不按邮箱合并。第一次来的人：
+   - 关着公开注册时（`SIGNUP_MODE=invite`，默认），**不会自动开户**，要先受到邀请。登录页写明原因，给出他自己的账号编号。
+     管理员在「设置 › 团队管理 › 成员」填这个编号，页面写出账号的名字供核对，对方再登录一次就进来了。编号是账号服务在登录时
+     亲口说的，别的账号拿着同一条链接也进不来；邀请 7 天内有效，只能用一次，可以撤回。首位管理员也能这样定：
+     `bun scripts/grant-admin.ts <账号编号>`。
+   - `SIGNUP_MODE=open` 时自动建好工作区。
+   - 以前就来过的人不受影响，照常登录。
 
 服务端每分钟核对一批账号：登录着的、手上还有定时任务之类会自己跑的活的，三分钟核对一次；都没有的每小时一次。账号停用后，最多约五分钟退出登录、停掉任务和定时任务；重新启用后可以再登录，但停用时关掉的定时任务要自己重新打开。管理员在这里停用的人，账号正常也进不来。AIGC 连不上时，已登录的人照常用，新登录和手机新任务要等它恢复。
 
@@ -46,7 +52,8 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 
 | 工具 | 参数 | 答什么 |
 | --- | --- | --- |
-| `getQuota` | 无 | `enabled`（总开关）、`plan`、`today { used, limit, resetsAt }`、`month { used, limit }` |
+| `getQuota` | 无 | `enabled`（总开关）、`plan`、`today { used, limit, resetsAt }`、`month { used, limit }`、`consent`（还要本人同意的协议，不用就是 `null`，见「[先同意协议](#先同意协议)」） |
+| `acceptTerms` | `version` | `{ accepted: true, version }`。只在本人看过两份文本、亲手点了同意以后调 |
 | `createTask` | `requestId`（UUID）、`kind`、`request`（最多 2000 字） | 任务，加 `reused` |
 | `getTask` | `taskId` | 任务，加 `request`、`result { format: "markdown", content }`、`sources [{ title, url }]` |
 | `listTasks` | `limit`（1 到 50，默认 20） | `tasks`，新的在前，不含正文 |
@@ -69,10 +76,28 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | `daily_limit`、`monthly_limit` | 次数用完 |
 | `account_unavailable` | 暂时核对不了账号，稍后再派 |
 | `paused` | 总开关关着，不收新任务 |
+| `consent_required` | 本人还没同意协议，`error.consent` 里有要同意的那一版。没有建任务，不算次数 |
+| `consent_outdated` | 交来的 `version` 不是现在这一版，`error.consent` 里是新的，重新给本人看 |
+| `consent_not_needed` | 这里没有公布协议，不用同意 |
 
 进不了门时是 HTTP 状态码，内容同样是 `{ error: { code, message } }`：401 密钥不对，400 没写账号，403 账号停用，404 没有这个账号，413 请求太大，503 暂时不可用。
 
-`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`failed`。
+403 `invitation_required` 是这个熊宝账号还没受到邀请（见「[登录](#登录)」），这边没有建任何东西。**不要自动重试**，把 `message` 和他的账号编号给本人看：
+新成员把编号发给管理员，受到邀请以后再派；已经有账户的，在网页上用原来的方式登录，再到「设置」里绑定。
+
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`consent_required`（排队时协议换了新版本，没有开始）、`failed`。
+
+### 先同意协议
+
+公布了用户协议和隐私政策的部署（[法律材料](legal-materials.md)），本人同意现在这一版以前派不了任务。在网页上同意过的，手机上不用再同意，反过来也一样。
+
+`consent` 是 `{ version, termsUrl, privacyUrl }`，两个网址不用登录就能打开。手机端要这样做：
+
+1. `getQuota` 的 `consent` 不是 `null`，或者 `createTask` 答 `consent_required`，就给本人看一页：两份文本的链接、一个默认不勾的「我已阅读并同意」。
+2. 本人勾选并确认以后，用看到的那个 `version` 调 `acceptTerms`，再派任务。**不能替他同意，也不能预先勾好。** 不同意就不派，其他功能不受影响。
+3. 答 `consent_outdated` 时，用 `error.consent` 里新的一版重新给他看。
+
+同意以前，查进度、取结果、取消和删除照常能用。
 
 ## 员工能做什么
 
@@ -145,7 +170,7 @@ COMMIT;
 
 退回期间还有两件事旧程序管不了：已经断开的老用户，他在跟的看板任务到期会照样催员工接着做；他自己关掉的任务，升级回来还列在暂停的里面，要用原来的登录才能打开。介意前一件的，退回之前先在看板上取消那些任务。
 
-连迁移 0014 到 0018 一起撤的，平常不要做。要撤，先备份、停掉服务，在撤列**之前**执行下面这段：员工和队列里另外记着的来源不在那些列里，不清会留下来；熊宝账号的登录也要退出，不然撤掉以后就认不出它是熊宝的，再升级回来会当成原来的登录。撤完再升级不用再执行上面那段，列已经是新的。停着的看板卡撤掉以后仍然没人领，页面上也看不到，再升级回来还是停着。
+连迁移一起撤的，平常不要做。要撤，先备份、停掉服务。先撤 `0019`：邀请和谁同意过协议的记录会跟着没掉，只留在备份里。再在撤 0018 到 0014 的列**之前**执行下面这段：员工和队列里另外记着的来源不在那些列里，不清会留下来；熊宝账号的登录也要退出，不然撤掉以后就认不出它是熊宝的，再升级回来会当成原来的登录。撤完再升级不用再执行上面那段，列已经是新的。停着的看板卡撤掉以后仍然没人领，页面上也看不到，再升级回来还是停着。
 
 <!-- drop-origins:start -->
 ```sql
@@ -157,6 +182,9 @@ DELETE FROM sessions WHERE signed_in_with IS DISTINCT FROM 'own';
 COMMIT;
 ```
 <!-- drop-origins:end -->
+
+按 `0019`、`0018`、`0017`、`0016`、`0015`、`0014` 的次序执行各个迁移文件开头的 `回滚`，最后删它们在 `drizzle.__drizzle_migrations` 里的那**六**行。
+少删一行，再升级时服务会拒绝启动。
 
 ## 只留熊宝账号登录
 

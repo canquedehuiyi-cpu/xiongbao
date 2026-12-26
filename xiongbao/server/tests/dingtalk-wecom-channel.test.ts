@@ -6,6 +6,7 @@ import type { AgentProfile } from "../src/agents/profile-types";
 import {
   type ApprovalDecision,
   type ApprovalRecord,
+  ApprovalRefusedError,
   type ApprovalVia,
   approvalAction,
 } from "../src/approvals/types";
@@ -75,6 +76,7 @@ import {
   createWeComWebhookRoutes,
 } from "../src/delivery/wecom/routes";
 import { createWeComTransport } from "../src/delivery/wecom/transport";
+import { CONSENT_DUE_MESSAGE } from "../src/legal/gate";
 import {
   createStaleAdminGate,
   DINGTALK_ADMIN_PATHS,
@@ -813,6 +815,7 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
       via?: ApprovalVia;
     }[] = [];
     const signer = createCardActionSigner("dingtalk-e2e-key");
+    let decideRefuses: string | null = null;
 
     const approvalsMap = new Map<string, ApprovalRecord>();
     const normalApproval = makeApprovalRecord({
@@ -886,6 +889,7 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
           },
         },
         decide: async (_owner, id, decision, via) => {
+          if (decideRefuses) throw new ApprovalRefusedError(decideRefuses);
           const rec = approvalsMap.get(id);
           if (rec) {
             rec.status = decision === "deny" ? "denied" : "approved";
@@ -950,6 +954,32 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
       "apr_dt_1",
     );
     expect(approvalCard).not.toBeNull();
+
+    // 5a. 审批服务不让（还没同意协议等）：中文原因照说，英文的换成兜底；卡片不更新，下一步照样能批
+    const refusedAnswer = async (reason: string) => {
+      decideRefuses = reason;
+      const refused = await inbound.handleCardAction({
+        userId: "staff_alice",
+        content: JSON.stringify({
+          cardPrivateData: {
+            params: { xb_action: approvalCard?.actions.primaryToken },
+          },
+        }),
+      });
+      decideRefuses = null;
+      expect(refused.cardData).toBeUndefined();
+      return refused.toast;
+    };
+    expect(await refusedAnswer(CONSENT_DUE_MESSAGE)).toEqual({
+      type: "error",
+      content: CONSENT_DUE_MESSAGE,
+    });
+    expect(await refusedAnswer("Approvals are unavailable.")).toEqual({
+      type: "error",
+      content: "审批未能完成，请到熊宝网页端查看。",
+    });
+    expect(decided).toEqual([]);
+
     const res = await inbound.handleCardAction({
       userId: "staff_alice",
       content: JSON.stringify({

@@ -14,7 +14,7 @@
  *     和管理员接口读写。不授予 DELETE：邀请只标记，不删除。
  * - `legal_acceptances`：谁在什么时候同意了哪一版用户协议和隐私政策。
  *   - 主键 `(tenant_id, version)`；`content_digest`：当时两份文本的 SHA-256，证明同意的是哪份内容。
- *   - `accepted_via`：在网页上同意的，还是在熊宝手机端同意、由它的服务端报来的（`legal_acceptances_via_check`）。
+ *   - `accepted_via`：在网页（`web`）、数字员工的手机应用（`app`），还是在熊宝手机端（`phone`，由它的服务端报来）同意的（`legal_acceptances_via_check`）。
  *   - 开启并强制行级安全，四条策略都只认本人与 `platform`；不授予 UPDATE、DELETE，写下就不改。
  * - 已有数据：不动。已有的人不需要邀请，照常登录。
  * - 先 REVOKE 再 GRANT：0000 的默认权限会把新表的四种权限都给 `xiongbao_app`。
@@ -55,7 +55,7 @@ CREATE TABLE public.legal_acceptances (
     accepted_via text DEFAULT 'web'::text NOT NULL,
     accepted_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT legal_acceptances_pkey PRIMARY KEY (tenant_id, version),
-    CONSTRAINT legal_acceptances_via_check CHECK ((accepted_via = ANY (ARRAY['web'::text, 'phone'::text]))),
+    CONSTRAINT legal_acceptances_via_check CHECK ((accepted_via = ANY (ARRAY['web'::text, 'app'::text, 'phone'::text]))),
     CONSTRAINT legal_acceptances_owner CHECK ((tenant_id <> ALL (ARRAY['system'::text, 'platform'::text, 'team'::text])))
 );
 --> statement-breakpoint

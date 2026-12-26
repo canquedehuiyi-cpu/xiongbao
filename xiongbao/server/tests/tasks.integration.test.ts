@@ -50,6 +50,8 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import type { AttentionResponse } from "../src/proactive/contracts";
 import { createProactiveStore } from "../src/proactive/store";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
@@ -1586,6 +1588,49 @@ describe("a turn queued by a Start from before tasks", () => {
     expect((await taskStore.get(owner.id, task.id)).status).toBe(
       "ready_for_review",
     );
+  });
+
+  test("waits while its person has new terms to agree to, and runs once they have", async () => {
+    const { owner, item } = await seed();
+    await asOwner(owner, () =>
+      proactive.resolveSuggestion(owner.id, item.id, "started"),
+    );
+    await asOwner(owner, () =>
+      queue.offer({
+        kind: PROACTIVE_TASK_KIND,
+        key: item.id,
+        payload: { ownerUserId: owner.id, suggestionId: item.id },
+      }),
+    );
+    script = (input) => reply(input, "The reply to Sam is drafted.");
+    const from = asked.length;
+    const legal = createLegalConsent(database, {
+      version: `tasks-${randomUUID()}`,
+      contentDigest: "digest",
+    });
+    configureConsentGate(legal);
+    try {
+      await tasks.sweep();
+      await tasks.idle();
+      expect(asked.length - from).toBe(0);
+      const [held] = await database
+        .select()
+        .from(workItems)
+        .where(
+          and(
+            eq(workItems.kind, PROACTIVE_TASK_KIND),
+            eq(workItems.key, item.id),
+          ),
+        );
+      expect(held).toMatchObject({ attempts: 0, finishedAt: null });
+
+      await legal.accept(owner.id);
+      await tasks.sweep();
+      await tasks.idle();
+      expect(asked.length - from).toBe(1);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("that already failed once under the old one-try rule is not run again", async () => {

@@ -22,6 +22,13 @@ import {
   users,
 } from "../src/db/schema";
 import { createThreadResultPoster } from "../src/devices/queued-results";
+import {
+  CONSENT_DUE_CODE,
+  CONSENT_DUE_MESSAGE,
+  configureConsentGate,
+  consentDue,
+  LegalConsentRequiredError,
+} from "../src/legal/gate";
 import { createUnboundModelOf } from "../src/models/model-picks";
 import {
   type DeploymentCredential,
@@ -322,6 +329,45 @@ describe("没有模型可调的一轮不开卡、不扣额度", () => {
     ]);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(await charged()).toEqual(before);
+  });
+
+  test("还没同意协议的人：对话里收到「先同意协议」的 RUN_ERROR，不开卡、不扣额度；同意以后照常", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: `mnc-${suite}`,
+      due: async (id) => id === tenantId && !agreed,
+    });
+    try {
+      // As index.ts asks it, before the model is looked for.
+      const asked: ConstructorParameters<typeof PostgresAgentRunner>[5] =
+        async (_agentId, run) =>
+          (await consentDue(run.ownerUserId))
+            ? new LegalConsentRequiredError()
+            : null;
+      const before = await charged();
+      const agent = new Answers(builtIn);
+      const refused = await turn(agent, { wrapped: true, preflight: asked });
+      expect(refused.error).toBeUndefined();
+      expect(refused.events).toEqual([
+        expect.objectContaining({
+          type: EventType.RUN_ERROR,
+          message: CONSENT_DUE_MESSAGE,
+          code: CONSENT_DUE_CODE,
+        }),
+      ]);
+      expect(agent.calls).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await charged()).toEqual(before);
+
+      agreed = true;
+      const { error } = await turn(agent, { wrapped: true, preflight: asked });
+      expect(error).toBeUndefined();
+      expect(agent.calls).toBe(1);
+      await settle(before.cards + 1);
+      expect((await charged()).cards).toBe(before.cards + 1);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("不调模型的回帖照常写进对话：设备结果（FixedReply）不受预检拦截（Codex 复审）", async () => {

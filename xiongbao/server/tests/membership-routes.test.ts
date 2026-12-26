@@ -178,6 +178,75 @@ describe("inviting somebody", () => {
     },
   );
 
+  const ACCOUNT = "0b0f1c1e-7f0a-4a43-9b57-8d8a4a3f6c22";
+  const invitee = async (given: string) =>
+    given === ACCOUNT
+      ? { ok: true as const, accountId: ACCOUNT, name: "小王" }
+      : { ok: false as const, status: 404 as const, message: "没有这个账号" };
+
+  test("invites a 熊宝 account by its number, with a link that lets nobody else in", async () => {
+    const { store, asked } = invitationStore();
+    const { request, audited } = appWith(
+      { invitations: store, invitee },
+      { role: "admin" },
+    );
+    const response = await request(PATH, json({ accountId: ACCOUNT }));
+    expect(response.status).toBe(201);
+    const body = await response.text();
+    expect((JSON.parse(body) as { link: string }).link).toBe(
+      "http://localhost:3001/sign",
+    );
+    expect(body).not.toContain("the-code");
+    expect(asked).toEqual([
+      {
+        email: `xb-${ACCOUNT}@account.xiongbao.invalid`,
+        name: "小王",
+        role: "user",
+        invitedBy: ME.id,
+      },
+    ]);
+    expect(audited.map((event) => event.eventType)).toEqual(["person.invited"]);
+    const unknown = await request(PATH, json({ accountId: "nobody" }));
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toEqual({ error: "没有这个账号" });
+    // The dedicated address is not one an administrator may type: it would skip asking who the account is.
+    expect(
+      (
+        await request(
+          PATH,
+          json({ email: `xb-${ACCOUNT}@account.xiongbao.invalid` }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(asked).toHaveLength(1);
+  });
+
+  test("offers only the account number where nothing else may sign in", async () => {
+    const { store, asked } = invitationStore();
+    const { request } = appWith(
+      { invitations: store, invitee },
+      {
+        role: "admin",
+        env: {
+          XIONGBAO_ACCOUNT_URL: "https://aigc.example",
+          XIONGBAO_ACCOUNT_SERVICE_KEY: "s".repeat(40),
+          XIONGBAO_ACCOUNT_ONLY: "true",
+        },
+      },
+    );
+    expect(await (await request(PATH)).json()).toMatchObject({
+      byAccount: true,
+      accountOnly: true,
+    });
+    expect((await request(PATH, json({ email: "a@team.test" }))).status).toBe(
+      400,
+    );
+    expect(asked).toEqual([]);
+    expect((await request(PATH, json({ accountId: ACCOUNT }))).status).toBe(
+      201,
+    );
+  });
+
   test("withdraws one, and answers 404 for one that is gone or is no id at all", async () => {
     const { store } = invitationStore();
     const { request } = appWith({ invitations: store }, { role: "admin" });

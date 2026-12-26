@@ -17,6 +17,7 @@ import {
   OPEN_TOKEN_TTL_MS,
   readOpenToken,
 } from "../src/content/token";
+import { configureConsentGate } from "../src/legal/gate";
 import { createOriginGuard } from "../src/request-trust";
 
 const KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -674,6 +675,24 @@ describe("stillAllowed", () => {
         grant({ target: { kind: "app", port: 4000, path: "" } }),
       ),
     ).toBe(false);
+  });
+
+  test("a link made earlier stops holding while the person has new terms to agree to", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: "content-open",
+      due: async (id) => id === "m2" && !agreed,
+    });
+    try {
+      expect(await realAccess().stillAllowed(grant())).toBe(false);
+      expect(
+        await realAccess().stillAllowed(grant({ person: "owner-1" })),
+      ).toBe(true);
+      agreed = true;
+      expect(await realAccess().stillAllowed(grant())).toBe(true);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("a card grant fails once the card no longer lists the folder", async () => {

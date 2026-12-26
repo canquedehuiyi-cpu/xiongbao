@@ -601,7 +601,12 @@ new account is created only for:
 - somebody a provider you run names: a registered OIDC or SAML connection, Okta, or Microsoft with
   `MICROSOFT_OAUTH_TENANT_ID` set to one directory. You decide there who has an account;
 - an address the provider says is verified and that `SIGNIN_ALLOWED_EMAIL_DOMAINS` or
-  `INITIAL_ADMIN_EMAILS` names.
+  `INITIAL_ADMIN_EMAILS` names;
+- a 熊宝 account an administrator invited by its number. The account service names the number at
+  sign-in, so another account holding the same link gets nowhere. A first 熊宝 sign-in without an
+  invitation opens no account, in the browser or from the phone.
+
+An invitation stops working when whoever sent it is suspended, removed or no longer an administrator.
 
 Everybody else is refused by the server, whether they came through the page or called
 `/api/auth/sign-up/email` themselves, and the answer is the same for an address that has an account
@@ -611,7 +616,8 @@ from the first start of a version that has it, unless you set `open`.
 
 A deployment with password sign-in only has nobody to send the first invitation, so its first
 administrator comes from the shell: `bun scripts/grant-admin.ts <email>` in the server prints a link
-that registers that address as an administrator within one day.
+that registers that address as an administrator within one day. Where people sign in with a 熊宝
+account, give the account's number instead of an address.
 
 **`XIONGBAO_ORGANIZATION_AUTH_URL` names an authority, not a provider.** It must be an HTTPS XiongBao Work
 origin, or HTTP on loopback, and a bare origin: a username, password, query, fragment or any path

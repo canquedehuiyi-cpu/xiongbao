@@ -1,6 +1,10 @@
 import type { CredentialSecretReader } from "../../credentials";
 import type { Database } from "../../db/client";
-import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
+import {
+  CONSENT_DUE_MESSAGE,
+  CONSENT_UNREAD_MESSAGE,
+  consentDue,
+} from "../../legal/gate";
 import {
   boundModelName,
   createAgentUpstreamResolver,
@@ -98,8 +102,13 @@ export function createAgentModelService(options: {
     tenantId: string,
     claims: { agentId: string; threadId: string },
   ): Promise<string | null> => {
-    // Its pass outlives a restart with new terms, and every call it makes is paid for.
-    if (await consentDue(tenantId)) return CONSENT_DUE_MESSAGE;
+    // Its pass outlives a restart with new terms, and every call it makes is paid for. The proxy lets a
+    // call through when an allowance can't be read; this it must not, so a failed read is a refusal here.
+    try {
+      if (await consentDue(tenantId)) return CONSENT_DUE_MESSAGE;
+    } catch {
+      return CONSENT_UNREAD_MESSAGE;
+    }
     if (quota) {
       const allowance = await overMonthlyAllowance(quota, tenantId);
       if (allowance) return allowance;

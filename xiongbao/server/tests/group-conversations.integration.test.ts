@@ -49,6 +49,8 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import { createPrivateShareCheck } from "../src/proactive/private-share";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -2163,6 +2165,45 @@ describe("group conversations in PostgreSQL", () => {
       await runAsTenant("platform", () => conversations.sweep());
       expect(graceSaw).toContain("what is the status?");
       expect(graceSaw).not.toContain("launch slipped");
+    });
+  });
+
+  test("a message sent before new terms were published waits for its sender to agree, then is answered", async () => {
+    const owner = await person();
+    await as(owner, async () => {
+      const ada = await bot(owner, "Ada");
+      const grace = await bot(owner, "Grace");
+      let answered = 0;
+      const { conversations } = service({
+        replies: {
+          [ada]: () => {
+            answered += 1;
+            return "On it.";
+          },
+        },
+      });
+      const channel = await conversations.create(owner.id, {
+        agentIds: [ada, grace],
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-new-terms`,
+        text: "status?",
+        agentId: ada,
+      });
+      const legal = createLegalConsent(database, {
+        version: `group-${randomUUID()}`,
+        contentDigest: "digest",
+      });
+      configureConsentGate(legal);
+      try {
+        await drain(conversations);
+        expect(answered).toBe(0);
+        await legal.accept(owner.id);
+        await drain(conversations);
+        expect(answered).toBe(1);
+      } finally {
+        configureConsentGate(undefined);
+      }
     });
   });
 

@@ -21,7 +21,8 @@
 #      from the old image on new volumes, the restore, and the switch to the usual name and port. The person
 #      signs in, the first group is there and the second is not, and the files are back. This tree's image then
 #      upgrades it. A damaged backup first: the commands stop there and leave the server stopped, and run again
-#      with the whole one they restore it.
+#      with the whole one they restore it. Somebody stopped after the backup is still stopped after the restore,
+#      and no sign-in of the backup is.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -38,6 +39,7 @@ SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 REHEARSAL_PASSWORD=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export REHEARSAL_PASSWORD
 EMAIL=rollback@example.test
+STOPPED=rollback-stopped@example.test
 mkdir -p "$EVIDENCE"
 : >"$EVIDENCE/result.txt"
 FAILS=0
@@ -131,7 +133,7 @@ manual() { # marker
   # The restore drops a whole database: only the switch may name the server in use.
   case "$1:$block" in
     *:) die "docs/deployment-xiongbao.md has no $1 block" ;;
-    backup:*xiongbao-restore* | backup-files:*xiongbao-restore*) die "the $1 block names a restored server" ;;
+    backup:*xiongbao-restore* | backup-files:*xiongbao-restore* | restore-revoked:*xiongbao-restore*) die "the $1 block names a restored server" ;;
     restore-new:*xiongbao-local* | restore:*xiongbao-local*) die "the $1 block names the server in use" ;;
   esac
   block=${block//xiongbao-local/$NAME}
@@ -156,6 +158,7 @@ start "$NAME" "$OLD_IMAGE" "the last release starts on a new volume"
 person sign-up "$EMAIL"
 person add "$EMAIL" before-upgrade
 expect "the group is there" before-upgrade "$(person list "$EMAIL")"
+person sign-up "$STOPPED"
 OLD_LEDGER=$(ledger)
 OLD_RIGHTS=$(rights)
 manual backup
@@ -191,9 +194,12 @@ fi
 
 # 5. ------------------------------------------------------------------------------------------------
 start "$NAME" "$NEW_IMAGE" "this tree serves while a second server is made ready"
+echo "INSERT INTO revoked_access (email, revoked_by) VALUES ('$STOPPED', 'rehearsal');" | owner_sql
 manual restore-new
 wait_healthy "the last release starts on new volumes beside it" "$R" 3780
 docker stop --time 30 "$NAME" >/dev/null
+manual restore-revoked
+expect "the manual takes the stopped people out of the old database" "$STOPPED" "$(cut -f1 "$WORK/backup/revoked.tsv")"
 mv "$WORK/backup/database.dump" "$WORK/whole.dump"
 head -c "$(($(stat -c %s "$WORK/whole.dump") / 2))" "$WORK/whole.dump" >"$WORK/backup/database.dump"
 if manual restore >"$EVIDENCE/damaged-backup.txt" 2>&1; then fail "the manual's restore commands took a damaged backup"; fi
@@ -206,6 +212,8 @@ wait_healthy "it takes the usual name and port"
 expect "the server from before the restore is kept, stopped" false "$(running "$R-before")"
 expect "the restored ledger is the last release's" "$OLD_LEDGER" "$(ledger)"
 expect "nobody has other rights in the database than before" "$OLD_RIGHTS" "$(rights)"
+expect "who was stopped after the backup is still stopped, and nobody is signed in" "$STOPPED 0" \
+  "$(echo "SELECT (SELECT string_agg(email, ',') FROM revoked_access) || ' ' || (SELECT count(*) FROM sessions);" | owner_sql)"
 expect "the person signs in and finds only the group from before the backup" before-upgrade "$(person list "$EMAIL")"
 expect "the employee's file is back, its owner and mode too, and so is the browser's" "1234:1234 600 kept login" \
   "$(docker exec "$NAME" sh -c 'echo "$(stat -c "%u:%g %a" /workspace/rehearsal/note.txt) $(cat /workspace/rehearsal/note.txt /profiles/rehearsal.txt | tr "\n" " ")"' | sed 's/ *$//')"

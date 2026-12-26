@@ -4688,7 +4688,8 @@ export function mountCopilotRuntime(
     // A suggestion calls the model without going through the runner, which refuses every other turn.
     if (
       request.method === "POST" &&
-      context.req.path.endsWith("/suggest") &&
+      // The last segment, as the runtime matches it: `…/suggest/` is a suggestion too.
+      context.req.path.split("/").filter(Boolean).at(-1) === "suggest" &&
       (await consentDue(actor.id))
     )
       return context.json(

@@ -10,7 +10,7 @@
  * after the account exists, which leaves a sign-up that failed half-way free to try again.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { and, desc, eq, exists, gt, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   revokedAccess,
@@ -117,25 +117,14 @@ export function createInvitationStore(database: Database): InvitationStore {
    */
   const inviterStands = or(
     eq(signupInvitations.invitedBy, SHELL_INVITER),
-    exists(
-      database
-        .select({ id: users.id })
-        .from(users)
-        .innerJoin(
-          userRoles,
-          and(eq(userRoles.userId, users.id), eq(userRoles.role, "admin")),
+    sql`exists (
+      select 1 from ${users}
+      join ${userRoles} on ${userRoles.userId} = ${users.id} and ${userRoles.role} = 'admin'
+      where ${users.id} = ${signupInvitations.invitedBy}
+        and not exists (
+          select 1 from ${revokedAccess} where ${revokedAccess.email} = lower(${users.email})
         )
-        .leftJoin(
-          revokedAccess,
-          eq(revokedAccess.email, sql`lower(${users.email})`),
-        )
-        .where(
-          and(
-            eq(users.id, signupInvitations.invitedBy),
-            isNull(revokedAccess.email),
-          ),
-        ),
-    ),
+    )`,
   );
   const working = and(
     open,

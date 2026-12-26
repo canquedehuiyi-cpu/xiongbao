@@ -53,10 +53,14 @@ export function createConsentRoutes(
     if (!consent) return context.json({ error: "这份文本还没有公布。" }, 404);
     const body = (await context.req.json().catch(() => null)) as {
       version?: unknown;
+      via?: unknown;
     } | null;
     const refusal = consent.refusalOf(body?.version);
     if (refusal) return context.json({ error: refusal }, 409);
-    await consent.accept(context.var.actor.id);
+    await consent.accept(
+      context.var.actor.id,
+      body?.via === "app" ? "app" : "web",
+    );
     return context.json({ ok: true });
   });
   return routes;

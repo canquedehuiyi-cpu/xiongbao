@@ -74,9 +74,9 @@ export const legalAcceptances = pgTable(
     tenantId: tenantId(),
     version: text("version").notNull(),
     contentDigest: text("content_digest").notNull(),
-    /** Where they agreed: on this deployment's own page, or in the 熊宝 phone app, which reports it. */
+    /** Where they agreed (`ConsentVia`): the web page, this product's phone app, or 熊宝接话, which reports it. */
     acceptedVia: text("accepted_via")
-      .$type<"web" | "phone">()
+      .$type<"web" | "app" | "phone">()
       .notNull()
       .default("web"),
     acceptedAt: timestamp("accepted_at", { withTimezone: true })
@@ -90,7 +90,7 @@ export const legalAcceptances = pgTable(
     }),
     check(
       "legal_acceptances_via_check",
-      sql`${table.acceptedVia} IN ('web', 'phone')`,
+      sql`${table.acceptedVia} IN ('web', 'app', 'phone')`,
     ),
     check(
       "legal_acceptances_owner",

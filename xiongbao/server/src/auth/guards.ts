@@ -62,8 +62,8 @@ export function createRoleRepository(database: Database): RoleRepository {
 
 /**
  * What somebody who has not agreed to the published terms may still change: agree, or close the
- * account. Signing out and in is `/api/auth/*`, which this guard is not in front of; the phone app first
- * takes itself off the push list, and does not sign out when that is refused.
+ * account. Signing out and in is `/api/auth/*`, which this guard is not in front of; the phone app takes
+ * itself off the push list first.
  */
 const OPEN_BEFORE_CONSENT = new Set([
   "/api/me/legal-consent",

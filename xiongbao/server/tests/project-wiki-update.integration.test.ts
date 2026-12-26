@@ -20,6 +20,7 @@ import {
 } from "../src/db/schema";
 import { createDeviceStore, reportedRoots } from "../src/devices/store";
 import { createKnowledgeStore } from "../src/knowledge/store";
+import { configureConsentGate } from "../src/legal/gate";
 import {
   createProjectWikiJobStore,
   queueUpdateOnSync,
@@ -354,6 +355,43 @@ describe("updating a project wiki after a sync", () => {
       state: "ready",
       commit: NEXT_COMMIT,
     });
+  });
+
+  test("a reconnect before the owner agreed to the terms leaves the update queued, and the first one after runs it", async () => {
+    const runner = makeRunner();
+    const { project } = await generated(runner);
+    const moved = await projects.recordSync(person, project.id, {
+      rootRef: codeRef,
+      commit: NEXT_COMMIT,
+    });
+    const queued = await queueUpdateOnSync(wiki, jobs)(person, moved, {
+      fromCommit: COMMIT,
+      toCommit: NEXT_COMMIT,
+      changedPaths: ["src/a.ts"],
+    });
+    if (!queued) throw new Error("nothing queued");
+    const roundsBefore = rounds.length;
+    const reconnect = async () => {
+      await runner.resume({ tenantId: person, deviceId: runnerId });
+      await runner.idle();
+      return await jobs.get(person, queued.id);
+    };
+
+    let agreed = false;
+    configureConsentGate({
+      version: `wiki-${suite}`,
+      due: async (id) => id === person && !agreed,
+    });
+    try {
+      expect(await reconnect()).toMatchObject({ status: "queued", round: 0 });
+      expect(rounds.length).toBe(roundsBefore);
+
+      agreed = true;
+      expect(await reconnect()).toMatchObject({ status: "done" });
+      expect(rounds.length).toBe(roundsBefore + 1);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("a person-edited page is marked stale, not rewritten", async () => {
