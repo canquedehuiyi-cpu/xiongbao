@@ -6,7 +6,7 @@ import {
   EventType,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import {
   createAcpTurnStarter,
@@ -23,10 +23,12 @@ import {
   threadRuns,
   threads,
   users,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import {
+  NOBODY,
   type SignedInWith,
   withSignInFrame,
   withWorkSignIn,
@@ -39,7 +41,9 @@ import {
 } from "../src/threads/postgres-runner";
 import { saidAll } from "../src/threads/stopped-runs";
 import { asPersonChat, onlyOnIdleThread } from "../src/threads/unattended-card";
+import { endRunsAtCut } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { untilBlockedBy } from "./support/locks";
 
 /**
  * 本人刚发出消息就点「停止」：这一轮还在读写数据库、没真正开始，也停得住。答「已停止」，之后不问模型、不动工具；
@@ -679,6 +683,142 @@ test("只断开熊宝时，刚发出的一句：凭邮箱的照答，别的停�
     });
   }
 });
+
+/** 绑着熊宝账号时做一件事。`disabled`：这条登录断开没有。 */
+async function linked(
+  body: (disabled: (now: boolean) => Promise<unknown>) => Promise<void>,
+) {
+  const mine = eq(xiongbaoAccountLinks.userId, alice);
+  await as(alice, () =>
+    database.insert(xiongbaoAccountLinks).values({
+      tenantId: alice,
+      userId: alice,
+      accountId: randomUUID(),
+      userName: "熊",
+    }),
+  );
+  try {
+    await body((now) =>
+      as(alice, () =>
+        database
+          .update(xiongbaoAccountLinks)
+          .set({ disabled: now })
+          .where(mine),
+      ),
+    );
+  } finally {
+    await as(alice, () => database.delete(xiongbaoAccountLinks).where(mine));
+  }
+}
+
+test("熊宝断开以后才来的（聊天软件里的一句、这件活停在哪里的说明），碰上正在停断开以前的活：照做", () =>
+  linked(async (disabled) => {
+    for (const where of ["entering", "card"] as const) {
+      await disabled(true);
+      endRunsAtCut(alice);
+      const door = gate();
+      const here = server({ [where]: door.pass });
+      worked = [];
+      const turn = said("帮我看看");
+      const ended = through("unknown", here, turn);
+      await door.arrived;
+      await cutAccount(here);
+      door.open();
+      expect(await ended).toContain(EventType.TEXT_MESSAGE_CONTENT);
+      expect(worked).toEqual([turn.input.runId]);
+    }
+  }));
+
+test("断开以前来的一轮还在进来，账号马上又恢复了：停下。网页上的一句，它的登录是断开时删掉的；恢复以后又断开一次的，别的副本处理的也算", () =>
+  linked(async (disabled) => {
+    for (const [why, elsewhere] of [
+      ["it came with a sign-in the cut took", false],
+      ["cut again", false],
+      ["cut again", true],
+    ] as const) {
+      await disabled(false);
+      // 传来的停止按对话的主人找：这段对话已经是这个人的。
+      const known = said("先说一句");
+      await through("own", server(), known);
+      await disabled(true);
+      endRunsAtCut(alice);
+      const door = gate();
+      const here = server({ entering: door.pass });
+      worked = [];
+      const turn = said("帮我看看", known.threadId);
+      const { threadId } = turn;
+      const ended = Promise.allSettled([
+        why === "cut again"
+          ? through("unknown", here, turn)
+          : withSignInFrame(
+              async () => NOBODY,
+              () => heard(here, turn),
+            ),
+      ]);
+      await door.arrived;
+      if (why === "cut again") {
+        await disabled(false);
+        await disabled(true);
+        if (!elsewhere) endRunsAtCut(alice);
+      }
+      if (elsewhere)
+        await here.stopFromRemote({
+          tenantId: alice,
+          threadId,
+          accessLost: "account",
+        });
+      else await cutAccount(here);
+      await disabled(false);
+      door.open();
+      await ended;
+      expect({ why, elsewhere, worked }).toEqual({
+        why,
+        elsewhere,
+        worked: [],
+      });
+    }
+  }));
+
+test("熊宝断开以前来的，断开以后才查到、才开始，也不算后来的：停下", () =>
+  linked(async (disabled) => {
+    for (const held of [false, true]) {
+      await disabled(false);
+      const here = server();
+      worked = [];
+      const turn = said("例行核对");
+      const { threadId } = turn;
+      const { runId } = turn.input;
+      const holding =
+        held &&
+        (await as(alice, () => here.hold({ threadId, runId, agentId: BOT })));
+      let ended: Promise<unknown> | undefined;
+      const start = () => {
+        ended = Promise.allSettled([through("unknown", here, turn)]);
+      };
+      // 它问断开没有的时候，断开的那笔事务正要提交：等提交了才问得到。
+      await as(alice, () =>
+        database.transaction(async (transaction) => {
+          await transaction.execute(
+            sql`lock table ${xiongbaoAccountLinks} in access exclusive mode`,
+          );
+          await transaction
+            .update(xiongbaoAccountLinks)
+            .set({ disabled: true })
+            .where(eq(xiongbaoAccountLinks.userId, alice));
+          if (held) return;
+          start();
+          await untilBlockedBy(transaction);
+        }),
+      );
+      // 占着对话的一直记着，断开是别的副本处理的、这边没听说，也一样。
+      if (!held) endRunsAtCut(alice);
+      await cutAccount(here);
+      if (held) start();
+      await ended;
+      if (holding) await as(alice, () => holding.release());
+      expect({ held, worked }).toEqual({ held, worked: [] });
+    }
+  }));
 
 test("凭哪种登录来的查得慢：查出来以前不开始，断开了的不会趁这时做起来", async () => {
   for (const via of ["own", "xiongbao"] as const) {

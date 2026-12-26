@@ -25,7 +25,7 @@ import {
 } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkItem, WorkQueue } from "../work/queue";
-import type { WaitStanding } from "./resume";
+import type { Switched, WaitStanding } from "./resume";
 import type { SignInRequestRecord } from "./types";
 
 /** The work-queue kind of a turn to be carried on after a sign-in. Its key is the request's id. */
@@ -48,6 +48,8 @@ export const CONVERSATION_GONE_REASON = "这段对话已经删掉了。";
 export const ROUTINE_OFF_REASON = "这个例行任务已经停用或者删掉了。";
 export const AUTOMATION_OFF_REASON = "这个自动任务已经停用或者删掉了。";
 export const CARD_CANCELLED_REASON = "这件活已经取消了。";
+export const OUT_OF_GROUP_REASON = "这位员工已经不在这个群里了。";
+export const HANDED_OVER_REASON = "这件活已经移交给别的员工了。";
 
 /** What the person reads when the server went down with the turn in its hands. */
 export const CUT_OFF_REASON =
@@ -59,16 +61,32 @@ const viaOf = ({ payload }: WorkItem) =>
 const reasonOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
+/** What it belonged to as its person answered. An earlier version noted only the ids of what was on. */
+function standingOf({ payload }: WorkItem): WaitStanding {
+  const { routineId, automationId, ...standing } = (payload.standing ??
+    {}) as WaitStanding & { routineId?: string; automationId?: string };
+  return {
+    ...(routineId && { routine: "on" }),
+    ...(automationId && { automation: "on" }),
+    ...standing,
+  };
+}
+
 /**
- * Why the turn is not wanted any more, if its person said so while it waited. What was off already when they
- * answered does not count: they answered all the same.
+ * Why the turn is not wanted any more, if its person said so while it waited: what it belongs to was
+ * deleted, or switched off. What was off already when they answered does not count, they answered all the
+ * same; nor does an automation that is off because its runs are used up.
  */
 function calledOff(item: WorkItem, now: WaitStanding): string | undefined {
-  const answered = (item.payload.standing ?? {}) as WaitStanding;
-  if (answered.channelId && !now.channelId) return CONVERSATION_GONE_REASON;
-  if (answered.routineId && !now.routineId) return ROUTINE_OFF_REASON;
-  if (answered.automationId && !now.automationId) return AUTOMATION_OFF_REASON;
-  if (answered.cardId && !now.cardId) return CARD_CANCELLED_REASON;
+  const answered = standingOf(item);
+  if (answered.channelId && !now.channelId)
+    return now.outOfGroup ? OUT_OF_GROUP_REASON : CONVERSATION_GONE_REASON;
+  const off = (before?: Switched, after?: Switched) =>
+    before && (!after || (before !== "stopped" && after === "stopped"));
+  if (off(answered.routine, now.routine)) return ROUTINE_OFF_REASON;
+  if (off(answered.automation, now.automation)) return AUTOMATION_OFF_REASON;
+  if (answered.cardId && !now.cardId)
+    return now.handedOver ? HANDED_OVER_REASON : CARD_CANCELLED_REASON;
 }
 
 export function createSignInTurns(deps: {
@@ -81,8 +99,11 @@ export function createSignInTurns(deps: {
     id: string,
   ) => Promise<SignInRequestRecord | null>;
   hold: HoldConversation;
-  /** What the turn belongs to, as it is now (`createWaitStanding`). */
-  standing: (request: SignInRequestRecord) => Promise<WaitStanding>;
+  /** What the turn belongs to, as it is now; `answered`: as it was then (`createWaitStanding`). */
+  standing: (
+    request: SignInRequestRecord,
+    answered?: WaitStanding,
+  ) => Promise<WaitStanding>;
   /** Why it is not to be done any more (its person was banned or cut off meanwhile), if so. */
   refused: (
     request: SignInRequestRecord,
@@ -112,7 +133,7 @@ export function createSignInTurns(deps: {
       const request = await deps.request(ownerUserId, item.key);
       if (!request) return false;
       over ??= await deps.refused(request, { signedInWith: viaOf(item) });
-      over ??= calledOff(item, await deps.standing(request));
+      over ??= calledOff(item, await deps.standing(request, standingOf(item)));
       if (Date.now() - (request.resolvedAt?.getTime() ?? since) > TOO_LATE_MS)
         over ??= TOO_LATE_REASON;
       await deps.resume(
@@ -163,7 +184,7 @@ export function createSignInTurns(deps: {
         item,
         item.payload.ownerUserId,
         (tenant) => carryOn(item, tenant),
-        // What it does counts as done with the sign-in its person answered with.
+        // What it does counts as done with the sign-in it was arranged with, or else answered with.
         async () => viaOf(item),
       );
       const tries = Number(item.payload.tries) || 0;
@@ -185,22 +206,23 @@ export function createSignInTurns(deps: {
     async answered(request: SignInRequestRecord): Promise<void> {
       if (!request.continuation) return;
       const { ownerUserId } = request;
-      const signedInWith = await currentSignIn(ownerUserId);
+      const answeredWith = await currentSignIn(ownerUserId);
       await runAsTenant(ownerUserId, () =>
         // The answer is given and cannot be given again.
-        surelyWritten(async () =>
-          queue.offer({
+        surelyWritten(async () => {
+          const { arrangedWith, ...standing } = await deps.standing(request);
+          return queue.offer({
             kind: SIGN_IN_TURN_KIND,
             key: request.id,
             payload: {
               ownerUserId,
-              signedInWith,
-              standing: await deps.standing(request),
+              signedInWith: arrangedWith ?? answeredWith,
+              standing,
               // No conversation, no line to stand in.
               threadId: request.threadId ?? request.id,
             },
-          }),
-        ),
+          });
+        }),
       );
     },
 

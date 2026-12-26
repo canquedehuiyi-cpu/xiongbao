@@ -730,7 +730,7 @@ function goalTool(here: World, run: { responsibilityRunId?: string } = {}) {
 async function routineTool(here: World, name: string, args: object) {
   useRoutineTools(routines);
   const said = await callTool(
-    { actorId: here.tenant, botId: here.botId },
+    { url: "", actorId: here.tenant, botId: here.botId },
     name,
     { ...args },
   ).finally(() => useRoutineTools(null));
@@ -765,9 +765,7 @@ for (const [what, { given, off }] of Object.entries(TOOLS)) {
       const here = await world(`told-${Object.keys(TOOLS).indexOf(what)}`);
       const { id, by } = await given(here);
       await here.asks("echo own", { by });
-      await here.as(() =>
-        inTurnOf({ kind: "person", id: here.tenant }, () => off(here, id)),
-      );
+      await here.as(() => inTurnOf({ kind: "person" }, () => off(here, id)));
       here.comesOnline();
       await poll(async () => (await queue.pending(here.target)) === 0);
       expect(here.ran).toEqual([]);
