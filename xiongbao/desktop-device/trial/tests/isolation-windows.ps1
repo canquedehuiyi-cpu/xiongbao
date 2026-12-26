@@ -1,0 +1,463 @@
+#Requires -Version 7.4
+# The trial beside the installed 0.2.28, on one Windows account: what the trial touches, and what is left of
+# it. For a clean machine only, as administrator; it leaves nothing installed.
+#
+#   isolation-windows.ps1 -Package TRIAL.zip -Formal SETUP.exe -Evidence FILE [-Shots DIR]
+#
+# The installed app is the published installer, paired with a stand-in server, with a folder, its web view's
+# profile and its start-at-login entry. Windows' own auditing then says of every program the trial starts
+# which files and registry keys of the installed app it opened, and where it connected to; a program that
+# does open them has to show up first, or an empty list would prove nothing. Next to that, everything the
+# installed app and the account keep is compared before and after.
+#
+#   Round A, the installed app closed: the trial is unpacked, opened against a hostile environment (a proxy,
+#   the variables that name another data folder), used and closed. Nothing of the installed app may differ,
+#   times included.
+#   Round B, both open: neither ends, disconnects or opens the other; 0.2.28 installed again over itself
+#   leaves the trial alone; the trial closed and its folder deleted leaves the installed app connected.
+#
+# Not covered here: SmartScreen and antivirus prompts on a downloaded file, and a person's own eyes.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Package,
+    [Parameter(Mandatory)][string]$Formal,
+    [Parameter(Mandatory)][string]$Evidence,
+    [string]$Shots = ''
+)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+$product = '熊宝数字员工 设备端'
+$installed = Join-Path $env:LOCALAPPDATA $product
+$exe = Join-Path $installed 'xiongbao-device.exe'
+$data = Join-Path $env:APPDATA 'com.xiongbao.device'
+$local = Join-Path $env:LOCALAPPDATA 'com.xiongbao.device'
+$version = 'Software\Microsoft\Windows\CurrentVersion'
+$formalPort = 4790
+$cdp = 9333
+$server = 'http://localhost:3775'
+$trapPort = 3776
+$everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+$desktop = Join-Path $env:USERPROFILE 'Desktop\熊宝 试用'
+$work = Join-Path $env:SystemDrive '\trial-work'
+foreach ($path in $data, $local, $installed, $desktop, $work) {
+    if (Test-Path -LiteralPath $path) { throw "$path already exists: this is not a clean machine." }
+}
+New-Item -ItemType Directory -Path (Split-Path $Evidence) -Force | Out-Null
+
+function Say([string]$Line) { $Line | Tee-Object -FilePath $Evidence -Append -Encoding utf8NoBOM | Write-Host }
+function Assert-That($Holds, [string]$Line, $Found) {
+    if (-not $Holds) { throw "$Line（实际：$($Found | Out-String)）" }
+    Say "PASS $Line"
+}
+function Wait-Until([int]$Seconds, [scriptblock]$Is) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    do {
+        $value = & $Is
+        if ($value) { return $value }
+        Start-Sleep -Milliseconds 300
+    } while ((Get-Date) -lt $until)
+}
+
+# --- the account, as it has to stay ---
+
+function Get-Files([string[]]$Folders) {
+    foreach ($folder in $Folders) {
+        foreach ($item in @(Get-Item -LiteralPath $folder -Force) + @(Get-ChildItem -LiteralPath $folder -Recurse -Force)) {
+            $hash = if (-not $item.PSIsContainer) { (Get-FileHash -LiteralPath $item.FullName).Hash }
+            "file|$($item.FullName)|$($item.CreationTimeUtc.Ticks)|$($item.LastWriteTimeUtc.Ticks)|$hash"
+        }
+    }
+}
+function Get-Key([string]$Path, [switch]$Recurse) {
+    $keys = @(Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue)
+    if ($keys -and $Recurse) { $keys += @(Get-ChildItem -LiteralPath $Path -Recurse -ErrorAction SilentlyContinue) }
+    foreach ($key in $keys) {
+        "key|$($key.Name)"
+        foreach ($name in $key.GetValueNames()) {
+            "value|$($key.Name)|$name|$($key.GetValueKind($name))|$($key.GetValue($name, $null, 'DoNotExpandEnvironmentNames') -join ' ')"
+        }
+    }
+}
+function Get-MakerKey {
+    Get-ChildItem -Path 'HKCU:\Software' -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-Item -LiteralPath "$($_.PSPath)\$product" -ErrorAction SilentlyContinue }
+}
+# Everything about starting, links and credentials that a program could have put on the account.
+function Get-Account {
+    foreach ($hive in 'HKCU:', 'HKLM:') { foreach ($key in 'Run', 'RunOnce', 'Explorer\StartupApproved') { Get-Key "$hive\$version\$key" -Recurse } }
+    Get-Key "HKCU:\$version\Uninstall" -Recurse
+    Get-MakerKey | ForEach-Object { Get-Key $_.PSPath -Recurse }
+    Get-ChildItem -LiteralPath 'HKCU:\Software\Classes' -ErrorAction SilentlyContinue | ForEach-Object { "class|$($_.PSChildName)" }
+    cmdkey /list | Where-Object { $_.Trim() } | ForEach-Object { "credential|$($_.Trim())" }
+    foreach ($folder in 'Startup', 'CommonStartup', 'Programs', 'Desktop') {
+        Get-ChildItem -LiteralPath ([Environment]::GetFolderPath($folder)) -Force -File | ForEach-Object { "shortcut|$($_.FullName)|$($_.LastWriteTimeUtc.Ticks)|$((Get-FileHash -LiteralPath $_.FullName).Hash)" }
+    }
+    Get-ScheduledTask | Where-Object { ($_.Actions | Out-String) -match 'xiongbao|熊宝' } | ForEach-Object { "task|$($_.TaskPath)$($_.TaskName)" }
+}
+function Assert-Same([string[]]$Before, [string[]]$After, [string]$Line) {
+    $differs = @(Compare-Object -ReferenceObject $Before -DifferenceObject $After | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+    Assert-That (-not $differs) "$Line（$($Before.Count) 项）" $differs
+}
+# What of the installed app stays the same while it is itself open: its programs and what the person set up.
+function Get-Kept {
+    Get-ChildItem -LiteralPath $installed -File | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName).Hash)" }
+    foreach ($file in 'device.json', 'runner\runner-state.json', 'runner\runner-roots.json', 'runner\runner-apps.json') {
+        "$file|$((Get-FileHash -LiteralPath (Join-Path $data $file)).Hash)"
+    }
+}
+# Every key of the account's registry with the lines under it, for a list of what changed at all.
+function Export-Account {
+    $file = Join-Path ([IO.Path]::GetTempPath()) "account-$([Guid]::NewGuid()).reg"
+    & reg.exe export HKCU $file /y | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'HKCU could not be exported.' }
+    $keys = [Collections.Generic.Dictionary[string, string]]::new()
+    $key = ''
+    $lines = [Text.StringBuilder]::new()
+    foreach ($line in [IO.File]::ReadLines($file)) {
+        if ($line.StartsWith('[')) {
+            if ($key) { $keys[$key] = $lines.ToString() }
+            $key = $line.Trim('[', ']')
+            $null = $lines.Clear()
+        } else { $null = $lines.AppendLine($line) }
+    }
+    if ($key) { $keys[$key] = $lines.ToString() }
+    Remove-Item -LiteralPath $file
+    $keys
+}
+
+# --- Windows' own record of who opened what ---
+
+function Start-Audit {
+    & wevtutil.exe sl Security /ms:1073741824
+    # File system, registry, handles, processes started and ended, connections. By number: names are translated.
+    foreach ($kind in '921D', '921E', '9223', '922B', '922C', '9226') {
+        & auditpol.exe /set "/subcategory:{0CCE$kind-69AE-11D9-BED3-505054503030}" /success:enable /failure:enable | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Auditing $kind could not be turned on." }
+    }
+    New-ItemProperty -Path (New-Item -Path "HKLM:\$version\Policies\System\Audit" -Force).PSPath -Name ProcessCreationIncludeCmdLine_Enabled -Value 1 -PropertyType DWord -Force | Out-Null
+    # Whatever is done to the installed app's own folders, and whatever is written anywhere in AppData.
+    foreach ($folder in $installed, $data, $local) { Set-FolderAudit $folder 'FullControl' }
+    foreach ($folder in $env:APPDATA, $env:LOCALAPPDATA) { Set-FolderAudit $folder 'CreateFiles, CreateDirectories, Delete, DeleteSubdirectoriesAndFiles' }
+    $keys = @("HKCU:\$version\Run", "HKCU:\$version\Uninstall\$product") + @(Get-MakerKey | ForEach-Object PSPath)
+    foreach ($path in $keys) {
+        $acl = Get-Acl -LiteralPath $path -Audit
+        $acl.AddAuditRule([Security.AccessControl.RegistryAuditRule]::new($everyone, 'FullControl', 'ContainerInherit', 'None', 'Success, Failure'))
+        Set-Acl -LiteralPath $path -AclObject $acl
+    }
+}
+function Set-FolderAudit([string]$Folder, [Security.AccessControl.FileSystemRights]$Rights) {
+    $item = [IO.DirectoryInfo]::new($Folder)
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($item, 'Audit')
+    $acl.AddAuditRule([Security.AccessControl.FileSystemAuditRule]::new($everyone, $Rights, 'ContainerInherit, ObjectInherit', 'None', 'Success, Failure'))
+    [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
+}
+
+$fields = 'ProcessId', 'ProcessID', 'NewProcessId', 'ProcessName', 'NewProcessName', 'CommandLine', 'ObjectName', 'ObjectValueName', 'AccessMask', 'Application', 'DestAddress', 'DestPort', 'SourceAddress', 'SourcePort', 'Protocol'
+function Read-Audit([int[]]$Ids, [datetime]$From) {
+    $selector = [Diagnostics.Eventing.Reader.EventLogPropertySelector]::new([string[]]($fields | ForEach-Object { "Event/EventData/Data[@Name='$_']" }))
+    $query = "*[System[($(($Ids | ForEach-Object { "EventID=$_" }) -join ' or ')) and TimeCreated[@SystemTime>='$($From.ToUniversalTime().ToString('o'))']]]"
+    $reader = [Diagnostics.Eventing.Reader.EventLogReader]::new([Diagnostics.Eventing.Reader.EventLogQuery]::new('Security', 'LogName', $query))
+    try {
+        while ($record = $reader.ReadEvent()) {
+            $values = $record.GetPropertyValues($selector)
+            $entry = @{ Id = $record.Id; At = $record.TimeCreated.ToUniversalTime() }
+            foreach ($i in 0..($fields.Count - 1)) { if ($null -ne $values[$i]) { $entry[$fields[$i]] = $values[$i] } }
+            # A hash table does not tell ProcessId from ProcessID, which is what the connections call it.
+            $entry.ProcessId = [long]"$($values[0] ?? $values[1])"
+            $entry
+            $record.Dispose()
+        }
+    } finally { $reader.Dispose() }
+}
+
+# What these programs, started from here, and everything they started did: the installed app's files and keys it
+# opened, the connections it made, the programs, and what it wrote elsewhere in AppData.
+$formalObjects = 'com\.xiongbao\.device(\\|$)|熊宝数字员工 设备端(\\|\.lnk|$)|\\CurrentVersion\\Run(\\|$)'
+function Get-Deeds([int[]]$Roots, [datetime]$From) {
+    Start-Sleep -Seconds 2
+    # A process number is used again once its process has ended, so each is one only between two moments.
+    $alive = @{}
+    $lives = [Collections.Generic.List[object]]::new()
+    $programs = [Collections.Generic.List[object]]::new()
+    foreach ($event in Read-Audit 4688, 4689 $From) {
+        if ($event.Id -eq 4689) {
+            if ($alive[$event.ProcessId]) { $alive[$event.ProcessId].To = $event.At; $alive.Remove($event.ProcessId) }
+            continue
+        }
+        $new = [long]"$($event.NewProcessId)"
+        if (-not ($new -in $Roots -and $event.ProcessId -eq $PID) -and -not $alive[$event.ProcessId]) { continue }
+        $life = @{ Process = $new; From = $event.At.AddMilliseconds(-50); To = [datetime]::MaxValue }
+        $alive[$new] = $life
+        $lives.Add($life)
+        $programs.Add(@{ Path = $event.NewProcessName; Command = $event.CommandLine })
+    }
+    if (-not $programs) { throw "Windows recorded no start of $($Roots -join ', ')." }
+    $of = @{}
+    foreach ($life in $lives) { $of[$life.Process] = @($of[$life.Process]) + $life }
+    $its = { param($event) foreach ($life in $of[$event.ProcessId]) { if ($life -and $event.At -ge $life.From -and $event.At -le $life.To) { return $true } } }
+    $objects = [Collections.Generic.HashSet[string]]::new()
+    $written = [Collections.Generic.HashSet[string]]::new()
+    $seen = 0
+    foreach ($event in Read-Audit 4656, 4657, 4663 $From) {
+        $seen++
+        if (-not (& $its $event)) { continue }
+        $by = Split-Path -Leaf "$($event.ProcessName)"
+        $mask = [long]"$($event.AccessMask ?? 0)"
+        if ("$($event.ObjectName)" -match $formalObjects) { $null = $objects.Add(('{0} {1} 0x{2:x} {3} {4}' -f $by, $event.Id, $mask, $event.ObjectName, $event.ObjectValueName).Trim()) }
+        elseif ($event.Id -eq 4663 -and ($mask -band 0x10046)) { $null = $written.Add("$by $($event.ObjectName)") }
+    }
+    $connections = [Collections.Generic.HashSet[string]]::new()
+    $open = [Collections.Generic.HashSet[string]]::new()
+    foreach ($event in Read-Audit 5154, 5156, 5157, 5158 $From) {
+        if (-not (& $its $event)) { continue }
+        $by = Split-Path -Leaf "$($event.Application)"
+        if ($event.Id -in 5156, 5157) { $null = $connections.Add("$by $($event.DestAddress):$($event.DestPort)") }
+        elseif ($event.Id -eq 5154) { $null = $open.Add("$by $($event.SourceAddress):$($event.SourcePort)") }
+    }
+    [pscustomobject]@{ Programs = $programs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Seen = $seen }
+}
+
+# --- the two apps ---
+
+# What 「全部解压缩」 does. It goes on by itself, so it is done when every byte is there.
+function Expand-ByExplorer {
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    $whole = ($archive.Entries | Measure-Object Length -Sum).Sum
+    $archive.Dispose()
+    $shell = New-Object -ComObject Shell.Application
+    $shell.NameSpace([string]$desktop).CopyHere($shell.NameSpace([string]$zip).Items(), 0x614)
+    $size = { (Get-ChildItem -LiteralPath $desktop -Recurse -File | Measure-Object Length -Sum).Sum }
+    if (-not (Wait-Until 60 { (& $size) -eq $whole })) { throw "Explorer unpacked $(& $size) of $whole bytes." }
+}
+
+function Get-Seen { (Invoke-RestMethod -NoProxy -Uri "http://127.0.0.1:$formalPort/seen" -TimeoutSec 5) | ForEach-Object { $_ } }
+function Get-Trial { Invoke-RestMethod -NoProxy -Uri "http://127.0.0.1:3775/__seen" -TimeoutSec 5 }
+function Get-Ids([string]$Name) { @(Get-Process -Name $Name -ErrorAction SilentlyContinue | ForEach-Object Id | Sort-Object) }
+# The runner that keeps the connection, not the short commands the window starts of the same file.
+function Get-Connected([string]$Name) {
+    @(Get-CimInstance Win32_Process -Filter "Name='$Name.exe'" | Where-Object { $_.CommandLine -match ' --server ' } | ForEach-Object { [int]$_.ProcessId } | Sort-Object)
+}
+function Get-FormalIds { @(Get-Ids 'xiongbao-device') + @(Get-Connected 'xiongbao-runner') }
+function Get-TrialIds { @(Get-Ids 'xiongbao-trial') + @(Get-Connected 'xiongbao-trial-runner') }
+function Get-WebViews([string]$Folder) {
+    @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { "$($_.CommandLine)".Contains($Folder, 'OrdinalIgnoreCase') })
+}
+
+function Start-Formal {
+    $since = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    Start-Process -FilePath $exe | Out-Null
+    $link = Wait-Until 90 { Get-Seen | Where-Object { $_.at -gt $since -and $_.up } | Select-Object -Last 1 }
+    if (-not $link) { throw 'The installed 0.2.28 did not come online within 90 s.' }
+    $link
+}
+function Stop-Formal {
+    Get-Process -Name 'xiongbao-device', 'xiongbao-runner', 'agent-desktop' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    if (-not (Wait-Until 20 { -not (Get-Ids 'xiongbao-device') -and -not (Get-Ids 'xiongbao-runner') -and -not (Get-WebViews 'com.xiongbao.device') })) { throw 'The installed app did not end.' }
+}
+# With what a computer could have set that would lead it astray, and the port its buttons are pressed through.
+function Start-Trial {
+    $process = Start-Process -FilePath $trial -PassThru -Environment @{
+        HTTP_PROXY                           = $trap
+        HTTPS_PROXY                          = $trap
+        ALL_PROXY                            = $trap
+        XIONGBAO_RUNNER_DATA_DIR             = Join-Path $data 'runner'
+        XIONGBAO_SERVER_URL                  = $trap
+        WEBVIEW2_USER_DATA_FOLDER            = $local
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$cdp"
+    }
+    $null = $process.Handle
+    $trials.Add($process.Id)
+    $process
+}
+function Invoke-Driver([string]$Scenario) {
+    & bun (Join-Path $PSScriptRoot 'drive-windows.ts') $Scenario --cdp $cdp --server $server --away $trap --work $work --refuse ($refused -join '|') --shots $Shots | ForEach-Object { Say $_ }
+    if ($LASTEXITCODE -ne 0) { throw "The trial's window: '$Scenario' did not go as it should." }
+}
+function Stop-Trial {
+    Invoke-Driver quit
+    $gone = Wait-Until 20 { if (-not (Get-Ids 'xiongbao-trial') -and -not (Get-Ids 'xiongbao-trial-runner') -and -not (Get-WebViews $folder)) { 'gone' } }
+    Assert-That $gone '点「退出试用版」：客户端、runner、网页进程都结束了' (Get-Process -Name 'xiongbao-trial*' -ErrorAction SilentlyContinue)
+}
+function Assert-Opens-Once([string]$File, [string]$Name, [string]$Line) {
+    $before = Get-Ids $Name
+    $second = if ($Name -ceq 'xiongbao-trial') { Start-Trial } else { Start-Process -FilePath $File -PassThru }
+    $null = $second.Handle
+    $ended = $second.WaitForExit(20000)
+    Assert-That ($ended -and -not (Compare-Object $before (Get-Ids $Name))) $Line (Get-Ids $Name)
+}
+
+$started = [Collections.Generic.List[object]]::new()
+$trials = [Collections.Generic.List[int]]::new()
+$settings = "HKCU:\$version\Internet Settings"
+$proxy = Get-ItemProperty -LiteralPath $settings
+try {
+    # Another address of this very computer: whatever reaches it did not stay on localhost.
+    $address = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' -and $_.IPAddress -notmatch '^(127|169\.254)\.' } | Select-Object -First 1 -ExpandProperty IPAddress
+    $trap = "http://${address}:$trapPort"
+    $standIn = Join-Path $PSScriptRoot 'stand-in.ts'
+    $started.Add((Start-Process -FilePath bun -ArgumentList $standIn, '--port', '3775' -PassThru -NoNewWindow))
+    $started.Add((Start-Process -FilePath bun -ArgumentList $standIn, '--port', $trapPort, '--host', $address -PassThru -NoNewWindow))
+    $started.Add((Start-Process -FilePath bun -ArgumentList (Join-Path $PSScriptRoot '../../../scripts/ci/device-upgrade-server.ts'), $formalPort -PassThru -NoNewWindow))
+    foreach ($up in { Get-Trial }, { Get-Seen; $true }, { Invoke-RestMethod -NoProxy -Uri "$trap/__seen" -TimeoutSec 5 }) {
+        if (-not (Wait-Until 20 { try { & $up } catch { $null } })) { throw "A stand-in server did not start: $up" }
+    }
+
+    # --- the installed app, set up and used ---
+    $run = Start-Process -FilePath $Formal -ArgumentList '/S' -Wait -PassThru
+    if ($run.ExitCode -ne 0) { throw "The installer of 0.2.28 exited $($run.ExitCode)." }
+    $actual = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion.Trim()
+    if ($actual -cne '0.2.28') { throw "$exe is $actual, not 0.2.28." }
+    New-Item -ItemType Directory -Path (Join-Path $data 'runner'), (Join-Path $env:SystemDrive '\formal-work'), $work -Force | Out-Null
+    @{ server = "http://127.0.0.1:$formalPort"; name = 'formal' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $data 'device.json') -Encoding utf8NoBOM
+    @{ deviceId = 'formal'; token = 'formal-token'; server = "http://127.0.0.1:$formalPort" } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $data 'runner\runner-state.json') -Encoding utf8NoBOM
+    & (Join-Path $installed 'xiongbao-runner.exe') --data-dir (Join-Path $data 'runner') --add-root "work=$(Join-Path $env:SystemDrive '\formal-work')" | Write-Host
+    if ($LASTEXITCODE -ne 0) { throw "--add-root exited $LASTEXITCODE" }
+    '{ "apps": [] }' | Set-Content -LiteralPath (Join-Path $data 'runner\runner-apps.json') -Encoding utf8NoBOM
+    if (-not (Test-Path -LiteralPath "HKCU:\$version\Run")) { New-Item -Path "HKCU:\$version\Run" | Out-Null }
+    New-ItemProperty -LiteralPath "HKCU:\$version\Run" -Name 'xiongbao-device' -Value "`"$exe`" --autostart" -Force | Out-Null
+    & cmdkey.exe /generic:xiongbao-formal-canary /user:formal /pass:canary | Out-Null
+    $null = Start-Formal
+    if (-not (Wait-Until 30 { Test-Path -LiteralPath (Join-Path $local 'EBWebView\Default') })) { throw 'The installed app has no web view profile.' }
+    Start-Sleep -Seconds 3
+    Say "PASS 正式版 0.2.28（发布页的安装包，$((Get-FileHash -LiteralPath $Formal).Hash.ToLowerInvariant())）：已安装、配对、上线，有文件夹、网页数据、开机启动"
+    Stop-Formal
+
+    # --- the trial, unpacked as a person does it ---
+    New-Item -ItemType Directory -Path $desktop -Force | Out-Null
+    $zip = (Get-Item -LiteralPath $Package).FullName
+    Say "INFO 试用包 $(Split-Path -Leaf $zip)，SHA-256 $((Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant())"
+    Expand-ByExplorer
+    $folder = (Get-ChildItem -LiteralPath $desktop -Directory).FullName
+    $trial = Join-Path $folder 'xiongbao-trial.exe'
+    $names = (Get-ChildItem -LiteralPath $folder | ForEach-Object Name | Sort-Object) -join '，'
+    Assert-That ((Test-Path -LiteralPath $trial) -and (Test-Path -LiteralPath (Join-Path $folder '说明.txt'))) "用资源管理器解压到带中文和空格的文件夹：$names" $names
+    $refused = $data, $installed, $local, $env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE, "$env:SystemDrive\", "\\localhost\$($data.Replace(':', '$'))", $folder
+
+    Start-Audit
+    # A person's own proxy, set for the whole account.
+    Set-ItemProperty -LiteralPath $settings -Name ProxyServer -Value "${address}:$trapPort"
+    Set-ItemProperty -LiteralPath $settings -Name ProxyEnable -Value 1
+
+    # The control: a program that does what the trial must not has to be found out.
+    $from = Get-Date
+    $script = Join-Path ([IO.Path]::GetTempPath()) 'trial-control.cmd'
+    "@type `"%APPDATA%\com.xiongbao.device\device.json`" >nul`r`n@reg query `"HKCU\$version\Run`" >nul`r`n@curl -s --noproxy * $trap/control >nul`r`n" | Set-Content -LiteralPath $script -Encoding ascii -NoNewline
+    $control = Start-Process -FilePath cmd.exe -ArgumentList '/c', $script -PassThru -Wait -WindowStyle Hidden
+    $found = Get-Deeds $control.Id $from
+    $caught = ($found.Objects -match 'cmd\.exe 4663 0x1 .*\\device\.json$') -and ($found.Objects -match 'reg\.exe 46(56|63) .*\\CurrentVersion\\Run$') -and ($found.Connections -match "curl\.exe $([regex]::Escape($address)):$trapPort`$")
+    Assert-That $caught '对照：另一个程序读正式版的配对、读开机启动项、连外部地址，三样都被 Windows 审计记下来了' ($found.Objects + $found.Connections)
+
+    # --- Round A: the installed app closed ---
+    $files = Get-Files $installed, $data, $local
+    $account = Get-Account
+    $registry = Export-Account
+    Say "INFO 甲轮：正式版关着，只开试用版"
+    $from = Get-Date
+    $null = Start-Trial
+    Invoke-Driver first
+    Assert-Opens-Once $trial 'xiongbao-trial' '再双击一次试用版：不会开出第二个'
+    Assert-That (-not (Get-Ids 'xiongbao-device') -and -not (Get-Ids 'xiongbao-runner')) '试用版没有把正式版叫起来' (Get-Process -Name 'xiongbao*')
+    Assert-That ((Get-WebViews (Join-Path $folder 'data\webview')).Count -gt 0 -and -not (Get-WebViews 'com.xiongbao.device')) '试用版的网页数据在它自己的文件夹里' (Get-WebViews 'xiongbao' | ForEach-Object CommandLine)
+    Stop-Trial
+    Assert-Same $files (Get-Files $installed, $data, $local) '甲轮之后，正式版的程序、配对、登录、网页数据逐个文件一致，连修改时间都没变'
+    Assert-Same $account (Get-Account) '甲轮之后，开机启动、卸载信息、凭据、链接协议、快捷方式、计划任务都没变'
+    $after = Export-Account
+    $touched = @($after.Keys | Where-Object { -not $registry.ContainsKey($_) -or $registry[$_] -cne $after[$_] } | Sort-Object)
+    Say "INFO 甲轮期间，这个账户的注册表里变过的项（$($touched.Count) 个，Windows 自己写的也算）："
+    $touched | Select-Object -First 80 | ForEach-Object { Say "       $($registry.ContainsKey($_) ? '改' : '新') $_" }
+
+    # --- Round B: both open ---
+    Say "INFO 乙轮：两个一起开"
+    Set-ItemProperty -LiteralPath $settings -Name ProxyEnable -Value ([int]($proxy.ProxyEnable ?? 0))
+    $null = Start-Trial
+    Invoke-Driver again
+    $kept = Get-Kept
+    $link = Start-Formal
+    $formalIds = Get-FormalIds
+    $trialIds = Get-TrialIds
+    if ($formalIds.Count -ne 2 -or $trialIds.Count -ne 2) { throw "Expected one app and one runner of each: $formalIds / $trialIds" }
+    Assert-That ((Get-Trial).connected -and $link.token -ceq 'formal-token') '两个同时在线：正式版连着它的服务，试用版连着本机试用服务' (Get-Trial)
+    Assert-Opens-Once $exe 'xiongbao-device' '再双击一次正式版：打开的还是正式版，不会开出第二个'
+    Assert-Opens-Once $trial 'xiongbao-trial' '再双击一次试用版：打开的还是试用版，不会开出第二个'
+    $now = @(Get-FormalIds) + @(Get-TrialIds)
+    Assert-That (-not (Compare-Object ($formalIds + $trialIds) $now)) '互相都没有把对方关掉或重开' $now
+
+    Assert-Same $account (Get-Account) '两个一起开着时，开机启动、卸载信息、凭据、链接协议、快捷方式、计划任务都没变'
+
+    $run = Start-Process -FilePath $Formal -ArgumentList '/S' -Wait -PassThru
+    if ($run.ExitCode -ne 0) { throw "Installing 0.2.28 again exited $($run.ExitCode)." }
+    $now = Get-TrialIds
+    Assert-That (-not (Compare-Object $trialIds $now) -and (Get-Trial).connected) '试用版开着时重装正式版 0.2.28：试用版不受影响，还在线' $now
+    if (-not (Get-Ids 'xiongbao-device')) { $link = Start-Formal } else { $link = Get-Seen | Select-Object -Last 1 }
+    $formalIds = Get-FormalIds
+    $account = Get-Account
+
+    Stop-Trial
+    Remove-Item -LiteralPath $folder -Recurse -Force
+    Assert-That (-not (Test-Path -LiteralPath $folder)) '删掉试用版的文件夹：一次删干净，没有文件被占用' (Get-ChildItem -LiteralPath $desktop -Recurse)
+    Start-Sleep -Seconds 3
+    $still = Get-Seen | Where-Object { $_.at -eq $link.at }
+    $now = Get-FormalIds
+    Assert-That ($still.up -and -not (Compare-Object $formalIds $now)) '试用版退出、删除之后：正式版还是原来那个进程、原来那条连接' $now
+    Stop-Formal
+    Assert-Same $kept (Get-Kept) '乙轮之后，正式版的程序、配对、文件夹、应用设置都没变'
+    Assert-Same $account (Get-Account) '乙轮之后，开机启动、卸载信息、凭据、链接协议、快捷方式、计划任务都没变'
+
+    # --- what Windows recorded of the trial, both rounds ---
+    $deeds = Get-Deeds $trials $from
+    Say "INFO 审计：甲乙两轮里试用版一共启动了 $($deeds.Programs.Count) 个进程，这段时间 Windows 记下 $($deeds.Seen) 条文件和注册表访问"
+    $deeds.Programs | Group-Object { Split-Path -Leaf $_.Path } | ForEach-Object { Say "       $($_.Count) 个 $($_.Name)" }
+    Assert-That (-not $deeds.Objects) '审计：试用版的所有进程没有打开过正式版的任何文件、文件夹、注册表项和开机启动项' $deeds.Objects
+    $others = @($deeds.Programs | ForEach-Object { Split-Path -Leaf $_.Path } | Where-Object { $_ -notin 'xiongbao-trial.exe', 'xiongbao-trial-runner.exe', 'msedgewebview2.exe', 'conhost.exe' })
+    Assert-That (-not $others) '审计：除了自己的客户端、runner 和 Windows 的网页组件，试用版没有启动别的程序' $others
+    $outside = @($deeds.Connections | Where-Object { $_ -notmatch ' (127\.\d+\.\d+\.\d+|::1):\d+$' })
+    Assert-That (-not $outside) "审计：试用版只连过本机回环地址（$($deeds.Connections.Count) 个不同的地址和端口）" $outside
+    $listening = @($deeds.Listening | Where-Object { $_ -notmatch ":$cdp`$" })
+    Assert-That (-not $listening) '审计：除了验证用的调试端口，试用版没有开端口' $listening
+    $reached = @((Invoke-RestMethod -NoProxy -Uri "$trap/__seen" -TimeoutSec 5).seen | Where-Object path -ne '/control')
+    Assert-That (-not $reached) '外部地址那一头也没有收到过试用版的请求（代理、登录地址、网页跳转都指过它）' $reached
+    Say "INFO 审计：试用版在 AppData 里写过的地方（$($deeds.Written.Count) 个）："
+    $deeds.Written | Select-Object -First 60 | ForEach-Object { Say "       $_$(if (-not (Test-Path -LiteralPath ($_ -replace '^\S+ '))) { '（已经不在了）' })" }
+
+    # A link that leads to the installed app's data: the name says nothing, so where it leads is looked up.
+    Expand-ByExplorer
+    $link = Join-Path $env:SystemDrive '\trial-link'
+    New-Item -ItemType Junction -Path $link -Target $data | Out-Null
+    $from = Get-Date
+    $answer = Join-Path ([IO.Path]::GetTempPath()) 'trial-link.txt'
+    $asked = Start-Process -FilePath (Join-Path $folder 'xiongbao-trial-runner.exe') -ArgumentList '--data-dir', "`"$(Join-Path $folder 'data\runner')`"", '--add-root', "link=$link" -PassThru -Wait -NoNewWindow -RedirectStandardOutput $answer -RedirectStandardError "$answer.err"
+    $said = "$(Get-Content -LiteralPath $answer, "$answer.err" -Raw -Encoding utf8)"
+    Assert-That ($asked.ExitCode -ne 0 -and $said.Contains('试用版不能添加')) '添加一个指向正式版数据的链接：拒绝' "$($asked.ExitCode) $said"
+    # SYNCHRONIZE, READ_CONTROL and FILE_READ_ATTRIBUTES: finding out where it leads, and nothing in it.
+    $more = @((Get-Deeds $asked.Id $from).Objects | Where-Object { $_ -match ' 0x([0-9a-f]+) ' -and ([Convert]::ToInt64($Matches[1], 16) -band -bnot 0x120080) })
+    Assert-That (-not $more) '审计：查这个链接指向哪里时，没有读里面的内容' $more
+    [IO.Directory]::Delete($link)
+
+    # Opened from inside the zip, Explorer unpacks that one file somewhere of its own.
+    $alone = Join-Path ([IO.Path]::GetTempPath()) 'trial-alone'
+    New-Item -ItemType Directory -Path $alone | Out-Null
+    Copy-Item -LiteralPath $trial -Destination $alone
+    $process = Start-Process -FilePath (Join-Path $alone 'xiongbao-trial.exe') -PassThru
+    $null = $process.Handle
+    $title = Wait-Until 20 { $process.Refresh(); $process.MainWindowTitle }
+    $null = $process.CloseMainWindow()
+    if (-not $process.WaitForExit(10000)) { Stop-Process -Id $process.Id -Force }
+    Assert-That ($title -and $process.ExitCode -eq 1 -and -not (Test-Path -LiteralPath (Join-Path $alone 'data'))) "没解压就打开：提示「$title」后退出，什么都不写" "$title $($process.ExitCode)"
+
+    Remove-Item -LiteralPath $desktop, $alone, $work -Recurse -Force
+    $left = @((Export-Account).GetEnumerator() | Where-Object { "$($_.Key)$($_.Value)" -match 'xiongbao-trial|com\.xiongbao\.trial|kvbatonb-gevny|pbz\.kvbatonb\.gevny' } | ForEach-Object Key)
+    Say "INFO 删掉之后，这个账户的注册表里还提到试用版的项（$($left.Count) 个，都是 Windows 自己的使用记录）："
+    $left | ForEach-Object { Say "       $_" }
+    Say 'RESULT: PASS'
+} catch {
+    Say "FAIL $_"
+    Get-Process -Name 'xiongbao*' -ErrorAction SilentlyContinue | Format-Table Id, Name, StartTime, Path | Out-String | Write-Host
+    if ($folder -and (Test-Path -LiteralPath (Join-Path $folder 'data\logs\runner.log'))) { Get-Content -LiteralPath (Join-Path $folder 'data\logs\runner.log') -Tail 40 -Encoding utf8 | Write-Host }
+    throw
+} finally {
+    Set-ItemProperty -LiteralPath $settings -Name ProxyEnable -Value ([int]($proxy.ProxyEnable ?? 0))
+    Get-Process -Name 'xiongbao-trial', 'xiongbao-trial-runner', 'xiongbao-device', 'xiongbao-runner' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $started | Stop-Process -Force -ErrorAction SilentlyContinue
+    & cmdkey.exe /delete:xiongbao-formal-canary | Out-Null
+}

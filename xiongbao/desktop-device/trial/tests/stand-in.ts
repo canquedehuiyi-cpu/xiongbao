@@ -1,0 +1,156 @@
+#!/usr/bin/env bun
+/**
+ * A stand-in for the trial's server: as much of it as signing in, connecting this computer and handing
+ * the runner work takes. The runner's test uses it here, and the isolation check on Windows, where there
+ * is no PostgreSQL to run the real one (`isolation-windows.ps1`).
+ *
+ *   bun desktop-device/trial/tests/stand-in.ts [--port 3775] [--host 127.0.0.1]
+ *
+ * It writes down every request, so a check can say what reached it and what did not. `POST /__ask` sends
+ * the connected runner one frame and answers with the runner's frames for it; `GET /__seen` is the list.
+ */
+import type { Server, ServerWebSocket } from "bun";
+
+export type Seen = { method: string; path: string; agent: string };
+type Frame = Record<string, unknown>;
+type Socket = ServerWebSocket<{ token: string }>;
+
+const CODE = "TRIAL-CODE";
+const TOKEN = "stand-in-token";
+const COOKIE = "trial_session=signed-in";
+const ACCOUNT = { id: "u1", name: "试用者", email: "trial@example.com" };
+
+const PAGE = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>试用服务</title>
+<h1>试用服务</h1><p id="note"></p><a id="connect" href="/__xiongbao-device/connect" target="_blank">连接这台电脑</a>
+<script>
+const show = () => { document.getElementById("note").textContent = JSON.stringify(window.xiongbaoDevice ?? null); };
+addEventListener("xiongbao-device", show); show();
+</script></html>`;
+
+export function standIn(options: { port?: number; hostname?: string } = {}) {
+  const seen: Seen[] = [];
+  const frames: Frame[] = [];
+  let runner: Socket | undefined;
+  let waiting: { of: (frame: Frame) => boolean; tell: () => void } | undefined;
+
+  /** Sends one frame and waits for the runner's answers: `count` frames that are not heartbeats. */
+  const ask = async (frame: Frame, count = 1, ms = 10_000) => {
+    if (!runner) throw new Error("No runner is connected.");
+    const answers: Frame[] = [];
+    const answered = new Promise<void>((resolve) => {
+      waiting = {
+        of: (got) => {
+          if (got.type === "heartbeat" || got.type === "acp.inventory")
+            return false;
+          answers.push(got);
+          return answers.length >= count;
+        },
+        tell: resolve,
+      };
+    });
+    runner.send(JSON.stringify(frame));
+    await Promise.race([answered, Bun.sleep(ms)]);
+    waiting = undefined;
+    return answers;
+  };
+
+  const json = (body: unknown, status = 200) => Response.json(body, { status });
+  const server: Server<{ token: string }> = Bun.serve({
+    port: options.port ?? 0,
+    hostname: options.hostname ?? "127.0.0.1",
+    async fetch(request, server) {
+      const url = new URL(request.url);
+      const signedIn = (request.headers.get("cookie") ?? "").includes(COOKIE);
+      if (!url.pathname.startsWith("/__"))
+        seen.push({
+          method: request.method,
+          path: url.pathname,
+          agent: request.headers.get("user-agent") ?? "",
+        });
+      switch (`${request.method} ${url.pathname}`) {
+        case "GET /health":
+          return json({ status: "ok" });
+        case "GET /":
+          return new Response(PAGE, {
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              // Kept between runs, as a real sign-in is: it lands in the web view's profile.
+              "set-cookie": `${COOKIE}; Path=/; HttpOnly; Max-Age=86400`,
+            },
+          });
+        case "GET /api/me":
+          return signedIn
+            ? json({ user: ACCOUNT })
+            : json({ error: "Unauthorized" }, 401);
+        case "GET /api/capabilities":
+          return json({ employeesRunOn: "device" });
+        case "POST /api/devices/pair":
+          return signedIn
+            ? json({ code: CODE })
+            : json({ error: "Unauthorized" }, 401);
+        case "POST /api/runner/register": {
+          const body = (await request.json()) as { code?: string };
+          return body.code === CODE
+            ? json({ token: TOKEN })
+            : json({ error: "The code is wrong." }, 400);
+        }
+        case "GET /api/runner/ws":
+          if (url.searchParams.get("token") !== TOKEN)
+            return json({ error: "Unauthorized" }, 401);
+          return server.upgrade(request, { data: { token: TOKEN } })
+            ? undefined
+            : json({ error: "A websocket was expected." }, 400);
+        // The check's own side of it.
+        case "GET /__seen":
+          return json({ seen, connected: runner !== undefined, frames });
+        case "POST /__ask": {
+          const { frame, count } = (await request.json()) as {
+            frame: Frame;
+            count?: number;
+          };
+          return json(await ask(frame, count));
+        }
+        default:
+          return json({ error: "Not found" }, 404);
+      }
+    },
+    websocket: {
+      open(socket) {
+        runner = socket;
+        socket.send(JSON.stringify({ type: "welcome" }));
+      },
+      message(socket, text) {
+        const frame = JSON.parse(String(text)) as Frame;
+        frames.push(frame);
+        if (frame.type === "heartbeat")
+          socket.send(JSON.stringify({ type: "ack" }));
+        if (waiting?.of(frame)) waiting.tell();
+      },
+      close(socket) {
+        if (runner === socket) runner = undefined;
+      },
+    },
+  });
+  return {
+    server,
+    seen,
+    frames,
+    ask,
+    url: `http://localhost:${server.port}`,
+    connected: () => runner !== undefined,
+    code: CODE,
+    token: TOKEN,
+  };
+}
+
+if (import.meta.main) {
+  const option = (name: string) => {
+    const at = process.argv.indexOf(`--${name}`);
+    return at === -1 ? undefined : process.argv[at + 1];
+  };
+  const { server } = standIn({
+    port: Number(option("port") ?? 3775),
+    hostname: option("host"),
+  });
+  console.log(`stand-in: http://${server.hostname}:${server.port}`);
+}
