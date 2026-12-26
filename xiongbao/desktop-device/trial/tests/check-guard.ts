@@ -9,15 +9,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import {
   accountFolders,
-  folderRefusal,
+  folderToAdd,
   guardedFetch,
   guardedWebSocket,
   NO_ACTION,
+  NO_SEARCH,
   onlyThisComputer,
   refusalOf,
+  rootRefusal,
   trialArgs,
 } from "../guard";
 
@@ -158,7 +160,10 @@ describe("the runner's arguments", () => {
 });
 
 describe("a folder that can be added", () => {
-  const refusal = (folder: string) => folderRefusal(folder, home, [roaming]);
+  const refusal = (folder: string) => {
+    const found = folderToAdd(folder, home, [roaming]);
+    return "refusal" in found ? found.refusal : null;
+  };
 
   test("is a work folder, not one that is, holds or lies in the installed app's data or the trial's", () => {
     expect(refusal(work)).toBeNull();
@@ -186,6 +191,32 @@ describe("a folder that can be added", () => {
     expect(refusal(join(link, "runner"))).toBeString();
   });
 
+  test("is registered as the folder it leads to, which is the one that was looked at", () => {
+    const link = join(scratch, "Documents", "资料");
+    symlinkSync(work, link, WINDOWS ? "junction" : "dir");
+    expect(folderToAdd(link, home, [roaming])).toEqual({ path: work });
+    expect(
+      trialArgs(
+        [
+          ...["--data-dir", join(home, "data", "runner")],
+          ...["--add-root", `资=料=${link}`],
+        ],
+        home,
+        [roaming],
+      ),
+    ).toHaveProperty("reply.ok", false);
+    expect(
+      trialArgs(
+        [
+          ...["--data-dir", join(home, "data", "runner")],
+          ...["--add-root", `资料=${link}`],
+        ],
+        home,
+        [roaming],
+      ),
+    ).toContain(`资料=${work}`);
+  });
+
   test("is not where the installed app is, wherever that was put", () => {
     const program = join(scratch, "Programs", "熊宝");
     mkdirSync(join(program, "sub"), { recursive: true });
@@ -198,15 +229,84 @@ describe("a folder that can be added", () => {
       expect(refusal(folder), folder).toBeString();
   });
 
+  test("is not a whole disk", () => {
+    expect(refusal(parse(scratch).root)).toBeString();
+  });
+
+  test("is not a name Windows reads in two ways", () => {
+    for (const folder of [
+      "C:\\Users\\x\\AppData.",
+      "C:\\Users\\x\\AppData.\\Roaming",
+      "C:\\Users\\x\\AppData \\Roaming",
+      "C:/Users/x/AppData./Roaming",
+      "C:\\Users\\x\\AppData::$INDEX_ALLOCATION",
+      "C:\\Users\\x\\AppData...",
+    ])
+      expect(refusal(folder), folder).toBeString();
+    // On Windows by the disk's own answer too: a short name, another case, a substituted drive.
+    if (WINDOWS) {
+      expect(refusal(installed.toUpperCase())).toBeString();
+      expect(refusal(`${work}\\.\\sub\\..`)).toBeNull();
+      for (const spelled of [`${roaming}.`, `${roaming}::$INDEX_ALLOCATION`])
+        expect(refusal(spelled), spelled).toBeString();
+    }
+  });
+
+  test("is looked at again on every use, and so is what is asked for in it", () => {
+    const disk = join(scratch, "Data");
+    const deep = join(disk, "软件", "办公");
+    const app = join(deep, "熊宝");
+    mkdirSync(app, { recursive: true });
+    writeFileSync(join(disk, "a.txt"), "a");
+    expect(refusal(disk)).toBeNull();
+    const links = join(scratch, "Links");
+    mkdirSync(links);
+    const moved = join(links, "moved");
+    symlinkSync(work, moved, WINDOWS ? "junction" : "dir");
+    const folders: Record<string, string> = { disk, moved };
+    const use = (payload: unknown) =>
+      rootRefusal(payload, (ref) => folders[ref], home, [roaming]);
+    const inApp = join("软件", "办公", "熊宝", "xiongbao-device.exe");
+    expect(use({ root: "disk", path: inApp })).toBeNull();
+    expect(use({ root: "moved", path: "sub" })).toBeNull();
+
+    // Installed after the folder was added, and a link that leads somewhere else since.
+    writeFileSync(join(app, `xiongbao-device${WINDOWS ? ".exe" : ""}`), "");
+    rmSync(moved);
+    symlinkSync(installed, moved, WINDOWS ? "junction" : "dir");
+    expect(use({ root: "disk", path: "a.txt" })).toBeNull();
+    for (const path of [
+      inApp,
+      join("软件", "办公", "熊宝"),
+      join("软件", "办公", "熊宝", "new", "file.txt"),
+      [inApp],
+      { toString: "x" },
+      // The runner takes these for the same file: spaces around it, and what Windows leaves out of a name.
+      ` ${inApp}\t`,
+      join("软件.", "办公", "熊宝", "xiongbao-device.exe"),
+      `${inApp}::$DATA`,
+      `${inApp}.`,
+    ])
+      expect(use({ root: "disk", path }), JSON.stringify(path)).toBeString();
+    for (const path of ["sub/../a.txt", "..", "..\\a.txt", installed])
+      expect(use({ root: "disk", path }), path).toContain("相对路径");
+    for (const path of ["./a.txt", ".", "", ".env", "v1.2/a b.txt"])
+      expect(use({ root: "disk", path }), path).toBeNull();
+    expect(use({ root: "moved", path: "sub" })).toBeString();
+    // The trial's own workspace, and a folder nobody added: the runner's to answer.
+    for (const payload of [{ path: "a" }, { root: "gone" }, null, undefined])
+      expect(use(payload)).toBeNull();
+  });
+
   test("is not a share, which can be this computer's own disk under another name", () => {
     expect(refusal("\\\\localhost\\C$\\Users\\x\\AppData")).toBeString();
     expect(refusal("//localhost/C$/Users/x")).toBeString();
     expect(refusal("\\\\?\\C:\\Users\\x\\AppData")).toBeString();
   });
 
-  test("is refused by the runner itself when it is not a folder's full path", () => {
+  test("is a full path, of something that is there", () => {
     for (const folder of ["", "relative", join(scratch, "missing")])
-      expect(refusal(folder), folder).toBeNull();
+      expect(refusal(folder), folder).toBeString();
   });
 
   test("the account's application data is found by variable and by the user's folder", () => {
@@ -249,6 +349,22 @@ describe("a frame from the server", () => {
         answers({ type: "action", id: "7", key: "k", action }),
         JSON.stringify(action),
       ).toEqual([{ type: "result", id: "7", ok: false, error: NO_ACTION }]);
+  });
+
+  test("is answered with a refusal when it asks to search files' text, which starts a program", () => {
+    expect(
+      answers({ type: "action", id: "7", action: "files.grep" }),
+    ).toMatchObject([{ id: "7", ok: false, error: NO_SEARCH }]);
+  });
+
+  test("is answered with the refusal of what it names", () => {
+    const frame = { type: "action", id: "7", action: "files.read" };
+    const deny = (payload: unknown) =>
+      JSON.stringify(payload) === '{"root":"r"}' ? "不行" : null;
+    expect(
+      refusalOf(JSON.stringify({ ...frame, payload: { root: "r" } }), deny),
+    ).toEqual([{ type: "result", id: "7", ok: false, error: "不行" }]);
+    expect(refusalOf(JSON.stringify(frame), deny)).toBeNull();
   });
 
   test("for an external agent or a screen ends that turn or screen", () => {

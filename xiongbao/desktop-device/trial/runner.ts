@@ -5,12 +5,22 @@
  * Compiled into `xiongbao-trial-runner` with the device app's own flags (build.ts). The folder it is
  * in is the trial's.
  */
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { main } from "../../runner/src/index";
-import { guardedFetch, guardedWebSocket, trialArgs } from "./guard";
+import { createRootRegistry } from "../../runner/src/roots";
+import {
+  guardedFetch,
+  guardedWebSocket,
+  rootRefusal,
+  trialArgs,
+} from "./guard";
 
 if (import.meta.main) {
-  const args = trialArgs(process.argv.slice(2), dirname(process.execPath));
+  // The shell takes these away as well; a proxy would be handed the pairing on its way to localhost.
+  for (const name of Object.keys(process.env))
+    if (/^(https?|all|no)_proxy$/i.test(name)) delete process.env[name];
+  const home = dirname(process.execPath);
+  const args = trialArgs(process.argv.slice(2), home);
   if (!Array.isArray(args)) {
     if (args.reply) console.log(JSON.stringify(args.reply));
     else console.error(args.message);
@@ -18,6 +28,11 @@ if (import.meta.main) {
   }
   // The runner looks both up when it uses them, so it gets these.
   globalThis.fetch = guardedFetch(globalThis.fetch);
-  globalThis.WebSocket = guardedWebSocket(globalThis.WebSocket);
+  const roots = createRootRegistry({ dataDir: join(home, "data", "runner") });
+  const folderOf = (ref: string) =>
+    roots.list().find((root) => root.ref === ref)?.path;
+  globalThis.WebSocket = guardedWebSocket(globalThis.WebSocket, (payload) =>
+    rootRefusal(payload, folderOf, home),
+  );
   process.exit(await main(args));
 }

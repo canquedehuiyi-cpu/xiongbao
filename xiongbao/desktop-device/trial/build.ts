@@ -4,18 +4,17 @@
  *
  *   bun desktop-device/trial/build.ts [--allow-changes]
  *
- * Writes `.build/package/xiongbao-trial-<version>-<commit>/` with the shell, the runner, the licences and
+ * Writes `target/package/xiongbao-trial-<version>-<commit>/` with the shell, the runner, the licences and
  * the note for whoever tries it, and prints the folder and each program's SHA-256. The commit is the one
- * checked out, so it is refused when tracked files differ from it, unless `--allow-changes` says that
- * nobody will be given the result.
+ * checked out, so it is refused when anything differs from it or is there besides, unless
+ * `--allow-changes` says that nobody will be given the result.
  *
- * It needs what the device app's own build needs: the pinned Tauri CLI (`tools/tauri-cli`), Rust, and
- * THIRD-PARTY-NOTICES.md (`scripts/brand/third-party-notices.ts`). It is built for this machine.
+ * It needs what the device app's own build needs: the packages installed, the pinned Tauri CLI
+ * (`tools/tauri-cli`) and Rust. It is built for this machine.
  */
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
-  existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -52,17 +51,19 @@ export function note(version: string, commit: string): string {
 【怎么删】
 1. 在试用版的窗口里点「退出试用版」，或在托盘图标上点右键选「退出」。
 2. 删掉这个文件夹。登录、配对、员工写的文件都在里面，一起删掉；要留的先拷出来。
+   你在网页里点「下载」存下来的文件在 Windows 的「下载」文件夹里，要自己删。
 3. 停掉试用服务。
 
 【它不会做的事】
 不会开机启动，不会自动更新，不写注册表，不需要安装。
-只连这台电脑上的试用服务，填别的地址会被拒绝，网页里的外部链接也不会打开。
+只连这台电脑上的试用服务，填别的地址会被拒绝，网页里通往别处的网址也打不开。（邮件链接除外：点了以后 Windows 会先问你，同意了才打开邮件程序。）
 不读也不改正式版的程序、配对、登录和设置。
 
 【和正式版不一样的地方】
 员工在这台电脑上只能看和改两处的文件：试用版自己的工作文件夹，和你在窗口里添加的文件夹。
-没有运行命令、操作桌面、打开浏览器、本机应用和外部智能体。这几样能碰到正式版的文件，所以没有放进来；要试它们，请另建一个 Windows 账户，在那里装正式安装包。
-AppData、正式版的文件夹和包含它们的文件夹不能添加。
+没有运行命令、操作桌面、打开浏览器、本机应用、外部智能体和搜索文件里的文字。这几样能碰到正式版的文件，所以没有放进来；要试它们，请另建一个 Windows 账户，在那里装正式安装包。
+AppData、整个磁盘和装着正式版的文件夹不能添加。
+网页上说「员工可以看你打开的窗口」，那是正式版的说法，试用版里没有这一项。
 `;
   return `\uFEFF${text.replaceAll("\n", "\r\n")}`;
 }
@@ -70,18 +71,11 @@ AppData、正式版的文件夹和包含它们的文件夹不能添加。
 export function build(allowChanges: boolean): string {
   const root = join(BUILD_CWD, "..");
   const commit = run(["git", "rev-parse", "HEAD"], root);
-  const changed = run(
-    ["git", "status", "--porcelain", "--untracked-files=no"],
-    root,
-  );
+  const changed = run(["git", "status", "--porcelain"], root);
   if (changed && !allowChanges)
     throw new Error(`These differ from ${commit}:\n${changed}`);
-  const notices = ["LICENSE", "THIRD-PARTY-NOTICES.md"].map((name) => ({
-    name,
-    from: join(BUILD_CWD, name),
-  }));
-  for (const { name, from } of notices)
-    if (!existsSync(from)) throw new Error(`${name} is not there: ${from}`);
+  // Written anew: git ignores it, so an old one would not show as a difference.
+  run([process.execPath, "scripts/brand/third-party-notices.ts"], BUILD_CWD);
 
   derive(BUILD, commit);
   // The Tauri CLI, as the device app is built with: it links the C runtime in, so nothing else has to
@@ -118,7 +112,8 @@ export function build(allowChanges: boolean): string {
     ],
     BUILD_CWD,
   );
-  for (const { name, from } of notices) copyFileSync(from, join(folder, name));
+  for (const name of ["LICENSE", "THIRD-PARTY-NOTICES.md"])
+    copyFileSync(join(BUILD_CWD, name), join(folder, name));
   writeFileSync(join(folder, "说明.txt"), note(version, commit));
 
   console.log(`commit: ${commit}`);

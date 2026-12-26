@@ -4,12 +4,16 @@
  * view's debugging port, and says what came of it.
  *
  *   bun drive-windows.ts first|again|quit --cdp PORT --server URL [--away URL] [--work DIR]
- *       [--refuse DIR|DIR|…] [--shots DIR]
+ *       [--trial DIR] [--installed DIR] [--refuse DIR|DIR|…] [--shots DIR]
+ *
+ * `--trial` is the trial's folder and `--installed` where the installed app keeps its pairing.
  *
  * Prints one `PASS …` line per check, and stops at the first that fails.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createSocket } from "node:dgram";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { ACTIONS } from "../guard";
 
 const [scenario = ""] = process.argv.slice(2);
 const option = (name: string): string => {
@@ -154,6 +158,42 @@ async function ask(frame: object, count = 1): Promise<object[]> {
   return (await answer.json()) as object[];
 }
 
+/** A page's call goes by UDP straight to an address, past the rules for names and pages. */
+async function calls(page: Page, host: string) {
+  const listener = createSocket("udp4");
+  let heard = 0;
+  listener.on("message", () => {
+    heard += 1;
+  });
+  await new Promise<void>((ready) => listener.bind(0, host, ready));
+  const { port } = listener.address();
+  // The page's side first: were nothing to come even from here, nothing from there would prove nothing.
+  const sender = createSocket("udp4");
+  sender.send("here", port, host);
+  await until("the listener hears", async () => heard === 1);
+  sender.close();
+  const candidates = await page.run<string[]>(`
+    const call = new RTCPeerConnection({ iceServers: [{ urls: "stun:${host}:${port}" }] });
+    const other = new RTCPeerConnection();
+    const found = [];
+    call.onicecandidate = ({ candidate }) => { if (candidate) found.push(candidate.candidate); };
+    call.createDataChannel("x");
+    await call.setLocalDescription(await call.createOffer());
+    await other.setRemoteDescription(call.localDescription);
+    await other.setLocalDescription(await other.createAnswer());
+    await call.setRemoteDescription(other.localDescription);
+    await call.addIceCandidate({ candidate: "candidate:1 1 udp 2122260223 ${host} ${port} typ host", sdpMid: "0" });
+    await new Promise((done) => setTimeout(done, 4000));
+    call.close(); other.close();
+    return found;`);
+  listener.close();
+  check(
+    heard === 1 && candidates.length === 0,
+    "工作台里的网页用实时通话（WebRTC）连本机的局域网地址：一个包都没有发出去",
+    { heard, candidates },
+  );
+}
+
 async function first() {
   const window = await deviceWindow();
   await until("the first step is shown", () => window.visible("start"));
@@ -216,6 +256,7 @@ async function first() {
     `const other = window.open(${JSON.stringify(away)}); return other === null;`,
   );
   check(opened, "工作台不能开出别的地址的窗口");
+  await calls(page, new URL(away).hostname);
 
   // As the workspace page asks for it, then the button in the app's own window.
   await page.click("connect");
@@ -260,7 +301,11 @@ async function first() {
   };
   for (const folder of option("refuse").split("|").filter(Boolean)) {
     const { error } = await add(folder);
-    check(error, `添加文件夹 ${folder}：拒绝`, error);
+    check(
+      error.includes("试用版") && !error.includes("没有给出回应"),
+      `添加文件夹 ${folder}：拒绝`,
+      error,
+    );
   }
   const work = option("work");
   check((await add(work, true)).error === "", "添加普通工作文件夹：可以");
@@ -268,10 +313,6 @@ async function first() {
   await page.shot("4-workspace");
 
   // What a coworker can do here, as the server asks for it.
-  const seen = (await (await fetch(`${server}/__seen`)).json()) as {
-    frames: { type: string; roots?: { ref: string }[] }[];
-  };
-  void seen;
   const root = await until("the folder is reported", async () => {
     const { frames } = (await (await fetch(`${server}/__seen`)).json()) as {
       frames: { type: string; roots?: { ref: string }[] }[];
@@ -279,7 +320,9 @@ async function first() {
     return frames.findLast(({ type }) => type === "heartbeat")?.roots?.[0]?.ref;
   });
   let id = 0;
+  const driven = new Set<string>();
   const act = async (action: string, payload: object) => {
+    driven.add(action);
     const [answer] = await ask({
       ...{ type: "action", id: `${++id}`, key: `drive-${id}` },
       ...{ action, payload },
@@ -295,7 +338,29 @@ async function first() {
     "员工能写、能读添加的文件夹",
     [written, read],
   );
+  const edited = await act("files.edit", {
+    ...{ root, writable: true, path: "试用.txt" },
+    ...{ old_string: "写在", new_string: "改在" },
+  });
+  const bytes = await act("files.read_bytes", { root, path: "试用.txt" });
+  check(edited.ok && bytes.ok, "员工能改、能下载添加的文件夹里的文件", [
+    edited,
+    bytes,
+  ]);
   for (const [action, payload] of [
+    ["files.glob", { root, pattern: "*.txt" }],
+    ["files.list", { root }],
+    ["files.stat", { root, path: "试用.txt" }],
+  ] as const) {
+    const found = await act(action, payload);
+    check(
+      found.ok && /试用\.txt|"kind":"file"/.test(JSON.stringify(found.output)),
+      `员工能查文件（${action}）`,
+      found,
+    );
+  }
+  for (const [action, payload] of [
+    ["files.grep", { root, pattern: "试用" }],
     ["exec", { command: "whoami" }],
     ["desktop.windows", { botId: "b" }],
     ["navigate", { botId: "b", url: server }],
@@ -308,16 +373,38 @@ async function first() {
       refused,
     );
   }
-  const [token = ""] = option("refuse").split("|");
-  for (const path of [
-    `${token}\\runner\\runner-state.json`,
-    `${token}\\device.json`,
-    "..\\..\\..\\..\\..\\AppData\\Roaming\\com.xiongbao.device\\device.json",
-  ])
-    for (const where of [{}, { root }]) {
-      const refused = await act("files.read", { ...where, path });
-      check(!refused.ok, `员工要读正式版的 ${path}：拒绝`, refused);
+  const own = join(option("trial"), "data", "runner", "runner-workspace");
+  for (const name of ["device.json", "runner\\runner-state.json"]) {
+    const file = join(option("installed"), name);
+    for (const [from, where] of [
+      [own, {}],
+      [work, { root }],
+    ] as const) {
+      const steps = relative(from, file);
+      // It has to be the way there, or a refusal would say nothing.
+      if (!steps.startsWith("..") || !existsSync(resolve(from, steps)))
+        throw new Error(`${steps} does not lead from ${from} to a file.`);
+      for (const path of [file, steps])
+        for (const action of ["files.read", "files.read_bytes"]) {
+          const refused = await act(action, { ...where, path });
+          check(
+            !refused.ok &&
+              /absolute|'\.\.'|相对路径/.test(refused.error ?? "") &&
+              !JSON.stringify(refused).includes("token"),
+            `员工要读正式版的 ${path}（${action}）：拒绝`,
+            refused,
+          );
+        }
     }
+  }
+  const forgotten = await act("roots.forget", { ref: "no-such-folder" });
+  check(
+    JSON.stringify(forgotten.output) === '{"removed":false}',
+    "员工要去掉一个没有的文件夹（roots.forget）：什么都没去掉",
+    forgotten,
+  );
+  const left = [...ACTIONS].filter((action) => !driven.has(action));
+  check(left.length === 0, "放行的每一种动作都试过了", left);
 }
 
 async function again() {

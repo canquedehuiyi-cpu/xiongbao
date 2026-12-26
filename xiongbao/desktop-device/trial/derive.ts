@@ -4,7 +4,7 @@
  * THE DEVICE APP IS READ HERE AND NEVER WRITTEN. The trial is a second program that runs beside the
  * installed one in the same Windows account, and what separates the two (where it keeps things, what it
  * may talk to) is not something the shipped app should carry a switch for. So the shell and its page are
- * copied into `.build/`, which is not committed, and changed there.
+ * copied into `target/`, which is not committed, and changed there.
  *
  * EVERY CHANGE NAMES THE TEXT IT REPLACES AND HOW OFTEN IT IS THERE, and the derivation stops when that
  * is not so. A change to the device app that touches one of these places therefore breaks the trial's
@@ -23,7 +23,7 @@ import { join } from "node:path";
 const TRIAL = import.meta.dir;
 const DEVICE = join(TRIAL, "..");
 /** Written whole on every derivation, never committed. */
-export const BUILD = join(TRIAL, ".build");
+export const BUILD = join(TRIAL, "target");
 
 export const IDENTIFIER = "com.xiongbao.trial";
 export const PRODUCT = "熊宝数字员工 设备端（试用版）";
@@ -129,7 +129,7 @@ export const CHANGES: readonly Change[] = [
   {
     file: "src-tauri/src/connect.rs",
     find: "            .redirect(reqwest::redirect::Policy::none())\n",
-    put: "            .redirect(reqwest::redirect::Policy::none())\n            .no_proxy()\n",
+    put: '            .redirect(reqwest::redirect::Policy::none())\n            .no_proxy()\n            .resolve_to_addrs("localhost", &crate::trial::LOOPBACK)\n',
   },
   {
     file: "src-tauri/src/workspace.rs",

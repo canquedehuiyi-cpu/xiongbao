@@ -8,7 +8,14 @@ on:
     paths:
       - .github/workflows/device-trial.yml
       - xiongbao/desktop-device/**
+      # What its runner is compiled from, the file tools' confinement among it.
       - xiongbao/runner/**
+      - xiongbao/agent-computer/**
+      - xiongbao/shared/**
+      - xiongbao/server/src/computer/target.ts
+      - xiongbao/package.json
+      - xiongbao/bun.lock
+      - xiongbao/tools/tauri-cli/**
       - xiongbao/scripts/ci/device-upgrade-server.ts
   workflow_dispatch:
 
@@ -31,6 +38,7 @@ jobs:
     timeout-minutes: 40
     outputs:
       name: ${{ steps.zip.outputs.name }}
+      sha256: ${{ steps.zip.outputs.sha256 }}
     steps:
       # The branch's own commit, not GitHub's merge of it: the package names the commit it is made from.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,24 +56,25 @@ jobs:
       - name: Install the pinned Tauri CLI from its own frozen lockfile (no lifecycle scripts)
         working-directory: xiongbao/tools/tauri-cli
         run: bun install --frozen-lockfile --ignore-scripts
-      - name: Write the third-party notices the package ships
-        run: bun scripts/brand/third-party-notices.ts
+      - name: What the trial is made of, and its runner compiled and connected (bun test)
+        run: bun test ./desktop-device/trial/tests/check-source.ts ./desktop-device/trial/tests/check-guard.ts ./desktop-device/trial/tests/check-runner.ts
       - name: Build the trial
         run: bun desktop-device/trial/build.ts
       - name: The trial's shell keeps to this computer (cargo test)
-        working-directory: xiongbao/desktop-device/trial/.build/src-tauri
+        working-directory: xiongbao/desktop-device/trial/target/src-tauri
         run: cargo test --release --locked trial
       - name: Zip it, and say what it is
         id: zip
         run: |
-          $folder = Get-ChildItem -LiteralPath desktop-device/trial/.build/package -Directory
+          $folder = Get-ChildItem -LiteralPath desktop-device/trial/target/package -Directory
           $name = "$($folder.Name)-windows-x64.zip"
           $zip = Join-Path $env:RUNNER_TEMP $name
           [IO.Compression.ZipFile]::CreateFromDirectory($folder.FullName, $zip, 'Optimal', $true)
-          $lines = "commit: $(git rev-parse HEAD)", "sha256: $((Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant())  $name"
+          $sum = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          $lines = "commit: $(git rev-parse HEAD)", "sha256: $sum  $name"
           $lines | Write-Host
           $lines | ForEach-Object { "    $_" } | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "name=$name", "sha256=$sum" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       # As it is, not zipped once more, so that what a person downloads has the SHA-256 above.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -91,6 +100,15 @@ jobs:
         with:
           name: ${{ needs.package.outputs.name }}
           path: ${{ runner.temp }}/trial
+          # The zip itself, which is what a person gets.
+          skip-decompress: true
+      - name: It is the package that was built
+        env:
+          PACKAGE: ${{ needs.package.outputs.name }}
+          SHA256: ${{ needs.package.outputs.sha256 }}
+        run: |
+          $sum = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/trial/$env:PACKAGE").Hash
+          if (-not $env:SHA256 -or $sum -ne $env:SHA256) { throw "$env:PACKAGE is $sum, not $env:SHA256." }
       - name: Download the published 0.2.28, checked against its SHA256SUMS
         id: formal
         env:

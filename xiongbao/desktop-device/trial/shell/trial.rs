@@ -12,27 +12,36 @@
 //! - IT NEVER STARTS OR UPDATES BY ITSELF (`autostart.rs` beside this file; `main.rs` has no updater).
 
 use std::ffi::{OsStr, OsString};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Url, WebviewUrl, WebviewWindowBuilder, Wry};
 
-/// The executable of the installed app. One of these beside the trial is the installed app's folder.
+/// The executable of the installed app, in its folder, and the name of the two where it keeps its data.
 const INSTALLED_APP: &str = "xiongbao-device";
+const INSTALLED_DATA: &str = "com.xiongbao.device";
 const DATA: &str = "data";
 
 const ONLY_THIS_COMPUTER: &str =
     "试用版只连这台电脑上的试用服务（localhost 或 127.0.0.1），不会连接别的地址。";
 const NOT_UNPACKED: &str =
     "请先把压缩包全部解压到一个文件夹，再从解压出来的文件夹里打开试用版。";
-const NOT_HERE: &str = "这个文件夹里已经装着正式版。请把试用版解压到另一个文件夹再打开。";
+const NOT_HERE: &str = "这里是正式版的文件夹。请把试用版解压到另一个文件夹再打开。";
 const NOT_WRITABLE: &str =
     "试用版的数据都放在它自己的文件夹里，但这个文件夹写不进去。请把它移到桌面或「下载」里再打开。";
 pub const NO_OUTSIDE_LINKS: &str = "试用版不打开外部链接";
 
-/// The web view's own network: names and addresses other than this computer's do not resolve, and the
-/// system's proxy is not used. The first switch is the one wry passes by itself; giving it any
-/// replaces that. The same for every window: one profile cannot be opened with two sets.
-const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE *.localhost , EXCLUDE 127.0.0.1 , EXCLUDE [::1]\"";
+/// What `localhost` is, whatever the computer's hosts file says. The port is the address's own.
+pub const LOOPBACK: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+];
+
+/// The web view's own network: names and addresses other than this computer's do not resolve, the
+/// system's proxy is not used, and a page's call (WebRTC), which asks no resolver, gets no UDP. The
+/// first switch is the one wry passes by itself; giving it any replaces that. The same for every
+/// window: one profile cannot be opened with two sets.
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server --webrtc-ip-handling-policy=disable_non_proxied_udp --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE *.localhost , EXCLUDE 127.0.0.1 , EXCLUDE ::1\"";
 
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 
@@ -57,12 +66,22 @@ pub fn begin() {
 
 /// Whether the trial can live in `folder`, and its data folder made.
 fn prepare(folder: &Path) -> Result<(), String> {
-    let program = |name: &str| folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    if program(INSTALLED_APP).exists() {
+    let program = |place: &Path, name: &str| {
+        place
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    };
+    // In one of the installed app's folders, or further down in it, the trial's own would be written there.
+    if folder.ancestors().any(|place| {
+        program(place, INSTALLED_APP)
+            || place
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(INSTALLED_DATA))
+    }) {
         return Err(NOT_HERE.into());
     }
     // Opened from inside the zip, Windows unpacks the one file that was clicked.
-    if !program(crate::sidecar::SIDECAR).is_file() {
+    if !program(folder, crate::sidecar::SIDECAR) {
         return Err(NOT_UNPACKED.into());
     }
     let data = folder.join(DATA);
@@ -316,8 +335,25 @@ mod tests {
         assert!(folder.join(DATA).is_dir());
         assert_eq!(std::fs::read_dir(folder.join(DATA)).unwrap().count(), 0);
 
+        for inside in [folder.join("a").join("b"), folder.join("Com.Xiongbao.Device").join("c")] {
+            std::fs::create_dir_all(&inside).unwrap();
+            program(&inside, crate::sidecar::SIDECAR);
+        }
+        let refused = Err(NOT_HERE.to_string());
+        assert_eq!(prepare(&folder.join("Com.Xiongbao.Device").join("c")), refused);
+        assert_eq!(prepare(&folder.join("a").join("b")), Ok(()));
         program(&folder, INSTALLED_APP);
-        assert_eq!(prepare(&folder), Err(NOT_HERE.to_string()));
+        assert_eq!(prepare(&folder), refused);
+        assert_eq!(prepare(&folder.join("a").join("b")), refused);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn what_it_keeps_is_below_its_own_folder() {
+        let folder = scratch("home");
+        assert_eq!(webview_dir_in(&folder), folder.join("data").join("webview"));
+        HOME.set(folder.clone()).unwrap();
+        assert_eq!(data_dir().unwrap(), folder.join("data"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

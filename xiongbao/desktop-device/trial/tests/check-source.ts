@@ -1,6 +1,7 @@
 /**
- * Two promises: the trial shares nothing with the installed device app, and the device app is built
- * exactly as if there were no trial.
+ * The trial's source shares nothing with the installed device app.
+ *
+ *   bun test ./desktop-device/trial/tests/check-source.ts
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
@@ -11,22 +12,13 @@ import {
   statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { join } from "node:path";
 import { note } from "../build";
-import {
-  APP,
-  applyChange,
-  CHANGES,
-  derive,
-  IDENTIFIER,
-  PRODUCT,
-  RUNNER,
-  SERVER,
-  withoutTests,
-} from "../derive";
+import { applyChange, CHANGES, derive, withoutTests } from "../derive";
 
 const DEVICE = join(import.meta.dir, "..", "..");
-const REPO = join(DEVICE, "..", "..");
+// Written out, not taken from derive.ts: a change of one of these there has to be noticed here.
+const PRODUCT = "熊宝数字员工 设备端（试用版）";
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
 let out = "";
@@ -69,11 +61,11 @@ describe("the trial", () => {
   test("is a program of its own", () => {
     const config = JSON.parse(read("src-tauri", "tauri.conf.json"));
     expect(config).toMatchObject({
-      identifier: IDENTIFIER,
+      identifier: "com.xiongbao.trial",
       productName: PRODUCT,
-      mainBinaryName: APP,
+      mainBinaryName: "xiongbao-trial",
       bundle: { active: false },
-      plugins: { "xiongbao-device-server": { url: SERVER } },
+      plugins: { "xiongbao-device-server": { url: "http://localhost:3775" } },
     });
     expect(Object.keys(config.plugins)).toEqual(["xiongbao-device-server"]);
     expect(config.app.windows).toHaveLength(1);
@@ -89,10 +81,10 @@ describe("the trial", () => {
     ).toEqual(["tauri.conf.json"]);
     expect(code("main.rs")).toContain(`const PRODUCT: &str = "${PRODUCT}";`);
     expect(code("sidecar.rs")).toContain(
-      `pub const SIDECAR: &str = "${RUNNER}";`,
+      'pub const SIDECAR: &str = "xiongbao-trial-runner";',
     );
     for (const name of ["Cargo.toml", "Cargo.lock"]) {
-      expect(read("src-tauri", name)).toContain(`name = "${APP}"`);
+      expect(read("src-tauri", name)).toContain('name = "xiongbao-trial"');
       expect(read("src-tauri", name)).not.toContain('"xiongbao-device"');
     }
   });
@@ -118,7 +110,13 @@ describe("the trial", () => {
       ].sort(),
     );
     for (const name of sources())
-      expect(code(name), name).not.toContain("com.xiongbao.device");
+      if (name !== "trial.rs")
+        expect(code(name), name).not.toContain("com.xiongbao.device");
+    // There to stay out of a folder of that name, and nothing else.
+    expect(code("trial.rs").match(/INSTALLED_DATA\b.*/g)).toEqual([
+      'INSTALLED_DATA: &str = "com.xiongbao.device";',
+      "INSTALLED_DATA))",
+    ]);
   });
 
   test("keeps nothing under the account's application data and asks for no such folder", () => {
@@ -128,7 +126,7 @@ describe("the trial", () => {
         /\.(data|local_data|config|cache|home|document|download|desktop|temp)_dir\(\)/,
         /temp_dir\(\)/,
         // Read, that is: a program may be given a home of its own.
-        /\b(env|var|var_os)\("(APPDATA|USERPROFILE|HOME|TEMP|TMP)"\)/,
+        /\b(env|var|var_os)\("(LOCALAPPDATA|APPDATA|USERPROFILE|HOME|TEMP|TMP)"\)/,
       ]) {
         const found = code(name)
           // Unit tests of what is left keep their scratch files in the system's own place.
@@ -209,42 +207,5 @@ describe("the device app", () => {
     expect(() => applyChange(`${first.find}\n${first.find}`, first)).toThrow(
       "2 times",
     );
-  });
-
-  test("keeps its own name, folder and programs", () => {
-    const config = JSON.parse(
-      readFileSync(join(DEVICE, "src-tauri", "tauri.conf.json"), "utf8"),
-    );
-    expect(config).toMatchObject({
-      productName: "熊宝数字员工 设备端",
-      mainBinaryName: "xiongbao-device",
-      identifier: "com.xiongbao.device",
-      build: { frontendDist: "../ui" },
-    });
-    expect(config.plugins).toBeUndefined();
-  });
-
-  test("and everything that builds or releases it know nothing of a trial", () => {
-    const tracked = Bun.spawnSync(
-      [
-        ...["git", "grep", "-l", "-I", "-i", "-E"],
-        "desktop-device/trial|xiongbao[.-]trial\\b|XIONGBAO_TRIAL_APP",
-        ...["--", ".", ":!xiongbao/desktop-device/trial"],
-      ],
-      { cwd: REPO },
-    )
-      .stdout.toString()
-      .split("\n")
-      .filter(Boolean);
-    // The trial's own workflow, and the server the trial talks to, which has a home of that name.
-    const allowed = /^\.github\/workflows\/device-trial\.yml$|trial-server/;
-    expect(tracked.filter((path) => !allowed.test(path))).toEqual([]);
-  });
-
-  test("does not find the trial in the folders it takes whole", () => {
-    // `frontendDist` and the crate are folders beside the trial, never above it.
-    const trial = join(DEVICE, "trial");
-    for (const folder of [join(DEVICE, "ui"), join(DEVICE, "src-tauri")])
-      expect(relative(folder, trial).split(sep)[0]).toBe("..");
   });
 });

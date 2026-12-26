@@ -1,6 +1,8 @@
 /**
  * The trial's runner as it ships: compiled with the device app's flags, in a folder of its own, talking
  * to a stand-in for the server.
+ *
+ *   bun test ./desktop-device/trial/tests/check-runner.ts
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
@@ -18,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BUILD_CWD, compileArgs } from "../../scripts/build-sidecar";
 import { RUNNER } from "../derive";
-import { NO_ACTION, NO_AGENT } from "../guard";
+import { NO_ACTION, NO_AGENT, NO_SEARCH } from "../guard";
 import { standIn } from "./stand-in";
 
 const EXE = process.platform === "win32" ? ".exe" : "";
@@ -33,6 +35,13 @@ let account: Record<string, string> = {};
 let installed = "";
 const server = standIn();
 const away = standIn();
+const PROXY = {
+  HTTP_PROXY: away.url,
+  http_proxy: away.url,
+  HTTPS_PROXY: away.url,
+  ALL_PROXY: away.url,
+  NO_PROXY: "",
+};
 
 beforeAll(() => {
   scratch = realpathSync(mkdtempSync(join(tmpdir(), "trial-runner-")));
@@ -117,13 +126,17 @@ test("it pairs, serves files, and refuses everything that could reach outside", 
   expect(added.code, added.stderr).toBe(0);
   const root = JSON.parse(added.stdout).root.ref as string;
 
-  // As the shell starts it: with the flags of things the trial does not have.
-  const child = start([
-    ...["--server", server.url, "--data-dir", dataDir, "--name", "试用电脑"],
-    ...["--pair", server.code, "--browser-executable", process.execPath],
-    ...["--desktop-helper", join(home, "agent-desktop")],
-    ...["--desktop-control", "stdio"],
-  ]);
+  // As the shell starts it: with the flags of things the trial does not have. And with a proxy, which
+  // the shell would have taken away; here the runner is on its own, and must not hand it the pairing.
+  const child = start(
+    [
+      ...["--server", server.url, "--data-dir", dataDir, "--name", "试用电脑"],
+      ...["--pair", server.code, "--browser-executable", process.execPath],
+      ...["--desktop-helper", join(home, "agent-desktop")],
+      ...["--desktop-control", "stdio"],
+    ],
+    PROXY,
+  );
   try {
     await until("the runner is connected and has said hello", () =>
       server.frames.some((frame) => frame.type === "heartbeat"),
@@ -157,6 +170,26 @@ test("it pairs, serves files, and refuses everything that could reach outside", 
         contents,
       }),
     ).toMatchObject({ ok: true });
+
+    const listed = await act("files.glob", { root, pattern: "*.txt" });
+    expect(JSON.stringify(listed)).toContain("周报.txt");
+    // A search in the files would run a program: whichever `rg` comes first on the PATH.
+    expect(await act("files.grep", { root, pattern: "本周" })).toMatchObject({
+      ok: false,
+      error: NO_SEARCH,
+    });
+
+    // The installed app itself, put into the added folder since, is not touched.
+    const app = join(work, "软件", "熊宝", `xiongbao-device${EXE}`);
+    mkdirSync(join(app, ".."), { recursive: true });
+    writeFileSync(app, "正式版");
+    const path = join("软件", "熊宝", `xiongbao-device${EXE}`);
+    for (const [action, payload] of [
+      ["files.read", { root, path }],
+      ["files.write", { root, writable: true, path, contents }],
+    ] as const)
+      expect(await act(action, payload), action).toMatchObject({ ok: false });
+    expect(readFileSync(app, "utf8")).toBe("正式版");
 
     // Not the installed app's files, by any path a coworker could give.
     for (const path of [
@@ -223,13 +256,8 @@ test("it dials nothing but this computer, whatever it is told", async () => {
     expect(refused.code, server).toBe(2);
     expect(refused.stderr).toContain("this computer only");
   }
-  // Paired to this computer, with a proxy in the environment: the proxy is not asked. (The shell takes
-  // these variables away as well; here the runner is on its own.)
-  const child = start(["--server", server.url, "--data-dir", dataDir], {
-    HTTP_PROXY: away.url,
-    http_proxy: away.url,
-    ALL_PROXY: away.url,
-  });
+  // Paired to this computer, and again with a proxy in the environment: neither time was it asked.
+  const child = start(["--server", server.url, "--data-dir", dataDir], PROXY);
   try {
     await until("connected again", server.connected);
   } finally {
