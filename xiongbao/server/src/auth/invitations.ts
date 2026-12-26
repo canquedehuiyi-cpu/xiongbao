@@ -23,8 +23,7 @@ import { accessNotRevoked } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import { accountIdOf } from "../xiongbao-account/identity";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
-
-export { withdrawInvitationsOf } from "./withdraw-invitations";
+import { lockRoleAuthority } from "./roles";
 
 /**
  * AN INVITATION FOR A 熊宝 ACCOUNT names it by its number, kept as the dedicated address that number
@@ -59,8 +58,8 @@ export type ListedInvitation = OpenInvitation & { invitedBy: string | null };
 
 export type InvitationGrant = { id: string; role: InvitationRole };
 
-/** Why an address could not be invited. */
-export type InvitationRefusal = "has_account" | "access_removed";
+/** Why an invitation could not be sent: whom it is for, or who sends it. */
+export type InvitationRefusal = "has_account" | "access_removed" | "sender_out";
 
 export type InvitationStore = {
   /**
@@ -124,9 +123,10 @@ export function createInvitationStore(database: Database): InvitationStore {
    * they sent earlier either: it could be for an address of their own. The database withdraws those as
    * they leave (`xiongbao_invitations_leave_with_inviter`, migration 0019), so that coming back does not
    * bring them back. One who is out by their 熊宝 account alone is not on the deny list, and theirs are
-   * withdrawn with the cut (`withdrawInvitationsOf`). Asked here as well, for one written while its sender
-   * was leaving. Written out for each question: whether a 熊宝 account is the only way in is settled after
-   * this store is made.
+   * withdrawn with the cut (`withdrawInvitationsOf`). One written while its sender was being removed
+   * or cut off is missed by both: it lets nobody in while they are out, and is withdrawn as they are let
+   * back in. Written out for each question: whether a 熊宝 account is the only way in is settled after this
+   * store is made.
    */
   const inviterStands = () =>
     or(
@@ -192,6 +192,25 @@ export function createInvitationStore(database: Database): InvitationStore {
           .where(eq(sql`lower(${users.email})`, address))
           .limit(1);
         if (account) return { ok: false, reason: "has_account" } as const;
+        // Asked again here: finding out whom a 熊宝 account belongs to takes seconds. Under the lock a
+        // change of role takes, so that one either sees this invitation and withdraws it, or is seen here.
+        if (invitedBy !== SHELL_INVITER) {
+          await lockRoleAuthority(tx, invitedBy);
+          const [sender] = await tx
+            .select({ id: users.id })
+            .from(userRoles)
+            .innerJoin(users, eq(users.id, userRoles.userId))
+            .where(
+              and(
+                eq(userRoles.userId, invitedBy),
+                eq(userRoles.role, "admin"),
+                accessNotRevoked(userRoles.userId),
+                sql`not ${lockedOutByAccount()}`,
+              ),
+            )
+            .limit(1);
+          if (!sender) return { ok: false, reason: "sender_out" } as const;
+        }
         await tx
           .update(signupInvitations)
           .set({ revokedAt: new Date() })

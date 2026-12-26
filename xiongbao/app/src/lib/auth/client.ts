@@ -71,6 +71,7 @@ export async function signInWithEmailDomain(
   start: (input: {
     email: string;
     callbackURL: string;
+    errorCallbackURL: string;
   }) => Promise<SocialResult> = (input) =>
     (
       authClient as unknown as {
@@ -78,8 +79,10 @@ export async function signInWithEmailDomain(
       }
     ).signIn.sso(input),
   callbackURL: string = window.location.origin,
+  // As in `signInWith`: whoever is turned away is told why.
+  errorCallbackURL: string = new URL("/sign", callbackURL).toString(),
 ) {
-  const result = await start({ email, callbackURL });
+  const result = await start({ email, callbackURL, errorCallbackURL });
 
   if (result.error) {
     throw new Error(

@@ -169,8 +169,8 @@ describe("inviting somebody", () => {
     expect(asked).toEqual([]);
   });
 
-  test.each(["has_account", "access_removed"] as const)(
-    "says why an address cannot be invited: %s",
+  test.each(["has_account", "access_removed", "sender_out"] as const)(
+    "says why no invitation was sent: %s",
     async (reason) => {
       const { store } = invitationStore({ ok: false, reason });
       const { request } = appWith({ invitations: store }, { role: "admin" });

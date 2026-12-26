@@ -37,7 +37,7 @@ import { settleReactWork } from "./settle-react-work";
 
 const realAuthClient = { ...(await import("@/lib/auth/client")) };
 let signedUp: SignUpInput[] = [];
-/** 每次交给第三方登录的两个回跳地址：成功的和被拒的。 */
+/** 每次交给第三方或公司登录的两个回跳地址：成功的和被拒的。 */
 let sentAway: (string | undefined)[][] = [];
 mock.module("@/lib/auth/client", () => ({
   ...realAuthClient,
@@ -47,6 +47,14 @@ mock.module("@/lib/auth/client", () => ({
   },
   signInWith: async (
     _provider: string,
+    _start: unknown,
+    callbackURL?: string,
+    errorCallbackURL?: string,
+  ) => {
+    sentAway.push([callbackURL, errorCallbackURL]);
+  },
+  signInWithEmailDomain: async (
+    _email: string,
     _start: unknown,
     callbackURL?: string,
     errorCallbackURL?: string,
@@ -412,12 +420,121 @@ describe("登录页", () => {
       "/sign?error=signup_closed&error_description=打这个电话领奖",
       signedOut(),
     );
-    await view.findByText(/让管理员邀请你.*加进公司目录.*那个邮箱登录/);
+    await view.findByText(/请联系管理员邀请你，再用那个邮箱登录/);
     expect(view.queryByText(/领奖/)).toBeNull();
     expect(signInRefusal("constructor")).toBe(
       "没能登录。请再试一次，还是不行就联系管理员。",
     );
     expect(signInRefusal(undefined)).toBeNull();
+  });
+
+  test("用公司邮箱登录被拒，回到登录页，只请他联系管理员，不要他自己去配目录", async () => {
+    const view = open(
+      "/sign?redirect=%2Ftasks%2F1",
+      signedOut({ ssoConfigured: true, sso: true }),
+    );
+    await view.user.type(
+      await view.findByPlaceholderText("you@company.com"),
+      "new@company.test",
+    );
+    await view.user.click(
+      view.getByRole("button", { name: "使用企业账户继续" }),
+    );
+    await waitFor(() => expect(sentAway).toHaveLength(1));
+    const refusedTo = new URL(sentAway[0]?.[1] ?? "");
+    expect(refusedTo.pathname).toBe("/sign");
+    expect(refusedTo.searchParams.get("redirect")).toBe("/tasks/1");
+    cleanup();
+    queryClient.clear();
+
+    const back = open(
+      `${refusedTo.pathname}${refusedTo.search}&error=signup_closed`,
+      signedOut({ ssoConfigured: true, sso: true }),
+    );
+    const said = await back.findByText(/请联系管理员邀请你/);
+    expect(said.textContent).not.toContain("目录");
+  });
+
+  test("带着邀请用公司邮箱登录被拒，回来邀请还在，写明该用哪个邮箱", async () => {
+    const company = { ssoConfigured: true, sso: true };
+    const view = open(INVITED, signedOut(company));
+    await view.user.type(
+      await view.findByPlaceholderText("you@company.com"),
+      "someone@company.test",
+    );
+    await view.user.click(
+      view.getByRole("button", { name: "使用企业账户继续" }),
+    );
+    await waitFor(() => expect(sentAway).toHaveLength(1));
+    cleanup();
+    queryClient.clear();
+
+    const back = open("/sign?error=signup_closed", signedOut(company));
+    await back.findByText(/请改用 new@team.test 登录/);
+    expect(back.getByLabelText("你的名字")).toBeDefined();
+  });
+
+  // 公司登录的几种被拒，把原因接在别的参数后面，或者送回本来要去的那一页。
+  test.each([
+    ["/sign?redirect=%2Ftasks%2F1?error=invalid_provider&error_description=x"],
+    [
+      `/sign?redirect=${encodeURIComponent("/tasks/1?error=account_not_linked#steps")}`,
+    ],
+    [`/sign?redirect=${encodeURIComponent("/?error=unsolicited_response")}`],
+    ["/sign?flow_id=abc?error=invalid_provider&error_description=x"],
+  ])(
+    "被拒的原因夹在别的参数里，也说得出来，原来要去的地方不变：%s",
+    async (address) => {
+      const view = open(address, signedOut({ ssoConfigured: true, sso: true }));
+      await view.findByText(
+        address.includes("account_not_linked")
+          ? /这个邮箱已经有账号了，但不能用这种方式登录/
+          : /没能登录。请再试一次，还是不行就联系管理员/,
+      );
+      await view.user.type(
+        view.getByPlaceholderText("you@company.com"),
+        "someone@company.test",
+      );
+      await view.user.click(
+        view.getByRole("button", { name: "使用企业账户继续" }),
+      );
+      await waitFor(() => expect(sentAway).toHaveLength(1));
+      const goingTo = new URL(sentAway[0]?.[0] ?? "");
+      expect(goingTo.pathname + goingTo.search + goingTo.hash).toBe(
+        address.includes("flow_id")
+          ? "/api/plugins/arcade/verify?flow_id=abc"
+          : address.includes("steps")
+            ? "/tasks/1#steps"
+            : address.includes("tasks")
+              ? "/tasks/1"
+              : "/",
+      );
+    },
+  );
+
+  test("公司登录用词和别处不一样的，也认得是哪一种", () => {
+    expect(signInRefusal("account not linked")).toBe(
+      signInRefusal("account_not_linked"),
+    );
+    expect(signInRefusal("email_domain_refused")).toMatch(
+      /不接受这个邮箱.*联系管理员/,
+    );
+    // 公司那边没有给他开通，和他自己点了取消，来的是同一个词。
+    expect(signInRefusal("access_denied")).toMatch(
+      /取消了授权，或者那边没有给你开通.*联系管理员/,
+    );
+    expect(signInRefusal("signup_closed", "new@team.test")).toMatch(
+      /改用 new@team.test 登录.*过期或撤回，请联系管理员/,
+    );
+  });
+
+  test("停用了的和自己注销了的，说清是哪一种，都请他联系管理员", () => {
+    expect(signInRefusal("access_removed")).toBe(
+      "这个账号已停用，请联系管理员。",
+    );
+    expect(signInRefusal("account_closed")).toBe(
+      "这个账号已由本人注销。要恢复请联系管理员。",
+    );
   });
 
   test("公司目录停用的、对不上的，和没有别的登录方式的：都说清要找管理员", async () => {
