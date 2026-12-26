@@ -32,16 +32,10 @@ import { createCommandGroups } from "../src/commands";
 import { profilesOf } from "../src/index";
 import { createActionJournal } from "../src/journal";
 import { createRootRegistry } from "../src/roots";
+import { removeScratch } from "./fixtures/scratch";
 
 const scratch = mkdtempSync(join(tmpdir(), "accounts-"));
-afterAll(() => {
-  try {
-    rmSync(scratch, { recursive: true, force: true });
-  } catch (error) {
-    // Whoever took over here lets go when this process ends, and Windows removes nothing before that.
-    if (process.platform !== "win32") throw error;
-  }
-});
+afterAll(() => removeScratch(scratch));
 
 const SERVER = "https://bot.example.com";
 

@@ -20,6 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fakeDeployment, type Result } from "./fixtures/fake-deployment";
+import { removeScratch } from "./fixtures/scratch";
 
 const RUNNER = resolve(import.meta.dir, "../src/index.ts");
 const scratch = mkdtempSync(join(tmpdir(), "account-switch-"));
@@ -27,7 +28,7 @@ const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
-afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+afterAll(() => removeScratch(scratch));
 
 /** For a command that is the same in PowerShell and in bash: writes a line where it runs, then waits. */
 const SLOW = join(scratch, "slow.js");
