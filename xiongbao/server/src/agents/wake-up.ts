@@ -558,6 +558,7 @@ export function createWakeUpRunner(options: {
         leaseMs,
         limit: 1,
         maxAttempts: 1,
+        keepUntilAgreed: true,
       });
       for (const item of claimed) {
         const payload = readWakeUpPayload(item.payload);

@@ -117,11 +117,19 @@ export type GithubAppConfig = {
   clientSecret: string;
 };
 
+/**
+ * Who may make a new account. `invite`: whoever was invited, is in a directory this deployment connected,
+ * or arrives at an address a provider verified and the configuration names. `open`: anybody.
+ * See `auth/sign-up-gate.ts`.
+ */
+export type SignUpMode = "invite" | "open";
+
 export type AuthConfig = {
   baseUrl: string;
   secret: string;
   trustedOrigins: string[];
   initialAdminEmails: string[];
+  signUp: SignUpMode;
   /**
    * Email domains this deployment admits, on top of whatever the provider decided.
    *
@@ -1090,6 +1098,19 @@ export function namesNoDirectory(tenantId: string | undefined): boolean {
 }
 
 /**
+ * `SIGNUP_MODE`: closed unless somebody opens it. Unset is `invite`, so a server on the public internet
+ * does not hand an account to whoever finds it, and a word that is neither refuses to start: a typo in
+ * `invite` read as `open`, or the other way round, would only be noticed by the wrong person.
+ */
+function signUpMode(environment: Environment): SignUpMode {
+  const value = optional(environment, "SIGNUP_MODE") ?? "invite";
+  if (value === "invite" || value === "open") return value;
+  throw new Error(
+    `SIGNUP_MODE is "${value}". It must be "invite" (new accounts need an invitation) or "open" (anybody can register), or unset for "invite".`,
+  );
+}
+
+/**
  * Sign-in, if this deployment has an identity provider to sign people in with.
  *
  * Any one of the three turns authentication on. More than one is allowed and is the normal shape
@@ -1114,8 +1135,8 @@ function authConfig(
   if (!google && !microsoft && !okta && !github) {
     /*
      * Email and password is a door of its own, so this combination is now a whole configuration
-     * rather than half of one (ticket 004: a self-serve tenant arrives with an address and a
-     * password and registers without anybody registering an OAuth client first).
+     * rather than half of one (ticket 004: a person arrives with an address and a password, and
+     * nobody registers an OAuth client first; who may register at all is SIGNUP_MODE's answer).
      *
      * The refusal stays for the half-written case, and for the same reason it was written: one of the
      * two set means somebody intended sign-in and stopped short, which would boot a deployment whose
@@ -1231,6 +1252,7 @@ function authConfig(
          */
         ["http://127.0.0.1:3010", "http://[::1]:3010", "http://localhost:3010"],
     initialAdminEmails,
+    signUp: signUpMode(environment),
     allowedEmailDomains,
     ...(google ? { google } : {}),
     ...(microsoft ? { microsoft } : {}),
@@ -1876,6 +1898,19 @@ function serverPort(environment: Environment): number {
   return port ?? serverPort ?? DEFAULT_PORT;
 }
 
+/** Where people open the app in a browser, which a link sent to one of them has to lead to. */
+export function appUrlFrom(
+  environment: Record<string, string | undefined>,
+  authBaseUrl: string | undefined,
+): string | undefined {
+  return (
+    optional(environment, "XIONGBAO_APP_URL") ??
+    commaSeparated(environment, "TRUSTED_ORIGINS")[0] ??
+    optional(environment, "XIONGBAO_PUBLIC_URL") ??
+    authBaseUrl
+  )?.replace(/\/+$/, "");
+}
+
 export function loadConfig(
   environment: Environment = process.env,
 ): DeploymentConfig {
@@ -1907,12 +1942,7 @@ export function loadConfig(
     publicUrl,
     keyEncryptionKey: deploymentKey,
   });
-  const appUrl = (
-    optional(environment, "XIONGBAO_APP_URL") ??
-    commaSeparated(environment, "TRUSTED_ORIGINS")[0] ??
-    optional(environment, "XIONGBAO_PUBLIC_URL") ??
-    auth?.baseUrl
-  )?.replace(/\/+$/, "");
+  const appUrl = appUrlFrom(environment, auth?.baseUrl);
 
   const edition = parseEdition(optional(environment, "XIONGBAO_EDITION"));
 

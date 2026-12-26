@@ -15,6 +15,7 @@ import {
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { desktopActionWordsOf } from "../../../shared/desktop-control";
 import { PERSON_INITIATOR } from "../audit";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { entryCardRefOf } from "../tasks/turn-cards";
 import { currentTenant } from "../tenant/context";
 import { type ActionBecame, actionBecame } from "./action-became";
@@ -929,6 +930,9 @@ export function createApprovalService(
         throw new ApprovalRefusedError(
           "这个账号的访问权限已被收回，不能处理审批。",
         );
+      // The same for somebody who has not agreed to the terms: allowing carries the paid work on.
+      if (await consentDue(ownerUserId))
+        throw new ApprovalRefusedError(CONSENT_DUE_MESSAGE);
       /*
        * AN EXTERNAL EMPLOYEE'S PERMISSION IS ITS HIRER'S TO GIVE (spec §1, §6): in a group, the
        * member who asked it to work and the group's owner see the card and cannot answer it. Its
@@ -992,6 +996,9 @@ export function createApprovalService(
         throw new ApprovalRefusedError(
           "Questions are unavailable in this deployment.",
         );
+      // Left open, so the answer can be given once they have agreed.
+      if (await consentDue(ownerUserId))
+        throw new ApprovalRefusedError(CONSENT_DUE_MESSAGE);
       return questions.respond(ownerUserId, id, response, options);
     },
     async dismissQuestion(ownerUserId: string, id: string) {

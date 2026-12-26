@@ -30,6 +30,7 @@ import type { AgentActor } from "../agents/profile-types";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
 import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
@@ -70,6 +71,9 @@ export const AUTOMATION_SKIPPED_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，本次自动任务没有执行。";
 export const AUTOMATION_SKIPPED_BOT_PAUSED =
   "这位员工已暂停，本次自动任务没有执行。";
+/** Kept on a one-off trigger, which this firing used up: nothing else will say why it never ran. */
+export const AUTOMATION_ONCE_CONSENT_DUE =
+  "到点时你还没有同意《用户协议》和《隐私政策》，没有执行。同意以后请重新安排。";
 export const AUTOMATION_SKIPPED_SWITCHED_OFF =
   "等待对话空出来的时候，这个自动任务已经停用或者到期了，本次没有执行。";
 export const AUTOMATION_FLOW_UNAVAILABLE =
@@ -399,6 +403,15 @@ export function createWakerAutomationExecutor(
       }
     }
 
+    /** The owner has yet to agree to the published terms: closed as that, and `true`. */
+    async function skippedForConsent(): Promise<boolean> {
+      if (!(await consentDue(ownerUserId))) return false;
+      await store.finishFiring(firing.id, "skipped", CONSENT_DUE_MESSAGE, {
+        onceError: AUTOMATION_ONCE_CONSENT_DUE,
+      });
+      return true;
+    }
+
     if (target.kind === "wakerflow") {
       await runFlow(target.flowId, target.inputs ?? {});
       return;
@@ -432,6 +445,7 @@ export function createWakerAutomationExecutor(
           );
           return;
         }
+        if (await skippedForConsent()) return;
         signIn = await deps.signInOf?.(ownerUserId, automation);
         if (signIn?.cut) {
           await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);
@@ -512,6 +526,9 @@ export function createWakerAutomationExecutor(
         );
         return;
       }
+
+      // Not agreed to the published terms: skipped, and said as that and not as a pause.
+      if (await skippedForConsent()) return;
 
       signIn = await deps.signInOf?.(ownerUserId, automation);
       if (signIn?.cut) {

@@ -7,6 +7,7 @@ import {
 } from "@ag-ui/client";
 import { and, eq } from "drizzle-orm";
 import { Observable } from "rxjs";
+import { BOT_PAUSED_REASON } from "../agents/lifecycle";
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
 import type { Database } from "../db/client";
 import { groupBotThreads } from "../db/schema";
@@ -192,7 +193,11 @@ function isLockConflict(error: unknown): boolean {
 function refusalOf(error: unknown): CardTurnRefused {
   if (error instanceof CardTurnRefused) return error;
   const name = error instanceof Error ? error.name : "";
-  if (name === "BotPausedError") return new CardTurnRefused(PAUSED);
+  // The pause's own reason is an English note; any other (the owner has yet to agree) is for the person.
+  if (name === "BotPausedError")
+    return new CardTurnRefused(
+      reasonOf(error) === BOT_PAUSED_REASON ? PAUSED : reasonOf(error),
+    );
   // "Use Bots" switched off, or the model is not on the allowlist: the gate's own sentence.
   if (name === "CapabilityRefusedError" && error instanceof Error)
     return new CardTurnRefused(error.message);
