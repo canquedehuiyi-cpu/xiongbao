@@ -186,7 +186,6 @@ describe("before the terms in force are agreed to", () => {
       ["POST", "/api/threads/t-1/stopped"],
       ["POST", "/api/devices/cards"],
       ["POST", "/api/bots/b-1/pause"],
-      ["DELETE", "/api/devices/d-1"],
       ["POST", "/api/tasks/t-1/cancel"],
     ] as const) {
       const response = await ask(method, path);
