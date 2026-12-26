@@ -54,6 +54,8 @@ type Running = {
   /** 它的人能不能用断过没有。 */
   lost: () => Promise<boolean>;
   last?: LastWord;
+  /** 它的交付被接受的那一刻问的，和说完最后一句时问的一样。 */
+  handedIn?: LastWord;
   /** 跑在别处（{@link runsElsewhere}）。 */
   elsewhere?: true;
   /** 没说完就被停下了；`accessLost`：因为它的人不能再用了。 */
@@ -104,27 +106,39 @@ function askLast(run: Running): LastWord {
 const nothingLeft = (run: Running): boolean =>
   saidWhole(run) && !leftWaiting(run.events);
 
-/** 停用以前就说完了，只剩收尾和记下结果。 */
-const finishedInTime = (run: Running): boolean =>
-  run.last?.inTime === true && nothingLeft(run);
-
 /** 这一轮在停用以前就说完了，正在收尾：没有什么要停的，活也不作废。 */
 export function saidInTime(runId: string): boolean {
   const run = running.get(runId);
-  return run !== undefined && finishedInTime(run);
+  return run !== undefined && run.last?.inTime === true && nothingLeft(run);
 }
 
 /**
- * 停用以前就说完、正在收尾的那些活（{@link saidInTime}），按各自的卡和运行记录，和各自领来的那一行：结果由它们自己记，
+ * 活做完的那一刻：交付被接受了，或者话全说完了。交付以后再说的只是客套话，说没说完都一样：当成没做完，请本人再试
+ * 一次，同一件活就做了两遍。还有什么等本人的，没有这一刻。
+ */
+const doneAt = (run: Running): LastWord | undefined =>
+  leftWaiting(run.events)
+    ? undefined
+    : (run.handedIn ?? (saidWhole(run) ? run.last : undefined));
+
+/** 停用以前活就做完了，只剩收尾和记下结果。交付以后还在说的，照样会被停下。 */
+const doneInTime = (run: Running): boolean => doneAt(run)?.inTime === true;
+
+/**
+ * 停用以前就做完、正在收尾的那些活（{@link doneAt}），按各自的卡和运行记录，和各自领来的那一行：结果由它们自己记，
  * 那一行也由领了它的那一处收掉。只有这个进程里跑着的。
  */
 export const endingInTime = (): { refs: string[]; rows: string[] } => {
-  const runs = [...running.values()].filter(finishedInTime);
+  const runs = [...running.values()].filter(doneInTime);
   return {
     refs: runs.map(({ ref }) => ref),
     rows: runs.flatMap(({ row }) => row ?? []),
   };
 };
+
+/** 这一轮开始以后，它的人能不能用断过没有，哪怕已经恢复了。不在这个进程里跑的问不到，答没断过。 */
+export const accessLostSince = async (runId: string): Promise<boolean> =>
+  (await running.get(runId)?.lost()) === true;
 
 /** 这一轮的员工跑在别处，走网址连的：它问过本人以后停不停，我们管不到。 */
 export function runsElsewhere(runId: string): void {
@@ -165,7 +179,7 @@ function noteEnding(runId: string, ending: Ending, last?: LastWord): void {
   endings.set(runId, { ending, last, until: now + KEPT_MS });
 }
 
-/** 收了尾的这一轮，话是停用以前就全说完的：照实记做完，后来停用的不作废它。问过 {@link saidAll} 以后才答得准。 */
+/** 收了尾的这一轮，活是停用以前就做完的：照实记做完，后来停用的不作废它。问过 {@link saidAll} 以后才答得准。 */
 export const endedInTime = (runId: string): boolean =>
   endings.get(runId)?.last?.inTime === true;
 
@@ -223,7 +237,7 @@ export const carriedOn = (waitId: string): boolean => carrying.delete(waitId);
 export const carryOnSaid = (waitId: string): boolean =>
   carrying.get(waitId)?.said() === true;
 
-/** 话还得是停用以前就说完的：这时整个人停用，也照它的结果记做完，不作废。 */
+/** 还得是停用以前就做完的：这时整个人停用，也照它的结果记做完，不作废。 */
 export const carryOnInTime = (waitId: string): boolean =>
   carrying.get(waitId)?.inTime() === true;
 
@@ -260,10 +274,11 @@ function saidWhole({ events, said = -1, stopped }: Running): boolean {
 /**
  * 看着这一轮有没有被停下。从这边停它，每一种停法最后都落在 `agent.abortRun` 上，在它动手以前看一眼：还没到头的，就是没说完。
  *
- * `finished` 在运行器看到收尾（`RUN_FINISHED`）时调用：收尾没有压过的，这时才算说完。
+ * `saw` 每来一个事件调用一次：看到收尾（`RUN_FINISHED`）的，收尾没有压过，这时才算说完；看到交付被接受的，活这时
+ * 就做完了。
  *
  * `short` 在这一轮收尾时调用，记下它怎么收的尾，答看板要不要当成没做完。交付已经被接受的不算没说完，活已经交了，停掉的
- * 只是后面的话。`over`：话全说完以后才停用的，也没有留下什么等本人，不作废，照实记做完，不管有没有人来停它、是不是
+ * 只是后面的话。`over`：活做完以后才停用的，也没有留下什么等本人，不作废，照实记做完，不管有没有人来停它、是不是
  * 又恢复了。`release`：这一轮过去了。
  */
 export function watchForStop(
@@ -272,7 +287,7 @@ export function watchForStop(
   events: readonly BaseEvent[],
   about: Pick<Running, "ref" | "row" | "lost">,
 ): {
-  finished: () => void;
+  saw: (event: BaseEvent) => void;
   short: () => boolean;
   over: () => Promise<boolean>;
   release: () => void;
@@ -285,7 +300,7 @@ export function watchForStop(
   if (carried)
     carrying.set(waitId, {
       said: () => saidWhole(run),
-      inTime: () => finishedInTime(run),
+      inTime: () => doneInTime(run),
     });
   const forget = () => {
     if (running.get(runId) === run) running.delete(runId);
@@ -311,8 +326,15 @@ export function watchForStop(
     }
   };
   return {
-    finished: () => {
-      if (!saidSince(run)) run.last = askLast(run);
+    saw: ({ type }) => {
+      if (type === EventType.RUN_FINISHED && !saidSince(run))
+        run.last = askLast(run);
+      if (
+        type === EventType.TOOL_CALL_RESULT &&
+        !run.handedIn &&
+        ownDeliveryAccepted(events)
+      )
+        run.handedIn = askLast(run);
     },
     short: () => {
       const ending: Ending =
@@ -322,23 +344,22 @@ export function watchForStop(
               asked: endsOnQuestion(events, run.elsewhere === true),
             }
           : "whole";
-      noteEnding(runId, ending, nothingLeft(run) ? run.last : undefined);
+      noteEnding(runId, ending, doneAt(run));
       return leftShort(ending);
     },
     over: async () => {
-      await run.last?.asked;
-      return finishedInTime(run);
+      await doneAt(run)?.asked;
+      return doneInTime(run);
     },
     release: () => {
-      if (!recorded || !nothingLeft(run)) forget();
+      if (!recorded || !doneAt(run)) forget();
       if (carried && carrying.has(waitId)) {
         // 只留答案，这一轮的事件不跟着留。
         const said = saidWhole(run);
-        const left = !nothingLeft(run);
-        const { last } = run;
+        const done = doneAt(run);
         carrying.set(waitId, {
           said: () => said,
-          inTime: () => !left && last?.inTime === true,
+          inTime: () => done?.inTime === true,
         });
       }
     },

@@ -1,5 +1,5 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { and, count, eq, inArray, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, count, eq, lt, notInArray, or, sql } from "drizzle-orm";
 import { NOT_SHOWN } from "../../../shared/component-markers";
 import { attachmentIdsIn } from "../channels/attachment-parts";
 import { HEADLESS_COMPONENTS } from "../components/headless";
@@ -8,7 +8,7 @@ import { approvalRequests, groupTaskRuns, tasks } from "../db/schema";
 import { taskArchives } from "../db/schema/task-archives";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
-import { giveBackQuota } from "../tenant/void-records";
+import { cardSays, giveBackQuota, onCard } from "../tenant/void-records";
 import {
   VOIDED_ACTION_REASONS,
   VOIDED_REASON,
@@ -668,10 +668,10 @@ export function createTaskProjector(
             ...(input.voided
               ? {
                   // Whoever knows what became of the action it had stopped for may have been here first.
-                  lastError:
-                    input.voidedReason ??
-                    sql`case when ${inArray(tasks.lastError, Object.values(VOIDED_ACTION_REASONS))}
-                      then ${tasks.lastError} else ${VOIDED_REASON} end`,
+                  lastError: input.voidedReason
+                    ? onCard(input.voidedReason)
+                    : sql`case when ${cardSays(Object.values(VOIDED_ACTION_REASONS))}
+                      then ${tasks.lastError} else ${onCard(VOIDED_REASON)} end`,
                 }
               : input.failed || input.stopped
                 ? {}

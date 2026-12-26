@@ -20,6 +20,7 @@ import {
   DELEGATE_EFFECT,
   HANDOFF_REF,
 } from "../src/approvals/delegation-freed";
+import { WAITING_ACCESS_REVOKED } from "../src/approvals/resume-sweep";
 import type { AuditEventInput } from "../src/audit";
 import { setRole } from "../src/auth/roles";
 import type { ChannelActivityEvent } from "../src/channels/events";
@@ -4225,6 +4226,7 @@ describe("a group turn carried on after an approval, with nothing said", () => {
       expect(shown).not.toMatch(/账号|停用|注销/);
       expect(reason.endsWith(shown.split("，").at(-1) ?? "")).toBe(true);
     }
+    expect(forEveryone(WAITING_ACCESS_REVOKED)).toBe("没有接着做。");
   });
 
   test("批准的动作做成以后本人的熊宝账号断开：群里写明动作已经做了，不写是谁的账号停用", async () => {

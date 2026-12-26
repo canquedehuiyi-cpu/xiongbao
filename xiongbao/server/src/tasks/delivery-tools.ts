@@ -15,6 +15,7 @@ import { runTimeZone } from "../person-time-zone";
 import { type GrantedTool, REFUSAL_MARKER } from "../plugins/tools";
 import { TenantContextError } from "../tenant/context";
 import { emitRunEvent } from "../threads/run-side-events";
+import { accessLostSince } from "../threads/stopped-runs";
 import type { Delivery } from "./delivery";
 import { DELIVERY_EVENTS } from "./delivery-events";
 import { dueRefusalText, readDueTime } from "./due-time";
@@ -23,8 +24,8 @@ import {
   type EvidenceGate,
   isStrictTestKind,
   missingTestRunReason,
-  requiredItemsOf,
   recomputeNotDeclared,
+  requiredItemsOf,
   requiredTestRunsMissing,
 } from "./evidence-gate";
 import {
@@ -327,6 +328,8 @@ function currentRun(): { runId: string; threadId: string } | undefined {
   return undefined;
 }
 
+/** 恢复时已经替它把活停住了：再接下、延期，就成了停用前的活自己接着做。 */
+const VOIDED_ROUND = `${REFUSAL_MARKER} 这一轮开始以后，这个人的账号停用过：这一轮不再接着做，也不能再接活、交付和延期。`;
 const OUTSIDE_A_RUN = `${REFUSAL_MARKER} 这个工具只能在一轮对话里用：现在不在任何一轮里，什么都没改。`;
 
 export function deliveryTools(options: {
@@ -414,7 +417,11 @@ export function deliveryTools(options: {
     name: string,
     description: string,
     parameters: z.ZodType<T>,
-    execute: (value: T, execution?: ToolExecution) => Promise<string>,
+    execute: (
+      value: T,
+      run: { runId: string; threadId: string },
+      execution?: ToolExecution,
+    ) => Promise<string>,
     /** 交给 AI SDK 的参数 schema（比 `parameters` 宽）：没有就用 `parameters`。 */
     sdkParameters?: z.ZodType,
   ): GrantedTool {
@@ -435,7 +442,15 @@ export function deliveryTools(options: {
         if (!value.success)
           return `${REFUSAL_MARKER} ${value.error.issues[0]?.message ?? "参数不对。"}`;
         try {
-          return await execute(value.data, execution);
+          const run = currentRun();
+          if (!run) return OUTSIDE_A_RUN;
+          if (await accessLostSince(run.runId)) return VOIDED_ROUND;
+          const answer = await execute(value.data, run, execution);
+          // 问的时候还没停用，接下以前停用又恢复了：恢复时没看见这张卡。
+          if (name !== ACCEPT_TASK || !(await accessLostSince(run.runId)))
+            return answer;
+          await delivery.holdTakenOn(tenantId, run.runId);
+          return VOIDED_ROUND;
         } catch (error) {
           if (error instanceof TenantContextError)
             return `${REFUSAL_MARKER} 只能替这一轮对话的人接活和交付。`;
@@ -522,9 +537,7 @@ export function deliveryTools(options: {
       ACCEPT_TASK,
       "接活回执：判断对方交给你的是一件有交付物的活时调用（规约第 1 条）。due_at 写预计几点交，可以是「40 分钟」「2 小时」「15:00」「下午三点」「明早 10 点」，按对方的时区算；不知道就不填，按接下后 2 小时核对。criteria 是你根据对方的话整理的验收标准，一两句；有必须交的项就在末尾写「必需：A、B、C」，每项是要交的东西或要点的短名称（如「汇总表、检索日期」），不写成整句条件。同一个对话里再接另一件活，再调一次，会另开一张卡。",
       acceptSchema,
-      async (value) => {
-        const run = currentRun();
-        if (!run) return OUTSIDE_A_RUN;
+      async (value, run) => {
         const timeZone = await zone();
         const due = value.due_at
           ? readDueTime(value.due_at, now(), timeZone)
@@ -614,14 +627,12 @@ export function deliveryTools(options: {
         `rerun 最多 ${RERUN_MAX} 条、每条不超过 500 字，只写直接调用的核对命令；原样写你这张卡里跑过、能证明结果的核对命令（测试、校验脚本、统计数），服务器会在你的电脑上再跑一次核对；没有能复跑的，在 checks 里写一条『无法复跑：原因』。` +
         RECOMPUTE_HINT,
       deliverSchema,
-      async (value, execution) => {
+      async (value, run, execution) => {
         // An app item has no ref of its own: its port and path say what it is.
         const handedIn = value.items.map((item) => ({
           ...item,
           ref: item.ref ?? "",
         }));
-        const run = currentRun();
-        if (!run) return OUTSIDE_A_RUN;
         const card = await cardOf(run);
         if (!card)
           return `${REFUSAL_MARKER} 这一轮没有接下的活：先用 accept_task 接下，再交付。`;
@@ -888,9 +899,7 @@ export function deliveryTools(options: {
       REQUEST_EXTENSION,
       "申请延期（规约第 3 条）：接下的活到预计时间交不了时调用。due_at 写想延到几点（「1 小时」「明早 10 点」…），reason 写缺什么、为什么。对方准许前，预计时间不变。",
       extensionSchema,
-      async (value) => {
-        const run = currentRun();
-        if (!run) return OUTSIDE_A_RUN;
+      async (value, run) => {
         const card = await cardOf(run);
         if (!card?.tracked)
           return `${REFUSAL_MARKER} 这一轮没有接下的活，不用申请延期。`;

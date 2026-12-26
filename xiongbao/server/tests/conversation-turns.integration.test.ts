@@ -23,6 +23,7 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import {
   interruptStaleRuns,
   RUN_STALE_MS,
@@ -31,6 +32,7 @@ import { STILL_WAITING_REASON } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
 import { ROUTINE_TURN_KIND } from "../src/routines/waiting";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   NEVER_FREE_REASON,
   WAIT_AT_MOST_MS,
@@ -905,3 +907,40 @@ test("三台服务器抢同一段对话里的八件活：每件只做一次，�
   const transcript = await transcriptOf(channel);
   for (const { text } of inOrder) expect(transcript).toContain(`${text}做完了`);
 }, 120_000);
+
+// 放在最后：停用过一次，这以前到点的都算停用以前的，把时间往回拨的测试就做不成了。
+test("等着的时候整个账号停用又马上恢复：两件都作废、写明原因，也不扣次数；恢复以后新派的照做", async () => {
+  place.doneAfterMs = null;
+  const here = server("void");
+  const channel = await newConversation();
+  const { runId: long } = await dueRoutine(channel, "占着的活");
+  const fired = fire(here, long);
+  await started("占着的活");
+  const due = await dueRoutine(channel, "停用以前到点的");
+  const handed = await handOver(here, channel, "停用以前派的");
+  await fire(here, due.runId);
+  await goRoundWhileBusy(here);
+  await goRoundOfDispatch(here);
+
+  await suspendTenant(database, alice.id, { id: "operator" });
+  await restoreTenant(database, alice.id);
+  place.doneAfterMs = 10;
+  toldOf("占着的活")[0]?.finish();
+  await fired;
+  const fresh = await handOver(here, channel, "恢复以后派的");
+  await settle(here, [due.runId, handed.runId, fresh.runId]);
+
+  expect(place.told.map(({ text }) => text)).toEqual([
+    "占着的活",
+    "恢复以后派的",
+  ]);
+  expect(await runRowOf(due.runId)).toMatchObject({
+    status: "skipped",
+    error: VOIDED_REASON,
+  });
+  expect(await cardsOf(due.runId)).toEqual([]);
+  expect(await cardsOf(handed.runId)).toMatchObject([
+    { status: "failed", lastError: VOIDED_REASON, quotaUnits: 0 },
+  ]);
+  expect(await cardOf(fresh.runId)).toBe("awaiting_review");
+});

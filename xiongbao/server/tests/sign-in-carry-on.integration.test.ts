@@ -1,8 +1,13 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import {
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
+import { WAITING_ACCESS_REVOKED } from "../src/approvals/resume-sweep";
 import { createAutomationStore } from "../src/automations/store";
 import { createGroupStore } from "../src/channels/group";
 import { createChannelStore } from "../src/channels/routes";
@@ -37,16 +42,19 @@ import {
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineStore } from "../src/routines/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
+import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import {
   currentSignIn,
   stoppedInQueue,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   type HoldConversation,
   NEVER_FREE_REASON,
@@ -101,6 +109,10 @@ let signedInWith: string[] = [];
 
 beforeAll(async () => {
   configureSignIn({ database });
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+  });
   await asAlice(() =>
     database
       .insert(users)
@@ -127,6 +139,7 @@ beforeEach(() => {
 
 afterAll(async () => {
   configureSignIn({});
+  resetBotLifecycleForTests();
   await asAlice(async () => {
     await database.delete(workItems).where(eq(workItems.tenantId, alice.id));
     await database.delete(users).where(eq(users.id, alice.id));
@@ -170,10 +183,12 @@ function server(
     standing: createWaitStanding(database),
     refused: async ({ ownerUserId }, arranged) =>
       refusal ??
-      ((await stoppedInQueue(ownerUserId)) ||
-      (await signInOf(ownerUserId, arranged)).cut
-        ? QUEUED_CUT_REASON
-        : undefined),
+      ((await accessLost(database, ownerUserId))
+        ? WAITING_ACCESS_REVOKED
+        : (await stoppedInQueue(ownerUserId)) ||
+            (await signInOf(ownerUserId, arranged)).cut
+          ? QUEUED_CUT_REASON
+          : undefined),
     resume: (request, holdIt, failed) =>
       createSignInResumer({
         database,
@@ -922,3 +937,30 @@ test("没有停下的一轮等着这次登录：什么也不排", async () => {
   );
   expect(items).toEqual([]);
 });
+
+// 放在最后：停用过一次，这以前答的都算停用以前的，别的测试拿不到这个人的旧答复了。
+for (const met of [false, true])
+  test(`等的时候整个账号停用又恢复（停用期间${met ? "轮到过" : "没轮到"}）：作废，对话空出来也不做，例行任务和卡都写明`, async () => {
+    const here = server();
+    const task = await answered(here);
+    const busy = await task.occupy();
+    await task.answer();
+    await here.sweep();
+    await suspendTenant(database, alice.id, { id: "operator" });
+    if (met) {
+      await busy.release();
+      await here.sweep();
+    }
+    await restoreTenant(database, alice.id);
+    if (!met) await busy.release();
+    await here.sweep();
+    await here.sweep();
+    expect(place.told).toEqual([]);
+    expect(await task.routineRun()).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+      waiting: null,
+    });
+    expect((await task.item())?.finishedAt).not.toBeNull();
+    expect(await task.card()).toBe("failed");
+  });

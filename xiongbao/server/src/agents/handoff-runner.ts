@@ -127,6 +127,17 @@ const RENEW_EVERY_MS = 20_000;
 const BUSY_RETRY_FIRST_MS = 5_000;
 const BUSY_RETRY_MAX_MS = 60_000;
 
+/** An answer for somebody whose account is disabled is looked at again this often; their return says so too. */
+const OUT_RETRY_MS = 10 * 60_000;
+
+/**
+ * An answer already given, only to be written where it was asked: no model runs. What was said before its
+ * person's account was disabled was done, so it is not void with what was still to do. It waits until they
+ * are back (`answersGoingHome`, tenant/void-waiting.ts).
+ */
+const goesHome = (work: HandoffWork): boolean =>
+  Boolean(work.answerIn && work.answer);
+
 /**
  * How long a hop that is over is kept before it is dropped.
  *
@@ -270,6 +281,17 @@ export function createHandoffRunner(options: {
       report.skipped.push({ key: item.key, reason: QUEUED_CUT_REASON });
     } else await notDelivered(report, work, item, QUEUED_CUT_REASON, startedAt);
     return true;
+  };
+
+  const waitForThem = async (report: HandoffRunReport, key: string) => {
+    await queue.release({
+      kind: HANDOFF_KIND,
+      key,
+      owner,
+      delayMs: OUT_RETRY_MS,
+      uncounted: true,
+    });
+    report.skipped.push({ key, reason: "its person's account is disabled" });
   };
 
   const settled = async (work: HandoffWork) => {
@@ -522,6 +544,8 @@ export function createHandoffRunner(options: {
             const refused = await whyNotRun(work.actorId, work.toBotId);
             if (refused) {
               ours.delete(item.key);
+              if (refused === VOIDED_REASON && goesHome(work))
+                return waitForThem(report, item.key);
               await notDelivered(report, work, item, refused);
               return;
             }
@@ -677,6 +701,7 @@ export function createHandoffRunner(options: {
               // Bot, whose notice would be a turn of its own once they are back.
               if (await workVoided(work.actorId)) {
                 ours.delete(item.key);
+                if (goesHome(work)) return waitForThem(report, item.key);
                 await notDelivered(
                   report,
                   work,
@@ -808,13 +833,14 @@ export function createHandoffRunner(options: {
               });
             }
           };
-          await runWaitingAsTenant(tenant, item, () =>
-            // An answer already given is only carried home, word for word: no model runs, so a cut that
-            // came while it waited does not hold it back.
-            work.answerIn && work.answer
-              ? withWorkSignIn(tenant, "unknown", deliverHop)
-              : withQueuedSignIn(item, tenant, deliverHop),
-          );
+          // Neither a cut nor a ban that is over by now, while it waited, holds an answer back.
+          await (goesHome(work)
+            ? runAsTenant(tenant, () =>
+                withWorkSignIn(tenant, "unknown", deliverHop),
+              )
+            : runWaitingAsTenant(tenant, item, () =>
+                withQueuedSignIn(item, tenant, deliverHop),
+              ));
         }
       } finally {
         clearInterval(heartbeat);

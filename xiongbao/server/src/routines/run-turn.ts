@@ -36,6 +36,7 @@ import {
   TURN_ARTIFACTS_DEADLINE_MS,
   withConfiguredTurnArtifacts,
 } from "../computer/turn-artifacts";
+import { acceptedDelivery } from "../tasks/delivery-end";
 import { producedAttachments } from "../tasks/projector";
 import {
   currentTenant,
@@ -162,6 +163,7 @@ export function createTurnRunner(
   const run = createToolkitTurnRunner({
     admission: serverTurnAdmission,
     modelNamedIn,
+    handInStands: acceptedDelivery,
     answered: serverTurnAnswered,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,

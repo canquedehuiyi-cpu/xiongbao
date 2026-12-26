@@ -125,6 +125,11 @@ export type Delivery = {
    */
   detachRun(tenantId: string, taskId: string, runId: string): Promise<void>;
   /**
+   * What this round took on as its person's account was disabled and let back, unseen by the restore that
+   * holds every followed card (`tenant/void-waiting.ts`), is held as those are.
+   */
+  holdTakenOn(tenantId: string, runId: string): Promise<void>;
+  /**
    * A round on the card ended. The card's status is not moved: a round ending is not a delivery
    * (`deliver_task` is), and a round failing is not the work failing (spec §3). A failure records
    * `last_error` and `run_failed`; a success clears `last_error` and records `run_ended`. With a first
@@ -967,6 +972,25 @@ export function createDelivery(database: Database): Delivery {
           );
       }),
 
+    holdTakenOn: (tenantId, runId) =>
+      runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          const cards = await transaction
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(
+              and(
+                eq(tasks.tenantId, tenantId),
+                eq(tasks.activeRunRef, runId),
+                eq(tasks.tracked, true),
+              ),
+            )
+            .for("update");
+          for (const { id } of cards)
+            await holdUnseen(transaction, tenantId, id, runId, VOIDED_REASON);
+        }),
+      ),
+
     runEnded: async (tenantId, taskId, round) => {
       // 只有熊宝账号这一种登录的，整个人都停了，没有原来的登录来看过：不停在这里等，恢复以后照常接着做。
       const endedByCut =
@@ -974,6 +998,19 @@ export function createDelivery(database: Database): Delivery {
         (await canReview(database, tenantId));
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
+          /*
+           * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
+           * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
+           * first wrote. So does a restore that is just holding the card: asked before it, whether the card is
+           * held would be answered as it was. For a card nobody follows this matches nothing, which is what
+           * most turns are.
+           */
+          const [open] = await transaction
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(openTracked(tenantId, taskId))
+            .for("update");
+          if (!open) return;
           const held = await voidedRound(
             transaction,
             tenantId,
@@ -1002,17 +1039,6 @@ export function createDelivery(database: Database): Delivery {
                     0,
                     ERROR_CHARS,
                   ));
-          /*
-           * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
-           * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
-           * first wrote. For a card nobody follows this matches nothing, which is what most turns are.
-           */
-          const [open] = await transaction
-            .select({ id: tasks.id })
-            .from(tasks)
-            .where(openTracked(tenantId, taskId))
-            .for("update");
-          if (!open) return;
           // The card is followed and open, and this run has not already been recorded on it.
           const [card] = await transaction
             .update(tasks)

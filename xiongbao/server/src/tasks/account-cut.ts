@@ -123,13 +123,14 @@ export async function voidedRound(
 
 /**
  * 断开停下的那一轮收尾时问：断开记过以后、它停下以前，才接过来的活，断开没看见，在这里补记。断开看见过的（接下或派出以后
- * 已经记过一笔）不再记：本人可能又动过了。本人派的、别的一轮接下的，也不归这一轮记。
+ * 已经记过一笔）不再记：本人可能又动过了。本人派的、别的一轮接下的，也不归这一轮记。整个账号停用的，`reason` 是那时的原因。
  */
 export async function holdUnseen(
   transaction: Pick<Database, "select" | "update" | "insert">,
   tenantId: string,
   taskId: string,
   runId: string,
+  reason?: string,
 ): Promise<boolean> {
   const [last] = await transaction
     .select({ kind: taskEvents.kind })
@@ -154,7 +155,7 @@ export async function holdUnseen(
     .orderBy(desc(taskEvents.createdAt))
     .limit(1);
   if (!last || last.kind === "run_failed") return false;
-  await holdCards(transaction, tenantId, { onlyTask: taskId });
+  await holdCards(transaction, tenantId, { onlyTask: taskId, reason });
   return await heldSinceCut(transaction, tenantId, taskId);
 }
 
@@ -173,7 +174,7 @@ export async function heldSinceCut(
     eq(taskEvents.taskId, taskId),
   );
   const [cut] = await database
-    .select({ at: taskEvents.createdAt, detail: taskEvents.detail })
+    .select({ id: taskEvents.id, detail: taskEvents.detail })
     .from(taskEvents)
     .where(and(line, eq(taskEvents.kind, "run_failed"), isCut))
     .orderBy(desc(taskEvents.createdAt))
@@ -186,7 +187,11 @@ export async function heldSinceCut(
     .where(
       and(
         line,
-        gt(taskEvents.createdAt, cut.at),
+        // 在库里比：取出来只到毫秒，同一毫秒里先记的那一笔就成了后记的。
+        gt(
+          taskEvents.createdAt,
+          sql`(select cut.created_at from task_events cut where cut.id = ${cut.id})`,
+        ),
         or(
           sql`${taskEvents.actor} like 'user:%'`,
           and(

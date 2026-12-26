@@ -850,6 +850,12 @@ export function createTurnRunner(options: {
    */
   handedIn?: (toolName: string, result: string) => boolean;
   /**
+   * Whether a tool result leaves nothing undone, so that a turn called off after it is not reported as
+   * cancelled but as having answered, with what it had said by then, maybe nothing. Asked only of a turn
+   * that was called off; {@link handedIn} is what silence means in one that ended by itself.
+   */
+  handInStands?: (toolName: string, result: string) => boolean;
+  /**
    * Looks at the whole stream of a turn that runs tools between the model's steps. The model's steps
    * are separate runs of the agent and the tools run between them, outside any one step's stream, so
    * whatever must see the turn as one (the files it left on the Bot's computer) is given the stream
@@ -879,6 +885,7 @@ export function createTurnRunner(options: {
     scope,
     observeTurn,
     handedIn,
+    handInStands,
   } = options;
 
   /*
@@ -1162,6 +1169,11 @@ export function createTurnRunner(options: {
      */
     let stopPromise: Promise<boolean | undefined> | undefined;
     let cancelTurn: (() => void) | undefined;
+    const calledOffError = new Error("The headless turn was cancelled.");
+    /** The run has closed its stream, however it ended. */
+    let closed: Promise<unknown> | undefined;
+    /** Called off, with nothing left undone ({@link handInStands}). */
+    let calledOffDone = false;
 
     /** Stop this exact run, both ends: the agent's own abort and the runner's stop flag. */
     const stopTurn = () => {
@@ -1199,7 +1211,7 @@ export function createTurnRunner(options: {
       const cancelled = new Promise<never>((_resolve, reject) => {
         cancelTurn = () => {
           stopTurn();
-          reject(new Error("The headless turn was cancelled."));
+          reject(calledOffError);
         };
         signal?.addEventListener("abort", cancelTurn, { once: true });
         if (signal?.aborted) cancelTurn();
@@ -1302,9 +1314,33 @@ export function createTurnRunner(options: {
         stopAfter(turnTimeoutMs);
       });
 
+      closed = completed.catch(() => undefined);
       await Promise.race([completed, timeout, cancelled]);
+      // Its stream may close before the call-off is heard here.
+      calledOffDone =
+        signal?.aborted === true &&
+        handedInDuring(agent.messages, handInStands);
     } catch (error) {
       failed = { error };
+      /*
+       * Called off with its hand-in accepted: what it was asked for is done, and only a closing word is
+       * missing. Reported as cancelled, it would be done a second time. The host says in `answered` whether
+       * that stands, once the run has closed.
+       */
+      if (
+        error === calledOffError &&
+        handedInDuring(agent.messages, handInStands)
+      ) {
+        let late: ReturnType<typeof setTimeout> | undefined;
+        failed = await Promise.race([
+          closed?.then(() => undefined),
+          new Promise<{ error: unknown }>((resolve) => {
+            late = setTimeout(() => resolve({ error }), abortGraceMs);
+          }),
+        ]);
+        clearTimeout(late);
+        calledOffDone = failed === undefined;
+      }
     } finally {
       /*
        * THE SINGLE MOST IMPORTANT LINES IN THIS FILE, on every exit path — success, a thrown run, the
@@ -1337,7 +1373,11 @@ export function createTurnRunner(options: {
       chunks,
       pendingInterrupts: agent.pendingInterrupts,
       componentNames: components?.names ?? new Set(),
-      ...(handedIn ? { handedIn, conversation: [...agent.messages] } : {}),
+      ...(calledOffDone
+        ? { handedIn: handInStands, conversation: [...agent.messages] }
+        : handedIn
+          ? { handedIn, conversation: [...agent.messages] }
+          : {}),
     });
     if (
       outcome.kind === "failed" &&

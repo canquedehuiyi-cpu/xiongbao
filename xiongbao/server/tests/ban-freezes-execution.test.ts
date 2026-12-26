@@ -5,7 +5,6 @@ import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
 import { AGENT_MODEL_TOKEN_TTL_MS } from "../src/agents/model-proxy/token";
 import { WAKE_UP_KIND } from "../src/agents/wake-up";
 import type { ActionBecame } from "../src/approvals/action-became";
-import { APPROVAL_ACCESS_REVOKED } from "../src/approvals/lines";
 import { reopenStoppedApproval, takeBackUndone } from "../src/approvals/reopen";
 import {
   createApprovalResumeTick,
@@ -69,7 +68,11 @@ import {
   type SignedInWith,
   withSignInFrame,
 } from "../src/tenant/sign-in-frame";
-import { GROUP_WAITING_ENDED, VOIDED_REASON } from "../src/tenant/voided";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  GROUP_WAITING_ENDED,
+  VOIDED_REASON,
+} from "../src/tenant/voided";
 import { workingFrom } from "../src/tenant/working-since";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../src/work/queue";
 import {
@@ -812,9 +815,10 @@ test("what waited on an action the ban stopped is closed with the reason, not le
 
   await resumeLoopTakes(id);
 
+  // As the restore would end them, which finds them over by then: void, and not a run that failed.
   const ended = {
     status: "skipped",
-    error: WAITING_ACCESS_REVOKED,
+    error: VOIDED_REASON,
     waiting: null,
     finishedAt: expect.any(Date),
   };

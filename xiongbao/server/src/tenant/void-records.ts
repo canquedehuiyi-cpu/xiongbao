@@ -2,7 +2,17 @@
  * What a void piece of work leaves behind, the same whoever finds it: the restore that ends what is still
  * waiting (`./void-waiting.ts`), or a worker that had taken it up while its person was out.
  */
-import { and, eq, exists, gt, inArray, or, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  exists,
+  gt,
+  inArray,
+  or,
+  type SQL,
+  type SQLWrapper,
+  sql,
+} from "drizzle-orm";
 import type { ApprovalAction, ApprovalRecord } from "../approvals/types";
 import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
@@ -24,6 +34,7 @@ import {
   VOIDED_ACTION_REASONS,
   VOIDED_IN_GROUP,
   VOIDED_REASON,
+  withoutWhoseAccount,
 } from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -35,6 +46,21 @@ const SAID_LESS: readonly string[] = [
   VOIDED_REASON,
   VOIDED_ACTION_REASONS.unsure,
 ];
+
+/**
+ * `reason` as a card says it. The cards of a crew go to a colleague with its group once whoever made it is
+ * out of that group, by a function in the database that asks nobody what they say: whose account it was is
+ * left out of them from the start.
+ */
+export const onCard = (reason: string): SQL<string> =>
+  sql<string>`case when ${tasks.source} = 'group_run' then ${withoutWhoseAccount(reason)} else ${reason} end`;
+
+/** Whether a card says one of these, in either way (`onCard`). */
+export const cardSays = (reasons: readonly string[]): SQL =>
+  inArray(
+    tasks.lastError,
+    reasons.flatMap((said) => [said, withoutWhoseAccount(said)]),
+  );
 
 /**
  * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
@@ -264,7 +290,7 @@ export async function closeCardsVoid(
     .update(tasks)
     .set({
       status: "failed",
-      lastError: reason,
+      lastError: onCard(reason),
       pendingApprovalId: null,
       updatedAt: now,
     })
@@ -272,17 +298,14 @@ export async function closeCardsVoid(
       and(
         eq(tasks.tenantId, userId),
         eq(tasks.tracked, false),
-        inArray(tasks.runRef, [...refs]),
+        among(tasks.runRef, refs),
         or(
           inArray(tasks.status, [
             "running",
             "needs_action",
             ...(waited ? (["awaiting_review"] as const) : []),
           ]),
-          and(
-            eq(tasks.status, "failed"),
-            inArray(tasks.lastError, [...saidLess]),
-          ),
+          and(eq(tasks.status, "failed"), cardSays(saidLess)),
         ),
       ),
     );
@@ -319,11 +342,18 @@ export async function endGroupWaiting(
   await database
     .update(groupMessages)
     .set({ status: "failed", text: GROUP_WAITING_ENDED })
-    .where(inArray(groupMessages.id, ids));
+    .where(among(groupMessages.id, ids));
   await database
     .delete(groupMessagePrivate)
-    .where(inArray(groupMessagePrivate.messageId, ids));
+    .where(among(groupMessagePrivate.messageId, ids));
 }
+
+/**
+ * One of these refs, however many: a list of values is a parameter each, of which a statement takes 65 535,
+ * and what was void before, or came in while the person was out, is never cleared away.
+ */
+export const among = (value: SQLWrapper, refs: readonly string[]) =>
+  sql`${value} in (select jsonb_array_elements_text(${JSON.stringify(refs)}::text::jsonb))`;
 
 /** The card of a queued turn, where the run that queued it left none of its own. */
 export const cardOfTurn = (turnId: string, runRef?: string | null) =>
@@ -393,12 +423,12 @@ export async function giveBackQuota(
     .where(
       and(
         eq(tasks.tenantId, userId),
-        inArray(tasks.runRef, [...refs]),
+        among(tasks.runRef, refs),
         gt(tasks.quotaUnits, 0),
         eq(tasks.tracked, false),
         or(
           inArray(tasks.status, ["running", "needs_action"]),
-          and(eq(tasks.status, "failed"), eq(tasks.lastError, VOIDED_REASON)),
+          and(eq(tasks.status, "failed"), cardSays([VOIDED_REASON])),
         ),
       ),
     )

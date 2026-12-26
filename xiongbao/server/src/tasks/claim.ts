@@ -20,6 +20,7 @@ import {
   isNotNull,
   isNull,
   ne,
+  notInArray,
   or,
   sql,
 } from "drizzle-orm";
@@ -31,6 +32,7 @@ import { agentProfiles } from "../db/schema/coworker";
 import { xiongbaoAccountLinks } from "../db/schema/phone-tasks";
 import { tasks } from "../db/schema/tasks";
 import { currentTenant } from "../tenant/context";
+import { VOIDED_WORDS } from "../tenant/voided";
 import {
   arrangedNow,
   canReview,
@@ -182,7 +184,8 @@ export function createBoardCards(
           )
           .limit(1);
         if (!profile?.title) return null;
-        // 在做的：领了还没开出看板卡的，和看板卡还在做、在等人处理的。交出去等验收的不占名额。
+        // 在做的：领了还没开出看板卡的，和看板卡还在做、在等人处理的。交出去等验收的不占名额；账号停用时停住、本人还没
+        // 叫人接着做的也不占：叫他重新交代，重新放的那张却没有人领。
         const [busy] = await transaction
           .select({ count: sql<number>`count(*)::int` })
           .from(boardCards)
@@ -193,7 +196,12 @@ export function createBoardCards(
               eq(boardCards.status, "claimed"),
               or(
                 isNull(boardCards.taskId),
-                inArray(tasks.status, ["running", "needs_action"]),
+                and(
+                  inArray(tasks.status, ["running", "needs_action"]),
+                  notInArray(sql`coalesce(${tasks.lastError}, '')`, [
+                    ...VOIDED_WORDS,
+                  ]),
+                ),
               ),
             ),
           );

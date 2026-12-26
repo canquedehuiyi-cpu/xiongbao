@@ -1919,7 +1919,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           next: (event) => {
             if (transient(event)) return;
             events.push(event);
-            if (event.type === EventType.RUN_FINISHED) watch.finished();
+            watch.saw(event);
             writer.push(event);
             // A held turn's rows are there already, and say it has not begun: its first event does.
             if (held && events.length === 1) writer.flushSoon();

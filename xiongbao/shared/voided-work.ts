@@ -37,7 +37,17 @@ export const VOIDED_WORDS: readonly string[] = [
 export const saysVoided = (reason: string | null | undefined): boolean =>
   typeof reason === "string" && VOIDED_WORDS.includes(reason);
 
-/** Whether an approval ended this way: whatever the person had answered to it, it no longer allows anything. */
-export const isVoided = (request: {
+/** What an approval says that came up to be carried out while its person was out. */
+export const APPROVAL_ACCESS_REVOKED =
+  "这个账号的访问权限已被收回，这一步没有执行。";
+
+/**
+ * Whether an approval ended this way, as its person came back or before that: whatever they had answered to
+ * it, it no longer allows anything.
+ */
+export const isVoided = ({
+  result,
+}: {
   result?: { error?: string } | null;
-}): boolean => request.result?.error === VOIDED_REASON;
+}): boolean =>
+  result?.error === VOIDED_REASON || result?.error === APPROVAL_ACCESS_REVOKED;

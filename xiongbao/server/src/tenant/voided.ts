@@ -1,4 +1,5 @@
 export {
+  APPROVAL_ACCESS_REVOKED,
   isVoided,
   saysVoided,
   VOIDED_ACTION_REASONS,

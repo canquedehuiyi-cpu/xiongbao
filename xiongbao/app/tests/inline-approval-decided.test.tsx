@@ -2,7 +2,10 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  VOIDED_REASON,
+} from "@xiongbao/shared/voided-work";
 import { InlineApproval } from "@/components/approvals/inline-approval";
 import { settleReactWork } from "./settle-react-work";
 
@@ -78,6 +81,11 @@ function serving() {
           {
             ...request("voided-allowed", "completed", "allow_once", "e.txt"),
             result: { error: VOIDED_REASON },
+          },
+          // 答了还没做，停用期间就轮到了它。
+          {
+            ...request("met-while-out", "completed", "allow_once", "f.txt"),
+            result: { error: APPROVAL_ACCESS_REVOKED },
           },
         ],
       });
@@ -158,6 +166,7 @@ test("账号停用时还没办的：写已作废和怎么办，批准过的也�
   for (const [call, path] of [
     ["call-voided", "d.txt"],
     ["call-voided-allowed", "e.txt"],
+    ["call-met-while-out", "f.txt"],
   ] as const) {
     const view = drawFresh(call);
     expect(await view.findByText(`已作废：保存文件 ${path}`)).toBeDefined();
