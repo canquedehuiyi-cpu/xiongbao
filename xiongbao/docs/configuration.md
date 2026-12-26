@@ -934,6 +934,9 @@ trail as `session.refused`.
 - The company can give the address to somebody new. The directory creates them, and they get an account of
   their own with nothing of the other person's. Until it has, their sign-in is refused, the company's own
   included.
+- Without a directory, an administrator sends them an invitation, and they open its link and sign up with a
+  password. The link is what counts: a Google or GitHub sign-in at that address is refused even while an
+  invitation for it is open, because the other person may still have it there.
 - A sign-in that is not the company's own (Okta, Microsoft with a single tenant, or a registered provider)
   is not joined to an account whose address was another person's, and is refused with `account_not_linked`.
 - An address in `INITIAL_ADMIN_EMAILS` makes nobody an administrator but the first person to have it, and
@@ -948,8 +951,9 @@ trail as `session.refused`.
 
 Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
 change made before that, the migration takes what the audit trail shows: an address somebody signed in
-with, or was created, removed or changed under. A change that left nothing there, or that is older than
-`AUDIT_RETENTION_DAYS`, is not known, and that old address still opens an account.
+with, or was created, removed or changed under, and who had it first when it was more than one person's. A
+change that left nothing there, or that is older than `AUDIT_RETENTION_DAYS`, is not known, and that old
+address still opens an account.
 
 An account opened with an old address before the upgrade goes on working, administrator or not, because it
 may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner

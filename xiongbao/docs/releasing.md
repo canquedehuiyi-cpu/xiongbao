@@ -44,7 +44,8 @@ jobs, in order:
 - `tag-check`: the tag is `vX.Y.Z` or `vX.Y.Z-rc.N`, it names the commit being built, `package.json`
   is at `X.Y.Z`, `CHANGELOG.md` has a non-empty `## X.Y.Z` section (it becomes the release notes),
   the migrations in `server/drizzle` skip no number (a database that ran a later one refuses the
-  skipped one afterwards), and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`). A tag without `-rc.N` also needs
+  skipped one afterwards), and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`). A tag
+  without `-rc.N` also needs
   the real privacy policy, terms and operator in `examples/xiongbao/legal/`
   (`scripts/ci/legal-materials.mjs`, [法律材料](legal-materials.md)): without them nothing is built. A
   candidate only prints what is missing. The device workflow has the same step for `device-v*` tags
