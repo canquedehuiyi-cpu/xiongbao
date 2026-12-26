@@ -157,7 +157,10 @@ export function teamBotConsentsQueryOptions() {
   });
 }
 
-/** Take back one answer; with no `botId`, the one given to every shared employee. */
+/**
+ * Take back one answer; with no `botId`, the one given to every shared employee. The other kind, where
+ * the person gave both, still stands: {@link revokeAppConsentsMutationOptions} takes back both.
+ */
 export function revokeTeamBotConsentMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async (input: { serverId: string; botId?: string }) => {
@@ -165,6 +168,21 @@ export function revokeTeamBotConsentMutationOptions(queryClient: QueryClient) {
         method: "POST",
         body: input,
         fallback: "没能撤销，请再试一次。",
+      });
+    },
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all }),
+  });
+}
+
+/** Take back every answer for an app at once, an unused "once" too: all of them or, when it fails, none. */
+export function revokeAppConsentsMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (serverIds: readonly string[]) => {
+      await client("/api/team-bots/consents/revoke-app", {
+        method: "POST",
+        body: { serverIds },
+        fallback: "没能撤销，这些授权都还有效。请再试一次。",
       });
     },
     onSettled: () =>

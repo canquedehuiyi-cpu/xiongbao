@@ -75,7 +75,7 @@ export function createTeamBotRoutes(
   routes.get("/consents", async (context) =>
     context.json(await teamBots.consents(context.var.actor)),
   );
-  // One answer; the plain DELETE below forgets them all.
+  // One answer. `revoke-app` takes back every answer for an app, the plain DELETE below all of them.
   routes.post("/consents/revoke", async (context) => {
     const input = z
       .strictObject({
@@ -84,6 +84,16 @@ export function createTeamBotRoutes(
       })
       .parse(await context.req.json());
     await teamBots.revokeConsent(context.var.actor, input);
+    return context.body(null, 204);
+  });
+  routes.post("/consents/revoke-app", async (context) => {
+    const { serverIds } = z
+      .strictObject({
+        // More than one where the site offers an app twice: the person sees one app of that name.
+        serverIds: z.array(z.string().min(1).max(200)).min(1).max(20),
+      })
+      .parse(await context.req.json());
+    await teamBots.revokeAppConsents(context.var.actor, serverIds);
     return context.body(null, 204);
   });
   routes.delete("/consents", async (context) => {

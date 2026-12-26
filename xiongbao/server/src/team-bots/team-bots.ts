@@ -560,6 +560,10 @@ export function createTeamBots(options: {
     /**
      * Settings: take back one answer, for one shared Bot or, with no Bot named, the one given to
      * every shared Bot. Only this person's own rows, whatever is named.
+     *
+     * One answer and no more: where the other kind stands for the same app, the Bot still reaches the
+     * account through it (`consentOrCard`), and the page says so. {@link revokeAppConsents} takes back
+     * both.
      */
     async revokeConsent(
       actor: AgentActor,
@@ -587,14 +591,44 @@ export function createTeamBots(options: {
         );
     },
 
-    /** Settings: forget every consent this person has given any Team Bot. */
+    /**
+     * Settings: no shared Bot may use this person's own account on these apps any more. The answer for
+     * every shared Bot, each Bot's own, and a "once" nobody has used yet all go together, or, when any
+     * of it fails, none does: half of it would leave the account open under a page saying otherwise.
+     * Only this person's rows, and only these apps.
+     */
+    async revokeAppConsents(actor: AgentActor, serverIds: readonly string[]) {
+      if (serverIds.length === 0) return;
+      await database.transaction(async (tx) => {
+        await tx
+          .delete(teamBotConsentDefaults)
+          .where(
+            and(
+              eq(teamBotConsentDefaults.userId, actor.id),
+              inArray(teamBotConsentDefaults.serverId, [...serverIds]),
+            ),
+          );
+        await tx
+          .delete(teamBotConsents)
+          .where(
+            and(
+              eq(teamBotConsents.userId, actor.id),
+              inArray(teamBotConsents.serverId, [...serverIds]),
+            ),
+          );
+      });
+    },
+
+    /** Settings: forget every consent this person has given any Team Bot, all of them or none. */
     async clearConsents(actor: AgentActor) {
-      await database
-        .delete(teamBotConsents)
-        .where(eq(teamBotConsents.userId, actor.id));
-      await database
-        .delete(teamBotConsentDefaults)
-        .where(eq(teamBotConsentDefaults.userId, actor.id));
+      await database.transaction(async (tx) => {
+        await tx
+          .delete(teamBotConsentDefaults)
+          .where(eq(teamBotConsentDefaults.userId, actor.id));
+        await tx
+          .delete(teamBotConsents)
+          .where(eq(teamBotConsents.userId, actor.id));
+      });
     },
 
     async publish(

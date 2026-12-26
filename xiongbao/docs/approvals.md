@@ -36,6 +36,13 @@ row says **Allowed for this conversation**.
 Settings → Approvals opens with what you have allowed so far: who may do what, until when, and a button
 that takes it back. What each shared Bot may do with your own accounts is in the same list.
 
+Taking one back takes back that one. The same thing is often allowed twice, by a rule and in a
+conversation, or for one shared Bot and for every shared Bot, and the other one still holds. The line
+says which, and an app that shared Bots were given more than one answer for has **Take back all** under
+them, which takes back every answer you gave for it, an unused Allow once included, or none if it fails.
+With **Always ask before making changes** off, an ordinary change was never asked about, so taking a
+rule back doesn't make it ask.
+
 An allow reaches a kind of action only when it was given on that kind's card. "Always allow here" on
 an ordinary click on a site does not let the Bot press that site's Send or Place your order button,
 and a rule you type in Settings, or a team rule, doesn't open a kind either. A rule that asks or hands

@@ -1,8 +1,8 @@
 import type { Message } from "@ag-ui/client";
+import { globMatches, toolRefMatches } from "@xiongbao/shared/rule-match";
 import { ONCE_ONLY_SOURCES } from "@xiongbao/shared/standing-rule";
 import { z } from "zod";
 import { desktopActionWordsOf } from "../../../shared/desktop-control";
-import { CODING_TOOL_GOVERNED_LIKE } from "../computer/schema";
 import {
   activeDesktopSession,
   DESKTOP_SESSION_TOOL,
@@ -60,15 +60,7 @@ export const tightens = (behaviour: string): boolean =>
   (TIGHTENING_BEHAVIOURS as readonly string[]).includes(behaviour) ||
   !Object.hasOwn(RANK, behaviour);
 
-/** `*` matches any run of characters; everything else is literal and the whole value must match. */
-export function globMatches(pattern: string, value: string): boolean {
-  if (pattern === "*") return true;
-  const source = pattern
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${source}$`, "s").test(value);
-}
+export { globMatches };
 
 type AnyRule = Pick<
   ApprovalRule,
@@ -243,18 +235,6 @@ export function strictestRule(
  * The layers arrive already filtered the way the gate filters them, so a tool hidden here is one the
  * gate would refuse on every call.
  */
-/**
- * Whether a rule's tool names this call's tool: itself, or the older tool a coding tool stands beside
- * and follows (期五). A rule about saving files is a rule about replacing a passage of one.
- */
-function toolRefMatches(ruleRef: string, toolRef: string): boolean {
-  const like = CODING_TOOL_GOVERNED_LIKE[toolRef];
-  return (
-    globMatches(ruleRef, toolRef) ||
-    (like !== undefined && globMatches(ruleRef, like))
-  );
-}
-
 export function toolDisabled(
   input: { botId: string; toolRef: string },
   layers: readonly (readonly AnyRule[])[],

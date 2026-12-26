@@ -42,10 +42,10 @@ export function TeamBotConsents() {
         <Item size="sm">
           <ItemContent>
             <ItemTitle>你允许共享员工使用的应用</ItemTitle>
-            <ItemDescription>
+            <ItemDescription className="line-clamp-none">
               {clear.isSuccess
                 ? "已重置。每位共享员工都会重新问你。"
-                : "一次清除所有回答，让每位共享员工重新问你。只想撤销一个，在上面「你已经给的授权」里点撤销。"}
+                : "一次清除所有回答，让每位共享员工重新问你。只想收回一个应用的，在上面「你已经给的授权」里撤销。"}
             </ItemDescription>
           </ItemContent>
           <ItemActions>
