@@ -16,11 +16,12 @@ type ToolEvent = BaseEvent & {
   content?: unknown;
 };
 
-/** 第一个这样的工具答复在事件里的下标；没有是 -1。 */
-function resultIndex(
+/** 这样的工具答复在事件里的下标，照先后。 */
+function resultIndexes(
   events: readonly BaseEvent[],
   wanted: (toolName: string, result: string) => boolean,
-): number {
+): number[] {
+  const found: number[] = [];
   const names = new Map<string, string>();
   for (let index = 0; index < events.length; index++) {
     const event = events[index] as ToolEvent;
@@ -36,23 +37,40 @@ function resultIndex(
       typeof event.content === "string" &&
       wanted(names.get(event.toolCallId) ?? "", event.content)
     )
-      return index;
+      found.push(index);
   }
-  return -1;
+  return found;
 }
 
 /** 第一个被接受的 `deliver_task` 答复在事件里的下标；没有是 -1。 */
 export const acceptedDeliveryIndex = (events: readonly BaseEvent[]): number =>
-  resultIndex(events, acceptedDelivery);
+  resultIndexes(events, acceptedDelivery)[0] ?? -1;
 
 /** 这一轮自己的事件里有没有一次被接受的 `deliver_task`。 */
 export function ownDeliveryAccepted(events: readonly BaseEvent[]): boolean {
   return acceptedDeliveryIndex(events) >= 0;
 }
 
-/** 这一轮有没有把一个问题送到人那里（`ask_person`）。 */
-export function ownQuestionPut(events: readonly BaseEvent[]): boolean {
-  return resultIndex(events, askedPerson) >= 0;
+/**
+ * 这一轮把一个问题送到了人那里（`ask_person`），之后没有再干活，只等他答。问完又用了工具的，活还没干完。`elsewhere`：别处
+ * 运行的员工问完停不停，我们管不到，它又开了口，说的可能是活，也不算；内置员工问完开口，说的就是那个问题。
+ */
+export function endsOnQuestion(
+  events: readonly BaseEvent[],
+  elsewhere: boolean,
+): boolean {
+  const asked = resultIndexes(events, askedPerson).at(-1);
+  if (asked === undefined) return false;
+  return !events
+    .slice(asked + 1)
+    .some(
+      ({ type }) =>
+        type === EventType.TOOL_CALL_START ||
+        type === EventType.TOOL_CALL_CHUNK ||
+        (elsewhere &&
+          (type === EventType.TEXT_MESSAGE_CONTENT ||
+            type === EventType.TEXT_MESSAGE_CHUNK)),
+    );
 }
 
 /** 模型的输出或工具调用：说明这一轮在错误之后还继续了。 */

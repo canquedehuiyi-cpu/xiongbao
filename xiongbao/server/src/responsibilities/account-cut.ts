@@ -54,6 +54,22 @@ export async function goalCutReason(
 }
 
 /**
+ * 断开的那笔事务动这个人的任何一次运行、任何一张卡以前，先把他的目标都锁住：接着做、收下一轮、记结果和暂停都是先锁
+ * 目标，再动运行和卡。反过来就会互相等住，数据库掐掉一笔，掐的是断开的话，熊宝账号就没断开。
+ */
+export async function lockGoals(
+  transaction: Pick<Database, "select">,
+  ownerUserId: string,
+): Promise<void> {
+  await transaction
+    .select({ id: responsibilities.id })
+    .from(responsibilities)
+    .where(eq(responsibilities.ownerUserId, ownerUserId))
+    .orderBy(responsibilities.id)
+    .for("update");
+}
+
+/**
  * 绑着的熊宝账号断开时，本人已经答过、正排着队要接着做的那些轮长期目标到此为止，写明原因。`keepOwn`：凭原来的登录
  * 安排的照常接着做。在这个人自己的帧里、和断开同一笔事务里调；答提交以后要做的事：关掉看板上的卡，在原来的对话里说一声。
  */

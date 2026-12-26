@@ -12,6 +12,7 @@ import {
 import {
   CONTINUATION_FAILED,
   createApprovalResumeTick,
+  NOBODY_CAME,
 } from "../src/approvals/resume-sweep";
 import { createApprovalService } from "../src/approvals/service";
 import {
@@ -410,15 +411,26 @@ test("续跑到一半被本人停下：协作流程的这一步、例行任务�
   expect(loop.notified.map(({ text }) => text)).toEqual([shown]);
 });
 
-test("批准以后接着做，又停下来等本人到电脑前：例行任务那一次改成等这个，他的回答才找得到它", async () => {
-  const waiting = { kind: "computer_handoff", waitId: "wait-1" };
-  const loop = resumeLoop(async (turn) => {
-    turn.onStarted?.();
-    throw new HeadlessToolSuspension("请你登录一下", waiting);
-  });
-  await loop.tick();
-  expect(loop.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
-});
+test.each([
+  { what: "等本人到电脑前", kind: "computer_handoff", waitId: "wait-1" },
+  { what: "等本人登录网站", kind: "handoff", signInRequestId: "sign-in-1" },
+])(
+  "批准以后接着做，又停下来$what ：例行任务那一次改成等这个；协作流程的这一步和自动任务的那一次没人会来告诉，记没做完",
+  async ({ what: _what, ...waiting }) => {
+    const loop = resumeLoop(async (turn) => {
+      turn.onStarted?.();
+      throw new HeadlessToolSuspension("请你登录一下", waiting);
+    });
+    await loop.tick();
+    // 他的回答才找得到它。
+    expect(loop.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
+    expect(loop.crew).toEqual([
+      { tenantId: OWNER, runId: "crew-run", error: NOBODY_CAME, drive: false },
+    ]);
+    expect(loop.firings).toEqual([[FIRING_ID, NOBODY_CAME]]);
+    expect(loop.calls).toEqual({ finish: 1, release: 0 });
+  },
+);
 
 test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {
   const { runner } = continuation({

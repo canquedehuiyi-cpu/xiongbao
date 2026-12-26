@@ -124,6 +124,22 @@ const elsewhere = (text: string) => {
   return sse(async (send) => {
     const messageId = randomUUID();
     send({ type: "RUN_STARTED", threadId, runId });
+    if (seen.tool === "ask_person") {
+      // 问过本人，自己接着干。
+      const toolCallId = randomUUID();
+      for (const event of [
+        { type: "TOOL_CALL_START", toolCallId, toolCallName: seen.tool },
+        { type: "TOOL_CALL_ARGS", toolCallId, delta: "{}" },
+        { type: "TOOL_CALL_END", toolCallId },
+        {
+          type: "TOOL_CALL_RESULT",
+          messageId: randomUUID(),
+          toolCallId,
+          content: seen.answer,
+        },
+      ])
+        send(event);
+    }
     send({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" });
     for (const delta of WORDS) {
       send({ type: "TEXT_MESSAGE_CONTENT", messageId, delta });
@@ -397,16 +413,22 @@ test.each([
 );
 
 test.each([
-  ["说到一半时停", CUT_SHORT],
-  ["不停", ONCE],
+  ["没问过", "说到一半时停", CUT_SHORT],
+  ["没问过", "不停", ONCE],
+  // 它问完没停下来等，接着干活：说到一半就是没做完。
+  ["问过本人", "说到一半时停", CUT_SHORT],
+  ["问过本人", "不停", ONCE],
 ] as const)(
-  "接在别处的员工，%s：只做一次",
-  async (moment, status) => {
+  "接在别处的员工，%s，%s：只做一次",
+  async (asked, moment, status) => {
     for (const computer of [false, true])
       expect({
         computer,
         ...(await work({
           employee: "别处",
+          ...(asked === "问过本人"
+            ? { tool: "ask_person", answer: `${PUT_TO}本人。` }
+            : {}),
           computer,
           when: moment === "不停" ? undefined : ({ spoke }) => spoke > 2,
         })),

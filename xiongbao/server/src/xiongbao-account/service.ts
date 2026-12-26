@@ -17,6 +17,7 @@ import {
   recordAuditEvent,
 } from "../audit";
 import type { Database } from "../db/client";
+import { againIfDeadlocked } from "../db/deadlock";
 import {
   accounts,
   pushDevices,
@@ -176,38 +177,41 @@ export function createAccountService(deps: {
    * 几个通知一起来时只有一个去关，别的等它提交完就算了：再关一遍会把刚重新登录的人又退出去。
    */
   async function closeBound(userId: string): Promise<void> {
-    const cut = await asPlatform(() =>
-      database.transaction(async (transaction) => {
-        const open = await transaction
-          .update(xiongbaoAccountLinks)
-          .set({ disabled: true, checkedAt: now() })
-          .where(
-            and(
-              eq(xiongbaoAccountLinks.userId, userId),
-              eq(xiongbaoAccountLinks.disabled, false),
-            ),
-          )
-          .returning({ userId: xiongbaoAccountLinks.userId });
-        if (open.length === 0) return undefined;
-        await transaction.delete(sessions).where(eq(sessions.userId, userId));
-        await voidCodes(transaction, userId);
-        // 跟在那台手机上退出登录一样：不再往它推送回答的内容，重新登录后可以再开。
-        await transaction
-          .update(pushDevices)
-          .set({ enabled: false })
-          .where(eq(pushDevices.ownerUserId, userId));
-        await actAs(transaction, userId);
-        // 和断开一起记下：写在后面的话，写不成就连暂停和停下也不做了。
-        if (deps.auditStore)
-          await recordAuditEvent(
-            createAuditStore(transaction as unknown as Database),
-            accountEvent("auth.sessions_revoked", userId),
-          );
-        await endWikiAtCut(transaction, userId);
-        const after = await deps.takeBackUndone?.(transaction, userId);
-        await actAs(transaction, "platform");
-        return after ?? (() => {});
-      }),
+    // 互相等住被数据库掐掉的话马上重来：不重来，要等下一个通知或巡查才断开。
+    const cut = await againIfDeadlocked(() =>
+      asPlatform(() =>
+        database.transaction(async (transaction) => {
+          const open = await transaction
+            .update(xiongbaoAccountLinks)
+            .set({ disabled: true, checkedAt: now() })
+            .where(
+              and(
+                eq(xiongbaoAccountLinks.userId, userId),
+                eq(xiongbaoAccountLinks.disabled, false),
+              ),
+            )
+            .returning({ userId: xiongbaoAccountLinks.userId });
+          if (open.length === 0) return undefined;
+          await transaction.delete(sessions).where(eq(sessions.userId, userId));
+          await voidCodes(transaction, userId);
+          // 跟在那台手机上退出登录一样：不再往它推送回答的内容，重新登录后可以再开。
+          await transaction
+            .update(pushDevices)
+            .set({ enabled: false })
+            .where(eq(pushDevices.ownerUserId, userId));
+          await actAs(transaction, userId);
+          // 和断开一起记下：写在后面的话，写不成就连暂停和停下也不做了。
+          if (deps.auditStore)
+            await recordAuditEvent(
+              createAuditStore(transaction as unknown as Database),
+              accountEvent("auth.sessions_revoked", userId),
+            );
+          await endWikiAtCut(transaction, userId);
+          const after = await deps.takeBackUndone?.(transaction, userId);
+          await actAs(transaction, "platform");
+          return after ?? (() => {});
+        }),
+      ),
     );
     // 只有这一次机会做的先做：后面哪一步出错，再来的通知只补暂停。
     if (cut) {

@@ -13,6 +13,7 @@ import { createDatabase } from "../src/db/client";
 import {
   agentProfiles,
   agents,
+  projectWikiJobs,
   registeredDevices,
   sessions,
   users,
@@ -39,6 +40,7 @@ import {
   configureSignIn,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { untilBlockedBy } from "./support/locks";
 
 /*
  * 熊宝账号断开以后，项目说明书的活到此为止：排着等电脑的不再开工，写到一半的停下，也不自己再来一轮。说明书
@@ -47,6 +49,8 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * 真的：数据库、说明书的任务表和跑法、对话运行器、断开（`createAccountService`）。假的：模型、电脑、AIGC。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+/** 另一个服务进程的连接：真的两笔事务同时开着。 */
+const elsewhere = createDatabase(testDatabaseUrl(), { max: 1 });
 const people: string[] = [];
 const projects = createProjectStore(database);
 const devices = createDeviceStore(database);
@@ -61,6 +65,7 @@ afterAll(async () => {
   await asPlatform(() =>
     database.delete(users).where(inArray(users.id, people)),
   );
+  await elsewhere.$client.end({ timeout: 5 });
   await database.$client.end({ timeout: 5 });
 });
 
@@ -225,6 +230,10 @@ async function setUp() {
     hold: undefined as Promise<void> | undefined,
     phase: "断开前",
     began: Promise.withResolvers<void>(),
+    /** 每一轮开工以前先列一次目录备料，做到这里时调。 */
+    preparing: async () => {},
+    /** 备好料、这一轮还没到对话运行器手里时调。 */
+    starting: async () => {},
   };
   let bot: WikiBot | undefined;
   const turn = createTurnRunner({
@@ -256,6 +265,7 @@ async function setUp() {
     devices,
     runTurn: async (input) => {
       const { instruction } = input;
+      await state.starting();
       bot = new WikiBot(instruction, state.hold, () => {
         state.turns.push({
           at: state.phase,
@@ -265,7 +275,28 @@ async function setUp() {
       });
       return turn(input);
     },
-    readTools: async () => [],
+    readTools: async () =>
+      [
+        {
+          definition: {
+            name: "computer_list_files",
+            description: "",
+            parameters: {},
+          },
+          execute: async () => {
+            await state.preparing();
+            return { entries: [] };
+          },
+        },
+        {
+          definition: {
+            name: "computer_read_file",
+            description: "",
+            parameters: {},
+          },
+          execute: async () => ({ text: "" }),
+        },
+      ] as never,
     isReachable: () => state.online,
     securityOf: async () => structuredClone(DEFAULT_EMPLOYEE_SECURITY),
     tokensOfThread: async () => 10,
@@ -417,6 +448,116 @@ test.each([
     expect(after(who.state.turns)).toEqual([]);
     expect(await who.wikis.status(who.id, who.project.id)).toMatchObject(ENDED);
     expect(await who.pages()).toBe(0);
+  },
+  60_000,
+);
+
+test.each([1, 2])(
+  "电脑重连以后接着写，第 %i 轮开工以前正在备料时断开：这一轮不开工，一页也不再写",
+  async (nth) => {
+    const who = await setUp();
+    who.state.online = false;
+    await onPage(who.id, "xiongbao", () =>
+      who.wikis.start(who.id, who.project.id, who.botId),
+    );
+    await who.wikis.idle();
+    let prepared = 0;
+    let written = -1;
+    who.state.preparing = async () => {
+      prepared += 1;
+      if (prepared !== nth) return;
+      written = await who.pages();
+      who.state.phase = "断开后";
+      expect(await who.set(true)).toBe("closed");
+    };
+    who.state.online = true;
+    await who.wikis.resume(who.target);
+    await who.wikis.idle();
+    expect(prepared).toBe(nth);
+    expect(after(who.state.turns)).toEqual([]);
+    expect(await who.pages()).toBe(written);
+    expect(await who.wikis.status(who.id, who.project.id)).toMatchObject(ENDED);
+  },
+  60_000,
+);
+
+test("写页那一轮刚要开工、还没有什么可停的时候断开：一页也不写", async () => {
+  const who = await setUp();
+  let started = 0;
+  who.state.starting = async () => {
+    started += 1;
+    if (started === 2) expect(await who.set(true)).toBe("closed");
+  };
+  await onPage(who.id, "own", () =>
+    who.wikis.start(who.id, who.project.id, who.botId),
+  );
+  await who.wikis.idle();
+  expect(started).toBe(2);
+  expect(await who.pages()).toBe(0);
+  expect(await who.wikis.status(who.id, who.project.id)).toMatchObject(ENDED);
+}, 60_000);
+
+test.each([
+  { what: "断开", act: "cut" },
+  { what: "电脑掉线，放回队里", act: "park" },
+  { what: "电脑重连，来领排着的", act: "claim" },
+] as const)(
+  "同一本书正写着和排着的两条，照编号的先后占，不会和别的互相等住：$what",
+  async ({ act }) => {
+    const who = await setUp();
+    const book = await wiki.ensureNotebook(who.id, who.project);
+    const input = {
+      notebookId: book.id,
+      projectId: who.project.id,
+      agentId: who.botId,
+      kind: "update" as const,
+      fromCommit: null,
+      toCommit: null,
+      changedPaths: null,
+    };
+    const running = await jobs.enqueue(who.id, input);
+    await jobs.claim(who.id, running.id, 60_000);
+    const queued = await jobs.enqueue(who.id, input);
+    // 编号大的先放：照编号占和照存放的先后占，头一条不一样。要动的是大的那条，先占的也得是小的。
+    const [low, high] = [
+      `0${randomUUID().slice(1)}`,
+      `f${randomUUID().slice(1)}`,
+    ];
+    const [mine, other] =
+      act === "claim" ? [queued.id, running.id] : [running.id, queued.id];
+    const rename = (from: string, to: string) =>
+      runAsTenant(who.id, () =>
+        database
+          .update(projectWikiJobs)
+          .set({ id: to })
+          .where(eq(projectWikiJobs.id, from)),
+      );
+    await rename(mine, high);
+    await rename(other, low);
+    let doing: Promise<unknown> = Promise.resolve();
+    const free = await runAsTenant(who.id, () =>
+      elsewhere.transaction(async (held) => {
+        await held
+          .select({ id: projectWikiJobs.id })
+          .from(projectWikiJobs)
+          .where(eq(projectWikiJobs.id, low))
+          .for("update");
+        doing =
+          act === "cut"
+            ? who.set(true)
+            : act === "park"
+              ? jobs.park(who.id, high, { waitingForDevice: true })
+              : jobs.claim(who.id, high, 60_000);
+        await untilBlockedBy(held);
+        return held
+          .select({ id: projectWikiJobs.id })
+          .from(projectWikiJobs)
+          .where(eq(projectWikiJobs.id, high))
+          .for("update", { skipLocked: true });
+      }),
+    );
+    await doing;
+    expect(free).toEqual([{ id: high }]);
   },
   60_000,
 );
