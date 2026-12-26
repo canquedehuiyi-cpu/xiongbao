@@ -647,7 +647,10 @@ export function createTaskProjector(
               ? "failed"
               : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
             deliverableRef: input.stopped
-              ? null
+              ? // What an earlier turn made for it is still there to be had.
+                input.keepFailed
+                ? sql`${tasks.deliverableRef}`
+                : null
               : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
