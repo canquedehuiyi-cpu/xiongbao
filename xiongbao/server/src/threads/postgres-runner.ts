@@ -94,6 +94,7 @@ import {
   cutSinceNoted,
   cutsHeardOf,
   endRunsAtCut,
+  NOT_STARTED_CUT_REASON,
   noteRunEndsWithAccount,
   ownAlsoEnds,
   QUEUED_CUT_REASON,
@@ -249,6 +250,8 @@ type EnteringTurn = {
   afterCut?: boolean;
   /** How many cuts had been heard of here as it came in; none noted for one held before that. */
   cutsHeard?: number;
+  /** What its conversation says where its agent's answer would have been. */
+  told?: string;
 };
 
 /** The cut that found the turn on its way in, unless the turn only came after it. */
@@ -274,6 +277,17 @@ function stopperOf(turn: EnteringTurn): Stopper | undefined {
  */
 function neverBegins(turn: EnteringTurn): boolean {
   return turn.asksAnew === true && stopperOf(turn) !== undefined;
+}
+
+/**
+ * 熊宝 was cut before this turn began. What a person has just sent from the page is kept nowhere but in the
+ * turn, and refusing it would lose their words. So it is closed like one they stopped themselves
+ * ({@link neverRuns}): the words stay, with why nothing came of them.
+ */
+function endsAtCut(turn: EnteringTurn): void {
+  if (turn.stopped) return;
+  turn.stopped = turn.cut ?? stoppingForLostAccess;
+  turn.told = NOT_STARTED_CUT_REASON;
 }
 
 /**
@@ -510,12 +524,33 @@ function endsWhenGivenUp(agent: AbstractAgent, givenUp: Promise<void>): void {
 
 /**
  * For a turn that is to end before it begins: the runtime closes it like any stopped one, with what the
- * person said kept in the thread, and its agent is never asked -- no model, no tool.
+ * person said kept in the thread, and its agent is never asked -- no model, no tool. `told` is said there
+ * in its place.
  */
-function neverRuns(agent: AbstractAgent): void {
+function neverRuns(
+  agent: AbstractAgent,
+  input: AgentRunnerRunRequest["input"],
+  told?: string,
+): void {
   const runAgent = agent.runAgent;
-  agent.runAgent = async () => {
+  agent.runAgent = async (_, subscriber) => {
     agent.runAgent = runAgent;
+    if (told) {
+      const { threadId, runId } = input;
+      const { messages, state } = agent;
+      const messageId = `not-started-${runId}`;
+      for (const event of [
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
+        { type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta: told },
+        { type: EventType.TEXT_MESSAGE_END, messageId },
+      ] as BaseEvent[])
+        subscriber?.onEvent?.({ event, messages, state, agent, input });
+      agent.setMessages([
+        ...messages,
+        { id: messageId, role: "assistant", content: told },
+      ]);
+    }
     return { result: undefined, newMessages: [] };
   };
 }
@@ -1232,6 +1267,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         // Refused before anything is written for it. From here on `stopIfRevoked` (in `stream`) watches.
         if (await accessLost(this.database, tenant))
           throw new ThreadUnavailableError();
+        /** A turn that a cut ends here: a person's own words are kept, any other's sender is told. */
+        const endHere = () => {
+          if (!personChat || !arriving.asksAnew)
+            throw new ThreadUnavailableError(QUEUED_CUT_REASON);
+          endsAtCut(arriving);
+          return {
+            followed: null,
+            receiptAsked: false,
+            cutSince: async () => true,
+          };
+        };
         const via = await signIn;
         const endsWithAccount =
           (await cutOnArrival) === false &&
@@ -1245,7 +1291,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             (personChat && (await signInLost))) &&
             (await accountCut(this.database, tenant)))
         )
-          throw new ThreadUnavailableError(QUEUED_CUT_REASON);
+          return endHere();
         if (endsWithAccount) noteRunEndsWithAccount(runId, tenant, since);
         const linked = (await cutOnArrival) !== undefined;
         /** Whether a cut that came since ends this turn too. */
@@ -1260,8 +1306,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           // Queued as the cut came, taken here before it was marked, and marked since.
           (linked && (await stoppedInQueue(tenant)));
         // Cut and let back in before it got here.
-        if (endsWithAccount && (await cutSince()))
-          throw new ThreadUnavailableError(QUEUED_CUT_REASON);
+        if (endsWithAccount && (await cutSince())) return endHere();
         if (givenUp.has(threadId)) throw new ThreadUnavailableError();
         return { followed, receiptAsked, cutSince };
       })().then(
@@ -1908,8 +1953,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         neverBegins(arriving) &&
         latestRuns.get(threadId) !== runId &&
         storeRunning(threadId);
-      /** 熊宝 was cut just now, while its card was opened: refused like one cut a moment before (`run`). */
-      const cutOff = !arriving.stopped && neverBegins(arriving);
+      /** 熊宝 was cut just now, while its card was opened: ended like one cut a moment before (`run`). */
+      const cutNow = !arriving.stopped && neverBegins(arriving);
+      if (cutNow && personChat) endsAtCut(arriving);
+      // It takes the conversation from nobody: one of the person's original sign-in may be going on there.
+      const cutOff = arriving.told ? storeOf(threadId)?.isRunning : cutNow;
       if (cutOff || overtaken || (idleOnly && (!hung || busyHere()))) {
         if (followed && hung)
           void this.delivery
@@ -1945,7 +1993,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         endsWhenGivenUp(request.agent, held.givenUp);
       }
       const asStopped = stopperOf(arriving);
-      if (neverBegins(arriving)) neverRuns(request.agent);
+      if (neverBegins(arriving))
+        neverRuns(request.agent, request.input, arriving.told);
       const watch = watchForStop(request.agent, runId, events, {
         ref: entryCardRef ?? cardRef,
         row: workingRow(tenant),

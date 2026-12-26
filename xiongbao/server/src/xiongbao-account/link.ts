@@ -22,6 +22,7 @@ import {
 } from "./client";
 import { voidCodes } from "./codes";
 import { isAccountEmail } from "./identity";
+import { noteCutAt } from "./sign-in";
 import { workspaceUsed } from "./workspace-use";
 
 /**
@@ -443,6 +444,9 @@ async function claim(
     }
     // 上面都放行了才换，中途拒绝的话原来那条不动。
     if (mine) {
+      // 断开它的那个版本还不记时刻的，换掉以前补上，和恢复时一样（`service.ts`）。
+      if (mine.disabled)
+        await noteCutAt(transaction, userId, mine.checkedAt.getTime());
       await transaction
         .delete(xiongbaoAccountLinks)
         .where(eq(xiongbaoAccountLinks.userId, userId));
