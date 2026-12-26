@@ -1,8 +1,8 @@
 import {
   afterAll as bunAfterAll,
   beforeAll as bunBeforeAll,
-  expect,
   test as bunTest,
+  expect,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";

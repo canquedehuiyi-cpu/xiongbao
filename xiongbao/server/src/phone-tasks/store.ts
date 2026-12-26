@@ -260,6 +260,11 @@ export function createPhoneTaskStore(deps: {
       }
     },
 
+    /** 这个 `requestId` 派过没有：再派一次是答原来那件，不是新的一件。 */
+    async made(ownerId: string, requestId: string): Promise<boolean> {
+      return (await byRequest(ownerId, requestId)) !== undefined;
+    },
+
     /** 今天和这个月各用了几次、还剩几次。 */
     async usage(ownerId: string) {
       const plan = await quota.planFor(ownerId);

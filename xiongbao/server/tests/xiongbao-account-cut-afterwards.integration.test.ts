@@ -43,6 +43,7 @@ import {
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { HEARTBEAT_KIND, heartbeatKey } from "../src/heartbeat/schedule";
 import { createHeartbeatStore } from "../src/heartbeat/store";
+import { configureConsentGate } from "../src/legal/gate";
 import { PHONE_TASK_KIND } from "../src/phone-tasks/runner";
 import { PHONE_TASK_RUNS } from "../src/phone-tasks/store";
 import { createResponsibilityEngine } from "../src/responsibilities/engine";
@@ -702,6 +703,8 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
     "heartbeat.run": 3,
     "bot.message": DEFAULT_MAX_ATTEMPTS,
     "routine.fire": DEFAULT_MAX_ATTEMPTS,
+    "routine.turn": 1,
+    "sign-in.turn": 2,
   };
   for (const [kind, limit] of Object.entries(tries))
     expect({
@@ -719,7 +722,7 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
   expect(await queued(device, 0, false, "gone")).toBe(1);
   // 那台电脑不会再来了，照文档收掉；还占着的不动。
   const close = doc.match(
-    /UPDATE work_items SET finished_at[\s\S]*?(?=;)/,
+    /UPDATE work_items SET finished_at = now\(\), claimed_by[\s\S]*?(?=;)/,
   )?.[0];
   if (!close) throw new Error("文档里没有收掉的那句了");
   const closed = async () => {
@@ -732,4 +735,40 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
   await queued(device, 0, true, "here");
   expect(await closed()).toBe(1);
   expect(await queued(device, 1, false, "gone")).toBe(0);
+
+  // 本人还没同意现在这一版协议：没人领，数不会到 0。照文档换成 UPDATE 再执行，就都收掉了。
+  const claimed = () =>
+    queue.claim({
+      kind: "group.turn",
+      owner: "rollback",
+      leaseMs: 1_000,
+      keepUntilAgreed: true,
+    });
+  configureConsentGate({
+    version: `rollback-${w.id}`,
+    contentDigest: "",
+    due: async (id) => id === w.id,
+  });
+  try {
+    expect(await queued("group.turn", 0)).toBe(1);
+    await runAsTenant(w.id, () =>
+      database
+        .update(workItems)
+        .set({ runAt: sql`now()` })
+        .where(eq(workItems.tenantId, w.id)),
+    );
+    const mine = (await claimed()).filter(({ key }) => key === w.id);
+    expect([mine, await left()]).toEqual([[], 1]);
+    const end = count.replace(
+      "SELECT count(*) FROM work_items",
+      "UPDATE work_items SET finished_at = now()",
+    );
+    expect(doc).toContain("UPDATE work_items SET finished_at = now()");
+    await asPlatform(() =>
+      database.execute(sql`${sql.raw(end)} AND tenant_id = ${w.id}`),
+    );
+    expect(await left()).toBe(0);
+  } finally {
+    configureConsentGate(undefined);
+  }
 }, 60_000);

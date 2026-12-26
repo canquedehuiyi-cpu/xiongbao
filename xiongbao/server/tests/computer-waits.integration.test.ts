@@ -29,6 +29,8 @@ import {
   routines,
   users,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import { createWaitResumer } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
@@ -389,6 +391,37 @@ describe("computer_request_help waits for the person", () => {
     // Asked again: nothing more is carried on.
     await Promise.all(await w.sweep.tick());
     expect(w.resumed).toHaveLength(1);
+  });
+
+  test("answered by somebody who has yet to agree to the terms: the computer is left alone until they agree, then the turn is carried on", async () => {
+    const w = await world("help-consent", { maxMs: 100, pollMs: 10 });
+    const agreedAlready = await person("help-consent-other");
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "h6"),
+    );
+    w.computer.handBack("req-h6");
+    const consent = createLegalConsent(database, {
+      version: `waits-${randomUUID()}`,
+      contentDigest: "test",
+    });
+
+    configureConsentGate(consent);
+    try {
+      await consent.accept(agreedAlready);
+      await Promise.all(await w.sweep.tick());
+      expect(w.resumed).toHaveLength(0);
+      expect(w.computer.snapshots).toHaveLength(0);
+      expect(await w.rows()).toMatchObject([
+        { status: "waiting", attempts: 0 },
+      ]);
+
+      await consent.accept(w.tenant);
+      await Promise.all(await w.sweep.tick());
+      expect(w.resumed).toHaveLength(1);
+      expect((await w.rows())[0]?.status).toBe("done");
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("cancelled after the wait ran out: the turn is carried on with the cancellation", async () => {

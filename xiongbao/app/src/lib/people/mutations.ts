@@ -1,6 +1,6 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { client } from "@/lib/client";
-import { type Person, peopleKeys } from "./queries";
+import { type Invitation, type Person, peopleKeys } from "./queries";
 
 const FALLBACK = "没能改动这个人";
 
@@ -41,5 +41,41 @@ export function setPersonAccessMutationOptions(queryClient: QueryClient) {
         fallback: FALLBACK,
       }),
     onSuccess: () => invalidatePeople(queryClient),
+  });
+}
+
+/**
+ * Invite one address, or one 熊宝 account by its number. An address's link comes back this once and is
+ * kept nowhere; an account's is only the sign-in page.
+ */
+export function invitePersonMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (
+      whom: { email: string } | { accountId: string },
+    ): Promise<{ invitation: Omit<Invitation, "invitedBy">; link: string }> =>
+      (
+        await client("/api/admin/people/invitations", {
+          method: "POST",
+          body: whom,
+          fallback: "没能生成邀请链接。",
+        })
+      ).json() as Promise<{
+        invitation: Omit<Invitation, "invitedBy">;
+        link: string;
+      }>,
+    onSuccess: () => invalidatePeople(queryClient),
+  });
+}
+
+export function revokeInvitationMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (invitationId: string): Promise<void> => {
+      await client(`/api/admin/people/invitations/${invitationId}`, {
+        method: "DELETE",
+        fallback: "没能撤回邀请。",
+      });
+    },
+    // Refused means somebody else got there first, which the list then shows.
+    onSettled: () => invalidatePeople(queryClient),
   });
 }

@@ -10,6 +10,7 @@ import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import React from "react";
 import { PageRows, PageShell } from "@/components/layout/page-shell";
+import { CloseAccountRow, LegalRows } from "@/components/legal/legal-rows";
 import { MessageListPreference } from "@/components/settings/message-list-preference";
 import { NextStepPreference } from "@/components/settings/next-step-preference";
 import { NameRow } from "@/components/settings/profile";
@@ -171,6 +172,7 @@ function RouteComponent() {
               <IconChevronRight className="size-4 text-muted-foreground" />
             </ItemActions>
           </Item>
+          <LegalRows />
           {/* 团队版管理员的部署设置入口在团队管理（§5.3.1、§5.3.7），这里只给个人版和本机评估的成员。 */}
           {audience.maySetUp &&
           !(audience.edition === "team" && audience.isAdmin) ? (
@@ -179,6 +181,7 @@ function RouteComponent() {
               <SetupRow />
             </>
           ) : null}
+          <CloseAccountRow />
         </PageRows>
       </SettingsSection>
     </PageShell>

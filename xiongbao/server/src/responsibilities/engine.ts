@@ -3,7 +3,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
+import { botPauseReason } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -214,6 +214,7 @@ export function createResponsibilityEngine(options: {
         leaseMs,
         limit: input.limit ?? 5,
         maxAttempts: 2,
+        keepUntilAgreed: true,
       });
       for (const item of items) {
         const runId = item.payload.runId;
@@ -267,10 +268,14 @@ export function createResponsibilityEngine(options: {
         // Carried on after a person's answer: its first half opened one.
         if (context.continuation) mayHaveCard = true;
         // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
-        if (await isBotPaused(context.ownerUserId, context.agentId)) {
+        const paused = await botPauseReason(
+          context.ownerUserId,
+          context.agentId,
+        );
+        if (paused) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: BOT_PAUSED_REASON,
+            error: paused,
           });
           await closeEarlier();
           await finish(item.key);

@@ -106,6 +106,7 @@ const auth = createAuth(
       baseUrl: APP,
       secret: "x".repeat(40),
       trustedOrigins: [APP],
+      signUp: "open",
       initialAdminEmails: [],
       allowedEmailDomains: ["signin.test"],
       emailAndPassword: true,

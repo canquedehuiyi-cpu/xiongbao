@@ -483,7 +483,10 @@ export function createWechatInbound(deps: WechatInboundDeps) {
             signed(
               signal.aborted
                 ? `服务正在更新，这一轮被打断了，请稍后再发一次，或到${shortName()}里查看。`
-                : `这一轮没有完成，请到${shortName()}里看看。`,
+                : // 投递的原因有的是英文：没有中文时不照搬。
+                  /[\u4e00-\u9fff]/u.test(result.message)
+                  ? result.message
+                  : `这一轮没有完成，请到${shortName()}里看看。`,
             ),
           );
           return;
