@@ -62,11 +62,14 @@ export function dayStart(at: Date): Date {
 
 const ACTIVE = ["queued", "running"] as const;
 
-/** 占今天次数的：账号停用时还没开工就作废的不算，重新派才不会又占一次。 */
+/** 协议改过、要重新同意，没有做完。 */
+export const CONSENT_REQUIRED = "consent_required";
+
+/** 占今天次数的：账号停用或要重新同意协议，还没开工就停下的不算，重新派才不会又占一次。 */
 const countsSince = (from: Date) =>
   and(
     gte(phoneTasks.createdAt, from),
-    sql`(${phoneTasks.errorCode} is distinct from 'account_disabled' or ${phoneTasks.startedAt} is not null)`,
+    sql`(${phoneTasks.errorCode} is distinct from 'account_disabled' and ${phoneTasks.errorCode} is distinct from ${CONSENT_REQUIRED} or ${phoneTasks.startedAt} is not null)`,
   );
 
 /** 退回一次当月的次数，记在建任务的那个月上。 */
@@ -367,6 +370,36 @@ export function createPhoneTaskStore(deps: {
           .returning({ id: phoneTasks.id });
         return rows.length > 0;
       });
+    },
+
+    /**
+     * 要重新同意协议，不做了。从没开过工的没花过模型的钱，退回次数；开过工的照算。
+     *
+     * 改状态和退次数在同一笔里，只有把它从没结束改成结束的那一次才退：重复收不会多退。和 {@link start} 抢同一行，
+     * 它先开了工就照算，这边先收了它就开不了工。
+     */
+    async endForConsent(ownerId: string, id: string): Promise<void> {
+      await runAsTenant(ownerId, () =>
+        database.transaction(async (transaction) => {
+          const [ended] = await transaction
+            .update(phoneTasks)
+            .set({
+              status: "failed",
+              errorCode: CONSENT_REQUIRED,
+              finishedAt: now(),
+              updatedAt: now(),
+            })
+            .where(
+              and(mine(ownerId, id), inArray(phoneTasks.status, [...ACTIVE])),
+            )
+            .returning({
+              startedAt: phoneTasks.startedAt,
+              createdAt: phoneTasks.createdAt,
+            });
+          if (ended && !ended.startedAt)
+            await uncount(transaction, ownerId, ended.createdAt);
+        }),
+      );
     },
 
     /**

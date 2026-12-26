@@ -22,6 +22,7 @@ import type {
 } from "../xiongbao-account/service";
 import type { PhoneTaskRunner } from "./runner";
 import {
+  CONSENT_REQUIRED as CONSENT_REQUIRED_CODE,
   type PhoneTask,
   PhoneTaskRefusedError,
   type PhoneTaskStore,
@@ -64,8 +65,6 @@ const CONSENT_OUTDATED = "协议刚刚更新过，请重新阅读新的版本再
 const NO_CONSENT_NEEDED = "现在没有要同意的协议。";
 
 const FAILURES: Record<string, string> = {
-  consent_required:
-    "要重新确认《用户协议》和《隐私政策》，这件没有做完。确认以后，请重新派一次。",
   timeout: "时间到了还没做完，请把要求说得更具体再试。",
   budget: "可用的模型额度用完了。",
   no_answer: "没有写出内容，请换个说法再试。",
@@ -74,6 +73,22 @@ const FAILURES: Record<string, string> = {
   account_disabled: "账号停用过，这件任务已经作废。需要的话，请重新派一次。",
 };
 const FAILED = "没有做成，请稍后再试。";
+const CONSENT_NOT_STARTED =
+  "要重新确认《用户协议》和《隐私政策》，这件还没开始就停下了，次数已经退回。确认以后，请重新派一次。";
+const CONSENT_CUT_SHORT =
+  "要重新确认《用户协议》和《隐私政策》，这件做到一半停下了，仍算一次。确认以后可以重新派，会再算一次。";
+/** 没做成的原因；要重新同意协议的，还写明这一次算没算（`counted`）。 */
+const failureOf = ({ errorCode, startedAt }: PhoneTask) => {
+  const code = errorCode ?? "failed";
+  if (code !== CONSENT_REQUIRED_CODE)
+    return { code, message: FAILURES[code] ?? FAILED };
+  const counted = startedAt !== null;
+  return {
+    code,
+    message: counted ? CONSENT_CUT_SHORT : CONSENT_NOT_STARTED,
+    counted,
+  };
+};
 /** 早于这一年的「同意时间」是没赋值的时间，不是真的几点。 */
 const EARLIEST_AGREED_YEAR = 2000;
 
@@ -178,13 +193,7 @@ function phoneServer(
     createdAt: task.createdAt.toISOString(),
     finishedAt: task.finishedAt?.toISOString() ?? null,
     expiresAt: store.expiresAt(task).toISOString(),
-    error:
-      task.status === "failed"
-        ? {
-            code: task.errorCode ?? "failed",
-            message: FAILURES[task.errorCode ?? ""] ?? FAILED,
-          }
-        : null,
+    error: task.status === "failed" ? failureOf(task) : null,
   });
   const full = (task: PhoneTask) => ({
     ...shown(task),

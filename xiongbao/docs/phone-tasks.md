@@ -110,7 +110,9 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 403 `invitation_required` 是这个熊宝账号还没受到邀请（见「[登录](#登录)」），这边没有建任何东西。**不要自动重试**，把 `message` 和他的账号编号给本人看：
 新成员把编号发给管理员，受到邀请以后再派；已经有账户的，在网页上用原来的方式登录，再到「设置」里绑定。
 
-`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`account_disabled`（账号停用过，停用前没做完的已经作废）、`consent_required`（协议改过，或者换绑了熊宝账号，要重新确认，这件没有做完；次数照算，同意以后换一个新的 `requestId` 再派）、`failed`。
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`account_disabled`（账号停用过，停用前没做完的已经作废）、`consent_required`（协议改过，或者换绑了熊宝账号，要重新确认，这件没有做完；同意以后换一个新的 `requestId` 再派）、`failed`。
+
+只有 `consent_required` 多一个布尔值 `error.counted`，写明这一次算没算：还没开工的是 `false`，当天和当月的次数都已退回，`getQuota` 跟着减；做到一半的是 `true`，仍算一次。任务变成 `failed` 时就定了，之后不再变。退回的记在派任务的那一天和那个月，不会加到今天的额度上。
 
 ### 先同意协议
 

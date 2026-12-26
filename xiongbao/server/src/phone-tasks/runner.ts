@@ -196,12 +196,9 @@ export function createPhoneTaskRunner(deps: {
       await store.cancel(ownerUserId);
       return;
     }
-    // 派的时候同意过，排着队时协议换了版本、改了内容，或换绑了熊宝账号：不开工、不花钱，说清楚原因。
+    // 派的时候同意过，排着队时协议换了版本、改了内容，或换绑了熊宝账号：不开工、不花钱，说清楚原因，退回次数。
     if (await consentDue(ownerUserId)) {
-      await store.finish(ownerUserId, taskId, {
-        status: "failed",
-        errorCode: "consent_required",
-      });
+      await store.endForConsent(ownerUserId, taskId);
       return;
     }
     const task = await store.start(ownerUserId, taskId);
@@ -298,11 +295,16 @@ export function createPhoneTaskRunner(deps: {
           status: "failed",
           errorCode: "paused",
         });
-      else if (Date.now() - task.updatedAt.getTime() > LOST_MS)
-        await store.finish(task.ownerId, task.id, {
-          status: "failed",
-          errorCode: "interrupted",
-        });
+      else if (Date.now() - task.updatedAt.getTime() > LOST_MS) {
+        // 换协议停机太久的，也按要重新同意收：还没开工的退回次数。
+        if (await consentDue(task.ownerId))
+          await store.endForConsent(task.ownerId, task.id);
+        else
+          await store.finish(task.ownerId, task.id, {
+            status: "failed",
+            errorCode: "interrupted",
+          });
+      }
       // 建好任务、还没排队就断了的，这里补排；已经排着的不会重复。
       else await offer(task.ownerId, task.id);
     }
