@@ -653,7 +653,7 @@ const journal = (
     entries: { tag: string }[];
   }
 ).entries;
-/** 熊宝账号和手机任务带来的迁移，和它们各自文件开头写的撤法。倒着撤。 */
+/** 0.2.28 以后加的迁移，和它们各自文件开头写的撤法。倒着撤。 */
 const OURS = [
   "0014_phone_tasks",
   "0015_work_signed_in_with",
